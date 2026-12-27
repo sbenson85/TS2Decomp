@@ -1,269 +1,210 @@
 #include "rz/RZBlockPool.h"
 
-#include "game/vtable.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/cRZCriticalSection.h"
 
-#include <cstring>
-#include <new>
+#include <bit>
+#include <cstdint>
+#include <cstdlib>
+#include <iterator>
+
+// Our tables under C names (cRZSlabAllocatorAdapters, the header) and the constructors under C names for their hook
+// rows: the game's 0x1bdd0e, 0x1bdce5 and 0x1bdd4e are these functions themselves.
+#pragma comment(linker, "/alternatename:_ts2_cRZSlabAllocatorLargeBase_vftable=??_7?$cRZSlabAllocator@$0O@$0BA@@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZSlabAllocatorLarge_vftable=??_7cRZSlabAllocatorLarge@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZSlabAllocatorSmallBase_vftable=??_7?$cRZSlabAllocator@$08$0O@@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZSlabAllocatorSmall_vftable=??_7cRZSlabAllocatorSmall@@6B@")
+#pragma comment(linker, "/alternatename:_cRZSlabAllocatorLargeBase_Constructor=??0?$cRZSlabAllocator@$0O@$0BA@@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZSlabAllocatorSmallBase_Constructor=??0?$cRZSlabAllocator@$08$0O@@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZSlabAllocatorSmall_Constructor=??0cRZSlabAllocatorSmall@@QAE@PAVcRZSlabAllocatorLarge@@@Z")
+
+extern "C" const uint8_t ts2_cRZSlabAllocatorLargeBase_vftable;
+extern "C" const uint8_t ts2_cRZSlabAllocatorLarge_vftable;
+extern "C" const uint8_t ts2_cRZSlabAllocatorSmallBase_vftable;
+extern "C" const uint8_t ts2_cRZSlabAllocatorSmall_vftable;
 
 namespace {
 
-// MSVC 14.40's tree node for RZRegionMap (the same layout the game's library code uses).
-struct Node {
-    Node *left, *parent, *right;
-    char color, isNil;
-    uint16_t pad;
-    uint32_t key;   // +0x10 region address
-    uint32_t value; // +0x14 bitmap
-};
-static_assert(sizeof(Node) == 0x18, "tree node layout");
-
-Node *Head(RZRegionMap &map)
-{
-    return *reinterpret_cast<Node **>(&map);
-}
-
-Node *NodeOf(RZRegionMap::iterator it)
-{
-    return reinterpret_cast<Node *>(reinterpret_cast<uint8_t *>(&*it) - 0x10);
-}
-
-// In-order successor, as the library iterator's operator++ (from the last node it reaches the head).
-Node *Next(Node *node)
-{
-    if (!node->right->isNil) {
-        node = node->right;
-        while (!node->left->isNil) node = node->left;
-        return node;
-    }
-    Node *parent = node->parent;
-    while (!parent->isNil && node == parent->right) {
-        node = parent;
-        parent = node->parent;
-    }
-    return parent;
-}
-
-// x86 shifts use the count modulo 32.
+// x86 shifts use the count modulo 32 (a log2 size below the unit wraps the unit count, as in the original).
 uint32_t Shl(uint32_t value, uint32_t count) { return value << (count & 31); }
-uint32_t Shr(uint32_t value, uint32_t count) { return value >> (count & 31); }
 
-using NewRegionFn = uint32_t(__thiscall *)(void *, uint32_t *);
-using ReleaseRegionFn = void(__thiscall *)(void *, uint32_t *, uint32_t);
+// The bits of a block `width` units wide (a power of two), (1 << width) - 1 as the original's x86 shift computes it: a
+// block of a whole region or more (width 32 and up) shifts by a multiple of 32, that is by 0, and gets no bits.
+uint32_t UnitMask(uint32_t width) { return width >= 32 ? 0 : (1u << width) - 1; }
 
-template <uint32_t Granularity> void ClearBits(uint32_t *bitmap, uint32_t offset, uint32_t log2Size)
+// Distance in bytes from a region's start to a block (any block: the caller then checks it falls in the region). The
+// block may lie in another allocation, so the addresses are subtracted as integers, not as pointers.
+uint32_t OffsetIn(const uint8_t *region, const uint8_t *block)
 {
-    uint32_t width = Shl(1, log2Size - Granularity);
-    uint32_t mask = Shl(1, width) - 1;
-    *bitmap &= ~Shl(mask, offset >> Granularity);
-}
-
-RZBlockPool *ConstructWithVTable(RZBlockPool *pool, const void *vtable)
-{
-    pool->mVTable = vtable;
-    new (&pool->mPartial) RZRegionMap();
-    new (&pool->mFull) RZRegionMap();
-    pool->mNextUnit = 0;
-    pool->mCurrent = Head(pool->Partial());
-    return pool;
+    return static_cast<uint32_t>(std::bit_cast<uintptr_t>(block) - std::bit_cast<uintptr_t>(region));
 }
 
 } // namespace
 
-RZBlockPool *RZBlockPool::ConstructBase()
+template <int UnitLog2, int SourceLog2>
+cRZSlabAllocator<UnitLog2, SourceLog2>::cRZSlabAllocator() : mNextUnit(0), mCurrent(mPartial.end())
 {
-    return ConstructWithVTable(this, &ts2_rva_da3c68);
 }
 
-RZBlockPool *RZBlockPool::ConstructSmallBase()
+template <int UnitLog2, int SourceLog2> uint8_t *cRZSlabAllocator<UnitLog2, SourceLog2>::Alloc(uint32_t log2Size)
 {
-    return ConstructWithVTable(this, &ts2_rva_da3c80);
-}
-
-RZBlockPool *RZBlockPool::ConstructSmall(RZBlockPool *parent)
-{
-    ConstructSmallBase();
-    mParent = parent;
-    mVTable = &ts2_rva_da3c8c;
-    return this;
-}
-
-template <uint32_t Granularity> uint32_t RZBlockPool::Alloc(uint32_t log2Size)
-{
-    uint32_t k = log2Size - Granularity;
-    RZRegionMap &partial = Partial();
+    uint32_t k = log2Size - UnitLog2;
     for (;;) {
-        Node *head = Head(partial);
-        Node *node = static_cast<Node *>(mCurrent);
-        if (node == head) {
-            node = head->left;
-            mCurrent = node;
+        auto it = mCurrent;
+        if (it == mPartial.end()) {
+            it = mPartial.begin();
+            mCurrent = it;
         }
-        if (node != head) {
+        if (it != mPartial.end()) {
             uint32_t width = Shl(1, k);
-            uint32_t mask = Shl(1, width) - 1;
+            uint32_t mask = UnitMask(width);
             uint32_t start = Shl(0x1f, k) & mNextUnit & 0x1f;
             uint32_t first = Shl(mask, start);
             do {
                 uint32_t bits = first;
                 for (uint32_t steps = 0; steps < 32; steps += width) {
-                    if (!(node->value & bits)) {
+                    if (!(it->second & bits)) {
                         // ORIGINAL-BUG: a block the size of a whole region (2^(granularity + 5)) has
                         // width 32, so its mask is (1 << 32) - 1 = 0 on x86: it always "fits" and no
                         // bits are set, so the region is handed out again.
                         uint32_t unit = start + steps;
-                        node->value |= bits;
-                        mCurrent = node;
+                        it->second |= bits;
+                        mCurrent = it;
                         mNextUnit = unit + width;
-                        uint32_t address = (Shl(unit, Granularity) & Shl(0x1f, Granularity)) + node->key;
-                        if (node->value == 0xffffffffu) {
-                            mCurrent = Next(node);
-                            Full().insert({node->key, node->value});
-                            partial.erase(partial.find(node->key));
+                        uint8_t *block = it->first + (Shl(unit, UnitLog2) & Shl(0x1f, UnitLog2));
+                        if (it->second == 0xffffffffu) {
+                            mCurrent = std::next(it);
+                            mFull.insert({it->first, it->second});
+                            mPartial.erase(mPartial.find(it->first));
                         }
-                        return address;
+                        return block;
                     }
-                    bits = Shl(bits, width) + Shr(bits, 32 - width);
+                    // The next candidate (a rotation: bits is only non-zero when width is below 32).
+                    bits = _rotl(bits, static_cast<int>(width));
                 }
-                node = Next(node);
-                if (node == head) node = head->left;
-            } while (node != mCurrent);
+                if (++it == mPartial.end()) it = mPartial.begin();
+            } while (it != mCurrent);
         }
-        uint32_t extra = 0;
-        uint32_t region = VirtualCall<NewRegionFn, 0>(this, &extra);
-        if (!region) return 0;
-        mCurrent = NodeOf(partial.insert({region, extra}).first);
+        uint32_t bitmap = 0;
+        uint8_t *region = NewRegion(&bitmap);
+        if (!region) return nullptr;
+        mCurrent = mPartial.insert({region, bitmap}).first;
     }
 }
 
-template <uint32_t Granularity> void RZBlockPool::Free(uint32_t address, uint32_t log2Size)
+template <int UnitLog2, int SourceLog2> void cRZSlabAllocator<UnitLog2, SourceLog2>::Free(uint8_t *block, uint32_t log2Size)
 {
-    constexpr uint32_t kRegionSize = 0x20u << Granularity;
-    RZRegionMap &partial = Partial();
-    auto it = partial.upper_bound(address);
-    if (it != partial.begin()) {
+    auto it = mPartial.upper_bound(block);
+    if (it != mPartial.begin()) {
         --it;
-        Node *node = NodeOf(it);
-        uint32_t offset = address - node->key;
+        const uint32_t offset = OffsetIn(it->first, block);
         if (offset < kRegionSize) {
-            ClearBits<Granularity>(&node->value, offset, log2Size);
-            if (node->value != 0) return;
-            VirtualCall<ReleaseRegionFn, 1>(this, &node->value, node->key);
-            if (node == mCurrent) mCurrent = Next(node);
-            partial.erase(partial.find(node->key));
+            ClearBits(&it->second, offset, log2Size);
+            if (it->second != 0) return;
+            ReleaseRegion(&it->second, it->first);
+            if (it == mCurrent) ++mCurrent;
+            mPartial.erase(mPartial.find(it->first));
             return;
         }
     }
-    RZRegionMap &full = Full();
-    auto fit = full.upper_bound(address);
-    if (fit == full.begin()) return;
-    --fit;
-    Node *node = NodeOf(fit);
-    uint32_t offset = address - node->key;
+    auto full = mFull.upper_bound(block);
+    if (full == mFull.begin()) return;
+    --full;
+    const uint32_t offset = OffsetIn(full->first, block);
     if (offset >= kRegionSize) return;
-    ClearBits<Granularity>(&node->value, offset, log2Size);
-    partial.insert({node->key, node->value});
-    full.erase(full.find(node->key));
+    ClearBits(&full->second, offset, log2Size);
+    mPartial.insert({full->first, full->second});
+    mFull.erase(mFull.find(full->first));
 }
 
-uint32_t RZBlockPool::AllocSmall(uint32_t log2Size)
+template <int UnitLog2, int SourceLog2>
+void cRZSlabAllocator<UnitLog2, SourceLog2>::ClearBits(uint32_t *bitmap, uint32_t offset, uint32_t log2Size)
 {
-    return Alloc<9>(log2Size);
+    uint32_t width = Shl(1, log2Size - UnitLog2);
+    *bitmap &= ~Shl(UnitMask(width), offset >> UnitLog2);
 }
 
-uint32_t RZBlockPool::AllocLarge(uint32_t log2Size)
+template class cRZSlabAllocator<9, 14>;
+template class cRZSlabAllocator<14, 16>;
+
+uint8_t *cRZSlabAllocatorLarge::NewRegion(uint32_t * /*bitmap*/)
 {
-    return Alloc<14>(log2Size);
+    return static_cast<uint8_t *>(GeneralAllocatorOs::virtualAlloc(nullptr, kRegionSize, MEM_COMMIT, PAGE_READWRITE));
 }
 
-void RZBlockPool::FreeSmall(uint32_t address, uint32_t log2Size)
+void cRZSlabAllocatorLarge::ReleaseRegion(uint32_t * /*bitmap*/, uint8_t *region)
 {
-    Free<9>(address, log2Size);
+    GeneralAllocatorOs::virtualFree(region, 0, MEM_RELEASE);
 }
 
-void RZBlockPool::FreeLarge(uint32_t address, uint32_t log2Size)
+cRZSlabAllocatorSmall::cRZSlabAllocatorSmall(cRZSlabAllocatorLarge *parent) : mParent(parent)
 {
-    Free<14>(address, log2Size);
 }
 
-uint32_t RZBlockPool::LargeNewRegion(uint32_t * /*unused*/)
+uint8_t *cRZSlabAllocatorSmall::NewRegion(uint32_t * /*bitmap*/)
 {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GeneralAllocatorOs::virtualAlloc(nullptr, 0x80000, MEM_COMMIT, PAGE_READWRITE)));
+    return mParent->Alloc(14);
 }
 
-void RZBlockPool::LargeReleaseRegion(uint32_t * /*bitmap*/, uint32_t region)
+void cRZSlabAllocatorSmall::ReleaseRegion(uint32_t * /*bitmap*/, uint8_t *region)
 {
-    GeneralAllocatorOs::virtualFree(reinterpret_cast<void *>(static_cast<uintptr_t>(region)), 0, MEM_RELEASE);
-}
-
-uint32_t RZBlockPool::SmallNewRegion(uint32_t * /*unused*/)
-{
-    return mParent->AllocLarge(14);
-}
-
-void RZBlockPool::SmallReleaseRegion(uint32_t * /*bitmap*/, uint32_t region)
-{
-    mParent->FreeLarge(region, 14);
-}
-
-void RZBlockPool::ClearSmallBits(uint32_t *bitmap, uint32_t offset, uint32_t log2Size)
-{
-    ClearBits<9>(bitmap, offset, log2Size);
-}
-
-void RZBlockPool::ClearLargeBits(uint32_t *bitmap, uint32_t offset, uint32_t log2Size)
-{
-    ClearBits<14>(bitmap, offset, log2Size);
+    mParent->Free(region, 14);
 }
 
 void __cdecl RZBlockPoolsCreate()
 {
     // The original's operator new (library) throws, so its null checks are dead.
-    auto *large = static_cast<RZBlockPool *>(::operator new(0x1c));
-    large->ConstructBase();
-    large->mVTable = &ts2_rva_da3c74;
+    auto *large = new cRZSlabAllocatorLarge();
     ts2_rva_10cb088 = large;
-    auto *smallPool = static_cast<RZBlockPool *>(::operator new(0x20));
-    smallPool->ConstructSmall(large);
-    ts2_rva_10cb08c = smallPool;
+    ts2_rva_10cb08c = new cRZSlabAllocatorSmall(large);
 }
 
-uint32_t __cdecl RZBlockPoolAlloc(uint32_t log2Size)
+void *__cdecl RZBlockPoolAlloc(uint32_t log2Size)
+{
+    // ORIGINAL-BUG: the pools are created before the lock is taken, so two threads making the first call at once can
+    // both create them; one pair leaks and blocks handed out from it are later freed into the other (0x1be354, and
+    // 0x1be3d6 below).
+    if (!ts2_rva_10cb088) RZBlockPoolsCreate();
+    cRZCriticalSection *lock = &ts2_rva_10cb090;
+    lock->Lock();
+    uint8_t *block = log2Size < 14 ? ts2_rva_10cb08c->Alloc(log2Size) : ts2_rva_10cb088->Alloc(log2Size);
+    lock->Unlock();
+    return block;
+}
+
+void __cdecl RZBlockPoolFree(void *block, uint32_t log2Size)
 {
     if (!ts2_rva_10cb088) RZBlockPoolsCreate();
     cRZCriticalSection *lock = &ts2_rva_10cb090;
     lock->Lock();
-    uint32_t address = log2Size < 14 ? ts2_rva_10cb08c->AllocSmall(log2Size)
-                                     : ts2_rva_10cb088->AllocLarge(log2Size);
-    lock->Unlock();
-    return address;
-}
-
-void __cdecl RZBlockPoolFree(uint32_t address, uint32_t log2Size)
-{
-    if (!ts2_rva_10cb088) RZBlockPoolsCreate();
-    cRZCriticalSection *lock = &ts2_rva_10cb090;
-    lock->Lock();
-    if (log2Size < 14) ts2_rva_10cb08c->FreeSmall(address, log2Size);
-    else ts2_rva_10cb088->FreeLarge(address, log2Size);
+    if (log2Size < 14) ts2_rva_10cb08c->Free(static_cast<uint8_t *>(block), log2Size);
+    else ts2_rva_10cb088->Free(static_cast<uint8_t *>(block), log2Size);
     lock->Unlock();
 }
 
-// The tables an image-free program stores in place of the image's (standalone/owned_statics.cpp aliases the owned statics
-// to them): the bases' two pure slots, and our region members slot for slot (each the function the hooked game runs for
-// that image slot: 0x1be007 / 0x1be216, 0x1be01e / 0x1be22a).
-extern "C" int __cdecl _purecall();
-namespace {
-template <typename T> const void *Member(T pmf)
+// ---- the game's RVAs (src/hook/tables/RZBlockPool.cpp) ----
+
+uint8_t *__fastcall cRZSlabAllocatorAdapters::LargeNewRegion(cRZSlabAllocatorLarge *self, void *, uint32_t *bitmap)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    [[msvc::forceinline_calls]] return self->cRZSlabAllocatorLarge::NewRegion(bitmap);
 }
-} // namespace
-extern "C" const void *ts2_own_vt_da3c68[2] = {reinterpret_cast<const void *>(&_purecall), reinterpret_cast<const void *>(&_purecall)};
-extern "C" const void *ts2_own_vt_da3c74[2] = {Member(&RZBlockPool::LargeNewRegion), Member(&RZBlockPool::LargeReleaseRegion)};
-extern "C" const void *ts2_own_vt_da3c80[2] = {reinterpret_cast<const void *>(&_purecall), reinterpret_cast<const void *>(&_purecall)};
-extern "C" const void *ts2_own_vt_da3c8c[2] = {Member(&RZBlockPool::SmallNewRegion), Member(&RZBlockPool::SmallReleaseRegion)};
+
+void __fastcall cRZSlabAllocatorAdapters::LargeReleaseRegion(cRZSlabAllocatorLarge *self, void *, uint32_t *bitmap, uint8_t *region)
+{
+    [[msvc::forceinline_calls]] return self->cRZSlabAllocatorLarge::ReleaseRegion(bitmap, region);
+}
+
+uint8_t *__fastcall cRZSlabAllocatorAdapters::SmallNewRegion(cRZSlabAllocatorSmall *self, void *, uint32_t *bitmap)
+{
+    [[msvc::forceinline_calls]] return self->cRZSlabAllocatorSmall::NewRegion(bitmap);
+}
+
+void __fastcall cRZSlabAllocatorAdapters::SmallReleaseRegion(cRZSlabAllocatorSmall *self, void *, uint32_t *bitmap, uint8_t *region)
+{
+    [[msvc::forceinline_calls]] return self->cRZSlabAllocatorSmall::ReleaseRegion(bitmap, region);
+}
+
+const void *cRZSlabAllocatorAdapters::LargeBaseVTable() { return &ts2_cRZSlabAllocatorLargeBase_vftable; }
+const void *cRZSlabAllocatorAdapters::LargeVTable() { return &ts2_cRZSlabAllocatorLarge_vftable; }
+const void *cRZSlabAllocatorAdapters::SmallBaseVTable() { return &ts2_cRZSlabAllocatorSmallBase_vftable; }
+const void *cRZSlabAllocatorAdapters::SmallVTable() { return &ts2_cRZSlabAllocatorSmall_vftable; }

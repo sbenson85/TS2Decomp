@@ -4,6 +4,7 @@
 #include <type_traits>
 #include <cstring>
 
+#include "compgeom/ConvexShapes.h" // Cone
 #include "compgeom/Frames.h"
 #include "compgeom/Rigid.h"
 #include "misc/X87.h"
@@ -123,15 +124,15 @@ template <Placement P, class L> Pair Local(const void *placement, const L &l)
 
 // ---- the cone ----
 
-// The shared body of 0x1978a0 and 0x197b00 on an origin and a direction. The cone is its radius r (+0) and half height
-// h (+4), both read through x87 getters (0x194400 loads r, 0x193ad0 returns h + h): H = float((h + h) * 0.5) and the
-// slope k = float(r / (h + h)). The quadratic in the cone's side, with a, b, c the coefficients of A t^2 + 2 B t + C:
-// the roots are the span; then the span is cut to the slab -H <= z <= H.
-bool ConeSolve(float *t0, float *t1, const float *cone, const Vec3 &o, const Vec3 &d)
+// The shared body of 0x1978a0 and 0x197b00 on an origin and a direction. The cone's radius r is read through an x87
+// getter too small to hook (0x194400) and its full height through Cone::Height (0x193ad0, h + h): H = float((h + h) *
+// 0.5) and the slope k = float(r / (h + h)). The quadratic in the cone's side, with a, b, c the coefficients of
+// A t^2 + 2 B t + C: the roots are the span; then the span is cut to the slab -H <= z <= H.
+bool ConeSolve(float *t0, float *t1, const Cone &cone, const Vec3 &o, const Vec3 &d)
 {
-    const double twoH = x87::Rounded(static_cast<double>(cone[1]) + static_cast<double>(cone[1]));
+    const double twoH = cone.Height();
     const float H = static_cast<float>(twoH * 0.5);
-    const float k = static_cast<float>(DivMemByReg87(cone[0], twoH));
+    const float k = static_cast<float>(DivMemByReg87(cone.radius, twoH));
 
     const float ozH = o.z - H;
     const float dzk = MulS(d.z, k);
@@ -282,7 +283,7 @@ template <ShapeKind S, class L> bool Span(float *t0, float *t1, const void *shap
     const float *f = static_cast<const float *>(shape);
     const Vec3 direction = kSegment<L> ? Difference(p.b, p.a) : p.b;
     if constexpr (S == ShapeKind::Cone)
-        return ConeSolve(t0, t1, f, p.a, direction);
+        return ConeSolve(t0, t1, *static_cast<const Cone *>(shape), p.a, direction);
     else if constexpr (S == ShapeKind::Sphere)
         return SphereSolve<kSegment<L>>(t0, t1, f, p.a, direction);
     else
@@ -293,7 +294,7 @@ template <ShapeKind S, class L> bool Span(float *t0, float *t1, const void *shap
 
 bool __stdcall ConeLineSpan(float *t0, float *t1, const void *cone, const Line3 *line)
 {
-    return ConeSolve(t0, t1, static_cast<const float *>(cone), line->origin, line->direction);
+    return ConeSolve(t0, t1, *static_cast<const Cone *>(cone), line->origin, line->direction);
 }
 bool __stdcall ConeSegmentSpan(float *t0, float *t1, const void *cone, const Segment3 *segment)
 {

@@ -1,0 +1,3 @@
+{"iface": "cIGZWinToolTipMgr", "class": "cGZWinToolTipMgr", "slot": 4, "name": "Init", "ret": "bool", "params": [{"type": "cIGZFont*", "name": "font"}, {"type": "i8", "name": "padX"}, {"type": "i8", "name": "padY"}], "source": "lane 261216m: 0x960ed4", "lane": "261216m"}
+{"iface": "cIGZWinToolTipMgr", "class": "cGZWinToolTipMgr", "slot": 5, "name": "Shutdown", "ret": "bool", "params": [], "source": "lane 261216m: 0x96112a", "lane": "261216m"}
+{"iface": "cIGZWinToolTipMgr", "class": "cGZWinToolTipMgr", "slot": 6, "name": "DeletingDestructor", "ret": "cGZWinToolTipMgr*", "params": [{"type": "u32", "name": "flags"}], "source": "lane 261216m: 0x960c1a", "lane": "261216m"}

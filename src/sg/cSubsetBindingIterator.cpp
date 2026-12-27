@@ -4,7 +4,7 @@
 #include "game/game.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFixedAllocator.h"
-#include "rz/StaticGetters2.h" // Dispatch8: a string-pool handle's text
+#include "rz/StaticGetters2.h" // ServiceCell::GetText
 
 namespace nGZSceneGraph {
 
@@ -41,7 +41,7 @@ bool cSubsetBindingIterator::IsEqual(const cISubsetBindingIterator *other)
 
 cSubsetBinding *cSubsetBindingIterator::Get(cSubsetBinding *out)
 {
-    out->mName = Dispatch8(const_cast<ServiceCell *>(&mNode->first.cell));
+    out->mName = mNode->first.cell.GetText();
     out->mMaterial = mNode->second.mMaterial.mIndex;
     out->mMask = mNode->second.mMask;
     out->mWord = mNode->second.mWord;

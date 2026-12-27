@@ -1,0 +1,13 @@
+{"iface": "cITSWinProcUCP", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 3, "name": "AsWinProc", "ret": "void*", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 4, "name": "GetWindow", "ret": "void*", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 5, "name": "RefreshPanels", "ret": "bool", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcUCP", "slot": 6, "name": "GetPanelWindow", "ret": "void*", "params": [{"name": "panelId", "type": "u32"}], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcNameSongDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcNameSongDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcNameSongDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcWriteNovelDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcWriteNovelDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}
+{"iface": "cITSWinProcWriteNovelDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "lane 261226zf (annotate)", "lane": "261226zf"}

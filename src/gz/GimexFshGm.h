@@ -8,8 +8,8 @@
 //
 // The original keeps its decoder state in image globals (the stream pointer and bit position, the three DC predictors, the six
 // decoded blocks, the quantiser scale, two clipping tables and an "initialised" flag). Ours keeps the same state in GmState; the
-// tests (tests/gz_gimex_fsh_gm.cpp) set both sides from the same values and compare them after each call. The code and DC tables,
-// the zigzag order and the quantiser matrix are still read from the original image (GameAddress); deriving them is a follow-up.
+// tests (tests/gz_gimex_fsh_gm.cpp) set both sides from the same values and compare them after each call. The codes,
+// the zigzag order and the quantiser matrix are MPEG's: src/gz/GimexFshGmTables.h.
 //
 // Reading past the end: the bit reader loads four bytes at the current byte position (big-endian), so a stream needs three bytes
 // of slack after its last byte; what lies beyond a stream is read as is (the tests pad with fixed bytes).

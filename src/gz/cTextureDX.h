@@ -11,6 +11,12 @@
 // (at most 16), +0x1c the levels (16, or 6 x 16 for the cube: face * 16 + level).
 #include "gz/cSurfaceDX.h"
 
+// The textures' fixed-size pools (operator new / delete) and the cube's LogD3DError source file (the plain texture's
+// is cSurfaceDX.h's 0xd9dcd8).
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x5c>, fec630);
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x19c>, fec898);
+TS2_OWNED_STATIC(const char, d9de40)[];
+
 namespace nGZGraphic4 {
 
 constexpr uint32_t kIidTextureBase = 0x694312a3;
@@ -44,10 +50,10 @@ public:
                                     uint32_t levels) = 0; // 23
     virtual bool CreateDepthStencil(cIDeviceDX *device, uint32_t width, uint32_t height, void *format,
                                     uint32_t levels) = 0; // 24
-    virtual cIImageSurface *GetSurface(uint32_t level) = 0;               // 25
-    virtual cIImageSurface *GetTargetSurface(uint32_t level) = 0;         // 26
-    virtual cIImageSurface *GetLockableSurface(uint32_t level) = 0;       // 27
-    virtual cIImageSurface *GetTargetLockableSurface(uint32_t level) = 0; // 28
+    virtual cILockableSurface *GetSurface(uint32_t level) = 0;               // 25
+    virtual cILockableSurface *GetTargetSurface(uint32_t level) = 0;         // 26
+    virtual cILockableSurface *GetLockableSurface(uint32_t level) = 0;       // 27
+    virtual cILockableSurface *GetTargetLockableSurface(uint32_t level) = 0; // 28
     virtual ~cITexture() = default;                                       // 29
 };
 
@@ -129,9 +135,9 @@ public:
     cMipSurfaceDX *mMips[kSlots] = {};       // +0x1c (counted)
 };
 
-class cTextureDX final : public cTextureBaseDX<cITexture, 1> {
+class cTextureDX : public cTextureBaseDX<cITexture, 1> {
 public:
-    static constexpr uint32_t kPoolRva = 0xfec630;
+    static rz::cRZFastFixedAllocator2<0x5c> &Pool() { return ts2_rva_fec630; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cITexture *__cdecl New(); // the creator 0x163600 (hooked)
@@ -147,9 +153,9 @@ public:
     ~cTextureDX() override = default;
 };
 
-class cCubeTextureDX final : public cTextureBaseDX<cICubeTexture, 6> {
+class cCubeTextureDX : public cTextureBaseDX<cICubeTexture, 6> {
 public:
-    static constexpr uint32_t kPoolRva = 0xfec898;
+    static rz::cRZFastFixedAllocator2<0x19c> &Pool() { return ts2_rva_fec898; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cICubeTexture *__cdecl New(); // the creator 0x1648a0 (hooked)

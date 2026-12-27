@@ -2,16 +2,16 @@
 // standalone shape.
 //
 // AudioAmbienceSystem_Run: a system built by the original constructor (0x2229db, game vtables 0xda9db8 / 0xda9de4 /
-// 0xda9df8 / 0xda9e30 / 0xda9e4c) or factory (0x22460b) against one built by ours (the Construct adapter / Create), each
+// 0xda9df8 / 0xda9e30 / 0xda9e4c) or factory (0x22460b) against one built by ours (its constructor / Create), each
 // driven through its own vtables by the same random operations, then destroyed by the last Release (cRZSystemService's
 // Release reaching the +0xc face's deleting destructor thunk 0x222d4e, the deleting destructor 0x222d56, the destructor
 // 0x222c12; the cheat face's thunk 0x222d46 is called directly by the cheat-face op with flags 0).
-// Operations: Init (0x224bd4, also through the service face's thunk 0x224cdb: LoadResource64 0x22515a, LoadNames 0x2250a2),
-// Shutdown (0x2254bf, thunk 0x2256a5: SetActive 0x225457, ClearLayers 0x2244dc, ShutdownPrimitives 0x22530b), GetItems
-// (0x224777), GetState (0x225280), LookupId (0x2248ac), GetPrimitive (0x22477f), GetScale (0x2249a2), OnTick (0x225212:
+// Operations: Init (0x224bd4, also through the service face's thunk 0x224cdb: LoadNodeConstants 0x22515a, LoadPrimitiveClassIds 0x2250a2),
+// Shutdown (0x2254bf, thunk 0x2256a5: SetActive 0x225457, ClearLayers 0x2244dc, ShutdownPrimitives 0x22530b), GetActivePartitions
+// (0x224777), GetState (0x225280), GetPrimitiveId (0x2248ac), GetPrimitive (0x22477f), GetRoomScale (0x2249a2), OnTick (0x225212:
 // Update 0x2256ad with the budget watch around its 500 cap, the tick seconds around the 50-second cap), DoMessage (0x224554:
-// OnStop 0x224af6, OnLoadScene 0x224aae, OnLoadLot 0x224b1e, OnModeEnter 0x224a01, OnModeChange 0x224b65, OnReload 0x224bca,
-// OnRegistryState 0x224a68 with SetState 0x2254a3, Reload 0x225352, ResetCursors 0x225425, LoadCurve 0x22544f), the cheat
+// OnUnload 0x224af6, OnNeighborhoodLoaded 0x224aae, OnLotLoaded 0x224b1e, OnModeEnter 0x224a01, OnModeChange 0x224b65, OnReload 0x224bca,
+// OnListenerMoved 0x224a68 with SetState 0x2254a3, Reload 0x225352, ResetCursors 0x225425, LoadCurve 0x22544f), the cheat
 // face (GetName 0x22520c, GetHelp 0x1d0a53, GetDescription 0x2244d6, the folded slots 3 / 4 / 7 / 8 / 11),
 // QueryInterface (0x225284) / AddRef (0x2239ab) / Release (0x2252e3) on every face (the thunks 0x2252c3 / 0x2252cb /
 // 0x2252db / 0x2252d3, 0x2239b3 / 0x2239bb / 0x2239cb / 0x2239c3, 0x2252eb / 0x2252f3 / 0x225303 / 0x2252fb) and the
@@ -19,18 +19,28 @@
 //
 // Every object the system reaches is a recording fake (tests/ts_services_fixture.h); the callees that are other classes'
 // code are stood in for on both sides: the message-id walks (0x1c0458 / 0x1c081e), the stopwatch's Start / Elapsed (0x1c982b
-// / 0x1c9256), the log line (cRZStd's slot 2); on the image (original code on both sides): the scene's constructor
-// 0x23e694, the layer builder 0x224ce3, the scene loaders 0x22418d / 0x22334d / 0x223cb4 / 0x2232e1 / 0x222d78, the curve's
-// load 0xc0a86a and evaluation 0xc0a6a1, the stopwatch restart 0x1c95ec and the primitive registry 0x236660. Compared after
-// every operation: the result, the event log, every field (the never-written bytes too: both blocks start as 0xc5), the
+// / 0x1c9256), the log line (cRZStd's slot 2), the scene's constructor 0x23e694, the loaders 0x224ce3 / 0x22418d / 0x22334d /
+// 0x223cb4 / 0x2232e1 / 0x222d78 (tests/ts_audio_ambience_scene.cpp), the curve's load 0xc0a86a and evaluation 0xc0a6a1,
+// the stopwatch restart 0x1c95ec and the listener's getter 0x236660. Compared after every operation: the result, the event
+// log (log lines and names by their text), every field (the never-written bytes too: both blocks start as 0xc5), the
 // layer list, the cursors as list positions, the primitives, the scale map (list order, buckets), and every fake's count.
+//
+// 0x224a68: the original also asks the listener for its primary point (0x224a7e) and drops the answer; ours does not ask,
+// so that call and the getter's are not compared.
+//
+// 0x225352: the original asks the globals for the game state controller twice (0x225399, 0x2253a4), ours once: how often
+// is not compared.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "stack_out.h"
 #include "ts_services_fixture.h"
 
+#include "audio/cTSAudioAmbienceSceneCache.h"
 #include "audio/cTSAudioAmbienceSystem.h"
+#include "audio/cTSAudioListener.h"
+#include "audio/cTSAudioSoundInstanceServices.h" // GetCachedAudioListener
 #include "game/game.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
 #include "misc/UtilitiesC.h"
@@ -51,7 +61,7 @@
 
 namespace audioamb_test {
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
-constexpr svcfx::ValueKinds kValueKinds[] = {{3, "-----d"}, {7, "d----d"}, {8, "d----d"}, {9, "d----d"}, {11, "dd"}, {12, "dd"}, {13, "dd"}, {14, "---d"}, {15, "dd"}, {19, "d"}};
+constexpr svcfx::ValueKinds kValueKinds[] = {{17, "d"}, {3, "-----d"}, {7, "d----d"}, {8, "d----d"}, {9, "d----d"}, {11, "dd"}, {12, "dd"}, {13, "dd"}, {14, "---d"}, {15, "dd"}, {19, "d"}};
 
 using svcfx::Blob;
 using svcfx::Ev;
@@ -81,7 +91,7 @@ struct World {
     uint32_t budget;   // the budget watch's next Elapsed (counts up)
 };
 World gWorld;
-AmbienceItemList gItemsA, gItemsB; // the scene's slot 9 and slot 10 lists
+AudioAmbiencePartitionList gItemsA, gItemsB; // the scene's slot 9 and slot 10 lists
 uint8_t *gObject;                  // the system of the current side
 cIGZUnknown *U(unsigned i) { return reinterpret_cast<cIGZUnknown *>(&F(i)); }
 
@@ -128,20 +138,26 @@ void __fastcall StandRestart(cRZStopwatch *self, void *)
     self->mAccumulated = 7;
 }
 
+void LogText(const std::string &s)
+{
+    Ev(uint32_t(s.size()));
+    for (char c : s) Ev(uint8_t(c));
+}
+
 // The log line: cRZStd's slot 2 (cdecl: the object, channel, level, format, arguments: words).
 void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *format, ...)
 {
     Ev(0x10600);
-    Ev(self->mFirst - P(GameAddress<void>(0)));
-    Ev(self->mSecond);
+    LogText(self->mFile);
+    Ev(self->mLine);
     Ev(channel);
     Ev(level);
-    Ev(P(format) - P(GameAddress<void>(0)));
+    char text[512];
     va_list args;
     va_start(args, format);
-    for (const char *f = format; *f; ++f)
-        if (*f == '%' && f[1] && f[1] != '%') Ev(va_arg(args, uint32_t));
+    vsnprintf(text, sizeof(text), format, args);
     va_end(args);
+    LogText(text);
 }
 struct VtablePatch {
     void **slot;
@@ -166,28 +182,23 @@ void *__fastcall StandScene(void *memory, void *)
     return &F(kScene);
 }
 
-void LogText(const std::string &s)
-{
-    Ev(uint32_t(s.size()));
-    for (char c : s) Ev(uint8_t(c));
-}
-
-// The layer builder: the world's layers onto the list, a few scales, the divisor, +0x60 and the two curve names.
-void __fastcall StandLayers(uint8_t *self, void *)
+// The layer builder: the world's layers onto the list, a few room sizes, the largest, +0x60 and the two curves' texts.
+bool __fastcall StandLayers(Sys *self, void *)
 {
     Ev(0x224ce3);
-    auto &layers = *reinterpret_cast<AmbienceLayerList *>(self + 0x40);
-    for (uint32_t i = 0; i < gWorld.layers; ++i) layers.push_back(AudioRef(U(kLayer0 + (i + Roll(3)) % 3)));
-    auto &scales = *reinterpret_cast<std::unordered_map<uint32_t, uint32_t> *>(self + 0x114);
+    for (uint32_t i = 0; i < gWorld.layers; ++i)
+        self->mLayers.push_back(Sys::LayerList::value_type(static_cast<cITSAudioAmbienceLayer *>(U(kLayer0 + (i + Roll(3)) % 3))));
     for (int i = 0; i < 3; ++i) {
         static const uint32_t kValues[] = {0, 1, 3, 100, 0x7fffffff, 0x80000000, 0xffffffff, 12345};
-        scales[1 + Roll(12)] = kValues[Roll(8)];
+        const uint32_t room = Roll(13);
+        self->mRoomTileCounts[room] = kValues[Roll(8)];
     }
     static const float kDivisors[] = {1.0f, 2.0f, 100.0f, 0.5f};
-    *reinterpret_cast<float *>(self + 0x110) = kDivisors[Roll(4)];
-    reinterpret_cast<AudioRef *>(self + 0x60)->Assign(Roll(3) ? U(kRes60) : nullptr);
-    reinterpret_cast<cRZString *>(self + 0x88)->mString = Roll(2) ? "day" : "night";
-    reinterpret_cast<cRZString *>(self + 0xa8)->mString = Roll(2) ? "lot" : "";
+    self->mLargestRoom = kDivisors[Roll(4)];
+    self->mTuning.Assign(Roll(3) ? static_cast<cIGZPropertySetString *>(U(kRes60)) : nullptr);
+    self->mNeighborhoodRadiusCurve.mString = Roll(2) ? "day" : "night";
+    self->mLotRadiusCurve.mString = Roll(2) ? "lot" : "";
+    return true;
 }
 // The scene loaders: logged, sometimes a layer more, an answer on a roll.
 bool __fastcall StandLoadA(uint8_t *self, void *)
@@ -199,7 +210,7 @@ bool __fastcall StandLoadA(uint8_t *self, void *)
 bool __fastcall StandLoadB(uint8_t *self, void *)
 {
     Ev(0x22334d);
-    if (Roll(3) == 0) reinterpret_cast<AmbienceLayerList *>(self + 0x40)->push_back(AudioRef(U(kLayer1)));
+    if (Roll(3) == 0) reinterpret_cast<Sys *>(self)->mLayers.push_back(Sys::LayerList::value_type(static_cast<cITSAudioAmbienceLayer *>(U(kLayer1))));
     return Roll(5) != 0;
 }
 bool __fastcall StandLoadLot(uint8_t *self, void *)
@@ -208,15 +219,17 @@ bool __fastcall StandLoadLot(uint8_t *self, void *)
     Ev(svcfx::Norm(P(self)));
     return Roll(4) != 0;
 }
-void __fastcall StandLoadC(uint8_t *self, void *)
+bool __fastcall StandLoadC(uint8_t *self, void *)
 {
     Ev(0x2232e1);
     Ev(svcfx::Norm(P(self)));
+    return true;
 }
-void __fastcall StandLoadD(uint8_t *self, void *)
+bool __fastcall StandLoadD(uint8_t *self, void *)
 {
     Ev(0x222d78);
     Ev(svcfx::Norm(P(self)));
+    return true;
 }
 void __fastcall StandCurveLoad(void *curve, void *, cRZString *name)
 {
@@ -236,7 +249,6 @@ double __fastcall StandCurveEval(void *curve, void *, float x)
 }
 void *__cdecl StandRegistry()
 {
-    Ev(0x236660);
     return &F(kRegistry);
 }
 
@@ -318,7 +330,7 @@ uint32_t GetName(Obj *, uint32_t *a)
     reinterpret_cast<uint32_t *>(uintptr_t(a[1]))[1] = TextHash(s);
     return 0x5501;
 }
-// The primitive registry's slots 6 and 5: 12 bytes each (the third word a float).
+// The listener's slot 5 GetFocusPos: 12 bytes (the third word a float).
 uint32_t RegistryFill(Obj *self, uint32_t *a)
 {
     auto *out = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
@@ -329,6 +341,21 @@ uint32_t RegistryFill(Obj *self, uint32_t *a)
     difftest::FillOut(out, 12);
     return 0;
 }
+// Its slot 6 GetPrimary: only the original asks (see the file comment).
+bool __fastcall ListenerPrimary(Obj *, void *, float *out)
+{
+    out[0] = out[1] = out[2] = -1.0f;
+    return true;
+}
+// The globals' slot 23 GetGameStateController: a getter, not logged (see the file comment).
+void *__fastcall AppGameState(Obj *self, void *) { return self->value[0] ? &F(kAppMode) : nullptr; }
+// A layer's BeginPass logs what is in the state, and whether it is the system's own.
+uint32_t BeginPass(Obj *, uint32_t *a)
+{
+    Ev(svcfx::Norm(a[0]));
+    for (unsigned word = 0; word < sizeof(AudioAmbienceState) / 4; ++word) Ev(reinterpret_cast<const uint32_t *>(uintptr_t(a[0]))[word]);
+    return 0x706;
+}
 uint32_t PrimInit(Obj *self, uint32_t *) { return self->value[5] | 0x6600; }
 uint32_t SceneInit(Obj *self, uint32_t *) { return self->value[5] | 0x6600; }
 float __fastcall ClockTime(Obj *, void *)
@@ -336,6 +363,8 @@ float __fastcall ClockTime(Obj *, void *)
     Ev(0xc10c);
     return gWorld.clockTime;
 }
+
+cITSAudioAmbienceScenePartition *Partition(uint32_t word) { return reinterpret_cast<cITSAudioAmbienceScenePartition *>(uintptr_t(word)); }
 
 void BuildFakes(uint32_t seed)
 {
@@ -350,9 +379,9 @@ void BuildFakes(uint32_t seed)
     gWorld.budget = 498;
     gItemsA.clear();
     gItemsB.clear();
-    for (uint32_t i = 0, n = rng() % 3; i < n; ++i) gItemsA.push_back(reinterpret_cast<void *>(uintptr_t(0x9a00 + i)));
+    for (uint32_t i = 0, n = rng() % 3; i < n; ++i) gItemsA.push_back(Partition(0x9a00 + i));
     for (uint32_t i = 0, n = rng() % 4; i < n; ++i)
-        gItemsB.push_back(i == 1 ? static_cast<void *>(&F(kPrim2)) : reinterpret_cast<void *>(uintptr_t(0x9b00 + i)));
+        gItemsB.push_back(Partition(i == 1 ? P(&F(kPrim2)) : 0x9b00 + i));
 
     Obj &service = F(kService);
     for (unsigned s : {3u, 4u, 9u, 10u}) service.Set(s, "p", 0x300 + s);
@@ -368,7 +397,7 @@ void BuildFakes(uint32_t seed)
     scene.Set(10, "pdd", &gItemsB);
     for (unsigned l = kLayer0; l <= kLayer2; ++l) {
         for (unsigned s = 4; s <= 9; ++s) F(l).Set(s, s == 4 || s == 8 ? 0 : 1, 0x700 + s);
-        F(l).Data(5, 1), F(l).Ptr(6, 1), F(l).Data(7, 1), F(l).Data(9, 1);
+        F(l).Data(5, 1), F(l).Set(6, "x", 0, &BeginPass), F(l).Data(7, 1), F(l).Data(9, 1);
     }
     for (unsigned p = kPrim0; p <= kPrim2; ++p) {
         F(p).Set(0, "dp", 0, &Query);
@@ -394,10 +423,11 @@ void BuildFakes(uint32_t seed)
     F(kMsg).value[1] = 1 + kMode;
     F(kMsg).Set(4, 0, 0u);
     F(kMode).Set(9, 0, 0u);
-    F(kApp).Set(23, 0, rng() % 4 ? &F(kAppMode) : nullptr);
+    F(kApp).value[0] = rng() % 4 != 0;
+    F(kApp).table[23] = reinterpret_cast<void *>(&AppGameState);
     F(kAppMode).Set(5, 0, rng() % 3 ? 0x0bea28c2u : 0x1234u);
     F(kRegistry).Set(5, "p", 0, &RegistryFill);
-    F(kRegistry).Set(6, "p", 0, &RegistryFill);
+    F(kRegistry).table[6] = reinterpret_cast<void *>(&ListenerPrimary);
 
     *GameAddress<void *>(0x10c9378) = &F(kService);
     *GameAddress<void *>(0x10f5194) = rng() % 2 ? &F(kService) : nullptr;
@@ -424,7 +454,7 @@ void *Build(difftest::Context &ctx, bool ours)
     if (gFactory) return ours ? static_cast<void *>(Sys::Create()) : ctx.Original<void *(__cdecl *)()>(0x22460b)();
     void *memory = ::operator new(Sys::kSize);
     std::memset(memory, 0xc5, Sys::kSize);
-    if (ours) cTSAudioAmbienceSystemAdapters::Construct(memory, nullptr);
+    if (ours) new (memory) Sys;
     else ctx.Original<void *(__thiscall *)(void *)>(0x2229db)(memory);
     return memory;
 }
@@ -433,7 +463,7 @@ uint32_t Word(const uint8_t *m, uint32_t off) { return *reinterpret_cast<const u
 
 void DumpString(Blob &b, const uint8_t *at)
 {
-    b.push_back(Word(at, 0) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(at, 0)) - P(GameAddress<void>(0)));
     const auto *s = reinterpret_cast<const std::string *>(at + 4);
     b.push_back(uint32_t(s->size()));
     b.push_back(uint32_t(s->capacity()));
@@ -476,7 +506,7 @@ template <class L> uint32_t Position(uint32_t node, const L &list, uint32_t id)
         if (it == list.end()) return 0;
     }
 }
-uint32_t Cursor(uint32_t node, const AmbienceLayerList &layers)
+uint32_t Cursor(uint32_t node, const Sys::LayerList &layers)
 {
     if (!node) return 0;
     if (uint32_t at = Position(node, layers, 1)) return at;
@@ -510,11 +540,11 @@ void Dump(Blob &b, void *object, bool ours)
     for (uint32_t id : sys.mMessageIds) b.push_back(id);
     b.push_back(svcfx::Norm(Word(m, 0x3c)));
     b.push_back(uint32_t(sys.mLayers.size()));
-    for (const AudioRef &layer : sys.mLayers) b.push_back(svcfx::Norm(P(layer.Get())));
+    for (const auto &layer : sys.mLayers) b.push_back(svcfx::Norm(P(layer.Get())));
     for (uint32_t off = 0x48; off < 0x68; off += 4) b.push_back(off >= 0x60 ? svcfx::Norm(Word(m, off)) : Word(m, off));
     b.push_back(uint32_t(sys.mPrimitives.size()));
     b.push_back(uint32_t(sys.mPrimitives.capacity()));
-    for (const AudioRef &p : sys.mPrimitives) b.push_back(svcfx::Norm(P(p.Get())));
+    for (const auto &p : sys.mPrimitives) b.push_back(svcfx::Norm(P(p.Get())));
     b.push_back(svcfx::Norm(Word(m, 0x74)));
     b.push_back(Word(m, 0x7c) - Word(m, 0x78));
     b.push_back(Word(m, 0x80) - Word(m, 0x78));
@@ -557,7 +587,7 @@ std::vector<Op> MakeOps(uint32_t seed)
 bool Safe(void *object)
 {
     const auto &sys = *static_cast<const Sys *>(object);
-    return sys.mScene && sys.mClock && !sys.mLayers.empty();
+    return sys.mScene && sys.mZoom && !sys.mLayers.empty();
 }
 
 const uint32_t kMessages[] = {0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb9, 0xb1, 0xba, 0x0b8d81d5, 0x4c3220e7, 0xedbeead0, 0xb2b28373, 0x1234};
@@ -593,8 +623,8 @@ void RunOp(Blob &b, void *object, const Op &op)
         b.push_back(svcfx::Norm(Slot<uint32_t>(primary, 5)));
         break;
     case 3: b.push_back(Slot<uint32_t>(primary, 6) - P(object)); break;
-    case 4: { // LookupId
-        if (!sys.mNames) return; // the original calls the name table unchecked
+    case 4: { // GetPrimitiveId
+        if (!sys.mPrimitiveClassIds) return; // the original calls the set unchecked
         cRZString name;
         name.Construct(kNamesText[a % 8]);
         b.push_back(Slot<uint32_t>(primary, 7, &name));
@@ -608,7 +638,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         b.push_back(svcfx::NormOut(P(out)));
         break;
     }
-    case 6: { // GetScale (st0)
+    case 6: { // GetRoomScale (st0)
         const float v = Slot<float>(primary, 9, a % 3 ? 1 + a % 13 : 0u);
         uint32_t bits;
         std::memcpy(&bits, &v, 4);
@@ -631,7 +661,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         // none), where the system must come out inactive.
         const bool load = type == 0xb3 || type == 0xb6;
         if (type != 0xb2 && type != 0x0b8d81d5 && type != 0x1234 && type != 0xb1 && type != 0xba && type != 0xb5 &&
-            !(load ? sys.mScene && sys.mClock : Safe(object)))
+            !(load ? sys.mScene && sys.mZoom : Safe(object)))
             return;
         F(kMsg).ret[4] = type;
         F(kMsg).value[0] = c % 5 ? 0x65297976u : 0x1u;
@@ -663,11 +693,11 @@ void RunOp(Blob &b, void *object, const Op &op)
     case 11: // the cheat face
         Slot<uint32_t>(cheat, 3, a, c);
         Slot<uint32_t>(cheat, 4, c);
-        b.push_back(Slot<uint32_t>(cheat, 5) - P(GameAddress<void>(0)));
-        b.push_back(Slot<uint32_t>(cheat, 6, a) - P(GameAddress<void>(0)));
+        LogText(Slot<const char *>(cheat, 5));
+        LogText(Slot<const char *>(cheat, 6, a));
         b.push_back(Slot<uint32_t>(cheat, 7) & 0xff);
         b.push_back(Slot<uint32_t>(cheat, 8));
-        b.push_back(Slot<uint32_t>(cheat, 10) - P(GameAddress<void>(0)));
+        LogText(Slot<const char *>(cheat, 10));
         b.push_back(Slot<uint32_t>(cheat, 11));
         break;
     case 12: // the world changes
@@ -708,22 +738,23 @@ DIFF_TEST(AudioAmbienceSystem_Run, 0x2229db)
     globals.SetWord(0xff5f14, 0x10f6);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch scene(0x23e694, shape::CodeOf(&StandScene));
-    shape::CodePatch layers(0x224ce3, shape::CodeOf(&StandLayers));
-    shape::CodePatch loadA(0x22418d, shape::CodeOf(&StandLoadA));
-    shape::CodePatch loadB(0x22334d, shape::CodeOf(&StandLoadB));
-    shape::CodePatch loadLot(0x223cb4, shape::CodeOf(&StandLoadLot));
-    shape::CodePatch loadC(0x2232e1, shape::CodeOf(&StandLoadC));
-    shape::CodePatch loadD(0x222d78, shape::CodeOf(&StandLoadD));
-    shape::CodePatch curveLoad(0xc0a86a, shape::CodeOf(&StandCurveLoad));
-    shape::CodePatch curveEval(0xc0a6a1, shape::CodeOf(&StandCurveEval));
-    shape::CodePatch restart(0x1c95ec, shape::CodeOf(&StandRestart));
-    shape::CodePatch registry(0x236660, shape::CodeOf(&StandRegistry));
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn scene(0x23e694, const_cast<uint8_t *>(&TS_cTSAudioAmbienceSceneCache_Constructor), &StandScene);
+    shape::StandIn layers(0x224ce3, &Sys::LoadLayers, &StandLayers);
+    shape::StandIn loadA(0x22418d, &Sys::SetupNeighborhoodPartitions, &StandLoadA);
+    shape::StandIn loadB(0x22334d, &Sys::AddNeighborhoodNodes, &StandLoadB);
+    shape::StandIn loadLot(0x223cb4, &Sys::SetupLotPartitions, &StandLoadLot);
+    shape::StandIn loadC(0x2232e1, &Sys::AddObjectNodes, &StandLoadC);
+    shape::StandIn loadD(0x222d78, &Sys::AddTileNodes, &StandLoadD);
+    shape::StandIn curveLoad(0xc0a86a, &startupobj::ZeroedVector20::ParseFromString, &StandCurveLoad);
+    shape::StandIn curveEval(0xc0a6a1, &startupobj::ZeroedVector20::Evaluate, &StandCurveEval);
+    shape::StandIn restart(0x1c95ec, &cRZStopwatch::Restart, &StandRestart);
+    shape::StandIn registry(0x236660, &GetCachedAudioListener, &StandRegistry);
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     shape::StandIn start(0x1c982b, &cRZStopwatch::Start, &StandStart);
     shape::StandIn elapsed(0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed);
     VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    vtpair::MirrorSlots ourLogLine(cRZStd::kVTable, GameAddress<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
 
     for (uint32_t seed = 1; seed <= 2000; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);

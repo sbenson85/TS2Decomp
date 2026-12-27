@@ -138,8 +138,7 @@ public:
         cRZString mPattern;             // +0x2c
     };
     bool mKeepDotDot;                   // +0x4c
-    bool mKeepDot;                      // +0x4d
-    uint8_t mPad4e[2];                  // +0x4e never written
+    bool mKeepDot;                      // +0x4d (+0x4e, +0x4f: padding, never written)
     int32_t mDepth;                     // +0x50 ListFilesBelow's recursion depth
     int32_t mCursorIndex;               // +0x54 -1: no cursor
     std::list<dscan::Entry>::iterator mCursor; // +0x58 the node of mCursorIndex (null before the first)

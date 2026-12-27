@@ -1,4 +1,4 @@
-// cTSWantNode (lane IL): see the header. Property names are the image's strings, read through their pointer cells.
+// cTSWantNode (lane IL): see the header. Property names are internal tokens, kept as literals.
 #include "ts/cTSWantNode.h"
 
 #include "game/game.h"
@@ -11,6 +11,13 @@
 
 #include <cstddef>
 #include <new>
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/cIGZAny.h"
+#include "ifaces/cITSObjectDefinition.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSWantInstance.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSWantSimulator.h"
 
 static_assert(offsetof(cTSWantNode, mRefCount) == 0x04, "mRefCount");
 static_assert(offsetof(cTSWantNode, mNodeId) == 0x18, "mNodeId");
@@ -33,22 +40,19 @@ static_assert(offsetof(cTSWantNode, mDepth) == 0xb8, "mDepth");
 
 namespace {
 
-// Pointer cells of the property names SetProperties reads.
-enum Cell : uint32_t {
-    kNodeIdName = 0x1017308, kWantId = 0x101730c, kSubjectType = 0x1017310, kVisible = 0x1017314,
-    kInheritSubject = 0x1017318, kLifetime = 0x101731c, kAdFrequency = 0x1017320, kRegeneration = 0x1017324,
-    kObjectField = 0x1017328, kIntegerField = 0x101732c, kScoreOverride = 0x1017330, kMinScore = 0x1017334,
-    kMaxScore = 0x1017338, kRelationshipMin = 0x101733c, kRelationshipMax = 0x1017340,
-};
+// The property names SetProperties reads.
+constexpr char kNodeIdName[] = "id", kWantId[] = "wantID", kSubjectType[] = "subjectType", kVisible[] = "visible",
+               kInheritSubject[] = "inheritSubject", kLifetime[] = "lifetime", kAdFrequency[] = "adFrequency",
+               kRegeneration[] = "regeneration", kObjectField[] = "objectField", kIntegerField[] = "integerField",
+               kScoreOverride[] = "scoreOverride", kMinScore[] = "minScore", kMaxScore[] = "maxScore",
+               kRelationshipMin[] = "relationshipMin", kRelationshipMax[] = "relationshipMax";
 constexpr int32_t kSecondsPerHour = 3600;
 constexpr uint32_t kSubjectTypes = 6;       // a subjectType of 6 or more is ignored
 constexpr uint32_t kObjectGuidField = 0x2f; // the data field the object-subject test compares
 
-const char *Text(uint32_t cell) { return *GameAddress<const char *>(cell); }
-
-bool Get(cIGZPropertySetString *set, uint32_t cell, void *value)
+bool Get(cIGZPropertySetString *set, const char *name, void *value)
 {
-    const GZServiceString key(Text(cell));
+    const GZServiceString key(name);
     return set->GetPropertyValue(&key, value);
 }
 
@@ -58,8 +62,11 @@ struct WantSubject {
     int32_t id;      // +4 (subject type 4 compares its low 16 bits)
     int16_t integer; // +8 the value of the integer test
 };
-uint32_t InstanceWantId(void *instance) { return VirtualCall<uint32_t(__thiscall *)(void *), 13>(instance); }
-const WantSubject *Subject(void *instance) { return VirtualCall<const WantSubject *(__thiscall *)(void *), 14>(instance); }
+uint32_t InstanceWantId(void *matched) { return As<ifaces::cITSWantInstance>(matched)->GetGuid(); }
+const WantSubject *Subject(void *matched)
+{
+    return reinterpret_cast<const WantSubject *>(As<ifaces::cITSWantInstance>(matched)->GetParam());
+}
 
 bool Lookup(const std::map<int32_t, bool> &flags, int32_t key)
 {
@@ -183,7 +190,7 @@ void cTSWantNode::SetProperties(cIGZPropertySetString *set)
 {
     // One value local per type, reused from property to property (a failed lookup stores nothing).
     gz::AnyUint32 number(0);
-    AnySint32 signedNumber{GameAddress<void>(gzany::kSint32VTable), 0};
+    gz::AnySint32 signedNumber(0);
     gz::AnyBoolean flag(0);
 
     if (Get(set, kNodeIdName, &number)) mNodeId = number.mValue;
@@ -199,19 +206,16 @@ void cTSWantNode::SetProperties(cIGZPropertySetString *set)
     } else if (cITSWantDefinition *const definition = GetDefinition()) {
         // An out-of-range subject type is ignored; the original still copies the definition's name into a local (an
         // unnamed definition's name is made by that, as GetName does).
-        alignas(4) uint8_t bytes[sizeof(cRZString)];
-        auto *const name = reinterpret_cast<cRZString *>(bytes);
-        name->Construct();
-        name->Assign(*definition->GetName()->AsInterface());
-        name->Destruct();
+        cRZString name;
+        name = *definition->GetName()->AsInterface();
     }
     if (Get(set, kVisible, &flag)) mVisible = flag.mValue;
     if (Get(set, kInheritSubject, &flag)) mInheritSubject = flag.mValue;
     {
         // regeneration: a boolean, or a uint32 (each asked for its type twice, as the original's inlined casts do).
-        const GZServiceString key(Text(kRegeneration));
+        const GZServiceString key(kRegeneration);
         if (void *const value = set->GetProperty(&key)) {
-            const auto type = [value] { return VirtualCall<uint32_t(__thiscall *)(void *), 4>(value); };
+            const auto type = [value] { return As<ifaces::cIGZAny>(value)->GetType(); };
             const uint32_t first = type();
             if (first == gzany::kTypeBoolean) {
                 if (type() == gzany::kTypeBoolean) flag.mValue = static_cast<const uint8_t *>(value)[4];
@@ -248,11 +252,11 @@ int32_t cTSWantNode::GetDepth() { return mDepth; }
 
 cITSWantDefinition *cTSWantNode::GetDefinition()
 {
-    void *const app = GetCachedSingleton();
+    cITSGlobals *const app = TSGlobals();
     if (!app) return nullptr;
-    void *const wants = VirtualCall<void *(__thiscall *)(void *), 4>(app);
+    void *const wants = reinterpret_cast<void *>(app->GetWantFearService());
     if (!wants) return nullptr;
-    return VirtualCall<cITSWantDefinition *(__thiscall *)(void *, uint32_t), 23>(wants, mWantId);
+    return reinterpret_cast<cITSWantDefinition *>(As<ifaces::cITSWantSimulator>(wants)->GetWantDefinition(mWantId));
 }
 
 uint32_t cTSWantNode::GetSubjectType() { return mSubjectType; }
@@ -341,13 +345,14 @@ bool cTSWantNode::Matches(void *instance)
             const int32_t type = Subject(instance)->type;
             if (type == 2) {
                 // An object subject: data field 0x2f of the object (of the one it stands for, if any) must be objectField.
-                void *const objects = VirtualCall<void *(__thiscall *)(void *), 24>(GetCachedSingleton());
-                void *object = VirtualCall<void *(__thiscall *)(void *, int32_t), 14>(objects, Subject(instance)->id);
+                ifaces::GscObjectDefTable *const objects = TSGlobals()->GetObjectDefTable();
+                void *object = objects->FindRecord(static_cast<uint32_t>(Subject(instance)->id));
                 if (!object) return false;
-                if (VirtualCall<void *(__thiscall *)(void *), 27>(object))
-                    object = VirtualCall<void *(__thiscall *)(void *), 27>(object);
-                void *const data = VirtualCall<void *(__thiscall *)(void *), 4>(object);
-                if (VirtualCall<int32_t(__thiscall *)(void *, uint32_t), 3>(data, kObjectGuidField) != objectField)
+                // Asked twice when there is a master, as the original does.
+                if (As<ifaces::cITSObjectSelector>(object)->GetMaster())
+                    object = As<ifaces::cITSObjectSelector>(object)->GetMaster();
+                void *const data = reinterpret_cast<void *>(As<ifaces::cITSObjectSelector>(object)->GetDefinition());
+                if (As<ifaces::cITSObjectDefinition>(data)->GetField(kObjectGuidField) != objectField)
                     return false;
             } else if (type == 3) {
                 return Subject(instance)->id == objectField;

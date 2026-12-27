@@ -11,29 +11,30 @@
 // The orderings table is a 16 x 16 int array on the original's stack; the tries read only entries they wrote.
 #include "gz/GimexFshCluster.h"
 
-#include "game/game.h"
+#include "game/owned.h"
 
 #include <cstring>
+
+// The search's arrays: image globals the original callees read (owned statics, game/owned.h).
+TS2_OWNED_STATIC(double, 10eb3b0)[16][3]; // the weighted colours
+TS2_OWNED_STATIC(double, 10eb530)[16][3]; // the weighted colours less the mean
+TS2_OWNED_STATIC(double, 10eb6b0)[3];     // the mean
+TS2_OWNED_STATIC(double, 10eb6c8)[16][3]; // the distinct weighted colours
+TS2_OWNED_STATIC(double, 10eb848)[16][3]; // the sum, then the average, of the centred colours of each distinct colour
+TS2_OWNED_STATIC(double, 10eb9c8)[16];    // how many colours each distinct colour stands for, then the fraction
+TS2_OWNED_STATIC(double, 10eba48)[3];     // the weights, at least 0
+TS2_OWNED_STATIC(double, 10eba60)[3];     // the lowest value an end point may take (less the mean)
+TS2_OWNED_STATIC(double, 10eba78)[3];     // the highest
+TS2_OWNED_STATIC(double, 10eba90)[3];     // the axis
+TS2_OWNED_STATIC(double, 10ebaa8)[2];     // the error of each pass
+TS2_OWNED_STATIC(double, 10ebab8)[2][2][3]; // the end points each pass found
+TS2_OWNED_STATIC(double, 10ebb18);        // 1 / the number of colours
 
 namespace gimex {
 
 namespace fsh {
 
 namespace {
-
-constexpr uint32_t kScaledRva = 0x10eb3b0;      // [16][3] the weighted colours
-constexpr uint32_t kCentredRva = 0x10eb530;     // [16][3] the weighted colours less the mean
-constexpr uint32_t kMeanRva = 0x10eb6b0;        // [3]
-constexpr uint32_t kUniqueRva = 0x10eb6c8;      // [16][3] the distinct weighted colours
-constexpr uint32_t kAccumulatedRva = 0x10eb848; // [16][3] the sum, then the average, of the centred colours of each distinct colour
-constexpr uint32_t kCountsRva = 0x10eb9c8;      // [16] how many colours each distinct colour stands for, then the fraction
-constexpr uint32_t kWeightsRva = 0x10eba48;     // [3] the weights, at least 0
-constexpr uint32_t kLowerRva = 0x10eba60;       // [3] the lowest value an end point may take (less the mean)
-constexpr uint32_t kUpperRva = 0x10eba78;       // [3]
-constexpr uint32_t kAxisRva = 0x10eba90;        // [3]
-constexpr uint32_t kErrorsRva = 0x10ebaa8;      // [2] the error of each pass
-constexpr uint32_t kResultsRva = 0x10ebab8;     // [2][2][3] the end points each pass found
-constexpr uint32_t kInverseCountRva = 0x10ebb18;
 
 constexpr int32_t kChannels = 3;
 constexpr int32_t kMaxColours = 16;
@@ -65,18 +66,18 @@ struct Tables {
 Tables TablesOf()
 {
     Tables t;
-    t.scaled = reinterpret_cast<double (*)[kChannels]>(GameAddress<double>(kScaledRva));
-    t.centred = reinterpret_cast<double (*)[kChannels]>(GameAddress<double>(kCentredRva));
-    t.mean = GameAddress<double>(kMeanRva);
-    t.unique = reinterpret_cast<double (*)[kChannels]>(GameAddress<double>(kUniqueRva));
-    t.accumulated = reinterpret_cast<double (*)[kChannels]>(GameAddress<double>(kAccumulatedRva));
-    t.counts = GameAddress<double>(kCountsRva);
-    t.weights = GameAddress<double>(kWeightsRva);
-    t.lower = GameAddress<double>(kLowerRva);
-    t.upper = GameAddress<double>(kUpperRva);
-    t.axis = GameAddress<double>(kAxisRva);
-    t.errors = GameAddress<double>(kErrorsRva);
-    t.results = GameAddress<double>(kResultsRva);
+    t.scaled = ts2_rva_10eb3b0;
+    t.centred = ts2_rva_10eb530;
+    t.mean = ts2_rva_10eb6b0;
+    t.unique = ts2_rva_10eb6c8;
+    t.accumulated = ts2_rva_10eb848;
+    t.counts = ts2_rva_10eb9c8;
+    t.weights = ts2_rva_10eba48;
+    t.lower = ts2_rva_10eba60;
+    t.upper = ts2_rva_10eba78;
+    t.axis = ts2_rva_10eba90;
+    t.errors = ts2_rva_10ebaa8;
+    t.results = ts2_rva_10ebab8[0][0];
     return t;
 }
 
@@ -135,7 +136,7 @@ void __cdecl FitColours(ColourFit *fit)
 
     const Tables t = TablesOf();
     const double inverseCount = kOne / static_cast<double>(count);
-    *GameAddress<double>(kInverseCountRva) = inverseCount;
+    ts2_rva_10ebb18 = inverseCount;
     for (int32_t i = 0; i < kChannels; ++i) {
         const double weight = fit->weights[i];
         t.weights[i] = 0.0 > weight ? 0.0 : weight;

@@ -13,14 +13,14 @@
 // The path is the game's: the segment's Init, SetPath, Open (read), its key list (sub slot 45 -> the index's slot 10)
 // through a type filter, OpenRecord (sub slot 37, read) and the record's cIGZIStream face (0x051b11bd), then the
 // reader's ReadRoot with the container's cISGResource face as the root (its slot 8 gives the cIGZPersistResource whose
-// key ReadRoot registers; its slot 3 is Read). The reader is constructed (Construct) with its owned vtable; the
+// key ReadRoot registers; its slot 3 is Read). The reader is an ordinary local; the
 // framework (game global 0x10c9378), its resource manager service and the root COM director with the GMDC and
 // triangle-set factories are stood up by StandUp, which the game's start-up (WinMain, the directors' OnStart) does.
 #include "gmdc_summary.h"
 
 #include "compgeom/TriangleSet.h"
 #include "gz/cGZDBSegmentPackedFile.h"
-#include "gz/cGZPersistResourceManagerShape.h"
+#include "gz/cGZPersistResourceManager.h"
 #include "gz/cGZPersistBinaryReader.h"
 #include "gz/cIGZDBPFIndex.h"
 #include "gz/cIStreamStringBehaviourAdaptor.h"
@@ -105,8 +105,8 @@ bool __fastcall FrameworkGetSystemService(StandIn *self, void *, uint32_t servic
         *ppv = &gSceneGraph;
         return true;
     }
-    if (serviceId != gz::cGZPersistResourceManager::kServiceId) return false;
-    return static_cast<gz::cGZPersistResourceManager *>(self->manager)->QueryInterface(iid, ppv);
+    if (serviceId != cGZPersistResourceManager::kServiceId) return false;
+    return static_cast<cGZPersistResourceManager *>(self->manager)->QueryInterface(iid, ppv);
 }
 
 // The string pool the resource's name goes into (cIStringPool slots 5-8). Our cStringPool (src/sg/cStringPool.cpp) still
@@ -176,7 +176,7 @@ void StandUp()
     gPoolTable[8] = reinterpret_cast<void *>(&PoolText);
     gPool.vtable = gPoolTable;
     framework.vtable = gFrameworkTable;
-    static gz::cGZPersistResourceManager manager;
+    static cGZPersistResourceManager manager;
     // The framework's reference, as the game's service registry holds one: every service query AddRefs the manager and
     // its caller releases it (ReadRoot's RZAutoRef), which without this would reach 0 and delete the static.
     manager.AddRef();
@@ -246,33 +246,32 @@ int main(int argc, char **argv)
     }
 
     // The segment, as the game makes one (operator new 0x1b8, the constructor).
-    auto *file = static_cast<cGZDBSegmentPackedFile *>(::operator new(sizeof(cGZDBSegmentPackedFile)));
-    file->Construct();
+    auto *file = new cGZDBSegmentPackedFile;
     // Our reference (the game's resource manager holds one on every segment it opens): an open record holds the
     // segment as its child, and closing the record releases it, which without ours would delete the segment inside
     // DoCloseRecord, under its own pending-record map.
-    Call<uint32_t(__thiscall *)(void *), 1>(file);
-    auto *segment = reinterpret_cast<SegmentView *>(reinterpret_cast<uint8_t *>(file) + 4);
+    file->AddRef();
+    cGZPersistDBSegment *segment = file;
 
-    alignas(cRZString) uint8_t pathStorage[sizeof(cRZString)];
-    auto *path = reinterpret_cast<cRZString *>(pathStorage);
-    path->Construct(argv[1]);
-    if (!segment->Init() || !segment->SetPath(path) || !segment->Open(1, 0)) {
+    cRZString path(argv[1]);
+    if (!segment->Init() || !segment->SetPath(path) || !segment->Open(true, false)) {
         std::fprintf(stderr, "cannot open %s\n", argv[1]);
         return 1;
     }
 
+    // The segment hands both on untouched to its DBPF index (slot 10), which takes the list as the key vector and
+    // the filter as any object whose slot 3 is IsKeyIncluded.
     cGZDBPFResourceKeyList keys;
-    segment->DoGetResourceKeyList(uint32_t(reinterpret_cast<uintptr_t>(&keys)),
-                                  uint32_t(reinterpret_cast<uintptr_t>(&filter)));
+    segment->GetResourceKeyList(reinterpret_cast<cIGZPersistResourceKeyList *>(&keys),
+                                reinterpret_cast<cIGZPersistResourceKeyFilter *>(&filter));
     std::printf("%s: %u GMDC resources\n", argv[1], unsigned(keys.size()));
     if (keys.empty()) return 1;
     const cGZPersistResourceKey key = keys.front();
     std::printf("GMDC group 0x%08x instance 0x%08x resource 0x%08x\n", unsigned(key.group), unsigned(key.instance),
                 unsigned(key.resource));
 
-    void *record = nullptr;
-    if (!segment->DoOpenRecord(&key.type, &record, 1) || record == nullptr) {
+    cIGZPersistDBRecord *record = nullptr;
+    if (!segment->OpenRecord(key, &record, 1) || record == nullptr) {
         std::fprintf(stderr, "cannot open the record\n");
         return 1;
     }
@@ -283,9 +282,8 @@ int main(int argc, char **argv)
     }
 
     StandUp();
-    alignas(cGZPersistBinaryReader) uint8_t readerStorage[sizeof(cGZPersistBinaryReader)];
-    auto &reader = *reinterpret_cast<cGZPersistBinaryReader *>(readerStorage);
-    reader.Construct();
+    // A local: it is destroyed when main returns. The reference count keeps a balanced AddRef/Release from deleting it.
+    cGZPersistBinaryReader reader;
     reader.mRefCount = 1;
 
     cISGResource *resource = cGeometryDataContainer::Create();
@@ -302,22 +300,20 @@ int main(int argc, char **argv)
     // cIGZIStream wrapped in a cIStreamStringBehaviourAdaptor, so that names are read as the writer wrote them (a packed
     // length and the characters) and not by the record's own GetGZStr, which misreads a name of 32 or more characters.
     // The context is what the factory passes too: the record's child (its segment) queried through the record's slot 15.
-    auto *adaptor = static_cast<cIStreamStringBehaviourAdaptor *>(::operator new(sizeof(cIStreamStringBehaviourAdaptor)));
-    adaptor->Construct(stream);
-    Call<uint32_t(__thiscall *)(void *), 1>(adaptor);
+    auto *adaptor = new cIStreamStringBehaviourAdaptor(static_cast<cIGZIStream *>(stream));
+    adaptor->AddRef();
     void *context = nullptr;
     Call<bool(__thiscall *)(void *, uint32_t, void **), kQueryChildSlot>(record, kContextIid, &context);
-    reader.ReadRoot(resource, adaptor, context);
+    reader.ReadRoot(resource, static_cast<cIGZIStream *>(adaptor), static_cast<cIGZUnknown *>(context));
     if (context != nullptr) Call<uint32_t(__thiscall *)(void *), 2>(context);
-    Call<uint32_t(__thiscall *)(void *), 2>(adaptor);
+    adaptor->Release();
     const auto &container = *static_cast<cGeometryDataContainer *>(static_cast<cIGeometryDataContainer *>(face));
     PrintSummary(container);
     std::printf("summary %s\n", gmdcsum::Summarize(container).Line().c_str());
 
-    reader.DeletingDestructor(0);
     Call<uint32_t(__thiscall *)(void *), 2>(stream);
-    segment->DoCloseRecord(record);
+    segment->CloseRecord(record);
     segment->Close();
-    Call<uint32_t(__thiscall *)(void *), 2>(file); // our reference: the last one, so the segment deletes itself
+    file->Release(); // our reference: the last one, so the segment deletes itself
     return 0;
 }

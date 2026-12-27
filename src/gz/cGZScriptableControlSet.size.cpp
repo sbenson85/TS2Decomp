@@ -20,6 +20,7 @@ cGZScriptableControlSet::~cGZScriptableControlSet()
     mControls.Erase(mControls.mBegin, mControls.mEnd);
 }
 
+// The original tests its allocation for null; ours throws std::bad_alloc from new instead.
 cIGZScriptableControlSet *__cdecl cGZScriptableControlSet::Create() { return new cGZScriptableControlSet; }
 
 bool cGZScriptableControlSet::QueryInterface(uint32_t riid, void **out)
@@ -76,8 +77,9 @@ cIGZUnknown *WindowOf(cIGZScriptableControl *control)
 {
     cIGZUnknown *window = nullptr;
     if (control) {
-        cIGZLegacyControlWindow *legacy = nullptr;
-        if (control->QueryInterface(cIGZLegacyControlWindow::kIID, reinterpret_cast<void **>(&legacy))) {
+        void *face = nullptr;
+        if (control->QueryInterface(cIGZLegacyControlWindow::kIID, &face)) {
+            auto *const legacy = static_cast<cIGZLegacyControlWindow *>(face);
             window = legacy->GetWindow();
             legacy->Release();
         }
@@ -118,8 +120,9 @@ bool cGZScriptableControlSet::Render(void *context)
     const uint32_t count = mControls.Size();
     for (uint32_t i = 0; i < count; ++i) {
         cIGZScriptableControl *const control = mControls.mBegin[i];
-        cIGZRenderControl *render = nullptr;
-        if (control && control->QueryInterface(cIGZRenderControl::kIID, reinterpret_cast<void **>(&render))) {
+        void *face = nullptr;
+        if (control && control->QueryInterface(cIGZRenderControl::kIID, &face)) {
+            auto *const render = static_cast<cIGZRenderControl *>(face);
             render->Render(context);
             render->Release();
         }
@@ -127,13 +130,18 @@ bool cGZScriptableControlSet::Render(void *context)
     return true;
 }
 
+// The controls are tried last to first; the first whose rectangle holds the point and whose own HitTest answers true
+// ends the walk.
+// ORIGINAL-BUG: 0x85c084 always returns false, whatever the controls answered: the handled
+// result only stops the walk and is never passed on.
 bool cGZScriptableControlSet::HitTest(const cGZPoint *point, void *arg)
 {
     bool handled = false;
     for (uint32_t i = mControls.Size(); i-- > 0 && !handled;) {
         cIGZScriptableControl *const control = mControls.mBegin[i];
-        cIGZRenderControl *render = nullptr;
-        if (control && control->QueryInterface(cIGZRenderControl::kIID, reinterpret_cast<void **>(&render))) {
+        void *face = nullptr;
+        if (control && control->QueryInterface(cIGZRenderControl::kIID, &face)) {
+            auto *const render = static_cast<cIGZRenderControl *>(face);
             cGZRect rect;
             if (render->GetRect(&rect) && rect.Contains(*point)) handled = render->HitTest(point, arg);
             render->Release();

@@ -1,7 +1,7 @@
 // Differential test for cITSCASBodyPartSystem slot 4 (0xcf3750, LoadFaceData): the FACE resource load.
 //
 // The world: the system object (0x168 bytes between canaries) with a real records vector (our STL on the allocator
-// service fake) and a heap map header at +0x20 whose erase (0xcdbf10) is a recording stand-in; scripted fakes for
+// service fake) and real offset limits at +0x20, or none; scripted fakes for
 // everything the load reaches:
 //   - the directory list (cTSAppCommonImpl slot 5, 0x1d0c60, ours: stood in on both sides) gets 0..4 directories;
 //   - cRZFile::PathExists (0x1c1242) and cRZFileName's constructor, GetDrivePath and destructor (0x1c7ef4, 0x1c87c7,
@@ -9,7 +9,7 @@
 //   - the persist service (cache 0x10faf6c): slot 3 the resource manager, slot 21 opens a segment (slot 4 its group);
 //   - the manager's slot 39 finds the FACE resource or not (setting the out pointer either way, or not);
 //   - the resource's stream reads scripted uint32s, strings and floats;
-//   - 0xce0b30 (the record adder, original) and the face's slot 64 record their arguments.
+//   - 0xce0b30 (AddRegionPair, stood in on both sides) and the face's slot 64 record their arguments.
 // After each call: the event log (texts as their contents), the records vector, the object's bytes, the allocation log
 // of the allocator service fake, the heap frees and the canaries.
 #include "difftest.h"
@@ -17,6 +17,7 @@
 #include "app/AppDebugger.h"
 #include "app/AppInit.h"
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas_body_part_system_tables.h"
 #include "game/game.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZFileName.h"
@@ -207,11 +208,6 @@ void __fastcall FileNameDestructStand(cRZFileName *self, void *)
     self->mDrive.Destruct();
 }
 
-void __fastcall EraseNames(void *self, void *, void *tree, void *root)
-{
-    gLog.push_back({0xcdbf10, Rel(self), Rel(tree), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(root))});
-}
-
 void __fastcall AddRecordStand(void *self, void *, const char *a, const char *b, const char *c, const char *d)
 {
     Event e{0xce0b30, Rel(self)};
@@ -360,8 +356,6 @@ struct Side {
     const void *systemVt[kSystemSlots];
     const void *system4Vt[kSystem4Slots];
     const void *faceVt[kFaceSlots];
-    TreeHeader::Node namesHead;
-    TreeHeader names;
     Sys *S() { return reinterpret_cast<Sys *>(object); }
 };
 Side gSides[2];
@@ -384,13 +378,12 @@ DIFF_TEST(cTSCASBodyPartSystem_LoadFaceData, 0xcf3750)
     *GameAddress<const void *>(0x10c95d4) = gSvcObject;
     *GameAddress<int32_t>(0x10c95d8) = INT32_MIN;
     *GameAddress<const void *>(0x10faf6c) = gPersist;
-    shape::StandIn dirs(0x1d0c60, &appinit::CommonImplSlot5, &DirectoriesStand);
+    shape::StandIn dirs(0x1d0c60, &appinit::GetAppOptionList, &DirectoriesStand);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &PathExistsStand);
-    shape::StandIn fnCtor(0x1c7ef4, &cRZFileName::Construct, &FileNameConstructStand);
+    shape::StandIn fnCtor(0x1c7ef4, const_cast<uint8_t *>(&cRZFileName_ConstructorPath), &FileNameConstructStand);
     shape::StandIn fnDrive(0x1c87c7, &cRZFileName::GetDrivePath, &DrivePathStand);
-    shape::StandIn fnDtor(0x1c0eb2, &cRZFileName::Destruct, &FileNameDestructStand);
-    shape::CodePatch erase(0xcdbf10, Fn(&EraseNames));
-    shape::CodePatch add(0xce0b30, Fn(&AddRecordStand));
+    shape::StandIn fnDtor(0x1c0eb2, const_cast<uint8_t *>(&cRZFileName_Destructor), &FileNameDestructStand);
+    shape::StandIn add(0xce0b30, &Sys::AddRegionPair, &AddRecordStand);
 
     for (uint32_t seed = 1; seed <= 400; ++seed) {
         gScript = MakeScript(seed);
@@ -413,7 +406,7 @@ DIFF_TEST(cTSCASBodyPartSystem_LoadFaceData, 0xcf3750)
             *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(sys) + 0x4) = s.system4Vt;
             *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(sys) + 0x1c) = s.faceVt;
             gBase = s.object;
-            // The records (null or a vector with 0..4 records, capacity up to 6) and the name map (null or a header).
+            // The records (null or a vector with 0..4 records, capacity up to 6) and the offset limits (or null).
             using Records = std::vector<SurfaceRecord, CasAlloc<SurfaceRecord>>;
             Records *records = nullptr;
             if (rng() % 4) {
@@ -427,12 +420,9 @@ DIFF_TEST(cTSCASBodyPartSystem_LoadFaceData, 0xcf3750)
                 }
             }
             sys->mRecords = records;
-            const uint32_t token = rng() % 1000;
-            s.namesHead = {reinterpret_cast<TreeHeader::Node *>(static_cast<uintptr_t>(0x1110000u + token)),
-                           reinterpret_cast<TreeHeader::Node *>(static_cast<uintptr_t>(0x2220000u + token)),
-                           reinterpret_cast<TreeHeader::Node *>(static_cast<uintptr_t>(0x3330000u + token))};
-            s.names = {&s.namesHead, rng() % 30};
-            sys->mTree20 = rng() % 4 ? &s.names : nullptr;
+            OffsetLimitTable *const limits = rng() % 4 ? new OffsetLimitTable : nullptr;
+            if (limits) bpt::Fill(*limits, rng);
+            sys->mOffsetLimits = limits;
 
             gRunning = gScript;
             gDir = 0;
@@ -457,11 +447,8 @@ DIFF_TEST(cTSCASBodyPartSystem_LoadFaceData, 0xcf3750)
                 d.push_back(static_cast<uint32_t>(records->size()));
                 d.push_back(static_cast<uint32_t>(records->capacity()));
             }
-            d.push_back(sys->mTree20 == nullptr ? 0u : sys->mTree20 == &s.names ? 1u : 2u);
-            d.push_back(s.names.mSize);
-            d.push_back(s.namesHead.mLeft == &s.namesHead);
-            d.push_back(s.namesHead.mParent == &s.namesHead);
-            d.push_back(s.namesHead.mRight == &s.namesHead);
+            d.push_back(sys->mOffsetLimits == limits);
+            d.push_back(limits ? static_cast<uint32_t>(limits->size()) : 0u);
             for (uint32_t off = 0; off < 0x168; ++off) {
                 if (off < 8 || (off >= 0x1c && off < 0x28)) continue; // vtables, the two pointers compared above
                 d.push_back(s.object[off]);
@@ -469,6 +456,7 @@ DIFF_TEST(cTSCASBodyPartSystem_LoadFaceData, 0xcf3750)
             canaries[k] = true;
             for (int i = 0; i < 32; ++i) canaries[k] = canaries[k] && s.front[i] == 0x5a && s.back[i] == 0xa5;
             delete records;
+            delete limits;
         }
         ++ctx.cases;
         if (logs[0] != logs[1]) {

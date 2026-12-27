@@ -10,7 +10,9 @@
 #include "misc/SmallVirtuals.h"      // nGZEvent::cNullEvent::kVTable
 #include "gz/cEventFaces.h"    // nGZEvent::NullEventVTable (the owned word)
 #include "sg/SGBehaviorCopies.h"     // the cell and the registry the game's copies share
+#include "sg/SGEventRecords.h"       // BoundsUpdated, LightDependentAttributesChanged
 #include "sg/SGTreeCode.h"           // NodeTransformChanged
+#include "sg/cIDisplayList.h"
 #include "sg/cLightRefAttributeNameIterator.h"
 #include "sg/cObjectGraphNodeImpl.h" // the subordinate notifications, NewTypeName
 #include "sg/cTransformNode.h"       // node_family
@@ -19,6 +21,7 @@
 
 #include <cfloat>
 #include <new>
+#include <optional>
 
 namespace nGZSceneGraph {
 
@@ -94,7 +97,7 @@ void cLightRefNodeImpl::CopyFrom(cILight *light)
     light->Clone(0, kLightIid, reinterpret_cast<void **>(&mHeld74), nullptr);
 }
 
-void cLightRefNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cLightRefNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     cCompositionTreeNodeImpl::OnEvent(outer, type, arg1, data, sender);
     switch (type) {
@@ -154,7 +157,7 @@ void cLightRefNodeImpl::CloneInto(cICompositionTreeNode *source, cICompositionTr
 {
     cRenderableNodeImpl::CloneInto(source, clone, cloneImpl, mode, context);
     auto *const target = static_cast<cILightRefNode *>(clone);
-    target->SetLightFlag(mFlag7c);
+    target->SetLightFlag(mLightFlag);
     target->SetLight(mLight);
     if (mHeld74) {
         cloneImpl->DropCopy();
@@ -224,7 +227,7 @@ namespace {
 void ReadCopy(cLightRefNodeImpl &impl, ifaces::cIGZPersistReader *reader)
 {
     impl.DropCopy();
-    RawSlot<24, void>(reader, kLightIid, reinterpret_cast<void **>(&impl.mHeld74));
+    As<ifaces::cIGZPersistReader>(reader)->ReadObject(kLightIid, reinterpret_cast<void **>(&impl.mHeld74));
 }
 
 } // namespace
@@ -244,14 +247,14 @@ void cLightRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
             node->SetLight(light);
             if (light) light->Release();
         }
-        mFlag7c = reader->GetUint8();
+        mLightFlag = reader->GetUint8();
         const bool hasCopy = reader->GetBool();
         if (hasCopy && count == 1) ReadCopy(*this, reader);
     } else {
         cILight *light = nullptr;
         reader->GetObjectRef(kLightIid, &light);
         node->SetLight(light);
-        mFlag7c = reader->GetUint8();
+        mLightFlag = reader->GetUint8();
         if (!reader->GetBool()) ReadCopy(*this, reader); // the byte says "no copy"
         if (light) light->Release();
     }
@@ -261,7 +264,7 @@ void cLightRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
 cPersistTypeInfo *cLightRefNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cLightRefNode");
-    out->mWord4 = kTypeWord;
+    out->mTypeId = kTypeWord;
     out->mVersion = kVersion;
     return out;
 }
@@ -273,9 +276,9 @@ void cLightRefNodeImpl::Write(cICompositionTreeNode *outer, ifaces::cIGZPersistW
     if (info.mName) info.mName->Release();
     cRenderableNodeImpl::Write(static_cast<cIBoundedNode *>(outer), writer);
     writer->WriteObjectRef(mLight);
-    writer->SetByte(mFlag7c);
+    writer->SetByte(mLightFlag);
     writer->SetUint8(mHeld74 == nullptr);
-    if (mHeld74) RawSlot<25, void>(writer, mHeld74->GetReferent());
+    if (mHeld74) As<ifaces::cIGZPersistWriter>(writer)->WriteSerialized(mHeld74->GetReferent());
 }
 
 // ---- bounds and hits ----
@@ -357,7 +360,7 @@ bool cLightRefNodeImpl::FirstHitLinear(cICompositionTreeNode *outer, float *t, n
 
 void cLightRefNodeImpl::Draw(cICompositionTreeNode *outer, cViewerView *view, uint32_t planeMask)
 {
-    RawSlot<26, void>(view->mDrawer, outer, planeMask);
+    static_cast<cIDisplayList *>(view->mDrawer)->AddLightNode(outer, planeMask);
 }
 
 void cLightRefNodeImpl::Cull(cICompositionTreeNode *outer, cViewerView *view, uint8_t mask)
@@ -376,7 +379,7 @@ void cLightRefNodeImpl::Cull(cICompositionTreeNode *outer, cViewerView *view, ui
         Inflate(&box, mBoundsInflate);
         if (view->mFrustum.ClassifyBox(&mask, &box, &composed) > 0) return; // wholly outside
     }
-    RawSlot<30, void>(view->mDrawer, light, &composed);
+    static_cast<cIDisplayList *>(view->mDrawer)->AddLight(light, &composed);
 }
 
 // ---- slot 51: the attribute-name range ----
@@ -412,11 +415,52 @@ void *cLightRefNodeImpl::MakeIterator51(void *outRange, uint32_t id)
 
 nGZEvent::cIConnectionManager *&cLightRefNodeBehaviorTraits::EventManagerCell() { return ts2_rva_10f6380; }
 
+namespace {
+
+std::optional<nGZEvent::cEventAttributeMap> gLightRefRegistry;
+
+// The light attributes' events (the game's data 0x106bdc0 to 0x106be50, 0x18 bytes apart), stored as they are.
+const nGZEvent::cEventAttribute kLightAttributeRecords[] = {
+    {cLightRefNodeImpl::kIntensity, "LightDiffuseScale", 0, 0xbb22dd17, 3, 0xc},
+    {cLightRefNodeImpl::kFactor, "LightRelSpecularScale", 0, 0xbb22dd17, 3, 0xc},
+    {cLightRefNodeImpl::kColor, "LightColor", 0, 0x7b5b330c, 3, 0xc},
+    {cLightRefNodeImpl::kFalloff, "LightFalloffRate", 0, 0xbb22dd17, 3, 0xc},
+    {cLightRefNodeImpl::kRange, "LightRange", 0, 0xbb22dd17, 3, 0xc},
+    {cLightRefNodeImpl::kConeAngle, "LightConeAngle", 0, 0xbb22dd17, 3, 0xc},
+    {cLightRefNodeImpl::kConeFalloffAngle, "LightConePenumbra", 0, 0xbb22dd17, 3, 0xc},
+};
+
+} // namespace
+
+// Built on first use. The original runs its holder 0xa606d0 first (on every call, a once byte 0x10f6384 skipping it after
+// the first): the transform family's events (0x257110), then BoundsUpdated (0x106bcd4) and LightDependentAttributesChanged
+// (0x106bda8), each with its last word 4, and the seven light records through this function, whose map (0x10f6374) is
+// made by the first of them as a copy of the transform family's map (0xa57e10). (The holder's 0x13-byte object, kept in
+// the static 0x10f6388, is read by nothing.)
+nGZEvent::cEventAttributeMap *__cdecl cLightRefNodeBehaviorTraits::RegistryFor(uint32_t id,
+                                                                             const nGZEvent::cEventAttribute *attribute)
+{
+    if (!gLightRefRegistry) {
+        cTransformNodeBehaviorTraits::RegisterEvents();
+        gLightRefRegistry.emplace(*TransformNodeEventRegistry());
+        nGZEvent::cEventAttributeMap &map = *gLightRefRegistry;
+        for (nGZEvent::cEventAttribute record : {sgevents::kBoundsUpdated, sgevents::kLightDependentAttributesChanged}) {
+            record.mDataSize = 4;
+            map[record.mId] = record;
+        }
+        for (const nGZEvent::cEventAttribute &record : kLightAttributeRecords) map[record.mId] = record;
+    }
+    if (id != 0) (*gLightRefRegistry)[id] = *attribute;
+    return &*gLightRefRegistry;
+}
+
 nGZEvent::cEventAttributeMap *cLightRefNodeBehaviorTraits::Registry()
 {
     const nGZEvent::cEventAttribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
-    return behavior_copies::LightRefRegistryFor(0, &defaults);
+    return RegistryFor(0, &defaults);
 }
+
+void cLightRefNodeBehaviorTraits::ResetRegistryForTest() { gLightRefRegistry.reset(); }
 
 // ---- cLightRefNode ----
 
@@ -438,7 +482,7 @@ cLightRefNode::~cLightRefNode()
     if (mImpl.mLight) mImpl.SetLight(this, nullptr);
 }
 
-void cLightRefNode::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cLightRefNode::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     Behavior::OnEvent(type, arg1, data, sender);
     mImpl.OnEvent(this, type, arg1, data, sender);
@@ -449,7 +493,7 @@ nGZEvent::cEventAttribute cLightRefNode::GetEventAttribute(uint32_t event)
     const auto found = cLightRefNodeBehaviorTraits::Registry()->find(event);
     if (found == cLightRefNodeBehaviorTraits::Registry()->end()) return nGZEvent::behavior_mt::gMissingRecord;
     nGZEvent::cEventAttribute record = found->second;
-    if (cLightRefNodeImpl::IsLightAttribute(event)) record.mWord08 = mImpl.mLight != nullptr;
+    if (cLightRefNodeImpl::IsLightAttribute(event)) record.mCount = mImpl.mLight != nullptr;
     return record;
 }
 
@@ -481,13 +525,13 @@ void cLightRefNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneCo
     if (clone) clone->Release();
 }
 
-void *cLightRefNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cLightRefNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cLightRefNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cLightRefNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 
 // 92 (0xa63520): the copy let go of, the transform propagated.

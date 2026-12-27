@@ -3,8 +3,8 @@
 // SG_LevelInfo_Construct: both constructors (0xaaff70 default, 0xaafe10 sized) on a buffer with flag 1, every format word
 // from -1 to 10 and widths / heights at 0, 1, the DXT block edges, large and negative; the object's words after the
 // constructor (vtable words aside), then the slots through its own vtables: QueryInterface 0xab2380 (the self iid, the
-// cSGResource iids, others, a null out), slots 13 / 14 0xab0350, 15 / 16 (the flag), the virtual base's records 18 / 19
-// (0xab1c10 / 0xab1bf0), GetTypeInfo 0xab3a30, GetOwnerInfo; then the deleting destructor 0xab01a0 with flag 0 (in place).
+// cSGResource iids, others, a null out), the key's slots 3 / 4 (cGZPersistResource's), 13 / 14 0xab0350,
+// 15 / 16 (the flag), the virtual base's records 18 / 19 (0xab1c10 / 0xab1bf0), GetTypeInfo 0xab3a30, GetOwnerInfo; then the deleting destructor 0xab01a0 with flag 0 (in place).
 //
 // SG_LevelInfo_ReadWrite: a level from each side's factory (the game's 0xab15f0, ours Create), then three rounds of Read
 // 0xab2cf0 and Write 0xab3f10 on generated streams (byte counts 0, small, the threshold 0x1000 and either side of it,
@@ -17,6 +17,7 @@
 #include "impfx.h"
 #include "rz/cRZString.h"
 #include "sg/cLevelInfo.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -31,7 +32,17 @@
 
 using namespace nGZSceneGraph;
 
+extern "C" const uint8_t ts2_cLevelInfo_vftable, ts2_cLevelInfo_resource_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cLevelInfo_vftable=??_7cLevelInfo@nGZSceneGraph@@6BcGZPersistResource@@@")
+#pragma comment(linker, "/alternatename:_ts2_cLevelInfo_resource_vftable=??_7cLevelInfo@nGZSceneGraph@@6BcISGResource@1@@")
+
 namespace {
+
+const vtpair::Entry kVtPairs[] = {
+    {"nGZSceneGraph::cLevelInfo+0", 0xe76444, []() -> const void * { return &ts2_cLevelInfo_vftable; }},
+    {"nGZSceneGraph::cLevelInfo+50", 0xe7648c, []() -> const void * { return &ts2_cLevelInfo_resource_vftable; }},
+};
+REGISTER_VT_PAIRS(kVtPairs);
 
 constexpr uint32_t kFactory = 0xab15f0;
 constexpr uint32_t kCtorDefault = 0xaaff70;
@@ -386,6 +397,13 @@ void Probe(Run &run, uint8_t *o, std::mt19937 &rng)
         if (r && !nullOut)
             for (uint32_t k = before; k < after; ++k) static_cast<cIGZUnknown *>(out)->Release();
     }
+    // The key's slots, which the class has from cGZPersistResource.
+    const uint32_t key[4] = {rng(), rng(), rng(), rng()};
+    run.Add("key set", {Slot<bool>(o, 4, static_cast<const void *>(key))});
+    run.Add("key", {Rd<uint32_t>(o, 0xc), Rd<uint32_t>(o, 0x10), Rd<uint32_t>(o, 0x14), Rd<uint32_t>(o, 0x18)});
+    uint32_t got[4] = {};
+    Slot<void *>(o, 3, static_cast<void *>(got)); // through the hidden result
+    run.Add("GetKey", {got[0], got[1], got[2], got[3]});
     run.Add("slots 13 / 14", {Slot<uint32_t>(o, 13) - P(o), Slot<uint32_t>(o, 14) - P(o)});
     const uint8_t flag = static_cast<uint8_t>(rng());
     Slot<void>(o, 15, flag);
@@ -401,7 +419,7 @@ void Probe(Run &run, uint8_t *o, std::mt19937 &rng)
         info.mName->Release();
         info.mName->Release();
     }
-    run.Add("type info", {info.mWord4, info.mVersion, count}, name);
+    run.Add("type info", {info.mTypeId, info.mVersion, count}, name);
     run.Add("owner info", {Slot<uint32_t>(vb, 6) - P(o)});
 }
 

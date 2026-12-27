@@ -3,6 +3,7 @@
 // argument, the cached singleton C (0x10cc290), the scaling object at +0x20 and the simulator's own
 // vtable go to recording fakes; both sides must make the same calls in the same order and leave the
 // same map contents.
+#include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
 #include "cas_body_part_system.h" // Env: the game allocator and allocator-service cache
@@ -241,14 +242,14 @@ void Build(W *w, uint32_t seed)
     for (int i = 0, n = rng() % 7; i < n; ++i) w->mLevelTables[int32_t(rng() % 6)] = RandomList(rng, 4 + rng() % 5);
     for (int i = 0, n = rng() % 6; i < n; ++i) w->mMap7c[int16_t(rng() % 9)] = {rng(), rng(), rng()};
     for (int i = 0, n = rng() % 6; i < n; ++i) w->mMap84[int32_t(rng() % 19) - 9 - (rng() % 4 ? 0 : 0x10000)] = int32_t(rng());
-    w->mRef20.object = rng() % 2 ? &gRefs[0] : nullptr;
+    w->mInverseInfluenceCurve.object = rng() % 2 ? &gRefs[0] : nullptr;
     w->mRefCount = int32_t(rng() % 4);
     w->mPaused = uint8_t(rng() % 3 ? rng() % 2 : rng());
 }
 
 void Teardown(W *w)
 {
-    w->mRef20.object = nullptr;
+    w->mInverseInfluenceCurve.object = nullptr;
     Destroy(w);
 }
 
@@ -540,29 +541,29 @@ DIFF_TEST(WantSimulator_Find84, 0x48da70)
 DIFF_TEST(WantSimulator_ForwardToSlot34, 0x4918f0)
 {
     using Fn = uint32_t(__thiscall *)(W *, uint32_t, void *);
-    Pair(ctx, "ForwardToSlot34", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
+    Pair(ctx, "RecordWant", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
         const uint32_t a = rng();
-        return CALL_NA(0x4918f0, ForwardToSlot34, a, Person(rng()));
+        return CALL_NA(0x4918f0, RecordWant, a, Person(rng()));
     });
 }
 
 DIFF_TEST(WantSimulator_ForwardPersonToSlot34, 0x491920)
 {
     using Fn = uint32_t(__thiscall *)(W *, void *, void *);
-    Pair(ctx, "ForwardPersonToSlot34", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
+    Pair(ctx, "RecordPersonWant", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
         void *p = Person(rng());
         void *s = Person(rng() + 3);
-        return CALL_NA(0x491920, ForwardPersonToSlot34, p, s);
+        return CALL_NA(0x491920, RecordPersonWant, p, s);
     });
 }
 
 DIFF_TEST(WantSimulator_ForwardPersonToSlot50, 0x496290)
 {
     using Fn = uint32_t(__thiscall *)(W *, void *, uint32_t, uint32_t);
-    Pair(ctx, "ForwardPersonToSlot50", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
+    Pair(ctx, "SetPersonSlotCounts", [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
         void *p = rng() % 4 ? Person(rng()) : nullptr;
         const uint32_t a = rng(), b = rng();
-        const uint32_t r = CALL_NA(0x496290, ForwardPersonToSlot50, p, a, b);
+        const uint32_t r = CALL_NA(0x496290, SetPersonSlotCounts, p, a, b);
         return p ? r : 0; // with no person the original returns eax untouched (undefined)
     });
 }
@@ -637,24 +638,24 @@ void FillForDestruct(W *w, uint32_t seed)
     std::mt19937 rng(seed + 99);
     uint32_t next = 1;
     auto ref = [&]() -> void * { return rng() % 4 ? &gRefs[next++ % 64] : nullptr; };
-    w->mRef1c.object = ref();
-    w->mRef20.object = ref();
+    w->mInfluenceCurve.object = ref();
+    w->mInverseInfluenceCurve.object = ref();
     w->mDefinitions.object = ref();
-    w->mRef90.object = ref();
-    w->mRef94.object = ref();
-    w->mRefC0.object = ref();
-    w->mRefC4.object = ref();
+    w->mWantDefRecordObject.object = ref();
+    w->mWantObject.object = ref();
+    w->mUpdateContext.person = ref();
+    w->mUpdateContext.neighbor = static_cast<ifaces::cITSNeighbor *>(ref());
     for (int i = 0, n = rng() % 5; i < n; ++i)
         w->mRefMap98.emplace(std::piecewise_construct, std::forward_as_tuple(&gRefs[20 + i]), std::forward_as_tuple(&gRefs[40 + i]));
     for (int i = 0, n = rng() % 5; i < n; ++i)
         w->mRefMapA8.emplace(std::piecewise_construct, std::forward_as_tuple(&gRefs[30 + i]), std::forward_as_tuple(rng()));
     for (int i = 0, n = rng() % 4; i < n; ++i) FillRefs(w->mMap50[int16_t(i)], rng, rng() % 4);
-    for (int i = 0, n = rng() % 4; i < n; ++i) FillRefs(w->mMapA0[int16_t(i)], rng, rng() % 4);
+    for (int i = 0, n = rng() % 4; i < n; ++i) FillRefs(w->mOpenChainLinks[reinterpret_cast<const cITSWantNode *>(intptr_t(i))], rng, rng() % 4);
     for (int i = 0, n = rng() % 4; i < n; ++i) w->mPendingSims[i] = int32_t(rng());
-    FillRefs(w->mVec68, rng, rng() % 4);
-    FillRefs(w->mVecD4, rng, rng() % 4);
-    FillRefs(w->mVecE0, rng, rng() % 4);
-    FillRefs(w->mVecEC, rng, rng() % 4);
+    FillRefs(w->mDefaultWants, rng, rng() % 4);
+    FillRefs(w->mPreviousWants, rng, rng() % 4);
+    FillRefs(w->mPreviousFears, rng, rng() % 4);
+    FillRefs(w->mCandidates, rng, rng() % 4);
     for (int i = 0, n = rng() % 3; i < n; ++i) w->mMessageIds.insert(rng());
 }
 constexpr size_t kMaxSizes = 512;
@@ -761,6 +762,12 @@ DIFF_TEST(WantSimulator_ScoreForValue, 0x491aa0)
             t.resize(7);
             t[5] = t[6] = value = int32_t(rng() % 401) - 200;
             for (int i = 0; i < 5; ++i) t[i] = value - 1000 + i;
+            if (rng() % 3 == 0) value += 1 + rng() % 50; // past it: x / 0
+        } else if (rng() % 3 == 0) { // exactly on the threshold of a band with some width
+            std::vector<int32_t> &t = w->mLevelTables[key];
+            t.resize(7);
+            for (int i = 0; i < 7; ++i) t[i] = (i ? t[i - 1] : -300) + 1 + int32_t(rng() % 100);
+            value = t[rng() % 7];
         }
         return uint32_t(CALL_NA(0x491aa0, ScoreForValue, key, value));
     });
@@ -1204,7 +1211,7 @@ W *BuildSim(uint32_t seed)
     gSim = w;
     w->mOptionMask = rng() % 4 ? int32_t(1u << (rng() % 4)) | int32_t(rng() % 2) : int32_t(rng());
     w->mTick = rng() % 50;
-    w->mCurrentSim = uint16_t(rng() % 3 ? 99 : rng());
+    w->mUpdateContext.simId = int16_t(rng() % 3 ? 99 : rng());
     for (int i = 0, n = rng() % 6; i < n; ++i) w->mMap84[int32_t(rng() % 12) - 2] = int32_t(rng() % 7);
     // Pre-existing contents of the sim under test (id 3) that the calls replace, clear or release.
     const int16_t sim = 3;
@@ -1348,8 +1355,8 @@ std::vector<int64_t> Snapshot(W *w)
     for (auto &e : w->mMap50) d.push_back(e.first), DumpRefs(d, e.second);
     d.push_back(w->mMap58.size());
     for (auto &e : w->mMap58) d.push_back(e.first), DumpRefs(d, e.second);
-    d.push_back(w->mCurrentSim), d.push_back(w->mUpdateState);
-    DumpRefs(d, w->mVecEC);
+    d.push_back(w->mUpdateContext.simId), d.push_back(w->mUpdateState);
+    DumpRefs(d, w->mCandidates);
     int64_t current = w->mCurrentStore ? 999 : -1; // 999: points at a store no longer in the table
     for (auto &e : w->mMemoryStores)
         if (e.second && e.second == w->mCurrentStore) current = e.first;
@@ -1368,11 +1375,55 @@ struct Outcome {
     std::vector<uint32_t> log;
 };
 
+// RunUpdate stood in for the functions that wait for updates: a queued sim takes a few calls to come and go, as in the
+// real one, and every call's budget and sim are logged.
+void __fastcall StandRunUpdate(W *w, void *, uint32_t budgetMs, uint32_t simId)
+{
+    Log(905, budgetMs, simId & 0xffff, w->mUpdateState, uint32_t(w->mUpdateContext.simId));
+    if (w->mUpdateState != 0) {
+        if (++w->mUpdateState < 4) return;
+        w->mUpdateState = 0;
+        w->mUpdateContext.simId = 0;
+        return;
+    }
+    auto next = w->mPendingSims.find(int16_t(simId));
+    if (next == w->mPendingSims.end()) next = w->mPendingSims.begin();
+    w->mUpdateState = 1;
+    w->mUpdateContext.simId = next->first;
+    w->mPendingSims.erase(next);
+}
+// Sims waiting for their update (now and then the one under test, 3) and one that may be in progress.
+void PlanUpdate(W *w, std::mt19937 &rng)
+{
+    w->mPendingSims.clear();
+    const int16_t current[] = {0, 3, 5, 99};
+    w->mUpdateContext.simId = current[rng() % 4];
+    w->mUpdateState = w->mUpdateContext.simId ? 1 + rng() % 3 : 0;
+    if (rng() % 2) w->mPendingSims[3] = int32_t(rng() % 4);
+    if (rng() % 2) w->mPendingSims[7] = int32_t(rng() % 4);
+}
+
 // Runs `body(original, sim, rng)` on worlds built from the seed, one per route (tests/ts_want_simulator_shape.h; `routes` 2
 // for functions of other classes, which have no vtable route), and compares each route's outcome with route 0's.
 template <typename Prepare, typename Body>
 void Compare(difftest::Context &ctx, const char *name, uint32_t seeds, Prepare prepare, Body body, int routes = kRoutes)
 {
+    struct CellGuard {
+        difftest::Context &ctx;
+        void *savedGlobals, *savedHolder, *savedPersist, *savedPage;
+        explicit CellGuard(difftest::Context &c)
+            : ctx(c), savedGlobals(*c.image.At<void *>(0x10cc288)), savedHolder(*c.image.At<void *>(0x10cc2a8)),
+              savedPersist(*c.image.At<void *>(0x10faf6c)), savedPage(*c.image.At<void *>(0x1015d5c))
+        {
+        }
+        ~CellGuard()
+        {
+            *ctx.image.At<void *>(0x10cc288) = savedGlobals;
+            *ctx.image.At<void *>(0x10cc2a8) = savedHolder;
+            *ctx.image.At<void *>(0x10faf6c) = savedPersist;
+            *ctx.image.At<void *>(0x1015d5c) = savedPage;
+        }
+    } cellGuard(ctx);
     bpt::Env env(ctx);
     SetupVtables(ctx);
     for (uint32_t seed = 0; seed < seeds; ++seed) {
@@ -1716,13 +1767,14 @@ DIFF_TEST(WantSimulator_ReadSimRecord, 0x492ea0)
 DIFF_TEST(WantSimulator_StoreSimWants, 0x4985e0)
 {
     using Fn = uint8_t(__thiscall *)(W *, uint32_t);
+    shape::StandIn run(0x4880b0, &W::RunUpdate, &pw::StandRunUpdate);
     pw::Compare(
         ctx, "StoreSimWants", 1500,
         [](W *w, std::mt19937 &rng) {
             pw::UseOutStream();
             pw::gStream.errorAt = rng() % 5 == 0 ? rng() % 40 : ~size_t(0);
             if (rng() % 3 != 0) pw::PlantStore(w, 3, rng, 0, rng() % 10);
-            w->mCurrentSim = 99;
+            pw::PlanUpdate(w, rng);
             pw::gCfg.findOk = rng() % 10 != 0;
             pw::gCfg.openOk = rng() % 10 != 0;
             pw::gCfg.qiOk = rng() % 10 != 0;
@@ -1741,9 +1793,8 @@ DIFF_TEST(WantSimulator_StoreSimWants, 0x4985e0)
 // ======================================================================================================
 // Sim lifecycle (lane DR): WantSimContext, RestoreSimWants, SaveAllSims, DeleteSim, ResetMemories, QueueSimUpdate,
 // FlushUpdates. Same worlds as above plus neighbours / live persons per sim (pw::gNbrCfg) and logging fakes for the
-// simulator's slots 6, 7 and 35. RunUpdate (0x4880b0, unreplaced) is never reached: the wait loops need the sim queued
-// or current, and every world keeps mPendingSims free of the sims under test and mCurrentSim on another sim (the
-// RestoreSimWants test sets mCurrentSim to the sim on purpose: that path abandons the update without running it).
+// simulator's slots 6, 7 and 35. The wait loops of StoreSimWants, DeleteSim, ResetMemories and FlushUpdates run against a
+// stand-in for RunUpdate (pw::StandRunUpdate); RunUpdate itself is tested in tests/ts_want_simulator_finale.cpp.
 // ======================================================================================================
 
 DIFF_TEST(WantSimContext_Construct, 0x4854b0)
@@ -1758,11 +1809,10 @@ DIFF_TEST(WantSimContext_Construct, 0x4854b0)
             WantSimContext *r = o ? Orig<Fn>(ctx, 0x4854b0)(&c, arg) : c.Construct(sim);
             const auto *n = reinterpret_cast<pw::FakeNbr *>(c.neighbor);
             const auto *p = static_cast<pw::FakeNbr *>(c.person);
-            uint32_t attributes = c.attributes;
+            uint32_t attributes = reinterpret_cast<uint32_t>(c.attributes);
             if (n && attributes == reinterpret_cast<uint32_t>(n->block)) attributes = 0x5555;
             Log(900, uint32_t(c.simId), n ? n->sim : 99, p ? p->sim : 99, attributes);
             sig = sig * 2 + (r == &c);
-            c.Destruct();
         }
         return sig;
     }, 2);
@@ -1786,8 +1836,8 @@ DIFF_TEST(WantSimulator_RestoreSimWants, 0x493510)
             pw::gCfg.qiOk = rng() % 10 != 0;
             w->mPendingPriority = rng() % 3 ? rng() % 5 : rng();
             w->mUpdateState = rng() % 4;
-            if (rng() % 3 == 0) w->mCurrentSim = 3;
-            if (rng() % 3 == 0) pw::FillRefsFor(w->mVecEC, rng, 0);
+            if (rng() % 3 == 0) w->mUpdateContext.simId = 3;
+            if (rng() % 3 == 0) pw::FillRefsFor(w->mCandidates, rng, 0);
             if (rng() % 2) w->mLifetimeWants[4].object = &pw::gInst[21];
         },
         [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
@@ -1817,6 +1867,7 @@ DIFF_TEST(WantSimulator_SaveAllSims, 0x4952b0)
 DIFF_TEST(WantSimulator_DeleteSim, 0x487be0)
 {
     using Fn = void(__thiscall *)(W *, uint32_t);
+    shape::StandIn run(0x4880b0, &W::RunUpdate, &pw::StandRunUpdate);
     pw::Compare(
         ctx, "DeleteSim", 800,
         [](W *w, std::mt19937 &rng) {
@@ -1826,7 +1877,7 @@ DIFF_TEST(WantSimulator_DeleteSim, 0x487be0)
             }
             if (rng() % 2) pw::PlantStore(w, 5, rng, 6, rng() % 3);
             pw::gCfg.findOk = rng() % 4 != 0;
-            w->mCurrentSim = 99; // RunUpdate not reached
+            pw::PlanUpdate(w, rng);
         },
         [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
             for (int16_t sim : {int16_t(3), int16_t(0), int16_t(4), int16_t(3)}) {
@@ -1840,6 +1891,7 @@ DIFF_TEST(WantSimulator_DeleteSim, 0x487be0)
 DIFF_TEST(WantSimulator_ResetMemories, 0x487a70)
 {
     using Fn = void(__thiscall *)(W *, uint32_t);
+    shape::StandIn run(0x4880b0, &W::RunUpdate, &pw::StandRunUpdate);
     pw::Compare(
         ctx, "ResetMemories", 800,
         [](W *w, std::mt19937 &rng) {
@@ -1849,7 +1901,7 @@ DIFF_TEST(WantSimulator_ResetMemories, 0x487a70)
             }
             pw::gPlan.plantOnRestore = rng() % 2 != 0;
             pw::gPlan.count = rng() % 4;
-            w->mCurrentSim = 99; // RunUpdate not reached
+            pw::PlanUpdate(w, rng);
         },
         [&](bool o, W *w, std::mt19937 &rng) -> uint64_t {
             for (int16_t sim : {int16_t(3), int16_t(0), int16_t(5), int16_t(3)}) {
@@ -1881,12 +1933,15 @@ DIFF_TEST(WantSimulator_QueueSimUpdate, 0x494870)
         });
 }
 
-// Only the idle case can run here (RunUpdate is not isolated): nothing queued, no update in progress. The function is
-// verified by byte match; this case checks the hook's calling convention and that the idle case returns at once.
 DIFF_TEST(WantSimulator_FlushUpdates, 0x48d1e0)
 {
     using Fn = void(__thiscall *)(W *);
-    pw::Compare(ctx, "FlushUpdates", 20, [](W *w, std::mt19937 &) { w->mUpdateState = 0; }, [&](bool o, W *w, std::mt19937 &) -> uint64_t {
+    shape::StandIn run(0x4880b0, &W::RunUpdate, &pw::StandRunUpdate);
+    pw::Compare(ctx, "FlushUpdates", 200, [](W *w, std::mt19937 &rng) {
+        w->mPendingSims.clear();
+        w->mUpdateState = rng() % 4;
+        for (int i = 0, n = rng() % 4; i < n; ++i) w->mPendingSims[int16_t(1 + rng() % 6)] = int32_t(rng() % 4);
+    }, [&](bool o, W *w, std::mt19937 &) -> uint64_t {
         wantshape::Call<Fn>(ctx, w, 0x48d1e0, 0, WANT_ADAPTER(FlushUpdates));
         return 0;
     });

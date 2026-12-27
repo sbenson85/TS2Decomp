@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+struct cTSParticleCollider;
+
 namespace world_plane {
 
 using fx::EffectsTransform;
@@ -44,10 +46,10 @@ public:
     void PrepareState(const PlaneParams *params, const EffectsTransform *transform, const EffectsTransform *placement,
                       PlaneState *state);
     // 0xbdea30, slot 5 (ret 0x18): a move from `from` to `to` that goes into the plane's front (its dot product with the
-    // normal under -1e-5) and meets the plane raised by `radius` times the context's float at +0x4c within the move, at a
+    // normal under -1e-5) and meets the plane raised by `radius` times the collider description's mBounce within the move, at a
     // point inside the parallelogram (an even-odd count of the edges crossed by a ray in the plane's projection on its
     // dominant axis): `to` becomes that point, `normal` the plane's, and the result true; otherwise both untouched.
-    bool Collide(const void *context, const PlaneState *state, float radius, const Vector3 *from, Vector3 *to, Vector3 *normal);
+    bool Collide(const cTSParticleCollider *context, const PlaneState *state, float radius, const Vector3 *from, Vector3 *to, Vector3 *normal);
     // 0xbdf420, slot 6 (ret 0xc): a geometry node (class 0x7ba3838c) with one indexed mesh part (class 0x9bffc10d) holding
     // the corners placed by the state's placement as one group "layer"; `*out` gets the node, counted. Always true.
     bool Draw(uint32_t unused, const PlaneState *state, void **out);

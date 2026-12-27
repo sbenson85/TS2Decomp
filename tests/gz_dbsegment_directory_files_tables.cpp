@@ -5,8 +5,11 @@
 // structurally (list order, contents, bucket first/last per bucket), since node addresses differ between runs.
 #include "code_patch.h"
 #include "difftest.h"
+#include "fuzz_helpers.h"
+#include "vt_pairs.h"
 #include "game/vtable.h"
 #include "gz/cGZDBSegmentDirectoryFiles.h"
+#include "hook/hooks.h"
 #include "rz/DirectoryScan.h"
 #include "rz/PathFileOps.h"
 #include "rz/cRZFile.h"
@@ -18,9 +21,14 @@
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZRandom.h"
 
+// Our ~DirectoryScan as `delete mScan` calls it (directly, not through DirectoryScanAdapters): the stand-ins patch it.
+#pragma comment(linker, "/alternatename:_GZDSFX_ScanDestructor=??1DirectoryScan@@QAE@XZ")
+extern "C" const uint8_t GZDSFX_ScanDestructor;
+
 #include <windows.h>
 
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -31,6 +39,8 @@
 #include <vector>
 
 namespace {
+
+using A = cGZDBSegmentDirectoryFilesAdapters;
 
 constexpr size_t kObjBytes = 0x100;
 constexpr int kRecords = 6;
@@ -44,7 +54,7 @@ struct FakeRecord {
     const void *vtable;   // +0: Release (2), Close (15), Abort (16)
     uint32_t id;          // +4
     const void *faceVt;   // +8: the cIGZPersistDBRecord face; slot 3 returns &key
-    DirResourceKey key;
+    cGZPersistResourceKey key;
     uint8_t pad[0x184 - 0x1c];
     uint32_t access;      // +0x184: the access the record was opened with (2 and 3 write); set by the lane NP tests
 };
@@ -97,9 +107,13 @@ int64_t Id(const void *p)
     return -1;
 }
 
+// An image address as an RVA (a vtable pair's table of ours as the game's it stands for: tests/vt_pairs.h; our two
+// callbacks as the game's functions they replace).
 int64_t Rva(const void *p)
 {
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(gImage));
+    if (p == reinterpret_cast<const void *>(&A::RefreshCallback)) return 0x9a2b90;
+    if (p == reinterpret_cast<const void *>(&A::AddRegisteredExtensions)) return 0x99fb10;
+    return static_cast<int64_t>(vtpair::ToGame(uint32_t(reinterpret_cast<uintptr_t>(p))) - reinterpret_cast<uintptr_t>(gImage));
 }
 
 void Push(int64_t kind, int64_t a = 0, int64_t b = 0)
@@ -109,7 +123,7 @@ void Push(int64_t kind, int64_t a = 0, int64_t b = 0)
     gLog.push_back(b);
 }
 
-void PushKey(const DirResourceKey *k)
+void PushKey(const cGZPersistResourceKey *k)
 {
     gLog.push_back(k->type);
     gLog.push_back(k->group);
@@ -121,6 +135,12 @@ void PushText(const char *s, size_t n)
 {
     gLog.push_back(static_cast<int64_t>(n));
     for (size_t i = 0; i < n; ++i) gLog.push_back(static_cast<uint8_t>(s[i]));
+}
+
+// A message, format or name the code passes: its text (the original's sit in the image, ours are literals).
+void PushCString(const char *s)
+{
+    PushText(s, std::strlen(s));
 }
 
 // Answers of the fakes, set per trial.
@@ -150,19 +170,23 @@ bool __fastcall FakeOpen(void *self, void *, uint32_t a, uint32_t b)
     Push(kOpen, Id(self), (a & 0xff) | ((b & 0xff) << 8));
     return gOpenRets[gOpenCalls++ & 1];
 }
-bool __fastcall FakeSlot17(void *self, void *, const DirResourceKey *key, void *name)
+bool __fastcall FakeSlot17(void *self, void *, const cGZPersistResourceKey *key, void *name)
 {
     Push(kSlot17, Id(self), Id(key));
     PushKey(key);
     // The name is a cRZString the caller made (vtable, std::string, count): give it a text.
-    auto *n = static_cast<DirFileName *>(name);
-    gLog.push_back(Rva(n->vtable));
-    gLog.push_back(static_cast<int64_t>(n->text.size()));
-    if (gRet17) n->text.assign(gNameText);
+    auto *n = static_cast<cRZString *>(name);
+    gLog.push_back(Rva(n->mVTable));
+    gLog.push_back(static_cast<int64_t>(n->mString.size()));
+    if (gRet17) n->mString.assign(gNameText);
     return gRet17;
 }
-void __fastcall FakeLog30(void *self, void *, const char *text) { Push(kLog30, Id(self), Rva(text)); }
-uint8_t __fastcall FakeSlot32(void *self, void *, const DirResourceKey *key, void **out, uint32_t mode)
+void __fastcall FakeLog30(void *self, void *, const char *text)
+{
+    Push(kLog30, Id(self));
+    PushCString(text);
+}
+uint8_t __fastcall FakeSlot32(void *self, void *, const cGZPersistResourceKey *key, void **out, uint32_t mode)
 {
     Push(kSlot32, Id(self), Id(out));
     PushKey(key);
@@ -209,16 +233,16 @@ void __fastcall FakeTimerCallback(void *self, void *, void *fn, void *ctx)
     Push(kTimerCallback, Id(self), Rva(fn));
     gLog.push_back(Id(ctx));
 }
-void __fastcall FakeNsTranslate(void *self, void *, const DirResourceKey *key, DirResourceKey *out)
+void __fastcall FakeNsTranslate(void *self, void *, const cGZPersistResourceKey *key, cGZPersistResourceKey *out)
 {
     Push(kNsTranslate, Id(self), Id(out));
     PushKey(key);
-    *out = DirResourceKey{key->type ^ 0x55u, key->group, key->instance + 1, key->resource};
+    *out = cGZPersistResourceKey{key->type ^ 0x55u, key->group, key->instance + 1, key->resource};
 }
 void __fastcall FakeNsRelease(void *self, void *) { Push(kNsRelease, Id(self)); }
 void __fastcall FakeCacheRelease(void *self, void *) { Push(kCacheRelease, Id(self)); }
 void __fastcall FakeAcRelease(void *self, void *) { Push(kAcRelease, Id(self)); }
-bool __fastcall FakeAc5(void *self, void *, const DirResourceKey *key, void *out, uint32_t ext, void *segment)
+bool __fastcall FakeAc5(void *self, void *, const cGZPersistResourceKey *key, void *out, uint32_t ext, void *segment)
 {
     Push(kAc5, Id(self), Id(out));
     PushKey(key);
@@ -229,12 +253,12 @@ bool __fastcall FakeAc5(void *self, void *, const DirResourceKey *key, void *out
 void __fastcall FakeRecRelease(void *self, void *) { Push(kRecRelease, Id(self)); }
 void __fastcall FakeRecClose(void *self, void *) { Push(kRecClose, Id(self)); }
 void __fastcall FakeRecAbort(void *self, void *) { Push(kRecAbort, Id(self)); }
-const DirResourceKey *__fastcall FakeFaceKey(void *self, void *)
+const cGZPersistResourceKey *__fastcall FakeFaceKey(void *self, void *)
 {
     Push(kFaceKey, Id(self));
     return &reinterpret_cast<FakeRecord *>(static_cast<uint8_t *>(self) - 8)->key;
 }
-bool __fastcall FakeFilter(void *self, void *, const DirResourceKey *key)
+bool __fastcall FakeFilter(void *self, void *, const cGZPersistResourceKey *key)
 {
     Push(kFilter, Id(self));
     PushKey(key);
@@ -248,9 +272,9 @@ void __fastcall FakeFromChar(void *self, void *, const char *data, uint32_t len)
 void __fastcall FakeCopy(void *self, void *, const void *src)
 {
     // src is a cRZString (vtable, std::string, count): a file name in a node, or the path at +0x4c.
-    auto *s = static_cast<const DirFileName *>(src);
-    Push(kCopy, Id(self), Rva(s->vtable));
-    PushText(s->text.data(), s->text.size());
+    auto *s = static_cast<const cRZString *>(src);
+    Push(kCopy, Id(self), Rva(s->mVTable));
+    PushText(s->mString.data(), s->mString.size());
 }
 void __fastcall FakeAppend(void *self, void *, const char *data, uint32_t len)
 {
@@ -260,9 +284,10 @@ void __fastcall FakeAppend(void *self, void *, const char *data, uint32_t len)
 const uint8_t *gFormat2 = nullptr; // the two-number format; its second argument is read only then
 void __cdecl FakeSprintf(void *self, const char *fmt, uint32_t a, uint32_t b)
 {
-    Push(kSprintf, Id(self), Rva(fmt));
+    Push(kSprintf, Id(self));
+    PushCString(fmt);
     gLog.push_back(a);
-    if (reinterpret_cast<const uint8_t *>(fmt) == gFormat2) gLog.push_back(b);
+    if (std::strcmp(fmt, reinterpret_cast<const char *>(gFormat2)) == 0) gLog.push_back(b);
 }
 void __fastcall FakeScanDtor(void *self, void *) { Push(kScanDtor, Id(self)); }
 bool __fastcall FakeIsEmpty(void *self, void *)
@@ -393,7 +418,7 @@ struct ServiceScope {
 // ---- the world ----
 
 struct FileSpec {
-    DirResourceKey key;
+    cGZPersistResourceKey key;
     std::string name;
     std::vector<int> recs; // record indices; -1 is a null record
 };
@@ -414,9 +439,9 @@ const uint32_t kTypes[] = {0x1000, 0x2000};
 const uint32_t kGroups[] = {0x7f000001, 0x7f000002};
 const uint32_t kResources[] = {0, 0, 0x55, 0xa0000000};
 
-DirResourceKey PickKey(std::mt19937 &rng)
+cGZPersistResourceKey PickKey(std::mt19937 &rng)
 {
-    return DirResourceKey{kTypes[rng() % 2], kGroups[rng() % 2], 1 + rng() % 6, kResources[rng() % 4]};
+    return cGZPersistResourceKey{kTypes[rng() % 2], kGroups[rng() % 2], 1 + rng() % 6, kResources[rng() % 4]};
 }
 
 std::string PickName(std::mt19937 &rng)
@@ -427,9 +452,11 @@ std::string PickName(std::mt19937 &rng)
     return s;
 }
 
+// The world's flag bytes (+0x3c, +0x3d, +0x48, +0x49, +0x78..+0x7a, +0xb0..+0xb2) are bools the game only stores as 0 or 1
+// (Init, AutoOpen, the setters); other values are outside what any caller produces.
 uint8_t PickByte(std::mt19937 &rng)
 {
-    static const uint8_t v[] = {0, 0, 1, 1, 2, 0x80};
+    static const uint8_t v[] = {0, 0, 1, 1, 0, 1};
     return v[rng() % 6];
 }
 
@@ -500,6 +527,24 @@ void *Sub()
     return gObj + 4;
 }
 
+// The +4 face as our adapters take it.
+cGZPersistDBSegment *Seg()
+{
+    return reinterpret_cast<cGZPersistDBSegment *>(gObj + 4);
+}
+
+// What our +4 face's table holds at `slot`: our body, or the compiler's adjustor thunk for a slot the +0 face shares.
+void *OurSub(int slot)
+{
+    return static_cast<void *const *>(cGZDBSegmentDirectoryFiles::OwnSegmentVTable())[slot];
+}
+
+// The members the tests build and read in place (private in the class; the arena keeps the game's layout).
+DirProbeMap &Probes() { return *reinterpret_cast<DirProbeMap *>(gObj + 0x1c); }
+DirFileMap &Files() { return *reinterpret_cast<DirFileMap *>(gObj + 0x8c); }
+std::string &PathText() { return *reinterpret_cast<std::string *>(gObj + 0x50); } // the text of the path at +0x4c
+void *&Scan() { return *reinterpret_cast<void **>(gObj + 0x6c); }
+
 void Build(const Spec &s, const Tables &t)
 {
     std::memcpy(gObj, s.fill.data(), kObjBytes);
@@ -526,26 +571,25 @@ void Build(const Spec &s, const Tables &t)
     if (gScan) std::memset(gScan, 0x5a, 0x5c);
     Put<void *>(0x6c, gScan);
 
-    cGZDBSegmentDirectoryFiles *self = Self();
-    new (&self->mPath) std::string(s.path);
-    new (&self->mProbes) DirProbeMap();
-    new (&self->mFiles) DirFileMap();
-    for (auto &p : s.probes) self->mProbes.emplace(p.first, p.second);
+    new (&PathText()) std::string(s.path);
+    new (&Probes()) DirProbeMap();
+    new (&Files()) DirFileMap();
+    for (auto &p : s.probes) Probes().emplace(p.first, p.second);
     for (auto &f : s.files) {
-        auto &e = self->mFiles[f.key];
-        e.name.vtable = gImage + kRZStringVTable;
-        e.name.text = f.name;
-        e.name.refCount = static_cast<uint32_t>(f.name.size()) * 7;
+        auto &e = Files()[f.key];
+        e.name.mVTable = gImage + kRZStringVTable;
+        e.name.mString = f.name;
+        e.name.mRefCount = static_cast<uint32_t>(f.name.size()) * 7;
         for (int r : f.recs) {
             if (r < 0) {
-                e.open.emplace_back(nullptr);
+                e.open.emplace_back(static_cast<cGZDBSDFRecord *>(nullptr));
             } else {
                 FakeRecord &rec = gRecs[r];
                 rec.vtable = gRecTable;
                 rec.id = static_cast<uint32_t>(r);
                 rec.faceVt = gFaceTable;
                 rec.key = f.key;
-                e.open.emplace_back(&rec);
+                e.open.emplace_back(reinterpret_cast<cGZDBSDFRecord *>(&rec)); // the fake as the record our code calls through
             }
         }
     }
@@ -577,10 +621,10 @@ void DumpTable(std::vector<int64_t> &d, size_t at, int kind)
         } else {
             for (int k = 0; k < 4; ++k) d.push_back(reinterpret_cast<uint32_t *>(n + 8)[k]);
             auto *e = reinterpret_cast<DirFileEntry *>(n + 0x18);
-            d.push_back(Rva(e->name.vtable));
-            d.push_back(e->name.refCount);
-            d.push_back(static_cast<int64_t>(e->name.text.size()));
-            for (char c : e->name.text) d.push_back(static_cast<uint8_t>(c));
+            d.push_back(Rva(e->name.mVTable));
+            d.push_back(e->name.mRefCount);
+            d.push_back(static_cast<int64_t>(e->name.mString.size()));
+            for (char c : e->name.mString) d.push_back(static_cast<uint8_t>(c));
             d.push_back(static_cast<int64_t>(e->open.size()));
             for (auto &r : e->open) d.push_back(Id(r.record));
         }
@@ -599,10 +643,9 @@ std::vector<int64_t> Dump()
     std::vector<int64_t> d;
     DumpTable(d, 0x1c, 0);
     DumpTable(d, 0x8c, 1);
-    cGZDBSegmentDirectoryFiles *self = Self();
-    d.push_back(static_cast<int64_t>(self->mPath.size()));
-    for (char c : self->mPath) d.push_back(static_cast<uint8_t>(c));
-    d.push_back(Id(self->mScan));
+    d.push_back(static_cast<int64_t>(PathText().size()));
+    for (char c : PathText()) d.push_back(static_cast<uint8_t>(c));
+    d.push_back(Id(Scan()));
     // Every other byte of the object.
     for (size_t at = 8; at < kObjBytes; ++at) {
         bool table = (at >= 0x1c && at < 0x3c) || (at >= 0x8c && at < 0xac);
@@ -615,11 +658,10 @@ std::vector<int64_t> Dump()
 
 void Teardown()
 {
-    cGZDBSegmentDirectoryFiles *self = Self();
-    std::destroy_at(&self->mFiles);
-    std::destroy_at(&self->mProbes);
-    std::destroy_at(&self->mPath);
-    if (self->mScan) ::operator delete(self->mScan);
+    std::destroy_at(&Files());
+    std::destroy_at(&Probes());
+    std::destroy_at(&PathText());
+    if (Scan()) ::operator delete(Scan());
     gScan = nullptr;
 }
 
@@ -664,19 +706,11 @@ void Compare(difftest::Context &ctx, const char *name, int trial, const Outcome 
     if (a.dump != b.dump || a.dump != c.dump) ctx.Fail("%s #%d: object state differs", name, trial);
 }
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 // A key to look up: mostly one of the world's keys, or a variant of one (other resource, resource 0), or random.
-DirResourceKey PickLookup(std::mt19937 &rng, const Spec &s)
+cGZPersistResourceKey PickLookup(std::mt19937 &rng, const Spec &s)
 {
     if (!s.files.empty() && rng() % 4 != 0) {
-        DirResourceKey k = s.files[rng() % s.files.size()].key;
+        cGZPersistResourceKey k = s.files[rng() % s.files.size()].key;
         switch (rng() % 4) {
         case 0: break;
         case 1: k.resource = 0; break;
@@ -697,13 +731,13 @@ constexpr int kTrials = 600;
 DIFF_TEST(cGZDBSegmentDirectoryFiles_FindEntry, 0x9a0f00)
 {
     InitFakes(ctx);
-    using Fn = void **(__thiscall *)(void *, void **, const DirResourceKey *);
+    using Fn = void **(__thiscall *)(void *, void **, const cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a0f00);
     Tables t = MakeTables(ctx);
     std::mt19937 rng(0xd1f01);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         // The answer is a node: its list position (or -1 for the end) is what is compared.
         auto position = [](void *node) -> uint64_t {
             uint8_t *head = *reinterpret_cast<uint8_t **>(gObj + 0x90);
@@ -725,7 +759,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_FindEntry, 0x9a0f00)
             std::memcpy(&node, &it, sizeof(node));
             return position(node);
         });
-        auto viaAbi = reinterpret_cast<Fn>(Addr(&cGZDBSegmentDirectoryFiles::FindEntry));
+        auto viaAbi = reinterpret_cast<Fn>(MemberAddress<&cGZDBSegmentDirectoryFiles::FindEntry>());
         auto c = Run(s, t, [&] {
             void *out = nullptr;
             void **r = viaAbi(gObj, &out, &key);
@@ -738,13 +772,13 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_FindEntry, 0x9a0f00)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_EraseProbe, 0x9a1df0)
 {
     InitFakes(ctx);
-    using Fn = void(__thiscall *)(void *, const DirResourceKey *);
+    using Fn = void(__thiscall *)(void *, const cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a1df0);
     Tables t = MakeTables(ctx);
     std::mt19937 rng(0xd1f02);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         if (!s.probes.empty() && rng() % 2 == 0) key.instance = s.probes[rng() % s.probes.size()].first;
         auto a = Run(s, t, [&] {
             orig(gObj, &key);
@@ -755,7 +789,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_EraseProbe, 0x9a1df0)
             return 0;
         });
         auto c = Run(s, t, [&] {
-            reinterpret_cast<Fn>(Addr(&cGZDBSegmentDirectoryFiles::EraseProbe))(gObj, &key);
+            reinterpret_cast<Fn>(MemberAddress<&cGZDBSegmentDirectoryFiles::EraseProbe>())(gObj, &key);
             return 0;
         });
         Compare(ctx, "EraseProbe", i, a, b, c);
@@ -776,7 +810,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_ClearFiles, 0x9a2f30)
             return 0;
         });
         auto b = Run(s, t, [&] {
-            cGZDBSegmentDirectoryFiles::ClearFiles(&Self()->mFiles);
+            cGZDBSegmentDirectoryFiles::ClearFiles(&Files());
             return 0;
         });
         auto c = Run(s, t, [&] {
@@ -806,17 +840,17 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_RemoveOpenRecord, 0x9a0d70)
             pick = -1;
         }
         const void *face = pick < 0 ? nullptr : reinterpret_cast<const uint8_t *>(&gRecs[pick]) + 8;
-        auto entry = [&]() -> DirFileEntry * { return &Self()->mFiles.find(s.files[which].key)->second; };
+        auto entry = [&]() -> DirFileEntry * { return &Files().find(s.files[which].key)->second; };
         auto a = Run(s, t, [&] {
             orig(entry(), face);
             return 0;
         });
         auto b = Run(s, t, [&] {
-            entry()->RemoveOpenRecord(face);
+            entry()->RemoveOpenRecord(static_cast<const cIGZPersistDBRecord *>(face));
             return 0;
         });
         auto c = Run(s, t, [&] {
-            reinterpret_cast<Fn>(Addr(&DirFileEntry::RemoveOpenRecord))(entry(), face);
+            reinterpret_cast<Fn>(MemberAddress(&DirFileEntry::RemoveOpenRecord))(entry(), face);
             return 0;
         });
         Compare(ctx, "RemoveOpenRecord", i, a, b, c);
@@ -842,7 +876,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_StartRefreshTimer, 0x9a2b30)
             return 0;
         });
         auto c = Run(s, t, [&] {
-            reinterpret_cast<Fn>(Addr(&cGZDBSegmentDirectoryFiles::StartRefreshTimer))(gObj);
+            reinterpret_cast<Fn>(MemberAddress<&cGZDBSegmentDirectoryFiles::StartRefreshTimer>())(gObj);
             return 0;
         });
         Compare(ctx, "StartRefreshTimer", i, a, b, c);
@@ -854,19 +888,19 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_StartRefreshTimer, 0x9a2b30)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_Shutdown, 0x9a2a60)
 {
     InitFakes(ctx);
-    shape::StandIn scan(0x1c49eb, &DirectoryScanAdapters::Destruct, &FakeScanDtor); // the image's and ours (lane LY)
+    shape::StandIn scan(0x1c49eb, const_cast<uint8_t *>(&GZDSFX_ScanDestructor), &FakeScanDtor); // the image's and ours (lane LY)
     using Fn = bool(__thiscall *)(void *);
     auto orig = ctx.Original<Fn>(0x9a2a60);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[5] = Addr(&cGZDBSegmentDirectoryFiles::Shutdown);
+    routed.primary[5] = reinterpret_cast<void *>(&A::Shutdown);
     Tables thunk = MakeTables(ctx);
-    thunk.sub[4] = Addr(&DirectorySegmentView::ShutdownThunk);
+    thunk.sub[4] = OurSub(4);
     std::mt19937 rng(0xd1f06);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj)); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(Self()->Shutdown()); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::Shutdown(Self(), nullptr)); });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 5)(gObj)); });
         Compare(ctx, "Shutdown", i, a, b, c);
         auto d = Run(s, thunk, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 4)(Sub())); });
@@ -875,45 +909,47 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Shutdown, 0x9a2a60)
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf14, 0x99ed70)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_AddExtension, 0x99ed70)
 {
     InitFakes(ctx);
-    using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
+    using Fn = bool(__thiscall *)(void *, uint32_t, const cIGZString *);
     auto orig = ctx.Original<Fn>(0x99ed70);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[14] = Addr(&cGZDBSegmentDirectoryFiles::Vf14);
+    routed.primary[14] = reinterpret_cast<void *>(&A::AddExtension);
     std::mt19937 rng(0xd1f07);
     for (int i = 0; i < 100; ++i) {
         Spec s = MakeSpec(rng);
-        uint32_t x = rng(), y = rng();
-        gExt3Ret = rng();
+        // The extension is only forwarded (to the map's slot 3); the map answers a bool.
+        uint32_t x = rng();
+        const auto *y = reinterpret_cast<const cIGZString *>(&gStrs[rng() % 4]);
+        gExt3Ret = rng() % 2;
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, x, y)); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(Self()->Vf14(x, y)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::AddExtension(Self(), nullptr, x, *y)); });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 14)(gObj, x, y)); });
-        Compare(ctx, "Vf14", i, a, b, c);
+        Compare(ctx, "AddExtension", i, a, b, c);
     }
 }
 
 DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileName, 0x9a14a0)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, void *);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, void *);
     auto orig = ctx.Original<Fn>(0x9a14a0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[17] = Addr(&cGZDBSegmentDirectoryFiles::GetFileName);
+    routed.primary[17] = reinterpret_cast<void *>(&A::GetFileName);
     std::mt19937 rng(0xd1f08);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         gOpenRets[0] = rng() % 2 == 0;
         gOpenRets[1] = rng() % 2 == 0;
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[0]) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[0])); });
         auto b = Run(s, t, [&] {
-            return static_cast<uint64_t>(Self()->GetFileName(&key, reinterpret_cast<cIGZString *>(&gStrs[0])));
+            return static_cast<uint64_t>(A::GetFileName(Self(), nullptr, &key, reinterpret_cast<cIGZString *>(&gStrs[0])));
         });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 17)(gObj, &key, &gStrs[0]) & 0xff); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 17)(gObj, &key, &gStrs[0])); });
         Compare(ctx, "GetFileName", i, a, b, c);
     }
 }
@@ -921,22 +957,22 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileName, 0x9a14a0)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFilePath, 0x9a1520)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, void *);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, void *);
     auto orig = ctx.Original<Fn>(0x9a1520);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[18] = Addr(&cGZDBSegmentDirectoryFiles::GetFilePath);
+    routed.primary[18] = reinterpret_cast<void *>(&A::GetFilePath);
     std::mt19937 rng(0xd1f09);
     for (int i = 0; i < 300; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         gRet17 = rng() % 3 != 0;
         gNameText = PickName(rng);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[1]) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[1])); });
         auto b = Run(s, t, [&] {
-            return static_cast<uint64_t>(Self()->GetFilePath(&key, reinterpret_cast<cIGZString *>(&gStrs[1])));
+            return static_cast<uint64_t>(A::GetFilePath(Self(), nullptr, &key, reinterpret_cast<cIGZString *>(&gStrs[1])));
         });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 18)(gObj, &key, &gStrs[1]) & 0xff); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 18)(gObj, &key, &gStrs[1])); });
         Compare(ctx, "GetFilePath", i, a, b, c);
     }
 }
@@ -944,11 +980,11 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFilePath, 0x9a1520)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_NewKey, 0x9a1100)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, uint32_t, DirResourceKey *);
+    using Fn = bool(__thiscall *)(void *, uint32_t, cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a1100);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[21] = Addr(&cGZDBSegmentDirectoryFiles::NewKey);
+    routed.primary[21] = reinterpret_cast<void *>(&A::NewKey);
     std::mt19937 rng(0xd1f0a);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
@@ -960,15 +996,15 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_NewKey, 0x9a1100)
         uint32_t type = kTypes[rng() % 2];
         gOpenRets[0] = rng() % 2 == 0;
         gOpenRets[1] = rng() % 2 == 0;
-        DirResourceKey out[3];
+        cGZPersistResourceKey out[3];
         auto runOne = [&](auto call) {
-            out[0] = DirResourceKey{0x11, 0x22, 0x33, 0x77};
+            out[0] = cGZPersistResourceKey{0x11, 0x22, 0x33, 0x77};
             uint64_t r = call() & 0xff;
             return (r << 32) ^ out[0].type ^ (static_cast<uint64_t>(out[0].group) << 8) ^
                    (static_cast<uint64_t>(out[0].instance) << 16) ^ (static_cast<uint64_t>(out[0].resource) << 24);
         };
         auto a = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(orig(gObj, type, out)); }); });
-        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(Self()->NewKey(type, out)); }); });
+        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(A::NewKey(Self(), nullptr, type, out)); }); });
         auto c = Run(s, routed, [&] { return runOne([&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 21)(gObj, type, out)); }); });
         Compare(ctx, "NewKey", i, a, b, c);
     }
@@ -981,7 +1017,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileNames, 0x9a0c80)
     auto orig = ctx.Original<Fn>(0x9a0c80);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[22] = Addr(&cGZDBSegmentDirectoryFiles::GetFileNames);
+    routed.primary[22] = reinterpret_cast<void *>(&A::GetFileNames);
     std::mt19937 rng(0xd1f0b);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
@@ -993,7 +1029,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileNames, 0x9a0c80)
         gOpenRets[1] = rng() % 2 == 0;
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, arg, max)); });
         auto b = Run(s, t, [&] {
-            return static_cast<uint64_t>(Self()->GetFileNames(reinterpret_cast<cIGZString **>(arg), max));
+            return static_cast<uint64_t>(A::GetFileNames(Self(), nullptr, reinterpret_cast<cIGZString **>(arg), max));
         });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 22)(gObj, arg, max)); });
         Compare(ctx, "GetFileNames", i, a, b, c);
@@ -1007,18 +1043,18 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetAutoRefresh, 0x9a2920)
     auto orig = ctx.Original<Fn>(0x9a2920);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[26] = Addr(&cGZDBSegmentDirectoryFiles::SetAutoRefresh);
+    routed.primary[26] = reinterpret_cast<void *>(&A::SetAutoRefresh);
     std::mt19937 rng(0xd1f0c);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
-        static const uint32_t enables[] = {0, 1, 2, 0x100, 0x80};
+        static const uint32_t enables[] = {0, 1, 0x101, 0x100, 0xffffff01}; // a bool: the low byte 0 or 1
         uint32_t enable = enables[rng() % 5];
         static const uint32_t secs[] = {0, 14, 15, 16, 0x80000000, 1000};
         uint32_t seconds = secs[rng() % 6];
         gTimerRunning = rng() % 3 == 0;
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, enable, seconds) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(Self()->SetAutoRefresh(static_cast<uint8_t>(enable), seconds)); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 26)(gObj, enable, seconds) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, enable, seconds)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::SetAutoRefresh(Self(), nullptr, (enable & 0xff) != 0, seconds)); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 26)(gObj, enable, seconds)); });
         Compare(ctx, "SetAutoRefresh", i, a, b, c);
     }
 }
@@ -1026,24 +1062,25 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetAutoRefresh, 0x9a2920)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileNameFromKey, 0x9a2fb0)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, void *, uint32_t);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, void *, uint32_t);
     auto orig = ctx.Original<Fn>(0x9a2fb0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[35] = Addr(&cGZDBSegmentDirectoryFiles::GetFileNameFromKey);
+    routed.primary[35] = reinterpret_cast<void *>(&A::GetFileNameFromKey);
     std::mt19937 rng(0xd1f0d);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         if (rng() % 2 == 0) key.group = s.segOnce;
         uint32_t ext = rng();
         gExtOk = rng() % 3 != 0;
         gAcRet = rng() % 2 == 0;
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[2], ext) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &key, &gStrs[2], ext)); });
         auto b = Run(s, t, [&] {
-            return static_cast<uint64_t>(Self()->GetFileNameFromKey(&key, reinterpret_cast<cIGZString *>(&gStrs[2]), ext));
+            return static_cast<uint64_t>(A::GetFileNameFromKey(Self(), nullptr, &key, reinterpret_cast<cIGZString *>(&gStrs[2]),
+                                                                reinterpret_cast<cIGZString *>(static_cast<uintptr_t>(ext))));
         });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 35)(gObj, &key, &gStrs[2], ext) & 0xff); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 35)(gObj, &key, &gStrs[2], ext)); });
         Compare(ctx, "GetFileNameFromKey", i, a, b, c);
     }
 }
@@ -1053,12 +1090,12 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileNameFromKey, 0x9a2fb0)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_Close, 0x99f980)
 {
     InitFakes(ctx);
-    shape::StandIn scan(0x1c49eb, &DirectoryScanAdapters::Destruct, &FakeScanDtor); // the image's and ours (lane LY)
+    shape::StandIn scan(0x1c49eb, const_cast<uint8_t *>(&GZDSFX_ScanDestructor), &FakeScanDtor); // the image's and ours (lane LY)
     using Fn = bool(__thiscall *)(void *);
     auto orig = ctx.Original<Fn>(0x99f980);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[9] = Addr(&DirectorySegmentView::Close);
+    routed.sub[9] = reinterpret_cast<void *>(&A::Close);
     std::mt19937 rng(0xd1f0e);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
@@ -1068,9 +1105,9 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Close, 0x99f980)
             for (int r : f.recs) if (r >= 0) kept.push_back(r);
             f.recs = kept;
         }
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub()) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(reinterpret_cast<DirectorySegmentView *>(Sub())->Close()); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 9)(Sub()) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub())); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::Close(Seg(), nullptr)); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 9)(Sub())); });
         Compare(ctx, "Close", i, a, b, c);
     }
 }
@@ -1078,20 +1115,19 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Close, 0x99f980)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_TestForRecord, 0x9a0bf0)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a0bf0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[35] = Addr(&DirectorySegmentView::TestForRecord);
+    routed.sub[35] = reinterpret_cast<void *>(&A::DoTestForRecord);
     std::mt19937 rng(0xd1f0f);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         gOpenRets[0] = rng() % 2 == 0;
         gOpenRets[1] = rng() % 2 == 0;
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key)); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->TestForRecord(&key)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::DoTestForRecord(Seg(), nullptr, key)); });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 35)(Sub(), &key)); });
         Compare(ctx, "TestForRecord", i, a, b, c);
     }
@@ -1100,24 +1136,23 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_TestForRecord, 0x9a0bf0)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecord, 0x9a08e0)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, void **, uint32_t);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, void **, uint32_t);
     auto orig = ctx.Original<Fn>(0x9a08e0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[37] = Addr(&DirectorySegmentView::OpenRecord);
+    routed.sub[37] = reinterpret_cast<void *>(&A::DoOpenRecord);
     std::mt19937 rng(0xd1f10);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         uint32_t mode = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : static_cast<uint32_t>(rng() % 8);
         gRet32 = static_cast<uint8_t>(rng() % 2);
         gOpenRets[0] = rng() % 2 == 0;
         gOpenRets[1] = rng() % 2 == 0;
         void **out = reinterpret_cast<void **>(&gOutSlot[1]);
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key, out, mode) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->OpenRecord(&key, out, mode)); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 37)(Sub(), &key, out, mode) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key, out, mode)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::DoOpenRecord(Seg(), nullptr, key, reinterpret_cast<cIGZPersistDBRecord **>(out), mode)); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 37)(Sub(), &key, out, mode)); });
         Compare(ctx, "OpenRecord", i, a, b, c);
     }
 }
@@ -1125,22 +1160,21 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecord, 0x9a08e0)
 DIFF_TEST(cGZDBSegmentDirectoryFiles_CreateNewRecord, 0x99ff20)
 {
     InitFakes(ctx);
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, void **);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, void **);
     auto orig = ctx.Original<Fn>(0x99ff20);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[38] = Addr(&DirectorySegmentView::CreateNewRecord);
+    routed.sub[38] = reinterpret_cast<void *>(&A::DoCreateNewRecord);
     std::mt19937 rng(0xd1f11);
     for (int i = 0; i < 400; ++i) {
         Spec s = MakeSpec(rng);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         if (!s.probes.empty() && rng() % 2 == 0) key.instance = s.probes[rng() % s.probes.size()].first;
         gRet32 = static_cast<uint8_t>(rng() % 2);
         void **out = reinterpret_cast<void **>(&gOutSlot[2]);
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key, out) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->CreateNewRecord(&key, out)); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 38)(Sub(), &key, out) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key, out)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::DoCreateNewRecord(Seg(), nullptr, key, reinterpret_cast<cIGZPersistDBRecord **>(out))); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 38)(Sub(), &key, out)); });
         Compare(ctx, "CreateNewRecord", i, a, b, c);
     }
 }
@@ -1162,7 +1196,8 @@ const void *PickFace(std::mt19937 &rng, const Spec &s)
     return reinterpret_cast<const uint8_t *>(&gRecs[r]) + 8;
 }
 
-template <typename Member> void RunFinish(difftest::Context &ctx, uint32_t rva, int slot, Member member, uint32_t seed,
+using FinishFn = bool(__fastcall *)(cGZPersistDBSegment *, void *, cIGZPersistDBRecord *);
+void RunFinish(difftest::Context &ctx, uint32_t rva, int slot, FinishFn member, uint32_t seed,
                                           const char *name)
 {
     InitFakes(ctx);
@@ -1170,7 +1205,7 @@ template <typename Member> void RunFinish(difftest::Context &ctx, uint32_t rva, 
     auto orig = ctx.Original<Fn>(rva);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[slot] = Addr(member);
+    routed.sub[slot] = reinterpret_cast<void *>(member);
     std::mt19937 rng(seed);
     for (int i = 0; i < kTrials; ++i) {
         Spec s = MakeSpec(rng);
@@ -1180,10 +1215,9 @@ template <typename Member> void RunFinish(difftest::Context &ctx, uint32_t rva, 
         const void *face = PickFace(rng, s);
         gZeroRec = -1;
         if (rng() % 5 == 0) gZeroRec = static_cast<int>((static_cast<const uint8_t *>(face) - 8 - reinterpret_cast<const uint8_t *>(gRecs)) / sizeof(FakeRecord));
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), face) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>((view->*member)(const_cast<void *>(face))); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), slot)(Sub(), face) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), face)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(member(Seg(), nullptr, static_cast<cIGZPersistDBRecord *>(const_cast<void *>(face)))); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), slot)(Sub(), face)); });
         Compare(ctx, name, i, a, b, c);
     }
     gZeroRec = -1;
@@ -1193,12 +1227,12 @@ template <typename Member> void RunFinish(difftest::Context &ctx, uint32_t rva, 
 
 DIFF_TEST(cGZDBSegmentDirectoryFiles_CloseRecord, 0x99fe80)
 {
-    RunFinish(ctx, 0x99fe80, 39, &DirectorySegmentView::CloseRecord, 0xd1f12, "CloseRecord");
+    RunFinish(ctx, 0x99fe80, 39, &A::DoCloseRecord, 0xd1f12, "CloseRecord");
 }
 
 DIFF_TEST(cGZDBSegmentDirectoryFiles_AbortRecord, 0x99fde0)
 {
-    RunFinish(ctx, 0x99fde0, 40, &DirectorySegmentView::AbortRecord, 0xd1f13, "AbortRecord");
+    RunFinish(ctx, 0x99fde0, 40, &A::DoAbortRecord, 0xd1f13, "AbortRecord");
 }
 
 DIFF_TEST(cGZDBSegmentDirectoryFiles_GetResourceKeyList, 0x9a0810)
@@ -1208,7 +1242,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetResourceKeyList, 0x9a0810)
     auto orig = ctx.Original<Fn>(0x9a0810);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[45] = Addr(&DirectorySegmentView::GetResourceKeyList);
+    routed.sub[45] = reinterpret_cast<void *>(&A::DoGetResourceKeyList);
     ServiceScope service(ctx);
     std::mt19937 rng(0xd1f14);
     for (int i = 0; i < 400; ++i) {
@@ -1223,7 +1257,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetResourceKeyList, 0x9a0810)
         auto call = [&](auto invoke) {
             DirKeyVector v;
             v.reserve(reserve);
-            for (size_t k = 0; k < prefill; ++k) v.push_back(DirResourceKey{9, 9, static_cast<uint32_t>(k), 9});
+            for (size_t k = 0; k < prefill; ++k) v.push_back(cGZPersistResourceKey{9, 9, static_cast<uint32_t>(k), 9});
             uint64_t n = invoke(withOut ? &v : nullptr, withFilter ? static_cast<void *>(&gFilter) : nullptr);
             // The vector's contents and capacity go into the log.
             gLog.push_back(static_cast<int64_t>(v.size()));
@@ -1231,11 +1265,11 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetResourceKeyList, 0x9a0810)
             for (auto &k : v) PushKey(&k);
             return n;
         };
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
         auto a = Run(s, t, [&] { return call([&](void *o, void *f) { return static_cast<uint64_t>(orig(Sub(), o, f)); }); });
         auto b = Run(s, t, [&] {
             return call([&](void *o, void *f) {
-                return static_cast<uint64_t>(view->GetResourceKeyList(static_cast<DirKeyVector *>(o), f));
+                return static_cast<uint64_t>(A::DoGetResourceKeyList(Seg(), nullptr, static_cast<cIGZPersistResourceKeyList *>(o),
+                                                                  static_cast<cIGZPersistResourceKeyFilter *>(f)));
             });
         });
         auto c = Run(s, routed, [&] {
@@ -1252,17 +1286,16 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_DeleteSelf, 0x9a0ee0)
     auto orig = ctx.Original<Fn>(0x9a0ee0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[34] = Addr(&DirectorySegmentView::DeleteSelf);
+    routed.sub[34] = reinterpret_cast<void *>(&A::Destroy);
     std::mt19937 rng(0xd1f15);
     for (int i = 0; i < 50; ++i) {
         Spec s = MakeSpec(rng);
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
         auto a = Run(s, t, [&] {
             orig(Sub());
             return 0;
         });
         auto b = Run(s, t, [&] {
-            view->DeleteSelf();
+            A::Destroy(Seg(), nullptr);
             return 0;
         });
         auto c = Run(s, routed, [&] {
@@ -1280,7 +1313,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetPathThunk, 0x1d4505)
     auto orig = ctx.Original<Fn>(0x1d4505);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[12] = Addr(&DirectorySegmentView::SetPathThunk);
+    routed.sub[12] = OurSub(12);
     // The argument is a string; Vf9 asks its slot 8 (empty?) and gives it to the embedded path's slot 16. Here the
     // path's vtable is the game's cRZString one, so the path copies through it; the fake string answers slot 8.
     std::mt19937 rng(0xd1f16);
@@ -1288,10 +1321,9 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetPathThunk, 0x1d4505)
         Spec s = MakeSpec(rng);
         s.state &= ~3u; // otherwise nothing happens
         if (rng() % 3 == 0) s.state |= 1;
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &gStrs[3]) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->SetPathThunk(&gStrs[3])); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 12)(Sub(), &gStrs[3]) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &gStrs[3])); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(reinterpret_cast<Fn>(OurSub(12))(Sub(), &gStrs[3])); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 12)(Sub(), &gStrs[3])); });
         Compare(ctx, "SetPathThunk", i, a, b, c);
     }
 }
@@ -1303,17 +1335,16 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubQueryInterface, 0x9a2687)
     auto orig = ctx.Original<Fn>(0x9a2687);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[0] = Addr(&DirectorySegmentView::QueryInterfaceThunk);
+    routed.sub[0] = OurSub(0);
     static const uint32_t ids[] = {cGZDBSegmentDirectoryFiles::kIdSelf, 1, 0x656b8f0c, 0x856c8cf6, 0};
     std::mt19937 rng(0xd1f17);
     for (int i = 0; i < 100; ++i) {
         Spec s = MakeSpec(rng);
         uint32_t id = rng() % 4 == 0 ? static_cast<uint32_t>(rng()) : ids[rng() % 5];
         void **out = reinterpret_cast<void **>(&gOutSlot[0]);
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
         auto pack = [&](bool r) { return (static_cast<uint64_t>(r) << 40) ^ static_cast<uint64_t>(Id(*out)); };
         auto a = Run(s, t, [&] { *out = nullptr; return pack(orig(Sub(), id, out)); });
-        auto b = Run(s, t, [&] { *out = nullptr; return pack(view->QueryInterfaceThunk(id, out)); });
+        auto b = Run(s, t, [&] { *out = nullptr; return pack(reinterpret_cast<Fn>(OurSub(0))(Sub(), id, out)); });
         auto c = Run(s, routed, [&] { *out = nullptr; return pack(VirtualSlot<Fn>(Sub(), 0)(Sub(), id, out)); });
         Compare(ctx, "SubQueryInterface", i, a, b, c);
     }
@@ -1327,18 +1358,46 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubRelease, 0x9a27d5)
     Tables t = MakeTables(ctx);
     t.sub[34] = reinterpret_cast<void *>(&FakeClose9); // the deleting slot: recorded, nothing deleted
     Tables routed = t;
-    routed.sub[2] = Addr(&DirectorySegmentView::ReleaseThunk);
+    routed.sub[2] = OurSub(2);
     std::mt19937 rng(0xd1f18);
     for (int i = 0; i < 100; ++i) {
         Spec s = MakeSpec(rng);
         static const uint32_t counts[] = {1, 2, 3, 0, 0x80000000};
         uint32_t count = counts[rng() % 5];
         std::memcpy(s.fill.data() + 8, &count, 4);
-        auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub())); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->ReleaseThunk()); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(reinterpret_cast<Fn>(OurSub(2))(Sub())); });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 2)(Sub())); });
         Compare(ctx, "SubRelease", i, a, b, c);
+    }
+}
+
+// AddRef (0x99f310) and its +4 thunk (0x99f31f) are folded with other classes' counters, so neither is hooked; ours
+// come from our own tables (primary slot 1, +4 slot 1) and are compared with the game's on the same object.
+DIFF_TEST(cGZDBSegmentDirectoryFiles_AddRef, 0x99f310)
+{
+    InitFakes(ctx);
+    using Fn = uint32_t(__thiscall *)(void *);
+    auto orig = ctx.Original<Fn>(0x99f310);
+    auto origSub = ctx.Original<Fn>(0x99f31f);
+    auto ours = reinterpret_cast<Fn>(static_cast<void *const *>(cGZDBSegmentDirectoryFiles::OwnVTable())[1]);
+    auto oursSub = reinterpret_cast<Fn>(OurSub(1));
+    Tables t = MakeTables(ctx);
+    Tables routed = MakeTables(ctx);
+    routed.sub[1] = OurSub(1);
+    std::mt19937 rng(0xd1f19);
+    for (int i = 0; i < 100; ++i) {
+        Spec s = MakeSpec(rng);
+        static const uint32_t counts[] = {0, 1, 2, 0x7fffffff, 0xffffffff};
+        uint32_t count = rng() % 2 ? counts[rng() % 5] : static_cast<uint32_t>(rng());
+        std::memcpy(s.fill.data() + 8, &count, 4);
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(ours(gObj)); });
+        auto c = Run(s, t, [&] { return static_cast<uint64_t>(origSub(Sub())); });
+        Compare(ctx, "AddRef", i, a, b, c);
+        auto d = Run(s, t, [&] { return static_cast<uint64_t>(oursSub(Sub())); });
+        auto e = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 1)(Sub())); });
+        Compare(ctx, "SubAddRef", i, a, d, e);
     }
 }
 
@@ -1348,7 +1407,7 @@ namespace {
 
 enum KindNP : int64_t {
     kText5 = 100, kText6, kText7, kExt4, kNs4, kAc3, kAc4, kSlot19, kSlot33, kFwService, kRegister, kListenerRelease,
-    kDirExists,
+    kDirExists, kSlot27,
 };
 
 // A cIGZString fake for the names: slots 5 (ToChar), 6 (Data), 7 (Strlen) record and answer from `text`.
@@ -1391,7 +1450,7 @@ bool __fastcall FakeExt4(void *self, void *, const void *extension, uint32_t *ty
     *type = gExt4Type;
     return gExtOk;
 }
-void __fastcall FakeNs4(void *self, void *, DirResourceKey *in, DirResourceKey *out)
+void __fastcall FakeNs4(void *self, void *, cGZPersistResourceKey *in, cGZPersistResourceKey *out)
 {
     Push(kNs4, Id(self), in == out);
     PushKey(in);
@@ -1404,25 +1463,25 @@ bool __fastcall FakeAc3(void *self, void *, const void *name, void *segment)
     gLog.push_back(Id(segment));
     return gAcRet;
 }
-bool __fastcall FakeAc4(void *self, void *, const DirFileName *path, DirResourceKey *out, void *segment)
+bool __fastcall FakeAc4(void *self, void *, const cRZString *path, cGZPersistResourceKey *out, void *segment)
 {
     Push(kAc4, Id(self), Id(segment));
-    gLog.push_back(Rva(path->vtable));
-    gLog.push_back(path->refCount);
-    PushText(path->text.data(), path->text.size());
-    if (gAcRet) *out = DirResourceKey{0xa1, 0xa2, 0xa3, out->resource};
+    gLog.push_back(Rva(path->mVTable));
+    gLog.push_back(path->mRefCount);
+    PushText(path->mString.data(), path->mString.size());
+    if (gAcRet) *out = cGZPersistResourceKey{0xa1, 0xa2, 0xa3, out->resource};
     return gAcRet;
 }
 bool gRet19 = false;
-bool __fastcall FakeSlot19(void *self, void *, const DirFileName *name, const DirFileName *ext, DirResourceKey *key)
+bool __fastcall FakeSlot19(void *self, void *, const cRZString *name, const cRZString *ext, cGZPersistResourceKey *key)
 {
     Push(kSlot19, Id(self));
-    gLog.push_back(Rva(name->vtable));
-    gLog.push_back(name->refCount);
-    PushText(name->text.data(), name->text.size());
-    gLog.push_back(Rva(ext->vtable));
-    gLog.push_back(ext->refCount);
-    PushText(ext->text.data(), ext->text.size());
+    gLog.push_back(Rva(name->mVTable));
+    gLog.push_back(name->mRefCount);
+    PushText(name->mString.data(), name->mString.size());
+    gLog.push_back(Rva(ext->mVTable));
+    gLog.push_back(ext->mRefCount);
+    PushText(ext->mString.data(), ext->mString.size());
     PushKey(key);
     return gRet19;
 }
@@ -1431,7 +1490,7 @@ bool __fastcall FakeSlot33(void *self, void *)
 {
     // The state and whether the scan object exists when the key list is built.
     Push(kSlot33, Id(self), *reinterpret_cast<uint32_t *>(gObj + 0x44));
-    gLog.push_back(Self()->mScan != nullptr);
+    gLog.push_back(Scan() != nullptr);
     return gRet33;
 }
 bool gListenerOn = false, gRegisterRet = false;
@@ -1442,7 +1501,8 @@ void __fastcall FakeFwService(void *, void *, uint32_t a, uint32_t b, void **out
 }
 bool __fastcall FakeRegister(void *self, void *, const char *name, void *fn, void *context)
 {
-    Push(kRegister, self == &gListener, Rva(name));
+    Push(kRegister, self == &gListener);
+    PushCString(name);
     gLog.push_back(Rva(fn));
     gLog.push_back(Id(context));
     return gRegisterRet;
@@ -1520,11 +1580,11 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_KeyFromFileName, 0x9a15f0)
     InitFakesNP();
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
-    using Fn = bool(__thiscall *)(void *, const void *, const void *, DirResourceKey *);
+    using Fn = bool(__thiscall *)(void *, const void *, const void *, cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a15f0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[19] = Addr(&cGZDBSegmentDirectoryFiles::KeyFromFileName);
+    routed.primary[19] = reinterpret_cast<void *>(&A::KeyFromFileName);
     std::mt19937 rng(0xd1f30);
     for (int i = 0; i < 2000; ++i) {
         Spec s = MakeSpec(rng);
@@ -1539,21 +1599,21 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_KeyFromFileName, 0x9a15f0)
             Put<uint8_t>(0x78, b78);
             Put<uint8_t>(0x79, b79);
             Put<uint8_t>(0x7a, b7a);
-            DirResourceKey out{0x11, 0x22, 0x33, 0x44};
+            cGZPersistResourceKey out{0x11, 0x22, 0x33, 0x44};
             uint64_t r = call(&out) & 0xff;
             gLog.push_back(r);
             PushKey(&out);
             return r;
         };
-        auto a = Run(s, t, [&] { return runOne([&](DirResourceKey *out) { return static_cast<uint64_t>(orig(gObj, &gTexts[0], &gTexts[1], out)); }); });
+        auto a = Run(s, t, [&] { return runOne([&](cGZPersistResourceKey *out) { return static_cast<uint64_t>(orig(gObj, &gTexts[0], &gTexts[1], out)); }); });
         auto b = Run(s, t, [&] {
-            return runOne([&](DirResourceKey *out) {
-                return static_cast<uint64_t>(Self()->KeyFromFileName(reinterpret_cast<const cIGZString *>(&gTexts[0]),
+            return runOne([&](cGZPersistResourceKey *out) {
+                return static_cast<uint64_t>(A::KeyFromFileName(Self(), nullptr, reinterpret_cast<const cIGZString *>(&gTexts[0]),
                                                                      reinterpret_cast<const cIGZString *>(&gTexts[1]), out));
             });
         });
         auto c = Run(s, routed, [&] {
-            return runOne([&](DirResourceKey *out) { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 19)(gObj, &gTexts[0], &gTexts[1], out)); });
+            return runOne([&](cGZPersistResourceKey *out) { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 19)(gObj, &gTexts[0], &gTexts[1], out)); });
         });
         Compare(ctx, "KeyFromFileName", i, a, b, c);
     }
@@ -1572,7 +1632,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_IsResourceFileName, 0x9a1e80)
     Tables t = MakeTables(ctx);
     t.primary[19] = reinterpret_cast<void *>(&FakeSlot19);
     Tables routed = t;
-    routed.primary[20] = Addr(&cGZDBSegmentDirectoryFiles::IsResourceFileName);
+    routed.primary[20] = reinterpret_cast<void *>(&A::IsResourceFileName);
     std::mt19937 rng(0xd1f31);
     static const char *const kDirs[] = {"", "", "C:\\x\\", "a/b/", "..\\"};
     static const char *const kExts[] = {"", ".", ".package", ".x", ".a.b", ".0123456789abcdefXYZ"};
@@ -1581,11 +1641,11 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_IsResourceFileName, 0x9a1e80)
         gTexts[2].text = std::string(kDirs[rng() % 5]) + (rng() % 5 ? PickFileName(rng) : std::string()) + kExts[rng() % 6];
         gRet19 = rng() % 2 == 0;
         gAcRet = rng() % 2 == 0;
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &gTexts[2]) & 0xff); });
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(gObj, &gTexts[2])); });
         auto b = Run(s, t, [&] {
-            return static_cast<uint64_t>(Self()->IsResourceFileName(reinterpret_cast<const cIGZString *>(&gTexts[2])));
+            return static_cast<uint64_t>(A::IsResourceFileName(Self(), nullptr, reinterpret_cast<const cIGZString *>(&gTexts[2])));
         });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 20)(gObj, &gTexts[2]) & 0xff); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 20)(gObj, &gTexts[2])); });
         Compare(ctx, "IsResourceFileName", i, a, b, c);
     }
 }
@@ -1607,9 +1667,9 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Open, 0x9a1fc0)
     Tables t = MakeTables(ctx);
     t.primary[33] = reinterpret_cast<void *>(&FakeSlot33);
     Tables routed = t;
-    routed.primary[6] = Addr(&cGZDBSegmentDirectoryFiles::Open);
+    routed.primary[6] = reinterpret_cast<void *>(&A::Open);
     Tables thunk = t;
-    thunk.sub[5] = Addr(&DirectorySegmentView::OpenThunk);
+    thunk.sub[5] = OurSub(5);
     std::mt19937 rng(0xd1f32);
     for (int i = 0; i < 1500; ++i) {
         Spec s = MakeSpec(rng);
@@ -1617,7 +1677,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Open, 0x9a1fc0)
         s.state = states[rng() % 7];
         if (rng() % 3 == 0) s.flag3C = 1;
         if (rng() % 3 == 0) s.path.clear();
-        static const uint32_t args[] = {0, 0, 1, 1, 0x80, 0x100, 0x1ff};
+        static const uint32_t args[] = {0, 0, 1, 1, 0x101, 0x100, 0xffffff01}; // bools: the low byte 0 or 1
         const uint32_t read = args[rng() % 7], write = args[rng() % 7];
         const uint8_t b3d = rng() % 2 ? PickByte(rng) : 0;
         gDirExists = rng() % 2 == 0;
@@ -1632,21 +1692,21 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Open, 0x9a1fc0)
             uint64_t r = call() & 0xff;
             *framework = savedFramework;
             gLog.push_back(r);
-            void *scan = Self()->mScan;
+            void *scan = Scan();
             if (scan != gScan) {
                 // Built here: the directory text (the cRZString at +0xc of the scan), then destroyed.
-                auto *dir = reinterpret_cast<DirFileName *>(static_cast<uint8_t *>(scan) + 0xc);
-                gLog.push_back(Rva(dir->vtable));
-                PushText(dir->text.data(), dir->text.size());
+                auto *dir = reinterpret_cast<cRZString *>(static_cast<uint8_t *>(scan) + 0xc);
+                gLog.push_back(Rva(dir->mVTable));
+                PushText(dir->mString.data(), dir->mString.size());
                 DirectoryScanAdapters::Destruct(static_cast<DirectoryScan *>(scan), nullptr);
                 ::operator delete(scan, 0x5c);
-                Self()->mScan = gScan;
+                Scan() = gScan;
             }
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(orig(gObj, read, write)); }); });
         auto b = Run(s, t, [&] {
-            return runOne([&] { return static_cast<uint64_t>(Self()->Open(static_cast<uint8_t>(read), static_cast<uint8_t>(write))); });
+            return runOne([&] { return static_cast<uint64_t>(A::Open(Self(), nullptr, (read & 0xff) != 0, (write & 0xff) != 0)); });
         });
         auto c = Run(s, routed, [&] { return runOne([&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 6)(gObj, read, write)); }); });
         Compare(ctx, "Open", i, a, b, c);
@@ -1654,6 +1714,109 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Open, 0x9a1fc0)
         auto e = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(ctx.Original<Fn>(0x1d3f3b)(Sub(), read, write)); }); });
         Compare(ctx, "OpenThunk", i, a, d, e);
     }
+}
+
+// ---- the two callbacks (lane 261205c): their addresses are only passed as data by StartRefreshTimer and Open ----
+
+namespace {
+
+bool __fastcall FakeRefresh27(void *self, void *)
+{
+    Push(kSlot27, Id(self));
+    return true;
+}
+
+// The map's slot 3 for AddRegisteredExtensions: the extension is a cRZString each side builds on its own stack, so its
+// text is recorded rather than its address.
+uint32_t __fastcall FakeExt3Text(void *self, void *, uint32_t type, const cRZString *extension)
+{
+    Push(kExt3, Id(self), type);
+    PushText(extension->mString.data(), extension->mString.size());
+    return gExt3Ret;
+}
+
+std::string PickExtensionList(std::mt19937 &rng)
+{
+    static const char *const kTypeTexts[] = {"0", "1", "7ab50e44", "856DDBAC", "ffffffff", "zz", "", " 2"};
+    static const char *const kExts[] = {"bmp", "TGA", " png ", "", "x.y", "dds:filenameasinstanceid",
+                                        "JPG:FileNameAsInstanceID", "a:b", ":filenameasinstanceid"};
+    std::string list;
+    const int n = static_cast<int>(rng() % 5);
+    for (int k = 0; k < n; ++k) {
+        if (k) list += rng() % 4 == 0 ? ", " : ",";
+        if (rng() % 6 == 0) continue; // an empty item ends the list
+        list += kTypeTexts[rng() % 8];
+        if (rng() % 5) list += ':';
+        list += kExts[rng() % 9];
+    }
+    if (rng() % 6 == 0) list += ',';
+    return list;
+}
+
+} // namespace
+
+// The refresh timer's callback: Refresh (slot 27) on the segment it was given.
+DIFF_TEST(cGZDBSegmentDirectoryFiles_RefreshCallback, 0x9a2b90)
+{
+    InitFakes(ctx);
+    using Fn = void(__cdecl *)(void *);
+    auto orig = ctx.Original<Fn>(0x9a2b90);
+    Tables t = MakeTables(ctx);
+    t.primary[27] = reinterpret_cast<void *>(&FakeRefresh27);
+    std::mt19937 rng(0xd1f1a);
+    for (int i = 0; i < 50; ++i) {
+        Spec s = MakeSpec(rng);
+        auto a = Run(s, t, [&] { orig(gObj); return 0; });
+        auto b = Run(s, t, [&] { A::RefreshCallback(gObj); return 0; });
+        auto c = Run(s, t, [&] { reinterpret_cast<Fn>(&A::RefreshCallback)(gObj); return 0; });
+        Compare(ctx, "RefreshCallback", i, a, b, c);
+    }
+}
+
+// The registry enumeration's callback from Open: for a key naming the segment's group (hex), the value's
+// "type:extension" items go to the extension map's slot 3, and ":filenameasinstanceid" sets hashed name instances.
+DIFF_TEST(cGZDBSegmentDirectoryFiles_AddRegisteredExtensions, 0x99fb10)
+{
+    InitFakes(ctx);
+    InitFakesNP();
+    shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
+    shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
+    void *savedExt3 = gExtTable[3];
+    gExtTable[3] = reinterpret_cast<void *>(&FakeExt3Text);
+    using Fn = void(__cdecl *)(const void *, const void *, void *);
+    auto orig = ctx.Original<Fn>(0x99fb10);
+    Tables t = MakeTables(ctx);
+    std::mt19937 rng(0xd1f1b);
+    for (int i = 0; i < 600; ++i) {
+        Spec s = MakeSpec(rng);
+        const uint32_t key = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : 0;
+        const int keyForm = static_cast<int>(rng() % 4);
+        gTexts[1].text = PickExtensionList(rng);
+        gExt3Ret = rng() % 2;
+        // The key: the group in hex (as written, upper case, or 0x-prefixed), or another number.
+        auto setKey = [&] {
+            uint32_t group = key;
+            if (!group) std::memcpy(&group, gObj + 0x70, 4); // the segment's group
+            char text[16];
+            std::snprintf(text, sizeof(text), keyForm == 0 ? "%x" : keyForm == 1 ? "%X" : keyForm == 2 ? "0x%08x" : "%u",
+                          group);
+            gTexts[0].text = text;
+        };
+        auto a = Run(s, t, [&] { setKey(); orig(&gTexts[0], &gTexts[1], gObj); return 0; });
+        auto b = Run(s, t, [&] {
+            setKey();
+            A::AddRegisteredExtensions(reinterpret_cast<const cIGZString *>(&gTexts[0]),
+                                       reinterpret_cast<const cIGZString *>(&gTexts[1]), gObj);
+            return 0;
+        });
+        auto c = Run(s, t, [&] {
+            setKey();
+            reinterpret_cast<Fn>(&A::AddRegisteredExtensions)(&gTexts[0], &gTexts[1], gObj);
+            return 0;
+        });
+        Compare(ctx, "AddRegisteredExtensions", i, a, b, c);
+    }
+    gExtTable[3] = savedExt3;
 }
 
 // Slot 13 (out): a new extension map with one reference, filled from the one at +0x7c (a real multimap built there for
@@ -1668,7 +1831,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_CopyExtensionMap, 0x9a1bb0)
     auto orig = ctx.Original<Fn>(0x9a1bb0);
     Tables t = MakeTables(ctx);
     Tables routed = t;
-    routed.primary[13] = Addr(&cGZDBSegmentDirectoryFiles::CopyExtensionMap);
+    routed.primary[13] = reinterpret_cast<void *>(&A::CopyExtensionMap);
     std::mt19937 rng(0xd1f33);
     for (int i = 0; i < 300; ++i) {
         Spec s = MakeSpec(rng);
@@ -1702,7 +1865,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_CopyExtensionMap, 0x9a1bb0)
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&](void **out) { return static_cast<uint64_t>(orig(gObj, out)); }); });
-        auto b = Run(s, t, [&] { return runOne([&](void **out) { return static_cast<uint64_t>(Self()->CopyExtensionMap(out)); }); });
+        auto b = Run(s, t, [&] { return runOne([&](void **out) { return static_cast<uint64_t>(A::CopyExtensionMap(Self(), nullptr, reinterpret_cast<cIGZPersistRESIDtoExtensionMap **>(out))); }); });
         auto c = Run(s, routed, [&] { return runOne([&](void **out) { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 13)(gObj, out)); }); });
         Compare(ctx, "CopyExtensionMap", i, a, b, c);
     }
@@ -1806,23 +1969,23 @@ std::string Lowered(std::string s)
     return s;
 }
 
-void PushName(const DirFileName *name)
+void PushName(const cRZString *name)
 {
-    gLog.push_back(Rva(name->vtable));
-    gLog.push_back(name->refCount);
-    PushText(name->text.data(), name->text.size());
+    gLog.push_back(Rva(name->mVTable));
+    gLog.push_back(name->mRefCount);
+    PushText(name->mString.data(), name->mString.size());
 }
 
 uint32_t gKeepSalt = 0;
-bool __fastcall FakeSlot20(void *self, void *, const DirFileName *name)
+bool __fastcall FakeSlot20(void *self, void *, const cRZString *name)
 {
     Push(kSlot20, Id(self));
     PushName(name);
-    return (name->text.size() + gKeepSalt) % 4 != 0;
+    return (name->mString.size() + gKeepSalt) % 4 != 0;
 }
 uint32_t gCount22 = 0;
 std::vector<std::string> gNames22;
-uint32_t __fastcall FakeSlot22(void *self, void *, DirFileName **names, uint32_t max)
+uint32_t __fastcall FakeSlot22(void *self, void *, cRZString **names, uint32_t max)
 {
     Push(kSlot22, Id(self), max);
     gLog.push_back(names == nullptr);
@@ -1830,21 +1993,21 @@ uint32_t __fastcall FakeSlot22(void *self, void *, DirFileName **names, uint32_t
     uint32_t n = 0;
     for (; n < max && n < gNames22.size(); ++n) {
         PushName(names[n]);
-        names[n]->text = gNames22[n]; // what the real slot's FromChar leaves
+        names[n]->mString = gNames22[n]; // what the real slot's FromChar leaves
     }
     return n;
 }
-bool __fastcall FakeSlot34(void *self, void *, const DirFileName *name, uint32_t added)
+bool __fastcall FakeSlot34(void *self, void *, const cRZString *name, uint32_t added)
 {
     Push(kSlot34, Id(self), added & 0xff); // the real slot reads the byte
     PushName(name);
-    return (name->text.size() & 1) != 0;
+    return (name->mString.size() & 1) != 0;
 }
 
 // Slot 19 writing a key: from gKey19 (FileChanged), or derived from the name and extension (BuildKeyList).
 bool gKeyFromText = false, gRet19Key = false;
-DirResourceKey gKey19{};
-bool __fastcall FakeSlot19Key(void *self, void *, const DirFileName *name, const DirFileName *ext, DirResourceKey *key)
+cGZPersistResourceKey gKey19{};
+bool __fastcall FakeSlot19Key(void *self, void *, const cRZString *name, const cRZString *ext, cGZPersistResourceKey *key)
 {
     Push(kSlot19Key, Id(self));
     PushName(name);
@@ -1852,8 +2015,8 @@ bool __fastcall FakeSlot19Key(void *self, void *, const DirFileName *name, const
     PushKey(key);
     if (gKeyFromText) {
         uint32_t h = 7;
-        for (char c : name->text) h = h * 31 + static_cast<uint8_t>(c);
-        for (char c : ext->text) h = h * 37 + static_cast<uint8_t>(c);
+        for (char c : name->mString) h = h * 31 + static_cast<uint8_t>(c);
+        for (char c : ext->mString) h = h * 37 + static_cast<uint8_t>(c);
         if (h % 7 == 0) return false;
         key->type = kTypes[h % 2];
         key->group = kGroups[(h >> 3) % 2];
@@ -1879,10 +2042,11 @@ void __fastcall FakeLogText(void *self, void *, const char *text)
 const uint8_t *gDupFormat = nullptr;
 cRZString *__cdecl StandSprintf(cRZString *self, const char *fmt, const char *a, const char *b, const char *c)
 {
-    Push(kSprintfText, Id(self), Rva(fmt));
+    Push(kSprintfText, Id(self));
+    PushCString(fmt);
     PushText(a, std::strlen(a));
     std::string text = std::string("[") + a;
-    if (reinterpret_cast<const uint8_t *>(fmt) == gDupFormat) {
+    if (std::strcmp(fmt, reinterpret_cast<const char *>(gDupFormat)) == 0) {
         PushText(b, std::strlen(b));
         PushText(c, std::strlen(c));
         text += "|";
@@ -1915,7 +2079,7 @@ int64_t CacheId(const void *p)
     if (p == &gRecordNP) return 0x70002;
     return Id(p);
 }
-bool __fastcall FakeCache22(void *self, void *, const DirResourceKey *key, void **out, uint32_t mode)
+bool __fastcall FakeCache22(void *self, void *, const cGZPersistResourceKey *key, void **out, uint32_t mode)
 {
     Push(kCache22, CacheId(self), mode);
     PushKey(key);
@@ -1984,7 +2148,7 @@ void PickStream(std::mt19937 &rng)
 }
 
 // A name as the game passes it: a cRZString (the game's vtable).
-DirFileName gArgName;
+cRZString gArgName;
 
 } // namespace
 
@@ -2004,9 +2168,9 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_FileChanged, 0x99ed80)
     Tables t = MakeTables(ctx);
     t.primary[19] = reinterpret_cast<void *>(&FakeSlot19Key);
     Tables routed = t;
-    routed.primary[34] = Addr(&cGZDBSegmentDirectoryFiles::FileChanged);
+    routed.primary[34] = reinterpret_cast<void *>(&A::FileChanged);
     gKeyFromText = false;
-    gArgName.vtable = gImage + kRZStringVTable;
+    gArgName.mVTable = gImage + kRZStringVTable;
     std::mt19937 rng(0xd1f34);
     static const char *const kExts[] = {"", ".", ".package", ".x", "x.y", ".0123456789abcdefXYZ"};
     for (int i = 0; i < 2000; ++i) {
@@ -2025,8 +2189,8 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_FileChanged, 0x99ed80)
             arg = PickName(rng);
         }
         if (rng() % 2 == 0) arg += kExts[rng() % 6];
-        gArgName.text = arg;
-        gArgName.refCount = rng() % 3;
+        gArgName.mString = arg;
+        gArgName.mRefCount = rng() % 3;
         gRet19Key = rng() % 4 != 0;
         gKey19 = !s.files.empty() && rng() % 2 ? s.files[rng() % s.files.size()].key : PickKey(rng);
         gOpenRets[0] = rng() % 2 == 0;
@@ -2039,8 +2203,8 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_FileChanged, 0x99ed80)
         auto a = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(orig(gObj, &gArgName, added)); }); });
         auto b = Run(s, t, [&] {
             return runOne([&] {
-                return static_cast<uint64_t>(Self()->FileChanged(reinterpret_cast<const cRZString *>(&gArgName),
-                                                                 static_cast<uint8_t>(added)));
+                return static_cast<uint64_t>(A::FileChanged(Self(), nullptr, reinterpret_cast<const cRZString *>(&gArgName),
+                                                                 (added & 0xff) != 0));
             });
         });
         auto c = Run(s, routed, [&] { return runOne([&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 34)(gObj, &gArgName, added)); }); });
@@ -2067,7 +2231,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Refresh, 0x9a00b0)
     t.primary[22] = reinterpret_cast<void *>(&FakeSlot22);
     t.primary[34] = reinterpret_cast<void *>(&FakeSlot34);
     Tables routed = t;
-    routed.primary[27] = Addr(&cGZDBSegmentDirectoryFiles::Refresh);
+    routed.primary[27] = reinterpret_cast<void *>(&A::Refresh);
     std::mt19937 rng(0xd1f35);
     for (int i = 0; i < 1500; ++i) {
         Spec s = MakeSpec(rng);
@@ -2093,7 +2257,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Refresh, 0x9a00b0)
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(orig(gObj)); }); });
-        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(Self()->Refresh()); }); });
+        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(A::Refresh(Self(), nullptr)); }); });
         auto c = Run(s, routed, [&] { return runOne([&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 27)(gObj)); }); });
         Compare(ctx, "Refresh", i, a, b, c);
     }
@@ -2112,8 +2276,10 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_BuildKeyList, 0x99f360)
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
     shape::StandIn exists(0x1c4f94, &as2::DirectoryExists, &FakeDirectoryExists);
-    shape::StandIn sprintf(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
-    shape::CodePatch stamp{0x9a11c0, reinterpret_cast<const void *>(&FakeStamp)};
+    shape::StandIn sprintf(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
+    // Our strings' own table (tests/vt_pairs.h) reaches slot 31 through its face's member, not cRZString::Sprintf.
+    shape::CodePatch faceSprintf{vtpair::OurTable(kRZStringVTable)[31], reinterpret_cast<const void *>(&StandSprintf)};
+    shape::StandIn stamp(0x9a11c0, &cGZDBSegmentDirectoryFiles::VolumeStamp, &FakeStamp);
     FsScope fs(ctx);
     using Fn = bool(__thiscall *)(void *);
     auto orig = ctx.Original<Fn>(0x99f360);
@@ -2121,7 +2287,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_BuildKeyList, 0x99f360)
     t.primary[19] = reinterpret_cast<void *>(&FakeSlot19Key);
     t.primary[30] = reinterpret_cast<void *>(&FakeLogText);
     Tables routed = t;
-    routed.primary[33] = Addr(&cGZDBSegmentDirectoryFiles::BuildKeyList);
+    routed.primary[33] = reinterpret_cast<void *>(&A::BuildKeyList);
     gKeyFromText = true;
     std::mt19937 rng(0xd1f36);
     for (int i = 0; i < 2000; ++i) {
@@ -2142,7 +2308,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_BuildKeyList, 0x99f360)
             void *scan = ::operator new(DirectoryScan::kSize);
             DirectoryScanAdapters::Construct(scan, nullptr, reinterpret_cast<const cRZString *>(gObj + 0x4c), false,
                                              false, false);
-            Self()->mScan = scan;
+            Scan() = scan;
             gStreamPos = 0;
             gReadCalls = 0;
             gWriteCalls = 0;
@@ -2152,11 +2318,11 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_BuildKeyList, 0x99f360)
             gLog.push_back(r);
             DirectoryScanAdapters::Destruct(static_cast<DirectoryScan *>(scan), nullptr);
             ::operator delete(scan, DirectoryScan::kSize);
-            Self()->mScan = gScan;
+            Scan() = gScan;
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(orig(gObj)); }); });
-        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(Self()->BuildKeyList()); }); });
+        auto b = Run(s, t, [&] { return runOne([&] { return static_cast<uint64_t>(A::BuildKeyList(Self(), nullptr)); }); });
         auto c = Run(s, routed, [&] { return runOne([&] { return static_cast<uint64_t>(VirtualSlot<Fn>(gObj, 33)(gObj)); }); });
         Compare(ctx, "BuildKeyList", i, a, b, c);
     }
@@ -2248,12 +2414,12 @@ struct FileStands {
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
     shape::StandIn length{0x1c1b8b, &cRZFile::LengthOfPath, &StandLengthOfPath};
-    shape::StandIn construct{0x1c0c07, static_cast<ConstructPath>(&cRZFile::Construct), &StandFileConstruct};
-    shape::StandIn open{0x1c285d, &cRZFile::Open, &StandFileOpen};
-    shape::StandIn fileLength{0x1c230b, &cRZFile::Length, &StandFileLength};
-    shape::StandIn read{0x1c2c97, &cRZFile::ReadWithCount, &StandFileRead};
-    shape::StandIn close{0x1c0faa, &cRZFile::Close, &StandFileClose};
-    shape::StandIn destruct{0x1c0e6d, &cRZFile::Destruct, &StandFileDestruct};
+    shape::StandIn construct{0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), &StandFileConstruct};
+    shape::StandIn open{0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandFileOpen};
+    shape::StandIn fileLength{0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), &StandFileLength};
+    shape::StandIn read{0x1c2c97, shape::OurVirtualBody<cRZFile>(&cRZFile::ReadWithCount), &StandFileRead};
+    shape::StandIn close{0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandFileClose};
+    shape::StandIn destruct{0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), &StandFileDestruct};
     shape::StandIn deletePath{0x1c2e25, &PathDelete, &FakeDeletePath};
     shape::StandIn fileTime{0x1c2068, &PathFileTime, &FakeFileTime};
 };
@@ -2296,19 +2462,18 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetRecordSize, 0x9a0650)
 {
     InitFakes(ctx);
     FileStands stands;
-    using Fn = uint32_t(__thiscall *)(void *, const DirResourceKey *);
+    using Fn = uint32_t(__thiscall *)(void *, const cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x9a0650);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[36] = Addr(&DirectorySegmentView::GetRecordSize);
-    auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
+    routed.sub[36] = reinterpret_cast<void *>(&A::DoGetRecordSize);
     std::mt19937 rng(0xd1f40);
     for (int i = 0; i < kFsTrials; ++i) {
         Spec s = MakeSpec(rng);
         PickRecords(rng, s);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key)); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->GetRecordSize(&key)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::DoGetRecordSize(Seg(), nullptr, key)); });
         auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 36)(Sub(), &key)); });
         Compare(ctx, "GetRecordSize", i, a, b, c);
     }
@@ -2319,22 +2484,21 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_DeleteRecord, 0x99ff60)
 {
     InitFakes(ctx);
     FileStands stands;
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *);
     auto orig = ctx.Original<Fn>(0x99ff60);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[41] = Addr(&DirectorySegmentView::DeleteRecord);
-    auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
+    routed.sub[41] = reinterpret_cast<void *>(&A::DoDeleteRecord);
     std::mt19937 rng(0xd1f41);
     for (int i = 0; i < kFsTrials; ++i) {
         Spec s = MakeSpec(rng);
         PickRecords(rng, s);
         if (rng() % 2 == 0)
             for (auto &f : s.files) f.recs.clear();
-        DirResourceKey key = PickLookup(rng, s);
-        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key) & 0xff); });
-        auto b = Run(s, t, [&] { return static_cast<uint64_t>(view->DeleteRecord(&key)); });
-        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 41)(Sub(), &key) & 0xff); });
+        cGZPersistResourceKey key = PickLookup(rng, s);
+        auto a = Run(s, t, [&] { return static_cast<uint64_t>(orig(Sub(), &key)); });
+        auto b = Run(s, t, [&] { return static_cast<uint64_t>(A::DoDeleteRecord(Seg(), nullptr, key)); });
+        auto c = Run(s, routed, [&] { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 41)(Sub(), &key)); });
         Compare(ctx, "DeleteRecord", i, a, b, c);
     }
 }
@@ -2345,17 +2509,16 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_ReadRecord, 0x9a09b0)
 {
     InitFakes(ctx);
     FileStands stands;
-    using Fn = int32_t(__thiscall *)(void *, const DirResourceKey *, void *, uint32_t *);
+    using Fn = int32_t(__thiscall *)(void *, const cGZPersistResourceKey *, void *, uint32_t *);
     auto orig = ctx.Original<Fn>(0x9a09b0);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[42] = Addr(&DirectorySegmentView::ReadRecord);
-    auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
+    routed.sub[42] = reinterpret_cast<void *>(&A::DoReadRecord);
     std::mt19937 rng(0xd1f42);
     for (int i = 0; i < kFsTrials; ++i) {
         Spec s = MakeSpec(rng);
         PickRecords(rng, s);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         const bool withBuffer = rng() % 4 != 0;
         const uint32_t size0 = rng() % 3 == 0 ? 0x40u : static_cast<uint32_t>(rng() % 0x41);
         auto runOne = [&](auto call) {
@@ -2367,7 +2530,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_ReadRecord, 0x9a09b0)
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&](void *buf, uint32_t *size) { return orig(Sub(), &key, buf, size); }); });
-        auto b = Run(s, t, [&] { return runOne([&](void *buf, uint32_t *size) { return view->ReadRecord(&key, buf, size); }); });
+        auto b = Run(s, t, [&] { return runOne([&](void *buf, uint32_t *size) { return A::DoReadRecord(Seg(), nullptr, key, buf, size); }); });
         auto c = Run(s, routed, [&] {
             return runOne([&](void *buf, uint32_t *size) { return VirtualSlot<Fn>(Sub(), 42)(Sub(), &key, buf, size); });
         });
@@ -2381,17 +2544,16 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetRecordStamp, 0x9a0520)
 {
     InitFakes(ctx);
     FileStands stands;
-    using Fn = bool(__thiscall *)(void *, const DirResourceKey *, uint32_t *);
+    using Fn = bool(__thiscall *)(void *, const cGZPersistResourceKey *, uint32_t *);
     auto orig = ctx.Original<Fn>(0x9a0520);
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[47] = Addr(&DirectorySegmentView::GetRecordStamp);
-    auto view = reinterpret_cast<DirectorySegmentView *>(gObj + 4);
+    routed.sub[47] = reinterpret_cast<void *>(&A::DoGetRecordChangeID);
     std::mt19937 rng(0xd1f47);
     for (int i = 0; i < kFsTrials; ++i) {
         Spec s = MakeSpec(rng);
         PickRecords(rng, s);
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         auto runOne = [&](auto call) {
             uint32_t out = 0x5a5a5a5a;
             const uint64_t r = call(&out) & 0xff;
@@ -2399,7 +2561,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetRecordStamp, 0x9a0520)
             return r;
         };
         auto a = Run(s, t, [&] { return runOne([&](uint32_t *out) { return static_cast<uint64_t>(orig(Sub(), &key, out)); }); });
-        auto b = Run(s, t, [&] { return runOne([&](uint32_t *out) { return static_cast<uint64_t>(view->GetRecordStamp(&key, out)); }); });
+        auto b = Run(s, t, [&] { return runOne([&](uint32_t *out) { return static_cast<uint64_t>(A::DoGetRecordChangeID(Seg(), nullptr, key, out)); }); });
         auto c = Run(s, routed, [&] {
             return runOne([&](uint32_t *out) { return static_cast<uint64_t>(VirtualSlot<Fn>(Sub(), 47)(Sub(), &key, out)); });
         });
@@ -2429,6 +2591,7 @@ bool IsTestRecord(const void *p)
 // the test object (Id), or the value.
 int64_t RecordWord(uint32_t v)
 {
+    v = vtpair::ToGame(v); // a vtable pair's table of ours as the game's (tests/vt_pairs.h)
     const uintptr_t rec = reinterpret_cast<uintptr_t>(gNewRec), image = reinterpret_cast<uintptr_t>(gImage);
     if (v >= rec && v < rec + 0x188) return 0x1000000 + static_cast<int64_t>(v - rec);
     if (v >= image && v < image + 0x1400000) return 0x2000000 + static_cast<int64_t>(v - image);
@@ -2438,16 +2601,16 @@ int64_t RecordWord(uint32_t v)
 }
 
 // Slot 36 (key, name, extension): the name and the extension the file gets when it is created.
-bool __fastcall FakeSlot36(void *self, void *, const DirResourceKey *key, void *name, void *extension)
+bool __fastcall FakeSlot36(void *self, void *, const cGZPersistResourceKey *key, void *name, void *extension)
 {
     Push(kSlot36, Id(self));
     PushKey(key);
-    auto *n = static_cast<DirFileName *>(name);
-    auto *e = static_cast<DirFileName *>(extension);
-    gLog.push_back(Rva(n->vtable));
-    gLog.push_back(Rva(e->vtable));
-    n->text = gName36;
-    e->text = gExt36;
+    auto *n = static_cast<cRZString *>(name);
+    auto *e = static_cast<cRZString *>(extension);
+    gLog.push_back(Rva(n->mVTable));
+    gLog.push_back(Rva(e->mVTable));
+    n->mString = gName36;
+    e->mString = gExt36;
     return gRet36;
 }
 
@@ -2466,7 +2629,7 @@ uint32_t __fastcall FakeNewRelease(uint8_t *self, void *)
     return 1;
 }
 // Its slot 14 (0x9a1c80: key, path, access): records the arguments and the record as built, every dword of it.
-bool __fastcall FakeNewOpen(uint8_t *self, void *, const DirResourceKey *key, const void *path, uint32_t access)
+bool __fastcall FakeNewOpen(uint8_t *self, void *, const cGZPersistResourceKey *key, const void *path, uint32_t access)
 {
     gLog.push_back(kNewRecordOpen);
     gLog.push_back(self == gNewRec);
@@ -2490,11 +2653,13 @@ bool __fastcall FakeNewOpen(uint8_t *self, void *, const DirResourceKey *key, co
     }
     return gNewOpenOk;
 }
-// Its QueryInterface (0x9a2610): the face (record + 8) into out when it accepts.
+// Its QueryInterface (0x9a2610): the face (record + 8) into out when it accepts. Where `out` points is not logged: the
+// original hands the caller's slot straight to the query, ours a local seeded from that slot and copied back, and the
+// caller sees only the slot's final value, which runOne compares (seeded, so a refused query leaving it is checked too;
+// docs/verification.md, plausible-code narrowing).
 bool __fastcall FakeNewQuery(uint8_t *self, void *, uint32_t riid, void **out)
 {
     Push(kNewRecordQuery, self == gNewRec, riid);
-    gLog.push_back(Id(out));
     if (!gNewQueryOk) return false;
     *out = self + 8;
     ++gNewRefs;
@@ -2503,25 +2668,25 @@ bool __fastcall FakeNewQuery(uint8_t *self, void *, uint32_t riid, void **out)
 
 } // namespace
 
-// Slot 32 (key, out, access). The new record's construction runs for real (the serial record base 0x99b840 is image
-// code on both sides; the two cRZFiles are built by the image's constructor and by ours); its AddRef, Release,
-// QueryInterface and slot 14 are patched fakes on both sides. Slots 17 and 36 give the name; the out pointer, the open
+// Slot 32 (key, out, access). The new record's construction runs for real (the image's inlined constructor against
+// our cGZDBSDFRecord constructor); its AddRef, Release, QueryInterface and slot 14 are fakes on both sides (the image's
+// bodies and ours, which our tables reach). Slots 17 and 36 give the name; the out pointer, the open
 // lists (the new record by identity) and the record's net reference count are compared after the call.
 DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecordFile, 0x9a2110)
 {
     InitFakes(ctx);
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
-    shape::CodePatch addRef{0x99f2e0, reinterpret_cast<const void *>(&FakeNewAddRef)};
-    shape::CodePatch release{0x9a2780, reinterpret_cast<const void *>(&FakeNewRelease)};
-    shape::CodePatch open{0x9a1c80, reinterpret_cast<const void *>(&FakeNewOpen)};
-    shape::CodePatch query{0x9a2610, reinterpret_cast<const void *>(&FakeNewQuery)};
-    using Fn = uint8_t(__thiscall *)(void *, const DirResourceKey *, void **, uint32_t);
+    shape::StandIn addRef{0x99f2e0, shape::OurVirtualBody<cGZDBSDFRecord>(&cGZDBSDFRecord::AddRef), &FakeNewAddRef};
+    shape::StandIn release{0x9a2780, shape::OurVirtualBody<cGZDBSDFRecord>(&cGZDBSDFRecord::Release), &FakeNewRelease};
+    shape::StandIn open{0x9a1c80, shape::OurVirtualBody<cGZDBSDFRecord>(&cGZDBSDFRecord::OpenFile), &FakeNewOpen};
+    shape::StandIn query{0x9a2610, shape::OurVirtualBody<cGZDBSDFRecord>(&cGZDBSDFRecord::QueryInterface), &FakeNewQuery};
+    using Fn = uint8_t(__thiscall *)(void *, const cGZPersistResourceKey *, void **, uint32_t);
     auto orig = ctx.Original<Fn>(0x9a2110);
     Tables t = MakeTables(ctx);
     t.primary[36] = reinterpret_cast<void *>(&FakeSlot36);
     Tables routed = t;
-    routed.primary[32] = Addr(&cGZDBSegmentDirectoryFiles::OpenRecordFile);
+    routed.primary[32] = reinterpret_cast<void *>(&A::OpenRecordFile);
     std::mt19937 rng(0xd1f32);
     for (int i = 0; i < 2000; ++i) {
         Spec s = MakeSpec(rng);
@@ -2529,7 +2694,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecordFile, 0x9a2110)
         if (rng() % 3 == 0) {
             s.files.clear(); // an empty table: every key is new
         }
-        DirResourceKey key = PickLookup(rng, s);
+        cGZPersistResourceKey key = PickLookup(rng, s);
         static const uint32_t accesses[] = {0, 1, 1, 2, 2, 3, 3, 4};
         const uint32_t access = accesses[rng() % 8];
         gRet17 = rng() % 4 != 0;
@@ -2548,9 +2713,9 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecordFile, 0x9a2110)
             gLog.push_back(gNewRefs);
             const auto outValue = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(gOutSlot[0]));
             gLog.push_back(gNewRec != nullptr && outValue == gNewRec + 8 ? 0x7778 : static_cast<int64_t>(gOutSlot[0]));
-            for (auto &file : Self()->mFiles) {
+            for (auto &file : Files()) {
                 PushKey(&file.first);
-                for (auto &rec : file.second.open) gLog.push_back(rec.record == gNewRec ? 0x7777 : Id(rec.record));
+                for (auto &rec : file.second.open) gLog.push_back(reinterpret_cast<uint8_t *>(rec.record) == gNewRec ? 0x7777 : Id(rec.record));
             }
             return r;
         };
@@ -2561,7 +2726,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecordFile, 0x9a2110)
         dumpAt[0] = std::exchange(gRecordDumpAt, 0);
         recordAt[0] = gNewRec;
         auto b = Run(s, t, [&] {
-            return runOne([&](void **out) { return static_cast<uint8_t>(Self()->OpenRecordFile(&key, out, access)); });
+            return runOne([&](void **out) { return static_cast<uint8_t>(A::OpenRecordFile(Self(), nullptr, &key, reinterpret_cast<cIGZPersistDBRecord **>(out), access)); });
         });
         dumpAt[1] = std::exchange(gRecordDumpAt, 0);
         recordAt[1] = gNewRec;
@@ -2623,7 +2788,11 @@ uint32_t Word(const uint8_t *o, size_t at)
 // as it was by ObjectWord without the heap object's range (see gDataWord).
 int64_t DumpWord(const uint8_t *o, const uint8_t *before, size_t at)
 {
-    const uint32_t v = Word(o, at);
+    uint32_t v = Word(o, at);
+    // The object's two tables (+0, +4; the base destructor leaves +4 as cGZPersistDBSegment's), the lock's (+0xc), the
+    // path's (+0x4c) and the extension map's (+0x7c) as the game's tables they stand for: ours store compiler tables
+    // (vtable pairs, tests/vt_pairs.h; side-blind, as the slot-routed runs mix the sides).
+    if (at == 0 || at == 4 || at == 0xc || at == 0x4c || at == 0x7c) v = vtpair::ToGame(v);
     if (v != Word(before, at)) return ObjectWord(v);
     gDataWord = true;
     const int64_t word = ObjectWord(v);
@@ -2668,13 +2837,17 @@ std::vector<int64_t> ConstructedDump(const uint8_t *o, const uint8_t *before)
 }
 
 // The words of a destroyed object that are not freed heap pointers (the lock's block, the tables, the path's buffer,
-// the extension map's head).
+// the extension map's head). Narrowed: the extension map's vtable word (+0x7c) is not compared. The image's destructor
+// stores 0xe5ed38 there as the member's destructor begins, then only erases the member's tree and frees its head (no
+// slot of the member is called again); ours, the compiler's ~cGZRESIDtoExtensionMap, drops that dead store. Nothing
+// reads a destroyed member's vtable.
 std::vector<int64_t> DestroyedDump(const uint8_t *o, const uint8_t *before)
 {
     std::vector<int64_t> d;
     for (size_t at = 0; at < kObjBytes; at += 4) {
         const bool heap = at == 0x10 || (at >= 0x1c && at < 0x3c) || (at >= 0x50 && at < 0x60) || at == 0x84 ||
                           (at >= 0x8c && at < 0xac);
+        if (at == 0x7c) continue;
         d.push_back(heap ? kHeapWord : DumpWord(o, before, at));
     }
     return d;
@@ -2703,8 +2876,8 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Construct, 0x99e4c0)
     InitFakes(ctx);
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
-    shape::StandIn timerCtor(0x9ccf32, &cRZCallbackTimer::Construct, &StandTimerConstruct);
-    shape::StandIn timerDtor(0x9ccfa9, &cRZCallbackTimer::Destruct, &StandTimerDestruct);
+    shape::StandIn timerCtor(0x9ccf32, reinterpret_cast<void *>(&cRZCallbackTimer_Constructor), &StandTimerConstruct);
+    shape::StandIn timerDtor(0x9ccfa9, reinterpret_cast<void *>(&cRZCallbackTimer_Destructor), &StandTimerDestruct);
     shape::StandIn random(0x1b8bc8, &cRZRandom::Construct, &StandRandomConstruct);
     using Fn = void *(__thiscall *)(void *);
     auto orig = ctx.Original<Fn>(0x99e4c0);
@@ -2722,39 +2895,41 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Construct, 0x99e4c0)
             out.result = static_cast<void *>(call(gHeapObj)) == gHeapObj;
             out.log = gLog;
             out.dump = ConstructedDump(gHeapObj, before);
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(gHeapObj)->DeletingDestructor(1);
+            A::DeletingDestructor(reinterpret_cast<cGZDBSegmentDirectoryFiles *>(gHeapObj), nullptr, 1);
             gHeapObj = nullptr;
             gLog.clear();
             return out;
         };
         auto a = runOne([&](uint8_t *o) { return orig(o); });
-        auto b = runOne([&](uint8_t *o) { return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(o)->Construct(); });
+        auto b = runOne([&](uint8_t *o) { return static_cast<void *>(new (o) cGZDBSegmentDirectoryFiles()); });
         Compare(ctx, "Construct", i, a, b, b);
     }
 }
 
-// 0x99ebf0 (deleting destructor, flags) and its subobject thunk 0x99eaeb (sub slot 33), on a world built as for the
+// 0x99ebf0 (deleting destructor, flags), its subobject thunk 0x99eaeb (sub slot 33) and the destructor alone (0x99e8f0), on a world built as for the
 // other tests (fake records, timer, cache, namespace and +0xac) plus a real lock at +0xc and a real extension map tree
 // (0 to 3 entries); the world is moved to a heap block (MSVC's containers hold no pointers into themselves) so the
 // destructor can free it. Shutdown runs for real; the timer's destructor (0x9ccfa9) and the scan's (0x1c49eb) are
 // stand-ins on both sides. Compared: the calls, which heap blocks were freed (a FreeRecorder across the call: the object
 // itself and the sizes of all), and, when the object is not freed, its words other than freed heap pointers.
-DIFF_TEST(cGZDBSegmentDirectoryFiles_DeletingDestructor, 0x99ebf0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_DeletingDestructor, 0x99ebf0, 0x99e8f0)
 {
     InitFakes(ctx);
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNewNP)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDeleteNP)};
-    shape::StandIn scan(0x1c49eb, &DirectoryScanAdapters::Destruct, &FakeScanDtor);
-    shape::StandIn timerDtor(0x9ccfa9, &cRZCallbackTimer::Destruct, &StandTimerDestruct);
+    shape::StandIn scan(0x1c49eb, const_cast<uint8_t *>(&GZDSFX_ScanDestructor), &FakeScanDtor);
+    shape::StandIn timerDtor(0x9ccfa9, reinterpret_cast<void *>(&cRZCallbackTimer_Destructor), &StandTimerDestruct);
     // The destructor puts the image's vtables back before Shutdown, which closes an open segment through sub slot 9:
     // Close (0x99f980, ours) is tested on its own, so it is the logging fake here.
-    shape::StandIn close(0x99f980, &DirectorySegmentView::Close, &FakeClose9);
+    shape::StandIn close(0x99f980, OurSub(9), &FakeClose9);
     using Fn = void *(__thiscall *)(void *, uint32_t);
     auto orig = ctx.Original<Fn>(0x99ebf0);
     auto origThunk = ctx.Original<Fn>(0x99eaeb);
+    auto origDestructor = ctx.Original<void(__thiscall *)(void *)>(0x99e8f0);
+    uint32_t destroyed = 0, withConverter = 0, withExtensions = 0;
     Tables t = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[33] = Addr(&DirectorySegmentView::DeletingDestructorThunk);
+    routed.sub[33] = OurSub(33);
     t.sub[9] = reinterpret_cast<void *>(&FakeTableClose9);
     routed.sub[9] = reinterpret_cast<void *>(&FakeTableClose9);
     gLog.reserve(1 << 16); // the log's own growth would show among the frees of whichever side ran first
@@ -2794,13 +2969,29 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_DeletingDestructor, 0x99ebf0)
             return out;
         };
         auto a = runOne(t, [&](uint8_t *o) { return orig(o, flags); });
-        auto b = runOne(t, [&](uint8_t *o) { return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(o)->DeletingDestructor(flags); });
+        auto b = runOne(t, [&](uint8_t *o) { return A::DeletingDestructor(reinterpret_cast<cGZDBSegmentDirectoryFiles *>(o), nullptr, flags); });
         auto c = runOne(routed, [&](uint8_t *o) { return VirtualSlot<Fn>(o + 4, 33)(o + 4, flags); });
         Compare(ctx, "DeletingDestructor", i, a, b, c);
         auto d =runOne(t, [&](uint8_t *o) { return origThunk(o + 4, flags); });
         auto e = runOne(t, [&](uint8_t *o) {
-            return reinterpret_cast<DirectorySegmentView *>(o + 4)->DeletingDestructorThunk(flags);
+            return reinterpret_cast<Fn>(OurSub(33))(o + 4, flags);
         });
         Compare(ctx, "DeletingDestructorThunk", i, a, d, e);
+        if (flags & 1) continue; // the destructor alone never frees the object
+        ++destroyed;
+        withConverter += Word(gObj, 0xac) != 0;
+        withExtensions += std::mt19937(extensionSeed)() % 4 != 0;
+        auto f = runOne(t, [&](uint8_t *o) {
+            origDestructor(o);
+            return static_cast<void *>(o);
+        });
+        auto g = runOne(t, [&](uint8_t *o) {
+            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(o)->cGZDBSegmentDirectoryFiles::~cGZDBSegmentDirectoryFiles();
+            return static_cast<void *>(o);
+        });
+        Compare(ctx, "Destructor", i, f, g, g);
     }
+    fuzz::RequireOccurred(ctx, "the destructor alone", destroyed);
+    fuzz::RequireOccurred(ctx, "a key converter to release", withConverter);
+    fuzz::RequireOccurred(ctx, "extensions in the map", withExtensions);
 }

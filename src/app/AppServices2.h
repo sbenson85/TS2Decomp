@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <string>
 
+class cTSGlobals;
+
 // Second batch of the application services (group AppServices2): the testing-cheats flag of
 // cTSGlobals and the string / path helpers behind cGZFileSystem's setters. RVAs are 1.18.0.187.
 
@@ -24,52 +26,50 @@ struct RawString {
     };
     uint32_t mSize;     // +0x10
     uint32_t mCapacity; // +0x14 (15 while the text lives in mBuf)
+
+    // 0x1be72c (__thiscall, ret 8): assign(text, length) of the strings whose storage comes from the allocator
+    // service (the layout of std::string, but the game's strings of this kind allocate with 0x1bf795 and free with
+    // 0x1bf84e). Starts from whatever is in the object: up to 15 characters are copied in place (size, capacity 15),
+    // more get a buffer of the grown capacity + 1 and the capacity is stored. Throws length_error above 0x7fffffff
+    // characters, before touching the object.
+    void Assign(const char *text, uint32_t length);
+
+    // 0x1bf753 (__thiscall, no arguments): the tidy that frees a heap buffer (capacity > 15) through
+    // FreeViaAllocatorService(buffer, capacity + 1) and leaves the string empty with capacity 15.
+    void Tidy();
 };
 static_assert(sizeof(RawString) == 24, "std::string layout");
 
 // 0x1bf84e (__stdcall, ret 8; a second copy of FreeThroughAllocatorService at 0x197100 with the same
-// guard 0x10c95d8 and cached service 0x10c95d4): frees `mem` through slot 4 of the allocator
-// service, fetching the service (GetAllocatorService) on first use. The second argument is unused.
+// guard 0x10c95d8 and cached service 0x10c95d4): frees `mem` through the allocator service's Free,
+// fetching the service (GetAllocatorService) on first use. The second argument is unused.
 // Unlike the 0x197100 copy it has no handler: if the fetch throws, the guard is not aborted.
 void __stdcall FreeViaAllocatorService(void *mem, uint32_t unused);
 
 // 0x1bf795 (__stdcall, ret 8; the allocation twin of FreeViaAllocatorService, same guard and cache):
-// returns slot 3 of the allocator service called with `size`. The second argument (0 from the
-// string code) is unused.
+// returns the allocator service's Allocate(size). The second argument (0 from the string code) is unused.
 void *__stdcall AllocateViaAllocatorService(uint32_t size, uint32_t unused);
 
-// 0x1be72c (__thiscall, ret 8): assign(text, length) of the strings whose storage comes from the allocator
-// service (the layout of std::string, but the game's strings of this kind allocate with 0x1bf795 and
-// free with 0x1bf84e). Starts from whatever is in the object: up to 15 characters are copied in place
-// (size, capacity 15), more get a buffer of the grown capacity + 1 and the capacity is stored. Throws
-// length_error above 0x7fffffff characters, before touching the object.
-void __fastcall AssignServiceString(RawString *str, void *edx, const char *text, uint32_t length);
+// 0x204140 (__stdcall, ret 8; same guard 0x10c95d8 and cached service 0x10c95d4):
+// GZServiceAllocator<T>::allocate(count, hint) for 20-byte elements (allocates count * 20 bytes).
+void *__stdcall Allocate20ViaAllocatorService(uint32_t count, uint32_t unused);
 
-// 0x1bf753 (__thiscall, no arguments): the string tidy that frees a heap buffer (capacity > 15)
-// through FreeViaAllocatorService(buffer, capacity + 1) and leaves the string empty with capacity 15.
-void __fastcall TidyString(RawString *str, void *edx);
-
-// 0x1cbace (__thiscall, no arguments): stores null in ref->mObject, then asks the service object
-// (game global 0x10c9378) for one through its slot 5 with the identifiers 0x0ac1887e, 0x6bb22f38
-// and the output pointer. Returns ref.
-ScopedRef *__fastcall AcquireTestingService(ScopedRef *ref, void *edx);
+// 0x1cbace (__thiscall, no arguments): stores null in ref.mObject, then asks the framework (game global 0x10c9378)
+// through its slot 5 (GetSystemService) for the property manager (service 0x0ac1887e, interface 0x6bb22f38) into
+// ref.mObject. Returns ref.
+ScopedRef &AcquireTestingService(ScopedRef &ref);
 
 // ---- cTSGlobals: the testing-cheats flag ----
 //
-// Both look the flag up in an object found through a function-local static (guards 0x10fdfdc and
-// 0x10fdfe4 with the pointers at 0x10fdfd8 and 0x10fdfe0, both initialised from
-// AcquireTestingService and released with ScopedRef::ReleaseObject). With the object, they use its
-// slot 3 (returns a property-set object) and the name "testingCheatsEnabled".
-
-// Slot 31 of the primary vtable (0xc2cba3, __thiscall, no arguments, `self` unused). Returns false
-// (only al is defined) when there is no object or the property-set's slot 10 (name) says no;
-// otherwise asks slot 3 of the object again for slot 9 (name, AnyBoolean out) and returns the
-// boolean.
-uint32_t __fastcall TestingCheatsEnabled(void *self, void *edx);
-
-// Slot 56 (0xc2c9f6, ret 4): with the object, calls slot 3 of the property-set (name, AnyBoolean
-// holding the low byte of `value`).
-void __fastcall SetTestingCheatsEnabled(void *self, void *edx, uint32_t value);
+// cTSGlobals::TestingCheatsEnabled (slot 31, 0xc2cba3) and SetTestingCheatsEnabled (slot 56, 0xc2c9f6, ret 4) are
+// forwarders to the two functions below. Both look the flag up in the property manager found through a function-local static
+// (guards 0x10fdfdc and 0x10fdfe4 with the pointers at 0x10fdfd8 and 0x10fdfe0, both initialised from
+// AcquireTestingService and released with ScopedRef::ReleaseObject), under the name "testingCheatsEnabled": the getter
+// returns false when there is no manager or its property set's HasProperty says no, else GetPropertyValue into an
+// AnyBoolean; the setter stores an AnyBoolean holding the low byte of `value` with SetProperty. The globals object is
+// not used; the getter's result is the stored byte (callers read only al).
+uint32_t TestingCheatsEnabled(cTSGlobals *globals, void *unused);
+void SetTestingCheatsEnabled(cTSGlobals *globals, void *unused, uint32_t value);
 
 // ---- file search and directory checks ----
 
@@ -78,7 +78,6 @@ void __fastcall SetTestingCheatsEnabled(void *self, void *edx, uint32_t value);
 struct FindNode {
     cRZString mName;      // 0x00
     uint8_t mIsDirectory; // 0x20 (bit 4 of dwFileAttributes)
-    uint8_t pad21[3];
     cRZString mPattern;   // 0x24
     void *mHandle;        // 0x44 from FindFirstFile
 };
@@ -102,8 +101,7 @@ std::u16string *__cdecl StringToUtf16(void *out, const cIGZString *src);
 // page. Returns null when nothing is found.
 FindNode *__cdecl FindFirst(cRZString *pattern);
 
-// 0x1c49cb (__thiscall): destroys the two strings of the node, the pattern first.
-void __fastcall DestructFindNode(FindNode *node, void *edx);
+// 0x1c49cb (__thiscall), FindNode's destructor (implicit): destroys the two strings, the pattern first.
 
 // 0x1c54b2 (__cdecl): FindClose on the handle (unless it is -1), destroys the node and frees it
 // (sized delete, 0x48). Null is ignored.
@@ -116,6 +114,14 @@ bool __cdecl PatternMatches(cRZString *pattern);
 // backslash), appends the text the game global 0xff2478 points to ("*") and returns PatternMatches
 // of it: whether the directory exists and has entries. Only al is defined.
 bool __cdecl DirectoryExists(cRZString *path);
+
+// 0x1c1d74 (__cdecl): the root directory of the path's drive ("C:\") into `root`. False, with `root` left alone, for a
+// path without a drive.
+bool __cdecl DriveRoot(const cIGZString *path, cIGZString *root);
+
+// 0x1c20d8 (__cdecl): the name of the volume in the path's drive into `name`. False, with `name` left alone, when the path
+// has no drive or the volume cannot be read (no disc).
+bool __cdecl VolumeName(const cIGZString *path, cIGZString *name);
 
 // ---- cGZFileSystem: the application path lookup and the CD search ----
 
@@ -139,6 +145,16 @@ uint32_t __cdecl CopyModulePath(char *buffer, uint32_t capacity);
 //   slot 6 for the text) to the directory string, check it with DirectoryExists and, if it exists, mark the directory as
 //   set. Return that result (only al is defined).
 bool SetDirectory(cRZString &directory, uint8_t &flag, const cIGZString *path);
+
+// The hooked entry points of the functions above that the game calls with __thiscall (docs/standalone-shape.md).
+struct AppServices2Adapters {
+    static void __fastcall AssignServiceString(RawString *self, void *, const char *text, uint32_t length);   // 0x1be72c
+    static void __fastcall TidyString(RawString *self, void *);                                                // 0x1bf753
+    static ScopedRef *__fastcall AcquireTestingService(ScopedRef *ref, void *);                               // 0x1cbace
+    static uint32_t __fastcall TestingCheatsEnabled(cTSGlobals *self, void *);                                 // 0xc2cba3
+    static void __fastcall SetTestingCheatsEnabled(cTSGlobals *self, void *, uint32_t value);                 // 0xc2c9f6
+    static void __fastcall DestructFindNode(FindNode *self, void *);                                           // 0x1c49cb
+};
 
 } // namespace as2
 

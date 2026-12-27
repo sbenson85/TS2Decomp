@@ -5,6 +5,7 @@
 
 namespace {
 const HookSpec kHooks[] = {
+    {"cTSAudioEvent_Create", 0x210300, 32, 0x2308249a, reinterpret_cast<void *>(static_cast<cITSAudioEvent *(__cdecl *)()>(&cTSAudioEvent::Create))},
     {"cTSAudioEvent_Construct", 0x20ff24, 32, 0xa5121802, reinterpret_cast<void *>(&cTSAudioEventAdapters::Construct)},
     {"cTSAudioEvent_ConstructDefault", 0x20ff8d, 32, 0xfafb4b39, reinterpret_cast<void *>(&cTSAudioEventAdapters::ConstructDefault)},
     {"cTSAudioEvent_OperatorNew", 0x210087, 32, 0xd84bc9bc,

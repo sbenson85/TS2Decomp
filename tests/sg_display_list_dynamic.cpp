@@ -159,7 +159,7 @@ constexpr auto kSgInnerSlots = Table<10>(kSgInnerAt);
 constexpr drawfx::Iface kSgInner{"SgSystemObject", 10, kSgInnerSlots.data()};
 
 constexpr uint32_t kRenderTargetClass = 0x5b75b757, kDepthStencilClass = 0x7b75b73a;
-constexpr uint32_t kDirector10Class = 0xdc012582, kDirector14Class = 0x9c1d3c77;
+constexpr uint32_t kColorBrushClass = 0xdc012582, kOutlineBrushClass = 0x9c1d3c77;
 constexpr uint32_t kSettingsId = 0x0ac1887e, kSgSystemId = 0x9a353ce8;
 constexpr uint32_t kTexturesCell = 0x10f8f94, kMaterialsCell = 0x10f8fcc, kFrameworkCell = 0x10c9378;
 constexpr uint32_t kSgCell = 0x10cc458;
@@ -215,8 +215,8 @@ uint32_t GetClassObject(Fake &, const uint32_t *a)
 {
     Fake *made = a[0] == kRenderTargetClass ? &gw.target
                  : a[0] == kDepthStencilClass ? &gw.stencil
-                 : a[0] == kDirector10Class   ? &gw.director10
-                 : a[0] == kDirector14Class   ? (gw.director14.value[7] ? &gw.director14 : nullptr)
+                 : a[0] == kColorBrushClass   ? &gw.director10
+                 : a[0] == kOutlineBrushClass   ? (gw.director14.value[7] ? &gw.director14 : nullptr)
                                               : &gw.texture;
     if (made) ++made->refs;
     *reinterpret_cast<void **>(uintptr_t(a[2])) = made;
@@ -290,12 +290,12 @@ void *__cdecl StandMalloc(uint32_t n) { return ::operator new(n); }
 void __cdecl StandFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn manager{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandManager};
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
     shape::StandIn rzMalloc{0x1be3b0, &RZMemory::Malloc, &StandMalloc};
     shape::StandIn rzFree{0x1be3a1, &RZMemory::Free, &StandFree};
-    shape::CodePatch multisample{0x18afc0u, shape::CodeOf(&StandMultisample)};
+    shape::StandIn multisample{0x18afc0u, &nGZGraphic4::SetAntialiasMode, &StandMultisample};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};

@@ -4,6 +4,8 @@
 #include "simantics_prims_person.h"
 #include "hook/hooks.h"
 #include "simantics/TreeSim.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "ts/cTSObject.h"
 #include "simantics/cTSBehaviorTree.h"
 
@@ -81,9 +83,9 @@ bool Always(const Outcome &)
 DIFF_TEST(TSObject_vf198, 0x5342d0)
 {
     CodePatch reset(ctx, 0x531320, reinterpret_cast<void *>(&ResetStandIn));
-    CodePatch resetOurs(MemberAddress(&cTSObject::ReloadReferences), reinterpret_cast<void *>(&ResetStandIn));
+    CodePatch resetOurs(shape::MemberCode(&cTSObject::ReloadReferences), reinterpret_cast<void *>(&ResetStandIn));
     CodePatch prepare(ctx, 0x5779d0, reinterpret_cast<void *>(&PrepareStackStandIn));
-    CodePatch prepareOurs(MemberAddress(&cTSTreeSim::PrepareStack), reinterpret_cast<void *>(&PrepareStackStandIn));
+    CodePatch prepareOurs(shape::VirtualMemberCode(&cTSTreeSim::PrepareStack, vtpair::OurTable(cTSTreeSim::kVTable)), reinterpret_cast<void *>(&PrepareStackStandIn));
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x5342d0);
     uint32_t completed = 0, injected = 0;
     RunSeeds(
@@ -93,7 +95,7 @@ DIFF_TEST(TSObject_vf198, 0x5342d0)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *p) {
-            reinterpret_cast<cTSObject *>(o)->vf198(*static_cast<const uint32_t *>(p));
+            reinterpret_cast<cTSObject *>(o)->cTSObject::InitializeObject(*static_cast<const uint32_t *>(p));
             return 0u;
         },
         [&](WorldP &, const Trial &t) {
@@ -274,7 +276,7 @@ DIFF_TEST(TSObject_ReloadReferences, 0x531320)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *p) {
-            reinterpret_cast<cTSObject *>(o)->ReloadReferences((*static_cast<const uint8_t *>(p) & 1) != 0);
+            reinterpret_cast<cTSObject *>(o)->cTSObject::ReloadReferences((*static_cast<const uint8_t *>(p) & 1) != 0);
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -367,7 +369,7 @@ DIFF_TEST(TSObject_vf244, 0x52df60)
             uint32_t event, argument;
             std::memcpy(&event, b, 4);
             std::memcpy(&argument, b + 8, 4);
-            reinterpret_cast<cTSObject *>(o)->vf244(event, (b[4] & 1) != 0, (b[5] & 1) != 0, argument);
+            reinterpret_cast<cTSObject *>(o)->cTSObject::SendObjectEvent(event, (b[4] & 1) != 0, (b[5] & 1) != 0, argument);
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -427,12 +429,16 @@ void BuildResume(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf249, 0x530e80)
 {
     CodePatch resume(ctx, 0x577810, reinterpret_cast<void *>(&ResumeStandIn));
-    CodePatch resumeOurs(MemberAddress(&cTSTreeSim::ResumeFrame), reinterpret_cast<void *>(&ResumeStandIn));
+    CodePatch resumeOurs(shape::VirtualMemberCode(&cTSTreeSim::ResumeFrame, vtpair::OurTable(cTSTreeSim::kVTable)), reinterpret_cast<void *>(&ResumeStandIn));
     auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, void *)>(0x530e80);
     uint32_t paths[5] = {}, injected = 0;
     RunSeeds(
         ctx, 30000, BuildResume, [&](uint8_t *o, void *, const void *) { return original(o, &gW->fk[kF5], &gW->fk[kF6]); },
-        [&](uint8_t *o, void *, const void *) { return reinterpret_cast<cTSObject *>(o)->vf249(&gW->fk[kF5], &gW->fk[kF6]); },
+        [&](uint8_t *o, void *, const void *) {
+            return reinterpret_cast<cTSObject *>(o)->cTSObject::ResumeFrame(
+                reinterpret_cast<cTSTreeStackElem *>(&gW->fk[kF5]),
+                reinterpret_cast<ifaces::cTSBehaviorNode *>(&gW->fk[kF6]));
+        },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) {
                 ++injected;

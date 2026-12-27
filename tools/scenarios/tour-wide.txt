@@ -1,0 +1,197 @@
+# Wider tour (docs/ui-testing.md, "Tours"): the paths tour-belladonna leaves out, for coverage (docs/coverage.md,
+# "Runtime receivers of slot calls"): menu -> Belladonna Cove -> hood decorations (each category, one placed by a
+# click with the camera pinned, undo) -> lot 10 -> buy (each category, Seating's first item placed by a click, undo) -> build
+# (each category) -> Save -> Neighborhood -> Main menu -> Desiderata Valley (its three arrival notices) -> the
+# game's own quit. Every input a host command on a window id or a game state, except the two placement clicks
+# (client pixels: on the pinned hood camera, and on lot 10's saved camera). Run with -Quiet -ResetUserData
+# [-Seed N]. until: patterns are regexes over the whole host log: end each mark name with " \(".
+start; wait:5
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+ctl:everywin 8c3512b2 dismiss 5301814c
+ctl:whenstate menu mark phase-menu
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview mark phase-hoodview
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+# hood decorations: each category, then Flora's first item tried at the left of the pinned view, then undo (the spot
+# is inside a lot, so the game refuses the item and undo stays disabled: docs/ui-testing.md, "Tours")
+ctl:camera pin 600 700 312.5 1 0
+wait:3
+ctl:mark phase-deco
+ctl:press c9615a3f/4be6ed7d/2d51756d
+wait:2
+ctl:press c9615a3f/0/a000/a200
+wait:1
+ctl:press c9615a3f/0/a000/a300
+wait:1
+ctl:press c9615a3f/0/a000/a400
+wait:1
+ctl:press c9615a3f/0/a000/a500
+wait:1
+ctl:press c9615a3f/0/a000/a100
+wait:1
+ctl:press c9615a3f/0/2d51756d/51756d01/3
+wait:1
+ctl:click 512 832
+wait:2
+ctl:frameshot deco
+wait:2
+ctl:press c9615a3f/0/a1
+wait:2
+ctl:press c9615a3f/4be6ed7d/2d51756d
+wait:1
+ctl:camera unpin
+# lot 10, its tutorial and game tips cleared by the standing dismissals
+ctl:loadlot 10
+ctl:whenstate lot mark phase-lot
+until:control: mark phase-lot \(,300
+until:control: everywin ec360e31/3 shown,120
+wait:2
+ctl:modal
+# buy mode: each category, then Seating's first item placed on the living-room floor, then undo
+ctl:mark phase-buy
+ctl:press 480e8304/f15c6b85/67d97b2a
+wait:3
+# (a category aN00 replaces the category list by its subcategories, panel a00/bN00, whose Back is bN00/bN10)
+ctl:press 480e8304/37d986a2/a00/a000/a200
+wait:1
+ctl:press 480e8304/37d986a2/a00/b200/b210
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a300
+wait:1
+ctl:press 480e8304/37d986a2/a00/b300/b310
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a400
+wait:1
+ctl:press 480e8304/37d986a2/a00/b400/b410
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a500
+wait:1
+ctl:press 480e8304/37d986a2/a00/b500/b510
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a600
+wait:1
+ctl:press 480e8304/37d986a2/a00/b600/b610
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a700
+wait:1
+ctl:press 480e8304/37d986a2/a00/b700/b710
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a800
+wait:1
+ctl:press 480e8304/37d986a2/a00/b800/b810
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a900
+wait:1
+ctl:press 480e8304/37d986a2/a00/b900/b910
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a100
+wait:2
+ctl:press 480e8304/37d986a2/898f42cd/8f42cd01/3
+wait:1
+ctl:click 1152 512
+wait:2
+ctl:frameshot buy
+wait:2
+ctl:buttons 480e8304/37d986a2
+ctl:press 480e8304/37d986a2/cc607033
+wait:2
+ctl:modal
+# build mode: each category
+ctl:mark phase-build
+ctl:press 480e8304/f15c6b85/77d97b28
+wait:3
+# (as in buy: category aN00, its Back bN00/bN10)
+ctl:press 480e8304/17d986a3/a8/a000/a100
+wait:1
+ctl:press 480e8304/17d986a3/a8/b100/b110
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a200
+wait:1
+ctl:press 480e8304/17d986a3/a8/b200/b210
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a300
+wait:1
+ctl:press 480e8304/17d986a3/a8/b300/b310
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a400
+wait:1
+ctl:press 480e8304/17d986a3/a8/b400/b410
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a500
+wait:1
+ctl:press 480e8304/17d986a3/a8/b500/b510
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a600
+wait:1
+ctl:press 480e8304/17d986a3/a8/b600/b610
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a700
+wait:1
+ctl:press 480e8304/17d986a3/a8/b700/b710
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a800
+wait:1
+ctl:press 480e8304/17d986a3/a8/b800/b810
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/a900
+wait:1
+ctl:press 480e8304/17d986a3/a8/b900/b910
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/aa00
+wait:1
+ctl:press 480e8304/17d986a3/a8/ba00/ba10
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/ab00
+wait:1
+ctl:press 480e8304/17d986a3/a8/bb00/bb10
+wait:1
+ctl:press 480e8304/17d986a3/a8/a000/ac00
+wait:1
+ctl:press 480e8304/17d986a3/a8/bc00/bc10
+wait:1
+ctl:modal
+ctl:frameshot build
+ctl:press 480e8304/f15c6b85/37d97b25
+wait:2
+# save, then back to the neighbourhood
+ctl:mark phase-save
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a230
+saved:120
+ctl:modal
+ctl:mark phase-tohood
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+ctl:aftertime 10000 modal
+saved:90
+ctl:whenstate hood mark phase-hood2
+until:control: mark phase-hood2 \(,180
+# Main menu (the neighbourhood chooser over the hood: its thumbnails sit at cda360ce/N/a2, one level less than at
+# start-up), Desiderata Valley; its arrival brings three notices, the expansion's welcome (button c3) first
+ctl:mark phase-chooser
+ctl:press c9615a3f/4be6ed7e/2
+ctl:whenwin cda360ce/1/a2 aftertime 500 press cda360ce/1/a2
+ctl:whenwin a001/b2 aftertime 500 mark phase-desiderata
+until:control: mark phase-desiderata \(,60
+# (hood-view stays 1 under the chooser, so the notices' windows are the waits here, not whenstate hoodview)
+ctl:whenwin 0/c3 dismiss c3
+ctl:whenwin 0/a dismiss a
+ctl:whenwin 0/cc800571 dismiss cc800571
+ctl:press a001/b2
+until:control: dismiss: pressed c3 ,300
+wait:3
+ctl:whenstate hood mark phase-hood3
+until:control: mark phase-hood3 \(,300
+wait:3
+ctl:frameshot desiderata
+keep:tour-wide-hood
+ctl:mark phase-quit
+quit:300
+keep:tour-wide

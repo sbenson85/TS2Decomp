@@ -1,9 +1,10 @@
 // Differential test for nTSCASCore::cTSCASBodyPartSystem, lane KA: slot 42 (ExportModifierTexts, 0xcf2180), the
-// modifier stack written out as "%s:%d:%f" texts. The image's formatter 0xb5f0b0 and push_back 0x3a05e0 run on both
-// sides; cRZString::Sprintf (0x1ad6f7) and the image's new / delete are stood in for (CRT state the harness has not
+// modifier stack written out as "%s:%d:%f" texts. The image's formatter 0xb5f0b0 runs on both sides
+// (push_back 0x3a05e0 on the original's); cRZString::Sprintf (0x1ad6f7) and the image's new / delete are stood in for (CRT state the harness has not
 // initialised). The out vector starts with 0-3 strings and is compared text by text with its size and capacity.
 #include "cas_body_part_system.h"
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "rz/cRZString.h"
 
 #include <array>
@@ -15,7 +16,7 @@
 namespace bpt_modexport {
 
 using namespace bpt;
-using StrVec = nTSCASCore::StringVector;
+using StrVec = nTSCASCore::NameVector;
 
 cRZString *__cdecl StandSprintf(cRZString *self, const char *fmt, ...)
 {
@@ -44,28 +45,35 @@ void *__fastcall RecordingDestroy(cRZString *self, void *, uint32_t flags)
 StrVec *BuildOut(difftest::Context &ctx, const std::vector<std::string> &texts)
 {
     auto push = ctx.Original<void(__thiscall *)(StrVec *, const cRZString *)>(0x3a05e0);
-    auto *v = new StrVec{nullptr, nullptr, nullptr};
+    auto *v = new StrVec;
     for (const auto &t : texts) {
         cRZString s;
         s.Construct(t.c_str());
         push(v, &s);
         s.Destruct();
     }
-    for (cRZString *s = v->mFirst; s != v->mLast; ++s) *reinterpret_cast<const void **>(s) = gStringVt.data();
+    for (cRZString &s : *v) {
+        void *const table = &s;
+        *static_cast<const void **>(table) = gStringVt.data();
+    }
     return v;
 }
 
-uint64_t HashOut(const StrVec *v)
+uint64_t HashOut(const StrVec *v, vtpair::Side side)
 {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; };
-    mix(static_cast<uint64_t>(v->mLast - v->mFirst));
-    mix(static_cast<uint64_t>(v->mEnd - v->mFirst));
-    for (const cRZString *s = v->mFirst; s != v->mLast; ++s) {
-        mix(s->mString.size());
-        for (char c : s->mString) mix(static_cast<uint8_t>(c));
-        mix(s->mRefCount);
-        mix(reinterpret_cast<uintptr_t>(*reinterpret_cast<void *const *>(s)));
+    mix(v->size());
+    mix(v->capacity());
+    for (const cRZString &s : *v) {
+        mix(s.mString.size());
+        for (char c : s.mString) mix(static_cast<uint8_t>(c));
+        mix(s.mRefCount);
+        // A new string has cRZString's vtable (its side's: vt_pairs.h), never the one put into the old ones.
+        const void *const object = &s;
+        const void *const table = *static_cast<const void *const *>(object);
+        mix(vtpair::IsTableOf(table, side, cRZString::kVTable));
+        mix(table == gStringVt.data());
     }
     return h;
 }
@@ -87,7 +95,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ExportModifierTexts, 0xcf2180)
     Env env(ctx);
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     std::memcpy(gStringVt.data(), ctx.image.At<const void *>(cRZString::kVTable), sizeof(gStringVt));
     gImageDestroy = reinterpret_cast<DestroyFn>(const_cast<void *>(gStringVt[33]));
     gStringVt[33] = reinterpret_cast<const void *>(&RecordingDestroy);
@@ -107,7 +115,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ExportModifierTexts, 0xcf2180)
             StrVec *out = BuildOut(ctx, before);
             if (original) orig(w.S(), out);
             else w.S()->ExportModifierTexts(out);
-            return HashOut(out);
+            return HashOut(out, original ? vtpair::Side::Original : vtpair::Side::Ours);
         });
     }
 }

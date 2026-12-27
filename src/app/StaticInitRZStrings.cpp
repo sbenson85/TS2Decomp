@@ -28,6 +28,10 @@ namespace staticinit {
 
 namespace {
 
+// DEVIATION(prose): 0x13f930 (and slots 655..673) the game's launch prompt is in twenty languages; ours is one English
+// sentence of our own for every language.
+constexpr char kClosePrompt[] = "Please close The Sims 2 and all of its tools before you start this program.";
+
 // Each entry's elements, in entry order, then element order.
 constexpr RZStringElement kElements[] = {
     {RZStringForm::Construct, 0, 0, "", 0, false}, // [0] slot 108
@@ -209,35 +213,36 @@ constexpr RZStringElement kElements[] = {
     {RZStringForm::Construct, 14, 0, "AllowTextAsKey", 0, false}, // [176] slot 643
     {RZStringForm::Construct, 16, 0, "HideGameSegments", 0, false}, // [177] slot 644
     {RZStringForm::Construct, 4, 0, ".mp3", 0, false}, // [178] slot 646
-    {RZStringForm::Heap, 103, 111, "Please make sure that The Sims 2 and any of its tools are not running before starting this application.", 0, false}, // [179] slot 654
-    {RZStringForm::Heap, 111, 111, "Veuillez vous assurer que Les Sims 2 ou l'un de ses outils ne fonctionne pas avant de lancer cette application.", 0, false}, // [180] slot 655
-    {RZStringForm::Heap, 125, 127, "Bitte vergewissere dich, dass weder Die Sims 2 und noch eines der dazugeh\xf6" "rigen Tools l\xe4" "uft, bevor du die Anwendung startest.", 0, false}, // [181] slot 656
-    {RZStringForm::Heap, 101, 111, "Assicurati che The Sims 2 e i suoi strumenti non siano in esecuzione prima di avviare l'applicazione.", 0, false}, // [182] slot 657
-    {RZStringForm::Heap, 115, 127, "Aseg\xfa" "rate de que ni Los Sims 2 ni ninguna de sus herramientas se est\xe9" "n ejecutando antes de iniciar esta aplicaci\xf3" "n.", 0, false}, // [183] slot 658
-    {RZStringForm::Heap, 100, 111, "Zorg ervoor dat De Sims 2 of gerelateerde programma's niet draaien voordat je dit programma opstart.", 0, false}, // [184] slot 659
-    {RZStringForm::Heap, 115, 127, "S\xf8" "rg venligst for, at hverken The Sims 2 eller nogen tilknyttede v\xe6" "rkt\xf8" "jer k\xf8" "rer, f\xf8" "r du starter denne applikation.", 0, false}, // [185] slot 660
-    {RZStringForm::Heap, 94, 95, "Se till att varken The Sims 2 eller n\xe5" "got av dess verktyg k\xf6" "rs innan du startar detta program.", 0, false}, // [186] slot 661
-    {RZStringForm::Heap, 106, 111, "Sjekk at The Sims 2 og verkt\xf8" "y som har med The Sims 2 \xe5" " gj\xf8" "re ikke kj\xf8" "rer n\xe5" "r du starter dette programmet.", 0, false}, // [187] slot 662
-    {RZStringForm::Heap, 123, 127, "Ennen pelin k\xe4" "ynnist\xe4" "mist\xe4" " sinun tulisi varmistaa, ett\xe4" " The Sims 2 tai mik\xe4" "\xe4" "n muu The Sims 2 -sovellus ei ole jo k\xe4" "ynniss\xe4" ".", 0, false}, // [188] slot 663
-    {RZStringForm::Heap, 124, 127, "Antes de iniciar esta aplica\xe7" "\xe3" "o, certifique-se de que The Sims 2 e qualquer das suas ferramentas n\xe3" "o est\xe3" "o a ser executados.", 0, false}, // [189] slot 664
-    {RZStringForm::Heap, 51, 63, "\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?", 0, false}, // [190] slot 665
-    {RZStringForm::Heap, 116, 127, "Przed uruchomieniem tej aplikacji upewnij si\?, \?e nie jest ju\? uruchomiona gra The Sims 2, ani \?adne z jej narz\?dzi.", 0, false}, // [191] slot 666
-    {RZStringForm::Heap, 32, 47, "\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?2\?\?\?\?\?\?\?\?\?\?", 0, false}, // [192] slot 667
-    {RZStringForm::Heap, 32, 47, "\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?2\?\?\?\?\?\?\?\?\?\?\?\?\?", 0, false}, // [193] slot 668
-    {RZStringForm::Heap, 118, 127, "\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\? 2 \?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?\?", 0, false}, // [194] slot 669
-    {RZStringForm::Heap, 43, 47, "\? \?\?\?\?\? \?\?\?\? \?\? \?\? 2\? \?\? 2\? \?\? \?\?\? \?\?\? \?\?\?.", 0, false}, // [195] slot 670
-    {RZStringForm::Heap, 85, 95, "P\?ed spu\x9a" "t\?n\xed" "m t\xe9" "to aplikace je nutn\xe9" " ukon\?it hru The Sims 2 a v\x9a" "echny jej\xed" " n\xe1" "stroje.", 0, false}, // [196] slot 671
-    {RZStringForm::Heap, 111, 111, "K\xe9" "rlek, az alkalmaz\xe1" "s elind\xed" "t\xe1" "sa el\?tt gy\?z\?dj meg r\xf3" "la, hogy sem a The Sims 2, sem seg\xe9" "dprogramjai nem futnak.", 0, false}, // [197] slot 672
-    {RZStringForm::Heap, 142, 143, "Por favor, tenha certeza de que o The Sims 2 e qualquer uma de suas ferramentas n\xe3" "o estejam sendo executados antes de iniciar esse aplicativo.", 0, false}, // [198] slot 673
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [179] slot 654
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [180] slot 655
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [181] slot 656
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [182] slot 657
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [183] slot 658
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [184] slot 659
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [185] slot 660
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [186] slot 661
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [187] slot 662
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [188] slot 663
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [189] slot 664
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [190] slot 665
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [191] slot 666
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [192] slot 667
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [193] slot 668
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [194] slot 669
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [195] slot 670
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [196] slot 671
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [197] slot 672
+    {RZStringForm::Heap, 75, 79, kClosePrompt, 0, false}, // [198] slot 673
     {RZStringForm::None, 0, 0, nullptr, 0, false}, // [199] slot 682
     {RZStringForm::None, 0, 0, nullptr, 0, false}, // [200] slot 734
     {RZStringForm::None, 0, 0, nullptr, 0, false}, // [201] slot 735
     {RZStringForm::Construct, 10, 0, "The Sims 2", 0, false}, // [202] slot 756
-    {RZStringForm::Construct, 70, 0, "Direct3D returned an error: %s!\x0a" "\x0a" "The application will now terminate...", 0, false}, // [203] slot 757
-    {RZStringForm::Construct, 132, 0, "Failed to initialize Direct3D!\x0a" "\x0a" "Please make sure DirectX 9 has been installed on this system.\x0a" "\x0a" "The application will now terminate...", 0, false}, // [204] slot 758
-    {RZStringForm::Construct, 244, 0, "Failed to enumerate any DirectX 9 compatible graphics adapters in this system!\x0a" "\x0a" "Please make sure you have a DirectX 9 compatible graphics adapter and have installed the latest manufacturer provided driver.\x0a" "\x0a" "The application will now terminate...", 0, false}, // [205] slot 759
-    {RZStringForm::Construct, 264, 0, "The graphics adapter in this system experienced an internal error!\x0a" "\x0a" "Please contact your graphics adapter manufacturer for technical support.\x0a" "\x0a" "The application will now terminate...The application experienced a rendering error!\x0a" "\x0a" "The application will now terminate...", 0, false}, // [206] slot 760
-    {RZStringForm::Construct, 85, 0, "The application experienced a rendering error!\x0a" "\x0a" "The application will now terminate...", 0, false}, // [207] slot 761
+    // DEVIATION(prose): 0x1407a6 (and slots 758..761) the fatal graphics errors are our own wording.
+    {RZStringForm::Construct, 51, 0, "The game has to close: a Direct3D call failed (%s).", 0, false}, // [203] slot 757
+    {RZStringForm::Construct, 55, 0, "The game has to close: Direct3D 9 could not be started.", 0, false}, // [204] slot 758
+    {RZStringForm::Construct, 64, 0, "The game has to close: no graphics adapter it can use was found.", 0, false}, // [205] slot 759
+    {RZStringForm::Construct, 70, 0, "The game has to close: the graphics driver reported an internal error.", 0, false}, // [206] slot 760
+    {RZStringForm::Construct, 38, 0, "The game has to close: drawing failed.", 0, false}, // [207] slot 761
     {RZStringForm::Construct, 39, 0, "<\?xml version=\"1.0\" encoding=\"UTF-8\" \?>", 0, false}, // [208] slot 763
     {RZStringForm::Construct, 3, 0, "://", 0, false}, // [209] slot 767
     {RZStringForm::Construct, 1, 0, "/", 0, false}, // [210] slot 768
@@ -408,14 +413,16 @@ void Build(cRZString *s, const RZStringElement &el)
         s->Construct(el.text);
         break;
     case RZStringForm::Heap: {
+        // An empty string, then the heap representation over it: the block, the size and the capacity of the release
+        // std::string (the 16-byte pointer / inline buffer union, then the two counts).
+        static_assert(sizeof(std::string) == 0x18, "release std::string layout");
+        s->Construct();
         uint8_t *string = reinterpret_cast<uint8_t *>(&s->mString);
         char *buffer = static_cast<char *>(::operator new(el.capacity + 1));
         std::memcpy(buffer, el.text, el.size + 1);
         std::memcpy(string, &buffer, sizeof(buffer));            // _Bx._Ptr
         std::memcpy(string + 0x10, &el.size, sizeof(el.size));    // _Mysize
         std::memcpy(string + 0x14, &el.capacity, sizeof(el.capacity)); // _Myres
-        s->mVTable = GameAddress(cRZString::kVTable);
-        s->mRefCount = 0;
         break;
     }
     }

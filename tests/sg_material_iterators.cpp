@@ -16,7 +16,8 @@
 // constructor 0xac9b60, copy 0xac9b40, vtable store 0xaca0d0, new 0xaca140, delete 0xaca270, Clone 0xacad00, deleting
 // destructor 0xaca490, Get 0xacb150. Both range classes' Next 0xacc4b0. The shared slot bodies (QueryInterface 0x178b20,
 // AddRef 0x148fb0, Release 0x1a84c0, IsEqual 0x17b680, the handle iterator's Get 0x46390 and Next 0xacc480) are
-// exercised through every object but are not under test here (other classes keep them).
+// exercised through every object but are not under test here (other classes keep them; Next 0xacc480 is
+// tests/sg_handle_iterator_next.cpp's).
 //
 // The pools (0x10f6818, 0x10f6824, 0x10f6830) point at a test page of their own, far from empty and from full, so
 // neither side reaches the page bookkeeping (game code not under test); both sides start from the same page contents.
@@ -31,7 +32,8 @@
 #include <random>
 #include <vector>
 
-using nGZSceneGraph::MaterialListNode;
+using nGZSceneGraph::MaterialListenerNode;
+using nGZSceneGraph::MaterialVariantNode;
 
 namespace {
 
@@ -60,7 +62,8 @@ uint32_t __fastcall ListenerQuery(Listener *self, void *, uint32_t iid, void **o
 // The data both sides walk: an entry vector with holes, and a circular list of nodes round a head.
 struct Data {
     std::vector<void *> entries;
-    MaterialListNode nodes[kNodes + 1]; // [kNodes] is the head
+    MaterialVariantNode variants[kNodes + 1];   // [kNodes] is the head
+    MaterialListenerNode listenerNodes[kNodes + 1];
     Listener listeners[kNodes + 1];
     void Build(std::mt19937 &rng)
     {
@@ -69,14 +72,15 @@ struct Data {
         for (uint32_t i = 0; i < size; ++i)
             if (rng() % 3 != 0) entries[i] = reinterpret_cast<void *>(uintptr_t(0x1000 + i * 8));
         for (uint32_t i = 0; i <= kNodes; ++i) {
-            nodes[i].next = &nodes[i == kNodes ? 0 : i + 1];
-            nodes[i].prev = &nodes[i == 0 ? kNodes : i - 1];
-            for (uint32_t k = 0; k < 4; ++k) nodes[i].value[k] = rng();
-            {
-                listeners[i].vtable = gListenerVt;
-                listeners[i].id = i + 1;
-                nodes[i].value[0] = P(&listeners[i]);
-            }
+            variants[i].next = &variants[i == kNodes ? 0 : i + 1];
+            variants[i].prev = &variants[i == 0 ? kNodes : i - 1];
+            for (uint32_t &k : variants[i].value.key) k = rng();
+            variants[i].value.material = reinterpret_cast<cIGZUnknown *>(uintptr_t(rng())); // never dereferenced
+            listenerNodes[i].next = &listenerNodes[i == kNodes ? 0 : i + 1];
+            listenerNodes[i].prev = &listenerNodes[i == 0 ? kNodes : i - 1];
+            listeners[i].vtable = gListenerVt;
+            listeners[i].id = i + 1;
+            listenerNodes[i].value = reinterpret_cast<cIGZUnknown *>(&listeners[i]);
         }
     }
 };
@@ -172,10 +176,7 @@ struct Runner {
         pool.Note(notes);
     }
 
-    const MaterialListNode *PickNode()
-    {
-        return &data.nodes[rng() % (kNodes + 1)];
-    }
+    uint32_t PickNode() { return rng() % (kNodes + 1); }
 
     void *NewBlock()
     {
@@ -214,13 +215,16 @@ struct Runner {
             }
             return new nGZSceneGraph::cMaterialHandleIterator(&data.entries, index);
         }
-        const MaterialListNode *node = PickNode();
+        const uint32_t at = PickNode();
+        const MaterialVariantNode *variant = &data.variants[at];
+        const MaterialListenerNode *listener = &data.listenerNodes[at];
         if (game) {
             void *block = NewBlock();
+            const void *node = kind == Kind::Variant ? static_cast<const void *>(variant) : listener;
             return ctx.Original<void *(__thiscall *)(void *, const void *)>(r.ctor)(block, &node);
         }
-        if (kind == Kind::Variant) return new nGZSceneGraph::cRenderShaderContextIterator(node);
-        return new nGZSceneGraph::cShaderIterator(node);
+        if (kind == Kind::Variant) return new nGZSceneGraph::cRenderShaderContextIterator(variant);
+        return new nGZSceneGraph::cShaderIterator(listener);
     }
 
     void *CopyConstruct(void *other)

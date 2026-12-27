@@ -1,5 +1,7 @@
 #include "ui/GZWinHelpers.h"
 
+#include <new>
+
 #include "game/vtable.h"
 #include "ifaces/cIGZWin.h"
 #include "misc/UtilitiesD.h"
@@ -37,4 +39,14 @@ void __cdecl GZWinEnableOnlyInRange(void *window, uint32_t first, uint32_t count
 {
     const uint32_t end = first + count;
     for (uint32_t id = first; id < end; ++id) FindChildAndSetEnabled(window, id, id == selected);
+}
+
+GZWinTooltipRequest::GZWinTooltipRequest()
+    : version(1), flags(0), text(nullptr), area{0, 0, 0, 0}, color{0, 0xffffe0, 0}, id(0)
+{
+}
+
+GZWinTooltipRequest *__fastcall GZWinHelpersAdapters::ConstructTooltipRequest(GZWinTooltipRequest *self, void *)
+{
+    return ::new (self) GZWinTooltipRequest();
 }

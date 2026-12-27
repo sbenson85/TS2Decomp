@@ -2,14 +2,23 @@
 // src/ts/cTSPersistDBRecord.h). Each run gets its own copy of a fake record: the primary bytes are
 // random, the cITSPersistDBRecord subobject (+0x38) and cIGZPersistDBRecord subobject (+0x3c) carry
 // fake vtables whose slots record their calls, and the secondary object of vf60_15 (+0x5c) is a fake
-// with a recording slot 0. Return values (full eax, or al where the original sets only al), the
-// recorded calls with their arguments (pointers as offsets from the primary), and the primary bytes
-// that changed must all match.
+// with a recording slot 0. Return values (full eax, or al where the original sets only al or the member is a bool),
+// the recorded calls with their arguments (pointers as offsets from the primary), and the primary bytes that changed
+// must all match.
+//
+// The record is a real class now: each face slot is called through its hook adapter (cTSPersistDBRecordAdapters, the
+// function the hook row installs), and the members no row hooks (shared bodies and jmp thunks) as qualified member
+// calls. Narrowings (docs/verification.md): the null-this probes of the face getters (the original's adjusted-this
+// null checks, slots 5 and 6 of the record face and the serializable face's slot 7, no caller passes null: the
+// adapters assume a real face) are not run; the key setters and SeekAbsolute/SeekRelative return a bool, so only al
+// is compared where the original returns 1 in eax; Close is compared on the truth of al (it returns Reset()'s bool).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "heap_poison.h"
 #include "ts/cTSPersistDBRecord.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -49,10 +58,24 @@ void Note(uint32_t kind, const void *self)
     gTrace.push_back(IdOf(self));
 }
 
+// GetName's test traces only the first call of each header getter (slots 11 and 12) on each object: see that test.
+bool gFirstGetterReadsOnly = false;
+std::vector<std::pair<uint32_t, uint32_t>> gGettersRead;
+
+void NoteGetter(uint32_t kind, const void *self)
+{
+    if (gFirstGetterReadsOnly) {
+        std::pair<uint32_t, uint32_t> read{kind, IdOf(self)};
+        if (std::find(gGettersRead.begin(), gGettersRead.end(), read) != gGettersRead.end()) return;
+        gGettersRead.push_back(read);
+    }
+    Note(kind, self);
+}
+
 // The fake slots are __fastcall so they pop their stack arguments like the game's callees do.
 uint32_t __fastcall SlotS12(void *self, void *)
 {
-    Note(12, self);
+    NoteGetter(12, self);
     return gRetS12;
 }
 
@@ -113,7 +136,7 @@ void Digest(const void *p)
     const auto *b = static_cast<const uint8_t *>(p);
     const auto &s = *reinterpret_cast<const std::string *>(b + 4);
     gTrace.push_back(0xd2);
-    gTrace.push_back(*reinterpret_cast<void *const *>(b) == gGameStringVT);
+    gTrace.push_back(vtpair::IsTable(*reinterpret_cast<void *const *>(b), 0xd9b470));
     gTrace.push_back(static_cast<uint32_t>(s.size()));
     for (char c : s) gTrace.push_back(static_cast<uint8_t>(c));
     gTrace.push_back(*reinterpret_cast<const uint32_t *>(b + 0x1c));
@@ -121,7 +144,7 @@ void Digest(const void *p)
 
 uint32_t __fastcall SlotS11(void *self, void *)
 {
-    Note(11, self);
+    NoteGetter(11, self);
     return gTextPtr + gTextOff;
 }
 
@@ -311,6 +334,7 @@ template <typename Call> Outcome Run(World &w, Call call)
     std::memcpy(before, w.primary, kPrimaryBytes);
 
     gTrace.clear();
+    gGettersRead.clear();
     Outcome out;
     out.ret = call(w);
     out.trace = gTrace;
@@ -355,6 +379,29 @@ void Compare(difftest::Context &ctx, const char *name, uint32_t seed, OrigCall o
     }
 }
 
+// The record a world's primary bytes stand for, and its faces (the real casts: +0x10, +0x20, +0x38 and +0x3c).
+cTSPersistDBRecord *Whole(uint8_t *primary)
+{
+    return reinterpret_cast<cTSPersistDBRecord *>(primary);
+}
+cRZIStream *ISFace(uint8_t *primary)
+{
+    return Whole(primary);
+}
+cIGZSerializableStream *SSFace(uint8_t *primary)
+{
+    return Whole(primary);
+}
+cITSPersistDBRecord *TSFace(uint8_t *primary)
+{
+    return Whole(primary);
+}
+cIGZPersistDBRecord *GZFace(uint8_t *primary)
+{
+    return Whole(primary);
+}
+using A = cTSPersistDBRecordAdapters;
+
 // A pointer result as an offset from the primary object, or all ones for null.
 uint64_t RelPtr(const void *p)
 {
@@ -381,37 +428,28 @@ DIFF_TEST(TSPersistDBRecord_vf30, 0x1f0e50)
         std::mt19937 r(seed * 2654435761u + 1);
         uint32_t a = PickWord(r);
         Compare(ctx, "vf30", seed,
-                [&](World &w) { return orig(w.primary, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecord *>(w.primary)->vf30(a); });
+                [&](World &w) { return uint8_t(orig(w.primary, a)); },
+                [&](World &w) { return uint8_t(A::SetKeyGroup(Whole(w.primary), nullptr, a)); });
     }
 }
 
 DIFF_TEST(TSPersistDBRecord_vf56_5, 0x1f08a0)
 {
     auto orig = ctx.Original<NoArgPtr>(0x1f08a0);
-    // The null primary (this = 0x38) is never dereferenced by either side.
-    uint64_t nullOrig = RelPtr(orig(reinterpret_cast<void *>(0x38)));
-    uint64_t nullOurs = RelPtr(reinterpret_cast<cTSPersistDBRecordITS *>(0x38)->vf56_5());
-    ++ctx.cases;
-    if (nullOrig != nullOurs) ctx.Fail("vf56_5 with this = 0x38: original %llx, ours %llx", static_cast<unsigned long long>(nullOrig), static_cast<unsigned long long>(nullOurs));
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf56_5", seed,
                 [&](World &w) { return RelPtr(orig(w.primary + 0x38)); },
-                [&](World &w) { return RelPtr(reinterpret_cast<cTSPersistDBRecordITS *>(w.primary + 0x38)->vf56_5()); });
+                [&](World &w) { return RelPtr(A::GetSerializableStream(TSFace(w.primary), nullptr)); });
     }
 }
 
 DIFF_TEST(TSPersistDBRecord_vf56_6, 0x1f0890)
 {
     auto orig = ctx.Original<NoArgPtr>(0x1f0890);
-    uint64_t nullOrig = RelPtr(orig(reinterpret_cast<void *>(0x38)));
-    uint64_t nullOurs = RelPtr(reinterpret_cast<cTSPersistDBRecordITS *>(0x38)->vf56_6());
-    ++ctx.cases;
-    if (nullOrig != nullOurs) ctx.Fail("vf56_6 with this = 0x38: original %llx, ours %llx", static_cast<unsigned long long>(nullOrig), static_cast<unsigned long long>(nullOurs));
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf56_6", seed,
                 [&](World &w) { return RelPtr(orig(w.primary + 0x38)); },
-                [&](World &w) { return RelPtr(reinterpret_cast<cTSPersistDBRecordITS *>(w.primary + 0x38)->vf56_6()); });
+                [&](World &w) { return RelPtr(A::GetPersistDBRecord(TSFace(w.primary), nullptr)); });
     }
 }
 
@@ -421,7 +459,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_15, 0x1f0c20)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf56_15", seed,
                 [&](World &w) { return orig(w.primary + 0x38); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecordITS *>(w.primary + 0x38)->vf56_15(); });
+                [&](World &w) { return A::GetDataLength(TSFace(w.primary), nullptr); });
     }
 }
 
@@ -433,7 +471,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_16, 0x1f0ed0)
         uint32_t a = PickWord(r);
         Compare(ctx, "vf56_16", seed,
                 [&](World &w) { return orig(w.primary + 0x38, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecordITS *>(w.primary + 0x38)->vf56_16(a); });
+                [&](World &w) { return A::SetDataPosition(TSFace(w.primary), nullptr, a); });
     }
 }
 
@@ -443,7 +481,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_17, 0x1f0ab0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf56_17", seed,
                 [&](World &w) { return orig(w.primary + 0x38); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecordITS *>(w.primary + 0x38)->vf56_17(); });
+                [&](World &w) { return A::GetDataPosition(TSFace(w.primary), nullptr); });
     }
 }
 
@@ -454,8 +492,8 @@ DIFF_TEST(TSPersistDBRecord_vf60_13, 0x1f0df0)
         std::mt19937 r(seed * 2654435761u + 1);
         uint32_t a = PickWord(r);
         Compare(ctx, "vf60_13", seed,
-                [&](World &w) { return orig(w.primary + 0x3c, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecordIGZ *>(w.primary + 0x3c)->vf60_13(a); });
+                [&](World &w) { return uint8_t(orig(w.primary + 0x3c, a)); },
+                [&](World &w) { return uint8_t(A::SeekAbsolute(GZFace(w.primary), nullptr, a)); });
     }
 }
 
@@ -466,8 +504,8 @@ DIFF_TEST(TSPersistDBRecord_vf60_14, 0x1f0e10)
         std::mt19937 r(seed * 2654435761u + 1);
         uint32_t a = PickWord(r);
         Compare(ctx, "vf60_14", seed,
-                [&](World &w) { return orig(w.primary + 0x3c, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersistDBRecordIGZ *>(w.primary + 0x3c)->vf60_14(a); });
+                [&](World &w) { return uint8_t(orig(w.primary + 0x3c, a)); },
+                [&](World &w) { return uint8_t(A::SeekRelative(GZFace(w.primary), nullptr, static_cast<int32_t>(a))); });
     }
 }
 
@@ -489,7 +527,7 @@ DIFF_TEST(TSPersistDBRecord_vf60_15, 0x1f0a70)
                 },
                 [&](World &w) {
                     uint32_t a2 = nullOut ? 0 : static_cast<uint32_t>(Addr(w.primary + outOff));
-                    return static_cast<uint64_t>(static_cast<uint8_t>(reinterpret_cast<cTSPersistDBRecordIGZ *>(w.primary + 0x3c)->vf60_15(a1, a2)));
+                    return static_cast<uint64_t>(static_cast<uint8_t>(A::QueryChild(GZFace(w.primary), nullptr, a1, reinterpret_cast<void **>(uintptr_t(a2)))));
                 });
     }
 }
@@ -507,7 +545,7 @@ DIFF_TEST(TSPersistDBRecord_vf60_17, 0x1f0bf0)
                     return static_cast<uint64_t>(static_cast<uint8_t>(orig(w.primary + 0x3c, mask)));
                 },
                 [&](World &w) {
-                    return static_cast<uint64_t>(reinterpret_cast<cTSPersistDBRecordIGZ *>(w.primary + 0x3c)->vf60_17(static_cast<uint8_t>(mask)));
+                    return static_cast<uint64_t>(A::TestHighFlags(GZFace(w.primary), nullptr, static_cast<uint8_t>(mask)));
                 });
     }
 }
@@ -525,7 +563,7 @@ DIFF_TEST(TSPersistDBRecord_vf60_18, 0x1f0fa0)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSPersistDBRecordIGZ *>(w.primary + 0x3c)->vf60_18(static_cast<uint8_t>(bits), static_cast<uint8_t>(set));
+                    A::SetHighFlags(GZFace(w.primary), nullptr, static_cast<uint8_t>(bits), static_cast<uint8_t>(set) != 0);
                     return uint64_t(0);
                 });
     }
@@ -537,17 +575,6 @@ namespace {
 
 using PtrArgRet32 = uint32_t(__thiscall *)(void *, void *);
 using NoArgRet8 = uint8_t(__thiscall *)(void *);
-
-using IS = cTSPersistDBRecordIS;
-using SS = cTSPersistDBRecordSS;
-using Slots = cTSPersistDBRecordSlots;
-using ITS2 = cTSPersistDBRecordITS2;
-using IGZ2 = cTSPersistDBRecordIGZ2;
-
-template <typename T> T *As(uint8_t *p)
-{
-    return reinterpret_cast<T *>(p);
-}
 
 // A pointer-sized value in the primary object.
 uintptr_t GetPtr(const World &w, size_t off)
@@ -589,7 +616,7 @@ DIFF_TEST(TSPersistDBRecord_vf16_18, 0x1f0a33)
     auto orig = ctx.Original<NoArgRet8>(0x1f0a33);
     for (uint32_t seed = 0; seed < 300; ++seed)
         Compare(ctx, "vf16_18", seed, [&](World &w) { return uint64_t(orig(w.primary + 0x10)); },
-                [&](World &w) { return uint64_t(As<IS>(w.primary + 0x10)->vf16_18()); });
+                [&](World &w) { return uint64_t(uint8_t(A::GetErrorIS(ISFace(w.primary), nullptr))); });
 }
 
 DIFF_TEST(TSPersistDBRecord_vf32_13, 0x1f0a3b)
@@ -597,19 +624,15 @@ DIFF_TEST(TSPersistDBRecord_vf32_13, 0x1f0a3b)
     auto orig = ctx.Original<NoArgRet8>(0x1f0a3b);
     for (uint32_t seed = 0; seed < 300; ++seed)
         Compare(ctx, "vf32_13", seed, [&](World &w) { return uint64_t(orig(w.primary + 0x20)); },
-                [&](World &w) { return uint64_t(As<SS>(w.primary + 0x20)->vf32_13()); });
+                [&](World &w) { return uint64_t(uint8_t(A::GetErrorSS(SSFace(w.primary), nullptr))); });
 }
 
 DIFF_TEST(TSPersistDBRecord_vf32_7, 0x1f0860)
 {
     auto orig = ctx.Original<NoArgPtr>(0x1f0860);
-    uint64_t o = RelPtr(orig(reinterpret_cast<void *>(0x20)));
-    uint64_t u = RelPtr(reinterpret_cast<SS *>(0x20)->vf32_7());
-    ++ctx.cases;
-    if (o != u) ctx.Fail("vf32_7 with this = 0x20: original %llx, ours %llx", static_cast<unsigned long long>(o), static_cast<unsigned long long>(u));
     for (uint32_t seed = 0; seed < 100; ++seed)
         Compare(ctx, "vf32_7", seed, [&](World &w) { return RelPtr(orig(w.primary + 0x20)); },
-                [&](World &w) { return RelPtr(As<SS>(w.primary + 0x20)->vf32_7()); });
+                [&](World &w) { return RelPtr(A::GetIStream(SSFace(w.primary), nullptr)); });
 }
 
 DIFF_TEST(TSPersistDBRecord_vf32_10, 0x1f0a10)
@@ -618,7 +641,7 @@ DIFF_TEST(TSPersistDBRecord_vf32_10, 0x1f0a10)
     for (uint32_t seed = 0; seed < 300; ++seed)
         Compare(ctx, "vf32_10", seed,
                 [&](World &w) { return uint64_t(orig(w.primary + 0x20) - gTextPtr); },
-                [&](World &w) { return uint64_t(As<SS>(w.primary + 0x20)->vf32_10() - gTextPtr); });
+                [&](World &w) { return uint64_t(uint32_t(Addr(A::GetData(SSFace(w.primary), nullptr))) - gTextPtr); });
 }
 
 DIFF_TEST(TSPersistDBRecord_vf32_11, 0x1f09e0)
@@ -626,7 +649,7 @@ DIFF_TEST(TSPersistDBRecord_vf32_11, 0x1f09e0)
     auto orig = ctx.Original<NoArgRet32>(0x1f09e0);
     for (uint32_t seed = 0; seed < 300; ++seed)
         Compare(ctx, "vf32_11", seed, [&](World &w) { return uint64_t(orig(w.primary + 0x20)); },
-                [&](World &w) { return uint64_t(As<SS>(w.primary + 0x20)->vf32_11()); });
+                [&](World &w) { return uint64_t(A::GetDataSize(SSFace(w.primary), nullptr)); });
 }
 
 DIFF_TEST(TSPersistDBRecord_vf29_vf31, 0x1f0f90)
@@ -636,10 +659,10 @@ DIFF_TEST(TSPersistDBRecord_vf29_vf31, 0x1f0f90)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         std::mt19937 r(seed * 2654435761u + 1);
         uint32_t a = PickWord(r);
-        Compare(ctx, "vf29", seed, [&](World &w) { return uint64_t(orig29(w.primary, a)); },
-                [&](World &w) { return uint64_t(As<Slots>(w.primary)->vf29(a)); });
-        Compare(ctx, "vf31", seed, [&](World &w) { return uint64_t(orig31(w.primary, a)); },
-                [&](World &w) { return uint64_t(As<Slots>(w.primary)->vf31(a)); });
+        Compare(ctx, "vf29", seed, [&](World &w) { return uint64_t(uint8_t(orig29(w.primary, a))); },
+                [&](World &w) { return uint64_t(uint8_t(Whole(w.primary)->cTSPersistDBRecord::SetKeyType(a))); });
+        Compare(ctx, "vf31", seed, [&](World &w) { return uint64_t(uint8_t(orig31(w.primary, a))); },
+                [&](World &w) { return uint64_t(uint8_t(Whole(w.primary)->cTSPersistDBRecord::SetKeyInstance(a))); });
     }
 }
 
@@ -649,9 +672,9 @@ DIFF_TEST(TSPersistDBRecord_AddRef, 0x1f0805)
     auto origIgz = ctx.Original<NoArgRet32>(0x1f080d);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "ITS AddRef", seed, [&](World &w) { return uint64_t(origIts(w.primary + 0x38)); },
-                [&](World &w) { return uint64_t(As<ITS2>(w.primary + 0x38)->AddRef()); });
+                [&](World &w) { return uint64_t(A::AddRefTS(TSFace(w.primary), nullptr)); });
         Compare(ctx, "IGZ AddRef", seed, [&](World &w) { return uint64_t(origIgz(w.primary + 0x3c)); },
-                [&](World &w) { return uint64_t(As<IGZ2>(w.primary + 0x3c)->AddRef()); });
+                [&](World &w) { return uint64_t(A::AddRefGZ(GZFace(w.primary), nullptr)); });
     }
 }
 
@@ -659,15 +682,11 @@ DIFF_TEST(TSPersistDBRecord_vf56_3_4, 0x1f0884)
 {
     auto orig3 = ctx.Original<NoArgPtr>(0x1f0884);
     auto orig4 = ctx.Original<NoArgPtr>(0x1f086c);
-    uint64_t o = RelPtr(orig4(reinterpret_cast<void *>(0x38)));
-    uint64_t u = RelPtr(reinterpret_cast<ITS2 *>(0x38)->vf56_4());
-    ++ctx.cases;
-    if (o != u) ctx.Fail("vf56_4 with this = 0x38: original %llx, ours %llx", static_cast<unsigned long long>(o), static_cast<unsigned long long>(u));
     for (uint32_t seed = 0; seed < 100; ++seed) {
         Compare(ctx, "vf56_3", seed, [&](World &w) { return RelPtr(orig3(w.primary + 0x38)); },
-                [&](World &w) { return RelPtr(As<ITS2>(w.primary + 0x38)->vf56_3()); });
+                [&](World &w) { return RelPtr(A::GetOStreamTS(TSFace(w.primary), nullptr)); });
         Compare(ctx, "vf56_4", seed, [&](World &w) { return RelPtr(orig4(w.primary + 0x38)); },
-                [&](World &w) { return RelPtr(As<ITS2>(w.primary + 0x38)->vf56_4()); });
+                [&](World &w) { return RelPtr(A::GetIStreamTS(TSFace(w.primary), nullptr)); });
     }
 }
 
@@ -678,11 +697,11 @@ DIFF_TEST(TSPersistDBRecord_vf56_9_10_11, 0x1f0a2b)
     auto orig11 = ctx.Original<NoArgRet32>(0x1f0a60);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf56_9", seed, [&](World &w) { return uint64_t(orig9(w.primary + 0x38) - gTextPtr); },
-                [&](World &w) { return uint64_t(As<ITS2>(w.primary + 0x38)->vf56_9() - gTextPtr); });
+                [&](World &w) { return uint64_t(uint32_t(Addr(A::GetDataTS(TSFace(w.primary), nullptr))) - gTextPtr); });
         Compare(ctx, "vf56_10", seed, [&](World &w) { return uint64_t(orig10(w.primary + 0x38)); },
-                [&](World &w) { return uint64_t(As<ITS2>(w.primary + 0x38)->vf56_10()); });
+                [&](World &w) { return uint64_t(A::GetDataSizeTS(TSFace(w.primary), nullptr)); });
         Compare(ctx, "vf56_11", seed, [&](World &w) { return uint64_t(orig11(w.primary + 0x38) - gTextPtr); },
-                [&](World &w) { return uint64_t(As<ITS2>(w.primary + 0x38)->vf56_11() - gTextPtr); });
+                [&](World &w) { return uint64_t(uint32_t(Addr(A::GetRawData(TSFace(w.primary), nullptr))) - gTextPtr); });
     }
 }
 
@@ -702,10 +721,34 @@ DIFF_TEST(TSPersistDBRecord_vf56_20, 0x1f0cd0)
         Put(w.primary, 0x24, static_cast<uint32_t>(pos + len + 1 + delta));
         if (r() % 20 == 0) Put(w.primary, 0x24, uint32_t(0));
     };
-    for (uint32_t seed = 0; seed < 600; ++seed)
+    // Narrowed (docs/verification.md): when the string's NUL lies past the data the original's strlen reads on past it
+    // (and past the buffer when there is none); ours stops at the data. Those cases fail on both sides and are checked
+    // on ours alone: false, SetError(1), the position just past the data. Strings ending inside compare.
+    for (uint32_t seed = 0; seed < 600; ++seed) {
+        World &sw = SharedWorld();
+        Build(sw, seed);
+        prep(sw, seed);
+        uint32_t pos, size;
+        std::memcpy(&pos, sw.primary + 0x2c, 4);
+        std::memcpy(&size, sw.primary + 0x24, 4);
+        uint32_t end = static_cast<uint32_t>(std::strlen(sw.text + pos)) + pos; // where the NUL is
+        if (end >= size) {
+            Outcome ob = Run(sw, [&](World &w) {
+                return uint64_t(A::GetPaddedCString(TSFace(w.primary), nullptr, reinterpret_cast<cIGZString *>(w.arg)));
+            });
+            uint32_t after;
+            std::memcpy(&after, sw.primary + 0x2c, 4);
+            ++ctx.cases;
+            const std::vector<uint32_t> setError = {24, 4, 1}; // SetError(1), the world's fake slot 24
+            if (ob.ret != 0 || ob.trace != setError || after != (pos > size ? pos : size) + 1)
+                ctx.Fail("vf56_20 seed %u: unterminated string: ours returned %llu, position %u", seed,
+                         static_cast<unsigned long long>(ob.ret), after);
+            continue;
+        }
         Compare(ctx, "vf56_20", seed,
                 [&](World &w) { return uint64_t(uint8_t(orig(w.primary + 0x38, w.arg))); },
-                [&](World &w) { return uint64_t(As<ITS2>(w.primary + 0x38)->vf56_20(w.arg)); }, prep);
+                [&](World &w) { return uint64_t(A::GetPaddedCString(TSFace(w.primary), nullptr, reinterpret_cast<cIGZString *>(w.arg))); }, prep);
+    }
 }
 
 DIFF_TEST(TSPersistDBRecord_vf56_22, 0x1f0ef0)
@@ -729,7 +772,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_22, 0x1f0ef0)
                 },
                 [&](World &w) {
                     before = GetPtr(w, 0x58);
-                    uint64_t r = As<ITS2>(w.primary + 0x38)->vf56_22(w.arg);
+                    uint64_t r = A::SetName(TSFace(w.primary), nullptr, *reinterpret_cast<const cIGZString *>(w.arg));
                     after(w);
                     return r;
                 },
@@ -756,6 +799,10 @@ DIFF_TEST(TSPersistDBRecord_vf56_23, 0x1f0ad0)
         }
         Put(w.primary, 0x58, uintptr_t(r() % 4 == 0 ? Pick(w, 1 + r() % 2) : nullptr));
     };
+    // Narrowed (docs/verification.md): only each header getter's first call is traced (gFirstGetterReadsOnly). The
+    // original reads the buffer pointer four times and the header size twice, ours each once; the fakes answer the
+    // same every time, so the repeats change nothing. The order of first reads and every other call is still compared.
+    gFirstGetterReadsOnly = true;
     for (uint32_t seed = 0; seed < 800; ++seed) {
         uintptr_t before = 0;
         Compare(ctx, "vf56_23", seed,
@@ -767,11 +814,28 @@ DIFF_TEST(TSPersistDBRecord_vf56_23, 0x1f0ad0)
                 },
                 [&](World &w) {
                     before = GetPtr(w, 0x58);
-                    uint64_t r = As<ITS2>(w.primary + 0x38)->vf56_23(w.arg);
+                    uint64_t r = A::GetName(TSFace(w.primary), nullptr, reinterpret_cast<cIGZString *>(w.arg));
                     DigestAndRestore(w, 0x58, before);
                     return r;
                 },
                 prep);
+    }
+    gFirstGetterReadsOnly = false;
+    // Ours alone: no buffer under a non-empty header (the original reads through the null pointer): nothing is cached
+    // and the answer is false.
+    for (uint32_t seed = 0; seed < 50; ++seed) {
+        World &sw = SharedWorld();
+        Build(sw, seed);
+        prep(sw, seed);
+        gRetS12 = 1 + seed % 20;
+        Put(sw.primary, 0x58, uintptr_t(0));
+        Outcome ob = Run(sw, [&](World &w) {
+            gTextOff = 0u - gTextPtr; // the fake buffer getter answers null
+            return uint64_t(A::GetName(TSFace(w.primary), nullptr, reinterpret_cast<cIGZString *>(w.arg)));
+        });
+        ++ctx.cases;
+        if (ob.ret != 0 || GetPtr(sw, 0x58) != 0) ctx.Fail("vf56_23 seed %u: null buffer: ours returned %llu", seed,
+                                                            static_cast<unsigned long long>(ob.ret));
     }
 }
 
@@ -785,11 +849,11 @@ DIFF_TEST(TSPersistDBRecord_vf56_25_26, 0x1f0e70)
         // The key comes from the second half of the world's text buffer (random bytes).
         Compare(ctx, "vf56_25", seed,
                 [&](World &w) { orig25(w.primary + 0x38, w.text + 50); return uint64_t(0); },
-                [&](World &w) { As<ITS2>(w.primary + 0x38)->vf56_25(w.text + 50); return uint64_t(0); });
+                [&](World &w) { Whole(w.primary)->cTSPersistDBRecord::SetKey(*reinterpret_cast<const cGZPersistResourceKey *>(w.text + 50)); return uint64_t(0); });
         // Only the stored byte is compared: the original leaves the argument byte in al, nothing else defined.
         Compare(ctx, "vf56_26", seed,
                 [&](World &w) { orig26(w.primary + 0x38, a); return uint64_t(0); },
-                [&](World &w) { As<ITS2>(w.primary + 0x38)->vf56_26(a); return uint64_t(0); });
+                [&](World &w) { Whole(w.primary)->cTSPersistDBRecord::SetMarker(static_cast<uint8_t>(a)); return uint64_t(0); });
     }
 }
 
@@ -799,10 +863,10 @@ DIFF_TEST(TSPersistDBRecord_GetKey_SetKey, 0x1f0a68)
     auto origSet = ctx.Original<PtrArgRet32>(0x1f0e7e);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "GetKey", seed, [&](World &w) { return RelPtr(origGet(w.primary + 0x3c)); },
-                [&](World &w) { return RelPtr(As<IGZ2>(w.primary + 0x3c)->GetKey()); });
+                [&](World &w) { return RelPtr(&A::GetKeyGZ(GZFace(w.primary), nullptr)); });
         Compare(ctx, "SetKey", seed,
                 [&](World &w) { origSet(w.primary + 0x3c, w.text + 50); return uint64_t(0); },
-                [&](World &w) { As<IGZ2>(w.primary + 0x3c)->SetKey(w.text + 50); return uint64_t(0); });
+                [&](World &w) { A::SetKeyGZ(GZFace(w.primary), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.text + 50)); return uint64_t(0); });
     }
 }
 
@@ -812,12 +876,12 @@ DIFF_TEST(TSPersistDBRecord_Close_vf60_10_12, 0x1f07e0)
     auto orig10 = ctx.Original<NoArgRet32>(0x1f0be0);
     auto orig12 = ctx.Original<NoArgRet32>(0x1f0aa0);
     for (uint32_t seed = 0; seed < 300; ++seed) {
-        Compare(ctx, "Close", seed, [&](World &w) { return uint64_t(origClose(w.primary + 0x3c)); },
-                [&](World &w) { return uint64_t(As<IGZ2>(w.primary + 0x3c)->Close()); });
+        Compare(ctx, "Close", seed, [&](World &w) { return uint64_t(uint8_t(origClose(w.primary + 0x3c)) != 0); },
+                [&](World &w) { return uint64_t(uint8_t(A::Close(GZFace(w.primary), nullptr)) != 0); });
         Compare(ctx, "vf60_10", seed, [&](World &w) { return uint64_t(orig10(w.primary + 0x3c)); },
-                [&](World &w) { return uint64_t(As<IGZ2>(w.primary + 0x3c)->vf60_10()); });
+                [&](World &w) { return uint64_t(A::GetSize(GZFace(w.primary), nullptr)); });
         Compare(ctx, "vf60_12", seed, [&](World &w) { return uint64_t(orig12(w.primary + 0x3c)); },
-                [&](World &w) { return uint64_t(As<IGZ2>(w.primary + 0x3c)->vf60_12()); });
+                [&](World &w) { return uint64_t(A::GetPosition(GZFace(w.primary), nullptr)); });
     }
 }
 
@@ -841,7 +905,7 @@ DIFF_TEST(TSPersistDBRecord_vf60_16, 0x1f0ea0)
                 },
                 [&](World &w) {
                     before = GetPtr(w, 0x5c);
-                    As<IGZ2>(w.primary + 0x3c)->vf60_16(Pick(w, pick));
+                    Whole(w.primary)->cTSPersistDBRecord::SetChild(static_cast<cIGZUnknown *>(Pick(w, pick)));
                     DigestAndRestore(w, 0x5c, before);
                     return uint64_t(0);
                 },
@@ -870,9 +934,10 @@ using Th1P = uint32_t(__thiscall *)(void *, void *);
 using Th2 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
 using Th2P = uint32_t(__thiscall *)(void *, const void *, uint32_t);
 using ThQI = uint32_t(__thiscall *)(void *, uint32_t, void **);
-using Obj = cTSPersistDBRecordObject;
+using Ctor = void *(__thiscall *)(void *, uint32_t);
+using A = cTSPersistDBRecordAdapters;
 
-constexpr size_t kBytes = Obj::kSize;
+constexpr size_t kBytes = sizeof(cTSPersistDBRecord);
 
 std::vector<uint32_t> gTrace;
 uintptr_t gBase = 0;
@@ -882,6 +947,7 @@ uint32_t gReadSize = 0;
 bool gReadFail = false;
 uint32_t gS12Base = 0, gS12Calls = 0;
 const void *gFakeVT[5] = {};
+vtpair::Side gSide = vtpair::Side::Original; // the side the current Run is on
 
 struct IdEntry {
     const void *p;
@@ -905,10 +971,12 @@ void Note(uint32_t kind, const void *self)
 constexpr size_t kVtOffsets[5] = {0x00, 0x10, 0x20, 0x38, 0x3c};
 
 // A vtable word as the trace sees it: the world's own fake vtable becomes a marker, anything else (the
-// game's vtables, which every world shares) is kept.
+// game's vtables, which every world shares) is kept, with our tables (the ones our constructor and destructor store)
+// mapped to the game's they pair with (tests/vt_pairs.cpp).
 uint32_t NormVT(int k, uint32_t v)
 {
-    return v == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gFakeVT[k])) ? 0xfa4e0000u + k : v;
+    if (v == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gFakeVT[k]))) return 0xfa4e0000u + k;
+    return gSide == vtpair::Side::Ours ? vtpair::ToGame(v) : v;
 }
 
 uint32_t __fastcall FakeAddRef(void *self, void *)
@@ -1042,11 +1110,11 @@ void RBuild(RWorld &w, const difftest::Context &ctx, uint32_t seed, const Shape 
     std::memset(w.cache, 0, sizeof(w.cache));
     std::memset(w.second, 0, sizeof(w.second));
 
-    std::memcpy(w.vtP, ctx.image.At(Obj::kVTableRecord), sizeof(w.vtP));
-    std::memcpy(w.vtIS, ctx.image.At(Obj::kVTableIS), sizeof(w.vtIS));
-    std::memcpy(w.vtSS, ctx.image.At(Obj::kVTableSS), sizeof(w.vtSS));
-    std::memcpy(w.vtITS, ctx.image.At(Obj::kVTableITS), sizeof(w.vtITS));
-    std::memcpy(w.vtIGZ, ctx.image.At(Obj::kVTableIGZ), sizeof(w.vtIGZ));
+    std::memcpy(w.vtP, ctx.image.At(cTSPersistDBRecord::kVTable), sizeof(w.vtP));
+    std::memcpy(w.vtIS, ctx.image.At(cTSPersistDBRecord::kVTableIStream), sizeof(w.vtIS));
+    std::memcpy(w.vtSS, ctx.image.At(cTSPersistDBRecord::kVTableSerializable), sizeof(w.vtSS));
+    std::memcpy(w.vtITS, ctx.image.At(cTSPersistDBRecord::kVTableRecord), sizeof(w.vtITS));
+    std::memcpy(w.vtIGZ, ctx.image.At(cTSPersistDBRecord::kVTableGZRecord), sizeof(w.vtIGZ));
     w.vtP[1] = w.vtIS[1] = w.vtSS[1] = w.vtITS[1] = w.vtIGZ[1] = reinterpret_cast<void *>(&FakeAddRef);
     w.vtP[18] = reinterpret_cast<void *>(&FakeGetError);
     w.vtP[21] = reinterpret_cast<void *>(&FakeDelete);
@@ -1158,8 +1226,11 @@ void RCompare(difftest::Context &ctx, const char *name, uint32_t seed, const Sha
     RWorld a, b;
     RBuild(a, ctx, seed, shape);
     RBuild(b, ctx, seed, shape);
+    gSide = vtpair::Side::Original;
     Outcome oa = Run(a, origCall);
+    gSide = vtpair::Side::Ours;
     Outcome ob = Run(b, oursCall);
+    gSide = vtpair::Side::Original;
     ++ctx.cases;
     if (oa.ret != ob.ret) ctx.Fail("%s seed %u: original returned 0x%llx, ours 0x%llx", name, seed, (unsigned long long)oa.ret, (unsigned long long)ob.ret);
     else if (oa.trace != ob.trace) ctx.Fail("%s seed %u: recorded calls differ (%zu vs %zu words)", name, seed, oa.trace.size(), ob.trace.size());
@@ -1173,9 +1244,26 @@ void RCompare(difftest::Context &ctx, const char *name, uint32_t seed, const Sha
     if (ob.deleted) b.freed = true;
 }
 
-template <typename T> T *As(RWorld &w, size_t off)
+// The record in a world, and its faces (the real casts).
+cTSPersistDBRecord *Rec(RWorld &w)
 {
-    return reinterpret_cast<T *>(w.obj + off);
+    return reinterpret_cast<cTSPersistDBRecord *>(w.obj);
+}
+cRZIStream *ISFace(RWorld &w)
+{
+    return Rec(w);
+}
+cIGZSerializableStream *SSFace(RWorld &w)
+{
+    return Rec(w);
+}
+cITSPersistDBRecord *TSFace(RWorld &w)
+{
+    return Rec(w);
+}
+cIGZPersistDBRecord *GZFace(RWorld &w)
+{
+    return Rec(w);
 }
 
 constexpr int kCases = 700;
@@ -1214,7 +1302,7 @@ DIFF_TEST(TSPersistDBRecord_Construct, 0x1f0690)
         // (the padding bytes are left as they were, which the whole-object comparison checks).
         RCompare(ctx, "Construct", i, shape,
                 [&](RWorld &w) { return uint64_t(orig(w.obj, order) - RAddr(w.obj)); },
-                [&](RWorld &w) { return uint64_t(RAddr(As<Obj>(w, 0)->Construct(order)) - RAddr(w.obj)); });
+                [&](RWorld &w) { return uint64_t(RAddr(reinterpret_cast<Ctor>(const_cast<uint8_t *>(&cTSPersistDBRecord_Constructor))(w.obj, order)) - RAddr(w.obj)); });
     }
 }
 
@@ -1228,7 +1316,7 @@ DIFF_TEST(TSPersistDBRecord_Create, 0x1f0900)
     for (int i = 0; i < 50; ++i) {
         heappoison::Scope poison(ctx, i % 2 ? 0x5a : 0xcd);
         void *a = orig();
-        void *b = Obj::Create();
+        void *b = cTSPersistDBRecord::Create();
         ++ctx.cases;
         if (!a || !b) {
             ctx.Fail("Create run %d: original %p, ours %p", i, a, b);
@@ -1236,9 +1324,19 @@ DIFF_TEST(TSPersistDBRecord_Create, 0x1f0900)
         }
         const auto *pa = static_cast<const uint8_t *>(a) - 0x38;
         const auto *pb = static_cast<const uint8_t *>(b) - 0x38;
+        // The five table words: ours are our class's tables, each the pair of the game's (tests/vt_pairs.cpp).
+        static const size_t kTableAt[] = {0x00, 0x10, 0x20, 0x38, 0x3c};
+        uint8_t mb[kBytes];
+        std::memcpy(mb, pb, kBytes);
+        for (size_t at : kTableAt) {
+            uint32_t word;
+            std::memcpy(&word, mb + at, 4);
+            word = vtpair::ToGame(word);
+            std::memcpy(mb + at, &word, 4);
+        }
         for (size_t k = 0; k < kBytes; ++k) {
-            if (defined(k) && pa[k] != pb[k]) {
-                ctx.Fail("Create run %d: byte +0x%zx differs (original 0x%02x, ours 0x%02x)", i, k, pa[k], pb[k]);
+            if (defined(k) && pa[k] != mb[k]) {
+                ctx.Fail("Create run %d: byte +0x%zx differs (original 0x%02x, ours 0x%02x)", i, k, pa[k], mb[k]);
                 break;
             }
         }
@@ -1263,7 +1361,7 @@ DIFF_TEST(TSPersistDBRecord_DeletingDestructor, 0x1f0740)
                     return uint64_t(r == RAddr(w.obj));
                 },
                 [&](RWorld &w) {
-                    Obj *r = As<Obj>(w, 0)->DeletingDestructor(flags);
+                    cTSPersistDBRecord *r = A::DeletingDestructor(Rec(w), nullptr, flags);
                     if (flags & 1) w.freed = true;
                     return uint64_t(RAddr(r) == RAddr(w.obj));
                 });
@@ -1274,7 +1372,7 @@ DIFF_TEST(TSPersistDBRecord_DeletingDestructor, 0x1f0740)
                     return uint64_t(r == RAddr(w.obj));
                 },
                 [&](RWorld &w) {
-                    Obj *r = As<cTSPersistDBRecordIS2>(w, 0x10)->vf16_21(flags);
+                    cTSPersistDBRecord *r = A::DeletingDestructorIS(ISFace(w), nullptr, flags);
                     if (flags & 1) w.freed = true;
                     return uint64_t(RAddr(r) == RAddr(w.obj));
                 });
@@ -1288,7 +1386,8 @@ DIFF_TEST(TSPersistDBRecord_QueryInterface, 0x1f0c60)
     ThQI origs[5];
     for (int k = 0; k < 5; ++k) origs[k] = ctx.Original<ThQI>(rvas[k]);
     // Subobject offsets of the thunks: the primary, then +0x10, +0x20, +0x38, +0x3c.
-    const uint32_t riids[] = {Obj::kIdITS,  Obj::kIdIGZ,  Obj::kIdITS - 1,  Obj::kIdIGZ + 1, 0x853d26deu, 0xe4fda3d4u,
+    const uint32_t riids[] = {cTSPersistDBRecord::kIdTSRecord, cTSPersistDBRecord::kIdGZRecord, cTSPersistDBRecord::kIdTSRecord - 1,
+                              cTSPersistDBRecord::kIdGZRecord + 1, 0x853d26deu, 0xe4fda3d4u,
                               1u,           0xc51b11cbu,  0x051b11bdu,      0u};
     std::mt19937 rng(22);
     for (int i = 0; i < kCases; ++i) {
@@ -1310,11 +1409,11 @@ DIFF_TEST(TSPersistDBRecord_QueryInterface, 0x1f0c60)
                         void **out = reinterpret_cast<void **>(outB);
                         bool r = false;
                         switch (k) {
-                        case 0: r = As<Obj>(w, 0)->QueryInterface(riid, out); break;
-                        case 1: r = As<cTSPersistDBRecordIS2>(w, 0x10)->QueryInterface(riid, out); break;
-                        case 2: r = As<cTSPersistDBRecordSS2>(w, 0x20)->QueryInterface(riid, out); break;
-                        case 3: r = As<cTSPersistDBRecordITS3>(w, 0x38)->QueryInterface(riid, out); break;
-                        default: r = As<cTSPersistDBRecordIGZ3>(w, 0x3c)->QueryInterface(riid, out); break;
+                        case 0: r = A::QueryInterface(Rec(w), nullptr, riid, out); break;
+                        case 1: r = A::QueryInterfaceIS(ISFace(w), nullptr, riid, out); break;
+                        case 2: r = A::QueryInterfaceSS(SSFace(w), nullptr, riid, out); break;
+                        case 3: r = A::QueryInterfaceTS(TSFace(w), nullptr, riid, out); break;
+                        default: r = A::QueryInterfaceGZ(GZFace(w), nullptr, riid, out); break;
                         }
                         markB = mark(outB, w);
                         return uint64_t(r);
@@ -1346,11 +1445,11 @@ DIFF_TEST(TSPersistDBRecord_Release, 0x1f0dc0)
                     [&](RWorld &w) {
                         prep(w);
                         switch (k) {
-                        case 0: return uint64_t(As<Obj>(w, 0)->Release());
-                        case 1: return uint64_t(As<cTSPersistDBRecordIS2>(w, 0x10)->Release());
-                        case 2: return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->Release());
-                        case 3: return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->Release());
-                        default: return uint64_t(As<cTSPersistDBRecordIGZ3>(w, 0x3c)->Release());
+                        case 0: return uint64_t(Rec(w)->cTSPersistDBRecord::Release());
+                        case 1: return uint64_t(A::ReleaseIS(ISFace(w), nullptr));
+                        case 2: return uint64_t(A::ReleaseSS(SSFace(w), nullptr));
+                        case 3: return uint64_t(A::ReleaseTS(TSFace(w), nullptr));
+                        default: return uint64_t(A::ReleaseGZ(GZFace(w), nullptr));
                         }
                     });
         }
@@ -1367,13 +1466,13 @@ DIFF_TEST(TSPersistDBRecord_AddRefShared, 0x1f07f0)
     for (int i = 0; i < 300; ++i) {
         Shape shape;
         RCompare(ctx, "AddRef", i, shape, [&](RWorld &w) { return uint64_t(orig(w.obj)); },
-                [&](RWorld &w) { return uint64_t(As<Obj>(w, 0)->AddRef()); });
+                [&](RWorld &w) { return uint64_t(Rec(w)->cTSPersistDBRecord::AddRef()); });
         RCompare(ctx, "AddRefIS", i, shape, [&](RWorld &w) { return uint64_t(origIS(w.obj + 0x10)); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordIS2>(w, 0x10)->AddRef()); });
+                [&](RWorld &w) { return uint64_t(static_cast<cTSPersistDBRecord &>(*ISFace(w)).cTSPersistDBRecord::AddRef()); });
         RCompare(ctx, "AddRefSS", i, shape, [&](RWorld &w) { return uint64_t(origSS(w.obj + 0x20)); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->AddRef()); });
+                [&](RWorld &w) { return uint64_t(static_cast<cTSPersistDBRecord &>(*SSFace(w)).cTSPersistDBRecord::AddRef()); });
         RCompare(ctx, "vf32_6", i, shape, [&](RWorld &w) { return uint64_t(origSS6(w.obj + 0x20) - RAddr(w.obj)); },
-                [&](RWorld &w) { return uint64_t(RAddr(As<cTSPersistDBRecordSS2>(w, 0x20)->vf32_6()) - RAddr(w.obj)); });
+                [&](RWorld &w) { return uint64_t(RAddr(static_cast<cTSPersistDBRecord &>(*SSFace(w)).cTSPersistDBRecord::GetOStream()) - RAddr(w.obj)); });
     }
 }
 
@@ -1394,11 +1493,11 @@ DIFF_TEST(TSPersistDBRecord_SetVoid, 0x1f0fd0)
         uint32_t n = PickCount(rng, probe);
         const void *s = i % 11 == 0 ? nullptr : src.data();
         RCompare(ctx, "SetVoid", i, shape, [&](RWorld &w) { return uint64_t(orig(w.obj, s, n) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<Obj>(w, 0)->SetVoid(s, n)); });
+                [&](RWorld &w) { return uint64_t(Rec(w)->cTSPersistDBRecord::SetVoid(s, n)); });
         RCompare(ctx, "SetVoidITS", i, shape, [&](RWorld &w) { return uint64_t(origITS(w.obj + 0x38, s, n) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_18(s, n)); });
+                [&](RWorld &w) { return uint64_t(A::SetVoidTS(TSFace(w), nullptr, s, n)); });
         RCompare(ctx, "SetVoidIGZ", i, shape, [&](RWorld &w) { return uint64_t(origIGZ(w.obj + 0x3c, s, n) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordIGZ3>(w, 0x3c)->vf60_9(s, n)); });
+                [&](RWorld &w) { return uint64_t(A::WriteBytes(GZFace(w), nullptr, s, n)); });
     }
 }
 
@@ -1414,13 +1513,13 @@ DIFF_TEST(TSPersistDBRecord_SetByteOrder, 0x1f0c40)
         Shape shape;
         uint32_t order = i % 5 == 0 ? 0 : i % 5 == 1 ? 1 : uint32_t(rng());
         RCompare(ctx, "SetByteOrder", i, shape, [&](RWorld &w) { return uint64_t(orig(w.obj, order) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<Obj>(w, 0)->SetByteOrder(order)); });
+                [&](RWorld &w) { return uint64_t(Rec(w)->cTSPersistDBRecord::SetByteOrder(order)); });
         RCompare(ctx, "SetByteOrderIS", i, shape, [&](RWorld &w) { return uint64_t(origIS(w.obj + 0x10, order) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordIS2>(w, 0x10)->vf16_22(order)); });
+                [&](RWorld &w) { return uint64_t(A::SetByteOrderIS(ISFace(w), nullptr, order)); });
         RCompare(ctx, "SetByteOrderSS", i, shape, [&](RWorld &w) { return uint64_t(origSS(w.obj + 0x20, order) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->vf32_8(order)); });
+                [&](RWorld &w) { return uint64_t(A::SetByteOrderSS(SSFace(w), nullptr, order)); });
         RCompare(ctx, "SetByteOrderITS", i, shape, [&](RWorld &w) { return uint64_t(origITS(w.obj + 0x38, order) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_7(order)); });
+                [&](RWorld &w) { return uint64_t(A::SetByteOrderTS(TSFace(w), nullptr, order)); });
     }
 }
 
@@ -1434,13 +1533,13 @@ DIFF_TEST(TSPersistDBRecord_Reset, 0x1f1010)
     for (int i = 0; i < kCases; ++i) {
         Shape shape;
         RCompare(ctx, "Reset", i, shape, [&](RWorld &w) { return uint64_t(orig(w.obj) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<Obj>(w, 0)->Reset()); });
+                [&](RWorld &w) { return uint64_t(Rec(w)->cTSPersistDBRecord::Reset()); });
         RCompare(ctx, "ResetIS", i, shape, [&](RWorld &w) { return uint64_t(origIS(w.obj + 0x10) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordIS2>(w, 0x10)->vf16_23()); });
+                [&](RWorld &w) { return uint64_t(A::ResetIS(ISFace(w), nullptr)); });
         RCompare(ctx, "ResetSS", i, shape, [&](RWorld &w) { return uint64_t(origSS(w.obj + 0x20) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->vf32_9()); });
+                [&](RWorld &w) { return uint64_t(A::ResetSS(SSFace(w), nullptr)); });
         RCompare(ctx, "ResetITS", i, shape, [&](RWorld &w) { return uint64_t(origITS(w.obj + 0x38) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_8()); });
+                [&](RWorld &w) { return uint64_t(A::ResetTS(TSFace(w), nullptr)); });
     }
 }
 
@@ -1471,8 +1570,9 @@ DIFF_TEST(TSPersistDBRecord_GetVoid, 0x1f0c10)
                         return r;
                     },
                     [&](RWorld &w) {
-                        uint64_t r = which ? As<cTSPersistDBRecordIGZ3>(w, 0x3c)->vf60_8(bufB, n)
-                                           : As<cTSPersistDBRecordIS2>(w, 0x10)->GetVoid(bufB, n);
+                        // The input face's GetVoid (0x1f0c10) is a jmp into the stream's: the inherited member.
+                        uint64_t r = which ? A::ReadBytes(GZFace(w), nullptr, bufB, n)
+                                           : Rec(w)->cRZSerializableStream::GetVoid(bufB, n);
                         gotB.assign(bufB, bufB + sizeof(bufB));
                         return r;
                     });
@@ -1490,7 +1590,7 @@ DIFF_TEST(TSPersistDBRecord_Write, 0x1f1030)
         Shape shape;
         shape.dataNullWithSize = true;
         RCompare(ctx, "Write", i, shape, [&](RWorld &w) { return uint64_t(orig(w.obj + 0x20, w.outS) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->Write(w.outS)); });
+                [&](RWorld &w) { return uint64_t(Rec(w)->cRZSerializableStream::Write(reinterpret_cast<ifaces::cIGZOStream *>(w.outS))); });
     }
 }
 
@@ -1516,7 +1616,7 @@ DIFF_TEST(TSPersistDBRecord_Read, 0x1f0cc0)
                 },
                 [&](RWorld &w) {
                     gReadSize = scripted;
-                    return uint64_t(As<cTSPersistDBRecordSS2>(w, 0x20)->Read(w.inS));
+                    return uint64_t(Rec(w)->cRZSerializableStream::Read(reinterpret_cast<ifaces::cIGZIStream *>(w.inS)));
                 });
     }
     gReadFail = false;
@@ -1543,7 +1643,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_14, 0x1f0fe0)
                     return uint64_t(0);
                 },
                 [&](RWorld &w) {
-                    As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_14(a);
+                    A::SetDataSize(TSFace(w), nullptr, a);
                     return uint64_t(0);
                 });
     }
@@ -1566,7 +1666,7 @@ DIFF_TEST(TSPersistDBRecord_vf56_21, 0x1f0820)
         if (a + base > 400) a = 5; // cap 0 with delta -1 would ask for 4 GB
         RCompare(ctx, "vf56_21", i, shape,
                 [&](RWorld &w) { return uint64_t(orig(w.obj + 0x38, a) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_21(a)); });
+                [&](RWorld &w) { return uint64_t(A::Resize(TSFace(w), nullptr, a)); });
     }
 }
 
@@ -1587,6 +1687,6 @@ DIFF_TEST(TSPersistDBRecord_vf56_19, 0x1f08b0)
         uint32_t value = (i % 4 == 0 ? 0u : uint32_t(rng())) | (i % 5 == 0 ? 0xabcdef00u : 0u);
         RCompare(ctx, "vf56_19", i, shape,
                 [&](RWorld &w) { return uint64_t(orig(w.obj + 0x38, value, count) & 0xff); },
-                [&](RWorld &w) { return uint64_t(As<cTSPersistDBRecordITS3>(w, 0x38)->vf56_19(static_cast<uint8_t>(value), count)); });
+                [&](RWorld &w) { return uint64_t(A::Fill(TSFace(w), nullptr, static_cast<uint8_t>(value), count)); });
     }
 }

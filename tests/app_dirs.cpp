@@ -109,7 +109,7 @@ uint32_t __fastcall FakeDirectorGet(void *, void *, uint32_t id, uint32_t iid, v
 }
 void *__cdecl FakeDirectorObject()
 {
-    Log("GetDirectorFrameworkObject");
+    Log("GZCOM");
     return &gDirector;
 }
 uint32_t __fastcall FakeImeAddRef(void *self, void *)
@@ -260,7 +260,7 @@ struct World {
         Set(0x10c95d4, &gAllocator);
         Set(0x10c95d8, reinterpret_cast<void *>(static_cast<uintptr_t>(0x80000000u))); // the guard: initialised
         Add(c.image.At(0x1ae18d), &FakeDirectorObject);
-        Add(reinterpret_cast<void *>(&GetDirectorFrameworkObject), &FakeDirectorObject);
+        Add(reinterpret_cast<void *>(&GZCOM), &FakeDirectorObject);
         Add(c.image.At(0x1c1242), &FakePathExists);
         Add(reinterpret_cast<void *>(&cRZFile::PathExists), &FakePathExists);
         Add(c.image.At(0x1c4f94), &FakeDirectoryExists);
@@ -278,7 +278,7 @@ struct World {
         Add(c.image.At(0xca6c10), &FakeReadResources);
         Add(OurCommonImplSlot(16), &FakeReadResources);
         Add(c.image.At(0x1c0c8b), &FakeFileConstruct);
-        Add(MemberAddress(static_cast<cRZFile *(cRZFile::*)(const char *)>(&cRZFile::Construct)), &FakeFileConstruct);
+        Add(const_cast<uint8_t *>(&cRZFile_PathConstructor), &FakeFileConstruct);
         Add(c.image.At(0xc28b7d), &FakeUploader);
         Add(MemberAddress<&ts::cTSAppFW::LaunchExceptionUploader>(), &FakeUploader); // ours (lane MB)
         Add(c.image.At(0xcb0890), &FakeConfigConstruct);
@@ -290,7 +290,7 @@ struct World {
         Add(MemberAddress(&ts::cTSAppPropertyFiles::LoadProperties), &FakeConfigB);
         Add(MemberAddress(&ts::cTSAppPropertyFiles::LoadConfigProperties), &FakeConfigC);
         Add(c.image.At(0x1c0458), &FakeWalk5);
-        Add(MemberAddress(&KeyMapSlot5Walker::CallSlot5ForEachKey), &FakeWalk5);
+        Add(MemberAddress(&MessageIdSet::AddNotifications), &FakeWalk5);
         gMoreSwitches.clear();
         for (const char *name : {"userDataMode", "activeUserDataDir", "templatedev", "nhdev", "activeAllUsersDataDir", "IME"})
             gMoreSwitches.push_back({name, Switch{}});

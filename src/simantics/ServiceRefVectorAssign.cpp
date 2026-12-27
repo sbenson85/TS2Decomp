@@ -3,7 +3,7 @@
 // manager's list copies (GetNamedList, Filter, FilterWith), cTSFamily::CountOutfitCombinations and two cEdithObjectModule slots.
 #include "simantics/ServiceRefVector.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/RZMemory.h"
 
 #include <cstddef>
@@ -11,19 +11,10 @@
 
 namespace {
 
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
 constexpr size_t kMaxElements = 0x3fffffff; // max_size of a vector of 4-byte pointers
 
-void AddRef(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kAddRefSlot>(object);
-}
-
-void Release(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kReleaseSlot>(object);
-}
+// The elements are cIGZUnknown faces (the vector keeps them as untyped words, as RefPtrVector does).
+cIGZUnknown *Counted(void *element) { return static_cast<cIGZUnknown *>(element); }
 
 // The counted pointer's assignment (cRZAutoRefCount::operator=): nothing for itself or the same object; else the new object
 // is counted, stored, and the old one released (null ones skipped).
@@ -33,16 +24,16 @@ void AssignElement(void **to, void *const *from)
     void *const object = *from;
     void *const old = *to;
     if (object == old) return;
-    if (object) AddRef(object);
+    if (object) Counted(object)->AddRef();
     *to = object;
-    if (old) Release(old);
+    if (old) Counted(old)->Release();
 }
 
 // Releases [first, last) (0x14a460).
 void ReleaseRange(void *const *first, void *const *last)
 {
     for (void *const *element = first; element != last; ++element)
-        if (*element) Release(*element);
+        if (*element) Counted(*element)->Release();
 }
 
 // Copies `count` pointers from `from` into raw storage at `to`, counting each (0x172b10). If counting throws, the copies made
@@ -53,7 +44,7 @@ void **CopyCounted(void *const *from, uint32_t count, void **to)
     try {
         for (; count != 0; --count, ++from) {
             *copied = *from;
-            if (*copied) AddRef(*copied);
+            if (*copied) Counted(*copied)->AddRef();
             ++copied;
         }
     } catch (...) {

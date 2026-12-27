@@ -1,14 +1,14 @@
 // The command parser's macro definitions (lane NV). See gz/MacroDefinition.h.
 #include "gz/MacroDefinition.h"
 
+// Our vtable under a C name (OwnVTable, vt_pairs).
+#pragma comment(linker, "/alternatename:_ts2_cMacroDefinition_vftable=??_7cMacroDefinition@nGZCommandParser@@6B@")
+
 #include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cBaseParser.h"
 #include "gz/cIGZString.h"
 #include "gz/cParserTexts.h"
-#include "ifaces/cIBaseParser.h"
-#include "ifaces/cIGZOStream.h"
-#include "ifaces/cRZRefCount.h"
+#include "gz/cIGZOStream.h"
 
 #include <algorithm>
 #include <cstring>
@@ -19,94 +19,85 @@ namespace nGZCommandParser {
 
 namespace {
 
+// The game's texts (gz/cParserTexts.h), by role.
+constexpr const char *kDefineInsideDefinition = ts2_rva_e7e718; // message: define inside a definition
+constexpr const char *kNameDefinedAlready = ts2_rva_e7e72c;     // message: the name is defined already
+constexpr const char *kSpace = ts2_rva_da4ca4;                  // " "
+constexpr const char *kOpenParen = ts2_rva_db12b4;              // "("
+constexpr const char *kCloseParen = ts2_rva_db12b0;             // ")"
+constexpr const char *kNewline = ts2_rva_d9e644;                // a newline
+constexpr const char *kIndent = ts2_rva_dfd044;                 // "   ": the echo's indent
+constexpr const char *kEndDef = ts2_rva_e7e73c;                 // "enddef"
+constexpr const char *kMissingParameterName = ts2_rva_e7f474;   // message: '&' or "&{" ends the text
+constexpr const char *kBadParameterName = ts2_rva_e7f48c;       // message: the name after '&' starts badly
+constexpr const char *kMissingBrace = ts2_rva_e7f3f4;           // "missing '}'"
+constexpr const char *kUnknownParameter = ts2_rva_e7f4a0;       // message; the parameter's name is appended
+
+// The length of "enddef", which the image's static initialisers set.
+uint32_t EndDefLength() { return ts2_rva_10749a0; }
+
 // The parser's character classes (the game's table at 0xe7d528: bit 2 letters, bit 4 digits; bytes from 0x80 up are in
 // none).
 bool IsDigit(unsigned char c) { return c >= '0' && c <= '9'; }
 bool IsLetterOrDigit(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || IsDigit(c); }
 bool IsNameChar(unsigned char c) { return IsLetterOrDigit(c) || c == '_'; }
 
-ifaces::cIBaseParser *ParserFace(cBaseParser *parser) { return As<ifaces::cIBaseParser>(parser->ParserFace()); }
-ifaces::cIGZOStream *Output(cBaseParser *parser) { return As<ifaces::cIGZOStream>(parser->mOutput); }
+cIGZOStream *Output(cBaseParser *parser) { return parser->mOutput; }
 void Write(cBaseParser *parser, const char *text) { Output(parser)->SetRZCharStr(text); }
 
-DefinitionVector &Definitions(cBaseParser *parser) { return *reinterpret_cast<DefinitionVector *>(&parser->mDefinitions); }
-PendingCallVector &PendingCalls(cBaseParser *parser) { return *reinterpret_cast<PendingCallVector *>(&parser->mPendingCalls); }
-
-// The parameter names of a held definition (+0x20), called through its vtable as the original does.
-cIArguments *Parameters(void *definition) { return reinterpret_cast<cIArguments *>(static_cast<char *>(definition) + 0x20); }
-// A pending call's arguments (+4), likewise through their vtable (taken from the address, so the compiler does not
-// bind the call to cArguments' own member).
-cIArguments *CallArguments(PendingCall &call) { return reinterpret_cast<cIArguments *>(reinterpret_cast<char *>(&call) + 4); }
+// The parameter names of a held definition and a pending call's arguments, as the interface the original calls them
+// through.
+cIArguments *Parameters(const DefinitionRef &definition) { return &definition->mParameters; }
+cIArguments *CallArguments(PendingCall &call) { return &call.arguments; }
 
 } // namespace
 
 // ---- cMacroDefinition -----------------------------------------------------------------------------------------------
 
-cMacroDefinition::cMacroDefinition()
+cMacroDefinition::~cMacroDefinition() = default;
+
+void __fastcall cMacroDefinitionAdapters::Destruct(cMacroDefinition *self)
 {
-    mVTable = &ts2_rva_e7db0c;
-    mRefCount = 0;
+    [[msvc::forceinline_calls]] self->cMacroDefinition::~cMacroDefinition();
 }
 
-void cMacroDefinition::Destruct()
+cMacroDefinition *__fastcall cMacroDefinitionAdapters::DeletingDestructor(cMacroDefinition *self, void *, uint32_t flags)
 {
-    mFile.~basic_string();
-    mLines.~vector();
-    mBody.~vector();
-    mParameters.~cArguments();
-    mName.~basic_string();
-    cRZRefCount::Destruct();
-}
-
-cMacroDefinition *cMacroDefinition::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
-
-uint32_t cMacroDefinition::AddRef()
-{
-    return ++mRefCount;
-}
-
-uint32_t cMacroDefinition::RemoveRef()
-{
-    if (mRefCount != 0) --mRefCount;
-    return mRefCount;
-}
-
-uint32_t cMacroDefinition::RefCount() const
-{
-    return mRefCount;
+    [[msvc::forceinline_calls]] self->cMacroDefinition::~cMacroDefinition();
+    if (flags & 1) ::operator delete(self, sizeof(cMacroDefinition));
+    return self;
 }
 
 // ---- held definitions -------------------------------------------------------------------------------------------------
 
-DefinitionRef::DefinitionRef(void *definition) : mDefinition(definition)
+DefinitionRef::DefinitionRef(cMacroDefinition *definition) : mDefinition(definition)
 {
-    if (mDefinition) As<ifaces::cRZRefCount>(mDefinition)->AddRef();
+    if (mDefinition) mDefinition->AddRef();
 }
 
 DefinitionRef::DefinitionRef(const DefinitionRef &other) : mDefinition(other.mDefinition)
 {
-    if (mDefinition) As<ifaces::cRZRefCount>(mDefinition)->AddRef();
+    if (mDefinition) mDefinition->AddRef();
+}
+
+void DefinitionRef::Reset(cMacroDefinition *definition)
+{
+    if (mDefinition == definition) return;
+    if (definition) definition->AddRef();
+    cMacroDefinition *old = mDefinition;
+    mDefinition = definition;
+    if (old) old->Release();
 }
 
 DefinitionRef &DefinitionRef::operator=(const DefinitionRef &other)
 {
-    if (this != &other && mDefinition != other.mDefinition) {
-        if (other.mDefinition) As<ifaces::cRZRefCount>(other.mDefinition)->AddRef();
-        void *old = mDefinition;
-        mDefinition = other.mDefinition;
-        if (old) As<ifaces::cRZRefCount>(old)->Release();
-    }
+    if (this != &other) Reset(other.mDefinition);
     return *this;
 }
 
 DefinitionRef::~DefinitionRef()
 {
-    if (mDefinition) As<ifaces::cRZRefCount>(mDefinition)->Release();
+    if (mDefinition) mDefinition->Release();
 }
 
 DefinitionRef **DefinitionVector::Insert(DefinitionRef **out, DefinitionRef *where, const DefinitionRef *value)
@@ -184,73 +175,60 @@ void cDefineCommand::Execute(cIArguments *args)
     // define name "parameters": starts recording a definition (not inside another one, not under a name defined
     // already). This command becomes the innermost meta block, so the lines up to enddef come to HandleLine.
     args->CheckSwitchesUsed();
-    cBaseParser *parser = static_cast<cBaseParser *>(mState);
-    ThrowUnless(parser->mPendingCalls.first == parser->mPendingCalls.last, ts2_rva_e7e718);
+    ThrowUnless(mState->mPendingCalls.empty(), kDefineInsideDefinition);
     const char *const *a = args->PositionalExactly(2);
     const DefinitionKey key{a[0] + std::strlen(a[0]), a[0]};
-    parser = static_cast<cBaseParser *>(mState);
-    DefinitionVector &definitions = Definitions(parser);
+    DefinitionVector &definitions = mState->mDefinitions;
     DefinitionRef *last = definitions.mVector.data() + definitions.mVector.size();
     DefinitionRef *place = LowerBoundDefinition(definitions.mVector.data(), last, a, &key);
-    if (place != last && !key.BeforeDefinition(reinterpret_cast<uint32_t>(a[0]), place))
-        ThrowFormatted(ts2_rva_e7e72c);
-    ParserFace(static_cast<cBaseParser *>(mState))->PushMetaBlock(this);
-    parser = static_cast<cBaseParser *>(mState);
-    if (parser->mFieldED) {
+    // The first argument is not used (the original happens to push the name pointer there).
+    if (place != last && !key.BeforeDefinition(0, place))
+        throw cError(kNameDefinedAlready);
+    mState->PushMetaBlock(this);
+    if (mState->mTraceDefinitions) {
         // Echo: the command's name, then name(parameters).
-        ifaces::cIGZOStream *output = Output(parser);
+        cIGZOStream *output = Output(mState);
         output->SetRZCharStr(args->Argument(0));
-        output->SetRZCharStr(ts2_rva_da4ca4);
+        output->SetRZCharStr(kSpace);
         output->SetRZCharStr(a[0]);
-        output->SetRZCharStr(ts2_rva_db12b4);
+        output->SetRZCharStr(kOpenParen);
         output->SetRZCharStr(a[1]);
-        output->SetRZCharStr(ts2_rva_db12b0);
-        output->SetRZCharStr(ts2_rva_d9e644);
+        output->SetRZCharStr(kCloseParen);
+        output->SetRZCharStr(kNewline);
     }
     // The new definition becomes the one being recorded (a held pointer's assignment: the new one referenced, then the
     // old one dropped).
-    cMacroDefinition *definition = new cMacroDefinition();
-    void *&recorded = static_cast<cBaseParser *>(mState)->mCurrentDefinition;
-    if (definition != recorded) {
-        void *old = recorded;
-        As<ifaces::cRZRefCount>(definition)->AddRef();
-        recorded = definition;
-        if (old) As<ifaces::cRZRefCount>(old)->Release();
-    }
-    auto *current = static_cast<cMacroDefinition *>(static_cast<cBaseParser *>(mState)->mCurrentDefinition);
+    mState->mCurrentDefinition.Reset(new cMacroDefinition());
+    DefinitionRef &current = mState->mCurrentDefinition;
     current->mName.assign(a[0], std::strlen(a[0]));
-    Parameters(static_cast<cBaseParser *>(mState)->mCurrentDefinition)->Parse(a[1], 0, 1);
-    parser = static_cast<cBaseParser *>(mState);
-    current = static_cast<cMacroDefinition *>(parser->mCurrentDefinition);
-    if (&current->mFile != &parser->mFileName) current->mFile.assign(parser->mFileName.data(), parser->mFileName.size());
-    current->mFirstLine = static_cast<int32_t>(parser->mLine);
-    current->mLevel = static_cast<int32_t>(parser->mField158);
+    Parameters(current)->Parse(a[1], 0, 1);
+    if (&current->mFile != &mState->mFileName) current->mFile.assign(mState->mFileName.data(), mState->mFileName.size());
+    current->mFirstLine = static_cast<int32_t>(mState->mLine);
+    current->mLevel = static_cast<int32_t>(mState->mDefinitionLevel);
 }
 
-bool cDefineCommand::HandleLine(void *line, uint8_t running)
+bool cDefineCommand::HandleLine(cIGZString *text, uint32_t running)
 {
     // Every line while the definition records: "enddef" (the first word) ends it: the line runs when the text around
     // it runs (the enddef command files the definition); otherwise the recording is dropped here. Any other line with
     // a word is added to the body when the text runs, and echoed when the parser echoes.
-    cIGZString *text = static_cast<cIGZString *>(line);
     uint32_t length;
     const char *word = NextToken(&length, text->ToChar());
-    if (word && length == ts2_rva_10749a0 && std::strncmp(word, ts2_rva_e7e73c, length) == 0) {
+    if (word && length == EndDefLength() && std::strncmp(word, kEndDef, length) == 0) {
         if (running) return true;
-        ParserFace(static_cast<cBaseParser *>(mState))->PopMetaBlock();
+        mState->PopMetaBlock();
         return false;
     }
     if (running && word) {
-        auto *definition = static_cast<cMacroDefinition *>(static_cast<cBaseParser *>(mState)->mCurrentDefinition);
+        cMacroDefinition *definition = mState->mCurrentDefinition.Get();
         const char *chars = text->ToChar();
-        definition->mLines.push_back(MacroLine{static_cast<int32_t>(static_cast<cBaseParser *>(mState)->mLine), MacroLine::kNotRun});
+        definition->mLines.push_back(MacroLine{static_cast<int32_t>(mState->mLine), MacroLine::kNotRun});
         const uint32_t size = text->Strlen();
         definition->mBody.insert(definition->mBody.end(), chars, chars + size + 1);
-        cBaseParser *parser = static_cast<cBaseParser *>(mState);
-        if (parser->mFieldED) {
-            Write(parser, ts2_rva_dfd044);
-            Write(parser, chars);
-            Write(parser, ts2_rva_d9e644);
+        if (mState->mTraceDefinitions) {
+            Write(mState, kIndent);
+            Write(mState, chars);
+            Write(mState, kNewline);
         }
     }
     return false;
@@ -258,10 +236,14 @@ bool cDefineCommand::HandleLine(void *line, uint8_t running)
 
 // ---- parameter substitution -------------------------------------------------------------------------------------------
 
-void cMacroParser::ExpandParameters(std::string *text)
+void __fastcall cBaseParserAdapters::ExpandParameters(cBaseParser *self, void *, std::string *text)
 {
-    cBaseParser *parser = reinterpret_cast<cBaseParser *>(this);
-    PendingCallVector &calls = PendingCalls(parser);
+    [[msvc::forceinline_calls]] self->cBaseParser::ExpandParameters(text);
+}
+
+void cBaseParser::ExpandParameters(std::string *text)
+{
+    PendingCallVector &calls = mPendingCalls;
     if (calls.empty()) return;
     constexpr size_t npos = std::string::npos;
     size_t amp = text->size() ? text->find('&') : npos;
@@ -282,15 +264,15 @@ void cMacroParser::ExpandParameters(std::string *text)
             const bool braced = text->data()[at] == '{';
             if (braced) ++at;
             const size_t size = text->size();
-            if (at >= size) ThrowFormatted(ts2_rva_e7f474);
+            if (at >= size) throw cError(kMissingParameterName);
             const unsigned char first = static_cast<unsigned char>(text->data()[at]);
-            if (!IsNameChar(first) || IsDigit(first)) ThrowFormatted(ts2_rva_e7f48c);
+            if (!IsNameChar(first) || IsDigit(first)) throw cError(kBadParameterName);
             size_t end = at + 1;
             while (end < size && IsNameChar(static_cast<unsigned char>(text->data()[end]))) ++end;
-            if (braced && (end >= size || text->data()[end] != '}')) ThrowFormatted(ts2_rva_e7f3f4);
+            if (braced && (end >= size || text->data()[end] != '}')) throw cError(kMissingBrace);
             // The parameter's index among the definition's parameter names; the call's argument of that index.
             PendingCall &call = calls.back();
-            cIArguments *names = Parameters(call.held.definition);
+            cIArguments *names = Parameters(call.held);
             const std::string_view name(text->data() + at, end - at);
             uint32_t index = 0;
             if (names->Count() != 0) {
@@ -306,10 +288,11 @@ void cMacroParser::ExpandParameters(std::string *text)
                 }
             }
             if (index == static_cast<uint32_t>(names->Count())) {
-                // The message is the error's format string (a name holds no '%').
-                std::string message(ts2_rva_e7f4a0);
+                // ORIGINAL-BUG: the original passes the message as the error's format string; ours formats it with
+                // "%s", so a '%' could never be read as a conversion.
+                std::string message(kUnknownParameter);
                 message.append(*text, at, end - at);
-                ThrowFormatted(message.c_str());
+                throw cError("%s", message.c_str());
             }
             if (braced) ++end;
             next = end;

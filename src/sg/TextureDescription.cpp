@@ -2,10 +2,12 @@
 #include "sg/TextureDescription.h"
 
 #include "game/original.h"
-#include "game/vtable.h"
 #include "gz/GraphicModeSearch.h" // FindClosestColorFormat
 #include "gz/GraphicServices.h"
+#include "gz/cIGZUnknown.h"
 #include "gz/PixelFormat.h"       // the interface ids
+#include "gz/cIPixelFormat.h"
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cDeviceEnum.h"
 #include "gz/cGZEventReflector.h" // ReleaseIteratorRange
@@ -18,6 +20,9 @@ namespace {
 using nGZGraphic4::cIDeviceDX;
 using nGZGraphic4::cIDeviceEnum;
 using nGZGraphic4::cIPixelFormat;
+using nGZGraphic4::cIPixelFormatARGB;
+using nGZGraphic4::cIPixelFormatDXT;
+using nGZGraphic4::cIPixelFormatsManager;
 using nGZGraphic4::cIPixelFormatIterator;
 using nGZGraphic4::cPixelFormatRange;
 
@@ -26,33 +31,20 @@ constexpr uint32_t kAllowTrueColor = 1; // the texture manager's filter flags (T
 constexpr uint32_t kAllowDxt = 2;
 
 // The pixel format's face `iid` (QueryInterface, then the reference let go again): borrowed, or null.
-void *Face(void *format, uint32_t iid)
+template <class Face> Face *FaceOf(cIGZUnknown *format, uint32_t iid)
 {
-    void *face = nullptr;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(format, iid, &face);
-    if (face) VirtualCall<uint32_t(__thiscall *)(void *), 2>(face);
+    void *out = nullptr;
+    format->QueryInterface(iid, &out);
+    Face *const face = static_cast<Face *>(out);
+    if (face) face->Release();
     return face;
 }
 
-// The ARGB face's slots (gz/PixelFormat.h).
-int32_t BitsPerPixel(void *argb) { return VirtualCall<int32_t(__thiscall *)(void *), 6>(argb); }
-int32_t AlphaBits(void *argb) { return VirtualCall<int32_t(__thiscall *)(void *), 11>(argb); }
-int32_t RedBits(void *argb) { return VirtualCall<int32_t(__thiscall *)(void *), 12>(argb); }
-int32_t GreenBits(void *argb) { return VirtualCall<int32_t(__thiscall *)(void *), 13>(argb); }
-int32_t BlueBits(void *argb) { return VirtualCall<int32_t(__thiscall *)(void *), 14>(argb); }
-// The DXT face's slot 15: 1 for DXT1 (one bit of alpha).
-uint32_t DxtVersion(void *dxt) { return VirtualCall<uint32_t(__thiscall *)(void *), 15>(dxt); }
-
-// The formats manager's GetARGB (slot 6).
-void *ArgbFormat(uint32_t bits, uint32_t alpha, uint32_t red, uint32_t green, uint32_t blue)
+// The formats manager's GetARGB (slot 6): an ARGB format.
+cIPixelFormatARGB *ArgbFormat(uint32_t bits, uint32_t alpha, uint32_t red, uint32_t green, uint32_t blue)
 {
-    return VirtualCall<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 6>(
-        nGZGraphic4::GetPixelFormatsManagerCached(), bits, alpha, red, green, blue);
-}
-
-bool Supported(cIDeviceEnum *formats, void *format, uint32_t kind)
-{
-    return formats->IsColorFormatSupportedForDisplay(static_cast<cIPixelFormat *>(format), kind);
+    auto *const manager = static_cast<cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached());
+    return static_cast<cIPixelFormatARGB *>(manager->GetARGB(bits, alpha, red, green, blue));
 }
 
 // The range's copy constructor (0x167180, thiscall; inline here in the original's first call): the cursor cloned and
@@ -101,18 +93,18 @@ uint32_t Smear(uint32_t bits)
 }
 
 // The class id the format answers (its slot 5).
-uint32_t FormatClass(cIPixelFormat *format) { return VirtualCall<uint32_t(__thiscall *)(void *), 5>(format); }
+uint32_t FormatClass(const cIPixelFormat *format) { return format->GetClassId(); }
 
 } // namespace
 
 __declspec(noinline) void __cdecl AdjustTextureSize(cIDeviceDX *device, cIPixelFormat *format, int32_t *width,
                                                      int32_t *height, uint32_t *levels, bool allowNonPow2)
 {
-    void *enumeration = device->GetDeviceEnum();
-    void *face = nullptr;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(enumeration, kIidDeviceEnumFace, &face);
+    void *out = nullptr;
+    device->GetDeviceEnum()->QueryInterface(kIidDeviceEnumFace, &out);
+    cIDeviceEnum *const face = static_cast<cIDeviceEnum *>(out);
     // ORIGINAL-BUG: a failed query leaves `face` null and the next call faults.
-    const D3DCAPS9 *caps = static_cast<cIDeviceEnum *>(face)->GetCurrentCaps();
+    const D3DCAPS9 *caps = face->GetCurrentCaps();
     const bool isDxt = FormatClass(format) == nGZGraphic4::kIidDXT;
     // Any size, when the caller allows it and the device takes non-power-of-two textures conditionally (not DXT).
     const bool anySize = allowNonPow2 && (caps->TextureCaps & (kPow2 | kNonPow2Conditional)) ==
@@ -175,18 +167,18 @@ __declspec(noinline) void __cdecl AdjustTextureSize(cIDeviceDX *device, cIPixelF
             *levels = static_cast<uint32_t>(count);
         }
     }
-    if (face) VirtualCall<uint32_t(__thiscall *)(void *), 2>(face);
+    if (face) face->Release();
 }
 
 __declspec(noinline) void __cdecl AdjustCubeTextureSize(cIDeviceDX *device, cIPixelFormat *format, int32_t *edge,
                                                          uint32_t *levels)
 {
     // The device's enumeration, asked for its enum face (a counted reference, let go at the end).
-    void *enumeration = device->GetDeviceEnum();
-    void *face = nullptr;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(enumeration, kIidDeviceEnumFace, &face);
+    void *out = nullptr;
+    device->GetDeviceEnum()->QueryInterface(kIidDeviceEnumFace, &out);
+    cIDeviceEnum *const face = static_cast<cIDeviceEnum *>(out);
     // ORIGINAL-BUG: a failed query leaves `face` null and the next call faults.
-    const D3DCAPS9 *caps = static_cast<cIDeviceEnum *>(face)->GetCurrentCaps();
+    const D3DCAPS9 *caps = face->GetCurrentCaps();
 
     int32_t size = *edge;
     if (size < 1) size = 1;
@@ -200,8 +192,8 @@ __declspec(noinline) void __cdecl AdjustCubeTextureSize(cIDeviceDX *device, cIPi
         bits |= bits >> 2;
         *edge = static_cast<int32_t>((bits >> 1 | bits) + 1);
     }
-    if (VirtualCall<uint32_t(__thiscall *)(void *), 5>(format) == nGZGraphic4::kIidDXT) *edge = (*edge + 3) & ~3;
-    if (VirtualCall<uint32_t(__thiscall *)(void *), 5>(format) == nGZGraphic4::kIidYUV) *edge = (*edge + 1) & ~1;
+    if (FormatClass(format) == nGZGraphic4::kIidDXT) *edge = (*edge + 3) & ~3;
+    if (FormatClass(format) == nGZGraphic4::kIidYUV) *edge = (*edge + 1) & ~1;
     // The smaller of the caps' maximum width and height (an unsigned comparison), then the edge held to it (signed).
     uint32_t limit = caps->MaxTextureWidth;
     if (caps->MaxTextureHeight < caps->MaxTextureWidth) limit = caps->MaxTextureHeight;
@@ -226,39 +218,39 @@ __declspec(noinline) void __cdecl AdjustCubeTextureSize(cIDeviceDX *device, cIPi
             *levels = static_cast<uint32_t>(count);
         }
     }
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(face);
+    face->Release();
 }
 
 bool __cdecl ChooseTextureDescription(TextureDescription *desc, int32_t width, int32_t height, uint32_t levels,
                                       cIPixelFormat *format, bool normalMap, uint32_t kind)
 {
     cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
-    auto *const formats = static_cast<cIDeviceEnum *>(static_cast<void *>(device->GetDeviceEnumConst()));
+    auto *const formats = static_cast<cIDeviceEnum *>(device->GetDeviceEnumConst());
     *desc = TextureDescription{};
     const uint32_t flags = TextureManager()->GetFilterParams().a;
 
-    void *const dxt = Face(format, nGZGraphic4::kIidDXT);
-    void *argb = Face(format, nGZGraphic4::kIidARGB);
-    Face(format, nGZGraphic4::kIidAlphaLuminance); // asked and let go, unused
+    cIPixelFormatDXT *const dxt = FaceOf<cIPixelFormatDXT>(format, nGZGraphic4::kIidDXT);
+    cIPixelFormatARGB *argb = FaceOf<cIPixelFormatARGB>(format, nGZGraphic4::kIidARGB);
+    FaceOf<cIGZUnknown>(format, nGZGraphic4::kIidAlphaLuminance); // asked and let go, unused
 
     // The format as given (or X8R8G8B8 for a normal map), when the device takes it and the flags allow it.
-    void *chosen = format;
+    cIPixelFormat *chosen = format;
     bool supported;
     if (normalMap) {
         chosen = argb = ArgbFormat(24, 0, 8, 8, 8);
-        supported = Supported(formats, chosen, kind);
+        supported = formats->IsColorFormatSupportedForDisplay(chosen, kind);
     } else {
-        supported = Supported(formats, format, kind);
+        supported = formats->IsColorFormatSupportedForDisplay(format, kind);
     }
     cIPixelFormat *result = nullptr;
     bool found = false;
     if (supported && chosen) {
         const bool allowTrueColor = (flags & kAllowTrueColor) != 0;
         const bool allowDxt = (flags & kAllowDxt) != 0;
-        void *const chosenDxt = Face(chosen, nGZGraphic4::kIidDXT);
-        void *const chosenArgb = Face(chosen, nGZGraphic4::kIidARGB);
-        if (chosenDxt ? allowDxt : (BitsPerPixel(chosenArgb) <= 16 || allowTrueColor)) {
-            result = static_cast<cIPixelFormat *>(chosen);
+        cIPixelFormatDXT *const chosenDxt = FaceOf<cIPixelFormatDXT>(chosen, nGZGraphic4::kIidDXT);
+        cIPixelFormatARGB *const chosenArgb = FaceOf<cIPixelFormatARGB>(chosen, nGZGraphic4::kIidARGB);
+        if (chosenDxt ? allowDxt : (chosenArgb->GetBitsPerPixel() <= 16 || allowTrueColor)) {
+            result = chosen;
             found = true;
         }
     }
@@ -267,15 +259,15 @@ bool __cdecl ChooseTextureDescription(TextureDescription *desc, int32_t width, i
         // A DXT image's own format, or the closest colour format for its bits.
         int32_t colorBits, alphaBits;
         if (dxt) {
-            if ((flags & kAllowDxt) && Supported(formats, dxt, kind)) result = static_cast<cIPixelFormat *>(dxt);
-            alphaBits = DxtVersion(dxt) == 1 ? 1 : 8;
+            if ((flags & kAllowDxt) && formats->IsColorFormatSupportedForDisplay(dxt, kind)) result = dxt;
+            alphaBits = dxt->GetVersion() == 1 ? 1 : 8; // DXT1: one bit of alpha
             colorBits = (flags & kAllowTrueColor) ? 24 : 12;
             found = result != nullptr;
         } else {
-            alphaBits = AlphaBits(argb);
-            const int32_t blue = BlueBits(argb);
-            const int32_t green = GreenBits(argb);
-            colorBits = blue + green + RedBits(argb);
+            alphaBits = static_cast<int32_t>(argb->GetAlphaBits());
+            const int32_t blue = static_cast<int32_t>(argb->GetBlueBits());
+            const int32_t green = static_cast<int32_t>(argb->GetGreenBits());
+            colorBits = blue + green + static_cast<int32_t>(argb->GetRedBits());
             if (!(flags & kAllowTrueColor) && colorBits > 16) colorBits = 16;
         }
         if (!found) {

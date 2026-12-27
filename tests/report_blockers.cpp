@@ -485,7 +485,7 @@ DIFF_TEST(ReportBlockers_NameFiles, kNameFiles)
                 gLog.clear();
                 ReporterBlock block(sc.directory);
                 if (side == 0) original(block.raw);
-                else appbase::NameFiles(&block.self(), nullptr);
+                else appbase::ReportBlockersAdapters::NameFiles(&block.self(), nullptr);
                 results[side] = "dir \"" + block.self().mDirectory.mString + "\" report \"" + block.self().mReportFile.mString + "\" dump \"" +
                                 block.self().mDumpFile.mString + "\" names \"" + block.self().mReportName.mString + "\" \"" + block.self().mDumpName.mString +
                                 "\" fs " + FsState() + " log " + Joined();

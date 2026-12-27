@@ -1,7 +1,12 @@
 // Differential tests for nTSCASCore::cTSCASBodyPartSystem, lane JY: the vertex-id reports (slots 85 0xcee3f0, 86
 // 0xcee680), and lane JZ: the region mask report (slot 87, 0xcee930). The caller's string, the part-entry lookups
 // (0xcec500, 0xcf07a0, 0xcf29b0) and the id names (0xb5fd70) are fakes; the report text handed over is compared.
+//
+// Narrowing (ReportGroupVertexIds): the group is 0 or 1, a side of the modifier (PartModifier::kSides). The slot's callers are
+// both in cTSUICASComponentModifiers (0x5f7314) and pass the constants: 0 at 0x5f7b5d, 1 at 0x5f7cd4. A third group would be read
+// past the ends of the modifier's arrays.
 #include "cas_body_part_system.h"
+#include "cas/BodyPartIds.h"
 #include "code_patch.h"
 #include "rz/cRZString.h"
 
@@ -51,7 +56,7 @@ const char *__cdecl F_b5fd70(uint32_t id)
 
 uint8_t gParts[4][0x80];
 
-uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t a, uint32_t b, uint32_t id, uint32_t c, uint32_t d, uint32_t e)
+uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t a, uint32_t b, uint32_t id, uint32_t c, uint8_t d, uint8_t e) // reads their bytes
 {
     gEvents.push_back({0xcec500, Rel(self), TextHash(name), a, b, id, c, d, e});
     return gParts[Pick() % 4];
@@ -91,8 +96,8 @@ DIFF_TEST(cTSCASBodyPartSystem_ReportVertexIds, 0xcee3f0)
     gOutVt[26] = reinterpret_cast<const void *>(&OutClear);
     gOutVt[16] = reinterpret_cast<const void *>(&OutSet);
     gOut.vtable = gOutVt.data();
-    Redirect r1(ctx, 0xcec500, reinterpret_cast<const void *>(&F_cec500));
-    Redirect r2(ctx, 0xb5fd70, reinterpret_cast<const void *>(&F_b5fd70));
+    shape::StandIn r1(0xcec500, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadArchetype, &F_cec500);
+    shape::StandIn r2(0xb5fd70, &nTSCASCore::SkinNameOf, &F_b5fd70);
     for (int i = 0; i < 2000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
@@ -124,12 +129,12 @@ DIFF_TEST(cTSCASBodyPartSystem_ReportGroupVertexIds, 0xcee680)
     gOutVt[26] = reinterpret_cast<const void *>(&OutClear);
     gOutVt[16] = reinterpret_cast<const void *>(&OutSet);
     gOut.vtable = gOutVt.data();
-    Redirect r1(ctx, 0xcf07a0, reinterpret_cast<const void *>(&F_cf07a0));
-    Redirect r2(ctx, 0xb5fd70, reinterpret_cast<const void *>(&F_b5fd70));
+    shape::StandIn r1(0xcf07a0, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadPartModifier, &F_cf07a0);
+    shape::StandIn r2(0xb5fd70, &nTSCASCore::SkinNameOf, &F_b5fd70);
     for (int i = 0; i < 2000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
-        const uint32_t group = rng() % 3;
+        const uint32_t group = rng() % 2;
         SetupParts(rng, 0x48 + 12 * group, 0x60 + 12 * group);
         const int n = static_cast<int>(rng() % 6);
         for (int k = 0; k < n; ++k) gIds[k] = rng() % 8;
@@ -185,11 +190,11 @@ DIFF_TEST(cTSCASBodyPartSystem_ReportRegionMasks, 0xcee930)
     gOutVt[26] = reinterpret_cast<const void *>(&OutClear);
     gOutVt[16] = reinterpret_cast<const void *>(&OutSet);
     gOut.vtable = gOutVt.data();
-    Redirect r1(ctx, 0xcf29b0, reinterpret_cast<const void *>(&F_cf29b0));
-    Redirect r2(ctx, 0xb5fd70, reinterpret_cast<const void *>(&F_b5fd70));
+    shape::StandIn r1(0xcf29b0, &nTSCASCore::cTSCASBodyPartSystem::GetRegionMask, &F_cf29b0);
+    shape::StandIn r2(0xb5fd70, &nTSCASCore::SkinNameOf, &F_b5fd70);
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     const char delimiter = *ctx.image.At<const char>(0xdab158);
     static const uint32_t kPrefixes[] = {0xdf70ac, 0xdce374, 0xeba7cc, 0xdf70bc, 0xe87f6c, 0xdf70b4, 0xdbcf58, 0xdf70a4};
     for (int i = 0; i < 3000; ++i) {

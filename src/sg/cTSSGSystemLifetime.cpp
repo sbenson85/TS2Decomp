@@ -1,15 +1,15 @@
 // nTSSG::cTSSGSystem: the constructor (0x246110) and destructor (0x246f00) (lane KE). See src/sg/cTSSGSystem.h.
 #include "sg/cTSSGSystem.h"
+#include "sg/cTSSGSystemRefs.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/RZAutoRef.h"
-#include "simantics/cTSBehaviorTree.h" // RefPtrVector
+#include "gz/cSurfaceDX.h"
+#include "sg/cConfigParserState.h"
+#include "sg/cLightingManager.h"
+#include "sg/cSceneDBAnimSystem.h"
 
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <new>
+#include <type_traits>
 
 namespace nTSSG {
 
@@ -18,9 +18,10 @@ namespace {
 // "No tick yet": the start of a statistics bucket that has not started, and the frame counter's frozen value.
 constexpr int32_t kNoTick = int32_t(0x80000100u);
 constexpr int32_t kStopwatchMode = 4;
-// The game's default camera position and its forward axis (three floats each), copied in by the constructor.
-constexpr uint32_t kDefaultCameraPosition = 0x10cc860;
-constexpr uint32_t kForwardAxis = 0xff78f4;
+// The default camera position and its forward axis, copied in by the constructor from the image (0x10cc860, zero-filled
+// .data nothing writes; 0xff78f4, initialised .data only read). Values checked against the unpacked image.
+constexpr float kDefaultCameraPosition[3] = {0.0f, 0.0f, 0.0f};
+constexpr float kForwardAxis[3] = {0.0f, 1.0f, 0.0f};
 
 // The messages the system listens to, in the constructor's order.
 constexpr uint32_t kMessageIds[] = {0xbb,       0xbc,       0xb2, 0xb3, 0xb4, 0xb5, 0x9a, 0x8d,
@@ -34,67 +35,57 @@ constexpr float kColors[8][4] = {
     {1.0f, 1.0f, 1.0f, 0.0f}, {0.3f, 1.0f, 1.0f, 0.0f}, {1.0f, 0.3f, 0.3f, 0.3f}, {0.55f, 1.0f, 1.0f, 0.0f},
 };
 
-void ReleaseObject(void *object) { VirtualCall<uint32_t(__thiscall *)(void *), 2>(object); }
-
-// A plain reference: released (slot 2) when set; the field is left as it is.
-void ReleaseRef(SGRef &ref)
+// A plain reference: released when set (through its counted face: the object itself where the system only counts it,
+// its interface where the class is known); the field is left as it is.
+template <class T> void ReleaseRef(SGRefOf<T> &ref)
 {
-    if (ref.mObject) ReleaseObject(ref.mObject);
+    if (!ref.mObject) return;
+    if constexpr (std::is_void_v<T>) static_cast<cIGZUnknown *>(ref.mObject)->Release();
+    else ref->Release();
 }
-
-// A reference to an object built with virtual inheritance: released through its virtual base (the virtual-base table at
-// +vbptr, entry 1) when set.
-void ReleaseVirtual(void *object, uint32_t vbptr)
-{
-    if (!object) return;
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    ReleaseObject(at + table[1]);
-}
+// Several, in the order given.
+template <class... T> void ReleaseInOrder(SGRefOf<T> &...refs) { (ReleaseRef(refs), ...); }
+template <class... T> void ClearRefs(SGRefOf<T> &...refs) { ((refs.mObject = nullptr), ...); }
 
 } // namespace
 
 cTSSGSystem::cTSSGSystem()
-    : mVTable(GameAddress<const void>(kVTable)), mRefCount(0), mMessageVTable(GameAddress<const void>(kMessageVTable)),
-      mServiceVTable(GameAddress<const void>(kServiceVTable)), mManagersCreated(0), mServiceRunning(0), mMessageIds()
+    : mManagersCreated(0), mServiceRunning(0), mMessageIds()
 {
     mFrameWatch.Construct(kStopwatchMode);
-    mUnknown38 = 0;
+    mMinFrameTime = 0;
     mAnimClock = 0.0f;
     mStartupWatch.Construct(kStopwatchMode);
 
-    for (SGRef *ref : {&mScene, &mAnimSystem, &mPersistService, &mRef64, &mSceneManager, &mWallManager, &mFenceManager,
-                       &mPoolManager, &mLotSkirt, &mFloorManager, &mTerrain, &mRef84, &mNHoodOccupants,
-                       &mVideoBroadcastManager, &mRef90, &mRef94, &mQueryStrategyManager, &mLightRigManager,
-                       &mLightMapManager, &mLightingManager, &mShadowManager, &mRefAC, &mRefB0, &mRefB4, &mRoofManager,
-                       &mLotImposterManager, &mRefC0})
-        ref->mObject = nullptr;
+    ClearRefs(mScene, mAnimSystem, mPersistService, mUnidentified64, mSceneManager, mWallManager, mFenceManager, mPoolManager,
+              mLotSkirt, mFloorManager, mTerrain, mNHoodTerrain, mNHoodOccupants, mVideoBroadcastManager, mLotImposterDisplay,
+              mNHoodAutomata, mQueryStrategyManager, mLightRigManager, mLightMapManager, mLightingManager, mShadowManager,
+              mAnimManager, mAnimTimer, mViewService, mRoofManager, mLotImposterManager, mObjectModule);
     for (SGRef &overlay : mOverlays) overlay.mObject = nullptr;
-    for (SGRef *ref : {&mRugManager, &mCurvedPoolManager, &mAwningManager, &mSeasonManager, &mTerrainCutoutManager,
-                       &mTerrainSnowManager, &m3DUIManager, &mRef104, &mCommandParser})
-        ref->mObject = nullptr;
+    ClearRefs(mRugManager, mCurvedPoolManager, mAwningManager, mSeasonManager, mTerrainCutoutManager, mTerrainSnowManager,
+              m3DUIManager, mScenePartition, mCommandParser);
     mParserTarget = nullptr;
-    mRef110.mObject = nullptr;
-    mRef114.mObject = nullptr;
-    mRef118.mObject = nullptr;
-    mRef11C.mObject = nullptr;
+    mLotEffects.mObject = nullptr;
+    mNhoodEffects.mObject = nullptr;
+    mNhoodLocalEffects.mObject = nullptr;
+    mUnidentified11C.mObject = nullptr;
     mCinematic = nullptr;
-    mRef124.mObject = nullptr;
-    mCinematicRef128 = nullptr;
+    mCinematicController.mObject = nullptr;
+    mCinematicSelection = nullptr;
     // (The five vectors are built empty as members, before this body.)
     mCinematicSaved[0] = 0;
     mCinematicSaved[1] = 4;
     mCinematicSaved[2] = 0;
     mObjectHidingValue = 0;
     mObjectHiding = 0;
-    mField161 = 0;
+    mCinematicHiding = 0;
     mCinematicHeld = 0;
-    mField163 = 0;
+    mCinematicMirrored = 0;
     mCinematicRestore = 100;
     mLotFirstLoadDone = 0;
     mLotRefreshPending = 0;
-    mFlag16A = 0;
-    mFlag16B = 0;
+    mLightsSetUp = 0;
+    mWorldLoaded = 0;
     mCaptureSuspended = 0;
     // Render options: the dwords 1 and 0x01010100, then a zero byte (+0x191..+0x193 left alone).
     static constexpr uint8_t kRenderOptions[9] = {1, 0, 0, 0, 0, 1, 1, 1, 0};
@@ -105,7 +96,7 @@ cTSSGSystem::cTSSGSystem()
         mStatBucketStart[bucket] = kNoTick;
         mPersistHitsFlagged[bucket] = 0;
         mCacheHits[bucket] = 0;
-        mCacheHitsSlot59[bucket] = 0;
+        mCacheHitsFlagged[bucket] = 0;
         mPersistHits[bucket] = 0;
         mPersistTimeFlagged[bucket] = 0;
         mPersistTime[bucket] = 0;
@@ -114,13 +105,13 @@ cTSSGSystem::cTSSGSystem()
     mLotTunables[0] = 1.0f;
     mLotTunables[1] = 3.0f;
     mLotTunables[2] = 21.0f;
-    mField2C4 = 0;
-    mRef2C8.mObject = nullptr;
-    mRef2CC.mObject = nullptr;
+    mPrerenderFramesLeft = 0;
+    mCaptureSurface.mObject = nullptr;
+    mCaptureTile.mObject = nullptr;
     std::memcpy(mColors, kColors, sizeof(mColors));
     mPulseDepth = 0.2f;
     mPulseRate = 1.0f;
-    mRef358.mObject = nullptr;
+    mPulseLight.mObject = nullptr;
     mObjectFadeSet = 1;
     mObjectFade.distance = 10.0f;
     mObjectFade.falloff = 4.0f;
@@ -128,69 +119,61 @@ cTSSGSystem::cTSSGSystem()
     mObjectFade.cineCam = 0;
     mObjectFade.cameraDistance = 10.0f;
     mObjectFade.cameraRatio = 0.25f;
-    std::memcpy(mCameraPosition, GameAddress<const float>(kDefaultCameraPosition), sizeof(mCameraPosition));
-    std::memcpy(mCameraDirection, GameAddress<const float>(kForwardAxis), sizeof(mCameraDirection));
+    std::memcpy(mCameraPosition, kDefaultCameraPosition, sizeof(mCameraPosition));
+    std::memcpy(mCameraDirection, kForwardAxis, sizeof(mCameraDirection));
     for (int axis = 0; axis < 3; ++axis) {
         mActorBounds[axis] = std::numeric_limits<float>::max();
         mActorBounds[axis + 3] = -std::numeric_limits<float>::max();
     }
-    mField3A4 = 0;
+    mRenderInsideVisibleObjects = 0;
     mNhoodRefreshPending = 0;
     mMaterialReloadDelay = 0;
-    mRef3B0.mObject = nullptr;
+    mMaterialSettings.mObject = nullptr;
     mAssetCollector.mObject = nullptr;
 
     for (uint32_t id : kMessageIds) mMessageIds.insert(id);
 }
 
-void cTSSGSystem::Destruct()
+// The members go in reverse order as the original's destructor releases them; the vectors' elements are destroyed in
+// their place in that order (their storage is freed by the members' own destructors afterwards). The behaviour template's
+// part (0x246bd0) comes last and has nothing to let go of.
+cTSSGSystem::~cTSSGSystem()
 {
-    mVTable = GameAddress<const void>(kVTable);
-    mMessageVTable = GameAddress<const void>(kMessageVTable);
-    mServiceVTable = GameAddress<const void>(kServiceVTable);
-    EndCinematic(1);
+    cTSSGSystem::EndCinematic(1);
 
     ReleaseRef(mAssetCollector);
-    ReleaseRef(mRef3B0);
-    ReleaseRef(mRef358);
-    ReleaseRef(mRef2CC);
-    ReleaseRef(mRef2C8);
-    std::destroy_at(&mEntryHandles);
-    reinterpret_cast<RefPtrVector &>(mHeldObjects).Destroy();
-    std::destroy_at(&mCinematicRefs);
-    std::destroy_at(&mCinematicExtras);
-    std::destroy_at(&mCinematicActors);
-    ReleaseVirtual(mCinematicRef128, 4);
-    ReleaseVirtual(mRef124.mObject, 4);
+    ReleaseRef(mMaterialSettings);
+    ReleaseRef(mPulseLight);
+    ReleaseRef(mCaptureTile);
+    ReleaseRef(mCaptureSurface);
+    mEntryHandles.clear();
+    for (void *object : mHeldObjects)
+        if (object) static_cast<cIGZUnknown *>(object)->Release();
+    mHeldObjects.clear();
+    mCinematicRefs.clear();
+    mCinematicExtras.clear();
+    mCinematicActors.clear();
+    ReleaseVirtual(mCinematicSelection, 4);
+    ReleaseVirtual(mCinematicController.mObject, 4);
     ReleaseVirtual(mCinematic, 4);
-    ReleaseRef(mRef11C);
-    ReleaseRef(mRef118);
-    ReleaseRef(mRef114);
-    ReleaseRef(mRef110);
-    ReleaseVirtual(mParserTarget, 8);
-    for (SGRef *ref : {&mCommandParser, &mRef104, &m3DUIManager, &mTerrainSnowManager, &mTerrainCutoutManager,
-                       &mSeasonManager, &mAwningManager, &mCurvedPoolManager, &mRugManager})
-        ReleaseRef(*ref);
-    for (int i = 8; i >= 0; --i) reinterpret_cast<RZAutoRef &>(mOverlays[i]).ReleaseUnguarded();
-    ReleaseVirtual(mRefC0.mObject, 4);
+    ReleaseRef(mUnidentified11C);
+    ReleaseRef(mNhoodLocalEffects);
+    ReleaseRef(mNhoodEffects);
+    ReleaseRef(mLotEffects);
+    if (mParserTarget) static_cast<cIGZUnknown *>(mParserTarget)->Release();
+    ReleaseInOrder(mCommandParser, mScenePartition, m3DUIManager, mTerrainSnowManager, mTerrainCutoutManager, mSeasonManager,
+                   mAwningManager, mCurvedPoolManager, mRugManager);
+    for (int i = 8; i >= 0; --i) ReleaseRef(mOverlays[i]);
+    ReleaseVirtual(mObjectModule.mObject, 4);
     ReleaseRef(mLotImposterManager);
     ReleaseRef(mRoofManager);
-    ReleaseRef(mRefB4);
-    ReleaseVirtual(mRefB0.mObject, 4);
-    ReleaseVirtual(mRefAC.mObject, 4);
-    for (SGRef *ref : {&mShadowManager, &mLightingManager, &mLightMapManager, &mLightRigManager, &mQueryStrategyManager,
-                       &mRef94, &mRef90, &mVideoBroadcastManager, &mNHoodOccupants, &mRef84, &mTerrain, &mFloorManager,
-                       &mLotSkirt, &mPoolManager, &mFenceManager, &mWallManager, &mSceneManager, &mRef64,
-                       &mPersistService, &mAnimSystem, &mScene})
-        ReleaseRef(*ref);
-    // The stopwatches have nothing to destroy.
-    std::destroy_at(&mMessageIds);
-    mVTable = GameAddress<const void>(kBaseVTable);
-}
-
-cTSSGSystem *__fastcall cTSSGSystemAdapters::Construct(void *memory, void *)
-{
-    return ::new (memory) cTSSGSystem;
+    ReleaseRef(mViewService);
+    ReleaseVirtual(mAnimTimer.mObject, 4);
+    ReleaseVirtual(mAnimManager.mObject, 4);
+    ReleaseInOrder(mShadowManager, mLightingManager, mLightMapManager, mLightRigManager, mQueryStrategyManager, mNHoodAutomata,
+                   mLotImposterDisplay, mVideoBroadcastManager, mNHoodOccupants, mNHoodTerrain, mTerrain, mFloorManager, mLotSkirt,
+                   mPoolManager, mFenceManager, mWallManager, mSceneManager, mUnidentified64, mPersistService, mAnimSystem, mScene);
+    // The stopwatches have nothing to destroy; the message ids go with their member.
 }
 
 } // namespace nTSSG

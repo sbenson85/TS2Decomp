@@ -1,62 +1,55 @@
-// nTSSG::cLightingManager's construction and destruction (lane 261110t, scenegraph LG3f): Create 0x2d83a0, Construct
-// 0x2ca6f0, Destruct 0x2cb800, and the small pieces they build: the room settings blocks (0xb3d240 / 0x2cbbb0) and the
-// sun height map's destructor (0x2cb6c0). See sg/cLightingManager.h. The lighting states' defaults (0xb3cfb0) are in
-// gz/LightingCommands.cpp.
+// nTSSG::cLightingManager's construction and destruction (lane 261110t, scenegraph LG3f; a real constructor and
+// destructor since lane 261209i): Create 0x2d83a0, the constructor 0x2ca6f0, the destructor 0x2cb800, and the small
+// pieces they build: the room settings blocks (0xb3d240 / 0x2cbbb0) and the sun height map's destructor (0x2cb6c0).
+// See sg/cLightingManager.h. The lighting states' defaults (0xb3cfb0) are in gz/LightingCommands.cpp.
 //
 // Library code the members' types bring (not ours, never hooked; the test checks their shapes): the std::set
 // constructors, inserts and destructors (0x1c02fb, 0x1c0366, 0x15d790, 0x2c9bd0), the vectors' destructors and growth
 // (0x177770, 0x2cb550, 0x2cb5d0, 0x2cb650, 0x2c9590) and std::string::assign (0x144402).
 #include "sg/cLightingManager.h"
+#include "sg/cLightingManagerDetail.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/LightingCommands.h"
-#include "sg/cTextureManager.h"
+#include "gz/cFileParser.h"
+#include "sg/SGLightInterfaces.h"
+#include "sg/cDiffusionManager.h"
+#include "sg/cImageData.h"
+#include "sg/cLerpLightSet.h"
+#include "sg/cLightMapManager.h"
+#include "sg/cLightRefNode.h"
+#include "sg/cLightingParserState.h"
+#include "sg/cSceneManager.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector
+#include "world/cPartitionManager.h"
+#include "world/cWorldDB.h"
 
+#include <algorithm>
 #include <cstring>
-#include <new>
+#include <iterator>
 
 namespace nTSSG {
 
 namespace {
 
-constexpr uint32_t kDefaultSetName = 0xdb6194; // the name of the light set the constructor appends (4 characters)
-
-// The manager's in-place strings (+0xb0, +0x524): a cRZString's three parts as members.
-cRZString *AsRZString(const void *&vtableWord) { return reinterpret_cast<cRZString *>(&vtableWord); }
-
-// The light sets are lighting states (gz/LightingCommands.h): the same 0x214 bytes, the name a cRZString.
-std::vector<LightingState> &AsStates(std::vector<cLightSet> &sets)
-{
-    static_assert(sizeof(LightingState) == sizeof(cLightSet));
-    return reinterpret_cast<std::vector<LightingState> &>(sets);
-}
-
+// The counted vectors (one reference per element) as the behaviour tree's vector of references, whose Destroy
+// releases each element and frees the block.
 template <class T> RefPtrVector &AsRefs(std::vector<T> &v)
 {
     static_assert(sizeof(T) == 4 && sizeof(std::vector<T>) == sizeof(RefPtrVector));
     return reinterpret_cast<RefPtrVector &>(v);
 }
 
-float Bits(uint32_t bits)
+// A counted pointer the destructor lets go of when it is not null (the member is left as it is).
+template <class T> void LetGo(T *held)
 {
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
-// A counted pointer the destructor lets go of: slot `kSlot` when it is not null (the member is left as it is).
-template <int kSlot, class T> void LetGo(T *object)
-{
-    if (object) RawSlot<kSlot, void>(object); // receiver: the member's object (its release slot)
+    if (held) held->Release();
 }
 
 } // namespace
 
 // ---- the room settings blocks ----------------------------------------------------------------------------------------
 
-cLightSettingsBlock *cLightSettingsBlock::Construct()
+cLightSettingsBlock::cLightSettingsBlock()
 {
     mConfig.mType = 4;
     mConfig.mBrightness = 1.0f;
@@ -70,189 +63,115 @@ cLightSettingsBlock *cLightSettingsBlock::Construct()
     mConfig.mLightMapScale = 1.0f;
     mConfig.mDeltaIntensity = 1.0f;
     mConfig.mAdjust = 0.0f;
-    mText.Construct();
-    return this;
 }
 
-void cLightSettingsBlock::Destruct() { mText.Destruct(); }
+cLightSettingsBlock::~cLightSettingsBlock() = default;
 
-// ---- the sun height map ----------------------------------------------------------------------------------------------
+// ---- the light sets ------------------------------------------------------------------------------------------------
 
-void cSunHeightMap::Destruct() { this->~cSunHeightMap(); }
+cLightSet::cLightSet(const LightingState &state)
+    : mName(state.mName.mString.data(), static_cast<uint32_t>(state.mName.mString.size()))
+{
+    // The script's values under the manager's names, member by member (the layouts match from +0x20 on).
+    const LightingValues &v = state.mValues;
+    const auto vector = [](const float(&f)[3]) { return cLightVector{f[0], f[1], f[2]}; };
+    mEnabled = static_cast<uint32_t>(v.mEnabled.to_ulong());
+    for (size_t i = 0; i < std::size(mLights); ++i) {
+        mLights[i].mColour = vector(v.mLights[i].color);
+        mLights[i].mIntensity = v.mLights[i].intensity;
+        mLights[i].mDirection = vector(v.mLights[i].direction);
+    }
+    mAmbientInstance = v.mLightMap;
+    mTint = vector(v.mLightMapTint);
+    for (size_t i = 0; i < std::size(mModifiers); ++i)
+        mModifiers[i] = {v.mModifiers[i].a, v.mModifiers[i].b, v.mModifiers[i].c, v.mModifiers[i].d};
+    mSkyColour = vector(v.mUnlitRoomColor);
+    mSkyReach = v.mUnlitRoomThreshold;
+    mAmbient = vector(v.mSkylight);
+    mEnvironment = vector(v.mEnvironment);
+    mParticles = vector(v.mParticles);
+    mUIShade = vector(v.mUIShade);
+    mProjectiveShadowStrength = v.mProjectiveShadowStrength;
+    mFlatShade = vector(v.mFlatShade);
+    mSimsScale = v.mFlatShadeSims;
+    mObjectsScale = v.mFlatShadeObjects;
+    mIndoorScale = v.mFlatShadeIndoors;
+    mPortalSaturation = v.mPortalSaturation;
+    mObjectLightThreshold = v.mObjectLightThreshold;
+    mFogColour = vector(v.mFogColor);
+    mFogNear = v.mFogA;
+    mFogFar = v.mFogB;
+    const LightingValues::Diffusion &d = v.mDiffusion;
+    const float diffusion[12] = {d.insideFloorAmbient,    d.insideWallAmbient,      d.insideAmbientColor[0],
+                                 d.insideAmbientColor[1], d.insideAmbientColor[2],  d.outsideFloorAmbient,
+                                 d.outsideWallAmbient,    d.outsideAmbientColor[0], d.outsideAmbientColor[1],
+                                 d.outsideAmbientColor[2], d.wallThreshold,         d.floorThreshold};
+    std::copy(std::begin(diffusion), std::end(diffusion), mDiffusion);
+    mRefreshDelay = v.mTransitionA;
+    mTransitionB = v.mTransitionB;
+    std::copy(std::begin(v.mUnidentified208), std::end(v.mUnidentified208), mUnidentified208);
+}
 
 // ---- the manager -----------------------------------------------------------------------------------------------------
 
-cLightingManager *__cdecl cLightingManager::Create()
-{
-    void *const memory = ::operator new(sizeof(cLightingManager));
-    try {
-        return static_cast<cLightingManager *>(memory)->Construct();
-    } catch (...) {
-        ::operator delete(memory, sizeof(cLightingManager));
-        throw;
-    }
-}
+cLightingManager *__cdecl cLightingManager::Create() { return new cLightingManager; }
 
-cLightingManager *cLightingManager::Construct()
+cLightingManager::cLightingManager()
+    : mRefCount(0), mInitialised(0), mLitObject(nullptr), mTerrain(nullptr), mWorld(nullptr), mLightMaps(nullptr),
+      mSceneManager(nullptr), mParserState(nullptr), mFileParser(nullptr), mShadeImage(nullptr),
+      mAmbientImage(nullptr), mSunMode(0), mSkyLightEnabled(0), mPortalSky(1), mFixedBounce(0), mDebugPortals(0),
+      mSkyMode(3), mUseDefaultName(1), mKeepStrength(1), mObjectLightScale(1.0f), mPortalDirectScale(0.0f),
+      mFlatSunFraction(0.0f), mShadeTiles(0), mShadeWalls(1), mSunHMLight(1), mSunLightValue(0.12f),
+      mUnidentified64(0.9f), mDrawSunHeights(0), mSunShadows(0), mSunMapDirty(1), mWallDrivenPortals(0),
+      mMorningEvening(1), mObjectLightJitter(0.0f), mPortalJitter(0.0f), mPortalLightOffset(0.3f),
+      mShadowStrengthScale(1.0f), mDirty(0), mBuilt(0), mLightSetChanged(0), mLightingChanged(1),
+      mUpdateLitObject(0), mSceneFlagWanted(0), mSceneFlagSet(0), mIncrementalUpdates(0), mRebuildStep(0),
+      mCurrentSet(0xffffffff), mTileToCeiling(0.25f), mPortalScale(1.0f), mSampleSaturation(1.0f),
+      mThresholdLightsByArea(0), mPortalReach(1.0f), mPortalShadeAligned(0.0f), mPortalShadeCrossed(0.0f),
+      mShadePortalColors(1), mPortalAmbientScale(1.0f), mTileAmbientScale(1.0f), mTerrainScale(1.0f),
+      mGridWidth(0x41), mGridHeight(0x41), mTerrainWidth(0x40), mTerrainHeight(0x40), mSunLerp(nullptr),
+      mOutdoorFlatLerp(nullptr), mIndoorFlatLerp(nullptr), mUnidentified234(0), mFogNode(nullptr), mFogLight(nullptr),
+      mSunBlendScale(1.0f), mShadowBlendScale(1.0f), mSunFalloff(1.0f), mSampleScale(1.0f), mSampleMargin(1.0f),
+      mShadowTint{1.0f, 1.0f, 1.0f}, mDefaultSet(LightingState()), mFadeDuration(0.0f), mFadeElapsed(0.0f), mStrengthFadeDelay(0.5f),
+      mPortalGroups{0, 0, 0}, mShadeGroup(0), mEnvironmentGroup(0)
 {
-    mVTable = &ts2_rva_db5e90;
-    mVTable4 = &ts2_rva_db5f4c;
-    mRefCount = 0;
-    new (&mMessageTypes) std::set<uint32_t>();
-    mInitialised = 0;
-    mLitObject = nullptr;
-    mTerrain = nullptr;
-    mWorld = nullptr;
-    mRef24 = nullptr;
-    mSceneManager = nullptr;
-    mRef2C = nullptr;
-    mFileParser = nullptr;
-    mShadeTexture = 0xffffffff; // a cTextureHandle without a texture
-    mShadeImage = nullptr;
-    mAmbientImage = nullptr;
-    mSunMode = 0;
-    mFlag44 = 0;
-    mPortalSky = 1;
-    mFixedBounce = 0;
-    mDebugPortals = 0;
-    mSkyMode = 3;
-    mUseDefaultName = 1;
-    mFlag4D = 1;
-    mField50 = 1.0f;
-    mPortalDirectScale = 0.0f;
-    mFlatSunFraction = 0.0f;
-    mShadeTiles = 0;
-    mShadeWalls = 1;
-    mSunHMLight = 1;
-    mSunLightValue = Bits(0x3df5c28f); // 0.12
-    mField64 = 0x3f666666;             // 0.9 as a float
-    mDrawSunHeights = 0;
-    mSunShadows = 0;
-    mSunMapDirty = 1;
-    mWallDrivenPortals = 0;
-    mMorningEvening = 1;
-    mObjectLightJitter = 0.0f;
-    mPortalJitter = 0.0f;
-    mPortalLightOffset = Bits(0x3e99999a); // 0.3
-    mShadeFactor7C = 1.0f;
-    mDirty = 0;
-    mFlag81 = 0;
-    mFlag82 = 0;
-    mFlag83 = 1;
-    mFlag84 = 0;
-    mSceneFlagWanted = 0;
-    mSceneFlagSet = 0;
-    mField87 = 0;
-    mRebuildStep = 0;
-    new (&mPortalLights) std::vector<cPortalLight>();
-    new (&mLightSets) std::vector<cLightSet>();
-    new (&mAmbientMaps) std::vector<const void *>();
-    AsRZString(mNameVTable)->Construct();
-    mCurrentSet = 0xffffffff;
-    new (&mSetD4) std::set<uint32_t>();
-    mObjectSettings.Construct();
-    mSimSettings.Construct();
-    mWallSettings.Construct();
-    mField1CC = 0.25f;
-    mPortalScale = 1.0f;
-    mField1D4 = 1.0f;
-    mThresholdLightsByArea = 0;
-    mPortalReach = 1.0f;
-    mPortalShadeAligned = 0.0f;
-    mPortalShadeCrossed = 0.0f;
-    mShadePortalColors = 1;
-    mAmbientScale1EC = 1.0f;
-    mAmbientScale1F0 = 1.0f;
-    new (&mSkySamples) std::vector<cSkySample>();
-    mTerrainScale = 1.0f;
-    mGridWidth = 0x41;
-    mGridHeight = 0x41;
-    mTerrainWidth = 0x40;
-    mTerrainHeight = 0x40;
-    new (&mSet214) decltype(mSet214)();
-    new (&mBuiltLights) std::vector<cBuiltRef>();
-    mLerp228 = nullptr;
-    mLerp22C = nullptr;
-    mLerp230 = nullptr;
-    mField234 = 0;
-    mRef238 = nullptr;
-    mRef23C = nullptr;
-    mBlendScale240 = 1.0f;
-    mShadowBlendScale = 1.0f;
-    mSunHeights.Construct();
-    mSunFalloff = 1.0f;
-    new (&mSamples) std::vector<cLightSample>();
-    mSampleScale = 1.0f;
-    mSampleMargin = 1.0f;
-    mVector2C4 = cLightVector{1.0f, 1.0f, 1.0f};
-    reinterpret_cast<LightingState *>(&mDefaultSet)->Construct();
+    // The refresh clock (the stopwatch's initialiser, 0x1c9030; it has no constructor of its own) comes after the
+    // members (the original's between mDefaultSet and mFadeDuration); nothing between reads them.
     mRefreshWatch.Construct(4);
-    mField500 = 0.0f;
-    mField504 = 0.0f;
-    mField508 = 0.5f;
-    mPortalGroups[0] = 0;
-    mPortalGroups[1] = 0;
-    mPortalGroups[2] = 0;
-    mShadeGroup = 0;
-    mEnvironmentGroup = 0;
-    AsRZString(mPathVTable)->Construct();
 
     // The message types DoMessage answers.
     static constexpr uint32_t kMessageTypes[] = {0x4b3bc675, 0xeb425393, 0x8d,       0x2df90c05, 0xfb96149,
                                                  0xfb96150,  0xfe3cf23,  0xb23b7d66, 0xd23b7d7c};
     for (uint32_t type : kMessageTypes) mMessageTypes.insert(type);
 
-    // One light set, the defaults under the game's name; the current set is -1 while it is appended.
-    alignas(4) uint8_t raw[sizeof(LightingState)];
-    LightingState *const defaults = reinterpret_cast<LightingState *>(raw)->Construct();
-    defaults->mName.mString.assign(GameAddress<const char>(kDefaultSetName), 4);
-    AsStates(mLightSets).push_back(*defaults);
+    // One light set, the defaults named "test"; the current set is -1 while it is appended.
+    LightingState defaults;
+    defaults.mName.mString.assign("test", 4);
+    mLightSets.push_back(cLightSet(defaults));
     mCurrentSet = 0;
-    defaults->~LightingState();
-    return this;
 }
 
-void cLightingManager::Destruct()
+cLightingManager::~cLightingManager()
 {
-    mVTable = &ts2_rva_db5e90;
-    mVTable4 = &ts2_rva_db5f4c;
-    AsRZString(mPathVTable)->Destruct();
     // mRefreshWatch: its destructor (0x140fe0) does nothing.
-    reinterpret_cast<LightingState *>(&mDefaultSet)->~LightingState();
-    mSamples.~vector();
-    mSunHeights.Destruct();
-    LetGo<2>(mRef23C);
-    LetGo<2>(mRef238);
-    LetGo<1>(mLerp230); // cRZRefCount's release
-    LetGo<1>(mLerp22C);
-    LetGo<1>(mLerp228);
+    LetGo(mFogLight);
+    LetGo(mFogNode);
+    LetGo(mIndoorFlatLerp); // cRZRefCount's release
+    LetGo(mOutdoorFlatLerp);
+    LetGo(mSunLerp);
     AsRefs(mBuiltLights).Destroy();
-    mSet214.~set();
-    mSkySamples.~vector();
-    mWallSettings.Destruct();
-    mSimSettings.Destruct();
-    mObjectSettings.Destruct();
-    mSetD4.~set();
-    AsRZString(mNameVTable)->Destruct();
     AsRefs(mAmbientMaps).Destroy();
-    AsStates(mLightSets).~vector();
-    mPortalLights.~vector();
-    LetGo<2>(mAmbientImage);
-    LetGo<2>(mShadeImage);
-    nGZSceneGraph::cTextureHandle::At(&mShadeTexture)->Destroy();
-    LetGo<2>(mFileParser);
-    if (mRef2C) {
-        // Released through its virtual base: the vbptr at +8, the base's offset in its second entry.
-        uint8_t *const vbptr = mRef2C + 8;
-        const int32_t offset = (*reinterpret_cast<int32_t *const *>(vbptr))[1];
-        RawSlot<2, void>(vbptr + offset); // receiver: cIGZUnknown (the object's virtual base; Release)
-    }
-    LetGo<2>(mSceneManager);
-    LetGo<2>(mRef24);
-    LetGo<2>(mWorld);
-    LetGo<2>(mTerrain);
-    LetGo<2>(mLitObject);
-    mMessageTypes.~set();
+    LetGo(mAmbientImage);
+    LetGo(mShadeImage);
+    LetGo(mFileParser);
+    if (mParserState) static_cast<cIGZUnknown *>(mParserState)->Release(); // through its virtual base
+    LetGo(mSceneManager);
+    LetGo(mLightMaps);
+    LetGo(mWorld);
+    LetGo(mTerrain);
+    LetGo(mLitObject);
+    // The other members (the strings, the vectors of plain values, the sets, the settings blocks, the height map, the
+    // texture handle and mMessageTypes) go by their own destructors, from the last to the first.
 }
 
 } // namespace nTSSG

@@ -1,7 +1,26 @@
 // nTSSG::cNHoodOccupantManager (lane GO): building the scene: the layers, the merged layers and the flora node.
 // Split from one file along these concerns; the shared helpers are in nTSSGNHoodOccupantManagerInternal.h.
+#include "compgeom/Matrix4.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZPropertySet.h"
+#include "ifaces/cILotImposterDisplay.h"
+#include "ifaces/cILotSkirt.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cITSNHoodOccupant.h"
+#include "ifaces/cITSNHoodOccupantManager.h"
+#include "ifaces/cITSNeighborhood.h"
+#include "ifaces/cITSSGSystem.h"
+#include "rz/Singleton_20ddfb.h"
+#include "rz/StaticGetters.h"
 #include "sg/DetailObject.h"
 #include "sg/SGUtilities.h"
+#include "sg/SgSystemService.h" // GetCachedStateService
+#include "sg/cGeometryNode.h"
+#include "sg/cSceneManager.h"
+#include "sg/cShape.h"
+#include "sg/cShapeRefNode.h"
 #include "std/StdInstances.h"
 #include "ts/nTSSGNHoodOccupantManager.h"
 #include "ts/nTSSGNHoodOccupantManagerInternal.h"
@@ -12,45 +31,40 @@ using namespace occupant_detail;
 
 namespace {
 
-constexpr unsigned kMergeResetSlot = 5;      // a layer's merge node (+0x98)
-constexpr unsigned kLayerRebuildSlot = 34;   // a layer's +0xa8 object
-constexpr unsigned kAppOccupantsSlot = 11;   // app slot 12's object: its occupants into a counted vector
-
-constexpr unsigned kHasChildrenSlot = 52;     // -> bool
-
-constexpr unsigned kMergeAddSlot = 3;         // a layer's merge node (+0x98): (occupant, option bit)
-
-constexpr unsigned kAppFaceBOccupantsSlot = 13;    // app slot 12's object: the face-B occupants into a counted vector
-constexpr unsigned kAppFaceCOccupantsSlot = 15;    // app slot 12's object: the face-C occupants into a counted vector
-
 constexpr uint32_t kFloraSettingA = 0x1b;          // 0xaeac50(node, 0x1b, 1)
 
 constexpr uint32_t kMergeNodeClass = 0x4ef8f0c0;   // a layer's merge node (+0x98)
 constexpr uint32_t kMergeNodeIid = 0x4ef8f0b9;
 
-constexpr unsigned kTargetAttachSlot = 41;         // a layer's target: (builder, 0)
-constexpr unsigned kNodeFinishSlot = 91;           // (0x80)
-constexpr uint32_t kFloraFinishFlags = 0x80;
-
+constexpr uint16_t kFloraFinishFlags = 0x80;
 constexpr uint32_t kRootPriority = 999;
 
-constexpr unsigned kRootPrioritySlot = 81;
-constexpr unsigned kLotManagerLotSlot = 9;     // GetCachedSlot23's object: the current lot
-constexpr unsigned kStateEditorSlot = 43;      // 0x211da3's object
-constexpr unsigned kEditorAcceptsLotSlot = 12; // (lot) -> the lot can be built for
-constexpr unsigned kStateViewSlot = 37;        // 0x211da3's object: the view rectangle's owner, or none
-constexpr unsigned kViewRectSlot = 13;         // (int rect[4])
-constexpr unsigned kLotByteSlot = 23;
-constexpr unsigned kLotRectSlot = 12;          // (int rect[4])
-constexpr unsigned kSingletonNeighborhoodSlot = 6;
-constexpr unsigned kNeighborhoodNameSlot = 65;
-constexpr unsigned kSingletonFloraSourceSlot = 12; // -> +0x28
-constexpr unsigned kSingletonSlot11 = 11;          // -> +0x2c
-constexpr unsigned kOccupantRectSlot = 3;          // the occupant's footprint (for 0x2a8570)
-constexpr unsigned kAppOthersSlot = 17;            // app slot 12's object: the other occupants into a counted vector
-constexpr unsigned kLayerNodeChildrenSlot = 34;    // layer 0's node: children count
-constexpr unsigned kSceneAddSlot = 7;              // the scene (0x10cc460): (root)
-constexpr uint32_t kSceneCache = 0x10cc460;
+using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cIGeometryNode;
+using nGZSceneGraph::cIRenderableNode;
+using nGZSceneGraph::cIShape;
+using nGZSceneGraph::cIShapeRefNode;
+using nGZSceneGraph::cITransformNode;
+
+cICompositionTreeNode *TreeNode(cIGZUnknown *node) { return static_cast<cICompositionTreeNode *>(node); }
+cIRenderableNode *Renderable(cIGZUnknown *node) { return static_cast<cIRenderableNode *>(node); }
+cIShapeRefNode *ShapeRef(cIGZUnknown *node) { return static_cast<cIShapeRefNode *>(node); }
+
+// The scene manager cached in the owned static 0x10cc460, acquired through the framework while the cell is null.
+cISceneManager *CachedScene()
+{
+    void **cell = &SceneManagerCell();
+    if (!*cell) {
+        ScopedRef held{nullptr};
+        if (cIGZFrameWork *service = RZFramework()) {
+            service->GetSystemService(cNHoodOccupantManager::kSgSystemIdA, cNHoodOccupantManager::kSgSystemIdB,
+                                      &held.mObject);
+        }
+        *cell = As<ifaces::cITSSGSystem>(held.mObject)->GetSceneManager();
+        held.ReleaseObject();
+    }
+    return static_cast<cISceneManager *>(*cell);
+}
 
 // A counted vector's ReleaseAndFree when the scope ends (the original's 0x1f1f70 in its unwind order).
 struct FreedAtExit {
@@ -58,12 +72,20 @@ struct FreedAtExit {
     ~FreedAtExit() { mVector.ReleaseAndFree(); }
 };
 
-void *Footprint(void *occupant)
+cIGZUnknown *Footprint(cIGZUnknown *occupant)
 {
-    return reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kOccupantRectSlot>(occupant)));
+    return static_cast<cIGZUnknown *>(As<ifaces::cITSNHoodOccupant>(occupant)->GetPlacement());
 }
 
 } // namespace
+
+// 0x2a8640 (cdecl): transforms a world point into the active lot's frame through the cached scene-graph system's lot skirt.
+__declspec(noinline) void __cdecl WorldToLotPoint(float *point)
+{
+    auto *system = As<ifaces::cITSSGSystem>(
+        CachedServiceGetter<ts2_rva_10cc458, cNHoodOccupantManager::kSgSystemIdA, cNHoodOccupantManager::kSgSystemIdB>());
+    if (ifaces::cILotSkirt *skirt = system->GetLotSkirt()) skirt->WorldToLot(point);
+}
 
 // 0x2a8780.
 void cNHoodOccupantManager::BuildScene(uint32_t all)
@@ -74,54 +96,51 @@ void cNHoodOccupantManager::BuildScene(uint32_t all)
         mLotByte = 0;
     } else {
         DetachScene();
-        void *lot = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kLotManagerLotSlot>(GetCachedSlot23())));
+        void *lot = As<ifaces::cITSGameStateController>(GetGameStateController())->GetNeighborhoodSubInfo();
         if (lot) {
-            void *state = OriginalFunction<void *(__cdecl *)(), 0x211da3>()();
-            void *editor = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kStateEditorSlot>(state)));
-            if (!(VirtualCall<uint32_t(__thiscall *)(void *, void *), kEditorAcceptsLotSlot>(editor, lot) & 0xff)) return;
-            mLotByte = VirtualCall<Get0, kLotByteSlot>(lot) & 0xff;
-            state = OriginalFunction<void *(__cdecl *)(), 0x211da3>()();
-            if (void *owner = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kStateViewSlot>(state)))) {
-                VirtualCall<uint32_t(__thiscall *)(void *, int32_t *), kViewRectSlot>(owner, lotRect);
+            auto *state = As<ifaces::cITSSGSystem>(GetCachedStateService()); // 0x211da3, ours
+            void *editor = state->GetLotImposterDisplay();
+            if (!As<ifaces::cILotImposterDisplay>(editor)->IsDrawnKind(lot)) return;
+            auto *lotInfo = As<ifaces::cITSLotInfo>(lot);
+            mLotByte = lotInfo->GetRelativeRotation();
+            state = As<ifaces::cITSSGSystem>(GetCachedStateService());
+            if (ifaces::cILotSkirt *owner = state->GetLotSkirt()) {
+                owner->GetSkirtRect(lotRect);
                 ++lotRect[0];
                 --lotRect[2];
                 ++lotRect[1];
                 --lotRect[3];
             }
-            VirtualCall<uint32_t(__thiscall *)(void *, int32_t *), kLotRectSlot>(lot, mViewRect);
+            lotInfo->GetBounds(mViewRect);
             mViewRect[0] -= 3;
             mViewRect[2] += 3;
             mViewRect[1] -= 3;
             mViewRect[3] += 3;
         }
     }
-    void *singleton = GetCachedSingleton();
-    using Create = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *);
-    void *framework = GetDirectorFrameworkObject();
+    cITSGlobals *singleton = TSGlobals();
+    cIGZCOM *framework = GZCOM();
     mRoot.Reset();
-    VirtualCall<Create, kCreateSlot>(framework, kGroupNodeClass, kShapeNodeIid, &mRoot.mObject);
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kRootPrioritySlot>(mRoot.mObject, kRootPriority);
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
+    framework->GetClassObject(kGroupNodeClass, kShapeNodeIid, &mRoot.mObject);
+    Renderable(mRoot.mObject)->SetLayerTag(kRootPriority);
     for (uint32_t i = 0; i < 4; ++i) {
-        framework = GetDirectorFrameworkObject();
+        framework = GZCOM();
         mLayerNodes[i].Reset();
-        VirtualCall<Create, kCreateSlot>(framework, kGroupNodeClass, kShapeNodeIid, &mLayerNodes[i].mObject);
-        if (mLayerVisible[i]) VirtualCall<Child, kAddChildSlot>(mRoot.mObject, mLayerNodes[i].mObject);
+        framework->GetClassObject(kGroupNodeClass, kShapeNodeIid, &mLayerNodes[i].mObject);
+        if (mLayerVisible[i]) TreeNode(mRoot.mObject)->AddChild(TreeNode(mLayerNodes[i].mObject));
     }
-    void *neighborhood = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kSingletonNeighborhoodSlot>(singleton)));
-    mNeighborhoodName.mString.mString.assign(
-        reinterpret_cast<const char *>(uintptr_t(VirtualCall<Get0, kNeighborhoodNameSlot>(neighborhood))));
-    AssignCounted(mAppSlot12,
-        reinterpret_cast<cIGZUnknown *>(uintptr_t(VirtualCall<Get0, kSingletonFloraSourceSlot>(singleton))));
-    AssignCounted(mAppSlot11, reinterpret_cast<cIGZUnknown *>(uintptr_t(VirtualCall<Get0, kSingletonSlot11>(singleton))));
-    AssignCounted(mSgSystem, static_cast<cIGZUnknown *>(CachedServiceGetter<kSgSystemCache, kSgSystemIdA, kSgSystemIdB>()));
+    void *neighborhood = singleton->GetNeighborhood();
+    mNeighborhoodName.mString.mString.assign(As<ifaces::cITSNeighborhood>(neighborhood)->GetNameText());
+    AssignCounted(mGridOccupants, static_cast<cIGZUnknown *>(singleton->GetOccupantManager()));
+    AssignCounted(mNHoodTerrain, As<cIGZUnknown>(singleton->GetNeighborhoodTerrain()));
+    AssignCounted(mSgSystem, CachedService<cIGZUnknown, ts2_rva_10cc458, kSgSystemIdA, kSgSystemIdB>());
     if (mBuildAll) PrepareBuildAll();
     bool builtInView = false;
     BuildFloraNode();
     // the flora: everything (all), or what touches the lot (added where it lies wholly in the view, else merged)
     ServiceRefVector flora{};
     FreedAtExit floraFreed{flora};
-    VirtualCall<uint32_t(__thiscall *)(void *, ServiceRefVector *), kAppOccupantsSlot>(mAppSlot12.mObject, &flora);
+    As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->GetFloraOccupants(&flora);
     for (uint32_t i = 0, n = flora.Size(); i < n; ++i) {
         auto *occupant = static_cast<cIGZUnknown *>(flora.mFirst[i]);
         const bool near = mBuildAll || FootprintIn(Footprint(occupant), lotRect, 1);
@@ -139,44 +158,33 @@ void cNHoodOccupantManager::BuildScene(uint32_t all)
     }
     for (int i = 0; i < 4; ++i) {
         if (mLayerDirty[i]) {
-            VirtualCall<Get0, kLayerRebuildSlot>(mLayerBuilders[i].mObject);
+            static_cast<cIGeometryNode *>(mLayerBuilders[i].mObject)->Rebuild();
             mLayerDirty[i] = 0;
         }
     }
     for (uint32_t i = 0, n = mPending.Size(); i < n; ++i)
-        HandOnPending(mPending.mFirst[i]);
+        HandOnPending(static_cast<cIGZUnknown *>(mPending.mFirst[i]));
     HeldService properties(kPropertyClass, kPropertySetIid);
-    AnyBooleanLocal dontMerge;
+    gz::AnyBoolean dontMerge{0};
     {
         PropertyName name("dontMergeNHFlora");
-        using Get = uint32_t(__thiscall *)(void *, const as2::RawString *, AnyBooleanLocal *);
-        VirtualCall<Get, kGetPropertySlot>(properties.mRef.mObject, &name.mText, &dontMerge);
+        properties.Get<cIGZPropertySetString>()->GetPropertyValue(name.Key(), &dontMerge);
     }
     mPending.Clear();
     // layer 0 shown unless its flora is merged (and nothing was built in the view of one lot)
     mLayerVisible[0] = !mMergeFlora || (builtInView && !mBuildAll);
-    if (dontMerge.mValue && mFloraNode.mObject) VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mFloraNode.mObject);
-    if (!mLayerVisible[0] && VirtualCall<Get0, kLayerNodeChildrenSlot>(mLayerNodes[0].mObject))
-        VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mLayerNodes[0].mObject);
+    if (dontMerge.mValue && mFloraNode.mObject) TreeNode(mRoot.mObject)->RemoveChild(TreeNode(mFloraNode.mObject));
+    if (!mLayerVisible[0] && TreeNode(mLayerNodes[0].mObject)->GetParent())
+        TreeNode(mRoot.mObject)->RemoveChild(TreeNode(mLayerNodes[0].mObject));
     RebuildMergedLayers();
     ServiceRefVector others{};
-    VirtualCall<uint32_t(__thiscall *)(void *, ServiceRefVector *), kAppOthersSlot>(mAppSlot12.mObject, &others);
+    As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->GetPropOccupants(&others);
     for (uint32_t i = 0, n = others.Size(); i < n; ++i) {
         auto *occupant = static_cast<cIGZUnknown *>(others.mFirst[i]);
         if (mBuildAll || FootprintIn(Footprint(occupant), lotRect, 0)) AddOtherOccupant(occupant);
     }
-    void **sceneCache = GameAddress<void *>(kSceneCache);
-    if (!*sceneCache) {
-        ScopedRef held{nullptr};
-        if (void *service = GetServiceObject()) {
-            using Query4 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Query4, kServiceQuerySlot>(service, kSgSystemIdA, kSgSystemIdB, &held.mObject);
-        }
-        *sceneCache = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kSceneOfSystemSlot>(held.mObject)));
-        held.ReleaseObject();
-    }
-    VirtualCall<uint32_t(__thiscall *)(void *, cIGZUnknown *), kSceneAddSlot>(*sceneCache, mRoot.mObject);
-    nGZSceneGraph::ResetShapesInTree(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(mRoot.mObject));
+    CachedScene()->AddNode(TreeNode(mRoot.mObject));
+    nGZSceneGraph::ResetShapesInTree(TreeNode(mRoot.mObject));
     mDirty = 1;
     others.ReleaseAndFree();
     // then, leaving the scope, dontMerge, properties and the flora list (the original's order)
@@ -186,40 +194,39 @@ void cNHoodOccupantManager::BuildScene(uint32_t all)
 void cNHoodOccupantManager::SetMergeFlora(uint32_t merge)
 {
     HeldService properties(kPropertyClass, kPropertySetIid);
-    AnyBooleanLocal dontMerge;
+    gz::AnyBoolean dontMerge{0};
     {
         PropertyName name("dontMergeNHFlora");
-        using Get = uint32_t(__thiscall *)(void *, const as2::RawString *, AnyBooleanLocal *);
-        VirtualCall<Get, kGetPropertySlot>(properties.mRef.mObject, &name.mText, &dontMerge);
+        properties.Get<cIGZPropertySetString>()->GetPropertyValue(name.Key(), &dontMerge);
     }
     uint8_t wanted = uint8_t(merge);
     if (dontMerge.mValue) wanted = 0;
     if (wanted == mMergeFlora) return;
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
     if (!wanted) {
-        if (mFloraNode.mObject) VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mFloraNode.mObject);
-        if (mLayerNodes[0].mObject) VirtualCall<Child, kAddChildSlot>(mRoot.mObject, mLayerNodes[0].mObject);
+        if (mFloraNode.mObject) TreeNode(mRoot.mObject)->RemoveChild(TreeNode(mFloraNode.mObject));
+        if (mLayerNodes[0].mObject) TreeNode(mRoot.mObject)->AddChild(TreeNode(mLayerNodes[0].mObject));
         mLayerVisible[0] = 1;
     } else {
-        if (mLayerNodes[0].mObject) VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mLayerNodes[0].mObject);
+        if (mLayerNodes[0].mObject) TreeNode(mRoot.mObject)->RemoveChild(TreeNode(mLayerNodes[0].mObject));
         for (int i = 0; i < 4; ++i)
-            if (mLayerDirty[i]) VirtualCall<Get0, kMergeResetSlot>(mMergeNodes[i].mObject);
+            if (mLayerDirty[i]) static_cast<cINHoodLayerMerge *>(mMergeNodes[i].mObject)->Reset();
         ServiceRefVector occupants{};
-        VirtualCall<uint32_t(__thiscall *)(void *, ServiceRefVector *), kAppOccupantsSlot>(mAppSlot12.mObject, &occupants);
+        As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->GetFloraOccupants(&occupants);
         for (uint32_t i = 0, n = occupants.Size(); i < n; ++i) {
+            auto *occupant = static_cast<cIGZUnknown *>(occupants.mFirst[i]);
             // ORIGINAL-BUG: a null occupant's layer -1 reads the byte before the flags (+0xb7).
-            if (mLayerDirty[LayerOf(occupants.mFirst[i])]) MergeOccupant(static_cast<cIGZUnknown *>(occupants.mFirst[i]));
+            if (mLayerDirty[LayerOf(occupant)]) MergeOccupant(occupant);
         }
         for (int i = 0; i < 4; ++i) {
             if (mLayerDirty[i]) {
-                VirtualCall<Get0, kLayerRebuildSlot>(mLayerBuilders[i].mObject);
+                static_cast<cIGeometryNode *>(mLayerBuilders[i].mObject)->Rebuild();
                 mLayerDirty[i] = 0;
             }
         }
         for (uint32_t i = 0, n = mPending.Size(); i < n; ++i)
-            HandOnPending(mPending.mFirst[i]);
+            HandOnPending(static_cast<cIGZUnknown *>(mPending.mFirst[i]));
         mPending.Clear();
-        if (mFloraNode.mObject) VirtualCall<Child, kAddChildSlot>(mRoot.mObject, mFloraNode.mObject);
+        if (mFloraNode.mObject) TreeNode(mRoot.mObject)->AddChild(TreeNode(mFloraNode.mObject));
         mLayerVisible[0] = 0;
         occupants.ReleaseAndFree();
     }
@@ -232,8 +239,7 @@ void cNHoodOccupantManager::MergeOccupant(cIGZUnknown *occupant)
 {
     const int32_t layer = LayerOf(occupant);
     if (layer == -1) return;
-    VirtualCall<uint32_t(__thiscall *)(void *, cIGZUnknown *, uint32_t), kMergeAddSlot>(mMergeNodes[layer].mObject, occupant,
-        mOptionBit7);
+    static_cast<cINHoodLayerMerge *>(mMergeNodes[layer].mObject)->AddOccupant(occupant, mOptionBit7);
     CountedLocal held(occupant); // the original's counted local around the push (released on unwinding too)
     if (mPending.mLast == mPending.mEnd) {
         mPending.EmplaceReallocate(mPending.mLast, &held.mObject);
@@ -247,18 +253,11 @@ void cNHoodOccupantManager::MergeOccupant(cIGZUnknown *occupant)
 // 0x2a5860: layers 1 and 2 emptied: while a layer's node has children (slot 52), its first child (slot 42) removed (slot 46).
 void cNHoodOccupantManager::ClearLayers1And2()
 {
-    using Child = uint32_t(__thiscall *)(void *, void *);
-    while (mLayerNodes[1].mObject && VirtualCall<bool(__thiscall *)(void *), kHasChildrenSlot>(mLayerNodes[1].mObject)) {
-        void *node = mLayerNodes[1].mObject;
-        NodeChildren children;
-        NodeChildren *range = VirtualCall<NodeChildren *(__thiscall *)(void *, NodeChildren *), kChildrenSlot>(node, &children);
-        VirtualCall<Child, kRemoveChildSlot>(node, range->mFirst);
-    }
-    while (mLayerNodes[2].mObject && VirtualCall<bool(__thiscall *)(void *), kHasChildrenSlot>(mLayerNodes[2].mObject)) {
-        void *node = mLayerNodes[2].mObject;
-        NodeChildren children;
-        NodeChildren *range = VirtualCall<NodeChildren *(__thiscall *)(void *, NodeChildren *), kChildrenSlot>(node, &children);
-        VirtualCall<Child, kRemoveChildSlot>(node, range->mFirst);
+    for (int i : {1, 2}) {
+        while (mLayerNodes[i].mObject && TreeNode(mLayerNodes[i].mObject)->HasChildren()) {
+            cICompositionTreeNode *node = TreeNode(mLayerNodes[i].mObject);
+            node->RemoveChild(node->GetChildren().mCurrent);
+        }
     }
 }
 
@@ -268,96 +267,76 @@ void cNHoodOccupantManager::ClearLayers1And2()
 void cNHoodOccupantManager::RebuildMergedLayers()
 {
     if (!mBuildAll) return;
-    using List = uint32_t(__thiscall *)(void *, ServiceRefVector *);
     ServiceRefVector listB{};
     FreedAtExit freeB{listB};
-    VirtualCall<List, kAppFaceBOccupantsSlot>(mAppSlot12.mObject, &listB);
+    As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->GetRoadOccupants(&listB);
     for (uint32_t i = 0, n = listB.Size(); i < n; ++i) AddRoadOccupant(static_cast<cIGZUnknown *>(listB.mFirst[i]));
     ServiceRefVector listC{};
     FreedAtExit freeC{listC};
-    VirtualCall<List, kAppFaceCOccupantsSlot>(mAppSlot12.mObject, &listC);
+    As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->GetModelRoadOccupants(&listC);
     for (uint32_t i = 0, n = listC.Size(); i < n; ++i) AddFaceCOccupant(static_cast<cIGZUnknown *>(listC.mFirst[i]));
-    SGRef merged1;
+    SGCountedRef merged1;
     MergeLayerChildren(mLayerNodes[1].mObject, &merged1.mObject);
-    SGRef merged2;
+    SGCountedRef merged2;
     MergeLayerChildren(mLayerNodes[2].mObject, &merged2.mObject);
     ClearLayers1And2();
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
-    VirtualCall<Child, kAddChildSlot>(mLayerNodes[1].mObject, merged1.mObject);
-    VirtualCall<Child, kAddChildSlot>(mLayerNodes[2].mObject, merged2.mObject);
-    nGZSceneGraph::SetLayerTagInTree(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(mLayerNodes[1].mObject), kMergedLayerPriority);
-    nGZSceneGraph::SetLayerTagInTree(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(mLayerNodes[2].mObject), kMergedLayerPriority);
+    TreeNode(mLayerNodes[1].mObject)->AddChild(TreeNode(merged1.mObject));
+    TreeNode(mLayerNodes[2].mObject)->AddChild(TreeNode(merged2.mObject));
+    nGZSceneGraph::SetLayerTagInTree(TreeNode(mLayerNodes[1].mObject), kMergedLayerPriority);
+    nGZSceneGraph::SetLayerTagInTree(TreeNode(mLayerNodes[2].mObject), kMergedLayerPriority);
 }
 
 // 0x2a5a40 (EH): the merged flora node built: a group node (framework slot 3) with four children of class 0xfc6eb1f7 (slot
-// 94); for one lot, the node placed (0x2a8640's three words, slot 64) and turned by the lot's byte times 90 degrees about z
+// 94); for one lot, the node placed (WorldToLotPoint's three floats, slot 64) and turned by the lot's byte times 90 degrees about z
 // (0x1a72c0's rotation, slot 65); put under the root (through the scene's slot 11, or the root's add-child without a scene);
 // "Props" and "Shade" (slot 77); 0xaeac50 (0x1b, 1) and, for one lot, (0x15, 1); kept at +0x94; per layer a merge node (class
 // 0x4ef8f0c0, +0x98) and its builder face (QI 0x5ba38381, +0xa8) attached to the layer's target (slot 41), the layer marked
 // dirty; slot 91(0x80) last.
 void cNHoodOccupantManager::BuildFloraNode()
 {
-    using Create = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *);
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
-    SGRef flora;
-    void *framework = GetDirectorFrameworkObject();
+    SGCountedRef flora;
+    cIGZCOM *framework = GZCOM();
     flora.Reset();
-    VirtualCall<Create, kCreateSlot>(framework, kGroupNodeClass, kShapeNodeIid, &flora.mObject);
+    framework->GetClassObject(kGroupNodeClass, kShapeNodeIid, &flora.mObject);
     for (int i = 0; i < 4; ++i) {
-        SGRef child;
-        framework = GetDirectorFrameworkObject();
+        SGCountedRef child;
+        framework = GZCOM();
         child.Reset();
-        VirtualCall<Create, kCreateSlot>(framework, kFloraChildClass, kFloraChildIid, &child.mObject);
-        VirtualCall<Child, kFloraAddPartSlot>(flora.mObject, child.mObject);
+        framework->GetClassObject(kFloraChildClass, kFloraChildIid, &child.mObject);
+        ShapeRef(flora.mObject)->AddShape(static_cast<cIShape *>(child.mObject));
     }
-    void **sceneCache = GameAddress<void *>(kSceneCache);
-    void *scene = *sceneCache;
-    if (!scene) {
-        ScopedRef held{nullptr};
-        if (void *service = GetServiceObject()) {
-            using Query4 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Query4, kServiceQuerySlot>(service, kSgSystemIdA, kSgSystemIdB, &held.mObject);
-        }
-        *sceneCache = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kSceneOfSystemSlot>(held.mObject)));
-        held.ReleaseObject();
-        scene = *sceneCache;
-    }
+    cISceneManager *scene = CachedScene();
     if (!mBuildAll) {
-        uint32_t placement[3] = {0, 0, 0};
-        OriginalFunction<void(__cdecl *)(uint32_t *), 0x2a8640>()(placement);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t *), kNodePlaceSlot>(flora.mObject, placement);
+        float placement[3] = {0.0f, 0.0f, 0.0f};
+        WorldToLotPoint(placement);
+        static_cast<cITransformNode *>(flora.mObject)->SetTranslation(placement);
         float angles[3] = {0.0f, 0.0f, float(int32_t(mLotByte)) * kQuarterTurnDegrees * kDegreesToRadians};
         float rotation[4];
-        OriginalFunction<void(__cdecl *)(float *, const float *), 0x1a72c0>()(rotation, angles);
-        VirtualCall<uint32_t(__thiscall *)(void *, float *), kNodeRotateSlot>(flora.mObject, rotation);
+        nGZCompGeom::EulerAnglesToQuaternion(rotation, angles);
+        static_cast<cITransformNode *>(flora.mObject)->SetRotation(rotation);
     }
     if (scene)
-        VirtualCall<uint32_t(__thiscall *)(void *, cIGZUnknown *, cIGZUnknown *), kSceneAddUnderSlot>(scene, mRoot.mObject,
-            flora.mObject);
+        scene->AddChildNode(TreeNode(mRoot.mObject), TreeNode(flora.mObject));
     else
-        VirtualCall<Child, kAddChildSlot>(mRoot.mObject, flora.mObject);
-    using Group = uint32_t(__thiscall *)(void *, const char *);
-    VirtualCall<Group, kNodeGroupSlot>(flora.mObject, GameAddress<const char>(kPropsText));
-    VirtualCall<Group, kNodeGroupSlot>(flora.mObject, GameAddress<const char>(kShadeText));
-    auto *floraNode = reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(flora.mObject);
+        TreeNode(mRoot.mObject)->AddChild(TreeNode(flora.mObject));
+    Renderable(flora.mObject)->AddLayer("Props");
+    Renderable(flora.mObject)->AddLayer("Shade");
+    cICompositionTreeNode *floraNode = TreeNode(flora.mObject);
     nGZSceneGraph::SetFlagInTree(floraNode, kFloraSettingA, 1);
     if (!mBuildAll) nGZSceneGraph::SetFlagInTree(floraNode, kFloraSettingB, 1);
     AssignCounted(mFloraNode, flora.mObject);
-    uint32_t targets[3]; // slot 93's out: the first word is the per-layer targets' table
-    VirtualCall<void ***(__thiscall *)(void *, uint32_t *), kFloraTargetsSlot>(flora.mObject, targets);
+    const nGZSceneGraph::cShapeRange targets = ShapeRef(flora.mObject)->GetShapes();
     for (int i = 0; i < 4; ++i) {
-        framework = GetDirectorFrameworkObject();
+        framework = GZCOM();
         mMergeNodes[i].Reset();
-        VirtualCall<Create, kCreateSlot>(framework, kMergeNodeClass, kMergeNodeIid, &mMergeNodes[i].mObject);
+        framework->GetClassObject(kMergeNodeClass, kMergeNodeIid, &mMergeNodes[i].mObject);
         cIGZUnknown *merge = mMergeNodes[i].mObject;
         mLayerBuilders[i].Reset();
-        VirtualCall<Query, 0>(merge, kLayerBuilderIid, &mLayerBuilders[i].mObject);
-        void *target = reinterpret_cast<void **>(uintptr_t(targets[0]))[i];
-        VirtualCall<uint32_t(__thiscall *)(void *, cIGZUnknown *, uint32_t), kTargetAttachSlot>(target,
-            mLayerBuilders[i].mObject, 0);
+        mLayerBuilders[i].Resolve(merge, kLayerBuilderIid);
+        targets.mFirst[i]->AddPart(mLayerBuilders[i].mObject, 0);
         mLayerDirty[i] = 1;
     }
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kNodeFinishSlot>(flora.mObject, kFloraFinishFlags);
+    ShapeRef(flora.mObject)->SetShapeFlags(kFloraFinishFlags);
 }
 
 // ---- adapters ----

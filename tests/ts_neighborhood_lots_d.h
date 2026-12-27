@@ -36,10 +36,13 @@ inline uint32_t Hash(const char *text)
     for (; *text; ++text) h = (h ^ uint8_t(*text)) * 16777619u;
     return h;
 }
-inline cRZString MakeString(const std::string &text)
+// Sets `s` to a string with the game's table (its slots the original's), `text`, and a count of 0, in place (a copy
+// would carry our constructor's table).
+inline void SetString(cRZString &s, const std::string &text)
 {
-    cRZString s{GameAddress<void>(cRZString::kVTable), std::string(text), 0};
-    return s;
+    s.mVTable = GameAddress<void>(cRZString::kVTable);
+    s.mString = text;
+    s.mRefCount = 0;
 }
 
 // Slots of the neighbourhood called through `this`: they log like a fake's slot and answer from fake kNbFake.
@@ -78,8 +81,8 @@ inline void Ready()
 
 inline void CaptureNb(Blob &b, Nb *nb)
 {
-    b.push_back(nb->mField6C);
-    b.push_back(nb->mByteC8);
+    b.push_back(nb->mNextLotNumber);
+    b.push_back(nb->mLotsLoaded);
     b.push_back(Norm(P(nb->mDelegate)));
     b.push_back(Norm(P(nb->mSecondOwner)));
     b.push_back(uint32_t(nb->mLots.size()));

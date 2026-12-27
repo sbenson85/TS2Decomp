@@ -19,20 +19,8 @@ constexpr uint32_t kNodeFontsProperty = 0x86c21da0;      // node name -> font nu
 constexpr uint32_t kNodeNumbersProperty = 0xe6c21d83;    // node name -> the face's number for it
 constexpr uint32_t kNumberNodesProperty = 0x26c21e35;    // the number -> the name
 
-// A table key as the game's tables hold it: a cRZString (0x20 bytes; the game's vtable, the string, a count of zero), ordered by
-// its text.
-struct TreeName {
-    const void *mVTable;
-    std::string mString;
-    uint32_t mRefCount;
-    explicit TreeName(const std::string &text)
-        : mVTable(GameAddress<void>(cRZString::kVTable)), mString(text), mRefCount(0)
-    {
-    }
-    TreeName(const TreeName &other) : TreeName(other.mString) {}
-    TreeName &operator=(const TreeName &) = delete;
-};
-static_assert(sizeof(TreeName) == sizeof(cRZString), "TreeName is a cRZString");
+// An image's or a node's name in the tables, ordered by its text.
+using TreeName = cRZString;
 
 struct TreeNameLess {
     bool operator()(const TreeName &first, const TreeName &second) const { return first.mString < second.mString; }

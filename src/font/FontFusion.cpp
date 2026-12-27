@@ -612,12 +612,12 @@ Memhandler *__cdecl tsi_NewMemhandler(int32_t *err)
     SetError(err, kErrNone);
     Memhandler *const mem = new (std::nothrow) Memhandler;
     if (!mem) {
-        SetError(err, 0x2718);
+        SetError(err, kErrMemAllocFailed);
         return nullptr;
     }
     if (FT_Init_FreeType(&mem->library) != 0) {
         delete mem;
-        SetError(err, 0x2718);
+        SetError(err, kErrMemAllocFailed);
         return nullptr;
     }
     // TrueType instructions as the classic (Windows 98-era) rasterisers ran them, which Font Fusion followed.
@@ -741,7 +741,7 @@ Sfnt *__cdecl New_sfntClass(Memhandler *mem, int16_t type, int32_t fontNum, Inpu
     s->type = static_cast<uint16_t>(type);
     font->input = in;
     font->mem = mem;
-    font->field_d8 = 1;
+    font->logicalFontCount = 1;
     font->xPixelsPerEm = font->yPixelsPerEm = -1;
 
     FT_Open_Args args = {};
@@ -860,7 +860,7 @@ T2K *__cdecl NewT2K(Memhandler *mem, Sfnt *font, int32_t *err)
     t->stamp2 = kT2KStamp2;
     t->mem = mem;
     t->font = font;
-    t->field_58 = font->field_d8;
+    t->logicalFontCount = font->logicalFontCount;
     t->isFixedPitch = font->isFixedPitch;
     t->firstCharCode = font->firstCharIndex;
     t->lastCharCode = font->lastCharIndex;
@@ -940,7 +940,7 @@ void __cdecl T2K_NewTransformation(T2K *t, int32_t doSetUpNow, int32_t xRes, int
     t->isIdentity = IsIdentity(t) ? 1 : 0;
     t->xPixelsPerEm = ppemX;
     t->yPixelsPerEm = ppemY;
-    t->field_164 = unitsPerEm ? (std::min(ppemX, ppemY) << 6) / (unitsPerEm * 2) : 0;
+    t->halfFontUnit26Dot6 = unitsPerEm ? (std::min(ppemX, ppemY) << 6) / (unitsPerEm * 2) : 0;
     t->enableSbits = 0;
 
     // The font-wide metrics.
@@ -1033,7 +1033,7 @@ void __cdecl T2K_RenderGlyph(T2K *t, uint32_t code, int32_t xFracPenDelta, int32
     Sfnt *const font = t->font;
     SfntState *const s = font->state;
     t->embeddedBitmapWasUsed = 0;
-    t->field_cc = 1;
+    t->horizontalGlyphMetricsAreValid = 1;
 
     // Hinting: only with the native-hints bit, then TrueType outlines with their instructions (not under the font's
     // lowest recommended size, nor for glyph data formats 2000-2002) and Type 1 outlines with their hints.

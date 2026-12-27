@@ -54,39 +54,40 @@ struct cGZGraphicSystemSettings {
     uint32_t mRest[4]; // +0x0c: never read here
 };
 
-// cIGZGraphicSystem (iid 0x73283c, 69 slots). Slot names are ours where the RTTI has none; the stubs are the shared
-// bodies the class's vtable points at (each with its argument count).
+// cIGZGraphicSystem (iid 0x73283c, 69 slots). Names are ours where the RTTI has none (slots 3-11 follow the public
+// framework headers' order). The UnusedNN slots are stubs in this Direct3D build (the shared bodies the vtable points
+// at, each with its argument count): nothing calls them and no name survives.
 class cIGZGraphicSystem : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x73283c;
 
     virtual uint32_t CreateBuffer(void **out) = 0;                        // 3: a new cGZBuffer (COM class 0xc470d325)
     virtual uint32_t CreateBufferAs(uint32_t iid, void **out) = 0;        // 4: the same, as `iid`
-    virtual bool Slot5() = 0;                                             // 5: false
-    virtual void Slot6(uint32_t) = 0;                                     // 6
-    virtual uint32_t Slot7() = 0;                                         // 7: 0
+    virtual bool IsForceSystemRAMSurfaces() = 0;                          // 5: false
+    virtual void SetForceSystemRAMSurfaces(bool force) = 0;               // 6: ignored
+    virtual cIGZUnknown *ScreenBuffer() = 0;                              // 7: none
     virtual cIGZBuffer *ActiveDrawBuffer() = 0;                           // 8: the draw buffer, else the back buffer
     virtual cGZColorType *GetScreenColorType(cGZColorType *out) = 0;      // 9: the active buffer's native type
     virtual cGZGraphicSystemMetrics *GetScreenMetrics(cGZGraphicSystemMetrics *out) = 0; // 10
-    virtual cGZGraphicSystemMetrics *GetZeroMetrics(cGZGraphicSystemMetrics *out) = 0;   // 11: all zero
+    virtual cGZGraphicSystemMetrics *GetGameMetrics(cGZGraphicSystemMetrics *out) = 0; // 11: all zero
     virtual bool IsFullscreen() = 0;                                      // 12: the current device's
-    virtual bool Slot13() = 0;                                            // 13: false
+    virtual bool Unused13() = 0;                                          // 13: false
     virtual cIGZUnknown *GetCanvas() = 0;                                 // 14: the canvas service (not counted)
-    virtual bool Slot15(uint32_t, uint32_t) = 0;                          // 15: true
-    virtual uint32_t Slot16(uint32_t value) = 0;                          // 16: the argument
-    virtual bool Slot17() = 0;                                            // 17: false
+    virtual bool Unused15(uint32_t, uint32_t) = 0;                        // 15: true
+    virtual uint32_t Unused16(uint32_t value) = 0;                        // 16: the argument
+    virtual bool Unused17() = 0;                                          // 17: false
     virtual bool BeginModal() = 0;                                        // 18: the window's slot 23; true
     virtual bool EndModal() = 0;                                          // 19: the window's slot 24; not its slot 36
     virtual bool IsWindowActive() = 0;                                    // 20: not the window's slot 36
     virtual int ShowMessageBox(cIGZString *text, cIGZString *caption) = 0;    // 21: MessageBoxA between 18 and 19
-    virtual uint32_t Slot22(uint32_t) = 0;                                // 22: 0
-    virtual uint32_t Slot23(uint32_t) = 0;                                // 23: 0
-    virtual uint32_t Slot24(uint32_t, uint32_t) = 0;                      // 24: 0
-    virtual void Slot25() = 0;                                            // 25
+    virtual uint32_t Unused22(uint32_t) = 0;                              // 22: 0
+    virtual uint32_t Unused23(uint32_t) = 0;                              // 23: 0
+    virtual uint32_t Unused24(uint32_t, uint32_t) = 0;                    // 24: 0
+    virtual void Unused25() = 0;                                          // 25
     virtual bool GetScale(uint32_t *x, uint32_t *y) = 0;                  // 26: 1 and 1; true
-    virtual uint32_t Slot27() = 0;                                        // 27: 0
-    virtual bool Slot28(uint32_t, uint32_t, uint32_t) = 0;                // 28: true
-    virtual bool Slot29(uint32_t, uint32_t) = 0;                          // 29: true
+    virtual uint32_t Unused27() = 0;                                      // 27: 0
+    virtual bool Unused28(uint32_t, uint32_t, uint32_t) = 0;              // 28: true
+    virtual bool Unused29(uint32_t, uint32_t) = 0;                        // 29: true
     virtual uint32_t ShowCursor(uint32_t show) = 0;                       // 30: 0
     virtual void SetCursor(void *buffer, int32_t hotX, int32_t hotY) = 0; // 31
     virtual bool UseSystemCursor() = 0;                                   // 32: true
@@ -94,38 +95,38 @@ public:
     virtual uint32_t ConvertRGBToNative(uint8_t r, uint8_t g, uint8_t b) = 0; // 34: the active buffer's slot 30
     virtual bool ConvertRGBToNativeAt(uint32_t *out, uint8_t r, uint8_t g, uint8_t b) = 0; // 35: the same, stored
     virtual bool ConvertNativeToRGB(uint32_t value, uint8_t *r, uint8_t *g, uint8_t *b) = 0; // 36: its slot 31
-    virtual void Slot37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0; // 37-46
-    virtual void Slot38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0; // 47-48
-    virtual void Slot48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
-    virtual void Slot49(uint32_t) = 0;                                    // 49
+    virtual void Unused37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0; // 37-46
+    virtual void Unused38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0; // 47-48
+    virtual void Unused48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = 0;
+    virtual void Unused49(uint32_t) = 0;                                  // 49
     virtual float *GetRate50(float *out) = 0;                             // 50-52: 60.0; return out (the original leaves it in eax: the out-getter shape that crashed OR/OX)
     virtual float *GetRate51(float *out) = 0;
     virtual float *GetRate52(float *out) = 0;
     virtual void SetSettings(const cGZGraphicSystemSettings *settings) = 0; // 53
-    virtual void Slot54(uint32_t) = 0;                                    // 54
+    virtual void Unused54(uint32_t) = 0;                                  // 54
     virtual void SetFullscreen(bool fullscreen) = 0;                      // 55
-    virtual void Slot56(uint32_t) = 0;                                    // 56-57
-    virtual void Slot57(uint32_t) = 0;
-    virtual uint32_t Slot58() = 0;                                        // 58-60: 0
-    virtual uint32_t Slot59() = 0;
-    virtual uint32_t Slot60() = 0;
-    virtual void Slot61(uint32_t) = 0;                                    // 61-64
-    virtual void Slot62(uint32_t) = 0;
-    virtual void Slot63(uint32_t) = 0;
-    virtual void Slot64(uint32_t) = 0;
-    virtual void Slot65() = 0;                                            // 65-68
-    virtual void Slot66() = 0;
-    virtual void Slot67() = 0;
-    virtual void Slot68() = 0;
+    virtual void Unused56(uint32_t) = 0;                                  // 56-57
+    virtual void Unused57(uint32_t) = 0;
+    virtual uint32_t Unused58() = 0;                                      // 58-60: 0
+    virtual uint32_t Unused59() = 0;
+    virtual uint32_t Unused60() = 0;
+    virtual void Unused61(uint32_t) = 0;                                  // 61-64
+    virtual void Unused62(uint32_t) = 0;
+    virtual void Unused63(uint32_t) = 0;
+    virtual void Unused64(uint32_t) = 0;
+    virtual void Unused65() = 0;                                          // 65-68
+    virtual void Unused66() = 0;
+    virtual void Unused67() = 0;
+    virtual void Unused68() = 0;
 };
 
 // cIGZRawBuffer (iid 0xe8c95947; the back buffer's +8 face, 5 slots).
@@ -133,7 +134,8 @@ class cBackbufferAsGZBufferRaw : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0xe8c95947;
     virtual bool QuerySurface(uint32_t iid, void **out) = 0; // 3: the surface's QueryInterface
-    virtual bool Slot4() = 0;                                // 4: true
+    // 4: true. Named for its one use: cDraw2D's factory makes the hardware engine only for a target answering true.
+    virtual bool IsHardwareTarget() = 0;
 };
 
 // The back buffer: a cIGZBuffer that only knows its size, colour type, transparency and hardware cache; it draws
@@ -201,7 +203,7 @@ public:
 
     // ---- cIGZRawBuffer (+8) ----
     bool QuerySurface(uint32_t iid, void **out) override;    // 0x1478f0
-    bool Slot4() override;                                   // shared 0x144910: true
+    bool IsHardwareTarget() override;                    // shared 0x144910: true
 
     // The device's back buffer taken (the system's OnEvent): 32-bit colour (type 9), the surface's size, the surface's
     // cISurfaceDX face (counted).
@@ -257,36 +259,38 @@ public:
     uint32_t Release() override;                             // 0x1487e0; +8 0x14886d, +0xc 0x148875
 
     // ---- the behaviour ----
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x147ae0
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x147ae0
+    // Slots 12-14 (GetEventCount 0x148210, GetEventIds 0x146ce0, GetEventAttribute 0x147030) are the
+    // cAbstractBehaviorTypeMT template's own, instantiated over cGZGraphicSystemBehaviorTraits' registry.
 
     // ---- cIGZGraphicSystem (+8) ----
     uint32_t CreateBuffer(void **out) override;                 // 0x1473c0
     uint32_t CreateBufferAs(uint32_t iid, void **out) override; // 0x1473a0
-    bool Slot5() override;                                      // shared 0x147480
-    void Slot6(uint32_t) override;                              // shared 0x300a0
-    uint32_t Slot7() override;                                  // shared 0x6c6b0
+    bool IsForceSystemRAMSurfaces() override;                   // shared 0x147480
+    void SetForceSystemRAMSurfaces(bool force) override;        // shared 0x300a0
+    cIGZUnknown *ScreenBuffer() override;                       // shared 0x6c6b0
     cIGZBuffer *ActiveDrawBuffer() override;                    // 0x146a00
     cGZColorType *GetScreenColorType(cGZColorType *out) override; // 0x147910
     cGZGraphicSystemMetrics *GetScreenMetrics(cGZGraphicSystemMetrics *out) override; // 0x147930
-    cGZGraphicSystemMetrics *GetZeroMetrics(cGZGraphicSystemMetrics *out) override;   // shared 0x1478d0
+    cGZGraphicSystemMetrics *GetGameMetrics(cGZGraphicSystemMetrics *out) override; // shared 0x1478d0
     bool IsFullscreen() override;                               // 0x148060
-    bool Slot13() override;                                     // shared 0x147480
+    bool Unused13() override;                                   // shared 0x147480
     cIGZUnknown *GetCanvas() override;                          // 0x1477c0
-    bool Slot15(uint32_t, uint32_t) override;                   // shared 0x1477b0
-    uint32_t Slot16(uint32_t value) override;                   // shared 0x147140
-    bool Slot17() override;                                     // shared 0x147480
+    bool Unused15(uint32_t, uint32_t) override;                 // shared 0x1477b0
+    uint32_t Unused16(uint32_t value) override;                 // shared 0x147140
+    bool Unused17() override;                                   // shared 0x147480
     bool BeginModal() override;                                 // 0x148270
     bool EndModal() override;                                   // 0x148b20
     bool IsWindowActive() override;                             // 0x147fe0
     int ShowMessageBox(cIGZString *text, cIGZString *caption) override; // 0x148120
-    uint32_t Slot22(uint32_t) override;                         // shared 0x12e40
-    uint32_t Slot23(uint32_t) override;                         // shared 0x12e40
-    uint32_t Slot24(uint32_t, uint32_t) override;               // shared 0x6c6a0
-    void Slot25() override;                                     // shared 0x140fe0
+    uint32_t Unused22(uint32_t) override;                       // shared 0x12e40
+    uint32_t Unused23(uint32_t) override;                       // shared 0x12e40
+    uint32_t Unused24(uint32_t, uint32_t) override;             // shared 0x6c6a0
+    void Unused25() override;                                   // shared 0x140fe0
     bool GetScale(uint32_t *x, uint32_t *y) override;           // 0x147a80
-    uint32_t Slot27() override;                                 // shared 0x6c6b0
-    bool Slot28(uint32_t, uint32_t, uint32_t) override;         // shared 0x147a70
-    bool Slot29(uint32_t, uint32_t) override;                   // shared 0x1477b0
+    uint32_t Unused27() override;                               // shared 0x6c6b0
+    bool Unused28(uint32_t, uint32_t, uint32_t) override;       // shared 0x147a70
+    bool Unused29(uint32_t, uint32_t) override;                 // shared 0x1477b0
     uint32_t ShowCursor(uint32_t show) override;                // shared 0x12e40
     void SetCursor(void *buffer, int32_t hotX, int32_t hotY) override; // shared 0x377e0
     bool UseSystemCursor() override;                            // shared 0x144910
@@ -294,38 +298,38 @@ public:
     uint32_t ConvertRGBToNative(uint8_t r, uint8_t g, uint8_t b) override; // 0x147360
     bool ConvertRGBToNativeAt(uint32_t *out, uint8_t r, uint8_t g, uint8_t b) override; // 0x147370
     bool ConvertNativeToRGB(uint32_t value, uint8_t *r, uint8_t *g, uint8_t *b) override; // 0x1472e0
-    void Slot37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override; // shared 0x147130 (37-46)
-    void Slot38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override; // shared 0x147120
-    void Slot48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
-    void Slot49(uint32_t) override;                             // shared 0x300a0
+    void Unused37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override; // shared 0x147130 (37-46)
+    void Unused38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override; // shared 0x147120
+    void Unused48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override;
+    void Unused49(uint32_t) override;                           // shared 0x300a0
     float *GetRate50(float *out) override;                      // 0x147900 (50-52)
     float *GetRate51(float *out) override;
     float *GetRate52(float *out) override;
     void SetSettings(const cGZGraphicSystemSettings *settings) override; // 0x1482e0
-    void Slot54(uint32_t) override;                             // shared 0x300a0
+    void Unused54(uint32_t) override;                           // shared 0x300a0
     void SetFullscreen(bool fullscreen) override;               // shared 0x148300
-    void Slot56(uint32_t) override;                             // shared 0x300a0
-    void Slot57(uint32_t) override;
-    uint32_t Slot58() override;                                 // shared 0x6c6b0
-    uint32_t Slot59() override;
-    uint32_t Slot60() override;
-    void Slot61(uint32_t) override;                             // shared 0x300a0
-    void Slot62(uint32_t) override;
-    void Slot63(uint32_t) override;
-    void Slot64(uint32_t) override;
-    void Slot65() override;                                     // shared 0x140fe0
-    void Slot66() override;
-    void Slot67() override;
-    void Slot68() override;
+    void Unused56(uint32_t) override;                           // shared 0x300a0
+    void Unused57(uint32_t) override;
+    uint32_t Unused58() override;                               // shared 0x6c6b0
+    uint32_t Unused59() override;
+    uint32_t Unused60() override;
+    void Unused61(uint32_t) override;                           // shared 0x300a0
+    void Unused62(uint32_t) override;
+    void Unused63(uint32_t) override;
+    void Unused64(uint32_t) override;
+    void Unused65() override;                                   // shared 0x140fe0
+    void Unused66() override;
+    void Unused67() override;
+    void Unused68() override;
 
     // ---- cIGZSystemService (+0xc) ----
     uint32_t GetServiceID() override;               // shared 0x147a30
@@ -342,12 +346,10 @@ public:
     // +0x00 vtable, +0x04 the count (Behavior), +0x08 / +0x0c the faces' vtables.
     uint32_t mServiceId;                    // +0x10
     bool mRunning;                          // +0x14
-    uint8_t mPad15[3];                      // +0x15: never written
     cBackbufferAsGZBuffer *mBackbuffer;     // +0x18 (counted)
     cIGZDrawContextAsBuffer *mDrawBuffer;   // +0x1c (counted): made when the device first reports ready
     cGZGraphicSystemSettings mSettings;     // +0x20 (the constructor clears only the first three words)
     bool mFullscreen;                       // +0x3c
-    uint8_t mPad3d[3];                      // +0x3d: never written
 };
 
 namespace gz_graphic_system_layout {

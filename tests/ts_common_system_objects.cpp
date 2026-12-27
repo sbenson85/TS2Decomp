@@ -33,6 +33,7 @@
 #include "misc/UtilitiesE.h"
 #include "ts/cTSCommonSystem.h"
 #include "ts/cTSCommonSystemObjects.h"
+#include "rz/ServiceGetters.h"
 
 #include <cstring>
 #include <new>
@@ -301,7 +302,11 @@ void Op(Blob &b, void *face, uint32_t a)
     case 4: b.push_back(Norm(Slot(face, 4))); break; // GetFunction
     case 5: LogText(reinterpret_cast<const char *>(uintptr_t(Slot(face, 5)))); break; // GetName
     case 6: b.push_back(Slot(face, 6, a)); break;
-    case 7: LogText(reinterpret_cast<const char *>(uintptr_t(Slot(object, 2)))); break; // GetHelp
+    case 7: { // GetHelp: a sentence of our own (DEVIATION(prose)); that there is one
+        const char *const help = reinterpret_cast<const char *>(uintptr_t(Slot(object, 2)));
+        b.push_back(help && help[0]);
+        break;
+    }
     default: { // Evaluate
         uint32_t value[6];
         for (uint32_t &w : value) w = 0x5e5e5e5e;
@@ -489,7 +494,7 @@ struct Scope {
     shape::CodePatch gameNew{0x824632, shape::CodeOf(&GameNew)};
     shape::CodePatch gameFree{0x82540f, shape::CodeOf(&GameFree)};
     shape::StandIn registry{0xae8980, &GetMaterialParserCached, &fn::StandRegistry};
-    shape::CodePatch common{0xb38f60, shape::CodeOf(&fn::StandCommon)};
+    shape::StandIn common{0xb38f60, &GetCachedCommonSystem, &fn::StandCommon}; // ours since lane 261126e: both sides
     uint8_t floorByte, wallByte;
     Scope()
     {
@@ -583,6 +588,7 @@ DIFF_TEST(CommonObjects_Functions, 0xcb9510)
                 Finish(b);
             }
         }
+        ++ctx.cases;
         if (!Same(ctx, "CommonObjects_Functions", seed, r)) break;
     }
 }
@@ -625,6 +631,7 @@ DIFF_TEST(CommonObjects_Effects, 0xcb97a0)
             }
             Finish(b);
         }
+        ++ctx.cases;
         if (!Same(ctx, "CommonObjects_Effects", seed, r)) break;
     }
 }

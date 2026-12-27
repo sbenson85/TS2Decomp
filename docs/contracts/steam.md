@@ -1,6 +1,6 @@
 # Contract: the Steam stub (steam_api.dll)
 
-**Contract: stubbing Steam approved by the user (2026-10-17); this text awaits the coordinator's review.**
+**Contract: stubbing Steam approved by the user (2026-10-17).**
 Switch: `ts2reimpl.ini` `[Steam] Stub=1` (default 0: the real `steam_api.dll` as before; instances made by
 `tools/instances.ps1` get 1 unless `-RealSteam`), `Language=<Steam language name>` (default `english`).
 Source: `src/platform/SteamStub.{h,cpp}`, resolved by the host in `host/instance.cpp`
@@ -74,7 +74,7 @@ activation) on RunCallbacks, and disconnects on Shutdown.
 | The overlay-activated callback | Without an overlay it never fires; the game pauses on it only when the overlay opens. |
 | RunCallbacks' dispatch, Shutdown's disconnect | Nothing registered can fire; nothing to disconnect. |
 
-### Judgement calls (for review)
+### Judgement calls
 
 1. The language comes from our ini, not from Steam's per-game setting; default English, the game's
    own default. Unknown names are passed on rather than corrected, so the game behaves as it would

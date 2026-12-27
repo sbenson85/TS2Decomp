@@ -13,6 +13,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "gz/LightingCommands.h"
@@ -100,23 +101,8 @@ uint32_t Ident(uint32_t v)
     for (unsigned k = gBlockCount; k-- > 0;)
         if (!gBlocks[k].reused && v == gBlocks[k].hi) return kBlockTag | k << 16 | uint32_t(v - gBlocks[k].lo);
     if (v >= P(&gHolder) && v < P(&gHolder) + sizeof(gHolder)) return kHolderTag | (v - P(&gHolder));
-    // The parser states' own tables (lane 261110y) as the game's that they stand for.
-    using Base = cTSLightingParserState;
-    using Derived = nTSSG::cLightingParserState;
-    const struct {
-        const void *ours;
-        uint32_t game;
-    } kTables[] = {
-        {Base::kOwnVTable, Base::kVTable},           {Base::kOwnUnknownVTable, Base::kUnknownVTable},
-        {Base::kOwnParserVTable, Base::kParserVTable}, {Base::kOwnVbTable, Base::kVbTable},
-        {Base::kOwnParserFaceVbTable, Base::kParserFaceVbTable},
-        {Derived::kOwnVTable, Derived::kVTable},     {Derived::kOwnUnknownVTable, Derived::kUnknownVTable},
-        {Derived::kOwnParserVTable, Derived::kParserVTable}, {Derived::kOwnVbTable, Derived::kVbTable},
-        {Derived::kOwnParserFaceVbTable, Derived::kParserFaceVbTable},
-    };
-    for (const auto &table : kTables)
-        if (v == P(table.ours)) return P(GameAddress<void>(table.game));
-    return v;
+    // The parser states' tables (our compiler's, lane 261202a) as the game's that they stand for (tests/vt_pairs.h).
+    return vtpair::ToGame(v);
 }
 
 void Allocated(void *p, size_t bytes)
@@ -383,7 +369,7 @@ DIFF_TEST(sg_lighting_init_shutdown, 0x2e2b60)
     shape::StandIn textureDestroy{0xae82b0, &nGZSceneGraph::cTextureHandle::Destroy, &StandTexture}; // the cleanup's Destruct
     shape::StandIn sample{0x2dffd0, &cLightingManager::RemoveSampleLights, &StandSample};
     shape::StandIn built{0x2dff00, &cLightingManager::RemoveBuiltLights, &StandBuilt};
-    shape::StandIn walk6{0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6};
+    shape::StandIn walk6{0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6};
     auto original = ctx.Original<bool(__thiscall *)(void *)>(0x2e2b60);
     constexpr uint32_t kMembers[] = {0x18, 0x1c, 0x20, 0x24, 0x28, 0x38, 0x3c, 0x228, 0x22c, 0x230, 0x238, 0x23c};
     for (uint32_t seed = 0; seed < 200; ++seed) {
@@ -417,7 +403,7 @@ DIFF_TEST(sg_lighting_init_shutdown, 0x2e2b60)
             F(1).Set(5, "xdx", 0u, &RegistryRemove);
 
             std::memcpy(gObject, fill, sizeof(fill));
-            cLightingManager *m = Ours()->Construct();
+            cLightingManager *m = ::new (gObject) cLightingManager;
             auto fake = [&]() -> void * { return gen() % 4 ? &F(2 + gen() % (kFakes - 2)) : nullptr; };
             for (uint32_t off : kMembers) {
                 void *f = fake();
@@ -428,28 +414,28 @@ DIFF_TEST(sg_lighting_init_shutdown, 0x2e2b60)
                 gVbtable[0] = int32_t(gen());
                 gVbtable[1] = int32_t(P(&F(2 + gen() % (kFakes - 2))) - P(&gHolder.vbptr));
                 gHolder.vbptr = gVbtable;
-                m->mRef2C = reinterpret_cast<uint8_t *>(&gHolder);
+                m->mParserState = reinterpret_cast<nTSSG::cLightingParserState *>(&gHolder);
             } else {
-                m->mRef2C = nullptr;
+                m->mParserState = nullptr;
             }
-            m->mShadeTexture = gen() % 3 ? gen() : 0xffffffff;
+            m->mShadeTexture.mId = gen() % 3 ? gen() : 0xffffffff;
             for (uint32_t n = gen() % 4; n; --n) m->mMessageTypes.insert(gen() % 64);
-            m->mName = ShortText(gen);
+            m->mName.mString = ShortText(gen);
             m->mObjectSettings.mText.mString = ShortText(gen);
             m->mSimSettings.mText.mString = ShortText(gen);
             m->mWallSettings.mText.mString = ShortText(gen);
             reinterpret_cast<LightingState *>(&m->mDefaultSet)->mName.mString = ShortText(gen);
-            m->mLightingPath = LongText(gen);
+            m->mLightingPath.mString = LongText(gen);
             const uint32_t samples = gen() % 4;
             m->mSkySamples.reserve(samples + gen() % 3);
             for (uint32_t s = 0; s < samples; ++s) {
                 cSkySample &one = m->mSkySamples.emplace_back();
                 one.mLights.resize(gen() % 3);
                 for (cBuiltRef &ref : one.mLights) ref.mObject = fake();
-                one.mLerp78.mSet = static_cast<cLerpLightSet *>(fake());
+                one.mLightLerp.mSet = static_cast<cLerpLightSet *>(fake());
                 one.mPortals.resize(gen() % 3);
                 for (cPortalRecord &record : one.mPortals) record.mObject.mObject = fake(), record.mOther.mObject = fake();
-                one.mLerp88.mSet = static_cast<cLerpLightSet *>(fake());
+                one.mPortalLerp.mSet = static_cast<cLerpLightSet *>(fake());
             }
             // The guard byte: clear or any other value; the bytes after it, the flag, and the other bytes drawn.
             gObject[0x14] = gen() % 3 ? uint8_t(1 + gen() % 255) : 0;
@@ -463,7 +449,7 @@ DIFF_TEST(sg_lighting_init_shutdown, 0x2e2b60)
                 difftest::AllocationCounter count;
                 difftest::FreeRecorder frees;
                 ctx.Mark(side ? "ours" : "original");
-                result = side == 0 ? original(gObject) : Ours()->Shutdown();
+                result = side == 0 ? original(gObject) : Ours()->cLightingManager::Shutdown();
                 count.Stop();
                 difftest::WatchHeap(nullptr);
                 frees.Stop();
@@ -483,7 +469,7 @@ DIFF_TEST(sg_lighting_init_shutdown, 0x2e2b60)
             o.insert(o.end(), gEv.begin(), gEv.end());
             DumpManager(o, true);
             CaptureFakes(o);
-            Ours()->Destruct();
+            Ours()->cLightingManager::~cLightingManager();
         }
         Same(ctx, outcome[0], outcome[1], "shutdown", seed);
     }
@@ -767,7 +753,7 @@ DIFF_TEST(sg_lighting_init_init, 0x2d98c0)
 {
     Fixture fixture;
     Globals globals;
-    shape::StandIn walk5{0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5};
+    shape::StandIn walk5{0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5};
     shape::StandIn diffusion{0x3c4140, &nTSSG::cDiffusionManager::Construct, &StandDiffusion};
     shape::StandIn lerp{0x3c0ec0, &cLerpLightSet::Construct, &StandLerp};
     shape::StandIn keys{0x3c2e30, &cLerpLightSet::SetKeys, &StandKeys};
@@ -834,7 +820,7 @@ DIFF_TEST(sg_lighting_init_init, 0x2d98c0)
             F(kTextureManager).Set(20, "pxd", 0u, &Add);      // likewise
 
             std::memcpy(gObject, fill, sizeof(fill));
-            cLightingManager *m = Ours()->Construct();
+            cLightingManager *m = ::new (gObject) cLightingManager;
             auto fake = [&]() -> uint32_t { return gen() % 4 ? pool() : 0; };
             for (uint32_t off : kMembers) {
                 const uint32_t f = fake();
@@ -846,8 +832,8 @@ DIFF_TEST(sg_lighting_init_init, 0x2d98c0)
             gVbtable[1] = int32_t(pool() - P(&gHolder.vbptr));
             gVbtable[2] = int32_t(pool() - P(&gHolder.vbptr));
             gHolder.vbptr = gVbtable;
-            m->mRef2C = gen() % 3 ? reinterpret_cast<uint8_t *>(&gHolder) : nullptr;
-            m->mShadeTexture = gen();
+            m->mParserState = gen() % 3 ? reinterpret_cast<nTSSG::cLightingParserState *>(&gHolder) : nullptr;
+            m->mShadeTexture.mId = gen();
             for (uint32_t n = gen() % 4; n; --n) m->mMessageTypes.insert(gen() % 64);
             gObject[0x14] = gen() % 4 ? 0 : uint8_t(1 + gen() % 255);
             gObject[0x15] = uint8_t(gen()), gObject[0x16] = uint8_t(gen()), gObject[0x17] = uint8_t(gen());
@@ -859,7 +845,7 @@ DIFF_TEST(sg_lighting_init_init, 0x2d98c0)
                 difftest::FreeRecorder frees;
                 ctx.Mark(side ? "ours" : "original");
                 gActive = true;
-                const bool result = side == 0 ? original(gObject) : Ours()->Init();
+                const bool result = side == 0 ? original(gObject) : Ours()->cLightingManager::Init();
                 gActive = false;
                 svcfx::gOnDirectorFramework = nullptr;
                 count.Stop();
@@ -883,11 +869,11 @@ DIFF_TEST(sg_lighting_init_init, 0x2d98c0)
             CaptureFakes(o);
             // The clean-up, outside the counts and the same on both sides.
             if (gStateBlock) {
-                if (m->mRef2C == gStateBlock) m->mRef2C = nullptr;
+                if (reinterpret_cast<uint8_t *>(m->mParserState) == gStateBlock) m->mParserState = nullptr;
                 DestroyState(gStateBlock);
             }
             for (unsigned i = 0; i < gLeakCount; ++i) ::operator delete(gLeaked[i]);
-            Ours()->Destruct();
+            Ours()->cLightingManager::~cLightingManager();
         }
         Same(ctx, outcome[0], outcome[1], "init", seed);
     }
@@ -901,6 +887,7 @@ DIFF_TEST(sg_lighting_init_parser_state, 0xb3ce70)
 {
     Fixture fixture;
     auto original = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xb3ce70);
+    const auto ours = reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(const_cast<uint8_t *>(&AN_cTSLightingParserState_Constructor));
     for (uint32_t seed = 0; seed < 64; ++seed) {
         std::mt19937 plan(seed * 7919u + 0xb3ce70u);
         const bool whole = seed % 2 == 0;
@@ -931,7 +918,7 @@ DIFF_TEST(sg_lighting_init_parser_state, 0xb3ce70)
                 difftest::FreeRecorder frees;
                 ctx.Mark(side ? "ours" : "original");
                 void *const result = side == 0 ? original(block, flag)
-                                               : reinterpret_cast<cTSLightingParserState *>(block)->Construct(flag);
+                                               : ours(block, flag); // our constructor, the flag its most-derived one
                 count.Stop();
                 difftest::WatchHeap(nullptr);
                 frees.Stop();

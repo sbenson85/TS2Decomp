@@ -6,15 +6,17 @@
 //
 // cGZMessageQueue (cIGZMessageQueue, game vtable 0xea03d4, 30 slots) holds cGZMessage copies; cGZMessageQueue2
 // (cIGZMessageQueue2, 0xe9e588, 25 slots) holds counted cIGZMessage2 pointers. The interfaces (slot meanings) are the
-// servers' (gz/cGZMessageServer.h, gz/cGZMessageServer2.h).
+// in gz/cGZMessageServer.h and gz/cIGZMessageQueue2.h.
 //
 // Creation: cGZMessageQueue's constructor 0xc74c32 is called only by the cGZMessageServer constructor (its queue member
 // at +0x38); cGZMessageQueue2's 0xc66b0d by the cGZMessageServer2 constructor, cGZSndSys::Init and the game's
 // cGZMessageQueueManager2 (slot 5, 0xc66ff9). The game vtables are stored only by those constructors and the
 // destructors 0xc74cea / 0xc66c91, so with the constructor hooks every queue carries our vtable.
 #include "gz/cGZMessageServer.h"
-#include "gz/cGZMessageServer2.h"
+#include "gz/cIGZMessageQueue2.h"
+#include "game/vtable.h"
 #include "gz/Framework.h" // FwRef
+#include "ifaces/cIGZCriticalSection.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZThreadSignal.h"
 
@@ -24,24 +26,20 @@
 
 namespace gzqueue {
 
-// The queue's lock as a member: built (0x1af64e) in member order, destroyed (0x1af68a) in reverse.
-struct Lock : cRZCriticalSection {
-    Lock() { Construct(); }
-    ~Lock() { Destruct(); }
-    Lock(const Lock &) = delete;
-    Lock &operator=(const Lock &) = delete;
-};
-
-// The arrival signal: an auto-reset event (0x9ccaa9 with argument 0), destroyed by 0x9ccb13.
-struct Signal : cRZThreadSignal {
-    Signal() { Construct(0); }
-    ~Signal() { Destruct(); }
-    Signal(const Signal &) = delete;
-    Signal &operator=(const Signal &) = delete;
-};
-
 // What the Wait* slots pass to the signal's Wait (microseconds): one second per try.
 constexpr uint32_t kWaitMicroseconds = 1000000;
+
+// Both queues run every slot but the Wait* ones under their lock, taken and released through its vtable.
+class Locked {
+public:
+    explicit Locked(cRZCriticalSection *lock) : mLock(As<ifaces::cIGZCriticalSection>(lock)) { mLock->Lock(); }
+    ~Locked() { mLock->Unlock(); }
+    Locked(const Locked &) = delete;
+    Locked &operator=(const Locked &) = delete;
+
+private:
+    ifaces::cIGZCriticalSection *mLock;
+};
 
 } // namespace gzqueue
 
@@ -89,13 +87,14 @@ public:
     uint32_t Size() override;                                      // shared 0xc675c3 (the two queues' only)
 
     std::list<cGZMessage> mMessages; // +0x04
-    gzqueue::Lock mLock;             // +0x0c
-    gzqueue::Signal mSignal;         // +0x14 pulsed when a message arrives in an empty queue
+    cRZCriticalSection mLock;             // +0x0c
+    cRZThreadSignal mSignal{0};      // +0x14 an auto-reset event, pulsed when a message arrives in an empty queue
     uint32_t mRefCount;              // +0x1c
 
 private:
-    // Inserts a copy before `where` under the lock; pulses the signal when the queue was empty.
-    void Insert(std::list<cGZMessage>::iterator where, const cGZMessage &message);
+    // Inserts a copy at the front or the back; the lock is taken before the list's ends are read, as the original's
+    // PushFront / PushBack do. Pulses the signal when the queue was empty.
+    void Insert(bool atFront, const cGZMessage &message);
     // Takes `node`'s message out (the lock is held).
     void TakeOut(std::list<cGZMessage>::iterator node, cGZMessage *out);
 };
@@ -147,12 +146,12 @@ public:
     virtual bool TakeFirst(cIGZMessage2 *message, cIGZMessage2 **out);
 
     std::list<FwRef> mMessages; // +0x04 each counted
-    gzqueue::Lock mLock;        // +0x0c
-    gzqueue::Signal mSignal;    // +0x14
+    cRZCriticalSection mLock;        // +0x0c
+    cRZThreadSignal mSignal{0}; // +0x14 auto-reset
     uint32_t mRefCount;         // +0x1c
 
 private:
-    void Insert(std::list<FwRef>::iterator where, cIGZMessage2 *message);
+    void Insert(bool atFront, cIGZMessage2 *message); // as cGZMessageQueue's: the ends are read under the lock
     // Hands `node`'s message out (AddRef), then erases the node (its reference released).
     void TakeOut(std::list<FwRef>::iterator node, cIGZMessage2 **out);
 };

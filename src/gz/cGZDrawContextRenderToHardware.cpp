@@ -6,7 +6,6 @@
 #include <cmath>
 #include <xmmintrin.h>
 
-#include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"          // gz::AnyUint32
@@ -14,14 +13,17 @@
 #include "gz/cIGZPropertySet.h" // GZServiceString
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZPropertySetString.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 
 namespace {
 
-// The UI scale's globals, as cGZWinMgrW32::GetUIScale's: the minimum height scaled, the design height, the heights for
-// the factors 2 and 3; the settings service; the clamp of its factor.
-constexpr uint32_t kMinScaledHeight = 0x105f808, kDesignHeight = 0x10ecc88, kHeightFactor2 = 0x105f80c,
-                   kHeightFactor3 = 0x105f810;
+// Readable names for the UI-scale thresholds the game keeps as globals (declared in cGZDrawContextRenderToHardware.h).
+float &gMinScaledHeight = ts2_rva_105f808;
+float &gDesignHeight = ts2_rva_10ecc88;
+float &gFactor2Height = ts2_rva_105f80c;
+float &gFactor3Height = ts2_rva_105f810;
+
+// The UI scale's settings service and the clamp of its factor.
 constexpr uint32_t kSettingsId = 0x0ac1887e, kSettingsIid = 0x4bb0d269;
 constexpr uint32_t kMinFactor = 1, kMaxFactor = 3;
 
@@ -63,23 +65,23 @@ constexpr float kTexelInset = 0.03125f;
 float __stdcall LegacyCalculateUIScale(const cGZRect *bounds)
 {
     ScopedRef settings{nullptr};
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     gz::AnyUint32 factor(1);
     const float height = static_cast<float>(bounds->bottom - bounds->top);
     float scale = 1.0f;
-    if (!(*GameAddress<float>(kMinScaledHeight) > height)) {
+    if (!(gMinScaledHeight > height)) {
         if (settings.mObject) {
             GZServiceString key("uiScaleFactor");
             As<ifaces::cIGZPropertySetString>(settings.mObject)->GetPropertyValue(&key, static_cast<cIGZAny *>(&factor));
         }
         if (factor.mValue < kMinFactor) factor.mValue = kMinFactor;
         else if (factor.mValue > kMaxFactor) factor.mValue = kMaxFactor;
-        const float design = *GameAddress<float>(kDesignHeight);
+        const float design = gDesignHeight;
         if (height > design) {
-            if (factor.mValue == 2) scale = height / *GameAddress<float>(kHeightFactor2);
+            if (factor.mValue == 2) scale = height / gFactor2Height;
             else if (factor.mValue == 1) scale = height / design;
-            else scale = height / *GameAddress<float>(kHeightFactor3);
+            else scale = height / gFactor3Height;
         }
     }
     settings.ReleaseObject();
@@ -127,7 +129,7 @@ bool cGZDrawContextRenderToHardware::SetTarget(cIGZBuffer *target)
         mTargetHeight = mTarget->GetHeight();
         if (OnTargetSet()) {
             mStateDirty = true;
-            mFlagB1 = 1;
+            mBatchEnded = 1;
             return true;
         }
     }
@@ -166,7 +168,7 @@ void cGZDrawContextRenderToHardware::SetColors(uint32_t first, uint32_t count, c
     for (uint32_t i = 0; i < count; ++i) mColors[first + i] = argb[i];
 }
 
-void cGZDrawContextRenderToHardware::vf8(uint32_t value)
+void cGZDrawContextRenderToHardware::SetBlendMode(uint32_t value)
 {
     const int32_t v = static_cast<int32_t>(value);
     mBlendIs2 = v == 2;
@@ -175,19 +177,19 @@ void cGZDrawContextRenderToHardware::vf8(uint32_t value)
     mBlendAbove2 = v >= 3;
 }
 
-void cGZDrawContextRenderToHardware::vf9(uint8_t value)
+void cGZDrawContextRenderToHardware::SetPremultipliedAlpha(uint8_t value)
 {
-    mFlag49 = value;
+    mPremultiplied = value;
     mStateDirty = true;
 }
 
-void cGZDrawContextRenderToHardware::vf10(uint8_t value)
+void cGZDrawContextRenderToHardware::SetTextureModulate(uint8_t value)
 {
     mModulate = value;
     mStateDirty = true;
 }
 
-void cGZDrawContextRenderToHardware::vf11(uint8_t value) { mFlag4a = value; }
+void cGZDrawContextRenderToHardware::SetAntialias(uint8_t value) { mAntialias = value; }
 
 void cGZDrawContextRenderToHardware::SetLineWidth(float) {}
 
@@ -206,7 +208,8 @@ void cGZDrawContextRenderToHardware::SetGradient(const float *coefficients, floa
         const float atOrigin = static_cast<float>(dx) * x + static_cast<float>(dy) * y;
         const int32_t base = RoundToInt(
             static_cast<float>(static_cast<double>(coefficients[i]) * kFixed - static_cast<double>(atOrigin)));
-        mGradientBase[i] = static_cast<uint32_t>(base + 0x800) << 8;
+        constexpr uint32_t kHalfStep = 0x800;
+        mGradientBase[i] = (static_cast<uint32_t>(base) + kHalfStep) << 8;
     }
     mGradientOn = true;
 }
@@ -289,18 +292,18 @@ void cGZDrawContextRenderToHardware::SetTextureClip(const cGZRect *clip)
     mTextureClip = *clip;
 }
 
-void cGZDrawContextRenderToHardware::vf17() { FlushBatch(); }
+void cGZDrawContextRenderToHardware::Flush() { FlushBatch(); }
 
-void cGZDrawContextRenderToHardware::vf18()
+void cGZDrawContextRenderToHardware::BeginBatch()
 {
     FlushBatch();
     mStateDirty = true;
     mClipDirty = true;
     mCurrentTile = -1;
-    mFlagB1 = 0;
+    mBatchEnded = 0;
 }
 
-void cGZDrawContextRenderToHardware::vf19() { mFlagB1 = 1; }
+void cGZDrawContextRenderToHardware::EndBatch() { mBatchEnded = 1; }
 
 bool cGZDrawContextRenderToHardware::LockSurface(cGZDrawSurface *, uint32_t) { return false; }
 

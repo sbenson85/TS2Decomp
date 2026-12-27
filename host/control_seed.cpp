@@ -35,6 +35,7 @@
 #include "hook/log.h"
 #include "gz/GZCOM.h"
 #include "rz/cRZRandom.h"
+#include "ts/cTSSimulator.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -422,5 +423,9 @@ void StartSeedControl()
     int sim = ReplaceWithCall(kSimClockFirst, kFirst, reinterpret_cast<const void *>(&SimClockFirst));
     sim += ReplaceWithCall(kSimClockAfter, kAfter, reinterpret_cast<const void *>(&SimClockAfter));
     sim += RedirectCall(kSimBudgetCall, kStopwatchElapsed, reinterpret_cast<const void *>(&NoElapsed));
+    gTSSimulatorClockFirstOverride = &SimClockFirst;
+    gTSSimulatorClockAfterOverride = &SimClockAfter;
+    gTSSimulatorBudgetElapsedOverride = &NoElapsed;
     Log("seed control: simulator time fixed at %d of 3 sites (%u ms per frame)", sim, kSimTickMs);
+    Log("seed clock: our cTSSimulator::Simulate reads the same fixed virtual clock");
 }

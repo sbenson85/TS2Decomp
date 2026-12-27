@@ -12,6 +12,7 @@
 
 #include "gz/cConnectionManager.h"
 #include "sg/cObjectGraphNodeImpl.h"
+#include "word_ptr.h"
 
 namespace {
 
@@ -44,10 +45,13 @@ void SeedViewerTextures(std::mt19937 &rng, bool needHandle, bool needTexture = f
     if (needHandle && p->mMode == 0 && p->mTextureHandle == 0xffffffffu) p->mTextureHandle = 1 + rng() % 9;
 }
 
+// The display list's AddPassEntry (slot 27) takes the plane mask as a byte and stores only that (cDisplayList::AddPassEntry,
+// 0xa9f600): the low byte is compared. The original passes a full word, (mask & 0xffffff00) | planes, keeping the caller's
+// upper bytes around the plane byte; the callee never reads them (docs/verification.md, narrowing).
 uint32_t DrawCount(drawfx::Fake &self, const uint32_t *a)
 {
     ++self.value[0];
-    self.value[1] = a[1];
+    self.value[1] = a[1] & 0xffu;
     return 0;
 }
 
@@ -68,20 +72,20 @@ DIFF_TEST(SG_ViewerRef_GetHandleTexture, 0xae1340)
     t.Need(ctx, "GetHandleTexture", names, 3, 8);
 }
 
-DIFF_TEST(SG_ViewerRef_GetTextureRef94, 0xae10f0)
+DIFF_TEST(SG_ViewerRef_GetTextureDepthSurface, 0xae10f0)
 {
     Stands stands;
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xae10f0);
     Tally t;
-    Check(ctx, "GetTextureRef94", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "GetTextureDepthSurface", [&](bool original, std::mt19937 &rng) {
         SeedViewerTextures(rng, true);
-        void *r = original ? orig(gW.block) : Impl()->GetTextureRef94();
+        void *r = original ? orig(gW.block) : Impl()->GetTextureDepthSurface();
         drawfx::Note("ref", {drawfx::Norm(drawfx::P(r))});
         cViewerRefNodeBaseImpl *p = Impl();
         if (original) ++t.n[p->mMode == 0 ? (r ? 0 : 1) : p->mMode == 1 ? (p->mTextures[0] ? 2 : r ? 3 : 4) : 5];
     });
     const char *const names[] = {"handle ref", "handle refused", "mode 1 held", "device surface", "device none", "other mode"};
-    t.Need(ctx, "GetTextureRef94", names, 6, 4);
+    t.Need(ctx, "GetTextureDepthSurface", names, 6, 4);
 }
 
 DIFF_TEST(SG_ViewerRef_GetTextureN, 0xae1200)
@@ -143,7 +147,7 @@ DIFF_TEST(SG_ViewerRef_CullAndDraw, 0xae09e0)
         v.mNode = rng() % 8 == 0 ? static_cast<const void *>(&gW.outer) : static_cast<const void *>(&gVw.dev);
         for (auto &row : v.mFrustum.plane)
             for (float &f : row) f = some();
-        for (float &f : v.mEye) f = some();
+        for (float &f : v.mView.mOffset) f = some();
         for (float &f : v.mFrame.mValues) f = some();
         for (float &f : gVw.box) f = some();
         if (rng() % 3 != 0) { // an ordered box: min below max
@@ -155,7 +159,7 @@ DIFF_TEST(SG_ViewerRef_CullAndDraw, 0xae09e0)
         if (rng() % 6 == 0) { // a same-axis pair of NaNs with different payloads
             const unsigned axis = rng() % 3;
             p->mPlane[axis] = NanWith(rng);
-            v.mEye[axis] = NanWith(rng);
+            v.mView.mOffset[axis] = NanWith(rng);
         } else if (rng() % 6 == 0) { // a plane through nothing: the eye's side is exactly 0 (the test is a strict "behind")
             for (float &f : p->mPlane) f = 0.0f;
         }
@@ -175,7 +179,7 @@ DIFF_TEST(SG_ViewerRef_CullAndDraw, 0xae09e0)
         if (original) {
             const bool self = v.mNode == &gW.outer;
             const bool drawn = gVw.drawer.value[0] != 0;
-            ++t.n[self ? 0 : !drawn ? 1 : !p->mBound ? 2 : (uint8_t(mask) == 0x3f) ? 3 : gVw.drawer.value[1] != mask ? 4 : 5];
+            ++t.n[self ? 0 : !drawn ? 1 : !p->mBound ? 2 : (uint8_t(mask) == 0x3f) ? 3 : gVw.drawer.value[1] != uint8_t(mask) ? 4 : 5];
         }
     });
     const char *const names[] = {"own node", "culled", "no bound", "mask 0x3f", "mask narrowed", "mask kept"};
@@ -209,7 +213,7 @@ DIFF_TEST(SG_ViewerRef_OnEvent, 0xae0c20)
         if (original)
             orig(gW.block, &gW.outer, type, arg1, data, sender);
         else
-            Impl()->OnEvent(gW.OuterAs<cIBoundedNode>(), type, arg1, data, sender);
+            Impl()->OnEvent(gW.OuterAs<cIBoundedNode>(), type, arg1, data, AsPtr(sender));
         drawfx::Note("bound", {p->mBound != nullptr});
         if (original)
             ++t.n[type == 0x12345678 ? 0 : hadBound && !p->mBound ? 1 : p->mBound && drawfx::P(p->mBound) == sender ? 2 : 3];

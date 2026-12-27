@@ -305,7 +305,7 @@ DIFF_TEST(cEndIfCommand_Execute, 0xb01590)
 
 // ---- small slots that reach into the state ---------------------------------------------------------
 
-DIFF_TEST(cEndIfCommand_NegatedBlockWord, 0xb02860)
+DIFF_TEST(cEndIfCommand_GetLevelOffset, 0xb02860)
 {
     auto orig = ctx.Original<int32_t(__thiscall *)(void *)>(0xb02860);
     std::mt19937 gen(0xb02860);
@@ -317,7 +317,7 @@ DIFF_TEST(cEndIfCommand_NegatedBlockWord, 0xb02860)
         words[0] = i == 0 ? 0x80000000u : words[0];
         *reinterpret_cast<uint32_t *>(e.state + 0x114) = reinterpret_cast<uint32_t>(words + 4);
         Differential(
-            ctx, "cEndIfCommand::NegatedBlockWord", e.Regions(),
+            ctx, "cEndIfCommand::GetLevelOffset", e.Regions(),
             [&] {
                 Outcome o;
                 o.ret = static_cast<uint32_t>(orig(e.cmd));
@@ -325,19 +325,24 @@ DIFF_TEST(cEndIfCommand_NegatedBlockWord, 0xb02860)
             },
             [&] {
                 Outcome o;
-                o.ret = static_cast<uint32_t>(reinterpret_cast<cp::cEndIfCommand *>(e.cmd)->NegatedBlockWord());
+                o.ret = static_cast<uint32_t>(reinterpret_cast<cp::cEndIfCommand *>(e.cmd)->cEndIfCommand::GetLevelOffset());
                 return o;
             });
     }
 }
 
-DIFF_TEST(cElseCommand_ReturnsMinusOne, 0x1b86e0)
+DIFF_TEST(cElseCommand_GetLevelOffset, 0x1b86e0)
 {
     auto orig = ctx.Original<int32_t(__thiscall *)(void *)>(0x1b86e0);
     std::mt19937 gen(0x1b86e0);
     Env e(gen);
     ++ctx.cases;
-    if (orig(e.cmd) != reinterpret_cast<cp::cElseCommand *>(e.cmd)->ReturnsMinusOne()) ctx.Fail("ReturnsMinusOne differs");
+    const int32_t ra = orig(e.cmd);
+    if (ra != static_cast<int32_t>(reinterpret_cast<cp::cElseCommand *>(e.cmd)->cElseCommand::GetLevelOffset()))
+        ctx.Fail("else GetLevelOffset differs");
+    ++ctx.cases;
+    if (ra != static_cast<int32_t>(reinterpret_cast<cp::cElseIfCommand *>(e.cmd)->cElseIfCommand::GetLevelOffset()))
+        ctx.Fail("elseif GetLevelOffset differs");
 }
 
 DIFF_TEST(cBlockCommand_EndBlock, 0x140fe0)
@@ -354,7 +359,9 @@ DIFF_TEST(cBlockCommand_EndBlock, 0x140fe0)
 
 DIFF_TEST(cNamespaceCommand_EndBlock, 0xb03e30)
 {
-    auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0xb03e30);
+    // Slot 9 returns nothing (cIBlockCommand::EndBlock): eax after it is whatever the parser's slot 21 left, which no
+    // caller reads, so only the calls and memory are compared.
+    auto orig = ctx.Original<void(__thiscall *)(void *)>(0xb03e30);
     std::mt19937 gen(0xb03e30);
     for (int i = 0; i < 20; ++i) {
         Env e(gen);
@@ -365,21 +372,21 @@ DIFF_TEST(cNamespaceCommand_EndBlock, 0xb03e30)
         Differential(
             ctx, "cNamespaceCommand::EndBlock", e.Regions(),
             [&] {
-                Outcome o;
-                o.ret = orig(e.cmd);
-                return o;
+                orig(e.cmd);
+                return Outcome{};
             },
             [&] {
-                Outcome o;
-                o.ret = reinterpret_cast<cp::cNamespaceCommand *>(e.cmd)->EndBlock();
-                return o;
+                reinterpret_cast<cp::cNamespaceCommand *>(e.cmd)->cNamespaceCommand::EndBlock();
+                return Outcome{};
             });
     }
 }
 
-DIFF_TEST(cMetaCommandT_RegisterInScope, 0xb02350)
+// 0xb02350: slot 9 of if and define (cIMetaCommand::Open, the line's rest not used; ret 4). The result is void (eax is
+// what the parser's slot 17 left), so only the calls and memory are compared.
+DIFF_TEST(cIfCommand_Open, 0xb02350)
 {
-    auto orig = ctx.Original<uint32_t(__thiscall *)(void *, void *)>(0xb02350);
+    auto orig = ctx.Original<void(__thiscall *)(void *, const char *)>(0xb02350);
     std::mt19937 gen(0xb02350);
     for (int i = 0; i < 20; ++i) {
         Env e(gen);
@@ -387,18 +394,20 @@ DIFF_TEST(cMetaCommandT_RegisterInScope, 0xb02350)
         *reinterpret_cast<void **>(e.cmd + 8) = e.state;
         e.scopeVt.Set<17>(1);
         e.scopeVt.ret[17] = gen();
-        void *unused = reinterpret_cast<void *>(gen());
+        const char *unused = reinterpret_cast<const char *>(static_cast<uintptr_t>(gen()));
         Differential(
-            ctx, "cMetaCommandT::RegisterInScope", e.Regions(),
+            ctx, "cIfCommand::Open", e.Regions(),
             [&] {
-                Outcome o;
-                o.ret = orig(e.cmd, unused);
-                return o;
+                orig(e.cmd, unused);
+                return Outcome{};
             },
             [&] {
-                Outcome o;
-                o.ret = reinterpret_cast<cp::cMetaCommandT *>(e.cmd)->RegisterInScope(unused);
-                return o;
+                // The body is if's and define's: half the cases each.
+                if (i % 2 == 0)
+                    reinterpret_cast<cp::cIfCommand *>(e.cmd)->cIfCommand::Open(unused);
+                else
+                    reinterpret_cast<cp::cDefineCommand *>(e.cmd)->cDefineCommand::Open(unused);
+                return Outcome{};
             });
     }
 }

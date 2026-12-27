@@ -15,12 +15,15 @@
 
 // The object as these handlers see it. Same prefix as PrimMidObject (PrimMid.h).
 struct PrimSObject {
-    void **mVTable;         // +0x00 primary vtable (cTSObject, 0xdd2f0c)
+    void **mPrimaryFace;    // +0x00 primary vtable (cTSObject, 0xdd2f0c)
     void **mSecondary;      // +0x04 vtable of the secondary subobject (this + 4 is that subobject); slot 7 reads an operand
     uint8_t mPad[0x38];     // +0x08..+0x3f
     void *mContext;         // +0x40 the context object (slots 4, 26 and 3 give the tables the handlers use)
-    uint8_t mPad2[4];       // +0x44
+    uint8_t mDebugService[4]; // +0x44 the debugger service of the tree sim, not used here
     void *mOwner;           // +0x48
+
+    // Operand read: slot 7 of the secondary subobject (this + 4), defined inline in PrimSCommon.h.
+    inline int16_t Read(uint32_t scope, uint32_t id);
 
     // 0x5a8b30 (opcode 0x7c, WantSatisfy). Reads a person id (operand 1: scope byte +4, id word +5), turns it into an
     // entity id with ResolveEntityId (flag: param byte +0x11 bit 0; error 0x1c when 0), finds the want-handler the
@@ -56,7 +59,7 @@ struct PrimSObject {
     uint32_t Prim7B(void *frame, const PrimParamView *param);
 
     // 0x5a7c60 (opcode 0x22, UIEffect). Kind (param byte +4) 8 passes an operand, this's slot 47 and param word +0xc to
-    // the cached UI service's slot-3 object (0x20e031) when there is one. The other kinds load two texts (string
+    // the UI service manager's slot-3 object (GetUIServiceManager) when there is one. The other kinds load two texts (string
     // table 0x96, entries param word +7 + 1 and word +5 + 1, groups chosen by byte +9 bits 2/3 and 0/1 as in Prim7B),
     // parse them as numbers (strtoul, base 0) and act on the UI service's slot-12 object: kinds 3, 4 and 7 when both
     // numbers are 0, otherwise through the two objects the numbers name in the cached director (0x9c5bd6 slot 3,
@@ -65,10 +68,11 @@ struct PrimSObject {
     uint32_t Prim22(void *frame, const PrimParamView *param);
 
     // 0x59d740 (opcode 0x32, MakeActionString). With param byte +0xd set it picks an object (an id from this slot 19,
-    // param +9, or an operand; errors 0x7a, 0x17) and gives it to the UI manager (0x4529d0) when there is one, or to the
-    // interface-0x5a69d3d5 object this finds. Otherwise it loads a text (table 0x12e, entry param word +0x12 or this
-    // slot 19(0), with fallbacks; error 0x5e when empty), lets this's slot 262 fill a small argument block and shows
-    // the text through the UI manager (0x4526a0) or the interface object's slot 26. Returns 1.
+    // param +9, or an operand; errors 0x7a, 0x17) and gives it to the interaction whose check tree is running
+    // (SetCheckedInteractionParameters), or outside a check to the interface-0x5a69d3d5 object this finds. Otherwise it
+    // loads a text (table 0x12e, entry param word +0x12 or this slot 19(0), with fallbacks; error 0x5e when empty), lets
+    // this's slot 262 fill a small argument block and offers the text as an interaction of its own during a check
+    // (AddActionStringInteraction), or shows it through the interface object's slot 26. Returns 1.
     uint32_t Prim32(void *frame, const PrimParamView *param);
 
     // 0x585a60 (opcode 0x2a, CreateObject). Finds the object definition to create (param byte +9: bit 2 the definition
@@ -84,9 +88,9 @@ struct PrimSObject {
 // 0x26be10 (__thiscall, ret 4): copies the text of another cRZString-layout object into this one (the std::string at
 // +4: nothing when it is the same string, else assign of the other's data and size). Returns this.
 struct SString {
-    const void *mVTable;  // +0x00
-    std::string mString;  // +0x04
-    uint32_t mRefCount;   // +0x1c
+    const void *mPrimaryFace; // +0x00
+    std::string mString;      // +0x04
+    uint32_t mRefCount;       // +0x1c
     SString *AssignText(const SString *other);
 };
 static_assert(sizeof(SString) == 0x20, "SString layout");
@@ -94,7 +98,7 @@ static_assert(offsetof(PrimSObject, mContext) == 0x40, "PrimSObject layout");
 static_assert(offsetof(PrimSObject, mOwner) == 0x48, "PrimSObject layout");
 
 // 0x5a9f00 (__cdecl: a 16-bit id and a flag byte, the id returned in ax). Resolves an id against the cached
-// singleton (GetCachedSingleton 0x20ddfb): with the flag, the id when the singleton's slot-10 object's slot 16 accepts
+// singleton (TSGlobals 0x20ddfb): with the flag, the id when the singleton's slot-10 object's slot 16 accepts
 // (id, 1); without, the 16-bit value slot 57 of the 0x5a69d3d5 interface of the object slot-26/29 find for the id
 // (error 0x17 when there is none, 0 when the interface is missing). 0 otherwise.
 int16_t __cdecl ResolveEntityId(int16_t id, uint8_t flag);

@@ -1,4 +1,4 @@
-﻿// Differential tests for the lighting script's parsers (lane 261110y, scenegraph LG3g and LG7f; src/sg/cLightingParserState.h,
+// Differential tests for the lighting script's parsers (lane 261110y, scenegraph LG3g and LG7f; src/sg/cLightingParserState.h,
 // src/hook/tables/cLightingParserState.cpp): cTSLightingParserState (its destructors, FindState, the state assignment and the room
 // settings copy it uses, its faces' own bodies, the timeOfDay command and the help texts of the state's commands) and
 // nTSSG::cLightingParserState (its destructor and its parser face's own bodies), then every face thunk of both and both classes'
@@ -11,11 +11,17 @@
 // and the live block count after, and the sizes of the blocks freed in order. Each run is repeated with each of its allocations
 // failing in turn (std::bad_alloc from the n-th, the image's operator new and ours both redirected).
 #define NOMINMAX
+// Narrowing (lane 261209o, Initialise tests): the commands are real classes both sides build with their real constructors, so the
+// stood-in constructors and their "command constructed" log lines are gone; a registered command is compared by its table (our
+// table mapped to the game's), parser word, count word and block size. The block command's word 3 (cBlockCommand's own field)
+// is not compared: the original's holds the allocator's fill, ours is default-initialized to nullptr (mValue).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "shape.h"
 
+#include "app/AppInit.h"
 #include "gz/CommandParser.h"
 #include "gz/LightingCommands.h"
 #include "gz/cBaseParser.h"
@@ -23,6 +29,7 @@
 #include "hook/hooks.h"
 #include "sg/cLightSettings.h"
 #include "sg/cLightingParserState.h"
+#include "gz_base_parser_bodies.h"
 
 #include <malloc.h>
 
@@ -43,9 +50,7 @@ namespace cp = nGZCommandParser;
 using cp::cBaseParser;
 using cp::cBaseParserAdapters;
 using Base = cTSLightingParserState;
-using BaseAdapters = cTSLightingParserStateAdapters;
 using Derived = nTSSG::cLightingParserState;
-using DerivedAdapters = nTSSG::cLightingParserStateAdapters;
 
 namespace {
 
@@ -111,7 +116,24 @@ std::string Offset(const void *p) { return p ? Hex(P(p) - P(gObj)) : std::string
 
 uint32_t ImageBase() { return P(GameAddress<void>(0)); }
 bool InImage(uint32_t p) { return p - ImageBase() < 0x1800000u; }
-std::string WordText(uint32_t w) { return InImage(w) ? "i" + Hex(w - ImageBase()) : Hex(w); }
+// A vtable pair's table of ours is written as the game's (tests/vt_pairs.h).
+std::string WordText(uint32_t w) { w = vtpair::ToGame(w); return InImage(w) ? "i" + Hex(w - ImageBase()) : Hex(w); }
+// Slot `slot` of our table paired with the game's `table`.
+const void *OurSlot(uint32_t table, size_t slot) { return vtpair::OurTable(table)[slot]; }
+// Through a thunk's this-adjustments and jumps to the code it ends in (a body).
+const uint8_t *Follow(const void *code)
+{
+    const auto *c = static_cast<const uint8_t *>(code);
+    if (c[0] == 0x2b && c[1] == 0x49 && c[2] == 0xfc) c += 3;
+    if (c[0] == 0x81 && c[1] == 0xe9) c += 6;
+    else if (c[0] == 0x83 && c[1] == 0xe9) c += 3;
+    for (int hops = 0; hops < 4 && c[0] == 0xe9; ++hops) {
+        int32_t rel;
+        std::memcpy(&rel, c + 1, 4);
+        c += 5 + rel;
+    }
+    return c;
+}
 
 void L(const char *s) { gLog += s; }
 void L(uint32_t v)
@@ -316,8 +338,8 @@ void FillBaseMembers(Base *o, std::mt19937 &g)
         Junk(g, &e.mBlock.mConfig, sizeof(e.mBlock.mConfig));
         FillText(e.mBlock.mText.mString, g);
     }
-    o->m3D8.Construct();
-    if (g() % 3 == 0) FillText(o->m3D8.mString, g);
+    o->mUnidentified3d8.Construct();
+    if (g() % 3 == 0) FillText(o->mUnidentified3d8.mString, g);
     ::new (&o->mTimesOfDay) std::vector<LightingTimeOfDay>();
     const size_t times = g() % 5;
     o->mTimesOfDay.reserve(times + g() % 3);
@@ -334,7 +356,7 @@ void FillBaseMembers(Base *o, std::mt19937 &g)
 void DestroyBaseMembers(Base *o)
 {
     std::destroy_at(&o->mTimesOfDay);
-    o->m3D8.Destruct();
+    o->mUnidentified3d8.Destruct();
     std::destroy_at(&o->mRoomSettings);
     std::destroy_at(&o->mCurrent);
     std::destroy_at(&o->mStates);
@@ -367,7 +389,7 @@ std::string DescribeBase(const Base *o)
     DescribeVector(s, "rooms", o->mRoomSettings);
     for (const LightingSettingsEntry &e : o->mRoomSettings) DescribeEntry(s, e);
     s += "\nm3d8";
-    DescribeRZ(s, o->m3D8);
+    DescribeRZ(s, o->mUnidentified3d8);
     DescribeVector(s, "times", o->mTimesOfDay);
     for (const LightingTimeOfDay &t : o->mTimesOfDay) {
         uint32_t a, b;
@@ -411,26 +433,6 @@ void __fastcall FakeSetVersionRange(void *face, void *, int32_t low, int32_t hig
     L(static_cast<uint32_t>(high));
     LBlocks();
 }
-// The commands' constructors (cCommand 0xaf7820, cBlockCommandBase 0xaf7750; the image's and ours stood in for, so the bodies'
-// own handling of a failing allocation is out of these tests): logged (the block's size), the vtable word a marker, the parser,
-// count and value words zero; nothing allocated. kThrowCommand throws from them.
-enum : int { kThrowCommand = 9 };
-void *__fastcall FakeCommandConstruct(uint32_t *self, void *)
-{
-    Quiet q;
-    L("command constructed, size");
-    L(static_cast<uint32_t>(_msize(self)));
-    LBlocks();
-    MaybeThrow(kThrowCommand);
-    self[0] = 0xc0de0000u;
-    self[1] = self[2] = 0;
-    if (_msize(self) >= 0x44) self[3] = 0;
-    return self;
-}
-struct CommandConstructors {
-    shape::StandIn plain{0xaf7820u, &cp::cCommand::Construct, &FakeCommandConstruct};
-    shape::StandIn block{0xaf7750u, &cp::cBlockCommandBase::Construct, &FakeCommandConstruct};
-};
 
 // Slot 4: the command's words (cCommand's vtable, parser and count; a block command's value), its block's size; then freed.
 void __fastcall FakeRegisterCommand(void *face, void *, void *command)
@@ -442,17 +444,14 @@ void __fastcall FakeRegisterCommand(void *face, void *, void *command)
         const uint32_t *w = static_cast<const uint32_t *>(command);
         const size_t size = _msize(command);
         L(" vtable");
-        L(InImage(w[0]) ? w[0] - ImageBase() : w[0]);
+        const uint32_t vt = vtpair::ToGame(w[0]);
+        L(InImage(vt) ? vt - ImageBase() : vt);
         L(" parser");
         L(w[1]);
         L(" count");
         L(w[2]);
         L(" size");
         L(static_cast<uint32_t>(size));
-        if (size >= 0x44) {
-            L(" value");
-            L(w[3]);
-        }
         LBlocks();
         ::operator delete(command);
     } else {
@@ -521,16 +520,15 @@ struct FaceShift {
 
 int32_t Vtordisp(std::mt19937 &g, int round) { return round % 4 == 3 ? 0x20 + 4 * static_cast<int32_t>(g() % 8) : 0; }
 
-// The face slot `thunk` on side 0 (the image's) or our hook of it on side 1.
-template <class Fn> Fn SideFn(difftest::Context &ctx, int side, uint32_t thunk)
+// The face slot: the image's entry `thunk` (the original's thunk) on side 0, our table's (the compiler's thunk) on side 1.
+template <class Fn> Fn SideFn(difftest::Context &ctx, int side, uint32_t thunk, const void *ours)
 {
-    if (side == 0) return ctx.Original<Fn>(thunk);
-    const HookSpec *h = HookAt(thunk);
-    return h ? reinterpret_cast<Fn>(h->replacement) : nullptr;
+    return side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(const_cast<void *>(ours));
 }
 
 // ---- stand-ins for cBaseParser's bodies -----------------------------------------------------------------------------------------
-// The image's take cBaseParser's face (+0x1b8 of its part; QueryInterface the unknown face, +0x1b0); ours are members of the part.
+// Both sides' bodies take cBaseParser's face (+0x1b8 of its part; QueryInterface the unknown face, +0x1b0), as virtuals
+// its virtual bases introduce do; so one stand-in serves both.
 
 void LogBase(const char *what, const void *part)
 {
@@ -539,7 +537,7 @@ void LogBase(const char *what, const void *part)
     L(" this");
     LOffset(part);
 }
-bool __fastcall ImageParserInitialise(void *face, void *, uint32_t caseSensitive)
+bool __fastcall FaceParserInitialise(void *face, void *, uint32_t caseSensitive)
 {
     Quiet q;
     LogBase("Initialise", static_cast<uint8_t *>(face) - 0x1b8);
@@ -548,28 +546,11 @@ bool __fastcall ImageParserInitialise(void *face, void *, uint32_t caseSensitive
     MaybeThrow(kThrowBase);
     return gBaseResult & 1;
 }
-bool __fastcall OurParserInitialise(cBaseParser *self, void *, uint32_t caseSensitive)
-{
-    Quiet q;
-    LogBase("Initialise", self);
-    L(caseSensitive & 0xff);
-    LBlocks();
-    MaybeThrow(kThrowBase);
-    return gBaseResult & 1;
-}
 #define PARSER_FAKES(Name, Ret, value)                                                                                             \
-    Ret __fastcall ImageParser##Name(void *face, void *)                                                                           \
+    Ret __fastcall FaceParser##Name(void *face, void *)                                                                           \
     {                                                                                                                              \
         Quiet q;                                                                                                                   \
         LogBase(#Name, static_cast<uint8_t *>(face) - 0x1b8);                                                                     \
-        LBlocks();                                                                                                                 \
-        MaybeThrow(kThrowBase);                                                                                                    \
-        return value;                                                                                                              \
-    }                                                                                                                              \
-    Ret __fastcall OurParser##Name(cBaseParser *self, void *)                                                                     \
-    {                                                                                                                              \
-        Quiet q;                                                                                                                   \
-        LogBase(#Name, self);                                                                                                      \
         LBlocks();                                                                                                                 \
         MaybeThrow(kThrowBase);                                                                                                    \
         return value;                                                                                                              \
@@ -579,7 +560,7 @@ PARSER_FAKES(Reset, void, void())
 PARSER_FAKES(ResetBlocks, void, void())
 PARSER_FAKES(RestartViaReset, void, void())
 #undef PARSER_FAKES
-bool __fastcall ImageParserQueryInterface(void *face, void *, uint32_t iid, void **out)
+bool __fastcall FaceParserQueryInterface(void *face, void *, uint32_t iid, void **out)
 {
     Quiet q;
     LogBase("QueryInterface", static_cast<uint8_t *>(face) - 0x1b0);
@@ -588,22 +569,17 @@ bool __fastcall ImageParserQueryInterface(void *face, void *, uint32_t iid, void
     *out = reinterpret_cast<void *>(static_cast<uintptr_t>(0x51500000u + (iid & 0xffff)));
     return gBaseResult & 1;
 }
-bool __fastcall OurParserQueryInterface(cBaseParser *self, void *, uint32_t iid, void **out)
-{
-    Quiet q;
-    LogBase("QueryInterface", self);
-    L(iid);
-    LBlocks();
-    *out = reinterpret_cast<void *>(static_cast<uintptr_t>(0x51500000u + (iid & 0xffff)));
-    return gBaseResult & 1;
-}
 
-// The image's body and our member of a cBaseParser call, both stood in for.
+// The image's body and ours of a base call, both stood in for (by one fake when both take the same `this`).
 struct BaseStandIn {
     shape::CodePatch image, ours;
-    template <class Member, class ImageFake, class OurFake>
-    BaseStandIn(uint32_t rva, Member member, ImageFake imageFake, OurFake ourFake)
-        : image(rva, shape::CodeOf(imageFake)), ours(shape::MemberCode(member), shape::CodeOf(ourFake))
+    template <class Fake>
+    BaseStandIn(uint32_t rva, void *ourBody, Fake fake) : image(rva, shape::CodeOf(fake)), ours(ourBody, shape::CodeOf(fake))
+    {
+    }
+    template <class ImageFake, class OurFake>
+    BaseStandIn(uint32_t rva, void *ourBody, ImageFake imageFake, OurFake ourFake)
+        : image(rva, shape::CodeOf(imageFake)), ours(ourBody, shape::CodeOf(ourFake))
     {
     }
 };
@@ -620,15 +596,15 @@ void __fastcall BaseDestruct(cBaseParser *self, void *)
 {
     Quiet q;
     const uint8_t *b = reinterpret_cast<const uint8_t *>(self);
-    auto vt = [&](size_t off, const void *own, uint32_t image) {
-        const uint32_t w = Load<uint32_t>(b + off);
-        L(w == P(own) ? image : InImage(w) ? w - ImageBase() : w);
+    auto vt = [&](size_t off) {
+        const uint32_t w = vtpair::ToGame(Load<uint32_t>(b + off));
+        L(InImage(w) ? w - ImageBase() : w);
     };
     LogBase("Destruct", self);
     L(" vtables");
-    vt(0, Base::kOwnVTable, Base::kVTable);
-    vt(0x408, Base::kOwnUnknownVTable, Base::kUnknownVTable);
-    vt(0x410, Base::kOwnParserVTable, Base::kParserVTable);
+    vt(0);
+    vt(0x408);
+    vt(0x410);
     L(" vtordisps");
     L(Load<uint32_t>(b + 0x404));
     L(Load<uint32_t>(b + 0x40c));
@@ -639,7 +615,7 @@ template <class Run> void RunBaseDestroy(difftest::Context &ctx, uint32_t seed, 
 {
     Allocators allocators;
     Faces faces(ctx, Base::kParserVTable);
-    shape::StandIn base(0xafe1b0u, &cBaseParser::Destruct, &BaseDestruct);
+    shape::StandIn base(0xafe1b0u, &nGZCommandParser::AN_cBaseParser_Destructor, &BaseDestruct);
     std::mt19937 g(seed);
     for (int round = 0; round < 60; ++round) {
         const uint32_t flags = round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : g();
@@ -669,14 +645,16 @@ template <class Run> void RunBaseDestroy(difftest::Context &ctx, uint32_t seed, 
 
 } // namespace
 
-// 0xb3d3e0 (__thiscall): the three vtables and the vtordisps stored again, the members destroyed (times, the m3D8 string, the
-// rooms, the current state, the states: each block's size in the order freed), the base destructor. The object is not freed.
+// 0xb3d3e0 (__thiscall): the three vtables and the vtordisps stored again, the members destroyed (times, the
+// mUnidentified3d8 string, the rooms, the current state, the states: each block's size in the order freed), the base
+// destructor. The object is not freed.
 DIFF_TEST(LightingParserState_Destruct, 0xb3d3e0)
 {
-    auto orig = ctx.Original<void(__thiscall *)(void *)>(0xb3d3e0);
+    // Ours is the compiler's destructor (the hook of 0xb3d3e0).
+    using Fn = void(__thiscall *)(void *);
+    const Fn sides[2] = {ctx.Original<Fn>(0xb3d3e0), reinterpret_cast<Fn>(const_cast<uint8_t *>(&AN_cTSLightingParserState_Destructor))};
     RunBaseDestroy(ctx, 0xb3d3e0, [&](int side, Base *o, uint32_t) -> void * {
-        if (side == 0) orig(o);
-        else BaseAdapters::Destruct(o, nullptr);
+        sides[side](o);
         return o;
     });
 }
@@ -684,11 +662,10 @@ DIFF_TEST(LightingParserState_Destruct, 0xb3d3e0)
 // Primary slot 0 (0xb3d860, ret 4): flags 0, 1 and others; the memory freed when bit 0 is set.
 DIFF_TEST(LightingParserState_DeletingDestructor, 0xb3d860)
 {
-    auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xb3d860);
-    RunBaseDestroy(ctx, 0xb3d860, [&](int side, Base *o, uint32_t flags) -> void * {
-        if (side == 0) return orig(o, flags);
-        return BaseAdapters::DeletingDestructor(o, nullptr, flags);
-    });
+    // Ours is our primary table's slot 0 (the compiler's deleting destructor; the image's is trapped).
+    using Fn = void *(__thiscall *)(void *, uint32_t);
+    const Fn sides[2] = {ctx.Original<Fn>(0xb3d860), reinterpret_cast<Fn>(const_cast<void *>(OurSlot(Base::kVTable, 0)))};
+    RunBaseDestroy(ctx, 0xb3d860, [&](int side, Base *o, uint32_t flags) -> void * { return sides[side](o, flags); });
 }
 
 // ---- FindState and the two copies it and Reset use ----------------------------------------------------------------------------
@@ -716,8 +693,8 @@ DIFF_TEST(LightingParserState_FindState, 0xb3eda0)
             gObj = reinterpret_cast<uint8_t *>(o);
             uint32_t r = 0;
             std::string s = Measured(failAt, [&] {
-                r = side == 0 ? orig(o, name.c_str(), out, &index)
-                              : BaseAdapters::FindState(o, nullptr, name.c_str(), out, &index);
+                // Ours called as the member (qualified: the object's primary vtable word is junk here).
+                r = side == 0 ? orig(o, name.c_str(), out, &index) : o->Base::FindState(name.c_str(), out, &index);
             });
             s += "-> " + Hex(r & 0xff) + " index " + Hex(index) + "\nout";
             DescribeState(s, *out);
@@ -747,7 +724,7 @@ DIFF_TEST(LightingParserState_AssignState, 0xb3d510)
             LightingState *other = self ? a : b;
             gObj = reinterpret_cast<uint8_t *>(a);
             void *r = nullptr;
-            std::string s = Measured(failAt, [&] { r = side == 0 ? orig(a, other) : BaseAdapters::AssignState(a, nullptr, other); });
+            std::string s = Measured(failAt, [&] { r = side == 0 ? orig(a, other) : &a->operator=(*other); });
             s += "-> " + Offset(r) + "\nself";
             DescribeState(s, *a);
             s += "\nother";
@@ -782,8 +759,7 @@ DIFF_TEST(LightingParserState_CopySettings, 0xb3d190)
             gObj = self;
             void *r = nullptr;
             std::string s = Measured(failAt, [&] {
-                r = side == 0 ? orig(self, other)
-                              : BaseAdapters::CopySettings(reinterpret_cast<LightingSettingsEntry *>(self), nullptr, other);
+                r = side == 0 ? orig(self, other) : reinterpret_cast<LightingSettingsEntry *>(self)->CopyConstruct(*other);
             });
             const bool made = s.find("returned") != std::string::npos;
             // A copy that threw is not an object (nothing reads it); only its config words are compared then.
@@ -812,7 +788,7 @@ DIFF_TEST(LightingParserState_QueryInterface, 0xb3f640)
 {
     Allocators allocators;
     Faces faces(ctx, Base::kParserVTable);
-    BaseStandIn qi(0xb05940u, &cBaseParser::QueryInterface, &ImageParserQueryInterface, &OurParserQueryInterface);
+    BaseStandIn qi(0xb05940u, parserbodies::QueryInterface(), &FaceParserQueryInterface);
     using Fn = uint32_t(__fastcall *)(void *, void *, uint32_t, void **);
     std::mt19937 g(0xb3f640);
     const uint32_t kIids[] = {Base::kIID, 1, 0x95035f4, 0, Base::kIID ^ 1, 0xffffffff};
@@ -831,7 +807,7 @@ DIFF_TEST(LightingParserState_QueryInterface, 0xb3f640)
             std::string s;
             {
                 FaceShift shift(o, 0x408, vtordisp);
-                const Fn fn = SideFn<Fn>(ctx, side, 0xb3f632);
+                const Fn fn = SideFn<Fn>(ctx, side, 0xb3f632, OurSlot(Base::kUnknownVTable, 0));
                 gAnswerCell = &out;
                 s = Measured(-1, [&] { r = fn(shift.face, nullptr, iid, &out); });
                 gAnswerCell = nullptr;
@@ -853,8 +829,7 @@ DIFF_TEST(LightingParserState_Initialise, 0xb3eea0)
 {
     Allocators allocators;
     Faces faces(ctx, Base::kParserVTable);
-    BaseStandIn init(0xb02880u, &cBaseParser::Initialise, &ImageParserInitialise, &OurParserInitialise);
-    CommandConstructors constructors;
+    BaseStandIn init(0xb02880u, parserbodies::Initialise(), &FaceParserInitialise);
     using Fn = uint32_t(__fastcall *)(void *, void *, uint32_t);
     std::mt19937 g(0xb3eea0);
     for (int round = 0; round < 24; ++round) {
@@ -862,7 +837,7 @@ DIFF_TEST(LightingParserState_Initialise, 0xb3eea0)
         const uint32_t arg = (g() & 0xffffff00u) | (round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : (g() & 0xff));
         const int32_t vtordisp = Vtordisp(g, round);
         gBaseResult = round % 5 == 4 ? 0 : 1;
-        gThrow = round % 7 == 6 ? kThrowBase : round % 7 == 3 ? kThrowCommand : kThrowNone;
+        gThrow = round % 7 == 6 ? kThrowBase : kThrowNone;
         EachFailure(ctx, "round " + std::to_string(round), [&](int side, int failAt) {
             std::mt19937 og(seed);
             Base *o = NewBase(og, faces);
@@ -871,7 +846,7 @@ DIFF_TEST(LightingParserState_Initialise, 0xb3eea0)
             std::string s;
             {
                 FaceShift shift(o, 0x410, vtordisp);
-                const Fn fn = SideFn<Fn>(ctx, side, 0xb3ee93);
+                const Fn fn = SideFn<Fn>(ctx, side, 0xb3ee93, OurSlot(Base::kParserVTable, 0));
                 s = Measured(failAt, [&] { r = fn(shift.face, nullptr, arg); });
             }
             s += "-> " + Hex(r & 0xff) + "\n" + DescribeBase(o);
@@ -897,7 +872,7 @@ DIFF_TEST(LightingParserState_Reset, 0xb3d8a0)
 {
     Allocators allocators;
     Faces faces(ctx, Base::kParserVTable);
-    BaseStandIn reset(0xaff120u, &cBaseParser::Reset, &ImageParserReset, &OurParserReset);
+    BaseStandIn reset(0xaff120u, parserbodies::Reset(), &FaceParserReset);
     using Fn = void(__fastcall *)(void *, void *);
     std::mt19937 g(0xb3d8a0);
     for (int round = 0; round < 60; ++round) {
@@ -913,7 +888,7 @@ DIFF_TEST(LightingParserState_Reset, 0xb3d8a0)
             std::string s;
             {
                 FaceShift shift(o, 0x410, vtordisp);
-                const Fn fn = SideFn<Fn>(ctx, side, 0xb3d891);
+                const Fn fn = SideFn<Fn>(ctx, side, 0xb3d891, OurSlot(Base::kParserVTable, 9));
                 s = Measured(failAt, [&] { fn(shift.face, nullptr); });
             }
             s += DescribeBase(o);
@@ -930,8 +905,8 @@ DIFF_TEST(LightingParserState_ResetBlocksShutdown, 0xb3f140)
 {
     Allocators allocators;
     Faces faces(ctx, Base::kParserVTable);
-    BaseStandIn blocks(0xb03e50u, &cBaseParser::ResetBlocks, &ImageParserResetBlocks, &OurParserResetBlocks);
-    BaseStandIn shutdown(0xb06760u, &cBaseParser::Shutdown, &ImageParserShutdown, &OurParserShutdown);
+    BaseStandIn blocks(0xb03e50u, parserbodies::ResetBlocks(), &FaceParserResetBlocks);
+    BaseStandIn shutdown(0xb06760u, parserbodies::Shutdown(), &FaceParserShutdown);
     using Fn = uint32_t(__fastcall *)(void *, void *);
     std::mt19937 g(0xb3f140);
     for (int round = 0; round < 32; ++round) {
@@ -949,7 +924,7 @@ DIFF_TEST(LightingParserState_ResetBlocksShutdown, 0xb3f140)
                 std::string s;
                 {
                     FaceShift shift(o, 0x410, vtordisp);
-                    const Fn fn = SideFn<Fn>(ctx, side, thunk);
+                    const Fn fn = SideFn<Fn>(ctx, side, thunk, OurSlot(Base::kParserVTable, thunk == 0xb3f710u ? 1 : 10));
                     s = Measured(-1, [&] { r = fn(shift.face, nullptr); });
                 }
                 got[side] = s + "-> " + (thunk == 0xb3f710u ? Hex(r & 0xff) : std::string("void")) + "\n" + DescribeBase(o);
@@ -1040,7 +1015,7 @@ DIFF_TEST(LightingParserState_TimeOfDay, 0xb3ea80)
             gObj = reinterpret_cast<uint8_t *>(o);
             std::string s = Measured(failAt, [&] {
                 if (side == 0) orig(command, &args);
-                else reinterpret_cast<nTSSG::cTimeOfDayCommand *>(command)->Execute(reinterpret_cast<cp::cIArguments *>(&args));
+                else reinterpret_cast<nTSSG::cTimeOfDayCommand *>(command)->nTSSG::cTimeOfDayCommand::Execute(reinterpret_cast<cp::cIArguments *>(&args));
             });
             s += DescribeBase(o);
             FreeBase(o);
@@ -1051,7 +1026,7 @@ DIFF_TEST(LightingParserState_TimeOfDay, 0xb3ea80)
 }
 
 // The text slots of the state's commands: cTimeOfDayCommand's GetName (0xb3f080) and the GetHelp (slot 6) of timeOfDay, control,
-// fog, lightMap, transitionTimes and unlitRoomColor, for indices 0..7, -1 and random. Compared: the texts' addresses.
+// fog, lightMap, transitionTimes and unlitRoomColor, for indices 0..7, -1 and random. Compared: GetName's text and the help texts.
 DIFF_TEST(LightingParserState_CommandTexts, 0xb3f080)
 {
     using HelpFn = const char *(__thiscall *)(void *, uint32_t);
@@ -1059,25 +1034,35 @@ DIFF_TEST(LightingParserState_CommandTexts, 0xb3f080)
     alignas(4) uint8_t command[0x80];
     std::mt19937 g(0xb3f080);
     Junk(g, command, sizeof(command));
-    const HookSpec *name = HookAt(0xb3f080);
+    // timeOfDay's two texts are ours (the class is real; no hook): called qualified on raw memory, compared by text with the image's.
+    auto *tod = reinterpret_cast<nTSSG::cTimeOfDayCommand *>(command);
     ++ctx.cases;
-    if (!name) ctx.Fail("0xb3f080 is not hooked");
-    else if (ctx.Original<NameFn>(0xb3f080)(command) != reinterpret_cast<NameFn>(name->replacement)(command))
-        ctx.Fail("GetName: %s / %s", ctx.Original<NameFn>(0xb3f080)(command), reinterpret_cast<NameFn>(name->replacement)(command));
-    for (uint32_t rva : {0xb3da50u, 0xb3da00u, 0xb3da30u, 0xb3da40u, 0xb3da60u, 0xb3da70u}) {
-        const HookSpec *h = HookAt(rva);
-        if (!h) {
-            ctx.Fail("%x is not hooked", rva);
-            continue;
-        }
+    if (std::strcmp(ctx.Original<NameFn>(0xb3f080)(command), tod->nTSSG::cTimeOfDayCommand::GetName()) != 0)
+        ctx.Fail("GetName: %s / %s", ctx.Original<NameFn>(0xb3f080)(command), tod->nTSSG::cTimeOfDayCommand::GetName());
+    for (int i = 0; i < 24; ++i) {
+        const uint32_t index = i < 8 ? static_cast<uint32_t>(i) : i == 8 ? 0xffffffffu : g();
+        const char *a = ctx.Original<HelpFn>(0xb3da50)(command, index);
+        const char *b = tod->nTSSG::cTimeOfDayCommand::GetHelp(index);
+        ++ctx.cases;
+        if (std::strcmp(a, b) != 0) ctx.Fail("b3da50 index %u: %s / %s", index, a, b);
+    }
+    // The five other help slots are ours too (real classes, no hook rows since lane 261209o): called qualified on the raw
+    // memory and compared by text with the image's. (Narrowing: the texts, not their addresses; ours are our own copies.)
+    const auto compare = [&](uint32_t rva, auto ours) {
         for (int i = 0; i < 24; ++i) {
             const uint32_t index = i < 8 ? static_cast<uint32_t>(i) : i == 8 ? 0xffffffffu : g();
             const char *a = ctx.Original<HelpFn>(rva)(command, index);
-            const char *b = reinterpret_cast<HelpFn>(h->replacement)(command, index);
+            const char *b = ours(index);
             ++ctx.cases;
-            if (a != b) ctx.Fail("%x index %u: %s / %s", rva, index, a ? a : "(null)", b ? b : "(null)");
+            if (std::strcmp(a ? a : "(null)", b ? b : "(null)") != 0 || (a == nullptr) != (b == nullptr))
+                ctx.Fail("%x index %u: %s / %s", rva, index, a ? a : "(null)", b ? b : "(null)");
         }
-    }
+    };
+    compare(0xb3da00, [&](uint32_t i) { return reinterpret_cast<cControlCommand *>(command)->cControlCommand::GetHelp(i); });
+    compare(0xb3da30, [&](uint32_t i) { return reinterpret_cast<cFogCommand *>(command)->cFogCommand::GetHelp(i); });
+    compare(0xb3da40, [&](uint32_t i) { return reinterpret_cast<cLightMapCommand *>(command)->cLightMapCommand::GetHelp(i); });
+    compare(0xb3da60, [&](uint32_t i) { return reinterpret_cast<cTransitionTimesCommand *>(command)->cTransitionTimesCommand::GetHelp(i); });
+    compare(0xb3da70, [&](uint32_t i) { return reinterpret_cast<cUnlitRoomColorCommand *>(command)->cUnlitRoomColorCommand::GetHelp(i); });
 }
 
 // ---- nTSSG::cLightingParserState --------------------------------------------------------------------------------------------
@@ -1224,7 +1209,8 @@ void FreeDerived(Derived *o)
     ::operator delete(o);
 }
 
-// cTSLightingParserState's bodies the derived ones call: the image's at the base's parser face (+0x410), ours on the object.
+// cTSLightingParserState's bodies the derived ones call, on both sides at the base's parser face (+0x410): our overrides
+// take that face as `this`, as the image's do.
 void LogTS(const char *what, const void *object)
 {
     L("ts ");
@@ -1241,15 +1227,6 @@ bool __fastcall ImageTSInitialise(void *face, void *, uint32_t caseSensitive)
     MaybeThrow(kThrowBase);
     return gBaseResult & 1;
 }
-bool __fastcall OurTSInitialise(Base *self, void *, uint32_t caseSensitive)
-{
-    Quiet q;
-    LogTS("Initialise", self);
-    L(caseSensitive & 0xff);
-    LBlocks();
-    MaybeThrow(kThrowBase);
-    return gBaseResult & 1;
-}
 void __fastcall ImageTSReset(void *face, void *)
 {
     Quiet q;
@@ -1257,22 +1234,16 @@ void __fastcall ImageTSReset(void *face, void *)
     LBlocks();
     MaybeThrow(kThrowBase);
 }
-void __fastcall OurTSReset(Base *self, void *)
-{
-    Quiet q;
-    LogTS("Reset", self);
-    LBlocks();
-    MaybeThrow(kThrowBase);
-}
 // The base destructor (0xb3d3e0, the object on both sides): the text as its destructor left it (vtable word, first character,
-// size, capacity, count), the settings, the words at the faces.
+// size, capacity, count), the settings, the vtordisps.
 void __fastcall TSDestruct(Base *self, void *)
 {
     Quiet q;
     const uint8_t *b = reinterpret_cast<const uint8_t *>(self);
     LogTS("Destruct", self);
     L(" text");
-    L(InImage(Load<uint32_t>(b + 0x408)) ? Load<uint32_t>(b + 0x408) - ImageBase() : Load<uint32_t>(b + 0x408));
+    const uint32_t textWord = vtpair::ToGame(Load<uint32_t>(b + 0x408)); // a vtable pair's word as the game's (tests/vt_pairs.h)
+    L(InImage(textWord) ? textWord - ImageBase() : textWord);
     L(b[0x40c]);
     L(Load<uint32_t>(b + 0x41c));
     L(Load<uint32_t>(b + 0x420));
@@ -1280,12 +1251,13 @@ void __fastcall TSDestruct(Base *self, void *)
     L(" settings");
     const void *settings = Load<void *>(b + 0x404);
     L(settings == &gOld ? 0x01du : settings ? 0xaaaau : 0u);
-    L(" words");
-    L(Load<uint32_t>(b));
+    // NARROWING (a demand beyond what the game ensures): the vtable words at 0, 0x42c and 0x434 are not compared. On entry
+    // here the game's derived destructor has left them as they were, and ours holds our derived tables (the compiler's own
+    // stores). The base destructor stores its own tables into all three before anything reads them, so no caller can see
+    // them. The vtordisps (0x428, 0x430) are still compared.
+    L(" vtordisps");
     L(Load<uint32_t>(b + 0x428));
-    L(Load<uint32_t>(b + 0x42c));
     L(Load<uint32_t>(b + 0x430));
-    L(Load<uint32_t>(b + 0x434));
     LBlocks();
 }
 
@@ -1297,8 +1269,10 @@ DIFF_TEST(LightingParserState_DerivedDeletingDestructor, 0x2cbc70)
 {
     Allocators allocators;
     Faces faces(ctx, Derived::kParserVTable);
-    shape::StandIn base(0xb3d3e0u, &Base::Destruct, &TSDestruct);
-    auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x2cbc70);
+    shape::StandIn base(0xb3d3e0u, const_cast<uint8_t *>(&AN_cTSLightingParserState_Destructor), &TSDestruct);
+    using DeleteFn = void *(__thiscall *)(void *, uint32_t);
+    auto orig = ctx.Original<DeleteFn>(0x2cbc70);
+    const DeleteFn ours = reinterpret_cast<DeleteFn>(const_cast<void *>(OurSlot(Derived::kVTable, 0)));
     std::mt19937 g(0x2cbc70);
     for (int round = 0; round < 60; ++round) {
         const uint32_t flags = round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : g();
@@ -1313,7 +1287,7 @@ DIFF_TEST(LightingParserState_DerivedDeletingDestructor, 0x2cbc70)
             gObj = reinterpret_cast<uint8_t *>(o);
             gSettingsOwner = gObj;
             void *r = nullptr;
-            std::string s = Measured(-1, [&] { r = side == 0 ? orig(o, flags) : DerivedAdapters::DeletingDestructor(o, nullptr, flags); });
+            std::string s = Measured(-1, [&] { r = (side == 0 ? orig : ours)(o, flags); });
             const bool freed = s.find(" " + std::to_string(Derived::kSize + 0x80)) != std::string::npos;
             got[side] = s + "-> " + Offset(r) + " freed " + std::to_string(freed) + " old refs " + std::to_string(gOld.refs);
             gSettingsOwner = nullptr;
@@ -1332,9 +1306,8 @@ DIFF_TEST(LightingParserState_DerivedInitialise, 0x2da270)
 {
     Allocators allocators;
     Faces faces(ctx, Derived::kParserVTable);
-    BaseStandIn init(0xb3eea0u, &Base::Initialise, &ImageTSInitialise, &OurTSInitialise);
+    BaseStandIn init(0xb3eea0u, const_cast<uint8_t *>(Follow(OurSlot(Base::kParserVTable, 0))), &ImageTSInitialise);
     shape::StandIn ctor(0x3c6a30u, &cLightSettings_Constructor, &SettingsConstruct);
-    CommandConstructors constructors;
     using Fn = uint32_t(__fastcall *)(void *, void *, uint32_t);
     std::mt19937 g(0x2da270);
     for (int round = 0; round < 48; ++round) {
@@ -1344,7 +1317,7 @@ DIFF_TEST(LightingParserState_DerivedInitialise, 0x2da270)
         const bool settings = round % 2 == 1;
         const int32_t refs = 1 + (round / 2) % 2;
         gBaseResult = round % 5 == 4 ? 0 : 1;
-        const int throws[] = {kThrowNone, kThrowNone, kThrowBase, kThrowSettingsCtor, kThrowSettings, kThrowCommand};
+        const int throws[] = {kThrowNone, kThrowNone, kThrowBase, kThrowSettingsCtor, kThrowSettings, kThrowNone};
         gThrow = round < 12 ? kThrowNone : throws[round % 6];
         EachFailure(ctx, "round " + std::to_string(round), [&](int side, int failAt) {
             ResetSettings(refs);
@@ -1356,7 +1329,7 @@ DIFF_TEST(LightingParserState_DerivedInitialise, 0x2da270)
             std::string s;
             {
                 FaceShift shift(o, 0x434, vtordisp);
-                const Fn fn = SideFn<Fn>(ctx, side, 0x2da25d);
+                const Fn fn = SideFn<Fn>(ctx, side, 0x2da25d, OurSlot(Derived::kParserVTable, 0));
                 s = Measured(failAt, [&] { r = fn(shift.face, nullptr, arg); });
             }
             s += "-> " + Hex(r & 0xff) + " old refs " + std::to_string(gOld.refs) + "\n" + DescribeDerived(o);
@@ -1388,10 +1361,10 @@ DIFF_TEST(LightingParserState_DerivedFaceBodies, 0x2e30e0)
 {
     Allocators allocators;
     Faces faces(ctx, Derived::kParserVTable);
-    BaseStandIn shutdown(0xb06760u, &cBaseParser::Shutdown, &ImageParserShutdown, &OurParserShutdown);
-    BaseStandIn restart(0xb05ea0u, &cBaseParser::RestartViaReset, &ImageParserRestartViaReset, &OurParserRestartViaReset);
-    BaseStandIn reset(0xb3d8a0u, &Base::Reset, &ImageTSReset, &OurTSReset);
-    shape::CodePatch app(0xb41a80u, shape::CodeOf(&FakeAppLighting));
+    BaseStandIn shutdown(0xb06760u, parserbodies::Shutdown(), &FaceParserShutdown);
+    BaseStandIn restart(0xb05ea0u, parserbodies::RestartViaReset(), &FaceParserRestartViaReset);
+    BaseStandIn reset(0xb3d8a0u, const_cast<uint8_t *>(Follow(OurSlot(Base::kParserVTable, 9))), &ImageTSReset);
+    shape::StandIn app(0xb41a80u, &Derived::RunAppLightingOption, &FakeAppLighting);
     using Fn = uint32_t(__fastcall *)(void *, void *);
     std::mt19937 g(0x2e30e0);
     for (int round = 0; round < 48; ++round) {
@@ -1414,7 +1387,8 @@ DIFF_TEST(LightingParserState_DerivedFaceBodies, 0x2e30e0)
                 std::string s;
                 {
                     FaceShift shift(o, 0x434, vtordisp);
-                    const Fn fn = SideFn<Fn>(ctx, side, thunk);
+                    const Fn fn = SideFn<Fn>(ctx, side, thunk,
+                                             OurSlot(Derived::kParserVTable, thunk == 0x2e30d5u ? 1 : thunk == 0x2e02cdu ? 8 : 9));
                     s = Measured(-1, [&] { r = fn(shift.face, nullptr); });
                 }
                 got[side] = s + "-> " + (thunk == 0x2e30d5u ? Hex(r & 0xff) : std::string("void")) + " old refs " +
@@ -1497,10 +1471,39 @@ std::vector<uint8_t> ShiftedPrefix(int32_t shift)
     return p;
 }
 
-// A shifted thunk whose body has `Adapter` as its hook: the image's thunk and our hook of it (LightingShiftedThunk<Shift, Adapter>)
-// called on a face with a vtordisp, the body stood in for on both sides.
-template <int32_t Shift, auto Adapter> struct Check;
-template <int32_t Shift, class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...)> struct Check<Shift, Adapter> {
+// The code a thunk reaches: its `sub ecx, [ecx-4]` and `sub ecx, imm` skipped, then `jmp rel32`s followed.
+// The image's face table (either class's cIGZUnknown or cIBaseParser table) and slot holding the image's thunk `thunk`.
+bool SlotOf(uint32_t thunk, uint32_t &table, size_t &slot)
+{
+    const struct {
+        uint32_t rva;
+        size_t count;
+    } faces[] = {{Base::kUnknownVTable, 3}, {Base::kParserVTable, 51}, {Derived::kUnknownVTable, 3}, {Derived::kParserVTable, 51}};
+    for (const auto &f : faces)
+        for (size_t i = 0; i < f.count; ++i)
+            if (GameAddress<uint32_t>(f.rva)[i] - ImageBase() == thunk) {
+                table = f.rva;
+                slot = i;
+                return true;
+            }
+    return false;
+}
+
+// The table whose slot holds the body a face thunk of `table` reaches: cBaseParser's for the shifted thunks of either class (0x258,
+// 0x27c), cTSLightingParserState's for the derived class's 0x24 ones.
+uint32_t BodyTable(uint32_t table, int32_t shift)
+{
+    const bool unknown = table == Base::kUnknownVTable || table == Derived::kUnknownVTable;
+    if (shift == 0x24) return unknown ? Base::kUnknownVTable : Base::kParserVTable;
+    return unknown ? cp::cBaseParser::kUnknownVTable : cp::cBaseParser::kParserVTable;
+}
+
+// A shifted thunk of the image (`sub ecx, [ecx-4]; sub ecx, Shift; jmp body`) and our table's slot (the compiler's thunk, reaching
+// our body: the one BodyTable's slot reaches) called on a face with a vtordisp, the body stood in for on both sides. `Sig` gives the
+// signature; the cBaseParser bodies are hooked to it (their adapters), cTSLightingParserState's are trapped (only the image's tables
+// reach them). The image's thunk is no hook point (every live object has our tables).
+template <int32_t Shift, auto Sig> struct Check;
+template <int32_t Shift, class R, class... Args, R(__fastcall *Sig)(void *, void *, Args...)> struct Check<Shift, Sig> {
     static void Run(difftest::Context &ctx, uint32_t thunk, const char *name, std::mt19937 &g)
     {
         using Fn = R(__fastcall *)(void *, void *, Args...);
@@ -1512,16 +1515,27 @@ template <int32_t Shift, class R, class... Args, R(__fastcall *Adapter)(void *, 
         }
         const int32_t rel = Load<int32_t>(code + prefix.size());
         const uint32_t body = thunk + static_cast<uint32_t>(prefix.size()) + 4 + rel;
-        const HookSpec *bodyHook = HookAt(body), *thunkHook = HookAt(thunk);
-        if (!bodyHook || bodyHook->replacement != reinterpret_cast<void *>(Adapter)) {
-            ctx.Fail("%s %x: the body %x is not hooked to this adapter", name, thunk, body);
+        uint32_t table = 0;
+        size_t slot = 0;
+        if (!SlotOf(thunk, table, slot)) {
+            ctx.Fail("%s %x: in no face table", name, thunk);
             return;
         }
-        if (!thunkHook || thunkHook->replacement != reinterpret_cast<void *>(&LightingShiftedThunk<Shift, Adapter>::Call)) {
-            ctx.Fail("%s %x: the thunk is not hooked to its shifted forwarder", name, thunk);
+        const HookSpec *bodyHook = HookAt(body);
+        if (Shift == 0x24 ? bodyHook != nullptr : (!bodyHook || bodyHook->replacement != reinterpret_cast<void *>(Sig))) {
+            ctx.Fail("%s %x: the body %x is %s", name, thunk, body, Shift == 0x24 ? "hooked (it is trapped)" : "not hooked to its adapter");
             return;
         }
-        shape::StandIn stand(body, Adapter, &Recorder<Adapter>::Call);
+        ++ctx.cases;
+        if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+        const void *ours = OurSlot(table, slot);
+        const uint8_t *ourBody = Follow(OurSlot(BodyTable(table, Shift), slot));
+        if (Follow(ours) != ourBody || InImage(P(ourBody))) {
+            ctx.Fail("%s slot %zu: our thunk reaches %p, not our body %p", name, slot, static_cast<const void *>(Follow(ours)),
+                     static_cast<const void *>(ourBody));
+            return;
+        }
+        shape::StandIn stand(body, const_cast<uint8_t *>(ourBody), &Recorder<Sig>::Call);
         for (int i = 0; i < 24; ++i) {
             const int32_t d = ThunkVtordisp(g, i);
             uint8_t *face = gBuffer + 0x600;
@@ -1531,7 +1545,7 @@ template <int32_t Shift, class R, class... Args, R(__fastcall *Adapter)(void *, 
             std::string got[2];
             for (int side = 0; side < 2; ++side) {
                 gSeen = "not reached";
-                const Fn fn = side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(thunkHook->replacement);
+                const Fn fn = side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(const_cast<void *>(ours));
                 if constexpr (std::is_void_v<R>) {
                     std::apply([&](Args... a) { fn(face, nullptr, a...); }, args);
                     got[side] = gSeen;
@@ -1546,33 +1560,40 @@ template <int32_t Shift, class R, class... Args, R(__fastcall *Adapter)(void *, 
     }
 };
 
-// A `sub ecx, [ecx-4]; jmp body` thunk: its body (hooked unless `bodyHooked` is false), the thunk hooked to the forwarder `ours`.
-void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, const void *ours, const char *name, bool bodyHooked = true)
+// A `sub ecx, [ecx-4]; jmp body` thunk of the image at `table`'s `slot`: neither it nor its body hooked (only the image's tables reach
+// them: the body trapped), and our table's slot the compiler's thunk of the same form into our code (the body tests run it).
+void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, uint32_t table, size_t slot, const char *name)
 {
     const uint8_t *code = ctx.image.At<uint8_t>(thunk);
+    ++ctx.cases;
     if (!(code[0] == 0x2b && code[1] == 0x49 && code[2] == 0xfc && code[3] == 0xe9)) {
         ctx.Fail("%s %x: not a vtordisp thunk", name, thunk);
         return;
     }
     const int32_t rel = Load<int32_t>(code + 4);
-    ++ctx.cases;
     if (thunk + 8 + rel != body) ctx.Fail("%s %x: the body is %x, not %x", name, thunk, thunk + 8 + rel, body);
-    const HookSpec *h = HookAt(thunk);
-    if (!h || h->replacement != ours) ctx.Fail("%s %x: not hooked to its forwarder", name, thunk);
-    if (bodyHooked && !HookAt(body)) ctx.Fail("%s %x: the body %x is not hooked", name, thunk, body);
+    if (GameAddress<uint32_t>(table)[slot] - ImageBase() != thunk) ctx.Fail("%s: the image's slot %zu is not %x", name, slot, thunk);
+    if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+    if (HookAt(body)) ctx.Fail("%s %x: the body %x is hooked (only the image's tables reach it: trapped)", name, thunk, body);
+    const auto *ours = static_cast<const uint8_t *>(OurSlot(table, slot));
+    if (!(ours[0] == 0x2b && ours[1] == 0x49 && ours[2] == 0xfc && ours[3] == 0xe9) || InImage(P(Follow(ours))))
+        ctx.Fail("%s: our slot %zu is not a vtordisp thunk into our code", name, slot);
 }
-template <auto Adapter> const void *OwnThunk() { return reinterpret_cast<const void *>(&cp::VtordispThunk<Adapter>::Call); }
 
-// Slots 11 and 45: shifted thunks into folded bodies (not hookable), run unstood on random buffers.
-void CheckFolded(difftest::Context &ctx, uint32_t noOpThunk, uint32_t versionThunk, int32_t shift, std::mt19937 &g)
+// Slots 11 and 45 of a cIBaseParser face table: the image's shifted thunks into folded bodies (not hookable) against our table's slots,
+// run unstood on random buffers.
+void CheckFolded(difftest::Context &ctx, uint32_t table, uint32_t noOpThunk, uint32_t versionThunk, int32_t shift, std::mt19937 &g)
 {
     const std::vector<uint8_t> prefix = ShiftedPrefix(shift);
-    const HookSpec *noOp = HookAt(noOpThunk), *version = HookAt(versionThunk);
-    if (!noOp || !version || std::memcmp(ctx.image.At<uint8_t>(noOpThunk), prefix.data(), prefix.size()) != 0 ||
+    const uint32_t *image = GameAddress<uint32_t>(table);
+    ++ctx.cases;
+    if (HookAt(noOpThunk) || HookAt(versionThunk) || image[11] - ImageBase() != noOpThunk || image[45] - ImageBase() != versionThunk ||
+        std::memcmp(ctx.image.At<uint8_t>(noOpThunk), prefix.data(), prefix.size()) != 0 ||
         std::memcmp(ctx.image.At<uint8_t>(versionThunk), prefix.data(), prefix.size()) != 0) {
-        ctx.Fail("slots 11 / 45 (%x %x): not hooked, or not shifted thunks", noOpThunk, versionThunk);
+        ctx.Fail("slots 11 / 45 (%x %x): hooked, or not the image's shifted thunks", noOpThunk, versionThunk);
         return;
     }
+    const void *noOp = OurSlot(table, 11), *version = OurSlot(table, 45);
     using VersionFn = int32_t(__fastcall *)(void *, void *);
     using NoOpFn = void(__fastcall *)(void *, void *);
     for (int i = 0; i < 48; ++i) {
@@ -1581,10 +1602,10 @@ void CheckFolded(difftest::Context &ctx, uint32_t noOpThunk, uint32_t versionThu
         uint8_t *face = gBuffer + 0x600;
         std::memcpy(face - 4, &d, 4);
         const int32_t a = ctx.Original<VersionFn>(versionThunk)(face, nullptr);
-        const int32_t b = reinterpret_cast<VersionFn>(version->replacement)(face, nullptr);
+        const int32_t b = reinterpret_cast<VersionFn>(const_cast<void *>(version))(face, nullptr);
         std::vector<uint8_t> before(gBuffer, gBuffer + sizeof(gBuffer));
         ctx.Original<NoOpFn>(noOpThunk)(face, nullptr);
-        reinterpret_cast<NoOpFn>(noOp->replacement)(face, nullptr);
+        reinterpret_cast<NoOpFn>(const_cast<void *>(noOp))(face, nullptr);
         ++ctx.cases;
         if (a != b) ctx.Fail("slot 45 %x vtordisp %d: %d / %d", versionThunk, d, a, b);
         if (std::memcmp(before.data(), gBuffer, sizeof(gBuffer)) != 0) ctx.Fail("slot 11 %x wrote to the buffer", noOpThunk);
@@ -1594,7 +1615,8 @@ void CheckFolded(difftest::Context &ctx, uint32_t noOpThunk, uint32_t versionThu
 } // namespace
 
 // Every thunk of both classes' faces: the shifted ones into cBaseParser's bodies (0x258 in cTSLightingParserState, 0x27c in the derived
-// class) and the derived class's 0x24 ones into cTSLightingParserState's bodies, each with its body's adapter; the own ones (bodies and
+// class), each with its cBaseParser body's adapter, and the derived class's 0x24 ones into cTSLightingParserState's bodies (our table's
+// slot, no adapter since lane 261202a); the own ones (bodies and
 // forwarders); the folded slots 11 and 45 run unstood.
 DIFF_TEST(LightingParserState_Thunks, 0xb3d883)
 {
@@ -1649,53 +1671,27 @@ DIFF_TEST(LightingParserState_Thunks, 0xb3d883)
     X(0xb3f72b, 0x2e310e, GetSource)
 #undef X
     Check<0x258, &cBaseParserAdapters::RestartViaReset>::Run(ctx, 0xb3f6ae, "RestartViaReset", g);
-    Check<0x24, &BaseAdapters::QueryInterface>::Run(ctx, 0x2dfdf5, "QueryInterface (derived)", g);
-    Check<0x24, &BaseAdapters::ResetBlocks>::Run(ctx, 0x2df399, "ResetBlocks (derived)", g);
+    // The derived class's 0x24 thunks into cTSLightingParserState's bodies (trapped; the signatures cBaseParser's).
+    Check<0x24, &cBaseParserAdapters::QueryInterface>::Run(ctx, 0x2dfdf5, "QueryInterface (derived)", g);
+    Check<0x24, &cBaseParserAdapters::ResetBlocks>::Run(ctx, 0x2df399, "ResetBlocks (derived)", g);
 
-    CheckOwnThunk(ctx, 0xb3f632, 0xb3f640, OwnThunk<&BaseAdapters::QueryInterface>(), "QueryInterface");
-    CheckOwnThunk(ctx, 0xb3ee93, 0xb3eea0, OwnThunk<&BaseAdapters::Initialise>(), "Initialise");
-    CheckOwnThunk(ctx, 0xb3f710, 0xb3f720, OwnThunk<&BaseAdapters::Shutdown>(), "Shutdown", false);
-    CheckOwnThunk(ctx, 0xb3d891, 0xb3d8a0, OwnThunk<&BaseAdapters::Reset>(), "Reset");
-    CheckOwnThunk(ctx, 0xb3f130, 0xb3f140, OwnThunk<&BaseAdapters::ResetBlocks>(), "ResetBlocks");
-    CheckOwnThunk(ctx, 0x2da25d, 0x2da270, OwnThunk<&DerivedAdapters::Initialise>(), "Initialise (derived)");
-    CheckOwnThunk(ctx, 0x2e30d5, 0x2e30e0, OwnThunk<&DerivedAdapters::Shutdown>(), "Shutdown (derived)");
-    CheckOwnThunk(ctx, 0x2e02cd, 0x2e02e0, OwnThunk<&DerivedAdapters::RestartViaReset>(), "RestartViaReset (derived)");
-    CheckOwnThunk(ctx, 0x2d2805, 0x2d2810, OwnThunk<&DerivedAdapters::Reset>(), "Reset (derived)");
+    CheckOwnThunk(ctx, 0xb3f632, 0xb3f640, Base::kUnknownVTable, 0, "QueryInterface");
+    CheckOwnThunk(ctx, 0xb3ee93, 0xb3eea0, Base::kParserVTable, 0, "Initialise");
+    CheckOwnThunk(ctx, 0xb3f710, 0xb3f720, Base::kParserVTable, 1, "Shutdown");
+    CheckOwnThunk(ctx, 0xb3d891, 0xb3d8a0, Base::kParserVTable, 9, "Reset");
+    CheckOwnThunk(ctx, 0xb3f130, 0xb3f140, Base::kParserVTable, 10, "ResetBlocks");
+    CheckOwnThunk(ctx, 0x2da25d, 0x2da270, Derived::kParserVTable, 0, "Initialise (derived)");
+    CheckOwnThunk(ctx, 0x2e30d5, 0x2e30e0, Derived::kParserVTable, 1, "Shutdown (derived)");
+    CheckOwnThunk(ctx, 0x2e02cd, 0x2e02e0, Derived::kParserVTable, 8, "RestartViaReset (derived)");
+    CheckOwnThunk(ctx, 0x2d2805, 0x2d2810, Derived::kParserVTable, 9, "Reset (derived)");
 
-    CheckFolded(ctx, 0xb3d9cb, 0xb4010a, 0x258, g);
-    CheckFolded(ctx, 0x2d2a34, 0x2e5697, 0x27c, g);
+    CheckFolded(ctx, Base::kParserVTable, 0xb3d9cb, 0xb4010a, 0x258, g);
+    CheckFolded(ctx, Derived::kParserVTable, 0x2d2a34, 0x2e5697, 0x27c, g);
 }
 
 // ---- both classes' vtables ----------------------------------------------------------------------------------------------------
 
 namespace {
-
-struct Table {
-    const char *name;
-    uint32_t image;
-    const void *const *ours;
-    size_t count;
-    bool primary;
-};
-
-// Every slot of a table holds what the hook of the image's entry installs (primary slots 2 and 3, folded bodies shared by unrelated
-// classes, are checked by what they do).
-void CheckTables(difftest::Context &ctx, const Table *tables, size_t n)
-{
-    const uint32_t base = ImageBase();
-    for (size_t t = 0; t < n; ++t) {
-        const uint32_t *image = GameAddress<uint32_t>(tables[t].image);
-        for (size_t i = 0; i < tables[t].count; ++i) {
-            ++ctx.cases;
-            if (tables[t].primary && (i == 2 || i == 3)) continue;
-            const HookSpec *h = HookAt(image[i] - base);
-            if (!h) ctx.Fail("%s slot %zu: the image's entry %x is not hooked", tables[t].name, i, image[i] - base);
-            else if (h->replacement != tables[t].ours[i])
-                ctx.Fail("%s slot %zu: ours is %p, the hook of %x installs %p", tables[t].name, i, tables[t].ours[i], image[i] - base,
-                         h->replacement);
-        }
-    }
-}
 
 // Slots called on a whole, initialised object through its own tables: counts, commands, references, interfaces, resets, FindState,
 // the folded setter and getter.
@@ -1748,31 +1744,37 @@ std::string Dispatch(void *object, uint32_t unknownOffset, uint32_t parserOffset
 
 } // namespace
 
-// Our vtables against the image's (each slot what the hook of the image's entry installs; the virtual base tables' words the image's),
-// and whole objects (the original's built by the image's code, ours by our constructors) dispatching through them alike.
+// Our tables against the image's: the virtual base tables' words are the image's; the primary tables' slots 1..4 are cBaseParser's
+// own on both sides (the image's its image entries, ours our cBaseParser's); the faces' slots are checked by LightingParserState_Thunks
+// and the body tests; and each side's whole object (the original's built by the image's code, ours by our constructors) holds its own
+// side's tables and dispatches through them alike.
 DIFF_TEST(LightingParserState_VTables, 0xe84200)
 {
-    const Table tables[] = {
-        {"base primary", Base::kVTable, Base::kOwnVTable, std::size(Base::kOwnVTable), true},
-        {"base cIGZUnknown", Base::kUnknownVTable, Base::kOwnUnknownVTable, std::size(Base::kOwnUnknownVTable), false},
-        {"base cIBaseParser", Base::kParserVTable, Base::kOwnParserVTable, std::size(Base::kOwnParserVTable), false},
-        {"derived primary", Derived::kVTable, Derived::kOwnVTable, std::size(Derived::kOwnVTable), true},
-        {"derived cIGZUnknown", Derived::kUnknownVTable, Derived::kOwnUnknownVTable, std::size(Derived::kOwnUnknownVTable), false},
-        {"derived cIBaseParser", Derived::kParserVTable, Derived::kOwnParserVTable, std::size(Derived::kOwnParserVTable), false},
+    struct Vb {
+        const char *name;
+        uint32_t image;
+        size_t count;
     };
-    CheckTables(ctx, tables, std::size(tables));
-    ++ctx.cases;
-    if (std::memcmp(GameAddress<int32_t>(Base::kVbTable), Base::kOwnVbTable, sizeof(Base::kOwnVbTable)) != 0 ||
-        std::memcmp(GameAddress<int32_t>(Base::kParserFaceVbTable), Base::kOwnParserFaceVbTable, sizeof(Base::kOwnParserFaceVbTable)) != 0)
-        ctx.Fail("cTSLightingParserState's virtual base tables differ from the image's");
-    if (std::memcmp(GameAddress<int32_t>(Derived::kVbTable), Derived::kOwnVbTable, sizeof(Derived::kOwnVbTable)) != 0 ||
-        std::memcmp(GameAddress<int32_t>(Derived::kParserFaceVbTable), Derived::kOwnParserFaceVbTable,
-                    sizeof(Derived::kOwnParserFaceVbTable)) != 0)
-        ctx.Fail("nTSSG::cLightingParserState's virtual base tables differ from the image's");
+    for (const Vb &t : {Vb{"base vbtable", Base::kVbTable, 3}, Vb{"base cIBaseParser vbtable", Base::kParserFaceVbTable, 2},
+                        Vb{"derived vbtable", Derived::kVbTable, 3}, Vb{"derived cIBaseParser vbtable", Derived::kParserFaceVbTable, 2}}) {
+        ++ctx.cases;
+        const void *ours = vtpair::OurTable(t.image);
+        if (!ours) ctx.Fail("%s: no pair registered", t.name);
+        else if (std::memcmp(GameAddress<int32_t>(t.image), ours, 4 * t.count) != 0) ctx.Fail("%s: differs from the image's", t.name);
+    }
+    for (uint32_t table : {Base::kVTable, Derived::kVTable}) {
+        const uint32_t *image = GameAddress<uint32_t>(table), *imageBase = GameAddress<uint32_t>(cp::cBaseParser::kVTable);
+        void **ours = vtpair::OurTable(table), **oursBase = vtpair::OurTable(cp::cBaseParser::kVTable);
+        for (size_t i = 1; i <= 4; ++i) {
+            ++ctx.cases;
+            if (image[i] != imageBase[i]) ctx.Fail("%x primary slot %zu: the image's is not cBaseParser's", table, i);
+            if (ours[i] != oursBase[i]) ctx.Fail("%x primary slot %zu: ours is not our cBaseParser's", table, i);
+        }
+    }
 
     Allocators allocators;
     shape::StandIn ctor(0x3c6a30u, &cLightSettings_Constructor, &SettingsConstruct);
-    shape::CodePatch app(0xb41a80u, shape::CodeOf(&FakeAppLighting)); // cBaseParser's Initialise restarts through slot 8
+    shape::StandIn app(0xb41a80u, &Derived::RunAppLightingOption, &FakeAppLighting); // cBaseParser's Initialise restarts through slot 8
     using InitFn = uint32_t(__thiscall *)(void *, uint32_t);
     using DeleteFn = void *(__thiscall *)(void *, uint32_t);
     using ConstructFn = void *(__thiscall *)(void *, uint32_t);
@@ -1784,7 +1786,7 @@ DIFF_TEST(LightingParserState_VTables, 0xe84200)
             std::memset(b, 0, Base::kSize); // cBaseParser's once flag (+0x10) is not the constructor's
             gObj = b;
             if (side == 0) ctx.Original<ConstructFn>(0xb3ce70)(o, 1);
-            else o->Construct(1);
+            else ::new (o) Base();
             auto **pv = *reinterpret_cast<void ***>(b + 0x410);
             gLog.clear();
             got[side] = "init " + Hex(reinterpret_cast<InitFn>(pv[0])(b + 0x410, round & 1) & 0xff) + Dispatch(o, 0x408, 0x410, round);
@@ -1818,7 +1820,7 @@ DIFF_TEST(LightingParserState_VTables, 0xe84200)
                 Store<uint32_t>(b + 0x404, 0);
                 o->mText.Construct();
             } else {
-                o->Construct();
+                ::new (o) Derived();
             }
             auto **pv = *reinterpret_cast<void ***>(b + 0x434);
             gLog.clear();
@@ -1833,5 +1835,61 @@ DIFF_TEST(LightingParserState_VTables, 0xe84200)
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("derived round %d: %s", round, Diff(got[0], got[1]).c_str());
         if (round == 0 && got[0].find("init 1 settings made 0 refs 1 28 1 1 1 1 1 0") != 0) ctx.Fail("the original derived parser: %s", got[0].c_str());
+    }
+}
+
+// 0xb41a80 (RunAppLightingOption): the app option 0x2bcfce83 asked with (1, 0, -1) into a fresh string; when it answers true the
+// parser face's slot 19 gets ("USER_DATA", the text). Stood in: GetAppOptionText (0x1d0c00) on both sides, answering from the
+// round's table; a fake parser whose slot 19 records its arguments. The answer, the text (empty, short, longer than the small
+// string buffer) and the call log are compared.
+namespace {
+std::string gAppLog;
+bool gAppAnswer = false;
+std::string gAppText;
+
+uint32_t __cdecl StandAppOption(uint32_t id, cIGZString *out, uint32_t a, uint32_t b, int32_t mask)
+{
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "option %x %u %u %d;", id, a, b, mask);
+    gAppLog += buf;
+    if (gAppAnswer) static_cast<cRZString *>(out)->mString = gAppText;
+    return gAppAnswer ? 1 : 0;
+}
+
+void __fastcall StandRunExpanded(void *self, void *, const char *name, const char *text)
+{
+    gAppLog += "run " + std::to_string(reinterpret_cast<uintptr_t>(self) != 0) + " " + (name ? name : "(null)") + " [" +
+               (text ? text : "(null)") + "];";
+}
+} // namespace
+
+DIFF_TEST(LightingParserState_RunAppLightingOption, 0xb41a80)
+{
+    shape::StandIn option(0x1d0c00u, &appinit::GetAppOptionText, &StandAppOption);
+    // A fake parser: only the vtable pointer at +0 is read, and only slot 19 is called.
+    static void *fakeTable[51];
+    for (void *&slot : fakeTable) slot = nullptr;
+    fakeTable[19] = reinterpret_cast<void *>(&StandRunExpanded);
+    alignas(8) static void *fakeParser[2] = {fakeTable, nullptr};
+    auto *face = reinterpret_cast<cp::cIBaseParser *>(fakeParser);
+    using Fn = void(__cdecl *)(void *);
+    auto original = ctx.Original<Fn>(0xb41a80);
+    const std::string texts[] = {"", "x", "lighting.cfg", "fifteen chars!!", "sixteen chars!!!", std::string(300, 'q') + "end"};
+    for (bool answer : {false, true}) {
+        for (const std::string &text : texts) {
+            std::string logs[2];
+            for (int side = 0; side < 2; ++side) {
+                gAppLog.clear();
+                gAppAnswer = answer;
+                gAppText = text;
+                if (side == 0) original(face);
+                else Derived::RunAppLightingOption(face);
+                logs[side] = gAppLog;
+            }
+            ++ctx.cases;
+            if (logs[0] != logs[1]) ctx.Fail("answer %d, text '%.20s': %s", int(answer), text.c_str(), Diff(logs[0], logs[1]).c_str());
+            if (answer && logs[0].find("run 1 USER_DATA [" + text + "]") == std::string::npos)
+                ctx.Fail("the original's call is not as described: %s", logs[0].c_str());
+        }
     }
 }

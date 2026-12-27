@@ -26,6 +26,7 @@
 //   -1, 0..3 and clocks near 2^32 seconds), StaticInitHT_ActionLogFlush (0x526c30), StaticInitHT_CallbackThreadDestruct
 //   (0x9cfac2) and StaticInitHT_CallbackThreadDeletingDestruct (0x9cfb3e).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "code_patch.h"
 #include "free_recorder.h"
 #include "app/ReporterDump.h"
@@ -37,6 +38,7 @@
 #include "rz/StaticGetters.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZThread.h"
+#include "ts/c2DArray.h"
 
 #include <windows.h>
 
@@ -52,6 +54,55 @@ namespace {
 
 using staticinit::HTKind;
 using staticinit::HTStatic;
+
+const void *OwnMotiveCurveSetVTable()
+{
+    static const void *const table = [] {
+        alignas(staticinit::MotiveCurveSet) uint8_t storage[sizeof(staticinit::MotiveCurveSet)]{};
+        auto *obj = reinterpret_cast<staticinit::MotiveCurveSet *>(storage);
+        obj->Construct();
+        const void *word = nullptr;
+        std::memcpy(&word, obj, sizeof(word));
+        obj->Destruct();
+        return word;
+    }();
+    return table;
+}
+
+const void *OwnC2DArrayByteVTable()
+{
+    static const void *const table = [] {
+        nTSWorld::c2DArray<uint8_t> obj;
+        const void *word = nullptr;
+        std::memcpy(&word, &obj, sizeof(word));
+        return word;
+    }();
+    return table;
+}
+
+const void *OwnActionLogVTable()
+{
+    static const void *const table = [] {
+        alignas(staticinit::ActionLog) uint8_t storage[sizeof(staticinit::ActionLog)]{};
+        auto *obj = reinterpret_cast<staticinit::ActionLog *>(storage);
+        ::new (&obj->counts) std::unordered_map<uint32_t, uint32_t>();
+        obj->lines.mFirst = obj->lines.mLast = obj->lines.mEnd = nullptr;
+        obj->name.Construct();
+        obj->out = nullptr;
+        obj->Destruct();
+        const void *word = nullptr;
+        std::memcpy(&word, obj, sizeof(word));
+        return word;
+    }();
+    return table;
+}
+
+const vtpair::Entry kHTVtPairs[] = {
+    {"cTSMotiveCurveArray<16>", staticinit::MotiveCurveSet::kVTable, &OwnMotiveCurveSetVTable},
+    {"c2DArray<uint8_t>", nTSWorld::c2DArray<uint8_t>::kByteVTable, &OwnC2DArrayByteVTable},
+    {"SimDoNodeActionLog", staticinit::ActionLog::kVTable, &OwnActionLogVTable},
+};
+REGISTER_VT_PAIRS(kHTVtPairs);
 
 constexpr uint32_t kXcFirst = 0xd9a724, kXcLast = 0xd9b3a8;
 constexpr uint32_t kAtExit = 0x824cbe;
@@ -279,8 +330,8 @@ struct Fixture {
           closeHandle(ctx, kIatCloseHandle, reinterpret_cast<const void *>(&FakeCloseHandle)),
           allocCtor(kGeneralAllocatorCtor, &GeneralAllocator::Construct, &StandAllocCtor),
           allocShutdown(kGeneralAllocatorShutdown, &GeneralAllocator::Shutdown, &StandAllocShutdown),
-          threadCtor(kCallbackThreadCtor, &cRZCallbackThread::Construct, &StandThreadCtor),
-          threadDtor(kCallbackThreadDtor, &cRZCallbackThread::Destruct, &StandThreadDtor), workers(ctx)
+          threadCtor(kCallbackThreadCtor, const_cast<uint8_t *>(&cRZCallbackThread_Constructor), &StandThreadCtor),
+          threadDtor(kCallbackThreadDtor, const_cast<uint8_t *>(&cRZCallbackThread_Destructor), &StandThreadDtor), workers(ctx)
     {
         gBase = ctx.image.Base();
         staticinit::BindAtExit(&RecordAtExit);
@@ -308,10 +359,14 @@ Area AreaOf(const HTStatic &e)
         return {staticinit::WorkerThreads::kThreads - kMargin, staticinit::WorkerThreads::kBusy + 4 - staticinit::WorkerThreads::kThreads + kMargin};
     return {e.storage - kMargin, static_cast<uint32_t>(staticinit::HTObjectSize(e)) + 2 * kMargin};
 }
+// The area's bytes, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h; a saved area put back
+// then holds the game's table, which runs the same members).
 std::vector<uint8_t> Take(const difftest::Context &ctx, const Area &a)
 {
     const uint8_t *p = ctx.image.At<uint8_t>(a.first);
-    return std::vector<uint8_t>(p, p + a.size);
+    std::vector<uint8_t> w(p, p + a.size);
+    vtpair::ToGameWords(w.data(), w.size());
+    return w;
 }
 void Put(const difftest::Context &ctx, const Area &a, const std::vector<uint8_t> &w) { std::memcpy(ctx.image.At<uint8_t>(a.first), w.data(), a.size); }
 
@@ -369,7 +424,9 @@ void DescribeVector(Shot &s, const std::vector<uint8_t> &w, size_t off)
     if (!first) return;
     s.heap.push_back(static_cast<uint32_t>(BlockSize(first)));
     const uint8_t *p = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(first));
-    for (uint32_t i = 0; i < last - first; ++i) s.heap.push_back(p[i]);
+    std::vector<uint8_t> normalized(p, p + (last - first));
+    vtpair::ToGameWords(normalized.data(), normalized.size());
+    for (uint8_t byte : normalized) s.heap.push_back(byte);
 }
 
 // A destroyed std::string (inside a cRZString at `off`, the string at +4) keeps bytes 1-3 of its old pointer: the
@@ -530,7 +587,7 @@ std::vector<const void *> Live(const difftest::Context &ctx, const HTStatic &e, 
         uint8_t *buffer = n ? StringArray(n, n + 1, 0x20, blocks) : nullptr;
         SetSpan(&log->lines, buffer, n, n + 1, 0x20);
         if (round % 2) Text(&log->name)->assign(25, 'l');
-        log->out = round == 0 || round == 4 ? nullptr : MakeFake(2, gOutVt);
+        log->out = round == 0 || round == 4 ? nullptr : reinterpret_cast<cIGZOStream *>(MakeFake(2, gOutVt));
         break;
     }
     case HTKind::ReleaseRefs: {
@@ -887,7 +944,7 @@ DIFF_TEST(StaticInitHT_ActionLogFlush, 0x526c30)
             std::vector<const void *> blocks;
             uint8_t *buffer = n ? StringArray(n, n + 3, 0x20, blocks) : nullptr;
             SetSpan(&object->lines, buffer, n, n + 3, 0x20);
-            object->out = MakeFake(2, gOutVt);
+            object->out = reinterpret_cast<cIGZOStream *>(MakeFake(2, gOutVt));
             gLog.clear();
             {
                 difftest::FreeRecorder rec;
@@ -958,26 +1015,26 @@ void CompareDestruct(difftest::Context &ctx, bool deleting)
         for (int side = 0; side < 2; ++side) {
             auto *t = static_cast<cRZCallbackThread *>(::operator new(cRZCallbackThread::kSize));
             std::memset(t, 0x6b, cRZCallbackThread::kSize);
-            t->Construct();
-            t->mThread.mVTable = gThreadVt.slots;
+            cRZCallbackThreadAdapters::Construct(t);
+            *reinterpret_cast<void **>(&t->mThread) = gThreadVt.slots;
             // Both vtables junk: the destructor stores its own.
-            t->mVTable = reinterpret_cast<const void *>(static_cast<uintptr_t>(0x5a5a0000 + round));
-            t->mStartableVTable = reinterpret_cast<const void *>(static_cast<uintptr_t>(0xa5a50000 + round));
+            reinterpret_cast<uint32_t *>(t)[0] = 0x5a5a0000 + round;
+            reinterpret_cast<uint32_t *>(t)[1] = 0xa5a50000 + round;
             if (queued) {
                 auto *buffer = static_cast<uint8_t *>(::operator new(28 * (queued + 1)));
                 std::memset(buffer, 0x11, 28 * (queued + 1));
-                SetSpan(&t->mField10, buffer, queued, queued + 1, 28);
+                SetSpan(&t->mQueue, buffer, queued, queued + 1, 28);
             }
             gLog.clear();
             {
                 difftest::FreeRecorder rec;
                 if (deleting) {
                     returned[side] = side == 0 ? ctx.Original<void *(__thiscall *)(void *, uint32_t)>(kCallbackThreadDeleting)(t, flags)
-                                               : t->DeletingDestruct(flags);
+                                               : cRZCallbackThreadAdapters::DeletingDestructor(t, nullptr, flags);
                 } else {
                     returned[side] = t;
                     if (side == 0) ctx.Original<void(__thiscall *)(void *)>(kCallbackThreadDtor)(t);
-                    else t->Destruct();
+                    else cRZCallbackThreadAdapters::Destruct(t);
                 }
                 rec.Stop();
                 for (size_t k = 0; k < rec.Count(); ++k) freed[side].push_back(rec.Size(k));
@@ -991,6 +1048,23 @@ void CompareDestruct(difftest::Context &ctx, bool deleting)
                 std::memset(after[side].data() + 0x20, 0, 0x18);
                 std::memset(after[side].data() + 0x3c, 0, 4);
                 std::memset(after[side].data() + 0x48, 0, 4);
+                // The object's two vtables and the embedded thread's: each side's own tables (vtable pairs), coded.
+                const struct { size_t at; uint32_t rva; } tables[] = {
+                    {0, cRZCallbackThread::kVTable}, {4, cRZCallbackThread::kStartableVTable}, {0x38, cRZThread::kVTable}};
+                for (const auto &table : tables) {
+                    uint32_t word;
+                    std::memcpy(&word, after[side].data() + table.at, 4);
+                    if (vtpair::IsTableOf(word, side == 0 ? vtpair::Side::Original : vtpair::Side::Ours, table.rva))
+                        std::memcpy(after[side].data() + table.at, &table.rva, 4);
+                }
+                // The lock's vtable (+0x44) as left by its destructor: its side's cRZCriticalSection table (a vtable
+                // pair, tests/vt_pairs.h), coded.
+                uint32_t lockTable;
+                std::memcpy(&lockTable, after[side].data() + 0x44, 4);
+                if (vtpair::IsTableOf(lockTable, side == 0 ? vtpair::Side::Original : vtpair::Side::Ours, cRZCriticalSection::kVTable)) {
+                    lockTable = 0x10c4;
+                    std::memcpy(after[side].data() + 0x44, &lockTable, 4);
+                }
                 ::operator delete(t);
             }
         }

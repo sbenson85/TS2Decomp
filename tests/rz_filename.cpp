@@ -3,8 +3,12 @@
 // normaliser. Each case builds two identical worlds, runs the original on one and ours on the other
 // and compares return values and every string afterwards (text, size and capacity).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
+#include "app/AppServices2.h"
 #include "app/IniFile.h"
+#include "code_patch.h"
+#include "rz/cRZFile.h"
 #include "rz/cRZFileName.h"
 
 #include <windows.h>
@@ -12,6 +16,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -35,7 +40,7 @@ std::string Show(const std::string &s)
 bool SameString(const cRZString &a, const cRZString &b)
 {
     return a.mString == b.mString && a.mString.capacity() == b.mString.capacity() && a.mRefCount == b.mRefCount &&
-           a.mVTable == b.mVTable;
+           vtpair::Same(a.mVTable, b.mVTable);
 }
 
 // A file name object in raw memory with its five strings set to given texts (the vtable is the game's).
@@ -379,9 +384,285 @@ DIFF_TEST(cRZFileName_Destruct, kDtor)
             for (int k = 0; k < 5; ++k) {
                 bool freed = blocks[k] == nullptr || rec.Freed(blocks[k]);
                 if (!freed) ctx.Fail("%s Destruct left part %d allocated (\"%s\")", side ? "ours" : "original", k, Show(parts[k]).c_str());
-                if (p[k].mVTable != static_cast<const void *>(ctx.image.At(kVTable)))
+                if (!vtpair::IsTableOf(p[k].mVTable, side ? vtpair::Side::Ours : vtpair::Side::Original, kVTable))
                     ctx.Fail("%s Destruct left part %d with vtable %p", side ? "ours" : "original", k, p[k].mVTable);
             }
+        }
+    }
+}
+
+// ---- Lane 261213n: GetFileName, setters, and comparisons (0x1c7faa..0x1c8b5f) -----------------------------------------------
+
+DIFF_TEST(cRZFileName_GetFileNameAndSetters, 0x1c8804)
+{
+    using GetFn = cRZString *(__thiscall *)(void *, cRZString *);
+    using SetFn = uint32_t(__thiscall *)(void *, const cRZString *, uint32_t);
+    auto origGetFileName = ctx.Original<GetFn>(0x1c8804);
+    auto origSetDrivePath = ctx.Original<SetFn>(0x1c8a65);
+    auto origSetExt = ctx.Original<SetFn>(0x1c8abb);
+    auto origSetName = ctx.Original<SetFn>(0x1c8b12);
+    auto origSetFileName = ctx.Original<SetFn>(0x1c8b5f);
+
+    std::mt19937 rng(0x1c8a65);
+    for (int i = 0; i < 4000; ++i) {
+        std::string parts[5];
+        RandomParts(rng, parts);
+        // GetFileName (0x1c8804)
+        {
+            World a(parts), b(parts);
+            Out outA, outB;
+            cRZString *ra = origGetFileName(a.F(), outA.S());
+            cRZString *rb = b.F()->GetFileName(outB.S());
+            ++ctx.cases;
+            if (ra != outA.S() || rb != outB.S() || !SameWorld(a, b) || !SameString(*outA.S(), *outB.S()))
+                ctx.Fail("GetFileName: orig %s '%s' ours %s '%s'", Describe(a).c_str(), Show(outA.S()->mString).c_str(),
+                         Describe(b).c_str(), Show(outB.S()->mString).c_str());
+            outA.Free();
+            outB.Free();
+        }
+        // SetDrivePath (0x1c8a65), SetExtension (0x1c8abb), SetName (0x1c8b12), SetFileName (0x1c8b5f)
+        const char *samples[] = {"C:\\dir\\sub\\", "D:/foo/bar.pkg", ".package", "txt", "NewName", "C:\\x\\y.z", ""};
+        const std::string argText = (i % 3 == 0) ? samples[rng() % 7] : RandomText(rng, 24);
+        const bool parse = (i & 1) != 0;
+        const uint32_t rawFlag = static_cast<uint32_t>(parse) | ((rng() & 0xffu) << 8);
+        cRZString arg(argText.c_str());
+
+        for (int op = 0; op < 4; ++op) {
+            World a(parts), b(parts);
+            bool ra = false, rb = false;
+            if (op == 0) {
+                ra = (origSetDrivePath(a.F(), &arg, rawFlag) & 0xffu) != 0;
+                rb = b.F()->SetDrivePath(&arg, parse);
+            } else if (op == 1) {
+                ra = (origSetExt(a.F(), &arg, rawFlag) & 0xffu) != 0;
+                rb = b.F()->SetExtension(&arg, parse);
+            } else if (op == 2) {
+                ra = (origSetName(a.F(), &arg, rawFlag) & 0xffu) != 0;
+                rb = b.F()->SetName(&arg, parse);
+            } else {
+                ra = (origSetFileName(a.F(), &arg, rawFlag) & 0xffu) != 0;
+                rb = b.F()->SetFileName(&arg, parse);
+            }
+            ++ctx.cases;
+            if (ra != rb || !SameWorld(a, b))
+                ctx.Fail("setter op=%d arg='%s' parse=%d: orig %d %s ours %d %s", op, Show(argText).c_str(), parse, ra,
+                         Describe(a).c_str(), rb, Describe(b).c_str());
+        }
+    }
+}
+
+DIFF_TEST(cRZFileName_Comparisons, 0x1c8151)
+{
+    using Cmp1Fn = int32_t(__thiscall *)(void *, void *);
+    using Cmp2Fn = int32_t(__thiscall *)(void *, void *, uint32_t);
+    auto origCmpDrive = ctx.Original<Cmp1Fn>(0x1c8132);
+    auto origCmpDir = ctx.Original<Cmp1Fn>(0x1c7faa);
+    auto origCmpName = ctx.Original<Cmp1Fn>(0x1c8344);
+    auto origCmpExt = ctx.Original<Cmp1Fn>(0x1c8325);
+    auto origCmpDrivePath = ctx.Original<Cmp2Fn>(0x1c8151);
+    auto origCmpFullPath = ctx.Original<Cmp2Fn>(0x1c8365);
+
+    std::mt19937 rng(0x1c8365);
+    const char *dirs[] = {"\\Dir\\Sub\\", "/dir/sub/", "\\Dir/Sub\\", "/DIR\\sub/", "", "foo", "FOO"};
+    const char *drives[] = {"C:", "c:", "D:", ""};
+    const char *names[] = {"File", "file", "Other", ""};
+    const char *exts[] = {".pkg", ".PKG", ".txt", ""};
+
+    for (int i = 0; i < 4000; ++i) {
+        std::string p1[5], p2[5];
+        if (i % 2 == 0) {
+            p1[0] = drives[rng() % 4];
+            p1[1] = dirs[rng() % 7];
+            p1[2] = names[rng() % 4];
+            p1[3] = exts[rng() % 4];
+            p2[0] = drives[rng() % 4];
+            p2[1] = dirs[rng() % 7];
+            p2[2] = names[rng() % 4];
+            p2[3] = exts[rng() % 4];
+        } else {
+            RandomParts(rng, p1);
+            RandomParts(rng, p2);
+        }
+        const bool byParts = (i & 1) != 0;
+        const uint32_t rawFlag = static_cast<uint32_t>(byParts) | ((rng() & 0xffu) << 8);
+
+        for (int op = 0; op < 6; ++op) {
+            World a1(p1), a2(p2), b1(p1), b2(p2);
+            int32_t ra = 0, rb = 0;
+            if (op == 0) {
+                ra = origCmpDrive(a1.F(), a2.F());
+                rb = b1.F()->CompareDrive(b2.F());
+            } else if (op == 1) {
+                ra = origCmpDir(a1.F(), a2.F());
+                rb = b1.F()->CompareDirectory(b2.F());
+            } else if (op == 2) {
+                ra = origCmpName(a1.F(), a2.F());
+                rb = b1.F()->CompareName(b2.F());
+            } else if (op == 3) {
+                ra = origCmpExt(a1.F(), a2.F());
+                rb = b1.F()->CompareExtension(b2.F());
+            } else if (op == 4) {
+                ra = origCmpDrivePath(a1.F(), a2.F(), rawFlag);
+                rb = b1.F()->CompareDrivePath(b2.F(), byParts);
+            } else {
+                ra = origCmpFullPath(a1.F(), a2.F(), rawFlag);
+                rb = b1.F()->CompareFullPath(b2.F(), byParts);
+            }
+            ++ctx.cases;
+            if (ra != rb || !SameWorld(a1, b1) || !SameWorld(a2, b2))
+                ctx.Fail("cmp op=%d byParts=%d: orig %d ours %d", op, byParts, ra, rb);
+        }
+    }
+}
+
+// ---- Lane 261213t: GetExtensionSplit (0x1c860b) and GetNameSplit (0x1c8674) -------------------------------------------------
+
+DIFF_TEST(cRZFileName_GetSplitParts, 0x1c860b)
+{
+    // Also reached: cRZFileName::GetNameSplit (0x1c8674).
+    using SplitFn = cRZString *(__thiscall *)(void *);
+    auto origExt = ctx.Original<SplitFn>(0x1c860b);
+    auto origName = ctx.Original<SplitFn>(0x1c8674);
+
+    const char *fullSamples[] = {
+        "",
+        "C:\\dir\\sub\\movie.avi",
+        "D:/games/ini/custom.INI",
+        "plainfile",
+        ".hidden",
+        "C:\\dir\\noext",
+        "relative/path/file.package",
+    };
+    const char *partSamples[] = {"", "ext", ".ext", "stem", "already.set"};
+
+    std::mt19937 rng(0x1c860b);
+    for (int i = 0; i < 3000; ++i) {
+        std::string parts[5];
+        RandomParts(rng, parts);
+        if (i % 2 == 0) {
+            parts[2] = partSamples[rng() % 5];
+            parts[3] = partSamples[rng() % 5];
+            parts[4] = fullSamples[rng() % 7];
+        } else {
+            if (rng() % 2) parts[2].clear();
+            if (rng() % 2) parts[3].clear();
+            if (rng() % 4 == 0) parts[4].clear();
+        }
+        // GetExtensionSplit (0x1c860b)
+        {
+            World a(parts), b(parts);
+            cRZString *ra = origExt(a.F());
+            cRZString *rb = b.F()->GetExtensionSplit();
+            ++ctx.cases;
+            if (ra != &a.F()->mExt || rb != &b.F()->mExt || !SameWorld(a, b))
+                ctx.Fail("GetExtensionSplit: orig %s ours %s", Describe(a).c_str(), Describe(b).c_str());
+        }
+        // GetNameSplit (0x1c8674)
+        {
+            World a(parts), b(parts);
+            cRZString *ra = origName(a.F());
+            cRZString *rb = b.F()->GetNameSplit();
+            ++ctx.cases;
+            if (ra != &a.F()->mName || rb != &b.F()->mName || !SameWorld(a, b))
+                ctx.Fail("GetNameSplit: orig %s ours %s", Describe(a).c_str(), Describe(b).c_str());
+        }
+    }
+}
+
+namespace {
+
+// The file system the two path checks answer from: the first `existing` paths asked for exist.
+std::vector<std::string> gAsked;
+int gExisting = 0;
+uint32_t gDirectoryAnswer = 1;
+
+uint32_t __cdecl StandPathExists(const cIGZString &path)
+{
+    gAsked.push_back(path.ToChar());
+    return gExisting-- > 0 ? 1u : 0xffffff00u; // a bool in al
+}
+
+uint32_t __cdecl StandDirectoryExists(cRZString *path)
+{
+    gAsked.push_back("directory " + path->mString);
+    return gDirectoryAnswer;
+}
+
+} // namespace
+
+DIFF_TEST(cRZFileName_Exists, 0x1c8644)
+{
+    shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
+    auto original = ctx.Original<bool(__thiscall *)(void *)>(0x1c8644);
+    std::mt19937 rng(0x1c8644);
+    for (int i = 0; i < 4000; ++i) {
+        std::string parts[5];
+        RandomParts(rng, parts);
+        World a(parts), b(parts);
+        gAsked.clear();
+        gExisting = i & 1;
+        const bool ra = original(a.F());
+        const std::vector<std::string> asked = gAsked;
+        gAsked.clear();
+        gExisting = i & 1;
+        const bool rb = b.F()->Exists();
+        ++ctx.cases;
+        if (ra != rb || ra != ((i & 1) != 0) || asked != gAsked || !SameWorld(a, b))
+            ctx.Fail("%s: %d, original %d", Describe(b).c_str(), rb, ra);
+    }
+}
+
+DIFF_TEST(cRZFileName_MakeUniqueName, 0x1c1853)
+{
+    shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
+    shape::StandIn directoryExists(0x1c4f94, &as2::DirectoryExists, &StandDirectoryExists);
+    auto original = ctx.Original<bool(__cdecl *)(cRZString *, cRZString *, const cRZString *)>(0x1c1853);
+    // Synthetic path literals: the two checks above are stand-ins, nothing is opened.
+    for (const char *directory : {"", "C:\\Lots\\", "C:\\Lots", "a/b/", "D:"}) {
+        for (const char *name : {"", "Lot", "temp", "My.Lot", "100%s", "a lot's name that is long enough for the heap"}) {
+            for (const char *extension : {"", ".Sims2Pack", "txt"}) {
+                for (const int existing : {0, 1, 2, 12}) {
+                    for (const uint32_t directoryAnswer : {1u, 0u, 0xffffff00u}) {
+                        auto run = [&](auto makeUnique) {
+                            gAsked.clear();
+                            gExisting = existing;
+                            gDirectoryAnswer = directoryAnswer;
+                            cRZString text(name), dir(directory);
+                            const cRZString ext(extension);
+                            const bool made = makeUnique(&text, &dir, &ext);
+                            return std::tuple(made, text.mString, dir.mString, ext.mString, gAsked);
+                        };
+                        const auto theirs = run(original), ours = run(&cRZFileName::MakeUniqueName);
+                        ++ctx.cases;
+                        if (theirs != ours)
+                            ctx.Fail("'%s' '%s' '%s' existing %d: %d '%s', original %d '%s'", directory, name, extension, existing,
+                                     std::get<0>(ours), std::get<1>(ours).c_str(), std::get<0>(theirs), std::get<1>(theirs).c_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+DIFF_TEST(cRZFileName_SetDirectory, 0x1c8a0e)
+{
+    std::mt19937 rng(0x1c8a0e);
+    for (int i = 0; i < 6000; ++i) {
+        std::string parts[5], text[5];
+        RandomParts(rng, parts);
+        RandomParts(rng, text);
+        const std::string directory = rng() % 4 == 0 ? parts[1] : rng() % 2 ? text[1] : text[4];
+        World a(parts), b(parts);
+        text[1] = directory;
+        World from(text);
+        const bool parse = rng() % 2 != 0;
+        const cRZString *const argument = &from.F()->mDir;
+        const uint32_t original = ctx.Original<uint32_t(__thiscall *)(void *, const void *, uint32_t)>(0x1c8a0e)(a.raw, argument, parse) & 0xff;
+        const bool ours = b.F()->SetDirectory(argument, parse);
+        ctx.cases++;
+        if (original != ours || !SameWorld(a, b) || argument->mString != directory) {
+            ctx.Fail("directory [%s] parse %d: orig %s ours %s", Show(directory).c_str(), parse, Describe(a).c_str(), Describe(b).c_str());
+            return;
         }
     }
 }

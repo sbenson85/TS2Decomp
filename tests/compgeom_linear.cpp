@@ -310,7 +310,7 @@ float Ulps(float f, int n) // never makes a NaN (a NaN stays the same NaN)
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     for (float &o : f.mOffset) o = Num(rng);
 }

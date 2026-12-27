@@ -3,7 +3,9 @@
 
 #include "app/AppDebugger.h"  // appdebugger::FreeStringBuffer
 #include "app/AppServices2.h" // as2::RawString, as2::FreeViaAllocatorService
+#include "cas/cTSMaterialCatalog.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZString.h"
 #include "rz/RZAutoRef.h"
 #include "rz/RZFrameworkHelpers.h"
@@ -14,35 +16,37 @@
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
 #include "sg/cDataListExtension.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cGeometryNodeIterators.h"
+#include "sg/cObject.h"
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
+#include "sg/cSkinExtension.h"
 
 #include <string.h>
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cTSObject.h"
 
 namespace DesignMode {
 
 namespace {
 
 using nGZSceneGraph::cChildRange;
+using nGZSceneGraph::cGeometrySubsetRange;
 using nGZSceneGraph::cIDataListExtension;
+using nGZSceneGraph::cIGeometryNameIterator;
+using nGZSceneGraph::cIGeometryNode;
 using nGZSceneGraph::cIShapeRefNode;
+using nGZSceneGraph::cISkinExtension;
 using nGZSceneGraph::cShapeRange;
 
 constexpr uint32_t kPortalIid = 0xfa1c39ed, kPortalHolderIid = 0xfa1c39f7, kShapeRefIid = 0xa516cd10;
-constexpr int kGeometrySlot = 50;                                           // a shape's geometry (FirstPartObject2)
-constexpr int kNamesSlot = 42, kIsEqualSlot = 4, kGetSlot = 5, kNextSlot = 6; // the geometry's subset-name range
-constexpr int kStrlenSlot = 7, kToCharSlot = 5, kIsEqualRefSlot = 11, kAppendSlot = 19; // cIGZString
-constexpr int kComponentSlot = 9;                                          // 0x3aaec0: the object's face lookup
-constexpr int kListCountSlot = 15, kListItemSlot = 5;                      // 0x3ab570: the shape container
-constexpr int kTableSlot = 26, kObjectSlot = 29;                           // 0x3abe70
 const char kEnabledList[] = "tsDesignModeEnabled";
 const char kMeshNameList[] = "tsMaterialsMeshName";
 const char kShadow[] = "shadow";
 const char kCres[] = "_cres";
-
-struct cNameRange {
-    cIGZUnknown *mCurrent, *mMiddle, *mEnd;
-};
 
 // The face's virtual base (vbptr at +4, the base's offset in its second entry): where the portal face and the data
 // lists are AddRef'd and Released.
@@ -52,33 +56,33 @@ cIGZUnknown *VirtualBaseOf(void *face)
     return reinterpret_cast<cIGZUnknown *>(p + (*reinterpret_cast<int32_t **>(p))[1]);
 }
 
-void *GeometryOf(cIShape *shape) { return RawSlot<kGeometrySlot, void *>(shape); }
-uint32_t Strlen(const void *string) { return RawSlot<kStrlenSlot, uint32_t>(string); }
-const char *TextOf(const void *string) { return RawSlot<kToCharSlot, const char *>(string); }
+cIGeometryNode *GeometryOf(cIShape *shape) { return static_cast<cIGeometryNode *>(shape->FirstPartObject2()); }
+uint32_t Strlen(const void *string) { return reinterpret_cast<const cIGZString *>(string)->Strlen(); }
+const char *TextOf(const void *string) { return reinterpret_cast<const cIGZString *>(string)->ToChar(); }
 
 // The geometry's subset names in order, each copied into a local string for `visit`; true (and the walk ended) when
 // `visit` says so. The range's iterators are Released end, middle, current.
-template <class Visit> bool AnySubsetName(void *geometry, Visit visit)
+template <class Visit> bool AnySubsetName(cIGeometryNode *geometry, Visit visit)
 {
-    cNameRange range;
-    RawSlot<kNamesSlot, cNameRange *>(geometry, &range);
+    cGeometrySubsetRange range{};
+    geometry->GetSubsetNames(&range);
+    auto *const cursor = static_cast<cIGeometryNameIterator *>(range.mCursor);
+    auto *const end = static_cast<cIGeometryNameIterator *>(range.mEnd);
     bool found = false;
-    while (!RawSlot<kIsEqualSlot, bool>(range.mCurrent, range.mEnd)) {
-        cRZString name;
-        name.Construct(RawSlot<kGetSlot, const char *>(range.mCurrent));
+    while (!cursor->IsEqual(end)) {
+        cRZString name(cursor->Get());
         found = visit(name);
-        if (!found) RawSlot<kNextSlot, uint32_t>(range.mCurrent);
-        name.Destruct();
+        if (!found) cursor->Next();
         if (found) break;
     }
     if (range.mEnd) range.mEnd->Release();
-    if (range.mMiddle) range.mMiddle->Release();
-    if (range.mCurrent) range.mCurrent->Release();
+    if (range.mBegin) range.mBegin->Release();
+    if (range.mCursor) range.mCursor->Release();
     return found;
 }
 
 // A subset name equal to `subset` (case-blind; the subset's text asked first, each time).
-bool HasSubsetNamed(void *geometry, cIGZString *subset)
+bool HasSubsetNamed(cIGeometryNode *geometry, cIGZString *subset)
 {
     return AnySubsetName(geometry, [&](cRZString &name) {
         const char *wanted = TextOf(subset);
@@ -102,8 +106,7 @@ void Empty(cRZString *string) { string->mString.clear(); }
 // 0x3abe70
 void *ObjectById(int16_t id)
 {
-    void *const table = RawSlot<kTableSlot, void *>(GetCachedSingleton());
-    return RawSlot<kObjectSlot, void *>(table, static_cast<int32_t>(id));
+    return TSGlobals()->GetObjectTable()->FindObject(static_cast<int32_t>(id));
 }
 
 // 0x3aa260
@@ -157,10 +160,8 @@ bool MaterialsMeshName(cIShape *shape, cIGZString *subset, cRZString *out)
     if (!list) return false;
     const bool found = list->GetString(TextOf(subset), out->AsInterface());
     if (found && !reinterpret_cast<cRZStringHelpers *>(out)->EndsWith(kCres, 5, 1)) {
-        cRZString suffix;
-        suffix.Construct(kCres);
-        RawSlot<kAppendSlot, uint32_t>(out, &suffix);
-        suffix.Destruct();
+        cRZString suffix(kCres);
+        out->AsInterface()->Append(*suffix.AsInterface());
     }
     VirtualBaseOf(list)->Release();
     return found;
@@ -179,7 +180,7 @@ void GetObjectDesignModeNames(cICompositionTreeNode *node, cRZString *primary, c
     CollectChildShapes(node, &shapes);
     for (const fx::CountedRef<cIShape> &entry : shapes) {
         cIShape *const shape = entry.Get();
-        void *const geometry = GeometryOf(shape);
+        cIGeometryNode *const geometry = GeometryOf(shape);
         if (!geometry) continue;
         AnySubsetName(geometry, [&](cRZString &name) {
             if (!IsDesignModeSubset(shape, name.AsInterface()) || name.Find(kShadow, 0, true) != -1) return false;
@@ -188,7 +189,7 @@ void GetObjectDesignModeNames(cICompositionTreeNode *node, cRZString *primary, c
                 MaterialsMeshName(shape, name.AsInterface(), primaryMesh);
                 return false;
             }
-            if (Strlen(secondary) != 0 || RawSlot<kIsEqualRefSlot, bool>(primary, name.AsInterface(), true))
+            if (Strlen(secondary) != 0 || reinterpret_cast<cIGZString *>(primary)->IsEqual(*name.AsInterface(), true))
                 return false;
             secondary->mString = name.mString;
             MaterialsMeshName(shape, name.AsInterface(), secondaryMesh);
@@ -198,11 +199,11 @@ void GetObjectDesignModeNames(cICompositionTreeNode *node, cRZString *primary, c
 }
 
 // 0x3aaec0
-void GetPortalDesignModeNames(cIGZUnknown *object, cRZString *primary, cRZString *primaryMesh, cRZString *secondary,
+void GetPortalDesignModeNames(cIGZUnknown *holder, cRZString *primary, cRZString *primaryMesh, cRZString *secondary,
                               cRZString *secondaryMesh)
 {
     void *portal = nullptr;
-    if (object && RawSlot<kComponentSlot, bool>(object, kPortalHolderIid, kPortalIid, &portal)) {
+    if (holder && As<ifaces::cTSObject>(holder)->FindModelInterface(kPortalHolderIid, kPortalIid, &portal)) {
         GetObjectDesignModeNames(static_cast<cICompositionTreeNode *>(portal), primary, primaryMesh, secondary,
                                  secondaryMesh);
     } else {
@@ -234,6 +235,7 @@ cIShape *FindObjectDesignMode(cICompositionTreeNode *node, cIGZString *subset)
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling()) {
         cIShape *const found = FindObjectDesignMode(child, subset);
         if (found) {
+            // Original returns via cRZAutoRefCount<cIShape>, bumping and dropping found's refcount before returning it.
             { const fx::CountedRef<cIShape> held(found); }
             if (shapeRef) shapeRef->Release();
             return found;
@@ -251,10 +253,10 @@ cICompositionTreeNode *FindGeometryWithSubset(cICompositionTreeNode *node, cIGZS
     if (node->QueryInterface(kShapeRefIid, reinterpret_cast<void **>(&shapeRef))) {
         const cShapeRange range = static_cast<cIShapeRefNode *>(shapeRef)->GetShapes();
         for (cIShape **at = range.mFirst; at != range.mEnd; ++at) {
-            void *const geometry = GeometryOf(*at);
+            cIGeometryNode *const geometry = GeometryOf(*at);
             if (HasSubsetNamed(geometry, subset)) {
                 if (shapeRef) shapeRef->Release();
-                return static_cast<cICompositionTreeNode *>(geometry);
+                return reinterpret_cast<cICompositionTreeNode *>(geometry);
             }
         }
     }
@@ -273,14 +275,15 @@ cICompositionTreeNode *FindGeometryWithSubset(cICompositionTreeNode *node, cIGZS
 namespace {
 
 // 0x3ab570 / 0x3abc40: the first listed shape whose geometry has the subset; its geometry through `geometryOut`.
-cIShape *FirstListedWithSubset(cIGZUnknown *shapes, cIGZString *subset, void **geometryOut)
+cIShape *FirstListedWithSubset(cIGZUnknown *shapes, cIGZString *subset, cIGeometryNode **geometryOut)
 {
     if (!shapes || Strlen(subset) == 0) return nullptr;
-    const int32_t count = RawSlot<kListCountSlot, int32_t>(shapes);
+    auto *const skin = reinterpret_cast<cISkinExtension *>(shapes);
+    const int32_t count = static_cast<int32_t>(skin->GetPairCount());
     for (int32_t i = 0; i < count; ++i) {
-        cIShape *const shape = RawSlot<kListItemSlot, cIShape *>(shapes, i);
+        cIShape *const shape = static_cast<cIShape *>(skin->GetPairSecond(static_cast<uint32_t>(i)));
         if (!shape) continue;
-        void *const geometry = GeometryOf(shape);
+        cIGeometryNode *const geometry = GeometryOf(shape);
         if (HasSubsetNamed(geometry, subset)) {
             *geometryOut = geometry;
             return shape;
@@ -294,14 +297,15 @@ cIShape *FirstListedWithSubset(cIGZUnknown *shapes, cIGZString *subset, void **g
 // 0x3ab570
 cICompositionTreeNode *FindListedGeometryWithSubset(cIGZUnknown *shapes, cIGZString *subset)
 {
-    void *geometry = nullptr;
-    return FirstListedWithSubset(shapes, subset, &geometry) ? static_cast<cICompositionTreeNode *>(geometry) : nullptr;
+    cIGeometryNode *geometry = nullptr;
+    return FirstListedWithSubset(shapes, subset, &geometry) ? reinterpret_cast<cICompositionTreeNode *>(geometry)
+                                                            : nullptr;
 }
 
 // 0x3abc40
 cIShape *FindListedShapeWithSubset(cIGZUnknown *shapes, cIGZString *subset)
 {
-    void *geometry = nullptr;
+    cIGeometryNode *geometry = nullptr;
     return FirstListedWithSubset(shapes, subset, &geometry);
 }
 
@@ -312,30 +316,25 @@ namespace {
 const char kSlaveList[] = "tsDesignModeSlaveSubsets";
 const char kListSeparator[] = ",";
 const char kLodFormat[] = "%sLOD%d";
-constexpr int kCompareToSlot = 15;                                    // cIGZString CompareTo(other, caseSensitive)
-constexpr uint32_t kOverrideClsid = 0xac6965bc, kOverrideIid = 0x6c69658c; // 0x3aa720's framework service
-constexpr int kFrameworkServiceSlot = 5;                              // (clsid, iid, out)
-constexpr int kByMeshSlot = 8, kByKeySlot = 9;                        // the service's candidate queries
-constexpr int kCandidateNameSlot = 6, kCandidateUsableSlot = 7;       // a candidate's name (hidden return), its flag
-constexpr int kLinkSlot = 61, kKeyHolderSlot = 27, kKeySlot = 28;     // 0x3abf70: object -> a -> b -> key
-constexpr int kApplyMaterialSlot = 290, kHasMaterialSlot = 292;       // the object's
-constexpr int kContainerNameSlot = 13;
-constexpr int kBaseNameSlot = 124;                                    // 0x3ab7a0's object
+constexpr uint32_t kOverrideClsid = cTSMaterialCatalog::kServiceId;
+constexpr uint32_t kOverrideIid = cTSMaterialCatalog::kIid;
 
-// The service's candidate vector (begin, end, capacity), block from the allocator service.
-struct CandidateVector {
-    cIGZUnknown **mBegin = nullptr, **mEnd = nullptr, **mCapacity = nullptr;
+// cTSModelMaterialEntry (0x4c697e55 face): slots 6 (0xd07ee0) and 7 (0xd05eb0).
+class cITSModelMaterialEntry : public padslots::PurePadAfter<cIGZUnknown, 3> {
+public:
+    virtual const as2::RawString *GetSubsetName(as2::RawString *out) = 0; // 6
+    virtual uint32_t IsUsable() = 0;                                      // 7
 };
 
 // Releases every non-null candidate (begin and end read now) and frees the block through the allocator service;
 // nothing for a null block.
-void ReleaseCandidates(const CandidateVector &candidates)
+void ReleaseCandidates(const MaterialList &candidates)
 {
-    cIGZUnknown **const begin = candidates.mBegin;
+    void **const begin = candidates.mFirst;
     if (!begin) return;
-    cIGZUnknown **const end = candidates.mEnd;
-    for (cIGZUnknown **at = begin; at != end; ++at)
-        if (*at) (*at)->Release();
+    void **const end = candidates.mLast;
+    for (void **at = begin; at != end; ++at)
+        if (*at) static_cast<cIGZUnknown *>(*at)->Release();
     as2::FreeViaAllocatorService(begin, 0);
 }
 
@@ -343,20 +342,21 @@ void ReleaseCandidates(const CandidateVector &candidates)
 void ApplySubsetMaterial(cIGZUnknown *container, cIGZUnknown *object, void *keyHolder, cRZString *subset,
                          cRZString *mesh)
 {
-    if (subset->Strlen() == 0 || RawSlot<kHasMaterialSlot, uint32_t>(object, subset) != 0) return;
+    if (subset->Strlen() == 0 || As<ifaces::cTSObject>(object)->GetMaterialOverride(subset->AsInterface()) != nullptr)
+        return;
     cRZString copy;
     copy.Construct(*subset, 0, UINT32_MAX);
     cIShape *const shape = FindListedShapeWithSubset(container, copy.AsInterface());
     copy.Destruct();
     if (!shape) return;
     cRZString name;
-    name.Construct(RawSlot<kContainerNameSlot, const char *>(container));
+    name.Construct(reinterpret_cast<cISkinExtension *>(container)->GetName());
     cIGZUnknown *const material =
-        FindMaterialOverride(RawSlot<kKeySlot, uint32_t>(keyHolder), mesh->AsInterface(), &name, subset);
+        FindMaterialOverride(As<ifaces::cITSObjectSelector>(keyHolder)->GetGUID(), mesh->AsInterface(), &name, subset);
     if (material) material->AddRef();
     name.Destruct();
     if (!material) return;
-    RawSlot<kApplyMaterialSlot, uint32_t>(object, material);
+    As<ifaces::cTSObject>(object)->ApplyMaterialOverride(material);
     material->Release();
 }
 
@@ -364,7 +364,7 @@ void ApplySubsetMaterial(cIGZUnknown *container, cIGZUnknown *object, void *keyH
 
 bool SubsetNameLess::operator()(const cRZString &left, const cRZString &right) const
 {
-    return RawSlot<kCompareToSlot, int32_t>(&left, right.AsInterface(), false) < 0;
+    return left.AsInterface()->CompareTo(*right.AsInterface(), false) < 0;
 }
 
 // 0x3aafa0
@@ -386,7 +386,6 @@ void SlaveSubsets(void *geometry, const char *subset, SubsetList *out)
                 text.mString.clear();
             }
             out->push_back(piece);
-            piece.Destruct();
         }
     }
     text.Destruct();
@@ -412,34 +411,35 @@ void ListedSlaveSubsets(cIGZUnknown *shapes, const char *subset, SubsetList *out
 cIGZUnknown *FindMaterialOverride(uint32_t key, cIGZString *mesh, cRZString *containerName, cRZString *subset)
 {
     RZAutoRef service{nullptr};
-    if (void *const framework = reinterpret_cast<void *>(RZGetGlobal10C9378()))
-        RawSlot<kFrameworkServiceSlot, bool>(framework, kOverrideClsid, kOverrideIid, &service.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kOverrideClsid, kOverrideIid, &service.mObject);
     if (!service.mObject) {
         service.ReleaseObject();
         return nullptr;
     }
-    CandidateVector candidates;
+    auto *const catalog = static_cast<cITSMaterialCatalog *>(service.mObject);
+    MaterialList candidates{};
     if (Strlen(mesh) != 0) {
         const std::string subsetText(TextOf(subset));
         const std::string meshText(TextOf(mesh));
-        RawSlot<kByMeshSlot, uint32_t>(service.mObject, &candidates, &meshText, &subsetText, 0);
+        catalog->GetByName(&candidates, meshText, &subsetText, nullptr);
     } else {
         const std::string container(containerName->mString);
         const std::string subsetText(subset->mString);
         const bool hasContainer = Strlen(containerName) != 0;
         const bool hasSubset = Strlen(subset) != 0;
-        RawSlot<kByKeySlot, uint32_t>(service.mObject, &candidates, key, hasContainer ? &container : nullptr,
-                                      hasSubset ? &subsetText : nullptr, 0);
+        catalog->GetByGroup(&candidates, key, hasContainer ? &container : nullptr,
+                            hasSubset ? &subsetText : nullptr, nullptr);
     }
-    cIGZUnknown **const end = candidates.mEnd;
-    for (cIGZUnknown **at = candidates.mBegin; at != end; ++at) {
-        cIGZUnknown *const candidate = *at;
+    void **const end = candidates.mLast;
+    for (void **at = candidates.mFirst; at != end; ++at) {
+        auto *const candidate = static_cast<cITSModelMaterialEntry *>(*at);
+        // Original holds *at in a cRZAutoRefCount (null-checked AddRef/Release) and assumes catalog entries are non-null.
         if (candidate) candidate->AddRef();
         as2::RawString name;
-        const as2::RawString *const got = RawSlot<kCandidateNameSlot, const as2::RawString *>(candidate, &name);
+        const as2::RawString *const got = candidate->GetSubsetName(&name);
         const char *const text = got->mCapacity > 15 ? got->mPtr : got->mBuf;
-        const bool match =
-            _stricmp(text, TextOf(subset)) == 0 && RawSlot<kCandidateUsableSlot, uint32_t>(candidate) != 0;
+        const bool match = _stricmp(text, TextOf(subset)) == 0 && candidate->IsUsable() != 0;
         if (name.mCapacity > 15) appdebugger::FreeStringBuffer(&name, name.mPtr, name.mCapacity);
         if (candidate) candidate->Release();
         if (match) {
@@ -463,8 +463,8 @@ void ApplyDesignModeMaterials(cIGZUnknown *container, cIGZUnknown *object)
     primaryMesh.Construct();
     secondaryMesh.Construct();
     GetPortalDesignModeNames(object, &primary, &primaryMesh, &secondary, &secondaryMesh);
-    if (void *const link = RawSlot<kLinkSlot, void *>(object)) {
-        if (void *const keyHolder = RawSlot<kKeyHolderSlot, void *>(link)) {
+    if (void *const link = reinterpret_cast<void *>(As<ifaces::cTSObject>(object)->GetObjectInfo())) {
+        if (void *const keyHolder = As<ifaces::cITSObjectSelector>(link)->GetMaster()) {
             ApplySubsetMaterial(container, object, keyHolder, &primary, &primaryMesh);
             ApplySubsetMaterial(container, object, keyHolder, &secondary, &secondaryMesh);
         }
@@ -480,7 +480,7 @@ cRZString *FormatMaterialName(cRZString *out, cIGZUnknown *object, int32_t lod, 
 {
     out->Construct();
     if (object) {
-        out->Sprintf(kLodFormat, RawSlot<kBaseNameSlot, const char *>(object), lod);
+        out->Sprintf(kLodFormat, reinterpret_cast<nTSSG::cIObject *>(object)->GetName(), lod);
         if (cres) out->mString.append(kCres, 5);
     }
     return out;
@@ -492,21 +492,23 @@ void CollectSubsetNames(cICompositionTreeNode *node, SubsetNameSet *names)
     ShapeList shapes;
     CollectChildShapes(node, &shapes);
     for (const fx::CountedRef<cIShape> &entry : shapes) {
-        cIGZUnknown *const geometry = static_cast<cIGZUnknown *>(GeometryOf(entry.Get()));
+        cIGeometryNode *const geometry = GeometryOf(entry.Get());
         if (!geometry) continue;
         geometry->AddRef();
-        cNameRange range;
-        RawSlot<kNamesSlot, cNameRange *>(geometry, &range);
-        while (!RawSlot<kIsEqualSlot, bool>(range.mCurrent, range.mEnd)) {
+        cGeometrySubsetRange range{};
+        geometry->GetSubsetNames(&range);
+        auto *const cursor = static_cast<cIGeometryNameIterator *>(range.mCursor);
+        auto *const end = static_cast<cIGeometryNameIterator *>(range.mEnd);
+        while (!cursor->IsEqual(end)) {
             cRZString name;
-            name.Construct(RawSlot<kGetSlot, const char *>(range.mCurrent));
+            name.Construct(cursor->Get());
             names->insert(name);
             name.Destruct();
-            RawSlot<kNextSlot, uint32_t>(range.mCurrent);
+            cursor->Next();
         }
         if (range.mEnd) range.mEnd->Release();
-        if (range.mMiddle) range.mMiddle->Release();
-        if (range.mCurrent) range.mCurrent->Release();
+        if (range.mBegin) range.mBegin->Release();
+        if (range.mCursor) range.mCursor->Release();
         geometry->Release();
     }
 }

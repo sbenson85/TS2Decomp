@@ -415,9 +415,9 @@ void RunSide(bool ours, uint32_t seed)
 DIFF_TEST(GZDrawRenderToHardware_Slots, 0x8b8b70)
 {
     // Every slot (QueryInterface 0x8b82c0, AddRef 0x8b8290, Release 0x8b82a0, SetTarget 0x8b82f0, Detach 0x8b8370,
-    // GetBounds 0x8b8380, SetClip 0x8b8520, SetColors 0x8b85d0, vf8 0x8b8ab0, vf9 0x8b8af0, vf10 0x8b8b00, vf11
+    // GetBounds 0x8b8380, SetClip 0x8b8520, SetColors 0x8b85d0, SetBlendMode 0x8b8ab0, SetPremultipliedAlpha 0x8b8af0, SetTextureModulate 0x8b8b00, SetAntialias
     // 0x8b8b10, SetLineWidth 0x8b8b20, SetGradient 0x8b89c0, SetTexture 0x8b8600, ClearTextureClip 0x8b8990,
-    // SetTextureClip 0x8b89a0, vf17 0x8b8b30, vf18 0x8b8b40, vf19 0x8b8b60, ChooseRoute 0x8b8b70, DrawSpans 0x8b8c10),
+    // SetTextureClip 0x8b89a0, Flush 0x8b8b30, BeginBatch 0x8b8b40, EndBatch 0x8b8b60, ChooseRoute 0x8b8b70, DrawSpans 0x8b8c10),
     // the helpers FlushBatch 0x8baa50, ApplyClip 0x8ba660, GradientColor 0x8b8c40, DrawTriangleRoute 0x8b9e10,
     // DrawRectRoute 0x8b8d30, DrawTiles 0x8ba3a0, the constructor 0x8b8080 and the deleting destructor 0x8baf80 /
     // destructor 0x8b8140 (the last Release).

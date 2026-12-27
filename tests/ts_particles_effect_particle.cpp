@@ -99,9 +99,9 @@ AttractorSet RandomAttractors(std::mt19937 &r, uint32_t seed)
     for (unsigned i = 0; i < count; ++i) {
         cTSParticleAttractor &a = set.descriptions[i];
         a.mHasCentre = uint8_t(r() % 6);
-        a.m10 = value();
-        a.m14 = value();
-        a.m18 = value();
+        a.mForceParamX = value();
+        a.mForceParamY = value();
+        a.mForceParamZ = value();
         RandomCurve(a.mCurve, r, true);
         a.mStrength = r() % 5 == 0 ? 0.0f : tame ? Positive(r) * 2.0f : Wild(r);
         a.m30 = r() % 3 == 0 ? 0.0f : r() % 3 == 0 ? -1.0f : Positive(r);
@@ -183,7 +183,7 @@ bool __fastcall ColliderHit(FakeNode *n, void *, const cTSParticleCollider *d, c
                             Vector3 *position, Vector3 *normal)
 {
     Ev({evCollider | 5, n->id, uint32_t(state - gScratchBase), Bits(distance), Bits(vector->x), Bits(vector->y), Bits(vector->z),
-        Bits(position->x), Bits(position->y), Bits(position->z), Bits(d->m50)});
+        Bits(position->x), Bits(position->y), Bits(position->z), Bits(d->mKillChance)});
     const bool hit = gHit() % 4 != 0;
     if (hit) *normal = {Tame(gHit) / 1024.0f, Tame(gHit) / 1024.0f, Tame(gHit) / 1024.0f};
     return hit;
@@ -224,17 +224,17 @@ void RandomSweep(Sweep &s, std::mt19937 &r, const Vector3 &velocity)
         d.m44 = Tame(r);
         const float lengthSquared = fx::Add(fx::Add(fx::Mul(velocity.x, velocity.x), fx::Mul(velocity.y, velocity.y)), fx::Mul(velocity.z, velocity.z));
         switch (r() % 7) {
-        case 0: d.m48 = 0.0f; break;
-        case 1: d.m48 = Positive(r) * 0.1f; break;
-        case 2: d.m48 = lengthSquared; break;
-        case 3: d.m48 = std::nextafter(lengthSquared, 1e30f); break;
-        case 4: d.m48 = std::nextafter(lengthSquared, 0.0f); break;
-        case 5: d.m48 = std::bit_cast<float>(0x7fc00002u); break;
-        default: d.m48 = Positive(r) * 20.0f; break;
+        case 0: d.mDrag = 0.0f; break;
+        case 1: d.mDrag = Positive(r) * 0.1f; break;
+        case 2: d.mDrag = lengthSquared; break;
+        case 3: d.mDrag = std::nextafter(lengthSquared, 1e30f); break;
+        case 4: d.mDrag = std::nextafter(lengthSquared, 0.0f); break;
+        case 5: d.mDrag = std::bit_cast<float>(0x7fc00002u); break;
+        default: d.mDrag = Positive(r) * 20.0f; break;
         }
-        d.m50 = chances[r() % std::size(chances)];
-        d.m54 = texts[r() % std::size(texts)];
-        d.m6C = texts[r() % std::size(texts)];
+        d.mKillChance = chances[r() % std::size(chances)];
+        d.mHitEffect = texts[r() % std::size(texts)];
+        d.mKillEffect = texts[r() % std::size(texts)];
         s.states.push_back({reinterpret_cast<cIGZUnknown *>(&gColliders[r() % 4]), &d, uint32_t(r() % 40)});
     }
     s.haveKeep = r() % 4 != 0;
@@ -952,10 +952,10 @@ DIFF_TEST(Particles_Init, kInit)
             case 2: d.mSourceRing = -0.0f; break;
             default: d.mSourceRing = -Positive(r); break;
             }
-            d.m38 = tame3();
-            d.m44 = tame3();
-            if (r() % 6 == 0) d.m38 = {0.0f, 0.0f, 0.0f}; // the tiny-length velocity (a zero box, unless a flag takes the position)
-            if (r() % 6 == 0) d.m44 = d.m38;
+            d.mDirectionMin = tame3();
+            d.mDirectionMax = tame3();
+            if (r() % 6 == 0) d.mDirectionMin = {0.0f, 0.0f, 0.0f}; // the tiny-length velocity (a zero box, unless a flag takes the position)
+            if (r() % 6 == 0) d.mDirectionMax = d.mDirectionMin;
             d.mEmitVolume = {r() % 6 == 0 ? 0.0f : Tame(r), Tame(r)};
             switch (r() % 5) {
             case 0: d.mBomb = 0.0f; break;
@@ -1012,7 +1012,7 @@ DIFF_TEST(Particles_Init, kInit)
             if (r() % 10 == 0) {
                 d.mPath.mPoints.clear();
                 d.mFlags &= ~uint64_t(0x40);
-                d.m38 = d.m44 = {std::bit_cast<float>(0x2f03126fu), 0.0f, 0.0f};
+                d.mDirectionMin = d.mDirectionMax = {std::bit_cast<float>(0x2f03126fu), 0.0f, 0.0f};
                 tinyEdge = true;
             } else if (r() % 10 == 0) {
                 d.mPath.mPoints.clear();
@@ -1060,7 +1060,7 @@ DIFF_TEST(Particles_Init, kInit)
                         cover.bomb += !(d.mBomb == 0.0f);
                         cover.bombNan += d.mBomb != d.mBomb;
                         cover.bombCentre += d.mBombCentre.x == 0.0f && d.mBombCentre.y == 0.0f && d.mBombCentre.z == 0.0f;
-                        cover.tiny += d.m38.x == 0.0f && d.m38.y == 0.0f && d.m38.z == 0.0f && d.m44.x == 0.0f && !(low & 0x40);
+                        cover.tiny += d.mDirectionMin.x == 0.0f && d.mDirectionMin.y == 0.0f && d.mDirectionMin.z == 0.0f && d.mDirectionMax.x == 0.0f && !(low & 0x40);
                     }
                 }
                 cover.axis += (high & 0x20) != 0;

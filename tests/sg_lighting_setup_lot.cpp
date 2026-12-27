@@ -14,13 +14,15 @@
 // byte 0xffde34 is drawn (saved and restored). The two builders, SelectTimeOfDayLightSet (0x2e4480: a stand-in of this
 // file, tag 15), the lerp set's Construct 0x3c0ec0 and SetKeys 0x3c2e30 are stood in on both sides (tests/
 // sg_lighting_fakes.h's): each logs its receiver and words. Every fake logs the manager's members the code changes around
-// it: the references (by identity), mSunMode, mSunShadows, mSunMapDirty, mDirty, mFlag81, mFlag83 and the grid words.
+// it: the references (by identity), mSunMode, mSunShadows, mSunMapDirty, mDirty, mBuilt, mLightingChanged and the grid words.
 // The image's operator new / delete (0x824632 / 0x824624) are ours on both sides.
 //
 // Compared: the fakes' log, every word of the manager, the references' counts, the new lerp sets, the byte 0xffde34 and the
 // heap blocks and bytes each side allocated; at the x87's 53-bit and 24-bit precision.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "fp_mode_draw.h"
 #include "sg_lighting_fakes.h"
 
 #include "rz/cRZString.h"
@@ -154,11 +156,20 @@ void *DrawRef(std::mt19937 &gen, uint32_t nullOdds) { return gen() % nullOdds ? 
 float ScaleFloat(std::mt19937 &gen)
 {
     static const float kEdges[] = {1.0f,  2.0f,  0.5f, 3.0f, 7.0f,    10.0f,   0.1f,   -1.0f,
-                                   -3.0f, 0.0f,  -0.0f, 1e-30f, 1e30f, 1e-38f, 3e38f, 65536.0f};
-    switch (gen() % 4) {
+                                   -3.0f, 0.0f,  -0.0f, 1e-30f, 1e30f, 1e-38f, 3e38f, 65536.0f,
+                                   // lane 261121c: quotients in the float denormals (rounded twice at 24-bit) and past
+                                   // the float range from a denormal
+                                   3.4028235e38f, 2.5e38f, -1.2e38f, 1.7014118e38f, 1e-39f, -3e-41f, 1.4e-45f};
+    switch (gen() % 5) {
     case 0: return kEdges[gen() % std::size(kEdges)];
     case 1: return Wide(gen, 100.0f);
     case 2: return float(1 + gen() % 300) * 0.25f;
+    case 4: { // 2^126 to 2^128, any significand: the reciprocal in the float denormals (lane 261121c)
+        const uint32_t bits = (gen() & 0x80000000u) | ((253u + gen() % 2) << 23) | (gen() & 0x7fffffu);
+        float v;
+        std::memcpy(&v, &bits, 4);
+        return v;
+    }
     default: return Nice(gen, 50.0f);
     }
 }
@@ -243,7 +254,7 @@ Blob Snapshot(const SavedGlobals &globals, long long blocks, long long bytes)
 struct Stands {
     lightfx::Builders builders;
     shape::StandIn select{0x2e4480u, &cLightingManager::SelectTimeOfDayLightSet, &SelectStand};
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&lightfx::StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&lightfx::StandSystem)};
     shape::StandIn construct{0x3c0ec0u, &cLerpLightSet::Construct, &lightfx::LerpConstruct};
     shape::StandIn setKeys{0x3c2e30u, &cLerpLightSet::SetKeys, &lightfx::LerpSetKeys};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
@@ -287,8 +298,16 @@ DIFF_TEST(sg_lighting_load_setup, 0x2d10b0)
         gLog.clear();
         ctx.Mark(side ? "ours" : "original");
         difftest::AllocationCounter heap;
-        if (side == 0) original(lot::gManager, sceneManager);
-        else lot::Manager()->SetupLot(sceneManager);
+        {
+            // Lane 261121c: under a drawn x87 precision, x87 rounding and MXCSR rounding (tests/fp_mode_draw.h).
+            std::mt19937 modeGen(draw * 2246822519u + 0x2d10b0u);
+            fpmode::Draw modes(modeGen);
+            if (side == 0) original(lot::gManager, sceneManager);
+            else lot::Manager()->cLightingManager::SetupLot(static_cast<nTSSG::cISceneManager *>(sceneManager));
+            unsigned x87 = 0;
+            __control87_2(0, 0, &x87, nullptr);
+            gLog.push_back(0xf9f9), gLog.push_back(x87), gLog.push_back(_mm_getcsr() & ~0x3fu);
+        }
         heap.Stop();
         Blob outcome = lot::Snapshot(scope.globals, heap.Blocks(), heap.Bytes());
         for (uint32_t i = 0; i < gNewLerpCount && i < std::size(gNewLerps); ++i) ::operator delete(gNewLerps[i]);

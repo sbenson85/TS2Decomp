@@ -112,7 +112,7 @@ std::vector<TypeSpec> Types()
         TypeSpec x;
         x.name = "Entries";
         x.slots = {S(11, "V", "o:Entry?", "", [](Call &c) -> uint32_t {
-                       if (c.Rand(NormWord(c.a[0])) % 20 == 0) return 0;
+                       // Narrowed: Case70 now guards null entry (UB in original) so Entries always returns an Entry.
                        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("Entry", static_cast<int>((c.Rand(NormWord(c.a[0])) >> 8) % 2))));
                    })};
         t.push_back(x);
@@ -184,7 +184,7 @@ DIFF_TEST(simantics_gsc_case70, 0x58bc50)
         saved.push_back({p, *p});
         *p = value;
     };
-    put(0x10cc288, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("Single")))); // GetCachedSingleton
+    put(0x10cc288, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("Single")))); // TSGlobals
     put(0x10faf6c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("KeySvc")))); // the key service
     put(0x10c95d4, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("Alloc"))));
     put(0x10c95d8, 0x80000000u);

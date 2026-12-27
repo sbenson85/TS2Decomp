@@ -49,4 +49,19 @@ void __cdecl Matrix4FromRotationScaleTranslation(const float *rotation, const fl
 // the original's.
 float *__cdecl EulerAnglesToMatrix3(float *out, float x, float y, float z);
 
+// 0x1a7400 (__cdecl: out, m; returns out; lane 261126e): EulerAnglesToMatrix3's inverse. With cy = float(sqrt(m0 m0 +
+// m3 m3)), y = atan2(-m6, cy); above the gimbal threshold (0x37480000, about 1.19e-5) x = atan2(m7, m8) and
+// z = atan2(m3, m0), otherwise x = atan2(-m5, m4) and z = 0. Each atan2 is the CRT's on the x87, of the floats widened to
+// double, narrowed to float. Stored in the order y, x, z (an aliased `out` sees them).
+float *__cdecl Matrix3ToEulerAngles(float *out, const float *m);
+
+// 0x1a77c0 (__cdecl: out, q; returns out; lane 261126e): the quaternion's Euler angles, by QuaternionToMatrix into a
+// local 3x3 and Matrix3ToEulerAngles of it.
+float *__cdecl QuaternionToEulerAngles(float *out, const float *q);
+
+// 0x1a72c0 (__cdecl: out, angles; returns out; lane 261126i): the quaternion (x, y, z, w) of three Euler angles (radians,
+// the same convention as EulerAnglesToMatrix3). With h = angle * 0.5f and c, s = float(cos / sin(double(h))):
+// x = cy sx cz - sy cx sz, y = sy cx cz + cy sx sz, z = cy cx sz - sy sx cz, w = sy sx sz + cy cx cz. Stored y, x, z, w.
+float *__cdecl EulerAnglesToQuaternion(float *out, const float *angles);
+
 } // namespace nGZCompGeom

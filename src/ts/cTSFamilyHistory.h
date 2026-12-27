@@ -34,35 +34,35 @@ static_assert(sizeof(FamilyHistoryTextVector) == 12, "FamilyHistoryTextVector la
 // One snapshot (0x54 bytes). Copying is the game's: zero everything, then assign (fields, then the texts when they
 // are another vector); there is no move, so std::vector copies on reallocation and erase, as the game's does.
 struct FamilyHistoryEntry {
-    int16_t words[8];          // +0x00
-    int32_t value10;           // +0x10 (16-bit before stream version 0x29)
-    int32_t value14;           // +0x14 (16-bit before stream version 0x29)
-    int16_t word18;            // +0x18
-    int16_t word1A;            // +0x1a
-    int32_t values1C[6];       // +0x1c..+0x30 (16-bit at stream version 0)
-    int32_t value34;           // +0x34
-    int32_t value38;           // +0x38
-    int16_t word3C;            // +0x3c (from version 0x4e)
-    int16_t word3E;            // +0x3e (from version 0x4e)
-    uint8_t flag40;            // +0x40 (from version 0x4e; 0/1 when read, written as != 0)
-    uint8_t flag41;            // +0x41
-    uint8_t flag42;            // +0x42
-    uint8_t pad43;
-    FamilyHistoryTextVector texts; // +0x44 (from version 0x4e)
-    int16_t word50;            // +0x50
-    uint16_t pad52;
+    int16_t words[8];               // +0x00 (Lot#, #Members, #Adult Males/Females, #Kid Males/Females, #Workers, #Objects)
+    int32_t objectsValue;           // +0x10 (16-bit before stream version 0x29)
+    int32_t architectureValue;      // +0x14 (16-bit before stream version 0x29)
+    int16_t houseSquareFeet;        // +0x18
+    int16_t houseSize;              // +0x1a
+    int32_t budgetValues[6];        // +0x1c..+0x30 ($Income..$Misc; 16-bit at v0)
+    int32_t archSpend;              // +0x34 ($Arch)
+    int32_t funds;                  // +0x38 ($Funds)
+    int16_t maxAspirationScore;     // +0x3c (from version 0x4e)
+    int16_t minAspirationScore;     // +0x3e (from version 0x4e)
+    uint8_t agingTurnedOn;          // +0x40 (from version 0x4e; 0/1 when read, written as != 0)
+    uint8_t freeWillTurnedOn;       // +0x41
+    uint8_t onCommunityLot;         // +0x42
+    uint8_t padAfterFlags;
+    FamilyHistoryTextVector texts;  // +0x44 (from version 0x4e; Cheats Used)
+    int16_t friendCount;            // +0x50 (#Friends)
+    uint16_t padEnd;
 
     FamilyHistoryEntry();
     FamilyHistoryEntry(const FamilyHistoryEntry &other);
     FamilyHistoryEntry &operator=(const FamilyHistoryEntry &other);
     ~FamilyHistoryEntry() = default;
 
-    uint8_t Read(void *stream);        // 0x49f650 (__thiscall, ret 4)
-    uint8_t Write(void *stream) const; // 0x4a0f50 (__thiscall, ret 4)
+    uint8_t Read(ifaces::cIGZIStream *stream);        // 0x49f650 (__thiscall, ret 4)
+    uint8_t Write(ifaces::cIGZOStream *stream) const; // 0x4a0f50 (__thiscall, ret 4)
 };
 static_assert(sizeof(FamilyHistoryEntry) == 0x54, "FamilyHistoryEntry layout");
 static_assert(offsetof(FamilyHistoryEntry, texts) == 0x44, "FamilyHistoryEntry texts");
-static_assert(offsetof(FamilyHistoryEntry, word50) == 0x50, "FamilyHistoryEntry word50");
+static_assert(offsetof(FamilyHistoryEntry, friendCount) == 0x50, "FamilyHistoryEntry friendCount");
 
 using FamilyHistoryEntryVector = std::vector<FamilyHistoryEntry>;
 // What slot 7 appends to: the same entries in an allocator-service vector.

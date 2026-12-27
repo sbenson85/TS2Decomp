@@ -4,9 +4,9 @@
 // its own (slot 3), and cWorldDB's Load builds one; all three through the constructor 0x813b30, the only code that stores
 // the vtable 0xe050a8 besides the destructor.
 //
-// Layout (0x20 bytes): +0 the vtable, +4 the reference count, +8 the table word (the key the pattern catalog files the
-// names under; cWorldDB::Init sets 1, the constructor leaves it as it was), +0xc a byte (the constructor 1, cWorldDB::Init 0:
-// whether id 0 can be handed out), +0x10 name -> {id, use count} (node 0x1c), +0x18 id -> name (node 0x18). The names are
+// Layout (0x20 bytes): +0 the vtable, +4 the reference count, +8 the table key (the key the pattern catalog files the
+// names under; cWorldDB::Init sets 1, the constructor leaves it as it was), +0xc whether id 0 can be handed out (the
+// constructor 1, cWorldDB::Init 0), +0x10 name -> {id, use count} (node 0x1c), +0x18 id -> name (node 0x18). The names are
 // the catalog's own strings (pointers, never copied); they are ordered null first, then by _stricmp.
 //
 // Record (class id 0xcac4fc40): u32 class id (the object's own slot 5), u32 version 1, GZStr "cStringMap", s32 entry count,
@@ -62,18 +62,21 @@ public:
     virtual uint16_t IdOf(const char *name);
     // Slot 8, 0x816050: the id's name (the id by address), null for none.
     virtual const char *NameOf(const uint16_t *id);
-    // Slot 9, 0x816680: the next id to hand out. Starts at 0 (the byte set) or 1, then walks the ids in order while
+    // Slot 9, 0x816680: the next id to hand out. Starts at 0 (mAllowZeroId set) or 1, then walks the ids in order while
     // each is at most the candidate, adding one per id: the first gap only when the ids from the start are dense.
     virtual uint16_t NextId();
 
+    void AddUse(const char *name);    // 0x814b40: one more use of the name (a new name takes NextId)
+    void RemoveUse(const char *name); // 0x8176e0: one use fewer; the last use forgets the name and its id
+
     uint32_t mRefCount = 0;                                    // +4
-    uint32_t mWord8;                                           // +8: the catalog's table (never set by the constructor)
-    uint8_t mByteC = 1;                                        // +0xc
+    uint32_t mTableKey;                                        // +8: the catalog's table (never set by the constructor)
+    uint8_t mAllowZeroId = 1;                                  // +0xc: NextId may start at 0
     std::map<const char *, PatternUse, PatternNameLess> mUses; // +0x10
     std::map<uint16_t, const char *> mNames;                   // +0x18
 };
-static_assert(sizeof(cStringMap) == 0x20 && offsetof(cStringMap, mRefCount) == 4 && offsetof(cStringMap, mWord8) == 8);
-static_assert(offsetof(cStringMap, mByteC) == 0xc && offsetof(cStringMap, mUses) == 0x10 && offsetof(cStringMap, mNames) == 0x18);
+static_assert(sizeof(cStringMap) == 0x20 && offsetof(cStringMap, mRefCount) == 4 && offsetof(cStringMap, mTableKey) == 8);
+static_assert(offsetof(cStringMap, mAllowZeroId) == 0xc && offsetof(cStringMap, mUses) == 0x10 && offsetof(cStringMap, mNames) == 0x18);
 
 // The hooks' entry points: `this` is a table with the game's vtable or ours; each calls our member without virtual
 // dispatch (Construct builds ours in place).
@@ -87,6 +90,8 @@ struct cStringMapAdapters {
     static uint16_t __fastcall IdOf(Self *self, void *, const char *name);
     static const char *__fastcall NameOf(Self *self, void *, const uint16_t *id);
     static uint16_t __fastcall NextId(Self *self, void *);
+    static void __fastcall AddUse(Self *self, void *, const char *name);
+    static void __fastcall RemoveUse(Self *self, void *, const char *name);
 };
 
 } // namespace nTSWorld

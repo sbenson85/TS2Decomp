@@ -1,9 +1,9 @@
 #include "gz/cGZBuffer.h"
 
-#include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
 #include "gz/GZConvertPixels.h"
+#include "ifaces/cIGZGraphicSystem.h"
+#include "gz/cIGZDrawContextEngine.h" // cIGZBufferHardwareCache
 #include "gz/cRZCursor.h" // GetGraphicSystem
 #include "rz/RZFastFixedAllocators.h"
 
@@ -28,24 +28,49 @@ uint32_t OutCode(int32_t x, int32_t y, int32_t left, int32_t top, int32_t right,
     return code;
 }
 
+// The pixel memory is a byte array (new uint8_t[]): 16-bit and 32-bit pixels are stored into it byte-wise, the way a
+// copy of the value would be.
+void StoreWord(uint8_t *at, uint16_t value) { std::memcpy(at, &value, sizeof value); }
+void StoreDword(uint8_t *at, uint32_t value) { std::memcpy(at, &value, sizeof value); }
+
 // Row fills of FillRect: `count` 16-bit / 32-bit copies of `value` from `row` on (the image's helpers 0x1b2ccf and
 // 0x1b2d0a do the same with rep stosd).
-void FillWords(uint16_t *row, uint16_t value, uint32_t count)
+void FillWords(uint8_t *row, uint16_t value, uint32_t count)
 {
-    for (uint32_t i = 0; i < count; ++i) row[i] = value;
+    for (uint32_t i = 0; i < count; ++i) StoreWord(row + i * sizeof value, value);
 }
-void FillDwords(uint32_t *row, uint32_t value, uint32_t count)
+void FillDwords(uint8_t *row, uint32_t value, uint32_t count)
 {
-    for (uint32_t i = 0; i < count; ++i) row[i] = value;
+    for (uint32_t i = 0; i < count; ++i) StoreDword(row + i * sizeof value, value);
 }
 
 // The graphics service's interface the display mode comes from, and what its slot 15 fills (five dwords; the first is a
-// bit field whose low six bits are the colour depth). The original builds the request with bit 6 set, bits 0..5, 7 and 8
-// clear, and leaves bits 9..31 as the stack had them (`and eax, 0xfffffe40; or eax, 0x40`); ours clears them.
+// bit field whose low six bits are the colour depth). The request asks with bit 6 set and bits 0..5, 7 and 8 clear; the
+// original leaves bits 9..31 uninitialised, ours clears them.
 constexpr uint32_t kDisplayDriverIid = 0xc47b747c;
 struct DisplayModeRequest {
     uint32_t bits;
     uint32_t words[4];
+};
+
+// iid 0xc47b747c is a dead path: the constant occurs only in InitPixelFormat and nothing in the game answers it
+// (cGraphicSystemDX does not either). Only slot 15, which cGZBuffer::InitPixelFormat would call to fill a
+// DisplayModeRequest, is known; slots 3..14 only put GetDisplayMode at slot 15.
+class cIUnidentifiedDisplayDriver : public cIGZUnknown {
+public:
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void UnidentifiedSlot9() = 0;
+    virtual void UnidentifiedSlot10() = 0;
+    virtual void UnidentifiedSlot11() = 0;
+    virtual void UnidentifiedSlot12() = 0;
+    virtual void UnidentifiedSlot13() = 0;
+    virtual void UnidentifiedSlot14() = 0;
+    virtual void GetDisplayMode(DisplayModeRequest *mode) = 0; // slot 15
 };
 
 } // namespace
@@ -87,7 +112,8 @@ cGZBuffer::~cGZBuffer()
 void *cGZBuffer::operator new(size_t size)
 {
     if (size != kSize) return ::operator new(size);
-    return reinterpret_cast<RZFixedAllocatorBase *>(&ts2_rva_105f82c)->Alloc();
+    // Qualified, so the pool's members are called directly (not through its table), as the original's are.
+    return Pool().rz::cRZFastFixedAllocator2Common::Alloc();
 }
 
 void cGZBuffer::operator delete(void *block, size_t size)
@@ -96,7 +122,7 @@ void cGZBuffer::operator delete(void *block, size_t size)
         ::operator delete(block);
         return;
     }
-    reinterpret_cast<RZFastFixed0x54 *>(&ts2_rva_105f82c)->Free(block);
+    Pool().rz::cRZFastFixedAllocator2<kSize>::Free(block);
 }
 
 cIGZBuffer *cGZBuffer::Create()
@@ -251,10 +277,9 @@ bool cGZBuffer::FillRect(uint32_t value, const cGZRect *rect, const cGZRect *cli
     const uint32_t left = static_cast<uint32_t>(target.left);
     switch (mColorType.bits) {
     case 16: {
-        uint8_t *pixels = mPixels;
         const uint32_t pitch = GetColorSurfaceStride() >> 1; // in pixels
-        uint16_t *row = reinterpret_cast<uint16_t *>(pixels) + (top * pitch + left);
-        for (uint32_t y = top; y < bottom; ++y, row += pitch) FillWords(row, static_cast<uint16_t>(value), count);
+        uint8_t *row = mPixels + (top * pitch + left) * 2;
+        for (uint32_t y = top; y < bottom; ++y, row += pitch * 2) FillWords(row, static_cast<uint16_t>(value), count);
         break;
     }
     case 8: {
@@ -265,10 +290,9 @@ bool cGZBuffer::FillRect(uint32_t value, const cGZRect *rect, const cGZRect *cli
         break;
     }
     case 32: {
-        uint8_t *pixels = mPixels;
         const uint32_t pitch = GetColorSurfaceStride() >> 2; // in pixels
-        uint32_t *row = reinterpret_cast<uint32_t *>(pixels) + (top * pitch + left);
-        for (uint32_t y = top; y < bottom; ++y, row += pitch) FillDwords(row, value, count);
+        uint8_t *row = mPixels + (top * pitch + left) * 4;
+        for (uint32_t y = top; y < bottom; ++y, row += pitch * 4) FillDwords(row, value, count);
         break;
     }
     default: break; // 24 bits and others: nothing is written, but the buffer counts as changed
@@ -316,8 +340,7 @@ void cGZBuffer::SetTransparency(uint32_t colour)
 {
     mFlags |= kFlagTransparent;
     mTransparentColour = colour;
-    // The cache's slot 9 takes no arguments: the colour is not passed on.
-    if (mHardwareCache) VirtualCall<void(__thiscall *)(cIGZUnknown *), 9>(mHardwareCache);
+    if (mHardwareCache) mHardwareCache->Invalidate(); // the colour is not passed on
 }
 
 bool cGZBuffer::GetTransparency()
@@ -344,7 +367,7 @@ bool cGZBuffer::GetTransparentColor(uint32_t *colour)
 void cGZBuffer::RemoveTransparency()
 {
     mFlags &= ~kFlagTransparent;
-    if (mHardwareCache) VirtualCall<void(__thiscall *)(cIGZUnknown *), 9>(mHardwareCache);
+    if (mHardwareCache) mHardwareCache->Invalidate();
 }
 
 bool cGZBuffer::DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t colour, int32_t thickness)
@@ -400,26 +423,26 @@ bool cGZBuffer::DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_
         // One pixel per step, at the buffer's own depth (by bits per pixel; any other depth draws nothing).
         const uint32_t bitsPerPixel = GetBitsPerPixel();
         if (bitsPerPixel != 8 && bitsPerPixel != 16 && bitsPerPixel != 24 && bitsPerPixel != 32) return true;
-        const uint32_t stride = GetColorSurfaceStride();
-        uintptr_t row = reinterpret_cast<uintptr_t>(bits) + stride * static_cast<uint32_t>(y0);
+        const ptrdiff_t stride = static_cast<ptrdiff_t>(GetColorSurfaceStride());
+        uint8_t *row = bits + stride * y0;
         for (; count >= 1; --count) {
-            const uintptr_t at = row + static_cast<uint32_t>(x) * (bitsPerPixel >> 3);
+            uint8_t *const at = row + x * static_cast<ptrdiff_t>(bitsPerPixel >> 3);
             switch (bitsPerPixel) {
-            case 8: *reinterpret_cast<uint8_t *>(at) = static_cast<uint8_t>(colour); break;
-            case 16: *reinterpret_cast<uint16_t *>(at) = colour16; break;
+            case 8: *at = static_cast<uint8_t>(colour); break;
+            case 16: StoreWord(at, colour16); break;
             case 24:
-                reinterpret_cast<uint8_t *>(at)[0] = static_cast<uint8_t>(colour);
-                reinterpret_cast<uint8_t *>(at)[1] = static_cast<uint8_t>(colour >> 8);
-                reinterpret_cast<uint8_t *>(at)[2] = static_cast<uint8_t>(colour >> 16);
+                at[0] = static_cast<uint8_t>(colour);
+                at[1] = static_cast<uint8_t>(colour >> 8);
+                at[2] = static_cast<uint8_t>(colour >> 16);
                 break;
-            default: *reinterpret_cast<uint32_t *>(at) = colour; break;
+            default: StoreDword(at, colour); break;
             }
             if (error < 0) {
-                row += stride * static_cast<uint32_t>(minorY);
+                row += stride * minorY;
                 x = Plus(x, minorX);
                 error = Plus(error, minorDelta);
             } else {
-                row += stride * static_cast<uint32_t>(stepY);
+                row += stride * stepY;
                 x = Plus(x, stepX);
                 error = Plus(error, majorDelta);
             }
@@ -430,11 +453,10 @@ bool cGZBuffer::DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_
     // Thick lines: a thickness x thickness square of 16-bit pixels per step, whatever the depth, growing from the point
     // against the line's direction on each axis (left of it when x falls, above it when y falls).
     if (count == 0) return true;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(bits);
-    const uint32_t rowBytes = static_cast<uint32_t>(pitch) * 2;
     const uint16_t rows = static_cast<uint16_t>(thickness);
-    // The end of the memory the checked squares stay before.
-    const uint32_t end = static_cast<uint32_t>(base) + static_cast<uint32_t>(height) * static_cast<uint32_t>(pitch) * 2;
+    // The size, in 16-bit pixels, of the memory the checked squares stay inside (the original compares addresses against
+    // the bits and their end).
+    const int32_t end = height * pitch;
     const int32_t margin = Minus(thickness, 1);
     // Once a square needs the checks, every later one gets them too (the original's loop stays in that branch). The clip
     // keeps every point inside [0, lastX] x [0, lastY], so only x or y below the margin starts the checks, the right-edge
@@ -451,24 +473,23 @@ bool cGZBuffer::DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_
             } else {
                 start = Minus(width, 1) < x ? Minus(width, 1) : x;
             }
-            uint32_t at = static_cast<uint32_t>(base) +
-                          2 * (static_cast<uint32_t>(y) * static_cast<uint32_t>(pitch) + static_cast<uint32_t>(start));
+            // The row's offset from the bits, in pixels: rows above or below the memory are skipped.
+            int32_t at = y * pitch + start;
             for (uint16_t r = rows; r != 0; --r) {
-                if (at >= static_cast<uint32_t>(base) && at < end) {
+                if (at >= 0 && at < end) {
                     uint32_t n;
                     if (stepX == -1) n = x < margin ? static_cast<uint32_t>(Plus(x, 1)) : static_cast<uint32_t>(thickness);
                     else n = x <= lastX ? static_cast<uint32_t>(thickness) : static_cast<uint32_t>(Minus(width, x));
-                    FillWords(reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(at)), colour16, n);
+                    FillWords(bits + at * 2, colour16, n);
                 }
-                at = stepY != -1 ? at + rowBytes : at - rowBytes;
+                at = stepY != -1 ? at + pitch : at - pitch;
             }
         } else {
-            uint32_t at = static_cast<uint32_t>(base) +
-                          2 * (static_cast<uint32_t>(y) * static_cast<uint32_t>(pitch) + static_cast<uint32_t>(x));
-            if (stepX == -1) at -= 2 * (static_cast<uint32_t>(thickness) - 1);
+            int32_t at = y * pitch + x; // in pixels from the bits
+            if (stepX == -1) at -= thickness - 1;
             for (uint16_t r = rows; r != 0; --r) {
-                FillWords(reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(at)), colour16, static_cast<uint32_t>(thickness));
-                at = stepY != -1 ? at + rowBytes : at - rowBytes;
+                FillWords(bits + at * 2, colour16, static_cast<uint32_t>(thickness));
+                at = stepY != -1 ? at + pitch : at - pitch;
             }
         }
         if (error < 0) {
@@ -610,16 +631,18 @@ cIGZUnknown *cGZBuffer::GetHardwareCache()
     return mHardwareCache;
 }
 
-bool cGZBuffer::SetHardwareCache(cIGZUnknown *cache)
+bool cGZBuffer::SetHardwareCache(cIGZUnknown *object)
 {
+    // The interface takes any object; the caches given are the draw system's (cDraw2DBufferHardwareCache).
+    auto *cache = static_cast<cIGZBufferHardwareCache *>(object);
     if (mHardwareCache) {
-        cIGZUnknown *old = mHardwareCache;
+        cIGZBufferHardwareCache *old = mHardwareCache;
         mHardwareCache = nullptr;
         old->Release();
     }
-    // The cache's slot 3 takes the buffer (and may install a cache of its own: the current one is read after it).
-    if (!VirtualCall<bool(__thiscall *)(cIGZUnknown *, cIGZBuffer *), 3>(cache, this)) return false;
-    cIGZUnknown *current = mHardwareCache;
+    // Attach may install a cache of its own: the current one is read after it.
+    if (!cache->Attach(this)) return false;
+    cIGZBufferHardwareCache *current = mHardwareCache;
     if (cache != current) {
         cache->AddRef();
         mHardwareCache = cache;
@@ -706,6 +729,8 @@ bool cGZBuffer::AllocatePixelMemory()
     InitPixelFormat();
     const uint32_t bytes = mColorType.bits >> 3;
     const uint32_t stride = (static_cast<uint32_t>(mBounds.right) * bytes + 3) & ~3u;
+    // A throwing new, as the original's (0x8c6f00 answers true whenever operator new[] returns): a failed allocation
+    // throws rather than answering false, so AllocatePixels' false path is reached only through an override.
     mPixels = new uint8_t[stride * static_cast<uint32_t>(mBounds.bottom)];
     ++mChangeCounter;
     mStride = stride;
@@ -724,16 +749,16 @@ void cGZBuffer::InitPixelFormat()
 {
     if (mColorType.format != 3 && mColorType.format != 1) return;
     // The graphics service, cached by the getter (not counted: nothing is released).
-    cIGZUnknown *graphics = reinterpret_cast<cIGZUnknown *>(GetGraphicSystem()); // 0x9c5a05, ours
+    ifaces::cIGZGraphicSystem *const graphics = GetGraphicSystem(); // 0x9c5a05, ours
     if (!graphics) {
         mColorType.format = 5;
         mColorType.bits = 16;
         return;
     }
-    cIGZUnknown *driver = nullptr;
+    cIUnidentifiedDisplayDriver *driver = nullptr;
     if (graphics->QueryInterface(kDisplayDriverIid, reinterpret_cast<void **>(&driver))) {
         DisplayModeRequest mode{0x40, {0, 0, 0, 0}};
-        VirtualCall<void(__thiscall *)(cIGZUnknown *, DisplayModeRequest *), 15>(driver, &mode);
+        driver->GetDisplayMode(&mode);
         const uint32_t depth = mode.bits & 0x3f;
         mColorType.bits = depth > 16 ? 32 : 16;
         mColorType.format = depth > 16 ? 9 : 7;
@@ -742,7 +767,7 @@ void cGZBuffer::InitPixelFormat()
     }
     // No display driver: the service's own colour type (slot 9, written through the result pointer it takes).
     cGZColorType type;
-    VirtualCall<cGZColorType *(__thiscall *)(cIGZUnknown *, cGZColorType *), 9>(graphics, &type);
+    graphics->GetScreenColorType(&type);
     mColorType = type;
 }
 

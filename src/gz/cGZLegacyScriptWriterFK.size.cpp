@@ -2,11 +2,11 @@
 // as the game's.
 #include "gz/cGZLegacyScriptWriter.h"
 
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZLegacyHandlers.h"
 #include "gz/cGZLegacyHandlersInternal.h" // GetGraphicSystem
 #include "gz/cGZLegacyScriptWriterInternal.h"
+#include "gz/cIGZWinBtn.h"
 #include "ifaces/cIGZWin.h"
 #include "rz/cIGZVariant.h"
 
@@ -22,7 +22,7 @@ using legacy_script::Text;
 constexpr uint32_t kOptGrpCaptionResourceProperty = 0x4a4af4ac;
 constexpr uint32_t kOptGrpBackImageProperty = 0x2b343bec;
 constexpr uint32_t kAutofitProperty = 0xdacf8f9c;
-constexpr uint32_t kOptionVisitorKind = 0x8810;
+constexpr uint32_t kButtonIid = 0x8810; // cIGZWinBtn: the option items are the group's child buttons
 constexpr uint32_t kVariantIsArray = 0x8000;
 
 // "<name>=(r,g,b) " of a native colour, through the graphics system; the bytes are the caller's.
@@ -31,9 +31,6 @@ void NativeColorAttribute(cRZString *out, const char *name, uint32_t native, uin
     GetGraphicSystem()->ConvertNativeToRGB(native, red, green, blue);
     AppendColorAttribute(out, Of(Text(name)), *red, *green, *blue);
 }
-
-// Window slot 37: `visit(kind, callback, out)` calls the callback for each child item of that kind.
-using OptionVisitor = bool(__cdecl *)(void *item, void *context);
 
 // TextEdit's flags (0x878762): mask, name, written even when the flag has its default (0x11ff). The table ends with a null name.
 constexpr LegacyFlagName kTextEditFlags[] = {
@@ -126,8 +123,30 @@ void __cdecl WriteOptGrpAttributes(cIGZWinOptGrp *face, cRZString *out)
         autofit->Release();
     }
 
-    // The option items: window slot 37 calls the original callback 0x86ea36 for each (option, optionmoveto, optionsetsize).
-    RawSlot<37, bool>(AsWin(face->GetWindow()), kOptionVisitorKind, OriginalAddress<OptionVisitor, 0x86ea36>(), out);
+    // The option items: each child button writes option, optionmoveto and optionsetsize.
+    AsWin(face->GetWindow())->VisitChildren(kButtonIid, &WriteOptionItem, out);
+}
+
+bool __cdecl WriteOptionItem(ifaces::cIGZWin *, uint32_t id, void *item, void *script)
+{
+    auto *button = static_cast<cIGZWinBtn *>(item);
+    auto *out = static_cast<cRZString *>(script);
+    if (!button) return true;
+
+    const cRZString caption(*button->GetButtonCaption());
+    uint32_t group = 0, instance = 0;
+    GetImagePairProperty(AsWin(button->GetWindow()), &group, &instance, 0);
+    int32_t imageRect[4] = {};
+    button->GetImageRect(imageRect);
+    int32_t area[4] = {};
+    AsWin(button->GetWindow())->GetArea(area);
+
+    AppendImageItemAttribute(out, Of(Text("option")), id, &caption, 0, group, instance, imageRect[0], imageRect[1],
+                             imageRect[2], imageRect[3]);
+    AppendNumberedPairAttribute(out, Of(Text("optionmoveto")), id, area[0], area[1]);
+    AppendNumberedPairAttribute(out, Of(Text("optionsetsize")), id, static_cast<int32_t>(static_cast<uint32_t>(area[2]) - static_cast<uint32_t>(area[0])),
+                                static_cast<int32_t>(static_cast<uint32_t>(area[3]) - static_cast<uint32_t>(area[1])));
+    return true;
 }
 
 void __cdecl WriteTextEditAttributes(cIGZWinTextEdit *face, cRZString *out)

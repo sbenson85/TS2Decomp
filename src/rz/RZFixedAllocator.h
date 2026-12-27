@@ -11,7 +11,7 @@
 //   the page is on the full ring.
 // The pool keeps a ring of pages with free blocks (`mCurrent` is where allocation happens) and a ring
 // of full pages (`mFull`, null when empty). Freeing a whole ring (0x1be23b) is
-// RZListNodeVisitor::VisitNodesThenHead in src/rz/RZFrameworkHelpers.h.
+// cRZFastFixedAllocator2Common::FreeRing.
 struct RZFixedPage {
     RZFixedPage *next;
     RZFixedPage *prev;
@@ -47,7 +47,10 @@ public:
     // 0x1be02b: a page became empty: unless it's the only one on its ring, unlinks it (moving the
     // current page back if it was this one) and frees it through slot 3.
     void ReleaseEmptyPage(RZFixedPage *page);
-    // 0x1be23b on both rings (the destructor's work): every page back through slot 3.
+    // 0x1be23b (__thiscall, ret 4): frees a ring through FreePage (slot 3): the pages after head along
+    // their +4 links (each link read before the page is freed), then head. Does nothing for a null head.
+    void FreeRing(RZFixedPage *head);
+    // FreeRing on both rings (the destructor's work): every page back through slot 3.
     void FreeRings();
 
     RZFixedPage *mCurrent; // +4
@@ -57,19 +60,16 @@ static_assert(sizeof(cRZFastFixedAllocator2Common) == 12, "cRZFastFixedAllocator
 
 } // namespace rz
 
-// The hook-shaped view of the same 12 bytes, for code that reaches a pool the game built (GameAddress) and calls its
-// members directly, as the original's compiler did for a global object of known type (cTSBehaviorTree, TreeFrame,
-// SimAnticsParams). Its members are the hooks' adapters: each forwards, qualified, to the class above.
+// The handle for code that reaches a pool the game built (GameAddress) and calls its members directly, as the
+// original's compiler did for a global object of known type (cTSBehaviorTree, TreeFrame, SimAnticsParams). It has no
+// data of its own: its address is a cRZFastFixedAllocator2Common's, and its members are the hooks' adapters, each
+// forwarding, qualified (so never through the object's table), to the class above.
 class RZFixedAllocatorBase {
 public:
     void *Alloc();                                  // 0x14a2d0
     void *TakeFreePage();                           // 0x1be2bc
     RZFixedPage *ReturnFullPage(RZFixedPage *page); // 0x1be31b
     void ReleaseEmptyPage(RZFixedPage *page);       // 0x1be02b
-
-    const void *mVTable;     // +0
-    RZFixedPage *mCurrent;   // +4
-    RZFixedPage *mFull;      // +8
 
     rz::cRZFastFixedAllocator2Common *Self() { return reinterpret_cast<rz::cRZFastFixedAllocator2Common *>(this); }
 };

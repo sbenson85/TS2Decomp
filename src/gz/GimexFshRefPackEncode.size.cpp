@@ -91,7 +91,8 @@ int32_t __cdecl RefPackEncode(const uint8_t *source, int32_t length, uint8_t *de
             *out++ = static_cast<uint8_t>(((bestOffset >> 3) & 0xe0) + (bestLength << 2) - 0x0c + literals);
             *out++ = static_cast<uint8_t>(bestOffset);
         } else if (bestSize == 3) {
-            *out++ = static_cast<uint8_t>(bestLength + 0x7c);
+            // three-byte match: lengths from 4 up
+            *out++ = static_cast<uint8_t>(0x80 + (bestLength - 4));
             *out++ = static_cast<uint8_t>((literals << 6) + (bestOffset >> 8));
             *out++ = static_cast<uint8_t>(bestOffset);
         } else {

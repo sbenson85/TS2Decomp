@@ -1,0 +1,4 @@
+{"iface": "cIGZLegacyImage", "slot": 9, "name": "GetWidth", "ret": "i32", "params": [], "note": "lane 261216i: the back image as cGZWinGen::Draw uses it", "source": "lane 261216i (annotate)", "lane": "261216i"}
+{"iface": "cIGZLegacyImage", "slot": 10, "name": "GetHeight", "ret": "i32", "params": [], "note": "lane 261216i: the back image as cGZWinGen::Draw uses it", "source": "lane 261216i (annotate)", "lane": "261216i"}
+{"iface": "cIGZLegacyImage", "slot": 11, "name": "GetImageRect", "ret": "void", "params": [{"name": "outRect", "type": "i32*"}], "note": "lane 261216i: the back image as cGZWinGen::Draw uses it", "source": "lane 261216i (annotate)", "lane": "261216i"}
+{"iface": "cIGZLegacyImage", "slot": 12, "name": "GetRect", "ret": "i32*", "params": [], "note": "lane 261216i: the back image as cGZWinGen::Draw uses it", "source": "lane 261216i (annotate)", "lane": "261216i"}

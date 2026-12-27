@@ -36,6 +36,9 @@ struct Stream {
     uint32_t version; // what the metadata hands out
 };
 
+// The fakes stand in for the game's stream interfaces (their vtables are built by hand below).
+template <class S> cIGZIStream *AsIn(S *s) { return reinterpret_cast<cIGZIStream *>(s); }
+template <class S> cIGZOStream *AsOut(S *s) { return reinterpret_cast<cIGZOStream *>(s); }
 template <class T> bool __fastcall GetNumber(Stream *s, void *, T *out)
 {
     *out = static_cast<T>((*s->random)());
@@ -181,16 +184,19 @@ void FillEntry(EffectEntry &e, std::mt19937 &r, uint32_t count)
         EffectComponent c;
         c.mName = kTexts[r() % 5];
         c.mType = int32_t(r() & 0xff);
-        c.mWord1c = r();
-        c.mFlags20.mByte = uint8_t(r());
-        for (uint32_t &v : c.mWords24) v = r();
-        for (uint32_t &v : c.mWords50) v = r();
-        c.mByte58 = uint8_t(r());
-        c.mByte59 = uint8_t(r());
-        for (uint32_t &v : c.mWords5c) v = r();
-        c.mHalf7c = uint16_t(r());
-        c.mHalf7e = uint16_t(r());
-        c.mWord80 = r();
+        c.mComponentFlags = r();
+        c.mPlacement.flags = uint8_t(r());
+        uint32_t placement[13];
+        for (uint32_t &word : placement) word = r();
+        std::memcpy(c.mPlacement.m, placement, sizeof(placement));
+        c.mMinDetail = uint8_t(r());
+        c.mMaxDetail = uint8_t(r());
+        for (float &value : c.mBlend) value = std::bit_cast<float>(r());
+        c.mDebugValue = r();
+        c.mDebugMask = r();
+        c.mChoiceGroup = uint16_t(r());
+        c.mChoiceWeight = uint16_t(r());
+        c.mWeight = std::bit_cast<float>(r());
         c.mIndex = int32_t(r());
         e.mComponents.push_back(c);
     }
@@ -208,6 +214,34 @@ struct NoGameAtexit {
 };
 
 } // namespace
+
+DIFF_TEST(EffectRecord_ComponentDefaults, 0xbf99f0)
+{
+    using Construct = EffectComponent *(__cdecl *)(EffectComponent *, size_t, void *);
+    const auto construct = ctx.Original<Construct>(0xbf99f0);
+    std::allocator<EffectComponent> allocator;
+    for (size_t count = 0; count <= 8; ++count) {
+        EffectComponent *image = allocator.allocate(count + 1);
+        EffectComponent *ours = allocator.allocate(count + 1);
+        const size_t bytes = (count + 1) * sizeof(EffectComponent);
+        std::memset(image, 0xcd, bytes);
+        std::memset(ours, 0xcd, bytes);
+        auto *end = construct(image, count, &allocator);
+        std::uninitialized_value_construct_n(ours, count);
+        Log expected, actual;
+        for (size_t index = 0; index < count; ++index) {
+            PushComponent(expected, image[index]);
+            PushComponent(actual, ours[index]);
+        }
+        if (end != image + count || expected != actual || std::memcmp(image + count, ours + count, sizeof(EffectComponent)))
+            ctx.Fail("value construction of %zu effect components", count);
+        std::destroy_n(image, count);
+        std::destroy_n(ours, count);
+        allocator.deallocate(image, count + 1);
+        allocator.deallocate(ours, count + 1);
+        ++ctx.cases;
+    }
+}
 
 DIFF_TEST(EffectRecord_Read, 0xbf9da0)
 {
@@ -238,7 +272,7 @@ DIFF_TEST(EffectRecord_Read, 0xbf9da0)
             {
                 difftest::AllocationCounter counter;
                 if (side == 0) original(&stream, version, entry.get());
-                else Res::ReadEffect(&stream, version, entry.get());
+                else Res::ReadEffect(AsIn(&stream), version, entry.get());
                 counter.Stop();
                 b.push_back(uint32_t(counter.Blocks()));
                 b.push_back(uint32_t(counter.Bytes()));
@@ -268,7 +302,7 @@ DIFF_TEST(EffectRecord_Write, 0xbf9ee0)
             Stream stream{tables.out, nullptr, 0};
             gLog.clear();
             if (side == 0) original(&stream, entry.get());
-            else Res::WriteEffect(&stream, entry.get());
+            else Res::WriteEffect(AsOut(&stream), entry.get());
             blobs[side] = gLog;
             gLog.clear();
         }

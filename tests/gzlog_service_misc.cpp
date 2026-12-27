@@ -30,7 +30,7 @@ constexpr uint32_t kAddFormatter = 0xc9cb65, kAddFilter = 0xc9caf5;
 constexpr uint32_t kFrameworkGlobal = 0x10c9378;
 constexpr uint32_t kLevelGlobals[7] = {0x1085d94, 0x1085d6c, 0x1085d74, 0x1085d7c, 0x1085d84, 0x1085d8c, 0x1085d64}; // levels 0, 2, 3, 4, 5, 6, 7
 constexpr int kLevelOfGlobal[7] = {0, 2, 3, 4, 5, 6, 7};
-constexpr size_t kSub = cLogService::kServiceSubobjectOffset;
+constexpr size_t kSub = kServiceFace;
 
 std::vector<std::string> gLog;
 const uint8_t *gBase = nullptr;
@@ -105,9 +105,9 @@ DIFF_TEST(GZLog_LevelName, kLevelName)
         for (uint32_t g : kLevelGlobals) globals.Set(g, kLevelTexts[rng() % kLevelTextCount]);
         for (int32_t level : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 0x7fffffff, static_cast<int32_t>(0x80000000), 0x100, 0x102}) {
             ++ctx.cases;
-            const char *ra = original(level), *rb = LevelName(level);
+            const char *ra = original(level), *rb = cService::LevelText(level);
             if (ra != rb) ctx.Fail("level %d: %p vs %p", level, static_cast<const void *>(ra), static_cast<const void *>(rb));
-            const char *sa = slot(nullptr, level), *sb = ServiceLevelName(nullptr, nullptr, level);
+            const char *sa = slot(nullptr, level), *sb = cServiceAdapters::LevelName(Face(nullptr), nullptr, level);
             if (sa != sb || sa != ra) ctx.Fail("level %d: slot %p / %p", level, static_cast<const void *>(sa), static_cast<const void *>(sb));
         }
     }
@@ -132,8 +132,8 @@ DIFF_TEST(GZLog_ParseLevelName, kParseLevel)
         }
         const char *argument = round % 17 == 0 ? nullptr : text.c_str();
         ++ctx.cases;
-        int32_t ra = original(argument), rb = ParseLevelName(argument);
-        int32_t sa = slot(nullptr, argument), sb = ServiceParseLevelName(nullptr, nullptr, argument);
+        int32_t ra = original(argument), rb = cService::ParseLevelText(argument);
+        int32_t sa = slot(nullptr, argument), sb = cServiceAdapters::ParseLevelName(Face(nullptr), nullptr, argument);
         if (ra != rb || sa != ra || sb != ra) ctx.Fail("\"%s\": %d / %d / slot %d / %d", argument ? argument : "(null)", ra, rb, sa, sb);
     }
 }
@@ -143,14 +143,15 @@ DIFF_TEST(GZLog_RecordSetLevel, kSetLevel)
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(kSetLevel);
     std::mt19937 rng(kSetLevel);
     for (int i = 0; i < 100; ++i) {
-        Pair p(cLogRecord::kSize, rng);
+        Pair p(cGZLogRecord::kSize, rng);
         uint32_t level = rng(), arg = rng();
         original(p.a, level, arg);
-        reinterpret_cast<cLogRecord *>(p.b)->SetLevel(level, arg);
+        const char *group = reinterpret_cast<const char *>(uintptr_t(arg)); // stored, never read
+        reinterpret_cast<cGZLogRecord *>(p.b)->SetLevel(static_cast<int32_t>(level), group);
         ++ctx.cases;
-        if (FirstDifference(p.a, p.b, cLogRecord::kSize) >= 0) ctx.Fail("bytes differ");
-        auto *b = reinterpret_cast<cLogRecord *>(p.b);
-        if (b->mLevel != level || b->mGroup != arg || b->mMessage != 0 || !p.CanariesIntact()) ctx.Fail("fields or canary");
+        if (FirstDifference(p.a, p.b, cGZLogRecord::kSize) >= 0) ctx.Fail("bytes differ");
+        auto *b = reinterpret_cast<cGZLogRecord *>(p.b);
+        if (b->mLevel != static_cast<int32_t>(level) || b->mGroup != group || b->mMessage != nullptr || !p.CanariesIntact()) ctx.Fail("fields or canary");
     }
 }
 
@@ -175,12 +176,12 @@ bool RecordBufferLeaked()
     return leaked;
 }
 
-uint8_t __fastcall OutAccept(FakeOut *self, void *, cLogRecord *record)
+uint8_t __fastcall OutAccept(FakeOut *self, void *, cGZLogRecord *record)
 {
-    Log("out%d.accept(level %u, arg %x, text '%s')", self->id, record->mLevel, record->mGroup, record->mText.mString.c_str());
+    Log("out%d.accept(level %u, arg %x, text '%s')", self->id, record->mLevel, record->mGroup, record->mUnidentified10.mString.c_str());
     if (self->id % 2 == 0) {
-        record->mText.mString.assign(60, 'x'); // text too long for the small buffer, so the record owns a heap block
-        gRecordBuffer = record->mText.mString.data();
+        record->mUnidentified10.mString.assign(60, 'x'); // text too long for the small buffer, so the record owns a heap block
+        gRecordBuffer = record->mUnidentified10.mString.data();
         if (!gRecordFrees) gRecordFrees.emplace(); // from here to the end of the call: was the buffer freed
     }
     return gAccept[self->id];
@@ -230,24 +231,24 @@ struct FrameworkFake {
 struct Fixture {
     Pair pair;
     std::deque<FakeOut> fakes;
-    explicit Fixture(std::mt19937 &rng, int outputs, int filters = 0, int formatters = 0) : pair(cLogService::kSize, rng)
+    explicit Fixture(std::mt19937 &rng, int outputs, int filters = 0, int formatters = 0) : pair(cService::kSize, rng)
     {
         for (int k = 0; k < outputs + filters + formatters; ++k) fakes.push_back({gOutVTable, k + 1});
         for (uint8_t *obj : {pair.a, pair.b}) {
             *reinterpret_cast<void **>(obj) = gSvcVTable;
             *reinterpret_cast<void **>(obj + kSub) = gSubVTable;
-            *reinterpret_cast<void **>(obj + offsetof(cLogService, mSignal)) = gSignalVTable;
-            *reinterpret_cast<void **>(obj + offsetof(cLogService, mThread)) = gThreadVTable;
-            *reinterpret_cast<void **>(obj + offsetof(cLogService, mLock90)) = gLockVTable;
-            auto *s = reinterpret_cast<cLogService *>(obj);
-            new (&s->mOutputs) std::vector<RefHolder>();
-            new (&s->mFilters) std::vector<RefHolder>();
-            new (&s->mFormatters) std::vector<RefHolder>();
+            *reinterpret_cast<void **>(obj + offsetof(cService, mSignal)) = gSignalVTable;
+            *reinterpret_cast<void **>(obj + offsetof(cService, mThread)) = gThreadVTable;
+            *reinterpret_cast<void **>(obj + offsetof(cService, mOutputsLock)) = gLockVTable;
+            auto *s = reinterpret_cast<cService *>(obj);
+            new (&s->mOutputs) std::remove_reference_t<decltype(s->mOutputs)>();
+            new (&s->mFilters) std::remove_reference_t<decltype(s->mFilters)>();
+            new (&s->mFormatters) std::remove_reference_t<decltype(s->mFormatters)>();
             int next = 0;
-            auto fill = [&](std::vector<RefHolder> &list, int n) {
+            auto fill = [&](auto &list, int n) {
                 for (int k = 0; k < n; ++k) {
                     void *o = &fakes[next++];
-                    list.push_back(reinterpret_cast<const RefHolder &>(o));
+                    PushRaw(list, o);
                 }
             };
             fill(s->mOutputs, outputs);
@@ -255,12 +256,12 @@ struct Fixture {
             fill(s->mFormatters, formatters);
         }
     }
-    cLogService *A() { return reinterpret_cast<cLogService *>(pair.a); }
-    cLogService *B() { return reinterpret_cast<cLogService *>(pair.b); }
+    cService *A() { return reinterpret_cast<cService *>(pair.a); }
+    cService *B() { return reinterpret_cast<cService *>(pair.b); }
     ~Fixture()
     {
         gLog.clear();
-        for (cLogService *s : {A(), B()}) {
+        for (cService *s : {A(), B()}) {
             s->mOutputs.~vector();
             s->mFilters.~vector();
             s->mFormatters.~vector();
@@ -268,7 +269,7 @@ struct Fixture {
     }
 };
 
-std::string ListSizes(cLogService *s)
+std::string ListSizes(cService *s)
 {
     return std::to_string(s->mOutputs.size()) + "/" + std::to_string(s->mOutputs.capacity()) + " " + std::to_string(s->mFilters.size()) + "/" + std::to_string(s->mFilters.capacity()) + " " +
            std::to_string(s->mFormatters.size()) + "/" + std::to_string(s->mFormatters.capacity());
@@ -290,12 +291,12 @@ DIFF_TEST(GZLog_ServiceLog, kLog)
         gAccept.assign(outputs + 1, 0);
         for (int k = 1; k <= outputs; ++k) gAccept[k] = rng() % 3 == 0 ? static_cast<uint8_t>(1 + rng() % 255) : 0;
         int32_t limit = static_cast<int32_t>(rng() % 12) - 2;
-        f.A()->mField24 = f.B()->mField24 = static_cast<uint32_t>(limit);
+        f.A()->mLevelLimit = f.B()->mLevelLimit = static_cast<uint32_t>(limit);
         int32_t level = static_cast<int32_t>(rng() % 14) - 3;
         if (i % 9 == 0) level = limit; // the boundary
         if (i % 11 == 0) level = limit + 1;
         uint32_t arg = rng();
-        globals.SetByte(cLogService::kLoggingDisabledRva, i % 5 == 0 ? static_cast<uint8_t>(1 + rng() % 255) : 0);
+        globals.SetByte(0x11074bau, i % 5 == 0 ? static_cast<uint8_t>(1 + rng() % 255) : 0);
         gBase = f.pair.a;
         gLog.clear();
         gRecordBuffer = nullptr;
@@ -307,7 +308,7 @@ DIFF_TEST(GZLog_ServiceLog, kLog)
         gLog.clear();
         gRecordBuffer = nullptr;
         gRecordFrees.reset();
-        uint8_t rb = ServiceLog(f.pair.b + kSub, nullptr, arg, level);
+        uint8_t rb = cServiceAdapters::Log(Face(f.pair.b + kSub), nullptr, reinterpret_cast<const char *>(static_cast<uintptr_t>(arg)), level);
         bool leakedB = RecordBufferLeaked();
         std::string logB = Joined();
         globals.RestoreBytes();
@@ -315,7 +316,7 @@ DIFF_TEST(GZLog_ServiceLog, kLog)
         if (ra != rb) ctx.Fail("level %d limit %d: result %u vs %u", level, limit, ra, rb);
         if (leakedA || leakedB) ctx.Fail("level %d limit %d: record text buffer not freed (%d/%d)", level, limit, leakedA, leakedB);
         if (logA != logB) ctx.Fail("level %d limit %d: calls differ: %.150s / %.150s", level, limit, logA.c_str(), logB.c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, kListRanges) >= 0) ctx.Fail("service bytes changed");
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, kListRanges) >= 0) ctx.Fail("service bytes changed");
         if (ListSizes(f.A()) != ListSizes(f.B())) ctx.Fail("lists changed");
         if (logA.find("accept") != std::string::npos) ++offered;
     }
@@ -331,20 +332,20 @@ DIFF_TEST(GZLog_ServiceInit, kInit)
     for (int i = 0; i < 100; ++i) {
         Fixture f(rng, 0);
         uint8_t flag = i % 3 == 0 ? 0 : static_cast<uint8_t>(rng());
-        f.A()->mField20 = f.B()->mField20 = flag;
+        f.A()->mRegisteredForTick = f.B()->mRegisteredForTick = flag;
         gBase = f.pair.a;
         gLog.clear();
         uint8_t ra = original(f.pair.a);
         std::string logA = Joined();
         gBase = f.pair.b;
         gLog.clear();
-        uint8_t rb = cLogServiceAdapters::Init(f.B(), nullptr);
+        uint8_t rb = cServiceAdapters::Init(f.B(), nullptr);
         std::string logB = Joined();
         ++ctx.cases;
         if (ra != rb || ra != 1) ctx.Fail("flag %u: result %u/%u", flag, ra, rb);
         if (logA != logB || (flag == 0) != (gLog.size() == 1)) ctx.Fail("flag %u: calls differ: %s / %s", flag, logA.c_str(), logB.c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, kListRanges) >= 0) ctx.Fail("flag %u: bytes differ", flag);
-        if (flag == 0 && f.B()->mField20 != 1) ctx.Fail("registered flag not set");
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, kListRanges) >= 0) ctx.Fail("flag %u: bytes differ", flag);
+        if (flag == 0 && f.B()->mRegisteredForTick != 1) ctx.Fail("registered flag not set");
     }
 }
 
@@ -366,7 +367,7 @@ DIFF_TEST(GZLog_ServiceStopOutputThread, kStop)
         ++ctx.cases;
         if (ra != rb || ra != gReleaseResult) ctx.Fail("result %x/%x, want the release's %x", ra, rb, gReleaseResult);
         if (logA != logB || gLog.size() != 4) ctx.Fail("calls differ: %s / %s", logA.c_str(), logB.c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, kListRanges) >= 0) ctx.Fail("bytes differ");
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, kListRanges) >= 0) ctx.Fail("bytes differ");
         if (f.B()->mOutputRunning != 0) ctx.Fail("running flag not cleared");
     }
 }
@@ -381,7 +382,7 @@ DIFF_TEST(GZLog_ServiceShutdown, kShutdown)
         int outputs = rng() % 4, filters = rng() % 3, formatters = rng() % 3;
         Fixture f(rng, outputs, filters, formatters);
         uint8_t flag = i % 3 == 0 ? 0 : static_cast<uint8_t>(rng());
-        f.A()->mField20 = f.B()->mField20 = flag;
+        f.A()->mRegisteredForTick = f.B()->mRegisteredForTick = flag;
         gReleaseResult = rng();
         gUnlockResult = rng();
         gBase = f.pair.a;
@@ -390,14 +391,14 @@ DIFF_TEST(GZLog_ServiceShutdown, kShutdown)
         std::string logA = Joined();
         gBase = f.pair.b;
         gLog.clear();
-        uint8_t rb = cLogServiceAdapters::Shutdown(f.B(), nullptr);
+        uint8_t rb = cServiceAdapters::Shutdown(f.B(), nullptr);
         std::string logB = Joined();
         ++ctx.cases;
         if (ra != rb || ra != 1) ctx.Fail("result %u/%u", ra, rb);
         if (logA != logB) ctx.Fail("flag %u: calls differ: %.170s / %.170s", flag, logA.c_str(), logB.c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, kListRanges) >= 0) ctx.Fail("flag %u: bytes differ", flag);
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, kListRanges) >= 0) ctx.Fail("flag %u: bytes differ", flag);
         if (ListSizes(f.A()) != ListSizes(f.B()) || f.B()->mOutputs.size() || f.B()->mFilters.size() || f.B()->mFormatters.size()) ctx.Fail("lists after: %s / %s", ListSizes(f.A()).c_str(), ListSizes(f.B()).c_str());
-        if (f.B()->mField20 != 0) ctx.Fail("flag not cleared");
+        if (f.B()->mRegisteredForTick != 0) ctx.Fail("flag not cleared");
     }
 }
 
@@ -425,7 +426,7 @@ struct NamedSetup {
     }
 } gNamedSetup;
 
-std::string StringsOf(const cLogFormatterText *f)
+std::string StringsOf(const cGZLogFormatterText *f)
 {
     std::string s = "'" + f->mName.mString + "'";
     for (const cRZString &x : f->mFormats) s += " '" + x.mString + "'";
@@ -445,17 +446,17 @@ DIFF_TEST(GZLog_ServiceAddFormatter, kAddFormatter)
         std::deque<Named> named;
         int existing = rng() % 5;
         for (int k = 0; k < existing; ++k) named.push_back({gNamedVTable, 100 + k, k % 2 ? "Default" : (k == 2 ? "Alt" : "plain")});
-        for (cLogService *s : {f.A(), f.B()})
+        for (cService *s : {f.A(), f.B()})
             for (Named &n : named) {
                 void *o = &n;
-                s->mFormatters.push_back(reinterpret_cast<const RefHolder &>(o));
+                PushRaw(s->mFormatters, o);
             }
         // The alias table and time stamp the new formatter is given (a real table, so the formatter's own
         // format slot has something to look names up in).
         auto aliasesA = std::make_unique<AliasMap>(), aliasesB = std::make_unique<AliasMap>();
         for (AliasMap *m : {aliasesA.get(), aliasesB.get()}) {
-            AddAliasText(m, nullptr, "DebugFormat", "#%r %t");
-            AddAliasText(m, nullptr, "NoPreset", "");
+            m->Add("DebugFormat", "#%r %t");
+            m->Add("NoPreset", "");
         }
         f.A()->mAliases = aliasesA.get();
         f.B()->mAliases = aliasesB.get();
@@ -466,22 +467,22 @@ DIFF_TEST(GZLog_ServiceAddFormatter, kAddFormatter)
         original(f.pair.a + kSub, name.c_str());
         std::string logA = Joined();
         gLog.clear();
-        ServiceAddFormatter(f.pair.b + kSub, nullptr, name.c_str());
+        cServiceAdapters::AddFormatter(Face(f.pair.b + kSub), nullptr, name.c_str());
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB) ctx.Fail("\"%s\": calls differ: %.150s / %.150s", name.c_str(), logA.c_str(), logB.c_str());
         if (ListSizes(f.A()) != ListSizes(f.B())) ctx.Fail("\"%s\": lists %s / %s", name.c_str(), ListSizes(f.A()).c_str(), ListSizes(f.B()).c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, {{0x60, 36}, {0xd4, 4}, {0xf8, 4}}) >= 0) ctx.Fail("service bytes changed");
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, {{0x60, 36}, {0xd4, 4}, {0xf8, 4}}) >= 0) ctx.Fail("service bytes changed");
         bool made = f.A()->mFormatters.size() > static_cast<size_t>(existing);
         if (made != f.B()->mFormatters.size() > static_cast<size_t>(existing)) ctx.Fail("\"%s\": created differently", name.c_str());
         if (made) {
             ++created;
-            auto *a = static_cast<cLogFormatterText *>(f.A()->mFormatters.back().mObject);
-            auto *b = static_cast<cLogFormatterText *>(f.B()->mFormatters.back().mObject);
+            auto *a = static_cast<cGZLogFormatterText *>(f.A()->mFormatters.back().Get());
+            auto *b = static_cast<cGZLogFormatterText *>(f.B()->mFormatters.back().Get());
             if (StringsOf(a) != StringsOf(b)) ctx.Fail("\"%s\": strings differ: %.120s / %.120s", name.c_str(), StringsOf(a).c_str(), StringsOf(b).c_str());
-            if (a->mUnknown.mRefCount != b->mUnknown.mRefCount || a->mUnknown.mRefCount != 1) ctx.Fail("\"%s\": reference counts %u/%u (want 1)", name.c_str(), a->mUnknown.mRefCount, b->mUnknown.mRefCount);
+            if (a->mRefCount != b->mRefCount || a->mRefCount != 1) ctx.Fail("\"%s\": reference counts %u/%u (want 1)", name.c_str(), a->mRefCount, b->mRefCount);
             if (a->mAliases != aliasesA.get() || b->mAliases != aliasesB.get() || a->mTimestamp != f.A()->mTimestamp || b->mTimestamp != f.B()->mTimestamp) ctx.Fail("\"%s\": table or time stamp not handed over", name.c_str());
-            if (a->mVTable != b->mVTable) ctx.Fail("vtable");
+            if (!vtpair::Same(vtpair::WordAt(a), vtpair::WordAt(b))) ctx.Fail("vtable");
         }
         gLog.clear();
         // Release the real objects the lists hold (through the game's own vtable) before the fixture goes.
@@ -501,10 +502,10 @@ DIFF_TEST(GZLog_ServiceAddFilter, kAddFilter)
         std::deque<Named> named;
         int existing = rng() % 5;
         for (int k = 0; k < existing; ++k) named.push_back({gNamedVTable, 100 + k, k % 2 ? "Default" : (k == 2 ? "Alt" : "plain")});
-        for (cLogService *s : {f.A(), f.B()})
+        for (cService *s : {f.A(), f.B()})
             for (Named &n : named) {
                 void *o = &n;
-                s->mFilters.push_back(reinterpret_cast<const RefHolder &>(o));
+                PushRaw(s->mFilters, o);
             }
         static const char *const names[] = {"Default", "default", "Alt", "plain", "brand-new", "Another", ""};
         std::string name = names[rng() % 7];
@@ -512,21 +513,21 @@ DIFF_TEST(GZLog_ServiceAddFilter, kAddFilter)
         original(f.pair.a + kSub, name.c_str());
         std::string logA = Joined();
         gLog.clear();
-        ServiceAddFilter(f.pair.b + kSub, nullptr, name.c_str());
+        cServiceAdapters::AddFilter(Face(f.pair.b + kSub), nullptr, name.c_str());
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB) ctx.Fail("\"%s\": calls differ: %.150s / %.150s", name.c_str(), logA.c_str(), logB.c_str());
         if (ListSizes(f.A()) != ListSizes(f.B())) ctx.Fail("\"%s\": lists %s / %s", name.c_str(), ListSizes(f.A()).c_str(), ListSizes(f.B()).c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("service bytes changed");
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("service bytes changed");
         bool made = f.A()->mFilters.size() > static_cast<size_t>(existing);
         if (made != f.B()->mFilters.size() > static_cast<size_t>(existing)) ctx.Fail("\"%s\": created differently", name.c_str());
         if (made) {
             ++created;
-            auto *a = static_cast<cLogFilterGroupLevels *>(f.A()->mFilters.back().mObject);
-            auto *b = static_cast<cLogFilterGroupLevels *>(f.B()->mFilters.back().mObject);
+            auto *a = static_cast<cGZLogFilterGroupLevels *>(f.A()->mFilters.back().Get());
+            auto *b = static_cast<cGZLogFilterGroupLevels *>(f.B()->mFilters.back().Get());
             if (a->mName.mString != b->mName.mString || a->mName.mString != name) ctx.Fail("\"%s\": name '%s' / '%s'", name.c_str(), a->mName.mString.c_str(), b->mName.mString.c_str());
-            if (a->mUnknown.mRefCount != b->mUnknown.mRefCount || a->mUnknown.mRefCount != 1) ctx.Fail("\"%s\": reference counts %u/%u (want 1)", name.c_str(), a->mUnknown.mRefCount, b->mUnknown.mRefCount);
-            if (a->mNoGroupLevel != b->mNoGroupLevel || a->mAnyGroupLevel != b->mAnyGroupLevel || a->mVTable != b->mVTable || a->mLevels.size() != b->mLevels.size()) ctx.Fail("\"%s\": fields differ", name.c_str());
+            if (a->mRefCount != b->mRefCount || a->mRefCount != 1) ctx.Fail("\"%s\": reference counts %u/%u (want 1)", name.c_str(), a->mRefCount, b->mRefCount);
+            if (a->mNoGroupLevel != b->mNoGroupLevel || a->mAnyGroupLevel != b->mAnyGroupLevel || !vtpair::Same(vtpair::WordAt(a), vtpair::WordAt(b)) || a->mLevels.size() != b->mLevels.size()) ctx.Fail("\"%s\": fields differ", name.c_str());
         }
         gLog.clear();
         f.A()->mFilters.clear();
@@ -554,9 +555,9 @@ DIFF_TEST(GZLog_ServiceEnumerateNames, 0xc9d374)
     for (int i = 0; i < 200; ++i) {
         Fixture f(rng, 0);
         int count = i % 6 == 0 ? 0 : rng() % 30; // enough names to rehash the table
-        for (cLogService *s : {f.A(), f.B()}) {
+        for (cService *s : {f.A(), f.B()}) {
             new (&s->mNames) NameSet();
-            *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(s) + offsetof(cLogService, mLock28)) = gLockVTable;
+            *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(s) + offsetof(cService, mNamesLock)) = gLockVTable;
         }
         for (int k = 0; k < count; ++k) {
             std::string name = std::string(rng() % 24, 'n') + std::to_string(k);
@@ -571,7 +572,7 @@ DIFF_TEST(GZLog_ServiceEnumerateNames, 0xc9d374)
         std::string logA = Joined();
         gBase = f.pair.b;
         gLog.clear();
-        ServiceEnumerateNames(f.pair.b + kSub, nullptr, arg, callback);
+        cServiceAdapters::EnumerateNames(Face(f.pair.b + kSub), nullptr, arg, callback);
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB) ctx.Fail("%d names: calls differ: %.150s / %.150s", count, logA.c_str(), logB.c_str());

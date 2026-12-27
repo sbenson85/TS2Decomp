@@ -1,5 +1,5 @@
 // Differential tests for the reference-counted deque the person's interaction queues use (src/simantics/RefCountedDeque.h):
-// push_back 0x1d49e0, pop_front 0x525380, clear 0x1d48f0, the range error 0x5248f0, and the UI manager setter 0x4529c0.
+// push_back 0x1d49e0, pop_front 0x525380, clear 0x1d48f0, the range error 0x5248f0, and the checked-interaction setter 0x4529c0.
 // The deques are real std::deque<void *> objects on the heap (the functions allocate and free blocks), compared by their logical
 // contents and bookkeeping words (the heap addresses differ between the two sides); the elements are fakes whose AddRef and
 // Release are logged.

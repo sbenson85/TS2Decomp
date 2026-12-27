@@ -32,6 +32,7 @@
 #include "rz/cRZString.h"
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cTangentSpaceBuilder.h"
+#include "word_ptr.h"
 
 #include <bit>
 #include <cmath>
@@ -139,7 +140,7 @@ struct TapeWriter {
     SGGB_BAD(24) SGGB_BAD(25) SGGB_BAD(26) SGGB_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -179,7 +180,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -406,13 +407,13 @@ void Operate(const Builder &b, const Builder &other, unsigned op, std::mt19937 &
             drawfx::Note("asked", uint8_t(b.base->AskListeners(kEvents[rng() % 4], rng(), nullptr)));
         break;
     case 9:
-        b.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        b.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {b.base->IsActive(), b.base->GetEventCount()});
         break;
     case 10: drawfx::Note("on query", uint8_t(b.base->OnQuery(kEvents[rng() % 4], rng(), nullptr))); break;
     case 11: {
         const nGZEvent::cEventAttribute a = b.base->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         nGZEvent::cAttributeIDRange ids = b.base->GetEventIds();
         unsigned steps = 0;
         while (steps < 20 && !ids.mCurrent->IsEqual(ids.mEnd)) {
@@ -433,7 +434,7 @@ void RunSlots(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "tangent space", 48, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make();
@@ -640,7 +641,7 @@ void MakeGeometry(cIGeometryDataContainer *f, std::mt19937 &rng, bool &nan)
 void RunBuild(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "tangent space build", 160, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         cIGeometryDataContainer *f = NewBox();

@@ -2,131 +2,138 @@
 
 #include "game/game.h"
 #include "game/vtable.h"
+#include "gz/cIGZSerializable.h"
+#include "gz/cIGZString.h"
 #include "rz/cRZOStream.h"
-#include "rz/cRZString.h"
+#include "rz/cRZString.h" // the empty text (ts2_rva_d9b9d0)
 
 #include <cstring>
 #include <new>
 #include <utility>
 
+// Members of src/rz/cRZIStream.h.
+
+// Our table and the constructors / destructor under C names (the header's externs).
+#pragma comment(linker, "/alternatename:_ts2_cRZIStream_vftable=??_7cRZIStream@@6B@")
+#pragma comment(linker, "/alternatename:_cRZIStream_Constructor=??0cRZIStream@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZIStream_ConstructorOrder=??0cRZIStream@@QAE@I@Z")
+#pragma comment(linker, "/alternatename:_cRZIStream_Destructor=??1cRZIStream@@UAE@XZ")
+
 namespace {
 
-constexpr int kFromCharSlot = 4;
-constexpr int kAppendSlot = 20; // Append(const char *, uint32_t)
-
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-
-// Reads n bytes through the object's own raw-read slot (`call [eax+0x44]` in the original).
-bool GetVoid(const cRZIStream *stream, void *dst, uint32_t n)
-{
-    return VirtualSlot<bool(__thiscall *)(void *, void *, uint32_t)>(stream, cRZIStream::kRawReadSlot)(
-        const_cast<cRZIStream *>(stream), dst, n);
-}
-
 // Reverses the order of n bytes in place (what the original's bswap does to a 2- or 4-byte value).
-void ReverseBytes(void *dst, int n)
+void ReverseBytes(void *data, int n)
 {
-    auto *p = static_cast<uint8_t *>(dst);
+    auto *p = static_cast<uint8_t *>(data);
     for (int i = 0, j = n - 1; i < j; ++i, --j) std::swap(p[i], p[j]);
-}
-
-bool HasError(cRZIStream *s)
-{
-    return static_cast<uint8_t>(VirtualCall<NoArgRet32, cRZIStream::kGetErrorSlot>(s)) != 0;
 }
 
 } // namespace
 
-cRZIStream *cRZIStream::Construct(uint32_t order)
-{
-    mRefCount = 0;
-    mVTable = VTable();
-    mSkipByteSwap = static_cast<uint8_t>(order);
-    mOwner = nullptr;
-    return this;
-}
+cRZIStream::cRZIStream() : mSkipByteSwap(1) {}
 
-void cRZIStream::Destruct()
-{
-    mVTable = VTable();
-    if (mOwner) VirtualCall<NoArgRet32, kReleaseSlot>(mOwner);
-}
+cRZIStream::cRZIStream(uint32_t order) : mSkipByteSwap(static_cast<uint8_t>(order)) {}
 
-cRZIStream *cRZIStream::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZIStream));
-    return this;
-}
+cRZIStream::~cRZIStream() noexcept(false) = default;
 
-bool cRZIStream::QueryInterface(uint32_t id, void **out)
+bool cRZIStream::QueryInterface(uint32_t riid, void **ppvObj)
 {
-    if (id != kIdFirst && id != kIdSecond) return false;
-    *out = this;
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(this); // AddRef
+    if (riid != kGZIID_cIGZUnknown && riid != kGZIID_Unidentified) return false;
+    *ppvObj = this;
+    AddRef();
     return true;
 }
 
-bool cRZIStream::GetSint8(void *dst)
+uint32_t cRZIStream::AddRef()
 {
-    return GetVoid(this, dst, 1);
+    return ++mRefCount;
 }
 
-bool cRZIStream::GetSint16(void *dst)
+uint32_t cRZIStream::Release()
 {
-    if (!GetVoid(this, dst, 2)) return false;
-    if (mSkipByteSwap == 0) ReverseBytes(dst, 2);
+    if (mRefCount > 1) return --mRefCount;
+    delete this;
+    return 0;
+}
+
+// The bodies test only the low byte of the raw read's result (cIGZIStream.h, return widths).
+
+bool cRZIStream::GetSint8(int8_t *value)
+{
+    return static_cast<uint8_t>(GetVoid(value, 1)) != 0;
+}
+
+bool cRZIStream::GetUint8(uint8_t *value)
+{
+    return static_cast<uint8_t>(GetVoid(value, 1)) != 0;
+}
+
+bool cRZIStream::GetSint16(int16_t *value)
+{
+    if (!static_cast<uint8_t>(GetVoid(value, 2))) return false;
+    if (!mSkipByteSwap) ReverseBytes(value, 2);
     return true;
 }
 
-bool cRZIStream::GetSint32(void *dst)
+bool cRZIStream::GetUint16(uint16_t *value)
 {
-    if (!GetVoid(this, dst, 4)) return false;
-    if (mSkipByteSwap == 0) ReverseBytes(dst, 4);
+    return cRZIStream::GetSint16(reinterpret_cast<int16_t *>(value));
+}
+
+bool cRZIStream::GetSint32(int32_t *value)
+{
+    if (!static_cast<uint8_t>(GetVoid(value, 4))) return false;
+    if (!mSkipByteSwap) ReverseBytes(value, 4);
     return true;
 }
 
-bool cRZIStream::GetSint64(void *dst)
+bool cRZIStream::GetUint32(uint32_t *value)
 {
-    if (!GetVoid(this, dst, 8)) return false;
-    if (mSkipByteSwap == 0) {
+    return cRZIStream::GetSint32(reinterpret_cast<int32_t *>(value));
+}
+
+bool cRZIStream::GetSint64(int64_t *value)
+{
+    if (!static_cast<uint8_t>(GetVoid(value, 8))) return false;
+    if (!mSkipByteSwap) {
         uint64_t v;
-        std::memcpy(&v, dst, 8);
+        std::memcpy(&v, value, 8);
         v = cRZOStream::ByteSwap64(v);
-        std::memcpy(dst, &v, 8);
+        std::memcpy(value, &v, 8);
     }
     return true;
 }
 
-bool cRZIStream::GetFloat32(void *dst)
+bool cRZIStream::GetUint64(uint64_t *value)
 {
-    return GetVoid(this, dst, 4);
+    return cRZIStream::GetSint64(reinterpret_cast<int64_t *>(value));
 }
 
-bool cRZIStream::GetFloat64(void *dst)
+bool cRZIStream::GetFloat32(float *value)
 {
-    return GetVoid(this, dst, 8);
+    return static_cast<uint8_t>(GetVoid(value, 4)) != 0;
+}
+
+bool cRZIStream::GetFloat64(double *value)
+{
+    return static_cast<uint8_t>(GetVoid(value, 8)) != 0;
 }
 
 uint32_t cRZIStream::GetPackedUint32(uint32_t *out, void * /*unused*/)
 {
-    // The original's 8-byte buffer starts as two pushed copies of `this`. It is bigger here so that a
-    // long run of continuation bytes does not write outside it (the original corrupts its stack).
-    uint8_t bytes[16];
-    uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this));
-    std::memcpy(bytes, &self, 4);
-    std::memcpy(bytes + 4, &self, 4);
-    std::memset(bytes + 8, 0, 8);
+    // The buffer is bigger than the original's 8 bytes so that a long run of continuation bytes does not write
+    // outside it (the original corrupts its stack). The original never clears it, so after a failed read it decodes
+    // whatever the stack held (a copy of `this`); ours decodes zeros. Every caller checks the stream's error first.
+    uint8_t bytes[16] = {};
     *out = 0;
-    auto getUint8 = VirtualSlot<uint32_t(__thiscall *)(void *, void *)>(this, kGetUint8Slot);
-    getUint8(this, &bytes[0]);
+    GetUint8(&bytes[0]);
     if (bytes[0] != 0) {
         int last = 0;
         if (bytes[0] & 0x80) {
             do {
                 bytes[last] &= 0x7f;
                 ++last;
-                getUint8(this, &bytes[last]);
+                GetUint8(&bytes[last]);
             } while (last < 15 && (bytes[last] & 0x80));
         }
         uint32_t value = 0;
@@ -136,47 +143,119 @@ uint32_t cRZIStream::GetPackedUint32(uint32_t *out, void * /*unused*/)
     return 0;
 }
 
-uint8_t cRZIStream::GetRZCharStr(char *buf, uint32_t size)
+uint8_t cRZIStream::GetRZCharStr(char *buffer, uint32_t size)
 {
+    auto failed = [this] { return static_cast<uint8_t>(GetError()) != 0; };
     uint32_t length;
     GetPackedUint32(&length, &length);
-    if (HasError(this) || length == 0) {
-        buf[0] = 0;
+    if (failed() || length == 0) {
+        buffer[0] = 0;
     } else {
         uint32_t count = length < size ? length : size;
-        if (count > 0) GetVoid(this, buf, count);
-        buf[count] = 0;
-        if (!HasError(this) && length - count != 0) {
-            VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kSkipSlot>(this, length - count);
-        }
+        if (count > 0) GetVoid(buffer, count);
+        buffer[count] = 0;
+        if (!failed() && length - count != 0) Skip(length - count);
     }
-    return HasError(this) ? 0 : 1;
+    return failed() ? 0 : 1;
 }
 
-uint8_t cRZIStream::GetGZStr(cIGZString *out)
+uint8_t cRZIStream::GetGZStr(cIGZString *text)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *, const char *), kFromCharSlot>(out, ts2_rva_d9b9d0);
+    auto failed = [this] { return static_cast<uint8_t>(GetError()) != 0; };
+    text->FromChar(ts2_rva_d9b9d0);
     uint32_t length;
     GetPackedUint32(&length, &length);
-    if (!HasError(this)) {
-        // ORIGINAL-BUG: the chunk buffer is not initialised, so bytes a failed read left unwritten
-        // are appended as whatever the stack held (zeros here).
-        uint8_t chunk[0x100];
+    if (!failed()) {
+        // ORIGINAL-BUG: the chunk buffer is not initialised, so bytes a failed read left unwritten are appended as
+        // whatever the stack held (zeros here).
+        char chunk[0x100];
         std::memset(chunk, 0, sizeof(chunk));
         uint32_t remaining = length;
         while (remaining != 0) {
             uint32_t count = remaining < 0x100 ? remaining : 0xff;
-            GetVoid(this, chunk, count);
+            GetVoid(chunk, count);
             chunk[count] = 0;
-            VirtualCall<uint32_t(__thiscall *)(void *, const void *, uint32_t), kAppendSlot>(out, chunk, count);
+            text->Append(chunk, count);
             remaining -= count;
-            if (HasError(this)) break;
+            if (failed()) break;
         }
     }
-    return HasError(this) ? 0 : 1;
+    return failed() ? 0 : 1;
 }
 
-uint32_t cRZIStream::GetGZSerializable(void *serializable)
+uint32_t cRZIStream::GetGZSerializable(cIGZSerializable *serializable)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *, void *), 4>(serializable, this);
+    return serializable->Read(As<ifaces::cIGZIStream>(this));
+}
+
+void *cRZIStream::SetOwner(cIGZVariant *owner)
+{
+    mOwner.Assign(owner);
+    return &mOwner;
+}
+
+cIGZVariant *cRZIStream::GetOwner()
+{
+    return mOwner.Get();
+}
+
+bool cRZIStream::SetByteOrder(uint32_t order)
+{
+    mSkipByteSwap = static_cast<uint8_t>(order);
+    return true;
+}
+
+bool cRZIStream::Reset()
+{
+    return true;
+}
+
+// ---- the hook rows' entry points ----
+
+cRZIStream *__fastcall cRZIStreamAdapters::DeletingDestructor(cRZIStream *self, void *, uint32_t flags)
+{
+    self->cRZIStream::~cRZIStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZIStream));
+    return self;
+}
+
+bool __fastcall cRZIStreamAdapters::QueryInterface(cRZIStream *self, void *, uint32_t riid, void **ppvObj)
+{
+    return self->cRZIStream::QueryInterface(riid, ppvObj);
+}
+bool __fastcall cRZIStreamAdapters::GetSint8(cRZIStream *self, void *, int8_t *value)
+{
+    return self->cRZIStream::GetSint8(value);
+}
+bool __fastcall cRZIStreamAdapters::GetSint16(cRZIStream *self, void *, int16_t *value)
+{
+    return self->cRZIStream::GetSint16(value);
+}
+bool __fastcall cRZIStreamAdapters::GetSint32(cRZIStream *self, void *, int32_t *value)
+{
+    return self->cRZIStream::GetSint32(value);
+}
+bool __fastcall cRZIStreamAdapters::GetSint64(cRZIStream *self, void *, int64_t *value)
+{
+    return self->cRZIStream::GetSint64(value);
+}
+bool __fastcall cRZIStreamAdapters::GetFloat32(cRZIStream *self, void *, float *value)
+{
+    return self->cRZIStream::GetFloat32(value);
+}
+bool __fastcall cRZIStreamAdapters::GetFloat64(cRZIStream *self, void *, double *value)
+{
+    return self->cRZIStream::GetFloat64(value);
+}
+uint8_t __fastcall cRZIStreamAdapters::GetRZCharStr(cRZIStream *self, void *, char *buffer, uint32_t size)
+{
+    return self->cRZIStream::GetRZCharStr(buffer, size);
+}
+uint8_t __fastcall cRZIStreamAdapters::GetGZStr(cRZIStream *self, void *, cIGZString *text)
+{
+    return self->cRZIStream::GetGZStr(text);
+}
+uint32_t __fastcall cRZIStreamAdapters::GetGZSerializable(cRZIStream *self, void *, cIGZSerializable *serializable)
+{
+    return self->cRZIStream::GetGZSerializable(serializable);
 }

@@ -98,14 +98,14 @@ DIFF_TEST(Family_RegistryAndNeighbors, 0x49f480)
             [](std::mt19937 &rng) {
                 Reset(&S(kLot), &S(kHousehold));
                 if (rng() % 6 == 0) *Cache(0x10cc288) = 0;
-                F()->mFlag79 = uint8_t(rng() % 3 ? rng() % 2 : rng());
+                F()->mFriendsStale = uint8_t(rng() % 3 ? rng() % 2 : rng());
                 S(kApp).Set(10, 0, rng() % 4 ? &S(kNeighbors) : nullptr);
                 S(kNeighbors).Set(26, 1);
             },
             [&](bool original) -> uint32_t {
-                Call<void(__thiscall *)(Family *)>(ctx, original, 0x49e0d0, FAM_ADAPTER(FlushChanges));
+                const uint32_t count = Call<uint32_t(__thiscall *)(Family *)>(ctx, original, 0x49e0d0, FAM_ADAPTER(FlushChanges));
                 *reinterpret_cast<void **>(Cache(0x10cc288)) = &S(kApp);
-                return 0;
+                return count;
             });
         std::mt19937 values(seed + 5);
         const uint32_t shortId = values() % 3 ? (values() % 2 ? 0x77 : 0x30077) : values();

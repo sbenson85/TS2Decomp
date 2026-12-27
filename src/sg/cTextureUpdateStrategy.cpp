@@ -4,10 +4,24 @@
 
 #include <cstring>
 
+// 0xaebd30's hook target: our constructor's code (declared in cTextureUpdateStrategy.h).
+#pragma comment(linker, "/alternatename:_cTextureUpdateStrategy_Constructor=??0cTextureUpdateStrategy@nRZSceneGraph@@QAE@XZ")
+
 namespace nRZSceneGraph {
 
 using nGZGraphic4::cILockableSurface;
 using nGZGraphic4::cSurfaceLock;
+
+// 0xaebd30: the vtable, no references.
+cTextureUpdateStrategy::cTextureUpdateStrategy() = default;
+
+// 0xaebd40: the vtable back to the plain strategy's (a dead store to every caller: derived destructors, then the free).
+cTextureUpdateStrategy::~cTextureUpdateStrategy() = default;
+
+void __fastcall cTextureUpdateStrategy::Destruct(cTextureUpdateStrategy *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cTextureUpdateStrategy::~cTextureUpdateStrategy();
+}
 
 bool cTextureUpdateStrategy::QueryInterface(uint32_t riid, void **out)
 {
@@ -37,10 +51,10 @@ void cTextureUpdateStrategy::FillWhite(cILockableSurface *surface, uint32_t, boo
     for (uint32_t row = 0; row < lock.rows; ++row) std::memset(bits + lock.pitch * row, 0xff, lock.rowBytes);
     // The lock record's end: unlock, let the surface go when the unlock left it set, clear the record.
     if (!lock.surface) return;
-    static_cast<cILockableSurface *>(lock.surface)->Unlock(&lock);
-    if (void *const held = lock.surface) {
+    lock.surface->Unlock(&lock);
+    if (cILockableSurface *const held = lock.surface) {
         lock.surface = nullptr;
-        static_cast<cIGZUnknown *>(held)->Release();
+        held->Release();
     }
 }
 

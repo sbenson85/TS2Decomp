@@ -92,9 +92,16 @@ constexpr uint32_t kIatLoadLibraryA = 0xd9a128;
 
 } // namespace rz
 
+// ShellExecuteA, as the shell loader found it (null when shell32 has none): src/ts/EditorLaunch.cpp's ShowFile calls it.
+TS2_OWNED_STATIC(rz::Proc, 10caeac);
+inline rz::Proc &ShellExecuteProc() { return ts2_rva_10caeac; }
+
 // The wide file function table (owned.h): the image's object in the hooked game (filled by its XC entry, or ours),
 // standalone/owned_statics.cpp's otherwise (every supported Windows is NT: kernel32's entries directly).
 TS2_OWNED_STATIC(rz::WideFileFunctions, 10cb5e0);
+namespace rz {
+inline const WideFileFunctions &WideFileTable() { return ts2_rva_10cb5e0; }
+} // namespace rz
 
 // The wide directory function table (same arrangement; kernel32's entries directly, the shell32 one left null).
 TS2_OWNED_STATIC(rz::WideDirectoryFunctions, 10cb614);

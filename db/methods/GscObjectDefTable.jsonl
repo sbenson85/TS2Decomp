@@ -1,0 +1,2 @@
+{"iface": "GscObjectDefTable", "slot": 37, "name": "GetXmtoSelector", "ret": "cITSObjectSelector*", "params": [], "source": "lane 261217ze: cTSObject::GetGZCLSID (0x52fb70) answers class id XMTO for objects whose selector is this one (and bit 0 of +0x190 set)", "tentative": true, "lane": "261217ze"}
+{"iface": "GscObjectDefTable", "slot": 10, "name": "GetSelectorCount", "ret": "u32", "params": [], "source": "lane 261221ai: cTSLearnedBehaviors::CollectRequiredCommands (0x55c810) walks slot 13 from 0 to its answer", "tentative": true, "lane": "261221ai"}

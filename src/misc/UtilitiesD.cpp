@@ -1,25 +1,40 @@
 #include "misc/UtilitiesD.h"
 
 #include "game/vtable.h"
+#include "gz/cIGZWin.h"
+#include "ifaces/cIGZWinBtn.h"
+
+namespace {
+constexpr uint32_t kIidWinBtn = 0x8810;
+}
 
 uint8_t __cdecl FindChildAndSetEnabled(void *window, uint32_t id, uint32_t enabled)
 {
-    // The original passes id, the kind constant 0x8810 and the address of its local, in that order.
+    // The original passes id, the cIGZWinBtn IID and the address of its local, in that order.
     // It tests the byte-sized return (al) of the lookup and calls the child only then, but it releases
     // whatever the local holds afterwards (the local starts at null, so an unfound child is not touched).
-    using FindChild = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-    using ChildCall = void(__thiscall *)(void *);
-    using Release = uint32_t(__thiscall *)(void *);
-
     void *child = nullptr;
-    uint8_t found = VirtualCall<FindChild, 45>(window, id, 0x8810, &child);
+    const bool found = static_cast<cIGZWin *>(window)->GetChildInterfaceRecursive(id, kIidWinBtn, &child);
     if (found) {
         // Only the low byte of `enabled` is compared, so slot 6 runs for any nonzero low byte.
-        if (static_cast<uint8_t>(enabled) != 0) VirtualCall<ChildCall, 6>(child);
-        else VirtualCall<ChildCall, 7>(child);
+        if (static_cast<uint8_t>(enabled) != 0) As<ifaces::cIGZWinBtn>(child)->SetOn();
+        else As<ifaces::cIGZWinBtn>(child)->SetOff();
     }
-    if (child) VirtualCall<Release, 2>(child);
+    if (child) static_cast<cIGZUnknown *>(child)->Release();
     return found ? 1 : 0;
+}
+
+uint8_t __cdecl FindChildIsOn(void *window, uint32_t id)
+{
+    uint8_t isOn = 0;
+    void *child = nullptr;
+    if (static_cast<cIGZWin *>(window)->GetChildInterfaceRecursive(id, kIidWinBtn, &child)) {
+        isOn = As<ifaces::cIGZWinBtn>(child)->IsOn() ? 1u : 0u;
+    }
+    if (child != nullptr) {
+        static_cast<cIGZUnknown *>(child)->Release();
+    }
+    return isOn;
 }
 
 void cUtilitiesDOrigin::SubtractOrigin(const int32_t *src, int32_t *outX, int32_t *outY, int32_t *outZ)

@@ -22,7 +22,7 @@ void cBoundedNodeImpl::RefreshIfStale(cICompositionTreeNode *node)
 
 void cBoundedNodeImpl::CachedFrame(AffineTransform3 *frame)
 {
-    frame->mUnknown0 = 1;
+    frame->mFlags = 1;
     std::memcpy(frame->mOffset, mWorld.Translation(), sizeof frame->mOffset);
     game_code::SetFrameRotation(frame, mWorld.Rotation());
 }
@@ -71,7 +71,7 @@ bool cBoundedNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cTransform
 cPersistTypeInfo *cBoundedNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cBoundedNode");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }

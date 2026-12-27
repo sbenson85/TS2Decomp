@@ -18,11 +18,13 @@
 // string's text, size and vtable, the fakes' reference counts; at the end each side's heap blocks.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
 #include "hook/hooks.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/cRZString.h"
 #include "sg/cLotImposterManager.h"
 
@@ -89,7 +91,7 @@ void LogText(const char *text, uint32_t size)
 void LogString(const void *p)
 {
     const auto *s = static_cast<const cRZString *>(p);
-    Ev(0x57a1), Ev(s->mVTable == gStringVT), Ev(s->mRefCount);
+    Ev(0x57a1), Ev(vtpair::IsTable(s->mVTable, 0xd9b470)), Ev(s->mRefCount);
     LogText(s->mString.data(), uint32_t(s->mString.size()));
     Ev(s->mString.capacity() > 15);
 }
@@ -243,7 +245,7 @@ DIFF_TEST(LotImposterManager_Resources, 0x366460)
     globals.Set(0x10c9378, &F(fService));
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch resources(0x20deb5, shape::CodeOf(&StandResources));
+    shape::StandIn resources(0x20deb5, &GetCachedPersistResourceManager, &StandResources);
     gStringVT = ctx.image.At(0xd9b470);
     for (void *&s : gNameVT) s = reinterpret_cast<void *>(&NameBadSlot);
     gNameVT[16] = reinterpret_cast<void *>(&NameAssign);
@@ -253,17 +255,17 @@ DIFF_TEST(LotImposterManager_Resources, 0x366460)
     using NameFn = void(__thiscall *)(void *, const char *);
     const OpenFn openO = ctx.Original<OpenFn>(0x368e20), openU = reinterpret_cast<OpenFn>(&Mgr::OpenLotResource);
     const LoadFn loadO = ctx.Original<LoadFn>(0x366460),
-                 loadU = reinterpret_cast<LoadFn>(MemberAddress(&Mgr::LoadLotResources));
+                 loadU = reinterpret_cast<LoadFn>(MemberAddress<&Mgr::LoadLotResources>());
     const NameFn nameO = ctx.Original<NameFn>(0x36c510),
-                 nameU = reinterpret_cast<NameFn>(MemberAddress(&Mgr::SetImposterName));
+                 nameU = reinterpret_cast<NameFn>(MemberAddress<&Mgr::SetImposterName>());
 
     // lane 261111s: the manager's slots 6 (0x369960, LoadNamedLot) and 9 (0x369a30, LoadCurrentLot)
     using NamedFn = void(__thiscall *)(void *, const char *);
     using CurrentFn = void(__thiscall *)(void *);
     const NamedFn namedO = ctx.Original<NamedFn>(0x369960),
-                  namedU = reinterpret_cast<NamedFn>(MemberAddress(&Mgr::LoadNamedLot));
+                  namedU = reinterpret_cast<NamedFn>(vtpair::OurTable(Mgr::kVTable)[6]);
     const CurrentFn currentO = ctx.Original<CurrentFn>(0x369a30),
-                    currentU = reinterpret_cast<CurrentFn>(MemberAddress(&Mgr::LoadCurrentLot));
+                    currentU = reinterpret_cast<CurrentFn>(vtpair::OurTable(Mgr::kVTable)[9]);
 
     enum : unsigned { opOpen, opLoad, opName, opNamed, opCurrent, kOps };
     static const char *const kNames[] = {"open", "load", "name", "named", "current"};

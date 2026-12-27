@@ -1,7 +1,8 @@
 // Differential tests for cRZIniFile slots 2 (SetPath), 4 (SetFile), 7 (GetLong), 11 (SetLong) and
 // 16 (SetEnabled). Two objects with identical state: one carries the original vtable, the other a
-// copy whose reimplemented slots point at our functions. The slots the reimplementations call
-// through the vtable (5 Clear, 6 GetString, 10 SetString, 17 load) stay the game's on both sides.
+// copy whose reimplemented slots point at our adapters. Side B's operations are called qualified
+// (our members directly); the slots they call through the vtable (5 Clear, 6 GetString,
+// 10 SetString, 17 load) stay the game's on both sides.
 //
 // The object's file is a real cRZFile on a sandboxed file, so loading and saving the ini run the
 // original's file code against the sandbox. Each side has its own copy of the same ini text; after
@@ -9,6 +10,7 @@
 // bytes, which file the object holds and the files' state must match. Once the sequence ends the
 // two files must be byte-identical.
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "game/vtable.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZIniFile.h"
@@ -31,25 +33,17 @@ constexpr int kSlots = 20;
 // The object's full size is not known; its padding is zeroed, which is a valid empty state.
 constexpr size_t kObjectBytes = 0x100;
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 // The original vtable with the slots we reimplement pointing at our functions.
 struct OurVTable {
     void *slots[kSlots];
     explicit OurVTable(const difftest::Context &ctx)
     {
         std::memcpy(slots, ctx.image.At(cRZIniFile::kVTable), sizeof(slots));
-        slots[2] = Addr(&cRZIniFile::SetPath);
-        slots[4] = Addr(&cRZIniFile::SetFile);
-        slots[7] = Addr(&cRZIniFile::GetLong);
-        slots[11] = Addr(&cRZIniFile::SetLong);
-        slots[16] = Addr(&cRZIniFile::SetEnabled);
+        slots[2] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetPath);
+        slots[4] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetFile);
+        slots[7] = reinterpret_cast<void *>(&cRZIniFileAdapters::GetLong);
+        slots[11] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetLong);
+        slots[16] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetEnabled);
     }
 };
 
@@ -63,7 +57,8 @@ using EnabledFn = bool(__thiscall *)(void *, uint32_t);
 // The table header is an empty MSVC tree head. The original's own code adds its nodes, so the
 // element type is never needed here.
 using TableHeader = std::map<uint32_t, uint32_t>;
-static_assert(sizeof(TableHeader) == sizeof(cRZIniFile::mEntries), "table header size");
+static_assert(sizeof(TableHeader) == sizeof(cRZIniFile::mSections) && sizeof(TableHeader) == sizeof(cRZIniFile::mNames),
+              "table header size");
 
 std::string ToUtf8(const std::wstring &w)
 {
@@ -99,14 +94,14 @@ cRZIniFile *MakeIni(const void *vtable, const std::string &path, bool enabled, b
 {
     auto *p = static_cast<cRZIniFile *>(::operator new(kObjectBytes));
     std::memset(p, 0, kObjectBytes);
-    p->mVTable = vtable;
+    *reinterpret_cast<const void **>(p) = vtable; // the object is built by hand: its vptr word
     p->mPath.Construct();
     p->mPath.mString = path;
     p->mEnabled = enabled;
     p->mLoaded = loaded;
-    new (static_cast<void *>(p->mEntries)) TableHeader();
-    new (static_cast<void *>(p->mSecondTable)) TableHeader();
-    p->mFile = file;
+    new (static_cast<void *>(&p->mSections)) TableHeader();
+    new (static_cast<void *>(&p->mNames)) TableHeader();
+    p->mFile = static_cast<cIGZFile *>(file);
     return p;
 }
 
@@ -116,17 +111,15 @@ void FreeIni(cRZIniFile *p)
 {
     using ClearFn = bool(__thiscall *)(void *);
     VirtualSlot<ClearFn>(p, 5)(p);
-    ::operator delete(*reinterpret_cast<void **>(p->mEntries));
-    ::operator delete(*reinterpret_cast<void **>(p->mSecondTable));
+    ::operator delete(*reinterpret_cast<void **>(&p->mSections));
+    ::operator delete(*reinterpret_cast<void **>(&p->mNames));
     p->mPath.Destruct();
     ::operator delete(p);
 }
 
-uint32_t TreeSize(const uint8_t *header)
+template <class Table> uint32_t TreeSize(const Table &table)
 {
-    uint32_t size;
-    std::memcpy(&size, header + 4, sizeof(size));
-    return size;
+    return static_cast<uint32_t>(table.size());
 }
 
 // Two sandbox paths of the two sides match when they differ only in the leading letter of the name
@@ -140,7 +133,7 @@ std::string Describe(const cRZIniFile &p)
 {
     char buf[256];
     std::snprintf(buf, sizeof(buf), "path '%s' enabled %d loaded %d tables %u/%u file %p", p.mPath.mString.c_str(), p.mEnabled,
-                  p.mLoaded, TreeSize(p.mEntries), TreeSize(p.mSecondTable), p.mFile);
+                  p.mLoaded, TreeSize(p.mSections), TreeSize(p.mNames), static_cast<void *>(p.mFile));
     return buf;
 }
 
@@ -156,7 +149,7 @@ std::string Describe(const cRZFile &f)
 bool SameIni(const cRZIniFile &a, const cRZIniFile &b)
 {
     return SameName(a.mPath.mString, b.mPath.mString) && a.mEnabled == b.mEnabled && a.mLoaded == b.mLoaded
-        && TreeSize(a.mEntries) == TreeSize(b.mEntries) && TreeSize(a.mSecondTable) == TreeSize(b.mSecondTable);
+        && TreeSize(a.mSections) == TreeSize(b.mSections) && TreeSize(a.mNames) == TreeSize(b.mNames);
 }
 
 // The state a cRZFile exposes: reference count, open state, path, positions and buffers.
@@ -219,8 +212,7 @@ struct Side {
 
 cRZFile *OpenFile(const std::wstring &name)
 {
-    cRZFile *f = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-    f->Construct(ToUtf8(difftest::SandboxPath(name)).c_str());
+    cRZFile *f = new cRZFile(ToUtf8(difftest::SandboxPath(name)).c_str());
     f->AddRef();
     return f;
 }
@@ -259,20 +251,20 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             pathIndex = rng() % gPathsA.size();
             Arg argA(gPathsA[pathIndex]), argB(gPathsB[pathIndex]);
             origPath(a.ini, argA.get());
-            b.ini->SetPath(*argB.get());
+            b.ini->cRZIniFile::SetPath(*argB.get());
             break;
         }
         case 1: { // SetFile: file 0 or file 1 (the object's reference moves between them)
             int choice = static_cast<int>(rng() % 2);
             bool ra = origSetFile(a.ini, a.file[choice]);
-            bool rb = b.ini->SetFile(b.file[choice]);
+            bool rb = b.ini->cRZIniFile::SetFile(reinterpret_cast<cIGZFile *>(b.file[choice]));
             if (ra != rb) ctx.Fail("SetFile choice %d: returns %d vs %d", choice, ra, rb);
             break;
         }
         case 2: { // SetEnabled
             bool flag = rng() & 1;
             bool ra = origEnabled(a.ini, flag ? 1u : 0u);
-            bool rb = b.ini->SetEnabled(flag);
+            bool rb = b.ini->cRZIniFile::SetEnabled(flag);
             if (ra != rb) ctx.Fail("SetEnabled(%d): returns %d vs %d", flag, ra, rb);
             break;
         }
@@ -281,7 +273,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             int32_t value = static_cast<int32_t>(rng() % 7) - 3;
             if (rng() % 8 == 0) value = static_cast<int32_t>(rng());
             bool ra = origSetLong(a.ini, section.get(), key.get(), value);
-            bool rb = b.ini->SetLong(*section.get(), *key.get(), value);
+            bool rb = b.ini->cRZIniFile::SetLong(*section.get(), *key.get(), value);
             if (ra != rb) ctx.Fail("SetLong(%d): returns %d vs %d", value, ra, rb);
             break;
         }
@@ -289,7 +281,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             Arg section(Pick(rng, kSections)), key(Pick(rng, kKeys));
             int32_t va = 0x5a5a5a5a, vb = 0x5a5a5a5a;
             bool ra = origGetLong(a.ini, section.get(), key.get(), &va);
-            bool rb = b.ini->GetLong(*section.get(), *key.get(), &vb);
+            bool rb = b.ini->cRZIniFile::GetLong(*section.get(), *key.get(), &vb);
             if (ra != rb) ctx.Fail("GetLong: returns %d vs %d", ra, rb);
             if (va != vb) ctx.Fail("GetLong: value %d vs %d", va, vb);
             if (ra) ++hits;
@@ -299,8 +291,9 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
         if (!SameIni(*a.ini, *b.ini)) ctx.Fail("op %d: object state differs: %s | %s", op, Describe(*a.ini).c_str(), Describe(*b.ini).c_str());
         for (int k = 0; k < 2; ++k)
             if (!SameFile(*a.file[k], *b.file[k])) ctx.Fail("op %d: file %d state differs: %s | %s", op, k, Describe(*a.file[k]).c_str(), Describe(*b.file[k]).c_str());
-        int ka = a.ini->mFile == a.file[0] ? 0 : a.ini->mFile == a.file[1] ? 1 : 2;
-        int kb = b.ini->mFile == b.file[0] ? 0 : b.ini->mFile == b.file[1] ? 1 : 2;
+        const void *heldFileA = a.ini->mFile, *heldFileB = b.ini->mFile;
+        int ka = heldFileA == a.file[0] ? 0 : heldFileA == a.file[1] ? 1 : 2;
+        int kb = heldFileB == b.file[0] ? 0 : heldFileB == b.file[1] ? 1 : 2;
         if (ka != kb) ctx.Fail("op %d: holds file %d vs %d", op, ka, kb);
     }
 
@@ -333,12 +326,12 @@ void CreatedFileTest(difftest::Context &ctx, std::mt19937 &rng, const OurVTable 
         cRZIniFile *a = MakeIni(ctx.image.At(cRZIniFile::kVTable), gPathsA[pathIndex], false, false, fa);
         cRZIniFile *b = MakeIni(ours.slots, gPathsB[pathIndex], false, false, fb);
         bool ra = origSetFile(a, nullptr);
-        bool rb = b->SetFile(nullptr);
+        bool rb = b->cRZIniFile::SetFile(nullptr);
         ++ctx.cases;
         if (ra != rb) ctx.Fail("SetFile(null): returns %d vs %d", ra, rb);
         if (!SameIni(*a, *b)) ctx.Fail("SetFile(null): object state differs");
-        if (a->mFile == fa || b->mFile == fb || a->mFile == nullptr || b->mFile == nullptr) ctx.Fail("SetFile(null): did not make a new file");
-        if (!SameFile(*static_cast<cRZFile *>(a->mFile), *static_cast<cRZFile *>(b->mFile))) ctx.Fail("SetFile(null): created cRZFile differs");
+        if (static_cast<void *>(a->mFile) == fa || static_cast<void *>(b->mFile) == fb || a->mFile == nullptr || b->mFile == nullptr) ctx.Fail("SetFile(null): did not make a new file");
+        if (!SameFile(*reinterpret_cast<cRZFile *>(a->mFile), *reinterpret_cast<cRZFile *>(b->mFile))) ctx.Fail("SetFile(null): created cRZFile differs");
         void *createdA = a->mFile, *createdB = b->mFile;
         FreeIni(a);
         FreeIni(b);
@@ -351,14 +344,9 @@ void CreatedFileTest(difftest::Context &ctx, std::mt19937 &rng, const OurVTable 
 
 } // namespace
 
-// The game fills these globals with its wide file functions at start-up (as on NT); the sandbox
-// provides the same functions, so the original's file code runs against the sandbox.
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
 DIFF_TEST(RZIniFile_All, 0x9c6b06)
 {
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = difftest::SandboxFunction(kWideNames[i]);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     // The object's path is one of its two files, so loads read the ini text the sequence wrote.
     gPathsA = {ToUtf8(difftest::SandboxPath(L"A1.ini")), ToUtf8(difftest::SandboxPath(L"A2.ini"))};
     gPathsB = {ToUtf8(difftest::SandboxPath(L"B1.ini")), ToUtf8(difftest::SandboxPath(L"B2.ini"))};

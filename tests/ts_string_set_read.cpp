@@ -3,6 +3,7 @@
 // ResetSortOrder, GetSortedIndex and the string-set factory's CreateInstance / CreateInstanceByType / Write.
 // Same fakes as ts_string_set_load.cpp (ts_string_set_load.h).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "game/vtable.h"
@@ -302,7 +303,7 @@ DIFF_TEST(StringSet_SetKeyFromFile, 0x1eebf0)
                 for (int variant : {0, 1}) {
                     Compare(ctx, fixture, "SetKeyFromFile", scenario++, Config(), Key(), [&](cTSStringSet *set, bool ours) {
                         Populate(set, variant);
-                        void *file = withFile ? static_cast<void *>(&gFile) : nullptr;
+                        auto *file = withFile ? reinterpret_cast<cITSObjectFileRef *>(&gFile) : nullptr;
                         if (ours) set->SetKeyFromFile(file, instance, type);
                         else ctx.Original<void(__thiscall *)(cTSStringSet *, void *, uint32_t, uint32_t)>(0x1eebf0)(set, file, instance, type);
                         return std::string("done");
@@ -346,7 +347,7 @@ DIFF_TEST(StringSet_CopyFrom, 0x1eb620)
             source->mRefCount = 1;
             if (sourceVariant > 0) Populate(source, sourceVariant);
             else if (sourceVariant == 0) source->mKey[1] = 0x1234; // lazy: loaded from the record
-            void *other = sourceVariant < 0 ? nullptr : static_cast<void *>(source);
+            cIGZUnknown *other = sourceVariant < 0 ? nullptr : static_cast<cITSStringSet *>(source);
             if (ours) set->CopyFrom(other);
             else ctx.Original<void(__thiscall *)(cTSStringSet *, void *)>(0x1eb620)(set, other);
             out += "[" + DumpSet(source) + " rc" + std::to_string(source->mRefCount) + "]";
@@ -384,7 +385,7 @@ DIFF_TEST(StringSet_Construct, 0x1eace0)
             std::memcpy(memory, pattern, sizeof memory);
             auto *set = reinterpret_cast<cTSStringSet *>(memory);
             if (side) {
-                if (set->Construct() != set) ctx.Fail("Construct returned another pointer");
+                if (::new (memory) cTSStringSet() != set) ctx.Fail("Construct returned another pointer");
             } else if (ctx.Original<SetFn>(0x1eace0)(set) != set) {
                 ctx.Fail("original Construct returned another pointer");
             }
@@ -393,6 +394,7 @@ DIFF_TEST(StringSet_Construct, 0x1eace0)
             std::memcpy(copy, memory, sizeof copy);
             std::memset(copy + 0x3c, 0, 4); // the head pointers (heap addresses)
             std::memset(copy + 0x44, 0, 4);
+            vtpair::ToGameWords(copy, sizeof copy); // a vtable pair's table of ours as the game's (tests/vt_pairs.h)
             results[side] = heads + "|" + std::to_string(Hash(copy, sizeof copy));
             ctx.Original<Destroy>(0x1eae50)(set);
         }
@@ -415,6 +417,7 @@ DIFF_TEST(StringSet_Create, 0x1eba70)
             std::memcpy(copy, set, sizeof copy);
             std::string heads = HeadCheck(set->mStrings) + HeadCheck(set->mComments);
             std::memset(copy + 0x3c, 0, 12);
+            vtpair::ToGameWords(copy, sizeof copy); // a vtable pair's table of ours as the game's (tests/vt_pairs.h)
             results[side] = heads + "|" + std::to_string(Hash(copy, sizeof copy));
             ctx.Original<void *(__thiscall *)(cTSStringSet *, uint32_t)>(0x1eb230)(set, 1);
         }
@@ -429,13 +432,16 @@ struct FactoryObject {
     const void *vt;
     uint32_t count;
 };
-std::string DescribeCreated(void *out, uint32_t riid)
+std::string DescribeCreated(void *out, uint32_t riid, bool ours)
 {
     if (out == nullptr) return "null";
     auto *set = reinterpret_cast<cTSStringSet *>(static_cast<uint8_t *>(out) - (riid == 0x456b8f1d ? 4 : 0));
+    const auto *words = reinterpret_cast<const uint32_t *>(set);
+    const auto expectedSide = ours ? vtpair::Side::Ours : vtpair::Side::Original;
     std::string text = "rc" + std::to_string(set->mRefCount) + " key" + std::to_string(set->mKey[0]) + "," + std::to_string(set->mKey[1]) + "," +
-                       std::to_string(set->mKey[2]) + "," + std::to_string(set->mKey[3]) + " vt" + (set->mVTable == GameAddress(cTSStringSet::kVTable) ? "ok" : "bad") +
-                       (set->mPersist.mVTable == GameAddress(cTSStringSet::kPersistVTable) ? "ok" : "bad") + " " + DumpSet(set) + " " + HeadCheck(set->mStrings);
+                       std::to_string(set->mKey[2]) + "," + std::to_string(set->mKey[3]) + " vt" +
+                       (vtpair::IsTableOf(words[0], expectedSide, cTSStringSet::kVTable) ? "ok" : "bad") +
+                       (vtpair::IsTableOf(words[1], expectedSide, cTSStringSet::kPersistVTable) ? "ok" : "bad") + " " + DumpSet(set) + " " + HeadCheck(set->mStrings);
     return text;
 }
 }
@@ -444,6 +450,8 @@ DIFF_TEST(StringSetFactory_CreateInstance, 0x1eb710)
 {
     Fixture fixture(ctx);
     FactoryObject factory{GameAddress(cTSResourceFactoryStringSet::kVTable), 1};
+    cTSResourceFactoryStringSet ownFactory;
+    ownFactory.mRefCount = 1;
     using Fn = bool(__thiscall *)(void *, void *, uint32_t, void **, uint32_t, uint32_t);
     for (uint32_t riid : {1u, 0xfb4cb0deu, 0xfb4cbaabu, 0x456b8f1du, 7u, 0u}) {
         std::string results[2];
@@ -451,10 +459,11 @@ DIFF_TEST(StringSetFactory_CreateInstance, 0x1eb710)
             fixture.Reset(Config());
             void *out = reinterpret_cast<void *>(uintptr_t(0x5555aaaa));
             difftest::FreeRecorder frees;
-            const bool answered = side ? reinterpret_cast<cTSResourceFactoryStringSet *>(&factory)->CreateInstance(&gDb, riid, &out, 0, 0)
+            const bool answered = side ? ownFactory.CreateInstance(
+                                             reinterpret_cast<ifaces::cIGZPersistDBRecord *>(&gDb), riid, &out, 0, 0)
                                        : ctx.Original<Fn>(0x1eb710)(&factory, &gDb, riid, &out, 0, 0);
             frees.Stop();
-            results[side] = std::string(answered ? "1 " : "0 ") + (uintptr_t(out) == 0x5555aaaa ? "unchanged" : DescribeCreated(out, riid)) +
+            results[side] = std::string(answered ? "1 " : "0 ") + (uintptr_t(out) == 0x5555aaaa ? "unchanged" : DescribeCreated(out, riid, side != 0)) +
                             " frees" + std::to_string(frees.Count()) + DumpEvents();
             if (answered) As<ifaces::cITSStringSet>(reinterpret_cast<cTSStringSet *>(static_cast<uint8_t *>(out) - (riid == 0x456b8f1d ? 4 : 0)))->Release();
         }
@@ -467,6 +476,8 @@ DIFF_TEST(StringSetFactory_CreateInstanceByType, 0x1eb7c0)
 {
     Fixture fixture(ctx);
     FactoryObject factory{GameAddress(cTSResourceFactoryStringSet::kVTable), 1};
+    cTSResourceFactoryStringSet ownFactory;
+    ownFactory.mRefCount = 1;
     using Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t);
     for (uint32_t type : {kKeyType, 0x43545353u, 0u})
         for (uint32_t riid : {0xfb4cb0deu, 0x456b8f1du, 7u}) {
@@ -475,10 +486,10 @@ DIFF_TEST(StringSetFactory_CreateInstanceByType, 0x1eb7c0)
                 fixture.Reset(Config());
                 void *out = reinterpret_cast<void *>(uintptr_t(0x5555aaaa));
                 difftest::FreeRecorder frees;
-                const bool answered = side ? reinterpret_cast<cTSResourceFactoryStringSet *>(&factory)->CreateInstanceByType(type, riid, &out, 0, 0)
+                const bool answered = side ? ownFactory.CreateInstanceByType(type, riid, &out, 0, 0)
                                            : ctx.Original<Fn>(0x1eb7c0)(&factory, type, riid, &out, 0, 0);
                 frees.Stop();
-                results[side] = std::string(answered ? "1 " : "0 ") + (uintptr_t(out) == 0x5555aaaa ? "unchanged" : DescribeCreated(out, riid)) +
+                results[side] = std::string(answered ? "1 " : "0 ") + (uintptr_t(out) == 0x5555aaaa ? "unchanged" : DescribeCreated(out, riid, side != 0)) +
                                 " frees" + std::to_string(frees.Count());
                 if (answered) As<ifaces::cITSStringSet>(reinterpret_cast<cTSStringSet *>(static_cast<uint8_t *>(out) - (riid == 0x456b8f1d ? 4 : 0)))->Release();
             }
@@ -491,6 +502,8 @@ DIFF_TEST(StringSetFactory_Write, 0x1ef2c0)
 {
     Fixture fixture(ctx);
     FactoryObject factory{GameAddress(cTSResourceFactoryStringSet::kVTable), 1};
+    cTSResourceFactoryStringSet ownFactory;
+    ownFactory.mRefCount = 1;
     using Fn = bool(__thiscall *)(void *, void *, void *);
     int scenario = 0;
     for (size_t nameLength : {size_t(0), size_t(5), size_t(0x3f), size_t(0x40), size_t(0x45)})
@@ -504,7 +517,8 @@ DIFF_TEST(StringSetFactory_Write, 0x1ef2c0)
                         set->mRefCount = 1;
                         set->mName.mString.assign(nameLength, 'n');
                         void *resource = resourceAnswers ? static_cast<void *>(set) : static_cast<void *>(&gDb);
-                        const bool result = ours ? reinterpret_cast<cTSResourceFactoryStringSet *>(&factory)->Write(resource, &gDb)
+                        const bool result = ours ? ownFactory.Write(
+                                                       static_cast<cIGZUnknown *>(resource), reinterpret_cast<cIGZUnknown *>(&gDb))
                                                  : ctx.Original<Fn>(0x1ef2c0)(&factory, resource, &gDb);
                         return std::string(result ? "true" : "false") + " rc" + std::to_string(set->mRefCount);
                     });

@@ -33,6 +33,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -309,55 +310,17 @@ MemIStream gIStream;
 #undef PA_BAD
 
 // ---- our reader, with a vtable of its own members (a slot nobody calls is null: a call faults) ----
-struct NoCount {
-    uint32_t AddRef() { return 1; }
-    uint32_t Release() { return 1; }
-};
-void *gReaderSlots[30];
-
-void MakeTable()
-{
-    using R = cGZPersistBinaryReader;
-    void **r = gReaderSlots;
-    r[0] = MemberAddress(&R::QueryInterface);
-    r[1] = MemberAddress(&NoCount::AddRef);
-    r[2] = MemberAddress(&NoCount::Release);
-    r[3] = MemberAddress(&R::ReadRoot);
-    r[4] = MemberAddress(&R::GetBool);
-    r[5] = MemberAddress(&R::GetSint8);
-    r[6] = MemberAddress(&R::GetUint8);
-    r[7] = MemberAddress(&R::GetSint16);
-    r[8] = MemberAddress(&R::GetUint16);
-    r[9] = MemberAddress(&R::GetSint32);
-    r[10] = MemberAddress(&R::GetUint32);
-    r[11] = MemberAddress(&R::GetFloat32);
-    r[12] = MemberAddress(&R::GetFloat64);
-    r[13] = MemberAddress(&R::GetBoolArray);
-    r[14] = MemberAddress(&R::GetVoid);
-    r[15] = MemberAddress(&R::GetVoid);
-    r[16] = MemberAddress(&R::GetSint16Array);
-    r[17] = MemberAddress(&R::GetUint16Array);
-    r[18] = MemberAddress(&R::GetSint32Array);
-    r[19] = MemberAddress(&R::GetUint32Array);
-    r[20] = MemberAddress(&R::GetFloat32Array);
-    r[21] = MemberAddress(&R::GetFloat64Array);
-    r[22] = MemberAddress(&R::GetGZStr);
-    r[23] = MemberAddress(&R::Skip);
-    r[24] = MemberAddress(&R::ReadObject);
-    r[25] = MemberAddress(&R::GetObjectRef);
-    r[26] = MemberAddress(&R::ReadStringRecord);
-    r[29] = MemberAddress(&R::DeletingDestructor);
-}
-
-cGZPersistBinaryReader gReaderObject;
+std::optional<cGZPersistBinaryReader> gReaderObject;
 
 ifaces::cIGZPersistReader *Reader()
 {
-    gReaderObject = cGZPersistBinaryReader{};
-    gReaderObject.mVTable = gReaderSlots;
-    gReaderObject.mRefCount = 1;
-    gReaderObject.mStream = &gIStream;
-    return reinterpret_cast<ifaces::cIGZPersistReader *>(&gReaderObject);
+    {
+        difftest::NotCounted quiet; // replacing the last case's reader frees its deque: the fixture's heap use
+        gReaderObject.emplace();
+    }
+    gReaderObject->mRefCount = 1;
+    gReaderObject->mStream = reinterpret_cast<cIGZIStream *>(&gIStream);
+    return reinterpret_cast<ifaces::cIGZPersistReader *>(&*gReaderObject);
 }
 
 // ---- the triangle sets the director makes: the library's, each held once more by the test ----
@@ -505,8 +468,7 @@ DIFF_TEST(gmdc_decode_acceptance, 0xa711b0)
     }
 
     gCtx = &ctx;
-    MakeTable();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "gmdc", kResources, Build,
                      [&](bool original, std::mt19937 &) { Decode(original, gSeed); });

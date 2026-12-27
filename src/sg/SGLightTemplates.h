@@ -131,7 +131,7 @@ public:
     {
         cPersistTypeInfo info;
         info.mName = NewTypeName("cLightT");
-        info.mWord4 = 0;
+        info.mTypeId = 0;
         info.mVersion = kVersion;
         return info;
     }
@@ -146,7 +146,7 @@ public:
         this->mImpl.Write(this, writer);
     }
     // shared 0x3a5fb0 -> 0xa3c750: the cSGResource part's (the virtual base).
-    uint32_t GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); }
+    void *GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); }
 
     // ---- cIGZPersistResource (the primary) ----
     // shared 0x3a56b0 -> 0x3a56a0: the node's count.

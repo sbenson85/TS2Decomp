@@ -1,0 +1,2 @@
+{"rva": "0xb39350", "name": "cTSProductInfo::RunningProduct", "status": "verified", "src": "src/ts/cTSProductInfo.cpp", "test": "tests/ts_product_info.cpp", "original_calls": [], "notes": "Lane 261215u. Hooked. A constant, 17."}
+{"rva": "0xb39360", "name": "cTSProductInfo::RunningProductMask", "status": "verified", "src": "src/ts/cTSProductInfo.cpp", "test": "tests/ts_product_info.cpp", "original_calls": [], "notes": "Lane 261215u. Hooked. A constant, 0x20000."}

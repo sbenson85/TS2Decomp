@@ -2,29 +2,31 @@
 #include "sg/cViewerRefNodeBaseImpl.h"
 
 #include "compgeom/CompGeom.h"
-#include "game/game.h"
 #include "game/owned.h"
 #include "game/original.h"
-#include "game/vtable.h"
 #include "gz/DeviceTargetSize.h"
 #include "gz/GraphicServices.h"
 #include "gz/cConnectionManager.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cEventSystemService.h"
 #include "gz/cIGZFrameWork.h"
+#include "gz/cSurfaceDX.h" // the target surfaces
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGTreeCode.h"
+#include "sg/cIDisplayList.h"
 #include "sg/cIViewerRefNode.h"
 #include "sg/cTextureManager.h"
 
 #include <cstring>
 #include <new>
+#include "ifaces/cIGZCOM.h"
+#include "rz/Singleton_20ddfb.h"
 
-TS2_OWNED_STATIC(float, 10f8d1c)[4]; // what the constructor copies to mVec (zero until something writes it)
+TS2_OWNED_STATIC(float, 10f8d1c)[4]; // what the constructor copies to mClearColor (zero until something writes it)
 
 namespace nGZSceneGraph {
 
@@ -35,11 +37,11 @@ constexpr uint32_t kBehaviorIid = 0xfb859324;         // cIAbstractBehaviorType,
 constexpr uint32_t kEventServiceId = 0x5b1e896f;      // the event system service
 constexpr uint32_t kEventServiceIid = 0x1b1e895a;
 constexpr uint32_t kFrameworkEvent = 0xbcf4e33;       // what the constructor asks the framework for (slot 3)
-constexpr uint32_t kTextureQueryKind = 5;
-constexpr uint32_t kTextureIid = 0xb96cc22;          // what the handle's object is asked for: the texture target
+constexpr uint32_t kAddedTextureFlags = 5;           // what SetTextureByName adds a given texture to the manager with
 constexpr uint32_t kConnectionChangedEvent = 0x5b51e806;
 constexpr uint32_t kFlagBoundChanged = 0xd;          // the held bound's flags the event handler forwards
 constexpr uint32_t kFlagBound = 0xb;
+constexpr uint8_t kAllPlanes = 0x3f; // a plane mask: inside all six frustum planes, no test needed
 
 // A held reference as the original assigns it: the new one counted before it is stored, the old one released after.
 inline void AssignRef(cIGZUnknown *&slot, cIGZUnknown *value)
@@ -81,54 +83,54 @@ cViewerRefNodeBaseImpl *cViewerRefNodeBaseImpl::Construct() { return ::new (this
 // (0xae06d0) The renderable level's first (the base class), then the viewer's words.
 cViewerRefNodeBaseImpl::cViewerRefNodeBaseImpl()
 {
-    mRef70 = nullptr;
+    mVisibilityFilter = nullptr;
     mEvent74 = nullptr;
-    mWord78 = 0xffffffffu;
+    mLastFrame = 0xffffffffu;
     mMode = 1;
     mScale = 1.0f;
     for (cIGZUnknown *&texture : mTextures) texture = nullptr;
-    mRef94 = nullptr;
+    mTextureDepthSurface = nullptr;
     mTextureHandle = 0xffffffffu;
     mColorSurface = nullptr;
     mDepthSurface = nullptr;
-    mRefA4 = nullptr;
-    mRefA8 = nullptr;
+    mRenderStrategy = nullptr;
+    mStrategyState = nullptr;
     mBound = nullptr;
     for (float &v : mPlane) v = 0.0f;
     mPlaneFlags = 0;
-    mWordC4 = 0;
+    mRenderType = 0;
     mLayerTagMatch = 2;
-    mVec[0] = 1.0f;
-    mVec[1] = mVec[2] = mVec[3] = 0.0f;
-    mWordCC = 3;
-    std::memcpy(mVec, ts2_rva_10f8d1c, sizeof(mVec)); // (the game's 16 bytes: zero until something writes them)
-    mScaleE0 = 1.0f;
-    mWordE4 = 0;
-    void *const framework = GetDirectorFrameworkObject();
+    mClearColor[0] = 1.0f;
+    mClearColor[1] = mClearColor[2] = mClearColor[3] = 0.0f;
+    mClearFlags = 3;
+    std::memcpy(mClearColor, ts2_rva_10f8d1c, sizeof(mClearColor)); // (the game's 16 bytes: zero until something writes them)
+    mClearDepth = 1.0f;
+    mClearStencil = 0;
+    cIGZCOM *const framework = GZCOM();
     ReleaseNull(mEvent74);
-    RawSlot<3>(framework, kFrameworkEvent, 1u, &mEvent74);
+    framework->GetClassObject(kFrameworkEvent, 1u, &mEvent74);
     AddLayerBits(0xffffffffu);
     mLayerTag = 0;
-    ReleaseNull(mRef70);
-    SetRefA8(nullptr);
+    ReleaseNull(mVisibilityFilter);
+    SetStrategyState(nullptr);
 }
 
 cViewerRefNodeBaseImpl::~cViewerRefNodeBaseImpl()
 {
-    ReleaseNull(mRef70);
-    ReleaseNull(mRefA4);
-    ReleaseNull(mRefA8);
+    ReleaseNull(mVisibilityFilter);
+    ReleaseNull(mRenderStrategy);
+    ReleaseNull(mStrategyState);
     // (the members' own releases, in reverse order of construction)
-    if (mRefA8) mRefA8->Release();
-    if (mRefA4) mRefA4->Release();
+    if (mStrategyState) mStrategyState->Release();
+    if (mRenderStrategy) mRenderStrategy->Release();
     if (mDepthSurface) mDepthSurface->Release();
     if (mColorSurface) mColorSurface->Release();
     HandleRelease(&mTextureHandle);
-    if (mRef94) mRef94->Release();
+    if (mTextureDepthSurface) mTextureDepthSurface->Release();
     for (int i = 3; i >= 0; --i)
         if (mTextures[i]) mTextures[i]->Release();
     if (mEvent74) mEvent74->Release();
-    if (mRef70) mRef70->Release();
+    if (mVisibilityFilter) mVisibilityFilter->Release();
 }
 
 void cViewerRefNodeBaseImpl::Destruct() { this->~cViewerRefNodeBaseImpl(); }
@@ -155,8 +157,11 @@ bool cViewerRefNodeBaseImpl::UsesDeviceTargets() { return mColorSurface == nullp
 
 // ---- the held bound node ----
 
-bool cViewerRefNodeBaseImpl::BoundSlot70() { return mBound ? mBound->IsEverywhere() : false; }
-bool cViewerRefNodeBaseImpl::BoundSlot73(uint32_t a, uint32_t b) { return mBound ? mBound->IntersectsBound(a, b) : false; }
+bool cViewerRefNodeBaseImpl::IsEverywhere() { return mBound ? mBound->IsEverywhere() : false; }
+bool cViewerRefNodeBaseImpl::IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame)
+{
+    return mBound ? mBound->IntersectsBound(bound, boundFrame) : false;
+}
 bool cViewerRefNodeBaseImpl::IntersectsLinear(nGZCompGeom::cILinear3 *linear)
 {
     return mBound ? mBound->IntersectsLinear(linear) : false;
@@ -199,7 +204,7 @@ void cViewerRefNodeBaseImpl::SetBound(cIBoundedNode *outer, cIBoundedNode *bound
     if (!bound) return;
     bound->Connect(kEventA884a15, outer, kEventA884a15);
     void *service = nullptr;
-    if (auto *const framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kEventServiceId, kEventServiceIid, &service);
     // (the original calls through the answer without a test: the event system is always there)
     bool connected = true;
@@ -226,11 +231,10 @@ void cViewerRefNodeBaseImpl::SetBoundAndPlane(cIBoundedNode *outer, cIBoundedNod
 
 // ---- the texture ----
 
-uint32_t cViewerRefNodeBaseImpl::CallTextureSlot7()
+uint32_t cViewerRefNodeBaseImpl::GetTextureCount()
 {
     if (mMode != 0) return mMode;
-    cIGZUnknown *const texture = HandleGet(&mTextureHandle);
-    return RawSlot<7>(texture);
+    return static_cast<cITexture *>(HandleGet(&mTextureHandle))->GetDeviceTextureCount();
 }
 
 bool cViewerRefNodeBaseImpl::IsDeviceViewMode() { return mMode == 1 && mTextures[0] == nullptr; }
@@ -241,26 +245,26 @@ void cViewerRefNodeBaseImpl::SetSurfaces(cIGZUnknown *color, cIGZUnknown *depth)
     AssignRef(mDepthSurface, depth);
 }
 
-void cViewerRefNodeBaseImpl::SetRefA8(cIGZUnknown *ref) { AssignRef(mRefA8, ref); }
-void cViewerRefNodeBaseImpl::SetRefA4(cIGZUnknown *ref) { AssignRef(mRefA4, ref); }
+void cViewerRefNodeBaseImpl::SetStrategyState(cIGZUnknown *ref) { AssignRef(mStrategyState, ref); }
+void cViewerRefNodeBaseImpl::SetRenderStrategy(cIGZUnknown *ref) { AssignRef(mRenderStrategy, ref); }
 
-void cViewerRefNodeBaseImpl::SetExplicit(cIGZUnknown *texture, cIGZUnknown *ref94, float scale)
+void cViewerRefNodeBaseImpl::SetExplicit(cIGZUnknown *texture, cIGZUnknown *textureDepth, float scale)
 {
     mMode = 1;
     mScale = scale;
     AssignRef(mTextures[0], texture);
-    AssignRef(mRef94, ref94);
+    AssignRef(mTextureDepthSurface, textureDepth);
     for (int i = 1; i < 4; ++i) ReleaseNull(mTextures[i]);
     HandleReset(&mTextureHandle);
 }
 
-void cViewerRefNodeBaseImpl::SetTextures(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *ref94, float scale)
+void cViewerRefNodeBaseImpl::SetTextures(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *textureDepth, float scale)
 {
     mMode = count;
     mScale = scale;
     cIGZUnknown **const held = mTextures;
     for (uint32_t i = 0; i < count; ++i) AssignRef(held[i], textures[i]); // (the original does not clamp the count)
-    AssignRef(mRef94, ref94);
+    AssignRef(mTextureDepthSurface, textureDepth);
     for (uint32_t i = count; i < 4; ++i) ReleaseNull(held[i]);
     HandleReset(&mTextureHandle);
 }
@@ -279,7 +283,7 @@ void cViewerRefNodeBaseImpl::SetTexture(uint32_t id)
     for (cIGZUnknown *&texture : mTextures) ReleaseNull(texture);
 }
 
-void cViewerRefNodeBaseImpl::SetTextureByName(const char *name, uint32_t group)
+void cViewerRefNodeBaseImpl::SetTextureByName(const char *name, cIGZUnknown *texture)
 {
     if (!name) {
         SetExplicit(nullptr, nullptr, 1.0f);
@@ -287,30 +291,27 @@ void cViewerRefNodeBaseImpl::SetTextureByName(const char *name, uint32_t group)
     }
     uint32_t found = 0xffffffffu;
     uint32_t made;
-    if (group) {
-        const uint32_t id = VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, const char *, uint32_t), 20>(
-            TextureManager(), group, name, kTextureQueryKind);
-        HandleFromId(&made, id);
-    } else {
+    if (texture)
+        HandleFromId(&made, TextureManager()->Add(texture, name, kAddedTextureFlags));
+    else
         HandleFromName(&made, name);
-    }
     HandleAssign(&found, &made);
     HandleRelease(&made);
     SetTexture(found);
     HandleRelease(&found);
 }
 
-cIGZUnknown *cViewerRefNodeBaseImpl::GetHandleTexture()
+cIRenderTargetTexture *cViewerRefNodeBaseImpl::GetHandleTexture()
 {
     if (mTextureHandle == 0xffffffffu) return nullptr;
     cIGZUnknown *const object = HandleGet(&mTextureHandle);
-    cIGZUnknown *held = nullptr;
-    if (!object->QueryInterface(kTextureIid, reinterpret_cast<void **>(&held))) {
+    cIRenderTargetTexture *held = nullptr;
+    if (!object->QueryInterface(cIRenderTargetTexture::kIid, reinterpret_cast<void **>(&held))) {
         if (held) held->Release();
         return nullptr;
     }
-    cIGZUnknown *result = nullptr;
-    if (RawSlot<6, bool>(held)) {
+    cIRenderTargetTexture *result = nullptr;
+    if (held->IsCreated()) {
         if (held) held->AddRef(); // (the original copies the pointer into a counted temporary, then drops it)
         result = held;
         if (held) held->Release();
@@ -334,35 +335,36 @@ cViewerTargetSize *cViewerRefNodeBaseImpl::GetTargetSize(cViewerTargetSize *out)
             return out;
         }
     } else if (mMode == 0) {
-        cIGZUnknown *const texture = GetHandleTexture();
-        if (texture) {
-            out->mWidth = RawSlot<20>(RawSlot<17, cIGZUnknown *>(texture, 0u));
-            out->mHeight = RawSlot<21>(RawSlot<17, cIGZUnknown *>(texture, 0u));
-            out->mScale = RawSlot<16, float>(texture);
+        if (cIRenderTargetTexture *const texture = GetHandleTexture()) {
+            out->mWidth = texture->GetTargetSurface(0)->GetWidth();
+            out->mHeight = texture->GetTargetSurface(0)->GetHeight();
+            out->mScale = texture->GetAspect();
         }
         return out;
     }
     // ORIGINAL-BUG: mode >= 2 with no first texture dereferences null here, as in the original.
-    out->mWidth = RawSlot<20>(mTextures[0]);
-    out->mHeight = RawSlot<21>(mTextures[0]);
+    nGZGraphic4::cISurface *const surface = static_cast<nGZGraphic4::cISurface *>(mTextures[0]);
+    out->mWidth = surface->GetWidth();
+    out->mHeight = surface->GetHeight();
     out->mScale = mScale;
     return out;
 }
 
-cIGZUnknown *cViewerRefNodeBaseImpl::GetTextureRef94()
+cIGZUnknown *cViewerRefNodeBaseImpl::GetTextureDepthSurface()
 {
     if (mMode == 1) {
-        if (mTextures[0]) return mRef94;
+        if (mTextures[0]) return mTextureDepthSurface;
         nGZGraphic4::cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
         if (device && device->IsDeviceReady()) return device->GetTargetProviderSurface();
         return nullptr;
     }
-    if (mMode != 0) return mRef94;
+    if (mMode != 0) return mTextureDepthSurface;
     // ORIGINAL-BUG: an invalid handle (-1) gives a null object, which is dereferenced here as in the original.
     cIGZUnknown *const object = HandleGet(&mTextureHandle);
-    cIGZUnknown *held = nullptr;
-    if (object->QueryInterface(kTextureIid, reinterpret_cast<void **>(&held)) && RawSlot<6, bool>(object)) {
-        cIGZUnknown *const result = RawSlot<18, cIGZUnknown *>(held);
+    cIRenderTargetTexture *held = nullptr;
+    if (object->QueryInterface(cIRenderTargetTexture::kIid, reinterpret_cast<void **>(&held)) &&
+        static_cast<cITexture *>(object)->IsCreated()) {
+        cIGZUnknown *const result = held->GetDepthSurface();
         if (held) held->Release();
         return result;
     }
@@ -381,9 +383,10 @@ cIGZUnknown *cViewerRefNodeBaseImpl::GetTextureN(int32_t index)
     if (mMode != 0) return mTextures[index];
     // ORIGINAL-BUG: an invalid handle (-1) gives a null object, which is dereferenced here as in the original.
     cIGZUnknown *const object = HandleGet(&mTextureHandle);
-    cIGZUnknown *held = nullptr;
-    if (object->QueryInterface(kTextureIid, reinterpret_cast<void **>(&held)) && RawSlot<6, bool>(object)) {
-        cIGZUnknown *const result = RawSlot<17, cIGZUnknown *>(held, index);
+    cIRenderTargetTexture *held = nullptr;
+    if (object->QueryInterface(cIRenderTargetTexture::kIid, reinterpret_cast<void **>(&held)) &&
+        static_cast<cITexture *>(object)->IsCreated()) {
+        cIGZUnknown *const result = held->GetTargetSurface(static_cast<uint32_t>(index));
         if (held) held->Release();
         return result;
     }
@@ -396,8 +399,9 @@ cIGZUnknown *cViewerRefNodeBaseImpl::GetTextureN(int32_t index)
 void cViewerRefNodeBaseImpl::CullAndDraw(cIBoundedNode *outer, cViewerView *view, uint32_t mask)
 {
     if (view->mNode == outer) return;
+    cIDisplayList *const list = static_cast<cIDisplayList *>(view->mDrawer);
     if (!mBound) {
-        RawSlot<27, void>(view->mDrawer, outer, 0u);
+        list->AddPassEntry(outer, 0);
         return;
     }
     if (mPlaneFlags & kPlaneActiveFlag) {
@@ -405,12 +409,13 @@ void cViewerRefNodeBaseImpl::CullAndDraw(cIBoundedNode *outer, cViewerView *view
         float plane[4];
         std::memcpy(plane, mPlane, sizeof(plane));
         reinterpret_cast<const nGZCompGeom::RigidTransform3 &>(world).TransformPlane(plane); // carried by the transform (0x19ca50)
-        const float side = plane[1] * view->mEye[1];
-        const float behind = ((side + plane[0] * view->mEye[0]) + plane[2] * view->mEye[2]) + plane[3];
+        const float *const eye = view->mView.mOffset;
+        const float side = plane[1] * eye[1];
+        const float behind = ((side + plane[0] * eye[0]) + plane[2] * eye[2]) + plane[3];
         if (0.0f > behind) return;
     }
-    if (uint8_t(mask) == 0x3f) {
-        RawSlot<27, void>(view->mDrawer, outer, 0x3fu);
+    if (uint8_t(mask) == kAllPlanes) {
+        list->AddPassEntry(outer, kAllPlanes);
         return;
     }
     const cBoundBox box = mBound->GetBoundBoxIn(&view->mFrame);
@@ -420,14 +425,13 @@ void cViewerRefNodeBaseImpl::CullAndDraw(cIBoundedNode *outer, cViewerView *view
     const nGZCompGeom::Vec3 half{halfX, halfY, halfZ};
     const nGZCompGeom::Vec3 centre{box.mMin[0] + halfX, halfY + box.mMin[1], halfZ + box.mMin[2]};
     uint8_t planes = uint8_t(mask);
-    if (view->mFrustum.ClassifyBoxAt(&planes, &half, &centre) <= 0)
-        RawSlot<27, void>(view->mDrawer, outer, (mask & 0xffffff00u) | planes);
+    if (view->mFrustum.ClassifyBoxAt(&planes, &half, &centre) <= 0) list->AddPassEntry(outer, planes);
 }
 
-void cViewerRefNodeBaseImpl::OnEvent(cIBoundedNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cViewerRefNodeBaseImpl::OnEvent(cIBoundedNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     cCompositionTreeNodeImpl::OnEvent(outer, type, arg1, data, sender);
-    const auto boundIsSender = [&] { return mBound && static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mBound)) == sender; };
+    const auto boundIsSender = [&] { return mBound && static_cast<cIGZUnknown *>(mBound) == sender; };
     if (type != kEventA884a15) {
         if (type != kConnectionChangedEvent) {
             if (type != kBoundChangedEvent) return;
@@ -468,15 +472,15 @@ void cViewerRefNodeBaseImpl::Read(cIBoundedNode *outer, ifaces::cIGZPersistReade
         }
     }
     mLayerTagMatch = reader->GetUint8();
-    mWordC4 = reader->GetUint32();
+    mRenderType = reader->GetUint32();
     if (info.mVersion >= 4) {
-        mWordCC = reader->GetUint32();
-        mVec[0] = reader->GetFloat32();
-        mVec[1] = reader->GetFloat32();
-        mVec[2] = reader->GetFloat32();
-        mVec[3] = reader->GetFloat32();
-        mScaleE0 = reader->GetFloat32();
-        mWordE4 = reader->GetUint32();
+        mClearFlags = reader->GetUint32();
+        mClearColor[0] = reader->GetFloat32();
+        mClearColor[1] = reader->GetFloat32();
+        mClearColor[2] = reader->GetFloat32();
+        mClearColor[3] = reader->GetFloat32();
+        mClearDepth = reader->GetFloat32();
+        mClearStencil = reader->GetUint32();
     }
     if (info.mName) info.mName->Release();
 }
@@ -489,7 +493,7 @@ void cViewerRefNodeBaseImpl::CloneInto(cICompositionTreeNode *source, cIComposit
     cRenderableNodeImpl::CloneInto(source, clone, cloneImpl, mode, context);
     cloneImpl->mMode = mMode;
     for (int i = 0; i < 4; ++i) AssignRef(cloneImpl->mTextures[i], mTextures[i]);
-    AssignRef(cloneImpl->mRef94, mRef94);
+    AssignRef(cloneImpl->mTextureDepthSurface, mTextureDepthSurface);
     HandleAssign(&cloneImpl->mTextureHandle, &mTextureHandle);
     AssignRef(cloneImpl->mColorSurface, mColorSurface);
     AssignRef(cloneImpl->mDepthSurface, mDepthSurface);
@@ -498,14 +502,14 @@ void cViewerRefNodeBaseImpl::CloneInto(cICompositionTreeNode *source, cIComposit
         // The context's clone of the bound (asked also for no bound), counted for us.
         cIBoundedNode *bound = nullptr;
         context->FindClone(mBound, cIBoundedNode::kIid, &bound);
-        target->Slot101(bound ? bound : mBound, mPlane, mPlaneFlags);
+        target->SetBoundAndPlane(bound ? bound : mBound, mPlane, mPlaneFlags);
         if (bound) bound->Release();
     } else {
-        target->Slot101(mBound, mPlane, mPlaneFlags);
+        target->SetBoundAndPlane(mBound, mPlane, mPlaneFlags);
     }
     target->SetLayerTagMatch(mLayerTagMatch);
-    target->Slot97(mWordC4);
-    target->Slot103(mRef70);
+    target->SetRenderType(mRenderType);
+    target->SetVisibilityFilter(mVisibilityFilter);
 }
 
 bool cViewerRefNodeBaseImpl::IsKindOf(uint32_t iid) { return iid == kIid || cRenderableNodeImpl::IsKindOf(iid); }
@@ -513,7 +517,7 @@ bool cViewerRefNodeBaseImpl::IsKindOf(uint32_t iid) { return iid == kIid || cRen
 cPersistTypeInfo *cViewerRefNodeBaseImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cViewerRefNodeBase");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }
@@ -525,10 +529,7 @@ void cViewerRefNodeBaseImpl::Write(cIBoundedNode *outer, ifaces::cIGZPersistWrit
     if (info.mName) info.mName->Release();
     cRenderableNodeImpl::Write(outer, writer);
     if (mTextureHandle != 0xffffffffu) {
-        uint32_t record[4];
-        char *const *const answer = VirtualCall<char *const *(__thiscall *)(void *, void *, uint32_t), 24>(
-            TextureManager(), record, mTextureHandle);
-        char *const name = *answer;
+        const char *const name = TextureManager()->GetInfo(mTextureHandle).name;
         writer->SetUint8(name != nullptr);
         if (name) writer->WriteRZCharStr(name);
     } else {
@@ -545,14 +546,14 @@ void cViewerRefNodeBaseImpl::Write(cIBoundedNode *outer, ifaces::cIGZPersistWrit
         writer->SetUint32(mPlaneFlags);
     }
     writer->SetByte(mLayerTagMatch);
-    writer->SetUint32(mWordC4);
-    writer->SetUint32(mWordCC);
-    writer->SetFloat32(mVec[0]);
-    writer->SetFloat32(mVec[1]);
-    writer->SetFloat32(mVec[2]);
-    writer->SetFloat32(mVec[3]);
-    writer->SetFloat32(mScaleE0);
-    writer->SetUint32(mWordE4);
+    writer->SetUint32(mRenderType);
+    writer->SetUint32(mClearFlags);
+    writer->SetFloat32(mClearColor[0]);
+    writer->SetFloat32(mClearColor[1]);
+    writer->SetFloat32(mClearColor[2]);
+    writer->SetFloat32(mClearColor[3]);
+    writer->SetFloat32(mClearDepth);
+    writer->SetUint32(mClearStencil);
 }
 
 } // namespace nGZSceneGraph

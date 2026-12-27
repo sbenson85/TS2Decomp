@@ -9,8 +9,12 @@ using GeometryBuilderAdapters = nGZSceneGraph::cGeometryBuilderAdapters;
 // (four ours, five the game's) through their vtables and vtordisp thunks. QueryInterface and Release are referenced only
 // from builder-family vtables and callers (docs/verification.md, the family check). Left original: Read 0x9dc310 and
 // AddRef 0x2582b0 (folded across unrelated classes). Through callers: the template's Release 0xa454c0 and notify body
-// 0xa45540, the event-manager getter 0xa45010, the base GetTypeInfo 0xa456d0 (only Write and the vtable reach it).
+// 0xa45540 (the event-manager getter 0xa45010 is hooked since lane 261205d), the base GetTypeInfo 0xa456d0 (only Write and the vtable reach it). The
+// constructor 0xa44b50 (called as a base part, flag 0) is our compiler's own; through callers: the template's
+// constructor / destructor / deleting destructor 0xa44b10 / 0xa44ba0 / 0xa44c00 and the base deleting destructor 0xa44c20.
 const HookSpec kHooks[] = {
+    {"nGZSceneGraph_cGeometryBuilder_Construct", 0xa44b50, 32, 0x8eedd8c7, const_cast<uint8_t *>(&cGeometryBuilder_BasePartConstructor)},
+    {"nGZSceneGraph_cGeometryBuilder_Destruct", 0xa44bd0, 32, 0xaa594edd, reinterpret_cast<void *>(&GeometryBuilderAdapters::Destruct)},
     {"nGZSceneGraph_cGeometryBuilder_QueryInterface", 0xa45310, 32, 0x4105becc, reinterpret_cast<void *>(&GeometryBuilderAdapters::QueryInterface)},
     {"nGZSceneGraph_cGeometryBuilder_Release", 0xa45530, 8, 0x44fa9611, reinterpret_cast<void *>(&GeometryBuilderAdapters::Release)},
     {"nGZSceneGraph_cGeometryBuilder_vf12_5", 0xa45790, 32, 0x79c6bdcc, reinterpret_cast<void *>(&GeometryBuilderAdapters::Write)},
@@ -24,6 +28,9 @@ const HookSpec kHooks[] = {
     {"FUN_a0a45660", 0xa45660, 32, 0x86e6677f, reinterpret_cast<void *>(&GeometryBuilderAdapters::NotifyListeners)},
     {"FUN_a0a456c0", 0xa456c0, 10, 0x1edb0dbf, reinterpret_cast<void *>(&GeometryBuilderAdapters::SetListener)},
     {"nGZSceneGraph_cGeometryBuilder_EventRegistry", 0xa453a0, 32, 0xe14363d8, reinterpret_cast<void *>(&nGZSceneGraph::cGeometryBuilderBehaviorTraits::RegistryFor)},
+    // The connection manager's cached getter (lane 261205d): the behaviour template's static for this instantiation.
+    {"nGZSceneGraph_cGeometryBuilder_GetEventManager", 0xa45010, 32, 0x5f4129c6,
+     reinterpret_cast<void *>(&nGZSceneGraph::cGeometryBuilderBehavior::GetEventManager)},
 };
 REGISTER_HOOKS(kHooks);
 

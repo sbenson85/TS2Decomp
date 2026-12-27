@@ -1,4 +1,5 @@
 #pragma once
+#include "game/owned.h"
 #include "simantics/PrimExpression.h"
 #include "simantics/PrimHandlers.h"
 
@@ -14,17 +15,18 @@
 // The objects are reached only through vtable slots (the slot numbers are the vtable offsets / 4); what each slot
 // does is mostly unknown, so the code names the role it plays in the handler.
 
-constexpr int kPrimReadSlot = 7; // secondary slot 7: the operand reader (cTSObject::vf4_7 0x531700, 7 stack arguments)
-
 // The object as these handlers see it. Same prefix as PrimObject (PrimHandlers.h): the secondary subobject at +4 (its
 // vtable slot 7 reads an operand), the field at +0x40 and the one at +0x48.
 struct PrimMidObject {
-    void **mVTable;         // +0x00 primary vtable (cTSObject, 0xdd2f0c)
+    void **mPrimaryFace;    // +0x00 primary vtable (cTSObject, 0xdd2f0c)
     void **mSecondary;      // +0x04 vtable of the secondary subobject (this + 4 is that subobject)
-    uint8_t mPad[0x38];     // +0x08..+0x3f
-    void *mContext;         // +0x40 a holder: the object it points to (0x57cc80 reads the pointer) is the context
-    uint8_t mPad2[4];       // +0x44
+    uint8_t mPadAfterSecondary[0x38]; // +0x08..+0x3f
+    void *mContext;                 // +0x40 a holder: the object it points to (0x57cc80 reads the pointer) is the context
+    uint8_t mPadAfterContext[4];    // +0x44
     void *mOwner;           // +0x48
+
+    // Slot 7 of the secondary subobject (this + 4): reads an operand.
+    int16_t ReadOperand(uint32_t scope, uint32_t id, SimDataRef *dest = nullptr, float **floatDest = nullptr);
 
     // 0x5988a0 (opcode 0x00, Idle). The counter is the frame's 16-bit value number param word +4 (error 8 when that
     // is negative or not below the frame's slot 26 count). Without a ticking context (slot 14 of the context's slot-3
@@ -99,6 +101,9 @@ struct SimFixedPoint {
     // 0x460400 (__thiscall, ret 4): the octant (0..7) of the direction from this position to `to`. Both
     // positions are scaled by 2^-16 to floats; the rest is a comparison of |dy|, |dx| against tan(22.5 degrees).
     int32_t Octant(const SimFixedPoint *to) const;
+
+    // 0x45c450 (__thiscall, ret 4; `other` by address)
+    bool operator!=(const SimFixedPoint &other) const { return mY != other.mY || mX != other.mX; }
 };
 static_assert(sizeof(SimFixedPoint) == 8, "SimFixedPoint layout");
 
@@ -115,5 +120,7 @@ static_assert(sizeof(SimFixed) == 4, "SimFixed layout");
 float Atan2Float(float y, float x);
 
 // The float table 0x58a110 leaves for the comparator (the game global 0x10dbf50).
+TS2_OWNED_STATIC(const float *, 10dbf50);
+inline const float *&RankCompareTable() { return ts2_rva_10dbf50; }
 // 0x5a9330 (__cdecl): the qsort comparator over ids: -1 if table[*a] - table[*b] < -0.01, 1 if > 0.01, else 0.
 int __cdecl RankCompare(const int32_t *a, const int32_t *b);

@@ -101,8 +101,10 @@ uint32_t __fastcall GetTableAdsFake(void *self, void *, void *out, uint32_t life
     const uint32_t n = Scripted(Off(self), 60) % 3;
     for (uint32_t i = 0; i < n; ++i) {
         TreeTableAd ad;
-        ad.mFirst = Mix(gSeed, 60, i);
-        ad.mSecond = static_cast<uint16_t>(Mix(gSeed, 61, i));
+        const uint32_t first = Mix(gSeed, 60, i);
+        ad.mFirst = static_cast<int16_t>(first);
+        ad.mSecond = static_cast<int16_t>(first >> 16);
+        ad.mThird = static_cast<int16_t>(Mix(gSeed, 61, i));
         vec->push_back(ad);
     }
     return reinterpret_cast<uint32_t>(vec);
@@ -120,8 +122,10 @@ uint32_t __fastcall GetTraitAdsFake(void *self, void *, void *out, uint32_t life
         std::vector<TraitAdValue> inner;
         for (uint32_t k = 0; k < (i + Scripted(Off(self), 61)) % 3; ++k) {
             TraitAdValue v;
-            v.mFirst = Mix(gSeed, 62, i * 4 + k);
-            v.mSecond = static_cast<uint16_t>(Mix(gSeed, 63, i * 4 + k));
+            const uint32_t first = Mix(gSeed, 62, i * 4 + k);
+            v.mFirst = static_cast<int16_t>(first);
+            v.mSecond = static_cast<int16_t>(first >> 16);
+            v.mThird = static_cast<int16_t>(Mix(gSeed, 63, i * 4 + k));
             inner.push_back(v);
         }
         vec->push_back(std::move(inner));
@@ -175,13 +179,13 @@ void BuildScoreWorld(WorldP &w, uint32_t seed, uint32_t salt)
 
     // The person.
     Use(w.vtPerson, 38, 0);
-    RetValue(&self->mPersonVTable, 38, NoiseAl(r, chance(40)), w);
+    RetValue(self->mPersonFace, 38, NoiseAl(r, chance(40)), w);
     Use(w.vtPerson, 30, 0);
-    RetValue(&self->mPersonVTable, 30, NoiseAl(r, chance(35)), w);
+    RetValue(self->mPersonFace, 30, NoiseAl(r, chance(35)), w);
     Use(w.vtPerson, 20, 0);
-    RetValue(&self->mPersonVTable, 20, r() % 17, w);
+    RetValue(self->mPersonFace, 20, r() % 17, w);
     Use(w.vtPerson, 8, 0);
-    RetObject(&self->mPersonVTable, 8, &Fk(w, kActorObject), w);
+    RetObject(self->mPersonFace, 8, &Fk(w, kActorObject), w);
     // (The person factor is the person's slot 366, past the harness's 256-slot vtable: the person gets a longer copy.)
     static void *bigVtable[400];
     UseFloat<128, 2>(w.vtThis);
@@ -192,8 +196,8 @@ void BuildScoreWorld(WorldP &w, uint32_t seed, uint32_t salt)
     self->mVTable = bigVtable;
     RetValue(w.obj, 366, Edge16(r), w);
     RetValue(w.obj, 128, Edge16(r), w);
-    RetValue(&self->mPersonVTable, 78, Edge16(r), w);
-    RetValue(&self->mPersonVTable, 79, Edge16(r), w);
+    RetValue(self->mPersonFace, 78, Edge16(r), w);
+    RetValue(self->mPersonFace, 79, Edge16(r), w);
     // The motives object (the person's +0x60c).
     UseFloat<6, 0>(w.vt60c);
     UseFloat<7, 1>(w.vt60c);

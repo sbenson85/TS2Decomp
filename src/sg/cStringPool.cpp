@@ -75,7 +75,7 @@ void *cStringHandleIterator::operator new(size_t) noexcept { return reinterpret_
 
 void cStringHandleIterator::operator delete(void *block) noexcept { reinterpret_cast<RZFastFixed0x10 *>(&ts2_rva_10f8c60)->Free(block); }
 
-cStringHandleIterator::cStringHandleIterator(const std::vector<void *> *table, uint32_t index)
+cStringHandleIterator::cStringHandleIterator(const cStringPool::Table *table, uint32_t index)
     : mCount(0), mIndex(index), mTable(table)
 {
     if (index < table->size() && (*table)[index] == nullptr) Next();
@@ -151,27 +151,29 @@ void cStringPool::Init() { mStarted = true; }
 
 void cStringPool::Shutdown()
 {
-    mEntries.clear();
+    mKeys.clear();
     mTable.clear();
     mFree.clear();
     mStarted = false;
 }
 
-cStringPool::Entry *cStringPool::Find(uint32_t handle) const
+const cStringPool::Key *cStringPool::Find(uint32_t handle) const
 {
     if (!mStarted || handle >= mTable.size()) return nullptr;
-    return static_cast<Entry *>(mTable[handle]);
+    return mTable[handle];
 }
 
 uint32_t cStringPool::Intern(const char *text, bool caseSensitive)
 {
     if (!mStarted || text == nullptr) return kNoHandle;
-    std::string key(text);
-    if (key.empty()) return kNoHandle;
-    if (!caseSensitive) _strlwr(key.data());
+    Key key(text, 0, kNoHandle);
+    std::string &chars = key.mText.mString;
+    if (chars.empty()) return kNoHandle;
+    if (!caseSensitive) _strlwr(&chars[0]);
+    key.mHash = JenkinsHash(chars.data(), static_cast<uint32_t>(chars.size()), 0);
 
-    auto found = mEntries.find(key);
-    if (found != mEntries.end()) return found->second.mIndex;
+    auto found = mKeys.find(key);
+    if (found != mKeys.end()) return found->mIndex;
 
     uint32_t index;
     if (mFree.empty()) {
@@ -181,57 +183,55 @@ uint32_t cStringPool::Intern(const char *text, bool caseSensitive)
         index = mFree.back();
         mFree.pop_back();
     }
-    const uint32_t hash = JenkinsHash(key.data(), static_cast<uint32_t>(key.size()), 0);
-    auto added = mEntries.emplace(std::move(key), Entry{0, hash, 0, index, nullptr}).first;
-    added->second.mText = &added->first;
-    mTable[index] = &added->second;
+    key.mIndex = index;
+    mTable[index] = &*mKeys.insert(std::move(key)).first;
     return index;
 }
 
 void cStringPool::AddRefHandle(uint32_t handle)
 {
     if (handle == kNoHandle) return;
-    if (Entry *entry = Find(handle)) ++entry->mCount;
+    if (const Key *key = Find(handle)) ++key->mCount;
 }
 
 void cStringPool::ReleaseHandle(uint32_t handle)
 {
     if (handle == kNoHandle) return;
-    Entry *entry = Find(handle);
-    if (entry == nullptr || --entry->mCount != 0) return;
-    mEntries.erase(mEntries.find(*entry->mText)); // by iterator: the key is the erased node's own
+    const Key *key = Find(handle);
+    if (key == nullptr || --key->mCount != 0) return;
+    mKeys.erase(mKeys.find(*key)); // by iterator: the key looked up is the erased node's own
     mTable[handle] = nullptr;
     mFree.push_back(handle);
 }
 
 const char *cStringPool::GetText(uint32_t handle)
 {
-    const Entry *entry = Find(handle);
-    return entry ? entry->mText->c_str() : ts2_rva_d9b9d0;
+    const Key *key = Find(handle);
+    return key ? key->mText.ToChar() : ts2_rva_d9b9d0;
 }
 
 uint32_t cStringPool::GetLength(uint32_t handle)
 {
-    const Entry *entry = Find(handle);
-    return entry ? static_cast<uint32_t>(entry->mText->size()) : 0;
+    const Key *key = Find(handle);
+    return key ? key->mText.Strlen() : 0;
 }
 
 uint32_t cStringPool::GetHash(uint32_t handle)
 {
-    const Entry *entry = Find(handle);
-    return entry ? entry->mHash : 0;
+    const Key *key = Find(handle);
+    return key ? key->mHash : 0;
 }
 
 uint32_t cStringPool::GetCrc(uint32_t handle)
 {
-    Entry *entry = Find(handle);
-    if (entry == nullptr) return 0;
-    if (entry->mCrc == 0) {
+    const Key *key = Find(handle);
+    if (key == nullptr) return 0;
+    if (key->mCrc == 0) {
         // Through this pool's own slot 8, as the original.
         const char *text = GetText(handle);
-        if (text != nullptr && *text != '\0') entry->mCrc = StringKeyParser::Crc32(text, 1);
+        if (text != nullptr && *text != '\0') key->mCrc = StringKeyParser::Crc32(text, 1);
     }
-    return entry->mCrc;
+    return key->mCrc;
 }
 
 nGZEvent::cAttributeIDRange cStringPool::GetHandles()

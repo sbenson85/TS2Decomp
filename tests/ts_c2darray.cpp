@@ -32,12 +32,12 @@ template <class T> T Value(std::mt19937 &rng)
 template <class T> nTSWorld::c2DArray<T> *Make(uint32_t seed, uint32_t w, uint32_t h, uint32_t extra)
 {
     std::mt19937 rng(seed);
-    auto *a = static_cast<nTSWorld::c2DArray<T> *>(::operator new(sizeof(nTSWorld::c2DArray<T>)));
-    a->mVTable = GameAddress<void>(nTSWorld::c2DArray<T>::kVTable);
+    auto *a = new nTSWorld::c2DArray<T>;
+    // The original reaches its own bodies through the game's vtable; ours is called through the adapters.
+    *reinterpret_cast<const void **>(a) = GameAddress<void>(nTSWorld::c2DArray<T>::kVTable);
     a->mRefCount = 1 + seed % 3;
     a->mWidth = w;
     a->mHeight = h;
-    new (&a->mData) std::vector<T>();
     a->mData.reserve(w * h + extra);
     for (uint32_t i = 0; i < w * h; ++i) a->mData.push_back(Value<T>(rng));
     // Spare capacity holds random bytes (fresh heap is often zero): a grow within capacity must store its zeros itself.
@@ -48,7 +48,7 @@ template <class T> nTSWorld::c2DArray<T> *Make(uint32_t seed, uint32_t w, uint32
 
 template <class T> void Capture(Blob &out, const nTSWorld::c2DArray<T> *a)
 {
-    out.insert(out.end(), {uint32_t(a->mVTable == GameAddress<void>(nTSWorld::c2DArray<T>::kVTable)), a->mRefCount, a->mWidth,
+    out.insert(out.end(), {a->mRefCount, a->mWidth,
         a->mHeight, uint32_t(a->mData.size()), uint32_t(a->mData.capacity())});
     for (T v : a->mData) {
         uint32_t bits = 0;
@@ -93,7 +93,7 @@ template <class T> Blob RunWrite(difftest::Context &ctx, bool ours, uint32_t see
     bool threw = false;
     try {
         auto *stream = reinterpret_cast<ifaces::cIGZOStream *>(&gOut);
-        returned = ours ? a->Write(stream) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(Rvas<T>::write)(a, stream);
+        returned = ours ? nTSWorld::c2DArrayAdapters<T>::Write(a, nullptr, stream) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(Rvas<T>::write)(a, stream);
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -114,7 +114,7 @@ template <class T> Blob RunRead(difftest::Context &ctx, bool ours, const std::ve
     bool threw = false;
     try {
         auto *stream = reinterpret_cast<ifaces::cIGZIStream *>(&gIn);
-        returned = ours ? a->Read(stream) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(Rvas<T>::read)(a, stream);
+        returned = ours ? nTSWorld::c2DArrayAdapters<T>::Read(a, nullptr, stream) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(Rvas<T>::read)(a, stream);
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -190,12 +190,15 @@ template <class T> void DtorCases(difftest::Context &ctx)
         for (int side = 0; side < 2; ++side) {
             auto *a = Make<T>(flags + shape[0], shape[0], shape[1], flags);
             difftest::FreeRecorder rec;
-            void *r = side ? a->DeletingDestructor(flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(Rvas<T>::dtor)(a, flags);
+            void *r = side ? nTSWorld::c2DArrayAdapters<T>::DeletingDestructor(a, nullptr, flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(Rvas<T>::dtor)(a, flags);
             rec.Stop();
             size_t sizes[4]{};
             const size_t freedCount = rec.SortedSizes(sizes, 4);
             blobs[side] = {uint32_t(r == a), uint32_t(rec.Freed(a)), uint32_t(freedCount), uint32_t(sizes[0]), uint32_t(sizes[1])};
-            if (!rec.Freed(a)) { Capture(blobs[side], a); Destroy(a); }
+            if (!rec.Freed(a)) { // destroyed but not freed: only the header words are left to compare
+                blobs[side].insert(blobs[side].end(), {a->mRefCount, a->mWidth, a->mHeight});
+                ::operator delete(a, sizeof(nTSWorld::c2DArray<T>));
+            }
         }
         if (blobs[0] != blobs[1]) ctx.Fail("DeletingDestructor flags %u %ux%u: frees / state differ", flags, shape[0], shape[1]);
         ++ctx.cases;

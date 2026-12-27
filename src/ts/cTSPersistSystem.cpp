@@ -1,20 +1,33 @@
 #include "rz/PathFileOps.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSDirectoryCache.h"
+#include "gz/cGZPersistResourceKeyFilterByType.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "ts/cTSPersistDBSegmentInfo.h"
+#include "rz/cRZCmdLine.h"
+#include "ts/cTSPersistResourceKeyFilterIgnoreDuplicates.h"
 #include "app/SpecialFolders.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistResourceManager.h"
 #include "gz/cGZPersistCacheStrategyBasic.h"
+#include "ts/cTSPersistCacheStrategyGenerational.h"
 #include "rz/Singleton_20ddfb.h"
+#include "rz/cRZCriticalSection.h"
 #include "rz/cRZLock.h"
 #include "rz/CountedRefVector.h" // AppendCounted
 #include "rz/GameAllocator.h" // GZServiceAllocator
 #include "std/StdHash.h"
 #include "ts/cTSPersistDBRecord.h"
 #include "ts/cRAMShadowRecord.h"
+#include "ts/cTSKeyXlate.h"
+#include "ts/cTSSceneGraphFileNameToResKeyConverter.h"
+#include "ts/cITSAppFW.h"
+#include "misc/SmallVirtuals.h"
+#include "gz/cIGZPersistDBSerialRecord.h"
 #include "ts/ChangeRecordSet.h"
 #include "ts/DirectoryListing.h"
 #include "game/game.h"
-#include "game/original.h"
+#include <cctype>
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/PersistSystemListener.h"
@@ -22,17 +35,19 @@
 #include "ifaces/cIGZCriticalSection.h"
 #include "ifaces/cIGZDBSegmentPackedFile.h"
 #include "ifaces/cIGZIStream.h"
-#include "ifaces/cIGZPersistCacheStrategy.h"
+#include "gz/cIGZPersistCacheStrategy.h"
+#include "gz/cIGZPersistResourceFactory.h"
 #include "ifaces/cIGZPersistDBRecord.h"
 #include "ifaces/cIGZPersistDBSegment.h"
 #include "ifaces/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "ifaces/cIGZPersistDBSerialRecord.h"
 #include "ifaces/cIGZPersistResource.h"
 #include "ifaces/cIGZPersistResourceFactory.h"
 #include "ifaces/cIGZPersistResourceKeyFilter.h"
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZSerializable.h"
 #include "ifaces/cIGZThread.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ifaces/cITSPersistDBRecord.h"
 #include "ifaces/cITSPersistDBSegment.h"
 #include "ifaces/cITSPersistDBSegmentInfo.h"
@@ -56,7 +71,7 @@
 #include "simantics/cTSBehaviorTree.h"
 
 #include "app/AppCtor.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 
 #include "app/AppDebugger.h"
 #include "app/AppInit.h"
@@ -83,10 +98,18 @@
 #include <unordered_map>
 
 #include <cstdint>
+#include "ifaces/cGZDBSegmentPackedFile.h"
+#include "ifaces/cGZPersistDBSegment.h"
+#include "ifaces/cGZFramework.h"
+#include "ifaces/cIGZFrameWork.h"
 
 namespace {
 
 using Segment = ifaces::cIGZPersistDBSegment;
+
+// The manager's locks B and D (gz/cGZPersistResourceManager.h), as
+// the critical section a cRZLock holds.
+cIGZCriticalSection *Critical(cRZCriticalSection &lock) { return &lock; }
 
 // Interface ids this class asks segments and records for.
 constexpr uint32_t kIidPackedFile = 0x286d4a6a;      // cIGZDBSegmentPackedFile
@@ -99,12 +122,16 @@ constexpr uint32_t kKeyTypeUseA3 = 0x1c0532fa;       // a key whose [1] is this 
 // A pointer the original passes as a 32-bit word (the public signatures keep the word).
 uint32_t Word(const void *p)
 {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+    uint32_t word = 0;
+    std::memcpy(&word, &p, sizeof(word));
+    return word;
 }
 
 template <typename T> T *Ptr(uint32_t word)
 {
-    return reinterpret_cast<T *>(static_cast<uintptr_t>(word));
+    T *p = nullptr;
+    std::memcpy(&p, &word, sizeof(p));
+    return p;
 }
 
 const ::cGZPersistResourceKey *KeyOf(const uint32_t *key)
@@ -119,24 +146,6 @@ bool RawBool(uint8_t value)
     bool b;
     std::memcpy(&b, &value, 1);
     return b;
-}
-
-// The game's hash tables in the object are cGZPersistHashMap; the lookups use the StdHashTable view of them.
-StdHashTable &HashTable(cGZPersistHashMap &map)
-{
-    return reinterpret_cast<StdHashTable &>(map);
-}
-
-
-// FNV-1a over the four bytes of the key, least significant first (the hash of the id tables).
-uint32_t Fnv1a32(uint32_t key)
-{
-    uint32_t hash = 0x811c9dc5u;
-    for (int i = 0; i < 4; ++i) {
-        hash ^= (key >> (8 * i)) & 0xffu;
-        hash *= 0x01000193u;
-    }
-    return hash;
 }
 
 // AddRef and Release through cIGZUnknown for objects of an unnamed interface (the hand-written global one).
@@ -168,10 +177,15 @@ private:
 };
 
 // QueryInterface through cIGZUnknown, slot 0 (the result is al).
-template <typename T> uint8_t Query(const void *object, uint32_t iid, T **out)
-{
-    return const_cast<cIGZUnknown *>(static_cast<const cIGZUnknown *>(object))->QueryInterface(iid, reinterpret_cast<void **>(out));
-}
+struct InterfaceHelper {
+    template <typename Obj, typename T> static uint8_t Ask(Obj *target, uint32_t iid, T **out)
+    {
+        void *raw = nullptr;
+        uint8_t ok = const_cast<cIGZUnknown *>(reinterpret_cast<const cIGZUnknown *>(target))->QueryInterface(iid, &raw);
+        *out = static_cast<T *>(raw);
+        return ok;
+    }
+};
 
 // Enters a critical section and leaves it when the scope ends, as the original's unwind does.
 class LockScope {
@@ -188,7 +202,7 @@ private:
 // The 16-byte block of zeros that events 9 and 10 carry (a fresh local each time in the original).
 struct EventBlock {
     uint32_t words[4] = {0, 0, 0, 0};
-    uint32_t Address() const { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(words)); }
+    uint32_t Address() const { return Word(words); }
 };
 
 // A std::vector's three pointers where the element type does not matter (the caller's output vectors).
@@ -198,72 +212,51 @@ struct RawVector {
     void **end;
 };
 
-// A std::vector<cIGZPersistDBSegment *> (first, last, end): the segments of one group.
-struct SegmentVector {
-    Segment **first;
-    Segment **last;
-    Segment **end;
-};
-
-// A node of mSegmentsByGroup (0x18 bytes): link, group at +8, the segments of that group at +0xc.
-struct SegmentGroupNode : StdHashNode {
-    uint32_t group;
-    SegmentVector segments;
-};
-static_assert(sizeof(SegmentGroupNode) == 0x18, "segments-by-group node");
-
-// A range of dwords (first, last): the value of the id table mSegmentIdRanges.
-struct DwordRange {
-    uint32_t *first;
-    uint32_t *last;
-};
-
-// A node of mSegmentIdRanges (0x10 bytes): link, segment id at +8, the id range at +0xc.
-struct SegmentIdNode : StdHashNode {
-    uint32_t segmentId;
-    DwordRange *range;
-};
-static_assert(sizeof(SegmentIdNode) == 0x10, "segment id node");
-
-// A node of mKeyedObjects (0x10 bytes): link, key at +8, the counted object at +0xc.
-struct KeyedObjectNode : StdHashNode {
-    uint32_t key;
-    ::cIGZUnknown *object;
-};
-static_assert(sizeof(KeyedObjectNode) == 0x10, "keyed object node");
-
-// A node of mChangeRecords (0x30 bytes): link, group at +8, the change records (built by 0x1f6de0) at +0xc.
-struct ChangeRecordNode : StdHashNode {
-    uint32_t group;
-    uint8_t records[0x24];
-};
-static_assert(sizeof(ChangeRecordNode) == 0x30, "change record node");
-
-// The table 0x1d7970, 0x1d75b0 and similar emplace functions return their {node, inserted} pair through a hidden pointer.
-template <typename Node> struct EmplaceResult {
-    Node *node;
-    bool inserted;
-};
-
-// Finds `group` (identity hash) in the table; the node's segment list, or null when there is no node.
-SegmentVector *FindSegments(StdHashTable &table, uint32_t group)
+// Appends a counted segment to a service-allocated segment vector, going through ServiceRefVector::InsertGrown (0x1d57e0)
+// on reallocation so the growth path matches the game's verified helper.
+void PushSegment(CountedServiceVector &vec, Segment *segment)
 {
-    StdHashFindResult found{};
-    table.Find32(&found, &group, group);
-    StdHashNode *node = found.node ? found.node : table.mHead;
-    return node == table.mHead ? nullptr : &static_cast<SegmentGroupNode *>(node)->segments;
+    if (vec.size() < vec.capacity()) {
+        vec.emplace_back(segment);
+    } else {
+        void *held = segment;
+        auto *raw = reinterpret_cast<ServiceRefVector *>(&vec);
+        raw->InsertGrown(raw->mLast, &held);
+    }
+}
+
+// Erases one element from a counted vector, preserving the original's skip when adjacent pointers match.
+template <typename Vec>
+void EraseCountedAt(Vec &vec, typename Vec::iterator pos)
+{
+    for (auto it = pos; it + 1 != vec.end(); ++it) {
+        void *moved = (it + 1)->mObject;
+        void *old = it->mObject;
+        if (moved == old) continue;
+        AddRefIf(moved);
+        it->mObject = moved;
+        ReleaseIf(old);
+    }
+    vec.pop_back();
+}
+
+// Finds `group` (identity hash) in mSegmentsByGroup; the node's segment list, or null when there is no node.
+CountedServiceVector *FindSegments(ts::GroupSegmentMap &table, uint32_t group)
+{
+    auto it = table.find(group);
+    return it == table.end() ? nullptr : &it->second;
 }
 
 // cTSPersistSystem::FillInSegments (0x1e95c0): adds the node for `group` (gathers its segments through the primary's
 // slot 37 and stable-sorts them) and returns its list.
-SegmentVector *FillInSegments(cTSPersistSystem *system, uint32_t group)
+CountedServiceVector *FillInSegments(cTSPersistSystem *system, uint32_t group)
 {
-    return static_cast<SegmentVector *>(system->FillInSegments(group));
+    return static_cast<CountedServiceVector *>(system->FillInSegments(group));
 }
 
-SegmentVector *LookupSegments(cTSPersistSystem *system, uint32_t group)
+CountedServiceVector *LookupSegments(cTSPersistSystem *system, uint32_t group)
 {
-    SegmentVector *list = FindSegments(HashTable(system->mSegmentsByGroup), group);
+    CountedServiceVector *list = FindSegments(system->mSegmentsByGroup, group);
     return list ? list : FillInSegments(system, group);
 }
 
@@ -273,40 +266,17 @@ uint32_t ElementCount16(const RawVector &vector)
     return static_cast<uint32_t>(static_cast<int32_t>(Word(vector.last) - Word(vector.first)) >> 4);
 }
 
-// The primary's dirty-record flush (cTSPersistSystem::SaveChangeRecords, 0x1dedf0); 0x1c95ec (the stopwatch restart) is
-// not replaced yet.
+// The primary's dirty-record flush (cTSPersistSystem::SaveChangeRecords, 0x1dedf0).
 void FlushDirtyRecords(cTSPersistSystem *system)
 {
     system->SaveChangeRecords();
 }
 
-void RestartStopwatch(cRZStopwatch *stopwatch)
-{
-    OriginalFunction<void(__thiscall *)(void *), 0x1c95ec>()(stopwatch);
-}
-
-// 0x1f24d0: slot 5 (no arguments) of the object whose pointer is the global at 0x10cc140. That object's interface is
-// not identified, so the raw call.
+// 0x1f24d0: frees the object-file references' pooled names no handle holds any more (ts/cTSDirectoryCache.h).
 void FlushGlobal()
 {
-    void *obj = *GameAddress<void *>(0x10cc140);
-    VirtualCall<void(__thiscall *)(void *), 5>(obj);
+    ObjectStringPool()->PurgeUnused();
 }
-
-// The duplicate-ignoring key filter vf19 creates (cTSPersistResourceKeyFilterIgnoreDuplicates, 0x1c bytes; its
-// methods are the game's, through the vtable at 0xda62d4).
-struct KeyFilterIgnoreDuplicates {
-    static constexpr uint32_t kVTable = 0xda62d4;
-    const void *mVTable;  // +0x00
-    uint32_t mRefCount;   // +0x04
-    void *mSetHead;       // +0x08 std::set head node (0x20 bytes)
-    uint32_t mSetSize;    // +0x0c
-    uint32_t mValue;      // +0x10
-    uint32_t mType;       // +0x14 (not written by the constructor; the segment listings store the type)
-    uint16_t mFlag;       // +0x18 (word 0, then the byte set to 1)
-    uint16_t mPad1a;
-};
-static_assert(sizeof(KeyFilterIgnoreDuplicates) == 0x1c, "key filter layout");
 
 // An empty MSVC std::set head node: left, parent and right point at itself; colour black and isnil set.
 struct SetHeadNode {
@@ -319,25 +289,10 @@ struct SetHeadNode {
 };
 static_assert(sizeof(SetHeadNode) == 0x20, "set head node size");
 
-// A new key filter as the constructor 0x1d8b10 leaves it (vf19 has the same code inline): reference count 0,
-// the game's vtable, an empty set with a fresh head node, the flag word 0; +0x10 and +0x14 are not written.
-// Null when the allocation fails.
-KeyFilterIgnoreDuplicates *NewKeyFilter()
+// A new duplicate-ignoring key filter (cTSPersistResourceKeyFilterIgnoreDuplicates, 0x1c bytes).
+cTSPersistResourceKeyFilterIgnoreDuplicates *NewKeyFilter()
 {
-    auto *filter = static_cast<KeyFilterIgnoreDuplicates *>(::operator new(sizeof(KeyFilterIgnoreDuplicates)));
-    if (filter) {
-        filter->mRefCount = 0;
-        filter->mVTable = GameAddress<void>(KeyFilterIgnoreDuplicates::kVTable);
-        filter->mSetHead = nullptr;
-        filter->mSetSize = 0;
-        auto *head = static_cast<SetHeadNode *>(::operator new(sizeof(SetHeadNode)));
-        head->left = head->parent = head->right = head;
-        head->color = 1;
-        head->isnil = 1;
-        filter->mSetHead = head;
-        filter->mFlag = 0;
-    }
-    return filter;
+    return new cTSPersistResourceKeyFilterIgnoreDuplicates();
 }
 
 } // namespace
@@ -350,14 +305,13 @@ KeyFilterIgnoreDuplicates *NewKeyFilter()
 // Slot 7, 0x1e04e0: if object B is non-null, returns B's slot 9 called with (a1, a2, a3, 0, 0, a4)
 // (eax as returned). Otherwise stores 0 in the byte at a4 (if a4 is non-null), then returns the
 // primary's slot 5 called with (a1, a2, a3, 0, 0). Four stack arguments (ret 0x10).
-uint32_t cTSPersistSystem::GetResourceSpeculative(uint32_t key, uint32_t iid, uint32_t out, void *fromPool)
+uint8_t cTSPersistSystem::GetResourceSpeculative(uint32_t key, uint32_t iid, uint32_t out, void *fromPool)
 {
     cTSPersistSystem *system = this;
     ifaces::cITSPersistSpeculativeLoader *loader = system->mSpeculativeLoader;
     if (loader) {
-        // The loader's GetResource (slot 9, bool): the original returns the callee's eax as it is, so the raw call.
-        using LoaderGetResource = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-        return VirtualCall<LoaderGetResource, 9>(loader, key, iid, out, 0, 0, reinterpret_cast<uintptr_t>(fromPool));
+        return loader->GetResource(Ptr<void>(key), iid, Ptr<void>(out), 0, 0,
+                                   static_cast<bool *>(fromPool));
     }
     // The byte is written before the primary's GetPrivateResource is called; fromPool is used as a pointer only here.
     if (fromPool) *static_cast<uint8_t *>(fromPool) = 0;
@@ -376,31 +330,30 @@ uint32_t cTSPersistSystem::GetGroupIdForPath(void *path)
 // Slot 17, 0x1e2d60: calls the primary's slot 34 with (a1, &local). If that returns nonzero, calls
 // local's slot 26 with a1. Then calls the primary's slot 10 with a1, releases local if it is
 // non-null (slot 2), and returns 1 (al). One stack argument (ret 4).
-uint8_t cTSPersistSystem::DeleteResource(uint32_t key)
+uint8_t cTSPersistSystem::DeleteResource(const ::cGZPersistResourceKey *key)
 {
     cTSPersistSystem *system = this;
     auto *resources = As<ifaces::cIGZPersistResourceManager>(system);
-    const auto *resourceKey = Ptr<const ::cGZPersistResourceKey>(key);
     Segment *segment = nullptr;
-    if (resources->FindSegmentWithKey(resourceKey, reinterpret_cast<void **>(&segment))) {
-        segment->DeleteRecord(resourceKey);
+    void *rawSegment = nullptr;
+    const uint8_t foundSeg = resources->FindSegmentWithKey(key, &rawSegment);
+    segment = static_cast<Segment *>(rawSegment);
+    if (foundSeg) {
+        segment->DeleteRecord(key);
     }
-    resources->ForgetResource(resourceKey);
+    resources->ForgetResource(key);
     ReleaseIf(segment);
     return 1;
 }
 
 // Slot 22, 0x1dda20: returns this's slot 21 called with (a1, a2, a3, a4->slot5(), a5->slot5(), a6,
 // a7). The original calls a5's slot 5 first, then a4's. Seven stack arguments (ret 0x1c).
-uint32_t cTSPersistSystem::OpenSegment(uint32_t iid, uint32_t out, uint32_t a3, void *description, void *path, uint32_t a6, uint32_t a7)
+uint8_t cTSPersistSystem::OpenSegment(uint32_t iid, void **out, uint32_t mode, void *folder, void *fileName, uint32_t a6, uint32_t a7)
 {
-    // description and path are strings (ToChar, slot 5). path's is read before description's; the results are the
-    // fourth and fifth arguments.
-    const char *pathChars = static_cast<cIGZString *>(path)->ToChar();
-    const char *descriptionChars = static_cast<cIGZString *>(description)->ToChar();
-    // OpenSegmentFromValues (slot 21, u8) is called raw: the original returns its eax as it is.
-    using OpenFromValues = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<OpenFromValues, 21>(ITSFace(), iid, out, a3, Word(descriptionChars), Word(pathChars), a6, a7);
+    // Both are strings (ToChar, slot 5); the file name's is read before the folder's.
+    const char *fileNameChars = static_cast<cIGZString *>(fileName)->ToChar();
+    const char *folderChars = static_cast<cIGZString *>(folder)->ToChar();
+    return static_cast<cITSPersistSystem *>(this)->OpenSegmentFromValues(iid, out, mode, folderChars, fileNameChars, a6, a7);
 }
 
 // Slot 23, 0x1e5dc0: local = null; if this's slot 20 (0x656b8f0c, &local, a1) returns nonzero, al is
@@ -409,7 +362,10 @@ uint8_t cTSPersistSystem::FlushSegmentByInfo(uint32_t info)
 {
     Segment *segment = nullptr;
     uint8_t flushed = 0;
-    if (As<ifaces::cITSPersistSystem>(ITSFace())->OpenSegmentByInfo(0x656b8f0c, reinterpret_cast<void **>(&segment), Ptr<ifaces::cITSPersistDBSegmentInfo>(info))) {
+    void *rawSegment = nullptr;
+    const uint8_t opened = As<ifaces::cITSPersistSystem>(ITSFace())->OpenSegmentByInfo(0x656b8f0c, &rawSegment, Ptr<ifaces::cITSPersistDBSegmentInfo>(info));
+    segment = static_cast<Segment *>(rawSegment);
+    if (opened) {
         flushed = segment->Flush();
     }
     ReleaseIf(segment);
@@ -424,10 +380,10 @@ uint8_t cTSPersistSystem::GetSegmentPath(void *segmentObject, uint32_t path)
     ifaces::cIGZDBSegmentPackedFile *packed = nullptr;
     ifaces::cIGZPersistDBSegmentDirectoryFiles *directory = nullptr;
     uint8_t answered = 0;
-    if (Query(segmentObject, kIidPackedFile, &packed)) {
+    if (InterfaceHelper::Ask(segmentObject, kIidPackedFile, &packed)) {
         packed->GetPath(Ptr<void>(path));
         answered = 1;
-    } else if (Query(segmentObject, kIidDirectoryFiles, &directory)) {
+    } else if (InterfaceHelper::Ask(segmentObject, kIidDirectoryFiles, &directory)) {
         directory->GetPath(Ptr<void>(path));
         answered = 1;
     }
@@ -439,34 +395,32 @@ uint8_t cTSPersistSystem::GetSegmentPath(void *segmentObject, uint32_t path)
 // Slot 57, 0x1e2700: if a3's low byte is nonzero and this's slot 30 (a1, a2->[4]) returns a value whose
 // low byte equals it, returns that eax. Otherwise returns this's slot 45 called with a1. Three stack
 // arguments (ret 0xc). The return value is eax as left by the last call.
-uint32_t cTSPersistSystem::RegisterSegmentForKey(uint32_t segment, void *key, uint32_t expected)
+uint8_t cTSPersistSystem::RegisterSegmentForKey(uint32_t segment, void *key, uint32_t expected)
 {
-    // SegmentHasGroup (slot 30) and RegisterSegment (slot 45) are u8, but the result is the callee's eax as it is
-    // (the low byte is compared with `expected` and the whole eax returned), so the raw calls.
     uint8_t want = static_cast<uint8_t>(expected);
+    auto *its = static_cast<cITSPersistSystem *>(this);
     if (want) {
-        uint32_t r = VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t), 30>(ITSFace(), segment, static_cast<const uint32_t *>(key)[1]);
-        if (static_cast<uint8_t>(r) == want) return r;
+        uint8_t r = its->SegmentHasGroup(Ptr<void>(segment), static_cast<const uint32_t *>(key)[1]);
+        if (r == want) return r;
     }
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 45>(ITSFace(), segment);
+    return its->RegisterSegment(Ptr<void>(segment));
 }
 
 // Slot 4, 0x1e0800: r = a2's slot 11 (no arguments). A four-dword local {a1, r, (uint16)a3, 0} is
-// passed, with a4, a5, 0, 0, to the primary's cGZPersistResourceManager::vf3 (a direct call). If
+// passed, with a4, a5, 0, 0, to the primary's cGZPersistResourceManager::GetResource (a direct call). If
 // that returns a nonzero al, the result is 0. Otherwise al is the primary's slot 15 (&local); the
 // result is 0xffffffff when it is nonzero, else 0xffffff9e. Five stack arguments (ret 0x14).
-uint32_t cTSPersistSystem::GetResourceFromFileRef(uint32_t type, void *fileRef, uint32_t instance, uint32_t iid, uint32_t out)
+uint32_t cTSPersistSystem::GetResourceFromFileRef(uint32_t type, void *fileRef, uint32_t instance, uint32_t iid, void **out)
 {
     cTSPersistSystem *system = this;
     // The key the original passes (by address) to the primary's GetResource and then to TestForKey: type, group (the
     // file ref's), instance, resource.
     cGZPersistResourceKey key;
     key.type = type;
-    key.group = As<ifaces::cITSObjectFileRef>(fileRef)->GetGroup();
+    key.group = As<cITSObjectFileRef>(fileRef)->GetGroup();
     key.instance = static_cast<uint16_t>(instance); // the original zero-extends the low word (movzx)
     key.resource = 0;
-    uint32_t block = Word(&key);
-    uint8_t found = static_cast<uint8_t>(system->Base()->vf3(block, iid, out, 0, 0));
+    uint8_t found = static_cast<uint8_t>(system->cGZPersistResourceManager::GetResource(key, iid, out, 0, 0));
     if (found) return 0;
     uint8_t exists = As<ifaces::cIGZPersistResourceManager>(system)->TestForKey(&key);
     return exists ? 0xffffffffu : 0xffffff9eu;
@@ -477,12 +431,8 @@ uint32_t cTSPersistSystem::GetResourceFromFileRef(uint32_t type, void *fileRef, 
 // the key is absent. One stack argument (ret 4).
 uint32_t cTSPersistSystem::GetKeyedObject(uint32_t key)
 {
-    StdHashTable &table = HashTable(this->mKeyedObjects);
-    StdHashFindResult found{};
-    table.Find32(&found, &key, Fnv1a32(key));
-    StdHashNode *node = found.node ? found.node : table.mHead;
-    if (node == table.mHead) return 0;
-    return Word(static_cast<KeyedObjectNode *>(node)->object);
+    auto it = this->mKeyedObjects.find(key);
+    return it == this->mKeyedObjects.end() ? 0 : Word(it->second.mObject);
 }
 
 // Slot 0 (QueryInterface), 0x1e2e50: ids 0x9af5e924, 0x03fa40bf and 0x2efe1873 store the subobject at
@@ -499,20 +449,19 @@ bool cTSPersistSystem::QueryInterface(uint32_t riid, void **ppv)
         offset = 0xb0;
     } else {
         // Other ids: the base QueryInterface, which is a tail call in the original.
-        return this->Base()->QueryInterface(riid, ppv);
+        return this->cGZPersistResourceManager::QueryInterface(riid, ppv);
     }
     *ppv = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(this) + offset);
     As<ifaces::cIGZPersistResourceManager>(this)->AddRef(); // the result is not used
     return 1;
 }
 
-// Slot 56, 0x1e2d50: calls slot 21 (no arguments) of the object GetServiceObject() returns; returns
+// Slot 56, 0x1e2d50: calls slot 21 (no arguments) of the object RZFramework() returns; returns
 // 1 in al.
-uint8_t cTSPersistSystem::vf56()
+uint8_t cTSPersistSystem::CheckCommandLine()
 {
-    void *service = GetServiceObject();
-    // Slot 21 of the service object: its interface is not identified, so the raw call.
-    VirtualCall<void(__thiscall *)(void *), 21>(service);
+    cIGZFrameWork *service = RZFramework();
+    service->CommandLine();
     return 1;
 }
 
@@ -523,121 +472,48 @@ uint8_t cTSPersistSystem::GetRecordChangeID(uint32_t key, uint32_t changeId)
     const auto *resourceKey = Ptr<const ::cGZPersistResourceKey>(key);
     Segment *segment = nullptr;
     uint8_t found = 0;
-    if (As<ifaces::cIGZPersistResourceManager>(this)->FindSegmentWithKey(resourceKey, reinterpret_cast<void **>(&segment))) {
+    void *rawSegment = nullptr;
+    const uint8_t foundSeg = As<ifaces::cIGZPersistResourceManager>(this)->FindSegmentWithKey(resourceKey, &rawSegment);
+    segment = static_cast<Segment *>(rawSegment);
+    if (foundSeg) {
         found = segment->GetRecordChangeID(resourceKey, Ptr<uint32_t>(changeId));
     }
     ReleaseIf(segment);
     return found;
 }
 
+// 0x1d0cc0 (__cdecl)
+bool __cdecl PersistHasAppOption(uint32_t optionId)
+{
+    return appinit::GetCachedCommonImpl()->HasOption(optionId);
+}
+
 namespace {
 
-// The hash maps the destructor tears down are std::unordered_map of the game's STL: their destructors (0x1d9320,
-// 0x1d93e0, 0x1d9380, 0x1d92c0) are the library's _Hash destructor (db/library-matches.jsonl), each ending in its node
-// type's list destructor, which runs the value's destructor on every node. Ours are the same template instantiated over
-// layout-identical key and value types whose destructors have the original's effects. Hashing and comparing are never
-// instantiated (the maps are only destroyed here), so the hasher and comparer are empty placeholders.
-template <typename Key> struct UnusedHash {
-    size_t operator()(const Key &) const { return 0; }
-};
-template <typename Key> struct UnusedEqual {
-    bool operator()(const Key &, const Key &) const { return false; }
-};
-template <typename Key, typename Value>
-using PersistMap = std::unordered_map<Key, Value, UnusedHash<Key>, UnusedEqual<Key>>;
-
-// A cRZString held by value (0x20 bytes): destroyed by its own destructor (0x141193, inlined in the originals:
-// the base vtable stored back, the text freed).
-struct StringKey {
-    alignas(cRZString) unsigned char mStorage[sizeof(cRZString)];
-    ~StringKey() { reinterpret_cast<cRZString *>(mStorage)->Destruct(); }
-};
-
-// A counted pointer: released (slot 2) if set.
-struct CountedRef {
-    void *mObject;
-    ~CountedRef() { ReleaseIf(mObject); }
-};
-
-// mChangeRecords (node 0x30): group -> a ChangeRecordSet (0x24, ts/ChangeRecordSet.h). The set's destructor is 0x1f6080 (a
-// jump to its map's library destructor 0x1f5f90); ours is the same template's.
-using ChangeRecordMap = PersistMap<uint32_t, ::ChangeRecordSet>;
-static_assert(sizeof(std::pair<const uint32_t, ::ChangeRecordSet>) + 8 == 0x30, "change-record node 0x30");
-
-// mMap178 / mMap198 (node 0x2c): cRZString -> counted segment (at pair+0x20). Value destructor 0x1d9ab0: the segment
-// released, then the string destroyed.
-using StringSegmentMap = PersistMap<StringKey, CountedRef>;
-static_assert(sizeof(std::pair<const StringKey, CountedRef>) + 8 == 0x2c, "string-segment node 0x2c");
-
-// mMap154 (node 0x3c): cRZString -> two words and a vector of words (at pair+0x28). Value destructor 0x1d9a10: the
-// vector freed, then the string destroyed.
-struct PathEntry {
-    uint32_t mWords[2];            // pair+0x20
-    std::vector<uint32_t> mValues; // pair+0x28
-};
-using PathEntryMap = PersistMap<StringKey, PathEntry>;
-static_assert(offsetof(PathEntry, mValues) == 8, "vector at pair+0x28");
-static_assert(sizeof(std::pair<const StringKey, PathEntry>) + 8 == 0x3c, "path-entry node 0x3c");
-
-// mSegmentsByGroup (node 0x18): group -> a vector of counted segments in the allocator service's memory (0xc),
-// destroyed by 0x1e6a40 (game code: every segment released, the block freed through the allocator service).
-struct GroupSegments {
-    void *mFirst;
-    void *mLast;
-    void *mEnd;
-    ~GroupSegments() { OriginalFunction<void(__thiscall *)(void *), 0x1e6a40>()(this); }
-};
-using GroupSegmentMap = PersistMap<uint32_t, GroupSegments>;
-static_assert(sizeof(std::pair<const uint32_t, GroupSegments>) + 8 == 0x18, "group node 0x18");
-
-static_assert(sizeof(ChangeRecordMap) == sizeof(cGZPersistHashMap), "unordered_map layout");
-static_assert(sizeof(StringSegmentMap) == sizeof(cGZPersistHashMap), "unordered_map layout");
-static_assert(sizeof(PathEntryMap) == sizeof(cGZPersistHashMap), "unordered_map layout");
-static_assert(sizeof(GroupSegmentMap) == sizeof(cGZPersistHashMap), "unordered_map layout");
-
-template <typename Map> void DestroyAs(cGZPersistHashMap &map)
-{
-    reinterpret_cast<Map *>(&map)->~Map();
-}
+using PathKey = ts::PersistPathKey;
+using PathKeyHash = ts::PersistPathKeyHash;
+using PathKeyEqual = ts::PersistPathKeyEqual;
+using PathGroupMap = ts::PathGroupMap;
+using CountedRef = ts::PersistCountedRef;
+using KeyedObjectMap = ts::KeyedObjectMap;
+using ChangeRecordMap = ts::ChangeRecordMap;
+using KeptSegmentLookup = ts::KeptSegmentMap;
+using NamedSegmentMap = ts::NamedSegmentMap;
+using PathEntry = ts::PersistPathEntry;
+using PathEntryMap = ts::PathEntryMap;
+using GroupSegments = CountedServiceVector;
+using GroupSegmentMap = ts::GroupSegmentMap;
+using CategoryMap = ts::CategoryMap;
+using CountedName = ts::PersistCountedName;
+using OwnedNamesByKey = ts::OwnedNamesByKey;
+using OwnedNamesByType = ts::OwnedNamesByType;
+using OwnedNames = ts::OwnedResourceNames;
 
 } // namespace
 
-// 0x1d9cb0 (457 B): the keyed objects (0x1d9250), the category tree (0x1d5aa0 and its head), the listeners (released), the
-// change records (library map destructor 0x1d9320), the path groups (0x1d91e0), the stopwatch (nothing), the loader
-// released, the resource-name tree (0x1d5930 and its head), the two segment tables (0x1d93e0), +0x154 (0x1d9380), the id
-// ranges (0x15d6a0), the groups (0x1d92c0), the named map (0x1d91e0), the four caches released (+0xec first), the segment
-// vector (0x1e6a40), the two type handlers released (+0xd0 first), then the base. The library map destructors are ours
-// (the helpers above); the others stay originals: the keyed-object and path-group maps' (thiscall on the map) and the
-// trees' erase (thiscall on the tree, the tree and its root as arguments). Defined here rather than beside the constructor
-// (lane HZ): it stores our vtables, so this unit emits them, and the ITS slots hooked from here are tied to them
-// (matchcheck reads our vtables from the replacement's unit).
-cTSPersistSystem::~cTSPersistSystem()
-{
-    using MapDtor = void(__thiscall *)(void *);
-    using TreeErase = void(__thiscall *)(void *, void *, void *);
-    OriginalFunction<MapDtor, 0x1d9250>()(&mKeyedObjects);
-    OriginalFunction<TreeErase, 0x1d5aa0>()(&mSet23CHead, &mSet23CHead, static_cast<void **>(mSet23CHead)[1]);
-    ::operator delete(mSet23CHead, 0x1c);
-    reinterpret_cast<RefPtrVector *>(&mListenersBegin)->Destroy();
-    DestroyAs<ChangeRecordMap>(mChangeRecords);
-    OriginalFunction<MapDtor, 0x1d91e0>()(&mPathGroups);
-    ReleaseIf(mSpeculativeLoader);
-    OriginalFunction<TreeErase, 0x1d5930>()(&mTreeHead, &mTreeHead, static_cast<void **>(mTreeHead)[1]);
-    ::operator delete(mTreeHead, 0x1c);
-    DestroyAs<StringSegmentMap>(mMap198);
-    DestroyAs<StringSegmentMap>(mMap178);
-    DestroyAs<PathEntryMap>(mMap154);
-    gz::DestroyPersistU32Map(mSegmentIdRanges);
-    DestroyAs<GroupSegmentMap>(mSegmentsByGroup);
-    OriginalFunction<MapDtor, 0x1d91e0>()(&mNamedMap);
-    ReleaseIf(mSimCache);
-    ReleaseIf(mGeneralCache);
-    ReleaseIf(mLongTermCache);
-    ReleaseIf(mSmallObjectCache);
-    OriginalFunction<MapDtor, 0x1e6a40>()(&mSegmentsBegin);
-    ReleaseIf(mTypeHandler4d45f8e6);
-    ReleaseIf(mTypeHandler2026960b);
-}
+// 0x1d9cb0 (457 B): destructor. Members (containers and PersistAutoRef smart pointers) destroy in reverse declaration
+// order, matching the original's exact release and deallocation order.
+cTSPersistSystem::~cTSPersistSystem() = default;
 
 void __fastcall cTSPersistSystemAdapters::Destruct(cTSPersistSystem *self, void *)
 {
@@ -659,14 +535,13 @@ void *cTSPersistSystem::GetResourceManager()
 // Slot 6, 0x1e3ae0: if object B is null returns 1 (al). Otherwise calls B's slot 5 with six
 // arguments (a1, a4, a5, a2, a3, a3), in that order, and returns its result in al. The callee
 // pops the five arguments (ret 0x14).
-uint8_t cTSPersistSystem::QueueResourceLoad(uint32_t key, uint32_t priority, uint32_t lifetimeMs, uint32_t poolOnly, uint32_t followReferences)
+uint8_t cTSPersistSystem::QueueResourceLoad(const cGZPersistResourceKey *key, uint32_t priority, uint32_t lifetimeMs, uint32_t poolOnly,
+                                            uint32_t followReferences)
 {
     ifaces::cITSPersistSpeculativeLoader *loader = this->mSpeculativeLoader;
     if (!loader) return 1;
-    // Preload (slot 5) takes the two flags as bool, but these arguments go through as the full words they arrive as
-    // (the lifetime is passed twice: as lifetime and as retain), so the raw call.
-    using LoaderPreload = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<LoaderPreload, 5>(loader, key, poolOnly, followReferences, priority, lifetimeMs, lifetimeMs);
+    return loader->Preload(const_cast<cGZPersistResourceKey *>(key), poolOnly != 0, followReferences != 0, priority,
+                           lifetimeMs, lifetimeMs);
 }
 
 // Slot 8, 0x2170: if object B is null returns 0. Otherwise tail-calls B's slot 7 with the one
@@ -728,10 +603,10 @@ void cTSPersistSystem::NotifyListeners(uint32_t event, uint32_t arg)
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockD));
-    ifaces::PersistSystemListener **it = system->mListenersBegin;
-    ifaces::PersistSystemListener **end = system->mListenersEnd; // read once, before the loop
+    CountedRefElement *it = system->mListeners.data();
+    CountedRefElement *end = it + system->mListeners.size(); // read once, before the loop
     for (; it != end; ++it) {
-        (*it)->OnPersistEvent(event, arg);
+        static_cast<ifaces::PersistSystemListener *>(it->mObject)->OnPersistEvent(event, arg);
     }
 }
 
@@ -746,67 +621,66 @@ constexpr uint32_t kKeyType4d45f8e6 = 0x4d45f8e6;
 // the object at +0xcc, type 0x4d45f8e6 to the object at +0xd0, and other types to the base
 // cGZPersistResourceManager slot. vf3 and vf4 call the object's slot 7 and vf5 its slot 8, each with
 // (key, a2, a3, a4, a5); vf4 drops its sixth argument on that path. No null checks.
-uint32_t cTSPersistSystem::vf3(uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+cGZRawBool cTSPersistSystem::GetResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5)
 {
     cTSPersistSystem *system = this;
-    ::cIGZUnknown *handler;
-    if (*Ptr<const uint32_t>(key) == kKeyType2026960b) {
+    cITSPersistResourceFactory *handler;
+    if (key.type == kKeyType2026960b) {
         handler = system->mTypeHandler2026960b;
-    } else if (*Ptr<const uint32_t>(key) == kKeyType4d45f8e6) {
+    } else if (key.type == kKeyType4d45f8e6) {
         handler = system->mTypeHandler4d45f8e6;
     } else {
-        return system->Base()->vf3(key, a2, a3, a4, a5);
+        return system->cGZPersistResourceManager::GetResource(key, riid, out, a4, a5);
     }
-    using HandlerSlot7 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<HandlerSlot7, 7>(handler, key, a2, a3, a4, a5);
+    return handler->GetResource(key, riid, out, a4, a5);
 }
 
-uint8_t cTSPersistSystem::vf4(uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+cGZRawBool cTSPersistSystem::GetResourceFromSegment(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4,
+                                                    uint32_t a5, cIGZPersistDBSegment *segment)
 {
     cTSPersistSystem *system = this;
-    ::cIGZUnknown *handler;
-    if (*Ptr<const uint32_t>(key) == kKeyType2026960b) {
+    cITSPersistResourceFactory *handler;
+    if (key.type == kKeyType2026960b) {
         handler = system->mTypeHandler2026960b;
-    } else if (*Ptr<const uint32_t>(key) == kKeyType4d45f8e6) {
+    } else if (key.type == kKeyType4d45f8e6) {
         handler = system->mTypeHandler4d45f8e6;
     } else {
-        return system->Base()->vf4(key, a2, a3, a4, a5, a6);
+        return system->cGZPersistResourceManager::GetResourceFromSegment(key, riid, out, a4, a5, segment);
     }
-    using HandlerSlot7 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<HandlerSlot7, 7>(handler, key, a2, a3, a4, a5);
+    return handler->GetResource(key, riid, out, a4, a5);
 }
 
-uint8_t cTSPersistSystem::vf5(uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+uint8_t cTSPersistSystem::GetPrivateResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5)
 {
     cTSPersistSystem *system = this;
-    ::cIGZUnknown *handler;
-    if (*Ptr<const uint32_t>(key) == kKeyType2026960b) {
+    cITSPersistResourceFactory *handler;
+    if (key.type == kKeyType2026960b) {
         handler = system->mTypeHandler2026960b;
-    } else if (*Ptr<const uint32_t>(key) == kKeyType4d45f8e6) {
+    } else if (key.type == kKeyType4d45f8e6) {
         handler = system->mTypeHandler4d45f8e6;
     } else {
-        return system->Base()->vf5(key, a2, a3, a4, a5);
+        return system->cGZPersistResourceManager::GetPrivateResource(key, riid, out, a4, a5);
     }
-    using HandlerSlot8 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<HandlerSlot8, 8>(handler, key, a2, a3, a4, a5);
+    return static_cast<uint8_t>(handler->GetPrivateResource(key, riid, out, a4, a5));
 }
 
-// Slot 49, 0x1dfd00 (ret 0xc): NotifyListeners(6, a1), the base vf49(a1, a2, a3), then
-// NotifyListeners(7 when it returned nonzero, else 8, a1). Returns the base's al.
-uint8_t cTSPersistSystem::vf49(uint32_t a1, uint32_t a2, uint32_t a3)
+// Slot 49, 0x1dfd00 (ret 0xc): NotifyListeners(6, key), the base's FindCachedResource, then
+// NotifyListeners(7 when it returned nonzero, else 8, key). Returns the base's al.
+uint8_t cTSPersistSystem::FindCachedResource(const cGZPersistResourceKey &key, uint32_t riid, void **out)
 {
-    NotifyListeners(6, a1);
-    uint8_t r = this->Base()->vf49(a1, a2, a3);
-    NotifyListeners((r ^ 1u) + 7, a1);
+    NotifyListeners(6, Word(&key));
+    uint8_t r = this->cGZPersistResourceManager::FindCachedResource(key, riid, out);
+    NotifyListeners((r ^ 1u) + 7, Word(&key));
     return r;
 }
 
-// Slot 52, 0x1dd9d0 (ret 0x18): NotifyListeners(2, a1), the base vf52(a1..a6), NotifyListeners(3, a1).
-uint8_t cTSPersistSystem::vf52(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+// Slot 52, 0x1dd9d0 (ret 0x18): NotifyListeners(2, key), the base's LoadResource, NotifyListeners(3, key).
+uint8_t cTSPersistSystem::LoadResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5,
+                                       cIGZPersistDBSegment *segment)
 {
-    NotifyListeners(2, a1);
-    uint8_t r = this->Base()->vf52(a1, a2, a3, a4, a5, a6);
-    NotifyListeners(3, a1);
+    NotifyListeners(2, Word(&key));
+    uint8_t r = this->cGZPersistResourceManager::LoadResource(key, riid, out, a4, a5, segment);
+    NotifyListeners(3, Word(&key));
     return r;
 }
 
@@ -824,17 +698,16 @@ bool cTSPersistSystem::OnIdle(uint32_t a1)
     cTSPersistSystem *primary = this;
     EventBlock before;
     primary->NotifyListeners(9, before.Address());
-    // The base OnIdle takes the service subobject (+4) as `this`, as here.
-    uint8_t r = reinterpret_cast<::cGZPersistResourceManager *>(ServiceFace())->OnIdle(a1);
+    uint8_t r = this->IdleCacheStrategies(a1); // the body of 0x9b5040, its byte unnormalised
     EventBlock after;
     primary->NotifyListeners(10, after.Address());
     return RawBool(r); // the base's byte as it is
 }
 
-// Slot 5, 0x1e08cf: the thunk to the primary's vf3 (this - 0xa8). Five stack arguments.
-uint32_t cTSPersistSystem::GetResource(const uint32_t *key, uint32_t iid, uint32_t out, uint32_t loadFlags, uint32_t reserved)
+// Slot 5, 0x1e08cf: the thunk to the primary's GetResource (this - 0xa8). Five stack arguments.
+uint32_t cTSPersistSystem::GetResource(const uint32_t *key, uint32_t iid, void **out, uint32_t loadFlags, uint32_t reserved)
 {
-    return cTSPersistSystem::vf3(Word(key), iid, out, loadFlags, reserved);
+    return cTSPersistSystem::GetResource(*KeyOf(key), iid, out, loadFlags, reserved);
 }
 
 // Slot 39, 0x1def30: NotifyListeners(9, &zero block); then slot 17 (no arguments) of the objects at
@@ -847,10 +720,10 @@ void cTSPersistSystem::AgeCaches()
     cTSPersistSystem *primary = system;
     EventBlock before;
     primary->NotifyListeners(9, before.Address());
-    static ifaces::cIGZPersistCacheStrategy *cTSPersistSystem::*const kOrder[] = {&cTSPersistSystem::mLongTermCache, &cTSPersistSystem::mSmallObjectCache,
-                                                                                  &cTSPersistSystem::mGeneralCache};
+    static ts::PersistAutoRef<::cIGZPersistCacheStrategy> cTSPersistSystem::*const kOrder[] = {
+        &cTSPersistSystem::mLongTermCache, &cTSPersistSystem::mSmallObjectCache, &cTSPersistSystem::mGeneralCache};
     for (auto cacheField : kOrder) {
-        ifaces::cIGZPersistCacheStrategy *cache = system->*cacheField;
+        ::cIGZPersistCacheStrategy *cache = system->*cacheField;
         if (cache) cache->AdvanceGeneration();
     }
     FlushGlobal();
@@ -866,11 +739,11 @@ void cTSPersistSystem::PurgeCaches()
     cTSPersistSystem *primary = system;
     EventBlock before;
     primary->NotifyListeners(9, before.Address());
-    static ifaces::cIGZPersistCacheStrategy *cTSPersistSystem::*const kOrder[] = {&cTSPersistSystem::mSmallObjectCache, &cTSPersistSystem::mLongTermCache,
-                                                                                  &cTSPersistSystem::mGeneralCache};
+    static ts::PersistAutoRef<::cIGZPersistCacheStrategy> cTSPersistSystem::*const kOrder[] = {
+        &cTSPersistSystem::mSmallObjectCache, &cTSPersistSystem::mLongTermCache, &cTSPersistSystem::mGeneralCache};
     for (auto cacheField : kOrder) {
-        ifaces::cIGZPersistCacheStrategy *cache = system->*cacheField;
-        if (cache) cache->Purge(1, 0, 0xffffffffu);
+        ::cIGZPersistCacheStrategy *cache = system->*cacheField;
+        if (cache) static_cast<cTSPersistCacheStrategyGenerational *>(cache)->Evict(1, 0, 0xffffffffu);
     }
     EventBlock after;
     primary->NotifyListeners(10, after.Address());
@@ -888,7 +761,10 @@ uint8_t cTSPersistSystem::OpenRecordFromFileRef(void *fileRef, uint32_t type, ui
     }
     ifaces::cIGZPersistDBRecord *record = nullptr;
     ReleaseScope release(record);
-    if (!As<ifaces::cITSObjectFileRef>(fileRef)->OpenRecord(type, instance, reinterpret_cast<void **>(&record))) {
+    cITSPersistDBRecord *openedRecord = nullptr;
+    const uint8_t opened = As<cITSObjectFileRef>(fileRef)->OpenRecord(type, instance, &openedRecord);
+    record = static_cast<ifaces::cIGZPersistDBRecord *>(static_cast<void *>(openedRecord));
+    if (!opened) {
         if (status) *status = 0xffffff9e;
         return 0;
     }
@@ -897,33 +773,29 @@ uint8_t cTSPersistSystem::OpenRecordFromFileRef(void *fileRef, uint32_t type, ui
     return ok ? 1 : 0;
 }
 
-// Slot 70, 0x1de1e0 (ret 8): creates a cTSPersistDBRecord (operator new 0x64, Construct(1)), AddRefs it
-// through slot 1 (when the allocation worked), returns its slot 0 (QueryInterface) called with (riid, ppv),
-// and releases it through slot 2. A failed allocation would call slot 0 on null, as in the original.
+// Slot 70, 0x1de1e0 (ret 8): a new record, held for the call, answers the query; the caller keeps the reference the
+// query added. (The original tests the allocation and would query through null; operator new throws instead.)
 uint8_t cTSPersistSystem::CreateRecord(uint32_t iid, void **out)
 {
-    void *mem = ::operator new(0x64);
-    auto *record = mem ? static_cast<cTSPersistDBRecordObject *>(mem)->Construct(1) : nullptr;
-    cIGZUnknown *unknown = reinterpret_cast<cIGZUnknown *>(record);
-    if (record) unknown->AddRef();
-    ReleaseScope release(unknown);
-    return unknown->QueryInterface(iid, out);
+    cRZAutoRefCount<cTSPersistDBRecord> record(new cTSPersistDBRecord(1));
+    return record->QueryInterface(iid, out);
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // Segment info, segment scoring, listeners and the record readers and writers.
 
-// Slot 21, 0x1dda60 (ret 0x1c): local = null; GetDirectorFrameworkObject()->slot3(0x51509ded, 0x51509de7,
-// &local) (result ignored); local->slot11(a3, a4, a5, a6, a7) (unchecked); returns this's slot 20 (a1, a2,
+// Slot 21, 0x1dda60 (ret 0x1c): local = null; GZCOM()->slot3(0x51509ded, 0x51509de7,
+// &local) (result ignored); local->slot11(mode, folder, fileName, a6, a7) (unchecked); returns this's slot 20 (a1, a2,
 // local); releases local.
-uint8_t cTSPersistSystem::OpenSegmentFromValues(uint32_t iid, uint32_t out, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7)
+uint8_t cTSPersistSystem::OpenSegmentFromValues(uint32_t iid, void **out, uint32_t mode, const char *folder, const char *fileName,
+                                                uint32_t a6, uint32_t a7)
 {
     ifaces::cITSPersistDBSegmentInfo *info = nullptr;
     ReleaseScope release(info);
     // The new segment info object (cTSPersistDBSegmentInfo); the result of GetClassObject is ignored.
-    As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(0x51509ded, 0x51509de7, &info);
-    info->SetFromValues(a3, a4, a5, a6, a7); // unchecked, as in the original
-    return As<ifaces::cITSPersistSystem>(ITSFace())->OpenSegmentByInfo(iid, Ptr<void *>(out), info);
+    GZCOM()->GetClassObject(0x51509ded, 0x51509de7, &info);
+    info->SetFromValues(mode, folder, fileName, a6, a7); // unchecked, as in the original
+    return As<ifaces::cITSPersistSystem>(ITSFace())->OpenSegmentByInfo(iid, out, info);
 }
 
 // Slot 32, 0x1dfe10 (ret 8): a status for (obj, info), info = three dwords. Zero when this's slot 30 (obj,
@@ -938,7 +810,7 @@ uint32_t cTSPersistSystem::ScoreSegment(void *segmentObject, const uint32_t *inf
     ReleaseScope release(keyStatus);
     uint32_t score = 0;
     bool fallback = true;
-    if (Query(segmentObject, kIidKeyStatus, &keyStatus)) {
+    if (InterfaceHelper::Ask(segmentObject, kIidKeyStatus, &keyStatus)) {
         score = keyStatus->GetKeyStatus(info[0]);
         if (score == 0xffffffffu) {
             score = keyStatus->GetKeyStatus(0xffffffffu);
@@ -960,11 +832,11 @@ uint8_t cTSPersistSystem::CommitSegments(void *const *items)
     cTSPersistSystem *system = this;
     As<ifaces::cTSPersistSystem>(system)->ClearSpeculativeLoader();
     uint8_t ok = 1;
-    void *const *end = reinterpret_cast<void *const *>(items[1]);
-    for (void *const *it = reinterpret_cast<void *const *>(items[0]); it != end && ok; ++it) {
+    auto *const end = static_cast<void *const *>(items[1]);
+    for (auto *it = static_cast<void *const *>(items[0]); it != end && ok; ++it) {
         ifaces::cITSPersistDBSegmentWithRollback *rollback = nullptr;
         ReleaseScope release(rollback);
-        if (Query(*it, kIidRollback, &rollback) && rollback->IsRollbackEnabled()) {
+        if (InterfaceHelper::Ask(*it, kIidRollback, &rollback) && rollback->IsRollbackEnabled()) {
             ok = rollback->Commit(0) != 0;
         }
     }
@@ -975,7 +847,7 @@ uint8_t cTSPersistSystem::CommitSegments(void *const *items)
 // function table, else the ANSI forms).
 static uint64_t FreeDiskSpace(cRZString *path)
 {
-    return OriginalFunction<uint64_t(__cdecl *)(cRZString *), 0x1c1a65>()(path);
+    return PathFreeDiskSpace(path->AsInterface());
 }
 
 // Slot 50, 0x1dcef0 (1300 B, ret 8; lane FD): ClearSpeculativeLoader, then EndRollback (rollback face slot 7) of every
@@ -1000,35 +872,33 @@ uint8_t cTSPersistSystem::CommitSegmentsWithBackup(void *const *segments, uint32
     bool backUp = false;
     if (first != end) {
         cRZString path;
-        path.Construct();
         first[0]->GetPath(&path);
         if (static_cast<uint8_t>(guardLowDiskSpace) != 0) backUp = FreeDiskSpace(&path) < 0x6400000u;
-        path.Destruct();
     }
     bool ok = true;
     for (Segment *const *it = first; it != end && ok; ++it) {
         ifaces::cITSPersistDBSegmentWithRollback *rollback = nullptr;
         ReleaseScope releaseRollback(rollback);
-        if (!Query(*it, kIidRollback, &rollback) || !rollback->IsRollbackEnabled()) continue;
+        if (!InterfaceHelper::Ask(*it, kIidRollback, &rollback) || !rollback->IsRollbackEnabled()) continue;
         ifaces::cIGZDBSegmentPackedFile *packed = nullptr;
         ReleaseScope releasePacked(packed);
-        if (backUp && !rollback->IsUnchanged() && Query(rollback, kIidPackedFile, &packed)) {
+        if (backUp && !rollback->IsUnchanged() && InterfaceHelper::Ask(rollback, kIidPackedFile, &packed)) {
             cRZString path;
             path.Construct();
             rollback->GetSegment()->GetPath(&path);
-            cRZFile file;
-            file.Construct(*path.AsInterface());
-            if (file.Open(1, 2, 3)) {
-                const uint32_t length = file.Length();
-                // operator new[] (0x8252b1); the original's null test after it never fires (the allocation throws).
-                char *bytes = new char[length];
-                file.Read(bytes, length);
-                backups.push_back(Backup{*it, length, bytes});
-                file.Close();
-            } else {
-                ok = false;
+            {
+                cRZFile file(*path.AsInterface());
+                if (file.Open(1, 2, 3)) {
+                    const uint32_t length = file.Length();
+                    // operator new[] (0x8252b1); the original's null test after it never fires (the allocation throws).
+                    char *bytes = new char[length];
+                    file.Read(bytes, length);
+                    backups.push_back(Backup{*it, length, bytes});
+                    file.Close();
+                } else {
+                    ok = false;
+                }
             }
-            file.Destruct();
             path.Destruct();
             if (!ok) continue;
         }
@@ -1040,18 +910,14 @@ uint8_t cTSPersistSystem::CommitSegmentsWithBackup(void *const *segments, uint32
         As<ifaces::cITSPersistSystem>(ITSFace())->CommitSegments(segments);
         for (const Backup &backup : backups) {
             cRZString path;
-            path.Construct();
             backup.segment->GetPath(&path);
             backup.segment->Close();
-            cRZFile file;
-            file.Construct(*path.AsInterface());
+            cRZFile file(*path.AsInterface());
             if (file.Open(2, 4, 1)) {
                 file.Write(backup.bytes, backup.length);
                 file.Close();
             }
             backup.segment->Open(1, 1);
-            file.Destruct();
-            path.Destruct();
         }
     }
     for (const Backup &backup : backups) delete[] backup.bytes;
@@ -1070,15 +936,7 @@ void cTSPersistSystem::AddListener(void *listenerObject)
         void *held = listenerObject;
         AddRefIf(held);
         ReleaseScope release(held);
-        auto &listeners = reinterpret_cast<RefPtrVector &>(system->mListenersBegin);
-        void **last = listeners.mLast;
-        if (last != listeners.mEnd) {
-            *last = listenerObject;
-            AddRefIf(listenerObject);
-            listeners.mLast = last + 1;
-        } else {
-            listeners.EmplaceReallocate(last, &held);
-        }
+        system->mListeners.emplace_back(listenerObject);
     }
     EventBlock block;
     listener->OnPersistEvent(0, block.Address());
@@ -1092,25 +950,9 @@ void cTSPersistSystem::RemoveListener(void *listenerObject)
     cTSPersistSystem *system = this;
     auto *listener = static_cast<ifaces::PersistSystemListener *>(listenerObject);
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockD));
-    ifaces::PersistSystemListener **begin = system->mListenersBegin;
-    ifaces::PersistSystemListener **&end = system->mListenersEnd;
-    ifaces::PersistSystemListener **found = begin;
-    while (found != end && *found != listener) ++found;
-    if (found != end) {
-        // std::vector<counted pointer>::erase: each later entry moves down one place (AddRef the moved pointer,
-        // Release the overwritten one, skipped when they are equal), then the last entry is released.
-        ifaces::PersistSystemListener **last = end;
-        for (ifaces::PersistSystemListener **dst = found; dst + 1 != last; ++dst) {
-            ifaces::PersistSystemListener *moved = dst[1];
-            ifaces::PersistSystemListener *old = *dst;
-            if (moved == old) continue;
-            AddRefIf(moved);
-            *dst = moved;
-            ReleaseIf(old);
-        }
-        ReleaseIf(end[-1]);
-        end = end - 1;
-    }
+    auto found = std::find_if(system->mListeners.begin(), system->mListeners.end(),
+                              [listener](const CountedRefElement &elem) { return elem.mObject == listener; });
+    if (found != system->mListeners.end()) EraseCountedAt(system->mListeners, found);
     EventBlock block;
     listener->OnPersistEvent(1, block.Address());
 }
@@ -1122,19 +964,17 @@ uint8_t cTSPersistSystem::CommitRecordToFileRef(void *fileRefObject, uint32_t re
 {
     if (!fileRefObject || !record) return 0;
     cRZString local;
-    local.Construct();
     if (name) static_cast<cIGZString *>(static_cast<void *>(&local))->Copy(*static_cast<cIGZString *>(name)); // cRZString::operator= (0x1ac9d0) is slot 17
     uint8_t committed = 0;
-    auto *fileRef = As<ifaces::cITSObjectFileRef>(fileRefObject);
-    auto *dbRecord = Ptr<ifaces::cITSPersistDBRecord>(record);
+    auto *fileRef = As<cITSObjectFileRef>(fileRefObject);
+    auto *dbRecord = Ptr<::cITSPersistDBRecord>(record);
     if (!fileRef->AddRecord(dbRecord, type, instance, &local, 1)) {
         if (!fileRef->CommitRecord(dbRecord)) {
             committed = 1;
         } else {
-            fileRef->AbortRecord(dbRecord);
+            fileRef->DeleteRecord(dbRecord);
         }
     }
-    local.Destruct();
     return committed;
 }
 
@@ -1148,9 +988,11 @@ uint32_t cTSPersistSystem::WriteResourceToFileRef(void *resourceObject, void *fi
     ifaces::cITSPersistDBRecord *record = nullptr;
     ReleaseScope release(record);
     auto *resource = static_cast<ifaces::cIGZSerializable *>(resourceObject);
-    auto *fileRef = static_cast<ifaces::cITSObjectFileRef *>(fileRefObject);
+    auto *fileRef = static_cast<cITSObjectFileRef *>(fileRefObject);
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
-    its->CreateRecord(0x3b2271c0, reinterpret_cast<void **>(&record));
+    void *rawRecord = nullptr;
+    its->CreateRecord(0x3b2271c0, &rawRecord);
+    record = static_cast<ifaces::cITSPersistDBRecord *>(rawRecord);
     cGZPersistResourceKey key;
     uint32_t group = fileRef->GetGroup();
     key.type = resource->GetGZCLSID();
@@ -1170,7 +1012,7 @@ uint32_t cTSPersistSystem::WriteResourceToFileRef(void *resourceObject, void *fi
 }
 
 // Slot 73, 0x1e3030 (ret 0x10): this's slot 69 (a2, a1->slot5(), a3, 0x3b2271c0, &local, &status). Without
-// a record the result is the status. With one: when a4 is non-null a UtilObjectB(a4) (operator new 0x14) is
+// a record the result is the status. With one: when a4 is non-null a uint32 cRZVariant(a4) is
 // passed to local->slot4()->slot19; then events 2 and 3 with the block {a1->slot5(), a2->slot11(),
 // (int16)a3, 0} around a1->slot4(local->slot4()), whose al gives 0 (else 0xffffffa5). Releases local.
 uint32_t cTSPersistSystem::ReadResourceFromSegment(void *resourceObject, void *fileRefObject, uint32_t instance, uint32_t metadata)
@@ -1180,15 +1022,13 @@ uint32_t cTSPersistSystem::ReadResourceFromSegment(void *resourceObject, void *f
     uint32_t status = 0;
     ReleaseScope release(record);
     auto *resource = static_cast<ifaces::cIGZSerializable *>(resourceObject);
-    auto *fileRef = static_cast<ifaces::cITSObjectFileRef *>(fileRefObject);
+    auto *fileRef = static_cast<cITSObjectFileRef *>(fileRefObject);
     uint32_t type = resource->GetGZCLSID();
-    As<ifaces::cITSPersistSystem>(ITSFace())->OpenRecordFromFileRef(fileRef, type, instance, 0x3b2271c0, reinterpret_cast<void **>(&record), &status);
+    void *rawRecord = nullptr;
+    As<ifaces::cITSPersistSystem>(ITSFace())->OpenRecordFromFileRef(fileRef, type, instance, 0x3b2271c0, &rawRecord, &status);
+    record = static_cast<ifaces::cITSPersistDBRecord *>(rawRecord);
     if (!record) return status;
-    if (metadata) {
-        void *mem = ::operator new(0x14);
-        UtilObjectB *extra = mem ? static_cast<UtilObjectB *>(mem)->Construct(metadata) : nullptr;
-        record->GetIStream()->SetMetadata(extra);
-    }
+    if (metadata) record->GetIStream()->SetMetadata(new cRZVariant(metadata));
     cGZPersistResourceKey key;
     key.group = fileRef->GetGroup();
     key.type = type;
@@ -1201,22 +1041,23 @@ uint32_t cTSPersistSystem::ReadResourceFromSegment(void *resourceObject, void *f
     return ok ? 0 : 0xffffffa5u;
 }
 
-// Slot 74, 0x1df640 (ret 0xc): when the primary's slot 11 (key) succeeds, the base vf3 (key, a2, a3, 0, 0).
-// Otherwise GetDirectorFrameworkObject()->slot3(0x5b561442, 0x3b56143a, &local); if local->slot4(key[1],
+// Slot 74, 0x1df640 (ret 0xc): when the primary's slot 11 (key) succeeds, the base's GetResource (key, a2, a3, 0, 0).
+// Otherwise GZCOM()->slot3(0x5b561442, 0x3b56143a, &local); if local->slot4(key[1],
 // (uint16)key[2]) is 0, the primary's slot 8 gets local->slot14() and the result is local->slot0(a2, a3);
 // else 0. Releases local.
-uint8_t cTSPersistSystem::GetAnimTable(const uint32_t *key, uint32_t iid, uint32_t out)
+uint8_t cTSPersistSystem::GetAnimTable(const uint32_t *key, uint32_t iid, void *out)
 {
     cTSPersistSystem *system = this;
+    void **const outPtr = static_cast<void **>(out);
     if (As<ifaces::cIGZPersistResourceManager>(system)->IsResourceCached(KeyOf(key))) {
-        return static_cast<uint8_t>(system->Base()->vf3(Word(key), iid, out, 0, 0));
+        return static_cast<uint8_t>(system->cGZPersistResourceManager::GetResource(*KeyOf(key), iid, outPtr, 0, 0));
     }
     ifaces::cTSAnimTable *animTable = nullptr;
     ReleaseScope release(animTable);
-    As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(0x5b561442, 0x3b56143a, &animTable);
+    GZCOM()->GetClassObject(0x5b561442, 0x3b56143a, &animTable);
     if (animTable->Load(key[1], static_cast<uint16_t>(key[2]))) return 0;
     As<ifaces::cIGZPersistResourceManager>(system)->CacheResource(animTable->GetPersistResource());
-    return animTable->QueryInterface(iid, Ptr<void *>(out));
+    return animTable->QueryInterface(iid, outPtr);
 }
 
 // 0x1e5580 (non-virtual): for each of the objects at +0xe0, +0xe4, +0xe8 and +0xec that is non-null: this's
@@ -1226,12 +1067,13 @@ void cTSPersistSystem::ReleaseSegments()
 {
     cTSPersistSystem *system = this;
     // The caches in the order they are released: small-object, long-term, general, sim.
-    static ifaces::cIGZPersistCacheStrategy *cTSPersistSystem::*const kCaches[] = {&cTSPersistSystem::mSmallObjectCache, &cTSPersistSystem::mLongTermCache,
-                                                                                   &cTSPersistSystem::mGeneralCache, &cTSPersistSystem::mSimCache};
+    static ts::PersistAutoRef<::cIGZPersistCacheStrategy> cTSPersistSystem::*const kCaches[] = {
+        &cTSPersistSystem::mSmallObjectCache, &cTSPersistSystem::mLongTermCache, &cTSPersistSystem::mGeneralCache,
+        &cTSPersistSystem::mSimCache};
     for (auto cacheField : kCaches) {
         if (!(system->*cacheField)) continue;
-        As<ifaces::cIGZPersistResourceManager>(system)->RemoveCacheStrategy(system->*cacheField);
-        ifaces::cIGZPersistCacheStrategy *cache = system->*cacheField; // each field is read again for every step
+        system->RemoveCacheStrategy(system->*cacheField);
+        ::cIGZPersistCacheStrategy *cache = system->*cacheField; // each field is read again for every step
         cache->Shutdown();
         cache = system->*cacheField;
         if (cache) {
@@ -1266,7 +1108,7 @@ bool cTSPersistSystem::PreAppShutdown()
 // Slot 10, 0x1e27c0 (ret 4): object B (+0x1c0) slot 10 when non-null; unless the byte at +0x22d is set, r =
 // the primary's slot 47 and, when non-null, SaveChangeRecords (0x1dedf0, the dirty-record flush) then r->slot10();
 // when the dword at +0x1e0 is nonzero and the stopwatch at +0x1c8 has run longer, the primary's slot 32 and
-// a restart of the stopwatch (0x1c95ec, original). Returns 1.
+// a restart of the stopwatch (0x1c95ec). Returns 1.
 bool cTSPersistSystem::OnTick(uint32_t)
 {
     cTSPersistSystem *system = this;
@@ -1282,7 +1124,7 @@ bool cTSPersistSystem::OnTick(uint32_t)
     if (system->mFlushIntervalMs) {
         if (system->mFlushTimer.Elapsed() > system->mFlushIntervalMs) {
             As<ifaces::cIGZPersistResourceManager>(system)->FlushSegments();
-            RestartStopwatch(&system->mFlushTimer);
+            system->mFlushTimer.Restart();
         }
     }
     return 1; // the original ends with a call to ReturnTrueIgnoringArgument (0x148260)
@@ -1291,36 +1133,27 @@ bool cTSPersistSystem::OnTick(uint32_t)
 // ---------------------------------------------------------------------------------------------------------
 // Segment vector, key filter, resource registration.
 
-namespace {
-
-uint8_t BaseVf14(cTSPersistSystem *system, void *resource, const void *key, void *segment)
-{
-    return system->Base()->vf14(resource, key, segment);
-}
-
-} // namespace
-
 // Slot 19, 0x1df9b0 (ret 8): creates a duplicate-ignoring resource key filter (0x1c bytes, vtable 0xda62d4,
 // an empty std::set with a fresh head node, a2 at +0x10, flag byte +0x18 set), AddRefs it, returns the
 // primary's (from cITSPersistSystem slot 3) slot 18 (a1, filter), then releases it.
-uint32_t cTSPersistSystem::vf19(uint32_t list, uint32_t value)
+uint32_t cTSPersistSystem::GetResourceKeyListOfType(cIGZPersistResourceKeyList *list, uint32_t value)
 {
     cTSPersistSystem *system = this;
     auto *filter = NewKeyFilter();
     AddRefIf(filter);
-    filter->mValue = value;
-    *reinterpret_cast<uint8_t *>(&filter->mFlag) = 1;
+    filter->mType = value;
+    filter->mMatchType = true;
     auto *keyFilter = reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter);
     void *manager = As<ifaces::cITSPersistSystem>(system->ITSFace())->GetResourceManager();
-    uint32_t count = As<ifaces::cIGZPersistResourceManager>(manager)->GetResourceKeyList(Ptr<void>(list), keyFilter);
+    uint32_t count = As<ifaces::cIGZPersistResourceManager>(manager)->GetResourceKeyList(list, keyFilter);
     keyFilter->Release();
     return count;
 }
 
 // Slot 16, 0x1e3b20 (ret 8): a1->slot3(&key) fills a 16-byte key; the primary's slot 10 (&key); local = a2
 // (AddRef) or, when null, this's slot 34 (&key, 0x656b8f0c, &local). Without one the result is 0. If this's
-// slot 28 (local) accepts it: events 0xb and 0xc/0xd around the base vf14 (a1, &key, local) (0x9b5610,
-// original), then this's slot 57 (local, &key, 1); result 1. Otherwise local->slot11(&string) into a
+// slot 28 (local) accepts it: events 0xb and 0xc/0xd around the base's SaveResourceTo (a1, &key, local)
+// (0x9b5610, ours), then this's slot 57 (local, &key, 1); result 1. Otherwise local->slot11(&string) into a
 // discarded cRZString; result 0. Releases local.
 uint8_t cTSPersistSystem::SaveResource(void *resourceObject, void *segmentObject)
 {
@@ -1334,21 +1167,22 @@ uint8_t cTSPersistSystem::SaveResource(void *resourceObject, void *segmentObject
     AddRefIf(segment);
     ReleaseScope release(segment);
     if (!segment) {
-        its->FindSegment(&key, 0x656b8f0c, reinterpret_cast<void **>(&segment));
+        void *rawSegment = nullptr;
+        its->FindSegment(&key, 0x656b8f0c, &rawSegment);
+        segment = static_cast<Segment *>(rawSegment);
         if (!segment) return 0;
     }
     if (its->IsSegmentWritable(segment)) {
         cTSPersistSystem *primary = system;
         primary->NotifyListeners(0xb, Word(&key));
-        uint8_t ok = BaseVf14(system, resourceObject, &key, segment);
+        uint8_t ok = system->cGZPersistResourceManager::SaveResourceTo(static_cast<::cIGZPersistResource *>(resourceObject), key,
+                                                                       As<::cIGZPersistDBSegment>(segment));
         primary->NotifyListeners((ok ^ 1u) + 0xc, Word(&key));
         its->RegisterSegmentForKey(segment, &key, 1);
         return 1;
     }
     cRZString name;
-    name.Construct();
     segment->GetPath(&name);
-    name.Destruct();
     return 0;
 }
 
@@ -1360,16 +1194,14 @@ void cTSPersistSystem::ReopenSegment(void *segmentObject)
     auto *segment = static_cast<Segment *>(segmentObject);
     ifaces::cIGZPersistDBSegmentDirectoryFiles *directory = nullptr;
     ReleaseScope release(directory);
-    if (Query(segmentObject, kIidDirectoryFiles, &directory)) return;
+    if (InterfaceHelper::Ask(segmentObject, kIidDirectoryFiles, &directory)) return;
     if (As<ifaces::cITSPersistSystem>(ITSFace())->IsSegmentWritable(segment)) return;
     segment->Flush();
     segment->Close();
     cRZString path;
-    path.Construct();
     segment->GetPath(&path);
-    OriginalFunction<uint32_t(__cdecl *)(cRZString *, uint32_t, uint32_t), 0x1c3505>()(&path, 2, 1);
+    PathSetAttributes(path.AsInterface(), 2, true);
     segment->AutoOpen(1, 1);
-    path.Destruct();
 }
 
 // Slot 29, 0x1e0980 (ret 4): under lock B (+0x68), appends (counted) every segment of the vector at
@@ -1380,11 +1212,11 @@ void cTSPersistSystem::GetWritableSegments(void *out)
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
-    Segment **it = system->mSegmentsBegin;
-    Segment **end = system->mSegmentsEnd; // read once
+    CountedRefElement *it = system->mSegments.data();
+    CountedRefElement *end = it + system->mSegments.size(); // read once
     auto &target = *static_cast<ServiceRefVector *>(out);
     for (; it != end; ++it) {
-        Segment *segment = *it;
+        auto *segment = static_cast<Segment *>(it->mObject);
         if (!its->IsSegmentWritable(segment)) continue;
         Segment *held = segment;
         AddRefIf(held);
@@ -1395,7 +1227,8 @@ void cTSPersistSystem::GetWritableSegments(void *out)
             AddRefIf(segment);
             target.mLast = last + 1;
         } else {
-            target.InsertGrown(last, reinterpret_cast<void **>(&held));
+            void *heldVoid = held;
+        target.InsertGrown(last, &heldVoid);
         }
     }
 }
@@ -1408,17 +1241,17 @@ uint8_t cTSPersistSystem::RegisterSegment(void *segmentObject)
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     auto *segment = static_cast<Segment *>(segmentObject);
     uint32_t id = segment->GetSegmentID();
-    Segment **it = system->mSegmentsBegin;
-    Segment **end = system->mSegmentsEnd;
+    CountedRefElement *it = system->mSegments.data();
+    CountedRefElement *end = it + system->mSegments.size();
     while (it != end) {
-        if ((*it)->GetSegmentID() == id) break;
+        if (static_cast<Segment *>(it->mObject)->GetSegmentID() == id) break;
         ++it;
     }
     // The end is read again for this test.
-    if (it == system->mSegmentsEnd) {
+    if (it == system->mSegments.data() + system->mSegments.size()) {
         return As<ifaces::cIGZPersistResourceManager>(system)->AddSegment(segment);
     }
-    system->IndexSegmentGroups(*it); // 0x1e9b50, ours since lane IP
+    system->IndexSegmentGroups(it->mObject); // 0x1e9b50, ours since lane IP
     return 1;
 }
 
@@ -1428,26 +1261,22 @@ uint8_t cTSPersistSystem::RegisterSegment(void *segmentObject)
 // Slot 34, 0x1dea30 (ret 8): under lock B (+0x68), looks key[1] (or key[0] when key[1] is 0x1c0532fa) up in the
 // factory table (+0x114, see GetSegmentsForGroup), filling it in when absent; the first factory
 // whose slot 20 (key) answers nonzero is stored in *out and AddRef'd (slot 1); returns that, else 0.
-uint8_t cTSPersistSystem::vf34(uint32_t keyWord, void **out)
+uint8_t cTSPersistSystem::FindSegmentWithKey(const cGZPersistResourceKey &key, cIGZPersistDBSegment **out)
 {
-    const uint32_t *key = Ptr<const uint32_t>(keyWord);
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    uint32_t group = key[1];
-    if (group == kKeyTypeUseA3) group = key[0];
-    StdHashTable &table = HashTable(system->mSegmentsByGroup);
-    SegmentVector *list = FindSegments(table, group);
+    uint32_t group = key.group;
+    if (group == kKeyTypeUseA3) group = key.type;
+    CountedServiceVector *list = FindSegments(system->mSegmentsByGroup, group);
     if (!list) {
         system->FillInSegments(group);
-        list = FindSegments(table, group);
+        list = FindSegments(system->mSegmentsByGroup, group);
     }
     if (!list) return 0;
-    Segment **it = list->first;
-    Segment **end = list->last;
-    for (; it != end; ++it) {
-        if ((*it)->TestForRecord(KeyOf(key))) {
-            Segment *found = *it;
-            *out = found;
+    for (const CountedRefElement &elem : *list) {
+        auto *found = static_cast<Segment *>(elem.mObject);
+        if (found->TestForRecord(&key)) {
+            *out = As<::cIGZPersistDBSegment>(found);
             found->AddRef();
             return 1;
         }
@@ -1455,31 +1284,27 @@ uint8_t cTSPersistSystem::vf34(uint32_t keyWord, void **out)
     return 0;
 }
 
-// Slot 15, 0x1e5670 (ret 4): as vf34 without the out object: true when a factory accepts the key.
-uint8_t cTSPersistSystem::vf15(uint32_t keyWord)
+// Slot 15, 0x1e5670 (ret 4): as FindSegmentWithKey without the out object: true when a factory accepts the key.
+uint8_t cTSPersistSystem::TestForKey(const cGZPersistResourceKey &key)
 {
-    const uint32_t *key = Ptr<const uint32_t>(keyWord);
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    uint32_t group = key[1];
-    if (group == kKeyTypeUseA3) group = key[0];
-    StdHashTable &table = HashTable(system->mSegmentsByGroup);
-    SegmentVector *list = FindSegments(table, group);
+    uint32_t group = key.group;
+    if (group == kKeyTypeUseA3) group = key.type;
+    CountedServiceVector *list = FindSegments(system->mSegmentsByGroup, group);
     if (!list) {
         system->FillInSegments(group);
-        list = FindSegments(table, group);
+        list = FindSegments(system->mSegmentsByGroup, group);
     }
     if (!list) return 0;
-    Segment **it = list->first;
-    Segment **end = list->last;
-    for (; it != end; ++it) {
-        if ((*it)->TestForRecord(KeyOf(key))) return 1;
+    for (const CountedRefElement &elem : *list) {
+        if (static_cast<Segment *>(elem.mObject)->TestForRecord(&key)) return 1;
     }
     return 0;
 }
 
-// The factory table (sub+0x6c, primary +0x114): an identity-hashed StdHashTable keyed by a type id, each node
-// (0x18 bytes: link, key at +8) holding a std::vector of factory pointers at +0xc. A key that is absent is
+// The factory table (sub+0x6c, primary +0x114): an identity-hashed map keyed by a type id, each entry
+// holding a std::vector of factory pointers. A key that is absent is
 // filled in by FillInSegments (0x1e95c0, ours): it adds the node (it gathers the factories
 // through the primary's slot 37 and stable-sorts them) and returns the node's vector.
 // Slot 48, 0x1e0140 (ret 8): under lock B (sub-0x40), appends the factories of `key` to the pointer vector
@@ -1489,32 +1314,25 @@ void cTSPersistSystem::GetSegmentsForGroup(uint32_t group, void *out)
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    SegmentVector *list = LookupSegments(system, group);
-    uint32_t count = static_cast<uint32_t>(static_cast<int32_t>(Word(list->last) - Word(list->first)) >> 2);
-    Segment **first = list->first;
-    AppendCounted(out, reinterpret_cast<void *const *>(first), count);
+    CountedServiceVector *list = LookupSegments(system, group);
+    auto *const target = static_cast<CountedServiceVector *>(out);
+    target->insert(target->end(), list->begin(), list->end());
 }
 
-// Slot 30, 0x1de910 (ret 8): under lock B, id = obj->slot15(); looks the id up (FNV-1a of its four bytes) in the
-// table at sub+0x8c, filling it in with 0x1e97b0 (original, thiscall on the primary, ret 4) when absent; the
-// value is a pointer to a dword range (first, last). True when `value` is in the range (std::find over dwords).
+// Slot 30, 0x1de910 (ret 8): under lock B, id = obj->slot15(); looks the id up (FNV-1a of its four bytes) in
+// mSegmentIdRanges, filling it in with SegmentGroups (0x1e97b0) when absent; the
+// value is a pointer to a vector of group dwords. True when `group` is in the range (std::find over dwords).
 uint8_t cTSPersistSystem::SegmentHasGroup(void *segmentObject, uint32_t group)
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     uint32_t id = static_cast<Segment *>(segmentObject)->GetSegmentID();
-    StdHashTable &table = HashTable(system->mSegmentIdRanges);
-    StdHashFindResult found{};
-    table.Find32(&found, &id, Fnv1a32(id));
-    StdHashNode *node = found.node ? found.node : table.mHead;
-    DwordRange *range;
-    if (node != table.mHead) {
-        range = static_cast<SegmentIdNode *>(node)->range;
-    } else {
-        range = static_cast<DwordRange *>(system->SegmentGroups(segmentObject)); // 0x1e97b0, ours since lane IP
-    }
+    auto found = system->mSegmentIdRanges.find(id);
+    std::vector<uint32_t> *range = found != system->mSegmentIdRanges.end()
+                                       ? found->second
+                                       : static_cast<std::vector<uint32_t> *>(system->SegmentGroups(segmentObject));
     if (!range) return 0;
-    return std::find(range->first, range->last, group) != range->last;
+    return std::find(range->begin(), range->end(), group) != range->end();
 }
 
 // Slot 34, 0x1dec80 (ret 0xc): under lock B, the factories for key[1] (filled in when absent): picks the one
@@ -1524,22 +1342,22 @@ uint8_t cTSPersistSystem::FindSegment(const uint32_t *key, uint32_t iid, void **
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    SegmentVector *segments = LookupSegments(system, key[1]);
+    CountedServiceVector *segments = LookupSegments(system, key[1]);
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
     ifaces::cIGZDBSegmentPackedFile *packed = nullptr;
     Segment *best = nullptr;
     uint32_t bestScore = 0;
     uint8_t bestIsPacked = 0;
     // The end is read again every round.
-    for (Segment **it = segments->first; it != segments->last; ++it) {
-        Segment *segment = *it;
+    for (CountedRefElement *it = segments->data(); it != segments->data() + segments->size(); ++it) {
+        auto *segment = static_cast<Segment *>(it->mObject);
         uint32_t score = its->ScoreSegment(segment, KeyOf(key));
         if (packed) {
             ifaces::cIGZDBSegmentPackedFile *old = packed;
             packed = nullptr;
             ReleaseObject(old);
         }
-        uint8_t isPacked = Query(segment, kIidPackedFile, &packed);
+        uint8_t isPacked = InterfaceHelper::Ask(segment, kIidPackedFile, &packed);
         if (score > bestScore || (bestIsPacked == 0 && score == bestScore && isPacked != 0)) {
             best = segment;
             bestScore = score;
@@ -1559,16 +1377,16 @@ uint32_t cTSPersistSystem::ListKeysOfType(void *out, uint32_t type)
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    SegmentVector *segments = LookupSegments(system, type);
-    if (!segments || segments->first == segments->last) return 0;
-    KeyFilterIgnoreDuplicates *filter = NewKeyFilter();
+    CountedServiceVector *segments = LookupSegments(system, type);
+    if (!segments || segments->empty()) return 0;
+    auto *filter = NewKeyFilter();
     AddRefIf(filter);
-    filter->mType = type;
-    filter->mFlag = 0x100; // the byte at +0x19 is set; the constructor left the word 0
+    filter->mGroup = type;
+    filter->mMatchGroup = true;
     auto *keyFilter = reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter);
-    Segment **end = segments->last;
-    for (Segment **it = segments->first; it != end; ++it) {
-        (*it)->GetResourceKeyList(out, keyFilter);
+    CountedRefElement *end = segments->data() + segments->size();
+    for (CountedRefElement *it = segments->data(); it != end; ++it) {
+        static_cast<Segment *>(it->mObject)->GetResourceKeyList(out, keyFilter);
     }
     uint32_t count = ElementCount16(*static_cast<const RawVector *>(out));
     keyFilter->Release();
@@ -1582,17 +1400,18 @@ uint32_t cTSPersistSystem::ListKeys(void *out, uint32_t type, uint32_t value)
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     uint32_t group = type == kKeyTypeUseA3 ? value : type;
-    SegmentVector *segments = LookupSegments(system, group);
-    if (!segments || segments->first == segments->last) return 0;
-    KeyFilterIgnoreDuplicates *filter = NewKeyFilter();
+    CountedServiceVector *segments = LookupSegments(system, group);
+    if (!segments || segments->empty()) return 0;
+    auto *filter = NewKeyFilter();
     AddRefIf(filter);
-    filter->mValue = value;
-    filter->mFlag = 0x101;
-    filter->mType = type;
+    filter->mType = value;
+    filter->mMatchType = true;
+    filter->mMatchGroup = true;
+    filter->mGroup = type;
     auto *keyFilter = reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter);
-    Segment **end = segments->last;
-    for (Segment **it = segments->first; it != end; ++it) {
-        (*it)->GetResourceKeyList(out, keyFilter);
+    CountedRefElement *end = segments->data() + segments->size();
+    for (CountedRefElement *it = segments->data(); it != end; ++it) {
+        static_cast<Segment *>(it->mObject)->GetResourceKeyList(out, keyFilter);
     }
     uint32_t count = ElementCount16(*static_cast<const RawVector *>(out));
     keyFilter->Release();
@@ -1605,14 +1424,14 @@ uint32_t cTSPersistSystem::ListKeys(void *out, uint32_t type, uint32_t value)
 // (0xffff ignored) makes the result 0xffff. The result is ax (the original leaves garbage in the upper half).
 uint32_t cTSPersistSystem::GetPackedFileGroup(uint32_t group)
 {
-    SegmentVector *segments = FindSegments(HashTable(this->mSegmentsByGroup), group);
+    CountedServiceVector *segments = FindSegments(this->mSegmentsByGroup, group);
     uint32_t result = 0xffff;
     if (!segments) return result;
-    for (Segment **it = segments->first; it != segments->last; ++it) {
-        Segment *segment = *it;
+    for (const CountedRefElement &elem : *segments) {
+        auto *segment = static_cast<Segment *>(elem.mObject);
         if (!segment) continue;
         ifaces::cIGZDBSegmentPackedFile *packed = nullptr;
-        Query(segment, kIidPackedFile, &packed);
+        InterfaceHelper::Ask(segment, kIidPackedFile, &packed);
         ReleaseIf(packed);
         if (!packed) continue;
         // ORIGINAL-BUG: the object is used after the release above; safe only while something else keeps it alive.
@@ -1636,27 +1455,23 @@ void cTSPersistSystem::ReopenSegmentsForPath(void *path)
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
     cRZString stem;
-    stem.Construct();
     {
         // path is a string: Strlen (slot 7) before Data (slot 6).
         auto *fileName = static_cast<cIGZString *>(path);
         uint32_t length = fileName->Strlen();
         const char *chars = fileName->Data();
         cRZString full;
-        full.Construct();
         full.FromChar(chars, length);
         cRZFileName::SplitInto(&full, nullptr, nullptr, &stem, nullptr);
-        full.Destruct();
     }
     uint32_t group = its->GetGroupIdForPath(&stem);
-    SegmentVector *segments = LookupSegments(system, group);
+    CountedServiceVector *segments = LookupSegments(system, group);
     if (segments) {
-        Segment **end = segments->last;
-        for (Segment **it = segments->first; it != end; ++it) {
-            its->ReopenSegment(*it);
+        CountedRefElement *end = segments->data() + segments->size();
+        for (CountedRefElement *it = segments->data(); it != end; ++it) {
+            its->ReopenSegment(static_cast<Segment *>(it->mObject));
         }
     }
-    stem.Destruct();
 }
 
 // Slot 18, 0x1df300 (ret 0xc): under lock B, the factories of key (a3 == 3: 0x1c0532fa, else this's slot 11
@@ -1670,17 +1485,17 @@ uint8_t cTSPersistSystem::HasSegmentForFile(void *name, void *path, uint32_t mod
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
     uint32_t group = mode == 3 ? kKeyTypeUseA3 : its->GetGroupIdForPath(path);
-    SegmentVector *segments = LookupSegments(system, group);
-    if (!segments || segments->first == segments->last) return 0;
+    CountedServiceVector *segments = LookupSegments(system, group);
+    if (!segments || segments->empty()) return 0;
     auto *nameString = static_cast<cIGZString *>(name); // the file name wanted (Strlen slot 7, Data slot 6)
-    Segment **end = segments->last;
-    for (Segment **it = segments->first; it != end; ++it) {
-        Segment *segment = *it;
+    CountedRefElement *end = segments->data() + segments->size();
+    for (CountedRefElement *it = segments->data(); it != end; ++it) {
+        auto *segment = static_cast<Segment *>(it->mObject);
         if (mode > 3) continue;
         if (mode != 0) {
             // mode 1: the packed-file face must answer; modes 2 and 3: the directory face.
             cIGZUnknown *face = nullptr;
-            uint8_t works = Query(segment, mode == 1 ? kIidPackedFile : kIidDirectoryFiles, &face);
+            uint8_t works = InterfaceHelper::Ask(segment, mode == 1 ? kIidPackedFile : kIidDirectoryFiles, &face);
             ReleaseIf(face);
             if (!works) continue;
         }
@@ -1689,22 +1504,18 @@ uint8_t cTSPersistSystem::HasSegmentForFile(void *name, void *path, uint32_t mod
         storedPath.Construct();
         its->GetSegmentPath(segment, &storedPath);
         auto *helpers = reinterpret_cast<cRZStringHelpers *>(&storedPath);
-        if (helpers->EndsWith(GameAddress<const char>(0xda52b4), 1, 1) || helpers->EndsWith(GameAddress<const char>(0xda31d4), 1, 1)) {
+        if (helpers->EndsWith("/", 1, 1) || helpers->EndsWith("\\", 1, 1)) {
             storedPath.Erase(storedPath.Strlen() - 1, 0xffffffffu);
         }
-        cRZFileName stored;
-        stored.Construct(&storedPath);
+        cRZFileName stored(storedPath);
         uint32_t length = nameString->Strlen();
         const char *chars = nameString->Data();
         cRZString text;
         text.Construct();
         text.FromChar(chars, length);
-        cRZFileName wanted;
-        wanted.Construct(&text);
+        cRZFileName wanted(text);
         text.Destruct();
-        uint32_t different = OriginalFunction<uint32_t(__thiscall *)(void *, void *, uint32_t), 0x1c8151>()(&stored, &wanted, 1);
-        wanted.Destruct();
-        stored.Destruct();
+        uint32_t different = static_cast<uint32_t>(stored.CompareDrivePath(&wanted, true));
         storedPath.Destruct();
         if (different == 0) return 1;
     }
@@ -1719,23 +1530,28 @@ uint8_t cTSPersistSystem::HasSegmentForFile(void *name, void *path, uint32_t mod
 // NotifyListeners(2, a1), then a2's slot 3 (local, 0x456b8f1d, &local2, a6, a7) -> r and NotifyListeners(3, a1);
 // r nonzero: local2's slot 4 (a1), r = local2's slot 0 (a4, a5), local's slot 6 (), local2 released; r zero:
 // local's slot 7 (). Local is released when non-null. Returns r (0 when the slot 39 call failed).
-uint8_t cTSPersistSystem::vf53(uint32_t a1, void *a2, void *a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7)
+uint8_t cTSPersistSystem::LoadResourceFromSegment(const cGZPersistResourceKey &key, cIGZPersistResourceFactory *factory,
+                                                  cIGZPersistDBSegment *segment, uint32_t riid, void **out, uint32_t a6,
+                                                  uint32_t a7)
 {
     cTSPersistSystem *system = this;
-    if (system->mDeferWrites == 0 || system->mField84 == 0) {
-        return system->Base()->vf53(a1, a2, a3, a4, a5, a6, a7);
+    if (system->mDeferWrites == 0 || system->mDefaultSegment == nullptr) {
+        return system->cGZPersistResourceManager::LoadResourceFromSegment(key, factory, segment, riid, out, a6, a7);
     }
-    const auto *key = Ptr<const ::cGZPersistResourceKey>(a1);
-    ifaces::cIGZPersistDBRecord *record = nullptr; // the original reuses the stack slot of a3
+    ifaces::cIGZPersistDBRecord *record = nullptr; // the original reuses the stack slot of the segment
     uint8_t result = 0;
-    if (As<ifaces::cIGZPersistResourceManager>(system)->OpenRecord(key, reinterpret_cast<void **>(&record), 0)) {
+    void *rawRecord = nullptr;
+    if (As<ifaces::cIGZPersistResourceManager>(system)->OpenRecord(&key, &rawRecord, 0)) {
+        record = static_cast<ifaces::cIGZPersistDBRecord *>(rawRecord);
         ifaces::cIGZPersistResource *resource = nullptr; // and the slot of a1
-        NotifyListeners(2, a1);
-        result = As<ifaces::cIGZPersistResourceFactory>(a2)->CreateInstanceFromRecord(record, kIidRecordCopy, reinterpret_cast<void **>(&resource), a6, a7);
-        NotifyListeners(3, a1);
+        NotifyListeners(2, Word(&key));
+        void *rawResource = nullptr;
+        result = As<ifaces::cIGZPersistResourceFactory>(factory)->CreateInstanceFromRecord(record, kIidRecordCopy, &rawResource, a6, a7);
+        resource = static_cast<ifaces::cIGZPersistResource *>(rawResource);
+        NotifyListeners(3, Word(&key));
         if (result) {
-            resource->SetKey(Ptr<void>(a1));
-            result = resource->QueryInterface(a4, Ptr<void>(a5));
+            resource->SetKey(const_cast<cGZPersistResourceKey *>(&key));
+            result = resource->QueryInterface(riid, out);
             record->Close();
             ReleaseObject(resource);
         } else {
@@ -1754,68 +1570,54 @@ void cTSPersistSystem::RemoveSegmentsWithPrefix(void *prefixObject)
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    // 0x1e8ce0 is the toolchain's unordered_map::clear (each value destroyed by 0x1e6a40, its node freed).
-    reinterpret_cast<GroupSegmentMap &>(system->mSegmentsByGroup).clear();
-    ServiceRefVector copy;
-    OriginalFunction<void(__thiscall *)(void *, const void *), 0x1d89b0>()(&copy, &system->mSegmentsBegin);
+    system->mSegmentsByGroup.clear();
+    CountedServiceVector copy(system->mSegments);
     auto *prefix = static_cast<cIGZString *>(prefixObject);
-    void **end = copy.mLast;
-    for (void **it = copy.mFirst; it != end; ++it) {
-        auto *segment = static_cast<Segment *>(*it);
+    for (const CountedRefElement &elem : copy) {
+        auto *segment = static_cast<Segment *>(elem.mObject);
         cRZString name;
-        name.Construct();
         segment->GetPath(&name);
         reinterpret_cast<cRZStringHelpers *>(&name)->LowerCase();
         uint32_t length = prefix->Strlen();
         const char *chars = prefix->ToChar();
         if (name.StartsWith(chars, length, true)) As<ifaces::cIGZPersistResourceManager>(system)->RemoveSegment(segment);
-        name.Destruct();
     }
-    OriginalFunction<void(__thiscall *)(void *), 0x1e6a40>()(&copy);
 }
 
-// Slot 63, 0x1e5200: the table at +0x1a0's entry for `key` (made by the game's try_emplace 0x1d75b0)
+// Slot 63, 0x1e5200: the table at +0x1a0's entry for `key` (std::unordered_map<uint32_t, cIGZUnknown *>)
 // takes `object` as a counted reference: AddRef on the new one, Release on the old one, nothing when
 // they are the same. Two stack arguments (ret 8).
 void cTSPersistSystem::SetKeyedObject(uint32_t key, void *object)
 {
-    // try_emplace(key): {node, inserted} through a hidden pointer, which it returns.
-    using TryEmplaceFn = EmplaceResult<KeyedObjectNode> *(__thiscall *)(StdHashTable *, EmplaceResult<KeyedObjectNode> *, const uint32_t *);
-    EmplaceResult<KeyedObjectNode> result;
-    KeyedObjectNode *node = OriginalFunction<TryEmplaceFn, 0x1d75b0>()(&HashTable(this->mKeyedObjects), &result, &key)->node;
-    ::cIGZUnknown *old = node->object;
-    auto *next = static_cast<::cIGZUnknown *>(object);
+    CountedRef &slot = this->mKeyedObjects[key];
+    auto *const old = static_cast<::cIGZUnknown *>(slot.mObject);
+    auto *const next = static_cast<::cIGZUnknown *>(object);
     if (next != old) {
         if (next) next->AddRef();
-        node->object = next;
+        slot.mObject = next;
         if (old) old->Release();
     }
 }
 
 // Slot 56, 0x1e3b10: the thunk to the primary's 0x1ea4f0 (SaveResourceNames: one argument, ret 4, returns al).
-uint8_t cTSPersistSystem::vf168_56(void *record)
+uint8_t cTSPersistSystem::SaveSegmentResourceNames(void *record)
 {
     return SaveResourceNames(record);
 }
 
 // Slot 59, 0x1e4b40: under lock D (a cRZLock on the stack), when the base's object at primary +0x84 is
-// set and the primary's slot 55 (a2, &value) succeeds with a non-zero value: the entry for `group` in
-// the map at +0x164 (the game's 0x1d7970) records (a2, value, a3) through 0x1f6de0, and the flag byte
+// set and the primary's slot 55 (key, &value) succeeds with a non-zero value: the entry for `group` in
+// the map at +0x164 (the game's 0x1d7970) records (key, value, a copy of *record) through 0x1f6de0, and the flag byte
 // at +0x184 is set. Three stack arguments (ret 0xc).
-void cTSPersistSystem::NoteResourceChange(uint32_t group, uint32_t key, uint32_t a3)
+void cTSPersistSystem::NoteResourceChange(uint32_t group, const cGZPersistResourceKey *key, const cIGZVariant *record)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockD));
-    if (system->mField84) { // the base's object (set by vf46)
+    cRZLock lock(Critical(system->mLockD));
+    if (system->mDefaultSegment) { // the base's object (set by SetDefaultSegment)
         uint32_t changeId;
-        if (As<ifaces::cTSPersistSystem>(system)->GetRecordChangeID(Ptr<const ::cGZPersistResourceKey>(key), &changeId) && changeId) {
-            // The entry for `group` in mChangeRecords, made by the game's 0x1d7970; its records (node +0xc) take
-            // (key, changeId, a3) (ChangeRecordSet::Put, 0x1f6de0).
-            using EntryFn = EmplaceResult<ChangeRecordNode> *(__thiscall *)(void *, EmplaceResult<ChangeRecordNode> *, const uint32_t *);
-            EmplaceResult<ChangeRecordNode> where;
-            ChangeRecordNode *node = OriginalFunction<EntryFn, 0x1d7970>()(&system->mChangeRecords, &where, &group)->node;
-            reinterpret_cast<ChangeRecordSet *>(node->records)
-                ->Put(Ptr<const ChangeRecordKey>(key), changeId, reinterpret_cast<const void *>(static_cast<uintptr_t>(a3)));
+        if (As<ifaces::cTSPersistSystem>(system)->GetRecordChangeID(key, &changeId) && changeId) {
+            auto &records = system->mChangeRecords[group];
+            records.Put(key, changeId, record);
             system->mHasChangeRecords = 1;
         }
     }
@@ -1870,35 +1672,29 @@ void ClearChangeRecords(ChangeRecords &records)
 uint8_t cTSPersistSystem::GetCachedResource(uint32_t group, const uint32_t *key, void **out)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockD));
-    void *store = reinterpret_cast<void *>(system->mField84);
+    cRZLock lock(Critical(system->mLockD));
+    void *store = system->mDefaultSegment;
     if (!store) return 0;
 
-    StdHashTable &table = HashTable(system->mChangeRecords);
-    StdHashFindResult found{};
-    table.Find32(&found, &group, Fnv1a32(group));
-    StdHashNode *node = found.node ? found.node : table.mHead;
     ChangeRecords *records = nullptr;
-    if (node != table.mHead) {
-        records = reinterpret_cast<ChangeRecords *>(static_cast<ChangeRecordNode *>(node)->records);
+    auto found = system->mChangeRecords.find(group);
+    if (found != system->mChangeRecords.end()) {
+        records = reinterpret_cast<ChangeRecords *>(&found->second);
     } else {
         // Not loaded yet: the group's cache record (type 0xad1a6720, instance = group) from the store, read into
         // a new entry through 0x1f6bd0; a record that does not read empties the entry and marks it changed.
         const uint32_t recordKey[4] = {0xad1a6720u, 0, group, 0};
         ::cIGZUnknown *record = nullptr;
-        if (VirtualCall<uint8_t(__thiscall *)(void *, const uint32_t *, ::cIGZUnknown **, uint32_t), 22>(store, recordKey, &record, 1)) {
+        if (As<ifaces::cIGZPersistDBSegment>(store)->OpenRecord(KeyOf(recordKey), &record, 1)) {
             void *stream = nullptr;
             record->QueryInterface(0xc56b8f08, &stream);
-            using EntryFn = EmplaceResult<ChangeRecordNode> *(__thiscall *)(void *, EmplaceResult<ChangeRecordNode> *, const uint32_t *);
-            EmplaceResult<ChangeRecordNode> where;
-            ChangeRecordNode *entry = OriginalFunction<EntryFn, 0x1d7970>()(&system->mChangeRecords, &where, &group)->node;
-            records = reinterpret_cast<ChangeRecords *>(entry->records);
-            if (!reinterpret_cast<ChangeRecordSet *>(records)->Read(stream)) {
+            records = reinterpret_cast<ChangeRecords *>(&system->mChangeRecords[group]);
+            if (!As<ChangeRecordSet>(records)->Read(static_cast<::cIGZPersistDBSerialRecord *>(stream))) {
                 ClearChangeRecords(*records);
                 records->changed = 1;
                 system->mHasChangeRecords = 1;
             }
-            VirtualCall<uint32_t(__thiscall *)(void *), 6>(record);
+            As<ifaces::cIGZPersistDBRecord>(record)->Close();
             if (stream) static_cast<::cIGZUnknown *>(stream)->Release();
         }
         if (record) record->Release();
@@ -1909,11 +1705,13 @@ uint8_t cTSPersistSystem::GetCachedResource(uint32_t group, const uint32_t *key,
     if (As<ifaces::cTSPersistSystem>(system)->GetRecordChangeID(reinterpret_cast<const ::cGZPersistResourceKey *>(key), &changeId) && changeId) {
         // ChangeRecordSet::Take (0x1f6780): the cached object when its change id matches (AddRef'd into *out), else the
         // stale entry erased.
-        const uint8_t hit = reinterpret_cast<ChangeRecordSet *>(records)->Take(reinterpret_cast<const ChangeRecordKey *>(key), changeId, out);
+        cRZVariant *taken = static_cast<cRZVariant *>(*out);
+        const uint8_t hit = As<ChangeRecordSet>(records)->Take(As<const ::cGZPersistResourceKey>(key), changeId, &taken);
+        *out = taken;
         if (!hit) system->mHasChangeRecords |= records->changed;
         return hit;
     }
-    reinterpret_cast<ChangeRecordSet *>(records)->Erase(reinterpret_cast<const ChangeRecordKey *>(key)); // erases the entry
+    As<ChangeRecordSet>(records)->Erase(As<const ::cGZPersistResourceKey>(key)); // erases the entry
     return 0;
 }
 
@@ -1956,11 +1754,10 @@ void cTSPersistSystem::StartBackgroundOpen()
 {
     cTSPersistSystem *system = this;
     if (!system->mBackgroundThread) {
-        auto *created = static_cast<cRZThread *>(::operator new(sizeof(cRZThread)));
-        if (created) created = created->Construct();
-        system->mBackgroundThread = reinterpret_cast<ifaces::cIGZThread *>(created);
+        auto *created = new cRZThread;
+        system->mBackgroundThread = As<ifaces::cIGZThread>(created);
         // The name goes to the new object (the local), the priority to the field read again.
-        reinterpret_cast<ifaces::cIGZThread *>(created)->SetName(GameAddress<const char>(0xda6688));
+        created->SetName("cTSPersistSystem_OpenResourcesInBackground");
         system->mBackgroundThread->SetPriority(2);
     } else if (system->mBackgroundThread->IsRunning()) {
         return;
@@ -1973,24 +1770,20 @@ void cTSPersistSystem::StartBackgroundOpen()
 uint8_t cTSPersistSystem::ReleaseSegmentsForFile(void *path, uint32_t flag)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
+    cRZLock lock(Critical(system->mLockB));
     auto *its = As<ifaces::cITSPersistSystem>(ITSFace());
     cRZString stem;
-    stem.Construct();
     {
         // path is a string: Strlen (slot 7) before Data (slot 6).
         auto *fileName = static_cast<cIGZString *>(path);
         uint32_t length = fileName->Strlen();
         const char *chars = fileName->Data();
         cRZString full;
-        full.Construct();
         full.FromChar(chars, length);
         cRZFileName::SplitInto(&full, nullptr, nullptr, &stem, nullptr);
-        full.Destruct();
     }
     uint32_t group = its->GetGroupIdForPath(&stem);
     uint32_t released = its->ReleaseSegmentsForGroup(group, flag);
-    stem.Destruct();
     return released & 0xff;
 }
 
@@ -1999,12 +1792,10 @@ uint8_t cTSPersistSystem::ReleaseSegmentsForFile(void *path, uint32_t flag)
 // 12 GetGroupIdForNameChars, 0x1e02f0, ret 4: Crc24(lowercase stem) | 0x7f000000 (lane CT)
 uint32_t cTSPersistSystem::GetGroupIdForNameChars(const char *name)
 {
-    cRZString text;
-    text.Construct(name);
-    int32_t at = text.Find(GameAddress<const char>(0xd9f880), 0, true);
+    cRZString text(name);
+    int32_t at = text.Find(".", 0, true);
     if (at != -1) text.Erase(static_cast<uint32_t>(at), 0xffffffffu);
     uint32_t crc = StringKeyParser::Crc24(text.ToChar(), 1);
-    text.Destruct();
     return crc | 0x7f000000;
 }
 
@@ -2015,14 +1806,10 @@ uint32_t cTSPersistSystem::GetGroupIdForFileName(void *segmentObject)
 {
     if (!segmentObject) return 0;
     cRZString path;
-    path.Construct();
     static_cast<Segment *>(segmentObject)->GetPath(&path);
     cRZString name;
-    name.Construct();
     cRZFileName::SplitInto(&path, nullptr, nullptr, &name, nullptr);
     uint32_t group = As<ifaces::cITSPersistSystem>(ITSFace())->GetGroupIdForNameChars(name.ToChar());
-    name.Destruct();
-    path.Destruct();
     return group;
 }
 
@@ -2034,28 +1821,16 @@ uint32_t cTSPersistSystem::GetGroupIdForFileName(void *segmentObject)
 uint32_t cTSPersistSystem::GetGroupIdForPathChars(const char *path)
 {
     cTSPersistSystem *system = this;
-    StdHashTable &table = HashTable(system->mPathGroups);
-    StdHashNode *found;
+    auto &table = system->mPathGroups;
     {
-        cRZString key;
-        key.Construct(path);
-        // 0x1d4a70 (stdcall): the key's hash (first seven characters, lowercased); 0x1d5b50: the lookup.
-        uint32_t hash = OriginalFunction<uint32_t(__stdcall *)(const void *), 0x1d4a70>()(&key);
-        StdHashFindResult result{};
-        OriginalFunction<void(__thiscall *)(void *, StdHashFindResult *, const void *, uint32_t), 0x1d5b50>()(&table, &result, &key, hash);
-        found = result.node ? result.node : table.mHead;
-        key.Destruct();
+        PathKey key(path);
+        const auto found = table.find(key);
+        if (found != table.end()) return found->second;
     }
-    if (found != table.mHead) return static_cast<PathGroupNode *>(found)->group;
     uint32_t group = system->mNextPathGroup | 0x6f000000;
     system->mNextPathGroup = system->mNextPathGroup + 1;
-    cRZString key;
-    key.Construct(path);
-    PathGroupInsertResult inserted;
-    // 0x1d7390: the table's try_emplace for a path key.
-    OriginalFunction<void(__thiscall *)(void *, PathGroupInsertResult *, const void *), 0x1d7390>()(&table, &inserted, &key);
-    inserted.node->group = group;
-    key.Destruct();
+    PathKey key(path);
+    table[key] = group;
     return group;
 }
 
@@ -2070,14 +1845,12 @@ uint8_t cTSPersistSystem::FlushRollbackSegments(void *const *segments)
     bool ok = true;
     for (; it != end && ok; ++it) {
         ifaces::cITSPersistDBSegmentWithRollback *rollback = nullptr;
-        if (Query(*it, kIidRollback, &rollback)) {
+        if (InterfaceHelper::Ask(*it, kIidRollback, &rollback)) {
             if (!rollback->IsRollbackEnabled()) {
                 ok = rollback->FlushChanges() != 0;
             } else {
                 cRZString path;
-                path.Construct();
                 rollback->GetSegment()->GetPath(&path);
-                path.Destruct();
             }
         }
         ReleaseIf(rollback);
@@ -2107,7 +1880,7 @@ uint8_t cTSPersistSystem::FindBestSegment(const uint32_t *key, uint32_t iid, voi
             packed = nullptr;
             ReleaseObject(old);
         }
-        uint8_t isPacked = Query(segment, kIidPackedFile, &packed);
+        uint8_t isPacked = InterfaceHelper::Ask(segment, kIidPackedFile, &packed);
         if (score > bestScore || (bestIsPacked == 0 && score == bestScore && isPacked != 0)) {
             best = segment;
             bestScore = score;
@@ -2120,52 +1893,27 @@ uint8_t cTSPersistSystem::FindBestSegment(const uint32_t *key, uint32_t iid, voi
     return result;
 }
 
-namespace {
-
-// mNamedMap emptied when it is not (inlined in 0x1dcc60 and 0x1ea760): its nodes freed by 0x1d5e50 (ours:
-// appctor::DestroyListNodes), the head linked to itself, the size 0, every bucket iterator set to the head (0x15b5e0 is
-// the toolchain's std::fill).
-void EmptyNamedMap(cGZPersistHashMap &named)
-{
-    if (named.size == 0) return;
-    appctor::DestroyListNodes(&named.head, reinterpret_cast<appctor::ListNode *>(named.head));
-    named.head->next = named.head;
-    named.head->prev = named.head;
-    named.size = 0;
-    cGZPersistListNode *head = named.head;
-    std::fill(reinterpret_cast<cGZPersistListNode **>(named.buckets), reinterpret_cast<cGZPersistListNode **>(named.bucketsEnd), head);
-}
-
-} // namespace
-
-// Slot 42, 0x1dcc60: under the segment lock: 0x1e8ce0 and 0x1e8c00 (library clears) on the two segment tables, every segment
-// of the vector at +0xd4 is held, removed (slot 30) and shut down (the walk starts again from the vector's first
-// element each time, up to the end read at the start), the vector is cleared (0x176f00, original), and a non-empty
-// mNamedMap is emptied (its nodes freed by 0x1d5e50, the buckets refilled with the head by 0x15b5e0, both original).
-// 42, 0x1dcc60, ret 0 (lane CT)
 void cTSPersistSystem::CloseAllSegments()
 {
     cTSPersistSystem *system = this;
     LockScope lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    // 0x1e8ce0 is the toolchain's unordered_map::clear (each value destroyed by 0x1e6a40, its node freed).
-    reinterpret_cast<GroupSegmentMap &>(system->mSegmentsByGroup).clear();
-    // 0x1e8c00 is the toolchain's unordered_map<id, pointer>::clear (the ranges are not freed here).
-    reinterpret_cast<std::unordered_map<uint32_t, DwordRange *> *>(&system->mSegmentIdRanges)->clear();
+    system->mSegmentsByGroup.clear();
+    system->mSegmentIdRanges.clear();
     auto *resources = As<ifaces::cIGZPersistResourceManager>(system);
-    Segment **end = system->mSegmentsEnd;
-    Segment **it = system->mSegmentsBegin;
+    CountedRefElement *end = system->mSegments.data() + system->mSegments.size();
+    CountedRefElement *it = system->mSegments.data();
     if (it != end) {
         do {
-            Segment *segment = *it;
+            auto *segment = static_cast<Segment *>(it->mObject);
             if (segment) segment->AddRef();
             resources->RemoveSegment(segment);
             segment->Shutdown();
-            it = system->mSegmentsBegin;
+            it = system->mSegments.data();
             if (segment) segment->Release();
         } while (it != end);
     }
-    reinterpret_cast<RefPtrVector *>(&system->mSegmentsBegin)->Clear();
-    EmptyNamedMap(system->mNamedMap);
+    system->mSegments.clear();
+    system->mNamedMap.clear();
 }
 
 // cIGZSystemService slot 9, 0x1e53c0 (this = primary + 4): saves the group map (0x1ea190), stops the flush timer
@@ -2178,19 +1926,11 @@ bool cTSPersistSystem::Shutdown()
 {
     cTSPersistSystem *system = this;
     system->SaveGroupMap(); // 0x1ea190, ours since lane IP
-    stopwatch_more::Stop(&system->mFlushTimer, nullptr);
+    system->mFlushTimer.Stop();
     EventBlock block;
     system->NotifyListeners(1, block.Address());
-    ifaces::PersistSystemListener **listeners = system->mListenersBegin;
-    ifaces::PersistSystemListener **listenersEnd = system->mListenersEnd; // read once
-    if (listeners != listenersEnd) {
-        for (; listeners != listenersEnd; ++listeners) {
-            if (*listeners) ReleaseObject(*listeners);
-        }
-        system->mListenersEnd = system->mListenersBegin;
-    }
-    // 0x1e8c80 is the toolchain's unordered_map<key, counted object>::clear (the nodes' objects are released).
-    reinterpret_cast<std::unordered_map<uint32_t, CountedObject> *>(&system->mKeyedObjects)->clear();
+    system->mListeners.clear();
+    system->mKeyedObjects.clear();
     ifaces::cITSPersistSpeculativeLoader *loader = system->mSpeculativeLoader;
     if (loader) {
         loader->Shutdown();
@@ -2200,10 +1940,10 @@ bool cTSPersistSystem::Shutdown()
             loader->Release();
         }
     }
-    OriginalFunction<void(__cdecl *)(), 0x1f42b0>()();
+    cTSDirectoryCache::Shutdown();
     system->ReleaseSegments();
     FlushDirtyRecords(system);
-    ::cIGZUnknown *handler = system->mTypeHandler2026960b;
+    cITSPersistResourceFactory *handler = system->mTypeHandler2026960b;
     if (handler) {
         system->mTypeHandler2026960b = nullptr;
         handler->Release();
@@ -2213,12 +1953,7 @@ bool cTSPersistSystem::Shutdown()
         system->mTypeHandler4d45f8e6 = nullptr;
         handler->Release();
     }
-    auto *head = static_cast<SetHeadNode *>(system->mSet23CHead);
-    OriginalFunction<void(__thiscall *)(void *, void *, void *), 0x1d5aa0>()(&system->mSet23CHead, &system->mSet23CHead, head->parent);
-    head->parent = head;
-    head->left = head;
-    head->right = head;
-    system->mSet23CSize = 0;
+    system->mCategories.clear();
     if (system->mBackgroundThread) {
         if (system->mBackgroundThread->IsRunning()) system->mBackgroundThread->Exit(0);
         ::operator delete(system->mBackgroundThread, 4);
@@ -2226,12 +1961,12 @@ bool cTSPersistSystem::Shutdown()
     }
     // Slot 8 of the service object gets the hooks face (null for a null object); its interface is not identified.
     // (the object is cached in a global the first time, as the original does)
-    void *&cachedService = *GameAddress<void *>(0x10f5194);
-    if (!cachedService) cachedService = GetServiceObject();
-    void *service = cachedService;
-    void *hooks = system ? system->HooksFace() : nullptr;
-    VirtualCall<void(__thiscall *)(void *, void *), 8>(service, hooks);
-    return RawBool(reinterpret_cast<::cGZPersistResourceManager *>(ServiceFace())->Shutdown()); // the base's (0x9b57e0, ours)
+    void *&cachedService = CachedFrameworkService();
+    if (!cachedService) cachedService = RZFramework();
+    auto *service = As<ifaces::cIGZFrameWork>(cachedService);
+    auto *hooks = system ? static_cast<ifaces::cIGZFrameWorkHooks *>(system->HooksFace()) : nullptr;
+    service->RemoveHook(hooks);
+    return this->cGZPersistResourceManager::Shutdown(); // the base's (0x9b57e0, ours)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2269,18 +2004,8 @@ static_assert(offsetof(CategoryNode, mask) == 0x10 && offsetof(CategoryNode, val
 // map::find(mask): the address of the mapped value, or null when the mask is absent.
 void *FindCategory(cTSPersistSystem *system, int32_t mask)
 {
-    auto *head = static_cast<CategoryNode *>(system->mSet23CHead);
-    CategoryNode *bound = head;
-    for (CategoryNode *node = head->parent; !node->isNil;) {
-        if (node->mask < mask) {
-            node = node->right;
-        } else {
-            bound = node;
-            node = node->left;
-        }
-    }
-    if (bound == head || mask < bound->mask) return nullptr;
-    return &bound->value;
+    auto it = system->mCategories.find(mask);
+    return it == system->mCategories.end() ? nullptr : &it->second;
 }
 
 // The content path ids of cTSAppCommonImpl (slots 4, 5 and 6 take them).
@@ -2293,13 +2018,13 @@ constexpr uint32_t kPackFlag = 0x20000; // 0xb39360 returns it; the lists are as
 // The application's directory list for `pathId`: slot 5 (pathId, list, 1, which, mask) adds its entries.
 void ReadPaths(PathList &list, uint32_t pathId, uint32_t which, uint32_t mask)
 {
-    appinit::CommonImplSlot5(pathId, Word(&list), 1, which, mask);
+    appinit::GetAppOptionList(pathId, &list, 1, which, mask);
 }
 
 // Slot 6 of the application object (0x1d0cc0, not replaced): whether it has a list for `pathId`.
 bool HasPaths(uint32_t pathId)
 {
-    return OriginalFunction<uint8_t(__cdecl *)(uint32_t), 0x1d0cc0>()(pathId) != 0;
+    return PersistHasAppOption(pathId);
 }
 
 // std::list::clear: the nodes are destroyed (0x1d5ea0) and the sentinel points at itself again.
@@ -2330,10 +2055,8 @@ uint8_t OfferPaths(cTSPersistSystem *system, PathList &list, cRZString *shared, 
             shared->mString.assign(node->text.c_str());
             result &= AddContentPath(system, mode, shared, flag, category);
         } else {
-            cRZString path;
-            path.Construct(node->text.c_str());
+            cRZString path(node->text.c_str());
             result &= AddContentPath(system, mode, &path, flag, category);
-            path.Destruct();
         }
         current = node;
     } while (current != list.head->next);
@@ -2352,13 +2075,13 @@ uint8_t OfferPaths(cTSPersistSystem *system, PathList &list, cRZString *shared, 
 uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
+    cRZLock lock(Critical(system->mLockB));
     system->mOpeningContent = 1;
     uint32_t threadId;
     nGZLog::StoreCurrentThreadId(&threadId);
-    if (threadId == system->mOwnerThreadId) VirtualCall<void(__thiscall *)(void *), 39>(ITSFace()); // AgeCaches
+    if (threadId == system->mOwnerThreadId) As<ifaces::cITSPersistSystem>(ITSFace())->AgeCaches(); // AgeCaches
     system->ParkOpenSegments(); // 0x1ea760, ours since lane IP
-    for (uint32_t &field : system->mFieldB8) field = 0;
+    for (uint32_t &field : system->mContentFolderCounts) field = 0;
 
     PathList list{nullptr, 0};
     list.head = static_cast<PathNode *>(appdebugger::AllocateListNodes(1, 0));
@@ -2384,9 +2107,14 @@ uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
         offer(&shared, 2, flag, category);
     };
 
-    const uint32_t low = categoryMask & 0xf;
+    constexpr uint32_t kCategoryBase = 0xf;
+    constexpr uint32_t kCategoryExpansion = 0xf0;
+    constexpr uint32_t kCategoryUser = 0xf00;
+    constexpr uint32_t kCategoryLot = 0xf000;
+
+    const uint32_t low = categoryMask & kCategoryBase;
     if (low) {
-        void *category = FindCategory(system, 0xf);
+        void *category = FindCategory(system, kCategoryBase);
         clear();
         read(0x313fa8b2, 0, kAllPaths);
         offer(nullptr, 2, 1, category);
@@ -2419,8 +2147,8 @@ uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
         offer(nullptr, 2, 1, category);
     }
 
-    if (categoryMask & 0xf0) {
-        void *category = FindCategory(system, 0xf0);
+    if (categoryMask & kCategoryExpansion) {
+        void *category = FindCategory(system, kCategoryExpansion);
         if (low != 0xf) {
             shared.Construct();
             pass(0x8c4f2dba, true, 1, category, kAllPaths);
@@ -2456,34 +2184,29 @@ uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
         shared.Destruct();
     }
 
-    if (categoryMask & 0xf00) {
-        void *category = FindCategory(system, 0xf00);
-        void *commandLine = VirtualCall<void *(__thiscall *)(void *), 21>(GetServiceObject());
-        using SwitchFn = uint8_t(__thiscall *)(void *, cIGZString *);
+    if (categoryMask & kCategoryUser) {
+        void *category = FindCategory(system, kCategoryUser);
+        auto *commandLine = static_cast<cIGZCmdLine *>(RZFramework()->CommandLine());
         cRZString name;
         name.Construct("templatedev");
-        const uint8_t templateDev = VirtualCall<SwitchFn, 9>(commandLine, name.AsInterface());
+        const uint8_t templateDev = commandLine->IsSwitchPresent(*name.AsInterface());
         name.Destruct();
         name.Construct("nhdev");
-        const uint8_t neighborhoodDev = VirtualCall<SwitchFn, 9>(commandLine, name.AsInterface());
+        const uint8_t neighborhoodDev = commandLine->IsSwitchPresent(*name.AsInterface());
         name.Destruct();
         if (templateDev || neighborhoodDev) {
             cRZString path;
-            path.Construct();
-            appinit::CommonImplSlot4(kNeighborhoodTemplatePath, Word(&path), 1, 0, kAllPaths);
+            appinit::GetAppOptionText(kNeighborhoodTemplatePath, &path, 1, 0, kAllPaths);
             result &= AddContentPath(system, 1, &path, 1, category);
-            VirtualCall<void(__thiscall *)(void *, int32_t, const char *), 44>(ITSFace(), 0xf00, "Neighborhoods");
-            path.Destruct();
+            As<ifaces::cITSPersistSystem>(ITSFace())->AddCategoryPath(0xf00, "Neighborhoods");
         }
         cRZString path;
-        path.Construct();
-        appinit::CommonImplSlot4(kNeighborhoodPath, Word(&path), 1, 0, kAllPaths);
+        appinit::GetAppOptionText(kNeighborhoodPath, &path, 1, 0, kAllPaths);
         result &= AddContentPath(system, 1, &path, 1, category);
-        path.Destruct();
     }
 
-    if (categoryMask & 0xf000) {
-        void *category = FindCategory(system, 0xf000);
+    if (categoryMask & kCategoryLot) {
+        void *category = FindCategory(system, kCategoryLot);
         shared.Construct();
         pass(0xcc9f6e91, true, 1, category, kAllPaths);
         shared.Destruct();
@@ -2515,10 +2238,8 @@ uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
     if (categoryMask & 0xf00000) {
         void *category = FindCategory(system, 0xf00000);
         cRZString path;
-        path.Construct();
-        appinit::CommonImplSlot4(kLastCategoryPath, Word(&path), 1, 0, kAllPaths);
+        appinit::GetAppOptionText(kLastCategoryPath, &path, 1, 0, kAllPaths);
         result &= AddContentPath(system, 2, &path, 1, category);
-        path.Destruct();
     }
 
     system->RelistParkedSegments(); // 0x1e9eb0, ours since lane IP
@@ -2534,63 +2255,32 @@ uint8_t cTSPersistSystem::OpenContentPaths(uint32_t categoryMask)
 
 namespace {
 
-// The key filters given to the caches: 8-byte objects (the game's vtable, a zero word).
-constexpr uint32_t kSmallObjectKeyFilterVTable = 0xda5d20;
-constexpr uint32_t kLongTermObjectKeyFilterVTable = 0xda5d38;
-constexpr uint32_t kSimKeyFilterVTable = 0xda5d50;
+using ts::LongTermObjectKeyFilter;
+using ts::SimKeyFilter;
+using ts::SmallObjectKeyFilter;
 
-struct KeyFilterObject {
-    const void *vtable;
-    uint32_t word;
-};
-
-void *NewKeyFilterObject(uint32_t vtable)
+// A generational cache strategy (ts/cTSPersistCacheStrategyGenerational.h) or the basic one
+// (gz/cGZPersistCacheStrategyBasic.h).
+cTSPersistCacheStrategyGenerational *NewGenerationalCache()
 {
-    auto *filter = static_cast<KeyFilterObject *>(::operator new(sizeof(KeyFilterObject)));
-    if (!filter) return nullptr;
-    filter->word = 0;
-    filter->vtable = GameAddress(vtable);
-    return filter;
+    void *memory = ::operator new(cTSPersistCacheStrategyGenerational::kObjectSize);
+    return memory ? cTSPersistCacheStrategyGenerational::Construct(memory) : nullptr;
 }
 
-// A generational cache strategy (0x78 bytes, constructor 0x1fb300, original) or the basic one (0x34; ours,
-// gz/cGZPersistCacheStrategyBasic.h, since lane QQ).
-::cIGZUnknown *NewCacheStrategy(bool generational)
+cGZPersistCacheStrategyBasic *NewBasicCache()
 {
-    void *memory = ::operator new(generational ? 0x78 : cGZPersistCacheStrategyBasic::kObjectSize);
-    if (!memory) return nullptr;
-    using Ctor = ::cIGZUnknown *(__thiscall *)(void *);
-    return generational ? OriginalFunction<Ctor, 0x1fb300>()(memory) : cGZPersistCacheStrategyBasic::Construct(memory);
+    void *memory = ::operator new(cGZPersistCacheStrategyBasic::kObjectSize);
+    return memory ? cGZPersistCacheStrategyBasic::Construct(memory) : nullptr;
 }
 
 // Stores a counted pointer in a field: AddRef the new one, then Release the old one (nothing when they are equal).
-template <typename T> void AssignCounted(T *&field, ::cIGZUnknown *object)
+void AssignCounted(::cIGZPersistCacheStrategy *&field, ::cIGZPersistCacheStrategy *object)
 {
-    ::cIGZUnknown *old = reinterpret_cast<::cIGZUnknown *>(field);
+    ::cIGZPersistCacheStrategy *old = field;
     if (object == old) return;
     if (object) object->AddRef();
-    field = reinterpret_cast<T *>(object);
+    field = object;
     if (old) old->Release();
-}
-
-// Cache strategy slots used here: 5 SetKeyFilter, 20 a size (100 for the small-object cache), 21 a kind (1, 2).
-void CacheSlot(::cIGZUnknown *cache, int slot, uint32_t value)
-{
-    if (slot == 5) VirtualCall<void(__thiscall *)(void *, uint32_t), 5>(cache, value);
-    else if (slot == 20) VirtualCall<void(__thiscall *)(void *, uint32_t), 20>(cache, value);
-    else VirtualCall<void(__thiscall *)(void *, uint32_t), 21>(cache, value);
-}
-
-// The primary's slot 41: adds a cache strategy.
-void AddCacheStrategy(cTSPersistSystem *system, ::cIGZUnknown *cache)
-{
-    VirtualCall<void(__thiscall *)(void *, void *), 41>(system, cache);
-}
-
-// The primary's slot 20: RegisterFactory(factory class, resource type, handler).
-void RegisterFactory(cTSPersistSystem *system, uint32_t factoryClass, uint32_t type, void *handler)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *), 20>(system, factoryClass, type, handler);
 }
 
 struct FactoryRegistration {
@@ -2614,13 +2304,15 @@ constexpr FactoryRegistration kFactories[] = {
 // Creates `field` through the framework (the old object is cleared and released first).
 template <typename T> void CreateThroughFramework(T *&field, uint32_t classId, uint32_t iid)
 {
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     if (field) {
-        auto *old = reinterpret_cast<::cIGZUnknown *>(field);
+        T *old = field;
         field = nullptr;
-        old->Release();
+        ReleaseObject(old);
     }
-    As<ifaces::cIGZCOM>(framework)->GetClassObject(classId, iid, reinterpret_cast<void **>(&field));
+    void *raw = nullptr;
+    framework->GetClassObject(classId, iid, &raw);
+    field = static_cast<T *>(raw);
 }
 
 struct PathGroupEntry {
@@ -2644,31 +2336,31 @@ bool cTSPersistSystem::Init()
 {
     cTSPersistSystem *system = this;
     // (the base cIGZSystemService Init, 0x144910, only returns true)
-    VirtualCall<void *(__thiscall *)(void *), 21>(GetServiceObject());
-    OriginalFunction<void(__cdecl *)(), 0x1f3b70>()();
+    RZFramework()->CommandLine();
+    cTSDirectoryCache::Startup();
 
-    ::cIGZUnknown *cache = NewCacheStrategy(true);
-    AssignCounted(system->mGeneralCache, cache);
-    AddCacheStrategy(system, cache);
+    cTSPersistCacheStrategyGenerational *cache = NewGenerationalCache();
+    AssignCounted(system->mGeneralCache.Ref(), cache);
+    AddCacheStrategy(cache);
 
-    cache = NewCacheStrategy(true);
-    AssignCounted(system->mLongTermCache, cache);
-    CacheSlot(cache, 21, 2);
-    CacheSlot(cache, 5, Word(NewKeyFilterObject(kLongTermObjectKeyFilterVTable)));
-    AddCacheStrategy(system, cache);
+    cache = NewGenerationalCache();
+    AssignCounted(system->mLongTermCache.Ref(), cache);
+    cache->SetProfile(2);
+    cache->SetKeyFilter(new LongTermObjectKeyFilter());
+    AddCacheStrategy(cache);
 
-    cache = NewCacheStrategy(true);
-    AssignCounted(system->mSmallObjectCache, cache);
-    CacheSlot(cache, 5, Word(NewKeyFilterObject(kSmallObjectKeyFilterVTable)));
-    CacheSlot(cache, 20, 100);
-    CacheSlot(cache, 21, 1);
-    AddCacheStrategy(system, cache);
+    cache = NewGenerationalCache();
+    AssignCounted(system->mSmallObjectCache.Ref(), cache);
+    cache->SetKeyFilter(new SmallObjectKeyFilter());
+    cache->SetCountLimit(100);
+    cache->SetProfile(1);
+    AddCacheStrategy(cache);
 
-    ::cIGZUnknown *simCache = NewCacheStrategy(false); // held by a local reference until the end
+    ::cIGZPersistCacheStrategy *simCache = NewBasicCache(); // held by a local reference until the end
     if (simCache) simCache->AddRef();
-    CacheSlot(simCache, 5, Word(NewKeyFilterObject(kSimKeyFilterVTable)));
-    AssignCounted(system->mSimCache, simCache);
-    AddCacheStrategy(system, reinterpret_cast<::cIGZUnknown *>(system->mSimCache));
+    simCache->SetKeyFilter(new SimKeyFilter());
+    AssignCounted(system->mSimCache.Ref(), simCache);
+    AddCacheStrategy(system->mSimCache);
 
     // Version.sig in any of the application's data folders (path id 0xec43275c) switches ITS slot 19 on.
     PathList list{nullptr, 0};
@@ -2681,7 +2373,7 @@ bool cTSPersistSystem::Init()
         path.Construct(node->text.c_str());
         path.mString.append("Version.sig", 0xb);
         if (cRZFile::PathExists(*path.AsInterface())) {
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 19>(system->ITSFace(), 1);
+            static_cast<cITSPersistSystem *>(system)->SetDefaultSegmentType(1);
             system->mVersionSigFound = 1;
             path.Destruct();
             break;
@@ -2689,20 +2381,20 @@ bool cTSPersistSystem::Init()
         path.Destruct();
     }
 
-    for (const FactoryRegistration &f : kFactories) RegisterFactory(system, f.factoryClass, f.type, nullptr);
-    CreateThroughFramework(system->mTypeHandler2026960b, 0xdb5cb1ab, 0xa56b8e23);
-    RegisterFactory(system, 0xdb5cb1ab, 0x2026960b, system->mTypeHandler2026960b);
-    CreateThroughFramework(system->mTypeHandler4d45f8e6, 0xed45f777, 0xa56b8e23);
-    RegisterFactory(system, 0xdb5cb1ab, 0x4d45f8e6, system->mTypeHandler4d45f8e6);
-    CreateThroughFramework(system->mSpeculativeLoader, 0x8ccf489d, 0x6ccf488d);
-    VirtualCall<void(__thiscall *)(void *), 3>(system->mSpeculativeLoader);
+    for (const FactoryRegistration &f : kFactories) RegisterFactory(f.factoryClass, f.type, nullptr);
+    CreateThroughFramework(system->mTypeHandler2026960b.Ref(), 0xdb5cb1ab, 0xa56b8e23);
+    RegisterFactory(0xdb5cb1ab, 0x2026960b, system->mTypeHandler2026960b);
+    CreateThroughFramework(system->mTypeHandler4d45f8e6.Ref(), 0xed45f777, 0xa56b8e23);
+    RegisterFactory(0xdb5cb1ab, 0x4d45f8e6, system->mTypeHandler4d45f8e6);
+    CreateThroughFramework(system->mSpeculativeLoader.Ref(), 0x8ccf489d, 0x6ccf488d);
+    As<ifaces::cITSPersistSpeculativeLoader>(system->mSpeculativeLoader)->Init();
 
     // The cached service object (the one Shutdown also uses) gets this service (slot 9) and the hooks face (slot 7).
-    void *&cachedService = *GameAddress<void *>(0x10f5194);
-    if (!cachedService) cachedService = GetServiceObject();
-    void *service = cachedService;
-    VirtualCall<void(__thiscall *)(void *, void *), 9>(service, system ? static_cast<void *>(ServiceFace()) : nullptr);
-    VirtualCall<void(__thiscall *)(void *, void *), 7>(service, system ? system->HooksFace() : nullptr);
+    void *&cachedService = CachedFrameworkService();
+    if (!cachedService) cachedService = RZFramework();
+    auto *service = As<ifaces::cIGZFrameWork>(cachedService);
+    service->AddToTick(system ? static_cast<ifaces::cIGZSystemService *>(ServiceFace()) : nullptr);
+    service->AddHook(system ? static_cast<ifaces::cIGZFrameWorkHooks *>(system->HooksFace()) : nullptr);
 
     system->mFlushIntervalMs = 0;
     system->mFlushTimer.mMode = 4; // 0x1c981d: the mode, then the counts cleared (0x1c95dd)
@@ -2710,14 +2402,10 @@ bool cTSPersistSystem::Init()
     system->mFlushTimer.mAccumulated = 0;
     system->mFlushTimer.Start();
 
-    StdHashTable &table = HashTable(system->mPathGroups);
+    auto &table = system->mPathGroups;
     for (const PathGroupEntry &entry : kPathGroups) {
-        cRZString key;
-        key.Construct(entry.name);
-        PathGroupInsertResult inserted;
-        OriginalFunction<void(__thiscall *)(void *, PathGroupInsertResult *, const void *), 0x1d7390>()(&table, &inserted, &key);
-        inserted.node->group = entry.group;
-        key.Destruct();
+        PathKey key(entry.name);
+        table[key] = entry.group;
     }
 
     appdebugger::DestroyStringListNodes(reinterpret_cast<appdebugger::ListHeader *>(&list), list.head);
@@ -2729,32 +2417,14 @@ bool cTSPersistSystem::Init()
 // ---------------------------------------------------------------------------------------------------------
 // cITSPersistSystem slot 44, AddCategoryPath (lane ES).
 
-namespace {
-
-// An element of a category list: a cRZString by value (the game's vtable, the text, reference count 0).
-struct CategoryString {
-    explicit CategoryString(const char *name) : vtable(GameAddress<const void>(cRZString::kVTable)), text(name) {}
-    const void *vtable;
-    std::string text;
-    uint32_t refCount = 0;
-};
-static_assert(sizeof(CategoryString) == sizeof(cRZString), "category string is a cRZString");
-
-// The map at +0x23c: category mask -> the names added for it (std::map / std::list, MSVC 14.40 like the game's).
-using CategoryMap = std::map<int32_t, std::list<CategoryString>>;
-static_assert(sizeof(CategoryMap) == 8, "category map: head, size");
-
-} // namespace
-
 // Slot 44, 0x1da360 (669 B, ret 8; lane ES): AddCategoryPath. A null `name` does nothing. Otherwise the category map
 // at +0x23c gets an (empty) entry for `categoryMask` if it has none, and a lowercased cRZString copy of `name` is
 // appended to that entry's list. No lock is taken.
 void cTSPersistSystem::AddCategoryPath(int32_t categoryMask, const char *name)
 {
     if (!name) return;
-    auto &categories = *reinterpret_cast<CategoryMap *>(&this->mSet23CHead);
-    std::list<CategoryString> &names = categories[categoryMask];
-    CategoryString &added = names.emplace_back(name);
+    std::list<cRZString> &names = this->mCategories[categoryMask];
+    cRZString &added = names.emplace_back(name);
     reinterpret_cast<cRZStringHelpers *>(&added)->LowerCase(); // 0x1ad167, ours
 }
 
@@ -2798,23 +2468,21 @@ uint8_t cTSPersistSystem::CollectPathGroups(cIGZString *path, void *groups)
     std::vector<void *> segments;
     uint8_t result;
     {
-        cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
+        cRZLock lock(Critical(system->mLockB));
         uint32_t threadId;
         nGZLog::StoreCurrentThreadId(&threadId);
-        if (threadId == system->mOwnerThreadId) VirtualCall<void(__thiscall *)(void *), 39>(ITSFace()); // AgeCaches
+        if (threadId == system->mOwnerThreadId) As<ifaces::cITSPersistSystem>(ITSFace())->AgeCaches();
         const uint32_t length = path->Strlen();
         cRZString text;
-        text.Construct();
         text.mString.assign(path->Data(), length);
         // Ours since lane FQ (0x1e3c70).
         result = system->OpenContentFolder(2, &text, 1, nullptr, &segments, nullptr);
-        text.Destruct();
     }
     if (result) {
         auto &set = *static_cast<GroupSet *>(groups);
         for (void *segment : segments) {
             ServiceBlockVector keys{};
-            VirtualCall<void(__thiscall *)(void *, ServiceBlockVector *, void *), 19>(segment, &keys, nullptr); // GetResourceKeyList
+            As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, nullptr);
             for (auto *key = static_cast<ListedKey *>(keys.mFirst); key != keys.mLast; ++key) set.insert(key->group);
             // 0x195720's work, through the service's slot 4 as the original does (ServiceBlockVector::FreeBlock goes to
             // RZMemory::Free directly, the same thing in game but not through the service object).
@@ -2822,7 +2490,7 @@ uint8_t cTSPersistSystem::CollectPathGroups(cIGZString *path, void *groups)
         }
     }
     for (void *segment : segments)
-        if (segment) VirtualCall<uint32_t(__thiscall *)(void *), 2>(segment); // Release
+        if (segment) As<ifaces::cIGZPersistDBSegment>(segment)->Release();
     return result;
 }
 
@@ -2843,20 +2511,19 @@ constexpr uint32_t kClassPackedFile = 0x9af5e892;    // the packed-file segment 
 constexpr uint32_t kClassDirectoryFiles = 0x9af5e881; // the directory segment (a folder of files)
 constexpr uint32_t kOptionContentRoot = 0x4c4324c5;  // cTSAppCommonImpl option: the folder below which files are packages
 
-// The segment-info object (cTSPersistDBSegmentInfo; its interface is not named in the method tables yet).
+// Segment-info calls through cITSPersistDBSegmentInfo (ts/cTSPersistDBSegmentInfo.h).
 struct SegmentInfoCalls {
-    static uint32_t Slot3(void *info) { return VirtualCall<uint32_t(__thiscall *)(void *), 3>(info); }
-    static cIGZString *Directory(void *info) { return VirtualCall<cIGZString *(__thiscall *)(void *), 4>(info); }
-    static cIGZString *Name(void *info) { return VirtualCall<cIGZString *(__thiscall *)(void *), 5>(info); }
-    static uint32_t Type(void *info) { return VirtualCall<uint32_t(__thiscall *)(void *), 6>(info); }
-    static uint32_t Group(void *info) { return VirtualCall<uint32_t(__thiscall *)(void *), 7>(info); }
-    static uint8_t HasFlags(void *info, uint32_t mask) { return VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 9>(info, mask); }
+    static cIGZString *Directory(void *info) { return static_cast<cITSPersistDBSegmentInfo *>(info)->GetFolder()->AsInterface(); }
+    static cIGZString *Name(void *info) { return static_cast<cITSPersistDBSegmentInfo *>(info)->GetName()->AsInterface(); }
+    static uint32_t Type(void *info) { return static_cast<cITSPersistDBSegmentInfo *>(info)->GetType(); }
+    static uint32_t Group(void *info) { return static_cast<cITSPersistDBSegmentInfo *>(info)->GetGroup(); }
+    static uint8_t HasFlags(void *info, uint32_t mask) { return static_cast<uint8_t>(static_cast<cITSPersistDBSegmentInfo *>(info)->TestFlags(mask)); }
 };
 
 // Packed-file slot 26 (0x68): sets the group the file's resources belong to (the value carries bit 16).
 void SetPackedGroup(void *packed, uint32_t value)
 {
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 26>(packed, value);
+    As<ifaces::cGZDBSegmentPackedFile>(packed)->SetGroupInfo(value);
 }
 
 } // namespace
@@ -2867,7 +2534,7 @@ uint8_t __cdecl PersistSetPackedFileGroup(void *segment, uint16_t group)
 {
     if (!segment) return 0;
     cIGZUnknown *packed = nullptr;
-    Query(segment, kIidPackedFile, &packed);
+    InterfaceHelper::Ask(segment, kIidPackedFile, &packed);
     uint8_t answered;
     if (!packed) {
         answered = 0;
@@ -2890,28 +2557,24 @@ uint8_t cTSPersistSystem::OpenSegmentByInfo(uint32_t iid, void **out, void *info
 {
     if (!info) return 0;
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
+    cRZLock lock(Critical(system->mLockB));
     uint32_t type = SegmentInfoCalls::Type(info);
     if (type == 0) {
         // No type: a package when the folder is below the content root option, else the system's default type.
         cRZString root;
-        root.Construct();
-        appinit::CommonImplSlot4(kOptionContentRoot, Word(&root), 1, 0, 0xffffffffu);
+        appinit::GetAppOptionText(kOptionContentRoot, &root, 1, 0, 0xffffffffu);
         cIGZString *directory = SegmentInfoCalls::Directory(info);
         const uint32_t length = directory->Strlen();
         const char *chars = directory->Data();
         cRZString folder;
-        folder.Construct();
         folder.mString.assign(chars, length);
         cRZFileName::NormaliseSeparators(&folder, '/');
         const char *folderChars = folder.ToChar();
         // 0x1c2269 (__cdecl, original): whether the first path is a leading path of the second.
-        const bool below = OriginalFunction<bool(__cdecl *)(const char *, const char *), 0x1c2269>()(root.ToChar(), folderChars);
-        type = below ? 1 : system->mFieldF0;
-        folder.Destruct();
-        root.Destruct();
+        const bool below = PathIsSubpath(root.ToChar(), folderChars);
+        type = below ? 1 : system->mDefaultSegmentType;
     }
-    if (SegmentInfoCalls::Type(info) == 3 && system->mFieldF0 == 1) type = 1;
+    if (SegmentInfoCalls::Type(info) == 3 && system->mDefaultSegmentType == 1) type = 1;
 
     // The file's path: the folder, the name, the extension of the type when flag 1 is set; a folder gets a separator.
     cRZString path;
@@ -2933,49 +2596,32 @@ uint8_t cTSPersistSystem::OpenSegmentByInfo(uint32_t iid, void **out, void *info
     }
     if (type == 3) {
         auto *helpers = reinterpret_cast<cRZStringHelpers *>(&path);
-        if (!helpers->EndsWith(GameAddress<const char>(0xda52b4), 1, 1) && !helpers->EndsWith(GameAddress<const char>(0xda31d4), 1, 1))
-            path.mString.append(GameAddress<const char>(0xda52b4), 1);
+        if (!helpers->EndsWith("/", 1, 1) && !helpers->EndsWith("\\", 1, 1))
+            path.mString.append("/", 1);
     }
 
     // The table of open files by lowercased path (backslashes).
-    cRZString key;
-    key.Construct();
-    key.mString.assign(path.mString.c_str(), path.mString.size());
-    cRZFileName::NormaliseSeparators(&key, '\\');
-    reinterpret_cast<cRZStringHelpers *>(&key)->LowerCase();
-    StdHashTable &table = HashTable(system->mNamedMap);
-    StdHashBucket &bucket = table.mBuckets[nGZLog::HashChars(key.ToChar()) & table.mMask];
-    StdHashNode *head = table.mHead;
-    StdHashNode *found = head;
-    StdHashNode *node = bucket.first;
-    if (node != head) {
-        for (;;) {
-            const std::string &text = static_cast<NamedSegmentNode *>(node)->path.mString;
-            if (text.size() == key.mString.size() && std::memcmp(text.data(), key.mString.data(), text.size()) == 0) {
-                found = node;
-                break;
-            }
-            if (node == bucket.last) break;
-            node = node->next;
-        }
-    }
+    PathKey key(path);
+    cRZFileName::NormaliseSeparators(&key.text, '\\');
+    reinterpret_cast<cRZStringHelpers *>(&key.text)->LowerCase();
+    auto found = system->mNamedMap.find(key);
 
     uint8_t result;
-    if (found != table.mHead) {
+    if (found != system->mNamedMap.end()) {
         // Already open: reopen it for reading, writing when the file can be written.
-        void *segment = static_cast<NamedSegmentNode *>(found)->segment;
+        void *segment = found->second;
         // 0x1c2182 (__cdecl, original): whether the file can be opened for writing (made when missing, then removed).
-        const uint8_t writable = OriginalFunction<uint8_t(__cdecl *)(cRZString *), 0x1c2182>()(&path);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t), 6>(segment, 1, writable); // Open(read, write)
+        const uint8_t writable = PathIsWritable(path.AsInterface()) ? 1u : 0u;
+        As<ifaces::cIGZPersistDBSegment>(segment)->AutoOpen(1, writable);
         if (SegmentInfoCalls::HasFlags(info, 2) && writable) PersistSetPackedFileGroup(segment, static_cast<uint16_t>(SegmentInfoCalls::Group(info)));
-        result = Query(segment, iid, out);
+        result = InterfaceHelper::Ask(segment, iid, out);
     } else {
         uint32_t classId = 0;
         uint8_t setGroup = 0;
         if (type == 1) {
-            setGroup = SegmentInfoCalls::HasFlags(info, 2) || (system->mFieldB5 && !cRZFile::PathExists(*path.AsInterface()));
+            setGroup = SegmentInfoCalls::HasFlags(info, 2) || (system->mAssignGroupToNewFiles && !cRZFile::PathExists(*path.AsInterface()));
             // 0x1c116e (__cdecl, original): opens the file, creating it when missing (no truncation), and closes it.
-            OriginalFunction<uint8_t(__cdecl *)(cRZString *, uint8_t), 0x1c116e>()(&path, 0);
+            PathCreateOrTouch(path.AsInterface(), false);
             classId = kClassPackedFile;
         } else if (type == 2) {
             appbase::CreateDirectories(&path);
@@ -2989,34 +2635,36 @@ uint8_t cTSPersistSystem::OpenSegmentByInfo(uint32_t iid, void **out, void *info
         if (classId == 0) {
             result = 0;
         } else {
-            void *com = GetDirectorFrameworkObject();
+            cIGZCOM *com = GZCOM();
             // The original tests al (the interface table types the result as a dword).
-            if (!static_cast<uint8_t>(As<ifaces::cIGZCOM>(com)->GetClassObject(classId, kIidKeyStatus, &created))) {
+            if (!static_cast<uint8_t>(com->GetClassObject(classId, kIidKeyStatus, &created))) {
                 result = 0;
             } else {
-                auto segmentOf = [&created]() { return VirtualCall<void *(__thiscall *)(void *), 3>(created); };
+                auto segmentOf = [&created]() {
+                return reinterpret_cast<void *>(As<ifaces::cIGZDBSegmentPackedFile>(created)->AsPersistDBSegment());
+            };
                 void *segment = segmentOf();
                 void *primary = system;
-                VirtualCall<void(__thiscall *)(void *, uint32_t), 17>(segment, VirtualCall<uint32_t(__thiscall *)(void *), 47>(primary));
+                As<ifaces::cIGZPersistDBSegment>(segment)->SetSegmentCache(As<ifaces::cIGZPersistResourceManager>(primary)->GetDefaultSegment());
                 cRZString name;
                 name.Construct(*SegmentInfoCalls::Name(info));
                 void *opened = segmentOf();
-                const uint32_t slot3 = SegmentInfoCalls::Slot3(info);
+                const uint32_t segmentParam = static_cast<cITSPersistDBSegmentInfo *>(info)->GetSegmentParam();
                 // Ours (lane FL): sets the segment up for the path (0x1e7230).
-                system->SetUpSegment(&path, &name, slot3, type, opened);
+                system->SetUpSegment(&path, &name, segmentParam, type, opened);
                 name.Destruct();
                 // 0x1dab60 (__cdecl, original): the packed file's three standard key filters.
-                if (type == 1) OriginalFunction<void(__cdecl *)(void *), 0x1dab60>()(created);
-                if (VirtualCall<uint8_t(__thiscall *)(void *), 3>(segmentOf())) { // IsOpen
-                    VirtualCall<uint32_t(__thiscall *)(void *, void *), 27>(primary, segmentOf()); // the primary's AddSegment
-                    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t), 6>(segmentOf(), 1, 1);
+                if (type == 1) InstallSegmentKeyTranslations(created);
+                if (As<ifaces::cIGZPersistDBSegment>(segmentOf())->Init()) { // IsOpen
+                    As<ifaces::cIGZPersistResourceManager>(primary)->AddSegment(static_cast<Segment *>(segmentOf()));
+                    As<ifaces::cIGZPersistDBSegment>(segmentOf())->AutoOpen(1, 1);
                     if (setGroup) {
                         const uint16_t group = static_cast<uint16_t>(SegmentInfoCalls::Group(info));
                         cIGZUnknown *asSegment = nullptr;
-                        Query(created, kIidSegmentInfo, &asSegment);
+                        InterfaceHelper::Ask(created, kIidSegmentInfo, &asSegment);
                         if (asSegment) {
                             cIGZUnknown *packed = nullptr;
-                            Query(asSegment, kIidPackedFile, &packed);
+                            InterfaceHelper::Ask(asSegment, kIidPackedFile, &packed);
                             if (packed) {
                                 SetPackedGroup(packed, static_cast<uint32_t>(group) | 0x10000);
                                 ReleaseIf(packed);
@@ -3025,12 +2673,11 @@ uint8_t cTSPersistSystem::OpenSegmentByInfo(uint32_t iid, void **out, void *info
                         ReleaseIf(asSegment);
                     }
                 }
-                result = Query(created, iid, out);
+                result = InterfaceHelper::Ask(created, iid, out);
             }
         }
         ReleaseIf(created);
     }
-    key.Destruct();
     path.Destruct();
     return result;
 }
@@ -3047,35 +2694,25 @@ uint8_t cTSPersistSystem::OpenSegmentByInfo(uint32_t iid, void **out, void *info
 uint8_t cTSPersistSystem::AddPackageFile(cIGZString *path)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    cRZFileName wanted;
-    {
-        cRZString text;
-        text.Construct(*path);
-        wanted.Construct(&text);
-        text.Destruct();
-    }
-    // 0x1c8365 (thiscall on a cRZFileName, ret 8, original): compares two file names (other, 0); 0 when they are the same.
-    using CompareFileNamesFn = int32_t(__thiscall *)(cRZFileName *, cRZFileName *, uint32_t);
-    Segment **it = system->mSegmentsBegin;
-    Segment **const end = system->mSegmentsEnd;
+    cRZLock lock(Critical(system->mLockB));
+    cRZFileName wanted{cRZString(*path)};
+    CountedRefElement *it = system->mSegments.data();
+    CountedRefElement *const end = it + system->mSegments.size();
     for (; it != end; ++it) {
         cRZString text;
         text.Construct();
-        (*it)->GetPath(&text);
-        cRZFileName listed;
-        listed.Construct(&text);
-        const int32_t differs = OriginalFunction<CompareFileNamesFn, 0x1c8365>()(&wanted, &listed, 0);
-        listed.Destruct();
+        static_cast<Segment *>(it->mObject)->GetPath(&text);
+        cRZFileName listed(text);
+        const int32_t differs = wanted.CompareFullPath(&listed, false);
         text.Destruct();
         // ORIGINAL-BUG: the walk stops at the first segment whose file name differs from `path` (a test for "the same"
         // would need differs == 0), so with two or more segments listed one of them is taken as the file's.
         if (differs != 0) break;
     }
     uint8_t result = 0;
-    if (it != system->mSegmentsEnd) {
+    if (it != system->mSegments.data() + system->mSegments.size()) {
         // 0x1e9b50 (thiscall on the primary, ret 4, original): the segment's groups into mSegmentsByGroup.
-        system->IndexSegmentGroups(*it);
+        system->IndexSegmentGroups(it->mObject);
         result = 1;
     } else if (cRZFile::PathExists(*path)) {
         cRZString *extension = wanted.GetExtension();
@@ -3085,17 +2722,19 @@ uint8_t cTSPersistSystem::AddPackageFile(cIGZString *path)
         packageExtension.Destruct();
         if (order == 0) {
             cIGZUnknown *created = nullptr;
-            void *com = GetDirectorFrameworkObject();
+            cIGZCOM *com = GZCOM();
             // The original tests al (the interface table types the result as a dword).
-            if (static_cast<uint8_t>(As<ifaces::cIGZCOM>(com)->GetClassObject(kClassPackedFile, kIidKeyStatus, &created))) {
+            if (static_cast<uint8_t>(com->GetClassObject(kClassPackedFile, kIidKeyStatus, &created))) {
                 // 0x1c2182 (__cdecl, original): whether the file can be opened for writing.
-                const uint8_t writable = OriginalFunction<uint8_t(__cdecl *)(cIGZString *), 0x1c2182>()(path);
+                const uint8_t writable = PathIsWritable(path) ? 1u : 0u;
                 cRZString name;
                 name.Construct(*wanted.GetName(), 0, 0xffffffffu);
                 reinterpret_cast<cRZStringHelpers *>(&name)->LowerCase(); // 0x1ad167, ours
-                auto segmentOf = [&created]() { return VirtualCall<void *(__thiscall *)(void *), 3>(created); };
+                auto segmentOf = [&created]() {
+                return reinterpret_cast<void *>(As<ifaces::cIGZDBSegmentPackedFile>(created)->AsPersistDBSegment());
+            };
                 void *segment = segmentOf();
-                VirtualCall<void(__thiscall *)(void *, uint32_t), 17>(segment, VirtualCall<uint32_t(__thiscall *)(void *), 47>(system));
+                As<ifaces::cIGZPersistDBSegment>(segment)->SetSegmentCache(As<ifaces::cIGZPersistResourceManager>(system)->GetDefaultSegment());
                 cRZString full;
                 full.Construct(*path);
                 void *opened = segmentOf();
@@ -3103,10 +2742,10 @@ uint8_t cTSPersistSystem::AddPackageFile(cIGZString *path)
                 system->SetUpSegment(&full, &name, 0, 1, opened);
                 full.Destruct();
                 // 0x1dab60 (__cdecl, original): the packed file's three standard key filters.
-                OriginalFunction<void(__cdecl *)(void *), 0x1dab60>()(created);
-                if (VirtualCall<uint8_t(__thiscall *)(void *), 3>(segmentOf())) {
-                    VirtualCall<uint32_t(__thiscall *)(void *, void *), 27>(system, segmentOf()); // the primary's AddSegment
-                    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t), 6>(segmentOf(), 1, writable); // Open
+                InstallSegmentKeyTranslations(created);
+                if (As<ifaces::cIGZPersistDBSegment>(segmentOf())->Init()) {
+                    As<ifaces::cIGZPersistResourceManager>(system)->AddSegment(static_cast<Segment *>(segmentOf()));
+                    As<ifaces::cIGZPersistDBSegment>(segmentOf())->AutoOpen(1, writable);
                     result = 1;
                 }
                 name.Destruct();
@@ -3114,7 +2753,6 @@ uint8_t cTSPersistSystem::AddPackageFile(cIGZString *path)
             ReleaseIf(created);
         }
     }
-    wanted.Destruct();
     return result;
 }
 
@@ -3124,23 +2762,11 @@ uint8_t cTSPersistSystem::AddPackageFile(cIGZString *path)
 namespace {
 
 // The names the cGroupNameTranslationProvider face hands out: segment id -> resource type -> (group, instance) -> a
-// counted cRZString. Three MSVC std::maps (every node 0x1c bytes: key at +0x10, value at +0x14, or +0x18 under the pair
-// key), filled per segment by 0x1e8fd0 from the segment's name-map resources.
-using ResourceNamesByKey = std::map<std::pair<uint32_t, uint32_t>, cRZString *>;
-using ResourceNamesByType = std::map<uint32_t, ResourceNamesByKey>;
-using ResourceNames = std::map<uint32_t, ResourceNamesByType>;
-static_assert(sizeof(ResourceNames) == 8, "std::map is its head and size");
-
-ResourceNames &NamesOf(cTSPersistSystem *system)
-{
-    return *reinterpret_cast<ResourceNames *>(&system->mTreeHead);
-}
-
 // The names of a segment, read in (LoadResourceNames, 0x1e8fd0) when the segment has none yet; null when it still has
 // none.
-ResourceNamesByType *SegmentNames(cTSPersistSystem *system, Segment *segment)
+OwnedNamesByType *SegmentNames(cTSPersistSystem *system, Segment *segment)
 {
-    ResourceNames &names = NamesOf(system);
+    OwnedNames &names = system->mResourceNames;
     const uint32_t id = segment->GetSegmentID();
     auto it = names.find(id);
     if (it == names.end()) {
@@ -3153,7 +2779,7 @@ ResourceNamesByType *SegmentNames(cTSPersistSystem *system, Segment *segment)
 
 void AddRefString(cRZString *s)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(s);
+    As<::cIGZUnknown>(s)->AddRef();
 }
 
 } // namespace
@@ -3165,18 +2791,18 @@ void AddRefString(cRZString *s)
 // (AddRef; the old one released). Returns 1.
 uint8_t cTSPersistSystem::SetResourceName(void *segment, const uint32_t *key, cIGZString *name)
 {
-    ResourceNamesByType *types = SegmentNames(this, static_cast<Segment *>(segment));
+    OwnedNamesByType *types = SegmentNames(this, static_cast<Segment *>(segment));
     if (!types) return 0;
-    ResourceNamesByKey &byKey = (*types)[key[0]];
+    OwnedNamesByKey &byKey = (*types)[key[0]];
     // operator new (0x20) and cRZString(const cIGZString &); the original's null test after it never fires.
     cRZString *text = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
     text->Construct(*name);
-    cRZString *&slot = byKey[std::make_pair(key[1], key[2])];
-    cRZString *const old = slot;
+    CountedName &slot = byKey[std::make_pair(key[1], key[2])];
+    cRZString *const old = slot.text;
     if (text != old) {
         AddRefString(text);
-        slot = text;
-        if (old) VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
+        slot.text = text;
+        if (old) As<::cIGZUnknown>(old)->Release();
     }
     return 1;
 }
@@ -3191,25 +2817,23 @@ uint8_t cTSPersistSystem::GetResourceName(void *segment, const uint32_t *key, cI
     path.Construct();
     cIGZUnknown *directory = nullptr;
     uint8_t result = 0;
-    if (Query(segment, kIidDirectoryFiles, &directory)) {
+    if (InterfaceHelper::Ask(segment, kIidDirectoryFiles, &directory)) {
         // Slot 17 of the directory-files face: the path of the file that holds the key's record.
-        if (VirtualCall<uint8_t(__thiscall *)(void *, const uint32_t *, cRZString *), 17>(directory, key, &path)) {
-            cRZFileName file;
-            file.Construct(&path);
+        if (As<ifaces::cIGZPersistDBSegmentDirectoryFiles>(directory)->GetFileName(const_cast<uint32_t *>(key), &path)) {
+            cRZFileName file(path);
             cRZString *name = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
             name->Construct(*file.GetName(), 0, 0xffffffffu);
             *out = name->AsInterface();
             AddRefString(name);
-            file.Destruct();
             result = 1;
         }
-    } else if (ResourceNamesByType *types = SegmentNames(this, static_cast<Segment *>(segment))) {
+    } else if (OwnedNamesByType *types = SegmentNames(this, static_cast<Segment *>(segment))) {
         auto byType = types->find(key[0]);
         if (byType != types->end()) {
             auto entry = byType->second.find(std::make_pair(key[1], key[2]));
             if (entry != byType->second.end()) {
-                *out = entry->second->AsInterface();
-                AddRefString(entry->second);
+                *out = entry->second.text->AsInterface();
+                AddRefString(entry->second.text);
                 result = 1;
             }
         }
@@ -3262,7 +2886,7 @@ struct ScratchBuffer {
 // 0x1c2182 (__cdecl, original): whether the file can be opened for writing (made when missing, then removed).
 uint8_t CanWriteFile(cRZString *path)
 {
-    return OriginalFunction<uint8_t(__cdecl *)(cRZString *), 0x1c2182>()(path);
+    return PathIsWritable(path->AsInterface()) ? 1u : 0u;
 }
 
 } // namespace
@@ -3277,17 +2901,17 @@ uint8_t cTSPersistSystem::CopyResource(const void *key, void *source, const void
     cIGZUnknown *targetPacked = nullptr;
     cIGZUnknown *sourcePacked = nullptr;
     uint8_t result = 0;
-    if (Query(target, kIidPackedFile, &targetPacked) && Query(source, kIidPackedFile, &sourcePacked)) {
+    if (InterfaceHelper::Ask(target, kIidPackedFile, &targetPacked) && InterfaceHelper::Ask(source, kIidPackedFile, &sourcePacked)) {
         // Packed file to packed file: the stored bytes as they are.
-        const uint8_t compressed = VirtualCall<uint8_t(__thiscall *)(void *, const void *), 41>(sourcePacked, key);
-        uint32_t size = VirtualCall<uint32_t(__thiscall *)(void *, const void *), 27>(sourcePacked, key);
-        void *database = VirtualCall<void *(__thiscall *)(void *), 3>(sourcePacked);
-        const uint32_t extra = VirtualCall<uint32_t(__thiscall *)(void *, const void *), 21>(database, key);
+        const uint8_t compressed = As<ifaces::cIGZDBSegmentPackedFile>(sourcePacked)->IsRecordCompressed(static_cast<const ::cGZPersistResourceKey *>(key));
+        uint32_t size = As<ifaces::cIGZDBSegmentPackedFile>(sourcePacked)->GetRecordStoredSize(static_cast<const ::cGZPersistResourceKey *>(key));
+        void *database = reinterpret_cast<void *>(As<ifaces::cIGZDBSegmentPackedFile>(sourcePacked)->AsPersistDBSegment());
+        const uint32_t extra = As<ifaces::cIGZPersistDBSegment>(database)->GetRecordSize(static_cast<const ::cGZPersistResourceKey *>(key));
         if (size != 0xffffffffu) {
             uint8_t *buffer = scratch.Get(size);
-            if (VirtualCall<uint32_t(__thiscall *)(void *, const void *, void *, uint32_t *), 28>(sourcePacked, key, buffer, &size) != 0 &&
-                VirtualCall<uint32_t(__thiscall *)(void *, const void *, void *, uint32_t), 29>(targetPacked, newKey, buffer, size) != 0) {
-                VirtualCall<uint32_t(__thiscall *)(void *, const void *, uint32_t, uint32_t), 42>(targetPacked, newKey, compressed, extra);
+            if (As<ifaces::cIGZDBSegmentPackedFile>(sourcePacked)->ReadRecordData(static_cast<const ::cGZPersistResourceKey *>(key), buffer, &size) != 0 &&
+                As<ifaces::cIGZDBSegmentPackedFile>(targetPacked)->WriteRecordData(static_cast<const ::cGZPersistResourceKey *>(newKey), buffer, size) != 0) {
+                As<ifaces::cIGZDBSegmentPackedFile>(targetPacked)->SetRecordFullSize(static_cast<const ::cGZPersistResourceKey *>(newKey), compressed, extra);
                 result = 1;
             }
             scratch.Release(buffer);
@@ -3295,19 +2919,19 @@ uint8_t cTSPersistSystem::CopyResource(const void *key, void *source, const void
     } else {
         // Through records: read the source's, write a new one in the target.
         cIGZUnknown *record = nullptr;
-        if (VirtualCall<uint8_t(__thiscall *)(void *, const void *, void *, uint32_t), 22>(source, key, &record, 1)) {
+        if (As<ifaces::cIGZPersistDBSegment>(source)->OpenRecord(static_cast<const ::cGZPersistResourceKey *>(key), &record, 1)) {
             cIGZUnknown *output = nullptr;
-            if (VirtualCall<uint8_t(__thiscall *)(void *, const void *, void *), 23>(target, newKey, &output)) {
-                const uint32_t n = VirtualCall<uint32_t(__thiscall *)(void *), 10>(record);
+            if (As<ifaces::cIGZPersistDBSegment>(target)->CreateNewRecord(static_cast<const ::cGZPersistResourceKey *>(newKey), &output)) {
+                const uint32_t n = As<ifaces::cIGZPersistDBRecord>(record)->GetSize();
                 uint8_t *buffer = scratch.Get(n);
-                VirtualCall<uint32_t(__thiscall *)(void *, void *, uint32_t), 8>(record, buffer, n);
-                VirtualCall<uint32_t(__thiscall *)(void *, void *, uint32_t), 9>(output, buffer, n);
+                As<ifaces::cIGZPersistDBRecord>(record)->ReadBytes(buffer, n);
+                As<ifaces::cIGZPersistDBRecord>(output)->WriteBytes(buffer, n);
                 scratch.Release(buffer);
-                VirtualCall<uint32_t(__thiscall *)(void *), 6>(record);
-                if (VirtualCall<uint8_t(__thiscall *)(void *, void *), 24>(target, output)) {
+                As<ifaces::cIGZPersistDBRecord>(record)->Close();
+                if (As<ifaces::cIGZPersistDBSegment>(target)->CloseRecord(As<ifaces::cIGZPersistDBRecord>(output))) {
                     result = 1;
                 } else {
-                    VirtualCall<uint32_t(__thiscall *)(void *, void *), 25>(target, output);
+                    As<ifaces::cIGZPersistDBSegment>(target)->AbortRecord(As<ifaces::cIGZPersistDBRecord>(output));
                 }
             }
             ReleaseIf(output);
@@ -3325,27 +2949,30 @@ uint8_t cTSPersistSystem::CopySegmentResources(void *target, void *source, void 
 {
     ServiceBlockVector keys{};
     uint8_t result = 0;
-    if (VirtualCall<uint32_t(__thiscall *)(void *, ServiceBlockVector *, void *), 19>(source, &keys, filter) != 0) {
+    if (As<ifaces::cIGZPersistDBSegment>(source)->GetResourceKeyList(&keys, As<ifaces::cIGZPersistResourceKeyFilter>(filter)) != 0) {
         const uint32_t count = static_cast<uint32_t>(static_cast<int32_t>(Word(keys.mLast) - Word(keys.mFirst)) >> 4);
-        using CopyFn = uint8_t(__thiscall *)(void *, const void *, void *, const void *, void *);
         bool copied = true;
         if (mapper) {
+            class cIPersistKeyMapper : public cIGZUnknown {
+            public:
+                virtual void MapKey(const void *key, void *mapped) = 0; // 3
+            };
             for (uint32_t i = 0; i < count; ++i) {
                 const ListedKey *key = static_cast<const ListedKey *>(keys.mFirst) + i;
                 ListedKey mapped{};
-                VirtualCall<void(__thiscall *)(void *, const void *, void *), 3>(mapper, key, &mapped);
-                if (!VirtualCall<CopyFn, 37>(ITSFace(), key, source, &mapped, target)) {
+                static_cast<cIPersistKeyMapper *>(mapper)->MapKey(key, &mapped);
+                if (!As<ifaces::cITSPersistSystem>(ITSFace())->CopyRecord(key, static_cast<Segment *>(source), &mapped, static_cast<Segment *>(target))) {
                     copied = false;
                     break;
                 }
             }
         } else {
             cIGZUnknown *targetSegment = nullptr;
-            Query(target, kIidKeyStatus, &targetSegment);
-            const uint32_t targetGroup = targetSegment ? VirtualCall<uint32_t(__thiscall *)(void *), 4>(targetSegment) : 0;
+            InterfaceHelper::Ask(target, kIidKeyStatus, &targetSegment);
+            const uint32_t targetGroup = targetSegment ? As<ifaces::cITSPersistDBSegment>(targetSegment)->GetGroup() : 0;
             cIGZUnknown *sourceSegment = nullptr;
-            Query(source, kIidKeyStatus, &sourceSegment);
-            const uint32_t sourceGroup = sourceSegment ? VirtualCall<uint32_t(__thiscall *)(void *), 4>(sourceSegment) : 0;
+            InterfaceHelper::Ask(source, kIidKeyStatus, &sourceSegment);
+            const uint32_t sourceGroup = sourceSegment ? As<ifaces::cITSPersistDBSegment>(sourceSegment)->GetGroup() : 0;
             const uint32_t tagged = sourceGroup & targetGroup & 0x6f000000;
             for (uint32_t i = 0; i < count; ++i) {
                 const ListedKey *key = static_cast<const ListedKey *>(keys.mFirst) + i;
@@ -3353,7 +2980,7 @@ uint8_t cTSPersistSystem::CopySegmentResources(void *target, void *source, void 
                 // ORIGINAL-BUG: a key of the source's path group (both groups path-tagged) gets the source's group again,
                 // not the target's: the copy keeps its group.
                 if (tagged == 0x6f000000 && key->group == sourceGroup) mapped.group = sourceGroup;
-                if (!VirtualCall<CopyFn, 37>(ITSFace(), key, source, &mapped, target)) {
+                if (!As<ifaces::cITSPersistSystem>(ITSFace())->CopyRecord(key, static_cast<Segment *>(source), &mapped, static_cast<Segment *>(target))) {
                     copied = false;
                     break;
                 }
@@ -3362,7 +2989,7 @@ uint8_t cTSPersistSystem::CopySegmentResources(void *target, void *source, void 
             ReleaseIf(targetSegment);
         }
         if (copied) {
-            VirtualCall<uint32_t(__thiscall *)(void *), 10>(target);
+            As<ifaces::cIGZPersistDBSegment>(target)->Flush();
             result = 1;
         }
     }
@@ -3379,44 +3006,36 @@ uint8_t cTSPersistSystem::IsSegmentWritable(void *segment)
     cIGZUnknown *packed = nullptr;
     cIGZUnknown *directory = nullptr;
     uint8_t result;
-    if (Query(segment, kIidPackedFile, &packed)) {
+    if (InterfaceHelper::Ask(segment, kIidPackedFile, &packed)) {
         cRZString path;
-        path.Construct();
-        VirtualCall<void(__thiscall *)(void *, cRZString *), 8>(packed, &path); // GetPath
-        void *database = VirtualCall<void *(__thiscall *)(void *), 3>(packed);
-        result = VirtualCall<uint8_t(__thiscall *)(void *), 8>(database) || CanWriteFile(&path);
-        path.Destruct();
-    } else if (!Query(segment, kIidDirectoryFiles, &directory)) {
+        As<ifaces::cGZDBSegmentPackedFile>(packed)->GetPath(&path); // GetPath
+        void *database = reinterpret_cast<void *>(As<ifaces::cIGZDBSegmentPackedFile>(packed)->AsPersistDBSegment());
+        result = As<ifaces::cIGZPersistDBSegment>(database)->IsWritable() || CanWriteFile(&path);
+    } else if (!InterfaceHelper::Ask(segment, kIidDirectoryFiles, &directory)) {
         result = 0;
     } else {
         cRZString path;
-        path.Construct();
-        VirtualCall<void(__thiscall *)(void *, cRZString *), 8>(directory, &path); // GetPath
+        As<ifaces::cIGZPersistDBSegmentDirectoryFiles>(directory)->GetPath(&path);
         {
-            ScopedDirectoryListing listing(&path, this);
-            if (!listing->First()) {
+            DirectoryListing listing(&path, As<ifaces::cIGZPersistResourceManager>(this));
+            if (!listing.First()) {
                 result = 1;
             } else {
                 uint32_t unwritable = 0;
                 bool writable = false;
                 do {
-                    alignas(cRZString) char storage[sizeof(cRZString)];
-                    auto *name = reinterpret_cast<cRZString *>(storage);
-                    listing->EntryPath(name);
-                    if ((listing->EntryKind() & 0xf) != 4) {
-                        if (CanWriteFile(name)) {
-                            name->Destruct();
+                    cRZString name = listing.EntryPath();
+                    if ((listing.EntryKind() & 0xf) != 4) {
+                        if (CanWriteFile(&name)) {
                             writable = true;
                             break;
                         }
                         ++unwritable;
                     }
-                    name->Destruct();
-                } while (listing->Next());
+                } while (listing.Next());
                 result = writable || unwritable == 0;
             }
         }
-        path.Destruct();
     }
     ReleaseIf(directory);
     ReleaseIf(packed);
@@ -3446,48 +3065,32 @@ uint8_t PathHasAttributes(cRZString *path, uint32_t mode)
 
 // Not reimplemented yet (lane CN handoff, declared only): cTSPersistSystem overrides of base slots.
 // 28 (cIGZPersistResourceManager AddSegment family), 0x1e36f0 (607 B), ret 4
-uint8_t cTSPersistSystem::vf28(void *segmentObject)
+cGZRawBool cTSPersistSystem::AddSegmentToFront(cIGZPersistDBSegment *segmentObject)
 {
     cTSPersistSystem *system = this;
-    auto *segment = static_cast<Segment *>(segmentObject);
-    const uint8_t result = system->Base()->vf28(segment);
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
+    auto *segment = reinterpret_cast<Segment *>(segmentObject);
+    const uint8_t result = static_cast<uint8_t>(system->cGZPersistResourceManager::AddSegmentToFront(segmentObject));
+    cRZLock lock(Critical(system->mLockB));
     cRZString path;
     path.Construct();
     segment->GetPath(&path);
     const uint8_t writable = PathHasAttributes(&path, 8) || segment->IsWritable() || CanWriteFile(&path);
     segment->AutoOpen(1, writable);
 
-    Segment **it = system->mSegmentsBegin;
-    Segment **end = system->mSegmentsEnd;
-    while (it != end && *it != segment) ++it;
-    if (it == end) {
+    auto it = std::find_if(system->mSegments.begin(), system->mSegments.end(),
+                           [segment](const CountedRefElement &elem) { return elem.mObject == segment; });
+    if (it == system->mSegments.end()) {
         // A new segment: the next id, a counted entry in the segment vector, and its lowercased path in mNamedMap.
-        uint32_t id = system->mFieldC8++;
+        uint32_t id = system->mNextSegmentId++;
         segment->SetSegmentID(&id);
-        Segment *held = segment;
-        held->AddRef();
-        Segment **last = system->mSegmentsEnd; // read again
-        if (last != system->mSegmentsCap) {
-            *last = segment;
-            segment->AddRef();
-            ++system->mSegmentsEnd;
-        } else {
-            reinterpret_cast<ServiceRefVector *>(&system->mSegmentsBegin)->InsertGrown(reinterpret_cast<void **>(last), reinterpret_cast<void **>(&held));
-        }
+        segment->AddRef();
+        PushSegment(system->mSegments, segment);
         segment->Release();
 
         segment->GetPath(&path);
         cRZFileName::NormaliseSeparators(&path, '\\');
         reinterpret_cast<cRZStringHelpers *>(&path)->LowerCase();
-        NamedSegmentEntry entry;
-        entry.path.Construct();
-        entry.path.mString.assign(path.mString.data(), path.mString.size());
-        entry.segment = segment;
-        void *inserted = nullptr;
-        // 0x1d84b0 (thiscall on the map, ret 8, original): the multimap's emplace (it never replaces an entry).
-        OriginalFunction<void *(__thiscall *)(void *, void **, NamedSegmentEntry *), 0x1d84b0>()(&system->mNamedMap, &inserted, &entry);
-        entry.path.Destruct();
+        system->mNamedMap.emplace(PathKey(path), segment);
     }
     // 0x1e9b50 and 0x1e97b0 (thiscall on the primary, ret 4, original): the segment's groups into mSegmentsByGroup, and its
     // group list into mSegmentIdRanges.
@@ -3544,7 +3147,7 @@ void UnlinkHashNode(StdHashTable &table, StdHashNode *node, uint32_t hash)
     } else if (bucket.first == node) {
         bucket.first = node->next;
     }
-    --table.mUnknown08;
+    --table.mSize;
     StdHashNode *next = node->next;
     node->prev->next = next;
     next->prev = node->prev;
@@ -3556,41 +3159,19 @@ void UnlinkHashNode(StdHashTable &table, StdHashNode *node, uint32_t hash)
 void ForgetSegmentGroups(cTSPersistSystem *system, Segment *segment)
 {
     uint32_t id = segment->GetSegmentID();
-    StdHashTable &ids = HashTable(system->mSegmentIdRanges);
-    StdHashFindResult found{};
-    ids.Find32(&found, &id, Fnv1a32(id));
-    StdHashNode *idNode = found.node ? found.node : ids.mHead;
-    if (idNode == ids.mHead) return;
-    DwordRange *range = static_cast<SegmentIdNode *>(idNode)->range;
-    uint32_t *group = range->first;
-    uint32_t *groupsEnd = range->last;
-    StdHashTable &groups = HashTable(system->mSegmentsByGroup);
-    for (; group != groupsEnd; ++group) {
-        StdHashFindResult inGroup{};
-        groups.Find32(&inGroup, group, *group);
-        StdHashNode *node = inGroup.node ? inGroup.node : groups.mHead;
-        if (node == groups.mHead) continue;
-        auto *groupNode = static_cast<SegmentGroupNode *>(node);
-        SegmentVector &list = groupNode->segments;
-        for (Segment **it = list.first; it != list.last; ++it) {
-            if (*it == segment) {
-                EraseCounted(it, list.last);
-                break;
-            }
-        }
-        if (list.first == list.last) {
-            UnlinkHashNode(groups, groupNode, groupNode->group);
-            // 0x1e6a40: the (empty) vector's destructor; its block goes back through the allocator service.
-            if (list.first) {
-                for (Segment **it = list.first; it != list.last; ++it) ReleaseIf(*it);
-                FreeThroughAllocatorService(list.first, static_cast<uint32_t>(list.end - list.first));
-                list.first = list.last = list.end = nullptr;
-            }
-            ::operator delete(groupNode, sizeof(SegmentGroupNode));
-        }
+    auto idIt = system->mSegmentIdRanges.find(id);
+    if (idIt == system->mSegmentIdRanges.end()) return;
+    std::vector<uint32_t> *range = idIt->second;
+    for (uint32_t group : *range) {
+        auto grpIt = system->mSegmentsByGroup.find(group);
+        if (grpIt == system->mSegmentsByGroup.end()) continue;
+        CountedServiceVector &list = grpIt->second;
+        auto found = std::find_if(list.begin(), list.end(),
+                                  [segment](const CountedRefElement &elem) { return elem.mObject == segment; });
+        if (found != list.end()) EraseCountedAt(list, found);
+        if (list.empty()) system->mSegmentsByGroup.erase(grpIt);
     }
-    UnlinkHashNode(ids, idNode, Fnv1a32(static_cast<SegmentIdNode *>(idNode)->segmentId));
-    ::operator delete(idNode, sizeof(SegmentIdNode));
+    system->mSegmentIdRanges.erase(idIt);
     if (segment->IsOpen()) segment->Close();
 }
 
@@ -3598,59 +3179,36 @@ void ForgetSegmentGroups(cTSPersistSystem *system, Segment *segment)
 // that key (the bucket's equal range).
 void ForgetNamedSegment(cTSPersistSystem *system, const cRZString &key, Segment *segment)
 {
-    StdHashTable &named = HashTable(system->mNamedMap);
-    const std::string &text = key.mString;
-    StdHashBucket &bucket = named.mBuckets[nGZLog::HashChars(key.ToChar()) & named.mMask];
-    auto matches = [&text](StdHashNode *node) { return static_cast<NamedSegmentNode *>(node)->path.mString == text; };
-    StdHashNode *head = named.mHead;
-    StdHashNode *lo = head;
-    StdHashNode *hi = head;
-    for (StdHashNode *node = bucket.first; node != head;) {
-        if (matches(node)) {
-            lo = node;
-            hi = node->next;
-            for (StdHashNode *at = node; at != bucket.last;) {
-                StdHashNode *next = hi;
-                if (!matches(next)) break;
-                hi = next->next;
-                at = next;
-            }
+    auto range = system->mNamedMap.equal_range(PathKey(key));
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == segment) {
+            system->mNamedMap.erase(it);
             break;
         }
-        if (node == bucket.last) break;
-        node = node->next;
-    }
-    if (lo == named.mHead || lo == hi) return;
-    for (StdHashNode *node = lo; node != hi; node = node->next) {
-        auto *entry = static_cast<NamedSegmentNode *>(node);
-        if (entry->segment != segment) continue;
-        UnlinkHashNode(named, entry, nGZLog::HashChars(entry->path.ToChar()));
-        appctor::DestroyElement(&named.mHead, &entry->path);
-        ::operator delete(entry, sizeof(NamedSegmentNode));
-        return;
     }
 }
 
 } // namespace
 
 // 30 RemoveSegment override, 0x1e57a0 (1563 B), ret 4
-uint8_t cTSPersistSystem::vf30(void *segmentObject)
+uint8_t cTSPersistSystem::RemoveSegment(cIGZPersistDBSegment *segmentObject)
 {
     cTSPersistSystem *system = this;
-    auto *segment = static_cast<Segment *>(segmentObject);
-    auto *lockB = As<ifaces::cIGZCriticalSection>(&system->mLockB);
+    auto *segment = reinterpret_cast<Segment *>(segmentObject);
+    cIGZCriticalSection *lockB = Critical(system->mLockB);
     lockB->Lock();
-    Segment **end = system->mSegmentsEnd;
-    Segment **it = system->mSegmentsBegin;
-    while (it != end && *it != segment) ++it;
+    const bool present = std::find_if(system->mSegments.begin(), system->mSegments.end(),
+                                      [segment](const CountedRefElement &elem) { return elem.mObject == segment; }) !=
+                         system->mSegments.end();
     lockB->Unlock();
-    if (it == end) return 0;
+    if (!present) return 0;
 
-    VirtualCall<void(__thiscall *)(void *), 54>(system); // ClearSpeculativeLoader
+    As<ifaces::cTSPersistSystem>(system)->ClearSpeculativeLoader(); // ClearSpeculativeLoader
     // The segment's resources leave the caches (the base slot 10 for every key it lists, when it is open).
     ServiceBlockVector keys{nullptr, nullptr, nullptr};
     if (segment->IsOpen() && segment->GetResourceKeyList(&keys, nullptr) != 0) {
-        for (uint32_t key = Word(keys.mFirst); key != Word(keys.mLast); key += 16) system->Base()->vf10(key);
+        for (uint32_t key = Word(keys.mFirst); key != Word(keys.mLast); key += 16)
+            system->cGZPersistResourceManager::ForgetResource(*Ptr<const ::cGZPersistResourceKey>(key));
     }
     cRZString path;
     path.Construct();
@@ -3661,23 +3219,32 @@ uint8_t cTSPersistSystem::vf30(void *segmentObject)
     cRZFileName::NormaliseSeparators(&path, '\\');
     reinterpret_cast<cRZStringHelpers *>(&path)->LowerCase();
     // Every keyed object hears of the file's group (slot 9 with its address).
+    class cIPersistKeyedObject : public cIGZUnknown {
+    public:
+        // UNKNOWN: slots 3-8 and the interface's name; the persist system calls slot 9 alone.
+        virtual void UnidentifiedSlot3() = 0;
+        virtual void UnidentifiedSlot4() = 0;
+        virtual void UnidentifiedSlot5() = 0;
+        virtual void UnidentifiedSlot6() = 0;
+        virtual void UnidentifiedSlot7() = 0;
+        virtual void UnidentifiedSlot8() = 0;
+        virtual uint32_t OnSegmentRemoved(uint32_t *group) = 0; // 9
+    };
     uint32_t group = As<ifaces::cITSPersistSystem>(system->ITSFace())->GetGroupIdForPath(&name);
-    StdHashNode *keyedHead = HashTable(system->mKeyedObjects).mHead;
-    for (StdHashNode *node = keyedHead->next; node != keyedHead; node = node->next)
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t *), 9>(static_cast<KeyedObjectNode *>(node)->object, &group);
+    for (auto &entry : system->mKeyedObjects)
+        static_cast<cIPersistKeyedObject *>(entry.second.mObject)->OnSegmentRemoved(&group);
 
     uint8_t result;
     {
         cRZLock lock(lockB);
-        Segment **last = system->mSegmentsEnd;
-        Segment **found = system->mSegmentsBegin;
-        while (found != last && *found != segment) ++found;
-        if (found != last) {
+        auto found = std::find_if(system->mSegments.begin(), system->mSegments.end(),
+                                  [segment](const CountedRefElement &elem) { return elem.mObject == segment; });
+        if (found != system->mSegments.end()) {
             ForgetSegmentGroups(system, segment);
-            EraseCounted(found, system->mSegmentsEnd);
+            EraseCountedAt(system->mSegments, found);
             ForgetNamedSegment(system, path, segment);
         }
-        result = system->Base()->vf30(segment);
+        result = system->cGZPersistResourceManager::RemoveSegment(segmentObject);
     }
     name.Destruct();
     path.Destruct();
@@ -3691,33 +3258,10 @@ uint8_t cTSPersistSystem::vf30(void *segmentObject)
 
 namespace {
 
-// A node of mMap154 (0x3c bytes): link, a cRZString key at +8 (the key 0x1e6e80 makes from a file's path), a vector of
-// dwords at +0x30 (0x1d9a10 frees it at key+0x28); +0x28 and +0x2c are not read here.
-struct PathKeyNode : StdHashNode {
-    cRZString key;
-    uint32_t rest[2];
-    uint32_t *first;
-    uint32_t *last;
-    uint32_t *end;
-};
-static_assert(sizeof(PathKeyNode) == 0x3c, "mMap154 node");
-
-// Erases mMap154's node for `key` (its value destroyed as 0x1d9a10 does: the vector's block, then the key).
+// Erases mMap154's node for `key`.
 void ForgetPathKey(cTSPersistSystem *system, cRZString &key)
 {
-    StdHashTable &table = HashTable(system->mMap154);
-    StdHashFindResult found{};
-    table.FindStringAt12(&found, &key, nGZLog::HashChars(key.ToChar()));
-    StdHashNode *node = found.node ? found.node : table.mHead;
-    if (node == table.mHead) return;
-    auto *entry = static_cast<PathKeyNode *>(node);
-    UnlinkHashNode(table, entry, nGZLog::HashChars(entry->key.ToChar()));
-    if (entry->first) {
-        std::allocator<uint32_t>().deallocate(entry->first, static_cast<size_t>(entry->end - entry->first));
-        entry->first = entry->last = entry->end = nullptr;
-    }
-    entry->key.Destruct();
-    ::operator delete(entry, sizeof(PathKeyNode));
+    system->mMap154.erase(PathKey(key));
 }
 
 } // namespace
@@ -3729,44 +3273,40 @@ void ForgetPathKey(cTSPersistSystem *system, cRZString &key)
 uint8_t cTSPersistSystem::DeleteGroupFiles(uint32_t group, uint32_t onlyUnused)
 {
     cTSPersistSystem *system = this;
-    cRZLock lock(As<ifaces::cIGZCriticalSection>(&system->mLockB));
-    SegmentVector *list = LookupSegments(system, group);
-    if (!list || list->first == list->last) return 0;
-    // A counted copy of the list (0x1d89b0, original), as removing a segment changes the list.
-    ServiceRefVector copy;
-    OriginalFunction<void(__thiscall *)(void *, const void *), 0x1d89b0>()(&copy, list);
-    void **end = copy.mLast;
-    for (void **it = copy.mFirst; it != end; ++it) {
-        auto *segment = static_cast<Segment *>(*it);
+    cRZLock lock(Critical(system->mLockB));
+    CountedServiceVector *list = LookupSegments(system, group);
+    if (!list || list->empty()) return 0;
+    CountedServiceVector copy(*list);
+    for (const CountedRefElement &elem : copy) {
+        auto *segment = static_cast<Segment *>(elem.mObject);
         cRZString path;
-        path.Construct();
         segment->GetPath(&path);
         uint8_t remove = 1;
         if (static_cast<uint8_t>(onlyUnused)) {
             cIGZUnknown *status = nullptr;
-            if (Query(segment, kIidKeyStatus, &status)) remove = VirtualCall<uint32_t(__thiscall *)(void *), 6>(status) == 1;
+            if (InterfaceHelper::Ask(segment, kIidKeyStatus, &status)) {
+                class cIPersistKeyStatusQuery : public cIGZUnknown { // cITSPersistDBSegment (cTSPersistDBSegmentT.h)
+                public:
+                    virtual void *GetPersistDBSegment() = 0;       // 3
+                    virtual uint32_t GetSegmentGroup() = 0;        // 4
+                    virtual uint32_t SetGroup(uint32_t group) = 0; // 5
+                    virtual uint32_t GetStatus() = 0;              // 6: the segment's kind
+                };
+                remove = static_cast<cIPersistKeyStatusQuery *>(status)->GetStatus() == 1;
+            }
             ReleaseIf(status);
         }
         if (remove) {
             As<ifaces::cIGZPersistResourceManager>(system)->RemoveSegment(segment);
             cRZString key;
-            key.Construct();
             system->MakePathKey(&path, &key);
             ForgetPathKey(system, key);
-            // 0x1c5fa0 (folder, recursive) and 0x1c2e25 (file) (__cdecl, original): the deletes.
             if (PathHasAttributes(&path, 8)) {
-                OriginalFunction<uint8_t(__cdecl *)(cRZString *, uint32_t), 0x1c5fa0>()(&path, 1);
+                RemoveDirectoryPath(&path, true);
             } else {
                 PathDelete(path.AsInterface());
             }
-            key.Destruct();
         }
-        path.Destruct();
-    }
-    // 0x1e6a40: the copy's destructor (its elements released, the block back through the allocator service).
-    if (copy.mFirst) {
-        for (void **it = copy.mFirst; it != copy.mLast; ++it) ReleaseIf(*it);
-        FreeThroughAllocatorService(copy.mFirst, static_cast<uint32_t>(copy.mEnd - copy.mFirst));
     }
     return 1;
 }
@@ -3779,22 +3319,18 @@ constexpr uint32_t kShadowGroup = 0x6d1b65ee;     // the change-record group of 
 constexpr uint32_t kIidSegment = 0x656b8f0c;      // what the record's child (its segment) is asked for
 constexpr uint32_t kShadowMaxSize = 0x4000;       // larger records are never copied into the store
 
-using RecordSizeFn = uint32_t(__thiscall *)(void *);
-using RecordReadFn = uint8_t(__thiscall *)(void *, void *, uint32_t);
-constexpr int kRecordReadSlot = 8;   // cIGZPersistDBRecord: GetFieldVoid (raw read)
-constexpr int kRecordSizeSlot = 10;  // GetSize
 } // namespace
 
 // 0x1dacb0 (__cdecl): true when both records have the same size and both raw reads of that many bytes succeed with the
 // same bytes. One zeroed std::vector<uint8_t> of twice the size holds a's bytes, then b's.
 uint8_t __cdecl CompareRecordContents(void *a, void *b)
 {
-    const uint32_t size = VirtualCall<RecordSizeFn, kRecordSizeSlot>(a);
-    if (size != VirtualCall<RecordSizeFn, kRecordSizeSlot>(b)) return 0;
+    const uint32_t size = As<ifaces::cIGZPersistDBRecord>(a)->GetSize();
+    if (size != As<ifaces::cIGZPersistDBRecord>(b)->GetSize()) return 0;
     std::vector<uint8_t> bytes(size + size);
     uint8_t *first = bytes.data();
     uint8_t same = 0;
-    if (VirtualCall<RecordReadFn, kRecordReadSlot>(a, first, size) && VirtualCall<RecordReadFn, kRecordReadSlot>(b, first + size, size))
+    if (As<ifaces::cIGZPersistDBRecord>(a)->ReadBytes(first, size) && As<ifaces::cIGZPersistDBRecord>(b)->ReadBytes(first + size, size))
         same = std::memcmp(first, first + size, size) == 0;
     return same;
 }
@@ -3809,21 +3345,20 @@ uint8_t __cdecl CompareRecordContents(void *a, void *b)
 // SetChild(segment), rec's raw read (slot 8) into it, rec Close, rec = the shadow's +4 face (counted move); with
 // +0x22e set, a debug check: base vf39(key, &check, 0), CompareRecordContents(rec, check) (ignored), rec
 // SeekAbsolute(0), check Close (no null check), check released; then the shadow and segment released. Miss, or
-// OpenRecord failed: base vf39(key, &rec, 0); when it succeeds and rec's size is at most 0x4000: store slot 26
+// OpenRecord failed: base's OpenRecord (key, &rec, 0); when it succeeds and rec's size is at most 0x4000: store slot 26
 // DeleteRecord(key), store QueryInterface(0x286d4a6a) (unused), rec QueryChild(0x656b8f0c, &source) and then ITS 37
 // (key, source, key, store); when that succeeds ITS 59 NoteResourceChange(0x6d1b65ee, key, &an empty cRZVariant).
 // Returns 1 with *record = rec when rec is non-null (whatever the base returned), else 0.
-uint8_t cTSPersistSystem::vf39(uint32_t keyWord, uint32_t recordWord, uint32_t mode)
+uint8_t cTSPersistSystem::OpenRecord(const cGZPersistResourceKey &requested, cIGZPersistDBRecord **recordOut, uint32_t mode)
 {
     cTSPersistSystem *system = this;
-    const void *key = Ptr<const void>(keyWord);
-    void **record = Ptr<void *>(recordWord);
-    const auto *resourceKey = static_cast<const ::cGZPersistResourceKey *>(key);
-    auto *base = system->Base();
+    const void *key = &requested;
+    const cGZPersistResourceKey *resourceKey = &requested;
+    const uint32_t keyWord = Word(key);
     uint8_t result = 0;
     NotifyListeners(4, keyWord);
-    if (system->mDeferWrites == 0 || system->mField84 == 0 || static_cast<uint8_t>(mode) != 0) {
-        result = base->vf39(keyWord, Word(record), mode);
+    if (system->mDeferWrites == 0 || system->mDefaultSegment == nullptr || static_cast<uint8_t>(mode) != 0) {
+        result = system->cGZPersistResourceManager::OpenRecord(requested, recordOut, mode);
         NotifyListeners(5, keyWord);
         return result;
     }
@@ -3834,17 +3369,17 @@ uint8_t cTSPersistSystem::vf39(uint32_t keyWord, uint32_t recordWord, uint32_t m
     ReleaseIf(cachedObject);
     if (cached) {
         // The cached copy is current: the store's record, copied into RAM.
-        void *store = Ptr<void>(system->mField84);
+        void *store = system->mDefaultSegment;
         if (As<ifaces::cIGZPersistDBSegment>(store)->OpenRecord(resourceKey, &opened, 1)) {
             void *segment = nullptr;
             As<ifaces::cIGZPersistResourceManager>(system)->FindSegmentWithKey(resourceKey, &segment);
             cRAMShadowRecord *shadow = new cRAMShadowRecord(resourceKey);
-            VirtualCall<uint32_t(__thiscall *)(void *), 1>(shadow); // AddRef
+            shadow->AddRef();
             const uint32_t size = opened->GetSize();
             shadow->mData.resize(size);
-            auto *shadowRecord = reinterpret_cast<ifaces::cIGZPersistDBRecord *>(reinterpret_cast<uint8_t *>(shadow) + 4);
-            VirtualCall<void(__thiscall *)(void *, void *), 16>(shadowRecord, segment); // SetChild
-            VirtualCall<RecordReadFn, kRecordReadSlot>(opened, shadow->mData.data(), size);
+            shadow->SetChild(static_cast<cIGZUnknown *>(segment));
+            auto *shadowRecord = As<ifaces::cIGZPersistDBRecord>(static_cast<cGZPersistDBRecord *>(shadow));
+            opened->ReadBytes(shadow->mData.data(), size);
             opened->Close();
             ifaces::cIGZPersistDBRecord *old = opened;
             if (shadowRecord != old) {
@@ -3852,16 +3387,17 @@ uint8_t cTSPersistSystem::vf39(uint32_t keyWord, uint32_t recordWord, uint32_t m
                 opened = shadowRecord;
                 if (old) old->Release();
             }
-            if (system->mField22E) {
+            if (system->mChecksCopiedRecords) {
                 // Debug check: the record as the segments have it, compared with the copy (the answer is unused).
-                ifaces::cIGZPersistDBRecord *check = nullptr;
-                base->vf39(keyWord, Word(&check), 0);
+                ::cIGZPersistDBRecord *checkRecord = nullptr;
+                system->cGZPersistResourceManager::OpenRecord(requested, &checkRecord, 0);
+                auto *const check = As<ifaces::cIGZPersistDBRecord>(checkRecord);
                 CompareRecordContents(opened, check);
                 opened->SeekAbsolute(0);
                 check->Close(); // not null-checked
                 if (check) check->Release();
             }
-            VirtualCall<uint32_t(__thiscall *)(void *), 2>(shadow); // Release
+            shadow->Release();
             ReleaseIf(segment);
             cached = 2; // handed out (below)
         } else {
@@ -3875,18 +3411,19 @@ uint8_t cTSPersistSystem::vf39(uint32_t keyWord, uint32_t recordWord, uint32_t m
             opened = nullptr;
             old->Release();
         }
-        if (base->vf39(keyWord, Word(&opened), 0) && opened->GetSize() <= kShadowMaxSize) {
-            auto *store = As<ifaces::cIGZPersistDBSegment>(Ptr<void>(system->mField84));
+        ::cIGZPersistDBRecord *baseRecord = nullptr;
+        const bool found = system->cGZPersistResourceManager::OpenRecord(requested, &baseRecord, 0);
+        opened = As<ifaces::cIGZPersistDBRecord>(baseRecord);
+        if (found && opened->GetSize() <= kShadowMaxSize) {
+            auto *store = As<ifaces::cIGZPersistDBSegment>(static_cast<void *>(system->mDefaultSegment));
             if (!cached) store->DeleteRecord(resourceKey);
             void *packed = nullptr;
             store->QueryInterface(kIidPackedFile, &packed);
             void *source = nullptr;
-            if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 15>(opened, kIidSegment, &source)) { // QueryChild
-                using CopyFn = uint8_t(__thiscall *)(void *, const void *, void *, const void *, void *);
-                if (VirtualCall<CopyFn, 37>(system->ITSFace(), key, source, key, Ptr<void>(system->mField84))) {
+            if (opened->QueryChild(kIidSegment, &source)) {
+                if (As<ifaces::cITSPersistSystem>(system->ITSFace())->CopyRecord(key, static_cast<Segment *>(source), key, reinterpret_cast<Segment *>(system->mDefaultSegment))) {
                     cRZVariant empty;
-                    As<ifaces::cITSPersistSystem>(system->ITSFace())
-                        ->NoteResourceChange(kShadowGroup, resourceKey, Word(static_cast<cIGZVariant *>(&empty)));
+                    static_cast<cITSPersistSystem *>(system)->NoteResourceChange(kShadowGroup, resourceKey, &empty);
                 }
             }
             ReleaseIf(source);
@@ -3895,7 +3432,7 @@ uint8_t cTSPersistSystem::vf39(uint32_t keyWord, uint32_t recordWord, uint32_t m
     }
     if (opened) {
         result = 1;
-        *record = opened;
+        *recordOut = As<::cIGZPersistDBRecord>(opened);
     }
     NotifyListeners(5, keyWord);
     return result;
@@ -3922,39 +3459,31 @@ constexpr uint32_t kTypeStringSet = 0x53545223;     // 'STR#'
 constexpr uint32_t kTypeCatalogStrings = 0x43545353; // 'CTSS'
 constexpr uint32_t kTypeTTAs = 0x54544173;           // 'TTAs'
 
-// Game texts, read from the image: ".package" (8 characters), the folder names compared with path groups, the group
-// names "Global" and "PersonGlobals", the extensions whose lengths are game globals, and "." (an extension's dot).
-constexpr uint32_t kTextPackageExtension = 0xda62b0;
-constexpr uint32_t kTextSCObjects = 0xda63f4, kTextObjects = 0xda6400;
-constexpr uint32_t kTextGlobal = 0xda6408, kTextPersonGlobals = 0xda6410;
-constexpr uint32_t kTextBundlePackage = 0xda5afc, kLengthBundlePackage = 0xff25f0;
-constexpr uint32_t kTextStringPackage = 0xda5aec, kLengthStringPackage = 0xff257c;
-constexpr uint32_t kTextStringFiles = 0xda5b0c, kLengthStringFiles = 0xff25ec;
-constexpr uint32_t kTextDot = 0xd9f880;
+// Byte-verified internal texts: ".package", folder names compared with path groups, group names
+// "Global" and "PersonGlobals", package/folder suffixes, and "." (an extension's dot).
+constexpr const char kTextPackageExtension[] = ".package";
+constexpr const char kTextSCObjects[] = "SCObjects";
+constexpr const char kTextObjects[] = "objects";
+constexpr const char kTextGlobal[] = "Global";
+constexpr const char kTextPersonGlobals[] = "PersonGlobals";
+constexpr const char kTextBundlePackage[] = ".bundle.package";
+constexpr uint32_t kLengthBundlePackage = 15;
+constexpr const char kTextStringPackage[] = ".string.package";
+constexpr uint32_t kLengthStringPackage = 15;
+constexpr const char kTextStringFiles[] = ".string.files";
+constexpr uint32_t kLengthStringFiles = 13;
+constexpr const char kTextDot[] = ".";
 
-// A type-3 folder's fixed extensions: 19 three-character texts, four bytes apart from 0xda6420, with these types.
-constexpr uint32_t kTextTemplateExtensions = 0xda6420;
+// A type-3 folder's fixed extensions: 19 three-character texts (byte-verified from 0xda6420), with these types.
+constexpr const char *kTemplateExtensions[] = {"5sc", "5cr", "5sh", "5al", "5dl", "5pl", "5sl", "5el", "5vr", "5gn",
+                                               "5gd", "5tm", "6tx", "6li", "5an", "6an", "5as", "5cs", "6ty"};
 constexpr uint32_t kTemplateExtensionTypes[] = {0x25232b11, 0xe519c933, 0xfc6eb1f7, 0xc9c81b9b, 0xc9c81ba3, 0xc9c81ba9, 0xc9c81bad,
                                                 0x6a97042f, 0xbca76ddc, 0x7ba3838c, 0xac4f8687, 0x49596978, 0x1c4a276c, 0xed534136,
                                                 0xfb00791d, 0xfb00791e, 0x499743e5, 0x4d51f042, 0x6aede879};
 
-// cGZPersistResourceKeyFilterByType (12 bytes, game vtable 0xda5cf0): accepts the keys of one type. Made as the game
-// makes it, with reference count 0; the user AddRefs it.
-struct TypeKeyFilter {
-    static constexpr uint32_t kVTable = 0xda5cf0;
-    const void *mVTable;
-    uint32_t mRefCount;
-    uint32_t mType;
-};
-static_assert(sizeof(TypeKeyFilter) == 0xc, "type key filter layout");
-
-TypeKeyFilter *NewTypeKeyFilter(uint32_t type)
+cGZPersistResourceKeyFilterByType *NewTypeKeyFilter(uint32_t type)
 {
-    auto *filter = static_cast<TypeKeyFilter *>(::operator new(sizeof(TypeKeyFilter)));
-    filter->mRefCount = 0;
-    filter->mVTable = GameAddress(TypeKeyFilter::kVTable);
-    filter->mType = type;
-    return filter;
+    return new cGZPersistResourceKeyFilterByType(type);
 }
 
 // Room for a cRZString that a callee constructs (an out parameter in raw memory).
@@ -3983,38 +3512,25 @@ void FreePathList(PathList &list)
 bool AnyLeadingPath(const PathList &list, const cRZString *path)
 {
     for (const PathNode *node = list.head->next; node != list.head; node = node->next)
-        if (OriginalFunction<bool(__cdecl *)(const char *, const char *), 0x1c2269>()(node->text.c_str(), path->ToChar())) return true;
+        if (PathIsSubpath(node->text.c_str(), path->ToChar())) return true;
     return false;
 }
 
-bool PathEndsWith(cRZString *path, uint32_t textRva, uint32_t lengthRva)
+bool PathEndsWith(cRZString *path, const char *text, uint32_t length)
 {
-    return reinterpret_cast<cRZStringHelpers *>(path)->EndsWith(GameAddress<const char>(textRva), *GameAddress<uint32_t>(lengthRva), 1);
+    return reinterpret_cast<cRZStringHelpers *>(path)->EndsWith(text, length, 1);
 }
 
-// mPathGroups lookup of a text (hash 0x1d4a70, find 0x1d5b50; original): whether it has an entry.
-bool HasPathGroup(StdHashTable &table, const char *text)
+bool HasPathGroup(PathGroupMap &map, const char *text)
 {
-    StdHashNode *const head = table.mHead;
-    cRZString key;
-    key.Construct(text);
-    const uint32_t hash = OriginalFunction<uint32_t(__stdcall *)(const void *), 0x1d4a70>()(&key);
-    StdHashFindResult result{};
-    OriginalFunction<void(__thiscall *)(void *, StdHashFindResult *, const void *, uint32_t), 0x1d5b50>()(&table, &result, &key, hash);
-    StdHashNode *const found = result.node ? result.node : table.mHead;
-    key.Destruct();
-    return found != head;
+    PathKey key(text);
+    return map.find(key) != map.end();
 }
 
-// mPathGroups' entry for a text, made when absent (the table's try_emplace 0x1d7390, original).
-PathGroupNode *PathGroupEntry(StdHashTable &table, const char *text)
+uint32_t &PathGroupValue(PathGroupMap &map, const char *text)
 {
-    cRZString key;
-    key.Construct(text);
-    PathGroupInsertResult inserted;
-    OriginalFunction<void(__thiscall *)(void *, PathGroupInsertResult *, const void *), 0x1d7390>()(&table, &inserted, &key);
-    key.Destruct();
-    return inserted.node;
+    PathKey key(text);
+    return map[key];
 }
 
 // The group of a segment that no content-root override covers: kNoGroup for a folder below an SCObjects path (only when
@@ -4033,44 +3549,40 @@ uint32_t FolderGroup(ifaces::cITSPersistSystem *its, cRZString *path, cRZString 
     ReadPaths(objects, kObjectsPath, 0, kAllPaths);
     ReadPaths(scObjects, kSCObjectsPath, 0, kAllPaths);
 
-    cRZFile file;
-    file.Construct();
-    cRZFileName package;
-    package.Construct(path);
-    // 0x1c8b12 / 0x1c8abb (thiscall on a cRZFileName, ret 8, original): replace the name / the extension (flag 0: as is).
-    OriginalFunction<uint8_t(__thiscall *)(cRZFileName *, cRZString *, uint32_t), 0x1c8b12>()(&package, name, 0);
+    bool inObjects, inSCObjects;
     {
-        cRZString extension;
-        extension.Construct(GameAddress<const char>(kTextPackageExtension));
-        OriginalFunction<uint8_t(__thiscall *)(cRZFileName *, cRZString *, uint32_t), 0x1c8abb>()(&package, &extension, 0);
-        extension.Destruct();
+        cRZFile file;
+        cRZFileName package(*path);
+        package.SetName(name, false);
+        {
+            cRZString extension(kTextPackageExtension);
+            package.SetExtension(&extension, false);
+        }
+        {
+            StringStorage full;
+            package.GetFullPath(full.S());
+            file.SetPath(*full.S()->AsInterface());
+            full.S()->Destruct();
+        }
+        uint32_t length;
+        {
+            StringStorage full;
+            package.GetFullPath(full.S());
+            length = cRZFile::LengthOfPath(*full.S()->AsInterface());
+            full.S()->Destruct();
+        }
+        inObjects = AnyLeadingPath(objects, path);
+        inSCObjects = length != 0 && AnyLeadingPath(scObjects, path);
+        if (!inObjects) inObjects = AnyLeadingPath(objectsOverrides, path);
+        if (length != 0 && AnyLeadingPath(scObjectsOverrides, path)) inSCObjects = true;
     }
-    {
-        StringStorage full;
-        package.GetFullPath(full.S());
-        file.SetPath(*full.S()->AsInterface());
-        full.S()->Destruct();
-    }
-    uint32_t length;
-    {
-        StringStorage full;
-        package.GetFullPath(full.S());
-        length = cRZFile::LengthOfPath(*full.S()->AsInterface());
-        full.S()->Destruct();
-    }
-    bool inObjects = AnyLeadingPath(objects, path);
-    bool inSCObjects = length != 0 && AnyLeadingPath(scObjects, path);
-    if (!inObjects) inObjects = AnyLeadingPath(objectsOverrides, path);
-    if (length != 0 && AnyLeadingPath(scObjectsOverrides, path)) inSCObjects = true;
-    package.Destruct();
-    file.Destruct();
     FreePathList(scObjects);
     FreePathList(scObjectsOverrides);
     FreePathList(objects);
     FreePathList(objectsOverrides);
 
-    if (inSCObjects && its->GetGroupIdForPathChars(GameAddress<const char>(kTextSCObjects)) == group) return kNoGroup;
-    if (inObjects && its->GetGroupIdForPathChars(GameAddress<const char>(kTextObjects)) == group) return kNoGroup;
+    if (inSCObjects && its->GetGroupIdForPathChars(kTextSCObjects) == group) return kNoGroup;
+    if (inObjects && its->GetGroupIdForPathChars(kTextObjects) == group) return kNoGroup;
     if (PathEndsWith(path, kTextBundlePackage, kLengthBundlePackage)) return kNoGroup;
     return group;
 }
@@ -4078,15 +3590,15 @@ uint32_t FolderGroup(ifaces::cITSPersistSystem *its, cRZString *path, cRZString 
 // A record's size (slot 10), read (slot 8: buffer, size; al), close (slot 6).
 uint32_t RecordSize(void *record)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 10>(record);
+    return As<ifaces::cIGZPersistDBRecord>(record)->GetSize();
 }
 uint8_t ReadRecord(void *record, void *buffer, uint32_t size)
 {
-    return VirtualCall<uint8_t(__thiscall *)(void *, void *, uint32_t), 8>(record, buffer, size);
+    return As<ifaces::cIGZPersistDBRecord>(record)->ReadBytes(buffer, size);
 }
 void CloseRecord(void *record)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *), 6>(record);
+    As<ifaces::cIGZPersistDBRecord>(record)->Close();
 }
 
 // The scan of a segment whose group is not known: each 'NREF' record's text becomes a path group with the key's group
@@ -4100,9 +3612,9 @@ void ReadPathGroupRecords(cTSPersistSystem *system, ifaces::cITSPersistSystem *i
         segment->Init();
         segment->Open(1, 0);
     }
-    StdHashTable &table = HashTable(system->mPathGroups);
+    PathGroupMap &table = system->mPathGroups;
     ServiceBlockVector keys{};
-    TypeKeyFilter *filter = NewTypeKeyFilter(kTypePathGroupNames);
+    auto *filter = NewTypeKeyFilter(kTypePathGroupNames);
     AddRefIf(filter);
     if (segment->GetResourceKeyList(&keys, reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter)) != 0) {
         const uint32_t count = static_cast<uint32_t>(static_cast<int32_t>(Word(keys.mLast) - Word(keys.mFirst)) >> 4);
@@ -4113,7 +3625,7 @@ void ReadPathGroupRecords(cTSPersistSystem *system, ifaces::cITSPersistSystem *i
                 const uint32_t size = RecordSize(record);
                 char *text = static_cast<char *>(::operator new[](size + 1));
                 text[size] = 0;
-                if (ReadRecord(record, text, size)) PathGroupEntry(table, text)->group = key->group;
+                if (ReadRecord(record, text, size)) PathGroupValue(table, text) = key->group;
                 ::operator delete[](text);
                 CloseRecord(record);
             }
@@ -4122,7 +3634,7 @@ void ReadPathGroupRecords(cTSPersistSystem *system, ifaces::cITSPersistSystem *i
     }
     if (keys.mFirst != keys.mLast) keys.mLast = keys.mFirst;
 
-    TypeKeyFilter *globals = NewTypeKeyFilter(kTypeGlobals);
+    auto *globals = NewTypeKeyFilter(kTypeGlobals);
     AddRefIf(globals);
     ReleaseIf(filter);
     filter = globals;
@@ -4140,8 +3652,7 @@ void ReadPathGroupRecords(cTSPersistSystem *system, ifaces::cITSPersistSystem *i
                         if (ReadRecord(record, data, size)) {
                             const char *groupName = data + 0x40 + (data[size - 1] != 0 ? 1 : 0);
                             if (!HasPathGroup(table, groupName)) {
-                                PathGroupNode *entry = PathGroupEntry(table, groupName);
-                                entry->group = its->GetGroupIdForNameChars(groupName);
+                                PathGroupValue(table, groupName) = its->GetGroupIdForNameChars(groupName);
                             }
                         }
                         ::operator delete[](data);
@@ -4150,11 +3661,9 @@ void ReadPathGroupRecords(cTSPersistSystem *system, ifaces::cITSPersistSystem *i
                 }
                 ReleaseIf(record);
             }
-            for (uint32_t textRva : {kTextGlobal, kTextPersonGlobals}) {
-                const char *groupName = GameAddress<const char>(textRva);
+            for (const char *groupName : {kTextGlobal, kTextPersonGlobals}) {
                 if (!HasPathGroup(table, groupName)) {
-                    PathGroupNode *entry = PathGroupEntry(table, groupName);
-                    entry->group = its->GetGroupIdForNameChars(groupName);
+                    PathGroupValue(table, groupName) = its->GetGroupIdForNameChars(groupName);
                 }
             }
         }
@@ -4175,15 +3684,40 @@ uint32_t ExtensionType(const char *text)
     return type;
 }
 
-// The directory-files face's slots used here: 10 the group, 14 an extension (type, string), 23 the file-name converter,
-// 28 and 29 two switches.
+// Segment group face (kIidSegmentGroup = 0xad095a01, cIGZPersistDBSegmentNamespace): slot 5 reads the group, slot 6 sets
+// it.
+class cIPersistSegmentGroup : public cIGZUnknown {
+public:
+    // Slot 4 remaps a key's group (gz/cGZPersistBinaryReader.h). UNKNOWN: slot 3; nothing here calls either.
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual uint32_t GetGroup() = 0;               // 5
+    virtual uint32_t SetGroup(uint32_t group) = 0; // 6
+};
+
+// Segment key-status face (kIidKeyStatus = 0x3b2271bb, cITSPersistDBSegment: cTSPersistDBSegmentT.h): slot 5 group, slot 7
+// kind, slot 12 type status.
+class cIPersistKeyStatus : public cIGZUnknown {
+public:
+    virtual void *GetPersistDBSegment() = 0;                        // 3
+    virtual uint32_t GetSegmentGroup() = 0;                         // 4
+    virtual uint32_t SetGroup(uint32_t group) = 0;                  // 5
+    virtual uint32_t GetStatus() = 0;                               // 6
+    virtual uint32_t SetInfo(uint32_t info) = 0;                    // 7
+    virtual void AddOnLoadKeyTranslation(cITSPersistKeyTranslation *rule) = 0;  // 8
+    virtual void AddForSaveKeyTranslation(cITSPersistKeyTranslation *rule) = 0; // 9
+    virtual bool MapKeyForSave(const cGZPersistResourceKey *from, cGZPersistResourceKey *to) = 0; // 10
+    virtual bool MapKeyOnLoad(const cGZPersistResourceKey *from, cGZPersistResourceKey *to) = 0;  // 11
+    virtual uint32_t SetTypeStatus(uint32_t type, uint32_t st) = 0; // 12
+};
+
 void DirectorySetGroup(void *directory, uint32_t group)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 10>(directory, group);
+    static_cast<::cIGZPersistDBSegmentDirectoryFiles *>(directory)->SetGroupID(group);
 }
 void DirectoryAddExtension(void *directory, uint32_t type, cRZString *extension)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, cRZString *), 14>(directory, type, extension);
+    static_cast<::cIGZPersistDBSegmentDirectoryFiles *>(directory)->AddExtension(type, *extension->AsInterface());
 }
 
 } // namespace
@@ -4210,7 +3744,7 @@ void cTSPersistSystem::SetUpSegment(cRZString *path, cRZString *name, uint32_t i
     segment->SetPath(path);
 
     cIGZUnknown *groupFace = nullptr;
-    if (Query(segment, kIidSegmentGroup, &groupFace)) {
+    if (InterfaceHelper::Ask(segment, kIidSegmentGroup, &groupFace)) {
         PathList overrides = NewPathList();
         PathList roots = NewPathList();
         bool belowRoot = false;
@@ -4223,62 +3757,58 @@ void cTSPersistSystem::SetUpSegment(cRZString *path, cRZString *name, uint32_t i
             belowRoot = AnyLeadingPath(roots, path);
         }
         const uint32_t assigned = belowRoot ? 0 : FolderGroup(its, path, name, group);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 6>(groupFace, assigned);
-        if (VirtualCall<uint32_t(__thiscall *)(void *), 5>(groupFace) == kNoGroup) ReadPathGroupRecords(system, its, segment);
+        auto *segGroup = static_cast<cIPersistSegmentGroup *>(groupFace);
+        segGroup->SetGroup(assigned);
+        if (segGroup->GetGroup() == kNoGroup) ReadPathGroupRecords(system, its, segment);
         FreePathList(roots);
         FreePathList(overrides);
     }
 
     cIGZUnknown *keyStatus = nullptr;
-    if (Query(segment, kIidKeyStatus, &keyStatus)) {
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 7>(keyStatus, info);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 5>(keyStatus, group);
+    if (InterfaceHelper::Ask(segment, kIidKeyStatus, &keyStatus)) {
+        auto *ks = static_cast<cIPersistKeyStatus *>(keyStatus);
+        ks->SetInfo(info);
+        ks->SetGroup(group);
         if (PathEndsWith(path, kTextStringPackage, kLengthStringPackage) || PathEndsWith(path, kTextStringFiles, kLengthStringFiles)) {
-            using StatusFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-            VirtualCall<StatusFn, 12>(keyStatus, kTypeStringSet, 2);
-            VirtualCall<StatusFn, 12>(keyStatus, kTypeCatalogStrings, 3);
-            VirtualCall<StatusFn, 12>(keyStatus, kTypeTTAs, 3);
-            VirtualCall<StatusFn, 12>(keyStatus, 0xffffffffu, 0);
+            ks->SetTypeStatus(kTypeStringSet, 2);
+            ks->SetTypeStatus(kTypeCatalogStrings, 3);
+            ks->SetTypeStatus(kTypeTTAs, 3);
+            ks->SetTypeStatus(0xffffffffu, 0);
         }
     }
 
     cIGZUnknown *packed = nullptr;
-    if (Query(segment, kIidPackedFile, &packed)) {
+    if (InterfaceHelper::Ask(segment, kIidPackedFile, &packed)) {
         As<ifaces::cIGZDBSegmentPackedFile>(packed)->SetMatchFlagA(1);
         As<ifaces::cIGZDBSegmentPackedFile>(packed)->SetMatchFlagB(1);
     }
 
     cIGZUnknown *directory = nullptr;
-    if (Query(segment, kIidDirectoryFiles, &directory)) {
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 28>(directory, 1);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 29>(directory, 1);
+    if (InterfaceHelper::Ask(segment, kIidDirectoryFiles, &directory)) {
+        As<ifaces::cIGZPersistDBSegmentDirectoryFiles>(directory)->SetByteB0(1);
+        static_cast<::cIGZPersistDBSegmentDirectoryFiles *>(directory)->SetMatchResourceZero(true);
         if (type == 3) {
             DirectorySetGroup(directory, kKeyTypeUseA3);
-            if (keyStatus) VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 5>(keyStatus, kKeyTypeUseA3);
+            if (keyStatus) static_cast<cIPersistKeyStatus *>(keyStatus)->SetGroup(kKeyTypeUseA3);
             for (uint32_t i = 0; i < sizeof(kTemplateExtensionTypes) / sizeof(kTemplateExtensionTypes[0]); ++i) {
-                cRZString extension;
-                extension.Construct(GameAddress<const char>(kTextTemplateExtensions + 4 * i));
+                cRZString extension(kTemplateExtensions[i]);
                 DirectoryAddExtension(directory, kTemplateExtensionTypes[i], &extension);
-                extension.Destruct();
             }
-            // 0x1f5f80 (thiscall, original): cTSSceneGraphFileNameToResKeyConverter's constructor (8 bytes, count 0).
-            void *converter = OriginalFunction<void *(__thiscall *)(void *), 0x1f5f80>()(::operator new(8));
-            VirtualCall<uint32_t(__thiscall *)(void *, void *), 23>(directory, converter);
+            auto *converter = new cTSSceneGraphFileNameToResKeyConverter();
+            As<ifaces::cIGZPersistDBSegmentDirectoryFiles>(directory)->SetObjectAC(converter);
         } else {
             DirectorySetGroup(directory, group);
-            ScopedDirectoryListing listing(path, system);
-            if (listing->First()) {
+            DirectoryListing listing(path, As<ifaces::cIGZPersistResourceManager>(system));
+            if (listing.First()) {
                 do {
-                    StringStorage entry;
-                    listing->EntryPath(entry.S());
+                    cRZString entry = listing.EntryPath();
                     cRZString extension;
                     extension.Construct();
-                    cRZFileName::SplitInto(entry.S(), nullptr, nullptr, nullptr, &extension);
-                    if (extension.StartsWith(GameAddress<const char>(kTextDot), 1, true)) extension.Erase(0, 1);
+                    cRZFileName::SplitInto(&entry, nullptr, nullptr, nullptr, &extension);
+                    if (extension.StartsWith(kTextDot, 1, true)) extension.Erase(0, 1);
                     DirectoryAddExtension(directory, ExtensionType(extension.ToChar()), &extension);
                     extension.Destruct();
-                    entry.S()->Destruct();
-                } while (listing->Next());
+                } while (listing.Next());
             }
         }
     }
@@ -4329,23 +3859,18 @@ void MakePathKey(cTSPersistSystem *system, cRZString *path, cRZString *key)
     system->MakePathKey(path, key);
 }
 
-// The node of `key` in mMap178 or mMap198, or null.
-PathSegmentNode *FindPathSegment(cGZPersistHashMap &map, cRZString &key)
+// The entry of `key` in mMap178 or mMap198, or null.
+Segment *FindPathSegment(KeptSegmentLookup &map, cRZString &key)
 {
-    StdHashTable &table = HashTable(map);
-    StdHashFindResult found{};
-    table.FindStringAt12(&found, &key, nGZLog::HashChars(key.ToChar()));
-    StdHashNode *node = found.node ? found.node : table.mHead;
-    return node == table.mHead ? nullptr : static_cast<PathSegmentNode *>(node);
+    auto it = map.find(PathKey(key));
+    return it == map.end() ? nullptr : static_cast<Segment *>(it->second.mObject);
 }
 
 // cRZString::CompareTo against a literal (a temporary cRZString, as the original builds one).
 int32_t CompareToText(const cRZString &text, const char *literal)
 {
-    cRZString other;
-    other.Construct(literal);
+    cRZString other(literal);
     const int32_t order = text.CompareTo(*other.AsInterface(), false);
-    other.Destruct();
     return order;
 }
 
@@ -4353,13 +3878,11 @@ int32_t CompareToText(const cRZString &text, const char *literal)
 bool IsExcludedFolder(const StringList *category, const cRZString &name)
 {
     cRZString lowered;
-    lowered.Construct();
     lowered.mString.assign(name.mString.data(), name.mString.size());
     reinterpret_cast<cRZStringHelpers *>(&lowered)->LowerCase(); // 0x1ad167, ours
     StringListNode *node = category->head->next;
     for (; node != category->head; node = node->next)
         if (node->text.mString == lowered.mString) break;
-    lowered.Destruct();
     return node != category->head;
 }
 
@@ -4371,7 +3894,7 @@ bool IsWantedFile(const StringList *onlyFiles, const cRZString &name, const cRZS
         cRZString candidate;
         candidate.Construct();
         candidate.mString.assign(joined.data(), joined.size());
-        const char *listed = VirtualCall<const char *(__thiscall *)(void *), 5>(&node->text);
+        const char *listed = node->text.AsInterface()->ToChar();
         const int differs = _stricmp(listed, candidate.ToChar());
         candidate.Destruct();
         if (differs == 0) return true;
@@ -4383,28 +3906,13 @@ bool IsWantedFile(const StringList *onlyFiles, const cRZString &name, const cRZS
 // and id ranges filled in (as the primary's AddSegment does for a new one).
 void RelistSegment(cTSPersistSystem *system, Segment *segment, uint8_t writable)
 {
-    Segment **last = system->mSegmentsEnd;
-    if (last != system->mSegmentsCap) {
-        *last = segment;
-        AddRefIf(segment);
-        ++system->mSegmentsEnd;
-    } else {
-        Segment *held = segment;
-        reinterpret_cast<ServiceRefVector *>(&system->mSegmentsBegin)->InsertGrown(reinterpret_cast<void **>(last), reinterpret_cast<void **>(&held));
-    }
+    PushSegment(system->mSegments, segment);
     cRZString path;
     path.Construct();
     segment->GetPath(&path);
     cRZFileName::NormaliseSeparators(&path, '\\');
     reinterpret_cast<cRZStringHelpers *>(&path)->LowerCase();
-    NamedSegmentEntry entry;
-    entry.path.Construct();
-    entry.path.mString.assign(path.mString.data(), path.mString.size());
-    entry.segment = segment;
-    void *inserted = nullptr;
-    // 0x1d84b0 (thiscall on the map, ret 8, original): mNamedMap's emplace.
-    OriginalFunction<void *(__thiscall *)(void *, void **, NamedSegmentEntry *), 0x1d84b0>()(&system->mNamedMap, &inserted, &entry);
-    entry.path.Destruct();
+    system->mNamedMap.emplace(PathKey(path), segment);
     segment->AutoOpen(1, writable);
     // 0x1e9b50 and 0x1e97b0 (thiscall on the primary, ret 4, original): the segment's groups into mSegmentsByGroup, and its
     // group list into mSegmentIdRanges.
@@ -4419,37 +3927,32 @@ void CreateContentSegment(cTSPersistSystem *system, cRZString *path, cRZString *
                           uint8_t writable, RefPtrVector *out)
 {
     cIGZUnknown *created = nullptr;
-    void *com = GetDirectorFrameworkObject();
+    cIGZCOM *com = GZCOM();
     // The original tests al (the interface table types the result as a dword).
-    if (static_cast<uint8_t>(As<ifaces::cIGZCOM>(com)->GetClassObject(classId, kIidKeyStatus, &created))) {
-        auto segmentOf = [&created]() { return static_cast<Segment *>(VirtualCall<void *(__thiscall *)(void *), 3>(created)); };
+    if (static_cast<uint8_t>(com->GetClassObject(classId, kIidKeyStatus, &created))) {
+        auto segmentOf = [&created]() {
+            return reinterpret_cast<Segment *>(As<ifaces::cIGZDBSegmentPackedFile>(created)->AsPersistDBSegment());
+        };
         Segment *segment = segmentOf();
-        const uint32_t cache = VirtualCall<uint32_t(__thiscall *)(void *), 47>(system);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 17>(segment, cache); // SetSegmentCache
+        segment->SetSegmentCache(As<ifaces::cIGZPersistResourceManager>(system)->GetDefaultSegment());
         // Ours (lane FL): sets the segment up for the path (0x1e7230).
         system->SetUpSegment(path, name, mode, type, segment);
-        // 0x1dab60 (__cdecl, original): the packed file's three standard key filters.
-        if (type == 1) OriginalFunction<void(__cdecl *)(void *), 0x1dab60>()(created);
-        if (VirtualCall<uint8_t(__thiscall *)(void *), 3>(segmentOf())) { // Init
-            VirtualCall<uint32_t(__thiscall *)(void *, void *), 27>(system, segment); // the primary's AddSegment
+        if (type == 1) InstallSegmentKeyTranslations(created);
+        if (segmentOf()->Init()) {
+            As<ifaces::cIGZPersistResourceManager>(system)->AddSegment(segment);
             segment->AutoOpen(1, writable);
             cRZString key;
-            key.Construct();
             MakePathKey(system, path, &key);
-            EmplaceResult<PathSegmentNode> kept{};
-            // 0x1d7df0 (thiscall on the table, ret 8, original): mMap198's try_emplace (a null segment when new).
-            OriginalFunction<void *(__thiscall *)(void *, EmplaceResult<PathSegmentNode> *, cRZString *), 0x1d7df0>()(&system->mMap198, &kept, &key);
-            Segment *&slot = kept.node->segment;
-            Segment *previous = slot;
+            CountedRef &kept = system->mMap198[PathKey(key)];
+            void *previous = kept.mObject;
             if (segment != previous) {
                 segment->AddRef();
-                slot = segment;
-                if (previous) previous->Release();
+                kept.mObject = segment;
+                if (previous) static_cast<Segment *>(previous)->Release();
             }
-            key.Destruct();
         }
         if (out) {
-            Segment *held = segment;
+            void *const held = segment;
             segment->AddRef();
             void **last = out->mLast;
             if (last != out->mEnd) {
@@ -4457,7 +3960,7 @@ void CreateContentSegment(cTSPersistSystem *system, cRZString *path, cRZString *
                 segment->AddRef();
                 out->mLast = last + 1;
             } else {
-                out->EmplaceReallocate(last, reinterpret_cast<void *const *>(&held));
+                out->EmplaceReallocate(last, &held);
             }
             segment->Release();
         }
@@ -4470,9 +3973,7 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
                       RefPtrVector *out, StringList *onlyFiles)
 {
     cTSPersistSystem *system = primary;
-    StringStorage entryStorage;
-    cRZString &entry = *entryStorage.S();
-    listing->EntryPath(&entry);
+    cRZString entry = listing->EntryPath();
     for (char &c : entry.mString)
         if (c == '\\') c = '/';
     cRZString name, extension;
@@ -4492,8 +3993,7 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
         } else {
             cRZString sceneGraph;
             sceneGraph.Construct(".sgfiles");
-            // cRZString slot 12, IsEqual(const cIGZString &, bool), through the extension's vtable as the original calls it.
-            bool isTemplate = VirtualCall<uint8_t(__thiscall *)(void *, const cIGZString *, uint32_t), 12>(&extension, sceneGraph.AsInterface(), 0) != 0;
+            bool isTemplate = extension.AsInterface()->IsEqual(*sceneGraph.AsInterface(), false);
             sceneGraph.Destruct();
             if (!isTemplate && !recursive && extension.mString.empty()) {
                 for (const char *folder : kTemplateFolderNames) {
@@ -4519,24 +4019,20 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
         lowerName();
         type = 1;
         classId = kClassPackedFile;
-        cRZFile file;
-        file.Construct(*entry.AsInterface());
+        cRZFile file(*entry.AsInterface());
         writable = file.Open(2, 2, 1);
-        file.Destruct();
     }
 
     if (type) {
-        ++system->mFieldB8[type];
+        ++system->mContentFolderCounts[type];
         Segment *kept = nullptr;
         {
             cRZString key;
-            key.Construct();
             MakePathKey(system, &entry, &key);
-            if (PathSegmentNode *node = FindPathSegment(system->mMap178, key)) {
-                kept = node->segment;
+            if (Segment *found = FindPathSegment(system->mMap178, key)) {
+                kept = found;
                 kept->AddRef();
             }
-            key.Destruct();
         }
         if (kept) {
             RelistSegment(system, kept, writable);
@@ -4553,7 +4049,6 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
     }
     extension.Destruct();
     name.Destruct();
-    entry.Destruct();
 }
 
 } // namespace
@@ -4565,7 +4060,7 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
 // directory segment (type 2); a ".sgfiles" folder, a "Thumbnails" folder, or at the top level (`recursive` 0) a folder
 // without extension named CASFace / LightRigs / Objects / Sims / Textures a template directory (type 3); folders of
 // types 2 and 3 get a trailing '/' and are writable. Any other folder is opened recursively when `recursive` is set,
-// unless its lowercased name is in the `category` list (std::list<cRZString>*). For each segment entry: mFieldB8[type]
+// unless its lowercased name is in the `category` list (std::list<cRZString>*). For each segment entry: mContentFolderCounts[type]
 // counts it; a segment kept in mMap178 under the path's key (0x1e6e80) is listed again (the segment vector, mNamedMap
 // by its lowercased path, AutoOpen(1, writable), 0x1e9b50, 0x1e97b0); a key already in mMap198 is skipped; else, when
 // `onlyFiles` (std::list<cRZString>*) is null or names "name + extension" (_stricmp), a new segment is created through
@@ -4574,12 +4069,12 @@ void OpenContentEntry(cTSPersistSystem *primary, DirectoryListing *listing, uint
 // mMap198; it is appended to `out` (std::vector of counted segments) when given. Returns 1.
 uint8_t cTSPersistSystem::OpenContentFolder(uint32_t mode, cRZString *path, uint32_t recursive, void *category, void *out, void *onlyFiles)
 {
-    ScopedDirectoryListing listing(path, this);
-    if (listing->First()) {
+    DirectoryListing listing(path, As<ifaces::cIGZPersistResourceManager>(this));
+    if (listing.First()) {
         do {
-            OpenContentEntry(this, listing.Get(), mode, static_cast<uint8_t>(recursive), static_cast<StringList *>(category), static_cast<RefPtrVector *>(out),
+            OpenContentEntry(this, &listing, mode, static_cast<uint8_t>(recursive), static_cast<StringList *>(category), static_cast<RefPtrVector *>(out),
                              static_cast<StringList *>(onlyFiles));
-        } while (listing->Next());
+        } while (listing.Next());
     }
     return 1;
 }
@@ -4617,24 +4112,24 @@ void __fastcall cTSPersistSystemAdapters::StopBackgroundOpen(cITSPersistSystem *
     [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::StopBackgroundOpen();
 }
 
-uint8_t __fastcall cTSPersistSystemAdapters::vf56(cTSPersistSystem *face, void *)
+uint8_t __fastcall cTSPersistSystemAdapters::CheckCommandLine(cTSPersistSystem *face, void *)
 {
-    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::vf56();
+    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::CheckCommandLine();
 }
 
-uint32_t __fastcall cTSPersistSystemAdapters::vf3(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t iid, uint32_t out, uint32_t a4, uint32_t a5)
+cGZRawBool __fastcall cTSPersistSystemAdapters::PrimaryGetResource(cIGZPersistResourceManager *face, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5)
 {
-    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::vf3(key, iid, out, a4, a5);
+    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::GetResource(key, riid, out, a4, a5);
 }
 
-uint8_t __fastcall cTSPersistSystemAdapters::vf49(cIGZPersistResourceManager *face, void *, uint32_t a1, uint32_t a2, uint32_t a3)
+uint8_t __fastcall cTSPersistSystemAdapters::FindCachedResource(cIGZPersistResourceManager *face, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out)
 {
-    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::vf49(a1, a2, a3);
+    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::FindCachedResource(key, riid, out);
 }
 
-uint8_t __fastcall cTSPersistSystemAdapters::vf52(cIGZPersistResourceManager *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+uint8_t __fastcall cTSPersistSystemAdapters::LoadResource(cIGZPersistResourceManager *face, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5, cIGZPersistDBSegment *segment)
 {
-    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::vf52(a1, a2, a3, a4, a5, a6);
+    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::LoadResource(key, riid, out, a4, a5, segment);
 }
 
 void __fastcall cTSPersistSystemAdapters::ClearSpeculativeLoader(cTSPersistSystem *face, void *)
@@ -4647,22 +4142,22 @@ void __fastcall cTSPersistSystemAdapters::SetKeyedObject(cITSPersistSystem *face
     [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::SetKeyedObject(key, object);
 }
 
-uint8_t __fastcall cTSPersistSystemAdapters::vf168_56(cITSPersistSystem *face, void *, void *record)
+uint8_t __fastcall cTSPersistSystemAdapters::SaveSegmentResourceNames(cITSPersistSystem *face, void *, void *record)
 {
-    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::vf168_56(record);
+    [[msvc::forceinline_calls]] return static_cast<cTSPersistSystem *>(face)->cTSPersistSystem::SaveSegmentResourceNames(record);
 }
 
 
 // 0x1e8b80 (123 B; thiscall, ret 4, `this` unused): a path in key form, in place: every character through the CRT's
-// tolower (signed char, as the original passes it), a backslash then made a slash; then one trailing slash dropped. The
-// loop runs over the size read before it.
+// tolower, a backslash then made a slash; then one trailing slash dropped. The loop runs over the size read before it.
+// The original passes tolower the signed char; the C locale leaves bytes from 0x80 unchanged either way.
 void cTSPersistSystem::NormalisePath(cRZString *path)
 {
     std::string &text = path->mString;
     const size_t size = text.size();
     for (size_t i = 0; i < size; ++i) {
         char &c = text[i];
-        c = static_cast<char>(std::tolower(static_cast<signed char>(c)));
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (c == '\\') c = '/';
     }
     if (!text.empty() && text.back() == '/') text.pop_back();
@@ -4682,33 +4177,27 @@ void cTSPersistSystem::MakePathKey(const cRZString *path, cRZString *key)
     NormalisePath(key);
 
     cRZString userDir;
-    userDir.Construct();
-    appinit::CommonImplSlot4(0x2bcfce83, reinterpret_cast<uint32_t>(&userDir), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionText(0x2bcfce83, &userDir, 1, 0, 0xffffffffu);
     NormalisePath(&userDir);
     if (key->mString.compare(0, userDir.mString.size(), userDir.mString.c_str()) == 0) {
         key->mString.replace(0, userDir.mString.size(), "%UserDataDir%", 13);
     } else {
         const uint32_t highest = appinit::HighestOptionBit();
         cRZString gameDir;
-        gameDir.Construct();
         for (uint32_t bit = 0; bit <= highest; ++bit) {
             const uint32_t answered =
-                appinit::CommonImplSlot4(appinit::kOptionQueryId, reinterpret_cast<uint32_t>(&gameDir), 1, 0, 1u << bit);
+                appinit::GetAppOptionText(appinit::kOptionQueryId, &gameDir, 1, 0, 1u << bit);
             if (static_cast<uint8_t>(answered) == 0) continue;
             NormalisePath(&gameDir);
             const std::string &game = gameDir.mString;
             const std::string &text = key->mString;
             if (text.size() < game.size() || std::memcmp(text.data(), game.data(), game.size()) != 0) continue;
-            cRZString name;
-            name.Construct("%GameDataDir%");
+            cRZString name("%GameDataDir%");
             if (bit != 0) name.Sprintf("%%GameDataDir%d%%", bit);
             key->mString.replace(0, game.size(), name.mString.c_str(), std::strlen(name.mString.c_str()));
-            name.Destruct();
             break;
         }
-        gameDir.Destruct();
     }
-    userDir.Destruct();
 }
 
 namespace {
@@ -4757,27 +4246,18 @@ static_assert(sizeof(CountedSegment) == 4, "counted segment");
 struct GatherContext {
     cTSPersistSystem *system;
     uint32_t group;
-    GroupSegmentList *list;
+    CountedServiceVector *list;
 };
 
 // 0x1e9710 (154 B, __cdecl; the callback FillInSegments gives slot 37): when the ITS face's slot 30 (0x78) answers for
-// (segment, group), the segment is appended to the list (counted; ServiceRefVector::InsertGrown when full) under a held
+// (segment, group), the segment is appended to the list (counted; allocator service) under a held
 // reference. Always 1, so the walk goes on.
 uint8_t __cdecl GatherGroupSegment(Segment *segment, GatherContext *context)
 {
     void *its = reinterpret_cast<uint8_t *>(context->system) + 0xa8;
-    if (!VirtualCall<uint8_t(__thiscall *)(void *, Segment *, uint32_t), 30>(its, segment, context->group)) return 1;
-    Segment *held = segment;
-    if (held) held->AddRef();
-    GroupSegmentList *list = context->list;
-    Segment **last = list->last;
-    if (last == list->end) {
-        reinterpret_cast<ServiceRefVector *>(list)->InsertGrown(reinterpret_cast<void **>(last), reinterpret_cast<void **>(&held));
-    } else {
-        *last = segment;
-        if (segment) segment->AddRef();
-        ++list->last;
-    }
+    if (!As<ifaces::cITSPersistSystem>(its)->SegmentHasGroup(segment, context->group)) return 1;
+    if (segment) segment->AddRef();
+    PushSegment(*context->list, segment);
     if (segment) segment->Release();
     return 1;
 }
@@ -4791,12 +4271,11 @@ uint8_t __cdecl GatherGroupSegment(Segment *segment, GatherContext *context)
 // Returns the list.
 void *cTSPersistSystem::FillInSegments(uint32_t group)
 {
-    GroupSegmentList &list = reinterpret_cast<GroupSegmentLookup &>(mSegmentsByGroup).try_emplace(group).first->second;
+    CountedServiceVector &list = mSegmentsByGroup.try_emplace(group).first->second;
     GatherContext context{this, group, &list};
-    VirtualCall<uint8_t(__thiscall *)(void *, uint8_t(__cdecl *)(Segment *, GatherContext *), GatherContext *), 37>(this,
-        &GatherGroupSegment, &context);
-    auto *first = reinterpret_cast<CountedSegment *>(list.first);
-    auto *last = reinterpret_cast<CountedSegment *>(list.last);
+    this->ForEachSegment(reinterpret_cast<cGZPersistSegmentPredicate>(&GatherGroupSegment), Word(&context));
+    auto *first = reinterpret_cast<CountedSegment *>(list.data());
+    auto *last = first + list.size();
     std::stable_sort(first, last, [](const CountedSegment &left, const CountedSegment &right) {
         void *leftFace = nullptr;
         const uint8_t leftPacked = left.segment->QueryInterface(kIidPackedFile, &leftFace);
@@ -4817,21 +4296,21 @@ void *cTSPersistSystem::FillInSegments(uint32_t group)
 void cTSPersistSystem::SaveChangeRecords()
 {
     if (!mHasChangeRecords) return;
-    for (auto &entry : reinterpret_cast<ChangeRecordMap &>(mChangeRecords)) {
+    for (auto &entry : mChangeRecords) {
         ::ChangeRecordSet &records = entry.second;
         if (!records.mChanged) continue;
         const uint32_t key[4] = {0xad1a6720u, 0, entry.first, 0};
         ::cIGZUnknown *record = nullptr;
-        void *store = reinterpret_cast<void *>(mField84);
-        if (VirtualCall<uint8_t(__thiscall *)(void *, const uint32_t *, ::cIGZUnknown **, uint32_t), 22>(store, key, &record, 2)) {
+        void *store = mDefaultSegment;
+        if (As<ifaces::cIGZPersistDBSegment>(store)->OpenRecord(KeyOf(key), &record, 2)) {
             void *stream = nullptr;
             record->QueryInterface(0xc56b8f08, &stream);
-            if (records.Write(stream)) {
-                const uint32_t position = VirtualCall<uint32_t(__thiscall *)(void *), 12>(record);
-                VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 11>(record, position);
-                VirtualCall<uint8_t(__thiscall *)(void *), 6>(record);
+            if (records.Write(static_cast<::cIGZPersistDBSerialRecord *>(stream))) {
+                const uint32_t position = As<ifaces::cIGZPersistDBRecord>(record)->GetPosition();
+                As<ifaces::cIGZPersistDBRecord>(record)->SetSize(position);
+                As<ifaces::cIGZPersistDBRecord>(record)->Close();
             } else {
-                VirtualCall<uint8_t(__thiscall *)(void *), 7>(record);
+                As<ifaces::cIGZPersistDBRecord>(record)->Abort();
             }
             if (stream) static_cast<::cIGZUnknown *>(stream)->Release();
         }
@@ -4846,24 +4325,6 @@ namespace {
 // mMap154 as the game's std::unordered_map instantiation sees it (try_emplace 0x1d7b60): the key a cRZString copied as
 // that function copies it (the text, the cRZString vtable, count 0), hashed with nGZLog::HashChars over its text and
 // compared as std::string; the value PathEntry (the two words at pair+0x20, the vector at pair+0x28).
-struct PathKey {
-    cRZString text;
-    PathKey() { text.Construct(); }
-    PathKey(const PathKey &other)
-    {
-        text.Construct();
-        text.mString.assign(other.text.mString.data(), other.text.mString.size());
-    }
-    PathKey &operator=(const PathKey &) = delete;
-    ~PathKey() { text.Destruct(); }
-};
-static_assert(sizeof(PathKey) == 0x20, "path key");
-struct PathKeyHash {
-    size_t operator()(const PathKey &key) const { return nGZLog::HashChars(key.text.ToChar()); }
-};
-struct PathKeyEqual {
-    bool operator()(const PathKey &left, const PathKey &right) const { return left.text.mString == right.text.mString; }
-};
 using PathEntryLookup = std::unordered_map<PathKey, PathEntry, PathKeyHash, PathKeyEqual>;
 static_assert(sizeof(PathEntryLookup) == sizeof(cGZPersistHashMap), "unordered_map layout");
 static_assert(sizeof(std::pair<const PathKey, PathEntry>) + 8 == 0x3c, "path-entry node 0x3c");
@@ -4877,12 +4338,6 @@ static_assert(sizeof(SegmentGroupsById) == sizeof(cGZPersistHashMap), "unordered
 // destructor 0x1e6a40, the node freed): the value destroyed as the original does (GroupSegments).
 using GroupSegmentErase = std::unordered_map<uint32_t, GroupSegments, IdentityHash>;
 static_assert(sizeof(GroupSegmentErase) == sizeof(cGZPersistHashMap), "unordered_map layout");
-
-// mMap178 / mMap198 as the game's instantiation sees them (operator[] 0x1d7df0, clear 0x1e8d50): the key as mMap154's,
-// the value a counted segment (CountedRef: released before the key is destroyed, as 0x1d9ab0 does).
-using KeptSegmentLookup = std::unordered_map<PathKey, CountedRef, PathKeyHash, PathKeyEqual>;
-static_assert(sizeof(KeptSegmentLookup) == sizeof(cGZPersistHashMap), "unordered_map layout");
-static_assert(sizeof(std::pair<const PathKey, CountedRef>) + 8 == 0x2c, "kept-segment node 0x2c");
 
 // The group of every listed resource key (16-byte keys: type, group, ...) appended in order, with the key's type after
 // it when the group is 0x1c0532fa (the inlined loop of 0x1e9b50 and 0x1e97b0; push_back's growth is 0x1461c0).
@@ -4912,11 +4367,9 @@ void FinishGroups(std::vector<uint32_t> &groups, uint32_t value)
 uint32_t cTSPersistSystem::PathStamp(const cRZString *path)
 {
     cRZString copy;
-    copy.Construct();
     copy.mString.assign(path->mString.data(), path->mString.size());
     NormalisePath(&copy);
     const uint32_t stamp = PathFileTime(copy.AsInterface(), 2);
-    copy.Destruct();
     return stamp ? stamp : 1;
 }
 
@@ -4927,7 +4380,7 @@ void *cTSPersistSystem::ResetPathEntry(const cRZString *path, uint32_t value)
 {
     PathKey key;
     MakePathKey(path, &key.text);
-    PathEntry &entry = reinterpret_cast<PathEntryLookup &>(mMap154).try_emplace(key).first->second;
+    PathEntry &entry = mMap154.try_emplace(key).first->second;
     entry.mWords[0] = PathStamp(path);
     entry.mWords[1] = value;
     entry.mValues.clear();
@@ -4947,30 +4400,27 @@ void cTSPersistSystem::IndexSegmentGroups(void *segment)
     if (mOpeningContent) return;
     uint32_t value = 0;
     void *face = nullptr;
-    if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(segment, 0x3b2271bb, &face))
-        value = VirtualCall<uint32_t(__thiscall *)(void *), 4>(face);
+    if (As<ifaces::cIGZPersistDBSegment>(segment)->QueryInterface(0x3b2271bb, &face))
+        value = As<ifaces::cITSPersistDBSegment>(face)->GetGroup();
 
-    auto &byId = reinterpret_cast<SegmentGroupsById &>(mSegmentIdRanges);
+    auto &byId = mSegmentIdRanges;
     std::vector<uint32_t> *groups;
-    if (byId.find(VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)) == byId.end()) {
+    if (byId.find(As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()) == byId.end()) {
         cRZString path;
-        path.Construct();
-        VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 11>(segment, &path);
+        As<ifaces::cIGZPersistDBSegment>(segment)->GetPath(&path);
         groups = static_cast<std::vector<uint32_t> *>(ResetPathEntry(&path, value));
-        byId[VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)] = groups;
-        path.Destruct();
+        byId[As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()] = groups;
     } else {
-        groups = byId[VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)];
+        groups = byId[As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()];
     }
-    const auto found = byId.find(VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment));
+    const auto found = byId.find(As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID());
 
     ServiceBlockVector keys{};
-    if (VirtualCall<uint32_t(__thiscall *)(void *, ServiceBlockVector *, void *), 19>(segment, &keys, nullptr) != 0)
+    if (As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, nullptr) != 0)
         AppendListedGroups(*groups, keys);
     FinishGroups(*groups, value);
 
-    auto &byGroup = reinterpret_cast<GroupSegmentErase &>(mSegmentsByGroup);
-    for (const uint32_t group : *groups) byGroup.erase(group);
+    for (const uint32_t group : *groups) mSegmentsByGroup.erase(group);
     byId.erase(found);
     keys.FreeBlock();
     ReleaseIf(face);
@@ -4987,21 +4437,19 @@ void cTSPersistSystem::IndexSegmentGroups(void *segment)
 void *cTSPersistSystem::SegmentGroups(void *segment)
 {
     cRZString path;
-    path.Construct();
-    VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 11>(segment, &path);
+    As<ifaces::cIGZPersistDBSegment>(segment)->GetPath(&path);
     uint32_t value = 0;
     void *face = nullptr;
-    if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(segment, 0x3b2271bb, &face))
-        value = VirtualCall<uint32_t(__thiscall *)(void *), 4>(face);
+    if (As<ifaces::cIGZPersistDBSegment>(segment)->QueryInterface(0x3b2271bb, &face))
+        value = As<ifaces::cITSPersistDBSegment>(face)->GetGroup();
 
-    auto &byId = reinterpret_cast<SegmentGroupsById &>(mSegmentIdRanges);
+    auto &byId = mSegmentIdRanges;
     std::vector<uint32_t> *groups = nullptr;
     {
         PathKey key;
         MakePathKey(&path, &key.text);
-        auto &paths = reinterpret_cast<PathEntryLookup &>(mMap154);
-        const auto found = paths.find(key);
-        if (found != paths.end()) {
+        const auto found = mMap154.find(key);
+        if (found != mMap154.end()) {
             PathEntry &entry = found->second;
             const uint32_t stamp = PathStamp(&path);
             if (entry.mWords[0] != stamp && entry.mWords[0] == 0) entry.mWords[0] = stamp;
@@ -5009,40 +4457,36 @@ void *cTSPersistSystem::SegmentGroups(void *segment)
         }
     }
     if (groups) {
-        byId[VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)] = groups;
+        byId[As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()] = groups;
     } else {
         ServiceBlockVector keys{};
-        const bool listed = VirtualCall<uint32_t(__thiscall *)(void *, ServiceBlockVector *, void *), 19>(segment, &keys, nullptr) != 0;
-        if (listed || VirtualCall<uint8_t(__thiscall *)(void *), 7>(segment)) {
+        const bool listed = As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, nullptr) != 0;
+        if (listed || As<ifaces::cIGZPersistDBSegment>(segment)->IsOpen()) {
             groups = static_cast<std::vector<uint32_t> *>(ResetPathEntry(&path, value));
-            byId[VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)] = groups;
+            byId[As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()] = groups;
             if (listed) AppendListedGroups(*groups, keys);
             FinishGroups(*groups, value);
         }
         keys.FreeBlock();
     }
     ReleaseIf(face);
-    path.Destruct();
     return groups;
 }
 
 // 0x1ea760 (534 B; thiscall on the primary): before the content is opened again (OpenContentPaths), every segment of the
 // vector (+0xd4; the end read once) is kept in mMap178 under its path's key (slot 11, MakePathKey; the entry made when
 // absent, its counted segment replaced: AddRef the new, Release the old, nothing when the same). Then the vector is
-// cleared (RefPtrVector::Clear), a non-empty mNamedMap emptied as CloseAllSegments does, and mSegmentsByGroup (0x1e8ce0)
-// and mSegmentIdRanges (0x1e8c00) cleared (std::unordered_map::clear, library code in the image).
+// cleared, and mNamedMap, mSegmentsByGroup and mSegmentIdRanges are cleared.
 void cTSPersistSystem::ParkOpenSegments()
 {
-    auto &kept = reinterpret_cast<KeptSegmentLookup &>(mMap178);
-    for (Segment **it = mSegmentsBegin, **end = mSegmentsEnd; it != end; ++it) {
+    for (CountedRefElement *it = mSegments.data(), *end = it + mSegments.size(); it != end; ++it) {
+        auto *segment = static_cast<Segment *>(it->mObject);
         cRZString path;
-        path.Construct();
-        VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 11>(*it, &path);
-        Segment *segment = *it;
+        segment->GetPath(&path);
         {
             PathKey key;
             MakePathKey(&path, &key.text);
-            CountedRef &entry = kept[key];
+            CountedRef &entry = mMap178[key];
             Segment *old = static_cast<Segment *>(entry.mObject);
             if (segment != old) {
                 if (segment) segment->AddRef();
@@ -5050,91 +4494,52 @@ void cTSPersistSystem::ParkOpenSegments()
                 if (old) old->Release();
             }
         }
-        path.Destruct();
     }
-    reinterpret_cast<RefPtrVector *>(&mSegmentsBegin)->Clear();
-    EmptyNamedMap(mNamedMap);
-    reinterpret_cast<GroupSegmentErase &>(mSegmentsByGroup).clear();
-    reinterpret_cast<SegmentGroupsById &>(mSegmentIdRanges).clear();
+    mSegments.clear();
+    mNamedMap.clear();
+    mSegmentsByGroup.clear();
+    mSegmentIdRanges.clear();
 }
 
 // 0x1e9eb0 (730 B; thiscall on the primary): after the content is opened (the end of OpenContentPaths), every segment
 // kept in mMap178 (in table order) that the vector (+0xd4) does not hold again is listed again: the ITS face's slot 31
-// (GetSegmentPath) with a scratch string, a counted push_back onto the vector (a held reference around it;
-// ServiceRefVector::InsertGrown when full), mNamedMap's emplace (0x1d84b0, original) of its path (slot 11) with
-// backslashes and lowercased, then IndexSegmentGroups and SegmentGroups. Then mMap178 and mMap198 are cleared
-// (0x1e8d50: std::unordered_map::clear, library code; each segment released, then its key destroyed).
+// (GetSegmentPath) with a scratch string, a counted push_back onto the vector (a held reference around it), mNamedMap's
+// emplace of its path (slot 11) with backslashes and lowercased, then IndexSegmentGroups and SegmentGroups. Then mMap178
+// and mMap198 are cleared.
 void cTSPersistSystem::RelistParkedSegments()
 {
-    auto &kept = reinterpret_cast<KeptSegmentLookup &>(mMap178);
-    for (auto &entry : kept) {
+    for (auto &entry : mMap178) {
         auto *segment = static_cast<Segment *>(entry.second.mObject);
-        if (std::find(mSegmentsBegin, mSegmentsEnd, segment) != mSegmentsEnd) continue;
+        const bool alreadyListed = std::find_if(mSegments.begin(), mSegments.end(),
+                                                [segment](const CountedRefElement &elem) { return elem.mObject == segment; }) !=
+                                   mSegments.end();
+        if (alreadyListed) continue;
         cRZString scratch;
-        scratch.Construct();
-        VirtualCall<uint8_t(__thiscall *)(void *, Segment *, cRZString *), 31>(ITSFace(), segment, &scratch);
-        Segment *held = segment;
-        if (held) held->AddRef();
-        Segment **last = mSegmentsEnd;
-        if (last != mSegmentsCap) {
-            *last = segment;
-            if (segment) segment->AddRef();
-            ++mSegmentsEnd;
-        } else {
-            reinterpret_cast<ServiceRefVector *>(&mSegmentsBegin)->InsertGrown(reinterpret_cast<void **>(last), reinterpret_cast<void **>(&held));
-        }
+        As<ifaces::cITSPersistSystem>(ITSFace())->GetSegmentPath(segment, &scratch);
+        if (segment) segment->AddRef();
+        PushSegment(mSegments, segment);
         if (segment) segment->Release();
 
         cRZString path;
         path.Construct();
-        VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 11>(segment, &path);
+        As<ifaces::cIGZPersistDBSegment>(segment)->GetPath(&path);
         cRZFileName::NormaliseSeparators(&path, '\\');
         reinterpret_cast<cRZStringHelpers *>(&path)->LowerCase();
-        NamedSegmentEntry named;
-        named.path.Construct();
-        named.path.mString.assign(path.mString.data(), path.mString.size());
-        named.segment = segment;
-        void *inserted = nullptr;
-        OriginalFunction<void *(__thiscall *)(void *, void **, NamedSegmentEntry *), 0x1d84b0>()(&mNamedMap, &inserted, &named);
-        named.path.Destruct();
+        mNamedMap.emplace(PathKey(path), static_cast<Segment *>(segment));
         IndexSegmentGroups(segment);
         SegmentGroups(segment);
         path.Destruct();
-        scratch.Destruct();
     }
-    kept.clear();
-    reinterpret_cast<KeptSegmentLookup &>(mMap198).clear();
+    mMap178.clear();
+    mMap198.clear();
 }
 
 namespace {
 
-// The resource names (+0x1b8) with the innermost value counted, as the image's tree code treats it (0x1d5a10, the
-// innermost map's subtree erase, releases each string): layout-identical to ResourceNames above.
-struct CountedName {
-    cRZString *text = nullptr;
-    ~CountedName()
-    {
-        if (text) VirtualCall<uint32_t(__thiscall *)(void *), 2>(text);
-    }
-};
-using OwnedNamesByKey = std::map<std::pair<uint32_t, uint32_t>, CountedName>;
-using OwnedNamesByType = std::map<uint32_t, OwnedNamesByKey>;
-using OwnedNames = std::map<uint32_t, OwnedNamesByType>;
-static_assert(sizeof(OwnedNames) == sizeof(ResourceNames) && sizeof(CountedName) == sizeof(cRZString *), "names layout");
-
 // The resource key that holds a segment's names of one type: {0x4e6d6150, 0x52737256, type, 0}.
 constexpr uint32_t kNameMapType = 0x4e6d6150, kNameMapGroup = 0x52737256;
 
-// cGZPersistResourceKeyFilterByTypeAndGroup (16 bytes, game vtable 0xda5d08): accepts the keys of one type and group.
-// Made as 0x1e8fd0 makes it inline (count 0), then AddRef'd through its vtable.
-struct TypeGroupKeyFilter {
-    static constexpr uint32_t kVTable = 0xda5d08;
-    const void *mVTable;
-    uint32_t mRefCount;
-    uint32_t mType;
-    uint32_t mGroup;
-};
-static_assert(sizeof(TypeGroupKeyFilter) == 0x10, "type-and-group key filter layout");
+using ts::TypeGroupKeyFilter;
 
 } // namespace
 
@@ -5149,18 +4554,13 @@ static_assert(sizeof(TypeGroupKeyFilter) == 0x10, "type-and-group key filter lay
 // freed (FreeBlock).
 uint8_t cTSPersistSystem::LoadResourceNames(void *segment)
 {
-    auto &names = reinterpret_cast<OwnedNames &>(mTreeHead);
-    OwnedNamesByType &types = names[VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment)];
+    OwnedNamesByType &types = mResourceNames[As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID()];
     types.clear();
     ServiceBlockVector keys{};
-    auto *filter = static_cast<TypeGroupKeyFilter *>(::operator new(sizeof(TypeGroupKeyFilter)));
-    filter->mRefCount = 0;
-    filter->mVTable = GameAddress(TypeGroupKeyFilter::kVTable);
-    filter->mType = kNameMapType;
-    filter->mGroup = kNameMapGroup;
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(filter);
+    auto *filter = new TypeGroupKeyFilter(kNameMapType, kNameMapGroup);
+    As<ifaces::cIGZPersistResourceKeyFilter>(filter)->AddRef();
     uint8_t result = 0;
-    if (VirtualCall<uint32_t(__thiscall *)(void *, ServiceBlockVector *, void *), 19>(segment, &keys, filter) != 0) {
+    if (As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, As<ifaces::cIGZPersistResourceKeyFilter>(filter)) != 0) {
         result = 1;
         const auto *first = static_cast<const ListedKey *>(keys.mFirst);
         const size_t count = static_cast<size_t>(static_cast<const ListedKey *>(keys.mLast) - first);
@@ -5168,7 +4568,7 @@ uint8_t cTSPersistSystem::LoadResourceNames(void *segment)
             const ListedKey &key = first[i];
             ::cIGZUnknown *record = nullptr;
             void *stream = nullptr;
-            if (!VirtualCall<uint8_t(__thiscall *)(void *, const ListedKey *, ::cIGZUnknown **, uint32_t), 22>(segment, &key, &record, 1) ||
+            if (!As<ifaces::cIGZPersistDBSegment>(segment)->OpenRecord(reinterpret_cast<const ::cGZPersistResourceKey *>(&key), &record, 1) ||
                 !record->QueryInterface(0xc56b8f08, &stream)) {
                 ReleaseIf(stream);
                 ReleaseIf(record);
@@ -5177,30 +4577,31 @@ uint8_t cTSPersistSystem::LoadResourceNames(void *segment)
             }
             OwnedNamesByKey &byKey = types[key.instance];
             uint32_t listed = 0;
-            VirtualCall<uint8_t(__thiscall *)(void *, uint32_t *), 13>(stream, &listed);
+            auto *fields = As<ifaces::cIGZPersistDBSerialRecord>(stream);
+            fields->GetFieldUint32(&listed);
             for (uint32_t n = 0; n < listed; ++n) {
                 auto *text = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
                 text->Construct();
-                VirtualCall<uint32_t(__thiscall *)(void *), 1>(text);
+                As<::cIGZUnknown>(text)->AddRef();
                 uint32_t group = 0, instance = 0;
-                VirtualCall<uint8_t(__thiscall *)(void *, uint32_t *), 13>(stream, &group);
-                VirtualCall<uint8_t(__thiscall *)(void *, uint32_t *), 13>(stream, &instance);
-                VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 24>(stream, text);
+                fields->GetFieldUint32(&group);
+                fields->GetFieldUint32(&instance);
+                fields->GetFieldString(text);
                 CountedName &slot = byKey[std::make_pair(group, instance)];
                 cRZString *const old = slot.text;
                 if (text != old) {
-                    VirtualCall<uint32_t(__thiscall *)(void *), 1>(text);
+                    As<::cIGZUnknown>(text)->AddRef();
                     slot.text = text;
-                    if (old) VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
+                    if (old) As<::cIGZUnknown>(old)->Release();
                 }
-                VirtualCall<uint32_t(__thiscall *)(void *), 2>(text);
+                As<::cIGZUnknown>(text)->Release();
             }
-            VirtualCall<uint8_t(__thiscall *)(void *), 6>(record);
+            As<ifaces::cIGZPersistDBRecord>(record)->Close();
             ReleaseIf(stream);
             ReleaseIf(record);
         }
     }
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(filter);
+    As<ifaces::cIGZPersistResourceKeyFilter>(filter)->Release();
     keys.FreeBlock();
     return result;
 }
@@ -5212,30 +4613,30 @@ uint8_t cTSPersistSystem::LoadResourceNames(void *segment)
 // record closed (slot 6), both released. Then the ITS face's slot 45 (RegisterSegment) with the segment, and 1.
 uint8_t cTSPersistSystem::SaveResourceNames(void *segment)
 {
-    auto &names = reinterpret_cast<OwnedNames &>(mTreeHead);
-    const auto found = names.find(VirtualCall<uint32_t(__thiscall *)(void *), 15>(segment));
-    if (found == names.end()) return 1;
+    const auto found = mResourceNames.find(As<ifaces::cIGZPersistDBSegment>(segment)->GetSegmentID());
+    if (found == mResourceNames.end()) return 1;
     for (auto &type : found->second) {
         const uint32_t key[4] = {kNameMapType, kNameMapGroup, type.first, 0};
         ::cIGZUnknown *record = nullptr;
         void *stream = nullptr;
-        if (!VirtualCall<uint8_t(__thiscall *)(void *, const uint32_t *, ::cIGZUnknown **), 23>(segment, key, &record) ||
+        if (!As<ifaces::cIGZPersistDBSegment>(segment)->CreateNewRecord(KeyOf(key), &record) ||
             !record->QueryInterface(0xc56b8f08, &stream)) {
             ReleaseIf(stream);
             ReleaseIf(record);
             return 0;
         }
-        VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 37>(stream, static_cast<uint32_t>(type.second.size()));
+        auto *fields = As<ifaces::cIGZPersistDBSerialRecord>(stream);
+        fields->SetFieldUint32(static_cast<uint32_t>(type.second.size()));
         for (auto &name : type.second) {
-            VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 37>(stream, name.first.first);
-            VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 37>(stream, name.first.second);
-            VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 48>(stream, name.second.text);
+            fields->SetFieldUint32(name.first.first);
+            fields->SetFieldUint32(name.first.second);
+            fields->SetFieldString(name.second.text);
         }
-        VirtualCall<uint8_t(__thiscall *)(void *), 6>(record);
+        As<ifaces::cIGZPersistDBRecord>(record)->Close();
         ReleaseIf(stream);
         ReleaseIf(record);
     }
-    VirtualCall<uint8_t(__thiscall *)(void *, void *), 45>(ITSFace(), segment);
+    As<ifaces::cITSPersistSystem>(ITSFace())->RegisterSegment(static_cast<Segment *>(segment));
     return 1;
 }
 
@@ -5252,48 +4653,45 @@ void cTSPersistSystem::SaveGroupMap()
 {
     cRZString folder;
     folder.Construct();
-    appinit::CommonImplSlot4(0x2bcfce83, Word(&folder), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionText(0x2bcfce83, &folder, 1, 0, 0xffffffffu);
     cRZFileName file;
-    file.ConstructEmpty();
-    OriginalFunction<void *(__thiscall *)(cRZFileName *, const cRZString *, uint32_t), 0x1c8a65>()(&file, &folder, 0);
+    file.SetDrivePath(&folder, false);
     cRZString name;
     name.Construct("Groups.cache");
-    OriginalFunction<void *(__thiscall *)(cRZFileName *, const cRZString *, uint32_t), 0x1c8b5f>()(&file, &name, 0);
+    file.SetFileName(&name, false);
     name.Destruct();
     const uint32_t key[4] = {0x54535053, 1, 1, 0};
-    VirtualCall<void *(__thiscall *)(void *), 21>(reinterpret_cast<void *>(RZGetGlobal10C9378())); // CommandLine, unused
+    RZFramework()->CommandLine(); // CommandLine, unused
     ::cIGZUnknown *packed = nullptr;
-    void *director = GetDirectorFrameworkObject();
-    if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, ::cIGZUnknown **), 3>(director, 0x86d4a89, 0x656b8f0c, &packed)) {
+    cIGZCOM *director = GZCOM();
+    if (static_cast<uint8_t>(director->GetClassObject(0x86d4a89, 0x656b8f0c, &packed))) {
         StringStorage full; // GetFullPath constructs it
-        VirtualCall<uint8_t(__thiscall *)(void *, cRZString *), 12>(packed, file.GetFullPath(full.S()));
+        As<ifaces::cIGZPersistDBSegment>(packed)->SetPath(file.GetFullPath(full.S()));
         full.S()->Destruct();
-        VirtualCall<uint8_t(__thiscall *)(void *), 3>(packed);
-        if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, uint32_t), 5>(packed, 1, 1)) {
+        As<ifaces::cIGZPersistDBSegment>(packed)->Init();
+        if (As<ifaces::cIGZPersistDBSegment>(packed)->Open(1, 1)) {
             ::cIGZUnknown *record = nullptr;
-            if (VirtualCall<uint8_t(__thiscall *)(void *, const uint32_t *, ::cIGZUnknown **, uint32_t), 22>(packed, key, &record, 3)) {
+            if (As<ifaces::cIGZPersistDBSegment>(packed)->OpenRecord(KeyOf(key), &record, 3)) {
                 void *stream = nullptr;
                 record->QueryInterface(0xc56b8f08, &stream);
-                using SetU32 = uint8_t(__thiscall *)(void *, uint32_t);
-                VirtualCall<SetU32, 37>(stream, 5);
-                auto &paths = reinterpret_cast<PathEntryLookup &>(mMap154);
-                VirtualCall<SetU32, 37>(stream, static_cast<uint32_t>(paths.size()));
-                for (auto &entry : paths) {
-                    VirtualCall<uint8_t(__thiscall *)(void *, const cRZString *), 48>(stream, &entry.first.text);
-                    VirtualCall<SetU32, 37>(stream, entry.second.mWords[0]);
-                    VirtualCall<SetU32, 37>(stream, entry.second.mWords[1]);
-                    VirtualCall<SetU32, 37>(stream, static_cast<uint32_t>(entry.second.mValues.size()));
-                    for (const uint32_t value : entry.second.mValues) VirtualCall<SetU32, 37>(stream, value);
+                auto *fields = As<ifaces::cIGZPersistDBSerialRecord>(stream);
+                fields->SetFieldUint32(5);
+                fields->SetFieldUint32(static_cast<uint32_t>(mMap154.size()));
+                for (auto &entry : mMap154) {
+                    fields->SetFieldString(const_cast<cRZString *>(&entry.first.text));
+                    fields->SetFieldUint32(entry.second.mWords[0]);
+                    fields->SetFieldUint32(entry.second.mWords[1]);
+                    fields->SetFieldUint32(static_cast<uint32_t>(entry.second.mValues.size()));
+                    for (const uint32_t value : entry.second.mValues) fields->SetFieldUint32(value);
                 }
-                VirtualCall<uint8_t(__thiscall *)(void *), 6>(record);
+                As<ifaces::cIGZPersistDBRecord>(record)->Close();
                 ReleaseIf(stream);
             }
-            VirtualCall<uint8_t(__thiscall *)(void *), 9>(packed);
+            As<ifaces::cIGZPersistDBSegment>(packed)->Close();
             ReleaseIf(record);
         }
     }
     ReleaseIf(packed);
-    file.Destruct();
     folder.Destruct();
 }
 
@@ -5325,19 +4723,19 @@ struct HeldSegment {
 uint32_t __stdcall cTSPersistSystem::BackgroundOpenThread(void *argument)
 {
     auto *system = static_cast<cTSPersistSystem *>(argument);
-    void *its = system->ITSFace();
-    using AddPathsFn = uint8_t(__thiscall *)(void *, uint32_t, const char *);
-    VirtualCall<AddPathsFn, 44>(its, 0xf00, GameAddress<const char>(0xda66b4));
-    VirtualCall<AddPathsFn, 44>(its, 0xf00, GameAddress<const char>(0xda66c0));
-    VirtualCall<AddPathsFn, 44>(its, 0xf00, GameAddress<const char>(0xda66cc));
-    VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 43>(its, 0xffff00ffu);
+    auto *its = As<ifaces::cITSPersistSystem>(system->ITSFace());
+    its->AddCategoryPath(0xf00, "Characters");
+    its->AddCategoryPath(0xf00, "LotCatalog");
+    its->AddCategoryPath(0xf00, "Lots");
+    its->OpenContentPaths(0xffff00ffu);
     std::list<HeldSegment> copy;
     {
         auto *lock = As<ifaces::cIGZCriticalSection>(&system->mLockB);
         lock->Lock();
-        for (void *segment : reinterpret_cast<std::deque<void *> &>(system->mDeque)) copy.emplace_back(static_cast<Segment *>(segment));
+        for (::cIGZPersistDBSegment *segment : system->cGZPersistResourceManager::mSegments)
+            copy.emplace_back(reinterpret_cast<Segment *>(segment));
         lock->Unlock();
     }
-    for (HeldSegment &held : copy) VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), 18>(held.segment, 0);
+    for (HeldSegment &held : copy) held.segment->GetRecordCount(nullptr);
     return 0;
 }

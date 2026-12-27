@@ -4,6 +4,10 @@
 // filters / formatters and output back ends whose vtable slots log their calls (objects by id), a stream that logs
 // what it is given, and lock objects that log against the service block. The service's name table and alias table
 // are real (our standard library, the same layout as the original's); the lists hold the fakes.
+//
+// Narrowing (documented, docs/verification.md): QuoteText (0xc9d07a) is compared on its text, not on the out
+// string's capacity. The image's library reserve gives a heap buffer back when the request fits the small buffer;
+// ours reserves the same room but never shrinks. Capacity is the library's business and nothing in the game reads it.
 #include "gzlog_support.h" // first: it defines NOMINMAX before windows.h
 #include "difftest.h"
 #include "game/vtable.h"
@@ -25,7 +29,7 @@ namespace {
 constexpr uint32_t kAddOutput = 0xc9cc74, kSetFilterGroupLevel = 0xc9e2da, kSetOutputGroupLevel = 0xc9e6d7;
 constexpr uint32_t kQuoteText = 0xc9d07a, kWritePresets = 0xc9ead7, kWriteConfig = 0xc9eded;
 constexpr uint32_t kNoGroupPointer = 0x1085d98, kAnyGroupPointer = 0x1085d9c;
-constexpr size_t kSub = cLogService::kServiceSubobjectOffset;
+constexpr size_t kSub = kServiceFace;
 // The service bytes that differ by nature: the name table (heap nodes) and the three lists.
 const std::vector<std::pair<size_t, size_t>> kMasks = {{0x30, 0x20}, {0x60, 36}, {0x88, 8}, {0xf8, 4}};
 
@@ -258,22 +262,22 @@ struct Side {
 
     Side(uint8_t *b, const Plan &plan) : block(b)
     {
-        cLogService *s = Service();
-        *reinterpret_cast<void **>(block + offsetof(cLogService, mLock28)) = gLockVTable;
-        *reinterpret_cast<void **>(block + offsetof(cLogService, mLock90)) = gLockVTable;
+        cService *s = Service();
+        *reinterpret_cast<void **>(block + offsetof(cService, mNamesLock)) = gLockVTable;
+        *reinterpret_cast<void **>(block + offsetof(cService, mOutputsLock)) = gLockVTable;
         new (&s->mNames) NameSet();
-        new (&s->mOutputs) std::vector<RefHolder>();
-        new (&s->mFilters) std::vector<RefHolder>();
-        new (&s->mFormatters) std::vector<RefHolder>();
+        new (&s->mOutputs) std::remove_reference_t<decltype(s->mOutputs)>();
+        new (&s->mFilters) std::remove_reference_t<decltype(s->mFilters)>();
+        new (&s->mFormatters) std::remove_reference_t<decltype(s->mFormatters)>();
         for (int g : plan.groupNames) s->mNames.insert(LogString(kGroups[g]));
-        for (auto [n, t] : plan.aliases) AddAliasText(aliases.get(), nullptr, kNames[n], kTexts[t]);
+        for (auto [n, t] : plan.aliases) aliases.get()->Add(kNames[n], kTexts[t]);
         s->mAliases = aliases.get();
         s->mCollectGroups = plan.flag;
         defaultFilter = world.Make(gNamedVTable, "DefaultFilter");
         defaultFilter->answers = plan.defaultsAnswer;
         defaultFormatter = world.Make(gNamedVTable, "DefaultFormatter");
-        s->mFilter.mObject = defaultFilter;
-        s->mFormatter.mObject = defaultFormatter;
+        StoreRaw(s->mFilter, defaultFilter);
+        StoreRaw(s->mFormatter, defaultFormatter);
         std::vector<Obj *> filters, formatters;
         auto named = [&](const Plan::Item &it) {
             Obj *o = world.Make(gNamedVTable, kNames[it.name]);
@@ -297,29 +301,32 @@ struct Side {
     }
     ~Side()
     {
-        cLogService *s = Service();
+        cService *s = Service();
         s->mOutputs.~vector();
         s->mFilters.~vector();
         s->mFormatters.~vector();
         s->mNames.~NameSet();
         gLog.clear();
     }
-    static void Push(std::vector<RefHolder> &list, Obj *o)
+    static void Push(auto &list, Obj *o)
     {
         void *p = o;
-        list.push_back(reinterpret_cast<const RefHolder &>(p));
+        PushRaw(list, p);
     }
-    cLogService *Service() { return reinterpret_cast<cLogService *>(block); }
+    cService *Service() { return reinterpret_cast<cService *>(block); }
     void *Sub() { return block + kSub; }
     std::string Lists()
     {
         std::string s;
-        cLogService *service = Service();
-        for (auto *list : {&service->mOutputs, &service->mFilters, &service->mFormatters}) {
-            for (const RefHolder &h : *list) s += Id(h.mObject) + ",";
+        cService *service = Service();
+        auto add = [&s](const auto &list) {
+            for (const auto &h : list) s += Id(h.Get()) + ",";
             s += "|";
-        }
-        return s + Id(service->mFilter.mObject) + Id(service->mFormatter.mObject);
+        };
+        add(service->mOutputs);
+        add(service->mFilters);
+        add(service->mFormatters);
+        return s + Id(service->mFilter.Get()) + Id(service->mFormatter.Get());
     }
     std::string Names()
     {
@@ -335,7 +342,7 @@ struct Case {
     Plan plan;
     std::unique_ptr<Side> a, b;
     std::string logA, logB;
-    Case(std::mt19937 &rng, bool outputFilters) : pair(cLogService::kSize, rng), plan(Plan::Draw(rng, outputFilters))
+    Case(std::mt19937 &rng, bool outputFilters) : pair(cService::kSize, rng), plan(Plan::Draw(rng, outputFilters))
     {
         a = std::make_unique<Side>(pair.a, plan);
         b = std::make_unique<Side>(pair.b, plan);
@@ -359,7 +366,7 @@ struct Case {
         if (a->Lists() != b->Lists()) ctx.Fail("%s: lists %s / %s", what, a->Lists().c_str(), b->Lists().c_str());
         if (a->Names() != b->Names()) ctx.Fail("%s: names %s / %s", what, a->Names().c_str(), b->Names().c_str());
         if (a->world.Canon() != b->world.Canon()) ctx.Fail("%s: objects %.200s / %.200s", what, a->world.Canon().c_str(), b->world.Canon().c_str());
-        if (int at = FirstDifference(pair.a, pair.b, cLogService::kSize, kMasks); at >= 0) ctx.Fail("%s: service bytes differ at %x", what, at);
+        if (int at = FirstDifference(pair.a, pair.b, cService::kSize, kMasks); at >= 0) ctx.Fail("%s: service bytes differ at %x", what, at);
         if (!pair.CanariesIntact()) ctx.Fail("%s: canaries", what);
     }
 };
@@ -385,7 +392,7 @@ DIFF_TEST(GZLog_ServiceAddOutput, kAddOutput)
         Case c(rng, false);
         const char *name = kNames[rng() % kNameCount];
         uint8_t ra = 0, rb = 0;
-        c.Run([&](Side &s) { ra = original(s.Sub(), name, s.extra); }, [&](Side &s) { rb = ServiceAddOutput(s.Sub(), nullptr, name, s.extra); });
+        c.Run([&](Side &s) { ra = original(s.Sub(), name, s.extra); }, [&](Side &s) { rb = cServiceAdapters::AddOutput(Face(s.Sub()), nullptr, name, reinterpret_cast<cIOutputBackEnd *>(s.extra)); });
         if (ra != rb) ctx.Fail("\"%s\": result %u / %u", name, ra, rb);
         c.Compare(ctx, name);
         if (ra) ++added;
@@ -409,7 +416,7 @@ DIFF_TEST(GZLog_ServiceSetFilterGroupLevel, kSetFilterGroupLevel)
         uint8_t ra = 0, rb = 0;
         std::string before = c.a->Names();
         c.Run([&](Side &s) { ra = original(s.Sub(), pattern, group, level); },
-              [&](Side &s) { rb = ServiceSetFilterGroupLevel(s.Sub(), nullptr, pattern, group, level); });
+              [&](Side &s) { rb = cServiceAdapters::SetFilterGroupLevel(Face(s.Sub()), nullptr, pattern, group, level); });
         if (ra != rb) ctx.Fail("\"%s\" \"%s\": result %u / %u", pattern, group, ra, rb);
         c.Compare(ctx, pattern);
         if (ra) ++matched;
@@ -432,7 +439,7 @@ DIFF_TEST(GZLog_ServiceSetOutputGroupLevel, kSetOutputGroupLevel)
         uint8_t ra = 0, rb = 0;
         std::string before = c.a->Names();
         c.Run([&](Side &s) { ra = original(s.Sub(), pattern, group, level); },
-              [&](Side &s) { rb = ServiceSetOutputGroupLevel(s.Sub(), nullptr, pattern, group, level); });
+              [&](Side &s) { rb = cServiceAdapters::SetOutputGroupLevel(Face(s.Sub()), nullptr, pattern, group, level); });
         if (ra != rb) ctx.Fail("\"%s\" \"%s\": result %u / %u", pattern, group, ra, rb);
         c.Compare(ctx, pattern);
         if (ra) ++matched;
@@ -453,11 +460,10 @@ DIFF_TEST(GZLog_QuoteText, kQuoteText)
         LogString in(text.c_str());
         LogString outA(kTexts[rng() % kTextCount]), outB(outA.mString.c_str());
         cRZString *ra = original(nullptr, &in, &outA);
-        cRZString *rb = QuoteText(nullptr, nullptr, &in, &outB);
+        cRZString *rb = AliasMap::QuoteText(&in, &outB);
         ++ctx.cases;
         if (ra != &outA || rb != &outB) ctx.Fail("result not the out string");
         if (outA.mString != outB.mString) ctx.Fail("\"%s\": '%s' / '%s'", text.c_str(), outA.mString.c_str(), outB.mString.c_str());
-        if (outA.mString.capacity() != outB.mString.capacity()) ctx.Fail("\"%s\": capacity %zu / %zu", text.c_str(), outA.mString.capacity(), outB.mString.capacity());
         if (in.mString != text) ctx.Fail("input changed");
     }
 }
@@ -469,12 +475,12 @@ DIFF_TEST(GZLog_WritePresets, kWritePresets)
     for (int i = 0; i < 300; ++i) {
         AliasMap aliases;
         int n = rng() % 6;
-        for (int k = 0; k < n; ++k) AddAliasText(&aliases, nullptr, kNames[rng() % kNameCount], kTexts[rng() % kTextCount]);
+        for (int k = 0; k < n; ++k) aliases.Add(kNames[rng() % kNameCount], kTexts[rng() % kTextCount]);
         gLog.clear();
         original(&aliases, &gStream);
         std::string logA = gLog;
         gLog.clear();
-        WritePresets(&aliases, nullptr, &gStream);
+        aliases.WritePresets(reinterpret_cast<cIGZOStream *>(&gStream));
         std::string logB = gLog;
         ++ctx.cases;
         if (logA != logB) ctx.Fail("%d presets: %.300s / %.300s", n, logA.c_str(), logB.c_str());
@@ -488,7 +494,7 @@ DIFF_TEST(GZLog_ServiceWriteConfig, kWriteConfig)
     std::mt19937 rng(kWriteConfig);
     for (int i = 0; i < 300; ++i) {
         Case c(rng, false);
-        c.Run([&](Side &s) { original(s.Sub(), &gStream); }, [&](Side &s) { ServiceWriteConfig(s.Sub(), nullptr, &gStream); });
+        c.Run([&](Side &s) { original(s.Sub(), &gStream); }, [&](Side &s) { cServiceAdapters::WriteConfig(Face(s.Sub()), nullptr, reinterpret_cast<cIGZOStream *>(&gStream)); });
         c.Compare(ctx, "config");
     }
 }

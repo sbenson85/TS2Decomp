@@ -392,10 +392,10 @@ DIFF_TEST(FileSource_ReadFile, 0xb035e0)
 {
     Allocators allocators;
     ServiceFake service(ctx);
-    shape::StandIn open(0x1c285d, &cRZFile::Open, &StandOpen);
-    shape::StandIn length(0x1c230b, &cRZFile::Length, &StandLength);
-    shape::StandIn read(0x1c2c6e, &cRZFile::Read, &StandRead);
-    shape::StandIn close(0x1c0faa, &cRZFile::Close, &StandClose);
+    shape::StandIn open(0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandOpen);
+    shape::StandIn length(0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), &StandLength);
+    shape::StandIn read(0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), &StandRead);
+    shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandClose);
     std::mt19937 g(29);
     void *o[2] = {NewOriginal(1), NewOurs(1)};
     for (int i = 0; i < 600; ++i) {
@@ -545,10 +545,10 @@ DIFF_TEST(FileSource_Adapters, 0xaff0a0)
     Allocators allocators;
     ServiceFake service(ctx);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
-    shape::StandIn open(0x1c285d, &cRZFile::Open, &StandOpen);
-    shape::StandIn length(0x1c230b, &cRZFile::Length, &StandLength);
-    shape::StandIn read(0x1c2c6e, &cRZFile::Read, &StandRead);
-    shape::StandIn close(0x1c0faa, &cRZFile::Close, &StandClose);
+    shape::StandIn open(0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandOpen);
+    shape::StandIn length(0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), &StandLength);
+    shape::StandIn read(0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), &StandRead);
+    shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandClose);
     using A = cp::cFileSourceAdapters;
     RealCwd cwd(ctx);
     Trapped traps;

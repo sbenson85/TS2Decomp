@@ -41,6 +41,19 @@ class Arguments(unittest.TestCase):
                                                 f"-DTS2_COMPILE_CACHE_DIR={local}\\compile-cache"])
 
 
+class ConfigurationName(unittest.TestCase):
+    """CMAKE_INTDIR is left out of the key (CMakeLists.txt's end), so nothing that is compiled may read it."""
+
+    def test_it_is_out_of_the_key(self):
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('"ignore_options=/d1trimfile:${CMAKE_SOURCE_DIR}/ -DCMAKE_INTDIR=*"', text)
+
+    def test_no_source_reads_it(self):
+        found = subprocess.run(["git", "-C", str(ROOT), "grep", "-l", "CMAKE_INTDIR", "--", "*.cpp", "*.c", "*.h", "*.hpp", "*.inl"],
+                               capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout), (1, ""))
+
+
 class Tree(unittest.TestCase):
     def setUp(self):
         self.ninja = ROOT / "build" / "CMakeFiles" / "impl-Release.ninja"
@@ -52,15 +65,16 @@ class Tree(unittest.TestCase):
         for m in STATEMENT.finditer(text):
             self.statements.append((m.group(1), text[m.start():text.index("\n\n", m.start())]))
 
-    def test_difftest_is_left_out(self):
-        own = [text for target, text in self.statements if target == "difftest"]
-        self.assertTrue(own)
-        self.assertEqual([t for t in own if "LAUNCHER" in t or "/d1trimfile" in t], [])
+    def test_everything_goes_through_it_and_is_trimmed(self):
+        # difftest too, since abbfbf8f4: /d1trimfile makes its __FILE__ strings checkout-relative, so it caches like the rest.
+        self.assertTrue([t for target, t in self.statements if target == "difftest"])
+        self.assertTrue([t for target, t in self.statements if target != "difftest"])
+        self.assertEqual([t for _, t in self.statements if "ccache" not in t or "/d1trimfile:" not in t], [])
 
-    def test_everything_else_goes_through_it_and_is_trimmed(self):
-        rest = [text for target, text in self.statements if target != "difftest"]
-        self.assertTrue(rest)
-        self.assertEqual([t for t in rest if "ccache" not in t or "/d1trimfile:" not in t], [])
+    def test_difftest_also_trims_the_relative_prefix(self):
+        # ccache hands cl ..\tests\x.cpp (base_dir): trimming ../ too gives tests\x.cpp cached or not (CMakeLists.txt's end).
+        own = [t for target, t in self.statements if target == "difftest"]
+        self.assertEqual([t for t in own if "/d1trimfile:../" not in t], [])
 
 
 if __name__ == "__main__":

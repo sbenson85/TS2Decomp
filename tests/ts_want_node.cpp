@@ -27,6 +27,7 @@
 //   slot 37 Matches 0x5b2c90.
 #include "difftest.h"
 #include "ts_services_fixture.h"
+#include "inline_any.h"
 
 #include "game/game.h"
 #include "game/vtable.h"
@@ -205,7 +206,7 @@ void Fill(cGZPropertySetString *set, const std::vector<Property> &props)
             break;
         }
         case kS32: {
-            AnySint32 v{GameAddress<void>(gzany::kSint32VTable), int32_t(q.number)};
+            gz::AnySint32 v(int32_t(q.number));
             set->SetProperty(&key, &v);
             break;
         }
@@ -218,10 +219,10 @@ void Fill(cGZPropertySetString *set, const std::vector<Property> &props)
             auto *text = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
             text->Construct();
             text->mString = "7";
-            AnyString v{GameAddress<void>(gzany::kStringVTable), text->AsInterface()};
-            text->AddRef();
+            // The value as the game builds it, sharing the text: SetProperty takes its own reference.
+            InlineAny v{GameAddress<const void>(gzany::kStringVTable)};
+            v.mHeld = text->AsInterface();
             set->SetProperty(&key, &v);
-            v.Destruct();
             break;
         }
         }

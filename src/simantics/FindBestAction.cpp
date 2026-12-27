@@ -1,6 +1,6 @@
 #include "simantics/FindBestAction.h"
 
-#include "game/original.h"
+#include "gz/cIGZUnknown.h"
 #include "ifaces/PersonEnvironment.h"
 #include "ifaces/ObjectTracker.h"
 #include "ifaces/ObjectTrackerHost.h"
@@ -9,6 +9,7 @@
 #include "ifaces/cTSObject.h"
 #include "ifaces/cTSTreeStackElem.h"
 #include "rz/cRZRandom.h"
+#include "simantics/AutonomyHelpers.h"
 #include "simantics/PrimPerson.h"
 #include "simantics/PrimPersonCommon.h"
 #include "simantics/SimTraceLog.h"
@@ -16,16 +17,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 
 // The score comparisons of the sorts below treat scores closer than this as equal.
 constexpr float kScoreTolerance = 1.0e-7f;
-
-// The tuning globals the choice reads (game data, set from the ini): how many of the best actions the random pick may take
-// (0x1014518), and after how many check-tree runs the walk stops once it has something (0x1014520).
-constexpr uint32_t kGlobalChoiceWidth = 0x1014518;
-constexpr uint32_t kGlobalCheckLimit = 0x1014520;
 
 // Orders by score, best first: "a comes after b" when b's score is higher by more than the tolerance, "equal" when they
 // differ by less (the original's chain of the two compares; an unordered difference, a NaN score, counts as equal).
@@ -36,8 +33,41 @@ int CompareScoresDescending(float a, float b)
     return (difference < -kScoreTolerance) ? -1 : 0;
 }
 
-constexpr uint32_t kGlobalMinimumScore = 0x1014514;      // float: the lowest score a checked action may start with
-constexpr uint32_t kGlobalRecentActionTicks = 0x1014528; // int: how long a started action stays in the recent-action memory
+template <typename T, int(__cdecl *Compare)(const void *, const void *)>
+int __cdecl CompareRecordPointers(const void *a, const void *b)
+{
+    return Compare(*static_cast<const T *const *>(a), *static_cast<const T *const *>(b));
+}
+
+// Reorders non-trivially-copyable records with the exact comparison sequence and tie order of std::qsort without
+// relocating C++ objects by raw bytes (or invoking AddRef/Release on held references).
+template <typename T, int(__cdecl *Compare)(const void *, const void *)>
+void SortRecordsByScore(T *data, size_t count)
+{
+    if (count < 2) return;
+    std::vector<const T *> ptrs(count);
+    for (size_t i = 0; i < count; ++i) ptrs[i] = &data[i];
+    std::qsort(ptrs.data(), count, sizeof(const T *), &CompareRecordPointers<T, Compare>);
+
+    std::vector<size_t> perm(count);
+    for (size_t i = 0; i < count; ++i) perm[i] = static_cast<size_t>(ptrs[i] - data);
+
+    std::vector<uint8_t> done(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        if (done[i] || perm[i] == i) {
+            done[i] = 1;
+            continue;
+        }
+        size_t cur = i;
+        done[cur] = 1;
+        while (!done[perm[cur]]) {
+            data[cur].Swap(data[perm[cur]]);
+            cur = perm[cur];
+            done[cur] = 1;
+        }
+    }
+}
+
 constexpr uint32_t kPersonDataActionStackObject = 0x35;
 constexpr uint32_t kAttributeChosenEntry = 0x14;
 constexpr uint32_t kPersonDataFlag = 1;
@@ -64,9 +94,9 @@ SearchSnapshot *SearchSnapshot::Assign(const SearchSnapshot *other)
         void *const incoming = other->mReference;
         void *const outgoing = mReference;
         if (incoming != outgoing) {
-            if (incoming) VirtualCall<uint32_t(__thiscall *)(void *), 1>(incoming);
+            if (incoming) As<::cIGZUnknown>(incoming)->AddRef();
             mReference = incoming;
-            if (outgoing) VirtualCall<uint32_t(__thiscall *)(void *), 2>(outgoing);
+            if (outgoing) As<::cIGZUnknown>(outgoing)->Release();
         }
     }
     return this;
@@ -76,9 +106,9 @@ uint32_t PrimPersonObject::StartChosenAction()
 {
     ActionRecord *const chosen = mChosen;
     if (!chosen) return 0;
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     // With a minimum-score mode on, an action scoring below the tuning value (or no number at all) is not started.
-    if (sub->RequiresMinimumScore() != 0 && !(chosen->mScore >= *GameAddress<float>(kGlobalMinimumScore))) return 0;
+    if (sub->RequiresMinimumScore() != 0 && !(chosen->mScore >= autonomy_tuning::MinimumScore())) return 0;
 
     As<ifaces::cTSObject>(this)->SetAttribute(kAttributeChosenEntry, chosen->mEntryIndex);
     As<ifaces::cTSTreeStackElem>(mFrame)->SetStackObjectId(chosen->mStackObjectId);
@@ -91,28 +121,30 @@ uint32_t PrimPersonObject::StartChosenAction()
     mHasChoice = 1;
 
     RecentAction recent;
-    recent.mExpiryTick = mSearchTick + *GameAddress<int32_t>(kGlobalRecentActionTicks);
+    recent.mExpiryTick = mSearchTick + autonomy_tuning::RecentActionTicks();
 
     // The id the memory files the action under: the main object of the stack object's owner when that owner forwards
     // primitives (a part of a larger object), else the stack object itself.
-    // ORIGINAL-BUG: a stack object that no longer exists (or has no owner object) is dereferenced without a test, and so is
-    // a missing tracker interface; the original crashes there.
+    // Guarded narrowing vs 0x515270: the original dereferences owner and tracker without null checks, which crashes if a
+    // check tree deletes the stack object between gathering and StartChosenAction or if a forwarding part lacks a tracker.
+    // Falling back to chosen->mStackObjectId avoids the null dereference while matching all valid-state executions.
     ifaces::cTSObject *const stackObject = static_cast<ifaces::cTSObject *>(
         mObjectRegistry->Find(static_cast<int16_t>(chosen->mStackObjectId)));
     ifaces::cTSObject *const owner = stackObject ? stackObject->GetResolvedObject() : nullptr;
-    if (owner->ForwardsPrimitives() != 0) {
+    recent.mStackObjectId = chosen->mStackObjectId;
+    if (owner && owner->ForwardsPrimitives() != 0) {
         PHeld tracker;
         tracker.mArmed = true;
         owner->QueryInterface(kObjectTrackerInterface, &tracker.mObject);
-        recent.mStackObjectId = As<ifaces::ObjectTracker>(tracker.mObject)->GetHost()->GetMainObject()->GetObjectId();
+        if (tracker.mObject) {
+            recent.mStackObjectId = As<ifaces::ObjectTracker>(tracker.mObject)->GetHost()->GetMainObject()->GetObjectId();
+        }
         tracker.ReleaseNow();
-    } else {
-        recent.mStackObjectId = chosen->mStackObjectId;
     }
     recent.mEntryIndex = chosen->mEntryIndex;
-    recent.mName.mText.assign(chosen->mName.mText.data(), chosen->mName.mText.size());
+    recent.mName.Text().assign(chosen->mName.Text().data(), chosen->mName.Text().size());
 
-    mActionName.mText.assign(chosen->mName.mText.data(), chosen->mName.mText.size());
+    mActionName.Text().assign(chosen->mName.Text().data(), chosen->mName.Text().size());
     mActionParameterA = chosen->mParameterA;
     mActionParameterB = chosen->mParameterB;
     mActionParameterC = chosen->mParameterC;
@@ -125,21 +157,21 @@ void PrimPersonObject::ChooseAction()
     const size_t choiceCount = mChoices.size();
     if (choiceCount == 0) return;
 
-    std::qsort(mChoices.data(), choiceCount, sizeof(ActionRecord), &CompareActionRecords);
+    SortRecordsByScore<ActionRecord, &CompareActionRecords>(mChoices.data(), choiceCount);
     const bool recordingScores = As<ifaces::PersonEnvironment>(mEnvironment)->IsScoreRecordingOn() != 0;
     const ActionRecord *const best = mChoices.data();
     if (recordingScores) {
         // (Both sorts use the candidate count, as the original does.)
         const size_t candidateCount = mCandidates.size();
-        std::qsort(mCandidates.data(), candidateCount, sizeof(ActionRecord), &CompareActionRecords);
-        std::qsort(mCandidateScores.data(), candidateCount, sizeof(ScoreRecord), &CompareScoreRecords);
+        SortRecordsByScore<ActionRecord, &CompareActionRecords>(mCandidates.data(), candidateCount);
+        SortRecordsByScore<ScoreRecord, &CompareScoreRecords>(mCandidateScores.data(), candidateCount);
     }
 
     // The rank to take: the best, unless the person does not insist on it and the best is not flagged; then a random one among
     // the first few.
     uint32_t wantedRank = 0;
-    if (As<ifaces::cITSPerson>(&mPersonVTable)->PicksBestOnly() == 0 && best->mFlag12 == 0) {
-        int32_t width = *GameAddress<int32_t>(kGlobalChoiceWidth);
+    if (As<ifaces::cITSPerson>(mPersonFace)->PicksBestOnly() == 0 && best->mForcesChoice == 0) {
+        int32_t width = autonomy_tuning::ChoiceWidth();
         if (static_cast<int32_t>(choiceCount) < width) width = static_cast<int32_t>(choiceCount);
         cRZRandom *const random = static_cast<cRZRandom *>(As<ifaces::PersonServices>(mHolder48)->GetRandom());
         wantedRank = random->RandomUint32Uniform(static_cast<uint32_t>(width));
@@ -148,7 +180,7 @@ void PrimPersonObject::ChooseAction()
     mChosen = nullptr;
     int32_t rank = 0;
     for (ActionRecord *record = mChoices.data(); record != mChoices.data() + mChoices.size(); ++record) {
-        const int32_t checkLimit = *GameAddress<int32_t>(kGlobalCheckLimit);
+        const int32_t checkLimit = autonomy_tuning::CheckLimit();
         if (checkLimit != 0 && checkLimit < mCheckedCount && mLoopFlag == 0 && mChosen != nullptr) break;
 
         bool accepted;
@@ -168,5 +200,5 @@ void PrimPersonObject::ChooseAction()
         }
         ++rank;
     }
-    if (recordingScores && *GameAddress<uint8_t>(SimTraceLog::kGlobal) != 0) SimTraceLog::Get()->CloseSink();
+    if (recordingScores && SimTraceLog::Get()->mEnabled != 0) SimTraceLog::Get()->CloseSink();
 }

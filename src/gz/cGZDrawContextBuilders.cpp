@@ -71,17 +71,17 @@ void cGZDrawContext::BuildPoints(const float *points, int32_t count) // 0x8bc290
     case 1: {
         // Each point as the quad of the pixel around it.
         mQuads.resize(static_cast<uint32_t>(count) * 8);
-        float *quad = mQuads.data();
-        const float *const limit = quad + mQuads.size();
-        for (int32_t i = 0; i < count; ++i, points += 2, quad += 12) {
+        const size_t size = mQuads.size();
+        for (int32_t i = 0; i < count; ++i, points += 2) {
             const float x = points[0], y = points[1];
             const float left = x - 0.5f, top = y - 0.5f, right = x + 0.5f, bottom = y + 0.5f;
             const float quadValues[8] = {left, top, right, top, right, bottom, left, bottom};
             // ORIGINAL-BUG: the game sizes the vector for 8 floats a point but steps 12 floats a point, so from the second
             // point on it writes past the vector's end (a heap overrun). Ours leaves out the writes past the end; the
             // floats inside are the same (the engine is handed only the vector's own range).
-            for (int k = 0; k < 8; ++k)
-                if (quad + k < limit) quad[k] = quadValues[k];
+            const size_t first = static_cast<size_t>(i) * 12;
+            for (size_t k = 0; k < 8 && first + k < size; ++k)
+                mQuads[first + k] = quadValues[k];
         }
         SwapQuads();
         DrawQuadList(mQuadsOut.data(), static_cast<int32_t>(mQuadsOut.size() >> 1));
@@ -113,7 +113,7 @@ void cGZDrawContext::AppendLineQuad(const float *line) // 0x8bc8f0
     const float x0 = line[0];
     const float dx = line[2] - x0;
     const float dy = line[3] - line[1];
-    if (mState.byte0 != 0) {
+    if (mState.antialias != 0) {
         // Antialiased: the quad is as wide as the line, perpendicular to it.
         const float lengthSquared = dy * dy + dx * dx;
         if (lengthSquared > 1e-08f) {
@@ -192,7 +192,7 @@ void cGZDrawContext::BuildLines(const float *points, int32_t count) // 0x8bc5f0
 // One line of the span builder, in 1/256 pixels (x0, y0, x1, y1; the low bit set on each, the line walked along its longer
 // axis with an error term, clipped to the sent clip on both axes). A width over one pixel makes each step cover that many
 // pixels across the line.
-void cGZDrawContext::BuildLineSpans(uint32_t param_1, uint32_t param_2, uint32_t param_3, uint32_t param_4) // 0x8bccd0
+void cGZDrawContext::BuildLineSpans(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) // 0x8bccd0
 {
     const int32_t clipLeft = mSentClip.left, clipTop = mSentClip.top, clipRight = mSentClip.right,
                   clipBottom = mSentClip.bottom;
@@ -206,112 +206,94 @@ void cGZDrawContext::BuildLineSpans(uint32_t param_1, uint32_t param_2, uint32_t
         return absolute((a & 0xff) - 0x80) + absolute((b & 0xff) - 0x80) >= 0x81;
     };
 
-    const int32_t iVar5 = absolute((param_3 | 1) - (param_1 | 1)); // |dx|
-    const int32_t local_4 = absolute((param_4 | 1) - (param_2 | 1)); // |dy|
-    int32_t local_34 = local_4; // the shorter axis
-    int32_t local_10 = iVar5;   // the longer
-    if (iVar5 < local_4) {
-        local_34 = iVar5;
-        local_10 = local_4;
+    const int32_t dx = absolute((x1 | 1) - (x0 | 1));
+    const int32_t dy = absolute((y1 | 1) - (y0 | 1));
+    const bool alongX = dy <= dx; // the major axis, walked a pixel a step: the longer one, x on a tie
+    const int32_t major = alongX ? dx : dy;
+    const int32_t minor = alongX ? dy : dx;
+
+    // The clip's edges on each axis in the line's direction: the one it enters by, the one it leaves by.
+    const bool rightward = static_cast<int32_t>(x0 | 1) <= static_cast<int32_t>(x1 | 1);
+    const bool downward = static_cast<int32_t>(y0 | 1) <= static_cast<int32_t>(y1 | 1);
+    const int32_t xFrom = rightward ? clipLeft : clipRight - 1, xTo = rightward ? clipRight - 1 : clipLeft;
+    const int32_t yFrom = downward ? clipTop : clipBottom - 1, yTo = downward ? clipBottom - 1 : clipTop;
+    const uint32_t majorStart = alongX ? x0 : y0, majorEnd = alongX ? x1 : y1;
+    const uint32_t minorStart = alongX ? y0 : x0, minorEnd = alongX ? y1 : x1;
+    const int32_t majorFrom = alongX ? xFrom : yFrom, majorTo = alongX ? xTo : yTo;
+    int32_t minorFrom = alongX ? yFrom : xFrom;
+    int32_t minorTo = alongX ? yTo : xTo;
+
+    // Walked toward the larger major coordinate: a line running the other way is taken from its far end.
+    const bool reversed = majorTo < majorFrom;
+    const uint32_t startMajor = (reversed ? majorEnd : majorStart) | 1;
+    uint32_t startMinor = (reversed ? minorEnd : minorStart) | 1;
+    const uint32_t endMajor = (reversed ? majorStart : majorEnd) | 1;
+    uint32_t endMinor = (reversed ? minorStart : minorEnd) | 1;
+    const int32_t majorLow = reversed ? majorTo : majorFrom, majorHigh = reversed ? majorFrom : majorTo;
+    if (reversed) {
+        const int32_t from = minorFrom;
+        minorFrom = minorTo;
+        minorTo = from;
     }
-    int32_t iVar7 = clipRight - 1;
-    int32_t iVar9 = clipBottom - 1;
-    int32_t iVar14 = iVar7;
-    int32_t iVar13 = clipLeft;
-    if (static_cast<int32_t>(param_1 | 1) <= static_cast<int32_t>(param_3 | 1)) {
-        iVar14 = clipLeft;
-        iVar13 = iVar7;
+
+    const int32_t width = mState.lineWidthRounded;
+    if (1 < width) { // a wide line's first pixel row starts half its width back across the line
+        startMinor = startMinor + static_cast<uint32_t>(width) * static_cast<uint32_t>(-0x80) + 0x80;
+        endMinor = endMinor + static_cast<uint32_t>(width) * static_cast<uint32_t>(-0x80) + 0x80;
     }
-    int32_t iVar10 = iVar9;
-    iVar7 = clipTop;
-    if (static_cast<int32_t>(param_2 | 1) <= static_cast<int32_t>(param_4 | 1)) {
-        iVar10 = clipTop;
-        iVar7 = iVar9;
-    }
-    uint32_t uVar4 = param_2;
-    int32_t local_c = iVar14;
-    iVar9 = iVar13;
-    if (local_4 <= iVar5) {
-        uVar4 = param_1;
-        local_c = iVar10;
-        iVar9 = iVar7;
-        iVar10 = iVar14;
-        iVar7 = iVar13;
-    }
-    if (local_4 <= iVar5) param_1 = param_2;
-    uint32_t uVar8 = param_4;
-    if (local_4 <= iVar5) uVar8 = param_3;
-    if (local_4 <= iVar5) param_3 = param_4;
-    uint32_t local_30 = param_1 | 1;
-    iVar13 = iVar9;
-    param_2 = uVar8 | 1;
-    uint32_t local_2c = param_3 | 1;
-    int32_t local_20 = iVar10;
-    int32_t local_1c = iVar7;
-    uint32_t local_14 = uVar4 | 1;
-    if (iVar7 < iVar10) {
-        local_30 = param_3 | 1;
-        iVar13 = local_c;
-        param_2 = uVar4 | 1;
-        local_2c = param_1 | 1;
-        local_20 = iVar7;
-        local_1c = iVar10;
-        local_14 = uVar8 | 1;
-        local_c = iVar9;
-    }
-    iVar14 = mState.lineWidthRounded;
-    if (1 < iVar14) {
-        local_30 = local_30 + static_cast<uint32_t>(iVar14) * static_cast<uint32_t>(-0x80) + 0x80;
-        local_2c = local_2c + static_cast<uint32_t>(iVar14) * static_cast<uint32_t>(-0x80) + 0x80;
-    }
-    int32_t local_24 = static_cast<int32_t>(local_14) >> 8;
-    iVar9 = static_cast<int32_t>(local_30) >> 8;
-    iVar14 = (local_c < iVar13 ? 1 : 0) * 2 - 1;
-    int32_t iVar6 = static_cast<int32_t>(param_2) >> 8;
-    const int32_t local_8 = static_cast<int32_t>(local_2c) >> 8;
-    bool bVar2, bVar3;
-    if (iVar7 < iVar10) {
-        bVar2 = (local_14 & 0x80) == 0 && cornerFar(local_14, local_30);
-        bVar3 = (param_2 & 0x80) != 0 || !cornerFar(param_2, local_2c);
+    int32_t majorPixel = static_cast<int32_t>(startMajor) >> 8;
+    int32_t minorPixel = static_cast<int32_t>(startMinor) >> 8;
+    const int32_t minorDir = (minorFrom < minorTo ? 1 : 0) * 2 - 1;
+    int32_t lastMajor = static_cast<int32_t>(endMajor) >> 8;
+    const int32_t endMinorPixel = static_cast<int32_t>(endMinor) >> 8;
+    // Whether the end pixels are drawn: by which half of its pixel each end lies in and how far from the middle.
+    bool keepStart, keepEnd;
+    if (reversed) {
+        keepStart = (startMajor & 0x80) == 0 && cornerFar(startMajor, startMinor);
+        keepEnd = (endMajor & 0x80) != 0 || !cornerFar(endMajor, endMinor);
     } else {
-        bVar2 = (local_14 & 0x80) == 0 || !cornerFar(local_14, local_30);
-        bVar3 = (param_2 & 0x80) != 0 && cornerFar(param_2, local_2c);
+        keepStart = (startMajor & 0x80) == 0 || !cornerFar(startMajor, startMinor);
+        keepEnd = (endMajor & 0x80) != 0 && cornerFar(endMajor, endMinor);
     }
-    local_34 = static_cast<int32_t>(static_cast<uint32_t>(local_34) * static_cast<uint32_t>(-2));
-    iVar7 = static_cast<int32_t>(static_cast<uint32_t>(local_10) * 2u);
+    // The error term: majorStep added when it goes negative (a minor step), minorStep added each major step.
+    const int32_t minorStep = static_cast<int32_t>(static_cast<uint32_t>(minor) * static_cast<uint32_t>(-2));
+    const int32_t majorStep = static_cast<int32_t>(static_cast<uint32_t>(major) * 2u);
+    uint32_t error;
     {
-        const uint32_t a = static_cast<uint32_t>(iVar9 * 0x100 - static_cast<int32_t>(local_30) + 0x80);
-        const uint32_t b = static_cast<uint32_t>(local_24 * 0x100 - static_cast<int32_t>(local_14) + 0x80);
-        const uint32_t sum = a * static_cast<uint32_t>(iVar7) * static_cast<uint32_t>(iVar14) +
-                             b * static_cast<uint32_t>(local_34);
-        param_2 = static_cast<uint32_t>((static_cast<int32_t>(sum) >> 8) + local_10);
+        // Each start's offset from its pixel's middle, in 1/256 pixels.
+        constexpr int32_t kHalfPixel = 0x80;
+        const uint32_t a = static_cast<uint32_t>(minorPixel * 0x100 - static_cast<int32_t>(startMinor) + kHalfPixel);
+        const uint32_t b = static_cast<uint32_t>(majorPixel * 0x100 - static_cast<int32_t>(startMajor) + kHalfPixel);
+        const uint32_t sum = a * static_cast<uint32_t>(majorStep) * static_cast<uint32_t>(minorDir) +
+                             b * static_cast<uint32_t>(minorStep);
+        error = static_cast<uint32_t>((static_cast<int32_t>(sum) >> 8) + major);
     }
-    if (!bVar2) {
-        local_24 = local_24 + 1;
-        param_2 = param_2 + static_cast<uint32_t>(local_34);
-        if (static_cast<int32_t>(param_2) < 0) {
-            param_2 = param_2 + static_cast<uint32_t>(iVar7);
-            iVar9 = iVar9 + iVar14;
+    if (!keepStart) {
+        majorPixel = majorPixel + 1;
+        error = error + static_cast<uint32_t>(minorStep);
+        if (static_cast<int32_t>(error) < 0) {
+            error = error + static_cast<uint32_t>(majorStep);
+            minorPixel = minorPixel + minorDir;
         }
     }
-    if (!bVar3) iVar6 = iVar6 - 1;
-    if (static_cast<int32_t>(param_2) < 0) {
-        iVar9 = iVar9 + iVar14;
-        param_2 = param_2 + static_cast<uint32_t>(iVar7);
+    if (!keepEnd) lastMajor = lastMajor - 1;
+    if (static_cast<int32_t>(error) < 0) {
+        minorPixel = minorPixel + minorDir;
+        error = error + static_cast<uint32_t>(majorStep);
     }
-    if (iVar7 <= static_cast<int32_t>(param_2)) {
-        iVar9 = iVar9 - iVar14;
-        param_2 = param_2 + static_cast<uint32_t>(local_10) * static_cast<uint32_t>(-2);
+    if (majorStep <= static_cast<int32_t>(error)) {
+        minorPixel = minorPixel - minorDir;
+        error = error + static_cast<uint32_t>(major) * static_cast<uint32_t>(-2);
     }
-    if (local_24 < local_20) {
-        param_2 = param_2 + static_cast<uint32_t>(local_20 - local_24) * static_cast<uint32_t>(local_34);
-        for (; static_cast<int32_t>(param_2) < 0; param_2 = param_2 + static_cast<uint32_t>(iVar7)) iVar9 = iVar9 + iVar14;
-        local_24 = local_20;
+    if (majorPixel < majorLow) {
+        error = error + static_cast<uint32_t>(majorLow - majorPixel) * static_cast<uint32_t>(minorStep);
+        for (; static_cast<int32_t>(error) < 0; error = error + static_cast<uint32_t>(majorStep)) minorPixel = minorPixel + minorDir;
+        majorPixel = majorLow;
     }
-    if (local_1c < iVar6) iVar6 = local_1c;
-    if (iVar6 < local_24) return;
+    if (majorHigh < lastMajor) lastMajor = majorHigh;
+    if (lastMajor < majorPixel) return;
 
-    // ORIGINAL-BUG: the game divides by the shorter axis' doubled length (local_34) in the clipping below, which is zero for
+    // ORIGINAL-BUG: the game divides by the shorter axis' doubled length (minorStep) in the clipping below, which is zero for
     // a line along an axis that needs it; reached only by a line the clip splits across its short axis, which a line of
     // one pixel row or column never is. Ours stops there instead of trapping.
     auto divide = [&](int32_t numerator, int32_t divisor, bool *ok) {
@@ -322,100 +304,99 @@ void cGZDrawContext::BuildLineSpans(uint32_t param_1, uint32_t param_2, uint32_t
         return numerator / divisor;
     };
     bool ok = true;
+    uint32_t lastDrawn; // the last major pixel drawn, clipped
 
-    if (local_c < iVar13) {
-        if (iVar9 < local_c) {
-            if (local_8 < local_c) return;
-            param_2 = param_2 + static_cast<uint32_t>(local_c - iVar9) * static_cast<uint32_t>(iVar7);
-            iVar9 = local_c;
-            if (iVar7 <= static_cast<int32_t>(param_2)) {
-                iVar9 = static_cast<int32_t>(1u - static_cast<uint32_t>(divide(
-                            static_cast<int32_t>(param_2 + static_cast<uint32_t>(local_10) * static_cast<uint32_t>(-2)),
-                            local_34, &ok)));
+    if (minorFrom < minorTo) {
+        if (minorPixel < minorFrom) {
+            if (endMinorPixel < minorFrom) return;
+            error = error + static_cast<uint32_t>(minorFrom - minorPixel) * static_cast<uint32_t>(majorStep);
+            minorPixel = minorFrom;
+            if (majorStep <= static_cast<int32_t>(error)) {
+                minorPixel = static_cast<int32_t>(1u - static_cast<uint32_t>(divide(
+                            static_cast<int32_t>(error + static_cast<uint32_t>(major) * static_cast<uint32_t>(-2)),
+                            minorStep, &ok)));
                 if (!ok) return;
-                local_24 = local_24 + iVar9;
-                param_2 = param_2 + static_cast<uint32_t>(iVar9) * static_cast<uint32_t>(local_34);
-                iVar9 = local_c;
+                majorPixel = majorPixel + minorPixel;
+                error = error + static_cast<uint32_t>(minorPixel) * static_cast<uint32_t>(minorStep);
+                minorPixel = minorFrom;
             }
         }
-        if (iVar13 < local_8) {
-            if (iVar13 < iVar9) return;
-            param_4 = static_cast<uint32_t>(local_24 -
-                      divide(static_cast<int32_t>(param_2 + static_cast<uint32_t>(iVar13 - iVar9) *
-                                                                static_cast<uint32_t>(iVar7)),
-                             local_34, &ok));
+        if (minorTo < endMinorPixel) {
+            if (minorTo < minorPixel) return;
+            lastDrawn = static_cast<uint32_t>(majorPixel -
+                      divide(static_cast<int32_t>(error + static_cast<uint32_t>(minorTo - minorPixel) *
+                                                                static_cast<uint32_t>(majorStep)),
+                             minorStep, &ok));
             if (!ok) return;
-            if (static_cast<int32_t>(param_4) < iVar6) goto emit;
+            if (static_cast<int32_t>(lastDrawn) < lastMajor) goto emit;
         }
     } else {
-        if (local_c < iVar9) {
-            if (local_c < local_8) return;
-            param_2 = param_2 + static_cast<uint32_t>(iVar9 - local_c) * static_cast<uint32_t>(iVar7);
-            iVar9 = local_c;
-            if (iVar7 <= static_cast<int32_t>(param_2)) {
-                iVar9 = static_cast<int32_t>(1u - static_cast<uint32_t>(divide(
-                            static_cast<int32_t>(param_2 + static_cast<uint32_t>(local_10) * static_cast<uint32_t>(-2)),
-                            local_34, &ok)));
+        if (minorFrom < minorPixel) {
+            if (minorFrom < endMinorPixel) return;
+            error = error + static_cast<uint32_t>(minorPixel - minorFrom) * static_cast<uint32_t>(majorStep);
+            minorPixel = minorFrom;
+            if (majorStep <= static_cast<int32_t>(error)) {
+                minorPixel = static_cast<int32_t>(1u - static_cast<uint32_t>(divide(
+                            static_cast<int32_t>(error + static_cast<uint32_t>(major) * static_cast<uint32_t>(-2)),
+                            minorStep, &ok)));
                 if (!ok) return;
-                local_24 = local_24 + iVar9;
-                param_2 = param_2 + static_cast<uint32_t>(iVar9) * static_cast<uint32_t>(local_34);
-                iVar9 = local_c;
+                majorPixel = majorPixel + minorPixel;
+                error = error + static_cast<uint32_t>(minorPixel) * static_cast<uint32_t>(minorStep);
+                minorPixel = minorFrom;
             }
         }
-        if (local_8 < iVar13) {
-            if (iVar9 < iVar13) return;
-            const int32_t reach = local_24 - divide(static_cast<int32_t>(static_cast<uint32_t>(iVar9 - iVar13) *
-                                                                          static_cast<uint32_t>(iVar7) + param_2),
-                                                    local_34, &ok);
+        if (endMinorPixel < minorTo) {
+            if (minorPixel < minorTo) return;
+            const int32_t reach = majorPixel - divide(static_cast<int32_t>(static_cast<uint32_t>(minorPixel - minorTo) *
+                                                                          static_cast<uint32_t>(majorStep) + error),
+                                                    minorStep, &ok);
             if (!ok) return;
-            param_4 = static_cast<uint32_t>(iVar6);
-            if (reach < iVar6) param_4 = static_cast<uint32_t>(reach);
+            lastDrawn = static_cast<uint32_t>(lastMajor);
+            if (reach < lastMajor) lastDrawn = static_cast<uint32_t>(reach);
             goto emit;
         }
     }
-    param_4 = static_cast<uint32_t>(iVar6);
+    lastDrawn = static_cast<uint32_t>(lastMajor);
 emit:
-    iVar13 = static_cast<int32_t>(param_2);
-    if (local_24 > static_cast<int32_t>(param_4)) return;
+    if (majorPixel > static_cast<int32_t>(lastDrawn)) return;
     {
         uint32_t room = static_cast<uint32_t>(mSpans.size()) +
-                        static_cast<uint32_t>(static_cast<int32_t>(param_4) - local_24) * 2u + 2u;
+                        static_cast<uint32_t>(static_cast<int32_t>(lastDrawn) - majorPixel) * 2u + 2u;
         if (room > mSpans.capacity()) {
             if (room > 0x3fffffff) throw std::length_error("vector too long");
             mSpans.reserve(room);
         }
     }
-    local_c = mState.lineWidthRounded;
-    if (local_c < 2) {
-        uint32_t param_3_ = static_cast<uint32_t>(iVar9) << 16;
-        int32_t rowStart = static_cast<int32_t>(static_cast<uint32_t>(local_24) << 16);
-        const int32_t step = static_cast<int32_t>(static_cast<uint32_t>(iVar14) * 0x10000u);
+    if (width < 2) {
+        uint32_t minorBits = static_cast<uint32_t>(minorPixel) << 16;
+        int32_t majorBits = static_cast<int32_t>(static_cast<uint32_t>(majorPixel) << 16);
+        const int32_t step = static_cast<int32_t>(static_cast<uint32_t>(minorDir) * 0x10000u);
         do {
             int32_t word;
-            if (iVar5 < local_4)
-                word = static_cast<int32_t>(static_cast<uint32_t>(rowStart) + static_cast<uint32_t>(iVar9));
+            if (!alongX)
+                word = static_cast<int32_t>(static_cast<uint32_t>(majorBits) + static_cast<uint32_t>(minorPixel));
             else
-                word = static_cast<int32_t>(param_3_ + static_cast<uint32_t>(local_24));
+                word = static_cast<int32_t>(minorBits + static_cast<uint32_t>(majorPixel));
             push(word);
             push(word + 1);
-            local_24 = local_24 + 1;
-            rowStart = static_cast<int32_t>(static_cast<uint32_t>(rowStart) + 0x10000u);
-            iVar13 = static_cast<int32_t>(static_cast<uint32_t>(iVar13) + static_cast<uint32_t>(local_34));
-            if (iVar13 < 0) {
-                iVar13 = static_cast<int32_t>(static_cast<uint32_t>(iVar13) + static_cast<uint32_t>(iVar7));
-                iVar9 = iVar9 + iVar14;
-                param_3_ += static_cast<uint32_t>(step);
+            majorPixel = majorPixel + 1;
+            majorBits = static_cast<int32_t>(static_cast<uint32_t>(majorBits) + 0x10000u);
+            error = error + static_cast<uint32_t>(minorStep);
+            if (static_cast<int32_t>(error) < 0) {
+                error = error + static_cast<uint32_t>(majorStep);
+                minorPixel = minorPixel + minorDir;
+                minorBits += static_cast<uint32_t>(step);
             }
-        } while (local_24 <= static_cast<int32_t>(param_4));
+        } while (majorPixel <= static_cast<int32_t>(lastDrawn));
         return;
     }
-    if (local_4 <= iVar5) {
+    if (alongX) {
         // Along x: each step a column of the width's pixels (down to the clip's bottom).
-        int32_t rowBits = static_cast<int32_t>(static_cast<uint32_t>(iVar9) << 16);
+        int32_t rowBits = static_cast<int32_t>(static_cast<uint32_t>(minorPixel) << 16);
         const int32_t bottomBits = static_cast<int32_t>(static_cast<uint32_t>(clipBottom) << 16);
         for (;;) {
             int32_t count = 0;
-            int32_t word = static_cast<int32_t>(static_cast<uint32_t>(local_24) + static_cast<uint32_t>(rowBits));
+            int32_t word = static_cast<int32_t>(static_cast<uint32_t>(majorPixel) + static_cast<uint32_t>(rowBits));
             int32_t row = rowBits;
             do {
                 if (bottomBits <= row) break;
@@ -424,35 +405,35 @@ emit:
                 ++count;
                 row = static_cast<int32_t>(static_cast<uint32_t>(row) + 0x10000u);
                 word = static_cast<int32_t>(static_cast<uint32_t>(word) + 0x10000u);
-            } while (count < local_c);
-            local_24 = local_24 + 1;
-            param_2 = param_2 + static_cast<uint32_t>(local_34);
-            if (static_cast<int32_t>(param_2) < 0) {
-                param_2 = param_2 + static_cast<uint32_t>(iVar7);
+            } while (count < width);
+            majorPixel = majorPixel + 1;
+            error = error + static_cast<uint32_t>(minorStep);
+            if (static_cast<int32_t>(error) < 0) {
+                error = error + static_cast<uint32_t>(majorStep);
                 rowBits = static_cast<int32_t>(static_cast<uint32_t>(rowBits) +
-                                               static_cast<uint32_t>(iVar14) * 0x10000u);
+                                               static_cast<uint32_t>(minorDir) * 0x10000u);
             }
-            if (static_cast<int32_t>(param_4) < local_24) return;
+            if (static_cast<int32_t>(lastDrawn) < majorPixel) return;
         }
     }
     // Along y: each step a row of the width's pixels (across, to the clip's right).
-    param_4 = param_4 * 0x10000u;
-    int32_t y = static_cast<int32_t>(static_cast<uint32_t>(local_24) * 0x10000u);
-    if (y <= static_cast<int32_t>(param_4)) {
-        uint32_t right = static_cast<uint32_t>(local_c) + static_cast<uint32_t>(iVar9);
+    lastDrawn = lastDrawn * 0x10000u;
+    int32_t y = static_cast<int32_t>(static_cast<uint32_t>(majorPixel) * 0x10000u);
+    if (y <= static_cast<int32_t>(lastDrawn)) {
+        uint32_t right = static_cast<uint32_t>(width) + static_cast<uint32_t>(minorPixel);
         do {
-            push(static_cast<int32_t>(static_cast<uint32_t>(y) + static_cast<uint32_t>(iVar9)));
+            push(static_cast<int32_t>(static_cast<uint32_t>(y) + static_cast<uint32_t>(minorPixel)));
             uint32_t end = right;
             if (static_cast<uint32_t>(clipRight) < right) end = static_cast<uint32_t>(clipRight);
             push(static_cast<int32_t>(end + static_cast<uint32_t>(y)));
             y = static_cast<int32_t>(static_cast<uint32_t>(y) + 0x10000u);
-            iVar13 = static_cast<int32_t>(static_cast<uint32_t>(iVar13) + static_cast<uint32_t>(local_34));
-            if (iVar13 < 0) {
-                iVar13 = static_cast<int32_t>(static_cast<uint32_t>(iVar13) + static_cast<uint32_t>(iVar7));
-                iVar9 = iVar9 + iVar14;
-                right = right + static_cast<uint32_t>(iVar14);
+            error = error + static_cast<uint32_t>(minorStep);
+            if (static_cast<int32_t>(error) < 0) {
+                error = error + static_cast<uint32_t>(majorStep);
+                minorPixel = minorPixel + minorDir;
+                right = right + static_cast<uint32_t>(minorDir);
             }
-        } while (y <= static_cast<int32_t>(param_4));
+        } while (y <= static_cast<int32_t>(lastDrawn));
     }
 }
 
@@ -610,7 +591,7 @@ void cGZDrawContext::BuildEllipseOutlineCurves(const float *points, int32_t coun
 
 void cGZDrawContext::BuildEllipseOutlineQuads(const float *points, int32_t count) // 0x8bdc50
 {
-    if (mState.byte0 != 0) {
+    if (mState.antialias != 0) {
         BuildEllipseOutlineCurves(points, count);
         return;
     }

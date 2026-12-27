@@ -357,7 +357,7 @@ cRZString *__cdecl StandSprintf(cRZString *self, const char *fmt, ...)
     self->mString = text;
     return self;
 }
-void __cdecl StandMakeOverlay(uint32_t type, uint32_t iid, void **out, uint32_t group)
+bool __cdecl StandMakeOverlay(uint32_t type, uint32_t iid, void **out, uint32_t group)
 {
     Ev(0x743877);
     Ev(type);
@@ -367,15 +367,18 @@ void __cdecl StandMakeOverlay(uint32_t type, uint32_t iid, void **out, uint32_t 
     if (Draw(3)) {
         ++F(kOverlay).refs;
         *out = &F(kOverlay);
+        return true;
     }
+    return false;
 }
-void __cdecl StandBlend(void *overlay, void *image)
+bool __cdecl StandBlend(cIGZBuffer *overlay, cIGZBuffer *image)
 {
     Ev(0x741d03);
     Ev(svcfx::Norm(P(overlay)));
     Ev(svcfx::Norm(P(image)));
+    return true;
 }
-void __cdecl StandScale(void *image, int32_t w, int32_t h, uint32_t iid, void **out, uint32_t flag)
+bool __cdecl StandScale(cIGZBuffer *image, int32_t w, int32_t h, uint32_t iid, void **out, uint8_t flag)
 {
     Ev(0x7444d5);
     Ev(svcfx::Norm(P(image)));
@@ -387,6 +390,7 @@ void __cdecl StandScale(void *image, int32_t w, int32_t h, uint32_t iid, void **
     Ev(flag);
     ++F(kScaled).refs;
     *out = &F(kScaled);
+    return true;
 }
 void __fastcall StandWalk5(void *self, void *, uint32_t arg, void *obj)
 {
@@ -593,11 +597,12 @@ void RunOp(Blob &b, void *object, unsigned kind)
     }
     case opColor: {
         float rgb[4] = {-1.0f, -2.0f, -3.0f, -4.0f};
-        const int32_t kinds[] = {1, 2, 0, 3, -1};
+        // Only kinds 1 and 2 are valid: 0x6c1f33 passes the `rgb` pointer as the vector index into cTSCatalog::GetPatternCount (0xc12fc4).
+        const int32_t kinds[] = {1, 2};
         const uint32_t which = Draw(3);
         const char *names[] = {"Lot Alpha", "LOT ALPHA", "Beta", "Delta", ""};
         const char *name = Draw(8) == 0 ? nullptr : names[Draw(5)];
-        Slot<void>(paint, 3, kinds[Draw(5)], name, which == 0 ? nullptr : rgb);
+        Slot<void>(paint, 3, kinds[Draw(2)], name, which == 0 ? nullptr : rgb);
         for (float v : rgb) b.push_back(std::bit_cast<uint32_t>(v));
         break;
     }
@@ -673,12 +678,12 @@ DIFF_TEST(UIPainting_Run, 0x6c1e61)
     } frameworkIndex;
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
-    shape::CodePatch overlay(0x743877, shape::CodeOf(&StandMakeOverlay));
-    shape::CodePatch blend(0x741d03, shape::CodeOf(&StandBlend));
-    shape::CodePatch scale(0x7444d5, shape::CodeOf(&StandScale));
-    shape::StandIn walk5{0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5};
-    shape::StandIn walk6{0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6};
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
+    shape::StandIn overlay(0x743877, &ui_image::LoadUIImageResource, &StandMakeOverlay);
+    shape::StandIn blend(0x741d03, &ui_image::ApplyAlphaMask, &StandBlend);
+    shape::StandIn scale(0x7444d5, &ui_image::ScaleBuffer, &StandScale);
+    shape::StandIn walk5{0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5};
+    shape::StandIn walk6{0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6};
 
     const shape::OurTables<4> &tables = shape::Ours<Sys>(kFaceOffsets);
     svcfx::gEv.clear();

@@ -1,0 +1,55 @@
+# Second command survey (docs/ui-testing.md, "Command entry"): the hood camera commands, the lot tutorial cleared by
+# everywin, the options panel's Save with the save-finished wait, Neighborhood back to the hood, then the family bin's
+# Create New Family into CAS (keep:save2survey). Run with -Quiet -ResetUserData.
+start; wait:5
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood camera
+ctl:whenstate hood aftertime 500 camera snap
+ctl:whenstate hood aftertime 1000 camera set 600 700 312.5 1 0
+ctl:whenstate hood aftertime 1500 camera
+ctl:whenstate hood aftertime 1500 frameshot cam-set
+ctl:whenstate hood aftertime 2000 camera pin
+ctl:whenstate hood aftertime 4000 camera
+ctl:whenstate hood aftertime 4000 frameshot cam-pin
+ctl:whenstate hood aftertime 4500 camera unpin
+ctl:whenstate hood aftertime 5000 loadlot 10
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:whenstate lot aftertime 12000 modal
+ctl:whenstate lot aftertime 12000 press 480e8304/f15c6b85/67d97b2f
+ctl:whenstate lot aftertime 13000 press 480e8304/37d986aa/a200/a230
+ctl:whenstate lot aftertime 13500 modal
+ctl:whenstate lot aftertime 13500 wintree save-a
+ctl:whenstate lot aftertime 13500 frameshot save-a
+ctl:whenstate lot aftertime 15000 modal
+ctl:whenstate lot aftertime 15000 state
+ctl:whenstate lot aftertime 15000 frameshot save-b
+until:control: wintree "save-a",420
+saved:90
+ctl:modal
+ctl:state
+ctl:frameshot saved
+wait:2
+ctl:whenstate hood frameshot hood-back
+ctl:whenstate hood camera
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+until:control: frameshot hood-back,180
+saved:60
+ctl:press c9615a3f/4be6ed7d/2be6f563
+wait:2
+ctl:press c9615a3f/0/a
+wait:3
+ctl:state
+ctl:modal
+wait:20
+ctl:state
+ctl:modal
+ctl:wintree cas
+ctl:frameshot cas
+wait:3
+keep:save2survey
+stop

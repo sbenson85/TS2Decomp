@@ -64,7 +64,9 @@ cIGZPersistResource *cTSRelationshipEntry::GetPersistResource()
 }
 
 // 0x55bd20: the stored values are cleared first, whatever the stream holds. Version other than 2: false. A short stream
-// leaves whatever the stream wrote into the locals (it never checks the stream's results).
+// leaves whatever the stream wrote into the locals (it never checks the stream's results). The locals start at 0 here:
+// the original's are uninitialised, so a stream that fails without writing would read stack garbage (an arbitrary
+// version, a garbage-sized loop); with 0 such a stream gives false for the version, or an empty entry.
 bool cTSRelationshipEntry::ReadFromRecord(void *record)
 {
     StreamHold hold;
@@ -72,13 +74,13 @@ bool cTSRelationshipEntry::ReadFromRecord(void *record)
     if (As<ifaces::cIGZPersistDBRecord>(record)->QueryInterface(kStreamReaderId, &hold.stream)) {
         mValues.clear();
         auto *stream = As<ifaces::cIGZIStream>(hold.stream);
-        uint32_t version;
+        uint32_t version = 0;
         stream->GetUint32(&version);
         if (version == kRecordVersion) {
-            uint32_t count;
+            uint32_t count = 0;
             stream->GetUint32(&count);
             for (uint32_t i = 0; i < count; ++i) {
-                uint32_t value;
+                uint32_t value = 0;
                 stream->GetUint32(&value);
                 mValues.push_back(value);
             }
@@ -194,10 +196,11 @@ bool cTSRelationshipEntry::Write(ifaces::cIGZOStream *)
 }
 
 // 0x55b370: the inline format (s32 count, then the values); a negative count is refused after the values are cleared.
+// The count starts at 0 (the original's is uninitialised): a stream that fails without writing gives an empty entry.
 bool cTSRelationshipEntry::Read(ifaces::cIGZIStream *stream)
 {
     mValues.clear();
-    int32_t count;
+    int32_t count = 0;
     stream->GetSint32(&count);
     if (count < 0) return false;
     mValues.resize(static_cast<uint32_t>(count));

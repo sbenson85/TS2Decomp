@@ -1,14 +1,16 @@
 // Differential test for nTSSG::cTSSGSystem::PlayCinematic (slot 28, src/sg/cTSSGSystemCinematicPlay.cpp). Hook shape:
 // the original runs on the same object image as ours.
+// RecordAnimationTrack passes bytes at 6..8, 11..22 and 25, and a short at 24. The upper stack bits
+// are unspecified. Argument 9 is text: log its bytes, not the differing image and C++ literal addresses.
 //
-// The world is made of wide fakes (tests/sg_tssg_wide.h) and svcfx fakes: mRefB0 (its virtual base's slot 11 is the
-// clock), mRefB4 and its animated entry, the scene manager (slot 18 the camera object, slot 17 the scene), the camera's
+// The world is made of wide fakes (tests/sg_tssg_wide.h) and svcfx fakes: mAnimTimer (its virtual base's slot 11 is the
+// clock), mViewService and its animated entry, the scene manager (slot 18 the camera object, slot 17 the scene), the camera's
 // holder (+0x128, its slot 54 placement and slot 120 model), the cinematic (actions, match flags, animation lists, the
 // parts), the actor objects (models, placements), the extras, the channel owner and channels, the animations and the
 // parts (names, labels, flags, durations in st0), the controllers, the wall manager and the tile service; the framework,
 // settings (cell 0x10cc28c), app (0x10cc288), properties, probe and message are svcfx fakes. The object's own slots 26
-// (find animation) and 29 (end) are a test vtable. Stood in over the image (not replaced yet): 0x26cbe0 (record, 30
-// words), 0x9c5b7e (probe), 0x212e61 (tile service); on both sides (ours): 0xae4ef0 (blend), 0xae1f50 (attach), 0xae42c0 (channel owner), 0xae1ed0 (animated face), 0xae7900 (object name), 0xaeb0e0 (cleanup), cRZStopwatch::Start. The stopwatch
+// (find animation) and 29 (end) are a test vtable. Stood in over the image (not replaced yet): 0x9c5b7e (probe),
+// 0x212e61 (tile service); on both sides (ours): 0x26cbe0 (record, 30 words),0xae4ef0 (blend), 0xae1f50 (attach), 0xae42c0 (channel owner), 0xae1ed0 (animated face), 0xae7900 (object name), 0xaeb0e0 (cleanup), cRZStopwatch::Start. The stopwatch
 // reset (ours) runs for real on the global stopwatch 0x10cc848, whose bytes are compared.
 //
 // Compared after each run: the event log, the result and *error, the object's bytes (normalised), the fakes, the cells,
@@ -21,8 +23,11 @@
 
 #include "game/game.h"
 #include "rz/cRZStopwatch.h"
+#include "sg/AnimTrackRecords.h"
 #include "sg/SGUtilities.h"
 #include "sg/cTSSGSystem.h"
+#include "rz/ServiceGetters.h"
+#include "world/WorldService.h"
 
 #include <cstdint>
 #include <cstring>
@@ -245,6 +250,13 @@ void *__cdecl StandTile()
     Ev(evStand), Ev(0x212e61);
     return &W(wTile);
 }
+uint32_t LogOptionName(Obj *, uint32_t *args)
+{
+    const auto *name = reinterpret_cast<const char *>(uintptr_t(args[0]));
+    for (; *name; ++name) Ev(uint8_t(*name));
+    Ev(0);
+    return 0;
+}
 void __cdecl StandCleanUp(void *object, uint32_t a, const char *name, uint32_t b, uint32_t flags)
 {
     Ev(evStand), Ev(0xaeb0e0), Ev(Norm(P(object))), Ev(a), Ev(b), Ev(flags);
@@ -281,10 +293,15 @@ template <size_t... I> struct Stand<std::index_sequence<I...>> {
     // 0x26cbe0: 30 words, the first two texts.
     static void __cdecl Record(Word<I>... a)
     {
-        const uint32_t args[] = {a...};
+        uint32_t args[] = {a...};
+        for (unsigned index : {6u, 7u, 8u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 25u})
+            args[index] = uint8_t(args[index]);
+        args[24] = uint16_t(args[24]);
         Ev(evStand), Ev(0x26cbe0);
         LogText(reinterpret_cast<const char *>(uintptr_t(args[0])));
         LogText(reinterpret_cast<const char *>(uintptr_t(args[1])));
+        LogText(reinterpret_cast<const char *>(uintptr_t(args[9])));
+        args[9] = 0;
         svcfx::DumpWords(svcfx::gEv, args + 2, sizeof(args) - 8, kRecordKinds);
     }
 };
@@ -299,10 +316,10 @@ struct Fixture {
     shape::StandIn objectName{0xae7900, &nGZSceneGraph::GetNodeTag, &StandObjectName};
     shape::StandIn blend{0xae4ef0, &nGZSceneGraph::MakeAnimationBlend, &Stand12::Blend};
     shape::StandIn attach{0xae1f50, &nGZSceneGraph::AttachAnimation, &Stand22::Attach};
-    shape::CodePatch record{GameAddress<void>(0x26cbe0), shape::CodeOf(&Stand30::Record)};
+    shape::StandIn record{0x26cbe0, &nTSSG::RecordAnimationTrack, &Stand30::Record}; // ours since lane 261126z
     shape::StandIn cleanUp{0xaeb0e0, &nGZSceneGraph::SetLayersByFlag, &StandCleanUp};
-    shape::CodePatch probe{GameAddress<void>(0x9c5b7e), shape::CodeOf(&StandProbe)};
-    shape::CodePatch tile{GameAddress<void>(0x212e61), shape::CodeOf(&StandTile)};
+    shape::StandIn probe{0x9c5b7e, &GetCachedSoundProbe, &StandProbe};
+    shape::StandIn tile{0x212e61, &worldsvc::GetWorldDB, &StandTile}; // ours since lane 261126j
     shape::StandIn start{0x1c982b, &cRZStopwatch::Start, &StandStart};
     Fixture()
     {
@@ -319,8 +336,9 @@ void Wire()
     F(fService).Set(5, "ddp", 0u, &ServiceGet);
     F(fFramework).Set(3, "ddp", 0u, &FrameworkGet);
     F(fApp).Set(21, 0, gD.properties ? P(&F(fProperties)) : 0u);
-    F(fProperties).Set(14, "pp");
-    F(fProperties).Set(13, "pd");
+    // x skips the address logged by text via LogOptionName; p/d retain the output pointer or input value.
+    F(fProperties).Set(14, "xp", 0u, &LogOptionName);
+    F(fProperties).Set(13, "xd", 0u, &LogOptionName);
     F(fSettings).Set(26, 0, gD.saved[0]);
     F(fSettings).Set(27, "d");
     F(fSettings).Set(28, 0, gD.saved[1]);
@@ -369,7 +387,8 @@ void Wire()
     W(wEvents).Base(2, &W(wEventsFace));
     W(wController).text[3] = 1;
     W(wController).Set(3, 1);
-    W(wController).Set(4, "p");
+    W(wController).text[4] = 1;
+    W(wController).Set(4, 1);
     for (unsigned s : {7u, 8u, 9u, 10u, 12u}) W(wController).Set(s, "p");
     W(wOldController).Base(1, &W(wOldController));
     W(wAnimName).Set(13, 0, gD.nameId);
@@ -394,7 +413,8 @@ void Wire()
         sgwide::Wide &a = W(wAnim + k);
         a.Base(1, &W(wAnimBase + k));
         a.Set(17, 0, gD.animName[k] ? P(&W(wAnimName)) : 0u);
-        a.Set(55, "d", 0xabcd0010u + k);
+        // AnyTargetChainMatches returns a bool in AL; vary both outcomes with dirty upper bytes.
+        a.Set(55, "d", 0xabcd0000u + (k & 1u));
         a.Set(53, 0, 0xabcd0100u + k);
         a.Set(50, "d", 0x1230u + k);
         a.Set(52, 0, gD.animFlags[k]);
@@ -571,7 +591,7 @@ void DrawCase(std::mt19937 &gen)
 
 // 0x250530 PlayCinematic: 0..4 actors (null, model gone, animated face or not, name null/empty/short/long, action or
 // not, match flag (al), animation lists empty / one / several tokens, blank and long tokens, a trailing delimiter),
-// 0..2 extras, 0..3 parts; held or not, mRefB4, its index (-1, -2), the query, the scene camera and its face; the
+// 0..2 extras, 0..3 parts; held or not, mViewService, its index (-1, -2), the query, the scene camera and its face; the
 // channel owner, its channel and kind (0x26b1 kept, 0x126b1 not), the channels query; placements equal, nudged by 1, 31,
 // 32, -32, -33 units in the last place (the tolerance's edges), the rotation negated or mixed; animations found or
 // not (written or not), blend, attach and events given or not, lengths (fractions, negative, past the int range); the
@@ -595,9 +615,9 @@ DIFF_TEST(sg_tssg_system_play_cinematic, 0x250530)
             ResetAll();
             sgwide::ResetWide();
             Wire();
-            *GameAddress<void *>(kAppCell) = &F(fApp);
-            *GameAddress<void *>(kServiceCell) = &F(fService);
-            *GameAddress<void *>(kSettingsCell) = gD.settings ? &F(fSettings) : nullptr;
+            fixture.globals.Set(kAppCell, &F(fApp));
+            fixture.globals.Set(kServiceCell, &F(fService));
+            fixture.globals.Set(kSettingsCell, gD.settings ? &F(fSettings) : nullptr);
             std::memcpy(GameAddress<void>(kWatch), watch, sizeof(watch));
             Build(start);
             AddRange(gObject, kObjectSize, kObjectTag);
@@ -608,8 +628,8 @@ DIFF_TEST(sg_tssg_system_play_cinematic, 0x250530)
             gFindCalls = gBlendCalls = gAttachCalls = gEventsCalls = 0;
             ctx.Mark(side ? "ours" : "original");
             difftest::FreeRecorder frees;
-            const uint32_t result =
-                side == 0 ? original(gObject, gD.start, &gError) & 0xff : Ours()->PlayCinematic(gD.start, &gError);
+            const uint32_t result = side == 0 ? original(gObject, gD.start, &gError) & 0xff
+                                              : Ours()->cTSSGSystem::PlayCinematic(gD.start, &gError);
             frees.Stop();
             Blob b = gEv;
             b.push_back(0xeeee);
@@ -621,7 +641,8 @@ DIFF_TEST(sg_tssg_system_play_cinematic, 0x250530)
             for (size_t i = 0; i < n; ++i) b.push_back(uint32_t(sizes[i]));
             b.push_back(frees.Overflowed());
             svcfx::DumpWords(b, gObject, sizeof(gObject), kObjectKinds);
-            for (uint32_t i = 0; i < cRZStopwatch::kSize; i += 4) b.push_back(*GameAddress<uint32_t>(kWatch + i));
+            const auto *watchWords = GameAddress<uint32_t>(kWatch);
+            b.insert(b.end(), watchWords, watchWords + cRZStopwatch::kSize / sizeof(uint32_t));
             CaptureFakes(b);
             sgwide::CaptureWide(b);
             svcfx::DumpCells(b, kCells, kCellKinds);

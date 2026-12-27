@@ -1,5 +1,6 @@
 #pragma once
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/RZAutoRef.h"
 
 #include <cstdint>
@@ -7,9 +8,9 @@
 // Helpers shared by the person primitives (lane Y).
 
 // A call through slot `slot` of `obj`'s vtable, __thiscall, the arguments pushed as written.
-template <typename R, typename... A> inline R PCall(const void *obj, int slot, A... args)
+template <typename R, typename... A> inline R PCall(SlotObject obj, int slot, A... args)
 {
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
+    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(static_cast<const void *>(obj)), args...);
 }
 
 [[noreturn]] inline void PRaise(int16_t code)
@@ -34,6 +35,6 @@ struct PHeld {
     void ReleaseNow()
     {
         mArmed = false;
-        if (mObject) PCall<void>(mObject, 2);
+        if (mObject) As<cIGZUnknown>(mObject)->Release();
     }
 };

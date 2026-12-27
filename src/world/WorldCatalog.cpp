@@ -2,138 +2,195 @@
 #include "world/WorldCatalog.h"
 
 #include "game/vtable.h"
+#include "ts/cITSProductPartition.h"
+#include "ts/cTSCatalog.h"
+#include "world/cPartitionManager.h"
 #include "rz/Singleton_20ddfb.h"
 #include "world/WorldService.h"
+#include "ifaces/cITSGlobals.h"
 
 namespace worldcatalog {
 
 namespace {
 
-// The entry slots by vtable offset / 4.
-// The wall-part face of a catalog product (vtable at +0 of the pointer FindWallPartByKey returns): slot 24 is at +0x60.
+constexpr uint32_t kDefaultWallId = 0x2d0ea907; // 0x7ef470's stand-in for an id without an entry
 
-template <int Slot> uint8_t FlagOr(const uint32_t *id, uint8_t missing)
+// The fence face of a half wall as the catalogue hands one out: a virtual base, found through the object's virtual base
+// table (its pointer at +4; entry 6 is the face's displacement from that pointer). The receiver's class (a catalog
+// product with virtual bases) is not typed yet, so the offset is read by hand until cTSCatalogProduct has a base to cast to.
+cIFenceFace *HalfWallFence(void *halfWall)
 {
-    void *const entry = Entry(id);
-    if (!entry) return missing;
-    return RawSlot<Slot, uint8_t>(entry);
+    auto *const vbptr = static_cast<const int32_t **>(halfWall) + 1;
+    return As<cIFenceFace>(reinterpret_cast<uint8_t *>(vbptr) + (*vbptr)[6]);
+}
+
+cITSCatalog *Catalog() { return As<cITSCatalog>(TSGlobals()->GetCatalog()); }
+
+// The entry for an id, by the interface of the products.
+cITSProductPartition *Partition(const uint32_t *id)
+{
+    return static_cast<cITSProductPartition *>(Catalog()->FindWallPartByKey(*id));
+}
+
+cIFenceFace *FenceByKey(cITSCatalog *catalog, uint32_t id)
+{
+    return static_cast<cIFenceFace *>(catalog->FindFenceByKey(id, false));
+}
+
+template <uint8_t (cIWallPartEntry::*Query)()> uint8_t QueryOr(const uint32_t *id, uint8_t missing)
+{
+    cIWallPartEntry *const entry = Entry(id);
+    return entry ? (entry->*Query)() : missing;
 }
 
 } // namespace
 
-void *__cdecl Entry(const uint32_t *id)
+cIWallPartEntry *__cdecl Entry(const uint32_t *id)
 {
-    void *const catalog = RawSlot<16, void *>(GetCachedSingleton()); // receiver: cITSGlobals (GetCatalog, slot 16, no stack arguments)
-    return RawSlot<19, void *>(catalog, *id); // receiver: cITSCatalog (cTSCatalog::FindWallPartByKey 0xc142e8, slot 19, ret 4; not cITSSkinCatalog::HasType3)
+    return static_cast<cIWallPartEntry *>(Catalog()->FindWallPartByKey(*id));
 }
 
-uint8_t __cdecl FlagSlot94OrTrue(const uint32_t *id) { return FlagOr<0x94 / 4>(id, 1); }
-uint8_t __cdecl FlagSlot98OrTrue(const uint32_t *id) { return FlagOr<0x98 / 4>(id, 1); }
-uint8_t __cdecl FlagSlot8cOrTrue(const uint32_t *id) { return FlagOr<0x8c / 4>(id, 1); }
-uint8_t __cdecl FlagSlot90OrTrue(const uint32_t *id) { return FlagOr<0x90 / 4>(id, 1); }
+uint8_t __cdecl DividesRoomKind1(const uint32_t *id) { return QueryOr<&cIWallPartEntry::DividesRoomKind1>(id, 1); }
+uint8_t __cdecl DividesRoomKind0(const uint32_t *id) { return QueryOr<&cIWallPartEntry::DividesRoomKind0>(id, 1); }
+uint8_t __cdecl IsSolidWall(const uint32_t *id) { return QueryOr<&cIWallPartEntry::IsSolid>(id, 1); }
+uint8_t __cdecl DividesRoomKind2(const uint32_t *id) { return QueryOr<&cIWallPartEntry::DividesRoomKind2>(id, 1); }
 
 bool __cdecl Exists(const uint32_t *id) { return Entry(id) != nullptr; }
 
-bool __cdecl IsKind1Or3AndSlot94(const uint32_t *id)
+bool __cdecl IsKind1Or3DividingRooms(const uint32_t *id)
 {
-    void *const entry = Entry(id);
+    cIWallPartEntry *const entry = Entry(id);
     if (!entry || !IsKind1Or3(id)) return false;
-    return RawSlot<0x94 / 4, uint8_t>(entry) != 0;
+    return entry->DividesRoomKind1() != 0;
 }
 
 bool __cdecl IsKind1Or3(const uint32_t *id) { return Kind(id) == 1 || Kind(id) == 3; }
 bool __cdecl IsKind2(const uint32_t *id) { return Kind(id) == 2; }
 bool __cdecl IsKind3(const uint32_t *id) { return Kind(id) == 3; }
-bool __cdecl IdIs1d(const uint32_t *id) { return *id == 0x1d; }
-bool __cdecl IdIs12d(const uint32_t *id) { return *id == 0x12d; }
+bool __cdecl IsUnidentifiedWallId(const uint32_t *id) { return *id == 0x1d; }
+bool __cdecl IsFenceId(const uint32_t *id) { return *id == 0x12d; }
 bool __cdecl IsKind0Or3(const uint32_t *id) { return Kind(id) == 0 || Kind(id) == 3; }
 
-uint8_t __cdecl FlagSlotA0(const uint32_t *id) { return FlagOr<0xa0 / 4>(id, 0); }
-uint8_t __cdecl FlagSlot70(const uint32_t *id) { return FlagOr<0x70 / 4>(id, 0); }
-uint8_t __cdecl FlagSlot74(const uint32_t *id) { return FlagOr<0x74 / 4>(id, 0); }
-uint8_t __cdecl FlagSlot68(const uint32_t *id) { return FlagOr<0x68 / 4>(id, 0); }
-uint8_t __cdecl FlagSlot6c(const uint32_t *id) { return FlagOr<0x6c / 4>(id, 0); }
-uint8_t __cdecl FlagSlot64(const uint32_t *id) { return FlagOr<0x64 / 4>(id, 0); }
-
-int32_t __cdecl Slot80(const uint32_t *id)
+uint8_t __cdecl UsesRoleGraphs(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UsesRoleGraphs>(id, 0); }
+uint8_t __cdecl UnidentifiedQueryD(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UnidentifiedQueryD>(id, 0); }
+uint8_t __cdecl UnidentifiedQueryE(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UnidentifiedQueryE>(id, 0); }
+uint8_t __cdecl IsSubmersible(const uint32_t *id)
 {
-    void *const entry = Entry(id);
-    return entry ? RawSlot<0x80 / 4, int32_t>(entry) : 0;
+    auto *const partition = static_cast<cITSProductPartition *>(Catalog()->FindWallPartByKey(*id));
+    return partition ? partition->IsSubmersible() : false;
+}
+uint8_t __cdecl UnidentifiedQueryB(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UnidentifiedQueryB>(id, 0); }
+uint8_t __cdecl UnidentifiedQueryC(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UnidentifiedQueryC>(id, 0); }
+uint8_t __cdecl UnidentifiedQueryA(const uint32_t *id) { return QueryOr<&cIWallPartEntry::UnidentifiedQueryA>(id, 0); }
+
+int32_t __cdecl GraphRole(const uint32_t *id)
+{
+    cIWallPartEntry *const entry = Entry(id);
+    return entry ? entry->GraphRole() : 0;
 }
 
-bool __cdecl Slot80Is1(const uint32_t *id) { return Slot80(id) == 1; }
-bool __cdecl Slot80Is4(const uint32_t *id) { return Slot80(id) == 4; }
-bool __cdecl Slot80Is2(const uint32_t *id) { return Slot80(id) == 2; }
+bool __cdecl HasGraphRole1(const uint32_t *id) { return GraphRole(id) == 1; }
+bool __cdecl HasGraphRole4(const uint32_t *id) { return GraphRole(id) == 4; }
+bool __cdecl HasGraphRole2(const uint32_t *id) { return GraphRole(id) == 2; }
 
 int32_t __cdecl Kind(const uint32_t *id)
 {
-    void *const entry = Entry(id);
-    return entry ? RawSlot<24, int32_t>(entry) : -1; // slot 24 = +0x60, no stack arguments
+    cIWallPartEntry *const entry = Entry(id);
+    return entry ? entry->Kind() : -1;
 }
 
-namespace {
+bool __cdecl RequiresSupportUnderneath(const uint32_t *id)
+{
+    cITSProductPartition *const partition = Partition(id);
+    return !partition || partition->RequiresSupportUnderneath();
+}
 
-constexpr uint32_t kDefaultWallId = 0x2d0ea907; // 0x7ef470's stand-in for an id without an entry
+bool __cdecl MayPlaceDiagonally(const uint32_t *id)
+{
+    cITSProductPartition *const partition = Partition(id);
+    return !partition || partition->MayPlaceDiagonally();
+}
 
-void *Catalog() { return RawSlot<16, void *>(GetCachedSingleton()); } // cITSGlobals::GetCatalog
-void *ProductByKey(void *catalog, uint32_t id) { return RawSlot<26, void *>(catalog, id, 0u); }
+uint32_t __cdecl KindsExcludedOnEdge(const uint32_t *id)
+{
+    constexpr auto bit = [](PartitionKind kind) { return 1u << static_cast<uint32_t>(kind); };
+    cITSProductPartition *const partition = Partition(id);
+    return partition ? partition->GetUnidentifiedBits()
+                     : bit(PartitionKind::Wall) | bit(PartitionKind::Fence) | bit(PartitionKind::FenceArch);
+}
 
-// The partition record slot 56 copies (24 bytes; slot 50 reads its id).
-struct PartitionRecord {
-    uint32_t words[6];
-};
+uint32_t __cdecl KindsExcludedAtEnds(const uint32_t *id)
+{
+    cITSProductPartition *const partition = Partition(id);
+    return partition ? partition->GetUnidentifiedNumber() : 0;
+}
 
-} // namespace
+bool __cdecl DeckFoundationHasKind(const uint32_t *key, uint32_t kind)
+{
+    auto *const deck = static_cast<cIDeckFoundationEntry *>(Catalog()->FindDeckFoundationByKey(*key));
+    return deck && deck->DeckKind() == kind;
+}
 
-uint8_t __cdecl ProductFlag10(const uint32_t *id)
+bool __cdecl IsDeckFoundation(const uint32_t *key) { return DeckFoundationHasKind(key, 3) || DeckFoundationHasKind(key, 5); }
+
+bool __cdecl IsDeckFoundationKind4(const uint32_t *key) { return DeckFoundationHasKind(key, 4); }
+
+uint8_t __cdecl FenceHasNoSunHeight(const uint32_t *id)
 {
     if (!IsKind1Or3(id)) return 0;
-    void *const product = ProductByKey(Catalog(), *id);
-    return product ? RawSlot<10, uint8_t>(product) : 0;
+    cIFenceFace *const fence = FenceByKey(Catalog(), *id);
+    return fence ? fence->HasNoSunHeight() : 0;
 }
 
-uint8_t __cdecl ProductFlag11(const uint32_t *id)
+uint8_t __cdecl FenceDividesRoomKind1(const uint32_t *id)
 {
     if (!IsKind1Or3(id)) return 0;
-    void *const product = ProductByKey(Catalog(), *id);
-    return product ? RawSlot<11, uint8_t>(product) : 0;
+    cIFenceFace *const fence = FenceByKey(Catalog(), *id);
+    return fence ? fence->DividesRoomKind1() : 0;
 }
 
-float __cdecl PartitionValue(const uint32_t *id)
+float __cdecl FenceRegionHeight(const uint32_t *id)
 {
     uint32_t key = Kind(id) == -1 ? kDefaultWallId : *id;
     if (!IsKind1Or3(&key)) return 0.0f;
-    void *const partitions = worldsvc::CachedWorldDB()->GetPartitions();
-    return RawSlot<84, float>(partitions, key);
+    auto *const partitions = static_cast<nTSWorld::cIPartitionManager *>(worldsvc::CachedWorldDB()->GetPartitions());
+    return partitions->RegionHeight(key);
 }
 
-uint32_t __cdecl ProductResource(const uint32_t *id)
+cIFenceFace *FenceFace(uint32_t id)
+{
+    cITSCatalog *const catalog = Catalog();
+    if (cIFenceFace *const fence = FenceByKey(catalog, id)) return fence;
+    if (void *const halfWall = catalog->FindHalfWallByKey(id)) {
+        if (cIFenceFace *const fence = HalfWallFence(halfWall)) return fence;
+    }
+    return static_cast<cIFenceFace *>(catalog->GetDefaultFence());
+}
+
+cIFenceArchFace *FenceArchFace(uint32_t id)
+{
+    return static_cast<cIFenceArchFace *>(Catalog()->FindFenceArchByKey(id, true));
+}
+
+uint32_t __cdecl FenceResource(const uint32_t *id)
 {
     if (!IsKind1Or3(id)) return 0;
-    void *const catalog = Catalog();
-    void *product = ProductByKey(catalog, *id);
-    if (!product) {
-        if (auto *const holder = RawSlot<31, uint8_t *>(catalog, *id)) {
-            const int32_t *const vbtable = *reinterpret_cast<int32_t *const *>(holder + 4);
-            product = holder + 4 + vbtable[6];
-        }
-        if (!product) product = RawSlot<27, void *>(catalog);
-        if (!product) return 0;
-    }
-    const char *const name = RawSlot<8, const char *>(product);
-    const uint32_t resource = RawSlot<9, uint32_t>(product);
+    cIFenceFace *const fence = FenceFace(*id);
+    if (!fence) return 0;
+    // The original checks both the face above and the name pointer here.
+    const char *const name = fence->Name();
+    const uint32_t resource = fence->Resource();
     return (name && *name && resource) ? resource : 0;
 }
 
-bool __cdecl AnyPartitionHas(const uint32_t *id)
+bool __cdecl AnyWallUses(const uint32_t *id)
 {
-    void *const partitions = worldsvc::CachedWorldDB()->GetPartitions();
+    auto *const partitions = static_cast<nTSWorld::cIPartitionManager *>(worldsvc::CachedWorldDB()->GetPartitions());
     if (!partitions) return false;
-    const uint32_t count = RawSlot<55, uint32_t>(partitions);
+    const uint32_t count = partitions->SegmentCount();
     for (uint32_t i = 0; i < count; ++i) {
-        PartitionRecord record;
-        RawSlot<56, uint32_t>(partitions, &record, i);
-        if (RawSlot<50, uint32_t>(partitions, &record) == *id) return true;
+        const worldstructure::WallSegment segment = partitions->GetSegment(i);
+        if (partitions->GetWallId(&segment) == *id) return true;
     }
     return false;
 }

@@ -22,7 +22,7 @@ const char *const kMipSourceFile = ts2_rva_d9dcd8; // the texture file (cMipSurf
 
 void Report(HRESULT hr, uint32_t line, const char *file = ts2_rva_d9dab0)
 {
-    LogD3DError(static_cast<uint32_t>(hr), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(file)), line);
+    LogD3DError(hr, file, line);
 }
 void Check(HRESULT hr, uint32_t line, const char *file = ts2_rva_d9dab0)
 {
@@ -116,7 +116,7 @@ template <class P> uint32_t cSurfaceDX<P>::GetMemorySize()
     constexpr uint32_t kObject = 0x18; // the original counts the common part's size for every surface
     if (!mSurface) return kObject;
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x101);
+    Check(mSurface->GetDesc(&desc), 257);
     if (desc.Pool == D3DPOOL_DEFAULT) return kObject;
     const uint32_t bits = As<ifaces::cIPixelFormat>(this->GetPixelFormat())->GetBitsPerPixel();
     return (Samples(desc) * desc.Height * desc.Width * bits >> 3) + kObject;
@@ -125,21 +125,21 @@ template <class P> uint32_t cSurfaceDX<P>::GetMemorySize()
 template <class P> bool cSurfaceDX<P>::SurvivesReset()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0xed);
+    Check(mSurface->GetDesc(&desc), 237);
     return desc.Pool != D3DPOOL_DEFAULT;
 }
 
 template <class P> uint32_t cSurfaceDX<P>::GetPool()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x129);
+    Check(mSurface->GetDesc(&desc), 297);
     return desc.Pool;
 }
 
 template <class P> uint32_t cSurfaceDX<P>::GetVideoMemorySize()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x133);
+    Check(mSurface->GetDesc(&desc), 307);
     if (desc.Pool == D3DPOOL_SYSTEMMEM || desc.Pool == D3DPOOL_SCRATCH) return 0;
     const uint32_t bits = As<ifaces::cIPixelFormat>(Formats()->GetFormat(desc.Format))->GetBitsPerPixel();
     return Samples(desc) * desc.Height * desc.Width * bits >> 3;
@@ -148,21 +148,21 @@ template <class P> uint32_t cSurfaceDX<P>::GetVideoMemorySize()
 template <class P> void *cSurfaceDX<P>::GetPixelFormat()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x1b7);
+    Check(mSurface->GetDesc(&desc), 439);
     return Formats()->GetFormat(desc.Format);
 }
 
 template <class P> uint32_t cSurfaceDX<P>::GetMultiSampleType()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x1c1);
+    Check(mSurface->GetDesc(&desc), 449);
     return desc.MultiSampleType;
 }
 
 template <class P> uint32_t cSurfaceDX<P>::GetMultiSampleQuality()
 {
     D3DSURFACE_DESC desc;
-    Check(mSurface->GetDesc(&desc), 0x1cb);
+    Check(mSurface->GetDesc(&desc), 459);
     return desc.MultiSampleQuality;
 }
 
@@ -201,8 +201,8 @@ template <class P> bool cSurfaceDX<P>::StretchRect(const RECT *targetRect, cISur
     IDirect3DSurface9 *d3dSource = nullptr;
     source->QueryInterface(kIidD3DSurface, reinterpret_cast<void **>(&d3dSource)); // not counted
     D3DSURFACE_DESC sourceDesc, targetDesc;
-    Check(d3dSource->GetDesc(&sourceDesc), 0x171);
-    Check(mSurface->GetDesc(&targetDesc), 0x174);
+    Check(d3dSource->GetDesc(&sourceDesc), 369);
+    Check(mSurface->GetDesc(&targetDesc), 372);
     const RECT sourceBounds{0, 0, static_cast<LONG>(sourceDesc.Width), static_cast<LONG>(sourceDesc.Height)};
     const RECT targetBounds{0, 0, static_cast<LONG>(targetDesc.Width), static_cast<LONG>(targetDesc.Height)};
     RECT from = *sourceRect;
@@ -250,7 +250,7 @@ template <class P> void cSurfaceDX<P>::SetSurface(cIDeviceDX *device, IDirect3DS
     }
     surface->Release();
     D3DSURFACE_DESC desc; // read whatever GetDesc answered
-    Check(surface->GetDesc(&desc), 0x75);
+    Check(surface->GetDesc(&desc), 117);
     mWidth = static_cast<uint16_t>(desc.Width);
     mHeight = static_cast<uint16_t>(desc.Height);
 }
@@ -313,13 +313,13 @@ uint32_t cLockableSurfaceDX<P>::LockRect(cSurfaceLock *lock, int32_t x, int32_t 
     }
     IDirect3DSurface9 *surface = this->GetD3DSurface();
     D3DSURFACE_DESC desc;
-    Check(surface->GetDesc(&desc), 0x236);
+    Check(surface->GetDesc(&desc), 566);
     if (static_cast<int32_t>(desc.Width) < width + left) width = static_cast<int32_t>(desc.Width) - left;
     if (static_cast<int32_t>(desc.Height) < height + top) height = static_cast<int32_t>(desc.Height) - top;
     if (width < 1 || height < 1) {
-        if (void *held = lock->surface) {
+        if (cILockableSurface *held = lock->surface) {
             lock->surface = nullptr;
-            static_cast<cIGZUnknown *>(held)->Release();
+            held->Release();
         }
         lock->rect = RECT{}; // the original leaves an uninitialised local here
         lock->bits = nullptr;
@@ -330,18 +330,18 @@ uint32_t cLockableSurfaceDX<P>::LockRect(cSurfaceLock *lock, int32_t x, int32_t 
     }
     const RECT rect{left, top, left + width, top + height};
     D3DLOCKED_RECT locked; // read whatever LockRect answered
-    Check(this->GetD3DSurface()->LockRect(&locked, &rect, (readOnly ? D3DLOCK_READONLY : 0) | D3DLOCK_NOSYSLOCK), 0x24f);
+    Check(this->GetD3DSurface()->LockRect(&locked, &rect, (readOnly ? D3DLOCK_READONLY : 0) | D3DLOCK_NOSYSLOCK), 591);
     ++mLockCount;
     ifaces::cIPixelFormat *format = As<ifaces::cIPixelFormat>(this->GetPixelFormat());
     int32_t rows = height / static_cast<int32_t>(format->GetBlockHeight());
     if (rows < 1) rows = 1;
     const uint32_t rowBytes = format->GetRowBytes(static_cast<uint32_t>(width));
-    void *self = static_cast<P *>(this);
+    cILockableSurface *self = static_cast<P *>(this);
     if (lock->surface != self) {
         this->AddRef();
-        void *held = lock->surface;
+        cILockableSurface *held = lock->surface;
         lock->surface = self;
-        if (held) static_cast<cIGZUnknown *>(held)->Release();
+        if (held) held->Release();
     }
     lock->rect = rect;
     lock->bits = locked.pBits;
@@ -354,20 +354,20 @@ uint32_t cLockableSurfaceDX<P>::LockRect(cSurfaceLock *lock, int32_t x, int32_t 
 template <class P> int32_t cLockableSurfaceDX<P>::Lock(cSurfaceLock *lock, bool readOnly)
 {
     D3DLOCKED_RECT locked; // read whatever LockRect answered
-    Check(this->GetD3DSurface()->LockRect(&locked, nullptr, (readOnly ? D3DLOCK_READONLY : 0) | D3DLOCK_NOSYSLOCK), 0x214);
+    Check(this->GetD3DSurface()->LockRect(&locked, nullptr, (readOnly ? D3DLOCK_READONLY : 0) | D3DLOCK_NOSYSLOCK), 532);
     ++mLockCount;
     D3DSURFACE_DESC desc;
-    Check(this->GetD3DSurface()->GetDesc(&desc), 0x219);
+    Check(this->GetD3DSurface()->GetDesc(&desc), 537);
     ifaces::cIPixelFormat *format = As<ifaces::cIPixelFormat>(this->GetPixelFormat());
     uint32_t rows = desc.Height / format->GetBlockHeight();
     if (rows == 0) rows = 1;
     const uint32_t rowBytes = format->GetRowBytes(desc.Width);
-    void *self = static_cast<P *>(this);
+    cILockableSurface *self = static_cast<P *>(this);
     if (lock->surface != self) {
         this->AddRef();
-        void *held = lock->surface;
+        cILockableSurface *held = lock->surface;
         lock->surface = self;
-        if (held) static_cast<cIGZUnknown *>(held)->Release();
+        if (held) held->Release();
     }
     lock->rect = RECT{0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
     lock->bits = locked.pBits;
@@ -380,10 +380,10 @@ template <class P> int32_t cLockableSurfaceDX<P>::Lock(cSurfaceLock *lock, bool 
 template <class P> void cLockableSurfaceDX<P>::Unlock(cSurfaceLock *lock)
 {
     --mLockCount;
-    Check(this->GetD3DSurface()->UnlockRect(), 0x260);
-    if (void *held = lock->surface) {
+    Check(this->GetD3DSurface()->UnlockRect(), 608);
+    if (cILockableSurface *held = lock->surface) {
         lock->surface = nullptr;
-        static_cast<cIGZUnknown *>(held)->Release();
+        held->Release();
     }
     lock->rect = RECT{}; // the original leaves an uninitialised local here
     lock->bits = nullptr;
@@ -419,7 +419,7 @@ bool cImageSurfaceDX::QueryInterface(uint32_t riid, void **out)
 bool cImageSurfaceDX::SurvivesModeChange()
 {
     D3DSURFACE_DESC desc;
-    Check(GetD3DSurface()->GetDesc(&desc), 0x29a);
+    Check(GetD3DSurface()->GetDesc(&desc), 666);
     if (desc.Pool == D3DPOOL_SCRATCH) return true;
     cIGZUnknown *deviceEnum = GetDevice()->GetDeviceEnum();
     return As<ifaces::cIDeviceEnum>(deviceEnum)->IsFormatSupportedOnDisplay(GetPixelFormat(), 1);
@@ -442,8 +442,10 @@ bool cImageSurfaceDX::Create(cIDeviceDX *device, uint32_t width, uint32_t height
                    : D3DPOOL_SCRATCH;
         break;
     default:
-        // ORIGINAL-BUG: any other choice passes the device pointer as the pool (the original's register reuse).
-        pool = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(device));
+        // The original's switch (0x162000) has cases 0-3 only; its default sets no pool, so the local keeps the device
+        // pointer left in its register. No caller is known to pass more than 3, so here the other choices get the
+        // default pool.
+        pool = D3DPOOL_DEFAULT;
         break;
     }
     IDirect3DSurface9 *surface = nullptr;
@@ -452,7 +454,7 @@ bool cImageSurfaceDX::Create(cIDeviceDX *device, uint32_t width, uint32_t height
                                                         static_cast<D3DPOOL>(pool), &surface, nullptr);
     bool done = false;
     if (hr == D3DERR_INVALIDCALL) {
-        Report(hr, 0x2d4);
+        Report(hr, 724);
     } else if (SUCCEEDED(hr)) {
         static_cast<cISurfaceDX *>(this)->Init(deviceDX, surface);
         done = true;

@@ -12,6 +12,7 @@
 // saves through (its cache cell 0x10faf6c holds a fake), the file reference whose slot 9 says "writable". A string a stream
 // fills is filled through the string's own vtable (the image's cRZString code on both sides). The game's new / delete are ours.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
@@ -169,7 +170,8 @@ void Populate(difftest::Context &ctx, Table &t, std::mt19937 &rng, bool duplicat
         }
     }
     t.Words()[1] = rng() % 4 == 0 ? rng() : rng() % 5;
-    t.raw[8] = rng() % 3 == 0 ? static_cast<uint8_t>(rng()) : static_cast<uint8_t>(rng() % 2);
+    // The dirty byte is a bool: the class stores only 0 / 1 and slot 17 takes a bool (narrowed from any byte value).
+    t.raw[8] = static_cast<uint8_t>(rng() % 2);
 }
 
 // A name for a lookup: an entry's (case flipped now and then), or a fresh one.
@@ -188,8 +190,8 @@ void PushText(Blob &b, const std::string &text)
     for (char c : text) b.push_back(static_cast<uint8_t>(c));
 }
 
-// The entry's bytes as the code can tell them: value bits, both texts, the strings' vtable words (equal to each other) and
-// reference counts.
+// The entry's bytes as the code can tell them: value bits, both texts, the strings' vtable words (equal to each other; the
+// first as it is, the compare taking our cRZString table for the game's: tests/vt_pairs.h) and reference counts.
 void CaptureEntry(Blob &b, uint8_t *entry)
 {
     uint32_t value;
@@ -198,7 +200,7 @@ void CaptureEntry(Blob &b, uint8_t *entry)
     PushText(b, Table::Name(entry).mString);
     PushText(b, Table::Desc(entry).mString);
     b.insert(b.end(), {*reinterpret_cast<uint32_t *>(entry + 8) == *reinterpret_cast<uint32_t *>(entry + 0x28),
-                       *reinterpret_cast<uint32_t *>(entry + 8) == uint32_t(uintptr_t(GameAddress<void>(cRZString::kVTable))),
+                       *reinterpret_cast<uint32_t *>(entry + 8),
                        *reinterpret_cast<uint32_t *>(entry + 0x1c), *reinterpret_cast<uint32_t *>(entry + 0x3c)});
 }
 
@@ -217,9 +219,8 @@ void Capture(Blob &b, Table &t)
 void Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    if (a == b) return;
-    size_t i = 0;
-    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+    if (vtpair::SameWords(a, b)) return;
+    size_t i = vtpair::FirstDiff(a, b);
     ctx.Fail("%s seed %u: differ at word %u (sizes %u/%u): %llx vs %llx", what, seed, unsigned(i), unsigned(a.size()), unsigned(b.size()),
              i < a.size() ? a[i] : 0ull, i < b.size() ? b[i] : 0ull);
 }
@@ -644,7 +645,7 @@ DIFF_TEST(FloatConstants_GetGZCLSID, 0x4df3f0)
 
 DIFF_TEST(FloatConstants_IsDirty, 0x1480a0)
 {
-    // The body is shared (folded) with other classes: ours is checked against it through the dirty byte, as it is.
+    // The body is shared (folded) with other classes: ours is checked against it through the dirty byte (0 / 1).
     RunSeeds(ctx, "IsDirty", 24, false, [&](difftest::Context &c, Table &t, std::mt19937 &, Blob &b) {
         b.push_back(t.Call<uint8_t>(c, 0x1480a0, 16));
     });
@@ -653,7 +654,10 @@ DIFF_TEST(FloatConstants_IsDirty, 0x1480a0)
 DIFF_TEST(FloatConstants_SetDirty, 0x1489f0)
 {
     RunSeeds(ctx, "SetDirty", 24, false, [&](difftest::Context &c, Table &t, std::mt19937 &rng, Blob &) {
-        t.Call<void>(c, 0x1489f0, 17, uint32_t(rng() % 3));
+        // A bool argument: the low byte 0 / 1 (narrowed from 0..2), the rest of the word noise a caller may leave.
+        const uint32_t noise = rng() % 3;
+        const uint32_t flag = rng() % 2;
+        t.Call<void>(c, 0x1489f0, 17, (noise << 8) | flag);
     });
 }
 
@@ -698,7 +702,7 @@ DIFF_TEST(FloatConstants_SetFloat, 0x4df8c0)
             // Often the value an entry holds already (no change, dirty left as it was), sometimes NaN over NaN.
             uint32_t bits = RandFloatBits(rng);
             if (t.Count() != 0 && rng() % 3 == 0) std::memcpy(&bits, t.Entry(rng() % t.Count()) + 4, 4);
-            t.raw[8] = rng() % 2 ? 0 : static_cast<uint8_t>(rng());
+            t.raw[8] = static_cast<uint8_t>(rng() % 2); // a bool byte (see Populate)
             t.SetFloat(c, name.c_str(), AsFloat(bits));
         }
     });

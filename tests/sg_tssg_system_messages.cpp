@@ -2,23 +2,26 @@
 // DoMessage 0x249130 (on the cIGZMessageTarget2 face at +8), SetLevelRange 0x254dc0, ReloadMaterials 0x2556a0,
 // RefreshMaterials 0x24b160 and TouchEntry 0x247fd0 (hook shape: the original runs on the same object image as ours).
 //
+// Per docs/verification.md §Difftest & plausible-code narrowing, draw gz::AnyBoolean as 0/1 only for typed bool
+// setters (0x2cae6756, 0x4c7ab209, 0xac730900–2, 0xec3f494d).
+// Byte and dword options retain the full random payload.
 // The world (tests/ts_services_fixture.h): a message fake (QueryInterface 0x65297976 gives the data fake or null; slot 4
 // the type) and its data fake (slots 8, 9, 13, 15 the any, 29 a query, 32 a source object whose QueryInterface gives a
 // fake or null); the service object (slot 5: the settings property set, whose slot 9 reads a boolean the seed draws, and
-// the holder of the material and detail objects); the cached cells the original's getters read (GetCachedSingleton,
-// GetCachedSlot23 and its lot world, the placement service 0x20e0b2, the cars object 0xb39000, the material object
+// the holder of the material and detail objects); the cached cells the original's getters read (TSGlobals,
+// GetGameStateController and its lot world, the placement service 0x20e0b2, the cars object 0xb39000, the material object
 // 0xae8900, the detail object 0xaead80, the message server 0x9c5a89, which logs posted messages by content); the framework
 // (slot 3: the occupant manager); and fakes in every manager field the handler uses. The object's own vtable is a table of
 // logging functions for the primary slots the handler calls (19, 20, 89..95).
 //
 // DoMessage's callees that are ours (CreateManagers, ReleaseManagers, SetLevelRange, ReloadMaterials, RefreshMaterials,
-// TouchEntry) are stood in on both sides and tested on their own; the originals it calls (0x24ebd0, 0x24c980, 0x254490)
-// are stood in over the image (both sides call the image's).
+// TouchEntry, ReadShaderOptions, SetUpLights, SetInsideObjectOnlyOnSelectedSimLevel) are stood in on both sides and
+// tested on their own (the last three in sg_tssg_system_shaders.cpp).
 //
 // Compared after each run: the result, the event log (pointers normalised to fake ids, object offsets, the any buffer or
 // "a stack address"), the object's 0x3b8 bytes, every fake's reference count and the getters' cache cells.
-// Two arguments are logged by their low byte only: the original pushes a register whose upper bytes are left over from
-// earlier code (mRefC0 slot 8 at 0x249d89 `mov dl, [eax+4]; ... push edx`; primary slot 91's flag at 0x24934b
+// For byte and bool parameters only the low byte is defined. In two cases the original pushes leftover upper bytes from
+// earlier code (mObjectModule slot 8 at 0x249d89 `mov dl, [eax+4]; ... push edx`; primary slot 91's flag at 0x24934b
 // `setne byte [ebp-0x14]; push dword [ebp-0x14]`), and the callees take a bool.
 #include "code_patch.h"
 #include "difftest.h"
@@ -146,7 +149,15 @@ uint32_t ReadSetting(Obj *, uint32_t *args)
     reinterpret_cast<uint8_t *>(any)[4] = gWorld.setting;
     return 1;
 }
-// mRefC0 slot 8 (one argument, a bool): logged by its low byte (see the top of the file), in place of the generic slot.
+uint32_t CharArg(Obj *, uint32_t *args);
+
+template <unsigned Index> uint32_t LogByte(Obj *, uint32_t *args)
+{
+    Ev(args[Index] & 0xff);
+    return 1;
+}
+
+// mObjectModule slot 8 (one argument, a bool): logged by its low byte (see the top of the file), in place of the generic slot.
 uint32_t __fastcall RefC0Slot8(Obj *self, void *, uint32_t on)
 {
     Ev(evCall);
@@ -234,11 +245,11 @@ template <uint32_t Rva> void __fastcall StandImage0(void *self, void *)
     Ev(Rva);
     Ev(Norm(P(self)));
 }
-void __fastcall StandSelected(void *self, void *, uint32_t on)
+// 0x254490 is a static __stdcall (it never reads ecx), so no object is recorded.
+void __stdcall StandSelected(uint32_t on)
 {
     Ev(evStand);
     Ev(0x254490);
-    Ev(Norm(P(self)));
     Ev(on & 0xff);
 }
 void __fastcall StandLevels(void *self, void *, int32_t first, int32_t last)
@@ -302,20 +313,20 @@ void SetUpFakes()
     F(fNewOccupants).Set(3, 0, 1u);
     F(fNewOccupants).Set(5, 1, 1u);
     // Every other slot the handler can call on the managers, with its argument count.
-    F(fShadow).Set(6, "dd", 1u);
-    F(fAnim).Set(12, "d", 1u);
+    F(fShadow).Set(6, "dx", 1u, LogByte<1>);
+    F(fAnim).Set(12, "x", 1u, LogByte<0>);
     F(fAnim).Set(20, "d", 1u);
-    F(fRef84).Set(18, "d", 1u);
-    F(fTerrain).Set(24, "dd", 1u);
-    F(fTerrain).Set(25, "d", 1u);
+    F(fRef84).Set(18, "x", 1u, LogByte<0>);
+    F(fTerrain).Set(24, "dx", 1u, LogByte<1>);
+    F(fTerrain).Set(25, "x", 1u, LogByte<0>);
     F(fLotSkirt).Set(16, 0, 1u);
-    F(fLotSkirt).Set(7, "d", 1u);
+    F(fLotSkirt).Set(7, "x", 1u, LogByte<0>);
     F(fRef90).Set(6, "d", 1u);
-    F(fRef90).Set(7, "d", 1u);
+    F(fRef90).Set(7, "x", 1u, LogByte<0>);
     F(fOccupants).Set(4, 0, 1u);
-    F(fOccupants).Set(6, "dd", 1u);
-    F(fCars).Set(31, "dd", 1u);
-    F(fMaterials).Set(30, "p", 1u);
+    F(fOccupants).Set(6, "dx", 1u, LogByte<1>);
+    F(fCars).Set(31, "dx", 1u, LogByte<1>);
+    F(fMaterials).Set(30, "x", 1u, &CharArg);
     F(fQueried).Set(6, 0, 1u);
 }
 
@@ -366,16 +377,17 @@ void DrawObject(std::mt19937 &gen, uint8_t *object)
 {
     for (uint32_t i = 0; i < kObjectSize; ++i) object[i] = uint8_t(gen());
     auto *sys = reinterpret_cast<cTSSGSystem *>(object);
-    sys->mVTable = gSelfVTable;
+    const void *const table = gSelfVTable; // the object's vtable word: the logging table
+    std::memcpy(sys, &table, sizeof table);
     auto pick = [&](nTSSG::SGRef &ref, unsigned fake) { ref.mObject = gen() % 4 ? &F(fake) : nullptr; };
     pick(sys->mShadowManager, fShadow);
     sys->mAnimSystem.mObject = &F(fAnim);
-    pick(sys->mRef84, fRef84);
+    pick(sys->mNHoodTerrain, fRef84);
     pick(sys->mTerrain, fTerrain);
     pick(sys->mLotSkirt, fLotSkirt);
-    pick(sys->mRef90, fRef90);
+    pick(sys->mLotImposterDisplay, fRef90);
     pick(sys->mNHoodOccupants, fOccupants);
-    pick(sys->mRefC0, fRefC0);
+    pick(sys->mObjectModule, fRefC0);
 }
 
 Blob Outcome(uint32_t result)
@@ -432,9 +444,9 @@ DIFF_TEST(sg_tssg_system_do_message, 0x249130)
     shape::StandIn refresh(0x24b160, &cTSSGSystem::RefreshMaterials, &StandRefresh);
     shape::StandIn touch(0x247fd0, &cTSSGSystem::TouchEntry, &StandTouch);
     shape::StandIn release(0x24f4e0, &cTSSGSystem::ReleaseManagers, &StandRelease);
-    fixture.Image(0x24ebd0, &StandImage0<0x24ebd0>);
-    fixture.Image(0x24c980, &StandImage0<0x24c980>);
-    fixture.Image(0x254490, &StandSelected);
+    shape::StandIn shaders(0x24ebd0, &cTSSGSystem::ReadShaderOptions, &StandImage0<0x24ebd0>);
+    shape::StandIn lights(0x24c980, &cTSSGSystem::SetUpLights, &StandImage0<0x24c980>);
+    shape::StandIn selected(0x254490, &cTSSGSystem::SetInsideObjectOnlyOnSelectedSimLevel, &StandSelected);
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x249130);
     for (uint32_t seed = 0; seed < 3000; ++seed) {
         std::mt19937 gen(seed * 2654435761u + 0x249130u);
@@ -459,12 +471,14 @@ DIFF_TEST(sg_tssg_system_do_message, 0x249130)
         auto prepare = [&] {
             std::mt19937 dataGen(dataSeed), cellGen(cellSeed);
             DrawData(dataGen, type.untested);
+            if (type.id == 0xec3f494d || type.id == 0x2cae6756 || type.id == 0x4c7ab209 || (type.id >= 0xac730900 && type.id <= 0xac730902))
+                gAny[4] &= 1;
             SetCells(cellGen);
         };
         Compare(ctx, "do_message", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             void *message = nullMessage ? nullptr : &F(fMessage);
             if (useOriginal) return original(gObject + 8, message);
-            return reinterpret_cast<nTSSG::cTSSGSystemMessageFace *>(gObject + 8)->DoMessage(message);
+            return reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::DoMessage(message);
         });
     }
 }
@@ -532,7 +546,7 @@ DIFF_TEST(sg_tssg_system_set_level_range, 0x254dc0)
         };
         Compare(ctx, "set_level_range", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, first, last);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->SetLevelRange(first, last);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::SetLevelRange(first, last);
             return 0;
         });
     }
@@ -552,11 +566,11 @@ DIFF_TEST(sg_tssg_system_reload_materials, 0x2556a0)
         const bool cached = seed % 2 == 0;
         auto prepare = [&] {
             *GameAddress<void *>(kQueriedCell) = cached ? &F(fMaterials) : nullptr;
-            F(fMaterials).Set(30, "p", 0u, &CharArg);
+            F(fMaterials).Set(30, "x", 0u, &CharArg);
         };
         Compare(ctx, "reload_materials", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->ReloadMaterials();
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::ReloadMaterials();
             return 0;
         });
     }
@@ -584,7 +598,7 @@ DIFF_TEST(sg_tssg_system_refresh_materials, 0x24b160)
         };
         Compare(ctx, "refresh_materials", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->RefreshMaterials();
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::RefreshMaterials();
             return 0;
         });
     }
@@ -615,7 +629,7 @@ DIFF_TEST(sg_tssg_system_touch_entry, 0x247fd0)
         };
         Compare(ctx, "touch_entry", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, id);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->TouchEntry(id);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::TouchEntry(id);
             return 0;
         });
     }

@@ -4,6 +4,7 @@
 // chosen by the test). Original and replacement therefore see identical calls and return values.
 // The SetGZSerializable test uses a test serializable whose slot 3 records its call.
 #include "difftest.h"
+#include "gz/cIGZSerializable.h"
 #include "rz/cRZOStream.h"
 
 #include <cstring>
@@ -12,6 +13,9 @@
 #include <vector>
 
 namespace {
+
+using A = cRZOStreamAdapters; // the hook rows' entries: each runs our member, qualified, on the hand-made object
+constexpr int kRawWriteSlot = 17;
 
 struct WriteRecord {
     bool toObject; // written through the object under test
@@ -63,7 +67,7 @@ struct OStreamVTable {
     {
         std::memcpy(slots, ctx.image.At(cRZOStream::kVTable), sizeof(slots));
         slots[1] = reinterpret_cast<void *>(&RecordAddRef);
-        slots[cRZOStream::kRawWriteSlot] = reinterpret_cast<void *>(&RecordWrite);
+        slots[kRawWriteSlot] = reinterpret_cast<void *>(&RecordWrite);
     }
 };
 
@@ -172,7 +176,7 @@ DIFF_TEST(cRZOStream_QueryInterface, 0x1b5f6c)
             return orig(a.Object(), riid, nullOut ? nullptr : reinterpret_cast<void **>(outA));
         });
         Trace got = Capture(b.ObjectAddress(), 0, [&] {
-            return static_cast<uint32_t>(b.Object()->QueryInterface(riid, nullOut ? nullptr : reinterpret_cast<void **>(outB)));
+            return static_cast<uint32_t>(A::QueryInterface(b.Object(), nullptr, riid, nullOut ? nullptr : reinterpret_cast<void **>(outB)));
         });
         // The caller reads only al for a bool return, so compare the low byte.
         want.ret &= 0xff;
@@ -204,7 +208,7 @@ DIFF_TEST(cRZOStream_SetSint16, 0x1b621c)
         b.Init(vt.slots, 0, flag);
         // The original takes a 32-bit stack slot holding the sign-extended value.
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), static_cast<uint32_t>(static_cast<int32_t>(value))); });
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetSint16(value); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetSint16(b.Object(), nullptr, value); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint16(%d) flag 0x%08x", value, flag);
         Expect(ctx, what, a, b, want, got);
@@ -225,7 +229,7 @@ DIFF_TEST(cRZOStream_SetUint16, 0x1b6459)
         a.Init(vt.slots, 0, flag);
         b.Init(vt.slots, 0, flag);
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), value); });
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetUint16(value); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetUint16(b.Object(), nullptr, value); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint16(%u) flag 0x%08x", value, flag);
         Expect(ctx, what, a, b, want, got);
@@ -247,7 +251,7 @@ DIFF_TEST(cRZOStream_SetSint32, 0x1b62b0)
         a.Init(vt.slots, 0, flag);
         b.Init(vt.slots, 0, flag);
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), static_cast<uint32_t>(value)); });
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetSint32(value); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetSint32(b.Object(), nullptr, value); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint32(0x%08x) flag 0x%08x", static_cast<uint32_t>(value), flag);
         Expect(ctx, what, a, b, want, got);
@@ -271,7 +275,7 @@ DIFF_TEST(cRZOStream_SetFloat32, 0x1b5ffc)
         a.Init(vt.slots, 0, flag);
         b.Init(vt.slots, 0, flag);
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), value); });
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetFloat32(value); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetFloat32(b.Object(), nullptr, value); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat32(0x%08x) flag 0x%08x", bits, flag);
         Expect(ctx, what, a, b, want, got);
@@ -297,7 +301,7 @@ DIFF_TEST(cRZOStream_SetFloat64, 0x1b608b)
         a.Init(vt.slots, 0, flag);
         b.Init(vt.slots, 0, flag);
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), value); });
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetFloat64(value); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetFloat64(b.Object(), nullptr, value); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat64(0x%016llx) flag 0x%08x", static_cast<unsigned long long>(bits), flag);
         Expect(ctx, what, a, b, want, got);
@@ -318,7 +322,7 @@ DIFF_TEST(cRZOStream_SetGZSerializable, 0x1b60fc)
     for (int i = 0; i < 2000; ++i) {
         uint32_t flag = PickFlag(rng, i);
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
-        uint32_t res = kWriteResults[(i / 5) % std::size(kWriteResults)];
+        uint32_t res = (i / 5) % 2; // Write answers a bool; ours returns it zero-extended where the original passes eax on whole
         Slot a, b;
         a.Init(vt.slots, 0, flag);
         b.Init(vt.slots, 0, flag);
@@ -326,7 +330,7 @@ DIFF_TEST(cRZOStream_SetGZSerializable, 0x1b60fc)
         gSerializable = &serA;
         Trace want = Capture(a.ObjectAddress(), wr, [&] { return orig(a.Object(), &serA); });
         gSerializable = &serB;
-        Trace got = Capture(b.ObjectAddress(), wr, [&] { return b.Object()->SetGZSerializable(&serB); });
+        Trace got = Capture(b.ObjectAddress(), wr, [&] { return A::SetGZSerializable(b.Object(), nullptr, reinterpret_cast<cIGZSerializable *>(&serB)); });
         Expect(ctx, "SetGZSerializable", a, b, want, got);
         // The serializable is only called, never written: its memory must match too.
         ++ctx.cases;

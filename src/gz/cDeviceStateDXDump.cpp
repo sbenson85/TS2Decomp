@@ -28,12 +28,10 @@ void cDeviceStateDX::DumpInfo(cIGZUnknown *stream)
     const float divisor = static_cast<float>(count != 0 ? count : 1u);
     const float total = static_cast<float>(bytes);
     cRZString line;
-    line.Construct();
     line.Sprintf("State blocks alloc size: %.1fKB, avg: %.1fbytes, avg state changes: %.1f\n",
                  static_cast<double>(total * 0.0009765625f), static_cast<double>(total / divisor),
                  static_cast<double>(static_cast<float>(changes) / divisor));
     out->SetRZCharStr(line.ToChar());
-    line.Destruct();
 }
 
 } // namespace nGZGraphic4

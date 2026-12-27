@@ -1,9 +1,11 @@
 // Differential test for cTSObject::vf246 (0x53e560), the node execution the interpreter's RunNode slot reaches: the
 // object's slots 332 / 333, the sim subobject's slots 38 / 39, the gate's word 0x35 and the notification to the service
-// hub, on fake objects. The unhandled path into opcode 0x1c (PrimRObject::Prim1C, verified on its own) is not exercised:
-// nodes nobody handles use another opcode and raise error 5.
+// hub, on fake objects. A node nobody handles raises error 5, or with opcode 0x1c runs "run tree by name"
+// (PrimRObject::Prim1C, verified on its own): here on a frame waiting for the named tree's answer, the sim's last branch.
+#include "simantics/PrimR.h"
 #include "simantics/TreeSimRunNode.h"
 #include "simantics_treesim_world.h"
+#include "vt_pairs.h"
 
 #include <climits>
 #include <windows.h>
@@ -59,10 +61,12 @@ struct RunFx {
     void *vtHub[8];
     void *vtSinkObj[8];
     void *vtNode[32];
+    void *vtFrame[32];
+    void *vtContext[32];
     GateWordCell gate;
     NodeCell node;
-    FrameCell frame;
-    Cell hub, sink;
+    Cell frame;
+    Cell hub, sink, context;
     uint32_t canary;
 };
 
@@ -93,6 +97,22 @@ TSW_FN2(SimAfterEdith, frame, node)
     Rec(self, 39, {frame, node});
     return 0;
 }
+TSW_FN0(SimLastBranch)
+{
+    Rec(self, 29, {});
+    const uint32_t v = Mix(gSeed, 29, 1);
+    return v % 2 ? v & 0xffffff00u : v | 1; // a byte under junk
+}
+TSW_FN0(FrameWaiting) // the resume state
+{
+    Rec(self, 18, {});
+    return 1;
+}
+TSW_FN0(ContextDefTable) // not used by a waiting frame
+{
+    Rec(self, 24, {});
+    return 0;
+}
 TSW_FN1(GateWord, i)
 {
     Rec(self, 15, {i});
@@ -112,7 +132,7 @@ TSW_FN2(SinkSet, name, value)
     gTrace.push_back(static_cast<uint32_t>(text->size()));
     for (char c : *text) gTrace.push_back(static_cast<uint8_t>(c));
     const uint32_t *any = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(value));
-    gTrace.push_back(any[0]);
+    gTrace.push_back(vtpair::ToGame(any[0])); // our AnyUint32 table as the game's (vt_pairs.h)
     gTrace.push_back(any[1]);
     return 0;
 }
@@ -128,6 +148,9 @@ void BuildRun(RunFx &fx, uint32_t seed)
     fx.vtObject[333] = P(&ObjAfter);
     fx.vtSim[38] = P(&SimEdith);
     fx.vtSim[39] = P(&SimAfterEdith);
+    fx.vtSim[29] = P(&SimLastBranch);
+    fx.vtFrame[18] = P(&FrameWaiting);
+    fx.vtContext[24] = P(&ContextDefTable);
     fx.vtGate[15] = P(&GateWord);
     fx.vtHub[5] = P(&HubGet);
     fx.vtSinkObj[1] = P(&AddRefFake);
@@ -137,21 +160,21 @@ void BuildRun(RunFx &fx, uint32_t seed)
     fx.vtNode[16] = P(&NdParam);
     TreeRunNodeObject *obj = reinterpret_cast<TreeRunNodeObject *>(fx.object);
     for (uint8_t &b : fx.object) b = static_cast<uint8_t>(r());
-    obj->mVTable = fx.vtObject;
-    *reinterpret_cast<void ***>(fx.object + 4) = fx.vtSim;
+    void *const *const faces[2] = {fx.vtObject, fx.vtSim}; // the object's own table and its sim's
+    std::memcpy(fx.object, faces, sizeof(faces));
     fx.gate.vt = fx.vtGate;
     fx.gate.refs = 1;
     fx.gate.word35 = r() & 0xffff;
     obj->mGate = &fx.gate;
+    fx.context.vt = fx.vtContext;
+    reinterpret_cast<PrimRObject *>(fx.object)->mContext = &fx.context;
+    fx.frame.vt = fx.vtFrame;
     fx.hub.vt = fx.vtHub;
     fx.sink.vt = fx.vtSinkObj;
     fx.sink.refs = 1;
     fx.node.vt = fx.vtNode;
     fx.node.refs = 1;
-    // Never opcode 0x1c: an unhandled node then raises error 5.
-    uint16_t opcode = static_cast<uint16_t>(r() % 0x7f);
-    if (opcode == 0x1c) opcode = 0x1d;
-    fx.node.opcode = opcode;
+    fx.node.opcode = r() % 4 == 0 ? 0x1c : static_cast<uint16_t>(r() % 0x7f);
     for (uint8_t &b : fx.node.param) b = static_cast<uint8_t>(r());
     gBase = &fx;
     gBaseSize = sizeof(fx);

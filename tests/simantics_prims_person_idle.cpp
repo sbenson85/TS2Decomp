@@ -86,7 +86,7 @@ void BuildIdle(WorldP &w, uint32_t seed)
 DIFF_TEST(PrimPerson_IdleForInput, 0x521b90)
 {
     const SavedGlobals saved(ctx);
-    gBeforeRun = [&](WorldP &w) { SetGlobals(ctx, w); };
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](WorldP &w) { SetGlobals(ctx, w); });
 
     auto original = ctx.Original<OrigFn>(0x521b90);
     // The empty-queue range error: the original raises the game's out_of_range, ours the toolchain's; both become code 0x77.
@@ -118,8 +118,6 @@ DIFF_TEST(PrimPerson_IdleForInput, 0x521b90)
                 ++ret[w.param[8] & 1][t.oa.ret];
             }
         });
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     for (int b = 0; b < 2; ++b)
         for (int v = 1; v <= 3; ++v)
             if (!(b == 1 && v == 2) && ret[b][v] < 50) ctx.Fail("coverage: branch %d return %d seen %u", b, v, ret[b][v]);

@@ -12,8 +12,6 @@
 
 namespace {
 
-ifaces::cIGZPropertySetSerializer *Serializer(void *object) { return As<ifaces::cIGZPropertySetSerializer>(object); }
-
 // A counted pointer the original keeps in a local and releases on the way out (also on failure).
 struct ReleaseOnExit {
     void *object = nullptr;
@@ -45,8 +43,8 @@ void *Delegate(void **slot, bool binary)
 // 0x241f2c: the delegates are released in reverse order of declaration (binary first); the pointers are left as they were.
 cGZPropertySetSerializerUint32::~cGZPropertySetSerializerT()
 {
-    if (mBinary) Serializer(mBinary)->Release();
-    if (mXml) Serializer(mXml)->Release();
+    if (mBinary) As<ifaces::cIGZPropertySetSerializer>(mBinary)->Release();
+    if (mXml) As<ifaces::cIGZPropertySetSerializer>(mXml)->Release();
 }
 
 // slot 0 (folded 0x237d6f): AddRef through slot 1.
@@ -89,13 +87,13 @@ bool cGZPropertySetSerializerUint32::Read(void *stream, cGZPropertySetUint32 *se
 // 0x242547
 bool cGZPropertySetSerializerUint32::ReadWith(void *stream, cGZPropertySetUint32 *set, uint8_t binary)
 {
-    return Serializer(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Read(stream, set);
+    return As<ifaces::cIGZPropertySetSerializer>(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Read(stream, set);
 }
 
 // 0x242899: the delegates ignore the flag; the original pushes 0.
 bool cGZPropertySetSerializerUint32::Write(void *stream, cGZPropertySetUint32 *set, uint8_t binary)
 {
-    return Serializer(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Write(stream, set, false);
+    return As<ifaces::cIGZPropertySetSerializer>(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Write(stream, set, false);
 }
 
 // ---- the RVA hooks' adapters (qualified calls, bodies inlined) ----

@@ -11,7 +11,9 @@
 // fk9 the frame's kind object, fk10 skeleton, fk11 its virtual base, fk12 framework, fk13 skeleton node;
 // sub0 message server.
 #include "code_patch.h"
+#include "rz/ServiceGetters.h"
 #include "simantics_prims_t.h"
+#include "scoped_restore.h"
 
 #include "rz/cRZString.h"
 #include "sg/SGUtilities.h"
@@ -157,14 +159,15 @@ uint32_t __fastcall QiX(void *self, void *, uint32_t iid, void **out)
     return Scripted(self, 1099);
 }
 
-// A placement writer (slot 54): the position and the rotation from the script.
+// A placement writer (slot 54, cICompositionTreeNode::GetWorldTransform): fills 7 floats and returns out in eax
+// (MSVC x86 ABI for 28-byte struct-by-value return).
 uint32_t __fastcall Place54(void *self, void *, float *out)
 {
     Tick();
     gTrace.push_back(Off(self));
     gTrace.push_back(54u << 8 | 1u);
     for (int i = 0; i < 7; ++i) out[i] = ScriptFloat(Scripted(self, 1054 + i));
-    return 0;
+    return reinterpret_cast<uint32_t>(out);
 }
 
 uint32_t __fastcall MsgAddRefX(void *, void *)
@@ -301,6 +304,7 @@ void Build17(World &w, uint32_t seed)
 DIFF_TEST(PrimT_Prim17, 0x59f370)
 {
     CodePatch p1(ctx, 0x9c5b7e, reinterpret_cast<void *>(&StubSoundProbe));
+    shape::CodePatch p1Ours(shape::CodeOf(&GetCachedSoundProbe), shape::CodeOf(&StubSoundProbe));
     shape::StandIn p2(0xae7490, &nGZSceneGraph::FindNodeByName, &StubFindNode);
     shape::StandIn p3(0x7dcc00, &worldmath::FixedToPosition, &StubCellToWorld);
 
@@ -308,10 +312,9 @@ DIFF_TEST(PrimT_Prim17, 0x59f370)
     uint8_t *director = ctx.image.At<uint8_t>(0x10c9390);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
-    const int savedGuard = *ctx.image.At<int>(0x10c93f4);
-    uint8_t savedBytes[0x64];
-    std::memcpy(savedBytes, director, sizeof(savedBytes));
+    const ScopedRestore epoch(tls[1]);
+    const ScopedRestore guard(*ctx.image.At<int>(0x10c93f4));
+    const ScopedRestore directorBytes(director, 0x64);
     static void *fakeVTable[32];
     static struct {
         void *vtable;
@@ -319,39 +322,36 @@ DIFF_TEST(PrimT_Prim17, 0x59f370)
     } fakeService;
     fakeVTable[23] = reinterpret_cast<void *>(+[](void *, void *) -> void * { return nullptr; });
     fakeService.vtable = fakeVTable;
-    void *const savedService = *ctx.image.At<void *>(0x10c9378);
+    const ScopedRestore service(*ctx.image.At<void *>(0x10c9378));
     *ctx.image.At<void *>(0x10c9378) = &fakeService;
     std::memset(director, 0xCD, 0x64);
     ctx.Original<void *(__thiscall *)(void *)>(0x144897)(director);
     *ctx.image.At<int>(0x10c93f4) = 5;
     tls[1] = 0x7fffffff;
     void **server = ctx.image.At<void *>(0x10f519c);
-    void *const savedServer = *server;
+    const ScopedRestore restoreServer(*server);
 
-    // The two float triples the handler reads from game globals.
+    // Narrowed to the actual game values: XC static initialisers 0x13c870 (slot 291) and 0x13c8c0 (slot 292) set
+    // 0x10dbdcc to {0, 1, 0} and 0x10dbdd8 to {0, 0, 1}, and xrefs.py confirms no other function writes them.
     float *globals = ctx.image.At<float>(0x10dbdcc);
-    float savedGlobals[6];
-    std::memcpy(savedGlobals, globals, sizeof(savedGlobals));
-    std::mt19937 gr(17);
-    for (float *g = globals; g < globals + 6; ++g) *g = ScriptFloat(gr());
+    const ScopedRestore triples(globals, 6 * sizeof(float));
+    globals[0] = 0.0f;
+    globals[1] = 1.0f;
+    globals[2] = 0.0f;
+    globals[3] = 0.0f;
+    globals[4] = 0.0f;
+    globals[5] = 1.0f;
     // 0x10dbdd8 follows 0x10dbdcc by 12 bytes: the two triples are consecutive.
 
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         ResetQueues();
         *reinterpret_cast<void **>(director + 0x30) = &w.fk[12];
         *server = &w.sub[0];
         gFwCall = 0;
         gVbTable[0] = 0;
         gVbTable[1] = static_cast<int32_t>(reinterpret_cast<uint8_t *>(&w.fk[11]) - reinterpret_cast<uint8_t *>(&w.fk[10]) - 4);
-    };
+    });
     Stats st = RunHandler(ctx, "Prim17", 0x59f370, 80000, Build17,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return SelfT(o)->Prim17(f, p); });
-    gBeforeRun = nullptr;
-    std::memcpy(globals, savedGlobals, sizeof(savedGlobals));
-    tls[1] = savedEpoch;
-    *ctx.image.At<int>(0x10c93f4) = savedGuard;
-    std::memcpy(director, savedBytes, sizeof(savedBytes));
-    *ctx.image.At<void *>(0x10c9378) = savedService;
-    *server = savedServer;
     if (st.throws < 500 || st.byRet[1] < 20000) ctx.Fail("coverage: %u throws, returns 1: %u", st.throws, st.byRet[1]);
 }

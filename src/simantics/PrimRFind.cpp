@@ -3,15 +3,29 @@
 #include "game/vtable.h"
 #include "ifaces/cTSObject.h"
 
-#include "game/game.h"
-#include "game/original.h"
+#include "simantics/AutonomyHelpers.h"
 #include "simantics/PrimRCommon.h"
+#include "simantics/PrimRFindDeleteHelpers.h"
 
 #include "rz/GameAllocator.h"
+#include "rz/StaticGetters.h"
+
+#include "world/WorldService.h"
+#include "world/cPartitionManager.h"
+#include "world/cWallGraph.h"
+#include "world/cWorldDB.h"
 
 #include <cstring>
+#include <limits>
 #include <functional>
 #include <unordered_set>
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cIEdithObjectFunction.h"
+#include "ifaces/cIEdithObjectFunctionTable.h"
+#include "ifaces/GscObjectTable.h"
 
 using namespace primr;
 
@@ -20,39 +34,6 @@ using namespace primr;
 // ---------------------------------------------------------------------------------------------------------
 
 namespace {
-
-// The container helpers the handler walks its object list with (std::list-like iterators, a hash set of numbers,
-// a vector); all of them are the original's (not replaced yet). An iterator is one pointer.
-using IterOut = uint32_t *;
-inline uint32_t ListBegin(void *list)
-{
-    uint32_t out;
-    OriginalFunction<IterOut(__thiscall *)(void *, IterOut), 0x5a98e0>()(list, &out);
-    return out;
-}
-inline uint32_t ListEnd(void *list) // 0x5a9bd0 (also used on the visited set)
-{
-    uint32_t out;
-    OriginalFunction<IterOut(__thiscall *)(void *, IterOut), 0x5a9bd0>()(list, &out);
-    return out;
-}
-inline bool IterNotEqual(uint32_t it, uint32_t other) // 0x57cbb0
-{
-    return OriginalFunction<uint8_t(__thiscall *)(uint32_t *, const uint32_t *), 0x57cbb0>()(&it, &other) != 0;
-}
-inline bool IterEqual(uint32_t it, uint32_t other) // 0x57cb80
-{
-    return OriginalFunction<uint8_t(__thiscall *)(uint32_t *, const uint32_t *), 0x57cb80>()(&it, &other) != 0;
-}
-inline void **IterValue(uint32_t *it) // 0x57cca0: the address of the element
-{
-    return OriginalFunction<void **(__thiscall *)(uint32_t *), 0x57cca0>()(it);
-}
-inline void IterAdvance(uint32_t *it) // 0x57cd00 (post-increment, the old value goes to the first argument)
-{
-    uint32_t old;
-    OriginalFunction<IterOut(__thiscall *)(uint32_t *, IterOut, int), 0x57cd00>()(it, &old, 0);
-}
 
 // The set of object numbers the person may use: the toolchain's std::unordered_set of 32-bit numbers (the original's
 // 0x57c3d0 builds it, 0x55db30 finds in it, 0x38eef0 and 0x1fcdb0 free its two blocks; those are library code,
@@ -69,14 +50,18 @@ struct VisitedSet {
     bool Contains(int32_t key) const { return mSet.find(key) != mSet.end(); }
 };
 
-// A reference to a list element (0x57c330): copies the pointer and AddRefs it.
-struct Candidate {
-    RZAutoRef mRef{nullptr};
-    explicit Candidate(void **element) { OriginalFunction<void(__thiscall *)(void *, void **), 0x57c330>()(&mRef, element); }
-    Candidate(const Candidate &) = delete;
-    ~Candidate() noexcept { mRef.ReleaseUnguarded(); }
-    void *Get() const { return mRef.mObject; }
-};
+// The room (partition) a candidate's tile centre lies in: 0 when the centre is outside every room.
+int16_t RoomAtTileOf(ifaces::cTSObject *tileHolder)
+{
+    uint8_t tileBytes[4];
+    tileHolder->GetTileBytes(tileBytes);
+    int32_t tile[3];
+    float centre[3];
+    simgeom::TileFromBytes(tile, tileBytes);
+    simgeom::TileCentre(centre, tile);
+    nTSWorld::cIWorldDB *const world = static_cast<nTSWorld::cIWorldDB *>(GetWorldDB());
+    return world->GetPartitions()->GetRoomAtPosition(centre, 0, true);
+}
 
 } // namespace
 
@@ -109,193 +94,172 @@ uint32_t PrimRObject::Prim0E(void *frame, const PrimParamView *param)
     As<ifaces::cTSObject>(this)->GetArgument(1u); // (the answer is not used)
     void *operandObject = this;
     uint32_t number = 0xffffffffu;
-    void *table = Call<void *>(mContext, 26);
+    void *table = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectTable());
     const uint8_t f6 = Byte(param, 6);
     if (f6 & 8) {
-        const int16_t id = Read(this, Byte(param, 7), Word(param, 8), nullptr, nullptr);
-        operandObject = Call<void *>(table, 29, static_cast<int32_t>(id));
+        const int16_t id = Read(Byte(param, 7), Word(param, 8), nullptr, nullptr);
+        operandObject = As<ifaces::GscObjectTable>(table)->FindObject(static_cast<int32_t>(id));
         if (!operandObject) Raise(0x17);
     }
     if ((f6 & 4) || (f6 & 0x20)) {
         void *source = (f6 & 8) ? operandObject : this;
-        number = static_cast<uint16_t>(Call<int16_t>(source, 131));
+        number = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(source)->GetOwnerId()));
     }
 
-    void *positionService = nullptr;
+    nTSWorld::cIWallGraph *positionService = nullptr;
     float position[3] = {-1.0f, -1.0f, 0.0f};
     if (f6 & 0x10) {
-        void *service = OriginalFunction<void *(__cdecl *)(), 0x212e61>()();
-        void *inner = Call<void *>(service, 39);
-        positionService = Call<void *>(inner, 40, 5u);
+        nTSWorld::cIWorldDB *const service = worldsvc::GetWorldDB();
+        positionService = service->GetPartitions()->GraphForKind(5);
         if (positionService) {
             if (!operandObject) Raise(0x17);
             uint8_t scratch[12];
-            const float *p = Call<const float *>(operandObject, 42, scratch);
+            const float *p = static_cast<const float *>(As<ifaces::cTSObject>(operandObject)->GetDefinitionKey(scratch));
             std::memcpy(position, p, sizeof(position));
         }
     }
 
-    float best = *GameAddress<float>(0xda1eb8);
-    void *registry = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(this) + 0x1c4);
-    void *list = Call<void *>(registry, 32, static_cast<uint32_t>(function));
-    uint32_t bestIt = ListEnd(list);
+    float best = -std::numeric_limits<float>::max();
+    const ObjectList *const list = static_cast<const ObjectList *>(
+        As<ifaces::GscObjectTable>(mObjectRegistry)->GetObjectsOfFunction(static_cast<uint32_t>(function)));
+    ObjectListIterator bestIt = list->end();
 
     VisitedSet visited;
     bool haveInterface = false;
     Held ownInterface;
-    if (Call<uint8_t>(this, 0, 0x5a69d3d5u, &ownInterface.mRef.mObject)) {
+    if (As<ifaces::cTSObject>(this)->QueryInterface(0x5a69d3d5u, &ownInterface.mRef.mObject)) {
         if (function != 0x35) {
-            const int16_t mine = Call<int16_t>(this, 131);
-            haveInterface = Call<uint8_t>(ownInterface.Get(), 150, &visited.mSet, static_cast<int32_t>(mine)) != 0;
+            const int16_t mine = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetOwnerId());
+            haveInterface = As<ifaces::cITSPerson>(ownInterface.Get())->FillAllowedOwnerIds(&visited.mSet, static_cast<int32_t>(mine)) != 0;
         }
-        Call<void>(ownInterface.Get(), 59, 0u);
+        As<ifaces::cITSPerson>(ownInterface.Get())->SetSearching(0u);
     }
 
-    void *stackList = nullptr;
-    if (Byte(param, 0xa) & 1) {
+    // Bit 0 of the fourth operand word: only objects in the stack object's list qualify.
+    const bool inStackList = (param->mOperands[3] & 1) != 0;
+    const ShortVector *stackList = nullptr;
+    if (inStackList) {
         const int16_t owner = As<ifaces::cTSObject>(this)->GetArgument(0u);
-        void *object = Call<void *>(table, 29, static_cast<int32_t>(owner));
+        void *object = As<ifaces::GscObjectTable>(table)->FindObject(static_cast<int32_t>(owner));
         if (!object) Raise(8);
         const uint16_t second = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(1u));
-        stackList = Call<void *>(object, 265, static_cast<uint32_t>(second));
+        stackList = static_cast<const ShortVector *>(As<ifaces::cTSObject>(object)->GetCinematicTarget(static_cast<int32_t>(second)));
         if (!stackList) Raise(0x6c);
     }
 
-    const float one = *GameAddress<float>(0xd9c698);
-    uint32_t it = ListBegin(list);
-    if (IterNotEqual(it, ListEnd(list))) {
-        do {
-            {
-                Candidate candidate(IterValue(&it));
-                void *object = candidate.Get();
-                // `accepts` returns true when the candidate passes every filter; false skips it.
-                [&] {
-                    if (!object) return;
-                    if (Call<uint8_t>(object, 25, 0x10000u)) return;
-                    if (Call<uint8_t>(object, 25, 0x20000u)) return;
-                    if (Call<uint8_t>(object, 13, 0x38u) & 5) return;
-                    const uint32_t flags6b = Call<uint32_t>(object, 13, 0x6bu);
-                    if ((flags6b & 0xffff) != 0) {
-                        if (function != 0x1f) return;
-                        if ((flags6b & 0xff00) != 0x200) return;
-                    }
-                    if (haveInterface) {
-                        const int32_t id = Call<int16_t>(object, 131);
-                        if (!visited.Contains(id)) return;
-                    }
-                    if (function == 0x2a || function == 0x2c) {
-                        if (static_cast<int8_t>(f6) >= 0) {
-                            if (Call<int16_t>(object, 13, 0x19u) > 0) return;
-                        }
-                    } else {
-                        if (Call<uint8_t>(object, 129)) return;
-                        if (Call<uint8_t>(object, 190, static_cast<uint32_t>(static_cast<uint8_t>(~f6) >> 7))) return;
-                        if (Call<uint8_t>(object, 135)) return;
-                    }
-
-                    void *type = Call<void *>(object, 91);
-                    void *entry = Call<void *>(type, 11, static_cast<uint32_t>(function));
-                    if (!entry) return;
-                    if (Call<int16_t>(entry, 6) == 0 && Call<int16_t>(entry, 8) == 0) return;
-
-                    if (cell == -1) {
-                        Call<void>(this, 14, 0x42u, 0x32u);
-                    } else {
-                        const uint16_t value = static_cast<uint16_t>(Call<int16_t>(object, 13, static_cast<uint32_t>(cell)));
-                        Call<void>(this, 14, 0x42u, static_cast<uint32_t>(value));
-                        if (Call<int16_t>(this, 13, 0x42u) == 0) return;
-                    }
-
-                    if (Call<int16_t>(entry, 8) != 0) {
-                        // The secondary subobject's slot 15 checks the two objects can meet (eight arguments).
-                        const uint32_t operandNumber = static_cast<uint16_t>(Call<int16_t>(operandObject, 47));
-                        const uint32_t entryNumber = static_cast<uint16_t>(Call<int16_t>(entry, 8));
-                        const uint32_t objectNumber = static_cast<uint16_t>(Call<int16_t>(object, 47));
-                        const uint32_t objectLink = Call<uint32_t>(object, 89);
-                        void *sub = &mSecondary;
-                        if (!Call<uint8_t>(sub, 15, objectLink, objectNumber, entryNumber, operandNumber, 4u, 0u, 0u, 0u)) return;
-                        if (function == 0x2a || function == 0x35) {
-                            // ORIGINAL-BUG: the own-interface query's answer is not checked here either.
-                            if (Call<uint8_t>(ownInterface.Get(), 46)) {
-                                const uint16_t value = static_cast<uint16_t>(Call<int16_t>(object, 13, 0x70u));
-                                Call<void>(this, 14, 0x42u, static_cast<uint32_t>(value));
-                            }
-                        }
-                        if (Call<int16_t>(this, 13, 0x42u) == 0) return;
-                    }
-
-                    // Whether the candidate is acceptable by the primitive's selection flags.
-                    bool accepted;
-                    if (f6 & 1) {
-                        uint8_t scratch[4];
-                        Call<void>(object, 101, scratch);
-                        uint8_t first[12], dest[12];
-                        simgeom::TileFromBytes(reinterpret_cast<int32_t *>(first), scratch);
-                        simgeom::TileCentre(reinterpret_cast<float *>(dest), reinterpret_cast<const int32_t *>(first));
-                        void *service = OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()();
-                        void *inner = Call<void *>(service, 39);
-                        accepted = static_cast<uint16_t>(Call<int16_t>(inner, 80, dest, 0u, 1u)) == 0;
-                    } else if (f6 & 2) {
-                        uint8_t scratch[4];
-                        Call<void>(object, 101, scratch);
-                        uint8_t first[12], dest[12];
-                        simgeom::TileFromBytes(reinterpret_cast<int32_t *>(first), scratch);
-                        simgeom::TileCentre(reinterpret_cast<float *>(dest), reinterpret_cast<const int32_t *>(first));
-                        void *service = OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()();
-                        void *inner = Call<void *>(service, 39);
-                        accepted = static_cast<uint16_t>(Call<int16_t>(inner, 80, dest, 0u, 1u)) != 0;
-                    } else if (Byte(param, 6) & 4) {
-                        accepted = static_cast<uint16_t>(Call<int16_t>(object, 131)) == static_cast<uint16_t>(number);
-                    } else if (f6 & 0x20) {
-                        accepted = static_cast<uint16_t>(Call<int16_t>(object, 131)) != static_cast<uint16_t>(number);
-                    } else if (f6 & 0x40) {
-                        accepted = Call<int16_t>(object, 131) == personId;
-                    } else if (Byte(param, 0xa) & 1) {
-                        int32_t id = static_cast<uint16_t>(Call<int16_t>(object, 131));
-                        uint32_t endOut, beginOut, foundOut, end2Out;
-                        OriginalFunction<IterOut(__thiscall *)(void *, IterOut), 0x5a9c60>()(stackList, &endOut);
-                        OriginalFunction<IterOut(__thiscall *)(void *, IterOut), 0x5a9970>()(stackList, &beginOut);
-                        OriginalFunction<IterOut(__cdecl *)(IterOut, uint32_t, uint32_t, int32_t *), 0x57bef0>()(&foundOut, beginOut, endOut, &id);
-                        OriginalFunction<IterOut(__thiscall *)(void *, IterOut), 0x5a9c60>()(stackList, &end2Out);
-                        accepted = !IterEqual(foundOut, end2Out);
-                    } else {
-                        accepted = true;
-                    }
-                    if (!accepted) return;
-
-                    // The score: the rating cell, discounted by distance and weighted by the person's opinion.
-                    const int32_t rating = Call<int16_t>(this, 13, 0x42u);
-                    void *measurer = (f6 & 8) ? operandObject : this;
-                    const float distance = Call<float>(measurer, 128, object, *GameAddress<float>(0x1014404));
-                    float scale = distance / *GameAddress<float>(0x1014400);
-                    scale = scale + one;
-                    float score = one / scale;
-                    score = score * static_cast<float>(rating);
-                    if (ownInterface.Get()) {
-                        const float first = Call<float>(ownInterface.Get(), 79, object);
-                        const float second = Call<float>(ownInterface.Get(), 78, object, 0u);
-                        float combined = (first + one) * score;
-                        score = second * combined;
-                    }
-                    if (!(score > best)) return;
-                    if ((f6 & 0x10) && positionService) {
-                        uint8_t scratch[12];
-                        const float *other = Call<const float *>(object, 42, scratch);
-                        if (Call<uint8_t>(positionService, 19, position, other, 0u, 0u, 0u)) return;
-                    }
-                    best = score;
-                    bestIt = it;
-                }();
+    const float one = 1.0f;
+    for (ObjectListIterator it = list->begin(); it != list->end(); ++it) {
+        HeldElement candidate(it.Element());
+        void *object = candidate.Get();
+        // A candidate that fails a check is skipped (the lambda returns); one that passes all of them is rated.
+        const auto consider = [&] {
+            if (!object) return;
+            if (As<ifaces::cTSObject>(object)->TestFlags(0x10000u)) return;
+            if (As<ifaces::cTSObject>(object)->TestFlags(0x20000u)) return;
+            if (As<ifaces::cTSObject>(object)->GetAttribute(0x38u) & 5) return;
+            const uint32_t flags6b = As<ifaces::cTSObject>(object)->GetAttribute(0x6bu);
+            if ((flags6b & 0xffff) != 0) {
+                if (function != 0x1f) return;
+                if ((flags6b & 0xff00) != 0x200) return;
             }
-            IterAdvance(&it);
-        } while (IterNotEqual(it, ListEnd(list)));
+            if (haveInterface) {
+                const int32_t id = static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId());
+                if (!visited.Contains(id)) return;
+            }
+            if (function == 0x2a || function == 0x2c) {
+                if (static_cast<int8_t>(f6) >= 0) {
+                    if (static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetAttribute(0x19u)) > 0) return;
+                }
+            } else {
+                if (As<ifaces::cTSObject>(object)->IsAttribute8Bit5Set()) return;
+                if (As<ifaces::cTSObject>(object)->IsBusy(static_cast<uint32_t>(static_cast<uint8_t>(~f6) >> 7))) return;
+                if (As<ifaces::cTSObject>(object)->IsAttribute8Bit9Set()) return;
+            }
+
+            ifaces::cIEdithObjectFunctionTable *const type = As<ifaces::cTSObject>(object)->GetFunctionTable();
+            ifaces::cIEdithObjectFunction *const entry = type->GetFunction(static_cast<uint32_t>(function));
+            if (!entry) return;
+            if (entry->GetTreeId() == 0 && entry->GetFalseTreeId() == 0) return;
+
+            if (cell == -1) {
+                As<ifaces::cTSObject>(this)->SetAttribute(0x42u, 0x32u);
+            } else {
+                const uint16_t value = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetAttribute(static_cast<uint32_t>(cell))));
+                As<ifaces::cTSObject>(this)->SetAttribute(0x42u, static_cast<uint32_t>(value));
+                if (static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetAttribute(0x42u)) == 0) return;
+            }
+
+            if (entry->GetFalseTreeId() != 0) {
+                // The secondary subobject's slot 15 checks the two objects can meet (eight arguments).
+                const uint32_t operandNumber = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(operandObject)->GetObjectId()));
+                const uint32_t entryNumber = static_cast<uint16_t>(entry->GetFalseTreeId());
+                const uint32_t objectNumber = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetObjectId()));
+                ifaces::TreeOwner *const objectLink = As<ifaces::cTSObject>(object)->GetTreeOwner();
+                // The secondary subobject (this + 4) is the object's tree simulator.
+                void *sub = &mSecondary;
+                if (!As<ifaces::cTSTreeSim>(sub)->CallTree(objectLink, objectNumber, entryNumber, operandNumber, 4u, nullptr, 0u, 0u)) return;
+                if (function == 0x2a || function == 0x35) {
+                    // ORIGINAL-BUG: the own-interface query's answer is not checked here either.
+                    if (As<ifaces::cITSPerson>(ownInterface.Get())->IsPet()) {
+                        const uint16_t value = As<ifaces::cTSObject>(object)->GetAttribute(0x70u);
+                        As<ifaces::cTSObject>(this)->SetAttribute(0x42u, static_cast<uint32_t>(value));
+                    }
+                }
+                if (static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetAttribute(0x42u)) == 0) return;
+            }
+
+            // Whether the candidate is acceptable by the primitive's selection flags.
+            bool accepted;
+            if (f6 & 1) {
+                accepted = static_cast<uint16_t>(RoomAtTileOf(As<ifaces::cTSObject>(object))) == 0;
+            } else if (f6 & 2) {
+                accepted = static_cast<uint16_t>(RoomAtTileOf(As<ifaces::cTSObject>(object))) != 0;
+            } else if (f6 & 4) {
+                accepted = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId())) == static_cast<uint16_t>(number);
+            } else if (f6 & 0x20) {
+                accepted = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId())) != static_cast<uint16_t>(number);
+            } else if (f6 & 0x40) {
+                accepted = static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId()) == personId;
+            } else if (inStackList) {
+                const int32_t id = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId()));
+                accepted = stackList->Contains(static_cast<int16_t>(id));
+            } else {
+                accepted = true;
+            }
+            if (!accepted) return;
+
+            // The score: the rating cell, discounted by distance and weighted by the person's opinion.
+            const int32_t rating = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetAttribute(0x42u));
+            void *measurer = (f6 & 8) ? operandObject : this;
+            const float distance = As<ifaces::cTSObject>(measurer)->GetDistanceScale(As<ifaces::cTSObject>(object), autonomy_tuning::DefaultDistance());
+            float scale = distance / ts2_rva_1014400;
+            scale = scale + one;
+            float score = one / scale;
+            score = score * static_cast<float>(rating);
+            if (ownInterface.Get()) {
+                ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(ownInterface.Get());
+                const float first = person->GetObjectBonus(As<ifaces::cTSObject>(object));
+                const float second = person->GetInteractionFactor(As<ifaces::cTSObject>(object), nullptr);
+                float combined = (first + one) * score;
+                score = second * combined;
+            }
+            if (!(score > best)) return;
+            if ((f6 & 0x10) && positionService) {
+                uint8_t scratch[12];
+                const float *other = static_cast<const float *>(As<ifaces::cTSObject>(object)->GetDefinitionKey(scratch));
+                if (positionService->AnyWallCrosses(position, other, nullptr, nullptr, nullptr)) return;
+            }
+            best = score;
+            bestIt = it;
+        };
+        consider();
     }
 
-    if (IterNotEqual(bestIt, ListEnd(list))) {
-        if (*IterValue(&bestIt)) {
-            void *chosen = *IterValue(&bestIt);
-            const uint16_t number47 = static_cast<uint16_t>(Call<int16_t>(chosen, 47));
-            Call<void>(frame, 13, static_cast<uint32_t>(number47));
+    if (bestIt != list->end()) {
+        if (bestIt.Element()) {
+            void *chosen = bestIt.Element();
+            const uint16_t number47 = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(chosen)->GetObjectId()));
+            As<ifaces::cTSTreeStackElem>(frame)->SetStackObjectId(static_cast<uint32_t>(number47));
             return 1;
         }
     }

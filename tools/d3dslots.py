@@ -11,7 +11,8 @@ and the argument lists from d3d9.h (every interface block lists its inherited me
   CONST RECT * / CONST POINT *   r / p    SetClipPlane's CONST float *  F4
   shader constants (CONST float/int/BOOL * followed by the count)  @<count argument>x<words per count>
   Clear's CONST D3DRECT * (the count is argument 0)                 @0x4
-  any other pointer, REFIID / REFGUID     a (a strict pointer: fakes, registered ranges, heap blocks, the stack, the
+  REFIID / REFGUID                      I (the id's 16 bytes, not its address: each side keeps its own copy)
+  any other pointer                     a (a strict pointer: fakes, registered ranges, heap blocks, the stack, the
                                           images; anything else fails the test)
   anything else (DWORD, UINT, BOOL, enums, D3DCOLOR, handles)       u (data, as it is)
 Every argument gets a kind from its declared type: none is left 'i' (undeclared), and none is guessed from its value.
@@ -83,6 +84,8 @@ def kinds(method, decls):
         k = "a" if pointer else "u"  # by the declared type, never by the values a test passes (tests/norm_words.h)
         if typ == "float" and not pointer:
             k = "f"
+        elif typ in REFERENCES:
+            k = "I"
         elif const and pointer and typ in FIXED:
             k = FIXED[typ]
         elif const and pointer and method == "SetClipPlane":

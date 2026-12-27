@@ -1,0 +1,32 @@
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "lane 261218q: cTSSkinBase vtable 0xe89b98", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "lane 261218q: 0xb814e0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 3, "name": "GetKey", "ret": "void*", "params": [{"name": "out", "type": "void*"}], "source": "lane 261218q: 0xb7a6f0 (hidden out-ptr, ret 4)", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 4, "name": "SetKey", "ret": "bool", "params": [{"name": "key", "type": "const void*"}], "source": "lane 261218q: 0xb81a20", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 5, "name": "GetType", "ret": "u32", "params": [], "source": "lane 261218q: 0x254bb0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 6, "name": "GetGroup", "ret": "u32", "params": [], "source": "lane 261218q: 0x255730", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 7, "name": "GetInstance", "ret": "u32", "params": [], "source": "lane 261218q: 0x1d3db0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 8, "name": "SetType", "ret": "bool", "params": [{"name": "type", "type": "u32"}], "source": "lane 261218q: 0x4cb370", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 9, "name": "SetGroup", "ret": "bool", "params": [{"name": "group", "type": "u32"}], "source": "lane 261218q: 0xb81960", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 10, "name": "SetInstance", "ret": "bool", "params": [{"name": "instance", "type": "u32"}], "source": "lane 261218q: 0x95ea90", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 11, "name": "GetRefCount", "ret": "u32", "params": [], "source": "lane 261218q: 0x145770", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 12, "name": "GetSkinType", "ret": "u32", "params": [], "source": "lane 261218q: 0x1674d0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 13, "name": "GetName", "ret": "const char*", "params": [], "source": "lane 261218q: 0xb7afe0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 14, "name": "GetVersion", "ret": "u32", "params": [], "source": "lane 261218q: 0x1630e0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 15, "name": "GetProduct", "ret": "u16", "params": [], "source": "lane 261218q: 0x1ebbc0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 16, "name": "GetCreator", "ret": "const void*", "params": [], "source": "lane 261218q: 0x225280", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 17, "name": "GetFamily", "ret": "const void*", "params": [], "source": "lane 261218q: 0x238ec0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 18, "name": "IsCustomContent", "ret": "bool", "params": [], "source": "lane 261218q: 0xb7ac70", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 19, "name": "GetAge", "ret": "u32", "params": [], "source": "lane 261218q: 0xb748f0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 20, "name": "GetGender", "ret": "u32", "params": [], "source": "lane 261218q: 0xb7a150", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 21, "name": "GetSpecies", "ret": "u32", "params": [], "source": "lane 261218q: 0xb821b0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 22, "name": "GetParts", "ret": "u32", "params": [], "source": "lane 261218q: 0x147d00", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 23, "name": "GetPetCoats", "ret": "u32", "params": [], "source": "lane 261218q: 0x15e550", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 24, "name": "GetGenetic", "ret": "f32", "params": [], "source": "lane 261218q: 0x450b70", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 25, "name": "GetFlags", "ret": "u32", "params": [], "source": "lane 261218q: 0x15e970", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 26, "name": "GetPriority", "ret": "i16", "params": [], "source": "lane 261218q: 0x451040", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 27, "name": "SetProduct", "ret": "void", "params": [{"name": "product", "type": "u16"}], "source": "lane 261218q: 0xb81c10", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 28, "name": "WriteToPropertySet", "ret": "void", "params": [{"name": "props", "type": "void*"}, {"name": "context", "type": "void*"}], "source": "lane 261218q: 0xb78940", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 29, "name": "ReadFromPropertySet", "ret": "void", "params": [{"name": "props", "type": "void*"}, {"name": "context", "type": "void*"}, {"name": "segment", "type": "void*"}], "source": "lane 261218q: 0xb7fec0", "lane": "261218q"}
+{"iface": "cITSSkinEntryBase", "class": "nTSCASCore::cTSSkinBase", "slot": 30, "name": "DeletingDestructor", "ret": "void*", "params": [{"name": "flags", "type": "u32"}], "source": "lane 261218q: 0xb730d0", "lane": "261218q"}
+{"iface": "cTSSkinBase", "class": "nTSCASCore::cTSSkinBase", "slot": 31, "name": "CopyFrom", "ret": "void", "params": [{"name": "source", "type": "void*"}], "source": "lane 261218q: 0xb76460", "lane": "261218q"}
+{"iface": "cITSBinableResource", "class": "nTSCASCore::cTSSkinBase", "face": 4, "slot": 3, "name": "GetProduct", "ret": "u16", "params": [], "source": "lane 261218q: 0xb7b76c -> 0x1ebbc0", "lane": "261218q"}

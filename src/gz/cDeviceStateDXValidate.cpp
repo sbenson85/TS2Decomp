@@ -13,12 +13,14 @@
 #include "game/game.h"
 #include "game/owned.h"
 #include "game/original.h"
-#include "game/vtable.h"
+#include "gz/RenderStates.h"
+#include "gz/cDeviceDX.h"
 #include "gz/cDeviceEnum.h"
 #include "gz/cDeviceStateDX.h"
 #include "gz/cDeviceStateDXDetail.h"
 #include "gz/TextureSupportDX.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cVertexArrayDX.h"
 #include "rz/MiscHelpersA.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZStd.h"
@@ -81,10 +83,6 @@ TS2_OWNED_STATIC(const char, da0a44)[];
 TS2_OWNED_STATIC(const char, da0a84)[];
 TS2_OWNED_STATIC(const char, da0ab0)[];
 TS2_OWNED_STATIC(const char, da0af0)[];
-// The COM interface ids of the two texture interfaces the validators ask the textures for (IID_IDirect3DTexture9,
-// IID_IDirect3DCubeTexture9).
-TS2_OWNED_STATIC(const IID, d9c8b8);
-TS2_OWNED_STATIC(const IID, d9c8c8);
 
 namespace nGZGraphic4 {
 
@@ -120,43 +118,28 @@ constexpr uint32_t kVertexHeldClass = 0x3bffec52, kVertexHeldIid = 0xfbffec42;
 constexpr uint32_t kIndexHeldClass = 0x9bfff0ea, kIndexHeldIid = 0xdbfff0de;
 constexpr uint32_t kVertexBufferId = 0x0998d7e9, kDeclarationId = 0x8b448b4c;
 
-// cRZStd's report slot as a C++ interface (the same view MiscHelpersA.cpp has of it).
-struct ReportView {
-    virtual void __cdecl Slot0(const char *, ...) = 0;
-    virtual void Slot1() = 0;
-    virtual void __cdecl Report(const char *category, uint32_t number, const char *format, ...) = 0;
-};
-
-inline uint32_t Word(const char *text) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text)); }
 
 // A report: the object for (file, line), then the message (with its arguments).
 template <class... A> void Say(const char *file, uint32_t line, const char *message, A... args)
 {
-    cRZStd raw;
-    cRZStd *log = raw.Construct(8, Word(file), line);
-    reinterpret_cast<ReportView *>(log)->Report(kCategory, 4u, message, args...);
+    cRZStd log(8, file, line);
+    cRZStd *const report = &log; // Report through the table, as the original
+    report->Report(kCategory, 4, message, args...);
 }
 // The same, the message carrying the text of a failed result (looked up after the report object is made).
-void SayResult(const char *file, uint32_t line, const char *message, uint32_t hr)
+void SayResult(const char *file, uint32_t line, const char *message, HRESULT hr)
 {
-    cRZStd raw;
-    cRZStd *log = raw.Construct(8, Word(file), line);
-    reinterpret_cast<ReportView *>(log)->Report(kCategory, 4u, message, QueryServiceValue(hr));
+    cRZStd log(8, file, line);
+    cRZStd *const report = &log; // Report through the table, as the original
+    report->Report(kCategory, 4, message, QueryServiceValue(hr));
 }
 void LogResult(HRESULT hr, const char *file, uint32_t line)
 {
-    if (FAILED(hr)) LogD3DError(static_cast<uint32_t>(hr), Word(file), line);
+    if (FAILED(hr)) LogD3DError(hr, file, line);
 }
 
 inline bool IsPow2(uint32_t x) { return (x & (x - 1)) == 0; }
 inline bool Bit(uint32_t caps, uint32_t bit) { return ((caps >> bit) & 1) != 0; }
-inline uint32_t Dword(const uint8_t *c, uint32_t offset)
-{
-    uint32_t v;
-    std::memcpy(&v, c + offset, 4);
-    return v;
-}
-
 // The engine's texture operation (a byte) -> Direct3D's (0x144ba0's neighbours: tables at 0xda06a0, 0xda072c, 0xda0900).
 constexpr uint32_t kOpToD3D[24] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0xb, 0xa, 0x10, 0xc, 0xd, 0xe, 0x12, 0x14, 0x13, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a};
 constexpr uint32_t D3DOpCapBit(uint32_t op) { return op == 0 ? 7u : (op <= 26 ? 1u << (op - 1) : 0u); }
@@ -164,238 +147,236 @@ constexpr uint32_t kArgToD3D[7] = {1, 5, 2, 0, 4, 3, 0};
 inline uint32_t OpOf(uint32_t engineOp) { return engineOp < 24 ? kOpToD3D[engineOp] : 0; }
 inline uint32_t ArgOf(uint32_t nibble) { return nibble < 7 ? kArgToD3D[nibble] : 0; }
 
-// --- Command validators (cdecl(command, caps, log) in the original; the command's bytes from +8 are its fields) ---------
+// A render target or the depth-stencil surface: the device resource behind it.
+inline bool IsCreated(cIGZUnknown *surface) { return static_cast<cIDeviceResource *>(surface)->IsCreated(); }
 
-bool RenderTargets(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x1865f0
+// --- Command validators (cdecl(command, caps, log) in the original) -----------------------------------------------------
+
+bool RenderTargets(const cRenderTargetsState &state, const D3DCAPS9 *caps, bool log) // 0x1865f0
 {
-    cIGZUnknown *const *surface = reinterpret_cast<cIGZUnknown *const *>(c + 8);
-    cIGZUnknown *depth = reinterpret_cast<cIGZUnknown *const *>(c + 0x18)[0];
+    cIGZUnknown *const *surface = state.mTargets.surface;
     bool ok = true;
     if (!surface[0]) {
-        if (log) Say(kFileTargets, 0x2c, ts2_rva_d9ffcc);
+        if (log) Say(kFileTargets, 44, ts2_rva_d9ffcc);
         ok = false;
     }
     for (uint32_t i = 0; i < 4; ++i) {
         if (!surface[i]) continue;
-        if (!VirtualCall<bool(__thiscall *)(void *), 6>(surface[i])) {
-            if (log) Say(kFileTargets, 0x35, ts2_rva_d9fff4);
+        if (!IsCreated(surface[i])) {
+            if (log) Say(kFileTargets, 53, ts2_rva_d9fff4);
             ok = false;
         }
         if (i >= caps->NumSimultaneousRTs) {
-            if (log) Say(kFileTargets, 0x3c, ts2_rva_da001c);
+            if (log) Say(kFileTargets, 60, ts2_rva_da001c);
             ok = false;
         }
     }
-    if (depth && !VirtualCall<bool(__thiscall *)(void *), 6>(depth)) {
-        if (log) Say(kFileTargets, 0x44, ts2_rva_da0040);
+    if (state.mDepthTarget && !IsCreated(state.mDepthTarget)) {
+        if (log) Say(kFileTargets, 68, ts2_rva_da0040);
         return false;
     }
     return ok;
 }
 
-bool Scissor(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x1867c0
+bool Scissor(const cScissorTestState &state, const D3DCAPS9 *caps, bool log) // 0x1867c0
 {
-    if (c[0x18] != 0 && !(caps->RasterCaps & 0x1000000)) {
-        if (log) Say(kFileTargets, 0x6e, ts2_rva_da0074);
+    if (state.mEnabled != 0 && !(caps->RasterCaps & D3DPRASTERCAPS_SCISSORTEST)) {
+        if (log) Say(kFileTargets, 110, ts2_rva_da0074);
         return false;
     }
     return true;
 }
 
-bool ColorWriteEnable(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x186980
+bool ColorWriteEnable(const cColorWriteEnableState &state, const D3DCAPS9 *caps, bool log) // 0x186980
 {
+    const uint8_t *mask = state.mMasks.target;
     bool ok = true;
     if (!Bit(caps->PrimitiveMiscCaps, 7)) {
         for (uint32_t i = 0; i < 4; ++i)
-            if (c[8 + i] != 0xf) {
+            if (mask[i] != 0xf) {
                 ok = false;
                 break;
             }
     }
     for (uint32_t i = caps->NumSimultaneousRTs; i < 4; ++i)
-        if (c[8 + i] != 0xf) {
+        if (mask[i] != 0xf) {
             ok = false;
             break;
         }
-    if (!ok && log) Say(kFileRaster, 0xd1, ts2_rva_da01a4);
+    if (!ok && log) Say(kFileRaster, 209, ts2_rva_da01a4);
     return ok;
 }
 
-bool CullMode(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x186b30
+bool CullMode(const cCullModeState &state, const D3DCAPS9 *caps, bool log) // 0x186b30
 {
-    const uint32_t mode = c[8];
+    const uint32_t mode = state.mMode;
     if (mode <= 2 && Bit(caps->PrimitiveMiscCaps, 4 + mode)) return true;
-    if (log) Say(kFileRaster, 0x3d, ts2_rva_da0150);
+    if (log) Say(kFileRaster, 61, ts2_rva_da0150);
     return false;
 }
 
-bool Fog(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x186ed0
+bool Fog(const cFogState &state, const D3DCAPS9 *caps, bool log) // 0x186ed0
 {
-    if (!c[8]) return true;
+    if (!state.mEnabled) return true;
     bool ok = true;
     const uint32_t r = caps->RasterCaps;
-    if (c[9]) ok = (r & 0x10000) != 0;
-    if (c[0xa]) {
-        if (c[0xb] && !(r & 0x100)) ok = false;
+    if (state.mRangeFog) ok = (r & D3DPRASTERCAPS_FOGRANGE) != 0;
+    if (state.mTableFog) {
+        if (state.mMode && !(r & D3DPRASTERCAPS_FOGTABLE)) ok = false;
     } else {
-        if (c[0xb] && !(r & 0x80)) ok = false;
+        if (state.mMode && !(r & D3DPRASTERCAPS_FOGVERTEX)) ok = false;
     }
-    if (!ok && log) Say(kFileRaster, 0x11d, ts2_rva_da01f0);
+    if (!ok && log) Say(kFileRaster, 285, ts2_rva_da01f0);
     return ok;
 }
 
-bool ShadeMode(const uint8_t *, const D3DCAPS9 *caps, bool log) // 0x186fe0: only warns
+bool ShadeMode(const cShadingState &, const D3DCAPS9 *caps, bool log) // 0x186fe0: only warns
 {
-    if (log && (caps->ShadeCaps & 0x84208) != 0x84208) Say(kFileRaster, 0x80, ts2_rva_da0174);
+    if (log && (caps->ShadeCaps & 0x84208) != 0x84208) Say(kFileRaster, 128, ts2_rva_da0174);
     return true;
 }
 
-bool Lighting(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x187890
+bool Lighting(const cFFLightingState &state, const D3DCAPS9 *caps, bool log) // 0x187890
 {
-    if (c[9] != 0 && !(caps->VertexProcessingCaps & 0x20)) {
-        if (log) Say(kFileLighting, 0x2d, ts2_rva_da02fc);
+    if (state.mLocalViewer != 0 && !(caps->VertexProcessingCaps & D3DVTXPCAPS_LOCALVIEWER)) {
+        if (log) Say(kFileLighting, 45, ts2_rva_da02fc);
         return false;
     }
     return true;
 }
 
-bool TexCoordsSource(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x187d20
+bool TexCoordsSource(const cFFTextureCoordsSourceState &state, const D3DCAPS9 *caps, bool log) // 0x187d20
 {
-    const uint32_t v = Dword(c, 0xc);
+    const uint32_t v = state.mSource;
     const bool ok = (v == 0x100 || v == 0x101 || v == 0x102) ? (caps->VertexProcessingCaps & 1) != 0 : v < 8;
-    if (!ok && log) Say(kFileLighting, 0x156, ts2_rva_da0340);
+    if (!ok && log) Say(kFileLighting, 342, ts2_rva_da0340);
     return ok;
 }
 
-bool TexTransformType(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x187f40
+bool TexTransformType(const cFFTextureTransformTypeState &state, const D3DCAPS9 *caps, bool log) // 0x187f40
 {
-    if (c[0xd] != 1) return true;
+    if (state.mProjected != 1) return true;
     const bool ok = Bit(caps->TextureCaps, 10);
-    if (!ok && log) Say(kFileLighting, 0x1ad, ts2_rva_da0370);
+    if (!ok && log) Say(kFileLighting, 429, ts2_rva_da0370);
     return ok;
 }
 
-bool AlphaBlend(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x1880e0
+bool AlphaBlend(const cAlphaBlendState &state, const D3DCAPS9 *caps, bool log) // 0x1880e0
 {
-    if (!c[8]) return true;
-    const uint32_t src = c[9], dst = c[0xa];
+    if (!state.mEnabled) return true;
+    const uint32_t src = state.mSource, dst = state.mDest;
     const bool srcOk = src <= 10 && Bit(caps->SrcBlendCaps, src);
     const bool dstOk = dst <= 10 && Bit(caps->DestBlendCaps, dst);
-    const bool opOk = c[0xb] == 0 || (caps->PrimitiveMiscCaps & 0x800) != 0;
+    const bool opOk = state.mOperation == 0 || (caps->PrimitiveMiscCaps & D3DPMISCCAPS_BLENDOP) != 0;
     if (srcOk && dstOk && opOk) return true;
-    if (log) Say(kFileBlend, 0x66, ts2_rva_da0474);
+    if (log) Say(kFileBlend, 102, ts2_rva_da0474);
     return false;
 }
 
-bool AlphaTestFunction(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x188310
+bool AlphaTestFunction(const cAlphaTestFunction &state, const D3DCAPS9 *caps, bool log) // 0x188310
 {
-    const uint32_t v = c[8];
+    const uint32_t v = state.mFunction;
     const bool ok = v <= 7 && Bit(caps->AlphaCmpCaps, v);
-    if (!ok && log) Say(kFileBlend, 0xca, ts2_rva_da04c4);
+    if (!ok && log) Say(kFileBlend, 202, ts2_rva_da04c4);
     return ok;
 }
 
-bool AlphaTestState(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x188460
+bool AlphaTestState(const cAlphaTestState &state, const D3DCAPS9 *caps, bool log) // 0x188460
 {
-    if (c[8] != 0 && (caps->AlphaCmpCaps & 0xffffff7e) == 0) {
-        if (log) Say(kFileBlend, 0x8f, ts2_rva_da04a0);
+    if (state.mEnabled != 0 && (caps->AlphaCmpCaps & 0xffffff7e) == 0) {
+        if (log) Say(kFileBlend, 143, ts2_rva_da04a0);
         return false;
     }
     return true;
 }
 
-bool DepthTestFunction(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x188570
+bool DepthTestFunction(const cDepthTestFunction &state, const D3DCAPS9 *caps, bool log) // 0x188570
 {
-    const uint32_t v = c[8];
+    const uint32_t v = state.mFunction;
     const bool ok = v <= 7 && Bit(caps->ZCmpCaps, v);
-    if (!ok && log) Say(kFileDepth, 0x5c, ts2_rva_da0580);
+    if (!ok && log) Say(kFileDepth, 92, ts2_rva_da0580);
     return ok;
 }
 
-bool StencilOperation(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x1888e0
+bool StencilOperation(const cStencilOperationState &state, const D3DCAPS9 *caps, bool log) // 0x1888e0
 {
     bool ok = true;
-    for (uint32_t i = 8; i <= 0xa; ++i)
-        if (!(c[i] <= 7 && Bit(caps->StencilCaps, c[i]))) ok = false;
+    for (const uint32_t op : {state.mFailOp, state.mDepthFailOp, state.mPassOp})
+        if (!(op <= 7 && Bit(caps->StencilCaps, op))) ok = false;
     if (!ok) {
-        if (log) Say(kFileStencil, 0xa6, ts2_rva_da0664);
+        if (log) Say(kFileStencil, 166, ts2_rva_da0664);
         return false;
     }
     return true;
 }
 
-bool SpecularAdd(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x188c80
+bool SpecularAdd(const cSpecularAddState &state, const D3DCAPS9 *caps, bool log) // 0x188c80
 {
-    if (c[8] != 0 && !(caps->ShadeCaps & 0x200)) {
-        if (log) Say(kFileTexture, 0x13a, ts2_rva_da08d8);
+    if (state.mEnabled != 0 && !(caps->ShadeCaps & D3DPSHADECAPS_SPECULARGOURAUDRGB)) {
+        if (log) Say(kFileTexture, 314, ts2_rva_da08d8);
         return false;
     }
     return true;
 }
 
-bool TextureBlend(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x188ec0
+bool TextureBlend(const cTextureBlendState &state, const D3DCAPS9 *caps, bool log) // 0x188ec0
 {
-    const uint32_t colorOp = OpOf(c[0xd]), alphaOp = OpOf(c[0x11]);
+    const uint32_t colorOp = OpOf(state.mColorOp), alphaOp = OpOf(state.mAlphaOp);
     bool ok;
     if (colorOp == 1 && alphaOp == 1) return true;
     if (colorOp == 1 || alphaOp == 1) {
         ok = false;
     } else {
         ok = true;
-        const uint32_t a = c[0xc];
-        if (((a & 0xf0) | ArgOf(a & 0xf)) == 5) ok = ok && (caps->PrimitiveMiscCaps & 0x400) != 0;
+        const uint32_t a = state.mResultArg;
+        if (((a & 0xf0) | ArgOf(a & 0xf)) == 5) ok = ok && (caps->PrimitiveMiscCaps & D3DPMISCCAPS_TSSARGTEMP) != 0;
         ok = ok && (D3DOpCapBit(colorOp) & caps->TextureOpCaps) != 0;
         ok = ok && (D3DOpCapBit(alphaOp) & caps->TextureOpCaps) != 0;
         if (alphaOp - 0x12 <= 3) ok = false;
-        for (const uint32_t offset : {0x14u, 0x12u, 0x13u}) {
-            const uint32_t arg = c[offset];
+        for (const uint32_t arg : {state.mAlphaArg0, state.mAlphaArg1, state.mAlphaArg2})
             if (((ArgOf(arg & 0xf) | arg) & 0x20) != 0) ok = false;
-        }
         if (ok) return true;
     }
-    if (log) Say(kFileTexture, 0xc4, ts2_rva_da07fc);
+    if (log) Say(kFileTexture, 196, ts2_rva_da07fc);
     return false;
 }
 
-bool TextureAddressing(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x189470
+bool TextureAddressing(const cTextureAddressingState &state, const D3DCAPS9 *caps, bool log) // 0x189470
 {
     const uint32_t m = caps->TextureAddressCaps | caps->VolumeTextureAddressCaps;
-    const uint32_t u = c[0xc], v = c[0xd], w = c[0xe];
-    const bool pair = u == v ? true : (m & 0x10) != 0;
+    const uint32_t u = state.mAddressU, v = state.mAddressV, w = state.mAddressW;
+    const bool pair = u == v ? true : (m & D3DPTADDRESSCAPS_INDEPENDENTUV) != 0;
     const bool ok = pair && (u <= 3 && Bit(m, u)) && (v <= 3 && Bit(m, v)) && (w <= 3 && Bit(m, w));
-    if (!ok && log) Say(kFileSampler, 0x65, ts2_rva_da09a8);
+    if (!ok && log) Say(kFileSampler, 101, ts2_rva_da09a8);
     return ok;
 }
 
-bool TextureFilter(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x189990
+bool TextureFilter(const cTextureFilterState &state, const D3DCAPS9 *caps, bool log) // 0x189990
 {
     const uint32_t f = caps->VolumeTextureFilterCaps | caps->CubeTextureFilterCaps | caps->TextureFilterCaps;
-    const uint32_t minF = c[0xc], magF = c[0xd], aniso = Dword(c, 0x10);
+    const uint32_t minF = state.mMinFilter, magF = state.mMagFilter;
     bool ok = true;
-    if (minF == 2 || magF == 2) ok = aniso <= caps->MaxAnisotropy;
-    const bool minBit = minF <= 2 && Bit(f, 0x18 + minF);
+    if (minF == 2 || magF == 2) ok = state.mMaxAnisotropy <= caps->MaxAnisotropy;
+    const bool minBit = minF <= 2 && Bit(f, 24 + minF);
     const bool magBit = magF <= 2 && Bit(f, 8 + magF);
     ok = ok && minBit && magBit;
-    if (!ok && log) Say(kFileSampler, 0x12c, ts2_rva_da0a1c);
+    if (!ok && log) Say(kFileSampler, 300, ts2_rva_da0a1c);
     return ok;
 }
 
-bool TextureMipFilter(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x189d70
+bool TextureMipFilter(const cTextureMipFilterState &state, const D3DCAPS9 *caps, bool log) // 0x189d70
 {
-    const uint32_t bits = Dword(c, 0x10);
-    float bias;
-    std::memcpy(&bias, &bits, 4);
     bool ok = true;
-    if (bias != 0.0f) ok = (caps->RasterCaps & 0x2000) != 0;
+    if (state.mLodBias != 0.0f) ok = (caps->RasterCaps & D3DPRASTERCAPS_MIPMAPLODBIAS) != 0;
     const bool mips = (caps->TextureCaps & 0x1c000) != 0;
     const uint32_t f = caps->VolumeTextureFilterCaps | caps->CubeTextureFilterCaps | caps->TextureFilterCaps;
-    switch (c[0xc]) {
+    switch (state.mMipFilter) {
     case 0: break;
-    case 1: ok = ok && mips && (f & 0x10000) != 0; break;
-    case 2: ok = ok && mips && (f & 0x20000) != 0; break;
+    case 1: ok = ok && mips && (f & D3DPTFILTERCAPS_MIPFPOINT) != 0; break;
+    case 2: ok = ok && mips && (f & D3DPTFILTERCAPS_MIPFLINEAR) != 0; break;
     default: ok = false; break;
     }
-    if (!ok && log) Say(kFileSampler, 0x1e6, ts2_rva_da0a84);
+    if (!ok && log) Say(kFileSampler, 486, ts2_rva_da0a84);
     return ok;
 }
 
@@ -404,13 +385,13 @@ bool TextureMipFilter(const uint8_t *c, const D3DCAPS9 *caps, bool log) // 0x189
 IDirect3DTexture9 *AsTexture(IDirect3DBaseTexture9 *texture)
 {
     IDirect3DTexture9 *out = nullptr;
-    texture->QueryInterface(ts2_rva_d9c8b8, reinterpret_cast<void **>(&out));
+    texture->QueryInterface(__uuidof(IDirect3DTexture9), reinterpret_cast<void **>(&out));
     return out;
 }
 IDirect3DCubeTexture9 *AsCube(IDirect3DBaseTexture9 *texture)
 {
     IDirect3DCubeTexture9 *out = nullptr;
-    texture->QueryInterface(ts2_rva_d9c8c8, reinterpret_cast<void **>(&out));
+    texture->QueryInterface(__uuidof(IDirect3DCubeTexture9), reinterpret_cast<void **>(&out));
     return out;
 }
 // The CheckDeviceFormat-based support checks (0x18c7f0, 0x18df30): gz/TextureSupportDX.h.
@@ -421,7 +402,7 @@ bool VertexShaderDependent(cDeviceStateDX *state, const D3DCAPS9 *, bool log) //
 {
     if (!state->mWanted.vertexShader) return true;
     const uint32_t bad = state->mWanted.renderStates[11] & 0xfffffeff;
-    if (bad != 0 && log) Say(kFileLighting, 0x1c0, ts2_rva_da03a0);
+    if (bad != 0 && log) Say(kFileLighting, 448, ts2_rva_da03a0);
     return bad == 0;
 }
 
@@ -437,20 +418,20 @@ bool StageChain(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 0x1890
             break;
         }
     if (used > caps->MaxTextureBlendStages) {
-        if (log) Say(kFileTexture, 0xe3, ts2_rva_da0824);
+        if (log) Say(kFileTexture, 227, ts2_rva_da0824);
         ok = false;
     }
     if (used != 0 && w.stageStates[used - 1][8] == 5) {
-        if (log) Say(kFileTexture, 0xeb, ts2_rva_da0844);
+        if (log) Say(kFileTexture, 235, ts2_rva_da0844);
         ok = false;
     }
     for (uint32_t i = used; i < 8; ++i) {
         if (w.stageStates[i][0] == 1 && w.stageStates[i][4] == 1) continue;
-        if (log) Say(kFileTexture, 0xf8, ts2_rva_da0868);
-        if (log) Say(kFileTexture, 0x100, ts2_rva_da08a0);
+        if (log) Say(kFileTexture, 248, ts2_rva_da0868);
+        if (log) Say(kFileTexture, 256, ts2_rva_da08a0);
         return false;
     }
-    if (!ok && log) Say(kFileTexture, 0x100, ts2_rva_da08a0);
+    if (!ok && log) Say(kFileTexture, 256, ts2_rva_da08a0);
     return ok;
 }
 
@@ -463,12 +444,13 @@ bool NonPow2Textures(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 0
         if (texture->GetType() != D3DRTYPE_TEXTURE || !(caps->TextureCaps & 2)) continue;
         IDirect3DTexture9 *level = AsTexture(texture);
         D3DSURFACE_DESC desc = {};
-        if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 0x28b);
+        if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 651);
         const bool pow2 = IsPow2(desc.Width) && IsPow2(desc.Height);
-        const bool fine = pow2 || !(caps->TextureCaps & 0x100) || w.renderStates[1 + i] == 0;
+        const bool fine =
+            pow2 || !(caps->TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL) || w.renderStates[1 + i] == 0;
         if (level) level->Release();
         if (fine) continue;
-        if (log) Say(kFileSampler, 0x29e, ts2_rva_da0af0);
+        if (log) Say(kFileSampler, 670, ts2_rva_da0af0);
         return false;
     }
     return true;
@@ -490,11 +472,11 @@ bool SamplerAddressing(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) //
         if (texture->GetType() == D3DRTYPE_TEXTURE && (caps->TextureCaps & 2)) {
             IDirect3DTexture9 *level = AsTexture(texture);
             D3DSURFACE_DESC desc = {};
-            if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 0x93);
+            if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 147);
             const bool pow2 = IsPow2(desc.Width) && IsPow2(desc.Height);
             if (level) level->Release();
             if (!pow2) {
-                if (!(caps->TextureCaps & 0x100)) continue;
+                if (!(caps->TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL)) continue;
                 if (u == 3 && v == 3) continue;
                 flag = false;
                 break;
@@ -503,16 +485,16 @@ bool SamplerAddressing(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) //
         uint32_t m = 0;
         if (texture->GetType() == D3DRTYPE_TEXTURE)
             m = caps->TextureAddressCaps;
-        // ORIGINAL-BUG: the volume test compares the type with 0x2000 (a cap bit), not 4 (D3DRTYPE_VOLUMETEXTURE), so a
-        // volume texture gets no address caps and fails.
-        else if (texture->GetType() == 0x2000)
+        // ORIGINAL-BUG: the volume test compares the type with a cap bit (D3DPTEXTURECAPS_VOLUMEMAP, 0x2000), not with
+        // D3DRTYPE_VOLUMETEXTURE (4), so a volume texture gets no address caps and fails.
+        else if (texture->GetType() == D3DPTEXTURECAPS_VOLUMEMAP)
             m = caps->VolumeTextureAddressCaps;
         bool now = flag;
         if (u != v) now = now && (m & 0x10) != 0;
         const auto allowed = [m](uint32_t mode) { return (mode - 1) <= 3 && Bit(m, mode - 1); };
         flag = now && allowed(u) && allowed(v) && allowed(x);
     }
-    if (!flag && log) Say(kFileSampler, 0xdf, ts2_rva_da09d4);
+    if (!flag && log) Say(kFileSampler, 223, ts2_rva_da09d4);
     return flag;
 }
 
@@ -531,7 +513,7 @@ bool SamplerFilter(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 0x1
             if (TextureFilterSupported(level)) {
                 f = caps->TextureFilterCaps;
                 D3DSURFACE_DESC desc = {};
-                LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 0x153);
+                LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 339);
             }
             if (level) level->Release();
             break;
@@ -550,7 +532,7 @@ bool SamplerFilter(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 0x1
         const bool magBit = (magF - 1) <= 2 && Bit(f, 8 + magF - 1);
         flag = flag && minBit && magBit;
     }
-    if (!flag && log) Say(kFileSampler, 0x19b, ts2_rva_da0a44);
+    if (!flag && log) Say(kFileSampler, 411, ts2_rva_da0a44);
     return flag;
 }
 
@@ -567,8 +549,9 @@ bool SamplerMipFilter(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 
         case D3DRTYPE_TEXTURE: {
             IDirect3DTexture9 *level = AsTexture(texture);
             D3DSURFACE_DESC desc = {};
-            if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 0x206);
-            if ((IsPow2(desc.Width) && IsPow2(desc.Height)) || !(caps->TextureCaps & 0x100)) {
+            if (level) LogResult(level->GetLevelDesc(0, &desc), kFileSampler, 518);
+            const bool pow2 = IsPow2(desc.Width) && IsPow2(desc.Height);
+            if (pow2 || !(caps->TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL)) {
                 mips = Bit(caps->TextureCaps, 14);
                 if (TextureFilterSupported(level)) f = caps->TextureFilterCaps;
             }
@@ -597,44 +580,43 @@ bool SamplerMipFilter(cDeviceStateDX *state, const D3DCAPS9 *caps, bool log) // 
         }
         flag = flag && ok;
     }
-    if (!flag && log) Say(kFileSampler, 0x248, ts2_rva_da0ab0);
+    if (!flag && log) Say(kFileSampler, 584, ts2_rva_da0ab0);
     return flag;
 }
 
-// The command validators by command type (slot 29), null for the types that always pass.
-using CommandValidator = bool (*)(const uint8_t *, const D3DCAPS9 *, bool);
-CommandValidator CommandValidatorFor(uint32_t type)
+// One state command against the caps, by the validator of its id (slot 29); the ids without one always pass.
+bool ValidateState(const cStateHeader &header, const D3DCAPS9 *caps, bool log)
 {
-    switch (type) {
-    case 0: return RenderTargets;
-    case 4: return CullMode;
-    case 6: return ShadeMode;
-    case 7: return ColorWriteEnable;
-    case 8: return Fog;
-    case 9: return Lighting;
-    case 0xe: return TexCoordsSource;
-    case 0x10: return TexTransformType;
-    case 0x11: return AlphaBlend;
-    case 0x12: return AlphaTestState;
-    case 0x13: return AlphaTestFunction;
-    case 0x15: return DepthTestFunction;
-    case 0x18: return StencilOperation;
-    case 0x19: return TextureBlend;
-    case 0x1b: return SpecularAdd;
-    case 0x1c: return TextureAddressing;
-    case 0x1e: return TextureFilter;
-    case 0x1f: return TextureMipFilter;
-    case 0x20: return Scissor;
-    default: return nullptr;
+    switch (header.mId) {
+    case 0: return RenderTargets(static_cast<const cRenderTargetsState &>(header), caps, log);
+    case 4: return CullMode(static_cast<const cCullModeState &>(header), caps, log);
+    case 6: return ShadeMode(static_cast<const cShadingState &>(header), caps, log);
+    case 7: return ColorWriteEnable(static_cast<const cColorWriteEnableState &>(header), caps, log);
+    case 8: return Fog(static_cast<const cFogState &>(header), caps, log);
+    case 9: return Lighting(static_cast<const cFFLightingState &>(header), caps, log);
+    case 14: return TexCoordsSource(static_cast<const cFFTextureCoordsSourceState &>(header), caps, log);
+    case 16: return TexTransformType(static_cast<const cFFTextureTransformTypeState &>(header), caps, log);
+    case 17: return AlphaBlend(static_cast<const cAlphaBlendState &>(header), caps, log);
+    case 18: return AlphaTestState(static_cast<const cAlphaTestState &>(header), caps, log);
+    case 19: return AlphaTestFunction(static_cast<const cAlphaTestFunction &>(header), caps, log);
+    case 21: return DepthTestFunction(static_cast<const cDepthTestFunction &>(header), caps, log);
+    case 24: return StencilOperation(static_cast<const cStencilOperationState &>(header), caps, log);
+    case 25: return TextureBlend(static_cast<const cTextureBlendState &>(header), caps, log);
+    case 27: return SpecularAdd(static_cast<const cSpecularAddState &>(header), caps, log);
+    case 28: return TextureAddressing(static_cast<const cTextureAddressingState &>(header), caps, log);
+    case 30: return TextureFilter(static_cast<const cTextureFilterState &>(header), caps, log);
+    case 31: return TextureMipFilter(static_cast<const cTextureMipFilterState &>(header), caps, log);
+    case 32: return Scissor(static_cast<const cScissorTestState &>(header), caps, log);
+    default: return true;
     }
 }
 
 // Makes a new held buffer for slot 27 or 28 (the caller found the old one missing or unusable).
-cIGZUnknown *CreateHeld(cIGZUnknown *&slot, uint32_t classId, uint32_t iid)
+cIStaticVertexArray *CreateHeld(cIStaticVertexArray *&slot, uint32_t classId, uint32_t iid)
 {
-    cIGZCOM *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *com = GZCOM();
     if (slot) {
-        cIGZUnknown *old = slot;
+        cIStaticVertexArray *old = slot;
         slot = nullptr;
         old->Release();
     }
@@ -648,44 +630,44 @@ cIGZUnknown *CreateHeld(cIGZUnknown *&slot, uint32_t classId, uint32_t iid)
 bool cDeviceStateDX::CheckVertexProcessing(cIGZUnknown *declaration, bool log)
 {
     D3DDEVICE_CREATION_PARAMETERS params = {};
-    Report(mD3D->GetCreationParameters(&params), 0xb5d);
+    Report(mD3D->GetCreationParameters(&params), 2909);
     if ((params.BehaviorFlags & 0xa0) == 0) {
-        if (log) Say(ts2_rva_d9fba8, 0xb62, ts2_rva_d9fc68);
+        if (log) Say(ts2_rva_d9fba8, 2914, ts2_rva_d9fc68);
         return false;
     }
     if (mWanted.softwareVertexProcessing == 0) {
-        if (log) Say(ts2_rva_d9fba8, 0xb69, ts2_rva_d9fcb4);
+        if (log) Say(ts2_rva_d9fba8, 2921, ts2_rva_d9fcb4);
         return false;
     }
-    cIGZUnknown *held = mHeld9a14;
-    if (!(held && VirtualCall<bool(__thiscall *)(void *), 6>(held))) {
-        held = CreateHeld(mHeld9a14, kVertexHeldClass, kVertexHeldIid);
-        const bool made = VirtualCall<bool(__thiscall *)(void *, void *, uint32_t, uint32_t), 20>(held, mDevice, 0x400u, 2u);
+    cIStaticVertexArray *held = mValidationVertices;
+    if (!(held && held->IsCreated())) {
+        held = CreateHeld(mValidationVertices, kVertexHeldClass, kVertexHeldIid);
+        const bool made = held->Create(mDevice, 0x400u, 2u);
         if (!made) {
-            if (log) Say(ts2_rva_d9fba8, 0xb74, ts2_rva_d9fce0);
+            if (log) Say(ts2_rva_d9fba8, 2932, ts2_rva_d9fce0);
             return false;
         }
     }
     if (mPending.Any()) Flush(7);
     for (uint32_t s = 0; s < 8; ++s) {
-        if (mWanted.stageStates[s][10] != s) Report(mD3D->SetTextureStageState(s, D3DTSS_TEXCOORDINDEX, s), 0x6f2);
-        if (mWanted.stageStates[s][11] != 0) Report(mD3D->SetTextureStageState(s, D3DTSS_TEXTURETRANSFORMFLAGS, 0), 0x6f7);
+        if (mWanted.stageStates[s][10] != s) Report(mD3D->SetTextureStageState(s, D3DTSS_TEXCOORDINDEX, s), 1778);
+        if (mWanted.stageStates[s][11] != 0) Report(mD3D->SetTextureStageState(s, D3DTSS_TEXTURETRANSFORMFLAGS, 0), 1783);
     }
-    if (mWanted.clipping != 0) Report(mD3D->SetRenderState(D3DRS_CLIPPING, 0), 0x6fd);
+    if (mWanted.clipping != 0) Report(mD3D->SetRenderState(D3DRS_CLIPPING, 0), 1789);
     // ORIGINAL-BUG: the two interfaces the queries return are never released.
     IDirect3DVertexBuffer9 *buffer = nullptr;
     IDirect3DVertexDeclaration9 *decl = nullptr;
-    mHeld9a14->QueryInterface(kVertexBufferId, reinterpret_cast<void **>(&buffer));
+    mValidationVertices->QueryInterface(kVertexBufferId, reinterpret_cast<void **>(&buffer));
     declaration->QueryInterface(kDeclarationId, reinterpret_cast<void **>(&decl));
     const HRESULT hr = mD3D->ProcessVertices(0, 0, 1, buffer, decl, 0x800);
-    if (FAILED(hr) && log) SayResult(ts2_rva_d9fba8, 0xb84, ts2_rva_d9fd04, static_cast<uint32_t>(hr));
+    if (FAILED(hr) && log) SayResult(ts2_rva_d9fba8, 2948, ts2_rva_d9fd04, hr);
     for (uint32_t s = 0; s < 8; ++s) {
         if (mWanted.stageStates[s][10] != s)
-            Report(mD3D->SetTextureStageState(s, D3DTSS_TEXCOORDINDEX, mWanted.stageStates[s][10]), 0x708);
+            Report(mD3D->SetTextureStageState(s, D3DTSS_TEXCOORDINDEX, mWanted.stageStates[s][10]), 1800);
         if (mWanted.stageStates[s][11] != 0)
-            Report(mD3D->SetTextureStageState(s, D3DTSS_TEXTURETRANSFORMFLAGS, mWanted.stageStates[s][11]), 0x70d);
+            Report(mD3D->SetTextureStageState(s, D3DTSS_TEXTURETRANSFORMFLAGS, mWanted.stageStates[s][11]), 1805);
     }
-    if (mWanted.clipping != 0) Report(mD3D->SetRenderState(D3DRS_CLIPPING, mWanted.clipping), 0x713);
+    if (mWanted.clipping != 0) Report(mD3D->SetRenderState(D3DRS_CLIPPING, mWanted.clipping), 1811);
     return !FAILED(hr);
 }
 
@@ -716,13 +698,13 @@ bool cDeviceStateDX::Validate(bool log)
         const D3DRESOURCETYPE type = texture->GetType();
         if (type == D3DRTYPE_TEXTURE) continue;
         if (type == D3DRTYPE_VOLUMETEXTURE) {
-            if (!(caps->TextureCaps & 0x2000)) {
-                if (log) Say(kFile, 0xbc7, ts2_rva_d9fd4c);
+            if (!(caps->TextureCaps & D3DPTEXTURECAPS_VOLUMEMAP)) {
+                if (log) Say(kFile, 3015, ts2_rva_d9fd4c);
                 flag = false;
             }
         } else if (type == D3DRTYPE_CUBETEXTURE) {
-            if (!(caps->TextureCaps & 0x800)) {
-                if (log) Say(kFile, 0xbbe, ts2_rva_d9fd28);
+            if (!(caps->TextureCaps & D3DPTEXTURECAPS_CUBEMAP)) {
+                if (log) Say(kFile, 3006, ts2_rva_d9fd28);
                 flag = false;
             }
         } else {
@@ -730,7 +712,7 @@ bool cDeviceStateDX::Validate(bool log)
         }
     }
     if (!mWanted.pixelShader && textures > caps->MaxSimultaneousTextures) {
-        if (log) Say(kFile, 0xbd6, ts2_rva_d9fd70);
+        if (log) Say(kFile, 3030, ts2_rva_d9fd70);
         flag = false;
     }
 
@@ -743,25 +725,25 @@ bool cDeviceStateDX::Validate(bool log)
         if (stream.buffer && mWanted.softwareVertexProcessing != 0) {
             D3DVERTEXBUFFER_DESC desc = {};
             const HRESULT hr = stream.buffer->GetDesc(&desc);
-            if (FAILED(hr)) LogResult(hr, kFile, 0xbef);
+            if (FAILED(hr)) LogResult(hr, kFile, 3055);
             if (!(desc.Usage & D3DUSAGE_SOFTWAREPROCESSING)) {
-                if (log) Say(kFile, 0xbf3, ts2_rva_d9fd84, i);
+                if (log) Say(kFile, 3059, ts2_rva_d9fd84, i);
                 flag = false;
             }
         }
     }
     const uint32_t maxStreams = caps->MaxStreams == 0 ? 1 : caps->MaxStreams;
     if (streams > maxStreams || maxStride > caps->MaxStreamStride || (anyOffset != 0 && !(caps->DevCaps2 & 1))) {
-        if (log) Say(kFile, 0xbff, ts2_rva_d9fdb8);
+        if (log) Say(kFile, 3071, ts2_rva_d9fdb8);
         flag = false;
     }
 
     if (mWanted.indices && mWanted.softwareVertexProcessing != 0) {
         D3DINDEXBUFFER_DESC desc = {};
         const HRESULT hr = mWanted.indices->GetDesc(&desc);
-        if (FAILED(hr)) LogResult(hr, kFile, 0xc07);
+        if (FAILED(hr)) LogResult(hr, kFile, 3079);
         if (!(desc.Usage & D3DUSAGE_SOFTWAREPROCESSING)) {
-            if (log) Say(kFile, 0xc0b, ts2_rva_d9fe0c);
+            if (log) Say(kFile, 3083, ts2_rva_d9fe0c);
             return false;
         }
     }
@@ -771,29 +753,28 @@ bool cDeviceStateDX::Validate(bool log)
         DWORD passes = 0;
         const HRESULT hr = mD3D->ValidateDevice(&passes);
         if (hr != 0) {
-            if (log) SayResult(kFile, 0xc2a, ts2_rva_d9fe34, static_cast<uint32_t>(hr));
+            if (log) SayResult(kFile, 3114, ts2_rva_d9fe34, hr);
             return false;
         }
     }
     if (mWanted.vertexShader) return true;
 
-    VirtualCall<void(__thiscall *)(void *), 29>(mDevice); // BeginScene
+    mDevice->BeginScene();
     HRESULT hr;
     if (mWanted.indices) {
-        cIGZUnknown *held = mHeld9a18;
-        if (!(held && VirtualCall<bool(__thiscall *)(void *), 6>(held))) {
+        cIStaticVertexArray *held = mValidationIndices;
+        if (!(held && held->IsCreated())) {
             const uint8_t hardware = enumeration->HasProcessingCap(0);
-            held = CreateHeld(mHeld9a18, kIndexHeldClass, kIndexHeldIid);
-            const bool made =
-                VirtualCall<bool(__thiscall *)(void *, void *, uint32_t, uint32_t), 20>(held, mDevice, 0x400u, hardware ? 1u : 2u);
+            held = CreateHeld(mValidationIndices, kIndexHeldClass, kIndexHeldIid);
+            const bool made = held->Create(mDevice, 0x400u, hardware ? 1u : 2u);
             if (!made) {
-                if (log) Say(kFile, 0xc4b, ts2_rva_d9fe58);
-                VirtualCall<void(__thiscall *)(void *), 30>(mDevice); // EndScene
+                if (log) Say(kFile, 3147, ts2_rva_d9fe58);
+                mDevice->EndScene();
                 return false;
             }
-            uint32_t *data = VirtualCall<uint32_t *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 15>(held, 1u, 0u, 0u);
+            uint32_t *data = static_cast<uint32_t *>(held->Lock(1u, 0u, 0u));
             std::fill_n(data, 0x100, 0u);
-            VirtualCall<void(__thiscall *)(void *), 16>(held);
+            held->Unlock();
         }
         SetIndices(held);
         Flush(kFlushAll);
@@ -802,8 +783,8 @@ bool cDeviceStateDX::Validate(bool log)
         Flush(kFlushAll);
         hr = mD3D->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1);
     }
-    if (hr != 0 && log) SayResult(kFile, 0xc64, ts2_rva_d9fe7c, static_cast<uint32_t>(hr));
-    VirtualCall<void(__thiscall *)(void *), 30>(mDevice); // EndScene
+    if (hr != 0 && log) SayResult(kFile, 3172, ts2_rva_d9fe7c, hr);
+    mDevice->EndScene();
     return hr == 0;
 }
 
@@ -813,12 +794,10 @@ bool cDeviceStateDX::ValidateCommand(const void *command, bool hardware, bool lo
 {
     const D3DCAPS9 *caps = static_cast<cIDeviceEnum *>(mDeviceEnum)->GetCaps(hardware);
     if (!caps) {
-        if (log) Say(ts2_rva_d9fba8, 0xc89, ts2_rva_d9feb8, hardware ? ts2_rva_d9fea0 : ts2_rva_d9feac);
+        if (log) Say(ts2_rva_d9fba8, 3209, ts2_rva_d9feb8, hardware ? ts2_rva_d9fea0 : ts2_rva_d9feac);
         return false;
     }
-    const uint8_t *bytes = static_cast<const uint8_t *>(command);
-    const CommandValidator validator = CommandValidatorFor(bytes[4]);
-    return validator ? validator(bytes, caps, log) : true;
+    return ValidateState(*static_cast<const cStateHeader *>(command), caps, log);
 }
 
 } // namespace nGZGraphic4

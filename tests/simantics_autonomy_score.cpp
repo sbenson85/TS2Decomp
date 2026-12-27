@@ -125,8 +125,6 @@ DIFF_TEST(Autonomy_ScoreInteraction, 0x516160)
             return 0u;
         },
         [&](WorldP &, const Trial &) {});
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (!cover.candidates || !cover.rejected || !cover.recorded || !cover.byColumns || !cover.recent || !cover.own)
         ctx.Fail("coverage: candidates %u rejected %u recorded %u recent-discounted %u had recent memory %u own-list %u", cover.candidates,
                  cover.rejected, cover.recorded, cover.byColumns, cover.recent, cover.own);
@@ -183,8 +181,6 @@ DIFF_TEST(Autonomy_ScorePending, 0x516c40)
             return 0u;
         },
         [&](WorldP &, const Trial &) {});
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (!cover.candidates || !cover.rejected)
         ctx.Fail("coverage: candidates %u rejected %u recorded %u", cover.candidates, cover.rejected, cover.recorded);
 }

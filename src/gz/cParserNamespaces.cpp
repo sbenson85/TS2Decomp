@@ -3,25 +3,27 @@
 // cIBaseParser face that open and purge namespaces, the helpers that tear namespaces and the variable tables down,
 // and the destructor with its deleting form. RVAs are 1.18.0.187.
 #include "gz/cBaseParser.h"
+#include "gz/cIGZUnknown.h"
 #include "gz/cParserTexts.h"
 
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include "gz/cIGZOStream.h"
+
+// The destructor's address for the hook table.
+#pragma comment(linker, "/alternatename:_AN_ParserNamespace_Destructor=??1ParserNamespace@nGZCommandParser@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_AN_cBaseParser_Destructor=??1cBaseParser@nGZCommandParser@@UAE@XZ")
 
 namespace nGZCommandParser {
 
 namespace {
 
-using CountFn = uint32_t(__thiscall *)(void *);
-
-inline void Uncount(void *object) { VirtualCall<CountFn, 2>(object); }
-inline void DefinitionRelease(void *definition) { VirtualCall<CountFn, 1>(definition); }
-inline void Write(void *output, const char *text) { VirtualCall<void(__thiscall *)(void *, const char *), 14>(output, text); }
+inline void Uncount(void *counted) { static_cast<cIGZUnknown *>(counted)->Release(); }
+inline void Write(cIGZOStream *output, const char *text) { output->SetRZCharStr(text); }
 
 constexpr const char *kEnteringNamespace = ts2_rva_e7f34c; // "entering namespace '"
 constexpr const char *kPurgingNamespace = ts2_rva_e7f378;  // "purging namespace '"
@@ -49,21 +51,21 @@ template <class Table, class Node> void UnlinkNode(Table &table, Node *node)
     next->prev = node->prev;
 }
 
-// The bucket vector of a table freed (the three pointers then null), as the library's vector destructor leaves them.
-template <class T> void FreeBuckets(std::vector<T> &buckets) { std::vector<T>().swap(buckets); }
-
-// The child table's own teardown (the shared instantiation 0x472280, not hooked: ten callers elsewhere): the bucket
-// vector freed, every node freed (the namespaces they point at are not: Clear has dealt with them), the sentinel freed.
-void DestroyChildTable(CommandTable &table)
+// The child table's own teardown (the shared instantiation 0x472280, not hooked: ten callers elsewhere) frees every
+// node without touching the namespaces they point at (Clear has dealt with them). Ours frees the nodes here and links
+// the sentinel to itself, so the table's destructor frees only the sentinel and the bucket storage. The count is left
+// as it was (as the original leaves it): the table is about to go.
+void FreeChildNodes(CommandTable &table)
 {
-    FreeBuckets(table.buckets);
-    table.head->prev->next = nullptr;
-    for (CommandNode *node = table.head->next; node;) {
+    CommandNode *head = table.head;
+    head->prev->next = nullptr;
+    for (CommandNode *node = head->next; node;) {
         CommandNode *next = node->next;
         ::operator delete(node, sizeof(CommandNode));
         node = next;
     }
-    ::operator delete(table.head, sizeof(CommandNode));
+    head->next = head;
+    head->prev = head;
 }
 
 ParserNamespace *ChildOf(CommandNode *node) { return static_cast<ParserNamespace *>(node->value); }
@@ -81,22 +83,6 @@ void __cdecl VariableTable::ClearNodes(void *, VariableNode *head)
         ::operator delete(node, sizeof(VariableNode));
         node = next;
     }
-}
-
-void ResetNamePool(NamePool *pool)
-{
-    while (pool->count != 0) {
-        NamePool::Chunk *last = pool->head->prev;
-        // ORIGINAL-BUG (harmless): the 4 KB block is freed with a size of 1 (a scalar delete of its first byte).
-        ::operator delete(last->block, 1);
-        last = pool->head->prev;
-        NamePool::Chunk *next = last->next;
-        --pool->count;
-        last->prev->next = next;
-        next->prev = last->prev;
-        ::operator delete(last, sizeof(NamePool::Chunk));
-    }
-    pool->used = 0x1000;
 }
 
 CommandNode **EraseChildNode(CommandTable *table, CommandNode **out, CommandNode *node)
@@ -121,10 +107,7 @@ void ParserNamespace::Clear(bool all)
             node = node->next;
             continue;
         }
-        if (child) {
-            child->Destruct();
-            ::operator delete(child, sizeof(ParserNamespace));
-        }
+        delete child;
         CommandNode *next = node->next;
         UnlinkNode(mCommands, node);
         ::operator delete(node, sizeof(CommandNode));
@@ -137,18 +120,17 @@ void ParserNamespace::Clear(bool all)
         mVariables.size = 0;
         std::fill(mVariables.buckets.begin(), mVariables.buckets.end(), mVariables.head);
     }
-    ResetNamePool(&mNames);
+    mNames.Clear();
 }
 
-void ParserNamespace::Destruct()
+ParserNamespace::~ParserNamespace()
 {
     // ORIGINAL-BUG: Clear(false) keeps the children still open on the parser's stack; the child table's teardown
     // below then frees their nodes but not them (each such namespace, its tables and pool leak). It happens when a
     // parser is destroyed with namespaces open.
     Clear(false);
-    mNames.Destruct();
-    DestroyChildTable(mCommands);
-    std::destroy_at(reinterpret_cast<VariableMap *>(&mVariables));
+    FreeChildNodes(mCommands);
+    // Then the members: the pool, the child table's sentinel, the variable table (the original frees the pool first).
 }
 
 NamespaceLookup *ParserNamespace::FindPath(NamespaceLookup *out, const std::string &path)
@@ -178,7 +160,7 @@ NamespaceLookup *ParserNamespace::FindPath(NamespaceLookup *out, const std::stri
 void cBaseParser::PushNamespace(const char *name)
 {
     if (mTraceNamespaces) {
-        void *output = mOutput;
+        cIGZOStream *output = mOutput;
         Write(output, kEnteringNamespace);
         Write(output, name);
         Write(output, kQuoteNewline);
@@ -195,8 +177,7 @@ void cBaseParser::PushNamespace(const char *name)
         current->mCommands.Insert(&inserted, &stored);
         child = ChildOf(inserted.node);
         if (!child) {
-            void *block = ::operator new(sizeof(ParserNamespace));
-            child = block ? static_cast<ParserNamespace *>(block)->Construct() : nullptr;
+            child = new ParserNamespace;
             inserted.node->value = child;
         }
     }
@@ -210,7 +191,7 @@ void cBaseParser::PushNamespace(const char *name)
 void cBaseParser::PurgeNamespace(const char *name)
 {
     if (mTraceNamespaces) {
-        void *output = mOutput;
+        cIGZOStream *output = mOutput;
         Write(output, kPurgingNamespace);
         Write(output, name);
         Write(output, kQuoteNewline);
@@ -224,8 +205,7 @@ void cBaseParser::PurgeNamespace(const char *name)
         child->Clear(false); // open on the stack: emptied only
         return;
     }
-    child->Destruct();
-    ::operator delete(child, sizeof(ParserNamespace));
+    delete child;
     CommandNode *next;
     EraseChildNode(&found.owner->mCommands, &next, found.node);
 }
@@ -239,74 +219,56 @@ void __cdecl DestroyPendingCalls(PendingCall *first, PendingCall *last, void *)
 
 namespace {
 
-// 0xafe000: the pending calls' vector destroyed: the elements, then the storage, the pointers null.
-void DestroyPendingCallVector(cBaseParser::RawVector *calls)
+// 0xafe000: the pending calls' vector destroyed (std::vector's teardown): the elements in order, then the storage, the
+// pointers null.
+void DestroyPendingCallVector(PendingCallVector *calls)
 {
-    if (!calls->first) return;
-    auto *first = static_cast<PendingCall *>(calls->first);
-    DestroyPendingCalls(first, static_cast<PendingCall *>(calls->last), calls);
-    ::operator delete(first, static_cast<size_t>(static_cast<PendingCall *>(calls->end) - first) * sizeof(PendingCall));
-    *calls = {};
+    calls->clear();
+    calls->shrink_to_fit();
 }
 
 } // namespace
 
 // ---- the destructor ----
 
-void cBaseParser::Destruct()
+cBaseParser::~cBaseParser()
 {
-    // The vtables of the class itself again (a derived class's destructor has run), through the vbtable as the
-    // constructor does, and the vtordisps for the faces where they are.
-    mVTable = &ts2_rva_e7db24;
-    const int32_t unknownAt = mVbTable[1], parserAt = mVbTable[2];
-    char *const self = reinterpret_cast<char *>(this);
-    *reinterpret_cast<const void **>(self + 8 + unknownAt) = &ts2_rva_e7db3c;
-    *reinterpret_cast<const void **>(self + 8 + parserAt) = &ts2_rva_e7db4c;
-    *reinterpret_cast<int32_t *>(self + 4 + unknownAt) = unknownAt - kUnknownOffset;
-    *reinterpret_cast<int32_t *>(self + 4 + parserAt) = parserAt - kParserOffset;
     if (mInitialised) Shutdown();
-    std::destroy_at(&mList1A4);
-    std::destroy_at(&mList19C);
-    mText.Destruct();
+    // The members in reverse order. The held objects are let go here, in the original's order (the command lists, the
+    // definition being recorded, the pending calls, the definitions, then the source, handler and output below); the
+    // emptied containers and the other members go after this body (the compiler's destructors: the text, the
+    // namespace vectors and path, the conditions and blocks, the file name, the global namespace, the bucket vectors
+    // and the evaluator's table). Only memory is freed in a different order.
     mMetaCommands.Destroy();
     mCommandList.Destroy();
-    if (mCurrentDefinition) DefinitionRelease(mCurrentDefinition);
-    std::destroy_at(&mNamespaces);
-    std::destroy_at(&mNamespacePath);
-    std::destroy_at(&mNamespaceLengths);
+    mCurrentDefinition.Reset(nullptr);
     DestroyPendingCallVector(&mPendingCalls);
-    std::destroy_at(&mConditions);
-    std::destroy_at(&mOpenBlocks);
-    std::destroy_at(&mMetaBlocks);
-    std::destroy_at(&mFileName);
-    mGlobalNamespace.Destruct();
-    // The definitions: each released (slot 1), the storage freed.
-    if (mDefinitions.first) {
-        for (void **p = static_cast<void **>(mDefinitions.first), **end = static_cast<void **>(mDefinitions.last); p != end; ++p)
-            if (*p) DefinitionRelease(*p);
-        ::operator delete(mDefinitions.first, static_cast<size_t>(static_cast<char *>(mDefinitions.end) - static_cast<char *>(mDefinitions.first)));
-        mDefinitions = {};
-    }
-    mNames.Destruct();
-    mCommands.Destruct();
-    std::destroy_at(&mFunctions.mEntries);
-    if (mSource) Uncount(mSource);
+    mDefinitions.mVector.clear(); // each released (slot 1)
+    mDefinitions.mVector.shrink_to_fit();
+    mNames.Clear();
+    mCommands.Clear(); // each released (slot 2)
+    if (mSource) mSource->Release();
     if (mHandler) Uncount(mHandler);
-    if (mOutput) Uncount(mOutput);
-}
-
-cBaseParser *cBaseParser::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cBaseParser));
-    return this;
+    if (mOutput) mOutput->Release();
 }
 
 // ---- adapters ----
 
-void __fastcall cBaseParserAdapters::PushNamespace(void *face, void *, const char *name) { cBaseParser::FromParserFace(face)->PushNamespace(name); }
-void __fastcall cBaseParserAdapters::PurgeNamespace(void *face, void *, const char *name) { cBaseParser::FromParserFace(face)->PurgeNamespace(name); }
-void __fastcall cBaseParserAdapters::ResetNamePool(NamePool *pool, void *) { nGZCommandParser::ResetNamePool(pool); }
+void __fastcall cBaseParserAdapters::PushNamespace(void *face, void *, const char *name)
+{
+    [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::PushNamespace(name);
+}
+void __fastcall cBaseParserAdapters::PurgeNamespace(void *face, void *, const char *name)
+{
+    [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::PurgeNamespace(name);
+}
+cBaseParser *__fastcall cBaseParserAdapters::DeletingDestructor(cBaseParser *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cBaseParser::~cBaseParser();
+    if (flags & 1) ::operator delete(self, sizeof(cBaseParser));
+    return self;
+}
+void __fastcall cBaseParserAdapters::ResetNamePool(NamePool *pool, void *) { pool->Clear(); }
 CommandNode **__fastcall cBaseParserAdapters::EraseChildNode(CommandTable *table, void *, CommandNode **out, CommandNode *node)
 {
     return nGZCommandParser::EraseChildNode(table, out, node);
@@ -316,6 +278,9 @@ InsertResult *__fastcall cBaseParserAdapters::InsertChild(CommandTable *table, v
     return table->Insert(out, key);
 }
 void __fastcall cBaseParserAdapters::RehashChildren(CommandTable *table, void *, uint32_t n) { table->Rehash(n); }
-void __fastcall cBaseParserAdapters::DestroyPendingCallVector(cBaseParser::RawVector *calls, void *) { nGZCommandParser::DestroyPendingCallVector(calls); }
+void __fastcall cBaseParserAdapters::DestroyPendingCallVector(PendingCallVector *calls, void *)
+{
+    nGZCommandParser::DestroyPendingCallVector(calls);
+}
 
 } // namespace nGZCommandParser

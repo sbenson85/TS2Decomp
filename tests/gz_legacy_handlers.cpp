@@ -23,6 +23,7 @@
 #include "legacy_win_faces.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 #include "winfx.h"
 
 #include "game/game.h"
@@ -290,14 +291,14 @@ void BuildWorld(uint32_t seed, bool withFace, uint32_t faceIid = cIGZWinBitmap::
     gGiveContext = rng() % 2 != 0;
     if (gGiveContext) F(kService).Set(9, 0, &F(kContext));
     F(kContext).Set(3, "p", 0, &ContextLoadImage);
-    F(kManager).Set(3, "ppp--", 0, &ManagerGet);
+    F(kManager).Set(3, "pdp--", 0, &ManagerGet);
     F(kResource).Set(3, 0, 0, &ResourceImage);
     gContextImage = rng() % 4 != 0;
     gManagerOk = rng() % 3 != 0;
     gResourceImage = rng() % 4 != 0;
     gProps.clear();
     F(kContext).Set(4, "pp", 0, &ContextLoadText);
-    F(kManager).Set(5, "ppp--", 0, &ManagerGetString);
+    F(kManager).Set(5, "pdp--", 0, &ManagerGetString);
     gContextTextOk = rng() % 3 != 0;
     gManagerTextOk = rng() % 3 != 0;
     static const char *const kLocalized[] = {"localized", "", "Another caption"};
@@ -1146,32 +1147,32 @@ DIFF_TEST(LegacyHandlers_Gen, 0x86d5ee)
 
 // The getters write the face's free words (set per seed) through their out pointers (the flag is one byte).
 uint32_t *OutWord(const uint32_t *a, int index) { return reinterpret_cast<uint32_t *>(uintptr_t(a[index])); }
-uint32_t BrowserGetCorners(drawfx::Fake &f, const uint32_t *a)
+uint32_t BrowserGetFileSort(drawfx::Fake &f, const uint32_t *a)
 {
     *OutWord(a, 0) = f.value[0];
     *OutWord(a, 1) = f.value[1];
     return 0;
 }
-uint32_t BrowserGetBars(drawfx::Fake &f, const uint32_t *a)
+uint32_t BrowserGetColumns(drawfx::Fake &f, const uint32_t *a)
 {
     *OutWord(a, 0) = f.value[2];
     *OutWord(a, 1) = f.value[3];
     *OutWord(a, 2) = f.value[4];
     return 0;
 }
-uint32_t BrowserGetSelection(drawfx::Fake &f, const uint32_t *a)
+uint32_t BrowserGetRowLines(drawfx::Fake &f, const uint32_t *a)
 {
     *reinterpret_cast<uint8_t *>(uintptr_t(a[0])) = uint8_t(f.value[5] & 1);
     *OutWord(a, 1) = f.value[6];
     return 0;
 }
-uint32_t BrowserGetCursor(drawfx::Fake &f, const uint32_t *a)
+uint32_t BrowserGetColumnLines(drawfx::Fake &f, const uint32_t *a)
 {
     *reinterpret_cast<uint8_t *>(uintptr_t(a[0])) = uint8_t(f.value[7] & 1);
     *OutWord(a, 1) = f.value[0];
     return 0;
 }
-uint32_t BrowserGetBorder(drawfx::Fake &f, const uint32_t *a)
+uint32_t BrowserGetSelectedColors(drawfx::Fake &f, const uint32_t *a)
 {
     *OutWord(a, 0) = f.value[1];
     *OutWord(a, 1) = f.value[2];
@@ -1229,20 +1230,20 @@ void SetupBrowser(uint32_t seed)
     gWorld[1].f.On(127, &BrowserSetProperty);
     std::mt19937 rng(seed * 977 + 1);
     for (uint32_t &word : gFace.value) word = rng() % 3 ? rng() % 8 : uint32_t(rng());
-    gFace.On(36, &BrowserGetCorners);
-    gFace.On(40, &BrowserGetBars);
-    gFace.On(80, &BrowserGetSelection);
-    gFace.On(84, &BrowserGetCursor);
-    gFace.On(88, &BrowserGetBorder);
+    gFace.On(36, &BrowserGetFileSort);
+    gFace.On(40, &BrowserGetColumns);
+    gFace.On(80, &BrowserGetRowLines);
+    gFace.On(84, &BrowserGetColumnLines);
+    gFace.On(88, &BrowserGetSelectedColors);
 }
 
 const char *const kBrowserTexts[] = {"Caption", "", "two words", "a:b", "{1,2}"};
 const char *const kBrowserEntryTexts[] = {"label:3:{1a,2b}", "x:y:{3,4}", "name:-5:{abc,def}", "a::{1,2}", "no separators",
                                           "a:7", "", "l:1:{zz,6}", "a:1:{1,2}:more", "a:2:{FFFFFFFF,12345678}", "::", "b:9:{0,0}"};
 const uint32_t kKindWords[] = {0x1302, 0x1303, 0x1304, 0x1305, 0, 1};
-const uint32_t kCornerWords[] = {0x1308, 0x1309, 0x130a, 0x130b, 0x1307, 0x130c, 0};
-const uint32_t kFilterWords[] = {0x130e, 0x130f, 0x1310, 0x1311, 0x130d, 0x1312, 0};
-const uint32_t kBarWords[] = {0x1313, 0x1314, 0x1315, 0x1316, 0x1312, 0x1317, 0};
+const uint32_t kFileSortWords[] = {0x1308, 0x1309, 0x130a, 0x130b, 0x1307, 0x130c, 0};
+const uint32_t kFolderSortWords[] = {0x130e, 0x130f, 0x1310, 0x1311, 0x130d, 0x1312, 0};
+const uint32_t kColumnWords[] = {0x1313, 0x1314, 0x1315, 0x1316, 0x1312, 0x1317, 0};
 const uint32_t kModeWords[] = {0x1317, 0x1318, 0xf006, 0xf007, 0xf008, 0xf005, 0xf009, 0};
 
 template <size_t N> uint32_t PickWord(const uint32_t (&pool)[N]) { return pool[Draw(uint32_t(N))]; }
@@ -1262,9 +1263,9 @@ cIGZUnknown *BrowserValue(uint32_t id)
         if (Draw(2)) return Keep(new cRZVariant(kFontNumbers[Draw(sizeof(kFontNumbers) / 4)]));
         return TextValue(kFontNames[Draw(sizeof(kFontNames) / sizeof(kFontNames[0]))]);
     case 0x1305: return Keep(new cRZVariant(PickWord(kKindWords)));
-    case 0x130c: case 0x130d: return Keep(new cRZVariant(PickWord(kCornerWords)));
-    case 0x1312: return Keep(new cRZVariant(PickWord(kFilterWords)));
-    case 0x1319: case 0x131a: case 0x131b: return Keep(new cRZVariant(PickWord(kBarWords)));
+    case 0x130c: case 0x130d: return Keep(new cRZVariant(PickWord(kFileSortWords)));
+    case 0x1312: return Keep(new cRZVariant(PickWord(kFolderSortWords)));
+    case 0x1319: case 0x131a: case 0x131b: return Keep(new cRZVariant(PickWord(kColumnWords)));
     case 0x1323: case 0x132b: case 0x1333: return Keep(new cRZVariant(PickWord(kModeWords)));
     case 0x1340: return TextValue(Pick(kImageTexts));
     case 0x1342: return TextValue(Pick(kBrowserEntryTexts));
@@ -1622,7 +1623,8 @@ uint32_t TreeFindFontId(drawfx::Fake &, const uint32_t *a)
 
 // What the tree keeps on the window: the map behind each of the six table variants, dumped as the raw tree (the original's
 // and ours must lay the nodes out alike): per node the colour byte, whether the parent link agrees, the key and the
-// value; per name key the string's vtable, text and count. The pointers differ between the sides and are not compared.
+// value; per name key the string's vtable (cRZString's, the game's or ours: a vtable pair), text and count. The pointers
+// differ between the sides and are not compared.
 enum class TableKind { NameNumber, NumberName, NameResource };
 
 bool TableKindOf(uint32_t property, TableKind *kind)
@@ -1638,7 +1640,7 @@ bool TableKindOf(uint32_t property, TableKind *kind)
 void DumpName(drawfx::Call &call, const uint8_t *key)
 {
     const cRZString *s = reinterpret_cast<const cRZString *>(key);
-    call.words.push_back(At<uint32_t>(key, 0) == uint32_t(uintptr_t(GameAddress<void>(cRZString::kVTable))));
+    call.words.push_back(vtpair::ToGame(At<uint32_t>(key, 0)) == uint32_t(uintptr_t(GameAddress<void>(cRZString::kVTable))));
     call.words.push_back(HashText(s->mString.c_str()));
     call.words.push_back(uint32_t(s->mString.size()));
     call.words.push_back(s->mRefCount);

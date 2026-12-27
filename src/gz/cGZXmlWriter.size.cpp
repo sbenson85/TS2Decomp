@@ -1,19 +1,19 @@
 // cGZXmlWriter, cGZXmlBufferWriter and cGZXmlFileWriter (standalone shape; src/gz/cGZXmlWriter.h).
 #include "gz/cGZXmlWriter.h"
 
-#include "game/game.h"
-#include "ifaces/cIGZFile.h"
-#include "rz/RZFrameworkHelpers.h"
+#include "gz/cIGZFile.h"
 
 #include <cstring>
 #include <new>
 
 namespace {
 
-const char *GameText(uint32_t rva)
-{
-    return GameAddress<const char>(rva);
-}
+// A new line, then the spaces an indent is cut from. ORIGINAL-BUG: the indent is written in chunks of up to
+// kMaxIndentChunk (0x41) spaces but the text has only 64, so a chunk of 0x41 also writes the NUL after them (an indent
+// of 0x41 spaces or more, depth 33 at the width of 2). Ours writes the same bytes, from a text sized for it.
+constexpr char kNewlineIndent[] = "\n                                                                ";
+static_assert(sizeof(kNewlineIndent) == cGZXmlWriter::kMaxIndentChunk + 1, "a whole chunk after the new line, its NUL");
+const char *const kIndentSpaces = kNewlineIndent + 1;
 
 uint32_t Length(const char *text)
 {
@@ -49,9 +49,10 @@ uint32_t cGZXmlWriter::Release()
 {
     const uint32_t count = --mRefCount;
     if (count != 0) return count;
-    // ORIGINAL-BUG (see the header): destroyed and freed as a cGZXmlWriter whatever the class.
+    // ORIGINAL-BUG (see the header): destroyed as a cGZXmlWriter whatever the class. The original frees 0x18 bytes;
+    // the game's delete ignores the size, and ours does not pass one that is wrong for the two derived classes.
     this->~cGZXmlWriter();
-    ::operator delete(this, kSize);
+    ::operator delete(this);
     return 0;
 }
 
@@ -61,15 +62,15 @@ bool cGZXmlWriter::CloseOpen()
     uint32_t length;
     switch (mState) {
     case kStartTag:
-        close = GameText(gzxml::kCloseTag);
+        close = ">";
         length = 1;
         break;
     case kProcessingInstruction:
-        close = GameText(gzxml::kClosePI);
+        close = "?>";
         length = 2;
         break;
     case kCData:
-        close = GameText(gzxml::kCloseCData);
+        close = "]]>";
         length = 3;
         break;
     default:
@@ -90,23 +91,23 @@ bool cGZXmlWriter::WriteEscaped(const char *text)
         uint32_t length;
         switch (*p) {
         case '"':
-            entity = GameText(gzxml::kQuotEntity);
+            entity = "&quot;";
             length = 6;
             break;
         case '&':
-            entity = GameText(gzxml::kAmpEntity);
+            entity = "&amp;";
             length = 5;
             break;
         case '\'':
-            entity = GameText(gzxml::kAposEntity);
+            entity = "&apos;";
             length = 6;
             break;
         case '<':
-            entity = GameText(gzxml::kLtEntity);
+            entity = "&lt;";
             length = 4;
             break;
         case '>':
-            entity = GameText(gzxml::kGtEntity);
+            entity = "&gt;";
             length = 4;
             break;
         default:
@@ -125,26 +126,28 @@ bool cGZXmlWriter::WriteIndent()
     if (!mIndent) return true;
     uint32_t remaining = mIndentWidth * mDepth;
     uint32_t chunk = remaining < kMaxIndentChunk ? remaining : kMaxIndentChunk;
-    bool ok = Write(GameText(gzxml::kNewlineIndent), chunk + 1);
+    bool ok = Write(kNewlineIndent, chunk + 1);
     while (ok) {
         remaining -= chunk;
-        if (static_cast<int32_t>(remaining) < 1) return true;
+        // Done at zero, or when the width x depth was above 0x7fffffff (a depth wrapped below zero by an unbalanced
+        // EndElement): the original tests the remainder as signed.
+        if (remaining == 0 || remaining > 0x7fffffffu) return true;
         chunk = remaining < kMaxIndentChunk ? remaining : kMaxIndentChunk;
-        ok = Write(GameText(gzxml::kIndentSpaces), chunk);
+        ok = Write(kIndentSpaces, chunk);
     }
     return false;
 }
 
 bool cGZXmlWriter::StartDocument()
 {
-    return StartProcessingInstruction(GameText(gzxml::kXmlTarget)) &&
-           Attribute(GameText(gzxml::kVersionName), GameText(gzxml::kVersionValue)) &&
-           Attribute(GameText(gzxml::kEncodingName), GameText(gzxml::kEncodingValue)) && EndProcessingInstruction();
+    return StartProcessingInstruction("xml") &&
+           Attribute("version", "1.0") &&
+           Attribute("encoding", "UTF-8") && EndProcessingInstruction();
 }
 
 bool cGZXmlWriter::StartElement(const char *name)
 {
-    if (!CloseOpen() || !WriteIndent() || !Write(GameText(gzxml::kOpenTag), 1) || !Write(name, Length(name))) {
+    if (!CloseOpen() || !WriteIndent() || !Write("<", 1) || !Write(name, Length(name))) {
         return false;
     }
     ++mDepth;
@@ -156,14 +159,14 @@ bool cGZXmlWriter::StartElement(const char *name)
 bool cGZXmlWriter::EndElement(const char *name)
 {
     const State state = mState;
-    --mDepth;
+    --mDepth; // unchecked, as in the original: an EndElement with none open wraps it (see WriteIndent)
     switch (state) {
     case kNone:
         break;
     case kStartTag:
         mState = kNone;
         mInline = false;
-        return Write(GameText(gzxml::kCloseEmptyTag), 2);
+        return Write("/>", 2);
     case kCData:
         CloseOpen();
         break;
@@ -172,12 +175,12 @@ bool cGZXmlWriter::EndElement(const char *name)
     }
     if (!mInline && !WriteIndent()) return false;
     mInline = false;
-    return Write(GameText(gzxml::kOpenEndTag), 2) && Write(name, Length(name)) && Write(GameText(gzxml::kCloseTag), 1);
+    return Write("</", 2) && Write(name, Length(name)) && Write(">", 1);
 }
 
 bool cGZXmlWriter::StartProcessingInstruction(const char *target)
 {
-    if (!CloseOpen() || !Write(GameText(gzxml::kOpenPI), 2) || !Write(target, Length(target))) return false;
+    if (!CloseOpen() || !Write("<?", 2) || !Write(target, Length(target))) return false;
     mInline = false;
     mState = kProcessingInstruction;
     return true;
@@ -193,14 +196,14 @@ bool cGZXmlWriter::EndProcessingInstruction()
     }
     if (state != kProcessingInstruction) return false;
     mState = kNone;
-    return Write(GameText(gzxml::kClosePI), 2);
+    return Write("?>", 2);
 }
 
 bool cGZXmlWriter::Attribute(const char *name, const char *value)
 {
     if (mState != kStartTag && mState != kProcessingInstruction) return false;
-    return Write(GameText(gzxml::kSpace), 1) && Write(name, Length(name)) && Write(GameText(gzxml::kEqualsQuote), 2) &&
-           WriteEscaped(value) && Write(GameText(gzxml::kQuote), 1);
+    return Write(" ", 1) && Write(name, Length(name)) && Write("=\"", 2) &&
+           WriteEscaped(value) && Write("\"", 1);
 }
 
 bool cGZXmlWriter::Text(const char *text)
@@ -211,7 +214,7 @@ bool cGZXmlWriter::Text(const char *text)
 bool cGZXmlWriter::CData(const char *text)
 {
     if (mState != kCData) {
-        if (!CloseOpen() || !Write(GameText(gzxml::kOpenCData), 9)) return false;
+        if (!CloseOpen() || !Write("<![CDATA[", 9)) return false;
         mState = kCData;
     }
     return Write(text, Length(text));
@@ -219,14 +222,15 @@ bool cGZXmlWriter::CData(const char *text)
 
 bool cGZXmlWriter::Comment(const char *text)
 {
-    if (!CloseOpen() || !Write(GameText(gzxml::kOpenComment), 5)) return false;
+    if (!CloseOpen() || !Write("<!-- ", 5)) return false;
     const char *p = text;
     char c = *p;
     if (c != '\0') {
         do {
             ++p;
             if (c == '-') {
-                // ORIGINAL-BUG (see the header): `text` is never moved past what was written.
+                // ORIGINAL-BUG (see the header): `text` is never moved past what was written. The write takes the
+                // character after the dash, at most the NUL, so it stays inside the text.
                 if (text < p && !Write(text, static_cast<uint32_t>(p - text + 1))) return false;
                 while (*p == '-') ++p;
             }
@@ -234,7 +238,7 @@ bool cGZXmlWriter::Comment(const char *text)
         } while (c != '\0');
         if (text < p && !Write(text, static_cast<uint32_t>(p - text))) return false;
     }
-    return Write(GameText(gzxml::kCloseComment), 4);
+    return Write(" -->", 4);
 }
 
 // ---- cGZXmlBufferWriter ----
@@ -314,12 +318,14 @@ uint32_t cGZXmlFileWriter::Release()
 
 bool cGZXmlFileWriter::Write(const char *text, uint32_t length)
 {
-    return reinterpret_cast<ifaces::cIGZFile *>(mStream)->Write(const_cast<char *>(text), length) != 0;
+    return mStream->Write(text, length);
 }
 
 void cGZXmlFileWriter::SetStream(cIGZUnknown *stream, bool indent)
 {
-    reinterpret_cast<RZUnknownSlot *>(&mStream)->Assign(stream);
+    // The stream is a file (the interface's contract; never queried), counted as the original's RZUnknownSlot::Assign
+    // 0x142080 does.
+    mStream.Assign(static_cast<cIGZFile *>(stream));
     mIndent = indent;
 }
 

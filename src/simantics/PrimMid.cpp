@@ -1,73 +1,82 @@
-#include "simantics/PrimMid.h"
-#include "ifaces/cTSObject.h"
-
-#include "game/game.h"
 #include "game/vtable.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/PersonServices.h"
+#include "ifaces/PrimitiveOverride.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSTreeStackElem.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSSimulator.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
+#include "simantics/AutonomyHelpers.h"
+#include "simantics/PrimMid.h"
 
 #include <cmath>
 #include <cstring>
 
 namespace {
 
-// A call through slot `slot` of `obj`'s vtable, __thiscall, the arguments pushed as written.
-template <typename R, typename... A> inline R Call(const void *obj, int slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
-}
-
-inline uint8_t Byte(const void *p, size_t off)
-{
-    return static_cast<const uint8_t *>(p)[off];
-}
-
-inline uint16_t Word(const void *p, size_t off)
-{
-    uint16_t v;
-    std::memcpy(&v, static_cast<const uint8_t *>(p) + off, sizeof(v));
-    return v;
-}
-
-inline uint32_t Dword(const void *p, size_t off)
-{
-    uint32_t v;
-    std::memcpy(&v, static_cast<const uint8_t *>(p) + off, sizeof(v));
-    return v;
-}
+#pragma pack(push, 1)
+struct InventoryEntryHeader {
+    uint8_t mPadding[10];
+    int32_t mWanted;
+};
+static_assert(offsetof(InventoryEntryHeader, mWanted) == 0x0a, "InventoryEntryHeader layout");
+struct PrimDistanceToParams {
+    const void *mHeader;
+    uint16_t mDestArg;
+    uint8_t mFlags;
+    uint8_t mScope;
+    uint16_t mId;
+    uint8_t mScaleFlags;
+};
+struct PrimDirectionToParams {
+    const void *mHeader;
+    uint16_t mDestId;
+    uint16_t mDestScope;
+    uint8_t mFlags;
+    uint8_t mScope;
+    uint16_t mId;
+    uint8_t mModeFlags;
+};
+struct PrimBudgetParams {
+    const void *mHeader;
+    uint8_t mScopeKind;
+    uint8_t mCustomScope;
+    uint16_t mId;
+    int16_t mFlags;
+    uint8_t mAccount;
+    uint16_t mMultiplier;
+};
+struct Prim20Params {
+    const void *mHeader;
+    int32_t mWanted;
+    uint16_t mId;
+    uint8_t mScope;
+    uint8_t mMode;
+};
+#pragma pack(pop)
+static_assert(offsetof(PrimDistanceToParams, mScaleFlags) == 0x0a, "PrimDistanceToParams layout");
+static_assert(offsetof(PrimDirectionToParams, mModeFlags) == 0x0c, "PrimDirectionToParams layout");
+static_assert(offsetof(PrimBudgetParams, mMultiplier) == 0x0b, "PrimBudgetParams layout");
+static_assert(offsetof(Prim20Params, mMode) == 0x0b, "Prim20Params layout");
 
 [[noreturn]] void Raise(int16_t code)
 {
     throw code;
 }
 
-// The operand read the handlers use: slot 7 of the secondary subobject (this + 4), seven stack arguments
-// (scope, id, two outputs, three zeros), the value in ax.
-inline int16_t Read(PrimMidObject *self, uint32_t scope, uint32_t id, SimDataRef *dest, float **floatDest)
-{
-    void *sub = &self->mSecondary;
-    return Call<int16_t>(sub, kPrimReadSlot, scope, id, dest, floatDest, static_cast<uint32_t *>(nullptr), 0u, 0u);
-}
-
-// Param helpers the original calls as tiny functions (all just field tests): 0x57e570/0x57e590 (the id: the word
-// at +0xa / +8 when bit 0 of the byte at +8 / +6 is set, else 0xb), 0x57e5c0/0x57e5d0 (the scope: the byte at +9 /
-// +7 under the same bit, else 3).
-inline uint16_t IdFromWord8(const void *p)
-{
-    return (Byte(p, 6) & 1) ? Word(p, 8) : 0xb;
-}
-inline uint16_t ScopeFromByte7(const void *p)
-{
-    return (Byte(p, 6) & 1) ? Byte(p, 7) : 3;
-}
-inline uint16_t IdFromWordA(const void *p)
-{
-    return (Byte(p, 8) & 1) ? Word(p, 0xa) : 0xb;
-}
-inline uint16_t ScopeFromByte9(const void *p)
-{
-    return (Byte(p, 8) & 1) ? Byte(p, 9) : 3;
-}
-
 } // namespace
+
+int16_t PrimMidObject::ReadOperand(uint32_t scope, uint32_t id, SimDataRef *dest, float **floatDest)
+{
+    void *sub = &mSecondary;
+    return static_cast<int16_t>(As<ifaces::cTSTreeSim>(sub)->ReadOperand(scope, id, dest, floatDest, static_cast<uint32_t *>(nullptr), 0u, 0u));
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // Helpers
@@ -114,7 +123,7 @@ int32_t SimFixedPoint::Octant(const SimFixedPoint *to) const
 
 int __cdecl RankCompare(const int32_t *a, const int32_t *b)
 {
-    const float *table = *GameAddress<const float *>(0x10dbf50);
+    const float *table = RankCompareTable();
     const double diff = static_cast<double>(table[*a] - table[*b]);
     if (-0.01 > diff) return -1;
     return diff > 0.01 ? 1 : 0;
@@ -126,9 +135,9 @@ int __cdecl RankCompare(const int32_t *a, const int32_t *b)
 
 uint32_t PrimMidObject::Prim7E(void *frame, const PrimParamView *param)
 {
-    void *handler = Call<void *>(mOwner, 67);
+    void *handler = As<ifaces::PersonServices>(mOwner)->GetPrimitiveOverride();
     if (!handler) return 0;
-    return Call<uint32_t>(handler, 7, static_cast<void *>(this), frame, param);
+    return As<ifaces::PrimitiveOverride>(handler)->RunPrimitive(static_cast<void *>(this), frame, const_cast<PrimParamView *>(param));
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -137,36 +146,36 @@ uint32_t PrimMidObject::Prim7E(void *frame, const PrimParamView *param)
 
 uint32_t PrimMidObject::Idle(void *frame, const PrimParamView *param)
 {
-    const int index = static_cast<int16_t>(param->mWord4);
+    const int index = static_cast<int16_t>(param->mOperands[0]);
     if (index < 0) Raise(8);
     // The frame's slot 26 gives how many counters it has (a byte).
-    if (index >= Call<uint8_t>(frame, 26)) Raise(8);
-    int16_t *counter = Call<int16_t *>(frame, 35, static_cast<int32_t>(index));
+    if (index >= As<ifaces::cTSTreeStackElem>(frame)->GetArgCount()) Raise(8);
+    int16_t *counter = reinterpret_cast<int16_t *>(As<ifaces::cITSTreeStackElem>(frame)->GetArgAddress(static_cast<int32_t>(index)));
 
     void *context = mContext;
-    void *ticker = Call<void *>(context, 3);
-    const uint8_t mode = Call<uint8_t>(ticker, 14);
+    auto *ticker = As<ifaces::cTSSimulator>(As<ifaces::cITSGlobals>(context)->GetSimulator());
+    const uint8_t mode = ticker->GetTickFlags();
     if ((mode & 6) == 0) {
         if (*counter == 0) return 1;
-        Call<uint8_t>(this, 196); // asked, and both answers return 2
+        As<ifaces::cTSObject>(this)->IsIdle(); // asked, and both answers return 2
         return 2;
     }
 
-    void *table = Call<void *>(context, 26);
-    int32_t id = Call<int16_t>(this, 47);
-    if (Call<int32_t>(table, 73, id) == 0) {
+    auto *table = As<ifaces::cITSGlobals>(context)->GetObjectTable();
+    int32_t id = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+    if (table->UnidentifiedSlot73(id) == 0) { // cEdithObjectModule::GetObjectStateValue
         *counter = 0;
-        id = Call<int16_t>(this, 47);
-        Call<void>(table, 71, id, static_cast<int32_t>(-1));
+        id = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+        table->NotifyObjectReset(id, static_cast<int32_t>(-1));
     }
     if (*counter < 0) *counter = 0;
     if (*counter == 0) return 1;
-    if (!Call<uint8_t>(this, 196)) {
+    if (!As<ifaces::cTSObject>(this)->IsIdle()) {
         *counter = static_cast<int16_t>(*counter - 1);
         return 2;
     }
-    id = Call<int16_t>(this, 47);
-    Call<void>(table, 71, id, static_cast<int32_t>(*counter) - 1);
+    id = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+    table->NotifyObjectReset(id, static_cast<int32_t>(*counter) - 1);
     return 2;
 }
 
@@ -176,29 +185,32 @@ uint32_t PrimMidObject::Idle(void *frame, const PrimParamView *param)
 
 uint32_t PrimMidObject::DistanceTo(void *frame, const PrimParamView *param)
 {
-    const int index = static_cast<int16_t>(param->mWord4);
+    const auto *p = reinterpret_cast<const PrimDistanceToParams *>(param);
+    const int index = static_cast<int16_t>(p->mDestArg);
     if (index < 0 || index >= 8) Raise(2);
 
-    const int16_t first = Read(this, ScopeFromByte7(param), IdFromWord8(param), nullptr, nullptr);
+    const uint16_t scope = (p->mFlags & 1) ? p->mScope : 3;
+    const uint16_t opId = (p->mFlags & 1) ? p->mId : 0xb;
+    const int16_t first = ReadOperand(scope, opId);
 
-    void *table = Call<void *>(mContext, 26);
-    void *a = Call<void *>(table, 29, static_cast<int32_t>(first));
+    auto *table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    void *a = table->FindObject(static_cast<int32_t>(first));
     if (!a) Raise(0x17);
-    const int16_t second = Call<int16_t>(frame, 12);
-    void *b = Call<void *>(table, 29, static_cast<int32_t>(second));
+    const int16_t second = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId());
+    void *b = table->FindObject(static_cast<int32_t>(second));
     if (!b) Raise(0x17);
 
-    const float arg = *GameAddress<float>(0x1014404);
-    const bool scaled = ((Byte(param, 0xa) >> 1) & 1) != 0;
+    const float arg = autonomy_tuning::DefaultDistance();
+    const bool scaled = ((p->mScaleFlags >> 1) & 1) != 0;
     uint16_t value;
     if (scaled) {
-        const float distance = Call<float>(a, 128, b, arg);
+        const float distance = As<ifaces::cTSObject>(a)->GetDistanceScale(As<ifaces::cTSObject>(b), arg);
         value = static_cast<uint16_t>(static_cast<int32_t>(distance * 100.0f));
     } else {
-        const float distance = Call<float>(a, 128, b, arg);
+        const float distance = As<ifaces::cTSObject>(a)->GetDistanceScale(As<ifaces::cTSObject>(b), arg);
         value = static_cast<uint16_t>(static_cast<int32_t>(distance));
     }
-    As<ifaces::cTSObject>(this)->SetArgument(static_cast<uint32_t>(param->mWord4), static_cast<uint32_t>(value));
+    As<ifaces::cTSObject>(this)->SetArgument(static_cast<uint32_t>(p->mDestArg), static_cast<uint32_t>(value));
     return 1;
 }
 
@@ -208,40 +220,43 @@ uint32_t PrimMidObject::DistanceTo(void *frame, const PrimParamView *param)
 
 uint32_t PrimMidObject::DirectionTo(void *frame, const PrimParamView *param)
 {
+    const auto *p = reinterpret_cast<const PrimDirectionToParams *>(param);
     SimDataRef dest;
     dest.Reset();
-    Read(this, param->mWord6, param->mWord4, &dest, nullptr);
+    ReadOperand(p->mDestScope, p->mDestId, &dest);
 
-    const int16_t firstId = Read(this, ScopeFromByte9(param), IdFromWordA(param), nullptr, nullptr);
+    const uint16_t scope = (p->mFlags & 1) ? p->mScope : 3;
+    const uint16_t opId = (p->mFlags & 1) ? p->mId : 0xb;
+    const int16_t firstId = ReadOperand(scope, opId);
 
-    void *table = Call<void *>(mContext, 26);
-    void *a = Call<void *>(table, 29, static_cast<int32_t>(firstId));
+    auto *table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    void *a = table->FindObject(static_cast<int32_t>(firstId));
     if (!a) Raise(0x17);
-    const int16_t secondId = Call<int16_t>(frame, 12);
-    void *b = Call<void *>(table, 29, static_cast<int32_t>(secondId));
+    const int16_t secondId = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId());
+    void *b = table->FindObject(static_cast<int32_t>(secondId));
     if (!b) Raise(0x15);
 
-    if ((Byte(param, 0xc) >> 1) & 1) {
+    if ((p->mModeFlags >> 1) & 1) {
         // A bearing: position 33 is the object's fixed-point position (x, y).
-        const uint8_t *pb = Call<const uint8_t *>(b, 33);
-        const float by = reinterpret_cast<const SimFixed *>(pb + 4)->ToFloat();
-        const uint8_t *pa = Call<const uint8_t *>(a, 33);
-        const float ay = reinterpret_cast<const SimFixed *>(pa + 4)->ToFloat();
+        const auto *pb = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(b)->GetFixedPosition());
+        const float by = SimFixed{pb->mY}.ToFloat();
+        const auto *pa = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(a)->GetFixedPosition());
+        const float ay = SimFixed{pa->mY}.ToFloat();
         const float dy = by - ay;
-        const uint8_t *pb2 = Call<const uint8_t *>(b, 33);
-        const float bx = reinterpret_cast<const SimFixed *>(pb2)->ToFloat();
-        const uint8_t *pa2 = Call<const uint8_t *>(a, 33);
-        const float ax = reinterpret_cast<const SimFixed *>(pa2)->ToFloat();
+        const auto *pb2 = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(b)->GetFixedPosition());
+        const float bx = SimFixed{pb2->mX}.ToFloat();
+        const auto *pa2 = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(a)->GetFixedPosition());
+        const float ax = SimFixed{pa2->mX}.ToFloat();
         const float dx = bx - ax;
         const float angle = Atan2Float(dx, dy);
         const float degrees = angle * 57.295776f + 90.0f;
         const int32_t whole = static_cast<int32_t>(degrees);
-        if (!dest.Set((static_cast<int32_t>(static_cast<int16_t>(whole)) + 0x168) % 0x168)) Raise(0x14);
+        if (!dest.Set((static_cast<int32_t>(static_cast<int16_t>(whole)) + 360) % 360)) Raise(0x14);
     } else {
-        const SimFixedPoint *to = Call<const SimFixedPoint *>(b, 33);
-        const SimFixedPoint *from = Call<const SimFixedPoint *>(a, 33);
+        const auto *to = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(b)->GetFixedPosition());
+        const auto *from = reinterpret_cast<const SimFixedPoint *>(As<ifaces::cTSObject>(a)->GetFixedPosition());
         const int16_t octant = static_cast<int16_t>(from->Octant(to));
-        if (!dest.Set((static_cast<int32_t>(octant) + 8) % 8)) Raise(0x14);
+        if (!dest.Set(octant)) Raise(0x14);
     }
     return 1;
 }
@@ -266,28 +281,27 @@ int32_t Prim14Index(int16_t selector)
 
 uint32_t PrimMidObject::Prim14(void *frame, const PrimParamView *param)
 {
-    void *context = mContext;
-    void *table = Call<void *>(context, 26);
-    const int16_t id = Call<int16_t>(frame, 12);
-    void *person = Call<void *>(table, 29, static_cast<int32_t>(id));
+    auto *table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    const int16_t id = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId());
+    void *person = table->FindObject(static_cast<int32_t>(id));
     if (!person) Raise(0x15);
-    Call<void>(person, 64);
+    As<ifaces::cTSObject>(person)->GetAttributeTable();
 
-    const int32_t index = Prim14Index(static_cast<int16_t>(param->mWord4));
+    const int32_t index = Prim14Index(static_cast<int16_t>(param->mOperands[0]));
     if (index < 0) return 0;
 
-    const uint16_t flags = param->mWord6;
-    uint32_t value = Call<uint16_t>(person, 93, index);
-    if ((flags >> 2) & 1) value = Call<uint16_t>(person, 94, index);
+    const uint16_t flags = param->mOperands[1];
+    uint32_t value = static_cast<uint16_t>(As<ifaces::cTSObject>(person)->GetEntryTreeId(index));
+    if ((flags >> 2) & 1) value = static_cast<uint16_t>(As<ifaces::cTSObject>(person)->GetEntryFalseTreeId(index));
 
     void *extra = nullptr;
-    if ((flags >> 1) & 1) extra = Call<void *>(frame, 35, 0);
+    if ((flags >> 1) & 1) extra = As<ifaces::cITSTreeStackElem>(frame)->GetArgAddress(0);
 
     if (static_cast<uint16_t>(value) != 0) {
         // The fourth argument is the frame pointer with its low byte replaced by bit 0 of the flags: the
         // compiler reused the frame's argument slot for the flag byte.
         const uint32_t flag = (reinterpret_cast<uintptr_t>(frame) & ~0xffu) | (flags & 1u);
-        if (Call<uint8_t>(this, 248, person, extra, value, flag, 4u)) return 3;
+        if (As<ifaces::cTSObject>(this)->QueueTreeCall(As<ifaces::cTSObject>(person), extra, value, flag, 4u)) return 3;
     }
     return 0;
 }
@@ -298,40 +312,40 @@ uint32_t PrimMidObject::Prim14(void *frame, const PrimParamView *param)
 
 uint32_t PrimMidObject::Budget(void * /*frame*/, const PrimParamView *param)
 {
+    const auto *p = reinterpret_cast<const PrimBudgetParams *>(param);
     uint8_t scope;
-    switch (Byte(param, 4)) {
+    switch (p->mScopeKind) {
     case 0: scope = 7; break;
     case 1: scope = 9; break;
     case 2: scope = 0x19; break;
-    default: scope = Byte(param, 5); break;
+    default: scope = p->mCustomScope; break;
     }
-    const uint32_t id = Word(param, 6);
-    const uint32_t account = Byte(param, 0xa);
+    const uint32_t id = p->mId;
+    const uint32_t account = p->mAccount;
     if (account > 10) Raise(0x38);
 
-    const int32_t flags = static_cast<int16_t>(Word(param, 8));
+    const int32_t flags = p->mFlags;
     int32_t amount;
     if ((flags >> 3) & 1) {
         const int32_t high = As<ifaces::cTSObject>(this)->GetArgument(2);
         const int32_t low = As<ifaces::cTSObject>(this)->GetArgument(3);
         amount = low + high * 10000;
     } else {
-        void *sub = &mSecondary;
-        const int32_t read = Call<int16_t>(sub, kPrimReadSlot, static_cast<uint32_t>(scope), id, 0u, 0u, 0u, 0u, 0u);
-        uint32_t multiplier = Word(param, 0xb);
+        const int32_t read = ReadOperand(static_cast<uint32_t>(scope), id);
+        uint32_t multiplier = p->mMultiplier;
         if ((flags >> 2) & 1) multiplier = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(2));
         if (static_cast<uint16_t>(multiplier) == 0) multiplier = 1;
         amount = static_cast<int32_t>(static_cast<int16_t>(multiplier)) * read;
     }
 
-    void *funds = Call<void *>(mContext, 3);
-    const int32_t balance = Call<int32_t>(funds, 29);
+    auto *funds = As<ifaces::cTSSimulator>(As<ifaces::cITSGlobals>(mContext)->GetSimulator());
+    const int32_t balance = funds->GetActiveFamilyFunds();
     const int32_t change = (((flags >> 1) & 1) == 0) ? amount : -amount;
     if (change >= 0 && balance < change) return 0;
 
-    if ((Byte(param, 8) & 1) == 0) {
-        void *target = Call<void *>(mContext, 3);
-        Call<void>(target, 44, account, change);
+    if ((flags & 1) == 0) {
+        auto *target = As<ifaces::cTSSimulator>(As<ifaces::cITSGlobals>(mContext)->GetSimulator());
+        target->AdjustActiveFamilyFunds(account, change);
     }
     return 1;
 }
@@ -342,48 +356,47 @@ uint32_t PrimMidObject::Budget(void * /*frame*/, const PrimParamView *param)
 
 uint32_t PrimMidObject::Prim20(void * /*frame*/, const PrimParamView *param)
 {
-    int32_t wanted = static_cast<int32_t>(Dword(param, 4));
-    const uint8_t mode = Byte(param, 0xb);
+    const auto *p = reinterpret_cast<const Prim20Params *>(param);
+    int32_t wanted = p->mWanted;
+    const uint8_t mode = p->mMode;
 
-    void *sub = &mSecondary;
-    const int16_t read = Call<int16_t>(sub, kPrimReadSlot, static_cast<uint32_t>(Byte(param, 0xa)),
-                                       static_cast<uint32_t>(Word(param, 8)), 0u, 0u, 0u, 0u, 0u);
+    const int16_t read = ReadOperand(static_cast<uint32_t>(p->mScope), static_cast<uint32_t>(p->mId));
 
     if (static_cast<uint32_t>(wanted) == 0x4c7cab2bu) {
-        const uint8_t *found = Call<const uint8_t *>(this, 289);
-        wanted = static_cast<int32_t>(Dword(found, 0xa));
+        const auto *found = reinterpret_cast<const InventoryEntryHeader *>(As<ifaces::cTSObject>(this)->GetInventoryEntry());
+        wanted = found->mWanted;
     }
 
     if (mode & 4) {
-        void *list = Call<void *>(mContext, 24);
-        if (Call<uint32_t>(list, 14, wanted) == 0) return 0;
+        auto *list = As<ifaces::cITSGlobals>(mContext)->GetObjectDefTable();
+        if (list->FindRecord(static_cast<uint32_t>(wanted)) == nullptr) return 0;
         As<ifaces::cTSObject>(this)->SetArgument(1u, static_cast<uint32_t>(wanted >> 16));
         As<ifaces::cTSObject>(this)->SetArgument(0u, static_cast<uint32_t>(wanted));
-        Call<void>(this, 313, wanted);
+        As<ifaces::cTSObject>(this)->SetInventoryGuid(static_cast<uint32_t>(wanted));
         return 1;
     }
 
-    void *entry;
+    ifaces::cITSObjectSelector *entry = nullptr;
     if (mode & 2) {
-        void *owner = Call<void *>(mContext, 10);
-        void *slot = Call<void *>(owner, 16, static_cast<int32_t>(read), 0u);
+        auto *owner = As<ifaces::cITSGlobals>(mContext)->GetNeighborManager();
+        auto *slot = owner->GetNeighbor(static_cast<int32_t>(read), 0u);
         if (!slot) return 0;
-        entry = Call<void *>(slot, 10);
+        entry = As<ifaces::cITSObjectSelector>(slot->GetPersonData());
     } else {
-        void *table = Call<void *>(this, 63);
-        void *found = Call<void *>(table, 29, static_cast<int32_t>(read));
+        auto *table = As<ifaces::GscObjectTable>(As<ifaces::cTSObject>(this)->GetObjectModule());
+        void *found = table->FindObject(static_cast<int32_t>(read));
         if (!found) return 0;
-        entry = Call<void *>(found, 61);
+        entry = As<ifaces::cITSObjectSelector>(As<ifaces::cTSObject>(found)->GetObjectInfo());
     }
     if (!entry) return 0;
 
     void *probe = entry;
     if (mode & 1) {
-        void *alt = Call<void *>(entry, 32);
+        void *alt = entry->FindDefinitionRecord();
         if (!alt) probe = nullptr;
         else probe = alt;
     }
-    if (probe && static_cast<int32_t>(Call<uint32_t>(probe, 28)) == wanted) return 1;
-    void *inner = Call<void *>(entry, 27);
-    return static_cast<int32_t>(Call<uint32_t>(inner, 28)) == wanted ? 1 : 0;
+    if (probe && static_cast<int32_t>(As<ifaces::cITSObjectSelector>(probe)->GetGUID()) == wanted) return 1;
+    void *inner = entry->GetMaster();
+    return static_cast<int32_t>(As<ifaces::cITSObjectSelector>(inner)->GetGUID()) == wanted ? 1 : 0;
 }

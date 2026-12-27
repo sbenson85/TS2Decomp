@@ -13,13 +13,14 @@
 // impfx fakes for every Win32 call: a system clipboard whose blocks are test-owned (a configuration the script changes the
 // same way on both sides), blocks GlobalAlloc hands out per side, and a window whose user data the fakes keep.
 //
+// The window class name is compared by its text (a literal of ours, the image's string on the original side); the
+// clipboard data's vtable word by each side's table of vt pair 0xe9ed84.
+//
 // Text conversion: code page 1252's non-ASCII text goes through MultiByteToWideChar / WideCharToMultiByte, which the
 // original calls through its imports and ours directly: the import fakes run the real conversion and take their call
 // out of the log, so both sides log the same. Code pages 0 and 8 copy.
 #include "game/vtable.h"
 #include "gz/cGZClipboardManagerClipboard.h"
-#include "ifaces/cIGZClipboardData.h"
-#include "misc/ClassesRound4.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cRZString.h"
 
@@ -29,6 +30,7 @@
 #include "fx_slots.h"
 #include "impfx.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #undef GetObject
 #undef SendMessage
@@ -174,6 +176,7 @@ World gWorld;
 // Per side.
 Proc gProc;
 uint32_t gUserData;
+bool gOursSide; // set by Build
 std::vector<std::vector<uint8_t>> gBlocks;
 alignas(4) uint8_t gWideBlock[64];
 alignas(4) uint8_t gAnsiBlock[64];
@@ -193,9 +196,12 @@ Sys MakeSys(std::mt19937 &rng, uint32_t codePage)
     const uint32_t wideSizes[] = {0, 1, 2, 6, 40, 200};
     s.wideSize = wideSizes[rng() % 6];
     s.lockFails = rng() % 7 == 0;
-    // A failed lock converts the block's size from the original's empty 16-byte buffer (ORIGINAL-BUG in ReadText).
+    // Narrowed: after a failed lock of the ANSI block the original (0xc6dd9a) converts GlobalSize bytes from its empty
+    // copy's inline buffer and past it; ours reads nothing. The two agree only for size 0, so that is what is compared
+    // (GZClipboard_Viewer checks ours alone with a non-zero size).
     const uint32_t ansiSizes[] = {0, 1, 5, 16, 40, 200};
-    s.ansiSize = ansiSizes[rng() % (s.lockFails ? 4 : 6)];
+    s.ansiSize = ansiSizes[rng() % 6];
+    if (s.lockFails) s.ansiSize = 0;
     s.setResult = rng() % 4 != 0;
     s.window = rng() % 8 ? kWindow : 0;
     s.next = rng() % 3 ? kNextViewer : 0;
@@ -314,7 +320,10 @@ uint32_t OnSetClipboardData(drawfx::Fake &, const uint32_t *args)
 uint32_t OnRegisterClass(drawfx::Fake &, const uint32_t *args)
 {
     gProc = reinterpret_cast<Proc>(At<uint32_t>(args[0])[1]);
-    drawfx::gLog.back().words[2] = kProcMarker; // [presence, style, procedure, ...]
+    drawfx::gLog.back().words[2] = kProcMarker; // [presence, style, procedure, ..., class name]
+    // The class name by its text: ours is a literal, the original's the image's string.
+    const char *const name = At<const char>(At<uint32_t>(args[0])[9]);
+    drawfx::gLog.back().words[10] = Hash(name, uint32_t(std::strlen(name)));
     return 0xc0de;
 }
 uint32_t OnCreateWindow(drawfx::Fake &, const uint32_t *) { return gWorld.sys.window; }
@@ -459,13 +468,17 @@ uint32_t Ident(const void *p)
     for (const drawfx::Fake *f : {&gData[0], &gData[1], &gData[2], &gData[3], &gStrings[0], &gStrings[1], &gPlain})
         if (p == f) return f->id;
     const auto *data = static_cast<const cGZClipboardManagerClipboardData *>(p);
-    if (data->mVTable != GameAddress<void>(cGZClipboardManagerClipboardData::kVTable)) return 0xbadbad;
-    uint32_t object = drawfx::P(data->mData);
+    const uint32_t table = *static_cast<const uint32_t *>(p);
+    if (!vtpair::IsTableOf(table, gOursSide ? vtpair::Side::Ours : vtpair::Side::Original,
+                           cGZClipboardManagerClipboardData::kVTable))
+        return 0xbadbad;
+    uint32_t object = drawfx::P(data->mObject);
     for (const drawfx::Fake *f : {&gStrings[0], &gStrings[1], &gPlain})
-        if (data->mData == f) object = f->id;
-    if (object == drawfx::P(data->mData) && data->mData) object = TextIdent(static_cast<const cRZString *>(data->mData));
+        if (static_cast<const void *>(data->mObject) == f) object = f->id;
+    if (object == drawfx::P(data->mObject) && data->mObject)
+        object = TextIdent(static_cast<const cRZString *>(static_cast<const void *>(data->mObject)));
     uint32_t h = 2166136261u;
-    for (const uint32_t w : {data->mUnknown4, data->mUnknown8, object}) h = (h ^ w) * 16777619u;
+    for (const uint32_t w : {data->mRefCount, data->mFormat, object}) h = (h ^ w) * 16777619u;
     return kRealData | (h & 0xfffff);
 }
 
@@ -558,19 +571,19 @@ void RunClipScript(cIGZClipboard *clip, std::mt19937 &rng, int steps)
         case 12:
         case 13: {
             const unsigned pick = rng() % (kDatas + 1);
-            auto *data = pick < kDatas ? reinterpret_cast<ifaces::cIGZClipboardData *>(&gData[pick]) : nullptr;
+            auto *data = pick < kDatas ? reinterpret_cast<cIGZClipboardData *>(&gData[pick]) : nullptr;
             drawfx::Note("set", clip->SetData(data, rng() % 3 == 0) ? 1u : 0u);
             break;
         }
         case 14: clip->RemoveData(format()); break;
-        case 15: drawfx::Note("slot 16", clip->Slot16(rng(), rng(), rng()) ? 1u : 0u); break;
+        case 15: drawfx::Note("slot 16", clip->UnidentifiedSlot16(rng(), rng(), rng()) ? 1u : 0u); break;
         case 16: {
             Str out("old");
             drawfx::Note("get text", clip->GetText(out.Get()) ? 1u : 0u);
             NoteString("text", out.s);
             break;
         }
-        case 17: drawfx::Note("slot 18", clip->Slot18(rng(), rng(), rng(), rng()) ? 1u : 0u); break;
+        case 17: drawfx::Note("slot 18", clip->UnidentifiedSlot18(rng(), rng(), rng(), rng()) ? 1u : 0u); break;
         case 18: {
             Str text(kSetTexts[rng() % 4]);
             drawfx::Note("set text", clip->SetText(*text.Get(), rng() % 2 != 0) ? 1u : 0u);
@@ -605,6 +618,7 @@ void *GameMemory(difftest::Context &ctx, size_t size) { return ctx.Original<Game
 
 cIGZClipboard *Build(difftest::Context &ctx, bool ours)
 {
+    gOursSide = ours;
     cIGZClipboard *clip = ours ? static_cast<cIGZClipboard *>(new cGZClipboardManagerClipboard)
                                : static_cast<cIGZClipboard *>(
                                      ctx.Original<PlainCtor>(0xc6d26f)(GameMemory(ctx, cGZClipboardManagerClipboard::kSize)));
@@ -668,7 +682,7 @@ DIFF_TEST(GZClipboard_Construct, 0xc6d26f)
                 NoteClip("built", clip);
                 const uint32_t datas = seed % 4;
                 for (uint32_t i = 0; i < datas; ++i)
-                    clip->SetData(reinterpret_cast<ifaces::cIGZClipboardData *>(&gData[i]), false);
+                    clip->SetData(reinterpret_cast<cIGZClipboardData *>(&gData[i]), false);
                 NoteClip("filled", clip);
                 difftest::FreeRecorder rec;
                 VirtualSlot<DeletingFn>(clip, 20)(clip, 1);
@@ -748,6 +762,21 @@ DIFF_TEST(GZClipboard_Viewer, 0xc6dd9a)
         auto b = side(true);
         if (!drawfx::Same(ctx, a.first, b.first, "viewer", seed, a.second.empty() ? b.second : a.second)) return;
     }
+    // Ours alone: a failed lock of an ANSI block that has a size reads nothing.
+    drawfx::Cells cells;
+    std::mt19937 rng(0);
+    gWorld = MakeWorld(rng);
+    gWorld.sys.open = gWorld.sys.ansiAvail = gWorld.sys.lockFails = 1;
+    gWorld.sys.wideAvail = 0;
+    gWorld.sys.ansiData = kAnsiBlock;
+    gWorld.sys.ansiSize = 40;
+    drawfx::Side([&] { BuildWorld(imp, cells); }, [&] {
+        cGZClipboardViewer viewer(nullptr);
+        Str out("old");
+        if (viewer.ReadText(out.Get()) || std::strcmp(out.s.ToChar(), "old") != 0)
+            ctx.Fail("a failed ANSI lock read something");
+        viewer.Detach();
+    });
 }
 
 // The helpers: the clipboard data constructor (0xc6d2a5), the message server's acquisition (0x762db4) and its cache
@@ -802,7 +831,8 @@ DIFF_TEST(GZClipboard_Helpers, 0x9c5ab4)
                                      memory, nullptr, f, reinterpret_cast<cIGZUnknown *>(object)))
                                : ctx.Original<DataCtor>(0xc6d2a5)(memory, f, object);
                 const auto *w = reinterpret_cast<const uint32_t *>(memory);
-                drawfx::Note("data", {drawfx::Norm(drawfx::P(r)), w[0], w[1], w[2], drawfx::Norm(w[3]), w[4]});
+                const bool table = vtpair::IsTableOf(w[0], ours ? vtpair::Side::Ours : vtpair::Side::Original, 0xe9ed84);
+                drawfx::Note("data", {drawfx::Norm(drawfx::P(r)), uint32_t(table), w[1], w[2], drawfx::Norm(w[3]), w[4]});
                 NoteRefs();
             });
         };

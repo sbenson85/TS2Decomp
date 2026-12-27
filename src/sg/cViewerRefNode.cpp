@@ -94,7 +94,7 @@ nGZEvent::cEventAttribute cViewerRefNode::GetEventAttribute(uint32_t event)
     if (found == cViewerRefNodeBehaviorTraits::Registry()->end()) return nGZEvent::behavior_mt::gMissingRecord;
     nGZEvent::cEventAttribute record = found->second;
     if (event == cViewerRefNodeImpl::kFovAttribute || event == cViewerRefNodeImpl::kNearFarAttribute)
-        record.mWord08 = mImpl.GetEntryCount();
+        record.mCount = mImpl.GetEntryCount();
     return record;
 }
 

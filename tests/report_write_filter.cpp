@@ -15,6 +15,7 @@
 #include "app/ReportWrite.h"
 #include "app/ReportText.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
@@ -399,6 +400,7 @@ DIFF_TEST(ReportWrite_Report, kReport)
     messageVtable[1] = reinterpret_cast<void *>(&MsgAddRef);
     messageVtable[2] = reinterpret_cast<void *>(&MsgRelease);
     messageVtable[5] = reinterpret_cast<void *>(&MsgSetId);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, messageVtable, {1, 2, 5}); // our messages reach the same stand-ins through our table
 
     std::memcpy(gFileVt, ctx.image.At<void>(cRZTextFile::kVTable), sizeof(gFileVt));
     gFileVt[3] = reinterpret_cast<void *>(&FakeOpen);
@@ -480,12 +482,12 @@ DIFF_TEST(ReportWrite_Report, kReport)
                 *reinterpret_cast<int32_t *>(raw + 0xa0 + 0x9c) = charSize;
                 std::memset(obj->mLevels, 0, sizeof(obj->mLevels));
                 obj->mLevels[5] = levelFive;
-                obj->mFlag19a = gS.flag19a ? 1 : 0;
+                obj->mExecuteHandler = gS.flag19a ? 1 : 0;
                 obj->mExtraStarted = 0;
-                obj->mPreviousFilter = gS.previous ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&FakePreviousFilter)) : 0;
+                obj->mPreviousFilter = gS.previous ? reinterpret_cast<void *>(&FakePreviousFilter) : nullptr;
                 new (&obj->mListeners) std::list<void *>();
                 for (int i = 0; i < gS.listeners; ++i) obj->mListeners.push_back(&gListeners[i]);
-                const uint32_t verdict = side == 0 ? orig(raw, &pointers) : appbase::Report(obj, nullptr, &pointers);
+                const uint32_t verdict = side == 0 ? orig(raw, &pointers) : obj->Report(&pointers);
                 results32[side] = verdict;
                 results[side] = "verdict " + std::to_string(verdict) + " report \"" + obj->mReportFile.mString + "\" dump \"" + obj->mDumpFile.mString + "\" " + Joined();
                 obj->mListeners.~list();

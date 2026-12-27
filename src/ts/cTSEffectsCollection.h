@@ -1,8 +1,12 @@
 #pragma once
+#include "gz/cIGZIStream.h"
+#include "gz/cIGZOStream.h"
 #include "gz/cIGZUnknown.h"
+#include "ts/EffectsTransform.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,14 +17,6 @@
 // cITSEffectsCollection (+0, vtable 0xe8e42c, 13 slots), a cIGZUnknown. 0x74 bytes. All functions /O2 ("speed").
 // RVAs 1.18.0.187.
 //
-// Where it lives: cTSEffectsManager has it as its base at +8 (constructor 0xbc4870 calls ours), cTSEffectsResource at +4
-// (constructor 0xbd2ba0, game code: its base subobject is built by the constructor hook, and the resource's own vtable at +4
-// then serves the collection slots through the RVA hooks below), and the cTSEffectsCOMDirector factory 0xbd8820 creates
-// stand-alone ones. Containers are the game's MSVC 14.40 standard library types (layouts identical to ours).
-//
-// Standalone shape (docs/standalone-shape.md): a real C++ class; the hooks are adapters (cTSEffectsCollectionAdapters) for
-// the game-built resources (game vtables) and the direct calls (the manager's slots call slot 3 and 4 by address).
-
 // One component of an effect (0x88 bytes): a description (by component type and name) placed with the effect's parameters.
 // The collection reads the name, the type and the resolved description index; the rest is the effect player's (copied as is).
 // The field groups below are as the copies move them (the vector's element assignment in 0xbd4e10 and its uninitialised
@@ -29,30 +25,32 @@
 
 // +0x20: a byte and a 16-bit field at +0x22 that a copy construction does not carry over (it is zeroed; the byte at +0x21 is
 // left as it was), while an assignment copies all four bytes.
-struct EffectComponentByteAndCounter {
-    uint8_t mByte;     // +0
-    uint8_t mByte1;    // +1 (copied only by assignment)
-    uint16_t mCounter; // +2 zero in a copy
-
-    EffectComponentByteAndCounter() = default;
-    EffectComponentByteAndCounter(const EffectComponentByteAndCounter &other) : mByte(other.mByte), mCounter(0) {}
-    EffectComponentByteAndCounter &operator=(const EffectComponentByteAndCounter &other) = default;
+struct EffectPlacement : fx::EffectsTransform {
+    EffectPlacement() { Reset(); }
+    EffectPlacement(const EffectPlacement &other)
+    {
+        flags = other.flags;
+        Version() = 0;
+        std::memcpy(m, other.m, sizeof(m));
+        scale = other.scale;
+        translation = other.translation;
+    }
+    EffectPlacement &operator=(const EffectPlacement &) = default;
 };
-static_assert(sizeof(EffectComponentByteAndCounter) == 4);
 
 struct EffectComponent {
     std::string mName;    // +0x00 description name (lower-cased in place when the effect is added)
     int32_t mType;        // +0x18 component type: 1..13 index the description tables, 0 has no description
-    uint32_t mWord1c;     // +0x1c
-    EffectComponentByteAndCounter mFlags20; // +0x20
-    uint32_t mWords24[11]; // +0x24
-    uint32_t mWords50[2]; // +0x50
-    uint8_t mByte58;      // +0x58
-    uint8_t mByte59;      // +0x59
-    uint32_t mWords5c[8]; // +0x5c
-    uint16_t mHalf7c;     // +0x7c
-    uint16_t mHalf7e;     // +0x7e
-    uint32_t mWord80;     // +0x80
+    uint32_t mComponentFlags;     // +0x1c
+    EffectPlacement mPlacement;
+    uint8_t mMinDetail;      // +0x58
+    uint8_t mMaxDetail;      // +0x59
+    float mBlend[6];
+    uint32_t mDebugValue;
+    uint32_t mDebugMask;
+    uint16_t mChoiceGroup;     // +0x7c
+    uint16_t mChoiceWeight;     // +0x7e
+    float mWeight;     // +0x80
     int32_t mIndex;       // +0x84 description index in its type's table; negative until resolved
 
     // 0xbf99f0 (the vector's value construction, count at a time): type 1, the identity placement, the six floats at +0x5c and
@@ -60,8 +58,8 @@ struct EffectComponent {
     EffectComponent();
 };
 static_assert(sizeof(EffectComponent) == 0x88 && offsetof(EffectComponent, mType) == 0x18 &&
-                  offsetof(EffectComponent, mWords50) == 0x50 && offsetof(EffectComponent, mByte59) == 0x59 &&
-                  offsetof(EffectComponent, mWords5c) == 0x5c && offsetof(EffectComponent, mHalf7e) == 0x7e &&
+                  offsetof(EffectComponent, mPlacement) == 0x20 && offsetof(EffectComponent, mMaxDetail) == 0x59 &&
+                  offsetof(EffectComponent, mBlend) == 0x5c && offsetof(EffectComponent, mChoiceWeight) == 0x7e &&
                   offsetof(EffectComponent, mIndex) == 0x84,
               "EffectComponent layout");
 
@@ -74,6 +72,18 @@ struct EffectEntry {
     std::vector<EffectComponent> mComponents;  // +0x1c
 
     EffectEntry() {}
+
+    struct DistanceRange {
+        float low, high;
+    };
+    static_assert(sizeof(DistanceRange) == 2 * sizeof(uint32_t));
+    DistanceRange GetDistanceRange() const
+    {
+        DistanceRange range;
+        std::memcpy(&range, &mParams[3], sizeof(range));
+        return range;
+    }
+    void SetDistanceRange(DistanceRange range) { std::memcpy(&mParams[3], &range, sizeof(range)); }
 };
 static_assert(sizeof(EffectEntry) == 0x28 && offsetof(EffectEntry, mVariant) == 4 && offsetof(EffectEntry, mParams) == 8 &&
                   offsetof(EffectEntry, mComponents) == 0x1c,
@@ -89,8 +99,8 @@ public:
     virtual cITSComponentEffect *CreateEffect() = 0;       // slot 1: a new effect of this description (brush, scrubber, game: none)
     virtual void CopyTo(cITSComponentDescription *to) = 0; // slot 2 (ret 4): the description into `to` when its type is ours
     virtual void *GetDescription() = 0;                    // slot 3: the description struct
-    virtual void Read(void *stream) = 0;                   // slot 4 (ret 4): a version, then the description (cIGZIStream)
-    virtual void Write(void *stream) = 0;                  // slot 5 (ret 4): the version, then the description (cIGZOStream)
+    virtual void Read(cIGZIStream *stream) = 0;                   // slot 4 (ret 4): a version, then the description (cIGZIStream)
+    virtual void Write(cIGZOStream *stream) = 0;                  // slot 5 (ret 4): the version, then the description (cIGZOStream)
     virtual uint32_t GetSize() = 0;                        // slot 6: the object's size
     virtual uint32_t AddRef() = 0;                         // slot 7
     virtual uint32_t Release() = 0;                        // slot 8
@@ -106,6 +116,7 @@ public:
         if (mObject) mObject->AddRef();
     }
     EffectDescriptionRef(const EffectDescriptionRef &other) : EffectDescriptionRef(other.mObject) {}
+    EffectDescriptionRef &operator=(const EffectDescriptionRef &other) { return *this = other.mObject; }
     EffectDescriptionRef &operator=(cITSComponentDescription *description)
     {
         cITSComponentDescription *old = mObject;
@@ -199,7 +210,7 @@ public:
 
     // 0xbd7f30 (ret 4): this collection's contents into `target` (cTSEffectsResource's slot 5, which the manager's
     // ParseResources calls with its own collection): swapped in whole when the target has no effects; else added through
-    // the target's slots (AddAllTo, with mFlag58 set) or appended (AppendTo).
+    // the target's slots (AddAllTo, with mMergeByName set) or appended (AppendTo).
     void MergeInto(cTSEffectsCollection *target);
     // 0xbd8080 (ret 4): every named description (table order, each table's name list in order) through the target's slot 7,
     // then every effect (name list order) through its slot 5.
@@ -219,14 +230,14 @@ public:
     std::vector<EffectDescriptionTable> mTables;                       // +0x34 one per component type (type - 1)
     std::vector<EffectMessageAlias> mMessageAliases;                   // +0x40
     std::vector<EffectMessageTrigger> mMessageTriggers;                // +0x4c
-    bool mFlag58;                                                      // +0x58 zero after construction; MergeInto's choice
+    bool mMergeByName;                                                      // +0x58 zero after construction; MergeInto's choice
     std::string mScratch;                                              // +0x5c the lower-cased key of the last lookup
 };
 static_assert(sizeof(cTSEffectsCollection) == cTSEffectsCollection::kSize, "cTSEffectsCollection layout");
 static_assert(offsetof(cTSEffectsCollection, mRefCount) == 4 && offsetof(cTSEffectsCollection, mEffectsByName) == 8 &&
                   offsetof(cTSEffectsCollection, mEffects) == 0x28 && offsetof(cTSEffectsCollection, mTables) == 0x34 &&
                   offsetof(cTSEffectsCollection, mMessageAliases) == 0x40 &&
-                  offsetof(cTSEffectsCollection, mMessageTriggers) == 0x4c && offsetof(cTSEffectsCollection, mFlag58) == 0x58 &&
+                  offsetof(cTSEffectsCollection, mMessageTriggers) == 0x4c && offsetof(cTSEffectsCollection, mMergeByName) == 0x58 &&
                   offsetof(cTSEffectsCollection, mScratch) == 0x5c,
               "cTSEffectsCollection members");
 
@@ -236,16 +247,7 @@ struct cTSEffectsCollectionAdapters {
     using Self = cTSEffectsCollection;
     static Self *__fastcall Construct(Self *memory, void *);
     static void __fastcall Destruct(Self *self, void *);
-    static Self *__fastcall DeletingDestructor(Self *self, void *, uint32_t flags);
-    static bool __fastcall QueryInterface(Self *self, void *, uint32_t riid, void **out);
     static void __fastcall Clear(Self *self, void *);
-    static void __fastcall AddEffect(Self *self, void *, const char *name, const EffectEntry *effect);
-    static bool __fastcall GetEffect(Self *self, void *, const char *name, EffectEntry *out);
-    static uint32_t __fastcall AddDescription(Self *self, void *, const char *name, cITSComponentDescription *description);
-    static bool __fastcall GetDescription(Self *self, void *, const char *name, int32_t type, cITSComponentDescription **out);
-    static void __fastcall AddMessageAlias(Self *self, void *, const char *effect, uint32_t first, uint32_t second);
-    static void __fastcall AddMessageTrigger(Self *self, void *, const EffectMessageTrigger &trigger);
-    static bool __fastcall SetEffectVariant(Self *self, void *, const char *name, uint32_t variant, const char *newName);
     static int32_t __fastcall FindEffectIndex(Self *self, void *, const std::string &name, uint32_t variant);
     static void __fastcall MergeInto(Self *self, void *, Self *target);
     static void __fastcall AddAllTo(Self *self, void *, Self *target);

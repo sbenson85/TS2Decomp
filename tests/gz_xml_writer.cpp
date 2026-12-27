@@ -7,8 +7,10 @@
 // table, the game's on the original side and ours on ours); every other field is compared, the buffer writer's string by
 // its text (its words hold heap addresses). The file writer writes through a fake stream (slot 16 records each write and
 // answers from a script, some failing with junk above al), so every early return on a failed write is reached.
+// Narrowed (docs/verification.md): Release's free may be sized 0x18 (the original) or unsized (ours); see Script.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cGZXmlWriter.h"
 #include "rz/cRZString.h"
@@ -38,6 +40,7 @@ constexpr uint32_t kGameSizedDelete = 0x824624;
 
 void *gWatched = nullptr;
 size_t gFreedSize = 0; // the size the watched block was freed with (0: not freed)
+constexpr size_t kFreedUnsized = ~size_t(0); // freed by the unsized delete
 DWORD gWatchThread = 0;
 
 void *__cdecl GameNew(size_t n)
@@ -54,11 +57,22 @@ void __cdecl NoteSizedDelete(void *p, size_t n)
     std::free(p);
 }
 
+void __cdecl NoteUnsizedDelete(void *p)
+{
+    if (p != nullptr && p == gWatched && GetCurrentThreadId() == gWatchThread) {
+        gFreedSize = kFreedUnsized;
+        gWatched = nullptr;
+    }
+    std::free(p);
+}
+
 struct Heap {
     shape::CodePatch gameNew{kGameNew, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{kGameSizedDelete, reinterpret_cast<const void *>(&NoteSizedDelete)};
     shape::CodePatch oursDelete{reinterpret_cast<void *>(static_cast<void (*)(void *, size_t)>(&::operator delete)),
                                 reinterpret_cast<const void *>(&NoteSizedDelete)};
+    shape::CodePatch oursUnsizedDelete{reinterpret_cast<void *>(static_cast<void (*)(void *)>(&::operator delete)),
+                                       reinterpret_cast<const void *>(&NoteUnsizedDelete)};
     Heap() { gWatchThread = GetCurrentThreadId(); }
     ~Heap() { gWatched = nullptr; }
     Heap(const Heap &) = delete;
@@ -334,7 +348,7 @@ std::vector<std::string> State(const void *object, bool file, bool ours, const F
             for (const std::string &w : fakes[f].writes) s.push_back(std::string(f ? "B:" : "A:") + w);
     } else {
         const auto *text = reinterpret_cast<const cRZString *>(static_cast<const uint8_t *>(object) + 0x1c);
-        std::snprintf(line, sizeof(line), "string vt %08x refs %08x", shape::P(text->mVTable), text->mRefCount);
+        std::snprintf(line, sizeof(line), "string vt %08x refs %08x", vtpair::ToGame(shape::P(text->mVTable)), text->mRefCount);
         s.push_back(line);
         s.push_back(text->mString);
     }
@@ -378,7 +392,8 @@ void Compare(difftest::Context &ctx, int i, size_t k, int op, const Outcome &a, 
 }
 
 // The script on one writer class: random calls through each side's vtables, then the end: Release from a count of 1
-// through either face (the block freed with 0x18 bytes, ORIGINAL-BUG in cGZXmlWriter.h), or for the buffer writer its
+// through either face (the original frees 0x18 bytes, ORIGINAL-BUG in cGZXmlWriter.h, ours unsized: narrowed, see the
+// end), or for the buffer writer its
 // deleting destructor (slot 13) with flags 0 (the destroyed object compared) or 1 (freed with 0x3c bytes).
 void Script(difftest::Context &ctx, bool file, uint32_t seed, int cases)
 {
@@ -451,8 +466,15 @@ void Script(difftest::Context &ctx, bool file, uint32_t seed, int cases)
             freed[side] = gFreedSize;
             gWatched = nullptr;
         }
+        // Narrowed (docs/verification.md): Release frees the block with the size 0x18 whatever the class, which the
+        // game's sized delete 0x824624 ignores (it is free(p)); ours frees it without a size (a size of 0x18 is wrong
+        // for both derived classes). So for Release the block must be freed, by 0x18 or unsized; the deleting
+        // destructor's 0x3c is still compared exactly.
+        const bool releasePath = file || end < 2;
+        const bool sameFree = freed[0] == freed[1] ||
+                              (releasePath && freed[0] == cGZXmlWriter::kSize && freed[1] == kFreedUnsized);
         ++ctx.cases;
-        if (results[0] != results[1] || freed[0] != freed[1] || after[0] != after[1]) {
+        if (results[0] != results[1] || !sameFree || after[0] != after[1]) {
             ctx.Fail("case %d end %u: original %08x freed 0x%zx, ours %08x freed 0x%zx%s", i, end, results[0], freed[0],
                      results[1], freed[1], after[0] != after[1] ? " (destroyed objects differ)" : "");
         }

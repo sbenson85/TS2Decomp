@@ -45,6 +45,7 @@ import capstone
 import pefile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import covselect  # noqa: E402
 import tsdb  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -777,7 +778,8 @@ def symbolize(log, map_path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--build", default=str(ROOT / "build"), help="build folder holding Release/difftest.exe")
+    ap.add_argument("--build", help="build folder holding Release/difftest.exe (default: build, or build-sel when that "
+                                    "runner is newer or the only one: every hook is in both)")
     ap.add_argument("--all", action="store_true", help="also list unknowns and partly matching virtual sites")
     ap.add_argument("--json", help="write findings (names, files, numbers) to this file")
     ap.add_argument("--symbolize", help="a log with TS2_ESPCHECK's 'espcheck:' lines (ts2host.log, difftest output)")
@@ -797,7 +799,7 @@ def main():
             print(f"{verdict:8} {kind:16} {where}  {detail}")
 
     # 1. hooks
-    exe = Path(a.build) / "Release" / "difftest.exe"
+    exe = Path(a.build) / "Release" / "difftest.exe" if a.build else covselect.current_runner(ROOT)
     if exe.exists():
         ours = Image(exe)
         ours.game = orig

@@ -1,10 +1,10 @@
 // nTSCASCore::cTSCASBodyPartSystem (lane JY): the vertex-id reports (slots 85, 86): one line per id of the list at +0x78
 // saying whether the part entry has data and vertex ids, handed to the caller's string.
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/BodyPartIds.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
-#include "rz/cRZIniFile.h" // cRZIniStringHelpers::SplitOff
+#include "gz/cIGZString.h"
+#include "rz/cRZIniFile.h" // rzini::SplitOff
 
 #include <cstring>
 
@@ -12,57 +12,34 @@ namespace nTSCASCore {
 
 namespace {
 
-cTSCASBodyPartSystem *SystemOf(BodyPartSystemIface *iface)
-{
-    return reinterpret_cast<cTSCASBodyPartSystem *>(reinterpret_cast<uint8_t *>(iface) - 0x1c);
-}
+const char *IdName(uint32_t id) { return SkinNameOf(id); }
 
-// The report's texts, the image's own (read where they are rather than copied).
-constexpr uint32_t kRvaLineFormat = 0xeba768;    // the line's start, from the id's name
-constexpr uint32_t kRvaNoData = 0xeba774;        // 13 characters
-constexpr uint32_t kRvaHasIds = 0xeba784;        // 17 characters
-constexpr uint32_t kRvaCountsFormat = 0xeba798;  // three %d
-constexpr uint32_t kRvaNoIds = 0xeba7b0;         // 24 characters
-
-const char *IdName(uint32_t id)
+// A line of text for each part id (`line` makes it).
+template <typename Line> cRZString ReportParts(const IdVector &ids, Line line)
 {
-    return OriginalFunction<const char *(__cdecl *)(uint32_t), 0xb5fd70>()(id);
-}
-
-void Append(LocalRZString &to, uint32_t rva, size_t length)
-{
-    to.mText.mString.append(GameAddress<const char>(rva), length);
-}
-
-// What the reports share: the caller's string emptied (its slot 26 with 0, -1); for a non-zero age one line per id
-// (`line` fills it from the id's part entry), the whole text handed over through its slot 16.
-template <typename Line> void Report(BodyPartSystemIface *self, void *out, Line line)
-{
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 26>(out, 0, 0xffffffffu);
-    if (self->mAge == 0) return;
-    LocalRZString report;
-    for (const uint32_t *id = self->mIdsFirst; id != self->mIdsLast; ++id) {
-        LocalRZString text;
-        line(*id, text);
-        report.mText.mString.append(text.mText.mString.c_str(), text.mText.mString.size());
+    cRZString report;
+    for (const uint32_t id : ids) {
+        cRZString text;
+        line(id, text);
+        report.mString.append(text.mString.c_str(), text.mString.size());
     }
-    VirtualCall<void(__thiscall *)(void *, cRZString *), 16>(out, &report.mText);
+    return report;
 }
 
 // The id's name, then whether the entry has points (`first` / `last` of its vector), then (`hasIds`) the counts.
-void ReportLine(LocalRZString &text, uint32_t id, bool hasData, bool hasIds, uint32_t a, uint32_t b, uint32_t c)
+void ReportLine(cRZString &text, uint32_t id, bool hasData, bool hasIds, uint32_t a, uint32_t b, uint32_t c)
 {
-    text.mText.Sprintf(GameAddress<const char>(kRvaLineFormat), IdName(id));
+    text.Sprintf("\nPart %s", IdName(id));
     if (!hasData) {
-        Append(text, kRvaNoData, 0xd);
+        text.mString += " has no data.";
     } else if (!hasIds) {
-        Append(text, kRvaNoIds, 0x18);
+        text.mString += " has no vertex id's. ***";
     } else {
-        Append(text, kRvaHasIds, 0x11);
+        text.mString += " has vertex id's.";
         if (c < b) {
-            LocalRZString counts;
-            counts.mText.Sprintf(GameAddress<const char>(kRvaCountsFormat), a, b, c);
-            text.mText.mString.append(counts.mText.mString.c_str(), counts.mText.mString.size());
+            cRZString counts;
+            counts.Sprintf(" (%d, %d, matching %d) ", a, b, c);
+            text.mString.append(counts.mString.c_str(), counts.mString.size());
         }
     }
 }
@@ -71,24 +48,29 @@ void ReportLine(LocalRZString &text, uint32_t id, bool hasData, bool hasIds, uin
 
 void BodyPartSystemIface::ReportVertexIds(const char *name, void *out)
 {
-    Report(this, out, [&](uint32_t id, LocalRZString &text) {
-        const uint8_t *const e = OriginalFunction<const uint8_t *(__thiscall *)(void *, const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 0xcec500>()(
-            SystemOf(this), name, 3, 0, id, 0, 1, 0);
-        const auto word = [e](uint32_t offset) { return *reinterpret_cast<const uint32_t *>(e + offset); };
-        ReportLine(text, id, word(0x40) != word(0x44), e[0x31] != 0, word(0x38), word(0x34), word(0x3c));
+    auto *const report = static_cast<cIGZString *>(out);
+    report->Erase(0, 0xffffffffu);
+    if (mAge == 0) return;
+    *report = ReportParts(mListC, [&](uint32_t id, cRZString &text) {
+        const Archetype &archetype = *System()->GetOrLoadArchetype(name, 3, 0, id, 0, true, false);
+        ReportLine(text, id, !archetype.mPoints.empty(), archetype.mHasVertexIdElement != 0, archetype.mNonZeroVertexIds,
+                   archetype.mTotalIndices, archetype.mMatchedVertexIds);
     });
 }
 
 void BodyPartSystemIface::ReportGroupVertexIds(const char *name, uint32_t group, void *out)
 {
-    Report(this, out, [&](uint32_t id, LocalRZString &text) {
-        const uint8_t *const e = OriginalFunction<const uint8_t *(__thiscall *)(void *, const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 0xcf07a0>()(
-            SystemOf(this), name, 3, 0, id, 0, 1);
-        const uint32_t at = group * 0xc;
-        const auto word = [e, at](uint32_t offset) { return *reinterpret_cast<const uint32_t *>(e + at + offset); };
-        // the original tests the address of the entry's +0x44 member for null
-        const bool hasIds = reinterpret_cast<uintptr_t>(e) + 0x44 != 0;
-        ReportLine(text, id, word(0x60) != word(0x64), hasIds, word(0x4c), word(0x48), word(0x50));
+    auto *const report = static_cast<cIGZString *>(out);
+    report->Erase(0, 0xffffffffu);
+    if (mAge == 0) return;
+    *report = ReportParts(mListC, [&](uint32_t id, cRZString &text) {
+        const PartModifier &modifier = *System()->GetOrLoadPartModifier(name, 3, 0, id, 0, true);
+        const PartModifier::MatchCounts &counts = modifier.mCounts[group];
+        // ORIGINAL-BUG: 0xcee680 tests the address of mHasVertexIdElement, not the group's flag, so no group is ever reported to
+        // be without vertex ids.
+        const bool hasIds = true;
+        ReportLine(text, id, !modifier.mOffsets[group].empty(), hasIds, counts.mNonZeroVertexIds, counts.mTotalIndices,
+                   counts.mMatchedVertexIds);
     });
 }
 
@@ -96,49 +78,29 @@ void BodyPartSystemIface::ReportGroupVertexIds(const char *name, uint32_t group,
 
 namespace {
 
-constexpr uint32_t kRvaRegionDelimiter = 0xdab158;   // the region list's delimiter
-constexpr uint32_t kRvaRegionLine = 0xeba7d0;        // a line's start (14 characters)
-constexpr uint32_t kRvaMissingForPart = 0xeba7e0;    // 19 characters
-constexpr uint32_t kRvaMissingIds = 0xeba7fc;        // 31 characters
-constexpr uint32_t kRvaLineEnd = 0xeba7f4;           // 4 characters
-constexpr uint32_t kRvaRegionCounts = 0xeba820;      // the region, three counts and the id's name
+// The start of the names of the regions a part without a mask of its own (mCoversPart clear) is expected to cover. ("sno": the
+// original compares three characters of "snout".)
+constexpr const char *kHeadRegions[] = {"face", "brow", "eye", "cranium", "ear", "sno"};
+constexpr const char *kBodyRegion = "body";
+constexpr const char *kTailRegion = "tail";
 
-// The region prefixes a part without a mask of its own (+0x42 clear) is expected to cover, per part id: {text, length}.
-struct RegionPrefix {
-    uint32_t mRva;
-    uint32_t mLength;
-};
-constexpr RegionPrefix kHeadRegions[] = {{0xdf70ac, 4}, {0xdce374, 4}, {0xeba7cc, 3}, {0xdf70bc, 7}, {0xe87f6c, 3}, {0xdf70b4, 3}};
-constexpr RegionPrefix kBodyRegion = {0xdbcf58, 4};
-constexpr RegionPrefix kPart4Region = {0xdf70a4, 4};
-
-// SplitOff's out: raw memory until the callee constructs it.
-struct SplitText {
-    union {
-        cRZString mText;
-    };
-    SplitText() {}
-    SplitText(const SplitText &) = delete;
-    ~SplitText() { mText.Destruct(); }
-};
-
-bool StartsWithAny(const cRZString &region, const RegionPrefix *prefixes, size_t count)
+bool StartsWithAny(const cRZString &region, const char *const *prefixes, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
-        if (region.StartsWith(GameAddress<const char>(prefixes[i].mRva), prefixes[i].mLength, false)) return true;
+        if (region.StartsWith(prefixes[i], static_cast<uint32_t>(std::strlen(prefixes[i])), false)) return true;
     }
     return false;
 }
 
 // Whether the region is one part `id` must have a mask for: id 2 any of the six head regions, id 3 the first five,
-// id 1 the body, id 4 its own.
+// id 1 the body, id 4 the tail.
 bool RegionExpected(const cRZString &region, uint32_t id)
 {
     switch (id) {
     case 2: return StartsWithAny(region, kHeadRegions, 6);
     case 3: return StartsWithAny(region, kHeadRegions, 5);
     case 1: return StartsWithAny(region, &kBodyRegion, 1);
-    case 4: return StartsWithAny(region, &kPart4Region, 1);
+    case 4: return StartsWithAny(region, &kTailRegion, 1);
     default: return false;
     }
 }
@@ -147,46 +109,34 @@ bool RegionExpected(const cRZString &region, uint32_t id)
 
 void BodyPartSystemIface::ReportRegionMasks(const char *regions, void *out)
 {
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 26>(out, 0, 0xffffffffu);
+    auto *const text = static_cast<cIGZString *>(out);
+    text->Erase(0, 0xffffffffu);
     if (mAge == 0) return;
-    LocalRZString report;
-    std::string &r = report.mText.mString;
-    LocalRZString rest(regions);
-    const char *const delimiter = GameAddress<const char>(kRvaRegionDelimiter);
-    SplitText region;
-    reinterpret_cast<cRZIniStringHelpers *>(&rest.mText)->SplitOff(&region.mText, delimiter);
-    const std::string &name = region.mText.mString;
-    while (region.mText.Strlen() != 0) {
-        for (const uint32_t *p = mIdsFirst; p != mIdsLast; ++p) {
-            const uint32_t id = *p;
-            const uint8_t *const e = OriginalFunction<const uint8_t *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const char *), 0xcf29b0>()(
-                SystemOf(this), 3, 0, id, 0, name.c_str());
-            const auto word = [e](uint32_t offset) { return *reinterpret_cast<const uint32_t *>(e + offset); };
-            if (word(0x44) == word(0x48)) continue; // no weights
-            const auto missing = [&](uint32_t whatRva, size_t whatLength) {
-                Append(report, kRvaRegionLine, 0xe);
-                r.append(name.c_str(), name.size());
-                Append(report, whatRva, whatLength);
-                const char *const partName = IdName(id);
-                r.append(partName, std::strlen(partName));
-                Append(report, kRvaLineEnd, 4);
-            };
-            if (e[0x42] == 0) {
-                if (RegionExpected(region.mText, id)) missing(kRvaMissingForPart, 0x13);
-            } else if (e[0x30] == 0) {
-                missing(kRvaMissingIds, 0x1f);
-            } else if (word(0x3c) < word(0x34)) {
-                LocalRZString counts;
-                const char *const partName = IdName(id);
-                counts.mText.Sprintf(GameAddress<const char>(kRvaRegionCounts), name.c_str(), word(0x38), word(0x34), word(0x3c), partName);
-                r.append(counts.mText.mString.c_str(), counts.mText.mString.size());
+    cRZString report;
+    std::string &r = report.mString;
+    cRZString rest(regions);
+    cRZString region;
+    rzini::SplitOff(rest, ";", region);
+    const std::string &name = region.mString;
+    while (!name.empty()) {
+        for (const uint32_t id : mListC) {
+            const RegionMaskEntry &mask = *System()->GetRegionMask(3, 0, id, 0, name.c_str());
+            if (mask.mWeights.empty()) continue;
+            const auto missing = [&](const char *what) { r += "\nRegion mask '" + name + what + IdName(id) + " ***"; };
+            if (!mask.mCoversPart) {
+                if (RegionExpected(region, id)) missing("' missing for part ");
+            } else if (!mask.mHasVertexIdElement) {
+                missing("' missing vertex id's for part ");
+            } else if (mask.mMatchedVertexIds < mask.mTotalIndices) {
+                cRZString counts;
+                counts.Sprintf("\nRegion mask '%s' has %d of %d vertex id's (%d matching) for part %s", name.c_str(),
+                               mask.mNonZeroVertexIds, mask.mTotalIndices, mask.mMatchedVertexIds, IdName(id));
+                r.append(counts.mString.c_str(), counts.mString.size());
             }
         }
-        SplitText next;
-        reinterpret_cast<cRZIniStringHelpers *>(&rest.mText)->SplitOff(&next.mText, delimiter);
-        region.mText.mString.assign(next.mText.mString.c_str(), next.mText.mString.size());
+        rzini::SplitOff(rest, ";", region);
     }
-    VirtualCall<void(__thiscall *)(void *, cRZString *), 16>(out, &report.mText);
+    *text = report;
 }
 
 } // namespace nTSCASCore

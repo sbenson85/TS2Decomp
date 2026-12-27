@@ -1,0 +1,14 @@
+# The neighbourhood chooser, then a neighbourhood's view in three frame captures a few seconds apart (flicker shows as
+# differences between them: tools/framediff.py on two of the PNGs). frame: reads the back buffer inside the process
+# (src/hook/frameshot.h), so it works in -Quiet runs with the display asleep; the PNGs land in local/screenshots/ as
+# <stamp>-hood1.png etc. at the end of the run. Argument-free: edit the thumbnail click for another neighbourhood.
+start; wait:35
+frame:chooser
+click:1004,660; wait:5        # Belladonna Cove thumbnail
+click:1216,1022; wait:80      # Play
+click:1272,858; wait:8        # OK on the "expansion packs have no neighbourhood" notice
+click:1280,962; wait:6        # close the welcome album
+frame:hood1; wait:2
+frame:hood2; wait:3
+frame:hood3
+log; stop

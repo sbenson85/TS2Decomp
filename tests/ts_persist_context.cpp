@@ -1,4 +1,4 @@
-// Differential tests for cTSPersistContext::vf9 (src/ts/cTSPersistContext.h has the layout). Each
+// Differential tests for cTSPersistContext::RemoveGroup, slot 9 (the node layout is below). Each
 // world is a fake context with a random hash-bucketed node list. Both sides run on identical worlds
 // (same seed, so the same shape, keys and refcounted objects; only the addresses differ, and results
 // are compared as object and node ids). Compared: the return byte (al), the release calls (slot 2 of
@@ -24,6 +24,24 @@
 #include <vector>
 
 namespace {
+
+// A list node of the context's index as the world lays it out (0x2c bytes, the game's: links, key, entry), and a
+// bucket's ends. The context holds the list sentinel at +0x10, the count at +0x14, the bucket array at +0x18 and the
+// bucket mask at +0x24.
+struct cTSPersistContextNode {
+    cTSPersistContextNode *next;
+    cTSPersistContextNode *prev;
+    uint32_t key[4];
+    uint32_t unused18[3];
+    void *refA; // the entry's two counted references, released (vtable slot 2) before the node is deleted
+    void *refB;
+};
+static_assert(sizeof(cTSPersistContextNode) == 0x2c, "persist context node size");
+
+struct cTSPersistContextBucket {
+    cTSPersistContextNode *first;
+    cTSPersistContextNode *last;
+};
 
 using VfDelete = uint8_t(__thiscall *)(void *, const uint32_t *);
 
@@ -282,7 +300,7 @@ void Compare(difftest::Context &ctx, const char *name, uint32_t seed, OrigCall o
 
 } // namespace
 
-DIFF_TEST(TSPersistContext_vf9, 0x1fac50)
+DIFF_TEST(RemoveGroup, 0x1fac50)
 {
     auto orig = ctx.Original<VfDelete>(0x1fac50);
     gRemovingCases = 0;
@@ -291,7 +309,7 @@ DIFF_TEST(TSPersistContext_vf9, 0x1fac50)
             ctx, "vf9", seed,
             [&](void *self, const uint32_t *key) -> uint8_t { return orig(self, key); },
             [&](void *self, const uint32_t *key) -> uint8_t {
-                return static_cast<uint8_t>(reinterpret_cast<cTSPersistContext *>(self)->vf9(key));
+                return static_cast<uint8_t>(reinterpret_cast<cTSPersistContext *>(self)->cTSPersistContext::RemoveGroup(key));
             });
     }
     // The generator must actually exercise removal, or the comparison proves nothing (about 28% of the

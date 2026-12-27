@@ -122,6 +122,14 @@ void __cdecl HookDelete(void *p)
 void __cdecl HookSizedDelete(void *p, size_t) { HookDelete(p); }
 
 struct Fixture {
+    // Gives the logs' reservations back when the test ends (declared first, so after the new/delete patches are
+    // removed): kept in the statics, every CompGeom test's logs stayed reserved for the rest of the run.
+    struct ReleaseLogs {
+        ~ReleaseLogs()
+        {
+            for (SideLog &s : gSides) s = SideLog{};
+        }
+    } releaseLogs;
     shape::CodePatch gameNew, gameDelete, ourNew, ourDelete, ourSizedDelete;
     explicit Fixture(difftest::Context &)
         : gameNew(0x824632, reinterpret_cast<void *>(&HookNew)), gameDelete(0x824624, reinterpret_cast<void *>(&HookDelete)),
@@ -204,7 +212,7 @@ float Near(std::mt19937 &rng, float scale)
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     for (float &o : f.mOffset) o = Num(rng);
 }
@@ -212,7 +220,7 @@ void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 void NearFrame(AffineTransform3 &f, std::mt19937 &rng, float scale)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 3, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = kFlags[rng() % std::size(kFlags)];
+    f.mFlags = kFlags[rng() % std::size(kFlags)];
     for (unsigned i = 0; i < 9; ++i) f.mMatrix[i] = (i % 4 == 0 ? 1.0f : 0.0f) + float(int(rng() % 801) - 400) / 1000.0f;
     for (float &o : f.mOffset) o = Near(rng, scale);
 }
@@ -628,6 +636,7 @@ DIFF_TEST(CompGeomFrustum_Slots, 0x197740)
 
 DIFF_TEST(CompGeomFrustum_Cull, 0x1975a0)
 {
+    Fixture::ReleaseLogs releaseLogs;
     if (!PickCull(ctx)) return;
     for (SideLog &s : gSides) s.Reset();
     RunCullSeeds(ctx, "cull", 1, 40, 250);

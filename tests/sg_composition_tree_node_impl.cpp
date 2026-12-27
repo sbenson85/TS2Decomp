@@ -8,6 +8,7 @@
 #include "sgfx.h"
 
 #include "sg/cCompositionTreeNodeImpl.h"
+#include "word_ptr.h"
 
 #include <algorithm>
 #include <random>
@@ -203,7 +204,7 @@ DIFF_TEST(SG_CompositionTreeNodeImpl_OnEvent, 0xa38160)
         if (original)
             orig(w.block, &w.outer, type, arg1, &body, sender);
         else
-            Impl()->OnEvent(Node(w.outer), type, arg1, &body, sender);
+            Impl()->OnEvent(Node(w.outer), type, arg1, &body, AsPtr(sender));
     });
 }
 

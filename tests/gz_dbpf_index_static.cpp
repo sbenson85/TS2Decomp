@@ -694,6 +694,31 @@ DIFF_TEST(cGZDBPFIndexStatic_SetEntriesFromIndex, 0x9aef50)
     }
 }
 
+namespace {
+
+// Keys that drive std::sort of `n` elements into its worst case (M. D. McIlroy, "A killer adversary for quicksort"): the
+// comparator decides each value only when the sort asks, so every median guess turns out near an end. `compares` returns
+// how many comparisons the sort made.
+std::vector<uint32_t> KillerKeys(uint32_t n, size_t &compares)
+{
+    std::vector<uint32_t> value(n, n), ids(n); // n: not decided yet
+    for (uint32_t i = 0; i < n; ++i) ids[i] = i;
+    uint32_t solid = 0, candidate = 0;
+    compares = 0;
+    std::sort(ids.begin(), ids.end(), [&](uint32_t x, uint32_t y) {
+        ++compares;
+        if (value[x] == n && value[y] == n) value[x == candidate ? x : y] = solid++;
+        if (value[x] == n)
+            candidate = x;
+        else if (value[y] == n)
+            candidate = y;
+        return value[x] < value[y];
+    });
+    return value;
+}
+
+} // namespace
+
 DIFF_TEST(cGZDBPFIndexStatic_BuildBuckets, 0x9ad220)
 {
     // A non-virtual member: the original at its RVA against ours (its hook points at the member itself), on entries in any
@@ -719,6 +744,43 @@ DIFF_TEST(cGZDBPFIndexStatic_BuildBuckets, 0x9ad220)
         }
         ++ctx.cases;
         if (!(snaps[0] == snaps[1])) ctx.Fail("BuildBuckets: state differs (%zu entries)", s.entries.size());
+    }
+    // Sort keys built to exhaust the sort's recursion budget, so its heap-sort fallback runs too (the original's sort is
+    // 0x9a6090, reached only from here). Random entries never get there. The offset records where each entry started, so
+    // the order among equal keys shows.
+    // This compares the original's std::sort instantiation too: 0x9a6090 (introsort), 0x9a4830 (partition), 0x9a42d0
+    // (median), and 0x9a3f30 / 0x9a5050 (the heap-sort fallback; see below on reaching it).
+    // The `& ~3u` and the clamp only make more equal keys and in-range buckets; the whole state is still compared.
+    for (uint32_t n = 40; n <= 1500; n += 73) {
+        size_t compares = 0;
+        const std::vector<uint32_t> keys = KillerKeys(n, compares);
+        for (const bool ties : {false, true}) {
+            State s;
+            s.entries.resize(n);
+            const uint32_t buckets = n / 6 * 6 + 1;
+            for (uint32_t i = 0; i < n; ++i) {
+                Entry e{};
+                e.type = (std::min)(ties ? keys[i] & ~3u : keys[i], buckets - 1);
+                e.offset = i;
+                s.entries[i] = e;
+            }
+            Snap snaps[2];
+            for (int r = 0; r < 2; ++r) {
+                uint8_t *mem = Build(ctx, r == 0 ? Route::Original : Route::VTable, 0x66666666u);
+                Install(mem, s);
+                if (r == 0)
+                    ctx.Original<void(__thiscall *)(void *)>(0x9ad220)(mem);
+                else
+                    AsSelf(mem)->BuildBuckets();
+                snaps[r] = TakeSnap(mem);
+                Release(mem);
+            }
+            ++ctx.cases;
+            if (!(snaps[0] == snaps[1])) ctx.Fail("BuildBuckets: state differs (%u adversarial entries)", n);
+        }
+        // Far more comparisons than a balanced sort makes: the keys reach our toolchain's worst case. That the original
+        // falls back to the heap sort on them too is inferred, not observed.
+        if (n >= 1000 && compares < 25 * size_t(n)) ctx.Fail("BuildBuckets: %u keys took only %zu comparisons", n, compares);
     }
 }
 

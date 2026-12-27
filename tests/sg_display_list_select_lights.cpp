@@ -69,7 +69,7 @@ void CaptureItem(Blob &o, const DrawItem &item, const LightPointers &pointers)
 {
     uint32_t words[sizeof(DrawItem) / 4];
     std::memcpy(words, &item, sizeof item);
-    words[offsetof(DrawItem, mWord3c) / 4] = pointers.Item(Self(), item);
+    words[offsetof(DrawItem, mLightBlock) / 4] = pointers.Item(Self(), item);
     o.insert(o.end(), std::begin(words), std::end(words));
 }
 
@@ -80,16 +80,16 @@ void CaptureSelect(Blob &o, const LightPointers &pointers)
     cDisplayList *const self = Self();
     CaptureLights(o, pointers);
     CaptureItem(o, gItem, pointers);
-    std::vector<uint32_t> blocks;
+    std::vector<char *> blocks;
     for (DrawItem &item : self->mItems) {
-        blocks.push_back(item.mWord3c);
-        item.mWord3c = 0;
+        blocks.push_back(item.mLightBlock);
+        item.mLightBlock = nullptr;
     }
     LightVectors aside;
     aside.Swap(self);
     Capture(o);
     aside.Swap(self);
-    for (size_t i = 0; i < blocks.size(); ++i) self->mItems[i].mWord3c = blocks[i];
+    for (size_t i = 0; i < blocks.size(); ++i) self->mItems[i].mLightBlock = blocks[i];
 }
 
 } // namespace
@@ -116,11 +116,12 @@ DIFF_TEST(sg_display_list_select_lights, 0xaa0130)
             Blob &o = outcome[side];
             const unsigned calls = 1 + gen() % 4;
             LightPointers pointers;
+            pointers.Lay(&gItem); // its block word is random filler
             for (unsigned call = 0; call < calls; ++call) {
-                if (call && gen() % 3 == 0 && self->mCount54) {
+                if (call && gen() % 3 == 0 && self->mLightCount) {
                     // A light made current or not, or the last in use removed (its node told -1).
-                    if (gen() % 2) gNodes[--self->mCount54].word78 = -1;
-                    else self->mRecords58[gen() % self->mCount54].mCurrent ^= 1;
+                    if (gen() % 2) gNodes[--self->mLightCount].word78 = -1;
+                    else self->mLightRecords[gen() % self->mLightCount].mCurrent ^= 1;
                     CurrentLights(self);
                 }
                 DrawItem *item = &gItem;
@@ -216,18 +217,18 @@ DIFF_TEST(sg_display_list_grow_light_bytes, 0xaa27e0)
             for (DrawItem &item : self->mItems) RandomItem(gen, item);
             self->mSortedCount = n ? gen() % (n + 1) : 0;
             LightBytes(gen, self, true);
-            const uint32_t size = static_cast<uint32_t>(self->mBytesA4.size());
+            const uint32_t size = static_cast<uint32_t>(self->mLightBytes.size());
             const uint32_t bytes = gen() % 4 == 0 ? size : gen() % 3 == 0 ? gen() % (size + 1) : size + gen() % 200;
             LightPointers pointers;
             pointers.Note(self);
             std::string &note = notes[side];
             {
                 char b[160];
-                std::snprintf(b, sizeof(b), "bytes %08x size %u cap %u used %u -> %u;", svcfx::P(self->mBytesA4.data()), size,
-                              static_cast<uint32_t>(self->mBytesA4.capacity()), self->mWordA0, bytes);
+                std::snprintf(b, sizeof(b), "bytes %08x size %u cap %u used %u -> %u;", svcfx::P(self->mLightBytes.data()), size,
+                              static_cast<uint32_t>(self->mLightBytes.capacity()), self->mLightBytesUsed, bytes);
                 note = b;
                 for (const DrawItem &item : self->mItems) {
-                    std::snprintf(b, sizeof(b), " %08x", item.mWord3c);
+                    std::snprintf(b, sizeof(b), " %08x", svcfx::P(item.mLightBlock));
                     note += b;
                 }
             }
@@ -238,25 +239,25 @@ DIFF_TEST(sg_display_list_grow_light_bytes, 0xaa27e0)
                 self->GrowLightBytes(bytes);
             {
                 char b[64];
-                std::snprintf(b, sizeof(b), "; now %08x cap %u;", svcfx::P(self->mBytesA4.data()),
-                              static_cast<uint32_t>(self->mBytesA4.capacity()));
+                std::snprintf(b, sizeof(b), "; now %08x cap %u;", svcfx::P(self->mLightBytes.data()),
+                              static_cast<uint32_t>(self->mLightBytes.capacity()));
                 note += b;
                 for (const DrawItem &item : self->mItems) {
-                    std::snprintf(b, sizeof(b), " %08x", item.mWord3c);
+                    std::snprintf(b, sizeof(b), " %08x", svcfx::P(item.mLightBlock));
                     note += b;
                 }
             }
             Blob &o = outcome[side];
-            o.push_back(svcfx::P(self->mBytesA4.data()) == pointers.Before());
-            VectorShape(o, self->mBytesA4);
-            for (char c : self->mBytesA4) o.push_back(static_cast<uint8_t>(c));
+            o.push_back(svcfx::P(self->mLightBytes.data()) == pointers.Before());
+            VectorShape(o, self->mLightBytes);
+            for (char c : self->mLightBytes) o.push_back(static_cast<uint8_t>(c));
             for (const DrawItem &item : self->mItems) o.push_back(pointers.Item(self, item));
             std::vector<char> bytesAside;
-            bytesAside.swap(self->mBytesA4);
-            for (DrawItem &item : self->mItems) item.mWord3c = 0;
+            bytesAside.swap(self->mLightBytes);
+            for (DrawItem &item : self->mItems) item.mLightBlock = nullptr;
             Capture(o);
-            bytesAside.swap(self->mBytesA4);
-            Free(self->mBytesA4);
+            bytesAside.swap(self->mLightBytes);
+            Free(self->mLightBytes);
             FreeAll();
         }
         if (!Same(ctx, outcome[0], outcome[1], "grow light bytes", seed))

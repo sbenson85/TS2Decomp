@@ -9,13 +9,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "ifaces/cTSTreeSim.h"
 
 namespace primT {
 
 // A call through slot `slot` of `obj`'s vtable, __thiscall, the arguments pushed as written.
-template <typename R, typename... A> inline R Call(const void *obj, int slot, A... args)
+template <typename R, typename... A> inline R Call(SlotObject obj, int slot, A... args)
 {
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
+    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(static_cast<const void *>(obj)), args...);
 }
 
 inline uint8_t Byte(const void *p, size_t off)
@@ -42,14 +43,6 @@ inline uint32_t Dword(const void *p, size_t off)
     throw code;
 }
 
-// The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments (scope, id, the destination
-// run, three more and a zero as the callers pass them), the value in ax.
-inline int16_t Read(PrimTObject *self, uint32_t scope, uint32_t id, SimDataRef *dest = nullptr)
-{
-    void *sub = &self->mSecondary;
-    return Call<int16_t>(sub, 7, scope, id, dest, static_cast<float **>(nullptr), static_cast<uint32_t *>(nullptr), 0u, 0u);
-}
-
 // The reference the original keeps in its frame: released (slot 2) when the handler returns or throws.
 struct Held {
     RZAutoRef mRef{nullptr};
@@ -71,3 +64,11 @@ struct HeldVirtualBase {
 };
 
 } // namespace primT
+
+// The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments (scope, id, the destination
+// run, three more and a zero as the callers pass them), the value in ax.
+inline int16_t PrimTObject::Read(uint32_t scope, uint32_t id, SimDataRef *dest)
+{
+    void *sub = &mSecondary;
+    return static_cast<int16_t>(As<ifaces::cTSTreeSim>(sub)->ReadOperand(scope, id, dest, static_cast<float **>(nullptr), static_cast<uint32_t *>(nullptr), 0u, 0u));
+}

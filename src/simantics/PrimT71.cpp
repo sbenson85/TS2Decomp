@@ -1,30 +1,65 @@
-#include "rz/RZMessageServer.h"
-#include "simantics/SnapReport.h"
-#include "game/game.h"
-#include "game/vtable.h"
-#include "ifaces/cTSObject.h"
-#include "game/original.h"
+#include "gz/cIGZString.h"
 #include "rz/RZMemory.h"
+#include "rz/RZMessageServer.h"
 #include "rz/cRZMessage2Standard.h"
+#include "simantics/PrimSpatialHelpers.h"
 #include "simantics/PrimTCommon.h"
+#include "simantics/SnapReport.h"
+#include "world/SnapState.h"
+#include "game/vtable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/TokenObjectInfo.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cIModelInterface.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeStackElem.h"
+
+#include <cstddef>
+#include <cstdint>
 
 using namespace primT;
 
 namespace {
 
+constexpr uint32_t kInterfaceNamed = 0x5a69d3d5u;
+constexpr uint32_t kModelClass = 0xfa1c39f7u;
+constexpr uint32_t kModelIid = 0xfa1c39edu;
+constexpr uint32_t kMsgSnappedObject = 0xaf6129b0u;
+
+#pragma pack(push, 1)
+struct SnapIntoParam {
+    const void *mHeader; // +0x00
+    uint8_t mScopeB;     // +0x04
+    uint16_t mIdB;       // +0x05
+    uint8_t mScopeA;     // +0x07
+    uint16_t mIdA;       // +0x08
+    uint8_t mSlot;       // +0x0a
+    uint8_t mReserved0B[4]; // +0x0b..+0x0e
+    uint8_t mFlags;      // +0x0f
+};
+#pragma pack(pop)
+static_assert(offsetof(SnapIntoParam, mScopeB) == 0x04, "SnapIntoParam layout");
+static_assert(offsetof(SnapIntoParam, mIdB) == 0x05, "SnapIntoParam layout");
+static_assert(offsetof(SnapIntoParam, mScopeA) == 0x07, "SnapIntoParam layout");
+static_assert(offsetof(SnapIntoParam, mIdA) == 0x08, "SnapIntoParam layout");
+static_assert(offsetof(SnapIntoParam, mSlot) == 0x0a, "SnapIntoParam layout");
+static_assert(offsetof(SnapIntoParam, mFlags) == 0x0f, "SnapIntoParam layout");
+
 // The snap-test state the handler keeps in its frame: built by 0x7f02f0, torn down by 0x7f04e0 whenever the
 // handler leaves (also when it throws).
 struct SnapState {
-    uint8_t mBytes[0x20];
+    alignas(ObjectPlacement::SnapState) uint8_t mBytes[0x20];
 };
 
 // The error report 0x7f0ca0 makes from the state (0x18 bytes): the error code first, an owned reference at +0x10
 // that 0x416c90 (RZRefField<0x10>::ReleaseRef) drops, and the kind that 0x7f0c00 switches on.
 struct SnapReport {
-    uint32_t mCode;       // +0x00 (0x2ecf00 reads it)
-    uint8_t mData[0x0c];  // +0x04
-    void *mObject;        // +0x10 the owned reference
-    uint32_t mKind;       // +0x14
+    uint32_t mCode;      // +0x00 (0x2ecf00 reads it)
+    uint8_t mData[0x0c]; // +0x04
+    void *mObject;       // +0x10 the owned reference
+    uint32_t mKind;      // +0x14
 };
 static_assert(sizeof(SnapReport) == 0x18, "SnapReport layout");
 
@@ -32,7 +67,10 @@ struct StateGuard {
     SnapState *mState;
     explicit StateGuard(SnapState *state) : mState(state) {}
     StateGuard(const StateGuard &) = delete;
-    ~StateGuard() { OriginalFunction<void(__thiscall *)(void *), 0x7f04e0>()(mState); }
+    ~StateGuard()
+    {
+        ObjectPlacement::SnapStateAdapters::Destruct(reinterpret_cast<ObjectPlacement::SnapState *>(mState), nullptr);
+    }
 };
 
 struct ReportGuard {
@@ -42,132 +80,116 @@ struct ReportGuard {
     ~ReportGuard() { reinterpret_cast<RZRefField<0x10> *>(mReport)->ReleaseRef(); }
 };
 
-// 0x7f0ca0 (__thiscall, ret 4): builds the report for the state.
-inline void MakeReport(SnapState *state, SnapReport *report)
-{
-    reinterpret_cast<const ::SnapStateReports *>(state)->BuildReport(reinterpret_cast<::SnapErrorReport *>(report));
-}
-
-// The cached message server (0x9c5a89, __cdecl).
-inline void *MessageServer()
-{
-    return GetCachedMessageServer();
-}
-
-// Posts a framework message (cRZMessage2Standard, 0x2c bytes) with `id` and `object` as its value.
-void PostMessageTo(void *object, uint32_t id)
-{
-    auto *message = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (message) {
-        // The message constructor (0x1c033d): vtable, a zero count, a clear flag byte and the rest zero.
-        *reinterpret_cast<const void **>(message) = &ts2_rva_da4064;
-        *reinterpret_cast<uint32_t *>(message + 4) = 0;
-        message[8] = 0;
-        for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(message + offset) = 0;
-    }
-    if (message) Call<uint32_t>(message, 1); // AddRef
-    Held holder;
-    holder.mRef.mObject = message;
-    Call<void>(message, 5, id);
-    Call<void>(message, 12, object);
-    void *server = MessageServer();
-    Call<void>(server, 3, message);
-}
-
-constexpr uint32_t kInterfaceNamed = 0x5a69d3d5;
-
-// The diagnostic walk over one object that offers the named interface: the original asks for its owner's name and
-// id, formats them into a local string and throws the string away; the calls are made, the text is not.
-void WalkNamed(void *named)
-{
-    void *owner = Call<void *>(named, 8);
-    void *namer = Call<void *>(owner, 61);
-    (void)Call<const char *>(namer, 8);
-    void *owner2 = Call<void *>(named, 8);
-    (void)Call<int16_t>(owner2, 47);
-}
-
 } // namespace
 
 uint32_t PrimTObject::Prim71(void *frame, const PrimParamView *param)
 {
-    const uint8_t flags = Byte(param, 0xf);
+    const auto *p = reinterpret_cast<const SnapIntoParam *>(param);
+    auto *self = As<ifaces::cTSObject>(this);
+    auto *stackFrame = As<ifaces::cTSTreeStackElem>(frame);
+    const uint8_t flags = p->mFlags;
     int32_t slotNumber;
-    if ((flags & 1) != 0) slotNumber = static_cast<int16_t>(static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetArgument(0u)));
-    else slotNumber = Byte(param, 0xa);
-    Call<void>(this, 14, 0x34u, 0u);
-    Call<void>(this, 14, 0x36u, 0u);
+    if ((flags & 1) != 0) slotNumber = static_cast<int16_t>(static_cast<uint32_t>(self->GetArgument(0u)));
+    else slotNumber = p->mSlot;
+    self->SetAttribute(0x34u, 0u);
+    self->SetAttribute(0x36u, 0u);
 
-    void *table = Call<void *>(mContext, 26);
-    const int16_t idA = Read(this, Byte(param, 7), Word(param, 8));
-    void *objA = Call<void *>(table, 30, static_cast<int32_t>(idA));
+    auto *globals = As<ifaces::cITSGlobals>(mContext);
+    auto *table = globals->GetObjectTable();
+    const int16_t idA = Read(p->mScopeA, p->mIdA);
+    ifaces::cTSObject *objA = table->GetObjectById(static_cast<int32_t>(idA));
     if (!objA) Raise(0x17);
-    const int16_t idB = Read(this, Byte(param, 4), Word(param, 5));
-    void *objB = Call<void *>(table, 30, static_cast<int32_t>(idB));
+    const int16_t idB = Read(p->mScopeB, p->mIdB);
+    ifaces::cTSObject *objB = table->GetObjectById(static_cast<int32_t>(idB));
     if (!objB) Raise(0x17);
 
     SnapState state;
-    OriginalFunction<void(__thiscall *)(void *), 0x7f02f0>()(&state);
+    ObjectPlacement::SnapStateAdapters::Construct(&state, nullptr);
     StateGuard stateGuard(&state);
 
-    const bool snapped = OriginalFunction<uint8_t(__cdecl *)(void *, void *, int32_t, void *), 0x7e8aa0>()(objB, objA, slotNumber, &state) != 0;
+    const bool snapped = primspatial::SpatialChecks::CanSnapIntoSlot(
+        objB, objA, static_cast<uint32_t>(slotNumber), reinterpret_cast<ObjectPlacement::SnapState *>(&state));
     if (snapped) {
         if ((flags & 2) == 0) {
-            Call<void>(objB, 174, objA, static_cast<uint32_t>(slotNumber), 0u);
+            objB->PutInContainerSlot(objA, slotNumber, 0u);
             if ((flags & 4) != 0) {
                 HeldVirtualBase query;
                 query.mRef.ResetVirtualBase();
-                Call<void>(objB, 9, 0xfa1c39f7u, 0xfa1c39edu, &query.mRef);
-                if (query.mRef.mObject) Call<void>(query.mRef.mObject, 85);
+                objB->FindModelInterface(kModelClass, kModelIid, &query.mRef.mObject);
+                if (query.mRef.mObject) As<ifaces::cIModelInterface>(query.mRef.mObject)->ResetRootTransform();
             }
         }
-        if (Call<uint32_t>(objB, 98) == 0x13) PostMessageTo(objB, 0xaf6129b0);
+        if (static_cast<uint32_t>(objB->ObjectKind()) == 0x13) {
+            cRZMessage2Standard *message = new cRZMessage2Standard; // RZMemory; null when the allocation failed
+            if (message) message->AddRef();
+            Held holder;
+            holder.mRef.mObject = message;
+            message->SetType(kMsgSnappedObject);
+            message->SetVoid1(objB);
+            auto *server = As<ifaces::cIGZMessageServer2>(GetCachedMessageServer());
+            server->MessageSend(message);
+        }
         return 1;
     }
 
+    auto makeReport = [&](SnapReport *report) {
+        reinterpret_cast<const ::SnapStateReports *>(&state)->BuildReport(reinterpret_cast<::SnapErrorReport *>(report));
+    };
+
+    // The diagnostic walk over one object that offers the named interface: the original asks for its owner's name and
+    // id, formats them into a local string and throws the string away; the calls are made, the text is not.
+    auto walkNamed = [](void *named) {
+        ifaces::cTSObject *owner = As<ifaces::cITSPerson>(named)->GetSimObject();
+        auto *namer = As<ifaces::TokenObjectInfo>(owner->GetObjectInfo());
+        (void)namer->GetCatalogName();
+        ifaces::cTSObject *owner2 = As<ifaces::cITSPerson>(named)->GetSimObject();
+        (void)owner2->GetObjectId();
+    };
+
     // The snap was refused. The context is always set here (it was used above); the original still tests it.
-    if (mContext != nullptr && Call<uint8_t>(mContext, 31) != 0) {
+    if (mContext != nullptr && globals->TestingCheatsEnabled()) {
         SnapReport report;
-        MakeReport(&state, &report);
+        makeReport(&report);
         ReportGuard reportGuard(&report);
         const uint32_t code = report.mCode; // 0x2ecf00
 
         Held entry; // the error's string table entry (0x7f0c00 fills it)
         const bool haveEntry = reinterpret_cast<::SnapErrorReport *>(&report)->LookupMessage(&entry.mRef.mObject) != 0;
-        if (haveEntry && entry.mRef.mObject != nullptr && Call<uint32_t>(entry.mRef.mObject, 7) != 0) {
+        if (haveEntry && entry.mRef.mObject != nullptr &&
+            static_cast<const cIGZString *>(entry.mRef.mObject)->Strlen() != 0) {
             // "SnapInto failed because : %s": the text (slot 5) is formatted into a local string that is dropped.
-            (void)Call<const char *>(entry.mRef.mObject, 5);
+            (void)static_cast<const cIGZString *>(entry.mRef.mObject)->ToChar();
         }
 
         Held namedA;
-        Call<uint32_t>(objA, 0, kInterfaceNamed, &namedA.mRef.mObject);
-        if (namedA.mRef.mObject) WalkNamed(namedA.mRef.mObject);
+        objA->QueryInterface(kInterfaceNamed, &namedA.mRef.mObject);
+        if (namedA.mRef.mObject) walkNamed(namedA.mRef.mObject);
 
-        if (Call<uint8_t>(objB, 72) != 0) {
+        if (objB->HasLinkedObject() != 0) {
             Held namedB;
             Held holder;
-            const int16_t who = Call<int16_t>(objB, 73);
-            holder.Assign(Call<void *>(table, 29, static_cast<int32_t>(who)));
+            const int16_t who = objB->GetContainerId();
+            holder.Assign(table->FindObject(static_cast<int32_t>(who)));
             // ORIGINAL-BUG: a missing object (the table's slot 29 answering null) is queried without a check.
-            Call<uint32_t>(holder.mRef.mObject, 0, kInterfaceNamed, &namedB.mRef.mObject);
-            if (namedB.mRef.mObject) WalkNamed(namedB.mRef.mObject);
+            As<ifaces::cTSObject>(holder.mRef.mObject)->QueryInterface(kInterfaceNamed, &namedB.mRef.mObject);
+            if (namedB.mRef.mObject) walkNamed(namedB.mRef.mObject);
         }
 
-        void *table2 = Call<void *>(mContext, 26);
-        const int16_t stackId = Call<int16_t>(frame, 12);
-        void *stackObject = Call<void *>(table2, 29, static_cast<int32_t>(stackId));
+        auto *table2 = globals->GetObjectTable();
+        const int16_t stackId = static_cast<int16_t>(stackFrame->GetStackObjectId());
+        auto *stackObject = static_cast<ifaces::cTSObject *>(table2->FindObject(static_cast<int32_t>(stackId)));
         if (stackObject) {
-            void *namer = Call<void *>(stackObject, 61);
-            (void)Call<const char *>(namer, 8);
-            (void)Call<int16_t>(stackObject, 47);
+            auto *namer = As<ifaces::TokenObjectInfo>(stackObject->GetObjectInfo());
+            (void)namer->GetCatalogName();
+            (void)stackObject->GetObjectId();
         }
-        Call<void>(this, 14, 0x34u, code + 2);
+        self->SetAttribute(0x34u, code + 2);
         return 0;
     }
 
     SnapReport report;
-    MakeReport(&state, &report);
+    makeReport(&report);
     ReportGuard reportGuard(&report);
-    Call<void>(this, 14, 0x34u, report.mCode + 2);
+    self->SetAttribute(0x34u, report.mCode + 2);
     return 0;
 }

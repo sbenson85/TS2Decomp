@@ -8,14 +8,16 @@
 // The switch: the factory 0xa55270 (the director's) is hooked to Create, and the constructor 0xa541e0 to Construct, so
 // every shape-reference node is built by us. cTSScreenEffect's slot 0 (0xc09820) builds a cScreenShapeRef with that
 // constructor, a class derived from this one that lays its own vtables (0xe91708 / 0xe918a0) over ours; they hold the
-// game's bodies at the same RVAs as cShapeRefNode's (all but slot 70), so those bodies are hooked to ours too (the
-// Hook* members below), and the destructors 0xa543d0 / 0xa544f0 / 0xa54880 likewise (lane SP).
+// game's bodies at the same RVAs as cShapeRefNode's (all but slot 70). With the factory, constructor and
+// cTSScreenEffect::Create hooked no live object carries those vtables, so most of their bodies are in effect through
+// their callers (lane 261204an); four stay hooked (the Hook* members below: 0xa58060, 0xa548f0, 0xa57fa0, 0xa54990),
+// as do the level destructors 0xa543d0 / 0xa544f0 (the deleting destructor 0xa54880 is retired).
 //
 // What is ours (lanes SN, SP, TB, TD): the layout, the constructors and destructors of every level, the factory,
 // QueryInterface, IsKindOf, Clone (15), Accept (30 / 50), the template slots, the shape-reference slots (70, 87-99), the
 // behaviour (3, 4), adding and removing shapes, the material block (0xa589a0), persistence, bounds and hits (TB), the
-// attributes, their names, Draw and slot 83 (TD). Still the game's: the detail object 0xaead80 (OriginalFunction) and the
-// display list's slot 25 Draw calls (a virtual call). See
+// attributes, their names, Draw and DrawInPass (TD). The detail object (GetDetailObject) and the viewer's drawer are
+// the display list, called through cIDisplayList (static_cast). See
 // docs/subsystems/scenegraph.md, H2.
 #include "game/owned.h"
 #include "sg/SGRenderableTemplates.h"
@@ -46,15 +48,15 @@ public:
 
     virtual uint8_t GetRefKind() = 0;                          // 87 (shared 0x559c60: 2)
     virtual uint32_t GetDetailLimit() = 0;                     // 88 (shared 0x251bf0: the Impl's +0x68)
-    virtual uint32_t GetWord6c() = 0;                          // 89 (shared 0x24bdc0: the Impl's +0x6c)
-    virtual void SetWord6c(uint32_t value) = 0;                // 90 (shared 0x4daa20)
+    virtual uint32_t GetDrawFrame() = 0;                          // 89 (shared 0x24bdc0: the Impl's +0x6c)
+    virtual void SetDrawFrame(uint32_t value) = 0;                // 90 (shared 0x4daa20)
     virtual void SetShapeFlags(uint16_t flags) = 0;            // 91 (0xa588d0: the Impl's +0xa0 half-word)
     virtual cShapeRange GetShapesConst() = 0;                  // 92 (0xa588e0)
     virtual cShapeRange GetShapes() = 0;                       // 93 (0xa588e0)
     virtual void AddShape(cIShape *shape) = 0;                 // 94 (0xa548f0 -> 0xa55750)
     virtual void RemoveShape(cIShape *shape) = 0;              // 95 (0xa58710 -> 0xa570f0)
     virtual uint16_t GetShapeFlags() = 0;                      // 96 (0xa552e0)
-    virtual bool AnyShapeSlot52() = 0;                         // 97 (0xa553f0 -> 0xa561f0)
+    virtual bool HasShapeParts() = 0;                         // 97 (0xa553f0 -> 0xa561f0)
     virtual uint32_t ShapeCount() = 0;                         // 98 (shared 0xa58000)
     virtual bool HasShape(cIShape *shape) = 0;                 // 99 (0xa55400)
 };
@@ -62,8 +64,8 @@ public:
 // A detail registration the Impl keeps beside each shape (8 bytes): the detail object's slot 19 hands out the handle for
 // a shape's detail key (0xa59340), and slot 20 is given both on removal. {0, 0} until the first refresh.
 struct cShapeDetailRecord {
-    uint32_t mHandle; // +0: the detail object's slot 19 answer
-    uint32_t mKey;    // +4: the shape's detail key it was registered for (0: none)
+    uint32_t mHandle; // +0: the first of the display list's slots for the shape (ReallocSlots)
+    uint32_t mKey;    // +4: how many slots (the shape's detail key; 0: none)
 };
 
 // A counted shape pointer, the element of the Impl's shape list (the game's cRZAutoRefCount<cIShape>, its copy and
@@ -92,7 +94,7 @@ class cShapeRefNodeImpl : public cRenderableNodeImpl {
 public:
     static constexpr uint32_t kIid = cIShapeRefNode::kIid;
     static constexpr uint32_t kNoColour = 0xffffffffu; // the constructor's colour (DAT 0x106b99c, read by nothing else)
-    enum : uint16_t { kFlag70 = 0x100 };               // slot 70's bit (the byte +0xa1, bit 0)
+    enum : uint16_t { kEverywhere = 0x100 };           // drawn without a frustum test (slot 70; the byte +0xa1, bit 0)
     enum : uint16_t { kWeighted = 0x20 };              // Read's: some morph weight is not near zero
     static constexpr uint32_t kVersion = 21;           // what Write records (Read: 20 on the colour, 21 on the names)
     static constexpr uint32_t kTypeWord = 0x65245517;  // the type record's word 4
@@ -122,7 +124,7 @@ public:
     // 0xa560f0: the composition Impl's (0xa38160) first; then a transform change propagates, a shape subordinate
     // added / removed (kinds 2 / 3 also propagate the transform) refreshes the detail keys and the material block,
     // the materials event rebuilds the block and rereads the detail limit, and the detail event refreshes the keys.
-    void OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender);
+    void OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender);
     // 0xa561a0: kRefreshQuery refreshes the detail keys and the block, propagates the transform, and answers true;
     // anything else false (the folded 0x147110).
     bool OnQuery(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data);
@@ -133,7 +135,7 @@ public:
     // handle, if it has a key, is given back to the detail object (slot 20).
     void RemoveShape(cICompositionTreeNode *outer, cIShape *shape);
     // 0xa561f0: whether some shape's slot 52 info has its word +0x10 set.
-    bool AnyShapeSlot52();
+    bool HasShapeParts();
     // 0xa59340 (thiscall, `outer` unused, ret 4): each shape's detail key (its slot 52 info's first word) registered
     // with the detail object (slot 19) where it changed.
     void RefreshDetailKeys(cICompositionTreeNode *outer);
@@ -170,7 +172,7 @@ public:
     // first record's and then each in-range record's own; the box grown from the shapes (slot 60, or with block
     // transforms slot 59 with the inverted transform and the block's transforms); an empty box (or no shapes) leaves
     // half extents 0 about the transform's translation.
-    void OnContentChanged(const cRigidTransform *transform, const uint32_t *records, uint32_t count);
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count);
     // 0xa569e0: the cuboid placed by the cached frame composed with `frame`, its offset the centre through that.
     cBoundBox *GetBoundBoxIn(cBoundBox *out, cICompositionTreeNode *outer, const cTransform34 *frame);
     // 0xa56930: the cuboid placed by the world rotation about the centre carried into the world.
@@ -202,14 +204,14 @@ public:
     void *MakeIterator51(void *out, uint32_t id);
     // 0xa55f00 (thiscall (out, event), returns out): slot 14's record (cpp).
     nGZEvent::cEventAttribute GetEventAttribute(uint32_t event) const;
-    // 0xa555d0: with shapes, the cached frame composed with the viewer's; unless flagged kFlag70 or inside every plane
+    // 0xa555d0: with shapes, the cached frame composed with the viewer's; unless flagged kEverywhere or inside every plane
     // already, the box is classified against the frustum (outside: nothing drawn; the mask narrowed); then the viewer's
     // drawer (slot 25) is given the node, the frame, the box and the mask.
     void Draw(cICompositionTreeNode *outer, cViewerView *viewer, uint32_t planeMask);
     // 0xa55430 (the second argument unused; the node's slot 83, which each class gives its own meaning): every 11th call after a content change the shapes' rest transforms are checked against the
     // block's (nGZCompGeom::RigidNearlyEqual, 0xae79e0) and flag 0x10 set on a mismatch; then each shape's slot 46 is given the flags, the
     // block's material table and the weights (by address), the block's transforms, `sink` and its detail handle.
-    void QueueShapeDraws(cICompositionTreeNode *outer, void *sink, void *unused);
+    void QueueShapeDraws(cICompositionTreeNode *outer, void *sink, uint32_t unused);
 
     // The shapes, each counted (released front to back when the Impl goes; the node removes them all before that).
     std::vector<cShapeHandle> mShapes;               // +0x70
@@ -217,7 +219,7 @@ public:
     float mHalf[3] = {};                             // +0x88: the box's half extents (0xa572f0)
     float mCentre[3] = {};                           // +0x94: its centre, in the node's frame
     uint16_t mShapeFlags = 0;                        // +0xa0 (slots 91 / 96; bit 8 is slot 70's, kWeighted Read's)
-    uint8_t mByteA2 = 0x0a;                          // +0xa2
+    uint8_t mRestCheckCountdown = 0x0a;              // +0xa2: draws until the rest transforms are rechecked
     uint8_t mMorphCount = 0;                         // +0xa3: the shapes' morphs (a byte: the sum wraps)
     std::vector<OwnedCell> mMorphNames;              // +0xa4: "shape::morph" pool cells, one per morph
     std::vector<float> mMorphWeights;                // +0xb0: one per morph (Read sizes it to mMorphCount)
@@ -262,50 +264,20 @@ public:
     static cShapeRefNode *__cdecl Create();
 
     // ---- the game's bodies as hookable members (thiscall on the node; lane SP) ----
-    // The constructor 0xa541e0 (returns this), the destructor 0xa543d0 (qualified, so non-virtual), the deleting
-    // destructor 0xa54880 (slot 100: the sized delete of 0xd0 bytes on bit 0, returns this).
+    // The constructor 0xa541e0 (returns this) and the destructor 0xa543d0 (qualified, so non-virtual).
     cShapeRefNode *Construct();
     void Destruct();
-    cShapeRefNode *DeletingDestructor(uint32_t flags);
-    // The slot bodies cScreenShapeRef's vtables still hold, each the qualified (non-virtual) member.
+    // The slot bodies original code still reaches, each the qualified (non-virtual) member. The game's vtables'
+    // other slot bodies are no longer hooked (lane 261204an): only those vtables reach them, and no live object
+    // carries them, so they are trapped instead (db/status/cShapeRefNode.jsonl).
     bool HookQueryInterface(uint32_t iid, void **out);                                         // 0xa58060
-    void HookClone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context);      // 0xa54ec0
-    uint32_t HookAccept(cICompositionTreeTraversal *traversal);                                // 0xa58950
-    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender);               // 0xa55370
-    bool HookOnQuery(uint32_t type, uint32_t arg1, void *data);                                // 0xa553b0
-    cShapeRange HookGetShapes();                                                               // 0xa588e0
     void HookAddShape(cIShape *shape);                                                         // 0xa548f0
-    void HookRemoveShape(cIShape *shape);                                                      // 0xa58710
-    bool HookAnyShapeSlot52();                                                                 // 0xa553f0
-    bool HookHasShape(cIShape *shape);                                                         // 0xa55400
-    void HookOnContentChanged(uint32_t transform, uint32_t records, uint32_t count);           // 0xa59330
-    cBoundBox HookGetBoundBoxIn(const cTransform34 *frame);                                    // 0xa57f60
-    cBoundBox HookGetBoundBox();                                                               // 0xa57f80
-    bool HookIntersectsBound(uint32_t bound, uint32_t frame);                                  // 0xa57de0
-    bool HookIntersectsLinear(nGZCompGeom::cILinear3 *linear);                                 // 0xa57e00
-    bool HookFirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear);                         // 0xa57f30
-    // Lane TD (H2e).
-    void HookSetAttribute(uint32_t id, uint32_t extra, uint32_t record);                       // 0xa593a0 (7)
-    void HookGetAttribute(uint32_t record, uint32_t id, uint32_t extra);                       // 0xa580a0 (10)
-    bool HookIsKindOf(uint32_t iid);                                                           // 0xa58930 (25)
-    void *HookMakeIterator51(void *out, uint32_t id);                                          // 0xa54970 (51)
-    void HookDraw(void *viewer, uint32_t planeMask);                                           // 0xa548d0 (82)
-    void HookSlot83(void *a, void *b);                                                         // 0xa548b0 (83)
-    // Lane TF (H2f): the behaviour slots.
-    void HookNotifyListeners(uint32_t type, uint32_t arg1, void *data);                        // 0xa58850 (5)
-    bool HookAskListeners(uint32_t type, uint32_t arg1, void *data);                           // 0xa55230 (6)
     uint32_t HookGetEventCount();                                                              // 0xa57fa0 (12)
     nGZEvent::cAttributeIDRange HookGetEventIds();                                             // 0xa54990 (13)
-    nGZEvent::cEventAttribute HookGetEventAttribute(uint32_t event);                           // 0xa54ea0 (14)
-    // The face at +8's thunks (`sub ecx, 8`, then the node's Release / QueryInterface), held by cScreenShapeRef's
-    // vtable 0xe918a0 too.
-    static constexpr int kFace8 = 8;
-    static uint32_t __fastcall HookFaceRelease(void *face, void *);                            // 0xa586e5
-    static bool __fastcall HookFaceQueryInterface(void *face, void *, uint32_t iid, void **out); // 0xa58092
 
     // ---- the behaviour ----
     // 3 (0xa55370): the behaviour's (the active bit), then the Impl's.
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender) override;
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender) override;
     // 4 (0xa553b0): the Impl answers first, the listeners otherwise.
     bool OnQuery(uint32_t type, uint32_t arg1, void *data) override;
     // 14 (0xa54ea0): the Impl's (0xa55f00).
@@ -317,45 +289,43 @@ public:
     // CloneInto (0xa57d00) does the copying.
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
     // 30 / 50 (0xa58950): the traversal's slot 8.
-    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot8(this); }
-    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot8(this); }
+    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitShapeRef(this); }
+    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->VisitShapeRef(this); }
     // 43 / 44 (shared 0xa37380 / 0xa37360) and 51 (0xa54970).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override { return mImpl.MakeIterator51(out, a); }
 
     // 60 (0xa59330), 70 (0xa57cf0).
-    void OnContentChanged(uint32_t transform, uint32_t records, uint32_t count) override
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) override
     {
-        mImpl.OnContentChanged(reinterpret_cast<const cRigidTransform *>(uintptr_t(transform)),
-                               reinterpret_cast<const uint32_t *>(uintptr_t(records)), count);
+        mImpl.OnContentChanged(transform, limits, count);
     }
-    bool IsEverywhere() override { return (mImpl.mShapeFlags & cShapeRefNodeImpl::kFlag70) != 0; }
+    bool IsEverywhere() override { return (mImpl.mShapeFlags & cShapeRefNodeImpl::kEverywhere) != 0; }
     // 71-75 go to the Impl through the bounded template (its GetBoundBoxIn / GetBoundBox hide the bounded Impl's).
-    bool IntersectsBound(uint32_t bound, uint32_t frame) override // 0xa57de0
+    bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame) override // 0xa57de0
     {
-        return mImpl.IntersectsBound(this, reinterpret_cast<nGZCompGeom::cIBound *>(uintptr_t(bound)),
-                                     reinterpret_cast<const AffineTransform3 *>(uintptr_t(frame)));
+        return mImpl.IntersectsBound(this, bound, boundFrame);
     }
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) override { return mImpl.IntersectsLinear(this, linear); } // 0xa57e00
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) override { return mImpl.FirstHitLinear(this, t, linear); } // 0xa57f30
 
     // 82 / 83 (0xa548d0 / 0xa548b0).
     void Draw(void *viewer, uint32_t planeMask) override { mImpl.Draw(this, static_cast<cViewerView *>(viewer), planeMask); }
-    void Slot83(void *a, void *b) override { mImpl.QueueShapeDraws(this, a, b); }
+    void DrawInPass(void *a, uint32_t b) override { mImpl.QueueShapeDraws(this, a, b); }
 
     // ---- cIShapeRefNode ----
     uint8_t GetRefKind() override { return 2; }
     uint32_t GetDetailLimit() override { return mImpl.mDetailLimit; }
-    uint32_t GetWord6c() override { return mImpl.mZero6c; }
-    void SetWord6c(uint32_t value) override { mImpl.mZero6c = value; }
+    uint32_t GetDrawFrame() override { return mImpl.mDrawFrame; }
+    void SetDrawFrame(uint32_t value) override { mImpl.mDrawFrame = value; }
     void SetShapeFlags(uint16_t flags) override { mImpl.mShapeFlags = flags; }
     cShapeRange GetShapesConst() override { return Shapes(); }
     cShapeRange GetShapes() override { return Shapes(); }
     void AddShape(cIShape *shape) override { mImpl.AddShape(this, shape); }
     void RemoveShape(cIShape *shape) override { mImpl.RemoveShape(this, shape); }
     uint16_t GetShapeFlags() override { return mImpl.mShapeFlags; }
-    bool AnyShapeSlot52() override { return mImpl.AnyShapeSlot52(); }
+    bool HasShapeParts() override { return mImpl.HasShapeParts(); }
     uint32_t ShapeCount() override { return static_cast<uint32_t>(mImpl.mShapes.size()); }
     bool HasShape(cIShape *shape) override;
 

@@ -211,7 +211,7 @@ std::string Token(const void *p)
     return b;
 }
 
-std::string FontName(uint32_t font) { return Token(reinterpret_cast<const void *>(static_cast<uintptr_t>(font))); }
+std::string FontName(const cIGZFont *font) { return Token(font); }
 
 // ---- the font engine ----
 
@@ -612,27 +612,27 @@ public:
         return ++count;
     }
     uint32_t Release() override;
-    bool vf3(uint32_t font) override
+    bool UnidentifiedSlot3(cIGZFont *font) override
     {
         Log("rend.vf3 %s %s", Id().c_str(), FontName(font).c_str());
         return true;
     }
-    bool ReleaseFont(uint32_t font) override
+    bool ReleaseFont(cIGZFont *font) override
     {
         Log("rend.ReleaseFont %s %s", Id().c_str(), FontName(font).c_str());
         return true;
     }
-    bool BeginDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) override
+    bool BeginDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) override
     {
         Log("rend.BeginDraw %s %s %s %u", Id().c_str(), FontName(font).c_str(), Token(target).c_str(), mode);
         return true;
     }
-    bool EndDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) override
+    bool EndDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) override
     {
         Log("rend.EndDraw %s %s %s %u", Id().c_str(), FontName(font).c_str(), Token(target).c_str(), mode);
         return true;
     }
-    bool DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t glyphCount, uint32_t mode, const uint32_t *colours,
+    bool DrawGlyphs(cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t glyphCount, uint32_t mode, const uint32_t *colours,
                     const cGZRect *clip) override
     {
         // Lane OH: the glyph run as the draw built it (the rectangles, the bitmap rows each glyph points at, the codes), the colours
@@ -765,9 +765,9 @@ struct World {
     // RZText::Convert (verified by tests/rz_text.cpp) on both sides: the original's imports are traps.
     shape::CodePatch convert{0x1afd58, reinterpret_cast<const void *>(&RZText::Convert)};
     shape::StandIn nameString{0x91da2f, &fontfusion::T2K_GetNameString, &FfNameString};
-    shape::StandIn fileConstruct{0x1c0c07, static_cast<cRZFile *(cRZFile::*)(const cIGZString &)>(&cRZFile::Construct),
+    shape::StandIn fileConstruct{0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor),
                                  &StandFileConstruct};
-    shape::StandIn fileDestruct{0x1c0e6d, &cRZFile::Destruct, &StandFileDestruct};
+    shape::StandIn fileDestruct{0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), &StandFileDestruct};
     shape::StandIn exists{0x1c1242, &cRZFile::PathExists, &StandPathExists};
     shape::StandIn convertBytes{0x1afc9d, &ConvertBytesToString, &StandConvertBytes};
     shape::StandIn renderer{0x90a7b5, &cGZBufferFontRendererCode::Construct, &StandRendererConstruct};
@@ -861,6 +861,8 @@ void NewCase(uint32_t seed)
         f.path = "C:\\Fonts\\face" + std::to_string(i) + (pick(2) ? ".ttf" : ".pfb");
         f.exists = pick(8) != 0;
         f.openable = pick(10) != 0;
+        // Narrowing (0x90a6f7): the port zeroes the magic before reading it, so a failed header Read never matches; the original
+        // compares what its stack word held. The header is only read from files over 9 bytes, so that case is not compared.
         static const unsigned kLengths[] = {0, 5, 9, 10, 12, 13, 20, 30, 64};
         const unsigned length = kLengths[pick(9)];
         for (unsigned b = 0; b < length; ++b) f.bytes.push_back(static_cast<uint8_t>(rng()));
@@ -961,7 +963,7 @@ void DumpFile(const cGZFontFile &f)
         Log("  stream header=%u obfuscated=%u key=%02x file pos=%u open=%u", f.stream->headerLength, f.stream->obfuscatedLength,
             f.stream->key, file->pos, file->open);
     }
-    if (f.t2k == gT2K)
+    if (f.t2k == reinterpret_cast<fontfusion::T2K *>(gT2K))
         Log("  t2k flag=%u platform=%x encoding=%x names=%d %d", At<uint32_t>(gT2K, 0x48), At<uint16_t>(gFontObject, 0x78),
             At<uint16_t>(gFontObject, 0x7a), At<const void *>(gT2K, 0x50) != nullptr, At<const void *>(gT2K, 0x54) != nullptr);
 }
@@ -971,7 +973,7 @@ void Dump(const void *object)
     const cGZFont &o = *static_cast<const cGZFont *>(object);
     Log("  font loaded=%u ref=%d path='%s' family='%s' group=%u size=%u line=%u style=%x colours=%x,%x quality=%u u68=%u", o.mLoaded,
         o.mRefCount, Str(o.mPath), Str(o.mFamily), o.mGroup, o.mSize, o.mLineHeight, o.mStyle, o.mColour, o.mShadowColour,
-        o.mQuality, o.mUnknown68);
+        o.mQuality, o.mPlainDrawMode);
     Log("  gamma=%08x contrast=%08x table=%zu %s", Bits(o.mGamma), Bits(o.mContrast), o.mGammaTable.size(),
         Hex(o.mGammaTable.data(), o.mGammaTable.size()).c_str());
     Log("  scale=%08x,%08x advance=%08x spacing=%d,%d encoding=%u depth=%d ascent=%d descent=%d renderer=%s", Bits(o.mScaleX),
@@ -985,10 +987,10 @@ void Dump(const void *object)
     unsigned index = 0;
     for (const uint8_t *block : o.mBlocks) {
         blocks += " " + std::to_string(Hash(block, 0x200));
-        if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(block)) == o.mColourTable) table = "block" + std::to_string(index);
+        if (reinterpret_cast<const uint32_t *>(block) == o.mColourTable) table = "block" + std::to_string(index);
         ++index;
     }
-    if (o.mColourTable != 0 && table == "none") table = "elsewhere";
+    if (o.mColourTable != nullptr && table == "none") table = "elsewhere";
     Log("  layout=%s words=%zu char=%x glyph=%x run=%zu table=%s blocks=%zu:%s file=%d", layout.c_str(), o.mLayoutWords.size(), o.mDefaultChar,
         o.mDefaultGlyph, o.mGlyphRun.size(), table.c_str(), o.mBlocks.size(), blocks.c_str(), o.mFile != nullptr);
     if (o.mFile) DumpFile(*o.mFile);
@@ -1252,7 +1254,7 @@ void TextStep(cIGZFont *f, cGZFont &o, std::mt19937 &rng)
         return;
     }
     // The single-character ops (1 to 3) as well: a character the converter cannot decode comes back as the low 16 bits of the
-    // text's own address (ORIGINAL-BUG, see cGZFont::CharAt), which differs between the sides by construction.
+    // text's own address in the original and as 0 in the port (ORIGINAL-BUG, see cGZFont::CharAt).
     // The direct line breaker and width ops (14, 15) get any text half of the time: they return what the original returns, whatever
     // the converter makes of it.
     // Layout's two callees, HasThai (0x90dd14) and ToUtf16 (0x90b7c0), are tested here through the slots that lay text out:
@@ -1623,7 +1625,7 @@ void TextStep(cIGZFont *f, cGZFont &o, std::mt19937 &rng)
             f->SetRenderer(r);
             Log("draw: SetRenderer %s", RendererName(r).c_str());
         }
-        o.mUnknown68 = rng() % 4;
+        o.mPlainDrawMode = rng() % 4;
         gBlackFont = rng() % 6 == 0;
         if (rng() % 3 == 0) f->SetQuality(2);
         if (rng() % 8 == 0) o.mDrawDepth = 1; // a draw inside another: the renderer is not begun
@@ -1655,7 +1657,7 @@ void TextStep(cIGZFont *f, cGZFont &o, std::mt19937 &rng)
             const uint32_t *const kept = reinterpret_cast<const uint32_t *>(*at);
             colour = kept[127];
             colour2 = kept[0] ^ (rng() % 3 == 0 ? 1u << (rng() % 16) : 0u); // now and then the first colour only
-            if (rng() % 2) o.mColourTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(*at));
+            if (rng() % 2) o.mColourTable = reinterpret_cast<uint32_t *>(*at);
         }
         cIGZBuffer *const buffer = rng() % 6 == 0 ? nullptr : reinterpret_cast<cIGZBuffer *>(gBuffer);
         // Where the text starts (the pen of a text, the rect's corner of a box), and a clip either anywhere or tight around it: its edges
@@ -2004,7 +2006,7 @@ void Step(cIGZFont *f, std::mt19937 &rng)
         uint8_t *const block = static_cast<uint8_t *>(std::malloc(0x200));
         for (unsigned i = 0; i < 0x200; ++i) block[i] = static_cast<uint8_t>(rng());
         o.mBlocks.push_back(block);
-        o.mColourTable = rng() % 3 == 0 ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(block)) : 0;
+        o.mColourTable = rng() % 3 == 0 ? reinterpret_cast<uint32_t *>(block) : nullptr;
         Log("kept block");
         break;
     }
@@ -2444,7 +2446,8 @@ DIFF_TEST(GZFont_Layout, 0x90d563)
 }
 
 // CharAt (0x90b6e1) and HasLineBreak (0x90d6b7) on one buffer for both sides: the original's result for text the converter
-// rejects is the low half of the text's own address (ORIGINAL-BUG in the port), so the sides must read the same bytes.
+// rejects is the low half of the text's own address (ORIGINAL-BUG). Narrowing (0x90b6e1): the port returns 0 there, so
+// that one pair of results is accepted.
 DIFF_TEST(GZFont_CharAt, 0x90b6e1)
 {
     struct Page {
@@ -2478,7 +2481,8 @@ DIFF_TEST(GZFont_CharAt, 0x90b6e1)
         const bool wantAdvance = rng() % 4 != 0;
         const uint32_t a = charAt(&o, text.data(), length, wantAdvance ? &adv0 : nullptr);
         const uint32_t b = o.CharAt(text.data(), length, wantAdvance ? &adv1 : nullptr);
-        if (a != b || adv0 != adv1) ctx.Fail("CharAt enc %d len %u: %x adv %x / %x adv %x", o.mEncoding, length, a, adv0, b, adv1);
+        const bool unconverted = b == 0 && a == (reinterpret_cast<uintptr_t>(text.data()) & 0xffff);
+        if ((a != b && !unconverted) || adv0 != adv1) ctx.Fail("CharAt enc %d len %u: %x adv %x / %x adv %x", o.mEncoding, length, a, adv0, b, adv1);
         // HasLineBreak (0x90d6b7) steps by the advance CharAt reports, so a character with advance 0 (text the converter rejects)
         // is a loop that never ends in the original and in the port alike: those texts are left out.
         bool steps = true;

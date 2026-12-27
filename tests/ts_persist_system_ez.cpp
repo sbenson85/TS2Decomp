@@ -320,6 +320,7 @@ PS_TEST(TSPersistSystemEZ_AddSegment, 0x1e36f0)
     CodePatch attributes(ctx.image.At<uint8_t>(0x1c1931), reinterpret_cast<void *>(&AttributesStand));
     CodePatch attributesOurs(reinterpret_cast<void *>(&PathAttributesMatch), reinterpret_cast<void *>(&AttributesStand)); // lane MA
     CodePatch writable(ctx.image.At<uint8_t>(0x1c2182), reinterpret_cast<void *>(&WritableStand));
+    CodePatch writableOurs(reinterpret_cast<void *>(&PathIsWritable), reinterpret_cast<void *>(&WritableStand));
     CodePatch groups(ctx.image.At<uint8_t>(0x1e9b50), reinterpret_cast<void *>(&GroupsStand));
     CodePatch ranges(ctx.image.At<uint8_t>(0x1e97b0), reinterpret_cast<void *>(&RangesStand));
     CodePatch groupsOurs(shape::MemberCode(&cTSPersistSystem::IndexSegmentGroups), reinterpret_cast<void *>(&GroupsStand));
@@ -385,7 +386,7 @@ PS_TEST(TSPersistSystemEZ_AddSegment, 0x1e36f0)
             Put(0x10c, 7);
             Put(0x110, 8);
 
-            const uint32_t r = side == 0 ? orig(gPrimary, segment) : psshape::Call(PSX(vf28), gPrimary, segment);
+            const uint32_t r = side == 0 ? orig(gPrimary, segment) : psshape::Call(PSX(AddSegmentToFront), gPrimary, segment);
             SideResult &s = sides[side];
             s.ret = r & 0xff;
             s.log = gLog;
@@ -751,7 +752,7 @@ PS_TEST(TSPersistSystemEZ_RemoveSegment, 0x1e57a0)
             }
             keyedTable.Build(0x248, nodes);
 
-            const uint32_t r = side == 0 ? orig(gPrimary, segment) : psshape::Call(PSX(vf30), gPrimary, segment);
+            const uint32_t r = side == 0 ? orig(gPrimary, segment) : psshape::Call(PSX(RemoveSegment), gPrimary, segment);
             SideResult &s = sides[side];
             s.ret = r & 0xff;
             s.log = gLog;
@@ -912,6 +913,7 @@ PS_TEST(TSPersistSystemEZ_DeleteGroupFiles, 0x1de470)
     CodePatch fillIn(ctx.image.At<uint8_t>(0x1e95c0), reinterpret_cast<void *>(&FillInStand));
     CodePatch fillInOurs(shape::MemberCode(&cTSPersistSystem::FillInSegments), reinterpret_cast<void *>(&FillInStand));
     CodePatch deleteFolder(ctx.image.At<uint8_t>(0x1c5fa0), reinterpret_cast<void *>(&DeleteFolderStand));
+    CodePatch deleteFolderOurs(reinterpret_cast<void *>(&RemoveDirectoryPath), reinterpret_cast<void *>(&DeleteFolderStand));
     CodePatch deleteFile(ctx.image.At<uint8_t>(0x1c2e25), reinterpret_cast<void *>(&DeleteFileStand));
     CodePatch deleteFileOurs(reinterpret_cast<void *>(&PathDelete), reinterpret_cast<void *>(&DeleteFileStand));
     adt::gFakes[gPrimary] = adt::kConsole;

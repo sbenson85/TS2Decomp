@@ -5,11 +5,11 @@
 // src/ts/cTSParticlesEffect.h. Operand orders follow the assembler (the loops differ in them, NaN payloads only).
 #include "ts/cTSParticlesEffect.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGTreeCode.h"
 #include "ts/ParticleCurve.h"
+#include "ts/cTSCommonSystemObjects.h"
+#include "ts/cTSEffectsManager.h"
 #include "ts/cTSParticlesDescription.h"
 #include "ts/cTSParticlesRenderable.h"
 
@@ -52,7 +52,7 @@ enum class Style { kA, kB, kC };
 // 0xbb6830.
 void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
 {
-    const float step = std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stepArg)));
+    const float step = std::bit_cast<float>(stepArg);
     int32_t *const stats = static_cast<int32_t *>(statsArg);
     cTSParticlesDescription *const d = mDescription;
     const uint32_t low = static_cast<uint32_t>(d->mFlags);
@@ -61,8 +61,8 @@ void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
     float local;
     if (!mPrerollPending) {
         local = step;
-        if (mWord142 < mFramesDrawn) {
-            mWord142 = mFramesDrawn;
+        if (mLastCountedFrame < mFramesDrawn) {
+            mLastCountedFrame = mFramesDrawn;
             if (!(low & kFlagLateCounters))
                 stats[3] += mCount;
             else
@@ -75,8 +75,9 @@ void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
 
     if (mVisible && mRenderable->GetParent() == nullptr) {
         if (!mParent.Get()) {
-            mParent.Assign(VirtualCall<nGZSceneGraph::cICompositionTreeNode *(__thiscall *)(void *), 42>(mOwner.Get()));
-            mScene.Assign(VirtualCall<cIGZUnknown *(__thiscall *)(void *), 43>(mOwner.Get()));
+            auto *const owner = static_cast<cITSEffectsManager *>(mOwner.Get());
+            mParent.Assign(static_cast<nGZSceneGraph::cICompositionTreeNode *>(owner->GetScene()));
+            mScene.Assign(owner->GetCamera());
         }
         if (mParent.Get()) mParent->AddChild(mRenderable.Get());
     }
@@ -127,7 +128,7 @@ void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
 
         {
             const float k = d->mGlobalWind;
-            const Vector3 &s3 = *reinterpret_cast<const Vector3 *>(mSettings->mBefore);
+            const Vector3 &s3 = mSettings->mGlobalWind;
             const auto &force = d->mForce;
             mGravity.x = Add(Mul(k, s3.x), Add(force.x, mWind.x));
             mGravity.y = Add(Add(force.y, mWind.y), Mul(k, s3.y));
@@ -135,15 +136,17 @@ void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
         }
 
         if (!mColliderState.empty() && !mCollidersPlaced) {
-            for (const cTSParticleColliderState &c : mColliders)
-                VirtualCall<void(__thiscall *)(void *, const void *, void *, void *, void *), 4>(
-                    c.mObject, c.mDescription, &mLocal, &mWorld, mColliderState.data() + c.mStateOffset);
+            for (const cTSParticleColliderState &c : mColliders) {
+                auto *const dst = reinterpret_cast<fx::EffectsTransform *>(mColliderState.data() + c.mStateOffset);
+                static_cast<common_system::cITSEffectsCollider *>(c.mObject)->CopyState(const_cast<cTSParticleCollider *>(c.mDescription),
+                                                                         &mLocal, &mWorld, dst);
+            }
             mCollidersPlaced = true;
         }
 
         cTSParticleBox &box = Box();
-        mBound[0] = mBound[1] = mBound[2] = FLT_MAX;
-        mBound[3] = mBound[4] = mBound[5] = -FLT_MAX;
+        mBound.mMin.x = mBound.mMin.y = mBound.mMin.z = FLT_MAX;
+        mBound.mMax.x = mBound.mMax.y = mBound.mMax.z = -FLT_MAX;
 
         Style style;
         if (high & 4)
@@ -211,23 +214,23 @@ void cTSParticlesEffect::AddToScene(void *stepArg, void *statsArg)
 
         if (!mFollowerSet) Emit(local);
 
-        if (!(mBound[0] > mBound[3])) {
+        if (!(mBound.mMin.x > mBound.mMax.x)) {
             const float f15 = Mul(Mul(Mul(mSizeScale, mMaxSize), mSpawnSize), kHalf);
             if (mMaxAlpha == 1.0f) {
-                mBound[0] = Sub(mBound[0], f15);
-                mBound[1] = Sub(mBound[1], f15);
-                mBound[2] = Sub(mBound[2], f15);
-                mBound[3] = Add(f15, mBound[3]);
-                mBound[4] = Add(f15, mBound[4]);
-                mBound[5] = Add(f15, mBound[5]);
+                mBound.mMin.x = Sub(mBound.mMin.x, f15);
+                mBound.mMin.y = Sub(mBound.mMin.y, f15);
+                mBound.mMin.z = Sub(mBound.mMin.z, f15);
+                mBound.mMax.x = Add(f15, mBound.mMax.x);
+                mBound.mMax.y = Add(f15, mBound.mMax.y);
+                mBound.mMax.z = Add(f15, mBound.mMax.z);
             } else {
                 const float f14 = Mul(f15, mMaxAlpha);
-                mBound[0] = Sub(mBound[0], f14);
-                mBound[1] = Sub(mBound[1], f14);
-                mBound[2] = Sub(mBound[2], f15);
-                mBound[3] = Add(f14, mBound[3]);
-                mBound[4] = Add(f14, mBound[4]);
-                mBound[5] = Add(f15, mBound[5]);
+                mBound.mMin.x = Sub(mBound.mMin.x, f14);
+                mBound.mMin.y = Sub(mBound.mMin.y, f14);
+                mBound.mMin.z = Sub(mBound.mMin.z, f15);
+                mBound.mMax.x = Add(f14, mBound.mMax.x);
+                mBound.mMax.y = Add(f14, mBound.mMax.y);
+                mBound.mMax.z = Add(f15, mBound.mMax.z);
             }
             box.Transform(&mWorld);
         }

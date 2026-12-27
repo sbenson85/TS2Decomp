@@ -86,10 +86,10 @@ Side OurSide()
 {
     alignas(8) uint8_t service[kSize], mt[8];
     auto *s = SSA::Construct(service, nullptr, 1, 2);
-    auto *m = MTA::Construct(mt, nullptr);
+    auto *m = MTA::Construct(mt);
     Side side{*reinterpret_cast<void **>(service), *reinterpret_cast<void **>(service + 4), *reinterpret_cast<void **>(mt)};
     SSA::Destruct(s, nullptr);
-    MTA::Destruct(m, nullptr);
+    MTA::Destruct(m);
     return side;
 }
 
@@ -171,7 +171,7 @@ DIFF_TEST(RZSystemService_Construct, 0x1b9584)
         case 0: ra = ctx.Original<void *(__thiscall *)(void *, uint32_t, int32_t)>(0x1b9584)(a, id, priority);
                 rb = SSA::Construct(b, nullptr, id, priority); break;
         case 1: ra = ctor2(a, id, priority, tick); rb = SSA::ConstructWithTickPriority(b, nullptr, id, priority, tick); break;
-        default: ra = ctorMT(a); rb = MTA::Construct(b, nullptr); size = 8; break;
+        default: ra = ctorMT(a); rb = MTA::Construct(b); size = 8; break;
         }
         ++ctx.cases;
         Image na = Norm(a, w.game, size), nb = Norm(b, w.ours, size);
@@ -191,7 +191,7 @@ DIFF_TEST(RZSystemService_Destructors, 0x1b961a)
         uint8_t *a = Alloc(), *b = Alloc();
         Fill(a, rng); std::memcpy(b, a, kSize);
         uint32_t id = rng(); int32_t priority = static_cast<int32_t>(rng());
-        if (mt) { ctx.Original<void *(__thiscall *)(void *)>(0x1b9078)(a); MTA::Construct(b, nullptr); }
+        if (mt) { ctx.Original<void *(__thiscall *)(void *)>(0x1b9078)(a); MTA::Construct(b); }
         else { w.Original(a, id, priority); w.Ours(b, id, priority); }
         void *faceA = mt ? a : a + 4, *faceB = mt ? b : b + 4;
         void *ra, *rb; unsigned freesA, freesB; void *freedA, *freedB; size_t sizeA, sizeB;
@@ -231,7 +231,7 @@ DIFF_TEST(RZSystemService_RefCount, 0x1b9650)
         uint8_t *a = Alloc(), *b = Alloc();
         Fill(a, rng); std::memcpy(b, a, kSize);
         uint32_t id = rng(); int32_t priority = static_cast<int32_t>(rng());
-        if (c.kind) { ctx.Original<void *(__thiscall *)(void *)>(0x1b9078)(a); MTA::Construct(b, nullptr); }
+        if (c.kind) { ctx.Original<void *(__thiscall *)(void *)>(0x1b9078)(a); MTA::Construct(b); }
         else { w.Original(a, id, priority); w.Ours(b, id, priority); }
         uint32_t count = Count(rng, i / 13);
         uint8_t *countA = a + (c.kind ? 4 : 8), *countB = b + (c.kind ? 4 : 8);
@@ -389,11 +389,11 @@ DIFF_TEST(RZSystemService_Adapters, 0x1b9517)
                     }
                 } else {
                     switch (kind) {
-                    case kMTRelease: r = MTA::Release(mtPtr(p), nullptr); break;
-                    case kMTRemoveRef: r = MTA::RemoveRef(mtPtr(p), nullptr); break;
-                    case kMTDestruct: MTA::Destruct(mtPtr(p), nullptr); break;
+                    case kMTRelease: r = MTA::Release(mtPtr(p)); break;
+                    case kMTRemoveRef: r = MTA::RemoveRef(mtPtr(p)); break;
+                    case kMTDestruct: MTA::Destruct(mtPtr(p)); break;
                     case kMTDeleting: r = uint32_t(reinterpret_cast<uint8_t *>(MTA::DeletingDestructor(mtPtr(p), nullptr, flags)) - p); break;
-                    case kMTConstruct: r = uint32_t(reinterpret_cast<uint8_t *>(MTA::Construct(p, nullptr)) - p); break;
+                    case kMTConstruct: r = uint32_t(reinterpret_cast<uint8_t *>(MTA::Construct(p)) - p); break;
                     case kSSConstruct: r = uint32_t(reinterpret_cast<uint8_t *>(SSA::Construct(p, nullptr, id, priority)) - p); break;
                     case kSSConstruct3:
                         r = uint32_t(reinterpret_cast<uint8_t *>(SSA::ConstructWithTickPriority(p, nullptr, id, priority, tick)) - p);

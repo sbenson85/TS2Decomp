@@ -1,9 +1,12 @@
 #pragma once
+#include "app/ExceptionReporter.h"
 #include "gz/CommandParser.h"
 #include "game/owned.h"
+#include "gz/GraphicsError.h"
 #include "rz/RZAutoRef.h"
 #include "rz/cRZCmdLine.h"
 
+#include <cstddef>
 #include <cstdint>
 
 // The top of the start-up path (RVAs 1.18.0.187, docs/startup-map.md sections 3 and 4.3): the pieces
@@ -19,30 +22,31 @@
 
 // The exceptions RunFrameworkGuarded catches. Named as in the game: the catch matches by decorated
 // name, so exceptions thrown by game code reach these handlers and ours reach the game's.
-// cError's vtable (owned static: the image's in the hooked game; our ts2_own_vt_d9cd70, defined with its one slot in
-// src/misc/SmallVirtuals.cpp, aliased in an image-free build). cGraphicSystemDX and cDeviceDX throw a cError carrying it.
-TS2_OWNED_STATIC(const OwnedVTable, d9cd70);
-
-namespace nGZGraphic4 {
-// Only the layout the handler reads: the game's cError is a cIGZExceptionBase (vtable pointer, here a
-// plain field, see CommandParser.h) followed by an error code (+4). Its real size is not known;
-// nothing here copies or builds one except tests.
-class cError : public cIGZExceptionBase {
-public:
-    int32_t mCode; // +4 which message to show
-};
-static_assert(offsetof(cError, mCode) == 4, "cError layout");
-} // namespace nGZGraphic4
+// nGZGraphic4::cError is in gz/GraphicsError.h.
 
 namespace nRZGraphic4 {
-// A Direct3D failure: its vtable slot 0 gives the error value the handler formats.
+// A Direct3D failure: its vtable slot 0 gives the error value the handler formats; the HRESULT follows.
 class cD3DException {
 public:
-    const void *mVTable; // +0 slot 0: uint32_t (__thiscall) the error value
+    explicit cD3DException(int32_t result = 0) : mResult(result) {}
+    virtual uint32_t GetError() const { return static_cast<uint32_t>(mResult); }
+
+    int32_t mResult = 0; // +4: the failing HRESULT (what cDeviceDX::PresentFrame answers)
 };
+static_assert(sizeof(cD3DException) == 8 && offsetof(cD3DException, mResult) == 4, "nRZGraphic4::cD3DException layout");
 } // namespace nRZGraphic4
 
+// Game message strings (cRZString statics built before WinMain runs).
+TS2_OWNED_STATIC(cRZString, 10fda54);
+TS2_OWNED_STATIC(cRZString, 10fda74);
+TS2_OWNED_STATIC(cRZString, 10fda94);
+TS2_OWNED_STATIC(cRZString, 10fdab4);
+TS2_OWNED_STATIC(cRZString, 10fdad4);
+TS2_OWNED_STATIC(cRZString, 10fdaf4);
+
 namespace winmain {
+
+inline cRZString &AppCaptionString() { return ts2_rva_10fda54; }
 
 // 0xc27b04 (__cdecl, buffer, size in characters): the directory of the program. Reads the module
 // path into `buffer` (GetModuleFileNameW(0, buffer, size)). When that fails (0 characters) or fills
@@ -69,15 +73,12 @@ uint32_t __cdecl SetGlobalApp(void *app);
 // (slot 1); the second is a tail call and its result is returned.
 uint32_t __cdecl SetGlobalFramework(void *framework);
 
-// 0x1bbb09 (__thiscall, no arguments): the byte at +0x19b of the exception reporter. RunApp reads it
-// to decide whether to run the framework under the reporter's guard. The byte itself is returned.
-uint8_t __fastcall ExceptionHandlingEnabled(const void *self, void *edx);
-
-// 0xc2ccb6 (__thiscall, no arguments; `this` is the holder): clears *this, then asks the service
-// object (g_Framework) through slot 5 for the service with id 0xfb6372ee, interface 0xbb6377fa. The
-// service is stored in *this. Returns this. It is the object whose slot 40 gives the window to own
-// message boxes.
-RZAutoRef *__fastcall AcquireWindowOwner(RZAutoRef *holder, void *edx);
+struct WinMainAdapters {
+    static uint8_t __fastcall ExceptionHandlingEnabled(const appbase::ExceptionReporterObject *self, void *edx);
+    static RZAutoRef *__fastcall AcquireWindowOwner(RZAutoRef *holder, void *edx);
+};
+inline constexpr auto ExceptionHandlingEnabled = &WinMainAdapters::ExceptionHandlingEnabled;
+inline constexpr auto AcquireWindowOwner = &WinMainAdapters::AcquireWindowOwner;
 
 // 0xc2da5a (__cdecl, text, caption): shows an error box. Both texts are copied, every U+200B (the
 // zero-width space, 3 bytes in UTF-8) is cut out of each, and both are converted to the system code

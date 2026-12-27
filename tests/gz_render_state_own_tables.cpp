@@ -1,75 +1,89 @@
-// Differential test for the device state commands' own vtables (lane VU, src/gz/RenderStates.cpp): cStateHeader 0xd9c594,
-// cClippingState 0xd9c5e8, cDepthRangeState 0xd9c5dc, cRenderTargetsState 0xd9ff54 and cViewportState 0xd9c5d0, what an
-// image-free program stores in place of the image's tables (standalone/owned_statics.cpp aliases the owned statics to
-// them).
-//
-// Slot for slot, as tests/sg_lod_levels_own_tables.cpp does: every image entry that is hooked is ours exactly when ours is
-// what that hook installs (slot 0 the folded deleting destructors 0x14c870 / 0x14c620 / 0x14c650 / 0x186480 / 0x14c900;
-// slot 1 CloneInto 0x14e920 / 0x14e9b0 / 0x1864b0 / 0x14ea10); cStateHeader's slot 1 is the image's _purecall, ours our
-// CRT's. Then dispatch on whole tables: a random state with the image's table through the image's slots, the same state
-// with our table through ours, CloneInto's destinations and the deleting destructor's result, frees and surviving bytes
-// compared. The owned statics themselves resolve to the image's tables in the hooked build: checked too.
+// Differential test for the device state commands' compiler vtables (src/gz/RenderStates.h): what our objects carry in
+// place of the image's tables. Dispatch on whole tables: a random state with the image's table through the image's slots,
+// the same state with our table through ours (slot 0 our compiler's deleting destructor, slot 1 CloneInto), CloneInto's
+// destinations and the deleting destructor's result, frees and surviving bytes compared (the vtable word as a pair).
+// cStateHeader's slot 1 is the image's _purecall, ours our CRT's. Each image slot's hook must be the adapter expected
+// here (RenderStateAdapters), which covers a game-built state reaching the code under test.
+// Not checked (dropped with the hand-built tables): that an owned static for the table equals the image's table. The
+// states are compiler classes now, so there is no owned table object; the dispatch comparison above stands for it.
 #include "difftest.h"
 #include "free_recorder.h"
 
+#include "game/game.h" // GameAddress: the image's tables
+#include "gz/RenderStateAdapters.h"
 #include "gz/RenderStates.h"
 #include "hook/hooks.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <random>
 
-extern "C" const void *ts2_own_vt_d9c594[2];
-extern "C" const void *ts2_own_vt_d9c5e8[2];
-extern "C" const void *ts2_own_vt_d9c5dc[2];
-extern "C" const void *ts2_own_vt_d9ff54[2];
-extern "C" const void *ts2_own_vt_d9c5d0[2];
 extern "C" int __cdecl _purecall();
 
 using namespace nGZGraphic4;
 
 namespace {
 
-uint32_t P(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-const HookSpec *HookAt(uint32_t rva)
-{
-    for (const HookSpec *h : RegisteredHooks())
-        if (h->rva == rva) return h;
-    return nullptr;
-}
-
-// Slot for slot against the hooks; `pureSlot1` for cStateHeader (the image's _purecall, ours the CRT's).
-void CheckSlots(difftest::Context &ctx, uint32_t vtable, const void *const *ours, const void *owned, bool pureSlot1)
-{
-    const uint32_t base = P(GameAddress<void>(0));
-    const uint32_t *image = GameAddress<uint32_t>(vtable);
-    ++ctx.cases;
-    if (owned != image) ctx.Fail("0x%x: the owned static is %p, not the image's table %p", vtable, owned, image);
-    for (size_t i = 0; i < 2; ++i) {
-        ++ctx.cases;
-        if (i == 1 && pureSlot1) {
-            if (ours[i] != reinterpret_cast<const void *>(&_purecall)) ctx.Fail("0x%x slot 1: not _purecall", vtable);
-            continue;
-        }
-        const HookSpec *h = HookAt(image[i] - base);
-        if (!h) ctx.Fail("0x%x slot %zu: the image's entry %x is not hooked", vtable, i, image[i] - base);
-        else if (h->replacement != ours[i])
-            ctx.Fail("0x%x slot %zu: ours is %p, the hook of %x installs %p", vtable, i, ours[i], image[i] - base,
-                     h->replacement);
-    }
-}
-
 void Fill(std::mt19937 &rng, uint8_t *p, size_t n)
 {
     for (size_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(rng());
 }
 
+// Slot 0's bodies are folded by state size: the adapter the hook table names for a state of `size` bytes.
+template <class State> void *Deleting() { return reinterpret_cast<void *>(&RenderStateAdapters::DeletingDestructor<State>); }
+void *ExpectedDeleting(size_t size)
+{
+    const struct {
+        size_t size;
+        void *adapter;
+    } kFamilies[] = {
+        {sizeof(cStateHeader), Deleting<cStateHeader>()},
+        {sizeof(cAlphaBlendState), Deleting<cAlphaBlendState>()},
+        {sizeof(cDepthRangeState), Deleting<cDepthRangeState>()},
+        {sizeof(cStencilFunctionState), Deleting<cStencilFunctionState>()},
+        {sizeof(cTextureBlendState), Deleting<cTextureBlendState>()},
+        {sizeof(cRenderTargetsState), Deleting<cRenderTargetsState>()},
+        {sizeof(cViewportState), Deleting<cViewportState>()},
+        {sizeof(cFogState), Deleting<cFogState>()},
+        {sizeof(cFFMaterial), Deleting<cFFMaterial>()},
+        {sizeof(cFFLight), Deleting<cFFLight>()},
+    };
+    for (const auto &f : kFamilies)
+        if (f.size == size) return f.adapter;
+    return nullptr;
+}
+
+// A state the game built carries the image's table, so every slot of it must be hooked with the adapter expected
+// (a null second expectation: cStateHeader's slot 1, the image's _purecall).
+void CheckImageSlotsHooked(difftest::Context &ctx, uint32_t vtable, void *slot0, void *slot1)
+{
+    const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0)));
+    const uint32_t *image = GameAddress<uint32_t>(vtable);
+    void *const expected[2] = {slot0, slot1};
+    for (size_t i = 0; i < (slot1 ? 2u : 1u); ++i) {
+        const void *replacement = nullptr;
+        for (const HookSpec *h : RegisteredHooks())
+            if (h->rva == image[i] - base) replacement = h->replacement;
+        ++ctx.cases;
+        if (!expected[i] || replacement != expected[i])
+            ctx.Fail("0x%x slot %zu: the image's entry %x is hooked with %p, expected %p", vtable, i, image[i] - base,
+                     replacement, expected[i]);
+    }
+}
+
 // Dispatch on whole tables: CloneInto (slot 1) and the deleting destructor (slot 0, flags 0, 1 and random) through the
 // image's table on one side and ours on the other, on the same random state (its vtable word set to the table used).
-template <class State> void CheckDispatch(difftest::Context &ctx, const void *const *ours, uint32_t seed)
+template <class State> void CheckDispatch(difftest::Context &ctx, uint32_t seed)
 {
+    CheckImageSlotsHooked(ctx, State::kVTable, ExpectedDeleting(sizeof(State)),
+                          reinterpret_cast<void *>(&RenderStateAdapters::CloneInto<State>));
+    const void *const *ours = vtpair::OurTable(State::kVTable);
+    if (!ours) {
+        ctx.Fail("0x%x: no vtable pair", State::kVTable);
+        return;
+    }
     constexpr size_t n = sizeof(State);
     constexpr size_t kSlack = 16;
     const void *const *image = GameAddress<const void *const>(State::kVTable);
@@ -88,7 +102,7 @@ template <class State> void CheckDispatch(difftest::Context &ctx, const void *co
             reinterpret_cast<Clone>(tables[side][1])(src[side], dst[side]);
         }
         ++ctx.cases;
-        if (std::memcmp(dst[0], dst[1], n + kSlack) != 0) {
+        if (!vtpair::SameBytes(dst[0], dst[1], n + kSlack)) {
             ctx.Fail("0x%x case %d: CloneInto through the tables differs", State::kVTable, i);
             return;
         }
@@ -113,7 +127,7 @@ template <class State> void CheckDispatch(difftest::Context &ctx, const void *co
         }
         ++ctx.cases;
         bool same = results[0] == blocks[0] && results[1] == blocks[1] && freed[0] == freed[1] && frees[0] == frees[1];
-        if (same && !freed[0]) same = std::memcmp(blocks[0], blocks[1], n) == 0;
+        if (same && !freed[0]) same = vtpair::SameBytes(blocks[0], blocks[1], n);
         for (int side = 0; side < 2; ++side)
             if (!freed[side]) ::operator delete(blocks[side]);
         if (!same) {
@@ -127,7 +141,13 @@ template <class State> void CheckDispatch(difftest::Context &ctx, const void *co
 
 DIFF_TEST(RenderStates_OwnTable_cStateHeader, 0xd9c594)
 {
-    CheckSlots(ctx, cStateHeader::kVTable, ts2_own_vt_d9c594, cStateHeader::VTable(), true);
+    const void *const *ours = vtpair::OurTable(cStateHeader::kVTable);
+    ++ctx.cases;
+    if (!ours || ours[1] != reinterpret_cast<const void *>(&_purecall)) {
+        ctx.Fail("cStateHeader: no pair, or slot 1 is not _purecall");
+        return;
+    }
+    CheckImageSlotsHooked(ctx, cStateHeader::kVTable, ExpectedDeleting(sizeof(cStateHeader)), nullptr);
     // Slot 0 only (slot 1 is pure): the destructor through each table, flags 0 (the block survives) and 1.
     using Delete = void *(__thiscall *)(void *, uint32_t);
     const void *const *image = GameAddress<const void *const>(cStateHeader::kVTable);
@@ -139,39 +159,64 @@ DIFF_TEST(RenderStates_OwnTable_cStateHeader, 0xd9c594)
             blocks[side] = static_cast<uint8_t *>(::operator new(8));
             std::memset(blocks[side], 0x5a, 8);
             difftest::FreeRecorder rec;
-            results[side] = reinterpret_cast<Delete>((side ? ts2_own_vt_d9c594 : image)[0])(blocks[side], flags);
+            results[side] = reinterpret_cast<Delete>((side ? ours : image)[0])(blocks[side], flags);
             rec.Stop();
             freed[side] = rec.Freed(blocks[side]);
         }
         ++ctx.cases;
         if (results[0] != blocks[0] || results[1] != blocks[1] || freed[0] != freed[1] ||
-            (!freed[0] && std::memcmp(blocks[0], blocks[1], 8) != 0))
+            (!freed[0] && !vtpair::SameBytes(blocks[0], blocks[1], 8)))
             ctx.Fail("cStateHeader flags %u: the deleting destructors through the tables differ", flags);
         for (int side = 0; side < 2; ++side)
             if (!freed[side]) ::operator delete(blocks[side]);
     }
 }
 
-DIFF_TEST(RenderStates_OwnTable_cClippingState, 0xd9c5e8)
+DIFF_TEST(RenderStates_OwnTable_cAlphaBlendState, 0xd9c5f4) { CheckDispatch<cAlphaBlendState>(ctx, 0xd9c5f4); }
+DIFF_TEST(RenderStates_OwnTable_cAlphaTestFunction, 0xd9c60c) { CheckDispatch<cAlphaTestFunction>(ctx, 0xd9c60c); }
+DIFF_TEST(RenderStates_OwnTable_cAlphaTestState, 0xd9c600) { CheckDispatch<cAlphaTestState>(ctx, 0xd9c600); }
+DIFF_TEST(RenderStates_OwnTable_cClippingState, 0xd9c5e8) { CheckDispatch<cClippingState>(ctx, 0xd9c5e8); }
+DIFF_TEST(RenderStates_OwnTable_cColorScalarState, 0xd9c624) { CheckDispatch<cColorScalarState>(ctx, 0xd9c624); }
+DIFF_TEST(RenderStates_OwnTable_cColorWriteEnableState, 0xda00dc) { CheckDispatch<cColorWriteEnableState>(ctx, 0xda00dc); }
+DIFF_TEST(RenderStates_OwnTable_cCullModeState, 0xd9c5c4) { CheckDispatch<cCullModeState>(ctx, 0xd9c5c4); }
+DIFF_TEST(RenderStates_OwnTable_cDepthTestFunction, 0xda0504) { CheckDispatch<cDepthTestFunction>(ctx, 0xda0504); }
+DIFF_TEST(RenderStates_OwnTable_cDepthTestState, 0xd9c5b8) { CheckDispatch<cDepthTestState>(ctx, 0xd9c5b8); }
+DIFF_TEST(RenderStates_OwnTable_cFFLightingState, 0xda0224) { CheckDispatch<cFFLightingState>(ctx, 0xda0224); }
+DIFF_TEST(RenderStates_OwnTable_cFillModeState, 0xda00c4) { CheckDispatch<cFillModeState>(ctx, 0xda00c4); }
+DIFF_TEST(RenderStates_OwnTable_cShadingState, 0xda00d0) { CheckDispatch<cShadingState>(ctx, 0xda00d0); }
+DIFF_TEST(RenderStates_OwnTable_cSpecularAddState, 0xda0704) { CheckDispatch<cSpecularAddState>(ctx, 0xda0704); }
+DIFF_TEST(RenderStates_OwnTable_cStencilOperationState, 0xda05d4) { CheckDispatch<cStencilOperationState>(ctx, 0xda05d4); }
+DIFF_TEST(RenderStates_OwnTable_cTexCoordInterpolationState, 0xda092c) { CheckDispatch<cTexCoordInterpolationState>(ctx, 0xda092c); }
+DIFF_TEST(RenderStates_OwnTable_cDepthRangeState, 0xd9c5dc) { CheckDispatch<cDepthRangeState>(ctx, 0xd9c5dc); }
+DIFF_TEST(RenderStates_OwnTable_cFFPerVertexColorState, 0xda0254) { CheckDispatch<cFFPerVertexColorState>(ctx, 0xda0254); }
+DIFF_TEST(RenderStates_OwnTable_cFFTextureCoordsSourceState, 0xda0260) { CheckDispatch<cFFTextureCoordsSourceState>(ctx, 0xda0260); }
+DIFF_TEST(RenderStates_OwnTable_cFFTextureTransformTypeState, 0xda0278) { CheckDispatch<cFFTextureTransformTypeState>(ctx, 0xda0278); }
+DIFF_TEST(RenderStates_OwnTable_cStencilState, 0xda05bc) { CheckDispatch<cStencilState>(ctx, 0xda05bc); }
+DIFF_TEST(RenderStates_OwnTable_cTextureAddressingState, 0xd9c630) { CheckDispatch<cTextureAddressingState>(ctx, 0xd9c630); }
+DIFF_TEST(RenderStates_OwnTable_cStencilFunctionState, 0xda05c8) { CheckDispatch<cStencilFunctionState>(ctx, 0xda05c8); }
+DIFF_TEST(RenderStates_OwnTable_cTextureFilterState, 0xd9c63c) { CheckDispatch<cTextureFilterState>(ctx, 0xd9c63c); }
+DIFF_TEST(RenderStates_OwnTable_cTextureMipFilterState, 0xd9c648) { CheckDispatch<cTextureMipFilterState>(ctx, 0xd9c648); }
+DIFF_TEST(RenderStates_OwnTable_cFFEnabledLights, 0xda023c) { CheckDispatch<cFFEnabledLights>(ctx, 0xda023c); }
+DIFF_TEST(RenderStates_OwnTable_cTextureBlendState, 0xd9c618) { CheckDispatch<cTextureBlendState>(ctx, 0xd9c618); }
+DIFF_TEST(RenderStates_OwnTable_cRenderTargetsState, 0xd9ff54) { CheckDispatch<cRenderTargetsState>(ctx, 0xd9ff54); }
+DIFF_TEST(RenderStates_OwnTable_cScissorTestState, 0xd9ff60) { CheckDispatch<cScissorTestState>(ctx, 0xd9ff60); }
+DIFF_TEST(RenderStates_OwnTable_cViewportState, 0xd9c5d0) { CheckDispatch<cViewportState>(ctx, 0xd9c5d0); }
+DIFF_TEST(RenderStates_OwnTable_cFogState, 0xda00e8) { CheckDispatch<cFogState>(ctx, 0xda00e8); }
+DIFF_TEST(RenderStates_OwnTable_cFFMaterial, 0xda0248) { CheckDispatch<cFFMaterial>(ctx, 0xda0248); }
+DIFF_TEST(RenderStates_OwnTable_cFFTextureMatrixState, 0xda026c) { CheckDispatch<cFFTextureMatrixState>(ctx, 0xda026c); }
+DIFF_TEST(RenderStates_OwnTable_cFFLight, 0xda0230) { CheckDispatch<cFFLight>(ctx, 0xda0230); }
+
+// Every registered vtable pair is reachable: none hidden by another entry with the same game table (cTargetsCommand,
+// DynamicScissor and DynamicViewport share a render state's).
+DIFF_TEST(RenderStates_VtPairsReachable, 0xd9ff60)
 {
-    CheckSlots(ctx, cClippingState::kVTable, ts2_own_vt_d9c5e8, cClippingState::VTable(), false);
-    CheckDispatch<cClippingState>(ctx, ts2_own_vt_d9c5e8, 1);
+    size_t count = 0;
+    const vtpair::Pair *pairs = vtpair::Pairs(count);
+    for (size_t i = 0; i < count; ++i) {
+        ++ctx.cases;
+        if (vtpair::ToGame(pairs[i].ours) != pairs[i].game ||
+            !vtpair::IsTableOf(pairs[i].ours, vtpair::Side::Ours, pairs[i].gameRva))
+            ctx.Fail("%s: the pair of game table 0x%x is shadowed", pairs[i].name, pairs[i].gameRva);
+    }
 }
 
-DIFF_TEST(RenderStates_OwnTable_cDepthRangeState, 0xd9c5dc)
-{
-    CheckSlots(ctx, cDepthRangeState::kVTable, ts2_own_vt_d9c5dc, cDepthRangeState::VTable(), false);
-    CheckDispatch<cDepthRangeState>(ctx, ts2_own_vt_d9c5dc, 2);
-}
-
-DIFF_TEST(RenderStates_OwnTable_cRenderTargetsState, 0xd9ff54)
-{
-    CheckSlots(ctx, cRenderTargetsState::kVTable, ts2_own_vt_d9ff54, cRenderTargetsState::VTable(), false);
-    CheckDispatch<cRenderTargetsState>(ctx, ts2_own_vt_d9ff54, 3);
-}
-
-DIFF_TEST(RenderStates_OwnTable_cViewportState, 0xd9c5d0)
-{
-    CheckSlots(ctx, cViewportState::kVTable, ts2_own_vt_d9c5d0, cViewportState::VTable(), false);
-    CheckDispatch<cViewportState>(ctx, ts2_own_vt_d9c5d0, 4);
-}

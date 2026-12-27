@@ -2,12 +2,13 @@
 // constructor, the copy, the destructor, SetSize, the accessors, the colour setters, the three collectors, Reset and
 // Mark. Each case builds the same grid on both sides from a seed (random scalars, cells, links, light cells, levels and
 // spare capacity) on a block filled alike, runs the image's function on one and ours on the other, and compares the
-// grid: its first 0x50 bytes (the vtable word included), each vector's size, capacity and elements, +0x68, the level
+// grid: its first 0x50 bytes (the vtable word as set or not: the two sides' vtables are the vt_pairs test's), each vector's size, capacity and elements, +0x68, the level
 // set's tree (each node's value and colour, in shape) and +0x80. The game's operator new / delete go to ours, so either
 // side frees the other's blocks; the destructor and constructor compare the heap traffic (difftest::AllocationCounter).
 #include "sg_floor_color_grid.h"
 
 #include "sg/cLightMapManager.h"
+#include "vt_pairs.h"
 
 using namespace floorfx;
 
@@ -36,7 +37,7 @@ DIFF_TEST(sg_floor_color_grid_life, 0x4056d0)
         }
         {
             difftest::AllocationCounter count;
-            r[1] = cFloorColorGrid::Construct(s[1].bytes, nullptr);
+            r[1] = new (s[1].bytes) cFloorColorGrid;
             count.Stop();
             blocks[1] = count.Blocks();
             bytes[1] = count.Bytes();
@@ -47,25 +48,25 @@ DIFF_TEST(sg_floor_color_grid_life, 0x4056d0)
         if (blocks[0] != blocks[1] || bytes[0] != bytes[1])
             ctx.Fail("construct seed %u: heap %lld / %lld vs %lld / %lld", seed, blocks[0], bytes[0], blocks[1], bytes[1]);
         Compare(ctx, "construct", seed, Dump(*s[0].Get()), Dump(*s[1].Get()));
-        for (auto &st : s) cFloorColorGrid::Destroy(st.Get(), nullptr);
+        for (auto &st : s) st.Get()->cFloorColorGrid::~cFloorColorGrid();
     }
 
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Shape shape;
         shape.key = int16_t(seed % 5) - 1;
         Storage source(seed);
-        cFloorColorGrid::Construct(source.bytes, nullptr);
+        new (source.bytes) cFloorColorGrid;
         Fill(*source.Get(), seed, shape);
         const Blob before = Dump(*source.Get());
         Storage s[2]{Storage(seed + 7), Storage(seed + 7)};
         void *r0 = copy(s[0].bytes, source.Get());
-        void *r1 = cFloorColorGrid::CopyConstruct(s[1].bytes, nullptr, source.Get());
+        void *r1 = new (s[1].bytes) cFloorColorGrid(*source.Get());
         ++ctx.cases;
         if (r0 != s[0].bytes || r1 != s[1].bytes) ctx.Fail("copy seed %u: returns", seed);
         Compare(ctx, "copy", seed, Dump(*s[0].Get()), Dump(*s[1].Get()));
         Compare(ctx, "copy source", seed, before, Dump(*source.Get()));
-        for (auto &st : s) cFloorColorGrid::Destroy(st.Get(), nullptr);
-        cFloorColorGrid::Destroy(source.Get(), nullptr);
+        for (auto &st : s) st.Get()->cFloorColorGrid::~cFloorColorGrid();
+        source.Get()->cFloorColorGrid::~cFloorColorGrid();
     }
 
     // The destructor: on grids built alike, the vtable word junk first; it is stored again, and the same blocks go.
@@ -76,14 +77,14 @@ DIFF_TEST(sg_floor_color_grid_life, 0x4056d0)
         long long blocks[2], bytes[2];
         size_t frees[2];
         for (int side = 0; side < 2; ++side) {
-            cFloorColorGrid::Construct(s[side].bytes, nullptr);
+            new (s[side].bytes) cFloorColorGrid;
             Fill(*s[side].Get(), seed, shape);
             std::memcpy(s[side].bytes, &junk, 4);
             difftest::AllocationCounter count;
             if (side == 0)
                 destroy(s[side].bytes);
             else
-                cFloorColorGrid::Destroy(s[side].Get(), nullptr);
+                s[side].Get()->cFloorColorGrid::~cFloorColorGrid();
             count.Stop();
             blocks[side] = count.Blocks();
             bytes[side] = count.Bytes();
@@ -93,7 +94,8 @@ DIFF_TEST(sg_floor_color_grid_life, 0x4056d0)
         std::memcpy(&vt[0], s[0].bytes, 4);
         std::memcpy(&vt[1], s[1].bytes, 4);
         ++ctx.cases;
-        if (vt[0] != vt[1] || vt[0] == junk) ctx.Fail("destroy seed %u: vtable word %#x vs %#x", seed, vt[0], vt[1]);
+        if (vt[0] == junk || vt[1] == junk || !vt[0] || !vt[1] || vtpair::ToGame(vt[1]) != vt[0])
+            ctx.Fail("destroy seed %u: vtable word %#x vs %#x", seed, vt[0], vt[1]);
         ++ctx.cases;
         if (blocks[0] != blocks[1] || bytes[0] != bytes[1] || frees[0] != frees[1])
             ctx.Fail("destroy seed %u: heap %lld / %lld / %zu vs %lld / %lld / %zu", seed, blocks[0], bytes[0], frees[0],
@@ -124,14 +126,14 @@ DIFF_TEST(sg_floor_color_grid_deleting, 0x3c4870)
             block[side] = ::operator new(sizeof(cFloorColorGrid));
             std::mt19937 g(seed);
             RandomBytes(block[side], sizeof(cFloorColorGrid), g);
-            cFloorColorGrid::Construct(block[side], nullptr);
+            new (block[side]) cFloorColorGrid;
             Fill(*static_cast<cFloorColorGrid *>(block[side]), seed, shape);
             std::memcpy(block[side], &junk, 4);
             difftest::AllocationCounter count;
             if (side == 0)
                 r[side] = deleting(block[side], flags);
             else
-                r[side] = static_cast<cFloorColorGrid *>(block[side])->DeletingDestructor(flags);
+                r[side] = nTSSG::cFloorColorGridAdapters::DeletingDestructor(static_cast<cFloorColorGrid *>(block[side]), nullptr, flags);
             count.Stop();
             blocks[side] = count.Blocks();
             bytes[side] = count.Bytes();
@@ -144,7 +146,8 @@ DIFF_TEST(sg_floor_color_grid_deleting, 0x3c4870)
         ++ctx.cases;
         if (r[0] != block[0] || r[1] != block[1]) ctx.Fail("deleting seed %u flags %#x: returns", seed, flags);
         ++ctx.cases;
-        if (!(flags & 1) && (vt[0] != vt[1] || vt[0] == junk))
+        if (!(flags & 1) &&
+            (vt[0] == junk || vt[1] == junk || !vt[0] || !vt[1] || vtpair::ToGame(vt[1]) != vt[0]))
             ctx.Fail("deleting seed %u flags %#x: vtable word %#x vs %#x", seed, flags, vt[0], vt[1]);
         ++ctx.cases;
         if (blocks[0] != blocks[1] || bytes[0] != bytes[1] || frees[0] != frees[1])
@@ -383,7 +386,7 @@ DIFF_TEST(sg_floor_color_grid_neighbour, 0x4087e0)
         Shape shape;
         shape.lightable = true;
         Storage s(seed);
-        cFloorColorGrid::Construct(s.bytes, nullptr);
+        new (s.bytes) cFloorColorGrid;
         Fill(*s.Get(), seed, shape);
         cFloorColorGrid *const g = s.Get();
         std::mt19937 gen(seed ^ 0x4e16);
@@ -397,7 +400,7 @@ DIFF_TEST(sg_floor_color_grid_neighbour, 0x4087e0)
             if (a != b)
                 ctx.Fail("NeighbourSample seed %u: (%d, %d) dir %u first %#x: %p vs %p", seed, x, y, dir, first, a, b);
         }
-        cFloorColorGrid::Destroy(g, nullptr);
+        g->cFloorColorGrid::~cFloorColorGrid();
     }
 }
 
@@ -647,7 +650,7 @@ void Touch(cFloorColorGrid *a, cFloorColorGrid *b, std::mt19937 &gen)
 DIFF_TEST(sg_floor_color_grid_shade_lights, 0x4060d0)
 {
     Fixture fixture;
-    shape::CodePatch restart{0x1c95ecu, shape::CodeOf(&StandRestart)};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &StandRestart};
     using Fn = void(__thiscall *)(void *, void *, float);
     using Pass = void(__thiscall *)(void *);
     const uint32_t kRvas[] = {0x4060d0, 0x406300};
@@ -688,3 +691,16 @@ DIFF_TEST(sg_floor_color_grid_shade_lights, 0x4060d0)
         }
     }
 }
+
+// ---- the vtable ----
+
+// The compiler's vtable stands for the image's 0xdbeb74 (one slot, the scalar deleting destructor 0x3c4870).
+extern "C" const uint8_t ts2_cFloorColorGrid_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cFloorColorGrid_vftable=??_7cFloorColorGrid@nTSSG@@6B@")
+
+namespace {
+const vtpair::Entry kPairs[] = {
+    {"cFloorColorGrid", 0xdbeb74, [] { return static_cast<const void *>(&ts2_cFloorColorGrid_vftable); }},
+};
+REGISTER_VT_PAIRS(kPairs);
+} // namespace

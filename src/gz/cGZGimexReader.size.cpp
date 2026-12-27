@@ -5,7 +5,7 @@
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZDBSerialRecordAsIGZFile.h"
 #include "ifaces/cIGZFile.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZFileName.h"
 #include "rz/cRZString.h"
 
@@ -19,10 +19,6 @@ constexpr uint32_t kAccessRead = 1;
 constexpr uint32_t kAccessWrite = 2;
 constexpr int32_t kFirstFormat = 1; // the probe's rows, from the first after the null codec to gimex::kRows
 
-cIGZCOM *GZCOM()
-{
-    return static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-}
 
 // Holds the Gimex lock for the scope.
 struct GimexLock {
@@ -32,37 +28,15 @@ struct GimexLock {
     ~GimexLock() { gimex::Unlock(); }
 };
 
-// A cRZString local built from a cIGZString (0x144f2a), destroyed at scope end.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    explicit LocalString(const cIGZString &text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
-// A cRZFileName local (0x1c7ef4 / 0x1c0eb2).
-struct LocalFileName {
-    union {
-        cRZFileName f;
-    };
-    explicit LocalFileName(const cRZString &path) { f.Construct(&path); }
-    ~LocalFileName() { f.Destruct(); }
-    LocalFileName(const LocalFileName &) = delete;
-    LocalFileName &operator=(const LocalFileName &) = delete;
-};
-
 // Both classes' kByExtension step: the stream's path (cIGZFile slot 25) split, and its extension looked up under the
 // lock. True and *format the matched (current) format when one matched; *format untouched otherwise.
 bool FormatOfPath(ifaces::cIGZFile *stream, int32_t *format)
 {
-    LocalString path(*static_cast<const cIGZString *>(stream->GetPath()));
-    if (path.s.Strlen() == 0) return false;
-    LocalFileName name(path.s);
+    cRZString path(*static_cast<const cIGZString *>(stream->GetPath()));
+    if (path.Strlen() == 0) return false;
+    cRZFileName name(path);
     GimexLock lock;
-    if (gimex::FindFormatByExtension(name.f.GetExtension()->ToChar(), nullptr) == 0) return false;
+    if (gimex::FindFormatByExtension(name.GetExtension()->ToChar(), nullptr) == 0) return false;
     *format = gimex::GetFormat();
     return true;
 }
@@ -210,7 +184,7 @@ gimex::Info *cGZGimexReader::GetInfo(int32_t frame)
 {
     GimexLock lock;
     gimex::SetFormat(mFormat);
-    return gimex::GetInfo(mInstance, frame);
+    return mInstance->GetInfo(frame);
 }
 
 bool cGZGimexReader::Read(gimex::Info *info, void *pixels, int32_t pitch)
@@ -218,7 +192,7 @@ bool cGZGimexReader::Read(gimex::Info *info, void *pixels, int32_t pitch)
     if (!mOpen) return false;
     GimexLock lock;
     gimex::SetFormat(mFormat);
-    return gimex::Read(mInstance, info, pixels, pitch);
+    return mInstance->Read(info, pixels, pitch);
 }
 
 int32_t cGZGimexReader::FreeInfo(gimex::Info *info)
@@ -233,7 +207,7 @@ bool cGZGimexReader::Close()
     if (mInstance) {
         GimexLock lock;
         gimex::SetFormat(mFormat);
-        result = gimex::Close(mInstance);
+        result = mInstance->Close();
     }
     mInstance = nullptr;
     mFormat = 0;
@@ -330,7 +304,7 @@ bool cGZGimexWriter::Write(gimex::Info *info, const void *pixels, int32_t pitch)
     GimexLock lock;
     if (mFormat == static_cast<int32_t>(gimex::kFormatLibJpeg)) info->jpegFlag = 1;
     gimex::SetFormat(mFormat);
-    return gimex::Write(mInstance, info, pixels, pitch);
+    return mInstance->Write(info, pixels, pitch);
 }
 
 bool cGZGimexWriter::Close()
@@ -340,7 +314,7 @@ bool cGZGimexWriter::Close()
     if (mInstance) {
         GimexLock lock;
         gimex::SetFormat(mFormat);
-        result = gimex::WClose(mInstance);
+        result = mInstance->WClose();
     }
     mFormat = 0;
     mInstance = nullptr;

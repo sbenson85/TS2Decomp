@@ -6,8 +6,10 @@
 #include "compgeom/ConvexMath.h"
 #include "game/vtable.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/StaticGetters.h"
 #include "sg/cGeometryNode.h"
+#include "sg/cIChoreoRequestLoco.h"
 #include "sg/cIndexedMeshBuilder.h"
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
@@ -18,6 +20,10 @@
 #include <cstdlib> // _itoa
 #include <cstring>
 #include <emmintrin.h>
+#include "ifaces/cIBlendFunction2.h"
+#include "ifaces/cIChoreoQueue.h"
+#include "ifaces/cIChoreoRequest.h"
+#include "ifaces/cIPath.h"
 
 namespace nGZSceneGraph {
 
@@ -27,16 +33,14 @@ using nGZCompGeom::convex::AddS;
 using nGZCompGeom::convex::DivS;
 using nGZCompGeom::convex::MulS;
 using nGZCompGeom::convex::SubS;
+using nGZSceneDBAnim::cIBlendFunction2;
+using nGZSceneDBAnim::cIChoreoRequest;
+using nGZSceneDBAnim::cIChoreoRequestLoco;
 
 constexpr uint32_t kGeometryNodeClass = 0x7ba3838c;
 constexpr uint32_t kIndexedMeshBuilderClass = 0x9bffc10d;
 
-// The path (class unsettled; MakeLocomotionRequest's arguments 3, 30 and 31): its slots.
-constexpr int kPathKnotCount = 16; // (): the number of knots
-constexpr int kPathKnotTime = 10;  // (i): knot i's parameter (float, st0)
-constexpr int kPathPosition = 18;  // (float out[3], t): the point at t
-constexpr int kPathHeading = 20;   // (t): the heading at t (float, st0)
-
+// The path (MakeLocomotionRequest's arguments 3, 30 and 31: the face the request's SetPath counts, a cIPath).
 constexpr float kStepLength = 0.1f;   // 0xda74f0
 constexpr float kOne = 1.0f;          // 0xd9c698
 constexpr float kHalfWidth = 0.02f;   // 0xda74ec
@@ -44,16 +48,18 @@ constexpr float kLift = 0.04f;        // 0xdc87bc
 
 template <class T> void Create(uint32_t classId, T **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, T::kIid, reinterpret_cast<void **>(out));
+    void *raw = nullptr;
+    GZCOM()->GetClassObject(classId, T::kIid, &raw);
+    *out = static_cast<T *>(raw);
 }
 
-int32_t KnotCount(void *path) { return VirtualCall<int32_t(__thiscall *)(void *), kPathKnotCount>(path); }
-float KnotTime(void *path, int32_t i) { return VirtualCall<float(__thiscall *)(void *, int32_t), kPathKnotTime>(path, i); }
+int32_t KnotCount(void *path) { return As<ifaces::cIPath>(path)->WayPointCount(); }
+float KnotTime(void *path, int32_t i) { return As<ifaces::cIPath>(path)->StartTime(i); }
 void PositionAt(void *path, float *out, float t)
 {
-    VirtualCall<void(__thiscall *)(void *, float *, float), kPathPosition>(path, out, t);
+    As<ifaces::cIPath>(path)->StrategyPosition(out, t);
 }
-float HeadingAt(void *path, float t) { return VirtualCall<float(__thiscall *)(void *, float), kPathHeading>(path, t); }
+float HeadingAt(void *path, float t) { return As<ifaces::cIPath>(path)->StrategyHeading(t); }
 
 } // namespace
 
@@ -122,24 +128,9 @@ void MakePathRibbonMesh(void *path, cIGeometryNode **out)
 
 namespace {
 
-// The locomotion request (class 0x9c1d008c, iid 0xdc1d0085; not ours): its own face's setters, named by the
-// MakeLocomotionRequest argument each gets (meanings unsettled).
+// The locomotion request (cChoreoRequestLoco: class 0x9c1d008c, iid 0xdc1d0085 for its cIChoreoRequestLoco face) and
+// its cIChoreoRequest face (virtual base 2), which the settings arguments go to.
 constexpr uint32_t kRequestClass = 0x9c1d008c, kRequestIid = 0xdc1d0085;
-enum RequestSlot : int {
-    kReqPath = 0, kReqA5 = 1, kReqA6 = 2, kReqA3 = 3, kReqA7 = 5, kReqA8 = 7, kReqA13 = 8, kReqA14 = 9, kReqA15 = 10,
-    kReqA16 = 13, kReqCurve = 14 /* (i, a21[i]) */, kReqA27 = 15, kReqDisplay = 16 /* (the shape-ref node) */,
-};
-// ... and its settings' (virtual base 2) setters.
-enum SettingsSlot : int {
-    kSetA10 = 10, kSetA11 = 11, kSetA12 = 12, kSetA17 = 13, kSetA18 = 14, kSetA19 = 15, kSetA20 = 16, kSetA22 = 17,
-    kSetA23 = 18, kSetA24 = 19, kSetA25 = 21 /* (a25, a26) */, kSetA28 = 24, kSetA30 = 25, kSetBlend = 26,
-    kSetTransform = 51 /* (): a rigid transform */,
-};
-constexpr int kTimedValue = 19;    // a8 and a20 (class unsettled): (float t) -> float, st0
-constexpr int kPathLength = 22;    // the path: () -> float, st0
-constexpr int kPathPointAt = 9;    // the path: (float out[3], knot) -> out
-constexpr int kNodeSetSettings = 10; // the node: (the request's settings, or null)
-constexpr int kExtensionOwner = 18;  // the node's cIExtension (virtual base 1): GetOwner
 constexpr uint32_t kNoTime = 0x80000100u;
 constexpr uint32_t kShapeClass = 0xfc6eb1f7;
 constexpr uint32_t kShapeRefNodeClass = 0x65245517;
@@ -155,82 +146,76 @@ void *VirtualBaseAt(void *face, int index)
     return p + (*reinterpret_cast<int32_t **>(p))[index];
 }
 
-template <int Slot, class... A> void Set(void *face, A... a)
+float TimedValue(void *source, int32_t tick, int32_t startTick)
 {
-    VirtualCall<void(__thiscall *)(void *, A...), Slot>(face, a...);
-}
-
-float TimedValue(void *source, int32_t a9, int32_t a10)
-{
-    const int32_t at = static_cast<int32_t>(static_cast<uint32_t>(a9) - static_cast<uint32_t>(a10)); // wraps
-    return VirtualCall<float(__thiscall *)(void *, float), kTimedValue>(source, static_cast<float>(at));
-}
-
-template <class T> void Release(T *object)
-{
-    if (object) object->Release(); // receiver: the pointer as held (slot 2)
+    const int32_t at = static_cast<int32_t>(static_cast<uint32_t>(tick) - static_cast<uint32_t>(startTick)); // wraps
+    return As<ifaces::cIBlendFunction2>(source)->Evaluate(static_cast<float>(at));
 }
 
 } // namespace
 
 // 0xae2280 (lane 261111k)
-bool MakeLocomotionRequest(void **out, void *node, float a3, void *path, float a5, float a6, float a7, void *a8,
-                           int32_t a9, int32_t a10, float a11, float a12, float a13, float a14, float a15, float a16,
-                           uint32_t a17, uint32_t a18, float a19, void *a20, const float *a21, uint32_t a22, uint32_t a23,
-                           float a24, void *a25, uint32_t a26, uint32_t a27, uint32_t a28, uint32_t display,
-                           uint32_t a30, void *refPath1, void *refPath2)
+bool MakeLocomotionRequest(void **out, void *node, float turn, void *path, float startHeading, float endHeading,
+                           float durationMs, void *speedBlend, int32_t tick, int32_t startTick, float progress,
+                           float progressEnd, float startKey, float startPhase, float endKey, float endPhase,
+                           uint32_t endMode, uint32_t rank, float weight, void *blend, const float *slotWeights,
+                           uint32_t mirrored, uint32_t loopCount, float rate, void *attachment, uint32_t attachObject,
+                           void *objectCC, void *eventHandler, uint32_t display, uint32_t topLevel, void *refPath1,
+                           void *refPath2)
 {
     void *request = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(kRequestClass, kRequestIid, &request);
-    if (a8 && static_cast<uint32_t>(a9) != kNoTime)
-        a7 = static_cast<float>(x87::Rounded(double(TimedValue(a8, a9, a10)) * 1000.0));
+    GZCOM()->GetClassObject(kRequestClass, kRequestIid, &request);
+    if (speedBlend && static_cast<uint32_t>(tick) != kNoTime)
+        durationMs = static_cast<float>(x87::Rounded(double(TimedValue(speedBlend, tick, startTick)) * 1000.0));
     // ORIGINAL-BUG: the path, and below the request, are called unchecked.
-    const float length = VirtualCall<float(__thiscall *)(void *), kPathLength>(path);
-    float blend = MulS(length, a11);
-    if (0.0f > a24) blend = MulS(SubS(kOne, a11), length);
-    if (a20 && static_cast<uint32_t>(a9) != kNoTime) a19 = TimedValue(a20, a9, a10);
+    const float length = As<ifaces::cIPath>(path)->Length();
+    float animTime = MulS(length, progress);
+    if (0.0f > rate) animTime = MulS(SubS(kOne, progress), length);
+    if (blend && static_cast<uint32_t>(tick) != kNoTime) weight = TimedValue(blend, tick, startTick);
 
-    void *const settings = VirtualBaseAt(request, 2);
-    Set<kReqPath>(request, path);
-    Set<kReqA5>(request, a5);
-    Set<kReqA6>(request, a6);
-    Set<kReqA3>(request, a3);
-    Set<kReqA7>(request, a7);
-    Set<kReqA8>(request, a8);
-    Set<kSetA10>(settings, a10);
-    Set<kSetA11>(settings, a11);
-    Set<kSetA12>(settings, a12);
-    Set<kReqA13>(request, a13);
-    Set<kReqA14>(request, a14);
-    Set<kReqA15>(request, a15);
-    Set<kReqA16>(request, a16);
-    Set<kSetA17>(settings, a17);
-    Set<kSetA18>(settings, a18);
-    Set<kSetA19>(settings, a19);
-    Set<kSetA20>(settings, a20);
-    if (a21)
-        for (int32_t i = 0; i < 20; ++i) Set<kReqCurve>(request, i, a21[i]);
-    Set<kSetA22>(settings, a22);
-    Set<kSetA23>(settings, a23);
-    Set<kSetA24>(settings, a24);
-    Set<kReqA27>(request, a27);
-    Set<kSetA28>(settings, a28);
-    Set<kSetA30>(settings, a30);
-    Set<kSetBlend>(settings, blend);
-    if (a25) Set<kSetA25>(settings, a25, a26);
+    cIChoreoRequest *const settings = static_cast<cIChoreoRequest *>(VirtualBaseAt(request, 2));
+    cIChoreoRequestLoco *const walk = static_cast<cIChoreoRequestLoco *>(request);
+    walk->SetPath(path);
+    walk->SetStartHeading(startHeading);
+    walk->SetEndHeading(endHeading);
+    walk->SetTurn(turn);
+    walk->SetDurationMs(durationMs);
+    walk->SetSpeedBlend(static_cast<cIBlendFunction2 *>(speedBlend));
+    settings->SetStartTick(startTick);
+    settings->SetProgress(progress);
+    settings->SetProgressEnd(progressEnd);
+    walk->SetStartKey(startKey);
+    walk->SetStartPhase(startPhase);
+    walk->SetEndKey(endKey);
+    walk->SetEndPhase(endPhase);
+    settings->SetEndMode(static_cast<int32_t>(endMode));
+    settings->SetRank(rank);
+    settings->SetWeight(weight);
+    settings->SetBlend(static_cast<cIBlendFunction2 *>(blend));
+    if (slotWeights)
+        for (int32_t i = 0; i < 20; ++i) walk->SetSlotWeight(i, slotWeights[i]);
+    As<ifaces::cIChoreoRequest>(settings)->SetMirrored((mirrored & 0xff) != 0);
+    settings->SetLoopCount(static_cast<int32_t>(loopCount));
+    settings->SetRate(rate);
+    walk->SetObjectCC(static_cast<cIGZUnknown *>(objectCC));
+    settings->SetEventHandler(eventHandler);
+    As<ifaces::cIChoreoRequest>(settings)->SetFlagBC((topLevel & 0xff) != 0);
+    settings->SetAnimTime(animTime);
+    if (attachment) settings->SetAttachment(static_cast<const nGZCompGeom::RigidTransform3 *>(attachment), reinterpret_cast<cIGZUnknown *>(attachObject));
 
     if (node) {
-        Set<kNodeSetSettings>(node, request ? settings : nullptr);
-        void *const extension = VirtualBaseAt(node, 1);
-        using Owner = cIGZUnknown *(__thiscall *)(void *);
-        if ((display & 0xff) && VirtualCall<Owner, kExtensionOwner>(extension)) {
-            cIGZUnknown *const owner = VirtualCall<Owner, kExtensionOwner>(extension);
-            cITransformNode *scene = nullptr;
-            if (owner->QueryInterface(cITransformNode::kIid, reinterpret_cast<void **>(&scene)) && scene->GetParent()) {
+        As<ifaces::cIChoreoQueue>(node)->AddRequest(request ? As<ifaces::cIChoreoRequest>(settings) : nullptr);
+        auto *const extension = static_cast<cIExtension *>(VirtualBaseAt(node, 1));
+        if ((display & 0xff) && extension->GetOwner()) {
+            cIGZUnknown *const owner = extension->GetOwner();
+            void *sceneRaw = nullptr;
+            const bool hasScene = owner->QueryInterface(cITransformNode::kIid, &sceneRaw);
+            cITransformNode *const scene = static_cast<cITransformNode *>(sceneRaw);
+            if (hasScene && scene->GetParent()) {
                 cIShapeRefNode *shown = nullptr;
                 Create(kShapeRefNodeClass, &shown);
                 // ORIGINAL-BUG: the shape-ref node (and each shape and node below) is used unchecked.
-                shown->SetTransform(VirtualCall<const cRigidTransform *(__thiscall *)(void *), kSetTransform>(settings));
+                shown->SetTransform(reinterpret_cast<const cRigidTransform *>(settings->AttachTransform()));
                 void *const paths[3] = {path, refPath1, refPath2};
                 for (int which = 0; which < 3; ++which) {
                     void *const shownPath = paths[which];
@@ -267,30 +252,28 @@ bool MakeLocomotionRequest(void **out, void *node, float a3, void *path, float a
                             QuatFromAxisAngle(rotation, kUp, 1, heading);
                             marker->SetRotation(rotation);
                             float point[3];
-                            marker->SetTranslation(
-                                VirtualCall<const float *(__thiscall *)(void *, float *, int32_t), kPathPointAt>(
-                                    path, point, k));
+                            marker->SetTranslation(As<ifaces::cIPath>(path)->PositionOfWayPoint(point, k));
                             marker->AddShape(box);
                             shown->AddChild(marker);
-                            Release(boxMesh);
-                            Release(box);
-                            Release(marker);
+                            if (boxMesh) boxMesh->Release();
+                            if (box) box->Release();
+                            if (marker) marker->Release();
                         }
                     }
-                    Release(ribbon);
-                    Release(shape);
+                    if (ribbon) ribbon->Release();
+                    if (shape) shape->Release();
                 }
                 scene->GetParent()->AddChild(shown);
-                Set<kReqDisplay>(request, static_cast<void *>(shown));
-                Release(shown);
+                walk->SetDisplayNode(static_cast<cICompositionTreeNode *>(shown));
+                if (shown) shown->Release();
             }
-            Release(scene);
+            if (scene) scene->Release();
         }
     }
     *out = request;
     // ORIGINAL-BUG: the reference is added through the request unchecked (released only when set).
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(VirtualBaseAt(request, 1));
-    if (request) VirtualCall<uint32_t(__thiscall *)(void *), 2>(VirtualBaseAt(request, 1));
+    As<cIGZUnknown>(VirtualBaseAt(request, 1))->AddRef();
+    if (request) As<cIGZUnknown>(VirtualBaseAt(request, 1))->Release();
     return true;
 }
 

@@ -52,7 +52,7 @@ using namespace nGZSceneGraph;
 
 cICompositionTreeNode *__cdecl MakeTransformByConstruct()
 {
-    return node_copies::ConstructTransformNode(::operator new(cTransformNode::kSize), nullptr);
+    return SGNodeCopiesAdapters::ConstructTransformNode(::operator new(cTransformNode::kSize), nullptr);
 }
 
 struct TransformCfg {
@@ -150,8 +150,8 @@ void InPlaceTest(difftest::Context &ctx, const InPlace &which)
     w.manager.Drop();
 }
 
-void *__fastcall OursComposition(void *memory, void *) { return node_copies::ConstructCompositionTreeNode(memory, nullptr); }
-void *__fastcall OursTransform(void *memory, void *) { return node_copies::ConstructTransformNode(memory, nullptr); }
+void *__fastcall OursComposition(void *memory, void *) { return SGNodeCopiesAdapters::ConstructCompositionTreeNode(memory, nullptr); }
+void *__fastcall OursTransform(void *memory, void *) { return SGNodeCopiesAdapters::ConstructTransformNode(memory, nullptr); }
 
 const InPlace kComposition{0xa36900, cCompositionTreeNode::kSize, cCompositionTreeNodeBehaviorTraits::kEventManagerCell,
                            &OursComposition};

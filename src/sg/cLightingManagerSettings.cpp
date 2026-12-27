@@ -12,9 +12,11 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
+#include "gz/cIBaseParser.h"
 #include "gz/cGZPropertySet.h" // gzany::kFloat32VTable
 #include "gz/cIGZPropertySet.h" // GZServiceString
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "ifaces/cIGZFrameWork.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 #include "sg/SGUtilities.h"
 
 #include <cstring>
@@ -24,19 +26,15 @@ namespace nTSSG {
 namespace {
 
 
-constexpr int kSectionEnter = 20; // the parser's slot 20 (name), 21 leaves the section
-constexpr int kSectionLeave = 21;
-constexpr uint32_t kSettingsClass = 0x0ac1887e; // the framework's settings object (slot 5: class, iid, out)
-constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr int kFrameworkGetService = 5;
-constexpr int kSettingsSet = 3;        // the settings object's SetProperty(key, any)
-constexpr uint32_t kCutoffKey = 0xdb6090; // "lightRadianceRangeCutoff"
+constexpr uint32_t kSettingsClass = 0x0ac1887e; // the framework's settings object (GetSystemService: class, iid, out)
+constexpr uint32_t kSettingsIid = 0x4bb0d269;   // its property set face
+constexpr const char *kCutoffKey = "lightRadianceRangeCutoff";
 constexpr float kDefaultCutoff = 0.25f;   // 0x3e800000, kept when the reader writes nothing
 
 // The reads' state: `acc` is whether any earlier read found a change; each reader gets it as its `found` byte on
 // entry (the value is only observable through that), and the reader may overwrite it.
 struct Reads {
-    void *mParser;
+    nGZCommandParser::cIBaseParser *mParser;
     bool mAcc = false;
 
     template <class Fn, class T> bool Read(Fn reader, const char *name, T *member)
@@ -54,7 +52,7 @@ struct Reads {
 // One lighting section: the 12 room* names in the cLightConfig's order but for the type (an int) read eighth.
 void ReadSection(Reads &r, const char *section, cLightConfig &c)
 {
-    RawSlot<kSectionEnter, uint32_t>(r.mParser, section);
+    r.mParser->PushNamespace(section);
     r.Float("roomOverallStrength", &c.mBrightness);
     r.Float("roomBounceStrength", &c.mVerticalScale);
     r.Float("roomBounceCrossover", &c.mSideSum);
@@ -67,16 +65,16 @@ void ReadSection(Reads &r, const char *section, cLightConfig &c)
     r.Float("roomFromLightMapStrength", &c.mLightMapScale);
     r.Float("roomDirectionalBoost", &c.mDeltaIntensity);
     r.Float("roomCrossBias", &c.mAdjust);
-    RawSlot<kSectionLeave, uint32_t>(r.mParser);
+    r.mParser->PopNamespace();
 }
 
 } // namespace
 
 void cLightingManager::ReadRoomSettings(void *parser)
 {
-    Reads r{parser};
-    r.Float("roomSaturation", &mField1D4);
-    r.Float("roomCeilingStrength", &mField1CC);
+    Reads r{static_cast<nGZCommandParser::cIBaseParser *>(parser)};
+    r.Float("roomSaturation", &mSampleSaturation);
+    r.Float("roomCeilingStrength", &mTileToCeiling);
     r.Float("roomPortalStrength", &mPortalScale);
     ReadSection(r, "sim", mSimSettings.mConfig);
     ReadSection(r, "object", mObjectSettings.mConfig);
@@ -87,38 +85,36 @@ void cLightingManager::ReadRoomSettings(void *parser)
     if (!r.Float("portalCornerSuppressionAmount", &mPortalShadeCrossed))
         std::memcpy(&mPortalShadeCrossed, &mPortalShadeAligned, sizeof(float)); // 0x2e3f11: a 32-bit copy
     r.Bool("portalSuppressionAffectsRoomLighting", &mShadePortalColors);
-    r.Float("hmLotShadowStrength", &mBlendScale240);
+    r.Float("hmLotShadowStrength", &mSunBlendScale);
     r.Float("hmNHoodShadowStrength", &mShadowBlendScale);
     r.Float("hmSunLightTransitionZone", &mSunFalloff);
     r.Float("hmObjectShadowingBias", &mSunLightValue);
-    r.Float("hmBinaryShadowThreshold", reinterpret_cast<float *>(&mField64));
-    r.Float("outdoorStrength", &mAmbientScale1EC);
-    r.Float("terrainStrength", &mAmbientScale1F0);
+    r.Float("hmBinaryShadowThreshold", reinterpret_cast<float *>(&mUnidentified64));
+    r.Float("outdoorStrength", &mPortalAmbientScale);
+    r.Float("terrainStrength", &mTileAmbientScale);
     r.Bool("wallDrivenPortals", &mWallDrivenPortals);
     r.Bool("morningEvening", &mMorningEvening);
     r.Float("objectLightJitter", &mObjectLightJitter);
     r.Float("portalLightJitter", &mPortalJitter);
     r.Float("spillPlaneOffset", &mPortalLightOffset);
-    r.Float("shadowStrengthLimit", &mShadeFactor7C);
+    r.Float("shadowStrengthLimit", &mShadowStrengthScale);
     r.Float("hmBlobHeightModifier", &mSampleScale);
     r.Float("hmBlobWidthModifier", &mSampleMargin);
-    r.Bool("incrementalUpdates", &mField87);
-    r.Float("objectLightTransitionTime", &mField508);
+    r.Bool("incrementalUpdates", &mIncrementalUpdates);
+    r.Float("objectLightTransitionTime", &mStrengthFadeDelay);
     r.Float("doorOrArchDirectMultiplier", &mPortalDirectScale);
     r.Float("minimalLightingDirectionalMix", &mFlatSunFraction);
 
     // lightRangeCutoff, passed on to the framework's settings object as lightRadianceRangeCutoff.
     ScopedRef settings{nullptr};
-    if (void *framework = GetServiceObject())
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kFrameworkGetService>(
-            framework, kSettingsClass, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kSettingsClass, kSettingsIid, &settings.mObject);
     float cutoff = kDefaultCutoff;
     if (r.Float("lightRangeCutoff", &cutoff)) {
-        AnyFloat32 value{GameAddress<const void>(gzany::kFloat32VTable), cutoff};
-        GZServiceString key(GameAddress<const char>(kCutoffKey));
+        gz::AnyFloat32 value(cutoff);
+        GZServiceString key(kCutoffKey);
         // ORIGINAL-BUG: a missing settings object is called through (the original does the same).
-        VirtualCall<uint32_t(__thiscall *)(void *, GZServiceString *, AnyFloat32 *), kSettingsSet>(settings.mObject, &key,
-                                                                                                    &value);
+        static_cast<cIGZPropertySetT<cKeyStringTraits> *>(settings.mObject)->SetProperty(&key, &value);
     }
     settings.ReleaseObject();
 }

@@ -1,17 +1,14 @@
 #include "rz/cRZTextFile.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
-namespace {
+// Our vtable under a C name (cRZTextFile::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZTextFile_vftable=??_7cRZTextFile@@6B@")
 
-// Slots of cIGZFile calls the original makes through the vtable.
-constexpr int kSlotLength = 7;
-constexpr int kSlotSeekToPosition = 12;
-constexpr int kSlotRead = 14;
+namespace {
 
 // The first two bytes of a file, read as a little-endian uint16: FE FF (big-endian UTF-16) and
 // FF FE (little-endian UTF-16).
@@ -22,49 +19,19 @@ constexpr uint16_t kBomLittleEndian = 0xfeff;
 
 // Construction and destruction ------------------------------------------------------------------
 
-cRZTextFile *cRZTextFile::Construct(const cIGZString &path)
+cRZTextFile::cRZTextFile()
 {
-    cRZFile::Construct(path);
-    InitText();
-    return this;
-}
-
-cRZTextFile *cRZTextFile::Construct(const char *path)
-{
-    cRZFile::Construct(path);
-    InitText();
-    return this;
-}
-
-// What both constructors do after the cRZFile part.
-void cRZTextFile::InitText()
-{
-    mVTable = GameAddress(kVTable);
-    mCharSize = 0;
-    mByteOrderMark = false;
-    // The original clears the whole std::string/u16string storage, then sets size and capacity
-    // (the empty-string state); placement new below does the same from zeroed memory.
-    std::memset(&mLine, 0, sizeof(mLine));
-    new (&mLine) std::string();
-    std::memset(&mWide, 0, sizeof(mWide));
-    new (&mWide) std::u16string();
-    mText.Construct();
     SetBuffering(kBufferSize, kBufferSize);
 }
 
-void cRZTextFile::Destruct()
+cRZTextFile::cRZTextFile(const cIGZString &path) : cRZFile(path)
 {
-    mText.Destruct();
-    mWide.~basic_string();
-    mLine.~basic_string();
-    cRZFile::Destruct();
+    SetBuffering(kBufferSize, kBufferSize);
 }
 
-cRZTextFile *cRZTextFile::DeletingDestructor(uint32_t flags)
+cRZTextFile::cRZTextFile(const char *path) : cRZFile(path)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    SetBuffering(kBufferSize, kBufferSize);
 }
 
 // Open ------------------------------------------------------------------------------------------
@@ -73,15 +40,91 @@ bool cRZTextFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
 {
     if (!cRZFile::Open(access, creation, sharing)) return false;
     // A file shorter than two bytes has no mark (and the read below is skipped).
-    if (VirtualCall<uint32_t(__thiscall *)(void *), kSlotLength>(this) < 2) return true;
+    if (Length() < 2) return true;
     // Read as a 16-bit value: the original zeroes a 4-byte local and compares only its low word.
     uint16_t mark = 0;
-    if (!VirtualCall<bool(__thiscall *)(void *, void *, uint32_t), kSlotRead>(this, &mark, 2)) return true;
+    if (!Read(&mark, 2)) return true;
     if (mark == kBomBigEndian || mark == kBomLittleEndian) {
         mCharSize = 2;
         mByteOrderMark = true;  // the read position stays after the mark
     } else {
-        VirtualCall<int32_t(__thiscall *)(void *, int32_t), kSlotSeekToPosition>(this, 0);
+        SeekToPosition(0);
     }
     return true;
+}
+
+bool cRZTextFile::WriteLine(const char *text, uint32_t length)
+{
+    if (!Write(text, length)) return false;
+    if (mCharSize == 2) {
+        const uint16_t lineEnd[2] = {0x0d, 0x0a};
+        return Write(lineEnd, 4);
+    }
+    const uint16_t lineEnd = 0x0a0d;
+    return Write(&lineEnd, 2);
+}
+
+bool __cdecl cRZTextFile::WriteFormatted(const char *format, ...)
+{
+    constexpr int kStackSize = 0x400;
+    constexpr int kMaxHeapSize = 100000;
+
+    char stackBuf[kStackSize];
+    std::memset(stackBuf, 0, sizeof(stackBuf));
+
+    va_list args;
+    va_start(args, format);
+    int length = _vsnprintf(stackBuf, kStackSize, format, args);
+    va_end(args);
+
+    char *heapBuf = nullptr;
+    const char *text = stackBuf;
+
+    if (length >= kStackSize) {
+        heapBuf = new char[kStackSize + 1];
+        va_start(args, format);
+        _vsnprintf(heapBuf, kStackSize + 1, format, args);
+        va_end(args);
+        text = heapBuf;
+    } else if (length < 0) {
+        for (int size = 0x800; size < kMaxHeapSize; size *= 2) {
+            delete[] heapBuf;
+            heapBuf = new char[static_cast<size_t>(size)];
+            va_start(args, format);
+            length = _vsnprintf(heapBuf, static_cast<size_t>(size), format, args);
+            va_end(args);
+            if (length >= 0) {
+                break;
+            }
+        }
+        text = heapBuf;
+        if (length < 0) {
+            delete[] heapBuf;
+            return true;
+        }
+    }
+
+    WriteLine(text, static_cast<uint32_t>(length));
+    delete[] heapBuf;
+    return true;
+}
+
+// The game's RVAs (the header): each runs the member qualified.
+using A = cRZTextFileAdapters;
+
+A::Self *__fastcall A::Construct(Self *self, void *) { return ::new (self) Self(); }
+A::Self *__fastcall A::ConstructChar(Self *self, void *, const char *path) { return ::new (self) Self(path); }
+A::Self *__fastcall A::ConstructString(Self *self, void *, const cIGZString &path) { return ::new (self) Self(path); }
+// The implicit destructor is emitted in each object that uses it, so the deleting destructor calls the hooked
+// out-of-line copy (0x1bab55), as the game's does.
+__declspec(noinline) void __fastcall A::Destructor(Self *self, void *) { [[msvc::forceinline_calls]] self->Self::~Self(); }
+A::Self *__fastcall A::DeletingDestructor(Self *self, void *edx, uint32_t flags)
+{
+    Destructor(self, edx); // edx: the unused register parameter, passed on as it came
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}
+bool __fastcall A::Open(Self *self, void *, uint32_t access, uint32_t creation, uint32_t sharing)
+{
+    [[msvc::forceinline_calls]] return self->Self::Open(access, creation, sharing);
 }

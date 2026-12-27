@@ -7,9 +7,14 @@
 // from its side, so the sides see the same callee and the calls can be compared. The compared state is the result
 // (al only, see the source), the *ppv target, the recorded calls, the object bytes and the canaries around it.
 #include "difftest.h"
+#include "code_patch.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
+#include "rz/RZMemory.h"
 #include "sg/AnimChannels.h"
+#include "sg/cChannelData.h"
+#include "sg/cChannelType.h"
 
 #include <windows.h>
 
@@ -126,14 +131,14 @@ uint32_t PickRiid(std::mt19937 &rng, const uint32_t *ids, int count)
 
 // Same-object comparison across the three sides. The object bytes are random, so both sides start from the same
 // bytes, and the vtable pointer is set per side.
-template <typename Obj, int kCount>
+template <typename Obj, typename Adapter, int kCount>
 void CheckQueryInterface(difftest::Context &ctx, std::mt19937 &rng, uint32_t vtableRva, uint32_t origRva,
                          const uint32_t *ids, int idCount, int trials)
 {
     const void *original = ctx.image.At(vtableRva);
     Slots plain = PlainSlots(original, kCount);
     Slots routed = plain;
-    routed.slots[0] = Addr(&Obj::QueryInterface);
+    routed.slots[0] = reinterpret_cast<void *>(&Adapter::QueryInterface);
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(origRva);
 
     static Side a, b, c;
@@ -189,46 +194,51 @@ void CheckQueryInterface(difftest::Context &ctx, std::mt19937 &rng, uint32_t vta
 } // namespace
 
 using nGZSceneDBAnim::cChannelUber;
+using nGZSceneDBAnim::cChannelUberAdapters;
 using nGZSceneDBAnim::cChannelUberAttribute;
+using nGZSceneDBAnim::cChannelUberAttributeAdapters;
 using nGZSceneDBAnim::cChannelUberQ;
+using nGZSceneDBAnim::cChannelUberQAdapters;
 using nGZSceneDBAnim::cChannelUberXYZ;
+using nGZSceneDBAnim::cChannelUberXYZAdapters;
 using nGZSceneDBAnim::cEventKeyConst;
+using nGZSceneDBAnim::cEventKeyConstAdapters;
 
 // Accepted riids (the cases the riid picker aims at): 1, plus the class's own IIDs.
 DIFF_TEST(AnimChannels_ChannelUber_QueryInterface, 0xa266d0)
 {
     static const uint32_t kIds[] = {1, 0xec70498eu};
     std::mt19937 rng(0x2b01);
-    CheckQueryInterface<cChannelUber, 9>(ctx, rng, cChannelUber::kVTable, 0xa266d0, kIds, 2, 4000);
+    CheckQueryInterface<cChannelUber, cChannelUberAdapters, 9>(ctx, rng, cChannelUber::kVTable, 0xa266d0, kIds, 2, 4000);
 }
 
 DIFF_TEST(AnimChannels_ChannelUberQ_QueryInterface, 0x9efd10)
 {
     static const uint32_t kIds[] = {1, 0xac704952u, 0xec70498eu};
     std::mt19937 rng(0x2b02);
-    CheckQueryInterface<cChannelUberQ, 9>(ctx, rng, cChannelUberQ::kVTable, 0x9efd10, kIds, 3, 4000);
+    CheckQueryInterface<cChannelUberQ, cChannelUberQAdapters, 9>(ctx, rng, cChannelUberQ::kVTable, 0x9efd10, kIds, 3, 4000);
 }
 
 DIFF_TEST(AnimChannels_ChannelUberXYZ_QueryInterface, 0x9f0840)
 {
     static const uint32_t kIds[] = {1, 0xcc70496eu, 0xec70498eu};
     std::mt19937 rng(0x2b03);
-    CheckQueryInterface<cChannelUberXYZ, 9>(ctx, rng, cChannelUberXYZ::kVTable, 0x9f0840, kIds, 3, 4000);
+    CheckQueryInterface<cChannelUberXYZ, cChannelUberXYZAdapters, 9>(ctx, rng, cChannelUberXYZ::kVTable, 0x9f0840, kIds, 3, 4000);
 }
 
 DIFF_TEST(AnimChannels_ChannelUberAttribute_QueryInterface, 0x9f0c70)
 {
     static const uint32_t kIds[] = {1, 0x6ce2e072u, 0xec70498eu};
     std::mt19937 rng(0x2b04);
-    CheckQueryInterface<cChannelUberAttribute, 9>(ctx, rng, cChannelUberAttribute::kVTable, 0x9f0c70, kIds, 3,
-                                                  4000);
+    CheckQueryInterface<cChannelUberAttribute, cChannelUberAttributeAdapters, 9>(ctx, rng, cChannelUberAttribute::kVTable, 0x9f0c70, kIds, 3,
+                                                                                 4000);
 }
 
 DIFF_TEST(AnimChannels_EventKeyConst_QueryInterface, 0xa29200)
 {
     static const uint32_t kIds[] = {1, 0x5b0aaa74u, 0x5b42776du};
     std::mt19937 rng(0x2b05);
-    CheckQueryInterface<cEventKeyConst, 15>(ctx, rng, cEventKeyConst::kVTable, 0xa29200, kIds, 3, 4000);
+    CheckQueryInterface<cEventKeyConst, cEventKeyConstAdapters, 15>(ctx, rng, cEventKeyConst::kVTable, 0xa29200, kIds, 3, 4000);
 }
 
 // =====================================================================================================================
@@ -449,13 +459,13 @@ struct ClassSpec {
     void (*poolFree)(void *);
 };
 
-template <typename T> void DestructOf(void *p)
+template <typename T, typename A> void DestructOf(void *p)
 {
-    static_cast<T *>(p)->Destruct();
+    A::Destruct(static_cast<T *>(p), nullptr);
 }
-template <typename T> void *DeletingOf(void *p, uint32_t flags)
+template <typename T, typename A> void *DeletingOf(void *p, uint32_t flags)
 {
-    return static_cast<T *>(p)->DeletingDestructor(flags);
+    return A::DeletingDestructor(static_cast<T *>(p), nullptr, flags);
 }
 template <typename T> void PoolFreeOf(void *p)
 {
@@ -464,16 +474,17 @@ template <typename T> void PoolFreeOf(void *p)
 void NoPoolFree(void *) {}
 
 const ClassSpec kClasses[] = {
-    {"cChannelUber", 0xc4, 0xe67c44, 0xa264a0, 0xa266a0, 0, 0, {}, 0, &DestructOf<cChannelUber>, &DeletingOf<cChannelUber>,
-     &NoPoolFree},
+    {"cChannelUber", 0xc4, 0xe67c44, 0xa264a0, 0xa266a0, 0, 0, {}, 0, &DestructOf<cChannelUber, cChannelUberAdapters>,
+     &DeletingOf<cChannelUber, cChannelUberAdapters>, &NoPoolFree},
     {"cChannelUberQ", 0x164, 0xe6431c, 0x9eef80, 0x9ef0d0, 0x9ef0b0, cChannelUberQ::kPoolHeadRva,
-     {{0xc4, true}, {0x150, false}}, 2, &DestructOf<cChannelUberQ>, &DeletingOf<cChannelUberQ>,
-     &PoolFreeOf<cChannelUberQ>},
+     {{0xc4, true}, {0x150, false}}, 2, &DestructOf<cChannelUberQ, cChannelUberQAdapters>,
+     &DeletingOf<cChannelUberQ, cChannelUberQAdapters>, &PoolFreeOf<cChannelUberQ>},
     {"cChannelUberXYZ", 0xd4, 0xe64354, 0x9efe60, 0x9eff80, 0x9eff60, cChannelUberXYZ::kPoolHeadRva, {{0xc4, true}}, 1,
-     &DestructOf<cChannelUberXYZ>, &DeletingOf<cChannelUberXYZ>, &PoolFreeOf<cChannelUberXYZ>},
+     &DestructOf<cChannelUberXYZ, cChannelUberXYZAdapters>, &DeletingOf<cChannelUberXYZ, cChannelUberXYZAdapters>,
+     &PoolFreeOf<cChannelUberXYZ>},
     {"cChannelUberAttribute", 0xdc, 0xe6438c, 0x9f08f0, 0x9f0a10, 0x9f09f0, cChannelUberAttribute::kPoolHeadRva,
-     {{0xc8, true}}, 1, &DestructOf<cChannelUberAttribute>, &DeletingOf<cChannelUberAttribute>,
-     &PoolFreeOf<cChannelUberAttribute>},
+     {{0xc8, true}}, 1, &DestructOf<cChannelUberAttribute, cChannelUberAttributeAdapters>,
+     &DeletingOf<cChannelUberAttribute, cChannelUberAttributeAdapters>, &PoolFreeOf<cChannelUberAttribute>},
 };
 
 // Random object bytes, then each reference field either null or a fake whose id is the field's offset.
@@ -496,10 +507,14 @@ void SetupDtorWorld(DtorWorld &w, uint8_t *object, const ClassSpec &spec, uint32
     w.size = spec.size;
 }
 
-// The object with each reference field replaced by its fake's id (or 0), so two sides compare equal.
+// The object with its vtable word and each reference field replaced by its fake's id (or 0), so two sides compare equal.
 std::vector<uint8_t> NormalizedObject(const uint8_t *object, const ClassSpec &spec)
 {
     std::vector<uint8_t> bytes(object, object + spec.size);
+    uint32_t vt = 0;
+    std::memcpy(&vt, bytes.data(), sizeof(vt));
+    vt = vtpair::ToGame(vt);
+    std::memcpy(bytes.data(), &vt, sizeof(vt));
     auto norm = [&](const RefField &f) {
         uintptr_t p;
         std::memcpy(&p, bytes.data() + f.offset, sizeof(p));
@@ -534,8 +549,10 @@ DIFF_TEST(AnimChannels_Destructors, 0xa264a0)
             if (NormalizedObject(a.object, spec) != NormalizedObject(b.object, spec)) {
                 ctx.Fail("%s Destruct (seed %08x): object bytes differ", spec.name, seed);
             }
-            const void *vt = *reinterpret_cast<void *const *>(b.object);
-            if (vt != ctx.image.At(kClasses[0].vtable)) ctx.Fail("%s Destruct: vtable is not the base class vtable", spec.name);
+            uint32_t vt = 0;
+            std::memcpy(&vt, b.object, sizeof(vt));
+            if (vtpair::ToGame(vt) != static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(kClasses[0].vtable))))
+                ctx.Fail("%s Destruct: vtable is not the base class vtable", spec.name);
         }
     }
 }
@@ -638,7 +655,10 @@ DIFF_TEST(AnimChannels_DeletingDestructors, 0xa266a0)
                 }
                 if (na != nb) ctx.Fail("%s deleting destructor (flags %x, seed %08x): object bytes differ", spec.name, flags, seed);
                 if (!(flags & 1) || (flags & 4)) {
-                    if (*reinterpret_cast<void *const *>(pb) != ctx.image.At(kClasses[0].vtable)) ctx.Fail("%s deleting destructor: vtable is not the base class vtable", spec.name);
+                    uint32_t vt = 0;
+                    std::memcpy(&vt, pb, sizeof(vt));
+                    if (vtpair::ToGame(vt) != static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(kClasses[0].vtable))))
+                        ctx.Fail("%s deleting destructor: vtable is not the base class vtable", spec.name);
                 }
             }
             if (!(flags & 1)) {
@@ -658,13 +678,18 @@ DIFF_TEST(AnimChannels_DeletingDestructors, 0xa266a0)
 namespace {
 
 struct EvalWorld {
-    alignas(16) cChannelUberAttribute ch;
+    union {
+        alignas(16) uint8_t chRaw[sizeof(cChannelUberAttribute)];
+        cChannelUberAttribute ch;
+    };
     Fake target, context, found, inner, f2c, f4c, f28, f20, ref, f14;
     float src[8];
     float dest[24];
     float blend;
     bool hasBlend;
     float record[24]; // slot 7 and 8 write at +0x28 bytes
+    EvalWorld() {}
+    ~EvalWorld() {}
 };
 
 constexpr int kModes[] = {-1, 0, 1, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 7, 8, 9, 9, 10};
@@ -810,7 +835,9 @@ DIFF_TEST(AnimChannels_ChannelUberAttribute_Slot7, 0x9f0bb0)
         const std::vector<Ev> evA = gEv;
         gBase = &b.ch;
         gEv.clear();
-        const float rb = b.ch.Slot7(time, recB, b.hasBlend ? &b.blend : nullptr);
+        uint32_t timeBits;
+        std::memcpy(&timeBits, &time, sizeof(timeBits));
+        const float rb = b.ch.cChannelUberAttribute::EvaluateBlended(timeBits, recB, b.hasBlend ? &b.blend : nullptr);
         ++ctx.cases;
         if (Bits(ra) != Bits(rb)) ctx.Fail("Slot7 (seed %08x, mode %d): result original %08x ours %08x", seed, a.ch.mode_, Bits(ra), Bits(rb));
         if (Bits(a.blend) != Bits(b.blend)) ctx.Fail("Slot7 (seed %08x): *blend differs", seed);
@@ -837,7 +864,9 @@ DIFF_TEST(AnimChannels_ChannelUberAttribute_Slot8, 0x9f0b60)
         const std::vector<Ev> evA = gEv;
         gBase = &b.ch;
         gEv.clear();
-        const float rb = b.ch.Slot8(time, recB);
+        uint32_t timeBits;
+        std::memcpy(&timeBits, &time, sizeof(timeBits));
+        const float rb = b.ch.cChannelUberAttribute::EvaluateUnblended(timeBits, recB);
         ++ctx.cases;
         if (Bits(ra) != Bits(rb)) ctx.Fail("Slot8 (seed %08x, mode %d): result original %08x ours %08x", seed, a.ch.mode_, Bits(ra), Bits(rb));
         if (std::memcmp(recA, recB, sizeof(recA)) != 0) ctx.Fail("Slot8 (seed %08x, mode %d): record differs", seed, a.ch.mode_);
@@ -884,7 +913,7 @@ DIFF_TEST(AnimChannels_ChannelUber_Release, 0x2386b0)
             const uint32_t ra = orig(&a);
             const std::vector<Ev> evA = gEv;
             gEv.clear();
-            const uint32_t rb = reinterpret_cast<cChannelUber *>(&b)->Release();
+            const uint32_t rb = reinterpret_cast<cChannelUber *>(&b)->cChannelUber::Release();
             ++ctx.cases;
             if (ra != rb) ctx.Fail("Release (%x, count %u): result original %u ours %u", rva, count, ra, rb);
             if (a.refCount != b.refCount) ctx.Fail("Release (%x, count %u): count after original %u ours %u", rva, count, a.refCount, b.refCount);
@@ -906,7 +935,7 @@ DIFF_TEST(AnimChannels_ChannelUber_AddRef, 0x146a50)
         std::memset(&b, 0x5a, sizeof(b));
         a.refCount = b.refCount = count;
         const uint32_t ra = orig(&a);
-        const uint32_t rb = reinterpret_cast<cChannelUber *>(&b)->AddRef();
+        const uint32_t rb = reinterpret_cast<cChannelUber *>(&b)->cChannelUber::AddRef();
         ++ctx.cases;
         if (ra != rb || a.refCount != b.refCount) ctx.Fail("AddRef (count %u): result original %u ours %u, count %u/%u", count, ra, rb, a.refCount, b.refCount);
         if (std::memcmp(a.rest, b.rest, sizeof(a.rest)) != 0) ctx.Fail("AddRef: object bytes differ");
@@ -921,7 +950,7 @@ DIFF_TEST(AnimChannels_ReturnThis, 0x1413e0)
         void *p = buf + i;
         ++ctx.cases;
         if (orig(p) != p) ctx.Fail("original does not return this");
-        if (reinterpret_cast<cChannelUberQ *>(p)->ReturnThis() != p) ctx.Fail("ReturnThis does not return this");
+        if (reinterpret_cast<cChannelUberQ *>(p)->cChannelUberQ::AsQ() != p) ctx.Fail("AsQ does not return this");
     }
 }
 
@@ -933,16 +962,16 @@ DIFF_TEST(AnimChannels_EventKeyConst_Nops, 0x300a0)
     // the stack and crash the run. Called with this and the arguments set to distinct values.
     auto orig4 = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x300a0);
     auto orig8 = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0x1b9a50);
-    auto ours4 = reinterpret_cast<void(__thiscall *)(void *, uint32_t)>(Addr(&cEventKeyConst::Nop4));
-    auto ours8 = reinterpret_cast<void(__thiscall *)(void *, uint32_t, uint32_t)>(Addr(&cEventKeyConst::Nop8));
     uint8_t objA[32], objB[32];
     std::mt19937 rng(0x3c0a);
     for (int i = 0; i < 100; ++i) {
         for (int k = 0; k < 32; ++k) objA[k] = objB[k] = static_cast<uint8_t>(rng());
         orig4(objA, static_cast<uint32_t>(rng()));
-        ours4(objB, static_cast<uint32_t>(rng()));
+        reinterpret_cast<cEventKeyConst *>(objB)->cEventKeyConst::Read(reinterpret_cast<ifaces::cIGZPersistReader *>(static_cast<uintptr_t>(rng())));
         orig8(objA, static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()));
-        ours8(objB, static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()));
+        reinterpret_cast<cEventKeyConst *>(objB)->cEventKeyConst::SetProperty(
+            reinterpret_cast<const char *>(static_cast<uintptr_t>(rng())),
+            reinterpret_cast<const char *>(static_cast<uintptr_t>(rng())));
         ++ctx.cases;
         if (std::memcmp(objA, objB, 32) != 0) ctx.Fail("a no-op slot changed the object");
     }
@@ -963,10 +992,11 @@ DIFF_TEST(AnimChannels_EventKeyConst_Getters, 0xa29240)
         }
         cEventKeyConst *o = reinterpret_cast<cEventKeyConst *>(bytes);
         ++ctx.cases;
-        const float fa = origF(bytes), fb = o->GetFloat11();
-        if (Bits(fa) != Bits(fb)) ctx.Fail("GetFloat11: original %08x ours %08x", Bits(fa), Bits(fb));
-        if (orig12(bytes) != o->GetSigned12()) ctx.Fail("GetSigned12: original %d ours %d", orig12(bytes), o->GetSigned12());
-        if (orig13(bytes) != o->GetDword13()) ctx.Fail("GetDword13: original %08x ours %08x", orig13(bytes), o->GetDword13());
+        const float fa = origF(bytes), fb = o->cEventKeyConst::GetTime();
+        if (Bits(fa) != Bits(fb)) ctx.Fail("GetTime: original %08x ours %08x", Bits(fa), Bits(fb));
+        if (orig12(bytes) != o->cEventKeyConst::GetValue()) ctx.Fail("GetValue: original %d ours %d", orig12(bytes), o->cEventKeyConst::GetValue());
+        const uint32_t name = uint32_t(reinterpret_cast<uintptr_t>(o->cEventKeyConst::GetName()));
+        if (orig13(bytes) != name) ctx.Fail("GetName: original %08x ours %08x", orig13(bytes), name);
     }
 }
 
@@ -979,27 +1009,33 @@ DIFF_TEST(AnimChannels_EventKeyConst_ConstructDestruct, 0xa29140)
         alignas(4) uint8_t a[32], b[32], c[32], d[32];
         for (int k = 0; k < 32; ++k) a[k] = b[k] = c[k] = d[k] = static_cast<uint8_t>(rng());
         void *ra = origCtor(a);
-        void *rb = reinterpret_cast<cEventKeyConst *>(b)->Construct();
+        void *rb = ::new (b) cEventKeyConst();
         origDtor(c);
-        reinterpret_cast<cEventKeyConst *>(d)->Destruct();
+        reinterpret_cast<cEventKeyConst *>(d)->~cEventKeyConst();
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct: return value");
-        if (std::memcmp(a, b, 32) != 0) ctx.Fail("Construct: object bytes differ");
-        if (std::memcmp(c, d, 32) != 0) ctx.Fail("Destruct: object bytes differ");
-        if (*reinterpret_cast<void *const *>(b) != ctx.image.At(cEventKeyConst::kVTable)) ctx.Fail("Construct: vtable");
+        if (std::memcmp(a + 4, b + 4, 28) != 0) ctx.Fail("Construct: object bytes differ");
+        if (std::memcmp(c + 4, d + 4, 28) != 0) ctx.Fail("Destruct: object bytes differ");
+        const uint32_t expected = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cEventKeyConst::kVTable)));
+        uint32_t gotB = 0, gotD = 0;
+        std::memcpy(&gotB, b, sizeof(gotB));
+        std::memcpy(&gotD, d, sizeof(gotD));
+        if (vtpair::ToGame(gotB) != expected) ctx.Fail("Construct: vtable");
+        if (vtpair::ToGame(gotD) != expected) ctx.Fail("Destruct: vtable");
     }
 }
 
 DIFF_TEST(AnimChannels_EventKeyConst_GetTypeName, 0xa29270)
 {
     HANDLE heap = GetProcessHeap();
-    auto orig = ctx.Original<cEventKeyConst::ClassNameResult *(__thiscall *)(void *, cEventKeyConst::ClassNameResult *)>(0xa29270);
+    using TypeName = nGZSceneDBAnim::SharedChannelTypeName;
+    auto orig = ctx.Original<TypeName *(__thiscall *)(void *, TypeName *)>(0xa29270);
     uint8_t self[16] = {};
     for (int i = 0; i < 50; ++i) {
-        cEventKeyConst::ClassNameResult a = {reinterpret_cast<void *>(0x11111111), 0x22222222, 0x33333333};
-        cEventKeyConst::ClassNameResult b = a;
+        TypeName a = {reinterpret_cast<void *>(0x11111111), 0x22222222, 0x33333333};
+        TypeName b = a;
         auto *ra = orig(self, &a);
-        auto *rb = reinterpret_cast<cEventKeyConst *>(self)->GetTypeName(&b);
+        auto *rb = nGZSceneDBAnim::cEventKeyConstAdapters::GetTypeInfo(reinterpret_cast<cEventKeyConst *>(self), nullptr, &b);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("GetTypeName: return value");
         if (a.typeId != b.typeId || a.count != b.count) ctx.Fail("GetTypeName: id or count differ");
@@ -1008,12 +1044,137 @@ DIFF_TEST(AnimChannels_EventKeyConst_GetTypeName, 0xa29270)
             ctx.Fail("GetTypeName: string block missing");
         } else {
             // 0x20 bytes: vtable, characters, size, capacity, reference count (changed by the AddRef the call makes).
-            if (std::memcmp(sa, sb, 0x20) != 0) ctx.Fail("GetTypeName: string object differs");
+            if (!vtpair::SameBytes(sa, sb, 0x20)) ctx.Fail("GetTypeName: string object differs");
             if (HeapSize(heap, 0, sa) != HeapSize(heap, 0, sb)) ctx.Fail("GetTypeName: block sizes differ");
-            if (*reinterpret_cast<const void *const *>(sb) != ctx.image.At(0xd9b470)) ctx.Fail("GetTypeName: string vtable");
+            if (!vtpair::IsTableOf(vtpair::WordAt(sb), vtpair::Side::Ours, 0xd9b470)) ctx.Fail("GetTypeName: string vtable");
             if (std::strcmp(reinterpret_cast<const char *>(sb + 4), "cEventKeyConst") != 0) ctx.Fail("GetTypeName: text");
         }
         ::operator delete(a.name);
         ::operator delete(b.name);
     }
+}
+
+// Exercises compiler-emitted vtables on properly constructed objects through base/interface pointers (B8).
+namespace {
+void *__cdecl HeapMallocForVTableTest(uint32_t bytes) { return ::operator new(bytes ? bytes : 1); }
+
+template <class Iface, uint32_t N> class FakeChannelType : public virtual Iface {
+public:
+    bool QueryInterface(uint32_t, void **) override { return false; }
+    uint32_t AddRef() override { return 1; }
+    uint32_t Release() override { return 1; }
+    void Read(ifaces::cIGZPersistReader *) override {}
+    cPersistTypeInfo GetTypeInfo() override { return {}; }
+    void Write(ifaces::cIGZPersistWriter *) override {}
+    uint32_t ComponentCount() override { return N; }
+    uint32_t Count() override { return N; }
+    uint32_t ByteSize() override { return N * 4; }
+    int32_t KeyChannelCount() override { return 0; }
+    nGZSceneDBAnim::cIChannelStrategy *GetHandler() override { return nullptr; }
+};
+
+FakeChannelType<nGZSceneDBAnim::cIChannelTypeF<1>, 1> gFakeTypeF1;
+FakeChannelType<nGZSceneDBAnim::cIChannelTypeXYZ, 3> gFakeTypeXYZ;
+FakeChannelType<nGZSceneDBAnim::cIChannelTypeQ, 4> gFakeTypeQ;
+void *__cdecl FakeF1Instance() { return static_cast<nGZSceneDBAnim::cIChannelTypeF<1> *>(&gFakeTypeF1); }
+void *__cdecl FakeXYZInstance() { return static_cast<nGZSceneDBAnim::cIChannelTypeXYZ *>(&gFakeTypeXYZ); }
+void *__cdecl FakeQInstance() { return static_cast<nGZSceneDBAnim::cIChannelTypeQ *>(&gFakeTypeQ); }
+} // namespace
+
+DIFF_TEST(AnimChannels_VTableDispatch, 0x9efd10)
+{
+    shape::StandIn mallocStandIn{0x1be3b0, &RZMemory::Malloc, &HeapMallocForVTableTest};
+    shape::StandIn f1StandIn{0x9dc160, &nGZSceneDBAnim::cChannelTypeF1::Instance, &FakeF1Instance};
+    shape::StandIn xyzStandIn{0x9dd510, &nGZSceneDBAnim::cChannelTypeXYZ::Instance, &FakeXYZInstance};
+    shape::StandIn qStandIn{0x9dd9a0, &nGZSceneDBAnim::cChannelTypeQ::Instance, &FakeQInstance};
+    auto &dataElem = *static_cast<uint32_t *>(ctx.image.At(0x10632a8));
+    auto &dataBlock = *static_cast<uint32_t *>(ctx.image.At(0x10632ac));
+    auto &dataBlocks = *static_cast<uint32_t *>(ctx.image.At(0x10632b0));
+    auto &dataFree = *static_cast<uint32_t *>(ctx.image.At(0x10632b4));
+    const uint32_t savedElem = dataElem, savedBlock = dataBlock, savedBlocks = dataBlocks, savedFree = dataFree;
+    dataElem = 0x2c;
+    dataBlock = 0x2c * 4;
+    dataBlocks = 0;
+    dataFree = 0;
+
+    // cChannelUberQ
+    {
+        cChannelUberQ q;
+        cChannelUber *base = &q;
+        cIGZUnknown *unk = &q;
+        void *ppv = nullptr;
+        ++ctx.cases;
+        if (!unk->QueryInterface(0xac704952u, &ppv) || ppv != &q || q.refCount_ != 1)
+            ctx.Fail("cChannelUberQ vtable QI");
+        if (unk->AddRef() != 2 || unk->Release() != 1) ctx.Fail("cChannelUberQ vtable AddRef/Release");
+        if (base->AsQ() != &q || base->AsXYZ() != nullptr || base->AsAttribute() != nullptr)
+            ctx.Fail("cChannelUberQ vtable As*");
+        alignas(16) uint8_t rec[0x40] = {};
+        q.mode_ = 0;
+        q.target_ = nullptr;
+        if (Bits(base->EvaluateBlended(0, rec, nullptr)) != Bits(0.0f)) ctx.Fail("cChannelUberQ vtable slot 7");
+        if (Bits(base->EvaluateUnblended(0, rec)) != Bits(0.0f)) ctx.Fail("cChannelUberQ vtable slot 8");
+        q.refCount_ = 0; // stack object
+    }
+    // cChannelUberXYZ
+    {
+        cChannelUberXYZ xyz;
+        cChannelUber *base = &xyz;
+        cIGZUnknown *unk = &xyz;
+        void *ppv = nullptr;
+        ++ctx.cases;
+        if (!unk->QueryInterface(0xcc70496eu, &ppv) || ppv != &xyz || xyz.refCount_ != 1)
+            ctx.Fail("cChannelUberXYZ vtable QI");
+        if (unk->AddRef() != 2 || unk->Release() != 1) ctx.Fail("cChannelUberXYZ vtable AddRef/Release");
+        if (base->AsQ() != nullptr || base->AsXYZ() != &xyz || base->AsAttribute() != nullptr)
+            ctx.Fail("cChannelUberXYZ vtable As*");
+        alignas(16) uint8_t rec[0x40] = {};
+        xyz.mode_ = 0;
+        xyz.target_ = nullptr;
+        if (Bits(base->EvaluateBlended(0, rec, nullptr)) != Bits(0.0f)) ctx.Fail("cChannelUberXYZ vtable slot 7");
+        if (Bits(base->EvaluateUnblended(0, rec)) != Bits(0.0f)) ctx.Fail("cChannelUberXYZ vtable slot 8");
+        xyz.refCount_ = 0;
+    }
+    // cChannelUberAttribute
+    {
+        cChannelUberAttribute attr;
+        cChannelUber *base = &attr;
+        cIGZUnknown *unk = &attr;
+        void *ppv = nullptr;
+        ++ctx.cases;
+        if (!unk->QueryInterface(0x6ce2e072u, &ppv) || ppv != &attr || attr.refCount_ != 1)
+            ctx.Fail("cChannelUberAttribute vtable QI");
+        if (unk->AddRef() != 2 || unk->Release() != 1) ctx.Fail("cChannelUberAttribute vtable AddRef/Release");
+        if (base->AsQ() != nullptr || base->AsXYZ() != nullptr || base->AsAttribute() != &attr)
+            ctx.Fail("cChannelUberAttribute vtable As*");
+        alignas(16) uint8_t rec[0x40] = {};
+        attr.mode_ = 0;
+        attr.target_ = nullptr;
+        if (Bits(base->EvaluateBlended(0, rec, nullptr)) != Bits(0.0f)) ctx.Fail("cChannelUberAttribute vtable slot 7");
+        if (Bits(base->EvaluateUnblended(0, rec)) != Bits(0.0f)) ctx.Fail("cChannelUberAttribute vtable slot 8");
+        attr.refCount_ = 0;
+    }
+    // cEventKeyConst
+    {
+        cEventKeyConst key;
+        key.time_ = 42;
+        key.value_ = -7;
+        const char *const kLabel = "evt";
+        std::memcpy(key.namePtrBytes_, &kLabel, sizeof(kLabel));
+        nGZSceneDBAnim::cIEventKey *iface = &key;
+        void *ppv = nullptr;
+        ++ctx.cases;
+        if (!iface->QueryInterface(0x5b42776du, &ppv) || ppv != &key) ctx.Fail("cEventKeyConst vtable QI");
+        if (iface->AddRef() != 1 || iface->Release() != 1) ctx.Fail("cEventKeyConst vtable AddRef/Release");
+        if (Bits(iface->GetTime()) != Bits(42.0f) || iface->GetValue() != -7 || std::strcmp(iface->GetName(), "evt") != 0)
+            ctx.Fail("cEventKeyConst vtable getters");
+        cPersistTypeInfo info = iface->GetTypeInfo();
+        if (info.mTypeId != 0x3b427766 || info.mVersion != 5 || !info.mName) ctx.Fail("cEventKeyConst vtable GetTypeInfo");
+        ::operator delete(info.mName);
+    }
+
+    dataElem = savedElem;
+    dataBlock = savedBlock;
+    dataBlocks = savedBlocks;
+    dataFree = savedFree;
 }

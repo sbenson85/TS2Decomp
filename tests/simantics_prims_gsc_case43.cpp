@@ -7,8 +7,10 @@
 // logging stand-ins in the image, so the original and our code reach the same stand-ins; the stand-ins log the position bytes and
 // the handle they are handed (this is what caught the swapped arguments of the worker call). The original and ours run on
 // identical worlds; the log, the result (or the thrown code) and the final reference counts must match.
+#include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
+#include "world/ObjectPlacement.h"
 #include "simantics/PrimGenericSimCall.h"
 #include "simantics/PrimGenericSimCallMisc.h"
 
@@ -329,7 +331,8 @@ uint32_t __cdecl StubPlace(void *object, const uint32_t *second, const int32_t *
 struct CodePatch {
     uint8_t *site;
     uint8_t saved[5];
-    CodePatch(difftest::Context &ctx, uint32_t rva, void *stand) : site(ctx.image.At<uint8_t>(rva))
+    CodePatch(difftest::Context &ctx, uint32_t rva, void *stand) : CodePatch(ctx.image.At<uint8_t>(rva), stand) {}
+    CodePatch(void *at, void *stand) : site(static_cast<uint8_t *>(at))
     {
         std::memcpy(saved, site, 5);
         DWORD old;
@@ -449,7 +452,7 @@ void BuildWorld(uint32_t seed, const Constants &c)
     std::mt19937 r(seed);
     World &w = gWorld;
     std::memset(&w, 0, sizeof(w));
-    w.self.mVTable = gVtSelf;
+    w.self.mPrimaryFace = gVtSelf;
     w.self.mSecondary = gVtSelf;
     w.self.mContext = &w.context;
     w.context.vt = gVtContext;
@@ -543,7 +546,7 @@ template <typename Call> Outcome Run(Call call)
     gWorld.placeCalls = 0;
     PrimParamView param;
     std::memset(&param, 0, sizeof(param));
-    param.mWord4 = 43;
+    param.mOperands[0] = 43;
     Outcome o;
     try {
         o.ret = Guarded(call, &param);
@@ -601,8 +604,8 @@ DIFF_TEST(simantics_gsc_case43, 0x58bc50)
 {
     InitVtables();
     gImageBase = reinterpret_cast<uintptr_t>(ctx.image.At<uint8_t>(0));
-    CodePatch patchBlocked(ctx, 0x7e7e00, reinterpret_cast<void *>(&StubPositionBlocked));
-    CodePatch patchPlace(ctx, 0x7e8c60, reinterpret_cast<void *>(&StubPlace));
+    shape::StandIn patchBlocked{0x7e7e00u, &ObjectPlacement::PositionBlocked, &StubPositionBlocked};
+    shape::StandIn patchPlace{0x7e8c60u, &ObjectPlacement::Validate, &StubPlace};
     using Fn = uint32_t(__thiscall *)(void *, void *, const void *);
     const Fn original = ctx.Original<Fn>(0x58bc50);
 

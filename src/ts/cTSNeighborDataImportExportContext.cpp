@@ -1,144 +1,150 @@
 #include "ts/cTSNeighborDataImportExportContext.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 
 #include <algorithm>
 #include <new>
 
 namespace {
 
-template <typename R, typename... A> R Call(const void *object, int slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(const void *, A...)>(object, slot)(object, args...);
-}
-
-// Stream slots this class uses (reading and writing share the numbers): 9 a 32-bit word (version and counts), 8 a 32-bit word
-// (ids and values), 18 the error state.
-constexpr int kStreamCountSlot = 9;
-constexpr int kStreamIdSlot = 8;
-constexpr int kStreamErrorSlot = 18;
 constexpr uint32_t kWriteVersion = 2;
 
-constexpr int kQueryInterfaceSlot = 0;
-constexpr int kAddRefSlot = 1;
-constexpr int kCopyResolvedSlot = 29;
-constexpr int kDeletingDestructorSlot = 37;
-
-void WriteIdSet(void *stream, const NeighborIdSet &ids)
+void WriteIdSet(ifaces::cIGZOStream *stream, const NeighborIdSet &ids)
 {
-    Call<uint8_t>(stream, kStreamCountSlot, uint32_t(ids.size()));
-    for (int32_t id : ids) Call<uint8_t>(stream, kStreamIdSlot, uint32_t(id));
+    stream->SetUint32(uint32_t(ids.size()));
+    for (int32_t id : ids) stream->SetSint32(id);
 }
 
-void WriteIdMap(void *stream, const NeighborIdMap &map)
+void WriteIdMap(ifaces::cIGZOStream *stream, const NeighborIdMap &map)
 {
-    Call<uint8_t>(stream, kStreamCountSlot, uint32_t(map.size()));
+    stream->SetUint32(uint32_t(map.size()));
     for (const auto &entry : map) {
-        Call<uint8_t>(stream, kStreamIdSlot, entry.first);
-        Call<uint8_t>(stream, kStreamIdSlot, entry.second);
+        stream->SetSint32(static_cast<int32_t>(entry.first));
+        stream->SetSint32(static_cast<int32_t>(entry.second));
     }
 }
 
 // Reads a count and that many ids into the set (an id already there is skipped).
-void ReadIdSet(void *stream, NeighborIdSet &ids)
+void ReadIdSet(ifaces::cIGZIStream *stream, NeighborIdSet &ids)
 {
     uint32_t count = 0;
-    Call<uint8_t>(stream, kStreamCountSlot, &count);
+    stream->GetUint32(&count);
     for (uint32_t i = 0; i < count; ++i) {
         int32_t id = 0;
-        Call<uint8_t>(stream, kStreamIdSlot, &id);
+        stream->GetSint32(&id);
         if (ids.find(id) == ids.end()) ids.insert(id);
     }
 }
 
 // Reads a count and that many (key, value) pairs into the table.
-void ReadIdMap(void *stream, NeighborIdMap &map)
+void ReadIdMap(ifaces::cIGZIStream *stream, NeighborIdMap &map)
 {
     uint32_t count = 0;
-    Call<uint8_t>(stream, kStreamCountSlot, &count);
+    stream->GetUint32(&count);
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t key = 0, value = 0;
-        Call<uint8_t>(stream, kStreamIdSlot, &key);
-        Call<uint8_t>(stream, kStreamIdSlot, &value);
-        map[key] = value;
+        int32_t key = 0, value = 0;
+        stream->GetSint32(&key);
+        stream->GetSint32(&value);
+        map[static_cast<uint32_t>(key)] = static_cast<uint32_t>(value);
     }
 }
 
 } // namespace
 
-// ---- construction and destruction ----
+// ---- construction ----
 
-cTSNeighborDataImportExportContext *cTSNeighborDataImportExportContext::Create()
+cTSNeighborDataImportExportContext *__cdecl cTSNeighborDataImportExportContext::Create()
 {
-    void *memory = ::operator new(kSize, std::nothrow);
-    if (!memory) return nullptr;
-    auto *self = static_cast<cTSNeighborDataImportExportContext *>(memory);
-    self->mVTable = GameAddress(kVTable);
-    self->mSerialVTable = GameAddress(kSerialVTable);
-    self->mRefCount = 0;
-    new (&self->mListedIds) ServiceWordVector();
-    for (auto &word : self->mField18) word = 0;
-    new (&self->mObjects) NeighborContextList();
-    new (&self->mResolved) NeighborIdSet();
-    new (&self->mPending) NeighborIdSet();
-    new (&self->mMapA) NeighborIdMap();
-    new (&self->mMapB) NeighborIdMap();
-    new (&self->mMapC) NeighborIdMap();
-    new (&self->mHeld) NeighborDataRef();
-    self->mField1 = kNoValue;
-    return self;
+    return new (std::nothrow) cTSNeighborDataImportExportContext();
 }
 
-cTSNeighborDataImportExportContext *cTSNeighborDataImportExportContext::DeletingDestructor(uint32_t flags)
-{
-    mVTable = GameAddress(kVTable);
-    mSerialVTable = GameAddress(kSerialVTable);
-    mHeld.~NeighborDataRef();
-    mMapC.~NeighborIdMap();
-    mMapB.~NeighborIdMap();
-    mMapA.~NeighborIdMap();
-    mPending.~NeighborIdSet();
-    mResolved.~NeighborIdSet();
-    mObjects.~NeighborContextList();
-    mListedIds.~ServiceWordVector();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
+// ---- cIGZUnknown ----
 
-uint8_t cTSNeighborDataImportExportContext::QueryInterface(uint32_t id, void **out)
+bool cTSNeighborDataImportExportContext::QueryInterface(uint32_t id, void **out)
 {
-    if (!out) return 0;
-    if (id == 0x456b8f1d || id == 1 || id == 0xdb5c0c2 || id == 0x6db5bf2e) {
-        *out = this;
-    } else if (id == 0xe4fda3d4) {
-        *out = SerialFace();
+    if (!out) return false;
+    if (id == kPersistResourceId || id == 1 || id == cITSNeighborDataImportExportContext::kIid || id == kBaseContextId) {
+        *out = static_cast<cITSNeighborDataImportExportContext *>(this);
+    } else if (id == kSerializableId) {
+        *out = static_cast<cIGZSerializable *>(this);
     } else {
-        return 0;
+        return false;
     }
-    Call<uint32_t>(this, kAddRefSlot);
-    return 1;
+    AddRef();
+    return true;
+}
+
+uint32_t cTSNeighborDataImportExportContext::AddRef()
+{
+    return ++mRefCount;
 }
 
 uint32_t cTSNeighborDataImportExportContext::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    Call<void *>(this, kDeletingDestructorSlot, uint32_t(1));
+    delete this;
     return 0;
 }
 
-uint32_t cTSNeighborDataImportExportContext::GetClassId()
+// ---- cIGZPersistResource ----
+
+cGZPersistResourceKey cTSNeighborDataImportExportContext::GetKey()
 {
-    return kClassId;
+    return mKey;
 }
 
-// ---- the held object ----
-
-uint8_t cTSNeighborDataImportExportContext::QueryHeld(uint32_t id, void **out)
+bool cTSNeighborDataImportExportContext::SetKey(const cGZPersistResourceKey &key)
 {
-    void *held = mHeld.Get();
-    if (!held) return 0;
-    return Call<uint8_t>(held, kQueryInterfaceSlot, id, out);
+    mKey = key;
+    return true;
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetType()
+{
+    return mKey.type;
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetGroup()
+{
+    return mKey.group;
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetInstance()
+{
+    return mKey.instance;
+}
+
+bool cTSNeighborDataImportExportContext::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSNeighborDataImportExportContext::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSNeighborDataImportExportContext::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetRefCount()
+{
+    return mRefCount;
+}
+
+// ---- cITSDataImportExportContext ----
+
+bool cTSNeighborDataImportExportContext::QueryHeld(uint32_t id, void **out)
+{
+    auto *held = static_cast<cIGZUnknown *>(mHeld.Get());
+    if (!held) return false;
+    return held->QueryInterface(id, out);
 }
 
 void cTSNeighborDataImportExportContext::SetHeld(void *object)
@@ -146,7 +152,15 @@ void cTSNeighborDataImportExportContext::SetHeld(void *object)
     mHeld.Assign(object);
 }
 
-// ---- the object list ----
+uint32_t cTSNeighborDataImportExportContext::GetContextGroup()
+{
+    return mContextGroup;
+}
+
+void cTSNeighborDataImportExportContext::SetContextGroup(uint32_t group)
+{
+    mContextGroup = group;
+}
 
 void cTSNeighborDataImportExportContext::AddObject(void *object)
 {
@@ -169,9 +183,19 @@ void cTSNeighborDataImportExportContext::ClearObjects()
     mObjects.clear();
 }
 
-void cTSNeighborDataImportExportContext::CopyObjects(ServiceWordVector *out)
+void cTSNeighborDataImportExportContext::CopyObjects(ServicePointerVector *out)
 {
-    for (const auto &entry : mObjects) out->push_back(uint32_t(reinterpret_cast<uintptr_t>(entry.Get())));
+    for (const auto &entry : mObjects) out->push_back(entry.Get());
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetClassId()
+{
+    return kClassId;
+}
+
+cIGZPersistResource *cTSNeighborDataImportExportContext::AsPersistResource()
+{
+    return static_cast<cIGZPersistResource *>(this);
 }
 
 // ---- the vector of ids ----
@@ -206,14 +230,14 @@ void cTSNeighborDataImportExportContext::RemoveId(int32_t id)
     mPending.erase(id);
 }
 
-uint8_t cTSNeighborDataImportExportContext::IsResolved(int32_t id)
+bool cTSNeighborDataImportExportContext::IsResolved(int32_t id)
 {
     return mResolved.find(id) != mResolved.end();
 }
 
-uint8_t cTSNeighborDataImportExportContext::IsKnown(int32_t id)
+bool cTSNeighborDataImportExportContext::IsKnown(int32_t id)
 {
-    if (mPending.find(id) != mPending.end()) return 1;
+    if (mPending.find(id) != mPending.end()) return true;
     return mResolved.find(id) != mResolved.end();
 }
 
@@ -224,25 +248,25 @@ void cTSNeighborDataImportExportContext::CopyResolved(ServiceWordVector *out)
 
 void cTSNeighborDataImportExportContext::CopyAll(ServiceWordVector *out)
 {
-    Call<void>(this, kCopyResolvedSlot, out);
+    CopyResolved(out);
     for (int32_t id : mPending) out->push_back(uint32_t(id));
 }
 
 // ---- the tables ----
 
-uint8_t cTSNeighborDataImportExportContext::SetMapA(int32_t id, uint32_t value)
+bool cTSNeighborDataImportExportContext::SetMapA(int32_t id, uint32_t value)
 {
-    if (!IsKnown(id)) return 0;
+    if (!IsKnown(id)) return false;
     mMapA[uint32_t(id)] = value;
-    return 1;
+    return true;
 }
 
-uint8_t cTSNeighborDataImportExportContext::GetMapA(uint32_t key, uint32_t *value)
+bool cTSNeighborDataImportExportContext::GetMapA(uint32_t key, uint32_t *value)
 {
     auto found = mMapA.find(key);
-    if (found == mMapA.end()) return 0;
+    if (found == mMapA.end()) return false;
     *value = found->second;
-    return 1;
+    return true;
 }
 
 uint32_t cTSNeighborDataImportExportContext::GetMapC(uint32_t key)
@@ -251,86 +275,76 @@ uint32_t cTSNeighborDataImportExportContext::GetMapC(uint32_t key)
     return found == mMapC.end() ? kNoValue : found->second;
 }
 
-uint8_t cTSNeighborDataImportExportContext::AddMapC(int32_t id, uint32_t value)
+bool cTSNeighborDataImportExportContext::AddMapC(int32_t id, uint32_t value)
 {
-    if (!IsKnown(id)) return 0;
-    if (mMapC.find(uint32_t(id)) != mMapC.end()) return 0;
+    if (!IsKnown(id)) return false;
+    if (mMapC.find(uint32_t(id)) != mMapC.end()) return false;
     mMapC[uint32_t(id)] = value;
-    return 1;
+    return true;
 }
 
-uint8_t cTSNeighborDataImportExportContext::SetMapBForValue(uint32_t a, uint32_t b)
+bool cTSNeighborDataImportExportContext::SetMapBForValue(uint32_t a, uint32_t b)
 {
     for (const auto &entry : mMapC) {
         if (entry.second == a) {
             mMapB[a] = b;
-            return 1;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
-uint8_t cTSNeighborDataImportExportContext::GetMapB(uint32_t key, uint32_t *value)
+bool cTSNeighborDataImportExportContext::GetMapB(uint32_t key, uint32_t *value)
 {
     auto found = mMapB.find(key);
-    if (found == mMapB.end()) return 0;
+    if (found == mMapB.end()) return false;
     *value = found->second;
-    return 1;
+    return true;
 }
 
-// ---- the serialize face ----
+// ---- cIGZSerializable (+4) ----
 
-cTSNeighborDataImportExportContext *NeighborContextSerialFace::Owner()
+bool cTSNeighborDataImportExportContext::Write(ifaces::cIGZOStream *stream)
 {
-    return reinterpret_cast<cTSNeighborDataImportExportContext *>(reinterpret_cast<uint8_t *>(this) - 4);
+    stream->SetUint32(kWriteVersion);
+    WriteIdSet(stream, mResolved);
+    WriteIdSet(stream, mPending);
+    WriteIdMap(stream, mMapC);
+    WriteIdMap(stream, mMapA);
+    WriteIdMap(stream, mMapB);
+    return stream->GetError() == 0;
 }
 
-uint8_t NeighborContextSerialFace::QueryInterface(uint32_t id, void **out)
+bool cTSNeighborDataImportExportContext::Read(ifaces::cIGZIStream *stream)
 {
-    return Owner()->QueryInterface(id, out);
-}
-
-uint32_t NeighborContextSerialFace::Release()
-{
-    return Owner()->Release();
-}
-
-uint32_t NeighborContextSerialFace::GetGZCLSID()
-{
-    return Owner()->GetClassId();
-}
-
-uint8_t NeighborContextSerialFace::Write(void *stream)
-{
-    auto *owner = Owner();
-    Call<uint8_t>(stream, kStreamCountSlot, kWriteVersion);
-    WriteIdSet(stream, owner->mResolved);
-    WriteIdSet(stream, owner->mPending);
-    WriteIdMap(stream, owner->mMapC);
-    WriteIdMap(stream, owner->mMapA);
-    WriteIdMap(stream, owner->mMapB);
-    return Call<uint8_t>(stream, kStreamErrorSlot) == 0;
-}
-
-uint8_t NeighborContextSerialFace::Read(void *stream)
-{
-    auto *owner = Owner();
-    owner->mResolved.clear();
-    owner->mPending.clear();
-    owner->mMapA.clear();
-    owner->mMapB.clear();
-    owner->mMapC.clear();
+    mResolved.clear();
+    mPending.clear();
+    mMapA.clear();
+    mMapB.clear();
+    mMapC.clear();
     // A failed read leaves the locals as they were (stack words in the original): they start at zero.
     uint32_t version = 0;
-    Call<uint8_t>(stream, kStreamCountSlot, &version);
+    stream->GetUint32(&version);
     if (version >= 1) {
-        ReadIdSet(stream, owner->mResolved);
-        ReadIdSet(stream, owner->mPending);
-        ReadIdMap(stream, owner->mMapC);
+        ReadIdSet(stream, mResolved);
+        ReadIdSet(stream, mPending);
+        ReadIdMap(stream, mMapC);
         if (version >= 2) {
-            ReadIdMap(stream, owner->mMapA);
-            ReadIdMap(stream, owner->mMapB);
+            ReadIdMap(stream, mMapA);
+            ReadIdMap(stream, mMapB);
         }
     }
-    return Call<uint8_t>(stream, kStreamErrorSlot) == 0;
+    return stream->GetError() == 0;
+}
+
+uint32_t cTSNeighborDataImportExportContext::GetGZCLSID()
+{
+    return kClassId;
+}
+
+// ---- hook adapters (non-virtual dispatch for remaining RVA hooks) ----
+
+uint32_t __fastcall cTSNeighborDataImportExportContextAdapters::GetClassId(Self *self, void *)
+{
+    return self->cTSNeighborDataImportExportContext::GetClassId();
 }

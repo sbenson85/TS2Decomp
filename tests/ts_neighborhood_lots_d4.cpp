@@ -131,7 +131,7 @@ DIFF_TEST(NeighborhoodLotsD_ValidateInventories, 0x478ed0)
                 F(3).value[0] = rng() & 3;
                 if (seed % 7 != 3) nb->mStateHelper = &F(19);   // else the framework makes it
                 if (seed % 7 != 3) ++F(19).refs;
-                nb->mByteC8 = (seed % 6) != 0;
+                nb->mLotsLoaded = (seed % 6) != 0;
                 for (int16_t key : {int16_t(1), int16_t(2), int16_t(3), int16_t(5)})
                     if (rng() % 3) nb->mMembers1[key].Assign(&F(13 + rng() % 3));
                 if (rng() % 3) nb->mMembers1[int16_t(1)];   // a null value

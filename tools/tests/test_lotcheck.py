@@ -256,6 +256,22 @@ class Pure(unittest.TestCase):
         self.assertEqual(L.id_words_only(run, struct.pack("<HHH", 7, 0xF5, 0xF5), pairs), [])
         self.assertEqual(L.id_words_only(run, run + b"\0", pairs), [-1])
 
+    def test_unexplained_bytes_outside_the_schedule_table(self):
+        # Offsets 0-3 stand for the object list, 4-7 for the schedule table, 8-9 for the rest.
+        refs = [bytes([1, 2, 3, 4, 10, 20, 30, 40, 5, 6]), bytes([1, 2, 3, 4, 11, 20, 31, 40, 5, 6])]
+        ref = refs[0]
+        mapped = bytes([9, 2, 3, 4, 12, 20, 30, 40, 5, 6])       # a mapped id byte and a varying schedule byte
+        self.assertEqual(L.unexplained_bytes(mapped, ref, refs)[0], [0])                # raw: the id byte counts
+        self.assertEqual(L.unexplained_bytes(mapped, ref, refs, (4, 8))[0], [])         # mapped: explained
+        self.assertEqual(L.unexplained_bytes(mapped, ref, refs, (4, 8))[1], [0, 4])     # still reported as differing
+        constant = bytes([9, 2, 3, 4, 10, 21, 30, 40, 5, 6])     # a schedule byte where the references agree
+        self.assertEqual(L.unexplained_bytes(constant, ref, refs, (4, 8))[0], [5])      # never excused
+        edges = bytes([1, 2, 3, 7, 10, 20, 30, 41, 7, 6])        # the table's last byte, and both neighbours
+        self.assertEqual(L.unexplained_bytes(edges, ref, refs, (4, 8))[0], [7])
+        self.assertEqual(L.unexplained_bytes(edges, ref, refs)[0], [3, 7, 8])
+        self.assertEqual(L.unexplained_bytes(mapped, None, refs, (4, 8))[0],            # no closest record: raw
+                         [i for i in range(10) if i not in (4, 6)])
+
     def test_countdowns(self):
         base = [0x30000 | 500, 0x30000 | 10, 0x10000 | 40, 0x30000 | 600]
         side = [0x30000 | 400, 0x30000 | 77, 0x10000 | 40, 0x30000 | 501]   # t = 100; id 4 one pass short

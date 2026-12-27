@@ -26,7 +26,7 @@ public:
     static constexpr float kStrengthScale = 0.25f;
     static constexpr float kMaxAngleSum = 3.1101768f; // 0xe6ba50 (bits 0x40470d23): past it the cone is reset
 
-    cSpotLight() = default;           // 0xa46140 (flag 1)
+    cSpotLight() { mShape.mData = {}; } // 0xa46140 (flag 1): the bound starts zeroed (0x193580)
     ~cSpotLight() override = default; // 0xa46790; deleting 0xa46b70 (primary 12), 0xa46872 (node face 58)
 
     static cIStandardLight *__cdecl Create(); // 0xa47cf0 (hooked)
@@ -45,8 +45,8 @@ public:
     void Update() override { OnLightChanged(); }     // 46 (shared 0xa47440)
     void SetConeAngle(float value) override;         // 47 (0xa4a0b0, once hooked in SGLights)
     void SetConeFalloffAngle(float value) override;  // 48 (0xa4a0e0)
-    void GetParams(float *out, uint32_t unused) override; // 50 (0xa48c40): as the point light's, then the two angles
-    float GetFalloff() override { return mFalloff; }  // 54
+    void GetParams(float *out, const ShaderFrame *item) override; // 50 (0xa48c40): as the point light's, then the two angles
+    float GetFalloff() override { return mFalloff; }  // 54 (shared 0x22ab70)
     float GetRange() override { return mRange; }      // 55
     float GetConeAngle() override { return mConeAngle; }              // 56 (shared 0x20c680)
     float GetConeFalloffAngle() override { return mConeFalloffAngle; } // 57 (shared 0x1547a0)
@@ -65,7 +65,7 @@ public:
     float mStrength = 0.0f;           // +0x74
     float mCosOuter = 0.0f;           // +0x78
     float mCosInner = 0.0f;           // +0x7c
-    EmbeddedConeShape mShape;         // +0x80
+    nGZCompGeom::cTranslatedConeShape mShape; // +0x80: the bound (radius, half height, position)
 };
 
 } // namespace nGZSceneGraph

@@ -21,6 +21,7 @@
 // last, the table or bitmap (and over 0x1000 bytes the aligned block's size), the allocator and its order compared.
 // The 2D renderer fake hands out one static vertex buffer filled with a sentinel before each lock, so a write outside the
 // vertices or indices the brush was asked for, or one missing, shows in the hash.
+#include "vt_pairs.h"
 #include "code_patch.h"
 #include "difftest.h"
 
@@ -34,6 +35,7 @@
 #include "rz/StaticGetters.h"
 #include "sg/TextureDescription.h"
 
+#include <bit>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -311,17 +313,17 @@ void __fastcall FakeApplyStateCommand(void *, void *, uint32_t word)
     const auto *const header = reinterpret_cast<const cStateHeader *>(uintptr_t(word));
     if (header->mId == 0x1e) {
         const auto *const c = reinterpret_cast<const cTextureFilterState *>(header);
-        Note("command filter vtable %08x size %u sampler %u min %u mag %u anisotropy %u", Word(c, 0), c->mSize, Word(c, 8),
+        Note("command filter vtable %08x size %u sampler %u min %u mag %u anisotropy %u", vtpair::ToGame(Word(c, 0)), c->mSize, Word(c, 8),
              c->mMinFilter, c->mMagFilter, c->mMaxAnisotropy);
     } else if (header->mId == 0x1f) {
         const auto *const c = reinterpret_cast<const cTextureMipFilterState *>(header);
-        Note("command mip vtable %08x size %u sampler %u filter %u bias %u", Word(c, 0), c->mSize, Word(c, 8), c->mMipFilter,
-             c->mLodBias);
+        Note("command mip vtable %08x size %u sampler %u filter %u bias %u", vtpair::ToGame(Word(c, 0)), c->mSize, Word(c, 8), c->mMipFilter,
+             std::bit_cast<uint32_t>(c->mLodBias));
     } else if (header->mId == 0x19) {
         const auto *const c = reinterpret_cast<const cTextureBlendState *>(header);
-        Note("command blend vtable %08x size %u stage %u colour %u %u %u %u alpha %u %u %u %u result %u", Word(c, 0), c->mSize,
-             Word(c, 8), c->mColorOp, c->mColorArg1, c->mColorArg2, c->mColorArg0, c->mAlphaOp, c->mAlphaArg1, c->mAlphaArg2,
-             c->mAlphaArg0, c->mResultArg);
+        Note("command blend vtable %08x size %u stage %u result %u colour %u %u %u %u alpha %u %u %u %u", vtpair::ToGame(Word(c, 0)), c->mSize,
+             Word(c, 8), c->mResultArg, c->mColorOp, c->mColorArg1, c->mColorArg2, c->mColorArg0, c->mAlphaOp, c->mAlphaArg1,
+             c->mAlphaArg2, c->mAlphaArg0);
     } else {
         Note("command id %u", header->mId);
     }
@@ -358,7 +360,7 @@ void *__fastcall FakeGetState(FakeDevice *self, void *)
 // Stand-ins for the callees with their own tests.
 void *StandCom()
 {
-    Note("GetDirectorFrameworkObject");
+    Note("GZCOM");
     return &gCom;
 }
 void *__cdecl StandManip()
@@ -804,7 +806,7 @@ void Compare(difftest::Context &ctx, int which, uint32_t seeds)
 {
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDelete)};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn manip{0x18d120, &nGZGraphic4::GetImageManipCached, &StandManip};
     shape::StandIn lowerBound{0x18ad50, &nGZGraphic4::FindFormatLowerBound, &StandLowerBound};
     shape::StandIn fit{0x18c990, &nGZSceneGraph::AdjustTextureSize, &StandFit};

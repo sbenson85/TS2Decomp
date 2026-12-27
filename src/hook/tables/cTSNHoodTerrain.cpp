@@ -63,9 +63,6 @@ const HookSpec kHooks[] = {
     {"cTSNHoodTerrain_DoMessage", 0x4aecc0, 32, 0xe27b6f1a, ADAPTER(DoMessage)},
     {"cTSNHoodTerrain_vf8_28", 0x4af2e0, 32, 0x62c297d1, ADAPTER(GetRectTypeWeights)},
     {"cTSNHoodTerrain_vf8_35", 0x4b2700, 32, 0x2c5d9c4d, ADAPTER(SlopeRect)},
-    {"cTSNHoodTerrain_FaceQueryInterface", 0x4b0602, 8, 0x8f87f99c, ADAPTER(TerrainQueryInterface)},
-    {"cTSNHoodTerrain_PersistFaceQueryInterface", 0x4b0612, 8, 0xe43d432b, ADAPTER(PersistQueryInterface)},
-    {"cTSNHoodTerrain_MessageFaceQueryInterface", 0x4b060a, 8, 0x559da924, ADAPTER(MessageQueryInterface)},
 };
 REGISTER_HOOKS(kHooks);
 

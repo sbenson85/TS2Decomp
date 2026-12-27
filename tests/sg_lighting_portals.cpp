@@ -33,6 +33,7 @@
 
 #include "free_recorder.h"
 #include "stack_out.h"
+#include "gz/cFloatEvents.h"
 
 #include "rz/cRZRandom.h"
 #include "rz/cRZString.h"
@@ -97,11 +98,22 @@ uint32_t PoolId(const void *p)
     return 0xbad00000u | (P(p) & 0xfff);
 }
 
+// The first word of an object: its vtable.
+uint32_t FirstWord(const void *object)
+{
+    uint32_t word;
+    std::memcpy(&word, object, sizeof word);
+    return word;
+}
+
 uint32_t EventKind(const void *event)
 {
     const uint32_t vt = *static_cast<const uint32_t *>(event);
-    if (vt == P(GameAddress<const void>(kScalarEvent))) return 1;
-    if (vt == P(GameAddress<const void>(kVectorEvent))) return 2;
+    // The original's events, or ours (the code under test makes real nGZEvent events).
+    const nGZEvent::cFloatEvent ourFloat(0.0f);
+    const nGZEvent::cVector3fEvent ourVector(0.0f, 0.0f, 0.0f);
+    if (vt == P(GameAddress<const void>(kScalarEvent)) || vt == FirstWord(&ourFloat)) return 1;
+    if (vt == P(GameAddress<const void>(kVectorEvent)) || vt == FirstWord(&ourVector)) return 2;
     return 0xbad;
 }
 
@@ -315,7 +327,7 @@ struct Stands {
     shape::StandIn random{0x1b8c48, &cRZRandom::RandomDoubleRangeUniform, &StandRandom};
     shape::StandIn shade{0x2d71f0, &cLightingManager::ShadePortals, &StandShade};
     shape::StandIn ambient{0x2d66f0, &cLightingManager::EvaluateAmbientScaled, &StandAmbient};
-    shape::StandIn sprintf{0x1ad6f7, &cRZString::Sprintf, &lightfx::StandSprintf};
+    shape::StandIn sprintf{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &lightfx::StandSprintf};
     shape::StandIn construct{0x3c0ec0, &cLerpLightSet::Construct, &lightfx::LerpConstruct};
     shape::StandIn setKeys{0x3c2e30, &cLerpLightSet::SetKeys, &lightfx::LerpSetKeys};
     shape::StandIn clearActive{0x3c2570, &cLerpLightSet::ClearActive, &lightfx::LerpClearActive};
@@ -517,8 +529,8 @@ Blob Snapshot(int mode, long long blocks, long long bytes)
             uint8_t e[sizeof(cPortalLight)];
             std::memcpy(e, gLightVector.first + i * sizeof(cPortalLight), sizeof e);
             // the padding: the game's copy (0x2ca640) copies field by field, not these
-            std::memset(e + offsetof(cPortalLight, mPad25), 0, 3);
-            std::memset(e + offsetof(cPortalLight, mPad6A), 0, 2);
+            std::memset(e + offsetof(cPortalLight, mDirectional) + 1, 0, 3);
+            std::memset(e + offsetof(cPortalLight, mReachedLevel) + 2, 0, 2);
             for (uint32_t k = 0; k < sizeof e; k += 4) {
                 uint32_t w;
                 std::memcpy(&w, e + k, 4);

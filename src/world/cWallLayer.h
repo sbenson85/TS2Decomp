@@ -12,8 +12,8 @@
 //
 // Standalone shape (docs/standalone-shape.md): a real class with our own vtable; the constructor hook builds ours in place
 // (placement new). Slots 1-2 are bodies folded across unrelated classes (AddRef 0x148fb0, Release 0x4b1d00): ours only in
-// our vtable, never hooked. Left original: 0x820080 (cPartitionManager's setter; it stores an uninitialised stack word as
-// the second word, see docs/subsystems/world-lot.md) and the map's operator[] 0x81ffb0 (library code).
+// our vtable, never hooked. Set 0x820080 is cPartitionManager's setter (see the ORIGINAL-BUG in cWallLayer.cpp). Left
+// original: the map's operator[] 0x81ffb0 (library code).
 #include "gz/cIGZSerializable.h"
 
 #include <cstddef>
@@ -55,6 +55,7 @@ public:
     bool Has(int32_t key);                                 // 0x820300
     uint16_t Half(int32_t key, int32_t which);             // 0x820340: 0 for no entry or another index
     uint32_t First(int32_t key);                           // 0x8203a0: 0 for no entry
+    void Set(int32_t key, const uint32_t *value);          // 0x820080: the key's entry is the id, halves cleared
 
     uint32_t mRefCount = 0;                   // +4
     std::map<int32_t, WallEntry> mEntries;    // +8
@@ -78,6 +79,7 @@ struct cWallLayerAdapters {
     static bool __fastcall Has(Self *self, void *, int32_t key);
     static uint16_t __fastcall Half(Self *self, void *, int32_t key, int32_t which);
     static uint32_t __fastcall First(Self *self, void *, int32_t key);
+    static void __fastcall Set(Self *self, void *, int32_t key, const uint32_t *value);
 };
 
 } // namespace nTSWorld

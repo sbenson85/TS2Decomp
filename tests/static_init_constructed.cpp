@@ -14,6 +14,7 @@
 // StaticInitConstructed_OnImageTable: the runner over a copy of the XC table with only these slots, from the file's
 // state: 97 ours, the same registrations, the same objects after the run and after each side's exit list run LIFO.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game_allocator.h"
 #include "app/StaticInit.h"
@@ -103,10 +104,14 @@ size_t WindowSize(const ConstructedStatic &e)
     return staticinit::ConstructedObjectSize(e) + 2 * kMargin;
 }
 
+// The window's bytes, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h; a saved window put
+// back then holds the game's table, which runs the same members).
 std::vector<uint8_t> Window(const difftest::Context &ctx, const ConstructedStatic &e)
 {
     const uint8_t *p = ctx.image.At<uint8_t>(WindowStart(e));
-    return std::vector<uint8_t>(p, p + WindowSize(e));
+    std::vector<uint8_t> w(p, p + WindowSize(e));
+    vtpair::ToGameWords(w.data(), w.size());
+    return w;
 }
 
 void Put(const difftest::Context &ctx, const ConstructedStatic &e, const std::vector<uint8_t> &w)

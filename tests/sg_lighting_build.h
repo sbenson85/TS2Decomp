@@ -24,7 +24,7 @@
 #include "code_patch.h"
 #include "sg_lighting_world.h"
 
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "sg/cLerpLightSet.h"
 #include "sg/cSunHeightMap.h"
 
@@ -36,7 +36,6 @@ using nTSSG::cSkySample;
 
 constexpr uint32_t kRefreshSwitchByte = 0xffde64;
 constexpr uint32_t kFadeSwitchByte = 0xffde34;
-constexpr uint32_t kObjectsFilterVt = 0xdb608c;
 
 // --- the fake objects ----------------------------------------------------------------------------------------------
 
@@ -116,9 +115,9 @@ struct FakeScene {
     void **vt;
 };
 FakeScene gScene;
-void __fastcall SceneObjects(FakeScene *, void *, void **it, uint32_t a, const void *const *filter)
+void __fastcall SceneObjects(FakeScene *, void *, void **it, uint32_t a, const void *filter)
 {
-    gLog.push_back(0x244), gLog.push_back(a), gLog.push_back(*filter == GameAddress<const void>(kObjectsFilterVt));
+    gLog.push_back(0x244), gLog.push_back(a), gLog.push_back(AskFilter(filter, 0)), gLog.push_back(AskFilter(filter, 1));
     gIterator.pos = 0;
     it[0] = &gIterator, it[1] = gIterField4, it[2] = gIterField8;
 }
@@ -232,8 +231,8 @@ struct BuildFixture {
     shape::StandIn roofs{0x3be5c0, &cSunHeightMap::AddRoofs, &SunRoofs};
     shape::StandIn awnings{0x3be1c0, &cSunHeightMap::AddAwnings, &SunAwnings};
     shape::StandIn shadow{0x3bfde0, &cSunHeightMap::BuildShadow, &SunShadow};
-    shape::CodePatch restart{0x1c95ecu, shape::CodeOf(&WatchRestart)};
-    shape::StandIn stop{0x1c9842u, &stopwatch_more::Stop, &WatchStop};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &WatchRestart};
+    shape::StandIn stop{0x1c9842u, &cRZStopwatch::Stop, &WatchStop};
     const uint8_t savedRefresh = *GameAddress<uint8_t>(kRefreshSwitchByte);
     const uint8_t savedFade = *GameAddress<uint8_t>(kFadeSwitchByte);
     BuildFixture() { FillBuildFakes(); }

@@ -33,9 +33,11 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using nGZGraphic4::cPixelFormat;
@@ -87,16 +89,16 @@ struct FormatObjects {
     FormatObjects()
     {
         std::memset(storage, 0, sizeof(storage));
-        reinterpret_cast<cPixelFormatARGB *>(storage[kX8R8G8B8])->Construct(22, 32, 0, 8, 8, 8);
-        reinterpret_cast<cPixelFormatARGB *>(storage[kA8R8G8B8])->Construct(21, 32, 8, 8, 8, 8);
-        reinterpret_cast<cPixelFormatARGB *>(storage[kA2R10G10B10])->Construct(35, 32, 2, 10, 10, 10);
-        reinterpret_cast<cPixelFormatARGB *>(storage[kA8])->Construct(28, 8, 8, 0, 0, 0);
-        reinterpret_cast<cPixelFormatAlphaLuminance *>(storage[kL8])->Construct(50, 8, 0, 8);
-        reinterpret_cast<cPixelFormatDXT *>(storage[kDxt1])->Construct(0x31545844, 1);
-        reinterpret_cast<cPixelFormatDXT *>(storage[kDxt3])->Construct(0x33545844, 3);
-        reinterpret_cast<cPixelFormatDXT *>(storage[kDxt5])->Construct(0x35545844, 5);
-        reinterpret_cast<cPixelFormatARGB *>(storage[kR8G8B8])->Construct(20, 24, 0, 8, 8, 8);
-        reinterpret_cast<cPixelFormatARGB *>(storage[kOther])->Construct(23, 16, 0, 5, 6, 5);
+        new (storage[kX8R8G8B8]) cPixelFormatARGB(22, 32, 0, 8, 8, 8);
+        new (storage[kA8R8G8B8]) cPixelFormatARGB(21, 32, 8, 8, 8, 8);
+        new (storage[kA2R10G10B10]) cPixelFormatARGB(35, 32, 2, 10, 10, 10);
+        new (storage[kA8]) cPixelFormatARGB(28, 8, 8, 0, 0, 0);
+        new (storage[kL8]) cPixelFormatAlphaLuminance(50, 8, 0, 8);
+        new (storage[kDxt1]) cPixelFormatDXT(0x31545844, 1);
+        new (storage[kDxt3]) cPixelFormatDXT(0x33545844, 3);
+        new (storage[kDxt5]) cPixelFormatDXT(0x35545844, 5);
+        new (storage[kR8G8B8]) cPixelFormatARGB(20, 24, 0, 8, 8, 8);
+        new (storage[kOther]) cPixelFormatARGB(23, 16, 0, 5, 6, 5);
     }
 };
 FormatObjects &Formats()
@@ -204,11 +206,19 @@ constexpr size_t kCanary = 64;
 struct World {
     std::vector<uint8_t> arena = std::vector<uint8_t>(kArena, 0);
     size_t used = 0;
-    std::mt19937 rng;
 
-    explicit World(uint32_t seed) : rng(seed)
+    // Fills the arena with the seed's noise, eight bytes per step (splitmix64): both sides get the same bytes, and a
+    // byte-at-a-time Mersenne Twister fill of the whole megabyte cost more than the functions under test.
+    explicit World(uint32_t seed)
     {
-        for (auto &b : arena) b = uint8_t(rng());
+        uint64_t state = seed;
+        for (size_t at = 0; at < kArena; at += 8) {
+            uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            z ^= z >> 31;
+            std::memcpy(arena.data() + at, &z, 8);
+        }
     }
     uint8_t *Alloc(size_t bytes)
     {
@@ -309,7 +319,7 @@ template <typename Body> void Both(difftest::Context &ctx, uint32_t seed, const 
         World world(seed);
         gLog.clear();
         out[side].result = body(world, side == 1);
-        out[side].arena = world.arena;
+        out[side].arena = std::move(world.arena);
         out[side].log = gLog;
     }
     ++ctx.cases;
@@ -751,6 +761,8 @@ Scenario MakeCopyScenario(std::mt19937 &rng)
 
 } // namespace
 
+// No case has a source without levels: such a memory texture faults in GetPixelFormat (slot 19, 0x18c4e0 reads level 0)
+// when either side asks for the source format, before the level search (tried, lane 261208k).
 DIFF_TEST(MemChain_CopyMemoryTextures, 0x184710)
 {
     using Fn = bool(__cdecl *)(void *, void *, bool);

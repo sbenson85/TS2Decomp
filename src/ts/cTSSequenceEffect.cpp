@@ -1,31 +1,13 @@
 #include "ts/cTSSequenceEffect.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/cRZRandom.h"
+#include "ts/ParticleMath.h"
 #include "ts/cTSCompDescription.h"
 
 #include <bit>
 #include <cstring>
 #include <new>
 
-namespace {
-
-// The slots of the effects a sequence starts (named from their uses here; the objects are the effects manager's).
-using StopFn = void(__thiscall *)(void *, uint32_t);
-using IsRunningFn = bool(__thiscall *)(void *);
-using FlagFn = void(__thiscall *)(void *, bool);
-using PlacementFn = void(__thiscall *)(void *, const fx::EffectsTransform *);
-using MakeFn = bool(__thiscall *)(void *, const char *, void **);
-
-constexpr uint32_t kStart = 3, kStop = 4, kIsRunning = 5, kSetFlag = 8, kSetParent = 9, kSetLocal = 10, kMake = 14;
-
-bool Running(void *effect) { return VirtualCall<IsRunningFn, kIsRunning>(effect); }
-
-// The game's random generator, the one cRZRandom's static initialiser (slot 703) makes.
-cRZRandom &Random() { return *GameAddress<cRZRandom>(0x10fd138); }
-
-} // namespace
+// (no local cast struct needed: cITSVisualEffect declares slots 9-10 UpdateInside / UpdateFrom)
 
 cTSSequenceEffect::cTSSequenceEffect(const cTSSequenceDescription *description)
     : mDescription(description), mRunning(false), mRestart(true), mElapsed(0), mIndex(0), mNext(0), mWaitForEffect(false),
@@ -55,7 +37,7 @@ cITSComponentEffect *__cdecl cTSSequenceEffect::Create(const cTSSequenceDescript
     return new (std::nothrow) cTSSequenceEffect(description);
 }
 
-void cTSSequenceEffect::Attach(cIGZUnknown *factory) { mFactory.Assign(factory); }
+void cTSSequenceEffect::Attach(cIGZUnknown *factory) { mFactory.Assign(static_cast<cITSEffectsManager *>(factory)); }
 
 void cTSSequenceEffect::Start(uint32_t a)
 {
@@ -78,7 +60,7 @@ void cTSSequenceEffect::Start(uint32_t a)
 void cTSSequenceEffect::Stop(uint32_t how)
 {
     if (mCurrent.Get()) {
-        VirtualCall<StopFn, kStop>(mCurrent.Get(), how);
+        mCurrent->StopEffect(how);
         mCurrent.Reset();
     }
     if (how == 0) {
@@ -87,7 +69,7 @@ void cTSSequenceEffect::Stop(uint32_t how)
     }
     if (!mFinishing.empty()) {
         for (size_t i = 0; i < mFinishing.size(); ++i)
-            if (Running(mFinishing[i].Get())) VirtualCall<StopFn, kStop>(mFinishing[i].Get(), how);
+            if (mFinishing[i]->IsEffectRunning()) mFinishing[i]->StopEffect(how);
         mFinishing.clear();
     }
     mRunning = false;
@@ -99,8 +81,8 @@ void cTSSequenceEffect::DropFinished()
 {
     size_t keep = 0;
     for (size_t i = 0; i < mFinishing.size(); ++i) {
-        if (!Running(mFinishing[i].Get())) continue;
-        if (int(i) > int(keep)) mFinishing[keep].Assign(mFinishing[i].Get());
+        if (!mFinishing[i]->IsEffectRunning()) continue;
+        if (i > keep) mFinishing[keep].Assign(mFinishing[i].Get());
         ++keep;
     }
     mFinishing.erase(mFinishing.begin() + keep, mFinishing.end());
@@ -112,14 +94,14 @@ void cTSSequenceEffect::AddToScene(void *step, void *)
         DropFinished();
         return;
     }
-    const float elapsed = fx::Add(std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(step))), mElapsed);
+    const float elapsed = fx::Add(std::bit_cast<float>(step), mElapsed);
     mElapsed = elapsed;
     float next;
     bool due;
     if (!mWaitForEffect) {
         next = mNext;
         due = elapsed >= next;
-    } else if (!mCurrent.Get() || !Running(mCurrent.Get())) {
+    } else if (!mCurrent.Get() || !mCurrent->IsEffectRunning()) {
         next = elapsed;
         mNext = elapsed;
         due = true;
@@ -138,10 +120,10 @@ void cTSSequenceEffect::AddToScene(void *step, void *)
             }
             mIndex = 0;
         }
-        if (mCurrent.Get() && Running(mCurrent.Get())) {
+        if (mCurrent.Get() && mCurrent->IsEffectRunning()) {
             bool keep = true;
             if (!((mDescription->mFlags >> 3) & 1)) {
-                VirtualCall<StopFn, kStop>(mCurrent.Get(), mStopOld);
+                mCurrent->StopEffect(mStopOld);
                 keep = mStopOld == 0;
             }
             if (keep) {
@@ -155,7 +137,7 @@ void cTSSequenceEffect::AddToScene(void *step, void *)
     const float wait = entry.mPosition.x;
     bool waits;
     if (wait >= 0.0f) {
-        const float random = static_cast<float>(Random().RandomDoubleRangeUniform(wait, entry.mPosition.y));
+        const float random = static_cast<float>(fx::GameRandom().RandomDoubleRangeUniform(wait, entry.mPosition.y));
         mNext = fx::Add(random, mNext);
         waits = false;
     } else {
@@ -164,12 +146,12 @@ void cTSSequenceEffect::AddToScene(void *step, void *)
     mWaitForEffect = waits;
     if (entry.mName.empty() || !mFactory.Get()) return;
     mCurrent.Reset();
-    if (!VirtualCall<MakeFn, kMake>(mFactory.Get(), entry.mName.c_str(), reinterpret_cast<void **>(mCurrent.Address()))) return;
-    void *effect = mCurrent.Get();
-    VirtualCall<PlacementFn, kSetLocal>(effect, &mLocal);
-    VirtualCall<PlacementFn, kSetParent>(effect, &mParent);
-    VirtualCall<StopFn, kStart>(effect, mLoop);
-    VirtualCall<FlagFn, kSetFlag>(mCurrent.Get(), !mHidden);
+    if (!mFactory->CreateVisualEffect(entry.mName.c_str(), mCurrent.Address())) return;
+    cITSVisualEffect *const effect = mCurrent.Get();
+    effect->UpdateFrom(&mLocal);
+    effect->UpdateInside(&mParent);
+    effect->StartEffect(mLoop);
+    mCurrent->SetHidden(!mHidden);
 }
 
 void cTSSequenceEffect::Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent)
@@ -177,8 +159,8 @@ void cTSSequenceEffect::Update(const fx::EffectsTransform *local, const fx::Effe
     std::memcpy(&mLocal, local, sizeof(mLocal));
     std::memcpy(&mParent, parent, sizeof(mParent));
     if (mCurrent.Get()) {
-        VirtualCall<PlacementFn, kSetLocal>(mCurrent.Get(), &mLocal);
-        VirtualCall<PlacementFn, kSetParent>(mCurrent.Get(), &mParent);
+        mCurrent->UpdateFrom(&mLocal);
+        mCurrent->UpdateInside(&mParent);
     }
 }
 
@@ -186,6 +168,6 @@ void cTSSequenceEffect::SetFlagged(bool value)
 {
     mHidden = value;
     const bool shown = !value;
-    if (mCurrent.Get()) VirtualCall<FlagFn, kSetFlag>(mCurrent.Get(), shown);
-    for (size_t i = 0; i < mFinishing.size(); ++i) VirtualCall<FlagFn, kSetFlag>(mFinishing[i].Get(), shown);
+    if (mCurrent.Get()) mCurrent->SetHidden(shown);
+    for (size_t i = 0; i < mFinishing.size(); ++i) mFinishing[i]->SetHidden(shown);
 }

@@ -5,7 +5,7 @@ namespace {
 
 // ts::cTSAppCommonImpl in the standalone shape (lane EP): every entry is an adapter (docs/standalone-shape.md). The
 // game's one creation site is cTSAppFW's constructor 0xc26147 (ours, hook-shaped: it builds the +0x44 part with
-// appbase::cTSAppCommonImpl::Construct and the game's vtable 0xe98510), so in game these entries serve the application
+// hand-built stores and the game's vtable 0xe98510), so in game these entries serve the application
 // object's game vtable. Lane EV added SetupUserDataDirectories 0xca8710, ReadResourceConfiguration 0xca6c10 and its three
 // section callbacks (five entries; bisect them together); lane FC FindProductDirectories 0xca75c0 and 0xca6910 (the last two).
 using A = ts::cTSAppCommonImplAdapters;

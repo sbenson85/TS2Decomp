@@ -11,6 +11,7 @@
 #include "rz/RZFrameworkHelpers.h"
 
 #include <new>
+#include "ifaces/cIGZPersistResource.h"
 
 namespace {
 // A counted pointer the original holds in a local and releases on the way out.
@@ -141,7 +142,7 @@ bool cGZPropertySetFactory::CreateInstanceByType(uint32_t type, uint32_t riid, v
     }
     if (resource.object) As<cIGZUnknown>(resource.object)->AddRef();
     // ORIGINAL-BUG: an unknown type leaves no resource, and SetType is called on a null pointer (crash).
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 8>(resource.object, type);
+    As<ifaces::cIGZPersistResource>(resource.object)->SetType(type);
     return As<cIGZUnknown>(resource.object)->QueryInterface(riid, out);
 }
 
@@ -172,14 +173,13 @@ bool cGZPropertySetFactory::Write(cIGZUnknown *resource, cIGZUnknown *record)
     const uint32_t type = *static_cast<const uint32_t *>(As<ifaces::cIGZPersistDBRecord>(record)->GetKey());
     const KeyKind kind = KindOf(type);
     if (kind == KeyKind::None) return false;
-    // The flag goes out as a whole dword 0 / 1 (the original's argument; a bool argument may carry stale upper bytes).
-    const uint32_t binary = type == kTypeStringBinary || type == kTypeUint32Binary;
+    const bool binary = type == kTypeStringBinary || type == kTypeUint32Binary;
     bool result = false;
     Held set;
     if (resource->QueryInterface(kind == KeyKind::String ? cGZPropertySetString::kIid : cGZPropertySetUint32::kIid, &set.object)) {
         Held serializer;
         if (resource->QueryInterface(gzpropser::kIid, &serializer.object))
-            result = VirtualCall<bool(__thiscall *)(void *, void *, void *, uint32_t), 4>(serializer.object, stream.object, set.object, binary);
+            result = As<ifaces::cIGZPropertySetSerializer>(serializer.object)->Write(stream.object, set.object, binary);
     }
     return result;
 }

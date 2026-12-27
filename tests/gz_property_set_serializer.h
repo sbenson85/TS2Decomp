@@ -4,6 +4,7 @@
 // (QI 0xe56b8f03: slots 10 GetSize, 11 SetSize, 12 GetPosition, 13 SeekAbsolute), call logging, and failure injection
 // (the n-th stream call fails). A read past the data fails and writes nothing, as cRZIStream does. Plus a record
 // generator for the binary format and a dump of a string property set (via its game vtable).
+#include "inline_any.h"
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
 #include "gz/cGZPropertySetSerializer.h"
@@ -248,13 +249,13 @@ inline Blob DumpSet(void *set)
         case gzany::kTypeFloat32: out.push_back(static_cast<InlineAny *>(value)->mValue); break;
         case gzany::kTypeBoolean: out.push_back(static_cast<InlineAny *>(value)->mValue & 0xff); break;
         case gzany::kTypeString: {
-            cIGZString *text = static_cast<AnyString *>(value)->mString;
+            cIGZString *text = static_cast<gz::AnyString *>(value)->mString;
             out.push_back(text ? Hash(text->ToChar()) : 0xdeadu);
             break;
         }
         case gzany::kTypeStringSet:
-            out.push_back(uint32_t(static_cast<AnyStringSet *>(value)->mSet.size()));
-            for (const GZString &s : static_cast<AnyStringSet *>(value)->mSet) out.push_back(Hash(s.data(), s.size()));
+            out.push_back(uint32_t(static_cast<gz::AnyStringSet *>(value)->mSet.size()));
+            for (const GZString &s : static_cast<gz::AnyStringSet *>(value)->mSet) out.push_back(Hash(s.data(), s.size()));
             break;
         default: out.push_back(0xcccc); break;
         }

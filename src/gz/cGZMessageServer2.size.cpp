@@ -1,26 +1,15 @@
 #include "gz/cGZMessageServer2.h"
 
-#include "gz/cGZMessageQueue.h"
 #include "game/original.h"
 #include "rz/cRZMessage2Standard.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZMemory.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 #include <algorithm>
 
 bool cGZMessageServer2::sReplayingPending = false;
-
-cGZMessageServer2::GameMessageQueue::GameMessageQueue()
-{
-    cGZMessageQueueAdapters::Construct2(raw, nullptr); // our queue (lane LR), built in the member's storage
-}
-
-cGZMessageServer2::GameMessageQueue::~GameMessageQueue()
-{
-    cGZMessageQueueAdapters::Destruct2(reinterpret_cast<cGZMessageQueue2 *>(raw), nullptr);
-}
 
 cGZMessageServer2::cGZMessageServer2()
     : rz::cRZSystemService(kServiceId, kPriority), mProcessed(0), mAlwaysClearQueue(true), mDepth(0),
@@ -72,14 +61,14 @@ uint32_t cGZMessageServer2::RefCount() { return rz::cRZUnknownMT::RefCount(); }
 
 bool cGZMessageServer2::Init()
 {
-    return As<ifaces::cIGZFrameWork>(GetServiceObject())
-        ->AddToTick(As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+    return RZFramework()
+        ->AddToTick(static_cast<rz::cRZSystemService *>(this));
 }
 
 bool cGZMessageServer2::Shutdown()
 {
-    return As<ifaces::cIGZFrameWork>(GetServiceObject())
-        ->RemoveFromTick(As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+    return RZFramework()
+        ->RemoveFromTick(static_cast<rz::cRZSystemService *>(this));
 }
 
 bool cGZMessageServer2::OnTick(uint32_t)
@@ -88,11 +77,11 @@ bool cGZMessageServer2::OnTick(uint32_t)
     // the sends post), each sent in turn and then let go of.
     cIGZMessage2 *message = nullptr;
     mQueueLock.Lock();
-    const uint64_t stopAt = mProcessed + mQueue->Size();
+    const uint64_t stopAt = mProcessed + mQueue.Size();
     mQueueLock.Unlock();
     for (;;) {
         mQueueLock.Lock();
-        const bool popped = mQueue->PopFront(&message);
+        const bool popped = mQueue.PopFront(&message);
         if (popped) ++mProcessed;
         mQueueLock.Unlock();
         if (!popped) break;
@@ -137,9 +126,9 @@ bool cGZMessageServer2::MessagePost(cIGZMessage2 *message, bool urgent)
 {
     mQueueLock.Lock();
     if (urgent)
-        mQueue->PushFront(message);
+        mQueue.PushFront(message);
     else
-        mQueue->PushBack(message);
+        mQueue.PushBack(message);
     mQueueLock.Unlock();
     return true;
 }
@@ -286,7 +275,7 @@ int32_t cGZMessageServer2::CancelGeneralMessagePostsToTarget(cIGZMessageTarget2 
 uint32_t cGZMessageServer2::GetMessageQueueSize()
 {
     mQueueLock.Lock();
-    const uint32_t size = mQueue->Size();
+    const uint32_t size = mQueue.Size();
     mQueueLock.Unlock();
     return size;
 }
@@ -299,9 +288,7 @@ void cGZMessageServer2::SetAlwaysClearQueueOnTick(bool clear)
 bool cGZMessageServer2::CreateMessage(uint32_t clsid, uint32_t iid, void **out)
 {
     if (clsid != kStandardMessageClsid) return false;
-    void *const memory = RZMemory::Malloc(0x2c);
-    cIGZUnknown *const message =
-        memory ? reinterpret_cast<cIGZUnknown *>(static_cast<cRZMessage2Standard *>(memory)->Construct()) : nullptr;
+    cIGZUnknown *const message = reinterpret_cast<cIGZUnknown *>(new cRZMessage2Standard);
     if (message) message->AddRef();
     const bool found = message->QueryInterface(iid, out); // no check, as the original
     if (message) message->Release();

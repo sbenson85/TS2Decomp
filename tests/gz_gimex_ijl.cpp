@@ -342,7 +342,7 @@ void RunScript(difftest::Context &ctx, uint32_t seed, uint32_t mask, bool ours)
                 *GameAddress<uint32_t>(kCells[4]) == 0)
                 break;
             Side *side = held[Roll(r, static_cast<uint32_t>(held.size()))];
-            if (side->instance->unknown14 == 0) break;
+            if (side->instance->codecData == nullptr) break;
             gimex::Info *info = ours ? gimex::ijl::GetInfo(side->instance, static_cast<int32_t>(Roll(r, 3)))
                                      : ctx.Original<gimex::InfoFn>(kInfo)(side->instance, static_cast<int32_t>(Roll(r, 3)));
             drawfx::Note("info", info != nullptr ? Hash(info, sizeof(gimex::Info)) : 0);
@@ -471,7 +471,7 @@ void RunRead(difftest::Context &ctx, uint32_t seed, bool ours)
     stream.file.pos = Roll(r, 3) == 0 ? Roll(r, static_cast<uint32_t>(data.size()) + 1) : 0;
     gimex::Instance instance{};
     instance.stream = stream.Get();
-    instance.unknown14 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data.data()));
+    instance.codecData = data.data();
     std::vector<uint8_t> info(sizeof(gimex::Info));
     gimex::Info *const header = reinterpret_cast<gimex::Info *>(info.data());
     header->width = width;

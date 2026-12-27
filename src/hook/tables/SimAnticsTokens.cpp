@@ -14,7 +14,7 @@ const HookSpec kHooks[] = {
     {"FormatPropertyText", 0x5307b0, 32, 0x2902f5a2, reinterpret_cast<void *>(&tokens::FormatPropertyText)},
     // The language service under its second cache (CachedServiceGetter instantiation, as 0x9c5a5d).
     {"GetSecondLanguageService", 0x20de26, 32, 0x7c652224,
-     reinterpret_cast<void *>(&CachedServiceGetter<tokens::kSecondLanguageCacheRva, appinit::kLanguageServiceFirstId, appinit::kLanguageServiceSecondId>)},
+     reinterpret_cast<void *>(static_cast<CachedServiceGetterFn>(&CachedServiceGetter<ts2_rva_10cc2dc, appinit::kLanguageServiceFirstId, appinit::kLanguageServiceSecondId>))},
 };
 REGISTER_HOOKS(kHooks);
 

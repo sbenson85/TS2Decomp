@@ -1,4 +1,6 @@
 #pragma once
+#include "ts/cITSSlot.h"
+
 #include <cstdint>
 
 // The small geometry helpers of the SimAntics primitives (cells and tiles, facing "notches", rotations). Lane AJ. RVAs are
@@ -13,9 +15,8 @@ namespace simgeom {
 // element built as the original does from products doubled by adding them to themselves).
 void __cdecl RotateByQuaternion(float *v, const float *q);
 
-// 0x7dd0d0: reads a vector from an object's slots 4, 5 and 6 (floats): out = (slot4, -slot5, slot6). Returns `out`; a null
-// object leaves `out` alone.
-float *__cdecl ReadObjectVector(float *out, void *object);
+// 0x7dd0d0: reads a slot's position as a vector: out = (x, -y, z). Returns `out`; a null slot leaves `out` alone.
+float *__cdecl ReadObjectVector(float *out, cITSSlot *slot);
 
 // 0x5a9de0 / 0x5a9a90: sine and cosine of a float angle, computed in double precision and rounded to float.
 float __cdecl SineOfFloat(float angle);

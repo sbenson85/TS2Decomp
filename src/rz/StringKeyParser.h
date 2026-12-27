@@ -6,17 +6,30 @@
 
 // The string key parser (0xae6e60) and the functions it calls directly: CRC tables and hashes, a
 // strtoul wrapper, a bsearch over the keyword table, the cached service object, and the comparator
-// used by that bsearch. The cRZString helpers 0x1ad167, 0x1acd5b and 0x1acd83 belong to the
-// cRZString group but are used only here so far, so they live in these files too.
+// used by that bsearch. The cRZString helpers 0x1ad167 (LowerCase), 0x1ad17a (UpperCase, also
+// called by cRZWinKeyAcceleratorRes), 0x1acd5b and 0x1acd83 belong to the cRZString group and live
+// in these files alongside the other cRZString helpers.
 //
 // Calling conventions are the original's (RVAs are 1.18.0.187):
 //   cRZString helpers and CrcTables::Initialize: __thiscall; the rest __cdecl unless noted.
 
-// Non-virtual helpers of cRZString. `this` is the cRZString (the original's ecx); the struct holds
+// The cRZString helpers as free functions (the hooked members below forward to them; our own callers use these).
+namespace rzstring {
+// Lowercases the string in place (_strlwr).
+void LowerCase(cRZString &s);
+// Uppercases the string in place (_strupr).
+void UpperCase(cRZString &s);
+// True when the last `length` characters of s equal text[0..length); case-insensitive compares lowercased copies.
+bool EndsWith(const cRZString &s, const char *text, uint32_t length, bool caseSensitive);
+} // namespace rzstring
+
+// Non-virtual helpers of cRZString at the game's RVAs. `this` is the cRZString (the original's ecx); the struct holds
 // no data, so the same pointer is used as a cRZString.
 struct cRZStringHelpers {
     // 0x1ad167 (__thiscall, no stack arguments): lowercases the string in place (_strlwr).
     void LowerCase();
+    // 0x1ad17a (__thiscall, no stack arguments): uppercases the string in place (_strupr).
+    void UpperCase();
 
     // 0x1acd5b (__thiscall, 2 stack arguments, ret 8): other is a cIGZString; asks it for its length
     // (vtable slot 7) and its characters (slot 5), then calls EndsWith(data, length, caseSensitive).
@@ -44,13 +57,16 @@ struct CrcTables {
     void *Initialize();
 };
 
-// 0x9cbbdd (__cdecl): CRC24 of a NUL-terminated string (signed chars; lowercased with tolower when
+// 0x9cbbdd (__cdecl): CRC24 of a NUL-terminated string (signed chars; lowercased with the C locale's tolower when
 // lower != 0), seeded with 0xb704ce, result masked to 24 bits.
-uint32_t Crc24(const char *text, uint8_t lower);
+uint32_t Crc24(const char *text, bool lower);
 
 // 0x9cbc3e (__cdecl): CRC32 (MSB-first, poly 0x04c11db7, seed 0xffffffff, no final xor), same
 // character rules as Crc24.
-uint32_t Crc32(const char *text, uint8_t lower);
+uint32_t Crc32(const char *text, bool lower);
+
+// 0x9cbc97 (__cdecl): the same CRC32 of any bytes.
+uint32_t __cdecl Crc32OfBytes(const void *data, uint32_t size);
 
 // 0x1b10f3 (__cdecl): strtoul(text, null, base), base 16 after an optional "0x"/"0X" prefix, else 10.
 uint32_t ParseNumber(const char *text);
@@ -58,8 +74,9 @@ uint32_t ParseNumber(const char *text);
 // 0xc4ad97 is the CRT's bsearch (db/crt-equivalents.jsonl): the parser calls ours.
 
 // 0xae7300 (__cdecl, no arguments): if the cached object at game global 0x10f8f2c is null, asks
-// the service object (GetServiceObject) for it through vtable slot 5 with the identifiers
-// 0x056b906e and 0x2efe1873; on success takes a reference on the cached object (its slot 1).
+// the framework for it (GetSystemService, slot 5) with the persist system's id 0x056b906e and the
+// group-name translation iid 0x2efe1873; on success calls the cached face's slot 1 (Release), giving back the
+// reference the lookup's QueryInterface took, so the cache is a weak pointer.
 void EnsureServiceObject();
 
 // 0xae7460 (__cdecl): bsearch comparator over {uint32 hash, const char *text} entries: the hash

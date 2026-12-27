@@ -5,126 +5,117 @@
 #include <string>
 #include <unordered_map>
 
-#include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
 
 // Speed-built small slots (src/misc/SmallVirtuals.h).
-
-namespace {
-
-// A slot returning bool: MSVC loads it into a register (`mov eax, [eax+N]; call eax`), as the original does.
-template <int N, class R, class... A> struct NarrowSlot : vtable_detail::Pad<N> {
-    virtual R __thiscall call(A...) = 0;
-};
-
-} // namespace
 
 uint32_t nGZEvent::cNullEvent::GetEventType() const
 {
     return kEventType;
 }
 
-void *nGZEvent::cNullEvent::CloneInto(void *dest) const
+nGZEvent::cIEventHeader *nGZEvent::cNullEvent::CloneInto(void *dest) const
 {
-    auto *event = static_cast<cNullEvent *>(dest);
-    event->mVTable = GameAddress<void>(kVTable);
-    return event;
+    return ::new (dest) cNullEvent();
 }
 
-uint32_t nTSSG::cTSSGObjectsFilter::IsIncluded(void *node) const
+uint32_t __fastcall nGZEvent::cNullEventAdapters::GetEventType(const cNullEvent *self)
 {
-    return !static_cast<NarrowSlot<48, bool, uint32_t> *>(node)->call(0xf);
+    return self->cNullEvent::GetEventType();
 }
 
-void nTSSG::cBasePolygon::NotifyOwner()
+nGZEvent::cIEventHeader *__fastcall nGZEvent::cNullEventAdapters::CloneInto(const cNullEvent *self, void *, void *dest)
 {
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 36>(mOwner, mId);
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 36>(mOwner, mId);
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 36>(mOwner, mId);
+    return self->cNullEvent::CloneInto(dest);
 }
 
-uint32_t nTSSG::cObjectImposterFilter::IsIncluded(void *node) const
+uint32_t nTSSG::cTSSGObjectsFilter::Classify(const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    if (!node || !static_cast<NarrowSlot<25, bool, uint32_t> *>(node)->call(0xe519c92c)) return 1;
-    return VirtualCall<uint32_t(__thiscall *)(void *), 26>(node) == 0;
+    // The node's flag query is not const (the walk hands its nodes over as const).
+    return !const_cast<nGZSceneGraph::cICompositionTreeNode *>(node)->TestFlag(kHiddenFlag);
 }
 
-uint32_t nRZSceneGraph::cBranchNodesIIDFilter::IsIncluded(void *node) const
+uint32_t nTSSG::cObjectImposterFilter::Classify(const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    return !static_cast<NarrowSlot<25, bool, uint32_t> *>(node)->call(mIID);
+    auto *const mutableNode = const_cast<nGZSceneGraph::cICompositionTreeNode *>(node);
+    if (!mutableNode || !mutableNode->IsKindOf(nGZSceneGraph::cIResourceNode::kIid)) return kSkipNode;
+    return mutableNode->GetTag() == nullptr;
 }
 
-void nRZSceneGraph::cBranchNodesIIDFilter::Destruct()
+uint32_t __fastcall nTSSG::cObjectImposterFilterAdapters::Classify(
+    cObjectImposterFilter *self, void *, const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    mVTable = &ts2_rva_e7cf54;
+    return self->cObjectImposterFilter::Classify(node);
 }
 
-nRZSceneGraph::cBranchNodesIIDFilter *nRZSceneGraph::cBranchNodesIIDFilter::DeletingDestructor(uint32_t flags)
+uint32_t nRZSceneGraph::cBranchNodesIIDFilter::Classify(const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cBranchNodesIIDFilter));
-    return this;
+    return !const_cast<nGZSceneGraph::cICompositionTreeNode *>(node)->IsKindOf(mIID);
 }
 
-uint32_t nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::IsIncluded(void *node) const
+uint32_t nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::Classify(const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    if (static_cast<NarrowSlot<48, bool, uint32_t> *>(node)->call(mMaskBit)) return 2;
-    return !static_cast<NarrowSlot<25, bool, uint32_t> *>(node)->call(mIID);
+    auto *const mutableNode = const_cast<nGZSceneGraph::cICompositionTreeNode *>(node);
+    if (mutableNode->TestFlag(mMaskBit)) return kSkipBranch;
+    return !mutableNode->IsKindOf(mIID);
 }
 
-void nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::Destruct()
+uint32_t __fastcall nRZSceneGraph::cBranchNodesIIDFilterAdapters::Classify(
+    cBranchNodesIIDFilter *self, void *, const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    mVTable = GameAddress<void>(kVTable);
+    return self->cBranchNodesIIDFilter::Classify(node);
 }
 
-nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter *nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::DeletingDestructor(
-    uint32_t flags)
+void __fastcall nRZSceneGraph::cBranchNodesIIDFilterAdapters::Destruct(cBranchNodesIIDFilter *self)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cBranchNodesMaskBitAndIIDFilter));
-    return this;
+    self->cBranchNodesIIDFilter::~cBranchNodesIIDFilter();
 }
 
-cTSDirectoryCache *cTSDirectoryCache::DeletingDestructor(uint32_t flags)
+nRZSceneGraph::cBranchNodesIIDFilter *__fastcall nRZSceneGraph::cBranchNodesIIDFilterAdapters::DeletingDestructor(
+    cBranchNodesIIDFilter *self, void *, uint32_t flags)
 {
-    mVTable = GameAddress<void>(kVTable);
-    OriginalFunction<void(__thiscall *)(void *), 0x1f4aa0>()(mEntries);
-    using StringMap = std::unordered_map<std::string, std::string>;
-    static_assert(sizeof(StringMap) == sizeof(mEntries), "unordered_map layout");
-    reinterpret_cast<StringMap *>(mEntries)->~StringMap();
-    if (flags & 1) ::operator delete(this, sizeof(cTSDirectoryCache));
-    return this;
+    self->cBranchNodesIIDFilter::~cBranchNodesIIDFilter();
+    if (flags & 1) ::operator delete(self, sizeof(cBranchNodesIIDFilter));
+    return self;
 }
 
-const char *nGZGraphic4::cError::GetMessage() const
+uint32_t __fastcall nRZSceneGraph::cBranchNodesMaskBitAndIIDFilterAdapters::Classify(
+    cBranchNodesMaskBitAndIIDFilter *self, void *, const nGZSceneGraph::cICompositionTreeNode *node)
 {
-    switch (mCode) {
-    case 0: return "kInternalDriverError";   // the image's 0xd9cd74
-    case 1: return "kDirect3DCreateFailure"; // 0xd9cd8c
-    case 2: return "kNoAdapters";            // 0xd9cda4
-    default: return "UNKNOWN";               // 0xd9ca34
-    }
+    return self->cBranchNodesMaskBitAndIIDFilter::Classify(node);
 }
 
-// cBranchNodesIIDFilter's own vtable (the image's 0xe7cf54 order: IsIncluded, the deleting destructor), what
-// ts2_rva_e7cf54 stands for in an image-free build (standalone/owned_statics.cpp).
+void __fastcall nRZSceneGraph::cBranchNodesMaskBitAndIIDFilterAdapters::Destruct(cBranchNodesMaskBitAndIIDFilter *self)
+{
+    self->cBranchNodesMaskBitAndIIDFilter::~cBranchNodesMaskBitAndIIDFilter();
+}
+
+nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter *__fastcall
+nRZSceneGraph::cBranchNodesMaskBitAndIIDFilterAdapters::DeletingDestructor(cBranchNodesMaskBitAndIIDFilter *self, void *,
+                                                                          uint32_t flags)
+{
+    self->cBranchNodesMaskBitAndIIDFilter::~cBranchNodesMaskBitAndIIDFilter();
+    if (flags & 1) ::operator delete(self, sizeof(cBranchNodesMaskBitAndIIDFilter));
+    return self;
+}
+
+// The game's tables for the two filters (the image's 0xe7cf54 / 0xe7cf60 order: Classify, the deleting destructor), what
+// ts2_rva_e7cf54 / ts2_rva_e7cf60 stand for in an image-free build (standalone/owned_statics.cpp): the filters still
+// built by hand with the image's table (their callers' own inline copies) dispatch through them.
 namespace {
-template <typename T> const void *Member(T pmf)
+template <typename T> const void *Slot(T fn)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    static_assert(sizeof(T) == sizeof(void *), "plain function pointers only");
+    return reinterpret_cast<const void *>(fn);
 }
 } // namespace
 
 extern "C" const void *ts2_own_vt_e7cf54[2] = {
-    Member(&nRZSceneGraph::cBranchNodesIIDFilter::IsIncluded),         // 0 (0xaeacb0)
-    Member(&nRZSceneGraph::cBranchNodesIIDFilter::DeletingDestructor), // 1 (0xaea800)
+    Slot(&nRZSceneGraph::cBranchNodesIIDFilterAdapters::Classify),            // 0 (0xaeacb0)
+    Slot(&nRZSceneGraph::cBranchNodesIIDFilterAdapters::DeletingDestructor),  // 1 (0xaea800)
 };
 
-// cError's own vtable (the image's 0xd9cd70 order: GetMessage), what ts2_rva_d9cd70 stands for in an image-free build.
-extern "C" const void *ts2_own_vt_d9cd70[1] = {
-    Member(&nGZGraphic4::cError::GetMessage), // 0 (0x15a900)
+extern "C" const void *ts2_own_vt_e7cf60[2] = {
+    Slot(&nRZSceneGraph::cBranchNodesMaskBitAndIIDFilterAdapters::Classify),           // 0 (0xaeacd0)
+    Slot(&nRZSceneGraph::cBranchNodesMaskBitAndIIDFilterAdapters::DeletingDestructor), // 1 (0xaea820)
 };

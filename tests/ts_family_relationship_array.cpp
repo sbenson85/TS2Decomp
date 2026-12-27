@@ -638,8 +638,14 @@ void *gPersistVT[20];
 uint32_t gPersistBase = 0;
 uint32_t __fastcall PersistSave(Persist *, void *, void *resource, uint32_t flag)
 {
-    const uint32_t r = gRng();
-    Ev({evPersist, uint32_t(uintptr_t(resource)) - gPersistBase, flag, r});
+    // The persist system's result is a bool (0 / 1); our Save normalises the byte, so only reachable values are fed
+    // (narrowed, lane 261204m: the original passes any byte through al; its only implementer,
+    // cTSPersistSystem::SaveResource 0x1e3b20, returns 0 or 1).
+    const uint32_t r = gRng() & 1;
+    // Save hands over its own resource face with no segment: the dirty flag is still set while the system saves.
+    const uint32_t dirty =
+        flag ? 2 : static_cast<cTSFamilyRelationshipArray *>(static_cast<cIGZPersistResource *>(resource))->mDirty;
+    Ev({evPersist, uint32_t(uintptr_t(resource)) - gPersistBase, flag, r, dirty});
     return r;
 }
 } // namespace
@@ -1008,7 +1014,7 @@ DIFF_TEST(FamilyRelationshipArray_SimIdVectorDestroy, 0x4f2110)
             const uint32_t block = words[0];
             const uint32_t bytes = (count + spare) * 2;
             if (side == 0) ctx.Original<void(__thiscall *)(void *)>(0x4f2110)(raw);
-            else reinterpret_cast<SimIdVectorTidy *>(raw)->Destroy();
+            else SimIdVectorTidy::Destroy(reinterpret_cast<SimIdVector *>(raw));
             std::memcpy(words, raw, sizeof(words));
             blobs[side].insert(blobs[side].end(), {words[0], words[1], words[2]});
             // Whether the block went back to the allocator: it is the next block handed out for its size.
@@ -1116,7 +1122,7 @@ void RunFace(difftest::Context &ctx, uint32_t rva, const char *name, unsigned se
             Array arr;
             BuildSims(ctx, arr, rng, 6, 70);
             gS.group = rng();
-            gS.saveResult = rng();
+            gS.saveResult = rng() & 1; // a bool, as the persist system returns (narrowed: see PersistSave)
             configure(seed, rng);
             void *context = seed % 13 == 12 ? nullptr : &gCtxObj;
             gEv.clear();

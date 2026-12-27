@@ -9,6 +9,8 @@
 // hooked and the constructor 0x1a8af6 is reached only through it (its jmp), the vtable is stored by nothing else but the
 // destructor 0x1a8b75, so every map carries ours and the slots are ours in effect through the factory.
 #include "gz/cGZEventReflector.h" // cIAbstractBehavior
+#include "gz/cIEventHeader.h" // cIEventHeader
+#include "gz/cVectorEvent.h"  // cVectorEvent: the position a motion event carries
 #include "gz/cIGZUnknown.h"
 
 #include <cstddef>
@@ -17,19 +19,6 @@
 #include <vector>
 
 namespace nGZEvent {
-
-// An event body as the input map stores it (RTTI: nGZEvent::cIEventHeader, slots 0-6; the name is taken by a hook-shaped
-// struct in misc/DeletingDestructors.h). Slot 0 is the destructor (called with 0: the map owns the memory).
-class cIEventBody {
-public:
-    virtual ~cIEventBody() {}                      // 0
-    virtual cIEventBody *Assign(const cIEventBody *other) = 0; // 1
-    virtual cIEventBody *Slot2(const cIEventBody *other) = 0;  // 2
-    virtual uint32_t GetEventType() const = 0;     // 3
-    virtual uint32_t GetSize() const = 0;          // 4: the bytes a copy takes
-    virtual uint32_t GetBodySize() const = 0;      // 5
-    virtual cIEventBody *CloneInto(void *memory) const = 0; // 6: a copy built in `memory` (GetSize bytes)
-};
 
 // A button's key (16 bytes, by value on the stack): ordered by the code alone.
 struct cButtonKey {
@@ -58,16 +47,6 @@ struct cInputRecord {
     uint32_t mC;
 };
 
-// cVectorEvent<cVector<2, long>, ...> (game vtable 0xda226c, 12 bytes): the position a motion event carries. Built on
-// the stack for the behaviour's OnQuery; its class is the game's.
-struct cVectorEvent {
-    static constexpr uint32_t kVTable = 0xda226c;
-    const void *mVTable;
-    int32_t mX;
-    int32_t mY;
-};
-static_assert(sizeof(cVectorEvent) == 0xc, "cVectorEvent size");
-
 // The mapped value of a button (16 bytes): an event type and a copy of an event body kept in a byte buffer.
 class cStoredEvent {
 public:
@@ -76,8 +55,8 @@ public:
     ~cStoredEvent();                                       // 0x1a8b5a: the body destroyed (slot 0), the buffer freed
     cStoredEvent &operator=(const cStoredEvent &) = delete;
     // 0x1a8d03: a copy of `event` built in the buffer, resized to its size (an earlier copy is not destroyed).
-    void Assign(const cIEventBody *event);
-    const cIEventBody *Body() const { return reinterpret_cast<const cIEventBody *>(mBody.data()); }
+    void Assign(const cIEventHeader *event);
+    const cIEventHeader *Body() const { return reinterpret_cast<const cIEventHeader *>(mBody.data()); }
 
     uint32_t mType;          // +0
     std::vector<char> mBody; // +4 the copy's bytes
@@ -97,9 +76,9 @@ public:
     // 3: kinds 4..6 to HandleButton, 7..14 to HandleMouse (the record's three words as their arguments), else false.
     virtual bool Translate(const cInputRecord *record, cIAbstractBehavior *target) = 0;
     // 4: MapButtonKey with the code made from the three.
-    virtual void MapButton(uint32_t device, uint32_t control, uint32_t button, uint32_t type, const cIEventBody *event) = 0;
+    virtual void MapButton(uint32_t device, uint32_t control, uint32_t button, uint32_t type, const cIEventHeader *event) = 0;
     // 5: the key mapped to (type, a copy of event) unless its code is mapped already.
-    virtual void MapButtonKey(cButtonKey key, uint32_t type, const cIEventBody *event) = 0;
+    virtual void MapButtonKey(cButtonKey key, uint32_t type, const cIEventHeader *event) = 0;
     // 6: MapMotionKey with scale 1 and the code made from the three.
     virtual void MapMotion(uint32_t mode, uint32_t phase, uint32_t modifiers, uint32_t type) = 0;
     // 7: the key mapped to the type unless its code is mapped already.
@@ -134,8 +113,8 @@ public:
 
     bool Translate(const cInputRecord *record, cIAbstractBehavior *target) override;                // 0x1a8d4e
     void MapButton(uint32_t device, uint32_t control, uint32_t button, uint32_t type,
-                   const cIEventBody *event) override;                                              // 0x1a8bd1
-    void MapButtonKey(cButtonKey key, uint32_t type, const cIEventBody *event) override;            // 0x1a8c13
+                   const cIEventHeader *event) override;                                              // 0x1a8bd1
+    void MapButtonKey(cButtonKey key, uint32_t type, const cIEventHeader *event) override;            // 0x1a8c13
     void MapMotion(uint32_t mode, uint32_t phase, uint32_t modifiers, uint32_t type) override;      // 0x1a8c9f
     void MapMotionKey(cMotionKey key, uint32_t type) override;                                      // 0x1a8c6e
     bool HandleButton(cIAbstractBehavior *target, uint32_t kind, uint32_t device, uint32_t control,

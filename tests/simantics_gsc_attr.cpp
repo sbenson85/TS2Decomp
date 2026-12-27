@@ -3,6 +3,9 @@
 // the cached slot-23 object and the message server) is redirected to a stand-in that logs its two arguments in full (so a
 // sign-extension difference shows) and answers from the seed; the cached singletons the cases reach are fake objects too.
 #include "simantics_gsc_world.h"
+#include "simantics/PrimGenericSimCallHelpers.h"
+#include "code_patch.h"
+#include "shape.h"
 
 using namespace gscw;
 
@@ -104,7 +107,7 @@ std::vector<TypeSpec> Types()
 void RunAttrCase(difftest::Context &ctx, int which, const std::vector<std::vector<int32_t>> &pools)
 {
     Setup(ctx, Types());
-    CodePatch patch(ctx, 0x57ee10, reinterpret_cast<void *>(&StubAttribute));
+    shape::StandIn attributeStand(0x57ee10, &gschelpers::GscHelperAdapters::CheckAttribute, &StubAttribute);
     uint32_t *const singleton = ctx.image.At<uint32_t>(0x10cc288);
     uint32_t *const slot23 = ctx.image.At<uint32_t>(0x10cc2a8);
     const uint32_t saved[2] = {*singleton, *slot23};

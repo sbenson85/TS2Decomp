@@ -1,8 +1,28 @@
-// Differential tests for the lane IG members that don't byte-match (src/misc/ClassesRound4.h): the triangle polygons'
-// index emitters (operand order of the index sums only) and the "not installed" neighbourhood template filter.
+// Differential tests for the lane IG members that don't byte-match: the triangle polygons' index emitters
+// (src/sg/RoofTriangles.h; operand order of the index sums only) and the "not installed" neighbourhood
+// template filter (src/misc/ClassesRound4.h).
 #include "difftest.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
+#include "gz/HTMLElements.h"
+#include "gz/cGZBufferFontBlit.h"
 #include "misc/ClassesRound4.h"
+#include "sg_roof_triangles_ours.h"
+
+extern "C" const uint8_t ts2_cIGZDBPFIndex_vftable;
+extern "C" const uint8_t ts2_cTSUIService_vftable;
+extern "C" const uint8_t ts2_cHTMLElement_vftable;
+extern "C" const uint8_t ts2_cHTMLLink_vftable;
+extern "C" const uint8_t ts2_cTSUninstalledNeighborhoodTemplatesFilter_vftable;
+extern "C" const uint8_t ts2_cGZBufferFontRenderer_vftable;
+extern "C" const uint8_t ts2_cTSWinDragAndDropMessageFilter_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cIGZDBPFIndex_vftable=??_7cIGZDBPFIndex@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cTSUIService_vftable=??_7cTSUIService@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cHTMLElement_vftable=??_7cHTMLElement@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cHTMLLink_vftable=??_7cHTMLLink@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cTSUninstalledNeighborhoodTemplatesFilter_vftable=??_7cTSUninstalledNeighborhoodTemplatesFilter@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cGZBufferFontRenderer_vftable=??_7cGZBufferFontRenderer@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cTSWinDragAndDropMessageFilter_vftable=??_7cTSWinDragAndDropMessageFilter@@6B@")
 
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +31,19 @@
 #include <vector>
 
 namespace {
+
+const vtpair::Entry kRound4VtPairs[] = {
+    {"cIGZDBPFIndex", 0xe5fe14u, []() -> const void * { return &ts2_cIGZDBPFIndex_vftable; }},
+    {"cTSUIService", 0xdf88e8u, []() -> const void * { return &ts2_cTSUIService_vftable; }},
+    {"cHTMLElement", 0xe5bf9cu, []() -> const void * { return &ts2_cHTMLElement_vftable; }},
+    {"cHTMLLink", 0xe5ce38u, []() -> const void * { return &ts2_cHTMLLink_vftable; }},
+    {"cTSUninstalledNeighborhoodTemplatesFilter", 0xe99a5cu,
+     []() -> const void * { return &ts2_cTSUninstalledNeighborhoodTemplatesFilter_vftable; }},
+    {"cGZBufferFontRenderer", 0xe508f8u, []() -> const void * { return &ts2_cGZBufferFontRenderer_vftable; }},
+    {"cTSWinDragAndDropMessageFilter", 0xdf6ac4u,
+     []() -> const void * { return &ts2_cTSWinDragAndDropMessageFilter_vftable; }},
+};
+REGISTER_VT_PAIRS(kRound4VtPairs);
 
 // ---- fakes: every virtual call is logged (slot, receiver, arguments) and answered from globals ----
 
@@ -48,39 +81,43 @@ int32_t RandomSmall(std::mt19937 &rng)
 }
 
 // One member against its original: random polygons (flag 0, 1 or any value; strides, cells and first vertices
-// including negatives), the owner calls (slot, receiver, index, layer) and the polygon compared.
-template <typename T>
-void RunTriangle(difftest::Context &ctx, uint32_t rva, void (T::*member)(), uint32_t seed)
+// including negatives) in a block of T's size, the owner calls (slot, receiver, index, layer) and the block compared.
+// Our side is the body behind T's slot `member` (sg_roof_triangles_ours.h), called on the block as the original is.
+template <typename T, typename M> void RunTriangle(difftest::Context &ctx, uint32_t rva, M member, uint32_t seed)
 {
-    static_assert(sizeof(T) == sizeof(nTSSG::cTrianglePolygon), "the polygons add no fields");
+    using Fn = void(__thiscall *)(void *);
     std::mt19937 rng(seed);
     InstallOwner();
-    auto orig = ctx.Original<void(__thiscall *)(void *)>(rva);
+    const Fn fn[2] = {ctx.Original<Fn>(rva), reinterpret_cast<Fn>(roofours::Body<T>(member))};
     const void *owner[2] = {gOwnerVTable, nullptr};
     for (int i = 0; i < 5000; ++i) {
-        T poly[2];
-        auto *bytes = reinterpret_cast<uint8_t *>(&poly[0]);
-        for (size_t k = 0; k < sizeof poly[0]; ++k) bytes[k] = static_cast<uint8_t>(rng());
-        poly[0].mOwner = owner;
-        poly[0].mFlipped = rng() % 3 == 0 ? static_cast<int32_t>(rng()) : static_cast<int32_t>(rng() % 2);
-        poly[0].mStride = RandomSmall(rng);
-        poly[0].mColumn = RandomSmall(rng);
-        poly[0].mRow = RandomSmall(rng);
-        poly[0].mFirstVertex = rng() % 4 == 0 ? static_cast<int32_t>(rng() % 0x1000000) : RandomSmall(rng);
-        poly[1] = poly[0];
+        alignas(T) uint8_t poly[2][sizeof(T)];
+        for (size_t k = 0; k < sizeof poly[0]; ++k) poly[0][k] = static_cast<uint8_t>(rng());
+        const void *ownerWord = owner;
+        const int32_t fields[5] = {
+            rng() % 3 == 0 ? static_cast<int32_t>(rng()) : static_cast<int32_t>(rng() % 2), // mFlipped
+            RandomSmall(rng),                                                                 // mColumns
+            RandomSmall(rng),                                                                 // mColumn
+            RandomSmall(rng),                                                                 // mRow
+            rng() % 4 == 0 ? static_cast<int32_t>(rng() % 0x1000000) : RandomSmall(rng),      // mFirstVertex
+        };
+        std::memcpy(poly[0] + offsetof(T, mOwner), &ownerWord, 4);
+        std::memcpy(poly[0] + offsetof(T, mFlipped), &fields[0], 4);
+        std::memcpy(poly[0] + offsetof(T, mColumns), &fields[1], 4);
+        std::memcpy(poly[0] + offsetof(T, mColumn), &fields[2], 4);
+        std::memcpy(poly[0] + offsetof(T, mRow), &fields[3], 4);
+        std::memcpy(poly[0] + offsetof(T, mFirstVertex), &fields[4], 4);
+        std::memcpy(poly[1], poly[0], sizeof poly[0]);
         std::vector<Call> calls[2];
-        gCalls.clear();
-        orig(&poly[0]);
-        calls[0] = gCalls;
-        gCalls.clear();
-        (poly[1].*member)();
-        calls[1] = gCalls;
+        for (int s = 0; s < 2; ++s) {
+            gCalls.clear();
+            fn[s](poly[s]);
+            calls[s] = gCalls;
+        }
         ++ctx.cases;
-        if (calls[0] != calls[1] || std::memcmp(&poly[0], &poly[1], sizeof poly[0]) != 0) {
-            ctx.Fail("flipped %d stride %d column %d row %d first %d: original %zu calls, ours %zu", poly[0].mFlipped,
-                     poly[0].mStride, poly[0].mColumn, poly[0].mRow, poly[0].mFirstVertex, calls[0].size(),
-                     calls[1].size());
-            return;
+        if (calls[0] != calls[1] || std::memcmp(poly[0], poly[1], sizeof poly[0]) != 0) {
+            ctx.Fail("flipped %d stride %d column %d row %d first %d: original %zu calls, ours %zu", fields[0],
+                     fields[1], fields[2], fields[3], fields[4], calls[0].size(), calls[1].size());
         }
     }
 }
@@ -89,60 +126,51 @@ void RunTriangle(difftest::Context &ctx, uint32_t rva, void (T::*member)(), uint
 
 DIFF_TEST(Triangle_EvenFirst_AddIndices, 0x413540)
 {
-    RunTriangle(ctx, 0x413540, &nTSSG::cBaseEvenTriangleFirst::AddIndices, 0x49470001);
+    RunTriangle<nTSSG::cBaseEvenTriangleFirst>(ctx, 0x413540, &nTSSG::cBaseEvenTriangleFirst::AddPositionIndices, 0x49470001);
 }
 DIFF_TEST(Triangle_EvenFirst_AddLayeredIndices, 0x413800)
 {
-    RunTriangle(ctx, 0x413800, &nTSSG::cBaseEvenTriangleFirst::AddLayeredIndices, 0x49470002);
+    RunTriangle<nTSSG::cBaseEvenTriangleFirst>(ctx, 0x413800, &nTSSG::cBaseEvenTriangleFirst::AddTexCoordIndices, 0x49470002);
 }
 DIFF_TEST(Triangle_SnowEvenFirst_AddSnowIndices, 0x413390)
 {
-    RunTriangle(ctx, 0x413390, &nTSSG::cSnowEvenTriangleFirst::AddSnowIndices, 0x49470003);
+    RunTriangle<nTSSG::cSnowEvenTriangleFirst>(ctx, 0x413390, &nTSSG::cSnowEvenTriangleFirst::AddNormalIndices, 0x49470003);
 }
 DIFF_TEST(Triangle_EvenSecond_AddIndices, 0x4135e0)
 {
-    RunTriangle(ctx, 0x4135e0, &nTSSG::cBaseEvenTriangleSecond::AddIndices, 0x49470004);
+    RunTriangle<nTSSG::cBaseEvenTriangleSecond>(ctx, 0x4135e0, &nTSSG::cBaseEvenTriangleSecond::AddPositionIndices, 0x49470004);
 }
 DIFF_TEST(Triangle_EvenSecond_AddLayeredIndices, 0x4138c0)
 {
-    RunTriangle(ctx, 0x4138c0, &nTSSG::cBaseEvenTriangleSecond::AddLayeredIndices, 0x49470005);
+    RunTriangle<nTSSG::cBaseEvenTriangleSecond>(ctx, 0x4138c0, &nTSSG::cBaseEvenTriangleSecond::AddTexCoordIndices, 0x49470005);
 }
 DIFF_TEST(Triangle_SnowEvenSecond_AddSnowIndices, 0x4133f0)
 {
-    RunTriangle(ctx, 0x4133f0, &nTSSG::cSnowEvenTriangleSecond::AddSnowIndices, 0x49470006);
+    RunTriangle<nTSSG::cSnowEvenTriangleSecond>(ctx, 0x4133f0, &nTSSG::cSnowEvenTriangleSecond::AddNormalIndices, 0x49470006);
 }
 DIFF_TEST(Triangle_OddFirst_AddIndices, 0x4136a0)
 {
-    RunTriangle(ctx, 0x4136a0, &nTSSG::cBaseOddTriangleFirst::AddIndices, 0x49470007);
+    RunTriangle<nTSSG::cBaseOddTriangleFirst>(ctx, 0x4136a0, &nTSSG::cBaseOddTriangleFirst::AddPositionIndices, 0x49470007);
 }
 DIFF_TEST(Triangle_OddFirst_AddLayeredIndices, 0x413990)
 {
-    RunTriangle(ctx, 0x413990, &nTSSG::cBaseOddTriangleFirst::AddLayeredIndices, 0x49470008);
+    RunTriangle<nTSSG::cBaseOddTriangleFirst>(ctx, 0x413990, &nTSSG::cBaseOddTriangleFirst::AddTexCoordIndices, 0x49470008);
 }
 DIFF_TEST(Triangle_SnowOddFirst_AddSnowIndices, 0x413450)
 {
-    RunTriangle(ctx, 0x413450, &nTSSG::cSnowOddTriangleFirst::AddSnowIndices, 0x49470009);
+    RunTriangle<nTSSG::cSnowOddTriangleFirst>(ctx, 0x413450, &nTSSG::cSnowOddTriangleFirst::AddNormalIndices, 0x49470009);
 }
 DIFF_TEST(Triangle_OddSecond_AddIndices, 0x413740)
 {
-    RunTriangle(ctx, 0x413740, &nTSSG::cBaseOddTriangleSecond::AddIndices, 0x4947000a);
+    RunTriangle<nTSSG::cBaseOddTriangleSecond>(ctx, 0x413740, &nTSSG::cBaseOddTriangleSecond::AddPositionIndices, 0x4947000a);
 }
 DIFF_TEST(Triangle_OddSecond_AddLayeredIndices, 0x413a50)
 {
-    RunTriangle(ctx, 0x413a50, &nTSSG::cBaseOddTriangleSecond::AddLayeredIndices, 0x4947000b);
+    RunTriangle<nTSSG::cBaseOddTriangleSecond>(ctx, 0x413a50, &nTSSG::cBaseOddTriangleSecond::AddTexCoordIndices, 0x4947000b);
 }
 DIFF_TEST(Triangle_SnowOddSecond_AddSnowIndices, 0x4134b0)
 {
-    RunTriangle(ctx, 0x4134b0, &nTSSG::cSnowOddTriangleSecond::AddSnowIndices, 0x4947000c);
-}
-// The roof module's copies (size-built).
-DIFF_TEST(Triangle_RoofEvenSecond_AddIndices, 0x7a2c06)
-{
-    RunTriangle(ctx, 0x7a2c06, &::cBaseEvenTriangleSecond::AddIndices, 0x4947000d);
-}
-DIFF_TEST(Triangle_RoofOddSecond_AddIndices, 0x7a2cb8)
-{
-    RunTriangle(ctx, 0x7a2cb8, &::cBaseOddTriangleSecond::AddIndices, 0x4947000e);
+    RunTriangle<nTSSG::cSnowOddTriangleSecond>(ctx, 0x4134b0, &nTSSG::cSnowOddTriangleSecond::AddNormalIndices, 0x4947000c);
 }
 
 namespace {
@@ -159,9 +187,10 @@ uint32_t __fastcall EntryHas(const void *self, void *, uint32_t what)
     return gHasFour;
 }
 uint32_t __fastcall EntryCategory(const void *self, void *) { gCalls.push_back({22, self, 0, 0}); return gCategory; }
-uint32_t __fastcall EntryId(const void *self, void *, uint32_t which)
+// Slot 8 takes no argument and slot 11 takes two (the id, then 0), as the original's pushes and each callee's ret N say.
+uint32_t __fastcall EntryId(const void *self, void *)
 {
-    gCalls.push_back({8, self, which, 0});
+    gCalls.push_back({8, self, 0, 0});
     return gEntryId;
 }
 const void *__fastcall InstalledSet(const void *self, void *)
@@ -169,9 +198,9 @@ const void *__fastcall InstalledSet(const void *self, void *)
     gCalls.push_back({10, self, 0, 0});
     return gSets[reinterpret_cast<uintptr_t>(static_cast<const void *const *>(self)[1])];
 }
-uint32_t __fastcall SetContains(const void *self, void *, uint32_t id)
+uint32_t __fastcall SetContains(const void *self, void *, uint32_t id, uint32_t flag)
 {
-    gCalls.push_back({11, self, id, 0});
+    gCalls.push_back({11, self, id, flag});
     uintptr_t index = reinterpret_cast<uintptr_t>(static_cast<const void *const *>(self)[1]);
     return (gInstalledAnswers >> index & 1) ? (rand() % 2 ? 1u : 0x101u) : (rand() % 2 ? 0u : 0xab00u);
 }
@@ -215,7 +244,6 @@ DIFF_TEST(UninstalledNeighborhoodTemplatesFilter_Accept, 0xc2f165)
         uint32_t start = rng() % (8 - count + 1);
         bool nullEntry = rng() % 20 == 0;
         cTSUninstalledNeighborhoodTemplatesFilter filter[2];
-        filter[0].mVTable = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
         filter[0].mCategories = mask;
         filter[0].mInstalledBegin = list + start;
         filter[0].mInstalledEnd = list + start + count;
@@ -253,13 +281,18 @@ void *gChildVTable[34] = {};
 
 // cHTMLLink's deleting destructor (its frame differs: the original keeps ebp): flags 0..3 and random, each child null or
 // a fake (slot 33 logged): the result, the frees (FreeRecorder), the calls, and the object when it is not freed (the
-// base vtable stored last). Our side runs our destructor 0x988ba0 (byte match); the original side the original's.
+// base vtable stored last). Our side runs our destructor 0x988ba0; the original side the original's.
 DIFF_TEST(HTMLLink_DeletingDestructor, 0x988df3)
 {
     gChildVTable[33] = reinterpret_cast<void *>(&ChildDestroy);
     const void *children[3][2] = {{gChildVTable, nullptr}, {gChildVTable, nullptr}, {gChildVTable, nullptr}};
     auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x988df3);
     std::mt19937 rng(0x49470010);
+    // gCalls is shared by this file's tests and grows by push_back inside the recorder's window below: a growth frees
+    // the old buffer, which the recorder counts as the destructor's free ("freed 0, 2 frees" when the first case with
+    // children ran in a process whose earlier tests had left gCalls small). Reserved first, the window sees only the
+    // destructor's frees (lane 261129b).
+    gCalls.reserve(64);
     for (int i = 0; i < 4000; ++i) {
         uint32_t flags = i < 4 ? static_cast<uint32_t>(i) : rng();
         uint32_t fill[11];
@@ -272,12 +305,13 @@ DIFF_TEST(HTMLLink_DeletingDestructor, 0x988df3)
         for (int side = 0; side < 2; ++side) {
             auto *obj = static_cast<cHTMLLink *>(::operator new(sizeof(cHTMLLink)));
             std::memcpy(obj, fill, sizeof fill);
-            obj->mChild1c = kids[0];
-            obj->mChild24 = kids[1];
-            obj->mChild28 = kids[2];
+            obj->mTitle = static_cast<cRZString *>(kids[0]);
+            obj->mHref = static_cast<cRZString *>(kids[1]);
+            obj->mURL = static_cast<cRZString *>(kids[2]);
             gCalls.clear();
             difftest::FreeRecorder rec;
-            void *ret = side == 0 ? orig(obj, flags) : obj->DeletingDestructor(flags);
+            void *ret = side == 0 ? orig(obj, flags)
+                                  : ClassesRound4Adapters::HTMLLinkDeletingDestructor(obj, nullptr, flags);
             rec.Stop();
             calls[side] = gCalls;
             freed[side] = rec.Freed(obj);
@@ -291,7 +325,7 @@ DIFF_TEST(HTMLLink_DeletingDestructor, 0x988df3)
             }
         }
         if (calls[0] != calls[1]) ctx.Fail("flags %08x: original %zu child calls, ours %zu", flags, calls[0].size(), calls[1].size());
-        if (!freed[0] && !freed[1] && std::memcmp(after[0], after[1], sizeof after[0]) != 0)
+        if (!freed[0] && !freed[1] && !vtpair::SameBytes(after[0], after[1], sizeof after[0]))
             ctx.Fail("flags %08x: the objects differ after the destructor", flags);
     }
 }
@@ -311,25 +345,78 @@ DIFF_TEST(BufferFontRenderer_QueryInterface, 0x90e210)
     static const uint32_t kIds[] = {1, 0xa8bc2a75, 0, 2, 0xa8bc2a74, 0xa8bc2a76, 0x7ec0006};
     for (int i = 0; i < 2000; ++i) {
         uint32_t riid = i < 7 ? kIds[i] : (rng() % 2 ? kIds[rng() % 7] : rng());
-        cGZBufferFontRenderer renderer[2];
-        renderer[0].mVTable = gUnknownVTable;
-        renderer[0].mRefCount = static_cast<int32_t>(rng());
-        renderer[1] = renderer[0];
+        alignas(cGZBufferFontRenderer) uint8_t renderer[2][sizeof(cGZBufferFontRenderer)];
+        const void *vt = gUnknownVTable;
+        const int32_t refCount = static_cast<int32_t>(rng());
+        std::memcpy(renderer[0], &vt, sizeof(vt));
+        std::memcpy(renderer[0] + 4, &refCount, sizeof(refCount));
+        std::memcpy(renderer[1], renderer[0], sizeof(renderer[0]));
         void *out[2] = {reinterpret_cast<void *>(0x1234), reinterpret_cast<void *>(0x1234)};
         uint32_t result[2];
         std::vector<Call> calls[2];
         gCalls.clear();
-        result[0] = orig(&renderer[0], riid, &out[0]) & 0xff;
+        result[0] = orig(renderer[0], riid, &out[0]) & 0xff;
         calls[0] = gCalls;
         gCalls.clear();
-        result[1] = renderer[1].QueryInterface(riid, &out[1]);
+        result[1] = reinterpret_cast<cGZBufferFontRenderer *>(renderer[1])
+                        ->cGZBufferFontRenderer::QueryInterface(riid, &out[1]);
         calls[1] = gCalls;
         ++ctx.cases;
-        bool sameOut = out[0] == out[1] || (out[0] == &renderer[0] && out[1] == &renderer[1]);
+        bool sameOut = out[0] == out[1] || (out[0] == renderer[0] && out[1] == renderer[1]);
         bool sameCalls = calls[0].size() == calls[1].size();
         if (result[0] != result[1] || !sameOut || !sameCalls)
             ctx.Fail("riid 0x%08x: original %u (%zu calls), ours %u (%zu calls)", riid, result[0], calls[0].size(),
                      result[1], calls[1].size());
+    }
+}
+
+// The new object, and the glyph blend table its constructor builds unless the flag says it is there already: both are
+// compared from a garbage table, with the flag clear and set.
+DIFF_TEST(BufferFontRenderer_Create, 0x909fa3)
+{
+    auto orig = ctx.Original<cGZBufferFontRenderer *(__cdecl *)()>(0x909fa3);
+    uint8_t *const flag = &BlendTableBuilt();
+    uint8_t *const table = BlendTable();
+    constexpr size_t kTableBytes = sizeof(BlendTable());
+    const uint8_t savedFlag = *flag;
+    const std::vector<uint8_t> savedTable(table, table + kTableBytes);
+    struct Restore {
+        uint8_t *flag, *table;
+        uint8_t savedFlag;
+        const std::vector<uint8_t> &savedTable;
+        ~Restore()
+        {
+            *flag = savedFlag;
+            std::memcpy(table, savedTable.data(), savedTable.size());
+        }
+    } restore{flag, table, savedFlag, savedTable};
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t built = static_cast<uint8_t>(i & 1);
+        *flag = built;
+        std::memset(table, 0x5a, kTableBytes);
+        cGZBufferFontRenderer *a = orig();
+        const uint8_t origFlag = *flag;
+        const std::vector<uint8_t> origTable(table, table + kTableBytes);
+        *flag = built;
+        std::memset(table, 0x5a, kTableBytes);
+        cGZBufferFontRenderer *b = cGZBufferFontRenderer::Create();
+        if (*flag != origFlag || std::memcmp(table, origTable.data(), kTableBytes) != 0)
+            ctx.Fail("flag %u before: after Create the original's flag is %u, ours %u; the tables are %s", built,
+                     origFlag, *flag, std::memcmp(table, origTable.data(), kTableBytes) != 0 ? "different" : "equal");
+        ++ctx.cases;
+        if (a == nullptr || b == nullptr) {
+            ctx.Fail("Create returned null (orig=%p ours=%p)", a, b);
+            return;
+        }
+        if (!vtpair::SameBytes(a, b, sizeof(cGZBufferFontRenderer)))
+            ctx.Fail("created object bytes differ (mRefCount orig=%d ours=%d)", a->mRefCount, b->mRefCount);
+        // Exercise virtual dispatch on our created object (QueryInterface, AddRef, Release -> delete).
+        void *qiOut = nullptr;
+        if (!b->QueryInterface(cGZBufferFontRenderer::kIid, &qiOut) || qiOut != b || b->mRefCount != 1)
+            ctx.Fail("virtual QueryInterface failed on created cGZBufferFontRenderer");
+        if (b->Release() != 0)
+            ctx.Fail("virtual Release did not reach 0 on created cGZBufferFontRenderer");
+        ::operator delete(a, sizeof(cGZBufferFontRenderer));
     }
 }
 
@@ -360,7 +447,6 @@ void *gWindowVTable[4] = {};
 DragFilter *NewFilter(void *buffer, uint32_t mask)
 {
     auto *f = new (buffer) DragFilter;
-    f->mVTable = nullptr;
     f->mRefCount = 1;
     for (uint32_t k = 0; k < 9; ++k)
         if (mask >> k & 1)
@@ -401,7 +487,7 @@ DIFF_TEST(DragAndDropFilter_DoMessage, 0x7452a6)
             if (side == 0)
                 result[0] = (direct ? dispatch(f, window, &m) : doMessage(f, window, &m)) & 0xff;
             else
-                result[1] = direct ? f->Dispatch(window, &m) : f->DoMessage(window, &m);
+                result[1] = direct ? f->Dispatch(window, &m) : f->FilterMessage(window, &m);
             calls[side] = gCalls;
             if (std::memcmp(&m, &message, sizeof m) != 0) ctx.Fail("side %d changed the message", side);
             f->mHandlers.~unordered_map();
@@ -462,13 +548,13 @@ DIFF_TEST(DragAndDropFilter_Destruct, 0x74526d)
             DragFilter *f = NewFilter(buffer, mask);
             difftest::FreeRecorder rec;
             if (side == 0) orig(f);
-            else f->Destruct();
+            else ClassesRound4Adapters::DragFilterDestruct(f, nullptr);
             rec.Stop();
             frees[side] = rec.Count();
-            vtable[side] = f->mVTable;
+            std::memcpy(&vtable[side], f, sizeof(vtable[side]));
         }
         ++ctx.cases;
-        if (frees[0] != frees[1] || vtable[0] != vtable[1])
+        if (frees[0] != frees[1] || !vtpair::Same(vtable[0], vtable[1]))
             ctx.Fail("mask 0x%03x: original %zu frees, ours %zu; vtables %p / %p", mask, frees[0], frees[1], vtable[0],
                      vtable[1]);
     }

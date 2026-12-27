@@ -57,6 +57,8 @@ enum : unsigned {
 };
 
 std::mt19937 gRng;
+// The side running (our cRZString constructors store our table, the original's the game's: tests/vt_pairs.h).
+bool gOurSide;
 uint32_t Draw(uint32_t n) { return uint32_t(gRng() % n); }
 uint32_t Bool() { return 0x100u | Draw(2); } // a bool in al with a busy upper byte
 uint32_t Mostly() { return 0x100u | uint32_t(Draw(5) != 0); }
@@ -136,7 +138,7 @@ uint32_t CallerText(Obj *, uint32_t *a)
 {
     const auto *s = reinterpret_cast<const cRZString *>(uintptr_t(a[0]));
     Ev(0x7e57);
-    Ev(P(s->mVTable) == P(GameAddress<void>(cRZString::kVTable)));
+    Ev(vtpair::IsTableOf(vtpair::WordAt(s), gOurSide ? vtpair::Side::Ours : vtpair::Side::Original, cRZString::kVTable));
     Ev(TextHash(s->mString));
     return gRng();
 }
@@ -357,6 +359,7 @@ DIFF_TEST(UIScript_Run, 0x85b2df)
         gFactory = seed % 3 == 0;
         std::vector<Blob> results[2];
         for (int side = 0; side < 2; ++side) {
+            gOurSide = side == 1;
             BuildFakes(seed, globals);
             Blob first;
             void *object = Build(ctx, first, side == 1);

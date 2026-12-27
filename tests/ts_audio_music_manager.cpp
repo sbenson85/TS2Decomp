@@ -17,20 +17,28 @@
 // / 0x21528c / 0x21527c / 0x215284, 0x2145d0 / 0x2145d8 / 0x2145f0 / 0x2145e0 / 0x2145e8, 0x21544f / 0x215457 / 0x21546f /
 // 0x21545f / 0x215467), the service accessors, the folded slot 21 (0x142870), and the members changing between operations.
 //
-// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's
+// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's
 // cell 0x10c9378 and the cache 0x10f5194) with its command line, the renderer, the service 0x1af85bfb, the sound probe
 // (0x9c5b7e), the sound manager (GetCachedServiceObjectC's cell 0x10cc648), the events' carrier and message, the listed
 // objects, the station state, the player and what it plays. The events are real cTSAudioEvents on both sides (operator new
-// 0x210087 and the constructor 0x20ff24 patched to ours, over a real page pool), logged by content. Stood in on both sides
-// (the original's code the manager still calls): every worker, the state / playlist constructors (heap fakes), the setup
-// 0x216d55 / 0x216a18 (which fills the members), the clears 0x21753e / 0x2174a7 / 0x215a59, 0x21738b, the message
-// handlers, the state, object and player members, the message-id walks, the thread id, the log line (cRZStd's slot 2).
+// 0x210087 and the constructor 0x20ff24 patched to ours, over a real page pool), logged by content. The states and the
+// playlist manager that Init makes are real too: the original's by its constructors (0x239c97, 0x23a84c), ours by ours.
+// Stood in on both sides, as they have tests of their own (tests/audio_music_*.cpp): every worker (the setup 0x216a18 fills
+// the members), the stations' file 0x23ae14, the message handlers, the directory's, the state's and the piece of music's
+// members, the message-id walks, the thread id. The report lines are logged by content (cRZStd's slot 2).
 // Run for real: the strings (cRZString), the critical section, the containers. Compared after every operation: the result,
 // every field (the never-written bytes too, 0xc5), the containers by content, the vtable words, the event log and every
 // fake's count.
+//
+// 0x23a84c narrowed: it leaves the playlist manager's count and load buffer as the memory was (no store to +0x10 or +0x14
+// between 0x23a85f and 0x23a884); ours sets both (DEVIATION(init) in the source), so the original's stand-in for the file
+// sets them too.
 #include "code_patch.h"
+#include "rz/ServiceGetters.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
+#include "audio_music_fixture.h"
 #include "ts_services_fixture.h"
 
 #include "audio/cTSAudioEvent.h"
@@ -54,14 +62,22 @@
 #include <vector>
 
 namespace audiomusic_test {
-// The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
-constexpr svcfx::ValueKinds kValueKinds[] = {{7, "d"}};
+// The fakes' value words read by CaptureFakes: (fake index, a kind per value word: d data, p pointer).
+constexpr svcfx::ValueKinds kValueKinds[] = {{7, "d"}, {15, "-d"}};
 
 using svcfx::Blob;
 using svcfx::Ev;
 using svcfx::F;
 using svcfx::Obj;
 using svcfx::P;
+using musicfx::Bits;
+using musicfx::BuildPool;
+using musicfx::DumpEvent;
+using musicfx::Text;
+using musicfx::gPages;
+using musicfx::kPages;
+using musicfx::kPageSize;
+using AudioRef = cRZAutoRefCount<cIGZUnknown>;
 using Mgr = cTSAudioMusicManager;
 
 constexpr uint32_t kTag = 0x7d000000;     // the manager under test
@@ -86,146 +102,35 @@ struct World {
 };
 World gWorld;
 
-uint32_t Bits(float f)
-{
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return u;
-}
-
-// ---- the event pool (real pages; tests/ts_audio_ambience_manager.cpp) ----
-constexpr uint32_t kPageSize = 4096;
-constexpr uint32_t kPages = 256;
-constexpr uint32_t kBlocks = 78;
-uint8_t *gPages;
-uint32_t gNextPage, gHighPage;
-RZFixedPage *Page(uint32_t i) { return reinterpret_cast<RZFixedPage *>(gPages + kPageSize * i); }
-RZFixedPage *ChainPage(uint32_t p)
-{
-    RZFixedPage *page = Page(p);
-    uint8_t *first = nullptr;
-    for (uint32_t k = kBlocks; k-- > 0;) {
-        uint8_t *block = gPages + kPageSize * p + 16 + k * 0x34;
-        *reinterpret_cast<uint8_t **>(block) = first;
-        first = block;
-    }
-    page->freeList = first;
-    page->used = 0;
-    page->next = page->prev = page;
-    return page;
-}
-RZFixedPage *__fastcall PoolNewPage(void *, void *)
-{
-    if (gNextPage >= kPages) std::abort();
-    if (gNextPage > gHighPage) gHighPage = gNextPage;
-    return ChainPage(gNextPage++);
-}
-void __fastcall PoolFreePage(void *, void *, RZFixedPage *) {}
-void *gPoolVT[4] = {nullptr, nullptr, reinterpret_cast<void *>(&PoolNewPage), reinterpret_cast<void *>(&PoolFreePage)};
-int32_t __fastcall LockLock(void *, void *) { return 1; }
-int32_t __fastcall LockUnlock(void *, void *) { return 0; }
-void *gLockVT[6] = {nullptr, reinterpret_cast<void *>(&LockLock), reinterpret_cast<void *>(&LockUnlock), nullptr, nullptr, nullptr};
-void BuildPool()
-{
-    if (!gPages) gPages = static_cast<uint8_t *>(VirtualAlloc(nullptr, kPageSize * kPages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    std::memset(gPages, 0x3b, kPageSize * (gHighPage + 1));
-    gNextPage = 0;
-    gHighPage = 0;
-    uint32_t *pool = GameAddress<uint32_t>(cTSAudioEvent::kPool);
-    pool[0] = P(gPoolVT);
-    pool[1] = P(PoolNewPage(nullptr, nullptr));
-    pool[2] = 0;
-    *GameAddress<uint32_t>(cTSAudioEvent::kPoolLock) = P(gLockVT);
-}
-
-void Text(Blob &b, const std::string &s)
-{
-    b.push_back(uint32_t(s.size()));
-    for (char c : s) b.push_back(uint8_t(c));
-}
-void Text(Blob &b, const cRZString *s)
-{
-    if (!s) return b.push_back(0xdead0003);
-    b.push_back(s->mVTable == GameAddress(cRZString::kVTable) ? 0x5770 : 0xbad);
-    b.push_back(s->mRefCount);
-    Text(b, s->mString);
-}
-void Text(Blob &b, const char *s)
-{
-    if (!s) return b.push_back(0xdead0004);
-    Text(b, std::string(s));
-}
-
-void DumpEvent(Blob &b, cITSAudioEvent *e)
-{
-    if (!e) {
-        b.push_back(0xdead0002);
-        return;
-    }
-    b.push_back(0xe7e70000);
-    b.push_back(e->GetEventId());
-    uint32_t key = 0;
-    void *value = nullptr;
-    for (bool ok = e->GetFirst(&key, &value); ok; ok = e->GetNext(&key, &value)) {
-        b.push_back(key);
-        const uint32_t type = (*static_cast<uint32_t(__thiscall ***)(void *)>(value))[4](value);
-        b.push_back(type);
-        cRZString text;
-        text.Construct();
-        if (e->GetText(key, text.AsInterface())) Text(b, text.mString);
-        else b.push_back(static_cast<const uint32_t *>(value)[1]); // a word (the words past it are not the value's)
-        text.Destruct();
-    }
-}
-
-// ---- heap fakes: the music states (0x239c97, 0x1c bytes) and the playlist manager (0x23a84c, 0x18 bytes) ----
-struct HeapFake {
-    void **vt;
-    int32_t refs;
-    uint32_t id;
-    uint32_t kind;
+// ---- the objects Init makes: the music states and the playlist manager (its constructor's file loading stood in) ----
+const vtpair::Entry kPairs[] = {
+    {"cTSAudioMusicManagerState", cTSAudioMusicManagerState::kVTable, [] { return musicfx::OurTable<cTSAudioMusicManagerState, 0>(1u); }},
+    {"cTSAudioCustomPlaylistManager", cTSAudioCustomPlaylistManager::kVTable, [] {
+         shape::CodePatch noFile(shape::CodeOf(&cTSAudioCustomPlaylistManager::LoadStations), shape::CodeOf(+[](void *) {}));
+         return musicfx::OurTable<cTSAudioCustomPlaylistManager, 0>();
+     }},
 };
-uint32_t __fastcall HeapQuery(HeapFake *self, void *, uint32_t riid, void **)
-{
-    Ev(0x4ea70000 | self->kind);
-    Ev(self->id);
-    Ev(riid);
-    return 0;
-}
-uint32_t __fastcall HeapAddRef(HeapFake *self, void *) { return uint32_t(++self->refs); }
-uint32_t __fastcall HeapRelease(HeapFake *self, void *)
-{
-    if (--self->refs > 0) return uint32_t(self->refs);
-    Ev(0x4ea7dead);
-    Ev(self->kind);
-    Ev(self->id);
-    ::operator delete(self);
-    return 0;
-}
-void *gHeapVT[3] = {reinterpret_cast<void *>(&HeapQuery), reinterpret_cast<void *>(&HeapAddRef), reinterpret_cast<void *>(&HeapRelease)};
-uint32_t gPlaylistCount;
+REGISTER_VT_PAIRS(kPairs);
+
+// An object as the log has it: a state by its id and count, the playlist manager by its count, a fake by its record.
 uint32_t HeapId(const void *p)
 {
     if (!p) return 0;
-    const auto *h = static_cast<const HeapFake *>(p);
-    if (h->vt == gHeapVT) return h->kind << 28 | h->id << 8 | uint32_t(h->refs & 0xff);
+    const auto *w = static_cast<const uint32_t *>(p);
+    if (vtpair::IsTable(w[0], cTSAudioMusicManagerState::kVTable)) return 1u << 28 | (w[2] & 0xfffff) << 8 | (w[1] & 0xff);
+    if (vtpair::IsTable(w[0], cTSAudioCustomPlaylistManager::kVTable)) return 2u << 28 | (w[4] & 0xff);
     return svcfx::Norm(P(p)) ^ 0x0b000000;
 }
-HeapFake *__fastcall StandNewState(void *memory, void *, uint32_t id)
+// The original's constructor writes neither the count nor the load buffer (DEVIATION(init) 0x23a84c): its stand-in does.
+void __fastcall StandLoadStations(cTSAudioCustomPlaylistManager *, void *) { Ev(0x23ae14); }
+void __fastcall StandLoadStationsGame(cTSAudioCustomPlaylistManager *self, void *)
 {
-    Ev(0x239c97);
-    Ev(id);
-    return ::new (memory) HeapFake{gHeapVT, 0, id & 0xfffff, 1};
-}
-HeapFake *__fastcall StandNewPlaylist(void *memory, void *)
-{
-    Ev(0x23a84c);
-    return ::new (memory) HeapFake{gHeapVT, 0, ++gPlaylistCount, 2};
+    Ev(0x23ae14);
+    self->mRefCount = 0;
+    self->mLoadBuffer = nullptr;
 }
 
 // ---- stand-ins for the original's code the manager still calls ----
-void *__cdecl GameNew(size_t n) { return ::operator new(n); }
-void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void __cdecl StandThread(uint32_t *out) { *out = kThread; }
 void *__cdecl StandProbe() { return &F(kProbe); }
 
@@ -241,6 +146,7 @@ uint32_t __fastcall StandWalk5(void *self, void *, uint32_t arg, void *obj)
 void __fastcall StandWalk6(void *self, void *, uint32_t arg, void *obj)
 {
     Ev(0x1c081e);
+    Ev(reinterpret_cast<const Mgr *>(static_cast<const uint8_t *>(self) - offsetof(Mgr, mMessageIds))->mInitialized);
     Ev(svcfx::Norm(P(self)));
     Ev(svcfx::Norm(arg));
     Ev(svcfx::Norm(P(obj)));
@@ -248,7 +154,8 @@ void __fastcall StandWalk6(void *self, void *, uint32_t arg, void *obj)
 }
 
 template <class T> T &At(void *self, uint32_t off) { return *reinterpret_cast<T *>(static_cast<uint8_t *>(self) + off); }
-uint32_t Bit() { return gRng() & 1; }
+using DirectoryList = std::list<cRZAutoRefCount<cTSAudioMusicDirectory>>;
+using StateList = std::list<cRZAutoRefCount<cTSAudioMusicManagerState>>;
 
 const char *const kNames[] = {"Rock", "Classical Radio Station Long Name", "", "rock", "Stereo Pop", "x"};
 
@@ -260,26 +167,26 @@ void FillMembers(void *self, uint32_t r)
     for (unsigned n = rng() % 5; n-- > 0;) {
         stations.emplace_back();
         MusicStation &s = stations.back();
-        s.idLow = rng() % 4;
-        s.idHigh = rng() % 2 ? 0 : 0x10;
-        s.name.s.mString = kNames[rng() % 6];
-        s.name2.s.mString = kNames[rng() % 6];
+        const uint32_t low = rng() % 4;
+        s.id = uint64_t(rng() % 2 ? 0 : 0x10) << 32 | low;
+        s.name.mString = kNames[rng() % 6];
+        s.title.mString = kNames[rng() % 6];
     }
-    auto &list44 = At<MusicObjectList>(self, 0x44);
+    auto &directories = At<DirectoryList>(self, 0x44);
     for (unsigned n = rng() % 4; n-- > 0;) {
         const unsigned k = rng() % 3;
-        list44.emplace_back(reinterpret_cast<cIGZUnknown *>(k == 0 ? &F(kListA) : k == 1 ? &F(kListB) : nullptr));
+        directories.emplace_back(reinterpret_cast<cTSAudioMusicDirectory *>(k == 0 ? &F(kListA) : k == 1 ? &F(kListB) : nullptr));
     }
     if (rng() % 4) At<AudioRef>(self, 0x60).Assign(reinterpret_cast<cIGZUnknown *>(&F(kPlayer)));
     if (rng() % 2) At<AudioRef>(self, 0x5c).Assign(reinterpret_cast<cIGZUnknown *>(&F(kPlayer5C)));
     for (uint32_t off : {0x80u, 0x88u, 0x90u})
-        for (unsigned n = rng() % 3; n-- > 0;) At<MusicIdList>(self, off).push_back(rng() % 100);
+        for (unsigned n = rng() % 3; n-- > 0;) At<music::NameList>(self, off).push_back(cRZAutoRefCount<cIGZString>(new cRZString(kNames[rng() % 6])));
     for (uint32_t off : {0xd0u, 0xd8u})
         for (unsigned n = rng() % 3; n-- > 0;) {
             const uint32_t key = rng() % 10;
-            At<MusicRefMap>(self, off)[key].Assign(reinterpret_cast<cIGZUnknown *>(rng() % 2 ? &F(kListA) : &F(kListB)));
+            At<MusicPlaylistMap>(self, off)[key].Assign(reinterpret_cast<cITSAudioSoundMultiPlaylist *>(rng() % 2 ? &F(kListA) : &F(kListB)));
         }
-    At<MusicString>(self, 0xac).s.mString = rng() % 2 ? "" : (rng() % 2 ? "w" : "a waiting name of some length");
+    At<cRZString>(self, 0xac).mString = rng() % 2 ? "" : (rng() % 2 ? "w" : "a waiting name of some length");
     At<uint32_t>(self, 0xa4) = rng() % 2 ? 0 : rng();
     At<uint8_t>(self, 0xa0) = uint8_t(rng());
     At<uint32_t>(self, 0x64) = rng();
@@ -295,11 +202,11 @@ void __fastcall StandSetupB(void *self, void *)
     Ev(svcfx::Norm(P(self)));
     FillMembers(self, gRng());
 }
-void __fastcall StandAddState(void *self, void *, cIGZUnknown *state)
+void __fastcall StandAddState(void *self, void *, cTSAudioMusicManagerState *state)
 {
     Ev(0x2159c2);
     Ev(HeapId(state));
-    if (state) At<MusicObjectList>(self, 0x54).emplace_back(state);
+    if (state) At<StateList>(self, 0x54).emplace_back(state);
 }
 void __fastcall StandClearA(void *self, void *)
 {
@@ -307,7 +214,7 @@ void __fastcall StandClearA(void *self, void *)
     // Sometimes the players are dropped here (so Shutdown's own drops are seen when they are not).
     if (gRng() % 2) At<AudioRef>(self, 0x5c).Assign(nullptr);
     if (gRng() % 2) At<AudioRef>(self, 0x60).Assign(nullptr);
-    auto &states = At<MusicObjectList>(self, 0x54);
+    auto &states = At<StateList>(self, 0x54);
     while (!states.empty()) {
         Ev(HeapId(states.front().Get()));
         states.pop_front();
@@ -316,13 +223,13 @@ void __fastcall StandClearA(void *self, void *)
 void __fastcall StandClearB(void *self, void *)
 {
     Ev(0x2174a7);
-    At<MusicObjectList>(self, 0x44).clear();
+    At<DirectoryList>(self, 0x44).clear();
 }
 void __fastcall StandClearC(void *self, void *)
 {
     Ev(0x215a59);
-    for (uint32_t off : {0x80u, 0x88u, 0x90u}) At<MusicIdList>(self, off).clear();
-    At<MusicRefMap>(self, 0xd8).clear();
+    for (uint32_t off : {0x80u, 0x88u, 0x90u}) At<music::NameList>(self, off).clear();
+    At<MusicPlaylistMap>(self, 0xd8).clear();
 }
 void __fastcall StandPending(void *self, void *)
 {
@@ -342,7 +249,7 @@ void __fastcall Stand2175cb(void *self, void *, uint32_t a, uint32_t flag)
     Ev(0x2175cb);
     Ev(svcfx::Norm(P(self)));
     Ev(a);
-    Ev(flag);
+    Ev(flag & 0xff); // a bool: 0x2175cb / 0x217490 read its byte
 }
 uint32_t __fastcall Stand217845(void *self, void *, uint32_t a, uint32_t b, int32_t c, const cRZString *d, const cRZString *e)
 {
@@ -368,7 +275,7 @@ void __fastcall Stand217490(void *self, void *, uint32_t a, uint32_t flag)
     Ev(0x217490);
     Ev(svcfx::Norm(P(self)));
     Ev(a);
-    Ev(flag);
+    Ev(flag & 0xff); // a bool: 0x2175cb / 0x217490 read its byte
 }
 void __fastcall Stand21745e(void *self, void *, uint32_t a, const char *name)
 {
@@ -417,12 +324,6 @@ template <uint32_t Rva> void __fastcall StandStream(void *self, void *, cITSAudi
     Ev(word);
 }
 // the state's, the listed objects' and the player's members
-void *__fastcall StandStateList(Obj *state, void *)
-{
-    Ev(0x237d60);
-    Ev(state->id);
-    return &F(kState).value[2];
-}
 uint64_t __fastcall StandState237d27(Obj *state, void *, uint32_t a)
 {
     Ev(0x237d27);
@@ -436,7 +337,7 @@ void __fastcall StandState237bf4(Obj *state, void *, uint32_t a, uint32_t b, uin
     Ev(state->id);
     Ev(a);
     Ev(b);
-    Ev(c);
+    Ev(c & 0xff); // a bool: 0x237bf4 stores its byte
 }
 uint32_t __fastcall StandState237cfa(Obj *state, void *, uint32_t a, uint32_t b)
 {
@@ -487,43 +388,7 @@ uint32_t __fastcall StandPlayerFind(Obj *player, void *, uint32_t a, void **out)
     *out = &F(kPlaying);
     return 1;
 }
-uint32_t __fastcall StandPlaying238eef(Obj *playing, void *)
-{
-    Ev(0x238eef);
-    Ev(playing->id);
-    return gRng() % 3 == 0;
-}
 void __fastcall StandRestart239555(Obj *playing, void *) { Ev(0x239555); Ev(playing->id); }
-
-// The log line: cRZStd's slot 2 (cdecl: the object, channel, level, format, arguments: words).
-void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *format, ...)
-{
-    Ev(0x10600);
-    Ev(self->mFirst - P(GameAddress<void>(0)));
-    Ev(self->mSecond);
-    Ev(channel);
-    Ev(level);
-    Ev(P(format) - P(GameAddress<void>(0)));
-    va_list args;
-    va_start(args, format);
-    Ev(va_arg(args, uint32_t));
-    Text(svcfx::gEv, va_arg(args, const char *));
-    va_end(args);
-}
-struct VtablePatch {
-    void **slot;
-    void *saved;
-    VtablePatch(uint32_t vtable, unsigned index, void *stand) : slot(GameAddress<void *>(vtable + index * 4))
-    {
-        DWORD old;
-        VirtualProtect(slot, 4, PAGE_READWRITE, &old);
-        saved = *slot;
-        *slot = stand;
-    }
-    ~VtablePatch() { *slot = saved; }
-    VtablePatch(const VtablePatch &) = delete;
-    VtablePatch &operator=(const VtablePatch &) = delete;
-};
 
 // ---- fake handlers ----
 uint32_t HandOut(uint32_t out, Obj &obj)
@@ -587,7 +452,6 @@ void BuildFakes(uint32_t seed)
     std::mt19937 rng(seed * 7919u + 3u);
     svcfx::ResetAll();
     SetWorld(rng());
-    gPlaylistCount = 0;
 
     F(kService).Set(5, "ddp", 0, &GetSystemService);
     F(kService).Set(3, "p", 0x703);
@@ -613,7 +477,10 @@ void BuildFakes(uint32_t seed)
     F(kObj7C).Set(0, "dp", 0, &Obj7CQuery);
     F(kDoMsg).Set(0, "dp", 0, &DoMsgQuery);
     F(kDoMsg).Set(4, 0, 0, &DoMsgType);
-    F(kPlaying).ret[11] = P(gSourceVT); // the object embedded at +0x58 of what is playing (0x238ec0 returns its address)
+    // What is playing, by the instance's layout: its name (+0x58; slot 5 gives the text), playing (+0x10) and paused (+0x78).
+    F(kPlaying).ret[11] = P(gSourceVT);
+    F(kPlaying).value[1] = rng() % 3 != 0;
+    F(kPlaying).ret[19] = rng() % 3 == 0;
 
     *GameAddress<void *>(0x10c9378) = &F(kService);
     *GameAddress<void *>(0x10f5194) = rng() % 2 ? &F(kService) : nullptr;
@@ -651,17 +518,17 @@ void *Build(difftest::Context &ctx, bool ours)
     return object;
 }
 
-void DumpObjects(Blob &b, const MusicObjectList &list)
+template <class List> void DumpObjects(Blob &b, const List &list)
 {
     b.push_back(uint32_t(list.size()));
-    for (const AudioRef &r : list) b.push_back(HeapId(r.Get()));
+    for (const auto &r : list) b.push_back(HeapId(r.Get()));
 }
-void DumpIds(Blob &b, const MusicIdList &list)
+void DumpNames(Blob &b, const music::NameList &list)
 {
     b.push_back(uint32_t(list.size()));
-    for (uint32_t v : list) b.push_back(v);
+    for (const auto &name : list) Text(b, static_cast<const cRZString *>(name.Get()));
 }
-void DumpMap(Blob &b, const MusicRefMap &map)
+void DumpMap(Blob &b, const MusicPlaylistMap &map)
 {
     b.push_back(uint32_t(map.size()));
     for (const auto &kv : map) b.push_back(kv.first), b.push_back(HeapId(kv.second.Get()));
@@ -674,30 +541,30 @@ void Dump(Blob &b, void *object, bool ours)
     for (int f = 0; f < 6; ++f)
         b.push_back(Word(object, kFaces[f]) == (ours ? P(gOurVT[f]) : P(GameAddress<void>(kGameVT[f]))) ? 0x7a000000u + f : 0xbad);
     for (uint32_t off = 0x18; off < 0x34; off += 4) b.push_back(Word(m, off)); // the service base, the count, the flag
-    b.push_back(HeapId(mgr.mRenderer.Get()));
-    b.push_back(HeapId(mgr.mService38.Get()));
+    b.push_back(HeapId(mgr.mSoundSystem.Get()));
+    b.push_back(HeapId(mgr.mSoundLibrary.Get()));
     b.push_back(uint32_t(mgr.mMessageIds.size()));
     for (uint32_t id : mgr.mMessageIds) b.push_back(id);
-    DumpObjects(b, mgr.mList44);
-    b.push_back(Word(m, 0x4c) == P(GameAddress<void>(cRZCriticalSection::kVTable)) ? 0x10c4u : 0xbad);
+    DumpObjects(b, mgr.mDirectories);
+    b.push_back(vtpair::IsTableOf(Word(m, 0x4c), ours ? vtpair::Side::Ours : vtpair::Side::Original, cRZCriticalSection::kVTable) ? 0x10c4u : 0xbad);
     b.push_back(mgr.mLock.mBlock->lockCount);
     DumpObjects(b, mgr.mStates);
     for (uint32_t off = 0x5c; off < 0x80; off += 4) b.push_back(off == 0x5c || off == 0x60 || off == 0x7c ? HeapId(reinterpret_cast<const AudioRef *>(m + off)->Get()) : Word(m, off));
-    DumpIds(b, mgr.mList80);
-    DumpIds(b, mgr.mList88);
-    DumpIds(b, mgr.mList90);
+    DumpNames(b, mgr.mNoTracks);
+    DumpNames(b, mgr.mStationTitles);
+    DumpNames(b, mgr.mCustomStationNames);
     b.push_back(uint32_t(mgr.mStations.size()));
     for (const MusicStation &s : mgr.mStations) {
-        b.push_back(s.idLow);
-        b.push_back(s.idHigh);
-        Text(b, &s.name.s);
-        Text(b, &s.name2.s);
+        b.push_back(music::LowWord(s.id));
+        b.push_back(music::HighWord(s.id));
+        Text(b, &s.name);
+        Text(b, &s.title);
     }
     for (uint32_t off = 0xa0; off < 0xac; off += 4) b.push_back(Word(m, off));
-    Text(b, &mgr.mStringAC.s);
+    Text(b, &mgr.mQueuedType);
     b.push_back(Word(m, 0xcc));
-    DumpMap(b, mgr.mMapD0);
-    DumpMap(b, mgr.mMapD8);
+    DumpMap(b, mgr.mStationPlaylists);
+    DumpMap(b, mgr.mCustomPlaylists);
     b.push_back(HeapId(mgr.mPlaylistManager.Get()));
 }
 
@@ -878,53 +745,49 @@ DIFF_TEST(AudioMusicManager_Run, 0x214020)
     for (uint32_t cell : {0x10c9378u, 0x10f5194u, 0x10cc648u, cTSAudioEvent::kPool, cTSAudioEvent::kPool + 4,
                           cTSAudioEvent::kPool + 8, cTSAudioEvent::kPoolLock})
         globals.SetWord(cell, 0);
-    globals.SetWord(0xff5f18, 0x10f6);
-    shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
-    shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
+    musicfx::GameHeap heap;
     shape::CodePatch eventNew(0x210087, reinterpret_cast<void *>(static_cast<void *(*)(size_t)>(&cTSAudioEvent::operator new)));
     shape::CodePatch eventCtor(0x20ff24, shape::CodeOf(&cTSAudioEventAdapters::Construct));
     shape::StandIn thread(0x1b9cad, &nGZLog::StoreCurrentThreadId, &StandThread);
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
-    shape::CodePatch probe(0x9c5b7e, shape::CodeOf(&StandProbe));
-    shape::CodePatch newState(0x239c97, shape::CodeOf(&StandNewState));
-    shape::CodePatch newPlaylist(0x23a84c, shape::CodeOf(&StandNewPlaylist));
-    shape::CodePatch setupA(0x216d55, shape::CodeOf(&StandSetupA));
-    shape::CodePatch setupB(0x216a18, shape::CodeOf(&StandSetupB));
-    shape::CodePatch addState(0x2159c2, shape::CodeOf(&StandAddState));
-    shape::CodePatch clearA(0x21753e, shape::CodeOf(&StandClearA));
-    shape::CodePatch clearB(0x2174a7, shape::CodeOf(&StandClearB));
-    shape::CodePatch clearC(0x215a59, shape::CodeOf(&StandClearC));
-    shape::CodePatch pending(0x21738b, shape::CodeOf(&StandPending));
-    shape::CodePatch msgA(0x216270, shape::CodeOf(&StandMessage<0x216270>));
-    shape::CodePatch msgB(0x2162fd, shape::CodeOf(&StandMessage<0x2162fd>));
-    shape::CodePatch msgC(0x21670f, shape::CodeOf(&StandMessage<0x21670f>));
-    shape::CodePatch msgD(0x215ff8, shape::CodeOf(&StandMessage<0x215ff8>));
-    shape::CodePatch w2175cb(0x2175cb, shape::CodeOf(&Stand2175cb));
-    shape::CodePatch w217845(0x217845, shape::CodeOf(&Stand217845));
-    shape::CodePatch w217be2(0x217be2, shape::CodeOf(&Stand217be2));
-    shape::CodePatch w217c55(0x217c55, shape::CodeOf(&Stand217c55));
-    shape::CodePatch w217490(0x217490, shape::CodeOf(&Stand217490));
-    shape::CodePatch w21745e(0x21745e, shape::CodeOf(&Stand21745e));
-    shape::CodePatch nameToWord(0x21737b, shape::CodeOf(&StandNameToWord));
-    shape::CodePatch wordToName(0x2168f9, shape::CodeOf(&StandWordToName));
-    shape::CodePatch findState(0x215c55, shape::CodeOf(&StandFindState));
-    shape::CodePatch streamA(0x2163d2, shape::CodeOf(&StandStream<0x2163d2>));
-    shape::CodePatch streamB(0x2166ba, shape::CodeOf(&StandStream<0x2166ba>));
-    shape::CodePatch stateList(0x237d60, shape::CodeOf(&StandStateList));
-    shape::CodePatch state237d27(0x237d27, shape::CodeOf(&StandState237d27));
-    shape::CodePatch state237bf4(0x237bf4, shape::CodeOf(&StandState237bf4));
-    shape::CodePatch state237cfa(0x237cfa, shape::CodeOf(&StandState237cfa));
-    shape::CodePatch object237cb9(0x237cb9, shape::CodeOf(&StandObject237cb9));
-    shape::CodePatch static233d0a(0x233d0a, shape::CodeOf(&Stand233d0a));
-    shape::CodePatch player23a2f4(0x23a2f4, shape::CodeOf(&StandPlayer23a2f4));
-    shape::CodePatch player23a25e(0x23a25e, shape::CodeOf(&StandPlayerFloat<0x23a25e>));
-    shape::CodePatch player23a457(0x23a457, shape::CodeOf(&StandPlayerFloat<0x23a457>));
-    shape::CodePatch playerUpdate(0x23a6a7, shape::CodeOf(&StandPlayerUpdate));
-    shape::CodePatch playerFind(0x23a0db, shape::CodeOf(&StandPlayerFind));
-    shape::CodePatch playing238eef(0x238eef, shape::CodeOf(&StandPlaying238eef));
-    shape::CodePatch restart239555(0x239555, shape::CodeOf(&StandRestart239555));
-    VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
+    shape::StandIn probe(0x9c5b7e, &GetCachedSoundProbe, &StandProbe);
+    shape::CodePatch loadStationsGame(0x23ae14, shape::CodeOf(&StandLoadStationsGame));
+    shape::CodePatch loadStations(shape::CodeOf(&cTSAudioCustomPlaylistManager::LoadStations), shape::CodeOf(&StandLoadStations));
+    shape::StandIn setupA(0x216d55, &Mgr::SetupStations, &StandSetupA);
+    shape::StandIn setupB(0x216a18, &Mgr::SetupCustomStations, &StandSetupB);
+    shape::StandIn addState(0x2159c2, &Mgr::AddState, &StandAddState);
+    shape::StandIn clearA(0x21753e, &Mgr::ClearStates, &StandClearA);
+    shape::StandIn clearB(0x2174a7, &Mgr::ClearDirectories, &StandClearB);
+    shape::StandIn clearC(0x215a59, &Mgr::ClearStationNames, &StandClearC);
+    shape::StandIn pending(0x21738b, &Mgr::StartQueued, &StandPending);
+    shape::StandIn msgA(0x216270, &Mgr::OnLotLoad, &StandMessage<0x216270>);
+    shape::StandIn msgB(0x2162fd, &Mgr::OnNeighborhoodLoad, &StandMessage<0x2162fd>);
+    shape::StandIn msgC(0x21670f, &Mgr::OnLotChange, &StandMessage<0x21670f>);
+    shape::StandIn msgD(0x215ff8, &Mgr::OnModeEnter, &StandMessage<0x215ff8>);
+    shape::StandIn w2175cb(0x2175cb, &Mgr::DoSetState, &Stand2175cb);
+    shape::StandIn w217845(0x217845, &Mgr::DoStart, &Stand217845);
+    shape::StandIn w217be2(0x217be2, &Mgr::DoStop, &Stand217be2);
+    shape::StandIn w217c55(0x217c55, &Mgr::DoStopAllStates, &Stand217c55);
+    shape::StandIn w217490(0x217490, &Mgr::DoQueueState, &Stand217490);
+    shape::StandIn w21745e(0x21745e, &Mgr::DoQueueMusic, &Stand21745e);
+    shape::StandIn nameToWord(0x21737b, &Mgr::NameToWord, &StandNameToWord);
+    shape::StandIn wordToName(0x2168f9, &Mgr::WordToName, &StandWordToName);
+    shape::StandIn findState(0x215c55, &Mgr::FindStationDirectory, &StandFindState);
+    shape::StandIn streamA(0x2163d2, &Mgr::StartStream, &StandStream<0x2163d2>);
+    shape::StandIn streamB(0x2166ba, &Mgr::StopStream, &StandStream<0x2166ba>);
+    shape::StandIn state237d27(0x237d27, &cTSAudioMusicDirectory::FindTrackId, &StandState237d27);
+    shape::StandIn state237bf4(0x237bf4, &cTSAudioMusicDirectory::SetTrackEnabled, &StandState237bf4);
+    shape::StandIn state237cfa(0x237cfa, &cTSAudioMusicDirectory::IsTrackEnabled, &StandState237cfa);
+    shape::StandIn object237cb9(0x237cb9, &cTSAudioMusicDirectory::GetTrackName, &StandObject237cb9);
+    shape::StandIn static233d0a(0x233d0a, &FindTrackTitle, &Stand233d0a);
+    shape::StandIn player23a2f4(0x23a2f4, &cTSAudioMusicManagerState::StopAll, &StandPlayer23a2f4);
+    shape::StandIn player23a25e(0x23a25e, &cTSAudioMusicManagerState::PauseAll, &StandPlayerFloat<0x23a25e>);
+    shape::StandIn player23a457(0x23a457, &cTSAudioMusicManagerState::ResumeAll, &StandPlayerFloat<0x23a457>);
+    shape::StandIn playerUpdate(0x23a6a7, &cTSAudioMusicManagerState::UpdateAll, &StandPlayerUpdate);
+    shape::StandIn playerFind(0x23a0db, &cTSAudioMusicManagerState::FindByInstanceId, &StandPlayerFind);
+    shape::StandIn restart239555(0x239555, &cTSAudioMusicPlayingInstance::Restart, &StandRestart239555);
+    musicfx::ReportLog reports;
 
     { // our vtables, from an object our constructor built
         alignas(8) uint8_t scratch[Mgr::kSize];

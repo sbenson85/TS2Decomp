@@ -48,13 +48,19 @@
 // 0x1ae18d (the frame state's class), RZMemory's Malloc / Free (the helper's maps) and the game's operator new / delete
 // / free (to ours, so the original's blocks are counted like ours). Cells: the framework's service object 0x10c9378 (the
 // settings service and the window manager, whose main window's slot 37 notes the callback and the flag it is handed),
-// the outlines' alpha bytes and flag cells, the paths' restart bytes 0x10d9d18 / 0x10d9d19 (set from the seed).
+// the outlines' flag cells, the paths' restart bytes 0x10d9d18 / 0x10d9d19 (set from the seed).
+//
+// Cells varied past what the game does: xrefs.py shows no write to the flags' switch 0x10091c8 (the image has 1) or the
+// restart bytes 0x10d9d18 / 0x10d9d19 (zero in the image); each is only read. They are varied so that both
+// arms of each read are compared, and put back after. The outline flags 0x10d9d1c / 0x10d9d20 are written by the game
+// (0x371670), so varying them is ordinary state.
 #include "sgfx.h"
 
 #include "code_patch.h"
 #include "fx_slots.h"
 #include "heap_poison.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "gz/GraphicServices.h"
 #include "gz/cGZWinMgrW32.h"
@@ -67,6 +73,7 @@
 #include "sg/cDisplayListDynamicRenderStrategy.h"
 #include "sg/cTSRenderSurface.h"
 
+#include <array>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -121,7 +128,7 @@ constexpr drawfx::Iface kCensor{"CensorFace", 6, kCensorSlots.data(), false, kDe
 constexpr At kBrushAt[] = {{5, {1, Ret::Int, true, "Resize", "u"}}, {6, {2, Ret::Int, true, "SetColor", "uW1"}}};
 constexpr auto kBrushSlots = Table<7>(kBrushAt);
 constexpr drawfx::Iface kBrush{"ColorBrush", 7, kBrushSlots.data(), false, kDeclared};
-// cIViewerRefNodeBase: 99 SetRefA8, 104 GetClearInfo, 116 the +0xa8 reference.
+// cIViewerRefNodeBase: 99 SetStrategyState, 104 GetClearInfo, 116 the +0xa8 reference.
 constexpr At kViewerAt[] = {{99, {1, Ret::Int, true, "Slot99", "a"}},
                             {104, {1, Ret::Int, true, "GetClearInfo", "a"}},
                             {116, {0, Ret::Int, true, "Slot116", ""}}};
@@ -539,7 +546,7 @@ void *__cdecl StandMalloc(uint32_t n) { return ::operator new(n); }
 void __cdecl StandFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn rzMalloc{0x1be3b0, &RZMemory::Malloc, &StandMalloc};
     shape::StandIn rzFree{0x1be3a1, &RZMemory::Free, &StandFree};
     shape::StandIn setExternal{0x3734d0, shape::MemberCode(&cTSRenderTextureSurface::SetExternal), &StandSetExternal};
@@ -627,8 +634,7 @@ void PickRegistered(unsigned i, std::mt19937 &rng)
     item.mFailed = PickByte(rng);
 }
 
-// The outlines' game cells: the alpha bytes (their neighbours kept), the flag cells' switch and the flags themselves.
-constexpr uint32_t kAlphaCells[] = {0x10091dc, 0x10091e0, 0x10091e4, 0x10091e8};
+// The outlines' game cells: the flag cells' switch and the flags themselves.
 constexpr uint32_t kFlagsEnabledCell = 0x10091c8, kFlags0Cell = 0x10d9d1c, kFlags1Cell = 0x10d9d20;
 constexpr uint32_t kRestartCells = 0x10d9d18;
 uint32_t PickOutlineFlags(std::mt19937 &rng)
@@ -641,7 +647,6 @@ void PickCells(std::mt19937 &rng, drawfx::Cells &cells)
     auto byteCell = [&](uint32_t rva, uint8_t value) {
         cells.Set(rva, (*GameAddress<uint32_t>(rva) & 0xffffff00u) | value);
     };
-    for (uint32_t rva : kAlphaCells) byteCell(rva, uint8_t(rng()));
     byteCell(kFlagsEnabledCell, rng() % 3 == 0 ? 0 : rng() % 4 == 0 ? uint8_t(rng()) : 1);
     cells.Set(kFlags0Cell, PickOutlineFlags(rng));
     cells.Set(kFlags1Cell, PickOutlineFlags(rng));
@@ -841,7 +846,8 @@ void NoteMap(const char *label, const DynamicStrategyHelper::Map *map)
     drawfx::Words(c.words, map, 8, "uauaaauu");
     for (const auto &[key, value] : *map) {
         c.words.push_back(key);
-        c.words.insert(c.words.end(), std::begin(value.w), std::end(value.w));
+        const auto raw = std::bit_cast<std::array<uint32_t, 6>>(value);
+        c.words.insert(c.words.end(), raw.begin(), raw.end());
     }
     drawfx::gLog.push_back(std::move(c));
 }
@@ -876,7 +882,7 @@ void NoteOutside()
     c.note = "pass textures, outline flags";
     c.words.push_back(gw.pass.mTextureCount);
     for (cIGZUnknown *t : gw.pass.mTextures) c.words.push_back(drawfx::Ptr(t));
-    c.words.push_back(drawfx::Ptr(gw.pass.mTextureRef94));
+    c.words.push_back(drawfx::Ptr(gw.pass.mTextureDepthSurface));
     c.words.push_back(*GameAddress<uint32_t>(kFlags0Cell));
     c.words.push_back(*GameAddress<uint32_t>(kFlags1Cell));
     drawfx::gLog.push_back(std::move(c));
@@ -900,13 +906,13 @@ void NoteObject(void *o)
     drawfx::Call h;
     h.note = "helper";
     drawfx::Words(h.words, helper, 3, "a"); // the vector
-    h.words.push_back(helper->mFlagC);
-    drawfx::Words(h.words, &helper->mMap10, 5, "aau"); // the maps, the frame, the unset words
-    h.words.push_back(helper->mByte24);
+    h.words.push_back(helper->mRenderOpaqueUI);
+    drawfx::Words(h.words, &helper->mLastWindows, 5, "aau"); // the maps, the frame, the unset words
+    h.words.push_back(helper->mCollected);
     h.words.push_back(helper->mDebug);
     drawfx::gLog.push_back(std::move(h));
-    NoteMap("map 10", helper->mMap10);
-    NoteMap("map 14", helper->mMap14);
+    NoteMap("map 10", helper->mLastWindows);
+    NoteMap("map 14", helper->mWindows);
     for (const DynamicStrategyState *s : gw.states) {
         drawfx::Call st;
         st.note = "frame state";
@@ -1105,15 +1111,17 @@ void *MakeObject(std::mt19937 &rng, void *&censor)
     *Member<void *>(o, 0x10) = &gw.brush;
     *Member<void *>(o, 0x14) = &gw.outline;
     auto *const helper = new DynamicStrategyHelper;
-    helper->mFlagC = uint8_t(rng());
+    helper->mRenderOpaqueUI = uint8_t(rng());
     helper->mRecordedArea = rng();
     helper->mAddedArea = rng();
-    helper->mByte24 = uint8_t(rng());
+    helper->mCollected = uint8_t(rng());
     helper->mDebug = uint8_t(rng());
-    for (DynamicStrategyHelper::Map *map : {helper->mMap10, helper->mMap14})
+    for (DynamicStrategyHelper::Map *map : {helper->mLastWindows, helper->mWindows})
         for (unsigned n = rng() % 4; n; --n) {
-            DynamicWords24 &v = (*map)[rng() % 1000];
-            for (uint32_t &w : v.w) w = rng();
+            DynamicWindowEntry &entry = (*map)[rng() % 1000];
+            std::array<uint32_t, 6> raw;
+            for (uint32_t &w : raw) w = rng();
+            entry = std::bit_cast<DynamicWindowEntry>(raw);
         }
     *Member<DynamicStrategyHelper *>(o, 0x18) = helper;
     // The item lists left by an earlier frame: items, or null; the records null (no table record is known yet).
@@ -1333,23 +1341,25 @@ void FillRecords(DynamicStrategyTable *t, uint32_t frame, std::mt19937 &rng)
         for (uint32_t b = 0; b < sizeof rec; ++b) reinterpret_cast<uint8_t *>(&rec)[b] = uint8_t(rng());
         for (int32_t &v : rec.mRect) v = int32_t(rng() % 5 == 0 ? rng() : rng() % 900);
         rec.mFrame = rng() % 6 ? frame - rng() % 4 + 1 : rng();
-        rec.mFlag1c = flag();
-        rec.mFlag1d = flag();
+        rec.mChanged = flag();
+        rec.mMarked = flag();
         rec.mDrawn = rng() % 5 ? 1 : flag();
-        rec.mFlag1f = flag();
-        rec.mFlag20 = flag();
+        rec.mRectRecomputed = flag();
+        rec.mMaterialSorted = flag();
         rec.mSecond = flag();
     }
 }
 DynamicStrategyHelper *MakeHelper(uint32_t frame, std::mt19937 &rng)
 {
     auto *const helper = new DynamicStrategyHelper;
-    for (DynamicStrategyHelper::Map *map : {helper->mMap10, helper->mMap14})
+    for (DynamicStrategyHelper::Map *map : {helper->mLastWindows, helper->mWindows})
         for (unsigned n = rng() % 5; n; --n) {
-            DynamicWords24 &v = (*map)[rng() % 1000];
-            for (uint32_t &w : v.w) w = rng() % 5 == 0 ? rng() : rng() % 900;
-            v.w[4] = rng() % 3 ? frame - rng() % 2 : rng();
-            v.w[5] = rng() % 5 == 0 ? rng() : rng() % 2 | (rng() & 0xffffff00u);
+            DynamicWindowEntry &entry = (*map)[rng() % 1000];
+            std::array<uint32_t, 6> raw;
+            for (uint32_t &w : raw) w = rng() % 5 == 0 ? rng() : rng() % 900;
+            raw[4] = rng() % 3 ? frame - rng() % 2 : rng();
+            raw[5] = rng() % 5 == 0 ? rng() : rng() % 2 | (rng() & 0xffffff00u);
+            entry = std::bit_cast<DynamicWindowEntry>(raw);
         }
     return helper;
 }
@@ -1421,7 +1431,7 @@ void RunShowBuffer(difftest::Context &ctx, bool original, std::mt19937 &rng)
         for (unsigned i = 0; i < 4; ++i) Member<int32_t>(o, 0xdc)[i] = int32_t(rng() % 4 == 0 ? rng() : rng() % 900);
         gw.pass.mTextureCount = rng() % 5;
         for (cIGZUnknown *&t : gw.pass.mTextures) t = nullptr;
-        gw.pass.mTextureRef94 = nullptr;
+        gw.pass.mTextureDepthSurface = nullptr;
         drawfx::Note("show buffer call", {backbuffer->id, surface->id, uint32_t(*Member<uint8_t>(o, 0xd2))});
         if (original) ctx.Original<Fn>(0x376840)(o, &gw.pass, surface);
         else static_cast<Self *>(o)->DrawDebugOverlay(&gw.pass, reinterpret_cast<cITSRenderSurface *>(surface));
@@ -1435,16 +1445,29 @@ void RunShowBuffer(difftest::Context &ctx, bool original, std::mt19937 &rng)
 
 // ---- the frame state's life ----
 
+constexpr uint32_t kStateVTable = 0xdbbac8;
+const void *OurStateVTable()
+{
+    static const DynamicStrategyState *const probe = new DynamicStrategyState;
+    return *reinterpret_cast<const void *const *>(probe);
+}
+const vtpair::Entry kStatePairs[] = {{"DynamicStrategyState", kStateVTable, &OurStateVTable}};
+REGISTER_VT_PAIRS(kStatePairs);
+bool HasStateTable(const DynamicStrategyState *s)
+{
+    return vtpair::IsTable(*reinterpret_cast<const uint32_t *>(s), kStateVTable);
+}
+
 void NoteState(const DynamicStrategyState *s)
 {
     difftest::NotCounted bookkeeping;
     drawfx::Call c;
     c.note = "state";
-    c.words.push_back(s->mVTable == GameAddress<void>(DynamicStrategyState::kVTable));
+    c.words.push_back(HasStateTable(s));
     drawfx::Words(c.words, &s->mMode, 18, "u");
     drawfx::Words(c.words, &s->mTable, 1, "a");
     drawfx::Words(c.words, &s->mFrames, 1, "u");
-    drawfx::Words(c.words, &s->mRects54, 3, "a");
+    drawfx::Words(c.words, &s->mFrameRects, 3, "a");
     c.words.push_back(s->mRefCount);
     drawfx::gLog.push_back(std::move(c));
     if (s->mTable) NoteTable(s->mTable);
@@ -1469,13 +1492,13 @@ void RunStateLife(difftest::Context &ctx, bool original, std::mt19937 &rng)
             for (unsigned n = rng() % 5; n; --n) v->push_back(rng());
         for (unsigned n = rng() % 4; n; --n) t->mDirtyRects.push_back(MakeRect());
         if (rng() % 3 == 0) t->mRecords.resize(rng() % 1200);
-        for (unsigned n = rng() % 4; n; --n) s->mRects54.push_back(MakeRect());
+        for (unsigned n = rng() % 4; n; --n) s->mFrameRects.push_back(MakeRect());
         s->mMode = rng() % 3;
         s->mFrames = rng() % 5;
         sgfx::MarkStep(ctx, "destroy");
         if (original) ctx.Original<DestroyFn>(0x36f5c0)(s);
         else s->~DynamicStrategyState();
-        drawfx::Note("destroyed vtable", s->mVTable == GameAddress<void>(DynamicStrategyState::kVTable));
+        drawfx::Note("destroyed vtable", HasStateTable(s));
         ::operator delete(s);
     }
     counter.Stop();

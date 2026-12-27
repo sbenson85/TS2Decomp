@@ -38,13 +38,16 @@ static_assert(sizeof(PersistResKeyVector) == 12);
 
 // The list's own interface (id 0x6cd04176; the original's name, global as its RTTI). Slot 8 (the deleting destructor) is the
 // class's own virtual destructor, declared there.
+class cIGZPersistDBSegment;
+
 class cITSPersistResKeyList : public cIGZUnknown {
 public:
     virtual void Clear() = 0;                              // slot 3 (the folded body leaves the vector's begin in eax)
-    virtual bool Commit(void *segment) = 0;                // slot 4 (ret 4)
+    virtual uint8_t Commit(cIGZPersistDBSegment *segment) = 0; // slot 4 (ret 4)
     virtual cIGZPersistResource *GetPersistResource() = 0; // slot 5
     virtual PersistResKeyVector *GetKeys() = 0;            // slot 6
-    virtual PersistResKeyVector *GetKeys2() = 0;           // slot 7 (the same folded body as slot 6; a const overload?)
+    // slot 7 is folded with slot 6 (both 0x147780), returning &mKeys; called by cTSBinInfoFactory::Read/Write and cLotImposter.
+    virtual PersistResKeyVector *GetKeyVector() = 0;
 };
 
 class cTSPersistResKeyList : public cITSPersistResKeyList, public cIGZPersistResource, public cIGZSerializable {
@@ -80,10 +83,10 @@ public:
 
     // cITSPersistResKeyList (+0)
     void Clear() override;                              // slot 3, folded 0x1f5280: end = begin
-    bool Commit(void *segment) override;                // slot 4, 0x1f5130 (ret 4, EH frame): save the resource, then flush
+    uint8_t Commit(cIGZPersistDBSegment *segment) override; // slot 4, 0x1f5130 (ret 4, EH frame): save the resource, then flush
     cIGZPersistResource *GetPersistResource() override; // slot 5, folded 0x1c04e0: this ? this + 4 : 0
     PersistResKeyVector *GetKeys() override;            // slot 6, folded 0x147780: &mKeys
-    PersistResKeyVector *GetKeys2() override;           // slot 7, folded 0x147780
+    PersistResKeyVector *GetKeyVector() override;       // slot 7, folded 0x147780
 
     // cIGZPersistResource (+4; these run with this = the face; all folded game functions)
     cGZPersistResourceKey GetKey() override;                // slot 3, folded 0x1f4e50

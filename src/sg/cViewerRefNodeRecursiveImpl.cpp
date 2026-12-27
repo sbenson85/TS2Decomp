@@ -23,10 +23,12 @@
 #include "sg/cIViewerRefNode.h"
 #include "sg/cMaterialManager.h"
 #include "sg/cTransformNodeImpl.h" // SetFrameRotation
+#include "rz/Singleton_20ddfb.h"
 
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <xmmintrin.h>
 
 namespace nGZSceneGraph {
 
@@ -43,15 +45,19 @@ using nGZCompGeom::convex::AddS;
 using nGZCompGeom::convex::MulS;
 using nGZCompGeom::convex::SubS;
 
+// subss: the difference on SSE under MXCSR, as the original. (A plain `-` of a float returned in st0 by a call compiles
+// to the x87's fsubr under the x87 control word: lane 261121c, tools/x87diff.py.)
+float SubSse(float a, float b) { return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+
 } // namespace
 
 cViewerRefNodeRecursiveImpl::cViewerRefNodeRecursiveImpl()
 {
-    mWordCC = 0;
-    mVec[0] = 1.0f;
-    mVec[1] = mVec[2] = mVec[3] = 0.0f;
-    mScaleE0 = 1.0f;
-    mWordE4 = 0;
+    mClearFlags = 0;
+    mClearColor[0] = 1.0f;
+    mClearColor[1] = mClearColor[2] = mClearColor[3] = 0.0f;
+    mClearDepth = 1.0f;
+    mClearStencil = 0;
 }
 
 cViewerRefNodeRecursiveImpl::~cViewerRefNodeRecursiveImpl()
@@ -106,10 +112,10 @@ void PlaneToFrame(const AffineTransform3 *frame, float *out, const float *in)
     out[3] = SubS(in[3], AddS(AddS(MulS(out[1], offset[1]), MulS(out[0], offset[0])), MulS(out[2], offset[2])));
 }
 
-float *Subtract3(float *self, const float *other)
+float *Subtract3(float *lhs, const float *rhs)
 {
-    for (int i = 0; i < 9; ++i) self[i] = SubS(self[i], other[i]);
-    return self;
+    for (int i = 0; i < 9; ++i) lhs[i] = SubS(lhs[i], rhs[i]);
+    return lhs;
 }
 
 float *__cdecl Transpose4(float *out, const float *m)
@@ -121,12 +127,12 @@ float *__cdecl Transpose4(float *out, const float *m)
     return out;
 }
 
-float *MultiplyBy4(float *self, const float *b)
+float *MultiplyBy4(float *lhs, const float *rhs)
 {
     float product[16];
-    nGZCompGeom::Matrix4Multiply(product, self, b);
-    std::memcpy(self, product, sizeof product);
-    return self;
+    nGZCompGeom::Matrix4Multiply(product, lhs, rhs);
+    std::memcpy(lhs, product, sizeof product);
+    return lhs;
 }
 
 AffineTransform3 *__cdecl Reflect(AffineTransform3 *out, const AffineTransform3 *frame, const float *plane)
@@ -149,7 +155,7 @@ AffineTransform3 *__cdecl Reflect(AffineTransform3 *out, const AffineTransform3 
 
     const float k = MulS(n[3], -2.0f);
     nGZCompGeom::FramePlacement mirror;
-    mirror.mUnknown0 = 0x1f;
+    mirror.mFlags = 0x1f;
     mirror.mMatrix[0] = -r[0];
     mirror.mMatrix[1] = -r[1];
     mirror.mMatrix[2] = -r[2];
@@ -162,7 +168,7 @@ AffineTransform3 *__cdecl Reflect(AffineTransform3 *out, const AffineTransform3 
     std::memcpy(&result, frame, sizeof result);
     result.Compose(&mirror);
     std::memcpy(out, &result, sizeof result);
-    out->mUnknown0 = 3;
+    out->mFlags = 3;
     return out;
 }
 
@@ -201,7 +207,7 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
 
     if (mPlaneFlags & 1) {
         RZAutoRef settings{nullptr};
-        auto *const framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+        cIGZFrameWork *const framework = RZFramework();
         if (framework != nullptr)
             framework->GetSystemService(cViewerRefNodeImpl::kSettingsService, cViewerRefNodeImpl::kSettingsIid,
                                         &settings.mObject);
@@ -216,15 +222,14 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
     // The view's drawer is re-read for each call, as the original does. Once a frame.
     auto *const list = reinterpret_cast<cIDisplayList *const *>(&view->mDrawer);
     const uint32_t frame = (*list)->GetFrame();
-    if (mWord78 == frame) return;
-    mWord78 = frame;
+    if (mLastFrame == frame) return;
+    mLastFrame = frame;
 
-    // The view's rectangle (+0x84), depth range (+0x94) and projection (+0x144, past what cViewerView names).
-    const auto *const raw = reinterpret_cast<const uint8_t *>(view);
+    // The view's rectangle and projection (copies: the rectangle narrows to the bound below).
     float rect[4];
-    std::memcpy(rect, raw + 0x84, sizeof rect);
+    std::memcpy(rect, view->mRect, sizeof rect);
     float projection[16];
-    std::memcpy(projection, raw + 0x144, sizeof projection);
+    std::memcpy(projection, view->mProjection, sizeof projection);
     float viewport[16];
     FillViewport(viewport);
     RefreshIfStale(outer);
@@ -251,7 +256,7 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
             // The bound's box on screen: its frame then the view's, through the projection.
             const cRigidTransform world = mBound->GetWorldTransform();
             FramePlacement placed;
-            placed.mUnknown0 = 1;
+            placed.mFlags = 1;
             std::memcpy(placed.mOffset, world.Translation(), sizeof placed.mOffset);
             game_code::SetFrameRotation(&placed, world.Rotation());
             placed.Compose(&mirrored);
@@ -265,7 +270,7 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
             std::memcpy(&inverse, &world, sizeof inverse);
             inverse.Invert();
             FramePlacement local;
-            local.mUnknown0 = 1;
+            local.mFlags = 1;
             std::memcpy(local.mOffset, &inverse.translation, sizeof local.mOffset);
             game_code::SetFrameRotation(&local, inverse.rotation);
             const cBoundBox box = mBound->GetBoundBoxIn(reinterpret_cast<const cTransform34 *>(&local));
@@ -303,9 +308,9 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
 
             // The rectangle as fractions of the target (y down).
             rect[0] = AddS(MulS(minX, 0.5f), 0.5f);
-            rect[1] = 0.5f - MulS(maxY, 0.5f);
+            rect[1] = SubSse(0.5f, MulS(maxY, 0.5f));
             rect[2] = AddS(MulS(maxX, 0.5f), 0.5f);
-            rect[3] = 0.5f - MulS(minY, 0.5f);
+            rect[3] = SubSse(0.5f, MulS(minY, 0.5f));
         }
     }
 
@@ -316,11 +321,11 @@ void cViewerRefNodeRecursiveImpl::Cull(cIBoundedNode *outer, cViewerView *view, 
     if (!((rect[3] - rect[1]) * UnsignedToFloat(size.mHeight) >= 1.0f)) return;
 
     Pass *const pass = (*list)->DrawViewer(static_cast<cIViewerRefNodeBase *>(outer),
-                                           &rect[0], &rect[2], reinterpret_cast<const float *>(raw + 0x94), &eye,
+                                           &rect[0], &rect[2], view->mDepthRange, &eye,
                                            projection, viewport);
-    const uint32_t parentWord = mParent != nullptr ? mParent->GetFromParent32() : 0;
-    // ORIGINAL-BUG: the parent's word is called through unchecked (a node with no parent crashes here).
-    RawSlot<93, void>(reinterpret_cast<void *>(static_cast<uintptr_t>(parentWord)), pass);
+    cISceneNode *const scene = mParent != nullptr ? mParent->GetScene() : nullptr;
+    // ORIGINAL-BUG: 0xa6aec0 calls the scene unchecked (a node outside a scene crashes here).
+    scene->SceneCull(pass);
     (*list)->DrawPass(static_cast<uint32_t>(mMaterials.size()),
                       mMaterials.empty() ? nullptr : reinterpret_cast<const int32_t *>(mMaterials.data()),
                       static_cast<uint32_t>(mDetailSlot));
@@ -331,7 +336,7 @@ bool cViewerRefNodeRecursiveImpl::IsKindOf(uint32_t iid) { return iid == kIid ||
 cPersistTypeInfo *cViewerRefNodeRecursiveImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cViewerRefNodeRecursive");
-    out->mWord4 = kTypeWord;
+    out->mTypeId = kTypeWord;
     out->mVersion = kVersion;
     return out;
 }

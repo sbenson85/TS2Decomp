@@ -5,7 +5,11 @@
 #include "game/game.h"
 #include "gz/RenderStates.h"
 #include "gz/cDeviceStateDX.h"
+#include "gz/cShaderProgramsDX.h"
+#include "gz/cStateBlockDX.h"
+#include "gz/cVertexFormat.h"
 #include "sg/cIGeometryRender.h"
+#include "sg/cShaderDynamicRectPreRenderStrategy.h"
 
 #include <cstdint>
 #include <cstring>
@@ -20,52 +24,43 @@ namespace {
 constexpr uint8_t kClippingId = 3;
 constexpr uint32_t kNoDraw = 0xffffffff; // *out when the geometry has nothing to draw
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-cIGeometryRender *Geometry(const ShaderFrame *frame) { return reinterpret_cast<cIGeometryRender *>(frame->m0c); }
-
-cGeometryRenderContext *DrawContext(ShaderRenderCtx *ctx) { return reinterpret_cast<cGeometryRenderContext *>(ctx); }
-
-void ApplyAll(const ShaderPartVec &parts, ShaderRenderCtx *ctx, ShaderFrame *frame)
+void ApplyAll(const ShaderPartVec &parts, cGeometryRenderContext *ctx, ShaderFrame *frame)
 {
-    for (cIShaderPart **p = parts.mBegin; p != parts.mEnd; ++p) (*p)->Apply(ctx, frame);
+    for (cIShaderComponent **p = parts.mBegin; p != parts.mEnd; ++p) (*p)->Apply(ctx, frame);
 }
 
 } // namespace
 
 template <bool kPreprocess, bool kHardware, bool kMapped>
-void ShaderPass::Apply(ShaderRenderCtx *ctx, ShaderFrame *frame, uint32_t *out, uint32_t flag)
+void ShaderPass::Apply(cGeometryRenderContext *ctx, ShaderFrame *frame, uint32_t *out, uint32_t flag)
 {
-    if constexpr (kMapped) frame = mP8->MapFrame(frame, ctx);
+    if constexpr (kMapped) frame = mStrategy->MapFrame(frame, ctx);
     if constexpr (kPreprocess) {
-        ctx->mState->SetVertexShader(reinterpret_cast<cIGZUnknown *>(mPc));
-        ApplyAll(mV14, ctx, frame);
-        *out = Geometry(frame)->Prepare(frame->mSubset, Word(ctx), Word(mP10), mB6);
+        ctx->mState->SetVertexShader(mPreprocessProgram);
+        ApplyAll(mPreprocessControllers, ctx, frame);
+        *out = frame->mGeometry->Prepare(frame->mSubset, ctx,
+                                         mPreprocessDeclaration, mHardwareVertexProcessing);
     }
     if (*out == kNoDraw) return;
-    if (static_cast<uint8_t>(flag) || mB4) ctx->mState->ApplyStateBlock(Word(mP20));
-    cClippingState clipping;
-    std::memset(&clipping, 0, sizeof(clipping));
-    clipping.mVTable = cClippingState::VTable();
-    clipping.mId = kClippingId;
-    clipping.mSize = static_cast<uint16_t>(sizeof(cClippingState));
-    clipping.mEnabled = static_cast<uint8_t>(((frame->m16 >> 1) & 1) | mB3e | mB6);
-    ctx->mState->ApplyStateCommand(Word(&clipping));
-    ApplyAll(mV24, ctx, frame);
+    if (static_cast<uint8_t>(flag) || mAlwaysApplyStateBlock) ctx->mState->ApplyStateBlock(mStateBlock);
+    auto clipping = nGZGraphic4::cStateHeader::Make<cClippingState>(kClippingId);
+    clipping.mEnabled = static_cast<uint8_t>(((frame->mDrawFlags >> 1) & 1) | mClipAlways | mHardwareVertexProcessing);
+    ctx->mState->ApplyStateCommand(&clipping);
+    ApplyAll(mDynamicControllers, ctx, frame);
     if constexpr (kHardware)
-        *out = Geometry(frame)->Render(frame->mSubset, DrawContext(ctx), mB6, mB7);
+        *out = frame->mGeometry->Render(frame->mSubset, ctx, mHardwareVertexProcessing, mWholeVertexFormat);
     else
-        Geometry(frame)->Begin(frame->mSubset, DrawContext(ctx), *out);
+        frame->mGeometry->Begin(frame->mSubset, ctx, *out);
 }
 
-template void ShaderPass::Apply<false, false, false>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<true, false, false>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<false, true, false>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<true, true, false>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<false, false, true>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<true, false, true>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<false, true, true>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
-template void ShaderPass::Apply<true, true, true>(ShaderRenderCtx *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<false, false, false>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<true, false, false>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<false, true, false>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<true, true, false>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<false, false, true>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<true, false, true>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<false, true, true>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
+template void ShaderPass::Apply<true, true, true>(cGeometryRenderContext *, ShaderFrame *, uint32_t *, uint32_t);
 
 namespace {
 template <typename T> ShaderPass::ApplyFn AsApplyFn(T pmf)

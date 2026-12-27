@@ -1,0 +1,62 @@
+# Third command survey (docs/ui-testing.md, "Command entry"): the lot tutorial and the game-tips question cleared by
+# everywin, presses on the puck's 1000-1003 (these turned out to be the camera disc, not the speed buttons: those are
+# 480e8304/77d986a1/27d7258f pause and 0/57e01cc1, 0/37e01cc3, 0/47e01cc5), the options panel's Save with the
+# save-finished wait, Neighborhood back, the camera pin against the arrival's fly-in, then CAS and its exit
+# (keep:save3survey). Run with -Quiet -ResetUserData.
+start; wait:5
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood aftertime 1000 loadlot 10
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+ctl:whenstate lot aftertime 8000 modal
+ctl:whenstate lot aftertime 8000 state
+ctl:whenstate lot aftertime 8000 press 480e8304/f15c6b85/1000
+ctl:whenstate lot aftertime 11000 state
+ctl:whenstate lot aftertime 11000 press 480e8304/f15c6b85/1001
+ctl:whenstate lot aftertime 14000 state
+ctl:whenstate lot aftertime 14000 press 480e8304/f15c6b85/1002
+ctl:whenstate lot aftertime 17000 state
+ctl:whenstate lot aftertime 17000 press 480e8304/f15c6b85/1003
+ctl:whenstate lot aftertime 20000 state
+ctl:whenstate lot aftertime 20000 frameshot speed
+ctl:whenstate lot aftertime 20500 press 480e8304/f15c6b85/1000
+ctl:whenstate lot aftertime 21000 press 480e8304/f15c6b85/67d97b2f
+ctl:whenstate lot aftertime 22000 mark save-press
+ctl:whenstate lot aftertime 22000 press 480e8304/37d986aa/a200/a230
+ctl:whenstate lot aftertime 22500 modal
+ctl:whenstate lot aftertime 22500 frameshot save-a
+until:control: mark save-press,420
+saved:90
+ctl:modal
+ctl:state
+ctl:frameshot saved
+wait:2
+ctl:whenstate hood camera pin 600 700 312.5 1 0
+ctl:whenstate hood aftertime 3000 camera
+ctl:whenstate hood aftertime 3000 frameshot hood-pinned
+ctl:whenstate hood aftertime 3500 camera unpin
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+saved:60
+until:control: frameshot hood-pinned,180
+ctl:press c9615a3f/4be6ed7d/2be6f563
+wait:2
+ctl:whenwin 0/1/6cb7ea1a mark cas-ready
+ctl:press c9615a3f/0/a
+until:control: mark cas-ready,120
+ctl:state
+ctl:modal
+ctl:frameshot cas
+wait:3
+ctl:press 0/1/6cb7ea1a/105
+wait:2
+ctl:modal
+ctl:wintree cas-exit
+ctl:frameshot cas-exit
+wait:3
+keep:save3survey
+stop

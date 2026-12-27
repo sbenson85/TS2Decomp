@@ -1,4 +1,7 @@
 // The effects' world-space objects (lane YA, ran as RZ). Layout and slots: src/world/WorldColliders.h. Built for speed (/O2).
+#include "world/cWorldOutsideSupport.h"
+#include "world/cWallGraph.h"
+#include "world/cPartitionManager.h"
 #include "world/WorldColliders.h"
 
 #include "compgeom/Rigid.h"
@@ -8,6 +11,8 @@
 #include "ts/cTSEffectsManager.h"
 #include "world/WorldHeights.h"
 #include "world/WorldService.h"
+#include "rz/StaticGetters.h"
+#include "ts/cTSParticlesDescription.h"
 
 #include <new>
 
@@ -71,26 +76,29 @@ void PinBack(const EffectsTransform &t, float x, float y, float z, const Vector3
 
 // A point's tile on a level: {x, y, level} as WithLevelOfGround / WithLevelAboveGround leave it.
 struct Located {
-    int32_t words[3];
-    const float *Floats() const { return reinterpret_cast<const float *>(words); }
-    float Height() const { return static_cast<float>(worldheights::GroundHeightAt(reinterpret_cast<const nTSWorld::WorldPoint *>(words))); }
+    nTSWorld::WorldPoint point;
+    const float *Floats() const { return &point.x; }
+    float Height() const { return static_cast<float>(worldheights::GroundHeightAt(&point)); }
     bool HasFloor() const { return worldheights::HasFloorOrGroundAt(Floats(), true); }
 };
 Located OnGround(const Vector3 &p)
 {
     Located l;
-    worldheights::WithLevelOfGround(l.words, &p.x);
+    worldheights::WithLevelOfGround(&l.point, &p.x);
     return l;
 }
 Located AboveGround(const Vector3 &p)
 {
     Located l;
-    worldheights::WithLevelAboveGround(l.words, &p.x);
+    worldheights::WithLevelAboveGround(&l.point, &p.x);
     return l;
 }
 
 // The world's outside support (the world DB's slot 100).
-void *OutsideSupport() { return worldsvc::CachedWorldDB()->GetOutsideSupport(); }
+nTSWorld::cIWorldOutsideSupport *OutsideSupport()
+{
+    return static_cast<nTSWorld::cIWorldOutsideSupport *>(worldsvc::CachedWorldDB()->GetOutsideSupport());
+}
 
 // The x and y of `from` to `to` at fraction t, as the original sums them: (to - from) t + from.
 void Lerp(const Vector3 *from, Vector3 *to, float t)
@@ -125,12 +133,12 @@ bool StopAtCeiling(float distance, Vector3 *to, Vector3 *normal)
     return true;
 }
 
-// The wall object of the placement service (0x20de97, not ours yet: the service cached in game global 0x10cc2b0, else
+// The wall object of the placement service (0x20de97, rz/StaticGetters.h: the service cached in game global 0x10cc2b0, else
 // 0x20e0b2's slot 39), its slot 40 with 3; null without a service.
-void *WallObject()
+nTSWorld::cIWallGraph *WallObject()
 {
-    void *service = OriginalFunction<void *(__cdecl *)(), 0x20de97>()();
-    return service ? RawSlot<40, void *>(service, 3) : nullptr;
+    auto *const partitions = static_cast<nTSWorld::cIPartitionManager *>(GetWallPartitions());
+    return partitions ? partitions->GraphForKind(3) : nullptr;
 }
 
 // A new object as its +0 face, null when new failed.
@@ -177,8 +185,8 @@ void cPinToTopsConstraint::Apply(void *context, const EffectsTransform *transfor
 // 0x3a2f80: the outside support's point (its slot 17 fills it).
 void cPinToTopsConstraint::ApplyBody(void *, const EffectsTransform *transform, Vector3 *point, const Vector3 *offset)
 {
-    Vector3 top;
-    RawSlot<17, void>(OutsideSupport(), &top);
+    nTSWorld::SamplePoint top;
+    OutsideSupport()->NextSurfacePoint(&top);
     PinBack(*transform, top.x, top.y, top.z, offset, point);
 }
 
@@ -192,19 +200,19 @@ void cPinToPoolsConstraint::ApplyBody(void *, const EffectsTransform *transform,
 {
     const EffectsTransform &t = *transform;
     Vector3 p = ToWorld(t, *point);
-    RawSlot<18, void>(OutsideSupport(), &p);
+    OutsideSupport()->NextBasementPoint(reinterpret_cast<nTSWorld::SamplePoint *>(&p));
     PinBack(t, p.x, p.y, p.z, offset, point);
 }
 
 // ---- the colliders ----
 
-bool cTSWorldSpaceColliderBase::Collide(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from,
+bool cTSWorldSpaceColliderBase::Collide(const void *context, const void *state, float radius, const Vector3 *from,
                                         Vector3 *to, Vector3 *normal)
 {
-    return CollideBody(context, transform, radius, from, to, normal);
+    return CollideBody(context, static_cast<const EffectsTransform *>(state), radius, from, to, normal);
 }
 
-// 0x3a30f0: both points to the world, the distance half the context's float at +0x4c times the radius; on a hit the corrected
+// 0x3a30f0: both points to the world, the distance half the collider description's mBounce times the radius; on a hit the corrected
 // point back through the transform and the normal turned back (its x summed from its x term).
 bool cTSWorldSpaceColliderBase::CollideBody(const void *context, const EffectsTransform *transform, float radius,
                                             const Vector3 *from, Vector3 *to, Vector3 *normal)
@@ -212,8 +220,8 @@ bool cTSWorldSpaceColliderBase::CollideBody(const void *context, const EffectsTr
     const EffectsTransform &t = *transform;
     Vector3 start = ToWorld(t, *from);
     Vector3 end = ToWorld(t, *to);
-    const float size = *reinterpret_cast<const float *>(static_cast<const uint8_t *>(context) + 0x4c);
-    const float distance = Mul(Mul(size, 0.5f), radius);
+    const float bounce = static_cast<const cTSParticleCollider *>(context)->mBounce;
+    const float distance = Mul(Mul(bounce, 0.5f), radius);
     Vector3 hit;
     if (!CollideWorld(&start, &end, distance, &hit)) return false;
     transform->ToLocal(&end);
@@ -229,7 +237,7 @@ bool cTSWorldSpaceColliderBase::CollideBody(const void *context, const EffectsTr
 // normal by `distance` plus the margin, at the height of `from` (or of `to` for the last).
 bool cTSWorldSpaceColliderBase::CollideWalls(const Vector3 *from, float distance, Vector3 *to, Vector3 *normal)
 {
-    void *walls = WallObject();
+    nTSWorld::cIWallGraph *const walls = WallObject();
     if (!walls) return false;
     const Located a = OnGround(*from);
     const Located b = OnGround(*to);
@@ -244,13 +252,13 @@ bool cTSWorldSpaceColliderBase::CollideWalls(const Vector3 *from, float distance
         to->z = z;
         return true;
     };
-    if (distance > 0.0f && RawSlot<21, bool>(walls, a.words, distance, &scratch, &hit, normal)) {
+    if (distance > 0.0f && walls->AnyWallNear(a.Floats(), distance, &scratch.x, &hit.x, &normal->x)) {
         const Vector3 move{Sub(to->x, from->x), Sub(to->y, from->y), Sub(to->z, from->z)};
         const float dot = static_cast<float>(nGZCompGeom::Dot87(&move.x, &normal->x));
         if (dot <= 0.0f) return moveOff(from->z);
     }
-    if (RawSlot<19, bool>(walls, a.words, b.words, &scratch, &hit, normal)) return moveOff(from->z);
-    if (distance > 0.0f && RawSlot<21, bool>(walls, b.words, distance, &scratch, &hit, normal)) return moveOff(to->z);
+    if (walls->AnyWallCrosses(a.Floats(), b.Floats(), &scratch.x, &hit.x, &normal->x)) return moveOff(from->z);
+    if (distance > 0.0f && walls->AnyWallNear(b.Floats(), distance, &scratch.x, &hit.x, &normal->x)) return moveOff(to->z);
     return false;
 }
 
@@ -311,7 +319,7 @@ bool __stdcall CollideFloors(const Vector3 *from, float distance, Vector3 *to, V
     }
     const Located l = OnGround(*to);
     // The ground's x87 result plus the distance, rounded once to the x87's precision and once to a float.
-    const float floorZ = static_cast<float>(x87::Rounded(worldheights::GroundHeightAt(reinterpret_cast<const nTSWorld::WorldPoint *>(l.words)) +
+    const float floorZ = static_cast<float>(x87::Rounded(worldheights::GroundHeightAt(&l.point) +
                                                          static_cast<double>(distance)));
     if (floorZ >= toZ && l.HasFloor()) {
         to->z = floorZ;

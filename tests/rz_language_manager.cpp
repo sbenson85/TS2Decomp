@@ -21,6 +21,7 @@
 // 45 0xc6ef91, 46 0xc7047f, 47 0xc70433.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
 #include "impfx.h"
 #include "rz_recording_string.h"
@@ -244,7 +245,7 @@ std::string StateOf(int side, const void *object)
     s += "} n " + std::to_string(set->size()) + " lang " + Hex(Word(object, 0x2c)) + " country " + Hex(Word(object, 0x30));
     s += " | util " + VTableCode(side, Word(object, 0x34)) + " refs " + Hex(Word(object, 0x38)) + " lang " +
          Hex(Word(object, 0x3c)) + " country " + Hex(Word(object, 0x40)) + " flag " + Hex(Word(object, 0x44) & 0xff) +
-         " sep " + (Separator(object).mVTable == GameAddress(cRZString::kVTable) ? "game" : "other") + " [" +
+         " sep " + (vtpair::IsTable(Separator(object).mVTable, 0xd9b470) ? "game" : "other") + " [" +
          TextOf(Separator(object)) + "] " + std::to_string(Separator(object).mRefCount);
     s += " | cp " + std::to_string(*GameAddress<int32_t>(kCodePageGlobal));
     return s;
@@ -580,7 +581,7 @@ DIFF_TEST(cRZLanguageManager_Allowed, 0xc6ee68)
                 SlotOf<void(__thiscall *)(void *, std::list<cRZLanguageNameEntry> *)>(object, 46)(object, &out);
                 for (cRZLanguageNameEntry &entry : out) {
                     cRZString *s = entry.String();
-                    r += "[" + TextOf(*s) + "] " + (s->mVTable == GameAddress(cRZString::kVTable) ? "game" : "other") +
+                    r += "[" + TextOf(*s) + "] " + (vtpair::IsTable(s->mVTable, 0xd9b470) ? "game" : "other") +
                          " " + std::to_string(s->mRefCount) + ",";
                 }
                 r += " n " + std::to_string(out.size());
@@ -730,7 +731,7 @@ bool gTranslateWrites = false;
 bool __fastcall FakeTranslate(void *, void *, cIGZString *name, uint32_t language)
 {
     Note("s20(0x%x) [%s] on %s", language, TextOf(*static_cast<cRZString *>(static_cast<void *>(name))).c_str(),
-         static_cast<cRZString *>(static_cast<void *>(name))->mVTable == GameAddress(cRZString::kVTable) ? "a game string"
+         vtpair::IsTable(static_cast<cRZString *>(static_cast<void *>(name))->mVTable, 0xd9b470) ? "a game string"
                                                                                                          : "another");
     if (gTranslateWrites) name->FromChar("translated");
     return gTranslateResult;

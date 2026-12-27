@@ -19,6 +19,7 @@
 
 #include <cstdarg>
 #include <string>
+#include "vt_pairs.h"
 
 namespace {
 
@@ -43,8 +44,8 @@ int32_t __cdecl StandReport(cRZStd *self, const char *group, int32_t level, cons
     va_start(args, format);
     std::vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
-    Note({0x77, self->mSecond, static_cast<uint32_t>(level), self->mFlags});
-    NoteText(0x78, std::string(self->File()) + "|" + group + "|" + buf);
+    Note({0x77, self->mLine, static_cast<uint32_t>(level), self->mFlags});
+    NoteText(0x78, std::string(self->mFile) + "|" + group + "|" + buf);
     return 0;
 }
 
@@ -141,10 +142,12 @@ void ConstantsWorld(std::mt19937 &rng)
 // The world for a test: the extra parts and the three stand-ins.
 struct World {
     shape::CodePatch report;
+    vtpair::MirrorSlots ourReport; // our cRZStd objects reach the stand-in through our table
     shape::StandIn fillFloat;
     shape::StandIn fillInt;
     explicit World(difftest::Context &ctx)
         : report(0x1bfb92, reinterpret_cast<const void *>(&StandReport)),
+          ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2}),
           fillFloat(0xaba8f0, &FillFloatConstants, &StandFloat), fillInt(0xab7cd0, &FillIntConstants, &StandInt)
     {
         gImageBase = ctx.image.Base();
@@ -211,10 +214,12 @@ void Add(void *p, const Binding &b)
 uint32_t gKey;
 
 // Init with the caps fake, and limit-choice and report words whose low bytes are drawn.
+// The limit choice's byte is narrowed to 0 / 1: its callers pass the pass's mHardware, from processing[0] of the device
+// enumeration (DevCaps bit 16 or 0, cDeviceEnumDX) as 0xaa53e0 hands it on, so it is a bool (0xac4180's parameter).
 void NoteInit(void *p, std::mt19937 &rng)
 {
     gKey = rng();
-    const uint32_t which = (rng() & 0xffffff00u) | (rng() % 2 ? 1u + rng() % 255 : 0u);
+    const uint32_t which = (rng() & 0xffffff00u) | (rng() % 2);
     const uint32_t report = (rng() & 0xffffff00u) | (rng() % 3 ? 1u + rng() % 255 : 0u);
     const bool r = Slot<bool>(p, 8, static_cast<void *>(&gCaps), static_cast<void *>(&gKey), which, report);
     Note({0x66, uint32_t(r), Slot<uint32_t>(p, 6)});

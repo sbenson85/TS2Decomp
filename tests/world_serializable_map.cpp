@@ -9,13 +9,19 @@
 // the insert position and rebalancing show, not only the contents; a string is dumped as its vtable, text hash, capacity
 // and count. The face's class id is read through its table: some runs use a copy of the game's face table whose slot 5
 // answers another id.
+// Narrowing (string Read 0x81bd90): the original reads the count into the stream argument's stack slot, so a count read
+// that fails without writing leaves the stream's address as the count. Ours starts it at 0 (docs/verification.md, reused
+// uninitialised stack slots; the game's streams are not relied on for it), and that case is not compared.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
+#include "game/vtable.h"
 #include "world/cSerializableMap.h"
 #include "world_grid_fx.h"
 
 #include <cstdio>
+#include <memory>
 #include <cstring>
 #include <new>
 #include <random>
@@ -33,6 +39,22 @@ constexpr uint32_t kQuery = 0x81bb90, kFaceQuery = 0x81bbcf, kClsid = 0x81adb0, 
 constexpr uint32_t kOtherClsid = 0x5eed0001;
 
 uint32_t __fastcall OtherClsid(void *, void *) { return kOtherClsid; }
+
+template <class Map> const void *OwnWord(size_t offset)
+{
+    static Map map;
+    return reinterpret_cast<const void *>(uintptr_t(vtpair::WordAt(&map, offset)));
+}
+const vtpair::Entry kPairs[] = {
+    {"cSerializableMap<GUID>", nTSWorld::kGuidMapVTable, [] { return OwnWord<cGuidMap>(0); }},
+    {"cSerializableMap<GUID> face", nTSWorld::kGuidMapFaceVTable, [] { return OwnWord<cGuidMap>(8); }},
+    {"cSerializableMap<string>", nTSWorld::kStringPairMapVTable, [] { return OwnWord<cStringPairMap>(0); }},
+    {"cSerializableMap<string> face", nTSWorld::kStringPairMapFaceVTable, [] { return OwnWord<cStringPairMap>(8); }},
+};
+REGISTER_VT_PAIRS(kPairs);
+
+void SetWordAt(void *object, size_t offset, const void *word) { std::memcpy(static_cast<char *>(object) + offset, &word, 4); }
+const void *PtrAt(const void *object, size_t offset) { return reinterpret_cast<const void *>(uintptr_t(vtpair::WordAt(object, offset))); }
 
 // ---- the two copies ----
 
@@ -85,7 +107,7 @@ struct StringCopy {
     static Item ValueItem(std::mt19937 &rng) { return S(RandomText(rng, 40).c_str()); }
     static void DumpString(Blob &out, const cMapString *s)
     {
-        const uint32_t vt = s->mVTable == GameAddress<void>(cRZString::kVTable) ? 1 : shape::P(s->mVTable);
+        const uint32_t vt = vtpair::IsTable(vtpair::WordAt(s), 0xd9b470) ? 1 : vtpair::WordAt(s);
         out.insert(out.end(), {vt, Hash(s->mString), uint32_t(s->mString.capacity()), s->mRefCount});
     }
     static void DumpEntry(Blob &out, const char *pair)
@@ -104,15 +126,15 @@ template <class C> void *const *AltFaceTable()
     return table;
 }
 
+// An object as the game holds it (both words the game's tables), the same for both sides.
 template <class C> typename C::Map *Make(uint32_t seed, uint32_t entries, bool altFace = false)
 {
     using Map = typename C::Map;
     std::mt19937 rng(seed);
-    auto *m = static_cast<Map *>(::operator new(sizeof(Map)));
-    m->mVTable = GameAddress<void>(C::kVTable);
+    auto *m = new Map;
+    SetWordAt(m, 0, GameAddress<void>(C::kVTable));
     m->mRefCount = 1 + seed % 3;
-    m->mSerializable = altFace ? static_cast<const void *>(AltFaceTable<C>()) : GameAddress<void>(C::kFace);
-    new (&m->mMap) typename Map::Tree();
+    SetWordAt(m, 8, altFace ? static_cast<const void *>(AltFaceTable<C>()) : GameAddress<void>(C::kFace));
     m->mWord = rng();
     for (uint32_t i = 0; i < entries; ++i) {
         auto key = C::NewKey(rng);
@@ -124,7 +146,7 @@ template <class C> typename C::Map *Make(uint32_t seed, uint32_t entries, bool a
 
 template <class Map> void Destroy(Map *m)
 {
-    m->mMap.~Tree();
+    std::destroy_at(&m->mMap);
     ::operator delete(m, sizeof(Map));
 }
 
@@ -149,7 +171,7 @@ template <class C> void DumpNode(Blob &out, const RawNode *node, const RawNode *
 }
 template <class C> void CaptureMap(Blob &out, const typename C::Map *m)
 {
-    const void *words[2] = {m->mVTable, m->mSerializable};
+    const void *words[2] = {PtrAt(m, 0), PtrAt(m, 8)};
     for (const void *w : words) {
         uint32_t code = shape::P(w);
         if (w == GameAddress<void>(C::kVTable)) code = 1;
@@ -182,11 +204,12 @@ template <class C> void QueryCases(difftest::Context &ctx, bool face)
             void *got = reinterpret_cast<void *>(uintptr_t(0x5a5a5a5a));
             void **out = nullOut ? nullptr : &got;
             bool r;
+            using Adapt = nTSWorld::cSerializableMapAdapters<Map>;
             if (face) {
-                auto *f = reinterpret_cast<typename Map::Face *>(FaceOf(m));
-                r = side ? f->QueryInterface(riid, out) : ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(kFaceQuery)(f, riid, out);
+                cIGZSerializable *f = m;
+                r = side ? Adapt::FaceQueryInterface(f, nullptr, riid, out) : ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(kFaceQuery)(f, riid, out);
             } else {
-                r = side ? m->QueryInterface(riid, out) : ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(kQuery)(m, riid, out);
+                r = side ? Adapt::QueryInterface(m, nullptr, riid, out) : ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(kQuery)(m, riid, out);
             }
             const uintptr_t at = reinterpret_cast<uintptr_t>(got), base = reinterpret_cast<uintptr_t>(m);
             blobs[side] = {uint32_t(r), uint32_t(at == 0x5a5a5a5a), uint32_t(at == 0), uint32_t(at == 0x5a5a5a5a || at == 0 ? 0 : at - base)};
@@ -202,9 +225,9 @@ template <class C> void ClassIdCases(difftest::Context &ctx)
 {
     using Map = typename C::Map;
     Map *m = Make<C>(5, 2);
-    auto *f = reinterpret_cast<typename Map::Face *>(FaceOf(m));
+    cIGZSerializable *f = m;
     const uint32_t original = ctx.Original<uint32_t(__thiscall *)(void *)>(kClsid)(f);
-    if (original != f->GetGZCLSID()) ctx.Fail("%s GetGZCLSID: 0x%08x against ours 0x%08x", C::kName, original, f->GetGZCLSID());
+    if (original != nTSWorld::cSerializableMapAdapters<Map>::GetGZCLSID(f, nullptr)) ctx.Fail("%s GetGZCLSID: 0x%08x against ours 0x%08x", C::kName, original, nTSWorld::cSerializableMapAdapters<Map>::GetGZCLSID(f, nullptr));
     // Through the face's own table (the game's slot 5, hooked to ours in the game).
     const uint32_t viaTable = VirtualCall<uint32_t(__thiscall *)(void *), 5>(f);
     if (viaTable != original) ctx.Fail("%s GetGZCLSID through the table: 0x%08x against 0x%08x", C::kName, viaTable, original);
@@ -221,10 +244,9 @@ template <class C> void DtorCases(difftest::Context &ctx)
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
             Map *m = Make<C>(flags * 31 + entries, entries);
-            m->mVTable = nullptr; // the original stores both tables itself
-            m->mSerializable = nullptr;
+            SetWordAt(m, 0, nullptr); // the destructor stores the tables itself
             difftest::FreeRecorder rec;
-            void *r = side ? m->DeletingDestructor(flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(C::kDtor)(m, flags);
+            void *r = side ? nTSWorld::cSerializableMapAdapters<Map>::Destroy(m, nullptr, flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(C::kDtor)(m, flags);
             rec.Stop();
             size_t sizes[256]{};
             const size_t freedCount = rec.SortedSizes(sizes, 256);
@@ -232,9 +254,10 @@ template <class C> void DtorCases(difftest::Context &ctx)
             for (size_t i = 0; i < freedCount && i < 256; ++i) blobs[side].push_back(uint32_t(sizes[i]));
             if (!rec.Freed(m)) {
                 // The tree is gone: only the words, the count and the field are looked at, then the block goes back.
-                const void *vt = m->mVTable, *face = m->mSerializable;
-                blobs[side].insert(blobs[side].end(), {uint32_t(vt == GameAddress<void>(kRZUnknownVTable)),
-                    uint32_t(face == GameAddress<void>(C::kFace)), m->mRefCount, m->mWord});
+                const void *vt = PtrAt(m, 0), *face = PtrAt(m, 8);
+                const vtpair::Side who = side ? vtpair::Side::Ours : vtpair::Side::Original;
+                blobs[side].insert(blobs[side].end(), {uint32_t(vtpair::IsTableOf(vt, who, kRZUnknownVTable)),
+                    uint32_t(vtpair::Same(GameAddress<void>(C::kFace), face)), m->mRefCount, m->mWord});
                 ::operator delete(m, sizeof(Map));
             }
         }
@@ -250,11 +273,11 @@ template <class C> Blob RunWrite(difftest::Context &ctx, bool ours, uint32_t see
     using Map = typename C::Map;
     Begin({}, fail);
     Map *m = Make<C>(seed, entries, altFace);
-    auto *f = reinterpret_cast<typename Map::Face *>(FaceOf(m));
+    cIGZSerializable *f = m;
     uint8_t returned = 0;
     bool threw = false;
     try {
-        returned = ours ? f->Write(OutStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(C::kWrite)(f, OutStream());
+        returned = ours ? nTSWorld::cSerializableMapAdapters<Map>::Write(f, nullptr, reinterpret_cast<ifaces::cIGZOStream *>(OutStream())) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(C::kWrite)(f, OutStream());
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -297,16 +320,17 @@ template <class C> std::vector<Item> Record(uint32_t seed, int32_t count, uint32
 }
 
 template <class C> Blob RunRead(difftest::Context &ctx, bool ours, const std::vector<Item> &script, uint32_t seed, uint32_t entries,
-    bool altFace, bool keep, int fail, int *total)
+    bool altFace, bool keep, int fail, int *total, uint32_t poison = 0)
 {
     using Map = typename C::Map;
     Begin(script, fail, keep);
     Map *m = Make<C>(seed, entries, altFace);
-    auto *f = reinterpret_cast<typename Map::Face *>(FaceOf(m));
+    cIGZSerializable *f = m;
     uint8_t returned = 0;
     bool threw = false;
     try {
-        returned = ours ? f->Read(InStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(C::kRead)(f, InStream());
+        if (ours && poison) PoisonStack(poison);
+        returned = ours ? nTSWorld::cSerializableMapAdapters<Map>::Read(f, nullptr, reinterpret_cast<ifaces::cIGZIStream *>(InStream())) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(C::kRead)(f, InStream());
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -356,18 +380,26 @@ template <class C> void ReadCases(difftest::Context &ctx)
     std::printf("  %s Read: exceptions injected %llu\n", C::kName, gThrown - before);
 }
 
-// The string copy reads its count into the stream argument's stack slot: in mode B a failed count read leaves the
-// stream's address (the stub's, a few million) as the count. Each run ends with a throw a few entries in (no clean run:
-// it would read millions of empty entries); the entries read before it (empty strings, one insert) must match.
-void StringCountFromStreamCases(difftest::Context &ctx)
+// Silent streams: a record cut before its first entry. Ours in mode B on a poisoned stack against the original in mode A
+// (which zeroes a failed read's stack target): ours must start its locals at 0 (a missing class id or version fails the
+// read, a missing count reads no entries). The string copy's original is never run in mode B without a count (header
+// comment, narrowing).
+template <class C> void SilentCases(difftest::Context &ctx)
 {
-    const std::vector<Item> header{U(cStringPairMap::kClassId), U(1), U(0x1234)};
-    if (int32_t(reinterpret_cast<uintptr_t>(InStream())) <= 0) ctx.Fail("the input stub's address is not a positive count");
-    for (uint32_t entries : {0u, 3u}) for (int fail = 3; fail < 12; ++fail) {
-        Blob original = RunRead<StringCopy>(ctx, false, header, 77 + entries, entries, false, true, fail, nullptr);
-        Blob ours = RunRead<StringCopy>(ctx, true, header, 77 + entries, entries, false, true, fail, nullptr);
-        if (original != ours) ctx.Fail("string Read, count from the stream, entries %u fail %d: result / calls / map differ", entries, fail);
-        ++ctx.cases;
+    using Map = typename C::Map;
+    const std::vector<Item> whole = Record<C>(91, 2, 2);
+    for (size_t cut = 0; cut <= 3; ++cut) for (uint32_t entries : {0u, 3u}) for (bool alt : {false, true}) {
+        const std::vector<Item> script(whole.begin(), whole.begin() + cut);
+        const uint32_t seed = uint32_t(cut * 4 + entries);
+        Blob original = RunRead<C>(ctx, false, script, seed, entries, alt, false, -1, nullptr);
+        // The class id as poison too: a class id local left unwritten would then pass the check and read on.
+        for (uint32_t poison : {kPoisons[0], kPoisons[1], Map::kClassId}) {
+            Blob ours = RunRead<C>(ctx, true, script, seed, entries, alt, true, -1, nullptr, poison);
+            if (original != ours)
+                ctx.Fail("%s silent Read cut %zu entries %u face %d poison 0x%x: result / calls / map differ", C::kName,
+                    cut, entries, int(alt), poison);
+            ++ctx.cases;
+        }
     }
 }
 
@@ -391,7 +423,7 @@ void StringInsertCases(difftest::Context &ctx)
                 const char *pair;
                 uint8_t inserted;
                 if (side) {
-                    auto r = m->mMap.Insert(entry);
+                    auto r = m->mMap.insert(entry);
                     pair = reinterpret_cast<const char *>(&*r.first);
                     inserted = r.second;
                 } else {
@@ -420,8 +452,11 @@ DIFF_TEST(SerializableMap_FaceQueryInterface, 0x81bbcf) { QueryCases<GuidCopy>(c
 DIFF_TEST(SerializableMap_GetGZCLSID, 0x81adb0) { ClassIdCases<GuidCopy>(ctx); ClassIdCases<StringCopy>(ctx); }
 DIFF_TEST(SerializableMap_GuidDestructor, 0x81ac60) { DtorCases<GuidCopy>(ctx); }
 DIFF_TEST(SerializableMap_GuidWrite, 0x81d0f0) { WriteCases<GuidCopy>(ctx); }
-DIFF_TEST(SerializableMap_GuidRead, 0x81bc20) { ReadCases<GuidCopy>(ctx); }
+DIFF_TEST(SerializableMap_GuidRead, 0x81bc20) { ReadCases<GuidCopy>(ctx); SilentCases<GuidCopy>(ctx); }
 DIFF_TEST(SerializableMap_StringDestructor, 0x81aca0) { DtorCases<StringCopy>(ctx); }
 DIFF_TEST(SerializableMap_StringWrite, 0x81d190) { WriteCases<StringCopy>(ctx); }
-DIFF_TEST(SerializableMap_StringRead, 0x81bd90) { ReadCases<StringCopy>(ctx); StringCountFromStreamCases(ctx); }
+DIFF_TEST(SerializableMap_StringRead, 0x81bd90) {
+    ReadCases<StringCopy>(ctx);
+    SilentCases<StringCopy>(ctx);
+}
 DIFF_TEST(SerializableMap_StringInsert, 0x81a8a0) { StringInsertCases(ctx); }

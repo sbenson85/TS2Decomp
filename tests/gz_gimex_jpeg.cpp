@@ -1,21 +1,25 @@
-// Differential tests for src/gz/GimexJpeg.size.cpp: Gimex's JPEG codec through the libjpeg in the image (row 2 of the codec
+// Differential tests for src/gz/GimexJpeg.size.cpp: Gimex's JPEG codec with its libjpeg 6a (row 2 of the codec
 // table): about, is, open, info, read, write and close, and the helpers (row converters, the CMYK conversion, the gray
 // palette test, the colour-space fix, the Photoshop-marker handler and the two error exits).
 //
-// The library itself (jpeg_std_error, jpeg_read_scanlines, ...) is the image's code on both sides: it needs no imports, so
-// the tests run it for real. Valid inputs are made by the original writer from seeded synthetic images, then corrupted
-// (truncated, bytes flipped in the compressed data, a tag broken, an Adobe marker inserted to make CMYK and YCCK streams,
-// garbage). The codecs' allocator (0x87da65, 0x87da72) is replaced on both sides by a recording fake that can fail a
-// scripted call; the library's default output_message (0x88d7c9) is replaced by a fake that records the message code.
-// A fake cIGZFile (tests/gz_gimex_stream.h) is the stream, one per side with the same bytes. Compared: results, the
-// allocator's and the library's message log, the info block (all 0x2a70 bytes), the decoded pixels (the whole destination,
-// sentinel-filled), the bytes written, the stream's position and its stray calls.
+// The library itself (jpeg_std_error, jpeg_read_scanlines, ...) runs for real on both sides: the image's copy under the original codec,
+// our build of it (ts2libjpeg, with the stream source and destination of src/gz/GimexJpegStream.size.cpp) under ours;
+// tests/gz_gimex_libraries.cpp compares the two on their own. Valid inputs are made by the original writer from seeded synthetic images, then corrupted
+// (truncated, bytes flipped in the compressed data, a tag broken, an Adobe marker inserted to make CMYK and YCCK
+// streams, garbage). The stream source and destination are also called on their own, on a fake library object. The
+// codecs' allocator (0x87da65, 0x87da72) is replaced on both sides by a recording fake that can fail a scripted
+// call; the library's default output_message (0x88d7c9 and ours) is replaced by a fake that records the message
+// code. A fake cIGZFile (tests/gz_gimex_stream.h) is the stream, one per side with the same bytes. Compared:
+// results, the allocator's and the library's message log, the info block (all 0x2a70 bytes), the decoded pixels (the
+// whole destination, sentinel-filled), the bytes written, the stream's position and its stray calls.
 //
 // Inputs kept out because the original reads garbage on them (ours does something defined there):
 // - a stream that carries the "GIMEXARGB" marker but is not four components (the row converter reads four bytes a pixel
 //   from a shorter row), and a two-component stream (the converter reads three);
 // - a segment shorter than the nine-byte tag in the marker handler (the original compares an uninitialised buffer).
 #define NOMINMAX
+#include "gz/GimexJpegStream.h"
+
 #include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
@@ -24,8 +28,14 @@
 #include "gz_gimex_stream.h"
 #include "shape.h"
 
+#include <jerror.h>
+extern "C" {
+#include <jpegint.h> // jpeg_marker_reader
+}
+
 #include <algorithm>
 #include <cmath>
+#include <csetjmp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,7 +66,6 @@ constexpr uint32_t kGrayPalette = 0x87f761;
 constexpr uint32_t kAllocate = 0x87da65;
 constexpr uint32_t kFreeMemory = 0x87da72;
 constexpr uint32_t kOutputMessage = 0x88d7c9; // the library's default output_message
-constexpr uint32_t kAlphaCell = 0x10e6944;
 
 constexpr uint32_t kInfoBytes = 0x2a70;
 
@@ -110,6 +119,13 @@ void __cdecl FakeOutputMessage(void *cinfo)
     gLog.push_back(code);
 }
 
+// Our build's default output_message, which is static in the library.
+void *OurOutputMessage()
+{
+    jpeg_error_mgr errors;
+    return reinterpret_cast<void *>(jpeg_std_error(&errors)->output_message);
+}
+
 struct Fakes {
     shape::CodePatch allocate{kAllocate, reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch release{kFreeMemory, reinterpret_cast<const void *>(&FakeRelease)};
@@ -117,6 +133,7 @@ struct Fakes {
     shape::CodePatch ourAllocate{reinterpret_cast<void *>(&gimex::Allocate), reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch ourRelease{reinterpret_cast<void *>(&gimex::FreeMemory), reinterpret_cast<const void *>(&FakeRelease)};
     shape::CodePatch message{kOutputMessage, reinterpret_cast<const void *>(&FakeOutputMessage)};
+    shape::CodePatch ourMessage{OurOutputMessage(), reinterpret_cast<const void *>(&FakeOutputMessage)};
 };
 
 void ResetSide(int failAt)
@@ -125,7 +142,7 @@ void ResetSide(int failAt)
     gHeap = Heap{};
     gHeap.failAt = failAt;
     gLog.clear();
-    *GameAddress<uint32_t>(kAlphaCell) = 0;
+    gimex::jpeg::AlphaMarkerSeen() = 0;
 }
 
 // ---- the images ----
@@ -321,7 +338,7 @@ Record RunRead(difftest::Context &ctx, bool ours, const Bytes &data, const Image
         gLog.push_back(0x8000000u);
         gLog.push_back(static_cast<uint32_t>(result));
         gLog.push_back(stream.file.pos);
-        gLog.push_back(*GameAddress<uint32_t>(kAlphaCell));
+        gLog.push_back(gimex::jpeg::AlphaMarkerSeen());
     }
     gLog.push_back(0x9000000u);
     gLog.push_back(static_cast<uint32_t>(stream.file.stray));
@@ -580,7 +597,7 @@ void SimpleCases(difftest::Context &ctx, uint32_t seed, int cases)
                 gLog.push_back(static_cast<uint32_t>(stream.file.stray));
                 if (opened != 0 && instance != marker) {
                     LogBytes(instance, 0x10);
-                    gLog.push_back(instance->unknown14);
+                    gLog.push_back(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(instance->codecData)));
                     gLog.push_back(instance->stream == stream.Get());
                     const int32_t closed = ours ? gimex::jpeg::Close(instance) : ctx.Original<gimex::CloseFn>(kClose)(instance);
                     gLog.push_back(static_cast<uint32_t>(closed));
@@ -796,7 +813,7 @@ void MarkerCases(difftest::Context &ctx, uint32_t seed, int cases)
             gWorld.source.skip = reinterpret_cast<void *>(&WorldSkip);
             gWorld.Load();
             gWorld.object.source = &gWorld.source;
-            *GameAddress<uint32_t>(kAlphaCell) = Roll(r, 4) == 0 ? 1 : 0;
+            gimex::jpeg::AlphaMarkerSeen() = Roll(r, 4) == 0 ? 1 : 0;
             // Lengths that leave the payload shorter than the tag are kept out (the original compares an uninitialised buffer).
             const uint32_t declared = (data.size() >= 2) ? ((data[0] << 8) | data[1]) : 0;
             const bool kept = declared >= 11 || data.size() < 2;
@@ -804,7 +821,7 @@ void MarkerCases(difftest::Context &ctx, uint32_t seed, int cases)
                                               : static_cast<uint32_t>(gimex::jpeg::AlphaMarkerHandler(&gWorld.object)))
                                  : 0u;
             logs[side] = gWorld.log;
-            logs[side].push_back(*GameAddress<uint32_t>(kAlphaCell));
+            logs[side].push_back(gimex::jpeg::AlphaMarkerSeen());
             logs[side].push_back(static_cast<uint32_t>(gWorld.Consumed()));
             logs[side].push_back(gWorld.source.left);
             logs[side].push_back(static_cast<uint32_t>(gWorld.fills));
@@ -820,7 +837,293 @@ void MarkerCases(difftest::Context &ctx, uint32_t seed, int cases)
     }
 }
 
+// ---- the library's source and destination on a stream, called directly ----
+
+using SetDestinationFn = void(__cdecl *)(j_compress_ptr, ifaces::cIGZFile *);
+using SetSourceFn = void(__cdecl *)(j_decompress_ptr, ifaces::cIGZFile *);
+constexpr uint32_t kSetDestination = 0x88e1c9, kEmptyBuffer = 0x88e167, kTermDestination = 0x88e203;
+constexpr uint32_t kSetSource = 0x88dca3, kFillBuffer = 0x88dc2a;
+constexpr uint32_t kBufferBytes = 0x1000;
+
+// What the library's object offers its source and destination: memory, and the way out of an error, which does not return.
+struct FakeLibrary : jpeg_error_mgr {
+    std::jmp_buf onError;
+    jpeg_memory_mgr memory{};
+    std::vector<std::vector<uint8_t>> blocks;
+
+    FakeLibrary() : jpeg_error_mgr{}
+    {
+        error_exit = &ErrorExit;
+        emit_message = &EmitMessage;
+        memory.alloc_small = &AllocSmall;
+    }
+    static FakeLibrary &Of(j_common_ptr cinfo) { return *static_cast<FakeLibrary *>(cinfo->err); }
+    static void __cdecl ErrorExit(j_common_ptr cinfo)
+    {
+        gLog.insert(gLog.end(), {0xa000000u, static_cast<uint32_t>(cinfo->err->msg_code)});
+        std::longjmp(Of(cinfo).onError, 1);
+    }
+    static void __cdecl EmitMessage(j_common_ptr cinfo, int level)
+    {
+        gLog.insert(gLog.end(), {0xb000000u, static_cast<uint32_t>(cinfo->err->msg_code), static_cast<uint32_t>(level)});
+    }
+    static void *__cdecl AllocSmall(j_common_ptr cinfo, int pool, size_t size)
+    {
+        gLog.insert(gLog.end(), {0xc000000u, static_cast<uint32_t>(pool), static_cast<uint32_t>(size)});
+        std::vector<uint8_t> &block = Of(cinfo).blocks.emplace_back(size, static_cast<uint8_t>(0xa5));
+        return block.data();
+    }
+};
+
+// A stream that takes `accepts` bytes of a write at most, and notes what it was asked.
+struct NotingStream : Stream {
+    static inline uint32_t sAccepts;
+    void *table[kSlots];
+
+    NotingStream(const Bytes &data, uint32_t accepts) : Stream(data)
+    {
+        sAccepts = accepts;
+        std::copy(std::begin(gVTable), std::end(gVTable), table);
+        table[17] = reinterpret_cast<void *>(&Write);
+        file.vtable = table;
+    }
+    static uint8_t __fastcall Write(FakeFile *f, void *, const void *bytes, uint32_t *length)
+    {
+        gLog.insert(gLog.end(), {0xd000000u, *length});
+        *length = std::min(*length, sAccepts);
+        const auto *const from = static_cast<const uint8_t *>(bytes);
+        f->written.insert(f->written.end(), from, from + *length);
+        return *length != 0;
+    }
+};
+
+// The library's object, set up on `stream` by one side; the callbacks are called as the library does, through the object.
+struct Compressing {
+    FakeLibrary library;
+    jpeg_compress_struct object{};
+
+    Compressing(difftest::Context &ctx, bool ours, ifaces::cIGZFile *stream)
+    {
+        object.err = &library;
+        object.mem = &library.memory;
+        const SetDestinationFn set = ours ? &gimex::jpeg::SetStreamDestination : ctx.Original<SetDestinationFn>(kSetDestination);
+        set(&object, stream);
+        const bool same = ours ? object.dest->empty_output_buffer == &gimex::jpeg::EmptyOutputBuffer &&
+                                     object.dest->term_destination == &gimex::jpeg::TermDestination
+                               : reinterpret_cast<void *>(object.dest->empty_output_buffer) == GameAddress<void>(kEmptyBuffer) &&
+                                     reinterpret_cast<void *>(object.dest->term_destination) == GameAddress<void>(kTermDestination);
+        if (!same) ctx.Fail("%s: other callbacks than the ones under test", ours ? "ours" : "original");
+        object.dest->init_destination(&object);
+    }
+    // Whether it came back.
+    bool Empty()
+    {
+        if (setjmp(library.onError) != 0) return false;
+        gLog.push_back(static_cast<uint32_t>(object.dest->empty_output_buffer(&object)));
+        return true;
+    }
+    bool Terminate()
+    {
+        if (setjmp(library.onError) != 0) return false;
+        object.dest->term_destination(&object);
+        return true;
+    }
+    uint8_t *Buffer() { return static_cast<gimex::jpeg::StreamDestination *>(object.dest)->buffer; }
+    void LogDestination()
+    {
+        gLog.insert(gLog.end(), {0xe000000u, static_cast<uint32_t>(object.dest->next_output_byte - Buffer()),
+                                 static_cast<uint32_t>(object.dest->free_in_buffer)});
+    }
+};
+
+struct Decompressing {
+    FakeLibrary library;
+    jpeg_marker_reader marker{};
+    jpeg_decompress_struct object{};
+
+    Decompressing(difftest::Context &ctx, bool ours, ifaces::cIGZFile *stream)
+    {
+        object.err = &library;
+        object.mem = &library.memory;
+        object.marker = &marker;
+        const SetSourceFn set = ours ? &gimex::jpeg::SetStreamSource : ctx.Original<SetSourceFn>(kSetSource);
+        set(&object, stream);
+        const bool same = ours ? object.src->fill_input_buffer == &gimex::jpeg::FillInputBuffer
+                               : reinterpret_cast<void *>(object.src->fill_input_buffer) == GameAddress<void>(kFillBuffer);
+        if (!same) ctx.Fail("%s: another callback than the one under test", ours ? "ours" : "original");
+        LogSource(); // nothing in the buffer yet
+        static_cast<gimex::jpeg::StreamSource *>(object.src)->startOfFile = FALSE; // as an earlier file left it
+        object.src->init_source(&object);
+    }
+    bool Fill()
+    {
+        if (setjmp(library.onError) != 0) return false;
+        gLog.push_back(static_cast<uint32_t>(object.src->fill_input_buffer(&object)));
+        return true;
+    }
+    bool Skip(long count)
+    {
+        if (setjmp(library.onError) != 0) return false;
+        object.src->skip_input_data(&object, count);
+        return true;
+    }
+    // After a damaged stretch: `found` is the marker that was read, `desired` the number of the restart that was due.
+    bool Resync(int found, int desired)
+    {
+        object.unread_marker = found;
+        if (setjmp(library.onError) != 0) return false;
+        const auto resumed = static_cast<uint32_t>(object.src->resync_to_restart(&object, desired));
+        gLog.insert(gLog.end(), {resumed, static_cast<uint32_t>(object.unread_marker)});
+        return true;
+    }
+    void LogSource()
+    {
+        const auto *const source = static_cast<gimex::jpeg::StreamSource *>(object.src);
+        const bool atNull = source->next_input_byte == nullptr;
+        gLog.insert(gLog.end(), {0xf000000u, atNull ? 0xffffffffu : static_cast<uint32_t>(source->next_input_byte - source->buffer),
+                                 static_cast<uint32_t>(source->bytes_in_buffer)});
+        if (!atNull) LogBytes(source->next_input_byte, source->bytes_in_buffer);
+    }
+};
+
+// What a run on each side noted, and wrote.
+template <class Run> void CompareCallbacks(difftest::Context &ctx, const char *what, Run &&run)
+{
+    Record records[2];
+    for (const bool ours : {false, true}) {
+        gLog.clear();
+        records[ours].written = run(ours);
+        records[ours].log = gLog;
+    }
+    Compare(ctx, records[0], records[1], what, 0);
+}
+
 } // namespace
+
+// The end of a file, 0x88e203: what is left in the buffer is written, however little, and nothing when nothing is left; a stream that
+// takes less is an error (JERR_FILE_WRITE).
+DIFF_TEST(Gimex_JpegTermDestination, 0x88e203)
+{
+    for (const uint32_t count : {0u, 1u, 2u, 3u, 4u, 5u, 0xfffu, 0x1000u}) {
+        for (const uint32_t accepts : {kBufferBytes, count - 1, 0u}) {
+            if (count == 0 && accepts != 0 && accepts != kBufferBytes) continue; // (less than nothing)
+            char what[64];
+            std::snprintf(what, sizeof(what), "the last %u bytes, %u taken", count, accepts);
+            const bool fails = accepts < count;
+            CompareCallbacks(ctx, what, [&](bool ours) {
+                NotingStream stream(Bytes{}, accepts);
+                Compressing jpeg(ctx, ours, stream.Get());
+                Bytes expected;
+                for (uint32_t i = 0; i < count; ++i) expected.push_back(static_cast<uint8_t>(i * 7 + 1));
+                std::copy(expected.begin(), expected.end(), jpeg.Buffer());
+                jpeg.object.dest->next_output_byte += count;
+                jpeg.object.dest->free_in_buffer -= count;
+                const bool returned = jpeg.Terminate();
+                gLog.push_back(returned);
+                jpeg.LogDestination();
+                expected.resize(std::min(count, accepts));
+                if (returned == fails || stream.file.written != expected)
+                    ctx.Fail("%s (%s): returned %d, %zu bytes written", what, ours ? "ours" : "original", returned,
+                             stream.file.written.size());
+                if (fails && jpeg.library.msg_code != JERR_FILE_WRITE) ctx.Fail("%s: another error", what);
+                return stream.file.written;
+            });
+        }
+    }
+}
+
+// A full buffer, 0x88e167: all of it is written, whatever the library's count of free bytes says, and it is empty again; a stream that
+// takes less is an error (JERR_FILE_WRITE).
+DIFF_TEST(Gimex_JpegEmptyOutputBuffer, 0x88e167)
+{
+    for (const uint32_t accepts : {kBufferBytes, kBufferBytes - 1, 5u, 4u, 1u, 0u}) {
+        for (const uint32_t left : {0u, 1u, 4u, 5u, kBufferBytes}) {
+            char what[64];
+            std::snprintf(what, sizeof(what), "a full buffer, %u free, %u taken", left, accepts);
+            const bool fails = accepts < kBufferBytes;
+            CompareCallbacks(ctx, what, [&](bool ours) {
+                NotingStream stream(Bytes{}, accepts);
+                Compressing jpeg(ctx, ours, stream.Get());
+                Bytes expected;
+                for (uint32_t i = 0; i < kBufferBytes; ++i) expected.push_back(static_cast<uint8_t>(i * 7 + (i >> 8)));
+                std::copy(expected.begin(), expected.end(), jpeg.Buffer());
+                jpeg.object.dest->next_output_byte += kBufferBytes - left;
+                jpeg.object.dest->free_in_buffer = left;
+                const bool returned = jpeg.Empty();
+                gLog.push_back(returned);
+                jpeg.LogDestination();
+                expected.resize(accepts);
+                if (returned == fails || stream.file.written != expected)
+                    ctx.Fail("%s (%s): returned %d, %zu bytes written", what, ours ? "ours" : "original", returned,
+                             stream.file.written.size());
+                if (fails && jpeg.library.msg_code != JERR_FILE_WRITE) ctx.Fail("%s: another error", what);
+                return stream.file.written;
+            });
+        }
+    }
+}
+
+// The next bytes of a file, 0x88dc2a, and the skip over some that uses it: a buffer at a time; an empty file is an error, a file that
+// ends early a warning and an end-of-image marker, as often as it is asked.
+DIFF_TEST(Gimex_JpegFillInputBuffer, 0x88dc2a)
+{
+    std::mt19937 rng(0x88dc2a);
+    std::vector<Bytes> files;
+    for (const uint32_t size : {0u, 1u, 2u, 4u, 5u, 0xfffu, 0x1000u, 0x1001u, 0x2005u}) RandomBytes(rng, files.emplace_back(), size);
+    // Over `skipped` bytes, once with a part of the file in the buffer already, or twice from an empty one.
+    const auto compareSkips = [&](const Bytes &data, bool filled) {
+        for (const long skipped : {-1L, 0L, 1L, 4L, 0xfffL, 0x1000L, 0x1001L, 0x2004L, 0x2007L}) {
+            char what[64];
+            std::snprintf(what, sizeof(what), "a file of %zu bytes, %ld skipped%s", data.size(), skipped, filled ? " once filled" : "");
+            CompareCallbacks(ctx, what, [&](bool ours) {
+                NotingStream stream(data, 0);
+                Decompressing jpeg(ctx, ours, stream.Get());
+                if (filled) gLog.push_back(jpeg.Fill());
+                for (int skip = 0; skip < (filled ? 1 : 2); ++skip) {
+                    const bool returned = jpeg.Skip(skipped);
+                    gLog.push_back(returned);
+                    jpeg.LogSource();
+                    if (!returned) break;
+                }
+                return Bytes{};
+            });
+        }
+    };
+    for (const Bytes &data : files) {
+        const size_t size = data.size();
+        char what[64];
+        std::snprintf(what, sizeof(what), "a file of %zu bytes", size);
+        CompareCallbacks(ctx, what, [&](bool ours) {
+            NotingStream stream(data, 0);
+            Decompressing jpeg(ctx, ours, stream.Get());
+            for (int fill = 0; fill < 5; ++fill) {
+                const bool returned = jpeg.Fill();
+                gLog.push_back(returned);
+                jpeg.LogSource();
+                if (fill == 0 && returned != (size != 0)) ctx.Fail("%s (%s): returned %d", what, ours ? "ours" : "original", returned);
+                if (!returned) break;
+            }
+            return Bytes{};
+        });
+        if (!ctx.failures.empty()) return; // a source that doesn't fill its buffer would skip for ever, here and below
+        if (size != 0) compareSkips(data, true);
+    }
+    if (!ctx.failures.empty()) return;
+    for (const Bytes &data : files) compareSkips(data, false);
+    // The library's own way to find the next restart: the marker is dropped, kept, or the file searched for another (0xd5 here).
+    for (const int found : {0xd3, 0xd4, 0xd2, 0xd6, 0xd9, 0x01}) {
+        char what[64];
+        std::snprintf(what, sizeof(what), "restart 3 was due, marker %02x found", found);
+        CompareCallbacks(ctx, what, [&](bool ours) {
+            NotingStream stream(Bytes{1, 2, 0xff, 0xd5, 3}, 0);
+            Decompressing jpeg(ctx, ours, stream.Get());
+            gLog.push_back(jpeg.Fill());
+            gLog.push_back(jpeg.Resync(found, 3));
+            jpeg.LogSource();
+            return Bytes{};
+        });
+    }
+}
 
 // The about 0x87ec26, is 0x87ef8c, open 0x87efdb and close 0x87ed09 (close of row 2 and PNG's wclose).
 DIFF_TEST(Gimex_JpegSimple, 0x87ef8c)

@@ -11,11 +11,10 @@
 #include "gz/cIGZDrawContextEngine.h"
 #include "gz/cRZCursor.h" // GetGraphicSystem
 #include "ifaces/cIGZGraphicSystem.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 
 namespace {
 
-cIGZCOM *Com() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // 32-bit wrapping arithmetic on the coordinates, as the original's.
 int32_t Add(int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b)); }
@@ -76,7 +75,7 @@ cGZDrawFontRenderer::cGZDrawFontRenderer()
       mRowHeight(0), mCurrent(), mBufferRenderer(nullptr), mContext(nullptr), mDelegating(false)
 {
     // The buffer font renderer, for the targets the atlas route does not take (its answer is not checked).
-    Com()->GetClassObject(kBufferRenderer, kIid, reinterpret_cast<void **>(&mBufferRenderer));
+    GZCOM()->GetClassObject(kBufferRenderer, kIid, reinterpret_cast<void **>(&mBufferRenderer));
 }
 
 cGZDrawFontRenderer::~cGZDrawFontRenderer()
@@ -117,15 +116,15 @@ uint32_t cGZDrawFontRenderer::Release()
     return 0;
 }
 
-bool cGZDrawFontRenderer::vf3(uint32_t) { return true; }
+bool cGZDrawFontRenderer::UnidentifiedSlot3(cIGZFont *) { return true; }
 
-bool cGZDrawFontRenderer::ReleaseFont(uint32_t font)
+bool cGZDrawFontRenderer::ReleaseFont(cIGZFont *font)
 {
     mFonts.erase(font);
     return true;
 }
 
-bool cGZDrawFontRenderer::vf9(uint32_t, uint32_t, uint32_t, uint32_t) { return true; }
+bool cGZDrawFontRenderer::UnidentifiedSlot9(uint32_t, uint32_t, uint32_t, uint32_t) { return true; }
 
 void cGZDrawFontRenderer::SetAtlasSize(uint32_t width, uint32_t height)
 {
@@ -134,7 +133,7 @@ void cGZDrawFontRenderer::SetAtlasSize(uint32_t width, uint32_t height)
     BuildAtlas();
 }
 
-bool cGZDrawFontRenderer::BeginDraw(uint32_t font, cIGZBuffer *target, uint32_t mode)
+bool cGZDrawFontRenderer::BeginDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode)
 {
     mDelegating = true;
     mOriginY = 0;
@@ -179,7 +178,7 @@ bool cGZDrawFontRenderer::BeginDraw(uint32_t font, cIGZBuffer *target, uint32_t 
     return result;
 }
 
-bool cGZDrawFontRenderer::EndDraw(uint32_t font, cIGZBuffer *target, uint32_t mode)
+bool cGZDrawFontRenderer::EndDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode)
 {
     if (mDelegating) return mBufferRenderer->EndDraw(font, target, mode);
     mCurrent = mFonts.end();
@@ -194,7 +193,7 @@ bool cGZDrawFontRenderer::EndDraw(uint32_t font, cIGZBuffer *target, uint32_t mo
     return true;
 }
 
-bool cGZDrawFontRenderer::DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count,
+bool cGZDrawFontRenderer::DrawGlyphs(cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count,
                                      uint32_t mode, const uint32_t *colours, const cGZRect *clip)
 {
     if (mDelegating) {
@@ -222,8 +221,8 @@ bool cGZDrawFontRenderer::DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontG
     mContext->PushTransform();
     if (clip) mContext->IntersectClip(clip);
     mContext->PushState();
-    mContext->vf22(3);
-    mContext->vf24(1);
+    mContext->SetBlendMode(cIGZDrawContext::kBlendAlpha);
+    mContext->SetTextureModulate(1);
 
     // Passes over the glyphs not drawn yet: each places up to 64 (found in the atlas or, once a pass found none, added
     // to it; once a pass added none either, the atlas may start over), then draws them. A pass that draws anything
@@ -274,8 +273,8 @@ bool cGZDrawFontRenderer::DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontG
     }
 
     mContext->ClearTexture();
-    mContext->vf22(0);
-    mContext->vf24(0);
+    mContext->SetBlendMode(cIGZDrawContext::kBlendNone);
+    mContext->SetTextureModulate(0);
     mContext->PopState();
     mContext->PopTransform();
     return true;
@@ -283,7 +282,7 @@ bool cGZDrawFontRenderer::DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontG
 
 void cGZDrawFontRenderer::BuildAtlas()
 {
-    cIGZCOM *const com = Com();
+    cIGZCOM *const com = GZCOM();
     if (mAtlas) {
         cIGZBuffer *const old = mAtlas;
         mAtlas = nullptr;
@@ -313,7 +312,7 @@ void cGZDrawFontRenderer::Reset()
     }
 }
 
-cGZDrawFontRenderer::Place *cGZDrawFontRenderer::AddGlyph(uint32_t font, const cGZFontGlyph *glyph, bool allowReset)
+cGZDrawFontRenderer::Place *cGZDrawFontRenderer::AddGlyph(cIGZFont *font, const cGZFontGlyph *glyph, bool allowReset)
 {
     const int32_t width = glyph->width, height = glyph->height;
     const int32_t atlasWidth = static_cast<int32_t>(mAtlas->GetWidth());
@@ -346,11 +345,14 @@ cGZDrawFontRenderer::Place *cGZDrawFontRenderer::AddGlyph(uint32_t font, const c
         const uint32_t stride = mAtlas->GetColorSurfaceStride();
         const uint32_t bytes = mAtlas->GetBytesPerPixel();
         uint8_t *const row = bits + (static_cast<uint32_t>(mCursorY) * stride + static_cast<uint32_t>(mCursorX) * bytes);
+        // A glyph larger than the room left in the atlas is cut off (the original writes past the surface).
+        const int32_t copyWidth = std::min(width, atlasWidth - mCursorX);
+        const int32_t copyHeight = std::min(height, atlasHeight - mCursorY);
         switch (mAtlas->GetBitsPerPixel()) {
-        case 8: CopyGlyph<uint8_t>(row, stride, glyph->pixels, glyph->pitch, width, height, mColorTable); break;
-        case 16: CopyGlyph<uint16_t>(row, stride, glyph->pixels, glyph->pitch, width, height, mColorTable); break;
-        case 24: CopyGlyph24(row, stride, glyph->pixels, glyph->pitch, width, height, mColorTable); break;
-        case 32: CopyGlyph<uint32_t>(row, stride, glyph->pixels, glyph->pitch, width, height, mColorTable); break;
+        case 8: CopyGlyph<uint8_t>(row, stride, glyph->pixels, glyph->pitch, copyWidth, copyHeight, mColorTable); break;
+        case 16: CopyGlyph<uint16_t>(row, stride, glyph->pixels, glyph->pitch, copyWidth, copyHeight, mColorTable); break;
+        case 24: CopyGlyph24(row, stride, glyph->pixels, glyph->pitch, copyWidth, copyHeight, mColorTable); break;
+        case 32: CopyGlyph<uint32_t>(row, stride, glyph->pixels, glyph->pitch, copyWidth, copyHeight, mColorTable); break;
         default: break; // nothing copied
         }
         mCursorX = Add(mCursorX, Add(width, 1));

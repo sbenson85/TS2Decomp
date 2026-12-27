@@ -1,19 +1,31 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "app/ReportText.h"
 
-#include "game/game.h"
+#include "game/import_slots.h"
 
 #define NOMINMAX
 #include <windows.h>
 
-#include <intrin.h>
 #include <cstring>
+#include <new>
 #include <time.h>
 
 namespace appbase {
 namespace {
 
 constexpr uint8_t kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}; // table at 0xda30ac
+
+// Calendar arithmetic. Years are counted from March, so that the leap day ends one.
+constexpr uint32_t kDaysPer400Years = 146097;
+constexpr uint32_t kDaysPer4Years = 1461;
+constexpr uint32_t kDaysPer5Months = 153; // March to July, and again August to December
+constexpr uint32_t kJulianDayBeforeMarchYear0 = 1721119;
+
+constexpr uint32_t kSecondsPerMinute = 60;
+constexpr uint32_t kMinutesPerHour = 60;
+constexpr uint32_t kHoursPerDay = 24;
+constexpr uint32_t kSecondsPerHour = kMinutesPerHour * kSecondsPerMinute;
+constexpr uint32_t kSecondsPerDay = kHoursPerDay * kSecondsPerHour;
 
 // Format strings of cRZDate::Format (rdata at 0xda3128, 0xda3134, 0xda3140, 0xda314c, 0xda3158).
 const char kFormatSlash[] = "%u/%u/%4u";
@@ -59,50 +71,35 @@ uint32_t __cdecl cRZDate::ToJulianDay(uint32_t month, uint32_t day, uint32_t yea
     uint32_t y = month <= 2 ? year - 1 : year;
     uint32_t century = y / 100;
     uint32_t inCentury = y - century * 100;
-    uint32_t monthTerm = ((month > 2 ? 0xfffff8d4u : 0u) + 0x563 + month * 0x99) / 5;
-    return monthTerm + 0x1a431f + ((inCentury * 0x5b5) >> 2) + day + ((century * 0x23ab1) >> 2);
+    uint32_t monthsSinceMarch = month > 2 ? month - 3 : month + 9;
+    uint32_t daysBeforeMonth = (monthsSinceMarch * kDaysPer5Months + 2) / 5;
+    return daysBeforeMonth + kJulianDayBeforeMarchYear0 + ((inCentury * kDaysPer4Years) >> 2) + day
+           + ((century * kDaysPer400Years) >> 2);
 }
 
-cRZDate *cRZDate::Copy(const cRZDate *other)
+cRZDate::cRZDate(const cRZDate &other)
+    : julianDay(other.julianDay)
 {
-    vtable = GameAddress<void>(kVTable);
-    julianDay = other->julianDay;
-    return this;
 }
 
-cRZDate *cRZDate::ConstructDays(uint32_t days, uint32_t year)
+cRZDate::cRZDate(uint32_t days, uint32_t year)
 {
-    vtable = GameAddress<void>(kVTable);
     Set(days, year);
-    return this;
 }
 
-cRZDate *cRZDate::ConstructDate(uint32_t month, uint32_t day, uint32_t year)
+cRZDate::cRZDate(uint32_t month, uint32_t day, uint32_t year)
+    : julianDay(ToJulianDay(month, day, year))
 {
-    vtable = GameAddress<void>(kVTable);
-    julianDay = ToJulianDay(month, day, year);
-    return this;
 }
 
-cRZDate *cRZDate::ConstructToday()
+cRZDate::cRZDate()
+    : julianDay(0) // ORIGINAL-BUG: 0x1b96f1, see the header
 {
-    vtable = GameAddress<void>(kVTable);
-    // The original keeps the low half of time(0) in a 32-bit local and gives localtime its address,
-    // which reads 64 bits: the next four bytes on its stack are the saved frame pointer.
-    struct {
-        uint32_t low;
-        uint32_t high;
-    } slot;
-    slot.low = static_cast<uint32_t>(_time64(nullptr));
-    slot.high = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(_AddressOfReturnAddress())) - 4;
-    __time64_t value;
-    static_assert(sizeof(slot) == sizeof(value), "time slot");
-    std::memcpy(&value, &slot, sizeof(value));
-    struct tm local;
-    _localtime64_s(&local, &value);
-    julianDay = ToJulianDay(local.tm_mon + 1, local.tm_mday, local.tm_year + 0x76c);
-    return this;
 }
+
+void cRZDate::UnidentifiedSlot0(uint32_t, uint32_t) {}
+
+void cRZDate::UnidentifiedSlot1(uint32_t, uint32_t) {}
 
 void cRZDate::Set(uint32_t days, uint32_t year)
 {
@@ -112,17 +109,16 @@ void cRZDate::Set(uint32_t days, uint32_t year)
 
 void cRZDate::Decompose(uint32_t *month, uint32_t *day, uint32_t *year) const
 {
-    uint32_t esi = julianDay * 4 - 0x690c7c;
-    uint32_t quad = (esi - 1) / 0x23ab1;
-    esi -= quad * 0x23ab1;
-    esi = (esi - 1) & 0xfffffffc;
-    uint32_t block = (esi + 3) / 0x5b5;
-    esi -= block * 0x5b5;
-    esi = ((esi + 7) >> 2) * 5;
-    uint32_t m = (esi - 3) / 0x99;
-    esi -= m * 0x99;
-    *day = (esi + 2) / 5;
-    uint32_t y = quad * 100 + block;
+    // All unsigned, in quarter days for the centuries and years and in fifths of a day for the months.
+    const uint32_t quarterDays = (julianDay - kJulianDayBeforeMarchYear0) * 4 - 1;
+    const uint32_t century = quarterDays / kDaysPer400Years;
+    const uint32_t quarterDaysInCentury = (quarterDays - century * kDaysPer400Years) | 3;
+    const uint32_t yearInCentury = quarterDaysInCentury / kDaysPer4Years;
+    const uint32_t dayOfYear = (quarterDaysInCentury - yearInCentury * kDaysPer4Years + 4) / 4; // 1 is 1 March
+    const uint32_t fifths = dayOfYear * 5 - 3;
+    uint32_t m = fifths / kDaysPer5Months; // 0 is March
+    *day = (fifths - m * kDaysPer5Months + 5) / 5;
+    uint32_t y = century * 100 + yearInCentury;
     if (m < 10) {
         m += 3;
     } else {
@@ -159,15 +155,15 @@ uint32_t cRZDate::GetWeekday() const
     return ((julianDay + 1) % 7 + 6) % 7 + 1;
 }
 
-cRZDate *cRZDate::GetPreviousWeekday(cRZDate *out, uint32_t weekday) const
+cRZDate cRZDate::GetPreviousWeekday(uint32_t weekday) const
 {
     uint32_t target = weekday - 1;
     uint32_t current = GetWeekday() - 1;
     uint32_t back = current - target;
     if (!(target <= current)) back += 7;
-    out->vtable = GameAddress<void>(kVTable);
-    out->julianDay = julianDay - back;
-    return out;
+    cRZDate result(*this);
+    result.julianDay = julianDay - back;
+    return result;
 }
 
 void cRZDate::Format(cIGZString *out, int32_t format) const
@@ -205,106 +201,82 @@ void cRZDate::Format(cIGZString *out, int32_t format) const
 
 // ---- cRZTime ----
 
-cRZTime *__cdecl cRZTime::FromDate(cRZTime *out, const cRZDate *date, uint32_t hours)
+cRZTime __cdecl cRZTime::FromDate(const cRZDate &date, uint32_t hours)
 {
-    out->seconds = ((date->julianDay - cRZDate::kEpochDay) * 24 + hours) * 0xe10 + static_cast<uint32_t>(TimeZone());
-    return out;
+    return cRZTime(((date.julianDay - cRZDate::kEpochDay) * kHoursPerDay + hours) * kSecondsPerHour + static_cast<uint32_t>(TimeZone()));
 }
 
-cRZTime *__cdecl cRZTime::DaylightStart(cRZTime *out, uint32_t year)
+cRZTime __cdecl cRZTime::DaylightStart(uint32_t year)
 {
-    cRZDate base, result;
-    base.ConstructDate(4, 8, year);
-    const cRZDate *date;
-    if (year == 0x7b6) {
-        date = result.ConstructDate(1, 6, 0x7b6);
-    } else if (year == 0x7b7) {
-        date = result.ConstructDate(2, 0x17, 0x7b7);
-    } else {
-        date = base.GetPreviousWeekday(&result, 7);
-    }
-    FromDate(out, date, 2);
-    return out;
+    if (year == 1974) return FromDate(cRZDate(1, 6, 1974), 2);
+    if (year == 1975) return FromDate(cRZDate(2, 23, 1975), 2);
+    return FromDate(cRZDate(4, 8, year).GetPreviousWeekday(7), 2);
 }
 
-cRZTime *__cdecl cRZTime::DaylightEnd(cRZTime *out, uint32_t year)
+cRZTime __cdecl cRZTime::DaylightEnd(uint32_t year)
 {
-    cRZDate base, result;
-    base.ConstructDate(10, 0x1f, year);
-    FromDate(out, base.GetPreviousWeekday(&result, 7), 1);
-    return out;
+    return FromDate(cRZDate(10, 31, year).GetPreviousWeekday(7), 1);
 }
 
-cRZTime *cRZTime::Construct(const cRZDate *date, uint32_t hour, uint32_t minute, uint32_t second)
+cRZTime::cRZTime(const cRZDate &date, uint32_t hour, uint32_t minute, uint32_t second)
 {
-    if (date->julianDay == 0) {
+    if (date.julianDay == 0) {
         seconds = 0;
-        return this;
+        return;
     }
-    uint32_t value = (((date->julianDay - cRZDate::kEpochDay) * 24 + hour) * 0x3c + minute) * 0x3c + second - 0xe10;
+    uint32_t value = (((date.julianDay - cRZDate::kEpochDay) * kHoursPerDay + hour) * kMinutesPerHour + minute) * kSecondsPerMinute
+                     + second - kSecondsPerHour;
     seconds = value;
     if (value != 0) seconds += static_cast<uint32_t>(TimeZone());
     uint32_t first = IsDaylightSaving();
-    seconds += 0xe10;
+    seconds += kSecondsPerHour;
     if (first) {
-        if (IsDaylightSaving()) seconds -= 0xe10;
+        if (IsDaylightSaving()) seconds -= kSecondsPerHour;
     } else {
         if (IsDaylightSaving()) seconds = 0;
     }
-    return this;
 }
 
-cRZTime *cRZTime::ConstructNow()
+cRZTime::cRZTime()
 {
     __time64_t now;
     _time64(&now);
     struct tm local;
     _localtime64_s(&local, &now);
-    cRZDate date;
-    date.ConstructDate(local.tm_mon + 1, local.tm_mday, local.tm_year + 0x76c);
-    cRZTime built;
-    built.Construct(&date, local.tm_hour, local.tm_min, local.tm_sec);
-    seconds = built.seconds;
-    return this;
+    const cRZDate date(local.tm_mon + 1, local.tm_mday, local.tm_year + 1900);
+    seconds = cRZTime(date, local.tm_hour, local.tm_min, local.tm_sec).seconds;
 }
 
 uint32_t cRZTime::IsDaylightSaving() const
 {
     if (DaylightFlag() == 0) return 0;
-    cRZDate date;
-    date.ConstructDays(seconds / 0x15180, 0);
-    uint32_t year = date.GetYear();
-    cRZTime start, end;
-    if (seconds < DaylightStart(&start, year)->seconds) return 0;
-    if (seconds >= DaylightEnd(&end, year)->seconds) return 0;
+    const uint32_t year = cRZDate(seconds / kSecondsPerDay, 0).GetYear();
+    if (seconds < DaylightStart(year).seconds) return 0;
+    if (seconds >= DaylightEnd(year).seconds) return 0;
     return 1;
 }
 
 uint32_t cRZTime::LocalSeconds() const
 {
     uint32_t shifted = seconds - static_cast<uint32_t>(TimeZone());
-    cRZTime moved;
-    moved.seconds = shifted;
-    return moved.IsDaylightSaving() == 0 ? shifted : shifted + 0xe10;
+    return cRZTime(shifted).IsDaylightSaving() == 0 ? shifted : shifted + kSecondsPerHour;
 }
 
 uint32_t cRZTime::GetHour() const
 {
-    return LocalSeconds() % 0x15180 / 0xe10;
+    return LocalSeconds() % kSecondsPerDay / kSecondsPerHour;
 }
 
 uint32_t cRZTime::GetMinute() const
 {
-    return LocalSeconds() % 0xe10 / 0x3c;
+    return LocalSeconds() % kSecondsPerHour / kSecondsPerMinute;
 }
 
 uint32_t __cdecl SecondsSinceGuidEpoch()
 {
-    cRZDate origin, today;
-    origin.ConstructDate(2, 2, 0x7cd);
-    today.ConstructToday();
-    cRZTime now;
-    now.ConstructNow();
+    const cRZDate origin(2, 2, 1997);
+    const cRZDate today;
+    const cRZTime now;
     uint32_t days = today.julianDay - origin.julianDay;
     uint32_t minutes = (now.GetHour() + days * 0x18) * 0x3c + now.GetMinute();
     return minutes * 0x3c + now.seconds % 0x3c;
@@ -314,12 +286,7 @@ uint32_t __cdecl SecondsSinceGuidEpoch()
 
 namespace {
 
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114, kIatFormatMessageA = 0xd9a134;
-
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
+constexpr IatSlot kIatGetModuleHandleA = &ts2_rva_d9a114, kIatFormatMessageA = &ts2_rva_d9a134;
 
 const char *ExceptionCodeName(uint32_t code)
 {
@@ -360,10 +327,40 @@ void __stdcall DescribeExceptionCode(uint32_t code, cRZString *out)
     }
     char text[0x200];
     std::memset(text, 0, sizeof(text));
-    void *module = Import<void *(WINAPI *)(const char *)>(kIatGetModuleHandleA)("NTDLL.DLL");
-    Import<DWORD(WINAPI *)(DWORD, const void *, DWORD, DWORD, char *, DWORD, void *)>(kIatFormatMessageA)(0xa00, module, code, 0, text, 0x1ff, nullptr);
+    void *module = ImportSlot<void *(WINAPI *)(const char *), kIatGetModuleHandleA>()("NTDLL.DLL");
+    ImportSlot<DWORD(WINAPI *)(DWORD, const void *, DWORD, DWORD, char *, DWORD, void *), kIatFormatMessageA>()(
+        0xa00, module, code, 0, text, 0x1ff, nullptr);
     text[0x1ff] = 0;
     out->mString.assign(text, std::strlen(text));
 }
+
+// ---- hook entry points ----
+
+cRZDate *__fastcall cRZDateAdapters::Copy(void *memory, void *, const cRZDate &other) { return ::new (memory) cRZDate(other); }
+
+cRZDate *__fastcall cRZDateAdapters::FromDays(void *memory, void *, uint32_t days, uint32_t year)
+{
+    return ::new (memory) cRZDate(days, year);
+}
+
+cRZDate *__fastcall cRZDateAdapters::FromDate(void *memory, void *, uint32_t month, uint32_t day, uint32_t year)
+{
+    return ::new (memory) cRZDate(month, day, year);
+}
+
+cRZDate *__fastcall cRZDateAdapters::Today(void *memory, void *) { return ::new (memory) cRZDate(); }
+
+void __fastcall cRZDateAdapters::Format(const cRZDate *date, void *, cIGZString *out, int32_t format)
+{
+    date->cRZDate::Format(out, format);
+}
+
+cRZTime *__fastcall cRZTimeAdapters::FromParts(void *memory, void *, const cRZDate &date, uint32_t hour, uint32_t minute,
+                                               uint32_t second)
+{
+    return ::new (memory) cRZTime(date, hour, minute, second);
+}
+
+cRZTime *__fastcall cRZTimeAdapters::Now(void *memory, void *) { return ::new (memory) cRZTime(); }
 
 } // namespace appbase

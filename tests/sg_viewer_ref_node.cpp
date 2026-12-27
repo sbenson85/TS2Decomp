@@ -17,9 +17,9 @@
 //   0xa69a30 vf7 SetAttribute, 0xa689a0 vf10 GetAttribute, 0xa687d0 vf12 GetEventCount, 0xa64f20 vf13 GetEventIds,
 //   0xa696c0 vf25 IsKindOf, 0xa68650 vf70 IsEverywhere, 0xa64c60 vf82 Draw, 0xa64c30 vf83 Cull,
 //   0xa69550 vf92 SetExplicit, 0xa69570 vf93 SetTextures, 0xa695a0 vf94 SetTexture, 0xa695b0 vf95 SetTextureByName,
-//   0xa69370 vf96 SetSurfaces, 0xa69530 vf99 SetRefA8, 0xa69540 vf100 SetRefA4, 0xa695f0 vf101 SetBoundAndPlane,
+//   0xa69370 vf96 SetSurfaces, 0xa69530 vf99 SetStrategyState, 0xa69540 vf100 SetRenderStrategy, 0xa695f0 vf101 SetBoundAndPlane,
 //   0xa695e0 vf102 SetBound, 0xa68820 vf105 GetTextureCount, 0xa68ff0 vf106 GetTexture,
-//   0xa68fe0 vf107 GetTextureRef94, 0xa69020 vf108 the texture handle, 0xa69010 vf109 GetHandleTexture,
+//   0xa68fe0 vf107 GetTextureDepthSurface, 0xa69020 vf108 the texture handle, 0xa69010 vf109 GetHandleTexture,
 //   0xa68fc0 vf110 GetTargetSize, 0xa656d0 vf111 GetColorSurface, 0xa656c0 vf112 GetDepthSurface,
 //   0xa69000 vf113 IsDeviceViewMode, 0xa656e0 vf114 UsesDeviceTargets, 0xa68fa0 vf116 the +0xa8 reference,
 //   0xa68fb0 vf117 GetRenderStrategy, 0xa68f90 vf123 Render, 0xa694a0 vf124 ResizeEntries,
@@ -46,6 +46,7 @@
 #include "sg_transform_pilot.h"
 #include "sg_viewer_ref_fx.h"
 #include "sg_viewer_ref_tape.h"
+#include "fp_mode_draw.h"
 #include "sgfx.h"
 #include "ts_services_fixture.h"
 
@@ -53,11 +54,13 @@
 #include "sg/cTransformNode.h"
 #include "sg/cViewerRefNode.h"
 #include "sg/cViewer_LEGACY.h"
+#include "word_ptr.h"
 
 #include <array>
 #include <bit>
 #include <cstring>
 #include <malloc.h>
+#include <optional>
 #include <random>
 
 namespace {
@@ -486,7 +489,7 @@ void OperateEntries(unsigned op, cICompositionTreeNode *n, std::mt19937 &rng)
         const uint32_t extra = count ? rng() % count : rng() % 4;
         drawfx::Note("set", {id, extra});
         if (rng() % 2) n->SetFlag(12, false);
-        n->SetAttribute(id, extra, P(&v));
+        n->SetAttribute(id, extra, AsPtr(&v));
         drawfx::Note("flags", n->GetFlags());
         break;
     }
@@ -500,7 +503,7 @@ void OperateEntries(unsigned op, cICompositionTreeNode *n, std::mt19937 &rng)
         cAttributeValue v{0x5a5a5a5a, {}};
         for (float &f : v.mValues) f = -7.5f;
         const uint32_t extra = count ? rng() % count : rng() % 4;
-        n->GetAttribute(P(&v), id, extra);
+        n->GetAttribute(AsPtr(&v), id, extra);
         drawfx::Note("get", {id, extra});
         NoteAttribute("attribute", v);
         break;
@@ -559,7 +562,7 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         const uint32_t ids[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[1], sgfx::kRegistryIds[2], kFov, kNearFar,
                                 uint32_t(rng())};
         const nGZEvent::cEventAttribute a = n->GetEventAttribute(ids[rng() % 6]);
-        drawfx::Note("attribute", {a.mId, a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("attribute", {a.mId, a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         sgfx::NoteText("attribute name", a.mName ? a.mName : "(null)");
         break;
     }
@@ -586,17 +589,17 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         break;
     }
     case 7: { // 87-90, 97, 98
-        if (rng() % 2) s->Slot90(uint32_t(rng()));
-        if (rng() % 2) s->Slot97(uint32_t(rng()));
+        if (rng() % 2) s->SetDrawFrame(uint32_t(rng()));
+        if (rng() % 2) s->SetRenderType(uint32_t(rng()));
         if (rng() % 2) s->SetLayerTagMatch(uint32_t(rng()));
         Words(n)[29] = rng() % 2 ? 0x7fffffffu : uint32_t(rng());
-        drawfx::Note("words", {uint32_t(s->GetLayerTagMatch()), s->Slot88(), s->Slot89(), s->GetRenderType(), s->Slot120()});
+        drawfx::Note("words", {uint32_t(s->GetLayerTagMatch()), s->GetDetailLimit(), s->GetDrawFrame(), s->GetRenderType(), s->GetPlaneFlags()});
         break;
     }
     case 8: { // 91 / 104
         if (rng() % 2) {
             cViewerClearInfo info{uint32_t(rng() % 4), {Any(rng), Any(rng), Any(rng), Any(rng)}, Any(rng), uint32_t(rng())};
-            s->Slot91(&info);
+            s->SetClearInfo(&info);
         }
         cViewerClearInfo out;
         std::memset(&out, 0x5c, sizeof out);
@@ -610,25 +613,26 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
     }
     case 9: { // 99, 100, 103 and their getters
         cIGZUnknown *const pick[] = {nullptr, Held(rng() % 12), Held(rng() % 12)};
-        if (rng() % 2) s->Slot99(pick[rng() % 3]);
-        if (rng() % 2) s->Slot100(pick[rng() % 3]);
-        if (rng() % 2) s->Slot103(pick[rng() % 3]);
-        drawfx::Note("refs", {drawfx::Norm(P(s->Slot116())), drawfx::Norm(P(s->GetRenderStrategy())),
-                              drawfx::Norm(s->GetTextureMode()), drawfx::Norm(P(s->GetFrameCacheHolder()))});
+        if (rng() % 2) s->SetStrategyState(pick[rng() % 3]);
+        if (rng() % 2) s->SetRenderStrategy(pick[rng() % 3]);
+        if (rng() % 2) s->SetVisibilityFilter(pick[rng() % 3]);
+        drawfx::Note("refs", {drawfx::Norm(P(s->GetStrategyState())), drawfx::Norm(P(s->GetRenderStrategy())),
+                              drawfx::Norm(P(s->GetVisibilityFilter())), drawfx::Norm(P(s->GetFrameCacheHolder()))});
         break;
     }
     case 10: { // the textures 92-96
         const unsigned which = rng() % 5;
         drawfx::Note("texture", which);
-        if (which == 0) s->Slot92(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+        if (which == 0) s->SetExplicitTexture(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
         if (which == 1) {
             cIGZUnknown *textures[4];
             for (cIGZUnknown *&t : textures) t = rng() % 4 ? Held(rng() % 12) : nullptr;
-            s->Slot93(rng() % 5, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+            s->SetTextures(rng() % 5, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
         }
-        if (which == 2) s->Slot94(rng() % 3 ? 1 + rng() % 9 : 0xffffffffu);
-        if (which == 3) s->Slot95(rng() % 4 ? (rng() % 2 ? "xnone" : "target") : nullptr, rng() % 2);
-        if (which == 4) s->Slot96(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 3 ? Held(rng() % 12) : nullptr);
+        if (which == 2) s->SetTexture(rng() % 3 ? 1 + rng() % 9 : 0xffffffffu);
+        if (which == 3) s->SetTextureByName(rng() % 4 ? (rng() % 2 ? "xnone" : "target") : nullptr,
+                                       rng() % 2 ? reinterpret_cast<cIGZUnknown *>(uintptr_t(1)) : nullptr);
+        if (which == 4) s->SetSurfaces(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 3 ? Held(rng() % 12) : nullptr);
         break;
     }
     case 11: { // the texture getters 105-114 (but where the original dereferences null: see TargetSafe, HandleSafe)
@@ -640,10 +644,10 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         if (HandleSafe(n))
             drawfx::Note("handle textures",
                          {s->GetTextureCount(), drawfx::Norm(P(s->GetTexture(int32_t(rng() % 4)))),
-                          drawfx::Norm(P(s->GetTextureRef94()))});
-        drawfx::Note("textures", {s->Slot108(), drawfx::Norm(P(s->GetHandleTexture())),
+                          drawfx::Norm(P(s->GetTextureDepthSurface()))});
+        drawfx::Note("textures", {s->GetTextureHandle(), drawfx::Norm(P(s->GetHandleTexture())),
                                   drawfx::Norm(P(s->GetColorSurface())), drawfx::Norm(P(s->GetDepthSurface())),
-                                  uint8_t(s->Slot113()), uint8_t(s->Slot114())});
+                                  uint8_t(s->IsDeviceViewMode()), uint8_t(s->UsesDeviceTargets())});
         break;
     }
     case 12: { // the bound 101 / 102 and its getters 118-120 (the event service is there: see sg_viewer_ref_fx.h)
@@ -651,12 +655,12 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         if (rng() % 2) {
             float plane[4];
             for (float &f : plane) f = Any(rng);
-            s->Slot101(bound, plane, uint32_t(rng()));
+            s->SetBoundAndPlane(bound, plane, uint32_t(rng()));
         } else {
-            s->Slot102(bound);
+            s->SetBound(bound);
         }
-        const float *plane = s->Slot119();
-        drawfx::Note("bound", {drawfx::Norm(P(s->Slot118())), s->Slot120(), std::bit_cast<uint32_t>(plane[0]),
+        const float *plane = s->GetPlane();
+        drawfx::Note("bound", {drawfx::Norm(P(s->GetBound())), s->GetPlaneFlags(), std::bit_cast<uint32_t>(plane[0]),
                                std::bit_cast<uint32_t>(plane[3])});
         break;
     }
@@ -677,7 +681,7 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         body.mTargetEvent = targetEvents[rng() % 3];
         drawfx::Note("event", {type, body.mDisconnected, uint8_t(P(body.mTarget) == P(n) ? 1 : 0), body.mTargetEvent});
         if (op == 24) {
-            n->OnEvent(type, uint32_t(rng()), &body, rng() % 4 ? P(&svx::gVw.bound) : P(&svx::gVw.dev));
+            n->OnEvent(type, uint32_t(rng()), &body, AsPtr(rng() % 4 ? P(&svx::gVw.bound) : P(&svx::gVw.dev)));
         } else if (rng() % 2) {
             // Sometimes this node is its parent's held bound (base Impl +0xac): the parent's OnEvent then knows the
             // sender. Planted for the call only.
@@ -701,7 +705,7 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
             if (rng() % 2) w.manager.Listen(ns[rng() % ns.count], type, w.listener, 0x500 + rng() % 4);
             drawfx::Note("asked", uint8_t(n->AskListeners(type, uint32_t(rng()), &body)));
         }
-        drawfx::Note("after", {drawfx::Norm(P(s->Slot118())), n->GetFlags()});
+        drawfx::Note("after", {drawfx::Norm(P(s->GetBound())), n->GetFlags()});
         break;
     }
     case 26: { // the bound slots 71-75 (the held bound answers; with none, the node's own box)
@@ -715,7 +719,7 @@ void OperateSlots(difftest::Context &ctx, int k, std::mt19937 &rng)
         drawfx::gLog.push_back(std::move(c));
         float t = rng() % 4 ? 0.5f * float(rng() % 13) : 3.0e38f;
         const bool hit = s->FirstHitLinear(&t, nullptr);
-        drawfx::Note("bound slots", {uint8_t(s->IntersectsBound(uint32_t(rng()), uint32_t(rng()))),
+        drawfx::Note("bound slots", {uint8_t(s->IntersectsBound(AsPtr(rng()), AsPtr(rng()))),
                                      uint8_t(s->IntersectsLinear(nullptr)), uint8_t(hit), std::bit_cast<uint32_t>(t)});
         break;
     }
@@ -761,6 +765,9 @@ void OperateView(difftest::Context &ctx, int k, std::mt19937 &rng)
     if (rng() % 3 == 0) point[2] = Fraction(rng);
     float out[16];
     std::memset(out, 0x5c, sizeof out);
+    // The transforms (ops 3-6) under drawn x87 and MXCSR modes apart (lane 261121c): the original divides on SSE.
+    std::optional<fpmode::Draw> modes;
+    if (op >= 3 && op <= 6) modes.emplace(rng);
     switch (op) {
     case 0: { // 139
         const cViewerRefEntry *e = s->GetEntry(index);
@@ -790,7 +797,7 @@ void OperateView(difftest::Context &ctx, int k, std::mt19937 &rng)
     case 9:
     case 10: { // 83
         Parented parented(n);
-        s->Slot83(&gView, reinterpret_cast<void *>(uintptr_t(rng())));
+        s->DrawInPass(&gView, uint32_t(rng()));
         break;
     }
     case 11: { // 82
@@ -893,8 +900,8 @@ void NoteIterator(const char *label, cIArrayAttributeEntryIterator *it, bool ful
     const uint32_t *words = reinterpret_cast<const uint32_t *>(it);
     drawfx::Note(label, {full ? drawfx::Norm(P(it)) : 0u, words[1], full ? words[2] : 0u});
     const cArrayAttributeEntryName name = it->Get();
-    sgfx::NoteText("group", name.mWord0 ? reinterpret_cast<const char *>(uintptr_t(name.mWord0)) : "(null)");
-    sgfx::NoteText("name", name.mWord1 ? reinterpret_cast<const char *>(uintptr_t(name.mWord1)) : "(null)");
+    sgfx::NoteText("group", name.mGroup ? name.mGroup : "(null)");
+    sgfx::NoteText("name", name.mName ? name.mName : "(null)");
 }
 
 void OperateNames(difftest::Context &ctx, int k, NamePool &pool, std::mt19937 &rng)
@@ -917,7 +924,7 @@ void OperateNames(difftest::Context &ctx, int k, NamePool &pool, std::mt19937 &r
                            uint8_t(range.mCurrent->IsEqual(end))});
     for (int step = 0; step < 4 && !range.mCurrent->IsEqual(end); ++step) {
         const cArrayAttributeEntryName name = range.mCurrent->Get();
-        drawfx::Note("walked", {uint32_t(name.mWord0 != 0), uint32_t(name.mWord1 != 0)});
+        drawfx::Note("walked", {uint32_t(name.mGroup != 0), uint32_t(name.mName != 0)});
         range.mCurrent->Next();
     }
     NoteIterator("walked to", range.mCurrent, full);
@@ -926,7 +933,7 @@ void OperateNames(difftest::Context &ctx, int k, NamePool &pool, std::mt19937 &r
     range.mCurrent->Advance(int32_t(rng() % 5) - 2);
     drawfx::Note("advanced", {uint8_t(range.mCurrent->IsEqual(begin)), uint8_t(range.mCurrent->IsEqual(end))});
     const cArrayAttributeEntryName at = range.mCurrent->At(int32_t(rng()));
-    drawfx::Note("at", {uint32_t(at.mWord0 != 0), uint32_t(at.mWord1 != 0)});
+    drawfx::Note("at", {uint32_t(at.mGroup != 0), uint32_t(at.mName != 0)});
     cIArrayAttributeEntryIterator *const clone = range.mEnd->Clone();
     NoteIterator("clone", clone, full);
     pool.Note();
@@ -949,18 +956,18 @@ void GiveBase(cICompositionTreeNode *n, std::mt19937 &rng)
     if (rng() % 2) {
         cIGZUnknown *textures[4];
         for (cIGZUnknown *&t : textures) t = rng() % 4 ? Held(rng() % 12) : nullptr;
-        s->Slot93(1 + rng() % 4, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+        s->SetTextures(1 + rng() % 4, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
     } else if (rng() % 2) {
-        s->Slot94(1 + rng() % 9);
+        s->SetTexture(1 + rng() % 9);
     }
-    if (rng() % 2) s->Slot96(Held(rng() % 12), rng() % 2 ? Held(rng() % 12) : nullptr);
-    if (rng() % 2) s->Slot103(Held(rng() % 12));
-    if (rng() % 2) s->Slot97(uint32_t(rng()));
+    if (rng() % 2) s->SetSurfaces(Held(rng() % 12), rng() % 2 ? Held(rng() % 12) : nullptr);
+    if (rng() % 2) s->SetVisibilityFilter(Held(rng() % 12));
+    if (rng() % 2) s->SetRenderType(uint32_t(rng()));
     if (rng() % 2) s->SetLayerTagMatch(uint32_t(rng()));
     if (rng() % 2) {
         float plane[4];
         for (float &f : plane) f = Any(rng);
-        s->Slot101(rng() % 3 ? reinterpret_cast<cIBoundedNode *>(&svx::gVw.bound) : nullptr, plane, uint32_t(rng()));
+        s->SetBoundAndPlane(rng() % 3 ? reinterpret_cast<cIBoundedNode *>(&svx::gVw.bound) : nullptr, plane, uint32_t(rng()));
     }
 }
 
@@ -1153,6 +1160,51 @@ DIFF_TEST(SG_ViewerRefNode_Slots, 0xa688e0)
         GiveEntries(rng);
         NoteNodes("built");
         for (int k = 0; k < 40; ++k) OperateSlots(ctx, k, rng);
+        NoteNodes("after");
+        ReleaseAll();
+    });
+    w.manager.Drop();
+}
+
+// The composition level's OnEvent (vf3 0xa66110: the behaviour's 0xa660d0, then the composition Impl's 0xa38160), which
+// only the template-level vtables hold (the node's own slot 3 is 0xa66150): called directly on each side, the game's
+// body on the game's node and ours qualified on ours, with the events of Slots op 24. Listeners are connected to and
+// disconnected from the nodes between events (through the nodes, so the manager holds them under the behaviour face):
+// the behaviour's half flips the active bit when the node's connections no longer agree with it.
+DIFF_TEST(SG_ViewerRefNode_TreeOnEvent, 0xa66110)
+{
+    using Tree = cCompositionTreeNodeT<cIViewerRefNode, cViewerRefNodeImpl, cViewerRefNodeBehaviorTraits>;
+    using GameOnEvent = void(__thiscall *)(void *, uint32_t, uint32_t, void *, cIGZUnknown *);
+    Scopes scopes;
+    sgfx::CheckSides(ctx, "tree on event", 64, Build, [&](bool original, std::mt19937 &rng) {
+        MakeTree(ctx, original, rng);
+        NoteNodes("built");
+        for (int k = 0; k < 12; ++k) {
+            cICompositionTreeNode *const n = w.nodes[rng() % w.nodes.count];
+            const unsigned link = rng() % 3;
+            const uint32_t linkEvent = 0x500 + rng() % 2;
+            if (link == 0) n->Connect(linkEvent, reinterpret_cast<cIGZUnknown *>(&w.listener), 0x600);
+            if (link == 1) n->Disconnect(linkEvent, reinterpret_cast<cIGZUnknown *>(&w.listener), 0x600);
+            drawfx::Note("link", {link, linkEvent, n->IsActive()});
+            const uint32_t types[] = {0xa884a15, nGZEvent::cConnectionChangedEvent::kType,
+                                      cBoundedNodeImpl::kBoundChangedEvent, 0x12345678};
+            const uint32_t type = types[rng() % 4];
+            nGZEvent::cConnectionChangedEvent body{};
+            body.mDisconnected = rng() % 4 ? 1 : uint32_t(rng() % 3);
+            cICompositionTreeNode *const other = w.nodes[rng() % w.nodes.count];
+            body.mTarget = reinterpret_cast<nGZEvent::cIAbstractBehaviorType *>(rng() % 4 ? P(other) : P(&svx::gVw.dev));
+            body.mTargetEvent = rng() % 2 ? 0xa884a15 : 7;
+            cIGZUnknown *const sender = AsPtr(rng() % 2 ? P(other) : P(&svx::gVw.dev));
+            const uint32_t arg1 = uint32_t(rng());
+            drawfx::Note("event", {type, body.mDisconnected, drawfx::Norm(P(body.mTarget)), body.mTargetEvent,
+                                   drawfx::Norm(P(sender))});
+            if (original)
+                ctx.Original<GameOnEvent>(0xa66110)(n, type, arg1, &body, sender);
+            else
+                static_cast<cViewerRefNode *>(As(n))->Tree::OnEvent(type, arg1, &body, sender);
+            drawfx::Note("active", {n->IsActive(), CountOf(n)});
+            drawfx::Note("listened", uint8_t(w.manager->HasConnectionsTo(reinterpret_cast<cIGZUnknown *>(&w.listener))));
+        }
         NoteNodes("after");
         ReleaseAll();
     });

@@ -42,6 +42,8 @@ void *__cdecl GameNew(size_t n) { return ::operator new(n); }
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 
 uint8_t *gService;
+// The side running (our cRZString constructors store our table, the original's the game's: tests/vt_pairs.h).
+bool gOurSide;
 
 uint32_t ClassObject(Obj *, uint32_t *a)
 {
@@ -57,7 +59,8 @@ uint32_t NodeAddId(Obj *, uint32_t *a)
 {
     const auto *name = reinterpret_cast<const cIGZString *>(uintptr_t(a[0]));
     Ev(0xadd1d);
-    Ev(*reinterpret_cast<const uint32_t *>(name) == P(GameAddress<void>(cRZString::kVTable)));
+    Ev(vtpair::IsTableOf(vtpair::WordAt(name), gOurSide ? vtpair::Side::Ours : vtpair::Side::Original,
+                         cRZString::kVTable));
     const uint32_t n = name->Strlen();
     Ev(n);
     const char *text = name->Data();
@@ -97,6 +100,7 @@ DIFF_TEST(UIScript_ReadNode, 0x85bc39)
             void *memory = ::operator new(Sys::kSize);
             std::memset(memory, 0xc5, Sys::kSize);
             gService = static_cast<uint8_t *>(memory);
+            gOurSide = side != 0;
             if (side)
                 ::new (memory) Sys;
             else

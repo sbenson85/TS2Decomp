@@ -10,13 +10,16 @@
 #include "game/game.h"
 #include "game/import_slots.h"
 #include "game/original.h"
-#include "rz/RZMemory.h"
 #include "game/vtable.h"
+#include "rz/RZMemory.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "gz/cIGZString.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 #include <new>
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cIGZVariant.h"
 
 namespace nGZGraphic4 {
 
@@ -30,6 +33,10 @@ constexpr uint32_t kGraphicSystemDXId = 0x85522803, kGraphicSystemDXIid = 0xa552
 // PostWindowMessage's message: type 0x8006 with at least three words (its slot 108: Msg, wParam, lParam).
 constexpr uint32_t kWindowMessageType = 0x8006;
 
+cGZMessagePool &CanvasMessagePool() { return ts2_rva_feb660; }
+cGZMessagePool &MouseMessagePool() { return ts2_rva_feb670; }
+cGZMessagePool &KeyMessagePool() { return ts2_rva_feb680; }
+void *&HwndCell() { return ts2_rva_10c9570; }
 constexpr IatSlot kIatSetWindowPos = &ts2_rva_d9a510, kIatPostMessageA = &ts2_rva_d9a570;
 constexpr UINT kSetRectFlags = SWP_NOZORDER | SWP_NOACTIVATE; // 0x14
 
@@ -38,13 +45,13 @@ constexpr uint32_t kDeleteFlag = 1, kNoFreeFlag = 4;
 
 // A framework service fetched into a counted member (the original's RZAutoRef assignment: the new one counted, stored,
 // the old one released, then the fetched reference let go).
-void FetchService(cIGZUnknown *&member, uint32_t id, uint32_t iid)
+template <class T> void FetchService(T *&member, uint32_t id, uint32_t iid)
 {
     RZAutoRef fetched{nullptr};
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &fetched.mObject);
-    cIGZUnknown *const object = static_cast<cIGZUnknown *>(fetched.mObject);
-    cIGZUnknown *const old = member;
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(id, iid, &fetched.mObject);
+    T *const object = static_cast<T *>(static_cast<cIGZUnknown *>(fetched.mObject));
+    T *const old = member;
     if (object != old) {
         if (object) object->AddRef();
         member = object;
@@ -53,13 +60,13 @@ void FetchService(cIGZUnknown *&member, uint32_t id, uint32_t iid)
     fetched.ReleaseObject();
 }
 
-// The window's canvas interface (0xbb6377fa), counted for the call.
-template <class R, unsigned Slot, class... Args> R CallWindowCanvas(cIGZUnknown *window, Args... args)
+// A call on the window's canvas interface (0xbb6377fa, the same object as its behaviour face), counted for the call.
+template <class Call> auto OnWindowCanvas(cICanvasW32Behavior *window, Call call)
 {
-    void *canvas = nullptr;
-    window->QueryInterface(kWindowCanvasIid, &canvas);
-    const R result = RawSlot<Slot, R>(canvas, args...);
-    if (canvas) static_cast<cIGZUnknown *>(canvas)->Release();
+    cICanvasW32Behavior *canvas = nullptr;
+    window->QueryInterface(kWindowCanvasIid, reinterpret_cast<void **>(&canvas));
+    const auto result = call(canvas);
+    if (canvas) canvas->Release();
     return result;
 }
 
@@ -114,15 +121,15 @@ template <class Message> bool QueryMessage(Message *message, uint32_t riid, uint
 }
 } // namespace
 
-cGZCanvasMessage *cGZCanvasMessage::New() { return ::new (ts2_rva_feb660.Allocate()) cGZCanvasMessage; }
+cGZCanvasMessage *cGZCanvasMessage::New() { return ::new (CanvasMessagePool().Allocate()) cGZCanvasMessage; }
 bool cGZCanvasMessage::QueryInterface(uint32_t riid, void **out) { return QueryMessage(this, riid, kIid, out); }
 bool cGZCanvasMessage::Create(uint32_t iid, void **out) { return CreateAs<cGZCanvasMessage>(iid, out); }
-void cGZCanvasMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, ts2_rva_feb660); }
+void cGZCanvasMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, CanvasMessagePool()); }
 
-cGZMouseMessage *cGZMouseMessage::New() { return ::new (ts2_rva_feb670.Allocate()) cGZMouseMessage; }
+cGZMouseMessage *cGZMouseMessage::New() { return ::new (MouseMessagePool().Allocate()) cGZMouseMessage; }
 bool cGZMouseMessage::QueryInterface(uint32_t riid, void **out) { return QueryMessage(this, riid, kIid, out); }
 bool cGZMouseMessage::Create(uint32_t iid, void **out) { return CreateAs<cGZMouseMessage>(iid, out); }
-void cGZMouseMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, ts2_rva_feb670); }
+void cGZMouseMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, MouseMessagePool()); }
 
 void cGZMouseMessage::Set(uint32_t code, const cGZMousePosition *position, uint32_t keys, uint32_t wheel)
 {
@@ -132,10 +139,10 @@ void cGZMouseMessage::Set(uint32_t code, const cGZMousePosition *position, uint3
     mKeys = keys;
 }
 
-cGZKeyMessage *cGZKeyMessage::New() { return ::new (ts2_rva_feb680.Allocate()) cGZKeyMessage; }
+cGZKeyMessage *cGZKeyMessage::New() { return ::new (KeyMessagePool().Allocate()) cGZKeyMessage; }
 bool cGZKeyMessage::QueryInterface(uint32_t riid, void **out) { return QueryMessage(this, riid, kIid, out); }
 bool cGZKeyMessage::Create(uint32_t iid, void **out) { return CreateAs<cGZKeyMessage>(iid, out); }
-void cGZKeyMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, ts2_rva_feb680); }
+void cGZKeyMessage::Destroy(uint32_t flags) { DestroyInPool(this, flags, KeyMessagePool()); }
 
 // ==== the canvas ====
 
@@ -211,11 +218,11 @@ bool cGZCanvas::QueryInterface(uint32_t riid, void **out)
 uint32_t cGZCanvas::AddRef() { return Behavior::AddRef(); }
 uint32_t cGZCanvas::Release() { return Behavior::Release(); }
 
-void cGZCanvas::Send(cIGZUnknown *message) { RawSlot<3, bool>(mMessageServer, message); }
+void cGZCanvas::Send(cIGZUnknown *message) { As<ifaces::cIGZMessageServer2>(mMessageServer)->MessageSend(message); }
 
 // The connection change keeps the active bit (the behaviour's own OnEvent); cGraphicSystemDX's device ready and
 // render-scene events and the window's canvas, mouse and key events go to the message server as messages.
-void cGZCanvas::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
+void cGZCanvas::OnEvent(uint32_t type, uint32_t, void *data, cIGZUnknown *)
 {
     if (type == kConnectionChangedEvent) SyncActive();
     const uint32_t *const d = static_cast<const uint32_t *>(data);
@@ -269,8 +276,8 @@ void cGZCanvas::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
 
 // ---- cIGZCanvas ----
 
-bool cGZCanvas::CanvasSlot3(uint32_t, uint32_t, uint32_t) { return true; }
-bool cGZCanvas::CanvasSlot4(uint32_t) { return true; }
+bool cGZCanvas::UnidentifiedSlot3(uint32_t, uint32_t, uint32_t) { return true; }
+bool cGZCanvas::UnidentifiedSlot4(uint32_t) { return true; }
 bool cGZCanvas::IsConnected() { return mActive; }
 
 // 0x14a280 (also the service's Shutdown): disconnected from everything, the window and the message server let go.
@@ -278,7 +285,7 @@ bool cGZCanvas::Shutdown()
 {
     mActive = false;
     GetEventManager()->DisconnectAll(static_cast<cGZCanvasBehavior *>(this));
-    if (cIGZUnknown *const window = mWindow) {
+    if (cICanvasW32Behavior *const window = mWindow) {
         mWindow = nullptr;
         window->Release();
     }
@@ -289,10 +296,10 @@ bool cGZCanvas::Shutdown()
     return true;
 }
 
-bool cGZCanvas::CanvasSlot7() { return true; }
-bool cGZCanvas::CanvasSlot8() { return true; }
-bool cGZCanvas::IsMaximized() { return RawSlot<34, bool>(mWindow); }
-bool cGZCanvas::IsCaptionless() { return RawSlot<35, bool>(mWindow); }
+bool cGZCanvas::UnidentifiedSlot7() { return true; }
+bool cGZCanvas::UnidentifiedSlot8() { return true; }
+bool cGZCanvas::IsMaximized() { return mWindow->IsMaximized(); }
+bool cGZCanvas::IsCaptionless() { return mWindow->IsCaptionless(); }
 
 int32_t cGZCanvas::SetRect(int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
@@ -301,23 +308,23 @@ int32_t cGZCanvas::SetRect(int32_t left, int32_t top, int32_t right, int32_t bot
         window, nullptr, left, top, right - left, bottom - top, kSetRectFlags);
 }
 
-cGZCanvasRect *cGZCanvas::GetClientRect(cGZCanvasRect *out) { return RawSlot<29, cGZCanvasRect *>(mWindow, out), out; }
-uint32_t cGZCanvas::Show() { return RawSlot<15, uint32_t>(mWindow, 0xffffffffu, 0u); }
-void cGZCanvas::CanvasSlot14() {}
-uint32_t cGZCanvas::SetTitle(cIGZString *title) { return RawSlot<17, uint32_t>(mWindow, RawSlot<5, const char *>(title)); }
-void cGZCanvas::CanvasSlot16() {}
-void cGZCanvas::CanvasSlot17() {}
+cGZCanvasRect *cGZCanvas::GetClientRect(cGZCanvasRect *out) { return mWindow->GetClientRect(out), out; }
+void cGZCanvas::Show() { mWindow->Show(-1, false); }
+void cGZCanvas::UnidentifiedSlot14() {}
+void cGZCanvas::SetTitle(cIGZString *title) { mWindow->SetTitle(title->ToChar()); }
+void cGZCanvas::UnidentifiedSlot16() {}
+void cGZCanvas::UnidentifiedSlot17() {}
 int32_t cGZCanvas::GetMouseX() { return mMouseX; }
 int32_t cGZCanvas::GetMouseY() { return mMouseY; }
-uint32_t cGZCanvas::CanvasSlot20() { return 0; }
+uint32_t cGZCanvas::UnidentifiedSlot20() { return 0; }
 
 // A window message (type 0x8006, three words or more) posted to the window.
 bool cGZCanvas::PostWindowMessage(cIGZUnknown *message)
 {
     if (!message) return false;
-    if (RawSlot<3, uint32_t>(message) != kWindowMessageType) return false;
-    if (RawSlot<4, uint32_t>(message) < 3) return false;
-    const uint32_t *const words = RawSlot<108, const uint32_t *>(message);
+    if (As<ifaces::cIGZVariant>(message)->GetType() != kWindowMessageType) return false;
+    if (As<ifaces::cIGZVariant>(message)->GetCount() < 3) return false;
+    const uint32_t *const words = reinterpret_cast<const uint32_t *>(As<ifaces::cIGZVariant>(message)->GetUint32Array());
     const UINT msg = words[0];
     const WPARAM wParam = words[1];
     const LPARAM lParam = LPARAM(words[2]);
@@ -327,7 +334,7 @@ bool cGZCanvas::PostWindowMessage(cIGZUnknown *message)
 
 void *cGZCanvas::GetHwndCell()
 {
-    void **const cell = &ts2_rva_10c9570;
+    void **const cell = &HwndCell();
     *cell = GetHwnd();
     return cell;
 }
@@ -335,9 +342,18 @@ void *cGZCanvas::GetHwndCell()
 // ---- cIGZCanvasW32 ----
 
 cIGZCanvas *cGZCanvas::GetCanvas() { return static_cast<cIGZCanvas *>(this); }
-void *cGZCanvas::GetHwnd() { return CallWindowCanvas<void *, 40>(mWindow); }
-uint16_t cGZCanvas::GetSlot41() { return CallWindowCanvas<uint16_t, 41>(mWindow); }
-bool cGZCanvas::Slot43(uint32_t a, uint32_t b) { return CallWindowCanvas<bool, 43>(mWindow, a, b); }
+void *cGZCanvas::GetHwnd()
+{
+    return OnWindowCanvas(mWindow, [](cICanvasW32Behavior *window) { return window->GetHwnd(); });
+}
+uint16_t cGZCanvas::GetWindowClass()
+{
+    return OnWindowCanvas(mWindow, [](cICanvasW32Behavior *window) { return window->GetWindowClass(); });
+}
+bool cGZCanvas::SetMessageHook(cICanvasMessageHook *hook, bool add)
+{
+    return OnWindowCanvas(mWindow, [=](cICanvasW32Behavior *window) { return window->SetMessageHook(hook, add); });
+}
 
 // ---- cIGZCanvasMessaging ----
 
@@ -367,17 +383,19 @@ bool cGZCanvas::Init()
         return false;
     }
     RZAutoRef system{nullptr};
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicSystemDXId, kGraphicSystemDXIid, &system.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kGraphicSystemDXId, kGraphicSystemDXIid, &system.mObject);
     const bool ok = system.mObject != nullptr;
     if (ok) {
         mActive = true;
         cGZCanvasBehavior *const self = static_cast<cGZCanvasBehavior *>(this);
-        RawSlot<8, void>(system.mObject, kDeviceStateEvent, self, kDeviceStateEvent);
-        RawSlot<8, void>(system.mObject, kRenderSceneEvent, self, kRenderSceneEvent);
-        RawSlot<8, void>(mWindow, kCanvasEvent, self, kCanvasEvent);
-        RawSlot<8, void>(mWindow, kMouseEvent, self, kMouseEvent);
-        RawSlot<8, void>(mWindow, kKeyEvent, self, kKeyEvent);
+        auto *const graphics =
+            static_cast<nGZEvent::cIAbstractBehavior *>(static_cast<cIGZUnknown *>(system.mObject));
+        graphics->Connect(kDeviceStateEvent, self, kDeviceStateEvent);
+        graphics->Connect(kRenderSceneEvent, self, kRenderSceneEvent);
+        mWindow->Connect(kCanvasEvent, self, kCanvasEvent);
+        mWindow->Connect(kMouseEvent, self, kMouseEvent);
+        mWindow->Connect(kKeyEvent, self, kKeyEvent);
     } else {
         Shutdown();
     }

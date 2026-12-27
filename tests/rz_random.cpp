@@ -82,9 +82,15 @@ DIFF_TEST(cRZRandom_Other, 0x1b8d5c)
         ++ctx.cases;
         if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("Seed(0x%08x) differs", reseed);
 
-        for (int step = 0; step < 4; ++step) {
+        // Steps 4-7: the widest and reversed ranges, whose width overflows a signed subtraction.
+        static const int32_t kWide[4][2] = {{INT32_MIN, INT32_MAX}, {INT32_MAX, INT32_MIN}, {-2, INT32_MAX}, {INT32_MIN, 0}};
+        for (int step = 0; step < 8; ++step) {
             uint32_t scale = step == 0 ? 0 : gen();
             int32_t lo = static_cast<int32_t>(gen()), hi = static_cast<int32_t>(gen());
+            if (step >= 4) {
+                lo = kWide[step - 4][0];
+                hi = kWide[step - 4][1];
+            }
             double dlo = real(gen), dhi = real(gen);
             uint32_t w1 = scaled(&a, scale), g1 = b.RandomUint32Uniform(scale);
             int32_t w2 = range(&a, lo, hi), g2 = b.RandomSint32RangeUniform(lo, hi);

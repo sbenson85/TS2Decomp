@@ -1,0 +1,85 @@
+#pragma once
+
+#include <cstdint>
+
+#include "gz/cIGZUnknown.h"
+
+class cIGZLegacyImage;
+class cIGZString;
+struct cGZRect;
+
+// The list box window class's face (GZWinListBox, iid 0x4132242b).
+class cIGZWinListBox : public cIGZUnknown {
+public:
+    static constexpr uint32_t kIID = 0x4132242b;
+    static constexpr uint32_t kClassID = 0x00000598;
+    virtual void *GetWindow() = 0;                                                         // 3 (folded 0x5b8509)
+    virtual bool RemoveElements(int32_t startIndex, uint32_t count) = 0;                   // 4 (0x955732)
+    virtual bool RemoveElement(const cIGZString *text) = 0;                                // 5 (0x9556be)
+    virtual void ClearElements() = 0;                                                      // 6 (0x95562d)
+    virtual bool AddElement(const cIGZString *text, int32_t position, uint32_t data) = 0;  // 7 (0x955307)
+    virtual bool SetElement(const cIGZString *text, int32_t index, uint32_t data) = 0;     // 8 (0x9554c3)
+    virtual bool SetElementText(const cIGZString *text, int32_t index) = 0;                // 9 (0x955443)
+    virtual bool FitStep1() = 0;                                                           // 10 (0x955a2a)
+    virtual bool SetInitialSelection(int32_t index, bool notify) = 0;                      // 11 (0x9560ca)
+    virtual bool SelectByData(uint32_t data, bool notify) = 0;                             // 12 (0x956152)
+    virtual int32_t GetInitialSelection() = 0;                                             // 13 (folded 0x1457d0)
+    virtual uint32_t GetSelectedData() = 0;                                                // 14 (0x954fd0)
+    virtual void SortStep1() = 0;                                                          // 15 (0x9561c5)
+    virtual bool IsSorted() = 0;                                                           // 16 (folded 0x2296b0)
+    virtual void SortStep2() = 0;                                                          // 17 (0x95628a)
+    virtual void SetDrop(bool drop) = 0;                                                   // 18 (0x955c55)
+    virtual bool IsDrop() = 0;                                                             // 19 (0x954dc0)
+    virtual void GetContentRect(cGZRect *outRect) = 0;                                     // 20 (0x955060)
+    virtual bool SelectPrevious() = 0;                                                     // 21 (0x955577)
+    virtual bool SelectNext() = 0;                                                         // 22 (0x95554e)
+    virtual bool ScrollToTop() = 0;                                                        // 23 (0x955b72)
+    virtual bool ScrollToBottom() = 0;                                                     // 24 (0x955b0b)
+    virtual bool PageUp() = 0;                                                             // 25 (0x955ad9)
+    virtual bool PageDown() = 0;                                                           // 26 (0x955aa0)
+    virtual bool IsLineVisible(int32_t line) = 0;                                          // 27 (0x955427)
+    virtual void SetLineVisible(int32_t line) = 0;                                         // 28 (0x95559d)
+    virtual bool SelectByFirstChar(char ch) = 0;                                           // 29 (0x955b2f)
+    virtual void SetLineOnTop(int32_t line) = 0;                                           // 30 (0x955de3)
+    virtual int32_t GetElementCount() = 0;                                                 // 31 (folded 0x24bde0)
+    virtual int32_t GetLineHeight() = 0;                                                   // 32 (folded 0x1674b0)
+    virtual int32_t GetVisibleLineCount() = 0;                                             // 33 (folded 0x147800)
+    virtual int32_t GetTopLine() = 0;                                                      // 34 (folded 0x1694c0)
+    virtual int32_t HitTestLine(int32_t x, int32_t y, bool clamp) = 0;                     // 35 (0x954ef6)
+    virtual bool SetScrollbars(bool vertical, bool horizontal) = 0;                        // 36 (0x95428e)
+    virtual bool GetScrollbars(int8_t *vertical, int8_t *horizontal) = 0;                  // 37 (0x9541ca)
+    virtual void SetBackgroundImage(cIGZLegacyImage *image) = 0;                           // 38 (0x955e45)
+    virtual bool SetFont(uint32_t font) = 0;                                               // 39 (0x955d22)
+    virtual bool GetFont(uint32_t *font) = 0;                                              // 40 (0x954e31)
+    virtual void SetFontObject(cIGZUnknown *font) = 0;                                     // 41 (0x955cbd)
+    virtual bool SetColor(uint32_t index, uint32_t color) = 0;                             // 42 (0x955cde)
+    virtual bool GetColor(uint32_t index, uint32_t *color) = 0;                            // 43 (0x954dfe)
+    virtual bool ResetColor(uint32_t index) = 0;                                           // 44 (0x954276)
+    virtual void SetShowSelection(bool show) = 0;                                          // 45 (0x955d9a)
+    virtual bool GetShowSelection() = 0;                                                   // 46 (0x954e70)
+    virtual void SetAlpha(float alpha) = 0;                                                // 47 (0x955da4)
+    virtual bool FitStep2() = 0;                                                           // 48 (0x95586a)
+    virtual bool FitStep3() = 0;                                                           // 49 (0x95598a)
+    virtual bool GetElement(int32_t index, cIGZString *text, uint32_t *outData) = 0;       // 50 (0x955003)
+    virtual bool FindElement(int32_t *outIndex, const cIGZString *text) = 0;               // 51 (0x954eb4)
+    virtual void SetOutline(bool outline) = 0;                                             // 52 (0x955ed0; eax-ignored: tail-calls void cGZWin::Invalidate)
+    virtual bool IsOutline() = 0;                                                          // 53 (folded 0x954fb5)
+    virtual void SetSunken(bool sunken) = 0;                                               // 54 (0x955c39; eax-ignored: tail-calls void cGZWin::Invalidate)
+    virtual bool IsSunken() = 0;                                                           // 55 (0x954dbc)
+    virtual bool SetScrollbarGutters(int32_t x, int32_t y) = 0;                            // 56 (0x95609b)
+    virtual bool GetScrollbarGutters(int8_t *x, int8_t *y) = 0;                            // 57 (0x954fb9)
+    virtual bool SetGutters(int32_t x, int32_t y) = 0;                                     // 58 (0x9561d5)
+    virtual bool GetGutters(int8_t *x, int8_t *y) = 0;                                     // 59 (0x9550e2)
+    virtual bool SetMinLineHeight(uint32_t height) = 0;                                    // 60 (0x955e6c)
+    virtual bool SetVScrollImage(cIGZLegacyImage *image, const cGZRect *rect) = 0;         // 61 (0x955f19)
+    virtual bool SetHScrollImage(cIGZLegacyImage *image, const cGZRect *rect) = 0;         // 62 (folded 0x1474b0)
+    virtual bool SetPostNotifications(bool post) = 0;                                      // 63 (0x956204)
+    virtual bool GetPostNotifications() = 0;                                               // 64 (folded 0x418a90)
+    virtual bool SetColorRGB(uint32_t index, uint32_t rgb) = 0;                            // 65 (0x955c07)
+    virtual bool GetColorRGB(uint32_t index, uint32_t *rgb) = 0;                           // 66 (0x954d98)
+    virtual bool ResetColorRGB(uint32_t index) = 0;                                        // 67 (=slot 44, 0x954276)
+    virtual void SetHighlightColor(uint32_t color) = 0;                                    // 68 (0x955d70)
+    virtual bool GetHighlightColor(uint32_t *color) = 0;                                   // 69 (0x954e47)
+    virtual void SetOutlineColors(uint32_t first, uint32_t second) = 0;                    // 70 (0x955e95)
+    virtual bool GetOutlineColors(uint32_t *first, uint32_t *second) = 0;                  // 71 (0x954f6b)
+};

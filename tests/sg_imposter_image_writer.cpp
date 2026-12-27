@@ -11,7 +11,7 @@
 // instead of each time shows; a fake can swap the writer's file or codec during any call (the members re-read), and
 // the slots answer with junk above al.
 //
-// ImposterImageWriter_Construct: the framework (GetDirectorFrameworkObject 0x1ae18d stood in on both sides) gives a
+// ImposterImageWriter_Construct: the framework (GZCOM 0x1ae18d stood in on both sides) gives a
 // codec or none, with junk results; the file's allocation (the image's operator new 0x824632 and ours) fails or gives a
 // block the stand-in cRZFile constructor (0x1c0d1d, both sides) makes a fake file in.
 // ImposterImageWriter_SetCodecFormat: modes -3..9 and random words over a settings block pre-filled with a pattern,
@@ -374,8 +374,8 @@ DIFF_TEST(ImposterImageWriter_Construct, 0xb401c0)
 {
     using CtorFn = void *(__thiscall *)(void *);
     gLog.reserve(1u << 22);
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &StandDirector};
-    shape::StandIn file{0x1c0d1d, static_cast<cRZFile *(cRZFile::*)()>(&cRZFile::Construct), &StandFileConstruct};
+    shape::StandIn director{0x1ae18d, &GZCOM, &StandDirector};
+    shape::StandIn file{0x1c0d1d, const_cast<uint8_t *>(&cRZFile_Constructor), &StandFileConstruct};
     shape::CodePatch gameNew{0x824632, shape::CodeOf(&StandNew)};
     void *const ourNew = reinterpret_cast<void *>(static_cast<void *(__cdecl *)(size_t)>(&::operator new));
     shape::CodePatch ourNewPatch{ourNew, shape::CodeOf(&StandNew)};

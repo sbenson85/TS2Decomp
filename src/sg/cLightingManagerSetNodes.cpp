@@ -6,6 +6,7 @@
 
 #include "compgeom/ConvexMath.h"
 #include "game/game.h"
+#include "gz/LightingColor.h"
 #include "rz/cRZString.h"
 #include "sg/SGLightInterfaces.h"
 #include "sg/SGUtilities.h"
@@ -23,7 +24,6 @@ using nGZSceneGraph::cILinearFogLight;
 using nGZSceneGraph::cIStandardLight;
 using nGZSceneGraph::cITextureLight;
 
-constexpr uint32_t kWhite = 0x10fb040;               // the game's white (1, 1, 1): the lights' starting offset
 constexpr uint32_t kDirectionalLightClass = 0xc9c81ba3;
 constexpr uint32_t kFogLightClass = 0xac06a66f;
 constexpr uint32_t kTextureLightClass = 0x6a97042f;
@@ -71,8 +71,8 @@ void __cdecl BuildLightSetNodes(const cLightSet *set, std::vector<cBuiltRef> *li
 
 void __cdecl AppendLightSetNodes(const cLightSet *set, std::vector<cBuiltRef> *lights, std::vector<int32_t> *kinds)
 {
-    const float *const white = GameAddress<const float>(kWhite);
-    float offset[3] = {white[0], white[1], white[2]};
+    const float(&start)[3] = ts2_rva_10fb040.rgb; // zero
+    float offset[3] = {start[0], start[1], start[2]};
 
     if (Enabled(set, 7)) {
         cBuiltRef light;
@@ -129,7 +129,7 @@ void __cdecl AppendLightSetNodes(const cLightSet *set, std::vector<cBuiltRef> *l
     if (Enabled(set, 9)) {
         cBuiltRef node;
         cBuiltRef light;
-        TextureLight(node, light, set->mVector174);
+        TextureLight(node, light, set->mEnvironment);
         Tag(node, "LM_Environment");
         Append(node, kKindEnvironment, lights, kinds);
     }

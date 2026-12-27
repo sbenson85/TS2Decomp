@@ -23,7 +23,10 @@
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSSceneGraphFileNameToResKeyConverter.h"
+#include "gz/cGZPersistResourceKeyFilterByType.h"
 #include "ts/DirectoryListing.h"
+#include "directory_listing_code.h"
 #include "code_patch.h"
 #include "ts_persist_system_shape.h"
 
@@ -66,7 +69,8 @@ uint32_t gSeed = 0;
 uint32_t gCalls = 0;
 alignas(8) uint8_t gPrimary[0x300];
 adt::AllocatorFake *gAlloc = nullptr;
-uint32_t gFilterVTable = 0; // the image's cGZPersistResourceKeyFilterByType vtable (0xda5cf0)
+uint32_t gFilterVTable = 0;    // the image's cGZPersistResourceKeyFilterByType vtable (0xda5cf0)
+uint32_t gOurFilterVTable = 0; // our cGZPersistResourceKeyFilterByType vtable
 
 uint32_t Mix(uint32_t a, uint32_t b)
 {
@@ -280,7 +284,8 @@ void DefineFakes()
         ++gCalls;
         const auto *filter = reinterpret_cast<const uint32_t *>(args[1]);
         gCase.filterType = filter[2];
-        gLog.push_back("  filter type " + Hex(filter[2]) + " refs " + Hex(filter[1]) + (filter[0] == gFilterVTable ? " vt ok" : " vt other"));
+        const bool vtOk = filter[0] == gFilterVTable || filter[0] == gOurFilterVTable;
+        gLog.push_back("  filter type " + Hex(filter[2]) + " refs " + Hex(filter[1]) + (vtOk ? " vt ok" : " vt other"));
         const uint32_t n = Mix(gSeed, 190 + gCalls) % 4;
         AppendKeys(reinterpret_cast<ServiceBlockVector *>(args[0]), n, filter[2]);
         const uint32_t r = Mix(gSeed, 195 + gCalls) % 6;
@@ -321,8 +326,15 @@ void DefineFakes()
     Def(adt::kLogService, 2, 0, "");
     Def(adt::kLogService, 10, 1, "i");
     Def(adt::kLogService, 14, 2, "iS");
-    Def(adt::kLogService, 23, 1, "p", [](void *, const uint32_t *args) {
+    Def(adt::kLogService, 23, 1, "", [](void *, const uint32_t *args) {
         gCase.converter = reinterpret_cast<void *>(args[0]);
+        if (!gLog.empty()) gLog.pop_back();
+        const auto *conv = reinterpret_cast<const uint32_t *>(args[0]);
+        cTSSceneGraphFileNameToResKeyConverter probe;
+        const uint32_t ourVt = static_cast<uint32_t>(*reinterpret_cast<const uintptr_t *>(&probe));
+        const uint32_t gameVt = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(cTSSceneGraphFileNameToResKeyConverter::kVTable)));
+        const bool vtOk = conv && (conv[0] == gameVt || conv[0] == ourVt);
+        gLog.push_back(std::string("log.23(conv ") + (vtOk ? "ok" : "bad") + " refs=" + Hex(conv ? conv[1] : 0xffffffffu) + ")");
         return 0u;
     });
     Def(adt::kLogService, 28, 1, "i");
@@ -343,6 +355,8 @@ PS_TEST(TSPersistSystemFL_SetUpSegment, 0x1e7230)
     adt::AllocatorFake alloc(ctx);
     gAlloc = &alloc;
     gFilterVTable = Word(ctx.image.At<uint8_t>(0xda5cf0));
+    cGZPersistResourceKeyFilterByType sampleFilter(0);
+    gOurFilterVTable = Word(shape::VTableAt(&sampleFilter, 0));
     DefineFakes();
     // QueryInterface: each face from the iid, sometimes handed out but reported as failing, sometimes absent.
     Def(adt::kOther, 0, 2, "io", [](void *, const uint32_t *args) {
@@ -381,11 +395,11 @@ PS_TEST(TSPersistSystemFL_SetUpSegment, 0x1e7230)
     CodePatch lengthImage(ctx.image.At<uint8_t>(0x1c1b8b), reinterpret_cast<void *>(&LengthStand));
     CodePatch lengthOurs(reinterpret_cast<void *>(&cRZFile::LengthOfPath), reinterpret_cast<void *>(&LengthStand));
     // The listing is ours now (DirectoryListing): stand in for the image's methods and ours.
-    shape::StandIn listingCtor(0x1f58f0, &DirectoryListingAdapters::Construct, &ListingCtor);
+    shape::StandIn listingCtor(0x1f58f0, &DirectoryListingCtorCode, &ListingCtor);
     shape::StandIn listingFirst(0x1f6dd0, &DirectoryListing::First, &ListingFirst);
     shape::StandIn listingEntry(0x1f64f0, &DirectoryListing::EntryPath, &ListingEntry);
     shape::StandIn listingNext(0x1f61e0, &DirectoryListing::Next, &ListingNext);
-    shape::StandIn listingDtor(0x1f6090, &DirectoryListingAdapters::Destruct, &ListingDtor);
+    shape::StandIn listingDtor(0x1f6090, &DirectoryListingDtorCode, &ListingDtor);
     adt::gFakes[gPrimary + kSub] = adt::kConsoleFace;
 
     uint32_t belowRoot = 0, unknown = 0, scanned = 0, named = 0, globals = 0, strings = 0, templates = 0, listed = 0, bundle = 0;

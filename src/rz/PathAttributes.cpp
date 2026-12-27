@@ -1,11 +1,11 @@
 // 0x1c1931 PathAttributesMatch (lane MA). See PathAttributes.h.
 #include "rz/PathAttributes.h"
 
-#include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "rz/RZTextConvert.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
+#include "rz/WinApiTables.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -16,8 +16,7 @@ namespace {
 
 using GetFileAttributesWFn = DWORD(WINAPI *)(LPCWSTR);
 using GetFileAttributesAFn = DWORD(WINAPI *)(LPCSTR);
-constexpr uint32_t kGetFileAttributesW = 0x10cb5f4; // the game's table of wide file functions (cRZFile's)
-constexpr uint32_t kIatGetFileAttributesA = 0xd9a204; // the import slot the original calls through
+constexpr IatSlot kIatGetFileAttributesA = &ts2_rva_d9a204; // the import slot the original calls through
 constexpr int32_t kShortcutBufferSize = 0x104;
 constexpr uint32_t kShortcutBufferBytes = 0x108; // the original's local buffer
 
@@ -36,15 +35,13 @@ struct AnsiText {
 
 DWORD Attributes(const cIGZString &path)
 {
-    if (auto getAttributes = *GameAddress<GetFileAttributesWFn>(kGetFileAttributesW)) {
-        alignas(std::u16string) unsigned char storage[sizeof(std::u16string)];
-        std::u16string *wide = RZText::ToUtf16(reinterpret_cast<std::u16string *>(storage), path);
-        const DWORD attributes = getAttributes(reinterpret_cast<const wchar_t *>(wide->c_str()));
-        wide->~basic_string();
-        return attributes;
+    // GetFileAttributesW from the game's table of wide file functions (cRZFile's; 0x10cb5f4), null off NT.
+    if (auto getAttributes = reinterpret_cast<GetFileAttributesWFn>(ts2_rva_10cb5e0.getFileAttributes)) {
+        const std::u16string wide = RZText::ToUtf16(path);
+        return getAttributes(reinterpret_cast<const wchar_t *>(wide.c_str()));
     }
     AnsiText ansi(path);
-    return ImportFunction<GetFileAttributesAFn, kIatGetFileAttributesA>()(ansi.text.mString.c_str());
+    return ImportSlot<GetFileAttributesAFn, kIatGetFileAttributesA>()(ansi.text.mString.c_str());
 }
 
 } // namespace

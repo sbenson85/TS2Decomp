@@ -20,6 +20,7 @@ class cIWallEdge;
 class cIWallVertex {
 public:
     virtual int32_t SetId(int32_t id) = 0;                    // 0 0x1489e0 (shared) (+4)
+    // Keeps uint32_t return because indirect cIWallVertex* callers cannot be ruled out statically; const void * supports unaligned overlap tests.
     virtual uint32_t SetPosition(const void *position) = 0;   // 1 0x81ff30: 12 bytes copied to +8, answers the last dword
     virtual void AddEdge(cIWallEdge *edge) = 0;               // 2 0x81fe40
     virtual void RemoveEdge(cIWallEdge *edge) = 0;            // 3 0x81fef0

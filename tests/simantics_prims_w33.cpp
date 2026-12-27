@@ -2,6 +2,8 @@
 // Framework: tests/simantics_prims_w.h. Everything is a recording fake except the director singleton (its framework field
 // points to a fake, as in the lane R tests) and the cached service getters, whose cache globals point at fakes.
 #include "simantics_prims_w.h"
+#include "scoped_before_run.h"
+#include "scoped_restore.h"
 
 namespace {
 
@@ -295,7 +297,7 @@ void Build33(WorldW &w, uint32_t seed)
     // The object.
     auto *self = reinterpret_cast<PrimWObject *>(w.obj);
     for (uint8_t &b : w.obj) b = static_cast<uint8_t>(r());
-    self->mVTable = w.vtThis;
+    self->mPrimaryFace = w.vtThis;
     self->mSecondary = w.vtSec;
     self->mContextHolder = &w.fk[kCH];
     self->mCursor = &w.fk[kCur];
@@ -410,10 +412,10 @@ void Build33(WorldW &w, uint32_t seed)
     Use(z.vt, 29, 1);
     EnqueueObject(&z, 29, r() % 6 == 0 ? nullptr : &stack, w);
     EnqueueValue(&z, 29, r() % 3 != 0 ? r() | 1u : 0u, w);
-    Use(z.vt, 87, 1);
+    Use(z.vt, 87, 4);
     RetValue(&z, 87, r() % 4 == 0 ? 0u : r() | 1u, w);
     Use(z.vt, 90, 3);
-    Use(stack.vt, 47, 3);
+    Use(stack.vt, 47, 0);
     RetValue(&stack, 47, Edge16(r), w);
     Use(stack.vt, 61, 0);
     RetObject(&stack, 61, &stackData, w);
@@ -571,10 +573,9 @@ DIFF_TEST(PrimW_Prim33, 0x598ac0)
     uint8_t *director = ctx.image.At<uint8_t>(0x10c9390);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
-    const int savedGuard = *ctx.image.At<int>(0x10c93f4);
-    uint8_t savedBytes[0x64];
-    std::memcpy(savedBytes, director, sizeof(savedBytes));
+    const ScopedRestore epoch(tls[1]);
+    const ScopedRestore guard(*ctx.image.At<int>(0x10c93f4));
+    const ScopedRestore directorBytes(director, 0x64);
     static void *fakeVTable[32];
     static struct {
         void *vtable;
@@ -582,20 +583,20 @@ DIFF_TEST(PrimW_Prim33, 0x598ac0)
     } fakeService;
     fakeVTable[23] = reinterpret_cast<void *>(+[](void *, void *) -> void * { return nullptr; });
     fakeService.vtable = fakeVTable;
-    void *const savedService = *ctx.image.At<void *>(0x10c9378);
+    const ScopedRestore service(*ctx.image.At<void *>(0x10c9378));
     *ctx.image.At<void *>(0x10c9378) = &fakeService;
     std::memset(director, 0xCD, 0x64);
     ctx.Original<void *(__thiscall *)(void *)>(0x144897)(director);
     *ctx.image.At<int>(0x10c93f4) = 5;
     tls[1] = 0x7fffffff;
-    void *const savedServiceCache = *ctx.image.At<void *>(0x10faf6c);
-    void *const savedSingleton = *ctx.image.At<void *>(0x10cc288);
+    const ScopedRestore serviceCache(*ctx.image.At<void *>(0x10faf6c));
+    const ScopedRestore singleton(*ctx.image.At<void *>(0x10cc288));
 
-    gBeforeRun = [&](WorldW &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](WorldW &w) {
         *reinterpret_cast<void **>(director + 0x30) = &w.fk[kDirector];
         *ctx.image.At<void *>(0x10faf6c) = &w.fk[kService];
         *ctx.image.At<void *>(0x10cc288) = &w.fk[kSingleton];
-    };
+    });
 
     auto original = ctx.Original<OrigFn>(0x598ac0);
     Stats st;
@@ -625,13 +626,6 @@ DIFF_TEST(PrimW_Prim33, 0x598ac0)
         }
     }
     if (gInjectWorld) std::printf("      W_INJECT_WORLD: %u world-range words returned by fakes\n", gInjected);
-    gBeforeRun = nullptr;
-    tls[1] = savedEpoch;
-    *ctx.image.At<int>(0x10c93f4) = savedGuard;
-    std::memcpy(director, savedBytes, sizeof(savedBytes));
-    *ctx.image.At<void *>(0x10c9378) = savedService;
-    *ctx.image.At<void *>(0x10faf6c) = savedServiceCache;
-    *ctx.image.At<void *>(0x10cc288) = savedSingleton;
 
     // Coverage: every operation of both modes must have returned true and false.
     for (uint32_t mode = 0; mode < 2; ++mode) {

@@ -5,12 +5,14 @@
 // SetString 0x9c6bbc (10), in IniFile_SetString.
 //
 // Two objects with the same state: side A carries the original vtable and is driven by the original code; side B
-// carries a copy whose reimplemented slots (all but 1, 3 and 15) are ours, so the slots our code calls through
-// the vtable are ours too (SetBinary and SetString reach each side's own SetString and loader).
+// carries a copy whose reimplemented slots (all but 1, 3 and 15) are our adapters, so the slots our code calls
+// through the vtable are ours too (SetBinary and SetString reach each side's own SetString and loader). Side B's
+// operations are called qualified (our members directly).
 // Each object reads a real cRZFile on its own sandboxed copy of the same ini text (the original's file code runs
 // against the sandbox). After every operation: the results, the out arguments (strings, buffers, callback logs),
 // the flags, both tables entry by entry, the open mode byte and the file's state; at the end the two files.
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZFile.h"
@@ -41,37 +43,29 @@ constexpr uint32_t kSetPath = 0x9c6b06;
 constexpr int kSlots = 20;
 constexpr size_t kObjectBytes = 0x40;
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 // The original vtable with every reimplemented slot pointing at ours.
 struct OurVTable {
     void *slots[kSlots];
     explicit OurVTable(const difftest::Context &ctx)
     {
         std::memcpy(slots, ctx.image.At(cRZIniFile::kVTable), sizeof(slots));
-        slots[0] = Addr(&cRZIniFile::DeletingDestructor);
-        slots[2] = Addr(&cRZIniFile::SetPath);
-        slots[4] = Addr(&cRZIniFile::SetFile);
-        slots[5] = Addr(&cRZIniFile::Clear);
-        slots[6] = Addr(&cRZIniFile::GetString);
-        slots[7] = Addr(&cRZIniFile::GetLong);
-        slots[8] = Addr(&cRZIniFile::GetBinary);
-        slots[9] = Addr(&cRZIniFile::GetBinaryAlloc);
-        slots[10] = Addr(&cRZIniFile::SetString);
-        slots[11] = Addr(&cRZIniFile::SetLong);
-        slots[12] = Addr(&cRZIniFile::SetBinary);
-        slots[13] = Addr(&cRZIniFile::ForEachKey);
-        slots[14] = Addr(&cRZIniFile::ForEachSection);
-        slots[16] = Addr(&cRZIniFile::SetEnabled);
-        slots[17] = Addr(&cRZIniFile::Load);
-        slots[18] = Addr(&cRZIniFile::ReadLine);
-        slots[19] = Addr(&cRZIniFile::Open);
+        slots[0] = reinterpret_cast<void *>(&cRZIniFileAdapters::DeletingDestructor);
+        slots[2] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetPath);
+        slots[4] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetFile);
+        slots[5] = reinterpret_cast<void *>(&cRZIniFileAdapters::Clear);
+        slots[6] = reinterpret_cast<void *>(&cRZIniFileAdapters::GetString);
+        slots[7] = reinterpret_cast<void *>(&cRZIniFileAdapters::GetLong);
+        slots[8] = reinterpret_cast<void *>(&cRZIniFileAdapters::GetBinary);
+        slots[9] = reinterpret_cast<void *>(&cRZIniFileAdapters::GetBinaryAlloc);
+        slots[10] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetString);
+        slots[11] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetLong);
+        slots[12] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetBinary);
+        slots[13] = reinterpret_cast<void *>(&cRZIniFileAdapters::ForEachKey);
+        slots[14] = reinterpret_cast<void *>(&cRZIniFileAdapters::ForEachSection);
+        slots[16] = reinterpret_cast<void *>(&cRZIniFileAdapters::SetEnabled);
+        slots[17] = reinterpret_cast<void *>(&cRZIniFileAdapters::Load);
+        slots[18] = reinterpret_cast<void *>(&cRZIniFileAdapters::ReadLine);
+        slots[19] = reinterpret_cast<void *>(&cRZIniFileAdapters::Open);
     }
 };
 
@@ -140,14 +134,14 @@ cRZIniFile *MakeIni(const void *vtable, const std::string &path, bool enabled, v
 {
     auto *p = static_cast<cRZIniFile *>(::operator new(kObjectBytes));
     std::memset(p, filler, kObjectBytes);
-    p->mVTable = vtable;
+    *reinterpret_cast<const void **>(p) = vtable; // the object is built by hand: its vptr word
     p->mPath.Construct();
     p->mPath.mString = path;
     p->mEnabled = enabled;
     p->mLoaded = false;
-    new (static_cast<void *>(p->mEntries)) rzini::SectionTable();
-    new (static_cast<void *>(p->mSecondTable)) rzini::SecondTable();
-    p->mFile = file;
+    new (static_cast<void *>(&p->mSections)) rzini::SectionTable();
+    new (static_cast<void *>(&p->mNames)) rzini::SecondTable();
+    p->mFile = static_cast<cIGZFile *>(file);
     return p;
 }
 
@@ -155,8 +149,8 @@ void FreeIni(cRZIniFile *p)
 {
     using rzini::SecondTable;
     using rzini::SectionTable;
-    reinterpret_cast<SecondTable *>(p->mSecondTable)->~SecondTable();
-    reinterpret_cast<SectionTable *>(p->mEntries)->~SectionTable();
+    p->mNames.~SecondTable();
+    p->mSections.~SectionTable();
     p->mPath.Destruct();
     ::operator delete(p);
 }
@@ -165,10 +159,10 @@ void FreeIni(cRZIniFile *p)
 std::string Tables(cRZIniFile *p)
 {
     std::string s = "sections:";
-    for (const auto &e : *reinterpret_cast<rzini::SectionTable *>(p->mEntries))
+    for (const auto &e : p->mSections)
         s += " [" + e.first.key.mString + "]@" + std::to_string(e.second) + (e.first.key.mRefCount ? "!" : "");
     s += " names:";
-    for (const auto &e : *reinterpret_cast<rzini::SecondTable *>(p->mSecondTable))
+    for (const auto &e : p->mNames)
         s += " [" + e.first.key.mString + "]=[" + e.second.key.mString + "]";
     return s;
 }
@@ -185,10 +179,11 @@ std::string Describe(const cRZFile &f)
 // Everything observable about one side, the path's sandbox letter aside.
 std::string State(cRZIniFile *p)
 {
-    const auto *file = static_cast<const cRZFile *>(p->mFile);
+    const auto *file = reinterpret_cast<const cRZFile *>(p->mFile);
+    const auto *bytes = reinterpret_cast<const uint8_t *>(p); // the padding after the flags and the mode byte
     char buf[160];
     std::snprintf(buf, sizeof(buf), "enabled %d loaded %d write %d pad %02x%02x%02x%02x%02x path %zu | ", p->mEnabled, p->mLoaded,
-                  p->mOpenForWrite, p->mUnknown26[0], p->mUnknown26[1], p->mUnknown3d[0], p->mUnknown3d[1], p->mUnknown3d[2],
+                  p->mOpenForWrite, bytes[0x26], bytes[0x27], bytes[0x3d], bytes[0x3e], bytes[0x3f],
                   p->mPath.mString.size());
     return buf + Tables(p) + " | " + Describe(*file);
 }
@@ -276,22 +271,21 @@ int64_t IndexedOffset(cRZIniFile *p, const std::string &section)
 {
     std::string lower = section;
     for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    for (const auto &e : *reinterpret_cast<rzini::SectionTable *>(p->mEntries))
+    for (const auto &e : p->mSections)
         if (e.first.key.mString == lower) return e.second;
     return -1;
 }
 
 cRZFile *MakeFile(const std::wstring &name)
 {
-    cRZFile *f = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-    f->Construct(ToUtf8(difftest::SandboxPath(name)).c_str());
+    cRZFile *f = new cRZFile(ToUtf8(difftest::SandboxPath(name)).c_str());
     f->AddRef();
     return f;
 }
 
 size_t SectionCount(cRZIniFile *p)
 {
-    return reinterpret_cast<rzini::SectionTable *>(p->mEntries)->size();
+    return p->mSections.size();
 }
 
 // One random sequence of operations on a pair of objects. `writes`: a third of the steps are SetString, files are
@@ -342,14 +336,14 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             const bool write = rng() % 4 == 0;
             what = write ? "Load(write)" : "Load";
             ra = ctx.Original<LoadFn>(kLoad)(a, write);
-            rb = b->Load(write);
+            rb = b->cRZIniFile::Load(write);
             if (ra) ++counts.loads;
             break;
         }
         case 1: // Clear
             what = "Clear";
             ra = ctx.Original<ClearFn>(kClear)(a);
-            rb = b->Clear();
+            rb = b->cRZIniFile::Clear();
             break;
         case 2: { // ReadLine
             what = "ReadLine";
@@ -360,7 +354,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             }
             Arg lineA(previous), lineB(previous);
             ra = ctx.Original<ReadLineFn>(kReadLine)(a, lineA.out());
-            rb = b->ReadLine(lineB.out());
+            rb = b->cRZIniFile::ReadLine(lineB.out());
             outA = lineA.text.mString + "/" + std::to_string(lineA.text.mString.capacity());
             outB = lineB.text.mString + "/" + std::to_string(lineB.text.mString.capacity());
             if (ra) ++counts.lines;
@@ -370,7 +364,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             const bool write = rng() % 3 == 0;
             what = write ? "Open(write)" : "Open";
             ra = ctx.Original<OpenFn>(kOpen)(a, write);
-            rb = b->Open(write);
+            rb = b->cRZIniFile::Open(write);
             if (ra) ++counts.opens;
             break;
         }
@@ -378,7 +372,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             Arg s(Pick(rng, kSections)), k(Pick(rng, kKeys)), oa("old"), ob("old");
             what = "GetString(" + s.text.mString + ", " + k.text.mString + ")";
             ra = ctx.Original<GetStringFn>(kGetString)(a, s.get(), k.get(), oa.out());
-            rb = b->GetString(*s.get(), *k.get(), ob.out());
+            rb = b->cRZIniFile::GetString(*s.get(), *k.get(), ob.out());
             outA = oa.text.mString;
             outB = ob.text.mString;
             break;
@@ -392,7 +386,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             std::memset(bufB, 0xcc, sizeof(bufB));
             what = "GetBinary(" + s.text.mString + ", " + k.text.mString + ", " + std::to_string(size) + ")";
             ra = ctx.Original<GetBinaryFn>(kGetBinary)(a, s.get(), k.get(), bufA, size);
-            rb = b->GetBinary(*s.get(), *k.get(), bufB, size);
+            rb = b->cRZIniFile::GetBinary(*s.get(), *k.get(), bufB, size);
             outA = Hex(bufA, sizeof(bufA));
             outB = Hex(bufB, sizeof(bufB));
             if (ra) ++counts.binaries;
@@ -408,7 +402,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             freesA.Stop();
             const size_t freedA = freesA.Count();
             difftest::FreeRecorder freesB;
-            rb = b->GetBinaryAlloc(*s.get(), *k.get(), &pb);
+            rb = b->cRZIniFile::GetBinaryAlloc(*s.get(), *k.get(), &pb);
             freesB.Stop();
             const size_t freedB = freesB.Count();
             auto show = [](void *p, uint64_t n, size_t freed) {
@@ -430,7 +424,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             for (auto &d : data) d = static_cast<uint8_t>(rng());
             what = "SetBinary(" + s.text.mString + ", " + k.text.mString + ", " + Hex(data, size) + ")";
             ra = ctx.Original<SetBinaryFn>(kSetBinary)(a, s.get(), k.get(), data, size);
-            rb = b->SetBinary(*s.get(), *k.get(), data, size);
+            rb = b->cRZIniFile::SetBinary(*s.get(), *k.get(), data, size);
             if (ra) ++counts.sets;
             break;
         }
@@ -438,14 +432,14 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             Arg s(Pick(rng, kSections));
             what = "ForEachKey(" + s.text.mString + ")";
             ra = ctx.Original<ForEachKeyFn>(kForEachKey)(a, s.get(), &LogKey, &outA);
-            rb = b->ForEachKey(*s.get(), &LogKey, &outB);
+            rb = b->cRZIniFile::ForEachKey(*s.get(), &LogKey, &outB);
             if (!outA.empty()) ++counts.keys;
             break;
         }
         case 9: // ForEachSection
             what = "ForEachSection";
             ra = ctx.Original<ForEachSectionFn>(kForEachSection)(a, &LogSection, &outA);
-            rb = b->ForEachSection(&LogSection, &outB);
+            rb = b->cRZIniFile::ForEachSection(&LogSection, &outB);
             if (!outA.empty()) ++counts.sections;
             break;
         case 11: { // SetString
@@ -465,7 +459,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             if (!pathless && existed && !openBefore && indexed >= 0 && static_cast<size_t>(indexed) == ReadFileBytes(pathA).size())
                 ++counts.sectionsAtEnd;
             ra = ctx.Original<SetStringFn>(kSetString)(a, s.get(), k.get(), v.get());
-            rb = b->SetString(*s.get(), *k.get(), *v.get());
+            rb = b->cRZIniFile::SetString(*s.get(), *k.get(), *v.get());
             if (ra && existed && k.text.mString == "; x" && SectionCount(a) == sectionsBefore) ++counts.commentKeys;
             if (!ra)
                 ++counts.refusals;
@@ -479,7 +473,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
                 ++counts.appends;
             if (rng() % 2) { // closed (written out) and compared now
                 ctx.Original<ClearFn>(kClear)(a);
-                b->Clear();
+                b->cRZIniFile::Clear();
                 outA = ReadFileBytes(difftest::SandboxPath(SidePath(second, 'A')));
                 outB = ReadFileBytes(difftest::SandboxPath(SidePath(second, 'B')));
                 ++counts.fileChecks;
@@ -498,7 +492,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
                 DeleteFileW(pathB.c_str());
             } else {
                 size_t cut = outA.empty() ? 0 : rng() % (outA.size() + 1);
-                const auto &sections = *reinterpret_cast<rzini::SectionTable *>(a->mEntries);
+                const auto &sections = a->mSections;
                 if (!sections.empty() && rng() % 5 != 0) {
                     auto it = sections.begin();
                     std::advance(it, rng() % sections.size());
@@ -521,14 +515,14 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
             what = "SetPath(" + ToUtf8(nameA) + ")";
             Arg pa(ToUtf8(difftest::SandboxPath(nameA))), pb(ToUtf8(difftest::SandboxPath(nameB)));
             ctx.Original<SetPathFn>(kSetPath)(a, pa.get());
-            b->SetPath(*pb.get());
+            b->cRZIniFile::SetPath(*pb.get());
             break;
         }
         default: { // SetEnabled (verified elsewhere; changes what the others do)
             const bool flag = rng() % 2 == 0;
             what = flag ? "SetEnabled(1)" : "SetEnabled(0)";
             ra = ctx.Original<EnabledFn>(kSetEnabled)(a, flag);
-            rb = b->SetEnabled(flag);
+            rb = b->cRZIniFile::SetEnabled(flag);
             break;
         }
         }
@@ -540,7 +534,7 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
 
     // Clear closes the file; then the tables, the path and the object go, and the files.
     ctx.Original<ClearFn>(kClear)(a);
-    b->Clear();
+    b->cRZIniFile::Clear();
     FreeIni(a);
     FreeIni(b);
     VirtualSlot<UintThiscall0>(fileA, 2)(fileA);
@@ -550,16 +544,6 @@ void Sequence(difftest::Context &ctx, std::mt19937 &rng, const OurVTable &ours, 
         const std::string endB = ReadFileBytes(difftest::SandboxPath(SidePath(other, 'B')));
         if (endA != endB) ctx.Fail("file contents differ after the sequence: [%s] / [%s]", endA.c_str(), endB.c_str());
     }
-}
-
-// The game fills these globals with its wide file functions at start-up (as on NT); the sandbox provides the
-// same functions, so the original's file code runs against the sandbox.
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
-void InstallWideFunctions(difftest::Context &ctx)
-{
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = difftest::SandboxFunction(kWideNames[i]);
 }
 
 // ---- Open's wait: a fake clock and a fake sleep on both sides ----------------------------------------------
@@ -609,7 +593,7 @@ DIFF_TEST(IniFile_Load, kLoad)
 {
     // Load 0x9c63da, Clear 0x9c5ecb, ReadLine 0x9c623d, Open 0x9c65f1, GetBinary 0x9c66b2, GetBinaryAlloc 0x9c6722,
     // SetBinary 0x9c6b28, ForEachKey 0x9c5ef2, ForEachSection 0x9c615f.
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     OurVTable ours(ctx);
     std::mt19937 rng(kLoad);
     Counts counts;
@@ -627,7 +611,7 @@ DIFF_TEST(IniFile_SetString, kSetString)
     // next section or at the end, refusals (empty names, no path, a section offset at or past the end); the files are
     // compared after half of the writes and at the end of each sequence. Between the writes the test also deletes or
     // cuts the files under a loaded object, and moves the objects' paths (SetPath 0x9c6b06, the original on side A).
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     OurVTable ours(ctx);
     std::mt19937 rng(kSetString);
     Counts counts;
@@ -647,7 +631,7 @@ DIFF_TEST(IniFile_OpenWait, kOpen)
     // Open 0x9c65f1 on a file another handle holds without sharing: it retries every quarter second (the fake
     // sleep advances the fake clock) and gives up after more than two seconds; and a file opened in the other
     // mode is reopened.
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     ClockFixture clock(ctx);
     OurVTable ours(ctx);
     for (int i = 0; i < 8; ++i) {
@@ -670,7 +654,7 @@ DIFF_TEST(IniFile_OpenWait, kOpen)
             gNow = 1700000000 + i * 100;
             gSleepLog.clear();
             gSleeps = 0;
-            results[side] = side == 0 ? ctx.Original<OpenFn>(kOpen)(p, write) : p->Open(write);
+            results[side] = side == 0 ? ctx.Original<OpenFn>(kOpen)(p, write) : p->cRZIniFile::Open(write);
             logs[side] = gSleepLog;
             states[side] = State(p);
             if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);

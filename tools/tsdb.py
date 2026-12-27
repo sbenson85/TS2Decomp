@@ -5,6 +5,7 @@ never edit the same file. load_status() merges them and rejects an RVA listed tw
 
     sys.path.insert(0, str(Path(__file__).resolve().parent)); import tsdb
 """
+import bisect
 import ctypes
 import ctypes.wintypes
 import json
@@ -15,10 +16,22 @@ ROOT = Path(__file__).resolve().parent.parent
 STATUSES = ("mapped", "reimplemented", "replaced", "trace-verified", "verified")
 # Statuses whose code is ours (hooked replacements).
 OURS = ("reimplemented", "replaced", "trace-verified", "verified")
-# The bands of "no longer needs decompiling" (docs/roadmap.md, Metrics). Status data records no dead proofs yet, so that
-# band is zero: nothing returns it until a recorded proof exists.
+# The bands of "no longer needs decompiling" (docs/roadmap.md, Metrics). "dead" is the recorded dead proofs
+# (dead_proofs()), which are no status entries: headline_band() never returns it.
 HEADLINE_BANDS = ("verified", "absorbed", "replaced", "dead", "trace-verified")
 BELOW_NORMAL = 0x4000  # Windows' BELOW_NORMAL_PRIORITY_CLASS
+# Convention of the byte figures (status.py, imagefree.py, the dashboard ledger's `metric_version`).
+# 1 (or absent): gross sums of record sizes, library and third-party included. 2: EA's own code only, each byte once.
+# 3: the same bytes as 2; the strict clean core is retired for the clean & image-free figures (tools/imagefree.py),
+# which start at 3. file_clean / dirty_file bytes of 2 and 3 are comparable (3 also counts OriginalAddress and
+# GameAddressOpaque as shape findings, which moved about 11 KB from clean to dirty).
+# 4: ptrword expanded via tools/ptrword.py to catch std::bit_cast/uintptr_t ptr-to-32-bit-word casts, with
+# coordinator-only db/ptrword-waivers.jsonl exempting genuine original-shaped EA 32-bit pointer-in-word interfaces.
+# 5: tools/slotcalls.py no longer takes the methods cIGZLua5Thread::Call / PCall for slot calls (three Lua files become
+# clean), and tools/imagefree.py locates about 150 KB more of the same verified code (weak externals, name rules, the
+# static initialisers' lists). verified bytes are counted as in 4; the clean & image-free, file-clean, blocked and
+# unlocated figures step at 5 without any source change.
+METRIC_VERSION = 5
 
 
 def object_dir(build, target, config="Release"):
@@ -60,6 +73,29 @@ def unpacked_exe():
     return main_root() / "local/original/Sims2EP9.exe.unpacked.exe"
 
 
+_images = {}  # path -> the parsed image
+
+
+def open_image():
+    """The unpacked image as a pefile.PE (fast_load: parse the directories you need), parsed once per process.
+    Shared: don't modify the image (parsing data directories is fine)."""
+    path = str(unpacked_exe())
+    if path not in _images:
+        import pefile
+        _images[path] = pefile.PE(path, fast_load=True)
+    return _images[path]
+
+
+def load_method_facts(db=None):
+    """(file name, record) for every line of db/methods/*.jsonl (the hand-kept vtable slot facts), files in name
+    order. db defaults to this checkout's."""
+    out = []
+    for p in sorted((Path(db or ROOT / "db") / "methods").glob("*.jsonl")):
+        with open(p, encoding="utf-8") as lines:
+            out += [(p.name, json.loads(l)) for l in lines if l.strip()]
+    return out
+
+
 def jsonl(name):
     return [json.loads(l) for l in open(ROOT / "db" / name, encoding="utf-8") if l.strip()]
 
@@ -91,7 +127,88 @@ def functions():
                      "source": "missedfuncs", "cc": "unknown", "thunk": False, "callees": e["callees"]}
                 funcs.append(f)
                 by_rva[e["rva"]] = f
+    # Indirect calls seen in the DynamoRIO traces (db/indirect-calls.jsonl, tools/drfacts.py --write-edges): a row
+    # with any gets "indirect_callees" {target rva: calls}. Evidence of what the traced sessions ran, not the full set:
+    # a function without the key has no traced indirect call, which is "unknown", not "none".
+    per = indirect_callees()
+    if per:
+        for f in funcs:
+            got = per.get(f["rva"])
+            if got:
+                f["indirect_callees"] = dict(got)
     return funcs
+
+
+def missed_call_edges(funcs, missed):
+    """{caller rva: {missed rva}} (ints) for the direct calls db/missed-functions.jsonl knows and no caller's record
+    lists. Ghidra has no function at a missed start, so the callers' `callees` leave it out; the missed row has the call
+    sites instead (`callers`), and each belongs to the record whose range holds it. funcs: {rva int: record}, missed: the
+    file's rows. A site past its record's end (a record Ghidra cut short) is left out: its function is not certain."""
+    starts = sorted(funcs)
+    out = {}
+    for e in missed:
+        if e.get("kind") != "missed":
+            continue
+        target = int(e["rva"], 16)
+        for site in e.get("callers", ()):
+            at = int(site, 16)
+            i = bisect.bisect_right(starts, at) - 1
+            if i < 0:
+                continue
+            fn = starts[i]
+            if at < fn + funcs[fn].get("size", 0) and fn != target and e["rva"] not in funcs[fn].get("callees", ()):
+                out.setdefault(fn, set()).add(target)
+    return out
+
+
+INDIRECT_CALLS = "indirect-calls.jsonl"
+
+
+def indirect_calls():
+    """The rows of db/indirect-calls.jsonl (one per traced indirect call site; drfacts.py's docstring has the fields),
+    [] when the file is absent. Shared: don't change them."""
+    path = ROOT / "db" / INDIRECT_CALLS
+    if not path.exists():
+        return []
+    return _once("indirect", lambda: jsonl(INDIRECT_CALLS), INDIRECT_CALLS)
+
+
+def indirect_callees():
+    """function rva -> {target rva: calls}, summed over its traced indirect call sites (image targets only)."""
+    def build():
+        out = {}
+        for r in indirect_calls():
+            fn = r.get("function")
+            if not fn:
+                continue
+            d = out.setdefault(fn, {})
+            for t, n in r["targets"].items():
+                d[t] = d.get(t, 0) + n
+        return out
+    if not (ROOT / "db" / INDIRECT_CALLS).exists():
+        return {}
+    return _once("indirect_callees", build, INDIRECT_CALLS)
+
+
+def indirect_sites(fn_rva):
+    """The db/indirect-calls.jsonl rows of one function (rva as "0x..."), by site."""
+    def build():
+        out = {}
+        for r in indirect_calls():
+            out.setdefault(r.get("function"), []).append(r)
+        return out
+    if not (ROOT / "db" / INDIRECT_CALLS).exists():
+        return []
+    return _once("indirect_by_fn", build, INDIRECT_CALLS).get(fn_rva, [])
+
+
+DEAD_PROOFS = "dead.jsonl"
+
+
+def dead_proofs():
+    """The recorded dead proofs (db/dead.jsonl, generated by tools/callers.py --write-dead: {"rva", "trap", "check",
+    "hooks"}, docs/verification.md "Recorded dead"); [] while the file is missing or empty."""
+    return jsonl(DEAD_PROOFS) if (ROOT / "db" / DEAD_PROOFS).exists() else []
 
 
 def status_entries():
@@ -118,6 +235,48 @@ def load_status():
             raise SystemExit(f"db/status: {e['rva']} listed twice ({merged[e['rva']]['_file']} and {f})")
         merged[e["rva"]] = dict(e, _file=f)
     return merged
+
+
+def covered_bytes(funcs, rvas):
+    """The bytes the records cover, each byte once: a record the db still fuses with the body after it (a vtordisp
+    thunk whose body has its own entry through db/missed-functions.jsonl) overlaps that body. RVAs without a record
+    in funcs are ignored."""
+    total, end = 0, 0
+    for start, stop in sorted((int(r, 16), int(r, 16) + funcs[r]["size"]) for r in rvas if r in funcs):
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
+def third_party_entries(library):
+    """The third-party rows of db/subsystems.jsonl that aren't already library."""
+    if not (ROOT / "db/subsystems.jsonl").exists():
+        return set()
+    return {e["rva"] for e in jsonl("subsystems.jsonl") if e["subsystem"] == "third-party"} - library
+
+
+def ea_own_rvas(funcs, library, third_party):
+    """The RVAs of `funcs` that are EA's own code: neither library nor third-party."""
+    return set(funcs) - set(library) - set(third_party)
+
+
+def ea_covered_bytes(funcs, own, rvas):
+    """covered_bytes of the EA-owned (`own`, from ea_own_rvas) part of `rvas`: the one byte convention of the
+    headline metrics."""
+    return covered_bytes(funcs, set(rvas) & own)
+
+
+def nested_ea_bytes(funcs, own, *levels):
+    """EA-only unique bytes of nested RVA sets, smallest first (e.g. core, clean-file, verified): the first set's bytes,
+    then for each next set what its union adds. The results sum to ea_covered_bytes of the last set, exactly, even
+    where records overlap across sets."""
+    out, seen, before = [], set(), 0
+    for level in levels:
+        seen |= set(level)
+        total = ea_covered_bytes(funcs, own, seen)
+        out.append(total - before)
+        before = total
+    return out
 
 
 def class_outer(name):
@@ -213,8 +372,7 @@ def third_party_rvas():
 
 def thunk_targets(funcs):
     """rva -> target rva for jump stubs (`jmp rel32` at the start of a function marked thunk)."""
-    import pefile
-    pe = pefile.PE(str(unpacked_exe()), fast_load=True)
+    pe = open_image()
     out = {}
     for rva, f in funcs.items():
         if not f["thunk"]:
@@ -222,6 +380,61 @@ def thunk_targets(funcs):
         code = pe.get_data(int(rva, 16), 5)
         if code[0] == 0xE9:
             out[rva] = hex((int(rva, 16) + 5 + int.from_bytes(code[1:5], "little", signed=True)) & 0xFFFFFFFF)
+    return out
+
+
+def parse_adjustor_thunk(rva_int, code):
+    """Return target RVA int if `code` is an MSVC x86 this-adjustor / vtordisp thunk, else None.
+    Matches optional `sub ecx, [ecx+disp8/disp32]`, optional `sub/add ecx, imm8/imm32`, then `jmp rel32`/`rel8`."""
+    i, n, adjusted = 0, len(code), False
+    if i + 3 <= n and code[i] == 0x2B and code[i + 1] == 0x49:  # sub ecx, [ecx + disp8]
+        i += 3
+        adjusted = True
+    elif i + 6 <= n and code[i] == 0x2B and code[i + 1] == 0x89:  # sub ecx, [ecx + disp32]
+        i += 6
+        adjusted = True
+    if i + 3 <= n and code[i] == 0x83 and code[i + 1] in (0xE9, 0xC1):  # sub/add ecx, imm8
+        i += 3
+        adjusted = True
+    elif i + 6 <= n and code[i] == 0x81 and code[i + 1] in (0xE9, 0xC1):  # sub/add ecx, imm32
+        i += 6
+        adjusted = True
+    if not adjusted:
+        return None
+    if i + 5 <= n and code[i] == 0xE9:
+        return (rva_int + i + 5 + int.from_bytes(code[i + 1 : i + 5], "little", signed=True)) & 0xFFFFFFFF
+    if i + 2 <= n and code[i] == 0xEB:
+        return (rva_int + i + 2 + int.from_bytes(code[i + 1 : i + 2], "little", signed=True)) & 0xFFFFFFFF
+    return None
+
+
+# The longest thunk parse_adjustor_thunk accepts: sub ecx,[ecx+disp32] (6) + sub ecx,imm32 (6) + jmp rel32 (5).
+ADJUSTOR_PREFIX = 17
+
+
+def adjustor_thunk_targets(funcs, read=None):
+    """rva -> target rva for MSVC this-adjustor and vtordisp thunks (`sub ecx, ...; jmp body`).
+    Only a bounded prefix of each record is parsed (ADJUSTOR_PREFIX bytes, within the record and short of the next
+    known function start), so a thunk in a larger record (fused with the body after it, or padded) is still seen.
+    The code after the leading `jmp` is unreachable from the record's start. read(rva, n) -> bytes defaults to the
+    unpacked image."""
+    if read is None:
+        read = open_image().get_data
+    starts = sorted(int(rva, 16) for rva in funcs)
+    out = {}
+    for rva, f in funcs.items():
+        rva_int = int(rva, 16)
+        n = min(f.get("size", 0), ADJUSTOR_PREFIX)
+        after = bisect.bisect_right(starts, rva_int)
+        if after < len(starts):
+            n = min(n, starts[after] - rva_int)
+        if n < 5:
+            continue
+        tgt = parse_adjustor_thunk(rva_int, read(rva_int, n))
+        if tgt is not None:
+            t_hex = hex(tgt)
+            if t_hex in funcs:
+                out[rva] = t_hex
     return out
 
 
@@ -242,7 +455,7 @@ def import_thunks(funcs):
     """Import thunks in the image (find_import_thunks over its import directory): the DLL calls our exe makes the same
     way, so the metrics count them as done by rule, like library code."""
     import pefile
-    pe = pefile.PE(str(unpacked_exe()), fast_load=True)
+    pe = open_image()
     pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
     base = pe.OPTIONAL_HEADER.ImageBase
     slots = {i.address - base for d in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) for i in d.imports}

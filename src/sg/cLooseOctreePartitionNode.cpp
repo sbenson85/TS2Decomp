@@ -15,6 +15,7 @@
 #include "sg/cTransformNode.h" // node_family
 
 #include <cmath>
+#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -44,9 +45,9 @@ using nGZCompGeom::Vec3;
 namespace compgeom {
 
 // 0x19cd80: a rigid transform inverted in place; returns it. Ours.
-cRigidTransform *RigidInvert(cRigidTransform *self)
+cRigidTransform *RigidInvert(cRigidTransform *rigid)
 {
-    return reinterpret_cast<cRigidTransform *>(reinterpret_cast<nGZCompGeom::RigidTransform3 *>(self)->Invert());
+    return reinterpret_cast<cRigidTransform *>(reinterpret_cast<nGZCompGeom::RigidTransform3 *>(rigid)->Invert());
 }
 // 0x19c900 / 0x19c6d0 / 0x19c390: a point through a rigid transform, a point back through it, a vector back through it
 // (each in place); ours (src/compgeom/Rigid.h).
@@ -119,10 +120,9 @@ public:
     TranslatedCuboidShape(const TranslatedCuboidShape &) = delete;
     TranslatedCuboidShape &operator=(const TranslatedCuboidShape &) = delete;
 
-    bool MeetsShapeIn(const AffineTransform3 *frame, nGZCompGeom::cIBound *shape, uint32_t arg)
+    bool MeetsShapeIn(const AffineTransform3 *frame, nGZCompGeom::cIBound *shape, const AffineTransform3 *shapeFrame)
     {
-        return mShape.nGZCompGeom::cTranslatedCuboidBound::DoIntersectsBoundInAt(
-            frame, shape, reinterpret_cast<const AffineTransform3 *>(static_cast<uintptr_t>(arg)));
+        return mShape.nGZCompGeom::cTranslatedCuboidBound::DoIntersectsBoundInAt(frame, shape, shapeFrame);
     }
     bool MeetsLinearIn(const AffineTransform3 *frame, nGZCompGeom::cILinear3 *linear)
     {
@@ -159,8 +159,6 @@ uint32_t SignBit(float value)
 
 const nGZCompGeom::Cuboid *AsCuboid(const float *half) { return reinterpret_cast<const nGZCompGeom::Cuboid *>(half); }
 
-uint32_t Word(const void *pointer) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer)); }
-
 // The centre of a box and half its diagonal (the radius InsertInto places a node by).
 void BoundingSphere(const cBoundBox &box, float *center, float *radius)
 {
@@ -178,7 +176,7 @@ void BoundingSphere(const cBoundBox &box, float *center, float *radius)
 
 cLooseOctreePartitionNode::cLooseOctreePartitionNode() : mRoot(nullptr), mSize(0.0f)
 {
-    mFrame.mUnknown0 = 0;
+    mFrame.mFlags = 0;
     for (int i = 0; i < 9; ++i) mFrame.mMatrix[i] = (i % 4 == 0) ? 1.0f : 0.0f;
     for (float &offset : mFrame.mOffset) offset = 0.0f;
     mHead = Item{nullptr, nullptr, nullptr, nullptr};
@@ -208,7 +206,7 @@ uint32_t __cdecl cLooseOctreePartitionNode::GetClassId() { return kTypeWord4; }
 
 cLooseOctreePartitionNode::Cell *cLooseOctreePartitionNode::NewCell(Cell *parent, const float *center, int16_t depth)
 {
-    Cell *const cell = static_cast<Cell *>(GameAddress<RZFixedAllocatorBase>(kCellPool)->Alloc());
+    Cell *const cell = static_cast<Cell *>(CellPool().rz::cRZFastFixedAllocator2Common::Alloc());
     cell->mParent = parent;
     cell->mDepth = depth;
     cell->mFirst = nullptr;
@@ -220,12 +218,13 @@ cLooseOctreePartitionNode::Cell *cLooseOctreePartitionNode::NewCell(Cell *parent
 
 void cLooseOctreePartitionNode::FreeCell(Cell *cell)
 {
-    if (cell) GameAddress<RZFastFixed0x3c>(kCellPool)->Free(cell);
+    // The pools' Alloc and Free are called directly, not through the vtable (as the original, on the named static).
+    if (cell) CellPool().rz::cRZFastFixedAllocator2<0x3c>::Free(cell);
 }
 
 void cLooseOctreePartitionNode::FreeItem(Item *item)
 {
-    if (item) GameAddress<RZFastFixed0x10>(kItemPool)->Free(item);
+    if (item) ItemPool().rz::cRZFastFixedAllocator2<0x10>::Free(item);
 }
 
 bool cLooseOctreePartitionNode::HasChildren(const Cell *cell)
@@ -265,13 +264,13 @@ bool cLooseOctreePartitionNode::IsKindOf(uint32_t iid)
     return iid == cILooseOctreePartitionNode::kIid || Base::IsKindOf(iid);
 }
 
-void *cLooseOctreePartitionNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cLooseOctreePartitionNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cLooseOctreePartitionNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cLooseOctreePartitionNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cLooseOctreePartitionNode::MakeIterator51(void *out, uint32_t a)
 {
@@ -279,16 +278,16 @@ void *cLooseOctreePartitionNode::MakeIterator51(void *out, uint32_t a)
 }
 
 // The node frame is the inverse of the new world transform; then the bounded node's slot (the cache).
-void cLooseOctreePartitionNode::OnContentChanged(uint32_t transform, uint32_t b, uint32_t c)
+void cLooseOctreePartitionNode::OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count)
 {
-    cRigidTransform inverse = *reinterpret_cast<const cRigidTransform *>(static_cast<uintptr_t>(transform));
+    cRigidTransform inverse = *transform;
     const cRigidTransform rigid = *compgeom::RigidInvert(&inverse);
     AffineTransform3 frame;
-    frame.mUnknown0 = 1;
+    frame.mFlags = 1;
     std::memcpy(frame.mOffset, rigid.Translation(), sizeof frame.mOffset);
     game_code::SetFrameRotation(&frame, rigid.Rotation());
     mFrame = frame;
-    Base::OnContentChanged(transform, b, c);
+    Base::OnContentChanged(transform, limits, count);
 }
 
 // ---- cIBoundedNode: the octree's own bound, a cuboid of half extents mHalf on the cached world transform ----
@@ -314,14 +313,13 @@ cBoundBox cLooseOctreePartitionNode::GetBoundBox()
     return out;
 }
 
-// 73: the shape (a cIBound, the first word) against the cuboid: the shape's slot 19 (arg, cuboid, frame).
-bool cLooseOctreePartitionNode::IntersectsBound(uint32_t shape, uint32_t arg)
+// 73: the shape placed by `shapeFrame` against the cuboid in the cached frame (the shape's slot 19).
+bool cLooseOctreePartitionNode::IntersectsBound(nGZCompGeom::cIBound *shape, const AffineTransform3 *shapeFrame)
 {
     mImpl.RefreshIfStale(this);
     AffineTransform3 frame;
     mImpl.CachedFrame(&frame);
-    auto *const bound = reinterpret_cast<nGZCompGeom::cIBound *>(static_cast<uintptr_t>(shape));
-    return static_cast<uint8_t>(bound->Slot19(arg, Word(mHalf), Word(&frame))) != 0;
+    return shape->IntersectsCuboidInAt(shapeFrame, reinterpret_cast<const nGZCompGeom::Cuboid *>(mHalf), &frame);
 }
 
 bool cLooseOctreePartitionNode::IntersectsLinear(nGZCompGeom::cILinear3 *linear)
@@ -372,7 +370,7 @@ void cLooseOctreePartitionNode::RemovePartition(cIPartitionNode *partition)
 
 bool cLooseOctreePartitionNode::RemoveNode(cIBoundedNode *node)
 {
-    Item *const item = reinterpret_cast<Item *>(static_cast<uintptr_t>(node->GetHolderData()));
+    Item *const item = std::bit_cast<Item *>(node->GetHolderData()); // this partition's holder data is the item
     Item *const prev = item->mPrev;
     Item *const next = item->mNext;
     Cell *cell = item->mCell;
@@ -497,7 +495,7 @@ void cLooseOctreePartitionNode::InsertInto(Cell *cell, cIBoundedNode *node, cons
         }
         cell = next;
     }
-    Item *const item = static_cast<Item *>(GameAddress<RZFixedAllocatorBase>(kItemPool)->Alloc());
+    Item *const item = static_cast<Item *>(ItemPool().rz::cRZFastFixedAllocator2Common::Alloc());
     *item = Item{nullptr, nullptr, nullptr, nullptr};
     item->mNode = node;
     item->mCell = cell;
@@ -509,42 +507,42 @@ void cLooseOctreePartitionNode::InsertInto(Cell *cell, cIBoundedNode *node, cons
     after->mPrev = item;
     if (!cell->mFirst) cell->mFirst = item;
     ++cell->mCount;
-    node->SetHolder(this, Word(item));
+    node->SetHolder(this, std::bit_cast<uint32_t>(item));
 }
 
 // ---- the queries ----
 
 uint32_t cLooseOctreePartitionNode::QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
-                                               uint32_t arg)
+                                               const AffineTransform3 *shapeFrame)
 {
     for (cIPartitionNode **p = mPartitions.data(); p != PartitionsEnd(); ++p) {
-        if (*p && (*p)->IntersectsBound(Word(shape), arg) && (*p)->QueryShape(visitor, shape, arg) == 1) return 1;
+        if (*p && (*p)->IntersectsBound(shape, shapeFrame) && (*p)->QueryShape(visitor, shape, shapeFrame) == 1) return 1;
     }
     mImpl.RefreshIfStale(this);
     AffineTransform3 frame;
     mImpl.CachedFrame(&frame);
-    return QueryCells(mRoot, mSize + mSize, &frame, visitor, shape, arg);
+    return QueryCells(mRoot, mSize + mSize, &frame, visitor, shape, shapeFrame);
 }
 
 // The cell's loose box as a cuboid shape with half extents twice its edge (size2 is twice the octree's size); its
 // items when the shape meets it, then its children; 1 from the visitor ends the walk.
 uint32_t cLooseOctreePartitionNode::QueryCells(Cell *cell, float size2, const AffineTransform3 *frame,
                                                cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
-                                               uint32_t arg)
+                                               const AffineTransform3 *shapeFrame)
 {
     {
         const float e = (size2 + size2) / CellDivisor(cell);
         const Vec3 half = {e, e, e};
         compgeom::TranslatedCuboidShape cuboid(&half, reinterpret_cast<const Vec3 *>(cell->mCenter));
-        if (!cuboid.MeetsShapeIn(frame, shape, arg)) return 0;
+        if (!cuboid.MeetsShapeIn(frame, shape, shapeFrame)) return 0;
         Item *item = cell->mFirst;
         for (uint32_t i = 0; i < cell->mCount; ++i) {
-            if (item->mNode && visitor->VisitShape(item->mNode, shape, arg) == 1) return 1;
+            if (item->mNode && visitor->VisitShape(item->mNode, shape, shapeFrame) == 1) return 1;
             item = item->mNext;
         }
     }
     for (Cell *child : cell->mChildren) {
-        if (child && QueryCells(child, size2, frame, visitor, shape, arg) == 1) return 1;
+        if (child && QueryCells(child, size2, frame, visitor, shape, shapeFrame) == 1) return 1;
     }
     return 0;
 }
@@ -596,7 +594,7 @@ void cLooseOctreePartitionNode::RayCast(float *t, void *context, cINearerInterse
     Vec3 center = {mRoot->mCenter[0], mRoot->mCenter[1], mRoot->mCenter[2]};
     compgeom::RigidPoint(&world, &center);
     AffineTransform3 frame;
-    frame.mUnknown0 = 1;
+    frame.mFlags = 1;
     frame.mOffset[0] = center.x;
     frame.mOffset[1] = center.y;
     frame.mOffset[2] = center.z;
@@ -734,7 +732,7 @@ cPersistTypeInfo cLooseOctreePartitionNode::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cLooseOctreePartitionNode");
-    info.mWord4 = kTypeWord4;
+    info.mTypeId = kTypeWord4;
     info.mVersion = kVersion;
     return info;
 }

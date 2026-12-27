@@ -37,11 +37,11 @@ void CaptureViewerTextures(ViewerTextureState *out, cIViewerRefNodeBase *viewer)
 {
     out->mCount = 0;
     out->mScale = 1.0f;
-    // Slot113's whole answer byte is stored and tested (the original keeps al as it comes).
-    out->mDeviceView = VirtualCall<uint8_t(__thiscall *)(void *), 113>(viewer);
+    // IsDeviceViewMode's answer is stored as its byte and tested.
+    out->mDeviceView = viewer->IsDeviceViewMode();
     if (out->mDeviceView) return;
     {
-        const cTextureHandle made(viewer->Slot108());
+        const cTextureHandle made(viewer->GetTextureHandle());
         *cTextureHandle::At(&out->mHandle) = made;
     }
     if (!HandleIsNone(&out->mHandle)) return;
@@ -49,9 +49,9 @@ void CaptureViewerTextures(ViewerTextureState *out, cIViewerRefNodeBase *viewer)
     cViewerTargetSize size;
     const cViewerTargetSize *answered = viewer->GetTargetSize(&size);
     std::memcpy(&out->mScale, &answered->mScale, sizeof(float));
-    Hold(out->mRef94, viewer->GetTextureRef94());
+    Hold(out->mTextureDepthSurface, viewer->GetTextureDepthSurface());
     // ORIGINAL-BUG: nothing bounds the count by the four cells: a viewer with more textures writes past mTextures into
-    // mRef94, the handle and the flag (and beyond), as the original does.
+    // mTextureDepthSurface, the handle and the flag (and beyond), as the original does.
     cIGZUnknown **cells = out->mTextures;
     for (uint32_t i = 0; i < out->mCount; ++i) Hold(cells[i], viewer->GetTexture(int32_t(i)));
 }
@@ -60,11 +60,11 @@ void CaptureViewerTextures(ViewerTextureState *out, cIViewerRefNodeBase *viewer)
 void ApplyViewerTextures(cIViewerRefNodeBase *viewer, const ViewerTextureState *state)
 {
     if (state->mDeviceView) {
-        viewer->Slot92(nullptr, nullptr, 1.0f);
+        viewer->SetExplicitTexture(nullptr, nullptr, 1.0f);
     } else if (!HandleIsNone(&state->mHandle)) {
-        viewer->Slot94(state->mHandle);
+        viewer->SetTexture(state->mHandle);
     } else {
-        viewer->Slot93(state->mCount, state->mTextures, state->mRef94, 1.0f);
+        viewer->SetTextures(state->mCount, state->mTextures, state->mTextureDepthSurface, 1.0f);
     }
 }
 

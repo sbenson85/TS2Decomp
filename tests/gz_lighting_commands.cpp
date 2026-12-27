@@ -5,6 +5,7 @@
 #include "gz_material_commands.h"
 
 #include "gz/LightingCommands.h"
+#include "vt_pairs.h"
 
 #include <algorithm>
 
@@ -18,12 +19,19 @@ using VoidFn = void(__thiscall *)(void *);
 
 const char *const kNames[] = {"day", "", "night", "a b", "sunsetGlow", "x"};
 
+// The game's string table in a name the test built, as the game's own states hold it (ours build our table).
+void GameTable(cRZString &name)
+{
+    const uint32_t word = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(cRZString::kVTable)));
+    std::memcpy(static_cast<void *>(&name), &word, 4);
+}
+
 // A lighting state built in raw memory: the name (a short text: kept in the string itself), random values.
 void MakeState(void *raw, const char *name, std::mt19937 &gen)
 {
     auto *s = static_cast<LightingState *>(raw);
-    s->mName.mVTable = GameAddress(cRZString::kVTable);
-    new (&s->mName.mString) std::string(name);
+    ::new (&s->mName) cRZString(name);
+    GameTable(s->mName);
     s->mName.mRefCount = gen() % 3;
     auto *v = reinterpret_cast<uint8_t *>(&s->mValues);
     for (size_t i = 0; i < sizeof(s->mValues); ++i) v[i] = static_cast<uint8_t>(gen());
@@ -59,6 +67,7 @@ struct LightingWorld {
     std::vector<int> states; // the named states: indexes into gTemplates
     size_t capacity = 0;
     LightingState *block = nullptr;
+    bool ours = false; // the side last run (After reads the names' tables by it)
 
     explicit LightingWorld(World &world) : w(world)
     {
@@ -73,8 +82,10 @@ struct LightingWorld {
     {
         gFindNext = 0;
         block = capacity ? std::allocator<LightingState>().allocate(capacity) : nullptr;
-        for (size_t i = 0; i < states.size(); ++i)
+        for (size_t i = 0; i < states.size(); ++i) {
             new (&block[i]) LightingState(*reinterpret_cast<LightingState *>(gTemplates[states[i]]));
+            GameTable(block[i].mName);
+        }
         w.Put(0x1ac, reinterpret_cast<uint32_t>(block));
         w.Put(0x1b0, reinterpret_cast<uint32_t>(block + states.size()));
         w.Put(0x1b4, reinterpret_cast<uint32_t>(block + capacity));
@@ -88,7 +99,8 @@ struct LightingWorld {
         ExtraWord(static_cast<uint32_t>(c - b));
         ExtraWord(b == block);
         for (LightingState *p = b; p != e; ++p) {
-            ExtraWord(reinterpret_cast<uint32_t>(p->mName.mVTable));
+            // The name's table: our side's as the game's (tests/vt_pairs.h), the original's as it is.
+            ExtraWord(ours ? vtpair::ToGame(vtpair::WordAt(&p->mName)) : vtpair::WordAt(&p->mName));
             ExtraText(p->mName.mString.c_str());
             ExtraWord(p->mName.mRefCount);
             ExtraBytes(&p->mValues, sizeof(p->mValues));
@@ -133,7 +145,7 @@ DIFF_TEST(LightingStateCommand_SetContext, 0xb3f150)
         std::snprintf(what, sizeof(what), "SetContext case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.parser, iface); },
-            [&] { reinterpret_cast<cLightingStateCommand *>(w.cmd)->SetContext(w.parser, iface); });
+            [&] { reinterpret_cast<cLightingStateCommand *>(w.cmd)->cLightingStateCommand::SetContext(reinterpret_cast<nGZCommandParser::cIBaseParser *>(w.parser), iface); });
     }
 }
 
@@ -162,8 +174,11 @@ DIFF_TEST(LightingStateCommand_Execute, 0xb3e3a0)
         char what[64];
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
-            ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<cLightingStateCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            ctx, w, what, [&] { lw.ours = false; orig(w.cmd, w.args); },
+            [&] {
+                lw.ours = true;
+                reinterpret_cast<cLightingStateCommand *>(w.cmd)->cLightingStateCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args));
+            });
     }
 }
 
@@ -172,9 +187,10 @@ DIFF_TEST(LightingStateCommand_GetName, 0xb3f020)
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(0xb3f020);
     uint8_t object[0x50] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<cLightingStateCommand *>(object)->GetName();
+    const char *b = reinterpret_cast<cLightingStateCommand *>(object)->cLightingStateCommand::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, "lightingState") != 0) ctx.Fail("GetName: %p '%s' vs %p '%s'", a, a, b, b);
+    // By text: ours is a literal, the original's answer is the image's string.
+    if (std::strcmp(a, b) != 0 || std::strcmp(b, "lightingState") != 0) ctx.Fail("GetName: %p '%s' vs %p '%s'", a, a, b, b);
 }
 
 DIFF_TEST(LightingStateCommand_EndBlock, 0xb3f0d0)
@@ -194,7 +210,9 @@ DIFF_TEST(LightingStateCommand_EndBlock, 0xb3f0d0)
         *reinterpret_cast<uint32_t *>(w.cmd + 0x48) = lw.states.empty() ? gen() : static_cast<uint32_t>(gen() % lw.states.size());
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<cLightingStateCommand *>(w.cmd)->EndBlock(); });
+        Compare(
+            ctx, w, what, [&] { lw.ours = false; orig(w.cmd); },
+            [&] { lw.ours = true; reinterpret_cast<cLightingStateCommand *>(w.cmd)->cLightingStateCommand::EndBlock(); });
     }
 }
 
@@ -370,7 +388,7 @@ template <class C> void CommandTest(difftest::Context &ctx, const char *name, co
         std::snprintf(what, sizeof(what), "%s case %d", name, i);
         Differential(
             ctx, what, w.Regions(), [&] { return RunGuardedAny([&] { orig(w.cmd, w.args); }); },
-            [&] { return RunGuardedAny([&] { reinterpret_cast<C *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); }); },
+            [&] { return RunGuardedAny([&] { reinterpret_cast<C *>(w.cmd)->C::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); }); },
             [&] { w.After(); }, [&] { w.Before(); });
     }
 }
@@ -423,9 +441,10 @@ template <class C> void NameCase(difftest::Context &ctx, const char *expected)
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(C::kGetName);
     uint8_t object[0x10] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<C *>(object)->GetName();
+    const char *b = reinterpret_cast<C *>(object)->C::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", C::kGetName, a, a, b, b);
+    // The texts, not the pointers: ours are literals, the original's are the image's; callers only read the name.
+    if (std::strcmp(a, b) != 0 || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", C::kGetName, a, a, b, b);
 }
 } // namespace
 

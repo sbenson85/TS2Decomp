@@ -24,6 +24,7 @@
 #include "ts/cTSString.h"
 #include "ts_string_fake.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/cRZMutex.h"
 #include "rz/cRZString.h"
@@ -48,6 +49,22 @@ using appctor::TreeNode;
 
 namespace {
 
+// The two bases as the tests read them (the classes themselves are gz::cGZApp and ts::cTSAppCommonImpl; their
+// constructors have their own tests, tests/gz_app.cpp and tests/ts_app_common_impl.cpp).
+struct GZAppLayout {
+    uint8_t head[0x20]; // the service and the three vtable words
+    cRZString mName;    // +0x20
+};
+struct CommonImplLayout {
+    const void *mVTable; // +0x00
+    void *mHeadA;        // +0x04 head node of the first option map
+    uint32_t mSizeA;     // +0x08
+    void *mHeadB;        // +0x0c head node of the second option map
+    uint32_t mSizeB;     // +0x10
+    uint32_t mWord14;    // +0x14
+};
+static_assert(sizeof(GZAppLayout) == 0x40 && sizeof(CommonImplLayout) == 0x18, "the bases' sizes");
+
 // The application object as the tests read it: the old hook-shaped layout (the class itself is ts::cTSAppFW).
 struct cTSAppFW {
     static constexpr uint32_t kSize = 0x268;
@@ -61,9 +78,9 @@ struct cTSAppFW {
 
 
 
-    appbase::cGZApp mApp;                     // +0x00
+    GZAppLayout mApp;                         // +0x00
     const void *mAppFWVTable;                 // +0x40
-    appbase::cTSAppCommonImpl mCommonImpl;    // +0x44
+    CommonImplLayout mCommonImpl;             // +0x44
     const void *mMessageTargetVTable;         // +0x5c
     void *mPtr60;                             // +0x60 cleared by the constructor
     std::set<uint32_t> mServiceIds;           // +0x64 0xc3, 0xce1505fd, 0xce, 0xcd
@@ -121,12 +138,20 @@ std::string Joined()
     return gLog.text;
 }
 
+// An object's bytes in hex, a 4-aligned word that is a vtable pair's table of ours written as the game's
+// (tests/vt_pairs.h).
 std::string Hex(const void *data, size_t n)
 {
     std::string out;
     char b[4];
+    const auto *bytes = static_cast<const uint8_t *>(data);
     for (size_t i = 0; i < n; ++i) {
-        std::snprintf(b, sizeof(b), "%02x", static_cast<const uint8_t *>(data)[i]);
+        uint8_t v = bytes[i];
+        if (const size_t w = i & ~size_t(3); w + 4 <= n) {
+            const uint32_t game = vtpair::ToGame(vtpair::WordAt(bytes, w));
+            v = uint8_t(game >> (8 * (i - w)));
+        }
+        std::snprintf(b, sizeof(b), "%02x", v);
         out += b;
     }
     return out;
@@ -136,15 +161,15 @@ void ExpectSame(difftest::Context &ctx, const char *what, const std::string &a, 
 {
     ++ctx.cases;
     if (a != b) {
-        // From a little before the first difference.
+        // From a little before the first difference; Context::Fail keeps 512 characters, so both texts must fit (lane 261123p: 450 each cut the second to 3 characters).
         size_t first = 0;
         while (first < a.size() && first < b.size() && a[first] == b[first]) ++first;
-        size_t from = first > 200 ? first - 200 : 0;
-        std::string x = a.substr(from, 450);
-        std::string y = b.substr(from, 450);
+        size_t from = first > 60 ? first - 60 : 0;
+        std::string x = a.substr(from, 200);
+        std::string y = b.substr(from, 200);
         for (char &c : x) if (c == '\n') c = '|';
         for (char &c : y) if (c == '\n') c = '|';
-        ctx.Fail("%s:\n  original: %s\n  ours:     %s", what, x.c_str(), y.c_str());
+        ctx.Fail("%s (first difference at %zu):\n  original: %s\n  ours:     %s", what, first, x.c_str(), y.c_str());
     }
 }
 
@@ -208,16 +233,14 @@ uint32_t __fastcall WrapTryLock(void *self, void *)
 // The single-instance mutexes the constructor creates ("Global\The Sims 2", "... Body Shop") are machine-wide: while one
 // difftest process holds them (a constructed application, a Holder), another's constructor sees "already running" on one
 // side only. Env takes this lock for its life so that runners side by side (difftest --jobs) take turns. A test that
-// crashes skips the destructor and keeps it until its runner ends: the wait gives up after a minute and goes on.
+// crashes skips the destructor, but a named mutex whose owner process ended is handed on at once (WAIT_ABANDONED), so the
+// wait has no limit: with one (60 s, lane 261123p: validation 2026-11-23, the lock queue under full-suite load outlasted it,
+// "going on without it", and cTSAppFW_PreFrameworkInit saw mOtherInstance set on one side) the test fails on a loaded machine.
 class SingleInstanceLock {
 public:
     SingleInstanceLock() : mutex(CreateMutexW(nullptr, FALSE, L"Local\\ts2difftest app single-instance mutexes"))
     {
-        if (mutex && WaitForSingleObject(mutex, 60000) == WAIT_TIMEOUT) {
-            std::fprintf(stderr, "app_fixture: another difftest runner held the single-instance lock for a minute; going on without it\n");
-            CloseHandle(mutex);
-            mutex = nullptr;
-        }
+        if (mutex) WaitForSingleObject(mutex, INFINITE); // taken, or handed on abandoned by a runner that died
     }
     ~SingleInstanceLock()
     {
@@ -266,9 +289,25 @@ public:
         vt[0] = reinterpret_cast<void *>(&WrapDelete);
         vt[2] = reinterpret_cast<void *>(&WrapUnlock);
         vt[3] = reinterpret_cast<void *>(&WrapTryLock);
+        // Object-representation read of our compiler-emitted vptr without invoking ~cRZMutex().
+        union Sample {
+            cRZMutex m;
+            Sample() : m() {}
+            ~Sample() {}
+        } sample;
+        std::memcpy(&ourVt, &sample.m, sizeof(ourVt));
+        VirtualProtect(ourVt, sizeof(savedOurSlots), PAGE_READWRITE, &savedOurProt);
+        for (int i = 0; i < 4; ++i) savedOurSlots[i] = ourVt[i];
+        ourVt[0] = reinterpret_cast<void *>(&WrapDelete);
+        ourVt[2] = reinterpret_cast<void *>(&WrapUnlock);
+        ourVt[3] = reinterpret_cast<void *>(&WrapTryLock);
     }
     ~Env()
     {
+        // Restore our vtable slots and page protection patched by Env::Env; no test assertion is removed.
+        for (int i = 0; i < 4; ++i) ourVt[i] = savedOurSlots[i];
+        DWORD ignored;
+        VirtualProtect(ourVt, sizeof(savedOurSlots), savedOurProt, &ignored);
         void **vt = ctx.image.At<void *>(kMutexVTable);
         for (int i = 0; i < 4; ++i) vt[i] = savedSlots[i];
         *resolved = savedResolved;
@@ -292,6 +331,9 @@ private:
     void **cached, **debugger, **instance;
     uint8_t savedResolved;
     void *savedCached, *savedDebugger, *savedInstance, *savedSlots[4];
+    void **ourVt = nullptr;
+    void *savedOurSlots[4]{};
+    DWORD savedOurProt = 0;
 };
 
 // ---- the command line double ----
@@ -430,9 +472,9 @@ void LearnOurVTables()
     gVtKinds[11].ours = *reinterpret_cast<void **>(memory);
     gVtKinds[12].ours = *reinterpret_cast<void **>(memory + 4);
     rz::cRZSystemServiceAdapters::Destruct(base, nullptr);
-    auto *unknown = rz::cRZUnknownMTAdapters::Construct(memory, nullptr);
+    auto *unknown = rz::cRZUnknownMTAdapters::Construct(memory);
     gVtKinds[13].ours = *reinterpret_cast<void **>(memory);
-    rz::cRZUnknownMTAdapters::Destruct(unknown, nullptr);
+    rz::cRZUnknownMTAdapters::Destruct(unknown);
     auto *common = ts::cTSAppCommonImplAdapters::Construct(memory, nullptr);
     gVtKinds[14].ours = *reinterpret_cast<void **>(memory);
     ts::cTSAppCommonImplAdapters::Destruct(common, nullptr);

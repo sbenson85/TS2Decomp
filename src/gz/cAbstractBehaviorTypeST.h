@@ -38,7 +38,7 @@ public:
     uint32_t Release() override
     {
         if ((this->mRefCount & behavior_mt::kCountMask) == 1) {
-            if (Base::GetEventManager()) Base::GetEventManager()->DisconnectAll(this);
+            if (Base::GetEventManager()) Base::GetEventManager()->DisconnectAll(this->BehaviorFace());
             delete this;
             return 0;
         }
@@ -48,7 +48,7 @@ public:
 
     // 0xa37c70 (the composition instantiation's): the connection manager's cConnectionChangedEvent keeps the active
     // bit in step. Classes extend it (their own slot 3 calls this first).
-    void OnEvent(uint32_t type, uint32_t, void *, uint32_t) override
+    void OnEvent(uint32_t type, uint32_t, void *, cIGZUnknown *) override
     {
         if (type == cConnectionChangedEvent::kType) SyncActive();
     }
@@ -57,7 +57,7 @@ protected:
     // OnEvent's cConnectionChangedEvent (0x5b51e806): the active bit follows whether anyone listens to this object.
     void SyncActive()
     {
-        const bool listened = Base::GetEventManager()->HasConnectionsFrom(this);
+        const bool listened = Base::GetEventManager()->HasConnectionsFrom(this->BehaviorFace());
         if (static_cast<uint8_t>(this->mRefCount >> 31) != static_cast<uint8_t>(listened))
             this->mRefCount += behavior_mt::kActiveBit;
     }

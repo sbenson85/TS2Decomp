@@ -6,8 +6,9 @@
 
 namespace hexparse {
 
-// 0x1b0e2c (__cdecl, size-built): leading white space skipped (the CRT's isspace on the sign-extended character), an
-// optional "0x" / "0X", then up to 8 hexadecimal digits (either case) up to the first other character. No digits: 0.
+// 0x1b0e2c (__cdecl, size-built): leading white space skipped (the CRT's isspace; the image passes the sign-extended
+// character, which reads outside the table above 0x7f, so ours passes it as unsigned char: such a byte is not space),
+// an optional "0x" / "0X", then up to 8 hexadecimal digits (either case) up to the first other character. No digits: 0.
 uint32_t __cdecl ParseHex32(const char *text);
 
 // 0x4f8eb0 (__cdecl): the GUID text's characters other than '-', '{' and '}' taken in groups of 8, each group parsed

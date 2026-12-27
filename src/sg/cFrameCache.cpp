@@ -1,8 +1,5 @@
 #include "sg/cFrameCache.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "gz/cIGZUnknown.h"
 #include "sg/cDisplayList.h" // LightRecord
 #include "sg/cLightRefNode.h"
 
@@ -12,6 +9,11 @@
 
 namespace nGZSceneGraph {
 
+cFrameCache *__cdecl cFrameCache::Create()
+{
+    return new (std::nothrow) cFrameCache;
+}
+
 bool cFrameCache::QueryInterface(uint32_t iid, void **out)
 {
     if (!out) return false;
@@ -19,22 +21,21 @@ bool cFrameCache::QueryInterface(uint32_t iid, void **out)
     case 1:
     case kIid:
         *out = this;
-        VirtualCall<uint32_t(__thiscall *)(void *), 1>(this); // AddRef
+        AddRef();
         return true;
     }
     return false;
 }
 
-cFrameCache *cFrameCache::DeletingDestructor(uint32_t flags)
+uint32_t cFrameCache::Release()
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cFrameCache));
-    return this;
+    if (--mRefCount != 0) return mRefCount;
+    delete this;
+    return 0;
 }
 
-void cFrameCache::Destruct()
+cFrameCache::~cFrameCache()
 {
-    mVTable = GameAddress<const void>(kVTable);
     Flip(0, 0);
     Flip(0, 0);
     std::vector<Held>().swap(mHeldLast);
@@ -85,7 +86,7 @@ cFrameCache::Blob &ThisFrameBlob(cFrameCache &cache, uint32_t slot)
 // A blob's cumulative count through light type `type` (nibble `type` of words 5-7).
 uint32_t CountThrough(const cFrameCache::Blob &blob, uint32_t type)
 {
-    return blob.mWords[5 + (type >> 3)] >> ((type & 7) * 4) & 0xf;
+    return (blob.mWords[5 + (type >> 3)] >> ((type & 7) * 4)) & 0xf;
 }
 
 } // namespace
@@ -134,7 +135,7 @@ cFrameCache::Blob *cFrameCache::StoreLights(uint32_t slot, const float *ambient,
         counts[type] = 0;
         blob.mWords[5 + (type >> 3)] |= through << ((type & 7) * 4);
     }
-    if (mHeld.empty() || blob.mWords[1] >= mHeld.size()) return &blob;
+    if (blob.mWords[1] >= mHeld.size()) return &blob;
     Held *const to = mHeld.data() + blob.mWords[1];
     for (int32_t j = 0; j < total; ++j) {
         const LightChoice &choice = j < countA ? a->mData[j] : b->mData[j - countA];
@@ -147,6 +148,18 @@ cFrameCache::Blob *cFrameCache::StoreLights(uint32_t slot, const float *ambient,
         std::memcpy(&to[at].mWord, &choice.mStrength, 4);
     }
     return &blob;
+}
+
+bool __fastcall cFrameCacheAdapters::QueryInterface(cFrameCache *self, void *, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cFrameCache::QueryInterface(iid, out);
+}
+
+cFrameCache *__fastcall cFrameCacheAdapters::DeletingDestructor(cFrameCache *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cFrameCache::~cFrameCache();
+    if (flags & 1) ::operator delete(self, sizeof(cFrameCache));
+    return self;
 }
 
 } // namespace nGZSceneGraph

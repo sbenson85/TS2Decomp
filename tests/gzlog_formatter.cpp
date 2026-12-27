@@ -113,7 +113,7 @@ struct Crt {
     shape::CodePatch strftimePatch{kImageStrftime, shape::CodeOf(&StandStrftime)};
     shape::CodePatch gmtimePatch{kImageGmtime, shape::CodeOf(&StandGmtime)};
     shape::CodePatch localtimePatch{kImageLocaltime, shape::CodeOf(&StandLocaltime)};
-    shape::StandIn stringSprintf{kStringSprintf, &cRZString::Sprintf, &StandStringSprintf};
+    shape::StandIn stringSprintf{kStringSprintf, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandStringSprintf};
 };
 
 // ---- the fakes ----
@@ -150,6 +150,11 @@ uint32_t __fastcall StreamString(FakeStream *, void *, const cRZString *text)
     return gWriteCount++;
 }
 void *gStreamVTable[16];
+
+// The fakes are laid out as objects whose first word is their (hand-built, game-shaped) vtable, so both sides call
+// their slots the same way; our typed members take them as the interfaces they stand in for.
+cIGZOStream *AsStream(FakeStream *stream) { return reinterpret_cast<cIGZOStream *>(stream); }
+cIGZLogRecord *AsRecord(FakeRecord *record) { return reinterpret_cast<cIGZLogRecord *>(record); }
 
 // The memory report: GetModuleHandleA / GetProcAddress fakes and a report object whose slot 9 prints.
 struct FakeReport {
@@ -272,19 +277,19 @@ int32_t NearTime(std::mt19937 &rng, const cLogTimestamp *t)
 // A pair of formatters, A built by the image's constructor, B by ours, with the same strings.
 struct Formatters {
     difftest::Context &ctx;
-    cLogFormatterText *a, *b;
+    cGZLogFormatterText *a, *b;
     Formatters(difftest::Context &c) : ctx(c)
     {
-        a = static_cast<cLogFormatterText *>(::operator new(cLogFormatterText::kSize));
-        b = static_cast<cLogFormatterText *>(::operator new(cLogFormatterText::kSize));
-        ctx.Original<cLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor)(a);
-        b->Construct();
+        a = static_cast<cGZLogFormatterText *>(::operator new(cGZLogFormatterText::kSize));
+        b = static_cast<cGZLogFormatterText *>(::operator new(cGZLogFormatterText::kSize));
+        ctx.Original<cGZLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor)(a);
+        cGZLogFormatterTextAdapters::Construct(b);
     }
     ~Formatters()
     {
         ctx.Original<void(__thiscall *)(void *)>(kFormatterDtor)(a);
         ::operator delete(a);
-        b->Destruct();
+        cGZLogFormatterTextAdapters::Destruct(b);
         ::operator delete(b);
     }
     Formatters(const Formatters &) = delete;
@@ -296,7 +301,7 @@ struct Formatters {
     }
 };
 
-std::string StringsOf(const cLogFormatterText *f)
+std::string StringsOf(const cGZLogFormatterText *f)
 {
     std::string s = "name '" + f->mName.mString + "'";
     for (const cRZString &x : f->mFormats) s += " f'" + x.mString + "'";
@@ -310,10 +315,10 @@ constexpr size_t kPresetCount = sizeof(kPresetNames) / sizeof(kPresetNames[0]);
 std::unique_ptr<AliasMap> MakeAliases()
 {
     auto m = std::make_unique<AliasMap>();
-    AddAliasText(m.get(), nullptr, "DebugFormat", "#%r %t %G: %M\\n");
-    AddAliasText(m.get(), nullptr, "Plain", "%M");
-    AddAliasText(m.get(), nullptr, "NoPreset", "");
-    AddAliasText(m.get(), nullptr, "", "empty-key");
+    m.get()->Add("DebugFormat", "#%r %t %G: %M\\n");
+    m.get()->Add("Plain", "%M");
+    m.get()->Add("NoPreset", "");
+    m.get()->Add("", "empty-key");
     return m;
 }
 
@@ -398,7 +403,7 @@ DIFF_TEST(GZLogFormatter_LevelIndex, kLevelIndex)
     for (int i = 0; i < 2000; ++i) {
         const int32_t level = i < 20 ? i - 5 : static_cast<int32_t>(rng());
         ++ctx.cases;
-        const int32_t ra = original(nullptr, level), rb = cLogFormatterText::LevelIndex(level);
+        const int32_t ra = original(nullptr, level), rb = cGZLogFormatterText::LevelIndex(level);
         if (ra != rb) ctx.Fail("%d: %d / %d", level, ra, rb);
     }
 }
@@ -413,7 +418,7 @@ DIFF_TEST(GZLogFormatter_LookupAlias, kLookupAlias)
         LogString outA, outB;
         outA.mString = outB.mString = rng() % 2 ? "previous text" : "";
         const uint8_t ra = static_cast<uint8_t>(original(aliases.get(), name, &outA));
-        const uint8_t rb = LookupAlias(aliases.get(), nullptr, name, &outB);
+        const uint8_t rb = aliases.get()->Lookup(name, &outB);
         ++ctx.cases;
         if (ra != rb || outA.mString != outB.mString) ctx.Fail("'%s': %u '%s' / %u '%s'", name, ra, outA.mString.c_str(), rb, outB.mString.c_str());
     }
@@ -430,13 +435,13 @@ DIFF_TEST(GZLogFormatter_SetFormat, kSetFormat)
         PointTexts(globals, kNoPresets[i % 2]);
         Formatters f(ctx);
         AliasMap *map = rng() % 6 ? aliases.get() : nullptr;
-        f.Both([&](cLogFormatterText *x) { x->mAliases = map; });
+        f.Both([&](cGZLogFormatterText *x) { x->mAliases = map; });
         const int calls = 1 + static_cast<int>(rng() % 6);
         for (int k = 0; k < calls; ++k) {
             const int32_t level = static_cast<int32_t>(rng() % 10) - 1;
             const char *preset = kPresetNames[rng() % kPresetCount];
             original(f.a, level, preset);
-            f.b->SetFormat(level, preset);
+            f.b->cGZLogFormatterText::SetFormat(level, preset);
             ++ctx.cases;
             const std::string sa = StringsOf(f.a), sb = StringsOf(f.b);
             if (sa != sb) ctx.Fail("case %d (%d, '%s'): %.220s / %.220s", i, level, preset, sa.c_str(), sb.c_str());
@@ -460,7 +465,7 @@ DIFF_TEST(GZLogFormatter_Expand, kExpand)
         f.b->mTimestamp = sb.Get();
         const std::string start = rng() % 2 ? "prefix " : "";
         const std::string scratch = rng() % 2 ? "old" : "";
-        f.Both([&](cLogFormatterText *x) { x->mOutput.mString = start; x->mScratch.mString = scratch; });
+        f.Both([&](cGZLogFormatterText *x) { x->mOutput.mString = start; x->mScratch.mString = scratch; });
         FakeRecord record = RandomRecord(rng);
         record.words[6] = NearTime(rng, sa.Get());
         gHasReport = rng() % 2 != 0;
@@ -469,7 +474,7 @@ DIFF_TEST(GZLogFormatter_Expand, kExpand)
         original(f.a, &record, code);
         const std::string logA = gLog;
         gLog.clear();
-        f.b->Expand(&record, code);
+        f.b->Expand(AsRecord(&record), code);
         ++ctx.cases;
         const std::string a = StringsOf(f.a), b = StringsOf(f.b);
         if (a != b) ctx.Fail("case %d '%c': %.200s / %.200s", i, code, a.c_str(), b.c_str());
@@ -498,10 +503,10 @@ void RunCompose(difftest::Context &ctx, bool viaFormat, uint32_t seed)
         f.b->mTimestamp = sb.Get();
         for (int k = 0; k < 5; ++k) {
             const std::string text = rng() % 5 ? RandomFormat(rng) : "";
-            f.Both([&](cLogFormatterText *x) { x->mFormats[k].mString = text; });
+            f.Both([&](cGZLogFormatterText *x) { x->mFormats[k].mString = text; });
         }
         const std::string start = rng() % 2 ? "stale output" : "";
-        f.Both([&](cLogFormatterText *x) { x->mOutput.mString = start; });
+        f.Both([&](cGZLogFormatterText *x) { x->mOutput.mString = start; });
         FakeRecord record = RandomRecord(rng);
         record.words[6] = NearTime(rng, sa.Get());
         gHasReport = rng() % 2 != 0;
@@ -511,8 +516,8 @@ void RunCompose(difftest::Context &ctx, bool viaFormat, uint32_t seed)
         else compose(f.a, &record);
         const std::string logA = gLog;
         gLog.clear();
-        if (viaFormat) rb = f.b->Format(&record);
-        else f.b->Compose(&record);
+        if (viaFormat) rb = f.b->cGZLogFormatterText::Format(AsRecord(&record));
+        else f.b->Compose(AsRecord(&record));
         ++ctx.cases;
         const std::string a = StringsOf(f.a), b = StringsOf(f.b);
         if (a != b) ctx.Fail("case %d (level %d): %.220s / %.220s", i, record.words[3], a.c_str(), b.c_str());
@@ -546,7 +551,7 @@ DIFF_TEST(GZLogFormatter_Write, kWrite)
         const std::string name = rng() % 3 ? "Default" : "";
         std::string presets[5];
         for (std::string &p : presets) p = kPresetNames[rng() % kPresetCount];
-        f.Both([&](cLogFormatterText *x) {
+        f.Both([&](cGZLogFormatterText *x) {
             x->mName.mString = name;
             for (int k = 0; k < 5; ++k) x->mPresets[k].mString = presets[k];
         });
@@ -556,7 +561,7 @@ DIFF_TEST(GZLogFormatter_Write, kWrite)
         const std::string logA = gLog;
         gLog.clear();
         gWriteCount = 0;
-        f.b->Write(&stream);
+        f.b->cGZLogFormatterText::Write(AsStream(&stream));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: %.240s / %.240s", i, logA.c_str(), gLog.c_str());
     }
@@ -565,7 +570,7 @@ DIFF_TEST(GZLogFormatter_Write, kWrite)
 DIFF_TEST(GZLogFormatter_Clone, kClone)
 {
     Globals globals(ctx);
-    auto original = ctx.Original<cLogFormatterText *(__thiscall *)(void *)>(kClone);
+    auto original = ctx.Original<cGZLogFormatterText *(__thiscall *)(void *)>(kClone);
     std::mt19937 rng(kClone);
     auto aliases = MakeAliases();
     static const char *const kNoPresets[] = {"NoPreset", "none!"};
@@ -576,7 +581,7 @@ DIFF_TEST(GZLogFormatter_Clone, kClone)
         cLogTimestamp *stamp = reinterpret_cast<cLogTimestamp *>(static_cast<uintptr_t>(0x10000 + rng() % 0x10000));
         std::string texts[11];
         for (std::string &t : texts) t = rng() % 3 ? RandomFormat(rng) : "";
-        f.Both([&](cLogFormatterText *x) {
+        f.Both([&](cGZLogFormatterText *x) {
             x->mAliases = map;
             x->mTimestamp = stamp;
             x->mName.mString = texts[10];
@@ -585,16 +590,16 @@ DIFF_TEST(GZLogFormatter_Clone, kClone)
                 x->mPresets[k].mString = texts[5 + k];
             }
         });
-        cLogFormatterText *ca = original(f.a);
-        cLogFormatterText *cb = f.b->Clone();
+        cGZLogFormatterText *ca = original(f.a);
+        cGZLogFormatterText *cb = f.b->cGZLogFormatterText::Clone();
         ++ctx.cases;
         const std::string sa = StringsOf(ca), sb = StringsOf(cb);
         if (sa != sb) ctx.Fail("case %d: %.220s / %.220s", i, sa.c_str(), sb.c_str());
         if (ca->mAliases != cb->mAliases || ca->mTimestamp != cb->mTimestamp || cb->mAliases != map || cb->mTimestamp != stamp) ctx.Fail("case %d: table or time stamp", i);
-        if (ca->mVTable != cb->mVTable || ca->mUnknown.mVTable != cb->mUnknown.mVTable || ca->mUnknown.mRefCount != cb->mUnknown.mRefCount) ctx.Fail("case %d: vtables or count", i);
+        if (!vtpair::Same(vtpair::WordAt(ca), vtpair::WordAt(cb)) || !vtpair::Same(vtpair::WordAt(ca, 4), vtpair::WordAt(cb, 4)) || ca->mRefCount != cb->mRefCount) ctx.Fail("case %d: vtables or count", i);
         ctx.Original<void(__thiscall *)(void *)>(kFormatterDtor)(ca);
         ::operator delete(ca);
-        cb->Destruct();
+        cGZLogFormatterTextAdapters::Destruct(cb);
         ::operator delete(cb);
     }
 }

@@ -4,6 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "compgeom/CompGeom.h"
+
+namespace ifaces {
+class cTSObject;
+}
+namespace ObjectPlacement {
+class SnapState;
+}
+
 // SimAntics primitive handlers, lane X (1.18.0.187): opcode 0x73 (Debug, 0x586560) and opcode 0x2e (Snap, 0x5a5210),
 // each `handler(this = the object, frame, param)` (__thiscall, ret 8) called from cTSObject::vf332 (0x534650). They
 // return the branch code the interpreter takes and report bad operands by throwing a 16-bit code (`throw (short)n`).
@@ -13,8 +22,8 @@ struct PrimXObject {
     void **mVTable;       // +0x00 primary vtable (cTSObject, 0xdd2f0c)
     void **mSecondary;    // +0x04 vtable of the secondary subobject (this + 4); slot 7 reads an operand
     uint8_t mPad[0x38];   // +0x08..+0x3f
-    void *mContext;       // +0x40 the context holder: slot 3 the settings object, 6 the person list, 17, 24, 26 lists
-    uint32_t mField44;    // +0x44 non-zero while the object is driven by the debug console (Debug only prints then)
+    void *mContext;               // +0x40 the context holder: slot 3 the settings object, 6 the person list, 17, 24, 26 lists
+    uint32_t mDebugConsoleDriven; // +0x44 non-zero while the object is driven by the debug console (Debug only prints then)
 
     // 0x586560 (opcode 0x73, Debug; 4,987 bytes). Does nothing (returns 1) unless the cached singleton (0x20ddfb) says
     // slot 31 yes. Builds the object's text (its slot 61 object's name + ", ID n") and the person's (found in the
@@ -28,6 +37,14 @@ struct PrimXObject {
 
     // 0x5a5210 (opcode 0x2e, Snap; 5,466 bytes).
     uint32_t Prim2E(void *frame, const PrimParamView *param);
+
+    // 0x5a6780 (the snap worker of opcode 0x2e, 1,708 bytes; 14 stack words): moves the object from `here` to `goal`
+    // (world positions, the level as an integer in the third word), or into slot `slot` of `target`. Returns 1 when it
+    // fits (and, unless `testOnly`, has been placed); 0 otherwise, with the reason added to `state` (or, for a room
+    // mismatch, 2 stored through `outcome`).
+    uint32_t SnapTo(nGZCompGeom::Vec3 here, nGZCompGeom::Vec3 goal, ifaces::cTSObject *target, int32_t slot,
+                    bool ignoresRoom, bool ignoresWall, int32_t rotation, bool testOnly,
+                    ObjectPlacement::SnapState *state, int16_t *outcome);
 };
 static_assert(offsetof(PrimXObject, mContext) == 0x40, "PrimXObject layout");
-static_assert(offsetof(PrimXObject, mField44) == 0x44, "PrimXObject layout");
+static_assert(offsetof(PrimXObject, mDebugConsoleDriven) == 0x44, "PrimXObject layout");

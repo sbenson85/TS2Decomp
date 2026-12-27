@@ -11,8 +11,11 @@
 // after any change to the sibling order. Nodes are never freed: the pool's slots stay valid for the run.
 #include "ts_effects_collection.h"
 
+#include "gz/cFloatEvents.h"
 #include "gz/cGZEventReflector.h"
+#include "gz/cVector4fEvent.h"
 #include "sg/SGNodeInterfaces.h"
+#include "shape.h"
 
 #include <bit>
 #include <cstdint>
@@ -94,13 +97,25 @@ inline nGZEvent::cEventAttribute *__fastcall ChildGetAttribute(ChildNode *n, voi
     const int list = ParameterList(id);
     if (list >= 0) {
         out->mId = id;
-        out->mWord08 = n->lists[list];
+        out->mCount = n->lists[list];
     }
     return out;
 }
+// Normalize our real cFloatEvent/cVector3fEvent/cVector4fEvent vtable pointers to their
+// corresponding game vtable RVAs (normalization per docs/verification.md).
+inline uint32_t EventVTableCode(uint32_t word)
+{
+    static const uint32_t kGame[] = {shape::P(shape::GameVTable(nGZEvent::cFloatEvent::kGameVTable)),
+                                     shape::P(shape::GameVTable(nGZEvent::cVector3fEvent::kGameVTable)),
+                                     shape::P(shape::GameVTable(nGZEvent::cVector4fEvent::kGameVTable))};
+    static const uint32_t kOurs[] = {shape::P(nGZEvent::cFloatEvent::OwnVTable()),
+                                     shape::P(nGZEvent::cVector3fEvent::OwnVTable()),
+                                     shape::P(nGZEvent::cVector4fEvent::OwnVTable())};
+    return shape::VtCode(word, 3, kGame, kOurs);
+}
 inline void __fastcall ChildSetAttribute(ChildNode *n, void *, uint32_t id, uint32_t parameter, const uint32_t *event)
 {
-    Ev({evChildSet, n->id, id, parameter, event[0]});
+    Ev({evChildSet, n->id, id, parameter, EventVTableCode(event[0])});
     const int list = ParameterList(id);
     for (int i = 0; i <= list; ++i) Ev({event[1 + i]});
     if (list >= 0) ++gParameterSets[list];

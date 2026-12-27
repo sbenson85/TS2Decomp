@@ -30,7 +30,7 @@ DIFF_TEST(PrimPerson_Prim03, 0x521860)
     const SavedGlobals saved(ctx);
     GameAllocatorFixture allocator;
     // The file class is ours (rz/RZFileStreams.h): the stand-in covers the image's constructor and ours.
-    shape::StandIn fileClass(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &SearchFileClassStandIn);
+    shape::StandIn fileClass(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &SearchFileClassStandIn);
     auto original = ctx.Original<OrigFn>(0x521860);
     SearchCover cover;
     RunSeeds(
@@ -75,8 +75,6 @@ DIFF_TEST(PrimPerson_Prim03, 0x521860)
             cover.nodeObject += CountOf(o.trace, OffsetIn(&w.fk[kSettings], w), 29u << 8 | 1u) != 0;
             for (int i = 0; i < kEntries; ++i) cover.pairs += CountOf(o.trace, OffsetIn(&w.fk[kT0 + i], w), 1u << 8) != 0;
         });
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (cover.refused < 500 || cover.ran < 2000 || cover.started < 2000 || cover.loops < 5000 || cover.gathered < 5000 || cover.thrown < 2000 || cover.chose < 1000 ||
         cover.nodeObject < 5000 || std::getenv("GATHER_COVER"))
         ctx.Fail("coverage: refused %u ran %u started %u loops %u gathered %u thrown %u chose %u node object %u pairs-ish %u", cover.refused, cover.ran, cover.started,

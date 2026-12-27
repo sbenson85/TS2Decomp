@@ -4,6 +4,7 @@
 
 #include "game/game.h"
 #include "game/original.h"
+#include "gz/cAbstractBehaviorTypeMT.h" // DefaultAttribute
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
 #include "rz/cRZString.h"
@@ -37,6 +38,12 @@ nGZEvent::cEventAttributeMap *__cdecl cObjectGraphBehaviorTraits::RegistryFor(ui
     return &*gObjectGraphRegistry;
 }
 
+nGZEvent::cEventAttributeMap *__cdecl cObjectGraphBehaviorTraits::Registry()
+{
+    const nGZEvent::cEventAttribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
+    return RegistryFor(0, &defaults);
+}
+
 void cObjectGraphBehaviorTraits::ResetRegistryForTest() { gObjectGraphRegistry.reset(); }
 
 void cObjectGraphBehaviorTraits::RegisterEvents()
@@ -65,7 +72,7 @@ ServiceCell *ConstructCell(ServiceCell *cell, uint32_t handle) { return cell->Co
 void AssignText(ServiceCell &tag, const char *text)
 {
     ServiceCell temp;
-    tag.Assign(&temp.Open(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text)), 1)->mValue);
+    tag.Assign(&temp.Open(text, 1)->mValue);
     temp.Close();
 }
 
@@ -113,7 +120,7 @@ namespace {
 void TellNode(cIObjectGraphNode *node, uint32_t kind, uint32_t iid)
 {
     cSubordinateListChanged body(kind, iid);
-    node->OnEvent(cSubordinateListChanged::kEventId, 0, &body, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(node)));
+    node->OnEvent(cSubordinateListChanged::kEventId, 0, &body, node);
 }
 
 void TellSubordinate(cIObjectGraphNode *node, uint32_t iid, cIObjectGraphNode *subordinate, uint32_t disconnecting)
@@ -152,9 +159,7 @@ cIGZUnknown *NewTypeName(const char *name)
     // A heap cRZString as the original builds it inline: a cRZString vtable (ours), the text, count 0; then counted once.
     // (Its operator new throws on failure, so the original's null branch is dead.)
     cRZString *const string = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    string->mVTable = cRZString::VTable();
-    ::new (&string->mString) std::string(name);
-    string->mRefCount = 0;
+    ::new (string) cRZString(name);
     cIGZUnknown *const counted = reinterpret_cast<cIGZUnknown *>(string);
     counted->AddRef();
     return counted;
@@ -280,7 +285,7 @@ void cObjectGraphNodeImpl::SetTag(cIObjectGraphNode *outer, const char *tag)
     DropLegacyTag(outer);
     ServiceCell temp;
     if (tag)
-        temp.Open(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tag)), 1);
+        temp.Open(tag, 1);
     else
         ConstructCell(&temp, kNoTag);
     mTag.Assign(&temp.mValue);
@@ -301,14 +306,14 @@ uint32_t cObjectGraphNodeImpl::GetTagHandle()
 const char *cObjectGraphNodeImpl::GetTag()
 {
     AdoptLegacyTag();
-    const char *const text = reinterpret_cast<const char *>(static_cast<uintptr_t>(Dispatch8(&mTag)));
+    const char *const text = mTag.GetText();
     return text && *text ? text : nullptr;
 }
 
 cPersistTypeInfo *cObjectGraphNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cObjectGraphNode");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }
@@ -329,7 +334,7 @@ void cObjectGraphNodeImpl::Write(cIObjectGraphNode *outer, ifaces::cIGZPersistWr
         if (e->IsPersistent()) writer->WriteObjectRef(e);
     }
     const char *const tag = GetTag();
-    writer->WriteRZCharStr(const_cast<char *>(tag ? tag : ts2_rva_d9b9d0));
+    writer->WriteRZCharStr(tag ? tag : ts2_rva_d9b9d0);
 }
 
 void cObjectGraphNodeImpl::CopyTo(cIObjectGraphNode *source, cIObjectGraphNode *target, uint32_t, cINodeCloneContext *)

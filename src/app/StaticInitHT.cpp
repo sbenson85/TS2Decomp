@@ -4,7 +4,9 @@
 #include "app/ReporterDump.h"
 #include "app/StaticInit.h"
 #include "game/game.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/COMDirectors.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/MiscHelpersA.h"
@@ -39,41 +41,21 @@ void Record7c::Destruct()
     first.Destruct();
 }
 
-MotiveCurve::MotiveCurve()
-    : vtable(GameAddress(kVTable)), words{}, baseIndex(-1), face(GameAddress(kFaceVTable)), index(-1)
-{
-}
+void MotiveCurveSet::Construct() { ::new (this) MotiveCurveSet(); }
 
-MotiveCurve::~MotiveCurve() { VirtualCall<void *(__thiscall *)(void *, uint32_t), kSlotDestruct>(this, 0u); }
-
-void MotiveCurveSet::Construct()
-{
-    vtable = GameAddress(kBaseVTable);
-    ::new (static_cast<void *>(&curves)) std::vector<MotiveCurve>();
-    word10 = 0;
-    curves.resize(kCurves);
-    vtable = GameAddress(kVTable);
-}
-
-void MotiveCurveSet::Destruct()
-{
-    // 0x416c60 stores the array's vtable, then 0x47e2e0 the base's: the second store is what stays.
-    vtable = GameAddress(kBaseVTable);
-    std::destroy_at(&curves);
-}
+void MotiveCurveSet::Destruct() { this->MotiveCurveSet::~MotiveCurveSet(); }
 
 MapRecord::MapRecord()
 {
     std::memset(bytes, 0, sizeof(bytes));
     At<cRZString>(kName)->Construct();
     At<cRZString>(kText)->Construct();
-    *At<const void *>(kBuffer) = GameAddress(kBufferVTable);
+    ::new (At<nTSWorld::c2DArray<uint8_t>>(kBuffer)) nTSWorld::c2DArray<uint8_t>();
 }
 
 MapRecord::~MapRecord()
 {
-    *At<const void *>(kBuffer) = GameAddress(kBufferVTable);
-    std::destroy_at(At<std::vector<uint8_t>>(kBufferBytes));
+    std::destroy_at(At<nTSWorld::c2DArray<uint8_t>>(kBuffer));
     std::destroy_at(At<std::vector<Row>>(kRows));
     At<cRZString>(kText)->Destruct();
     At<cRZString>(kName)->Destruct();
@@ -89,29 +71,27 @@ ListRecord::~ListRecord() { reinterpret_cast<cRZString *>(bytes + kName)->Destru
 
 void ActionLog::Flush()
 {
-    for (cRZString *line = lines.mFirst; line != lines.mLast; ++line)
-        VirtualCall<void(__thiscall *)(void *, const char *), kOutSlotWrite>(out, line->mString.c_str());
+    for (cRZString *line = lines.mFirst; line != lines.mLast; ++line) out->SetRZCharStr(line->mString.c_str());
     if (lines.mFirst == lines.mLast) return;
     for (cRZString *line = lines.mFirst; line != lines.mLast; ++line)
         VirtualCall<void *(__thiscall *)(void *, uint32_t), cRZStringVector::kSlotDeletingDestructor>(line, 0u);
     lines.mLast = lines.mFirst;
 }
 
-void ActionLog::Destruct()
+ActionLog::~ActionLog()
 {
-    vtable = GameAddress(kVTable);
     if (out) {
         Flush();
-        VirtualCall<void(__thiscall *)(void *), kOutSlotClose>(out);
-        VirtualCall<void(__thiscall *)(void *), kOutSlotFlush>(out);
-        if (out) VirtualCall<void *(__thiscall *)(void *, uint32_t), kOutSlotDelete>(out, 1u);
+        out->Flush();
+        out->Reset();
+        delete out;
         out = nullptr;
     }
     flag4 = 0;
-    name.Destruct();
-    lines.Tidy();
-    std::destroy_at(&counts);
+    // Member destructors run in reverse declaration order: name (~cRZString), lines (Tidy), counts (~unordered_map).
 }
+
+void ActionLog::Destruct() { this->ActionLog::~ActionLog(); }
 
 namespace {
 
@@ -133,10 +113,7 @@ static_assert(offsetof(ActionLog, counts) == 0x10 && offsetof(ActionLog, lines) 
               offsetof(ActionLog, out) == 0x5c);
 
 constexpr uint32_t kRecordCount = 401, kCurveSetCount = 14;
-constexpr uint32_t kIatFreeLibrary = 0xd9a120;
-
-// The image's import slots (as the original calls them).
-template <typename Fn> Fn Import(uint32_t iatRva) { return *GameAddress<Fn>(iatRva); }
+constexpr IatSlot kIatFreeLibrary = &ts2_rva_d9a120;
 constexpr uint32_t kWorkerShutdownFlag = WorkerThreads::kShutdown;
 
 // Slot order. Entry, storage and thunk from db/initializers.jsonl and the code of each (what it stores and calls);
@@ -199,7 +176,7 @@ void DestroyHT(const HTStatic &e)
         // 0x992516 (slot 525) zeroes the word unconditionally, the others only after FreeLibrary: the same (null in
         // the other branch).
         if (*module) {
-            Import<BOOL(WINAPI *)(HMODULE)>(kIatFreeLibrary)(*module);
+            ImportSlot<BOOL(WINAPI *)(HMODULE), kIatFreeLibrary>()(*module);
             *module = nullptr;
         }
         break;
@@ -222,14 +199,20 @@ void DestroyHT(const HTStatic &e)
     case HTKind::Strings828: Destroy<std::vector<StringRow<0x828>>>(e.storage); break;
     case HTKind::ActionLog: GameAddress<ActionLog>(e.storage)->Destruct(); break;
     case HTKind::ReleaseRefs: {
-        // 0x98742c: each 16-byte entry's reference (+0xc, never null here) released and cleared, then the vector
-        // emptied (last = first; nothing freed: slot 522's thunk frees the buffer later).
-        auto *span = GameAddress<uint8_t *>(e.storage);
-        uint8_t *const last = span[1]; // read once, as the original does
-        for (uint8_t *entry = span[0]; entry != last; entry += 16) {
-            void **ref = reinterpret_cast<void **>(entry + 0xc);
-            VirtualCall<uint32_t(__thiscall *)(void *), 2>(*ref);
-            *ref = nullptr;
+        // 0x98742c: each 16-byte entry's reference (+0xc, a cIGZBuffer from 0x97ed75, never null here) released and
+        // cleared, then the vector emptied (last = first; nothing freed: slot 522's thunk frees the buffer later).
+        struct CachedBufferEntry {
+            uint32_t size;
+            uint32_t flags;
+            void *key;
+            cIGZUnknown *buffer; // cIGZBuffer (iid 0x20732180, clsid 0xc470d325)
+        };
+        static_assert(sizeof(CachedBufferEntry) == 16 && offsetof(CachedBufferEntry, buffer) == 0xc);
+        auto *span = GameAddress<CachedBufferEntry *>(e.storage);
+        CachedBufferEntry *const last = span[1]; // read once, as the original does
+        for (CachedBufferEntry *entry = span[0]; entry != last; ++entry) {
+            entry->buffer->Release();
+            entry->buffer = nullptr;
         }
         if (span[0] != span[1]) span[1] = span[0];
         break;
@@ -239,7 +222,7 @@ void DestroyHT(const HTStatic &e)
         *GameAddress<uint8_t>(e.storage) = 1;
         WorkerThreads::Shutdown(-1);
         break;
-    case HTKind::CallbackThread: GameAddress<cRZCallbackThread>(e.storage)->Destruct(); break;
+    case HTKind::CallbackThread: GameAddress<cRZCallbackThread>(e.storage)->cRZCallbackThread::~cRZCallbackThread(); break;
     default: break;
     }
 }
@@ -298,7 +281,7 @@ void __cdecl InitHT(const void *htStatic)
     case HTKind::GeneralAllocator:
         static_cast<GeneralAllocator *>(storage)->Construct(nullptr, 0, 1, 0, nullptr, nullptr);
         break;
-    case HTKind::RZStd: static_cast<cRZStd *>(storage)->Construct(7, 0, 0); break;
+    case HTKind::RZStd: new (storage) cRZStd(7, nullptr, 0); break;
     case HTKind::RecordArray:
         for (uint32_t i = 0; i < e.count; ++i) static_cast<Record7c *>(storage)[i].Construct();
         break;
@@ -314,7 +297,7 @@ void __cdecl InitHT(const void *htStatic)
         break;
     }
     case HTKind::NamedList: BuildWords<RecordList>(storage, kListSizeWord); break;
-    case HTKind::CallbackThread: static_cast<cRZCallbackThread *>(storage)->Construct(); break;
+    case HTKind::CallbackThread: ::new (storage) cRZCallbackThread; break;
     case HTKind::MadCowDirector: {
         // comdir::InitMadCow registers its destructor through gRegisterExitHandler: bound to ours for the call.
         int (*const saved)(void (*)()) = gRegisterExitHandler;

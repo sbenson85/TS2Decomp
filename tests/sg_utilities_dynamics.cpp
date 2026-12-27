@@ -504,9 +504,9 @@ DIFF_TEST(SG_UtilitiesDynamics_MakeDynamicsBehaviors, 0xae5840)
     const Fn original = ctx.Original<Fn>(0xae5840);
     shape::CodePatch gameNew(0x824632u, shape::CodeOf(&ImageNew));
     shape::CodePatch gameDelete(0x824624u, shape::CodeOf(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7u, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7u, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     shape::StandIn tag(0xae7900u, &GetNodeTag, &StandTag);
-    shape::StandIn framework(0x1ae18du, &GetDirectorFrameworkObject, &StandFramework);
+    shape::StandIn framework(0x1ae18du, &GZCOM, &StandFramework);
     shape::StandIn crc(0xae6870u, &NameCrc, &StandCrc);
     shape::StandIn find(0xaeb5b0u, &FindDataList, &StandFind);
     Table table(ctx.image.At(kTable));

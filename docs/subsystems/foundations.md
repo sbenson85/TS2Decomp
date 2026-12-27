@@ -102,7 +102,7 @@ directly (run-1023, all campaigns; `coverage.py deps` "hard test boundaries" plu
 | audio-video (6) | cGZSndEaRenderer 0xea16a (CreateThread), 0xe8f31 (CreateMutexA); 0xe8f4f (WaitForSingleObject); 0xe9e0d, 0xea0dd, 0xe9780 (timeGetTime, timeBegin/EndPeriod, Sleep: the sound thread) |
 | rendering (3) | cCanvasW32::Init 0x155e90 (SetTimer, 2 s), cDeviceDX 0x1699b0 (Sleep), cCanvasW32::WindowProc 0x157800 |
 | persist-dbpf (1) | cGZPersistDirectoryWatcher::WatchThreadProc 0x9c1a90 (FindFirstChangeNotification, WaitForMultipleObjects) |
-| sim-core (1) | cTSConfigurationManager 0x1cb3b0 (QueryPerformanceCounter, thread priority, Sleep: CPU timing) |
+| sim-core (1) | the processor's clock speed, 0x1cb3b0 (QueryPerformanceCounter, thread priority, Sleep): done, src/app/ReportFinishProcessor.cpp, on a scripted counter and time stamp (tests/processor_script.h) |
 
 Foundations' simple Win32 calls: cursor (6 functions: LoadCursorA, LoadImageA, GetIconInfo/GetDIBits, SetCursor,
 ShowCursor, GetCursorInfo, DestroyCursor), the clipboard viewer window (RegisterClassA, CreateWindowExA,
@@ -171,23 +171,23 @@ its classes whole (all slots, constructors, destructors, helpers, the vtable and
 |---|---|---:|
 | timebase (done, FA) | cRZStopwatch 604 / 604 (0x1c9368, 0x1c948d verified by FA); the calibration object 0x10cb640 and its constructor 0x1c8d8e; MeasureFrequency's cells 0xff2480 / 0xff2488; the stopwatch cells 0x10cb648 / 0x10cb64c | 0.6 |
 | streams | cRZIFStream 2,864 / 818; cDebugStream (anonymous namespace) 1,974 / 0; cRZOFStream 360 / 360 and its vtable 0xda2c14 (24 slots; slot 18 GetError 0x1b5941 is `shared_vf_` with cDebugStream 0xdcf704); cRZTextFile 332 / 122 | 5.5 |
-| values and containers | cRZVariant 1,060 / 55 (the 0x9c7659..0x9c796e conversions and the 5-byte setter stubs); cRZUnknownList 1,041 / 211; cGZCommandParameterSet 866 / 0; ServiceRefVector 488 / 488; cRZStringVector 403 / 272; cRZNameLookup 388 / 68; unordered_map<cRZString,cRZString> 356 / 356 (library: stlprobe first); cSLTokenField<cRZString> 309 / 0; GZStringSetOps 248 / 248; cRZUnknownAutoPtr<cRZSparseMatrix> 229 / 0 (the legacy grid holders, Left); AnyStringSet 224 / 224 (53 B `reimplemented`); cGZTransientBuffer 220 / 4; RefPtrVector 109; cRZLanguageUtility 104 | 6.1 |
+| values and containers | cRZVariant 1,060 / 55 (the 0x9c7659..0x9c796e conversions and the 5-byte setter stubs); cRZUnknownList 1,041 / 211; cGZCommandParameterSet 866 / 0; ServiceRefVector 488 / 488; cRZStringVector 403 / 272; cRZNameLookup (done, lane 261215b: 6 verified, 0 `original_calls`); unordered_map<cRZString,cRZString> 356 / 356 (library: stlprobe first); cSLTokenField<cRZString> 309 / 0; GZStringSetOps 248 / 248; cRZUnknownAutoPtr<cRZSparseMatrix> 229 / 0 (the legacy grid holders, Left); AnyStringSet 224 / 224 (53 B `reimplemented`); cGZTransientBuffer 220 / 4; RefPtrVector 109; cRZLanguageUtility 104 | 6.1 |
 | events and behaviour bases | nGZEvent::cAbstractBehaviorType 430 / 430; cConnectionManager 513 / 513; cInputDeviceMap 243 / 243; cAbstractBehaviorTypeT<cIAbstractBehaviorType, cRefMultiThreaded> 990 / 59; the single-threaded instances (camera controller manager 2,291, configuration change manager 2,225, main toolbar sink 1,521, camera effects support 1,309, screen grabber 1,185, win scenegraph 964, cGenericControl 203); the cVectorEvent<cVector4f> vtable 0xdb07d4 and the other cVectorEvent instantiations (slots 0x154eb0, 0x258ca0 are shared bodies) | 13.4 |
-| messages, framework, COM, registry | cGZMessageQueueManager2 833 / 0; cGZMessageServer2 712 / 0; cGZMessageServer 498 / 186; cGZFramework 471 / 410; cGZRegistry 241 / 241; cGZCOMLibrary 210 / 0; cGZCOM 175 / 0; cRZLock 57 / 27 | 3.2 |
+| messages, framework, COM, registry | cGZMessageQueueManager2 (done, lane 261215b: 11 verified, 0 `original_calls`); cGZMessageServer2 712 / 0; cGZMessageServer 498 / 186; cGZFramework 471 / 410; cGZRegistry 241 / 241; cGZCOMLibrary 210 / 0; cGZCOM 175 / 0; cRZLock 57 / 27 | 3.2 |
 | app shell, logging, ini | ts::cTSAppCommonImpl 1,472 / 1,472; DynamicLibraryList 1,479 / 1,282; cRZIniFile 594 / 504; nGZLog::cService 594 / 594; ExceptionReporterObject 501 / 187 (0x1bd39f `reimplemented`, 0x1bd687 `mapped`); nGZLog::cGZLogFilterGroupLevels 412 / 412; cTSAppFW 395 / 37; ts::cTSAppPropertyFiles 221 / 221; the cRZStd vtable 0xda3e6c (its Assert / Report paths); nGZLog's standalone shape (Left) | 4.7 |
 | cursor, resources, clipboard | cRZCursorResource 1,404 / 0 (LoadFromSerialRecord 0x9c4af0 1,205 B); cRZCursorResourceFactory 543 / 0; cRZStringResourceFactory 305 / 0; cGZClipboardManager 150 / 150; cGZClipboardViewer 70 / 0 | 2.5 |
 | legacy control's script writer | the writer 0x87a9a9 (1,179 B, one caller: GetScript, slot 7 0x86e758) and its tree: 21 per-class property writers (0x873913 7,178 B, 0x87117a 6,585, 0x8792f2 5,815, 0x86ff03 3,156, 0x878762 2,705, 0x8764bf 2,533, 0x86f2b8 2,501, 0x877979 2,229, 0x8730b3 2,144, 0x875ccb 2,036, 0x87551d 1,966, 0x870b57 1,571, 0x87822e 1,296, 0x872b33 1,042, 0x877189, 0x876ea4, 0x87751e, 0x86fc7d, 0x87ae44, 0x8777a6, 0x872f45, 0x8791f3) over about 20 shared formatting helpers 0x86e546..0x86f25b and 0x87b080 / 0x87b0d4 (each under 210 B). Filed as ~cGZLegacyControl (44 functions, 0 executed: the UI editor's save path, reachable through slot 7, so not dead) | 50.8 |
-| memory report | cRZMemoryReport 12,626 / 0 (vtable 0xe9e780, 10 slots: vf1 0xc6aca2, vf4 0xc6a573, vf5 0xc69efd 722 B, vf9 0xc6a768; helpers 0xc6ae7d 965 B, 0xc6b4a7 859, 0x1bacbd 827, 0xc6ba27 690, 0xc6b242 613): a debug report whose callees are cGZDBSegmentDirectoryFiles, cTSPersistSystem and cGZWinFileBrowser | 12.6 |
+| memory report | cRZMemoryReport (lane 261215b: all 10 vtable slots + 11 direct helpers verified, 23 total; remaining deeper internal-hashtable / report-format helpers `0xc695f8`, `0xc6981b`, `0xc6aa8c`, `0xc6ac2e`, `0x1bc1fc`, `0x1bacbd`, `0xc6ae7d`, `0xc6b4a7`, `0xc6ba27` in `original_calls`, handoff in `notes/feedback/261215b.md`) | 12.6 |
 | F6's leftovers (Left) | lane FI: matrix destructors 0x85d901 / 0x85d928, cell constructor 0x85d5f0, copy 0x85d59d and assignment 0x85d8b2 verified (the holders were lane FC's). Left: the font constructor 0x940a6e (ui-windowing) and the key buffer 0x87b2ac 176 B (unreached since FileBrowser's 0x87b143 hook; no replacement of its own) | 0.2 |
 
 Owned or hooked but not verified (`reimplemented` or `mapped` in this campaign's status files; list them with
-`status.py`): cRZStopwatch 0x1c9368 / 0x1c948d (FrameworkStartup), AnyStringSet::Assign 0x237679 (cGZAny), ExceptionReporterObject
-0x1bd39f (and the filter stub 0x1bd687 `mapped`), cRZOFStream::GetError 0x1b5941 (`mapped`, shared body), GeneralAllocator::DebugString
-0x1c7cac, cGZFramework::AbortiveQuit 0x142270 (`mapped`), cGZMessageQueue::ContainsId 0xc756a8 (`mapped`, 1 B: never hooked), the
+`status.py`): cRZStopwatch 0x1c9368 / 0x1c948d (FrameworkStartup), ExceptionReporterObject
+0x1bd39f (and the filter stub 0x1bd687 `mapped`), cRZOFStream::GetError 0x1b5941 (`mapped`, shared body),
+cGZFramework::AbortiveQuit 0x142270 (`mapped`), cGZMessageQueue::ContainsId 0xc756a8 (`mapped`, 1 B: never hooked), the
 behaviour base cAbstractBehaviorTypeT<cITSAudioSoundManager> 0x218ca2 / 0x218ee7 (FD), cPatternParsingFilter::QueryInterface
-0x72baec (folded: stays as is); Gimex's 0x888e00 (`reimplemented`, lane MV). Library instances `mapped` only (nGZLog's hash
+0x72baec (folded: stays as is). Library instances `mapped` only (nGZLog's hash
 helpers 0x97ca4a / 0x1ac03b / 0x97b19c, UtilitiesB 0x18b860): stlprobe, never reimplemented. Unanalysed `mapped`
-entries (UtilitiesB 0x18c0c0, UtilitiesC 0x257860, UtilitiesD 0x85ca6e, MiscHelpersA 0x56c1d0) go with their callers'
+entries (UtilitiesB 0x18c0c0, UtilitiesC 0x257860, UtilitiesD 0x85ca6e; MiscHelpersA 0x56c1d0 moved to `cTSSimulatorLuaCommands` in lane 261224n) go with their callers'
 classes. Each other item is in its family's lane below. The F5 exit check (Left) is the coordinator's.
 
 ### Filed here, owned elsewhere (handed on; re-check of the filing, 2026-11-03)
@@ -254,7 +254,7 @@ reports early if little is left (coverage.py finds the runs in the main checkout
   nothing of the image. Ours already: cRZStopwatch's two bodies. Fixture: impfx (tests/impfx.h, Clock). Test:
   cRZStopwatch's start / stop / elapsed over a scripted clock on both sides; the calibration constructor's effect on the
   cells (MeasureFrequency's two doubles and the stopwatch's two words) compared after the call; the start-up slot by the
-  noimage gate count (render_object's gate, docs/subsystems/scenegraph.md "Milestone O", drops by these references).
+  noimage gate count (render_object's gate, docs/subsystems/scenegraph/milestones-n-o.md "Milestone O", drops by these references).
   Pitfalls: x87 vs SSE for the frequency division (compare bits); a static initialiser that the host already runs from the
   image must not run twice (XC slot 105: ours runs in the image-free start-up only); the cRZStd vtable's Assert / Report
   slots reach the message box import (impfx traps it: stand in).
@@ -422,7 +422,7 @@ unchanged; the handlers' tests (LegacyHandlers_*) are its test, and FI..FL exten
 
 ## Conventions (lane LO)
 
-- **Import fakes: impfx** (tests/impfx.h; how-to and pitfalls in docs/lane/test.md, "Faking imports"). Built on drawfx's
+- **Import fakes: impfx** (tests/impfx.h; how-to and pitfalls in docs/lane/test/fixtures.md, "Faking imports"). Built on drawfx's
   stdcall kind; one Imports per test, `BeginSide()` per side, kinds Threads / CrtThreads / Sync / Clock / Libraries.
 - **Hook shape for the thread classes.** cRZThread, cRZThreadSignal, cRZCallbackThread and cRZCallbackTimer are value
   members of other groups' classes (built over their memory by our Construct or theirs), so they keep the game's vtable
@@ -464,8 +464,7 @@ original creators against ours, 10-69 random slot calls on every face, fields, p
 fake's log compared), tests/gz_buffer_helpers.cpp (the three cdecl helpers). The 8 cRZVariant call sites build our class
 (the constructor, copy, uint16 and destructor original calls dropped; lane LQ's first commit). Original calls left: the
 pixel converter 0x8c6b10 (BltUnclipped; about 60 per-format routines behind the table 0xe4f0d8); InitPixelFormat calls our graphics
-service getter 0x9c5a05 (lane LT). The colour type constructor 0x18a220 is reimplemented inline, not hooked
-(other classes call it).
+service getter 0x9c5a05 (lane LT). The colour type constructor 0x18a220 is hooked (lane 261205g: the buffer resource classes call it).
 Not done in F2 (next F2 lane, about 5 KB): cGZBufferFontRenderer 1.4 KB, cRZLanguageUtility 1.6 KB, cRZLanguageManager
 1.45 KB, cRZStringResource 0.18 KB (its cRZString base and cGZPersistResource face: check which are ours first),
 cRZNameLookup 0x998f2c, GZServiceString 0x177110, the iterator templates, the ownerless code near AnyStringSet and the
@@ -526,8 +525,8 @@ cGZWinMgrW32 pass with the constructor call dropped (notes/feedback/LR.md).
   the viewer's window procedure is the one our viewer registers. cGZClipboardManager now builds and calls the class
   through cIGZClipboard (its tests patch our vtable as well as the game's). cGZWinBtn, cTSMainToolbar and
   cGZWinMgrW32 call our GetMessageServer (WinMgr_Run's notifier stand-in moved from a CodePatch to shape::StandIn).
-Not taken: cConnectionChangedEvent (the connection manager that builds it is LR's, verified; its vtable 0xda239c stays
-the game's), cInputDeviceMap and the other cAbstractBehaviorTypeT instances (Left).
+cConnectionChangedEvent is a real class since lane 261203i (src/gz/cConnectionManager.h, vtable 0xda239c, on nGZEvent::cIEventHeader).
+Not taken: cInputDeviceMap and the other cAbstractBehaviorTypeT instances (Left).
 
 **F1, part 4 (lane LW, 2026-10-23):** nGZEvent::cInputDeviceMap whole, standalone (20 entries verified, 2.2 KB;
 src/gz/cInputDeviceMap.h / .cpp, db/status/cInputDeviceMap.jsonl, tests/gz_input_device_map.cpp, mutants: 36, all killed). The
@@ -548,6 +547,15 @@ cRZCursorManager's constructor in cGZWinMgrBase::Init.
   sites switched: MaterialCommands, PrimRDelete, SimTraceLog checktree, cTSWantSimulator dump, GG debug.
 - cGZXmlWriter, cGZXmlBufferWriter, cGZXmlFileWriter (31 verified, 1.7 KB; tests/gz_xml_writer.cpp, mutants 30/30), standalone: the
   XmlUtils director's two creators and the two constructors hooked, every slot ours through our vtables.
+- cGZExpatXmlParser (lane 261206l; db/status/cGZExpatXmlParser.jsonl, 45 verified, 0x1ab2a4..0x1abec6;
+  tests/gz_expat_xml_parser.cpp, mutants 64: 60 killed, 4 equivalent): the framework's XML parser (class 0x6b6b01d1)
+  over Expat 1.2, which is our own build, `ts2expat12` (lane 261223zzj; "The third-party libraries" below). Real
+  class with named handler interfaces (src/gz/cIGZExpatXmlParser.h); only the factory 0x1ab2a4 and
+  cRZAutoRefCount<T>::operator=(T *) 0x1ab60e are hooked, the rest in effect through them (trap Hooks.FUN_a01ab2a4).
+  Callers switched: cTSWantTreeLoader, cTSWantSimulatorTuningLoader, cTSTradeableRewardsLoader, the property-set
+  serializer delegates. Seven ORIGINAL-BUG markers kept (the destructor and the external-entity callback leak a parser,
+  EnsureParser keeps a half-set-up parser when XML_SetParamEntityParsing fails, Parse and ParseBuffer free the parser
+  after a clean non-final chunk, PopHandlers re-sets the current PI handler, GetBase never writes a refreshed base).
 - DirectoryScan (16 verified, 2.6 KB; tests/rz_directory_scan.cpp, mutants 40, one equivalent): the plain directory
   lister (FindFirstFile / FindNextFile through impfx), 14 hooks; the entry constructors 0x1c4939 / 0x1c4962 in effect
   through callers.
@@ -602,18 +610,24 @@ GimexTga.jsonl 10, GimexIjl.jsonl 7, Gimex.jsonl +2); all entry points hooked at
 0x87fe74, the libjpeg JPEG (row 2) and the PNG (row 4); rows 2..6 are now whole. 15 JPEG (db/status/GimexJpeg.jsonl,
 about 6 KB) and 14 PNG functions (GimexPng.jsonl, 3.6 KB) verified, plus the two IJL ones (GimexIjl.jsonl); all hooked
 at their RVAs, the table cells (src/gz/Gimex.size.cpp) ours.
-- The libjpeg 6a, libpng 1.0.5 and zlib 1.1.3 code in the image runs for real on both sides of the tests (no fake
-  library): seeded synthetic images written by the original, corrupted nine ways (truncated, bytes flipped, chunks cut,
+- libjpeg 6a, libpng 1.0.5 and zlib 1.1.3 run for real in the tests (no fake library), the image's copy under the original
+  codec and ours under ours: seeded synthetic images written by the original, corrupted nine ways (truncated, bytes flipped, chunks cut,
   header fields damaged with the checksum fixed, garbage), compared for results, info blocks, decoded pixels, bytes
   written, stream position and the allocator / message log. The allocator (0x87da65 / 0x87da72), the JPEG library's
   output_message and the PNG library's default error function (0x8939f0, then the image's own longjmp 0xc49d03) are
-  recording fakes that can fail a scripted call. JPEG tests/gz_gimex_jpeg.cpp: 95 mutants, 92 killed, 3 equivalent;
+  recording fakes that can fail a scripted call (in ours the fakes sit on the default output_message and on `png_error`).
+  JPEG tests/gz_gimex_jpeg.cpp: 95 mutants, 92 killed, 3 equivalent;
   PNG tests/gz_gimex_png.cpp: 102 mutants, 95 killed, 7 equivalent or unreachable (listed in the status notes).
   FixColorSpace 0x87f333 is a byte match (matchcheck v8).
-- The library callees stay `OriginalFunction` calls (listed in each entry's original_calls); `status.py --check`
-  flags them "library code: call the toolchain's function instead" (the image's libjpeg / libpng have an older
-  structure layout than any toolchain build, so a standalone build needs the recipes in tools/thirdparty.ps1 and a
-  decision on that rule: notes/feedback/MO.md).
+- **The third-party libraries** (lane 261223zzj, 2026-12-24; Expat with them): `ts2zlib`, `ts2libpng`, `ts2libjpeg` and
+  `ts2expat12` in CMakeLists.txt build the version the game has from the pristine archive (by hash; never in the repository), and the
+  codecs and cGZExpatXmlParser call them directly, in every program. In the hooked game the image's copies are sent to ours at the
+  functions code outside them calls (src/hook/tables/GimexLibrariesRedirect.cpp, Expat12Redirect.cpp): a safeguard, as only the code
+  that is ours calls them. What makes them the game's: libjpeg's `boolean` is 4 bytes (cmake/jpeg6a/jconfig.h), its
+  memory manager may use 10 MB before temporary files (jmemansi.c), and its default output_message prints nothing
+  (cmake/jpeg6a-patch.cmake); libpng has PNG_USER_MEM_SUPPORTED. EA replaced libjpeg's stdio source and destination by ones over a
+  cIGZFile: ours are src/gz/GimexJpegStream.size.cpp (0x88dca3, 0x88dc2a, 0x88e1c9, 0x88e167, 0x88e203). Tests
+  against the image's copies, through the redirect tables: tests/gz_gimex_libraries.cpp and tests/gz_expat12_library.cpp.
 - Inputs kept out of the PNG comparison because the original itself crashes or reads garbage there (the png library's
   allocation callback does not check its answer: png_zalloc writes through a null block): a failing allocation made
   by the library (only the glue's own allocations and the library's two structures are failed), a header claiming an
@@ -704,8 +718,8 @@ matches (0x888efc, 0x88d5c9, 0x89e102, 0x89e14a).
   (a 1-byte heap overflow, found as a heap corruption in the test: RgbToYuv420 / ReorderPlanes are tested with 0x17 / 0x1f instead).
   Mutants: 119, 106 killed, 9 argued equivalent, 3 not killed (see Left).
 - **Original calls:** only 0x888efc calls the original 0x88888f (its platform header test, listed in the entry).
-- Left: 0x888e00 (ReorderPlanes) stays `reimplemented`: its two failure-path frees are untested (no allocation failure
-  injection in the harness); 0x888d6d's truncate-of-sum vs sum-of-truncates differs only for negative heights. The FSH back end's
+- Left: (0x888e00 ReorderPlanes verified by lane 261226zzf, its failure paths with a stand-in for the codecs' allocator);
+  0x888d6d's truncate-of-sum vs sum-of-truncates differs only for negative heights. The FSH back end's
   lanes 6..7 (block 1's decode side, block 1's encode side). In-game: export a texture through the Gimex FSH encoder with the GM
   and YUV paths and compare with the original's file.
 
@@ -835,9 +849,10 @@ toolchain's).
   (always inside the source: bestLength <= remaining). The uninitialised-memory dependence lane MP saw was not found here: the
   compressor memsets `heads` to 0xff and only reads `links` slots it has written, and repeated runs over fresh heaps gave
   identical bytes. Look for it in the block encoders (lanes 3 and 4).
-- Left: the VLC, DC and address tables, the zigzag and quantiser matrices are read from the image with `GameAddress`
-  (standalone needs them derived: the code tables are canonical-prefix lists, the zigzag is the MPEG zigzag, the
-  quantiser matrix the MPEG intra matrix; a follow-up with the formulas checked against the tables); the 0x895e3f..0x895e7b
+- The VLC, DC and address tables, the zigzag and the quantiser matrix are MPEG's (ISO/IEC 13818-2 annex B: B-1, B-2 to B-4, B-12 to
+  B-15; "table B-15" is the flag's alternative). Since lane 261223zzj they are one list of codes, src/gz/GimexFshGmTables.h, from
+  which the encoder's and the decoder's tables are made at compile time (22 mutants of the codes and their use: 21 killed, 1
+  equivalent, a wider encoder table whose new places have no code). The 0x895e3f..0x895e7b
   part of the missed function 0x895dff (added to db/missed-functions.jsonl) is covered by the address-increment test;
   no function of the block 2 decoders is left.
 
@@ -853,9 +868,9 @@ glue's six colour calls (info) are ours now (their original_calls are gone).
   0x883cf7 / 0x883eb9 move 32 blocks (128 x 128 4-bit or 128 x 64 8-bit) between a linear image and a page, and
   0x884b24..0x88521a are the whole-image forms (two 0x2000-byte stack buffers, pages across and down). Each page
   function allocates 0x80 twice and frees both (the tests compare blocks and frees). The permutation tables
-  (0x105c2c0..0x105d240, int32) are the image's data and ours reads them with `GameAddress` (no copy in our source);
-  standalone needs them derived: the 32-entry ones are the PSMT4 / PSMT8 block orders and their inverse, the 256-entry
-  ones the in-block column permutations (a follow-up, with the formulas checked against the tables).
+  (0x105c2c0..0x105d240, int32) are made at compile time from formulas (lane 261223zzj): the 32-entry ones are the PSMT4 /
+  PSMT8 block orders and their inverse, the 256-entry ones the in-block column permutations; each moves bits of the pixel's number
+  (4 mutants, all killed).
 - Words by platform 0x88407b..0x884193 (platforms 5, 7, 0xf, 0x11 are big-endian). Colour words to B, G, R, A (0x8841b0
   2-10-10-10, 4444, 565, 1555, 655, 6666, 3555 (top bit picks 1555 or 3-4-4-4), 88 grey + alpha, two 1555 forms) and
   the packers back; the three luma functions (0x884781 / 0x88486e / 0x8848ce) are SSE2 doubles, 0.587 G + 0.299 R +
@@ -890,13 +905,13 @@ RVAs:
 **F4, parts b and c (lane LZ, 2026-10-23): the log service's rest, cRZStd, cRZIniFile's rest.** 40 functions newly
 verified, 7.1 KB, all hooked at their RVAs (nGZLog 17 new + 11 moved, cRZIniFile 11, cRZStd 9, cRZStringSub 3):
 - The back end class is declared once: src/gz/GZLog.h (group GZLog) is gone, merged into src/rz/nGZLog.h
-  cLogOutputBackEnd; its 11 entries moved to db/status/nGZLog.jsonl (src/rz/nGZLogBackEndSlots.size.cpp,
+  cOutputBackEnd; its 11 entries moved to db/status/nGZLog.jsonl (src/rz/nGZLogBackEndSlots.size.cpp,
   tests/gzlog_back_end_slots.cpp, was tests/gz_log.cpp). AppDebugger's duplicate declarations of those slots went too.
 - The service's rest (src/rz/nGZLogLifetime.size.cpp; tests/gzlog_write.cpp, tests/gzlog_teardown.cpp): slot 23 (the
   timestamped file name) with cLogTimestamp::CopyFrom / ElapsedMilliseconds and cLogProcessInfo's Sample / CpuTime,
   slot 28 (the write path) with cGZLogRecord::Set, FormatText and ReturnRecord, the destructor 0xc9c843 with its
   deleting form 0xc9ca98 and the +4 thunk 0xc9c9e7, the output thread 0xc9e159 and its entry 0xc9e8ab, and
-  cRZStdAdapter (destructor 0xc9c829, deleting 0xc9ca79, SetRZCharStr 0xc9e523). The STL instantiations stay the
+  cRZStdAdapter (destructor 0xc9c829, deleting 0xc9ca79, SetRZCharStr 0xc9e523; a real class on cRZTextOStream since 261202e). The STL instantiations stay the
   toolchain's (14 `mapped` library entries in nGZLog.jsonl).
 - cRZStd (src/rz/cRZStd.*, tests/rz_std.cpp): Printf, Assert (the debug level from the framework or
   GZFRAMEWORK_DEBUG_LEVEL), Report, LogLine, Output, the Abort / Retry / Ignore box and its framework-locked form, and
@@ -1145,6 +1160,11 @@ the command parser (src/gz, src/rz).
   +0x4c, outer +0x50; size 0x54 (pool 0x105f82c). cGZTransientBuffer adds the cIGZTransientBuffer face +0x54, target +0x58, memory owner +0x5c,
   lock total +0x60, external-memory flag +0x64; size 0x68. Formats: 4 / 6 1555, 5 565, 7 4444, 8 / 9 8888; 3 and 1
   ask the display (16 bits: 4444, more: 8888).
+- **cTSUIScriptDelayedBufferLoader** (src/ui/cTSUIScriptDelayedBufferLoader.*, lane 261206k): the UI script's deferred
+  image, a transient buffer's target. Realize (0x724d73, still the game's) loads the image by key, locks it (0x40) and
+  lends its pixels; Commit (slot 6, 0x7248c8, verified and hooked) unlocks it, leaves the buffer with no memory at its
+  view's size and native format, and releases the image. The rest of the class (constructor 0x724730, Attach, Detach,
+  Realize, QueryInterface) is still the game's.
 - **Original bugs reproduced in cGZBuffer**: ClipRects' clip step compares edges by a wrapping subtraction, so a
   rectangle more than 2^31 from the clip's edge takes an edge outside the buffer and the fill writes past its memory
   (0x8c658e); the test leaves wild rectangles against a clip out. DrawLine's thick lines draw 16-bit squares at any
@@ -1211,7 +1231,7 @@ the command parser (src/gz, src/rz).
   existing key without building a node, where the game's (older) map built the node, copying the value, and dropped it.
   When the value's copy has side effects (cInputDeviceMap's stored events clone a body), use
   `emplace(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple(value))`, which builds first.
-- **Event bodies** (nGZEvent::cIEventHeader, src/gz/cInputDeviceMap.h `cIEventBody`): slot 4 is the bytes a copy takes,
+- **Event bodies** (the real class nGZEvent::cIEventHeader, src/gz/cIEventHeader.h, since lane 261203o): slot 4 is the bytes a copy takes,
   slot 6 builds a copy in given memory, slot 0 destroys without freeing. A test fakes them as a C++ class that logs
   every size query, clone (numbered per side) and destruction.
 - **A behaviour as a target**: code that only calls OnQuery (slot 4) can be tested with a hand-made vtable whose slot 4
@@ -1248,7 +1268,7 @@ the command parser (src/gz, src/rz).
   to the class: src/app/AppServices.size.cpp, src/gz/cGZDBSegmentDirectoryFiles.{h,cpp}, src/gz/cParserRun.cpp,
   src/ts/cTSAppFW.size.cpp, src/ts/cTSNeighborhoodManagerLoad.cpp, src/ts/cTSObjectFolder.cpp,
   src/ts/DirectoryListing.cpp (their tests stand in on both sides or run the original; `status.py --check` notes list
-  each site). Its game-side users that are not ours yet: 0x1c4a73, 0x1c5fa0, 0x1c628f, 0x1c5736, 0x1c50d6, 0x1c5031.
+  each site). Its one game-side user that is not ours yet: 0x1c5736.
 - DynamicLibraryList is ours (src/ts/DynamicLibraryList.h); cTSAppFW::AddDynamicLibrariesHere still drives it through
   OriginalFunction (its local struct). Switching changes the slot's result: the original returns the list destructor's
   al (operator delete's leftover eax), ours 0; check what tests/app_dlls.cpp compares before switching.
@@ -1304,7 +1324,7 @@ the command parser (src/gz, src/rz).
 
 - **Leak checks in the full suite**: threads earlier tests leave running allocate on the CRT heap, so heap walks are
   noise (ScriptVocab_Run failed only in the full suite, even counting only variant blocks). Use
-  `difftest::AllocationCounter` (docs/lane/test.md, Pitfalls: this thread's allocations minus frees), and
+  `difftest::AllocationCounter` (docs/lane/test/pitfalls.md: this thread's allocations minus frees), and
   `FreeRecorder` for one block's fate (tests/gz_input_edit_filter.cpp).
 - **The game's std::map / std::set in place**: MSVC 14.40's layout is the image's (head node at +0, size at +4; nodes
   left, parent, right, colour, nil, then the value at +0x10), so our code reads the game's tables as
@@ -1396,9 +1416,9 @@ and compare the vocabulary's calls (names by content, ids) and the two maps' con
 its RVA while it is the image's, `OriginalAddress`, by identity once ours). For a handler: a winfx window
 (tests/winfx.h; SetProperty slot 127 logs the variant by content), attribute lists of recording variants (type 6
 values and others), apply true and false. The registrations are table code and good byte-match candidates: try
-`tools/matchcheck.py --rva` on each before writing a test.
+`tools/archive/matchcheck.py --rva` on each before writing a test.
 
-**Byte-match trial** (`tools/matchcheck.py --rva ... --brief`, v8): cInputEditFilter's three bodies (QueryInterface
+**Byte-match trial** (`tools/archive/matchcheck.py --rva ... --brief`, v8): cInputEditFilter's three bodies (QueryInterface
 0xcabbc0, Filter 0xcaa120, the deleting destructor 0xcaa030, 160 B) MATCH once the source moved out of a .size.cpp
 file (matchcheck said the original is speed-built: read its profile line first, the row's size guess can be wrong).
 FindUint32Attribute 0x86401e (0.57, 93 vs 89 B: codegen) and NotificationHelp's slots (0.36: the original holds its
@@ -1432,8 +1452,24 @@ F5's code is done (lanes MC and MD, see Done): no F5 function is left original. 
   cheat console) are other campaigns'; the cIGZWin slots and the window faces' slots (win proc host 6, button 3,
   text edit 5 / 95 / 96, scrollbar 5, parent 21) are ui-windowing's.
 - LoadUIScript's test compiles no script: the control set the service's CompileNode returns is a fake (its three slots
-  are all LoadUIScript uses). A test that runs synthetic script text through our terp, control set and legacy
-  control into LoadUIScript would cover the joins; the F5 exit check below covers them in game.
+  are all LoadUIScript uses). Lane `261218zm` cleaned `src/gz/LoadUIScript.h/.cpp` to 0 `shape.py` findings (owned
+  statics `0x10fb340..0x10fb34c` in `standalone/owned_statics.cpp`, typed `cIGZWinGen`/`cIGZWinBtn`/`cIGZWinTextEdit`/
+  `cIGZWinScrollbar2`/`cIGZPropertyManagerString`/`cITSCheatSystem`/`cIBaseParser`/`gz::Any*`/`cIGZMessage2Standard`/
+  `ifaces::cIGZWin::DestroyWindow`) and audited a `standalone/ui_tree` link closure across all 20 standard `cGZWin*`
+  factories + `cGZUIScriptService`/`cGZScriptTerp`/`cGZLegacyControl`/`cGZWinMgrBase`: only **1** unimplemented
+  original function remains (`0x86e7aa`, 531 B, `WriteWindowAttributes`'s property-visitor callback in
+  `src/gz/cGZLegacyScriptWriterCommon.size.cpp:102`), plus 8 `ImportFunction` -> `ImportSlot` conversions in
+  `src/gz/cGZWinMgrW32.size.cpp` if linking `cGZWinMgrW32` directly instead of `cGZWinMgrBase` (details in
+  `notes/feedback/261218zm.md`).
+- Lane `261218zs` closed `0x86e7aa` (`WriteWindowPropertyVisitor`, verified & hooked in
+  `src/gz/cGZLegacyScriptWriterCommon.size.cpp`, removing `0x86e7aa` from `WriteWindowAttributes`'s `original_calls`),
+  converted all 8 `ImportFunction` calls in `src/gz/cGZWinMgrW32.size.cpp` to `ImportSlot` (adding `0xd9a4b4`
+  `SetCursorPos` to `src/game/import_slots.h` and missing Win32 IAT / service-cache statics to
+  `standalone/owned_statics.cpp`), and landed the 7th zero-image-ref standalone gate **`standalone/ui_tree`**
+  (`CMakeLists.txt` + `tools/noimage_gates.json`: 0 image refs, trap not linked, 7/7 gates passing). Against real
+  shipped `ui.package`, `ui_tree.exe` loads all 5 multi-control smoke scripts and all **133/133** standard-control
+  scripts in group `0xa99d8a11` (1,634 live window nodes) into a real `cGZWinMgrW32` tree with 100% deterministic
+  repeat-load hashes and clean teardown (`notes/feedback/261218zs.md`).
 - **F5 exit check** (stage 2 above; not run yet, the coordinator's): menu, neighbourhood and lot loads with every UI
   script through our terp, control set and legacy control (the creators' traps: `Hooks.cGZScriptTerp_Create=1`,
   `Hooks.cGZScriptVocab_Create=1`, `Hooks.cGZScriptableControlSet_Create=1`, `Hooks.cGZLegacyControl_Create=1`) and
@@ -1444,12 +1480,12 @@ F5's code is done (lanes MC and MD, see Done): no F5 function is left original. 
 
 F4's rest after lanes LY, LZ and MA (F4b, F4c and the property files of F4d are done, see Done):
 - The log service is ours slot by slot but still built in place over the game's vtables (nGZLog's standalone shape
-  is not done); AppDebugger keeps its own cRZStdAdapter-shaped struct.
+  is not done); AppDebugger now builds nGZLog::cRZStdAdapter (261202e).
 - F4e and ObjectSaveTypeTable are done (lane MB, see Done). Original calls left in that code: 0xc0b314 (the
   neighbourhood's directory, cTSNeighborhoodManager's), 0x9cce18 (the case-insensitive wildcard matcher on top of
-  RZWildcard::Match), 0x1c99d2, 0xb39360 and the folder's 0xc0b669 (the GUIDTranslation constructor): each goes with
+  RZWildcard::Match), 0x1c99d2 and 0xb39360: each goes with
   its owner. GUIDTranslation itself (vtable 0xdcc87c: QueryInterface 0xc0b688, Release 0xc0b7bd, Write 0xc0b82e,
-  Read 0xc0b6ed, GetGZCLSID 0xc0b663) is not ours apart from Resolve; it belongs with the lot loader (F5 / F6 or the
+  Read 0xc0b6ed, GetGZCLSID 0xc0b663) is not ours apart from Resolve, ReadFrom 0xc0b669 and WriteTo 0xc0b7e4; it belongs with the lot loader (F5 / F6 or the
   lot campaign).
 - Untested path: ProcessPagefileUsage's Win9x / no-psapi branch (the harness's psapi fake always answers).
 - Which of the "never running" helpers run (local/coverage run1, run3, run-1023): FindNewerProduct 0xcb4cc0 and
@@ -1515,7 +1551,7 @@ the table's entry points; each row is about / is / open / info / read / close / 
      lane MT: 9 functions, 10,694 bytes; F3c part 8, lane MU: the quantiser 0x89aa95, 6,424 bytes, its tables are rebuilt
      per call and read by nothing else, so ours are locals). Block 2's block encoders have no original calls left.
   5. the GM encoder 0x89d938..0x89e722 (3.6 KB) with block 1's encode leaves 0x888939..0x888f97 and
-     0x88cc20..0x88d5e8 (about 4 KB). DONE (F3c part 9, lane MV: 37 functions, 8.2 KB; 0x888e00 stays reimplemented).
+     0x88cc20..0x88d5e8 (about 4 KB). DONE (F3c part 9, lane MV: 37 functions, 8.2 KB).
   6. block 1's decode side 0x88584d..0x8888e7 (about 12 KB: the reader, builder, parser, decoder, unpacker). DONE (F3c part 9b,
      lane MX: 43 functions, 12,245 bytes, see Done).
   7. block 1's encode side: encoder, compressor, palette builders, directory writer (about 10 KB).
@@ -1539,11 +1575,11 @@ the table's entry points; each row is about / is / open / info / read / close / 
   bit-exact results: compare outputs over many seeds and watch the FP evaluation
   order (x87 vs SSE in the original: check the disassembly before writing). Tests: Gimex_FshRoundTrip
   (tests/gz_gimex_fsh.cpp) is the end-to-end check for each step; each lane adds its own direct tests.
-- **JPEG through libjpeg** (row 2): done in F3c part 2 (libjpeg 6a below it stays original calls).
+- **JPEG through libjpeg** (row 2): done in F3c part 2 (libjpeg 6a below it is `ts2libjpeg`).
 - **JPEG through IJL** (row 3): done in F3c and F3c part 2. The shared wopen 0x87f3e4 and wclose 0x87fe5d are ours.
-- **PNG** (row 4): done in F3c part 2 (libpng 1.0.5 / zlib 1.1.3 below it stay original calls).
+- **PNG** (row 4): done in F3c part 2 (libpng 1.0.5 / zlib 1.1.3 below it are `ts2libpng` / `ts2zlib`).
 - **BMP** (row 5) and **TGA** (row 6): done in F3c.
-Left of rows 2..6 after F3c part 2: nothing (rows 2..6 are complete); the libraries below them are original calls.
+Left of rows 2..6 after F3c part 2: nothing (rows 2..6 are complete); the libraries below them are our builds.
 After F3c part 3 every cell of the table is ours; the FSH back end (above) is the rest. Tests run a codec's entries on both tables with synthetic buffers (the
 tests/gz_gimex_fakes.h fakes are the pattern for the layer above).
 
@@ -1667,7 +1703,6 @@ What follows from it:
   deferred; leaves, taken by a writer-chain lane with room or when a standalone program needs them.
 - The asynchronous name-lookup registry (std::list at 0x10f4ff0, lock, counter 0x10f4fe4; users 0x999103, 0x9994e7,
   0x999556, 0x999678) goes to network-web with cRZHTTPClient / cRZNetSocket, as cRZNameLookup does.
-- 0x1bed67 is std::string copy assignment (library): AnyStringSet::Assign 0x237679 can be closed against it.
 - ~cRZCOMDllDirector is the largest foundations entry in the map that only caller inference placed (337 functions,
   ~25 KB, lane FT): functions reached from the director destructor, not shown to be its own. The cleanup lane or a writer-chain lane
   checks which of it is really the director before any lane takes it.
@@ -1675,7 +1710,7 @@ What follows from it:
 ### From the backlog (triage 2026-11-03)
 
 - **Gimex / FSH codec:** F3b (LV): cGZGimexFactory/Reader/Writer plus EA's own Gimex C code around the libjpeg 6a / libpng
-  1.0.5 / zlib 1.1.3 block (0x880168..0x8b7bb6, third-party: call through OriginalFunction, never reimplement); size
+  1.0.5 / zlib 1.1.3 block (0x880168..0x8b7bb6, third-party: we link `ts2libjpeg`, `ts2libpng`, `ts2zlib`); size
   larger than the F3 row's 16 KB; establish the codec question first (Open question 5). Gimex codec code, EA's (LX):
   FSH glue 0x87da81..0x87ed09 + back end 0x88374d..0x88d69a (~45 KB), JPEG-libjpeg rows 2.7 KB, IJL 2.5, PNG 4.5, BMP 5.6,
   TGA 3.5 KB. FSH back end (check: Left's FSH step list is current): steps 1-4 done (MQ, MR, MS, MT, MU), step 5 GM
@@ -1683,19 +1718,17 @@ What follows from it:
   nondeterministic in the original: find why first; MP feedback notes/feedback/MP.md. FSH 7b: done by MZ except (b)
   BlockCompress 0x88bf12 alpha-0 mode untested (quiet images only); ORIGINAL-BUGs kept: 0x88bd83 clears a 16-bit area for
   indexed frames under block kinds; WriteDirectory's filler gap reads past its block when codec alignment > base
-  alignment; step 5 gaps (MV): ReorderPlanes 0x888e00 reimplemented, GM printf warning paths not compared (counter is),
+  alignment; step 5 gaps (MV): GM printf warning paths not compared (counter is),
   ORIGINAL-BUG heap overflow in 0x88cf96 formats 0x16/0x1e (stride==width: last tile 0x21 past end, 0x20 slack),
-  0x88d39e converts 4 pixels keeps 2. FSH permutation tables 0x105c2c0..0x105d240 read via GameAddress (MQ): standalone
-  must derive them (PS2 PSMT4/PSMT8 block orders and inverses, 256-entry in-block permutations); GM decoder clip tables
+  0x88d39e converts 4 pixels keeps 2. FSH permutation and GM code tables: done (261223zzj); GM decoder clip tables
   (MR): ours clamps out-of-range indices and counts clipOverruns where the original reads past the table (check whether
-  a real GM stream can overrun; test index 0x3ff exactly); GM VLC/DC/address/zigzag/quantiser tables still via
-  GameAddress. Standalone font engine: FreeType behind a T2K-shaped shim (decision 2026-10-27) is in rendering.md R6.
+  a real GM stream can overrun; test index 0x3ff exactly). Standalone font engine: FreeType behind a T2K-shaped shim (decision 2026-10-27) is in rendering.md R6.
 - **Left list fixes:** foundations.md "Left" lists F6 part 2 as open: stale (F6 handlers all done by part 6); rewrite Left:
   F5 exit check, F6 leftovers (Grid matrix: map of maps, ctor 0x85d3bc, SetCell 0x8640a4, SetEntry 0x86422c; holder
   classes with vtables 0xe49b9c/0xe49bac/0xe49bbc and their destructors read the layout: one class pass, MM's notes in
   notes/feedback/MM.md; FileBrowser 0x87b143; GetScript 0x87a9a9 and matrix holder/cell copy helpers 0x85d901, 0x85d928,
   0x85d7c8/e9/0a, 0x85d59d, 0x85d8b2, 0x85d5f0 (NH); in game check Grid UI scripts and FileBrowser lists), nGZLog standalone
-  shape (service is ours slot by slot over the game's vtables; AppDebugger keeps its own cRZStdAdapter-shaped struct, LZ).
+  shape (service is ours slot by slot over the game's vtables; the std adapter is a real class shared with AppDebugger since 261202e).
 - **F1/F2/F4 leftovers:** cRZIniFile slot 10 SetString 0x9c6bbc (2.6 KB) still the game's (ours and tests reach it through
   the vtable; small lane or with F4d); 0x1ad83c TrimBoth is ours (src/rz/cRZIniFileRead.size.cpp) without a status entry;
   IR's cTSSG header comments and cTSSGSystemResources.cpp may quote game text: check against the no-game-content rule;

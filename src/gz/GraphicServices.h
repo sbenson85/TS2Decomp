@@ -1,6 +1,6 @@
 #pragma once
 // The graphic system's cached manager getters (lane OW, rendering): five cdecl functions, each the same
-// lazily cached lookup. The framework's service object (GetServiceObject) is asked through its slot 5 for the graphic
+// lazily cached lookup. The framework's service object (RZFramework) is asked through its slot 5 for the graphic
 // system (ids 0x85522803, 0xa55227bb; no null check on the answer, as in the original); the function then calls one of
 // the graphic system's getters (cIGraphicSystemDX), keeps the answer in its own global and lets the temporary holder go
 // (ReleaseHeldObject, 0x1466e0). Every later call returns the cached global without asking again.
@@ -43,6 +43,20 @@ cIDeviceDX *__cdecl GetCurrentDeviceCached();
 // Lane RB. 0x18b470: the current device's enumeration (its slot 16, GetDeviceEnumConst; not counted), or null without a
 // current device.
 void *__cdecl GetCurrentDeviceEnum();
+
+// Lane 261128g. 0x18af30: sets (`on`, its low byte only, nonzero) or clears `mask` in the current device's flags
+// (cDeviceSettings::mFlags, read through GetSettings, slot 33) and applies them with SetFlags (slot 21); answers what
+// SetFlags answered, or false without a current device. When SetFlags refuses, the old flags are applied again, and
+// if that fails too on a device that had a device or was lost before (HasDeviceOrLost, slot 34, asked first) the
+// device is told it is lost (OnDeviceLost, slot 24). Callers: the material script's enableSoftwareVertexPrograms and
+// enableShaderProgramDebugging, and the config targets (device flags 1 and 0x40).
+bool __cdecl SetCurrentDeviceFlag(uint32_t mask, uint32_t on);
+
+// 0x18afc0: the current device's multisample type and quality set (the other settings kept). False without a current
+// device or when it is not ready (IsDeviceReady, slot 35); true at once when both already match. Else the new settings
+// go to ApplySettings (slot 23) and its answer is returned; when that refuses, the old settings are applied again and
+// if that fails too the device is told it is lost (OnDeviceLost, slot 24).
+bool __cdecl SetAntialiasMode(uint32_t multisampleType, uint32_t multisampleQuality);
 
 // 0x18a7f0: the pixel format object (the formats manager's GetARGB, slot 6, via the cached manager) for a colour type:
 // 2 8-bit alpha (8, 8, 0, 0, 0), 4 R5G5B5 (16, 0, 5, 5, 5), 5 R5G6B5 (16, 0, 5, 6, 5), 6 A1R5G5B5 (16, 1, 5, 5, 5),

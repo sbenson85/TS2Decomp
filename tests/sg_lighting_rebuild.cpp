@@ -11,7 +11,11 @@
 // (+0x21c, a heap vector of pool nodes), the three lerp sets (+0x228..+0x230) and the five group masks
 // (+0x50c..+0x520). Each set's enabled bits (4..6 decide the indoor case), colour 0x19c, scales and the first two
 // lights' directions are drawn. The refresh switch 0xffde64, the no-flat-lights byte 0xffde34, the game's 1.0f
-// 0xd9c698 and the grey 0xffd994 are drawn and restored after the test.
+// 0xd9c698 and the grey 0xffd994 are restored after the test; the grey is drawn.
+//
+// Narrowing (notes/feedback/261209j.md; the status rows of 0x2cfd60, 0x2d0250 and 0x2e1560): the game's 1.0f 0xd9c698
+// was drawn (wide floats now and then), but is now the image's 1.0 (asserted before the overwrite), because our source
+// uses the literal 1.0f.
 //
 // Fakes on both sides: the framework getter 0x1ae18d (slot 3 hands out nodes, standard and texture lights by class
 // id), the node (AddRef / Release, layer slots 78 / 80 / 81, light flag 91 logged as a byte, SetLight 93, GetLight 95),
@@ -163,7 +167,9 @@ struct Globals : SavedGlobals {
         Save(kNoFlatLights, 1);
         Save(kOne, 4);
         Save(kGrey, 12);
+        asLoaded = *GameAddress<float>(kOne) == 1.0f; // our source's literal 1.0f stands for it on both sides
     }
+    bool asLoaded = false;
 };
 
 // ---- the drawn world ----
@@ -268,7 +274,8 @@ World Draw(uint32_t seed)
     // the globals
     *GameAddress<uint8_t>(kRefreshSwitch) = gen() % 2 ? 0 : uint8_t(1 + gen() % 255);
     *GameAddress<uint8_t>(kNoFlatLights) = gen() % 3 ? 0 : uint8_t(1 + gen() % 255);
-    *GameAddress<float>(kOne) = gen() % 4 ? 1.0f : Wide(gen, 2.0f);
+    // The game's 1.0f is a literal in our source: fixed on both sides (a documented narrowing, notes/feedback/261209j.md).
+    *GameAddress<float>(kOne) = 1.0f;
     for (int k = 0; k < 3; ++k) GameAddress<float>(kGrey)[k] = Component(gen);
     // the flat builder's byte argument, junk above it
     w.lerpArg = (gen() & ~0xffu) | (gen() % 3 == 0 ? 0 : 1 + gen() % 255);
@@ -326,7 +333,7 @@ void FreeAll()
 }
 
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     shape::StandIn name{0xae78f0, &nGZSceneGraph::SetNodeTag, &SetName};
     shape::StandIn build{0xb3f770, &nTSSG::BuildLightSetNodes, &StandBuildSetLights};
     shape::StandIn heightMap{0x3c7fd0, &cHeightMapShadowLight_Constructor, &MakeHeightMapLight};
@@ -338,7 +345,7 @@ struct Stands {
     shape::StandIn addLight{0x3c10a0, &cLerpLightSet::AddLight, &LerpAddLight};
     shape::StandIn addDirectional{0x3c1600, &cLerpLightSet::AddDirectional, &LerpAddDirectional};
     shape::StandIn renderGroup{0x3c2120, &cLerpLightSet::BuildRenderGroupLights, &StandRenderGroup};
-    shape::StandIn sprintf{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn sprintf{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     shape::StandIn config{0x2ccec0, &cLightingManager::CreateConfigLight, &StandConfig};
 };
 
@@ -378,6 +385,7 @@ cLightingManager *Manager() { return reinterpret_cast<cLightingManager *>(gManag
 DIFF_TEST(sg_lighting_rebuild_sun, 0x2cfd60)
 {
     Scope scope;
+    if (!scope.globals.asLoaded) ctx.Fail("the image's 1.0f 0xd9c698 is not 1");
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x2cfd60);
     Run(ctx, scope, "sun", 4000, [&](int side, const World &) {
         if (side == 0) original(gManager);
@@ -389,6 +397,7 @@ DIFF_TEST(sg_lighting_rebuild_sun, 0x2cfd60)
 DIFF_TEST(sg_lighting_rebuild_rooms, 0x2d0250)
 {
     Scope scope;
+    if (!scope.globals.asLoaded) ctx.Fail("the image's 1.0f 0xd9c698 is not 1");
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x2d0250);
     Run(ctx, scope, "rooms", 3000, [&](int side, const World &) {
         if (side == 0) original(gManager);
@@ -400,6 +409,7 @@ DIFF_TEST(sg_lighting_rebuild_rooms, 0x2d0250)
 DIFF_TEST(sg_lighting_rebuild_flat, 0x2e1560)
 {
     Scope scope;
+    if (!scope.globals.asLoaded) ctx.Fail("the image's 1.0f 0xd9c698 is not 1");
     using Flat = void(__thiscall *)(void *, uint32_t);
     auto original = ctx.Original<Flat>(0x2e1560);
     auto ours = reinterpret_cast<Flat>(MemberAddress<&cLightingManager::BuildFlatOutdoorLights>());

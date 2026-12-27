@@ -11,6 +11,7 @@
 #define NOMINMAX
 #include "app_debugger_fakes.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cGZApp.h"
 #include "rz/RZSystemServiceBase.h"
@@ -72,9 +73,9 @@ const OurVTables &Ours()
         r.base[0] = *reinterpret_cast<void **>(memory);
         r.base[1] = *reinterpret_cast<void **>(memory + 4);
         rz::cRZSystemServiceAdapters::Destruct(base, nullptr);
-        auto *unknown = rz::cRZUnknownMTAdapters::Construct(memory, nullptr);
+        auto *unknown = rz::cRZUnknownMTAdapters::Construct(memory);
         r.unknown = *reinterpret_cast<void **>(memory);
-        rz::cRZUnknownMTAdapters::Destruct(unknown, nullptr);
+        rz::cRZUnknownMTAdapters::Destruct(unknown);
         return r;
     }();
     return v;
@@ -103,7 +104,7 @@ std::string Dump(difftest::Context &ctx, bool original, const uint8_t *m)
     s += Fmt(" count %x id %x prio %x tick %x running %02x pad %02x%02x%02x", u32(8), u32(0xc), u32(0x10), u32(0x14), m[0x18], m[0x19], m[0x1a], m[0x1b]);
     uint32_t size = u32(0x34), cap = u32(0x38);
     const char *text = cap > 15 ? *reinterpret_cast<const char *const *>(m + 0x24) : reinterpret_cast<const char *>(m + 0x24);
-    s += Fmt(" name vt %s size %u cap %u %s '%s'", *reinterpret_cast<void *const *>(m + 0x20) == ctx.image.At(cRZString::kVTable) ? "rzstring" : "other",
+    s += Fmt(" name vt %s size %u cap %u %s '%s'", vtpair::IsTable(vtpair::WordAt(m, 0x20), cRZString::kVTable) ? "rzstring" : "other",
              size, cap, cap > 15 ? "heap" : "inline", std::string(text, size < 200 ? size : 200).c_str());
     if (cap <= 15) s += Fmt(" sso %s", std::string(reinterpret_cast<const char *>(m + 0x24), 16).c_str() == std::string(text, 16) ? "" : "?");
     s += Fmt(" w3c %x", u32(0x3c));

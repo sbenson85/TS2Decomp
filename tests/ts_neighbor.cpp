@@ -9,9 +9,11 @@
 // pointers into the neighbour its offset, stack addresses a marker). Two worlds built from one seed start the same; one runs
 // the original, the other ours, and the results, the neighbour's bytes, the fakes' reference counts and the event logs are
 // compared. Fakes that give back 16-bit answers fill the upper half of eax with junk, as the original callees may.
+#include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
 #include "shape.h"
+#include "ts/cTSLearnedBehavior.h"
 #include "ts/cTSNeighbor.h"
 #include "ts/cTSRelationshipTable.h"
 
@@ -465,10 +467,10 @@ void Build(uint32_t seed)
     n->mPersonData = r() % 3 ? static_cast<void *>(&S(kPersonOld)) : (r() % 2 ? nullptr : &S(kPersonNew));
     n->mRelationships = &S(kRel);
     n->mRecord = r() % 3 == 0 ? static_cast<void *>(&S(kRecordA)) : nullptr;
-    n->mFlag20 = uint8_t(r());
+    n->mRelatedCountStale = uint8_t(r());
     n->mModified = uint8_t(r() % 3 ? r() % 2 : r());
     n->mLayoutVersion = r() % 3 ? 0x36 : r();
-    n->mField24 = r();
+    n->mRelatedCount = r();
     for (auto &k : n->mKey) k = r() % 4 ? r() % 100 : r();
     n->mExtra20C = r();
     n->mExtra210 = r();
@@ -1040,36 +1042,27 @@ DIFF_TEST(Neighbor_ValueRatio, 0x4b8560)
     }
 }
 
-// The relationship query (0x55cce0) is stood in for on both sides: it records the holder it gets.
+// cTSLearnedBehaviors::Collect (0x55cce0) is stood in for on both sides: it records the collector it gets (its vtable, the
+// game's or ours, as a code).
 namespace {
 void __fastcall QueryStandIn(void *holder, void *, uint32_t a, uint32_t b, uint32_t c)
 {
     const uint32_t *words = static_cast<const uint32_t *>(holder);
-    Ev({0x77, words[0], words[1], P(reinterpret_cast<void *>(words[2])), a, b, c});
+    static constexpr uint32_t kTables[] = {cTSLearnedBehaviors::kOriginalVTable}, kFace[] = {0};
+    const uint32_t vtable = shape::VtCode(words[0], 1, shape::GameTables{kTables}, shape::Ours<cTSLearnedBehaviors>(kFace).face);
+    Ev({0x77, vtable, words[1], P(reinterpret_cast<void *>(words[2])), a, b, c});
 }
 } // namespace
 
 DIFF_TEST(Neighbor_RunRelationshipQuery, 0x4b7f30)
 {
     Globals globals(ctx);
-    struct Patch {
-        uint8_t *site;
-        uint8_t saved[5];
-        Patch(const difftest::Context &c, uint32_t rva, void *stand) : site(static_cast<uint8_t *>(const_cast<void *>(static_cast<const void *>(c.image.At(rva)))))
-        {
-            std::memcpy(saved, site, 5);
-            DWORD old;
-            VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old);
-            const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stand) - (reinterpret_cast<uintptr_t>(site) + 5));
-            site[0] = 0xE9;
-            std::memcpy(site + 1, &rel, 4);
-        }
-        ~Patch() { std::memcpy(site, saved, 5); }
-    } patch(ctx, 0x55cce0, reinterpret_cast<void *>(&QueryStandIn));
+    shape::StandIn query(0x55cce0, &cTSLearnedBehaviors::Collect, &QueryStandIn);
     for (uint32_t seed = 0; seed < kSeeds; ++seed)
         Pair(ctx, "RunRelationshipQuery", seed, NoSetup, [&](bool original) {
-            using Fn = void(__thiscall *)(Nb *, uint32_t, uint32_t, uint32_t);
-            NB_NA(Fn, 0, 0x4b7f30, RunRelationshipQuery, seed, seed * 3, seed * 5 + 1);
+            using Fn = void(__thiscall *)(Nb *, ServiceRefVector *, uint32_t, int32_t);
+            auto *const list = reinterpret_cast<ServiceRefVector *>(uintptr_t(seed)); // only recorded by the stand-in
+            NB_NA(Fn, 0, 0x4b7f30, RunRelationshipQuery, list, seed * 3, static_cast<int32_t>(seed * 5 + 1));
             return 0u;
         });
 }

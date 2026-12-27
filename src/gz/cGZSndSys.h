@@ -20,10 +20,12 @@
 // so every system carries ours and the slots need no adapters.
 #include "audio/AudioInterfaces.h"          // cIGZSndEventHandler, cIGZSndUpdateTarget
 #include "audio/cTSAudioResourceManager.h"  // AudioRef, AudioResourceString
+#include "game/owned.h"                     // TS2_OWNED_STATIC
 #include "gz/cGZSndEaRenderer.h"            // cIGZSndRenderer, cIGZSnd3DListener, cIGZSnd3DListenerEx
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZSystemService.h"
 #include "gz/cIGZUnknown.h"
+#include "rz/cRZCallbackTimer.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
@@ -39,7 +41,7 @@ class cIGZString;
 class cIGZSndSys : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x106077d2;
-    using UpdateTargetFn = bool(__cdecl *)(cIGZUnknown *target, uint32_t a, uint32_t b);
+    using UpdateTargetFn = bool(__cdecl *)(cIGZUnknown *target, uint32_t value, void *context);
 
     virtual cIGZSnd3DListener *AsListener() = 0;                         // 3 (folded 0x6e70ed: +0xc, null kept)
     virtual cIGZSnd3DListenerEx *AsListenerEx() = 0;                     // 4 (folded 0x6f5105: +0x10, null kept)
@@ -75,7 +77,7 @@ public:
     virtual bool ApplyLevel(uint32_t unused) = 0;                        // 29 (0xb24865): to every renderer
     virtual bool AddUpdateTarget(cIGZSndUpdateTarget *target, uint32_t period) = 0; // 30 (0xb24379): at the front
     virtual bool RemoveUpdateTarget(cIGZSndUpdateTarget *target) = 0;    // 31 (0xb24fc0)
-    virtual bool ForEachUpdateTarget(UpdateTargetFn fn, uint32_t a, uint32_t b) = 0; // 32 (0xb237b5)
+    virtual bool ForEachUpdateTarget(UpdateTargetFn fn, uint32_t value, void *context) = 0; // 32 (0xb237b5)
     virtual bool EnableUpdates() = 0;                                    // 33 (0xb23766)
     virtual bool DisableUpdates() = 0;                                   // 34 (0xb23406)
     virtual bool AddRenderer(cIGZSndRenderer *renderer) = 0;             // 35 (0xb24307): at the back, once
@@ -86,16 +88,18 @@ public:
     virtual bool HasSound(uint32_t id) = 0;                              // 40 (0xb23eb5)
     virtual cRZCriticalSection *GetLock() = 0;                           // 41 (folded 0x6e7c71: +0x68)
     virtual uint32_t GetTime() = 0;                                      // 42 (0xb23a08): the uptime's Elapsed (unchecked)
-    virtual cIGZUnknown *GetObject104() = 0;                             // 43 (folded 0x418aa0)
-    virtual bool GetObject104Ref(cIGZUnknown **out) = 0;                    // 44 (0xb23c31): counted
-    virtual cIGZUnknown *GetObject108() = 0;                             // 45 (folded 0x418b60)
-    virtual bool GetObject108Ref(cIGZUnknown **out) = 0;                    // 46 (0xb23c05): counted
+    virtual cIGZUnknown *GetPropertyCache() = 0;                         // 43 (folded 0x418aa0)
+    virtual bool GetPropertyCacheRef(cIGZUnknown **out) = 0;             // 44 (0xb23c31): counted
+    virtual cIGZUnknown *GetInstanceCache() = 0;                         // 45 (folded 0x418b60)
+    virtual bool GetInstanceCacheRef(cIGZUnknown **out) = 0;             // 46 (0xb23c05): counted
     virtual bool HoldUntilDispatched(cIGZUnknown *object) = 0;           // 47 (0xb2331b)
     virtual void StopAllSounds() = 0;                                    // 48 (0xb23edc)
-    virtual void SetFlag14d(bool value) = 0;                             // 49 (0xb24b35)
-    virtual bool GetFlag14d() = 0;                                       // 50 (0xb23c73)
-    virtual uint32_t GetTimerThreadSlot7() = 0;                          // 51 (0xb23c5d)
-    virtual uint32_t TimerSlot3(uint32_t value) = 0;                     // 52 (0xb24b42)
+    // While set, the fresh players collect no cells and update nothing (cFreshDimensionPlayer). Nothing in the image
+    // calls the setter, so it stays false.
+    virtual void SetFreshnessSuspended(bool value) = 0;                     // 49 (0xb24b35)
+    virtual bool IsFreshnessSuspended() = 0;                               // 50 (0xb23c73)
+    virtual uint32_t GetTimerThreadId() = 0;                             // 51 (0xb23c5d)
+    virtual bool SetTimerPeriod(uint32_t value) = 0;                     // 52 (0xb24b42)
     virtual ~cIGZSndSys() = default;                                     // 53 (deleting 0xb232e1)
     virtual void SetRunning(bool running) = 0;                           // 54 (0xb2485b)
 };
@@ -138,12 +142,6 @@ public:
     using RefList = std::list<AudioRef>;
     using NameMap = std::map<SndSysString, uint32_t, SndSysNameLess>;
 
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
     struct OwnedStopwatch : cRZStopwatch {
         OwnedStopwatch() { Construct(4); } // mode 4 (milliseconds); no destructor work (0x140fe0)
         OwnedStopwatch(const OwnedStopwatch &) = delete;
@@ -192,7 +190,7 @@ public:
     bool ApplyLevel(uint32_t unused) override;
     bool AddUpdateTarget(cIGZSndUpdateTarget *target, uint32_t period) override;
     bool RemoveUpdateTarget(cIGZSndUpdateTarget *target) override;
-    bool ForEachUpdateTarget(UpdateTargetFn fn, uint32_t a, uint32_t b) override;
+    bool ForEachUpdateTarget(UpdateTargetFn fn, uint32_t value, void *context) override;
     bool EnableUpdates() override;
     bool DisableUpdates() override;
     bool AddRenderer(cIGZSndRenderer *renderer) override;
@@ -203,16 +201,16 @@ public:
     bool HasSound(uint32_t id) override;
     cRZCriticalSection *GetLock() override { return &mLock; }
     uint32_t GetTime() override;
-    cIGZUnknown *GetObject104() override { return mObject104.Get(); }
-    bool GetObject104Ref(cIGZUnknown **out) override;
-    cIGZUnknown *GetObject108() override { return mObject108.Get(); }
-    bool GetObject108Ref(cIGZUnknown **out) override;
+    cIGZUnknown *GetPropertyCache() override { return mPropertyCache.Get(); }
+    bool GetPropertyCacheRef(cIGZUnknown **out) override;
+    cIGZUnknown *GetInstanceCache() override { return mInstanceCache.Get(); }
+    bool GetInstanceCacheRef(cIGZUnknown **out) override;
     bool HoldUntilDispatched(cIGZUnknown *object) override;
     void StopAllSounds() override;
-    void SetFlag14d(bool value) override;
-    bool GetFlag14d() override;
-    uint32_t GetTimerThreadSlot7() override;
-    uint32_t TimerSlot3(uint32_t value) override;
+    void SetFreshnessSuspended(bool value) override;
+    bool IsFreshnessSuspended() override;
+    uint32_t GetTimerThreadId() override;
+    bool SetTimerPeriod(uint32_t value) override;
     void SetRunning(bool running) override;
 
     // ---- cIGZSystemService (+4) ----
@@ -231,7 +229,7 @@ public:
     bool DoMessage(void *message) override; // 0xb236f3
 
     // ---- cIGZSnd3DListener (+0xc) ----
-    void ListenerSlot5() override;                                                        // 0xb23390
+    void UnidentifiedListenerSlot5() override;                                            // 0xb23390
     void GetPosition(float *x, float *y, float *z) override;                              // 0xb23bc9
     bool SetPosition(float x, float y, float z) override;                                 // 0xb249d9
     void GetOrientation(float *topX, float *topY, float *topZ, float *frontX, float *frontY,
@@ -250,19 +248,19 @@ public:
     bool SetValueAc(float value) override;                                                // 0xb24722
     void GetFactorLength(float *out) override;                                            // 0xb23bf0
     bool SetAllFactors(float value) override;                                             // 0xb24aa2
-    void GetValueB0(float *out) override;                                                 // 0xb239ea
-    bool SetValueB0(float value) override;                                                // 0xb2468f
+    void GetUnidentifiedB0(float *out) override;                                          // 0xb239ea
+    bool SetUnidentifiedB0(float value) override;                                         // 0xb2468f
 
     // ---- non-virtual ----
     // 0xb250f0 (thiscall, ret 0xc): unless updates are off, fn on the 20 ms targets, and on the 250 ms ones when the clock
     // passed 250 ms (then restarted); then the pending removals and additions. Always true.
-    bool CallUpdateTargets(UpdateTargetFn fn, uint32_t a, uint32_t b);
+    bool CallUpdateTargets(UpdateTargetFn fn, uint32_t value, void *context);
     // 0xb250e0 (cdecl): the update's callback, target->Update(elapsed); always true.
-    static bool __cdecl UpdateOne(cIGZUnknown *target, uint32_t elapsed, uint32_t unused);
+    static bool __cdecl UpdateOne(cIGZUnknown *target, uint32_t elapsed, void *unused);
     // 0xb2376d (cdecl): QuerySound's callback; stops (false) at the target whose sound (0x206077d2) has the id, writing it.
-    static bool __cdecl FindSound(cIGZUnknown *target, uint32_t id, uint32_t out);
+    static bool __cdecl FindSound(cIGZUnknown *target, uint32_t id, void *out);
     // 0xb23923 (cdecl): the callback timer's tick: Update with the time since the last tick (game global 0x10fad88).
-    static void __cdecl TimerTick(cGZSndSys *self);
+    static void __cdecl TimerTick(void *system); // `system` is the cIGZSndSys face
 
     // +0x00 .. +0x13: the five faces
     bool mNameSet = false;               // 0x14 SetName ran
@@ -276,8 +274,8 @@ public:
     uint8_t mUnused46[2];                // 0x46 never written
     OwnedStopwatch mClock;               // 0x48 the 250 ms list's clock (started by Init)
     cRZStopwatch *mUptime = nullptr;     // 0x60 a heap stopwatch Init starts and Shutdown frees (GetTime's clock)
-    void *mTimer = nullptr;              // 0x64 the cRZCallbackTimer (0x9ccf32, 0x28 bytes), from Init
-    OwnedLock mLock;                     // 0x68 slot 41
+    cRZCallbackTimer *mTimer = nullptr;  // 0x64 from Init
+    cRZCriticalSection mLock;                     // 0x68 slot 41
     bool mUpdatesEnabled = true;         // 0x70 slots 33 / 34
     uint8_t mUnused71[3];                // 0x71 never written
     RefList mFastTargets;                // 0x74 update targets every 20 ms
@@ -287,31 +285,35 @@ public:
     RefList mPendingTargetRemovals;      // 0x94 removed during a walk
     volatile long mTargetsBusy = 0;      // 0x9c walks of the targets
     volatile long mTargetsFlushing = 0;  // 0xa0 raised while the pending lists are applied
-    OwnedLock mTargetsLock;              // 0xa4
+    cRZCriticalSection mTargetsLock;              // 0xa4
     RefList mRenderers;                  // 0xac
     volatile long mRenderersBusy = 0;    // 0xb4
-    OwnedLock mRenderersLock;            // 0xb8
+    cRZCriticalSection mRenderersLock;            // 0xb8
     RefList mHandlers;                   // 0xc0 event handlers
     RefList mPendingHandlers;            // 0xc8
     RefList mPendingHandlerRemovals;     // 0xd0
     volatile long mHandlersBusy = 0;     // 0xd8
     volatile long mHandlersFlushing = 0; // 0xdc
-    OwnedLock mHandlersLock;             // 0xe0
+    cRZCriticalSection mHandlersLock;             // 0xe0
     NameMap mNamedValues;                // 0xe8
     RefList mHeld;                       // 0xf0 released after each dispatch
     volatile long mHeldBusy = 0;         // 0xf8
-    OwnedLock mHeldLock;                 // 0xfc
-    AudioRef mObject104;                 // 0x104 the director's class 0x9d4c6b95 (iid 0x5d4c6b90), from Init
-    AudioRef mObject108;                 // 0x108 the director's class 0xbdf613b4 (iid 0x3df613a1), from Init
+    cRZCriticalSection mHeldLock;                 // 0xfc
+    AudioRef mPropertyCache;             // 0x104 cGZSndPropertyCache (class 0x9d4c6b95, iid 0x5d4c6b90), from Init
+    AudioRef mInstanceCache;             // 0x108 cGZSndInstanceCache (class 0xbdf613b4, iid 0x3df613a1), from Init
     int32_t mLevel = 0x400;              // 0x10c slot 28; ApplyLevel hands it to the renderers
     float mPosition[3] = {};             // 0x110 the listener (+0xc face)
     float mOrientation[6] = {0, 1, 0, 0, 0, 0}; // 0x11c top x, y, z, front x, y, z
     float mVector70[3] = {};             // 0x134 the listener-ex (+0x10 face)
     float mValueAc = 0;                  // 0x140
     float mFactor = 1;                   // 0x144
-    float mValueB0 = 0;                  // 0x148
+    // UNKNOWN: which of the listener's factors this is. cIGZSnd3DListenerEx slots 11/12 (0xb239ea, 0xb2468f) store it,
+    // answer it and hand it to the renderers; by DirectSound's listener it is the rolloff or the Doppler factor, but
+    // no caller that would tell which was found.
+    float mUnidentifiedB0 = 0;           // 0x148
     bool mShuttingDown = false;          // 0x14c set by Shutdown; RemoveUpdateTarget then does nothing
-    bool mFlag14d = false;               // 0x14d slots 49 / 50
+    // Holds the fresh players still (slots 49 / 50).
+    bool mFreshnessSuspended = false;       // 0x14d slots 49 / 50
     uint8_t mUnused14e[2];               // 0x14e never written
 };
 
@@ -337,13 +339,15 @@ static_assert(offsetof(cGZSndSys, mHandlersLock) == 0xe0, "mHandlersLock");
 static_assert(offsetof(cGZSndSys, mNamedValues) == 0xe8, "mNamedValues");
 static_assert(offsetof(cGZSndSys, mHeld) == 0xf0, "mHeld");
 static_assert(offsetof(cGZSndSys, mHeldLock) == 0xfc, "mHeldLock");
-static_assert(offsetof(cGZSndSys, mObject104) == 0x104, "mObject104");
+static_assert(offsetof(cGZSndSys, mPropertyCache) == 0x104, "mPropertyCache");
 static_assert(offsetof(cGZSndSys, mLevel) == 0x10c, "mLevel");
 static_assert(offsetof(cGZSndSys, mPosition) == 0x110, "mPosition");
 static_assert(offsetof(cGZSndSys, mOrientation) == 0x11c, "mOrientation");
 static_assert(offsetof(cGZSndSys, mVector70) == 0x134, "mVector70");
-static_assert(offsetof(cGZSndSys, mValueB0) == 0x148, "mValueB0");
+static_assert(offsetof(cGZSndSys, mUnidentifiedB0) == 0x148, "mUnidentifiedB0");
 static_assert(offsetof(cGZSndSys, mShuttingDown) == 0x14c, "mShuttingDown");
+
+TS2_OWNED_STATIC(uint32_t, 10fad88); // TimerTick's last timestamp
 
 // The hooks' entry points.
 struct cGZSndSysAdapters {

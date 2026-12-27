@@ -1,0 +1,1 @@
+{"iface": "cIGZExceptionBase", "class": "nGZCommandParser::cError", "slot": 0, "name": "GetText", "ret": "char*", "params": [], "source": "lane 261201g: cIGZExceptionBase slot 0, cError's 0x1acd4f (vtable 0xda5060, its one slot): the message as a C string; cBaseParser RunLine/RunFiles (src/gz/cParserRun.cpp) append it to their error text", "lane": "261201g"}

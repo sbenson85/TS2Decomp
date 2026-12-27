@@ -18,6 +18,7 @@
 #include "game/game.h"
 #include "gz/GZCOM.h"
 #include "rz/StaticGetters.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -224,7 +225,7 @@ const char *DirName(void *self)
 }
 
 // The framework object the COM object stores (GetClassObject asks it for class 0x3e8); also the
-// value GetDirectorFrameworkObject returns, so a director can tell it was handed.
+// value GZCOM returns, so a director can tell it was handed.
 struct FakeFramework {
     void **vt;
     void *table[4];
@@ -394,7 +395,7 @@ struct IatFakes {
 };
 
 // The original's static director replaced by a fake for the duration of a test (GetCOMDirector's
-// fast path returns it untouched, GetDirectorFrameworkObject asks its slot 12).
+// fast path returns it untouched, GZCOM asks its slot 12).
 struct FakeStaticDirector {
     difftest::Context &ctx;
     unsigned char saved[0x64];
@@ -470,7 +471,9 @@ void DestroyCom(difftest::Context &ctx, cGZCOM *com, int side)
 {
     RestoreVtables(com, side);
     RestoreLibVtables(com, side);
-    com->mCritSect.mVTable = GameAddress(cRZCriticalSection::kVTable);
+    // The lock's own side's table (the game's or our compiler's, a vtable pair) in place of the logging copy.
+    Word<const void *>(&com->mCritSect, 0) =
+        side == kOriginal ? GameAddress(cRZCriticalSection::kVTable) : cRZCriticalSection::OwnVTable();
     if (side == kOriginal) {
         ctx.Original<void(__thiscall *)(void *)>(kDtor)(com);
     } else {
@@ -498,7 +501,7 @@ void InstallCritVtable(difftest::Context &ctx, cGZCOM *com)
     std::memcpy(gCritVt, ctx.image.At<void *>(cRZCriticalSection::kVTable), sizeof(gCritVt));
     gCritVt[1] = reinterpret_cast<void *>(&FakeLock);
     gCritVt[2] = reinterpret_cast<void *>(&FakeUnlock);
-    com->mCritSect.mVTable = gCritVt;
+    Word<void **>(&com->mCritSect, 0) = gCritVt;
 }
 
 void InstallLibVtable(cGZCOMLibrary *lib, int side)
@@ -579,7 +582,7 @@ std::string Describe(const cGZCOM *com)
     }
     std::snprintf(buf, sizeof(buf), "cur=%s init=%d fw=%p dir=%p rt=%d/%d f30=%x last=%x", com->mCurrentLibrary ? PathOf(com->mCurrentLibrary).c_str() : "null",
                   Word<uint8_t>(com, 0x2c), static_cast<void *>(com->mFramework), static_cast<void *>(com->mDirector), com->mRefCount,
-                  Word<uint8_t>(com, 0x1c), com->mField30, com->mLastGuidTime);
+                  Word<uint8_t>(com, 0x1c), com->mUnused30, com->mLastGuidTime);
     s += buf;
     return s;
 }
@@ -635,11 +638,11 @@ void ExpectSame(difftest::Context &ctx, const char *what, const std::string &a, 
 void ExpectSameBytes(difftest::Context &ctx, const char *what, const std::vector<unsigned char> &a, const std::vector<unsigned char> &b)
 {
     ++ctx.cases;
-    if (a != b) {
-        size_t i = 0;
-        while (i < a.size() && a[i] == b[i]) ++i;
-        ctx.Fail("%s: bytes differ first at +0x%zx (%02x vs %02x)", what, i, a[i], b[i]);
-    }
+    // a is the original side's, b ours: a vtable pair word (tests/vt_pairs.h) is the same word.
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    const size_t i = vtpair::FirstDiffBytes(a.data(), b.data(), n);
+    if (i != n) ctx.Fail("%s: bytes differ first at +0x%zx (%02x vs %02x)", what, i, a[i], b[i]);
+    else if (a.size() != b.size()) ctx.Fail("%s: sizes differ (%zu vs %zu)", what, a.size(), b.size());
 }
 
 } // namespace

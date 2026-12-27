@@ -5,6 +5,10 @@
 
 #include "rz/cRZString.h"
 
+namespace ifaces {
+class cIGZPersistResourceManager;
+} // namespace ifaces
+
 // DirectoryListing: the cached listing of one folder that the persist system walks when it opens content folders and
 // checks segments (cTSPersistSystem's IsSegmentWritable 0x1e1d70, OpenContentFolder 0x1e3c70, SetUpSegment 0x1e7230 build
 // it on their stacks; nothing else does). No RTTI: the name is ours. 0x3c bytes; RVAs are 1.18.0.187.
@@ -23,7 +27,7 @@ public:
 
     // 0x1f58f0 (thiscall, ret 8; returns this): the listing of `path` (a '\' is appended unless it ends in '\' or '/').
     // `system` is the persist system's primary face, or null for no cache.
-    DirectoryListing(const cRZString *path, void *system);
+    DirectoryListing(const cRZString *path, ifaces::cIGZPersistResourceManager *system);
     // 0x1f6090: the path string, then the entry pointers, then the block.
     ~DirectoryListing();
     DirectoryListing(const DirectoryListing &) = delete;
@@ -33,9 +37,8 @@ public:
     bool First();
     // 0x1f61e0: the cursor to the next entry; false past the last. Only valid after First answered true.
     bool Next();
-    // 0x1f64f0 (thiscall, ret 4; the string returned by value): out is built (it is raw memory) as the folder path
-    // followed by the current entry's name. Returns out.
-    cRZString *EntryPath(cRZString *out) const;
+    // 0x1f64f0 (thiscall, ret 4; the string returned by value): the folder path followed by the current entry's name.
+    cRZString EntryPath() const;
     // 0x1f65c0: the current entry's kind byte without bit 7 (sign-extended first, so the result is 0..0x7f).
     uint32_t EntryKind() const;
 
@@ -58,21 +61,7 @@ static_assert(sizeof(DirectoryListing) == 0x3c, "DirectoryListing: 0x3c bytes");
 
 // The hook entries' targets for the constructor and destructor (thiscall as __fastcall).
 struct DirectoryListingAdapters {
-    static DirectoryListing *__fastcall Construct(DirectoryListing *self, void *, const cRZString *path, void *system);
+    static DirectoryListing *__fastcall Construct(DirectoryListing *self, void *, const cRZString *path,
+                                                  ifaces::cIGZPersistResourceManager *system);
     static void __fastcall Destruct(DirectoryListing *self, void *);
-};
-
-// A listing on the caller's stack, built and destroyed through the adapters: real calls the persist system's tests can
-// stand in for, as they stand in for the image's constructor and destructor.
-class ScopedDirectoryListing {
-public:
-    ScopedDirectoryListing(const cRZString *path, void *system) { DirectoryListingAdapters::Construct(Get(), nullptr, path, system); }
-    ~ScopedDirectoryListing() { DirectoryListingAdapters::Destruct(Get(), nullptr); }
-    ScopedDirectoryListing(const ScopedDirectoryListing &) = delete;
-    ScopedDirectoryListing &operator=(const ScopedDirectoryListing &) = delete;
-    DirectoryListing *Get() { return reinterpret_cast<DirectoryListing *>(mBytes); }
-    DirectoryListing *operator->() { return Get(); }
-
-private:
-    alignas(4) uint8_t mBytes[sizeof(DirectoryListing)];
 };

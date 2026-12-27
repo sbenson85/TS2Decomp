@@ -92,13 +92,13 @@ void BuildNb(difftest::Context &ctx, bool original, NbMem &mem)
 void CaptureNb(Blob &b, Nb *nb)
 {
     b.push_back(nb->mInitialized);
-    b.push_back(nb->mField6C);
-    b.push_back(nb->mByteC8);
+    b.push_back(nb->mNextLotNumber);
+    b.push_back(nb->mLotsLoaded);
     b.push_back(Norm(P(nb->mStateHelper)));
     b.push_back(Norm(P(nb->mDelegate)));
     b.push_back(Norm(P(nb->mSecondOwner)));
     b.push_back(Norm(P(nb->mOwner)));
-    b.push_back(Norm(P(nb->mField_A4)));
+    b.push_back(Norm(P(nb->mStringTable)));
     b.push_back(uint32_t(nb->mLots.size()));
     for (auto &entry : nb->mLots) {
         b.push_back(uint32_t(entry.first));
@@ -174,7 +174,7 @@ DIFF_TEST(NeighborhoodServices_Shutdown, 0x47a3d0)
     for (uint32_t seed = 0; seed < 400; ++seed)
         Pair(ctx, "Shutdown", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool orig) -> uint32_t {
             nb->mInitialized = rng() % 2;
-            nb->mField6C = rng();
+            nb->mNextLotNumber = rng();
             nb->mStateHelper = rng() % 4 ? &F(sdHelper) : nullptr;
             nb->mDelegate = rng() % 4 ? &F(sdDelegate) : nullptr;
             nb->mSecondOwner = rng() % 4 ? &F(sdSecond) : nullptr;
@@ -224,7 +224,7 @@ void *__cdecl FakeSprintf(PrintfObj *self, const char *format, const char *text,
 {
     Ev(evNote);
     Ev(31);
-    Ev(P(format));
+    for (const char *c = format; *c; ++c) Ev(uint8_t(*c));
     for (const char *c = text; *c; ++c) Ev(uint8_t(*c));
     Ev(value);
     return self;
@@ -325,7 +325,7 @@ DIFF_TEST(NeighborhoodServices_GetStringTable, 0x475bc0)
     for (uint32_t seed = 0; seed < 200; ++seed)
         Pair(ctx, "GetStringTable", seed, [&](Globals &, Nb *nb, std::mt19937 &rng, bool orig) -> uint32_t {
             nb->mDelegate = rng() % 4 == 0 ? &F(gtDelegate) : nullptr;
-            nb->mField_A4 = rng() % 3 == 0 ? &F(gtPre) : nullptr;
+            nb->mStringTable = rng() % 3 == 0 ? &F(gtPre) : nullptr;
             F(gtDelegate).Set(73, 0, 0x7700 + (rng() & 0xff));
             // The delegate's table is a token 0x7700 + n returned as is: registered so the result logs as a pointer.
             svcfx::AddRange(reinterpret_cast<const void *>(uintptr_t(0x7700)), 0x100, 0x77000000);
@@ -566,7 +566,7 @@ DIFF_TEST(NeighborhoodServices_SaveLots, 0x4796e0)
     AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 800; ++seed)
         Pair(ctx, "SaveLots", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool orig) -> uint32_t {
-            nb->mByteC8 = rng() % 5 != 0;
+            nb->mLotsLoaded = rng() % 5 != 0;
             LotsWorld(nb, rng);
             F(saPersist).value[0] = rng();
             F(saPersist).Set(36, "pdd", 0u, &PersistKeys);
@@ -583,8 +583,8 @@ DIFF_TEST(NeighborhoodServices_ResetLots, 0x47a570)
 {
     for (uint32_t seed = 0; seed < 400; ++seed)
         Pair(ctx, "ResetLots", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool orig) -> uint32_t {
-            nb->mByteC8 = rng() % 2;
-            nb->mField6C = rng();
+            nb->mLotsLoaded = rng() % 2;
+            nb->mNextLotNumber = rng();
             LotsWorld(nb, rng);
             F(saRm).Set(10, "p", 0u, &KeyArg0);
             g.Set(0x10cc2d8, &F(saRm));
@@ -679,7 +679,7 @@ DIFF_TEST(NeighborhoodServices_GetOrCreateMember2, 0x4743d0)
             MemberWorld(nb, nb->mMembers2, rng, false, g);
             const uint32_t id = rng() % 4 == 0 ? 0x10000 + rng() % 6 : rng() % 7;
             using Fn = void *(__thiscall *)(void *, uint32_t);
-            void *r = nbshape::Call<Fn>(ctx, orig, nb, 0, 0x4743d0, NB_ADAPTER(GetOrCreateMember2), id);
+            void *r = nbshape::Call<Fn>(ctx, orig, nb, 0, 0x4743d0, NB_ADAPTER(GetFamilyInventory), id);
             return Norm(P(r));
         });
 }
@@ -691,7 +691,63 @@ DIFF_TEST(NeighborhoodServices_GetOrCreateMember3, 0x474830)
             MemberWorld(nb, nb->mMembers3, rng, true, g);
             const uint32_t id = rng() % 4 == 0 ? 0x18000 + rng() % 6 : rng() % 7 + (rng() % 3 == 0 ? 0xfff0 : 0);
             using Fn = void *(__thiscall *)(void *, uint32_t);
-            void *r = nbshape::Call<Fn>(ctx, orig, nb, 0, 0x474830, NB_ADAPTER(GetOrCreateMember3), id);
+            void *r = nbshape::Call<Fn>(ctx, orig, nb, 0, 0x474830, NB_ADAPTER(GetSimInventory), id);
             return Norm(P(r));
+        });
+}
+
+namespace {
+// ================= Initialize (0x476010) / GetNameText (0x475770) =================
+// Initialize: once only (the flag), the owner replaced (counted), the state helper given its owner value (the helper
+// already exists here: EnsureStateHelper's creation path has its own test, Neighborhood_EnsureStateHelper), then every
+// service id registered with the message server (framework slot 5 query, server slot 5 per id). A null framework is
+// only reachable with no ids (the walker's ORIGINAL-BUG), so the null case keeps the map empty.
+enum In { inSvc, inMsg, inHelper, inDelegate, inFace, inOwner, inOldOwner };
+uint32_t InSvcQuery(Obj *, uint32_t *a)
+{
+    *reinterpret_cast<void **>(a[2]) = &F(inMsg);
+    ++F(inMsg).refs;
+    return 1;
+}
+} // namespace
+
+DIFF_TEST(NeighborhoodServices_Initialize, 0x476010)
+{
+    for (uint32_t seed = 0; seed < 300; ++seed)
+        Pair(ctx, "Initialize", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool orig) -> uint32_t {
+            nb->mInitialized = rng() % 3 == 0;
+            nb->mStateHelper = &F(inHelper);
+            F(inHelper).Set(45, "d");
+            nb->mDelegate = rng() % 2 ? &F(inDelegate) : nullptr;
+            F(inDelegate).Set(16, "", &F(inFace));
+            F(inFace).Set(6, "", rng() % 3 ? rng() : 0u);
+            gGroup = rng() % 3 ? gGroup : 0; // the persist face's value (no delegate): zero skips the helper
+            const unsigned ownerPick = rng() % 4;
+            nb->mOwner = ownerPick == 0 ? nullptr : &F(inOldOwner);
+            void *owner = ownerPick == 1 ? &F(inOldOwner) : (ownerPick == 2 ? nullptr : &F(inOwner));
+            const bool framework = rng() % 5 != 0;
+            nb->mServiceIds.clear();
+            if (framework)
+                for (unsigned n = rng() % 5; n; --n) nb->mServiceIds.insert(rng() % 300);
+            g.Set(0x10c9378, framework ? &F(inSvc) : nullptr);
+            F(inSvc).Set(5, "pdp", 1u, &InSvcQuery);
+            F(inMsg).Set(5, "pd");
+            using Fn = uint8_t(__thiscall *)(void *, void *);
+            return nbshape::Call<Fn>(ctx, orig, nb, 0, 0x476010, NB_ADAPTER(Initialize), owner);
+        });
+}
+
+// GetNameText: the name string's text (its slot 5), as an offset into the neighbourhood, and the text itself.
+DIFF_TEST(NeighborhoodServices_GetNameText, 0x475770)
+{
+    static const char *const kTexts[] = {"", "Pleasantview", "a neighbourhood name longer than the small buffer"};
+    for (uint32_t seed = 0; seed < 6; ++seed)
+        Pair(ctx, "GetNameText", seed, [&](Globals &, Nb *nb, std::mt19937 &, bool orig) -> uint32_t {
+            nb->mName.mString.assign(kTexts[seed % 3]);
+            using Fn = const char *(__thiscall *)(void *);
+            const char *text = nbshape::Call<Fn>(ctx, orig, nb, 0, 0x475770, NB_ADAPTER(GetNameText));
+            for (const char *c = text; *c; ++c) Ev(uint8_t(*c));
+            const uintptr_t at = uintptr_t(text) - uintptr_t(nb);
+            return uint32_t(at < sizeof(Nb) ? at : 0xffffffffu); // a pointer into the object, or the shared empty text
         });
 }

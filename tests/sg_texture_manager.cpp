@@ -175,7 +175,7 @@ void __cdecl StandApplyB(void *a, void *b, uint32_t level) { drawfx::Note("apply
 
 struct Stands {
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn applyA{0x18cc40, &nGZGraphic4::FitTextureSamplerStates, &StandApplyA};
     shape::StandIn applyB{0x18e320, &nGZGraphic4::FitCubeTextureSamplerStates, &StandApplyB};
 };
@@ -443,7 +443,7 @@ void Step(cITextureManager *m, TM *v, std::mt19937 &rng)
     }
     case 12: {
         const TextureInfo info = m->GetInfo(PickId(v, rng));
-        sgfx::NoteText("info name", info.name ? reinterpret_cast<const char *>(uintptr_t(info.name)) : nullptr);
+        sgfx::NoteText("info name", info.name);
         drawfx::Note("info references", uint32_t(info.references));
         break;
     }
@@ -508,6 +508,9 @@ void Life(difftest::Context &ctx, bool original, std::mt19937 &rng)
         ::new (block) TM();
     TM *v = reinterpret_cast<TM *>(block);
     cITextureManager *m = static_cast<cITextureManager *>(v);
+    // the reference count the constructor leaves (the behaviour base's initial count, then the manager's own reference)
+    drawfx::Note("count right after construction", m->AddRef());
+    m->Release();
     NoteState(v);
     if (gw.listen) gw.events.Listen(block, TM::kDeviceEvent, gw.connectionListener, 0x1234);
     if (rng() % 4 != 0) m->Start();
@@ -620,8 +623,8 @@ std::string Snapshot(const nGZEvent::cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;
@@ -786,3 +789,5 @@ DIFF_TEST(SG_TextureManager_Get, 0xade2e0)
         }
     drawfx::ResetAll();
 }
+
+// 261210c: 0xadd020 is the texture manager's behaviour-type base constructor, in effect through cSceneGraphSystem::Create; the tests above exercise it through those callers.

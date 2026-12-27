@@ -22,7 +22,7 @@ enum class H5Kind : uint8_t {
     Calibration,      // 105: cRZStopwatchCalibration
     RecordPoolReset,  // 134: startupobj::RecordPoolReset
     Rotation,         // 193: a quaternion = normalise(q(axis A, angle A) * q(axis B, angle B))
-    MemoryReport,     // 754: cRZMemoryReport; thunk: its destructor 0xc69888 (the image's, through OriginalFunction)
+    MemoryReport,     // 754: cRZMemoryReport; thunk: its destructor 0xc69888
     MemoryHook,       // 755: cRZMemoryHook (the text argument); thunk: Destruct
     MmxTables,        // 769: MmxResampleTables; thunk: nothing (the image's tests a flag and returns either way)
 };

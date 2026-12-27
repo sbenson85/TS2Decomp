@@ -11,6 +11,7 @@
 //   measures the caller's slot (12 in both originals' frames, the step's double after it) and logs it.
 // - The outcomes: the bool in al (per run), the log, and the run or the manager whole (wallfx::DumpRun / Dump: the
 //   segments' packed colours MergeMax wrote, the key set's tree with the blended runs).
+#include "sg/RoofFaces.h"
 #include "sg_wall_diffusion.h"
 #include "stack_out.h"
 
@@ -88,7 +89,7 @@ void *__cdecl StandSystem()
 
 struct Fakes {
     Fixture fixture;
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
     Fakes()
     {
         gLightsVT[1] = reinterpret_cast<void *>(&LightsAddRef);
@@ -160,7 +161,7 @@ void BlendRun(WallDiffusionRun &run, std::mt19937 &gen)
     Storage(run, gen);
 }
 
-// The managers: up to 6 runs of 0-4 segments, mFlag19 drawn (Flag: 0, 1, 2, 0x80, 0xff), Saturate's packed words (runs
+// The managers: up to 6 runs of 0-4 segments, mBright drawn (Flag: 0, 1, 2, 0x80, 0xff), Saturate's packed words (runs
 // blended without a change stay out of the key set), every empty run given a block;
 // the key set Fill's (small keys and any words, so at and above 2^31 too) and now and then 0x80000000, 0x7fffffff,
 // 0xffffffff and a run's index besides (the signed order's edges; the insert finds it there).

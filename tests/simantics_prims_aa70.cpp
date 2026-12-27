@@ -2,9 +2,12 @@
 //
 // The cached services (singleton, dialog holder, UI service, the handle service), the framework object and the
 // string-table loader are fakes pointed into the world through their game globals; the effect manager getter 0xb3c1d0
-// is redirected to a stand-in. Every fake logs its calls (slot, arguments by kind), so the two runs are compared on
+// is redirected to a stand-in (the image's and ours, lane 261125t). Every fake logs its calls (slot, arguments by kind), so the two runs are compared on
 // the full call sequence, including the references given back while errors unwind.
 #include "simantics_prims_aa.h"
+
+#include "code_patch.h"
+#include "sg/EffectKeys.h" // nTSSG::EffectManagerOf
 
 namespace {
 
@@ -173,7 +176,8 @@ void Build70(World &w, uint32_t seed)
 
     // ---- the effect manager and the effect -----------------------------------------------------------------------------
     Th<1, 'V', 'S', 'S', 'V', 'V', 'V'>(vt(EFF));
-    Th<2, 'V', 'S', 'S', 'V', 'V'>(vt(EFF));
+    // CreateEffect (0xcc5480, verified) arg 5 is uint8_t flag; upper 24 stack-slot bits are unspecified ABI padding.
+    Th<2, 'V', 'S', 'S', 'V', '8'>(vt(EFF));
     Th<3, 'S', 'v'>(vt(EFF));
     Th<6, 'S', 'S', 'V'>(vt(EFF));
     Th<7, 'V', 'V'>(vt(EFF));
@@ -186,8 +190,10 @@ void Build70(World &w, uint32_t seed)
     Th<14, 'V', 'M'>(vt(EFFECT));
     // handles from the UI service (and -1: invalid)
     Th<7, 'V', 'c'>(vt(UI));
-    Th<6, 'c', 'V', 'V', 'V'>(vt(UI));
-    Th<4, 'q', 'C', 'V'>(vt(UI));
+    // CreateThumbnailTexture (0x6c1092, verified) arg 3 (bool fromLot) and ComposeLayers (0x6c1595, verified) arg 3
+    // (bool rebuild) only read their low byte; mask to 8 bits because Win32 x86 leaves upper 24 stack-slot bits unspecified.
+    Th<6, 'c', 'V', '8', 'V'>(vt(UI));
+    Th<4, 'q', 'C', '8'>(vt(UI));
     rv(UI, 7, oneIn(3) ? 0xffffffffu : (1 + r() % 50));
     rv(UI, 6, oneIn(3) ? 0xffffffffu : (1 + r() % 50));
     rv(UI, 4, oneIn(3) ? 0xffffffffu : (1 + r() % 50));
@@ -256,8 +262,9 @@ DIFF_TEST(PrimAA_Prim70, 0x5805c0)
     GlobalCell singleton(ctx, 0x10cc288), dialogs(ctx, 0x10cc2a0), ui(ctx, 0x10cc2a4), tags(ctx, 0x10f8f94), framework(ctx, 0x10c9378);
     LoaderFixture loader(ctx);
     Redirect manager(ctx, 0xb3c1d0, reinterpret_cast<void *>(&EffectManagerStub));
+    shape::CodePatch managerOurs(shape::CodeOf(&nTSSG::EffectManagerOf), shape::CodeOf(&EffectManagerStub));
     AllocatorFixture allocator(ctx);
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         singleton.Set(&w.fk[SINGLE]);
         dialogs.Set(&w.fk[DIALOGH]);
         ui.Set(&w.fk[UI]);
@@ -265,10 +272,9 @@ DIFF_TEST(PrimAA_Prim70, 0x5805c0)
         framework.Set(&w.fk[FRAMEWORK]);
         gEff = &w.fk[EFF];
         gLoaderPos = 0;
-    };
+    });
     Stats st = RunHandler(ctx, "Prim70", 0x5805c0, 20000, Build70,
                           [](uint8_t *o, void *f, const PrimParamView *p) { return reinterpret_cast<PrimAAObject *>(o)->Prim70(f, p); });
-    gBeforeRun = nullptr;
     PrintHists();
     if (st.throws < 200 || st.returns < 2000) ctx.Fail("coverage: %u throws, %u returns", st.throws, st.returns);
 }

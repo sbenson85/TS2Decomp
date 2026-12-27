@@ -58,6 +58,7 @@ const HookSpec kHooks[] = {
     {"MakeStreamVertexFormat", 0x18d990, 32, 0xe6cb43b2, reinterpret_cast<void *>(&nGZSceneGraph::MakeStreamVertexFormat)},
     {"CopyVertexStream", 0xc627e0, 32, 0x2b4395b4, reinterpret_cast<void *>(&nGZSceneGraph::CopyVertexStream)},
     {"nGZSceneGraph_IsKnownVertexElement", 0x18da20, 32, 0x3dbe5c65, reinterpret_cast<void *>(&nGZSceneGraph::IsKnownVertexElement)},
+    {"cGeometryNodeElement_Destruct", 0x2ecb00, 32, 0x38509ed5, reinterpret_cast<void *>(&Adapters::DestructElement)},
 };
 REGISTER_HOOKS(kHooks);
 

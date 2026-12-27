@@ -1,0 +1,1 @@
+{"iface": "cIPixelFormatDXT", "class": "nGZGraphic4::cPixelFormatDXT", "slot": 16, "name": "GetBlockBytes", "ret": "u32", "params": [], "source": "lane 261201g: cPixelFormatDXT slot 16 0x15e560 (no arguments, plain ret): the bytes of one 4x4 block; cMemBlock (src/gz/cMemBlock.cpp) sizes a DXT surface with it", "lane": "261201g"}

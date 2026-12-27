@@ -35,6 +35,8 @@
 // subclasses: their cIGZWin face); their slots are called by name where the method has a fact (ifaces::cIGZWin), else by
 // number (the WinSlot enum in cGZWinMgrW32.size.cpp).
 
+class cIGZString;
+
 using WinRef = cRZAutoRefCount<cIGZUnknown>;
 
 // cIGZWinMgr (iid 0x5a4), 74 slots. The names avoid the Win32 A/W macros (SendMessage, PostMessage, MessageBox).
@@ -84,8 +86,8 @@ public:
     virtual bool SetMouseOverWindow(cIGZUnknown *window) = 0;                      // slot 24, 0x973d9f
     virtual cIGZUnknown *GetMouseOverWindow() = 0;                                 // slot 25, folded 0x1674c0 (+0x40)
     virtual cIGZUnknown *GetCanvas() = 0;                                          // slot 26, W32 0x9713b7
-    virtual void AddTimerWindow(uint32_t window) = 0;                              // slot 27, 0x972cda
-    virtual void RemoveTimerWindow(uint32_t window) = 0;                           // slot 28, 0x973c9a
+    virtual void AddTimerWindow(cIGZUnknown *window) = 0;                             // slot 27, 0x972cda
+    virtual void RemoveTimerWindow(cIGZUnknown *window) = 0;                          // slot 28, 0x973c9a
     virtual cIGZUnknown *GetCapture() = 0;                                         // slot 29, folded 0x147800 (+0x34)
     virtual bool SetCapture(cIGZUnknown *window) = 0;                              // slot 30, 0x973442
     virtual bool ReleaseCapture(cIGZUnknown *window) = 0;                          // slot 31, 0x97340a
@@ -102,7 +104,8 @@ public:
     virtual uint32_t DoModal(cIGZUnknown *window) = 0;                             // slot 42, 0x972f48
     virtual bool IsModal() = 0;                                                    // slot 43, 0x97377d
     virtual uint32_t GetModalDepth() = 0;                                          // slot 44, folded 0x6f27ab (+0x190)
-    virtual uint32_t DoMessageBox(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) = 0; // slot 45, 0x973264
+    virtual uint32_t DoMessageBox(const cIGZString *text, const cIGZString *caption, uint32_t style, uint32_t d,
+                                  uint32_t e) = 0; // slot 45, 0x973264
     virtual bool Unused46(uint32_t a, uint32_t b, uint32_t c) = 0;                 // slot 46, folded 0x1474a0 (false)
     virtual bool Unused47(uint32_t a, uint32_t b, uint32_t c) = 0;                 // slot 47, folded 0x1474a0 (false)
     virtual float GetUIScale(const int32_t *rect) = 0;                             // slot 48, W32 0x9713be
@@ -178,8 +181,8 @@ public:
     cIGZUnknown *WindowAtPoint(int32_t x, int32_t y) override;
     bool SetMouseOverWindow(cIGZUnknown *window) override;
     cIGZUnknown *GetMouseOverWindow() override;
-    void AddTimerWindow(uint32_t window) override;
-    void RemoveTimerWindow(uint32_t window) override;
+    void AddTimerWindow(cIGZUnknown *window) override;
+    void RemoveTimerWindow(cIGZUnknown *window) override;
     cIGZUnknown *GetCapture() override;
     bool SetCapture(cIGZUnknown *window) override;
     bool ReleaseCapture(cIGZUnknown *window) override;
@@ -195,7 +198,8 @@ public:
     uint32_t DoModal(cIGZUnknown *window) override;
     bool IsModal() override;
     uint32_t GetModalDepth() override;
-    uint32_t DoMessageBox(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) override;
+    uint32_t DoMessageBox(const cIGZString *text, const cIGZString *caption, uint32_t style, uint32_t d,
+                          uint32_t e) override;
     bool Unused46(uint32_t a, uint32_t b, uint32_t c) override;
     bool Unused47(uint32_t a, uint32_t b, uint32_t c) override;
     bool Unused56() override;
@@ -229,16 +233,8 @@ public:
     };
     using WindowSet = std::unordered_set<cIGZUnknown *, WindowHash>;
 
-    // The critical section as a member: built (0x1af64e) and destroyed (0x1af68a) in member order.
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
-
     std::list<PostedMessage> mPosted;           // +0x20 under mLock (posted from any thread)
-    OwnedLock mLock;                            // +0x28 its slots 1 / 2 lock and unlock
+    cRZCriticalSection mLock;                            // +0x28 its slots 1 / 2 lock and unlock
     bool mInitialized;                          // +0x30
     WinRef mCapture;                            // +0x34
     WinRef mFocus;                              // +0x38
@@ -246,11 +242,11 @@ public:
     WinRef mMouseOver;                          // +0x40
     WinRef mMainWindow;                         // +0x44 the root window (Init: a cGZWin, 0x92fded)
     WindowSet mWindows;                         // +0x48 the registered windows (not counted)
-    void *mFramework;                           // +0x68 GetServiceObject's, cached by Init (not counted)
+    void *mFramework;                           // +0x68 RZFramework's, cached by Init (not counted)
     cRZKeyboard mKeyboard;                      // +0x6c
     cIGZUnknown *mCursorManager;                // +0x178 counted by hand (Init to Shutdown)
     int32_t mCursorX, mCursorY;                 // +0x17c / +0x180 the last mouse event's position (SetCursorPos too)
-    uint32_t mUnknown184, mUnknown188;          // +0x184 / +0x188 zero, never used
+    uint32_t mUnused184, mUnused188;          // +0x184 / +0x188 zero, never used
     uint32_t mModifiers;                        // +0x18c the last mouse event's modifier word
     int32_t mModalDepth;                        // +0x190
     bool mUpdateMainWindow;                     // +0x194 slot 6 asks the main window (true)
@@ -259,9 +255,9 @@ public:
     uint32_t mNextWindowId;                     // +0x1a4 for windows registered without an id (from 1)
     std::map<uint32_t, uint32_t> mModalResults; // +0x1a8 window -> result arrived for a modal window not on top
     std::list<WinRef> mHooks;                   // +0x1b0 message hooks (slot 3 (0, message))
-    std::set<uint32_t> mTimerWindows;           // +0x1b8 windows sent 0x1c on tick
-    std::set<uint32_t>::iterator mTimerNext;    // +0x1c0 SendTimerMessages' position (RemoveTimerWindow steps it)
-    uint32_t mUnknown1C4;                       // +0x1c4 never written
+    std::set<cIGZUnknown *> mTimerWindows;      // +0x1b8 windows sent 0x1c on tick
+    std::set<cIGZUnknown *>::iterator mTimerNext; // +0x1c0 SendTimerMessages' position (RemoveTimerWindow steps it)
+    uint32_t mUnused1C4;                       // +0x1c4 never written
     cRZStopwatch mStopwatch;                    // +0x1c8 mode 4: the timer messages' time
     bool mCaptureReplaceable;                   // +0x1e0 SetCapture may replace a capture (true)
     bool mModalMouseOverMain;                   // +0x1e1 outside a modal window the mouse-over follows the main window

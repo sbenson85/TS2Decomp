@@ -16,6 +16,7 @@
 #include "ifaces/cITSWantInstance.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZString.h"
+#include "ts/cTSWantInstance.h"
 
 #include <cstdio>
 #include <cstring>
@@ -302,8 +303,8 @@ void Build(W *w, std::mt19937 &rng)
         if (!slot.object) slot.object = AnyObj(rng, 4);
     }
     for (int i = 0, n = rng() % 4; i < n; ++i) w->mMap48[int16_t(rng() % 8)] = int16_t(rng());
-    w->mRef90.object = AnyObj(rng, 3);
-    w->mRef94.object = AnyObj(rng, 3);
+    w->mWantDefRecordObject.object = AnyObj(rng, 3);
+    w->mWantObject.object = AnyObj(rng, 3);
 }
 
 void Teardown(W *w)
@@ -355,10 +356,10 @@ std::vector<int64_t> Digest(W *w)
     for (auto &e : w->mLifetimeWants) d.push_back(e.first), d.push_back(Tag(e.second.object));
     d.push_back(int64_t(w->mMap48.size()));
     for (auto &e : w->mMap48) d.push_back(e.first), d.push_back(e.second);
-    d.push_back(Tag(w->mRef90.object));
-    d.push_back(Tag(w->mRef94.object));
+    d.push_back(Tag(w->mWantDefRecordObject.object));
+    d.push_back(Tag(w->mWantObject.object));
     d.push_back(w->mTick);
-    d.push_back(w->m110);
+    d.push_back(uint16_t(w->mUnidentified110) | (uint16_t(w->mUpdating) << 8));
     for (const FakeObj &o : gObj) d.push_back(o.refs), d.push_back(o.simId), d.push_back(o.paramSim);
     d.push_back(gMapping.refs);
     return d;
@@ -443,7 +444,7 @@ DIFF_TEST(WantSimulator_DoMessage, 0x487dd0)
             message = rng() % 20 == 0 ? nullptr : &outer;
         },
         [&](W *w, std::mt19937 &rng) -> uint32_t {
-            if (w->mRef94.object && rng() % 2) gObj[1].simWord = (gObj[1].simWord & 0xffff0000u) | (Tag(w->mRef94.object) ? static_cast<FakeObj *>(w->mRef94.object)->id47 & 0xffff : 0);
+            if (w->mWantObject.object && rng() % 2) gObj[1].simWord = (gObj[1].simWord & 0xffff0000u) | (Tag(w->mWantObject.object) ? static_cast<FakeObj *>(w->mWantObject.object)->id47 & 0xffff : 0);
             using Fn = uint32_t(__thiscall *)(void *, void *);
             return Call<Fn>(ctx, w, 0x487dd0, 1, WANT_NA(DoMessage), static_cast<void *>(message)) & 0xff;
         });
@@ -540,7 +541,7 @@ uint32_t __fastcall CK_Flags(FakeObj *, void *) { Log(1614); return 0x12345600u 
 void __fastcall SU_RunUpdate(W *w, void *, uint32_t steps, uint32_t sim)
 {
     Log(740, Offset(w), steps, sim & 0xffff);
-    Log(741, w->m110, w->mTick);
+    Log(741, uint16_t(w->mUnidentified110) | (uint16_t(w->mUpdating) << 8), w->mTick);
 }
 void SetupClock()
 {
@@ -592,7 +593,11 @@ DIFF_TEST(WantSimulator_Update, 0x491e00)
             SetupClock();
             if (rng() % 3 == 0) w->mTick = 0x3fffffff - rng() % 4;
             else if (rng() % 5 == 0) w->mTick = rng();
-            if (rng() % 6 == 0) w->m110 = uint16_t(rng() % 2 ? 0x100 : rng());
+            if (rng() % 6 == 0) {
+                const uint16_t v = uint16_t(rng() % 2 ? 0x100 : rng());
+                w->mUnidentified110 = uint8_t(v & 0xff);
+                w->mUpdating = uint8_t(v >> 8);
+            }
             using Fn = void(__thiscall *)(void *);
             Call<Fn>(ctx, w, 0x491e00, 0, nullptr);
             return 0;
@@ -790,10 +795,10 @@ void PrepareDebug(std::mt19937 &rng)
 DIFF_TEST(WantSimulator_WriteDebugXml, 0x488820)
 {
     // The file stream is ours (rz/RZFileStreams.h): the stand-ins cover the image's and ours.
-    shape::StandIn construct(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &TF_Construct);
-    shape::StandIn destruct(0x1b52d8, &cRZOFStream::Destruct, &TF_Destruct);
-    shape::CodePatch skillName(0x496af0, reinterpret_cast<const void *>(&SN_SkillName));
-    shape::StandIn format(0x1ad6f7, &cRZString::Sprintf, &SP_Sprintf);
+    shape::StandIn construct(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &TF_Construct);
+    shape::StandIn destruct(0x1b52d8, const_cast<uint8_t *>(&cRZOFStream_Destructor), &TF_Destruct);
+    shape::StandIn skillName(0x496af0, &WantGetSkillDisplayName, &SN_SkillName);
+    shape::StandIn format(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &SP_Sprintf);
     Compare(ctx, "WriteDebugXml", 300, [&](std::mt19937 &rng) { PrepareDebug(rng); },
         [&](W *w, std::mt19937 &) -> uint32_t {
             using Fn = void(__thiscall *)(void *);

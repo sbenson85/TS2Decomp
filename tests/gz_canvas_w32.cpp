@@ -25,6 +25,7 @@
 // framework answers the window service with a fake or the window itself.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "gz_registry_fx.h"
 #include "drawfx.h"
 #include "impfx.h"
@@ -32,6 +33,7 @@
 #include "game/vtable.h"
 #include "gz/cCanvasEvents.h"
 #include "gz/cCanvasW32.h"
+#include "gz/cEventFaces.h"
 #include "gz/cConnectionManager.h"
 #include "gz/MultiMon.h"
 
@@ -105,7 +107,7 @@ inline constexpr drawfx::Slot kWindowServiceSlots[] = {
 inline constexpr drawfx::Iface kWindowServiceIface{"windowService", 7, kWindowServiceSlots};
 
 // A monitor: 4 writes its rectangle.
-inline constexpr drawfx::Slot kMonitorSlots[] = {kQI, kAddRefSlot, kReleaseSlot, U, {1, drawfx::Ret::Int, true, "mon.GetRect", "i"}};
+inline constexpr drawfx::Slot kMonitorSlots[] = {kQI, kAddRefSlot, kReleaseSlot, U, {1, drawfx::Ret::Int, true, "mon.GetWorkRect", "i"}};
 inline constexpr drawfx::Iface kMonitorIface{"cDisplayMonitor", 5, kMonitorSlots};
 
 // A message hook: 3 sees a message first (hwnd, message, wParam, lParam, the handled flag it writes).
@@ -172,13 +174,13 @@ template <class R, class... A> R Call(void *object, unsigned slot, A... args)
 enum Op : uint32_t {
     kQueryInterface, kFaceRefs, kAddRef, kRelease, kOnQuery, kNotify, kAsk, kConnect, kDisconnect, kIsActive,
     kEventCount, kEventIds, kEventAttribute, kEmptySlots, kOnEvent, kShow, kTopmost, kTitle, kSizes, kPower, kPaint,
-    kGetters, kFullscreen, kFlag19, kGetTitle, kHooks, kServiceSlots, kInit, kShutdown, kDestruct, kReleaseLast, kDelete,
+    kGetters, kFullscreen, kInputOff, kGetTitle, kHooks, kServiceSlots, kInit, kShutdown, kDestruct, kReleaseLast, kDelete,
     kProc, kOpCount
 };
 const char *const kOpNames[kOpCount] = {
     "QueryInterface", "face refs", "AddRef", "Release", "OnQuery", "NotifyListeners", "AskListeners", "Connect",
     "Disconnect", "IsActive", "GetEventCount", "GetEventIds", "GetEventAttribute", "Slot7/Slot10", "OnEvent", "Show",
-    "SetTopmost", "SetTitle", "sizes", "power", "paint", "getters", "SetFullscreen", "SetFlag19", "GetTitle", "hooks",
+    "SetTopmost", "SetTitle", "sizes", "power", "paint", "getters", "SetFullscreen", "SetInputOff", "GetTitle", "hooks",
     "service slots", "Init", "Shutdown", "destructor", "Release (last)", "delete", "procedure"};
 bool WindowGone(uint32_t op) { return op == kReleaseLast || op == kDelete; }
 bool Destroys(uint32_t op) { return op == kDestruct || op == kReleaseLast || op == kDelete; }
@@ -343,7 +345,9 @@ struct EventClass {
     uint32_t vtable; // the game's
     uint32_t size;
 };
-constexpr unsigned kEventClasses = 6, kOurEventClasses = 4;
+// The first four are the window's own classes (their slots are probed); the scalar and null events are the shared real
+// classes of gz/cEventFaces.h, whose vtables are ours too but whose slots are the event tests'.
+constexpr unsigned kEventClasses = 6, kOurEventClasses = 4, kOurEventVTables = 6;
 const EventClass kEventClass[kEventClasses] = {
     {"canvas event", cCanvasEvent::kGameVTable, 8},     {"size/move event", cCanvasSizeMoveEvent::kGameVTable, 0x18},
     {"mouse event", cMouseEvent::kGameVTable, 0x20},    {"key event", cKeyEvent::kGameVTable, 0x14},
@@ -354,14 +358,16 @@ const EventClass kEventClass[kEventClasses] = {
 // Our classes' vtables (a constructed event's).
 const void *OurEventVTable(unsigned k)
 {
-    static const void *vtables[kOurEventClasses] = {};
+    static const void *vtables[kOurEventVTables] = {};
     if (!vtables[0]) {
         const cCanvasEvent canvas(0);
         const cCanvasSizeMoveEvent sizeMove(cCanvasRect{0, 0, 0, 0}, 0);
         const cMouseEvent mouse(0, 0, 0, 0, false, 0, 0.0f);
         const cKeyEvent key(0, 0, 0, 0);
-        const void *const objects[kOurEventClasses] = {&canvas, &sizeMove, &mouse, &key};
-        for (unsigned i = 0; i < kOurEventClasses; ++i) vtables[i] = Get<const void *>(objects[i], 0);
+        const rzface::cScalarEvent<unsigned long> scalar(0);
+        const rzface::cNullEvent null;
+        const void *const objects[kOurEventVTables] = {&canvas, &sizeMove, &mouse, &key, &scalar, &null};
+        for (unsigned i = 0; i < kOurEventVTables; ++i) vtables[i] = Get<const void *>(objects[i], 0);
     }
     return vtables[k];
 }
@@ -370,7 +376,7 @@ const void *OurEventVTable(unsigned k)
 int ClassOf(uint32_t vtable)
 {
     for (unsigned k = 0; k < kEventClasses; ++k)
-        if (vtable == Word(GameAddress<void>(kEventClass[k].vtable)) || (k < kOurEventClasses && vtable == Word(OurEventVTable(k))))
+        if (vtable == Word(GameAddress<void>(kEventClass[k].vtable)) || (k < kOurEventVTables && vtable == Word(OurEventVTable(k))))
             return int(k);
     return -1;
 }
@@ -1029,7 +1035,7 @@ void Run(const Case &c)
         nGZEvent::cEventAttribute r;
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         Call<void *>(self, 14, &r, ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots:
@@ -1114,7 +1120,7 @@ void Run(const Case &c)
         Call<void>(self, 37, bool(a[1] % 2));
         Call<void>(self, 37, bool(a[2] % 2));
         break;
-    case kFlag19:
+    case kInputOff:
         Call<void>(self, 38, bool(a[0] % 2));
         Call<void>(self, 38, bool(a[1] % 2));
         break;
@@ -1180,7 +1186,9 @@ std::vector<uint8_t> Without(const uint8_t *block, size_t size, std::initializer
     for (size_t i = 0; i < size; i += 4) {
         bool skipped = false;
         for (size_t s : skip) skipped |= s == i;
-        if (!skipped) bytes.insert(bytes.end(), block + i, block + i + 4);
+        if (skipped) continue;
+        const uint32_t word = vtpair::ToGame(vtpair::WordAt(block, i)); // a vtable pair's table of ours as the game's
+        bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&word), reinterpret_cast<const uint8_t *>(&word) + 4);
     }
     return bytes;
 }
@@ -1456,14 +1464,14 @@ DIFF_TEST(cCanvasW32_Show, 0x157220)
 // The size, title, power and paint slots, the getters, fullscreen and the hooks: SetSize 0x157040, SetTopmost 0x156f00, SetTitle 0x156f60,
 // SetMinSize 0x157190, PlaceOnMonitor 0x1555b0, SetPowerFlags 0x157070, SetActive 0x156ee0, LockPaint 0x1561a0, UnlockPaint 0x157720,
 // Repaint 0x157750, FillBackground 0x1556c0, GetTitle 0x155470, GetClientRect 0x156d70, GetMinSize 0x1561f0, IsActiveWindow 0x1560f0,
-// IsMinimized 0x156160, IsMaximized 0x156140, IsCaptionless 0x156120, IsPaintUnlocked 0x156190, SetFullscreen 0x1570a0, SetFlag19 0x155460,
+// IsMinimized 0x156160, IsMaximized 0x156140, IsCaptionless 0x156120, IsPaintUnlocked 0x156190, SetFullscreen 0x1570a0, SetInputOff 0x155460,
 // GetWindowClass 0x1556b0, GetMonitor 0x154f10, SetMessageHook 0x154f20, the service face 0x155e20, 0x157200, 0x155e30, 0x156180, 0x157210,
-// 0x1569b0, the window's GetHwnd 0x155e40, and the helpers 0x155ab0 and 0x157780 (SetFlag19 and the tick reach it).
+// 0x1569b0, the window's GetHwnd 0x155e40, and the helpers 0x155ab0 and 0x157780 (SetInputOff and the tick reach it).
 DIFF_TEST(cCanvasW32_Slots, 0x157040)
 {
     Sweep(ctx, 0x157040,
-          {kTopmost, kTitle, kSizes, kPower, kPaint, kGetters, kFullscreen, kFlag19, kGetTitle, kHooks, kServiceSlots}, 400,
-          {"SetWindowTextA", "MoveWindow", "AdjustWindowRectEx", "mon.GetRect", "SetThreadExecutionState", "SetActiveWindow",
+          {kTopmost, kTitle, kSizes, kPower, kPaint, kGetters, kFullscreen, kInputOff, kGetTitle, kHooks, kServiceSlots}, 400,
+          {"SetWindowTextA", "MoveWindow", "AdjustWindowRectEx", "mon.GetWorkRect", "SetThreadExecutionState", "SetActiveWindow",
            "ValidateRect", "InvalidateRect", "UpdateWindow", "FillRect", "GetClientRect", "ClientToScreen", "IsIconic",
            "IsZoomed", "GetAncestor", "GetActiveWindow", "MonitorFromWindow", "fw.ToggleTick", "str.Copy"});
 }

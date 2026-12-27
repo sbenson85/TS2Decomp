@@ -1,0 +1,63 @@
+# Milestone O(d) (docs/subsystems/scenegraph/milestones-n-o.md): the hooked game's catalog thumbnails under the device
+# log. Menu -> Belladonna Cove -> lot 10 -> buy mode, then item grids with a full device call list each: Seating
+# (category a100, label seating), Decorative's Sculptures (category a600, subcategory b630, label sculptures) and five
+# presses of the grid's Next button 898f42cd/1000/1005 (labels page2..page6). Sculptures has four pages: on the last
+# one Next is not shown, so the page5 and page6 presses find no window and draw nothing. The thumbnails are drawn by
+# cTSUIThumbnailFactorySceneBased, one 128x128 scene each, then a StretchRect. The urn is on page 3, the vase and
+# Venus on page 4. They are drawn only when not cached: run with a baseline whose Thumbnails\ObjectThumbnails.package
+# is removed (a copy of local/userdata-baseline under local/baselines/), e.g.
+#   scenario.ps1 @buy-thumbs -Quiet -ResetUserData -Baseline local\baselines\no-object-thumbs -Seed 1 -FrameClock
+#     -DeviceLog on [-Reference]
+# Inputs as tour-wide's (host commands on window ids). Compare runs per thumbnail (milestones-n-o.md, O(d)).
+start; wait:5
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+ctl:everywin 8c3512b2 dismiss 5301814c
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+ctl:loadlot 10
+ctl:whenstate lot mark phase-lot
+until:control: mark phase-lot \(,300
+until:control: everywin ec360e31/3 shown,120
+wait:2
+ctl:modal
+ctl:devlog 30 buy
+ctl:press 480e8304/f15c6b85/67d97b2a
+wait:4
+ctl:devlog 30 seating
+ctl:press 480e8304/37d986a2/a00/a000/a100
+wait:4
+ctl:press 480e8304/37d986a2/a00/b100/b110
+wait:1
+ctl:press 480e8304/37d986a2/a00/a000/a600
+wait:4
+ctl:devlog 30 sculptures
+ctl:press 480e8304/37d986a2/a00/b600/b630
+wait:4
+ctl:frameshot sculptures
+wait:2
+ctl:devlog 20 page2
+ctl:press 480e8304/37d986a2/898f42cd/1000/1005
+wait:4
+ctl:devlog 20 page3
+ctl:press 480e8304/37d986a2/898f42cd/1000/1005
+wait:4
+ctl:devlog 20 page4
+ctl:press 480e8304/37d986a2/898f42cd/1000/1005
+wait:4
+ctl:devlog 20 page5
+ctl:press 480e8304/37d986a2/898f42cd/1000/1005
+wait:4
+ctl:devlog 20 page6
+ctl:press 480e8304/37d986a2/898f42cd/1000/1005
+wait:4
+ctl:frameshot lastpage
+wait:2
+ctl:mark buy-done
+until:control: mark buy-done \(,60
+wait:2
+keep:thumbs; log; stop

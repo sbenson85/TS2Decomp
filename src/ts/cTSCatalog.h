@@ -1,6 +1,7 @@
 #pragma once
 #include "gz/cGZAny.h"                 // GZString
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
+#include "gz/cIGZPersistResourceKeyFilter.h" // the interface cPatternParsingFilter implements
 #include "gz/cIGZUnknown.h"
 
 #include <cstddef>
@@ -14,7 +15,8 @@
 // cTSCatalog: the build/buy catalogue of products (objects, walls, fences, half walls, fence arches, deck foundations, floor
 // and wall patterns, terrain brushes and paints, modular stairs, fireplaces, awnings, roofs, roof patterns, user tool proxies).
 // RTTI cTSCatalog (type descriptor 0x10c47b4), bases cITSCatalog and cIGZUnknown at +0, one vtable (0xe91b4c, 111 slots,
-// slot 81 the scalar deleting destructor). 0x1bc bytes. Its functions are /O1 ("size": cTSCatalog.size.cpp). Lane IK.
+// slot 81 the scalar deleting destructor). 0x1bc bytes. Its functions were /O1; the core is cTSCatalog.cpp, the loading and
+// parser construction cTSCatalogLoad.cpp, the faces' interfaces ts/cITSCatalogProduct.h, world/WorldCatalog.h and the generated ifaces/. Lane IK, cleaned by lane 261211f.
 // RVAs are 1.18.0.187.
 //
 // Standalone shape (docs/standalone-shape.md): a real C++ class; the compiler emits its vtable. The game creates the catalogue
@@ -33,6 +35,10 @@
 // The resource parsers the loaders create keep their virtual base table pointer at +8 instead (face 1 cIGZUnknown, face 2
 // slot 0 Begin(0) / slot 1 End()); their own slots: 5 GetResource(index, type, &ref), 6 GetCount, 9 GetDefault(type, &ref),
 // 10 GetMaterialValue(0).
+// The catalogue reaches a face with Face() and views it with As<>() as the interface that names its slots.
+
+// A product the catalogue keeps: only reached through its faces (Face() in cTSCatalogInternal.h), never named further.
+struct cCatalogProduct;
 
 // A counted product reference (the game's RZAutoRef-style holder for a product: the pointer is the product, the count is kept
 // on its face 1). Copy constructor 0x5dd982 (AddRef when non-null), destructor 0x210cfc / 0x1fcd10 (Release when non-null),
@@ -55,13 +61,13 @@ public:
     // 0x2296b4 / 0x258c70: clears the reference (releasing what it held) and gives its address, as the out argument of a
     // getter that fills it.
     void **Reset();
-    void *Get() const { return mProduct; }
+    cCatalogProduct *Get() const { return static_cast<cCatalogProduct *>(mProduct); }
 
     static void AddRefProduct(void *product);
     static void ReleaseProduct(void *product);
 
 private:
-    void *mProduct = nullptr;
+    void *mProduct = nullptr; // a void * slot because Reset() hands its address to getters that fill a reference
 };
 static_assert(sizeof(ProductRef) == 4, "ProductRef layout");
 
@@ -72,8 +78,10 @@ struct NameLessIgnoringCase {
 
 using ProductVector = std::vector<ProductRef>;
 using ProductIdMap = std::map<uint32_t, ProductRef>;                              // node 0x18: key +0x10, reference +0x14
+using ProductDefinitionMap = std::map<const void *, ProductRef>;                  // the same nodes, keyed by a definition's address
 using ProductNameMap = std::map<std::string, ProductRef, NameLessIgnoringCase>; // node 0x2c: key +0x10, reference +0x28
-static_assert(sizeof(ProductVector) == 12 && sizeof(ProductIdMap) == 8 && sizeof(ProductNameMap) == 8);
+static_assert(sizeof(ProductVector) == 12 && sizeof(ProductIdMap) == 8 && sizeof(ProductNameMap) == 8 &&
+              sizeof(ProductDefinitionMap) == 8);
 
 // The resource file lists Load builds (0x20e147 constructs, 0x20fadb destroys): file names in the allocator service's memory,
 // filled by the app's cTSAppCommonImpl slot 5 (0x1d0c60).
@@ -95,7 +103,7 @@ public:
     virtual uint32_t GetObjectCount() = 0;                                // slot 11
     virtual bool AddObject(void *definition) = 0;                         // slot 12 (ret 4)
     virtual void *GetObjectAt(uint32_t index) = 0;                        // slot 13
-    virtual void *FindObject(uint32_t definition) = 0;                    // slot 14
+    virtual void *FindObject(const void *definition) = 0;                    // slot 14
     virtual bool RemoveObject(void *object) = 0;                          // slot 15
     virtual uint32_t GetWallPartCount() = 0;                              // slot 16
     virtual void *GetWallPartAt(uint32_t index) = 0;                      // slot 17
@@ -159,8 +167,8 @@ public:
     virtual uint32_t GetUserToolCount() = 0;                              // slot 75
     virtual void *GetUserToolAt(uint32_t index) = 0;                      // slot 76
     virtual void *FindUserTool(uint32_t key) = 0;                         // slot 77
-    virtual uint32_t Slot78() = 0;                                        // slot 78 (always 0)
-    virtual float GetSlot79Value() = 0;                                   // slot 79
+    virtual uint32_t UnidentifiedSlot78() = 0;                            // slot 78 (always 0; UNKNOWN: no caller identified)
+    virtual float GetValueScale() = 0;                                     // slot 79 (the factor cTSNeighborhood::GetLotValue applies)
     virtual bool SortFences() = 0;                                        // slot 80
     virtual ~cITSCatalog() = default;                                     // slot 81 (scalar deleting destructor)
     virtual void AddRoofPattern(void *pattern) = 0;                       // slot 82
@@ -221,7 +229,7 @@ public:
     uint32_t GetObjectCount() override;                            // folded 0x806c60
     bool AddObject(void *definition) override;                     // 0xc0f2b2
     void *GetObjectAt(uint32_t index) override;                    // folded 0x808d30
-    void *FindObject(uint32_t definition) override;                // 0x6e7c75
+    void *FindObject(const void *definition) override;                // 0x6e7c75
     bool RemoveObject(void *object) override;                      // 0xc101e8
     uint32_t GetWallPartCount() override;                          // folded 0x5773e0
     void *GetWallPartAt(uint32_t index) override;                  // folded 0x808190
@@ -285,8 +293,8 @@ public:
     uint32_t GetUserToolCount() override;                          // 0xc13007
     void *GetUserToolAt(uint32_t index) override;                  // 0xc148d0
     void *FindUserTool(uint32_t key) override;                     // 0xc148ae
-    uint32_t Slot78() override;                                    // folded 0x6c6b0
-    float GetSlot79Value() override;                               // 0xc14616
+    uint32_t UnidentifiedSlot78() override;                        // folded 0x6c6b0
+    float GetValueScale() override;                                 // 0xc14616
     bool SortFences() override;                                    // 0xc14796
     void AddRoofPattern(void *pattern) override;                   // 0xc0f6c5
     void AddFence(void *fence, bool isDefault) override;           // 0xc0ef18
@@ -320,7 +328,7 @@ public:
 
     // 0xc146e7 (__cdecl, two arguments): gives a material face (face 2) its value when it has no name yet (slot 31 null or
     // empty: slot 9(value)), then, if it has a name by now, tail-calls its slot 13.
-    static void ApplyMaterialValue(void *face, uint32_t value);
+    static void ApplyMaterialValue(cCatalogProduct *face, uint32_t value);
 
     uint32_t mRefCount = 0;                   // +0x04
     uint32_t mNextId = 0;                     // +0x08 the running id of walls, fences, half walls and fence arches
@@ -344,7 +352,7 @@ public:
     ProductVector mExtras;                    // +0xd0 (slot 85's products)
     ProductVector mRootExtras;                // +0xdc those whose primary slot 7 is 0
     ProductVector mUserTools;                 // +0xe8
-    ProductIdMap mObjectsByDefinition;        // +0xf4 key: the definition's address
+    ProductDefinitionMap mObjectsByDefinition; // +0xf4 key: the definition's address
     ProductIdMap mWallPartsById;              // +0xfc
     ProductIdMap mWallsById;                  // +0x104
     ProductIdMap mFencesById;                 // +0x10c
@@ -395,14 +403,6 @@ static_assert(offsetof(cTSCatalog, mFenceMaterialValue) == 0x1a8);
 static_assert(offsetof(cTSCatalog, mPatternMaterialValue) == 0x1b0);
 static_assert(offsetof(cTSCatalog, mRoofPatternMaterialValue) == 0x1b8);
 
-// cIGZPersistResourceKeyFilter (the interface cPatternParsingFilter implements): slot 3 IsKeyIncluded(key), slot 4 the
-// deleting destructor.
-class cIGZPersistResourceKeyFilter : public cIGZUnknown {
-public:
-    virtual bool IsKeyIncluded(const uint32_t *key) = 0; // slot 3 (key: type, group, instance)
-    virtual ~cIGZPersistResourceKeyFilter() = default;   // slot 4
-};
-
 // cPatternParsingFilter (type descriptor 0x10c48a0, vtable 0xe91fe4, 8 bytes): the filter slots 7 and 87 hand to a resource
 // source: it takes the keys of the five pattern resource types the catalogue registers in Init, and two more. Built inline by
 // those two slots only (operator new 8, the vtable, count 0, AddRef), so with them ours it is only ever ours.
@@ -419,3 +419,11 @@ public:
     uint32_t mRefCount = 0; // +4
 };
 static_assert(sizeof(cPatternParsingFilter) == 8, "cPatternParsingFilter layout");
+
+struct cTSCatalogAdapters {
+    static ProductRef *__fastcall AssignProductRef(ProductRef *self, void *, void *product) // 0x210dc9
+    {
+        self->Assign(product);
+        return self;
+    }
+};

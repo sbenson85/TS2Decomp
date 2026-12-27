@@ -1,4 +1,5 @@
-// Differential tests for ObjectSaveTypeTable and GUIDTranslation::Resolve (src/ts/ObjectSaveTypeTable.h, lane MB).
+// Differential tests for ObjectSaveTypeTable and GUIDTranslation (Resolve: lane MB; ReadFrom and WriteTo: lane 261217p;
+// src/ts/ObjectSaveTypeTable.h).
 //
 // A world, built from a seed the same way for each side: a folder block (0xa4 bytes; its +4 face's slot 14 FindObject a
 // logging fake answering by GUID; +0x54 the lot's objects and +0x70 the neighbourhood's, real FolderObjects), selector
@@ -20,6 +21,8 @@
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "shape.h"
+#include "vt_pairs.h"
+#include "rz/cRZVariant.h"
 #include "ts/ObjectSaveTypeTable.h"
 
 #include <cstring>
@@ -31,8 +34,23 @@
 
 namespace {
 using Table = ObjectSaveTypeTable;
-// The game's vtable for the save table (the original side's blocks only; our code never holds it).
+// The game's vtables (original side's blocks only; our code never holds them).
 constexpr uint32_t kTableVTable = 0xdcd0c0;
+constexpr uint32_t kGuidTranslationVTable = 0xdcc87c;
+
+const void *GuidTranslationOwnVTable()
+{
+    static const GUIDTranslation probe;
+    const void *vt = nullptr;
+    std::memcpy(&vt, &probe, sizeof(vt));
+    return vt;
+}
+
+const vtpair::Entry kGuidTranslationVtPairs[] = {
+    {"GUIDTranslation", kGuidTranslationVTable, &GuidTranslationOwnVTable},
+};
+REGISTER_VT_PAIRS(kGuidTranslationVtPairs);
+
 using Blob = std::vector<uint32_t>;
 
 Blob gEv;
@@ -335,7 +353,7 @@ void *__fastcall SSetMeta(Stream *, void *, void *metadata)
 {
     uint32_t words[5];
     std::memcpy(words, metadata, sizeof(words));
-    Ev({evSetMeta, words[0] == uint32_t(uintptr_t(GameAddress<void>(0xe6180c))), words[1], words[2], words[3], words[4]});
+    Ev({evSetMeta, vtpair::IsTable(words[0], cRZVariant::kVTable), words[1], words[2], words[3], words[4]});
     ::operator delete(metadata, 0x14);
     return nullptr;
 }
@@ -465,7 +483,7 @@ void BuildWorld(std::mt19937 &r)
     gDirector.vt = gDirectorVT;
     Set(gDirectorVT, 3, &DirectorClassObject);
 
-    gTranslation.mVTable = gTranslationVT;
+    shape::VTableAt(&gTranslation, 0) = gTranslationVT;
     Set(gTranslationVT, 1, &TrAddRef);
     Set(gTranslationVT, 2, &TrRelease);
     gTranslation.mRefCount = 1;
@@ -650,7 +668,7 @@ const uint32_t kVersions[] = {0, 1, 2, 0x3e, 0x3f, 0x45, 0x46, 0x47, 0x48, 0x49,
 
 DIFF_TEST(ObjectSaveTypeTable_Read, 0x4d4c30)
 {
-    shape::StandIn director(0x1ae18d, &GetDirectorFrameworkObject, &FakeDirector);
+    shape::StandIn director(0x1ae18d, &GZCOM, &FakeDirector);
     uint32_t seed = 0;
     for (uint32_t version : kVersions)
         for (uint32_t k = 0; k < 120; ++k, ++seed)
@@ -802,7 +820,6 @@ DIFF_TEST(GUIDTranslation_Resolve, 0xc0b617)
         for (int side = 0; side < 2; ++side) {
             std::mt19937 r(seed * 2246822519u + 3);
             GUIDTranslation t{};
-            t.mVTable = nullptr;
             const unsigned n = r() % 6 == 0 ? 0 : r() % 10;
             const uint32_t space = r() % 3 ? 6 : 40;
             for (unsigned i = 0; i < n; ++i) t.mPairs.push_back({r() % space, r() % space, uint8_t(r() % 3 ? r() % 2 : r())});
@@ -814,5 +831,365 @@ DIFF_TEST(GUIDTranslation_Resolve, 0xc0b617)
             }
         }
         Same(ctx, blobs[0], blobs[1], "Resolve", seed);
+    }
+}
+
+// GUIDTranslation::ReadFrom / WriteTo: the persist service (cache 0x10faf6c) as a recording fake whose slots 72
+// (WriteResourceToFileRef) and 73 (ReadResourceFromSegment) log themselves and their arguments; the slots' results, which
+// differ per call, must not matter. The table and the file are only passed on, so any address will do.
+namespace persist_calls {
+struct Persist {
+    void **vt;
+} gService;
+void *gServiceVT[74];
+Blob gCalls;
+uint32_t gResult;
+
+uint32_t __fastcall WriteResource(Persist *self, void *, void *resource, void *file, uint32_t instance)
+{
+    gCalls.insert(gCalls.end(), {72, uint32_t(self == &gService), uint32_t(resource), uint32_t(file), instance});
+    return gResult;
+}
+uint32_t __fastcall ReadResource(Persist *self, void *, void *resource, void *file, uint32_t instance, uint32_t metadata)
+{
+    gCalls.insert(gCalls.end(), {73, uint32_t(self == &gService), uint32_t(resource), uint32_t(file), instance, metadata});
+    return gResult;
+}
+
+using TransferFn = void(__thiscall *)(void *, void *);
+void RunTransfers(difftest::Context &ctx, uint32_t rva, void (GUIDTranslation::*ours)(cITSObjectFileRef *), const char *what)
+{
+    auto *cache = GameAddress<void *>(0x10faf6c);
+    void *const saved = *cache;
+    gServiceVT[72] = reinterpret_cast<void *>(&WriteResource);
+    gServiceVT[73] = reinterpret_cast<void *>(&ReadResource);
+    gService.vt = gServiceVT;
+    *cache = &gService;
+
+    GUIDTranslation tables[2];
+    int files[3];
+    for (GUIDTranslation &table : tables) {
+        for (void *file : {static_cast<void *>(nullptr), static_cast<void *>(&files[0]), static_cast<void *>(&files[2])}) {
+            for (uint32_t result : {0u, 1u}) {
+                gResult = result;
+                gCalls.clear();
+                ctx.Original<TransferFn>(rva)(&table, file);
+                const Blob original = gCalls;
+                gCalls.clear();
+                (table.*ours)(static_cast<cITSObjectFileRef *>(file));
+                Same(ctx, original, gCalls, what, result);
+            }
+        }
+    }
+    *cache = saved;
+}
+} // namespace persist_calls
+
+DIFF_TEST(GUIDTranslation_ReadFrom, 0xc0b669)
+{
+    persist_calls::RunTransfers(ctx, 0xc0b669, &GUIDTranslation::ReadFrom, "ReadFrom");
+}
+
+DIFF_TEST(GUIDTranslation_WriteTo, 0xc0b7e4)
+{
+    persist_calls::RunTransfers(ctx, 0xc0b7e4, &GUIDTranslation::WriteTo, "WriteTo");
+}
+
+namespace guid_tr_slots {
+
+void *const *OurGuidVTable()
+{
+    return static_cast<void *const *>(GuidTranslationOwnVTable());
+}
+
+void SetVPtr(void *obj, const void *vt)
+{
+    std::memcpy(obj, &vt, sizeof(vt));
+}
+
+uint32_t gCustomClsid = 0;
+uint32_t __fastcall CustomGetClsid(void *, void *)
+{
+    Ev({0x501, gCustomClsid});
+    return gCustomClsid;
+}
+
+uint32_t __fastcall LogAddRef(GUIDTranslation *self, void *)
+{
+    Ev({evTrAddRef, self->mRefCount});
+    return ++self->mRefCount;
+}
+
+bool gSkipOutOnFail = false;
+uint32_t __fastcall SGet32MaybeLeave(Stream *, void *, int32_t *out)
+{
+    uint32_t v;
+    const bool ok = NextWord(v);
+    if (ok || !gSkipOutOnFail) *out = int32_t(v);
+    Ev({evGet32, v, ok});
+    return ok;
+}
+
+uint32_t gErrorFlipCountdown = 0;
+uint32_t __fastcall SGetErrorCountdown(Stream *, void *)
+{
+    if (gErrorFlipCountdown > 0 && --gErrorFlipCountdown == 0) gForceError = true;
+    Ev({evGetError});
+    return 0xabcd00u | uint32_t(gError || gForceError);
+}
+
+} // namespace guid_tr_slots
+
+DIFF_TEST(GUIDTranslation_QueryInterface, 0xc0b688)
+{
+    using QiFn = uint32_t(__thiscall *)(void *, uint32_t, void **);
+    const uint32_t kIids[] = {1u, GUIDTranslation::kSerializableId, 0u, 2u, GUIDTranslation::kClassId, 0xe4fda3d5u, 0xffffffffu};
+    for (uint32_t seed = 0; seed < 120; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            const bool original = side == 0;
+            std::mt19937 r(seed * 2654435761u + 19);
+            gEv.clear();
+            GUIDTranslation table{};
+            table.mRefCount = r() % 5;
+            void *vtCopy[6];
+            std::memcpy(vtCopy, original ? shape::GameVTable(kGuidTranslationVTable) : guid_tr_slots::OurGuidVTable(), sizeof(vtCopy));
+            if (r() % 2) vtCopy[1] = reinterpret_cast<void *>(&guid_tr_slots::LogAddRef);
+            guid_tr_slots::SetVPtr(&table, vtCopy);
+
+            const uint32_t riid = (seed < 70) ? kIids[seed % 7] : (r() % 3 == 0 ? 1u : r() % 2 == 0 ? GUIDTranslation::kSerializableId : r());
+            void *out = reinterpret_cast<void *>(0x12345678u);
+            const uint32_t res = original ? ctx.Original<QiFn>(0xc0b688)(&table, riid, &out)
+                                          : (seed % 2 == 0)
+                                                ? reinterpret_cast<QiFn>(guid_tr_slots::OurGuidVTable()[0])(&table, riid, &out)
+                                                : uint32_t(GUIDTranslationAdapters::QueryInterface(&table, nullptr, riid, &out));
+
+            Blob &b = blobs[side];
+            b.push_back(res & 0xffu);
+            b.push_back(out == &table ? 1u : out == reinterpret_cast<void *>(0x12345678u) ? 2u : 0xbadu);
+            b.push_back(table.mRefCount);
+            b.insert(b.end(), gEv.begin(), gEv.end());
+            guid_tr_slots::SetVPtr(&table, guid_tr_slots::OurGuidVTable());
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDTranslation_QueryInterface", seed);
+    }
+}
+
+DIFF_TEST(GUIDTranslation_Release, 0xc0b7bd)
+{
+    using ReleaseFn = uint32_t(__thiscall *)(void *);
+    const uint32_t kInitialRefs[] = {0u, 1u, 2u, 3u, 0x80000000u, 0xffffffffu};
+    for (uint32_t seed = 0; seed < 120; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            const bool original = side == 0;
+            std::mt19937 r(seed * 2246822519u + 29);
+            const uint32_t refs = seed < 60 ? kInitialRefs[seed % 6] : (r() % 4);
+            const unsigned nPairs = r() % 4 == 0 ? 0 : (1 + r() % 6);
+
+            GUIDTranslation *obj = nullptr;
+            if (original) {
+                obj = static_cast<GUIDTranslation *>(::operator new(sizeof(GUIDTranslation)));
+                ::new (&obj->mPairs) std::vector<GUIDPair>();
+                guid_tr_slots::SetVPtr(obj, shape::GameVTable(kGuidTranslationVTable));
+                obj->mRefCount = refs;
+            } else {
+                if (seed % 5 == 0) {
+                    obj = NewGuidTranslation();
+                    if (!obj || obj->mRefCount != 1 || !obj->mPairs.empty())
+                        ctx.Fail("NewGuidTranslation initial state mismatch (obj=%p refs=%u pairs=%zu)", obj,
+                                 obj ? obj->mRefCount : 0u, obj ? obj->mPairs.size() : size_t(0));
+                } else {
+                    obj = new GUIDTranslation();
+                }
+                obj->mRefCount = refs;
+            }
+            for (unsigned i = 0; i < nPairs; ++i) obj->mPairs.push_back({r(), r(), uint8_t(r() & 1)});
+
+            difftest::FreeRecorder rec;
+            difftest::AllocationCounter alloc;
+            const uint32_t res = original ? ctx.Original<ReleaseFn>(0xc0b7bd)(obj)
+                                          : (seed % 2 == 0)
+                                                ? reinterpret_cast<ReleaseFn>(guid_tr_slots::OurGuidVTable()[2])(obj)
+                                                : GUIDTranslationAdapters::Release(obj, nullptr);
+            alloc.Stop();
+            rec.Stop();
+
+            const bool freed = rec.Freed(obj);
+            Blob &b = blobs[side];
+            b.push_back(res);
+            b.push_back(freed ? 1u : 0u);
+            b.push_back(uint32_t(alloc.Blocks()));
+            b.push_back(uint32_t(alloc.Bytes()));
+            if (!freed) {
+                b.push_back(obj->mRefCount);
+                b.push_back(uint32_t(obj->mPairs.size()));
+                for (const GUIDPair &p : obj->mPairs) b.insert(b.end(), {p.from, p.to, p.visited});
+                if (original) {
+                    obj->mPairs.~vector();
+                    ::operator delete(obj, sizeof(GUIDTranslation));
+                } else {
+                    delete obj;
+                }
+            }
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDTranslation_Release", seed);
+    }
+}
+
+DIFF_TEST(GUIDTranslation_GetGZCLSID, 0xc0b663)
+{
+    using ClsidFn = uint32_t(__thiscall *)(void *);
+    GUIDTranslation table{};
+    const uint32_t orig = ctx.Original<ClsidFn>(0xc0b663)(&table);
+    const uint32_t viaVTable = reinterpret_cast<ClsidFn>(guid_tr_slots::OurGuidVTable()[5])(&table);
+    const uint32_t viaAdapter = GUIDTranslationAdapters::GetGZCLSID(&table, nullptr);
+    Same(ctx, {orig, orig}, {viaVTable, viaAdapter}, "GUIDTranslation_GetGZCLSID", 0);
+}
+
+DIFF_TEST(GUIDPair_Write, 0xc0b801)
+{
+    using PairWriteFn = uint32_t(__thiscall *)(const GUIDPair *, void *);
+    for (uint32_t seed = 0; seed < 120; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed * 3266489917u + 7);
+            gEv.clear();
+            gEv.reserve(256);
+            ResetStream(false);
+            gForceError = (seed % 3 == 0);
+            GUIDPair pair{r(), r(), uint8_t(r())};
+            const uint32_t res = side == 0 ? ctx.Original<PairWriteFn>(0xc0b801)(&pair, &gStream)
+                                           : uint32_t(pair.Write(reinterpret_cast<ifaces::cIGZOStream *>(&gStream)));
+            Blob &b = blobs[side];
+            b.push_back(res & 0xffu);
+            b.insert(b.end(), gEv.begin(), gEv.end());
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDPair_Write", seed);
+    }
+}
+
+DIFF_TEST(GUIDPair_Read, 0xc0b6c0)
+{
+    using PairReadFn = uint32_t(__thiscall *)(GUIDPair *, void *);
+    for (uint32_t seed = 0; seed < 120; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed * 668265263u + 13);
+            gEv.clear();
+            gEv.reserve(256);
+            ResetStream(true);
+            gStreamVT[8] = reinterpret_cast<void *>(&guid_tr_slots::SGet32MaybeLeave);
+            guid_tr_slots::gSkipOutOnFail = (seed % 4 == 0);
+            gWords = {r(), r()};
+            gTruncate = (seed % 5 == 0) ? (seed % 3) : 10u;
+            gForceError = (seed % 3 == 0);
+            GUIDPair pair{r(), r(), uint8_t(r())};
+            const uint32_t res = side == 0 ? ctx.Original<PairReadFn>(0xc0b6c0)(&pair, &gStream)
+                                           : uint32_t(pair.Read(reinterpret_cast<ifaces::cIGZIStream *>(&gStream)));
+            Blob &b = blobs[side];
+            b.push_back(res & 0xffu);
+            b.insert(b.end(), {pair.from, pair.to, pair.visited});
+            b.insert(b.end(), gEv.begin(), gEv.end());
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDPair_Read", seed);
+    }
+}
+
+DIFF_TEST(GUIDTranslation_Write, 0xc0b82e)
+{
+    using WriteFn = uint32_t(__thiscall *)(void *, void *);
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            const bool original = side == 0;
+            std::mt19937 r(seed * 2654435761u + 41);
+            gEv.clear();
+            gEv.reserve(256);
+            ResetStream(false);
+            gStreamVT[18] = reinterpret_cast<void *>(&guid_tr_slots::SGetErrorCountdown);
+            gForceError = (seed % 7 == 0);
+            const unsigned nPairs = seed < 10 ? seed : (r() % 5 == 0 ? 0 : (1 + r() % 8));
+            guid_tr_slots::gErrorFlipCountdown = (seed % 5 == 1) ? (1 + r() % (nPairs + 2)) : 0;
+
+            GUIDTranslation table{};
+            for (unsigned i = 0; i < nPairs; ++i) table.mPairs.push_back({r(), r(), uint8_t(r() & 1)});
+            void *vtCopy[6];
+            std::memcpy(vtCopy, original ? shape::GameVTable(kGuidTranslationVTable) : guid_tr_slots::OurGuidVTable(), sizeof(vtCopy));
+            if (seed % 4 == 0) {
+                guid_tr_slots::gCustomClsid = r();
+                vtCopy[5] = reinterpret_cast<void *>(&guid_tr_slots::CustomGetClsid);
+            }
+            guid_tr_slots::SetVPtr(&table, vtCopy);
+
+            difftest::AllocationCounter alloc;
+            const uint32_t res = original ? ctx.Original<WriteFn>(0xc0b82e)(&table, &gStream)
+                                          : (seed % 2 == 0)
+                                                ? reinterpret_cast<WriteFn>(guid_tr_slots::OurGuidVTable()[3])(&table, &gStream)
+                                                : uint32_t(GUIDTranslationAdapters::Write(&table, nullptr,
+                                                                                          reinterpret_cast<ifaces::cIGZOStream *>(&gStream)));
+            alloc.Stop();
+            guid_tr_slots::SetVPtr(&table, guid_tr_slots::OurGuidVTable());
+
+            Blob &b = blobs[side];
+            b.push_back(res & 0xffu);
+            b.push_back(uint32_t(alloc.Blocks()));
+            b.push_back(uint32_t(alloc.Bytes()));
+            b.insert(b.end(), gEv.begin(), gEv.end());
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDTranslation_Write", seed);
+    }
+}
+
+DIFF_TEST(GUIDTranslation_Read, 0xc0b6ed)
+{
+    using ReadFn = uint32_t(__thiscall *)(void *, void *);
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            const bool original = side == 0;
+            std::mt19937 r(seed * 374761393u + 53);
+            gEv.clear();
+            gEv.reserve(256);
+            ResetStream(true);
+            gStreamVT[18] = reinterpret_cast<void *>(&guid_tr_slots::SGetErrorCountdown);
+
+            const unsigned existing = r() % 3 == 0 ? 0 : (1 + r() % 5);
+            const unsigned count = seed < 10 ? seed : (r() % 5 == 0 ? 0 : (1 + r() % 8));
+            gWords.clear();
+            gWords.push_back(r() % 2 ? GUIDTranslation::kClassId : r());
+            gWords.push_back(r() % 2 ? GUIDTranslation::kRecordVersion : (r() % 0x100));
+            gWords.push_back(r() % 2 ? 0u : r());
+            gWords.push_back(count);
+            for (unsigned i = 0; i < count; ++i) {
+                gWords.push_back(r());
+                gWords.push_back(r());
+            }
+            gTruncate = (seed % 6 == 0) ? (r() % (gWords.size() + 1)) : 1000u;
+            gForceError = (seed % 7 == 0);
+            guid_tr_slots::gErrorFlipCountdown = (seed % 5 == 1) ? (1 + r() % (count + 2)) : 0;
+
+            GUIDTranslation table{};
+            for (unsigned i = 0; i < existing; ++i) table.mPairs.push_back({r(), r(), uint8_t(r() & 1)});
+            if (original) guid_tr_slots::SetVPtr(&table, shape::GameVTable(kGuidTranslationVTable));
+
+            difftest::AllocationCounter alloc;
+            const uint32_t res = original ? ctx.Original<ReadFn>(0xc0b6ed)(&table, &gStream)
+                                          : (seed % 2 == 0)
+                                                ? reinterpret_cast<ReadFn>(guid_tr_slots::OurGuidVTable()[4])(&table, &gStream)
+                                                : uint32_t(GUIDTranslationAdapters::Read(&table, nullptr,
+                                                                                         reinterpret_cast<ifaces::cIGZIStream *>(&gStream)));
+            alloc.Stop();
+            guid_tr_slots::SetVPtr(&table, guid_tr_slots::OurGuidVTable());
+
+            Blob &b = blobs[side];
+            b.push_back(res & 0xffu);
+            b.push_back(uint32_t(table.mPairs.size()));
+            for (const GUIDPair &p : table.mPairs) b.insert(b.end(), {p.from, p.to, p.visited});
+            b.insert(b.end(), gEv.begin(), gEv.end());
+            // Vector growth allocations match identically between both sides.
+            b.push_back(uint32_t(alloc.Blocks()));
+        }
+        Same(ctx, blobs[0], blobs[1], "GUIDTranslation_Read", seed);
     }
 }

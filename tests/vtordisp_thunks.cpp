@@ -30,7 +30,7 @@ template <typename T> void *Addr(T pmf)
     return p;
 }
 
-// Offset of the body's object in the buffers. It is at least 0xfc (the ForwardToSlot5 window) above the start.
+// Offset of the body's object in the buffers. It is at least 0xfc (the ForwardToTeardown window) above the start.
 constexpr uint32_t kBase = 0x100;
 
 std::vector<uint8_t> *gSide = nullptr; // the buffer the fake was called on
@@ -66,6 +66,7 @@ const Case kEnclosedDwordThunk[] = {
     {0x9ecb36, 0xfc, Addr(&VtordispThunks::EnclosedDwordThunk<0xfc>::Call)},
     {0x9ee4e6, 0x140, Addr(&VtordispThunks::EnclosedDwordThunk<0x140>::Call)},
     {0xa101c4, 0x94, Addr(&VtordispThunks::EnclosedDwordThunk<0x94>::Call)},
+    {0xa17107, 0x28, Addr(&VtordispThunks::EnclosedDwordThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
     {0xa27256, 0xdc, Addr(&VtordispThunks::EnclosedDwordThunk<0xdc>::Call)},
     {0xa432d7, 0xec, Addr(&VtordispThunks::EnclosedDwordThunk<0xec>::Call)},
     {0xa69052, 0xe0, Addr(&VtordispThunks::EnclosedDwordThunk<0xe0>::Call)},
@@ -86,6 +87,7 @@ const Case kEnclosedByteThunk[] = {
     {0x3a575e, 0xb0, Addr(&VtordispThunks::EnclosedByteThunk<0xb0>::Call)},
     {0x3bac61, 0x124, Addr(&VtordispThunks::EnclosedByteThunk<0x124>::Call)},
     {0xa0f4ef, 0x94, Addr(&VtordispThunks::EnclosedByteThunk<0x94>::Call)},
+    {0xa125e0, 0x28, Addr(&VtordispThunks::EnclosedByteThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
     {0xa427a9, 0xec, Addr(&VtordispThunks::EnclosedByteThunk<0xec>::Call)},
     {0xa6618d, 0xe0, Addr(&VtordispThunks::EnclosedByteThunk<0xe0>::Call)},
     {0xcc4356, 0xa8, Addr(&VtordispThunks::EnclosedByteThunk<0xa8>::Call)},
@@ -104,14 +106,14 @@ const Case kSignBitThunk[] = {
     {0xa80042, 0x1c0, Addr(&VtordispThunks::SignBitThunk<0x1c0>::Call)},
 };
 
-// Body 0x9529e5: cGZWinMsgBoxAt252::ForwardToSlot5 (object at this-0xfc).
-const Case kForwardToSlot5Thunk[] = {
-    {0xc15b85, 0xa4, Addr(&VtordispThunks::ForwardToSlot5Thunk<0xa4>::Call)},
-    {0xc167eb, 0xb0, Addr(&VtordispThunks::ForwardToSlot5Thunk<0xb0>::Call)},
-    {0xc20f18, 0x90, Addr(&VtordispThunks::ForwardToSlot5Thunk<0x90>::Call)},
-    {0xc22958, 0xbc, Addr(&VtordispThunks::ForwardToSlot5Thunk<0xbc>::Call)},
-    {0xc23117, 0x8c, Addr(&VtordispThunks::ForwardToSlot5Thunk<0x8c>::Call)},
-    {0xc243a2, 0x190, Addr(&VtordispThunks::ForwardToSlot5Thunk<0x190>::Call)},
+// Body 0x9529e5: cGZWinMsgBoxAt252::ForwardToTeardown (object at this-0xfc).
+const Case kForwardToTeardownThunk[] = {
+    {0xc15b85, 0xa4, Addr(&VtordispThunks::ForwardToTeardownThunk<0xa4>::Call)},
+    {0xc167eb, 0xb0, Addr(&VtordispThunks::ForwardToTeardownThunk<0xb0>::Call)},
+    {0xc20f18, 0x90, Addr(&VtordispThunks::ForwardToTeardownThunk<0x90>::Call)},
+    {0xc22958, 0xbc, Addr(&VtordispThunks::ForwardToTeardownThunk<0xbc>::Call)},
+    {0xc23117, 0x8c, Addr(&VtordispThunks::ForwardToTeardownThunk<0x8c>::Call)},
+    {0xc243a2, 0x190, Addr(&VtordispThunks::ForwardToTeardownThunk<0x190>::Call)},
 };
 
 // Runs one thunk on random buffers. `window` puts a vtable with the fake slot 5 at object - 0xfc.
@@ -179,7 +181,7 @@ DIFF_TEST(VtordispThunks_SignBit, 0xa3bdb0)
 DIFF_TEST(VtordispThunks_ForwardToSlot5, 0x9529e5)
 {
     std::mt19937 rng(0x7e04);
-    for (const Case &c : kForwardToSlot5Thunk) RunCase<uint32_t>(ctx, rng, c, true, 2000);
+    for (const Case &c : kForwardToTeardownThunk) RunCase<uint32_t>(ctx, rng, c, true, 2000);
 }
 
 // ---- Shared fixture for the cSGResource and cSGSecondary bodies ----
@@ -193,7 +195,7 @@ DIFF_TEST(VtordispThunks_ForwardToSlot5, 0x9529e5)
 // sg_resource_helpers.cpp and static_getters2.cpp.
 namespace {
 
-constexpr uint32_t kServiceGlobal = 0x10c9378;     // GetServiceObject's service (game global)
+constexpr uint32_t kServiceGlobal = 0x10c9378;     // RZFramework's service (game global)
 constexpr uint32_t kCacheObjectGlobal = 0x10f9070; // GetCachedObjectB's cache (game global)
 constexpr uint32_t kKeyServiceGlobal = 0x10f8f2c;  // ParseKey's cached service object (game global)
 constexpr int kVbDisp = 0x60;                       // the virtual base at vbptr + 0x60 = gObj + 0x7c
@@ -270,7 +272,7 @@ uint32_t gQICount = 0;
 uint32_t gRet21 = 0;
 uint32_t gBaseAnswer = 0;
 void *gBaseOut = nullptr; // what the virtual base's slot 4 writes to its out pointer
-uint32_t gRBlock[4] = {}; // what slot 4 returns (gRBlock[1] is read at R + 4)
+uint32_t gRBlock[4] = {}; // gRBlock[1]: the preset slot 4 writes at +4, gRBlock[2] the version
 uint32_t gH9Answer = 0;
 uint32_t gH14Answer = 0;
 uint32_t gCache5Answer = 0;
@@ -355,12 +357,17 @@ void __fastcall PrimP10(void *self, void *, void *a)
     if (gThrowAt == kThrowP10) throw 42;
 }
 
+// The type info by hidden pointer (cPersistTypeInfo: the name X at +0, the preset at +4, the version at +8): the callee
+// fills the caller's 12 bytes and returns that pointer in eax, as the MSVC struct-return ABI has every implementer the
+// game calls do (cSGResource::GetTypeInfo and its derived classes'). Narrowed (docs/verification.md): an earlier fake
+// returned a separate block, which no real callee can; the preset the bodies read is still this case's value.
 void *__fastcall BaseSlot4(void *self, void *, void **out)
 {
-    *out = gBaseOut;
+    out[0] = gBaseOut;
+    std::memcpy(&out[1], &gRBlock[1], 2 * sizeof(uint32_t));
     gLog.push_back(Make(4, self, nullptr, nullptr, gBaseOut != nullptr));
     if (gThrowAt == kThrowBase4) throw 42;
-    return gRBlock;
+    return out;
 }
 
 void __fastcall BaseSlot15(void *self, void *, void *a)
@@ -674,6 +681,23 @@ template <typename Fn, size_t Count, typename Call>
 void RunThunks(difftest::Context &ctx, const char *name, const SgCase (&cases)[Count], std::mt19937 &rng, int bodyDelta,
                int trials, bool allowThrow, Call call)
 {
+    struct SavedGlobals {
+        void **service;
+        void **cache;
+        void **key;
+        void *savedService;
+        void *savedCache;
+        void *savedKey;
+        explicit SavedGlobals(difftest::Context &c)
+            : service(c.image.At<void *>(kServiceGlobal)), cache(c.image.At<void *>(kCacheObjectGlobal)),
+              key(c.image.At<void *>(kKeyServiceGlobal)), savedService(*service), savedCache(*cache), savedKey(*key) {}
+        ~SavedGlobals()
+        {
+            *service = savedService;
+            *cache = savedCache;
+            *key = savedKey;
+        }
+    } savedGlobals(ctx);
     for (const SgCase &t : cases) {
         Fn orig = ctx.Original<Fn>(t.rva);
         Fn ours = reinterpret_cast<Fn>(t.replacement);
@@ -849,6 +873,7 @@ const SgCase kSecondarySubmitThunks[] = {
     {0xa692ef, 0xe0, Addr(&VtordispThunks::SecondarySubmitThunk<0xe0>::Call)},
     {0xcc473d, 0xa8, Addr(&VtordispThunks::SecondarySubmitThunk<0xa8>::Call)},
     {0xa101d2, 0x94, Addr(&VtordispThunks::SecondarySubmitThunk<0x94>::Call)},
+    {0xa17112, 0x28, Addr(&VtordispThunks::SecondarySubmitThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
 };
 
 // Body 0xa3c750, cSGSecondary::VirtualBaseIfObject (1 thunk).
@@ -873,6 +898,7 @@ const SgCase kSecondaryResetAndSubmitThunks[] = {
     {0xa693f8, 0xe0, Addr(&VtordispThunks::SecondaryResetAndSubmitThunk<0xe0>::Call)},
     {0xcc4759, 0xa8, Addr(&VtordispThunks::SecondaryResetAndSubmitThunk<0xa8>::Call)},
     {0xa102a9, 0x94, Addr(&VtordispThunks::SecondaryResetAndSubmitThunk<0x94>::Call)},
+    {0xa175a7, 0x28, Addr(&VtordispThunks::SecondaryResetAndSubmitThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
 };
 
 // Body 0xa3ca00, cSGSecondary::OpenAssignAndSubmit (15 thunks).
@@ -889,6 +915,7 @@ const SgCase kSecondaryOpenAssignThunks[] = {
     {0x3a6214, 0xb0, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0xb0>::Call)},
     {0x3bad49, 0x124, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0x124>::Call)},
     {0xa1030a, 0x94, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0x94>::Call)},
+    {0xa175e9, 0x28, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
     {0xa435a5, 0xec, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0xec>::Call)},
     {0xa69439, 0xe0, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0xe0>::Call)},
     {0xcc4767, 0xa8, Addr(&VtordispThunks::SecondaryOpenAssignAndSubmitThunk<0xa8>::Call)},
@@ -908,28 +935,30 @@ const SgCase kSecondaryAssignThunks[] = {
     {0x3a6238, 0xb0, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0xb0>::Call)},
     {0x3bad57, 0x124, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0x124>::Call)},
     {0xa10318, 0x94, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0x94>::Call)},
+    {0xa175f4, 0x28, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
     {0xa435b3, 0xec, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0xec>::Call)},
     {0xa69447, 0xe0, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0xe0>::Call)},
     {0xcc4775, 0xa8, Addr(&VtordispThunks::SecondaryAssignAndSubmitThunk<0xa8>::Call)},
 };
 
-// Body 0xa3c4b0, Dispatch8Adjusted (15 thunks).
+// Body 0xa3c4b0, GetNameAdjusted (15 thunks).
 const SgCase kDispatch8Thunks[] = {
-    {0x2ef7d4, 0x158, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x158>::Call)},
-    {0x321b18, 0x13c, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x13c>::Call)},
-    {0x325f29, 0x120, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x120>::Call)},
-    {0x332239, 0x114, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x114>::Call)},
-    {0x33e6d2, 0x178, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x178>::Call)},
-    {0x348173, 0x1ac, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x1ac>::Call)},
-    {0x34d293, 0x110, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x110>::Call)},
-    {0x34ff18, 0x10c, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x10c>::Call)},
-    {0x353cc8, 0x12c, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x12c>::Call)},
-    {0x3a5964, 0xb0, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0xb0>::Call)},
-    {0x3bac8b, 0x124, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x124>::Call)},
-    {0xa0f6e4, 0x94, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0x94>::Call)},
-    {0xa42815, 0xec, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0xec>::Call)},
-    {0xa686f6, 0xe0, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0xe0>::Call)},
-    {0xcc4395, 0xa8, Addr(&VtordispThunks::Dispatch8AdjustedThunk<0xa8>::Call)},
+    {0x2ef7d4, 0x158, Addr(&VtordispThunks::GetNameAdjustedThunk<0x158>::Call)},
+    {0x321b18, 0x13c, Addr(&VtordispThunks::GetNameAdjustedThunk<0x13c>::Call)},
+    {0x325f29, 0x120, Addr(&VtordispThunks::GetNameAdjustedThunk<0x120>::Call)},
+    {0x332239, 0x114, Addr(&VtordispThunks::GetNameAdjustedThunk<0x114>::Call)},
+    {0x33e6d2, 0x178, Addr(&VtordispThunks::GetNameAdjustedThunk<0x178>::Call)},
+    {0x348173, 0x1ac, Addr(&VtordispThunks::GetNameAdjustedThunk<0x1ac>::Call)},
+    {0x34d293, 0x110, Addr(&VtordispThunks::GetNameAdjustedThunk<0x110>::Call)},
+    {0x34ff18, 0x10c, Addr(&VtordispThunks::GetNameAdjustedThunk<0x10c>::Call)},
+    {0x353cc8, 0x12c, Addr(&VtordispThunks::GetNameAdjustedThunk<0x12c>::Call)},
+    {0x3a5964, 0xb0, Addr(&VtordispThunks::GetNameAdjustedThunk<0xb0>::Call)},
+    {0x3bac8b, 0x124, Addr(&VtordispThunks::GetNameAdjustedThunk<0x124>::Call)},
+    {0xa0f6e4, 0x94, Addr(&VtordispThunks::GetNameAdjustedThunk<0x94>::Call)},
+    {0xa1649f, 0x28, Addr(&VtordispThunks::GetNameAdjustedThunk<0x28>::Call)}, // cAnimResourceConst (lane 261120b)
+    {0xa42815, 0xec, Addr(&VtordispThunks::GetNameAdjustedThunk<0xec>::Call)},
+    {0xa686f6, 0xe0, Addr(&VtordispThunks::GetNameAdjustedThunk<0xe0>::Call)},
+    {0xcc4395, 0xa8, Addr(&VtordispThunks::GetNameAdjustedThunk<0xa8>::Call)},
 };
 
 // Body 0xa431c0, cGeometryNodeSecondary8::VirtualBaseOfResource (11 thunks).

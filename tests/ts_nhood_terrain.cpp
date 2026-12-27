@@ -25,6 +25,21 @@
 #include <random>
 #include <vector>
 
+#include "gz/cArguments.h"
+#include "vt_pairs.h"
+
+// Our vtables, by their symbols (the pairs registered at the end of the file).
+extern "C" const uint8_t ts2_cTSNHoodTerrain_vftable;
+extern "C" const uint8_t ts2_cTSNHoodTerrain_terrain_vftable;
+extern "C" const uint8_t ts2_cTSNHoodTerrain_persist_vftable;
+extern "C" const uint8_t ts2_cTSNHoodTerrain_message_vftable;
+extern "C" const uint8_t ts2_cTerrainTypeChangeCheat_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cTSNHoodTerrain_vftable=??_7cTSNHoodTerrain@@6BcRZUnknown@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSNHoodTerrain_terrain_vftable=??_7cTSNHoodTerrain@@6BcITSNHoodTerrain@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSNHoodTerrain_persist_vftable=??_7cTSNHoodTerrain@@6BcIGZPersistResource@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSNHoodTerrain_message_vftable=??_7cTSNHoodTerrain@@6BcIGZMessageTarget2@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTerrainTypeChangeCheat_vftable=??_7cTerrainTypeChangeCheat@@6B@")
+
 namespace {
 using namespace nhoodfx;
 using Blob = std::vector<uint32_t>;
@@ -36,6 +51,9 @@ struct Fake { void **vt; uint32_t id; };
 void *gAppVT[16]{}, *gNbhdVT[64]{}, *gServiceVT[8]{}, *gCheatMgrVT[8]{}, *gNotifierVT[8]{}, *gPersistVT[40]{}, *gSegVT[16]{}, *gServerVT[8]{};
 Fake gApp{gAppVT, 10}, gNbhd{gNbhdVT, 11}, gService{gServiceVT, 12}, gCheatMgr{gCheatMgrVT, 13}, gNotifier{gNotifierVT, 14},
     gPersist{gPersistVT, 15}, gSeg{gSegVT, 16}, gServer{gServerVT, 17};
+// The terrain-type cheat's world: the terrain the globals answer (slot 11) and the console arguments.
+void *gCheatTerrainVT[32]{}, *gArgsVT[16]{};
+Fake gCheatTerrain{gCheatTerrainVT, 18}, gArgs{gArgsVT, 19};
 cTSNHoodTerrain *gBase;           // the object under test: pointers into it are logged as offsets
 float gCellSize = 10.0f;
 uint32_t gGridW = 128, gGridH = 128;
@@ -51,7 +69,8 @@ uint32_t Norm(const void *p)
 {
     const auto u = reinterpret_cast<uintptr_t>(p);
     if (!p) return 0;
-    for (Fake *f : {&gApp, &gNbhd, &gService, &gCheatMgr, &gNotifier, &gPersist, &gSeg, &gServer}) if (p == f) return 0x100 + f->id;
+    for (Fake *f : {&gApp, &gNbhd, &gService, &gCheatMgr, &gNotifier, &gPersist, &gSeg, &gServer, &gCheatTerrain, &gArgs})
+        if (p == f) return 0x100 + f->id;
     if (gBase && u >= reinterpret_cast<uintptr_t>(gBase) && u < reinterpret_cast<uintptr_t>(gBase) + 0xc0) return 0x1000 + uint32_t(u - reinterpret_cast<uintptr_t>(gBase));
     return 0xbad00000;
 }
@@ -69,9 +88,22 @@ uint32_t __fastcall ServiceQuery(Fake *, void *, uint32_t a, uint32_t b, void **
     else *out = &gNotifier;
     return 1;
 }
-uint32_t __fastcall CheatRegister(Fake *, void *, uint32_t *cheat)
+// The command handed to the cheat system: whether it is a terrain-type cheat (the game's vtable or ours: 1), its parser and
+// count words, and what its name and description slots answer.
+uint32_t __fastcall CheatRegister(Fake *, void *, nGZCommandParser::cICommand *cheat)
 {
-    Ev(4, cheat ? cheat[0] == uint32_t(reinterpret_cast<uintptr_t>(GameAddress<void>(0xdcc280))) : 9, cheat ? cheat[1] : 0, cheat ? cheat[2] : 0);
+    if (!cheat) {
+        Ev(4, 9);
+        return 1;
+    }
+    const uint32_t *const words = reinterpret_cast<const uint32_t *>(cheat);
+    const void *const vt = reinterpret_cast<const void *>(uintptr_t(words[0]));
+    const bool terrainCheat = vt == GameAddress<void>(cTerrainTypeChangeCheat::kOriginalVTable) || vt == &ts2_cTerrainTypeChangeCheat_vftable;
+    Ev(4, terrainCheat, words[1], words[2]);
+    if (terrainCheat) {
+        auto *const command = static_cast<cCheatCommand *>(cheat);
+        Ev(40, Hash(std::string(command->GetName())), Hash(std::string(command->GetDescription())));
+    }
     return 1;
 }
 uint32_t __fastcall FakeRelease(Fake *self, void *) { Ev(2, self->id); return 1; }
@@ -105,9 +137,23 @@ float __fastcall FaceGetHeightAt(void *face, void *, int32_t x, int32_t y)
     Ev(10, uint32_t(x), uint32_t(y));
     return reinterpret_cast<float(__fastcall *)(void *, void *, int32_t, int32_t)>(GameAddress<void>(0x4afc10))(face, nullptr, x, y);
 }
+// The terrain-type cheat's queries: the argument count, the positional words, and the globals' neighbourhood terrain.
+// Slot 11 (PositionalExactly) takes the number of words wanted and, like cArguments with the command name skipped
+// (src/gz/cArguments.cpp, Positional), answers the words after the command: gArgWords[1] onwards. A third word keeps a
+// read past the first answered word defined, and different from it.
+int32_t gArgCount = 0;
+const char *gArgWords[3]{};
+void *gGlobalTerrain = nullptr;
+int32_t __fastcall ArgsCount(Fake *, void *) { Ev(60); return gArgCount; }
+const char *const *__fastcall ArgsPositional(Fake *, void *, uint32_t count) { Ev(61, count); return gArgWords + 1; }
+void *__fastcall AppTerrain(Fake *, void *) { Ev(62); return gGlobalTerrain; }
 
 void SetupFakes()
 {
+    gAppVT[11] = reinterpret_cast<void *>(&AppTerrain);
+    gArgsVT[7] = reinterpret_cast<void *>(&ArgsCount);
+    gArgsVT[11] = reinterpret_cast<void *>(&ArgsPositional);
+    gCheatTerrainVT[21] = reinterpret_cast<void *>(&FaceSetTerrainType);
     gAppVT[6] = reinterpret_cast<void *>(&AppSlot6);
     gNbhdVT[50] = reinterpret_cast<void *>(&NbhdCell);
     gNbhdVT[52] = reinterpret_cast<void *>(&NbhdW);
@@ -249,12 +295,11 @@ uint32_t Bits(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
 
 template <class T> c2DArray<T> *MakeArray(std::mt19937 &rng, uint32_t w, uint32_t h, uint32_t refs)
 {
-    auto *a = static_cast<c2DArray<T> *>(::operator new(sizeof(c2DArray<T>)));
-    a->mVTable = GameAddress<void>(c2DArray<T>::kVTable);
+    auto *a = new c2DArray<T>;
+    *reinterpret_cast<const void **>(a) = GameAddress<void>(c2DArray<T>::kVTable); // the game's, for the original
     a->mRefCount = refs;
     a->mWidth = w;
     a->mHeight = h;
-    new (&a->mData) std::vector<T>();
     a->mData.reserve(w * h + rng() % 4);
     for (uint32_t i = 0; i < w * h; ++i) a->mData.push_back(std::is_same_v<T, float> ? T(float(int(rng() % 2001) - 1000) / 8.0f) : T(rng()));
     // Spare capacity holds nonzero bytes (fresh heap is often zero): a grow within capacity must store its own values (DL).
@@ -265,7 +310,7 @@ template <class T> c2DArray<T> *MakeArray(std::mt19937 &rng, uint32_t w, uint32_
 template <class T> void CaptureArray(Blob &b, const c2DArray<T> *a)
 {
     if (!a) { b.push_back(0xdeadbeef); return; }
-    b.insert(b.end(), {uint32_t(a->mVTable == GameAddress<void>(c2DArray<T>::kVTable)), a->mRefCount, a->mWidth, a->mHeight,
+    b.insert(b.end(), {a->mRefCount, a->mWidth, a->mHeight,
         uint32_t(a->mData.size()), uint32_t(a->mData.capacity())});
     for (T v : a->mData) b.push_back(std::is_same_v<T, float> ? Bits(float(v)) : uint32_t(v));
 }
@@ -301,7 +346,7 @@ cTSNHoodTerrain *MakeTerrain(uint32_t seed, Shape s)
     new (&t->mFaceRowB) std::vector<cTSNHoodTerrainVec3>(3);
     new (&t->mShoreRows) std::vector<std::vector<uint8_t>>(s.h + 1, std::vector<uint8_t>(s.w + 1, uint8_t(rng())));
     new (&t->mLotRows) std::vector<std::vector<uint8_t>>(2, std::vector<uint8_t>(5, 7));
-    t->mTerrainType = gTypeEntries[s.type % 4];
+    t->mTerrainType = reinterpret_cast<const cTSNHoodTerrainTypeEntry *>(gTypeEntries[s.type % 4]);
     t->mHeights = s.heights ? MakeArray<float>(rng, s.w + 1, s.h + 1, 1) : nullptr;
     t->mVertexFlags = s.flags ? MakeArray<uint8_t>(rng, s.w + 1, s.h + 1, 1) : nullptr;
     new (&t->mMessageIds) std::set<uint32_t>{0xaf, 0xb1};
@@ -369,8 +414,8 @@ struct TypeList {
         for (uint32_t i = 0; i <= count; ++i) {
             auto *node = static_cast<cTSNHoodTerrainTypeNode *>(::operator new(0x90));
             std::memset(node, 0, 0x90);
-            node->mWeightMap.mVTable = GameAddress<void>(c2DArray<uint8_t>::kVTable);
-            new (&node->mWeightMap.mData) std::vector<uint8_t>();
+            new (&node->mWeightMap) c2DArray<uint8_t>;
+            *reinterpret_cast<const void **>(&node->mWeightMap) = GameAddress<void>(c2DArray<uint8_t>::kVTable);
             if (i) {
                 node->mWeightMap.mWidth = 2;
                 node->mWeightMap.mHeight = 1 + rng() % 3;
@@ -804,14 +849,16 @@ TERRAIN_TEST(NHoodTerrain_DeletingDestructor, 0x4ad290)
 
 TERRAIN_TEST(NHoodTerrain_QueryInterface, 0x4b05b0)
 {
-    // Primary (this = object) and the three face thunks (this = face): the ids and a null out.
+    // Primary (this = object) and the three face thunks (this = face): the ids and a null out. The thunks are the compiler's in
+    // our vtables (unhooked: docs/verification.md, adjustor thunks only in our vtables), so they have no adapter route.
     const uint32_t ids[] = {1, 0x456b8f1d, 0xabcb5d7a, 0xe4fda3d4, 0x452294aa, 0, 2, 0xffffffff, 0x456b8f1c, 0xabcb5d7b};
     struct Entry { uint32_t rva; unsigned face; void *adapter; };
-    const Entry entries[] = {{0x4b05b0, 0, ADAPTER(QueryInterface)}, {0x4b0602, 1, ADAPTER(TerrainQueryInterface)},
-                             {0x4b0612, 2, ADAPTER(PersistQueryInterface)}, {0x4b060a, 3, ADAPTER(MessageQueryInterface)}};
+    const Entry entries[] = {{0x4b05b0, 0, ADAPTER(QueryInterface)}, {0x4b0602, 1, nullptr}, {0x4b0612, 2, nullptr},
+                             {0x4b060a, 3, nullptr}};
     for (const Entry &e : entries) for (uint32_t id : ids) for (bool nullOut : {false, true}) {
         Blob blobs[3];
-        for (int route = 0; route < 3; ++route) {
+        const int routes = e.adapter ? 3 : 2;
+        for (int route = 0; route < routes; ++route) {
             gRoute = Route(route);
             cTSNHoodTerrain *t = MakeTerrain(id, kShapes[3]);
             void *out = reinterpret_cast<void *>(0x5a5a5a5a);
@@ -823,7 +870,7 @@ TERRAIN_TEST(NHoodTerrain_QueryInterface, 0x4b05b0)
             Destroy(ctx, t);
         }
         gRoute = kOriginalRoute;
-        for (int route = 1; route < 3; ++route)
+        for (int route = 1; route < routes; ++route)
             if (blobs[0] != blobs[route]) ctx.Fail("QueryInterface %x route %d id %08x nullOut %d: differs", e.rva, route, id, nullOut);
         ctx.cases += 2;
     }
@@ -872,6 +919,15 @@ TERRAIN_TEST(NHoodTerrain_Slots, 0x4af9d0)
     }
     // The thunk 0x4af9d0 (persist slot 11) and the face QI thunks are the game's slots of those faces.
     if (shape::SlotOf(kGameVTable[2], kSlotCount[2], 0x4af9d0) != 11) ctx.Fail("0x4af9d0 is not persist slot 11");
+    // The folded (shared_vf) bodies the cases above reach, at the game's slots: the water level pair on the terrain face,
+    // the group / instance accessors on the persist face.
+    struct FoldedSlot { unsigned face, slot; uint32_t rva; };
+    const FoldedSlot folded[] = {
+        {1, 15, 0x4b21f0}, {1, 16, 0x432e40}, {2, 6, 0x254fd0}, {2, 7, 0x24ad60}, {2, 9, 0x4a7210}, {2, 10, 0x4a7170},
+    };
+    for (const FoldedSlot &f : folded)
+        if (shape::SlotOf(kGameVTable[f.face], kSlotCount[f.face], f.rva) != f.slot)
+            ctx.Fail("0x%x is not face %u slot %u", f.rva, f.face, f.slot);
     // Our faces sit where the original's do.
     cTSNHoodTerrain *t = new cTSNHoodTerrain;
     auto at = [&](const void *face) { return uint32_t(static_cast<const uint8_t *>(face) - reinterpret_cast<uint8_t *>(t)); };
@@ -925,7 +981,7 @@ TERRAIN_TEST(NHoodTerrain_ResetVertexFlags, 0x4aff00)
 TERRAIN_TEST(NHoodTerrain_RegisterCheatAndMessages, 0x4afcd0)
 {
     // The service is always present: with none, the notification walk calls through a null pointer in the original too
-    // (ORIGINAL-BUG noted at KeyMapSlot5Walker). Without the cheat manager the new cheat is leaked by both.
+    // (ORIGINAL-BUG noted at MessageIdSet). Without the cheat manager the new cheat is leaked by both.
     for (bool manager : {true, false}) {
         gHaveCheatMgr = manager;
         Each(ctx, [](difftest::Context &c, bool ours, cTSNHoodTerrain *t) -> uint32_t {
@@ -933,6 +989,39 @@ TERRAIN_TEST(NHoodTerrain_RegisterCheatAndMessages, 0x4afcd0)
             return 0;
         }, "RegisterCheatAndMessages");
     }
+}
+
+// The console cheat: below two words nothing is asked beyond the count; otherwise the second word becomes the type name
+// handed to the globals' terrain (slot 21), when there is one. Name and description are compared as text.
+TERRAIN_TEST(NHoodTerrain_TerrainTypeCheat, 0x4aed70)
+{
+    const std::string longName(40, 'x');
+    for (int32_t count : {0, 1, 2, 3, -1})
+        for (bool terrain : {true, false})
+            for (const char *word : {"Desert", "", "Concrete", longName.c_str()}) {
+                gArgCount = count;
+                gArgWords[0] = "terrainType";
+                gArgWords[1] = word;
+                gArgWords[2] = "Temperate";
+                gGlobalTerrain = terrain ? static_cast<void *>(&gCheatTerrain) : nullptr;
+                std::vector<uint32_t> logs[2];
+                for (int side = 0; side < 2; ++side) {
+                    gLog.clear();
+                    cTerrainTypeChangeCheat cheat;
+                    auto *const args = reinterpret_cast<nGZCommandParser::cIArguments *>(&gArgs);
+                    if (side) static_cast<nGZCommandParser::cICommand &>(cheat).Execute(args);
+                    else ctx.Original<void(__thiscall *)(void *, void *)>(0x4aed70)(&cheat, args);
+                    logs[side] = gLog;
+                }
+                if (logs[0] != logs[1]) ctx.Fail("TerrainTypeCheat count %d terrain %d word '%s': logs differ", count, terrain, word);
+                ++ctx.cases;
+            }
+    cTerrainTypeChangeCheat cheat;
+    if (std::strcmp(cheat.GetName(), ctx.Original<const char *(__thiscall *)(void *)>(0x4b0490)(&cheat)) != 0)
+        ctx.Fail("TerrainTypeCheat name differs");
+    if (std::strcmp(cheat.GetDescription(), ctx.Original<const char *(__thiscall *)(void *)>(0x4aecb0)(&cheat)) != 0)
+        ctx.Fail("TerrainTypeCheat description differs");
+    ctx.cases += 2;
 }
 
 TERRAIN_TEST(NHoodTerrain_Initialize, 0x4afc30)
@@ -1291,7 +1380,7 @@ TERRAIN_TEST(NHoodTerrain_RebuildDerivedMaps, 0x4b2a00)
             t->mFaceRowB.resize(t->mWidth * 2);
             t->mLotRows.assign(t->mVertsX, std::vector<uint8_t>(t->mVertsY, 3));
             std::memset(gEntries, 0, 0x828 * 4);
-            t->mTerrainType = gEntries;
+            t->mTerrainType = reinterpret_cast<const cTSNHoodTerrainTypeEntry *>(gEntries);
             for (auto &paint : t->mPaint) for (auto &layer : paint.mLayers) layer.mWeight |= 1;
             auto *head = *GameAddress<cTSNHoodTerrainTypeNode *>(0x10dab04);
             for (auto *node = head->mNext; node != head; node = node->mNext) {
@@ -1434,3 +1523,14 @@ TERRAIN_TEST(NHoodTerrain_SlopeRect, 0x4b2700)
     gLotsOn = false;
     gAppVT[12] = reinterpret_cast<void *>(&AppLotQuery);
 }
+
+namespace {
+const vtpair::Entry kNHoodTerrainPairs[] = {
+    {"cTSNHoodTerrain", 0xdcc144, [] { return static_cast<const void *>(&ts2_cTSNHoodTerrain_vftable); }},
+    {"cTSNHoodTerrain_terrain", 0xdcc164, [] { return static_cast<const void *>(&ts2_cTSNHoodTerrain_terrain_vftable); }},
+    {"cTSNHoodTerrain_persist", 0xdcc218, [] { return static_cast<const void *>(&ts2_cTSNHoodTerrain_persist_vftable); }},
+    {"cTSNHoodTerrain_message", 0xdcc24c, [] { return static_cast<const void *>(&ts2_cTSNHoodTerrain_message_vftable); }},
+    {"cTerrainTypeChangeCheat", 0xdcc280, [] { return static_cast<const void *>(&ts2_cTerrainTypeChangeCheat_vftable); }},
+};
+REGISTER_VT_PAIRS(kNHoodTerrainPairs);
+} // namespace

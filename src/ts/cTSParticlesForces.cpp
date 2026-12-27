@@ -6,9 +6,11 @@
 #include "ts/cTSParticlesEffect.h"
 
 #include "compgeom/Rigid.h"
-#include "game/vtable.h"
+#include "ts/cTSCommonSystemObjects.h"
+#include "ts/cTSEffectsManager.h"
 
 #include <cmath>
+#include <cstring>
 
 using fx::Add;
 using fx::Mul;
@@ -18,17 +20,17 @@ using fx::Vector3;
 void __cdecl fx::SpawnEffect(cIGZUnknown *owner, const char *name, const Vector3 *position, uint32_t argument,
                              std::vector<CountedRef<cIGZUnknown>> *keep, EffectsTransform *parent)
 {
-    cIGZUnknown *effect = nullptr;
-    if (VirtualCall<bool(__thiscall *)(void *, const char *, cIGZUnknown **), 14>(owner, name, &effect)) {
+    cITSVisualEffect *effect = nullptr;
+    if (static_cast<cITSEffectsManager *>(owner)->CreateVisualEffect(name, &effect)) {
         EffectsTransform place;
         place.Reset();
         place.translation = *position;
         place.flags |= EffectsTransform::kTranslated;
         ++place.Version();
-        VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 10>(effect, &place);
-        if (parent) VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 9>(effect, parent);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 8>(effect, argument);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 3>(effect, 0);
+        effect->UpdateFrom(&place);
+        if (parent) effect->UpdateInside(parent);
+        effect->SetHidden(argument);
+        effect->StartEffect(0);
         if (keep) keep->emplace_back(effect);
     }
     if (effect) effect->Release();
@@ -39,23 +41,23 @@ bool __cdecl fx::SweepColliders(cIGZUnknown *owner, std::vector<cTSParticleColli
                                 float distance, const Vector3 *vector, Vector3 *position, Vector3 *velocity, uint32_t argument,
                                 std::vector<CountedRef<cIGZUnknown>> *keep, EffectsTransform *parent)
 {
-    if (VirtualCall<bool(__thiscall *)(void *, uint32_t), 8>(owner, 2)) return true;
+    if (static_cast<cITSEffectsManager *>(owner)->GetFlag(2)) return true;
     for (const cTSParticleColliderState *it = colliders->data(); it != colliders->data() + colliders->size(); ++it) {
         const cTSParticleCollider *const d = it->mDescription;
         Vector3 normal;
-        if (!VirtualCall<bool(__thiscall *)(void *, const cTSParticleCollider *, char *, float, const Vector3 *, Vector3 *, Vector3 *), 5>(
-                it->mObject, d, scratch->data() + it->mStateOffset, distance, vector, position, &normal))
-            continue;
-        const float chance = d->m50;
+        auto *const collider = static_cast<common_system::cITSEffectsCollider *>(it->mObject);
+        const void *const state = scratch->data() + it->mStateOffset;
+        if (!collider->Collide(d, state, distance, vector, position, &normal)) continue;
+        const float chance = d->mKillChance;
         if (chance != 0.0f &&
             (chance == 1.0f || chance >= static_cast<float>(GameRandom().RandomDoubleUniform()))) {
-            if (!d->m6C.empty()) SpawnEffect(owner, d->m6C.c_str(), position, argument, keep, parent);
+            if (!d->mKillEffect.empty()) SpawnEffect(owner, d->mKillEffect.c_str(), position, argument, keep, parent);
             return false;
         }
-        if (!d->m54.empty()) SpawnEffect(owner, d->m54.c_str(), position, argument, keep, parent);
+        if (!d->mHitEffect.empty()) SpawnEffect(owner, d->mHitEffect.c_str(), position, argument, keep, parent);
         float dot = static_cast<float>(nGZCompGeom::Dot87(&velocity->x, &normal.x));
         if (!(0.0f > dot)) continue;
-        const float drag = d->m48;
+        const float drag = d->mDrag;
         if (drag != 0.0f) {
             const float x = velocity->x, y = velocity->y, z = velocity->z;
             const float lengthSquared = Add(Add(Mul(x, x), Mul(y, y)), Mul(z, z));
@@ -68,7 +70,7 @@ bool __cdecl fx::SweepColliders(cIGZUnknown *owner, std::vector<cTSParticleColli
             } else {
                 // A velocity inside the drag is replaced by a global's three floats (0x10fd170, nothing writes it: a zero
                 // vector, if it stays as the image's loader leaves it) and this collider does no bounce.
-                *velocity = *GameAddress<Vector3>(0x10fd170);
+                *velocity = {ts2_rva_10fd170[0], ts2_rva_10fd170[1], ts2_rva_10fd170[2]};
                 continue;
             }
         }
@@ -106,16 +108,16 @@ Vector3 *cTSParticleAttractorState::Force(Vector3 *out, const Vector3 *position)
         switch (d->mHasCentre) {
         case 2: {
             const float x = px - mCentre.x, y = py - mCentre.y, z = pz - mCentre.z;
-            out->x = Mul(Mul(x, d->m10), d->m10) - x;
-            out->y = Mul(Mul(d->m14, y), d->m14) - y;
-            out->z = Mul(Mul(d->m18, z), d->m18) - z;
+            out->x = Mul(Mul(x, d->mForceParamX), d->mForceParamX) - x;
+            out->y = Mul(Mul(d->mForceParamY, y), d->mForceParamY) - y;
+            out->z = Mul(Mul(d->mForceParamZ, z), d->mForceParamZ) - z;
             return out;
         }
         case 3: {
             const float x = mCentre.x - px, y = mCentre.y - py, z = mCentre.z - pz;
-            out->x = Mul(Mul(x, d->m10), d->m10);
-            out->y = Mul(Mul(y, d->m14), d->m14);
-            out->z = Mul(Mul(z, d->m18), d->m18);
+            out->x = Mul(Mul(x, d->mForceParamX), d->mForceParamX);
+            out->y = Mul(Mul(y, d->mForceParamY), d->mForceParamY);
+            out->z = Mul(Mul(z, d->mForceParamZ), d->mForceParamZ);
             return out;
         }
         case 4: {
@@ -136,7 +138,7 @@ Vector3 *cTSParticleAttractorState::Force(Vector3 *out, const Vector3 *position)
                 out->z = z / unit;
                 return out;
             }
-            const float pull = (d->m10 - length) / length;
+            const float pull = (d->mForceParamX - length) / length;
             out->x = Mul(x, pull);
             out->y = Mul(y, pull);
             out->z = Mul(z, pull);
@@ -191,24 +193,19 @@ Vector3 *__fastcall cTSParticleAttractorState::Sum(std::vector<cTSParticleAttrac
 
 namespace {
 
-// The description's flag bits this step reads (ParticlesDescription, src/gz/ParticleCommands.h).
+// The description's flag bits this step reads (ParticleFlags, ts/cTSParticlesDescription.h).
 constexpr uint32_t kCollideFlags = 0x18;         // bit 3 (collide) or bit 4
 constexpr uint32_t kTerrainCollideFlag = 0x8000; // bit 15
 constexpr uint32_t kStickyFlag = 0x10000;        // bit 16
 constexpr uint32_t kTerrainRepelFlag = 0x20000;  // bit 17
 constexpr uint32_t kKillOutsideFlag = 0x40000;   // bit 18
 
-// The surface object (a height field): slot 5 the height at (x, y), returned on the x87 stack; slot 6 the normal there,
-// written to the first argument, which it returns.
-using SurfaceHeight = float(__thiscall *)(void *, float, float);
-using SurfaceNormal = Vector3 *(__thiscall *)(void *, Vector3 *, float, float);
-
 } // namespace
 
 // 0xbb85b0.
 bool cTSParticlesEffect::CollideSurface(cTSParticle *particle, const Vector3 *where, float step)
 {
-    void *const surface = mSurface.Get();
+    auto *const surface = static_cast<cITSParticleSurface *>(mSurface.Get());
     if (!surface) return true;
     const cTSParticlesDescription *const d = mDescription;
     const uint32_t flags = static_cast<uint32_t>(d->mFlags);
@@ -225,11 +222,11 @@ bool cTSParticlesEffect::CollideSurface(cTSParticle *particle, const Vector3 *wh
                      Add(sz / divisor, particle->mPosition.z)};
         mWorld.Apply(&p);
         if (!(p.x > 0.0f) || !(p.y > 0.0f) || !(mSurfaceRange[0] > p.x) || !(mSurfaceRange[1] > p.y)) return true;
-        const float over = p.z - VirtualCall<SurfaceHeight, 5>(surface, p.x, p.y);
+        const float over = p.z - surface->GetHeight(p.x, p.y);
         if (d->mTerrainRepel[4] > over) return false;   // under the surface by more than the kill depth
         if (!(d->mTerrainRepel[0] > over)) return true; // beyond the field's reach
         Vector3 normal;
-        VirtualCall<SurfaceNormal, 6>(surface, &normal, p.x, p.y);
+        surface->GetNormal(&normal, p.x, p.y);
         const float time = Mul(step, d->mTerrainRepel[1]);
         const float t = d->mTerrainRepel[0] - over;
         const float f = Mul(t, t);
@@ -240,12 +237,12 @@ bool cTSParticlesEffect::CollideSurface(cTSParticle *particle, const Vector3 *wh
     }
     if (d->mBounce == 0.0f) {
         // No bounce: a particle under the surface is put on it and loses the speed into it.
-        const float height = VirtualCall<SurfaceHeight, 5>(surface, where->x, where->y);
+        const float height = surface->GetHeight(where->x, where->y);
         if (!(flags & kStickyFlag) && !(height > where->z)) return true;
         particle->mPosition = {where->x, where->y, height};
         mWorld.ToLocal(&particle->mPosition);
         Vector3 buffer;
-        const Vector3 n = *VirtualCall<SurfaceNormal, 6>(surface, &buffer, where->x, where->y);
+        const Vector3 n = *surface->GetNormal(&buffer, where->x, where->y);
         const float into = -static_cast<float>(nGZCompGeom::Dot87(&velocity->x, &n.x));
         if (!(into > 0.0f)) return true;
         velocity->x = Add(Mul(n.x, into), velocity->x);
@@ -254,8 +251,8 @@ bool cTSParticlesEffect::CollideSurface(cTSParticle *particle, const Vector3 *wh
         return true;
     }
     // A bounce: only a particle under the surface, and then the surface's height is asked again (twice in all).
-    if (!(VirtualCall<SurfaceHeight, 5>(surface, where->x, where->y) > where->z)) return true;
-    const float height = VirtualCall<SurfaceHeight, 5>(surface, where->x, where->y);
+    if (!(surface->GetHeight(where->x, where->y) > where->z)) return true;
+    const float height = surface->GetHeight(where->x, where->y);
     const float death = d->mDeath;
     if (death != 0.0f) {
         if (death == 1.0f) return false;
@@ -264,7 +261,7 @@ bool cTSParticlesEffect::CollideSurface(cTSParticle *particle, const Vector3 *wh
     particle->mPosition = {where->x, where->y, height};
     mWorld.ToLocal(&particle->mPosition);
     Vector3 buffer;
-    Vector3 n = *VirtualCall<SurfaceNormal, 6>(surface, &buffer, where->x, where->y);
+    Vector3 n = *surface->GetNormal(&buffer, where->x, where->y);
     if (mWorld.flags & fx::EffectsTransform::kRotated) { // the normal back into the effect's space
         const float(&m)[3][3] = mWorld.m;
         n = {fx::RowFromY(n.x, n.y, n.z, m[0][0], m[1][0], m[2][0]), fx::RowFromY(n.x, n.y, n.z, m[0][1], m[1][1], m[2][1]),

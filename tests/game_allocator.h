@@ -9,6 +9,7 @@
 // then returns null and the original's MallocInternal, which has no out-of-memory callback, puts the null core into SetTop
 // and crashes (null+4 / null+0xc). The harness fails a test that leaves the allocator's bytes changed (harness/main.cpp,
 // kWatchedGlobals) and one that leaves a core it made reserved (CheckCoreLeaks).
+#include "game/game.h"
 #include "rz/GeneralAllocator.h"
 
 #include <windows.h>
@@ -39,5 +40,27 @@ inline void ShutdownAndRelease(GeneralAllocator *allocator)
     }
     std::memset(static_cast<void *>(allocator), 0, sizeof(GeneralAllocator));
 }
+
+// The game's global allocator (the image's object at 0x10cb098, unconstructed in the harness) built for the length of a test,
+// so the original's RZMemory::Malloc / Free and ours (the recent-action vector's allocator) work on the same blocks.
+// If an earlier test left it live it is used as it is (its state changes with every allocation: it is not saved and put back).
+struct GameAllocatorFixture {
+    GeneralAllocator *allocator;
+    bool built = false;
+    GameAllocatorFixture() : allocator(GameAddress<GeneralAllocator>(0x10cb098))
+    {
+        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(allocator);
+        bool zero = true;
+        for (size_t i = 0; i < sizeof(GeneralAllocator); ++i) zero = zero && bytes[i] == 0;
+        if (zero) {
+            allocator->Construct(nullptr, 0, 0, 0, nullptr, nullptr);
+            built = true;
+        }
+    }
+    ~GameAllocatorFixture()
+    {
+        if (built) ShutdownAndRelease(allocator);
+    }
+};
 
 } // namespace difftest_alloc

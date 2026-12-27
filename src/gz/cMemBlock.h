@@ -31,6 +31,7 @@ namespace nRZGraphic4 {
 
 using nGZGraphic4::cIDeviceDX;
 using nGZGraphic4::cIImageSurface;
+using nGZGraphic4::cILockableSurface;
 using nGZGraphic4::cSurfaceLock;
 
 constexpr uint32_t kMemBlockLevelFlags = 9;      // the access flags of a texture's level (lockable, texture level)
@@ -216,12 +217,12 @@ public:
     bool Create(cIDeviceDX *, uint32_t, uint32_t, void *, uint32_t, float, uint32_t) override { return false; } // 22
     bool CreateRenderTarget(cIDeviceDX *, uint32_t, uint32_t, void *, uint32_t) override { return false; }      // 23
     bool CreateDepthStencil(cIDeviceDX *, uint32_t, uint32_t, void *, uint32_t) override { return false; }      // 24
-    // 25-28: 0x18c700, the level's face (not counted). The levels are lockable surfaces, not cIImageSurface: callers
-    // use the slots they share (0-28).
-    cIImageSurface *GetSurface(uint32_t level) override { return LevelSurface(level); }
-    cIImageSurface *GetTargetSurface(uint32_t level) override { return LevelSurface(level); }
-    cIImageSurface *GetLockableSurface(uint32_t level) override { return LevelSurface(level); }
-    cIImageSurface *GetTargetLockableSurface(uint32_t level) override { return LevelSurface(level); }
+    // 25-28: 0x18c700, the level's face (not counted). The levels are lockable surfaces, not image surfaces, which is
+    // why cITexture's slots return cILockableSurface (cTextureDX narrows them to its cIImageSurface mips).
+    cILockableSurface *GetSurface(uint32_t level) override { return LevelSurface(level); }
+    cILockableSurface *GetTargetSurface(uint32_t level) override { return LevelSurface(level); }
+    cILockableSurface *GetLockableSurface(uint32_t level) override { return LevelSurface(level); }
+    cILockableSurface *GetTargetLockableSurface(uint32_t level) override { return LevelSurface(level); }
     ~cMemBlockAsTexture() override; // 29: 0x18c3a0 (0x18c350)
 
     static cMemBlockAsTexture *__fastcall Construct(void *memory, void *); // 0x18c300
@@ -231,10 +232,7 @@ public:
     cMemBlockAsTextureImpl *mImpl = nullptr;  // +8
 
     // 0x18c700, slots 25-28 and called directly by the game's image code: the level's face, not counted.
-    cIImageSurface *LevelSurface(uint32_t level)
-    {
-        return reinterpret_cast<cIImageSurface *>(mImpl->mLevels.mFirst[level]);
-    }
+    cILockableSurface *LevelSurface(uint32_t level) { return mImpl->Level(level); }
 
 private:
     void AppendLevel(void *bits, void *format, uint32_t width, uint32_t height, uint32_t pitch);

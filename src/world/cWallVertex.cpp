@@ -16,16 +16,15 @@ cWallVertex::cWallVertex(const float *pos)
 
 uint32_t cWallVertex::SetPosition(const void *position)
 {
-    // The original's order: read src+0..7, write this+8..15, then read src+8 (an overlapping src can see the write of the
-    // first part). The 8 bytes are staged in a local so the copy never overlaps itself.
+    // The original's order: read src+0..7, write mPos[0..1], then read src+8 (an overlapping src can see the write of
+    // the first part). The 8 bytes are staged in a local so the copy never overlaps itself.
     const auto *from = static_cast<const uint8_t *>(position);
-    auto *to = reinterpret_cast<uint8_t *>(this);
     uint64_t head;
     std::memcpy(&head, from, sizeof(head));
-    std::memcpy(to + 8, &head, sizeof(head));
+    std::memcpy(mPos, &head, sizeof(head));
     uint32_t value;
-    std::memcpy(&value, from + 8, sizeof(value));
-    std::memcpy(to + 0x10, &value, sizeof(value));
+    std::memcpy(&value, from + sizeof(head), sizeof(value));
+    std::memcpy(&mPos[2], &value, sizeof(value));
     return value;
 }
 

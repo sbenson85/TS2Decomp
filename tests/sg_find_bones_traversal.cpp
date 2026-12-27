@@ -140,12 +140,12 @@ void Operate(cIFindBonesTraversal *t, unsigned op, std::mt19937 &rng)
         drawfx::Note("forward", slot);
         uint32_t r = 0;
         switch (slot) {
-        case 0: r = t->TraversalSlot6(n); break;
-        case 1: r = t->TraversalSlot7(n); break;
-        case 2: r = t->TraversalSlot8(n); break;
-        case 3: r = t->TraversalSlot9(n); break;
-        case 4: r = t->TraversalSlot10(n); break;
-        case 5: r = t->TraversalSlot11(n); break;
+        case 0: r = t->VisitBounded(n); break;
+        case 1: r = t->VisitRenderable(n); break;
+        case 2: r = t->VisitShapeRef(n); break;
+        case 3: r = t->VisitLightRef(n); break;
+        case 4: r = t->VisitViewerRefBase(n); break;
+        case 5: r = t->VisitViewerRef(n); break;
         case 6: r = t->VisitResource(n); break;
         case 7: r = t->VisitPartition(n); break;
         case 8: r = t->VisitScene(n); break;

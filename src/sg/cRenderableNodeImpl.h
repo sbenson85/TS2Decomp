@@ -6,8 +6,8 @@
 // cTSParticlesRenderable's. A plain class like its bases; `outer` is the node that holds it. Hooked at its RVAs.
 // 0xadfe30 (a 5-byte thunk shared with the partition) has no hook.
 //
-// The render-group registry is ours (0xaeb370, sg/cRenderGroupManager.cpp). Not ours yet (called through
-// OriginalFunction): the detail object (0xaead80), whose slot 43 gives the limit.
+// The render-group registry is ours (0xaeb370, sg/cRenderGroupManager.cpp), as is the detail object's getter (0xaead80,
+// sg/DetailObject.cpp): the scene's display list, whose frame (cIDisplayList::GetFrame, slot 43) gives the limit.
 #include "sg/cBoundedNodeImpl.h"
 #include "sg/cRenderGroupNameIterator.h"
 
@@ -38,7 +38,7 @@ public:
     cRenderGroupNameRange *MakeLayerNames(cRenderGroupNameRange *out);
     // 0xae04b0 (the viewer's and light reference's slot 60): flag 12 (stale) cleared, the cached world transform set
     // from the seven floats, the detail limit refreshed.
-    void SetWorldTransform(const cRigidTransform *transform, uint32_t, uint32_t); // (ret 0xc: slot 60 takes three words, the other two unread)
+    void SetWorldTransform(const cRigidTransform *transform, const cLimitTransform *, uint32_t); // (slot 60's arguments; the limits unread)
     // 0xae06b0: the detail object's limit.
     void RefreshDetailLimit();
 
@@ -53,7 +53,9 @@ public:
     uint32_t mLayers = 1;  // +0x60: the render-group mask
     uint32_t mLayerTag = 0;  // +0x64 (slot 81 SetLayerTag; persisted): matched against a viewer's tag (Pass::Shows)
     uint32_t mDetailLimit; // +0x68: the detail object's limit (the constructor leaves it)
-    uint32_t mZero6c = 0;  // +0x6c
+    // +0x6c: the display list's frame when it last queued this node to draw (cDisplayList::DrawNode, through slot 90);
+    // nothing is known to read it back.
+    uint32_t mDrawFrame = 0;
 };
 static_assert(sizeof(cRenderableNodeImpl) == 0x70, "cRenderableNodeImpl size");
 

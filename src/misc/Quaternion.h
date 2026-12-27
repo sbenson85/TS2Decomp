@@ -13,6 +13,10 @@ struct Quaternion {
     // squares, its float reciprocal multiplied into each component.
     Quaternion *PreMultiplyNormalised(const Quaternion *rhs);
 
+    // 0x1a71a0 (thiscall, ret 4, returns this): *this = normalise(conjugate(rhs) * *this), the rotation relative to
+    // `rhs` (lane 261126e). The conjugate is a copy with x, y and z sign-flipped (w as is), so rhs may alias this.
+    Quaternion *PreMultiplyConjugateNormalised(const Quaternion *rhs);
+
     // 0x1a6db0 (thiscall, ret 8, returns this): the rotation taking the direction `from` to the direction `to`: `from`
     // normalised against the unit half vector, {cross, dot}. `to` is taken as a unit vector (its length tilts the half
     // vector) and `from` must not be zero. When the two nearly cancel (the half vector's square at most 2^-23) it is the

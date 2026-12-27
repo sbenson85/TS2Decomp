@@ -109,8 +109,8 @@ std::string Snapshot(const cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;

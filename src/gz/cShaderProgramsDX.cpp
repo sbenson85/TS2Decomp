@@ -5,11 +5,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include "game/d3dx9.h"
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cDeviceEnum.h"
+#include "gz/cGraphicSystemDX.h" // cIGraphicSystemDX (the graphic service face)
 #include "gz/cIGZString.h"
 #include "gz/cVertexFormat.h" // cIVertexDeclarationsManagerDX (the semantic renames)
 #include "ifaces/cIDeviceResourceManager.h"
@@ -19,7 +20,7 @@
 #include "rz/RZAutoRef.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFileStreams.h" // cRZTextODSStream
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 #include "game/owned.h"
 TS2_OWNED_STATIC(const char, d9f140)[]; // the source file of the shader programs' reports
@@ -42,71 +43,64 @@ constexpr HRESULT kDuplicateFragment = static_cast<HRESULT>(0x88760b5b);
 // The framework's graphic service (cGraphicSystemDX's cIGraphicSystemDX face).
 constexpr uint32_t kGraphicServiceId = 0x85522803, kGraphicServiceIid = 0xc55289ba;
 
+// LogD3DError's source file for every report here.
+inline const char *SourceFile() { return ts2_rva_d9f140; }
+
 void Log(HRESULT hr, uint32_t line)
 {
-    LogD3DError(static_cast<uint32_t>(hr), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9f140)),
-                line);
+    LogD3DError(hr, SourceFile(), line);
 }
 void Check(HRESULT hr, uint32_t line)
 {
     if (FAILED(hr)) Log(hr, line);
 }
 
-// D3DX (statically linked, third-party code: called where it lies).
-using AssembleFn = HRESULT(__stdcall *)(const char *, UINT, const void *, void *, DWORD, ID3DXBuffer **, ID3DXBuffer **);
-using CompileFn = HRESULT(__stdcall *)(const char *, UINT, const void *, void *, const char *, const char *, DWORD,
-                                       ID3DXBuffer **, ID3DXBuffer **, d3dx::ID3DXConstantTable **);
-using GatherFn = HRESULT(__stdcall *)(const char *, UINT, const void *, void *, DWORD, ID3DXBuffer **, ID3DXBuffer **);
-using CreateLinkerFn = HRESULT(__stdcall *)(IDirect3DDevice9 *, UINT, d3dx::ID3DXFragmentLinker **);
-using DisassembleFn = HRESULT(__stdcall *)(const DWORD *, BOOL, const char *, ID3DXBuffer **);
-using ConstantTableFn = HRESULT(__stdcall *)(const DWORD *, d3dx::ID3DXConstantTable **);
-
+// D3DX (statically linked third-party SDK: external-imports seam in game/d3dx9.h).
 HRESULT AssembleShader(const char *text, UINT size, const void *defines, DWORD flags, ID3DXBuffer **shader,
                        ID3DXBuffer **errors)
 {
-    return OriginalFunction<AssembleFn, 0x1e89e>()(text, size, defines, nullptr, flags, shader, errors);
+    return d3dx9::AssembleShader(text, size, defines, nullptr, flags, shader, errors);
 }
 HRESULT CompileShader(const char *text, UINT size, const void *defines, const char *entry, const char *profile,
                       DWORD flags, ID3DXBuffer **shader, ID3DXBuffer **errors)
 {
-    return OriginalFunction<CompileFn, 0x1e981>()(text, size, defines, nullptr, entry, profile, flags, shader, errors,
-                                                  nullptr);
+    return d3dx9::CompileShader(text, size, defines, nullptr, entry, profile, flags, shader, errors, nullptr);
 }
 HRESULT GatherFragments(const char *text, UINT size, const void *defines, DWORD flags, ID3DXBuffer **fragments,
                         ID3DXBuffer **errors)
 {
-    return OriginalFunction<GatherFn, 0x22220>()(text, size, defines, nullptr, flags, fragments, errors);
+    return d3dx9::GatherFragments(text, size, defines, nullptr, flags, fragments, errors);
 }
 HRESULT CreateFragmentLinker(IDirect3DDevice9 *device, d3dx::ID3DXFragmentLinker **linker)
 {
-    return OriginalFunction<CreateLinkerFn, 0x28c0c>()(device, 0, linker);
+    return d3dx9::CreateFragmentLinker(device, 0, linker);
 }
 HRESULT DisassembleShader(const DWORD *function, ID3DXBuffer **text)
 {
-    return OriginalFunction<DisassembleFn, 0x2168f>()(function, FALSE, nullptr, text);
+    return d3dx9::DisassembleShader(function, FALSE, nullptr, text);
 }
 HRESULT GetShaderConstantTable(const DWORD *function, d3dx::ID3DXConstantTable **table)
 {
-    return OriginalFunction<ConstantTableFn, 0x1eca8>()(function, table);
+    return d3dx9::GetShaderConstantTable(function, table);
 }
 
 // The defines every make slot passes to D3DX: the vertex declarations manager's semantic renames, asked through the
-// graphic service (its slot 27 answers the manager; the service is held until the slot ends).
+// graphic service (its second declarations-manager getter, slot 27; the service is held until the slot ends).
 struct ServiceDefines {
     RZAutoRef graphics{nullptr};
     ServiceDefines()
     {
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
     }
     ServiceDefines(const ServiceDefines &) = delete;
     ServiceDefines &operator=(const ServiceDefines &) = delete;
     ~ServiceDefines() { graphics.ReleaseObject(); }
     const void *Get() const
     {
-        // cIGraphicSystemDX slot 27 (lane NQ's pending fact GetVertexDeclarationsManager27: the jump to the declarations
-        // manager's getter). No null check, as the original.
-        void *const declarations = RawSlot<27, void *>(graphics.mObject);
+        // No null check, as the original.
+        cIGraphicSystemDX *const system = static_cast<cIGraphicSystemDX *>(graphics.mObject);
+        void *const declarations = system->UnidentifiedDeclarationsManagerGetter();
         return static_cast<cIVertexDeclarationsManagerDX *>(declarations)->GetSemanticRenames();
     }
 };
@@ -280,8 +274,8 @@ cVertexShaderDX::~cVertexShaderDX()
     Destroy();
 }
 
-void *cVertexShaderDX::operator new(size_t) { return reinterpret_cast<RZFixedAllocatorBase *>(&Pool())->Alloc(); }
-void cVertexShaderDX::operator delete(void *block, size_t) { reinterpret_cast<RZFastFixed0x28 *>(&Pool())->Free(block); }
+void *cVertexShaderDX::operator new(size_t) { return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); } // called directly
+void cVertexShaderDX::operator delete(void *block, size_t) { Pool().rz::cRZFastFixedAllocator2<0x28>::Free(block); }
 
 bool cPixelShaderDX::QueryInterface(uint32_t riid, void **out)
 {
@@ -317,8 +311,8 @@ cPixelShaderDX::~cPixelShaderDX()
     Destroy();
 }
 
-void *cPixelShaderDX::operator new(size_t) { return reinterpret_cast<RZFixedAllocatorBase *>(&Pool())->Alloc(); }
-void cPixelShaderDX::operator delete(void *block, size_t) { reinterpret_cast<RZFastFixed0x28 *>(&Pool())->Free(block); }
+void *cPixelShaderDX::operator new(size_t) { return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); } // called directly
+void cPixelShaderDX::operator delete(void *block, size_t) { Pool().rz::cRZFastFixedAllocator2<0x28>::Free(block); }
 
 // ---- the inputs ----
 
@@ -867,8 +861,7 @@ void SizeLine(cRZString &line, const char *format, uint32_t bytes, uint32_t coun
 void cShaderProgramsManagerDX::Dump(ifaces::cIGZOStream *stream)
 {
     if (!stream)
-        stream = reinterpret_cast<ifaces::cIGZOStream *>(
-            static_cast<cRZTextODSStream *>(::operator new(sizeof(cRZTextODSStream)))->Construct());
+        stream = reinterpret_cast<ifaces::cIGZOStream *>(new cRZTextODSStream);
     stream->AddRef();
     stream->SetRZCharStr("================================================================================\n");
     stream->SetRZCharStr("=                            Shader programs manager                           =\n");

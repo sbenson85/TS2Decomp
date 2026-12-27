@@ -10,7 +10,7 @@
 // own logs. The fakes:
 //   * streams (cIGZFile): IsOpen (junk above al), Close, GetPath (a cRZString: "c:\dir\pic.png" and so on),
 //     GetOpenModes, AddRef / Release with counts; any other slot logs a trap;
-//   * GetDirectorFrameworkObject (0x1ae18d, both sides) answers a COM double whose GetClassObject (slot 3) hands out
+//   * GZCOM (0x1ae18d, both sides) answers a COM double whose GetClassObject (slot 3) hands out
 //     record files (cIGZDBSerialRecordAsIGZFile: SetRecord, AsFile = a stream face) or fails, from a script;
 //   * cRZFileName's constructor, destructor and GetExtension (0x1c7ef4, 0x1c0eb2, 0x1c87ed) stand in on both sides:
 //     the real constructor completes relative paths from the working directory (an import); the stand-in fills only the
@@ -294,9 +294,9 @@ struct StreamConfig {
 };
 
 struct World {
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
-    shape::StandIn fileName{0x1c7ef4, &cRZFileName::Construct, &FileNameConstruct};
-    shape::StandIn fileNameDestruct{0x1c0eb2, &cRZFileName::Destruct, &FileNameDestruct};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
+    shape::StandIn fileName{0x1c7ef4, const_cast<uint8_t *>(&cRZFileName_ConstructorPath), &FileNameConstruct};
+    shape::StandIn fileNameDestruct{0x1c0eb2, const_cast<uint8_t *>(&cRZFileName_Destructor), &FileNameDestruct};
     shape::StandIn extension{0x1c87ed, &cRZFileName::GetExtension, &FileNameGetExtension};
     CodecFakes codecs;
     Heap heap;

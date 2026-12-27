@@ -10,6 +10,7 @@
 // (AddRef from QueryInterface, slot 12 from Release) run the original bodies on both sides, so what the hooked body
 // itself does is what differs.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 
 #include "game/game.h"
@@ -61,7 +62,7 @@ std::string VTableCode(uint32_t word)
 {
     if (word == GameWord(Res::kStringVTable)) return "string-resource";
     if (word == GameWord(Res::kResourceVTable)) return "resource-face";
-    if (word == GameWord(cRZString::kVTable)) return "rzstring";
+    if (vtpair::ToGame(word) == GameWord(cRZString::kVTable)) return "rzstring"; // either side's (tests/vt_pairs.h)
     if (word == GameWord(cGZPersistResource::kOriginalVTable) || word == OurPersistVTable()) return "persist";
     return Hex(word);
 }
@@ -90,8 +91,8 @@ Res *Build(const Seed &s)
     void *memory = ::operator new(Res::kSize);
     std::memset(memory, 0xcd, Res::kSize);
     auto *object = static_cast<Res *>(memory);
-    object->mString.Construct(s.text.c_str());
-    cGZPersistResourceAdapters::Construct(&object->mResource, nullptr);
+    object->cRZString::Construct(s.text.c_str());
+    cGZPersistResourceAdapters::Construct(object->ResourceFace(), nullptr);
     SetWord(object, 0, GameWord(Res::kStringVTable));
     SetWord(object, 0x20, GameWord(Res::kResourceVTable));
     SetWord(object, 0x1c, s.stringCount);
@@ -105,7 +106,7 @@ Res *Build(const Seed &s)
 void State(Blob &b, const Res *object)
 {
     b.push_back("vt " + VTableCode(Word(object, 0)) + " / " + VTableCode(Word(object, 0x20)));
-    const std::string &text = object->mString.mString;
+    const std::string &text = object->mString;
     b.push_back("text [" + text + "] " + Hex(uint32_t(text.size())) + " cap " + Hex(uint32_t(text.capacity())));
     for (uint32_t at = 0x1c; at < Res::kSize; at += 4)
         if (at != 0x20) b.push_back(Hex(at) + "=" + Hex(Word(object, at)));
@@ -114,7 +115,7 @@ void State(Blob &b, const Res *object)
 std::string OutCode(const Res *object, void *out, void *sentinel)
 {
     if (out == object) return "this";
-    if (out == &object->mResource) return "resource face";
+    if (out == static_cast<const cGZPersistResource *>(object)) return "resource face";
     if (out == sentinel) return "untouched";
     return "other";
 }
@@ -127,7 +128,7 @@ void Finish(Blob &b, Res *object, const difftest::FreeRecorder &rec)
     b.push_back("frees " + std::to_string(rec.Count()));
     if (!freed) {
         State(b, object);
-        object->mString.Destruct();
+        object->cRZString::Destruct();
         ::operator delete(object);
     }
 }
@@ -165,11 +166,11 @@ DIFF_TEST(cRZStringResource_QueryInterface, kQueryInterface)
                         if (face == 0)
                             result = side == 0 ? Game<bool(__thiscall *)(void *, uint32_t, void **)>(kQueryInterface)(
                                                      object, id, &out)
-                                               : object->QueryInterface(id, &out);
+                                               : cRZStringResourceAdapters::QueryInterface(object, nullptr, id, &out);
                         else
                             result = side == 0 ? Game<bool(__thiscall *)(void *, uint32_t, void **)>(kThunkQueryInterface)(
-                                                     &object->mResource, id, &out)
-                                               : cRZStringResourceThunks::QueryInterface(&object->mResource, nullptr, id, &out);
+                                                     object->ResourceFace(), id, &out)
+                                               : cRZStringResourceAdapters::FaceQueryInterface(object->ResourceFace(), nullptr, id, &out);
                         runs[side].push_back("result " + std::to_string(result) + " out " + OutCode(object, out, sentinel));
                         rec.Stop();
                         Finish(runs[side], object, rec);
@@ -192,21 +193,21 @@ DIFF_TEST(cRZStringResource_Counting, kAddRef)
                 Res *object = Build(seed);
                 difftest::FreeRecorder rec;
                 uint32_t result = 0;
-                void *face = &object->mResource;
+                void *face = object->ResourceFace();
                 switch (slot) {
                 case 0:
-                    result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kAddRef)(object) : object->AddRef();
+                    result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kAddRef)(object) : cRZStringResourceAdapters::AddRef(object, nullptr);
                     break;
                 case 1:
-                    result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kRelease)(object) : object->Release();
+                    result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kRelease)(object) : cRZStringResourceAdapters::Release(object, nullptr);
                     break;
                 case 2:
                     result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kThunkAddRef)(face)
-                                       : cRZStringResourceThunks::AddRef(face, nullptr);
+                                       : cRZStringResourceAdapters::FaceAddRef(face, nullptr);
                     break;
                 default:
                     result = side == 0 ? Game<uint32_t(__thiscall *)(void *)>(kThunkRelease)(face)
-                                       : cRZStringResourceThunks::Release(face, nullptr);
+                                       : cRZStringResourceAdapters::FaceRelease(face, nullptr);
                     break;
                 }
                 rec.Stop();
@@ -229,15 +230,15 @@ DIFF_TEST(cRZStringResource_Destroy, kDeletingDestructor)
                 Blob runs[2];
                 for (int side = 0; side < 2; ++side) {
                     Res *object = Build(seed);
-                    void *face0 = &object->mResource;
+                    void *face0 = object->ResourceFace();
                     difftest::FreeRecorder rec;
                     Res *result;
                     if (face == 0)
                         result = side == 0 ? Game<Res *(__thiscall *)(void *, uint32_t)>(kDeletingDestructor)(object, flags)
-                                           : object->DeletingDestructor(flags);
+                                           : cRZStringResourceAdapters::DeletingDestructor(object, nullptr, flags);
                     else
                         result = side == 0 ? Game<Res *(__thiscall *)(void *, uint32_t)>(kThunkDeletingDestructor)(face0, flags)
-                                           : cRZStringResourceThunks::DeletingDestructor(face0, nullptr, flags);
+                                           : cRZStringResourceAdapters::FaceDeletingDestructor(face0, nullptr, flags);
                     rec.Stop();
                     runs[side].push_back(result == object ? "this" : "other");
                     const bool freed = rec.Freed(object);

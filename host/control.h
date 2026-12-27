@@ -48,6 +48,41 @@ void DeviceLogNote(const char *line);
 // Window tree (host/control_wintree.cpp, the "wintree" control command): appends the game's window tree under the
 // focused window's root to <directory>ts2wintree.txt, headed "wintree <frame> <label>".
 void WinTree(const std::wstring &directory, const char *label);
+// The game's top window (the root above the focused window, as WinTree starts), or null; and whether a chain of visible
+// windows with these ids hangs below it (wintree::VisiblePath). Only reads. Main thread.
+void *GameTopWindow();
+bool GameWindowPathVisible(void *top, const uint32_t *ids, size_t count);
+// Through the game image's or our module's RTTI (only reads, guarded): whether `object` is a window's cIGZWin face;
+// its class name ("cGZWinBtn"; "?" if unknown); and the face of the complete object for the base class with this
+// decorated name (".?AVcIGZWinBtn@@"), or null when the class has no such non-virtual base.
+bool GameIsWindow(const void *object);
+std::string GameWindowClass(const void *object);
+void *GameFaceOf(void *object, const char *decorated);
+// A window's caption (the text the wintree dump shows; empty when it has none). Only reads, guarded.
+std::string GameWindowCaption(const void *object);
+
+// The game window's client size (host/control.cpp); false before the window is found.
+bool ControlClientSize(int *width, int *height);
+
+// Window commands (host/control_ui.cpp): findwin, clickwin, press, buttons, whenwin, whengone, whenmodal, modal,
+// dismiss. UiCommand returns false when the command isn't one of these; UiOnFrame at each framework tick runs the
+// waits that are due through `run`.
+bool UiCommand(const std::string &command, void (*run)(const std::string &command));
+void UiOnFrame(uint32_t frame, void (*run)(const std::string &command));
+
+// Neighbourhood camera commands (host/control_camera.cpp): "camera", "camera set ...", "camera snap", "camera pin",
+// "camera unpin". CameraOnFrame at each framework tick re-applies a pin.
+bool CameraCommand(const std::string &command);
+void CameraOnFrame(uint32_t frame);
+
+// Load-finished states (host/control_loadstate.cpp, host/shared/loadstate.h): "whenstate <menu|hood|lot> <command>"
+// runs <command> once that state is reached and loading is over; "state" logs what is observed now. LoadStateOnFrame at
+// each framework tick (after the frame count); LoadStateCommand returns false when the command isn't one of these.
+// The fast-present option (TS2HOST_PRESENT_EVERY, read by StartLoadState) is applied from LoadStateOnFrame as soon as
+// the Direct3D device exists.
+void StartLoadState();
+void LoadStateOnFrame(uint32_t frame, void (*run)(const std::string &command));
+bool LoadStateCommand(const std::string &command);
 
 // System services (host/control_services.cpp, the "services" control command): appends every service the framework
 // holds (id, priority, tick/idle, class, each face's vtable and its image slots) to <directory>ts2services.txt, headed
@@ -64,3 +99,13 @@ void SimTrace(const std::wstring &directory, uint32_t count);
 // line up (host/control_simtrace.cpp, "aftersimframes" in host/control.cpp).
 bool StartSimFrameCounter();
 uint32_t SimFrames();
+
+// Sampling profiler (host/control_profile.cpp, host/shared/profiler.h; tools/profile.py): with TS2HOST_PROFILE set, a
+// sampler thread records the game threads' call stacks every TS2HOST_PROFILE_MS (default 2) into
+// ts2profile-<start>-<pid>.txt beside the host (or in TS2HOST_PROFILE_DIR). ProfileImport is asked by the import resolver
+// (the image's ExitProcess, so the file is written a last time at exit); StartProfiler before the image's entry point,
+// on the main thread; ProfileMark at each "mark" control command and when the control worker finds the game's window
+// (a new phase each).
+void *ProfileImport(const char *dll, const char *function);
+void StartProfiler(uintptr_t imageBase, uint32_t imageSize, const std::wstring &directory);
+void ProfileMark(const char *name);

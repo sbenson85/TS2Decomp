@@ -11,7 +11,9 @@
 // game's rehash through the general allocator). The position-vector helpers (0x7dcb60, 0x7dd620) and the two service
 // getters (0x212e61, 0x20e0b2) are redirected to logging stand-ins.
 #include "simantics_prims_r.h"
+#include "rz/StaticGetters.h"
 #include "simantics/SimGeometry.h"
+#include "world/WorldService.h"
 #include "ts_services_fixture.h" // AllocatorScope
 
 namespace {
@@ -431,19 +433,20 @@ DIFF_TEST(PrimR_Prim0E, 0x58a2c0)
 {
     svcfx::AllocatorScope allocator; // the visited set's memory: the game's allocator service on both sides
     CodePatch p5(ctx, 0x212e61, reinterpret_cast<void *>(&Stub212e61));
+    CodePatch p5ours(reinterpret_cast<void *>(&worldsvc::GetWorldDB), reinterpret_cast<void *>(&Stub212e61)); // ours since lane 261126j
     CodePatch p6(ctx, 0x20e0b2, reinterpret_cast<void *>(&Stub20e0b2));
+    CodePatch p6ours(reinterpret_cast<void *>(&GetWorldDB), reinterpret_cast<void *>(&Stub20e0b2)); // ours since lane 261113b
     CodePatch p7(ctx, 0x7dcb60, reinterpret_cast<void *>(&Stub7dcb60));
     CodePatch p8(ctx, 0x7dd620, reinterpret_cast<void *>(&Stub7dd620));
     // Both are ours now (simgeom::TileFromBytes / TileCentre), reached directly: the same stand-ins sit over them.
     CodePatch p9(reinterpret_cast<void *>(&simgeom::TileFromBytes), reinterpret_cast<void *>(&Stub7dcb60));
     CodePatch p10(reinterpret_cast<void *>(&simgeom::TileCentre), reinterpret_cast<void *>(&Stub7dd620));
 
-    gBeforeRun = BeforeRun0E;
+    const ScopedBeforeRun beforeRun(gBeforeRun, BeforeRun0E);
     Stats st = RunHandler(ctx, "Prim0E", 0x58a2c0, 60000, Build0E,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim0E(f, p);
                           });
-    gBeforeRun = nullptr;
     if (st.throws < 100 || st.byRet[0] < 3000 || st.byRet[1] < 1000)
         ctx.Fail("coverage: %u throws, returns 0/1: %u/%u", st.throws, st.byRet[0], st.byRet[1]);
 }

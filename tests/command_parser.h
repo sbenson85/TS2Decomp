@@ -15,6 +15,7 @@
 // and stack layout as __thiscall.
 #include "difftest.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -93,7 +94,9 @@ inline uint32_t Record(void *self, int slot, uint32_t a0, uint32_t a1, uint32_t 
     void **slots = *static_cast<void ***>(self);
     auto *vt = reinterpret_cast<FakeVTable *>(reinterpret_cast<char *>(slots) - offsetof(FakeVTable, slots));
     difftest::NotCounted bookkeeping; // the log is the test's (difftest::AllocationCounter)
-    gLog.push_back({vt->id, slot, reinterpret_cast<uint32_t>(self), {a0, a1, a2, a3}});
+    // An argument word that is a vtable pair's table of ours is logged as the game's (tests/vt_pairs.h).
+    gLog.push_back({vt->id, slot, reinterpret_cast<uint32_t>(self),
+                    {vtpair::ToGame(a0), vtpair::ToGame(a1), vtpair::ToGame(a2), vtpair::ToGame(a3)}});
     return vt->ret[slot];
 }
 
@@ -175,7 +178,7 @@ inline int CaptureThrown(EXCEPTION_POINTERS *p, Thrown *t)
     const EXCEPTION_RECORD *r = p->ExceptionRecord;
     if (r->ExceptionCode != 0xE06D7363 || r->NumberParameters < 3) return EXCEPTION_CONTINUE_SEARCH;
     const uint32_t *obj = reinterpret_cast<const uint32_t *>(r->ExceptionInformation[1]);
-    t->vtable = obj[0];
+    t->vtable = vtpair::ToGame(obj[0]); // ours read as the game's (side-agnostic: one routine captures both sides)
     uint32_t size = obj[5], cap = obj[6];
     const char *s = cap > 15 ? reinterpret_cast<const char *>(obj[1]) : reinterpret_cast<const char *>(obj + 1);
     t->size = size;
@@ -225,6 +228,21 @@ template <class F> Outcome RunGuarded(F f)
         std::snprintf(buf, sizeof(buf), "vtable %08x size %u text '%s' types %s", t.vtable, t.size, t.text, t.types);
         o.detail = buf;
     }
+    return o;
+}
+
+// The outcome a throw helper (ThrowUnless 0xace7d0, ThrowIfNull 0xafc340) should give when it keeps its formatted
+// message as the error's text: the original's outcome (its vtable word and type names) with the text swapped for
+// `message`. Used where the original formats the message again (a '%' in it; an ORIGINAL-BUG, src/gz/CommandParser.cpp
+// ThrowFormatted) and so throws a text read from its own stack words: narrowed beyond the original
+// (docs/verification.md), the text compared against the message formatted once.
+inline Outcome WithText(const Outcome &original, const std::string &message)
+{
+    Outcome o = original;
+    const size_t types = original.detail.rfind("' types ");
+    if (!original.threw || original.detail.size() < 15 || types == std::string::npos) return o;
+    o.detail = original.detail.substr(0, 15) + " size " + std::to_string(message.size()) + " text '" + message +
+               original.detail.substr(types);
     return o;
 }
 
@@ -313,9 +331,8 @@ bool Differential(difftest::Context &ctx, const char *what, const std::vector<Re
         ok = false;
     }
     for (size_t i = 0; i < regions.size() && ok; ++i) {
-        if (afterA[i] != afterB[i]) {
-            size_t k = 0;
-            while (afterA[i][k] == afterB[i][k]) ++k;
+        if (!vtpair::SameByteVectors(afterA[i], afterB[i])) {
+            const size_t k = vtpair::FirstDiffBytes(afterA[i].data(), afterB[i].data(), afterA[i].size());
             ctx.Fail("%s: region %zu differs at +%zx (%02x vs %02x)", what, i, k, afterA[i][k], afterB[i][k]);
             ok = false;
         }

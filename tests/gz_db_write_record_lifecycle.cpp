@@ -23,6 +23,7 @@
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
 
+#include <algorithm>
 #include <cstdarg>
 
 #include <climits>
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <new>
 #include <random>
 #include <string>
@@ -56,13 +58,13 @@ using BoolU32U32Fn = bool(__thiscall *)(void *, uint32_t, uint32_t);
 using CtorFn = void *(__thiscall *)(void *, uint32_t, uint32_t, const void *, void *, uint32_t);
 using DtorFn = void *(__thiscall *)(void *, uint32_t);
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
+using A = cGZDBWriteRecordPackedFileAdapters;
+
+// Primary slots: the raw write, SetSize, Invalidate (the hook row's "Close") and FlushToSegment.
+constexpr size_t kSetFieldVoidSlot = 51;
+constexpr size_t kSetSizeSlot = 53;
+constexpr size_t kCloseSlot = 62;
+constexpr size_t kFlushToSegmentSlot = 64;
 
 std::vector<char> &Vec() { return *reinterpret_cast<std::vector<char> *>(gArena + 0x4c); }
 
@@ -302,12 +304,12 @@ struct Stands {
     shape::CodePatch imageNew{0x824632, reinterpret_cast<const void *>(&HostNew)};
     shape::CodePatch imageDelete{0x824624, reinterpret_cast<const void *>(&HostDelete)};
     shape::StandIn tempName{0x1c255e, &MakeTempFile, &StandTempName};
-    shape::StandIn fileCtor{0x1c0c07, static_cast<cRZFile *(cRZFile::*)(const cIGZString &)>(&cRZFile::Construct), &StandFileCtor};
+    shape::StandIn fileCtor{0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), &StandFileCtor};
     shape::StandIn pathDelete{0x1c2e25, &PathDelete, &StandPathDelete};
     shape::StandIn allocMalloc{0x1c70cc, &GeneralAllocator::Malloc, &StandMalloc};
     shape::StandIn allocFree{0x1c6c5a, &GeneralAllocator::Free, &StandFree};
     shape::StandIn objectFree{0x1be3a1, &RZMemory::Free, &StandObjectFree};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
 };
 
 void InitFakes()
@@ -342,7 +344,7 @@ Tables MakeTables(const difftest::Context &ctx)
 {
     Tables t{};
     std::memcpy(t.primary, ctx.image.At(cGZDBWriteRecordPackedFile::kVTable), sizeof(t.primary));
-    std::memcpy(t.sub, ctx.image.At(cGZDBWriteRecordPackedFile::kSubVTable), sizeof(t.sub));
+    std::memcpy(t.sub, ctx.image.At(cGZDBWriteRecordPackedFile::kRecordVTable), sizeof(t.sub));
     t.sub[5] = reinterpret_cast<void *>(&FakeAccess);
     t.sub[15] = reinterpret_cast<void *>(&FakeQueryChild);
     t.sub[16] = reinterpret_cast<void *>(&FakeSetChild);
@@ -540,6 +542,23 @@ struct Variant {
     bool zeroVTables = false;
 };
 
+// The log without the entries of the given kinds (an entry is 4 values; a write's has a fifth, the bytes' sum).
+std::vector<int64_t> Without(const std::vector<int64_t> &log, std::initializer_list<int64_t> kinds)
+{
+    std::vector<int64_t> out;
+    for (size_t i = 0; i + 3 < log.size();) {
+        size_t n = log[i] == kWriteAt || log[i] == kSinkWrite ? 5 : 4;
+        if (std::find(kinds.begin(), kinds.end(), log[i]) == kinds.end()) out.insert(out.end(), log.begin() + i, log.begin() + i + n);
+        i += n;
+    }
+    return out;
+}
+
+bool Has(const std::vector<int64_t> &log, int64_t kind)
+{
+    return Without(log, {kind}) != log;
+}
+
 void RunAll(difftest::Context &ctx, const char *name, const Tables &t, const Scene &s, RunFlags flags, const std::vector<Variant> &variants)
 {
     const void *ostream = ctx.image.At(cGZDBWriteRecordPackedFile::kOStreamVTable);
@@ -593,8 +612,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SetFieldVoid, 0x9afe70)
             return [&, ours, how](uint8_t *self) -> uint64_t {
                 const void *source = self + kSrc;
                 if (!ours) return orig(self, source, n);
-                if (how == 0) return Obj(self)->SetFieldVoid(source, n);
-                if (how == 1) return reinterpret_cast<BoolVoidU32Fn>(own[cGZDBWriteRecordPackedFile::kSetFieldVoidSlot])(self, source, n);
+                if (how == 0) return A::SetFieldVoid(Obj(self), nullptr, source, n);
+                if (how == 1) return reinterpret_cast<BoolVoidU32Fn>(own[kSetFieldVoidSlot])(self, source, n);
                 return reinterpret_cast<BoolVoidU32Fn>(ownRecord[9])(self + 4, source, n);
             };
         };
@@ -612,6 +631,26 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SetFieldVoid, 0x9afe70)
     if (spilled < 30 || spillFailed < 30 || sinkWrites < 100 || appended < 100 || closed < 100 || big < 100)
         ctx.Fail("SetFieldVoid: setup reaches too little (%d spilled, %d failed spills, %d to a sink, %d appended, %d closed)", spilled,
                  spillFailed, sinkWrites, appended, closed);
+
+    // Narrowed (docs/verification.md): a write whose end passes 4 GB. The original's end wraps, the buffer grows short of
+    // it and the copy lands far outside; ours refuses the write and leaves the record as it was. Ours only.
+    for (uint32_t back : {1u, 0x10u, 0x80u}) {
+        Scene s = MakeScene(rng);
+        FillScript(rng, s);
+        s.script.access = 1;
+        s.sink = false;
+        s.tried = true;
+        MakeBuffer(rng, s, 0x40);
+        s.position = 0u - back;
+        const uint32_t n = back + 0x20;
+        Outcome b = Run(t, s, RunFlags(), [&](uint8_t *self) -> uint64_t { return A::SetFieldVoid(Obj(self), nullptr, self + kSrc, n); },
+                        ctx.image.At(cGZDBWriteRecordPackedFile::kOStreamVTable), ctx.image.At(cGZDBWriteRecordPackedFile::kIStreamVTable));
+        ++ctx.cases;
+        uint32_t position = 0;
+        std::memcpy(&position, b.bytes.data() + 0x58, 4);
+        if (b.result != 0 || b.data != std::vector<char>(s.data.begin(), s.data.end()) || position != s.position)
+            ctx.Fail("SetFieldVoid: a write past 4 GB (position %08x) was not refused cleanly", s.position);
+    }
 }
 
 // ---- SetSize ----
@@ -646,8 +685,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SetSize, 0x9b0360)
         auto call = [&](int how) {
             return [&, how](uint8_t *self) -> uint64_t {
                 if (how == 0) return orig(self, n);
-                if (how == 1) return Obj(self)->SetSize(n);
-                if (how == 2) return reinterpret_cast<BoolU32Fn>(own[cGZDBWriteRecordPackedFile::kSetSizeSlot])(self, n);
+                if (how == 1) return A::SetSize(Obj(self), nullptr, n);
+                if (how == 2) return reinterpret_cast<BoolU32Fn>(own[kSetSizeSlot])(self, n);
                 return reinterpret_cast<BoolU32Fn>(ownRecord[11])(self + 4, n);
             };
         };
@@ -683,8 +722,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_Close, 0x9aa070)
         auto call = [&](int how) {
             return [&, how](uint8_t *self) -> uint64_t {
                 if (how == 0) orig(self);
-                else if (how == 1) Obj(self)->Close();
-                else reinterpret_cast<VoidFn>(own[cGZDBWriteRecordPackedFile::kCloseSlot])(self);
+                else if (how == 1) A::Invalidate(Obj(self), nullptr);
+                else reinterpret_cast<VoidFn>(own[kCloseSlot])(self);
                 return 0;
             };
         };
@@ -709,7 +748,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_FlushToSegment, 0x9b2550)
     Tables t = MakeTables(ctx);
     void *const *own = Table(cGZDBWriteRecordPackedFile::OwnVTable());
     std::mt19937 rng(0x9b2550);
-    int viaSink = 0, viaBuffer = 0, failedRead = 0, failedWrite = 0, noQuery = 0, closed = 0;
+    int viaSink = 0, viaBuffer = 0, failedRead = 0, failedWrite = 0, noQuery = 0, closed = 0, nullChunk = 0;
     for (int i = 0; i < 1500; ++i) {
         Scene s = MakeScene(rng);
         FillScript(rng, s);
@@ -726,10 +765,28 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_FlushToSegment, 0x9b2550)
         auto call = [&](int how) {
             return [&, how](uint8_t *self) -> uint64_t {
                 if (how == 0) return orig(self, offset, size);
-                if (how == 1) return Obj(self)->FlushToSegment(offset, size);
-                return reinterpret_cast<BoolU32U32Fn>(own[cGZDBWriteRecordPackedFile::kFlushToSegmentSlot])(self, offset, size);
+                if (how == 1) return A::FlushToSegment(Obj(self), nullptr, offset, size);
+                return reinterpret_cast<BoolU32U32Fn>(own[kFlushToSegmentSlot])(self, offset, size);
             };
         };
+        if (s.sink && s.script.mallocNull) {
+            // Narrowed (docs/verification.md): with no copy chunk the original goes on copying through a null pointer;
+            // ours fails at once. Ours makes the same calls less the copy loop's, and leaves the record as the original.
+            const void *ostream = ctx.image.At(cGZDBWriteRecordPackedFile::kOStreamVTable);
+            const void *istream = ctx.image.At(cGZDBWriteRecordPackedFile::kIStreamVTable);
+            Outcome a = Run(t, s, RunFlags(), call(0), ostream, istream);
+            if (Has(a.log, kMalloc)) {
+                ++nullChunk;
+                for (int how = 1; how <= 2; ++how) {
+                    Outcome b = Run(t, s, RunFlags(), call(how), ostream, istream);
+                    ++ctx.cases;
+                    if (b.result != 0) ctx.Fail("FlushToSegment (no chunk, %d): ours succeeded", how);
+                    if (Without(a.log, {kSinkRead, kWriteAt}) != b.log) ctx.Fail("FlushToSegment (no chunk, %d): calls differ", how);
+                    if (a.data != b.data || a.bytes != b.bytes) ctx.Fail("FlushToSegment (no chunk, %d): record state differs", how);
+                }
+                continue;
+            }
+        }
         RunAll(ctx, "FlushToSegment", t, s, RunFlags(), {{"original", call(0)}, {"ours", call(1)}, {"ours, primary slot 64", call(2)}});
         closed += s.script.access == 0;
         noQuery += s.script.access != 0 && !s.script.queryOk;
@@ -739,9 +796,9 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_FlushToSegment, 0x9b2550)
         failedRead += reaches && s.sink && s.script.readMask != ~0u;
         failedWrite += reaches && s.sink && s.script.writeAtMask != ~0u;
     }
-    if (closed < 80 || noQuery < 80 || viaSink < 300 || viaBuffer < 300 || failedRead < 100 || failedWrite < 100)
-        ctx.Fail("FlushToSegment: setup reaches too little (%d closed, %d no query, %d sink, %d buffer, %d failed reads, %d failed writes)",
-                 closed, noQuery, viaSink, viaBuffer, failedRead, failedWrite);
+    if (closed < 80 || noQuery < 80 || viaSink < 300 || viaBuffer < 300 || failedRead < 100 || failedWrite < 100 || nullChunk < 20)
+        ctx.Fail("FlushToSegment: setup reaches too little (%d closed, %d no query, %d sink, %d buffer, %d failed reads, %d failed writes, %d without a chunk)",
+                 closed, noQuery, viaSink, viaBuffer, failedRead, failedWrite, nullChunk);
 }
 
 // ---- Construct ----
@@ -753,7 +810,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_Construct, 0x9a70f0)
     auto orig = ctx.Original<CtorFn>(0x9a70f0);
     Tables t = MakeTables(ctx);
     std::mt19937 rng(0x9a70f0);
-    int empty = 0, smallRec = 0, bigRec = 0, bigDone = 0, noChild = 0, noQuery = 0;
+    int empty = 0, smallRec = 0, bigRec = 0, bigDone = 0, noChild = 0, noQuery = 0, nullChunk = 0;
     for (int i = 0; i < 500; ++i) {
         Scene s = MakeScene(rng);
         FillScript(rng, s);
@@ -773,6 +830,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_Construct, 0x9a70f0)
             s.script.writeMask = rng() % 2 ? ~0u : PickMask(rng);
             s.script.readAtMask = rng() % 2 ? ~0u : PickMask(rng);
             s.script.queryOk = rng() % 4 != 0;
+            s.script.mallocNull = rng() % 3 == 0;
         }
         const uint8_t *keyAt = nullptr;
         (void)keyAt;
@@ -781,12 +839,30 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_Construct, 0x9a70f0)
                 void *seg = file ? static_cast<void *>(self + kSegObj) : nullptr;
                 const void *key = self + kKeyIn;
                 if (how == 0) orig(self, offset, size, key, seg, 0);
-                else Obj(self)->Construct(offset, size, static_cast<const cGZPersistResourceKey *>(key), seg, 0);
+                else reinterpret_cast<CtorFn>(const_cast<uint8_t *>(&cGZDBWriteRecordPackedFile_Constructor))(self, offset, size, key, seg, 0);
                 return 0;
             };
         };
         RunFlags flags;
         flags.zeroVTables = true; // the image's tables against ours
+        if (s.script.mallocNull && size > kLimit) {
+            // Narrowed (docs/verification.md): with no copy chunk the original copies through a null pointer and keeps
+            // the file; ours drops the file and reads the record into the buffer, as for any failed copy.
+            const void *ostream = ctx.image.At(cGZDBWriteRecordPackedFile::kOStreamVTable);
+            const void *istream = ctx.image.At(cGZDBWriteRecordPackedFile::kIStreamVTable);
+            Outcome a = Run(t, s, flags, call(0), ostream, istream);
+            if (Has(a.log, kMalloc)) {
+                ++nullChunk;
+                Outcome b = Run(t, s, flags, call(1), ostream, istream);
+                ++ctx.cases;
+                uint32_t sink = 0;
+                std::memcpy(&sink, b.bytes.data() + 0x5c, 4);
+                if (sink != 0) ctx.Fail("Construct (no chunk): ours kept the file");
+                if (Has(b.log, kSinkWrite)) ctx.Fail("Construct (no chunk): ours wrote to the file");
+                if (b.data.size() != size) ctx.Fail("Construct (no chunk): buffer holds %zu bytes, not %u", b.data.size(), size);
+                continue;
+            }
+        }
         RunAll(ctx, "Construct", t, s, flags, {{"original", call(0)}, {"ours", call(1)}});
         empty += size == 0;
         smallRec += size != 0 && size <= kLimit;
@@ -795,7 +871,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_Construct, 0x9a70f0)
         noChild += !file;
         noQuery += file && !s.script.queryOk;
     }
-    if (empty < 50 || smallRec < 150 || bigRec < 15 || bigDone < 3 || noChild < 50 || noQuery < 30)
+    if (empty < 50 || smallRec < 150 || bigRec < 15 || bigDone < 3 || noChild < 50 || noQuery < 30 || nullChunk < 2)
         ctx.Fail("Construct: setup reaches too little (%d empty, %d smallRec, %d bigRec, %d bigRec through a file, %d without a child, %d refusing)", empty,
                  smallRec, bigRec, bigDone, noChild, noQuery);
 }
@@ -827,7 +903,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_DeletingDestructor, 0x9a7b80)
         auto call = [&](int how) {
             return [&, how](uint8_t *self) -> uint64_t {
                 if (how == 0) orig(self, flags);
-                else if (how == 1) Obj(self)->DeletingDestructor(flags);
+                else if (how == 1) A::DeletingDestructor(Obj(self), nullptr, flags);
                 else if (how == 2) reinterpret_cast<DtorFn>(ownRecord[19])(self + 4, flags);
                 else if (how == 3) reinterpret_cast<DtorFn>(ownOStream[21])(self + 0x20, flags);
                 else reinterpret_cast<DtorFn>(ownIStream[21])(self + 0x30, flags);
@@ -915,6 +991,9 @@ void RunFace(difftest::Context &ctx, const Tables &t, const FaceSpec &f, uint32_
             MakeBuffer(rng, s, 0x80);
             s.position = rng() % 0x90;
             s.tried = rng() % 2;
+            // Narrowed (docs/verification.md): FlushToSegment without a copy chunk differs by design; its own test
+            // checks ours there.
+            if (f.offset == 0 && slot == kFlushToSegmentSlot) s.script.mallocNull = false;
             auto call = [&](void *fn) {
                 return [&, fn](uint8_t *self) -> uint64_t {
                     uint32_t a = slot == 0 ? 3 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self + kChunk));

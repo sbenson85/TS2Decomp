@@ -31,6 +31,7 @@
 #include "sg/SGBehaviorCopies.h" // CopyTraits, DisplayListRegistryFor, the cell 0x10f6628
 #include "sg/cFrameCache.h" // cFrameCache::Blob, LightChoices
 #include "sg/cIDisplayList.h"
+#include "ts/CountedRef.h"
 #include "game/owned.h"
 
 #include <cstddef>
@@ -57,10 +58,12 @@ class cIMaterialManager;
 class cIRenderableNode;
 class cIViewerRefNodeBase;
 
+struct NodeRecord;
+
 // One thing to draw (0x44 bytes): what the builder 0xaeae00 fills for a geometry in a pass. The list keeps them in
 // DrawItemOrder; the render slots sort them again (DrawItemOrder, DrawItemLayerOrder).
 struct DrawItem {
-    uint32_t mWord00;    // +0x00 (the builder leaves it)
+    const char *mMaterialName; // +0x00 the material's name text (AddGeometrySubsets: MaterialInfo::name)
     void *mMaterial;     // +0x04 the material's variant for the item's state (the material manager's slot 22)
     int32_t mSortKey;    // +0x08 the variant's sort key; odd keys are sorted by depth
     void *mGeometry;     // +0x0c
@@ -68,11 +71,12 @@ struct DrawItem {
     uint32_t mSubKey;    // +0x14 the low 16 bits order items of one geometry
     int32_t mLayer;      // +0x18
     float mDepth;        // +0x1c
-    uint32_t mWords20[2];
+    uint32_t mSubsetWord;  // +0x20 the caller's word for the subset (0 without a table)
+    const float *mBlendWeights; // +0x24 the part's blend weights (AddGeometrySubsets); null for no blending
     const void *mPlacement; // +0x28 (the builder: the game's 0x10728c8)
-    void *mRecord;       // +0x2c the pass's current node record (Pass::mRecord)
+    NodeRecord *mRecord; // +0x2c the pass's current node record (Pass::mRecord)
     uint32_t mState[3];  // +0x30 packed state bits (the variant's key)
-    uint32_t mWord3c;
+    char *mLightBlock;   // +0x3c the light record pointers, in mLightBytes, preceded by 3 ambient floats; or null
     int32_t mMaterialIndex; // +0x40 the material manager's index
 };
 static_assert(sizeof(DrawItem) == 0x44, "the original's draw item");
@@ -129,7 +133,7 @@ struct NodeRecord {
     uint32_t mLayerState[2];          // +0x04 the node's slot 86 (its layer mask and word)
     uint8_t mCurrent;                 // +0x0c the node's slot 88 equals the display list's frame
     uint8_t mPlaneMask;               // +0x0d the frustum planes the node's box crosses
-    uint8_t mPad0e[2];
+    uint8_t mPadAfterPlaneMask[2];
     AffineTransform3 mPlacement;      // +0x10
     nGZCompGeom::BoundBox mBounds;    // +0x44
 };
@@ -138,7 +142,7 @@ static_assert(sizeof(NodeRecord) == 0x5c && offsetof(NodeRecord, mPlacement) == 
               "the original's node record");
 
 // One pass (0x350 bytes): a view as DrawViewer (slot 23) sets it up from a viewer node, the context the render strategy
-// and the geometry draw with (cGeometryRenderContext, cViewerView and ShaderRenderCtx are other headers' partial views
+// and the geometry draw with (cGeometryRenderContext, cViewerView and cGeometryRenderContext are other headers' partial views
 // of it). Value-initialised (0xa9d350 per element): zero, the two frames' matrices and the five 4x4 matrices the
 // identity (0xa9d950), the viewer record's placement word 0x1f. Moving one (0xa9c680) copies it and takes its lists.
 struct Pass {
@@ -159,8 +163,8 @@ struct Pass {
     uint32_t mRenderType;              // +0x010 the viewer's slot 115
     uint32_t mLayerState[2];           // +0x014 the viewer's slot 86 (-1, 0 until DrawViewer)
     uint8_t mLayerTagMatch;            // +0x01c the viewer's slot 87 (2 until DrawViewer)
-    uint8_t mPad1d[3];
-    uint32_t mTextureMode;             // +0x020 the viewer's slot 122
+    uint8_t mLayerTagPadding[3];       // +0x01d the alignment gap; unread
+    cIGZUnknown *mVisibilityFilter;    // +0x020 the viewer's slot 122
     nGZCompGeom::Frustum mFrustum;     // +0x024 of mMatrices[0]
     float mViewportMin[2];             // +0x084 DrawViewer's fractions of the target (0, 0 / 1, 1 / 0, 1 at setup)
     float mViewportMax[2];             // +0x08c
@@ -169,7 +173,7 @@ struct Pass {
     cIGZUnknown *mDepthSurface;        // +0x0a0
     uint32_t mTextureCount;            // +0x0a4
     cIGZUnknown *mTextures[4];         // +0x0a8
-    cIGZUnknown *mTextureRef94;        // +0x0b8
+    cIGZUnknown *mTextureDepthSurface;        // +0x0b8
     cIGZUnknown *mHandleTexture;       // +0x0bc
     uint32_t mWidth;                   // +0x0c0 the viewer's slot 110: the target's size and scale
     uint32_t mHeight;                  // +0x0c4
@@ -182,8 +186,8 @@ struct Pass {
     float mMatrices[5][16];
     Pass *mPrevious;                   // +0x284 the pass before it (SetPassCount)
     NodeRecord *mRecord;               // +0x288 the current node record: &mViewerRecord (SetPassCount)
-    void *mLastShader;                 // +0x28c the shader the strategy last applied (ShaderRenderCtx)
-    uint32_t mWords290[3];             // +0x290
+    void *mLastShader;                 // +0x28c the shader the strategy last applied (cGeometryRenderContext)
+    uint32_t mLastDrawn[3];            // +0x290 cGeometryRenderContext's mLastNode, mLastGeometry and mSamePass, as the draws keep them
     uint32_t mDrawStats[3];            // +0x29c added to the display list's stats 0, 4 and 5 after the strategy
     nGZGraphic4::cIDeviceDX *mDevice;  // +0x2a8
     nGZGraphic4::cDeviceStateDX *mDeviceState;           // +0x2ac
@@ -217,12 +221,12 @@ static_assert(offsetof(Pass, mMatrices) == 0x144 && offsetof(Pass, mPrevious) ==
 // writes everything but the pad.
 struct LightRecord {
     cILight *mLight;           // +0x00
-    cILightRefNode *mNode;     // +0x04 the light node (its SetWord78 has the record's index; -1 at the pass reset)
+    cILightRefNode *mNode;     // +0x04 the light node (its SetListIndex has the record's index; -1 at the pass reset)
     uint32_t mType;            // +0x08 the light's type (cILight 36)
     uint32_t mLayerState[2];   // +0x0c the node's (cIRenderableNode 86)
     uint8_t mFlag;             // +0x14 the node's light flag (87)
     uint8_t mCurrent;          // +0x15 the node's slot 88 is the display list's frame
-    uint8_t mPad16[2];
+    uint8_t mPadAfterCurrent[2];
     AffineTransform3 mFrame;   // +0x18 the light's frame
     AffineTransform3 mInverse; // +0x4c its inverse
 };
@@ -236,7 +240,7 @@ struct AmbientRecord {
     uint32_t mLayerState[2]; // +0x04 the node's
     uint8_t mFlag;           // +0x0c the node's light flag
     uint8_t mCurrent;        // +0x0d the node's slot 88 is the display list's frame
-    uint8_t mPad0e[2];
+    uint8_t mPadAfterCurrent[2];
 };
 static_assert(sizeof(AmbientRecord) == 0x10, "the original's ambient record");
 
@@ -265,34 +269,6 @@ public:
     // The five switches: their settings messages (DoMessage), in the order of mSwitches.
     static constexpr uint32_t kSwitchMessages[5] = {0xadc5b46b, 0xcdc5b472, 0xcdc5b477, 0xcdc5b47b, 0xcdc5b480};
 
-    // A counted pointer: the new one counted, stored, the old one released (nothing when they are the same).
-    template <class T> struct Ref {
-        T *p = nullptr;
-        Ref() = default;
-        Ref(const Ref &) = delete;
-        Ref &operator=(const Ref &) = delete;
-        ~Ref()
-        {
-            if (p) p->Release();
-        }
-        void Assign(T *object)
-        {
-            T *const old = p;
-            if (object == old) return;
-            if (object) object->AddRef();
-            p = object;
-            if (old) old->Release();
-        }
-        // Cleared, then the old one released.
-        void Reset()
-        {
-            if (T *const old = p) {
-                p = nullptr;
-                old->Release();
-            }
-        }
-    };
-
     cDisplayList();           // 0xa9d460
     ~cDisplayList() override; // 0xa9e090 (members); 0xa9e580 the deleting destructor
 
@@ -302,7 +278,7 @@ public:
     uint32_t Release() override;
 
     // cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0xaa0f80
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0xaa0f80
 
     // cIGZMessageTarget2 (+8): the settings' switch messages.
     bool DoMessage(void *message) override; // 0xaa06c0
@@ -329,12 +305,12 @@ public:
     void AddLightNode(cICompositionTreeNode *node, uint32_t planeMask) override;
     void AddPassEntry(void *object, uint8_t flag) override;                          // 0xa9f600
     void AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags, const int32_t *materials,
-                            const uint32_t *const *subsetWords, const uint32_t *word24, const uint32_t (*layerStates)[2],
+                            const uint32_t *const *subsetWords, const float *const *blendWeights, const uint32_t (*layerStates)[2],
                             const nGZCompGeom::RigidTransform3 *bonePoses, uint32_t userDataBase) override; // 0xa9e700
     void AddGeometry(cIGeometryRender *geometry, int32_t material, Pass *pass, uint32_t userData) override; // 0xa9f460
-    // 0xa9f140 (ret 8): the light of the pass entry mWords84[1] names recorded if the current pass shows its node: an
-    // ambient one in mRecords78, any other with its frame and inverse in mRecords58 (the node told its index, slot 96),
-    // and a current one (the node's slot 88 is the frame) counted (mWords84[0]) or listed (mWords68).
+    // 0xa9f140 (ret 8): the light of the pass entry mLightEntryIndex names recorded if the current pass shows its node: an
+    // ambient one in mAmbientRecords, any other with its frame and inverse in mLightRecords (the node told its index, slot 96),
+    // and a current one (the node's slot 88 is the frame) counted (mCurrentAmbientCount) or listed (mCurrentLights).
     void AddLight(cILight *light, const AffineTransform3 *frame) override;
     void SetPassCount(uint32_t count) override;                                      // 0xaa2b90
     void SetRenderStrategy(cIDisplayListRenderStrategy *strategy) override;          // 0xaa2c80
@@ -362,18 +338,18 @@ public:
     // 0xaa0eb0 (ret 4): the device event's data; on a new device (its word 1 is 1) the buffers and the screen rect.
     void DeviceChanged(const uint32_t *event);
 
-    // 0xaa2890 (ret 4): mRecords58 grown to `count` records; when they move, the current list's pointers (mWords68, the
-    // first mCount64) follow to the new block.
+    // 0xaa2890 (ret 4): mLightRecords grown to `count` records; when they move, the current list's pointers (mCurrentLights, the
+    // first mCurrentLightCount) follow to the new block.
     void GrowLights(uint32_t count);
 
     // Slot 28's helpers (cDisplayListSubsets.cpp).
     // 0xaa2920 (ret 4): mBoneFrames resized to `count` (new frames the game's identity); when the block moves, the items'
-    // placements into the frames in use (the first mWords84[3]) follow, rounded down to a whole frame.
+    // placements into the frames in use (the first mBoneFrameCount) follow, rounded down to a whole frame.
     void GrowBoneFrames(uint32_t count);
     // The light selection (cDisplayListLights.cpp).
     // 0xaa0130 (ret 0x14, bool in al; `material` unread): the item's lights for its box, placement and layer state, from
     // last frame's choice for its slot (mUserData) when that still holds, else chosen again and stored in the frame
-    // cache; the item's state words 0-1 are the blob's light counts and mWord3c its light block in mBytesA4 (the ambient
+    // cache; the item's state words 0-1 are the blob's light counts and mLightBlock its light block in mLightBytes (the ambient
     // colour, then the chosen records), or 0 without lights and ambient. With colour lights (type 7) the record's node is
     // asked for the colour event, and an alpha away from 1 sets state bit 3. True unless last frame's choice was reused.
     bool SelectLights(DrawItem *item, int32_t material, const nGZCompGeom::BoundBox *box,
@@ -388,8 +364,8 @@ public:
     // by the record's node pointer, greater first); false for no strength (not above 0) or when the list is full and its
     // last is greater. A full list loses its last.
     static bool __cdecl InsertLight(LightChoices *list, const LightChoice *choice);
-    // 0xaa27e0 (ret 4): mBytesA4 resized to `bytes`; when its block moves, the sorted items' light blocks (mWord3c, when
-    // set) follow (from no block at all when mWordA0 is 0).
+    // 0xaa27e0 (ret 4): mLightBytes resized to `bytes`; when its block moves, the sorted items' light blocks (mLightBlock, when
+    // set) follow (from no block at all when mLightBytesUsed is 0).
     void GrowLightBytes(uint32_t bytes);
     // 0xaf2200 (__cdecl; returns out): the depth of the box's centre through the 4x4 `matrix` (its third row over its
     // fourth; 0 when the fourth is not above 1e-5).
@@ -413,43 +389,46 @@ public:
     cIMaterialManager *mMaterialManager = nullptr;            // +0x0c
     uint32_t mVertexBytes = 0;                                // +0x10
     uint32_t mIndexBytes = 0;                                 // +0x14
-    Ref<nGZGraphic4::cIDynamicVertexArray> mVertices1;        // +0x18
-    Ref<nGZGraphic4::cIDynamicVertexArray> mVertices2;        // +0x1c
-    Ref<nGZGraphic4::cIDynamicVertexArray> mIndices1;         // +0x20
-    Ref<nGZGraphic4::cIDynamicVertexArray> mIndices2;         // +0x24
-    Ref<cIGeometryRender> mScreenRect;                        // +0x28
+    fx::CountedRef<nGZGraphic4::cIDynamicVertexArray> mVertices1; // +0x18
+    fx::CountedRef<nGZGraphic4::cIDynamicVertexArray> mVertices2; // +0x1c
+    fx::CountedRef<nGZGraphic4::cIDynamicVertexArray> mIndices1;  // +0x20
+    fx::CountedRef<nGZGraphic4::cIDynamicVertexArray> mIndices2;  // +0x24
+    fx::CountedRef<cIGeometryRender> mScreenRect;                 // +0x28
     uint8_t mSwitches[5] = {1, 1, 1, 1, 1};                   // +0x2c
     uint8_t mBuffersReady = 0;                                // +0x31
     uint8_t mDrawing = 0;                                     // +0x32
-    uint8_t mPad33 = 0;
+    uint8_t mPadAfterDrawing = 0;
     uint32_t mFrame = 0;                                      // +0x34
     float mTime = 0.0f;                                       // +0x38
     std::vector<Pass> mPasses;                                // +0x3c
     std::vector<Pass *> mPassStack;                           // +0x48
-    uint32_t mCount54 = 0;                                    // +0x54 lights in use
-    std::vector<LightRecord> mRecords58;                      // +0x58 (the list only grows)
-    uint32_t mCount64 = 0;                                    // +0x64
-    std::vector<LightRecord *> mWords68;                      // +0x68 the current lights (mCurrent set)
-    uint32_t mCount74 = 0;                                    // +0x74 ambient lights in use
-    std::vector<AmbientRecord> mRecords78;                    // +0x78
-    uint32_t mWords84[4] = {};                                // +0x84
-    std::vector<nGZCompGeom::FramePlacement> mBoneFrames;     // +0x94 slot 28's bone frames (mWords84[3] in use)
-    uint32_t mWordA0 = 0;                                     // +0xa0
-    std::vector<char> mBytesA4;                               // +0xa4
+    uint32_t mLightCount = 0;                                    // +0x54 lights in use
+    std::vector<LightRecord> mLightRecords;                      // +0x58 (the list only grows)
+    uint32_t mCurrentLightCount = 0;                                    // +0x64
+    std::vector<LightRecord *> mCurrentLights;                      // +0x68 the current lights (mCurrent set)
+    uint32_t mAmbientCount = 0;                                    // +0x74 ambient lights in use
+    std::vector<AmbientRecord> mAmbientRecords;                    // +0x78
+    uint32_t mCurrentAmbientCount = 0;                        // +0x84 current ambient lights
+    uint32_t mLightEntryIndex = 0;                            // +0x88 the light entry being drawn
+    uint32_t mNodeIndex = 0;                                  // +0x8c the node entry being drawn
+    uint32_t mBoneFrameCount = 0;                             // +0x90 bone frames in use
+    std::vector<nGZCompGeom::FramePlacement> mBoneFrames;     // +0x94 slot 28's bone frames (mBoneFrameCount in use)
+    uint32_t mLightBytesUsed = 0;                             // +0xa0
+    std::vector<char> mLightBytes;                            // +0xa4
     uint32_t mSortedCount = 0;                                // +0xb0
     std::vector<DrawItem> mItems;                             // +0xb4
     std::vector<float> mDepths;                               // +0xc0 slot 28's depth sort
     std::vector<int32_t> mSlots;                              // +0xcc
     int32_t mFreedThisFrame = kSlotEnd;                       // +0xd8 FreeSlots' list (through mSlots)
     int32_t mFreedLastFrame = kSlotEnd;                       // +0xdc last frame's; free at the next BeginFrame
-    Ref<cIDisplayListRenderStrategy> mStrategy;               // +0xe0
-    uint32_t mWordE4 = 0;                                     // +0xe4 (the constructor leaves it)
+    fx::CountedRef<cIDisplayListRenderStrategy> mStrategy;      // +0xe0
+    uint32_t mNodeFirstSorted = 0;                            // +0xe4 the sorted count as the node being drawn began
     uint32_t mStats[kStats] = {};                             // +0xe8
     float mMatrix[16] = {};                                   // +0x100 the identity at construction
     float mVector140[3] = {};                                 // +0x140 (the constructor leaves it)
     float mVector14c[3] = {};                                 // +0x14c (likewise)
     uint32_t mLogFrames = 0;                                  // +0x158
-    Ref<cIGZUnknown> mLog;                                    // +0x15c a cRZOFStream
+    fx::CountedRef<cIGZUnknown> mLog;                         // +0x15c a cRZOFStream
 };
 
 // The hooks' entry points (src/hook/tables/cDisplayList.cpp).
@@ -464,7 +443,7 @@ static_assert(offsetof(nGZSceneGraph::cDisplayList, mMaterialManager) == 0xc, "c
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mScreenRect) == 0x28, "cDisplayList +0x28");
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mSwitches) == 0x2c, "cDisplayList +0x2c");
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mPasses) == 0x3c, "cDisplayList +0x3c");
-static_assert(offsetof(nGZSceneGraph::cDisplayList, mRecords58) == 0x58, "cDisplayList +0x58");
+static_assert(offsetof(nGZSceneGraph::cDisplayList, mLightRecords) == 0x58, "cDisplayList +0x58");
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mBoneFrames) == 0x94, "cDisplayList +0x94");
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mSortedCount) == 0xb0, "cDisplayList +0xb0");
 static_assert(offsetof(nGZSceneGraph::cDisplayList, mSlots) == 0xcc, "cDisplayList +0xcc");

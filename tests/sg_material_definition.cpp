@@ -572,9 +572,9 @@ Run RunSide(difftest::Context &ctx, bool game, uint32_t seed)
         } else if (op < 94) {
             cPersistTypeInfo info = f->GetTypeInfo();
             const std::string name = info.mName ? reinterpret_cast<const cRZString *>(info.mName)->ToChar() : "<null>";
-            run.Add("type info", {info.mWord4, info.mVersion}, name);
+            run.Add("type info", {info.mTypeId, info.mVersion}, name);
             if (info.mName) info.mName->Release();
-            run.Add("owner info", {which, f->GetOwnerInfo()});
+            run.Add("owner info", {which, P(f->GetOwnerInfo())});
         } else if (op < 97) {
             Dump(run, o, which);
         } else if (objs.size() > 1) {
@@ -673,7 +673,7 @@ DIFF_TEST(SG_OpenNameCellCaseSensitive, 0xae88d0)
         ServiceCell *ra = original(&a, name);
         const std::string logA = gCellLog;
         gCellLog.clear();
-        ServiceCell *rb = OpenNameCellCaseSensitive(&b, name);
+        ServiceCell *rb = OpenNameCellCaseSensitive(&b, reinterpret_cast<const char *>(name)); // the fakes never read the text
         const std::string logB = gCellLog;
         ++ctx.cases;
         if ((ra == &a) != (rb == &b) || a.mValue != b.mValue || logA != logB)
@@ -707,7 +707,7 @@ DIFF_TEST(SG_MaterialDefinition_GetTypeInfoAt, 0xaaef20)
                 info.mName->Release();
             }
             counter.Stop();
-            runs[side].Add("type info", {r == &info, info.mWord4, info.mVersion, count, static_cast<uint32_t>(made),
+            runs[side].Add("type info", {r == &info, info.mTypeId, info.mVersion, count, static_cast<uint32_t>(made),
                                          static_cast<uint32_t>(counter.Blocks())},
                            text);
         }

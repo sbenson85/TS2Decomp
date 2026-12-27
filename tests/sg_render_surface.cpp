@@ -231,9 +231,9 @@ void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void __cdecl GameFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn manager{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandManager};
-    shape::CodePatch multisample{0x18afc0u, shape::CodeOf(&StandMultisample)};
+    shape::StandIn multisample{0x18afc0u, &nGZGraphic4::SetAntialiasMode, &StandMultisample};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};
@@ -375,12 +375,12 @@ nGZSceneGraph::Pass *FreshPass(std::mt19937 &rng)
     pass->mDeviceState = reinterpret_cast<nGZGraphic4::cDeviceStateDX *>(&gw.state);
     pass->mTextureCount = rng() % 3;
     pass->mTextures[0] = reinterpret_cast<cIGZUnknown *>(AnySurface(rng()));
-    pass->mTextureRef94 = reinterpret_cast<cIGZUnknown *>(AnySurface(rng()));
+    pass->mTextureDepthSurface = reinterpret_cast<cIGZUnknown *>(AnySurface(rng()));
     return pass;
 }
 void NotePass(const nGZSceneGraph::Pass *pass)
 {
-    drawfx::Note("pass", {pass->mTextureCount, drawfx::Ptr(pass->mTextures[0]), drawfx::Ptr(pass->mTextureRef94)});
+    drawfx::Note("pass", {pass->mTextureCount, drawfx::Ptr(pass->mTextures[0]), drawfx::Ptr(pass->mTextureDepthSurface)});
 }
 
 struct Calls {

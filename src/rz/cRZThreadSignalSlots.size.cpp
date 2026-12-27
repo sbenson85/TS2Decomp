@@ -3,9 +3,6 @@
 #include "rz/cRZThreadSignal.h"
 
 #include "game/import_slots.h"
-#include "rz/cRZMutex.h"
-
-#include <cstring>
 
 #define NOMINMAX
 #include <windows.h>
@@ -13,6 +10,12 @@
 namespace {
 constexpr IatSlot kIatSetEvent = &ts2_rva_d9a10c, kIatPulseEvent = &ts2_rva_d9a3dc, kIatResetEvent = &ts2_rva_d9a3d8,
                   kIatWaitForSingleObject = &ts2_rva_d9a184;
+}
+
+uint32_t cRZThreadSignal::Release()
+{
+    delete this; // the deleting destructor, slot 5 of this signal's vtable
+    return 0;
 }
 
 bool cRZThreadSignal::Signal()
@@ -37,27 +40,21 @@ bool cRZThreadSignal::IsValid() { return mState->mEvent != nullptr; }
 
 bool cRZThreadSignal::Reset() { return ImportSlot<decltype(&::ResetEvent), kIatResetEvent>()(mState->mEvent) != 0; }
 
-// The table an image-free program stores in place of 0xe61b7c (standalone/owned_statics.cpp aliases the owned static to
-// it): our members slot for slot, each the function the hooked game runs for that image slot. Slots 0 and 7 are bodies
-// the image folds with cRZMutex's slots 0 and 6 (0x9ccb85 Delete, 0x9ccb69 GetHandle: the same object shape, the
-// handle first in the block at +4), so ours there are cRZMutex's members for those bodies, as in the image.
-namespace {
-template <typename T> const void *Member(T pmf)
+uint32_t cRZThreadSignal::GetHandle(void **out)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    *out = mState->mEvent;
+    return 1;
 }
-} // namespace
 
-extern "C" const void *ts2_own_vt_e61b7c[8] = {
-    Member(&cRZMutex::Delete),                  // 0x9ccb85 (folded)
-    Member(&cRZThreadSignal::Signal),           // 0x9ccb93
-    Member(&cRZThreadSignal::Pulse),            // 0x9ccb57
-    Member(&cRZThreadSignal::Wait),             // 0x9ccbb9
-    Member(&cRZThreadSignal::IsValid),          // 0x9ccb7a
-    Member(&cRZThreadSignal::DeletingDestructor), // 0x9ccb38
-    Member(&cRZThreadSignal::Reset),            // 0x9ccbfb
-    Member(&cRZMutex::GetHandle),               // 0x9ccb69 (folded)
-};
+bool __fastcall cRZThreadSignalAdapters::Signal(Self *self) { return self->cRZThreadSignal::Signal(); }
+
+bool __fastcall cRZThreadSignalAdapters::Pulse(Self *self) { return self->cRZThreadSignal::Pulse(); }
+
+uint32_t __fastcall cRZThreadSignalAdapters::Wait(Self *self, void *, uint32_t microseconds)
+{
+    return self->cRZThreadSignal::Wait(microseconds);
+}
+
+bool __fastcall cRZThreadSignalAdapters::IsValid(Self *self) { return self->cRZThreadSignal::IsValid(); }
+
+bool __fastcall cRZThreadSignalAdapters::Reset(Self *self) { return self->cRZThreadSignal::Reset(); }

@@ -1,7 +1,18 @@
 #include "hook/hooks.h"
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSCASBodyPartSystemMesh.h"
+#include "cas/ModifierText.h"
+#include "cas/SkinTextureLayers.h"
 
 namespace {
+
+// The entry points of the two destructors: C++ has no member pointer to one.
+struct PartMeshEntryHook : nTSCASCore::PartMeshEntry {
+    void Destruct() { this->PartMeshEntry::~PartMeshEntry(); }
+};
+struct NameMapHook : nTSCASCore::cNameMap {
+    void Destruct() { this->cNameMap::~cNameMap(); }
+};
 
 const HookSpec kHooks[] = {
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_54", 0xb81a30, 17, 0x3c27760b, MemberAddress(&nTSCASCore::BodyPartSystemIface::StoreBlockB8)},
@@ -26,8 +37,8 @@ const HookSpec kHooks[] = {
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_35", 0xcf5da0, 32, 0xeef0807e, MemberAddress(&nTSCASCore::BodyPartSystemIface::PushKind6)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_47", 0xcf5e50, 32, 0xe9fca160, MemberAddress(&nTSCASCore::BodyPartSystemIface::PushKind0)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_21", 0xce3280, 32, 0xf693cab8, MemberAddress(&nTSCASCore::BodyPartSystemIface::VisitIds)},
-    {"nTSCASCore_cTSCASBodyPartSystem_vf28_64", 0xcf76a0, 32, 0x0bd2b73b, MemberAddress(&nTSCASCore::BodyPartSystemIface::VisitIdsF7)},
-    {"nTSCASCore_cTSCASBodyPartSystem_vf28_65", 0xcece60, 32, 0x1985a222, MemberAddress(&nTSCASCore::BodyPartSystemIface::VisitIdsEA)},
+    {"nTSCASCore_cTSCASBodyPartSystem_vf28_64", 0xcf76a0, 32, 0x0bd2b73b, MemberAddress(&nTSCASCore::BodyPartSystemIface::SetOffsetLimits)},
+    {"nTSCASCore_cTSCASBodyPartSystem_vf28_65", 0xcece60, 32, 0x1985a222, MemberAddress(&nTSCASCore::BodyPartSystemIface::GetOffsetLimits)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_38", 0xcf5ca0, 32, 0x3edd88ac, MemberAddress(&nTSCASCore::BodyPartSystemIface::ApplyGuidText)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_58", 0xcf8140, 32, 0xe216c829, MemberAddress(&nTSCASCore::BodyPartSystemIface::StoreKey)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_22", 0xcfac20, 32, 0xf72b3956, MemberAddress(&nTSCASCore::BodyPartSystemIface::ApplyAll)},
@@ -41,7 +52,7 @@ const HookSpec kHooks[] = {
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_36", 0xcf3410, 32, 0xebc924eb, MemberAddress(&nTSCASCore::BodyPartSystemIface::MatchesNewestKind6)},
     {"FUN_a0cec4a0", 0xcec4a0, 32, 0x24be39b2, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::FindNewestKind5>()},
     {"FUN_a0cec4d0", 0xcec4d0, 32, 0xcf8982b1, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::FindNewestKind6>()},
-    {"nTSCASCore_cTSCASBodyPartSystem_vf28_10", 0xcf71f0, 32, 0x3aa68776, MemberAddress(&nTSCASCore::BodyPartSystemIface::ClearTreeAt14)},
+    {"nTSCASCore_cTSCASBodyPartSystem_vf28_10", 0xcf71f0, 32, 0x3aa68776, MemberAddress(&nTSCASCore::BodyPartSystemIface::ClearRegionMasks)},
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_9", 0xcf7110, 32, 0xc4174684, MemberAddress(&nTSCASCore::BodyPartSystemIface::ResetState)},
     {"nTSCASCore_cTSCASBodyPartSystem_QueryInterface", 0xcf5f00, 32, 0xa77d4f60, reinterpret_cast<void *>(&nTSCASCore::cTSCASBodyPartSystemAdapters::QueryInterface)},
     {"nTSCASCore_cTSCASBodyPartSystem_Init", 0xcf3580, 32, 0x5eebd154, reinterpret_cast<void *>(&nTSCASCore::cTSCASBodyPartSystemAdapters::Init)},
@@ -96,6 +107,50 @@ const HookSpec kHooks[] = {
     {"nTSCASCore_cTSCASBodyPartSystem_vf28_84", 0xceac20, 32, 0x2f4e281e, MemberAddress(&nTSCASCore::BodyPartSystemIface::ExportFaceObj)},
     {"nTSCASCore_cTSCASBodyPartSystem_Construct", 0xcddf40, 32, 0x54fb2320, reinterpret_cast<void *>(&nTSCASCore::cTSCASBodyPartSystemAdapters::Construct)},
     {"nTSCASCore_cTSCASBodyPartSystem_Create", 0xcebc20, 32, 0x789c9aec, reinterpret_cast<void *>(&nTSCASCore::cTSCASBodyPartSystem::Create)},
+    // lane 261221ap: normals/weights leaf slice (zero open callees)
+    {"nTSCASCore_PartKindBit", 0xb5fc80, 32, 0x3fac592d, reinterpret_cast<void *>(&nTSCASCore::PartKindBit)},
+    {"nTSCASCore_PartSubKindCode", 0xb5fd20, 12, 0x8b34db3a, reinterpret_cast<void *>(&nTSCASCore::PartSubKindCode)},
+    {"nTSCASCore_PartIdCategoryMask", 0xb5fd30, 32, 0xd7d8cedd, reinterpret_cast<void *>(&nTSCASCore::PartIdCategoryMask)},
+    {"nTSCASCore_HasVertexIdElement", 0xcec420, 32, 0xc2ab817f, reinterpret_cast<void *>(&nTSCASCore::HasVertexIdElement)},
+    {"nTSCASCore_cTSCASBodyPartSystem_GetOrCreateRegionMaskMap", 0xcf2fd0, 32, 0x7e499941, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetOrCreateRegionMaskMap>()},
+    {"nTSCASCore_FillRegionMaskWeightsByUv", 0xce89b0, 32, 0xba9b2a80, reinterpret_cast<void *>(&nTSCASCore::FillRegionMaskWeightsByUv)},
+    {"nTSCASCore_FillRegionMaskWeightsByVertexId", 0xce8d90, 32, 0xa5cbfd72, reinterpret_cast<void *>(&nTSCASCore::FillRegionMaskWeightsByVertexId)},
+    // lane 261221at
+    {"nTSCASCore_ClassifySubset", 0xb5fdc0, 32, 0x8b87291b, reinterpret_cast<void *>(&nTSCASCore::ClassifySubset)},
+    {"nTSCASCore_cTSCASBodyPartSystem_GetOrCreatePartMaterial", 0xcef0d0, 32, 0xc0af406a, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetOrCreatePartMaterial>()},
+    // lane 261222h: the parts' meshes
+    {"nTSCASCore_cTSCASBodyPartSystem_GetOrLoadPartMesh", 0xcf04b0, 32, 0xa7063ede, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetOrLoadPartMesh>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_LoadPartMesh", 0xce4590, 32, 0x18c10ed1, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::LoadPartMesh>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_CollectBoneAdjusts", 0xcebca0, 32, 0xa0cf05f5, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::CollectBoneAdjusts>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_GetPartShape", 0xcf1670, 32, 0x43e071cb, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetPartShape>()},
+    {"nTSCASCore_PartShape_Load", 0xcf3520, 32, 0x68c5b583, MemberAddress<&nTSCASCore::PartShape::Load>()},
+    {"nTSCASCore_PartShape_MaterialOf", 0xcf1bd0, 32, 0xaefd5707, MemberAddress<&nTSCASCore::PartShape::MaterialOf>()},
+    {"nTSCASCore_AppendSubsetMaterials", 0xb5e330, 32, 0xa791431e, reinterpret_cast<void *>(&nTSCASCore::AppendSubsetMaterials)},
+    {"nTSCASCore_PartGeometryCache_Get", 0xd0aa50, 32, 0xb7098e84, MemberAddress<&nTSCASCore::PartGeometryCache::Get>()},
+    {"nTSCASCore_PartMaterialUserLess", 0xce0860, 32, 0x9598f9e0, MemberAddress<&nTSCASCore::PartMaterialUserLess::operator()>()},
+    {"nTSCASCore_PartMeshEntry_Destruct", 0xcdf640, 32, 0xc2146305, MemberAddress(&PartMeshEntryHook::Destruct)},
+    // lane 261222r: region masks and normals
+    {"nTSCASCore_cTSCASBodyPartSystem_LoadRegionMaskWeights", 0xce8850, 32, 0xd691852b, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::LoadRegionMaskWeights>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_GetRegionMask", 0xcf29b0, 32, 0x30c85e30, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetRegionMask>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_RecomputeNormals", 0xce7430, 32, 0xe9a4dfca, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::RecomputeNormals>()},
+    // lane 261222v: part modifiers
+    {"nTSCASCore_cTSCASBodyPartSystem_LoadModifierOffsetsByVertexId", 0xce6ba0, 32, 0x8c43bdfd, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::LoadModifierOffsetsByVertexId>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_LoadModifierOffsetsByUv", 0xce5cf0, 32, 0x92fb8271, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::LoadModifierOffsetsByUv>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_ApplyModifier", 0xce1280, 32, 0x2a618063, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::ApplyModifier>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_ChangeModifierWeight", 0xce1150, 32, 0xa00d9789, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::ChangeModifierWeight>()},
+    // lane 261222y: part modifier lookup
+    {"nTSCASCore_cTSCASBodyPartSystem_LoadModifierOffsets", 0xce5bf0, 32, 0xc3c72772, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::LoadModifierOffsets>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_GetOrLoadPartModifier", 0xcf07a0, 32, 0xb8d0820f, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::GetOrLoadPartModifier>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_ChangeNamedModifierWeight", 0xce1550, 32, 0x3f624a79, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::ChangeNamedModifierWeight>()},
+    {"nTSCASCore_cTSCASBodyPartSystem_RaiseRegion", 0xce1600, 32, 0x656f5228, MemberAddress<&nTSCASCore::cTSCASBodyPartSystem::RaiseRegion>()},
+    // lane 261224c: helpers the image's 0xb5c300 still calls
+    {"nTSCASCore_ParseModifierText", 0xb5ebe0, 32, 0x1f75fc40, reinterpret_cast<void *>(&nTSCASCore::ParseModifierText)},
+    {"nTSCASCore_FormatModifierText", 0xb5f0b0, 32, 0xc56a466f, reinterpret_cast<void *>(&nTSCASCore::FormatModifierText)},
+    // Reached only from an unwind funclet of the constructor (ours, so it never runs), but it stores the name map's table: what
+    // the deleting destructor 0xce0920 is trapped under.
+    {"nTSCASCore_cNameMap_dtor", 0xcdf930, 7, 0x67497de0, MemberAddress(&NameMapHook::Destruct)},
+    // lane 261224s: a helper the image's 0x739b9d still calls
+    {"nTSCASCore_DefaultGeneGuid", 0xb5e990, 32, 0xc9c9881f, reinterpret_cast<void *>(&nTSCASCore::DefaultGeneGuid)},
 };
 REGISTER_HOOKS(kHooks);
 

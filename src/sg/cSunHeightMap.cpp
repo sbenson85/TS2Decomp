@@ -1,6 +1,7 @@
 // nTSSG::cSunHeightMap (lane 261108i, scenegraph LG5): the sun height map's constructor, sizing, the grid builders the
 // lighting manager's light-map pass (0x2e4300) runs over the world DB, and the shadow sweeps. See the header.
 #include "sg/cSunHeightMap.h"
+#include "sg/RoofFaces.h"
 
 #include "compgeom/ConvexMath.h"
 #include "game/original.h"
@@ -12,10 +13,13 @@
 #include "world/WorldHeights.h"
 #include "world/WorldIterators.h"
 #include "world/WorldTileMath.h"
+#include "world/cBaseDiagonalRoof.h" // OrderRoofCorners
 #include "world/cWorldDB.h"
 
 #include <algorithm>
 #include <new>
+#include "world/cPartitionManager.h"
+#include "world/cWorldRoof.h"
 
 namespace {
 
@@ -32,6 +36,7 @@ using nGZCompGeom::convex::X87Pick;
 using nTSWorld::cIWorldDB;
 using nTSWorld::WorldPoint;
 using nTSWorld::WorldTile;
+using nTSWorld::WallSegment;
 
 constexpr float kBias = 12582912.0f; // 1.5 * 2^23: adding it leaves round-to-nearest-even in the low mantissa bits
 constexpr uint32_t kBiasBits = 0x4b400000u;
@@ -82,42 +87,21 @@ double ElevationAt(cIWorldDB *db, int32_t x, int32_t y, int32_t level)
 }
 
 // Roof kinds (the record's +0x20): not rendered (15), and the diagonal kinds 10-21 by the original's table. Not ours yet.
-bool RoofKindSkipped(int32_t kind) { return OriginalFunction<bool(__cdecl *)(int32_t), 0x7e1d90>()(kind); }
-bool RoofKindDiagonal(int32_t kind) { return OriginalFunction<bool(__cdecl *)(int32_t), 0x7e17e0>()(kind); }
-// A diagonal roof's footprint as the four turned corners. Not ours yet.
+bool RoofKindSkipped(int32_t kind) { return nTSSG::RoofKindIsGreenhouse(kind); } // 0x7e1d90, ours
+bool RoofKindDiagonal(int32_t kind) { return nTSSG::RoofKindIsDiagonal(static_cast<uint32_t>(kind)); } // 0x7e17e0, ours
+// A diagonal roof's footprint: its two corners written out in order (0x7df5a0, ours: nTSWorld::OrderRoofCorners).
 void RoofDiamond(const float *min, const float *max, float *o0, float *o1, float *o2, float *o3)
 {
-    OriginalFunction<void(__cdecl *)(const float *, const float *, float *, float *, float *, float *), 0x7df5a0>()(
-        min, max, o0, o1, o2, o3);
+    nTSWorld::OrderRoofCorners(min, max, o0, o1, o2, o3);
 }
-// Whether a wall raises its top by 0.75 (its tiles' sides, through the cached world DB's slots 71 and 58). Not ours yet.
-bool WallRaised(const void *wall) { return OriginalFunction<bool(__cdecl *)(const void *), 0x7e2050>()(wall); }
-
-// The roofs object's ids (slot 28 fills it; allocator-service storage).
-struct IdList : ServiceBlockVector {
-    IdList() { mFirst = mLast = mEnd = nullptr; }
-    ~IdList() { FreeBlock(); }
-    uint32_t Count() const
-    {
-        return static_cast<uint32_t>(static_cast<const uint32_t *>(mLast) - static_cast<const uint32_t *>(mFirst));
-    }
-    uint32_t At(uint32_t i) const { return static_cast<const uint32_t *>(mFirst)[i]; }
-};
+// Whether a wall raises its top by 0.75: both its ends are on a deck foundation.
+bool WallRaised(const void *wall) { return worldheights::SegmentOnDeckFoundation(static_cast<const float *>(wall)); }
 
 // A roof's height at a position (slot 30, on the x87 stack).
-float RoofHeight(void *roofs, uint32_t id, float x, float y, int32_t level)
+float RoofHeight(nTSWorld::cIWorldRoof *roofs, uint32_t id, float x, float y, int32_t level)
 {
-    // receiver: the world DB's roofs object (slot 36)
-    return static_cast<float>(RawSlot<30, double>(roofs, id, x, y, level, 1));
+    return roofs->RoofHeightAt(static_cast<int32_t>(id), x, y, level, true);
 }
-
-// A wall record (partitions slot 56): its two ends, each x, y and level.
-struct WallRecord {
-    float x0, y0;
-    int32_t level0;
-    float x1, y1;
-    int32_t level1;
-};
 
 } // namespace
 
@@ -125,7 +109,7 @@ namespace nTSSG {
 
 cSunHeightMap::cSunHeightMap()
     : mWidth(0), mHeight(0), mCell(0.0f), mScale(0.0f), mFill(-1000.0f), mFlat(0), mBlendScale(1.0f),
-      mField50(0.7f), mField54(50.0f)
+      mUnidentified50(0.7f), mUnidentified54(50.0f)
 {
 }
 
@@ -401,23 +385,22 @@ void __cdecl cSunHeightMap::AddAwnings(cSunHeightMap *map, cIWorldDB *db, int32_
 
 void __cdecl cSunHeightMap::AddRoofs(cSunHeightMap *map, cIWorldDB *db, int32_t n)
 {
-    void *roofs = db->GetRoofs();
+    auto *const roofs = static_cast<nTSWorld::cIWorldRoof *>(db->GetRoofs());
     const float cell = CellSize(db, n);
     const float fn = static_cast<float>(n);
-    IdList ids;
-    RawSlot<28>(roofs, static_cast<ServiceBlockVector *>(&ids)); // receiver: the roofs object; the ids of every roof
-    for (uint32_t i = 0; i < ids.Count(); ++i) {
-        // receiver: the roofs object; the roof's record
-        const uint8_t *record = static_cast<const uint8_t *>(RawSlot<25, void *>(roofs, ids.At(i)));
-        const float *min = reinterpret_cast<const float *>(record + 8);
-        const float *max = reinterpret_cast<const float *>(record + 0x14);
-        const int32_t level = *reinterpret_cast<const int32_t *>(record + 0x10);
-        const int32_t kind = *reinterpret_cast<const int32_t *>(record + 0x20);
+    nTSWorld::RoofIds ids;
+    roofs->GetAllRoofIds(&ids);
+    for (uint32_t i = 0; i < ids.size(); ++i) {
+        const nTSWorld::tRoofObject *const record = roofs->GetRoof(static_cast<int32_t>(ids[i]));
+        const float *min = &record->mX0; // corner 0's x and y; corner 1's are `max`
+        const float *max = &record->mX1;
+        const int32_t level = static_cast<int32_t>(record->mLevel);
+        const int32_t kind = record->mType;
         if (RoofKindSkipped(kind)) continue;
         if (RoofKindDiagonal(kind)) {
             float o0, o1, o2, o3;
             RoofDiamond(min, max, &o0, &o1, &o2, &o3);
-            const int32_t kindNow = *reinterpret_cast<const int32_t *>(record + 0x20);
+            const int32_t kindNow = record->mType;
             if (kindNow == 0x15 || kindNow == 0x14 || kindNow == 0x13) {
                 o3 = SubS(o3, 0.5f);
                 o1 = AddS(o1, 0.5f);
@@ -434,10 +417,10 @@ void __cdecl cSunHeightMap::AddRoofs(cSunHeightMap *map, cIWorldDB *db, int32_t 
                 for (int32_t r = t.y * n; r < (t.y + 1) * n; ++r) {
                     const float y = MulS(static_cast<float>(r), cell);
                     for (int32_t c = t.x * n; c < (t.x + 1) * n; ++c) {
-                        const int32_t lvl = *reinterpret_cast<const int32_t *>(record + 0x10);
+                        const int32_t lvl = static_cast<int32_t>(record->mLevel);
                         float *values = map->mValues.data();
                         const int32_t at = map->mWidth * r + c;
-                        values[at] = RoofHeight(roofs, ids.At(i), MulS(static_cast<float>(c), cell), y, lvl);
+                        values[at] = RoofHeight(roofs, ids[i], MulS(static_cast<float>(c), cell), y, lvl);
                     }
                 }
             }
@@ -449,10 +432,10 @@ void __cdecl cSunHeightMap::AddRoofs(cSunHeightMap *map, cIWorldDB *db, int32_t 
             for (int32_t r = y0; r < y1; ++r) {
                 const float y = MulS(static_cast<float>(r), cell);
                 for (int32_t c = x0; c < x1; ++c) {
-                    const int32_t lvl = *reinterpret_cast<const int32_t *>(record + 0x10);
+                    const int32_t lvl = static_cast<int32_t>(record->mLevel);
                     float *values = map->mValues.data();
                     const int32_t at = map->mWidth * r + c;
-                    values[at] = RoofHeight(roofs, ids.At(i), MulS(static_cast<float>(c), cell), y, lvl);
+                    values[at] = RoofHeight(roofs, ids[i], MulS(static_cast<float>(c), cell), y, lvl);
                 }
             }
         }
@@ -462,47 +445,45 @@ void __cdecl cSunHeightMap::AddRoofs(cSunHeightMap *map, cIWorldDB *db, int32_t 
 void __cdecl cSunHeightMap::AddWalls(cSunHeightMap *map, cIWorldDB *db, int32_t n, const float *dir)
 {
     (void)db->GetTileSize(); // read and dropped
-    void *walls = db->GetPartitions();
-    void *roofs = db->GetRoofs();
+    auto *const walls = static_cast<nTSWorld::cIPartitionManager *>(db->GetPartitions());
+    auto *const roofs = static_cast<nTSWorld::cIWorldRoof *>(db->GetRoofs());
     const int32_t maxLevel = db->GetMaxLevel();
-    const int32_t count = static_cast<int32_t>(RawSlot<55>(walls)); // receiver: the partitions object; the wall count
+    const int32_t count = static_cast<int32_t>(walls->SegmentCount());
     for (int32_t index = 0; index < count; ++index) {
-        WallRecord wall;
-        RawSlot<56>(walls, &wall, index); // receiver: the partitions object; wall `index` copied out
-        if (wall.level0 < 0) continue;
-        const int32_t rx0 = Round(wall.x0), ry0 = Round(wall.y0), rx1 = Round(wall.x1), ry1 = Round(wall.y1);
-        uint32_t id = RawSlot<50>(walls, &wall); // receiver: the partitions object; the wall's catalog id
-        const bool id12d = worldcatalog::IdIs12d(&id);
+        const WallSegment wall = walls->GetSegment(static_cast<uint32_t>(index));
+        if (wall.from.level < 0) continue;
+        const int32_t rx0 = Round(wall.from.x), ry0 = Round(wall.from.y), rx1 = Round(wall.to.x), ry1 = Round(wall.to.y);
+        uint32_t id = walls->GetWallId(&wall); // the wall's catalog id
+        const bool id12d = worldcatalog::IsFenceId(&id);
         const bool fence = worldcatalog::IsKind3(&id) || id12d; // kind 3 or the 0x12d id: tops follow the partition
         const bool kindWall = worldcatalog::IsKind1Or3(&id) || worldcatalog::IsKind2(&id);
         float v0, v1;
         if (kindWall && !fence) {
             float base = 0.0f;
-            if (!worldcatalog::ProductFlag10(&id)) base = worldcatalog::PartitionValue(&id);
-            v0 = static_cast<float>(AddMem87(ElevationAt(db, rx0, ry0, wall.level0), base));
-            v1 = static_cast<float>(AddMem87(ElevationAt(db, rx1, ry1, wall.level1), base));
-        } else if (wall.level0 < maxLevel) {
-            const WorldPoint p0{static_cast<float>(rx0), static_cast<float>(ry0), wall.level0};
-            if (RawSlot<37, bool>(roofs, &p0)) // receiver: the roofs object; a roof over the point
-                // receiver: the roofs object; the roof's underside at the point (x87)
-                v0 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &p0, 1) - 0.25));
+            if (!worldcatalog::FenceHasNoSunHeight(&id)) base = worldcatalog::FenceRegionHeight(&id);
+            v0 = static_cast<float>(AddMem87(ElevationAt(db, rx0, ry0, wall.from.level), base));
+            v1 = static_cast<float>(AddMem87(ElevationAt(db, rx1, ry1, wall.to.level), base));
+        } else if (wall.from.level < maxLevel) {
+            const WorldPoint p0{static_cast<float>(rx0), static_cast<float>(ry0), wall.from.level};
+            if (roofs->IsOnAnyGableEnd(&p0)) // a roof's gable end over the point: its underside there
+                v0 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&p0, true) - 0.25));
             else if (fence) {
                 const float raise = (!id12d && WallRaised(&wall)) ? 0.75f : 0.0f;
-                const float part = worldcatalog::PartitionValue(&id);
-                v0 = static_cast<float>(AddMem87(AddMem87(ElevationAt(db, rx0, ry0, wall.level0), part), raise));
+                const float part = worldcatalog::FenceRegionHeight(&id);
+                v0 = static_cast<float>(AddMem87(AddMem87(ElevationAt(db, rx0, ry0, wall.from.level), part), raise));
             } else
-                v0 = static_cast<float>(ElevationAt(db, rx0, ry0, wall.level0 + 1));
-            const WorldPoint p1{static_cast<float>(rx1), static_cast<float>(ry1), wall.level1};
-            if (RawSlot<37, bool>(roofs, &p1)) // receiver: the roofs object
-                v1 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &p1, 1) - 0.25)); // receiver: roofs
+                v0 = static_cast<float>(ElevationAt(db, rx0, ry0, wall.from.level + 1));
+            const WorldPoint p1{static_cast<float>(rx1), static_cast<float>(ry1), wall.to.level};
+            if (roofs->IsOnAnyGableEnd(&p1))
+                v1 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&p1, true) - 0.25));
             else if (fence)
                 v1 = v0;
             else
-                v1 = static_cast<float>(ElevationAt(db, rx1, ry1, wall.level1 + 1));
+                v1 = static_cast<float>(ElevationAt(db, rx1, ry1, wall.to.level + 1));
         } else {
             const float top = db->GetWallHeight();
-            v0 = static_cast<float>(AddMem87(ElevationAt(db, rx0, ry0, wall.level0), top));
-            v1 = static_cast<float>(AddMem87(ElevationAt(db, rx1, ry1, wall.level1), top));
+            v0 = static_cast<float>(AddMem87(ElevationAt(db, rx0, ry0, wall.from.level), top));
+            v1 = static_cast<float>(AddMem87(ElevationAt(db, rx1, ry1, wall.to.level), top));
         }
 
         // The line of cells from end 0 to end 1, in grid cells; t runs from half a step to one less half a step.

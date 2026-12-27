@@ -1,34 +1,39 @@
 // LoadUIScript and its window helpers (lane MD, foundations F5b): src/gz/LoadUIScript.h. Built for speed, as the game's.
-#include "rz/RZMessageServer.h"
 #include "gz/LoadUIScript.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
-#include "gz/cGZLegacyControl.h"          // cIGZWinProcHost
+#include "gz/cGZAny.h"
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cGZPropertyManager.h"        // cGZPropertyManagerString, cIGZPropertyManagerString
+#include "gz/cGZPropertySet.h"            // gzany:: type ids
 #include "gz/cGZScriptableControlSet.h"   // cIGZScriptableControlSet
 #include "gz/cGZUIScriptService.h"        // cIGZUIScriptService, cIGZUILegacyScriptService
+#include "gz/cGZWin.h"                    // cGZWin::kFlag*
 #include "gz/cGZWinMgrW32.h"              // cIGZWinMgr
-#include "gz/cGZPropertySet.h"       // gzany:: type ids
+#include "gz/cIBaseParser.h"              // nGZCommandParser::cIBaseParser
 #include "gz/cIGZAny.h"
 #include "gz/cIGZFrameWork.h"
+#include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZPropertySet.h"
 #include "gz/cIGZString.h"
-#include "ifaces/cIGZMessage2Standard.h"
+#include "gz/cIGZWin.h"
+#include "gz/cIGZWinBtn.h"
+#include "gz/cIGZWinProc.h"
+#include "gz/cIGZWinScrollbar2.h"
 #include "ifaces/cIGZMessageServer.h"
 #include "ifaces/cIGZPersistResourceManager.h"
+#include "ifaces/cIGZVariant.h"
 #include "ifaces/cIGZWin.h"
-#include "ifaces/cIGZWinScrollbar2.h"
+#include "ifaces/cITSCheatSystem.h"
 #include "misc/HexParse.h"
-#include "rz/RZMemory.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/cIGZVariant.h"
-#include "rz/cRZIniFile.h" // cRZIniStringHelpers::TrimBoth
+#include "rz/RZMessageServer.h"
+#include "rz/ServiceGetters.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/cRZIniFile.h"       // rzini::TrimBoth
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
-
-#include <intrin.h>
+#include "ui/cIGZWinGen.h"
+#include "ui/cIGZWinTextEdit.h"
 
 #include <cstdio>
 #include <new>
@@ -41,26 +46,7 @@ extern "C" __declspec(thread) int _Init_thread_epoch; // our CRT's statics epoch
 extern "C" void __cdecl _Init_thread_footer(int *target) noexcept;
 extern "C" void __cdecl _Init_thread_abort(int *target) noexcept;
 
-#pragma warning(disable : 4996) // sprintf, as the game calls it
-
 namespace {
-
-// ---- game words ----
-constexpr uint32_t kSettingsCell = 0x10fb348;  // EvaluateWindowCondition's settings face (a function-local static)
-constexpr uint32_t kSettingsGuard = 0x10fb34c; // its guard
-constexpr uint32_t kScreenWidthCell = 0x10fb340;
-constexpr uint32_t kScreenHeightCell = 0x10fb344;
-
-// ---- services ----
-constexpr uint32_t kSettingsId = 0x0ac1887e;  // the property manager
-constexpr uint32_t kSettingsIid = 0x6bb22f38; // its face whose slot 3 is the string-keyed property set
-constexpr uint32_t kResourceManagerId = 0x056b906e;
-constexpr uint32_t kResourceManagerIid = 0x656b8efc;
-
-// ---- interfaces asked of a script's windows ----
-constexpr uint32_t kButtonIid = 0x8810;        // cIGZWinBtn: slot 3 is its window
-constexpr uint32_t kTextEditIid = 0x231a1c57;  // cGZWinTextEdit's face: slot 5 its window, 95 / 96 attach scrollbars
-constexpr uint32_t kScrollbarIid = 0x4b42da53; // cIGZWinScrollbar2
 
 // ---- the script ----
 constexpr uint32_t kScriptGroup = 0xa99d8a11;
@@ -70,19 +56,12 @@ constexpr uint32_t kMinimumHeight = 0x300;
 constexpr uint32_t kFallbackWidth = 800;
 constexpr uint32_t kFallbackHeight = 600;
 
-// ---- window properties and flags ----
+// ---- window properties ----
 constexpr uint32_t kAnnounceProperty = 0x30000ef;
 constexpr uint32_t kVisibleCondition = 0x30000f0;
 constexpr uint32_t kEnabledCondition = 0x30000f1;
 constexpr uint32_t kShownCondition = 0x30000f2;
 constexpr uint32_t kNotifyProperty = 0x30000f3;
-constexpr uint32_t kVisibleFlag = 1;
-constexpr uint32_t kEnabledFlag = 2;
-constexpr uint32_t kButtonWindowFlag = 0x8000;
-
-// ---- win proc host slot 6's arguments ----
-constexpr uint32_t kWinProcHostMode = 4;
-constexpr uint32_t kWinProcHostModeArg = 0;
 
 // ---- scrollbars ----
 constexpr uint32_t kFirstScrollbarId = 0;
@@ -104,44 +83,38 @@ constexpr char kAndText[] = "and";
 constexpr char kOrText[] = "or";
 constexpr char kValueSeparator = ' ';
 
-ifaces::cIGZWin *Win(cIGZUnknown *window) { return As<ifaces::cIGZWin>(window); }
-cIGZFrameWork *Framework() { return static_cast<cIGZFrameWork *>(GetServiceObject()); }
+cIGZWin *Win(cIGZUnknown *window) { return static_cast<cIGZWin *>(window); }
 
-// The cached message server (0x9c5a89, an original callee nobody has replaced; cell 0x10f519c).
+// The cached message server (0x9c5a89, cell 0x10f519c).
 ifaces::cIGZMessageServer *MessageServer()
 {
     return As<ifaces::cIGZMessageServer>(GetCachedMessageServer());
 }
 
-// The cached cheat console (0xb38f10, an original callee; cell 0x10faf68). Its slot 3 is the converter whose slots parse
-// a text: 30 a bool (al), 31 a float (ST0), 32 a sint32, 33 a uint32.
-void *Console() { return OriginalFunction<void *(__cdecl *)(), 0xb38f10>()(); }
-
-// A cRZString on the stack (the game's vtable), destroyed at the end of its scope.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    LocalString(const char *data, uint32_t length)
-    {
-        s.Construct();
-        s.mString.assign(data, length);
-    }
-    explicit LocalString(const std::string &text) : LocalString(text.data(), uint32_t(text.size())) {}
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
-// A heap string of the game's class (refcount 0) holding a copy of `text`; null when the allocation fails.
-cRZString *NewString(const cRZString &text)
+// The cached cheat system (0xb38f10, cell 0x10faf68). Its GetCommandParser returns the command parser (cIBaseParser)
+// used to parse typed setting values (EvalBool, EvalFloat, EvalInt, EvalUint).
+ifaces::cITSCheatSystem *Console()
 {
-    auto *memory = static_cast<cRZString *>(::operator new(sizeof(cRZString), std::nothrow));
-    return memory ? memory->Construct(text, 0, 0xffffffffu) : nullptr;
+    return As<ifaces::cITSCheatSystem>(GetCachedCheatSystem());
 }
 
-void TrimBoth(cRZString &text) { reinterpret_cast<cRZIniStringHelpers *>(&text)->TrimBoth(); }
+nGZCommandParser::cIBaseParser *Parser(ifaces::cITSCheatSystem *console)
+{
+    return As<nGZCommandParser::cIBaseParser>(console->GetCommandParser());
+}
+
+const cIGZAny *ReadSetting(cIGZPropertyManagerString *settings, const char *name)
+{
+    GZServiceString key(name);
+    return static_cast<const cIGZAny *>(settings->GetPropertySet()->GetProperty(&key));
+}
+
+// A heap string of the game's class (refcount 0) holding a copy of `text`; null when the allocation fails.
+cIGZString *NewString(const cRZString &text)
+{
+    auto *memory = static_cast<cRZString *>(::operator new(sizeof(cRZString), std::nothrow));
+    return memory ? memory->Construct(text, 0, 0xffffffffu)->AsInterface() : nullptr;
+}
 
 // The cRZString helper 0x1ad622's split (as src/ts/DynamicLibraryList.size.cpp): the text before the first `delimiter`
 // into `head`, removed from `text` with the delimiter; without one, all of `text` moves to `head` (head cleared, then
@@ -158,14 +131,14 @@ void SplitAt(std::string &text, char delimiter, std::string &head)
     text.erase(0, at + 1);
 }
 
-// A standard message from RZMemory (0x2c bytes, constructed), counted when the allocation worked and used untested
-// (a failed allocation faults on the first call, as the original); released at the end of the scope.
+// A standard message from RZMemory (0x2c bytes, constructed; operator new is noexcept). Counted when allocated and
+// released at scope exit; callers dereference m directly (a failed allocation faults on the first call, matching the
+// original at 0xb41f95..0xb41fb8).
 struct Message {
-    ifaces::cIGZMessage2Standard *m = nullptr;
+    cIGZMessage2Standard *m = nullptr;
     Message()
     {
-        if (void *memory = RZMemory::Malloc(cRZMessage2Standard::kSize))
-            m = reinterpret_cast<ifaces::cIGZMessage2Standard *>(static_cast<cRZMessage2Standard *>(memory)->Construct());
+        m = new cRZMessage2Standard;
         if (m) m->AddRef();
     }
     ~Message()
@@ -184,77 +157,80 @@ template <class T> struct Held {
     ~Held() { Clear(); }
     void Clear()
     {
-        if (p) reinterpret_cast<cIGZUnknown *>(p)->Release();
+        if (T *old = p) {
+            p = nullptr;
+            old->Release();
+        }
     }
-    void **Out() { return reinterpret_cast<void **>(&p); }
+    bool Query(cIGZUnknown *source, uint32_t iid)
+    {
+        void *raw = nullptr;
+        const bool ok = source->QueryInterface(iid, &raw);
+        p = static_cast<T *>(raw);
+        return ok;
+    }
+    bool AcquireService(uint32_t serviceId, uint32_t iid)
+    {
+        cIGZFrameWork *framework = RZFramework();
+        if (!framework) return false;
+        void *raw = nullptr;
+        const bool ok = framework->GetSystemService(serviceId, iid, &raw);
+        p = static_cast<T *>(raw);
+        return ok;
+    }
+    bool ReadProperty(cIGZUnknown *window, uint32_t propertyId)
+    {
+        return Win(window)->GetProperty(propertyId, &p);
+    }
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
 };
 
-// The settings face, a function-local static of the game's (cell and guard in the game's storage, the thread's epoch
-// our CRT's): asked of the framework once (the reference handed back at once, so the static holds none).
-void *Settings()
+// The settings manager, a function-local static of the game's (cell 0x10fb348 and guard 0x10fb34c as owned statics,
+// the thread's epoch our CRT's): asked of the framework once (the reference handed back at once, so the static holds
+// none).
+cIGZPropertyManagerString *Settings()
 {
-    int *guard = GameAddressOpaque<int>(kSettingsGuard); // opaque: ICE with the constant form (game.h)
-    void **settings = GameAddress<void *>(kSettingsCell);
-    if (*guard > _Init_thread_epoch) {
-        _Init_thread_header(guard);
-        if (*guard == -1) {
+    int &guard = ts2_rva_10fb34c;
+    cIGZPropertyManagerString *&settings = ts2_rva_10fb348;
+    if (guard > _Init_thread_epoch) {
+        _Init_thread_header(&guard);
+        if (guard == -1) {
             try {
-                Held<cIGZUnknown> service;
-                if (cIGZFrameWork *framework = Framework()) framework->GetSystemService(kSettingsId, kSettingsIid, service.Out());
-                *settings = service.p;
+                Held<cIGZPropertyManagerString> service;
+                service.AcquireService(cGZPropertyManagerString::kServiceId, cIGZPropertyManagerString::kIid);
+                settings = service.p;
             } catch (...) {
-                _Init_thread_abort(guard);
+                _Init_thread_abort(&guard);
                 throw;
             }
-            _Init_thread_footer(guard);
+            _Init_thread_footer(&guard);
         }
     }
-    return *settings;
+    return settings;
 }
-
-// The payload view of a cIGZAny value (vtable, then the value).
-struct AnyValue {
-    const void *mVTable;
-    union {
-        uint32_t mUint32;
-        int32_t mSint32;
-        uint8_t mBoolean;
-        float mFloat32;
-        cIGZString *mString;
-    };
-};
 
 // One term "name=value" (or "!=") against a setting: the value parsed as the setting's type and compared. False in
 // `known` for a type it cannot compare.
-bool CompareSetting(const cIGZAny *setting, const cRZString &value, void *console, bool *known)
+bool CompareSetting(const cIGZAny *setting, const cRZString &value, ifaces::cITSCheatSystem *console, bool *known)
 {
-    const auto *any = reinterpret_cast<const AnyValue *>(setting);
     *known = true;
     switch (setting->GetType()) {
     case gzany::kTypeString: {
-        cIGZString *text = any->mString;
+        cIGZString *text = static_cast<const gz::AnyString *>(setting)->mString;
         const uint32_t length = text->Strlen();
-        LocalString copy(text->Data(), length);
-        return value.IsEqualForward(*copy.s.AsInterface(), false);
+        cRZString copy(text->Data(), length);
+        return value.IsEqual(*copy.AsInterface(), false);
     }
-    case gzany::kTypeSint32: {
-        void *converter = RawSlot<3, void *>(console);
-        return RawSlot<32, int32_t>(converter, value.ToChar()) == any->mSint32;
-    }
-    case gzany::kTypeUint32: {
-        void *converter = RawSlot<3, void *>(console);
-        return RawSlot<33, uint32_t>(converter, value.ToChar()) == any->mUint32;
-    }
-    case gzany::kTypeBoolean: {
-        void *converter = RawSlot<3, void *>(console);
-        return RawSlot<30, uint8_t>(converter, value.ToChar()) == any->mBoolean;
-    }
-    case gzany::kTypeFloat32: {
-        void *converter = RawSlot<3, void *>(console);
-        return RawSlot<31, float>(converter, value.ToChar()) == any->mFloat32;
-    }
+    case gzany::kTypeSint32:
+        return Parser(console)->EvalInt(value.ToChar()) == static_cast<const gz::AnySint32 *>(setting)->mValue;
+    case gzany::kTypeUint32:
+        return Parser(console)->EvalUint(value.ToChar()) == static_cast<const gz::AnyUint32 *>(setting)->mValue;
+    case gzany::kTypeBoolean:
+        return uint8_t(Parser(console)->EvalBool(value.ToChar())) ==
+               static_cast<const gz::AnyBoolean *>(setting)->mValue;
+    case gzany::kTypeFloat32:
+        return Parser(console)->EvalFloat(value.ToChar()) == static_cast<const gz::AnyFloat32 *>(setting)->mValue;
     default:
         *known = false;
         return false;
@@ -270,8 +246,8 @@ bool AskServer(const cRZString &name, const cRZString &value, bool *sent)
     Message message;
     message.m->SetType(kAskConditionMessage);
     message.m->SetData1(0);
-    message.m->SetExtra(NewString(name));
-    message.m->SetObject(NewString(value));
+    message.m->SetString(NewString(name));
+    message.m->SetIGZUnknown(NewString(value));
     if (!MessageServer()->MessageSend(message.m)) {
         *sent = false;
         return false;
@@ -280,66 +256,61 @@ bool AskServer(const cRZString &name, const cRZString &value, bool *sent)
 }
 
 // The condition text evaluated into *out (EvaluateWindowCondition after the property was found).
-bool EvaluateText(cIGZVariant *property, uint8_t *out)
+bool EvaluateText(ifaces::cIGZVariant *property, uint8_t *out)
 {
-    LocalString text;
-    property->GetValString(*text.s.AsInterface(), 0, kValueSeparator);
-    void *const console = Console();
-    void *const settings = Settings();
+    cRZString text;
+    property->TextOf(text.AsInterface(), 0, kValueSeparator);
+    ifaces::cITSCheatSystem *const console = Console();
+    cIGZPropertyManagerString *const settings = Settings();
     if (!console || !settings) return false;
 
     std::vector<std::string> terms;
-    while (!text.s.mString.empty()) {
+    while (!text.mString.empty()) {
         std::string term;
-        SplitAt(text.s.mString, kTermSeparator, term);
+        SplitAt(text.mString, kTermSeparator, term);
         terms.push_back(std::move(term));
     }
 
-    LocalString joiner;
+    cRZString joiner;
     for (const std::string &term : terms) {
-        LocalString value(term);
-        LocalString name;
+        cRZString value(term);
+        cRZString name;
         bool negate = false;
-        const uint32_t length = value.s.Strlen();
-        if (value.s.mString.find(kNotEqualText, 0) < length) {
+        if (value.mString.find(kNotEqualText, 0) != std::string::npos) {
             negate = true;
-            SplitAt(value.s.mString, kNotEqualMark, name.s.mString);
-            value.s.Erase(0, 1); // the '=' after the '!'
-        } else if (value.s.mString.find(kEqualText, 0) < length) {
-            SplitAt(value.s.mString, kEqualMark, name.s.mString);
+            SplitAt(value.mString, kNotEqualMark, name.mString);
+            value.Erase(0, 1); // the '=' after the '!'
+        } else if (value.mString.find(kEqualText, 0) != std::string::npos) {
+            SplitAt(value.mString, kEqualMark, name.mString);
         } else {
-            joiner.s.mString.assign(value.s.mString.data(), value.s.mString.size());
-            TrimBoth(joiner.s);
+            joiner.mString.assign(value.mString.data(), value.mString.size());
+            rzini::TrimBoth(joiner);
             continue;
         }
-        TrimBoth(name.s);
-        TrimBoth(value.s);
+        rzini::TrimBoth(name);
+        rzini::TrimBoth(value);
 
         bool equal = false;
         bool known = false;
         {
-            GZServiceString key(name.s.ToChar());
-            known = RawSlot<3, cIGZPropertySetT<cKeyStringTraits> *>(settings)->HasProperty(&key);
+            GZServiceString key(name.ToChar());
+            known = settings->GetPropertySet()->HasProperty(&key);
         }
         if (known) {
-            const cIGZAny *setting;
-            {
-                GZServiceString key(name.s.ToChar());
-                setting = static_cast<const cIGZAny *>(RawSlot<3, cIGZPropertySetT<cKeyStringTraits> *>(settings)->GetProperty(&key));
-            }
-            equal = CompareSetting(setting, value.s, console, &known);
+            const cIGZAny *setting = ReadSetting(settings, name.ToChar());
+            equal = CompareSetting(setting, value, console, &known);
             if (!known) return false;
         } else {
             bool sent = true;
-            equal = AskServer(name.s, value.s, &sent);
+            equal = AskServer(name, value, &sent);
             if (!sent) return false;
         }
         const uint8_t result = negate ? !equal : equal;
-        if (joiner.s.mString.empty())
+        if (joiner.mString.empty())
             *out = result;
-        else if (joiner.s.IsEqual(kAndText, false))
+        else if (joiner.IsEqual(kAndText, false))
             *out &= result;
-        else if (joiner.s.IsEqual(kOrText, false))
+        else if (joiner.IsEqual(kOrText, false))
             *out |= result;
         else
             return false;
@@ -348,82 +319,85 @@ bool EvaluateText(cIGZVariant *property, uint8_t *out)
 }
 
 // Sends the window's notify text (message kNotifyMessage: the text as the message's string, the window as its object).
-void SendNotify(cIGZVariant *property, cIGZUnknown *window)
+void SendNotify(ifaces::cIGZVariant *property, cIGZUnknown *window)
 {
-    LocalString text;
-    property->GetValString(*text.s.AsInterface(), 0, kValueSeparator);
+    cRZString text;
+    property->TextOf(text.AsInterface(), 0, kValueSeparator);
     Message message;
     message.m->SetType(kNotifyMessage);
-    message.m->SetExtra(NewString(text.s));
-    message.m->SetObject(window);
+    message.m->SetString(NewString(text));
+    message.m->SetIGZUnknown(window);
     MessageServer()->MessageSend(message.m);
 }
 
-// A text edit's two scrollbars (ids 0 and 1 under its window) attached by their orientation: vertical through slot 95,
-// any other through slot 96.
-void AttachScrollbars(void *textEdit)
+// A text edit's two scrollbars (ids 0 and 1 under its window) attached by their orientation: vertical via
+// SetExternalVScrollbar, horizontal via SetExternalHScrollbar.
+void AttachScrollbars(cIGZWinTextEdit *textEdit)
 {
-    Held<ifaces::cIGZWinScrollbar2> scrollbar;
+    Held<cIGZWinScrollbar2> scrollbar;
     for (uint32_t id = kFirstScrollbarId; id <= kSecondScrollbarId; ++id) {
-        auto *window = As<ifaces::cIGZWin>(RawSlot<5, void *>(textEdit));
-        if (ifaces::cIGZWinScrollbar2 *old = scrollbar.p) {
-            scrollbar.p = nullptr;
-            reinterpret_cast<cIGZUnknown *>(old)->Release();
-        }
-        if (!window->GetChildInterface(id, kScrollbarIid, scrollbar.Out())) continue;
-        uint32_t orientation;
-        if (!scrollbar.p->GetOrientation(&orientation)) continue;
+        auto *window = As<ifaces::cIGZWin>(textEdit->GetWindow());
+        scrollbar.Clear();
+        void *raw = nullptr;
+        const bool ok = window->GetChildInterface(id, cIGZWinScrollbar2::kIID, &raw);
+        scrollbar.p = static_cast<cIGZWinScrollbar2 *>(raw);
+        if (!ok) continue;
+        uint32_t orientation = 0;
+        if (!scrollbar.p->GetVertical(&orientation)) continue;
         if (orientation == kVertical)
-            RawSlot<95>(textEdit, scrollbar.p);
+            textEdit->SetExternalVScrollbar(scrollbar.p);
         else
-            RawSlot<96>(textEdit, scrollbar.p);
+            textEdit->SetExternalHScrollbar(scrollbar.p);
     }
 }
 
-// A script window made ready for the UI by its kind: a win proc host's slot 6 (4, 0); a button's window keeps no flag
-// 0x8000; a text edit gets its scrollbars. Returns the win proc host (counted) or null.
-cIGZWinProcHost *PrepareWindow(cIGZUnknown *window)
+// A script window made ready for the UI by its kind: a generic window clears kFlagDefaultKeys; a button's window clears
+// kFlagCanFocus; a text edit attaches its scrollbars. Returns the cIGZWinGen face (counted) so LoadUIScript keeps it
+// alive across condition evaluation and announce, matching the original's release order (0xb42001).
+cIGZWinGen *PrepareWindow(cIGZUnknown *window)
 {
-    cIGZWinProcHost *host = nullptr;
-    if (window->QueryInterface(cIGZWinProcHost::kIID, reinterpret_cast<void **>(&host))) {
-        RawSlot<6>(host, kWinProcHostMode, kWinProcHostModeArg);
-        return host;
+    void *rawGen = nullptr;
+    const bool isGen = window->QueryInterface(cIGZWinGen::kIID, &rawGen);
+    auto *gen = static_cast<cIGZWinGen *>(rawGen);
+    if (isGen) {
+        gen->SetGenFlag(cIGZWinGen::kFlagDefaultKeys, false);
+        return gen;
     }
-    Held<cIGZUnknown> button;
-    if (window->QueryInterface(kButtonIid, button.Out())) {
-        As<ifaces::cIGZWin>(RawSlot<3, void *>(button.p))->SetFlag(kButtonWindowFlag, 0);
-        return host;
+    Held<cIGZWinBtn> button;
+    if (button.Query(window, cIGZWinBtn::kIID)) {
+        button.p->GetWindow()->SetFlag(cGZWin::kFlagCanFocus, 0);
+        return nullptr;
     }
-    Held<cIGZUnknown> textEdit;
-    if (window->QueryInterface(kTextEditIid, textEdit.Out())) AttachScrollbars(textEdit.p);
-    return host;
+    Held<cIGZWinTextEdit> textEdit;
+    if (textEdit.Query(window, cIGZWinTextEdit::kIID)) AttachScrollbars(textEdit.p);
+    return nullptr;
 }
 
 } // namespace
 
-bool __cdecl EvaluateWindowCondition(uint32_t propertyId, cIGZUnknown *window, bool *out)
+bool __cdecl EvaluateWindowCondition(uint32_t propertyId, cIGZUnknown *window, uint8_t *out)
 {
     if (!window) return false;
-    Held<cIGZVariant> property;
-    if (!Win(window)->GetProperty(propertyId, property.Out())) return false;
-    return EvaluateText(property.p, reinterpret_cast<uint8_t *>(out));
+    Held<ifaces::cIGZVariant> property;
+    if (!property.ReadProperty(window, propertyId)) return false;
+    return EvaluateText(property.p, out);
 }
 
 bool __cdecl ApplyScriptConditions(cIGZUnknown *window)
 {
     if (!window) return false;
     bool applied = false;
-    bool condition = false;
+    uint8_t condition = 0;
     if (EvaluateWindowCondition(kVisibleCondition, window, &condition)) {
-        Win(window)->SetFlag(kVisibleFlag, condition);
+        Win(window)->SetFlag(cGZWin::kFlagVisible, condition);
         applied = true;
     }
     if (EvaluateWindowCondition(kEnabledCondition, window, &condition)) {
-        Win(window)->SetFlag(kEnabledFlag, condition);
+        Win(window)->SetFlag(cGZWin::kFlagEnabled, condition);
         applied = true;
     }
-    Held<cIGZVariant> notify;
-    if (Win(window)->GetProperty(kNotifyProperty, notify.Out())) {
+    Held<ifaces::cIGZVariant> notify;
+    if (notify.ReadProperty(window, kNotifyProperty)) {
         applied = true;
         SendNotify(notify.p, window);
     }
@@ -433,13 +407,13 @@ bool __cdecl ApplyScriptConditions(cIGZUnknown *window)
 void __cdecl UpdateScriptScreenSize()
 {
     Held<cIGZWinMgr> manager;
-    if (cIGZFrameWork *framework = Framework())
-        framework->GetSystemService(cGZWinMgrW32::kServiceId, cIGZWinMgr::kIid, manager.Out());
+    manager.AcquireService(cGZWinMgrW32::kServiceId, cIGZWinMgr::kIid);
     if (!manager.p) return;
-    ifaces::cIGZWin *main = As<ifaces::cIGZWin>(manager.p->GetMainWindow());
+    cIGZWin *main = Win(manager.p->GetMainWindow());
     if (!main) return;
-    uint32_t &width = *GameAddress<uint32_t>(kScreenWidthCell);
-    uint32_t &height = *GameAddress<uint32_t>(kScreenHeightCell);
+    uint32_t &width = ts2_rva_10fb340;
+    uint32_t &height = ts2_rva_10fb344;
+    // Unsigned compare matches original 0xb42a1d/0xb42a32 (negative sizes wrap above the minimum).
     width = uint32_t(main->GetWidth());
     height = uint32_t(main->GetHeight());
     if (width < kMinimumWidth || height < kMinimumHeight) {
@@ -448,29 +422,27 @@ void __cdecl UpdateScriptScreenSize()
     }
 }
 
-bool __cdecl LoadUIScript(uint32_t instance, uint32_t scriptArg, cIGZUnknown *winProc, cIGZScriptableControlSet **out,
-                          bool screenSized)
+bool __cdecl LoadUIScript(uint32_t instance, cIGZUnknown *scriptArg, cIGZWinProc *winProc,
+                          cIGZScriptableControlSet **out, bool screenSized)
 {
     Held<cIGZUIScriptService> service;
-    if (cIGZFrameWork *framework = Framework())
-        framework->GetSystemService(cGZUIScriptService::kServiceId, cIGZUIScriptService::kIID, service.Out());
+    service.AcquireService(cGZUIScriptService::kServiceId, cIGZUIScriptService::kIID);
     if (!service.p) return false;
     Held<cIGZUILegacyScriptService> legacy;
-    if (!service.p->QueryInterface(cIGZUILegacyScriptService::kIID, legacy.Out())) return false;
+    if (!legacy.Query(service.p, cIGZUILegacyScriptService::kIID)) return false;
     legacy.p->PushNewScript(scriptArg);
     legacy.p->SetCompilerArgument(nullptr);
 
     cGZPersistResourceKey key = {0, kScriptGroup, instance, 0};
     if (screenSized) {
         Held<ifaces::cIGZPersistResourceManager> manager;
-        if (cIGZFrameWork *framework = Framework())
-            framework->GetSystemService(kResourceManagerId, kResourceManagerIid, manager.Out());
+        manager.AcquireService(kPersistResourceManagerService, kPersistResourceManagerIid);
         if (manager.p) {
-            const uint32_t *width = GameAddress<uint32_t>(kScreenWidthCell);
-            const uint32_t *height = GameAddress<uint32_t>(kScreenHeightCell);
-            if (!*height || !*width) UpdateScriptScreenSize();
+            const uint32_t &width = ts2_rva_10fb340;
+            const uint32_t &height = ts2_rva_10fb344;
+            if (!height || !width) UpdateScriptScreenSize();
             char text[0x48];
-            std::sprintf(text, kScreenGroupFormat, *width, *height);
+            std::snprintf(text, sizeof(text), kScreenGroupFormat, width, height);
             key.group = hexparse::ParseHex32(text);
             if (!manager.p->TestForKey(&key)) key.group = kScriptGroup;
         }
@@ -482,11 +454,12 @@ bool __cdecl LoadUIScript(uint32_t instance, uint32_t scriptArg, cIGZUnknown *wi
     std::vector<cIGZUnknown *> heldBack; // counted
     const uint32_t count = set->GetCount();
     for (uint32_t i = 0; i < count; ++i) {
+        // GetWindowAt returns an uncounted pointer; AddRef pairs with Held's Release at the end of the iteration.
         Held<cIGZUnknown> window(set->GetWindowAt(i));
         if (!window.p) continue;
         window.p->AddRef();
-        Held<cIGZWinProcHost> host(PrepareWindow(window.p));
-        bool shown = false;
+        Held<cIGZWinGen> gen(PrepareWindow(window.p));
+        uint8_t shown = 0;
         if (EvaluateWindowCondition(kShownCondition, window.p, &shown) && !shown) {
             window.p->AddRef();
             heldBack.push_back(window.p);
@@ -494,11 +467,11 @@ bool __cdecl LoadUIScript(uint32_t instance, uint32_t scriptArg, cIGZUnknown *wi
             ApplyScriptConditions(window.p);
         }
         if (MessageServer()) {
-            Held<cIGZVariant> announce;
-            if (Win(window.p)->GetProperty(kAnnounceProperty, announce.Out()) && announce.p->ValBool()) {
+            Held<ifaces::cIGZVariant> announce;
+            if (announce.ReadProperty(window.p, kAnnounceProperty) && announce.p->ValBool()) {
                 Message message;
                 message.m->SetType(kAnnounceMessage);
-                message.m->SetObject(window.p);
+                message.m->SetIGZUnknown(window.p);
                 MessageServer()->MessagePost(message.m, 0);
             }
         }
@@ -506,13 +479,13 @@ bool __cdecl LoadUIScript(uint32_t instance, uint32_t scriptArg, cIGZUnknown *wi
 
     for (cIGZUnknown *window : heldBack) {
         window->AddRef();
-        if (Win(window)->GetParent()) RawSlot<21>(Win(window)->GetParent(), window);
+        if (Win(window)->GetParent()) Win(window)->GetParent()->DestroyWindow(window);
         window->Release();
     }
 
     if (winProc) {
-        Held<cIGZWinProcHost> host;
-        if (set->GetWindowAt(0)->QueryInterface(cIGZWinProcHost::kIID, host.Out())) host.p->SetWinProc(winProc);
+        Held<cIGZWinGen> gen;
+        if (gen.Query(set->GetWindowAt(0), cIGZWinGen::kIID)) gen.p->SetWinProc(winProc);
     }
 
     for (cIGZUnknown *window : heldBack) window->Release();

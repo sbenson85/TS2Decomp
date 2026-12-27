@@ -18,7 +18,7 @@
 // message server's source), the persist system (cache 0x10faf6c) and its resource manager, the COM object (the director's
 // slot 12), the message server, a message, segments, the new segment CreateSegment makes and its label table, resources and
 // their entry faces. Stood in for on both sides: PathExists (0x1c1242), DirectoryExists (0x1c4f94) and the content
-// directory list (0x1d0c60, CommonImplSlot5), each logging what it is handed and answering a drawn value. The game's operator
+// directory list (0x1d0c60, GetAppOptionList), each logging what it is handed and answering a drawn value. The game's operator
 // new / delete (0x824632 / 0x824624) are ours, so nodes either side allocates may be freed by the other's code.
 //
 // Compared after every operation: the result (al where the slot returns a bool), the event log (with the strings handed to
@@ -32,6 +32,7 @@
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "app/AppInit.h"
 #include "app/AppServices2.h"
@@ -284,8 +285,8 @@ uint32_t __fastcall RegisterFactory(Obj *self, void *, uint32_t kind, uint32_t t
     Ev(factory == gLastFactory);
     gLastFactory = factory;
     gFactory = factory;
-    Ev(factory[0] - P(GameAddress<void>(0)));
-    Ev(factory[1] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(factory[0]) - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(factory[1]) - P(GameAddress<void>(0)));
     Ev(factory[2]);
     return Draw(3) == 0 ? 0x300u : 1u;
 }
@@ -328,7 +329,7 @@ void ConfigureFakes(uint32_t seed)
     gKeyListRange = svcfx::gRanges.size();
     svcfx::AddRange(nullptr, 0, kListTag);
     svcfx::gFrameworkIndex = kCom;
-    F(kFw).Set(5, "pdp", 0, &GetService);
+    F(kFw).Set(5, "ddp", 0, &GetService);
     F(kSys).Set(3, 0, 0, &ManagerOf);
     F(kSys).Set(22, "dpdppdd", 0, &OpenSeg);
     F(kMgr).Set(3, "pdp--", 0, &GetResource);
@@ -690,13 +691,16 @@ DIFF_TEST(MaterialCatalog_Run, 0xd04bd0)
     using namespace matcat_test;
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
-    globals.Set(0x10c9378, &F(kFw));         // the framework (GetServiceObject, src/rz/Singleton_20ddfb.h)
+    globals.Set(0x10c9378, &F(kFw));         // the framework (RZFramework, src/rz/Singleton_20ddfb.h)
     globals.Set(svcfx::kPersistCell, &F(kSys)); // the persist system (CachedServiceGetter 0xb390c0)
     shape::CodePatch gameNew(0x824632, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch gameDelete(0x824624, reinterpret_cast<const void *>(&GameDelete));
+    // Our factory's last Release ends in our sized operator delete (GameDelete frees through the unsized one).
+    shape::CodePatch ourDelete(reinterpret_cast<void *>(static_cast<void(__cdecl *)(void *, size_t)>(&::operator delete)),
+                               reinterpret_cast<const void *>(&GameDelete));
     shape::StandIn pathExists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
     shape::StandIn dirExists(0x1c4f94, &as2::DirectoryExists, &StandDirectoryExists);
-    shape::StandIn dirs(0x1d0c60, &appinit::CommonImplSlot5, &StandDirectories);
+    shape::StandIn dirs(0x1d0c60, &appinit::GetAppOptionList, &StandDirectories);
     char traceFlag[4];
     svcfx::gTrace = GetEnvironmentVariableA("TS2_TEST_TRACE", traceFlag, sizeof(traceFlag)) != 0;
     for (uint32_t seed = 0; seed < 2000; ++seed) {

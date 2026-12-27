@@ -2,7 +2,6 @@
 #include "sg/cRenderTargetTexture.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
 #include "gz/DeviceTargetSize.h"
 #include "gz/GraphicModeSearch.h" // FindClosestColorFormat, FindClosestDepthFormat, FindFormatLowerBound
 #include "gz/GraphicServices.h"
@@ -11,9 +10,10 @@
 #include "gz/cDeviceStateDX.h" // cIDeviceState
 #include "gz/cGZEventReflector.h" // ReleaseIteratorRange
 #include "gz/cIGZCOM.h"
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cSurfaceDX.h"
 #include "gz/cTextureDX.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/TextureDescription.h" // AdjustTextureSize
 
 #include <bit>
@@ -32,20 +32,22 @@ constexpr uint32_t kTargets = 4;
 
 cRenderTargetTexture *__cdecl cRenderTargetTexture::New() { return new cRenderTargetTexture(); }
 
+uint32_t __cdecl cRenderTargetTexture::GetClassId() { return kDirectorClassId; }
+
 cRenderTargetTexture::cRenderTargetTexture()
 {
     for (unsigned i = 0; i < 4; ++i) mClear[i] = std::bit_cast<float>(ts2_rva_10f675c[i]);
     if (!nGZGraphic4::GetCurrentDeviceCached()) return;
     // Each target is made by the director's COM, asked for before the old pointer (null here) goes, as the original.
     for (auto &target : mTargets) {
-        auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+        cIGZCOM *const com = GZCOM();
         if (nGZGraphic4::cITexture *const old = target) {
             target = nullptr;
             old->Release();
         }
         com->GetClassObject(kTargetClass, kTargetIid, reinterpret_cast<void **>(&target));
     }
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (nGZGraphic4::cIDepthStencilSurface *const old = mDepth) {
         mDepth = nullptr;
         old->Release();
@@ -177,7 +179,7 @@ void cRenderTargetTexture::ClearOwn(const int32_t *rect, float depth, uint32_t s
     ClearWith(6, rect, mClear, depth, stencil);
 }
 
-nGZGraphic4::cIImageSurface *cRenderTargetTexture::GetTargetSurface(uint32_t index)
+nGZGraphic4::cILockableSurface *cRenderTargetTexture::GetTargetSurface(uint32_t index)
 {
     // ORIGINAL-BUG: the index is not checked against the count (or the array).
     nGZGraphic4::cITexture *const target = mTargets[index];
@@ -241,10 +243,10 @@ void cRenderTargetTexture::Restore()
     // format with the bits asked (the alpha bits dropped, then half the colour bits).
     cIPixelFormat *colour;
     if (mFlags & kFlagFloat) {
-        // The formats manager's GetABGRFloat (slot 8): the float format of 32 red bits.
-        auto *const wanted = static_cast<cIPixelFormat *>(
-            VirtualCall<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 8>(
-                nGZGraphic4::GetPixelFormatsManagerCached(), 0u, 0u, 0u, 0x20u));
+        // The float format of 32 red bits.
+        cIPixelFormat *const wanted =
+            static_cast<nGZGraphic4::cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached())
+                ->GetABGRFloat(0, 0, 0, 0x20);
         if (!wanted) return;
         cPixelFormatRange range = formats->GetColorFormatsForDisplay(kUsageFloatColour, 0);
         colour = nGZGraphic4::FindFormatLowerBound(CopyRange(range), wanted);
@@ -299,10 +301,7 @@ nGZGraphic4::cRenderTargetsState cRenderTargetTexture::TargetsState(int32_t inde
 {
     nGZGraphic4::cIDepthStencilSurface *const depth = (mFlags & kFlagDepth) ? mDepth : nullptr;
     if (depth) depth->AddRef();
-    cRenderTargetsState state{};
-    state.mVTable = cRenderTargetsState::VTable();
-    state.mId = kRenderTargetsId;
-    state.mSize = static_cast<uint16_t>(sizeof(cRenderTargetsState));
+    cRenderTargetsState state = nGZGraphic4::cStateHeader::Make<cRenderTargetsState>(kRenderTargetsId);
     state.mTargets.surface[0] = mTargets[index == -1 ? 0 : index]->GetTargetSurface(0);
     state.mDepthTarget = depth;
     if (depth) depth->Release();
@@ -315,8 +314,7 @@ nGZGraphic4::cRenderTargetsState cRenderTargetTexture::TargetsState(int32_t inde
 void cRenderTargetTexture::SetAsTargets(void *device, int32_t index)
 {
     cRenderTargetsState state = TargetsState(index);
-    static_cast<nGZGraphic4::cIDeviceState *>(device)->ApplyStateCommand(
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&state)));
+    static_cast<nGZGraphic4::cIDeviceState *>(device)->ApplyStateCommand(&state);
 }
 
 void cRenderTargetTexture::ClearWith(uint32_t flags, const int32_t *rect, const float *colour, float depth,

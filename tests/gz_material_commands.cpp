@@ -28,19 +28,21 @@ template <class C> void SetContextTest(difftest::Context &ctx, uint32_t rva, con
         std::snprintf(what, sizeof(what), "%s case %d", name, i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.parser, iface); },
-            [&] { reinterpret_cast<C *>(w.cmd)->SetContext(w.parser, iface); });
+            [&] { reinterpret_cast<C *>(w.cmd)->C::SetContext(reinterpret_cast<nGZCommandParser::cIBaseParser *>(w.parser), iface); });
     }
 }
 
-// The GetName slots: the name in the game's data, whatever `this`.
-template <class C> void NameTest(difftest::Context &ctx, uint32_t rva, const char *expected)
+// The GetName slots: the name in the game's data, whatever `this`. A class Initialise builds with our vtable
+// (`ownText`) returns its own literal: the text is compared, not the address (nothing reads the address).
+template <class C> void NameTest(difftest::Context &ctx, uint32_t rva, const char *expected, bool ownText = false)
 {
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(rva);
     uint8_t object[0x50] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<C *>(object)->GetName();
+    const char *b = reinterpret_cast<C *>(object)->C::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
+    if ((!ownText && a != b) || std::strcmp(a, expected) != 0 || std::strcmp(b, expected) != 0)
+        ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
 }
 
 } // namespace
@@ -50,14 +52,21 @@ DIFF_TEST(MaterialCommands_SetContext, 0xadb160)
     SetContextTest<sg::cMaterialDefinitionCommand>(ctx, 0xadb160, "materialDefinition");
     SetContextTest<sg::cSamplerCommand>(ctx, 0xadb9b0, "sampler");
     SetContextTest<sg::cShaderCommand>(ctx, 0xadbb60, "shader");
+    SetContextTest<sg::cMaterialCommand>(ctx, 0xadb060, "material");
 }
 
 DIFF_TEST(MaterialCommands_Names, 0xad9720)
 {
-    NameTest<sg::cMaterialDefinitionCommand>(ctx, 0xad9720, "materialDefinition");
-    NameTest<sg::cSamplerCommand>(ctx, 0xad98a0, "sampler");
-    NameTest<sg::cShaderSourceCommand>(ctx, 0xad9900, "shaderSource");
-    NameTest<sg::cShaderCommand>(ctx, 0xad98d0, "shader");
+    NameTest<sg::cMaterialDefinitionCommand>(ctx, 0xad9720, "materialDefinition", true);
+    NameTest<sg::cSamplerCommand>(ctx, 0xad98a0, "sampler", true);
+    NameTest<sg::cShaderSourceCommand>(ctx, 0xad9900, "shaderSource", true);
+    NameTest<sg::cShaderCommand>(ctx, 0xad98d0, "shader", true);
+    NameTest<sg::cFlushMaterialsCommand>(ctx, 0xad96d0, "flushMaterials", true);
+    NameTest<sg::cBindMaterialsCommand>(ctx, 0xad9580, "bindMaterials", true);
+    NameTest<sg::cEnableSoftwareVertexProgramsCommand>(ctx, 0xad9620, "enableSoftwareVertexPrograms", true);
+    NameTest<sg::cEnableShaderProgramDebuggingCommand>(ctx, 0xad9610, "enableShaderProgramDebugging", true);
+    NameTest<sg::cDefaultMaterialCommand>(ctx, 0xad95d0, "defaultMaterial", true);
+    NameTest<sg::cMaterialCommand>(ctx, 0xad9710, "material", true);
 }
 
 // ---- materialDefinition ------------------------------------------------------------------------------------------------
@@ -77,7 +86,7 @@ DIFF_TEST(MaterialDefinitionCommand_Execute, 0xad45d0)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cMaterialDefinitionCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cMaterialDefinitionCommand *>(w.cmd)->sg::cMaterialDefinitionCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -93,7 +102,7 @@ DIFF_TEST(MaterialDefinitionCommand_EndBlock, 0xad9b60)
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
         Compare(
-            ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cMaterialDefinitionCommand *>(w.cmd)->EndBlock(); });
+            ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cMaterialDefinitionCommand *>(w.cmd)->sg::cMaterialDefinitionCommand::EndBlock(); });
     }
 }
 
@@ -113,16 +122,16 @@ DIFF_TEST(SamplerCommand_Execute, 0xad57c0)
         w.state[0x26c] = gen() % 6 == 0;                                       // in a sampler already
         w.state[0x270] = gen() % 6 == 0 ? 0 : (gen() % 2 ? 1 : 0x80);           // a pixel program
         w.Put(0x280, gen() % 6 == 0 ? gen() % 8 : 0xffffffffu);                 // texture stage cascade
-        gSamplerList.found = gen() % 3 == 0 ? 0 : (gen() % 2 ? 1 : gen());
+        gSamplerList.name = reinterpret_cast<const char *>(uintptr_t{gen() % 3 == 0 ? 0u : (gen() % 2 ? 1u : static_cast<uint32_t>(gen()))});
         gSamplerList.count = gen() % 17;
         for (auto &x : indices) x = gen() % 10 == 0 ? 16 + gen() % 4 : gen() % 16;
-        gSamplerList.indices = indices;
+        gSamplerList.registers = indices;
         w.faceVt.ret[33] = gen() % 8 == 0 ? 16 + gen() % 100 : gen() % 16;
         char what[64];
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cSamplerCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cSamplerCommand *>(w.cmd)->sg::cSamplerCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -135,7 +144,7 @@ DIFF_TEST(SamplerCommand_EndBlock, 0xad9de0)
         w.AsBlock();
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cSamplerCommand *>(w.cmd)->EndBlock(); });
+        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cSamplerCommand *>(w.cmd)->sg::cSamplerCommand::EndBlock(); });
     }
 }
 
@@ -169,7 +178,7 @@ DIFF_TEST(ShaderSourceCommand_Execute, 0xad6320)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->sg::cShaderSourceCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -185,7 +194,7 @@ DIFF_TEST(ShaderSourceCommand_Open, 0xad8b30)
         const char *rest = rests[i % std::size(rests)];
         char what[64];
         std::snprintf(what, sizeof(what), "Open case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd, rest); }, [&] { reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->Open(rest); });
+        Compare(ctx, w, what, [&] { orig(w.cmd, rest); }, [&] { reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->sg::cShaderSourceCommand::Open(rest); });
     }
 }
 
@@ -217,7 +226,7 @@ DIFF_TEST(ShaderSourceCommand_HandleLine, 0xad9400)
             ctx, w, what, [&] { return orig(w.cmd, w.line, active) & 0xff; },
             [&] {
                 return static_cast<uint32_t>(
-                    reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->HandleLine(reinterpret_cast<cIGZString *>(w.line), static_cast<uint8_t>(active)));
+                    reinterpret_cast<sg::cShaderSourceCommand *>(w.cmd)->sg::cShaderSourceCommand::HandleLine(reinterpret_cast<cIGZString *>(w.line), static_cast<uint8_t>(active)));
             });
     }
 }
@@ -251,7 +260,7 @@ DIFF_TEST(ShaderCommand_Execute, 0xad5a60)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cShaderCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cShaderCommand *>(w.cmd)->sg::cShaderCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -274,6 +283,6 @@ DIFF_TEST(ShaderCommand_EndBlock, 0xad9e00)
         w.kindVt[kValidator].ret[8] = gen() % 2 ? 0 : (gen() % 2 ? 1 : 0x100 | (gen() & 0xff));
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cShaderCommand *>(w.cmd)->EndBlock(); });
+        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cShaderCommand *>(w.cmd)->sg::cShaderCommand::EndBlock(); });
     }
 }

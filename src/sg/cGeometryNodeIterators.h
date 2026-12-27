@@ -24,31 +24,44 @@
 
 namespace nGZSceneGraph {
 
-// cIGZIterator / cIGZForwardIterator<uint32_t, ...>: slots 3-6, the deleting destructor slot 7 (Release's delete goes
+// cIGZIterator / cIGZForwardIterator<T, ...>: slots 3-6, the deleting destructor slot 7 (Release's delete goes
 // through it, so each class's pool operator delete frees the block).
-class cIGeometrySubsetIterator : public cIGZUnknown {
+template <class T> class cIGeometryForwardIterator : public cIGZUnknown {
 public:
-    virtual cIGeometrySubsetIterator *Clone() = 0;                   // 3: a new iterator at the same place (count 0)
-    virtual bool IsEqual(const cIGeometrySubsetIterator *other) = 0; // 4: the same node
-    virtual uint32_t Get() = 0;                                      // 5
-    virtual void Next() = 0;                                         // 6
-    virtual ~cIGeometrySubsetIterator() = default;                   // 7: the deleting destructor (the pool free)
+    virtual cIGeometryForwardIterator *Clone() = 0;                   // 3: a new iterator at the same place (count 0)
+    virtual bool IsEqual(const cIGeometryForwardIterator *other) = 0; // 4: the same node
+    virtual T Get() = 0;                                              // 5
+    virtual void Next() = 0;                                          // 6
+    virtual ~cIGeometryForwardIterator() = default;                   // 7: the deleting destructor (the pool free)
 };
+using cIGeometryNameIterator = cIGeometryForwardIterator<const char *>; // the subset names
+using cIGeometrySubsetIterator = cIGeometryForwardIterator<uint32_t>;   // one name's parts
 
 using cGeometrySubsetMap = std::multimap<cGeometryNodeCell, uint32_t, cGeometryNodeCellLess>;
 
 // The common part: the count and the pool-free counted object.
-class cGeometrySubsetIteratorBase : public cIGeometrySubsetIterator {
+template <class T> class cGeometrySubsetIteratorBase : public cIGeometryForwardIterator<T> {
 public:
-    bool QueryInterface(uint32_t riid, void **out) override; // shared 0x178b20: riid 1 only
-    uint32_t AddRef() override;                              // shared 0x148fb0
-    uint32_t Release() override;                             // shared 0x1a84c0: deletes at 0
+    bool QueryInterface(uint32_t riid, void **out) override // shared 0x178b20: riid 1 only
+    {
+        if (!out || riid != 1) return false;
+        *out = this;
+        AddRef();
+        return true;
+    }
+    uint32_t AddRef() override { return ++mRefCount; } // shared 0x148fb0
+    uint32_t Release() override                        // shared 0x1a84c0: deletes at 0
+    {
+        if (--mRefCount != 0) return mRefCount;
+        delete this;
+        return 0;
+    }
 
     uint32_t mRefCount = 0; // +4
 };
 
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f6020); // cGeometrySubsetNameIterator's pool (operator new / delete)
-class cGeometrySubsetNameIterator final : public cGeometrySubsetIteratorBase {
+class cGeometrySubsetNameIterator : public cGeometrySubsetIteratorBase<const char *> {
 public:
     static constexpr uint32_t kPool = 0x10f6020; // RZFastFixedAllocator 0x10 (0xa3e540 / 0xa3e5a0)
 
@@ -59,9 +72,9 @@ public:
     static void *operator new(size_t) noexcept;
     static void operator delete(void *block) noexcept;
 
-    cIGeometrySubsetIterator *Clone() override;                   // 0xa3f080
-    bool IsEqual(const cIGeometrySubsetIterator *other) override; // shared 0x178550: +0xc
-    uint32_t Get() override;                                      // 0xa42340: the name's text
+    cIGeometryNameIterator *Clone() override;                   // 0xa3f080
+    bool IsEqual(const cIGeometryNameIterator *other) override; // shared 0x178550: +0xc
+    const char *Get() override;                                 // 0xa42340: the name's text
     void Next() override;                                         // 0xa42850
 
     cGeometrySubsetMap *mMap;          // +8
@@ -70,7 +83,7 @@ public:
 static_assert(sizeof(cGeometrySubsetNameIterator) == 0x10, "cGeometrySubsetNameIterator size");
 
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0xc>, 10f602c); // cSubsetGeomPartIndexIterator's pool (operator new / delete)
-class cSubsetGeomPartIndexIterator final : public cGeometrySubsetIteratorBase {
+class cSubsetGeomPartIndexIterator : public cGeometrySubsetIteratorBase<uint32_t> {
 public:
     static constexpr uint32_t kPool = 0x10f602c; // RZFastFixedAllocator 0xc (0xa3e570 / 0xa3e620)
 

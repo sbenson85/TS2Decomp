@@ -32,9 +32,10 @@ nGZEvent::cEventAttributeMap *NodeEventRegistry();
 
 // The behaviour cells of cAbstractBehaviorTypeT<cICompositionTreeNode, cRefSingleThreaded>.
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10f5f98); // the cell below (game/owned.h)
+inline nGZEvent::cIConnectionManager *&gCompositionTreeEventManagerCell = ts2_rva_10f5f98;
 struct cCompositionTreeNodeBehaviorTraits {
     static constexpr uint32_t kEventManagerCell = 0x10f5f98; // 0xa37680's cache
-    static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10f5f98; }
+    static nGZEvent::cIConnectionManager *&EventManagerCell() { return gCompositionTreeEventManagerCell; }
     static nGZEvent::cEventAttributeMap *Registry() { return NodeEventRegistry(); }
 
     // 0x263f30 (cdecl; src/sg/cCompositionTreeNode.cpp): the registry itself. A function-local static map built on first
@@ -71,6 +72,10 @@ class cObjectGraphNodeT : public nGZEvent::cAbstractBehaviorTypeST<Iface, Traits
                           public cIGZPersistSerializableReferent {
     using Behavior = nGZEvent::cAbstractBehaviorTypeST<Iface, Traits>;
 
+protected:
+    // The face QueryInterface answers with and notifications are sent from (Iface itself but for a virtual-face Iface).
+    using Face = nGZEvent::behavior_mt::Face<Iface>;
+
 public:
     cObjectGraphNodeT() = default;
     // (0xa36b10 in the composition instantiation): every extension removed through RemoveExtension, then the Impl.
@@ -85,7 +90,7 @@ public:
     {
         if (!out) return false;
         if (iid == cIObjectGraphNode::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
@@ -95,12 +100,12 @@ public:
             return true;
         }
         if (iid == 1 || iid == node_detail::kIidBehavior) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
         if (iid == node_detail::kIidBehaviorType) {
-            *out = static_cast<Iface *>(this); // not counted (the original returns 0xfb859301: al is 1)
+            *out = static_cast<Face *>(this); // not counted (the original returns 0xfb859301: al is 1)
             return true;
         }
         return false;
@@ -142,6 +147,7 @@ public:
 template <class Iface, class Impl, class Traits>
 class cCompositionTreeNodeT : public cObjectGraphNodeT<Iface, Impl, Traits> {
     using Base = cObjectGraphNodeT<Iface, Impl, Traits>;
+    using Face = typename Base::Face;
     using Behavior = nGZEvent::cAbstractBehaviorTypeST<Iface, Traits>;
     using Node = cICompositionTreeNode;
 
@@ -158,12 +164,12 @@ public:
     {
         if (!out) return false;
         if (iid == Node::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
         if (iid == node_detail::kIidRawComposition) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             return true;
         }
         return Base::QueryInterface(iid, out);
@@ -171,7 +177,7 @@ public:
 
     // ---- the behaviour ----
     // 0xa37cb0: the behaviour's (the active bit), then the Impl's (graph connection changes).
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender) override
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender) override
     {
         Behavior::OnEvent(type, arg1, data, sender);
         this->mImpl.OnEvent(this, type, arg1, data, sender);
@@ -181,7 +187,7 @@ public:
     void NotifyListeners(uint32_t type, uint32_t arg1, void *data) override
     {
         if (Node *const parent = this->mImpl.mParent)
-            parent->OnEvent(type, arg1, data, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<Iface *>(this))));
+            parent->OnEvent(type, arg1, data, static_cast<Node *>(static_cast<Face *>(this)));
         Behavior::NotifyListeners(type, arg1, data);
     }
     // 0xa378d0: the parent answers first; this node's listeners otherwise.
@@ -195,15 +201,15 @@ public:
     // ---- cICompositionTreeNode ----
     void SetFlag(uint32_t bit, bool value) override { this->mImpl.SetFlag(bit, value); } // shared 0xa38f50
     uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->Visit(this); } // 0xa38ff0
-    uint32_t GetFromParent31() override // shared 0xa38dd0
+    cISceneNode *GetSceneConst() override // shared 0xa38dd0
     {
         Node *const parent = this->mImpl.mParent;
-        return parent ? parent->GetFromParent31() : 0;
+        return parent ? parent->GetSceneConst() : nullptr;
     }
-    uint32_t GetFromParent32() override // shared 0xa38db0
+    cISceneNode *GetScene() override // shared 0xa38db0
     {
         Node *const parent = this->mImpl.mParent;
-        return parent ? parent->GetFromParent32() : 0;
+        return parent ? parent->GetScene() : nullptr;
     }
     Node *GetParentConst() override { return this->mImpl.mParent; }           // shared 0x149d00
     Node *GetParent() override { return this->mImpl.mParent; }
@@ -250,17 +256,17 @@ public:
     void ToParent1c(cRigidTransform *out, const cRigidTransform *in) override { *out = *in; }   // shared 0x263090
     void FromParent34(cTransform34 *out, const cTransform34 *in) override { *out = *in; }       // shared 0x263060
     void FromParent1c(cRigidTransform *out, const cRigidTransform *in) override { *out = *in; } // shared 0x263090
-    void OnContentChanged(uint32_t, uint32_t, uint32_t) override // shared 0xa39000
+    void OnContentChanged(const cRigidTransform *, const cLimitTransform *, uint32_t) override // shared 0xa39000
     {
         this->mImpl.SetFlag(Node::kReadFlag, false);
     }
 
     // ---- cIGZPersistSerializableReferent (+8) ----
     // shared 0x2648f0: the parent's referent answers (the root's class decides); 0 without a parent.
-    uint32_t GetOwnerInfo() override
+    void *GetOwnerInfo() override
     {
         Node *const parent = this->mImpl.mParent;
-        return parent ? parent->GetReferent()->GetOwnerInfo() : 0;
+        return parent ? parent->GetReferent()->GetOwnerInfo() : nullptr;
     }
 };
 
@@ -274,9 +280,10 @@ nGZEvent::cEventAttributeMap *TransformNodeEventRegistry();
 
 // The behaviour cells of cAbstractBehaviorTypeT<cITransformNode, cRefSingleThreaded> and of the explicit-bound node's.
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10f5ffc); // the cell below (game/owned.h)
+inline nGZEvent::cIConnectionManager *&gTransformEventManagerCell = ts2_rva_10f5ffc;
 struct cTransformNodeBehaviorTraits {
     static constexpr uint32_t kEventManagerCell = 0x10f5ffc; // 0xa3a4c0's cache
-    static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10f5ffc; }
+    static nGZEvent::cIConnectionManager *&EventManagerCell() { return gTransformEventManagerCell; }
     static nGZEvent::cEventAttributeMap *Registry() { return TransformNodeEventRegistry(); }
 
     // 0x2640f0 (cdecl; src/sg/cTransformNode.cpp): the registry itself, shared by the transform family. Built on first use
@@ -292,15 +299,17 @@ struct cTransformNodeBehaviorTraits {
     static void ResetRegistryForTest(); // tests only
 };
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10f616c); // the cell below (game/owned.h)
+inline nGZEvent::cIConnectionManager *&gExplicitBoundEventManagerCell = ts2_rva_10f616c;
 struct cExplicitBoundNodeBehaviorTraits {
     static constexpr uint32_t kEventManagerCell = 0x10f616c; // 0xa4ba30's cache
-    static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10f616c; }
+    static nGZEvent::cIConnectionManager *&EventManagerCell() { return gExplicitBoundEventManagerCell; }
     static nGZEvent::cEventAttributeMap *Registry() { return TransformNodeEventRegistry(); }
 };
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10f624c); // the cell below (game/owned.h)
+inline nGZEvent::cIConnectionManager *&gLooseOctreeEventManagerCell = ts2_rva_10f624c;
 struct cLooseOctreePartitionNodeBehaviorTraits {
     static constexpr uint32_t kEventManagerCell = 0x10f624c; // 0xa516b0's cache
-    static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10f624c; }
+    static nGZEvent::cIConnectionManager *&EventManagerCell() { return gLooseOctreeEventManagerCell; }
     static nGZEvent::cEventAttributeMap *Registry() { return TransformNodeEventRegistry(); }
 };
 
@@ -308,6 +317,7 @@ struct cLooseOctreePartitionNodeBehaviorTraits {
 template <class Iface, class Impl, class Traits>
 class cTransformNodeT : public cCompositionTreeNodeT<Iface, Impl, Traits> {
     using Base = cCompositionTreeNodeT<Iface, Impl, Traits>;
+    using Face = typename Base::Face;
 
 public:
     // (0xa39fa0): flag 0 set.
@@ -317,7 +327,7 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override
     {
         if (out && iid == cITransformNode::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
@@ -325,14 +335,11 @@ public:
     }
 
     // 7 / 10 (0xa3b250 / 0xa3af20): the attributes.
-    void SetAttribute(uint32_t id, uint32_t extra, uint32_t record) override
+    void SetAttribute(uint32_t id, uint32_t extra, const cAttributeValue *value) override
     {
-        this->mImpl.SetAttribute(this, id, extra, reinterpret_cast<const cAttributeValue *>(static_cast<uintptr_t>(record)));
+        this->mImpl.SetAttribute(this, id, extra, value);
     }
-    void GetAttribute(uint32_t record, uint32_t id, uint32_t extra) override
-    {
-        this->mImpl.GetAttribute(reinterpret_cast<cAttributeValue *>(static_cast<uintptr_t>(record)), id, extra);
-    }
+    void GetAttribute(cAttributeValue *out, uint32_t id, uint32_t extra) override { this->mImpl.GetAttribute(out, id, extra); }
 
     // 30 / 50 (shared 0xa3b240): the traversal's slot 5.
     uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitTransform(this); }
@@ -382,6 +389,7 @@ public:
 template <class Iface, class Impl, class Traits>
 class cBoundedNodeT : public cTransformNodeT<Iface, Impl, Traits> {
     using Base = cTransformNodeT<Iface, Impl, Traits>;
+    using Face = typename Base::Face;
 
 public:
     // (0xa4b350): flags 1 (bounded) and 11 (the bound flag) set, after the transform node's.
@@ -395,7 +403,7 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override
     {
         if (out && iid == cIBoundedNode::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
@@ -409,10 +417,10 @@ public:
         return this->mImpl.mWorld;
     }
     // 60 (shared 0xa4c680): the read flag cleared (as the composition node's), then the cache set from `transform`.
-    void OnContentChanged(uint32_t transform, uint32_t, uint32_t) override
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *, uint32_t) override
     {
         this->mImpl.SetFlag(cICompositionTreeNode::kReadFlag, false);
-        this->mImpl.mWorld = *reinterpret_cast<const cRigidTransform *>(static_cast<uintptr_t>(transform));
+        this->mImpl.mWorld = *transform;
     }
 
     void SetBoundFlag(bool value) override { this->mImpl.SetBoundFlag(this, value); }          // shared 0xa4c610
@@ -436,7 +444,7 @@ public:
         this->mImpl.GetBoundBox(&out, this);
         return out;
     }
-    bool IntersectsBound(uint32_t, uint32_t) override { return false; }
+    bool IntersectsBound(nGZCompGeom::cIBound *, const AffineTransform3 *) override { return false; }
     bool IntersectsLinear(nGZCompGeom::cILinear3 *) override { return false; }
     bool FirstHitLinear(float *, nGZCompGeom::cILinear3 *) override { return false; }
     uint32_t GetHolderData() override { return this->mImpl.mHolderData; } // shared 0x169f60
@@ -449,6 +457,7 @@ public:
 template <class Iface, class Impl, class Traits>
 class cPartitionNodeT : public cBoundedNodeT<Iface, Impl, Traits> {
     using Base = cBoundedNodeT<Iface, Impl, Traits>;
+    using Face = typename Base::Face;
 
 public:
     // (0xa50dc0 in the octree's instantiation): flag 6 set, after the bounded node's flags.
@@ -459,7 +468,7 @@ public:
     {
         if (!out) return false;
         if (iid == cIPartitionNode::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
@@ -483,6 +492,7 @@ public:
 template <class Iface, class Impl, class Traits>
 class cExplicitBoundNodeT : public cBoundedNodeT<Iface, Impl, Traits> {
     using Base = cBoundedNodeT<Iface, Impl, Traits>;
+    using Face = typename Base::Face;
 
     nGZCompGeom::cIBound *Shape() { return static_cast<nGZCompGeom::cIBound *>(this->mImpl.mShape); }
 
@@ -493,7 +503,7 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override
     {
         if (out && iid == cIExplicitBoundNode::kIid) {
-            *out = static_cast<Iface *>(this);
+            *out = static_cast<Face *>(this);
             this->AddRef();
             return true;
         }
@@ -514,8 +524,7 @@ public:
         this->mImpl.CachedFrame(&mine);
         const AffineTransform3 composed = *game_code::ComposeFrames(&mine, reinterpret_cast<const AffineTransform3 *>(frame));
         if (nGZCompGeom::cIBound *const shape = Shape()) {
-            shape->Slot37(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&out)),
-                          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&composed)));
+            shape->GetBoundBoxIn(AsCompGeomBox(&out), &composed);
             return out;
         }
         std::memcpy(out.mMin, composed.mOffset, sizeof out.mMin);
@@ -530,23 +539,23 @@ public:
         this->mImpl.RefreshIfStale(this);
         cRigidTransform cached = this->mImpl.mWorld;
         if (nGZCompGeom::cIBound *const shape = Shape()) {
-            shape->Slot38(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&out)),
-                          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cached)));
+            shape->GetBoundBoxRigid(AsCompGeomBox(&out), reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&cached));
             return out;
         }
         std::memcpy(out.mMin, cached.Translation(), sizeof out.mMin);
         std::memcpy(out.mMax, cached.Translation(), sizeof out.mMax);
         return out;
     }
-    // 73 (0xa4bf50): slot 20 of the shape, given the frame of the cached transform; false without a shape.
-    bool IntersectsBound(uint32_t a, uint32_t b) override
+    // 73 (0xa4bf50): the shape placed by the cached transform meets `bound` placed by `boundFrame` (the shape's slot
+    // 20); false without a shape.
+    bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame) override
     {
         nGZCompGeom::cIBound *const shape = Shape();
         if (!shape) return false;
         this->mImpl.RefreshIfStale(this);
         AffineTransform3 frame;
         this->mImpl.CachedFrame(&frame);
-        return static_cast<uint8_t>(shape->Slot20(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&frame)), a, b)) != 0;
+        return shape->IntersectsBoundInAt(&frame, bound, boundFrame);
     }
     // 74 (0xa4bfe0): the line, ray or segment meets the shape placed by the cached transform; false without a shape.
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) override

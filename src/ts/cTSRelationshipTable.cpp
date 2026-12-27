@@ -1,8 +1,5 @@
 #include "ts/cTSRelationshipTable.h"
 #include "ts/cTSRelationshipEntry.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "ifaces/cITSRelationshipEntry.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
@@ -12,6 +9,7 @@
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cITSPersistSystem.h"
 #include "rz/ServiceGetters.h"
+#include <bit>
 #include <new>
 #include <tuple>
 #include <utility>
@@ -42,12 +40,12 @@ __forceinline cTSRelationshipEntry *CreateEntry(const ResourceKey &key)
 __forceinline ifaces::cITSRelationshipEntry *Entry(void *entry) { return As<ifaces::cITSRelationshipEntry>(entry); }
 __forceinline ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-// The cached resource manager (0x20deb5: not replaced yet).
+// The cached resource manager (0x20deb5).
 __forceinline ifaces::cIGZPersistResourceManager *ResourceManager()
 {
-    return As<ifaces::cIGZPersistResourceManager>(OriginalFunction<void *(__cdecl *)(), 0x20deb5>()());
+    return As<ifaces::cIGZPersistResourceManager>(GetCachedPersistResourceManager());
 }
 // Group of records read from pre-version-3 streams.
 constexpr uint32_t kLegacyGroup = 0xac3a7122;
@@ -147,7 +145,7 @@ bool cTSRelationshipTable::Write(ifaces::cIGZOStream *out)
     } else {
         // ORIGINAL-BUG: without the keyed stream interface, the stream address
         // becomes both the resource type and group of each loaded entry.
-        type = group = uint32_t(reinterpret_cast<uintptr_t>(stream));
+        type = group = std::bit_cast<uint32_t>(stream);
     }
     out->SetSint32(3);
     out->SetUint32(uint32_t(mEntries.size()));
@@ -184,7 +182,7 @@ bool cTSRelationshipTable::Read(ifaces::cIGZIStream *in)
 {
     void *const stream = in;
     if (mEntries.size() != 0) mEntries.clear();
-    int32_t version;
+    int32_t version = 0; // the stream locals start at 0 (uninitialised in the original)
     in->GetSint32(&version);
     TemporaryReference record;
     ResourceKey key{};
@@ -206,16 +204,16 @@ bool cTSRelationshipTable::Read(ifaces::cIGZIStream *in)
     }
     if (version < 0) {
         // Old format: the entries inline, one flagged slot per person index.
-        int32_t count;
+        int32_t count = 0;
         in->GetSint32(&count);
         for (int32_t slot = 0; slot < count; ++slot) {
-            int32_t present;
+            int32_t present = 0;
             in->GetSint32(&present);
             if (!present) {
                 mEntries[uint32_t(slot)].Reset();
                 continue;
             }
-            uint32_t person;
+            uint32_t person = 0;
             in->GetUint32(&person);
             key.instance = person;
             TemporaryReference entry;
@@ -226,10 +224,10 @@ bool cTSRelationshipTable::Read(ifaces::cIGZIStream *in)
         }
     } else if (version == 2 || version == 3) {
         // Keys only: each entry loads from its own record on first use (LoadEntry).
-        uint32_t count;
+        uint32_t count = 0;
         in->GetUint32(&count);
         for (uint32_t i = 0; i < count; ++i) {
-            uint32_t person;
+            uint32_t person = 0;
             in->GetUint32(&person);
             mEntries[person].Reset();
         }

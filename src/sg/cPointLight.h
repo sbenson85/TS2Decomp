@@ -24,7 +24,7 @@ public:
     static constexpr float kInitialFalloff = 0.4f; // 0x3ecccccd
     static constexpr float kStrengthScale = 0.25f; // 0xda03e0
 
-    cPointLight() = default;           // 0xa46060 (flag 1)
+    cPointLight() { mShape.mData = {}; } // 0xa46060 (flag 1): the bound starts zeroed (0x1920f0)
     ~cPointLight() override = default; // 0xa46740; deleting 0xa46b40 (primary 12), 0xa4686a (node face 58)
 
     // 0xa47c90 (cdecl; the director's factory, hooked): a new light's node face, uncounted.
@@ -44,7 +44,7 @@ public:
     void SetRange(float value) override;             // 45 (0xa4a2d0): when it differs, stored, the radius, both events
     void Update() override { OnLightChanged(); }     // 46 (shared 0xa47440)
     // 50 (0xa48bc0, ret 8): colour * intensity, the factor, the falloff, the range, then two zeros.
-    void GetParams(float *out, uint32_t unused) override;
+    void GetParams(float *out, const ShaderFrame *item) override;
     float GetFalloff() override { return mFalloff; } // 54 (shared 0x22ab70)
     float GetRange() override { return mRange; }     // 55 (shared 0x4e5170)
 
@@ -58,7 +58,7 @@ public:
     float mFalloff = kInitialFalloff; // +0x64
     float mRange = 0.0f;              // +0x68
     float mStrength = 0.0f;           // +0x6c
-    EmbeddedSphereShape mShape;       // +0x70
+    nGZCompGeom::cTranslatedSphereShape mShape; // +0x70: the bound (radius and centre)
 };
 
 } // namespace nGZSceneGraph

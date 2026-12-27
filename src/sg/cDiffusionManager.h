@@ -11,8 +11,8 @@
 // Ours: the constructor, the destructor, slots 3-7 and 12-24, DoMessage, the settings reader 0x3c6220, ApplySettings
 // 0x3c60f0 and ResizeGrids 0x3c5eb0. Slots 8-11 (src/sg/cDiffusionManagerPortals.cpp, with the helpers 0x3c5a60, 0x3c5c30,
 // 0x3c3870 and 0x3c3a70) are ours (row LD1b). The engine 0x405200-0x412600 (the
-// grids' and the walls' methods, row LD2): the grids' storage and leaves are ours (cFloorColorGrid, LD2a); the rest is
-// still the original's, called through OriginalFunction.
+// grids' and the walls' methods, row LD2) is
+// ours too (cFloorColorGrid, cWallDiffusionManager).
 //
 // Shape: the constructor 0x3c4140 is hooked; its only caller is cLightingManager::Init 0x2d98c0 (the original's), so every
 // object carries our vtables and the slots, DoMessage and the destructor are in effect through it.
@@ -22,10 +22,12 @@
 #include "game/vtable.h"
 #include "rz/RZUnknownBase.h"
 #include "sg/cFloorColorGrid.h"
+#include "sg/cWallDiffusionManager.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <vector>
 
 namespace nGZSceneGraph {
@@ -36,20 +38,6 @@ class cILightRefNode;
 namespace nTSSG {
 
 struct cPortalLight;
-
-// A floor colour grid (nTSSG::cFloorColorGrid, vtable 0xdbeb74; src/sg/cFloorColorGrid.h, row LD2a). Built and copied
-// by its Construct / CopyConstruct (0x4056d0 / 0x3c42c0), destroyed through its slot 0 (the scalar deleting destructor,
-// not freeing). No move: std::vector copies them when it grows, as the original's does.
-struct DiffusionGrid {
-    void *mVTable;
-    uint8_t mBody[0x80];
-    DiffusionGrid();                            // cFloorColorGrid::Construct (cDiffusionManager.cpp)
-    DiffusionGrid(const DiffusionGrid &other);  // cFloorColorGrid::CopyConstruct
-    DiffusionGrid &operator=(const DiffusionGrid &) = delete;
-    ~DiffusionGrid() { RawSlot<0, void>(this, 0u); } // receiver: nTSSG::cFloorColorGrid (slot 0, not freeing)
-    cFloorColorGrid *Grid() { return reinterpret_cast<cFloorColorGrid *>(this); }
-};
-static_assert(sizeof(DiffusionGrid) == sizeof(cFloorColorGrid), "DiffusionGrid layout");
 
 // What the wall lists hold (24 bytes; the floor lists' DiffusionTile is in cFloorColorGrid.h).
 struct DiffusionWall {
@@ -74,17 +62,17 @@ struct DiffusionRef {
     void Clear();
 };
 
-// The wall diffusion manager's reference (nTSSG::cWallDiffusionManager, a cRZRefCount: slot 1 Release, slot 2 AddRef).
+// The wall diffusion manager's counted reference (nTSSG::cWallDiffusionManager is a cRZRefCount).
 struct DiffusionWallRef {
-    void *mObject = nullptr;
+    cWallDiffusionManager *mObject = nullptr;
     DiffusionWallRef() = default;
     DiffusionWallRef(const DiffusionWallRef &) = delete;
     DiffusionWallRef &operator=(const DiffusionWallRef &) = delete;
     ~DiffusionWallRef()
     {
-        if (mObject) RawSlot<1, void>(mObject); // receiver: nTSSG::cWallDiffusionManager (slot 1, Release)
+        if (mObject) mObject->Release();
     }
-    void Assign(void *object);
+    void Assign(cWallDiffusionManager *object);
     void Clear();
 };
 
@@ -103,8 +91,8 @@ public:
     virtual uint32_t PortalLightsOfNode(nGZSceneGraph::cICompositionTreeNode *node, std::vector<cPortalLight> *out) = 0; // 10: 0x3c48a0
     // 11: 0x3c4b30 (ret 0xc, al): one light reference node's light, under the portal node
     virtual bool MakePortalLight(nGZSceneGraph::cICompositionTreeNode *node, nGZSceneGraph::cILightRefNode *ref, cPortalLight *light) = 0;
-    virtual void Diffuse(uint32_t arg) = 0;                         // 12: the full pass, the light maps read
-    virtual void DiffuseUnlit(uint32_t arg) = 0;                    // 13: the pass without the light maps
+    virtual void Diffuse(const std::vector<cPortalLight> *lights) = 0; // 12: the full pass, the light maps read
+    virtual void DiffuseUnlit(const std::vector<cPortalLight> *lights) = 0; // 13: the pass without the light maps
     virtual void ReadLightMaps() = 0;                               // 14
     virtual void ReadLightMapsAndCollect() = 0;                     // 15: and the changed tiles and walls collected
     virtual void CollectTiles(std::vector<DiffusionTile> *out) = 0; // 16
@@ -113,9 +101,9 @@ public:
     virtual void CollectWalls2(std::vector<DiffusionWall> *out) = 0; // 19
     virtual void PassChanges() = 0;                                 // 20: the collected lists given to floors and walls
     virtual void Reset() = 0;                                       // 21
-    virtual void Mark(uint32_t a, uint32_t b) = 0;                  // 22
+    virtual void Mark(uint32_t level, const float *amount) = 0;    // 22
     virtual float *GetFloorColor(float *out, const float *position) = 0; // 23: by value (the hidden pointer back)
-    virtual float *GetWallColor(float *out, uint32_t wall) = 0;     // 24: by value
+    virtual float *GetWallColor(float *out, const float *wall) = 0;  // 24: by value (the wall's six words)
 };
 
 class cDiffusionManager : public cIDiffusionManager, public cIGZMessageTarget2, public rz::cRZUnknown {
@@ -144,8 +132,8 @@ public:
     void PortalLightsOfScenePublicLots(std::vector<cPortalLight> *out) override;     // 0x3c5050
     uint32_t PortalLightsOfNode(nGZSceneGraph::cICompositionTreeNode *node, std::vector<cPortalLight> *out) override; // 0x3c48a0
     bool MakePortalLight(nGZSceneGraph::cICompositionTreeNode *node, nGZSceneGraph::cILightRefNode *ref, cPortalLight *light) override; // 0x3c4b30
-    void Diffuse(uint32_t arg) override;                     // 0x3c5470
-    void DiffuseUnlit(uint32_t arg) override;                // 0x3c5710
+    void Diffuse(const std::vector<cPortalLight> *lights) override;                     // 0x3c5470
+    void DiffuseUnlit(const std::vector<cPortalLight> *lights) override;                // 0x3c5710
     void ReadLightMaps() override;                           // 0x3c51b0
     void ReadLightMapsAndCollect() override;                 // 0x3c52a0
     void CollectTiles(std::vector<DiffusionTile> *out) override;  // 0x3c5ba0
@@ -154,9 +142,9 @@ public:
     void CollectWalls2(std::vector<DiffusionWall> *out) override; // 0x3c5b80
     void PassChanges() override;                             // 0x3c5d20
     void Reset() override;                                   // 0x3c5410
-    void Mark(uint32_t a, uint32_t b) override;              // 0x3c4ab0
+    void Mark(uint32_t level, const float *amount) override; // 0x3c4ab0
     float *GetFloorColor(float *out, const float *position) override; // 0x3c5d60
-    float *GetWallColor(float *out, uint32_t wall) override; // 0x3c5da0
+    float *GetWallColor(float *out, const float *wall) override; // 0x3c5da0
 
     // Helpers (thiscall in the original; ours are reached only from the slots above).
     void ApplySettings();               // 0x3c60f0: the settings handed to the walls and each grid
@@ -171,10 +159,10 @@ public:
 
     // Fields (the constructor's values).
     uint8_t mInitialized = 0;                     // +0x10
-    std::set<uint32_t> mMessageIds;               // +0x14 {kWorldLoaded, kChanged, kLevels}
+    MessageIdSet mMessageIds;               // +0x14 {kWorldLoaded, kChanged, kLevels}
     uint8_t mStarted;                             // +0x1c not set by the constructor
     uint8_t mDirty = 1;                           // +0x1d the grids' and walls' sources to be rebuilt
-    uint8_t mPad1e[2];                            // +0x1e never written
+    uint8_t mPadding1e[2];                   // +0x1e
     DiffusionRef mWorld;                          // +0x20 the placement service (0x20e0b2) while initialised
     DiffusionRef mPartitions;                     // +0x24 its slot 39
     float mInsideFloorAmbient = 1.0f;             // +0x28
@@ -190,7 +178,7 @@ public:
     int32_t mWallPropagationSteps = 10;           // +0x60
     int32_t mFloorPropagationSteps = 10;          // +0x64
     DiffusionWallRef mWalls;                      // +0x68
-    std::vector<DiffusionGrid> mGrids;            // +0x6c one per level from mBaseLevel
+    std::vector<cFloorColorGrid> mGrids;           // +0x6c one per level from mBaseLevel
     int32_t mBaseLevel = 0;                       // +0x78 the world's lowest level
     std::vector<DiffusionTile> mTiles;            // +0x7c
     std::vector<DiffusionWall> mWallList;         // +0x88

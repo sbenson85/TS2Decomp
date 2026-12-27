@@ -27,23 +27,22 @@ using RefFn = uint32_t(__thiscall *)(void *);
 using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
 using OneFn = bool(__thiscall *)(void *, void *);
 using CountedFn = bool(__thiscall *)(void *, void *, uint32_t);
-using OneMember = bool (cGZPersistDBSerialRecord::*)(void *);
-using CountedMember = bool (cGZPersistDBSerialRecord::*)(void *, uint32_t);
-using QueryMember = bool (cGZPersistDBSerialRecord::*)(uint32_t, void **);
-using RefMember = uint32_t (cGZPersistDBSerialRecord::*)();
-using ReleaseMember = uint32_t (cGZPersistDBSerialRecord::*)();
 
 constexpr uint32_t kRecordVTable = 0xda6194; // the cGZPersistDBRecord subobject at +4
+constexpr int kGetUint32Slot = 13;   // primary: GetFieldUint32, single
+constexpr int kRawReadSlot = 27;     // primary: GetFieldVoid
+constexpr int kSetUint32Slot = 37;   // primary: SetFieldUint32, single
+constexpr int kRawWriteSlot = 51;    // primary: SetFieldVoid
+constexpr int kRecordDeleteSlot = 19; // the +4 face's deleting destructor
+using A = cGZPersistDBSerialRecordAdapters;
 constexpr size_t kBytes = 0x200;             // whole object; dst is at kDst, away from the fields
 constexpr size_t kDst = 0x80;
 constexpr uintptr_t kUnchanged = 0xFACE0000u; // initial *ppvObj; never dereferenced
 
-template <typename T> void *Addr(T pmf)
+// A hook-row adapter's address (a __fastcall body taking the object or face first, the same call as __thiscall).
+template <typename F> void *Fn(F f)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    return reinterpret_cast<void *>(f);
 }
 
 // Event log: three int64s per event (kind, a, b).
@@ -175,11 +174,11 @@ Tables MakeTables(const difftest::Context &ctx)
     std::memcpy(t.stream, ctx.image.At(0xda61ec), sizeof(t.stream));
     std::memcpy(t.istream, ctx.image.At(0xda6250), sizeof(t.istream));
     t.primary[1] = reinterpret_cast<void *>(&RecordAddRef);
-    t.primary[cGZPersistDBSerialRecord::kRawReadSlot] = reinterpret_cast<void *>(&FakeRawRead);
-    t.primary[cGZPersistDBSerialRecord::kRawWriteSlot] = reinterpret_cast<void *>(&FakeRawWrite);
+    t.primary[kRawReadSlot] = reinterpret_cast<void *>(&FakeRawRead);
+    t.primary[kRawWriteSlot] = reinterpret_cast<void *>(&FakeRawWrite);
     t.primary[24] = reinterpret_cast<void *>(&FakeGetString);
     t.record[1] = reinterpret_cast<void *>(&RecordAddRef);
-    t.record[cGZPersistDBSerialRecord::kRecordDeleteSlot] = reinterpret_cast<void *>(&RecordDelete);
+    t.record[kRecordDeleteSlot] = reinterpret_cast<void *>(&RecordDelete);
     return t;
 }
 
@@ -272,19 +271,19 @@ void Compare(difftest::Context &ctx, const char *name, const Outcome &a, const O
 }
 
 // Reads (dst) and (dst, count) with the same element width; the single form reads one element.
-void CheckSingle(difftest::Context &ctx, const char *name, uint32_t rva, int slot, OneMember ours, uint32_t width,
+void CheckSingle(difftest::Context &ctx, const char *name, uint32_t rva, int slot, void *ours, uint32_t width,
                  std::mt19937 &rng, int trials)
 {
     auto orig = ctx.Original<OneFn>(rva);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[slot] = Addr(ours);
+    routed.primary[slot] = ours;
 
     for (int i = 0; i < trials; ++i) {
         Scene s = MakeScene(rng, width, 0);
         auto runOrig = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, self + kDst); });
         auto runOurs = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return (reinterpret_cast<cGZPersistDBSerialRecord *>(self)->*ours)(self + kDst);
+            return reinterpret_cast<OneFn>(ours)(self, self + kDst);
         });
         auto runRouted = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<OneFn>(self, slot)(self, self + kDst);
@@ -293,20 +292,20 @@ void CheckSingle(difftest::Context &ctx, const char *name, uint32_t rva, int slo
     }
 }
 
-void CheckCounted(difftest::Context &ctx, const char *name, uint32_t rva, int slot, CountedMember ours, uint32_t width,
+void CheckCounted(difftest::Context &ctx, const char *name, uint32_t rva, int slot, void *ours, uint32_t width,
                   std::mt19937 &rng, int trials)
 {
     auto orig = ctx.Original<CountedFn>(rva);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[slot] = Addr(ours);
+    routed.primary[slot] = ours;
 
     for (int i = 0; i < trials; ++i) {
         uint32_t count = rng() % 7; // 0..6 elements, including the empty array
         Scene s = MakeScene(rng, width * count, 0);
         auto runOrig = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, self + kDst, count); });
         auto runOurs = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return (reinterpret_cast<cGZPersistDBSerialRecord *>(self)->*ours)(self + kDst, count);
+            return reinterpret_cast<CountedFn>(ours)(self, self + kDst, count);
         });
         auto runRouted = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<CountedFn>(self, slot)(self, self + kDst, count);
@@ -319,15 +318,6 @@ using ValueU32Fn = bool(__thiscall *)(void *, uint32_t);
 using ValueU64Fn = bool(__thiscall *)(void *, uint64_t);
 using CountedSetFn = bool(__thiscall *)(void *, const void *, uint32_t);
 using KeyFn = bool(__thiscall *)(void *, const void *);
-using CountedSetMember = bool (cGZPersistDBSerialRecord::*)(const void *, uint32_t);
-using KeyMember = bool (cGZPersistDBSerialRecord::*)(const void *);
-using U8Member = bool (cGZPersistDBSerialRecord::*)(uint8_t);
-using U16Member = bool (cGZPersistDBSerialRecord::*)(uint16_t);
-using S16Member = bool (cGZPersistDBSerialRecord::*)(int16_t);
-using U32Member = bool (cGZPersistDBSerialRecord::*)(uint32_t);
-using U64Member = bool (cGZPersistDBSerialRecord::*)(uint64_t);
-using F32Member = bool (cGZPersistDBSerialRecord::*)(float);
-using F64Member = bool (cGZPersistDBSerialRecord::*)(double);
 
 // The single-value setters take their argument on the stack: Width 4 or 8 bytes. The arguments are random
 // bit patterns passed as integers, and the replacement is called through its own code address, so floats
@@ -395,7 +385,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_QueryInterface, 0x99cfa0)
     auto orig = ctx.Original<QueryFn>(0x99cfa0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[0] = Addr(static_cast<QueryMember>(&cGZPersistDBSerialRecord::QueryInterface));
+    routed.primary[0] = Fn(&A::QueryInterface);
 
     const uint32_t ids[] = {0, 1, 2, 0x051b11bd, 0x051b11bc, 0x051b11bb, 0xc51b11cb, 0xc56b8f08, 0xe56b8f03,
                             0xc51b11cc, 0xc56b8f09, 0xe56b8f04, 0x80000000u, 0xffffffffu};
@@ -416,7 +406,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_QueryInterface, 0x99cfa0)
         });
         auto runOurs = Run(plain, s, [&](uint8_t *self, int64_t &extra) {
             void *out = reinterpret_cast<void *>(kUnchanged);
-            bool r = reinterpret_cast<cGZPersistDBSerialRecord *>(self)->QueryInterface(riid, &out);
+            bool r = A::QueryInterface(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, riid, &out);
             extra = out == reinterpret_cast<void *>(kUnchanged) ? INT64_MIN
                 : out == nullptr                                 ? INT64_MIN + 1
                                                                   : Off(out);
@@ -439,7 +429,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_AddRef, 0x97b790)
     auto orig = ctx.Original<RefFn>(0x97b790);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[1] = Addr(static_cast<RefMember>(&cGZPersistDBSerialRecord::AddRef));
+    routed.primary[1] = Fn(&A::AddRef);
 
     std::mt19937 rng(0xadd);
     for (int i = 0; i < 4000; ++i) {
@@ -451,7 +441,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_AddRef, 0x97b790)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = reinterpret_cast<cGZPersistDBSerialRecord *>(self)->AddRef();
+            valOurs = A::AddRef(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -468,7 +458,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_Release, 0x99d0a0)
     auto orig = ctx.Original<RefFn>(0x99d0a0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[2] = Addr(static_cast<ReleaseMember>(&cGZPersistDBSerialRecord::Release));
+    routed.primary[2] = Fn(&A::Release);
 
     std::mt19937 rng(0x9e1);
     const uint16_t edges[] = {0, 1, 2, 3, 0xfffe, 0xffff};
@@ -481,7 +471,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_Release, 0x99d0a0)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = reinterpret_cast<cGZPersistDBSerialRecord *>(self)->Release();
+            valOurs = A::Release(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -498,59 +488,59 @@ DIFF_TEST(cGZPersistDBSerialRecord_Release, 0x99d0a0)
 DIFF_TEST(cGZPersistDBSerialRecord_FieldUint8, 0x99bea0)
 {
     std::mt19937 rng(0x08);
-    CheckSingle(ctx, "GetFieldUint8", 0x99bea0, 5, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint8), 1, rng,
+    CheckSingle(ctx, "GetFieldUint8", 0x99bea0, 5, Fn(&A::GetFieldUint8), 1, rng,
                 5000);
-    CheckSingle(ctx, "GetFieldUint8 (alias)", 0x99bea0, 7, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint8), 1,
+    CheckSingle(ctx, "GetFieldUint8 (alias)", 0x99bea0, 7, Fn(&A::GetFieldUint8), 1,
                 rng, 1000);
-    CheckCounted(ctx, "GetFieldUint8 (count)", 0x99beb0, 4, static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldUint8),
+    CheckCounted(ctx, "GetFieldUint8 (count)", 0x99beb0, 4, Fn(&A::GetFieldUint8Array),
                  1, rng, 5000);
     CheckCounted(ctx, "GetFieldUint8 (count, alias)", 0x99beb0, 6,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldUint8), 1, rng, 1000);
+                 Fn(&A::GetFieldUint8Array), 1, rng, 1000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_FieldUint16, 0x99bc80)
 {
     std::mt19937 rng(0x16);
-    CheckSingle(ctx, "GetFieldUint16", 0x99bc80, 9, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint16), 2, rng,
+    CheckSingle(ctx, "GetFieldUint16", 0x99bc80, 9, Fn(&A::GetFieldUint16), 2, rng,
                 5000);
     CheckCounted(ctx, "GetFieldUint16 (count)", 0x99bcc0, 8,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldUint16), 2, rng, 5000);
+                 Fn(&A::GetFieldUint16Array), 2, rng, 5000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_FieldUint32, 0x99bd20)
 {
     std::mt19937 rng(0x32);
-    CheckSingle(ctx, "GetFieldUint32", 0x99bd20, 13, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint32), 4, rng,
+    CheckSingle(ctx, "GetFieldUint32", 0x99bd20, 13, Fn(&A::GetFieldUint32), 4, rng,
                 5000);
     CheckCounted(ctx, "GetFieldUint32 (count)", 0x99bd60, 12,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldUint32), 4, rng, 5000);
+                 Fn(&A::GetFieldUint32Array), 4, rng, 5000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_FieldUint64, 0x99bdc0)
 {
     std::mt19937 rng(0x64);
-    CheckSingle(ctx, "GetFieldUint64", 0x99bdc0, 17, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint64), 8, rng,
+    CheckSingle(ctx, "GetFieldUint64", 0x99bdc0, 17, Fn(&A::GetFieldUint64), 8, rng,
                 5000);
     CheckCounted(ctx, "GetFieldUint64 (count)", 0x99be20, 16,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldUint64), 8, rng, 5000);
+                 Fn(&A::GetFieldUint64Array), 8, rng, 5000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_FieldFloat32, 0x99bbb0)
 {
     std::mt19937 rng(0xf32);
-    CheckSingle(ctx, "GetFieldFloat32", 0x99bbb0, 21, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldFloat32), 4, rng,
+    CheckSingle(ctx, "GetFieldFloat32", 0x99bbb0, 21, Fn(&A::GetFieldFloat32), 4, rng,
                 5000);
     CheckCounted(ctx, "GetFieldFloat32 (count)", 0x99bbc0, 20,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldFloat32), 4, rng, 5000);
+                 Fn(&A::GetFieldFloat32Array), 4, rng, 5000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_FieldFloat64, 0x99bbe0)
 {
     std::mt19937 rng(0xf64);
-    CheckSingle(ctx, "GetFieldFloat64", 0x99bbe0, 23, static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldFloat64), 8, rng,
+    CheckSingle(ctx, "GetFieldFloat64", 0x99bbe0, 23, Fn(&A::GetFieldFloat64), 8, rng,
                 5000);
     CheckCounted(ctx, "GetFieldFloat64 (count)", 0x99bbf0, 22,
-                 static_cast<CountedMember>(&cGZPersistDBSerialRecord::GetFieldFloat64), 8, rng, 5000);
+                 Fn(&A::GetFieldFloat64Array), 8, rng, 5000);
 }
 
 // GetFieldResKey reads three uint32s through slot 13. The chained run also routes slot 13 to our
@@ -560,9 +550,9 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldResKey, 0x99bc10)
     auto orig = ctx.Original<OneFn>(0x99bc10);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[25] = Addr(static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldResKey));
+    routed.primary[25] = Fn(&A::GetFieldResKey);
     Tables chained = routed;
-    chained.primary[cGZPersistDBSerialRecord::kGetUint32Slot] = Addr(static_cast<OneMember>(&cGZPersistDBSerialRecord::GetFieldUint32));
+    chained.primary[kGetUint32Slot] = Fn(&A::GetFieldUint32);
 
     std::mt19937 rng(0x7e5);
     for (int i = 0; i < 5000; ++i) {
@@ -570,7 +560,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldResKey, 0x99bc10)
         Scene s = MakeScene(rng, 12, 0);
         auto runOrig = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, self + kDst); });
         auto runOurs = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecord *>(self)->GetFieldResKey(self + kDst);
+            return A::GetFieldResKey(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, reinterpret_cast<cGZPersistResourceKey *>(self + kDst));
         });
         auto runChained = Run(chained, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<OneFn>(self, 25)(self, self + kDst);
@@ -584,16 +574,16 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldResKey, 0x99d140)
     auto orig = ctx.Original<KeyFn>(0x99d140);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[49] = Addr(static_cast<KeyMember>(&cGZPersistDBSerialRecord::SetFieldResKey));
+    routed.primary[49] = Fn(&A::SetFieldResKey);
     Tables chained = routed;
-    chained.primary[cGZPersistDBSerialRecord::kSetUint32Slot] = Addr(static_cast<U32Member>(&cGZPersistDBSerialRecord::SetFieldUint32));
+    chained.primary[kSetUint32Slot] = Fn(&A::SetFieldUint32);
 
     std::mt19937 rng(0x5e7);
     for (int i = 0; i < 4000; ++i) {
         Scene s = MakeWriteScene(rng, 0);
         auto runOrig = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, self + kDst); });
         auto runOurs = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecord *>(self)->SetFieldResKey(self + kDst);
+            return A::SetFieldResKey(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, reinterpret_cast<const cGZPersistResourceKey *>(self + kDst));
         });
         auto runChained = Run(chained, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<KeyFn>(self, 49)(self, self + kDst);
@@ -605,70 +595,70 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldResKey, 0x99d140)
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldUint8, 0x99d540)
 {
     std::mt19937 rng(0x5a8);
-    CheckValueSet<4>(ctx, "SetFieldUint8", 0x99d540, 29, Addr(static_cast<U8Member>(&cGZPersistDBSerialRecord::SetFieldUint8)), rng,
+    CheckValueSet<4>(ctx, "SetFieldUint8", 0x99d540, 29, Fn(&A::SetFieldUint8), rng,
                      3000);
-    CheckValueSet<4>(ctx, "SetFieldUint8 (alias)", 0x99d540, 31, Addr(static_cast<U8Member>(&cGZPersistDBSerialRecord::SetFieldUint8)),
+    CheckValueSet<4>(ctx, "SetFieldUint8 (alias)", 0x99d540, 31, Fn(&A::SetFieldUint8),
                      rng, 1000);
     CheckCountedSet<1>(ctx, "SetFieldUint8 (count)", 0x99d560, 28,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint8)), rng, 3000);
+                       Fn(&A::SetFieldUint8Array), rng, 3000);
     CheckCountedSet<1>(ctx, "SetFieldUint8 (count, alias)", 0x99d560, 30,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint8)), rng, 1000);
+                       Fn(&A::SetFieldUint8Array), rng, 1000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldUint16, 0x99d5c0)
 {
     std::mt19937 rng(0x5a16);
-    CheckValueSet<4>(ctx, "SetFieldUint16", 0x99d5c0, 33, Addr(static_cast<U16Member>(&cGZPersistDBSerialRecord::SetFieldUint16)), rng,
+    CheckValueSet<4>(ctx, "SetFieldUint16", 0x99d5c0, 33, Fn(&A::SetFieldUint16), rng,
                      3000);
     CheckCountedSet<2>(ctx, "SetFieldUint16 (count)", 0x99d1d0, 32,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint16)), rng, 3000);
+                       Fn(&A::SetFieldUint16Array), rng, 3000);
     CheckCountedSet<2>(ctx, "SetFieldUint16 (count, alias)", 0x99d1d0, 34,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint16)), rng, 1000);
+                       Fn(&A::SetFieldUint16Array), rng, 1000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldSint16, 0x99d190)
 {
     std::mt19937 rng(0x5a17);
-    CheckValueSet<4>(ctx, "SetFieldSint16", 0x99d190, 35, Addr(static_cast<S16Member>(&cGZPersistDBSerialRecord::SetFieldSint16)), rng,
+    CheckValueSet<4>(ctx, "SetFieldSint16", 0x99d190, 35, Fn(&A::SetFieldSint16), rng,
                      3000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldUint32, 0x99d2b0)
 {
     std::mt19937 rng(0x5a32);
-    CheckValueSet<4>(ctx, "SetFieldUint32", 0x99d2b0, 37, Addr(static_cast<U32Member>(&cGZPersistDBSerialRecord::SetFieldUint32)), rng,
+    CheckValueSet<4>(ctx, "SetFieldUint32", 0x99d2b0, 37, Fn(&A::SetFieldUint32), rng,
                      3000);
     CheckCountedSet<4>(ctx, "SetFieldUint32 (count)", 0x99d2f0, 36,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint32)), rng, 3000);
+                       Fn(&A::SetFieldUint32Array), rng, 3000);
     CheckCountedSet<4>(ctx, "SetFieldUint32 (count, alias)", 0x99d2f0, 38,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint32)), rng, 1000);
+                       Fn(&A::SetFieldUint32Array), rng, 1000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldUint64, 0x99d600)
 {
     std::mt19937 rng(0x5a64);
-    CheckValueSet<8>(ctx, "SetFieldUint64", 0x99d600, 41, Addr(static_cast<U64Member>(&cGZPersistDBSerialRecord::SetFieldUint64)), rng,
+    CheckValueSet<8>(ctx, "SetFieldUint64", 0x99d600, 41, Fn(&A::SetFieldUint64), rng,
                      3000);
     CheckCountedSet<8>(ctx, "SetFieldUint64 (count)", 0x99d3d0, 40,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldUint64)), rng, 3000);
+                       Fn(&A::SetFieldUint64Array), rng, 3000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldFloat32, 0x99d0c0)
 {
     std::mt19937 rng(0x5af32);
-    CheckValueSet<4>(ctx, "SetFieldFloat32", 0x99d0c0, 45, Addr(static_cast<F32Member>(&cGZPersistDBSerialRecord::SetFieldFloat32)),
+    CheckValueSet<4>(ctx, "SetFieldFloat32", 0x99d0c0, 45, Fn(&A::SetFieldFloat32),
                      rng, 3000);
     CheckCountedSet<4>(ctx, "SetFieldFloat32 (count)", 0x99d0e0, 44,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldFloat32)), rng, 3000);
+                       Fn(&A::SetFieldFloat32Array), rng, 3000);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldFloat64, 0x99d100)
 {
     std::mt19937 rng(0x5af64);
-    CheckValueSet<8>(ctx, "SetFieldFloat64", 0x99d100, 47, Addr(static_cast<F64Member>(&cGZPersistDBSerialRecord::SetFieldFloat64)),
+    CheckValueSet<8>(ctx, "SetFieldFloat64", 0x99d100, 47, Fn(&A::SetFieldFloat64),
                      rng, 3000);
     CheckCountedSet<8>(ctx, "SetFieldFloat64 (count)", 0x99d120, 46,
-                       Addr(static_cast<CountedSetMember>(&cGZPersistDBSerialRecord::SetFieldFloat64)), rng, 3000);
+                       Fn(&A::SetFieldFloat64Array), rng, 3000);
 }
 
 // ---- Further slots -------------------------------------------------------------------------------
@@ -676,19 +666,12 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldFloat64, 0x99d100)
 namespace {
 
 using StringSetFn = bool(__thiscall *)(void *, const void *);
-using StringSetMember = bool (cGZPersistDBSerialRecord::*)(const cIGZString *);
 using StringGetFn = bool(__thiscall *)(void *, void *);
 using BlobReadFn = bool(__thiscall *)(void *, void *, uint32_t, uint32_t);
-using BlobReadMember = bool (cGZPersistDBSerialRecord::*)(void *, uint32_t, uint32_t);
 using BlobWriteFn = bool(__thiscall *)(void *, const void *, uint32_t, uint32_t);
-using BlobWriteMember = bool (cGZPersistDBSerialRecord::*)(const void *, uint32_t, uint32_t);
 using PtrFn = void *(__thiscall *)(void *, const void *);
-using PtrMember = void *(cGZPersistDBSerialRecord::*)(const cIGZString *);
 using PtrGetFn = void *(__thiscall *)(void *, void *);
-using PtrGetMember = void *(cGZPersistDBSerialRecord::*)(cIGZString *);
 using PtrUnusedFn = void *(__thiscall *)(void *, uint32_t);
-using PtrUnusedMember = void *(cGZPersistDBSerialRecord::*)(uint32_t);
-using S64Member = bool (cGZPersistDBSerialRecord::*)(int64_t);
 
 // Returned pointers: the offset from the object if inside it, -1 for null, -2 for anything else.
 int64_t PtrOff(const void *p)
@@ -703,7 +686,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldSint64, 0x99d4d0)
 {
     // int64_t and uint64_t arguments share a calling convention, so the Uint64 harness takes this one too.
     std::mt19937 rng(0x5a64);
-    auto ours = Addr(static_cast<S64Member>(&cGZPersistDBSerialRecord::SetFieldSint64));
+    auto ours = Fn(&A::SetFieldSint64);
     CheckValueSet<8>(ctx, "SetFieldSint64", 0x99d4d0, 43, ours, rng, 3000);
 }
 
@@ -713,7 +696,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldString, 0x99d570)
     auto orig = ctx.Original<StringSetFn>(0x99d570);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[48] = Addr(static_cast<StringSetMember>(&cGZPersistDBSerialRecord::SetFieldString));
+    routed.primary[48] = Fn(&A::SetFieldString);
 
     std::mt19937 rng(0x5a48);
     for (int i = 0; i < 4000; ++i) {
@@ -724,7 +707,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldString, 0x99d570)
         Scene s = MakeWriteScene(rng, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, &gStr); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecord *>(self)->SetFieldString(reinterpret_cast<cIGZString *>(&gStr));
+            return A::SetFieldString(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, reinterpret_cast<cIGZString *>(&gStr));
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<StringSetFn>(self, 48)(self, &gStr);
@@ -740,7 +723,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldBlob, 0x99cd60)
     auto orig = ctx.Original<BlobReadFn>(0x99cd60);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[57] = Addr(static_cast<BlobReadMember>(&cGZPersistDBSerialRecord::GetFieldBlob));
+    routed.primary[57] = Fn(&A::GetFieldBlob);
 
     std::mt19937 rng(0x6b1);
     const uint32_t sizes[] = {0, 1, 2, 3, 4, 8, 0x40000000u, 0x80000000u};
@@ -752,7 +735,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldBlob, 0x99cd60)
         Scene s = MakeScene(rng, maxBytes > 64 ? 64 : maxBytes, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, self + kDst, size, count); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecord *>(self)->GetFieldBlob(self + kDst, size, count);
+            return A::GetFieldBlob(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, self + kDst, size, count);
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<BlobReadFn>(self, 57)(self, self + kDst, size, count);
@@ -766,7 +749,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldBlob, 0x99dd40)
     auto orig = ctx.Original<BlobWriteFn>(0x99dd40);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[58] = Addr(static_cast<BlobWriteMember>(&cGZPersistDBSerialRecord::SetFieldBlob));
+    routed.primary[58] = Fn(&A::SetFieldBlob);
 
     std::mt19937 rng(0x6b2);
     // The fake raw write reads n bytes of the source, so the products stay within the 64-byte source. The
@@ -782,7 +765,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldBlob, 0x99dd40)
         Scene s = MakeWriteScene(rng, 64);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self, s.source.data(), size, count); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecord *>(self)->SetFieldBlob(s.source.data(), size, count);
+            return A::SetFieldBlob(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, s.source.data(), size, count);
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<BlobWriteFn>(self, 58)(self, s.source.data(), size, count);
@@ -799,9 +782,9 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldStringThenOStream, 0x99b930)
     auto orig = ctx.Original<PtrFn>(0x99b930);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[59] = Addr(static_cast<PtrMember>(&cGZPersistDBSerialRecord::SetFieldStringThenOStream));
+    routed.primary[59] = Fn(&A::SetFieldStringThenOStream);
     Tables chained = routed;
-    chained.primary[48] = Addr(static_cast<StringSetMember>(&cGZPersistDBSerialRecord::SetFieldString));
+    chained.primary[48] = Fn(&A::SetFieldString);
 
     std::mt19937 rng(0x5b9);
     for (int i = 0; i < 3000; ++i) {
@@ -814,7 +797,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldStringThenOStream, 0x99b930)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &e) {
-            e = PtrOff(reinterpret_cast<cGZPersistDBSerialRecord *>(self)->SetFieldStringThenOStream(reinterpret_cast<cIGZString *>(&gStr)));
+            e = PtrOff(A::SetFieldStringThenOStream(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, reinterpret_cast<cIGZString *>(&gStr)));
             return true;
         });
         auto c = Run(chained, s, [&](uint8_t *self, int64_t &e) {
@@ -830,7 +813,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetOStream, 0x99b950)
     auto orig = ctx.Original<PtrUnusedFn>(0x99b950);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[60] = Addr(static_cast<PtrUnusedMember>(&cGZPersistDBSerialRecord::GetOStream));
+    routed.primary[60] = Fn(&A::GetOStream);
 
     std::mt19937 rng(0x5b0);
     for (int i = 0; i < 2000; ++i) {
@@ -841,7 +824,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetOStream, 0x99b950)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &e) {
-            e = PtrOff(reinterpret_cast<cGZPersistDBSerialRecord *>(self)->GetOStream(unused));
+            e = PtrOff(A::GetOStream(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, unused));
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &e) {
@@ -858,7 +841,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldStringThenIStream, 0x99b910)
     auto orig = ctx.Original<PtrGetFn>(0x99b910);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[61] = Addr(static_cast<PtrGetMember>(&cGZPersistDBSerialRecord::GetFieldStringThenIStream));
+    routed.primary[61] = Fn(&A::GetFieldStringThenIStream);
 
     std::mt19937 rng(0x5b1);
     for (int i = 0; i < 2000; ++i) {
@@ -868,7 +851,7 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldStringThenIStream, 0x99b910)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &e) {
-            e = PtrOff(reinterpret_cast<cGZPersistDBSerialRecord *>(self)->GetFieldStringThenIStream(reinterpret_cast<cIGZString *>(&gStr)));
+            e = PtrOff(A::GetFieldStringThenIStream(reinterpret_cast<cGZPersistDBSerialRecord *>(self), nullptr, reinterpret_cast<cIGZString *>(&gStr)));
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &e) {
@@ -886,12 +869,6 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldStringThenIStream, 0x99b910)
 // vtable pointers are set by Run, so the vtable call is real.
 
 namespace {
-
-using ThunkRawReadMember = bool (cGZPersistDBSerialRecordThunks::*)(void *, uint32_t);
-using ThunkRawWriteMember = bool (cGZPersistDBSerialRecordThunks::*)(const void *, uint32_t);
-using ThunkSkipMember = bool (cGZPersistDBSerialRecordThunks::*)(uint32_t);
-using ThunkStringGetMember = bool (cGZPersistDBSerialRecordThunks::*)(cIGZString *);
-using ThunkStringSetMember = bool (cGZPersistDBSerialRecordThunks::*)(const cIGZString *);
 using SkipFn = bool(__thiscall *)(void *, uint32_t);
 
 // Primary slot 56 is a shared stub that returns false and has no effect. Replacing it with a recording
@@ -910,7 +887,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_GetVoid, 0x99cee0)
     auto orig = ctx.Original<CountedFn>(0x99cee0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.istream[17] = Addr(static_cast<ThunkRawReadMember>(&cGZPersistDBSerialRecordThunks::GetVoid));
+    routed.istream[17] = Fn(&A::GetVoid);
 
     std::mt19937 rng(0x7e1);
     for (int i = 0; i < 4000; ++i) {
@@ -918,7 +895,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_GetVoid, 0x99cee0)
         Scene s = MakeScene(rng, n, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self + 48, self + kDst, n); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 48)->GetVoid(self + kDst, n);
+            return A::GetVoid(reinterpret_cast<cRZIStream *>(self + 48), nullptr, self + kDst, n);
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<CountedFn>(self + 48, 17)(self + 48, self + kDst, n);
@@ -933,7 +910,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetVoid, 0x99de60)
     auto orig = ctx.Original<Fn>(0x99de60);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.stream[17] = Addr(static_cast<ThunkRawWriteMember>(&cGZPersistDBSerialRecordThunks::SetVoid));
+    routed.stream[17] = Fn(&A::SetVoid);
 
     std::mt19937 rng(0x7e2);
     for (int i = 0; i < 4000; ++i) {
@@ -941,7 +918,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetVoid, 0x99de60)
         Scene s = MakeWriteScene(rng, 64);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self + 32, s.source.data(), n); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 32)->SetVoid(s.source.data(), n);
+            return A::SetVoid(reinterpret_cast<cRZOStream *>(self + 32), nullptr, s.source.data(), n);
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
             return VirtualSlot<Fn>(self + 32, 17)(self + 32, s.source.data(), n);
@@ -957,7 +934,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_Skip, 0x99dea0)
     Tables routed = MakeTables(ctx);
     plain.primary[56] = reinterpret_cast<void *>(&FakeSkip);
     routed.primary[56] = reinterpret_cast<void *>(&FakeSkip);
-    routed.istream[3] = Addr(static_cast<ThunkSkipMember>(&cGZPersistDBSerialRecordThunks::Skip));
+    routed.istream[3] = Fn(&A::Skip);
 
     std::mt19937 rng(0x7e3);
     for (int i = 0; i < 2000; ++i) {
@@ -965,7 +942,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_Skip, 0x99dea0)
         Scene s = MakeScene(rng, 0, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self + 48, n); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 48)->Skip(n);
+            return A::Skip(reinterpret_cast<cRZIStream *>(self + 48), nullptr, n);
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) { return VirtualSlot<SkipFn>(self + 48, 3)(self + 48, n); });
         Compare(ctx, "Skip", a, b, c);
@@ -978,14 +955,14 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_GetGZStr, 0x99cd80)
     SetupFakeString();
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.istream[15] = Addr(static_cast<ThunkStringGetMember>(&cGZPersistDBSerialRecordThunks::GetGZStr));
+    routed.istream[15] = Fn(&A::GetGZStr);
 
     std::mt19937 rng(0x7e4);
     for (int i = 0; i < 2000; ++i) {
         Scene s = MakeScene(rng, 0, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self + 48, &gStr); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 48)->GetGZStr(reinterpret_cast<cIGZString *>(&gStr));
+            return A::GetGZStr(reinterpret_cast<cRZIStream *>(self + 48), nullptr, reinterpret_cast<cIGZString *>(&gStr));
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) { return VirtualSlot<StringGetFn>(self + 48, 15)(self + 48, &gStr); });
         Compare(ctx, "GetGZStr", a, b, c);
@@ -999,9 +976,9 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetGZStr, 0x99dd60)
     auto orig = ctx.Original<StringSetFn>(0x99dd60);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.stream[15] = Addr(static_cast<ThunkStringSetMember>(&cGZPersistDBSerialRecordThunks::SetGZStr));
+    routed.stream[15] = Fn(&A::SetGZStr);
     Tables chained = routed;
-    chained.primary[48] = Addr(static_cast<StringSetMember>(&cGZPersistDBSerialRecord::SetFieldString));
+    chained.primary[48] = Fn(&A::SetFieldString);
 
     std::mt19937 rng(0x7e5);
     for (int i = 0; i < 3000; ++i) {
@@ -1011,7 +988,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetGZStr, 0x99dd60)
         Scene s = MakeWriteScene(rng, 0);
         auto a = Run(plain, s, [&](uint8_t *self, int64_t &) { return orig(self + 32, &gStr); });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            return reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 32)->SetGZStr(reinterpret_cast<cIGZString *>(&gStr));
+            return A::SetGZStr(reinterpret_cast<cRZOStream *>(self + 32), nullptr, reinterpret_cast<cIGZString *>(&gStr));
         });
         auto c = Run(chained, s, [&](uint8_t *self, int64_t &) { return VirtualSlot<StringSetFn>(self + 32, 15)(self + 32, &gStr); });
         Compare(ctx, "SetGZStr", a, b, c);
@@ -1020,15 +997,13 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetGZStr, 0x99dd60)
 
 // The +4 (cGZPersistDBRecord) thunks: `this` is the record subobject at +4, and each one tail-jumps to the
 // primary. The routed runs replace the +4 vtable's slot with our thunk, so the vtable path reaches it.
-using ThunkRefMember = uint32_t (cGZPersistDBSerialRecordThunks::*)();
-using ThunkQueryMember = bool (cGZPersistDBSerialRecordThunks::*)(uint32_t, void **);
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_AddRef4, 0x1dab02)
 {
     auto orig = ctx.Original<RefFn>(0x1dab02);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.record[1] = Addr(static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::AddRef4));
+    routed.record[1] = Fn(&A::AddRefRecord);
 
     std::mt19937 rng(0x4a1);
     for (int i = 0; i < 4000; ++i) {
@@ -1040,7 +1015,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_AddRef4, 0x1dab02)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 4)->AddRef4();
+            valOurs = A::AddRefRecord(reinterpret_cast<cGZPersistDBRecord *>(self + 4), nullptr);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -1057,7 +1032,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_Release4, 0x1e3950)
     auto orig = ctx.Original<RefFn>(0x1e3950);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.record[2] = Addr(static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::Release4));
+    routed.record[2] = Fn(&A::ReleaseRecord);
 
     std::mt19937 rng(0x4e3);
     const uint16_t edges[] = {0, 1, 2, 3, 0xfffe, 0xffff};
@@ -1070,7 +1045,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_Release4, 0x1e3950)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 4)->Release4();
+            valOurs = A::ReleaseRecord(reinterpret_cast<cGZPersistDBRecord *>(self + 4), nullptr);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -1089,7 +1064,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface4, 0x1e2de3)
     auto orig = ctx.Original<QueryFn>(0x1e2de3);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.record[0] = Addr(static_cast<ThunkQueryMember>(&cGZPersistDBSerialRecordThunks::QueryInterface4));
+    routed.record[0] = Fn(&A::QueryInterfaceRecord);
 
     const uint32_t ids[] = {0, 1, 2, 0x051b11bd, 0xc51b11cb, 0xc56b8f08, 0xe56b8f03, 0xffffffffu};
     std::mt19937 rng(0x4f1);
@@ -1107,7 +1082,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface4, 0x1e2de3)
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &extra) {
             void *out = reinterpret_cast<void *>(kUnchanged);
-            bool r = reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 4)->QueryInterface4(riid, &out);
+            bool r = A::QueryInterfaceRecord(reinterpret_cast<cGZPersistDBRecord *>(self + 4), nullptr, riid, &out);
             extra = out == reinterpret_cast<void *>(kUnchanged) ? INT64_MIN
                 : out == nullptr                                 ? INT64_MIN + 1
                                                                   : Off(out);
@@ -1128,14 +1103,14 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface4, 0x1e2de3)
 // The +32 and +48 IUnknown thunks. Each one must reach the primary's AddRef, Release or QueryInterface with the
 // same arguments as the original, so the same cases as the +4 thunks run here against those subobjects.
 // `slot` is the subobject's IUnknown slot, which the routed run replaces with our thunk.
-void CheckRefThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t offset, int slot, ThunkRefMember ours,
+void CheckRefThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t offset, int slot, void *ours,
                    uint32_t seed)
 {
     auto orig = ctx.Original<RefFn>(rva);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
     auto &routedTable = offset == 0x20 ? routed.stream : routed.istream;
-    routedTable[slot] = Addr(ours);
+    routedTable[slot] = ours;
 
     std::mt19937 rng(seed);
     const uint16_t edges[] = {0, 1, 2, 3, 0xfffe, 0xffff};
@@ -1148,7 +1123,7 @@ void CheckRefThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint3
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = (reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + offset)->*ours)();
+            valOurs = reinterpret_cast<RefFn>(ours)(self + offset);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -1162,14 +1137,14 @@ void CheckRefThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint3
     }
 }
 
-void CheckQueryThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t offset, int slot, ThunkQueryMember ours,
+void CheckQueryThunk(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t offset, int slot, void *ours,
                      uint32_t seed)
 {
     auto orig = ctx.Original<QueryFn>(rva);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
     auto &routedTable = offset == 0x20 ? routed.stream : routed.istream;
-    routedTable[slot] = Addr(ours);
+    routedTable[slot] = ours;
 
     const uint32_t ids[] = {0, 1, 2, 0x051b11bd, 0xc51b11cb, 0xc56b8f08, 0xe56b8f03, 0xffffffffu};
     std::mt19937 rng(seed);
@@ -1187,7 +1162,7 @@ void CheckQueryThunk(difftest::Context &ctx, const char *name, uint32_t rva, uin
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &extra) {
             void *out = reinterpret_cast<void *>(kUnchanged);
-            bool r = (reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + offset)->*ours)(riid, &out);
+            bool r = reinterpret_cast<QueryFn>(ours)(self + offset, riid, &out);
             extra = out == reinterpret_cast<void *>(kUnchanged) ? INT64_MIN
                 : out == nullptr                                 ? INT64_MIN + 1
                                                                   : Off(out);
@@ -1207,36 +1182,36 @@ void CheckQueryThunk(difftest::Context &ctx, const char *name, uint32_t rva, uin
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_AddRef32, 0x1dab0a)
 {
-    CheckRefThunk(ctx, "AddRef32", 0x1dab0a, 0x20, 1, static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::AddRef32), 0x5a1);
+    CheckRefThunk(ctx, "AddRef32", 0x1dab0a, 0x20, 1, Fn(&A::AddRefOStream), 0x5a1);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_Release32, 0x1e3958)
 {
-    CheckRefThunk(ctx, "Release32", 0x1e3958, 0x20, 2, static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::Release32),
+    CheckRefThunk(ctx, "Release32", 0x1e3958, 0x20, 2, Fn(&A::ReleaseOStream),
                   0x5e1);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface32, 0x1e2deb)
 {
     CheckQueryThunk(ctx, "QueryInterface32", 0x1e2deb, 0x20, 0,
-                    static_cast<ThunkQueryMember>(&cGZPersistDBSerialRecordThunks::QueryInterface32), 0x5f1);
+                    Fn(&A::QueryInterfaceOStream), 0x5f1);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_AddRef48, 0x1dab12)
 {
-    CheckRefThunk(ctx, "AddRef48", 0x1dab12, 0x30, 1, static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::AddRef48), 0x6a1);
+    CheckRefThunk(ctx, "AddRef48", 0x1dab12, 0x30, 1, Fn(&A::AddRefIStream), 0x6a1);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_Release48, 0x1e3960)
 {
-    CheckRefThunk(ctx, "Release48", 0x1e3960, 0x30, 2, static_cast<ThunkRefMember>(&cGZPersistDBSerialRecordThunks::Release48),
+    CheckRefThunk(ctx, "Release48", 0x1e3960, 0x30, 2, Fn(&A::ReleaseIStream),
                   0x6e1);
 }
 
 DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface48, 0x1e2df3)
 {
     CheckQueryThunk(ctx, "QueryInterface48", 0x1e2df3, 0x30, 0,
-                    static_cast<ThunkQueryMember>(&cGZPersistDBSerialRecordThunks::QueryInterface48), 0x6f1);
+                    Fn(&A::QueryInterfaceIStream), 0x6f1);
 }
 
 // +48 slot 18: the original returns 0 in al (its shared target is `xor al, al; ret`). Only al is compared, since the
@@ -1244,11 +1219,10 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_QueryInterface48, 0x1e2df3)
 DIFF_TEST(cGZPersistDBSerialRecordThunks_GetError48, 0x1dff06)
 {
     using ErrFn = uint8_t(__thiscall *)(void *);
-    using ErrMember = uint8_t (cGZPersistDBSerialRecordThunks::*)();
     auto orig = ctx.Original<ErrFn>(0x1dff06);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.istream[18] = Addr(static_cast<ErrMember>(&cGZPersistDBSerialRecordThunks::GetError48));
+    routed.istream[18] = Fn(&A::GetErrorIStream);
 
     std::mt19937 rng(0x6e4);
     for (int i = 0; i < 2000; ++i) {
@@ -1259,7 +1233,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_GetError48, 0x1dff06)
             return true;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &) {
-            valOurs = reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 48)->GetError48();
+            valOurs = A::GetErrorIStream(reinterpret_cast<cRZIStream *>(self + 48), nullptr);
             return true;
         });
         auto c = Run(routed, s, [&](uint8_t *self, int64_t &) {
@@ -1316,13 +1290,12 @@ int64_t TempFreed()
 DIFF_TEST(cGZPersistDBSerialRecordThunks_SetRZCharStr, 0x99dda0)
 {
     using SetRZFn = bool(__thiscall *)(void *, const char *);
-    using SetRZMember = bool (cGZPersistDBSerialRecordThunks::*)(const char *);
     auto orig = ctx.Original<SetRZFn>(0x99dda0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
     plain.primary[48] = reinterpret_cast<void *>(&FakeSetString);
     routed.primary[48] = reinterpret_cast<void *>(&FakeSetString);
-    routed.stream[14] = Addr(static_cast<SetRZMember>(&cGZPersistDBSerialRecordThunks::SetRZCharStr));
+    routed.stream[14] = Fn(&A::SetRZCharStr);
 
     const uint32_t edges[] = {0, 1, 15, 16, 17, 31, 32, 255, 256, 257};
     std::mt19937 rng(0x5c1);
@@ -1337,7 +1310,7 @@ DIFF_TEST(cGZPersistDBSerialRecordThunks_SetRZCharStr, 0x99dda0)
             return r;
         });
         auto b = Run(plain, s, [&](uint8_t *self, int64_t &extra) {
-            bool r = (reinterpret_cast<cGZPersistDBSerialRecordThunks *>(self + 32)->SetRZCharStr(text.c_str()));
+            bool r = (A::SetRZCharStr(reinterpret_cast<cRZOStream *>(self + 32), nullptr, text.c_str()));
             extra = TempFreed();
             return r;
         });

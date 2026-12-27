@@ -2,6 +2,8 @@
 // converters between colour words and B, G, R, A bytes, sizes and tiled addressing, and the helpers that pick a record type.
 #include "gz/GimexFshLeaves.h"
 
+#include <cstring>
+
 namespace gimex {
 
 namespace fsh {
@@ -57,7 +59,7 @@ uint32_t Scale(uint32_t value, uint32_t maximum, uint32_t half)
 
 uint32_t Bytes(uint32_t blue, uint32_t green, uint32_t red, uint32_t alpha)
 {
-    return (blue & kFull) | (green & kFull) << 8 | (red & kFull) << 16 | (alpha & kFull) << 24;
+    return (blue & kFull) | ((green & kFull) << 8) | ((red & kFull) << 16) | ((alpha & kFull) << 24);
 }
 
 // The scaled-down byte of a packer (levels * value, rounded).
@@ -156,9 +158,10 @@ void __cdecl PutLittleEndian(void *dest, uint32_t value, int32_t width)
     if (width == kOneByte) {
         bytes[0] = static_cast<uint8_t>(value);
     } else if (width == kTwoBytes) {
-        *reinterpret_cast<uint16_t *>(bytes) = static_cast<uint16_t>(value);
+        const uint16_t half = static_cast<uint16_t>(value);
+        std::memcpy(bytes, &half, sizeof(half));
     } else if (width == kFourBytes) {
-        *reinterpret_cast<uint32_t *>(bytes) = value;
+        std::memcpy(bytes, &value, sizeof(value));
     } else if (width == kThreeBytes) {
         bytes[0] = static_cast<uint8_t>(value);
         bytes[1] = static_cast<uint8_t>(value >> 8);
@@ -200,54 +203,54 @@ void __cdecl PutWord(void *dest, uint32_t value, int32_t width, int32_t platform
 // 0x8841b0
 uint32_t __cdecl Colour2101010(uint32_t word)
 {
-    return Bytes(Scale(word & kMax10, kMax10, kHalf10), Scale(word >> 10 & kMax10, kMax10, kHalf10),
-                 Scale(word >> 20 & kMax10, kMax10, kHalf10), Scale(word >> 30, kMax2, kHalf2));
+    return Bytes(Scale(word & kMax10, kMax10, kHalf10), Scale((word >> 10) & kMax10, kMax10, kHalf10),
+                 Scale((word >> 20) & kMax10, kMax10, kHalf10), Scale(word >> 30, kMax2, kHalf2));
 }
 
 // 0x88421e
 uint32_t __cdecl Colour4444(uint32_t word)
 {
-    return Bytes(Scale(word & kMax4, kMax4, kHalf4), Scale(word >> 4 & kMax4, kMax4, kHalf4),
-                 Scale(word >> 8 & kMax4, kMax4, kHalf4), Scale(word >> 12 & kMax4, kMax4, kHalf4));
+    return Bytes(Scale(word & kMax4, kMax4, kHalf4), Scale((word >> 4) & kMax4, kMax4, kHalf4),
+                 Scale((word >> 8) & kMax4, kMax4, kHalf4), Scale((word >> 12) & kMax4, kMax4, kHalf4));
 }
 
 // 0x884285
 uint32_t __cdecl Colour565(uint32_t word)
 {
-    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax6, kMax6, kHalf6),
-                 Scale(word >> 11 & kMax5, kMax5, kHalf5), kFull);
+    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax6, kMax6, kHalf6),
+                 Scale((word >> 11) & kMax5, kMax5, kHalf5), kFull);
 }
 
 // 0x8842df
 uint32_t __cdecl Colour1555(uint32_t word)
 {
-    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax5, kMax5, kHalf5),
-                 Scale(word >> 10 & kMax5, kMax5, kHalf5), 0u - (word >> 15 & 1));
+    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax5, kMax5, kHalf5),
+                 Scale((word >> 10) & kMax5, kMax5, kHalf5), 0u - ((word >> 15) & 1));
 }
 
 // 0x88433b
 uint32_t __cdecl Colour655(uint32_t word)
 {
-    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax5, kMax5, kHalf5),
-                 Scale(word >> 10 & kMax6, kMax6, kHalf6), kFull);
+    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax5, kMax5, kHalf5),
+                 Scale((word >> 10) & kMax6, kMax6, kHalf6), kFull);
 }
 
 // 0x884393
 uint32_t __cdecl Colour6666(uint32_t word)
 {
-    return Bytes(Scale(word & kMax6, kMax6, kHalf6), Scale(word >> 6 & kMax6, kMax6, kHalf6),
-                 Scale(word >> 12 & kMax6, kMax6, kHalf6), Scale(word >> 18 & kMax6, kMax6, kHalf6));
+    return Bytes(Scale(word & kMax6, kMax6, kHalf6), Scale((word >> 6) & kMax6, kMax6, kHalf6),
+                 Scale((word >> 12) & kMax6, kMax6, kHalf6), Scale((word >> 18) & kMax6, kMax6, kHalf6));
 }
 
 // 0x8846b7
 uint32_t __cdecl Colour3555(uint32_t word)
 {
     if ((word & kAlphaBit1555) == 0) {
-        return Bytes(Scale(word & kMax4, kMax4, kHalf4), Scale(word >> 4 & kMax4, kMax4, kHalf4),
-                     Scale(word >> 8 & kMax4, kMax4, kHalf4), Scale(word >> 12 & kMax3, kMax3, kHalf3));
+        return Bytes(Scale(word & kMax4, kMax4, kHalf4), Scale((word >> 4) & kMax4, kMax4, kHalf4),
+                     Scale((word >> 8) & kMax4, kMax4, kHalf4), Scale((word >> 12) & kMax3, kMax3, kHalf3));
     }
-    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax5, kMax5, kHalf5),
-                 Scale(word >> 10 & kMax5, kMax5, kHalf5), kFull);
+    return Bytes(Scale(word & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax5, kMax5, kHalf5),
+                 Scale((word >> 10) & kMax5, kMax5, kHalf5), kFull);
 }
 
 // 0x884767
@@ -267,22 +270,22 @@ uint32_t __cdecl Colour1555Alt(uint32_t word)
     } else {
         alpha = kAlpha1555Half;
     }
-    return Bytes(Scale(word >> 10 & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax5, kMax5, kHalf5),
+    return Bytes(Scale((word >> 10) & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax5, kMax5, kHalf5),
                  Scale(word & kMax5, kMax5, kHalf5), alpha);
 }
 
 // 0x88551d
 uint32_t __cdecl Colour1555Swizzled(uint32_t word)
 {
-    return Bytes(Scale(word >> 10 & kMax5, kMax5, kHalf5), Scale(word >> 5 & kMax5, kMax5, kHalf5),
-                 Scale(word & kMax5, kMax5, kHalf5), 0u - (word >> 15 & 1));
+    return Bytes(Scale((word >> 10) & kMax5, kMax5, kHalf5), Scale((word >> 5) & kMax5, kMax5, kHalf5),
+                 Scale(word & kMax5, kMax5, kHalf5), 0u - ((word >> 15) & 1));
 }
 
 // 0x8843fa
 uint32_t __cdecl Pack2101010(const uint8_t *bgra)
 {
     return Reduce(bgra[0], kMax10) |
-           (((Reduce(bgra[3], kMax2) << 10 | Reduce(bgra[2], kMax10)) << 10 | Reduce(bgra[1], kMax10)) << 10);
+           (((((Reduce(bgra[3], kMax2) << 10) | Reduce(bgra[2], kMax10)) << 10) | Reduce(bgra[1], kMax10)) << 10);
 }
 
 // 0x88445c
@@ -290,25 +293,25 @@ uint32_t __cdecl Pack4444(const uint8_t *bgra)
 {
     const uint32_t alpha = ReduceAlpha(bgra[3], kMax4);
     return Reduce(bgra[0], kMax4) |
-           (((alpha << 4 | Reduce(bgra[2], kMax4)) << 4 | Reduce(bgra[1], kMax4)) << 4);
+           (((((alpha << 4) | Reduce(bgra[2], kMax4)) << 4) | Reduce(bgra[1], kMax4)) << 4);
 }
 
 // 0x8844da
 uint16_t __cdecl Pack1555(const uint8_t *bgra)
 {
-    return static_cast<uint16_t>((((bgra[2] >> 3) | (bgra[3] >> 7) << 5) << 5 | (bgra[1] >> 3)) << 5 | (bgra[0] >> 3));
+    return static_cast<uint16_t>((((((bgra[2] >> 3) | ((bgra[3] >> 7) << 5)) << 5) | (bgra[1] >> 3)) << 5) | (bgra[0] >> 3));
 }
 
 // 0x884519
 uint16_t __cdecl Pack565(const uint8_t *bgra)
 {
-    return static_cast<uint16_t>(((bgra[2] >> 3) << 6 | (bgra[1] >> 2)) << 5 | (bgra[0] >> 3));
+    return static_cast<uint16_t>(((((bgra[2] >> 3) << 6) | (bgra[1] >> 2)) << 5) | (bgra[0] >> 3));
 }
 
 // 0x884546
 uint16_t __cdecl Pack655(const uint8_t *bgra)
 {
-    return static_cast<uint16_t>(((bgra[2] >> 2) << 5 | (bgra[1] >> 3)) << 5 | (bgra[0] >> 3));
+    return static_cast<uint16_t>(((((bgra[2] >> 2) << 5) | (bgra[1] >> 3)) << 5) | (bgra[0] >> 3));
 }
 
 // 0x884573
@@ -316,7 +319,7 @@ uint32_t __cdecl Pack6666(const uint8_t *bgra)
 {
     const uint32_t alpha = ReduceAlpha(bgra[3], kMax6);
     return Reduce(bgra[0], kMax6) |
-           (((alpha << 6 | Reduce(bgra[2], kMax6)) << 6 | Reduce(bgra[1], kMax6)) << 6);
+           (((((alpha << 6) | Reduce(bgra[2], kMax6)) << 6) | Reduce(bgra[1], kMax6)) << 6);
 }
 
 // 0x884781
@@ -333,10 +336,10 @@ uint16_t __cdecl Pack3555(const uint8_t *bgra)
 {
     uint32_t packed;
     if (bgra[3] <= kAlphaThreshold3555) {
-        packed = ((((Reduce(bgra[3], kMax3) << 4 | Reduce(bgra[2], kMax4)) << 4 | Reduce(bgra[1], kMax4)) << 4) |
+        packed = ((((((Reduce(bgra[3], kMax3) << 4) | Reduce(bgra[2], kMax4)) << 4) | Reduce(bgra[1], kMax4)) << 4) |
                   Reduce(bgra[0], kMax4));
     } else {
-        packed = ((((bgra[2] & kMask3) << 5 | bgra[1]) & kMask3) << 2) | ((bgra[0] | kForm3555Flag) >> 3);
+        packed = (((((bgra[2] & kMask3) << 5) | bgra[1]) & kMask3) << 2) | ((bgra[0] | kForm3555Flag) >> 3);
     }
     return static_cast<uint16_t>(packed);
 }
@@ -358,14 +361,14 @@ uint16_t __cdecl PackGrey88(const uint8_t *bgra)
     const double luma = LumaOf(bgra);
     int32_t level = static_cast<int32_t>(luma);
     if (luma - static_cast<double>(level) >= kRoundUp) ++level;
-    return static_cast<uint16_t>(static_cast<uint16_t>(bgra[3]) << 8 | static_cast<uint16_t>(level));
+    return static_cast<uint16_t>((static_cast<uint16_t>(bgra[3]) << 8) | static_cast<uint16_t>(level));
 }
 
 // 0x884989
 uint16_t __cdecl Pack556(const uint8_t *bgra)
 {
     if (bgra[3] < kAlphaThresholdLow) return 0;
-    return static_cast<uint16_t>(((bgra[2] & 0xfff8u) << 5 | (bgra[1] & 0xfff8u)) << 3 |
+    return static_cast<uint16_t>(((((bgra[2] & 0xfff8u) << 5) | (bgra[1] & 0xfff8u)) << 3) |
                                  static_cast<uint8_t>((bgra[0] | 4) >> 2));
 }
 
@@ -373,13 +376,13 @@ uint16_t __cdecl Pack556(const uint8_t *bgra)
 uint16_t __cdecl Pack1555Swapped(const uint8_t *bgra)
 {
     const uint32_t alpha = (bgra[3] + kPackHalf) / kFull;
-    return static_cast<uint16_t>((((alpha << 5 | (bgra[0] >> 3)) << 5 | (bgra[1] >> 3)) << 5) | (bgra[2] >> 3));
+    return static_cast<uint16_t>((((((alpha << 5) | (bgra[0] >> 3)) << 5) | (bgra[1] >> 3)) << 5) | (bgra[2] >> 3));
 }
 
 // 0x884a34
 uint32_t __cdecl Pack1555Alt(const uint8_t *bgra)
 {
-    uint32_t packed = (((bgra[0] & kMask3) << 5 | (bgra[1] & kMask3)) << 2) | static_cast<uint32_t>(bgra[2] >> 3);
+    uint32_t packed = ((((bgra[0] & kMask3) << 5) | (bgra[1] & kMask3)) << 2) | static_cast<uint32_t>(bgra[2] >> 3);
     if (bgra[3] < kAlphaThresholdLow) {
         packed = 0;
     } else if (bgra[3] < kAlphaThresholdHigh) {
@@ -456,7 +459,7 @@ int32_t __cdecl TileOffset32(int32_t x, int32_t y, int32_t width)
 // 0x884655
 int32_t __cdecl TileOffset4(int32_t x, int32_t y, int32_t width)
 {
-    return (x >> 1 & 3) + ((y & 7) + (((width + 7) >> 3) * (y >> 3) + (x >> 3)) * 8) * 4;
+    return ((x >> 1) & 3) + ((y & 7) + (((width + 7) >> 3) * (y >> 3) + (x >> 3)) * 8) * 4;
 }
 
 // 0x884687
@@ -603,7 +606,7 @@ bool __cdecl IsGreyImage(const uint8_t *pixels, const Info *info)
 {
     bool grey = true;
     if (info->bitsPerPixel == kBits8) {
-        const int32_t first = static_cast<int32_t>(info->unknown20);
+        const int32_t first = static_cast<int32_t>(info->paletteFirst);
         const int32_t end = static_cast<int32_t>(info->paletteCount);
         if (first < end) {
             const uint8_t *entry = &info->palette[0][0] + first * 4;

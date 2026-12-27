@@ -1,154 +1,162 @@
 # Verification: what counts
 
-The one reference for status levels, the evidence each needs, and how a replacement is in effect. Every rule is stated
-here once; other pages point here. Reasons and history are in `notes/decisions.md` (cited by date and title) and in
-`docs/archive/proposals/byte-match-verification.md` (matchcheck's rules, version by version). When a rule changes, record it in
-decisions.md and edit this page.
+Canonical reference for status levels, required evidence, and how replacements take effect. Reasons and dated history
+live in `notes/decisions.md` and `docs/archive/proposals/byte-match-verification.md`.
 
-Status entries live in `db/status/<group>.jsonl`, one line per function, exactly one status each; `tools/status.py
---check` validates them (fields below). Work a lane reports counts only after the coordinator has merged it and run the
-smoke test (CLAUDE.md, "Parallel agents").
+Status entries live in `db/status/<group>.jsonl` (one line per function, validated by `tools/status.py --check`).
+Lane work counts only after the coordinator merges it and validates it in game (`docs/orchestrator.md`).
 
-## The table
+**`verified` vs. `finished`:** `verified` is a per-function behavioural bar (difftest). A class,
+subsystem, or campaign is **finished** only when it also meets the readability and standalone-ready bar
+(`docs/lane/write.md`): named interfaces, typed members, no avoidable raw slot calls, offset writes, hook-shaped
+stragglers, or runtime `GameAddress`/`GameText` reads (`tools/shape.py`, `tools/imagefree.py`).
 
-"Smoke" means the coordinator's in-game smoke run passes with the replacement in effect (procedure below). "Mutants"
-means the mutation check below.
+## Status rule table
 
-| Case | Status it may get | Required evidence | How it is in effect | Decided |
-|---|---|---|---|---|
-| Named, typed, purpose understood | `mapped` | RTTI, strings, references, community sources | not ours | CLAUDE.md (founding rules) |
-| Ours, without the evidence for a higher status (e.g. not isolable yet: rendering, UI, an original that reaches a harness import trap) | `reimplemented` | hand-written C++ in `src/`; smoke | hook at its RVA (or callers, below) | CLAUDE.md (founding rules) |
-| Ours, difftested | `verified` | difftest (procedure below) comparing results and side effects, naming every RVA it verifies; mutants; smoke | hook (or callers) | CLAUDE.md (founding rules); mutants capped 2026-10-13 "Process changes" |
-| Ours, byte match | `verified`, `"verify": "match"`, `"matchcheck": N` | a verifiable `MATCH` from `tools/matchcheck.py` (procedure below); no test file or mutants needed; smoke | hook: the hook's replacement is what matched | 2026-10-15 "byte-match verification"; equivalences v2 2026-10-16 (proposal) |
-| Byte match through our vtable (standalone shape: the RVA's hook is a one-statement forwarding adapter) | `verified`, `"verify": "match"`, `"matchcheck": 7` or later | `MATCH` with "vtable-tie": the member our vtable holds in the RVA's slot has the original's bytes (v8 also pairs `gz::`/`rz::` classes by unambiguous bare RTTI name); smoke | hook (the adapter); the adapter stays even when nothing else references the RVA | 2026-10-18 "byte match through our vtable (matchcheck v7 and v8)" |
-| Slot functions of a class in the standalone shape | as for any function (difftest or match) | the difftest builds our side with our constructor and calls every slot through our vtable; an adapters test with trap vtables (`docs/standalone-shape.md`, Tests) | our vtable on every object the game creates, plus the adapter hook at the RVA | milestone D (accepted 2026-10-18), `docs/standalone-shape.md` |
-| Slot adapters nothing references (only the game's vtable, which no live object carries) | unchanged (`verified` / `reimplemented`), `"in_effect": "callers"` | `tools/callers.py --vtable-only` says droppable; the member's test still calls it through our vtable and names the RVA; not for byte-match entries or `keep` lines | callers: adapter and hook removed, the original trapped under `"trap": "Hooks.<hook>=1"` (or a conjunction `Hooks.A=1&Hooks.B=1`) | 2026-10-18 "drop adapters nothing references"; conjunctions lane GT (`docs/standalone-shape.md`, Dropping adapters) |
-| Original routines whose work moved into a template or other code of ours, with no one-to-one replacement, reached only through a declared data table every reader of which is replaced (the rule under "In effect through callers, and traps") | `reimplemented`, `"in_effect": "callers"`, `"absorbed_by"`: done for the subsystem figures, never verified bytes | each reader named in `absorbed_by` is `verified` by a difftest, the entry's `test`, which exercises the behaviour the routine had; `callers.py` finds only table slots of those readers | callers: nothing reaches the original, trapped under the readers' cut | 2026-11-06 "replaced behaviour counts as covered" (lane XP) |
-| Compiler-made adjustor thunks that exist only in our vtables | `verified`, no hook | a test calls them through our vtable; the entry names the original thunk's RVA and says it is unhooked | our vtable (the class's constructor / factory hooks put it on every object) | 2026-10-18 "adjustor thunks only in our vtables" |
-| Adjustor thunks the tools list as `shared_vf_*` (byte-identical across classes, e.g. `sub ecx, 4; jmp <folded AddRef>`) | no entry | implemented by the compiler with the class; covered by the class's slots test | our vtable | pilot DK (`docs/standalone-shape.md`, Status entries) |
-| A `shared_vf_*` body shared only within one class family (e.g. one template's instantiations: the allocator pages' Alloc / FreePage) | as for any function (difftest or match), hooked | the image's references to it (`tools/xrefs` / callers.py), all from that family's vtables, jump stubs or members, every one of them ours; hook CRC by `tools/hookcrc.py` (hookspec refuses the name) | hook | 2026-10-19 "shared_vf within one family" (user: relax as the coordinator sees fit) |
-| Folded `shared_vf_*` bodies (one body, several unrelated classes) | `verified` without a hook, entered once, in the group of the class that defines the body | implemented as overrides in our vtables and tested through them | our vtables only; never hooked; objects the game builds inline still run the original body until those constructors are ours | 2026-10-18 "folded bodies and embedded strings" (option "keep as is") |
-| Started by the host behind a switch (CRT entry, WinMain, start functions, XC static initialisers) | `verified` / `reimplemented`, `"in_effect": "callers"` | the usual evidence, plus the callers check; counts once the switch's in-game run passes with the traps armed and none fired | callers: `"trap": "Startup.OwnStart=..."` (static initialisers: `Startup.OwnStart=1,2&Startup.OwnStatics=1`) | 2026-10-18 "in effect generalised"; milestones E and G (`docs/roadmap.md`) |
-| Simulation code (SimAntics primitives, object and person behaviour) | `trace-verified` (lanes leave it `reimplemented` with a note on what the traces must exercise; the coordinator promotes) | trace suite (procedure below); `"trace"` field; a difftest is optional and promotes to `verified` | hook | 2026-10-13 "Process changes"; `docs/archive/review-2026-10-12-throughput.md` item 2 |
-| Infrastructure (crash reporting, logging, analytics, Steam/launcher glue, process setup, error handlers; graphics device layer, window creation and setup, device-level input) | `replaced` | a written contract in `docs/contracts/` (interface, what the game reads back, external effects, any gameplay-relevant effect, all preserved), checked by contract tests; smoke | hook | `docs/roadmap.md`; contracts 2026-10-11 "WinMain infrastructure contracts"; list widened 2026-10-17 "graphics device, window and input"; widening rules 2026-10-13 "Subsystem lanes" |
-| Simulation, gameplay, data loading or saving, the UI framework, anything visible as the game's look and feel | never `replaced` | | | `docs/roadmap.md`; 2026-10-17 "graphics device, window and input" |
-| Third-party library replaced by another library behind its entry points (we can't ship it: Font Fusion -> FreeType, lane OJ) | no `db/status` entries; `db/third-party.jsonl` row `"kind": "replaced"` with a `"replacement"` record | a differential comparison against the original library on the real game data: exact for the shim's own logic (mutated), within tolerances stated in the test for the new library's rendering; the coordinator's in-game visual check | hooked at the library's entry points (`src/hook/tables/<library>.cpp`) | counts toward standalone bytes, never toward `verified` or the EA-code headline; 2026-10-27 "font engine (user)", 2026-10-28 adopted from lane OJ's proposal |
-| Library code (CRT, vcruntime, STL): `db/library-matches.jsonl` (byte-identical to the MSVC 14.40 libraries or to STL instantiations compiled by `tools/stlprobe/stlprobe.ps1` under the flag sets EA used; rows with `"kind": "prefix"`/`"unlisted"`/`"inside"` are bodies whose db size differs, or funclets and tails inside one, `tools/libmatch.py`), `db/names.jsonl` entries with source `library` or `ghidra-fid`, `db/crt-equivalents.jsonl` (CRT functions identified by structure or behaviour where EA's CRT version differs); `tools/tsdb.py` `library_rvas`. Not library code: `family_likely` rows whose names are all Concurrency Runtime members (`tsdb.lookalike`: game functions of the same shape, e.g. COM director destructors; the game doesn't use ConcRT) | no entry: never reimplemented or hooked | our toolchain provides it; our code calls the same library function (check the element type first, `docs/lane/write.md`) | ours by construction | CLAUDE.md (founding rules) |
-| Jump stubs to a done function; leaf functions under 5 bytes | no entry | counted as done in the coverage and class metrics (`tools/tsdb.py` `resolve_done`); a replacement reproduces a leaf's effect inline | never hooked or trapped (the jump doesn't fit) | CLAUDE.md "Never"; tools |
-| Creator that is not a known function start (hooked with a hand-computed CRC) | as usual | its difftest (matchcheck skips it) | hook | `docs/standalone-shape.md`, Status entries |
-| A subsystem whose replacements only get "no crash" in game (UI, neighbourhood view, rendering) | | before focused work on it, its testing approach is worked out first | | 2026-10-18 "rule review" |
+"Smoke" = coordinator in-game validation passes with the replacement in effect. "Mutants" = mutation check below.
+
+| Case | Status | Required evidence | How it is in effect |
+|---|---|---|---|
+| Named, typed, understood | `mapped` | RTTI, strings, references, community facts | not ours |
+| Ours, not yet isolable (rendering, UI, harness import trap) | `reimplemented` | hand-written C++ in `src/`; smoke | hook at RVA (or callers) |
+| Ours, difftested | `verified` | difftest comparing results and side effects, naming every verified RVA; coverage + mutants; smoke | hook (or callers) |
+| Standalone-shape slot functions | as above (`verified` / `reimplemented`) | difftest builds our side with our constructor and calls every slot through our vtable; adapters test with trap vtables (`docs/standalone-shape.md`) | our vtable on every live object + adapter hook (or dropped below) |
+| Slot adapters nothing references (only the game's unused vtable) | unchanged, `"in_effect": "callers"` | `tools/callers.py --vtable-only` marks droppable; member test calls through our vtable and names the RVA (not for byte-match or `keep` lines) | adapter/hook removed; original trapped under `"trap": "Hooks.A=1&..."` (`docs/standalone-shape/dropping-adapters.md`) |
+| Routines absorbed into our template/code, reached only via a declared read-only data table whose readers are all replaced | `reimplemented`, `"in_effect": "callers"`, `"absorbed_by"` | each reader in `absorbed_by` is `verified` by the entry's `test` exercising the behaviour; `callers.py` sees only table slots of those readers | trapped under the readers' cut; counted in subsystem done figures, never `verified` |
+| Unreachable in our build | separate `recorded dead` column (not `verified`) | nominated by `tools/liveleft.py` `DEAD`; proved by `tools/callers.py`: at least one visible reference, every reference cut by hooks that are `verified`/`replaced`/`trace-verified`, no unreferenced body and no data, EH or unknown-code reference anywhere in the proof; written by the tool with its trap expression, never by hand; rechecked per merge, and a row whose proof fails or whose trap fires returns to open ("Recorded dead" below) | trapped at RVA, armed under the cut's switches |
+| Compiler-made adjustor thunks only in our vtables | `verified`, no hook | test calls them through our vtable; entry names original thunk RVA and notes unhooked | our vtable |
+| Folded adjustor thunks (`shared_vf_*`, e.g. `sub ecx,4; jmp AddRef`) | no entry | compiler emits with class; covered by class slots test | our vtable |
+| `shared_vf_*` body referenced only within one class family | as above, hooked | `xrefs`/`callers.py` shows all image references come from that family's vtables/stubs/members (all ours); hook CRC via `tools/hookcrc.py` | hook |
+| Folded `shared_vf_*` body shared across unrelated classes | `verified`, no hook (entered once in defining class's group) | implemented as overrides in our vtables and tested through them; never hooked | our vtables only |
+| Host-started code (CRT entry, WinMain, start path, XC static initialisers) | `verified` / `reimplemented`, `"in_effect": "callers"` | usual evidence + `callers.py`; switch run passes with traps armed and none fired | `"trap": "Startup.OwnStart=..."` (statics: `Startup.OwnStart=1,2&Startup.OwnStatics=1`) |
+| Simulation code (SimAntics primitives, object/person behaviour) | `trace-verified` (lanes leave `reimplemented` with trace notes; coordinator promotes) | trace suite (`simtrace.py verify --op <opcode>`); `"trace"` field; difftest optional to promote to `verified` | hook |
+| Infrastructure (crash/error handlers, analytics, Steam/launcher glue, graphics device/window/input) or user-approved dead non-gameplay legacy glue | `replaced` | written contract in `docs/contracts/` preserving interface, outputs, external and gameplay-relevant effects; contract tests; smoke. **Never simulation, gameplay, data loading or saving**, or UI look-and-feel | hook |
+| Third-party library replaced behind its entry points (e.g. Font Fusion → FreeType) | no `db/status` entry; `db/third-party.jsonl` `"kind": "replaced"` | differential comparison on real game data (exact & mutated for shim logic, stated tolerance for new library output) + coordinator visual check | hooked in `src/hook/tables/<library>.cpp`; counts toward standalone bytes, never EA `verified` |
+| Library code (CRT, vcruntime, STL: `db/library-matches.jsonl`, `library`/`ghidra-fid` names, `db/crt-equivalents.jsonl`; excluding ConcRT lookalikes) | no entry | provided by our MSVC 14.40 toolchain; confirm element type before calling (`docs/lane/write.md`) | ours by construction |
+| Jump stubs to a done function; leaf functions under 5 bytes | no entry | counted done by `tools/tsdb.py` `resolve_done`; reproduce tiny leaves inline | never hooked or trapped (<5 bytes) |
 
 ## Status entry fields
 
 | Field | Meaning | Required |
 |---|---|---|
-| `rva`, `name`, `status`, `src`, `notes` | `src` holds the replacement (for an adapter-hooked slot, the file with the adapter); `notes`: mutants and results, what is untested and why, skipped comparisons and why, hook or no hook | always |
-| `test` | the tests/ file that covers the RVA | every `verified` entry except `"verify": "match"` |
-| `"verify": "match"`, `"matchcheck": N` | verified by byte match; N is the version matchcheck printed | byte-match entries (only on `verified`) |
-| `trace` | scenarios, traces and call counts of the trace check | `trace-verified` |
-| `original_calls` | RVAs of original functions still called through `OriginalFunction` / `OriginalAddress` | when there are any |
-| `in_effect` | `"hook"` (the default, may be omitted) or `"callers"` | `"callers"` entries: also the three below |
-| `callers_check` | `"callers.py vN YYYY-MM-DD"` | with `"in_effect": "callers"` |
-| `trap` | the host switch values under which the replacement runs and the original is trapped: `"Section.Key=v1,v2"`, several joined by `&` (all required); the `Hooks.` terms name exactly the hooks the check rests on, each `=1`; other terms are allowed (they only narrow when the trap arms); `status.py --check` enforces this | with `"in_effect": "callers"` |
-| `callers_handled` | `{"<site>": "<why>"}` for references the host takes care of | when there are any |
-| `absorbed_by` | RVAs of the functions that took this routine's work: exactly the readers of the declared tables holding it; `status.py --check` and `callers.py` enforce both | routines absorbed by a template (table above) |
+| `rva`, `name`, `status`, `src`, `notes` | `src` holds the replacement (or adapter file). `notes` state function-specific mutants, gaps, narrowings, and hook status—describe shared test coverage once in the test file header rather than repeating it on every entry | always |
+| `test` | `tests/` file covering the RVA | every `verified` entry |
+| `trace` | scenarios, traces, and inside/after attributable-interval call counts | `trace-verified` |
+| `original_calls` | RVAs called via `OriginalFunction` / `OriginalAddress` | when any exist |
+| `in_effect`, `callers_check`, `trap` | `"callers"`, `"callers.py vN YYYY-MM-DD"`, and host switch expression (`Hooks.A=1&...`; `status.py --check` enforces exact hook deps) | all `"in_effect": "callers"` entries |
+| `callers_handled` | `{"<site>": "<why>"}` for host-handled references | when needed |
+| `absorbed_by` | RVAs of replaced readers of the declared data table holding this routine | absorbed entries |
+| `symbol` | our definition for `tools/imagefree.py`, where `name` doesn't give it: a qualified C++ name (`cFoo::Bar`) or the decorated one; several entries may share it. `status.py --check` looks it up in the build's objects | never |
 
-`notes` say what is specific to this function: its mutants and results, its gaps, its quirks. What a whole test file
-covers is described once, in the test file's header comment; a member's notes name the test rather than repeat that
-description (lane PF, 2026-10-29: 45% of all notes bytes were the same text pasted onto every member of a group).
+## Recorded dead
 
-## What counts
+Functions whose original can't run in our build and that we don't write. They have no status entry: `db/dead.jsonl` holds
+one generated line each (`rva`, `trap`, `check`, `hooks`), written by `tools/callers.py --write-dead` on the merged tree
+and read by `--write-traps` and the headline. A function is recorded only when all of these hold; the first is
+nomination, the rest are the proof:
 
-- **Headline:** "no longer needs decompiling" (`docs/roadmap.md`, Metrics, has its bands and exclusions): decompilation
-  work remaining, not image independence, and never an addition to `verified`.
-- **Verified bytes:** `verified` bytes of game code (library excluded), reported split into byte match and difftest
-  (`tools/status.py`). `trace-verified` is its own column, never added to `verified`. `replaced` counts toward image
-  independence, not toward `verified`. Entries with `absorbed_by` are done in the subsystem figures and have their
-  own line in `tools/status.py`'s output; they count toward neither `verified` nor the status table's `reimplemented`.
-- **Verified, no known original calls** (was "standalone bytes"; `tools/status.py` prints it): `verified` code that reaches no original code: no `original_calls`, and no direct callee of ours
-  that has them (a lower bound: virtual calls are not followed).
-- **Original callees:** a replacement may call an original function nobody has replaced yet only through
-  `OriginalFunction<Fn, 0xRVA>()` (src/game/original.h; a direct `call rel32`, as the original's own calls;
-  `OriginalAddress<Fn, 0xRVA>()` where only the address is needed, e.g. for `atexit`), listed in `original_calls`;
-  `tools/origcalls.py` checks them (function starts, not library code, declared). Once the callee has a replacement,
-  call ours. Each such call is a dependency on the image that the standalone build must remove.
-- **Widening the `replaced` list:** proposed with its size, what the contract preserves, what differs and the time
-  saved, and decided with the user.
-- **Byte-match claims** are rechecked after the function changes, or periodically; not critical, history keeps the old
-  version (2026-10-18 "rule review").
+1. `tools/liveleft.py` classes it `DEAD`.
+2. `tools/callers.py` finds at least one reference to it, and its cut (the hooks that keep the original from running) is
+   neither live nor empty.
+3. Every hook in the cut is `verified`, `replaced` or `trace-verified`, never bare `reimplemented`.
+4. Every reference, at every depth, is code in a known function, or a slot of a vtable that no running code stores and
+   our code does not hold: none from data, a guessed table window, an EH funclet or code outside a known function.
+5. No body anywhere in the proof has zero visible references.
+6. It has no status entry of its own (`reimplemented` and `mapped` rows keep their own path).
+7. It is 5 bytes or more, does not start inside another function's bytes, and is not a fused record in front of another
+   body.
+8. A vtable slot's body over 16 bytes carries a written disposition (`--dispositions`): why nothing dispatches it even in
+   the original. If our class implements the slot, it is real work instead: a status entry and a test.
+9. Its trap is armed under the cut's hook switches and any startup switches on the path (`Startup.OwnStart=1,2&...`), and
+   a quiet game run with the traps armed ends with none fired.
+
+Per merge: `status.py --check` proves each row again; on a stale one, rerun `--write-dead` and `--write-traps` (the rows
+it drops are open again). A trap that fires disproves its row and puts the rows resting on the same assumption in doubt.
+
+## Metrics & counting rules
+- **Headline ("no longer needs decompiling"):** `verified` + `absorbed` + `replaced` + `recorded dead` + `trace-verified`
+  over EA's own code (library and `third-party` excluded). Measures decompilation work remaining, not image independence.
+- **Verified bytes:** `verified` EA game code only (differential tests). `trace-verified`, `replaced`,
+  `absorbed`, and `recorded dead` never add to `verified`.
+- **File-clean verified:** `verified` EA bytes whose source file (with its companion header) has no shape findings.
+- **Clean & image-free:** `verified` EA bytes whose compiled objects, followed through every linked reference, reach no
+  original-image reference and no object compiled from a dirty file (its `.cpp` or companion header has shape findings;
+  `--dirty-includes` is a diagnostic only) (`tools/imagefree.py`; it superseded the strict clean core).
+- **Original callees:** call unreplaced originals only through `OriginalFunction<Fn, 0xRVA>()` (direct `call rel32`) or
+  `OriginalAddress<Fn, 0xRVA>()`, listed in `original_calls` (`tools/origcalls.py` enforces). Once a callee has a
+  replacement, switch callers to ours.
+- **Widening `replaced`:** before launching lanes on dead/unimportant non-gameplay legacy glue (e.g. AVI recording,
+  dead HTTP/Exchange/SSL, embedded HTML, telemetry), flag the cluster in `notes/questions.md` with its size and
+  trade-offs for a user decision (defer in order; tentatively `replaced` only if approved or left unanswered when its
+  turn arrives).
 
 ## Procedures
 
-### Difftest
-How to write one: `docs/lane/test.md`; for classes in the standalone shape, also `docs/standalone-shape.md`, Tests.
-`DIFF_TEST(name, rva)` runs the original (mapped image, no initialisation, every import a trap) and ours on the same
-inputs, fuzzed or captured from real play, and compares results **and** side effects. Every RVA marked verified appears
-in the test file. A comparison left out has its reason in a comment next to it and in the status notes; a test that
-leaves state out because it is "uninitialised" or "unused" cites the original's code showing why (coordinator's lane
-rule, 2026-10-18, after the terrain crash). If the original calls a trapped import, the function isn't isolated:
-`reimplemented` at most, or replace the callee that reaches it first.
+### Difftest & plausible-code narrowing
+`DIFF_TEST(name, rva)` runs the original (mapped image, uninitialised, every import trapped) and ours on the same
+inputs, comparing return values **and** side effects (`docs/lane/test.md`). Every `verified` RVA appears in its test
+file.
 
-### Mutants
-Before a test counts as covering a function: chosen mutants, aimed at what is most likely wrong, with at least one
-killed on each covered function's own behaviour (members of a family test need no run of their own). Scale the number to
-the risk: one or two for a getter or forwarder, more for branchy code, parsers and anything with ordering or float
-subtleties. The coordinator's mutants on main after merging count too, and it aims them at what the lane covered thinly.
-Each is killed, or argued equivalent in the notes, and the mutants and results go in the notes. How (`tools/mutate.py`, or by hand): `docs/lane/test.md`, Mutation check. The
-coordinator reruns a mutation check on main after merging. Not for byte-match entries (any change changes the bytes).
+- **Valid game states & steady-state floats:** match behaviour on inputs and float modes the game actually reaches
+  (53-bit, round-to-nearest, default MXCSR). Do not write contorted C++ to reproduce compiler/undefined-behaviour
+  artifacts no real caller relies on (reused uninitialised stack slots, struct padding bytes, impossible
+  throwing-destructor unwinds, unobservable NaN payloads).
+- **Documented narrowing vs. test weakening:** narrowing a test where it demands more than the game relies on (e.g.
+  skipping a throwing-`Release` destructor case or unobservable padding) is allowed when stated in the test comment and
+  status `notes` (with mutants rerun). Weakening a test to make a genuinely differing function pass is forbidden.
+- Any skipped comparison cites a code address inside a listed original function showing why (`tools/narrowing.py`
+  verifies cited addresses fall inside real code rather than data or constants). If the original hits a trapped import,
+  mark `reimplemented` at most or replace the callee first.
 
-### Byte match (matchcheck)
-`tools/py -I tools/matchcheck.py --rva 0x... --show` on the hooked RVA. Verifying it is a `MATCH`: our replacement,
-built with the shipped flags, has the original's bytes over the whole function except relocation fields, and every
-relocation resolves to the same target (the same original RVA for calls, jumps and globals; identical contents for
-constant data, which since v6 means compiler literals only, other named data matching only through a `ts2_rva` symbol;
-jump tables to the same offsets), up to the equivalences and rules of the version that printed it
-(`docs/archive/proposals/byte-match-verification.md`). Not verification: `MATCH*` (compiled outside the build, provenance not
-verifiable), `EXPERIMENT` (`--extra`), or any similarity score. The function contains no inline asm, `__emit`, naked
-functions or byte blobs. A byte-match entry keeps its adapter hook (the tie goes through it). The coordinator reads every
-`STACK OBJECT` warning on merge (`docs/orchestrator.md`).
+### Coverage & mutants (Option A′, user-approved 2026-12-25)
+Run line/branch coverage (`OpenCppCoverage` / `tools/coverage_lines.py --selective`) and seeded fuzzing (`fuzz::Seeds` +
+`fuzz::RequireOccurred`) before mutation to find untested branches in one pass. Then generate a tool-chosen
+deterministic sample with `tools/mutgen.py` (default: 1, 2, or 4 mutants per nontrivial function by fixed hash, plus
+dropped calls and early exits above 30 candidates; pass `--full` for high-risk saves/loading, simulation, parsers, or
+unfamiliar ABI; skip redundant compiler-enforced boilerplate). Pin the plan once (`review_packet.py --ready-to-freeze`
+→ `mutate.py --freeze-plan`) and run a single pass; expand a function/file with `--full` if a real gap surfaces. Every
+newly verified nontrivial body must have `>= 1` kill from an ordinary differential comparison failure (crash/timeout
+alone never suffices).
 
-### In effect through callers, and traps
-A replacement is in effect when (a) it is hooked at its RVA through the target table, or (b) nothing reaches the
-original any more: every reference to it (calls, jumps, vtable slots, data, the host) is our code or redirected to ours,
-checked against the image's references rather than assumed, and the original is trapped so a missed caller fails
-loudly (a log line `trap: original 0x... reached from ...` and a stop with exit code 0x54524150, never a silent run).
-Route (b) needs at least 5 bytes (the trap's jump) and no hook on the RVA. Commands, what `callers.py` can and can't
-see, and dropping adapters: `docs/lane/hook-and-record.md` ("In effect through its callers") and
-`docs/standalone-shape.md` ("Dropping adapters"). After changing entries: `tools/callers.py --write-traps`,
-`tools/status.py --check` (reruns the check) and `tools/callers.py --check-traps`. The entry counts once the run with
-its switch on passes with the traps armed and none fired (for a `Hooks.` trap, the ordinary smoke run).
-Which hooks a `Hooks.` trap rests on is one rule, `callers.py` `Checker.trap_hooks`, used by both `status.py --check`
-and `traps.py --sync`: the nearest hooks that cut every path from live code to the original. A hooked function reached
-only through vtables is walked past only when its own references are cut without it; another class's live vtable, our
-code calling an original, data and code outside any function are live (rule and its cases:
-`docs/lane/hook-and-record.md`, "Traps"; lane LP, 2026-10-23).
-A vtable word in a writable section (outside any function or vtable) is a constant-initialised static object's vptr:
-the object (based at the word less its vtable's RTTI subobject offset, spanning all its class's vptr words, each of
-which must be in place) is dead when every reference to an address in it is code in effect or dead, and there is at
-least one; its cut is those references' cuts (a getter's hook: cImageManipDX's static 0xfecf98, only the hooked
-getter and its atexit stub reference it). Data, our sources, the host or our build naming the object, or no visible
-reference at all, keep it live (`callers.py` `static_objects`; lane NI, 2026-10-26). Don't list such vtable slots in
-`callers_handled`: the rule carries both the verdict and the trap's hooks.
-The same rule covers a function referenced only from a declared data table: `db/data-tables.jsonl`, each row a reviewed
-read-only table with its address range, its row structure (`row_pointers`, `rows`, `row_words`; 0 pointers for a plain
-table) and the reason. Tables are never guessed. The check reads the structure back from the image (every pointer word
-relocated to a row's start, every row pointed at, every row word relocated to a function's start, a read-only section,
-outside functions and vtables) and ignores a declaration that fails, which `status.py --check` reports. A slot is
-covered when every reference to an address in the table, row pointers and rows alike, is code in effect or code that
-never runs, and there is at least one; the trap's cut is those readers' cuts. The table's own pointer words don't
-count. Any reference to the function outside a declared table, any other reference into the table (data or code that
-runs), and our sources, the host or our build naming the function or an address in the table keep it live
-(`callers.py` `data_tables`; lane XP, 2026-11-06).
+At merge time, the coordinator runs an independent, risk-tiered set of adversarial mutants (plus optional
+`mutgen.py --coordinator-draw 6` from the unsampled pool and `TS2_SEED_OFFSET=100,200` reruns) focused on failure modes
+lane-local mutants miss (shared-fake assumptions, ABI/arity, buffer sizes, ownership/lifetimes, cross-class calls, and
+call order; user-approved 2026-12-17, updated 2026-12-25):
+- **`0`:** docs-only or pure byte-proven library identification (`stlprobe` / `libmatch`, verified via provenance,
+  exclusions, and collisions instead).
+- **`4`:** mechanical strict-core structuring sweeps or small well-dossied leaves (changed assumptions, layout,
+  observable side effects).
+- **`6–8`:** greenfield whole classes (ABI, lifetime, ownership, cross-class calls, shared fakes).
+- **`10–12`:** stateful simulation, unfamiliar ABI, or new standalone parity proofs (state transitions, ordering, RNG,
+  buffer extents, fixture independence).
 
-### Trace suite (simulation code)
-Run by the coordinator: the host trace scenarios (`tools/simtrace.py verify --ref R1 R2 ... --repl P1 ...`; at least two
-seeded scenarios scheduled by simulator frames). It passes when the host log shows the hook running (non-zero call
-counts) and the replacement runs match the reference runs no worse than two reference runs match each other (objects
-that differ between reference runs are the noise). The `trace` field records scenarios, traces and call counts.
+Escalate when a coordinator mutant survives unexpectedly, an unknown receiver affects behaviour, a fake supplies a
+critical answer, or the lane introduces a new verification technique. Every surviving mutant is either killed by
+strengthening the test or given an audited disposition (`equivalent`, `unbuildable`, or `ub_only`) proven against the
+original's instructions in `notes`; unattributed runner exits (`NO TEST` / `INFRA`) never count as kills (timeouts are
+counted separately). Coordinator merge sweeps append their mutant audit records to `local/mutant-audit.jsonl` via
+`tools/mutant_audit.py`.
 
-### Smoke
-Run by the coordinator after merging (`docs/orchestrator.md`, Merging step 3; batches with `tools/smoke.py`): the
-standard scenario with the replacements on; the host log shows all hooks installed (`smoke.py` fails a run whose host
-skipped one, and names it) and call counts for the new hooks,
-no trap fired, the screenshot looks right. Bisect by lane, then by hook (`tools/hookbisect.py`), when it fails. A smoke
-run is a precondition, never evidence of `verified` by itself (CLAUDE.md, "Never").
+### Byte match (`tools/archive/matchcheck.py` — diagnostic only, retired as a verification gate)
+`"verify": "match"` was retired on 2026-12-05 (`notes/decisions.md`): every `verified` entry must have a differential
+test. `tools/py -I tools/archive/matchcheck.py --rva 0x... --show` remains available as a manual diagnostic (e.g. checking
+`STACK OBJECT` layout warnings or compiler codegen).
+
+### In effect through callers & traps
+When nothing in live code reaches an original (≥5 bytes, unhooked), `tools/callers.py` proves coverage across direct
+calls, jumps, vtables, constant-initialised static objects, and reviewed read-only tables in `db/data-tables.jsonl`,
+and `tools/callers.py --write-traps` traps the original so any missed caller fails loudly (`exit 0x54524150`). Run
+`tools/status.py --check` and `tools/callers.py --check-traps`; the entry counts once the game run with its switch
+armed passes with zero traps fired.
+
+### Trace suite (`trace-verified`, simulation code)
+Run by the coordinator (`tools/simtrace.py verify --ref ... --repl ... --op <opcode>` across ≥2 seeded simulator-frame
+scenarios). Passes when hooks execute with non-zero counts, every replacement run executes the promoted BHAV opcode
+inside the attributable interval (before the first reference-noise fork), and per-object streams and lengths match the
+closest reference within reference variation. Non-primitives cannot be trace-promoted until traces record per-tick hook
+counts.
+
+### Smoke (in-game validation)
+Precondition for `reimplemented` and above—never sufficient for `verified` alone. Every registered hook must install
+(zero skipped hooks), new hooks must execute when reached by the scenario, zero traps may fire, and visual/save checks
+must pass (`docs/orchestrator.md`).

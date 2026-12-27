@@ -5,6 +5,7 @@
 // reference (it calls the tree code on real nodes). The layer-name range (0xae02f0) and its iterators:
 // sg_render_group_name_iterator.cpp.
 #include "sg_renderable_fx.h"
+#include "word_ptr.h"
 
 namespace {
 
@@ -140,7 +141,7 @@ DIFF_TEST(SG_RenderableNodeImpl_SetWorldTransform, 0xae04b0)
         if (original)
             orig(w.block, &t, 0x13572468u, 0x2468ace0u);
         else
-            Impl()->SetWorldTransform(&t, 0x13572468u, 0x2468ace0u);
+            Impl()->SetWorldTransform(&t, AsPtr(0x13572468u), 0x2468ace0u);
     });
 }
 

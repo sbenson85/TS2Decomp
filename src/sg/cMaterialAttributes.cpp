@@ -148,9 +148,11 @@ uint32_t cMaterialAttributes::ReadAttribute(cIMaterialAttributeSource *source, u
 
 cIMaterialAttributes *CreateMaterialAttributes() { return new cMaterialAttributes; }
 
-ServiceCell *OpenNameCell(ServiceCell *cell, uint32_t name)
+uint32_t __cdecl cMaterialAttributes::GetClassId() { return kDirectorClassId; }
+
+ServiceCell *OpenNameCell(ServiceCell *cell, const char *name)
 {
-    if (name != 0)
+    if (name)
         cell->Open(name, 0);
     else
         cell->mValue = 0xffffffffu;

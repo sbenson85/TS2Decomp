@@ -33,6 +33,7 @@
 #include "sg/cNullArrayAttributeEntryIterator.h"
 #include "sg/cTransformNode.h"
 #include "sg/cViewerRefNodeBaseImpl.h"
+#include "word_ptr.h"
 
 #include <array>
 #include <bit>
@@ -474,7 +475,7 @@ void OperateCommon(unsigned op, cICompositionTreeNode *n, std::mt19937 &rng)
         const uint32_t id = ids[rng() % 4];
         drawfx::Note("set", id);
         if (rng() % 2) n->SetFlag(12, false); // fresh, so the set's propagation shows in the flags
-        n->SetAttribute(id, rng() % 4, P(&v));
+        n->SetAttribute(id, rng() % 4, AsPtr(&v));
         drawfx::Note("flags", n->GetFlags());
         break;
     }
@@ -483,7 +484,7 @@ void OperateCommon(unsigned op, cICompositionTreeNode *n, std::mt19937 &rng)
         cAttributeValue v{0x5a5a5a5a, {}};
         for (float &f : v.mValues) f = -7.5f;
         const uint32_t id = ids[rng() % 4];
-        n->GetAttribute(P(&v), id, rng() % 4);
+        n->GetAttribute(AsPtr(&v), id, rng() % 4);
         drawfx::Note("get", id);
         NoteAttribute("attribute", v);
         break;
@@ -544,10 +545,10 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
     }
     case 3: { // 87-91, 94-97
         if (rng() % 2) s->SetLightFlag(uint8_t(rng() % 3 ? rng() % 2 : rng()));
-        if (rng() % 2) s->SetWord6c(rng() % 2 ? 0 : uint32_t(rng()));
-        if (rng() % 2) s->SetWord78(int32_t(rng()));
-        drawfx::Note("words", {s->GetLightFlag(), s->GetDetailLimit(), s->GetWord6c(), drawfx::Norm(P(s->GetLightConst())),
-                               drawfx::Norm(P(s->GetLight())), uint32_t(s->GetWord78())});
+        if (rng() % 2) s->SetDrawFrame(rng() % 2 ? 0 : uint32_t(rng()));
+        if (rng() % 2) s->SetListIndex(int32_t(rng()));
+        drawfx::Note("words", {s->GetLightFlag(), s->GetDetailLimit(), s->GetDrawFrame(), drawfx::Norm(P(s->GetLightConst())),
+                               drawfx::Norm(P(s->GetLight())), uint32_t(s->GetListIndex())});
         break;
     }
     case 4: { // the registry: 12, 13, 14
@@ -556,7 +557,7 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
         const uint32_t ids[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[1], sgfx::kRegistryIds[2],
                                 kLightAttributes[rng() % 7], kLightAttributes[rng() % 7], uint32_t(rng())};
         const nGZEvent::cEventAttribute a = n->GetEventAttribute(ids[rng() % 6]);
-        drawfx::Note("attribute", {a.mId, a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("attribute", {a.mId, a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         sgfx::NoteText("attribute name", a.mName ? a.mName : "(null)");
         break;
     }
@@ -640,7 +641,7 @@ AffineTransform3 RandomFrame(std::mt19937 &rng)
     AffineTransform3 f{};
     const float turned[4] = {0.0f, 0.6f, 0.0f, 0.8f}, level[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     game_code::SetFrameRotation(&f, rng() % 2 ? turned : level);
-    if (rng() % 3) f.mUnknown0 |= 1;
+    if (rng() % 3) f.mFlags |= 1;
     for (float &o : f.mOffset) o = float(int(rng() % 9) - 4) * 0.5f;
     return f;
 }
@@ -680,7 +681,7 @@ void OperateBounds(difftest::Context &ctx, int k, std::mt19937 &rng)
     }
     case 2: { // 73
         const AffineTransform3 f = RandomFrame(rng);
-        drawfx::Note("73", uint8_t(Bounded(n)->IntersectsBound(P(&w.bound), P(&f))));
+        drawfx::Note("73", uint8_t(Bounded(n)->IntersectsBound(AsPtr(&w.bound), AsPtr(&f))));
         break;
     }
     case 3: // 74
@@ -697,9 +698,9 @@ void OperateBounds(difftest::Context &ctx, int k, std::mt19937 &rng)
         break;
     case 6:
     case 7: { // 83: the mask a byte (the word's other bits noise)
-        const uint32_t masks[] = {0, 0x3f, 0x15, uint32_t(rng() % 64)};
-        const uint32_t mask = masks[rng() % 4] | (rng() % 2 ? uint32_t(rng()) & 0xffffff00u : 0u);
-        As(n)->Slot83(&gView, reinterpret_cast<void *>(uintptr_t(mask)));
+        const uint32_t planes[] = {0, 0x3f, 0x15, uint32_t(rng() % 64)};
+        const uint32_t word = planes[rng() % 4] | (rng() % 2 ? uint32_t(rng()) & 0xffffff00u : 0u);
+        As(n)->DrawInPass(&gView, word);
         break;
     }
     case 8: // the view moved
@@ -843,7 +844,7 @@ void GiveLights(std::mt19937 &rng)
         if (rng() % 4) As(w.nodes[i])->SetLight(Light(rng() % 3));
         if (rng() % 3 == 0) {
             cAttributeValue v{0, {sgtx::RandomFloat(rng), 0.5f, 0.25f}};
-            w.nodes[i]->SetAttribute(kLightAttributes[rng() % 7], 0, P(&v)); // a copy made
+            w.nodes[i]->SetAttribute(kLightAttributes[rng() % 7], 0, AsPtr(&v)); // a copy made
         }
     }
 }
@@ -896,8 +897,8 @@ void NoteIterator(const char *label, cIArrayAttributeEntryIterator *it, bool ful
     const uint32_t *words = reinterpret_cast<const uint32_t *>(it);
     drawfx::Note(label, {full ? drawfx::Norm(P(it)) : 0u, words[1], full ? words[2] : 0u}); // (the empty range's are heap objects)
     const cArrayAttributeEntryName name = it->Get();
-    sgfx::NoteText("group", name.mWord0 ? reinterpret_cast<const char *>(uintptr_t(name.mWord0)) : "(null)");
-    sgfx::NoteText("name", name.mWord1 ? reinterpret_cast<const char *>(uintptr_t(name.mWord1)) : "(null)");
+    sgfx::NoteText("group", name.mGroup ? name.mGroup : "(null)");
+    sgfx::NoteText("name", name.mName ? name.mName : "(null)");
 }
 
 // Slot 51: the ranges of the seven light attributes (and other ids: the empty range), nodes with and without a light,
@@ -924,7 +925,7 @@ void OperateNames(difftest::Context &ctx, int k, NamePool &pool, std::mt19937 &r
     // Walk the current iterator as a range does: until it reaches the end, but at most a few steps.
     for (int step = 0; step < 4 && !range.mCurrent->IsEqual(end); ++step) {
         const cArrayAttributeEntryName name = range.mCurrent->Get();
-        drawfx::Note("walked", {uint32_t(name.mWord0 != 0), uint32_t(name.mWord1 != 0)});
+        drawfx::Note("walked", {uint32_t(name.mGroup != 0), uint32_t(name.mName != 0)});
         range.mCurrent->Next();
     }
     NoteIterator("walked to", range.mCurrent, full);
@@ -933,7 +934,7 @@ void OperateNames(difftest::Context &ctx, int k, NamePool &pool, std::mt19937 &r
     range.mCurrent->Advance(int32_t(rng() % 5) - 2);
     drawfx::Note("advanced", {uint8_t(range.mCurrent->IsEqual(begin)), uint8_t(range.mCurrent->IsEqual(end))});
     const cArrayAttributeEntryName at = range.mCurrent->At(int32_t(rng()));
-    drawfx::Note("at", {uint32_t(at.mWord0 != 0), uint32_t(at.mWord1 != 0)});
+    drawfx::Note("at", {uint32_t(at.mGroup != 0), uint32_t(at.mName != 0)});
     // Clones are new counted-zero iterators at the same place.
     cIArrayAttributeEntryIterator *const clone = range.mEnd->Clone();
     NoteIterator("clone", clone, full);
@@ -976,7 +977,7 @@ DIFF_TEST(SG_LightRefNode_Factory, kFactory)
         if (rng() % 2) As(n)->SetLight(Light(rng() % 3));
         if (rng() % 3 == 0) {
             cAttributeValue v{0, {1.5f, 0.5f, 0.25f}};
-            n->SetAttribute(cLightRefNodeImpl::kIntensity, 0, P(&v));
+            n->SetAttribute(cLightRefNodeImpl::kIntensity, 0, AsPtr(&v));
         }
         NoteNodes("held");
         const unsigned end = rng() % 3;
@@ -1034,8 +1035,8 @@ DIFF_TEST(SG_LightRefNode_Clone, 0xa61720)
             cICompositionTreeNode *n = w.nodes[rng() % w.nodes.count];
             cILightRefNode *s = As(n);
             if (rng() % 2) s->SetLightFlag(uint8_t(rng()));
-            if (rng() % 2) s->SetWord6c(uint32_t(rng()));
-            if (rng() % 2) s->SetWord78(int32_t(rng()));
+            if (rng() % 2) s->SetDrawFrame(uint32_t(rng()));
+            if (rng() % 2) s->SetListIndex(int32_t(rng()));
             const uint32_t mode = rng() % 3;
             cINodeCloneContext *context = nullptr;
             const bool viaConstruct = rng() % 2;

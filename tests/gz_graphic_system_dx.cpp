@@ -29,6 +29,7 @@
 #include "code_patch.h"
 #include "d3dfx.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "gz_registry_fx.h"
 #include "impfx.h"
 
@@ -41,6 +42,7 @@
 #include "gz/PixelFormatsManager.h"
 #include "gz/cShaderProgramsDX.h"
 #include "gz/cVertexFormat.h"
+#include "word_ptr.h"
 
 #include <climits>
 #include <cstdint>
@@ -67,7 +69,6 @@ constexpr uint32_t kRegistryMap = 0x10c9768, kRegistryMapGuard = 0x10c9770, kReg
                    kRegistryHolderGuard = 0x10c9780;
 constexpr uint32_t kNullDeviceRva = 0x10c9760, kNullDeviceGuard = 0x10c9764, kNullDeviceVTable = 0xd9e64c;
 constexpr uint32_t kWindowService = 0xfb6372ee, kWindowCanvasIid = 0xbb6377fa, kWindowBehaviorIid = 0x5b637209;
-constexpr uint32_t kErrorVTable = 0xd9cd70;
 constexpr size_t kSize = cGraphicSystemDX::kSize;
 constexpr size_t kDeviceSize = cDeviceDX::kSize;
 constexpr unsigned kDevices = 12; // 0-5 listed, 6-11 built (adapter + 6)
@@ -96,7 +97,7 @@ inline constexpr drawfx::Slot kDeviceSlots[] = {
     U, U,
     {0, drawfx::Ret::Int, true, "IsFullscreen", ""},
     U, U, U, U, U, U, U,
-    {0, drawfx::Ret::Int, true, "GetDeviceEnum45", ""},
+    {0, drawfx::Ret::Int, true, "GetDeviceEnumDXConst", ""},
     U,
     {0, drawfx::Ret::Int, true, "GetDisplayMonitorConst", ""},
 };
@@ -227,10 +228,7 @@ cDeviceDX *__fastcall StandConstruct(void *memory, void *)
     const unsigned adapter = gScript.adapter;
     drawfx::Note("construct", adapter);
     if (gScript.c->constructThrow == adapter + 1) {
-        cError error;
-        error.mVTable = GameAddress<const char>(kErrorVTable);
-        error.mCode = 7;
-        throw error;
+        throw cError(7);
     }
     ::operator delete(memory);
     return reinterpret_cast<cDeviceDX *>(gDeviceBlocks[6 + adapter]);
@@ -693,7 +691,7 @@ void RunOriginal(difftest::Context &ctx, const Case &c)
         nGZEvent::cEventAttribute r;
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         At<void *(__thiscall *)(void *, nGZEvent::cEventAttribute *, uint32_t)>(ctx, 0x159210)(self, &r, ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots: At<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(ctx, 0x377e0)(self, a[0], a[1], a[2]); break;
@@ -770,7 +768,7 @@ void RunOurs(const Case &c)
     case kOnCanvas:
     case kOnResize:
     case kOnFrame:
-    case kOnOther: s->OnEvent(EventType(c), a[1], gData.message, EventSource(c)); break;
+    case kOnOther: s->OnEvent(EventType(c), a[1], gData.message, AsPtr(EventSource(c))); break;
     case kOnQuery: drawfx::Note("ret", s->OnQuery(kListenEvents[a[0] % 3], a[1], gData.words)); break;
     case kNotify: s->NotifyListeners(kListenEvents[a[0] % 3], a[1], gData.words); break;
     case kAsk: drawfx::Note("ret", s->AskListeners(kListenEvents[a[0] % 3], a[1], gData.words)); break;
@@ -782,12 +780,12 @@ void RunOurs(const Case &c)
     case kEventAttribute: {
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         const nGZEvent::cEventAttribute r = s->GetEventAttribute(ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots:
-        s->SetAttribute(a[0], a[1], a[2]);
-        s->GetAttribute(a[0], a[1], a[2]);
+        s->SetAttribute(a[0], a[1], AsPtr(a[2]));
+        s->GetAttribute(AsPtr(a[0]), a[1], a[2]);
         break;
     case kSimple: {
         s->SetCurrentDevice(int32_t(a[0] % 9) - 1);
@@ -807,7 +805,7 @@ void RunOurs(const Case &c)
         drawfx::Note("manager", Norm(s->GetVertexDeclarationsManager()));
         drawfx::Note("manager", Norm(s->GetShaderProgramsManager()));
         drawfx::Note("manager", Norm(s->GetImageManip()));
-        drawfx::Note("manager", Norm(s->GetVertexDeclarationsManager27()));
+        drawfx::Note("manager", Norm(s->UnidentifiedDeclarationsManagerGetter()));
         break;
     case kLibrary:
         drawfx::Note("text", Word(s->GetErrorString(long(a[0]))));
@@ -887,7 +885,7 @@ template <class Run> Result Side(const Case &c, d3dfx::ErrorLog &errors, impfx::
             run();
         } catch (const cError &e) {
             char text[48];
-            std::snprintf(text, sizeof(text), "cError vt %d code %d", e.mVTable == GameAddress<void>(kErrorVTable), e.mCode);
+            std::snprintf(text, sizeof(text), "cError vt %d code %d", vtpair::IsTable(vtpair::WordAt(&e), cError::kVTable), e.mCode);
             thrown = text;
         }
         counter.Stop();
@@ -1073,7 +1071,7 @@ DIFF_TEST(cGraphicSystemDX_DeviceEvents, 0x159d90)
 DIFF_TEST(cGraphicSystemDX_Canvas, 0x159a40)
 {
     Sweep(ctx, 0x159a40, {kOnCanvas}, 600,
-          {"GetSettings", "GetAdapterIdentifier", "LogD3DError", "GetDeviceEnum45", "GetAdapterMonitor", "SetMonitor",
+          {"GetSettings", "GetAdapterIdentifier", "LogD3DError", "GetDeviceEnumDXConst", "GetAdapterMonitor", "SetMonitor",
            "IsFullscreen", "OnDeviceLost", "dev.Disconnect", "win.Disconnect", "construct", "Init", "dev.Connect",
            "SetFlag19", "event data"});
 }

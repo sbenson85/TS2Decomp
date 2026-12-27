@@ -314,16 +314,16 @@ void MakeWorld(std::mt19937 &rng)
 
     static const uint8_t alignments[] = {0, 0, 1, 1, 5, 5, 6, 6, 2, 3, 4, 7, 0xff};
     d.mAlignment = Pick(rng, alignments, 13);
-    d.m38 = {f(), f(), f()};
-    d.m44 = {f(), f(), f()};
+    d.mDirectionMin = {f(), f(), f()};
+    d.mDirectionMax = {f(), f(), f()};
     if (rng() % 5 == 0) { // nothing left in the plane after the half sum: the fallback axes
-        d.m44.x = -d.m38.x;
-        d.m44.y = -d.m38.y;
+        d.mDirectionMax.x = -d.mDirectionMin.x;
+        d.mDirectionMax.y = -d.mDirectionMin.y;
     } else if (rng() % 4 == 0) { // a little left: lengths either side of the alignment epsilon (1e-4)
         static const float lengths[] = {5e-5f, 9.9e-5f, 1e-4f, 1.01e-4f, 2e-4f, 9e-4f, 1.1e-3f};
-        d.m38 = {0.0f, 0.0f, f()};
-        d.m44 = {2.0f * Pick(rng, lengths, 7), 0.0f, f()};
-        if (rng() % 2) std::swap(d.m44.x, d.m44.y);
+        d.mDirectionMin = {0.0f, 0.0f, f()};
+        d.mDirectionMax = {2.0f * Pick(rng, lengths, 7), 0.0f, f()};
+        if (rng() % 2) std::swap(d.mDirectionMax.x, d.mDirectionMax.y);
     }
     d.mScrew = rng() % 2 ? 0.0f : f();
     d.mStretch = rng() % 2 ? 0.0f : f();
@@ -785,7 +785,8 @@ DIFF_TEST(Particles_Slots, 0x3af660)
             }
             case 5: {
                 const uint32_t a = rng(), b = rng(), c = rng(), d = rng();
-                drawfx::Note("prepare", g->Prepare(a, b, c, d));
+                drawfx::Note("prepare", g->Prepare(a, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(uintptr_t(b)),
+                                                     reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(uintptr_t(c)), d));
             } break;
             case 6: g->Begin(rng(), &gContext, rng()); break;
             default: NoteObject("object", mem); break;

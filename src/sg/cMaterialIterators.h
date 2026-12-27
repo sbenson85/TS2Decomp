@@ -20,18 +20,23 @@
 namespace nGZSceneGraph {
 
 // A node of the containers the range iterators walk (MSVC's list node of an unordered container: next, previous, value).
-struct MaterialListNode {
+template <class Value> struct MaterialListNode {
     const MaterialListNode *next;
     const MaterialListNode *prev;
-    uint32_t value[4];
+    Value value;
 };
 
-// What cRenderShaderContextIterator::Get answers (by hidden pointer): the variant node's value, 16 bytes.
+// What cRenderShaderContextIterator::Get answers (by hidden pointer): the variant node's value, 16 bytes (the variant
+// map's pair: the key's three words, then the material).
 struct MaterialVariantValue {
     uint32_t key[3];
     cIGZUnknown *material;
 };
 static_assert(sizeof(MaterialVariantValue) == 0x10, "MaterialVariantValue size");
+
+using MaterialVariantNode = MaterialListNode<MaterialVariantValue>; // an entry's variant map
+using MaterialListenerNode = MaterialListNode<cIGZUnknown *>;       // the listener set B
+static_assert(sizeof(MaterialVariantNode) == 0x18 && sizeof(MaterialListenerNode) == 0xc, "list node sizes");
 
 // Slots 3-6 of the range iterators (their slot 5 differs); slots 0-2 and the deleting destructor are cIGZUnknown's.
 class cIRenderShaderContextIterator : public cIGZUnknown {
@@ -54,7 +59,7 @@ public:
 // vtable 0xe785b4: over a vector of entry pointers by index; a position is live when its entry is not null. The slots
 // are the game's cIAttributeIDIterator (Get answers the index).
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f6818); // cMaterialHandleIterator's pool (operator new / delete)
-class cMaterialHandleIterator final : public nGZEvent::cIAttributeIDIterator {
+class cMaterialHandleIterator : public nGZEvent::cIAttributeIDIterator {
 public:
     static constexpr uint32_t kPool = 0x10f6818;
     static void *operator new(size_t size) noexcept;   // 0xaca0e0
@@ -80,14 +85,14 @@ private:
 
 // vtable 0xe785d8: over the nodes of an entry's variant list.
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0xc>, 10f6824); // cRenderShaderContextIterator's pool (operator new / delete)
-class cRenderShaderContextIterator final : public cIRenderShaderContextIterator {
+class cRenderShaderContextIterator : public cIRenderShaderContextIterator {
 public:
     static constexpr uint32_t kPool = 0x10f6824;
     static void *operator new(size_t size) noexcept;   // 0xaca110
     static void operator delete(void *block) noexcept; // 0xaca1f0
 
     // 0xac9b20: standing on `node` (the game's takes the address of the word that holds it).
-    explicit cRenderShaderContextIterator(const MaterialListNode *node);
+    explicit cRenderShaderContextIterator(const MaterialVariantNode *node);
     cRenderShaderContextIterator(const cRenderShaderContextIterator &other); // 0xac9b00: same place, its own count
     virtual ~cRenderShaderContextIterator() = default;                       // 7 (0xaca450; the body 0xaca0c0)
 
@@ -101,18 +106,18 @@ public:
 
 private:
     uint32_t mCount;                 // +4
-    const MaterialListNode *mNode;   // +8
+    const MaterialVariantNode *mNode; // +8
 };
 
 // vtable 0xe785fc: over the nodes of the listener list of set B.
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0xc>, 10f6830); // cShaderIterator's pool (operator new / delete)
-class cShaderIterator final : public cIShaderIterator {
+class cShaderIterator : public cIShaderIterator {
 public:
     static constexpr uint32_t kPool = 0x10f6830;
     static void *operator new(size_t size) noexcept;   // 0xaca140
     static void operator delete(void *block) noexcept; // 0xaca270
 
-    explicit cShaderIterator(const MaterialListNode *node);                  // 0xac9b60 (see above)
+    explicit cShaderIterator(const MaterialListenerNode *node);                 // 0xac9b60 (see above)
     cShaderIterator(const cShaderIterator &other);                           // 0xac9b40
     virtual ~cShaderIterator() = default;                                    // 7 (0xaca490; the body 0xaca0d0)
 
@@ -126,7 +131,7 @@ public:
 
 private:
     uint32_t mCount;
-    const MaterialListNode *mNode;
+    const MaterialListenerNode *mNode;
 };
 
 } // namespace nGZSceneGraph

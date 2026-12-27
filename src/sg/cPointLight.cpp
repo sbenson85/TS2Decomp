@@ -8,7 +8,6 @@
 #include "gz/cEventFaces.h"    // nGZEvent::NullEventVTable (the owned word)
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
 
-#include <cstring>
 
 namespace nGZSceneGraph {
 
@@ -26,7 +25,7 @@ void cPointLight::OnLightChanged()
     RadianceCutoff cutoff; // held to the end, as the original's local reference
     mRange = LightRange(mColor, mIntensity, mFalloff, cutoff.Value());
     mStrength = LightColorLength(mColor) * mIntensity * kStrengthScale;
-    mShape.mData[0] = mRange;
+    mShape.mData.radius = mRange;
     const void *nullEvent = nGZEvent::NullEventVTable();
     NotifyListeners(kBoundChangedEvent, 0, &nullEvent);
     cStandardLightBase::OnLightChanged();
@@ -74,13 +73,13 @@ void cPointLight::SetRange(float value)
 {
     if (mRange == value) return;
     mRange = value;
-    mShape.mData[0] = mRange;
+    mShape.mData.radius = mRange;
     const void *nullEvent = nGZEvent::NullEventVTable();
     NotifyListeners(kBoundChangedEvent, 0, &nullEvent);
     NotifyListeners(kChangedEvent, 0, &nullEvent);
 }
 
-void cPointLight::GetParams(float *out, uint32_t)
+void cPointLight::GetParams(float *out, const ShaderFrame *)
 {
     out[0] = mColor[0] * mIntensity;
     out[1] = mColor[1] * mIntensity;
@@ -107,7 +106,7 @@ cPersistTypeInfo cPointLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cPointLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 5;
     return info;
 }
@@ -128,7 +127,7 @@ void cPointLight::CopyContentTo(cPointLight *target, uint32_t mode)
     target->mFalloff = mFalloff;
     target->mRange = mRange;
     target->mStrength = mStrength;
-    std::memcpy(target->mShape.mData, mShape.mData, sizeof(mShape.mData)); // 0x1920d0: 16 bytes from +4
+    target->mShape.mData = mShape.mData; // 0x1920d0: the 16 data bytes from +4
 }
 
 } // namespace nGZSceneGraph

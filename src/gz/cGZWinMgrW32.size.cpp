@@ -2,52 +2,54 @@
 #include "rz/RZMessageServer.h"
 #include "gz/cGZWinMgrW32.h"
 
-#include "game/game.h"
-#include "game/import.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "rz/cRZMessage2Standard.h"
-#include "game/vtable.h"
 #include "gz/cGZAny.h"          // gz::AnyUint32
+#include "gz/cGZCanvas.h"       // cIGZCanvas, cIGZCanvasMessaging, cIGZCanvasMessage, cIGZMouseMessage, cIGZKeyMessage
 #include "gz/cGZClipboardManagerClipboard.h" // GetMessageServer
+#include "gz/cGZDrawContextRenderToHardware.h" // the UI scale's globals
+#include "gz/cGZGraphicSystem.h" // nGZGraphic4::cIGZGraphicSystem
+#include "gz/cGZMessageServer.h" // cIGZMessageServer
+#include "gz/cGZMessageServer2.h" // cIGZMessageServer2
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
+#include "gz/cGZWin.h"
+#include "gz/cIGZWin.h"
+#include "ui/cGZWinMsgBox.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZFrameWorkW32.h"
 #include "ifaces/cIGZPropertySetString.h"
-#include "ifaces/cIGZWin.h"
+#include "ifaces/cIGZWinMessageFilter.h"
 #include "rz/RZMemory.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZVariant.h"
-#include "gz/cRZCursor.h" // cRZCursorAdapters::ConstructManager
+#include "gz/cRZCursor.h" // cIGZCursorManager, cRZCursorAdapters::ConstructManager
 
+#include <bit>
 #include <new>
 
 namespace {
 
-// The cIGZWin slots called here without a method fact (by how the manager uses them).
-enum WinSlot : int {
-    kWinAdoptModal = 19,      // (window) bool: the main window takes a parentless modal window (DoModal)
-    kWinModalDone = 20,       // (window): the parent's notice after DoModal
-    kWinRemoveChild = 22,     // (window) bool: DestroyWindowNow through the registered parent
-    kWinIsInside = 26,        // (window) bool: this window lies inside `window` (the removed one)
-    kWinContains = 27,        // (window) bool: `window` lies inside this one (DoModal's focus restore)
-    kWinBringToFront = 28,    // (): a modal window, a captured window clicked
-    kWinChildAtPoint = 47,    // (x, y) window
-    kWinScreenToClient = 74,  // (int32_t *x, int32_t *y)
-    kWinHitTest = 77,         // (x, y) bool
-    kWinGetRegistryId = 80,   // () id (0: none yet)
-    kWinSetRegistryId = 81,   // (id)
-    kWinAcceptsMouse = 86,    // () bool: asked before a modal window gets a mouse event
-    kWinAcceptsInput = 88,    // () bool: asked of the capture, the modal, the focus and the main window
-    kWinMouseEvent = 96,      // (MouseEvent *) bool
-    kWinFocusSuccessor = 100, // () window: who takes the focus when this one goes
-    kWinUpdate = 102,         // (): UpdateMainWindow
-    kWinUpdateAll = 104,      // (): UpdateAllWindows
-};
+using nGZGraphic4::cGZCanvasRect;
+using nGZGraphic4::cGZMousePosition;
+using nGZGraphic4::cIGZCanvas;
+using nGZGraphic4::cIGZCanvasMessage;
+using nGZGraphic4::cIGZCanvasMessaging;
+using nGZGraphic4::cIGZKeyMessage;
+using nGZGraphic4::cIGZMouseMessage;
 
-ifaces::cIGZWin *Win(const void *window) { return As<ifaces::cIGZWin>(window); }
+// Readable accessors for the UI-scale thresholds the game keeps as globals (declared in cGZDrawContextRenderToHardware.h).
+inline float &MinScaledHeight() { return ts2_rva_105f808; }
+inline float &DesignHeight() { return ts2_rva_10ecc88; }
+inline float &Factor2Height() { return ts2_rva_105f80c; }
+inline float &Factor3Height() { return ts2_rva_105f810; }
+
+cIGZWin *Win(const void *window) { return static_cast<cIGZWin *>(const_cast<void *>(window)); }
+ifaces::cIGZWin *WinIface(const void *window) { return reinterpret_cast<ifaces::cIGZWin *>(const_cast<void *>(window)); }
+cIGZUnknown *AsUnknown(const void *window) { return reinterpret_cast<cIGZUnknown *>(const_cast<void *>(window)); }
+cGZMessage *AsMessage(const void *message) { return reinterpret_cast<cGZMessage *>(const_cast<void *>(message)); }
 
 // The window message ids the manager sends.
 enum : uint32_t {
@@ -69,28 +71,28 @@ constexpr uint32_t kModalFlag = 0x1000;     // cIGZWin flag set while the window
 constexpr uint32_t kFocusableFlag = 0x8000; // cIGZWin flag: may take the focus
 constexpr uint32_t kNoModalResult = 0x80000000, kQuitModalResult = 0x80000001;
 
-// Services: graphics (0x7ae7f4: slot 14 the canvas, slot 30 the cursor) and settings (0x1cbaf3).
-constexpr uint32_t kGraphicsId = 0xc416025c, kGraphicsIid = 0x73283c;
+// Services: graphics (0x7ae7f4) and settings (0x1cbaf3).
+constexpr uint32_t kGraphicsId = 0xc416025c, kGraphicsIid = nGZGraphic4::cIGZGraphicSystem::kIid;
 constexpr uint32_t kFrameWorkW32Iid = 0x23ea70a1; // the framework's Win32 face (GetMainHWND)
 constexpr uint32_t kSettingsId = 0x0ac1887e, kSettingsIid = 0x4bb0d269;
-enum GraphicsSlot : int { kGfxCanvas = 14, kGfxShowCursor = 30 };
-// The canvas: its rectangle, a state word, the input event (a variant), the input source face.
-enum CanvasSlot : int { kCanvasRect = 12, kCanvasState = 20, kCanvasInput = 21 };
-constexpr uint32_t kInputSourceIid = 0x3ac7a210;
-enum InputSourceSlot : int { kInputSource = 3, kInputAddTarget = 5, kInputRemoveTarget = 6 };
+constexpr uint32_t kInputSourceIid = cIGZCanvasMessaging::kIid;
 constexpr uint32_t kCanvasTargetId = 0x1a10630a, kMouseTargetId = 0xfa0c6390, kKeyTargetId = 0x7a104750;
-// The canvas messages the targets accept, and their slots.
-constexpr uint32_t kCanvasMessageIid = 0xda1062fa, kKeyMessageIid = 0x1a104742, kMouseMessageIid = 0x1a0c615f;
-enum CanvasMessageSlot : int { kEvType = 9, kEvData10 = 10, kEvData11 = 11, kEvData12 = 12 };
+// The canvas messages the targets accept.
+constexpr uint32_t kCanvasMessageIid = cIGZCanvasMessage::kIid, kKeyMessageIid = cIGZKeyMessage::kIid,
+                   kMouseMessageIid = cIGZMouseMessage::kIid;
 constexpr uint32_t kCanvasChanged = 0x4348b111; // posted to every window when the canvas changes
 
-// The UI scale's globals: the minimum height scaled, the design height (also LegacyCalculateUIScale's), the heights
-// for the factors 2 and 3.
-constexpr uint32_t kMinScaledHeight = 0x105f808, kDesignHeight = 0x10ecc88, kHeightFactor2 = 0x105f80c,
-                   kHeightFactor3 = 0x105f810;
 constexpr uint32_t kMinFactor = 1, kMaxFactor = 3;
 
-// The game's import slots (game/import.h).
+// The game's import slots (game/import_slots.h).
+constexpr IatSlot kIatShowCursor = &ts2_rva_d9a4b0;
+constexpr IatSlot kIatSetCursorPos = &ts2_rva_d9a4b4;
+constexpr IatSlot kIatClientToScreen = &ts2_rva_d9a5e0;
+constexpr IatSlot kIatSleep = &ts2_rva_d9a144;
+constexpr IatSlot kIatPeekMessageA = &ts2_rva_d9a578;
+constexpr IatSlot kIatPostMessageA = &ts2_rva_d9a570;
+constexpr IatSlot kIatTranslateMessage = &ts2_rva_d9a580;
+constexpr IatSlot kIatDispatchMessageA = &ts2_rva_d9a57c;
 struct Point {
     int32_t x, y;
 };
@@ -112,16 +114,16 @@ using DispatchMessageFn = intptr_t(__stdcall *)(const Msg *);
 using PostMessageFn = int(__stdcall *)(void *, uint32_t, uint32_t, uint32_t);
 constexpr uint32_t kWmQuit = 0x12, kPmRemove = 1;
 
-// Original callees nobody has replaced (the RVA spelled at each call for tools/origsyms.py).
-void *Notifier() { return static_cast<void *>(GetMessageServer()); } // 0x9c5ab4, ours
-void *MessageServer() { return GetCachedMessageServer(); }
+// Message server getters (ours).
+cIGZMessageServer *Notifier() { return static_cast<cIGZMessageServer *>(GetMessageServer()); } // 0x9c5ab4, ours
+cIGZMessageServer2 *MessageServer() { return static_cast<cIGZMessageServer2 *>(GetCachedMessageServer()); }
 
 // The service `id` from the framework into `ref` (0x7ae7f4 / 0x1cbaf3: null first, nothing without a framework).
 void QueryService(ScopedRef &ref, uint32_t id, uint32_t iid)
 {
     ref.mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &ref.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(id, iid, &ref.mObject);
 }
 
 // The "uiScaleFactor" setting into `value` (left alone without the setting).
@@ -134,14 +136,14 @@ void ReadScaleFactor(void *settings, gz::AnyUint32 &value)
 // The class object `classId` queried for `iid` from the COM object (a word result; its low byte tested).
 bool GetClassObject(uint32_t classId, uint32_t iid, void **out)
 {
-    return static_cast<uint8_t>(static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, iid, out)) != 0;
+    return static_cast<uint8_t>(GZCOM()->GetClassObject(classId, iid, out)) != 0;
 }
 
 // 0x9739af (cdecl, recursive): the message to `window`, then up its parents, until one handles it.
 bool BubbleMessage(void *window, const cIGZWinMgr::WinMessage *message)
 {
     if (!window) return false;
-    if (Win(window)->DoMessage(const_cast<cIGZWinMgr::WinMessage *>(message))) return true;
+    if (Win(window)->DoMessage(AsMessage(message))) return true;
     return BubbleMessage(Win(window)->GetParent(), message);
 }
 
@@ -157,7 +159,7 @@ int32_t sFlushing = 0;
 // 0x972aab: the service (id, priority, tick priority), the members in order, the mode-4 stopwatch, the option bytes.
 cGZWinMgrBase::cGZWinMgrBase()
     : rz::cRZSystemService(kServiceId, kPriority, kTickPriority), mInitialized(false), mFramework(nullptr),
-      mCursorManager(nullptr), mCursorX(0), mCursorY(0), mUnknown184(0), mUnknown188(0), mModifiers(0), mModalDepth(0),
+      mCursorManager(nullptr), mCursorX(0), mCursorY(0), mUnused184(0), mUnused188(0), mModifiers(0), mModalDepth(0),
       mUpdateMainWindow(true), mDeferDepth(0), mNextWindowId(1), mTimerNext(mTimerWindows.end()),
       mCaptureReplaceable(true), mModalMouseOverMain(false), mModalReleasesCapture(true), mModalShows(true),
       mModalActivates(true), mModalNotifiesParent(false), mModalNotifiesNewParent(true)
@@ -186,15 +188,11 @@ bool cGZWinMgrBase::Init()
     if (mInitialized) return true;
     mInitialized = true;
     if (!mMainWindow) {
-        void *const memory = ::operator new(0xf8);
-        cIGZUnknown *const root =
-            memory ? OriginalFunction<cIGZUnknown *(__thiscall *)(void *, cIGZWinMgr *, cIGZKeyboard *), 0x92fded>()(
-                         memory, static_cast<cIGZWinMgr *>(this), &mKeyboard)
-                   : nullptr;
+        cIGZUnknown *const root = new cGZWin(As<ifaces::cIGZWinMgr>(static_cast<cIGZWinMgr *>(this)), &mKeyboard);
         mMainWindow.Assign(root);
         Win(mMainWindow.Get())->Activate();
     }
-    if (!mFramework) mFramework = GetServiceObject();
+    if (!mFramework) mFramework = RZFramework();
     As<ifaces::cIGZFrameWork>(mFramework)->AddToTick(As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
     if (!mCursorManager) {
         if (!GetClassObject(kCursorManagerClass, kCursorManagerIid, reinterpret_cast<void **>(&mCursorManager))) {
@@ -202,9 +200,9 @@ bool cGZWinMgrBase::Init()
             mCursorManager = memory ? static_cast<cIGZUnknown *>(cRZCursorAdapters::ConstructManager(memory, nullptr)) : nullptr;
             mCursorManager->AddRef();
         }
-        RawSlot<3, uint32_t>(mCursorManager); // its start
+        static_cast<cIGZCursorManager *>(mCursorManager)->Init();
     }
-    OriginalFunction<void(__thiscall *)(cRZStopwatch *), 0x1c95ec>()(&mStopwatch); // restart
+    mStopwatch.Restart();
     return true;
 }
 
@@ -223,7 +221,7 @@ bool cGZWinMgrBase::Shutdown()
         mMainWindow.Assign(nullptr);
     }
     if (mCursorManager) {
-        RawSlot<4, uint32_t>(mCursorManager); // its stop
+        static_cast<cIGZCursorManager *>(mCursorManager)->Shutdown();
         mCursorManager->Release();
         mCursorManager = nullptr;
     }
@@ -250,7 +248,7 @@ bool cGZWinMgrBase::QueryMainWindow(uint32_t iid, void **out)
 
 void cGZWinMgrBase::UpdateMainWindow()
 {
-    if (mUpdateMainWindow) RawSlot<kWinUpdate, uint32_t>(mMainWindow.Get());
+    if (mUpdateMainWindow) Win(mMainWindow.Get())->DrawTree();
 }
 
 // 0x9735e8: the point scaled up, packed (y high, x low), as an input event.
@@ -269,13 +267,13 @@ bool cGZWinMgrBase::SendWinMessage(cIGZUnknown *window, uint32_t id, uint32_t a,
 {
     if (!IsWindowRegistered(window)) return false;
     WinMessage message{id, a, b, c};
-    return Win(window)->DoMessage(&message);
+    return Win(window)->DoMessage(AsMessage(&message));
 }
 
 bool cGZWinMgrBase::SendWinMessageStruct(cIGZUnknown *window, const WinMessage *message)
 {
     if (!window || !IsWindowRegistered(window)) return false;
-    return Win(window)->DoMessage(const_cast<WinMessage *>(message));
+    return Win(window)->DoMessage(AsMessage(message));
 }
 
 void cGZWinMgrBase::PostWinMessage(cIGZUnknown *target, uint32_t id, uint32_t a, uint32_t b, uint32_t c)
@@ -309,10 +307,10 @@ void cGZWinMgrBase::DispatchPostedMessages()
         mPosted.pop_front();
         mLock.Unlock();
         if (IsWindowRegistered(posted.target)) {
-            Win(posted.target)->DoMessage(&posted.message);
+            Win(posted.target)->DoMessage(AsMessage(&posted.message));
         } else if (!posted.target) {
             BeginDeferDestroy();
-            for (cIGZUnknown *window : mWindows) Win(window)->DoMessage(&posted.message);
+            for (cIGZUnknown *window : mWindows) Win(window)->DoMessage(AsMessage(&posted.message));
             EndDeferDestroy();
         }
     }
@@ -336,37 +334,38 @@ bool cGZWinMgrBase::DispatchMouseEvent(MouseEvent *event)
         capture->AddRef();
         bool deliver = true;
         if (type == 0xd) {
-            RawSlot<kWinScreenToClient, uint32_t>(capture, &event->x, &event->y);
-        } else if (RawSlot<kWinAcceptsInput, bool>(capture)) {
-            RawSlot<kWinScreenToClient, uint32_t>(capture, &event->x, &event->y);
+            Win(capture)->ScreenToWindow(&event->x, &event->y);
+        } else if (Win(capture)->IsEnabled()) {
+            Win(capture)->ScreenToWindow(&event->x, &event->y);
             if (type == 7 || type == 8) {
-                RawSlot<kWinBringToFront, uint32_t>(capture);
+                Win(capture)->BringToFront();
                 SetFocus(capture);
             }
         } else {
             deliver = false;
             if (mMainWindow)
-                SetMouseOverWindow(RawSlot<kWinChildAtPoint, cIGZUnknown *>(mMainWindow.Get(), event->x, event->y));
+                SetMouseOverWindow(AsUnknown(Win(mMainWindow.Get())->FindVisibleWindowAt(event->x, event->y)));
         }
         if (deliver) {
             SetMouseOverWindow(capture);
-            result = Win(capture)->DoMessage(event);
+            result = Win(capture)->DoMessage(AsMessage(event));
         }
         capture->Release();
         return result;
     }
     if (cIGZUnknown *const modal = mModal.Get()) {
-        const bool hit = RawSlot<kWinHitTest, bool>(modal, event->x, event->y);
+        const bool hit = Win(modal)->ContainsScreenPoint(event->x, event->y);
         if (type == 0xd) {
-            if (hit && RawSlot<kWinAcceptsMouse, bool>(mModal.Get())) return RawSlot<kWinMouseEvent, bool>(mModal.Get(), event);
-        } else if (hit && RawSlot<kWinAcceptsMouse, bool>(mModal.Get()) && RawSlot<kWinAcceptsInput, bool>(mModal.Get())) {
-            return RawSlot<kWinMouseEvent, bool>(mModal.Get(), event);
+            if (hit && Win(mModal.Get())->IsVisible())
+                return Win(mModal.Get())->RouteMouseMessage(reinterpret_cast<WindowMessage *>(event));
+        } else if (hit && Win(mModal.Get())->IsVisible() && Win(mModal.Get())->IsEnabled()) {
+            return Win(mModal.Get())->RouteMouseMessage(reinterpret_cast<WindowMessage *>(event));
         }
         if (mModalMouseOverMain && mMainWindow)
-            SetMouseOverWindow(RawSlot<kWinChildAtPoint, cIGZUnknown *>(mMainWindow.Get(), event->x, event->y));
+            SetMouseOverWindow(AsUnknown(Win(mMainWindow.Get())->FindVisibleWindowAt(event->x, event->y)));
         return false;
     }
-    if (mMainWindow) return RawSlot<kWinMouseEvent, bool>(mMainWindow.Get(), event);
+    if (mMainWindow) return Win(mMainWindow.Get())->RouteMouseMessage(reinterpret_cast<WindowMessage *>(event));
     return false;
 }
 
@@ -377,19 +376,19 @@ bool cGZWinMgrBase::DispatchKeyEvent(const KeyEvent *event)
     if (event->type == 5) mKeyboard.KeyDown(event->key);
     else if (event->type == 6) mKeyboard.KeyUp(event->key);
     cIGZUnknown *target;
-    if (mFocus && RawSlot<kWinAcceptsInput, bool>(mFocus.Get())) target = mFocus.Get();
-    else if (mMainWindow && RawSlot<kWinAcceptsInput, bool>(mMainWindow.Get())) target = mMainWindow.Get();
+    if (mFocus && Win(mFocus.Get())->IsEnabled()) target = mFocus.Get();
+    else if (mMainWindow && Win(mMainWindow.Get())->IsEnabled()) target = mMainWindow.Get();
     else return false;
     if (!target) return false;
-    WinMessage message{kMsgKey, reinterpret_cast<uintptr_t>(target), event->type, reinterpret_cast<uintptr_t>(event)};
+    WinMessage message{kMsgKey, std::bit_cast<uintptr_t>(target), event->type, std::bit_cast<uintptr_t>(event)};
     if (CallMessageHooks(&message)) return true;
     if (BubbleMessage(target, &message)) return true;
-    if (Win(target)->DoMessage(const_cast<KeyEvent *>(event))) return true;
+    if (Win(target)->DoMessage(AsMessage(event))) return true;
     message.id = kMsgKeyUnhandled;
     do {
-        if (Win(target)->DoMessage(&message)) return true;
+        if (Win(target)->DoMessage(AsMessage(&message))) return true;
         if (target == mModal.Get()) break;
-        target = static_cast<cIGZUnknown *>(Win(target)->GetParent());
+        target = AsUnknown(Win(target)->GetParent());
     } while (target);
     return CallMessageHooks(&message);
 }
@@ -398,7 +397,7 @@ bool cGZWinMgrBase::DispatchKeyEvent(const KeyEvent *event)
 bool cGZWinMgrBase::RegisterWindow(cIGZUnknown *window)
 {
     if (mWindows.find(window) != mWindows.end()) return false;
-    if (RawSlot<kWinGetRegistryId, uint32_t>(window) == 0) RawSlot<kWinSetRegistryId, uint32_t>(window, mNextWindowId++);
+    if (Win(window)->GetStyle() == 0) Win(window)->SetStyle(mNextWindowId++);
     mWindows.insert(window);
     return true;
 }
@@ -415,12 +414,12 @@ bool cGZWinMgrBase::UnregisterWindow(cIGZUnknown *window)
 void cGZWinMgrBase::OnWindowRemoved(cIGZUnknown *window)
 {
     if (IsWindowRegistered(mCapture.Get()) &&
-        (window == mCapture.Get() || RawSlot<kWinIsInside, bool>(mCapture.Get(), window)))
+        (window == mCapture.Get() || Win(mCapture.Get())->IsDescendantOf(WinIface(window))))
         ReleaseCapture(mCapture.Get());
     if (IsWindowRegistered(mFocus.Get())) {
-        if (window == mFocus.Get() || RawSlot<kWinIsInside, bool>(mFocus.Get(), window)) {
-            if (RawSlot<kWinFocusSuccessor, cIGZUnknown *>(window))
-                SetFocus(RawSlot<kWinFocusSuccessor, cIGZUnknown *>(window));
+        if (window == mFocus.Get() || Win(mFocus.Get())->IsDescendantOf(WinIface(window))) {
+            if (Win(window)->GetUserData())
+                SetFocus(std::bit_cast<cIGZUnknown *>(Win(window)->GetUserData()));
             else
                 SetFocus(mMainWindow.Get());
         }
@@ -428,7 +427,7 @@ void cGZWinMgrBase::OnWindowRemoved(cIGZUnknown *window)
         SetFocus(mMainWindow.Get());
     }
     if (!IsWindowRegistered(mMouseOver.Get()) || window == mMouseOver.Get() ||
-        RawSlot<kWinIsInside, bool>(mMouseOver.Get(), window))
+        Win(mMouseOver.Get())->IsDescendantOf(WinIface(window)))
         mMouseOver.Assign(nullptr);
 }
 
@@ -449,7 +448,7 @@ bool cGZWinMgrBase::IsWindowRegistered(cIGZUnknown *window)
 cIGZUnknown *cGZWinMgrBase::WindowAtPoint(int32_t x, int32_t y)
 {
     if (!mMainWindow) return nullptr;
-    return RawSlot<kWinChildAtPoint, cIGZUnknown *>(mMainWindow.Get(), x, y);
+    return AsUnknown(Win(mMainWindow.Get())->FindVisibleWindowAt(x, y));
 }
 
 // 0x973d9f: the old window told it is left (0x14), the new (registered) one told it is entered (0x13).
@@ -462,13 +461,13 @@ bool cGZWinMgrBase::SetMouseOverWindow(cIGZUnknown *window)
     cIGZUnknown *const next = IsWindowRegistered(window) ? window : nullptr;
     if (mMouseOver) {
         message.id = kMsgMouseLeave;
-        message.a = reinterpret_cast<uintptr_t>(next);
-        Win(mMouseOver.Get())->DoMessage(&message);
+        message.a = std::bit_cast<uintptr_t>(next);
+        Win(mMouseOver.Get())->DoMessage(AsMessage(&message));
     }
     if (next) {
-        message.a = reinterpret_cast<uintptr_t>(mMouseOver.Get());
+        message.a = std::bit_cast<uintptr_t>(mMouseOver.Get());
         message.id = kMsgMouseEnter;
-        Win(next)->DoMessage(&message);
+        Win(next)->DoMessage(AsMessage(&message));
     }
     mMouseOver.Assign(next);
     if (window) window->Release();
@@ -477,10 +476,10 @@ bool cGZWinMgrBase::SetMouseOverWindow(cIGZUnknown *window)
 
 cIGZUnknown *cGZWinMgrBase::GetMouseOverWindow() { return mMouseOver.Get(); }
 
-void cGZWinMgrBase::AddTimerWindow(uint32_t window) { mTimerWindows.insert(window); }
+void cGZWinMgrBase::AddTimerWindow(cIGZUnknown *window) { mTimerWindows.insert(window); }
 
 // 0x973c9a: SendTimerMessages' position steps past the window first.
-void cGZWinMgrBase::RemoveTimerWindow(uint32_t window)
+void cGZWinMgrBase::RemoveTimerWindow(cIGZUnknown *window)
 {
     const auto it = mTimerWindows.find(window);
     if (it == mTimerWindows.end()) return;
@@ -499,7 +498,7 @@ bool cGZWinMgrBase::SetCapture(cIGZUnknown *window)
     cIGZUnknown *const old = mCapture.Get();
     if (old) old->AddRef();
     mCapture.Assign(window);
-    const uint32_t oldWord = reinterpret_cast<uintptr_t>(old), newWord = reinterpret_cast<uintptr_t>(window);
+    const uint32_t oldWord = std::bit_cast<uintptr_t>(old), newWord = std::bit_cast<uintptr_t>(window);
     if (old) SendWinMessage(old, kMsgCaptureChanged, oldWord, newWord, 0);
     if (mCapture) SendWinMessage(mCapture.Get(), kMsgCaptureChanged, oldWord, newWord, 0);
     if (old) old->Release();
@@ -521,7 +520,7 @@ uint32_t cGZWinMgrBase::ShowCursor(uint32_t show)
 {
     ScopedRef graphics;
     QueryService(graphics, kGraphicsId, kGraphicsIid);
-    const uint32_t result = RawSlot<kGfxShowCursor, uint32_t>(graphics.mObject, show);
+    const uint32_t result = static_cast<nGZGraphic4::cIGZGraphicSystem *>(graphics.mObject)->ShowCursor(show);
     graphics.ReleaseObject();
     return result;
 }
@@ -537,7 +536,7 @@ void cGZWinMgrBase::GetCursorPos(int32_t *x, int32_t *y)
 void cGZWinMgrBase::GetCursorPosIn(cIGZUnknown *window, int32_t *x, int32_t *y)
 {
     GetCursorPos(x, y);
-    RawSlot<kWinScreenToClient, uint32_t>(window, x, y);
+    Win(window)->ScreenToWindow(x, y);
 }
 
 cIGZUnknown *cGZWinMgrBase::GetFocus() { return mFocus.Get(); }
@@ -557,10 +556,10 @@ cIGZUnknown *cGZWinMgrBase::SetFocus(cIGZUnknown *window)
     cIGZUnknown *const old = mFocus.Get();
     if (old) {
         old->AddRef();
-        SendWinMessage(old, kMsgFocusLost, reinterpret_cast<uintptr_t>(window), 0, 0);
+        SendWinMessage(old, kMsgFocusLost, std::bit_cast<uintptr_t>(window), 0, 0);
     }
     mFocus.Assign(window);
-    if (mFocus) SendWinMessage(mFocus.Get(), kMsgFocusGained, reinterpret_cast<uintptr_t>(old), 0, 0);
+    if (mFocus) SendWinMessage(mFocus.Get(), kMsgFocusGained, std::bit_cast<uintptr_t>(old), 0, 0);
     if (old) old->Release();
     if (window) window->Release();
     return mFocus.Get();
@@ -601,9 +600,9 @@ uint32_t cGZWinMgrBase::DoModal(cIGZUnknown *window)
     uint32_t result = kNoModalResult;
     if (!IsWindowRegistered(window)) return result;
     cIGZUnknown *const main = GetMainWindow();
-    cIGZUnknown *const parent = static_cast<cIGZUnknown *>(Win(window)->GetParent());
+    cIGZUnknown *const parent = AsUnknown(Win(window)->GetParent());
     if (!(parent && IsWindowRegistered(parent)) && !(main && IsWindowRegistered(main))) return result;
-    void *const notifier = Notifier();
+    cIGZMessageServer *const notifier = Notifier();
     if (!notifier) return result;
     cIGZUnknown *const focus = GetFocus();
     if (focus) focus->AddRef();
@@ -611,14 +610,14 @@ uint32_t cGZWinMgrBase::DoModal(cIGZUnknown *window)
     if (interrupted) interrupted->AddRef();
     const bool noParent = !(parent && IsWindowRegistered(parent));
     window->AddRef();
-    WinMessage note{kNoteModalBegin, Win(window)->GetID(), reinterpret_cast<uintptr_t>(window),
+    WinMessage note{kNoteModalBegin, Win(window)->GetID(), std::bit_cast<uintptr_t>(window),
                     static_cast<uint32_t>(mModalDepth)};
-    RawSlot<3, uint32_t>(notifier, &note);
-    if (parent || RawSlot<kWinAdoptModal, bool>(main, window)) {
+    notifier->MessageSend(AsMessage(&note));
+    if (parent || Win(main)->InsertChild(WinIface(window))) {
         SetFocus(window);
         if (mModalReleasesCapture && GetCapture() != window) SetCapture(nullptr);
         if (mModalShows) Win(window)->SetVisible(1);
-        if (mModalActivates) RawSlot<kWinBringToFront, uint32_t>(window);
+        if (mModalActivates) Win(window)->BringToFront();
         mModal.Assign(window);
         Win(window)->SetFlag(kModalFlag, 1);
         ++mModalDepth;
@@ -627,23 +626,23 @@ uint32_t cGZWinMgrBase::DoModal(cIGZUnknown *window)
         Win(window)->SetFlag(kModalFlag, 0);
         mModal.Assign(interrupted);
         if (cIGZUnknown *const now = mModal.Get()) {
-            const auto it = mModalResults.find(reinterpret_cast<uintptr_t>(now));
+            const auto it = mModalResults.find(std::bit_cast<uintptr_t>(now));
             if (it != mModalResults.end()) {
                 PostModalResult(now, it->second);
                 mModalResults.erase(it);
             }
         }
         if (mModalNotifiesParent || (mModalNotifiesNewParent && noParent))
-            RawSlot<kWinModalDone, uint32_t>(Win(window)->GetParent(), window);
-        if (IsWindowRegistered(focus) && !RawSlot<kWinContains, bool>(window, focus)) SetFocus(focus);
-        else if (IsWindowRegistered(mModal.Get()) && !RawSlot<kWinContains, bool>(window, mModal.Get()))
+            Win(Win(window)->GetParent())->RemoveChild(WinIface(window));
+        if (IsWindowRegistered(focus) && !Win(window)->IsAncestorOf(WinIface(focus))) SetFocus(focus);
+        else if (IsWindowRegistered(mModal.Get()) && !Win(window)->IsAncestorOf(WinIface(mModal.Get())))
             SetFocus(mModal.Get());
-        else if (IsWindowRegistered(mFocus.Get()) && RawSlot<kWinContains, bool>(window, mFocus.Get()))
+        else if (IsWindowRegistered(mFocus.Get()) && Win(window)->IsAncestorOf(WinIface(mFocus.Get())))
             SetFocus(nullptr);
         As<ifaces::cIGZFrameWork>(mFramework)->OnIdle();
     }
-    note = {kNoteModalEnd, Win(window)->GetID(), reinterpret_cast<uintptr_t>(window), static_cast<uint32_t>(mModalDepth)};
-    RawSlot<3, uint32_t>(notifier, &note);
+    note = {kNoteModalEnd, Win(window)->GetID(), std::bit_cast<uintptr_t>(window), static_cast<uint32_t>(mModalDepth)};
+    notifier->MessageSend(AsMessage(&note));
     window->Release();
     if (interrupted) interrupted->Release();
     if (focus) focus->Release();
@@ -654,30 +653,32 @@ bool cGZWinMgrBase::IsModal() { return mModalDepth != 0; }
 uint32_t cGZWinMgrBase::GetModalDepth() { return static_cast<uint32_t>(mModalDepth); }
 
 // 0x973264: a message box (from the message server's request 0x62ba7b44, else class 0x593, else a cGZWinMsgBox, 0x952874)
-// set up with (a, b, c) and its window run modal; -1 when it is not shown. d and e are unused.
-uint32_t cGZWinMgrBase::DoMessageBox(uint32_t a, uint32_t b, uint32_t c, uint32_t, uint32_t)
+// set up with (text, caption, style) and its window run modal; -1 when it is not shown. d and e are unused.
+uint32_t cGZWinMgrBase::DoMessageBox(const cIGZString *text, const cIGZString *caption, uint32_t style, uint32_t,
+                                     uint32_t)
 {
-    cIGZUnknown *box = nullptr;
+    cIGZWinMsgBox *box = nullptr;
     uint32_t result = 0xffffffff;
     if (MessageServer()) {
-        void *const memory = RZMemory::Malloc(0x2c);
-        cRZMessage2Standard *const built = memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr;
-        cIGZMessage2Standard *message = reinterpret_cast<cIGZMessage2Standard *>(built);
+        cIGZMessage2Standard *const message = new cRZMessage2Standard;
         if (message) message->AddRef();
         message->SetType(kMsgBoxRequest);
         message->SetData1(kMsgBoxIid);
         message->SetVoid2(&box);
-        RawSlot<3, uint32_t>(MessageServer(), message);
+        MessageServer()->MessageSend(message);
         if (message) message->Release();
     }
-    if (!box && !GetClassObject(kMsgBoxClass, kMsgBoxIid, reinterpret_cast<void **>(&box))) {
-        void *const memory = ::operator new(0x144);
-        void *const object = memory ? OriginalFunction<void *(__thiscall *)(void *), 0x952874>()(memory) : nullptr;
-        box = object ? reinterpret_cast<cIGZUnknown *>(static_cast<uint8_t *>(object) + 0xfc) : nullptr;
-        box->AddRef();
+    if (!box) {
+        void *rawBox = nullptr;
+        if (GetClassObject(kMsgBoxClass, kMsgBoxIid, &rawBox)) {
+            box = static_cast<cIGZWinMsgBox *>(rawBox);
+        } else {
+            box = new cGZWinMsgBox();
+            box->AddRef();
+        }
     }
-    if (RawSlot<5, bool>(box, a, b, c)) {
-        if (cIGZUnknown *const window = RawSlot<3, cIGZUnknown *>(box)) {
+    if (box->InitTextAndCaption(text, caption, style)) {
+        if (cIGZUnknown *const window = box->GetWindow()) {
             window->AddRef();
             result = DoModal(window);
             Win(window)->Teardown();
@@ -701,12 +702,12 @@ void cGZWinMgrBase::Unused62() {}
 // 0x973252: the result as input event 0xf (the modal loop's message 0x700).
 bool cGZWinMgrBase::PostModalResult(cIGZUnknown *window, uint32_t value)
 {
-    return SendInputEvent(0xf, reinterpret_cast<uintptr_t>(window), value);
+    return SendInputEvent(0xf, std::bit_cast<uintptr_t>(window), value);
 }
 
 void cGZWinMgrBase::UpdateAllWindows()
 {
-    for (cIGZUnknown *window : mWindows) RawSlot<kWinUpdateAll, uint32_t>(window);
+    for (cIGZUnknown *window : mWindows) Win(window)->SetNeedsRedraw();
 }
 
 // 0x972edd: a registered window leaves the manager's slots, then its registered parent removes it, else it is torn down.
@@ -714,8 +715,8 @@ bool cGZWinMgrBase::DestroyWindowNow(cIGZUnknown *window)
 {
     const bool registered = IsWindowRegistered(window);
     OnWindowRemoved(window);
-    cIGZUnknown *const parent = registered ? static_cast<cIGZUnknown *>(Win(window)->GetParent()) : nullptr;
-    if (IsWindowRegistered(parent)) return RawSlot<kWinRemoveChild, bool>(parent, window);
+    cIGZUnknown *const parent = registered ? AsUnknown(Win(window)->GetParent()) : nullptr;
+    if (IsWindowRegistered(parent)) return Win(parent)->RemoveAndDestroyChild(WinIface(window));
     if (!registered) return false;
     window->AddRef();
     Win(window)->Teardown();
@@ -765,16 +766,17 @@ void cGZWinMgrBase::SendTimerMessages()
     const uint32_t time = mStopwatch.Elapsed();
     mTimerNext = mTimerWindows.begin();
     while (mTimerNext != mTimerWindows.end()) {
-        const uint32_t window = *mTimerNext;
+        cIGZUnknown *const window = *mTimerNext;
         ++mTimerNext;
-        SendWinMessage(reinterpret_cast<cIGZUnknown *>(window), kMsgTimer, time, 0, 0);
+        SendWinMessage(window, kMsgTimer, time, 0, 0);
     }
 }
 
 bool cGZWinMgrBase::CallMessageHooks(const WinMessage *message)
 {
     for (const WinRef &hook : mHooks)
-        if (RawSlot<3, bool>(hook.Get(), 0u, message)) return true;
+        if (As<ifaces::cIGZWinMessageFilter>(hook.Get())->FilterMessage(nullptr, const_cast<WinMessage *>(message)))
+            return true;
     return false;
 }
 
@@ -802,19 +804,22 @@ bool cGZWinMgrW32::Init()
     if (!mCanvas) {
         ScopedRef graphics;
         QueryService(graphics, kGraphicsId, kGraphicsIid);
-        mCanvas = RawSlot<kGfxCanvas, cIGZUnknown *>(graphics.mObject);
+        mCanvas = static_cast<nGZGraphic4::cIGZGraphicSystem *>(graphics.mObject)->GetCanvas();
         if (mCanvas) {
             mCanvas->AddRef();
-            cIGZUnknown *face = nullptr;
-            if (mCanvas->QueryInterface(kInputSourceIid, reinterpret_cast<void **>(&face))) {
+            cIGZCanvasMessaging *face = nullptr;
+            void *rawFace = nullptr;
+            if (mCanvas->QueryInterface(kInputSourceIid, &rawFace)) {
+                face = static_cast<cIGZCanvasMessaging *>(rawFace);
                 if (!mInputSource) {
-                    mInputSource = RawSlot<kInputSource, cIGZUnknown *>(face);
+                    mInputSource = face->GetMessageServer();
                     mInputSource->AddRef();
                 }
                 if (mInputSource) {
-                    RawSlot<kInputAddTarget, uint32_t>(mInputSource, &mCanvasTarget, kCanvasTargetId);
-                    RawSlot<kInputAddTarget, uint32_t>(mInputSource, &mMouseTarget, kMouseTargetId);
-                    RawSlot<kInputAddTarget, uint32_t>(mInputSource, &mKeyTarget, kKeyTargetId);
+                    auto *const input = static_cast<cIGZMessageServer2 *>(mInputSource);
+                    input->AddNotification(&mCanvasTarget, kCanvasTargetId);
+                    input->AddNotification(&mMouseTarget, kMouseTargetId);
+                    input->AddNotification(&mKeyTarget, kKeyTargetId);
                 }
             }
             if (face) face->Release();
@@ -843,9 +848,10 @@ bool cGZWinMgrW32::Shutdown()
         mCanvas = nullptr;
     }
     if (mInputSource) {
-        RawSlot<kInputRemoveTarget, uint32_t>(mInputSource, &mCanvasTarget, kCanvasTargetId);
-        RawSlot<kInputRemoveTarget, uint32_t>(mInputSource, &mMouseTarget, kMouseTargetId);
-        RawSlot<kInputRemoveTarget, uint32_t>(mInputSource, &mKeyTarget, kKeyTargetId);
+        auto *const input = static_cast<cIGZMessageServer2 *>(mInputSource);
+        input->RemoveNotification(&mCanvasTarget, kCanvasTargetId);
+        input->RemoveNotification(&mMouseTarget, kMouseTargetId);
+        input->RemoveNotification(&mKeyTarget, kKeyTargetId);
         mInputSource->Release();
         mInputSource = nullptr;
     }
@@ -870,7 +876,7 @@ bool cGZWinMgrW32::SetMainWindow(cIGZUnknown *window)
     if (mInitialized && mMainWindow) {
         if (mCanvas) {
             int32_t rect[4];
-            RawSlot<kCanvasRect, uint32_t>(mCanvas, rect);
+            static_cast<cIGZCanvas *>(mCanvas)->GetClientRect(reinterpret_cast<cGZCanvasRect *>(rect));
             ScaleRectDown(rect);
             Win(mMainWindow.Get())->SetArea(0, 0, rect[2] - rect[0], rect[3] - rect[1]);
         }
@@ -918,14 +924,14 @@ bool cGZWinMgrW32::SendInputEvent(uint32_t type, uint32_t flags, uint32_t param)
     const uint32_t mappedFlags = type - 7 <= 7 ? MapMouseFlags(flags) : flags;
     const uint32_t words[3] = {MapEventType(type), mappedFlags, param};
     variant.SetUint32Array(words, 3);
-    if (mCanvas) result = RawSlot<kCanvasInput, bool>(mCanvas, &variant);
+    if (mCanvas) result = static_cast<cIGZCanvas *>(mCanvas)->PostWindowMessage(&variant);
     return result;
 }
 
 uint32_t cGZWinMgrW32::GetCanvasState()
 {
     if (!mCanvas) return 0;
-    return RawSlot<kCanvasState, uint32_t>(mCanvas);
+    return static_cast<cIGZCanvas *>(mCanvas)->UnidentifiedSlot20();
 }
 
 cIGZUnknown *cGZWinMgrW32::GetCanvas() { return mCanvas; }
@@ -933,7 +939,7 @@ cIGZUnknown *cGZWinMgrW32::GetCanvas() { return mCanvas; }
 // 0x971314: Win32's cursor count (the low byte of show), then the graphics service's.
 uint32_t cGZWinMgrW32::ShowCursor(uint32_t show)
 {
-    ImportFunction<ShowCursorFn, 0xd9a4b0>()(static_cast<uint8_t>(show));
+    ImportSlot<ShowCursorFn, kIatShowCursor>()(static_cast<uint8_t>(show));
     return cGZWinMgrBase::ShowCursor(show);
 }
 
@@ -942,15 +948,15 @@ void cGZWinMgrW32::SetCursorPos(int32_t x, int32_t y)
 {
     mCursorX = x;
     mCursorY = y;
-    void *const framework = GetServiceObject();
+    cIGZFrameWork *const framework = RZFramework();
     void *w32 = nullptr;
-    if (!framework || !As<ifaces::cIGZFrameWork>(framework)->QueryInterface(kFrameWorkW32Iid, &w32)) return;
+    if (!framework || !framework->QueryInterface(kFrameWorkW32Iid, &w32)) return;
     void *const hwnd = As<ifaces::cIGZFrameWorkW32>(w32)->GetMainHWND();
     As<ifaces::cIGZFrameWorkW32>(w32)->Release();
     if (!hwnd) return;
     Point point{x, y};
-    ImportFunction<ClientToScreenFn, 0xd9a5e0>()(hwnd, &point);
-    ImportFunction<SetCursorPosFn, 0xd9a4b4>()(point.x, point.y);
+    ImportSlot<ClientToScreenFn, kIatClientToScreen>()(hwnd, &point);
+    ImportSlot<SetCursorPosFn, kIatSetCursorPos>()(point.x, point.y);
 }
 
 // 0x9713be: the scale for a screen rectangle's height: 1 below the minimum height, else by the "uiScaleFactor" setting
@@ -963,17 +969,17 @@ float cGZWinMgrW32::GetUIScale(const int32_t *rect)
     gz::AnyUint32 factor(1);
     const float height = static_cast<float>(rect[3] - rect[1]);
     float scale;
-    if (*GameAddress<float>(kMinScaledHeight) > height) {
+    if (MinScaledHeight() > height) {
         scale = 1.0f;
     } else {
         if (settings.mObject) ReadScaleFactor(settings.mObject, factor);
         if (factor.mValue < kMinFactor) factor.mValue = kMinFactor;
         else if (factor.mValue > kMaxFactor) factor.mValue = kMaxFactor;
-        const float design = *GameAddress<float>(kDesignHeight);
+        const float design = DesignHeight();
         if (height > design) {
-            const float factor3 = *GameAddress<float>(kHeightFactor3);
+            const float factor3 = Factor3Height();
             scale = factor.mValue == 3 || design == factor3 ? height / factor3 : 1.0f;
-            if (factor.mValue == 2) scale = height / *GameAddress<float>(kHeightFactor2);
+            if (factor.mValue == 2) scale = height / Factor2Height();
             if (factor.mValue == 1) scale = height / design;
         } else {
             scale = 1.0f;
@@ -987,7 +993,7 @@ float cGZWinMgrW32::GetUIScale(const int32_t *rect)
 void cGZWinMgrW32::ScaleDown(int32_t *x, int32_t *y)
 {
     int32_t rect[4];
-    RawSlot<kCanvasRect, uint32_t>(mCanvas, rect);
+    static_cast<cIGZCanvas *>(mCanvas)->GetClientRect(reinterpret_cast<cGZCanvasRect *>(rect));
     const float scale = GetUIScale(rect);
     *x = static_cast<int32_t>(static_cast<float>(*x) / scale);
     *y = static_cast<int32_t>(static_cast<float>(*y) / scale);
@@ -997,7 +1003,7 @@ void cGZWinMgrW32::ScaleDown(int32_t *x, int32_t *y)
 void cGZWinMgrW32::ScaleUp(int32_t *x, int32_t *y)
 {
     int32_t rect[4];
-    RawSlot<kCanvasRect, uint32_t>(mCanvas, rect);
+    static_cast<cIGZCanvas *>(mCanvas)->GetClientRect(reinterpret_cast<cGZCanvasRect *>(rect));
     const float scale = GetUIScale(rect);
     *x = static_cast<int32_t>(static_cast<float>(*x) * scale);
     *y = static_cast<int32_t>(static_cast<float>(*y) * scale);
@@ -1018,7 +1024,7 @@ void cGZWinMgrW32::ScaleRectDown(int32_t *rect)
 void cGZWinMgrW32::ScaleRectUp(int32_t *rect)
 {
     int32_t canvas[4];
-    RawSlot<kCanvasRect, uint32_t>(mCanvas, canvas);
+    static_cast<cIGZCanvas *>(mCanvas)->GetClientRect(reinterpret_cast<cGZCanvasRect *>(canvas));
     const float scale = GetUIScale(canvas);
     for (int i = 0; i < 4; ++i) rect[i] = static_cast<int32_t>(static_cast<float>(rect[i]) * scale);
 }
@@ -1026,7 +1032,7 @@ void cGZWinMgrW32::ScaleRectUp(int32_t *rect)
 // 0x9717c7: the design height stored (the game's global), then the main window resized.
 void cGZWinMgrW32::SetDesignHeight(float height)
 {
-    *GameAddress<float>(kDesignHeight) = height;
+    DesignHeight() = height;
     ApplyUIScale();
 }
 
@@ -1034,7 +1040,7 @@ void cGZWinMgrW32::SetDesignHeight(float height)
 void cGZWinMgrW32::ApplyUIScale()
 {
     int32_t rect[4];
-    RawSlot<kCanvasRect, uint32_t>(GetCanvas(), rect);
+    static_cast<cIGZCanvas *>(GetCanvas())->GetClientRect(reinterpret_cast<cGZCanvasRect *>(rect));
     ScaleRectDown(rect);
     Win(GetMainWindow())->SetArea(0, 0, rect[2] - rect[0], rect[3] - rect[1]);
 }
@@ -1064,18 +1070,18 @@ uint32_t cGZWinMgrW32::RunModalLoop(cIGZUnknown *window, void *idle, uint32_t, u
     Msg msg;
     for (;;) {
         if (idle) As<ifaces::cIGZFrameWork>(idle)->OnIdle();
-        if ((round++ & 3) == 0) ImportFunction<SleepFn, 0xd9a144>()(0);
-        while (ImportFunction<PeekMessageFn, 0xd9a578>()(&msg, nullptr, 0, 0, kPmRemove)) {
+        if ((round++ & 3) == 0) ImportSlot<SleepFn, kIatSleep>()(0);
+        while (ImportSlot<PeekMessageFn, kIatPeekMessageA>()(&msg, nullptr, 0, 0, kPmRemove)) {
             if (msg.message == kWmQuit) {
-                ImportFunction<PostMessageFn, 0xd9a570>()(msg.hwnd, kWmQuit, msg.wParam, msg.lParam);
+                ImportSlot<PostMessageFn, kIatPostMessageA>()(msg.hwnd, kWmQuit, msg.wParam, msg.lParam);
                 return quitResult;
             }
             if (msg.message == resultMessage) {
-                if (msg.wParam == reinterpret_cast<uintptr_t>(window)) return msg.lParam;
+                if (msg.wParam == std::bit_cast<uintptr_t>(window)) return msg.lParam;
                 SetModalResult(msg.wParam, msg.lParam);
             } else {
-                ImportFunction<TranslateMessageFn, 0xd9a580>()(&msg);
-                ImportFunction<DispatchMessageFn, 0xd9a57c>()(&msg);
+                ImportSlot<TranslateMessageFn, kIatTranslateMessage>()(&msg);
+                ImportSlot<DispatchMessageFn, kIatDispatchMessageA>()(&msg);
             }
         }
     }
@@ -1098,7 +1104,8 @@ uint32_t cGZWinMgrW32::cKeyMessageTarget::Release() { return 1; }
 bool cGZWinMgrW32::cCanvasMessageTarget::DoMessage(void *message)
 {
     if (!static_cast<cIGZUnknown *>(message)->QueryInterface(kCanvasMessageIid, &message)) return false;
-    const uint32_t kind = RawSlot<kEvType, uint32_t>(message);
+    auto *const canvasMsg = static_cast<cIGZCanvasMessage *>(message);
+    const uint32_t kind = canvasMsg->GetCode();
     switch (kind) {
     case 0:
     case 5:
@@ -1115,7 +1122,7 @@ bool cGZWinMgrW32::cCanvasMessageTarget::DoMessage(void *message)
     }
     default: break;
     }
-    static_cast<cIGZUnknown *>(message)->Release();
+    canvasMsg->Release();
     return true;
 }
 
@@ -1123,13 +1130,14 @@ bool cGZWinMgrW32::cCanvasMessageTarget::DoMessage(void *message)
 bool cGZWinMgrW32::cKeyMessageTarget::DoMessage(void *message)
 {
     if (!static_cast<cIGZUnknown *>(message)->QueryInterface(kKeyMessageIid, &message)) return false;
+    auto *const keyMsg = static_cast<cIGZKeyMessage *>(message);
     cIGZWinMgr::KeyEvent event;
-    event.type = RawSlot<kEvType, uint32_t>(message);
-    event.key = RawSlot<kEvData10, uint32_t>(message);
-    event.a = RawSlot<kEvData11, uint32_t>(message);
-    event.b = RawSlot<kEvData12, uint32_t>(message);
+    event.type = keyMsg->GetCode();
+    event.key = keyMsg->GetKey();
+    event.a = keyMsg->GetModifiers();
+    event.b = keyMsg->GetRepeat();
     mOwner->DispatchKeyEvent(&event);
-    static_cast<cIGZUnknown *>(message)->Release();
+    keyMsg->Release();
     return true;
 }
 
@@ -1138,18 +1146,19 @@ bool cGZWinMgrW32::cKeyMessageTarget::DoMessage(void *message)
 bool cGZWinMgrW32::cMouseMessageTarget::DoMessage(void *message)
 {
     if (!static_cast<cIGZUnknown *>(message)->QueryInterface(kMouseMessageIid, &message)) return false;
-    int32_t scratch[2];
+    auto *const mouseMsg = static_cast<cIGZMouseMessage *>(message);
+    cGZMousePosition scratch;
     cIGZWinMgr::MouseEvent event;
-    const int32_t x = RawSlot<kEvData10, const int32_t *>(message, scratch)[0];
-    const int32_t y = RawSlot<kEvData10, const int32_t *>(message, scratch)[1];
-    event.type = RawSlot<kEvType, uint32_t>(message);
+    const int32_t x = mouseMsg->GetPosition(&scratch)->mX;
+    const int32_t y = mouseMsg->GetPosition(&scratch)->mY;
+    event.type = mouseMsg->GetCode();
     event.x = x;
     event.y = y;
-    event.modifiers = static_cast<uint16_t>(RawSlot<kEvData12, uint32_t>(message));
-    event.buttons = static_cast<uint16_t>(RawSlot<kEvData11, uint32_t>(message));
+    event.modifiers = static_cast<uint16_t>(mouseMsg->GetKeys());
+    event.buttons = static_cast<uint16_t>(mouseMsg->GetWheel());
     if (event.type - 7 <= 7) mOwner->ScaleDown(&event.x, &event.y);
     if (event.type == kMsgMouseLeave) mOwner->ScaleUp(&event.x, &event.y);
     mOwner->DispatchMouseEvent(&event);
-    static_cast<cIGZUnknown *>(message)->Release();
+    mouseMsg->Release();
     return true;
 }

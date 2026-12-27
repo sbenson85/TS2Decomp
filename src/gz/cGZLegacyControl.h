@@ -15,6 +15,7 @@
 // names to ids (its class id, its type id, its property ids); kTypesCell maps the class id to the type id, and
 // kHandlersCell the type id to the class's handler (a LegacyHandler: it applies the class's own properties to a new
 // window, apply true, and writes them back, false).
+#include "game/owned.h"
 #include "gz/cGZScriptTerp.h"
 #include "gz/cGZScriptableControlSet.h"
 #include "rz/cRZCmdLine.h" // cRZStringVector
@@ -37,14 +38,22 @@ using LegacyTypeMap = std::map<uint32_t, uint32_t>;
 using LegacyHandlerMap = std::map<uint32_t, LegacyHandler>;
 static_assert(sizeof(LegacyTypeMap) == 8, "the game's std::map is the head and the size");
 
+class cIGZScriptVocab;
+// The shared script vocabulary (cGZLegacyControl::kVocabCell), the handlers table (kHandlersCell) and the types table
+// (kTypesCell): owned statics (game/owned.h), the game's own objects in a hooked build.
+TS2_OWNED_STATIC(cIGZScriptVocab *, 10e6890);
+TS2_OWNED_STATIC(LegacyHandlerMap, 10e6894);
+TS2_OWNED_STATIC(LegacyTypeMap, 10e689c);
+
 // A window's 0x5386d516 face (cGZWinProcMgr::kWinIid): slot 7 gives it a window procedure (null clears it).
 class cIGZWinProcHost : public cIGZUnknown {
 public:
     static constexpr uint32_t kIID = 0x5386d516;
-    virtual void vf3_cIGZWinProcHost() = 0;
-    virtual void vf4_cIGZWinProcHost() = 0;
-    virtual void vf5_cIGZWinProcHost() = 0;
-    virtual void vf6_cIGZWinProcHost() = 0;
+    // Slots 3-6 are never called through this face; they only place the later ones.
+    virtual void UnidentifiedProcHost3() = 0;  // slot 3
+    virtual void UnidentifiedProcHost4() = 0;  // slot 4
+    virtual void UnidentifiedProcHost5() = 0;  // slot 5
+    virtual void UnidentifiedProcHost6() = 0;  // slot 6
     virtual bool SetWinProc(cIGZUnknown *proc) = 0; // 7
 };
 

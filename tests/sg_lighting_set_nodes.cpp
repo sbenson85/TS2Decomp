@@ -5,7 +5,7 @@
 //
 // The world: a light set of 0x214 drawn bytes (floats from the Wide families: NaN, +-0, denormal, infinite, wide
 // exponents) with a drawn enabled word (zero, all of bits 0..10, one bit of 0..13, random bits, junk above bit 10), the
-// game's white 0x10fb040 drawn (restored after the test), the lights vector (raw begin / end / capacity) of 0..5 pool
+// colour 0x10fb040 (zero in the image) drawn (restored after the test), the lights vector (raw begin / end / capacity) of 0..5 pool
 // nodes or nulls with 0..3 spare places (none: all three words null), the kinds vector of 0..4 drawn words with 0..2
 // spare, or no kinds vector; for 0xb3f770 now and then no lights vector.
 //
@@ -20,7 +20,7 @@
 //
 // Compared: the log, both vectors (size, capacity, the live elements as ids or words; the words past the end are not
 // compared: the original leaves the released pointers there, ours nulls them before emptying, and nothing reads past
-// the end), each pool object's reference count and the colour and intensity it was given, the white, and the heap
+// the end), each pool object's reference count and the colour and intensity it was given, that colour, and the heap
 // blocks and bytes each side made; at the x87's 53-bit and 24-bit precision.
 #include "sg_lighting_fakes.h"
 
@@ -109,7 +109,7 @@ void FillTables()
 
 uint32_t *NewWords(uint32_t count) { return count ? static_cast<uint32_t *>(::operator new(count * 4)) : nullptr; }
 
-constexpr uint32_t kWhite = 0x10fb040;
+constexpr uint32_t kBaseColor = 0x10fb040;
 
 struct World {
     uint32_t enabled;
@@ -134,7 +134,7 @@ World Draw(uint32_t seed, bool mayDropLights)
     default: w.enabled = gen(); break;
     }
     PutWord(gSet, 0x20, w.enabled);
-    for (int k = 0; k < 3; ++k) GameAddress<float>(kWhite)[k] = gen() % 3 ? 1.0f : Wide(gen, 2.0f);
+    for (int k = 0; k < 3; ++k) GameAddress<float>(kBaseColor)[k] = gen() % 3 ? 1.0f : Wide(gen, 2.0f);
 
     gHaveLights = !(mayDropLights && gen() % 8 == 0);
     {
@@ -186,10 +186,10 @@ void FreeAll()
 }
 
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     shape::StandIn tag{0xae78f0, &nGZSceneGraph::SetNodeTag, &SetName};
     shape::StandIn aim{0xaeee30, &nGZSceneGraph::AimNode, &SetDirection};
-    shape::StandIn sprintf{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn sprintf{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
 };
 
 struct Scope {
@@ -198,7 +198,7 @@ struct Scope {
     Stands stands;
     Scope()
     {
-        globals.Save(kWhite, 12);
+        globals.Save(kBaseColor, 12);
         FillTables();
         gLog.reserve(1 << 14);
     }

@@ -2,7 +2,7 @@
 //
 // Both sides build the resource the game's way (the original's constructor 0x9b64a0 on one, our adapter on the other) over the
 // same doubles and compare the result, every call the body makes (a log), the buffer's surface byte for byte, the object's
-// fields and the blocks freed. The doubles: the COM director (GetDirectorFrameworkObject 0x1ae18d stood in on both sides) that
+// fields and the blocks freed. The doubles: the COM director (GZCOM 0x1ae18d stood in on both sides) that
 // hands out one fake buffer (cIGZBuffer: Init, Lock, Unlock, the colour type, bits per pixel, ConvertRGBValueToNative, the
 // surface and its stride) and its aggregate face; the serial record (a byte stream with typed reads, seeks, size and position;
 // the same table on both sides); the image's CRT (fopen 0x83aa0f, fread 0x8398bb, fseek 0x839cd3, fclose 0x838ff4 and memset 0x8281e0 stand in with the toolchain's on the
@@ -17,9 +17,12 @@
 // never wrote). Equivalent or untestable mutants are argued in docs/subsystems/persistence.md (lane NU).
 #include "code_patch.h"
 #include "difftest.h"
+#include "fuzz_helpers.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "game/vtable.h"
+#include "gz/PixelFormatConverter.h"
 #include "gz/cGZPersistBufferResource.h"
 #include "ifaces/cIGZPersistDBSerialRecord.h"
 #include "rz/StaticGetters.h"
@@ -235,7 +238,7 @@ uint32_t __fastcall RecSeekRel(void *, void *, int32_t delta)
 void __fastcall SinkCopy(void *self, void *, const cRZString *other)
 {
     Log(kCopy, Id(self), other->mString.size(), Hash(other->mString.data(), other->mString.size()), other->mRefCount,
-        other->mVTable == GameAddress(cRZString::kVTable));
+        vtpair::IsTable(other->mVTable, cRZString::kVTable));
 }
 
 // ---- the TGA reader's pixel converter ----
@@ -331,10 +334,10 @@ struct Patches {
     shape::CodePatch fseekPatch{0x839cd3, Code(&StandFseek)};
     shape::CodePatch fclosePatch{0x838ff4, Code(&StandFclose)};
     shape::CodePatch memsetPatch{0x8281e0, Code(&StandMemset)};
-    shape::CodePatch makeFormat{0x9cd6a0, Code(&MakeFormatDouble)};
-    shape::CodePatch build{0x9cea90, Code(&BuildDouble)};
-    shape::CodePatch rows{0x9cd890, Code(&RowsDouble)};
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirector};
+    shape::StandIn makeFormat{0x9cd6a0, &gzpixel::PixelFormatDesc::Assign, &MakeFormatDouble};
+    shape::StandIn build{0x9cea90, &gzpixel::PixelFormatConverter::Build, &BuildDouble};
+    shape::StandIn rows{0x9cd890, &gzpixel::PixelFormatConverter::Convert, &RowsDouble};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirector};
     Patches()
     {
         InitTables();
@@ -734,12 +737,12 @@ DIFF_TEST(PersistBufferResource_DeletingDestructor, 0x9b6630)
 // iids and others (with and without the aggregate and the buffer), AddRef / Release, GetBuffer, QueryBuffer, SetBuffer,
 // the label (slot 14) and the two folded slots that answer false.
 // Also verifies, through the same slot calls: GetDescription vf14 0x9b67b0, the +0x1c face's GetBuffer 0x9b6910,
-// QueryBuffer 0x9b68f0 and SetBuffer 0x9b80f0.
+// QueryBuffer 0x9b68f0 and SetBuffer 0x9b80f0, and that face's QueryInterface thunk 0x9b7cf8 (its slot 0).
 DIFF_TEST(PersistBufferResource_Slots, 0x9b7c80)
 {
     Patches patches;
     static constexpr uint32_t kIids[] = {cIGZPersistBufferResource::kIid, 1, 0x456b8f1d, 0x12f, 0x20732180, 0, 0x06f1568f, 2};
-    for (uint32_t seed = 0; seed < 1500; ++seed) {
+    for (const uint32_t seed : fuzz::Seeds(1500)) {
         std::mt19937 rng(seed);
         World w = RandomWorld(rng);
         if (rng() % 6 == 0) w.aggClass = w.plainClass = false; // no buffer at all
@@ -752,7 +755,7 @@ DIFF_TEST(PersistBufferResource_Slots, 0x9b7c80)
                 resource->cGZPersistResource::AddRef(); // two counts, so the Releases below do not destroy it
                 resource->cGZPersistResource::AddRef();
                 for (int step = 0; step < 10; ++step) {
-                    const uint32_t op = ops() % 9;
+                    const uint32_t op = ops() % 10;
                     const uint32_t iid = ops() % 4 ? kIids[ops() % 8] : ops();
                     void *out = reinterpret_cast<void *>(0x7777);
                     switch (op) {
@@ -790,7 +793,14 @@ DIFF_TEST(PersistBufferResource_Slots, 0x9b7c80)
                         Log(0x57, ok);
                         break;
                     }
-                    default: Log(0x58, resource->Slot13(nullptr), resource->Slot15(&out)); break;
+                    case 8: {
+                        // Through the +0x1c face's own table: a plain call on `resource` would go through the first face's.
+                        const bool ok = RawSlot<0, bool, uint32_t, void **>(memory + 0x1c, iid, &out);
+                        Log(0x59, ok, out == reinterpret_cast<void *>(0x7777) ? -2 : Id(out),
+                            out == memory + 0x1c ? 1 : out == memory ? 2 : 0);
+                        break;
+                    }
+                    default: Log(0x58, resource->UnidentifiedSlot13(nullptr), resource->UnidentifiedSlot15(&out)); break;
                     }
                 }
                 LogObject(memory);

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 #include <vector>
 
@@ -22,10 +23,16 @@
 // key, and the message ids it listens to (0xa8). The objects it calls, by interface (ifaces/, facts in db/methods/): the
 // neighbours cITSNeighbor (NbrSelf is an alias), their relationship tables cITSRelationshipTable (NbrRelTable in the
 // generated cITSNeighbor header), data tables cITSDataTables and person data NbrPersonData; the app singleton
-// cITSGlobals (GetCachedSingleton); the persist system cITSPersistSystem (CachedServiceGetter<0x10faf6c, ...>) and its
+// cITSGlobals (TSGlobals); the persist system cITSPersistSystem (CachedServiceGetter<ts2_rva_10faf6c, ...>) and its
 // GetResourceManager as cIGZPersistResourceManager; segments cIGZPersistDBSegment; families cITSFamilyManager /
 // cITSFamily; the neighbourhood cITSNeighborhood with cITSInventory / cITSInventoryToken; import/export contexts
 // cITSDataImportExportContext / cITSNeighborDataImportExportContext.
+
+class cIGZOStream;
+namespace ifaces {
+class cITSNeighbor;
+class cIGZPersistResource;
+} // namespace ifaces
 
 // Neighbour id -> counted neighbour object (node 0x18 bytes; the game erases it with TreeEraser, releasing the values).
 using NeighborMap = std::map<int32_t, NeighborDataRef>; // signed keys (the game's searches compare signed)
@@ -36,6 +43,8 @@ using NeighborsByPersonDataId = std::unordered_map<uint32_t, NeighborDataRef>;
 static_assert(sizeof(NeighborsByPersonDataId) == 0x20);
 using NeighborIdVector = std::vector<uint32_t, GZServiceAllocator<uint32_t>>;
 static_assert(sizeof(NeighborIdVector) == 12);
+// The persist segments whose records DeleteNeighborResources removes (not counted).
+using NeighborSegmentVector = std::vector<cIGZUnknown *, GZServiceAllocator<cIGZUnknown *>>;
 
 // A resource key (type, group, instance, high word) as the persist system hands them out.
 struct NeighborResourceKey {
@@ -58,7 +67,7 @@ public:
     virtual uint8_t Save(uint8_t all) = 0;                                                     // slot 10
     virtual uint8_t IsDirty() = 0;                                                             // slot 11 (raw byte)
     virtual void SetDirty() = 0;                                                               // slot 12
-    virtual void Slot13(uint32_t unused) = 0;                                                  // slot 13 (does nothing)
+    virtual void IgnoreRequest(cIGZOStream *unused) = 0;                                       // slot 13 (does nothing)
     virtual uint32_t QueryNeighbor(int16_t id, int16_t query, uint32_t *out) = 0;              // slot 14
     virtual int16_t NextNeighborId(int16_t after, uint8_t includeAll) = 0;                     // slot 15
     virtual void *GetNeighbor(int32_t id, uint8_t includeAll) = 0;                             // slot 16
@@ -68,7 +77,7 @@ public:
     virtual int32_t CreateUserNeighbor(void **out, uint32_t templateId, uint32_t a3, uint32_t a4, uint32_t a5) = 0; // slot 20
     virtual int32_t RemoveNeighbor(void *neighbor) = 0;                                        // slot 21
     virtual int32_t RetireNeighbor(void *neighbor, uint32_t unused) = 0;                       // slot 22
-    virtual uint8_t DeleteNeighborResources(const NeighborIdVector *resources, uint32_t unused) = 0; // slot 23
+    virtual uint8_t DeleteNeighborResources(const NeighborSegmentVector *segments, uint32_t unused) = 0; // slot 23
     virtual void RemoveNeighborsWithAttribute43(int32_t value) = 0;                            // slot 24
     virtual void RebuildFamilyAssignments() = 0;                                               // slot 25
     virtual void AddRelatedIdsToFamily(void *family) = 0;                                      // slot 26
@@ -76,7 +85,7 @@ public:
     virtual void CountRelatedNeighborsOf(void *target) = 0;                                    // slot 28
     virtual void *CreateNeighbor(void *data) = 0;                                              // slot 29
     virtual void EnsureSimInventories() = 0;                                                   // slot 30
-    virtual void Slot31() = 0;                                                                 // slot 31 (does nothing)
+    virtual void DoNothing() = 0;                                                              // slot 31 (does nothing)
     virtual int32_t HighestNeighborId() = 0;                                                   // slot 32
     virtual cIGZPersistResource *GetPersistFace() = 0;                                         // slot 33
     virtual ~cITSNeighborManager() = default;                                                  // slot 34
@@ -147,7 +156,7 @@ public:
     uint8_t IsDirty() override { return mDirty; } // slot 11, 0x410230
     // 0x4bd470 (slot 12): sets the flag byte (+0x1a).
     void SetDirty() override;
-    void Slot13(uint32_t) override {} // slot 13, folded 0x300a0 (ret 4)
+    void IgnoreRequest(cIGZOStream *) override {} // slot 13, folded 0x300a0 (ret 4)
     // 0x4bcd30 (slot 14, ret 12): looks up the neighbour (slot 16 with includeAll) and answers a question about it by
     // `query`: 0 first record of the neighbour's slot 10 object that is of kind 2 without flags 0x40 / 0x10000 (its slot 47),
     // 1 service flag, 2 data value 0x3a, 5 CountRelatedNeighbors then the neighbour's slot 41, 6/7/8/9/10 questions to
@@ -184,7 +193,7 @@ public:
     int32_t RetireNeighbor(void *neighbor, uint32_t unused) override;
     // 0x4bed00 (slot 23, ret 8): for every persist resource in the list that gives interface 0x656b8f0c, calls its slot 26 with
     // each key whose type is not one of five listed ones. AL = 1.
-    uint8_t DeleteNeighborResources(const NeighborIdVector *resources, uint32_t unused) override;
+    uint8_t DeleteNeighborResources(const NeighborSegmentVector *segments, uint32_t unused) override;
     // 0x4bc340 (slot 24, ret 4): removes (slot 21 of this) every neighbour whose attribute 0x43 equals `value`, starting
     // over after each removal that returns 0, and stopping at the first that returns non-zero.
     void RemoveNeighborsWithAttribute43(int32_t value) override;
@@ -210,7 +219,7 @@ public:
     // 0x4bc090 (slot 30): asks the neighbourhood (singleton slot 6) for the sim inventory (slot 39) of every neighbour id, which
     // creates the missing ones.
     void EnsureSimInventories() override;
-    void Slot31() override {} // slot 31, folded 0x140fe0
+    void DoNothing() override {} // slot 31, folded 0x140fe0
     // 0x4bd200 (slot 32): the highest neighbour id, 0 without neighbours.
     int32_t HighestNeighborId() override;
     // Slot 33, folded 0x1c04e0: the persist face (null test included).
@@ -219,6 +228,11 @@ public:
     int32_t CountFlaggedNeighbors() override;
 
     // Non-virtual members
+    // The persist face as the persist system takes it, and this manager's neighbour lookups (virtual calls, as the
+    // original makes them) typed for the callers.
+    ifaces::cIGZPersistResource *PersistFace();
+    ifaces::cITSNeighbor *NeighborAt(int32_t id, uint8_t includeAll);
+    ifaces::cITSNeighbor *NeighborByKey(uint32_t key);
     // 0x4bfba0 (ret 4): for every neighbour: gives its record (slot 48) the key {0xaace2efb, group, word, 0}; when `all` or
     // its slot 38, stores the record (persist slot 16) and calls its slot 39 with 0; then for its slot 14 object (if any)
     // with key {0x3053cf74, group, word, 0xaace2efb}: persist slot 17 with the key when the object's slot 17 reports, else
@@ -295,12 +309,12 @@ public:
                                    //        and Reload
     uint16_t mNextNeighborId = 1;  // +0x18 where CreateNeighbor starts looking for a free id; Read/Write carry it
     uint8_t mDirty = 0;            // +0x1a IsDirty (slot 11) / SetDirty (slot 12): a raw byte
-    uint8_t mPad1B;                // +0x1b (left as it was: the constructor does not store it)
+    uint8_t mUnidentified1b;       // +0x1b // UNKNOWN: the constructor does not store it and nothing reads it
     NeighborMap mNeighbors;        // +0x1c neighbour id -> counted cITSNeighbor
     NeighborsByPersonDataId mByPersonDataId; // +0x24 cITSNeighbor::GetPersonDataId -> counted cITSNeighbor
                                    //        (FindNeighborByKey, slot 17; the keys are what cITSFamily lists as members)
     cGZPersistResourceKey mResourceKey{}; // +0x44 the persist face's key, zero when built
-    std::set<uint32_t> mMessageIds; // +0x54 message ids registered for the message face ({0xa8})
+    MessageIdSet mMessageIds; // +0x54 message ids registered for the message face ({0xa8})
 };
 static_assert(offsetof(cTSNeighborManager, mRefCount) == 0x10);
 static_assert(offsetof(cTSNeighborManager, mUserFileCounter) == 0x14);

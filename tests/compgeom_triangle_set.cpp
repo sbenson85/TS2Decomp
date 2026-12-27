@@ -2,7 +2,8 @@
 // - CompGeomTriangleSet_Data: a shape from the game's factory driven by the game's set functions (Resize, SetVertex,
 //   SetTriangle, Build, Refit) against a shape from our Create driven by the hook table's replacements, op for op: after
 //   each op the whole shape (vtables as codes, every vector's size, capacity and contents) and every allocation and free
-//   (the allocator service's and operator new's, by size and block) since the last.
+//   (the allocator service's and operator new's, by size and block) since the last. The builder's node vectors allocate
+//   through the service with GZServiceAllocator<Node>::allocate (0x194d20 on the original side, ours inlined on ours).
 // - CompGeomTriangleSet_Slots: filled shapes (as above), then random slots through each object's own vtable: the game's
 //   factory's object against our Create's. The intersection tests the slots forward to are stand-ins that log their
 //   arguments (frames the slot built by value); the fake bound and linear log the calls the slots make on them. The box
@@ -20,14 +21,17 @@
 // - by Refit (Data): the tree's Refit 0x196e20;
 // - by Clone (Slots): the vertex and node vector copies 0x1957e0 / 0x195900;
 // - by Release (Slots, and Data's end): the deleting destructor 0x195ad0, the destructor 0x1955f0, the tree's body
-//   0x195670. The tree's deleting destructor 0x195a40 (its vtable's only slot) is not reached: the tree is always a
-//   member, destroyed by the set's destructor.
+//   0x195670.
+// - CompGeomTriangleSet_TreeDeletingDestructor: the tree's deleting destructor 0x195a40, its vtable's only slot. Nothing in
+//   the game calls it (the tree is always a member, destroyed by the set's destructor), so the test calls it on trees of its
+//   own, each through its own side's vtable.
 
 #include "compgeom/TriangleSet.h"
 #include "difftest.h"
 #include "hook/hooks.h"
 
 #include "code_patch.h"
+#include "fuzz_helpers.h"
 #include "shape.h"
 
 #include <cmath>
@@ -148,9 +152,22 @@ void __cdecl HookDelete(void *p)
 {
     if (p) FreeBlock(0xf2000000u, p);
 }
-void __cdecl HookSizedDelete(void *p, size_t) { HookDelete(p); }
+size_t gSizedDelete; // the size the last sized delete was given
+void __cdecl HookSizedDelete(void *p, size_t size)
+{
+    gSizedDelete = size;
+    HookDelete(p);
+}
 
 struct Fixture {
+    // Gives the logs' reservations back when the test ends (declared first, so after the new/delete patches are
+    // removed): kept in the statics, every CompGeom test's logs stayed reserved for the rest of the run.
+    struct ReleaseLogs {
+        ~ReleaseLogs()
+        {
+            for (SideLog &s : gSides) s = SideLog{};
+        }
+    } releaseLogs;
     void **cache;
     int32_t *guard;
     void *savedCache;
@@ -159,7 +176,7 @@ struct Fixture {
     explicit Fixture(difftest::Context &ctx)
         : cache(ctx.image.At<void *>(0x10c95d4)), guard(ctx.image.At<int32_t>(0x10c95d8)), savedCache(*cache),
           savedGuard(*guard), gameNew(0x824632, reinterpret_cast<void *>(&HookNew)),
-          gameDelete(0x824624, reinterpret_cast<void *>(&HookDelete)),
+          gameDelete(0x824624, reinterpret_cast<void *>(&HookSizedDelete)),
           ourNew(reinterpret_cast<void *>(static_cast<void *(__cdecl *)(size_t)>(&::operator new)),
                  reinterpret_cast<void *>(&HookNew)),
           ourDelete(reinterpret_cast<void *>(static_cast<void(__cdecl *)(void *)>(&::operator delete)),
@@ -571,7 +588,7 @@ void FillFakes()
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     for (float &o : f.mOffset) o = Num(rng);
 }
@@ -793,4 +810,54 @@ DIFF_TEST(CompGeomTriangleSet_Boxes, 0x19d430)
         }
         ++ctx.cases;
     }
+}
+
+// 0x195a40: the nodes freed through the allocator service, then the tree itself (0x10 bytes) when bit 0 of the flags is set;
+// answers the tree. Trees with no nodes, full vectors and vectors with room to spare. The dead tree's own words aren't compared
+// when it is left: the original writes the base's vtable and clears the vector (0x195a5c, 0x195a82), which nothing can read.
+DIFF_TEST(CompGeomTriangleSet_TreeDeletingDestructor, 0x195a40)
+{
+    ReadOurVtables();
+    Fixture fixture(ctx);
+    using Deleting = void *(__thiscall *)(void *, uint32_t);
+    void **const gameTable = shape::GameVTable(kGameVt[2]);
+    if (gameTable[0] != ctx.image.At(0x195a40)) ctx.Fail("the game's tree vtable holds another function");
+    uint32_t kept = 0, deleted = 0, empty = 0;
+    for (uint32_t seed : fuzz::Seeds(400, 1)) {
+        for (unsigned side = 0; side < 2; ++side) {
+            std::mt19937 rng(seed);
+            const uint32_t count = rng() % 4 ? rng() % 40 : 0;
+            const uint32_t room = count + (count && rng() % 2 ? rng() % 9 : 0);
+            const uint32_t flags = rng();
+            gSides[side].Reset();
+            gCur = &gSides[side];
+            gSizedDelete = 0;
+            void *const memory = NewBlock(0xa3000000u, sizeof(cAABBNoLeafTree));
+            if (side == 0) {
+                // The game's tree as its set's constructor and Build leave it: vtable, then begin, end and end of capacity.
+                auto *const words = static_cast<uint32_t *>(memory);
+                uint8_t *const nodes = room ? static_cast<uint8_t *>(ServiceAlloc(nullptr, nullptr, room * 0x20)) : nullptr;
+                words[0] = shape::P(gameTable);
+                words[1] = shape::P(nodes);
+                words[2] = words[1] + count * 0x20;
+                words[3] = words[1] + room * 0x20;
+            } else {
+                auto *const tree = ::new (memory) cAABBNoLeafTree;
+                if (room) tree->mNodes.reserve(room);
+                tree->mNodes.resize(count);
+            }
+            void **const table = *static_cast<void ***>(memory);
+            if (table != (side ? gOurVt[2] : gameTable)) ctx.Fail("seed %u side %u: another vtable", seed, side);
+            Log(0x0b000000u | (flags & 1));
+            Log(reinterpret_cast<Deleting>(table[0])(memory, flags) == memory);
+            Log(uint32_t(gSizedDelete));
+            gCur = nullptr;
+            if (!(flags & 1)) std::free(memory);
+            if (side == 0) ++(flags & 1 ? deleted : kept), empty += room == 0;
+        }
+        if (!CompareLogs(ctx, "TreeDeletingDestructor", seed)) return;
+    }
+    fuzz::RequireOccurred(ctx, "a tree left in place", kept);
+    fuzz::RequireOccurred(ctx, "a tree deleted", deleted);
+    fuzz::RequireOccurred(ctx, "a tree with no nodes", empty);
 }

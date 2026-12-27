@@ -1,11 +1,25 @@
 #include "app/AppDebugger.h"
 #include "game/game.h"
+#include "gz/PadSlots.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
-#include "simantics/PrimS.h"
+#include "rz/nGZLog.h"
 #include "simantics/PrimXCommon.h"
+#include "ts/cITSCheatSystem.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ts/cTSString.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/TokenObjectInfo.h"
+#include "ifaces/TokenStringOwner.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cTSBehavior.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSSimulator.h"
+#include "ifaces/cTSTreeStackElem.h"
 
+#include <cstddef>
 #include <cstring>
 
 using namespace primX;
@@ -15,11 +29,43 @@ using appdebugger::LogServiceHolder;
 
 namespace {
 
+#pragma pack(push, 1)
+struct Prim73Params {
+    const void *mVptr;    // +0x00
+    uint8_t mOp0Scope;    // +0x04
+    uint16_t mOp0Id;      // +0x05
+    uint8_t mOp1Scope;    // +0x07
+    uint16_t mOp1Id;      // +0x08
+    uint8_t mOp2Scope;    // +0x0a
+    uint16_t mOp2Id;      // +0x0b
+    uint8_t mOp3Scope;    // +0x0d
+    uint16_t mOp3Id;      // +0x0e
+    int8_t mEntry;        // +0x10
+    uint8_t mCommand;     // +0x11
+    uint8_t mFlags;       // +0x12
+};
+#pragma pack(pop)
+static_assert(offsetof(Prim73Params, mOp2Scope) == 0xa);
+static_assert(offsetof(Prim73Params, mOp3Scope) == 0xd);
+static_assert(offsetof(Prim73Params, mEntry) == 0x10);
+static_assert(offsetof(Prim73Params, mCommand) == 0x11);
+static_assert(offsetof(Prim73Params, mFlags) == 0x12);
+
+// cITSGlobals slot 31 (0xc2cba3): the testing cheats are on; the Debug primitive writes nothing otherwise.
+struct GlobalsCheatView : padslots::PadAfter<cIGZUnknown, 28> {
+    virtual uint32_t TestingCheatsEnabled() = 0; // slot 31
+};
+
+// cITSObjectFolder slot 18 (0x4d3360): the definition of the lot's own object. The generated GscObjectDefTable
+// declares the same slot without its result.
+struct ObjectFolderLotObjectView : padslots::PadAfter<cIGZUnknown, 15> {
+    virtual ifaces::TokenObjectInfo *GetLotObject() = 0; // slot 18
+};
+
 constexpr uint32_t kTextKey = cTSString::kStringTableType; // the last argument of every string-table loader
 
-// A string-table loader object (vtable 0xda5128, 0x34 bytes): a cRZString that fills itself from the string tables
-// when it is constructed. The destructor is the cRZString
-// one, run only for an object that was constructed.
+// A string-table loader object (vtable 0xda5128, 0x34 bytes): cTSString is still hook-shaped (Construct/Destruct only) in
+// ts/cTSString.h, so Loader wraps its raw storage in RAII.
 class Loader {
 public:
     Loader() = default;
@@ -47,12 +93,12 @@ private:
 // its slot 7 runs one console command line.
 inline void *DebugConsole()
 {
-    return CachedServiceGetter<0x10faf68, 0x2a4915ea, 0x4a490e00>();
+    return CachedServiceGetter<ts2_rva_10faf68, 0x2a4915ea, 0x4a490e00>();
 }
 
 inline void RunCommand(void *console, const Text &command)
 {
-    Call<uint32_t>(console, 7, command.c_str());
+    As<cITSCheatSystem>(console)->ExecuteCommand(command.c_str());
 }
 
 // The log service local: 0x1bf8fb fills it; leaving the frame releases it (0x1be5d1), found or not.
@@ -68,10 +114,10 @@ struct LogService {
 // the group comes from its slot 11; the loader object is a temporary.
 void LoadInto(Text &text, void *languageEntry, uint32_t entry)
 {
-    const uint32_t group = Call<uint32_t>(languageEntry, 11);
+    const uint32_t group = As<cITSObjectFileRef>(languageEntry)->GetGroup();
     Loader loaded;
     loaded.Construct(0x132, entry, group, 1);
-    reinterpret_cast<SString *>(&text.mText)->AssignText(reinterpret_cast<const SString *>(&loaded.text()));
+    text.mText.Copy(loaded.text());
 }
 
 // The four operands in param bytes +4/+5, +7/+8, +0xa/+0xb, +0xd/+0xe (scope byte, id word), each sign-extended.
@@ -79,22 +125,22 @@ struct FourOperands {
     int32_t v[4];
 };
 
-FourOperands ReadFour(PrimXObject *self, const uint8_t *p)
+FourOperands ReadFour(PrimXObject &self, const Prim73Params *p)
 {
     FourOperands r;
-    r.v[0] = Read(self, p[4], Word(p, 5));
-    r.v[1] = Read(self, p[7], Word(p, 8));
-    r.v[2] = Read(self, p[0xa], Word(p, 0xb));
-    r.v[3] = Read(self, p[0xd], Word(p, 0xe));
+    r.v[0] = Read(&self, p->mOp0Scope, p->mOp0Id);
+    r.v[1] = Read(&self, p->mOp1Scope, p->mOp1Id);
+    r.v[2] = Read(&self, p->mOp2Scope, p->mOp2Id);
+    r.v[3] = Read(&self, p->mOp3Scope, p->mOp3Id);
     return r;
 }
 
-void DumpHappy(PrimXObject *self, void *console, void *person)
+void DumpHappy(PrimXObject &self, void *console, void *person)
 {
     Text line;
     line.AppendLiteral("dumpHappy \"");
-    void *named = Call<void *>(person ? person : static_cast<void *>(self), 61);
-    const char *name = Call<const char *>(named, 8);
+    auto *named = As<ifaces::cTSObject>(person ? person : static_cast<void *>(&self))->GetObjectInfo();
+    const char *name = named->GetCatalogName();
     line.Append(name, std::strlen(name));
     line.AppendLiteral("\"\n");
     RunCommand(console, line);
@@ -104,53 +150,54 @@ void DumpHappy(PrimXObject *self, void *console, void *person)
 
 uint32_t PrimXObject::Prim73(void *frame, const PrimParamView *param)
 {
-    const uint8_t *p = reinterpret_cast<const uint8_t *>(param);
+    const auto *p = reinterpret_cast<const Prim73Params *>(param);
 
-    void *singleton = GetCachedSingleton();
-    if ((Call<uint32_t>(singleton, 31) & 0xff) == 0) return 1;
+    cITSGlobals *singleton = TSGlobals();
+    if ((As<GlobalsCheatView>(singleton)->TestingCheatsEnabled() & 0xff) == 0) return 1;
 
-    void *settings = Call<void *>(mContext, 3);
+    void *settings = As<ifaces::cITSGlobals>(mContext)->GetSimulator();
 
     Text scratch, objectText, personText;
     {
-        // The object's description: its slot-61 object's name and ", ID n".
-        void *named = Call<void *>(this, 61);
-        const char *name = Call<const char *>(named, 8);
+        // Mirrors the original's unused object description build (slot-61 GetCatalogName + ", ID %d", 0x586560).
+        auto *named = As<ifaces::cTSObject>(this)->GetObjectInfo();
+        const char *name = named->GetCatalogName();
         objectText.str().assign(name);
-        scratch.mText.Sprintf(", ID %d", static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(this, 47))));
+        scratch.mText.Sprintf(", ID %d", static_cast<int32_t>(static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId())));
         objectText.AppendText(scratch);
     }
-    void *people = Call<void *>(mContext, 26);
-    void *lists = Call<void *>(mContext, 24);
-    const int32_t personId = static_cast<int16_t>(Call<uint32_t>(frame, 12));
-    void *person = Call<void *>(people, 29, personId);
+    void *people = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    void *lists = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectDefTable());
+    const int32_t personId = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId());
+    void *person = As<ifaces::GscObjectTable>(people)->FindObject(personId);
     if (person) {
-        void *named = Call<void *>(person, 61);
-        const char *name = Call<const char *>(named, 8);
+        auto *named = As<ifaces::cTSObject>(person)->GetObjectInfo();
+        const char *name = named->GetCatalogName();
         personText.str().assign(name);
-        scratch.mText.Sprintf(", ID %d", static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(person, 47))));
+        scratch.mText.Sprintf(", ID %d", static_cast<int32_t>(static_cast<int16_t>(As<ifaces::cTSObject>(person)->GetObjectId())));
         personText.AppendText(scratch);
     }
 
     void *console = DebugConsole();
-    const bool driven = mField44 != 0;
-    if (driven && (static_cast<uint16_t>(Call<uint32_t>(settings, 15, 0x21u)) & 8) != 0) {
-        switch (p[0x11]) {
+    const bool driven = mDebugConsoleDriven != 0;
+    if (driven && (static_cast<uint16_t>(As<ifaces::cTSSimulator>(settings)->GetGlobal(0x21)) & 8) != 0) {
+        switch (p->mCommand) {
         case 0: {
             // Format a string-table text with the four operands; the result is built and dropped (not sent).
             Text format;
-            void *owner = Call<void *>(frame, 20);
-            void *entryOwner = Call<void *>(lists, 14, Call<uint32_t>(owner, 38));
-            void *group18 = Call<void *>(lists, 18);
-            const uint32_t entry = static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(p[0x10])));
-            if (p[0x12] & 2) {
-                if (group18 && Call<void *>(group18, 67)) LoadInto(format, Call<void *>(group18, 67), entry);
-            } else if (p[0x12] & 1) {
-                if (entryOwner && Call<void *>(entryOwner, 70)) LoadInto(format, Call<void *>(entryOwner, 70), entry);
+            auto *owner = As<ifaces::cTSTreeStackElem>(frame)->GetOwner();
+            auto *entryOwner = static_cast<ifaces::TokenObjectInfo *>(
+                As<ifaces::GscObjectDefTable>(lists)->FindRecord(As<ifaces::cTSBehavior>(owner)->GetOwner()));
+            auto *group18 = As<ObjectFolderLotObjectView>(lists)->GetLotObject();
+            const uint32_t entry = static_cast<uint16_t>(static_cast<int16_t>(p->mEntry));
+            if (p->mFlags & 2) {
+                if (group18 && group18->GetFileRef()) LoadInto(format, group18->GetFileRef(), entry);
+            } else if (p->mFlags & 1) {
+                if (entryOwner && entryOwner->GetSemiGlobalOwner()) LoadInto(format, entryOwner->GetSemiGlobalOwner(), entry);
             } else {
-                if (entryOwner && Call<void *>(entryOwner, 18)) LoadInto(format, Call<void *>(entryOwner, 18), entry);
+                if (entryOwner && entryOwner->GetStringOwner()) LoadInto(format, entryOwner->GetStringOwner(), entry);
             }
-            const FourOperands ops = ReadFour(this, p);
+            const FourOperands ops = ReadFour(*this, p);
             Text out;
             out.mText.Sprintf(format.c_str(), ops.v[0], ops.v[1], ops.v[2], ops.v[3]);
             out.AppendLiteral("\n");
@@ -164,11 +211,11 @@ uint32_t PrimXObject::Prim73(void *frame, const PrimParamView *param)
                 Text command;
                 HeldRef found;
                 found.Reset();
-                if ((Call<uint32_t>(log.mHolder.mService, 12, personText.c_str(), &found.mObject) & 0xff) == 0) {
+                if (log.mHolder.mService->QueryOutput(personText.c_str(), &found.mObject) == 0) {
                     command.mText.Sprintf("logFilter %s", quoted.c_str());
                     RunCommand(console, command);
-                    Call<uint32_t>(log.mHolder.mService, 9, personText.c_str(), "NoGroup", 0u);
-                    Call<uint32_t>(log.mHolder.mService, 9, personText.c_str(), personText.c_str(), 7u);
+                    log.mHolder.mService->SetFilterGroupLevel(personText.c_str(), "NoGroup", 0);
+                    log.mHolder.mService->SetFilterGroupLevel(personText.c_str(), personText.c_str(), 7);
                 }
                 command.mText.Sprintf("logWindow %s", quoted.c_str());
                 RunCommand(console, command);
@@ -178,12 +225,12 @@ uint32_t PrimXObject::Prim73(void *frame, const PrimParamView *param)
         case 2: {
             // ORIGINAL-BUG: the person is not checked (no person is a null dereference).
             Text line;
-            if ((Call<uint32_t>(person, 25, 0x8000u) & 0xff) != 0) {
-                Call<uint32_t>(person, 26, 0x8000u, 0u);
+            if (As<ifaces::cTSObject>(person)->TestFlags(0x8000u) != 0) {
+                As<ifaces::cTSObject>(person)->SetFlags(0x8000u, 0u);
                 line.str().assign("displayAnimBillboard off  \"");
             } else {
                 line.str().assign("displayAnimBillboard on  \"");
-                Call<uint32_t>(person, 26, 0x8000u, 1u);
+                As<ifaces::cTSObject>(person)->SetFlags(0x8000u, 1u);
             }
             line.AppendText(personText);
             line.AppendLiteral("\"\n");
@@ -193,7 +240,7 @@ uint32_t PrimXObject::Prim73(void *frame, const PrimParamView *param)
         case 4: {
             // ORIGINAL-BUG: the person is not checked.
             Text number;
-            number.mText.Sprintf("%d", static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(person, 47))));
+            number.mText.Sprintf("%d", static_cast<int32_t>(static_cast<int16_t>(As<ifaces::cTSObject>(person)->GetObjectId())));
             Text line("showbones ");
             line.AppendText(number);
             line.AppendLiteral("\n");
@@ -202,40 +249,41 @@ uint32_t PrimXObject::Prim73(void *frame, const PrimParamView *param)
         }
         case 5:
             if (person) {
-                if ((Call<uint32_t>(person, 28) & 0x4000) == 0) {
-                    Call<uint32_t>(person, 27, Call<uint32_t>(person, 28) | 0x4000u);
+                if ((As<ifaces::cTSObject>(person)->GetStateFlags() & 0x4000) == 0) {
+                    As<ifaces::cTSObject>(person)->SetStateFlags(As<ifaces::cTSObject>(person)->GetStateFlags() | 0x4000u);
                 } else {
-                    Call<uint32_t>(person, 27, Call<uint32_t>(person, 28) & 0xffffbfffu);
+                    As<ifaces::cTSObject>(person)->SetStateFlags(As<ifaces::cTSObject>(person)->GetStateFlags() & 0xffffbfffu);
                 }
             }
             break;
         case 6: {
             Text format;
-            void *owner = Call<void *>(frame, 20);
-            void *entryOwner = Call<void *>(lists, 14, Call<uint32_t>(owner, 38));
-            void *group18 = Call<void *>(lists, 18);
-            const uint32_t entry = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(p[0x10])) + 1);
-            if (p[0x12] & 2) {
-                if (group18 && Call<void *>(group18, 67)) LoadInto(format, Call<void *>(group18, 67), entry);
-            } else if (p[0x12] & 1) {
-                // ORIGINAL-BUG: the language entry is not checked here (it is in the other branches).
-                void *found = Call<void *>(lists, 19, Call<uint32_t>(entryOwner, 73));
-                if (found && Call<void *>(found, 67)) LoadInto(format, Call<void *>(found, 67), entry);
+            auto *owner = As<ifaces::cTSTreeStackElem>(frame)->GetOwner();
+            auto *entryOwner = static_cast<ifaces::TokenObjectInfo *>(
+                As<ifaces::GscObjectDefTable>(lists)->FindRecord(As<ifaces::cTSBehavior>(owner)->GetOwner()));
+            auto *group18 = As<ObjectFolderLotObjectView>(lists)->GetLotObject();
+            const uint32_t entry = static_cast<uint32_t>(static_cast<int32_t>(p->mEntry) + 1);
+            if (p->mFlags & 2) {
+                if (group18 && group18->GetFileRef()) LoadInto(format, group18->GetFileRef(), entry);
+            } else if (p->mFlags & 1) {
+                // ORIGINAL-BUG: entryOwner is not null-checked before GetCatalogKey() (0x586560).
+                auto *found = As<ifaces::GscObjectDefTable>(lists)->FindCatalogEntry(entryOwner->GetCatalogKey());
+                if (found && found->GetFileRef()) LoadInto(format, found->GetFileRef(), entry);
             } else {
-                if (entryOwner && Call<void *>(entryOwner, 18)) LoadInto(format, Call<void *>(entryOwner, 18), entry);
+                if (entryOwner && entryOwner->GetStringOwner()) LoadInto(format, entryOwner->GetStringOwner(), entry);
             }
-            const FourOperands ops = ReadFour(this, p);
+            const FourOperands ops = ReadFour(*this, p);
             Text out;
             out.mText.Sprintf(format.c_str(), ops.v[0], ops.v[1], ops.v[2], ops.v[3]);
             out.AppendLiteral("\n");
             RunCommand(console, out);
             break;
         }
-        case 7: DumpHappy(this, console, person); break;
+        case 7: DumpHappy(*this, console, person); break;
         default: break;
         }
-    } else if (p[0x11] == 7) {
-        DumpHappy(this, console, person);
+    } else if (p->mCommand == 7) {
+        DumpHappy(*this, console, person);
     }
     return 1;
 }

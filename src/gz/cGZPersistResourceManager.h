@@ -1,52 +1,36 @@
 #pragma once
+#include "gz/cIGZPersistResourceManager.h"
+#include "rz/RZSystemServiceBase.h"
+#include "rz/cRZCriticalSection.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
 
-// The game's resource manager (cIGZPersistResourceManager, with cRZSystemService and cRZUnknownMT
-// subobjects). It maps resource keys to loaded resources and factories. RVAs are 1.18.0.187.
+// cGZPersistResourceManager, the game's resource manager: it maps resource keys to loaded resources (through its cache
+// strategies), loads them from its database segments through the factory registered for their type, and saves them back.
+// RVAs are 1.18.0.187. The game builds it only inside cTSPersistSystem's constructor (0x1d8b90), its one subclass.
 //
-// Field map (offsets from the start of the full object):
-//   +0x00  primary vtable (54 slots, RVA 0xe60274)
-//   +0x04  cRZSystemService vtable (RVA 0xe60350, 13 slots)
-//   +0x08  cRZUnknownMT vtable (RVA 0xe60388, 6 slots)
-//   +0x20  lock A, an object of its own (vtable at +0x20). Slot 1 = Enter, slot 2 = Leave, called
-//          with the lock's address as `this`. Used by vf25 and vf26.
-//   +0x28  hash map factory id -> factory object (cGZPersistHashMap; its list head is at +0x2c and its
-//          size at +0x30, read by vf25 and vf26). Used under lock A.
-//   +0x48  hash map resource type -> factory id (cGZPersistHashMap). vf20 registers into both maps;
-//          vf22 looks a type up here, then the factory id in +0x28.
-//   +0x68  lock B, same interface as lock A. Used by vf35, vf36, vf46, vf47, vf48 and the deque
-//          readers vf15, vf18, vf31, vf32 and vf33 under lock B.
-//   +0x70  std::deque<uint32_t> (MSVC layout, see cGZPersistDeque). Its element count is at +0x80,
-//          which vf35 returns under lock B.
-//   +0x84  object pointer, set by vf46 under lock B (AddRef on the new one, Release on the old one);
-//          vf47 returns it under lock B, and vf48 calls its slot 10 under lock B (when non-null).
-//   +0x88  lock C, same interface as lock A (vtable at +0x88, second dword unknown). Used by vf11,
-//          vf41, vf43, vf44, vf45, vf50 and OnIdle.
-//   +0x90  value list head: pointer to the sentinel of an MSVC std::list whose nodes are
-//          cGZPersistValueNode (12 bytes, value at +8). Used under lock C.
-//   +0x94  value list size (_Mysize of that list). vf41 refuses to grow it past 0x15555555.
-//   +0x98  lock D, same interface as lock A (vtable at +0x98). Used by vf6 only.
-//   +0xa0  serial counter, bumped under lock D by vf6.
-//   +0xa4  field read under lock D by vf6 (the value is not used there).
-// Not mapped yet: +0x8c.
-//
-// OnIdle is slot 11 of the cRZSystemService vtable at +0x04, so its `this` is that subobject, not
-// the full object: the code reads the lock at subobject +0x84 and the list head at subobject +0x8c,
-// which are the full-object offsets +0x88 and +0x90 above. The member function takes the
-// subobject as `this` and steps back 4 bytes to reach the full object.
-//
-// Calls through other objects' vtables (this's slots 4, 8, 22, 23, 34; lock slots; the value
-// objects' slots; the object at +0x84 and the argument of vf9) are made as the original makes
-// them: through the vtable, with the arguments pushed in the same order.
+// Faces as the game's (RTTI): cIGZPersistResourceManager at +0x00 (54 slots, vtable 0xe60274), rz::cRZSystemService at
+// +0x04 (its cIGZSystemService face, 13 slots, 0xe60350) with cRZUnknownMT at +0x08 (6 slots, 0xe60388). 0xa8 bytes.
+//   +0x20  lock A: the factory maps
+//   +0x28  factory id -> factory (list head +0x2c, size +0x30)
+//   +0x48  resource type -> factory id
+//   +0x68  lock B: the segments and the default segment
+//   +0x70  the segments, std::deque (element count +0x80)
+//   +0x84  the default segment (counted)
+//   +0x88  lock C: the cache strategies
+//   +0x90  std::list of counted cache strategies (head, size; refuses to grow past 0x15555555)
+//   +0x98  lock D: the new-key fields
+//   +0xa0  the instance of the next new key
+//   +0xa4  the group of new keys
 
 // The deque at +0x70 (MSVC std::deque<uint32_t>). Element i is
 // map[((offset + i) >> 2) & (mapSize - 1)][(offset + i) & 3]; mapSize is a power of two.
 struct cGZPersistDeque {
     void *proxy;      // +0x00 (+0x70): iterator proxy whose first dword points back at the deque
-    uint32_t **map;   // +0x04 (+0x74): block pointers, four uint32_t per block
+    cIGZPersistDBSegment ***map; // +0x04 (+0x74): block pointers, four elements per block
     uint32_t mapSize; // +0x08 (+0x78)
     uint32_t offset;  // +0x0c (+0x7c): position of element 0 in the blocks
     uint32_t size;    // +0x10 (+0x80): element count
@@ -59,7 +43,10 @@ struct cGZPersistListNode {
     cGZPersistListNode *next;
     cGZPersistListNode *prev;
     uint32_t key;
-    uint32_t value;
+    union {
+        uint32_t value;                      // the type map: a factory id
+        cIGZPersistResourceFactory *factory; // the factory map
+    };
 };
 static_assert(sizeof(cGZPersistListNode) == 0x10, "cGZPersistListNode layout");
 
@@ -74,16 +61,21 @@ struct cGZPersistResourceKey {
 };
 static_assert(sizeof(cGZPersistResourceKey) == 0x10, "resource key layout");
 
+// SaveResources' keys: {begin, end}.
+struct cGZPersistResourceKeyRange {
+    const cGZPersistResourceKey *begin;
+    const cGZPersistResourceKey *end;
+};
+
 // A bucket of those maps: its first and last node in the list ({head, head} when empty).
 struct cGZPersistBucket {
     cGZPersistListNode *first;
     cGZPersistListNode *last;
 };
 
-// The hash maps at +0x28 (factory id -> factory) and +0x48 (resource type -> factory id): the MSVC unordered_map
-// layout of the game's STL, uint32_t keys hashed with FNV-1a over their four bytes. The game's find
-// walks a bucket forwards from its first node (MSVC 14.40's walks backwards), so lookups are written
-// out here.
+// The hash maps at +0x28 (factory id -> factory) and +0x48 (resource type -> factory id): the MSVC unordered_multimap
+// layout of the game's STL, uint32_t keys hashed with FNV-1a over their four bytes. The manager holds them as the library
+// type; this view of the layout is for cTSPersistSystem's raw tables and for tests.
 struct cGZPersistHashMap {
     float maxLoadFactor;          // +0x00
     cGZPersistListNode *head;     // +0x04: list sentinel (end())
@@ -94,272 +86,275 @@ struct cGZPersistHashMap {
     uint32_t mask;                // +0x18: bucket count - 1
     uint32_t maxIndex;            // +0x1c: bucket count
 
-    struct Iterator {
-        cGZPersistListNode *node;
-    };
+    // An empty map as the game's constructors build it: max load factor 1.0, an empty list whose sentinel is a fresh node
+    // of `nodeSize` bytes, eight buckets, each empty (both ends the sentinel), mask 7.
+    void Construct(uint32_t nodeSize);
+    // The destructor of such a map with 0x10-byte nodes and plain values (std::unordered_map<uint32_t, uint32_t>, the
+    // game's 0x15d6a0, a library match: ours is the same code).
+    void Destroy();
 
-    // find(key): the node holding `key`, or head when there is none. The game inlines it for the
-    // type map and calls it out of line (0x9b3eb0) for the resource map.
-    __forceinline Iterator FindInline(const uint32_t &key) const
-    {
-        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&key);
-        uint32_t hash = 0x811c9dc5u;
-        for (int i = 0; i < 4; ++i) hash = (hash ^ bytes[i]) * 0x1000193u;
-        const cGZPersistBucket &bucket = buckets[hash & mask];
-        cGZPersistListNode *node = bucket.first;
-        if (node == head) return {head};
-        cGZPersistListNode *last = bucket.last;
-        for (; node->key != key; node = node->next)
-            if (node == last) return {head};
-        return {node};
-    }
-    // 0x9b3eb0 (thiscall, the iterator returned through a hidden pointer, ret 8).
-    __declspec(noinline) Iterator Find(const uint32_t &key) const;
-
-    // erase(node): fixes the node's bucket (emptied, or its first/last moved past the node), unlinks
-    // the node from the list and frees it (sized delete, 16 bytes). Inlined by the game.
-    __forceinline void Erase(cGZPersistListNode *node)
-    {
-        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&node->key);
-        uint32_t hash = 0x811c9dc5u;
-        for (int i = 0; i < 4; ++i) hash = (hash ^ bytes[i]) * 0x1000193u;
-        cGZPersistBucket &bucket = buckets[hash & mask];
-        if (bucket.last == node) {
-            if (bucket.first == node) {
-                bucket.first = head;
-                bucket.last = head;
-            } else {
-                bucket.last = node->prev;
-            }
-        } else if (bucket.first == node) {
-            bucket.first = node->next;
-        }
-        node->prev->next = node->next;
-        node->next->prev = node->prev;
-        --size;
-        ::operator delete(node, sizeof(cGZPersistListNode));
-    }
 };
 static_assert(sizeof(cGZPersistHashMap) == 0x20, "cGZPersistHashMap layout");
-static_assert(sizeof(std::unordered_map<uint32_t, uint32_t>) == sizeof(cGZPersistHashMap), "the factory map's library type");
+static_assert(sizeof(std::unordered_multimap<uint32_t, uint32_t>) == sizeof(cGZPersistHashMap), "the maps' library type");
+static_assert(sizeof(std::deque<cIGZPersistDBSegment *>) == sizeof(cGZPersistDeque), "the segment deque's library type");
 
 // List node of the list at +0x90 (MSVC std::list layout; 12 bytes, value at +8).
 struct cGZPersistValueNode {
     cGZPersistValueNode *next;
     cGZPersistValueNode *prev;
-    void *value;
+    cIGZPersistCacheStrategy *value;
 };
 static_assert(sizeof(cGZPersistValueNode) == 0xc, "cGZPersistValueNode layout");
 
-class cGZPersistResourceManager {
+class cGZPersistResourceManager : public cIGZPersistResourceManager, public rz::cRZSystemService {
 public:
-    static constexpr uint32_t kVTable = 0xe60274;
+    static constexpr uint32_t kVTable = 0xe60274; // the game's
+    static constexpr uint32_t kSize = 0xa8;
+    static constexpr uint32_t kServiceId = 0x56b906e;
+    static constexpr int32_t kPriority = 1000000;
+    static constexpr uint32_t kIID = 0x656b8efc;
 
-    // Slot 3, 0x9b4d70: returns this->slot4(a1, a2, a3, a4, a5, 0).
-    uint32_t vf3(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
-    // Slot 9, 0x9b5430: obj->slot4(a1), then returns this->slot8(obj).
-    uint32_t vf9(uint32_t a1, void *obj);
-    // Slot 11, 0x9b4f80: under lock C, true (1) if slot 10 of some value in the list returns
-    // non-zero for a1. Stops at the first such value.
-    uint8_t vf11(uint32_t a1);
-    // Slot 6, 0x9b4c20. `a1` is not used (the original overwrites its copy). Under lock C, the
-    // serial counter is taken under lock D and bumped; then this->slot51(&key, iid, &obj, a4, a5)
-    // with key = 0 and obj = the old serial. If that returns non-zero: obj->slot4(&key), then
-    // obj->slot0(a2, a3) (the result is 1 when that is non-zero, after this->slot50(&key, obj)).
-    // obj is released in that case.
-    uint8_t vf6(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
-    // Slot 8, 0x9b5460: obj->slot3(&out) (out is written by it), then under lock C this->slot11(&out)
-    // with the out pointer as a value; when that is zero, this->slot50(&out, obj). Null obj: 0.
-    uint8_t vf8(void *obj);
-    // Slot 23, 0x9b4790: returns this->slot22(*key, b).
-    uint32_t vf23(const uint32_t *key, uint32_t b);
-    // Slot 25, 0x9b4b50: under lock A, returns the list size.
-    uint32_t vf25();
-    // Slot 26, 0x9b4b10: under lock A, returns the value of node `index` (0 when index >= size).
-    uint32_t vf26(uint32_t index);
-    // cIGZUnknown-style QueryInterface (slot 0), 0x9b5100. riid 0x656b8efc stores this in *ppv and
-    // AddRefs it (through this's slot 1) and returns 1; anything else is the cRZSystemService
-    // QueryInterface of the subobject at +4, tail-called in the original.
-    uint8_t QueryInterface(uint32_t riid, void **ppv);
-    // Slot 10, 0x9b5d30: under lock C, for the values in order (while the result is 0): if slot 10
-    // of the value returns non-zero for a1, the result is that value's slot 9 for a1.
-    uint8_t vf10(uint32_t a1);
-    // Slot 12, 0x9b5560: `range` points at {begin, end} of 16-byte items; returns 1 when this's
-    // slot 13 returns non-zero for every item (with a2), else 0 (1 for an empty range).
-    uint8_t vf12(void *const *range, uint32_t a2);
-    // Slot 15, 0x9b59c0: under lock B, 1 when slot 20 of some deque element returns non-zero for a1
-    // (stops at the first).
-    uint8_t vf15(uint32_t a1);
-    // Slot 16, 0x9b4d90: under lock C, sum of slot 12 (a1, a2) over every value in the list.
-    uint32_t vf16(uint32_t a1, uint32_t a2);
-    // Slot 18, 0x9b4970: under lock B, sum of slot 19 (a1, a2) over every deque element.
-    uint32_t vf18(uint32_t a1, uint32_t a2);
-    // Slot 27, 0x1e36e0: a 7-byte tail jump to this's slot 28 (one dword argument, ret 4), so the
-    // result is slot 28's.
-    uint32_t vf27(uint32_t a1);
-    // Slot 24, 0x9b47b0: returns this's slot 22 (obj->slot5(), a2).
-    uint32_t vf24(void *obj, uint32_t a2);
-    // Slot 31, 0x9b5940: under lock B, 1 when some deque element equals a1 (stops at the first).
-    uint8_t vf31(uint32_t a1);
-    // Slot 32, 0x9b4890: under lock B, AND of slot 10 over every deque element (all are called).
-    uint8_t vf32();
-    // Slot 33, 0x9b46f0: under lock B, *out = 0; the first element whose slot 15 returns key is
-    // stored in *out and AddRefed, and the result is 1. `out` must not be null.
-    uint8_t vf33(uint32_t key, void **out);
-    // Slot 35, 0x9b4f50: under lock B, returns the deque's element count (+0x80).
-    uint32_t vf35();
-    // Slot 36, 0x9b4ed0: under lock B, returns deque element `index`, or 0 when index >= the count.
-    uint32_t vf36(uint32_t index);
-    // Slot 39, 0x9b50a0: obj = this->slot34(a1) into a local (slot 34 writes it through its second
-    // argument); if that returns non-zero, returns obj->slot22(a1, a2, a3 ? 3 : 1) and releases obj.
-    uint8_t vf39(uint32_t a1, uint32_t a2, uint32_t a3);
-    // Slot 40, 0x9b43e0: `this` is unused; returns (*holder)->slot6(), then releases *holder.
-    uint8_t vf40(uint32_t a1, void *const *holder);
-    // Slot 41, 0x9b4290: under lock C, adds `value` at the front of the list (AddRef on it) unless
-    // it is already there. Returns 1 when added, 0 when already present. Throws length_error when
-    // the list size is 0x15555555 (after the AddRef, under the lock, without leaving it).
-    uint8_t vf41(void *value);
-    // Slot 42, 0x9b54e0: under lock C, removes the first list node whose value is `value`; the node
-    // is unlinked, the size drops, the value is released and the node is freed (sized delete).
-    // Returns 1 when one was removed, 0 otherwise.
-    uint8_t vf42(void *value);
-    // Slot 43, 0x9b4ff0: under lock C, OR of slot 15 of every value in the list.
-    uint8_t vf43();
-    // Slot 44, 0x9b5740: under lock C, calls slot 16 of every value in the list with a1.
-    void vf44(uint32_t a1);
-    // Slot 45, 0x9b4920: under lock C, OR of slot 17 of every value in the list.
-    uint8_t vf45();
-    // Slot 46, 0x9b5790: under lock B, replaces the object at +0x84 with `obj` (AddRef the new one
-    // unless it is the same, Release the old one).
-    void vf46(void *obj);
-    // Slot 47, 0x9b4f20: under lock B, returns the dword at +0x84.
-    uint32_t vf47();
-    // Slot 48, 0x9b4400: under lock B, calls slot 10 of the object at +0x84 when non-null, then
-    // returns what lock B's Leave returns (the original tail-calls it).
-    uint32_t vf48();
-    // Slot 50, 0x9b4360: under lock C, finds the first value whose slot 11 returns non-zero for a1,
-    // calls its slot 8 with (a1, a2) and returns 1; returns 0 when none matched.
-    uint8_t vf50(uint32_t a1, uint32_t a2);
-    // Slot 51, 0x9b44c0: if this->slot23(key, &obj) returns non-zero, returns obj->slot4(*key, a2,
-    // a3, a4, a5) and releases obj; returns 0 otherwise.
-    uint8_t vf51(const uint32_t *key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
-    // Slot 4, 0x9b4e40: if this->slot49(a1, a2, a3) returns non-zero, returns 1. Otherwise this->slot52
-    // (a1, 0x456b8f1d, &out, a4, a5, a6) fills `out` (in the stack slot of a1); when that returns
-    // non-zero, this->slot50(a1, out) is called and the result is out->slot0(a2, a3). `out` is
-    // released when non-null, on both paths.
-    uint8_t vf4(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6);
-    // Slot 5, 0x9b4d20: if this->slot52(a1, 0x456b8f1d, &out, a4, a5, 0) fills `out` (in the stack
-    // slot of a5) and returns non-zero, the result is out->slot0(a2, a3), and out is released.
-    uint8_t vf5(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
-    // Slot 34, 0x9b4650: under lock B, *out = 0; the first deque element whose slot 20 returns
-    // non-zero for a1 is stored in *out and AddRefed (result 1). Elements are objects.
-    uint8_t vf34(uint32_t a1, void **out);
-    // Slot 37, 0x9b45f0: `pred` is a __cdecl function (element, a2) -> byte. Under no lock: over the
-    // deque elements in order, calls pred(element, a2) and stops at the first zero; the result is
-    // the last call's byte. A null pred or an empty deque returns the caller's eax untouched in the
-    // original (undefined), so 0 is returned here.
-    uint8_t vf37(uint32_t pred, uint32_t a2);
-    // Slot 38, 0x9b4520: copies the first min(*count, deque size) deque elements into arr[0..],
-    // AddRefing each, and sets *count to the number copied. Returns the deque size. Nothing is done
-    // when arr is null or *count is 0, but the size is still returned (with *count untouched).
-    uint32_t vf38(void **arr, uint32_t *count);
-    // Slot 49, 0x9b4a40: under lock C, walks the value list: each value's slot 7 (a1, &out) is
-    // tried in turn (AddRefing the value for the call); on the first non-zero, returns out->slot0
-    // (a2, a3). `out` is released at the end (the previous one before each try).
-    uint8_t vf49(uint32_t a1, uint32_t a2, uint32_t a3);
-    // Slot 52, 0x9b4430: if this->slot23(a1, &obj1) finds an object, the result is this->slot53(a1,
-    // obj1, obj, a2, a3, a4, a5) != 0, where obj is a6 when a6 is non-zero, and otherwise the
-    // object this->slot34(a1, &obj) finds (released afterwards). obj1 is released.
-    uint8_t vf52(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6);
-    // Slot 53, 0x9b5140: does not use `this`. If a3->slot22(a1, &key, 1) returns non-zero, out is
-    // a2->slot3(key, 0x456b8f1d, &out, a6, a7); when that succeeds, the result is out->slot0(a4, a5)
-    // (out->slot4(a1) is called first), and a3->slot24(key) is called; otherwise a3->slot25(key) is
-    // called. `key` is released when non-null, and `out` when found.
-    uint8_t vf53(uint32_t a1, void *a2, void *a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7);
-    // cRZSystemService slot 11 (OnIdle), 0x9b5040, called with the subobject at +4 as `this`.
-    // Under lock C, ORs slot 14 of every value in the list with a1 (the byte of a1 is the initial
-    // value); returns the result as a byte.
-    uint8_t OnIdle(uint32_t a1);
-    // cRZSystemService slot 9 (Shutdown), 0x9b57e0, `this` the subobject at +4 as for OnIdle. Under lock C, each cache
-    // strategy's slot 4, then the list emptied (each released, its node freed); under lock A, every factory released
-    // and the factory map cleared (the type map is left as it is); under lock B, each segment's slots 9, 4, 2 (null
-    // elements skipped), the deque cleared, then the default segment at +0x84 gets slots 10, 9, 4, is nulled and
-    // released. Returns 1.
-    uint8_t Shutdown();
-    // Slot 7, 0x9b4b70: under lock C, creates the resource for `key` through slot 51 (interface
-    // 0x456b8f1d, a4, a5), sets its key (slot 4) and asks it for `iid` into *out; when that succeeds,
-    // registers it (slot 50) and returns true. The created resource is released either way.
-    bool vf7(const void *key, uint32_t iid, void **out, uint32_t a4, uint32_t a5);
-    // Slot 13, 0x9b55b0: gets the resource for `key` through slot 3 (interface 0x456b8f1d, 0, 0) and
-    // returns slot 14 (resource, key, a2), releasing the resource; false when slot 3 fails.
-    bool vf13(const void *key, uint32_t a2);
-    // Slot 14, 0x9b5610: writes `resource` into `segment`. A record for the resource's key is
-    // reopened for writing (mode 3) and emptied (SetSize 0) when the segment has one, otherwise
-    // created for `key`; the factory for the resource (slot 24) writes it, and the record is closed.
-    // True only when all of that succeeds; a record left open on failure is aborted.
-    bool vf14(void *resource, const void *key, void *segment);
-    // Slot 17, 0x9b4df0: returns slot 16 (list, a new type key filter for `type`), AddRef/Release
-    // around the call.
-    uint32_t vf17(uint32_t list, uint32_t type);
-    // Slot 19, 0x9b49f0: the same as vf17 through slot 18.
-    uint32_t vf19(uint32_t list, uint32_t type);
-    // Slot 20, 0x9b5380: registers a resource factory. A null `factory` is created through the
-    // framework (CreateInstance(factoryId, 0xa56b8f17)), a given one is AddRefed; with a factory,
-    // under lock A, inserts {factoryId, factory} into the factory map and {type, factoryId} into the
-    // type map (the game's inserts 0x9b3cf0 / 0x314ec0) and returns true. False when none was made.
-    bool vf20(uint32_t factoryId, uint32_t type, void *factory);
-    // Slot 21, 0x9b5b20: unregisters a factory. Under lock A, every factory-map entry for
-    // `factoryId` is released and erased, then every type-map entry that maps to it is erased.
-    // True when a factory was removed.
-    bool vf21(uint32_t factoryId);
-    // Slot 22, 0x9b47d0: under lock A, looks `type` up in the type map (+0x48) and the factory id
-    // found in the factory map (+0x28, through its find 0x9b3eb0); when both are found, *out = the
-    // factory, AddRefed, and the result is true.
-    bool vf22(uint32_t type, void **out);
-    // Slot 28, 0x9b52c0: under lock B, AddRefs `segment`, removes it from the deque (slot 30) and
-    // pushes it to the front. Returns true.
-    bool vf28(void *segment);
-    // Slot 29, 0x9b5200: the same as vf28, pushing to the back.
-    bool vf29(void *segment);
-    // Slot 30, 0x9b5a60: under lock B, releases and erases the first deque element equal to
-    // `segment` (the deque's erase, 0x2e9d10). True when one was removed.
-    bool vf30(void *segment);
-    // The deque at +0x70 as the library type it is.
-    std::deque<void *> &Segments() { return *reinterpret_cast<std::deque<void *> *>(&mDeque); }
-    // The factory map at +0x28 as the library type it is (MSVC unordered_map, FNV-1a std::hash of the uint32 key, node
-    // 0x10: next, prev, key, value), for whole-table operations; lookups stay written out (see cGZPersistHashMap).
-    std::unordered_map<uint32_t, uint32_t> &FactoryMap()
-    {
-        return *reinterpret_cast<std::unordered_map<uint32_t, uint32_t> *>(&mFactories);
-    }
+    // 0x9b3f30: the system service, the locks, the empty maps, deque and strategy list, then a basic cache strategy.
+    cGZPersistResourceManager();
+    ~cGZPersistResourceManager() override; // 0x9b4120; deleting 0x9b41d0 (its +8 thunk 0x9b41c4)
 
-    const void *mVTable;                  // +0x00
-    uint8_t mSubobjects[0x20 - 4];        // +0x04: subobject vtables, not modelled
-    void *mLockA[2];                      // +0x20
-    cGZPersistHashMap mFactories;         // +0x28: factory id -> factory object (list head +0x2c, size +0x30)
-    cGZPersistHashMap mTypes;             // +0x48: type -> id
-    void *mLockB[2];                      // +0x68
-    cGZPersistDeque mDeque;               // +0x70 (element count at +0x80)
-    uint32_t mField84;                    // +0x84 (object pointer, see vf46)
-    void *mLockC[2];                      // +0x88
-    cGZPersistValueNode *mValueHead;      // +0x90
-    uint32_t mValueSize;                  // +0x94
-    void *mLockD[2];                      // +0x98
-    uint32_t mSerial;                     // +0xa0
-    uint32_t mField;                      // +0xa4
+    // 0x9b3120 (__cdecl): the class factory (class 0x656b8f27).
+    static cIGZUnknown *__cdecl Create();
+
+    // cIGZUnknown (all three faces). QueryInterface, 0x9b5100: riid kIID stores this in *out and AddRefs it (through
+    // slot 1); anything else is the cRZSystemService QueryInterface of the face at +4 (`out` is not checked). AddRef and
+    // Release are the service's (the folded 0x145240 / 0x1a85b0).
+    bool QueryInterface(uint32_t riid, void **out) override;
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+
+    // 0x9b4d70: slot 4 with no segment.
+    cGZRawBool GetResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                           uint32_t reserved) override;
+    // 0x9b4e40: the cached resource (slot 49); otherwise loads it (slot 52, from `segment` when given), caches it (slot 50)
+    // and asks it for `riid`. The loaded resource is released.
+    cGZRawBool GetResourceFromSegment(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                                      uint32_t reserved, cIGZPersistDBSegment *segment) override;
+    // 0x9b4d20: loads a new, uncached resource (slot 52) and asks it for `riid`.
+    uint8_t GetPrivateResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                               uint32_t reserved) override;
+    // 0x9b4c20: under lock C, takes the next instance under lock D, creates a resource (slot 51) for the key {type, new-key
+    // group, instance, 0}, sets its key and asks it for `riid`; when that succeeds, caches it. (Lock D is entered twice.)
+    uint8_t CreateResourceWithNewKey(uint32_t type, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved) override;
+    // 0x9b4b70: under lock C, creates the resource for `key` (slot 51), sets its key and asks it for `riid`; when that
+    // succeeds, caches it. The created resource is released either way.
+    uint8_t GetNewResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                           uint32_t reserved) override;
+    // 0x9b5460: a null resource: false. Otherwise under lock C, caches it under its key unless that key is cached.
+    cGZRawBool CacheResource(cIGZPersistResource *resource) override;
+    // 0x9b5430: gives the resource the key, then slot 8.
+    cGZRawBool CacheResourceWithKey(const cGZPersistResourceKey &key, cIGZPersistResource *resource) override;
+    // 0x9b5d30: under lock C, for the strategies in order while the answer is 0: one that holds the key removes it, and the
+    // answer is its removal's.
+    uint8_t ForgetResource(const cGZPersistResourceKey &key) override;
+    // 0x9b4f80: under lock C, whether some strategy holds the key.
+    uint8_t IsResourceCached(const cGZPersistResourceKey &key) override;
+    // 0x9b5560: slot 13 for every key of the range (all are called); true when every one succeeded.
+    uint8_t SaveResources(const cGZPersistResourceKeyRange &keys, cIGZPersistDBSegment *segment) override;
+    // 0x9b55b0: gets the resource (slot 3) and saves it (slot 14); false when there is none.
+    uint8_t SaveResource(const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment) override;
+    // 0x9b5610: writes `resource` into `segment`. A record for the resource's key is reopened for writing (mode 3) and
+    // emptied, otherwise one is created for `key`; the resource's factory (slot 24) writes it and the record is closed. A
+    // record left open on failure is aborted.
+    uint8_t SaveResourceTo(cIGZPersistResource *resource, const cGZPersistResourceKey &key,
+                           cIGZPersistDBSegment *segment) override;
+    // 0x9b59c0: under lock B, whether some segment has a record for the key.
+    uint8_t TestForKey(const cGZPersistResourceKey &key) override;
+    // 0x9b4d90: under lock C, the sum of the strategies' key listings.
+    uint32_t GetCachedKeyList(cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter) override;
+    // 0x9b4df0: slot 16 with a new type key filter, AddRef'd around the call.
+    uint32_t GetCachedKeyListOfType(cIGZPersistResourceKeyList *list, uint32_t type) override;
+    // 0x9b4970: under lock B, the sum of the segments' key listings.
+    uint32_t GetResourceKeyList(cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter) override;
+    // 0x9b49f0: slot 18 with a new type key filter, as slot 17.
+    uint32_t GetResourceKeyListOfType(cIGZPersistResourceKeyList *list, uint32_t type) override;
+    // 0x9b5380: registers a factory for a record type. A null factory is created through the framework
+    // (GetClassObject(factoryId, factory iid)), a given one is AddRef'd; under lock A it goes into both maps.
+    uint8_t RegisterFactory(uint32_t factoryId, uint32_t type, cIGZPersistResourceFactory *factory) override;
+    // 0x9b5b20: under lock A, releases and erases every factory under the id, then every type that maps to it.
+    uint8_t UnregisterFactory(uint32_t factoryId) override;
+    // 0x9b47d0: under lock A, the factory registered for the type, AddRef'd.
+    cGZRawBool FindFactoryByType(uint32_t type, cIGZPersistResourceFactory **out) override;
+    // 0x9b4790: slot 22 for the key's type.
+    cGZRawBool FindFactoryForKey(const cGZPersistResourceKey &key, cIGZPersistResourceFactory **out) override;
+    // 0x9b47b0: slot 22 for the resource's type.
+    cGZRawBool FindFactory(cIGZPersistResource *resource, cIGZPersistResourceFactory **out) override;
+    // 0x9b4b50: under lock A, the number of factories.
+    uint32_t GetFactoryCount() override;
+    // 0x9b4b10: under lock A, factory `index` in map order (null past the end; not AddRef'd).
+    cIGZPersistResourceFactory *GetFactoryAt(uint32_t index) override;
+    // 0x1e36e0: a tail jump to slot 28.
+    cGZRawBool AddSegment(cIGZPersistDBSegment *segment) override;
+    // 0x9b52c0: under lock B, AddRefs the segment, removes it (slot 30) and pushes it to the front.
+    cGZRawBool AddSegmentToFront(cIGZPersistDBSegment *segment) override;
+    // 0x9b5200: as slot 28, pushing to the back.
+    uint8_t AddSegmentToBack(cIGZPersistDBSegment *segment) override;
+    // 0x9b5a60: under lock B, releases and erases the first occurrence of the segment.
+    uint8_t RemoveSegment(cIGZPersistDBSegment *segment) override;
+    // 0x9b5940: under lock B, whether the segment is in the deque.
+    uint8_t IsSegmentRegistered(cIGZPersistDBSegment *segment) override;
+    // 0x9b4890: under lock B, flushes every segment; true when all did.
+    uint8_t FlushSegments() override;
+    // 0x9b46f0: under lock B, the first segment with the id, AddRef'd into *out (null when none; `out` is required).
+    uint8_t FindSegmentWithID(uint32_t segmentId, cIGZPersistDBSegment **out) override;
+    // 0x9b4650: under lock B, the first segment with a record for the key, AddRef'd into *out (null when none).
+    uint8_t FindSegmentWithKey(const cGZPersistResourceKey &key, cIGZPersistDBSegment **out) override;
+    // 0x9b4f50: under lock B, the number of segments.
+    uint32_t GetSegmentCount() override;
+    // 0x9b4ed0: under lock B, segment `index` (null past the end; not AddRef'd).
+    cIGZPersistDBSegment *GetSegmentAt(uint32_t index) override;
+    // 0x9b45f0: no lock. Calls the predicate for the segments in order until it answers 0; the answer is the last call's.
+    // A null predicate or no segments leaves eax as the caller had it in the original (undefined): 0 here.
+    uint8_t ForEachSegment(cGZPersistSegmentPredicate predicate, uint32_t context) override;
+    // 0x9b4520: no lock. Copies up to *count segments into `out`, each AddRef'd, and sets *count to the number copied (left
+    // alone when `out` is null or *count is 0). Returns the number of segments.
+    uint32_t GetSegments(cIGZPersistDBSegment **out, uint32_t *count) override;
+    // 0x9b50a0: the key's segment (slot 34) opens the record, for writing (mode 3) when the low byte of `write` is set,
+    // otherwise for reading (mode 1).
+    uint8_t OpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **record, uint32_t write) override;
+    // 0x9b43e0: closes *record and releases it; neither `this` nor the key is used.
+    uint8_t CloseRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord *const *record) override;
+    // 0x9b4290: under lock C, puts the strategy at the front of the list (AddRef'd) unless it is there already.
+    uint8_t AddCacheStrategy(cIGZPersistCacheStrategy *cache) override;
+    // 0x9b54e0: under lock C, removes and releases the strategy's first entry.
+    uint8_t RemoveCacheStrategy(cIGZPersistCacheStrategy *cache) override;
+    // 0x9b4ff0: under lock C, the OR of the strategies' auto-purge flags.
+    uint8_t GetAutoPurge() override;
+    // 0x9b5740: under lock C, sets every strategy's auto-purge flag.
+    void SetAutoPurge(uint32_t on) override;
+    // 0x9b4920: under lock C, advances every strategy's generation; the OR of their answers.
+    uint8_t AdvanceCacheGenerations() override;
+    // 0x9b5790: under lock B, replaces the default segment (the new one AddRef'd, the old one released).
+    void SetDefaultSegment(cIGZPersistDBSegment *segment) override;
+    // 0x9b4f20: under lock B, the default segment.
+    cIGZPersistDBSegment *GetDefaultSegment() override;
+    // 0x9b4400: under lock B, flushes the default segment if there is one; returns lock B's Unlock answer (a tail call).
+    uint32_t FlushDefaultSegment() override;
+    // 0x9b4a40: under lock C, the first strategy holding the key hands its resource over, which is asked for `riid`.
+    uint8_t FindCachedResource(const cGZPersistResourceKey &key, uint32_t riid, void **out) override;
+    // 0x9b4360: under lock C, adds the resource to the first strategy that accepts the key; false when none does.
+    uint8_t AddToCache(const cGZPersistResourceKey &key, cIGZPersistResource *resource) override;
+    // 0x9b44c0: a new resource of the key's type from its factory (slot 23).
+    uint8_t CreateResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                           uint32_t reserved) override;
+    // 0x9b4430: the key's factory (slot 23) and `segment`, or the key's segment (slot 34) when it is null, then slot 53.
+    uint8_t LoadResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved,
+                         cIGZPersistDBSegment *segment) override;
+    // 0x9b5140: does not use `this`. Opens the segment's record for the key and has the factory create the resource from it;
+    // sets its key, asks it for `riid` and closes the record. On failure the record is aborted.
+    uint8_t LoadResourceFromSegment(const cGZPersistResourceKey &key, cIGZPersistResourceFactory *factory,
+                                    cIGZPersistDBSegment *segment, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved) override;
+
+    // cIGZSystemService (+4). Shutdown, 0x9b57e0: under lock C each strategy is shut down and the list emptied; under lock
+    // A every factory released and the factory map cleared (the type map is left as it is); under lock B each segment is
+    // closed, shut down and released, the deque cleared, then the default segment flushed, closed, shut down and
+    // released. True. cTSPersistSystem overrides it and calls this at its end.
+    bool Shutdown() override;
+    bool OnIdle(uint32_t counter) override;
+    // OnIdle's body, 0x9b5040: under lock C, ORs every strategy's access answer into the counter's low byte, which is
+    // the whole answer (a byte, not a 0 / 1).
+    uint8_t IdleCacheStrategies(uint32_t counter);
+
+    // The maps are the library's (the inserts are the game's multimap instantiations 0x9b3cf0 and 0x314ec0: FNV-1a
+    // std::hash of the uint32 key, node 0x10); cGZPersistHashMap above describes their layout.
+    using FactoryMap = std::unordered_multimap<uint32_t, cIGZPersistResourceFactory *>;
+    using TypeMap = std::unordered_multimap<uint32_t, uint32_t>;
+    using SegmentDeque = std::deque<cIGZPersistDBSegment *>;
+
+    cRZCriticalSection mLockA;             // +0x20
+    FactoryMap mFactories;                 // +0x28: factory id -> factory
+    TypeMap mTypes;                        // +0x48: resource type -> factory id
+    cRZCriticalSection mLockB;             // +0x68
+    SegmentDeque mSegments;                // +0x70
+    cIGZPersistDBSegment *mDefaultSegment; // +0x84
+    cRZCriticalSection mLockC;             // +0x88
+    cGZPersistValueNode *mStrategies;      // +0x90: the list's sentinel
+    uint32_t mStrategyCount;               // +0x94
+    cRZCriticalSection mLockD;             // +0x98
+    uint32_t mNextInstance;                // +0xa0
+    uint32_t mNewKeyGroup;                 // +0xa4
+
+private:
+    void ClearStrategyList();
 };
 
-static_assert(offsetof(cGZPersistResourceManager, mLockA) == 0x20, "lock A offset");
-static_assert(offsetof(cGZPersistResourceManager, mFactories) + offsetof(cGZPersistHashMap, head) == 0x2c, "list head offset");
-static_assert(offsetof(cGZPersistResourceManager, mFactories) + offsetof(cGZPersistHashMap, size) == 0x30, "list size offset");
-static_assert(offsetof(cGZPersistResourceManager, mTypes) == 0x48, "type map offset");
-static_assert(offsetof(cGZPersistResourceManager, mLockB) == 0x68, "lock B offset");
-static_assert(offsetof(cGZPersistResourceManager, mDeque) == 0x70, "deque offset");
-static_assert(offsetof(cGZPersistResourceManager, mDeque) + offsetof(cGZPersistDeque, size) == 0x80, "deque size offset");
-static_assert(offsetof(cGZPersistResourceManager, mField84) == 0x84, "field +0x84 offset");
-static_assert(offsetof(cGZPersistResourceManager, mLockC) == 0x88, "lock C offset");
-static_assert(offsetof(cGZPersistResourceManager, mValueHead) == 0x90, "value list head offset");
-static_assert(offsetof(cGZPersistResourceManager, mValueSize) == 0x94, "value list size offset");
-static_assert(offsetof(cGZPersistResourceManager, mLockD) == 0x98, "lock D offset");
-static_assert(offsetof(cGZPersistResourceManager, mSerial) == 0xa0, "serial offset");
-static_assert(offsetof(cGZPersistResourceManager, mField) == 0xa4, "field offset");
+static_assert(sizeof(cGZPersistResourceManager) == cGZPersistResourceManager::kSize, "cGZPersistResourceManager size");
+static_assert(offsetof(cGZPersistResourceManager, mLockA) == 0x20, "mLockA");
+static_assert(offsetof(cGZPersistResourceManager, mFactories) == 0x28, "mFactories");
+static_assert(offsetof(cGZPersistResourceManager, mTypes) == 0x48, "mTypes");
+static_assert(offsetof(cGZPersistResourceManager, mLockB) == 0x68, "mLockB");
+static_assert(offsetof(cGZPersistResourceManager, mSegments) == 0x70, "mSegments");
+static_assert(offsetof(cGZPersistResourceManager, mDefaultSegment) == 0x84, "mDefaultSegment");
+static_assert(offsetof(cGZPersistResourceManager, mLockC) == 0x88, "mLockC");
+static_assert(offsetof(cGZPersistResourceManager, mStrategies) == 0x90, "mStrategies");
+static_assert(offsetof(cGZPersistResourceManager, mStrategyCount) == 0x94, "mStrategyCount");
+static_assert(offsetof(cGZPersistResourceManager, mLockD) == 0x98, "mLockD");
+static_assert(offsetof(cGZPersistResourceManager, mNextInstance) == 0xa0, "mNextInstance");
+static_assert(offsetof(cGZPersistResourceManager, mNewKeyGroup) == 0xa4, "mNewKeyGroup");
+
+// The hook entries' entry points (docs/standalone-shape.md): `this` in ecx, the object built with the game's tables or
+// ours, each running the member qualified, never through the object's vtable. Shutdown and OnIdle are slots of the face
+// at +4, which is their `this`. The deleting destructor 0x9b41d0 has none: only the game's +8 vtable reaches it.
+struct cGZPersistResourceManagerAdapters {
+    static cGZPersistResourceManager *__fastcall Construct(void *memory, void *edx); // 0x9b3f30
+    static void __fastcall Destruct(cGZPersistResourceManager *self, void *edx);     // 0x9b4120
+    static bool __fastcall QueryInterface(cGZPersistResourceManager *self, void *edx, uint32_t riid, void **out);
+    static uint8_t __fastcall Shutdown(cIGZSystemService *face, void *edx);
+    static uint8_t __fastcall OnIdle(cIGZSystemService *face, void *edx, uint32_t counter);
+    static cGZRawBool __fastcall GetResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+    static cGZRawBool __fastcall GetResourceFromSegment(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall GetPrivateResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+    static uint8_t __fastcall CreateResourceWithNewKey(cGZPersistResourceManager *self, void *edx, uint32_t type, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+    static uint8_t __fastcall GetNewResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+    static cGZRawBool __fastcall CacheResource(cGZPersistResourceManager *self, void *edx, cIGZPersistResource *resource);
+    static cGZRawBool __fastcall CacheResourceWithKey(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistResource *resource);
+    static uint8_t __fastcall ForgetResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key);
+    static uint8_t __fastcall IsResourceCached(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key);
+    static uint8_t __fastcall SaveResources(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKeyRange &keys, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall SaveResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall SaveResourceTo(cGZPersistResourceManager *self, void *edx, cIGZPersistResource *resource, const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall TestForKey(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key);
+    static uint32_t __fastcall GetCachedKeyList(cGZPersistResourceManager *self, void *edx, cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter);
+    static uint32_t __fastcall GetCachedKeyListOfType(cGZPersistResourceManager *self, void *edx, cIGZPersistResourceKeyList *list, uint32_t type);
+    static uint32_t __fastcall GetResourceKeyList(cGZPersistResourceManager *self, void *edx, cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter);
+    static uint32_t __fastcall GetResourceKeyListOfType(cGZPersistResourceManager *self, void *edx, cIGZPersistResourceKeyList *list, uint32_t type);
+    static uint8_t __fastcall RegisterFactory(cGZPersistResourceManager *self, void *edx, uint32_t factoryId, uint32_t type, cIGZPersistResourceFactory *factory);
+    static uint8_t __fastcall UnregisterFactory(cGZPersistResourceManager *self, void *edx, uint32_t factoryId);
+    static cGZRawBool __fastcall FindFactoryByType(cGZPersistResourceManager *self, void *edx, uint32_t type, cIGZPersistResourceFactory **out);
+    static cGZRawBool __fastcall FindFactoryForKey(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistResourceFactory **out);
+    static cGZRawBool __fastcall FindFactory(cGZPersistResourceManager *self, void *edx, cIGZPersistResource *resource, cIGZPersistResourceFactory **out);
+    static uint32_t __fastcall GetFactoryCount(cGZPersistResourceManager *self, void *edx);
+    static cIGZPersistResourceFactory *__fastcall GetFactoryAt(cGZPersistResourceManager *self, void *edx, uint32_t index);
+    static cGZRawBool __fastcall AddSegment(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static cGZRawBool __fastcall AddSegmentToFront(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall AddSegmentToBack(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall RemoveSegment(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall IsSegmentRegistered(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall FlushSegments(cGZPersistResourceManager *self, void *edx);
+    static uint8_t __fastcall FindSegmentWithID(cGZPersistResourceManager *self, void *edx, uint32_t segmentId, cIGZPersistDBSegment **out);
+    static uint8_t __fastcall FindSegmentWithKey(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistDBSegment **out);
+    static uint32_t __fastcall GetSegmentCount(cGZPersistResourceManager *self, void *edx);
+    static cIGZPersistDBSegment *__fastcall GetSegmentAt(cGZPersistResourceManager *self, void *edx, uint32_t index);
+    static uint8_t __fastcall ForEachSegment(cGZPersistResourceManager *self, void *edx, cGZPersistSegmentPredicate predicate, uint32_t context);
+    static uint32_t __fastcall GetSegments(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment **out, uint32_t *count);
+    static uint8_t __fastcall OpenRecord(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistDBRecord **record, uint32_t write);
+    static uint8_t __fastcall CloseRecord(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistDBRecord *const *record);
+    static uint8_t __fastcall AddCacheStrategy(cGZPersistResourceManager *self, void *edx, cIGZPersistCacheStrategy *cache);
+    static uint8_t __fastcall RemoveCacheStrategy(cGZPersistResourceManager *self, void *edx, cIGZPersistCacheStrategy *cache);
+    static uint8_t __fastcall GetAutoPurge(cGZPersistResourceManager *self, void *edx);
+    static void __fastcall SetAutoPurge(cGZPersistResourceManager *self, void *edx, uint32_t on);
+    static uint8_t __fastcall AdvanceCacheGenerations(cGZPersistResourceManager *self, void *edx);
+    static void __fastcall SetDefaultSegment(cGZPersistResourceManager *self, void *edx, cIGZPersistDBSegment *segment);
+    static cIGZPersistDBSegment *__fastcall GetDefaultSegment(cGZPersistResourceManager *self, void *edx);
+    static uint32_t __fastcall FlushDefaultSegment(cGZPersistResourceManager *self, void *edx);
+    static uint8_t __fastcall FindCachedResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out);
+    static uint8_t __fastcall AddToCache(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistResource *resource);
+    static uint8_t __fastcall CreateResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+    static uint8_t __fastcall LoadResource(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved, cIGZPersistDBSegment *segment);
+    static uint8_t __fastcall LoadResourceFromSegment(cGZPersistResourceManager *self, void *edx, const cGZPersistResourceKey &key, cIGZPersistResourceFactory *factory, cIGZPersistDBSegment *segment, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved);
+};

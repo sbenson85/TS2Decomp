@@ -29,6 +29,7 @@ public:
 
 // nGZSceneGraph::cILight (interface id 0x9c5ed164): a referent node that lights.
 class cIStandardLight;
+struct ShaderFrame; // sg/ShaderFrame.h
 class cILight : public cIReferentNode {
 public:
     static constexpr uint32_t kIid = 0x9c5ed164;
@@ -69,7 +70,7 @@ public:
     virtual void SetConeAngle(float value) = 0;             // 47 (spot; nothing here)
     virtual void SetConeFalloffAngle(float value) = 0;      // 48 (spot; nothing here)
     virtual const char *GetLightName() = 0;                 // 49: null without a name
-    virtual void GetParams(float *out, uint32_t unused) = 0; // 50: 8 floats, per light (ret 8: the second word unread)
+    virtual void GetParams(float *out, const ShaderFrame *item) = 0; // 50: 8 floats, for the item drawn (ret 8)
     virtual float *GetColor(float *rgb) = 0;                 // 51: returns rgb (the lighting manager reads through it)
     virtual float GetIntensity() = 0;                       // 52
     virtual float GetFactor() = 0;                          // 53

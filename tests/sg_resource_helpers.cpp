@@ -1,6 +1,7 @@
 // Differential tests for the SG resource helpers (src/sg/SGResourceHelpers.cpp).
 #include "difftest.h"
 #include "sg/SGResourceHelpers.h"
+#include "sg/cSGResource.h"
 
 #include <cstring>
 #include <iterator>
@@ -40,7 +41,7 @@ void WriteWord(Buffer &b, uint32_t w)
 // equal on both sides; the stack copies of the key are compared by content. Compared per run: the return value
 // (al), the object's bytes and the log.
 
-constexpr uint32_t kServiceGlobal = 0x10c9378; // read by GetServiceObject (game global)
+constexpr uint32_t kServiceGlobal = 0x10c9378; // read by RZFramework (game global)
 constexpr int kVbDisp = 0x60;                  // base at object + 0x1c + 0x60 = gObj + 0x7c
 
 struct Event {
@@ -213,6 +214,8 @@ void Compare(difftest::Context &ctx, const char *name, const Case &c, const Snap
 }
 
 using cSGSecondary = SGResourceHelpers::cSGSecondary;
+// The submit slots with the body's this (the cSGResource part + 0x30), as the hook rows run them.
+nGZSceneGraph::cSGResourceFace *Face(void *s) { return static_cast<nGZSceneGraph::cSGResourceFace *>(s); }
 
 } // namespace
 
@@ -303,7 +306,7 @@ DIFF_TEST(sg_submit_key_to_service, 0xa3c790)
                     Case c{seed++, r, f, b, h, false};
                     Snap a = Capture(ctx, c, [&](void *s) { return uint64_t(orig(s)); });
                     Snap o = Capture(ctx, c, [](void *s) {
-                        return uint64_t(reinterpret_cast<cSGSecondary *>(s)->SubmitKeyToService());
+                        return uint64_t(Face(s)->SubmitKeyToService());
                     });
                     Compare(ctx, "SubmitKeyToService", c, a, o);
                 }
@@ -313,7 +316,7 @@ DIFF_TEST(sg_submit_key_to_service, 0xa3c790)
     Case thrower{seed++, &gRes1, 0x01, 1u, 0x01u, true};
     Snap a = Capture(ctx, thrower, [&](void *s) { return uint64_t(orig(s)); });
     Snap o = Capture(ctx, thrower, [](void *s) {
-        return uint64_t(reinterpret_cast<cSGSecondary *>(s)->SubmitKeyToService());
+        return uint64_t(Face(s)->SubmitKeyToService());
     });
     if (!a.escaped) ctx.Fail("SubmitKeyToService: the original did not reach the throwing slot 14");
     Compare(ctx, "SubmitKeyToService throws", thrower, a, o);
@@ -335,7 +338,7 @@ enum ThrowAt : int { kNoThrow, kThrowBase4, kThrowKey, kThrowP8, kThrowP9, kThro
 
 int gThrowAt = kNoThrow;
 void *gBaseOut = nullptr;   // what the virtual base's slot 4 writes to its out pointer
-uint32_t gRBlock[4] = {};   // what it returns (gRBlock[1] is read at R + 4)
+uint32_t gRBlock[4] = {};   // gRBlock[1]: the preset it writes at +4, gRBlock[2] the version
 uint32_t gH9Answer = 0;     // holder 2's slot 9 answer (the upper bits are noise on purpose)
 void *gSvcHolders[2] = {};  // what the service hands out, in call order
 int gSvcCalls = 0;
@@ -351,12 +354,17 @@ void *__fastcall R13Key(void *self, void * /*edx*/, void *out)
     return out; // the original returns the key pointer in eax (ret 4), which the caller passes on
 }
 
+// The type info by hidden pointer (cPersistTypeInfo: the name X at +0, the preset at +4, the version at +8): the callee
+// fills the caller's 12 bytes and returns that pointer in eax, as the MSVC struct-return ABI has every implementer the
+// game calls do (cSGResource::GetTypeInfo and its derived classes'). Narrowed (docs/verification.md): an earlier fake
+// returned a separate block, which no real callee can; the preset the bodies read is still this case's value.
 void *__fastcall R13Base4(void *self, void * /*edx*/, void **out)
 {
-    *out = gBaseOut;
+    out[0] = gBaseOut;
+    std::memcpy(&out[1], &gRBlock[1], 2 * sizeof(uint32_t));
     gLog.push_back(Make(4, self, nullptr, nullptr, gBaseOut != nullptr));
     if (gThrowAt == kThrowBase4) throw 42;
-    return gRBlock;
+    return out;
 }
 
 void __fastcall R13P8(void *self, void * /*edx*/, uint32_t a)
@@ -496,6 +504,12 @@ void *Ptr(uint32_t v)
     return reinterpret_cast<void *>(static_cast<uintptr_t>(v));
 }
 
+// The name argument: a text address the fake name service takes as its key, never read as text.
+const char *Text(uint32_t v)
+{
+    return static_cast<const char *>(Ptr(v));
+}
+
 } // namespace
 
 DIFF_TEST(sg_reset_and_submit, 0xa3c890)
@@ -516,7 +530,7 @@ DIFF_TEST(sg_reset_and_submit, 0xa3c890)
                             return orig(s, Ptr(c.a1), Ptr(c.a2));
                         });
                         Snap13 o = Capture13(ctx, c, [&](void *s) {
-                            return reinterpret_cast<cSGSecondary *>(s)->ResetAndSubmit(Ptr(c.a1), Ptr(c.a2));
+                            return Face(s)->ResetAndSubmit(c.a1, c.a2);
                         });
                         ++ctx.cases;
                         if (a.escaped) ++escapes;
@@ -682,7 +696,8 @@ DIFF_TEST(sg_open_assign_and_submit, 0xa3ca00)
                                 return orig(s, k.c.a1, Ptr(k.c.a2), Ptr(k.a3));
                             });
                             Snap13 o = Capture14(ctx, k, [&](void *s) {
-                                return reinterpret_cast<cSGSecondary *>(s)->OpenAssignAndSubmit(k.c.a1, Ptr(k.c.a2), Ptr(k.a3));
+                                return Face(s)->OpenAssignAndSubmit(Text(k.c.a1), k.c.a2,
+                                                                    static_cast<cIGZUnknown *>(Ptr(k.a3)));
                             });
                             ++ctx.cases;
                             if (a.escaped) ++escapes;
@@ -722,7 +737,7 @@ DIFF_TEST(sg_assign_and_submit, 0xa3cbf0)
                                 return orig(s, k.c.a1, Ptr(k.c.a2));
                             });
                             Snap13 o = Capture14(ctx, k, [&](void *s) {
-                                return reinterpret_cast<cSGSecondary *>(s)->AssignAndSubmit(k.c.a1, Ptr(k.c.a2));
+                                return Face(s)->AssignAndSubmit(Text(k.c.a1), static_cast<cIGZUnknown *>(Ptr(k.c.a2)));
                             });
                             ++ctx.cases;
                             if (a.escaped) ++escapes;

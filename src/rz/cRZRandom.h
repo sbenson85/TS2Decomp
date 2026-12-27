@@ -29,6 +29,12 @@ class cRZRandomSuper {
 public:
     static constexpr int kN = 624;
 
+    cRZRandomSuper() = default;
+    // mNext points into the object's own mState: a member-wise copy would leave the copy reading the source's state.
+    // The game never copies one.
+    cRZRandomSuper(const cRZRandomSuper &) = delete;
+    cRZRandomSuper &operator=(const cRZRandomSuper &) = delete;
+
     cRZRandomSuper *Construct(uint32_t seed);                 // 0x1b8bde (constructor body)
     void Seed(uint32_t seed);                                 // 0x1b8efa; UINT32_MAX seeds from time/clock
     void Reload();                                            // 0x1b8deb

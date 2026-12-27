@@ -5,13 +5,6 @@
 
 namespace startupobj {
 
-ZeroedVector20 *ZeroedVector20::Construct()
-{
-    std::construct_at(&items);
-    extra = 0;
-    return this;
-}
-
 uint32_t FixedPool::ChunkBytes(uint32_t elementSize)
 {
     const uint32_t perChunk = elementSize < 0x200 ? 0x80 : elementSize < 0x800 ? 0x20 : 0x10;

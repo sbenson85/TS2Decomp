@@ -14,6 +14,7 @@
 #include <cstdint>
 
 class cIGZUnknown;
+class cIGZVariant;
 class cIGZWinBitmap;
 class cIGZWinTextTicker;
 class cIGZWinFlatRect;
@@ -114,8 +115,13 @@ uint32_t __cdecl WriteLegacyClassHeader(ifaces::cIGZWin *window, cRZString *out)
 // Always true.
 bool __cdecl WriteLegacyScript(ifaces::cIGZWin *window, cRZString *out);
 
+// 0x86e7aa the window's property-walk callback (cIGZWin::VisitProperties; `out` is the script text): for property ids
+// in 0x3000000..0x300ffff, formats "0x%08x,<type>,<value>" from the variant's tag (bool..float64, char/RZChar array)
+// and appends a quoted "wparam" attribute. Always true.
+bool __cdecl WriteWindowPropertyVisitor(ifaces::cIGZWin *window, uint32_t id, cIGZVariant *value, cRZString *out);
+
 // 0x86f2b8 the attributes every window has: id (when set), area, fillcolor, caption, captionres, the tooltip texts, the
-// window's other properties (through the original callback 0x86e7aa), then its yes/no flags.
+// window's other properties (through WriteWindowPropertyVisitor, 0x86e7aa), then its yes/no flags.
 void __cdecl WriteWindowAttributes(ifaces::cIGZWin *window, cRZString *out);
 
 // ---- the class writers (each the attributes of one cGZWin* class, from its face) ---------------------------------------
@@ -157,8 +163,13 @@ void __cdecl WriteGenAttributes(cIGZWinGen *face, cRZString *out);
 // 0x8764bf GZWinOptGrp's (lane WA): maincaption / itemcaption / drawfill / outline yes-no, the gutters (the getter's answer
 // is ignored), the label and button fonts, the caption text resource and back image keys, the five font colours, the four
 // outline colours, the initial selection, the autofill and autofit, then the option items (window slot 37 with the
-// original callback 0x86ea36).
+// callback WriteOptionItem).
 void __cdecl WriteOptGrpAttributes(cIGZWinOptGrp *face, cRZString *out);
+// 0x86ea36 the option group's child-button callback (a cIGZWin::ChildVisitor; `item` is the cIGZWinBtn, `script` the text
+// being written): the button's caption, image pair (property 0xdaa3b860), image rectangle and window area as the three
+// attributes option="id:caption:0:{group,instance}:(rect)", optionmoveto="id:(left,top)" and
+// optionsetsize="id:(width,height)". A null item writes nothing. Always true.
+bool __cdecl WriteOptionItem(ifaces::cIGZWin *window, uint32_t id, void *item, void *script);
 // 0x878762 GZWinTextEdit's (lane WA): the flag table (default 0x11ff), the font, the initial value, the six font colours
 // (indexes 0, 2, 4, 1, 3, 5), the caret, highlight (no answer) and outline colours, the limits, gutters, "overwrite" (the
 // insert mode inverted), insert index and position, caret period, undo limit, the two scroll image keys and rectangles,

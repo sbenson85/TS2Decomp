@@ -1,9 +1,10 @@
-// Differential tests for nTSSG::cTSSGSystem's event behaviour type slots 12-14 (src/sg/cTSSGSystemBehavior.cpp):
-// AttributeCount, AttributeIds and AttributeInfo. They do not read the object.
+// Differential tests for nTSSG::cTSSGSystem's event behaviour type slots 12-14 (the template's, src/gz/
+// cAbstractBehaviorTypeMT.h, over the traits' registry in src/sg/cTSSGSystemBehavior.cpp): GetEventCount, GetEventIds
+// and GetEventAttribute. They do not read the object; ours are called qualified on raw bytes.
 //
 // The registry getter 0x253de0 (a function-local static, thread-safe init the harness has no CRT for) is stood in over
 // the image: it logs its arguments and the probe entry and returns a test std::map from id to a 24-byte entry, of 0..6
-// ids or of 1100 (the id vector then crosses the 4 KB aligned-allocation size). AttributeIds' objects are the game's
+// ids or of 1100 (the id vector then crosses the 4 KB aligned-allocation size). GetEventIds' objects are the game's
 // (its vtables; the original's AddRef / Release / copy run on both sides): each of the three results is described by
 // its vtable, reference count, the id vector (contents, count) and its position, then released.
 #include "code_patch.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -24,6 +26,7 @@ namespace {
 
 using namespace svcfx;
 using nTSSG::cTSSGSystem;
+using BehaviorBase = nGZEvent::cAbstractBehaviorTypeMT<nTSSG::cITSSGSystem, nTSSG::cTSSGSystemBehaviorTraits>;
 
 enum : uint32_t { evStand = 0x81 };
 
@@ -58,7 +61,7 @@ void Fill(std::mt19937 &gen)
 uint8_t gObject[0x3b8];
 cTSSGSystem *Ours() { return reinterpret_cast<cTSSGSystem *>(gObject); }
 
-// One of AttributeIds' results: vtable, count, its id vector's contents and count, the position; then released.
+// One of GetEventIds' results: vtable, count, its id vector's contents and count, the position; then released.
 void Describe(Blob &b, void *object, const void *ids)
 {
     if (!object) return b.push_back(0);
@@ -81,7 +84,7 @@ void Describe(Blob &b, void *object, const void *ids)
 
 } // namespace
 
-// 0x24be80 AttributeCount: registries of 0..6 and 1100 ids.
+// 0x24be80 GetEventCount: registries of 0..6 and 1100 ids.
 DIFF_TEST(sg_tssg_system_attribute_count, 0x24be80)
 {
     Fixture fixture;
@@ -93,7 +96,7 @@ DIFF_TEST(sg_tssg_system_attribute_count, 0x24be80)
         for (int side = 0; side < 2; ++side) {
             ResetAll();
             ctx.Mark(side ? "ours" : "original");
-            const uint32_t n = side == 0 ? original(gObject) : Ours()->AttributeCount();
+            const uint32_t n = side == 0 ? original(gObject) : Ours()->BehaviorBase::GetEventCount();
             outcome[side] = gEv;
             outcome[side].push_back(n);
         }
@@ -101,7 +104,7 @@ DIFF_TEST(sg_tssg_system_attribute_count, 0x24be80)
     }
 }
 
-// 0x247c10 AttributeIds: the same registries; the three results described and released.
+// 0x247c10 GetEventIds (a by-value range, built in the caller's buffer): the same registries; the three results described and released.
 DIFF_TEST(sg_tssg_system_attribute_ids, 0x247c10)
 {
     Fixture fixture;
@@ -114,7 +117,8 @@ DIFF_TEST(sg_tssg_system_attribute_ids, 0x247c10)
             ResetAll();
             void *out[4] = {nullptr, nullptr, nullptr, reinterpret_cast<void *>(uintptr_t(0x0de1c0de))};
             ctx.Mark(side ? "ours" : "original");
-            void *r = side == 0 ? original(gObject, out) : Ours()->AttributeIds(out);
+            void *r = side == 0 ? original(gObject, out)
+                                : new (out) nGZEvent::cAttributeIDRange(Ours()->BehaviorBase::GetEventIds());
             Blob b = gEv;
             b.push_back(r == out);
             b.push_back(P(out[3]));
@@ -128,7 +132,7 @@ DIFF_TEST(sg_tssg_system_attribute_ids, 0x247c10)
     }
 }
 
-// 0x247e80 AttributeInfo: an id the registry has (first, middle, last), one it lacks (below, between, above all), 0 and
+// 0x247e80 GetEventAttribute (a by-value record, built in the caller's buffer): an id the registry has (first, middle, last), one it lacks (below, between, above all), 0 and
 // 0xffffffff; the 24 bytes out (with canaries around them) and the returned pointer.
 DIFF_TEST(sg_tssg_system_attribute_info, 0x247e80)
 {
@@ -152,7 +156,8 @@ DIFF_TEST(sg_tssg_system_attribute_info, 0x247e80)
             uint32_t out[8];
             for (uint32_t &w : out) w = 0xc0c0c0c0u;
             ctx.Mark(side ? "ours" : "original");
-            void *r = side == 0 ? original(gObject, out + 1, id) : Ours()->AttributeInfo(out + 1, id);
+            void *r = side == 0 ? original(gObject, out + 1, id)
+                                : new (out + 1) nGZEvent::cEventAttribute(Ours()->BehaviorBase::GetEventAttribute(id));
             Blob b = gEv;
             b.push_back(r == out + 1);
             for (uint32_t w : out) b.push_back(w);

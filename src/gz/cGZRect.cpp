@@ -1,4 +1,4 @@
-// cGZRect's intersection (lane 261108s). See src/gz/cGZRect.h.
+// cGZRect's intersection (lane 261108s) and equality (lane 261204am). See src/gz/cGZRect.h.
 #include "gz/cGZRect.h"
 
 #include "gz/cIGZBuffer.h" // cGZRect
@@ -19,6 +19,11 @@ bool GZRectIntersect(cGZRect *out, const cGZRect *a, const cGZRect *b)
     out->right = 0;
     out->bottom = 0;
     return false;
+}
+
+bool cGZRect::operator==(const cGZRect &other) const
+{
+    return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
 }
 
 bool __fastcall cGZRectAdapters::Intersect(cGZRect *out, void *, const cGZRect *a, const cGZRect *b)

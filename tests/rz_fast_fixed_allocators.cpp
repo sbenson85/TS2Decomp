@@ -14,6 +14,7 @@
 // returned offsets and the offsets reused after FreePage.
 #include "difftest.h"
 #include "rz_block_pool_sides.h"
+#include "rz_fixed_pool.h"
 #include "hook/hooks.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZBlockPool.h"
@@ -78,7 +79,7 @@ std::string Ring(int side, RZFixedPage *start)
     return out + "...";
 }
 
-std::string Describe(int side, const RZFixedAllocatorBase &pool)
+std::string Describe(int side, const GamePool &pool)
 {
     std::string out = "cur " + Ring(side, pool.mCurrent) + " full " + Ring(side, pool.mFull) + " pages";
     for (int i = 0; i < kPages; ++i) {
@@ -111,7 +112,7 @@ struct PagePlan {
 template <class A> uint32_t BlockOffset(uint32_t index) { return A::kHeader + index * A::kBlockSize; }
 
 template <class A> void Build(int side, const std::vector<PagePlan> &plan, const std::vector<int> &current,
-                              const std::vector<int> &full, RZFixedAllocatorBase &pool)
+                              const std::vector<int> &full, GamePool &pool)
 {
     for (int i = 0; i < kPages; ++i) {
         uint8_t *page = gFree[side].pages[i];
@@ -140,7 +141,7 @@ template <class A> void Build(int side, const std::vector<PagePlan> &plan, const
         }
         return reinterpret_cast<RZFixedPage *>(gFree[side].pages[order[0]]);
     };
-    pool.mVTable = gFreeVTable;
+    pool.vtable = gFreeVTable;
     pool.mCurrent = link(current);
     pool.mFull = link(full);
 }
@@ -173,7 +174,7 @@ template <class A> void CheckFree(difftest::Context &ctx, uint32_t origRva)
         std::shuffle(current.begin(), current.end(), rng);
         std::shuffle(full.begin(), full.end(), rng);
 
-        RZFixedAllocatorBase pool[2];
+        GamePool pool[2];
         for (int side = 0; side < 2; ++side) {
             gFree[side].calls.clear();
             gFreeSide = side;
@@ -245,7 +246,6 @@ template <class A> void CheckNewPage(difftest::Context &ctx, uint32_t origNewRva
     alignas(4) uint8_t savedLock[sizeof(cRZCriticalSection)];
     std::memcpy(savedLock, lock, sizeof(savedLock));
     lock->Construct();
-    OurVTables vtables(ctx);
     std::mt19937 rng(0x2A6E + A::kBlockSize * 31u + A::kLog2);
     for (int run = 0; run < 8; ++run) {
         ResetArenas();
@@ -256,16 +256,10 @@ template <class A> void CheckNewPage(difftest::Context &ctx, uint32_t origNewRva
             std::mt19937 local(static_cast<uint32_t>(run) * 7919u + 17u);
             *largeGlobal = nullptr;
             *smallGlobal = nullptr;
-            if (side) {
-                RZBlockPoolsCreate();
-                static_cast<RZBlockPool *>(*largeGlobal)->mVTable = vtables.largeVt;
-                static_cast<RZBlockPool *>(*smallGlobal)->mVTable = vtables.smallVt;
-            } else {
-                auto create = ctx.Original<void(__cdecl *)()>(0x1be449);
-                create();
-            }
-            RZFixedAllocatorBase dummy;
-            dummy.mVTable = nullptr;
+            if (side) RZBlockPoolsCreate();
+            else ctx.Original<void(__cdecl *)()>(0x1be449)();
+            GamePool dummy;
+            dummy.vtable = nullptr;
             std::vector<uint32_t> live;
             for (int step = 0; step < 24; ++step) {
                 if (origPageFree && !live.empty() && local() % 3 == 0) {
@@ -434,7 +428,6 @@ template <class X, class View> void CheckShape(difftest::Context &ctx, const Sha
     alignas(4) uint8_t savedLock[sizeof(cRZCriticalSection)];
     std::memcpy(savedLock, lock, sizeof(savedLock));
     lock->Construct();
-    OurVTables vtables(ctx);
     void *const gameVt = ctx.image.At<void>(spec.gameVTable);
     void *const baseVt = ctx.image.At<void>(spec.baseVTable);
     // Route B's vtable: the game's, its slots on the hooks' adapters.
@@ -477,13 +470,8 @@ template <class X, class View> void CheckShape(difftest::Context &ctx, const Sha
             std::mt19937 rng(seed);
             *largeGlobal = nullptr;
             *smallGlobal = nullptr;
-            if (side) {
-                RZBlockPoolsCreate();
-                static_cast<RZBlockPool *>(*largeGlobal)->mVTable = vtables.largeVt;
-                static_cast<RZBlockPool *>(*smallGlobal)->mVTable = vtables.smallVt;
-            } else {
-                ctx.Original<void(__cdecl *)()>(0x1be449)();
-            }
+            if (side) RZBlockPoolsCreate();
+            else ctx.Original<void(__cdecl *)()>(0x1be449)();
             alignas(8) uint8_t storage[sizeof(X) + 8];
             std::memset(storage, 0xcd, sizeof(storage));
             void *object = storage;
@@ -553,7 +541,7 @@ template <class X, class View> void CheckShape(difftest::Context &ctx, const Sha
             vt = *static_cast<void **>(object);
             destroyedCode[side] = vt == baseVt ? 1 : OurClassName(vt).rfind(".?AV?$cRZFastFixedAllocator2@", 0) == 0 ? 2 : 0;
             for (int k = 0; k < 12; ++k) {
-                uint32_t page = side ? RZBlockPoolAlloc(X::kLog2) : ctx.Original<uint32_t(__cdecl *)(uint32_t)>(0x1be354)(X::kLog2);
+                uint32_t page = side ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(RZBlockPoolAlloc(X::kLog2))) : ctx.Original<uint32_t(__cdecl *)(uint32_t)>(0x1be354)(X::kLog2);
                 after[side].push_back(Offset(side, page));
             }
             *largeGlobal = savedLarge;

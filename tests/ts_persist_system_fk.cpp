@@ -15,6 +15,7 @@
 // destructor's child release is in the log). With +0x22e set the original does not check the debug record for null, so
 // those worlds make every base open succeed.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistResourceManager.h"
@@ -329,11 +330,13 @@ std::string DumpRecord(void *face)
         std::memcpy(&v, raw + off, 4);
         return v;
     };
+    // The original's records carry the game's tables, ours our own (the vtable pairs).
+    const auto side = gSide == 0 ? vtpair::Side::Original : vtpair::Side::Ours;
     std::string s = "shadow{";
-    s += word(0) == Word(GameAddress(cRAMShadowRecord::kVTable)) ? "vt" : "vt?";
-    s += word(4) == Word(GameAddress(cRAMShadowRecord::kRecordVTable)) ? " vt4" : " vt4?";
-    s += word(0x20) == Word(GameAddress(cRAMShadowRecord::kOStreamVTable)) ? " vt20" : " vt20?";
-    s += word(0x30) == Word(GameAddress(cRAMShadowRecord::kIStreamVTable)) ? " vt30" : " vt30?";
+    s += vtpair::IsTableOf(word(0), side, cRAMShadowRecord::kVTable) ? "vt" : "vt?";
+    s += vtpair::IsTableOf(word(4), side, cRAMShadowRecord::kRecordVTable) ? " vt4" : " vt4?";
+    s += vtpair::IsTableOf(word(0x20), side, cRAMShadowRecord::kOStreamVTable) ? " vt20" : " vt20?";
+    s += vtpair::IsTableOf(word(0x30), side, cRAMShadowRecord::kIStreamVTable) ? " vt30" : " vt30?";
     s += " +8 " + Hex(word(8)) + " key " + KeyText(raw + 0xc) + " child " + Name(reinterpret_cast<void *>(static_cast<uintptr_t>(word(0x1c))));
     // The streams' byte-order flags (+0x28, +0x38) and mSkipByteSwap (+0x40) are bytes: cRZOStream::Construct (0x1b4f75)
     // and cRZIStream::Construct (0x1b4d82) write `mov byte ptr [esi + 8], al`, the base constructor a byte at +0x40, and
@@ -399,7 +402,7 @@ PS_TEST(TSPersistSystemFK_OpenRecord, 0x1e2850)
             BuildWorld(seed);
             void *out = nullptr;
             const uint32_t r = side == 0 ? orig(gPrimary, key, &out, mode)
-                                         : psshape::Call(PSX(vf39), gPrimary, key, &out, mode);
+                                         : psshape::Call(PSX(OpenRecord), gPrimary, key, &out, mode);
             Result &s = sides[side];
             s.ret = r & 0xff;
             s.primary.assign(gPrimary, gPrimary + sizeof(gPrimary));
@@ -510,6 +513,7 @@ DIFF_TEST(TSPersistSystemFK_CompareRecordContents, 0x1dacb0)
 
 namespace {
 int gChildReleases = 0;
+uint32_t __fastcall CountAddRef(void *, void *) { return 1; }
 uint32_t __fastcall CountRelease(void *, void *)
 {
     ++gChildReleases;
@@ -522,6 +526,7 @@ DIFF_TEST(TSPersistSystemFK_ShadowDestructor, 0x1da120)
     using F = void *(__thiscall *)(void *, uint32_t);
     auto orig = ctx.Original<F>(0x1da120);
     void *childVT[8] = {};
+    childVT[1] = reinterpret_cast<void *>(&CountAddRef);
     childVT[2] = reinterpret_cast<void *>(&CountRelease);
     struct {
         void *vt;
@@ -547,7 +552,7 @@ DIFF_TEST(TSPersistSystemFK_ShadowDestructor, 0x1da120)
             if (reserveOnly) rec->mData.reserve(size);
             else rec->mData.resize(size);
             rec->mPosition = position;
-            if (withChild) rec->mChild = &child;
+            if (withChild) rec->SetChild(reinterpret_cast<cIGZUnknown *>(&child));
             // Padding nothing writes (after the stream flags +0x28 / +0x38, mSkipByteSwap +0x40 and mError +0x54; see
             // DumpRecord): cleared so the bytes after can be compared whole.
             for (uint32_t off : {0x29u, 0x39u, 0x41u, 0x55u}) std::memset(reinterpret_cast<uint8_t *>(rec) + off, 0, 3);
@@ -559,7 +564,7 @@ DIFF_TEST(TSPersistSystemFK_ShadowDestructor, 0x1da120)
             void *returned;
             {
                 difftest::FreeRecorder freed;
-                returned = side == 0 ? orig(rec, flags) : rec->DeletingDestructor(flags);
+                returned = side == 0 ? orig(rec, flags) : cRAMShadowRecordAdapters::DeletingDestructor(rec, nullptr, flags);
                 freed.Stop();
                 out[side].objectFreed = freed.Freed(rec);
                 out[side].frees = freed.Count();
@@ -579,6 +584,6 @@ DIFF_TEST(TSPersistSystemFK_ShadowDestructor, 0x1da120)
         if (out[0].frees != out[1].frees) ctx.Fail("trial %d: %zu / %zu frees", trial, out[0].frees, out[1].frees);
         if (out[0].dataFreed != out[1].dataFreed) ctx.Fail("trial %d: data freed %d / %d", trial, out[0].dataFreed, out[1].dataFreed);
         if (out[0].childReleases != out[1].childReleases) ctx.Fail("trial %d: child released %d / %d", trial, out[0].childReleases, out[1].childReleases);
-        if (out[0].bytes != out[1].bytes) ctx.Fail("trial %d: object bytes after differ", trial);
+        if (!vtpair::SameByteVectors(out[0].bytes, out[1].bytes)) ctx.Fail("trial %d: object bytes after differ", trial);
     }
 }

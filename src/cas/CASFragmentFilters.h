@@ -14,6 +14,8 @@
 namespace nTSCASCore {
 
 struct CASItem;
+class cITSSimOutfitData;
+class cITSSkinEntryBase;
 
 // nTSCASCore::cITSSimFragmentFilter (iid 0xcec03a70; the catalog asks it of each fragment).
 class cITSSimFragmentFilter : public cIGZUnknown {
@@ -125,7 +127,7 @@ public:
     cITSSimFragmentFilter *GetFilter() override { return this; } // 0x500cb0 (the +0x14 face's slot 0)
 
     // 0x504fa0: custom content only when allowed (the fragment's slot 27 is zero for it), each key once, and the
-    // fragment's property set passes slot 5. Hooked: cTSSpecialOutfitFragFilter's Accept 0x505700 (game code) calls it.
+    // fragment's property set passes slot 5. Hooked.
     bool AcceptFragment(cIGZUnknown *fragment);
 
 protected:
@@ -174,6 +176,30 @@ public:
     bool Accept(cIGZUnknown *fragment) override;      // 0x5052f0
     bool AcceptItem(const CASItem *item) override;    // 0x504d80
 };
+
+// nTSCASCore::cTSSpecialOutfitFragFilter (vtables 0xdce828 / 0xdce844; built on the stack by cTSCASSystem's
+// SpecialOutfitItems 0x503e20 only; 0x64 bytes): the fragments of one special-outfit bin that the Sim of an outfit can wear:
+// its age, gender and species, a part the outfit allows, and its hair tone (and skin tone, when asked), custom or not.
+class cTSSpecialOutfitFragFilter : public cTSAGSFragFilter {
+public:
+    cTSSpecialOutfitFragFilter(const SkinKey &bin, cITSSimOutfitData *outfit, bool matchSkinTone);
+    ~cTSSpecialOutfitFragFilter() override = default;            // 0x500890 (slot 4, deleting)
+
+    bool Accept(cIGZUnknown *fragment) override;                 // 0x505700
+    bool AcceptProperties(cIGZUnknown *properties) override;     // 0x5057b0 (slot 5)
+    bool AcceptItem(const CASItem *item) override;               // 0x504ee0
+
+private:
+    // The tones of a skin or an overlay (its face as an Entry): each its own, or none.
+    template <class Entry> bool FitsTones(cITSSkinEntryBase *skin) const;
+
+    SkinKey mBin;            // +0x2c
+    uint32_t mParts;         // +0x3c (0: any)
+    SkinKey mSkinTone;       // +0x40
+    SkinKey mHairTone;       // +0x50
+    bool mMatchSkinTone;     // +0x60
+};
+static_assert(sizeof(cTSSpecialOutfitFragFilter) == 0x64, "cTSSpecialOutfitFragFilter");
 
 // nTSCASCore::cTSBinSkinFragFilter (vtables 0xdce7b8 / 0xdce7d0; slot 31 0x50a840; 0x40 bytes): the skin fragments (key type
 // 0xebcf3e27) whose part resource (iid 0xebcf3e20) matches: its property set (the part's slot 3) has a bit of the ages and
@@ -302,6 +328,10 @@ struct CASFilterAdapters {
     static bool __fastcall IsZeroKey(const SkinKey *key, void *edx);                                         // 0x504cb0
     static bool __fastcall AcceptFragment(cTSAGSFragFilter *self, void *edx, cIGZUnknown *fragment);        // 0x504fa0
     static bool __fastcall MeshAccept(cTSMeshOverlayFragmentFilter *self, void *edx, cIGZUnknown *fragment); // 0xb64960
+    // The filter base's constructor and destructor, for the filters that are still game code (0x603904's, 0xb5e100's
+    // and the outfit form of cTSOutfitDataFragmentFilterBase, 0xb644e0), which set their own vtable after it.
+    static cTSSimFragmentFilterBase *__fastcall ConstructBase(void *memory, void *edx, bool dropDuplicates); // 0xb64680
+    static void __fastcall DestroyBase(cTSSimFragmentFilterBase *self, void *edx);                           // 0xb64720
 };
 
 // The property-set face the filters read (iid 0x8c1571d6; slots by the original's calls).

@@ -3,6 +3,7 @@
 // for the fixture. The mesh entries, the source object, the part entries and the persist service are fakes built the
 // same way for each side; the record code and the containers run for real.
 #include "cas_body_part_system.h"
+#include "code_patch.h"
 #include "rz/cRZString.h"
 
 #include <map>
@@ -11,11 +12,8 @@ namespace {
 
 using namespace bpt;
 using nTSCASCore::CasAlloc;
-using nTSCASCore::PartMeshEntry;
-using nTSCASCore::PartMeshGroup;
 using nTSCASCore::PartMeshVertex;
 using nTSCASCore::PartPoint;
-using nTSCASCore::PartPoints;
 using System = nTSCASCore::cTSCASBodyPartSystem;
 
 template <typename T> void PutAt(Scenario &sc, int ifaceOffset, T value)
@@ -51,18 +49,18 @@ World *gWorld; // the side running
 
 int32_t StackIndex(const BodyPartEntry *e)
 {
-    return static_cast<int32_t>(e - gWorld->stack->mFirst);
+    return static_cast<int32_t>(e - gWorld->stack->data());
 }
 
 // ---- Mesh entries (what 0xcf06e0 collects) --------------------------------------------------------------------------
 
 struct MeshPool {
-    std::vector<PartMeshEntry *> entries;
+    std::vector<MeshEntryView *> entries;
 };
 MeshPool gPools[2];
 MeshPool *gPool;
 
-int32_t EntryIndex(const PartMeshEntry *e)
+int32_t EntryIndex(const MeshEntryView *e)
 {
     for (size_t i = 0; i < gPool->entries.size(); ++i)
         if (gPool->entries[i] == e) return static_cast<int32_t>(i);
@@ -77,17 +75,17 @@ struct MeshSpec {
 void BuildPool(MeshPool &pool, const MeshSpec &spec, const Iface *s)
 {
     std::mt19937 rng(spec.seed);
-    const int32_t records = static_cast<int32_t>(s->mStack->mLast - s->mStack->mFirst);
+    const int32_t records = static_cast<int32_t>(s->mStack->size());
     for (int i = 0; i < spec.count; ++i) {
-        auto *e = reinterpret_cast<PartMeshEntry *>(new uint8_t[sizeof(PartMeshEntry)]);
-        for (size_t k = 0; k < sizeof(PartMeshEntry); ++k) reinterpret_cast<uint8_t *>(e)[k] = static_cast<uint8_t>(rng());
+        auto *e = reinterpret_cast<MeshEntryView *>(new uint8_t[sizeof(MeshEntryView)]);
+        for (size_t k = 0; k < sizeof(MeshEntryView); ++k) reinterpret_cast<uint8_t *>(e)[k] = static_cast<uint8_t>(rng());
         static const int32_t kOffsets[] = {0, 0, 0, 1, -1};
         e->mStackIndex = rng() % 6 == 0 ? -1 : records + kOffsets[rng() % 5];
         e->mEnabled = rng() % 3 == 0 ? 0 : static_cast<uint8_t>(rng() % 3 == 0 ? 0x80 : 1);
         e->mKind = rng() % 4 == 0 ? static_cast<uint32_t>(rng() % 4) : s->mLastKind;
         e->mKey = rng() % 4 == 0 ? static_cast<uint32_t>(rng() % 4) : s->mLastKey;
         const int groups = static_cast<int>(rng() % 3);
-        auto *g = new PartMeshGroup[groups + 1];
+        auto *g = new MeshGroupView[groups + 1];
         for (int k = 0; k < groups; ++k) {
             const int n = static_cast<int>(rng() % 3);
             auto *v = new PartMeshVertex[n + 1];
@@ -105,9 +103,9 @@ void BuildPool(MeshPool &pool, const MeshSpec &spec, const Iface *s)
 uint32_t PoolState(MeshPool &pool)
 {
     uint32_t h = 2166136261u;
-    for (PartMeshEntry *e : pool.entries) {
+    for (MeshEntryView *e : pool.entries) {
         h = Hash(h, &e->mStackIndex, 4);
-        for (PartMeshGroup *g = e->mGroupsFirst; g != e->mGroupsLast; ++g) {
+        for (MeshGroupView *g = e->mGroupsFirst; g != e->mGroupsLast; ++g) {
             h = Hash(h, g->mFirst, (g->mLast - g->mFirst) * sizeof(PartMeshVertex));
             delete[] g->mFirst;
         }
@@ -122,7 +120,7 @@ struct RawPtrVector {
     void **first, **last, **end;
 };
 
-void __fastcall F_cf06e0(void *self, void *, RawPtrVector *out)
+void __fastcall F_cf06e0(void *self, void *, RawPtrVector *out) // CollectMeshes
 {
     gEvents.push_back({0xcf06e0, Rel(self), out->first == nullptr});
     const size_t n = gPool->entries.size();
@@ -133,12 +131,12 @@ void __fastcall F_cf06e0(void *self, void *, RawPtrVector *out)
     out->last = p + n;
     out->end = p + n;
 }
-void __fastcall F_ce18c0(void *self, void *, BodyPartEntry *top, PartMeshEntry *e)
+void __fastcall F_ce18c0(void *self, void *, BodyPartEntry *top, MeshEntryView *e)
 {
     gEvents.push_back({0xce18c0, Rel(self), static_cast<uint32_t>(StackIndex(top)), static_cast<uint32_t>(EntryIndex(e)),
                        FloatBits(top->mWeight)});
 }
-void __fastcall F_ce1550(void *self, void *, BodyPartEntry *top, PartMeshEntry *e, float from, float to)
+void __fastcall F_ce1550(void *self, void *, BodyPartEntry *top, MeshEntryView *e, float from, float to)
 {
     gEvents.push_back({0xce1550, Rel(self), static_cast<uint32_t>(StackIndex(top)), static_cast<uint32_t>(EntryIndex(e)),
                        FloatBits(from), FloatBits(to), FloatBits(top->mWeight)});
@@ -180,8 +178,8 @@ DIFF_TEST(cTSCASBodyPartSystem_AddMorph, 0xcf54e0)
     auto orig = ctx.Original<void(__thiscall *)(void *, const char *, float, uint8_t)>(0xcf54e0);
     const VTable vt = CopyVTable(ctx);
     Env env(ctx);
-    Redirect r1(ctx, 0xcf06e0, reinterpret_cast<const void *>(&F_cf06e0));
-    Redirect r2(ctx, 0xce18c0, reinterpret_cast<const void *>(&F_ce18c0));
+    shape::StandIn r1(0xcf06e0, &System::CollectMeshes, &F_cf06e0);
+    shape::StandIn r2(0xce18c0, &nTSCASCore::cTSCASBodyPartSystem::ApplyArchetype, &F_ce18c0);
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
         SetLastPart(sc, rng);
@@ -207,8 +205,8 @@ DIFF_TEST(cTSCASBodyPartSystem_AddNamedWeight, 0xcf5770)
     VTable vt = CopyVTable(ctx);
     vt.slots[50] = reinterpret_cast<const void *>(&Slot50);
     Env env(ctx);
-    Redirect r1(ctx, 0xcf06e0, reinterpret_cast<const void *>(&F_cf06e0));
-    Redirect r2(ctx, 0xce1550, reinterpret_cast<const void *>(&F_ce1550));
+    shape::StandIn r1(0xcf06e0, &System::CollectMeshes, &F_cf06e0);
+    shape::StandIn r2(0xce1550, &System::ChangeNamedModifierWeight, &F_ce1550);
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
         SetLastPart(sc, rng);
@@ -241,7 +239,7 @@ struct RawIds {
 };
 RawIds gIds;
 uint32_t gIdStore[8];
-PartPoints gPoints[4];
+PointsView gPoints[4];
 PartPoint gPointStore[4][5];
 
 const RawIds *__fastcall SrcIds(Source *, void *)
@@ -259,7 +257,7 @@ void __fastcall SrcInfo(Source *, void *, uint32_t id, uint32_t *kind, uint32_t 
     *c = (x >> 8) % 3;
     *d = (x >> 12) % 3 == 0 ? 0 : (x >> 16) % 5;
 }
-const PartPoints *__fastcall SrcPoints(Source *, void *, uint32_t id)
+const PointsView *__fastcall SrcPoints(Source *, void *, uint32_t id)
 {
     gEvents.push_back({0x200d, id});
     const uint32_t x = Pick() % 5;
@@ -269,7 +267,7 @@ const PartPoints *__fastcall SrcPoints(Source *, void *, uint32_t id)
 // The part entries 0xcec500 hands out: per side three 0x50-byte blocks, the point vector at +0x40.
 uint8_t gEntries[2][3][0x50];
 uint8_t (*gSideEntries)[0x50];
-uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t kind, uint32_t key, uint32_t d, uint32_t c, uint32_t z, uint32_t one)
+uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t kind, uint32_t key, uint32_t d, uint32_t c, uint8_t z, uint8_t one) // reads their bytes
 {
     gEvents.push_back({0xcec500, Rel(self), TextHash(name), kind, key, d, c, z, one});
     return gSideEntries[(kind + key * 3 + d) % 3];
@@ -280,7 +278,7 @@ void SetupEntries(int side, uint32_t seed)
     std::mt19937 rng(seed);
     for (auto &e : gEntries[side]) {
         for (auto &b : e) b = static_cast<uint8_t>(rng());
-        auto *v = reinterpret_cast<PartPoints *>(e + 0x40);
+        auto *v = reinterpret_cast<PointsView *>(e + 0x40);
         const int n = static_cast<int>(rng() % 4), cap = n + static_cast<int>(rng() % 3);
         if (cap == 0) {
             *v = {nullptr, nullptr, nullptr};
@@ -297,7 +295,7 @@ uint32_t EntriesState(int side)
 {
     uint32_t h = 2166136261u;
     for (auto &e : gEntries[side]) {
-        auto *v = reinterpret_cast<PartPoints *>(e + 0x40);
+        auto *v = reinterpret_cast<PointsView *>(e + 0x40);
         const uint32_t n = static_cast<uint32_t>(v->mLast - v->mFirst), cap = static_cast<uint32_t>(v->mEnd - v->mFirst);
         h = Hash(h, &n, 4);
         h = Hash(h, &cap, 4);
@@ -320,7 +318,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ImportPartData, 0xce09a0)
     gSourceVt[16] = reinterpret_cast<const void *>(&SrcInfo);
     gSourceVt[13] = reinterpret_cast<const void *>(&SrcPoints);
     gSource.vtable = gSourceVt.data();
-    Redirect r1(ctx, 0xcec500, reinterpret_cast<const void *>(&F_cec500));
+    shape::StandIn r1(0xcec500, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadArchetype, &F_cec500);
     for (int i = 0; i < 2000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
@@ -418,7 +416,7 @@ DIFF_TEST(cTSCASBodyPartSystem_GetPartResource, 0xcf43f0)
     void **const persistCache = ctx.image.At<void *>(0x10faf6c);
     void *const savedPersist = *persistCache;
     *persistCache = &gPersist;
-    Redirect r1(ctx, 0xcf18b0, reinterpret_cast<const void *>(&F_cf18b0));
+    shape::StandIn r1(0xcf18b0, &System::GetPartResourceName, &F_cf18b0);
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());

@@ -51,7 +51,7 @@ const HookSpec kHooks[] = {
     {"cTSNeighborhood_vf32", 0x475c60, 6, 0x982c42ff, ADAPTER(GetGlobalWord)},
     {"cTSNeighborhood_vf34", 0x475c70, 7, 0xfdd48f8c, ADAPTER(GetGlobalFloatA)},
     {"cTSNeighborhood_vf33", 0x475c80, 7, 0x34762482, ADAPTER(GetGlobalFloatB)},
-    {"cTSNeighborhood_vf50", 0x47a4a0, 7, 0x1fdffab3, ADAPTER(GetTen)},
+    {"cTSNeighborhood_vf50", 0x47a4a0, 7, 0x1fdffab3, ADAPTER(GetTerrainCellSize)},
     {"cTSNeighborhood_vf6", 0x476010, 32, 0xf3ba255d, ADAPTER(Initialize)},
     {"cTSNeighborhood_vf7", 0x47a3d0, 32, 0xf2f6b0a8, ADAPTER(Shutdown)},
     {"cTSNeighborhood_vf8", 0x479560, 32, 0xde17a4e5, ADAPTER(Save)},
@@ -66,8 +66,8 @@ const HookSpec kHooks[] = {
     {"cTSNeighborhood_vf20", 0x4796e0, 32, 0xa85ccce9, ADAPTER(SaveLots)},
     {"cTSNeighborhood_vf19", 0x47a570, 32, 0xc5704b2e, ADAPTER(ResetLots)},
     {"cTSNeighborhood_vf26", 0x47aef0, 32, 0x77d0c30b, ADAPTER(RefreshLotFlags)},
-    {"cTSNeighborhood_vf38", 0x4743d0, 32, 0x10f8179f, ADAPTER(GetOrCreateMember2)},
-    {"cTSNeighborhood_vf39", 0x474830, 32, 0x12ffa346, ADAPTER(GetOrCreateMember3)},
+    {"cTSNeighborhood_vf38", 0x4743d0, 32, 0x10f8179f, ADAPTER(GetFamilyInventory)},
+    {"cTSNeighborhood_vf39", 0x474830, 32, 0x12ffa346, ADAPTER(GetSimInventory)},
     {"FUN_a04b8ff0", 0x4b8ff0, 32, 0xe80fd4c7, reinterpret_cast<void *>(&GetNeighborSyncTable)},
     {"FUN_a04b8fd0", 0x4b8fd0, 16, 0x7b45afee, reinterpret_cast<void *>(&GetNeighborSyncCount)},
     {"FUN_a04b8f80", 0x4b8f80, 32, 0x17c6e5c5, reinterpret_cast<void *>(&GetNeighborSyncEntry)},
@@ -90,6 +90,7 @@ const HookSpec kHooks[] = {
     {"cTSNeighborhood_vf35", 0x478ed0, 32, 0x1b7f3c25, ADAPTER(ValidateInventories)},
     {"cTSNeighborhood_vf17", 0x479cd0, 32, 0x2f990f92, ADAPTER(RunLotResetCommands)},
     {"cTSNeighborhood_vf66", 0x479de0, 32, 0x950a8a32, ADAPTER(DebugDrawFamilyArches)},
+    {"cTSNeighborhood_HighlightLot", 0x472e10, 32, 0xca707359, ADAPTER(HighlightLot)},
     {"cTSNeighborhood_vf8_5", 0x477d70, 32, 0x106e0962, ADAPTER(Import)},
 };
 REGISTER_HOOKS(kHooks);

@@ -40,10 +40,10 @@ public:
     // 6 (0xb317d5, ret 0xc): the first module whose code holds `address` and has a line for it: its file name copied into
     // `file`, the line into `line`.
     virtual bool FindLine(uint32_t address, cIGZString *file, int32_t *line) = 0;
-    // 7 (0xb31711, ret 8) / 8 (0xb31817, ret 8): the hit manager's slot 14 asked for `key` (an object and an offset); 7: the
-    // object's slot 3 (a base) plus the offset into `address`, unless the base is 0; 8: the object's slot 6 given `value`.
-    virtual bool HitManAddress(uint32_t key, uint32_t *address) = 0;
-    virtual bool HitManSet(uint32_t key, uint32_t value) = 0;
+    // 7 (0xb31711, ret 8) / 8 (0xb31817, ret 8): the hit manager asked for the track `id`: where its script starts, and the
+    // name of the script file it is in. False when no loaded file has the track (7: or the file has no bytes).
+    virtual bool GetTrackAddress(uint32_t id, const uint8_t **address) = 0;
+    virtual bool GetTrackFileName(uint32_t id, cIGZString &name) = 0;
     // 9 (0xb318de, ret 0xc): the ".HDB" file beside `path` (its drive and directory, its name, ".HDB") read line by line;
     // modules (named by the directory plus the SOURCEFILE name) get `base` and `size`. False when the file does not open.
     virtual bool LoadLineInfo(const cIGZString &path, uint32_t base, uint32_t size) = 0;
@@ -129,8 +129,8 @@ public:
     void AddModule(const cIGZString &name, uint32_t base, uint32_t size) override;
     bool FindLineAddress(const cIGZString &file, int32_t line, uint32_t *address) override;
     bool FindLine(uint32_t address, cIGZString *file, int32_t *line) override;
-    bool HitManAddress(uint32_t key, uint32_t *address) override;
-    bool HitManSet(uint32_t key, uint32_t value) override;
+    bool GetTrackAddress(uint32_t id, const uint8_t **address) override;
+    bool GetTrackFileName(uint32_t id, cIGZString &name) override;
     bool LoadLineInfo(const cIGZString &path, uint32_t base, uint32_t size) override;
     bool ReadSymbolFile(const cIGZString &path) override;
     void AddLine(int32_t line, int32_t offset) override;
@@ -147,11 +147,11 @@ public:
     HitDebugModules mModules;  // +0x24
     HitDebugModule *mCurrent;  // +0x2c the module AddLine adds to (the last added)
     ContentString mString30;   // +0x30 constructed and destroyed only
-    uint32_t mWord50;          // +0x50 0, never read
-    uint32_t mWord54;          // +0x54 0, never read
+    uint32_t mUnused50;        // +0x50 zeroed by the constructor (0xb31526), as the next; no method uses them
+    uint32_t mUnused54;        // +0x54
 };
 static_assert(sizeof(cHitDebugInfo) == cHitDebugInfo::kSize, "new 0x58 in the factory");
 static_assert(offsetof(cHitDebugInfo, mCount) == 0x20 && offsetof(cHitDebugInfo, mModules) == 0x24 &&
                   offsetof(cHitDebugInfo, mCurrent) == 0x2c && offsetof(cHitDebugInfo, mString30) == 0x30 &&
-                  offsetof(cHitDebugInfo, mWord50) == 0x50 && offsetof(cHitDebugInfo, mWord54) == 0x54,
+                  offsetof(cHitDebugInfo, mUnused50) == 0x50 && offsetof(cHitDebugInfo, mUnused54) == 0x54,
               "cHitDebugInfo layout");

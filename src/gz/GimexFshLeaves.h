@@ -12,7 +12,7 @@ namespace fsh {
 // 0x88374d: the bit offset of pixel (x, y) in a swizzled 16-bit image `width` pixels wide (callers shift it right 3).
 int32_t __cdecl Swizzle16Offset(uint32_t x, uint32_t y, int32_t width);
 // 0x8837a5 / 0x883bf0: the in-block permutation of 4-bit pixels (256 bytes in, 256 out), swizzled -> linear / linear ->
-// swizzled. 0x883851 / 0x883c9c: the same for 8-bit pixels. The tables are the image's (the permutations of 32 and 256).
+// swizzled. 0x883851 / 0x883c9c: the same for 8-bit pixels. The permutations are made at compile time.
 int32_t __cdecl UnswizzleNibbles(const uint8_t *in, uint8_t *out);
 int32_t __cdecl SwizzleNibbles(const uint8_t *in, uint8_t *out);
 int32_t __cdecl UnswizzleBytes(const uint8_t *in, uint8_t *out);

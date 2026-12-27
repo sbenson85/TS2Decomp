@@ -34,6 +34,8 @@ namespace ifaces {
 class cIGZPersistDBRecord;
 } // namespace ifaces
 
+class cGZPersistResourceFactory;
+
 namespace nGZSceneGraph {
 
 class cSceneGraphFactory;
@@ -69,6 +71,10 @@ public:
     ~cSceneGraphFactoryBase(); // the base destructor 0x9b6040: the lock
 
 protected:
+    // The part as the game's persist resource factory (gz/cGZPersistResourceFactory.h, the same layout): the factory's
+    // QueryInterface, counting and instance making are that class's bodies.
+    cGZPersistResourceFactory *PersistPart();
+
     uint32_t mRefCount;
     cRZCriticalSection mLock;
 };
@@ -139,10 +145,11 @@ struct cSceneGraphClassIds {
     static uint32_t __cdecl GeometryNode();        // 0xa425f0
     static uint32_t __cdecl IndexedMeshBuilder();  // 0xa80020
     static uint32_t __cdecl CompactorBuilder();    // 0xa839b0
+    static uint32_t __cdecl OptimizedGeometryBuilder(); // 0xa93f60
     static uint32_t __cdecl BoundingVolumeBuilder(); // 0xa85110
     static uint32_t __cdecl TangentSpaceBuilder(); // 0xa86c70
     static uint32_t __cdecl OldPart();             // 0xa8f2f0
-    static uint32_t __cdecl Unknown925d0();        // 0xa925d0
+    static uint32_t __cdecl AlphaSortBuilder();    // 0xa925d0 (cAlphaSortBuilder)
     static uint32_t __cdecl MaterialDefinition();  // 0xaadf80 (TXMT)
     static uint32_t __cdecl Texture();             // 0xab1660 (TXTR)
     static uint32_t __cdecl LevelOfDetail();       // 0xab1670 (LIFO)

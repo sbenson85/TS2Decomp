@@ -1,10 +1,9 @@
 // Differential tests for nGZSceneDBAnim::cIKChainConstProxy (primary vtable 0xe685a4, 51 slots) and for the thunks
 // of the cIKChain secondary subobject (vtable 0xe6376c) at slots 1 and 25.
 //
-// Proxy cases: each trial builds one random state three times. The original runs on the first side, ours on the
-// second (both through a copy of the vtable with the original slots), and ours through a copy in which the tested
-// slot, and slot 23 (the element address, which the functions call through the vtable), are routed to our code.
-// The element count (slot 47) and the element slots 15, 28 and 29 are fakes that record their calls by element
+// Proxy cases: each trial builds one random state three times. The original runs on the first side, over a copy of the
+// image's vtable; ours runs on the other two, over a copy of our class's compiler vtable, called directly on the second
+// and through the slot on the third (so a slot-order mistake calls the wrong function). The element count (slot 47) and the element slots 15, 28 and 29 are fakes that record their calls by element
 // index, so the sides see the same callees and the calls can be compared. Element objects are 43-byte records in a
 // block the proxy points at (+0x42); each starts with a vtable pointer to the fake element vtable and holds its
 // index at +4.
@@ -14,6 +13,8 @@
 #include "difftest.h"
 #include "game/vtable.h"
 #include "sg/cIKChain.h"
+#include "sg/cIKChainConstProxy.h"
+#include "shape.h"
 
 #include <array>
 #include <cstring>
@@ -23,7 +24,10 @@
 namespace {
 
 using Proxy = nGZSceneDBAnim::cIKChainConstProxy;
-using Sub = nGZSceneDBAnim::cIKChainSubobject;
+using Chain = nGZSceneDBAnim::cIKChain;
+using CA = nGZSceneDBAnim::cIKChainAdapters;
+constexpr uint32_t kProxyVTable = 0xe685a4;     // the image's table of the proxy
+constexpr uint32_t kChainFaceVTable = 0xe6376c; // the image's table of cIKChain's face
 
 constexpr int kSlots = 51;
 constexpr int kObjectSize = 0x100;
@@ -119,7 +123,7 @@ struct State {
     uint8_t holder[kHolderSize];
     uint8_t block[kBlockSize];
     int count;
-    int matchIndex; // -1, or an element index the IndexOf value is built from
+    int matchIndex; // -1, or an element index (up to count) the IndexOf value is built from
     uint32_t entry; // holder +0x48, read by EntryAddress
     uint32_t f2e;   // object +0x2e
     uint32_t f33;   // object +0x33
@@ -148,6 +152,8 @@ State RandomState(std::mt19937 &rng)
     for (auto &b : st.block) b = static_cast<uint8_t>(rng());
     st.count = static_cast<int>(rng() % (kMaxCount + 1));
     st.matchIndex = (st.count > 0 && rng() % 2) ? static_cast<int>(rng() % st.count) : -1;
+    // Sometimes the element just past the count (IndexOf must not look there: -1 all the same).
+    if (st.matchIndex < 0 && rng() % 3 == 0) st.matchIndex = st.count;
     st.entry = static_cast<uint32_t>(rng());
     // Small values for the compared fields and results, so the equal and not-equal paths both occur.
     st.f2e = rng() % 3 == 0 ? 1 : static_cast<uint32_t>(rng() % 6);
@@ -228,39 +234,41 @@ bool CanariesIntact(const Side &s)
     return true;
 }
 
-// The vtable copies: the original's slots with the peer fakes in slots 1 and 47, and a copy in which the tested
-// slot and slot 23 point at our code.
+// The vtable copies, the image's and our class's, each with the peer fakes in slots 1 and 47.
 struct Slots {
     const void *slots[kSlots];
 };
 
-Slots PlainProxySlots(const difftest::Context &ctx)
+Slots WithPeerFakes(const void *vtable)
 {
     Slots s{};
-    std::memcpy(s.slots, ctx.image.At(Proxy::kVTable), sizeof(s.slots));
+    std::memcpy(s.slots, vtable, sizeof(s.slots));
     s.slots[1] = Addr(&FakeAddRef);
     s.slots[47] = Addr(&FakeCount);
     return s;
 }
 
-Slots Routed(const Slots &plain, int slot, const void *fn)
+Slots OriginalSlots(const difftest::Context &ctx)
 {
-    Slots s = plain;
-    s.slots[23] = Addr(&Proxy::ElementAddress);
-    s.slots[slot] = fn;
-    return s;
+    return WithPeerFakes(ctx.image.At(kProxyVTable));
+}
+
+Slots OurSlots()
+{
+    static const uint32_t faces[] = {0};
+    return WithPeerFakes(shape::Ours<Proxy>(faces).face[0]);
 }
 
 // Runs the operation on the three sides, then compares the result, the recorded calls, the object and the canaries.
 template <typename Run>
-void CompareProxy(difftest::Context &ctx, const char *name, const State &st, const Slots &plain, const Slots &routed,
+void CompareProxy(difftest::Context &ctx, const char *name, const State &st, const Slots &original, const Slots &ours,
                   Run run)
 {
     static Side a, b, c;
     Side *sides[3] = {&a, &b, &c};
-    Build(a, st, plain.slots);
-    Build(b, st, plain.slots);
-    Build(c, st, routed.slots);
+    Build(a, st, original.slots);
+    Build(b, st, ours.slots);
+    Build(c, st, ours.slots);
 
     uint64_t result[3];
     std::vector<Event> events[3];
@@ -298,8 +306,7 @@ uint64_t OutCode(const Side &s)
 
 void CheckQueryInterface(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 0, Addr(&Proxy::QueryInterface));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(0xa331a0);
     static const uint32_t kIds[] = {1, 0x1d55b138u, 0x5b0aaa74u, 0x1d55b137u, 0x5b0aaa75u, 0x3db4f93cu,
                                     0xbb11a53eu, 0, 2};
@@ -308,13 +315,13 @@ void CheckQueryInterface(difftest::Context &ctx, std::mt19937 &rng, int trials)
         State st = RandomState(rng);
         const uint32_t riid = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : kIds[rng() % 9];
         const bool nullPpv = rng() % 5 == 0;
-        CompareProxy(ctx, "QueryInterface", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "QueryInterface", st, original, ours, [&](int which, Side &s) -> uint64_t {
             void **ppv = nullPpv ? nullptr : reinterpret_cast<void **>(&s.out);
             bool r;
             if (which == 0) {
                 r = orig(s.object, riid, ppv);
             } else if (which == 1) {
-                r = reinterpret_cast<Proxy *>(s.object)->QueryInterface(riid, ppv);
+                r = reinterpret_cast<Proxy *>(s.object)->Proxy::QueryInterface(riid, ppv);
             } else {
                 r = VirtualSlot<bool(__thiscall *)(void *, uint32_t, void **)>(s.object, 0)(s.object, riid, ppv);
             }
@@ -325,19 +332,18 @@ void CheckQueryInterface(difftest::Context &ctx, std::mt19937 &rng, int trials)
 
 void CheckElementAddress(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 23, Addr(&Proxy::ElementAddress));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(0xa33110);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         const uint32_t index = rng() % 4 == 0 ? static_cast<uint32_t>(rng()) : static_cast<uint32_t>(rng() % 64);
-        CompareProxy(ctx, "ElementAddress", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "ElementAddress", st, original, ours, [&](int which, Side &s) -> uint64_t {
             uint32_t r;
             if (which == 0) {
                 r = orig(s.object, index);
             } else if (which == 1) {
-                r = reinterpret_cast<Proxy *>(s.object)->ElementAddress(index);
+                r = shape::P(reinterpret_cast<Proxy *>(s.object)->Proxy::GetTargetAt(index));
             } else {
                 r = VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t)>(s.object, 23)(s.object, index);
             }
@@ -349,15 +355,14 @@ void CheckElementAddress(difftest::Context &ctx, std::mt19937 &rng, int trials)
 
 void CheckEntryAddress(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 25, Addr(&Proxy::EntryAddress));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0xa33030);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
-        CompareProxy(ctx, "EntryAddress", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "EntryAddress", st, original, ours, [&](int which, Side &s) -> uint64_t {
             if (which == 0) return orig(s.object);
-            if (which == 1) return reinterpret_cast<Proxy *>(s.object)->EntryAddress();
+            if (which == 1) return shape::P(reinterpret_cast<Proxy *>(s.object)->Proxy::GetOwner());
             return VirtualSlot<uint32_t(__thiscall *)(void *)>(s.object, 25)(s.object);
         });
     }
@@ -365,14 +370,13 @@ void CheckEntryAddress(difftest::Context &ctx, std::mt19937 &rng, int trials)
 
 void CheckIndexOf(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 46, Addr(&Proxy::IndexOf));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<int32_t(__thiscall *)(void *, uint32_t)>(0xa33140);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         const uint32_t random = static_cast<uint32_t>(rng());
-        CompareProxy(ctx, "IndexOf", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "IndexOf", st, original, ours, [&](int which, Side &s) -> uint64_t {
             // A value that element matchIndex returns, as this side's address; otherwise a random value.
             const uint32_t value = st.matchIndex >= 0
                                        ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s.block)) +
@@ -382,7 +386,8 @@ void CheckIndexOf(difftest::Context &ctx, std::mt19937 &rng, int trials)
             if (which == 0) {
                 r = static_cast<uint32_t>(orig(s.object, value));
             } else if (which == 1) {
-                r = static_cast<uint32_t>(reinterpret_cast<Proxy *>(s.object)->IndexOf(value));
+                auto *const target = reinterpret_cast<nGZSceneDBAnim::cIIKTarget *>(uintptr_t(value));
+                r = static_cast<uint32_t>(reinterpret_cast<Proxy *>(s.object)->Proxy::IndexOfTarget(target));
             } else {
                 r = VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t)>(s.object, 46)(s.object, value);
             }
@@ -393,8 +398,7 @@ void CheckIndexOf(difftest::Context &ctx, std::mt19937 &rng, int trials)
 
 void CheckFindTagged(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 48, Addr(&Proxy::FindTagged));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t, uint32_t)>(0xa332e0);
     static const uint32_t kTags[] = {kTagA, kTagB, 0, 1, 2};
 
@@ -402,12 +406,12 @@ void CheckFindTagged(difftest::Context &ctx, std::mt19937 &rng, int trials)
         State st = RandomState(rng);
         const uint32_t tag = rng() % 4 == 0 ? static_cast<uint32_t>(rng()) : kTags[rng() % 5];
         const uint32_t value = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : (rng() % 2 ? st.f2e : st.f3d);
-        CompareProxy(ctx, "FindTagged", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "FindTagged", st, original, ours, [&](int which, Side &s) -> uint64_t {
             bool r;
             if (which == 0) {
                 r = orig(s.object, value, tag);
             } else if (which == 1) {
-                r = reinterpret_cast<Proxy *>(s.object)->FindTagged(value, tag);
+                r = reinterpret_cast<Proxy *>(s.object)->Proxy::FindTagged(value, tag);
             } else {
                 r = VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t)>(s.object, 48)(s.object, value, tag);
             }
@@ -418,19 +422,18 @@ void CheckFindTagged(difftest::Context &ctx, std::mt19937 &rng, int trials)
 
 void CheckAnyElementAccepts(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 49, Addr(&Proxy::AnyElementAccepts));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t)>(0xa33350);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         const uint32_t value = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : (rng() % 2 ? st.f2e : static_cast<uint32_t>(rng() % 6));
-        CompareProxy(ctx, "AnyElementAccepts", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "AnyElementAccepts", st, original, ours, [&](int which, Side &s) -> uint64_t {
             bool r;
             if (which == 0) {
                 r = orig(s.object, value);
             } else if (which == 1) {
-                r = reinterpret_cast<Proxy *>(s.object)->AnyElementAccepts(value);
+                r = reinterpret_cast<Proxy *>(s.object)->Proxy::AnyTargetAccepts(value);
             } else {
                 r = VirtualSlot<bool(__thiscall *)(void *, uint32_t)>(s.object, 49)(s.object, value);
             }
@@ -441,19 +444,18 @@ void CheckAnyElementAccepts(difftest::Context &ctx, std::mt19937 &rng, int trial
 
 void CheckContainsValue(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
-    Slots plain = PlainProxySlots(ctx);
-    Slots routed = Routed(plain, 50, Addr(&Proxy::ContainsValue));
+    const Slots original = OriginalSlots(ctx), ours = OurSlots();
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t)>(0xa33090);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         const uint32_t value = rng() % 3 == 0 ? 1 : static_cast<uint32_t>(rng() % 7);
-        CompareProxy(ctx, "ContainsValue", st, plain, routed, [&](int which, Side &s) -> uint64_t {
+        CompareProxy(ctx, "ContainsValue", st, original, ours, [&](int which, Side &s) -> uint64_t {
             bool r;
             if (which == 0) {
                 r = orig(s.object, value);
             } else if (which == 1) {
-                r = reinterpret_cast<Proxy *>(s.object)->ContainsValue(value);
+                r = reinterpret_cast<Proxy *>(s.object)->Proxy::HasFlag(value);
             } else {
                 r = VirtualSlot<bool(__thiscall *)(void *, uint32_t)>(s.object, 50)(s.object, value);
             }
@@ -531,16 +533,19 @@ void CompareSub(difftest::Context &ctx, const char *name, const std::vector<uint
 Slots PlainSubSlots(const difftest::Context &ctx)
 {
     Slots s{};
-    std::memcpy(s.slots, ctx.image.At(Sub::kVTable), sizeof(s.slots));
+    std::memcpy(s.slots, ctx.image.At(kChainFaceVTable), sizeof(s.slots));
     return s;
 }
 
-void CheckIncrementWord(difftest::Context &ctx, std::mt19937 &rng, int trials)
+// Slot 1's body 0x9e7cc0 runs behind the image's vtordisp thunk 0x9e7cb0, so both sides are called with the face
+// already adjusted (subobject - vtordisp). The via-slot side reads our body from the routed vtable copy and makes
+// the thunk's adjustment itself.
+void CheckAddRef(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
     Slots plain = PlainSubSlots(ctx);
     Slots routed = plain;
-    routed.slots[1] = Addr(&Sub::IncrementWord);
-    auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x9e7cb0);
+    routed.slots[1] = Addr(&CA::AddRef);
+    auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x9e7cc0);
     static const int kDisps[3] = {0, 4, 8};
 
     for (int i = 0; i < trials; ++i) {
@@ -549,21 +554,23 @@ void CheckIncrementWord(difftest::Context &ctx, std::mt19937 &rng, int trials)
         const int disp = kDisps[rng() % 3];
         // Counters near the top of their range wrap the same way on both sides.
         if (rng() % 4 == 0) std::memset(bytes.data() + kRealOffset - 0x164, 0xFF, 4);
-        CompareSub(ctx, "IncrementWord", bytes, disp, plain, routed,
+        CompareSub(ctx, "AddRef", bytes, disp, plain, routed,
                    [&](int which, SubSide &s, int d) -> uint32_t {
                        void *sub = s.host + kRealOffset + d;
-                       if (which == 0) return orig(sub);
-                       if (which == 1) return reinterpret_cast<Sub *>(sub)->IncrementWord();
-                       return VirtualSlot<uint32_t(__thiscall *)(void *)>(sub, 1)(sub);
+                       void *face = s.host + kRealOffset;
+                       if (which == 0) return orig(face);
+                       if (which == 1) return CA::AddRef(face, nullptr);
+                       return VirtualSlot<uint32_t(__thiscall *)(void *)>(sub, 1)(face);
                    });
     }
 }
 
 void CheckGetWord0C(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
+    // Ours: the class's GetOwner on the object the thunk's adjusted `this` is the face of (the body is not hooked: its
+    // bytes are folded with an unrelated class's; our tables reach ours through our compiler's thunk, IKChain_Slots).
     Slots plain = PlainSubSlots(ctx);
     Slots routed = plain;
-    routed.slots[25] = Addr(&Sub::GetWord0C);
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x9e7cce);
     static const int kDisps[3] = {0, 4, 8};
 
@@ -574,8 +581,9 @@ void CheckGetWord0C(difftest::Context &ctx, std::mt19937 &rng, int trials)
         CompareSub(ctx, "GetWord0C", bytes, disp, plain, routed, [&](int which, SubSide &s, int d) -> uint32_t {
             void *sub = s.host + kRealOffset + d;
             if (which == 0) return orig(sub);
-            if (which == 1) return reinterpret_cast<Sub *>(sub)->GetWord0C();
-            return VirtualSlot<uint32_t(__thiscall *)(void *)>(sub, 25)(sub);
+            uint8_t *const face = static_cast<uint8_t *>(sub) - d;
+            Chain *const object = reinterpret_cast<Chain *>(face - Chain::kFaceOffset);
+            return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object->Chain::GetOwner()));
         });
     }
 }
@@ -624,10 +632,10 @@ DIFF_TEST(IKChain_ContainsValue, 0xa33090)
     CheckContainsValue(ctx, rng, 4000);
 }
 
-DIFF_TEST(IKChain_IncrementWord, 0x9e7cb0)
+DIFF_TEST(IKChain_AddRef, 0x9e7cc0)
 {
     std::mt19937 rng(0x1b01);
-    CheckIncrementWord(ctx, rng, 4000);
+    CheckAddRef(ctx, rng, 4000);
 }
 
 DIFF_TEST(IKChain_GetWord0C, 0x9e7cce)

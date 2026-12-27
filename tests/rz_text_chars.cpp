@@ -69,6 +69,31 @@ DIFF_TEST(RZTextChars_CharLength, 0x1b0545)
     }
 }
 
+DIFF_TEST(RZTextChars_PrevCharLength, 0x1b0759)
+{
+    CodePage page(1252);
+    using Fn = uint32_t(__cdecl *)(const void *, uint32_t, int32_t);
+    const auto original = ctx.Original<Fn>(0x1b0759);
+    std::mt19937 rng(31);
+    static const uint8_t kBytes[] = {0x00, 0x20, 0x41, 0x7f, 0x80, 0x81, 0x9f, 0xa0, 0xa1, 0xb0, 0xbf, 0xc0, 0xc2,
+                                     0xdf, 0xe0, 0xef, 0xf0, 0xfc, 0xfe, 0xff};
+    for (int i = 0; i < 60000; ++i) {
+        ++ctx.cases;
+        uint8_t buf[16];
+        for (uint8_t &b : buf) {
+            const unsigned r = rng() % 4;
+            b = r == 0 ? kBytes[rng() % sizeof(kBytes)]
+                       : (r == 1 ? static_cast<uint8_t>(0x80 + rng() % 0x40) : static_cast<uint8_t>(rng()));
+        }
+        const uint32_t maxUnits = rng() % 13;
+        const uint8_t *const end = buf + maxUnits;
+        *page.global = kSystemPages[rng() % 6];
+        const int32_t enc = kEncodings[rng() % (sizeof(kEncodings) / sizeof(kEncodings[0]))];
+        const uint32_t a = original(end, maxUnits, enc), b = RZText::PrevCharLength(end, maxUnits, enc);
+        if (a != b) ctx.Fail("PrevCharLength maxUnits %u enc %d: %u / %u", maxUnits, enc, a, b);
+    }
+}
+
 DIFF_TEST(RZTextChars_CharsLength, 0x1b0d66)
 {
     CodePage page(1252);

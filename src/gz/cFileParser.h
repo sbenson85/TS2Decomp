@@ -24,23 +24,7 @@
 
 class cRZFileName;
 
-// The directory watcher the file parser asks the COM framework for (class 0xe953da68, interface 0xe953da64; the game's
-// cGZPersistDirectoryWatcher, factory 0x9c15c0, vtable 0xe61184). Only the slots the file parser calls; named by that use.
-class cIGZPersistDirectoryWatcher : public cIGZUnknown {
-public:
-    static constexpr uint32_t kClassId = 0xe953da68;
-    static constexpr uint32_t kIID = 0xe953da64;
-
-    virtual void Slot3() = 0;                       // 3 (unused here)
-    virtual bool Init() = 0;                        // 4
-    virtual bool Shutdown() = 0;                    // 5 (0x9c1930)
-    virtual bool Start() = 0;                       // 6 (0x9c1970)
-    virtual void Slot7() = 0;                       // 7 (unused here)
-    virtual void SetTarget(cIGZMessageTarget2 *target) = 0; // 8 (0x9c1900, ret 4): a counted target
-    virtual void Slot9(uint32_t) = 0;               // 9 (0x3bdc80, ret 4; unused here)
-    // 10 (0x9c18b0, ret 0xc): the directory to watch, the change filter (here 0x18) and whether subdirectories count.
-    virtual void SetDirectory(cIGZString *directory, uint32_t filter, bool subtree) = 0;
-};
+#include "gz/cIGZPersistDirectoryWatcher.h"
 
 namespace nGZCommandParser {
 
@@ -51,7 +35,8 @@ class cIFileParser : public cIGZUnknown {
 public:
     virtual bool Init() = 0;     // 3 (0xb0dd30)
     virtual bool Shutdown() = 0; // 4 (0xb0df90)
-    // 5 (0xb0df30, ret 8): the parser to run the files through; `caseSensitive` goes to its slot 0 as the whole dword.
+    // 5 (0xb0df30, ret 8): the parser to run the files through; `caseSensitive` goes to its Initialise
+    // as the whole dword; cBaseParser::Initialise (0xb02880) reads only its low byte.
     virtual void SetParser(cIBaseParser *parser, uint32_t caseSensitive) = 0;
     // 6 (0xb0d5c0, ret 8): adds a file to the list (flags bit 0: it must run without errors; bit 1: watch its directory).
     virtual void AddFile(const char *path, uint32_t flags) = 0;
@@ -80,7 +65,7 @@ static_assert(sizeof(FileString) == 0x20, "FileString: a cRZString");
 // One file of the list (0x44 bytes).
 struct FileEntry {
     FileString path;     // +0x00 the path as given, made absolute unless it starts with letters and ":/"
-    FileString resolved; // +0x20 the source's name for it (its slot 7)
+    FileString resolved; // +0x20 the source's name for it (cIParserSource::CanonicalPath)
     bool required;       // +0x40 flags bit 0
 };
 static_assert(sizeof(FileEntry) == 0x44 && offsetof(FileEntry, required) == 0x40, "FileEntry layout");
@@ -119,8 +104,8 @@ class cFileParser : public cIFileParser, public cIGZMessageTarget2, public rz::c
 public:
     static constexpr uint32_t kVTable = 0xe7f9d0;        // the game's (11 slots)
     static constexpr uint32_t kTargetVTable = 0xe7fa00;  // cIGZMessageTarget2 face (4 slots)
-    static constexpr uint32_t kUnknownVTable = 0xe7fa14; // cRZUnknown face (6 slots)
-    static constexpr uint32_t kTargetFace = 4, kUnknownFace = 8;
+    static constexpr uint32_t kRZUnknownVTable = 0xe7fa14; // cRZUnknown face (6 slots)
+    static constexpr uint32_t kTargetFace = 4, kRZUnknownFace = 8;
     static constexpr uint32_t kClassId = 0x5cf9459a;     // the COM class the factory makes
     static constexpr uint32_t kInterfaceId = 0x1cf94583; // what QueryInterface answers itself
     static constexpr uint32_t kChangedMessage = 0x6ae76406; // a watcher's message: the files changed

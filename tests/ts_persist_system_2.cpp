@@ -6,17 +6,22 @@
 // each test fills with recording fakes of the right arity. The original runs on one world and ours on another
 // built from the same seed; the recorded calls (kind, object, arguments), the return value (as the caller reads
 // it) and every word of the world afterwards must match, with addresses normalised to ids.
+#include "gz_persist_resource_manager_ours.h"
 #include "difftest.h"
 #include "free_scope.h"
 #include "gz/cGZPersistResourceManager.h"
 #include "hook/hooks.h"
+#include "rz/PathFileOps.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSPersistDBRecord.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSPersistResourceKeyFilterIgnoreDuplicates.h"
 #include "ts_persist_system_shape.h"
 #include "shape.h"
+#include "vt_pairs.h"
+#include "rz/cRZVariant.h"
 #include "ts/ChangeRecordSet.h"
 #include "game/vtable.h"
 
@@ -520,7 +525,7 @@ PS_TEST(TSPersistSystem2_vf3, 0x1e0890)
     auto orig = ctx.Original<F>(0x1e0890);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf3", seed, &RouteSetup, [&](World &w) { return orig(w.primary, gKey, 1, 2, 3, seed); },
-                [&](World &w) { return psshape::Call(PS(vf3), As<uint8_t>(w, 0), gKey, 1, 2, 3, seed); });
+                [&](World &w) { return psshape::Call(PS(PrimaryGetResource), As<uint8_t>(w, 0), gKey, 1, 2, 3, seed); });
     }
 }
 
@@ -540,7 +545,7 @@ PS_TEST(TSPersistSystem2_vf4, 0x1e08e0)
     auto orig = ctx.Original<F>(0x1e08e0);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf4", seed, &RouteSetup, [&](World &w) { return uint32_t(orig(w.primary, gKey, 1, seed, 3, 4, 5)); },
-                [&](World &w) { return uint32_t(psshape::Call(PSX(vf4), As<uint8_t>(w, 0), gKey, 1, seed, 3, 4, 5)); });
+                [&](World &w) { return uint32_t(psshape::Call(PSX(GetResourceFromSegment), As<uint8_t>(w, 0), gKey, 1, seed, 3, 4, 5)); });
     }
 }
 
@@ -550,7 +555,7 @@ PS_TEST(TSPersistSystem2_vf5, 0x1e04a0)
     auto orig = ctx.Original<F>(0x1e04a0);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf5", seed, &RouteSetup, [&](World &w) { return uint32_t(orig(w.primary, gKey, seed, 2, 3, 4)); },
-                [&](World &w) { return uint32_t(psshape::Call(PSX(vf5), As<uint8_t>(w, 0), gKey, seed, 2, 3, 4)); });
+                [&](World &w) { return uint32_t(psshape::Call(PSX(GetPrivateResource), As<uint8_t>(w, 0), gKey, seed, 2, 3, 4)); });
     }
 }
 
@@ -560,7 +565,7 @@ PS_TEST(TSPersistSystem2_vf49, 0x1dfd00)
     auto orig = ctx.Original<F>(0x1dfd00);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf49", seed, nullptr, [&](World &w) { return uint32_t(orig(w.primary, seed, 5, 6)); },
-                [&](World &w) { return uint32_t(psshape::Call(PS(vf49), As<uint8_t>(w, 0), seed, 5, 6)); });
+                [&](World &w) { return uint32_t(psshape::Call(PS(FindCachedResource), As<uint8_t>(w, 0), seed, 5, 6)); });
     }
 }
 
@@ -571,7 +576,7 @@ PS_TEST(TSPersistSystem2_vf52, 0x1dd9d0)
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         uint32_t a6 = seed % 3 ? 0 : seed;
         Compare(ctx, "vf52", seed, &Vf52Setup, [&](World &w) { return uint32_t(orig(w.primary, seed, 2, 3, 4, 5, a6)); },
-                [&](World &w) { return uint32_t(psshape::Call(PS(vf52), As<uint8_t>(w, 0), seed, 2, 3, 4, 5, a6)); });
+                [&](World &w) { return uint32_t(psshape::Call(PS(LoadResource), As<uint8_t>(w, 0), seed, 2, 3, 4, 5, a6)); });
     }
 }
 
@@ -709,7 +714,7 @@ PS_TEST(TSPersistSystem2_vf168_70, 0x1de1e0)
     using F = uint8_t(__thiscall *)(void *, uint32_t, void **);
     using Count = uint32_t(__thiscall *)(void *);
     auto orig = ctx.Original<F>(0x1de1e0);
-    static const uint32_t kIds[] = {cTSPersistDBRecordObject::kIdITS, cTSPersistDBRecordObject::kIdIGZ, 1, 0, 0x12345678};
+    static const uint32_t kIds[] = {cTSPersistDBRecord::kIdTSRecord, cTSPersistDBRecord::kIdGZRecord, 1, 0, 0x12345678};
     alignas(8) static uint8_t dummy[0x300] = {};
     for (int round = 0; round < 4; ++round) {
         for (uint32_t riid : kIds) {
@@ -726,7 +731,7 @@ PS_TEST(TSPersistSystem2_vf168_70, 0x1de1e0)
                                       : psshape::Call(PSX(CreateRecord), dummy + 0xa8, riid, &out);
                 Seen s{r, out != kUnset, nullptr, 0};
                 if (s.written && out) {
-                    s.vtable = *static_cast<void **>(out);
+                    s.vtable = vtpair::ToGamePtr(*static_cast<void **>(out)); // ours as the game's pair
                     s.count = VirtualSlot<Count>(out, 1)(out);
                     VirtualSlot<Count>(out, 2)(out);
                     VirtualSlot<Count>(out, 2)(out);
@@ -780,7 +785,7 @@ template <int Kd> uint32_t __fastcall Block1(void *self, void *, uint32_t block)
     return gRet[Kd];
 }
 
-// Stands in for GetDirectorFrameworkObject (0x1ae18d) on both sides: the framework is fake object 10.
+// Stands in for GZCOM (0x1ae18d) on both sides: the framework is fake object 10.
 void *__cdecl FrameworkStandIn()
 {
     gTrace.push_back(0xf00d);
@@ -809,7 +814,7 @@ struct FrameworkPatches {
     CodePatch ours;
     explicit FrameworkPatches(difftest::Context &ctx)
         : original(ctx.image.At(0x1ae18d), reinterpret_cast<void *>(&FrameworkStandIn)),
-          ours(reinterpret_cast<void *>(&GetDirectorFrameworkObject), reinterpret_cast<void *>(&FrameworkStandIn))
+          ours(reinterpret_cast<void *>(&GZCOM), reinterpret_cast<void *>(&FrameworkStandIn))
     {
     }
 };
@@ -1077,12 +1082,13 @@ uint8_t __fastcall Slot69(void *self, void *, uint32_t a, uint32_t b, uint32_t c
     *status = gRet[Kd + 1];
     return ok;
 }
-// The record's target slot 19 receives a new UtilObjectB: its words are recorded and the block is freed.
+// The record's target slot 19 receives a new uint32 cRZVariant: its words are recorded and the block is freed.
 template <int Kd> uint32_t __fastcall TakeUtil(void *self, void *, const uint32_t *util)
 {
     Note(Kd, self);
     if (util) {
-        for (int i = 0; i < 5; ++i) Rec(util[i]);
+        Rec(vtpair::ToGame(util[0])); // the table word as the game's (a pair)
+        for (int i = 1; i < 5; ++i) Rec(util[i]);
         ::operator delete(const_cast<uint32_t *>(util));
     }
     return 0;
@@ -1357,7 +1363,7 @@ PS_TEST(TSPersistSystem2_vf168_16, 0x1e3b20)
     // The base vf14 is stood in for on both sides: the original's entry, and ours (verified on its own,
     // tests/gz_persist_resource_manager_write.cpp), which our vf168_16 now calls directly.
     CodePatch base(ctx.image.At(0x9b5610), reinterpret_cast<void *>(&BaseVf14StandIn));
-    CodePatch baseOurs(MemberAddress(&cGZPersistResourceManager::vf14), reinterpret_cast<void *>(&BaseVf14StandIn));
+    CodePatch baseOurs(OurManagerBody(14), reinterpret_cast<void *>(&BaseVf14StandIn));
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         bool nullA2 = seed % 2 == 0;
         Compare(ctx, "vf168_16", seed, &Vf16Setup,
@@ -1385,6 +1391,7 @@ PS_TEST(TSPersistSystem2_vf168_26, 0x1e2430)
     using F = void(__thiscall *)(void *, void *);
     auto orig = ctx.Original<F>(0x1e2430);
     CodePatch attr(ctx.image.At(0x1c3505), reinterpret_cast<void *>(&FileAttrStandIn));
+    CodePatch attrOurs(reinterpret_cast<void *>(&PathSetAttributes), reinterpret_cast<void *>(&FileAttrStandIn));
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf168_26", seed, &Vf26Setup,
                 [&](World &w) {
@@ -1481,7 +1488,11 @@ uint32_t __fastcall TakeFilter(void *self, void *, uint32_t a1, const uint8_t *f
     Rec(a1);
     uint32_t words[7];
     std::memcpy(words, filter, sizeof(words));
-    Rec(words[0]); // the game's vtable (the same address on both sides)
+    static const uint32_t kOurFilterVT = [] {
+        cTSPersistResourceKeyFilterIgnoreDuplicates sample;
+        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shape::VTableAt(&sample, 0)));
+    }();
+    Rec(words[0] == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xda62d4))) || words[0] == kOurFilterVT);
     Rec(words[1]);
     const auto *head = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(words[2]));
     Rec(head[0] == words[2] && head[1] == words[2] && head[2] == words[2]);
@@ -1528,7 +1539,7 @@ PS_TEST(TSPersistSystem2_vf19, 0x1df9b0)
                     return r;
                 },
                 [&](World &w) {
-                    uint32_t r = psshape::Call(PSX(vf19), As<uint8_t>(w, 0), seed, seed * 7);
+                    uint32_t r = psshape::Call(PSX(GetResourceKeyListOfType), As<uint8_t>(w, 0), seed, seed * 7);
                     freed();
                     return r;
                 });
@@ -1641,15 +1652,17 @@ uint32_t *__fastcall EntryStandIn(uint8_t *self, void *, uint32_t *result, const
     return result;
 }
 
-// 0x1f6de0 (thiscall entry value, a, b, c; ret 0xc): the value as an offset in obj[3], the arguments.
-void __fastcall RecordStandIn(uint8_t *self, void *, uint32_t a, uint32_t b, uint32_t c)
+// 0x1f6de0 (thiscall entry value, a, b, c; ret 0xc): logs the arguments (the entry pointer lives on each side's own map node).
+void __fastcall RecordStandIn(uint8_t *, void *, uint32_t a, uint32_t b, uint32_t c)
 {
     gTrace.push_back(0x6de0);
-    Rec(static_cast<uint32_t>(self - gWorld->obj[3]));
     Rec(a);
     Rec(b);
     Rec(c);
 }
+
+void *__cdecl HostNewForVf59(size_t n) { return ::operator new(n); }
+void __cdecl HostDeleteForVf59(void *p, size_t n) { ::operator delete(p, n); }
 
 void Vf59Setup(World &w, std::mt19937 &rng)
 {
@@ -1663,14 +1676,26 @@ PS_TEST(TSPersistSystem2_vf168_59, 0x1e4b40)
 {
     using F = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
     auto orig = ctx.Original<F>(0x1e4b40);
-    CodePatch entry(ctx.image.At(0x1d7970), reinterpret_cast<void *>(&EntryStandIn));
+    CodePatch gameNew(ctx.image.At(0x824632), reinterpret_cast<void *>(&HostNewForVf59));
+    CodePatch gameDel(ctx.image.At(0x824624), reinterpret_cast<void *>(&HostDeleteForVf59));
     CodePatch record(ctx.image.At(0x1f6de0), reinterpret_cast<void *>(&RecordStandIn));
     CodePatch recordOurs(shape::MemberCode(&ChangeRecordSet::Put), reinterpret_cast<void *>(&RecordStandIn));
+    using Map = std::unordered_map<uint32_t, ChangeRecordSet>;
     std::mt19937 args(59);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         uint32_t group = args(), a2 = args(), a3 = args();
+        auto run = [&](World &w, bool isOurs) {
+            auto *map = ::new (w.primary + 0x20c) Map();
+            if (!isOurs) orig(Sub(w, 0xa8), group, a2, a3);
+            else psshape::Call(PSX(NoteResourceChange), As<uint8_t>(w, 0xa8), group, a2, a3);
+            Rec(static_cast<uint32_t>(map->size()));
+            for (const auto &kv : *map) Rec(kv.first);
+            map->~Map();
+            std::memset(w.primary + 0x20c, 0, sizeof(Map));
+            return 0u;
+        };
         Compare(ctx, "vf168_59", seed, &Vf59Setup,
-                [&](World &w) { orig(Sub(w, 0xa8), group, a2, a3); return 0u; },
-                [&](World &w) { psshape::Call(PSX(NoteResourceChange), As<uint8_t>(w, 0xa8), group, a2, a3); return 0u; });
+                [&](World &w) { return run(w, false); },
+                [&](World &w) { return run(w, true); });
     }
 }

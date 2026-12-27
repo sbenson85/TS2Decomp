@@ -12,12 +12,14 @@
 //   - each holder: a light (slot 50 notes its id and whether it was given the item, fills eight drawn parameters; slot
 //     42 a modulator's colour (2 arguments) or, at nibble 4, a depth range (none)), a node (slot 54) and 17 drawn words;
 //   - the detail object in its cell (0x10f9028; slots 45..47 note and give a matrix and two vectors) and the light
-//     direction 0x106f428;
-//   - the placements: a drawn rigid, given as it is or copied into the caller's scratch.
+//     direction 0x106f428 (varied although xrefs.py shows the game only reads it, image {0, 0, 1}: the sources' arithmetic
+//     is compared on other vectors; put back after);
+//   - the placements: a drawn rigid, written into the caller's buffer.
 // The real matrix helpers (0x19c0e0, 0x19c1c0, 0x1a5eb0, 0x1a6410, 0x1a7200, 0x19c800) run on both sides; the frame
 // helpers, QuaternionToMatrix and GetDetailObject are the image's on one side and ours on the other.
 // Compared: every fake call in order, then the whole destination (1024 words, filled with a pattern first).
 #include "difftest.h"
+#include "vt_pairs.h"
 
 #include "sg/ShaderConstantSources.h"
 
@@ -101,15 +103,14 @@ const BoneSet *__fastcall BoneGet(Fake *self, void *, uint32_t set)
     return &gBoneSet;
 }
 
-// Placements (slot 54) of the event source and the nodes: a drawn rigid, or a copy of it in the scratch.
-uint32_t gPlacementMode[300];
-const void *__fastcall GetPlacement(Fake *self, void *, float *scratch)
+// Placements (slot 54, GetWorldTransform) of the event source and the nodes: the drawn rigid, written into the caller's
+// buffer, which is answered. Slot 54 returns the transform by value, so an answer elsewhere with the buffer left unset
+// is not a state the game has.
+const void *__fastcall GetPlacement(Fake *self, void *, float *out)
 {
     Note({54, self->id});
-    const float *const rigid = gRigids[self->id % 4];
-    if (gPlacementMode[self->id % 300] == 0) return rigid;
-    std::memcpy(scratch, rigid, sizeof gRigids[0]);
-    return scratch;
+    std::memcpy(out, gRigids[self->id % 4], 7 * sizeof(float));
+    return out;
 }
 
 // The event source (slot 10): notes the event's vtable (an RVA), its words and the question; fills its four floats.
@@ -119,7 +120,7 @@ Fake gEventSource{gEventVTable, 0xe0};
 Fake *gEventHolder = &gEventSource;
 void __fastcall GetEvent(Fake *self, void *, uint32_t *event, uint32_t type, int32_t index)
 {
-    Note({10, self->id, event[0] - static_cast<uint32_t>(gImageBase), event[1], event[2], event[3], event[4], type,
+    Note({10, self->id, uint32_t(vtpair::IsTable(event[0], 0xdb07d4)), event[1], event[2], event[3], event[4], type,
           static_cast<uint32_t>(index)});
     std::memcpy(event + 1, gEventOut, sizeof gEventOut);
 }
@@ -266,7 +267,7 @@ void BuildWorld(std::mt19937 &rng, const Binding &b)
     for (float &f : gScalars) f = PickFloat(rng);
     for (auto &r : gRigids)
         for (float &f : r) f = PickTame(rng);
-    for (uint32_t &m : gPlacementMode) m = rng() % 2;
+    for (int i = 0; i < 300; ++i) rng(); // keeps the later draws where they were
     for (int32_t &i : gBoneIndices) i = static_cast<int32_t>(rng() % 16);
     gBoneSet.indices = gBoneIndices;
     for (float &f : gEventOut) f = PickFloat(rng);
@@ -343,7 +344,7 @@ constexpr uint32_t kDstWords = 1024;
 uint32_t gDst[kDstWords];
 
 template <class T>
-using Fill = void(__cdecl *)(T *, const Binding *, const cShaderApplyContext *, const cShaderApplyItem *);
+using Fill = void(__cdecl *)(T *, const Binding *, const cGeometryRenderContext *, const ShaderFrame *);
 
 template <class T>
 void CheckFill(difftest::Context &ctx, const char *name, unsigned seeds, Fill<T> original, Fill<T> ours)
@@ -382,8 +383,8 @@ void CheckFill(difftest::Context &ctx, const char *name, unsigned seeds, Fill<T>
                           side == 0 ? "original" : "ours");
             ctx.Mark(mark);
             (side == 0 ? original : ours)(reinterpret_cast<T *>(gDst), &b,
-                                          reinterpret_cast<const cShaderApplyContext *>(gContext[0]),
-                                          reinterpret_cast<const cShaderApplyItem *>(gItem));
+                                          reinterpret_cast<const cGeometryRenderContext *>(gContext[0]),
+                                          reinterpret_cast<const ShaderFrame *>(gItem));
             gLog.insert(gLog.end(), gDst, gDst + kDstWords);
             logs[side] = gLog;
         }

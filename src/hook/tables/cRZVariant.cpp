@@ -2,8 +2,8 @@
 #include "rz/cRZVariant.h"
 
 // Standalone shape (docs/standalone-shape.md): the constructors, destructor and assignment build or destroy our class, so
-// the variants the game makes carry our vtable. The game's vtable 0xe6180c is still installed by the uint32 constructor
-// 0x9c7b3d (UtilObjectB::Construct's hook, another group's), so every unique slot body is hooked to an adapter too.
+// the variants the game makes carry our vtable. Every unique slot body is hooked to an adapter too, for any variant still
+// built by original code with the game's vtable 0xe6180c (an inlined constructor in an unconverted caller).
 // Not hooked: the 5-byte jmp stubs of slots 12 ... 63 (thunks; they jump to the hooked helpers), the folded getters
 // (0x149cf0, 0x148260, 0x1458b0, 0x18ea60, 0x4db550, 0x147a30, 0x559920) and 0x9c862b (4 bytes).
 namespace {
@@ -21,6 +21,7 @@ const HookSpec kHooks[] = {
     {"cRZVariant_ConstructSint16", 0x9c7abe, 32, 0x43e70e39, reinterpret_cast<void *>(&A::ConstructSint16)},
     {"cRZVariant_ConstructUint16", 0x9c7aea, 32, 0xc441c57a, reinterpret_cast<void *>(&A::ConstructUint16)},
     {"cRZVariant_ConstructSint32", 0x9c7b16, 32, 0x7180684d, reinterpret_cast<void *>(&A::ConstructSint32)},
+    {"cRZVariant_ConstructUint32", 0x9c7b3d, 32, 0x66a80c8d, const_cast<uint8_t *>(&cRZVariant_ConstructorUint32)},
     {"cRZVariant_ConstructFloat32", 0x9c7b64, 32, 0x3dfc49c4, reinterpret_cast<void *>(&A::ConstructFloat32)},
     {"cRZVariant_ConstructFloat64", 0x9c7b8f, 32, 0xff0698aa, reinterpret_cast<void *>(&A::ConstructFloat64)},
     {"cRZVariant_ConstructUnknown", 0x9c7bb6, 32, 0x149df24b, reinterpret_cast<void *>(&A::ConstructUnknown)},
@@ -135,6 +136,23 @@ const HookSpec kHooks[] = {
     {"cRZVariant_IsTrueText", 0x9c9169, 32, 0xa2d89a69, reinterpret_cast<void *>(&cRZVariant::IsTrueText)},
     {"cRZVariant_ParsePointer", 0x9c91b3, 29, 0x102f6625, reinterpret_cast<void *>(&cRZVariant::ParsePointer)},
     {"cRZVariant_FormatPointer", 0x9c9152, 23, 0x8e3b9aa1, reinterpret_cast<void *>(&cRZVariant::FormatPointer)},
+    // ToString's array formatters (__cdecl), one per element type
+    {"cRZVariant_FormatUint8s", 0x9c7824, 32, 0xbd9ac7dd,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<uint8_t, uint32_t>)},
+    {"cRZVariant_FormatSint8s", 0x9c77b6, 32, 0x9af6b0ee,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<int8_t, int32_t>)},
+    {"cRZVariant_FormatUint16s", 0x9c7900, 32, 0x1cc7a94d,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<uint16_t, uint32_t>)},
+    {"cRZVariant_FormatSint16s", 0x9c7892, 32, 0xd7f85c13,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<int16_t, int32_t>)},
+    {"cRZVariant_FormatUint32s", 0x9c796e, 32, 0xee4e73fa,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<uint32_t, uint32_t>)},
+    {"cRZVariant_FormatUint64s", 0x9c7746, 32, 0x39520cbe,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<uint64_t, uint64_t>)},
+    {"cRZVariant_FormatFloat32s", 0x9c7659, 32, 0x3d6e860c,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<float, double>)},
+    {"cRZVariant_FormatFloat64s", 0x9c76d1, 32, 0xff24c364,
+     reinterpret_cast<void *>(&cRZVariant::FormatElements<double, double>)},
 };
 REGISTER_HOOKS(kHooks);
 

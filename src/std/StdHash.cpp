@@ -44,12 +44,6 @@ bool SameBytes(const StdHashNode *node, const void *key, size_t size)
     return std::memcmp(NodeKey(node), key, size) == 0;
 }
 
-// A std::string stored in the node at `offset` (MSVC layout: buffer, size, capacity).
-bool SameString(const StdHashNode *node, size_t offset, const std::string &key)
-{
-    return *reinterpret_cast<const std::string *>(reinterpret_cast<const uint8_t *>(node) + offset) == key;
-}
-
 } // namespace
 
 StdHashFindResult *StdHashTable::Find32(StdHashFindResult *out, const void *key, uint32_t hash)
@@ -72,10 +66,12 @@ StdHashFindResult *StdHashTable::Find128(StdHashFindResult *out, const void *key
     return FindInBucket(this, out, hash, [key](const StdHashNode *n) { return SameBytes(n, key, 16); });
 }
 
-StdHashFindResult *StdHashTable::FindStringAt12(StdHashFindResult *out, const void *key, uint32_t hash)
+StdHashFindResult *StdHashTable::FindString(StdHashFindResult *out, const cRZString *key, uint32_t hash)
 {
-    const auto &search = *reinterpret_cast<const std::string *>(static_cast<const uint8_t *>(key) + 4);
-    return FindInBucket(this, out, hash, [&search](const StdHashNode *n) { return SameString(n, 0xc, search); });
+    const std::string &search = key->mString;
+    return FindInBucket(this, out, hash, [&search](const StdHashNode *n) {
+        return static_cast<const StdHashStringNode *>(n)->mKey.mString == search;
+    });
 }
 
 StdHashFindResult *StdHashTable::FindCString(StdHashFindResult *out, const void *key, uint32_t hash)

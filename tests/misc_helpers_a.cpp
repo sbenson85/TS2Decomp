@@ -1,8 +1,9 @@
 // Differential tests for the helpers in src/rz/MiscHelpersA.h.
 //
-// cRZStd::Construct (0x1bf920) reads one global byte (RVA 0xff246c); both sides see the same value
-// and the test sweeps it. The vtable stubs and the constructor of the unidentified class are
-// compared on the whole object, with the bytes around it filled with a pattern.
+// cRZStd's constructor (0x1bf920) reads one global byte (RVA 0xff246c); both sides see the same value
+// and the test sweeps it. It and cTSAudioAmbienceGlobalPrimitiveBase's constructor and destructor are
+// compared on the whole object, with the bytes around it filled with a pattern; the table word is a
+// vtable pair (ours stores our compiler's table, tests/vt_pairs.cpp).
 //
 // The service helpers (0x18de70, 0xb41750) use the service object in game global 0x10c9378, which
 // the tests point at a fake whose slot 5 hands out a fake held object. Every fake vtable slot
@@ -15,13 +16,22 @@
 // test compares the release order, the walk and the return value.
 #include "difftest.h"
 #include "rz/MiscHelpersA.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
 #include <cstring>
 #include <new>
 #include <random>
+#include <optional>
+#include <utility>
 #include <vector>
+
+// The hooked entries under their C names (src/rz/MiscHelpersA*.cpp).
+extern "C" const uint8_t AN_cRZStd_Constructor;
+extern "C" const uint8_t AN_cTSAudioAmbienceGlobalPrimitiveBase_Constructor;
+extern "C" const uint8_t AN_cTSAudioAmbienceGlobalPrimitiveBase_Destructor;
+extern "C" const uint8_t AN_cTSAudioAmbienceGlobalPrimitiveBase_QueryInterface;
 
 namespace {
 
@@ -155,7 +165,9 @@ TreeNodeMapped *BuildTree(std::mt19937 &gen, int count, int &nextIndex)
 
 DIFF_TEST(cRZStd_Construct, 0x1bf920)
 {
+    // Ours through its hooked entry (the constructor under its C name), so the returned this is compared too.
     auto orig = ctx.Original<CtorCRZStd>(0x1bf920);
+    auto ours = reinterpret_cast<CtorCRZStd>(const_cast<uint8_t *>(&AN_cRZStd_Constructor));
     uint8_t *flagByte = ctx.image.At<uint8_t>(0xff246c);
     uint8_t savedFlag = *flagByte;
     const uint8_t flagValues[] = {0, 1, 0x80};
@@ -166,50 +178,162 @@ DIFF_TEST(cRZStd_Construct, 0x1bf920)
             for (int round = 0; round < 3; ++round) {
                 uint32_t mode32 = round == 0 ? mode : (mode | (gen() & 0xfffff000u));
                 uint32_t first = gen(), second = gen();
-                uint32_t oldFlags = round == 0 ? 0u : gen();
-                cRZStd a{}, b{};
-                a.mFlags = b.mFlags = oldFlags;
-                void *retA = orig(&a, mode32, first, second);
-                cRZStd *retB = b.Construct(mode32, first, second);
+                alignas(cRZStd) uint8_t a[sizeof(cRZStd)], b[sizeof(cRZStd)];
+                FillPattern(a, round == 0 ? 0u : gen());
+                std::memcpy(b, a, sizeof(a));
+                void *retA = orig(a, mode32, first, second);
+                void *retB = ours(b, mode32, first, second);
                 ++ctx.cases;
-                if (retA != &a || retB != &b || std::memcmp(&a, &b, sizeof(a)) != 0)
-                    ctx.Fail("Construct(flag %u, mode 0x%x, old 0x%x): original flags 0x%x, ours 0x%x", flag, mode32,
-                             oldFlags, a.mFlags, b.mFlags);
+                if (retA != a || retB != b || !vtpair::SameBytes(a, b, sizeof(a)))
+                    ctx.Fail("constructor(flag %u, mode 0x%x): original flags 0x%x, ours 0x%x (first diff at %zu)", flag,
+                             mode32, reinterpret_cast<cRZStd *>(a)->mFlags, reinterpret_cast<cRZStd *>(b)->mFlags,
+                             vtpair::FirstDiffBytes(a, b, sizeof(a)));
             }
         }
     }
     *flagByte = savedFlag;
 }
 
-DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_Construct, 0x2439f4)
+namespace {
+
+// cTSAudioAmbienceGlobalPrimitiveBase is abstract (slot 7), so ours is reached the way the image's callers reach it:
+// through the hooked entries (src/rz/MiscHelpersA*.cpp's C names) and our table's slots.
+using PrimitiveCtor = void *(__thiscall *)(void *, uint32_t);
+using PrimitiveDtor = void(__thiscall *)(void *);
+using PrimitiveQuery = bool(__thiscall *)(void *, uint32_t, void **);
+PrimitiveCtor OurPrimitiveCtor() { return reinterpret_cast<PrimitiveCtor>(const_cast<uint8_t *>(&AN_cTSAudioAmbienceGlobalPrimitiveBase_Constructor)); }
+
+// The slot `index` of the table an object holds (the image's on the original side, ours on ours).
+template <typename Fn> Fn SlotOf(const void *object, unsigned index)
 {
-    auto orig = ctx.Original<void(__thiscall *)(void *)>(0x2439f4);
-    for (uint32_t seed = 0; seed < 8; ++seed) {
-        uint8_t a[16], b[16];
+    void *const *table;
+    std::memcpy(&table, object, sizeof(table));
+    return reinterpret_cast<Fn>(table[index]);
+}
+
+// Slot 8 (the deleting destructor) while a test patches it: who was deleted, with which flags.
+std::vector<std::pair<const void *, uint32_t>> gDeleted;
+void *__fastcall RecordDelete(void *self, void *, uint32_t flags)
+{
+    gDeleted.push_back({self, flags});
+    return self;
+}
+
+} // namespace
+
+DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_Constructor, 0x2439de)
+{
+    auto orig = ctx.Original<PrimitiveCtor>(0x2439de);
+    std::mt19937 gen(2439);
+    for (uint32_t seed = 0; seed < 500; ++seed) {
+        uint32_t id = seed == 0 ? 0 : gen();
+        alignas(4) uint8_t a[16], b[16];
         FillPattern(a, seed);
         std::memcpy(b, a, sizeof(a));
-        orig(a);
-        reinterpret_cast<cTSAudioAmbienceGlobalPrimitiveBase *>(b)->Construct();
+        void *retA = orig(a, id);
+        void *retB = OurPrimitiveCtor()(b, id);
         ++ctx.cases;
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("base constructor stub differs (seed %u)", seed);
+        if (retA != a || retB != b || !vtpair::SameBytes(a, b, sizeof(a)))
+            ctx.Fail("constructor(0x%08x) differs at byte %zu (seed %u)", id, vtpair::FirstDiffBytes(a, b, sizeof(a)), seed);
     }
 }
 
-DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_ConstructWithArg, 0x2439de)
+DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_Destructor, 0x2439f4)
 {
-    auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x2439de);
-    std::mt19937 gen(2439);
-    for (uint32_t seed = 0; seed < 500; ++seed) {
-        uint32_t arg = seed == 0 ? 0 : gen();
-        uint8_t a[16], b[16];
+    // The base destructor stores the base's table and touches nothing else (a derived destructor calls it last).
+    auto orig = ctx.Original<PrimitiveDtor>(0x2439f4);
+    auto ours = reinterpret_cast<PrimitiveDtor>(const_cast<uint8_t *>(&AN_cTSAudioAmbienceGlobalPrimitiveBase_Destructor));
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        alignas(4) uint8_t a[16], b[16];
         FillPattern(a, seed);
         std::memcpy(b, a, sizeof(a));
-        void *retA = orig(a, arg);
-        void *retB = reinterpret_cast<cTSAudioAmbienceGlobalPrimitiveBase *>(b)->ConstructWithArg(arg);
+        orig(a);
+        ours(b);
         ++ctx.cases;
-        if (retA != a || retB != b || std::memcmp(a, b, sizeof(a)) != 0)
-            ctx.Fail("constructor(0x%08x) differs (seed %u)", arg, seed);
+        if (vtpair::WordAt(a) != uint32_t(reinterpret_cast<uintptr_t>(ctx.image.At(cTSAudioAmbienceGlobalPrimitiveBase::kVTable))) ||
+            !vtpair::SameBytes(a, b, sizeof(a)))
+            ctx.Fail("destructor differs at byte %zu (seed %u)", vtpair::FirstDiffBytes(a, b, sizeof(a)), seed);
     }
+}
+
+DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_QueryInterface, 0x243a1a)
+{
+    auto orig = ctx.Original<PrimitiveQuery>(0x243a1a);
+    auto ours = reinterpret_cast<PrimitiveQuery>(const_cast<uint8_t *>(&AN_cTSAudioAmbienceGlobalPrimitiveBase_QueryInterface));
+    auto ctor = ctx.Original<PrimitiveCtor>(0x2439de);
+    const uint32_t iids[] = {1, 0xcbba8c73, 0xebbaa07d, 0, 2, 0xcbba8c72, 0xebbaa07c, 0xebbaa07e, 0x0b8db1d8, 0xffffffff};
+    std::mt19937 gen(0x243a1a);
+    for (uint32_t i = 0; i < 400; ++i) {
+        const uint32_t iid = i < 10 ? iids[i] : (gen() % 2 ? iids[gen() % 10] : gen());
+        // Both on objects the original constructor built (the image's table: AddRef is the image's slot 1 on both).
+        alignas(4) uint8_t a[16], b[16];
+        ctor(a, gen());
+        const uint32_t count = gen() % 4;
+        std::memcpy(a + 4, &count, 4);
+        std::memcpy(b, a, sizeof(a));
+        void *const sentinel = reinterpret_cast<void *>(uintptr_t(0x5e5e5e5e));
+        void *outA = sentinel, *outB = sentinel;
+        const bool ra = orig(a, iid, &outA);
+        const bool rb = ours(b, iid, &outB);
+        ++ctx.cases;
+        if (ra != rb || (outA == sentinel) != (outB == sentinel) || (outA != sentinel && (outA != a || outB != b)) ||
+            std::memcmp(a, b, sizeof(a)) != 0)
+            ctx.Fail("QueryInterface(0x%08x): %d/%d, out %p/%p (objects %p/%p)", iid, ra, rb, outA, outB, a, b);
+    }
+}
+
+DIFF_TEST(cTSAudioAmbienceGlobalPrimitiveBase_Slots, 0x2439de)
+{
+    // Every slot but 7 (pure) through each side's table: the original's object holds the image's table (its shared
+    // bodies), ours ours. Release to zero deletes through slot 8, patched on both tables to record the call.
+    auto orig = ctx.Original<PrimitiveCtor>(0x2439de);
+    void **image = ctx.image.At<void *>(cTSAudioAmbienceGlobalPrimitiveBase::kVTable);
+    DWORD old;
+    VirtualProtect(image + 8, 4, PAGE_READWRITE, &old);
+    void *const savedDelete = image[8];
+    image[8] = reinterpret_cast<void *>(&RecordDelete);
+    {
+        vtpair::MirrorSlots ourDelete(cTSAudioAmbienceGlobalPrimitiveBase::kVTable, image, {8});
+        std::mt19937 gen(0xdaddbc);
+        for (uint32_t i = 0; i < 300; ++i) {
+            alignas(4) uint8_t a[16], b[16];
+            FillPattern(a, i);
+            std::memcpy(b, a, sizeof(a));
+            const uint32_t id = gen();
+            orig(a, id);
+            OurPrimitiveCtor()(b, id);
+            ++ctx.cases;
+            if (!vtpair::SameBytes(a, b, sizeof(a)) ||
+                vtpair::WordAt(b) != uint32_t(reinterpret_cast<uintptr_t>(cTSAudioAmbienceGlobalPrimitiveBase::OwnVTable())))
+                ctx.Fail("constructed objects differ (case %u)", i);
+            const uint32_t addRefs = 1 + gen() % 4; // the count starts at 0: the first AddRef is the creator's
+            std::vector<uint32_t> ra, rb;
+            for (uint32_t k = 0; k < addRefs; ++k) {
+                ra.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(a, 1)(a));
+                rb.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(b, 1)(b));
+            }
+            ra.push_back(SlotOf<bool(__thiscall *)(void *)>(a, 3)(a));
+            rb.push_back(SlotOf<bool(__thiscall *)(void *)>(b, 3)(b));
+            ra.push_back(SlotOf<bool(__thiscall *)(void *)>(a, 4)(a));
+            rb.push_back(SlotOf<bool(__thiscall *)(void *)>(b, 4)(b));
+            ra.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(a, 5)(a));
+            rb.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(b, 5)(b));
+            const uint32_t seconds = gen();
+            SlotOf<void(__thiscall *)(void *, uint32_t)>(a, 6)(a, seconds);
+            SlotOf<void(__thiscall *)(void *, uint32_t)>(b, 6)(b, seconds);
+            gDeleted.clear();
+            for (uint32_t k = 0; k < addRefs; ++k) ra.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(a, 2)(a));
+            const auto deletedA = gDeleted;
+            gDeleted.clear();
+            for (uint32_t k = 0; k < addRefs; ++k) rb.push_back(SlotOf<uint32_t(__thiscall *)(void *)>(b, 2)(b));
+            const auto deletedB = gDeleted;
+            ++ctx.cases;
+            if (ra != rb || !vtpair::SameBytes(a, b, sizeof(a)) || deletedA.size() != 1 || deletedB.size() != 1 ||
+                deletedA[0].first != a || deletedB[0].first != b || deletedA[0].second != deletedB[0].second)
+                ctx.Fail("slots differ (case %u, %u AddRefs): deletes %zu/%zu", i, addRefs, deletedA.size(), deletedB.size());
+        }
+    }
+    image[8] = savedDelete;
 }
 
 DIFF_TEST(TreeEraser_EraseSubtree, 0x1fc790)
@@ -265,7 +389,7 @@ DIFF_TEST(QueryServiceValue, 0x18de70)
             SetService(ctx, &gService);
             gHeldResult = result;
             gCalls.clear();
-            void *b = QueryServiceValue(arg);
+            const char *b = QueryServiceValue(static_cast<long>(arg));
             ++ctx.cases;
             if (a != reinterpret_cast<uintptr_t>(b) || !SameCalls(callsA, gCalls))
                 ctx.Fail("QueryServiceValue(0x%08x) result 0x%x: original 0x%x (%zu calls), ours %p (%zu calls)", arg,
@@ -292,7 +416,7 @@ std::vector<LogLine> gLogLines;
 
 void __cdecl RecordLogLine(cRZStd *self, const char *category, uint32_t number, const char *format, void *value)
 {
-    gLogLines.push_back({self->mFlags, self->mFirst, self->mSecond, nullptr, category, number, format, value});
+    gLogLines.push_back({self->mFlags, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self->mFile)), self->mLine, nullptr, category, number, format, value});
 }
 
 // Slot 2 of cRZStd's vtable (0xda3e6c) points at RecordLogLine while alive. The real slot formats
@@ -306,8 +430,10 @@ struct LogSlotPatch {
         VirtualProtect(slot, 4, PAGE_READWRITE, &old);
         saved = *slot;
         *slot = reinterpret_cast<void *>(&RecordLogLine);
+        ourSlot.emplace(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), std::initializer_list<unsigned>{2});
     }
     ~LogSlotPatch() { *slot = saved; }
+    std::optional<vtpair::MirrorSlots> ourSlot; // our cRZStd objects reach the same slot 2 through our table
 };
 
 bool SameLines(const std::vector<LogLine> &a, const std::vector<LogLine> &b)
@@ -342,7 +468,7 @@ DIFF_TEST(LogD3DError, 0x18def0)
             gHeldResult = result;
             gCalls.clear();
             gLogLines.clear();
-            LogD3DError(code, first, second);
+            LogD3DError(static_cast<long>(code), reinterpret_cast<const char *>(uintptr_t(first)), second);
             ++ctx.cases;
             if (linesA.size() != 1 || !SameCalls(callsA, gCalls) || !SameLines(linesA, gLogLines))
                 ctx.Fail("LogD3DError(0x%08x, 0x%08x, 0x%08x): original %zu lines (%zu calls), ours %zu (%zu calls)", code,
@@ -367,7 +493,7 @@ DIFF_TEST(ServiceCallWithHeld, 0xb41750)
 
         SetService(ctx, &gService);
         gCalls.clear();
-        ServiceCallWithHeld(arg1, arg2);
+        ServiceCallWithHeld(reinterpret_cast<const void *>(static_cast<uintptr_t>(arg1)), arg2);
         ++ctx.cases;
         if (!SameCalls(callsA, gCalls))
             ctx.Fail("ServiceCallWithHeld(0x%08x, 0x%08x): original %zu calls, ours %zu", arg1, arg2, callsA.size(),

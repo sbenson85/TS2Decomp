@@ -249,7 +249,7 @@ cPersistTypeInfo cTangentSpaceBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cTangentSpaceBuilder");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -263,7 +263,7 @@ void cTangentSpaceBuilder::Write(ifaces::cIGZPersistWriter *writer)
     if (info.mName) info.mName->Release();
     cGeometryBuilder::Write(writer);
     writer->SetUint32(static_cast<uint32_t>(mNames.size()));
-    for (const std::string &name : mNames) writer->WriteRZCharStr(const_cast<char *>(name.c_str()));
+    for (const std::string &name : mNames) writer->WriteRZCharStr(name.c_str());
 }
 
 // 0xa86bd3.

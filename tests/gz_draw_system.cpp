@@ -33,6 +33,7 @@
 #include "gz/cIGZSystemService.h"
 #include "rz/RZFixedAllocator.h"
 #include "rz/cRZCriticalSection.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 #include <cstdint>
@@ -61,18 +62,18 @@ inline constexpr drawfx::Slot kEngineSlots[] = {
     {1, Ret::Int, true, "GetBounds", "W0"}, // into a side's own draw context: its presence only
     {1, Ret::Int, true, "SetClip", "r"},
     {3, Ret::Int, true, "SetColors", "uuW4"},
-    {1, Ret::Int, true, "vf8", "u"},
-    {1, Ret::Int, true, "vf9", "b"},
-    {1, Ret::Int, true, "vf10", "b"},
-    {1, Ret::Int, true, "vf11", "b"},
+    {1, Ret::Int, true, "SetBlendMode", "u"},
+    {1, Ret::Int, true, "SetPremultipliedAlpha", "b"},
+    {1, Ret::Int, true, "SetTextureModulate", "b"},
+    {1, Ret::Int, true, "SetAntialias", "b"},
     {1, Ret::Int, true, "SetLineWidth", "f"},
     {3, Ret::Int, true, "SetGradient", "F12ff"},
     {6, Ret::Int, true, "SetTexture", "iffffi"},
     {0, Ret::Int, true, "ClearTextureClip", ""},
     {1, Ret::Int, true, "SetTextureClip", "r"},
-    {0, Ret::Int, true, "vf17", ""},
-    {0, Ret::Int, true, "vf18", ""},
-    {0, Ret::Int, true, "vf19", ""},
+    {0, Ret::Int, true, "Flush", ""},
+    {0, Ret::Int, true, "BeginBatch", ""},
+    {0, Ret::Int, true, "EndBatch", ""},
     {2, Ret::Int, true, "LockSurface", "uu"},
     {0, Ret::Int, true, "UnlockSurface", ""},
     {3, Ret::Int, true, "ChooseRoute", "u@2x2u"},
@@ -381,7 +382,7 @@ void NoteObject(const void *object)
         c.words.push_back(ref == 0xf0000000u ? ref | Word(reinterpret_cast<const void *>(uintptr_t(node[2])), 8) : ref);
     }
     const auto *lock = reinterpret_cast<const cRZCriticalSection *>(static_cast<const uint8_t *>(object) + 0x28);
-    c.words.push_back(drawfx::P(lock->mVTable));
+    c.words.push_back(vtpair::ToGame(vtpair::WordAt(lock))); // our compiler's table as its game pair
     c.words.push_back(uint32_t(lock->mBlock->lockCount));
     NoteVector(c, object, 0x30, 1, true);
     c.words.push_back(Word(object, 0x3c));
@@ -665,7 +666,7 @@ DIFF_TEST(GZDrawSystem_Slots, 0x8c0470)
 DIFF_TEST(GZDrawSystem_Construct, 0x8bfdb0)
 {
     // The constructor on a block of seeded bytes: every byte it writes and every byte it leaves, but the three vtable
-    // words (the game's on the original side, ours on ours) and its two heap pointers (the list's head node +0x20, the
+    // words and the lock's (the game's on the original side, ours on ours) and its two heap pointers (the list's head node +0x20, the
     // lock's block +0x2c: each side's own allocations, compared by content). Then the destructors (the original's
     // 0x8bfe70) free them.
     const auto original = ctx.Original<void *(__thiscall *)(void *)>(kConstructor);
@@ -692,8 +693,11 @@ DIFF_TEST(GZDrawSystem_Construct, 0x8bfdb0)
         const auto *lockA = reinterpret_cast<const cRZCriticalSection *>(a + 0x28);
         const auto *lockB = reinterpret_cast<const cRZCriticalSection *>(b + 0x28);
         if (lockA->mBlock->lockCount != lockB->mBlock->lockCount) ctx.Fail("seed %u: the locks' counts differ", seed);
+        if (!vtpair::IsTableOf(vtpair::WordAt(lockA), vtpair::Side::Original, cRZCriticalSection::kVTable) ||
+            !vtpair::IsTableOf(vtpair::WordAt(lockB), vtpair::Side::Ours, cRZCriticalSection::kVTable))
+            ctx.Fail("seed %u: a lock's vtable is not its side's cRZCriticalSection table", seed);
         for (uint32_t off = 0; off < sizeof(a); off += 4) {
-            if (off < 0xc || off == 0x20 || off == 0x2c) continue;
+            if (off < 0xc || off == 0x20 || off == 0x28 || off == 0x2c) continue;
             if (Word(a, off) != Word(b, off)) {
                 ctx.Fail("seed %u: word +%#x orig %#x ours %#x", seed, off, Word(a, off), Word(b, off));
                 break;

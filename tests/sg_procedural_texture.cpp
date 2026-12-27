@@ -191,7 +191,7 @@ bool __cdecl StandChoose(TextureDescription *desc, int32_t width, int32_t height
 
 struct Stands {
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn choose{0xab5f50, &ChooseTextureDescription, &StandChoose};
 };
 

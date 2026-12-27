@@ -12,18 +12,17 @@
 #include "ifaces/cITSFamilyRelationshipArray.h"
 #include "ifaces/cITSNeighborDataImportExportContext.h"
 #include "ifaces/cITSPersistSystem.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 
-#include <bit>
 #include <new>
 #include <set>
 
 // ---- construction and destruction ----
 
 // 0x4f2070: the compiler installs our four vtables (the base interfaces' first, as the original's dead stores).
-cTSFamilyRelationshipArray::cTSFamilyRelationshipArray() : mRefCount(0), mDirty(0), mKey{}, mRelations() {}
+cTSFamilyRelationshipArray::cTSFamilyRelationshipArray() : mRefCount(0), mDirty(false), mKey{}, mRelations() {}
 
 // The game destroys the array only inside Release (0x4f3770): the vtables go back to the class's own, then the map.
 cTSFamilyRelationshipArray::~cTSFamilyRelationshipArray() = default;
@@ -51,9 +50,9 @@ uint32_t cTSFamilyRelationshipArray::Release()
 }
 
 // 0x4f2110: the destructor of a SimIdVector (_Tidy): the block goes back through the allocator service.
-void SimIdVectorTidy::Destroy()
+void __fastcall SimIdVectorTidy::Destroy(SimIdVector *vector)
 {
-    reinterpret_cast<SimIdVector *>(this)->~SimIdVector();
+    vector->~SimIdVector();
 }
 
 // ---- cITSFamilyRelationshipArray ----
@@ -87,7 +86,7 @@ bool cTSFamilyRelationshipArray::QueryInterface(uint32_t riid, void **out)
 // 0x4f21a0: true when the sim already had a relationship (replaced).
 bool cTSFamilyRelationshipArray::SetRelationship(uint16_t sim, ifaces::cITSFamilyRelationship *relation)
 {
-    mDirty = 1;
+    mDirty = true;
     auto found = mRelations.find(sim);
     if (found != mRelations.end()) {
         found->second.Assign(relation);
@@ -104,14 +103,14 @@ bool cTSFamilyRelationshipArray::RemoveRelationship(uint16_t sim)
     auto found = mRelations.find(sim);
     if (found == mRelations.end()) return false;
     mRelations.erase(found);
-    mDirty = 1;
+    mDirty = true;
     return true;
 }
 
 // 0x4f2e80
 void cTSFamilyRelationshipArray::SetDirty()
 {
-    mDirty = 1;
+    mDirty = true;
 }
 
 // 0x4f2db0
@@ -121,10 +120,10 @@ ifaces::cITSFamilyRelationship *cTSFamilyRelationshipArray::GetRelationship(uint
     return found != mRelations.end() ? found->second.Get() : nullptr;
 }
 
-// slot 5 (folded 0x16db30): the byte as it is (not normalised to 0 / 1).
+// slot 5 (folded 0x16db30)
 bool cTSFamilyRelationshipArray::IsDirty()
 {
-    return std::bit_cast<bool>(mDirty);
+    return mDirty;
 }
 
 // slot 10 (folded 0x6c6b0, shared with many classes' empty slots)
@@ -172,15 +171,14 @@ bool cTSFamilyRelationshipArray::WriteTo(cIGZUnknown *target)
 // 0x4f3c90: the persist system saves the +8 face (no segment); the dirty flag is cleared. Callers use al only.
 bool cTSFamilyRelationshipArray::Save()
 {
-    auto *persist = As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    auto *persist = As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
     if (!persist) {
-        mDirty = 0;
+        mDirty = false;
         return false;
     }
-    // The persist system's byte goes out as it is (not normalised to 0 / 1), as the original leaves al in place.
     cIGZPersistResource *resource = this; // the select inline (neg/sbb/and), not slot 15
-    const bool saved = std::bit_cast<bool>(persist->SaveResource(As<ifaces::cIGZPersistResource>(resource), nullptr));
-    mDirty = 0;
+    const bool saved = persist->SaveResource(As<ifaces::cIGZPersistResource>(resource), nullptr) != 0;
+    mDirty = false;
     return saved;
 }
 
@@ -238,7 +236,7 @@ bool cTSFamilyRelationshipArray::SetInstance(uint32_t instance)
 bool cTSFamilyRelationshipArray::Clear()
 {
     mRelations.clear();
-    mDirty = 0;
+    mDirty = false;
     return true;
 }
 
@@ -248,15 +246,14 @@ bool cTSFamilyRelationshipArray::Clear()
 bool cTSFamilyRelationshipArray::Write(ifaces::cIGZOStream *stream)
 {
     stream->SetUint32(kWriteVersion);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(kWriteVersion);
+    auto *metadata = new cRZVariant(uint32_t(kWriteVersion));
     stream->SetMetadata(metadata);
     stream->SetUint32(uint32_t(mRelations.size()));
     bool result = true;
     for (const auto &entry : mRelations) {
         stream->SetUint16(entry.first);
         const FamilyRelationRef relation(entry.second);
-        result &= relation->GetSerializable()->Write(stream);
+        result = relation->GetSerializable()->Write(stream) && result; // every record written; any failure fails
     }
     return result;
 }
@@ -296,7 +293,7 @@ namespace {
 // pointer's old object is released (AsPPVoid), then the call.
 template <class T> __forceinline void CreateInstance(uint32_t classId, uint32_t iid, cRZAutoRefCount<T> &out)
 {
-    auto *framework = As<ifaces::cIGZCOM>(GetDirectorFrameworkObject());
+    cIGZCOM *framework = GZCOM();
     void **slot = out.AsPPVoid();
     framework->GetClassObject(classId, iid, slot);
 }
@@ -348,7 +345,7 @@ bool cTSFamilyRelationshipArray::Relate(uint16_t sim, uint16_t other, int32_t ro
             SimIdVector children;
             if (simRelation->GetChildren(&children)) {
                 for (uint16_t child : children) {
-                    if (child != other) result &= Relate(other, child, kFamilyTieSibling);
+                    if (child != other) result = Relate(other, child, kFamilyTieSibling) && result;
                 }
             }
             simRelation->SetTie(kFamilyTieChild, other);
@@ -393,7 +390,7 @@ const ::Key16 *AsKey16(const cGZPersistResourceKey &key)
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 } // namespace
@@ -454,7 +451,8 @@ bool cTSFamilyRelationshipArray::Export(ifaces::cITSDataImportExportContext *con
             neighbors->CopyAll(&ids);
             cRZAutoRefCount<ifaces::cITSFamilyRelationshipArray> copy;
             CreateInstance(kClassId, kInterfaceId, copy);
-            // The creation is not checked: a failed one faults here.
+            // Out of memory: the original goes on with the null copy (0x4f3ff0); we save nothing instead.
+            if (!copy) return false;
             cGZPersistResourceKey copyKey = {kClassId, context->GetGroup(),
                                                    kExportInstance, 0};
             copy->GetPersistResource()->SetKey(&copyKey);
@@ -479,8 +477,8 @@ bool cTSFamilyRelationshipArray::Export(ifaces::cITSDataImportExportContext *con
                 }
                 copy->SetRelationship(sim, duplicate.Get());
             }
-            auto *persist = PersistSystem();
-            saved = std::bit_cast<bool>(persist->SaveResource(copy->GetPersistResource(), segment.Get()));
+            // The persist system is a service of the running game; the original calls it unchecked, Save tests it.
+            if (auto *persist = PersistSystem()) saved = persist->SaveResource(copy->GetPersistResource(), segment.Get()) != 0;
         }
     }
     return saved;
@@ -500,9 +498,11 @@ bool cTSFamilyRelationshipArray::Import(ifaces::cITSDataImportExportContext *con
             const cGZPersistResourceKey keyInstance1 = {kClassId, group, 1, 0};
             const cGZPersistResourceKey keyInstance0 = {kClassId, group, 0, 0};
             auto *persist = PersistSystem();
+            if (!persist) return false; // see Export
             bool found = persist->GetResource(AsKey16(keyInstance1), kInterfaceId, loaded.AsPPVoid(), 0, 0);
             if (!found) found = persist->GetResource(AsKey16(keyInstance0), kInterfaceId, loaded.AsPPVoid(), 0, 0);
-            if (found) {
+            // A found resource comes with its object; the null test only keeps a broken persist system from faulting here.
+            if (found && loaded) {
                 result = true;
                 ServiceWordVector ids;
                 neighbors->CopyAll(&ids);

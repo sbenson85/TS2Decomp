@@ -8,9 +8,11 @@
 #include "difftest.h"
 #include "code_patch.h"
 #include "drawfx.h"
+#include "rz_timer_standins.h"
 #include "game/game.h"
 #include "rz/cRZCallbackTimer.h"
 #include "ui/cGZWinScrollbar2.h"
+#include "vt_pairs.h" // our cGZWin and cRZString tables (vtable pairs) in the byte compares
 
 #include <array>
 #include <bit>
@@ -60,7 +62,7 @@ uint32_t gChildHead[3];
 uint32_t gChildren[3];
 
 cGZWinScrollbar2 *Obj() { return reinterpret_cast<cGZWinScrollbar2 *>(gBlock); }
-cGZWinScrollbar2Face *Face() { return reinterpret_cast<cGZWinScrollbar2Face *>(gBlock + 0xf8); }
+cIGZWinScrollbar2 *Face() { return reinterpret_cast<cIGZWinScrollbar2 *>(gBlock + 0xf8); }
 void Set32(uint32_t offset, uint32_t value) { std::memcpy(gBlock + offset, &value, 4); }
 uint32_t Get32(uint32_t offset)
 {
@@ -195,6 +197,7 @@ void Normalise(drawfx::Log &log)
 // none).
 template <class F> void Check(difftest::Context &ctx, const char *what, uint32_t cases, uint32_t mask, F &&fn)
 {
+    TimerStandIns timers;
     gTickOrig = P(ctx.image.At(0x95b10e));
     static uint8_t after[2][kBlock];
     for (uint32_t seed = 0; seed < cases; ++seed) {
@@ -230,6 +233,13 @@ template <class... A> uint32_t Orig(difftest::Context &ctx, uint32_t rva, void *
     return ctx.Original<uint32_t(__thiscall *)(void *, A...)>(rva)(self, a...);
 }
 
+// Ours as the hook calls it: every argument a caller's whole word, so a bool argument arrives with the caller's upper
+// bytes (and the bytes past 1 Bool() makes), as it does in the game.
+template <class Fn, class... A> uint32_t Hooked(Fn adapter, void *self, A... a)
+{
+    return reinterpret_cast<uint32_t(__fastcall *)(void *, void *, A...)>(adapter)(self, nullptr, a...);
+}
+
 uint32_t Pick(std::mt19937 &rng, std::initializer_list<uint32_t> values)
 {
     if (rng() % 6 == 0) return rng();
@@ -251,9 +261,9 @@ int32_t Coord(std::mt19937 &rng, uint32_t lo, uint32_t hi)
 DIFF_TEST(cGZWinScrollbar2_QueryInterface, 0x95ae54)
 {
     Check(ctx, "QueryInterface", 300, ~0u, [&](bool o, std::mt19937 &r) {
-        const uint32_t riid = Pick(r, {cGZWinScrollbar2::kIid, 1, 0x22ba0121, 0xe98b2f57, 0x4b42da52});
+        const uint32_t riid = Pick(r, {cIGZWinScrollbar2::kIID, 1, 0x22ba0121, 0xe98b2f57, 0x4b42da52});
         void *out = reinterpret_cast<void *>(uintptr_t(0x5555));
-        const uint32_t res = o ? Orig(ctx, 0x95ae54, Obj(), riid, &out) : uint32_t(Obj()->QueryInterface(riid, &out));
+        const uint32_t res = o ? Orig(ctx, 0x95ae54, Obj(), riid, &out) : uint32_t(cGZWinScrollbar2Adapters::QueryInterface(Obj(), nullptr, riid, &out));
         drawfx::Note("out", drawfx::Norm(P(out)));
         return res & 0xff;
     });
@@ -265,37 +275,41 @@ DIFF_TEST(cGZWinScrollbar2_DoMessage, 0x959b69)
         uint32_t message[4] = {Pick(r, {cGZWinScrollbar2::kRepeatMessage, cGZWinScrollbar2::kRepeatMessage, 5, 7}), r(),
                                r(), r()};
         if (r() % 2) gBlock[0x14a] = gBlock[0x14b];
-        return o ? Orig(ctx, 0x959b69, Obj(), message) : uint32_t(Obj()->DoMessage(message));
+        return o ? Orig(ctx, 0x959b69, Obj(), message) : uint32_t(cGZWinScrollbar2Adapters::DoMessage(Obj(), nullptr, reinterpret_cast<cGZMessage *>(message)));
     });
 }
 
 DIFF_TEST(cGZWinScrollbar2_Activate, 0x95ad1d)
 {
     Check(ctx, "Activate", 600, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x95ad1d, Obj()) : uint32_t(Obj()->Activate());
+        return o ? Orig(ctx, 0x95ad1d, Obj()) : uint32_t(cGZWinScrollbar2Adapters::Activate(Obj(), nullptr));
     });
 }
 
 DIFF_TEST(cGZWinScrollbar2_Teardown, 0x95b0c3)
 {
     Check(ctx, "Teardown", 600, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x95b0c3, Obj()) : uint32_t(Obj()->Teardown());
+        return o ? Orig(ctx, 0x95b0c3, Obj()) : uint32_t(cGZWinScrollbar2Adapters::Teardown(Obj(), nullptr));
     });
 }
 
 DIFF_TEST(cGZWinScrollbar2_SetArea, 0x95ae8d)
 {
-    Check(ctx, "SetArea", 1500, ~0u, [&](bool o, std::mt19937 &r) {
+    // Slot 64 returns nothing: the eax the original leaves is cGZWin::SetArea's leftover, which no caller reads
+    // (now that cGZWin::SetArea is ours and void), so only the side effects are compared.
+    Check(ctx, "SetArea", 1500, 0u, [&](bool o, std::mt19937 &r) {
         int32_t a[4];
         for (int32_t &v : a) v = r() % 8 == 0 ? int32_t(r()) : Small(r, -100, 400);
-        return o ? Orig(ctx, 0x95ae8d, Obj(), a[0], a[1], a[2], a[3]) : Obj()->SetArea(a[0], a[1], a[2], a[3]);
+        if (o) return Orig(ctx, 0x95ae8d, Obj(), a[0], a[1], a[2], a[3]);
+        cGZWinScrollbar2Adapters::SetArea(Obj(), nullptr, a[0], a[1], a[2], a[3]);
+        return 0u;
     });
 }
 
 DIFF_TEST(cGZWinScrollbar2_Draw, 0x959f6c)
 {
     Check(ctx, "Draw", 6000, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x959f6c, Obj()) : uint32_t(Obj()->Draw());
+        return o ? Orig(ctx, 0x959f6c, Obj()) : uint32_t(cGZWinScrollbar2Adapters::Draw(Obj(), nullptr));
     });
 }
 
@@ -304,7 +318,7 @@ DIFF_TEST(cGZWinScrollbar2_OnMouseDown, 0x959c88)
     Check(ctx, "OnMouseDown", 3000, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t x = Coord(r, 0xc8, 0xd0), y = Coord(r, 0xcc, 0xd4);
         const uint32_t keys = r();
-        return o ? Orig(ctx, 0x959c88, Obj(), x, y, keys) : uint32_t(Obj()->OnMouseDown(x, y, keys));
+        return o ? Orig(ctx, 0x959c88, Obj(), x, y, keys) : uint32_t(cGZWinScrollbar2Adapters::OnMouseDown(Obj(), nullptr, x, y, keys));
     });
 }
 
@@ -313,7 +327,7 @@ DIFF_TEST(cGZWinScrollbar2_OnMouseUp, 0x959ee7)
     Check(ctx, "OnMouseUp", 1500, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t x = Coord(r, 0xc8, 0xd0), y = Coord(r, 0xcc, 0xd4);
         const uint32_t keys = r();
-        return o ? Orig(ctx, 0x959ee7, Obj(), x, y, keys) : uint32_t(Obj()->OnMouseUp(x, y, keys));
+        return o ? Orig(ctx, 0x959ee7, Obj(), x, y, keys) : uint32_t(cGZWinScrollbar2Adapters::OnMouseUp(Obj(), nullptr, x, y, keys));
     });
 }
 
@@ -323,7 +337,7 @@ DIFF_TEST(cGZWinScrollbar2_OnMouseMove, 0x959de2)
         const int32_t x = Coord(r, 0xc8, 0xd0), y = Coord(r, 0xcc, 0xd4);
         const uint32_t keys = r();
         if (r() % 2) gBlock[0x14b] = 5;
-        return o ? Orig(ctx, 0x959de2, Obj(), x, y, keys) : uint32_t(Obj()->OnMouseMove(x, y, keys));
+        return o ? Orig(ctx, 0x959de2, Obj(), x, y, keys) : uint32_t(cGZWinScrollbar2Adapters::OnMouseMove(Obj(), nullptr, x, y, keys));
     });
 }
 
@@ -331,7 +345,7 @@ DIFF_TEST(cGZWinScrollbar2_OnMouseExit, 0x959d96)
 {
     Check(ctx, "OnMouseExit", 600, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t keys = r();
-        return o ? Orig(ctx, 0x959d96, Obj(), keys) : uint32_t(Obj()->OnMouseExit(keys));
+        return o ? Orig(ctx, 0x959d96, Obj(), keys) : uint32_t(cGZWinScrollbar2Adapters::OnMouseExit(Obj(), nullptr, keys));
     });
 }
 
@@ -342,7 +356,7 @@ DIFF_TEST(cGZWinScrollbar2_MeasureParts, 0x95980e)
 {
     Check(ctx, "MeasureParts", 3000, 0, [&](bool o, std::mt19937 &) {
         if (o) return Orig(ctx, 0x95980e, Obj());
-        Obj()->MeasureParts();
+        cGZWinScrollbar2Adapters::MeasureParts(Obj(), nullptr);
         return 0u;
     });
 }
@@ -351,7 +365,7 @@ DIFF_TEST(cGZWinScrollbar2_PlaceThumb, 0x959a77)
 {
     Check(ctx, "PlaceThumb", 4000, 0, [&](bool o, std::mt19937 &) {
         if (o) return Orig(ctx, 0x959a77, Obj());
-        Obj()->PlaceThumb();
+        cGZWinScrollbar2Adapters::PlaceThumb(Obj(), nullptr);
         return 0u;
     });
 }
@@ -360,7 +374,7 @@ DIFF_TEST(cGZWinScrollbar2_HitTest, 0x95ad49)
 {
     Check(ctx, "HitTest", 4000, ~0u, [&](bool o, std::mt19937 &r) {
         const int32_t x = Coord(r, 0xc8, 0xd0), y = Coord(r, 0xcc, 0xd4);
-        return o ? Orig(ctx, 0x95ad49, Obj(), x, y) : uint32_t(Obj()->HitTest(x, y));
+        return o ? Orig(ctx, 0x95ad49, Obj(), x, y) : uint32_t(cGZWinScrollbar2Adapters::HitTest(Obj(), nullptr, x, y));
     });
 }
 
@@ -380,7 +394,7 @@ DIFF_TEST(cGZWinScrollbar2_SetOrientation, 0x95afb6)
 {
     Check(ctx, "SetOrientation", 400, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t v = r() % 3 == 0 ? gBlock[0x149] : Pick(r, {0, 1, 2, 0x101});
-        return o ? Orig(ctx, 0x95afb6, Face(), v) : uint32_t(Face()->SetOrientation(v));
+        return o ? Orig(ctx, 0x95afb6, Face(), v) : Hooked(&cGZWinScrollbar2Adapters::SetVertical, Face(), v);
     });
 }
 
@@ -388,7 +402,7 @@ DIFF_TEST(cGZWinScrollbar2_GetOrientation, 0x95ace4)
 {
     Check(ctx, "GetOrientation", 200, 0xff, [&](bool o, std::mt19937 &) {
         uint32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x95ace4, Face(), &out) : uint32_t(Face()->GetOrientation(&out));
+        const uint32_t res = o ? Orig(ctx, 0x95ace4, Face(), &out) : Hooked(&cGZWinScrollbar2Adapters::GetVertical, Face(), &out);
         drawfx::Note("out", out);
         return res;
     });
@@ -399,7 +413,7 @@ DIFF_TEST(cGZWinScrollbar2_SetValue, 0x95b015)
     Check(ctx, "SetValue", 2000, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(Get32(0xfc)) : r() % 8 == 0 ? int32_t(r()) : Small(r, -50, 450);
         const uint32_t notify = Bool(r);
-        return o ? Orig(ctx, 0x95b015, Face(), v, notify) : uint32_t(Face()->SetValue(v, notify));
+        return o ? Orig(ctx, 0x95b015, Face(), v, notify) : Hooked(&cGZWinScrollbar2Adapters::SetValue, Face(), v, notify);
     });
 }
 
@@ -407,7 +421,7 @@ DIFF_TEST(cGZWinScrollbar2_GetValue, 0x95ad01)
 {
     Check(ctx, "GetValue", 200, 0xff, [&](bool o, std::mt19937 &) {
         int32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x95ad01, Face(), &out) : uint32_t(Face()->GetValue(&out));
+        const uint32_t res = o ? Orig(ctx, 0x95ad01, Face(), &out) : Hooked(&cGZWinScrollbar2Adapters::GetValue, Face(), &out);
         drawfx::Note("out", uint32_t(out));
         return res;
     });
@@ -418,7 +432,7 @@ DIFF_TEST(cGZWinScrollbar2_SetMin, 0x95af83)
     Check(ctx, "SetMin", 600, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(Get32(0x100)) : Small(r, -50, 200);
         const uint32_t notify = Bool(r);
-        return o ? Orig(ctx, 0x95af83, Face(), v, notify) : uint32_t(Face()->SetMin(v, notify));
+        return o ? Orig(ctx, 0x95af83, Face(), v, notify) : Hooked(&cGZWinScrollbar2Adapters::SetMinValue, Face(), v, notify);
     });
 }
 
@@ -427,7 +441,7 @@ DIFF_TEST(cGZWinScrollbar2_SetMax, 0x95af50)
     Check(ctx, "SetMax", 600, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(Get32(0x104)) : Small(r, -50, 400);
         const uint32_t notify = Bool(r);
-        return o ? Orig(ctx, 0x95af50, Face(), v, notify) : uint32_t(Face()->SetMax(v, notify));
+        return o ? Orig(ctx, 0x95af50, Face(), v, notify) : Hooked(&cGZWinScrollbar2Adapters::SetMaxValue, Face(), v, notify);
     });
 }
 
@@ -435,7 +449,7 @@ DIFF_TEST(cGZWinScrollbar2_GetMax, 0x95ac9f)
 {
     Check(ctx, "GetMax", 200, 0xff, [&](bool o, std::mt19937 &) {
         int32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x95ac9f, Face(), &out) : uint32_t(Face()->GetMax(&out));
+        const uint32_t res = o ? Orig(ctx, 0x95ac9f, Face(), &out) : Hooked(&cGZWinScrollbar2Adapters::GetMaxValue, Face(), &out);
         drawfx::Note("out", uint32_t(out));
         return res;
     });
@@ -446,7 +460,7 @@ DIFF_TEST(cGZWinScrollbar2_SetPageSize, 0x95b089)
     Check(ctx, "SetPageSize", 600, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(Get32(0x108)) : Small(r, -20, 150);
         const uint32_t notify = Bool(r);
-        return o ? Orig(ctx, 0x95b089, Face(), v, notify) : uint32_t(Face()->SetPageSize(v, notify));
+        return o ? Orig(ctx, 0x95b089, Face(), v, notify) : Hooked(&cGZWinScrollbar2Adapters::SetVisibleRange, Face(), v, notify);
     });
 }
 
@@ -454,7 +468,7 @@ DIFF_TEST(cGZWinScrollbar2_SetPageOverlap, 0x95afdb)
 {
     Check(ctx, "SetPageOverlap", 300, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(r()) : Small(r, -20, 20);
-        return o ? Orig(ctx, 0x95afdb, Face(), v) : uint32_t(Face()->SetPageOverlap(v));
+        return o ? Orig(ctx, 0x95afdb, Face(), v) : Hooked(&cGZWinScrollbar2Adapters::SetPageOverlap, Face(), v);
     });
 }
 
@@ -462,7 +476,7 @@ DIFF_TEST(cGZWinScrollbar2_SetLineStep, 0x95af3d)
 {
     Check(ctx, "SetLineStep", 300, 0xff, [&](bool o, std::mt19937 &r) {
         const int32_t v = r() % 4 == 0 ? int32_t(r()) : Small(r, -20, 20);
-        return o ? Orig(ctx, 0x95af3d, Face(), v) : uint32_t(Face()->SetLineStep(v));
+        return o ? Orig(ctx, 0x95af3d, Face(), v) : Hooked(&cGZWinScrollbar2Adapters::SetIncrement, Face(), v);
     });
 }
 
@@ -478,7 +492,7 @@ DIFF_TEST(cGZWinScrollbar2_SetArrowImage, 0x95aeef)
 {
     Check(ctx, "SetArrowImage", 400, 0xff, [&](bool o, std::mt19937 &r) {
         void *image = PickImage(r, 0);
-        return o ? Orig(ctx, 0x95aeef, Face(), image) : uint32_t(Face()->SetArrowImage(image));
+        return o ? Orig(ctx, 0x95aeef, Face(), image) : Hooked(&cGZWinScrollbar2Adapters::SetArrowsImage, Face(), image);
     });
 }
 
@@ -486,7 +500,7 @@ DIFF_TEST(cGZWinScrollbar2_SetTrackImage, 0x95af16)
 {
     Check(ctx, "SetTrackImage", 400, 0xff, [&](bool o, std::mt19937 &r) {
         void *image = PickImage(r, 1);
-        return o ? Orig(ctx, 0x95af16, Face(), image) : uint32_t(Face()->SetTrackImage(image));
+        return o ? Orig(ctx, 0x95af16, Face(), image) : Hooked(&cGZWinScrollbar2Adapters::SetContainerImage, Face(), image);
     });
 }
 
@@ -494,7 +508,7 @@ DIFF_TEST(cGZWinScrollbar2_SetThumbImage, 0x95afee)
 {
     Check(ctx, "SetThumbImage", 400, 0xff, [&](bool o, std::mt19937 &r) {
         void *image = PickImage(r, 2);
-        return o ? Orig(ctx, 0x95afee, Face(), image) : uint32_t(Face()->SetThumbImage(image));
+        return o ? Orig(ctx, 0x95afee, Face(), image) : Hooked(&cGZWinScrollbar2Adapters::SetThumbImage, Face(), image);
     });
 }
 
@@ -502,7 +516,7 @@ DIFF_TEST(cGZWinScrollbar2_GetMinSize, 0x95acad)
 {
     Check(ctx, "GetMinSize", 600, 0xff, [&](bool o, std::mt19937 &) {
         int32_t out[2] = {0x5555, 0x5555};
-        const uint32_t res = o ? Orig(ctx, 0x95acad, Face(), out) : uint32_t(Face()->GetMinSize(out));
+        const uint32_t res = o ? Orig(ctx, 0x95acad, Face(), out) : Hooked(&cGZWinScrollbar2Adapters::GetMinSize, Face(), out);
         drawfx::Note("width", uint32_t(out[0]));
         drawfx::Note("height", uint32_t(out[1]));
         return res;
@@ -535,8 +549,9 @@ void __fastcall TimerDtor(void *, void *) { drawfx::Note("timer destroyed", 1); 
 struct GameHeap {
     shape::CodePatch news{0x824632, shape::CodeOf(&GameNew)};
     shape::CodePatch deletes{0x824624, shape::CodeOf(&GameDelete)};
-    shape::StandIn timerCtor{0x9ccf32, &cRZCallbackTimer::Construct, &TimerCtor};
-    shape::StandIn timerDtor{0x9ccfa9, &cRZCallbackTimer::Destruct, &TimerDtor};
+    shape::StandIn timerCtor{0x9ccf32, reinterpret_cast<void *>(&cRZCallbackTimer_Constructor), &TimerCtor};
+    shape::StandIn timerDtor{0x9ccfa9, reinterpret_cast<void *>(&cRZCallbackTimer_Destructor), &TimerDtor};
+    TimerStandIns timers;
 };
 
 bool HeapWord(uint32_t offset)
@@ -563,7 +578,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
                 [&] { Build(seed); },
                 [&] {
                     std::mt19937 rng(seed * 2654435761u + 7);
-                    const uint32_t result = origCtor ? Orig(ctx, 0x9596cd, Obj()) : P(Obj()->Construct());
+                    const uint32_t result = origCtor ? Orig(ctx, 0x9596cd, Obj()) : P(cGZWinScrollbar2Adapters::Construct(Obj(), nullptr));
                     drawfx::Note("result", drawfx::Norm(result));
                     std::memcpy(afterCtor[side], gBlock, kBlock);
                     for (int i = 0; i < 3; ++i) Set32(0x114 + 4 * i, rng() % 2 ? P(&gImages[i]) : 0);
@@ -572,7 +587,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
                     // cGZWin SetFlag (0x932c88) reaches it through 0x931743 without a null check.
                     Set32(0x04, P(&gWm));
                     if (origDtor) Orig(ctx, 0x959799, Obj());
-                    else Obj()->Destruct();
+                    else cGZWinScrollbar2Adapters::Destruct(Obj(), nullptr);
                     for (Fake &image : gImages) drawfx::Note("image.refs", uint32_t(image.refs));
                     std::memcpy(afterDtor[side], gBlock, kBlock);
                 });
@@ -584,7 +599,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
         for (int pass = 0; pass < 2 && !failed; ++pass) {
             const uint8_t(*a)[kBlock] = pass == 0 ? afterCtor : afterDtor;
             for (uint32_t i = 0; i < kBlock; ++i)
-                if (!HeapWord(i) && a[0][i] != a[1][i]) {
+                if (!HeapWord(i) && a[0][i] != a[1][i] && !vtpair::Same(vtpair::WordAt(a[0], i & ~3u), vtpair::WordAt(a[1], i & ~3u))) {
                     ctx.Fail("%s seed %u: after the %s, object byte +%#x differs: orig %02x ours %02x", what, seed,
                              pass == 0 ? "constructor" : "destructor", i, a[0][i], a[1][i]);
                     failed = true;
@@ -620,9 +635,9 @@ DIFF_TEST(cGZWinScrollbar2_DeletingDestructor, 0x9597ec)
                         std::memcpy(static_cast<void *>(bar), gBlock, cGZWinScrollbar2::kSize);
                         drawfx::AddRange(bar, cGZWinScrollbar2::kSize, kBlockTag);
                     }
-                    bar->Construct();
+                    cGZWinScrollbar2Adapters::Construct(bar, nullptr);
                     const uint32_t result =
-                        side == 0 ? Orig(ctx, 0x9597ec, bar, flags) : P(bar->DeletingDestructor(flags));
+                        side == 0 ? Orig(ctx, 0x9597ec, bar, flags) : P(cGZWinScrollbar2Adapters::DeletingDestructor(bar, nullptr, flags));
                     drawfx::Note("result is this", result == P(bar));
                 });
             logs[side] = std::move(out.first);

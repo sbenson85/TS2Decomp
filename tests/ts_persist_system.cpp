@@ -527,7 +527,8 @@ PS_TEST(TSPersistSystem_vf168_6, 0x1e3ae0)
     for (int i = 0; i < 2000; ++i) {
         uint32_t seed = rng();
         gRetB = RandomOrZero(rng);
-        uint32_t a1 = rng(), a2 = rng(), a3 = rng(), a4 = rng(), a5 = rng();
+        // Plausible-code narrowing: a4/a5 are bool poolOnly/followReferences forwarded to cTSPersistSpeculativeLoader::Preload.
+        uint32_t a1 = rng(), a2 = rng(), a3 = rng(), a4 = rng() & 1u, a5 = rng() & 1u;
         Compare(ctx, "vf168_6", seed, false,
                 [&](World &w) { return static_cast<uint32_t>(orig(w.primary + kSubOffset, a1, a2, a3, a4, a5)); },
                 [&](World &w) {
@@ -644,7 +645,7 @@ void *Vf7A4(World &w, uint32_t value)
 
 PS_TEST(TSPersistSystem_vf168_7, 0x1e04e0)
 {
-    using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *);
+    using Fn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *);
     auto orig = ctx.Original<Fn>(0x1e04e0);
     std::mt19937 rng(7);
     for (int i = 0; i < 2000; ++i) {
@@ -653,10 +654,10 @@ PS_TEST(TSPersistSystem_vf168_7, 0x1e04e0)
         gRet[209] = rng();
         uint32_t a1 = rng(), a2 = rng(), a3 = rng(), a4 = rng();
         Compare(ctx, "vf168_7", seed, false,
-                [&](World &w) { return orig(w.primary + kSubOffset, a1, a2, a3, Vf7A4(w, a4)); },
+                [&](World &w) { return static_cast<uint32_t>(orig(w.primary + kSubOffset, a1, a2, a3, Vf7A4(w, a4))); },
                 [&](World &w) {
                     void *its = static_cast<void *>(w.primary + kSubOffset);
-                    return psshape::Call(PSX(GetResourceSpeculative), its, a1, a2, a3, Vf7A4(w, a4));
+                    return static_cast<uint32_t>(psshape::Call(PSX(GetResourceSpeculative), its, a1, a2, a3, Vf7A4(w, a4)));
                 });
     }
 }
@@ -693,7 +694,7 @@ PS_TEST(TSPersistSystem_vf168_17, 0x1e2d60)
         Compare(ctx, "vf168_17", seed, false, [&](World &w) { return static_cast<uint32_t>(orig(w.primary + kSubOffset, a1)); },
                 [&](World &w) {
                     void *its = static_cast<void *>(w.primary + kSubOffset);
-                    return static_cast<uint32_t>(psshape::Call(PSX(DeleteResource), its, a1));
+                    return static_cast<uint32_t>(psshape::Call(PSX(DeleteResource), its, reinterpret_cast<const cGZPersistResourceKey *>(static_cast<uintptr_t>(a1))));
                 });
     }
     gWriteOnFail = false;
@@ -701,7 +702,7 @@ PS_TEST(TSPersistSystem_vf168_17, 0x1e2d60)
 
 PS_TEST(TSPersistSystem_vf168_22, 0x1dda20)
 {
-    using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *, void *, uint32_t, uint32_t);
+    using Fn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *, void *, uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(0x1dda20);
     std::mt19937 rng(22);
     for (int i = 0; i < 2000; ++i) {
@@ -711,10 +712,10 @@ PS_TEST(TSPersistSystem_vf168_22, 0x1dda20)
         gRet[621] = rng();
         uint32_t a1 = rng(), a2 = rng(), a3 = rng(), a6 = rng(), a7 = rng();
         Compare(ctx, "vf168_22", seed, false,
-                [&](World &w) { return orig(w.primary + kSubOffset, a1, a2, a3, w.objF, w.objE, a6, a7); },
+                [&](World &w) { return static_cast<uint32_t>(orig(w.primary + kSubOffset, a1, a2, a3, w.objF, w.objE, a6, a7)); },
                 [&](World &w) {
                     void *its = static_cast<void *>(w.primary + kSubOffset);
-                    return psshape::Call(PSX(OpenSegment), its, a1, a2, a3, w.objF, w.objE, a6, a7);
+                    return static_cast<uint32_t>(psshape::Call(PSX(OpenSegment), its, a1, a2, a3, w.objF, w.objE, a6, a7));
                 });
     }
 }
@@ -765,7 +766,7 @@ PS_TEST(TSPersistSystem_vf168_31, 0x1dfd40)
 
 PS_TEST(TSPersistSystem_vf168_57, 0x1e2700)
 {
-    using Fn = uint32_t(__thiscall *)(void *, uint32_t, void *, uint32_t);
+    using Fn = uint8_t(__thiscall *)(void *, uint32_t, void *, uint32_t);
     auto orig = ctx.Original<Fn>(0x1e2700);
     std::mt19937 rng(57);
     for (int i = 0; i < 2000; ++i) {
@@ -778,10 +779,10 @@ PS_TEST(TSPersistSystem_vf168_57, 0x1e2700)
         if (rng() % 2) a3 = (a3 & ~0xffu) | (gRet[630] & 0xffu);
         // The second argument points at the primary's +0x2e0; the callee reads its +4 dword.
         Compare(ctx, "vf168_57", seed, false,
-                [&](World &w) { return orig(w.primary + kSubOffset, a1, w.primary + 0x2e0, a3); },
+                [&](World &w) { return static_cast<uint32_t>(orig(w.primary + kSubOffset, a1, w.primary + 0x2e0, a3)); },
                 [&](World &w) {
                     void *its = static_cast<void *>(w.primary + kSubOffset);
-                    return psshape::Call(PSX(RegisterSegmentForKey), its, a1, w.primary + 0x2e0, a3);
+                    return static_cast<uint32_t>(psshape::Call(PSX(RegisterSegmentForKey), its, a1, w.primary + 0x2e0, a3));
                 });
     }
 }
@@ -858,7 +859,7 @@ PS_TEST(TSPersistSystem_vf56, 0x1e2d50)
                 [&](World &w) {
                     *ctx.image.At<void *>(0x10c9378) = w.objF;
                     void *prim = static_cast<void *>(w.primary);
-                    return static_cast<uint32_t>(psshape::Call(PS(vf56), prim));
+                    return static_cast<uint32_t>(psshape::Call(PS(CheckCommandLine), prim));
                 });
     }
     *ctx.image.At<void *>(0x10c9378) = saved;
@@ -911,5 +912,52 @@ PS_TEST(TSPersistSystem_vf168_64, 0x1e0410)
                     void *its = static_cast<void *>(w.primary + kSubOffset);
                     return psshape::Call(PSX(GetKeyedObject), its, keyOf(w));
                 });
+    }
+}
+
+DIFF_TEST(TSPersistSystem_CacheKeyFilters, 0x1f6b90)
+{
+    using Fn = bool(__thiscall *)(void *, const uint32_t *);
+    auto origSmall = ctx.Original<Fn>(0x1f6b90);
+    auto origLong = ctx.Original<Fn>(0x1f6b20);
+    auto origSim = ctx.Original<Fn>(0x1f6b60);
+
+    ts::SmallObjectKeyFilter smallFilter;
+    ts::LongTermObjectKeyFilter longFilter;
+    ts::SimKeyFilter simFilter;
+    cIGZPersistResourceKeyFilter *iSmall = &smallFilter;
+    cIGZPersistResourceKeyFilter *iLong = &longFilter;
+    cIGZPersistResourceKeyFilter *iSim = &simFilter;
+
+    constexpr uint32_t kTypes[] = {
+        0u, 1u, 0xffffffffu,
+        0x53545222u, 0x53545223u, 0x53545224u,
+        0x4c697e59u, 0x4c697e5au, 0x4c697e5bu,
+        0x4f424a43u, 0x4f424a44u, 0x4f424a45u,
+        0x5b12bf8fu, 0x5b12bf90u, 0x5b12bf91u,
+        0xebcf3e26u, 0xebcf3e27u, 0xebcf3e28u,
+        0xfba4da50u, 0xfba4da51u, 0xfba4da52u,
+        0x42434f4du, 0x42434f4eu, 0x42434f4fu,
+        0x42484155u, 0x42484156u, 0x42484157u,
+        0x54544141u, 0x54544142u, 0x54544143u,
+    };
+    std::mt19937 rng(0x1f6b20);
+    for (uint32_t t : kTypes) {
+        const uint32_t key[4] = {t, rng(), rng(), rng()};
+        if (iSmall->IsKeyIncluded(key) != origSmall(&smallFilter, key))
+            ctx.Fail("SmallObjectKeyFilter mismatch for type 0x%08x", t);
+        if (iLong->IsKeyIncluded(key) != origLong(&longFilter, key))
+            ctx.Fail("LongTermObjectKeyFilter mismatch for type 0x%08x", t);
+        if (iSim->IsKeyIncluded(key) != origSim(&simFilter, key))
+            ctx.Fail("SimKeyFilter mismatch for type 0x%08x", t);
+    }
+    for (int i = 0; i < 500; ++i) {
+        const uint32_t key[4] = {rng(), rng(), rng(), rng()};
+        if (iSmall->IsKeyIncluded(key) != origSmall(&smallFilter, key))
+            ctx.Fail("SmallObjectKeyFilter random mismatch");
+        if (iLong->IsKeyIncluded(key) != origLong(&longFilter, key))
+            ctx.Fail("LongTermObjectKeyFilter random mismatch");
+        if (iSim->IsKeyIncluded(key) != origSim(&simFilter, key))
+            ctx.Fail("SimKeyFilter random mismatch");
     }
 }

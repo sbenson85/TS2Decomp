@@ -1,15 +1,16 @@
 #include "world/cStringMap.h"
 
-#include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
-#include "rz/Singleton_20ddfb.h" // GetCachedSingleton
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // TSGlobals
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZString.h"
+#include "ts/cTSCatalog.h"
 
 #include <cstring>
 #include <new>
+#include "ifaces/cITSGlobals.h"
 
 namespace nTSWorld {
 namespace {
@@ -35,6 +36,36 @@ void *VirtualBase(void *entry, int index)
     return vbptr + (*reinterpret_cast<const int32_t *const *>(vbptr))[index];
 }
 
+// A pattern product's own table, as far as Read calls it.
+class cIPatternEntry {
+public:
+    // Slot 0: 1 a floor's pattern, 2 a wall's; Read gives a new entry 1 for a non-zero pattern type, else 2.
+    virtual void SetPatternType(uint32_t type) = 0;
+    virtual void SetName(const char *name) = 0; // slot 1
+    // Slots 2..6 (the face is ts/cITSProductPattern.h's), which Read does not call.
+    virtual void SetMaterialName() = 0;    // 2
+    virtual void SetSurfaceType() = 0;     // 3
+    virtual void SetRoutingCost() = 0;     // 4
+    virtual void SetPatternFileName() = 0; // 5
+    virtual void GetPatternType() = 0;     // 6
+    virtual const char *GetName() = 0; // slot 7: the text the map keys on
+};
+
+// The product's second virtual base (its appearance face), as far as Read calls it.
+class cIPatternEntryAppearance {
+public:
+    // The face is ts/cITSProduct.h's; slots 0 and 2..5 are not called here, and are given without their arguments.
+    virtual void SetCatalogText() = 0; // 0
+    // Slot 1: Read hides a new entry, after slot 6.
+    virtual void SetVisibleInCatalog(uint32_t visible) = 0;
+    virtual void SetSubsort() = 0;            // 2
+    virtual void SetThumbnailResource() = 0;  // 3
+    virtual void SetVariantCatalogText() = 0; // 4
+    virtual void SetDeprecated() = 0;         // 5
+    // Slot 6: Read marks a new entry as a stand-in for a pattern the catalog lacks.
+    virtual void SetSubstitute(uint32_t substitute) = 0;
+};
+
 // The entry the framework makes, released (through its IGZUnknown) when the scope ends, also when a call throws.
 struct NewEntry {
     void *mEntry = nullptr;
@@ -43,7 +74,7 @@ struct NewEntry {
     NewEntry &operator=(const NewEntry &) = delete;
     ~NewEntry()
     {
-        if (mEntry) RawSlot<2>(VirtualBase(mEntry, 1));
+        if (mEntry) static_cast<cIGZUnknown *>(VirtualBase(mEntry, 1))->Release();
     }
 };
 } // namespace
@@ -92,10 +123,32 @@ const char *cStringMap::NameOf(const uint16_t *id)
 
 uint16_t cStringMap::NextId()
 {
-    uint16_t next = mByteC == 0 ? 1 : 0;
-    // ORIGINAL-BUG: every id up to the candidate moves it on, so ids below the start (0 when the byte is clear) skip one.
+    uint16_t next = mAllowZeroId == 0 ? 1 : 0;
+    // ORIGINAL-BUG: every id up to the candidate moves it on, so ids below the start (0 when mAllowZeroId is clear) skip one.
     for (auto it = mNames.begin(); it != mNames.end() && it->first <= next; ++it) ++next;
     return next;
+}
+
+void cStringMap::AddUse(const char *name)
+{
+    if (!name) return;
+    const auto found = mUses.find(name);
+    if (found != mUses.end()) {
+        ++found->second.count;
+        return;
+    }
+    const uint16_t id = NextId();
+    mUses[name] = {id, 1};
+    mNames[id] = name;
+}
+
+void cStringMap::RemoveUse(const char *name)
+{
+    if (!name) return;
+    const auto found = mUses.find(name);
+    if (found == mUses.end() || --found->second.count != 0) return;
+    mNames.erase(found->second.id);
+    mUses.erase(found);
 }
 
 bool cStringMap::Write(ifaces::cIGZOStream *stream)
@@ -127,7 +180,7 @@ bool cStringMap::Read(ifaces::cIGZIStream *stream)
     stream->GetGZStr(&name.mString);
     mUses.clear();
     mNames.clear();
-    void *const catalog = RawSlot<16, void *>(GetCachedSingleton());
+    cITSCatalog *const catalog = TSGlobals()->GetCatalog();
     int32_t count = 0;
     stream->GetSint32(&count);
     // One id and one use count for the whole loop (the original's): a failed read keeps the previous entry's.
@@ -139,19 +192,20 @@ bool cStringMap::Read(ifaces::cIGZIStream *stream)
         stream->GetUint16(&id);
         stream->GetUint32(&uses);
         const char *key = nullptr;
-        if (void *const entry = RawSlot<42, void *>(catalog, mWord8, text.Text(), 0u)) {
-            key = RawSlot<7, const char *>(entry);
+        if (void *const found = catalog->FindPattern(mTableKey, text.Text(), false)) {
+            key = static_cast<cIPatternEntry *>(found)->GetName();
         } else {
-            // The catalog lacks the name: a new entry for it, filed under the table word, and its string is the key.
+            // The catalog lacks the name: a new entry for it, filed under the table key, and its string is the key.
             NewEntry made;
-            static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(kPatternEntryClass, kPatternEntryIid, &made.mEntry);
-            const uint32_t table = mWord8;
-            RawSlot<6>(VirtualBase(made.mEntry, 2), 1u);
-            RawSlot<1>(VirtualBase(made.mEntry, 2), 0u);
-            RawSlot<0>(made.mEntry, table != 0 ? 1u : 2u);
-            RawSlot<1>(made.mEntry, text.Text());
-            RawSlot<10>(catalog, mWord8, made.mEntry);
-            key = RawSlot<7, const char *>(made.mEntry);
+            GZCOM()->GetClassObject(kPatternEntryClass, kPatternEntryIid, &made.mEntry);
+            const uint32_t table = mTableKey;
+            static_cast<cIPatternEntryAppearance *>(VirtualBase(made.mEntry, 2))->SetSubstitute(1u);
+            static_cast<cIPatternEntryAppearance *>(VirtualBase(made.mEntry, 2))->SetVisibleInCatalog(0u);
+            auto *const entry = static_cast<cIPatternEntry *>(made.mEntry);
+            entry->SetPatternType(table != 0 ? 1u : 2u);
+            entry->SetName(text.Text());
+            catalog->AddPattern(mTableKey, made.mEntry);
+            key = entry->GetName();
         }
         mUses[key].id = id;
         mUses[key].count = uses;
@@ -181,5 +235,7 @@ uint32_t __fastcall cStringMapAdapters::GetGZCLSID(Self *self, void *) { return 
 uint16_t __fastcall cStringMapAdapters::IdOf(Self *self, void *, const char *name) { return self->Self::IdOf(name); }
 const char *__fastcall cStringMapAdapters::NameOf(Self *self, void *, const uint16_t *id) { return self->Self::NameOf(id); }
 uint16_t __fastcall cStringMapAdapters::NextId(Self *self, void *) { return self->Self::NextId(); }
+void __fastcall cStringMapAdapters::AddUse(Self *self, void *, const char *name) { self->AddUse(name); }
+void __fastcall cStringMapAdapters::RemoveUse(Self *self, void *, const char *name) { self->RemoveUse(name); }
 
 } // namespace nTSWorld

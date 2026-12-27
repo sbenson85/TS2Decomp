@@ -1,46 +1,108 @@
-# TS2Reimpl (snapshot)
+# TS2Decomp
 
-A bottom-up C++ reimplementation of The Sims 2 (Legacy Collection). The original game runs under our own host
-(`ts2host.exe`), and its functions are replaced class by class, each one checked by a differential test against the
-original. The goal is a standalone build: our exe, from our source, running the original assets.
+A non-matching C++ decompilation of the game engine for **The Sims 2** (`Sims2EP9.exe`, Steam Legacy Collection
+1.18.0.187).
 
-This is a periodic snapshot of the code, the extracted facts and the structural documentation. It has no history,
-and the working notes and planning documents are left out, so some documents mention files that aren't here.
+**This is an unofficial fan project. It is not affiliated with, endorsed or supported by Electronic Arts or Maxis.**
+The Sims is a trademark of Electronic Arts. The MIT licence here covers only the contributors' own work: it grants no
+rights to the game, its assets, or the third-party libraries ([THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
 
-Nothing here contains game code, game bytes, decompiler output or game assets. You need your own copy of the game.
+It is not a formal clean-room reimplementation: the source was written from analysis of the original executable. No
+decompiler output, executable bytes or game assets are committed.
 
-Written largely by Claude Opus 5.5 (Anthropic), directed by a human collaborator.
+**This repository contains only the decompiled engine source code, extracted structural facts, documentation, and
+tooling — it does not contain any game assets, executable bytes, or decompiler output.** To play, you need your own
+legal copy of [The Sims 2 Legacy Collection](https://store.steampowered.com/app/3314070/The_Sims_2_Legacy_Collection/).
 
-## Where to start
-- `docs/subsystems.md`: the map of the game's subsystems, and `docs/subsystems/<name>.md`, what is known about each one.
-- `docs/subsystems/persistence.md`: how a neighbourhood is loaded and saved. Which class reads and writes each resource
-  type in a neighbourhood package, how a record becomes an object, and the load and save controllers step by step.
-- `docs/save-diff.md`: save file formats at field level, and the tools that compare saves.
-- `docs/startup-map.md`: what the game does from process start to the main menu.
-- `docs/verification.md`: what each status in `db/status/` means and what evidence it needs.
-- `docs/contracts/`: infrastructure we replace outright (platform, Steam, crash reporting), each with its written contract.
+> **Back up your saves before running!**
+> While running against your real Sims 2 data is the goal, this decompilation has been heavily tested at the
+> function-comparison level rather than across decades of real-world play. Please back up your
+> `Documents\EA Games\The Sims 2 Legacy` folder first (or run with `-activeUserDataDir:` pointed at a separate folder;
+> see [BUILDING.md](BUILDING.md)). A non-English installation needs `-l:<language>`, such as `-l:german`.
 
-## Layout
-- `target/`: the pinned executable (Steam Legacy Collection `Sims2EP9.exe` 1.18.0.187, an MSVC 14.40 build from 2025).
-  Addresses throughout are RVAs in this build; Ultimate Collection-era addresses don't carry over.
-- `db/`: facts extracted from the binary, as JSON lines. Function addresses and sizes, names, classes, RTTI, vtables,
-  interface slots, call edges, string references and annotations, plus `db/status/`, one entry per function we have
-  mapped, reimplemented or verified. Some `db/` files are left out of the snapshot: the library matches (which
-  functions are MSVC library code, 108 MB) and the bookkeeping our checks keep for themselves. Several tools read
-  those files, so not every tool runs from the snapshot.
-- `src/`: our C++. Classes are written to the original's memory layout, so they can replace the original functions in
-  the running game: read them as a precise reference for what each function does, not as idiomatic standalone code.
-- `tests/`: the differential tests, which run the original function and ours on the same inputs and compare results and
-  side effects.
-- `host/`, `harness/`, `standalone/`, `record/`: the game host, the test harness, standalone build pieces, record/replay.
-- `tools/`: Python and PowerShell tools (status, checks, package reading, game runs). `tools/status.py` prints progress
-  from `db/status/`.
+## Current Status
 
-## Related work
-- [LazyDuchess/TS2-Extender](https://github.com/LazyDuchess/TS2-Extender): fixes and a Lua API for Legacy/UC.
-- [LazyDuchess/OpenTS2](https://github.com/LazyDuchess/OpenTS2): an engine reimplementation from the file formats.
-- [OmniBlade/LasMarionetas](https://github.com/OmniBlade/LasMarionetas): an earlier hook-based reimplementation (UC).
-- [spockthewok](https://github.com/spockthewok?tab=repositories): native fix patches.
+- **Decompilation complete (32-bit Windows):** The EA-authored game engine is decompiled into readable, original-shaped
+  C++ and builds into a standalone executable (`v1.0-vanilla` tag / `vanilla` branch) that runs menus, neighbourhoods,
+  lots, Live/Buy/Build modes, saving, Create-a-Sim, audio, and video without mapping `Sims2EP9.exe`. Only third-party
+  libraries (CRT/STL, Lua 5.0, FreeType, zlib, libpng, libjpeg, Expat, OpenSSL, minimp3, libspeex) and a few kilobytes
+  of DRM/telemetry/crash-upload glue (`docs/contracts/`) are replaced.
+- **Heavily verified per function:** ~19,000 automated differential tests compare our C++ directly against the original
+  executable, backed by mutation checks, 17 binary-independent standalone regression suites (`standalone/tests/`),
+  10 headless standalone asset proofs (`tools/golden_suite.py`), and automated in-game scenarios.
+- **Lightly playtested:** Real-world gameplay across every expansion pack, neighbourhood, and edge case has only seen
+  light testing so far, so expect bugs and rough edges.
+
+## Future Plans
+
+The **`v1.0-vanilla`** tag and **`vanilla`** branch stay faithful to the original 32-bit Windows game. On **`main`**,
+work moves forward in phases ([docs/post-vanilla.md](docs/post-vanilla.md)):
+
+1. **Binary-independent regression suite:** Lock in golden saves, simulation traces, headless subsystem digests, and
+   unmapped full-game scenarios so correctness no longer depends on the original 32-bit executable.
+2. **Drop Win32-only legacy dependencies:** Replace the Summer 2004 DirectX 9 SDK (`d3dx9`), `ijl15.dll`, and remaining
+   x86-specific helpers.
+3. **64-bit support:** Native Win64 builds while preserving save compatibility with the original 32-bit game.
+4. **Cross-platform ports:** Portable OS, audio, and graphics backends (SDL3, `miniaudio`, OpenGL 3.3 / GLES 3.0) for
+   Linux, macOS (including ARM64), and beyond.
+5. **Opt-in bug fixes & limit lifts:** Configurable fixes for original engine bugs and classic limits via
+   `ts2reimpl.ini` (with a `strict_vanilla` preset to keep original behaviour).
+6. **Native Lua 5.0 modding API:** Built-in script hooks and registries alongside full compatibility with existing
+   `.package`, BHAV, and `.ui` mods.
+
+## Building & Running
+
+See **[BUILDING.md](BUILDING.md)** for prerequisites, fetching the DirectX 9 SDK libraries, CMake build steps, and
+instructions for running safely against your copy of *The Sims 2 Legacy Collection*.
+
+## Repository Layout
+
+- `src/`: Decompiled C++ engine source organized by subsystem (`app/`, `audio/`, `cas/`, `compgeom/`, `font/`, `game/`,
+  `gz/`, `misc/`, `numerics/`, `platform/`, `rz/`, `sg/`, `simantics/`, `std/`, `ts/`, `ui/`, `world/`).
+- `standalone/`: Standalone executables — the game (`ts2decomp.cpp`, built as `TS2Decomp.exe`; `boot_window.cpp` is its
+  sandboxed developer twin), 17 binary-independent golden regression suites (`standalone/tests/`, run via
+  `tools/golden.ps1`), and headless subsystem proofs
+  (`anim_eval`, `bhav_run`, `gmdc_decode`, `hood_load`, `lot_geometry`, `lot_route`, `lot_tick`, `lua_run`,
+  `pixelformat_check`, `render_object`, `ui_tree`).
+- `docs/`: Architecture and reverse-engineering documentation — start with `docs/subsystems.md`,
+  `docs/subsystems/persistence.md`, `docs/save-diff.md`, `docs/startup-map.md`, `docs/verification.md`,
+  `docs/contracts/`, and `docs/post-vanilla.md`.
+- `db/`: Extracted binary facts (JSON Lines) and per-function verification status (`db/status/`).
+- `tests/`, `harness/`, `host/`, `record/`: Differential test suite, test harness, original-binary hook host
+  (`ts2host.exe`), and record/replay tracer used to verify equivalence against `Sims2EP9.exe`.
+- `tools/`: Python and PowerShell build, inspection, package-diffing, and scenario-testing utilities.
+- `target/`: Pinned target binary metadata (`Sims2EP9.exe` 1.18.0.187, MSVC 14.40). RVAs throughout `db/` and `docs/`
+  refer to this build; Ultimate Collection addresses differ.
+
+## Credits & Acknowledgements
+
+This project was built on the shoulders of two decades of Sims 2 reverse-engineering and modding knowledge. The
+community projects below were **referenced for file formats, class/slot names, and behavioural facts only — no code
+was copied or paraphrased**:
+
+- **[LazyDuchess](https://github.com/LazyDuchess)** — [OpenTS2](https://github.com/LazyDuchess/OpenTS2),
+  [TS2-Extender](https://github.com/LazyDuchess/TS2-Extender), and
+  [Sims2RPC](https://github.com/LazyDuchess/Sims2RPC.com)
+- **[OmniBlade](https://github.com/OmniBlade)** — [LasMarionetas](https://github.com/OmniBlade/LasMarionetas)
+- **[spockthewok](https://github.com/spockthewok)** — [TS2BetaFloors](https://github.com/spockthewok/TS2BetaFloors),
+  [TS2MemCapRemover](https://github.com/spockthewok/TS2MemCapRemover),
+  [TS2MiniMods](https://github.com/spockthewok/TS2MiniMods),
+  [TS2ObjectLimitFix](https://github.com/spockthewok/TS2ObjectLimitFix),
+  [TS2ReflectiveWater](https://github.com/spockthewok/TS2ReflectiveWater), and
+  [TS2VisibleHoodFX](https://github.com/spockthewok/TS2VisibleHoodFX)
+- **[bartlomiejduda](https://github.com/bartlomiejduda)** —
+  [EA-Graphics-Manager](https://github.com/bartlomiejduda/EA-Graphics-Manager) (EA FSH/Gimex graphics formats)
+- **[morluto](https://github.com/morluto)** — [rea](https://github.com/morluto/rea) (EA audio/HIT formats)
+- **SimPE, Mod The Sims, and the Sims 2 Modding Wiki community** for years of DBPF, RCOL, SimAntics/BHAV, and
+  neighbourhood/lot format documentation.
+- **The National Security Agency (NSA)** — for open-sourcing [Ghidra](https://ghidra-sre.org/), without which mapping
+  ~11 MB of C++ would have been vastly more painful. Thanks, guys!
+- **Open-source libraries** statically built into the engine: FreeType, Lua 5.0, zlib, libpng, libjpeg, Expat, OpenSSL,
+  minimp3 and libspeex. The record/replay
+  tracer (not the engine) also uses Zydis. Licences: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Written with heavy AI assistance (Claude & Gemini), directed, reviewed, and tested by a human collaborator.
 
 ## License
-MIT (`LICENSE`).
+
+MIT — see [LICENSE](LICENSE).

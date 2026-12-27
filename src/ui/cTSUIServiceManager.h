@@ -1,13 +1,30 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
+#include "misc/ClassesRound4.h" // cITSUIService
 #include "rz/RZSystemServiceBase.h"
 #include "ts/cTSFamilyRelationshipArray.h" // cRZAutoRefCount
+
+class cIGZFont;
+class cIGZFontSys;
+class cIGZPersistResourceManager;
+class cIGZString;
+class cIGZWinCtrlMgr;
+class cRZCursorManager;
+class cRZString;
+struct ScopedRef;
+namespace ifaces {
+class cIGZFont;
+class cIGZFontSys;
+class cIGZPersistResourceManager;
+}
 
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <set>
+#include "rz/MessageIdSet.h"
 
 // cTSUIServiceManager (lane KM): the game's UI service manager (service id 0x0bd09b0b, priority 0, interface 0xebd09b07).
 // On the application's init message (0xc8) it creates eleven UI services through the COM object (each initialised and
@@ -22,6 +39,22 @@
 // the constructor, the destructor 0x73f2d8 and every slot are in effect through it (db/status/cTSUIServiceManager.jsonl).
 
 using UIServiceRef = cRZAutoRefCount<cIGZUnknown>;
+
+// cITSUIService (the UI service interface, iid 0x0bd09a11, created and ticked by cTSUIServiceManager): misc/ClassesRound4.h.
+
+// Owned statics used by UI service setup and cached getters (1.18.0.187).
+TS2_OWNED_STATIC(void *, 10de488); // cIGZWinToolTipMgr * (0x7436b1 / 0x744844)
+TS2_OWNED_STATIC(void *, 10de470); // cIGZScriptVocab * for font styles (0x740422 / 0x73fafc)
+TS2_OWNED_STATIC(void *, 10cc2e0); // cached cIGZWinCtrlMgr * (0x20e05c)
+
+// Cached/uncached service getters used by cTSUIServiceManager (and external callers).
+ScopedRef *__fastcall AcquireViewService(ScopedRef *ref);      // 0x18ae10 (0xfb6372ee / 0x5b637209)
+ScopedRef *__fastcall AcquireSettingsService(ScopedRef *ref);  // 0x1cbaf3 (0x0ac1887e / 0x4bb0d269)
+ScopedRef *__fastcall AcquireFontSysService(ScopedRef *ref);   // 0x20db1f (0x20673960 / 0x673960)
+ScopedRef *__fastcall AcquireWinProcMgrService(ScopedRef *ref); // 0x20dbfd (0x17aa3541 / 0x47aa34da)
+cIGZWinCtrlMgr *__cdecl GetCachedWinCtrlMgr();                 // 0x20e05c (cell 0x10cc2e0)
+cIGZFontSys *__cdecl GetCachedFontSysService();                // 0x9c59ad (cell 0x10f51c0)
+cIGZFont *__cdecl ParseFontStyleDefinition(const cRZString *definition, uint32_t *outStyleId); // 0xb824b0
 
 // cITSUIServiceManager (iid 0xebd09b07), 15 slots: ten getters of the held services (the folded `mov eax, [ecx+N]`
 // bodies), then the tick list's add and remove.
@@ -105,12 +138,39 @@ public:
     // 0x73f41e (ret 0xc): the COM object's class `classId` as a UI service (0x0bd09a11); when it initialises (its slot 3)
     // it joins the tick list and is queried for `iid` into `out`. The answer is that query's.
     bool InitService(uint32_t classId, uint32_t iid, void **out);
-    // 0x744844 (__cdecl): the object held in the cell 0x10de488, when set: its slot 5, then the cell cleared.
+    // 0x744844 (__cdecl): the object held in the cell 0x10de488, when set: its Shutdown (slot 5), then the cell cleared.
     static void ReleaseCell10de488();
+
+    // UI setup helpers run during app-init (0xc8) and font-reload (0xd03ffba0) messages.
+    void SetUpUIControls();                                                                      // 0x7408f4
+    static bool __stdcall SetUpFontsAndImages(cIGZWinCtrlMgr *winCtrlMgr);                       // 0x7406c1 (ret 4)
+    static bool __cdecl SetUpMainWindow();                                                       // 0x740c99
+    static void __cdecl SetUpToolTipManager();                                                   // 0x7436b1
+    static void __cdecl LoadCursors();                                                           // 0x73ffae
+    void LoadFontStyles();                                                                       // 0x740422
+
+    // Internal helpers for LoadCursors, SetUpFontsAndImages, and LoadFontStyles.
+    static bool __cdecl LoadControlImage(ifaces::cIGZPersistResourceManager *resMgr, uint32_t group, uint32_t instance,
+                                         bool applyColorKey, cIGZWinCtrlMgr *winCtrlMgr, uint32_t imageId,
+                                         uint32_t reserved1, uint32_t reserved2, uint32_t reserved3); // 0x73f91c
+    static void __cdecl LoadCursorFile(cRZCursorManager *cursorMgr, uint32_t cursorId, const cRZString &dir,
+                                       const char *name, const char *suffix);                         // 0x73fbc4
+    static void __cdecl FontAliasCallback(const cIGZString *key, const cIGZString *value, void *context); // 0x73faea
+    static void __stdcall AddFontAlias(const cIGZString *key, const cIGZString *value);                  // 0x73facf (ret 8)
+    static void __cdecl FontStyleCallback(const cIGZString *key, const cIGZString *value, void *context); // 0x73fbb2
+    static void __stdcall AddFontStyleEntry(const cIGZString *key, const cIGZString *value);             // 0x73fafc (ret 8)
+
+    // Hook adapter struct for non-static __thiscall methods and raw-pointer cdecl entry points.
+    struct Adapters {
+        static void __fastcall SetUpUIControls(cTSUIServiceManager *self, void *);
+        static void __fastcall LoadFontStyles(cTSUIServiceManager *self, void *);
+        static void __cdecl LoadCursorFile(cRZCursorManager *cursorMgr, uint32_t cursorId, const cRZString *dir,
+                                           const char *name, const char *suffix);
+    };
 
     std::list<UIServiceRef> mTickServices;   // +0x24 (counted: the node value destructor 0x21450d releases)
     UIServiceRef mServices[kServices];       // +0x2c
-    std::set<uint32_t> mMessageTypes;        // +0x58 (0xc8, 0xc9, 0xd03ffba0: registered with the message server by Init)
+    MessageIdSet mMessageTypes;        // +0x58 (0xc8, 0xc9, 0xd03ffba0: registered with the message server by Init)
 };
 
 static_assert(sizeof(cTSUIServiceManager) == cTSUIServiceManager::kSize, "cTSUIServiceManager size");

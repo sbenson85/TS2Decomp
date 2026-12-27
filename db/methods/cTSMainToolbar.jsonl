@@ -1,0 +1,1 @@
+{"iface": "cITSMainToolbar", "class": "cTSMainToolbar", "vtable": 28, "slot": 64, "name": "SeasonView", "ret": "i32", "params": [], "source": "lane 261214e: folded 0x145520 (+0x48), compared with 1/2 in UpdateShownBones (0x26a700) to compute mSeasonShown", "tentative": true, "lane": "261214e"}

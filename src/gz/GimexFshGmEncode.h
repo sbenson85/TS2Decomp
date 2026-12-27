@@ -11,9 +11,11 @@
 // six blocks of pixels and of levels, the bit accumulator, bit count and byte position, the DCT's four rotation constants and the
 // 64 scale factors built once from cos and sqrt. A relocation scan found no other reader of that range, so ours keeps all of it in
 // GmEncodeState (same layout, checked below); the tests set both sides from the same values and compare them after each call. The
-// code tables, the zigzag order and the quantiser matrix are still read from the original image (GameAddress).
+// codes, the zigzag order and the quantiser matrix are MPEG's: src/gz/GimexFshGmTables.h.
 #include <cstddef>
 #include <cstdint>
+
+#include "gz/GimexFshGmTables.h"
 
 namespace gimex {
 namespace fsh {
@@ -58,15 +60,16 @@ void __cdecl FlushBits();
 int32_t __cdecl BitsWritten();
 
 // ---- code writers ----
-// 0x89e098: a DC difference: its size from `table` (entries of u16 code, s8 length; 4 bytes) then the bits of the difference.
-void __cdecl WriteDc(const void *table, int32_t difference);
+// 0x89e098: a DC difference: the code of its size, from `sizeCodes`, then the bits of the difference.
+void __cdecl WriteDc(const gm::PrefixCode *sizeCodes, int32_t difference);
 // 0x89dfd7: one (run, level) pair; an escape (6 bits, run, level) when the pair is not in the tables. Prints a warning for a
 // run over 63 or a level of 0 or over 255 in size, and codes level +-255 then.
 void __cdecl WriteRunLevel(uint32_t run, int32_t level);
 // 0x89e102: the macroblock address increment `count` (escape codes for each 33 over 33).
 void __cdecl WriteAddressIncrement(int32_t count);
-// 0x89e14a: one entry of the header code table.
-void __cdecl WriteHeaderCode(int32_t group, int32_t index);
+// 0x89e14a: the type of a macroblock (gm::MacroblockFlag bits) in a picture of type `picture` (gm::PictureType). Writes nothing for
+// flags that type of picture has no code for.
+void __cdecl WriteMacroblockType(int32_t picture, int32_t flags);
 // 0x89d947: one quantised block: the DC difference (predictor by `block`) then the run / level pairs in zigzag order, then the end code.
 void __cdecl WriteBlock(const int32_t *levels, uint32_t block);
 

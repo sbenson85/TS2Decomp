@@ -1,5 +1,6 @@
 // Opcode 0x23 (framework and notes: tests/simantics_prims_mid.h).
 #include "simantics_prims_mid.h"
+#include "scoped_restore.h"
 
 namespace {
 
@@ -104,16 +105,13 @@ DIFF_TEST(PrimMid_Prim23, 0x5a87f0)
 {
     // The cached services the handler gets: GetCachedSingletonB (0x10cc28c) and 0x211da3's cache (0x10cc458), served
     // from their cache cells (a null cell would make them look the service up).
-    void *const savedB = *ctx.image.At<void *>(0x10cc28c);
-    void *const savedC = *ctx.image.At<void *>(0x10cc458);
-    gBeforeRun = [&](World &w) {
+    const ScopedRestore singletonB(*ctx.image.At<void *>(0x10cc28c));
+    const ScopedRestore cacheC(*ctx.image.At<void *>(0x10cc458));
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         *ctx.image.At<void *>(0x10cc28c) = &w.fk[6];
         *ctx.image.At<void *>(0x10cc458) = &w.fk[9];
-    };
+    });
     Stats st = RunHandler(ctx, "Prim23", 0x5a87f0, 60000, BuildPrim23,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return o->Prim23(f, p); });
-    gBeforeRun = nullptr;
-    *ctx.image.At<void *>(0x10cc28c) = savedB;
-    *ctx.image.At<void *>(0x10cc458) = savedC;
     if (st.throws < 1000 || st.byRet[1] < 3000 || st.byRet[2] < 3000) ctx.Fail("coverage: %u throws, %u/%u", st.throws, st.byRet[1], st.byRet[2]);
 }

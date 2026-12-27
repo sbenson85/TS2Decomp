@@ -1,6 +1,7 @@
 #include "gz/cGZDBPFIndexStatic.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZPersistDBSegmentNamespace.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
 
 #include <algorithm>
 #include <new>
@@ -9,10 +10,6 @@ namespace {
 
 using Self = cGZDBPFIndexStatic;
 using Entry = Self::Entry;
-
-// The key map's slots 3 (file form -> caller's) and 4 (back), the filter's slot 3.
-using KeyMapFn = void(__thiscall *)(void *, cGZPersistResourceKey *, cGZPersistResourceKey *);
-using FilterFn = bool(__thiscall *)(void *, const cGZPersistResourceKey *);
 
 cGZPersistResourceKey KeyOf(const Entry &e)
 {
@@ -90,7 +87,7 @@ void cGZDBPFIndexStatic::CollectGroups(std::set<uint32_t> *groups)
     for (const Entry &e : mEntries) groups->insert(e.group);
 }
 
-uint32_t cGZDBPFIndexStatic::GetResourceKeyList(cGZDBPFResourceKeyList *list, void *filter)
+uint32_t cGZDBPFIndexStatic::GetResourceKeyList(cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     std::vector<const Entry *> found;
     uint32_t count = 0;
@@ -102,7 +99,7 @@ uint32_t cGZDBPFIndexStatic::GetResourceKeyList(cGZDBPFResourceKeyList *list, vo
         if (e.type == kDirectoryType) continue;
         if (filter != nullptr) {
             const cGZPersistResourceKey key = KeyOf(e);
-            if (!VirtualCall<FilterFn, 3>(filter, &key)) continue;
+            if (!filter->IsKeyIncluded(&key.type)) continue;
         }
         if (list != nullptr) found.push_back(&e);
         ++count;
@@ -200,12 +197,12 @@ void cGZDBPFIndexStatic::BuildBuckets()
     for (; next <= mBucketCount; ++next) mBuckets[next] = end;
 }
 
-bool cGZDBPFIndexStatic::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap)
+bool cGZDBPFIndexStatic::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap)
 {
     mEntries.resize(count);
     for (Entry &e : mEntries) {
         cGZPersistResourceKey key = KeyOf(*entries);
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 4>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyOnLoad(&key, &key);
         e = Entry{key.type, key.group, key.instance, key.resource, entries->offset, entries->size, entries->memSize};
         ++entries;
     }
@@ -213,7 +210,7 @@ bool cGZDBPFIndexStatic::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t c
     return true;
 }
 
-void cGZDBPFIndexStatic::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
+void cGZDBPFIndexStatic::CopyEntries(cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap)
 {
     for (const Entry &e : mEntries) {
         if (keyMap == nullptr) {
@@ -225,7 +222,7 @@ void cGZDBPFIndexStatic::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
             // Mapped into a zeroed key (not in place, as the other indexes do).
             cGZPersistResourceKey in = KeyOf(e);
             cGZPersistResourceKey mapped{0, 0, 0, 0};
-            VirtualCall<KeyMapFn, 3>(keyMap, &in, &mapped);
+            keyMap->MapKeyForSave(&in, &mapped);
             out->type = mapped.type;
             out->group = mapped.group;
             out->instance = mapped.instance;
@@ -238,7 +235,7 @@ void cGZDBPFIndexStatic::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
     }
 }
 
-bool cGZDBPFIndexStatic::SetEntriesFromIndex(const uint32_t *words, uint32_t count, void *keyMap, uint32_t minorVersion)
+bool cGZDBPFIndexStatic::SetEntriesFromIndex(const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     // The file's index: type, group, instance, [resource for minor version 2], offset, size. The memory size starts as the
     // stored size, flagged.
@@ -258,7 +255,7 @@ bool cGZDBPFIndexStatic::SetEntriesFromIndex(const uint32_t *words, uint32_t cou
                 size = words[4];
                 words += 5;
             }
-            if (keyMap != nullptr) VirtualCall<KeyMapFn, 4>(keyMap, &key, &key);
+            if (keyMap != nullptr) keyMap->MapKeyOnLoad(&key, &key);
             *e = Entry{key.type, key.group, key.instance, key.resource, offset, size, size | kFlag};
         }
     }
@@ -266,7 +263,7 @@ bool cGZDBPFIndexStatic::SetEntriesFromIndex(const uint32_t *words, uint32_t cou
     return true;
 }
 
-void cGZDBPFIndexStatic::WriteIndexEntries(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexStatic::WriteIndexEntries(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     const uint32_t count = static_cast<uint32_t>(mEntries.size());
     if (minorVersion == 1)
@@ -277,7 +274,7 @@ void cGZDBPFIndexStatic::WriteIndexEntries(std::vector<uint32_t> *out, void *key
     uint32_t *w = out->data();
     for (const Entry &e : mEntries) {
         cGZPersistResourceKey key = KeyOf(e);
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 3>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyForSave(&key, &key);
         *w++ = key.type;
         *w++ = key.group;
         *w++ = key.instance;
@@ -287,7 +284,7 @@ void cGZDBPFIndexStatic::WriteIndexEntries(std::vector<uint32_t> *out, void *key
     }
 }
 
-void cGZDBPFIndexStatic::WriteCompressionDirectory(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexStatic::WriteCompressionDirectory(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     out->reserve(0x40);
     for (const Entry &e : mEntries) {
@@ -295,7 +292,7 @@ void cGZDBPFIndexStatic::WriteCompressionDirectory(std::vector<uint32_t> *out, v
         const uint32_t memSize = e.memSize & ~kFlag;
         if (e.size >= memSize) continue;
         cGZPersistResourceKey key = KeyOf(e);
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 3>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyForSave(&key, &key);
         if (minorVersion == 1) {
             const uint32_t words[4] = {key.type, key.group, key.instance, memSize};
             out->insert(out->end(), words, words + 4);
@@ -362,7 +359,7 @@ void __fastcall Adapters::CollectGroups(Self *self, void *, std::set<uint32_t> *
     [[msvc::forceinline_calls]] self->Self::CollectGroups(groups);
 }
 
-uint32_t __fastcall Adapters::GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, void *filter)
+uint32_t __fastcall Adapters::GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     [[msvc::forceinline_calls]] return self->Self::GetResourceKeyList(list, filter);
 }
@@ -371,6 +368,13 @@ cGZDBPFIndexRecord *__fastcall Adapters::FindRecordForWrite(Self *self, void *, 
                                                             uint32_t resourceZero)
 {
     [[msvc::forceinline_calls]] return self->Self::FindRecordForWrite(key, anyResource, resourceZero);
+}
+
+void __fastcall Adapters::SetRecordMemSize(cIGZDBPFIndex *self, void *, const Key *key, uint32_t memSize)
+{
+    cGZDBPFIndexRecord *const record = self->FindRecordForWrite(key, 0, 0);
+    if (record == nullptr) return;
+    record->memSize = (record->memSize & Self::kFlag) | (memSize & ~Self::kFlag);
 }
 
 bool __fastcall Adapters::AllEntriesWithin(Self *self, void *, uint32_t start, uint32_t end)
@@ -383,29 +387,29 @@ bool __fastcall Adapters::IsRangeFree(Self *self, void *, uint32_t start, uint32
     [[msvc::forceinline_calls]] return self->Self::IsRangeFree(start, length);
 }
 
-bool __fastcall Adapters::SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap)
+bool __fastcall Adapters::SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap)
 {
     [[msvc::forceinline_calls]] return self->Self::SetEntries(entries, count, keyMap);
 }
 
-void __fastcall Adapters::CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, void *keyMap)
+void __fastcall Adapters::CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap)
 {
     [[msvc::forceinline_calls]] self->Self::CopyEntries(out, keyMap);
 }
 
-bool __fastcall Adapters::SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, void *keyMap,
+bool __fastcall Adapters::SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                                               uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] return self->Self::SetEntriesFromIndex(words, count, keyMap, minorVersion);
 }
 
-void __fastcall Adapters::WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+void __fastcall Adapters::WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                             uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] self->Self::WriteIndexEntries(out, keyMap, minorVersion);
 }
 
-void __fastcall Adapters::WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+void __fastcall Adapters::WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                                     uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] self->Self::WriteCompressionDirectory(out, keyMap, minorVersion);

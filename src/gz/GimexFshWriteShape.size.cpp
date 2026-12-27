@@ -49,6 +49,8 @@ constexpr int32_t kPlatformDefault = 8;
 constexpr int32_t kPlatformPs2Alt = 9;
 
 constexpr uint32_t kShapeHeaderBytes = 0x20;
+// Shapes are sized in sixteen-byte units.
+constexpr uint32_t AlignShape(uint32_t bytes) { return (bytes + 15u) & ~15u; }
 constexpr uint32_t kRecordCodedBit = 2; // the attribute word's bit for a coded (compressed) record
 
 uint32_t InfoWord(const Info *info, uint32_t offset)
@@ -301,7 +303,7 @@ sizesDone:
         uint8_t *packed = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(static_cast<int32_t>(static_cast<double>(static_cast<int32_t>(length)) * 1.2 + 1024.0))));
         if (packed != nullptr) {
             const int32_t packedBytes = RefPackEncodeWithHeader(packed, out + kShapeHeaderBytes, static_cast<int32_t>(length), 0);
-            const uint32_t rounded = (static_cast<uint32_t>(packedBytes) + 0xf) & ~0xfu;
+            const uint32_t rounded = AlignShape(static_cast<uint32_t>(packedBytes));
             if (static_cast<int32_t>(rounded) < static_cast<int32_t>(length)) {
                 std::memcpy(out + kShapeHeaderBytes, packed, rounded);
                 MarkCoded(out, platform);
@@ -312,7 +314,7 @@ sizesDone:
     }
     PutWord(out + 8, kShapeHeaderBytes, 4, platform);
     PutWord(out + 0xc, length, 4, platform);
-    return (length + 0x2f) & ~0xfu;
+    return AlignShape(length + kShapeHeaderBytes);
 }
 
 namespace {
@@ -530,15 +532,15 @@ int32_t __cdecl EncodeShape(Directory *directory, const Info *info, const uint8_
             planeBytes = planeBytes * 4 + 0x400;
         else if (kind >= 2)
             planeBytes = static_cast<int32_t>(static_cast<float>(planeBytes) * 1.2f + 1024.0f);
-        const uint32_t size = (static_cast<uint32_t>(planeBytes) + 0x2f) & ~0xfu;
+        const uint32_t size = AlignShape(static_cast<uint32_t>(planeBytes) + kShapeHeaderBytes);
         shapeBytes = size;
         shape = static_cast<uint8_t *>(Allocate(size));
         if (shape == nullptr) {
             result = 0;
         } else {
             std::memset(shape, 0, size);
-            shapeBytes = (CompressShape(shape, info, plan.bits, pixels, static_cast<uint32_t>(pitch), variant & kVariantNoShape, platform, plan.aux8,
-                                        plan.aux9) + 0xf) & ~0xfu;
+            shapeBytes = AlignShape(CompressShape(shape, info, plan.bits, pixels, static_cast<uint32_t>(pitch), variant & kVariantNoShape, platform,
+                                                  plan.aux8, plan.aux9));
         }
     }
 

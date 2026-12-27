@@ -7,6 +7,7 @@
 // list nodes and the cArguments vectors one side allocates are freed by the parser's original destructor).
 #define NOMINMAX
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "gz_base_parser_slots.h"
 
 #include "gz/CommandParser.h"
@@ -106,7 +107,7 @@ std::string Lists(const uint8_t *p)
         int guard = 0;
         for (uint32_t n = W(Ptr(head), 0); n != head && guard < 64; n = W(Ptr(n), 0), ++guard) {
             const uint8_t *item = Ptr(n) + 8;
-            s += " [" + std::string(W(item, 0) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(cRZString::kVTable))) ? "rz" : "rz?") +
+            s += " [" + std::string(vtpair::IsTable(W(item, 0), cRZString::kVTable) ? "rz" : "rz?") +
                  " '" + StringAt(item + 4) + "' rc" + std::to_string(W(item, 0x1c)) + " " + Arguments(item + 0x20) + "]";
         }
         s += "\n";
@@ -128,9 +129,8 @@ const char *const kNestedLines[] = {"run nested", "echo -v x", "nope", "Set \"op
 unsigned gNestedLine = 0;
 
 // An error that is a cIGZExceptionBase but not a cError (the "unknown exception type" handler).
-const char *__fastcall OtherErrorText(const void *, void *) { return "other failure"; }
-void *gOtherErrorVTable[1] = {reinterpret_cast<void *>(&OtherErrorText)};
 struct OtherError : cIGZExceptionBase {
+    const char *GetText() const override { return "other failure"; }
     uint32_t extra = 7;
 };
 
@@ -155,10 +155,9 @@ void CommandHook(int id, int slot, const uint32_t *args)
         gCalls.push_back({id, 101, taken ? "taken" : "not taken"});
         break;
     }
-    case kThrowError: cp::ThrowFormatted("command %d failed", id);
+    case kThrowError: throw cp::cError("command %d failed", id);
     case kThrowOther: {
         OtherError error;
-        error.mVTable = gOtherErrorVTable;
         throw error;
     }
     case kNested:
@@ -237,7 +236,7 @@ DIFF_TEST(cBaseParser_AppendUncommented, 0xb02450)
         const char *start = kStarts[g() % 4];
         char what[160];
         std::snprintf(what, sizeof(what), "AppendUncommented '%s' depth %u start '%s'", text.c_str(), depth, start);
-        auto setup = [&](Side &s) { s.parser->P()->mFieldF4 = depth; };
+        auto setup = [&](Side &s) { s.parser->P()->mCommentDepth = depth; };
         auto run = [&](Side &s, bool orig) {
             std::string out(start);
             cptest::Outcome o = hu::RunGuarded([&] {
@@ -308,7 +307,7 @@ DIFF_TEST(cBaseParser_RunLine, 0xb03fa0)
             for (FakeObject *c : commands) CallFace<void>(ctx.image.At(0xb059e0), s.parser->Face(), c);
             if (withMeta) p->mMetaBlocks.push_back(meta);
             p->mConditions.assign(conditions.begin(), conditions.end());
-            p->mFieldF4 = depth;
+            p->mCommentDepth = depth;
             if (withVariables) {
                 // "$x" and "${y}" in the lines then expand (only when slot 29 is asked to): through the original
                 // SetVariable (primary slot 1, ecx = the whole parser), its trace output (+0xea) off.
@@ -322,7 +321,7 @@ DIFF_TEST(cBaseParser_RunLine, 0xb03fa0)
             if (pending) {
                 auto *calls = static_cast<cp::PendingCall *>(::operator new(sizeof(cp::PendingCall)));
                 std::memset(static_cast<void *>(calls), 0, sizeof(cp::PendingCall));
-                p->mPendingCalls = {calls, calls + 1, calls + 1};
+                hu::WordsOf(p->mPendingCalls) = {calls, calls + 1, calls + 1};
             }
         };
         auto run = [&](Side &s, bool orig) {
@@ -346,7 +345,9 @@ DIFF_TEST(cBaseParser_RunLine, 0xb03fa0)
 }
 
 // 0xafc340 (__cdecl, varargs): no throw for any non-null word (0x100 too: the whole word is tested); for null, the
-// message formatted into 0x10fa248 and thrown as a cError, the message read again as its format.
+// message formatted into 0x10fa248 and thrown as a cError. Narrowed (docs/verification.md): where the message holds a
+// '%' the original reads it again as the error's format (an ORIGINAL-BUG, src/gz/CommandParser.cpp ThrowFormatted);
+// ours keeps it, so its outcome is compared with the original's carrying the message, formatted once, as text.
 DIFF_TEST(CommandParser_ThrowIfNull, 0xafc340)
 {
     using Fn = void(__cdecl *)(uint32_t, const char *, ...);
@@ -370,7 +371,13 @@ DIFF_TEST(CommandParser_ThrowIfNull, 0xafc340)
             char what[96];
             std::snprintf(what, sizeof(what), "ThrowIfNull %x '%s'", word, c.fmt);
             cptest::Differential(
-                ctx, what, {{buffer, 0x800}}, [&] { return cptest::RunGuarded([&] { orig(word, c.fmt, c.a, c.b); }); },
+                ctx, what, {{buffer, 0x800}},
+                [&] {
+                    cptest::Outcome o = cptest::RunGuarded([&] { orig(word, c.fmt, c.a, c.b); });
+                    char once[0x800];
+                    std::snprintf(once, sizeof(once), c.fmt, c.a, c.b);
+                    return std::strchr(once, '%') ? cptest::WithText(o, once) : o;
+                },
                 [&] { return cptest::RunGuarded([&] { reinterpret_cast<Fn>(&cp::ThrowIfNull)(word, c.fmt, c.a, c.b); }); });
         }
 }

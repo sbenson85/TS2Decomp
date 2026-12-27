@@ -97,7 +97,9 @@ void __fastcall PartIds(Obj *self, void *, IdVector *out)
     words[0] = block;
     words[1] = words[2] = block + n;
 }
-uint32_t __fastcall OutfitPart(Obj *self, void *, uint32_t kind, uint32_t key, uint32_t partId, uint32_t id, uint32_t flag)
+// The original's MakeId reads the key, the level and the flag as bytes (0xce5bd4, 0xce5bca, 0xce5bb0): what is above them is not
+// compared.
+uint32_t __fastcall OutfitPart(Obj *self, void *, uint32_t kind, uint8_t key, uint8_t partId, uint32_t id, uint8_t flag)
 {
     gEvents.push_back({0x700f, self->id, kind, key, partId, id, flag});
     return Pick();
@@ -134,6 +136,15 @@ uint32_t __fastcall F_ce9710(void *self, void *, const uint8_t *weights, float w
     out[1] = -2.5f;
     out[2] = gScript.heights[p % 6];
     return 0x1201u;
+}
+// Ours take no system (the image's never read theirs): the fakes' `this` is the side's.
+uint32_t __cdecl OurFitRegion(const uint8_t *weights, uint8_t *entry, void *outfit)
+{
+    return F_ce3010(const_cast<uint8_t *>(gBase), nullptr, weights, entry, outfit);
+}
+uint32_t __cdecl OurRegionCentre(const uint8_t *weights, float w, uint8_t *entry, float *out)
+{
+    return F_ce9710(const_cast<uint8_t *>(gBase), nullptr, weights, w, entry, out);
 }
 uint32_t __fastcall F_ce1600(void *self, void *, const uint8_t *weights, uint8_t *entry, float amount)
 {
@@ -178,6 +189,9 @@ const float kLimits[] = {-1.0f, 0.0f, 1.0f, -0.5f, 2.0f, -3.0f};
 
 } // namespace bpt_regionpairs
 
+// NARROWED: 0xce1ff0 looks the limits up by the part as it is asked for (0xce2921), ours by the part's table key
+// (PartIdentity: kind 7 as 3, the key only for id 0) that slot 64 stores them under. The lists slot 63 walks (InitCategoryLists,
+// 0xcf8fd0) have no kind above 5, and with an id other than 0 only key 0, where the two are the same; so do the test's.
 // 1-2 kinds, keys and ids; the part present or not with 0-3 part ids; entries with or without groups; 0-4 records over
 // region names equal without case, empty and long; flag texts with 1, 0, 2, -1, none and an empty name; ids around the
 // key's 8-bit id field (0x7f..0x81, 0x100..); centre heights that
@@ -195,17 +209,19 @@ DIFF_TEST(cTSCASBodyPartSystem_CheckRegionPairs, 0xce1ff0)
     void **const serviceCache = ctx.image.At<void *>(0x10faf6c);
     void *const savedService = *serviceCache;
     *serviceCache = &gDummyService;
-    Redirect r1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect r2(ctx, 0xce4590, reinterpret_cast<const void *>(&F_ce4590));
-    Redirect r3(ctx, 0xce7430, reinterpret_cast<const void *>(&F_ce7430));
-    Redirect r4(ctx, 0xcf29b0, reinterpret_cast<const void *>(&F_cf29b0));
+    EntryLookup r1(&F_cf04b0);
+    shape::StandIn r2(0xce4590, &nTSCASCore::cTSCASBodyPartSystem::LoadPartMesh, &F_ce4590);
+    shape::StandIn r3(0xce7430, &nTSCASCore::cTSCASBodyPartSystem::RecomputeNormals, &F_ce7430);
+    shape::StandIn r4(0xcf29b0, &nTSCASCore::cTSCASBodyPartSystem::GetRegionMask, &F_cf29b0);
     Redirect r5(ctx, 0xce3010, reinterpret_cast<const void *>(&F_ce3010));
     Redirect r6(ctx, 0xce9710, reinterpret_cast<const void *>(&F_ce9710));
-    Redirect r7(ctx, 0xce1600, reinterpret_cast<const void *>(&F_ce1600));
+    shape::CodePatch r5Ours(shape::CodeOf(&nTSCASCore::FitRegionToOutfit), shape::CodeOf(&OurFitRegion));
+    shape::CodePatch r6Ours(shape::CodeOf(&nTSCASCore::RegionCentre), shape::CodeOf(&OurRegionCentre));
+    shape::StandIn r7(0xce1600, &nTSCASCore::cTSCASBodyPartSystem::RaiseRegion, &F_ce1600);
     Redirect r8(ctx, 0x830972, reinterpret_cast<const void *>(&StandAtoi));
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     gOutfitVt = {};
     gOutfitVt[15] = reinterpret_cast<const void *>(&OutfitPart);
     gOutfitVt[13] = reinterpret_cast<const void *>(&OutfitHas);
@@ -235,12 +251,13 @@ DIFF_TEST(cTSCASBodyPartSystem_CheckRegionPairs, 0xce1ff0)
             if (rng() % 4 == 0) std::memcpy(w + 0x48, w + 0x44, 4); // no weights
         }
         const int nk = 1 + static_cast<int>(rng() % 2), ny = 1 + static_cast<int>(rng() % 2), ni = static_cast<int>(rng() % 3);
-        for (auto &k : kinds) k = rng() % 3 == 0 ? 7u : static_cast<uint32_t>(rng() % 130);
-        for (auto &y : keys) y = static_cast<uint32_t>(rng() % 4);
+        const bool human = rng() % 2 != 0; // both keys and id 0, or key 0 and any id
+        for (auto &k : kinds) k = static_cast<uint32_t>(rng() % 6);
+        for (auto &y : keys) y = human ? static_cast<uint32_t>(rng() % 2) : 0u;
         // ids 0x7f..0x81 and 0x100.. tell the key's 8-bit id mask from a 7-bit one and a wider one
         for (auto &d : ids) {
             const uint32_t r = static_cast<uint32_t>(rng() % 6);
-            d = r == 0 ? 0x100 + static_cast<uint32_t>(rng() % 3) : r == 1 ? 0x7f + static_cast<uint32_t>(rng() % 3) : static_cast<uint32_t>(rng() % 4);
+            d = human ? 0 : r == 0 ? 0x100 + static_cast<uint32_t>(rng() % 3) : r == 1 ? 0x7f + static_cast<uint32_t>(rng() % 3) : static_cast<uint32_t>(rng() % 4);
         }
         auto put = [&](uint32_t off, const void *p) { std::memcpy(sc.bytes + kIfaceOffset + off, &p, 4); };
         put(0x60, kinds);

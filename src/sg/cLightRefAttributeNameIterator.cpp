@@ -45,7 +45,7 @@ bool cLightRefAttributeNameIterator::IsEqual(const cIArrayAttributeEntryIterator
 
 cArrayAttributeEntryName cLightRefAttributeNameIterator::Get()
 {
-    return {uint32_t(uintptr_t(mGroup)), uint32_t(uintptr_t(mName))};
+    return {mGroup, mName};
 }
 
 void cLightRefAttributeNameIterator::Next() { ++mPosition; }

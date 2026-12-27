@@ -4,6 +4,7 @@
 #include "rz/StaticGetters2.h"
 #include "sg/SGResourceHelpers.h"
 #include "sg/SGShapeGeometry.h"
+#include "sg/cSGResource.h"
 #include "ui/UIWinProcs.h"
 
 #include <cstdint>
@@ -17,12 +18,13 @@
 // tests/vtordisp_thunks.cpp (generated from tools/vtordisp.py output).
 namespace VtordispThunks {
 
-// The body's `this` for a thunk with adjustment n, given the `this` the thunk was entered with.
-inline void *Adjusted(const void *self, uint32_t n)
+// The body's `this` for a thunk with adjustment n, given the `this` the thunk was entered with (the face): the
+// vtordisp word just before the face, then n, are taken off it.
+inline void *Adjusted(const void *face, uint32_t n)
 {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(self);
-    const uint32_t displacement = *reinterpret_cast<const uint32_t *>(address - 4);
-    return reinterpret_cast<void *>(address - displacement - n);
+    const char *entered = static_cast<const char *>(face);
+    const uint32_t displacement = *reinterpret_cast<const uint32_t *>(entered - 4);
+    return const_cast<char *>(entered - displacement - n);
 }
 
 // Body 0x9e8850 (RZEnclosedFields::GetDwordMinus12, reads the dword at this-12): 21 thunks.
@@ -49,11 +51,11 @@ template <uint32_t N> struct SignBitThunk {
     }
 };
 
-// Body 0x9529e5 (cGZWinMsgBoxAt252::ForwardToSlot5, the object at this-0xfc, its slot 5): 6 thunks.
-template <uint32_t N> struct ForwardToSlot5Thunk {
+// Body 0x9529e5 (cGZWinMsgBoxAt252::ForwardToTeardown, the object at this-0xfc, its slot 5, Teardown): 6 thunks.
+template <uint32_t N> struct ForwardToTeardownThunk {
     uint32_t Call()
     {
-        return reinterpret_cast<cGZWinMsgBoxAt252 *>(Adjusted(this, N))->ForwardToSlot5();
+        return reinterpret_cast<cGZWinMsgBoxAt252 *>(Adjusted(this, N))->ForwardToTeardown();
     }
 };
 
@@ -119,14 +121,12 @@ template <uint32_t N> struct SubobjectSetResourceThunk {
     }
 };
 
-// Bodies 0xa3c790 (SubmitKeyToService, 14 thunks, plus the cAnimResource thunk 0xa101d2), 0xa3c750
-// (VirtualBaseIfObject, 1 thunk), 0xa3c890 (ResetAndSubmit, 14 thunks, plus the cAnimResource thunk 0xa102a9),
-// 0xa3ca00 (OpenAssignAndSubmit, 15 thunks) and 0xa3cbf0 (AssignAndSubmit, 15 thunks) on cSGSecondary.
+// Bodies 0xa3c790 (SubmitKeyToService, 14 thunks, plus the cAnimResource thunk 0xa101d2), 0xa3c890 (ResetAndSubmit,
+// 14 thunks, plus the cAnimResource thunk 0xa102a9), 0xa3ca00 (OpenAssignAndSubmit, 15 thunks) and 0xa3cbf0
+// (AssignAndSubmit, 15 thunks): cSGResource's slots through cSGResourceFace, which takes the body's this. 0xa3c750
+// (VirtualBaseIfObject, 1 thunk) on cSGSecondary.
 template <uint32_t N> struct SecondarySubmitThunk {
-    uint8_t Call() const
-    {
-        return reinterpret_cast<SGResourceHelpers::cSGSecondary *>(Adjusted(this, N))->SubmitKeyToService();
-    }
+    uint8_t Call() const { return static_cast<nGZSceneGraph::cSGResourceFace *>(Adjusted(this, N))->SubmitKeyToService(); }
 };
 
 template <uint32_t N> struct SecondaryVirtualBaseThunk {
@@ -137,31 +137,31 @@ template <uint32_t N> struct SecondaryVirtualBaseThunk {
 };
 
 template <uint32_t N> struct SecondaryResetAndSubmitThunk {
-    uint8_t Call(void *a1, void *a2) const
+    uint8_t Call(uint32_t group, uint32_t instance) const
     {
-        return reinterpret_cast<SGResourceHelpers::cSGSecondary *>(Adjusted(this, N))->ResetAndSubmit(a1, a2);
+        return static_cast<nGZSceneGraph::cSGResourceFace *>(Adjusted(this, N))->ResetAndSubmit(group, instance);
     }
 };
 
 template <uint32_t N> struct SecondaryOpenAssignAndSubmitThunk {
-    uint8_t Call(uint32_t a1, void *a2, void *a3) const
+    uint8_t Call(const char *name, uint32_t group, cIGZUnknown *segment) const
     {
-        return reinterpret_cast<SGResourceHelpers::cSGSecondary *>(Adjusted(this, N))->OpenAssignAndSubmit(a1, a2, a3);
+        return static_cast<nGZSceneGraph::cSGResourceFace *>(Adjusted(this, N))->OpenAssignAndSubmit(name, group, segment);
     }
 };
 
 template <uint32_t N> struct SecondaryAssignAndSubmitThunk {
-    uint8_t Call(uint32_t a1, void *a2) const
+    uint8_t Call(const char *name, cIGZUnknown *segment) const
     {
-        return reinterpret_cast<SGResourceHelpers::cSGSecondary *>(Adjusted(this, N))->AssignAndSubmit(a1, a2);
+        return static_cast<nGZSceneGraph::cSGResourceFace *>(Adjusted(this, N))->AssignAndSubmit(name, segment);
     }
 };
 
-// Body 0xa3c4b0 (Dispatch8Adjusted, 15 thunks): this - 0x10 then Dispatch8, reached with the body's this.
-template <uint32_t N> struct Dispatch8AdjustedThunk {
-    uint32_t Call() const
+// Body 0xa3c4b0 (cSGSecondary::GetName, 15 thunks): the name cell's text, reached with the body's this.
+template <uint32_t N> struct GetNameAdjustedThunk {
+    const char *Call() const
     {
-        return Dispatch8Adjusted(Adjusted(this, N));
+        return static_cast<SGResourceHelpers::cSGSecondary *>(Adjusted(this, N))->GetName();
     }
 };
 

@@ -27,7 +27,7 @@ DIFF_TEST(UtilitiesB_SetInvalidIndex, 0x18bf80)
         uint8_t *targetB = b + 4;
 
         void *retA = orig(targetA);
-        void *retB = UtilitiesB_SetInvalidIndex(targetB, nullptr);
+        void *retB = reinterpret_cast<InvalidIndex *>(targetB)->SetInvalid();
         ++ctx.cases;
         if (retA != targetA || retB != targetB)
             ctx.Fail("return differs (round %d): original %p, ours %p", round, retA, retB);

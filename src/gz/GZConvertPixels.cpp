@@ -253,25 +253,26 @@ bool __cdecl GZConvertPixels(uint8_t *dst, int32_t dstStride, uint32_t dstFormat
     const uint32_t srcBytes = BytesPerPixel(srcFormat), dstBytes = BytesPerPixel(dstFormat);
     if (srcBytes == 0 || dstBytes == 0) return false;
 
-    // The first and last byte each range touches (unsigned, wrapping as 32-bit addresses do).
-    const uint32_t srcAddress = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
-    const uint32_t dstAddress = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst));
-    const uint32_t srcReach = static_cast<uint32_t>(height - 1) * static_cast<uint32_t>(srcStride);
-    const uint32_t dstReach = static_cast<uint32_t>(height - 1) * static_cast<uint32_t>(dstStride);
-    uint32_t srcLow, srcHigh, dstLow, dstHigh;
+    // The first and last byte each range touches (addresses, unsigned and wrapping).
+    const uintptr_t srcAddress = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t dstAddress = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t srcReach = static_cast<uintptr_t>(height - 1) * static_cast<uintptr_t>(srcStride);
+    const uintptr_t dstReach = static_cast<uintptr_t>(height - 1) * static_cast<uintptr_t>(dstStride);
+    const uintptr_t srcRow = srcBytes * static_cast<uintptr_t>(width), dstRow = dstBytes * static_cast<uintptr_t>(width);
+    uintptr_t srcLow, srcHigh, dstLow, dstHigh;
     if (srcStride < 0) {
         srcLow = srcAddress + srcReach;
-        srcHigh = srcBytes * static_cast<uint32_t>(width) - 1 + srcAddress;
+        srcHigh = srcAddress + srcRow - 1;
     } else {
         srcLow = srcAddress;
-        srcHigh = srcBytes * static_cast<uint32_t>(width) + srcReach - 1 + srcAddress;
+        srcHigh = srcAddress + srcReach + srcRow - 1;
     }
     if (dstStride < 0) {
         dstLow = dstAddress + dstReach;
-        dstHigh = dstBytes * static_cast<uint32_t>(width) - 1 + dstAddress;
+        dstHigh = dstAddress + dstRow - 1;
     } else {
         dstLow = dstAddress;
-        dstHigh = dstReach + dstBytes * static_cast<uint32_t>(width) + dstAddress - 1;
+        dstHigh = dstAddress + dstReach + dstRow - 1;
     }
     // Overlapping, with the destination starting below the source: start from the last row and walk up, so the rows still
     // to be read are not overwritten first.

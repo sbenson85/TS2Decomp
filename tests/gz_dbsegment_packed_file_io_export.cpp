@@ -159,7 +159,6 @@ DIFF_TEST(cGZDBSegmentPackedFile_ExportRecordToFile, 0x9aa2f0)
     gStreamTab[2] = reinterpret_cast<void *>(&StreamRelease);
     gStreamTab[27] = reinterpret_cast<void *>(&StreamRead27);
     using Fn = uint8_t(__thiscall *)(void *, const uint32_t *, cIGZString *);
-    using Member = uint8_t (cGZDBSegmentPackedFile::*)(const uint32_t *, cIGZString *);
     auto orig = ctx.Original<Fn>(0x9aa2f0);
     Tables plain = MakeTables(ctx);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
@@ -167,7 +166,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ExportRecordToFile, 0x9aa2f0)
     plain.sub[22] = reinterpret_cast<void *>(&OpenRecord22);
     plain.sub[24] = reinterpret_cast<void *>(&CloseRecord24);
     Tables routed = plain;
-    routed.primary[54] = Addr(static_cast<Member>(&cGZDBSegmentPackedFile::ExportRecord));
+    routed.primary[54] = reinterpret_cast<void *>(&A::ExportRecord);
     std::mt19937 rng(0x9aa2f0);
     int exported = 0, noRecord = 0, noOpen = 0, noStream = 0, readFailed = 0, overwritten = 0, bigRecord = 0;
     for (int run = 0; run < 240; ++run) {
@@ -216,7 +215,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ExportRecordToFile, 0x9aa2f0)
             return Run(t, img, [&](uint8_t *self) -> uint64_t { return fn(self, reinterpret_cast<const uint32_t *>(self + kRecIn), path.interfacePointer()) & 0xff; });
         };
         auto a = call(0, plain, [&](uint8_t *self, const uint32_t *k, cIGZString *p) -> uint64_t { return orig(self, k, p); });
-        auto b = call(1, plain, [&](uint8_t *self, const uint32_t *k, cIGZString *p) -> uint64_t { return Obj(self)->ExportRecord(k, p); });
+        auto b = call(1, plain, [&](uint8_t *self, const uint32_t *k, cIGZString *p) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::ExportRecord(k, p); });
         auto c = call(2, routed, [&](uint8_t *self, const uint32_t *k, cIGZString *p) -> uint64_t { return VirtualSlot<Fn>(self, 54)(self, k, p); });
         Compare(ctx, "ExportRecord", a, b, c);
         Listing la = ListDirectory(dirs[0]), lb = ListDirectory(dirs[1]), lc = ListDirectory(dirs[2]);
@@ -252,14 +251,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_ImportFileAsRecord, 0x9aa580)
     gStoreTab[14] = reinterpret_cast<void *>(&RecStore14);
     difftest::EmptySandbox();
     using Fn = uint8_t(__thiscall *)(void *, const uint32_t *, cIGZString *);
-    using Member = uint8_t (cGZDBSegmentPackedFile::*)(const uint32_t *, cIGZString *);
     auto orig = ctx.Original<Fn>(0x9aa580);
     Tables plain = MakeTables(ctx);
     plain.primary[44] = reinterpret_cast<void *>(&RecAlloc44);
     plain.primary[58] = reinterpret_cast<void *>(&WriteHashed58);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     Tables routed = plain;
-    routed.primary[21] = Addr(static_cast<Member>(&cGZDBSegmentPackedFile::ImportFile));
+    routed.primary[21] = reinterpret_cast<void *>(&A::ImportFile);
     std::mt19937 rng(0x9aa580);
     int storedCompressed = 0, storedPlain = 0, chunked = 0, missingFile = 0, emptyFile = 0, notWritable = 0, pendingKey = 0, writeFailed = 0, allocFailed = 0, removedOld = 0, fellBack = 0;
     for (int run = 0; run < 1500; ++run) {
@@ -333,7 +331,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ImportFileAsRecord, 0x9aa580)
         auto a = runSide(0, plain, [&](uint8_t *self, cIGZString *p) -> uint64_t { return orig(self, reinterpret_cast<const uint32_t *>(self + kRecIn), p); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = runSide(1, plain, [&](uint8_t *self, cIGZString *p) -> uint64_t { return Obj(self)->ImportFile(reinterpret_cast<const uint32_t *>(self + kRecIn), p); });
+        auto b = runSide(1, plain, [&](uint8_t *self, cIGZString *p) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::ImportFile(reinterpret_cast<const uint32_t *>(self + kRecIn), p); });
         auto c = runSide(2, routed, [&](uint8_t *self, cIGZString *p) -> uint64_t { return VirtualSlot<Fn>(self, 21)(self, reinterpret_cast<const uint32_t *>(self + kRecIn), p); });
         WorldCompare(ctx, "ImportFile", a, b, c);
         // The files the three sides worked on must be alike afterwards too (a wrong open mode creates the missing file).
@@ -380,7 +378,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ReadHeader, 0x9af2a0)
     gFileTab[12] = reinterpret_cast<void *>(&SeekRecording12);
     gFileTab[14] = reinterpret_cast<void *>(&Read14);
     Redirect find(ctx, 0x9aadf0, reinterpret_cast<void *>(&FakeFindHeader));
-    Redirect findOurs(Addr(&cGZDBSegmentPackedFile::FindHeader), reinterpret_cast<void *>(&FakeFindHeader));
+    Redirect findOurs(MemberAddress<&cGZDBSegmentPackedFile::FindHeader>(), reinterpret_cast<void *>(&FakeFindHeader));
     using Fn = uint8_t(__thiscall *)(void *);
     auto orig = ctx.Original<Fn>(0x9af2a0);
     Tables plain = MakeTables(ctx);

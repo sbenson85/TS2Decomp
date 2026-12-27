@@ -1,110 +1,68 @@
 #include "ts/cTSFamilyRelationship.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
-#include "ifaces/cIGZSerializable.h"
-#include "ifaces/cITSFamilyRelationship.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
+#include "ts/CountedRef.h"
 
 #include <new>
 
-namespace {
-// A virtual function declared with its real narrow (bool) result: MSVC then loads the slot into a register for the call, as the
-// original does (the generated interfaces' bool methods compile to `call [reg+off]`).
-template <int N, class R, class... A> struct NarrowSlot : vtable_detail::Pad<N> {
-    virtual R __thiscall call(A...) = 0;
-};
+cTSFamilyRelationship *cTSFamilyRelationship::Create() { return new cTSFamilyRelationship; }
 
-// The stream a ReadFrom / WriteTo source hands out: released when the call ends (a counted reference).
-struct StreamHolder {
-    ifaces::cIGZSerializable *object = nullptr; // only its QueryInterface/Release slots are used; the stream is another interface
-    ~StreamHolder()
-    {
-        if (object) object->Release();
-    }
-};
-} // namespace
+// ---- cIGZUnknown ----
 
-cTSFamilyRelationship *cTSFamilyRelationshipSerialFace::Owner()
-{
-    return reinterpret_cast<cTSFamilyRelationship *>(reinterpret_cast<uint8_t *>(this) - 8);
-}
-
-// 0x4f2780: the record class id of a single relationship.
-uint32_t cTSFamilyRelationshipSerialFace::GetGZCLSID()
-{
-    return cTSFamilyRelationship::kClassId;
-}
-
-// 0x4f1fd0
-cTSFamilyRelationship *cTSFamilyRelationship::Construct()
-{
-    // The base interfaces' constructors store their own vtables first (dead stores in the original too).
-    // (volatile: keeps them as stores, as the original does.)
-    *reinterpret_cast<const void *volatile *>(&mPersistVTable) = GameAddress<void>(kBasePersistVTable);
-    *reinterpret_cast<const void *volatile *>(&mSerial.mVTable) = GameAddress<void>(kBaseSerialVTable);
-    mVTable = GameAddress<void>(kVTable);
-    mPersistVTable = GameAddress<void>(kPersistVTable);
-    mSerial.mVTable = GameAddress<void>(kSerialVTable);
-    mRefCount = 0;
-    mKey.type = 0;
-    mKey.group = 0;
-    mKey.instance = 0;
-    mKey.instanceHigh = 0;
-    new (&mTies) FamilyTieMap();
-    mKey.instance = 0;
-    mKey.group = 0;
-    mKey.type = kClassId;
-    return this;
-}
-
-// 0x4f2680
-cTSFamilyRelationship *cTSFamilyRelationship::Create()
-{
-    void *memory = ::operator new(sizeof(cTSFamilyRelationship));
-    if (!memory) return nullptr;
-    return static_cast<cTSFamilyRelationship *>(memory)->Construct();
-}
-
-// 0x4f2e90
 bool cTSFamilyRelationship::QueryInterface(uint32_t riid, void **out)
 {
-    uintptr_t face;
     switch (riid) {
     case kInterfaceId:
-    case 1:
-        *out = this;
-        As<ifaces::cITSFamilyRelationship>(this)->AddRef();
-        return true;
-    case kPersistResourceId:
-        face = reinterpret_cast<uintptr_t>(&mPersistVTable);
-        break;
-    case kSerializableId:
-        face = reinterpret_cast<uintptr_t>(&mSerial);
-        break;
-    default:
-        return false;
+    case 1: *out = static_cast<cITSFamilyRelationship *>(this); break;
+    case kPersistResourceId: *out = static_cast<cIGZPersistResource *>(this); break;
+    case kSerializableId: *out = static_cast<cIGZSerializable *>(this); break;
+    default: return false;
     }
-    *out = reinterpret_cast<void *>(-static_cast<uintptr_t>(this != nullptr) & face);
-    As<ifaces::cITSFamilyRelationship>(this)->AddRef();
+    AddRef();
     return true;
 }
 
-// 0x4f3720
+uint32_t cTSFamilyRelationship::AddRef() { return ++mRefCount; }
+
 uint32_t cTSFamilyRelationship::Release()
 {
     if (mRefCount <= 1) {
-        mVTable = GameAddress<void>(kVTable);
-        mPersistVTable = GameAddress<void>(kPersistVTable);
-        mSerial.mVTable = GameAddress<void>(kSerialVTable);
-        mTies.~FamilyTieMap();
-        ::operator delete(this, sizeof(cTSFamilyRelationship));
+        delete this;
         return 0;
     }
     return --mRefCount;
 }
+
+// ---- cIGZPersistResource ----
+
+bool cTSFamilyRelationship::SetKey(const cGZPersistResourceKey &key)
+{
+    mKey = key;
+    return true;
+}
+
+bool cTSFamilyRelationship::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSFamilyRelationship::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSFamilyRelationship::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+// ---- cITSFamilyRelationship ----
 
 // 0x4f2d50: the sim of the first tie of a type.
 bool cTSFamilyRelationship::GetTie(int32_t type, uint16_t *outSim)
@@ -188,50 +146,44 @@ bool cTSFamilyRelationship::RemoveTie(int32_t type)
 }
 
 // 0x4f3a90: the source's stream reader, read through the serializable face.
-bool cTSFamilyRelationship::ReadFrom(void *source)
+bool cTSFamilyRelationship::ReadFrom(cIGZUnknown *source)
 {
-    StreamHolder stream;
-    bool result;
-    if (VirtualSlot<bool(__thiscall *)(void *, uint32_t, void *)>(source, 0)(source, kStreamReaderId, &stream.object))
-        result = VirtualSlot<bool(__thiscall *)(void *, void *)>(&mSerial, 4)(&mSerial, stream.object);
-    else
-        result = false;
-    return result;
+    void *reader = nullptr;
+    if (!source->QueryInterface(kStreamReaderId, &reader)) return false;
+    fx::CountedRef<cIGZUnknown> stream;
+    stream.Adopt(static_cast<cIGZUnknown *>(reader));
+    return GetSerializable()->Read(As<ifaces::cIGZIStream>(stream.Get()));
 }
 
-// 0x4f3b90: the source's stream writer, written through the serializable face.
-bool cTSFamilyRelationship::WriteTo(void *target)
+// 0x4f3b90: the target's stream writer, written through the serializable face.
+bool cTSFamilyRelationship::WriteTo(cIGZUnknown *target)
 {
-    StreamHolder stream;
-    bool result;
-    if (static_cast<NarrowSlot<0, bool, uint32_t, void *> *>(target)->call(kStreamWriterId, &stream.object))
-        result = static_cast<NarrowSlot<3, bool, void *> *>(static_cast<void *>(&mSerial))->call(stream.object);
-    else
-        result = false;
-    return result;
+    void *writer = nullptr;
+    if (!target->QueryInterface(kStreamWriterId, &writer)) return false;
+    fx::CountedRef<cIGZUnknown> stream;
+    stream.Adopt(static_cast<cIGZUnknown *>(writer));
+    return GetSerializable()->Write(As<ifaces::cIGZOStream>(stream.Get()));
 }
 
-// 0x4f3dc0 (serial face slot 3): version, metadata, count, then (type u32, sim u16) per tie. Never reports a stream error.
-bool cTSFamilyRelationshipSerialFace::Write(ifaces::cIGZOStream *stream)
+// ---- cIGZSerializable ----
+
+// 0x4f3dc0: version, metadata, count, then (type u32, sim u16) per tie. Never reports a stream error.
+bool cTSFamilyRelationship::Write(ifaces::cIGZOStream *stream)
 {
-    cTSFamilyRelationship *owner = Owner();
-    stream->SetUint32(cTSFamilyRelationship::kWriteVersion);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(cTSFamilyRelationship::kWriteVersion);
-    stream->SetMetadata(metadata);
-    stream->SetUint32(static_cast<uint32_t>(owner->mTies.size()));
-    for (auto it = owner->mTies.begin(); it != owner->mTies.end(); ++it) {
-        stream->SetUint32(it->first);
-        stream->SetUint16(it->second);
+    stream->SetUint32(kWriteVersion);
+    stream->SetMetadata(new cRZVariant(uint32_t(kWriteVersion)));
+    stream->SetUint32(static_cast<uint32_t>(mTies.size()));
+    for (const auto &[type, sim] : mTies) {
+        stream->SetUint32(type);
+        stream->SetUint16(sim);
     }
     return true;
 }
 
-// 0x4f2f80 (serial face slot 4): version (ignored), count, then (type u32, sim u16) per tie, added to what is there. Never
-// clears the map or checks the stream; a failed read keeps the previous values.
-bool cTSFamilyRelationshipSerialFace::Read(ifaces::cIGZIStream *stream)
+// 0x4f2f80: version (ignored), count, then (type u32, sim u16) per tie, added to what is there. Never clears the map or
+// checks the stream; a failed read keeps the previous values.
+bool cTSFamilyRelationship::Read(ifaces::cIGZIStream *stream)
 {
-    cTSFamilyRelationship *owner = Owner();
     uint32_t version = 0, count = 0;
     stream->GetUint32(&version);
     stream->GetUint32(&count);
@@ -240,7 +192,69 @@ bool cTSFamilyRelationshipSerialFace::Read(ifaces::cIGZIStream *stream)
     for (uint32_t i = 0; i < count; ++i) {
         stream->GetUint32(&type);
         stream->GetUint16(&sim);
-        owner->mTies.emplace(static_cast<int32_t>(type), sim);
+        mTies.emplace(static_cast<int32_t>(type), sim);
     }
     return true;
+}
+
+// ---- adapters (the RVA hooks) ----
+
+using Adapters = cTSFamilyRelationshipAdapters;
+
+cTSFamilyRelationship *__fastcall Adapters::Construct(void *memory, void *) { return ::new (memory) cTSFamilyRelationship; }
+bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->Self::QueryInterface(riid, out);
+}
+uint32_t __fastcall Adapters::Release(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->Self::Release();
+}
+bool __fastcall Adapters::GetTie(Self *self, void *, int32_t type, uint16_t *outSim)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetTie(type, outSim);
+}
+bool __fastcall Adapters::GetTieType(Self *self, void *, uint16_t sim, int32_t *outType)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetTieType(sim, outType);
+}
+bool __fastcall Adapters::GetChildren(Self *self, void *, SimIdVector *out)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetChildren(out);
+}
+bool __fastcall Adapters::GetSiblings(Self *self, void *, SimIdVector *out)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetSiblings(out);
+}
+bool __fastcall Adapters::SetTie(Self *self, void *, int32_t type, uint16_t sim)
+{
+    [[msvc::forceinline_calls]] return self->Self::SetTie(type, sim);
+}
+bool __fastcall Adapters::RemoveSim(Self *self, void *, uint16_t sim)
+{
+    [[msvc::forceinline_calls]] return self->Self::RemoveSim(sim);
+}
+bool __fastcall Adapters::RemoveTie(Self *self, void *, int32_t type)
+{
+    [[msvc::forceinline_calls]] return self->Self::RemoveTie(type);
+}
+bool __fastcall Adapters::ReadFrom(Self *self, void *, cIGZUnknown *source)
+{
+    [[msvc::forceinline_calls]] return self->Self::ReadFrom(source);
+}
+bool __fastcall Adapters::WriteTo(Self *self, void *, cIGZUnknown *target)
+{
+    [[msvc::forceinline_calls]] return self->Self::WriteTo(target);
+}
+bool __fastcall Adapters::Write(cIGZSerializable *face, void *, ifaces::cIGZOStream *stream)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::Write(stream);
+}
+bool __fastcall Adapters::Read(cIGZSerializable *face, void *, ifaces::cIGZIStream *stream)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::Read(stream);
+}
+uint32_t __fastcall Adapters::GetGZCLSID(cIGZSerializable *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::GetGZCLSID();
 }

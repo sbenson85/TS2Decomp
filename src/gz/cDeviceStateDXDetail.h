@@ -3,6 +3,7 @@
 // failed device call, the maps from the engine's state indices to Direct3D's, and the word copy that tells whether
 // anything changed.
 #include <cstdint>
+#include <cstring>
 
 #include "game/game.h"
 #include "game/owned.h"
@@ -30,9 +31,7 @@ namespace nGZGraphic4::devstate_detail {
 inline void Report(HRESULT hr, uint32_t line)
 {
     if (FAILED(hr))
-        LogD3DError(static_cast<uint32_t>(hr),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9fba8)),
-                    line);
+        LogD3DError(hr, ts2_rva_d9fba8, line);
 }
 
 using StateName = ::nGZGraphic4StateName;
@@ -48,13 +47,17 @@ inline uint8_t *SamplerStateMap() { return ts2_rva_10ca510; }
 // Copies `count` words; true if any differed (the bit patterns: a float field holding NaN compares equal to itself).
 inline bool CopyWords(void *dst, const void *src, uint32_t count)
 {
-    uint32_t *to = static_cast<uint32_t *>(dst);
-    const uint32_t *from = static_cast<const uint32_t *>(src);
+    // Word by word through memcpy: the structs hold floats, so the words are read as bytes, never through a uint32_t
+    // lvalue.
+    auto *to = static_cast<unsigned char *>(dst);
+    const auto *from = static_cast<const unsigned char *>(src);
     uint32_t differ = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t word = from[i];
-        differ |= to[i] ^ word;
-        to[i] = word;
+    for (uint32_t i = 0; i < count; ++i, to += 4, from += 4) {
+        uint32_t word, old;
+        std::memcpy(&word, from, 4);
+        std::memcpy(&old, to, 4);
+        differ |= old ^ word;
+        std::memcpy(to, &word, 4);
     }
     return differ != 0;
 }

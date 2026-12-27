@@ -5,6 +5,7 @@
 // allocator, run on a copy for each side and compared as a whole: every entry field, every block's bytes, the name.
 #define NOMINMAX
 #include "difftest.h"
+#include "fast_random.h"
 #include "free_recorder.h"
 #include "gz/Gimex.h"
 #include "gz/GimexFshBlocks.h"
@@ -43,8 +44,8 @@ constexpr uint32_t kMergeMipmaps = 0x889a2d;
 
 __declspec(noinline) void ClearStack(uint8_t value)
 {
-    volatile uint8_t buffer[0x4000];
-    for (size_t i = 0; i < sizeof(buffer); ++i) buffer[i] = value;
+    volatile uint32_t buffer[0x1000];
+    for (volatile uint32_t &word : buffer) word = value * 0x01010101u;
 }
 
 struct Fill {
@@ -509,7 +510,12 @@ namespace {
 std::vector<uint8_t> MakeShape(Fill &fill, uint8_t type, int32_t width, int32_t height, uint32_t attributes, int32_t platform, size_t total)
 {
     std::vector<uint8_t> shape(total);
-    fill.Bytes(shape);
+    // The header and the first pixels as drawn; the rest of the pixels (up to 1 MB, only copied) from the fast noise, with
+    // the generator moved past the draws they used to take, so every header, size and flag of the test is unchanged.
+    const size_t drawn = std::min<size_t>(total, 0x100);
+    fill.Bytes(shape.data(), drawn);
+    fastrandom::FillNoise(shape.data() + drawn, total - drawn, fill.state);
+    fill.state = fastrandom::XorshiftSkip(fill.state, total - drawn);
     shape[0] = type;
     PutWord(shape.data() + 1, attributes, 3, platform);
     PutWord(shape.data() + 0x18, static_cast<uint32_t>(width), 4, platform);

@@ -2,14 +2,14 @@
 // 0xbbbfa0 (bursts) and 0xbbc560 (once per step). The layout and the rest of the class: src/ts/cTSParticlesEffect.h.
 #include "ts/cTSParticlesEffect.h"
 
-#include "game/game.h"
 #include "rz/RZMemory.h"
-#include "rz/cRZRandom.h"
 #include "ts/ParticleCurve.h"
+#include "ts/ParticleMath.h"
 #include "ts/cTSParticlesDescription.h"
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 
 using fx::Add;
 using fx::Div;
@@ -22,16 +22,11 @@ namespace {
 constexpr float kChunk = 0.06666667f;       // 1/15 s: the continuous emitter's longest piece (0xa0e1df80)
 constexpr float kTiny = 1e-06f;             // 0xa0db13d0: the velocity's size under which a particle is not stretched; the limit's margin
 constexpr float kPrerollMargin = 0.01f;     // 0xa0da74e8
-constexpr uint32_t kElementCell = 0x107cfc8, kBlockCell = 0x107cfcc, kBlockListCell = 0x107cfd0;
 constexpr uint64_t kFlagBursts = 0x1, kFlagOnce = 0x2, kFlagKeepLimit = 0x4;
 constexpr uint64_t kFlagRateByScale = 0x800, kFlagRateByScaleSquared = 0x1000, kFlagRateByScaleCubed = 0x2000;
 constexpr uint64_t kFlagClears = 0x40000000;
 
-cRZRandom &Random() { return *GameAddress<cRZRandom>(0x10fd138); }
-float RandomIn(float low, float high)
-{
-    return static_cast<float>(Random().RandomDoubleRangeUniform(static_cast<double>(low), static_cast<double>(high)));
-}
+float RandomIn(float low, float high) { return fx::RandomIn(low, high); }
 
 // An unsigned count as the game converts it (a signed conversion plus the table's 2^32 for the top bit).
 double AsDouble(int32_t value) { return static_cast<double>(static_cast<uint32_t>(value)); }
@@ -51,26 +46,29 @@ float Abs(float x) { return std::bit_cast<float>(std::bit_cast<uint32_t>(x) & 0x
 // cells chained, the last one ending the chain) when the free list has run dry.
 cTSParticle *TakeFromPool()
 {
-    void **const freeList = GameAddress<void *>(cTSParticlesEffect::kPoolFreeCell);
-    uintptr_t cell = reinterpret_cast<uintptr_t>(*freeList);
+    void *&freeList = fx::particle_pool::FreeList();
+    uintptr_t cell = reinterpret_cast<uintptr_t>(freeList);
     if (!cell) {
-        uint32_t *const raw = static_cast<uint32_t *>(RZMemory::Malloc(*GameAddress<uint32_t>(kBlockCell) + 8));
-        *raw = *GameAddress<uint32_t>(kBlockListCell);
-        cell = reinterpret_cast<uintptr_t>(raw + 1);
-        *GameAddress<uint32_t *>(kBlockListCell) = raw;
-        const uint32_t count = *GameAddress<uint32_t>(kBlockCell) / *GameAddress<uint32_t>(kElementCell);
-        const uintptr_t last = cell + (count - 1) * *GameAddress<uint32_t>(kElementCell);
+        const uint32_t elementSize = fx::particle_pool::ElementSize();
+        const uint32_t blockSize = fx::particle_pool::BlockSize();
+        uint32_t *&blockList = fx::particle_pool::BlockList();
+        uint32_t *const raw = static_cast<uint32_t *>(RZMemory::Malloc(blockSize + 8));
+        *raw = reinterpret_cast<uintptr_t>(blockList);
+        cell = reinterpret_cast<uintptr_t>(&raw[1]);
+        blockList = raw;
+        const uint32_t count = blockSize / elementSize;
+        const uintptr_t last = cell + (count - 1) * elementSize;
         if (cell < last) {
             uintptr_t at = cell;
             do {
-                *reinterpret_cast<uintptr_t *>(at) = at + *GameAddress<uint32_t>(kElementCell);
-                at += *GameAddress<uint32_t>(kElementCell);
+                *reinterpret_cast<uintptr_t *>(at) = at + elementSize;
+                at += elementSize;
             } while (at < last);
         }
         *reinterpret_cast<uint32_t *>(last) = 0;
-        *freeList = reinterpret_cast<void *>(cell);
+        freeList = reinterpret_cast<void *>(cell);
     }
-    *freeList = *reinterpret_cast<void **>(cell);
+    std::memcpy(&freeList, reinterpret_cast<const void *>(cell), sizeof(freeList));
     return reinterpret_cast<cTSParticle *>(cell);
 }
 
@@ -171,9 +169,9 @@ void cTSParticlesEffect::EmitContinuous(float step)
     const float dx = Sub(mLocal.translation.x, mPreviousPosition.x);
     const float dy = Sub(mLocal.translation.y, mPreviousPosition.y);
     const float dz = Sub(mLocal.translation.z, mPreviousPosition.z);
-    if (mDescription->m160 > 0.0f) {
+    if (mDescription->mRateBySpeed > 0.0f) {
         const float length = fx::SqrtF(Add(Add(Mul(dx, dx), Mul(dy, dy)), Mul(dz, dz)));
-        rate = Mul(Add(Mul(Div(length, whole), mDescription->m160), 1.0f), rate);
+        rate = Mul(Add(Mul(Div(length, whole), mDescription->mRateBySpeed), 1.0f), rate);
     }
     bool paused = false;
     float rest = whole;

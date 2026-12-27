@@ -40,7 +40,19 @@ uint32_t __fastcall RecordQuery(void *self, void * /*edx*/, uint32_t a, uint32_t
     return 0;
 }
 
-void *gFakeVTable[8];
+void *__fastcall RecordGetCatalog(void *self, void * /*edx*/)
+{
+    gCalls.push_back({16, self, 0, 0, gServiceResult});
+    return gServiceResult;
+}
+
+void *__fastcall RecordGetRouteManager(void *self, void * /*edx*/)
+{
+    gCalls.push_back({18, self, 0, 0, gServiceResult});
+    return gServiceResult;
+}
+
+void *gFakeVTable[19];
 
 struct FakeObject {
     void *vtable;
@@ -54,6 +66,8 @@ void SetupFakes()
     std::memset(gFakeVTable, 0, sizeof(gFakeVTable));
     gFakeVTable[2] = reinterpret_cast<void *>(&RecordRelease);
     gFakeVTable[5] = reinterpret_cast<void *>(&RecordQuery);
+    gFakeVTable[16] = reinterpret_cast<void *>(&RecordGetCatalog);
+    gFakeVTable[18] = reinterpret_cast<void *>(&RecordGetRouteManager);
     gFramework.vtable = gCached.vtable = gFromServiceA.vtable = gFromServiceB.vtable = gHeld.vtable = gFakeVTable;
 }
 
@@ -100,13 +114,67 @@ DIFF_TEST(Singleton_20ddfb_Get, 0x20ddfb)
 
                 SetGlobals(ctx, cachedIn, service);
                 ResetRun(result);
-                void *b = GetCachedSingleton();
+                cITSGlobals *b = TSGlobals();
                 void *cachedB = *ctx.image.At<void *>(0x10cc288);
                 ++ctx.cases;
                 if (a != b || cachedA != cachedB || !SameCalls(callsA, gCalls))
                     ctx.Fail("Get cached=%p service=%p result=%p: original %p (cache %p, %zu calls), ours %p (cache %p, %zu calls)",
                              cachedIn, service, result, a, cachedA, callsA.size(), b, cachedB, gCalls.size());
             }
+    SetGlobals(ctx, nullptr, nullptr);
+}
+
+// 0x20dee0 caches what slot 18 (GetRouteManager) of the globals gives in 0x10cc2b8; null is asked for again.
+DIFF_TEST(Singleton_20ddfb_CachedRouteManager, 0x20dee0)
+{
+    SetupFakes();
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20dee0);
+    void **const cell = ctx.image.At<void *>(0x10cc2b8);
+    for (void *cachedIn : {static_cast<void *>(nullptr), static_cast<void *>(&gHeld)})
+        for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(&gFromServiceA)}) {
+            SetGlobals(ctx, &gCached, nullptr);
+            *cell = cachedIn;
+            ResetRun(result);
+            void *const a[2] = {orig(), orig()};
+            void *const cellA = *cell;
+            const std::vector<Call> callsA = gCalls;
+
+            *cell = cachedIn;
+            ResetRun(result);
+            void *const b[2] = {CachedRouteManager(), CachedRouteManager()};
+            ++ctx.cases;
+            if (a[0] != b[0] || a[1] != b[1] || cellA != *cell || !SameCalls(callsA, gCalls))
+                ctx.Fail("CachedRouteManager cached=%p result=%p: original %p (%zu calls), ours %p (%zu calls)", cachedIn, result,
+                         a[0], callsA.size(), static_cast<void *>(b[0]), gCalls.size());
+        }
+    *cell = nullptr;
+    SetGlobals(ctx, nullptr, nullptr);
+}
+
+// 0x20ddbf caches what slot 16 (GetCatalog) of the globals gives in 0x10cc2d4; null is asked for again.
+DIFF_TEST(Singleton_20ddfb_GetCachedCatalog, 0x20ddbf)
+{
+    SetupFakes();
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20ddbf);
+    void **const cell = ctx.image.At<void *>(0x10cc2d4);
+    for (void *cachedIn : {static_cast<void *>(nullptr), static_cast<void *>(&gHeld)})
+        for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(&gFromServiceA)}) {
+            SetGlobals(ctx, &gCached, nullptr);
+            *cell = cachedIn;
+            ResetRun(result);
+            void *const a[2] = {orig(), orig()};
+            void *const cellA = *cell;
+            const std::vector<Call> callsA = gCalls;
+
+            *cell = cachedIn;
+            ResetRun(result);
+            void *const b[2] = {GetCachedCatalog(), GetCachedCatalog()};
+            ++ctx.cases;
+            if (a[0] != b[0] || a[1] != b[1] || cellA != *cell || !SameCalls(callsA, gCalls))
+                ctx.Fail("GetCachedCatalog cached=%p result=%p: original %p (%zu calls), ours %p (%zu calls)", cachedIn, result,
+                         a[0], callsA.size(), b[0], gCalls.size());
+        }
+    *cell = nullptr;
     SetGlobals(ctx, nullptr, nullptr);
 }
 
@@ -118,9 +186,9 @@ DIFF_TEST(Singleton_20ddfb_GetService, 0x1427b5)
         SetGlobals(ctx, &gCached, service);
         void *a = orig();
         SetGlobals(ctx, &gCached, service);
-        void *b = GetServiceObject();
+        cIGZFrameWork *b = RZFramework();
         ++ctx.cases;
-        if (a != b) ctx.Fail("GetServiceObject with service %p: %p vs %p", service, a, b);
+        if (a != b) ctx.Fail("RZFramework with service %p: %p vs %p", service, a, b);
     }
     SetGlobals(ctx, nullptr, nullptr);
 }
@@ -168,6 +236,33 @@ DIFF_TEST(Singleton_20ddfb_Release, 0x1cbd79)
         if (a.mObject != b.mObject || !SameCalls(callsA, gCalls))
             ctx.Fail("Release object=%p: original %zu calls, ours %zu calls", object, callsA.size(), gCalls.size());
     }
+}
+
+DIFF_TEST(Singleton_20ddfb_AcquireLanguageManager, 0x20db44)
+{
+    SetupFakes();
+    auto orig = ctx.Original<void *(__thiscall *)(void *)>(0x20db44);
+    void *priors[] = {nullptr, &gHeld};
+    void *services[] = {nullptr, &gFramework};
+    void *results[] = {nullptr, &gFromServiceA, &gFromServiceB};
+    for (void *prior : priors)
+        for (void *service : services)
+            for (void *result : results) {
+                SetGlobals(ctx, nullptr, service);
+                ScopedRef a{prior}, b{prior};
+                ResetRun(result);
+                void *ra = orig(&a);
+                std::vector<Call> callsA = gCalls;
+
+                SetGlobals(ctx, nullptr, service);
+                ResetRun(result);
+                void *rb = b.AcquireLanguageManagerRef();
+                ++ctx.cases;
+                if (ra != &a || rb != &b || a.mObject != b.mObject || !SameCalls(callsA, gCalls))
+                    ctx.Fail("AcquireLanguageManager prior=%p service=%p result=%p: original (%p, %p) ours (%p, %p)",
+                             prior, service, result, a.mObject, ra, b.mObject, rb);
+            }
+    SetGlobals(ctx, nullptr, nullptr);
 }
 
 namespace {

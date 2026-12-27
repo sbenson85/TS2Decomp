@@ -130,7 +130,7 @@ public:
 
     // +0x00 the vtable
     int32_t mRefCount = 0;                     // +0x04
-    uint32_t mUnused08[4] = {};                // +0x08 cleared by the constructor, never used
+    uint32_t mUnidentified08[4] = {};          // UNKNOWN: +0x08, cleared by the constructor; no reader in src
     uint32_t mNodeId = 0;                      // +0x18 ("id")
     uint32_t mWantId = 0;                      // +0x1c ("wantID": the want definition's id)
     uint32_t mSubjectType = 0;                 // +0x20 ("subjectType" 0-5, else the definition's object type)

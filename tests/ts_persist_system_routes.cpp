@@ -22,8 +22,9 @@ struct AdapterRow {
 };
 
 // Every RVA hook of src/hook/tables/cTSPersistSystem.cpp but the constructor / destructor adapters (FX's tests) and the
-// four non-virtual members (hooked at the member). Not listed: SetKeyedObject 0x1e5200 and vf168_56 0x1e3b10, verified by
-// byte match through our vtable (matchcheck v8) and without a difftest, so no test runs their adapters (a gap: lane GD's notes).
+// four non-virtual members (hooked at the member). Not listed: SetKeyedObject 0x1e5200, tested directly by
+// tests/ts_persist_system_keyed.cpp, and vf168_56 0x1e3b10, whose adapter no test runs yet (tests/ts_persist_system_ip.cpp
+// tests SaveResourceNames, the body it forwards to; a gap: lane GD's notes).
 const AdapterRow kAdapters[] = {
     {0x1e0930, "GetServicePriority"},
     {0x1dae50, "GetResourceManager"},
@@ -32,9 +33,9 @@ const AdapterRow kAdapters[] = {
     {0x1dea10, "UnlockSystem"},
     {0x1e5e40, "StopBackgroundOpen"},
     {0x1e2d50, "vf56"},
-    {0x1e0890, "vf3"},
-    {0x1dfd00, "vf49"},
-    {0x1dd9d0, "vf52"},
+    {0x1e0890, "PrimaryGetResource"},
+    {0x1dfd00, "FindCachedResource"},
+    {0x1dd9d0, "LoadResource"},
     {0x1defd0, "ClearSpeculativeLoader"},
 };
 

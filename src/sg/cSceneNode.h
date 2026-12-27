@@ -88,11 +88,11 @@ public:
     uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override;   // 50: 0xa4f710
     // 31 / 32 (shared 0x1413e0, `return this`): the scene of a node is the first ancestor whose slot 32 answers, so the
     // scene node ends the climb (the tree code's NodeBoundFlagChanged queues a node on it).
-    uint32_t GetFromParent31() override;
-    uint32_t GetFromParent32() override;
+    cISceneNode *GetSceneConst() override;
+    cISceneNode *GetScene() override;
     // 43 / 44 / 51 (shared 0xa37380 / 0xa37360 / 0xa37260): the Impl's iterator builders (ours).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
 
     // ---- cIBoundedNode: a scene is everywhere, and no partition holds it ----
@@ -100,7 +100,7 @@ public:
     bool IsEverywhere() override { return true; }                                    // 70: shared 0x144910
     cBoundBox GetBoundBoxIn(const cTransform34 *frame) override;               // 71: 0xa4eaf0, the largest box
     cBoundBox GetBoundBox() override;                                           // 72: 0xa4eb20
-    bool IntersectsBound(uint32_t, uint32_t) override { return true; }                  // 73: shared 0x1477b0
+    bool IntersectsBound(nGZCompGeom::cIBound *, const AffineTransform3 *) override { return true; } // 73: shared 0x1477b0
     bool IntersectsLinear(nGZCompGeom::cILinear3 *) override { return true; }  // 74: shared 0x148260
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) override;    // 75: 0xa4eae0, a hit at 0
 
@@ -113,7 +113,8 @@ public:
     bool AddPartition(cIPartitionNode *partition) override;                     // 81: 0xa4ec10
     bool UpdateNode(cIBoundedNode *node) override;                              // 82: 0xa4eda0
     bool InsertNode(cIBoundedNode *node) override;                              // 83: 0xa4eb50
-    uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg) override; // 84: 0xa4f470
+    uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                        const AffineTransform3 *shapeFrame) override; // 84: 0xa4f470
     uint32_t QueryLinear(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) override;           // 85: 0xa4f510
     void RayCast(float *t, void *context, cINearerIntersectionQueryStrategy *visitor,
                  nGZCompGeom::cILinear3 *linear) override;                      // 86: 0xa4f5a0
@@ -122,7 +123,8 @@ public:
     // ---- cISceneNode ----
     cISGResource *GetResourceConst() override; // 88: 0xa4e540, the virtual base
     cISGResource *GetResource() override;      // 89: 0xa4e540
-    uint32_t SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg) override; // 90: 0xa4ee80
+    uint32_t SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                             const AffineTransform3 *shapeFrame) override; // 90: 0xa4ee80
     uint32_t SceneQueryLinear(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) override;           // 91: 0xa4eed0
     uint32_t SceneRayCast(float *t, cINearerIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) override; // 92: 0xa4efd0
     void SceneCull(void *viewer) override;      // 93: 0xa4f040
@@ -137,7 +139,7 @@ public:
     cPersistTypeInfo GetTypeInfo() override; // 0xa4f750: {"cSceneNode", 0x25232b11, 4}
     // 0xa4fc00: the record, the cSGResource part (0xa3ced0), the partition part (0xa4fbd0 -> 0xadff10).
     void Write(ifaces::cIGZPersistWriter *writer) override;
-    uint32_t GetOwnerInfo() override; // 0xa4f2f0: the cSGResource part's (0xa3c750)
+    void *GetOwnerInfo() override; // 0xa4f2f0: the cSGResource part's (0xa3c750)
 
     // ---- cIGZPersistResource (+0x6c) ----
     uint32_t GetRefCount() override; // 0xa4ea20 -> 0x3a56a0: the node's count

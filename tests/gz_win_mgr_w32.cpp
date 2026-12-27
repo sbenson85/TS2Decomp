@@ -22,8 +22,8 @@
 // three canvas messages and eight windows (a parent forest; DoMessage, the mouse slot 96, flags, ids, the hit tests).
 // Stand-ins: the root window's constructor 0x92fded, the cursor manager's 0x9d0158 (and ours, ConstructManager) and the
 // message box's 0x952874 log their
-// arguments and hand back the fakes. The cRZVariant constructor 0x9c7c75 / destructor 0x9c7d0c and the stopwatch's
-// restart 0x1c95ec are the originals on both sides. The Win32 imports (ShowCursor 0xd9a4b0, ClientToScreen 0xd9a5e0,
+// arguments and hand back the fakes. The cRZVariant constructor 0x9c7c75 / destructor 0x9c7d0c are the originals on both
+// sides; the stopwatch's restart is 0x1c95ec on the image's side and ours (cRZStopwatch::Restart) on ours. The Win32 imports (ShowCursor 0xd9a4b0, ClientToScreen 0xd9a5e0,
 // SetCursorPos 0xd9a4b4, Sleep 0xd9a144, PeekMessageA 0xd9a578, TranslateMessage 0xd9a580, DispatchMessageA 0xd9a57c,
 // PostMessageA 0xd9a570) are logging fakes for the whole test: the real SetCursorPos / ShowCursor are never reached. The
 // pump's PeekMessageA plays a script (nothing, other messages, results for other windows, then the window's result or
@@ -49,7 +49,9 @@
 
 #include "game/game.h"
 #include "gz/cGZClipboardManagerClipboard.h"
+#include "gz/cGZWin.h"
 #include "gz/cGZWinMgrW32.h"
+#include "ui/cGZWinMsgBox.h"
 #include "gz/cRZCursor.h"
 
 #include <algorithm>
@@ -830,7 +832,7 @@ void Dump(Blob &b, void *object, bool ours)
     b.push_back(uint32_t(m.mTimerWindows.size()));
     uint32_t next = 0;
     for (auto it = m.mTimerWindows.begin(); it != m.mTimerWindows.end() && it != m.mTimerNext; ++it) ++next;
-    for (uint32_t w : m.mTimerWindows) UnionWord(b, w);
+    for (cIGZUnknown *w : m.mTimerWindows) UnionWord(b, uint32_t(reinterpret_cast<uintptr_t>(w)));
     b.push_back(next);
     b.push_back(Word32(object, 0x1c8));
     for (uint32_t off = 0x1d0; off < 0x1e0; off += 4) b.push_back(Word32(object, off));
@@ -1239,9 +1241,9 @@ void winmgr_test::RunSeeds(difftest::Context &ctx, const char *name, uint32_t se
     iat.Set(0xd9a570, reinterpret_cast<void *>(&FakePostMessage));
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch rootCtor(0x92fded, shape::CodeOf(&RootCtor));
+    shape::StandIn rootCtor(0x92fded, &cGZWin_ConstructWithMgr, &RootCtor);
     shape::StandIn cursorCtor(0x9d0158, &cRZCursorAdapters::ConstructManager, &CursorCtor);
-    shape::CodePatch boxCtor(0x952874, shape::CodeOf(&BoxCtor));
+    shape::StandIn boxCtor(0x952874, &cGZWinMsgBox_Constructor, &BoxCtor);
     shape::StandIn notifier(0x9c5ab4, &GetMessageServer, &NotifierStandIn);
     shape::StandIn server(0x9c5a89, &GetCachedMessageServer, &ServerStandIn);
     svcfx::gFrameworkIndex = 0; // the COM object: svcfx fake 0

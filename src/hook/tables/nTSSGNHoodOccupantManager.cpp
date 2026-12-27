@@ -1,5 +1,6 @@
 #include "hook/hooks.h"
 #include "ts/nTSSGNHoodOccupantManager.h"
+#include "ts/nTSSGNHoodOccupantManagerTerrain.h"
 
 namespace {
 
@@ -29,11 +30,12 @@ const HookSpec kHooks[] = {
     {"nTSSG_cNHoodOccupantManager_vf8_9", 0x2a93c0, 32, 0x4a43dfbe, SGOCC_ADAPTER(SetMergeFlora)},
     {"nTSSG_cNHoodOccupantManager_vf8_11", 0x2a9610, 32, 0x67d24007, SGOCC_ADAPTER(UpdateFade)},
     {"nTSSG_cNHoodOccupantManager_vf8_5", 0x2a8780, 32, 0x82e567cd, SGOCC_ADAPTER(BuildScene)},
+    {"nTSSG_SGTextPair_CopyConstruct", 0x2a4cb0, 32, 0xd2d82918, SGOCC_ADAPTER(CopyConstructTextPair)},
     {"FUN_a02a9ba0", 0x2a9ba0, 32, 0xa0ce1283, MemberAddress<&nTSSG::cNHoodOccupantManager::RefreshOccupant>()},
     {"FUN_a02a8040", 0x2a8040, 32, 0xfa7d280d, MemberAddress<&nTSSG::cNHoodOccupantManager::HighlightOccupant>()},
     {"FUN_a02a8e30", 0x2a8e30, 32, 0xcfcde24f, MemberAddress<&nTSSG::cNHoodOccupantManager::ClearOccupantHighlight>()},
     {"FUN_a02a9260", 0x2a9260, 32, 0x5c2c66b4, MemberAddress<&nTSSG::cNHoodOccupantManager::ApplyTexts>()},
-    {"FUN_a02a8020", 0x2a8020, 22, 0x89892460, MemberAddress<&nTSSG::cNHoodOccupantManager::ApplyRef78Setting>()},
+    {"FUN_a02a8020", 0x2a8020, 22, 0x89892460, MemberAddress<&nTSSG::cNHoodOccupantManager::ApplyFxCubeSetting>()},
     // lane GW: the scene-building helpers
     {"nTSSG_cNHoodOccupantManager_ChangeNodeFlags", 0x2a5560, 32, 0xaaa23ca9,
         reinterpret_cast<void *>(&nTSSG::cNHoodOccupantManager::ChangeNodeFlags)},
@@ -57,12 +59,22 @@ const HookSpec kHooks[] = {
         MemberAddress<&nTSSG::cNHoodOccupantManager::RebuildMergedLayers>()},
     {"nTSSG_cNHoodOccupantManager_BuildFloraNode", 0x2a5a40, 32, 0xe62b294f,
         MemberAddress<&nTSSG::cNHoodOccupantManager::BuildFloraNode>()},
+    {"nTSSG_WorldToLotPoint", 0x2a8640, 32, 0x81d859c8, reinterpret_cast<void *>(&nTSSG::WorldToLotPoint)},
     {"FUN_a02a81f0", 0x2a81f0, 32, 0x611a2415, MemberAddress<&nTSSG::cNHoodOccupantManager::PrepareBuildAll>()},
     {"FUN_a02a7be0", 0x2a7be0, 32, 0x701c89de, MemberAddress<&nTSSG::cNHoodOccupantManager::MergeLayerChildren>()},
     {"FUN_a02a7130", 0x2a7130, 32, 0xf3a0b4b5, MemberAddress<&nTSSG::cNHoodOccupantManager::AddFaceCOccupant>()},
     {"FUN_a02a5ef0", 0x2a5ef0, 32, 0x0d42f7fb, MemberAddress<&nTSSG::cNHoodOccupantManager::AddFloraOccupant>()},
     {"FUN_a02a63a0", 0x2a63a0, 32, 0xa5bed6b7, MemberAddress<&nTSSG::cNHoodOccupantManager::AddOtherOccupant>()},
     {"FUN_a02a69b0", 0x2a69b0, 32, 0x1c15e683, MemberAddress<&nTSSG::cNHoodOccupantManager::AddRoadOccupant>()},
+    // lane 261112m: cNHoodTerrain's terrain mesh and its range copies (no owner group recorded; LT2c3d)
+    {"CopyCursorRangeToVector12", 0x2987e0, 32, 0xee80e1ba, reinterpret_cast<void *>(&nGZSceneGraph::AppendVector3Range)},
+    {"CopyCursorRangeToVector8", 0x298730, 32, 0xa408cf7b, reinterpret_cast<void *>(&nGZSceneGraph::AppendVector2Range)},
+    {"FUN_a029de40", 0x29de40, 32, 0x1786b717, reinterpret_cast<void *>(&nTSSG::BuildNHoodTerrainMesh)},
+    {"FUN_a02a9000", 0x2a9000, 32, 0x00dc6139,
+        MemberAddress<&nTSSG::cNHoodOccupantManager::AddLightingSample>()},
+    {"FUN_a0b3c070", 0xb3c070, 32, 0xc36457da, reinterpret_cast<void *>(&nTSSG::StartSceneTreeEffects)},
+    {"nTSSG_cNHoodOccupantManager_AttachOccupantNode", 0x2a53f0, 32, 0x9153cef9,
+        MemberAddress<&nTSSG::cNHoodOccupantManager::AttachOccupantNode>()},
 };
 REGISTER_HOOKS(kHooks);
 

@@ -4,6 +4,7 @@
 #include "difftest.h"
 #include "impfx.h"
 #include "rz/cRZThreadSignal.h"
+#include "vt_pairs.h"
 
 #include <array>
 #include <cstdint>
@@ -84,10 +85,12 @@ DIFF_TEST(RZThreadSignal_Slots, 0x9ccb93)
                 }
             });
         drawfx::Same(ctx, a.first, b.first, "slots", seed, a.second.empty() ? b.second : a.second);
-        // The table word each constructor stores (ours the owned static ts2_rva_e61b7c, the image's table in this build).
-        if (so->mVTable != su->mVTable) ctx.Fail("seed %u: table word %p / %p", seed, so->mVTable, su->mVTable);
+        // The table word each constructor stores (the game's table and ours, a vtable pair: tests/vt_pairs.h).
+        if (!vtpair::IsTableOf(vtpair::WordAt(so), vtpair::Side::Original, cRZThreadSignal::kVTable)
+            || !vtpair::IsTableOf(vtpair::WordAt(su), vtpair::Side::Ours, cRZThreadSignal::kVTable))
+            ctx.Fail("seed %u: table word %x / %x", seed, vtpair::WordAt(so), vtpair::WordAt(su));
         // The event handles are fake: the deleting destructors' CloseHandle goes to the fake (both through the slot).
         ctx.Original<U1>(kDeleting)(so, 1);
-        su->DeletingDestructor(1);
+        cRZThreadSignalAdapters::DeletingDestructor(su, nullptr, 1);
     }
 }

@@ -197,7 +197,7 @@ void Step(int mode, EffectsWorld &w, Effect *t, Effect *follower, std::mt19937 &
         break;
     }
     case 19: {
-        auto *pair = reinterpret_cast<float *>(gSettings.mBefore);
+        auto *pair = &gSettings.mGlobalWind.x;
         pair[0] = Wild(r);
         pair[1] = Wild(r);
         const uint32_t quadrant = r() % 3 ? r() % 6 : r();
@@ -455,7 +455,7 @@ DIFF_TEST(Meta_Effect_Frame, 0xbfe210)
                 b.push_back(0x0b000000u | frame);
                 const float step = float(1 + r() % 8) / 32.0f;
                 if (!object->mRunning) break; // the scene steps a running effect only: Start may not have run its body
-                auto *const wind = reinterpret_cast<float *>(gSettings.mBefore);
+                auto *const wind = &gSettings.mGlobalWind.x;
                 for (int i = 0; i < 3; ++i) wind[i] = Tame(r);
                 if (r() % 5 == 0) object->mPrerollPending = true; // the preroll with particles in the list
                 if (r() % 4 == 0) object->mFollowerSet = !object->mFollowerSet; // a handed-on effect emits nothing
@@ -1340,7 +1340,7 @@ DIFF_TEST(Meta_Effect_Init, 0xc006f0)
             first->mAlphaVary = Tame(r);
             first->mAspectVary = Tame(r);
             first->mColorVary = {Tame(r), r() % 3 == 0 ? 0.0f : Tame(r), Tame(r)};
-            if (r() % 5 == 0) first->m38 = first->m44 = {0.0f, 0.0f, 0.0f};
+            if (r() % 5 == 0) first->mDirectionMin = first->mDirectionMax = {0.0f, 0.0f, 0.0f};
             if (r() % 7 == 0) first->mEmitVolume = {0.0f, 0.0f};
             const auto pathPoints = [&](std::vector<cTSParticlePathPoint> &points) {
                 points.clear();
@@ -1392,7 +1392,7 @@ DIFF_TEST(Meta_Effect_Init, 0xc006f0)
                 object->mSource.mMin = object->mSource.mMax = {0.0f, 0.0f, 0.0f};
                 first->mBombCentre = {kStep[r() % 5], 0.0f, 0.0f};
                 object->mLocal = EffectsTransform{};
-                first->m38 = first->m44 = {1.0f, 0.0f, 0.0f};
+                first->mDirectionMin = first->mDirectionMax = {1.0f, 0.0f, 0.0f};
                 low = uint32_t(first->mFlags);
             }
             const bool nanEdge = seed % 53 == 17;
@@ -1408,13 +1408,13 @@ DIFF_TEST(Meta_Effect_Init, 0xc006f0)
                 const unsigned axis = r() % 3;
                 if (nanKind == 0) { // the bomb: 0 * inf is a NaN beside the velocity's own
                     first->mBomb = std::numeric_limits<float>::infinity();
-                    first->m38 = first->m44 = {Nan(r), Nan(r), Nan(r)};
+                    first->mDirectionMin = first->mDirectionMax = {Nan(r), Nan(r), Nan(r)};
                     float c[3] = {point[0], point[1], point[2]};
                     c[axis] += 1.0f;
                     first->mBombCentre = {c[0], c[1], c[2]};
                 } else if (nanKind == 1) { // the nudge along the velocity: 0 / 0 beside a NaN position
                     low |= 0x10u;
-                    first->m38 = first->m44 = {0.0f, 0.0f, 0.0f};
+                    first->mDirectionMin = first->mDirectionMax = {0.0f, 0.0f, 0.0f};
                     first->mEmitVolume = {0.0f, 0.0f};
                     float *box = &object->mSource.mMin.x;
                     box[axis] = box[axis + 3] = Nan(r);

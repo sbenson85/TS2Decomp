@@ -2,20 +2,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
+#include "game/owned.h"
 #include "gz/cGZDBSegmentPackedFile.h"    // GZServiceAllocator
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZSerializable.h"
+#include "misc/StartupObjects.h"          // startupobj::ZeroedVector20
+#include "rz/MessageIdSet.h"
 #include "rz/RZUnknownBase.h"
+#include "rz/cRZString.h"
+#include "ts/c2DArray.h"
+#include "ts/cCheatCommand.h"
 
 namespace ifaces {
 class cIGZIStream;
 class cIGZOStream;
 } // namespace ifaces
 class cIGZString;
+class cITSLotInfo;
 
 // cTSNHoodTerrain: the neighbourhood's height field and its derived maps; owns the NHOOD_TERRAIN record 0xabcb5da4
 // (one per hood, ~83 KB: 129 x 129 float heights plus a 129 x 129 byte map). Structure pass: lane DD
@@ -31,30 +39,66 @@ class cTSNHoodTerrain;
 // The type-id lists the queries fill (slots 25, 26, 30): the caller's vectors, grown through the allocator service as the
 // original's push_back (0x4ac0f0, allocating through 0x4abb30) does.
 using TerrainTypeIdVector = std::vector<uint8_t, GZServiceAllocator<uint8_t>>;
-// The height samples ImportHeights (slot 36) has an import source's heights object fill: freed through the allocator service.
+// The height samples ImportHeights (slot 36) has a lot's base lot info fill (cITSBaseLotInfo::GetHeights): freed through the allocator service.
 using TerrainHeightVector = std::vector<float, GZServiceAllocator<float>>;
 
-#include "ts/c2DArray.h"
+// Value of the static paint-info hash map at 0x10dab00 (std::unordered_map<uint8_t, cTSNHoodTerrainPaintInfo>; node
+// size 0x88: 8-byte list links + 4-byte padded uint8_t key + 0x7c-byte value).
+struct cTSNHoodTerrainPaintInfo {
+    float mWeightMultiplier = 0.0f;            // +0x00 (node +0x0c)
+    cRZString mName;                           // +0x04 (node +0x10)
+    uint8_t mFlag = 0;                         // +0x24 (node +0x30)
+    cRZString mAltName;                        // +0x28 (node +0x34)
+    startupobj::ZeroedVector20 mFalloffCurve{}; // +0x48 (node +0x54)
+    int32_t mRadiusCells = 0;                  // +0x58 (node +0x64)
+    float mMaxDistance = 0.0f;                 // +0x5c (node +0x68)
+    nTSWorld::c2DArray<uint8_t> mWeightMap;    // +0x60 (node +0x6c)
+};
+static_assert(sizeof(cTSNHoodTerrainPaintInfo) == 0x7c);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mName) == 0x04);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mFlag) == 0x24);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mAltName) == 0x28);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mFalloffCurve) == 0x48);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mRadiusCells) == 0x58);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mMaxDistance) == 0x5c);
+static_assert(offsetof(cTSNHoodTerrainPaintInfo, mWeightMap) == 0x60);
 
-// A node of the static terrain-type table 0x10dab00 (a hash map keyed by the one-byte type id, FNV-1a over that byte:
-// cTSNHoodTerrain::FindType; its list head pointer at 0x10dab04 is a circular list whose sentinel is the head node). SetSize
-// resizes the per-type weight map embedded at +0x6c; slots 29-33 read the id, the two names and the flag.
+// Raw node view of the static paint-info map 0x10dab00 (kept for existing tests that build synthetic hash tables).
 struct cTSNHoodTerrainTypeNode {
     cTSNHoodTerrainTypeNode *mNext;        // +0x00
     cTSNHoodTerrainTypeNode *mPrev;        // +0x04
     uint8_t mId;                           // +0x08 the key
-    uint8_t mUnread09[7];                  // +0x09
+    float mWeightMultiplier;               // +0x0c
     uint8_t mName[0x20];                   // +0x10 a cRZString (GetTypeName copies it out)
     uint8_t mFlag;                         // +0x30 GetTypeFlag
-    uint8_t mUnread31[3];                  // +0x31
-    uint8_t mAltName[0x20];                // +0x34 a cRZString (GetTypeAltName assigns it out)
-    uint8_t mUnread54[0x18];               // +0x54
+    alignas(4) uint8_t mAltName[0x20];     // +0x34 a cRZString (GetTypeAltName assigns it out)
+    startupobj::ZeroedVector20 mFalloffCurve; // +0x54
+    int32_t mRadiusCells;                  // +0x64
+    float mMaxDistance;                    // +0x68
     nTSWorld::c2DArray<uint8_t> mWeightMap; // +0x6c per-vertex weight of this type (GetTypeWeightMap: its data)
 };
+static_assert(sizeof(cTSNHoodTerrainTypeNode) == 0x88);
 static_assert(offsetof(cTSNHoodTerrainTypeNode, mName) == 0x10);
 static_assert(offsetof(cTSNHoodTerrainTypeNode, mFlag) == 0x30);
 static_assert(offsetof(cTSNHoodTerrainTypeNode, mAltName) == 0x34);
 static_assert(offsetof(cTSNHoodTerrainTypeNode, mWeightMap) == 0x6c);
+
+// One entry of the static terrain-type vector at 0x10daae8 (0x828 bytes: name, cliff/beach paint ids, 32x16 paint map).
+struct cTSNHoodTerrainTypeEntry {
+    cRZString mName;               // +0x00
+    uint32_t mCliffPaintId = 0;    // +0x20
+    uint32_t mBeachPaintId = 0;    // +0x24
+    uint32_t mPaintMap[32][16]{};  // +0x28 [altitudeRow][lotProximityCol]
+};
+static_assert(sizeof(cTSNHoodTerrainTypeEntry) == 0x828);
+static_assert(offsetof(cTSNHoodTerrainTypeEntry, mCliffPaintId) == 0x20);
+static_assert(offsetof(cTSNHoodTerrainTypeEntry, mBeachPaintId) == 0x24);
+static_assert(offsetof(cTSNHoodTerrainTypeEntry, mPaintMap) == 0x28);
+
+using cTSNHoodTerrainPaintMap = std::unordered_map<uint8_t, cTSNHoodTerrainPaintInfo>;
+using cTSNHoodTerrainTypeVector = std::vector<cTSNHoodTerrainTypeEntry>;
+static_assert(sizeof(cTSNHoodTerrainPaintMap) == 0x20);
+static_assert(sizeof(cTSNHoodTerrainTypeVector) == 12);
 
 // One vertex's paint: up to three terrain-type layers (type 0 ends the list). Weights are normalised to sum 250 by
 // RebuildDerivedMaps; GetVertexTypeWeight returns the low byte.
@@ -93,7 +137,7 @@ public:
     virtual float GetHeightAt(int32_t x, int32_t y) = 0;            // slot 10, 0x4afc10 (ret 8)
     virtual float GetInterpolatedHeight(float x, float z) = 0;      // slot 11, 0x4af9e0 (ret 8)
     virtual void GetHeightRange(const uint32_t *rect, float *minHeight, float *maxHeight) = 0; // slot 12, 0x4af650 (ret 0xc)
-    virtual void WorldToVertex(float x, float z, int32_t *vx, int32_t *vz) = 0; // slot 13, 0x4ae780 (ret 0x10)
+    virtual void WorldToVertex(float x, float z, int32_t *vx, int32_t *vz) = 0; // slot 13, 0x4ae780 (ret 0x10) eax-ignored: the vz out pointer, loaded for the last store
     virtual void GetVertexNormal(uint32_t x, uint32_t y, cTSNHoodTerrainVec3 *out) = 0; // slot 14, 0x4af700 (ret 0xc)
     virtual void SetWaterLevel(float level) = 0;                    // slot 15, folded 0x4b21f0 (ret 4)
     virtual float GetWaterLevel() = 0;                              // slot 16, folded 0x432e40
@@ -116,7 +160,7 @@ public:
     virtual uint8_t GetTypeFlag(uint8_t type) = 0;                  // slot 33, 0x4b04a0 (ret 4), static table
     virtual uint8_t GetMaxTypeId() = 0;                             // slot 34, 0x4b0290 (6 bytes): byte 0x10daad5
     virtual void SlopeRect(const int32_t *rect, float angleDegrees, int32_t passes, float strength, uint32_t lockLots) = 0; // slot 35, 0x4b2700 (ret 0x14, EH)
-    virtual void ImportHeights(void *source) = 0;                   // slot 36, 0x4b02a0 (ret 4, EH, magic static)
+    virtual void ImportHeights(cITSLotInfo *lot) = 0;                  // slot 36, 0x4b02a0 (ret 4, EH, magic static)
     virtual bool IsVertexUnderWater(uint32_t x, uint32_t y) = 0;    // slot 37, 0x4b0110 (ret 8)
     virtual bool IsCellUnderWater(uint32_t x, uint32_t y) = 0;      // slot 38, 0x4b0030 (ret 8)
     virtual bool IsCellAboveWater(uint32_t x, uint32_t y) = 0;      // slot 39, 0x4affc0 (ret 8)
@@ -137,7 +181,8 @@ public:
     static constexpr uint32_t kPersistVTable = 0xdcc218;
     static constexpr uint32_t kMessageVTable = 0xdcc24c;
     static constexpr uint32_t kClassId = 0xabcb5da4;       // GetGZCLSID, the record type NHOOD_TERRAIN
-    static constexpr uint32_t kTerrainIid = 0xabcb5d7a;    // QI -> +8 (as is 0xe4fda3d4 cIGZSerializable)
+    static constexpr uint32_t kTerrainIid = 0xabcb5d7a;    // QI -> +8
+    static constexpr uint32_t kSerializableIid = 0xe4fda3d4; // cIGZSerializable: QI -> +8 too (the terrain face)
     static constexpr uint32_t kPersistResourceIid = 0x456b8f1d; // QI -> +0xc
     static constexpr uint32_t kRecordVersion = 4;          // Write
     static constexpr uint32_t kArrayClassId = 0x6b943b43;  // c2DArray GetGZCLSID
@@ -197,7 +242,7 @@ public:
     uint8_t GetTypeFlag(uint8_t type) override;
     uint8_t GetMaxTypeId() override;
     void SlopeRect(const int32_t *rect, float angleDegrees, int32_t passes, float strength, uint32_t lockLots) override;
-    void ImportHeights(void *source) override;
+    void ImportHeights(cITSLotInfo *lot) override;
     bool IsVertexUnderWater(uint32_t x, uint32_t y) override;
     bool IsCellUnderWater(uint32_t x, uint32_t y) override;
     bool IsCellAboveWater(uint32_t x, uint32_t y) override;
@@ -226,12 +271,18 @@ public:
     void ResetHeights();                     // 0x4afd90: create mHeights, Resize(vertsX, vertsY), fill 45.0f
     void ResetVertexFlags();                 // 0x4aff00: create mVertexFlags, Resize, zero
     void RegisterCheatAndMessages();         // 0x4afcd0 (EH): cTerrainTypeChangeCheat to the cheat service, AddNotification
-    void RecomputeNormals(const uint32_t *rect); // 0x4ade70 (ret 4, 1.4 KB; original)
-    void ComputeLotDistance();               // 0x4ae410 (tentative; original)
-    void ComputePaintWeights();              // 0x4ae7f0 (1.2 KB, tentative; original)
-    void FlattenUnderLot(int32_t lotId);     // 0x4aee30 (ret 4, EH; original)
-    static cTSNHoodTerrainTypeNode *FindType(uint8_t type); // the static table's find (inline in slots 19, 29, 31-33)
-    static void LoadTerrainTypes();          // 0x4b0c00 (cdecl, 4.3 KB, EH; original): ini file I/O, once (byte 0x10daad4)
+    void RecomputeNormals(const uint32_t *rect); // 0x4ade70 (ret 4, 1.4 KB)
+    void ComputeLotDistance();               // 0x4ae410 (432 B)
+    void MarkLocked(const int32_t *rect, std::vector<bool> *locked, bool lockLots); // 0x4ae5c0 (ret 0xc, 445 B)
+    void ComputePaintWeights();              // 0x4ae7f0 (1.2 KB)
+    void AddPaintWeight(int32_t x, int32_t y, uint8_t type, float weight); // 0x4ad370 (ret 0x10, 209 B)
+    void FlattenUnderLot(int32_t lotId);     // 0x4aee30 (ret 4, EH, 432 B)
+    static uint8_t __cdecl SpreadDistance(std::vector<std::vector<uint8_t>> *grid, uint8_t startVal, uint8_t steps); // 0x4aefe0 (316 B)
+    static cTSNHoodTerrainPaintInfo *FindType(uint8_t type); // the static table's find (inline in slots 19, 29, 31-33)
+    static void __cdecl LoadTerrainTypes();  // 0x4b0c00 (cdecl, 4.3 KB, EH): ini file I/O, once (byte 0x10daad4)
+    static void __cdecl ParsePaintInfoCallback(const cIGZString *key, const cIGZString *value, void *userData); // 0x4ad450 (1.3 KB, EH)
+    static void __cdecl ParsePaintMapRowCallback(const cIGZString *key, const cIGZString *value, void *userData); // 0x4ad970 (471 B, EH)
+    static void __cdecl ParseTerrainTypeInfoCallback(const cIGZString *key, const cIGZString *value, void *userData); // 0x4adb50 (786 B, EH)
     static void __stdcall PostTerrainMessage(uint32_t type, uint32_t a, uint32_t b, uint32_t c); // 0x4b04f0 (ret 0x10)
     static void __stdcall SendTerrainMessage(uint32_t type, uint32_t a, uint32_t b, uint32_t c); // 0x4b1ef0 (ret 0x10)
 
@@ -253,15 +304,15 @@ public:
     uint8_t mNormalsValid;                // +0x68
     std::vector<cTSNHoodTerrainVec3> mFaceRowA;      // +0x6c 2 * width face normals (RecomputeNormals' row buffers)
     std::vector<cTSNHoodTerrainVec3> mFaceRowB;      // +0x78
-    std::vector<std::vector<uint8_t>> mShoreRows;    // +0x84 vertsY rows of vertsX bytes (distance from land)
-    const void *mTerrainType;             // +0x90 entry of the static type table (0x828 bytes; GZStr name first)
+    std::vector<std::vector<uint8_t>> mShoreRows;    // +0x84 vertsY rows of vertsX bytes (SetSize); 0 under water, else the distance from water. RebuildDerivedMaps indexes it [x][y]
+    const cTSNHoodTerrainTypeEntry *mTerrainType; // +0x90 entry of the static type table (0x828 bytes; cRZString name first)
     std::vector<std::vector<uint8_t>> mLotRows;      // +0x94 vertsY rows of vertsX bytes (distance from lots)
     nTSWorld::c2DArray<float> *mHeights;      // +0xa0 counted
     nTSWorld::c2DArray<uint8_t> *mVertexFlags; // +0xa4 counted; bits 1/2 per vertex (SetVertexFlag layer 0/1)
     // {0xaf, 0xb1} (inserted by the constructor). In a union: the destructor destroys it first, before the arrays and
     // vectors, as the original does.
     union {
-        std::set<uint32_t> mMessageIds;   // +0xa8
+        MessageIdSet mMessageIds;   // +0xa8
     };
     uint32_t mKey[4];                     // +0xb0 type, group, instance, resource
 };
@@ -300,10 +351,6 @@ struct cTSNHoodTerrainAdapters {
     static void __fastcall ResetHeights(Self *self, void *);
     static void __fastcall ResetVertexFlags(Self *self, void *);
     static void __fastcall RegisterCheatAndMessages(Self *self, void *);
-    // the face thunks (src/ts/cTSNHoodTerrain.size.cpp)
-    static bool __fastcall TerrainQueryInterface(Terrain *face, void *, uint32_t riid, void **out);
-    static bool __fastcall PersistQueryInterface(cIGZPersistResource *face, void *, uint32_t riid, void **out);
-    static bool __fastcall MessageQueryInterface(cIGZMessageTarget2 *face, void *, uint32_t riid, void **out);
     // +8 face
     static bool __fastcall Write(Terrain *face, void *, ifaces::cIGZOStream *stream);
     static bool __fastcall Read(Terrain *face, void *, ifaces::cIGZIStream *stream);
@@ -315,7 +362,7 @@ struct cTSNHoodTerrainAdapters {
     static float __fastcall GetHeightAt(Terrain *face, void *, int32_t x, int32_t y);
     static float __fastcall GetInterpolatedHeight(Terrain *face, void *, float x, float z);
     static void __fastcall GetHeightRange(Terrain *face, void *, const uint32_t *rect, float *minHeight, float *maxHeight);
-    static void __fastcall WorldToVertex(Terrain *face, void *, float x, float z, int32_t *vx, int32_t *vz);
+    static void __fastcall WorldToVertex(Terrain *face, void *, float x, float z, int32_t *vx, int32_t *vz); // eax-ignored: leftover vz out pointer
     static void __fastcall GetVertexNormal(Terrain *face, void *, uint32_t x, uint32_t y, cTSNHoodTerrainVec3 *out);
     static float __fastcall GetWaterDepthAt(Terrain *face, void *, uint32_t x, uint32_t y);
     static void __fastcall UpdateNormals(Terrain *face, void *, bool force);
@@ -336,7 +383,7 @@ struct cTSNHoodTerrainAdapters {
     static uint8_t __fastcall GetTypeFlag(Terrain *face, void *, uint8_t type);
     static uint8_t __fastcall GetMaxTypeId(Terrain *face, void *);
     static void __fastcall SlopeRect(Terrain *face, void *, const int32_t *rect, float angleDegrees, int32_t passes, float strength, uint32_t lockLots);
-    static void __fastcall ImportHeights(Terrain *face, void *, void *source);
+    static void __fastcall ImportHeights(Terrain *face, void *, cITSLotInfo *lot);
     static bool __fastcall IsVertexUnderWater(Terrain *face, void *, uint32_t x, uint32_t y);
     static bool __fastcall IsCellUnderWater(Terrain *face, void *, uint32_t x, uint32_t y);
     static bool __fastcall IsCellAboveWater(Terrain *face, void *, uint32_t x, uint32_t y);
@@ -350,3 +397,36 @@ struct cTSNHoodTerrainAdapters {
     // +0x10 face
     static bool __fastcall DoMessage(cIGZMessageTarget2 *face, void *, void *message);
 };
+
+// cTerrainTypeChangeCheat (RTTI `.?AUcTerrainTypeChangeCheat@@`, vtable 0xdcc280, 12 slots): the console cheat
+// RegisterCheatAndMessages adds to the cheat system; `terrainType <name>` sets the neighbourhood terrain's type by name.
+// Its other slots are cCheatCommand's. Slot 9 is its own deleting destructor (0x3a0650, a body folded with other
+// cheats' that only runs cCheatCommand's destructor and frees the 0xc bytes).
+struct cTerrainTypeChangeCheat : cCheatCommand {
+    static constexpr uint32_t kOriginalVTable = 0xdcc280;
+
+    ~cTerrainTypeChangeCheat() override;                        // slot 9: 0x3a0650 (deleting, folded)
+    void Execute(nGZCommandParser::cIArguments *args) override; // slot 4: 0x4aed70
+    const char *GetName() override;                             // slot 5: 0x4b0490
+    const char *GetDescription() override;                      // slot 10: 0x4aecb0
+};
+// Terrain-type table and tunable globals owned by cTSNHoodTerrain (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(float, 10131a8);                     // MaxBeachAltitude (4.0f)
+TS2_OWNED_STATIC(uint8_t, 10131ac);                   // MaxBeachWidthInCells (2)
+TS2_OWNED_STATIC(uint8_t, 10131ad);                   // MaxRoadProximityValue (50)
+TS2_OWNED_STATIC(float, 10131b0);                     // HeightRangeForTemperatureDistribution (320.0f)
+TS2_OWNED_STATIC(float, 10131b4);                     // WaterDepthThresholdForPaint (15.0f)
+TS2_OWNED_STATIC(cTSNHoodTerrainVec3, 10131e0);       // default vertex normal {0, 0, 1}
+TS2_OWNED_STATIC(cRZString, 1013230);                 // default terrain type name ("Temperate", XC slot 222)
+TS2_OWNED_STATIC(uint8_t, 10daad4);                   // LoadTerrainTypes has succeeded
+TS2_OWNED_STATIC(uint8_t, 10daad5);                   // largest paint type id
+TS2_OWNED_STATIC(float, 10daad8);                     // cos(CliffAngleMax)
+TS2_OWNED_STATIC(float, 10daadc);                     // cos(CliffAngleMin)
+TS2_OWNED_STATIC(float, 10daae0);                     // 1 / (cos(CliffAngleMin) - cos(CliffAngleMax))
+TS2_OWNED_STATIC(cTSNHoodTerrainTypeVector, 10daae8); // terrain type entries (XC slot 224)
+TS2_OWNED_STATIC(cTSNHoodTerrainPaintMap, 10dab00);   // paint info map by id (XC slot 223)
+
+// The paints of the loaded terrain types, by id.
+inline cTSNHoodTerrainPaintMap &NHoodPaintInfos() { return ts2_rva_10dab00; }
+
+static_assert(sizeof(cTerrainTypeChangeCheat) == 0xc, "cTerrainTypeChangeCheat layout");

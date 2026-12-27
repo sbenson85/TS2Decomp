@@ -20,6 +20,11 @@ const HookSpec kHooks[] = {
     {"nGZNumerics_LuDecompose4", 0x1a7c50, 32, 0xd37d0e85, MemberAddress(&nGZCompGeom::LuDecomposition4::Decompose)},
     {"nGZNumerics_LuSolve4", 0x1a8030, 32, 0x518a8cad, MemberAddress(&nGZCompGeom::LuDecomposition4::Solve)},
     {"nGZNumerics_EulerAnglesToMatrix3", 0x1a5660, 32, 0xc4c1c549, reinterpret_cast<void *>(&nGZCompGeom::EulerAnglesToMatrix3)},
+    {"nGZNumerics_Matrix3ToEulerAngles", 0x1a7400, 32, 0xb6f2fef5, reinterpret_cast<void *>(&nGZCompGeom::Matrix3ToEulerAngles)},
+    {"nGZNumerics_QuaternionToEulerAngles", 0x1a77c0, 32, 0x7038b53c,
+     reinterpret_cast<void *>(&nGZCompGeom::QuaternionToEulerAngles)},
+    {"nGZNumerics_EulerAnglesToQuaternion", 0x1a72c0, 32, 0x8e969dec,
+     reinterpret_cast<void *>(&nGZCompGeom::EulerAnglesToQuaternion)},
 };
 REGISTER_HOOKS(kHooks);
 

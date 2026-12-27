@@ -3,7 +3,7 @@
 // Standalone shape. Three ways to run the same random operations, compared word for word:
 //   mode 0: the original constructor 0xbc4870 builds the manager (game vtables); the original code is called at the RVAs;
 //   mode 1: our constructor builds it; our members are called through our vtables (the non-virtual ones directly);
-//   mode 2: the original constructor builds it; the adapters (the hook entries) are called.
+//   mode 2: the constructor adapter builds it; retained hooks and compiler slots are called.
 // After each operation: the result, the out-parameters, the event log (every call into a fake or a stand-in, every AddRef
 // and Release with the fake's id, pointers into the manager as offsets) and the whole manager (PushManager: the collection,
 // every container with its buckets and capacities, every scalar word including the ones the constructor leaves, the
@@ -61,6 +61,28 @@
 #include <cstdarg>
 #include <limits>
 #include <new>
+
+#include "vt_pairs.h"
+
+extern "C" const char fxTableEffectsManager;
+#pragma comment(linker, "/alternatename:_fxTableEffectsManager=??_7cTSEffectsManager@@6BcITSEffectsManager@@@")
+extern "C" const char fxTableEffectsMessageTarget;
+#pragma comment(linker, "/alternatename:_fxTableEffectsMessageTarget=??_7cTSEffectsManager@@6BcIGZMessageTarget2@@@")
+extern "C" const char fxTableManagerCollection;
+#pragma comment(linker, "/alternatename:_fxTableManagerCollection=??_7cTSEffectsManager@@6BcTSEffectsCollection@@@")
+extern "C" const char fxTablePlaneCollider;
+#pragma comment(linker, "/alternatename:_fxTablePlaneCollider=??_7PlaneCollider@fx@@6BcITSEffectsCollider@common_system@@@")
+extern "C" const char fxTablePlaneUnknown;
+#pragma comment(linker, "/alternatename:_fxTablePlaneUnknown=??_7PlaneCollider@fx@@6BcRZUnknown@@@")
+
+static const vtpair::Entry kEffectsManagerPairs[] = {
+    {"EffectsManager", 0xe8cd4c, []() -> const void * { return &fxTableEffectsManager; }},
+    {"EffectsMessageTarget", 0xe8ce04, []() -> const void * { return &fxTableEffectsMessageTarget; }},
+    {"ManagerCollection", 0xe8ce18, []() -> const void * { return &fxTableManagerCollection; }},
+    {"PlaneCollider", 0xe8ce50, []() -> const void * { return &fxTablePlaneCollider; }},
+    {"PlaneUnknown", 0xe8ce70, []() -> const void * { return &fxTablePlaneUnknown; }},
+};
+REGISTER_VT_PAIRS(kEffectsManagerPairs);
 
 namespace {
 
@@ -356,7 +378,7 @@ void __fastcall FkCheatRemove(Fake *f, void *, void *cheat)
 // The effects service: the names (0x20, 0x21) and the indices (0x22, 0x23) of effects made or missed.
 template <uint32_t S> void __fastcall FkEffectName(Fake *f, void *, const fx::PathString *name)
 {
-    Ev({evSlot | (S << 16) | f->id, TextWords(name->mText.c_str()), uint32_t(name->mText.size())});
+    Ev({evSlot | (S << 16) | f->id, TextWords(name->mString.c_str()), uint32_t(name->mString.size())});
 }
 template <uint32_t S> void __fastcall FkEffectIndex(Fake *f, void *, int32_t index)
 {
@@ -378,7 +400,7 @@ void __fastcall FkPost(Fake *f, void *, const uint32_t *message, uint32_t flags)
         Ev({i == 3 ? word : word >= 0x10000u ? 0x0c000000u : word});
     }
     if (const auto *text = reinterpret_cast<const fx::PathString *>(message[9])) {
-        Ev({TextWords(text->mText.c_str()), uint32_t(text->mText.size())});
+        Ev({TextWords(text->mString.c_str()), uint32_t(text->mString.size())});
     }
 }
 // The director's framework: CreateInstance (class, interface, out).
@@ -817,7 +839,7 @@ void *__fastcall StandOverlay(Fake *self, void *)
 bool __cdecl StandPathExists(const cIGZString &path)
 {
     const auto &p = reinterpret_cast<const fx::PathString &>(path);
-    const uint32_t h = TextWords(p.mText.c_str());
+    const uint32_t h = TextWords(p.mString.c_str());
     Ev({evPath, h});
     return (h & 4) != 0;
 }
@@ -897,8 +919,8 @@ void *OurSlot(uint32_t slot)
 }
 
 struct StandIns {
-    shape::StandIn timerCtor{0x9ccf32u, &cRZCallbackTimer::Construct, &StandTimerCtor};
-    shape::StandIn timerDtor{0x9ccfa9u, &cRZCallbackTimer::Destruct, &StandTimerDtor};
+    shape::StandIn timerCtor{0x9ccf32u, reinterpret_cast<void *>(&cRZCallbackTimer_Constructor), &StandTimerCtor};
+    shape::StandIn timerDtor{0x9ccfa9u, reinterpret_cast<void *>(&cRZCallbackTimer_Destructor), &StandTimerDtor};
     shape::StandIn cheatsA{0xbc5aa0u, &MakeEffectCheats, &StandCheatsA};
     shape::StandIn cheatsB{0xbdb700u, &MakeOverlayCheat, &StandCheatsB};
     shape::StandIn server{0x9c5a89u, &GetCachedMessageServer, &StandServer};
@@ -939,13 +961,15 @@ struct World {
         gBase = buffer;
         if (mode == 1)
             obj = ::new (buffer) Mgr;
+        else if (mode == 2)
+            obj = A::Construct(reinterpret_cast<Mgr *>(buffer), nullptr);
         else
             obj = ctx.Original<Mgr *(__thiscall *)(void *)>(0xbc4870)(buffer);
         // What Init (not ours yet) would set: the parser and the renderer, two counted references.
         obj->mParser.Assign(reinterpret_cast<cIGZUnknown *>(&parser));
-        if (r() % 4 != 0) obj->mRenderer.mObject = &renderer;
-        obj->mRefBCC.Assign(reinterpret_cast<cIGZUnknown *>(&unknowns[r() % 20]));
-        obj->mRefC18.Assign(reinterpret_cast<cIGZUnknown *>(&unknowns[r() % 20]));
+        if (r() % 4 != 0) obj->mRenderer.mObject = reinterpret_cast<cITSEffectsParser *>(&renderer);
+        obj->mMaps.Assign(reinterpret_cast<cIGZUnknown *>(&unknowns[r() % 20]));
+        obj->mViewportService.Assign(reinterpret_cast<cIGZUnknown *>(&unknowns[r() % 20]));
         obj->mRefCount = 10;
     }
     void MakeFakes(std::mt19937 &r)
@@ -1054,8 +1078,8 @@ void PushPaths(Blob &b, const std::list<fx::PathString> &paths)
 {
     b.push_back(uint32_t(paths.size()));
     for (const fx::PathString &p : paths) {
-        b.push_back(uint32_t(p.mVTable == GameAddress<void>(cRZString::kVTable)));
-        PushString(b, p.mText);
+        b.push_back(uint32_t(vtpair::IsTable(vtpair::WordAt(&p), cRZString::kVTable)));
+        PushString(b, p.mString);
         b.push_back(p.mRefCount);
     }
 }
@@ -1086,7 +1110,7 @@ void PushManager(Blob &b, const Mgr *m)
     b.push_back(uint32_t(m->mCheats.size()));
     b.push_back(uint32_t(m->mCheats.capacity()));
     for (const auto &c : m->mCheats) b.push_back(IdOf(c.Get()));
-    b.push_back(IdOf(m->mRefBCC.Get()));
+    b.push_back(IdOf(m->mMaps.Get()));
     b.push_back(IdOf(m->mSlotObjects[0].Get()));
     b.push_back(IdOf(m->mSlotObjects[1].Get()));
     PushHash(b, m->mNamedA, [&](const auto &kv) {
@@ -1097,7 +1121,7 @@ void PushManager(Blob &b, const Mgr *m)
         PushString(b, kv.first);
         b.push_back(IdOf(kv.second.Get()));
     });
-    b.push_back(IdOf(m->mRefC18.Get()));
+    b.push_back(IdOf(m->mViewportService.Get()));
     b.push_back(IdOf(m->mScene.Get()));
     b.push_back(IdOf(m->mCamera.Get()));
     PushRaw(b, m, 0xc24, 0xc2c);
@@ -1110,12 +1134,11 @@ void *Face8(Mgr *m)
     return static_cast<cTSEffectsCollection *>(m);
 }
 
-// Slot `slot` of the face at +0: the original at `rva` (mode 0), our vtable (1), the adapter (2).
+// Slot `slot` of the face at +0: the original at `rva` (mode 0), our vtable (1 and 2).
 template <class R, class... Args>
-R Invoke(difftest::Context &ctx, World &w, uint32_t rva, int slot, R(__fastcall *adapter)(Mgr *, void *, Args...), Args... args)
+R Invoke(difftest::Context &ctx, World &w, uint32_t rva, int slot, Args... args)
 {
     if (w.mode == 0) return ctx.Original<R(__thiscall *)(void *, Args...)>(rva)(w.obj, args...);
-    if (w.mode == 2) return adapter(w.obj, nullptr, args...);
     return CallSlot<R>(w.obj, slot, args...);
 }
 // A non-virtual member: the original at `rva`, our member, the adapter.
@@ -1156,21 +1179,21 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
     case 0: { // SetPaths
         const char *first = r() % 4 ? Name(r) : nullptr;
         const char *second = r() % 4 ? Name(r) : nullptr;
-        Invoke<void, const char *, const char *>(ctx, w, 0xbca680, 5, &A::SetPaths, first, second);
+        Invoke<void, const char *, const char *>(ctx, w, 0xbca680, 5, first, second);
         break;
     }
     case 1: { // AddPaths
         const char *first = r() % 4 ? Name(r) : nullptr;
         const char *second = r() % 4 ? Name(r) : nullptr;
-        Invoke<void, const char *, const char *>(ctx, w, 0xbc5c10, 6, &A::AddPaths, first, second);
+        Invoke<void, const char *, const char *>(ctx, w, 0xbc5c10, 6, first, second);
         break;
     }
     case 2: { // SetFlag / GetFlag
         const uint32_t bit = r() % 5 == 0 ? r() : r() % 4;
         const bool on = r() % 2;
-        Invoke<void, uint32_t, bool>(ctx, w, 0xbca7c0, 7, &A::SetFlag, bit, on);
+        Invoke<void, uint32_t, bool>(ctx, w, 0xbca7c0, 7, bit, on);
         const uint32_t query = r() % 5 == 0 ? r() : r() % 4;
-        b.push_back(Invoke<bool, uint32_t>(ctx, w, 0xbc86c0, 8, &A::GetFlag, query));
+        b.push_back(Invoke<bool, uint32_t>(ctx, w, 0xbc86c0, 8, query));
         break;
     }
     case 3: { // effects into the collection (the collection's own AddEffect, verified; each side its own vtable)
@@ -1186,23 +1209,23 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         NameAndVariant key{fx::PathString(Name(r)), uint16_t(r() % 3 ? r() % 3 : r())};
         const void *arg = &key;
         if (r() % 8 == 0) arg = reinterpret_cast<uint8_t *>(m) + 0x64 - 4; // the scratch key itself (a cRZString view)
-        b.push_back(Invoke<bool, const void *>(ctx, w, 0xbc8e20, 11, &A::HasEffectVariant, arg));
+        b.push_back(Invoke<bool, const void *>(ctx, w, 0xbc8e20, 11, arg));
         break;
     }
     case 5: { // HasEffect
         const char *name = MaybeName(r);
-        b.push_back(Invoke<bool, const char *>(ctx, w, 0xbc8f00, 12, &A::HasEffect, name));
+        b.push_back(Invoke<bool, const char *>(ctx, w, 0xbc8f00, 12, name));
         break;
     }
     case 6: { // SetState
         const int32_t state = int32_t(r() % 5);
-        Invoke<void, int32_t>(ctx, w, 0xbca860, 15, &A::SetState, state);
+        Invoke<void, int32_t>(ctx, w, 0xbca860, 15, state);
         break;
     }
     case 7: { // SetMaxDetail
         const uint32_t k = r() % 6;
         const uint32_t detail = k < 3 ? r() % 8 : k == 3 ? r() : k == 4 ? 0x80000000u + r() % 16 : 5;
-        Invoke<void, uint32_t>(ctx, w, 0xbca380, 16, &A::SetMaxDetail, detail);
+        Invoke<void, uint32_t>(ctx, w, 0xbca380, 16, detail);
         break;
     }
     case 8: { // SetDetail
@@ -1212,25 +1235,24 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         if (k == 1) detail = 5.0f;
         if (k == 2) detail = float(r() % 6);
         if (k == 3 && r() % 4 == 0) detail = std::numeric_limits<float>::quiet_NaN();
-        Invoke<void, float>(ctx, w, 0xbca470, 17, &A::SetDetail, detail);
+        Invoke<void, float>(ctx, w, 0xbca470, 17, detail);
         break;
     }
     case 9: { // SetTimeMode, UpdateMs
-        Invoke<void, int32_t>(ctx, w, 0xbca580, 18, &A::SetTimeMode, int32_t(r() % 3));
+        Invoke<void, int32_t>(ctx, w, 0xbca580, 18, int32_t(r() % 3));
         const uint32_t a = r() % 3 ? r() % 100 : r(), c = r() % 3 ? r() % 100 : r();
-        Invoke<void, uint32_t, uint32_t>(ctx, w, 0xbc6f80, 20, &A::UpdateMs, a, c);
+        Invoke<void, uint32_t, uint32_t>(ctx, w, 0xbc6f80, 20, a, c);
         break;
     }
     case 10: { // the getters
-        b.push_back(Off(Invoke<void *>(ctx, w, 0xbc8d80, 21, &A::GetParams)));
-        if (w.mode != 2) b.push_back(Off(Invoke<void *>(ctx, w, 0xbc8d80, 22, &A::GetParams)));
-        else b.push_back(Off(A::GetParams(m, nullptr)));
-        b.push_back(IdOf(Invoke<void *>(ctx, w, 0xbc7340, 24, &A::GetBCC)));
-        b.push_back(IdOf(Invoke<cIGZUnknown *>(ctx, w, 0xbca330, 42, &A::GetScene)));
-        b.push_back(IdOf(Invoke<cIGZUnknown *>(ctx, w, 0xbcbde0, 43, &A::GetCamera)));
+        b.push_back(Off(Invoke<void *>(ctx, w, 0xbc8d80, 21)));
+        b.push_back(Off(Invoke<void *>(ctx, w, 0xbc8d80, 22)));
+        b.push_back(IdOf(Invoke<void *>(ctx, w, 0xbc7340, 24)));
+        b.push_back(IdOf(Invoke<cIGZUnknown *>(ctx, w, 0xbca330, 42)));
+        b.push_back(IdOf(Invoke<cIGZUnknown *>(ctx, w, 0xbcbde0, 43)));
         const int32_t index = int32_t(r() % 2);
-        b.push_back(IdOf(Invoke<cIGZUnknown *, int32_t>(ctx, w, 0xbc9e10, 26, &A::GetSlotObject, index)));
-        void *base = Invoke<void *>(ctx, w, 0xbc9e80, 33, &A::GetRendererBase);
+        b.push_back(IdOf(Invoke<cIGZUnknown *, int32_t>(ctx, w, 0xbc9e10, 26, index)));
+        void *base = Invoke<void *>(ctx, w, 0xbc9e80, 33);
         b.push_back(base ? uint32_t(static_cast<uint8_t *>(base) - reinterpret_cast<uint8_t *>(&w.renderer)) : 0xffffffffu);
         // Slots 23 and 34 (folded bodies): through each side's own vtable.
         if (w.mode == 1) {
@@ -1245,37 +1267,37 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
     case 11: { // SetSlotObject
         const int32_t index = int32_t(r() % 2);
         cIGZUnknown *object = r() % 4 ? w.Unknown(r() % 6) : nullptr;
-        Invoke<void, int32_t, cIGZUnknown *>(ctx, w, 0xbca1d0, 25, &A::SetSlotObject, index, object);
+        Invoke<void, int32_t, cIGZUnknown *>(ctx, w, 0xbca1d0, 25, index, object);
         break;
     }
     case 12: { // SetNamedA / SetNamedB
         const char *name = Name(r);
         cIGZUnknown *object = r() % 5 ? w.Unknown(r() % 8) : nullptr;
         if (r() % 2)
-            Invoke<void, const char *, cIGZUnknown *>(ctx, w, 0xbc9f10, 27, &A::SetNamedA, name, object);
+            Invoke<void, const char *, cIGZUnknown *>(ctx, w, 0xbc9f10, 27, name, object);
         else
-            Invoke<void, const char *, cIGZUnknown *>(ctx, w, 0xbca070, 29, &A::SetNamedB, name, object);
+            Invoke<void, const char *, cIGZUnknown *>(ctx, w, 0xbca070, 29, name, object);
         break;
     }
     case 13: { // GetNamedA / GetNamedB
         const char *name = Name(r);
-        b.push_back(IdOf(Invoke<cIGZUnknown *, const char *>(ctx, w, 0xbc5df0, 28, &A::GetNamedA, name)));
-        b.push_back(IdOf(Invoke<cIGZUnknown *, const char *>(ctx, w, 0xbc5f20, 30, &A::GetNamedB, Name(r))));
+        b.push_back(IdOf(Invoke<cIGZUnknown *, const char *>(ctx, w, 0xbc5df0, 28, name)));
+        b.push_back(IdOf(Invoke<cIGZUnknown *, const char *>(ctx, w, 0xbc5f20, 30, Name(r))));
         break;
     }
     case 14: { // debug bits (SetDebugBit writes the wanted bits; the applied ones are set here as Update would)
         const uint32_t bit = r() % 6 == 0 ? 32 + r() % 40 : r() % 32;
         const bool on = r() % 2;
-        Invoke<void, uint32_t, bool>(ctx, w, 0xbca340, 31, &A::SetDebugBit, bit, on);
+        Invoke<void, uint32_t, bool>(ctx, w, 0xbca340, 31, bit, on);
         if (r() % 4 == 0) m->mDebugBits = m->mWantedDebugBits ^ (r() % 4);
         const uint32_t query = r() % 6 == 0 ? 32 + r() % 40 : r() % 32;
-        b.push_back(Invoke<bool, uint32_t>(ctx, w, 0xbc5d20, 32, &A::GetDebugBit, query));
+        b.push_back(Invoke<bool, uint32_t>(ctx, w, 0xbc5d20, 32, query));
         break;
     }
     case 15: { // PrintStats (counters set first, as Update would)
         for (uint32_t &c : m->mCounters) c = r() % 1000;
-        m->mWordB00 = r() % 50;
-        Invoke<void, void *>(ctx, w, 0xbc8cb0, 35, &A::PrintStats, &w.output);
+        m->mActiveCount = r() % 50;
+        Invoke<void, void *>(ctx, w, 0xbc8cb0, 35, &w.output);
         break;
     }
     case 16: { // CopyEffectNames
@@ -1285,7 +1307,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         const int32_t count = int32_t(r() % 6);
         const int32_t size = int32_t(2 + r() % 18);
         const char *filter = r() % 3 == 0 ? (r() % 2 ? "e" : "a_") : nullptr;
-        b.push_back(uint32_t(Invoke<int32_t, char **, int32_t, int32_t, const char *>(ctx, w, 0xbc8c20, 38, &A::CopyEffectNames,
+        b.push_back(uint32_t(Invoke<int32_t, char **, int32_t, int32_t, const char *>(ctx, w, 0xbc8c20, 38,
                                                                                     &buffer, count, size, filter)));
         b.push_back(uint32_t(buffer - area));
         for (size_t i = 0; i < sizeof(area); i += 4) {
@@ -1298,39 +1320,35 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
     case 17: { // SetScene
         const uint32_t k = r() % 4;
         cIGZUnknown *scene = k == 0 ? nullptr : k == 1 ? m->mScene.Get() : w.Unknown(10 + r() % 3);
-        Invoke<void, cIGZUnknown *>(ctx, w, 0xbca810, 39, &A::SetScene, scene);
+        Invoke<void, cIGZUnknown *>(ctx, w, 0xbca810, 39, scene);
         break;
     }
     case 18: { // SetCamera / SetCameraAndRefresh
         const uint32_t k = r() % 4;
         cIGZUnknown *camera = k == 0 ? nullptr : k == 1 ? m->mCamera.Get() : w.Unknown(13 + r() % 3);
         if (r() % 2)
-            Invoke<void, cIGZUnknown *>(ctx, w, 0xbca920, 40, &A::SetCamera, camera);
+            Invoke<void, cIGZUnknown *>(ctx, w, 0xbca920, 40, camera);
         else
-            Invoke<void, cIGZUnknown *>(ctx, w, 0xbca960, 41, &A::SetCameraAndRefresh, camera);
+            Invoke<void, cIGZUnknown *>(ctx, w, 0xbca960, 41, camera);
         break;
     }
     case 19: { // GetDebugValue
         Override<uint8_t> setting(0x107d57c, uint8_t(r() % 3 ? 1 : 0));
         if (r() % 6 == 0) m->mDebugValue[0] = -1;
-        b.push_back(uint32_t(Invoke<int32_t>(ctx, w, 0xbca250, 44, &A::GetDebugValue)));
+        b.push_back(uint32_t(Invoke<int32_t>(ctx, w, 0xbca250, 44)));
         break;
     }
     case 20: // Clear (the collection face's slot 3)
         if (w.mode == 0)
             ctx.Original<void(__thiscall *)(void *)>(0xbc5d50)(Face8(m));
-        else if (w.mode == 1)
-            CallSlot<void>(Face8(m), 3);
         else
-            A::Clear(static_cast<cTSEffectsCollection *>(m), nullptr);
+            CallSlot<void>(Face8(m), 3);
         break;
     case 21: // Link (slot 4)
         if (w.mode == 0)
             ctx.Original<void(__thiscall *)(void *)>(0xbc73d0)(Face8(m));
-        else if (w.mode == 1)
-            CallSlot<void>(Face8(m), 4);
         else
-            A::Link(static_cast<cTSEffectsCollection *>(m), nullptr);
+            CallSlot<void>(Face8(m), 4);
         break;
     case 22: { // message aliases and triggers into the collection (its own verified slots 9 / 10)
         const char *name = Name(r);
@@ -1369,7 +1387,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         struct {
             const void *first, *last, *end;
         } vector{keys, keys + r() % 7, keys + 6};
-        Invoke<void, const void *>(ctx, w, 0xbc5b20, 10, &A::ParseResources, &vector);
+        Invoke<void, const void *>(ctx, w, 0xbc5b20, 10, &vector);
         break;
     }
     case 28: { // pool setup (what CreateVisualEffect, not ours yet, would do): effects into the pool and the lists
@@ -1386,7 +1404,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
     case 29: { // QueryInterface
         const uint32_t ids[] = {1, 0xc97cf5cd, 0x452294aa, 0xc97cf5ce, 0x12345678, 0xc97cf5cf};
         void *out = reinterpret_cast<void *>(0x5a5a5a5a);
-        const uint8_t res = Invoke<bool, uint32_t, void **>(ctx, w, 0xbc9ea0, 0, &A::QueryInterface, ids[r() % 6], &out);
+        const uint8_t res = Invoke<bool, uint32_t, void **>(ctx, w, 0xbc9ea0, 0, ids[r() % 6], &out);
         b.insert(b.end(), {res, out == reinterpret_cast<void *>(0x5a5a5a5a) ? 0x5a : Off(out)});
         break;
     }
@@ -1409,7 +1427,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
             b.push_back(CallSlot<uint32_t>(m, 1));
         else
             b.push_back(ctx.Original<uint32_t(__thiscall *)(void *)>(0x207d70)(m));
-        b.push_back(Invoke<uint32_t>(ctx, w, 0xbca210, 2, &A::Release));
+        b.push_back(Invoke<uint32_t>(ctx, w, 0xbca210, 2));
         break;
     }
     case 32: { // the detail bias and flags SetDetail / SetMaxDetail read (as Init would set them)
@@ -1418,7 +1436,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         break;
     }
     case 33: { // SetPaths with long paths (past 15 characters)
-        Invoke<void, const char *, const char *>(ctx, w, 0xbca680, 5, &A::SetPaths, "a_long_effect_name_past_sixteen",
+        Invoke<void, const char *, const char *>(ctx, w, 0xbca680, 5, "a_long_effect_name_past_sixteen",
                                                  r() % 2 ? "Exactly16chars__" : nullptr);
         break;
     }
@@ -1467,17 +1485,17 @@ void PushFakes(Blob &b, World &w)
 // ---- the lifecycle members: Init, Shutdown, creation, listing, loading, messages, Update ----
 
 struct LifeStands {
-    shape::StandIn timerCtor{0x9ccf32u, &cRZCallbackTimer::Construct, &StandTimerCtor};
-    shape::StandIn timerDtor{0x9ccfa9u, &cRZCallbackTimer::Destruct, &StandTimerDtor};
+    shape::StandIn timerCtor{0x9ccf32u, reinterpret_cast<void *>(&cRZCallbackTimer_Constructor), &StandTimerCtor};
+    shape::StandIn timerDtor{0x9ccfa9u, reinterpret_cast<void *>(&cRZCallbackTimer_Destructor), &StandTimerDtor};
     shape::StandIn cheatsA{0xbc5aa0u, &MakeEffectCheats, &StandCheatsA};
     shape::StandIn cheatsB{0xbdb700u, &MakeOverlayCheat, &StandCheatsB};
     shape::StandIn server{0x9c5a89u, &GetCachedMessageServer, &StandServer};
     shape::StandIn apply{0xbcb4c0u, &Mgr::ApplyDetail, &StandApply};
     shape::CodePatch reattach{0xbead40u, shape::CodeOf(&StandReattach)};
     shape::StandIn match{0x9ccea3u, &RZWildcard::MatchCase, &StandMatch};
-    shape::StandIn walk5{0x1c0458u, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5};
-    shape::StandIn walk6{0x1c081eu, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6};
-    shape::StandIn framework{0x1ae18du, &GetDirectorFrameworkObject, &StandFrameworkLife};
+    shape::StandIn walk5{0x1c0458u, &MessageIdSet::AddNotifications, &StandWalk5};
+    shape::StandIn walk6{0x1c081eu, &MessageIdSet::RemoveNotifications, &StandWalk6};
+    shape::StandIn framework{0x1ae18du, &GZCOM, &StandFrameworkLife};
     shape::StandIn pathExists{0x1c1242u, &cRZFile::PathExists, &StandPathExists};
     shape::StandIn overlay{0xbd9fd0u, &cTSOverlayManager::Construct, &StandOverlay};
     shape::StandIn describe{0xbe9670u, &cTSVisualEffect::Describe, &StandDescribe};
@@ -1599,7 +1617,7 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         const bool wantOut = r() % 8 != 0;
         m->mState = r() % 7 == 0 ? 1 : 0;
         // A bool: the original leaves the rest of EAX as the last call left it.
-        b.push_back(Invoke<bool, uint32_t, uint32_t, void **>(ctx, w, 0xbc61e0, 13, &A::CreateEffect, first, second,
+        b.push_back(Invoke<bool, uint32_t, uint32_t, void **>(ctx, w, 0xbc61e0, 13, first, second,
                                                                   wantOut ? &out : nullptr));
         b.push_back(EffectId(out));
         if (out) // the pair and the index the effect was given (+0x2c, +0x30, +0x34)
@@ -1612,7 +1630,7 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         void *out = nullptr;
         const bool wantOut = r() % 8 != 0;
         m->mState = r() % 7 == 0 ? 1 : 0;
-        b.push_back(Invoke<bool, const char *, void **>(ctx, w, 0xbc6360, 14, &A::CreateVisualEffect, name,
+        b.push_back(Invoke<bool, const char *, void **>(ctx, w, 0xbc6360, 14, name,
                                                             wantOut ? &out : nullptr));
         b.push_back(EffectId(out));
         if (out) static_cast<cIGZUnknown *>(out)->Release();
@@ -1627,16 +1645,16 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         const char *filters[] = {nullptr, "e", "a_", "", "smoke", "x"};
         const char *filter = filters[r() % 6];
         if (op == 7)
-            Invoke<void, void *, const char *>(ctx, w, 0xbc8760, 36, &A::ListActive, &list, filter);
+            Invoke<void, void *, const char *>(ctx, w, 0xbc8760, 36, &list, filter);
         else
-            Invoke<void, void *, const char *>(ctx, w, 0xbc8900, 37, &A::ListEffects, &list, filter);
+            Invoke<void, void *, const char *>(ctx, w, 0xbc8900, 37, &list, filter);
         b.push_back(uint32_t(list.size()));
         b.push_back(uint32_t(list.capacity()));
         for (const fx::EffectListEntry &e : list) {
-            PushString(b, e.mName.mText);
+            PushString(b, e.mName.mString);
             b.push_back(uint32_t(e.mIndex));
             b.push_back(e.mVariant);
-            PushString(b, e.mResolved.mText);
+            PushString(b, e.mResolved.mString);
             b.push_back(EffectId(e.mObject));
         }
         break;
@@ -1658,14 +1676,12 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         w.message.value[5] = r() % 4 ? r() % 7 : std::bit_cast<uint32_t>(0.75f);
         auto *face = static_cast<cIGZMessageTarget2 *>(m);
         // A message with a trigger asks the maps object for the view (the game has one from Init on).
-        if (!m->mRefBCC.Get()) m->mRefBCC.Assign(w.Unknown(r() % 20));
+        if (!m->mMaps.Get()) m->mMaps.Assign(w.Unknown(r() % 20));
         bool handled;
         if (w.mode == 0)
             handled = ctx.Original<bool(__thiscall *)(void *, void *)>(0xbc66d0)(face, &w.message);
-        else if (w.mode == 1)
-            handled = CallSlot<bool>(face, 3, &w.message);
         else
-            handled = A::DoMessage(face, nullptr, &w.message);
+            handled = CallSlot<bool>(face, 3, &w.message);
         b.push_back(handled);
         PushOptions(b);
         break;
@@ -1673,17 +1689,17 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
     case 12:
     case 13: { // Update
         OptionCells::Randomise(r);
-        m->mByteA58 = r() % 3 == 0;
+        m->mSettingsDirty = r() % 3 == 0;
         m->mMaxElapsed = r() % 2 ? times[r() % 6] : -times[r() % 6];
         m->mWantedDebugBits = r() % 3 ? m->mDebugBits ^ (1u << (r() % 12)) : m->mDebugBits;
         m->mTimeMode = r() % 3;
         m->mCamera.Assign(r() % 4 ? reinterpret_cast<cIGZUnknown *>(&w.camera) : nullptr);
-        m->mRefC18.Assign(r() % 5 ? reinterpret_cast<cIGZUnknown *>(&w.debugSize) : nullptr);
+        m->mViewportService.Assign(r() % 5 ? reinterpret_cast<cIGZUnknown *>(&w.debugSize) : nullptr);
         const float elapsed = times[r() % 6], sim = times[r() % 6];
         // Settings that switch the state to 1 release every effect (the pool and the active list go) but leave the pending
         // list; the game flushes pending effects at once, so a pending index over an empty pool is not a state to test.
-        if (m->mByteA58 && *GameAddress<uint8_t>(0x107d570) == 0 && m->mState != 1) m->mPending.clear();
-        Invoke<void, float, float>(ctx, w, 0xbc6fe0, 19, &A::Update, elapsed, sim);
+        if (m->mSettingsDirty && *GameAddress<uint8_t>(0x107d570) == 0 && m->mState != 1) m->mPending.clear();
+        Invoke<void, float, float>(ctx, w, 0xbc6fe0, 19, elapsed, sim);
         break;
     }
     case 14: // ApplySettings
@@ -1693,17 +1709,17 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         // either unchanged by the settings or not.
         if (r() % 2) m->mState = r() % 4;
         if (r() % 3 != 0 && !m->mScene.Get()) m->mScene.Assign(w.Unknown(10 + r() % 3));
-        if (r() % 3 == 0) m->mWordA5C = *GameAddress<int32_t>(0x107d54c);
-        else if (r() % 2) m->mWordA5C = int32_t(r() % 6);
+        if (r() % 3 == 0) m->mMaxVariant = *GameAddress<int32_t>(0x107d54c);
+        else if (r() % 2) m->mMaxVariant = int32_t(r() % 6);
         InvokeMember<void>(ctx, w, 0xbc6e10, [&] { m->ApplySettings(); }, &A::ApplySettings);
         break;
     case 15: // CounterBlend
         OptionCells::Randomise(r);
-        m->mWordAFC = r() % 4 ? r() % 3000 : 0x80000000u + r() % 9;
-        if (r() % 4 == 0) m->mWordAFC = *GameAddress<uint32_t>(0x107d528); // the measured count at the target
-        m->mParams[0] = std::bit_cast<float>(Bits(times[r() % 6]));
+        m->mParticleCount = r() % 4 ? r() % 3000 : 0x80000000u + r() % 9;
+        if (r() % 4 == 0) m->mParticleCount = *GameAddress<uint32_t>(0x107d528); // the measured count at the target
+        m->mParams.mParticleDensity = std::bit_cast<float>(Bits(times[r() % 6]));
         InvokeMember<void>(ctx, w, 0xbcb3f0, [&] { m->CounterBlend(); }, &A::CounterBlend);
-        b.push_back(Bits(m->mParams[0]));
+        b.push_back(Bits(m->mParams.mParticleDensity));
         break;
     case 16: // ActivityWalk
         InvokeMember<void>(ctx, w, 0xbc6560, [&] { m->ActivityWalk(); }, &A::ActivityWalk);
@@ -1727,23 +1743,23 @@ void OperateLife(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt
         gKeyCount = r() % 6;
         w.parser.value[1] = r() % 2;
         if (r() % 2) m->SetPaths(kEffectNames[r() % 6], r() % 2 ? kEffectNames[r() % 6] : nullptr);
-        Invoke<void>(ctx, w, 0xbc9840, 9, &A::LoadEffects);
+        Invoke<void>(ctx, w, 0xbc9840, 9);
         gKeyCount = 0;
         break;
     }
     case 20:
     case 21: { // Init (the maps object stays out of the later steps)
-        b.push_back(Invoke<bool>(ctx, w, 0xbc8fa0, 3, &A::Init));
+        b.push_back(Invoke<bool>(ctx, w, 0xbc8fa0, 3));
         // The plane collider Init makes: its two vtables and its count, read back through the name.
         if (const auto *plane = reinterpret_cast<const uint32_t *>(m->GetNamedA("plane")))
-            for (uint32_t i = 0; i < 3; ++i) b.push_back(plane[i]);
-        if (m->mRefBCC.Get() && !(m->mRefBCC.Get() >= reinterpret_cast<cIGZUnknown *>(&w.unknowns[0]) &&
-                                  m->mRefBCC.Get() < reinterpret_cast<cIGZUnknown *>(&w.unknowns[24])))
-            m->mRefBCC.Assign(w.Unknown(r() % 20));
+            for (uint32_t i = 0; i < 3; ++i) b.push_back(i < 2 ? vtpair::ToGame(plane[i]) : plane[i]);
+        if (m->mMaps.Get() && !(m->mMaps.Get() >= reinterpret_cast<cIGZUnknown *>(&w.unknowns[0]) &&
+                                  m->mMaps.Get() < reinterpret_cast<cIGZUnknown *>(&w.unknowns[24])))
+            m->mMaps.Assign(w.Unknown(r() % 20));
         break;
     }
     case 22: // Shutdown
-        b.push_back(Invoke<bool>(ctx, w, 0xbcaa00, 4, &A::Shutdown));
+        b.push_back(Invoke<bool>(ctx, w, 0xbcaa00, 4));
         break;
     case 23: { // Reload with the real ApplyParserState
         w.parser.value[0] = r() % 3 != 0;
@@ -1905,8 +1921,7 @@ DIFF_TEST(EffectsManager_CreateDelete, 0xbc86f0)
                 uint32_t res;
                 do {
                     res = mode == 0 ? ctx.Original<uint32_t(__thiscall *)(void *)>(0xbca210)(m)
-                          : mode == 1 ? CallSlot<uint32_t>(m, 2)
-                                      : A::Release(m, nullptr);
+                          : CallSlot<uint32_t>(m, 2);
                     b.push_back(res);
                 } while (res != 0);
             } else {
@@ -1915,10 +1930,8 @@ DIFF_TEST(EffectsManager_CreateDelete, 0xbc86f0)
                 Mgr *res;
                 if (mode == 0)
                     res = ctx.Original<Mgr *(__thiscall *)(void *, uint32_t)>(0xbc5970)(m, flags);
-                else if (mode == 1)
-                    res = reinterpret_cast<Mgr *>(static_cast<uint8_t *>(CallSlot<void *>(Face8(m), 12, flags)));
                 else
-                    res = A::DeletingDestructor(m, nullptr, flags);
+                    res = reinterpret_cast<Mgr *>(static_cast<uint8_t *>(CallSlot<void *>(Face8(m), 12, flags)));
                 b.push_back(uint32_t(res == m || static_cast<void *>(res) == Face8(m)));
             }
             rec.Stop();

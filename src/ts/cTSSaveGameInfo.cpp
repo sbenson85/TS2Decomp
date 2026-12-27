@@ -1,23 +1,24 @@
-// cTSSaveGameInfo (src/ts/cTSSaveGameInfo.h): the save-game description record. Lane DV.
+// cTSSaveGameInfo (src/ts/cTSSaveGameInfo.h): the save-game description record. Lane DV; standalone shape: lane 261214y.
 #include "ts/cTSSaveGameInfo.h"
 
 #include "app/AppInit.h"      // appinit::GetLanguageService
 #include "app/ReportFinish.h" // cRZVersion
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "game/owned.h"
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
 #include "gz/cGZPropertySetResource.h"
+#include "gz/cIGZFrameWork.h"
 #include "gz/cIGZString.h"
+#include "ifaces/cGZFramework.h"
 #include "ifaces/cIGZAny.h"
+#include "ifaces/cIGZApp.h"
 #include "ifaces/cIGZPersistResource.h"
 #include "ifaces/cIGZPersistResourceManager.h"
-#include "ifaces/cITSPersistSystem.h"
 #include "ifaces/cIGZPropertySetString.h"
-#include "ifaces/cITSSaveGameInfo.h"
+#include "ifaces/cITSPersistSystem.h"
 #include "rz/RZAutoRef.h"
 #include "rz/Singleton_20ddfb.h"
+#include "rz/cRZLanguageManager.h"
 #include "rz/cRZString.h"
 
 #include <cstdlib>
@@ -25,34 +26,39 @@
 #include <new>
 #include <string>
 
+// Owned static texts (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(const char, d9d510)[]; // "%u"
+TS2_OWNED_STATIC(const char, d9e644)[]; // "\n"
+TS2_OWNED_STATIC(const char, dc3728)[]; // " = "
+TS2_OWNED_STATIC(const char, eb9e3c)[]; // "===== Save Game Info =====\n"
+TS2_OWNED_STATIC(const char, eb9e58)[]; // "Application Name"
+TS2_OWNED_STATIC(const char, eb9e6c)[]; // "Application Version"
+TS2_OWNED_STATIC(const char, eb9e80)[]; // "Language"
+TS2_OWNED_STATIC(const char, eb9e8c)[]; // "<unsupported value>"
+
 namespace {
 
-constexpr int kSlotAppGameName = 37;      // app service: the object whose slot 5 is the game's name text
-constexpr int kSlotNameText = 5;          // ... its text (ToChar)
-constexpr int kSlotGetSystemService = 5;  // app service: GetSystemService(service, iid, out)
-constexpr int kSlotLanguage = 7;          // language service: the current language id
+inline const char *IndexFormat() { return ts2_rva_d9d510; }
+inline const char *DescribeNewline() { return ts2_rva_d9e644; }
+inline const char *DescribeSeparator() { return ts2_rva_dc3728; }
+inline const char *DescribeHeader() { return ts2_rva_eb9e3c; }
+inline const char *GameNameLabel() { return ts2_rva_eb9e58; }
+inline const char *VersionLabel() { return ts2_rva_eb9e6c; }
+inline const char *LanguageLabel() { return ts2_rva_eb9e80; }
+inline const char *DescribeUnsupported() { return ts2_rva_eb9e8c; }
 
-// Describe's texts (game text, read in place).
-constexpr uint32_t kDescribeHeader = 0xeb9e3c;          // the header line, newline included
-constexpr uint32_t kDescribeHeaderLength = 0x1b;
-constexpr uint32_t kGameNameLabel = 0xeb9e58;           // index 0's label
-constexpr uint32_t kGameNameLabelLength = 0x10;
-constexpr uint32_t kVersionLabel = 0xeb9e6c;            // index 1's label
-constexpr uint32_t kVersionLabelLength = 0x13;
-constexpr uint32_t kLanguageLabel = 0xeb9e80;           // index 2's label (never shown: Describe)
-constexpr uint32_t kLanguageLabelLength = 8;
-constexpr uint32_t kDescribeSeparator = 0xdc3728;       // between label and value
-constexpr uint32_t kDescribeSeparatorLength = 3;
-constexpr uint32_t kDescribeUnsupported = 0xeb9e8c;     // a value of another type
-constexpr uint32_t kDescribeUnsupportedLength = 0x13;
-constexpr uint32_t kDescribeNewline = 0xd9e644;
+constexpr size_t kDescribeHeaderLength = 0x1b;
+constexpr size_t kGameNameLabelLength = 0x10;
+constexpr size_t kVersionLabelLength = 0x13;
+constexpr size_t kLanguageLabelLength = 8;
+constexpr size_t kDescribeSeparatorLength = 3;
+constexpr size_t kDescribeUnsupportedLength = 0x13;
 
 // The decimal key of an index, as every accessor builds it: a cRZString Sprintf'd with "%u", then the property set's
 // key string made from its text.
 const char *FormatIndex(cRZString &number, uint32_t index)
 {
-    number.Construct();
-    number.Sprintf(GameAddress<const char>(cTSSaveGameInfo::kIndexFormat), index);
+    number.Sprintf(IndexFormat(), index);
     return number.mString.c_str();
 }
 
@@ -61,7 +67,6 @@ struct IndexKey {
     GZServiceString key;
 
     explicit IndexKey(uint32_t index) : key(FormatIndex(number, index)) {}
-    ~IndexKey() { number.Destruct(); }
     IndexKey(const IndexKey &) = delete;
     IndexKey &operator=(const IndexKey &) = delete;
 };
@@ -73,9 +78,8 @@ struct PersistSystemRef {
 
     PersistSystemRef()
     {
-        if (void *service = GetServiceObject())
-            VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kSlotGetSystemService>(
-                service, cTSSaveGameInfo::kPersistSystemService, cTSSaveGameInfo::kPersistSystemIid, &ref.mObject);
+        if (cIGZFrameWork *service = RZFramework())
+            service->GetSystemService(cTSSaveGameInfo::kPersistSystemService, cTSSaveGameInfo::kPersistSystemIid, &ref.mObject);
     }
     ~PersistSystemRef() { ref.ReleaseObject(); }
     ifaces::cITSPersistSystem *Get() const { return As<ifaces::cITSPersistSystem>(ref.mObject); }
@@ -92,61 +96,18 @@ struct CountedLocal {
     }
 };
 
-// A local AnyString built from text: the value's own new cRZString, assigned through the counted-pointer assignment
-// (AddRef the new text, Release the old null one), released when the local goes.
-struct LocalAnyString {
-    AnyString any;
-    explicit LocalAnyString(const char *text)
-    {
-        any.mVTable = GameAddress<const void>(gzany::kStringVTable);
-        any.mString = nullptr;
-        auto *created = static_cast<cRZString *>(operator new(sizeof(cRZString)));
-        if (created) created->Construct(text);
-        cIGZString *held = reinterpret_cast<cIGZString *>(created);
-        if (held != any.mString) {
-            if (held) held->AddRef();
-            any.mString = held;
-        }
-    }
-    ~LocalAnyString()
-    {
-        if (any.mString) any.mString->Release();
-        any.mVTable = GameAddress<const void>(gzany::kAnyVTable);
-    }
-};
-
 } // namespace
 
-// 0xcd7a10: the game's vtable, no references, no property set.
-cTSSaveGameInfo *cTSSaveGameInfo::Construct()
-{
-    mVTable = GameAddress<const void>(kVTable);
-    mRefCount = 0;
-    mProperties = nullptr;
-    return this;
-}
+// 0xcd7a10: no references, no property set.
+cTSSaveGameInfo::cTSSaveGameInfo() = default;
 
 // 0xcd7aa0: the framework factory's create function.
-cTSSaveGameInfo *cTSSaveGameInfo::Create()
-{
-    auto *info = static_cast<cTSSaveGameInfo *>(operator new(kSize));
-    if (!info) return nullptr;
-    return info->Construct();
-}
+cTSSaveGameInfo *cTSSaveGameInfo::Create() { return new (std::nothrow) cTSSaveGameInfo; }
 
 // 0xcd7a30: releases the property set (the field is not cleared).
-void cTSSaveGameInfo::Destruct()
+cTSSaveGameInfo::~cTSSaveGameInfo()
 {
-    mVTable = GameAddress<const void>(kVTable);
     if (mProperties) As<ifaces::cIGZPropertySetString>(mProperties)->Release();
-}
-
-// 0xcd7a80 (slot 12).
-void *cTSSaveGameInfo::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) operator delete(this, kSize);
-    return this;
 }
 
 // 0xcd8720 (slot 0): cIGZUnknown (1) or cITSSaveGameInfo; AddRef through the vtable.
@@ -154,16 +115,19 @@ bool cTSSaveGameInfo::QueryInterface(uint32_t riid, void **out)
 {
     if (!out) return false;
     if (riid != 1 && riid != kIid) return false;
-    *out = this;
-    As<ifaces::cITSSaveGameInfo>(this)->AddRef();
+    *out = static_cast<cITSSaveGameInfo *>(this);
+    AddRef();
     return true;
 }
+
+// slot 1 (shared 0x148fb0).
+uint32_t cTSSaveGameInfo::AddRef() { return ++mRefCount; }
 
 // 0xcd8750 (slot 2): the last reference deletes through slot 12.
 uint32_t cTSSaveGameInfo::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), 12>(this, 1u);
+    delete this;
     return 0;
 }
 
@@ -189,34 +153,24 @@ bool cTSSaveGameInfo::EnsureProperties()
 void cTSSaveGameInfo::Fill()
 {
     if (!EnsureProperties()) return;
-    if (!GetServiceObject()) return;
-    using Getter = void *(__thiscall *)(void *);
-    if (!VirtualCall<Getter, kSlotAppGameName>(GetServiceObject())) return;
+    if (!RZFramework()) return;
+    if (!As<ifaces::cGZFramework>(RZFramework())->Application()) return;
 
     cRZString name;
-    name.Construct();
-    void *source = VirtualCall<Getter, kSlotAppGameName>(GetServiceObject());
-    if (VirtualCall<const char *(__thiscall *)(void *), kSlotNameText>(source)) {
-        source = VirtualCall<Getter, kSlotAppGameName>(GetServiceObject());
-        cRZString text;
-        text.Construct(VirtualCall<const char *(__thiscall *)(void *), kSlotNameText>(source));
+    if (As<ifaces::cGZFramework>(RZFramework())->Application()->ModuleName()) {
+        cRZString text(As<ifaces::cGZFramework>(RZFramework())->Application()->ModuleName());
         name.mString = text.mString;
-        text.Destruct();
     }
-    As<ifaces::cITSSaveGameInfo>(this)->SetString(kIndexGameName, &name);
+    SetString(kIndexGameName, &name);
 
     cRZString version;
-    version.Construct();
-    appbase::cRZVersion fileVersion;
-    fileVersion.Construct();
+    alignas(appbase::cRZVersion) uint8_t versionMemory[sizeof(appbase::cRZVersion)];
+    appbase::cRZVersion &fileVersion = *reinterpret_cast<appbase::cRZVersion *>(versionMemory)->Construct();
     fileVersion.GetFileVersion(&version);
-    As<ifaces::cITSSaveGameInfo>(this)->SetString(kIndexVersion, &version);
+    SetString(kIndexVersion, &version);
     if (void *language = appinit::GetLanguageService())
-        As<ifaces::cITSSaveGameInfo>(this)->SetUint32(
-            kIndexLanguage, VirtualCall<uint32_t(__thiscall *)(void *), kSlotLanguage>(language));
+        SetUint32(kIndexLanguage, As<cIGZLanguageManager>(language)->GetLanguage());
     fileVersion.Destruct();
-    version.Destruct();
-    name.Destruct();
 }
 
 // 0xcd8a50 (slot 4): an AnyUint32 under the index's key.
@@ -224,9 +178,8 @@ void cTSSaveGameInfo::SetUint32(uint32_t index, uint32_t value)
 {
     if (!EnsureProperties()) return;
     IndexKey key(index);
-    AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), value};
+    gz::AnyUint32 any(value);
     As<ifaces::cIGZPropertySetString>(mProperties)->SetProperty(&key.key, &any);
-    any.mVTable = GameAddress<const void>(gzany::kAnyVTable);
 }
 
 // 0xcd88c0 (slot 5): an AnyString holding a new copy of value's text under the index's key.
@@ -234,9 +187,8 @@ void cTSSaveGameInfo::SetString(uint32_t index, cIGZString *value)
 {
     if (!EnsureProperties()) return;
     IndexKey key(index);
-    cGZPropertySetString *properties = mProperties;
-    LocalAnyString any(value->ToChar());
-    As<ifaces::cIGZPropertySetString>(properties)->SetProperty(&key.key, &any.any);
+    gz::AnyString any(value->ToChar());
+    As<ifaces::cIGZPropertySetString>(mProperties)->SetProperty(&key.key, &any);
 }
 
 // 0xcd7b10 (slot 6): the AnyUint32 under the index's key, when there is one (GetPropertyValue assigns only from the
@@ -244,17 +196,15 @@ void cTSSaveGameInfo::SetString(uint32_t index, cIGZString *value)
 bool cTSSaveGameInfo::GetUint32(uint32_t index, uint32_t *out)
 {
     if (!mProperties) return false;
-    AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), 0};
+    gz::AnyUint32 any(0);
     cRZString number;
-    number.Construct();
-    number.Sprintf(GameAddress<const char>(kIndexFormat), index);
+    number.Sprintf(IndexFormat(), index);
     bool found;
     {
         GZServiceString key(number.mString.c_str());
         found = As<ifaces::cIGZPropertySetString>(mProperties)->GetPropertyValue(&key, &any);
     }
     if (found) *out = any.mValue;
-    number.Destruct();
     return found;
 }
 
@@ -262,18 +212,15 @@ bool cTSSaveGameInfo::GetUint32(uint32_t index, uint32_t *out)
 bool cTSSaveGameInfo::GetString(uint32_t index, cIGZString *out)
 {
     if (!mProperties) return false;
-    AnyString any{GameAddress<const void>(gzany::kStringVTable), nullptr};
+    gz::AnyString any;
     cRZString number;
-    number.Construct();
-    number.Sprintf(GameAddress<const char>(kIndexFormat), index);
+    number.Sprintf(IndexFormat(), index);
     bool found;
     {
         GZServiceString key(number.mString.c_str());
         found = As<ifaces::cIGZPropertySetString>(mProperties)->GetPropertyValue(&key, &any);
     }
     if (found) *out = *any.mString;
-    number.Destruct();
-    if (any.mString) any.mString->Release();
     return found;
 }
 
@@ -302,37 +249,35 @@ void cTSSaveGameInfo::Describe(cIGZString *out)
     GZServiceString key;
     void *value;
     if (!As<ifaces::cIGZPropertySetString>(mProperties)->GetFirst(&key, &value)) return;
-    std::string text(GameAddress<const char>(kDescribeHeader), kDescribeHeaderLength);
+    std::string text(DescribeHeader(), kDescribeHeaderLength);
     do {
         std::string label;
         switch (std::atoi(key.c_str())) {
-        case kIndexGameName: label.assign(GameAddress<const char>(kGameNameLabel), kGameNameLabelLength); break;
-        case kIndexVersion: label.assign(GameAddress<const char>(kVersionLabel), kVersionLabelLength); break;
+        case kIndexGameName: label.assign(GameNameLabel(), kGameNameLabelLength); break;
+        case kIndexVersion: label.assign(VersionLabel(), kVersionLabelLength); break;
         case kIndexLanguage:
-            label.assign(GameAddress<const char>(kLanguageLabel), kLanguageLabelLength);
+            label.assign(LanguageLabel(), kLanguageLabelLength);
             // ORIGINAL-BUG: no break: the language entry's name is overwritten by the key's text ("2").
             [[fallthrough]];
         default: label.assign(key.c_str(), std::strlen(key.c_str())); break;
         }
         text.append(label.c_str());
-        text.append(GameAddress<const char>(kDescribeSeparator), kDescribeSeparatorLength);
+        text.append(DescribeSeparator(), kDescribeSeparatorLength);
 
         const uint32_t type = As<ifaces::cIGZAny>(value)->GetType();
         if (type == gzany::kTypeString) {
-            cIGZString *string = static_cast<const AnyString *>(value)->mString;
+            cIGZString *string = static_cast<const gz::AnyString *>(value)->mString;
             const uint32_t length = string->Strlen();
             const std::string copy(string->Data(), length);
             text.append(copy);
         } else if (type == gzany::kTypeUint32) {
             cRZString number;
-            number.Construct();
-            number.Sprintf(GameAddress<const char>(kIndexFormat), static_cast<const AnyUint32 *>(value)->mValue);
+            number.Sprintf(IndexFormat(), static_cast<const gz::AnyUint32 *>(value)->mValue);
             text.append(number.mString);
-            number.Destruct();
         } else {
-            text.append(GameAddress<const char>(kDescribeUnsupported), kDescribeUnsupportedLength);
+            text.append(DescribeUnsupported(), kDescribeUnsupportedLength);
         }
-        text.append(GameAddress<const char>(kDescribeNewline), 1);
+        text.append(DescribeNewline(), 1);
     } while (As<ifaces::cIGZPropertySetString>(mProperties)->GetNext(&key, &value));
     out->FromChar(text.c_str());
 }
@@ -351,7 +296,7 @@ bool cTSSaveGameInfo::Save(uint32_t group, uint32_t instance)
     auto *persist = As<ifaces::cIGZPersistResource>(resource.object);
     persist->GetKey(saved);
     persist->SetKey(key);
-    const bool written = persistSystem.Get()->SaveResource(reinterpret_cast<ifaces::cIGZPersistResource *>(resource.object), nullptr);
+    const bool written = persistSystem.Get()->SaveResource(persist, nullptr);
     if (saved[1] != 0) persist->SetKey(saved);
     return written;
 }
@@ -368,5 +313,8 @@ bool cTSSaveGameInfo::Load(uint32_t group, uint32_t instance)
         mProperties = nullptr;
         As<ifaces::cIGZPropertySetString>(old)->Release();
     }
-    return resources->GetResource(key, kPropertySetIid, reinterpret_cast<void **>(&mProperties), 0, 0) != 0;
+    void *loaded = mProperties;
+    const bool ok = resources->GetResource(key, kPropertySetIid, &loaded, 0, 0) != 0;
+    mProperties = static_cast<cGZPropertySetString *>(loaded);
+    return ok;
 }

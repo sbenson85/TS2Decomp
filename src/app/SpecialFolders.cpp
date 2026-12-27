@@ -4,8 +4,9 @@
 #include "app/ExceptionReporter.h"
 #include "app/ReportBlockers.h"
 #include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "gz/GZCOM.h"
+#include "rz/WinApiTables.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -17,15 +18,14 @@ namespace folders {
 
 namespace {
 
-// The image's optional shell entry points (wide; null when the module did not have them).
-constexpr uint32_t kWindowsDirectoryWGlobal = 0x10cb628;
-constexpr uint32_t kFolderPathWGlobal = 0x10cb62c;
+// The image's table of optional wide entry points (null where the module lacks one).
+const auto &sWideFunctions = ts2_rva_10cb614;
 
 // The ANSI imports the image falls back to.
-constexpr uint32_t kIatGetWindowsDirectoryA = 0xd9a440;
-constexpr uint32_t kIatSHGetSpecialFolderLocation = 0xd9a480; // through the image's thunk 0x859fa0
-constexpr uint32_t kIatSHGetPathFromIDListA = 0xd9a47c;
-constexpr uint32_t kIatSHGetMalloc = 0xd9a488;
+constexpr IatSlot kIatGetWindowsDirectoryA = &ts2_rva_d9a440;
+constexpr IatSlot kIatSHGetSpecialFolderLocation = &ts2_rva_d9a480; // through the image's thunk 0x859fa0
+constexpr IatSlot kIatSHGetPathFromIDListA = &ts2_rva_d9a47c;
+constexpr IatSlot kIatSHGetMalloc = &ts2_rva_d9a488;
 
 using WindowsDirectoryWFn = UINT(WINAPI *)(wchar_t *, UINT);
 using FolderPathWFn = HRESULT(WINAPI *)(HWND, int, HANDLE, DWORD, wchar_t *);
@@ -71,14 +71,15 @@ void StoreAnsi(const char *text, cRZString *out)
 // The Windows directory.
 bool WindowsDirectory(cRZString *out)
 {
-    if (const auto wide = *GameAddress<WindowsDirectoryWFn>(kWindowsDirectoryWGlobal)) {
+    // The wide entry points are the optional ones of the image's table (null when the module lacks them).
+    if (const auto wide = reinterpret_cast<WindowsDirectoryWFn>(sWideFunctions.getWindowsDirectory)) {
         wchar_t buffer[kBufferChars];
         if (wide(buffer, kBufferChars) >= kBufferChars) return false;
         StoreWide(buffer, out);
         return true;
     }
     char buffer[kBufferChars];
-    if (ImportFunction<decltype(&GetWindowsDirectoryA), kIatGetWindowsDirectoryA>()(buffer, kBufferChars) >= kBufferChars)
+    if (ImportSlot<decltype(&GetWindowsDirectoryA), kIatGetWindowsDirectoryA>()(buffer, kBufferChars) >= kBufferChars)
         return false;
     StoreAnsi(buffer, out);
     return true;
@@ -100,17 +101,17 @@ bool FolderPathWide(FolderPathWFn folderPath, int first, int second, cRZString *
 // The list is freed with the shell's allocator.
 bool FolderPathAnsi(int first, int second, cRZString *out)
 {
-    const auto location = ImportFunction<decltype(&SHGetSpecialFolderLocation), kIatSHGetSpecialFolderLocation>();
+    const auto location = ImportSlot<decltype(&SHGetSpecialFolderLocation), kIatSHGetSpecialFolderLocation>();
     LPITEMIDLIST list = nullptr;
     if (location(nullptr, first, &list) != S_OK && location(nullptr, second, &list) != S_OK) return false;
     bool found = false;
     char buffer[kBufferChars];
-    if (ImportFunction<decltype(&SHGetPathFromIDListA), kIatSHGetPathFromIDListA>()(list, buffer) && buffer[0] != 0) {
+    if (ImportSlot<decltype(&SHGetPathFromIDListA), kIatSHGetPathFromIDListA>()(list, buffer) && buffer[0] != 0) {
         StoreAnsi(buffer, out);
         found = true;
     }
     IMalloc *allocator = nullptr;
-    if (ImportFunction<decltype(&SHGetMalloc), kIatSHGetMalloc>()(&allocator) == S_OK) {
+    if (ImportSlot<decltype(&SHGetMalloc), kIatSHGetMalloc>()(&allocator) == S_OK) {
         allocator->Free(list);
         allocator->Release();
     }
@@ -120,7 +121,7 @@ bool FolderPathAnsi(int first, int second, cRZString *out)
 // The shell kinds (1, 2 and 4..13).
 bool ShellFolder(int first, int second, cRZString *out)
 {
-    if (const auto wide = *GameAddress<FolderPathWFn>(kFolderPathWGlobal)) return FolderPathWide(wide, first, second, out);
+    if (const auto wide = reinterpret_cast<FolderPathWFn>(sWideFunctions.shGetFolderPath)) return FolderPathWide(wide, first, second, out);
     if (first == CSIDL_BITBUCKET) {
         out->mString.assign(kRecycledPath, sizeof(kRecycledPath) - 1);
         return true;

@@ -42,6 +42,7 @@
 #include "sgfx.h"
 
 #include "sg/cViewer_LEGACY.h"
+#include "word_ptr.h"
 
 #include <bit>
 #include <cstring>
@@ -372,8 +373,8 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
         break;
     }
     default: { // the behaviour's no-op slots and the query slot
-        n->SetAttribute(rng(), rng(), rng());
-        n->GetAttribute(rng(), rng(), rng());
+        n->SetAttribute(rng(), rng(), AsPtr(rng()));
+        n->GetAttribute(AsPtr(rng()), rng(), rng());
         drawfx::Note("query event", uint8_t(n->OnQuery(rng() % 2 ? cGraphConnChanged::kEventId : 0x1234, rng(), nullptr)));
         break;
     }
@@ -570,7 +571,7 @@ DIFF_TEST(SG_ViewerLegacy_Events, 0xa68780)
             }
             default: { // a record (0x5678 is not registered: the missing one)
                 const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 3 ? event : 0x5678u);
-                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
                 break;
             }
             }

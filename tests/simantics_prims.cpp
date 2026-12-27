@@ -62,7 +62,7 @@ uint32_t __fastcall Read7(void *self, void *, uint32_t scope, uint32_t id, PrimS
     gTrace.insert(gTrace.end(), {7u, scope, id, dest ? 1u : 0u, fdest ? 1u : 0u, a5, a6, a7});
     gTrace.push_back(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self) - reinterpret_cast<uintptr_t>(gW)));
     if (dest) {
-        dest->mUnknown0 = gScript.unknown0;
+        dest->mLengthAndIndex = gScript.unknown0;
         dest->mTarget = gScript.hasTarget ? &gW->shortSlot : nullptr;
         dest->mMin = gScript.min;
         dest->mMax = gScript.max;
@@ -114,8 +114,10 @@ void Build(World &w, uint32_t seed)
     w.vtSub[7] = reinterpret_cast<void *>(&Read7);
     w.vtOwner[55] = reinterpret_cast<void *>(&Owner55);
     w.ownerVTable = w.vtOwner;
-    w.obj.mVTable = w.vtPrimary;
-    w.obj.mTreeSimVTable = w.vtSub;
+    void *const primaryVt = w.vtPrimary;
+    void *const subVt = w.vtSub;
+    std::memcpy(&w.obj.mObjectHead, &primaryVt, sizeof(primaryVt));
+    std::memcpy(w.obj.mTreeSim, &subVt, sizeof(subVt));
     w.obj.mRandomOwner = &w.ownerVTable;
     for (auto &s : w.vt40) s = nullptr;
     for (auto &s : w.vtFinder) s = nullptr;
@@ -126,21 +128,21 @@ void Build(World &w, uint32_t seed)
     w.obj40VTable = w.vt40;
     w.finderVTable = w.vtFinder;
     w.frameVTable = w.vtFrame;
-    w.obj.mSubobject40 = &w.obj40VTable;
+    w.obj.mOwnerLookup = &w.obj40VTable;
     // Seeds, including the edges.
     const uint32_t edges[] = {0u, 1u, 0x3039u, 0x7fffffffu, 0x80000000u, 0xffffffffu};
     uint32_t s = (seed % 3 == 0) ? edges[(seed / 3) % 6] : static_cast<uint32_t>(r());
     w.rng.mIntegerSeed = s;
     w.rng.mRealSeed = static_cast<int32_t>(s);
-    w.rng.mUnknown = static_cast<uint32_t>(r());
+    w.rng.mUnknown = static_cast<uint32_t>(r()); // cRZRandom::mUnknown (outside lane scope)
     w.shortSlot = 0x1234;
     w.floatSlot = 123.5f;
     w.canary = 0xA55A;
     // The operand words: every scope/id is distinguishable.
-    w.param.mWord4 = static_cast<uint16_t>(r());
-    w.param.mWord6 = static_cast<uint16_t>(r());
-    w.param.mWord8 = static_cast<uint16_t>(r());
-    w.param.mWordA = static_cast<uint16_t>(r());
+    w.param.mOperands[0] = static_cast<uint16_t>(r());
+    w.param.mOperands[1] = static_cast<uint16_t>(r());
+    w.param.mOperands[2] = static_cast<uint16_t>(r());
+    w.param.mOperands[3] = static_cast<uint16_t>(r());
 
     Script sc;
     sc.hasTarget = r() % 3 != 0;
@@ -162,9 +164,9 @@ void Build(World &w, uint32_t seed)
     sc.findFails = r() % 4 == 0;
     // Selector words of Prim07 (+4 and +6) mostly in range, sometimes not; high bits set sometimes (sign).
     const uint16_t picks[] = {0, 1, 2, 3, 0xffff, 0x8000, 0x0100};
-    if (r() % 4 != 0) w.param.mWord4 = picks[r() % 7] & ((r() % 3) ? 0xffff : 3);
-    if (r() % 4 != 0) w.param.mWord6 = picks[r() % 7];
-    if (r() % 3 == 0) w.param.mWord8 = static_cast<uint16_t>(r() % 4);
+    if (r() % 4 != 0) w.param.mOperands[0] = picks[r() % 7] & ((r() % 3) ? 0xffff : 3);
+    if (r() % 4 != 0) w.param.mOperands[1] = picks[r() % 7];
+    if (r() % 3 == 0) w.param.mOperands[2] = static_cast<uint16_t>(r() % 4);
     gScript = sc;
 }
 
@@ -236,7 +238,8 @@ DIFF_TEST(PrimShortDest_Construct, 0x57c8d0)
         uint8_t *pa = reinterpret_cast<uint8_t *>(&a), *pb = reinterpret_cast<uint8_t *>(&b);
         for (size_t k = 0; k < sizeof(a); ++k) pa[k] = pb[k] = static_cast<uint8_t>(r());
         void *ra = original(&a);
-        void *rb = b.Construct();
+        new (&b) PrimShortDest();
+        void *rb = &b;
         ++ctx.cases;
         if (std::memcmp(&a, &b, sizeof(a)) != 0 || ra != &a || rb != &b) ctx.Fail("construct %d differs", i);
     }

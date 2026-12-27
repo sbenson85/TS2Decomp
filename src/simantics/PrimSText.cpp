@@ -1,16 +1,35 @@
 #include "simantics/PrimS.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "ifaces/cTSObject.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "misc/UtilitiesC.h"
+#include "rz/StaticGetters2.h"
 #include "rz/cRZString.h"
+#include "sg/SgSystemService.h" // GetCachedStateService
+#include "simantics/ActionStringInteraction.h"
 #include "simantics/AutonomyHelpers.h"
 #include "simantics/PrimSCommon.h"
+#include "simantics/cTSInteraction.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ts/cTSString.h"
+#include "ui/cTSUIServiceManager.h"
 
+#include <cstddef>
 #include <cstdlib>
+#include "ifaces/cIGZWin.h"
+#include "ifaces/cIGZWinMgr.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cITSSGSystem.h"
+#include "ifaces/cITSTutorialManager.h"
+#include "ifaces/cITSUINotificationService.h"
+#include "ifaces/cTSBehavior.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
 
 using namespace primS;
 
@@ -22,6 +41,59 @@ namespace {
 constexpr uint32_t kTextKey = cTSString::kStringTableType; // the last argument of every loader
 constexpr uint32_t kDefaultGroup = 0x7fd46cd0; // the group the loaders use when the locale does not give one
 constexpr uint32_t kUiInterface = 0x5a69d3d5;
+
+#pragma pack(push, 1)
+struct Prim7BParams {
+    uint8_t reservedA[4];
+    uint16_t entry;        // +0x04
+    uint8_t reservedB[3];
+    uint8_t flags;         // +0x09
+    uint8_t entryScope;    // +0x0a
+    uint16_t entryData;    // +0x0b
+    uint8_t targetScope;   // +0x0d
+    uint16_t targetData;   // +0x0e
+};
+
+struct Prim22Params {
+    uint8_t reservedA[4];
+    uint8_t kind;          // +0x04
+    uint16_t entryB;       // +0x05
+    uint16_t entryA;       // +0x07
+    uint8_t flags;         // +0x09
+    uint8_t reservedB[2];
+    uint16_t word;         // +0x0c
+    uint8_t reservedC;
+    uint16_t firstData;    // +0x0f
+    uint8_t firstScope;    // +0x11
+};
+
+struct Prim32Params {
+    uint8_t reservedA[6];
+    int16_t flags;         // +0x06
+    uint8_t reservedB;
+    uint32_t id32;         // +0x09
+    uint8_t mode;          // +0x0d
+    uint8_t amount;        // +0x0e
+    uint8_t targetScope;   // +0x0f
+    uint16_t targetData;   // +0x10
+    int16_t entry;         // +0x12
+};
+#pragma pack(pop)
+
+static_assert(offsetof(Prim7BParams, entry) == 0x04 && offsetof(Prim7BParams, flags) == 0x09 &&
+                  offsetof(Prim7BParams, entryScope) == 0x0a && offsetof(Prim7BParams, entryData) == 0x0b &&
+                  offsetof(Prim7BParams, targetScope) == 0x0d && offsetof(Prim7BParams, targetData) == 0x0e,
+              "Prim7BParams layout");
+static_assert(offsetof(Prim22Params, kind) == 0x04 && offsetof(Prim22Params, entryB) == 0x05 &&
+                  offsetof(Prim22Params, entryA) == 0x07 && offsetof(Prim22Params, flags) == 0x09 &&
+                  offsetof(Prim22Params, word) == 0x0c && offsetof(Prim22Params, firstData) == 0x0f &&
+                  offsetof(Prim22Params, firstScope) == 0x11,
+              "Prim22Params layout");
+static_assert(offsetof(Prim32Params, flags) == 0x06 && offsetof(Prim32Params, id32) == 0x09 &&
+                  offsetof(Prim32Params, mode) == 0x0d && offsetof(Prim32Params, amount) == 0x0e &&
+                  offsetof(Prim32Params, targetScope) == 0x0f && offsetof(Prim32Params, targetData) == 0x10 &&
+                  offsetof(Prim32Params, entry) == 0x12,
+              "Prim32Params layout");
 
 // A string-table loader object (cTSString: vtable 0xda5128, 0x34 bytes): a cRZString that fills itself from the string
 // tables when it is constructed. The destructor is the cRZString one (the
@@ -77,22 +149,11 @@ struct Text {
     bool empty() const { return mText.mString.empty(); }
 };
 
-// Whether the UI manager exists (0x452680 reads the game global 0x10da968).
-inline bool UiManagerPresent()
+inline ifaces::cITSObjectSelector *LocaleOf(void *list, void *frame)
 {
-    return *GameAddress<void *>(0x10da968) != nullptr;
-}
-
-inline void *CachedUiService()
-{
-    return OriginalFunction<void *(__cdecl *)(), 0x20e031>()();
-}
-
-inline void *LocaleOf(void *list, void *frame)
-{
-    void *owner = Call<void *>(frame, 20);
-    uint32_t language = Call<uint32_t>(owner, 38);
-    return Call<void *>(list, 14, language);
+    void *owner = reinterpret_cast<void *>(As<ifaces::cTSTreeStackElem>(frame)->GetOwner());
+    uint32_t language = As<ifaces::cTSBehavior>(owner)->GetOwner();
+    return As<ifaces::cITSObjectSelector>(As<ifaces::GscObjectDefTable>(list)->FindRecord(language));
 }
 
 } // namespace
@@ -109,20 +170,21 @@ SString *SString::AssignText(const SString *other)
 
 uint32_t PrimSObject::Prim7B(void *frame, const PrimParamView *param)
 {
-    void *list = Call<void *>(mContext, 24);
-    void *owner = Call<void *>(frame, 20);
-    uint32_t language = Call<uint32_t>(owner, 38);
-    void *locale = Call<void *>(list, 14, language);
-    void *table = Call<void *>(mContext, 26);
+    const auto &p = *reinterpret_cast<const Prim7BParams *>(param);
+    void *list = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectDefTable());
+    void *owner = reinterpret_cast<void *>(As<ifaces::cTSTreeStackElem>(frame)->GetOwner());
+    uint32_t language = As<ifaces::cTSBehavior>(owner)->GetOwner();
+    auto *locale = As<ifaces::cITSObjectSelector>(As<ifaces::GscObjectDefTable>(list)->FindRecord(language));
+    void *table = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectTable());
 
-    const int16_t id = Read(this, Byte(param, 0xd), Word(param, 0xe));
-    void *object = Call<void *>(table, 29, static_cast<int32_t>(id));
+    const int16_t id = Read(p.targetScope, p.targetData);
+    auto *object = As<ifaces::cTSObject>(As<ifaces::GscObjectTable>(table)->FindObject(static_cast<int32_t>(id)));
     if (!object) Raise(0x17);
-    if (Call<int16_t>(object, 266) < 1) Raise(0x6c);
+    if (static_cast<int16_t>(object->GetCinematicTargetCount()) < 1) Raise(0x6c);
 
-    const uint8_t flags = Byte(param, 9);
-    int32_t entry = Word(param, 4);
-    if ((flags >> 4) & 1) entry = Read(this, Byte(param, 0xa), Word(param, 0xb));
+    const uint8_t flags = p.flags;
+    int32_t entry = p.entry;
+    if ((flags >> 4) & 1) entry = Read(p.entryScope, p.entryData);
 
     Loader text;
     text.ConstructEmpty();
@@ -131,16 +193,16 @@ uint32_t PrimSObject::Prim7B(void *frame, const PrimParamView *param)
         loaded.ConstructLoaded(0x97, static_cast<uint32_t>(entry + 1), kDefaultGroup, 1);
         text.Assign(loaded);
     } else if ((flags >> 6) & 1) {
-        if (Call<void *>(locale, 70) != nullptr) {
-            void *group = Call<void *>(locale, 70);
-            const uint32_t key = Call<uint32_t>(group, 11);
+        if (locale->GetFileRef() != nullptr) {
+            void *group = locale->GetFileRef();
+            const uint32_t key = As<cITSObjectFileRef>(group)->GetGroup();
             Loader loaded;
             loaded.ConstructLoaded(0x97, static_cast<uint32_t>(entry + 1), key, 1);
             text.Assign(loaded);
         }
     } else {
-        void *group = Call<void *>(locale, 18);
-        const uint32_t key = Call<uint32_t>(group, 11);
+        void *group = locale->GetBehavior();
+        const uint32_t key = As<ifaces::cTSBehavior>(group)->GetPrivateGroup();
         Loader loaded;
         loaded.ConstructLoaded(0x97, static_cast<uint32_t>(entry + 1), key, 1);
         text.Assign(loaded);
@@ -149,18 +211,18 @@ uint32_t PrimSObject::Prim7B(void *frame, const PrimParamView *param)
     bool flagD;
     if ((flags >> 1) & 1) flagD = As<ifaces::cTSObject>(this)->GetArgument(0) != 0;
     else flagD = (flags & 1) != 0;
-    const uint32_t flag2 = (flags >> 2) & 1;
-    const uint32_t flag3 = (flags >> 3) & 1;
-    const uint32_t flag7 = flags >> 7;
+    const uint8_t flag2 = static_cast<uint8_t>((flags >> 2) & 1);
+    const uint8_t flag3 = static_cast<uint8_t>((flags >> 3) & 1);
+    const uint8_t flag7 = static_cast<uint8_t>(flags >> 7);
 
-    void *service = OriginalFunction<void *(__cdecl *)(), 0x211da3>()();
-    void *target = Call<void *>(object, 265, 0);
+    auto *service = As<ifaces::cITSSGSystem>(nTSSG::GetCachedStateService()); // 0x211da3, ours
+    void *target = object->GetCinematicTarget(0);
     bool answer = false;
     if (target) {
         // The service reports an error code through the last argument; the original does not set it first, so a
         // service that leaves it alone gets whatever the frame held. -1 (no error) stands in for that.
         int32_t error = -1;
-        answer = Call<uint8_t>(service, 27, text.c_str(), target, flagD ? 1u : 0u, flag2, flag3, flag7, &error) != 0;
+        answer = service->SetUpCinematic(const_cast<char *>(text.c_str()), target, flagD ? 1u : 0u, flag2, flag3, flag7, &error) != 0;
         if (error >= 0) Raise(static_cast<int16_t>(error));
     }
     return answer ? 1u : 0u;
@@ -172,42 +234,44 @@ uint32_t PrimSObject::Prim7B(void *frame, const PrimParamView *param)
 
 uint32_t PrimSObject::Prim22(void *frame, const PrimParamView *param)
 {
-    void *list = Call<void *>(mContext, 24);
-    void *locale = LocaleOf(list, frame);
-    const uint32_t kind = Byte(param, 4);
-    const uint32_t word = Word(param, 0xc);
+    const auto &p = *reinterpret_cast<const Prim22Params *>(param);
+    void *list = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectDefTable());
+    ifaces::cITSObjectSelector *locale = LocaleOf(list, frame);
+    const uint32_t kind = p.kind;
+    const uint32_t word = p.word;
 
     if (kind == 8) {
-        const int16_t first = Read(this, Byte(param, 0x11), Word(param, 0xf));
-        const int16_t second = Call<int16_t>(this, 47);
-        if (CachedUiService() != nullptr) {
-            void *ui = CachedUiService();
-            if (Call<uint32_t>(ui, 3) != 0) {
-                void *ui2 = CachedUiService();
-                void *target = Call<void *>(ui2, 3);
-                Call<void>(target, 5, static_cast<uint32_t>(static_cast<uint16_t>(first)), word, static_cast<uint32_t>(static_cast<uint16_t>(second)));
+        const int16_t first = Read(p.firstScope, p.firstData);
+        const int16_t second = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+        if (GetUIServiceManager() != nullptr) {
+            cITSUIServiceManager *ui = GetUIServiceManager();
+            if (ui->GetService0() != nullptr) {
+                cITSUIServiceManager *ui2 = GetUIServiceManager();
+                auto *target = As<ifaces::cITSUINotificationService>(ui2->GetService0());
+                target->NotifyObjectEffect(static_cast<uint32_t>(static_cast<uint16_t>(first)), word,
+                                           static_cast<uint32_t>(static_cast<uint16_t>(second)));
             }
         }
         return 1;
     }
 
-    const uint32_t entryA = Word(param, 7) + 1u;
-    const uint32_t entryB = Word(param, 5) + 1u;
+    const uint32_t entryA = p.entryA + 1u;
+    const uint32_t entryB = p.entryB + 1u;
     Text textA, textB;
-    const uint8_t flags = Byte(param, 9);
+    const uint8_t flags = p.flags;
 
     auto load = [&](Text &into, uint32_t entry, bool literal, bool localeGroup) {
         Loader loaded;
         if (literal) {
             loaded.ConstructLoaded(0x96, entry & 0xffff, kDefaultGroup, 1);
         } else if (localeGroup) {
-            if (Call<void *>(locale, 70) == nullptr) return;
-            void *group = Call<void *>(locale, 70);
-            const uint32_t key = Call<uint32_t>(group, 11);
+            if (locale->GetFileRef() == nullptr) return;
+            void *group = locale->GetFileRef();
+            const uint32_t key = As<cITSObjectFileRef>(group)->GetGroup();
             loaded.ConstructLoaded(0x96, entry & 0xffff, key, 1);
         } else {
-            void *group = Call<void *>(locale, 18);
-            const uint32_t key = Call<uint32_t>(group, 11);
+            void *group = locale->GetBehavior();
+            const uint32_t key = As<ifaces::cTSBehavior>(group)->GetPrivateGroup();
             loaded.ConstructLoaded(0x96, entry & 0xffff, key, 1);
         }
         reinterpret_cast<SString *>(&into.mText)->AssignText(reinterpret_cast<const SString *>(&loaded.text()));
@@ -221,17 +285,17 @@ uint32_t PrimSObject::Prim22(void *frame, const PrimParamView *param)
     const uint32_t numberB = std::strtoul(textB.mText.mString.c_str(), nullptr, 0);
 
     if (numberA == 0 && numberB == 0) {
-        void *ui = CachedUiService();
-        void *target = Call<void *>(ui, 12);
+        cITSUIServiceManager *ui = GetUIServiceManager();
+        auto *target = As<ifaces::cITSTutorialManager>(ui->GetService10());
         switch (kind) {
         case 3:
-            Call<void>(target, 15, 0);
+            target->SetHighlightWindow(nullptr);
             return 1;
         case 4:
-            Call<void>(target, 13, 0, static_cast<uint32_t>(Call<uint16_t>(this, 47)), word);
+            target->RegisterWindowEventListener(nullptr, static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetObjectId()), word);
             return 1;
         case 7:
-            Call<void>(target, 14);
+            target->ClearWindowEventListeners();
             return 1;
         default:
             break;
@@ -240,30 +304,30 @@ uint32_t PrimSObject::Prim22(void *frame, const PrimParamView *param)
     if (numberA == 0 || numberB == 0) Raise(0x7d);
 
     void *director = GetCachedServiceObjectD();
-    void *registry = Call<void *>(director, 3);
-    void *outer = Call<void *>(registry, 39, numberB);
+    void *registry = As<ifaces::cIGZWinMgr>(director)->GetMainWindow();
+    void *outer = As<ifaces::cIGZWin>(registry)->GetChildWindowFromIDRecursive(numberB);
     if (!outer) Raise(0x7a);
-    void *inner = Call<void *>(outer, 39, numberA);
+    void *inner = As<ifaces::cIGZWin>(outer)->GetChildWindowFromIDRecursive(numberA);
     if (!inner) Raise(0x7a);
 
-    void *ui = CachedUiService();
-    void *target = Call<void *>(ui, 12);
+    cITSUIServiceManager *ui = GetUIServiceManager();
+    auto *target = As<ifaces::cITSTutorialManager>(ui->GetService10());
     switch (kind) {
-    case 0: Call<void>(target, 12, inner); break;
+    case 0: target->FocusWindow(inner); break;
     case 1:
-        Call<void>(target, 8, inner);
-        Call<void>(target, 10, inner, 0);
+        target->SaveWindowVisibleState(inner);
+        target->SetWindowVisible(inner, 0);
         break;
     case 2:
-        Call<void>(target, 8, inner);
-        Call<void>(target, 10, inner, 1);
+        target->SaveWindowVisibleState(inner);
+        target->SetWindowVisible(inner, 1);
         break;
-    case 3: Call<void>(target, 15, inner); break;
-    case 4: Call<void>(target, 13, inner, static_cast<uint32_t>(Call<uint16_t>(this, 47)), word); break;
-    case 5: Call<void>(target, 9, inner); break;
-    case 7: Call<void>(target, 14); break;
-    case 9: Call<void>(target, 11, inner, 1); break;
-    case 10: Call<void>(target, 11, inner, 0); break;
+    case 3: target->SetHighlightWindow(inner); break;
+    case 4: target->RegisterWindowEventListener(inner, static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetObjectId()), word); break;
+    case 5: target->RestoreWindowVisibleState(inner); break;
+    case 7: target->ClearWindowEventListeners(); break;
+    case 9: target->SetWindowEnabled(inner, 1); break;
+    case 10: target->SetWindowEnabled(inner, 0); break;
     default: break; // 6 and 8 (and anything above 10) do nothing
     }
     return 1;
@@ -275,24 +339,26 @@ uint32_t PrimSObject::Prim22(void *frame, const PrimParamView *param)
 
 namespace {
 
-// The object the interface-0x5a69d3d5 holder gives to the display calls: slot 133 when the flag asks for it and
+// The interaction the interface-0x5a69d3d5 holder gives to the display calls: slot 133 when the flag asks for it and
 // it has one, else slot 132.
-inline void *DisplayTarget(void *holderObject, bool preferAlternate)
+inline cITSInteraction *DisplayTarget(void *holderObject, bool preferAlternate)
 {
-    if (preferAlternate && holderObject != nullptr && Call<void *>(holderObject, 133) != nullptr) return Call<void *>(holderObject, 133);
-    return Call<void *>(holderObject, 132);
+    if (preferAlternate && holderObject != nullptr && As<ifaces::cITSPerson>(holderObject)->GetSelectedInteraction() != nullptr)
+        return As<cITSInteraction>(As<ifaces::cITSPerson>(holderObject)->GetSelectedInteraction());
+    return As<cITSInteraction>(As<ifaces::cITSPerson>(holderObject)->GetCurrentInteraction());
 }
 
 } // namespace
 
 uint32_t PrimSObject::Prim32(void *frame, const PrimParamView *param)
 {
-    void *list = Call<void *>(mContext, 24);
-    void *table = Call<void *>(mContext, 26);
+    const auto &p = *reinterpret_cast<const Prim32Params *>(param);
+    void *list = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectDefTable());
+    void *table = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectTable());
     void *secondary = &mSecondary;
-    const int32_t flagWord = static_cast<int16_t>(Word(param, 6)); // tested bit by bit, sign-extended
+    const int32_t flagWord = p.flags; // tested bit by bit, sign-extended
 
-    if (Byte(param, 0xd) != 0) {
+    if (p.mode != 0) {
         uint32_t id32 = 0;
         void *object = nullptr;
         if ((flagWord >> 5) & 1) {
@@ -301,36 +367,36 @@ uint32_t PrimSObject::Prim32(void *frame, const PrimParamView *param)
                 const uint32_t low = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(2));
                 id32 = static_cast<uint32_t>(high << 16) | low;
             } else {
-                id32 = Dword(param, 9);
+                id32 = p.id32;
             }
             if (id32 == 0) Raise(0x7a);
         } else {
-            const uint16_t id = static_cast<uint16_t>(Call<int16_t>(secondary, 7, static_cast<uint32_t>(Byte(param, 0xf)),
-                                                                    static_cast<uint32_t>(Word(param, 0x10)), 0u, 0u, 0u, 0u, 0u));
-            object = Call<void *>(table, 29, static_cast<uint32_t>(id));
+            const uint16_t id = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSTreeSim>(secondary)->ReadOperand(
+                static_cast<uint32_t>(p.targetScope), static_cast<uint32_t>(p.targetData), 0u, 0u, 0u, 0u, 0u)));
+            object = As<ifaces::GscObjectTable>(table)->FindObject(static_cast<uint32_t>(id));
             if (!object) Raise(0x17);
         }
 
         int32_t amount;
         if ((flagWord >> 7) & 1) amount = As<ifaces::cTSObject>(this)->GetArgument(1);
-        else amount = Byte(param, 0xe);
+        else amount = p.amount;
 
-        if (UiManagerPresent()) {
-            OriginalFunction<void(__cdecl *)(uint32_t, int32_t, void *), 0x4529d0>()(id32, amount, object);
+        if (CheckRunning()) {
+            SetCheckedInteractionParameters(id32, amount, object);
             return 1;
         }
-        if (!Call<uint8_t>(secondary, 33)) return 1;
+        if (!As<ifaces::cTSTreeSim>(secondary)->GetRunFlag()) return 1;
 
         Held holder;
-        if (Call<uint8_t>(this, 0, kUiInterface, &holder.mRef.mObject)) {
-            void *ui = DisplayTarget(holder.mRef.mObject, ((flagWord >> 13) & 1) != 0);
-            if (Call<uint8_t>(ui, 29)) {
+        if (As<ifaces::cTSObject>(this)->QueryInterface(kUiInterface, &holder.mRef.mObject)) {
+            cITSInteraction *ui = DisplayTarget(holder.mRef.mObject, ((flagWord >> 13) & 1) != 0);
+            if (ui->HasSerial()) {
                 if (id32 != 0) {
-                    Call<void>(ui, 65, 0);
-                    Call<void>(ui, 72, id32, amount);
+                    ui->SetGroupObject(nullptr);
+                    ui->SetParameters(id32, static_cast<uint32_t>(amount));
                 } else {
-                    Call<void>(ui, 65, object);
-                    Call<void>(ui, 72, 0, amount);
+                    ui->SetGroupObject(object);
+                    ui->SetParameters(0, static_cast<uint32_t>(amount));
                 }
             }
         }
@@ -338,14 +404,10 @@ uint32_t PrimSObject::Prim32(void *frame, const PrimParamView *param)
     }
 
     Text text;
-    Call<void *>(table, 29, static_cast<int32_t>(Call<int16_t>(frame, 12))); // asked, the answer is not used
-    void *locale = LocaleOf(list, frame);
-    int32_t entry = static_cast<int16_t>(Word(param, 0x12));
+    As<ifaces::GscObjectTable>(table)->FindObject(static_cast<int32_t>(static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId()))); // asked, the answer is not used
+    ifaces::cITSObjectSelector *locale = LocaleOf(list, frame);
+    int32_t entry = p.entry;
     if ((flagWord >> 4) & 1) entry = As<ifaces::cTSObject>(this)->GetArgument(0);
-
-    // The original's frame slot that held `table` is reused for the zero-extended entry in the last branch below; its
-    // upper bytes then end up in an argument of the UI call at the end (see there).
-    uint32_t slot1c = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(table));
 
     auto assign = [&](Loader &loaded) {
         reinterpret_cast<SString *>(&text.mText)->AssignText(reinterpret_cast<const SString *>(&loaded.text()));
@@ -355,71 +417,70 @@ uint32_t PrimSObject::Prim32(void *frame, const PrimParamView *param)
         loaded.ConstructLoaded4(0x12e, static_cast<uint32_t>(entry), kDefaultGroup);
         assign(loaded);
     } else if ((flagWord >> 3) & 1) {
-        if (Call<void *>(locale, 70) != nullptr) {
-            void *group = Call<void *>(locale, 70);
-            const uint32_t key = Call<uint32_t>(group, 11);
+        if (locale->GetFileRef() != nullptr) {
+            void *group = locale->GetFileRef();
+            const uint32_t key = As<cITSObjectFileRef>(group)->GetGroup();
             Loader loaded;
             loaded.ConstructLoaded4(0x12e, static_cast<uint32_t>(entry), key);
             assign(loaded);
         }
     } else {
-        void *group = Call<void *>(locale, 18);
-        slot1c = static_cast<uint16_t>(entry);
-        const uint32_t key = Call<uint32_t>(group, 11);
+        void *group = locale->GetBehavior();
+        const uint32_t entryWord = static_cast<uint16_t>(entry);
+        const uint32_t key = As<ifaces::cTSBehavior>(group)->GetPrivateGroup();
         {
             Loader loaded;
-            loaded.ConstructLoaded4(0x12e, slot1c, key);
+            loaded.ConstructLoaded4(0x12e, entryWord, key);
             assign(loaded);
         }
         if (text.empty()) {
-            if (Call<void *>(locale, 70) != nullptr) {
-                void *other = Call<void *>(locale, 70);
-                const uint32_t otherKey = Call<uint32_t>(other, 11);
+            if (locale->GetFileRef() != nullptr) {
+                void *other = locale->GetFileRef();
+                const uint32_t otherKey = As<cITSObjectFileRef>(other)->GetGroup();
                 Loader loaded;
-                loaded.ConstructLoaded4(0x12e, slot1c, otherKey);
+                loaded.ConstructLoaded4(0x12e, entryWord, otherKey);
                 assign(loaded);
             }
             if (text.empty()) {
                 Loader loaded;
-                loaded.ConstructLoaded4(0x12e, slot1c, kDefaultGroup);
+                loaded.ConstructLoaded4(0x12e, entryWord, kDefaultGroup);
                 assign(loaded);
             }
         }
     }
     if (text.empty()) Raise(0x5e);
 
-    // The block this's slot 262 fills: four words, then a dword (contiguous in the frame).
+    // The block this's ExpandStringTokens fills: four words, then a dword (contiguous in the frame).
     struct {
         uint16_t mWord[4];
         uint32_t mExtra;
     } block = {{0, 0, 0, 0}, 0};
-    if (UiManagerPresent()) {
+    if (CheckRunning()) {
         block.mWord[1] = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(0));
         if ((flagWord >> 10) & 1) block.mWord[2] = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(4));
         if ((flagWord >> 11) & 1) block.mWord[3] = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(5));
     }
-    Call<uint32_t>(this, 262, static_cast<void *>(&text.mText), 0, frame, static_cast<void *>(&block), static_cast<void *>(&block.mExtra));
+    As<ifaces::cTSObject>(this)->ExpandStringTokens(static_cast<void *>(&text.mText), 0, frame, static_cast<void *>(&block),
+                                                    static_cast<void *>(&block.mExtra));
 
-    if (UiManagerPresent()) {
+    if (CheckRunning()) {
         if (block.mWord[0] == 0) {
-            block.mWord[0] = static_cast<uint16_t>(Call<int16_t>(frame, 12));
+            block.mWord[0] = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId()));
             block.mWord[1] = static_cast<uint16_t>(As<ifaces::cTSObject>(this)->GetArgument(0));
         }
         Held holder;
-        if (Call<uint8_t>(this, 0, kUiInterface, &holder.mRef.mObject)) {
-            // The two flags are pushed as the dwords the compiler kept them in: their frame slots (the table
-            // pointer's or entry's slot, and the param argument's slot) with the low byte replaced by the flag.
-            const uint32_t flagA = (slot1c & ~0xffu) | static_cast<uint32_t>((flagWord >> 8) & 1);
-            const uint32_t flagB = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param)) & ~0xffu) | static_cast<uint32_t>((flagWord >> 9) & 1);
-            OriginalFunction<void(__cdecl *)(const char *, void *, void *, uint32_t, uint32_t), 0x4526a0>()(
-                text.mText.mString.c_str(), &block, holder.mRef.mObject, flagA, flagB);
+        if (As<ifaces::cTSObject>(this)->QueryInterface(kUiInterface, &holder.mRef.mObject)) {
+            const bool pathDisabled = ((flagWord >> 8) & 1) != 0;
+            const bool leafDisabled = ((flagWord >> 9) & 1) != 0;
+            AddActionStringInteraction(text.mText.mString.c_str(), block.mWord, As<ifaces::cITSPerson>(holder.mRef.mObject),
+                                       pathDisabled, leafDisabled);
             SetActionStringShown(1);
         }
-    } else if (Call<uint8_t>(secondary, 33)) {
+    } else if (As<ifaces::cTSTreeSim>(secondary)->GetRunFlag()) {
         Held holder;
-        if (Call<uint8_t>(this, 0, kUiInterface, &holder.mRef.mObject)) {
-            void *ui = DisplayTarget(holder.mRef.mObject, ((flagWord >> 12) & 1) != 0);
-            Call<void>(ui, 26, static_cast<void *>(&text.mText));
+        if (As<ifaces::cTSObject>(this)->QueryInterface(kUiInterface, &holder.mRef.mObject)) {
+            cITSInteraction *ui = DisplayTarget(holder.mRef.mObject, ((flagWord >> 12) & 1) != 0);
+            ui->SetName(text.mText.AsInterface());
         }
     }
     return 1;

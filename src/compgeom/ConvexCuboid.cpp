@@ -227,7 +227,7 @@ Vec3 *cTranslatedCuboidBound::DoSupportPointIn(Vec3 *out, const AffineTransform3
     Vec3 local;
     static_cast<const ConvexFrame &>(here).TransposedVectorTo(&local, direction);
     Vec3 corner = CornerAlong(mData.cuboid, local);
-    const_cast<AffineTransform3 &>(here).TransformPoint(&out->x, &corner.x);
+    here.TransformPoint(&out->x, &corner.x);
     return out;
 }
 Vec3 *cTranslatedCuboidBound::DoSupportPointRigid(Vec3 *out, const RigidTransform3 *rigid, const Vec3 *direction)
@@ -254,11 +254,12 @@ Vec3 *cTranslatedCuboidBound::DoSupportPoint(Vec3 *out, const Vec3 *direction)
 
 cTranslatedCuboidShape::cTranslatedCuboidShape(const Vec3 *extents, const Vec3 *centre)
 {
-    // 0x18fc10: each extent times 0.5 (`mulss extent, 0.5`: a NaN extent keeps its payload, quieted); the centre as three words.
+    // 0x18fc10: each extent times 0.5 (`mulss extent, 0.5`: a NaN extent keeps its payload, quieted); the centre
+    // copied as it is.
     const Vec3 e = *extents;
     mData.cuboid.half = {e.x != e.x ? QuietNaN(e.x) : e.x * 0.5f, e.y != e.y ? QuietNaN(e.y) : e.y * 0.5f,
                          e.z != e.z ? QuietNaN(e.z) : e.z * 0.5f};
-    std::memcpy(&mData.position, centre, sizeof(Vec3));
+    mData.position = *centre;
 }
 
 cTranslatedCuboidShape *__cdecl cTranslatedCuboidShape::Create()
@@ -452,7 +453,7 @@ Vec3 *cOrientedCuboidBound::DoSupportPointIn(Vec3 *out, const AffineTransform3 *
     Vec3 local;
     static_cast<const ConvexFrame &>(here).TransposedVectorTo(&local, direction);
     Vec3 corner = CornerAlong(mData.cuboid, local);
-    const_cast<AffineTransform3 &>(here).TransformPoint(&out->x, &corner.x);
+    here.TransformPoint(&out->x, &corner.x);
     return out;
 }
 Vec3 *cOrientedCuboidBound::DoSupportPointRigid(Vec3 *out, const RigidTransform3 *rigid, const Vec3 *direction)

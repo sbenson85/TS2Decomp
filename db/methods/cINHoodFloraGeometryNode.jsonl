@@ -1,0 +1,4 @@
+{"iface": "cINHoodFloraGeometryNode", "slot": 3, "name": "AddSource", "ret": "bool", "params": [{"name": "source", "type": "void*"}, {"name": "useSeason", "type": "u8"}], "source": "lane 261216h: +332 slot 3 (0x34c3b1 / 0x34c3c0)", "lane": "261216h"}
+{"iface": "cINHoodFloraGeometryNode", "slot": 4, "name": "RemoveSource", "ret": "void", "params": [{"name": "source", "type": "void*"}], "source": "lane 261216h: +332 slot 4 (0x34d36f / 0x34d380)", "lane": "261216h"}
+{"iface": "cINHoodFloraGeometryNode", "slot": 5, "name": "Clear", "ret": "void", "params": [], "source": "lane 261216h: +332 slot 5 (0x34cd53 / 0x34cd60)", "lane": "261216h"}
+{"iface": "cINHoodFloraGeometryNode", "slot": 6, "name": "ListSubsetNames", "ret": "bool", "params": [{"name": "source", "type": "void*"}, {"name": "out", "type": "void*"}], "source": "lane 261216h: +332 slot 6 (0x34d684 / 0x34d690)", "lane": "261216h"}

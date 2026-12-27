@@ -20,7 +20,8 @@
 // the virtual base really is: the vtordisp thunks (`sub ecx, [ecx-4]; [sub ecx, n;] jmp`) deliver it. Most of those
 // bodies were reimplemented hook-shaped before the class existed (src/gz/cSGResource.cpp's cSGResourceSubobject and
 // src/sg/SGResourceHelpers.cpp's cSGSecondary, hooked at their RVAs and verified; some byte matches); the overrides here
-// call them on Secondary() (object + 0x30), so each body exists once. The rest are here.
+// call them on Secondary() (object + 0x30), so each body exists once. The rest are here, among them the four submit
+// slots (10, 12-14), hooked through cSGResourceFace (their body's this, object + 0x30).
 //
 // Constructors (decision, lane OE): the game's derived constructors call 0xa3c270 with the most-derived flag 0, as a base
 // part. The hook on 0xa3c270 is our compiler's own constructor (SGResourceBasePartConstructor below), which has the same
@@ -58,11 +59,11 @@ public:
     static constexpr uint32_t kIid = 0x9b4bbca3;
 
     virtual cISGResource *GetSubResource(uint32_t index) = 0;                       // 9: this resource for 0, else null
-    virtual uint8_t SubmitKeyToService() = 0;                                         // 10 (provisional)
+    virtual uint8_t SubmitKeyToService() = 0;                                         // 10
     virtual int32_t CompareIdentity(cIGZUnknown *other) = 0;                         // 11: 0 when the same object
-    virtual uint8_t AssignAndSubmit(const char *name, cIGZUnknown *segment) = 0;      // 12 (provisional)
-    virtual uint8_t ResetAndSubmit(uint32_t group, uint32_t instance) = 0;             // 13 (provisional)
-    virtual uint8_t OpenAssignAndSubmit(const char *name, uint32_t group, cIGZUnknown *segment) = 0; // 14 (provisional)
+    virtual uint8_t AssignAndSubmit(const char *name, cIGZUnknown *segment) = 0;      // 12
+    virtual uint8_t ResetAndSubmit(uint32_t group, uint32_t instance) = 0;             // 13
+    virtual uint8_t OpenAssignAndSubmit(const char *name, uint32_t group, cIGZUnknown *segment) = 0; // 14
     virtual bool SetSegment(cIGZUnknown *segment) = 0;                               // 15: counted
     virtual void SetFlag(uint8_t value) = 0;                                         // 16
     virtual const char *GetName() = 0;                                               // 17: the name's text
@@ -98,7 +99,7 @@ public:
     void Read(ifaces::cIGZPersistReader *reader) override;   // 0xa3c540
     cPersistTypeInfo GetTypeInfo() override;                  // 0xa3ce10
     void Write(ifaces::cIGZPersistWriter *writer) override;  // 0xa3ced0 (WriteResource; see there)
-    uint32_t GetOwnerInfo() override;                         // 0xa3c750: the virtual base
+    void *GetOwnerInfo() override;                         // 0xa3c750: the virtual base
 
     // ---- cIGZPersistResource2 / cISGResource ----
     cIGZPersistResource *GetPersistResourceConst() override; // 0xa3c3c0
@@ -111,7 +112,7 @@ public:
     uint8_t OpenAssignAndSubmit(const char *name, uint32_t group, cIGZUnknown *segment) override; // 0xa3ca00
     bool SetSegment(cIGZUnknown *segment) override;          // 0xa3cdd0
     void SetFlag(uint8_t value) override;                    // 0xa3c870
-    const char *GetName() override;                          // 0xa3c4b0 (Dispatch8 on the name cell)
+    const char *GetName() override;                          // 0xa3c4b0 (ServiceCell::GetText on the name cell)
     cIGZUnknown *GetSegment() override;                      // 0x9e8850 (folded)
     uint8_t HasKey() override;                               // 0x9d9570 (folded)
     cGZPersistResourceKey *CopyKeyTo(cGZPersistResourceKey *out) override; // 0xa3c770
@@ -131,6 +132,13 @@ public:
     cIGZUnknown *mSegment = nullptr;     // +0x24 counted
     uint8_t mHasKey = 0;                 // +0x28
     uint8_t mFlag = 0;                   // +0x29
+
+private:
+    // The submit slots' shared steps (cSGResourceClass.cpp).
+    void ForgetKey();                  // the resource manager forgets this resource's key
+    uint8_t CacheWithKey();            // the manager caches this resource under its key; its answer
+    void AssignName(const char *name); // the text interned into mName
+    cGZPersistResourceKey NameKey();   // the key the name spells, with the type info's preset
 };
 
 // The RVA hooks' entry points (src/hook/tables/cSGResource.cpp). The game's derived classes call the destructor and
@@ -146,6 +154,17 @@ struct cSGResourceAdapters {
     static bool __fastcall QueryInterface(Self *self, void *, uint32_t iid, void **out);         // 0xa3c4d0
     static void __fastcall Read(void *face, void *, ifaces::cIGZPersistReader *reader);          // 0xa3c540
     static uint32_t __fastcall Write(void *face, void *, ifaces::cIGZPersistWriter *writer);     // 0xa3ced0
+};
+
+// The submit slots 10, 12-14 (0xa3c790, 0xa3cbf0, 0xa3c890, 0xa3ca00) with the body's this: the cSGResource part + 0x30,
+// as the game's vtordisp thunks pass it. Thiscall members, so the hook rows (src/hook/tables/SGResourceHelpers.cpp) take
+// their addresses and our thunks (src/sg/VtordispThunks.h) reach them as the originals do (sub, sub, jmp). No data:
+// a face is never an object of its own.
+struct cSGResourceFace {
+    uint8_t SubmitKeyToService();                                                       // 0xa3c790
+    uint8_t ResetAndSubmit(uint32_t group, uint32_t instance);                          // 0xa3c890
+    uint8_t OpenAssignAndSubmit(const char *name, uint32_t group, cIGZUnknown *segment); // 0xa3ca00
+    uint8_t AssignAndSubmit(const char *name, cIGZUnknown *segment);                    // 0xa3cbf0
 };
 
 } // namespace nGZSceneGraph

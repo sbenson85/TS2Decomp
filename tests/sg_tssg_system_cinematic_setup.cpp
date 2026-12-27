@@ -5,7 +5,7 @@
 // query, slot 26 the lot, slot 24 the selection), the service (cell 0x10c9378; its slot 5 hands out the resources, whose
 // slot 5 logs the parsed key and writes the cinematic), the cinematic (parts, actors, per-actor flags, requirement text
 // and value, the selection; its virtual base answers the name), the lot (slot 29 objects by id, slot 16 the selected
-// id), the objects (owner redirection, actor interface, pieces), mRefB4's animated entry and the scene manager's camera.
+// id), the objects (owner redirection, actor interface, pieces), mViewService's animated entry and the scene manager's camera.
 // The object's own slots 26 (find animation), 28 (play) and 29 (end) are a test vtable that logs and answers. The check
 // 0xae1ed0 (nGZSceneGraph::AnimatedFaceOf) is stood in on both sides. The three vectors start with 0..2 old entries and spare capacity 0..2, so pushes
 // take both the in-place and the reallocating path.
@@ -430,7 +430,7 @@ void DrawCase(std::mt19937 &gen)
 // numbered names), any of them not found; 0..5 actors with 0..6 ids (zero, negative, past the actors), each actor's restore
 // and required flags (al), the selected id (ax) or none, the lot's object or none, owned (slot 104) or not, its actor
 // interface or not (written or not), requirement text and the check, 0..3 pieces; the selection at, past and below the
-// actors' count; +0x128 null, old or already the chosen actor; mRefB4, its entry index (-1, -2), the query, the camera
+// actors' count; +0x128 null, old or already the chosen actor; mViewService, its entry index (-1, -2), the query, the camera
 // and its check; the cinematic's name the hiding one, its upper case, or another; play now or not, slot 28's answer.
 DIFF_TEST(sg_tssg_system_set_up_cinematic, 0x2530c0)
 {
@@ -459,11 +459,10 @@ DIFF_TEST(sg_tssg_system_set_up_cinematic, 0x2530c0)
             gPartCalls = 0;
             ctx.Mark(side ? "ours" : "original");
             difftest::FreeRecorder frees;
-            const uint8_t result =
-                side == 0 ? original(gObject, gName.c_str(), &gIds, junk | gD.field163, junk | gD.playNow, junk | gD.hiding,
-                                     junk | gD.field161, &gError)
-                          : Ours()->SetUpCinematic(gName.c_str(), &gIds, gD.field163, gD.playNow, gD.hiding, gD.field161,
-                                                   &gError);
+            const uint8_t result = side == 0 ? original(gObject, gName.c_str(), &gIds, junk | gD.field163,
+                                                   junk | gD.playNow, junk | gD.hiding, junk | gD.field161, &gError)
+                                             : Ours()->cTSSGSystem::SetUpCinematic(gName.c_str(), &gIds, gD.field163,
+                                                   gD.playNow, gD.hiding, gD.field161, &gError);
             frees.Stop();
             Blob b = gEv;
             b.push_back(0xeeee);

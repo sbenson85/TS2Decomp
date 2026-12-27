@@ -2,7 +2,7 @@
 //
 // Each side's extension comes from its own factory: the game's 0xa990b0 (new 0x30, the constructor 0xa98950) and ours
 // Create. The list items are ours on both sides (lane OX's cDataListItem, verified): the COM director's framework object
-// 0x1ae18d (ours: GetDirectorFrameworkObject) is stood in for on both sides, and its GetClassObject (slot 3) logs the
+// 0x1ae18d (ours: GZCOM) is stood in for on both sides, and its GetClassObject (slot 3) logs the
 // class and interface ids and answers a new cDataListItem, counted for the caller and once more for the test. At the end
 // of a side the test drops its own reference on every item made, in the order they were made, and notes each answer: an
 // item the extension leaked or released once too often shows there.
@@ -53,6 +53,7 @@
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "sg/cDataListExtension.h"
+#include "word_ptr.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -164,7 +165,7 @@ struct TapeWriter {
     SGDLE_BAD(25) SGDLE_BAD(26) SGDLE_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -232,7 +233,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -254,8 +255,9 @@ inline constexpr drawfx::Slot kTextSlots[] = {
 inline constexpr drawfx::Iface kText{"Text", 17, kTextSlots};
 uint32_t TextFromChar(Fake &self, const uint32_t *a)
 {
+    // Only the characters are compared (documented narrowing): the original passes the image's empty string for a
+    // null value and ours a literal "", and FromChar copies the characters, so which "" it was cannot be seen.
     sgfx::NoteText("from char", reinterpret_cast<const char *>(uintptr_t(a[0])));
-    drawfx::Note("empty text is the image's", uint32_t(a[0] == P(GameAddress<void>(cExtension::kEmptyText))));
     return P(&self);
 }
 uint32_t TextAssign(Fake &self, const uint32_t *a)
@@ -452,13 +454,13 @@ void Set(cIDataListExtension *list, unsigned which, std::mt19937 &rng)
     switch (which) {
     // Short names only: a long name set over a short one is cDataListItem's name bug (its heap pointer reads back).
     case 0: list->SetListName(rng() % 2 ? "list" : "other"); break;
-    case 1: { // the argument byte as a caller may leave it (the original stores and copies the byte, not a 0 / 1)
-        const uint8_t bytes[] = {0, 1, 2, 0x80};
-        bool value;
-        std::memcpy(&value, &bytes[rng() % 4], 1);
-        list->SetBool(name, value);
+    case 1: // a C++ bool: 0 or 1 (documented narrowing; the original copies the value byte as it is, ours tests it).
+            // Every bool reaching SetBool (0xa99430) and cDataListItem::SetBool (0xac7e10) is 0 or 1: the persist
+            // reader's GetBool (0x9c0510) normalises its byte, the text read stores a comparison, the binary read
+            // value != 0, the list copy (0xa98c90) GetBool() != 0; no traced run calls either slot from elsewhere
+            // (db/indirect-calls.jsonl). Lane OY's byte-value kills (2 / 0x80 arguments) are out of scope with it.
+        list->SetBool(name, rng() % 2 != 0);
         break;
-    }
     case 2: list->SetSint32(name, int32_t(rng())); break;
     case 3: list->SetFloat32(name, Value(rng)); break;
     case 4:
@@ -666,12 +668,12 @@ void Operate(const Extension &e, unsigned op, std::mt19937 &rng)
             drawfx::Note("asked", uint8_t(e.base->AskListeners(kEvents[rng() % 4], rng(), nullptr)));
         break;
     case 38:
-        e.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        e.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {e.base->IsActive(), e.base->GetEventCount()});
         break;
     default: { // 39
         const nGZEvent::cEventAttribute a = e.base->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         break;
     }
     }
@@ -686,7 +688,7 @@ DIFF_TEST(DataListExtension_Slots, 0xa990b0)
     sgfx::RegistryScope registry(kExtensionRegistry);
     shape::StandIn registryStand{0x1485f0, &nGZEvent::cAbstractBehaviorType::RegistryFor, &pdfx::StandRegistry<pdfx::kBaseRegistryMap>};
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "slots", 64, BuildWorld, [&](bool original, std::mt19937 &rng) {
         gOriginal = original;
         const Extension e = Make(original);
@@ -723,7 +725,7 @@ DIFF_TEST(DataListExtension_Slots, 0xa990b0)
 DIFF_TEST(DataListExtension_ReadWrite, 0xa99330)
 {
     gCtx = &ctx;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "read write", 48, BuildWorld, [&](bool original, std::mt19937 &rng) {
         gOriginal = original;
         const Extension source = Make(original);

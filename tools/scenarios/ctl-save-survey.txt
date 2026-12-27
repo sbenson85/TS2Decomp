@@ -1,0 +1,47 @@
+# Save / quit-to-neighbourhood survey (docs/ui-testing.md, "Command entry"): into lot 10 by commands, then the
+# options panel's Save and Neighborhood buttons, logging the modal windows and states they bring (keep:savesurvey).
+# Run with -Quiet -ResetUserData.
+start; wait:5
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood aftertime 1000 loadlot 10
+ctl:whenstate lot whenmodal dismiss
+ctl:whenstate lot aftertime 3000 press 480e8304/f15c6b85/67d97b2f
+ctl:whenstate lot aftertime 4000 press 480e8304/37d986aa/a200/a230
+ctl:whenstate lot aftertime 4100 modal
+ctl:whenstate lot aftertime 4100 state
+ctl:whenstate lot aftertime 4500 modal
+ctl:whenstate lot aftertime 4500 wintree save-a
+ctl:whenstate lot aftertime 4500 frameshot save-a
+ctl:whenstate lot aftertime 6000 modal
+ctl:whenstate lot aftertime 6000 state
+ctl:whenstate lot aftertime 9000 modal
+ctl:whenstate lot aftertime 9000 state
+ctl:whenstate lot aftertime 9000 wintree save-b
+ctl:whenstate lot aftertime 9000 frameshot save-b
+ctl:whenstate lot aftertime 15000 modal
+ctl:whenstate lot aftertime 15000 state
+ctl:whenstate lot aftertime 15000 frameshot save-c
+until:control: wintree "save-b",420
+wait:8
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+wait:1
+ctl:modal
+ctl:state
+ctl:wintree quit-a
+ctl:frameshot quit-a
+wait:4
+ctl:modal
+ctl:state
+ctl:frameshot quit-b
+wait:10
+ctl:modal
+ctl:state
+ctl:frameshot quit-c
+wait:2
+keep:savesurvey
+stop

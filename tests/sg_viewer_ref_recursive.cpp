@@ -37,12 +37,12 @@
 //   0xa6c300 vf46 RemoveChild, 0xa6c310 vf23 RemoveExtension, 0xa6c320 vf79 RemoveLayer,
 //   0xa6c330 vf80 RemoveLayerBits, 0xa6c340 vf86 GetLayerState, 0xa6c360 vf85 MakeLayerNames,
 //   0xa6c380 vf116 the +0xa8 reference, 0xa6c390 vf117 GetRenderStrategy, 0xa6c3a0 vf110 GetTargetSize,
-//   0xa6c3c0 vf107 GetTextureRef94, 0xa6c3d0 vf106 GetTexture, 0xa6c3e0 vf113 IsDeviceViewMode,
+//   0xa6c3c0 vf107 GetTextureDepthSurface, 0xa6c3d0 vf106 GetTexture, 0xa6c3e0 vf113 IsDeviceViewMode,
 //   0xa6c3f0 vf109 GetHandleTexture, 0xa6c400 vf108 the texture handle,
 //   0xa6c410 +8 face slot 6 GetOwnerInfo (the parent's face), 0xa6c740 vf32 GetFromParent32,
 //   0xa6c760 vf31 GetFromParent31, 0xa6c8e0 vf61 SetLimit, 0xa6c8f0 vf91 Slot91 (the clear record),
 //   0xa6c920 vf96 SetSurfaces, 0xa6c930 vf66 SetBoundFlag, 0xa6c940 vf29 SetFlag, 0xa6c960 vf65 SetRotation,
-//   0xa6c9a0 vf67 SetHolder, 0xa6c9c0 vf98 SetLayerTagMatch, 0xa6c9d0 vf99 SetRefA8, 0xa6c9e0 vf100 SetRefA4,
+//   0xa6c9a0 vf67 SetHolder, 0xa6c9c0 vf98 SetLayerTagMatch, 0xa6c9d0 vf99 SetStrategyState, 0xa6c9e0 vf100 SetRenderStrategy,
 //   0xa6c9f0 vf92 SetExplicit, 0xa6ca10 vf93 SetTextures, 0xa6ca40 vf94 SetTexture, 0xa6ca50 vf95 SetTextureByName,
 //   0xa6ca80 vf19 SetTag (-> 0xa349d0), 0xa6ca90 vf102 SetBound, 0xa6caa0 vf101 SetBoundAndPlane,
 //   0xa6cac0 vf63 SetTransform, 0xa6cad0 vf62 SetTransformParts, 0xa6cb10 vf64 SetTranslation,
@@ -58,6 +58,7 @@
 #include "sg_transform_pilot.h"
 #include "sg_viewer_ref_fx.h"
 #include "sg_viewer_ref_tape.h"
+#include "fp_mode_draw.h"
 #include "sgfx.h"
 #include "ts_services_fixture.h"
 
@@ -66,6 +67,7 @@
 #include "sg/cTransformNode.h"
 #include "sg/cViewerRefNode.h"
 #include "sg/cViewerRefNodeRecursive.h"
+#include "word_ptr.h"
 
 #include <bit>
 #include <cstring>
@@ -103,7 +105,7 @@ constexpr auto kListSlots = svx::Sparse<44>({{19, {3, Ret::Int, true, "ReallocSl
                                              {22, {0, Ret::Int, true, "EndScene", ""}},
                                              {23, {7, Ret::Int, true, "DrawViewer", "aF2F2F2W13F16F16"}},
                                              {24, {3, Ret::Int, true, "DrawPass", "u@0x1u"}},
-                                             {27, {2, Ret::Int, true, "DrawNode", "au"}},
+                                             {27, {2, Ret::Int, true, "DrawNode", "ab"}}, // plane byte only: AddPassEntry (0xa9f600) stores a byte; the original's upper mask bytes are unread
                                              {43, {0, Ret::Int, true, "GetFrame", ""}}});
 constexpr drawfx::Iface kList{"DisplayList", 44, kListSlots.data()};
 constexpr auto kMaterialSlots = svx::Sparse<34>({{19, {1, Ret::Int, true, "FindOrLoad", "s"}},
@@ -130,14 +132,9 @@ struct World {
     const char *infoNames[8] = {}; // the material names GetInfo answers (by a hash of the index)
 };
 World w;
-// The view the draws and culls read: the cull reads the projection past what cViewerView names (+0x144).
-struct alignas(16) BigView {
-    cViewerView view;
-    float projection[16];
-};
-static_assert(offsetof(BigView, projection) == 0x144);
-BigView gBig;
-cViewerView &gView = gBig.view;
+// The view the draws and culls read (the cull reads its rectangle, depth range and projection too).
+alignas(16) cViewerView gBig;
+cViewerView &gView = gBig;
 
 // A node's range tag: 0x10c-byte nodes need more than sgfx's 0x100 per index.
 uint32_t NodeTag(unsigned i) { return sgfx::kNodeTag | i << 12; }
@@ -459,7 +456,7 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         NoteIdRange(n->GetEventIds());
         const uint32_t ids[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[1], sgfx::kRegistryIds[2], uint32_t(rng())};
         const nGZEvent::cEventAttribute a = n->GetEventAttribute(ids[rng() % 4]);
-        drawfx::Note("attribute", {a.mId, a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("attribute", {a.mId, a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         sgfx::NoteText("attribute name", a.mName ? a.mName : "(null)");
         break;
     }
@@ -483,8 +480,8 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         break;
     }
     case 6: { // 87-90, 97, 98
-        if (rng() % 2) s->Slot90(uint32_t(rng()));
-        if (rng() % 2) s->Slot97(uint32_t(rng()));
+        if (rng() % 2) s->SetDrawFrame(uint32_t(rng()));
+        if (rng() % 2) s->SetRenderType(uint32_t(rng()));
         if (rng() % 3 == 0) { // 97's body called directly, as cTSFenceEntry does (hooked: 0xa6ca60 against SetWordC4)
             const uint32_t value = uint32_t(rng());
             if (original) ctx.Original<void(__thiscall *)(void *, uint32_t)>(kSetWordC4)(n, value);
@@ -492,13 +489,13 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         }
         if (rng() % 2) s->SetLayerTagMatch(uint32_t(rng()));
         Words(n)[kLimitWord] = rng() % 2 ? 0x7fffffffu : uint32_t(rng());
-        drawfx::Note("words", {uint32_t(s->GetLayerTagMatch()), s->Slot88(), s->Slot89(), s->GetRenderType(), s->Slot120()});
+        drawfx::Note("words", {uint32_t(s->GetLayerTagMatch()), s->GetDetailLimit(), s->GetDrawFrame(), s->GetRenderType(), s->GetPlaneFlags()});
         break;
     }
     case 7: { // 91 / 104
         if (rng() % 2) {
             cViewerClearInfo info{uint32_t(rng() % 4), {Any(rng), Any(rng), Any(rng), Any(rng)}, Any(rng), uint32_t(rng())};
-            s->Slot91(&info);
+            s->SetClearInfo(&info);
         }
         cViewerClearInfo out;
         std::memset(&out, 0x5c, sizeof out);
@@ -512,25 +509,26 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
     }
     case 8: { // 99, 100, 103 and their getters
         cIGZUnknown *const pick[] = {nullptr, Held(rng() % 12), Held(rng() % 12)};
-        if (rng() % 2) s->Slot99(pick[rng() % 3]);
-        if (rng() % 2) s->Slot100(pick[rng() % 3]);
-        if (rng() % 2) s->Slot103(pick[rng() % 3]);
-        drawfx::Note("refs", {drawfx::Norm(P(s->Slot116())), drawfx::Norm(P(s->GetRenderStrategy())),
-                              drawfx::Norm(s->GetTextureMode()), drawfx::Norm(P(s->GetFrameCacheHolder()))});
+        if (rng() % 2) s->SetStrategyState(pick[rng() % 3]);
+        if (rng() % 2) s->SetRenderStrategy(pick[rng() % 3]);
+        if (rng() % 2) s->SetVisibilityFilter(pick[rng() % 3]);
+        drawfx::Note("refs", {drawfx::Norm(P(s->GetStrategyState())), drawfx::Norm(P(s->GetRenderStrategy())),
+                              drawfx::Norm(P(s->GetVisibilityFilter())), drawfx::Norm(P(s->GetFrameCacheHolder()))});
         break;
     }
     case 9: { // the textures 92-96
         const unsigned which = rng() % 5;
         drawfx::Note("texture", which);
-        if (which == 0) s->Slot92(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+        if (which == 0) s->SetExplicitTexture(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
         if (which == 1) {
             cIGZUnknown *textures[4];
             for (cIGZUnknown *&t : textures) t = rng() % 4 ? Held(rng() % 12) : nullptr;
-            s->Slot93(rng() % 5, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+            s->SetTextures(rng() % 5, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
         }
-        if (which == 2) s->Slot94(rng() % 3 ? 1 + rng() % 9 : 0xffffffffu);
-        if (which == 3) s->Slot95(rng() % 4 ? (rng() % 2 ? "xnone" : "target") : nullptr, rng() % 2);
-        if (which == 4) s->Slot96(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 3 ? Held(rng() % 12) : nullptr);
+        if (which == 2) s->SetTexture(rng() % 3 ? 1 + rng() % 9 : 0xffffffffu);
+        if (which == 3) s->SetTextureByName(rng() % 4 ? (rng() % 2 ? "xnone" : "target") : nullptr,
+                                       rng() % 2 ? reinterpret_cast<cIGZUnknown *>(uintptr_t(1)) : nullptr);
+        if (which == 4) s->SetSurfaces(rng() % 3 ? Held(rng() % 12) : nullptr, rng() % 3 ? Held(rng() % 12) : nullptr);
         break;
     }
     case 10: { // the texture getters 105-114 (but where the original dereferences null: see TargetSafe, HandleSafe)
@@ -542,10 +540,10 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         if (HandleSafe(n))
             drawfx::Note("handle textures",
                          {s->GetTextureCount(), drawfx::Norm(P(s->GetTexture(int32_t(rng() % 4)))),
-                          drawfx::Norm(P(s->GetTextureRef94()))});
-        drawfx::Note("textures", {s->Slot108(), drawfx::Norm(P(s->GetHandleTexture())),
+                          drawfx::Norm(P(s->GetTextureDepthSurface()))});
+        drawfx::Note("textures", {s->GetTextureHandle(), drawfx::Norm(P(s->GetHandleTexture())),
                                   drawfx::Norm(P(s->GetColorSurface())), drawfx::Norm(P(s->GetDepthSurface())),
-                                  uint8_t(s->Slot113()), uint8_t(s->Slot114())});
+                                  uint8_t(s->IsDeviceViewMode()), uint8_t(s->UsesDeviceTargets())});
         break;
     }
     case 11: { // the bound 101 / 102 and its getters 118-120
@@ -553,12 +551,12 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         if (rng() % 2) {
             float plane[4];
             for (float &f : plane) f = Any(rng);
-            s->Slot101(bound, plane, uint32_t(rng()));
+            s->SetBoundAndPlane(bound, plane, uint32_t(rng()));
         } else {
-            s->Slot102(bound);
+            s->SetBound(bound);
         }
-        const float *plane = s->Slot119();
-        drawfx::Note("bound", {drawfx::Norm(P(s->Slot118())), s->Slot120(), std::bit_cast<uint32_t>(plane[0]),
+        const float *plane = s->GetPlane();
+        drawfx::Note("bound", {drawfx::Norm(P(s->GetBound())), s->GetPlaneFlags(), std::bit_cast<uint32_t>(plane[0]),
                                std::bit_cast<uint32_t>(plane[3])});
         break;
     }
@@ -603,7 +601,7 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         body.mTargetEvent = targetEvents[rng() % 3];
         drawfx::Note("event", {type, body.mDisconnected, uint8_t(P(body.mTarget) == P(n) ? 1 : 0), body.mTargetEvent});
         if (op == 16) {
-            n->OnEvent(type, uint32_t(rng()), &body, rng() % 4 ? P(&svx::gVw.bound) : P(&svx::gVw.dev));
+            n->OnEvent(type, uint32_t(rng()), &body, AsPtr(rng() % 4 ? P(&svx::gVw.bound) : P(&svx::gVw.dev)));
         } else if (rng() % 2) {
             // Sometimes this node is its parent's held bound (the viewer base's +0xac): planted for the call only.
             cICompositionTreeNode *const parent = n->GetParent();
@@ -624,7 +622,7 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
             if (rng() % 2) w.manager.Listen(ns[rng() % ns.count], type, w.listener, 0x500 + rng() % 4);
             drawfx::Note("asked", uint8_t(n->AskListeners(type, uint32_t(rng()), &body)));
         }
-        drawfx::Note("after", {drawfx::Norm(P(s->Slot118())), n->GetFlags()});
+        drawfx::Note("after", {drawfx::Norm(P(s->GetBound())), n->GetFlags()});
         break;
     }
     case 18: { // the bound slots 71-75 (the held bound answers; with none, the node's own box)
@@ -638,7 +636,7 @@ void OperateSlots(difftest::Context &ctx, bool original, int k, std::mt19937 &rn
         drawfx::gLog.push_back(std::move(c));
         float t = rng() % 4 ? 0.5f * float(rng() % 13) : 3.0e38f;
         const bool hit = s->FirstHitLinear(&t, nullptr);
-        drawfx::Note("bound slots", {uint8_t(s->IntersectsBound(uint32_t(rng()), uint32_t(rng()))),
+        drawfx::Note("bound slots", {uint8_t(s->IntersectsBound(AsPtr(rng()), AsPtr(rng()))),
                                      uint8_t(s->IntersectsLinear(nullptr)), uint8_t(hit), std::bit_cast<uint32_t>(t)});
         break;
     }
@@ -685,17 +683,17 @@ void GiveBase(cICompositionTreeNode *n, std::mt19937 &rng)
     if (rng() % 2) {
         cIGZUnknown *textures[4];
         for (cIGZUnknown *&t : textures) t = rng() % 4 ? Held(rng() % 12) : nullptr;
-        s->Slot93(1 + rng() % 4, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
+        s->SetTextures(1 + rng() % 4, textures, rng() % 2 ? Held(rng() % 12) : nullptr, Any(rng));
     } else if (rng() % 2) {
-        s->Slot94(1 + rng() % 9);
+        s->SetTexture(1 + rng() % 9);
     }
-    if (rng() % 2) s->Slot96(Held(rng() % 12), rng() % 2 ? Held(rng() % 12) : nullptr);
-    if (rng() % 2) s->Slot103(Held(rng() % 12));
-    if (rng() % 2) s->Slot97(uint32_t(rng()));
+    if (rng() % 2) s->SetSurfaces(Held(rng() % 12), rng() % 2 ? Held(rng() % 12) : nullptr);
+    if (rng() % 2) s->SetVisibilityFilter(Held(rng() % 12));
+    if (rng() % 2) s->SetRenderType(uint32_t(rng()));
     if (rng() % 2) {
         float plane[4];
         for (float &f : plane) f = Any(rng);
-        s->Slot101(rng() % 3 ? reinterpret_cast<cIBoundedNode *>(&svx::gVw.bound) : nullptr, plane, uint32_t(rng()));
+        s->SetBoundAndPlane(rng() % 3 ? reinterpret_cast<cIBoundedNode *>(&svx::gVw.bound) : nullptr, plane, uint32_t(rng()));
     }
 }
 // Materials named through the setters (GetInfo answers each index a name, or none).
@@ -848,7 +846,7 @@ void SetUpCull(cICompositionTreeNode *n, std::mt19937 &rng)
         for (float &f : plane) f = Mild(rng);
         if (rng() % 8 == 0) plane[0] = plane[1] = plane[2] = 0.0f;
         const uint32_t flags = rng() % 4 | (rng() % 4 ? 0u : uint32_t(rng()) & ~3u);
-        As(n)->Slot101(rng() % 6 ? reinterpret_cast<cIBoundedNode *>(&v.bound) : nullptr, plane, flags);
+        As(n)->SetBoundAndPlane(rng() % 6 ? reinterpret_cast<cIBoundedNode *>(&v.bound) : nullptr, plane, flags);
     }
     v.bound.Returns(70, uint32_t(rng() % 5 == 0));
     for (float &f : v.world) f = Mild(rng);
@@ -860,7 +858,7 @@ void SetUpCull(cICompositionTreeNode *n, std::mt19937 &rng)
     for (unsigned i = 2; i < 4; ++i) view[0x84 / 4 + i] = rng() % 4 ? 0.5f + float(rng() % 501) / 1000.0f : Fraction(rng);
     for (unsigned i = 0; i < 2; ++i) view[0x94 / 4 + i] = Fraction(rng);
     if (rng() % 2) RandomFrame(gView.mFrame.mValues, rng);
-    if (rng() % 2) RandomProjection(gBig.projection, rng);
+    if (rng() % 2) RandomProjection(gBig.mProjection, rng);
 }
 
 // Slot 83 on a node whose root's parent answers the stage (the target safe to size: TargetSafe).
@@ -875,7 +873,10 @@ void OperateCull(difftest::Context &ctx, int k, std::mt19937 &rng, unsigned *cov
     const unsigned before = w.drawn;
     {
         Parented parented(n);
-        As(n)->Slot83(&gView, reinterpret_cast<void *>(uintptr_t(rng())));
+        const uintptr_t arg = rng();
+        fpmode::Draw modes(rng); // the x87 and MXCSR modes apart (lane 261121c): the original's rectangle is SSE
+        As(n)->DrawInPass(&gView, static_cast<uint32_t>(arg));
+        fpmode::Draw::Note();
     }
     drawfx::Note("cull", {w.drawn - before, Words(n)[(kBase + 0x78) / 4]});
     if (w.drawn != before) ++cover[bounded ? 1 + (flags & 3) : 0];

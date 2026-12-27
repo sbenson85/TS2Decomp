@@ -66,7 +66,7 @@ DIFF_TEST(NeighborhoodLotsD_GetLotValue, 0x474ac0)
     unsigned ok = 0;
     for (uint32_t seed = 0; seed < 600; ++seed) {
         if (Pair(ctx, "GetLotValue", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool original) {
-                gFileText = MakeString("lot.package");
+                SetString(gFileText, "lot.package");
                 const bool found = (seed % 9) != 0;
                 F(kNbFake).Set(57, "d", found ? P(&F(1)) : 0);
                 // the lot

@@ -154,8 +154,8 @@ DIFF_TEST(sg_shadow_manager_query_release, 0x2e89a0)
             void **out = nullOut ? nullptr : reinterpret_cast<void **>(gOut);
             ctx.Mark(side ? "ours" : "original");
             uint32_t result;
-            if (releasing) result = side == 0 ? release(gObject) : Ours()->Release();
-            else result = side == 0 ? query(gObject, iid, out) : Ours()->QueryInterface(iid, out);
+            if (releasing) result = side == 0 ? release(gObject) : Ours()->cShadowManager::Release();
+            else result = side == 0 ? query(gObject, iid, out) : Ours()->cShadowManager::QueryInterface(iid, out);
             if (!releasing) result &= 0xff;
             gOut[0] = NormOut(gOut[0], 0xcdcdcdcd);
             outcome[side] = End(result);
@@ -185,10 +185,10 @@ DIFF_TEST(sg_shadow_manager_options, 0x2e8d80)
             ctx.Mark(side ? "ours" : "original");
             if (getting) {
                 if (side == 0) getBits(gObject, gOut);
-                else Ours()->GetOptionBits(gOut);
+                else Ours()->cShadowManager::GetOptionBits(gOut);
             } else {
                 if (side == 0) setOption(gObject, index, on);
-                else Ours()->SetOption(index, on);
+                else Ours()->cShadowManager::SetOption(index, on);
             }
             outcome[side] = End(0);
         }
@@ -226,17 +226,17 @@ DIFF_TEST(sg_shadow_manager_entries, 0x2e9480)
             uint32_t result = 0;
             auto *floats = reinterpret_cast<float *>(gOut);
             switch (which) {
-            case 0: result = side == 0 ? texture(gObject, index) : Ours()->ShadowTexture(index); break;
-            case 1: result = (side == 0 ? matrix(gObject, index, floats, stamp) : Ours()->GetShadowMatrix(index, floats, stamp)) ? 1 : 0; break;
+            case 0: result = side == 0 ? texture(gObject, index) : P(Ours()->cShadowManager::ShadowTexture(index)); break;
+            case 1: result = (side == 0 ? matrix(gObject, index, floats, stamp) : Ours()->cShadowManager::GetShadowMatrix(index, floats, stamp)) ? 1 : 0; break;
             case 2:
                 if (side == 0) scale(gObject, index, floats, floats + 2);
-                else Ours()->GetShadowScale(index, floats, floats + 2);
+                else Ours()->cShadowManager::GetShadowScale(index, floats, floats + 2);
                 break;
             default: {
                 cShadowBox value;
                 std::memset(&value, 0xab, sizeof(value));
                 if (side == 0) box(gObject, &value, index);
-                else value = Ours()->GetShadowBox(index);
+                else value = Ours()->cShadowManager::GetShadowBox(index);
                 std::memcpy(gOut, &value, sizeof(value));
             }
             }

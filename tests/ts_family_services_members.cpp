@@ -15,8 +15,8 @@ uint32_t P(const void *p) { return uint32_t(uintptr_t(p)); }
 
 DIFF_TEST(Family_CountMembers, 0x49d950)
 {
-    // CountMembers calls 0x54ab60 / 0x54aa00 (not replaced) on both sides. Over these fakes 0x54ab60 asks the neighbor
-    // manager's neighbor (slot 17) its slot 16 with the kind; 0x54aa00 stops at the missing lot manager (singleton slot 6)
+    // CountMembers calls 0x54ab60 / 0x54aa00, ours PersonAttribute / NeighborExtraMembers. Over these fakes the first asks the neighbor
+    // manager's neighbor (slot 17) its slot 16 with the kind; the second stops at the missing lot manager (singleton slot 6)
     // and adds 0, so the flag-4/8 additions are exercised only with 0.
     Globals globals(ctx);
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {

@@ -37,39 +37,8 @@ using ifaces::cITexture;
 
 constexpr uint32_t kIidPixelFormatARGB = 0x9ac38991;
 
-// A locked level (the engine's lock record, 0x24 bytes): cILockableSurface::Lock fills it and keeps the surface counted
-// in it until the unlock. Destroyed it unlocks and lets the surface go, as the original's record does at the end of
-// every routine (the records are destroyed in the reverse order of their construction).
-struct LockedLevel {
-    void *surface = nullptr; // +0x00 (counted)
-    RECT rect{};             // +0x04
-    uint8_t *bits = nullptr; // +0x14
-    int32_t pitch = 0;       // +0x18
-    uint32_t rowBytes = 0;   // +0x1c
-    uint32_t rows = 0;       // +0x20
-
-    LockedLevel() = default;
-    LockedLevel(const LockedLevel &) = delete;
-    LockedLevel &operator=(const LockedLevel &) = delete;
-    ~LockedLevel() { Release(); }
-    void Lock(void *lockable, bool readOnly) { As<cILockableSurface>(lockable)->Lock(this, readOnly); }
-
-private:
-    void Release()
-    {
-        if (!surface) return;
-        As<cILockableSurface>(surface)->Unlock(this);
-        if (void *const held = surface) {
-            surface = nullptr;
-            static_cast<cIGZUnknown *>(held)->Release();
-        }
-        bits = nullptr;
-        rowBytes = 0;
-        pitch = 0;
-        rows = 0;
-    }
-};
-static_assert(sizeof(LockedLevel) == 0x24, "lock record layout");
+// The level routines hold their locks in nGZGraphic4::cScopedSurfaceLock (gz/cSurfaceDX.h): destroyed in the reverse
+// order of their construction, each unlocks and lets its surface go, as the original's records do.
 
 // nRZGraphic4::cMemBlockAsSurface (ours, src/gz/cMemBlock.h) on the stack: a surface over caller-owned memory, built
 // and torn down through its hooked entry points (the tests stand in for them).
@@ -97,11 +66,11 @@ uint32_t FormatIdOf(void *texture)
 
 void __cdecl CopyLevel(void *target, void *source)
 {
-    LockedLevel to, from;
+    cScopedSurfaceLock to, from;
     to.Lock(target, false);
     from.Lock(source, true);
-    uint8_t *destination = to.bits;
-    const uint8_t *origin = from.bits;
+    uint8_t *destination = to.Bits();
+    const uint8_t *origin = from.Bits();
     for (uint32_t row = to.rows; row != 0; --row) {
         std::memcpy(destination, origin, to.rowBytes);
         destination += to.pitch;
@@ -111,12 +80,12 @@ void __cdecl CopyLevel(void *target, void *source)
 
 void __cdecl ConvertRgbToArgb(void *target, void *source)
 {
-    LockedLevel to, from;
+    cScopedSurfaceLock to, from;
     to.Lock(target, false);
     from.Lock(source, true);
     const uint32_t width = As<cILockableSurface>(target)->GetWidth();
-    uint8_t *destination = to.bits;
-    const uint8_t *origin = from.bits;
+    uint8_t *destination = to.Bits();
+    const uint8_t *origin = from.Bits();
     for (uint32_t row = to.rows; row != 0; --row) {
         uint8_t *out = destination;
         const uint8_t *in = origin;
@@ -171,12 +140,12 @@ namespace {
 template <void(__cdecl *Decode)(uint8_t *, int, const uint8_t *, int, int, int)>
 void DecodeLevel(void *target, void *source)
 {
-    LockedLevel to, from;
+    cScopedSurfaceLock to, from;
     to.Lock(target, false);
     from.Lock(source, true);
     const uint32_t width = As<cILockableSurface>(source)->GetWidth();
     const uint32_t height = As<cILockableSurface>(source)->GetHeight();
-    Decode(to.bits, to.pitch, from.bits, from.pitch, int((width + 3) >> 2), int((height + 3) >> 2));
+    Decode(to.Bits(), to.pitch, from.Bits(), from.pitch, int((width + 3) >> 2), int((height + 3) >> 2));
 }
 
 } // namespace
@@ -188,11 +157,11 @@ void __cdecl DecodeDxt5Level(void *target, void *source) { DecodeLevel<&dxt::Dec
 void __cdecl ReduceLevelTwoTap(void *target, int outWidth, int outRows, void *source, int sourceWidth, int sourceRows,
                                uint8_t *scratch, int rowBytes, RowKernel reducer, RowKernel combiner)
 {
-    LockedLevel to, from;
+    cScopedSurfaceLock to, from;
     to.Lock(target, false);
     from.Lock(source, true);
-    uint8_t *destination = to.bits;
-    const uint8_t *origin = from.bits;
+    uint8_t *destination = to.Bits();
+    const uint8_t *origin = from.Bits();
     // The two scratch rows; the window the combiner sees lists the second one first.
     uint8_t *window[3] = {scratch, scratch + outWidth * rowBytes, scratch};
     auto fill = [&](uint8_t *row) {
@@ -225,10 +194,10 @@ void __cdecl ReduceLevelFourTap(void *target, int outWidth, int outRows, void *s
                                 uint32_t sourceRows, uint8_t *scratch, int rowBytes, RowKernel reducer,
                                 RowKernel combiner)
 {
-    LockedLevel to, from;
+    cScopedSurfaceLock to, from;
     to.Lock(target, false);
     from.Lock(source, true);
-    uint8_t *destination = to.bits;
+    uint8_t *destination = to.Bits();
     const int32_t rowSpan = outWidth * rowBytes;
     // Four scratch rows used as a ring; the list repeats its first three so any four in a row are contiguous.
     uint8_t *ring[7] = {scratch,          scratch + rowSpan, scratch + 2 * rowSpan, scratch + 3 * rowSpan,
@@ -250,7 +219,7 @@ void __cdecl ReduceLevelFourTap(void *target, int outWidth, int outRows, void *s
                     row = sourceRows * 2 - row - 2;
                 }
             }
-            const uint8_t *const line = from.bits + int32_t(row) * from.pitch;
+            const uint8_t *const line = from.Bits() + int32_t(row) * from.pitch;
             if (sourceWidth == 1)
                 std::memcpy(ring[position], line, rowBytes);
             else
@@ -332,10 +301,10 @@ bool __cdecl ComputeMemoryNormalMap(void *source, void *target, float amplitude)
         void *const targetLevel = As<cITexture>(target)->GetTargetLockableSurface(uint32_t(level));
         const uint32_t levelWidth = As<cILockableSurface>(targetLevel)->GetWidth();
         const uint32_t levelHeight = As<cILockableSurface>(targetLevel)->GetHeight();
-        LockedLevel from, to;
+        cScopedSurfaceLock from, to;
         from.Lock(sourceLevel, true);
         to.Lock(targetLevel, false);
-        ComputeNormalMapLevel(to.bits, to.pitch, from.bits, from.pitch, int(levelWidth), int(levelHeight), amplitude);
+        ComputeNormalMapLevel(to.Bits(), to.pitch, from.Bits(), from.pitch, int(levelWidth), int(levelHeight), amplitude);
     }
     return true;
 }
@@ -373,8 +342,10 @@ bool __cdecl CopyMemoryTextures(void *source, void *target, bool filtered)
             ++sourceLevel;
         } while (sourceLevel < sourceLevels);
     } else {
-        // ORIGINAL-BUG: a source without levels takes the texture's own address for the size of its (missing) last level.
-        width = height = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(source));
+        // ORIGINAL-BUG: a source without levels takes the texture's own address for the size of its (missing) last level;
+        // a heap address is not a power of two, so the answer is false.
+        // Not reachable with a memory texture: without level 0, GetPixelFormat (0x18c4e0) above has already faulted.
+        return false;
     }
     auto powerOfTwo = [](uint32_t value) { return value == 1 || (value & (value - 1)) == 0; };
     if (!powerOfTwo(width) || !powerOfTwo(height)) return false;

@@ -26,7 +26,7 @@ bool cExplicitBoundNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cBou
 cPersistTypeInfo *cExplicitBoundNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cExplicitBoundNode");
-    out->mWord4 = kTypeWord4;
+    out->mTypeId = kTypeWord4;
     out->mVersion = kVersion;
     return out;
 }

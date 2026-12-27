@@ -13,7 +13,7 @@
 // builds our object (a function-local static), so the constructor, the destructor and every slot are in effect through
 // it (the game's vtable 0xe7c778 is referenced only by its constructor and destructor, whose one caller is the getter).
 // The game classes the manager makes stay the image's: the texture classes (the director's COM), the update strategies
-// (constructors 0xaebd30 and 0xadd030), the handle iterators (pool 0x10f8bd4, cTextureHandleIterator 0xe7c7f4).
+// (constructors 0xaebd30 and 0xadd030). Slot 28's handle iterators are ours (sg/cTextureHandleIterator.h).
 //
 // The handles (cTextureHandle, 4 bytes: a texture id, -1 for none) count their id in the manager: made from an id
 // (0xae8260) or a name (0xae8280, the manager's slot 17 finds or loads it), copied (0xae8240), assigned (0xae82e0),
@@ -37,7 +37,7 @@ namespace nGZSceneGraph {
 
 // What slot 24 answers for a texture id ({0, 0} when the manager is not started or the id is -1).
 struct TextureInfo {
-    uint32_t name;       // the name's text (the string pool's slot 8 of the record's name cell)
+    const char *name;    // the name's text (the string pool's slot 8 of the record's name cell)
     int32_t references;
 };
 static_assert(sizeof(TextureInfo) == 8, "TextureInfo: 8 bytes");
@@ -152,7 +152,7 @@ public:
     // cIGZUnknown
     bool QueryInterface(uint32_t riid, void **out) override; // 0xade3c0
     // cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t a, void *data, uint32_t b) override; // 0xade1f0
+    void OnEvent(uint32_t type, uint32_t a, void *data, cIGZUnknown *b) override; // 0xade1f0
 
     // cITextureManager
     void Start() override;                                                     // 0xade290

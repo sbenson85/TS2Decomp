@@ -7,6 +7,7 @@
 #include "sg/cGeometryBuilder.h"
 #include "sg/cGeometryNode.h"
 #include "sg/cIndexedMeshBuilder.h"
+#include "ts/cTSParticlesDescription.h"
 
 #include <cmath>
 
@@ -79,13 +80,13 @@ void cTSPlaneCollider::PrepareState(const PlaneParams *params, const EffectsTran
     state->d = -static_cast<float>(nGZCompGeom::Dot87(&state->normal.x, &c[0].x));
 }
 
-bool cTSPlaneCollider::Collide(const void *context, const PlaneState *state, float radius, const Vector3 *from, Vector3 *to,
+bool cTSPlaneCollider::Collide(const cTSParticleCollider *context, const PlaneState *state, float radius, const Vector3 *from, Vector3 *to,
                                Vector3 *normal)
 {
     const Vector3 move{Sub(to->x, from->x), Sub(to->y, from->y), Sub(to->z, from->z)};
     const float into = static_cast<float>(nGZCompGeom::Dot87(&move.x, &state->normal.x));
     if (into >= -1e-5f) return false; // (a NaN goes on)
-    const float r = Mul(radius, *reinterpret_cast<const float *>(static_cast<const uint8_t *>(context) + 0x4c));
+    const float r = Mul(radius, context->mBounce);
     // The height of `from` over the plane: the x87 dot product plus d, rounded at the x87's precision, then to a float.
     const float height = static_cast<float>(x87::Rounded(nGZCompGeom::Dot87(&state->normal.x, &from->x) +
                                                          static_cast<double>(state->d)));
@@ -142,10 +143,10 @@ bool cTSPlaneCollider::Draw(uint32_t, const PlaneState *state, void **out)
 {
     using namespace nGZSceneGraph;
     cIGeometryNode *node = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kGeometryNodeClass, cIGeometryNode::kIid, reinterpret_cast<void **>(&node));
     cIIndexedMeshBuilder *mesh = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kIndexedMeshBuilderClass, cIIndexedMeshBuilder::kIid, reinterpret_cast<void **>(&mesh));
     // Neither is checked: a class that fails to make its object faults here, in the original too.
     node->AddPart(mesh);

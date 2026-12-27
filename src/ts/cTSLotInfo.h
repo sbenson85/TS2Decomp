@@ -30,12 +30,18 @@
 // two constructors and the destructor 0x4c8c30. The RVA hooks on the old slot functions are adapters (cTSLotInfoAdapters).
 // RTTI: the type descriptor 0x10a6204 has no code references.
 
+class cITSBaseLotInfo;
+class cIGZString;
+
 // A 16-byte entry of the connection list (+0x88): four words, the first two set when added, the last two by slots 53 / 54.
+// One apartment of the building: its lot number, the family that lives in it, its control room and the neighbour id
+// of the roommate (Lua GetApartmentLinkedLots 0x5634a0, ...Families 0x5633c0, ...ControlRooms 0x5632e0 and
+// GetRoommateId 0x567640 read the four through slots 43..46).
 struct LotInfoConnection {
-    int32_t mField0;
-    int32_t mField1;
-    int32_t mField2;
-    int32_t mField3;
+    int32_t mApartmentLot;
+    int32_t mFamilyId;
+    int32_t mControlRoom;
+    int32_t mRoommateId;
 };
 static_assert(sizeof(LotInfoConnection) == 16);
 
@@ -45,8 +51,8 @@ static_assert(sizeof(LotInfoConnections) == 12);
 using LotInfoValueMap = std::map<int16_t, int16_t>;
 static_assert(sizeof(LotInfoValueMap) == 8);
 
-// The lot info's own interface (id 0x6bf97e03; the original's name, global as its RTTI). "Field44"/"Field4C"/"BaseByte88"/...
-// are words whose meaning is not known. Folded slots name their shared body.
+// The lot info's own interface (id 0x6bf97e03; the original's name, global as its RTTI). "Unidentified4C" is the
+// owner's neighbour id, "ConnectionUnidentified0..3" the four words of LotInfoConnection. Folded slots name their shared body.
 class cITSLotInfo : public cIGZUnknown {
 public:
     // slot 3, folded 0x4656a0 (ret 4): replaces the base (+0x80), counting the new one before releasing the old.
@@ -61,7 +67,7 @@ public:
     virtual cRZString *GetName() = 0; // slot 8, folded 0x158f90: &name
     // 0x4cb390 (slot 9, ret 8): stores the origin (+0x18, +0x1c) and marks the base changed.
     virtual void SetOrigin(int32_t x, int32_t y) = 0;
-    virtual void GetOrigin(int32_t *x, int32_t *y) = 0; // slot 10, folded 0x4c9530 (ret 8)
+    virtual void GetOrigin(int32_t *x, int32_t *y) = 0; // slot 10, folded 0x4c9530 (ret 8); eax-ignored: eax holds scratch out-pointer y
     // 0x4c93b0 (slot 11, ret 8): the base's size (its slot 5), swapped when the rotation differs from the base's by an odd step.
     virtual void GetSize(int32_t *width, int32_t *depth) = 0;
     // 0x4c9230 (slot 12, ret 4): {x, y, x + width, y + depth} with the size from slot 11.
@@ -77,8 +83,8 @@ public:
     // of which the first becomes the elevation.
     virtual float GetElevation() = 0;
     // 0x4cb480 (slot 17, ret 4): stores the word at +0x44 and marks the base changed.
-    virtual void SetField44(int32_t value) = 0;
-    virtual int32_t GetField44() = 0; // slot 18, folded 0x1674b0
+    virtual void SetLotNumber(int32_t value) = 0;
+    virtual int32_t GetLotNumber() = 0; // slot 18, folded 0x1674b0
     // 0x4c9f50 (slot 19): the base's slot 19.
     virtual void *GetBaseName() = 0;
     // 0x4c9f60 (slot 20): the slot 19 of the deferred-to lot info for type 9 lots that have one, else this one's slot 19.
@@ -109,10 +115,10 @@ public:
     virtual uint8_t QueryLotResource(uint32_t instance, uint32_t group, uint32_t interfaceId, void **out) = 0;
     // 0x4c9c50 (slot 32): the base's slot 8 (the lot type).
     virtual uint32_t GetLotType() = 0;
-    virtual int32_t GetField4C() = 0; // slot 33, folded 0x1674d0
+    virtual int32_t GetUnidentified4C() = 0; // slot 33, folded 0x1674d0
     // 0x4cb5d0 / 0x4cb1d0 (slots 34 / 37, ret 4): store the word at +0x4c / the lot id at +0x94 when it differs, and then mark
     // the base changed.
-    virtual void SetField4C(int32_t value) = 0;
+    virtual void SetUnidentified4C(int32_t value) = 0;
     // 0x4c9970 (slot 35, ret 8): hands out (through *out, counted) the extra info object at +0x84, getting it first when it is
     // missing: from the object the current lot cache (0x10cc2a8) gives for 0x5058ffb2, by key {0xb21be28b, the persist
     // system's slot 11 of this lot's slot 8, 1, 2}; with `create` set and no such object, built through the framework and
@@ -132,27 +138,26 @@ public:
     // handed to the lot manager (its slot 61). `flag` becomes the settings' slot 17. Returns 0 with nothing done when the app
     // singleton has no lot manager (slot 6) or no current lot (slot 23), and 0 when the framework can't make the object for
     // slot 19's list of the found resource.
-    virtual uint8_t CreateNewLotInfo(void **out, uint32_t flag) = 0;
+    virtual uint8_t CreateNewLotInfo(void **out, const cIGZString *flag) = 0;
     // 0x4c96b0 (slot 42): the number of connections; 0x4c9910 / 0x4c98b0 / 0x4c9850 / 0x4c9780 (slots 43..46, ret 4): one word
     // of the connection at an index (no range check).
     virtual int32_t GetConnectionCount() = 0;
-    virtual int32_t GetConnectionField0(int32_t index) = 0;
-    virtual int32_t GetConnectionField1(int32_t index) = 0;
-    virtual int32_t GetConnectionField2(int32_t index) = 0;
-    virtual int32_t GetConnectionField3(int32_t index) = 0;
+    virtual int32_t GetConnectionUnidentified0(int32_t index) = 0;
+    virtual int32_t GetConnectionUnidentified1(int32_t index) = 0;
+    virtual int32_t GetConnectionUnidentified2(int32_t index) = 0;
+    virtual int32_t GetConnectionUnidentified3(int32_t index) = 0;
     // 0x4c9610 (slot 47): the base's slot 31, at most 4 when there are connections. AL only.
     virtual uint8_t GetCappedBaseByte() = 0;
-    // 0x4cb540 / 0x4c9650 / 0x4cb570 / 0x4c9660 / 0x4cb5a0 (slots 48..52): the base's slots 32..36 (setters of a byte and two
-    // words, and their getters).
-    virtual void SetBaseByte88(uint8_t value) = 0;
-    virtual uint8_t GetBaseByte88() = 0;
-    virtual void SetBaseWord90(uint32_t value) = 0;
-    virtual uint32_t GetBaseWord90() = 0;
-    virtual void SetBaseWord8C(uint32_t value) = 0;
+    // 0x4cb540 / 0x4c9650 / 0x4cb570 / 0x4c9660 / 0x4cb5a0 (slots 48..52): forward to the base's slots 32..36.
+    virtual void SetBaseApartmentCount(uint8_t value) = 0;
+    virtual uint32_t GetBaseRentHigh() = 0;
+    virtual void SetBaseRentHigh(uint32_t value) = 0;
+    virtual uint32_t GetBaseRentLow() = 0;
+    virtual void SetBaseRentLow(uint32_t value) = 0;
     // 0x4cb130 / 0x4cb700 (slots 53 / 54, ret 8): set the third / fourth word of the first connection whose second word is the
     // (sign-extended) key.
-    virtual uint8_t SetConnectionField2(int16_t key, int16_t value) = 0;
-    virtual uint8_t SetConnectionField3(int16_t key, int16_t value) = 0;
+    virtual uint8_t SetConnectionUnidentified2(int16_t key, int16_t value) = 0;
+    virtual uint8_t SetConnectionUnidentified3(int16_t key, int16_t value) = 0;
     // 0x4c9710 (slot 55, ret 4): the value map's entry for the id (zero-extended), 100 for id 0 or a missing id.
     virtual uint32_t GetMappedValue(int16_t id) = 0;
     // 0x4cb630 (slot 56, ret 8): stores the value map's entry for the id, then posts (message server 0x9c5a89, its slot 4 with
@@ -177,12 +182,11 @@ public:
     static constexpr uint32_t kClassId = 0xbf999e7;
     static constexpr uint32_t kInterfaceId = 0x6bf97e03;
     static constexpr uint32_t kVersion = 0x12;
-    static constexpr uint32_t kBaseSize = 0xa4; // cTSBaseLotInfo
     static constexpr uint32_t kChanged = 0x20;  // what the base's slot 22 is told
     static constexpr uint32_t kSize = 0xac;
 
-    // 0x4c8a40: default lot info; a new default cTSBaseLotInfo (0x4c86c0) becomes the base. The rotation byte (+0x48) and the
-    // padding after +0xa0 are left unset.
+    // 0x4c8a40: default lot info; a new default cTSBaseLotInfo (0x4c86c0) becomes the base. mRotation (+0x48) is zero-initialized
+    // by our constructors (the original leaves it unset); the alignment padding after +0x48 stays untouched.
     cTSLotInfo();
     // 0x4c8800: copy of the origin, elevation, the words at +0x44 / +0x4c / +0x94 / +0xa4 / +0xa8, the byte at +0xa0, the
     // description and a copy of the base (0x4c83d0); the name, connections, value map and key start empty.
@@ -215,8 +219,8 @@ public:
     void GetEdgeStrip(int32_t *rect) override;
     void SetElevation(float value) override;
     float GetElevation() override;
-    void SetField44(int32_t value) override;
-    int32_t GetField44() override;
+    void SetLotNumber(int32_t value) override;
+    int32_t GetLotNumber() override;
     void *GetBaseName() override;
     void *GetEffectiveBaseName() override;
     void SetRotation(uint8_t value) override;
@@ -231,28 +235,28 @@ public:
     uint8_t LoadNamesFromResource(uint32_t instance, uint32_t group) override;
     uint8_t QueryLotResource(uint32_t instance, uint32_t group, uint32_t interfaceId, void **out) override;
     uint32_t GetLotType() override;
-    int32_t GetField4C() override;
-    void SetField4C(int32_t value) override;
+    int32_t GetUnidentified4C() override;
+    void SetUnidentified4C(int32_t value) override;
     uint8_t GetOrCreateExtraInfo(void **out, uint8_t create) override;
     int32_t GetLotId() override;
     void SetLotId(int32_t value) override;
     uint8_t AddConnection(int32_t a, int32_t b) override;
     uint8_t RemoveConnectionBySecond(int32_t value) override;
     uint8_t RemoveConnectionByFirst(int32_t value) override;
-    uint8_t CreateNewLotInfo(void **out, uint32_t flag) override;
+    uint8_t CreateNewLotInfo(void **out, const cIGZString *flag) override;
     int32_t GetConnectionCount() override;
-    int32_t GetConnectionField0(int32_t index) override;
-    int32_t GetConnectionField1(int32_t index) override;
-    int32_t GetConnectionField2(int32_t index) override;
-    int32_t GetConnectionField3(int32_t index) override;
+    int32_t GetConnectionUnidentified0(int32_t index) override;
+    int32_t GetConnectionUnidentified1(int32_t index) override;
+    int32_t GetConnectionUnidentified2(int32_t index) override;
+    int32_t GetConnectionUnidentified3(int32_t index) override;
     uint8_t GetCappedBaseByte() override;
-    void SetBaseByte88(uint8_t value) override;
-    uint8_t GetBaseByte88() override;
-    void SetBaseWord90(uint32_t value) override;
-    uint32_t GetBaseWord90() override;
-    void SetBaseWord8C(uint32_t value) override;
-    uint8_t SetConnectionField2(int16_t key, int16_t value) override;
-    uint8_t SetConnectionField3(int16_t key, int16_t value) override;
+    void SetBaseApartmentCount(uint8_t value) override;
+    uint32_t GetBaseRentHigh() override;
+    void SetBaseRentHigh(uint32_t value) override;
+    uint32_t GetBaseRentLow() override;
+    void SetBaseRentLow(uint32_t value) override;
+    uint8_t SetConnectionUnidentified2(int16_t key, int16_t value) override;
+    uint8_t SetConnectionUnidentified3(int16_t key, int16_t value) override;
     uint32_t GetMappedValue(int16_t id) override;
     void SetMappedValue(int16_t id, int16_t value) override;
     cITSLotInfo *GetDeferredLotInfo() override;
@@ -282,6 +286,13 @@ public:
 
     // Tells the base that something changed (its slot 22 with 0x20).
     void MarkChanged();
+    cITSBaseLotInfo *BaseInfo() const;
+    template <class Adjust> void AdjustBySides(int32_t *rect, Adjust adjust);
+    cITSLotInfo *DeferredFor(bool &own);
+    template <class Forward, class Match> uint8_t RemoveConnection(int32_t value, Forward forward, Match match);
+    template <class Forward, class Get> int32_t ConnectionWord(int32_t index, Forward forward, Get get);
+    template <class Forward, class Set>
+    uint8_t SetConnectionWord(int16_t key, int16_t value, Forward forward, Set set);
 
     // +0x00..+0x04: cRZUnknown (vtable, count); +0x08..+0x14: the four interface vtable pointers.
     // The texts are cRZString in its hook shape (non-polymorphic; built and destroyed by Construct / Destruct, which store the
@@ -292,20 +303,23 @@ public:
     int32_t mOriginY;                             // +0x1c
     union { cRZString mName; };                   // +0x20 not saved (its count at +0x3c)
     float mElevation;                             // +0x40 -FLT_MAX until computed (slot 16)
-    int32_t mField44;                             // +0x44 -1 by default
-    uint8_t mRotation;                            // +0x48 left unset by both constructors
-    uint8_t mPad49[3];
-    int32_t mField4C;                             // +0x4c
+    int32_t mLotNumber;                           // +0x44 -1 by default (the neighbourhood lot map key)
+    uint8_t mRotation;                            // +0x48 zero-initialized by our constructors (3 bytes alignment padding follow)
+    // The neighbour id of the lot's owner, 0 without one (Lua GetLotOwner 0x563cd0 / SetLotOwner 0x570bf0). Saved
+    // from version 0xe.
+    int32_t mOwnerNeighborId;                      // +0x4c
     union { cRZString mDescription; };            // +0x50 (its count at +0x6c)
     cGZPersistResourceKey mKey;                   // +0x70 the persist face's resource key
     void *mBase;                                  // +0x80 cTSBaseLotInfo's +8 face, counted
-    void *mField84;                               // +0x84 counted (released in the destructor)
+    void *mExtraInfo;                             // +0x84 cached WeatherInfo/extra info object (counted, released in dtor)
     union { LotInfoConnections mConnections; };   // +0x88
     int32_t mLotId;                               // +0x94
     union { LotInfoValueMap mValues; };           // +0x98
-    uint8_t mByteA0;                              // +0xa0
-    int32_t mFieldA4;                             // +0xa4
-    int32_t mFieldA8;                             // +0xa8
+    // UNKNOWN: zero-initialized in 0x4c8a40, copied in 0x4c8800, serialized in Write (0x4cb8f0) / Read (0x4ca2a0, version > 0xf);
+    // no getters or setters on cITSLotInfo.
+    uint8_t mUnidentifiedA0;                      // +0xa0
+    int32_t mUnidentifiedA4;                      // +0xa4
+    int32_t mUnidentifiedA8;                      // +0xa8
 };
 static_assert(sizeof(cTSLotInfo) == cTSLotInfo::kSize, "cTSLotInfo layout");
 static_assert(offsetof(cTSLotInfo, mRefCount) == 0x04, "the cRZUnknown count");
@@ -313,13 +327,17 @@ static_assert(offsetof(cTSLotInfo, mOriginX) == 0x18);
 static_assert(offsetof(cTSLotInfo, mName) == 0x20);
 static_assert(offsetof(cTSLotInfo, mElevation) == 0x40);
 static_assert(offsetof(cTSLotInfo, mRotation) == 0x48);
+static_assert(offsetof(cTSLotInfo, mOwnerNeighborId) == 0x4c);
 static_assert(offsetof(cTSLotInfo, mDescription) == 0x50);
 static_assert(offsetof(cTSLotInfo, mKey) == 0x70);
 static_assert(offsetof(cTSLotInfo, mBase) == 0x80);
+static_assert(offsetof(cTSLotInfo, mExtraInfo) == 0x84);
 static_assert(offsetof(cTSLotInfo, mConnections) == 0x88);
 static_assert(offsetof(cTSLotInfo, mLotId) == 0x94);
 static_assert(offsetof(cTSLotInfo, mValues) == 0x98);
-static_assert(offsetof(cTSLotInfo, mFieldA8) == 0xa8);
+static_assert(offsetof(cTSLotInfo, mUnidentifiedA0) == 0xa0);
+static_assert(offsetof(cTSLotInfo, mUnidentifiedA4) == 0xa4);
+static_assert(offsetof(cTSLotInfo, mUnidentifiedA8) == 0xa8);
 
 // Where each interface sits in the object (RTTI; base offsets are not constant expressions: the tests check them).
 namespace lotinfo {
@@ -350,7 +368,7 @@ struct cTSLotInfoAdapters {
     static void __fastcall GetEdgeStrip(cITSLotInfo *face, void *, int32_t *rect);
     static void __fastcall SetElevation(cITSLotInfo *face, void *, float value);
     static float __fastcall GetElevation(cITSLotInfo *face, void *);
-    static void __fastcall SetField44(cITSLotInfo *face, void *, int32_t value);
+    static void __fastcall SetLotNumber(cITSLotInfo *face, void *, int32_t value);
     static void *__fastcall GetBaseName(cITSLotInfo *face, void *);
     static void *__fastcall GetEffectiveBaseName(cITSLotInfo *face, void *);
     static void __fastcall SetRotation(cITSLotInfo *face, void *, uint8_t value);
@@ -363,26 +381,26 @@ struct cTSLotInfoAdapters {
     static uint8_t __fastcall QueryLotResource(cITSLotInfo *face, void *, uint32_t instance, uint32_t group, uint32_t interfaceId,
                                                void **out);
     static uint32_t __fastcall GetLotType(cITSLotInfo *face, void *);
-    static void __fastcall SetField4C(cITSLotInfo *face, void *, int32_t value);
+    static void __fastcall SetUnidentified4C(cITSLotInfo *face, void *, int32_t value);
     static uint8_t __fastcall GetOrCreateExtraInfo(cITSLotInfo *face, void *, void **out, uint8_t create);
     static void __fastcall SetLotId(cITSLotInfo *face, void *, int32_t value);
     static uint8_t __fastcall AddConnection(cITSLotInfo *face, void *, int32_t a, int32_t b);
     static uint8_t __fastcall RemoveConnectionBySecond(cITSLotInfo *face, void *, int32_t value);
     static uint8_t __fastcall RemoveConnectionByFirst(cITSLotInfo *face, void *, int32_t value);
-    static uint8_t __fastcall CreateNewLotInfo(cITSLotInfo *face, void *, void **out, uint32_t flag);
+    static uint8_t __fastcall CreateNewLotInfo(cITSLotInfo *face, void *, void **out, const cIGZString *flag);
     static int32_t __fastcall GetConnectionCount(cITSLotInfo *face, void *);
-    static int32_t __fastcall GetConnectionField0(cITSLotInfo *face, void *, int32_t index);
-    static int32_t __fastcall GetConnectionField1(cITSLotInfo *face, void *, int32_t index);
-    static int32_t __fastcall GetConnectionField2(cITSLotInfo *face, void *, int32_t index);
-    static int32_t __fastcall GetConnectionField3(cITSLotInfo *face, void *, int32_t index);
+    static int32_t __fastcall GetConnectionUnidentified0(cITSLotInfo *face, void *, int32_t index);
+    static int32_t __fastcall GetConnectionUnidentified1(cITSLotInfo *face, void *, int32_t index);
+    static int32_t __fastcall GetConnectionUnidentified2(cITSLotInfo *face, void *, int32_t index);
+    static int32_t __fastcall GetConnectionUnidentified3(cITSLotInfo *face, void *, int32_t index);
     static uint8_t __fastcall GetCappedBaseByte(cITSLotInfo *face, void *);
-    static void __fastcall SetBaseByte88(cITSLotInfo *face, void *, uint8_t value);
-    static uint8_t __fastcall GetBaseByte88(cITSLotInfo *face, void *);
-    static void __fastcall SetBaseWord90(cITSLotInfo *face, void *, uint32_t value);
-    static uint32_t __fastcall GetBaseWord90(cITSLotInfo *face, void *);
-    static void __fastcall SetBaseWord8C(cITSLotInfo *face, void *, uint32_t value);
-    static uint8_t __fastcall SetConnectionField2(cITSLotInfo *face, void *, int16_t key, int16_t value);
-    static uint8_t __fastcall SetConnectionField3(cITSLotInfo *face, void *, int16_t key, int16_t value);
+    static void __fastcall SetBaseApartmentCount(cITSLotInfo *face, void *, uint8_t value);
+    static uint32_t __fastcall GetBaseRentHigh(cITSLotInfo *face, void *);
+    static void __fastcall SetBaseRentHigh(cITSLotInfo *face, void *, uint32_t value);
+    static uint32_t __fastcall GetBaseRentLow(cITSLotInfo *face, void *);
+    static void __fastcall SetBaseRentLow(cITSLotInfo *face, void *, uint32_t value);
+    static uint8_t __fastcall SetConnectionUnidentified2(cITSLotInfo *face, void *, int16_t key, int16_t value);
+    static uint8_t __fastcall SetConnectionUnidentified3(cITSLotInfo *face, void *, int16_t key, int16_t value);
     static uint32_t __fastcall GetMappedValue(cITSLotInfo *face, void *, int16_t id);
     static void __fastcall SetMappedValue(cITSLotInfo *face, void *, int16_t id, int16_t value);
     static cITSLotInfo *__fastcall GetDeferredLotInfo(cITSLotInfo *face, void *);
@@ -391,3 +409,11 @@ struct cTSLotInfoAdapters {
     static uint32_t __fastcall GetGZCLSID(cIGZSerializable *face, void *);
     static bool __fastcall Describe(cIGZSelfDescribing *face, void *, void *target);
 };
+
+// Free helpers used by cTSLotInfo::GetOrCreateExtraInfo (0x4c9970).
+// 0x54a290 (__cdecl): looks up constant `index` in BCON resource `resourceId` of object definition `objectDefGuid`.
+bool __cdecl LookupObjectBconValue(uint32_t objectDefGuid, uint32_t resourceId, int32_t index, int16_t *out);
+// 0x55d4d0 (__cdecl): looks up constant `index` in object 0x322e8b61's BCON 0x1016; defaults *out to 5 if missing.
+void __cdecl LookupLotWeatherConstant(int32_t index, int16_t *out);
+// 0x55d500 (__cdecl): reads slot `index` from the current neighborhood's info (cITSNeighborhoodInfo::GetSlotValue).
+bool __cdecl GetNeighborhoodInfoSlotValue(uint32_t index, int32_t *out);

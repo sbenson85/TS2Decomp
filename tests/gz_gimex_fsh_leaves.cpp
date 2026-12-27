@@ -833,19 +833,19 @@ DIFF_TEST(GimexFshLeaves_IsGreyImage, 0x88570d)
         info->bitsPerPixel = indexed ? 8 : (rng() % 3 == 0 ? 4 : 32);
         info->width = static_cast<int32_t>(rng() % 12) - (i % 17 == 0 ? 2 : 0);
         info->height = static_cast<int32_t>(rng() % 9) - (i % 19 == 0 ? 2 : 0);
-        info->unknown20 = rng() % 40;
-        info->paletteCount = i % 5 == 0 ? rng() % 40 : info->unknown20 + rng() % 8;
+        info->paletteFirst = rng() % 40;
+        info->paletteCount = i % 5 == 0 ? rng() % 40 : info->paletteFirst + rng() % 8;
         const bool grey = rng() % 3 != 0;
         for (int e = 0; e < 256; ++e) {
             info->palette[e][0] = info->palette[e][1] = info->palette[e][2] = static_cast<uint8_t>(rng());
         }
         // A non-grey palette differs in exactly one channel of one entry (inside the range, or just outside it).
         // A grey palette may differ outside the range (before its first entry and after its last): not looked at.
-        if (grey && info->unknown20 > 0 && rng() % 2 == 0) info->palette[rng() % info->unknown20][rng() % 3] ^= 0x55;
+        if (grey && info->paletteFirst > 0 && rng() % 2 == 0) info->palette[rng() % info->paletteFirst][rng() % 3] ^= 0x55;
         if (grey && info->paletteCount < 255 && rng() % 2 == 0) info->palette[info->paletteCount][rng() % 3] ^= 0x55;
         if (!grey) {
-            const uint32_t span = info->paletteCount > info->unknown20 ? info->paletteCount - info->unknown20 : 1;
-            const uint32_t entry = (info->unknown20 + rng() % (span + 1)) % 256;
+            const uint32_t span = info->paletteCount > info->paletteFirst ? info->paletteCount - info->paletteFirst : 1;
+            const uint32_t entry = (info->paletteFirst + rng() % (span + 1)) % 256;
             info->palette[entry][rng() % 3] ^= static_cast<uint8_t>(1 + rng() % 255);
         }
         std::vector<uint8_t> pixels(static_cast<size_t>(12 * 9 * 4 + 16));
@@ -859,7 +859,7 @@ DIFF_TEST(GimexFshLeaves_IsGreyImage, 0x88570d)
         const bool a = original(pixels.data(), info);
         const bool b = IsGreyImage(pixels.data(), info);
         if (a != b) ctx.Fail("case %d (%s, %d x %d, palette %u..%u): original %d, ours %d", i, indexed ? "indexed" : "direct",
-                             info->width, info->height, info->unknown20, info->paletteCount, a, b);
+                             info->width, info->height, info->paletteFirst, info->paletteCount, a, b);
     }
 }
 

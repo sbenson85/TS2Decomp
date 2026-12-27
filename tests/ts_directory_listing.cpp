@@ -10,6 +10,7 @@
 // written bytes are logged in full.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "app_debugger_fakes.h"
 #include "rz/DirectoryScan.h"
 #include "rz/PathFileOps.h"
@@ -78,6 +79,7 @@ struct FakeVTable {
 
 FakeVTable gPrimaryVt, gStoreVt, gRecordVt;
 Fake gPrimary{gPrimaryVt.slots}, gStore{gStoreVt.slots}, gRecord{gRecordVt.slots};
+ifaces::cIGZPersistResourceManager *Manager() { return reinterpret_cast<ifaces::cIGZPersistResourceManager *>(&gPrimary); }
 
 // What the store answers this case.
 bool gHasStore;
@@ -256,7 +258,7 @@ State Capture(const DirectoryListing *l)
     s.path = l->mPath.mString;
     s.pathCapacity = l->mPath.mString.capacity();
     s.pathRefCount = l->mPath.mRefCount;
-    s.pathVTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(l->mPath.mVTable));
+    s.pathVTable = vtpair::ToGame(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(l->mPath.mVTable))); // tests/vt_pairs.h
     return s;
 }
 
@@ -330,7 +332,7 @@ DIFF_TEST(DirectoryListing_Construct, 0x1f58f0)
             if (side == 0)
                 returned[side] = original(storage, &input, withPrimary ? &gPrimary : nullptr);
             else
-                returned[side] = DirectoryListingAdapters::Construct(listing, nullptr, &input, withPrimary ? &gPrimary : nullptr);
+                returned[side] = DirectoryListingAdapters::Construct(listing, nullptr, &input, withPrimary ? Manager() : nullptr);
             sides[side] = Capture(listing);
             if (side == 0) originalDtor(storage); else listing->~DirectoryListing();
             input.Destruct();
@@ -378,8 +380,8 @@ DIFF_TEST(DirectoryListing_Walk, 0x1f6dd0)
             gLog.clear();
             cRZString input;
             input.Construct(path.c_str());
-            ScopedDirectoryListing listing(&input, seed % 3 ? &gPrimary : nullptr);
-            DirectoryListing *l = listing.Get();
+            DirectoryListing listing(&input, seed % 3 ? Manager() : nullptr);
+            DirectoryListing *l = &listing;
             std::string &o = out[side];
             char buf[64];
             const uint32_t f = side == 0 ? first(l) : l->First();
@@ -391,9 +393,11 @@ DIFF_TEST(DirectoryListing_Walk, 0x1f6dd0)
                     alignas(8) uint8_t raw[sizeof(cRZString) + 8];
                     std::memset(raw, 0x3c, sizeof(raw));
                     auto *name = reinterpret_cast<cRZString *>(raw);
-                    cRZString *r = side == 0 ? entryPath(l, name) : l->EntryPath(name);
+                    cRZString *r = side == 0 ? entryPath(l, name) : ::new (name) cRZString(l->EntryPath());
                     std::snprintf(buf, sizeof(buf), "kind %08x ret %d ref %u vt %08x cap %u tail %02x;", k, int(r == name), name->mRefCount,
-                                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name->mVTable)), unsigned(name->mString.capacity()),
+                                  // Our side's table as the game's (tests/vt_pairs.h); the original's word as it is.
+                                  side == 0 ? vtpair::WordAt(name) : vtpair::ToGame(vtpair::WordAt(name)),
+                                  unsigned(name->mString.capacity()),
                                   raw[sizeof(cRZString)]);
                     o += buf;
                     o += name->mString + ";";
@@ -448,7 +452,7 @@ DIFF_TEST(DirectoryListing_Destruct, 0x1f6090)
             std::memcpy(words, storage, sizeof(words));
             char buf[256];
             std::snprintf(buf, sizeof(buf), "%08x %08x %08x %08x %08x %08x vt %08x b %02x size %u cap %u ref %u", words[0], words[1], words[2],
-                          words[3], words[4], words[5], words[7], storage[0x20], words[12], words[13], words[14]);
+                          words[3], words[4], words[5], vtpair::ToGame(words[7]), storage[0x20], words[12], words[13], words[14]);
             after[side] = buf;
             input.Destruct();
         }

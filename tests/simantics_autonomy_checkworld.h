@@ -1,7 +1,7 @@
 #pragma once
 // The check world of the FindBestAction tests: the shared person world (tests/simantics_person_world.h) with the fakes
 // CheckInteraction (0x515c80) needs added: environment, services and recorder, and the tuning slots of the person and its
-// objects. The check-tree runner, the trace log and the UI manager / action-string globals are real on both sides. The
+// objects. The check-tree runner, the trace log and the checked-interaction / action-string globals are real on both sides. The
 // rejected-record vectors are real heap vectors, described and destroyed after each run; fields the original leaves as stack
 // leftovers in a rejected record are not compared.
 #include "simantics_autonomy_world.h"
@@ -12,7 +12,7 @@
 
 namespace {
 
-constexpr uint32_t kGlobalUiManager = 0x10da968;
+constexpr uint32_t kGlobalCheckedInteraction = 0x10da968;
 constexpr uint32_t kGlobalActionString = 0x10da96c;
 constexpr uint32_t kGlobalDefaultDistance = 0x1014404;
 constexpr uint32_t kNameObjectOffset = 0x340; // a cRZString-layout object the recorder's name slot hands out
@@ -37,7 +37,7 @@ uint32_t __fastcall NameFake(void *self, void *)
 }
 
 // Builds the person world and the fakes of the check step. `gBeforeRun` is left set (the globals of the world); a test that
-// needs more globals wraps it.
+// needs more globals wraps it, and its AutonomyGlobals drops it at the end.
 void BuildCheckWorld(WorldP &w, uint32_t seed, uint32_t salt)
 {
     Params p;
@@ -63,7 +63,7 @@ void BuildCheckWorld(WorldP &w, uint32_t seed, uint32_t salt)
     // The name the record copies: a game string object with a short text.
     EmbeddedString *name = new (w.scratch + kNameObjectOffset) EmbeddedString();
     static const char *const names[] = {"", "Chat", "Work Out", "Fifteen letters!"};
-    name->mText = names[r() % 4];
+    name->Text() = names[r() % 4];
 
     for (int i = 0; i < kInteractions; ++i) {
         Fake &f = Fk(w, kI0 + i);
@@ -86,7 +86,7 @@ void BuildCheckWorld(WorldP &w, uint32_t seed, uint32_t salt)
 
     self->mCheckTreeRuns = r() % 100;
     self->mCheckedCount = static_cast<int32_t>(r() % 100);
-    self->mResult830 = r();
+    self->mActiveInput = r();
     Fresh(self->mRejected);
     Fresh(self->mRejectedScores);
     // Records already there (their interactions are the world's), so the vectors grow from full as well.
@@ -99,10 +99,10 @@ void BuildCheckWorld(WorldP &w, uint32_t seed, uint32_t salt)
         self->mRejected.shrink_to_fit();
         self->mRejectedScores.shrink_to_fit();
     }
-    const uint32_t actionString = r() % 2, uiManager = r();
+    const uint32_t actionString = r() % 2, checkedInteraction = r();
     gBeforeRun = [=](WorldP &world) {
         *GameAddress<uint8_t>(kGlobalActionString) = static_cast<uint8_t>(actionString);
-        *GameAddress<uint32_t>(kGlobalUiManager) = uiManager;
+        *GameAddress<uint32_t>(kGlobalCheckedInteraction) = checkedInteraction;
         *GameAddress<float>(kGlobalDefaultDistance) = 10.0f;
         // SetGlobals (the settings singleton and the trace log) as the person world does.
         *GameAddress<void *>(0x10cc288) = &world.fk[kSettings];
@@ -123,7 +123,7 @@ void DescribeRejectedAction(const ActionRecord &a, std::vector<uint32_t> &out)
     out.push_back(Bits(a.mScore));
     out.push_back(Bits(a.mDistanceScale));
     out.push_back(Bits(a.mDistance));
-    out.push_back(TextCode(a.mName.mText));
+    out.push_back(TextCode(a.mName.Text()));
     out.push_back(a.mInteraction.Get() ? Off(a.mInteraction.Get()) : 0u);
 }
 
@@ -135,7 +135,7 @@ void FinishCheckWorld(WorldP &w)
     d.push_back(0xa5a50000u | static_cast<uint32_t>(self->mRejected.size()));
     for (const ActionRecord &a : self->mRejected) DescribeRejectedAction(a, d);
     DescribeVector(self->mRejectedScores, d);
-    d.push_back(Norm(*GameAddress<uint32_t>(kGlobalUiManager)));
+    d.push_back(Norm(*GameAddress<uint32_t>(kGlobalCheckedInteraction)));
     d.push_back(*GameAddress<uint8_t>(kGlobalActionString));
     gTrace.insert(gTrace.end(), d.begin(), d.end());
     Retire(self->mRejected);

@@ -62,6 +62,37 @@ class Analyse(unittest.TestCase):
         self.assertIsNone(S.hook_problem(self.info("02:57:05.900 deployed: abc")))
 
 
+class GameExit(unittest.TestCase):
+    def info(self, *lines):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d) / "run.log"
+            run.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return S.analyse(Path(d) / "missing.host.log", run)
+
+    def test_a_crash_while_quitting_fails_the_run(self):
+        info = self.info("[quit:300]", "exit code -1073741819 (0xC0000005)")
+        self.assertEqual(info["game_exit"], 0xC0000005)
+        self.assertIn("0xc0000005", S.exit_problem(info))
+
+    def test_a_clean_or_forced_end_does_not(self):
+        for line in ("exit code 0 (0x00000000)", "killed: game.ps1 stop (no exit code of its own)",
+                     "exit code: none yet, the game is still running",
+                     "exit code unknown: no ts2exit.txt (game started without game.ps1 start?)"):
+            self.assertIsNone(S.exit_problem(self.info(line)), line)
+
+
+class Suite(unittest.TestCase):
+    def test_a_suite_adds_its_scenarios_once(self):
+        self.assertEqual(S.with_suite(["cas", "tour-lot-ui"], "extended"),
+                         ["cas", "tour-lot-ui", "tour-nhood-ui", "tour-cas-editor"])
+        self.assertEqual(S.with_suite(None, None), [])
+
+    def test_every_suite_scenario_exists(self):
+        for names in S.SUITES.values():
+            for n in names:
+                self.assertTrue((S.ROOT / "tools" / "scenarios" / f"{n}.txt").exists(), n)
+
+
 class Summary(unittest.TestCase):
     def test_the_batch_names_each_skipped_hook(self):
         results = [{"run": "a", "skipped_hooks": ["X", "Y"]}, {"run": "b", "skipped_hooks": ["X"]},

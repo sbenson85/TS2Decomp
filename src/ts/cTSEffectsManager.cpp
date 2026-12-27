@@ -5,7 +5,25 @@
 
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
+#include "game/owned.h"
+#include "gz/cFileParser.h"
+#include "gz/cGZAny.h"
+#include "gz/cGZPropertyManager.h"
+#include "sg/cIViewerRefNode.h"
+#include "sg/cTSRenderTargetTextureManager.h"
+#include "ts/cITSCheatSystem.h"
+#include "ts/cTSCommonSystem.h"
+#include "ts/EffectsPlaneCollider.h"
+#include "ts/cTSEffectsParser.h"
+#include "ts/cTSEffectsResource.h"
+#include "world/WorldPlaneCollider.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZFrameWork.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cIGZPersistResourceManager.h"
+#include "ifaces/cIGZWinMgr.h"
+#include "ifaces/cITSOverlayManager.h"
 #include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZPropertySet.h"
 #include "misc/UtilitiesC.h"
@@ -30,11 +48,51 @@
 #include <cstring>
 #include <new>
 
-// cTSEffectsManager (lane IT). Container operations follow the originals' order (the containers are the game's own
-// standard-library types). Calls into code nobody has replaced yet go through OriginalFunction (the status entries list
-// them).
+TS2_OWNED_STATIC(gz::AnyFloat32, 107d500);
+TS2_OWNED_STATIC(gz::AnyFloat32, 107d50c);
+TS2_OWNED_STATIC(gz::AnyFloat32, 107d518);
+TS2_OWNED_STATIC(gz::AnyUint32, 107d524);
+TS2_OWNED_STATIC(gz::AnyFloat32, 107d530);
+TS2_OWNED_STATIC(gz::AnyUint32, 107d53c);
+TS2_OWNED_STATIC(gz::AnyUint32, 107d548);
+TS2_OWNED_STATIC(gz::AnyBoolean, 107d554);
+TS2_OWNED_STATIC(gz::AnyFloat32, 107d560);
+TS2_OWNED_STATIC(gz::AnyBoolean, 107d56c);
+TS2_OWNED_STATIC(gz::AnyBoolean, 107d578);
+
+void fx::EffectsParserRef::Reset()
+{
+    auto *parser = mObject;
+    mObject = nullptr;
+    if (parser) parser->Release();
+}
 
 namespace {
+gz::AnyFloat32 &ParticleSizeThreshold() { return ts2_rva_107d500; }
+gz::AnyFloat32 &ParticleDensity() { return ts2_rva_107d50c; }
+gz::AnyFloat32 &ParticleScale() { return ts2_rva_107d518; }
+gz::AnyUint32 &MaxParticlesTarget() { return ts2_rva_107d524; }
+gz::AnyFloat32 &ParticleDamping() { return ts2_rva_107d530; }
+gz::AnyUint32 &ParticleLODOffset() { return ts2_rva_107d53c; }
+gz::AnyUint32 &EffectPriorityLevel() { return ts2_rva_107d548; }
+gz::AnyBoolean &EffectLODSoftChange() { return ts2_rva_107d554; }
+gz::AnyFloat32 &EffectMaxTimeDelta() { return ts2_rva_107d560; }
+gz::AnyBoolean &UseEffects() { return ts2_rva_107d56c; }
+gz::AnyBoolean &EnableSnapshot() { return ts2_rva_107d578; }
+
+template <int Index> class StatisticsPrefix : public StatisticsPrefix<Index - 1> {
+    struct Unused;
+    virtual void Unidentified(Unused *) = 0;
+};
+template <> class StatisticsPrefix<0> : public cIGZUnknown {};
+
+class EffectsStatistics : public StatisticsPrefix<29> {
+public:
+    virtual void MissingName(cIGZString *name) = 0;
+    virtual void CreatedName(cIGZString *name) = 0;
+    virtual void MissingAlias(int32_t index) = 0;
+    virtual void CreatedAlias(int32_t index) = 0;
+};
 
 // The original's float floor (an inlined helper): round (x - 0.5) to nearest through the 1.5 * 2^23 bias, then take the
 // next integer when it equals x exactly.
@@ -57,7 +115,7 @@ float UnsignedToFloat(uint32_t value)
 
 void LowerInPlace(std::string &text)
 {
-    for (char &c : text) c = static_cast<char>(tolower(c));
+    for (char &c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 }
 
 // The cached message server (0x9c5a89, cdecl; not ours yet). Its slot 5 registers a target for a message id, slot 6
@@ -67,28 +125,18 @@ cIGZUnknown *MessageServer()
     return static_cast<cIGZUnknown *>(GetCachedMessageServer());
 }
 
-// A component's placement: the words at +0x20, in the layout of EffectsTransform.
-const fx::EffectsTransform &ComponentPlacement(const EffectComponent &component)
-{
-    return *reinterpret_cast<const fx::EffectsTransform *>(&component.mFlags20);
-}
-
-float ComponentFloat(const EffectComponent &component, size_t index) { return std::bit_cast<float>(component.mWords5c[index]); }
-
 // Whether a component is shown at a detail and debug bits: inside its detail range (the top one open when the detail is the
 // maximum) with the debug bits its mask (+0x78) selects equal to its value (+0x74).
 bool Shown(const EffectComponent &component, int32_t detail, uint32_t detailIsMax, uint32_t debugBits)
 {
-    return static_cast<int32_t>(component.mByte58) <= detail &&
-           detail < static_cast<int32_t>(component.mByte59 + detailIsMax) &&
-           (debugBits & component.mWords5c[7]) == component.mWords5c[6];
+    return static_cast<int32_t>(component.mMinDetail) <= detail &&
+           detail < static_cast<int32_t>(component.mMaxDetail + detailIsMax) &&
+           (debugBits & component.mDebugMask) == component.mDebugValue;
 }
 
 } // namespace
 
 // ---- helpers of the members ----
-
-fx::PathString::PathString() : mVTable(GameAddress<void>(cRZString::kVTable)), mRefCount(0) {}
 
 // 0xbc4640: the name and the renderer's name empty, the index -1, the variant 1, no effect.
 fx::EffectListEntry::EffectListEntry() : mIndex(-1), mVariant(1), mObject(nullptr) {}
@@ -107,34 +155,17 @@ fx::EffectListEntry::~EffectListEntry()
     if (mObject) mObject->Release();
 }
 
-fx::PathString::PathString(const char *text) : mVTable(GameAddress<void>(cRZString::kVTable)), mText(text), mRefCount(0) {}
-
-// 0xbcc740's node construction: the cRZString vtable, the text by data and size, count 0.
-fx::PathString::PathString(const PathString &other)
-    : mVTable(GameAddress<void>(cRZString::kVTable)), mText(other.mText.c_str(), other.mText.size()), mRefCount(0)
-{
-}
-
-fx::CallbackTimerMember::CallbackTimerMember()
-{
-    reinterpret_cast<cRZCallbackTimer *>(mRaw)->Construct();
-}
-
-fx::CallbackTimerMember::~CallbackTimerMember()
-{
-    reinterpret_cast<cRZCallbackTimer *>(mRaw)->Destruct();
-}
-
 // ---- construction ----
 
 // 0xbc4870: the collection, every member in order (the maps with 8 buckets, the random generator seeded 0x1105), the six
-// message ids DoMessage handles, then the cheats made (MakeEffectCheats, MakeOverlayCheat; ts/cTSEffectCheats.h: they never reach mCheats).
+// message ids DoMessage handles, then MakeEffectCheats and MakeOverlayCheat receive &mCheats.
 cTSEffectsManager::cTSEffectsManager()
-    : mInitialized(false), mRefCount(0), mState(0), mFlags(0), mByte8c(0), mMaxDetail(true), mNoFlush(false),
-      mByteA58(false), mReloading(false), mWordA5C(3), mTimeMode(1), mWordA64(0), mMaxElapsed(0.0f), mDetail(-1),
+    : mInitialized(false), mRefCount(0), mState(0), mFlags(0), mHasBaseEffects(0), mMaxDetail(true), mNoFlush(false),
+      mSettingsDirty(false), mReloading(false), mMaxVariant(3), mTimeMode(1), mStopImmediately(0), mMaxElapsed(0.0f), mDetail(-1),
       mPreviousDetail(-1), mDetailLevel(-1.0f), mPreviousDetailLevel(-1.0f), mDetailIsMax(0), mDetailBias(0.0f),
-      mDebugBits(0), mPreviousDebugBits(0), mWantedDebugBits(0), mWordAF8(2), mWordAFC(0), mWordB00(0), mCounters{},
-      mParams{1.0f, 1.0f, 1000.0f}, mDetailFraction(0.0f), mWordsB44{}, mHalfB50(0), mByteB52(0), mWordB54(0),
+      mDebugBits(0), mPreviousDebugBits(0), mWantedDebugBits(0), mUnidentifiedAF8(2), mParticleCount(0), mActiveCount(0), mCounters{},
+      mParams{1.0f, 1.0f, 1000.0f, 0.0f}, mUnidentifiedB44{}, mShowBounds(false), mShowColliders(false),
+      mNoAlpha(false), mUnidentifiedB54(0),
       mDebugValue{-1, -1}
 {
     mRandom.Construct(0x1105);
@@ -206,36 +237,30 @@ namespace {
 struct SettingsOption {
     const char *name;
     uint32_t message;
-    uint32_t cell;
+    void *(*cell)();
 };
 const SettingsOption kSettingsOptions[] = {
-    {"particleSizeThreshold", 0x6bf17c99, 0x107d500}, {"particleDensity", 0x6bf17c9a, 0x107d50c},
-    {"particleScale", 0x6bf17c9b, 0x107d518},         {"maxParticlesTarget", 0x6bf17c9c, 0x107d524},
-    {"particleDamping", 0x6bf17c9d, 0x107d530},       {"particleLODOffset", 0x6bf17c9e, 0x107d53c},
-    {"effectPriorityLevel", 0x6bf17c9f, 0x107d548},   {"effectLODSoftChange", 0x6bf17ca0, 0x107d554},
-    {"effectMaxTimeDelta", 0x6bf17ca1, 0x107d560},    {"useEffects", 0x6bf17ca2, 0x107d56c},
-    {"enableSnapshot", 0x6bf17ca3, 0x107d578},
+    {"particleSizeThreshold", 0x6bf17c99, []() -> void * { return &ParticleSizeThreshold(); }}, {"particleDensity", 0x6bf17c9a, []() -> void * { return &ParticleDensity(); }},
+    {"particleScale", 0x6bf17c9b, []() -> void * { return &ParticleScale(); }},         {"maxParticlesTarget", 0x6bf17c9c, []() -> void * { return &MaxParticlesTarget(); }},
+    {"particleDamping", 0x6bf17c9d, []() -> void * { return &ParticleDamping(); }},       {"particleLODOffset", 0x6bf17c9e, []() -> void * { return &ParticleLODOffset(); }},
+    {"effectPriorityLevel", 0x6bf17c9f, []() -> void * { return &EffectPriorityLevel(); }},   {"effectLODSoftChange", 0x6bf17ca0, []() -> void * { return &EffectLODSoftChange(); }},
+    {"effectMaxTimeDelta", 0x6bf17ca1, []() -> void * { return &EffectMaxTimeDelta(); }},    {"useEffects", 0x6bf17ca2, []() -> void * { return &UseEffects(); }},
+    {"enableSnapshot", 0x6bf17ca3, []() -> void * { return &EnableSnapshot(); }},
 };
 
-// A service of the framework (GetServiceObject's slot 5): the object, counted, or null.
+// A service of the framework (RZFramework's slot 5): the object, counted, or null.
 void *QueryService(uint32_t classId, uint32_t interfaceId)
 {
     void *object = nullptr;
-    if (void *framework = GetServiceObject())
-        VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, classId, interfaceId,
-                                                                                         &object);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(classId, interfaceId, reinterpret_cast<void **>(&object));
     return object;
 }
 
 // The framework's CreateInstance (the director's framework object, slot 3): an object of a class into `out`.
 void CreateInstance(void *framework, uint32_t classId, uint32_t interfaceId, void **out)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 3)(framework, classId, interfaceId, out);
-}
-
-void ReleaseObject(void *object)
-{
-    if (object) VirtualSlot<uint32_t(__thiscall *)(void *)>(object, 2)(object);
+    As<ifaces::cIGZCOM>(framework)->GetClassObject(classId, interfaceId, out);
 }
 
 } // namespace
@@ -246,10 +271,9 @@ void __cdecl cTSEffectsManager::OnTimer(void *)
 {
     void *server = GetCachedMessageServer();
     if (!server) return;
-    cRZMessage2Standard *message = nullptr;
-    if (void *memory = RZMemory::Malloc(0x2c)) message = static_cast<cRZMessage2Standard *>(memory)->Construct();
-    VirtualSlot<void(__thiscall *)(void *, uint32_t)>(message, 5)(message, 0x697d01ed);
-    VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 4)(server, message, 0);
+    cRZMessage2Standard *message = new cRZMessage2Standard;
+    As<ifaces::cIGZMessage2Standard>(message)->SetType(0x697d01ed);
+    As<ifaces::cIGZMessageServer2>(server)->MessagePost(message, false);
 }
 
 // 0xbc8fa0 (slot 3): once. The message ids registered, the counters cleared, the maps object and two overlay managers
@@ -261,45 +285,45 @@ bool cTSEffectsManager::Init()
     if (mInitialized) return true;
     mInitialized = true;
     cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)), nullptr);
+    mMessageIds.AddNotifications(target, nullptr);
     std::memset(mCounters, 0, sizeof(mCounters));
 
-    mRefBCC.Assign(static_cast<cITSEffectsMaps *>(new (std::nothrow) cTSEffectsMaps));
-    VirtualSlot<bool(__thiscall *)(void *)>(mRefBCC.Get(), 3)(mRefBCC.Get());
+    mMaps.Assign(static_cast<cITSEffectsMaps *>(new (std::nothrow) cTSEffectsMaps));
+    static_cast<cITSEffectsMaps *>(mMaps.Get())->Init();
     for (int i = 0; i < 2; ++i) {
         void *memory = ::operator new(0x78, std::nothrow);
         cIGZUnknown *overlay = memory ? static_cast<cITSOverlayManager *>(cTSOverlayManager::Construct(memory, nullptr)) : nullptr;
         mSlotObjects[i].Assign(overlay);
-        VirtualSlot<bool(__thiscall *)(void *)>(mSlotObjects[i].Get(), 3)(mSlotObjects[i].Get());
+        As<ifaces::cITSOverlayManager>(mSlotObjects[i].Get())->Init();
     }
 
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     mParser.Reset();
     CreateInstance(framework, 0x5cf9459a, 0x1cf94583, reinterpret_cast<void **>(mParser.Address()));
-    framework = GetDirectorFrameworkObject();
+    framework = GZCOM();
     mRenderer.Reset();
-    CreateInstance(framework, 0xa956ad14, 0x6956babc, &mRenderer.mObject);
+    void *effectsParser = nullptr;
+    CreateInstance(framework, 0xa956ad14, 0x6956babc, &effectsParser);
+    mRenderer.mObject = static_cast<cITSEffectsParser *>(effectsParser);
     {
-        void *parser = mParser.Get();
-        VirtualSlot<void(__thiscall *)(void *)>(parser, 3)(parser);
+        auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mParser.Get());
+        parser->Init();
     }
     {
-        void *renderer = mRenderer.mObject;
-        VirtualSlot<void(__thiscall *)(void *, void *)>(renderer, 0)(renderer, static_cast<cITSEffectsManager *>(this));
+        auto *renderer = mRenderer.mObject;
+        renderer->SetManager(static_cast<cITSEffectsManager *>(this));
         cTSEffectsCollection *const collection = this;
-        VirtualSlot<void(__thiscall *)(void *, void *)>(mRenderer.mObject, 1)(mRenderer.mObject, collection);
-        void *parser = mParser.Get();
-        void *base = mRenderer.mObject ? mRenderer.Base(2) : nullptr;
-        VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(parser, 5)(parser, base, 1);
+        mRenderer.mObject->SetDescriptions(collection);
+        auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mParser.Get());
+        auto *base = static_cast<nGZCommandParser::cIBaseParser *>(mRenderer.mObject);
+        parser->SetParser(base, 1);
     }
 
     RZAutoRef resourceService{QueryService(0x056b906e, 0x656b8efc)};
     if (resourceService.mObject) {
         cTSEffectsResourceFactory *factory = new (std::nothrow) cTSEffectsResourceFactory;
         if (factory) factory->AddRef();
-        VirtualSlot<void(__thiscall *)(void *, uint32_t, uint32_t, void *)>(resourceService.mObject, 20)(
-            resourceService.mObject, 0xea5118b5, 0xea5118b0, factory);
+        As<ifaces::cIGZPersistResourceManager>(resourceService.mObject)->RegisterFactory(0xea5118b5, 0xea5118b0, factory);
         if (factory) factory->Release();
     }
 
@@ -307,41 +331,29 @@ bool cTSEffectsManager::Init()
     if (settings.mObject) {
         for (const SettingsOption &option : kSettingsOptions) {
             const GZServiceString key(option.name);
-            VirtualSlot<void(__thiscall *)(void *, void *, uint32_t, const GZServiceString *, void *)>(
-                settings.mObject, 4)(settings.mObject, target, option.message, &key, GameAddress<void>(option.cell));
+            static_cast<cIGZPropertyManagerString *>(settings.mObject)->AddNotification(target, option.message, &key, option.cell());
         }
     }
 
     ApplySettings();
     if (void *server = GetCachedMessageServer())
-        VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 5)(server, target, 0x697d01ed);
+        As<ifaces::cIGZMessageServer2>(server)->AddNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(target), 0x697d01ed);
 
-    // The plane collider (cTSPlaneCollider: 12 bytes, its two vtables, count 0), kept under "plane".
-    {
-        auto *collider = static_cast<uint32_t *>(::operator new(0xc, std::nothrow));
-        if (collider) {
-            collider[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xe8ce50)));
-            collider[1] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xe8ce70)));
-            collider[2] = 0;
-        }
-        SetNamedA("plane", reinterpret_cast<cIGZUnknown *>(collider));
-    }
+    SetNamedA("plane", static_cast<common_system::cITSEffectsCollider *>(new (std::nothrow) fx::PlaneCollider));
 
-    {
-        void *timer = mTimer.mRaw;
-        VirtualSlot<bool(__thiscall *)(void *, void *, void *)>(timer, 9)(timer, reinterpret_cast<void *>(&OnTimer), nullptr);
-        VirtualSlot<bool(__thiscall *)(void *, uint32_t, void *)>(timer, 5)(timer, 1000, static_cast<cITSEffectsManager *>(this));
-    }
+    mTimer.SetCallback(&OnTimer, nullptr);
+    mTimer.StartRepeating(1000, static_cast<cITSEffectsManager *>(this));
 
     ScopedRef cheats{QueryService(0x2a4915ea, 0x4a490e00)};
     if (cheats.mObject) {
         for (size_t i = 0; i < mCheats.size(); ++i)
-            VirtualSlot<void(__thiscall *)(void *, void *)>(cheats.mObject, 4)(cheats.mObject, mCheats[i].Get());
+            static_cast<cITSCheatSystem *>(cheats.mObject)->AddCommand(static_cast<nGZCommandParser::cICommand *>(mCheats[i].Get()));
     }
     cheats.ReleaseObject();
 
-    ScopedRef debug{QueryService(0xa417445e, 0x5a4)};
-    mRefC18.Assign(static_cast<cIGZUnknown *>(debug.mObject));
+    constexpr uint32_t windowManagerIid = 0x5a4;
+    ScopedRef debug{QueryService(0xa417445e, windowManagerIid)};
+    mViewportService.Assign(static_cast<cIGZUnknown *>(debug.mObject));
     debug.ReleaseObject();
     settings.ReleaseObject();
     resourceService.ReleaseObject();
@@ -356,13 +368,13 @@ bool cTSEffectsManager::Shutdown()
 {
     if (!mInitialized) return true;
     mInitialized = false;
-    mByte8c = 0;
-    mRefC18.Reset();
+    mHasBaseEffects = 0;
+    mViewportService.Reset();
     {
         ScopedRef cheats{QueryService(0x2a4915ea, 0x4a490e00)};
         if (cheats.mObject) {
             for (size_t i = 0; i < mCheats.size(); ++i)
-                VirtualSlot<void(__thiscall *)(void *, void *)>(cheats.mObject, 6)(cheats.mObject, mCheats[i].Get());
+                static_cast<cITSCheatSystem *>(cheats.mObject)->RemoveCommand(static_cast<nGZCommandParser::cICommand *>(mCheats[i].Get()));
         }
         cheats.ReleaseObject();
     }
@@ -375,45 +387,38 @@ bool cTSEffectsManager::Shutdown()
     if (settings.mObject) {
         for (const SettingsOption &option : kSettingsOptions) {
             const GZServiceString key(option.name);
-            VirtualSlot<void(__thiscall *)(void *, void *, uint32_t, const GZServiceString *)>(settings.mObject, 5)(
-                settings.mObject, target, option.message, &key);
+            static_cast<cIGZPropertyManagerString *>(settings.mObject)->RemoveNotification(target, option.message, &key);
         }
     }
 
-    {
-        void *timer = mTimer.mRaw;
-        VirtualSlot<bool(__thiscall *)(void *)>(timer, 7)(timer);
-    }
+    mTimer.Stop();
     if (void *server = GetCachedMessageServer()) {
-        VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 6)(server, target, 0x697d01ed);
+        As<ifaces::cIGZMessageServer2>(server)->RemoveNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(target), 0x697d01ed);
         for (size_t i = 0; i < mMessageTriggers.size(); ++i)
-            VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 6)(server, target,
-                                                                              mMessageTriggers[i].mMessage);
+            As<ifaces::cIGZMessageServer2>(server)->RemoveNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(target), mMessageTriggers[i].mMessage);
     }
     mAliases.clear();
     mTriggers.clear();
-    if (mRefBCC.Get()) {
-        VirtualSlot<bool(__thiscall *)(void *)>(mRefBCC.Get(), 4)(mRefBCC.Get());
-        mRefBCC.Reset();
+    if (mMaps.Get()) {
+        static_cast<cITSEffectsMaps *>(mMaps.Get())->Shutdown();
+        mMaps.Reset();
     }
     mNamedA.clear();
     mRenderer.Reset();
     {
-        void *parser = mParser.Get();
-        VirtualSlot<bool(__thiscall *)(void *)>(parser, 4)(parser);
+        auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mParser.Get());
+        parser->Shutdown();
         mParser.Reset();
     }
     for (auto it = mPool.begin(); it != mPool.end(); ++it) {
-        void *face = reinterpret_cast<uint8_t *>(it->Get()) + 4;
-        VirtualSlot<void(__thiscall *)(void *)>(face, 1)(face);
+        static_cast<cTSVisualEffect *>(it->Get())->Detach();
         it->Reset();
     }
     mPool.clear();
     mTables.clear();
     mEffects.clear();
     mEffectsByName.clear();
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)), nullptr);
+    mMessageIds.RemoveNotifications(target, nullptr);
     settings.ReleaseObject();
     return true;
 }
@@ -426,9 +431,8 @@ void __stdcall cTSEffectsManager::SendText(const char *text)
 {
     void *server = GetCachedMessageServer();
     if (!server) return;
-    cRZMessage2Standard *message = nullptr;
-    if (void *memory = RZMemory::Malloc(0x2c)) message = static_cast<cRZMessage2Standard *>(memory)->Construct();
-    VirtualSlot<void(__thiscall *)(void *, uint32_t)>(message, 5)(message, 0x4ba66b69);
+    cRZMessage2Standard *message = new cRZMessage2Standard;
+    As<ifaces::cIGZMessage2Standard>(message)->SetType(0x4ba66b69);
     cRZString *string = static_cast<cRZString *>(::operator new(sizeof(cRZString), std::nothrow));
     if (string) {
         if (text)
@@ -436,8 +440,8 @@ void __stdcall cTSEffectsManager::SendText(const char *text)
         else
             string->Construct();
     }
-    VirtualSlot<void(__thiscall *)(void *, void *)>(message, 33)(message, string);
-    VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 4)(server, message, 0);
+    As<ifaces::cIGZMessage2Standard>(message)->SetObject(string);
+    As<ifaces::cIGZMessageServer2>(server)->MessagePost(message, false);
 }
 
 // The pool's new effect: operator new(400), then the constructor (0xbe86a0). Out of line so a test can stand in for it.
@@ -463,7 +467,7 @@ cITSVisualEffect *cTSEffectsManager::AcquireEffect()
 }
 
 // 0xbc8590: of the effects under the name (the key is lower case), the one with the highest variant the detail level allows
-// (1 to mWordA5C); -1 when none.
+// (1 to mMaxVariant); -1 when none.
 int32_t cTSEffectsManager::FindEffectIndex(const std::string &key)
 {
     const auto range = mEffectsByName.equal_range(key);
@@ -471,7 +475,7 @@ int32_t cTSEffectsManager::FindEffectIndex(const std::string &key)
     int32_t index = -1;
     for (auto it = range.first; it != range.second; ++it) {
         const uint32_t variant = mEffects[it->second].mVariant;
-        if (variant <= static_cast<uint32_t>(mWordA5C) && best < variant) {
+        if (variant <= static_cast<uint32_t>(mMaxVariant) && best < variant) {
             index = static_cast<int32_t>(it->second);
             best = variant;
         }
@@ -485,7 +489,7 @@ int32_t cTSEffectsManager::FindAliasIndex(uint32_t first, uint32_t second)
     const auto found = mAliases.find(fx::AliasKey{first, second});
     if (found == mAliases.end()) return -1;
     const uint32_t variant = mEffects[found->second].mVariant;
-    if (variant <= static_cast<uint32_t>(mWordA5C) && 0 < variant) return static_cast<int32_t>(found->second);
+    if (variant <= static_cast<uint32_t>(mMaxVariant) && 0 < variant) return static_cast<int32_t>(found->second);
     return -1;
 }
 
@@ -493,12 +497,12 @@ int32_t cTSEffectsManager::FindAliasIndex(uint32_t first, uint32_t second)
 // parser (slot 7) has no changes, else none.
 __declspec(noinline) void cTSEffectsManager::ApplyParserState()
 {
-    void *renderer = mRenderer.mObject;
-    VirtualSlot<void(__thiscall *)(void *, uint32_t)>(renderer, 4)(renderer, (mFlags >> 1) & 1);
-    void *parser = mParser.Get();
-    if (!VirtualSlot<bool(__thiscall *)(void *)>(parser, 7)(parser)) {
-        void *object = VirtualSlot<void *(__thiscall *)(void *)>(parser, 9)(parser);
-        SendText(VirtualSlot<const char *(__thiscall *)(void *)>(object, 0x2c)(object));
+    auto *renderer = mRenderer.mObject;
+    renderer->SetFlag1d0((mFlags >> 1) & 1);
+    auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mParser.Get());
+    if (!parser->RunFiles()) {
+        auto *object = parser->GetParser();
+        SendText(object->GetText());
         return;
     }
     SendText(nullptr);
@@ -516,29 +520,25 @@ bool cTSEffectsManager::CreateEffect(uint32_t first, uint32_t second, void **out
     const int32_t index = FindAliasIndex(first, second);
     if (index < 0 && mAliases.find(fx::AliasKey{first, second}) == mAliases.end()) {
         ScopedRef service{nullptr};
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8d127822, 0x6d1922a7,
-                                                                                             &service.mObject);
-        if (service.mObject) VirtualSlot<void(__thiscall *)(void *, int32_t)>(service.mObject, 0x22)(service.mObject, index);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(0x8d127822, 0x6d1922a7, reinterpret_cast<void **>(&service.mObject));
+        if (service.mObject) static_cast<EffectsStatistics *>(service.mObject)->MissingAlias(index);
         service.ReleaseObject();
         return 0;
     }
     cITSVisualEffect *effect = AcquireEffect();
-    void *face = reinterpret_cast<uint8_t *>(effect) + 4;
-    cITSEffectsManager *owner = this;
-    VirtualSlot<void(__thiscall *)(void *, void *)>(face, 0)(face, owner);
-    auto *fields = reinterpret_cast<uint8_t *>(effect);
-    *reinterpret_cast<uint32_t *>(fields + 0x2c) = first;
-    *reinterpret_cast<uint32_t *>(fields + 0x30) = second;
-    *reinterpret_cast<int32_t *>(fields + 0x34) = index;
+    auto *visual = static_cast<cTSVisualEffect *>(effect);
+    visual->Attach(static_cast<cITSEffectsManager *>(this));
+    visual->mFirstAlias = first;
+    visual->mSecondAlias = second;
+    visual->mEffectIndex = index;
     if (index >= 0) {
-        static_cast<cTSVisualEffect *>(effect)->Describe(&mEffects[index]);
+        visual->Describe(&mEffects[index]);
         FlushPending();
         ScopedRef service{nullptr};
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8d127822, 0x6d1922a7,
-                                                                                             &service.mObject);
-        if (service.mObject) VirtualSlot<void(__thiscall *)(void *, int32_t)>(service.mObject, 0x23)(service.mObject, index);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(0x8d127822, 0x6d1922a7, reinterpret_cast<void **>(&service.mObject));
+        if (service.mObject) static_cast<EffectsStatistics *>(service.mObject)->CreatedAlias(index);
         service.ReleaseObject();
     }
     *out = effect;
@@ -562,36 +562,30 @@ bool cTSEffectsManager::CreateVisualEffect(const char *name, void **out)
     }
     if (failed) {
         ScopedRef service{nullptr};
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8d127822, 0x6d1922a7,
-                                                                                             &service.mObject);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(0x8d127822, 0x6d1922a7, reinterpret_cast<void **>(&service.mObject));
         if (service.mObject) {
-            cRZString text;
-            text.Construct(name);
-            VirtualSlot<void(__thiscall *)(void *, void *)>(service.mObject, 0x20)(service.mObject, &text);
+            cRZString text(name);
+            static_cast<EffectsStatistics *>(service.mObject)->MissingName(&text);
         }
         service.ReleaseObject();
         return 0;
     }
     cITSVisualEffect *effect = AcquireEffect();
-    void *face = reinterpret_cast<uint8_t *>(effect) + 4;
-    cITSEffectsManager *owner = this;
-    VirtualSlot<void(__thiscall *)(void *, void *)>(face, 0)(face, owner);
-    auto *fields = reinterpret_cast<uint8_t *>(effect);
-    std::string &effectName = *reinterpret_cast<std::string *>(fields + 0x14);
+    auto *visual = static_cast<cTSVisualEffect *>(effect);
+    visual->Attach(static_cast<cITSEffectsManager *>(this));
+    std::string &effectName = visual->mName;
     effectName.assign(mScratch.c_str(), mScratch.size());
-    *reinterpret_cast<int32_t *>(fields + 0x34) = index;
+    visual->mEffectIndex = index;
     if (index >= 0) {
-        static_cast<cTSVisualEffect *>(effect)->Describe(&mEffects[index]);
+        visual->Describe(&mEffects[index]);
         FlushPending();
         ScopedRef service{nullptr};
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8d127822, 0x6d1922a7,
-                                                                                             &service.mObject);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(0x8d127822, 0x6d1922a7, reinterpret_cast<void **>(&service.mObject));
         if (service.mObject) {
-            cRZString text;
-            text.Construct(name);
-            VirtualSlot<void(__thiscall *)(void *, void *)>(service.mObject, 0x21)(service.mObject, &text);
+            cRZString text(name);
+            static_cast<EffectsStatistics *>(service.mObject)->CreatedName(&text);
         }
         service.ReleaseObject();
     }
@@ -610,16 +604,15 @@ void cTSEffectsManager::LoadEffects()
 {
     Clear();
     RZAutoRef manager{nullptr};
-    if (void *framework = GetServiceObject())
-        VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x56b906e, 0x656b8efc,
-                                                                                         &manager.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(0x56b906e, 0x656b8efc, reinterpret_cast<void **>(&manager.mObject));
     if (manager.mObject) {
         struct Key {
             uint32_t word[4];
         };
         ServiceBlockVector keys{};
         void *resource = nullptr;
-        if (VirtualSlot<int(__thiscall *)(void *, void *, uint32_t)>(manager.mObject, 19)(manager.mObject, &keys, 0xea5118b0)) {
+        if (As<ifaces::cIGZPersistResourceManager>(manager.mObject)->GetResourceKeyListOfType(&keys, 0xea5118b0)) {
             auto *first = static_cast<Key *>(keys.mFirst);
             auto *last = static_cast<Key *>(keys.mLast);
             std::sort(first, last, [](const Key &a, const Key &b) { return a.word[2] < b.word[2]; });
@@ -630,30 +623,30 @@ void cTSEffectsManager::LoadEffects()
                     resource = nullptr;
                     static_cast<cIGZUnknown *>(old)->Release();
                 }
-                if (VirtualSlot<bool(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t)>(
-                        manager.mObject, 5)(manager.mObject, key, 0xca51189b, &resource, 0, 0)) {
+                // The callee answers in al only (its declaration says a word): test the low byte, as the original does.
+        if (static_cast<uint8_t>(As<ifaces::cIGZPersistResourceManager>(manager.mObject)->GetPrivateResource(reinterpret_cast<const struct cGZPersistResourceKey *>(key), 0xca51189b, &resource, 0, 0))) {
                     cTSEffectsCollection *collection = this;
-                    VirtualSlot<void(__thiscall *)(void *, void *)>(resource, 5)(resource, collection);
-                    if (key->word[2] == 1) mByte8c = 1;
+                    static_cast<cITSEffectsResource *>(resource)->MergeInto(collection);
+                    if (key->word[2] == 1) mHasBaseEffects = 1;
                 }
             }
         }
         keys.FreeBlock();
         if (resource) static_cast<cIGZUnknown *>(resource)->Release();
     }
-    void *parser = mParser.Get();
+    auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mParser.Get());
     if (!mPathsA.empty()) {
         for (const fx::PathString &path : mPathsA)
-            VirtualSlot<void(__thiscall *)(void *, const char *, uint32_t)>(parser, 6)(parser, path.mText.c_str(), 5);
-        mByte8c = 1;
+            parser->AddFile(path.mString.c_str(), 5);
+        mHasBaseEffects = 1;
     }
     for (const fx::PathString &path : mPathsB)
         if (cRZFile::PathExists(reinterpret_cast<const cIGZString &>(path)))
-            VirtualSlot<void(__thiscall *)(void *, const char *, uint32_t)>(parser, 6)(parser, path.mText.c_str(), 4);
+            parser->AddFile(path.mString.c_str(), 4);
     ApplyParserState();
-    void *object = VirtualSlot<void *(__thiscall *)(void *)>(parser, 9)(parser);
-    SendText(VirtualSlot<const char *(__thiscall *)(void *)>(object, 0x2c)(object));
-    VirtualSlot<void(__thiscall *)(void *)>(mRenderer.mObject, 6)(mRenderer.mObject);
+    auto *object = parser->GetParser();
+    SendText(object->GetText());
+    mRenderer.mObject->Apply();
     Link();
     manager.ReleaseObject();
 }
@@ -668,15 +661,15 @@ void cTSEffectsManager::ListActive(void *out, const char *filter)
     auto &list = *static_cast<std::vector<fx::EffectListEntry> *>(out);
     list.clear();
     for (uint32_t i = 0; i < mActive.size(); ++i) {
-        cITSVisualEffect *effect = mPool[mActive[i]].Get();
-        if (VisualEffectFields::Byte(effect, 0x38) != 0 || VisualEffectFields::Byte(effect, 0x3b) == 0 ||
-            VisualEffectFields::EffectIndex(effect) < 0)
+        auto *effect = static_cast<cTSVisualEffect *>(mPool[mActive[i]].Get());
+        if (effect->mIsChild != 0 || effect->mRunning == 0 ||
+            effect->mEffectIndex < 0)
             continue;
-        const std::string &name = *reinterpret_cast<const std::string *>(reinterpret_cast<const uint8_t *>(effect) + 0x14);
+        const std::string &name = effect->mName;
         if (filter && !RZWildcard::MatchCase(name.c_str(), filter, 0)) continue;
         fx::EffectListEntry entry;
-        entry.mName.mText.assign(name.c_str(), name.size());
-        entry.mVariant = mEffects[VisualEffectFields::EffectIndex(effect)].mVariant;
+        entry.mName.mString.assign(name.c_str(), name.size());
+        entry.mVariant = mEffects[effect->mEffectIndex].mVariant;
         if (entry.mObject != effect) {
             effect->AddRef();
             cIGZUnknown *old = entry.mObject;
@@ -696,14 +689,13 @@ void cTSEffectsManager::ListEffects(void *out, const char *filter)
     for (const auto &named : mEffectsByName) {
         if (filter && !RZWildcard::MatchCase(named.first.c_str(), filter, 0)) continue;
         fx::EffectListEntry entry;
-        entry.mName.mText.assign(named.first.c_str(), named.first.size());
+        entry.mName.mString.assign(named.first.c_str(), named.first.size());
         entry.mIndex = static_cast<int32_t>(named.second);
         entry.mVariant = mEffects[named.second].mVariant;
         if ((mFlags >> 1) & 1) {
-            void *renderer = mRenderer.mObject;
-            const char *resolved = VirtualSlot<const char *(__thiscall *)(void *, const char *, uint32_t)>(renderer, 5)(
-                renderer, entry.mName.mText.c_str(), entry.mVariant);
-            if (resolved) entry.mResolved.mText.assign(resolved, std::strlen(resolved));
+            auto *renderer = mRenderer.mObject;
+            const char *resolved = renderer->FindLocation(entry.mName.mString.c_str(), entry.mVariant);
+            if (resolved) entry.mResolved.mString.assign(resolved, std::strlen(resolved));
         }
         list.push_back(entry);
     }
@@ -714,11 +706,11 @@ void cTSEffectsManager::ListEffects(void *out, const char *filter)
 namespace {
 
 // The option messages' target: the word (or byte) the options' value is stored to, and whether the message carried one.
-template <class T> bool StoreOption(cIGZMessage2Standard *message, uint32_t rva, bool &changed)
+template <class T> bool StoreOption(cIGZMessage2Standard *message, T &value, bool &changed)
 {
     if (message->HasData2()) {
         if (const uint8_t *data = static_cast<const uint8_t *>(message->GetVoid2())) {
-            *GameAddress<T>(rva) = *reinterpret_cast<const T *>(data + 4);
+            std::memcpy(&value, data + sizeof(void *), sizeof(value));
             changed = true;
         }
     }
@@ -741,16 +733,15 @@ bool cTSEffectsManager::DoMessage(void *messagePointer)
         if (trigger != mTriggers.end()) {
             void *effect = nullptr;
             if (CreateVisualEffect(mMessageTriggers[trigger->second].mEffect.c_str(), &effect)) {
-                void *view = GetBCC();
-                void *object = VirtualSlot<void *(__thiscall *)(void *, int)>(view, 7)(view, 0);
+                auto *view = static_cast<cITSEffectsMaps *>(GetBCC());
+                auto *object = static_cast<cITSEffectMap *>(view->GetMap(0));
                 float x = 0.0f, y = 0.0f, z = 0.0f;
                 if (object) {
                     float first = 0.0f, second = 0.0f, third = 0.0f, fourth = 0.0f;
-                    VirtualSlot<void(__thiscall *)(void *, float *, float *, float *, float *)>(object, 3)(object, &first, &second,
-                                                                                                      &third, &fourth);
+                    object->GetBounds(&first, &second, &third, &fourth);
                     y = (second + fourth) * 0.5f;
                     x = (first + third) * 0.5f;
-                    z = VirtualSlot<float(__thiscall *)(void *, float, float)>(object, 5)(object, x, y);
+                    z = object->GetHeight(x, y);
                 }
                 fx::EffectsTransform placement{};
                 placement.Reset();
@@ -759,8 +750,8 @@ bool cTSEffectsManager::DoMessage(void *messagePointer)
                 placement.translation.x = x;
                 placement.translation.y = y;
                 placement.translation.z = z;
-                VirtualSlot<void(__thiscall *)(void *, const void *)>(effect, 10)(effect, &placement);
-                VirtualSlot<void(__thiscall *)(void *, uint32_t)>(effect, 3)(effect, 0);
+                static_cast<cITSVisualEffect *>(effect)->UpdateFrom(&placement);
+                static_cast<cITSVisualEffect *>(effect)->StartEffect(0);
             }
             if (effect) static_cast<cIGZUnknown *>(effect)->Release();
         }
@@ -795,17 +786,17 @@ bool cTSEffectsManager::DoMessage(void *messagePointer)
         SetDebugBit(0xe, message->GetData1() == 2);
         SetDebugBit(0xf, message->GetData1() == 3);
         return true;
-    case 0x6bf17c99: return StoreOption<uint32_t>(message, 0x107d504, mByteA58);
-    case 0x6bf17c9a: return StoreOption<uint32_t>(message, 0x107d510, mByteA58);
-    case 0x6bf17c9b: return StoreOption<uint32_t>(message, 0x107d51c, mByteA58);
-    case 0x6bf17c9c: return StoreOption<uint32_t>(message, 0x107d528, mByteA58);
-    case 0x6bf17c9d: return StoreOption<uint32_t>(message, 0x107d534, mByteA58);
-    case 0x6bf17c9e: return StoreOption<uint32_t>(message, 0x107d540, mByteA58);
-    case 0x6bf17c9f: return StoreOption<uint32_t>(message, 0x107d54c, mByteA58);
-    case 0x6bf17ca0: return StoreOption<uint8_t>(message, 0x107d558, mByteA58);
-    case 0x6bf17ca1: return StoreOption<uint32_t>(message, 0x107d564, mByteA58);
-    case 0x6bf17ca2: return StoreOption<uint8_t>(message, 0x107d570, mByteA58);
-    case 0x6bf17ca3: return StoreOption<uint8_t>(message, 0x107d57c, mByteA58);
+    case 0x6bf17c99: return StoreOption(message, ParticleSizeThreshold().mValue, mSettingsDirty);
+    case 0x6bf17c9a: return StoreOption(message, ParticleDensity().mValue, mSettingsDirty);
+    case 0x6bf17c9b: return StoreOption(message, ParticleScale().mValue, mSettingsDirty);
+    case 0x6bf17c9c: return StoreOption(message, MaxParticlesTarget().mValue, mSettingsDirty);
+    case 0x6bf17c9d: return StoreOption(message, ParticleDamping().mValue, mSettingsDirty);
+    case 0x6bf17c9e: return StoreOption(message, ParticleLODOffset().mValue, mSettingsDirty);
+    case 0x6bf17c9f: return StoreOption(message, EffectPriorityLevel().mValue, mSettingsDirty);
+    case 0x6bf17ca0: return StoreOption(message, EffectLODSoftChange().mValue, mSettingsDirty);
+    case 0x6bf17ca1: return StoreOption(message, EffectMaxTimeDelta().mValue, mSettingsDirty);
+    case 0x6bf17ca2: return StoreOption(message, UseEffects().mValue, mSettingsDirty);
+    case 0x6bf17ca3: return StoreOption(message, EnableSnapshot().mValue, mSettingsDirty);
     default: return false;
     }
 }
@@ -863,16 +854,15 @@ void cTSEffectsManager::ParseResources(const void *keys)
     uint32_t count = static_cast<uint32_t>((vector->last - vector->first) >> 4);
     if (count == 0) return;
     RZAutoRef manager{nullptr};
-    if (void *framework = GetServiceObject())
-        VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x56b906e, 0x656b8efc,
-                                                                                         &manager.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(0x56b906e, 0x656b8efc, reinterpret_cast<void **>(&manager.mObject));
     uint32_t offset = 0;
     do {
         void *resource = nullptr;
-        if (VirtualSlot<bool(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t)>(manager.mObject, 5)(
-                manager.mObject, vector->first + offset, 0xca51189b, &resource, 0, 0)) {
+        // The callee answers in al only (its declaration says a word): test the low byte, as the original does.
+        if (static_cast<uint8_t>(As<ifaces::cIGZPersistResourceManager>(manager.mObject)->GetPrivateResource(reinterpret_cast<const struct cGZPersistResourceKey *>(vector->first + offset), 0xca51189b, &resource, 0, 0))) {
             cTSEffectsCollection *collection = this;
-            VirtualSlot<void(__thiscall *)(void *, void *)>(resource, 5)(resource, collection);
+            static_cast<cITSEffectsResource *>(resource)->MergeInto(collection);
         }
         if (resource) static_cast<cIGZUnknown *>(resource)->Release();
         offset += 0x10;
@@ -883,10 +873,11 @@ void cTSEffectsManager::ParseResources(const void *keys)
 // 0xbc8e20 (ret 4): whether an effect of the name (lower-cased into the scratch key) has the 16-bit variant.
 bool cTSEffectsManager::HasEffectVariant(const void *nameAndVariant)
 {
-    const auto *name = static_cast<const cRZString *>(nameAndVariant);
+    const auto &key = *static_cast<const EffectNameAndVariant *>(nameAndVariant);
+    const auto *name = &key.name;
     if (&mScratch != &name->mString) mScratch.assign(name->mString.data(), name->mString.size());
     LowerInPlace(mScratch);
-    const int16_t variant = *reinterpret_cast<const int16_t *>(static_cast<const uint8_t *>(nameAndVariant) + 0x20);
+    const int16_t variant = key.variant;
     const auto range = mEffectsByName.equal_range(mScratch);
     int32_t index = -1;
     for (auto it = range.first; it != range.second; ++it) {
@@ -954,7 +945,7 @@ void cTSEffectsManager::SetMaxDetail(uint32_t detail)
         mPreviousDetailLevel = mDetailLevel;
         mPreviousDetail = previous;
         mDetail = value;
-        mDetailFraction = 0.0f;
+        mParams.mDetailFraction = 0.0f;
         mDetailLevel = static_cast<float>(static_cast<uint32_t>(value));
         if (value != previous) RefreshDetail();
     }
@@ -982,7 +973,7 @@ void cTSEffectsManager::SetDetail(float detail)
         mPreviousDetail = previous;
         const int32_t floor = FloorToInt(level);
         mDetail = floor;
-        mDetailFraction = level - static_cast<float>(floor);
+        mParams.mDetailFraction = level - static_cast<float>(floor);
         if (floor != previous) RefreshDetail();
     }
 }
@@ -1000,14 +991,14 @@ void cTSEffectsManager::UpdateMs(uint32_t elapsedMs, uint32_t simElapsedMs)
 }
 
 // 0xbc8d80 (slots 21 and 22)
-void *cTSEffectsManager::GetParams()
+EffectsParameters *cTSEffectsManager::GetParams()
 {
-    return mParams;
+    return &mParams;
 }
 
-void *cTSEffectsManager::GetParams2()
+EffectsParameters *cTSEffectsManager::GetParams2()
 {
-    return mParams;
+    return &mParams;
 }
 
 // Folded 0x238f10: +0x84.
@@ -1019,7 +1010,7 @@ int32_t cTSEffectsManager::GetState()
 // 0xbc7340
 void *cTSEffectsManager::GetBCC()
 {
-    return mRefBCC.Get();
+    return mMaps.Get();
 }
 
 // 0xbca1d0 (ret 8)
@@ -1092,7 +1083,7 @@ bool cTSEffectsManager::GetDebugBit(uint32_t bit)
 void *cTSEffectsManager::GetRendererBase()
 {
     if (!mRenderer.mObject) return nullptr;
-    return mRenderer.Base(2);
+    return static_cast<nGZCommandParser::cIBaseParser *>(mRenderer.mObject);
 }
 
 // Folded 0x148ba0: +0x18, the effects map's size.
@@ -1106,12 +1097,11 @@ void cTSEffectsManager::PrintStats(void *out)
 {
     const int32_t freeCount = static_cast<int32_t>(mFree.size());
     const int32_t activeCount = static_cast<int32_t>(mActive.size());
-    const int32_t detail = FloorToInt(static_cast<float>(mDetail) + mDetailFraction + 0.5f);
-    VirtualSlot<void(__cdecl *)(void *, const char *, ...)>(out, 31)(
-        out,
+    const int32_t detail = FloorToInt(static_cast<float>(mDetail) + mParams.mDetailFraction + 0.5f);
+    static_cast<cIGZString *>(out)->Sprintf(
         "Effects: LOD: %d Active:%d Live:%d Free:%d, tex pts: %d/%d, model pts: %d/%d, meta pts: %d, density: %f, decals: %d\n",
-        detail, mWordB00, activeCount, freeCount, mCounters[3], mCounters[2], mCounters[5], mCounters[4], mCounters[6],
-        static_cast<double>(mParams[0]), mCounters[7]);
+        detail, mActiveCount, activeCount, freeCount, mCounters[3], mCounters[2], mCounters[5], mCounters[4], mCounters[6],
+        static_cast<double>(mParams.mParticleDensity), mCounters[7]);
 }
 
 // 0xbc8c20 (ret 0x10): up to `count` effect names (map order; those matching `filter` when given, RZWildcard::MatchCase) copied into
@@ -1152,10 +1142,10 @@ void cTSEffectsManager::SetCameraAndRefresh(cIGZUnknown *camera)
     mCamera.Assign(camera);
     if (!mCamera.Get()) return;
     for (uint32_t i = 0; i < mActive.size(); ++i) {
-        cITSVisualEffect *effect = mPool[mActive[i]].Get();
-        if (VisualEffectFields::Byte(effect, 0x38) == 0 && VisualEffectFields::Byte(effect, 0x3b) != 0 &&
-            (VisualEffectFields::Flags44(effect) & 1) == 0 && ((VisualEffectFields::Flags44(effect) >> 1) & 1) == 0)
-            static_cast<cTSVisualEffect *>(effect)->Follow();
+        auto *effect = static_cast<cTSVisualEffect *>(mPool[mActive[i]].Get());
+        if (effect->mIsChild == 0 && effect->mRunning != 0 &&
+            (effect->mFlags & 1) == 0 && ((effect->mFlags >> 1) & 1) == 0)
+            effect->Follow();
     }
 }
 
@@ -1176,22 +1166,18 @@ cIGZUnknown *cTSEffectsManager::GetCamera()
 int32_t cTSEffectsManager::GetDebugValue()
 {
     ScopedRef service{nullptr};
-    if (void *framework = GetServiceObject())
-        VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8af76dc8, 0x4af76d8c,
-                                                                                         &service.mObject);
-    void *object = VirtualSlot<void *(__thiscall *)(void *)>(service.mObject, 5)(service.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(0x8af76dc8, 0x4af76d8c, reinterpret_cast<void **>(&service.mObject));
+    auto *object = static_cast<nTSSG::cITSRenderTargetTextureManager *>(
+        static_cast<cITSCommonSystem *>(service.mObject)->GetRenderTargetTextureManager());
     service.ReleaseObject();
-    if (*GameAddress<uint8_t>(0x107d57c) != 0 && object) {
+    if (EnableSnapshot().mValue != 0 && object) {
         if (mDebugValue[0] == -1) {
-            int32_t pair[2];
-            const int32_t *got =
-                VirtualSlot<const int32_t *(__thiscall *)(void *, int32_t *, int32_t, int32_t, int32_t)>(object, 5)(object, pair,
-                                                                                                                 1, 1, 4);
-            const int32_t second = got[1];
-            mDebugValue[0] = got[0];
-            mDebugValue[1] = second;
+            const auto region = object->Allocate(1, 1, 4);
+            mDebugValue[0] = region.page;
+            mDebugValue[1] = region.region;
         }
-        return VirtualSlot<int32_t(__thiscall *)(void *, int32_t, int32_t)>(object, 7)(object, mDebugValue[0], mDebugValue[1]);
+        return static_cast<int32_t>(object->GetTextureId(mDebugValue[0], mDebugValue[1]));
     }
     return -1;
 }
@@ -1206,7 +1192,7 @@ void cTSEffectsManager::Clear()
     if (server && !mMessageTriggers.empty()) {
         cIGZMessageTarget2 *target = this;
         for (uint32_t i = 0; i < mMessageTriggers.size(); ++i)
-            VirtualSlot<bool(__thiscall *)(void *, void *, uint32_t)>(server, 6)(server, target, mMessageTriggers[i].mMessage);
+            As<ifaces::cIGZMessageServer2>(server)->RemoveNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(target), mMessageTriggers[i].mMessage);
     }
     mAliases.clear();
     mTriggers.clear();
@@ -1229,7 +1215,7 @@ void cTSEffectsManager::Link()
     if (server && !mMessageTriggers.empty()) {
         cIGZMessageTarget2 *target = this;
         for (uint32_t i = 0; i < mMessageTriggers.size(); ++i)
-            VirtualSlot<bool(__thiscall *)(void *, void *, uint32_t)>(server, 5)(server, target, mMessageTriggers[i].mMessage);
+            As<ifaces::cIGZMessageServer2>(server)->AddNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(target), mMessageTriggers[i].mMessage);
     }
 }
 
@@ -1239,8 +1225,7 @@ void cTSEffectsManager::Link()
 void cTSEffectsManager::ReleaseAllEffects()
 {
     for (auto it = mPool.begin(); it != mPool.end(); ++it) {
-        void *face = reinterpret_cast<uint8_t *>(it->Get()) + 4;
-        VirtualSlot<void(__thiscall *)(void *)>(face, 1)(face);
+        static_cast<cTSVisualEffect *>(it->Get())->Detach();
         it->Reset();
     }
     mActive.clear();
@@ -1254,11 +1239,11 @@ void cTSEffectsManager::SendChildBlend(const EffectComponent &component, cTSVisu
     using fx::Mul;
     using fx::Sub;
     float values[6];
-    const int32_t low = component.mByte58;
-    const int32_t high = component.mByte59;
+    const int32_t low = component.mMinDetail;
+    const int32_t high = component.mMaxDetail;
     if (low < high - 1) {
-        const float start[3] = {ComponentFloat(component, 0), ComponentFloat(component, 2), ComponentFloat(component, 4)};
-        const float end[3] = {ComponentFloat(component, 1), ComponentFloat(component, 3), ComponentFloat(component, 5)};
+        const float start[3] = {component.mBlend[0], component.mBlend[2], component.mBlend[4]};
+        const float end[3] = {component.mBlend[1], component.mBlend[3], component.mBlend[5]};
         const int32_t level = mDetail - low;
         const float span = static_cast<float>(high - low);
         const float here = static_cast<float>(level) / span;
@@ -1269,14 +1254,14 @@ void cTSEffectsManager::SendChildBlend(const EffectComponent &component, cTSVisu
             values[3 + i] = mMaxDetail ? values[i] : Add(Mul(range, next), start[i]);
         }
     } else {
-        values[0] = ComponentFloat(component, 0);
-        values[1] = ComponentFloat(component, 2);
-        values[2] = ComponentFloat(component, 4);
-        values[3] = ComponentFloat(component, 1);
-        values[4] = ComponentFloat(component, 3);
-        values[5] = ComponentFloat(component, 5);
+        values[0] = component.mBlend[0];
+        values[1] = component.mBlend[2];
+        values[2] = component.mBlend[4];
+        values[3] = component.mBlend[1];
+        values[4] = component.mBlend[3];
+        values[5] = component.mBlend[5];
     }
-    child.effect->HandleEvent(0x101, values, reinterpret_cast<void *>(uintptr_t{6}));
+    child.effect->HandleEvent(0x101, values, 6);
 }
 
 void cTSEffectsManager::MakeChild(const EffectComponent &component, cTSVisualChild &child, cITSComponentEffect **link)
@@ -1288,7 +1273,7 @@ void cTSEffectsManager::MakeChild(const EffectComponent &component, cTSVisualChi
         child.effect = effect;
         if (old) old->Release();
     };
-    auto *const owner = reinterpret_cast<cIGZUnknown *>(static_cast<cITSEffectsManager *>(this));
+    auto *const owner = static_cast<cIGZUnknown *>(static_cast<cITSEffectsManager *>(this));
     if (component.mType == 0) {
         auto *const visual = static_cast<cTSVisualEffect *>(AcquireEffect());
         cITSComponentEffect *const face = visual;
@@ -1297,7 +1282,7 @@ void cTSEffectsManager::MakeChild(const EffectComponent &component, cTSVisualChi
         const int32_t index = FindEffectIndex(component.mName);
         visual->mEffectIndex = index;
         if (index >= 0) visual->Describe(&mEffects[index]);
-        visual->mUnknown38 = 1;
+        visual->mIsChild = 1;
         assign(face);
     } else if (component.mType >= 1) {
         const int32_t index = component.mIndex;
@@ -1307,15 +1292,15 @@ void cTSEffectsManager::MakeChild(const EffectComponent &component, cTSVisualChi
         assign(descriptions[index].Get()->CreateEffect());
         if (child.effect) {
             child.effect->Attach(owner);
-            if (component.mWord1c & 2) {
-                if (*link) (*link)->Slot10(reinterpret_cast<uintptr_t>(child.effect));
-                *link = (component.mWord1c & 4) ? nullptr : child.effect;
+            if (component.mComponentFlags & 2) {
+                if (*link) (*link)->SetFollower(child.effect);
+                *link = (component.mComponentFlags & 4) ? nullptr : child.effect;
             } else {
                 *link = nullptr;
             }
         }
     }
-    child.flags = component.mWord1c;
+    child.flags = component.mComponentFlags;
 }
 
 void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate, uint32_t changedBits)
@@ -1335,14 +1320,14 @@ void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate,
             }
         }
         children.clear();
-        const int32_t index = effect->mName.empty() ? FindAliasIndex(effect->mUnknown2c, effect->mUnknown30)
+        const int32_t index = effect->mName.empty() ? FindAliasIndex(effect->mFirstAlias, effect->mSecondAlias)
                                                     : FindEffectIndex(effect->mName);
         effect->mEffectIndex = index;
-        if (index >= 0) effect->mDescription = reinterpret_cast<const cTSVisualDescription *>(&mEffects[index]);
+        if (index >= 0) effect->mDescription = &mEffects[index];
     }
     if (effect->mEffectIndex < 0) return;
 
-    const uint32_t stopNow = (changedBits & 0x80800) ? 1 : mWordA64;
+    const uint32_t stopNow = (changedBits & 0x80800) ? 1 : mStopImmediately;
     const EffectEntry *const entry = &mEffects.data()[effect->mEffectIndex];
 
     // The children that stay move down over those dropped.
@@ -1350,7 +1335,7 @@ void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate,
         size_t kept = 0;
         for (size_t i = 0; i < children.size(); ++i) {
             cTSVisualChild &child = children.data()[i];
-            const EffectComponent &component = entry->mComponents.data()[child.unknown3c];
+            const EffectComponent &component = entry->mComponents.data()[child.componentIndex];
             bool keep = Shown(component, mDetail, mDetailIsMax, mDebugBits);
             if (!keep) {
                 child.effect->Stop(stopNow);
@@ -1386,31 +1371,31 @@ void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate,
         const bool shownBefore = Shown(component, mPreviousDetail, mDetailIsMax, mPreviousDebugBits);
         if (component.mIndex < 0) continue;
         if (!(!shownBefore && shownNow) && !activate && !mReloading) continue;
-        if (component.mHalf7c == 0) {
+        if (component.mChoiceGroup == 0) {
             group = 0;
         } else {
-            if (component.mHalf7c != group) {
+            if (component.mChoiceGroup != group) {
                 roll = mRandom.RandomUint32Uniform(0x10000);
                 sum = 0;
             }
-            sum += component.mHalf7e;
-            group = component.mHalf7c;
+            sum += component.mChoiceWeight;
+            group = component.mChoiceGroup;
             if (sum < roll) continue;
             roll = 0x10000;
         }
         if (!shownNow) continue;
 
         changed = true;
-        const bool takesEvents = (component.mWord1c & 8) != 0;
+        const bool takesEvents = (component.mComponentFlags & 8) != 0;
         if (!skipNext) {
             cTSVisualChild child;
-            child.unknown3c = static_cast<uint32_t>(i);
+            child.componentIndex = static_cast<uint32_t>(i);
             MakeChild(component, child, &link);
             if (child.effect) {
                 SendChildBlend(component, child);
-                std::memcpy(&child.placement, &ComponentPlacement(component), sizeof(child.placement));
-                child.weight = std::bit_cast<float>(component.mWord80);
-                const fx::EffectsTransform local = fx::ComposedPlacement(ComponentPlacement(component), effect->mBlockD);
+                std::memcpy(&child.placement, &component.mPlacement, sizeof(child.placement));
+                child.weight = component.mWeight;
+                const fx::EffectsTransform local = fx::ComposedPlacement(component.mPlacement, effect->mBlockD);
                 child.effect->Update(&local, &effect->mBlockC);
                 if (effect->mFlags & 2) child.effect->SetFlagged(false);
                 if (effect->mRunning && !effect->mStopping) {
@@ -1418,7 +1403,7 @@ void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate,
                         child.effect->Start(0);
                     } else if (mReloading) {
                         child.effect->Start(1);
-                        effect->mFlag3a = 1;
+                        effect->mPendingSceneAdd = 1;
                     } else {
                         child.effect->Start(stopNow);
                     }
@@ -1429,7 +1414,7 @@ void cTSEffectsManager::ApplyDetail(cITSVisualEffect *effectFace, bool activate,
         if (takesEvents) {
             // ORIGINAL-BUG: with no child yet this writes through the element before the vector's storage.
             (children.end() - 1)->indexes.push_back(static_cast<int32_t>(i));
-            skipNext = (component.mWord1c & 0x10) == 0;
+            skipNext = (component.mComponentFlags & 0x10) == 0;
         }
     }
 
@@ -1464,14 +1449,14 @@ void cTSEffectsManager::FlushPending()
 void cTSEffectsManager::Reload()
 {
     if (!mParser.Get()) return;
-    if (!VirtualSlot<bool(__thiscall *)(void *)>(mParser.Get(), 10)(mParser.Get())) return;
+    if (!static_cast<nGZCommandParser::cIFileParser *>(mParser.Get())->IsDirty()) return;
     Clear();
     ApplyParserState();
     Link();
     mReloading = true;
     RefreshDetail();
     mReloading = false;
-    VirtualSlot<void(__thiscall *)(void *)>(mRenderer.mObject, 6)(mRenderer.mObject);
+    mRenderer.mObject->Apply();
 }
 
 // 0xbc6e10: the settings read again from the game's option globals (the parameters, the detail bias, the mode word, the
@@ -1479,80 +1464,79 @@ void cTSEffectsManager::Reload()
 // a pending debug value handed back to its service (slot 6) when the 0x107d57c option is off.
 void cTSEffectsManager::ApplySettings()
 {
-    mParams[0] = *GameAddress<float>(0x107d510);
-    mParams[1] = *GameAddress<float>(0x107d51c);
-    mParams[2] = 10000.0f;
-    const int32_t previous = mWordA5C;
-    mDetailBias = UnsignedToFloat(*GameAddress<uint32_t>(0x107d540));
-    mWordA5C = *GameAddress<int32_t>(0x107d54c);
-    mWordA64 = *GameAddress<uint8_t>(0x107d558) == 0 ? 1 : 0;
-    mMaxElapsed = *GameAddress<float>(0x107d564);
-    if (*GameAddress<uint8_t>(0x107d570) == 0)
+    mParams.mParticleDensity = ParticleDensity().mValue;
+    mParams.mParticleScale = ParticleScale().mValue;
+    mParams.mLimit = 10000.0f;
+    const int32_t previous = mMaxVariant;
+    mDetailBias = UnsignedToFloat(ParticleLODOffset().mValue);
+    mMaxVariant = std::bit_cast<int32_t>(EffectPriorityLevel().mValue);
+    mStopImmediately = EffectLODSoftChange().mValue == 0 ? 1 : 0;
+    mMaxElapsed = EffectMaxTimeDelta().mValue;
+    if (UseEffects().mValue == 0)
         SetState(1);
     else if (mState == 1)
         SetState(0);
-    if (previous != mWordA5C) {
+    if (previous != mMaxVariant) {
         mReloading = true;
         RefreshDetail();
         mReloading = false;
     }
-    if (mDebugValue[0] != -1 && *GameAddress<uint8_t>(0x107d57c) == 0) {
+    if (mDebugValue[0] != -1 && EnableSnapshot().mValue == 0) {
         ScopedRef service{nullptr};
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, 0x8af76dc8,
-                                                                                             0x4af76d8c, &service.mObject);
-        void *object = VirtualSlot<void *(__thiscall *)(void *)>(service.mObject, 5)(service.mObject);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(0x8af76dc8, 0x4af76d8c, reinterpret_cast<void **>(&service.mObject));
+        auto *object = static_cast<nTSSG::cITSRenderTargetTextureManager *>(
+        static_cast<cITSCommonSystem *>(service.mObject)->GetRenderTargetTextureManager());
         service.ReleaseObject();
         if (object)
-            VirtualSlot<void(__thiscall *)(void *, int32_t, int32_t)>(object, 6)(object, mDebugValue[0], mDebugValue[1]);
+            object->Free(mDebugValue[0], mDebugValue[1]);
         mDebugValue[0] = -1;
     }
-    mByteA58 = false;
+    mSettingsDirty = false;
 }
 
-// 0xbcb3f0: the first parameter follows the ratio of a target (0x107d528) to the measured count (mWordAFC): above the
+// 0xbcb3f0: the first parameter follows the ratio of a target (0x107d528) to the measured count (mParticleCount): above the
 // target it shrinks by the blend (0x107d534); below, it grows toward the cap (0x107d510) by the same blend.
 void cTSEffectsManager::CounterBlend()
 {
-    const float target = UnsignedToFloat(*GameAddress<uint32_t>(0x107d528));
-    const float measured = UnsignedToFloat(mWordAFC);
-    const float blend = *GameAddress<float>(0x107d534);
-    const float cap = *GameAddress<float>(0x107d510);
+    const float target = UnsignedToFloat(MaxParticlesTarget().mValue);
+    const float measured = UnsignedToFloat(mParticleCount);
+    const float blend = ParticleDamping().mValue;
+    const float cap = ParticleDensity().mValue;
     if (target < measured) {
-        mParams[0] = (((1.0f - blend) * target) / measured + blend) * mParams[0];
+        mParams.mParticleDensity = (((1.0f - blend) * target) / measured + blend) * mParams.mParticleDensity;
         return;
     }
-    if (mParams[0] < cap) {
-        const float next = ((1.0f - blend) * target + measured * blend) * mParams[0];
+    if (mParams.mParticleDensity < cap) {
+        const float next = ((1.0f - blend) * target + measured * blend) * mParams.mParticleDensity;
         if (next < measured * cap)
-            mParams[0] = next / measured;
+            mParams.mParticleDensity = next / measured;
         else
-            mParams[0] = cap;
+            mParams.mParticleDensity = cap;
     }
 }
 
 // 0xbc6560: with flushing held, the active effects that are not done (0xbe8de0, not ours yet) are kept and counted in
-// mWordB00; a done effect held by the pool alone (count 1) is told (its +4 face's slot 1) and its index goes to the free
+// mActiveCount; a done effect held by the pool alone (count 1) is told (its +4 face's slot 1) and its index goes to the free
 // list; one held elsewhere stays active, uncounted. Then the pending effects are activated.
 void cTSEffectsManager::ActivityWalk()
 {
-    mWordB00 = 0;
+    mActiveCount = 0;
     mNoFlush = true;
     size_t kept = 0;
     for (size_t i = 0; i < mActive.size(); ++i) {
-        cITSVisualEffect *effect = mPool[mActive[i]].Get();
-        if (!static_cast<cTSVisualEffect *>(effect)->IsDone()) {
-            ++mWordB00;
+        auto *effect = static_cast<cTSVisualEffect *>(mPool[mActive[i]].Get());
+        if (!effect->IsDone()) {
+            ++mActiveCount;
             mActive[kept++] = mActive[i];
             continue;
         }
-        effect = mPool[mActive[i]].Get();
-        if (VisualEffectFields::RefCount(effect) != 1) {
+        effect = static_cast<cTSVisualEffect *>(mPool[mActive[i]].Get());
+        if (effect->mRefs != 1) {
             mActive[kept++] = mActive[i];
             continue;
         }
-        void *face = reinterpret_cast<uint8_t *>(effect) + 4;
-        VirtualSlot<void(__thiscall *)(void *)>(face, 1)(face);
+        effect->Detach();
         mFree.push_back(mActive[i]);
     }
     if (kept != mActive.size()) mActive.erase(mActive.begin() + kept, mActive.end());
@@ -1569,7 +1553,7 @@ void cTSEffectsManager::ActivityWalk()
 // the raw one. The dead normalisation is not reproduced (it has no effect).
 void cTSEffectsManager::Update(float elapsed, float simElapsed)
 {
-    if (mByteA58) ApplySettings();
+    if (mSettingsDirty) ApplySettings();
     float capped;
     if (mMaxElapsed > 0.0f)
         capped = mMaxElapsed < elapsed ? mMaxElapsed : elapsed;
@@ -1582,8 +1566,8 @@ void cTSEffectsManager::Update(float elapsed, float simElapsed)
         mPreviousDebugBits = previousBits;
         const size_t count = mActive.size();
         for (size_t i = 0; i < count; ++i) {
-            cITSVisualEffect *effect = mPool[mActive[i]].Get();
-            const int32_t index = VisualEffectFields::EffectIndex(effect);
+            auto *effect = static_cast<cTSVisualEffect *>(mPool[mActive[i]].Get());
+            const int32_t index = effect->mEffectIndex;
             if (index != -1 && (mEffects[index].mParams[0] & changed) != 0) ApplyDetail(effect, false, changed);
         }
         mPreviousDebugBits = mDebugBits;
@@ -1591,14 +1575,13 @@ void cTSEffectsManager::Update(float elapsed, float simElapsed)
     }
     bool haveView = false;
     float view[3] = {0.0f, 0.0f, 0.0f};
-    if (void *sizeSource = mRefC18.Get()) {
+    if (void *sizeSource = mViewportService.Get()) {
         int32_t width, height;
-        VirtualSlot<void(__thiscall *)(void *, int32_t *, int32_t *)>(sizeSource, 34)(sizeSource, &width, &height);
+        As<ifaces::cIGZWinMgr>(sizeSource)->GetCursorPos(&width, &height);
         if (void *camera = mCamera.Get()) {
             const float point[3] = {static_cast<float>(width), static_cast<float>(height), 0.0f};
             float result[3];
-            const float *got = VirtualSlot<const float *(__thiscall *)(void *, float *, const float *, uint32_t)>(camera, 144)(
-                camera, result, point, 0);
+            const float *got = static_cast<nGZSceneGraph::cIViewerRefNode *>(camera)->ScreenToWorld(result, point, 0);
             view[0] = got[0];
             view[1] = got[1];
             view[2] = got[2];
@@ -1609,14 +1592,13 @@ void cTSEffectsManager::Update(float elapsed, float simElapsed)
     std::memset(mCounters, 0, sizeof(mCounters));
     for (size_t i = 0; i < mActive.size(); ++i) {
         const uint32_t poolIndex = mActive[i];
-        cITSVisualEffect *effect = mPool[poolIndex].Get();
-        if (VisualEffectFields::Byte(effect, 0x38) != 0 || VisualEffectFields::Byte(effect, 0x3b) == 0) continue;
-        if ((VisualEffectFields::Flags44(effect) & 1) == 0) {
-            if (haveView && ((VisualEffectFields::DescriptionFlags(effect) >> 7) & 1) != 0)
-                VirtualSlot<bool(__thiscall *)(void *, uint32_t, const float *, uint32_t)>(effect, 12)(effect, 9, view, 2);
-            effect = mPool[poolIndex].Get();
-            void *face = reinterpret_cast<uint8_t *>(effect) + 4;
-            const uint32_t descriptionFlags = VisualEffectFields::DescriptionFlags(effect);
+        auto *effect = static_cast<cTSVisualEffect *>(mPool[poolIndex].Get());
+        if (effect->mIsChild != 0 || effect->mRunning == 0) continue;
+        if ((effect->mFlags & 1) == 0) {
+            if (haveView && ((effect->mDescription->mFlags >> 7) & 1) != 0)
+                effect->EventAlias(9, view, 2);
+            effect = static_cast<cTSVisualEffect *>(mPool[poolIndex].Get());
+            const uint32_t descriptionFlags = effect->mDescription->mFlags;
             float used;
             if (((descriptionFlags >> 11) & 1) != 0)
                 used = capped;
@@ -1624,13 +1606,12 @@ void cTSEffectsManager::Update(float elapsed, float simElapsed)
                 used = simElapsed;
             else
                 used = timeValue;
-            VirtualSlot<void(__thiscall *)(void *, float, void *)>(face, 5)(face, used, mCounters);
-        } else if (VisualEffectFields::Byte(effect, 0x3a) != 0) {
-            void *face = reinterpret_cast<uint8_t *>(effect) + 4;
-            VirtualSlot<void(__thiscall *)(void *, float, void *)>(face, 5)(face, 0.0f, mCounters);
+            effect->AddToScene(std::bit_cast<void *>(used), mCounters);
+        } else if (effect->mPendingSceneAdd != 0) {
+            effect->AddToScene(std::bit_cast<void *>(0.0f), mCounters);
         }
     }
-    mWordAFC = mCounters[4] + mCounters[2];
+    mParticleCount = mCounters[4] + mCounters[2];
     CounterBlend();
     ActivityWalk();
 }
@@ -1650,58 +1631,9 @@ void __fastcall Adapters::Destruct(Self *self, void *)
     self->Mgr::~Mgr();
 }
 
-Mgr *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
-{
-    self->Mgr::~Mgr();
-    if (flags & 1) ::operator delete(self, sizeof(Mgr));
-    return self;
-}
-
 #define IT_ADAPT(ret, name, params, args)                                                                                   \
     ret __fastcall Adapters::name params { [[msvc::forceinline_calls]] return self->Mgr::name args; }
 
-bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
-{
-    [[msvc::forceinline_calls]] return self->Mgr::QueryInterface(riid, out);
-}
-uint32_t __fastcall Adapters::Release(Self *self, void *)
-{
-    [[msvc::forceinline_calls]] return self->Mgr::Release();
-}
-IT_ADAPT(bool, Init, (Self * self, void *), ())
-IT_ADAPT(bool, Shutdown, (Self * self, void *), ())
-IT_ADAPT(void, SetPaths, (Self * self, void *, const char *first, const char *second), (first, second))
-IT_ADAPT(void, AddPaths, (Self * self, void *, const char *first, const char *second), (first, second))
-IT_ADAPT(void, SetFlag, (Self * self, void *, uint32_t bit, bool on), (bit, on))
-IT_ADAPT(bool, GetFlag, (Self * self, void *, uint32_t bit), (bit))
-IT_ADAPT(void, ParseResources, (Self * self, void *, const void *keys), (keys))
-IT_ADAPT(bool, HasEffectVariant, (Self * self, void *, const void *nameAndVariant), (nameAndVariant))
-IT_ADAPT(bool, HasEffect, (Self * self, void *, const char *name), (name))
-IT_ADAPT(void, SetState, (Self * self, void *, int32_t state), (state))
-IT_ADAPT(void, SetMaxDetail, (Self * self, void *, uint32_t detail), (detail))
-IT_ADAPT(void, SetDetail, (Self * self, void *, float detail), (detail))
-IT_ADAPT(void, SetTimeMode, (Self * self, void *, int32_t mode), (mode))
-IT_ADAPT(void, UpdateMs, (Self * self, void *, uint32_t elapsedMs, uint32_t simElapsedMs), (elapsedMs, simElapsedMs))
-IT_ADAPT(void *, GetParams, (Self * self, void *), ())
-IT_ADAPT(void *, GetBCC, (Self * self, void *), ())
-IT_ADAPT(void, SetSlotObject, (Self * self, void *, int32_t index, cIGZUnknown *object), (index, object))
-IT_ADAPT(cIGZUnknown *, GetSlotObject, (Self * self, void *, int32_t index), (index))
-IT_ADAPT(void, SetNamedA, (Self * self, void *, const char *name, cIGZUnknown *object), (name, object))
-IT_ADAPT(cIGZUnknown *, GetNamedA, (Self * self, void *, const char *name), (name))
-IT_ADAPT(void, SetNamedB, (Self * self, void *, const char *name, cIGZUnknown *object), (name, object))
-IT_ADAPT(cIGZUnknown *, GetNamedB, (Self * self, void *, const char *name), (name))
-IT_ADAPT(void, SetDebugBit, (Self * self, void *, uint32_t bit, bool on), (bit, on))
-IT_ADAPT(bool, GetDebugBit, (Self * self, void *, uint32_t bit), (bit))
-IT_ADAPT(void *, GetRendererBase, (Self * self, void *), ())
-IT_ADAPT(void, PrintStats, (Self * self, void *, void *out), (out))
-IT_ADAPT(int32_t, CopyEffectNames, (Self * self, void *, char **buffer, int32_t count, int32_t size, const char *filter),
-         (buffer, count, size, filter))
-IT_ADAPT(void, SetScene, (Self * self, void *, cIGZUnknown *scene), (scene))
-IT_ADAPT(void, SetCamera, (Self * self, void *, cIGZUnknown *camera), (camera))
-IT_ADAPT(void, SetCameraAndRefresh, (Self * self, void *, cIGZUnknown *camera), (camera))
-IT_ADAPT(cIGZUnknown *, GetScene, (Self * self, void *), ())
-IT_ADAPT(cIGZUnknown *, GetCamera, (Self * self, void *), ())
-IT_ADAPT(int32_t, GetDebugValue, (Self * self, void *), ())
 IT_ADAPT(void, ReleaseAllEffects, (Self * self, void *), ())
 IT_ADAPT(void, RefreshDetail, (Self * self, void *), ())
 IT_ADAPT(void, FlushPending, (Self * self, void *), ())
@@ -1709,32 +1641,11 @@ IT_ADAPT(void, Reload, (Self * self, void *), ())
 IT_ADAPT(void, ApplySettings, (Self * self, void *), ())
 IT_ADAPT(void, CounterBlend, (Self * self, void *), ())
 IT_ADAPT(void, ActivityWalk, (Self * self, void *), ())
-IT_ADAPT(void, Update, (Self * self, void *, float elapsed, float simElapsed), (elapsed, simElapsed))
-IT_ADAPT(void, LoadEffects, (Self * self, void *), ())
-IT_ADAPT(bool, CreateEffect, (Self * self, void *, uint32_t first, uint32_t second, void **out), (first, second, out))
-IT_ADAPT(bool, CreateVisualEffect, (Self * self, void *, const char *name, void **out), (name, out))
-IT_ADAPT(void, ListActive, (Self * self, void *, void *out, const char *filter), (out, filter))
-IT_ADAPT(void, ListEffects, (Self * self, void *, void *out, const char *filter), (out, filter))
 IT_ADAPT(cITSVisualEffect *, AcquireEffect, (Self * self, void *), ())
 IT_ADAPT(int32_t, FindEffectIndex, (Self * self, void *, const std::string &key), (key))
 IT_ADAPT(int32_t, FindAliasIndex, (Self * self, void *, uint32_t first, uint32_t second), (first, second))
 IT_ADAPT(void, ApplyParserState, (Self * self, void *), ())
 #undef IT_ADAPT
-
-bool __fastcall Adapters::DoMessage(Face4 *face, void *, void *message)
-{
-    [[msvc::forceinline_calls]] return static_cast<Mgr *>(face)->Mgr::DoMessage(message);
-}
-
-void __fastcall Adapters::Clear(Face8 *face, void *)
-{
-    [[msvc::forceinline_calls]] static_cast<Mgr *>(face)->Mgr::Clear();
-}
-
-void __fastcall Adapters::Link(Face8 *face, void *)
-{
-    [[msvc::forceinline_calls]] static_cast<Mgr *>(face)->Mgr::Link();
-}
 
 bool __fastcall Adapters::HasEffectName(Face8 *face, void *, const std::string &name)
 {

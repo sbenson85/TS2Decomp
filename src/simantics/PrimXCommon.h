@@ -1,8 +1,9 @@
 #pragma once
 // Helpers shared by the lane X primitive handlers (PrimX*.cpp): vtable calls, param field reads, the operand reader,
 // text locals and the string-table loader.
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/cTSTreeSim.h"
 #include "rz/cRZString.h"
 #include "simantics/PrimX.h"
 
@@ -13,9 +14,9 @@
 namespace primX {
 
 // A call through slot `slot` of `obj`'s vtable, __thiscall, the arguments pushed as written.
-template <typename R, typename... A> inline R Call(const void *obj, int slot, A... args)
+template <typename R, typename... A> inline R Call(SlotObject obj, int slot, A... args)
 {
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
+    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(static_cast<const void *>(obj)), args...);
 }
 
 inline uint8_t Byte(const void *p, size_t off)
@@ -44,10 +45,10 @@ inline uint32_t Dword(const void *p, size_t off)
 
 // The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments (scope, id, destination,
 // float destination, a zeroed dword, clear flag, arg 7), the value in ax.
-inline int16_t Read(PrimXObject *self, uint32_t scope, uint32_t id)
+inline int16_t Read(PrimXObject *prim, uint32_t scope, uint32_t id)
 {
-    void *sub = &self->mSecondary;
-    return Call<int16_t>(sub, 7, scope, id, 0u, 0u, 0u, 0u, 0u);
+    void *sub = &prim->mSecondary;
+    return static_cast<int16_t>(As<ifaces::cTSTreeSim>(sub)->ReadOperand(scope, id, nullptr, nullptr, nullptr, 0u, 0u));
 }
 
 // A plain cRZString local, constructed empty and destroyed when the handler leaves.
@@ -78,12 +79,12 @@ struct HeldRef {
         if (mObject) {
             void *old = mObject;
             mObject = nullptr;
-            Call<uint32_t>(old, 2);
+            As<cIGZUnknown>(old)->Release();
         }
     }
     ~HeldRef()
     {
-        if (mObject) Call<uint32_t>(mObject, 2);
+        if (mObject) As<cIGZUnknown>(mObject)->Release();
     }
 };
 

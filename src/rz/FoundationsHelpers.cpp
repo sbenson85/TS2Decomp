@@ -1,7 +1,7 @@
 // The speed-built foundations helpers (/O2 modules): 0x99e700, 0xca4ac0. Declarations: rz/FoundationsHelpers.h.
 #include "rz/FoundationsHelpers.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 
 #include <windows.h>
 
@@ -9,10 +9,10 @@ namespace {
 
 // Release (slot 2) with every exception swallowed: the original's catch (...) is built with /EHa, so it catches SEH
 // exceptions as well as C++ ones. __try needs a function free of C++ objects.
-void ReleaseSwallowingExceptions(void *object)
+void ReleaseSwallowingExceptions(cIGZUnknown *held)
 {
     __try {
-        VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
+        held->Release();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -21,7 +21,7 @@ void ReleaseSwallowingExceptions(void *object)
 
 void ServiceRefHolder::Destroy()
 {
-    if (mObject) ReleaseSwallowingExceptions(mObject);
+    if (mObject) ReleaseSwallowingExceptions(static_cast<cIGZUnknown *>(mObject));
 }
 
 OptionEntryNode **__cdecl FindOptionEntry(OptionEntryNode **out, OptionEntryNode *first, OptionEntryNode *last,

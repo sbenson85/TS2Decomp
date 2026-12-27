@@ -194,7 +194,7 @@ void CapturePass(Blob &o, const Pass &pass)
         std::memcpy(words, &record, sizeof(record));
         // The two pad bytes after the plane mask: the original's growth constructs new records with only the placement's
         // first word set (0xa9d420: 0x1f), so the pad keeps what the heap had; DrawNode writes every other byte.
-        words[offsetof(NodeRecord, mPad0e) / 4] &= 0xffffu;
+        words[offsetof(NodeRecord, mPadAfterPlaneMask) / 4] &= 0xffffu;
         o.insert(o.end(), std::begin(words), std::end(words));
     }
 }

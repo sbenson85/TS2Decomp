@@ -1,3 +1,12 @@
+#include "gz/PadSlots.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscContext.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/TokenObjectInfo.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
 #include "simantics/PrimGenericSimCall.h"
 #include "simantics/PrimGenericSimCallMath.h"
 #include "simantics/PrimGenericSimCallMessage.h"
@@ -5,7 +14,6 @@
 
 #include <cmath>
 
-using primX::Call;
 using gscmath::RectCenter;
 using gscmsg::MessageRef;
 using gscmsg::MessageServer;
@@ -15,24 +23,69 @@ using gscmsg::MessageServer;
 namespace {
 constexpr uint32_t kDefaultResult = 1;
 
+// cITSNeighborhood slot 57 (0x475000): the cITSLotInfo of a lot number (case 34).
+struct NeighborhoodLotView : padslots::PadAfter<cIGZUnknown, 54> {
+    virtual void *GetLot(int32_t id) = 0; // slot 57
+};
+
+// cITSLotInfo slot 12 (0x4c9230): the lot's rectangle in the neighbourhood.
+struct LotInfoBoundsView : padslots::PadAfter<cIGZUnknown, 9> {
+    virtual void GetBounds(int32_t *rect) = 0; // slot 12
+};
+
+// cITSObjectSelector (the object's definition record) in case 45.
+struct SelectorSaveView : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual void Save() = 0;  // slot 3
+    virtual void *GetDefinition() = 0; // slot 4
+};
+struct SelectorCatalogView : padslots::PadAfter<cIGZUnknown, 51> {
+    virtual void *GetCatalogResource() = 0; // slot 54
+};
+// cITSObjectSelector slot 67 really takes no argument: the one declared here is the second argument of the enclosing
+// Save call, which the original pushes first (see case 45).
+struct SelectorFileRefView : padslots::PadAfter<cIGZUnknown, 64> {
+    virtual void *GetSourceFileRef(void *inner) = 0; // slot 67
+};
+
+// cITSCatalogResource (src/ts/cTSCatalogResource.h): Save 0x1f0230, CopyFamilyName 0x1eff00, SetFamilyName 0x1f0670.
+struct CatalogResourceViewThrough4 : padslots::PadAfter<cIGZUnknown, 1> {
+    virtual void Save(void *value) = 0; // slot 4
+};
+struct CatalogResourceViewThrough7 : padslots::PadAfter<CatalogResourceViewThrough4, 2> {
+    virtual void CopyFamilyName(cRZString *text) = 0;  // slot 7
+};
+struct CatalogResourceView : padslots::PadAfter<CatalogResourceViewThrough7, 4> {
+    virtual void SetFamilyName(cRZString *text) = 0; // slot 12
+};
+
+// cITSObjectDefinition slot 3; field 0x29 is the id of the object's catalog string table.
+struct DefinitionFieldView : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual void *GetField(uint32_t id) = 0; // slot 3
+};
+
+// cITSPerson slot 57: the Sim's neighbour id.
+struct PersonSimRowView : padslots::PadAfter<cIGZUnknown, 54> {
+    virtual int16_t GetSimRow() = 0; // slot 57
+};
 } // namespace
 
-// Case 34: argument 2 = the distance between the centres of the rectangles slot 12 of the two objects (found by arguments 0 and 1
-// in the context's slot-6 list, slot 57) fills in, truncated, as an unsigned word; 0x7fff when either object is missing.
+// Case 34: argument 2 = the distance between the centres of the lots in arguments 0 and 1, truncated, as an unsigned word;
+// 0x7fff when either is missing.
 uint32_t GenericSimCall::Case34()
 {
     uint16_t result = 0x7fff;
     const int32_t a = Arg(0);
     const int32_t b = Arg(1);
-    void *const list = ContextSlot(6);
-    void *const first = Call<void *>(list, 57, a);
-    void *const second = Call<void *>(list, 57, b);
+    void *const list = ContextView()->GetLookupList();
+    auto *const lookup = As<NeighborhoodLotView>(list);
+    void *const first = lookup->GetLot(a);
+    void *const second = lookup->GetLot(b);
     if (first && second) {
-        // The rectangles are 16 bytes of ints the callees write (the originals are left uninitialised until then).
+        // The rectangles are 16 bytes of ints the callees write; zero-initialized here for determinism.
         int32_t r1[4] = {};
         int32_t r2[4] = {};
-        Call<void>(first, 12, r1);
-        Call<void>(second, 12, r2);
+        As<LotInfoBoundsView>(first)->GetBounds(r1);
+        As<LotInfoBoundsView>(second)->GetBounds(r2);
         const gscmath::Pair c1 = RectCenter(r1);
         const gscmath::Pair c2 = RectCenter(r2);
         const int32_t dx = c1.x - c2.x;
@@ -44,57 +97,56 @@ uint32_t GenericSimCall::Case34()
     return kDefaultResult;
 }
 
-// Case 45: the stack object (none throws 0xa) and the object for argument 0 (none throws 0xa). A text is filled from the
-// second object's slot-61 object's slot-54 object (slot 7) and handed to the stack object's (slot 12); a few calls on the
-// stack object's slot-61 object chain follow (slot 4 of its slot-54 object with a value built from slots 4, 3, 67), then
-// a message (id 0x93) goes out: value 0 and value 2 (slots 11 and 21) are two words from the context's slot-26 list's slot-39
-// object (its slot-8 object's slot 47, and its slot 57), slot 16 with 1.
+// Case 45: gives the stack object's catalog resource the family name of the one of the object in argument 0 (either missing
+// throws 0xa) and saves the stack object's catalog resource and definition. Then sends message 0x93: data 1 the selected
+// person's object id, data 2 1, data 3 their neighbor number (0 and 0 with nobody selected).
 uint32_t GenericSimCall::Case45()
 {
-    void *const stackObject = StackObject();
-    void *const other = Call<void *>(mL1c, 29, static_cast<int32_t>(Arg(0)));
+    ifaces::cTSObject *const stackObject = StackObject();
+    void *const other = ObjectTable()->FindObject(static_cast<int32_t>(Arg(0)));
     if (!other) Throw(0xa);
 
     primX::Text text;
     {
-        void *const a = Call<void *>(other, 61);
-        void *const b = Call<void *>(a, 54);
-        Call<void>(b, 7, &text.mText);
+        auto *const a = As<ifaces::cTSObject>(other)->GetObjectInfo();
+        void *const b = As<SelectorCatalogView>(a)->GetCatalogResource();
+        As<CatalogResourceView>(b)->CopyFamilyName(&text.mText);
     }
     {
-        void *const a = Call<void *>(stackObject, 61);
-        void *const b = Call<void *>(a, 54);
-        Call<void>(b, 12, &text.mText);
+        auto *const a = stackObject->GetObjectInfo();
+        void *const b = As<SelectorCatalogView>(a)->GetCatalogResource();
+        As<CatalogResourceView>(b)->SetFamilyName(&text.mText);
     }
     {
-        void *const a = Call<void *>(stackObject, 61);
-        void *const t15 = Call<void *>(a, 4);
-        void *const t16 = Call<void *>(stackObject, 61);
-        void *const t17 = Call<void *>(stackObject, 61);
-        void *const t18 = Call<void *>(t17, 54);
-        void *const inner = Call<void *>(t15, 3, 0x29u);
-        void *const value = Call<void *>(t16, 67, inner);
-        Call<void>(t18, 4, value);
+        auto *const a = stackObject->GetObjectInfo();
+        void *const t15 = As<SelectorSaveView>(a)->GetDefinition();
+        auto *const t16 = stackObject->GetObjectInfo();
+        auto *const t17 = stackObject->GetObjectInfo();
+        void *const t18 = As<SelectorCatalogView>(t17)->GetCatalogResource();
+        void *const inner = As<DefinitionFieldView>(t15)->GetField(0x29u);
+        void *const value = As<SelectorFileRefView>(t16)->GetSourceFileRef(inner);
+        As<CatalogResourceView>(t18)->Save(value);
     }
     {
-        void *const a = Call<void *>(stackObject, 61);
-        Call<void>(a, 3);
+        auto *const a = stackObject->GetObjectInfo();
+        As<SelectorSaveView>(a)->Save();
     }
 
     MessageRef msg;
     msg.SetId(0x93);
     int32_t value0 = 0;
     int32_t value2 = 0;
-    void *const holder = Call<void *>(Context(), 26);
-    void *const info = Call<void *>(holder, 39);
+    auto *const objectTable = ContextView()->GetObjectTable();
+    ifaces::cITSPerson *const info = objectTable->GetSelectedPerson();
     if (info) {
-        void *const inner = Call<void *>(info, 8);
-        value0 = Call<int16_t>(inner, 47);
-        value2 = Call<int16_t>(info, 57);
+        ifaces::cTSObject *const inner = info->GetSimObject();
+        value0 = static_cast<int16_t>(inner->GetObjectId());
+        value2 = As<PersonSimRowView>(info)->GetSimRow();
     }
-    Call<void>(msg.mMessage, 11, value0);
-    Call<void>(msg.mMessage, 16, 1u);
-    Call<void>(msg.mMessage, 21, value2);
-    Call<void>(MessageServer(), 3, msg.mMessage);
+    auto *const msgView = As<ifaces::cIGZMessage2Standard>(msg.mMessage);
+    msgView->SetData1(value0);
+    msgView->SetData2(1u);
+    msgView->SetData3(value2);
+    As<ifaces::cIGZMessageServer2>(MessageServer())->MessageSend(msg.mMessage);
     return kDefaultResult;
 }

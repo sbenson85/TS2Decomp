@@ -99,13 +99,18 @@ DIFF_TEST(AllocCounter_Routes, 0)
         // NotCounted: the test's own bookkeeping is left out, nested too.
         difftest::AllocationCounter c;
         void *kept;
+        bool inside[4] = {difftest::InsideNotCounted(), false, false, true};
         {
             difftest::NotCounted outer;
             {
                 difftest::NotCounted inner;
+                inside[1] = difftest::InsideNotCounted();
             }
+            inside[2] = difftest::InsideNotCounted();
             kept = std::malloc(77);
         }
+        inside[3] = difftest::InsideNotCounted();
+        check(!inside[0] && inside[1] && inside[2] && !inside[3], "InsideNotCounted", inside[1], inside[3]);
         void *counted = std::malloc(5);
         check(c.Blocks() == 1 && c.Bytes() == 5 && !c.Allocated(kept), "not counted", c.Blocks(), c.Bytes());
         std::free(counted);

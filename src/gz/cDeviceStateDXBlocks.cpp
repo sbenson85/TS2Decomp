@@ -23,28 +23,13 @@ namespace nGZGraphic4 {
 
 using namespace devstate;
 using namespace devstate_detail;
+using namespace stateblock;
 
 namespace {
 
-uint32_t PtrWord(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-template <class T> T *WordPtr(uint32_t word) { return reinterpret_cast<T *>(static_cast<uintptr_t>(word)); }
-
-uint16_t Half(const uint8_t *p)
-{
-    uint16_t v;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-uint32_t Word(const uint8_t *p)
-{
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-
 // The record's two sections: where the header says they start.
-const uint8_t *SectionA(const cStateBlockDX &block) { return block.mRecord.data() + Half(block.mRecord.data() + 4); }
-const uint8_t *SectionB(const cStateBlockDX &block) { return block.mRecord.data() + Half(block.mRecord.data() + 6); }
+const uint8_t *SectionA(const cStateBlockDX &block) { return block.mRecord.data() + ReadU16(block.mRecord.data() + 4); }
+const uint8_t *SectionB(const cStateBlockDX &block) { return block.mRecord.data() + ReadU16(block.mRecord.data() + 6); }
 
 // A record under construction: the bytes land at `length` (the first section starts after the 8-byte header); with no
 // buffer it only counts.
@@ -65,10 +50,14 @@ struct Writer {
         if (base) std::memcpy(base + length, p, n);
         length += n;
     }
-    // A Direct3D object the record names takes a reference (only when writing).
-    void Hold(uint32_t object)
+    // A Direct3D object the record names: its pointer, and a reference taken (only when writing).
+    void Object(IUnknown *named)
     {
-        if (base && object) WordPtr<IUnknown>(object)->AddRef();
+        if (base) {
+            std::memcpy(base + length, &named, sizeof(named));
+            if (named) named->AddRef();
+        }
+        length += sizeof(named);
     }
     uint8_t *base;
     uint16_t length = 8;
@@ -86,17 +75,17 @@ void StateDelta::Build(uint32_t groups, const DeviceState &defaults, const Devic
         for (uint32_t i = 0; i < 16; ++i) {
             if (wanted.textures[i] == defaults.textures[i]) continue;
             textureMask |= 1u << i;
-            textures[textureCount] = {i, PtrWord(wanted.textures[i])};
+            textures[textureCount] = {i, wanted.textures[i]};
             ++textureCount;
             ++changeCount;
         }
         softwareVertexProcessing = wanted.softwareVertexProcessing != 0;
         vertexShaderChanged = !(wanted.softwareVertexProcessing == defaults.softwareVertexProcessing &&
                                 wanted.vertexShader == defaults.vertexShader);
-        vertexShader = PtrWord(wanted.vertexShader);
+        vertexShader = wanted.vertexShader;
         changeCount += vertexShaderChanged;
         pixelShaderChanged = wanted.pixelShader != defaults.pixelShader;
-        pixelShader = PtrWord(wanted.pixelShader);
+        pixelShader = wanted.pixelShader;
         changeCount += pixelShaderChanged;
         for (uint32_t i = 0; i < 0x59; ++i) {
             if (wanted.renderStates[i] == defaults.renderStates[i]) continue;
@@ -139,18 +128,18 @@ void StateDelta::Build(uint32_t groups, const DeviceState &defaults, const Devic
     }
     if (groups & 2) {
         declarationChanged = wanted.declaration != defaults.declaration;
-        declaration = PtrWord(wanted.declaration);
+        declaration = wanted.declaration;
         changeCount += declarationChanged;
         for (uint32_t i = 0; i < 16; ++i) {
             const StreamSource &w = wanted.streams[i], &d = defaults.streams[i];
             if (w.buffer == d.buffer && w.stride == d.stride && w.offset == d.offset) continue;
             streamMask |= 1u << i;
-            streams[streamCount] = {i, PtrWord(w.buffer), w.stride, w.offset};
+            streams[streamCount] = {i, w.buffer, w.stride, w.offset};
             ++streamCount;
             ++changeCount;
         }
         indicesChanged = wanted.indices != defaults.indices;
-        indices = PtrWord(wanted.indices);
+        indices = wanted.indices;
         changeCount += indicesChanged;
     }
 }
@@ -179,19 +168,16 @@ uint16_t StateDelta::Serialize(uint8_t *buffer) const
         w.U8(textureCount);
         for (uint32_t i = 0; i < textureCount; ++i) {
             w.U8(textures[i].index);
-            w.U32(textures[i].value);
-            w.Hold(textures[i].value);
+            w.Object(textures[i].texture);
         }
         w.U8(vertexShaderChanged);
         if (vertexShaderChanged) {
             w.U8(softwareVertexProcessing);
-            w.U32(vertexShader);
-            w.Hold(vertexShader);
+            w.Object(vertexShader);
         }
         w.U8(pixelShaderChanged);
         if (pixelShaderChanged) {
-            w.U32(pixelShader);
-            w.Hold(pixelShader);
+            w.Object(pixelShader);
         }
         w.U8(renderStateCount);
         for (uint32_t i = 0; i < renderStateCount; ++i) {
@@ -232,21 +218,18 @@ uint16_t StateDelta::Serialize(uint8_t *buffer) const
               static_cast<uint32_t>(indicesChanged) << 24);
         w.U8(declarationChanged);
         if (declarationChanged) {
-            w.U32(declaration);
-            w.Hold(declaration);
+            w.Object(declaration);
         }
         w.U8(streamCount);
         for (uint32_t i = 0; i < streamCount; ++i) {
             w.U8(streams[i].index);
-            w.U32(streams[i].buffer);
-            w.Hold(streams[i].buffer);
+            w.Object(streams[i].buffer);
             w.U32(streams[i].stride);
             w.U32(streams[i].offset);
         }
         w.U8(indicesChanged);
         if (indicesChanged) {
-            w.U32(indices);
-            w.Hold(indices);
+            w.Object(indices);
         }
     }
     if (buffer) {
@@ -261,7 +244,7 @@ uint16_t StateDelta::Serialize(uint8_t *buffer) const
 
 // ---- Slot 10 ----
 
-uint32_t cDeviceStateDX::CreateStateBlock(uint32_t groups, uint32_t out)
+uint32_t cDeviceStateDX::CreateStateBlock(uint32_t groups, cIGZUnknown **out)
 {
     Flush(groups);
     mDelta.Build(groups, mDefaults, mWanted);
@@ -283,7 +266,7 @@ uint32_t cDeviceStateDX::CreateStateBlock(uint32_t groups, uint32_t out)
     } else {
         result = *range.first;
     }
-    *reinterpret_cast<cStateBlockDX **>(static_cast<uintptr_t>(out)) = result;
+    *out = result;
     result->AddRef();
     return block->Release();
 }
@@ -292,7 +275,7 @@ uint32_t cDeviceStateDX::CreateStateBlock(uint32_t groups, uint32_t out)
 
 namespace {
 
-// The change record as words, and the stream changes (+0x70: the mask, the declaration and index flags) as one.
+// The change record as words.
 uint32_t ChangeWord(const ChangeRecord &changes, unsigned i)
 {
     uint32_t v;
@@ -308,32 +291,25 @@ bool StatesPending(const ChangeRecord &changes)
 
 } // namespace
 
-void cDeviceStateDX::ApplyStateBlock(uint32_t blockAddress)
+void cDeviceStateDX::ApplyStateBlock(cIGZUnknown *made)
 {
-    auto *block = reinterpret_cast<cStateBlockDX *>(static_cast<uintptr_t>(blockAddress));
+    auto *block = static_cast<cStateBlockDX *>(made);
     const uint8_t groups = block->mRecord[2];
     if (mPending.Any()) Flush(groups);
 
-    auto streamWord = [this]() {
-        uint32_t v;
-        std::memcpy(&v, reinterpret_cast<uint8_t *>(this) + 0x70, 4);
-        return v;
-    };
-    auto setStreamWord = [this](uint32_t v) { std::memcpy(reinterpret_cast<uint8_t *>(this) + 0x70, &v, 4); };
-
     if (groups & 1) {
-        if (mStateBlock98 != block) {
+        if (mAppliedStatesBlock != block) {
             block->AddRef();
-            if (cStateBlockDX *old = mStateBlock98) {
+            if (cStateBlockDX *old = mAppliedStatesBlock) {
                 // What the old block set and this one may not cover is changed again.
                 const uint8_t *head = SectionA(*old);
                 for (unsigned i = 0; i < sizeof(ChangeRecord) / 4; ++i) {
-                    const uint32_t v = ChangeWord(mChanges, i) | Word(head + i * 4);
+                    const uint32_t v = ChangeWord(mChanges, i) | ReadU32(head + i * 4);
                     std::memcpy(reinterpret_cast<uint8_t *>(&mChanges) + i * 4, &v, 4);
                 }
                 old->Release();
             }
-            mStateBlock98 = block;
+            mAppliedStatesBlock = block;
             ApplyRecordStates();
         } else if (StatesPending(mChanges)) {
             ApplyRecordStates();
@@ -341,18 +317,18 @@ void cDeviceStateDX::ApplyStateBlock(uint32_t blockAddress)
         if (StatesPending(mChanges)) RestoreChangedStates();
     }
     if (groups & 2) {
-        if (mStateBlock9c != block) {
+        if (mAppliedStreamsBlock != block) {
             block->AddRef();
-            if (cStateBlockDX *old = mStateBlock9c) {
-                setStreamWord(streamWord() | Word(SectionB(*old)));
+            if (cStateBlockDX *old = mAppliedStreamsBlock) {
+                SetStreamChangeWord(StreamChangeWord() | ReadU32(SectionB(*old)));
                 old->Release();
             }
-            mStateBlock9c = block;
+            mAppliedStreamsBlock = block;
             ApplyRecordStreams();
-            if (streamWord() != 0) RestoreChangedStreams();
-        } else if (streamWord() != 0) {
+            if (StreamChangeWord() != 0) RestoreChangedStreams();
+        } else if (StreamChangeWord() != 0) {
             ApplyRecordStreams();
-            if (streamWord() != 0) RestoreChangedStreams();
+            if (StreamChangeWord() != 0) RestoreChangedStreams();
         }
     }
     ++mChangeCount;
@@ -362,7 +338,7 @@ void cDeviceStateDX::ApplyStateBlock(uint32_t blockAddress)
 // where it differs from the wanted state.
 void cDeviceStateDX::ApplyRecordStates()
 {
-    const uint8_t *head = SectionA(*mStateBlock98);
+    const uint8_t *head = SectionA(*mAppliedStatesBlock);
     ChangeRecord covered;
     std::memcpy(&covered, head, sizeof(covered));
     for (unsigned i = 0; i < 3; ++i) mChanges.renderStates[i] &= ~covered.renderStates[i];
@@ -371,37 +347,39 @@ void cDeviceStateDX::ApplyRecordStates()
     mChanges.misc &= static_cast<uint8_t>(~covered.misc);
 
     const uint8_t *p = head + sizeof(ChangeRecord);
-    for (uint8_t n = *p++; n != 0; --n, p += 5) {
-        const uint32_t index = p[0], value = Word(p + 1);
-        if (PtrWord(mWanted.textures[index]) == value) continue;
-        mWanted.textures[index] = WordPtr<IDirect3DBaseTexture9>(value);
-        Report(mD3D->SetTexture(index, mWanted.textures[index]), 0xcbb);
+    for (uint8_t n = *p++; n != 0; --n, p += 1 + kObjectBytes) {
+        const uint32_t index = p[0];
+        IDirect3DBaseTexture9 *const texture = ReadObject<IDirect3DBaseTexture9>(p + 1);
+        if (mWanted.textures[index] == texture) continue;
+        mWanted.textures[index] = texture;
+        Report(mD3D->SetTexture(index, mWanted.textures[index]), 3259);
     }
     if (*p++ != 0) {
-        const uint32_t software = *p++, shader = Word(p);
-        p += 4;
+        const uint32_t software = *p++;
+        IDirect3DVertexShader9 *const shader = ReadObject<IDirect3DVertexShader9>(p);
+        p += kObjectBytes;
         if (mWanted.softwareVertexProcessing != software) {
             mWanted.softwareVertexProcessing = software;
-            Report(mD3D->SetSoftwareVertexProcessing(software), 0xcc9);
+            Report(mD3D->SetSoftwareVertexProcessing(software), 3273);
         }
-        if (PtrWord(mWanted.vertexShader) != shader) {
-            mWanted.vertexShader = WordPtr<IDirect3DVertexShader9>(shader);
-            Report(mD3D->SetVertexShader(mWanted.vertexShader), 0xccf);
+        if (mWanted.vertexShader != shader) {
+            mWanted.vertexShader = shader;
+            Report(mD3D->SetVertexShader(mWanted.vertexShader), 3279);
         }
     }
     if (*p++ != 0) {
-        const uint32_t shader = Word(p);
-        p += 4;
-        if (PtrWord(mWanted.pixelShader) != shader) {
-            mWanted.pixelShader = WordPtr<IDirect3DPixelShader9>(shader);
-            Report(mD3D->SetPixelShader(mWanted.pixelShader), 0xcdb);
+        IDirect3DPixelShader9 *const shader = ReadObject<IDirect3DPixelShader9>(p);
+        p += kObjectBytes;
+        if (mWanted.pixelShader != shader) {
+            mWanted.pixelShader = shader;
+            Report(mD3D->SetPixelShader(mWanted.pixelShader), 3291);
         }
     }
     for (uint8_t n = *p++; n != 0; --n, p += 5) {
-        const uint32_t index = p[0], value = Word(p + 1);
+        const uint32_t index = p[0], value = ReadU32(p + 1);
         if (mWanted.renderStates[index] == value) continue;
         mWanted.renderStates[index] = value;
-        Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(RenderStateMap()[index]), value), 0xce9);
+        Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(RenderStateMap()[index]), value), 3305);
     }
     for (uint8_t stages = *p++; stages != 0; --stages) {
         const uint32_t stage = p[0], entries = p[1];
@@ -409,11 +387,11 @@ void cDeviceStateDX::ApplyRecordStates()
         mChanges.stageStates[stage] &= ~covered.stageStates[stage];
         if (mChanges.stageStates[stage] == 0) mChanges.stages &= static_cast<uint16_t>(~(1u << (stage & 31)));
         for (uint32_t k = 0; k < entries; ++k, p += 5) {
-            const uint32_t index = p[0], value = Word(p + 1);
+            const uint32_t index = p[0], value = ReadU32(p + 1);
             if (mWanted.stageStates[stage][index] == value) continue;
             mWanted.stageStates[stage][index] = value;
             Report(mD3D->SetTextureStageState(stage, static_cast<D3DTEXTURESTAGESTATETYPE>(StageStateMap()[index]), value),
-                   0xd01);
+                   3329);
         }
     }
     for (uint8_t samplers = *p++; samplers != 0; --samplers) {
@@ -422,10 +400,10 @@ void cDeviceStateDX::ApplyRecordStates()
         mChanges.samplerStates[sampler] &= static_cast<uint16_t>(~covered.samplerStates[sampler]);
         if (mChanges.samplerStates[sampler] == 0) mChanges.samplers &= static_cast<uint16_t>(~(1u << (sampler & 31)));
         for (uint32_t k = 0; k < entries; ++k, p += 5) {
-            const uint32_t index = p[0], value = Word(p + 1);
+            const uint32_t index = p[0], value = ReadU32(p + 1);
             if (mWanted.samplerStates[sampler][index] == value) continue;
             mWanted.samplerStates[sampler][index] = value;
-            Report(mD3D->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(SamplerStateMap()[index]), value), 0xd1d);
+            Report(mD3D->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(SamplerStateMap()[index]), value), 3357);
         }
     }
     for (uint8_t n = *p++; n != 0; --n, p += 1 + sizeof(D3DMATRIX)) {
@@ -435,49 +413,48 @@ void cDeviceStateDX::ApplyRecordStates()
         if (CopyWords(&mWanted.textureTransforms[index], matrix, 16))
             Report(mD3D->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + index),
                                       &mWanted.textureTransforms[index]),
-                   0xd2c);
+                   3372);
     }
     if (*p++ != 0) {
         uint32_t material[sizeof(D3DMATERIAL9) / 4];
         std::memcpy(material, p, sizeof(material));
         if (CopyWords(&mWanted.material, material, sizeof(material) / 4))
-            Report(mD3D->SetMaterial(&mWanted.material), 0xd38);
+            Report(mD3D->SetMaterial(&mWanted.material), 3384);
     }
 }
 
 // The held block's second section: the declaration, the streams and the indices.
 void cDeviceStateDX::ApplyRecordStreams()
 {
-    const uint8_t *head = SectionB(*mStateBlock9c);
-    const uint32_t covered = Word(head);
-    uint32_t changes;
-    std::memcpy(&changes, reinterpret_cast<uint8_t *>(this) + 0x70, 4);
-    changes &= ~covered;
-    std::memcpy(reinterpret_cast<uint8_t *>(this) + 0x70, &changes, 4);
+    const uint8_t *head = SectionB(*mAppliedStreamsBlock);
+    const uint32_t covered = ReadU32(head);
+    SetStreamChangeWord(StreamChangeWord() & ~covered);
 
     const uint8_t *p = head + 4;
     if (*p++ != 0) {
-        const uint32_t declaration = Word(p);
-        p += 4;
-        if (PtrWord(mWanted.declaration) != declaration) {
-            mWanted.declaration = WordPtr<IDirect3DVertexDeclaration9>(declaration);
-            Report(mD3D->SetVertexDeclaration(mWanted.declaration), 0xd4e);
+        IDirect3DVertexDeclaration9 *const declaration = ReadObject<IDirect3DVertexDeclaration9>(p);
+        p += kObjectBytes;
+        if (mWanted.declaration != declaration) {
+            mWanted.declaration = declaration;
+            Report(mD3D->SetVertexDeclaration(mWanted.declaration), 3406);
         }
     }
-    for (uint8_t n = *p++; n != 0; --n, p += 13) {
-        const uint32_t index = p[0], buffer = Word(p + 1), stride = Word(p + 5), offset = Word(p + 9);
+    for (uint8_t n = *p++; n != 0; --n, p += 1 + kObjectBytes + 8) {
+        const uint32_t index = p[0];
+        IDirect3DVertexBuffer9 *const buffer = ReadObject<IDirect3DVertexBuffer9>(p + 1);
+        const uint32_t stride = ReadU32(p + 1 + kObjectBytes), offset = ReadU32(p + 5 + kObjectBytes);
         StreamSource &stream = mWanted.streams[index];
-        if (PtrWord(stream.buffer) == buffer && stream.stride == stride && stream.offset == offset) continue;
-        stream.buffer = WordPtr<IDirect3DVertexBuffer9>(buffer);
+        if (stream.buffer == buffer && stream.stride == stride && stream.offset == offset) continue;
+        stream.buffer = buffer;
         stream.stride = stride;
         stream.offset = offset;
-        Report(mD3D->SetStreamSource(index, stream.buffer, offset, stride), 0xd62);
+        Report(mD3D->SetStreamSource(index, stream.buffer, offset, stride), 3426);
     }
     if (*p++ != 0) {
-        const uint32_t indices = Word(p);
-        if (PtrWord(mWanted.indices) != indices) {
-            mWanted.indices = WordPtr<IDirect3DIndexBuffer9>(indices);
-            Report(mD3D->SetIndices(mWanted.indices), 0xd6e);
+        IDirect3DIndexBuffer9 *const indices = ReadObject<IDirect3DIndexBuffer9>(p);
+        if (mWanted.indices != indices) {
+            mWanted.indices = indices;
+            Report(mD3D->SetIndices(mWanted.indices), 3438);
         }
     }
 }
@@ -491,7 +468,7 @@ void cDeviceStateDX::RestoreChangedStates()
         for (uint32_t i = 0; i < 16; ++i) {
             if (!(mChanges.textures & (1u << i)) || !mWanted.textures[i]) continue;
             mWanted.textures[i] = nullptr;
-            Report(mD3D->SetTexture(i, nullptr), 0xd85);
+            Report(mD3D->SetTexture(i, nullptr), 3461);
         }
         mChanges.textures = 0;
     }
@@ -501,7 +478,7 @@ void cDeviceStateDX::RestoreChangedStates()
                 continue;
             mWanted.renderStates[i] = mDefaults.renderStates[i];
             Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(RenderStateMap()[i]), mWanted.renderStates[i]),
-                   0xda7);
+                   3495);
         }
         mChanges.renderStates[0] = mChanges.renderStates[1] = mChanges.renderStates[2] = 0;
     }
@@ -517,7 +494,7 @@ void cDeviceStateDX::RestoreChangedStates()
                 mWanted.stageStates[stage][k] = mDefaults.stageStates[stage][k];
                 Report(mD3D->SetTextureStageState(stage, static_cast<D3DTEXTURESTAGESTATETYPE>(StageStateMap()[k]),
                                                   mWanted.stageStates[stage][k]),
-                       0xdcf);
+                       3535);
             }
             mChanges.stageStates[stage] = 0;
         }
@@ -533,7 +510,7 @@ void cDeviceStateDX::RestoreChangedStates()
                 mWanted.samplerStates[sampler][k] = mDefaults.samplerStates[sampler][k];
                 Report(mD3D->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(SamplerStateMap()[k]),
                                              mWanted.samplerStates[sampler][k]),
-                       0xdf9);
+                       3577);
             }
             mChanges.samplerStates[sampler] = 0;
         }
@@ -543,26 +520,26 @@ void cDeviceStateDX::RestoreChangedStates()
             if (!(mChanges.transforms & (1u << t))) continue;
             if (CopyWords(&mWanted.textureTransforms[t], &mDefaults.textureTransforms[t], 16))
                 Report(mD3D->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + t), &mWanted.textureTransforms[t]),
-                       0xe17);
+                       3607);
         }
         mChanges.transforms = 0;
     }
     if (mChanges.misc & ChangeRecord::kMaterial) {
         if (CopyWords(&mWanted.material, &mDefaults.material, sizeof(D3DMATERIAL9) / 4))
-            Report(mD3D->SetMaterial(&mWanted.material), 0xe26);
+            Report(mD3D->SetMaterial(&mWanted.material), 3622);
     }
     if ((mChanges.misc & ChangeRecord::kSoftwareVertexProcessing) &&
         mWanted.softwareVertexProcessing != mDefaults.softwareVertexProcessing) {
         mWanted.softwareVertexProcessing = mDefaults.softwareVertexProcessing;
-        Report(mD3D->SetSoftwareVertexProcessing(mWanted.softwareVertexProcessing), 0xe2e);
+        Report(mD3D->SetSoftwareVertexProcessing(mWanted.softwareVertexProcessing), 3630);
     }
     if ((mChanges.misc & ChangeRecord::kVertexShader) && mWanted.vertexShader != nullptr) {
         mWanted.vertexShader = nullptr;
-        Report(mD3D->SetVertexShader(nullptr), 0xe36);
+        Report(mD3D->SetVertexShader(nullptr), 3638);
     }
     if ((mChanges.misc & ChangeRecord::kPixelShader) && mWanted.pixelShader != nullptr) {
         mWanted.pixelShader = nullptr;
-        Report(mD3D->SetPixelShader(nullptr), 0xe3e);
+        Report(mD3D->SetPixelShader(nullptr), 3646);
     }
     mChanges.misc = 0;
 }
@@ -572,7 +549,7 @@ void cDeviceStateDX::RestoreChangedStreams()
 {
     if (mDeclarationChanged != 0 && mWanted.declaration != nullptr) {
         mWanted.declaration = nullptr;
-        Report(mD3D->SetVertexDeclaration(nullptr), 0xe4b);
+        Report(mD3D->SetVertexDeclaration(nullptr), 3659);
     }
     for (uint32_t i = 0; i < 16; ++i) {
         if (!(mStreamChanges & (1u << i))) continue;
@@ -581,14 +558,13 @@ void cDeviceStateDX::RestoreChangedStreams()
         stream.buffer = nullptr;
         stream.stride = 0;
         stream.offset = 0;
-        Report(mD3D->SetStreamSource(i, nullptr, 0, 0), 0xe65);
+        Report(mD3D->SetStreamSource(i, nullptr, 0, 0), 3685);
     }
     if (mIndicesChanged != 0 && mWanted.indices != nullptr) {
         mWanted.indices = nullptr;
-        Report(mD3D->SetIndices(nullptr), 0xe72);
+        Report(mD3D->SetIndices(nullptr), 3698);
     }
-    const uint32_t none = 0;
-    std::memcpy(reinterpret_cast<uint8_t *>(this) + 0x70, &none, 4);
+    SetStreamChangeWord(0);
 }
 
 } // namespace nGZGraphic4

@@ -6,8 +6,7 @@
 // (the harness traps every import otherwise): the fakes log what they are asked (arguments, and for the RAS calls the
 // fields of the records the code builds) and answer from a scripted world. rasapi32 itself is a fake module: the fake
 // GetProcAddress hands out the fake RAS functions (some left out by the script). The CRT's _time64 (the image's 0x82fbf6 and
-// ours) is stood in on both sides (the three-second waits after a hang-up spin on it), and the two socket constructors
-// the manager calls (0x9998e2 / 0x999970, not ours yet) are code patches making fake sockets that log their AddRef.
+// ours) is stood in on both sides (the three-second waits after a hang-up spin on it).
 //
 // Sequences: random steps on every slot of every face; the world's answers are re-scripted before each step; after each
 // step a snapshot of the object (the service fields, the Winsock state, the dial flags, the dial target, the RAS table) and
@@ -35,6 +34,7 @@
 
 #include "rz/RZMemory.h"
 #include "rz/cRZNetManager.h"
+#include "rz/cRZNetSocket.h"
 #include "rz/cRZString.h"
 #include "gz/cIGZMessage2Standard.h"
 
@@ -140,7 +140,6 @@ struct World {
     uint32_t clockMode = 0;
     uint32_t clockCalls = 0;
     // the objects
-    void *lastSocket = nullptr;
     void *object = nullptr;
 };
 World gWorld;
@@ -473,31 +472,11 @@ __time64_t __cdecl StandTime64(__time64_t *out)
     return t;
 }
 
-// The sockets: a block with its vtable at +0 and +4 whose slot 1 (AddRef) logs.
-uint32_t __fastcall SocketAddRef(void *self, void *)
-{
-    difftest::NotCounted nc;
-    Note("socket.AddRef", (static_cast<uint8_t *>(self) - static_cast<uint8_t *>(gWorld.lastSocket)) == 4 ? 1u : 0u);
-    return 1;
-}
-void *gSocketVTable[3] = {nullptr, reinterpret_cast<void *>(&SocketAddRef), nullptr};
-template <uint32_t Kind> void *__fastcall StandSocketCtor(void *self, void *)
-{
-    difftest::NotCounted nc;
-    Note("socket.ctor", {Kind, static_cast<uint32_t>(_msize(self))}); // the block's size: what the manager asked for
-    static_cast<void **>(self)[0] = gSocketVTable;
-    static_cast<void **>(self)[1] = gSocketVTable;
-    gWorld.lastSocket = self;
-    return self;
-}
-
 // The game's global allocator is unconstructed in the harness: both sides' messages come from the process heap.
 void *__cdecl StandMalloc(uint32_t bytes) { return ::operator new(bytes); }
 void __cdecl StandFree(void *block) { ::operator delete(block); }
 
 struct StandIns {
-    shape::CodePatch datagram{0x9998e2, reinterpret_cast<void *>(&StandSocketCtor<1>)};
-    shape::CodePatch stream{0x999970, reinterpret_cast<void *>(&StandSocketCtor<2>)};
     shape::StandIn time{0x82fbf6, &::_time64, &StandTime64};
     shape::StandIn malloc{0x1be3b0, &RZMemory::Malloc, &StandMalloc};
     shape::StandIn free{0x1be3a1, &RZMemory::Free, &StandFree};
@@ -700,7 +679,7 @@ void Snap(void *m)
     const Manager *x = static_cast<const Manager *>(m);
     Note("service", {U32At(b, 0xc), U32At(b, 0x10), U32At(b, 0x14), U32At(b, 0x18), b[0x1c], U32At(b, 0x20)});
     Note("winsock", {x->mStarted ? 1u : 0u, x->mLastError, x->mVersionMajor, x->mVersionMinor, BytesHash(b + 0x2c, 0x190)});
-    Note("flags", {x->mFlag1c0, x->mRasOnly ? 1u : 0u, x->mDialing ? 1u : 0u, drawfx::Norm(P(x->mDialTarget))});
+    Note("flags", {x->mUnused1C0, x->mRasOnly ? 1u : 0u, x->mDialing ? 1u : 0u, drawfx::Norm(P(x->mDialTarget))});
     Note("target", uint32_t(gTarget.refs));
     void *global = *GameAddress<void *>(kManagerGlobal);
     Note("global", global == nullptr ? 0u : global == m ? 1u : 2u);
@@ -753,11 +732,17 @@ void Apply(void *m, const Step &st)
         });
         break;
     case kCreateSocket: {
-        gWorld.lastSocket = nullptr;
+        // Real sockets on both sides (their own tests: rz_net_socket.cpp): the socket face, counted once. Never initialised, they
+        // call nothing when they are released.
         const uint32_t a[1] = {st.b % 4};
-        void *face = reinterpret_cast<void *>(uintptr_t(Call(m, 0, 10, 1, a)));
-        Note("CreateSocket", face ? uint32_t(static_cast<uint8_t *>(face) - static_cast<uint8_t *>(gWorld.lastSocket)) : 0xffffffffu);
-        ::operator delete(gWorld.lastSocket);
+        auto *const socket = reinterpret_cast<cRZNetSocket *>(uintptr_t(Call(m, 0, 10, 1, a)));
+        if (!socket) {
+            Note("CreateSocket", 0);
+            break;
+        }
+        void *block = reinterpret_cast<uint8_t *>(socket) - 4;
+        Note("CreateSocket", {uint32_t(_msize(block)), socket->mRefCount, uint32_t(socket->mType)});
+        Note("socket.Release", Call(socket, 0, 2, 0, nullptr));
         break;
     }
     case kIsAutodial: Note("IsAutodialEnabled", Call(m, 0, 11, 0, nullptr) & 0xff); break;

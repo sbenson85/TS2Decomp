@@ -1,6 +1,7 @@
 // Differential tests for the lane S SimAntics primitive handlers (src/simantics/PrimS.h): opcodes 0x31 and 0x7c and the
 // helper 0x5a9f00. Framework: tests/simantics_prims_s.h.
 #include "simantics_prims_s.h"
+#include "scoped_restore.h"
 
 namespace {
 
@@ -28,8 +29,8 @@ uint32_t __fastcall Slot34(void *self, void *, uint32_t a1, uint32_t a2, const u
 
 DIFF_TEST(PrimS_ResolveEntityId, 0x5a9f00)
 {
-    gSavedSingleton = *GameAddress<void *>(0x10cc288);
-    gBeforeRun = SetSingleton;
+    const ScopedRestore singleton(GameAddress<void *>(0x10cc288), sizeof(void *));
+    const ScopedBeforeRun beforeRun(gBeforeRun, SetSingleton);
     auto original = ctx.Original<int16_t(__cdecl *)(int16_t, uint8_t)>(0x5a9f00);
     auto build = [](World &w, uint32_t seed) {
         std::mt19937 r(seed * 2654435761u + 91);
@@ -55,8 +56,6 @@ DIFF_TEST(PrimS_ResolveEntityId, 0x5a9f00)
             return static_cast<uint32_t>(static_cast<uint16_t>(ResolveEntityId(id, b[6])));
         },
         st);
-    gBeforeRun = nullptr;
-    *GameAddress<void *>(0x10cc288) = gSavedSingleton;
     if (st.throws < 500 || st.returns < 20000) ctx.Fail("coverage: %u throws, %u returns", st.throws, st.returns);
 }
 
@@ -111,12 +110,10 @@ void Build7C(World &w, uint32_t seed)
 
 DIFF_TEST(PrimS_Prim7C, 0x5a8b30)
 {
-    gSavedSingleton = *GameAddress<void *>(0x10cc288);
-    gBeforeRun = [](World &w) { SetSingleton(w); gReadPos = 0; };
+    const ScopedRestore singleton(GameAddress<void *>(0x10cc288), sizeof(void *));
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &w) { SetSingleton(w); gReadPos = 0; });
     Stats st = RunHandler(ctx, "Prim7C", 0x5a8b30, 60000, Build7C,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return Self(o)->Prim7C(f, p); });
-    gBeforeRun = nullptr;
-    *GameAddress<void *>(0x10cc288) = gSavedSingleton;
     if (st.throws < 3000 || st.byRet[0] < 3000 || st.byRet[1] < 3000) ctx.Fail("coverage: %u throws, %u/%u", st.throws, st.byRet[0], st.byRet[1]);
 }
 

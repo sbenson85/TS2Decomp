@@ -58,6 +58,7 @@
 #include "gz/TextureSupportDX.h"
 #include "gz/cDeviceStateDX.h"
 #include "gz/cStateBlockDX.h"
+#include "misc/UtilitiesC.h" // AffineTransform3
 #include "rz/RZFixedAllocator.h"
 #include "rz/StaticGetters.h"
 
@@ -70,6 +71,8 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "vt_pairs.h"
+#include <optional>
 
 namespace {
 
@@ -114,7 +117,7 @@ constexpr drawfx::Iface kEngine{"engine object", 41, kEngineSlots};
 constexpr uint32_t kTextureId = 0x0998dbd2, kVertexShaderId = 0x09b1b574, kPixelShaderId = 0xcc433307,
                    kDeclarationId = 0x8b448b4c, kVertexBufferId = 0x0998d7e9, kIndexBufferId = 0x4998d917,
                    kSurfaceId = 0x4a5a7223;
-void *const kDeviceEnum = reinterpret_cast<void *>(uintptr_t(0x5e5e0040));
+cIGZUnknown *const kDeviceEnum = reinterpret_cast<cIGZUnknown *>(uintptr_t(0x5e5e0040)); // never called
 
 // Lane OV: the device enumeration Reset asks for the limits of the vertex processing mode (cIDeviceEnum slot 21,
 // GetLimit(index): a word of the table the case programs).
@@ -306,12 +309,11 @@ void Seed(std::mt19937 &gen)
     cDeviceStateDX *s = cDeviceStateDXAdapters::Construct(gB, nullptr, reinterpret_cast<nGZGraphic4::cDeviceDX *>(&gOwner),
                                                           kDeviceEnum);
     s->mD3D = reinterpret_cast<IDirect3DDevice9 *>(&gDevice);
-    s->mDeviceEnum = &gEnum;
+    s->mDeviceEnum = reinterpret_cast<cIGZUnknown *>(&gEnum); // a fake
     s->mRefCount = 2 + gen() % 3;
     s->mDefaultsBuilt = static_cast<uint8_t>(gen());
     s->mHardwareVertexProcessing = static_cast<uint8_t>(gen() % 2);
     s->mRenderTargetCount = static_cast<uint8_t>(gen() % 5);
-    s->mPad17 = static_cast<uint8_t>(gen());
     s->mChangeCount = gen() % 1000;
     auto *changes = reinterpret_cast<uint8_t *>(&s->mChanges);
     for (size_t i = 0; i < sizeof(s->mChanges); ++i) changes[i] = gen() % 2 ? 0 : static_cast<uint8_t>(gen());
@@ -397,10 +399,10 @@ void Seed(std::mt19937 &gen)
     s->mSentScissor = {LONG(gen() % 4), LONG(gen() % 4), LONG(gen() % 64), LONG(gen() % 64)};
     s->mSentScissorEnable = gen() % 3;
     auto held = [&](unsigned i) { return gen() % 3 == 0 ? nullptr : reinterpret_cast<cIGZUnknown *>(&gHeld[i]); };
-    s->mHeld9a14 = held(0);
-    s->mHeld9a18 = held(1);
-    s->mStateBlock98 = reinterpret_cast<nGZGraphic4::cStateBlockDX *>(held(2)); // fakes: only released
-    s->mStateBlock9c = reinterpret_cast<nGZGraphic4::cStateBlockDX *>(held(3));
+    s->mValidationVertices = reinterpret_cast<nGZGraphic4::cIStaticVertexArray *>(held(0)); // fakes
+    s->mValidationIndices = reinterpret_cast<nGZGraphic4::cIStaticVertexArray *>(held(1));
+    s->mAppliedStatesBlock = reinterpret_cast<nGZGraphic4::cStateBlockDX *>(held(2)); // fakes: only released
+    s->mAppliedStreamsBlock = reinterpret_cast<nGZGraphic4::cStateBlockDX *>(held(3));
 
     std::memcpy(gA + 4, gB + 4, kSize - 4);
     *reinterpret_cast<void **>(gA) = GameAddress<void>(cDeviceStateDX::kOriginalVTable);
@@ -510,9 +512,11 @@ void MakeCommand(uint8_t *cmd, const uint32_t *r)
     case 24: for (unsigned k = 0; k < 3; ++k) putb(8 + k, under(8)); break;
     case 25:
         put32(8, under(8));
-        for (size_t at : {0xcu, 0xeu, 0xfu, 0x10u, 0x12u, 0x13u, 0x14u}) putb(at, under(16) << 4 | under(6));
-        putb(0xd, under(20));
-        putb(0x11, under(20));
+        // The operation table has 24 entries (the last four: bump map with luminance, dot product, multiply-add, lerp:
+        // D3DTOP 0x17..0x1a) and the argument table 6 with a zero after them; both pools cover the whole of each.
+        for (size_t at : {0xcu, 0xeu, 0xfu, 0x10u, 0x12u, 0x13u, 0x14u}) putb(at, under(16) << 4 | under(7));
+        putb(0xd, under(24));
+        putb(0x11, under(24));
         break;
     case 26: put32(8, next()); break;
     case 28: put32(8, under(16)); for (unsigned k = 0; k < 3; ++k) putb(0xc + k, under(6)); break;
@@ -625,7 +629,7 @@ uint32_t Run(unsigned op, const uint32_t *r, bool ours)
     }
     case kSetWorld: {
         const void *t = gWorlds[r[0] % 3];
-        ours ? i->SetWorld(t) : Orig(0x17ecf0, raw, t);
+        ours ? i->SetWorld(static_cast<const AffineTransform3 *>(t)) : Orig(0x17ecf0, raw, t);
         break;
     }
     case kGetChangeCount: Note("changes", ours ? i->GetChangeCount() : Orig<uint32_t>(0x148ba0, raw)); break;
@@ -775,7 +779,7 @@ uint32_t Run(unsigned op, const uint32_t *r, bool ours)
         MakeCommand(command, r);
         const uint32_t address = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(command));
         if (!ours) ++gCommandRuns[command[4]];
-        ours ? i->ApplyStateCommand(address) : Orig(0x17fd40, raw, address);
+        ours ? i->ApplyStateCommand(command) : Orig(0x17fd40, raw, address);
         break;
     }
     case kReset: {
@@ -921,7 +925,7 @@ DIFF_TEST(cDeviceStateDX_Construct, 0x17c490)
         std::memcpy(gB, gA, kSize);
         for (uint8_t &m : gMapsBefore) m = static_cast<uint8_t>(gen());
         auto *owner = reinterpret_cast<nGZGraphic4::cDeviceDX *>(uintptr_t(0x0de00000u + gen() % 0x1000 * 4));
-        void *deviceEnum = reinterpret_cast<void *>(uintptr_t(gen()));
+        auto *deviceEnum = reinterpret_cast<cIGZUnknown *>(uintptr_t(gen())); // never called
 
         LoadMaps(gMapsBefore);
         Fresh(gA);
@@ -1158,17 +1162,16 @@ void RunBlockStep(unsigned op, const uint32_t *r, bool ours, std::vector<BlockRe
     case kBCreate: {
         static const uint32_t kGroups[] = {3, 3, 3, 1, 2, 1, 2, 0, 5, 10, 0x17, 0x7f};
         const uint32_t groups = kGroups[r[1] % 12];
-        uint32_t out = 0xdeadbeef;
-        const uint32_t address = PW(&out);
-        const uint32_t result = ours ? i->CreateStateBlock(groups, address) : Orig<uint32_t>(0x17cc00, raw, groups, address);
+        cIGZUnknown *out = reinterpret_cast<cIGZUnknown *>(uintptr_t(0xdeadbeef));
+        const uint32_t result = ours ? i->CreateStateBlock(groups, &out) : Orig<uint32_t>(0x17cc00, raw, groups, PW(&out));
         Note("create", result);
-        drawfx::Note("created", out);
+        drawfx::Note("created", PW(out));
         if (!ours) {
             ++seen->made;
             seen->dup += result == 0;
             seen->group[groups & 7] += 1;
         }
-        refs.push_back({reinterpret_cast<cStateBlockDX *>(uintptr_t(out)), false, 0});
+        refs.push_back({static_cast<cStateBlockDX *>(out), false, 0});
         break;
     }
     case kBApply: {
@@ -1182,7 +1185,7 @@ void RunBlockStep(unsigned op, const uint32_t *r, bool ours, std::vector<BlockRe
             if (flags & 1) (h98 == 0 ? seen->first98 : h98 == PW(b) ? seen->same98 : seen->switched98) += 1;
             if (flags & 2) (h9c == 0 ? seen->first9c : h9c == PW(b) ? seen->same9c : seen->switched9c) += 1;
         }
-        ours ? i->ApplyStateBlock(PW(b)) : Orig(0x17fc00, raw, PW(b));
+        ours ? i->ApplyStateBlock(b) : Orig(0x17fc00, raw, PW(b));
         break;
     }
     case kBSetter: Run(kSetters[r[0] % (sizeof(kSetters) / sizeof(kSetters[0]))], r + 1, ours); break;
@@ -1265,7 +1268,7 @@ void BlockSeed(std::mt19937 &gen, unsigned mode, bool forceSame = false)
     const bool sameBuffer = gen() % 4 == 0 || forceSame;
     for (uint8_t *raw : {gA, gB}) {
         cDeviceStateDX *s = Obj(raw);
-        s->mStateBlock98 = s->mStateBlock9c = nullptr;
+        s->mAppliedStatesBlock = s->mAppliedStreamsBlock = nullptr;
         s->mChanges.renderStates[2] &= 0x1ffffff;
         s->mChanges.stages &= 0xff;
         for (uint32_t &w : s->mChanges.stageStates) w &= 0x3ffff;
@@ -1736,7 +1739,7 @@ bool __cdecl StandCubeSupported(void *texture) { return SupportedFor("cube forma
 void __cdecl ReportHook(cRZStd *self, const char *category, uint32_t number, const char *format, void *value)
 {
     const bool argument = format && std::strchr(format, '%');
-    drawfx::Note("report", {self->mFlags, self->mFirst, self->mSecond, drawfx::P(category), number, drawfx::P(format),
+    drawfx::Note("report", {self->mFlags, drawfx::P(self->mFile), self->mLine, drawfx::P(category), number, drawfx::P(format),
                             argument ? drawfx::Norm(drawfx::P(value)) : 0u});
 }
 
@@ -1852,8 +1855,8 @@ void SeedValidate(std::mt19937 &gen, bool biased)
     }
     for (bool &v : gVal.surfValid) v = gen() % 4 != 0;
     auto held = [&](unsigned i) { return gen() % 4 == 0 ? nullptr : reinterpret_cast<cIGZUnknown *>(&gHB[i]); };
-    s->mHeld9a14 = held(0);
-    s->mHeld9a18 = held(1);
+    s->mValidationVertices = reinterpret_cast<nGZGraphic4::cIStaticVertexArray *>(held(0)); // fakes
+    s->mValidationIndices = reinterpret_cast<nGZGraphic4::cIStaticVertexArray *>(held(1));
     if (biased) {
         ds::DeviceState &w = s->mWanted;
         if (gen() % 10 < 7) w.vertexShader = nullptr;
@@ -1944,12 +1947,14 @@ unsigned CountNotes(const drawfx::Log &log, const char *label)
 struct ValidateStage {
     shape::StandIn framework, texture, cube;
     explicit ValidateStage(difftest::Context &ctx)
-        : framework(0x1ae18d, &::GetDirectorFrameworkObject, &StandFramework),
+        : framework(0x1ae18d, &::GZCOM, &StandFramework),
           texture(0x18c7f0, &nGZGraphic4::TextureFilterSupported, &StandTextureSupported),
           cube(0x18df30, &nGZGraphic4::CubeTextureFilterSupported, &StandCubeSupported)
     {
         *ctx.image.At<void *>(cRZStd::kVTable + 8) = reinterpret_cast<void *>(&ReportHook);
+        ourSlot.emplace(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), std::initializer_list<unsigned>{2});
     }
+    std::optional<vtpair::MirrorSlots> ourSlot; // our cRZStd objects reach the same slot 2 through our table
 };
 
 // A command for slot 29 of a type (byte +4), the fields drawn from small pools.

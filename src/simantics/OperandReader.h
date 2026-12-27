@@ -54,7 +54,7 @@ struct SimOperandSource {
                   uint32_t arg7);
 };
 
-// The small helpers the reader uses, all private to it. Each binds a SimDataRef to a run of 16-bit values.
+// The small helpers the reader uses (declared here so tests can exercise them). Each binds a SimDataRef to a run of 16-bit values.
 struct OperandRef : SimDataRef {
     // 0x53d9c0 (__thiscall, ret 0xc): length = ptr and length > 0 ? length : 0; index = index when 0 < index < length,
     // else 0; mPtr = ptr (the element pointer, not the run's start); range = full.
@@ -72,4 +72,4 @@ int32_t __cdecl RoundHalfAway(float value);
 // 0x53f7d0 (__cdecl, three stack arguments, caller cleans up): binds `dest` to the value run the object returns from
 // its slot 7. id >= 0xc9: length 2, index 0. Otherwise, for the ids in a fixed set (1, 15, 22, 24, 30, 53, 65, 71, 73,
 // 93) the slot is asked for id - 1, else for id; length 0x6c.
-void __cdecl BindObjectData(void *object, int32_t id, SimDataRef *dest);
+void __cdecl BindObjectData(void *attrTable, int32_t id, SimDataRef *dest);

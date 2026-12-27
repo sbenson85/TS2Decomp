@@ -3,16 +3,23 @@
 // state (a block of random bytes with real containers and fake objects in the fields the commands use), the parser's
 // cIBaseParser face, the argument list, and the objects the framework hands out. Everything the commands call records
 // into cptest::gLog (tests/command_parser.h); the original and ours run from the same memory (cptest::Differential).
+#include "gz/cShaderProgramsDX.h"
 #include "command_parser.h" // first: it defines NOMINMAX before windows.h
 #include "code_patch.h"
 #include "stack_out.h"
 
 #include "gz/GraphicServices.h"
 #include "gz/MaterialCommands.h"
+#include "gz/MaterialDefinitionCommands.h"
+#include "gz/MaterialPassCommands.h"
+#include "gz/MaterialShaderCommands.h"
+#include "gz/MaterialStageCommands.h"
+#include "gz/MaterialStateCommands.h"
 #include "misc/UtilitiesE.h"
+#include "rz/RZFileStreams.h"
+#include "rz/RZMemory.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
-#include "rz/RZFileStreams.h"
 
 #include <cstring>
 #include <new>
@@ -28,6 +35,8 @@ namespace sg = nGZSceneGraph;
 namespace cp = nGZCommandParser;
 using namespace cptest;
 
+// Two fakes whose last argument is narrower than its stack word: the image pushes a register whose upper bytes hold
+// whatever was there, and the callee reads the low byte only (narrowing, docs/verification.md: artifacts no one reads).
 // Recording fakes with four to six stack arguments: the first four go to the event, the others to gExtra.
 template <int S> uint32_t __fastcall Fn4(void *self, void *, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return Record(self, S, a, b, c, d); }
 template <int S> uint32_t __fastcall Fn5(void *self, void *, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
@@ -41,6 +50,36 @@ template <int S> uint32_t __fastcall Fn6(void *self, void *, uint32_t a, uint32_
     gExtra.insert(gExtra.end(), reinterpret_cast<uint8_t *>(&f), reinterpret_cast<uint8_t *>(&f) + 4);
     return Record(self, S, a, b, c, d);
 }
+
+// cShader's slot 8 (Build): the fifth argument is the bool `report`, logged as its truth.
+inline uint32_t __fastcall ValidatorBuild(void *self, void *, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t report)
+{
+    const uint32_t flag = (report & 0xffu) != 0;
+    gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(&flag), reinterpret_cast<const uint8_t *>(&flag) + 4);
+    return Record(self, 8, a, b, c, d);
+}
+// The vertex format builder's slot 4 (AddElement): the fourth argument is the uint8_t usage index.
+inline uint32_t __fastcall BuilderAddElement(void *self, void *, uint32_t a, uint32_t b, uint32_t c, uint32_t index)
+{
+    return Record(self, 4, a, b, c, index & 0xffu);
+}
+
+// The image's operator new / delete (0x824632 / 0x824624) and RZMemory::Malloc / Free (0x1be3b0 / 0x1be3a1) pointed at
+// the process heap, for the scope's life, on both sides. Needed where the original builds an image cArguments (its
+// words are allocated through them, and the harness's image has no heap of its own): textureBlend so far.
+inline void *__cdecl ProcessHeapNew(size_t n) { return ::operator new(n); }
+inline void __cdecl ProcessHeapDelete(void *p, size_t) { ::operator delete(p); }
+inline void *__cdecl ProcessHeapMalloc(uint32_t bytes) { return HeapAlloc(GetProcessHeap(), 0, bytes ? bytes : 1); }
+inline void __cdecl ProcessHeapFree(void *p)
+{
+    if (p) HeapFree(GetProcessHeap(), 0, p);
+}
+struct ProcessHeapRedirect {
+    shape::CodePatch imageNew{0x824632, shape::CodeOf(&ProcessHeapNew)};
+    shape::CodePatch imageDelete{0x824624, shape::CodeOf(&ProcessHeapDelete)};
+    shape::StandIn malloc_{0x1be3b0, &RZMemory::Malloc, &ProcessHeapMalloc};
+    shape::StandIn free_{0x1be3a1, &RZMemory::Free, &ProcessHeapFree};
+};
 
 template <int S> void SetArity(FakeVTable &vt, int arity)
 {
@@ -81,7 +120,7 @@ inline void *gClassObject = nullptr; // what the framework's GetClassObject writ
 inline uint32_t gClassObjectResult = 1;
 inline uint32_t gServiceQueryResult = 0; // 0x18ae40's answer
 inline int32_t gPositionalCount = 0;     // what the argument list's slot 10 writes to its count
-inline sg::SamplerList gSamplerList{};   // what the pixel program's slot 7 answers
+inline nGZGraphic4::cShaderSampler gSamplerList{};   // what the pixel program's slot 7 answers
 inline uint32_t gFramework[4], gManager[4];
 
 // A stack address (a local of the caller: the two sides' frames differ) is logged as a marker.
@@ -105,7 +144,7 @@ inline void ExtraText(const char *s)
     if (s) ExtraBytes(s, std::strlen(s));
 }
 
-// The framework object (GetDirectorFrameworkObject's): slot 3 records and writes gClassObject to the out-parameter.
+// The framework object (GZCOM's): slot 3 records and writes gClassObject to the out-parameter.
 inline uint32_t __fastcall FrameworkGetClassObject(void *self, void *, uint32_t cls, uint32_t iid, void **out)
 {
     Record(self, 3, cls, iid, Arg(out));
@@ -121,20 +160,37 @@ inline uint32_t __fastcall DefaultStateCopy(void *self, void *, uint32_t iid, vo
     return gClassObjectResult;
 }
 
-// The argument list's switches by name: slot 1 (TakeSwitch) answers gSwitches[name] (0 when absent), slot 3
+// A name's text as a log word (FNV-1a): the original passes the image's strings, ours its own literals, so names are
+// compared by text rather than address.
+inline uint32_t NameHash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) h = (h ^ uint8_t(*s)) * 16777619u;
+    return h;
+}
+
+// The argument list's switches by name (logged by text): slot 1 (TakeSwitch) answers gSwitches[name] (0 when absent), slot 3
 // (TakeSwitchArgumentsExactly) gSwitchArgs[name] (null when absent).
 inline std::vector<std::pair<std::string, uint32_t>> gSwitches;
 inline std::vector<std::pair<std::string, const char *const *>> gSwitchArgs;
 inline uint32_t __fastcall ArgsTakeSwitch(void *self, void *, const char *name)
 {
-    Record(self, 1, reinterpret_cast<uint32_t>(name));
+    Record(self, 1, NameHash(name));
     for (const auto &s : gSwitches)
         if (s.first == name) return s.second;
     return 0;
 }
+// The defaults of the slots that take a switch name (1 TakeSwitch, 2 TakeSwitchArguments, 3 TakeSwitchArgumentsExactly,
+// 12 HasSwitch): the recorded answer (ret[S]), the name logged by text.
+template <int S> uint32_t __fastcall ArgsNamed(void *self, void *, const char *name) { return Record(self, S, NameHash(name)); }
+inline uint32_t __fastcall ArgsNamed2(void *self, void *, const char *name, uint32_t count, uint32_t least, uint32_t most)
+{
+    return Record(self, 2, NameHash(name), count, least, most);
+}
+inline uint32_t __fastcall ArgsNamed3(void *self, void *, const char *name, uint32_t count) { return Record(self, 3, NameHash(name), count); }
 inline const char *const *__fastcall ArgsTakeSwitchArgs(void *self, void *, const char *name, uint32_t count)
 {
-    Record(self, 3, reinterpret_cast<uint32_t>(name), count);
+    Record(self, 3, NameHash(name), count);
     for (const auto &s : gSwitchArgs)
         if (s.first == name) return s.second;
     return nullptr;
@@ -150,7 +206,7 @@ inline uint32_t gWriteResult = 1;     // what the output file's writes answer
 inline void *gStreamSlots = nullptr;  // the output file's fake vtable
 inline uint32_t gCompiler[4], gBuilder[4];
 inline const char *gResourceName = "Res"; // Dispatch8's answer (the resource's name)
-inline std::vector<sg::ProgramConstantDesc> gDescs; // the constants slot 5 describes
+inline std::vector<nGZGraphic4::cShaderConstant> gDescs; // the constants slot 5 describes
 
 // Slot 6, preprocess (text, size, errors, flags).
 inline uint32_t __fastcall CompilerPreprocess(void *self, void *, const char *text, uint32_t size, uint32_t *errors, uint32_t flags)
@@ -203,7 +259,7 @@ inline uint32_t __fastcall CompilerDisassemble(void *self, void *, uint32_t *lis
 }
 
 // The constant table: slot 5 describes constant i (desc, i) from gDescs.
-inline uint32_t __fastcall ConstantsDescribe(void *self, void *, sg::ProgramConstantDesc *desc, uint32_t i)
+inline uint32_t __fastcall ConstantsDescribe(void *self, void *, nGZGraphic4::cShaderConstant *desc, uint32_t i)
 {
     uint32_t r = Record(self, 5, Arg(desc), i);
     difftest::FillOut(desc, sizeof(*desc));
@@ -253,7 +309,7 @@ inline void __fastcall StandFileClose(void *self, void *)
 }
 inline uint32_t __fastcall StandFileWriteString(void *self, void *, uint32_t *text)
 {
-    gLog.push_back({25, 0, Arg(self), {*text, Arg(text), 0, 0}});
+    gLog.push_back({25, 0, Arg(self), {vtpair::ToGame(*text), Arg(text), 0, 0}}); // the text's table word, a pair's as the game's (tests/vt_pairs.h)
     return gWriteResult;
 }
 inline uint32_t __fastcall FileWrite(void *self, void *, const char *text)
@@ -283,12 +339,10 @@ inline uint32_t __fastcall StandDispatch8(void *self)
 struct ProgramStands {
     shape::StandIn compiler{0x18ddf0u, &nGZGraphic4::GetShaderProgramsManagerCached, &StandCompiler};
     shape::StandIn builder{0x18dcf0u, &nGZGraphic4::GetVertexFormatsManagerCached, &StandBuilder};
-    shape::StandIn open{0x1b4e80u,
-                        static_cast<cRZOFStreamFromChars>(&cRZOFStream::Construct),
-                        &StandFileOpen};
-    shape::StandIn close{0x1b52d8u, &cRZOFStream::Destruct, &StandFileClose};
-    shape::StandIn writeString{0x1b6109u, &cRZOFStream::SetGZStr, &StandFileWriteString};
-    shape::StandIn resourceName{0xaeb800, &Dispatch8, &StandDispatch8};
+    shape::StandIn open{0x1b4e80u, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromChars), &StandFileOpen};
+    shape::StandIn close{0x1b52d8u, const_cast<uint8_t *>(&cRZOFStream_Destructor), &StandFileClose};
+    shape::StandIn writeString{0x1b6109u, shape::OurVirtualBody<cRZOFStream>(&cRZOFStream::SetGZStr), &StandFileWriteString};
+    shape::StandIn resourceName{0xaeb800, &ServiceCell::GetText, &StandDispatch8};
 };
 
 // The parser's name tables shaderProgram reads (unset in the harness's image): the targets (0x10f6b34) and the compile
@@ -329,9 +383,9 @@ inline uint32_t __fastcall ArgsPositional(void *self, void *, uint32_t *count, u
 
 // The pixel program's slot 7: the samplers of a name, by a hidden return pointer (a stack buffer of the caller's: its
 // address is not logged).
-inline sg::SamplerList *__fastcall PixelProgramSamplers(void *self, void *, sg::SamplerList *out, const char *name)
+inline nGZGraphic4::cShaderSampler *__fastcall PixelProgramSamplers(void *self, void *, nGZGraphic4::cShaderSampler *out, const char *name)
 {
-    Record(self, 7, 0, reinterpret_cast<uint32_t>(name));
+    Record(self, 7, 0, NameHash(name));
     *out = gSamplerList;
     difftest::FillOut(out, sizeof(*out));
     return out;
@@ -356,7 +410,7 @@ inline void *StandManager()
 
 // The stand-ins every material command test needs, for its life.
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn manager{0xae8900, &GetCachedQueriedObject, &StandManager};
     shape::StandIn serviceQuery{0x18ae40u, &nGZGraphic4::GetCurrentDeviceCached, &StandServiceQuery};
 };
@@ -391,6 +445,92 @@ struct LineGlobals {
 // Slot 10 (AddCommand) records the child a block's slot 3 made: its words that are not heap pointers (the vtable, the
 // parser, the count; a block's value, table size and bucket count) go to gExtra, and the child is destroyed. The other
 // slots record.
+// A child that is ours (a NewChild<C> in a block's table) carries our class's vtable where the game's block built the
+// game's class. On our side (gOurSide, set by Compare) the word is logged as the one game vtable that class replaces,
+// and a game vtable that one of ours replaces logs as 0 (our block must build ours); the original's side logs the word
+// as it is. So a child of the wrong class, or a game child where ours belongs, differs.
+inline bool gOurSide = false;
+template <class C> std::pair<uint32_t, uint32_t> OurChild(uint32_t gameVTable)
+{
+    C object;
+    return {*reinterpret_cast<const uint32_t *>(&object), reinterpret_cast<uint32_t>(GameAddress(gameVTable))};
+}
+inline uint32_t ChildVTableAsGame(uint32_t vtable)
+{
+    static const std::pair<uint32_t, uint32_t> kOurs[] = {
+        OurChild<sg::cCullModeCommand>(0xe7aba8),
+        OurChild<sg::cFillModeCommand>(0xe7abe0),
+        OurChild<sg::cShadingCommand>(0xe7ac18),
+        OurChild<sg::cColorWriteEnableCommand>(0xe7ac4c),
+        OurChild<sg::cAlphaBlendCommand>(0xe7aca0),
+        OurChild<sg::cAlphaTestCommand>(0xe7ace8),
+        OurChild<sg::cAlphaTestFunctionCommand>(0xe7ad20),
+        OurChild<sg::cDepthTestCommand>(0xe7ad60),
+        OurChild<sg::cDepthTestFunctionCommand>(0xe7adac),
+        OurChild<sg::cForceDepthTestFailConditionCommand>(0xe7adec),
+        OurChild<sg::cApplyStencilStateForOverlappingReflectionsCommand>(0xe7ae88),
+        OurChild<sg::cStencilCommand>(0xe7aee0),
+        OurChild<sg::cStencilFunctionCommand>(0xe7af18),
+        OurChild<sg::cStencilOperationCommand>(0xe7af68),
+        OurChild<sg::cMaterialFogCommand>(0xe7afc8),
+        OurChild<sg::cAddSpecularCommand>(0xe7b078),
+        OurChild<sg::cTextureAddressingCommand>(0xe7b0b0),
+        OurChild<sg::cTexCoordInterpolationCommand>(0xe7b0f0),
+        OurChild<sg::cTextureFilterHintCommand>(0xe7b134),
+        OurChild<sg::cTextureFilterCommand>(0xe7b1a4),
+        OurChild<sg::cTextureMipFilterHintCommand>(0xe7b1e0),
+        OurChild<sg::cTextureMipFilterCommand>(0xe7b224),
+        // the pass block's fixed-function commands (lane 261129d, tests/gz_material_pass_commands.cpp)
+        OurChild<sg::cFFDepthOffsetCommand>(0xe7a520),
+        OurChild<sg::cNonStandardLightCommand>(0xe7a650),
+        OurChild<sg::cFFIdentityModelTransformCommand>(0xe7a828),
+        OurChild<sg::cFFScaleModelTransformCommand>(0xe7a898),
+        OurChild<sg::cFFLightingCommand>(0xe7a8dc),
+        OurChild<sg::cFFPerVertexColorCommand>(0xe7a93c),
+        OurChild<sg::cOutputVertexFormatCommand>(0xe7b2b4),
+        OurChild<sg::cRenderTargetCommand>(0xe7a37c),
+        OurChild<sg::cValidateRenderShaderContextCommand>(0xe7b7e8),
+        OurChild<sg::cVertexFormatPredicateCommand>(0xe7b914),
+        OurChild<sg::cFlagPredicateCommand>(0xe7b954),
+        OurChild<sg::cNumLightsPredicateCommand>(0xe7b98c),
+        OurChild<sg::cNumPoseTransformsPredicateCommand>(0xe7b9c8),
+        OurChild<sg::cNumMorphTargetsPredicateCommand>(0xe7ba18),
+        OurChild<sg::cViewerRenderTypePredicateCommand>(0xe7ba58),
+        OurChild<sg::cSupportedRenderShaderContextsCommand>(0xe7ba9c),
+        OurChild<sg::cSendNotifyStringCommand>(0xe7a4e0),
+        OurChild<sg::cRenderClipSpaceRectCommand>(0xe7a4a0),
+        OurChild<sg::cSetDefinitionCommand>(0xe7a29c),
+        OurChild<sg::cAddParamCommand>(0xe7a2f8),
+        OurChild<sg::cMaterialAttributeCommand>(0xe7bd90),
+        OurChild<sg::cMaterialAttributesCommand>(0xe7be44),
+        OurChild<sg::cPreCreateCommand>(0xe7be88),
+        OurChild<sg::cShaderFragmentCommand>(0xe7b334),
+        OurChild<sg::cBindShaderProgramConstantsCommand>(0xe7b384),
+        // The texture stage commands (lane 261129f).
+        OurChild<sg::cColorScalarCommand>(0xe7aff8),
+        OurChild<sg::cFFMaterialCoefCommand>(0xe7a9dc),
+        OurChild<sg::cTextureMatrixAnimationCommand>(0xe7a7bc),
+        OurChild<sg::cTextureTileAnimationCommand>(0xe7a690),
+        OurChild<sg::cStageCommand>(0xe7bb68),
+        OurChild<sg::cFFTextureCoordsSourceCommand>(0xe7a998),
+        OurChild<sg::cFFTextureMatrixCommand>(0xe7aa5c),
+        OurChild<sg::cTextureTransformTypeCommand>(0xe7ab64),
+        OurChild<sg::cTextureBlendCommand>(0xe7b264),
+        // The blocks' last hook-shaped children (lane 261129i).
+        OurChild<sg::cShaderCommand>(0xe7bf0c),
+        OurChild<sg::cPassCommand>(0xe7bc84),
+        OurChild<sg::cSamplerCommand>(0xe7bbbc),
+        OurChild<sg::cTextureCommand>(0xe7a55c),
+        OurChild<sg::cShaderSourceCommand>(0xe7b2f0),
+    };
+    if (!gOurSide) return vtable;
+    for (const auto &[ours, game] : kOurs) {
+        if (vtable == ours) return game;
+        if (vtable == game) return 0;
+    }
+    return vtpair::ToGame(vtable); // the lighting blocks' children: their pairs are in tests/vt_pairs.cpp
+}
+
 inline uint32_t __fastcall CmdAddCommand(void *self, void *, void *child)
 {
     gLog.push_back({-1, 10, reinterpret_cast<uint32_t>(self), {child != nullptr, 0, 0, 0}});
@@ -400,7 +540,9 @@ inline uint32_t __fastcall CmdAddCommand(void *self, void *, void *child)
     uint32_t kind = static_cast<uint32_t>(HeapSize(GetProcessHeap(), 0, child));
     gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(&kind), reinterpret_cast<const uint8_t *>(&kind) + 4);
     size_t words = kind == 0xc ? 2 : kind == 0x10 ? 3 : 4; // a command's state word (+0xc) is not written
-    gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(w), reinterpret_cast<const uint8_t *>(w + words));
+    const uint32_t vtable = ChildVTableAsGame(w[0]);
+    gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(&vtable), reinterpret_cast<const uint8_t *>(&vtable) + 4);
+    gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(w + 1), reinterpret_cast<const uint8_t *>(w + words));
     if (kind == 0x44) {
         auto *block = static_cast<cp::cBlockCommandBase *>(child);
         // Not the case flag (+0x3c): cBlockCommand's constructor 0xaf7750 leaves it as the heap had it (slot 3 sets it).
@@ -467,14 +609,14 @@ struct World {
         vbtable[2] = static_cast<int32_t>(face - (state + 8));
         *reinterpret_cast<void **>(state + 8) = vbtable;
         // The argument list.
-        argsVt.Set<1>(1);
-        argsVt.Set<2>(4);
-        argsVt.Set<3>(2);
+        argsVt.slots[1] = reinterpret_cast<void *>(&ArgsNamed<1>);
+        argsVt.slots[2] = reinterpret_cast<void *>(&ArgsNamed2);
+        argsVt.slots[3] = reinterpret_cast<void *>(&ArgsNamed3);
         argsVt.Set<4>(1);
         argsVt.Set<6>(1);
         argsVt.slots[10] = reinterpret_cast<void *>(&ArgsPositional);
         argsVt.Set<11>(1);
-        argsVt.Set<12>(1);
+        argsVt.slots[12] = reinterpret_cast<void *>(&ArgsNamed<12>);
         argsVt.ret[11] = reinterpret_cast<uint32_t>(argv);
         argsVt.ret[10] = reinterpret_cast<uint32_t>(argv);
         // The parser face's slots the commands call.
@@ -498,11 +640,13 @@ struct World {
         lineVt.Set<4>(1);
         kindVt[kPixelProgram].slots[7] = reinterpret_cast<void *>(&PixelProgramSamplers);
         kindVt[kDefinition].Set<10>(1);
+        kindVt[kDefinition].Set<12>(1); // SetMaterialType(type)
+        kindVt[kDefinition].Set<13>(2); // SetProperty(name, value)
         kindVt[kShader].Set<4>(1);
         // cShaderCommand::EndBlock: the description's slot 21 takes nothing (cShaderInit 0x142840, ret 0), the built
         // shader's slot 8 takes five arguments (cShader 0xaa5030, ret 0x14).
         kindVt[kShader].Set<21>(0);
-        SetArity<8>(kindVt[kValidator], 5);
+        kindVt[kValidator].slots[8] = reinterpret_cast<void *>(&ValidatorBuild);
         // The shader's pass slots (pass, value): programs 6 / 14 / 15, binders 8 / 9, the format 7, the fixed-function
         // state 9, the pass flags 16..19; its finds 22 / 23 / 24; its fallback slot 10.
         FakeVTable &shader = kindVt[kShader];
@@ -530,7 +674,7 @@ struct World {
         compilerVt.slots[9] = reinterpret_cast<void *>(&CompilerLink);
         compilerVt.slots[11] = reinterpret_cast<void *>(&CompilerDisassemble);
         *reinterpret_cast<void **>(gBuilder) = builderVt.slots;
-        builderVt.slots[4] = reinterpret_cast<void *>(&Fn4<4>);
+        builderVt.slots[4] = reinterpret_cast<void *>(&BuilderAddElement);
         builderVt.slots[5] = reinterpret_cast<void *>(&BuilderBuild);
         streamVt.slots[14] = reinterpret_cast<void *>(&FileWrite);
         gStreamSlots = streamVt.slots;
@@ -541,7 +685,7 @@ struct World {
         *reinterpret_cast<void **>(cmd) = cmdVt.vt.slots;
     }
 
-    sg::cMaterialParserFields *State() { return reinterpret_cast<sg::cMaterialParserFields *>(state); }
+    sg::cMaterialParser *State() { return reinterpret_cast<sg::cMaterialParser *>(state); }
     uint32_t RandomResult() { return gen() % 3 == 0 ? (gen() & 0xffffff00u) : gen(); }
     // A fake object of a kind, or (sometimes, when allowed) null.
     void *Object(Kind k, bool maybeNull = true) { return maybeNull && gen() % 4 == 0 ? nullptr : &objects[k][gen() % kPerKind]; }
@@ -685,9 +829,14 @@ struct World {
 // Runs the original slot (`rva`, __thiscall with the arguments given) and ours from the same world, compares.
 template <class Orig, class Ours> bool Compare(difftest::Context &ctx, World &w, const char *what, Orig orig, Ours ours)
 {
+    auto runOurs = [&] {
+        gOurSide = true;
+        auto result = RunGuarded(ours);
+        gOurSide = false;
+        return result;
+    };
     return Differential(
-        ctx, what, w.Regions(), [&] { return RunGuarded(orig); }, [&] { return RunGuarded(ours); }, [&] { w.After(); },
-        [&] { w.Before(); });
+        ctx, what, w.Regions(), [&] { return RunGuarded(orig); }, runOurs, [&] { w.After(); }, [&] { w.Before(); });
 }
 
 } // namespace mattest

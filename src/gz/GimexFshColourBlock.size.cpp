@@ -369,8 +369,8 @@ int32_t __stdcall EncodeColourRecord(uint8_t *dest, const uint32_t *source, int3
         dest[kNarrowFlagsOffset] = flagByte;
     }
     EncodeColourBlocks(source, dest + kHeaderBytes, 4, static_cast<uint32_t>(rows));
-    const int32_t padded = rows + 3;
-    return ((padded + ((padded >> 31) & 3)) >> 2) * kBlockBytes + kHeaderBytes;
+    const int32_t roundedRows = rows + 3;
+    return ((roundedRows + ((roundedRows >> 31) & 3)) >> 2) * kBlockBytes + kHeaderBytes;
 }
 
 } // namespace fsh

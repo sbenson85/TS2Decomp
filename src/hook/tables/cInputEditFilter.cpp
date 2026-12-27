@@ -7,9 +7,9 @@
 namespace {
 
 const HookSpec kHooks[] = {
-    {"cInputEditFilter_QueryInterface", 0xcabbc0, 32, 0xf2882c05, MemberAddress(&cInputEditFilter::QueryInterface)},
-    {"cInputEditFilter_Filter", 0xcaa120, 32, 0x17756c83, MemberAddress(&cInputEditFilter::Filter)},
-    {"cInputEditFilter_DeletingDestructor", 0xcaa030, 32, 0x6c650096, MemberAddress(&cInputEditFilter::DeletingDestructor)},
+    {"cInputEditFilter_QueryInterface", 0xcabbc0, 32, 0xf2882c05, reinterpret_cast<void *>(&cInputEditFilterAdapters::QueryInterface)},
+    {"cInputEditFilter_Filter", 0xcaa120, 32, 0x17756c83, reinterpret_cast<void *>(&cInputEditFilterAdapters::FilterMessage)},
+    {"cInputEditFilter_DeletingDestructor", 0xcaa030, 32, 0x6c650096, reinterpret_cast<void *>(&cInputEditFilterAdapters::DeletingDestructor)},
 };
 REGISTER_HOOKS(kHooks);
 

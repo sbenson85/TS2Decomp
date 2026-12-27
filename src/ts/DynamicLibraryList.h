@@ -22,13 +22,13 @@ namespace dynlib {
 // A string held by value in the containers (the game's cRZString vtable, refcount 0), copied with
 // Construct(other, 0, npos) and destroyed with Destruct.
 struct Text {
-    union {
-        cRZString s;
-    };
-    Text() { s.Construct(); }
-    explicit Text(const cRZString &other) { s.Construct(other, 0, 0xffffffffu); }
-    Text(const Text &other) { s.Construct(other.s, 0, 0xffffffffu); }
-    ~Text() { s.Destruct(); }
+    cRZString s;
+
+    Text() = default;
+    explicit Text(const cIGZString &other) : s(other) {}
+    explicit Text(const cRZString &other) : s(other, 0, 0xffffffffu) {}
+    Text(const Text &other) : s(other.s, 0, 0xffffffffu) {}
+    ~Text() = default;
     Text &operator=(const Text &other)
     {
         s.mString = other.s.mString;
@@ -52,8 +52,7 @@ static_assert(sizeof(TextMap) == 8, "the game's std::map: head node, size");
 struct Library {
     Text mPath;          // +0x00
     uint8_t mRequired;   // +0x20 a required library fails LoadAll when it doesn't load
-    uint8_t mLoaded;     // +0x21
-    uint8_t mPad22[2];   // +0x22 never written
+    uint8_t mLoaded;     // +0x21 (followed by 2 bytes of tail padding to 0x24)
 
     Library(const cRZString &path, uint8_t required) : mPath(path), mRequired(required), mLoaded(0) {}
 };
@@ -61,10 +60,10 @@ static_assert(sizeof(Library) == 0x24, "Library layout");
 static_assert(offsetof(Library, mRequired) == 0x20, "Library layout");
 
 // 0xcb3f90 (__cdecl, a section walk's callback): the "Configurations" line `key=value` as configurations[key] = value.
-void __cdecl AddConfiguration(const cRZString *key, const cRZString *value, void *list);
+void __cdecl AddConfiguration(const cIGZString *key, const cIGZString *value, void *list);
 // 0xcb3fd0 (__cdecl, a section walk's callback): one "DLLs" line, `key=name[,configuration]` (see
 // DynamicLibraryList::ReadConfiguration).
-void __cdecl AddLibraryLine(const cRZString *key, const cRZString *value, void *list);
+void __cdecl AddLibraryLine(const cIGZString *key, const cIGZString *value, void *list);
 
 } // namespace dynlib
 

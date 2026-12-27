@@ -9,6 +9,8 @@
 
 #include "sg_floor_color_grid.h"
 #include "worldfx.h"
+#include "world/WorldStructureQueries.h"
+#include "rz/StaticGetters.h"
 
 #include <initializer_list>
 #include <random>
@@ -109,8 +111,8 @@ inline void *__cdecl StandWorld()
 }
 
 struct World : WorldState {
-    shape::CodePatch patch{0x20e0b2u, shape::CodeOf(&StandWorld)};
-    shape::CodePatch restart{0x1c95ecu, shape::CodeOf(&floorfx::StandRestart)};
+    shape::StandIn patch{0x20e0b2u, &GetWorldDB, &StandWorld};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &floorfx::StandRestart};
     World()
     {
         worldfx::gLogging = false;
@@ -201,7 +203,7 @@ inline void *__cdecl StandAnswers(const uint32_t *key, uint32_t mode)
 struct CellWorld : World {
     worldfx::Scope scope;
     worldfx::Catalog catalog;
-    shape::CodePatch answers{0x7e37e0u, shape::CodeOf(&StandAnswers)};
+    shape::StandIn answers{0x7e37e0u, &worldstructure::ObjectOfKindAtSide, &StandAnswers};
     int32_t box[4] = {};
     CellWorld()
     {

@@ -3,8 +3,16 @@
 // compiled out). What stays observable is the getters it calls, in order, and the text handed to cRZString::Sprintf.
 #include "sg/SGUtilities.h"
 
-#include "game/vtable.h"
 #include "rz/cRZString.h"
+#include "sg/SGNodeInterfaces.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cIAnimManager.h"
+#include "sg/cIAnimTimer.h"
+#include "sg/cIChoreoQueue.h"
+#include "sg/cIChoreoRequest.h"
+#include "sg/cIChoreoRequestAnim.h"
+#include "sg/cIChoreoRequestLoco.h"
+#include "sg/cIChoreoRequestLookAt.h"
 
 #include <cstdint>
 
@@ -13,45 +21,11 @@ namespace nGZSceneGraph {
 namespace {
 
 constexpr uint32_t kIidTransformNode = 0xe51c10f5; // cITransformNode
-constexpr uint32_t kIidAnimated = 0x3afeef61;      // the node's animation owner's answer (slot 24's iid)
-constexpr uint32_t kIidAnimClip = 0xc9de69ad;      // a channel playing a clip
-constexpr uint32_t kIidLookAt = 0x0a6f2e8d;        // a look-at channel
-constexpr uint32_t kIidLocomotion = 0xdc1d0085;    // a locomotion channel (MakeLocomotionRequest's request)
 
-// The animatable (the argument): slots on its own vtable, and on its virtual base 1.
-constexpr int kAnimChannelCount = 58; // (): the number of channels
-constexpr int kAnimChannel = 9;       // (i): channel i, not AddRef'd
-constexpr int kOwnerNode = 18;        // virtual base 1: the scene node it animates (or null)
-
-// A channel: its own vtable.
-constexpr int kChannelActive = 61;  // () bool
-constexpr int kChannelId = 35;      // () int ("%d")
-constexpr int kChannelDp = 62;      // () float ("dp")
-constexpr int kChannelPc = 40;      // () float ("pc")
-constexpr int kChannelEpc = 41;     // () float ("epc")
-constexpr int kChannelP = 43;       // () int ("p")
-constexpr int kChannelW = 44;       // () float ("w")
-constexpr int kChannelS = 49;       // () float ("s")
-constexpr int kChannelL = 47;       // () int ("l")
-
-template <class R, int Slot, class... A> R Call(void *object, A... a)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), Slot>(object, a...);
-}
-
-void *VirtualBaseAt(void *face, int index)
-{
-    char *p = static_cast<char *>(face) + 4;
-    return p + (*reinterpret_cast<int32_t **>(p))[index];
-}
-
-bool Query(void *face, uint32_t iid, void **out)
-{
-    return Call<uint8_t, 0>(face, iid, out) != 0;
-}
-
-void AddRef(void *face) { Call<uint32_t, 1>(face); }
-void Release(void *face) { Call<uint32_t, 2>(face); }
+using nGZSceneDBAnim::cIChoreoRequest;
+using nGZSceneDBAnim::cIChoreoRequestAnim;
+using nGZSceneDBAnim::cIChoreoRequestLoco;
+using nGZSceneDBAnim::cIChoreoRequestLookAt;
 
 const char *Tag(void *node) { return GetNodeTag(static_cast<cICompositionTreeNode *>(node)); }
 
@@ -64,86 +38,88 @@ void DumpAnimationChannels(void *animatable)
     nodeTag.Construct();
 
     // The animated node's tag, and its animation owner's clip (looked up, then dropped).
-    if (Call<void *, kOwnerNode>(VirtualBaseAt(animatable, 1))) {
-        void *node = nullptr;
-        void *const owner = Call<void *, kOwnerNode>(VirtualBaseAt(animatable, 1));
-        if (Query(owner, kIidTransformNode, &node)) {
+    auto *const queue = static_cast<nGZSceneDBAnim::cIChoreoQueue *>(animatable);
+    if (queue->GetOwner()) {
+        cITransformNode *node = nullptr;
+        cIObjectGraphNode *const owner = queue->GetOwner();
+        if (owner->QueryInterface(kIidTransformNode, reinterpret_cast<void **>(&node))) {
             if (Tag(node)) nodeTag.mString.assign(Tag(node));
-            void *animated = nullptr;
-            if (Call<void *, 32>(node)) {
-                void *const source = Call<void *, 32>(node);
-                if (Call<uint8_t, 24>(source, kIidAnimated, &animated, 0u)) {
-                    void *const clip = Call<void *, 14>(animated);
-                    Call<uint32_t, 11>(clip);
+            nGZSceneDBAnim::cIAnimManager *animated = nullptr;
+            if (node->GetScene()) {
+                cISceneNode *const source = node->GetScene();
+                if (source->FindExtension(nGZSceneDBAnim::cIAnimManager::kIid, reinterpret_cast<void **>(&animated),
+                                          nullptr)) {
+                    animated->Timer()->GetTicks();
                 }
             }
-            if (animated) Release(VirtualBaseAt(animated, 1));
+            if (animated) static_cast<cIGZUnknown *>(animated)->Release();
         }
-        if (node) Release(node);
+        if (node) node->Release();
     }
 
-    const int32_t count = Call<int32_t, kAnimChannelCount>(animatable);
+    const int32_t count = queue->RequestCount();
     for (int32_t i = 0; i < count; ++i) {
         cRZString line, piece, channelTag;
         line.Construct();
         piece.Construct();
         channelTag.Construct();
 
-        void *const channel = Call<void *, kAnimChannel>(animatable, i);
-        if (channel) AddRef(VirtualBaseAt(channel, 1));
+        cIChoreoRequest *const channel = queue->RequestAt(i);
+        if (channel) static_cast<cIGZUnknown *>(channel)->AddRef();
         // ORIGINAL-BUG: a null channel is used regardless (its activity, its queries, its release).
-        const bool active = Call<uint8_t, kChannelActive>(channel) != 0;
-        line.Sprintf("*** %d [%d] ", i, static_cast<int>(active));
+        const int active = channel->IsTopLevel() ? 1 : 0;
+        line.Sprintf("*** %d [%d] ", i, active);
 
-        void *clip = nullptr;
+        cIChoreoRequestAnim *clip = nullptr;
         float weight = 0.0f;
-        if (Query(VirtualBaseAt(channel, 1), kIidAnimClip, &clip)) {
-            void *lookAt = nullptr;
-            if (Query(VirtualBaseAt(channel, 1), kIidLookAt, &lookAt)) {
-                piece.Sprintf("look_at %s", Call<const char *, 9>(lookAt));
+        if (static_cast<cIGZUnknown *>(channel)->QueryInterface(cIChoreoRequestAnim::kIid,
+                                                                reinterpret_cast<void **>(&clip))) {
+            cIChoreoRequestLookAt *lookAt = nullptr;
+            if (static_cast<cIGZUnknown *>(channel)->QueryInterface(cIChoreoRequestLookAt::kIid,
+                                                                    reinterpret_cast<void **>(&lookAt))) {
+                piece.Sprintf("look_at %s", lookAt->Name());
             } else {
                 cRZString name;
-                name.Construct();
-                void *const player = VirtualBaseAt(clip, 2);
-                if (Call<void *, 34>(player)) {
-                    void *const animation = Call<void *, 34>(player);
-                    name.mString.assign(Call<const char *, 17>(VirtualBaseAt(animation, 1)));
-                    weight = Call<float, 36>(Call<void *, 34>(player));
+                cIChoreoRequest *const player = clip;
+                if (player->Animation()) {
+                    auto *const animation = static_cast<nGZSceneDBAnim::cIAnimResource *>(player->Animation());
+                    name.mString.assign(static_cast<cISGResource *>(animation)->GetName());
+                    weight = static_cast<nGZSceneDBAnim::cIAnimResource *>(player->Animation())->Word0AsFloat();
                 }
                 piece.Sprintf("anim %s", name.ToChar());
-                name.Destruct();
             }
             line.Append(piece.ToChar());
-            if (Call<void *, 7>(clip) && Call<void *, 5>(clip, 0u) && Tag(Call<void *, 5>(clip, 0u)))
-                channelTag.mString.assign(Tag(Call<void *, 5>(clip, 0u)));
-            if (lookAt) Release(VirtualBaseAt(lookAt, 1));
+            if (clip->TargetCount() && clip->Target(0) && Tag(clip->Target(0)))
+                channelTag.mString.assign(Tag(clip->Target(0)));
+            if (lookAt) static_cast<cIGZUnknown *>(lookAt)->Release();
         }
 
-        void *locomotion = nullptr;
-        if (Query(VirtualBaseAt(channel, 1), kIidLocomotion, &locomotion)) {
-            const double second = Call<double, 27>(locomotion);
-            const double first = Call<double, 23>(locomotion);
+        cIChoreoRequestLoco *locomotion = nullptr;
+        if (static_cast<cIGZUnknown *>(channel)->QueryInterface(cIChoreoRequestLoco::kIid,
+                                                                reinterpret_cast<void **>(&locomotion))) {
+            const double second = locomotion->StartPhase();
+            const double first = locomotion->DurationMs();
             piece.Sprintf("loco %4.2f %4.2f", first, second);
             line.Append(piece.ToChar());
         }
 
         // The arguments are fetched last to first, as the original pushes them.
         const char *const tag = channelTag.ToChar();
-        const int32_t l = Call<int32_t, kChannelL>(channel);
-        const double s = Call<double, kChannelS>(channel);
-        const double w = Call<double, kChannelW>(channel);
-        const int32_t p = Call<int32_t, kChannelP>(channel);
-        const double epc = Call<double, kChannelEpc>(channel);
-        const double pc = Call<double, kChannelPc>(channel);
-        const double dp = Call<double, kChannelDp>(channel);
-        const int32_t id = Call<int32_t, kChannelId>(channel);
+        const int32_t l = channel->LoopCount();
+        const double s = channel->Rate();
+        const double w = channel->Weight();
+        const int32_t p = static_cast<int32_t>(channel->Rank());
+        const double epc = channel->ProgressEnd();
+        const double pc = channel->Progress();
+        const double dp = channel->AnimTime();
+        const int32_t id = channel->StartTick();
         piece.Sprintf(" %d dp:%4.3f/%4.3f pc:%4.2f epc:%4.2f p:%d w:%5.3f s:%4.2f l:%d oo:%s\n", id, dp,
                       static_cast<double>(weight), pc, epc, p, w, s, l, tag);
         line.Append(piece.ToChar());
 
-        if (locomotion) Release(VirtualBaseAt(locomotion, 1));
-        if (clip) Release(VirtualBaseAt(clip, 1));
-        Release(VirtualBaseAt(channel, 1));
+        if (locomotion) static_cast<cIGZUnknown *>(locomotion)->Release();
+        if (clip) static_cast<cIGZUnknown *>(clip)->Release();
+        static_cast<cIGZUnknown *>(channel)->Release();
         channelTag.Destruct();
         piece.Destruct();
         line.Destruct();

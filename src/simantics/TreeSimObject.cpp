@@ -1,6 +1,5 @@
 #include "simantics/TreeSimObject.h"
 
-#include "ifaces/TreeRunListener.h"
 #include "simantics/TreeSimInternal.h"
 
 using namespace treesim;
@@ -22,17 +21,18 @@ Frame *FrameAtShortIndex(cTSTreeSim *sim, int32_t index)
 {
     const int32_t narrowed = static_cast<int16_t>(index);
     if (narrowed <= -1 || static_cast<uint32_t>(narrowed) >= sim->mStack.mFrames.size()) return nullptr;
-    return As<Frame>(sim->mStack.mFrames[static_cast<uint32_t>(narrowed)].get())->Self();
+    return sim->mStack.mFrames[static_cast<uint32_t>(narrowed)].get()->Self();
 }
 
 constexpr uint16_t kNoTreeWord = 0xffff; // a frame's tree word when it runs no tree (the bottom frame of CallTree)
 
 } // namespace
 
-uint8_t TreeSimObject::CallTree(void *owner, uint32_t word1a, uint32_t treeId, uint32_t word18, uint32_t word1c,
-                                uint16_t *args, uint32_t result, uint32_t flag16)
+uint8_t TreeSimObject::CallTree(Owner *owner, uint32_t stackObjectId, uint32_t treeId, uint32_t runObjectId,
+                                uint32_t callMode, uint16_t *args, uint32_t result, uint32_t readOnlyData)
 {
-    const uint8_t finished = mSim.CallTree(owner, word1a, treeId, word18, word1c, args, result, flag16);
+    const uint8_t finished = mSim.cTSTreeSim::CallTree(owner, stackObjectId, treeId, runObjectId, callMode, args,
+                                                   result, readOnlyData);
     if (mActionPending && mSim.mCallDepth == 0) {
         mActionPending = 0;
         ObjectOf(this)->TryStartQueuedAction(nullptr, 0);
@@ -43,7 +43,8 @@ uint8_t TreeSimObject::CallTree(void *owner, uint32_t word1a, uint32_t treeId, u
 uint8_t TreeSimObject::RunToCompletion(uint32_t actor, uint32_t reportSuccess, uint32_t announceStart)
 {
     cTSTreeSim *sim = &mSim;
-    if (mAnnounceRuns && static_cast<uint8_t>(announceStart)) As<ifaces::TreeRunListener>(&mListener)->OnRunStarting(actor);
+    cIEdithObject *const components = &mSim;
+    if (mAnnounceRuns && static_cast<uint8_t>(announceStart)) components->OnRunStarting(actor);
 
     uint8_t completed = 1;
     // The last frame of the leading run of frames that run a tree: the scan stops at the first frame that is missing,
@@ -62,8 +63,8 @@ uint8_t TreeSimObject::RunToCompletion(uint32_t actor, uint32_t reportSuccess, u
             // changed the stack).
             const int32_t narrowed = static_cast<int16_t>(index);
             if (static_cast<uint32_t>(narrowed) >= sim->mStack.mFrames.size()) throw cTSTreeStack::kStackErrorNoFrame;
-            frame = As<Frame>(sim->mStack.mFrames[static_cast<uint32_t>(narrowed)].get())->Self();
-            if (Fields(frame)->mTreeWord == kNoTreeWord) {
+            frame = sim->mStack.mFrames[static_cast<uint32_t>(narrowed)].get()->Self();
+            if (frame->mTreeWord == kNoTreeWord) {
                 lastTreeFrame = index - 1;
                 break;
             }
@@ -72,7 +73,7 @@ uint8_t TreeSimObject::RunToCompletion(uint32_t actor, uint32_t reportSuccess, u
     }
 
     if (lastTreeFrame != -1 && FrameAtShortIndex(sim, lastTreeFrame) != nullptr) {
-        completed = sim->RunToCompletion(actor, reportSuccess, announceStart);
+        completed = sim->cTSTreeSim::RunToCompletion(actor, reportSuccess, announceStart);
         const bool report = completed != 0 && static_cast<uint8_t>(reportSuccess) != 0;
         ObjectOf(this)->OnRunFinished(actor, report ? 1 : 0);
         if (mCountdownB != 0) --mCountdownB;

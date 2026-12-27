@@ -10,6 +10,122 @@
 #include <list>
 #include <set>
 
+#include "game/owned.h"
+
+// The language and country names, and the fallback texts shown to the player: the image's strings, not copied into the
+// source (the image-free
+// programs define them empty, standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(const char, e9f278)[];
+TS2_OWNED_STATIC(const char, e9f280)[];
+TS2_OWNED_STATIC(const char, e9f28c)[];
+TS2_OWNED_STATIC(const char, e9f294)[];
+TS2_OWNED_STATIC(const char, e9f29c)[];
+TS2_OWNED_STATIC(const char, e9f2a4)[];
+TS2_OWNED_STATIC(const char, e9f2ac)[];
+TS2_OWNED_STATIC(const char, e9f2b4)[];
+TS2_OWNED_STATIC(const char, e9f2bc)[];
+TS2_OWNED_STATIC(const char, e9f2c4)[];
+TS2_OWNED_STATIC(const char, e9f2cc)[];
+TS2_OWNED_STATIC(const char, e9f2d4)[];
+TS2_OWNED_STATIC(const char, e9f2dc)[];
+TS2_OWNED_STATIC(const char, e9f2e8)[];
+TS2_OWNED_STATIC(const char, e9f2f0)[];
+TS2_OWNED_STATIC(const char, e9f2fc)[];
+TS2_OWNED_STATIC(const char, e9f308)[];
+TS2_OWNED_STATIC(const char, e9f320)[];
+TS2_OWNED_STATIC(const char, e9f334)[];
+TS2_OWNED_STATIC(const char, e9f348)[];
+TS2_OWNED_STATIC(const char, e9f350)[];
+TS2_OWNED_STATIC(const char, e9f358)[];
+TS2_OWNED_STATIC(const char, e9f360)[];
+TS2_OWNED_STATIC(const char, e9f368)[];
+TS2_OWNED_STATIC(const char, e9f374)[];
+TS2_OWNED_STATIC(const char, e9f380)[];
+TS2_OWNED_STATIC(const char, e9f38c)[];
+TS2_OWNED_STATIC(const char, e9f394)[];
+TS2_OWNED_STATIC(const char, e9f39c)[];
+TS2_OWNED_STATIC(const char, e9f3a8)[];
+TS2_OWNED_STATIC(const char, e9f3b4)[];
+TS2_OWNED_STATIC(const char, e9f3c0)[];
+TS2_OWNED_STATIC(const char, e9f3c8)[];
+TS2_OWNED_STATIC(const char, e9f3d0)[];
+TS2_OWNED_STATIC(const char, e9f3dc)[];
+TS2_OWNED_STATIC(const char, e9f3e4)[];
+TS2_OWNED_STATIC(const char, e9f3f4)[];
+TS2_OWNED_STATIC(const char, e9f404)[];
+TS2_OWNED_STATIC(const char, e9f414)[];
+TS2_OWNED_STATIC(const char, e9f424)[];
+TS2_OWNED_STATIC(const char, e9f434)[];
+TS2_OWNED_STATIC(const char, e9f444)[];
+TS2_OWNED_STATIC(const char, e9f454)[];
+TS2_OWNED_STATIC(const char, e9f45c)[];
+TS2_OWNED_STATIC(const char, e9f468)[];
+TS2_OWNED_STATIC(const char, e9f474)[];
+TS2_OWNED_STATIC(const char, e9f47c)[];
+TS2_OWNED_STATIC(const char, e9f488)[];
+TS2_OWNED_STATIC(const char, e9f494)[];
+TS2_OWNED_STATIC(const char, e9f49c)[];
+TS2_OWNED_STATIC(const char, e9f4a4)[];
+TS2_OWNED_STATIC(const char, e9f4b4)[];
+TS2_OWNED_STATIC(const char, e9f4c0)[];
+TS2_OWNED_STATIC(const char, e9f4c8)[];
+TS2_OWNED_STATIC(const char, e9f5d4)[];
+TS2_OWNED_STATIC(const char, e9f5dc)[];
+TS2_OWNED_STATIC(const char, e9f5e8)[];
+TS2_OWNED_STATIC(const char, e9f5f4)[];
+TS2_OWNED_STATIC(const char, e9f5fc)[];
+TS2_OWNED_STATIC(const char, e9f604)[];
+TS2_OWNED_STATIC(const char, e9f60c)[];
+TS2_OWNED_STATIC(const char, e9f618)[];
+TS2_OWNED_STATIC(const char, e9f620)[];
+TS2_OWNED_STATIC(const char, e9f628)[];
+TS2_OWNED_STATIC(const char, e9f630)[];
+TS2_OWNED_STATIC(const char, e9f63c)[];
+TS2_OWNED_STATIC(const char, e9f644)[];
+TS2_OWNED_STATIC(const char, e9f654)[];
+TS2_OWNED_STATIC(const char, e9f65c)[];
+TS2_OWNED_STATIC(const char, e9f664)[];
+TS2_OWNED_STATIC(const char, e9f66c)[];
+TS2_OWNED_STATIC(const char, e9f674)[];
+TS2_OWNED_STATIC(const char, e9f67c)[];
+TS2_OWNED_STATIC(const char, e9f684)[];
+TS2_OWNED_STATIC(const char, e9f68c)[];
+TS2_OWNED_STATIC(const char, e9f698)[];
+TS2_OWNED_STATIC(const char, e9f6a4)[];
+TS2_OWNED_STATIC(const char, e9f6ac)[];
+TS2_OWNED_STATIC(const char, e9f6b4)[];
+TS2_OWNED_STATIC(const char, e9f6bc)[];
+TS2_OWNED_STATIC(const char, e9f6c4)[];
+TS2_OWNED_STATIC(const char, e9f6cc)[];
+TS2_OWNED_STATIC(const char, e9f6d4)[];
+TS2_OWNED_STATIC(const char, e9f6dc)[];
+TS2_OWNED_STATIC(const char, e9f6e4)[];
+TS2_OWNED_STATIC(const char, e9f6ec)[];
+TS2_OWNED_STATIC(const char, e9f6f4)[];
+TS2_OWNED_STATIC(const char, e9f6fc)[];
+TS2_OWNED_STATIC(const char, e9f708)[];
+TS2_OWNED_STATIC(const char, e9f714)[];
+TS2_OWNED_STATIC(const char, e9f71c)[];
+TS2_OWNED_STATIC(const char, e9f728)[];
+TS2_OWNED_STATIC(const char, e9f730)[];
+TS2_OWNED_STATIC(const char, e9f73c)[];
+TS2_OWNED_STATIC(const char, e9f744)[];
+TS2_OWNED_STATIC(const char, e9f74c)[];
+TS2_OWNED_STATIC(const char, e9f758)[];
+TS2_OWNED_STATIC(const char, e9f764)[];
+TS2_OWNED_STATIC(const char, e9f770)[];
+TS2_OWNED_STATIC(const char, e9f778)[];
+TS2_OWNED_STATIC(const char, e9f780)[];
+TS2_OWNED_STATIC(const char, e9f78c)[];
+TS2_OWNED_STATIC(const char, e9f794)[];
+TS2_OWNED_STATIC(const char, e9f7a0)[];
+TS2_OWNED_STATIC(const char, e9f7a8)[];
+TS2_OWNED_STATIC(const char, e9f7b0)[];
+TS2_OWNED_STATIC(const char, e9f7c0)[];
+TS2_OWNED_STATIC(const char, e9f7d0)[];
+TS2_OWNED_STATIC(const char, e9f7d8)[];
+TS2_OWNED_STATIC(const char, e9f7e4)[];
+
 // An element of the name lists slot 46 fills: a cRZString (the game's layout) copied in by the game's copy constructor
 // (text from 0, all of it) and destroyed through its own vtable's slot 33 (the deleting destructor, flags 0), as the
 // original's list instantiation does. Raw storage, so the compiler adds no destruction of its own.
@@ -62,21 +178,25 @@ public:
     virtual bool SetCountry(uint32_t country) = 0;                                 // 29
     virtual uint32_t GetCountryLanguage(uint32_t country) = 0;                     // 30
     virtual uint32_t GetLanguageCountry(uint32_t language) = 0;                    // 31
-    virtual int32_t vf32() = 0;                                                    // 32: -1
-    virtual bool vf33(uint32_t value) = 0;                                         // 33: true
+    // Slots 32, 33, 40 and 41 of vtable 0xe9f0a0 are constant bodies (0x1b86e0 -1; 0x148260 true; 0x20d940 1.0;
+    // 0x1b9a50 nothing), reached only through the vtable; nothing calls them.
+    virtual int32_t UnidentifiedNegativeOne() = 0;                                                    // 32: -1
+    virtual bool UnidentifiedAccept(uint32_t value) = 0;                                         // 33: true
     virtual bool GetCountryName(cIGZString *out, uint32_t country) = 0;            // 34 ("UnitedStates")
     virtual bool GetCountryNameAgain(cIGZString *out, uint32_t country) = 0;       // 35: slot 34
     virtual bool CountryFromName(const cIGZString *name, uint32_t *country) = 0;   // 36
     virtual bool CountryFromNameAgain(const cIGZString *name, uint32_t *country) = 0; // 37: through slot 35
     virtual cIGZLanguageUtility *GetLanguageUtility(uint32_t language) = 0;        // 38
     virtual cIGZLanguageUtility *CreateLanguageUtility(uint32_t language) = 0;     // 39
-    virtual float vf40(uint32_t value) = 0;                                        // 40: 1.0
-    virtual void vf41(uint32_t a, uint32_t b) = 0;                                 // 41: nothing (eax untouched)
+    virtual float UnidentifiedFactor(uint32_t value) = 0;                                        // 40: 1.0
+    virtual void UnidentifiedNoOp(uint32_t a, uint32_t b) = 0;                                 // 41: nothing (eax untouched)
     // 42 to 45: store the value(s) through the out pointer and return true; the other words are popped unread.
-    virtual bool vf42(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t unused) = 0;
-    virtual bool vf43(uint32_t value, uint32_t *out, uint32_t unused) = 0;
-    virtual bool vf44(uint32_t lo, uint32_t hi, uint32_t unused, uint32_t *out, uint32_t unused2) = 0;
-    virtual bool vf45(uint32_t value, uint32_t unused, uint32_t *out, uint32_t unused2) = 0;
+    // 0xc6ef7b, 0xc6ef6c, 0xc6efa0 and 0xc6ef91 (slots 42 to 45 of 0xe9f0a0, referenced only from that vtable) are
+    // conversions that change nothing, one or two words in and out; nothing calls them.
+    virtual bool UnidentifiedCopyPair(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t unused) = 0;
+    virtual bool UnidentifiedCopyWord(uint32_t value, uint32_t *out, uint32_t unused) = 0;
+    virtual bool UnidentifiedCopyPairWithArg(uint32_t lo, uint32_t hi, uint32_t unused, uint32_t *out, uint32_t unused2) = 0;
+    virtual bool UnidentifiedCopyWordWithArg(uint32_t value, uint32_t unused, uint32_t *out, uint32_t unused2) = 0;
     // 46: the names (slot 16) of the allowed languages slot 14 steps to from 1, each step from the one after the last
     // listed (so language 1 is never listed, nor one right after a listed one); the list emptied first.
     virtual void GetLanguageNames(std::list<cRZLanguageNameEntry> *out) = 0;
@@ -169,20 +289,20 @@ public:
     bool SetCountry(uint32_t country) override;
     uint32_t GetCountryLanguage(uint32_t country) override;
     uint32_t GetLanguageCountry(uint32_t language) override;
-    int32_t vf32() override;
-    bool vf33(uint32_t value) override;
+    int32_t UnidentifiedNegativeOne() override;
+    bool UnidentifiedAccept(uint32_t value) override;
     bool GetCountryName(cIGZString *out, uint32_t country) override;
     bool GetCountryNameAgain(cIGZString *out, uint32_t country) override;
     bool CountryFromName(const cIGZString *name, uint32_t *country) override;
     bool CountryFromNameAgain(const cIGZString *name, uint32_t *country) override;
     cIGZLanguageUtility *GetLanguageUtility(uint32_t language) override;
     cIGZLanguageUtility *CreateLanguageUtility(uint32_t language) override;
-    float vf40(uint32_t value) override;
-    void vf41(uint32_t a, uint32_t b) override;
-    bool vf42(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t unused) override;
-    bool vf43(uint32_t value, uint32_t *out, uint32_t unused) override;
-    bool vf44(uint32_t lo, uint32_t hi, uint32_t unused, uint32_t *out, uint32_t unused2) override;
-    bool vf45(uint32_t value, uint32_t unused, uint32_t *out, uint32_t unused2) override;
+    float UnidentifiedFactor(uint32_t value) override;
+    void UnidentifiedNoOp(uint32_t a, uint32_t b) override;
+    bool UnidentifiedCopyPair(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t unused) override;
+    bool UnidentifiedCopyWord(uint32_t value, uint32_t *out, uint32_t unused) override;
+    bool UnidentifiedCopyPairWithArg(uint32_t lo, uint32_t hi, uint32_t unused, uint32_t *out, uint32_t unused2) override;
+    bool UnidentifiedCopyWordWithArg(uint32_t value, uint32_t unused, uint32_t *out, uint32_t unused2) override;
     void GetLanguageNames(std::list<cRZLanguageNameEntry> *out) override;
     void GetAllowedLanguages(std::list<uint32_t> *out) override;
 
@@ -200,7 +320,7 @@ public:
     using NameGetter = bool (cIGZLanguageManager::*)(cIGZString *out, uint32_t id);
     bool FindByName(NameGetter getName, uint32_t last, uint32_t none, const cIGZString *name, uint32_t *id);
 
-    uint32_t mUnknown20;                // +0x20 cleared by the constructor, read by nothing here
+    uint32_t mUnused20;                // +0x20, unused: cleared by the constructor (0xc6ed1c), never read
     std::set<uint32_t> mAllowedLanguages; // +0x24 (empty: every language allowed)
     uint32_t mLanguage;                 // +0x2c
     uint32_t mCountry;                  // +0x30
@@ -210,7 +330,7 @@ public:
 static_assert(sizeof(cRZLanguageManager) == cRZLanguageManager::kSize, "cRZLanguageManager size");
 static_assert(offsetof(cRZLanguageManager, mServiceId) == 0x10, "cRZLanguageManager layout: the service part at +4");
 static_assert(offsetof(cRZLanguageManager, mRefCount) == 0xc, "cRZLanguageManager layout: cRZUnknownMT at +8");
-static_assert(offsetof(cRZLanguageManager, mUnknown20) == 0x20, "cRZLanguageManager layout");
+static_assert(offsetof(cRZLanguageManager, mUnused20) == 0x20, "cRZLanguageManager layout");
 static_assert(offsetof(cRZLanguageManager, mAllowedLanguages) == 0x24, "cRZLanguageManager layout");
 static_assert(offsetof(cRZLanguageManager, mLanguage) == 0x2c, "cRZLanguageManager layout");
 static_assert(offsetof(cRZLanguageManager, mCountry) == 0x30, "cRZLanguageManager layout");

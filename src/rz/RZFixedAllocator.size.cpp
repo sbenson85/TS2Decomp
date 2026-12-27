@@ -61,12 +61,22 @@ void cRZFastFixedAllocator2Common::ReleaseEmptyPage(RZFixedPage *page)
     FreePage(page);
 }
 
+void cRZFastFixedAllocator2Common::FreeRing(RZFixedPage *head)
+{
+    if (!head) return;
+    // The walk follows the word at +4 (prev). The link is read before FreePage, which frees the page.
+    for (RZFixedPage *page = head->prev; page != head;) {
+        RZFixedPage *after = page->prev;
+        FreePage(page);
+        page = after;
+    }
+    FreePage(head);
+}
+
 void cRZFastFixedAllocator2Common::FreeRings()
 {
-    // 0x1be23b calls slot 3 of its `this` for each page: this object.
-    auto *visitor = reinterpret_cast<RZListNodeVisitor *>(this);
-    visitor->VisitNodesThenHead(mCurrent);
-    visitor->VisitNodesThenHead(mFull);
+    FreeRing(mCurrent);
+    FreeRing(mFull);
 }
 
 } // namespace rz

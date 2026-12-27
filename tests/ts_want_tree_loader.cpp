@@ -266,7 +266,7 @@ uint32_t StreamRead(Obj *, uint32_t *args)
 uint32_t FrameworkCreate(Obj *, uint32_t *args)
 {
     if (gPlan.createOk || gPlan.createSetsOut) *reinterpret_cast<void **>(uintptr_t(args[2])) = &F(kParser);
-    return gPlan.createOk;
+    return 0x5c5c5c00u | gPlan.createOk; // a bool in al: the callers test the low byte only
 }
 
 void SetupFakes()
@@ -307,7 +307,7 @@ void DigestNodes(Blob &d)
     d.push_back(uint32_t(nodes.size()));
     for (cTSWantNode *n : nodes) {
         d.push_back(uint32_t(n->mRefCount));
-        for (uint32_t w : n->mUnused08) d.push_back(w);
+        for (uint32_t w : n->mUnidentified08) d.push_back(w);
         d.push_back(n->mNodeId), d.push_back(n->mWantId), d.push_back(n->mSubjectType);
         d.push_back(n->mObjectField), d.push_back(n->mIntegerField);
         d.push_back(n->mVisible), d.push_back(n->mInheritSubject), d.push_back(n->mRegeneration);

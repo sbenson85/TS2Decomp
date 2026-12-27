@@ -15,7 +15,7 @@
 // infinities, so the span's rounding meets ties, exact whole numbers and the 2^23 edge.
 //
 // Compared: the event log, the object's bytes, the light sets, the sky samples (all four) and, for WallCorners, the
-// canary-filled quad. NaNs planted in the colours, the lights, mField1D4, mField1CC, the grey and the samples' sums.
+// canary-filled quad. NaNs planted in the colours, the lights, mSampleSaturation, mTileToCeiling, the grey and the samples' sums.
 #include "sg_lighting_world.h"
 
 #include "app/AppServices2.h"
@@ -24,6 +24,9 @@
 #include "simantics/ServiceRefVector.h"
 #include "world/WorldHeights.h"
 #include "world/cWorldDB.h"
+#include "rz/StaticGetters.h"
+#include "rz/StaticGetters2.h"
+#include "world/WorldStructureQueries.h"
 
 #include <set>
 #include <vector>
@@ -146,7 +149,7 @@ uint8_t gFloorObjects[4][8];
 void __fastcall Terrain40Slot(FakeTerrain2 *self, void *, uint32_t *out)
 {
     gLog.push_back(0x40);
-    out[0] = self->salt, out[1] = ~self->salt;
+    out[0] = self->salt; // a WorldName is one word (the slot's result is not read)
 }
 void **__fastcall FloorObjectSlot(FakeTerrain2 *self, void *, void **out, const uint8_t *quadrant)
 {
@@ -332,8 +335,8 @@ void PassTest(difftest::Context &ctx, uint32_t rva, const char *what, Original o
     svcfx::AllocatorScope allocator;
     PassGlobals globals;
     FillPassFakes();
-    shape::CodePatch colours(0x20e006, reinterpret_cast<const void *>(&StandColours));
-    shape::CodePatch room(0x7f2340, reinterpret_cast<const void *>(&StandRoom));
+    shape::StandIn colours(0x20e006, &GetCachedPaintingService, &StandColours);
+    shape::StandIn room{0x7f2340u, &worldstructure::RoomBehindWall, &StandRoom};
     AtBothPrecisions(ctx, what, 4000, [&](uint32_t seed, const char *label) {
         Blob outcome[2];
         for (int side = 0; side < 2; ++side) {
@@ -421,7 +424,7 @@ DIFF_TEST(sg_lighting_passes_wall_corners, 0x2d8120)
     gRoofsVT[37] = reinterpret_cast<void *>(&UnderRoofSlot);
     gRoofsVT[22] = reinterpret_cast<void *>(&RoofHeightSlot);
     gCornerWorldVT[36] = reinterpret_cast<void *>(&RoofsSlot);
-    shape::CodePatch world(0x20e0b2, reinterpret_cast<const void *>(&StandWorld));
+    shape::StandIn world{0x20e0b2u, &GetWorldDB, &StandWorld};
     shape::StandIn ground{0x7e4680u, &worldheights::GroundHeightAt, &StandGround};
     AtBothPrecisions(ctx, "wall corners", 30000, [&](uint32_t seed, const char *label) {
         Blob outcome[2];

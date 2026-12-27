@@ -12,6 +12,8 @@
 #include "difftest.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistBinaryReader.h"
+#include "gz/cIGZIStream.h"
+#include "gz/cIGZPersistDBSerialRecord.h"
 
 #include <array>
 #include <cstring>
@@ -24,7 +26,12 @@
 namespace {
 
 using Reader = cGZPersistBinaryReader;
-using RingEntry = Reader::RingEntry;
+// The words of one deque element the lookup reads: the data pointers of Entry::mResources (+0) and mObjects (+0xc).
+struct RingEntry {
+    void **mFirst;
+    uint32_t mPad4, mPad8;
+    void **mSecond;
+};
 
 constexpr size_t kSlotCount = 30;
 constexpr size_t kOutBytes = 64; // output area; canaries are kCanary bytes on each side
@@ -46,9 +53,10 @@ std::vector<Event> gLog;
 uint8_t *gOutBase = nullptr; // delegate destinations are logged relative to this
 
 // Serves n bytes to dst, or fails when refused or when fewer than n bytes remain. A failed read
-// leaves dst untouched (the getters then return whatever their result slot held, which the
-// original makes deterministic: bytes of `this` or of an argument). Tests of functions whose result
-// slot is uninitialised stack set gFillOnFailure so both sides see the same bytes.
+// leaves dst untouched; with gFillOnFailure set it writes a filler instead. The scalar getters set it:
+// after a failed read the original returns whatever its result slot held (bytes of `this` or of an
+// argument), a value no caller can rely on, and ours returns 0. GetObjectRef sets it for its flags, and
+// GetBoolArray because the original's first byte is that of its count argument, ours 0.
 bool gFillOnFailure = false;
 bool Serve(void *dst, uint32_t n)
 {
@@ -153,13 +161,9 @@ Slots MakeSlots(difftest::Context &ctx)
     return s;
 }
 
-template <typename M> void *Addr(M pmf)
-{
-    static_assert(sizeof(M) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
+// The body in our vtable's slot. The members are virtual, so a member pointer would dispatch through whatever table
+// the reader under test carries.
+void *OurSlot(int slot) { return static_cast<void *const *>(Reader::OwnVTable())[slot]; }
 
 // The ring the readers point at. Built per trial; the readers only read it.
 struct Ring {
@@ -205,16 +209,16 @@ void BuildRing(Setup &s, std::mt19937 &rng)
 // Lays a reader out as the constructor and creator leave it, with the given vtable.
 void InitReader(Reader &r, const void *vtable, const Setup &s)
 {
-    std::memset(&r, 0, sizeof(r));
-    r.mVTable = vtable;
+    // Raw words: the fixture's ring is the deque's {proxy, map, map size, offset, size} over its own blocks, and the
+    // game's table goes in the vtable word.
+    std::memset(static_cast<void *>(&r), 0, sizeof(r));
+    const uint32_t ring[5] = {uint32_t(uintptr_t(s.ring.sentinel)), uint32_t(uintptr_t(s.ring.buffer.data())),
+                              s.capacity, s.head, s.count};
+    std::memcpy(static_cast<void *>(&r), &vtable, sizeof(vtable));
+    std::memcpy(static_cast<void *>(&r.mEntries), ring, sizeof(ring));
     r.mRefCount = s.refs;
-    r.mSentinel = const_cast<uint32_t *>(s.ring.sentinel);
-    r.mBuffer = const_cast<RingEntry **>(s.ring.buffer.data());
-    r.mCapacity = s.capacity;
-    r.mHead = s.head;
-    r.mCount = s.count;
-    r.mStream = &gStream;
-    r.mDelegate = s.delegate ? &gDelegate : nullptr;
+    r.mStream = reinterpret_cast<cIGZIStream *>(&gStream);
+    r.mDelegate = s.delegate ? reinterpret_cast<cIGZPersistDBSerialRecord *>(&gDelegate) : nullptr;
 }
 
 // ---- outcomes ------------------------------------------------------------------------------------
@@ -274,8 +278,8 @@ alignas(16) unsigned char gReaderStorage[sizeof(Reader)];
 
 Outcome RunSide(const void *vtable, const Case &c, Mode mode)
 {
-    Reader &reader = *new (gReaderStorage) Reader();
-    InitReader(reader, vtable, *c.setup);
+    Reader &reader = *reinterpret_cast<Reader *>(gReaderStorage);
+    InitReader(reader, mode == Mode::Direct ? Reader::OwnVTable() : vtable, *c.setup);
 
     // The output starts on a 256-byte boundary, so code whose result depends on the low byte of an
     // address (the destination's, or another argument's) behaves the same on every run.
@@ -378,7 +382,7 @@ DIFF_TEST(cGZPersistBinaryReader_QueryInterface, 0x9bfcb0)
     InitFakes();
     std::mt19937 rng(0x9bfcb0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 0, Addr(&Reader::QueryInterface));
+    const Slots routed = Route(plain, 0, OurSlot(0));
     const uint32_t ids[] = {0, 1, 2, 0xfb0c4343u, 0xfb0c4344u, 0xfb0c4345u, 0x80000001u, 0xffffffffu};
     for (int i = 0; i < 3000; ++i) {
         Setup s;
@@ -398,10 +402,11 @@ DIFF_TEST(cGZPersistBinaryReader_QueryInterface, 0x9bfcb0)
 
 DIFF_TEST(cGZPersistBinaryReader_GetBool, 0x9c0510)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0510);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 4, Addr(&Reader::GetBool));
+    const Slots routed = Route(plain, 4, OurSlot(4));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -410,14 +415,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetBool, 0x9c0510)
                }};
         RunCase(ctx, "GetBool", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetSint8, 0x9c0800)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0800);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 5, Addr(&Reader::GetSint8));
+    const Slots routed = Route(plain, 5, OurSlot(5));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -426,14 +433,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetSint8, 0x9c0800)
                }};
         RunCase(ctx, "GetSint8", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetUint8, 0x9c0900)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0900);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 6, Addr(&Reader::GetUint8));
+    const Slots routed = Route(plain, 6, OurSlot(6));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -442,14 +451,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetUint8, 0x9c0900)
                }};
         RunCase(ctx, "GetUint8", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetSint16, 0x9c0740)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0740);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 7, Addr(&Reader::GetSint16));
+    const Slots routed = Route(plain, 7, OurSlot(7));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -458,14 +469,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetSint16, 0x9c0740)
                }};
         RunCase(ctx, "GetSint16", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetSint32, 0x9c07a0)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c07a0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 9, Addr(&Reader::GetSint32));
+    const Slots routed = Route(plain, 9, OurSlot(9));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -474,14 +487,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetSint32, 0x9c07a0)
                }};
         RunCase(ctx, "GetSint32", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetUint32, 0x9c08a0)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c08a0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 10, Addr(&Reader::GetUint32));
+    const Slots routed = Route(plain, 10, OurSlot(10));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -490,14 +505,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetUint32, 0x9c08a0)
                }};
         RunCase(ctx, "GetUint32", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetFloat32, 0x9c0570)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0570);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 11, Addr(&Reader::GetFloat32));
+    const Slots routed = Route(plain, 11, OurSlot(11));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -506,14 +523,16 @@ DIFF_TEST(cGZPersistBinaryReader_GetFloat32, 0x9c0570)
                }};
         RunCase(ctx, "GetFloat32", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetFloat64, 0x9c05d0)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c05d0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 12, Addr(&Reader::GetFloat64));
+    const Slots routed = Route(plain, 12, OurSlot(12));
     gFillOnFailure = true; // the original reads into 8 bytes of uninitialised stack
     for (int i = 0; i < 3000; ++i) {
         Setup s;
@@ -531,7 +550,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetBoolArray, 0x9c0530)
     InitFakes();
     std::mt19937 rng(0x9c0530);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 13, Addr(&Reader::GetBoolArray));
+    const Slots routed = Route(plain, 13, OurSlot(13));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -540,7 +559,9 @@ DIFF_TEST(cGZPersistBinaryReader_GetBoolArray, 0x9c0530)
                    Invoke<void>(m, ctx, 0x9c0530, 13, &Reader::GetBoolArray, r, reinterpret_cast<bool *>(out), count);
                    return std::vector<uint8_t>{};
                }};
+        gFillOnFailure = true; // see Serve
         RunCase(ctx, "GetBoolArray", plain, routed, c);
+        gFillOnFailure = false;
     }
 }
 
@@ -549,7 +570,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetVoid, 0x9c0820)
     InitFakes();
     std::mt19937 rng(0x9c0820);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 14, Addr(&Reader::GetVoid));
+    const Slots routed = Route(plain, 14, OurSlot(14));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -566,7 +587,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetSint16Array, 0x9c0760)
     InitFakes();
     std::mt19937 rng(0x9c0760);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 16, Addr(&Reader::GetSint16Array));
+    const Slots routed = Route(plain, 16, OurSlot(16));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         s.delegate = rng() % 2;
@@ -585,7 +606,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetSint32Array, 0x9c07c0)
     InitFakes();
     std::mt19937 rng(0x9c07c0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 18, Addr(&Reader::GetSint32Array));
+    const Slots routed = Route(plain, 18, OurSlot(18));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         s.delegate = rng() % 2;
@@ -604,7 +625,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetFloat32Array, 0x9c0590)
     InitFakes();
     std::mt19937 rng(0x9c0590);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 20, Addr(&Reader::GetFloat32Array));
+    const Slots routed = Route(plain, 20, OurSlot(20));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         s.delegate = rng() % 2;
@@ -623,7 +644,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetObjectRef, 0x9c06b0)
     InitFakes();
     std::mt19937 rng(0x9c06b0);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 25, Addr(&Reader::GetObjectRef));
+    const Slots routed = Route(plain, 25, OurSlot(25));
     const uint32_t ids[] = {0, 1, 5, 2, 0x1234u, 0xfb0c4344u, 0xfb0c4345u};
     for (int i = 0; i < 4000; ++i) {
         Setup s;
@@ -636,22 +657,27 @@ DIFF_TEST(cGZPersistBinaryReader_GetObjectRef, 0x9c06b0)
         const uint32_t index = static_cast<uint32_t>(rng() % 8);
         std::vector<uint8_t> data = {flag1, flag2, uint8_t(index), 0, 0, 0};
         const uint32_t id = i < 7 ? ids[i] : static_cast<uint32_t>(rng() % 3 == 0 ? 1u : rng());
-        const bool checkRet = flag1 != 0; // with no flag the return is the low byte of the out pointer
         Case c{&s, data, false, [&](Mode m, Reader *r, uint8_t *out) {
-                   return Bytes(Invoke<bool>(m, ctx, 0x9c06b0, 25, &Reader::GetObjectRef, r, id, reinterpret_cast<void **>(out)));
+                   const bool found = Invoke<bool>(m, ctx, 0x9c06b0, 25, &Reader::GetObjectRef, r, id, reinterpret_cast<void **>(out));
+                   // Compared only when an element was asked: for an absent reference or a null element the original
+                   // leaves a stray byte in al (of `out`, of the index) and ours returns false.
+                   for (const Event &e : gLog)
+                       if (e[0] == 3) return Bytes(found);
+                   return std::vector<uint8_t>{};
                }};
         gFillOnFailure = true; // its flags and index live in uninitialised stack
-        RunCase(ctx, "GetObjectRef", plain, routed, c, checkRet);
+        RunCase(ctx, "GetObjectRef", plain, routed, c);
         gFillOnFailure = false;
     }
 }
 
 DIFF_TEST(cGZPersistBinaryReader_GetUint16, 0x9c0840)
 {
+    gFillOnFailure = true; // see Serve
     InitFakes();
     std::mt19937 rng(0x9c0840);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, 8, Addr(&Reader::GetUint16));
+    const Slots routed = Route(plain, 8, OurSlot(8));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         RandomRing(s, rng);
@@ -661,6 +687,7 @@ DIFF_TEST(cGZPersistBinaryReader_GetUint16, 0x9c0840)
                }};
         RunCase(ctx, "GetUint16", plain, routed, c);
     }
+    gFillOnFailure = false;
 }
 
 // The three array readers added with ReadRoot: delegate slot, stream slot and element size each.
@@ -670,7 +697,7 @@ void RunArrayTest(difftest::Context &ctx, uint32_t rva, int slot, void (Reader::
     InitFakes();
     std::mt19937 rng(rva);
     const Slots plain = MakeSlots(ctx);
-    const Slots routed = Route(plain, slot, Addr(member));
+    const Slots routed = Route(plain, slot, OurSlot(slot));
     for (int i = 0; i < 3000; ++i) {
         Setup s;
         s.delegate = rng() % 2;
@@ -705,14 +732,14 @@ DIFF_TEST(cGZPersistBinaryReader_GetGZStrAndSkip, 0x9c0830)
     InitFakes();
     std::mt19937 rng(0x9c0830);
     const Slots plain = MakeSlots(ctx);
-    const Slots routedStr = Route(plain, 22, Addr(&Reader::GetGZStr));
-    const Slots routedSkip = Route(plain, 23, Addr(&Reader::Skip));
+    const Slots routedStr = Route(plain, 22, OurSlot(22));
+    const Slots routedSkip = Route(plain, 23, OurSlot(23));
     for (int i = 0; i < 400; ++i) {
         Setup s;
         RandomRing(s, rng);
         const uint32_t offset = static_cast<uint32_t>(rng() % 16) * 4;
         Case str{&s, {}, false, [&](Mode m, Reader *r, uint8_t *out) {
-                     return Bytes(Invoke<bool>(m, ctx, 0x9c0830, 22, &Reader::GetGZStr, r, static_cast<void *>(out + offset)));
+                     return Bytes(Invoke<bool>(m, ctx, 0x9c0830, 22, &Reader::GetGZStr, r, reinterpret_cast<cIGZString *>(out + offset)));
                  }};
         RunCase(ctx, "GetGZStr", plain, routedStr, str);
         const uint32_t n = static_cast<uint32_t>(rng());

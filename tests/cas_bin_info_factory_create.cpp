@@ -1,10 +1,11 @@
 // Differential tests for nTSCASCore::cTSBinInfoFactory::CreateInstance2 0xb89520 (src/cas/cTSBinInfoFactory.cpp). Lane DY.
 // (The uint32 property-set serializer's constructor / destructor test moved to tests/gz_property_set_uint32.cpp, lane EQ.)
 //
-// CreateInstance2 builds real CAS resources on both sides (their original constructors 0xb922d0 / 0xb86e30 /
-// 0xb86ea0). For each record type (and unknown ones) and several iids the result, whether out was set, the face
-// handed out (its first 0x40 bytes by their kinds, heap pointers as their blocks) and its reference count are compared; the face
-// is then released, which destroys the resource on both sides.
+// CreateInstance2 builds real CAS resources on both sides: by their original constructors (outfit data 0xb922d0, bin
+// 0xb86e30, Sim fragment 0xb86ea0) on the original's side, as our cTSSimOutfitData, cTSBinInfo and cTSSimFragment on
+// ours. For each record type (and unknown ones) and several iids the result, whether out was
+// set, the size of the resource's block, the face handed out (its first 0x40 bytes by their kinds, heap pointers as their blocks) and its reference count are
+// compared; the face is then released, which destroys the resource on both sides.
 #include "difftest.h"
 #include "heap_poison.h"
 #include "ts_services_fixture.h"
@@ -34,6 +35,16 @@ constexpr char kOutfitKinds[] = "pppp-p-d d";
 constexpr char kBinInfoKinds[] = "pd-----h -h-d";
 constexpr char kFragmentKinds[] = "pd-dd";
 
+// The size of the live heap block `p` points into; 0 when it is in none.
+uint32_t BlockSize(const void *p)
+{
+    for (size_t i = 0; i < normwords::gHeapLive; ++i) {
+        const normwords::HeapBlock &block = normwords::gHeap[i];
+        if (svcfx::P(p) >= block.lo && svcfx::P(p) < block.hi) return uint32_t(block.hi - block.lo);
+    }
+    return 0;
+}
+
 } // namespace
 
 DIFF_TEST(BinInfoFactory_CreateInstance2, 0xb89520)
@@ -53,17 +64,20 @@ DIFF_TEST(BinInfoFactory_CreateInstance2, 0xb89520)
             Blob result[2];
             for (int s = 0; s < 2; ++s) {
                 svcfx::ResetAll(); // the side's heap blocks are registered from here
-                alignas(8) uint8_t memory[sizeof(Factory)] = {};
-                auto *factory = reinterpret_cast<Factory *>(memory);
-                factory->mVTable = GameAddress<const void>(Factory::kVTable);
-                factory->mUnknownVTable = GameAddress<const void>(Factory::kUnknownVTable);
+                const void *origFactory[3] = {GameAddress<const void>(Factory::kVTable),
+                                              GameAddress<const void>(Factory::kUnknownVTable), nullptr};
+                Factory ownFactory;
+                cIGZPersistResourceFactory *const iface = &ownFactory;
                 void *out = reinterpret_cast<void *>(uintptr_t(0x1234));
                 const uint32_t r = s == 0
                     ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t)>(0xb89520)(
-                          factory, type, iid, &out, 7, 8)
-                    : factory->CreateInstance2(type, iid, &out, 7, 8);
+                          origFactory, type, iid, &out, 7, 8)
+                    : iface->CreateInstanceByType(type, iid, &out, 7, 8);
                 result[s] = {r & 0xff, svcfx::NormOut(svcfx::P(out), 0x1234)};
                 if (r & 0xff) {
+                    const uint32_t size = BlockSize(out);
+                    if (size == 0) ctx.Fail("CreateInstance2: the resource is in no block the test knows");
+                    result[s].push_back(size);
                     if (type == Factory::kTypeOutfitData) svcfx::DumpWords(result[s], out, 0x40, kOutfitKinds);
                     else if (type == Factory::kTypeBinInfo) svcfx::DumpWords(result[s], out, 0x40, kBinInfoKinds);
                     else svcfx::DumpWords(result[s], out, 0x40, kFragmentKinds);

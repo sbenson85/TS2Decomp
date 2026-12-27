@@ -169,7 +169,7 @@ struct Scope {
         VirtualProtect(table, sizeof(savedTable), PAGE_READWRITE, &old);
         std::memcpy(savedTable, table, sizeof(savedTable));
         for (unsigned i = 0; i < kFormats; ++i) table[i] = uint32_t(uintptr_t(&gFormats[i]));
-        gStore.table = reinterpret_cast<cPixelFormat *const *>(gFormatPtrs);
+        gStore.table = reinterpret_cast<cIPixelFormat *const *>(gFormatPtrs);
         gStore.unknown = nullptr;
         gStore.createIterator = nullptr;
         savedProvider = CurrentPixelFormatStoreProvider();

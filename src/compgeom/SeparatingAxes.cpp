@@ -99,7 +99,7 @@ FramePlacement *FramePlacement::Invert()
 
 FramePlacement *FramePlacement::Compose(const FramePlacement *other)
 {
-    mUnknown0 |= other->mUnknown0;
+    mFlags |= other->mFlags;
     reinterpret_cast<Matrix3x3 *>(mMatrix)->MultiplyBy(reinterpret_cast<const Matrix3x3 *>(other->mMatrix));
     float moved[3];
     const_cast<FramePlacement *>(other)->TransformPoint(moved, mOffset);

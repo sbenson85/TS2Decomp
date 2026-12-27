@@ -11,6 +11,7 @@
 #define NOMINMAX
 #include "app/ReportFinish.h"
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "game/game.h"
 #include "rz/cRZString.h"
 #include "rz/cRZTextFile.h"
@@ -118,14 +119,6 @@ struct Script {
 int gWalkCalls, gSymCalls, gLineCalls;
 uint32_t gWritten;
 std::string gSidePath; // this side's copy of the source file: its name is masked in what is written
-
-// The game's file functions in "wide" mode are the sandbox's, so both sides' file handles are known to it.
-void SetWideFileFunctions(difftest::Context &ctx, bool on)
-{
-    static const uint32_t globals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-    static const char *const names[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(globals[i]) = on ? difftest::SandboxFunction(names[i]) : nullptr;
-}
 
 bool Roll(int kind, int index, int percent)
 {
@@ -308,7 +301,7 @@ DIFF_TEST(ReportFinish_WriteCallStack, kWalk)
     gFileVt[16] = reinterpret_cast<void *>(&FakeWrite);
 
     // The source file the line lookups name: eight lines with blanks to trim.
-    SetWideFileFunctions(ctx, true);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     const char *const kSource = "int main()\r\n{\r\n\t  return 0;  \t\r\n\r\n    call(x);\n  \t\n} // end   \r\nlast line without terminator";
     const std::wstring wideGood[2] = {difftest::SandboxPath(L"stack_source_a.txt"), difftest::SandboxPath(L"stack_source_b.txt")};
     WriteBytes(wideGood[0], kSource);
@@ -401,7 +394,7 @@ DIFF_TEST(ReportFinish_WriteCallStack, kWalk)
             *reinterpret_cast<void **>(raw + 0xa0) = gFileVt;
             *reinterpret_cast<int32_t *>(raw + 0xa0 + 0x9c) = charSize;
             if (side == 0) ctx.Original<void(__thiscall *)(void *, const CONTEXT *)>(kWalk)(raw, &context);
-            else appbase::WriteCallStack(reinterpret_cast<appbase::ExceptionReporterObject *>(raw), nullptr, &context);
+            else reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->WriteCallStack(&context);
             results[side] = "walk " + std::to_string(gWalkCalls) + " sym " + std::to_string(gSymCalls) + " line " + std::to_string(gLineCalls) + " written " +
                             std::to_string(gWritten) + "\n" + Joined();
         }
@@ -410,5 +403,4 @@ DIFF_TEST(ReportFinish_WriteCallStack, kWalk)
 
     std::memcpy(table, savedTable, sizeof(savedTable));
     *codePage = savedCodePage;
-    SetWideFileFunctions(ctx, false);
 }

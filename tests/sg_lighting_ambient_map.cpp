@@ -24,7 +24,7 @@ namespace {
 
 using namespace lightfx;
 
-constexpr uint32_t kPersistCell = 0x10faf6c; // CachedServiceGetter<0x10faf6c, ...> (0xb390c0)'s cache
+constexpr uint32_t kPersistCell = 0x10faf6c; // CachedServiceGetter<ts2_rva_10faf6c, ...> (0xb390c0)'s cache
 constexpr int kImages = 4;
 
 FakeRef gImages[kImages], gResource, gBuffer;
@@ -42,10 +42,13 @@ struct World {
     int32_t swapAt;  // the pixel read during which the slot is given another image (-1: none): the target is read
                      // before the pixel
     uint32_t group, instance;
-    const void *slot;
+    nGZSceneGraph::cIImageData *slot;
 };
 World gW;
 int32_t gReads;
+
+// The fake image the pool holds at `index`, as the slot holds it.
+nGZSceneGraph::cIImageData *PoolImage(uint32_t index) { return reinterpret_cast<nGZSceneGraph::cIImageData *>(&gImages[index]); }
 
 uint32_t Id(const void *p)
 {
@@ -89,7 +92,7 @@ uint32_t __fastcall BufferHeight(FakeRef *self, void *) { return L(0x300a), L(Id
 uint32_t __fastcall BufferPixel(FakeRef *self, void *, uint32_t x, uint32_t y)
 {
     L(0x3015), L(Id(self)), L(x), L(y);
-    if (gReads == gW.swapAt) gW.slot = &gImages[(Id(gW.slot) + 1) % kImages];
+    if (gReads == gW.swapAt) gW.slot = PoolImage((Id(gW.slot) + 1) % kImages);
     if (gReads++ == gW.throwAt) throw 0xb409u;
     uint32_t h = gW.seed * 0x9e3779b9u ^ (x * 0x85ebca6bu) ^ (y * 0xc2b2ae35u);
     h ^= h >> 15, h *= 0x2c1b3c6du, h ^= h >> 12;
@@ -163,7 +166,7 @@ void Draw(uint32_t seed)
     const uint32_t groups[] = {0, 0x8ba01057u, gen()};
     gW.group = groups[gen() % 3];
     gW.instance = gen() % 4 == 0 ? 0 : gen();
-    gW.slot = gen() % 2 ? nullptr : &gImages[gen() % kImages];
+    gW.slot = gen() % 2 ? nullptr : PoolImage(gen() % kImages);
     gW.swapAt = gen() % 4 == 0 ? int32_t(gen() % 12) : -1;
     // A slot that would stay empty after a failed creation is never drawn: the original uses it unchecked
     // (ORIGINAL-BUG in src), so the framework always makes one here.
@@ -184,7 +187,7 @@ Blob Snapshot(const SavedGlobals &globals, uint32_t result, bool threw, long lon
 struct Scope {
     svcfx::AllocatorScope allocator;
     SavedGlobals globals;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     Scope()
     {
         globals.Save(kPersistCell, 4);
@@ -194,7 +197,7 @@ struct Scope {
     }
 };
 
-using Fn = uint8_t(__cdecl *)(uint32_t, const void *, const void **);
+using Fn = uint8_t(__cdecl *)(uint32_t, uint32_t, nGZSceneGraph::cIImageData **);
 
 } // namespace
 
@@ -209,14 +212,13 @@ DIFF_TEST(sg_lighting_ambient_map_load, 0xb409f0)
         gLog.clear();
         ctx.Mark(side ? "ours" : "original");
         const Fn fn = side ? &nTSSG::LoadAmbientMapImage : original;
-        const void *const instance = reinterpret_cast<const void *>(uintptr_t(gW.instance));
         difftest::AllocationCounter heap;
         uint32_t result = 0;
         bool threw = false;
         // Every AddRef / Release notes what the slot holds then (the failure path empties it before the release).
         gOnRef = [] { L(0x6000), L(Id(gW.slot)); };
         try {
-            result = fn(gW.group, instance, &gW.slot);
+            result = fn(gW.group, gW.instance, &gW.slot);
         } catch (uint32_t e) {
             threw = true;
             L(0xdead), L(e);

@@ -1,6 +1,10 @@
-// Differential test for cGZRect's intersection 0x373520 (lane 261108s, src/gz/cGZRect.cpp): random rectangles built
-// to touch, overlap by one, nest, invert and sit at the int32 edges, the result written into a separate rectangle or
-// into either input; the written words, the canary words around them and the low byte of the answer compared.
+// Differential tests for cGZRect (src/gz/cGZRect.cpp).
+//   SG_GZRectIntersect   0x373520 (lane 261108s): random rectangles built to touch, overlap by one, nest, invert and sit
+//       at the int32 edges, the result written into a separate rectangle or into either input; the written words, the
+//       canary words around them and the low byte of the answer compared.
+//   GZRect_Equals        0x2144da (lane 261204am): operator==, a rectangle against a copy of itself with none, one or
+//       several words changed (each word on its own, by one or by a high bit), or against itself; the low byte of the
+//       answer and both rectangles afterwards compared.
 #include "difftest.h"
 
 #include "gz/cGZRect.h"
@@ -80,4 +84,56 @@ DIFF_TEST(SG_GZRectIntersect, 0x373520)
     }
     if (hits < 10000 || misses < 10000 || ties < 10000)
         ctx.Fail("coverage: %u overlapping, %u apart, %u touching", hits, misses, ties);
+}
+
+namespace {
+
+using EqualsFn = uint32_t(__thiscall *)(const cGZRect *, const cGZRect *);
+
+int32_t &Word(cGZRect &r, unsigned i)
+{
+    int32_t *const words[] = {&r.left, &r.top, &r.right, &r.bottom};
+    return *words[i];
+}
+
+} // namespace
+
+// Verifies: cGZRect::operator== 0x2144da.
+DIFF_TEST(GZRect_Equals, 0x2144da)
+{
+    const EqualsFn original = ctx.Original<EqualsFn>(0x2144da);
+    std::mt19937 rng(0x2144da);
+    unsigned equal = 0, differByWord[4] = {};
+    for (unsigned i = 0; i < 200000 && ctx.failures.size() < 8; ++i) {
+        cGZRect a, b;
+        Pick(rng, a, b);
+        if (rng() % 8 == 0) a = {Edge(rng, 0), Edge(rng, 0), Edge(rng, 0), Edge(rng, 0)};
+        const unsigned how = rng() % 4;
+        if (how != 3) b = a; // otherwise b stays as picked (near a's edges)
+        if (how == 1) {      // one word changed
+            const unsigned w = rng() % 4;
+            Word(b, w) = int32_t(uint32_t(Word(b, w)) + (rng() % 2 ? 1u : 0x80000000u));
+        } else if (how == 2) { // any words changed
+            for (unsigned w = 0; w < 4; ++w)
+                if (rng() % 2) Word(b, w) = int32_t(uint32_t(Word(b, w)) ^ (1u << (rng() % 32)));
+        }
+        const bool self = rng() % 16 == 0;
+        cGZRect wantA = a, wantB = b, gotA = a, gotB = b;
+        const uint8_t want = uint8_t(original(&wantA, self ? &wantA : &wantB));
+        const uint8_t got = uint8_t(self ? gotA == gotA : gotA == gotB);
+        ++ctx.cases;
+        if (want) ++equal;
+        for (unsigned w = 0; w < 4; ++w)
+            if (Word(a, w) != Word(b, w)) {
+                if (!self) ++differByWord[w];
+                break;
+            }
+        if (want != got || std::memcmp(&wantA, &gotA, sizeof wantA) || std::memcmp(&wantB, &gotB, sizeof wantB))
+            ctx.Fail("case %u%s: a (%d %d %d %d) b (%d %d %d %d): original %u, ours %u", i, self ? " (self)" : "", a.left,
+                     a.top, a.right, a.bottom, b.left, b.top, b.right, b.bottom, want, got);
+    }
+    if (equal < 20000 || differByWord[0] < 5000 || differByWord[1] < 5000 || differByWord[2] < 5000 ||
+        differByWord[3] < 5000)
+        ctx.Fail("coverage: %u equal, first differing word %u / %u / %u / %u", equal, differByWord[0], differByWord[1],
+                 differByWord[2], differByWord[3]);
 }

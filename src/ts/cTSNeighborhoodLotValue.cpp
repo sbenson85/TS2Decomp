@@ -10,14 +10,16 @@
 #include "ifaces/cITSLotInfo.h"
 #include "ifaces/cITSNeighborhood.h"
 #include "ifaces/cITSNeighborhoodInfo.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ifaces/cITSPersistSystem.h"
 #include "ifaces/cTSSimulator.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
+#include "ts/TSNeighborhoodHelpers.h"
 #include "ts/cTSNeighborhood.h"
 #include "ts/cTSNeighborhoodInternal.h"
+#include "world/WorldLotQueries.h"
 
 namespace {
 using namespace nbhood;
@@ -33,14 +35,11 @@ constexpr uint32_t kGlobalFlagB = 0x15;
 constexpr uint32_t kOwnerKindWithScale = 2;
 constexpr uint32_t kLotTypeResidential = 0, kLotTypeNoValue = 2, kLotTypeCommunity = 3;
 constexpr uint32_t kTuningOwnerScale = 3;
-constexpr uint32_t kCatalogCache = 0x10cc2d4;
 
 // 0x20ddbf: the catalog, cached the first time (slot 16 of the app singleton).
 ifaces::cITSCatalog *Catalog()
 {
-    void **cache = GameAddress<void *>(kCatalogCache);
-    if (*cache == nullptr) *cache = As<ifaces::cITSGlobals>(GetCachedSingleton())->GetCatalog();
-    return As<ifaces::cITSCatalog>(*cache);
+    return As<ifaces::cITSCatalog>(GetCachedCatalog());
 }
 
 // A length in 1/10 units, converted as the original does: unsigned to double, narrowed to float, times ten, truncated.
@@ -60,12 +59,12 @@ uint8_t cTSNeighborhood::GetLotValue(int32_t lotNumber, int32_t *valueOut, uint8
         StateController();   // fetched and dropped
         ifaces::cITSPersistSystem *persist = PersistSystem();
         Ref simulatorRef;
-        As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(kSimulatorClass, kSimulatorInterface, &simulatorRef.object);
+        GZCOM()->GetClassObject(kSimulatorClass, kSimulatorInterface, &simulatorRef.object);
         Ref fileRef;
-        As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(kFileRefClass, kFileRefInterface, &fileRef.object);
+        GZCOM()->GetClassObject(kFileRefClass, kFileRefInterface, &fileRef.object);
         auto *simulator = As<ifaces::cTSSimulator>(simulatorRef.object);
         bool fromRecord = false;
-        if (As<ifaces::cITSObjectFileRef>(fileRef.object)->BindFile(lot->GetFileName(), kBindForRead) == 0)
+        if (As<cITSObjectFileRef>(fileRef.object)->BindFile(static_cast<cIGZString *>(lot->GetFileName()), kBindForRead) == 0)
             fromRecord = persist->ReadResourceFromSegment(simulatorRef.object, fileRef.object, 1, 0) == 0;
         if (fromRecord) {
             const float scale = Catalog()->GetValueScale();
@@ -83,7 +82,7 @@ uint8_t cTSNeighborhood::GetLotValue(int32_t lotNumber, int32_t *valueOut, uint8
             lot->GetInnerBounds(rect);
             const int32_t width = Tenths(rect[2] - rect[0]);
             const int32_t height = Tenths(rect[3] - rect[1]);
-            value = OriginalFunction<int32_t(__cdecl *)(int32_t, int32_t), 0x7e2c80>()(width, height);
+            value = worldlot::ComputeLandValue(width, height);
         }
         if (applyOwnerScale != 0 && mOwner && As<ifaces::cITSNeighborhoodInfo>(mOwner)->GetKind() == kOwnerKindWithScale) {
             switch (lot->GetLotType()) {
@@ -103,7 +102,7 @@ uint8_t cTSNeighborhood::GetLotValue(int32_t lotNumber, int32_t *valueOut, uint8
                 break;
             }
         }
-        value += OriginalFunction<int32_t(__cdecl *)(int32_t), 0x54ca20>()(lotNumber);
+        value += ComputeBusinessLotValue(lotNumber);
     }
     *valueOut = value;
     *flagAOut = flagA;

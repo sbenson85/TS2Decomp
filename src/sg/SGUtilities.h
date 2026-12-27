@@ -23,6 +23,21 @@ class cIGZUnknown;
 class cIGZBuffer;
 class cRZString;
 
+namespace nGZEvent {
+struct cAttributeValue; // gz/cGZEventReflector.h
+}
+
+namespace nGZCompGeom {
+struct RigidTransform3; // compgeom/CompGeom.h
+} // namespace nGZCompGeom
+
+namespace nGZSceneDBAnim {
+class cIAnimResourceConst; // sg/cAnimResourceConst.h
+class cIChoreoQueue;       // sg/cIChoreoQueue.h
+class cIChoreoRequestAnim; // sg/cIChoreoRequestAnim.h
+class cIIKTarget;          // sg/cIKTarget.h
+} // namespace nGZSceneDBAnim
+
 namespace nGZSceneGraph {
 
 class cICompositionTreeNode;
@@ -30,6 +45,10 @@ class cITransformNode;
 class cIRenderableNode;
 class cIDataListExtension;
 class cIGeometryNode;
+class cIShape;
+
+// A flag argument the callee reads by its low byte; the game passes 0 or 1.
+inline bool LowByteFlag(uint32_t word) { return static_cast<uint8_t>(word) != 0; }
 
 // ---- property readers -------------------------------------------------------------------------------------------
 // cdecl (parser, name, value, changed): the parser's variable `name` (its slot 27, the text) evaluated by its function
@@ -71,9 +90,10 @@ bool SubtreeHasFlag(cICompositionTreeNode *node, uint32_t bit);
 // (slot 79), each when given; a child with flag `skipFlag` (when not negative) is skipped with its subtree.
 void SetLayersByFlag(cICompositionTreeNode *node, uint32_t bit, const char *add, const char *remove, int32_t skipFlag);
 
-// 0xaed420: every shape of every shape-ref node in the subtree (cIShapeRefNode, slot 93's range) gets its slot 34
-// called with (a, b) (the lot imposter's terrain hookup: the terrain and "terrain").
-void ForEachShapeBind(cICompositionTreeNode *node, void *a, const char *b);
+// 0xaed420: every shape of every shape-ref node in the subtree (cIShapeRefNode, slot 93's range) gets
+// cIShape::BindMaterial(material, subset) (the lot imposter's terrain hookup: the terrain object as the material, and
+// "terrain").
+void ForEachShapeBind(cICompositionTreeNode *node, void *material, const char *subset);
 
 // 0xae7d00: `box` (two corners) grown by the box, in `frameNode`'s frame (its world transform inverted, as a rotation
 // frame), of every shape-ref node in the subtree (flag 4) that is not everywhere (slot 70) and has a shape whose slot
@@ -85,8 +105,9 @@ void GrowByShapeBounds(float *box, int32_t skipFlag, cICompositionTreeNode *fram
 // 0xae1ed0: the node's extension of interface 0x1aff3bd4 (the animated face), uncounted, or null.
 void *AnimatedFaceOf(cICompositionTreeNode *node);
 
-// 0xae42c0: the animated face's extension 0x48ece762 (its slot 59, from the first), then that extension's answer for
-// 0x6a6fd04d (slot 12 of its second virtual base); that answer, uncounted, or null when either step says false.
+// 0xae42c0: the choreography queue's (the animated face's) IK handler (cIChoreoQueue::FindHandler, iid 0x48ece762, from
+// the first), then that handler's look-at animation (cIChoreoHandler::FindInterface, iid 0x6a6fd04d); that answer,
+// uncounted, or null when either step says false.
 void *ChannelOwnerOf(void *animated);
 
 // 0xaeb5b0: the node's next data-list extension after `after` (from the first when null) whose list name matches
@@ -102,8 +123,8 @@ cIDataListExtension *GetOrAddDataList(cICompositionTreeNode *node, const char *n
 // 0xae6870: 0 for a null or empty name, else StringKeyParser::Crc32(name, lower = 1).
 uint32_t NameCrc(const char *name);
 
-// 0xae4470: the object's slot 77 (no arguments; receiver class not settled) answers something other than 0x2fa18737.
-bool Slot77IsNotDefault(void *object);
+// 0xae4470: the queue's look-at animation class (LookAtClassId, slot 77) is something other than 0x2fa18737.
+bool LookAtClassIsNotDefault(nGZSceneDBAnim::cIChoreoQueue *queue);
 
 // 0xaeb6a0: every data list named `name` on the node (FindDataList from the first, each next found before the
 // current one is removed) is removed with slot 23, passed its cIExtension base.
@@ -119,11 +140,11 @@ void SetLayerTagInTree(cICompositionTreeNode *node, uint32_t tag);
 // 0xaeb190: every flag-5 node gets AddLayerBits(add) (slot 78), then RemoveLayerBits(remove) (slot 80); node first.
 void SetLayerBitsInTree(cICompositionTreeNode *node, uint32_t add, uint32_t remove);
 
-// 0xaeb210: with flags = node->GetFlags(): nothing (not even the children) when (maskB & flags) && !(maskD & flags);
-// else, when !(maskA & flags) && (maskC & flags) and flag 1 is set, slot 66 (SetBoundFlag) gets the raw word `value`;
-// then each child likewise.
-void SetBoundFlagInTree(cICompositionTreeNode *node, uint32_t value, uint32_t maskA, uint32_t maskB, uint32_t maskC,
-                        uint32_t maskD);
+// 0xaeb210: with flags = node->GetFlags(): nothing (not even the children) when (pruneMask & flags) &&
+// !(keepMask & flags); else, when !(skipMask & flags) && (requireMask & flags) and flag 1 is set, slot 66 (SetBoundFlag)
+// gets `value`'s low byte as its bool; then each child likewise.
+void SetBoundFlagInTree(cICompositionTreeNode *node, uint32_t value, uint32_t skipMask, uint32_t pruneMask,
+                        uint32_t requireMask, uint32_t keepMask);
 
 // 0xae7e60: every shape (slot 93's range, on nodes with flag 4) of every node in the subtree gets slot 45 with 0.
 void ResetShapesInTree(cICompositionTreeNode *node);
@@ -146,8 +167,9 @@ cIGZUnknown *ShapeRefInSubtree(cICompositionTreeNode *node);
 // the cell is Released after, so uncounted. Null for a null node.
 cIGZUnknown *ShapeRefOfNodeOrSubtree(cICompositionTreeNode *node);
 
-// 0xaebc70: the node's slot 50 object (null: false) is AddRef'd, given slot 39 (argument), Released; true.
-bool PassToSlot50Object(cICompositionTreeNode *node, uint32_t argument);
+// 0xaebc70: the node's slot 50 object (null: false) is AddRef'd, given slot 39 (out), Released; true.
+// (Slot 50 is the geometry/shape container the out-pointer is handed to.)
+bool FillGeometryContainer(cICompositionTreeNode *node, void *out);
 
 // 0xaed340: nothing for a null builder or part; else the builder's slot 42 range of counted iterators {cur, mid, end}:
 // while !cur->slot4(end), part->slot34(name, cur->slot5()) then cur->slot6(); then end, mid and cur are Released.
@@ -156,12 +178,12 @@ void BindNamedBuilderItems(const char *name, cIGZUnknown *builder, cIGZUnknown *
 // 0xaea980: appends the node (null: nothing), then each child's subtree in order (slot 42 range, slot 38 next), to `out`.
 // The vector is the caller's (three pointers, the game's layout); the growth is our std::vector's, on the process heap
 // the game's own growth uses too.
-void CollectNodes(cICompositionTreeNode *node, std::vector<void *> &out);
+void CollectNodes(cICompositionTreeNode *node, std::vector<cICompositionTreeNode *> &out);
 
 // 0xaea9f0: for the node (null: nothing): QueryInterface(shape-ref) into a cell, whose pointer (not the answer) decides
 // whether each shape of its slot 93 range is appended to `out`; then each child's subtree in order; the cell's pointer is
 // Released last.
-void CollectShapes(cICompositionTreeNode *node, std::vector<void *> &out);
+void CollectShapes(cICompositionTreeNode *node, std::vector<cIShape *> &out);
 
 // 0xae6900: a name of two or more characters that starts with "l_" appends "r_" to the builder (its slot 4) and then the rest
 // of the name (slot 20, text and length); "r_" appends "l_" likewise; anything else appends the name whole (slot 4).
@@ -172,12 +194,12 @@ void AppendSideSwappedName(const char *name, cIGZUnknown *builder);
 // the iterators are Released (end, mid, cur) either way.
 int32_t IndexOfNamedPair(cIGZUnknown *owner, uint32_t key, const char *first, const char *second);
 
-// 0xaeab90: a table held in `*cell` (created by the framework's class 0x9d054f52 when null, then given setupArg by slot
-// 16); when its slot 19 mode is not `mode` it is cleared (18), given the mode (17) and classArg (3). Each of its slot 20
+// 0xaeab90: a table held in `*cell` (created by the framework's class 0x9d054f52 when null, then given `filter` by slot
+// 16); when its slot 19 mode is not `mode` it is cleared (18), given the mode (17) and run over `root` (3). Each of its slot 20
 // entries (slot 21) with an IndexOfNamedPair(entry, mode, first, second) hit gets slot 7 (mode, index, value). True when
 // any entry did.
-bool ApplyNamedPairs(uint32_t classArg, uint32_t setupArg, uint32_t mode, const char *first, const char *second,
-                     uint32_t value, cIGZUnknown **cell);
+bool ApplyNamedPairs(cICompositionTreeNode *root, uint32_t filter, uint32_t mode, const char *first, const char *second,
+                     const nGZEvent::cAttributeValue *value, cIGZUnknown **cell);
 
 // ---- choreography (lane 261111c, src/sg/SGUtilitiesChoreo.cpp) ----------------------------------------------------
 // The animated face (0x1aff3bd4) is an nGZSceneDBAnim::cChoreoQueue's cIChoreoQueue face: its own vtable at +0 (slots
@@ -216,8 +238,8 @@ bool MakeAnimationBlend(void **out, void *animation, float speed, int32_t loops,
 // 0xe6e97a71 or 0x7af75043 (group 0xfb5b3383); then attached to `target` (its slot 10 (controller)). Returns true.
 bool AttachAnimation(void **out, void *target, void *scene, const void *placement, void *animation, int32_t now,
                      int32_t start, float a7, float a8, uint32_t a9, uint32_t a10, float a11, void *blend, uint32_t a13,
-                     uint32_t a14, float a15, float a16, uint32_t a17, uint32_t a18, void *a19, uint32_t a20,
-                     uint32_t a21);
+                     uint32_t a14, float a15, float a16, const nGZCompGeom::RigidTransform3 *a17, cIGZUnknown *a18,
+                     void *a19, uint32_t a20, uint32_t a21);
 
 // ---- light bound meshes (SGUtilitiesMesh.cpp) --------------------------------------------------------------------
 
@@ -297,6 +319,13 @@ cIGeometryNode **MakePoolWaterRectMesh(cIGeometryNode **out, int32_t columns, in
 // AddNormalIndex, AddPositionIndices, CommitGroup). Returns out.
 cIGeometryNode **MakeBoxMesh(cIGeometryNode **out, const float *low, const float *high);
 
+// 0xaefdf0 (cTSWinSceneGraph::DrawDebugPickingRay's ray box, lane 261219ao): a new geometry node (class 0x7ba3838c)
+// into *out (cleared first) holding an indexed mesh builder (class 0x9bffc10d). Group "subset0": a box of thickness
+// `width` around the segment from `start` to `end` (3 floats each), with cross-section axes `u = dir x ref` (ref = +Z
+// when |dir.z| > 0.01, else +Y) and `v = u x dir`, 8 corners around `end` then `start`, normals -u/+u/-v/+v/-dir/+dir,
+// and 6 quad faces (MarkUnknown, AddNormalIndex, 4x AddPositionIndex, CommitGroup). Returns out.
+cIGeometryNode **MakeSegmentBoxMesh(cIGeometryNode **out, const float *start, const float *end, float width);
+
 // 0xae6990 (lane 261111k; MakeLocomotionRequest's path display): a new geometry node (class 0x7ba3838c) holding an
 // indexed mesh builder (class 0x9bffc10d), stored into *out with one reference (out is not cleared first). `path` is a
 // locomotion path (class unsettled: slot 16 knot count, 10 knot parameter, 18 point at t, 20 heading at t). For each
@@ -313,11 +342,13 @@ void MakePathRibbonMesh(void *path, cIGeometryNode **out);
 // under that parent shows the paths (path, refPath1, refPath2: a ribbon each, its parts bound to
 // "Anim_ChoreoLocoRequestPath" / "...RefPath1" / "...RefPath2") and the first path's knots as 0.08 boxes
 // ("Anim_ChoreoLocoRequestWayPoint") turned to the heading; the request then gets that node (slot 16).
-bool MakeLocomotionRequest(void **out, void *node, float a3, void *path, float a5, float a6, float a7, void *a8,
-                           int32_t a9, int32_t a10, float a11, float a12, float a13, float a14, float a15, float a16,
-                           uint32_t a17, uint32_t a18, float a19, void *a20, const float *a21, uint32_t a22, uint32_t a23,
-                           float a24, void *a25, uint32_t a26, uint32_t a27, uint32_t a28, uint32_t display,
-                           uint32_t a30, void *refPath1, void *refPath2);
+bool MakeLocomotionRequest(void **out, void *node, float turn, void *path, float startHeading, float endHeading,
+                           float durationMs, void *speedBlend, int32_t tick, int32_t startTick, float progress,
+                           float progressEnd, float startKey, float startPhase, float endKey, float endPhase,
+                           uint32_t endMode, uint32_t rank, float weight, void *blend, const float *slotWeights,
+                           uint32_t mirrored, uint32_t loopCount, float rate, void *attachment, uint32_t attachObject,
+                           void *objectCC, void *eventHandler, uint32_t display, uint32_t topLevel, void *refPath1,
+                           void *refPath2);
 
 // 0xae3050 (lane 261111k; src/sg/SGUtilitiesAnimDump.cpp): the debug dump of an animatable's channels. The node it
 // animates (virtual base 1, slot 18) gives its tag and its animation owner's clip; then for each channel (slot 58 count,
@@ -386,6 +417,10 @@ float *QuatToEuler(float *out, const float *q, uint32_t order);
 // same way). Every input is read before the first store. Returns out.
 float *QuatSlerp(float *out, float t, const float *a, const float *b);
 
+// Not an original function: the x87's fsincos of a float with both results stored as floats (fstp dword) in the
+// calling thread's x87 rounding mode (SGUtilitiesIK.cpp; also cChannelStrategyQ's key slots).
+void SinCos87(float x, float &s, float &c);
+
 // 0xc64040 (lane 261111l): the rotation by `angle` about X into m, rows `stride` floats apart: rows (1, 0, 0),
 // (0, c, -s), (0, s, c) stored by column (m[0], m[stride], m[2 stride], m[1], ...); s and c from the x87's fsincos.
 void Matrix3RotationX(float *m, int32_t stride, float angle);
@@ -412,11 +447,12 @@ bool ClampLookAngles(const float *in, float *out);
 // float; atan2 in double, each angle rounded to float.
 void LookAngles(bool yUp, const float *d, float *out);
 
-// 0xae4490 (nTSSG::cAnimatable's look-at test): whether `point` (in `frame`'s space) can be looked at by `subject`'s
-// head: the subject's slot 49 node for 0xd08f50db, its parent and grandparent as transform nodes, the neck frame (the
-// grandparent's world transform at the parent's position, turned by the subject's slot 76 rotation) inverted; the
-// point's direction in it within ClampLookAngles' limits. False when slot 73 says no or a node is missing.
-bool CanLookAt(void *subject, cICompositionTreeNode *frame, const float *point);
+// 0xae4490 (nTSSG::cAnimatable's look-at test): whether `point` (in `frame`'s space) can be looked at by the head of
+// `subject` (a cIChoreoQueue): its IK target node for 0xd08f50db, that node's parent and grandparent as transform
+// nodes, the neck frame (the grandparent's world transform at the parent's position, turned by the queue's
+// HeadLocalTransform rotation) inverted; the point's direction in it within ClampLookAngles' limits. False when the queue has
+// no skeleton (HasSkeleton) or a node is missing.
+bool CanLookAt(nGZSceneDBAnim::cIChoreoQueue *subject, cICompositionTreeNode *frame, const float *point);
 
 // 0xae75c0: FindNodeByName over the const walk (slots 41 / 37).
 cITransformNode *FindNodeByNameConst(const char *name, cICompositionTreeNode *node, int32_t skipFlag);
@@ -425,44 +461,45 @@ cITransformNode *FindNodeByNameConst(const char *name, cICompositionTreeNode *no
 // `crc`, uncounted; a child with flag `skipFlag` (when not negative) is not searched (non-const walk, slots 42 / 38).
 cITransformNode *FindNodeByTagCrc(uint32_t crc, cICompositionTreeNode *node, int32_t skipFlag);
 
-// 0xae37c0: an IK target's node and bone data. `target`'s slot 15 kind: 2 the rig's slot 5 (0) node (false when its
-// slot 7 says none), 1 `self`. With no node, true. The target's name id (slot 23 when the rig's second virtual base's
-// slot 46 says so, else 22): 0 the node itself; 0x6e80a11a the node itself, id stored. Otherwise the id is asked again
-// and stored, and the node replaced by the node's animated face's slot 51 answer for (the first id, bone), or (no face)
-// by FindNodeByTagCrc(id, node, the second virtual base's slot 28 object's slot 66 flag). Otherwise the node's bone data
-// extension (0xe9075bbe) goes to *bone (slot 24). True when a node is left in *node.
-bool FindIKTargetNode(cICompositionTreeNode *self, void *rig, void *target, uint32_t *id, cICompositionTreeNode **node,
-                      void **bone);
+// 0xae37c0: an IK target's node and bone data. `target` (a cIIKTarget) by its kind (GetFlag): 2 the first target of
+// `rig` (a cIChoreoRequestAnim; false when it has none), 1 `self`. With no node, true. The target's name id (GetCrc2
+// when the request IsMirrored, else GetCrc1): 0 the node itself; 0x6e80a11a the node itself, id stored. Otherwise the id
+// is asked again and stored, and the node replaced by the node's animated face's IKTargetPair for (the first id, bone),
+// or (no face) by FindNodeByTagCrc(id, node, the request's queue's SkipFlag). Otherwise the node's bone data extension
+// goes to *bone. True when a node is left in *node.
+bool FindIKTargetNode(cICompositionTreeNode *self, nGZSceneDBAnim::cIChoreoRequestAnim *rig,
+                      nGZSceneDBAnim::cIIKTarget *target, uint32_t *id, cICompositionTreeNode **node, void **bone);
 
-// 0xae3fb0 (cAnimatable's IK check): whether every IK target of `chains` can be found. `chains` slot 51 count, slot
-// 20(i) a chain; its slot 36 count, slot 20(j) a link; the link's slot 43 (`alt`) or 42 id must be a node of `subject`
-// (its slot 49), else false. Then each of the link's targets (slot 47 count, slot 23(k)): kind (slot 15) 2 looks in
-// `other` (false with *otherMissing set when there is none) through its animated face's slot 49, or (no face) by name
-// (slot 17 / 16) with FindNodeByNameConst under `other` (skip flag: the subject's slot 66); kind 1 looks in the
-// subject's own slot 49 when the subject has a model node (its first virtual base's slot 18, asked for
-// cICompositionTreeNode); other kinds are passed over. The id is slot 23 / 22: 0 passed over, 0x6e80a11a ends the
-// check with true at once. A miss: false, *otherMissing = (kind 2). All found: true; *otherMissing is written only on
-// false.
-bool CanFindIKTargets(void *subject, cICompositionTreeNode *other, void *chains, bool alt, bool *otherMissing);
+// 0xae3fb0 (cAnimatable's IK check): whether every IK target of `animation` (a cIAnimResourceConst) can be found:
+// for each animation target, each IK chain (ChainsAt), the chain's node id (GetSwappedName8Crc when `mirrored`, else
+// GetName8Crc) must be an IK target node of `subject` (a cIChoreoQueue), else false. Then each of the chain's IK targets:
+// kind 2 looks in `other` (false with *otherMissing set when there is none) through its animated face's
+// IKTargetNodeConst, or (no face) by name (GetSwappedName / GetName) with FindNodeByNameConst under `other` (skip flag:
+// the subject's SkipFlag); kind 1 looks in the subject's own IK target nodes when the subject's owner is a composition
+// tree node; other kinds are passed over. The id is GetCrc2 / GetCrc1: 0 passed over, 0x6e80a11a ends the check with
+// true at once. A miss: false, *otherMissing = (kind 2). All found: true; *otherMissing is written only on false.
+bool CanFindIKTargets(nGZSceneDBAnim::cIChoreoQueue *subject, cICompositionTreeNode *other,
+                      nGZSceneDBAnim::cIAnimResourceConst *animation, bool mirrored, bool *otherMissing);
 
-// 0xae2e70 (the choreography debug display): `node`'s animated face (FindExtension 0x1aff3bd4, counted) and, when it
-// has one, `display` cleared for the node (0xaf42a0) and given the node's tag, then the name of every queue entry's
-// (slot 58 count, slot 9(i), counted) animation (asked of entries whose slot 56 says yes and slot 60 no: interface
-// 0xc9de69ad, its second virtual base's slot 34 object, that object's first virtual base's slot 17 name), non-empty
-// names only (AddNodeTextLabel, colour 0xffffff00 each). `display` is the text output's name (ClearNodeTextLabels).
-void ShowPlayingAnimations(cICompositionTreeNode *node, void *display);
+// 0xae2e70 (the choreography debug display): `node`'s choreography queue (FindExtension, counted) and, when it has
+// one, `display` cleared for the node (0xaf42a0) and given the node's tag, then the animation name of every queued
+// request (RequestCount, RequestAt, counted) that HasStarted and is not IsDone and is a cIChoreoRequestAnim: its
+// Animation's GetName, non-empty names only (AddNodeTextLabel, colour 0xffffff00 each). `display` is the text output's
+// name (ClearNodeTextLabels).
+void ShowPlayingAnimations(cICompositionTreeNode *node, const char *display);
 
-// 0xae6290 (lane 261111j): IK targets for `animatable`'s named nodes. A new set (framework class 0xfb00791d) into *out
-// and a target list (0xa9de45ba, its slot 9 (1)) given to it (slot 18), then its slots 3 (0) and 14 (2). When the
-// subject's first virtual base's slot 18 holder answers the model (interface 0x4512dd13): two space objects (classes
-// 0x5b0aff38 and 0x1b115b24, vbptr at +0), the root (the subject's slot 74), then each node of the subject's walk (slot
-// 45 / 46 (cursor out)) whose tag is non-empty and ends in none of _grip, target_surface, _ikpole, _hair, _ikctr,
-// control0, control1, control0rot, control1rot (case blind) gets a new target (0x5d35d710): slot 7 (the root space's face,
-// 0xfb5b3383) and the local translation for the root; else (the bone space's face, 0x9b5b3506) and the local rotation,
-// relative to the cursor's slot 9 quaternion when the walk gives one, as QuatToEuler (order 0x1020100) degrees; then
-// slot 9 (tag), 29 (1, axis) for each axis, 30 (0, value, 0, 0, axis, 1) for each, 39 (1), 12 (), added to the list
-// (slot 10). Returns whether the list's slot 31 count is non-zero; false when the model is missing.
-bool MakeIKTargetsFromNames(void *animatable, void **out);
+// 0xae6290 (lane 261111j): an animation of IK targets for the named nodes of `animatable` (a cIChoreoQueue). A new
+// cAnimResource into *out and a new cAnimTarget (SetKind 1) added to it (AddTarget), then its SetWord0AsFloat(0) and
+// SetRecordField8Bits8To11(2). When the queue's owner answers the model (cICompositionTreeNode): two space objects
+// (classes 0x5b0aff38 and 0x1b115b24, vbptr at +0), the root (Skeleton), then each node of the IK target walk
+// (FirstIKTarget / NextIKTarget, parent bone data out) whose tag is non-empty and ends in none of _grip,
+// target_surface, _ikpole, _hair, _ikctr, control0, control1, control0rot, control1rot (case blind) gets a new
+// cISharedChannelCubicKeys: SetTarget (the root space's face, 0xfb5b3383) and the local translation for the root; else
+// (the bone space's face, 0x9b5b3506) and the local rotation, relative to the parent bone's quaternion when the walk
+// gives one, as QuatToEuler (order 0x1020100) degrees; then SetName (tag), ReserveKeys (1, axis) and AddKey (0, value,
+// 0, 0, axis, true) for each axis, SetFlag88 (true), IsConstant, added to the target (AddChannel). Returns whether the
+// target has channels (ChannelsCount); false when the model is missing.
+bool MakeIKTargetsFromNames(nGZSceneDBAnim::cIChoreoQueue *animatable, void **out);
 
 // ---- controller blends (lane 261111j, src/sg/SGUtilitiesBlend.cpp) ------------------------------------------------
 // The blend objects are framework class 0x8b969d64 (iid 0x8b969d59; their own slot 2 is the 13-word set-up, see
@@ -500,10 +537,11 @@ bool StartControllerBlend(uint32_t a1, void *controller, int32_t mode, float a4,
 bool RetimeControllerBlends(void *controller, float a2);
 
 // 0xae2b50: a new controller instance (framework class 0x2a6f2e97) set up from the arguments (a5: 3 floats, the
-// position of an otherwise identity frame), handed to a2's slot 10 when a2 is given, into *out (counted). Returns true.
-bool MakeControllerInstance(void **out, void *a2, uint32_t a3, uint32_t a4, const float *a5, float a6, float a7,
-                            uint32_t a8, uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12, uint32_t a13,
-                            uint32_t a14, uint32_t a15);
+// position of an otherwise identity frame), `name` the look-at target's, `target` placed by that frame, `handler` the
+// request's event handler; queued on a2 (a cIChoreoQueue) when a2 is given, into *out (counted). Returns true.
+bool MakeControllerInstance(void **out, void *a2, const char *name, cIGZUnknown *target, const float *a5, float a6,
+                            float a7, uint32_t a8, uint32_t a9, uint32_t a10, uint32_t a11, void *handler,
+                            uint32_t a13, uint32_t a14, uint32_t a15);
 
 // 0xae3cd0: scales the skeleton `skeleton` (an extension face, vbptr at +4; class not settled) to `scale`: every node
 // a traversal (class 0x5ca10ca7, filter: the skeleton's slot 66) finds in its owner's model (the owner's interface
@@ -637,6 +675,12 @@ cISkinExtension *AddSkinExtension(cICompositionTreeNode *node, const char *name,
 // Then MapName(material, subset).
 void RebindSkin(cISkinExtension *skin, const char *material, const char *subset);
 
+// 0x3ad4a0 (__cdecl): `material` bound to `subset` on the node: through its skin extension when it has one (RebindSkin);
+// otherwise on each shape under it (mask bit 0xf) whose first part geometry has the subset (CountSubset > 0), a shape with
+// more than one referrer being replaced on its holder by a clone that gets it.
+// Not inlined into its callers: their tests stand in for it.
+__declspec(noinline) void BindSubsetMaterial(cICompositionTreeNode *node, const char *material, const char *subset);
+
 // 0xaea360: the skin taken down: its pairs from the last (each erased, its shape removed from its node when there), its
 // refs from the last (each removed from its owner when it has one, then erased), then the skin removed from its owner.
 void UndoSkin(cISkinExtension *skin);
@@ -667,8 +711,8 @@ bool LoadPersonPart(cICompositionTreeNode *node, SkinVector *sources, int32_t fi
 
 // ---- leftovers of the helper block (lane 261111l) -------------------------------------------------------------------
 
-// 0xae43a0 (SGUtilities.cpp): ChannelOwnerOf(animated)'s slot 8 answer (the owner's inner object), or null when there is
-// no owner.
+// 0xae43a0 (SGUtilities.cpp): the target of ChannelOwnerOf(animated)'s look-at animation (cIActiveAnimLookAt::Target), or
+// null when there is no owner.
 void *ChannelSourceOf(void *animated);
 
 // 0xae68a0 (SGUtilitiesTree.cpp): a name of two or more characters that starts with "l_" (StartsWith, case blind) has
@@ -679,11 +723,24 @@ void SwapSidePrefix(cRZString *name);
 // one: false when the chain ends (null) first. A node is not its own ancestor, unless its parent chain loops back.
 bool IsAncestorOf(cICompositionTreeNode *ancestor, cICompositionTreeNode *node);
 
+// A counted interface pointer of one word (the game's smart pointer over a node interface, cIObject at its one known
+// caller in our code); only the member the game has out of line here.
+struct NodeInterfaceRef {
+    void *pointer;
+
+    // 0x256d10 (SGUtilitiesTree.cpp, thiscall on the holder): empties the holder (no Release: it is taken as empty),
+    // then for a non-null `node` walks up from it, asking each node its parent (slot 34) before IsKindOf(iid) (slot
+    // 25), and stops at the first node of that kind, else at the root. That last node's QueryInterface(iid, &pointer)
+    // (slot 0) fills the holder, so a chain with no node of the kind still yields the root's answer. Returns this.
+    NodeInterfaceRef *AssignNearestOfKind(cICompositionTreeNode *node, uint32_t iid);
+};
+static_assert(sizeof(NodeInterfaceRef) == 4, "NodeInterfaceRef: one word");
+
 // 0xaeab10 (SGUtilitiesTree.cpp): the node kind's name ("TransformNode" .. "ExplicitBoundNode" for 0..9), "UNKNOWN"
 // for any other (unsigned) value.
 const char *NodeKindName(uint32_t kind);
 
-// 0xaeac50 (SGUtilitiesTree.cpp): SetFlag(bit, value) (slot 29, the raw word passed) on the node, then on each child's
+// 0xaeac50 (SGUtilitiesTree.cpp): SetFlag(bit, value's low byte as a bool) (slot 29) on the node, then on each child's
 // subtree (slots 42 / 38), node first.
 void SetFlagInTree(cICompositionTreeNode *node, uint32_t bit, uint32_t value);
 
@@ -710,7 +767,7 @@ struct ViewerTextureState {
     uint32_t mCount;               // +0x00 GetTextureCount (slot 105)
     float mScale;                  // +0x04 GetTargetSize's (slot 110) third word, bits
     cIGZUnknown *mTextures[4];     // +0x08 GetTexture(i) (slot 106), counted; a count above 4 writes past them
-    cIGZUnknown *mRef94;           // +0x18 GetTextureRef94 (slot 107), counted
+    cIGZUnknown *mTextureDepthSurface;           // +0x18 GetTextureDepthSurface (slot 107), counted
     uint32_t mHandle;              // +0x1c a cTextureHandle: Slot108's texture-manager id
     uint8_t mDeviceView;           // +0x20 Slot113
 };
@@ -720,13 +777,13 @@ class cIViewerRefNodeBase;
 
 // 0xaf2450 (SGUtilitiesViewer.cpp): the state of `viewer` into `out`: count 0 and scale 1.0, then mDeviceView = slot
 // 113; when not set, the handle is assigned a handle made from Slot108's id (InitFromId, Assign, Destroy); when that
-// handle is none, the count, the target size's scale, the ref94 texture and each of the textures (count re-read every
+// handle is none, the count, the target size's scale, the textureDepth texture and each of the textures (count re-read every
 // step) are taken, each counted cell set as AddRef new / store / Release old when the pointer differs (the old value read
 // after the getter). The other cells are left as they were.
 void CaptureViewerTextures(ViewerTextureState *out, cIViewerRefNodeBase *viewer);
 
-// 0xaf23f0 (SGUtilitiesViewer.cpp): the state given to `viewer`: device view: Slot92(null, null, 1.0); else a handle
-// that is not none: Slot94(handle); else Slot93(count, textures, ref94, 1.0).
+// 0xaf23f0 (SGUtilitiesViewer.cpp): the state given to `viewer`: device view: SetExplicitTexture(null, null, 1.0);
+// else a handle that is not none: SetTexture(handle); else SetTextures(count, textures, textureDepth, 1.0).
 void ApplyViewerTextures(cIViewerRefNodeBase *viewer, const ViewerTextureState *state);
 
 // ---- text billboards (lane 261111m, src/sg/SGUtilitiesText.cpp) ------------------------------------------------------
@@ -775,14 +832,15 @@ void MakeBillboardTextOutput(cICompositionTreeNode *node, const float *translati
 // The branch filters' constructors (src/sg/SGUtilitiesSkin.cpp), as members of stand-ins over the filters' layouts.
 namespace nRZSceneGraph {
 
-// 0xaea7a0 (thiscall (iid), ret 4): the iid, then vtable 0xe7cf54; returns this. Ghidra's library match named it
-// std::codecvt_base's constructor: the bytes coincide (db/library-exclusions.jsonl).
-struct IidFilterConstructor : cBranchNodesIIDFilter {
+// 0xaea7a0 (thiscall (iid), ret 4): builds the filter in place (the game's iid and vtable 0xe7cf54; ours the class's own
+// vtable); returns this. Ghidra's library match named it std::codecvt_base's constructor: the bytes coincide
+// (db/library-exclusions.jsonl).
+struct IidFilterConstructor {
     cBranchNodesIIDFilter *Construct(uint32_t iid);
 };
 
-// 0xaea7c0 (thiscall (maskBit, iid), ret 8): the mask bit, the iid, then vtable 0xe7cf60; returns this.
-struct MaskFilterConstructor : cBranchNodesMaskBitAndIIDFilter {
+// 0xaea7c0 (thiscall (maskBit, iid), ret 8): builds the filter in place (mask bit, iid, vtable 0xe7cf60 in the game); returns this.
+struct MaskFilterConstructor {
     cBranchNodesMaskBitAndIIDFilter *Construct(uint32_t maskBit, uint32_t iid);
 };
 

@@ -1,9 +1,5 @@
 #include "gz/cGZDrawContextAsBuffer.h"
 
-#include "game/game.h"
-#include "rz/RZFastFixedAllocators.h"
-#include "rz/RZFixedAllocator.h"
-
 #include <new>
 
 namespace {
@@ -43,7 +39,7 @@ cGZDrawContextAsBuffer::~cGZDrawContextAsBuffer()
 void *cGZDrawContextAsBuffer::operator new(size_t size)
 {
     if (size != kSize) return ::operator new(size);
-    return GameAddress<RZFixedAllocatorBase>(kPool)->Alloc();
+    return ts2_rva_105f820.Alloc();
 }
 
 void cGZDrawContextAsBuffer::operator delete(void *block, size_t size)
@@ -52,7 +48,7 @@ void cGZDrawContextAsBuffer::operator delete(void *block, size_t size)
         ::operator delete(block);
         return;
     }
-    GameAddress<RZFastFixed0x58>(kPool)->Free(block);
+    ts2_rva_105f820.Free(block);
 }
 
 cIGZDrawContextAsBuffer *cGZDrawContextAsBuffer::Create()
@@ -166,7 +162,7 @@ bool cGZDrawContextAsBuffer::Fill(uint32_t value, const cGZRect *clip)
     mContext->SetColorAt(0, NativeToArgb(value));
     mContext->FillClip();
     mContext->PopTransform();
-    mContext->vf41();
+    mContext->Flush();
     return true;
 }
 
@@ -184,7 +180,7 @@ bool cGZDrawContextAsBuffer::FillRect(uint32_t value, const cGZRect *rect, const
     mContext->SetColorAt(0, NativeToArgb(value));
     mContext->FillRect(rect);
     mContext->PopTransform();
-    mContext->vf41();
+    mContext->Flush();
     return true;
 }
 
@@ -210,7 +206,7 @@ void cGZDrawContextAsBuffer::SetPixel(uint32_t x, uint32_t y, uint32_t value)
 {
     mContext->SetColorAt(0, NativeToArgb(value));
     mContext->DrawPoint(static_cast<int32_t>(x), static_cast<int32_t>(y));
-    mContext->vf41();
+    mContext->Flush();
 }
 
 void cGZDrawContextAsBuffer::SetTransparency(uint32_t colour)
@@ -280,7 +276,7 @@ bool cGZDrawContextAsBuffer::DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_
         mContext->DrawLine(x0, y0, x1, y1);
     }
     mContext->PopTransform();
-    mContext->vf41();
+    mContext->Flush();
     return true;
 }
 
@@ -288,8 +284,8 @@ bool cGZDrawContextAsBuffer::DrawEllipse(int32_t left, int32_t top, int32_t righ
                                          int32_t)
 {
     mContext->SetColorAt(0, NativeToArgb(value));
-    mContext->vf37(left, top, right, bottom);
-    mContext->vf41();
+    mContext->FillEllipse(left, top, right, bottom);
+    mContext->Flush();
     return true;
 }
 
@@ -306,7 +302,7 @@ bool cGZDrawContextAsBuffer::Blt(cIGZBuffer *source, const cGZRect *sourceRect, 
                        Plus(destination->bottom, dy)};
     mContext->DrawTextureStretched(source, &from, destination);
     mContext->PopTransform();
-    mContext->vf41();
+    mContext->Flush();
     return true;
 }
 

@@ -11,6 +11,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
+#include "gz/cIGZPersistDBSerialRecord.h"
 #include "rz/cRZVariant.h"
 #include "ts/ChangeRecordSet.h"
 
@@ -70,14 +71,14 @@ Obj *Make(void *at = nullptr)
 struct Stream {
     void **vtable;
     std::vector<uint32_t> words; // GetUint32 answers, in order
-    std::vector<ChangeRecordKey> keys;
+    std::vector<cGZPersistResourceKey> keys;
     uint32_t wordAt = 0, keyAt = 0, steps = 0, failAt = ~0u;
     bool Step() { return steps++ != failAt; }
 };
-std::string KeyText(const ChangeRecordKey &k)
+std::string KeyText(const cGZPersistResourceKey &k)
 {
     char buf[64];
-    std::snprintf(buf, sizeof buf, "%x.%x.%x.%x", k.words[0], k.words[1], k.words[2], k.words[3]);
+    std::snprintf(buf, sizeof buf, "%x.%x.%x.%x", k.type, k.group, k.instance, k.resource);
     return buf;
 }
 uint32_t Answer(bool ok)
@@ -91,11 +92,11 @@ uint32_t __fastcall GetU32(Stream *self, void *, uint32_t *out)
     *out = self->wordAt < self->words.size() ? self->words[self->wordAt++] : 0x77;
     return Answer(true);
 }
-uint32_t __fastcall GetKey(Stream *self, void *, ChangeRecordKey *out)
+uint32_t __fastcall GetKey(Stream *self, void *, cGZPersistResourceKey *out)
 {
     gLog += "getkey(" + KeyText(*out) + ") ";
     if (!self->Step()) return Answer(false);
-    *out = self->keyAt < self->keys.size() ? self->keys[self->keyAt++] : ChangeRecordKey{{9, 9, 9, 9}};
+    *out = self->keyAt < self->keys.size() ? self->keys[self->keyAt++] : cGZPersistResourceKey{9, 9, 9, 9};
     return Answer(true);
 }
 uint32_t __fastcall GetObj(Stream *self, void *, void **out)
@@ -116,7 +117,7 @@ uint32_t __fastcall SetU32(Stream *self, void *, uint32_t value)
     gLog += "set32(" + std::to_string(value) + ") ";
     return Answer(self->Step());
 }
-uint32_t __fastcall SetKey(Stream *self, void *, const ChangeRecordKey *key)
+uint32_t __fastcall SetKey(Stream *self, void *, const cGZPersistResourceKey *key)
 {
     gLog += "setkey(" + KeyText(*key) + ") ";
     return Answer(self->Step());
@@ -131,12 +132,12 @@ void *gStreamVTable[64];
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 
-ChangeRecordKey PoolKey(uint32_t r)
+cGZPersistResourceKey PoolKey(uint32_t r)
 {
     // Sums collide: (1, 2, 3) and (3, 2, 1) and (0, 6, 0) share a hash; the fourth word only tells keys apart.
     static const uint32_t kTriples[][3] = {{1, 2, 3}, {3, 2, 1}, {0, 6, 0}, {0x10, 0, 0}, {7, 7, 2}, {0xad1a6720, 0, 5}, {16, 0, 0}};
     const auto &t = kTriples[r % 7];
-    return ChangeRecordKey{{t[0], t[1], t[2], (r / 7) % 3}};
+    return cGZPersistResourceKey{t[0], t[1], t[2], (r / 7) % 3};
 }
 
 std::vector<std::unique_ptr<Obj>> gOwned; // the pre-existing objects of a side
@@ -151,7 +152,7 @@ ChangeRecordSet *Build(void *memory, std::mt19937 &rng)
         entry.changeId = rng() % 4;
         if (!entry.record.object && rng() % 6) {
             gOwned.emplace_back(new Obj{gObjVTable, 100 + i, 1, {0, 0}});
-            entry.record.object = gOwned.back().get();
+            entry.record.object = reinterpret_cast<cRZVariant *>(gOwned.back().get());
         }
     }
     set->mChanged = static_cast<uint8_t>(rng() % 2);
@@ -163,7 +164,7 @@ std::string Describe(ChangeRecordSet *set)
     std::string out = "size " + std::to_string(set->mRecords.size()) + " buckets " + std::to_string(set->mRecords.bucket_count()) +
                       " changed " + std::to_string(set->mChanged) + " |";
     for (const auto &entry : set->mRecords) {
-        const auto *obj = static_cast<const Obj *>(entry.second.record.object);
+        const auto *obj = reinterpret_cast<const Obj *>(entry.second.record.object);
         out += " " + KeyText(entry.first) + "=" + std::to_string(entry.second.changeId) + "/" + (obj ? std::to_string(obj->id) : "null");
     }
     out += " | refs";
@@ -251,9 +252,9 @@ DIFF_TEST(ChangeRecordSet_Erase, 0x1f6410)
 {
     shape::CodePatch newPatch(0x824632u, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch deletePatch(0x824624u, reinterpret_cast<const void *>(&GameDelete));
-    auto original = ctx.Original<void(__thiscall *)(void *, const ChangeRecordKey *)>(0x1f6410);
+    auto original = ctx.Original<void(__thiscall *)(void *, const cGZPersistResourceKey *)>(0x1f6410);
     Compare(ctx, "Erase", 2000, [&](int side, ChangeRecordSet *set, std::mt19937 &rng) {
-        const ChangeRecordKey key = PoolKey(rng());
+        const cGZPersistResourceKey key = PoolKey(rng());
         if (side == 0) original(set, &key);
         else set->Erase(&key);
         return std::string("erase ") + KeyText(key);
@@ -264,16 +265,16 @@ DIFF_TEST(ChangeRecordSet_Take, 0x1f6780)
 {
     shape::CodePatch newPatch(0x824632u, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch deletePatch(0x824624u, reinterpret_cast<const void *>(&GameDelete));
-    auto original = ctx.Original<uint32_t(__thiscall *)(void *, const ChangeRecordKey *, uint32_t, void **)>(0x1f6780);
+    auto original = ctx.Original<uint32_t(__thiscall *)(void *, const cGZPersistResourceKey *, uint32_t, void **)>(0x1f6780);
     uint32_t hits = 0;
     Compare(ctx, "Take", 2000, [&](int side, ChangeRecordSet *set, std::mt19937 &rng) {
-        const ChangeRecordKey key = PoolKey(rng());
+        const cGZPersistResourceKey key = PoolKey(rng());
         const uint32_t changeId = rng() % 4;
         // Take hands out the object without a null check: keep entries with a matching id holding one.
         auto it = set->mRecords.find(key);
         if (it != set->mRecords.end() && it->second.changeId == changeId && !it->second.record.object) it->second.changeId ^= 8;
         void *out = reinterpret_cast<void *>(0x1234);
-        const uint32_t r = side == 0 ? original(set, &key, changeId, &out) & 0xff : set->Take(&key, changeId, &out);
+        const uint32_t r = side == 0 ? original(set, &key, changeId, &out) & 0xff : set->Take(&key, changeId, reinterpret_cast<cRZVariant **>(&out));
         if (side == 0 && r) ++hits;
         const Obj *obj = out == reinterpret_cast<void *>(0x1234) ? nullptr : static_cast<const Obj *>(out);
         return "take " + KeyText(key) + "@" + std::to_string(changeId) + " -> " + std::to_string(r) + " out " +
@@ -286,7 +287,7 @@ DIFF_TEST(ChangeRecordSet_Put, 0x1f6de0)
 {
     shape::CodePatch newPatch(0x824632u, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch deletePatch(0x824624u, reinterpret_cast<const void *>(&GameDelete));
-    auto original = ctx.Original<void(__thiscall *)(void *, const ChangeRecordKey *, uint32_t, const void *)>(0x1f6de0);
+    auto original = ctx.Original<void(__thiscall *)(void *, const cGZPersistResourceKey *, uint32_t, const void *)>(0x1f6de0);
     // The copy is a real cRZVariant on both sides (since lane LQ ours builds our class; the original runs the image's
     // constructor 0x9c7a40, which copies through the source's slot 66). The source is a real variant of a seeded kind.
     static const void *const ourVariantVTable = [] {
@@ -294,14 +295,14 @@ DIFF_TEST(ChangeRecordSet_Put, 0x1f6de0)
         return *reinterpret_cast<const void *const *>(&probe);
     }();
     Compare(ctx, "Put", 2000, [&](int side, ChangeRecordSet *set, std::mt19937 &rng) {
-        const ChangeRecordKey key = PoolKey(rng());
+        const cGZPersistResourceKey key = PoolKey(rng());
         const uint32_t changeId = rng();
         const uint32_t pick = rng() % 4, value = rng();
         cRZVariant source = pick == 0 ? cRZVariant(value) : pick == 1 ? cRZVariant(static_cast<float>(value % 1000))
                           : pick == 2 ? cRZVariant(static_cast<uint16_t>(value)) : cRZVariant();
         if (side == 0) original(set, &key, changeId, static_cast<cIGZVariant *>(&source));
         else set->Put(&key, changeId, static_cast<cIGZVariant *>(&source));
-        const auto *copy = static_cast<const uint8_t *>(set->mRecords[key].record.object);
+        const auto *copy = reinterpret_cast<const uint8_t *>(set->mRecords[key].record.object);
         std::string copyText = "null";
         if (copy) {
             // The vtable word differs by design (the image's on the original side, ours on ours); every other byte is compared.
@@ -336,7 +337,7 @@ DIFF_TEST(ChangeRecordSet_Read, 0x1f6bd0)
             stream.words.push_back(rng() % 5);
         }
         stream.failAt = rng() % 3 ? ~0u : rng() % (4 + 3 * count);
-        const uint32_t r = side == 0 ? original(set, &stream) & 0xff : set->Read(&stream);
+        const uint32_t r = side == 0 ? original(set, &stream) & 0xff : set->Read(reinterpret_cast<cIGZPersistDBSerialRecord *>(&stream));
         if (side == 0 && r) ++complete;
         return "read -> " + std::to_string(r);
     });
@@ -353,7 +354,7 @@ DIFF_TEST(ChangeRecordSet_Write, 0x1f6e90)
         Stream stream;
         stream.vtable = gStreamVTable;
         stream.failAt = rng() % 3 ? ~0u : rng() % 40;
-        const uint32_t r = side == 0 ? original(set, &stream) & 0xff : set->Write(&stream);
+        const uint32_t r = side == 0 ? original(set, &stream) & 0xff : set->Write(reinterpret_cast<cIGZPersistDBSerialRecord *>(&stream));
         return "write -> " + std::to_string(r);
     });
 }

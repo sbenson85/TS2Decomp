@@ -1,166 +1,116 @@
-// cTSAudioResourceManager (lane IY): the whole class in the standalone shape (src/audio/cTSAudioResourceManager.h).
+// cTSAudioResourceManager: see cTSAudioResourceManager.h. The ini files and the segments are in
+// cTSAudioResourceManagerMaps.size.cpp.
 #include "audio/cTSAudioResourceManager.h"
 
 #include "app/ReportFinish.h" // cRZVersion
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "audio/cTSAudioEvent.h"
+#include "audio/cTSAudioResourceManagerLog.h"
+#include "audio/cTSAudioResourceMemory.h"
 #include "gz/cGZPropertySet.h"
-#include "ifaces/cIGZFrameWork.h"
-#include "ifaces/cIGZMessage2Standard.h"
-#include "ifaces/cIGZPersistDBSegment.h"
-#include "ifaces/cIGZPersistResourceManager.h"
-#include "ifaces/cIGZSystemService.h"
-#include "misc/UtilitiesC.h" // KeyMapSlot5Walker
-#include "rz/MiscHelpersA.h" // cRZStd
-#include "rz/MiscHelpersB.h" // KeyMapWalker
+#include "gz/cGZSndSegmentDataSources.h"
+#include "gz/cHitTrackPlayerServices.h" // GetCachedSoundSystem
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZFrameWork.h"
+#include "gz/cIGZMessage2Standard.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "gz/cIGZPersistDBSerialRecord.h"
+#include "gz/cIGZPersistResourceKeyList.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZSndEventStd.h"
 #include "rz/ServiceGetters.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
-#include "rz/cGZAllocatorService.h" // FreeThroughAllocatorService
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZStopwatch.h"
+#include "ts/cTSPersistSystem.h"
+#include "ts/cTSString.h" // the cached resource manager's cell
 
-#include <cstring>
+#include <algorithm>
 #include <new>
+
+using namespace audioresources;
 
 namespace {
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
 // The resource ids: instance | resource << 32.
 uint64_t IdOf(uint32_t instance, uint32_t resource) { return uint64_t(resource) << 32 | instance; }
-uint64_t IdOf(const cGZPersistResourceKey *key) { return IdOf(key->instance, key->resource); }
+uint64_t IdOf(const cGZPersistResourceKey &key) { return IdOf(key.instance, key.resource); }
 
-// Original callees nobody has replaced: the sound renderer probe (cached at 0x10f51b4), BuildResourceMaps, and the
-// constructors of the memory record (cTSAudioResourceMemorySerialRecord, 0x50 bytes), of the two built-in decoders (0xfdc
-// and 0x38 bytes) and of the memory buffer (0x18 bytes) with its fill from a stream.
-void *SoundProbe() { return OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()(); }
-void BuildResourceMaps(void *manager) { OriginalFunction<void(__thiscall *)(void *), 0x22cf55>()(manager); }
-cIGZUnknown *NewMemoryRecord(cIGZUnknown *buffer)
-{
-    void *const memory = ::operator new(0x50);
-    return memory ? OriginalFunction<cIGZUnknown *(__thiscall *)(void *, cIGZUnknown *), 0x22b41e>()(memory, buffer) : nullptr;
-}
-cIGZUnknown *NewDecoderA()
-{
-    void *const memory = ::operator new(0xfdc);
-    return memory ? OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0xb22549>()(memory) : nullptr;
-}
-cIGZUnknown *NewDecoderB()
-{
-    void *const memory = ::operator new(0x38);
-    return memory ? OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0xb22c42>()(memory) : nullptr;
-}
-cIGZUnknown *NewMemoryBuffer()
-{
-    void *const memory = ::operator new(0x18);
-    return memory ? OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0x23b4a8>()(memory) : nullptr;
-}
-void FillMemoryBuffer(cIGZUnknown *buffer, cIGZUnknown *stream)
-{
-    OriginalFunction<void(__thiscall *)(void *, cIGZUnknown *), 0x21b2e2>()(buffer, stream);
-}
+constexpr uint32_t kPersistSystemService = 0x056b906e, kPersistSystemIid = 0x9af5e924;
+constexpr uint32_t kUnknownIid = 1;
+constexpr uint32_t kSerialRecordIid = 0xc56b8f08;
+constexpr uint32_t kSoundEventClass = 0xcbc79579;
+constexpr uint32_t kSegmentMessage = 0x2df90c05; // tells of a new segment, its object
 
-// The cached resource manager (0x9c5b26).
-void *ResourceManager() { return CachedServiceGetter<0x10f51a8, 0x056b906e, 0x656b8efc>(); }
+// The kinds of resource (the HIT manager's factory makes both), and a factory of the game's that is not to make them.
+constexpr uint32_t kHitListType = 0x7b1acfcd, kSoundDefinitionType = 0x0b9eb87e;
+constexpr uint32_t kHitResourceFactory = 0xeea60a40;
+constexpr uint32_t kReplacedFactory = 0x5b945038;
 
-// The framework service cached at 0x10f5194 (0x211051: filled from GetServiceObject the first time).
-void *CachedFramework()
-{
-    void *&framework = *GameAddress<void *>(0x10f5194);
-    if (!framework) framework = GetServiceObject();
-    return framework;
-}
-
-// A log line: a cRZStd for (mode 8, the source file's name, line), then its slot 2 (cdecl) with the log channel, the level,
-// the format and the arguments.
-constexpr uint32_t kSourceFile = 0xdaae38;
-template <class... A> void Log(uint32_t line, uint32_t level, uint32_t format, A... args)
-{
-    cRZStd log;
-    cRZStd *const object = log.Construct(8, Word(GameAddress<char>(kSourceFile)), line);
-    VirtualSlot<void(__cdecl *)(cRZStd *, uint32_t, uint32_t, const char *, ...)>(object, 2)(
-        object, *GameAddress<uint32_t>(0xff5f10), level, GameAddress<char>(format), args...);
-}
-
-cIGZString *AsString(AudioResourceString &text) { return reinterpret_cast<cIGZString *>(&text.s); }
-
-// The sound renderer's messages: framework class 0xcbc79579 (iid 0x0bc7957d), type 0x4e078a57 (slot 5), the payload
-// object (slot 6) taking the segment (its slot 33); posted through the renderer's slot 8.
-constexpr uint32_t kMessageClass = 0xcbc79579;
-constexpr uint32_t kMessageIid = 0x0bc7957d;
-constexpr uint32_t kSegmentAdded = 0x4e078a57;
-constexpr uint32_t kSegmentMessage = 0x2df90c05;
-
-// The renderer's events.
-constexpr uint32_t kStartPreloading = 0xdfd2843;
-constexpr uint32_t kBuildMaps = 0xace5f9ea;
+// The sound system's events this class sends itself.
+constexpr uint32_t kSegmentAddedEvent = 0x4e078a57; // its object is the segment
+constexpr uint32_t kStartPreloadingEvent = 0x0dfd2843;
+constexpr uint32_t kBuildMapsEvent = 0xace5f9ea;
 constexpr uint32_t kShutdownEvent = 0xace5f9f1;
 
-// The stream interface the decoders read (0xc56b8f08) and the record's namer (0x856c8cf7).
-constexpr uint32_t kStreamIid = 0xc56b8f08;
-constexpr uint32_t kNamerIid = 0x856c8cf7;
+// The classes of the registry that read sounds: the first is asked before our two, the second after them.
+constexpr uint32_t kFirstDataSourceClass = 0x6d4df5bf, kLastDataSourceClass = 0x3cec2b47;
+
+constexpr uint32_t kUpdatePeriod = 20;         // milliseconds
+constexpr uint32_t kPreloadMemory = 384;       // megabytes: with less nothing is preloaded
+constexpr uint32_t kPreloadMilliseconds = 4000; // the longest that an update preloads
+
+constexpr char kAlreadyCachedFormat[] = "Attempted to cache resource already present. %s\n";
+constexpr char kRecordFailFormat[] = "OpenDBRecord failed for key %08x:%08x:%08x\n";
+
+cIGZPersistResourceManager *GetCachedResourceManager()
+{
+    return CachedService<cIGZPersistResourceManager, ts2_rva_10f51a8, kPersistResourceManagerService, kPersistResourceManagerIid>();
+}
+
+cIGZFrameWork *CachedFramework()
+{
+    void *&framework = CachedFrameworkService();
+    if (!framework) framework = RZFramework();
+    return static_cast<cIGZFrameWork *>(framework);
+}
+
+// An object of the class, in `out`. The registry's answer is the low byte only.
+template <class T> bool CreateObject(uint32_t classId, uint32_t iid, cRZAutoRefCount<T> &out)
+{
+    return static_cast<uint8_t>(GZCOM()->GetClassObject(classId, iid, out.AsPPVoid())) != 0;
+}
 
 } // namespace
 
 // ---- cTSAudioKeyFilterByTypesAndGroups ----
 
-// 0x22b50b: the group set, then the type set.
 cTSAudioKeyFilterByTypesAndGroups::~cTSAudioKeyFilterByTypesAndGroups() = default;
 
-// Folded 0x99b760: 0x8865cd89 or 1 -> this, counted through slot 1.
-bool cTSAudioKeyFilterByTypesAndGroups::QueryInterface(uint32_t riid, void **out)
-{
-    if (riid != kInterfaceId && riid != 1) return false;
-    *out = this;
-    AddRef();
-    return true;
-}
-
-uint32_t cTSAudioKeyFilterByTypesAndGroups::AddRef() { return ++mRefCount; }
-
-// Folded 0x723ae0: the last reference deletes (slot 4) without counting down, and answers 0.
-uint32_t cTSAudioKeyFilterByTypesAndGroups::Release()
-{
-    if (mRefCount > 1) return --mRefCount;
-    delete this;
-    return 0;
-}
-
-// 0x22df58: the key's type in the type set and its group in the group set.
 bool cTSAudioKeyFilterByTypesAndGroups::IsKeyIncluded(const uint32_t *key)
 {
-    return mTypes.find(key[0]) != mTypes.end() && mGroups.find(key[1]) != mGroups.end();
+    return mTypes.contains(key[0]) && mGroups.contains(key[1]);
+}
+
+void cTSAudioKeyFilterByTypesAndGroups::Clear()
+{
+    mTypes.clear();
+    mGroups.clear();
 }
 
 // ---- construction ----
 
-// 0x22b1d9 (581 B): the service base (id 0x6d92870d, priority -0x2dc6c0), the members in order (both flags, +0x5c, the
-// counters and the preload state zero), a new cGZPropertySetString (zeroed, then constructed) held at +0x1a8, then the
-// message id 0x2df90c05. +0x32, +0x33 and +0x5d..+0x5f are not written.
-cTSAudioResourceManager::cTSAudioResourceManager() : rz::cRZSystemService(kServiceId, kPriority)
+// The property set is value-initialized: the original clears its memory first.
+cTSAudioResourceManager::cTSAudioResourceManager()
+    : rz::cRZSystemService(kServiceId, kPriority), mInitialized(false), mPreloadStarted(false), mUnused5C(0),
+      mPreloadState(kPreloadIdle), mSoundDefinitionsLoaded(0), mHitListsLoaded(0), mDataSourcesLoaded(0),
+      mPropertySet(new cGZPropertySetString())
 {
-    mInitialized = 0;
-    mPreloadStarted = 0;
-    mByte5C = 0;
-    mPreloadState = 0;
-    mSoundDefinitionsLoaded = 0;
-    mHitListsLoaded = 0;
-    mDataSourcesLoaded = 0;
-    void *const memory = ::operator new(sizeof(::cGZPropertySetString));
-    cIGZUnknown *properties = nullptr;
-    if (memory) {
-        std::memset(memory, 0, sizeof(::cGZPropertySetString));
-        properties = static_cast<cIGZPropertySetString *>(::cGZPropertySetStringAdapters::Construct(memory, nullptr));
-    }
-    mPropertySet.Assign(properties);
     mMessageIds.insert(kSegmentMessage);
 }
 
-// 0x22b528: the members in reverse order (the property set first, the persist system last).
 cTSAudioResourceManager::~cTSAudioResourceManager() noexcept = default;
 
-// 0x22c83b.
 cTSAudioResourceManager *__cdecl cTSAudioResourceManager::Create() { return new cTSAudioResourceManager; }
 
 cTSAudioResourceManager *__fastcall cTSAudioResourceManagerAdapters::Construct(void *memory, void *)
@@ -170,15 +120,11 @@ cTSAudioResourceManager *__fastcall cTSAudioResourceManagerAdapters::Construct(v
 
 // ---- cIGZUnknown ----
 
-// 0x22e529: cIGZMessageTarget2 -> +0xc, cITSAudioResourceManager -> this (counted through the primary face's AddRef), else
-// the service's QueryInterface.
 bool cTSAudioResourceManager::QueryInterface(uint32_t riid, void **out)
 {
-    void *face;
-    if (riid == kMessageTargetIid) face = static_cast<cIGZMessageTarget2 *>(this);
-    else if (riid == kIid) face = static_cast<cITSAudioResourceManager *>(this);
+    if (riid == kMessageTargetIid) *out = static_cast<cIGZMessageTarget2 *>(this);
+    else if (riid == kIid) *out = static_cast<cITSAudioResourceManager *>(this);
     else return rz::cRZSystemService::QueryInterface(riid, out);
-    *out = face;
     AddRef();
     return true;
 }
@@ -188,244 +134,224 @@ uint32_t cTSAudioResourceManager::Release() { return rz::cRZSystemService::Relea
 
 // ---- cITSAudioResourceManager ----
 
-// 0x22cd5a (292 B): registers the service with the framework, takes the persist system (framework slot 5), registers the
-// audio types with its resource manager, hands the event handler and the update target (period 0x14) to the sound
-// renderer, posts the build-maps event and registers the message ids. False without a renderer or a persist system (the
-// framework registration stays).
+// Without a sound system or a persist system it stays uninitialized, but registered with the framework.
 bool cTSAudioResourceManager::Init()
 {
     if (mInitialized) return true;
-    if (void *const framework = CachedFramework()) As<ifaces::cIGZFrameWork>(framework)->AddSystemService(As<ifaces::cIGZSystemService>(static_cast<cIGZSystemService *>(this)));
-    void *const probe = SoundProbe();
-    if (!probe) return false;
-    AudioRef persist;
-    if (void *const service = GetServiceObject()) RawSlot<5, bool>(service, 0x056b906eu, 0x9af5e924u, persist.AsPPVoid());
+    if (cIGZFrameWork *const framework = CachedFramework()) framework->AddSystemService(this);
+    cIGZSndSys *const soundSystem = GetCachedSoundSystem();
+    if (!soundSystem) return false;
+    cRZAutoRefCount<cITSPersistSystem> persist;
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kPersistSystemService, kPersistSystemIid, persist.AsPPVoid());
     if (!persist) return false;
-    mPersist.Assign(persist.Get());
-    RawSlot<21, void>(RawSlot<3, void *>(mPersist.Get()), 0x5b945038u);
-    RawSlot<20, void>(RawSlot<3, void *>(mPersist.Get()), 0xeea60a40u, 0x7b1acfcdu, 0u);
-    RawSlot<20, void>(RawSlot<3, void *>(mPersist.Get()), 0xeea60a40u, 0x0b9eb87eu, 0u);
-    RawSlot<15, void>(probe, static_cast<cIGZSndEventHandler *>(this));
-    RawSlot<30, void>(probe, static_cast<cIGZSndUpdateTarget *>(this), 0x14u);
-    RawSlot<7, void>(probe, kBuildMaps, 0u, 0u, 0u, 0u);
-    cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(target), nullptr);
-    mInitialized = 1;
+    mPersist = persist;
+    GetPersistResourceManager()->UnregisterFactory(kReplacedFactory);
+    GetPersistResourceManager()->RegisterFactory(kHitResourceFactory, kHitListType, nullptr);
+    GetPersistResourceManager()->RegisterFactory(kHitResourceFactory, kSoundDefinitionType, nullptr);
+    soundSystem->AddEventHandler(this);
+    soundSystem->AddUpdateTarget(this, kUpdatePeriod);
+    soundSystem->SendEvent(kBuildMapsEvent, 0, 0, 0, 0);
+    mMessageIds.AddNotifications(this, nullptr);
+    mInitialized = true;
     return true;
 }
 
-// 0x22e6e2 (162 B).
 bool cTSAudioResourceManager::Shutdown()
 {
     if (!mInitialized) return true;
-    mInitialized = 0;
-    cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(target), nullptr);
-    if (void *const framework = CachedFramework()) As<ifaces::cIGZFrameWork>(framework)->RemoveSystemService(As<ifaces::cIGZSystemService>(static_cast<cIGZSystemService *>(this)));
-    void *const probe = SoundProbe();
-    if (!probe) return false;
-    RawSlot<31, void>(probe, static_cast<cIGZSndUpdateTarget *>(this));
-    RawSlot<7, void>(probe, kShutdownEvent, 0u, 0u, 0u, 0u);
-    RawSlot<16, void>(probe, static_cast<cIGZSndEventHandler *>(this));
+    mInitialized = false;
+    mMessageIds.RemoveNotifications(this, nullptr);
+    if (cIGZFrameWork *const framework = CachedFramework()) framework->RemoveSystemService(this);
+    cIGZSndSys *const soundSystem = GetCachedSoundSystem();
+    if (!soundSystem) return false;
+    soundSystem->RemoveUpdateTarget(this);
+    soundSystem->SendEvent(kShutdownEvent, 0, 0, 0, 0);
+    soundSystem->RemoveEventHandler(this);
     mSegments.clear();
-    mPersist.Assign(nullptr);
+    mPersist = nullptr;
     return true;
 }
 
-// 0x22e78c: posts the start-preloading event to the renderer (its slot 11) once.
 bool cTSAudioResourceManager::StartPreloading()
 {
     if (!mInitialized) return false;
     if (mPreloadStarted) return true;
-    void *const probe = SoundProbe();
-    if (!probe) return false;
-    RawSlot<11, void>(probe, kStartPreloading, 0u, 0u, 0u, 0u);
-    mPreloadStarted = 1;
+    cIGZSndSys *const soundSystem = GetCachedSoundSystem();
+    if (!soundSystem) return false;
+    soundSystem->PostEvent(kStartPreloadingEvent, 0, 0, 0, 0);
+    mPreloadStarted = true;
     return true;
 }
 
-// 0x22e7c4.
 bool cTSAudioResourceManager::ClearInitialized()
 {
     if (!mInitialized) return false;
-    mInitialized = 0;
+    mInitialized = false;
     return true;
 }
 
-// 0x22ba3a (216 B): a segment-added message for `segment` (its interface 1) posted to the renderer.
+// The segment comes back to HandleEvent.
 void cTSAudioResourceManager::PostSegmentAdded(cIGZUnknown *segment)
 {
-    if (!SoundProbe() || !segment) return;
-    AudioRef message;
-    void *const framework = GetDirectorFrameworkObject();
-    RawSlot<3, bool>(framework, kMessageClass, kMessageIid, message.AsPPVoid());
-    if (!message) return;
-    AudioRef unknown;
-    segment->QueryInterface(1u, unknown.AsPPVoid());
-    RawSlot<5, void>(message.Get(), kSegmentAdded);
-    RawSlot<33, void>(RawSlot<6, void *>(message.Get()), unknown.Get());
-    RawSlot<8, void>(SoundProbe(), message.Get());
+    if (!GetCachedSoundSystem() || !segment) return;
+    cRZAutoRefCount<cITSAudioEvent> event;
+    CreateObject(kSoundEventClass, cITSAudioEvent::kIid, event);
+    if (!event) return;
+    cRZAutoRefCount<cIGZUnknown> unknown;
+    segment->QueryInterface(kUnknownIid, unknown.AsPPVoid());
+    event->SetEventId(kSegmentAddedEvent);
+    event->AsMessage()->SetIGZUnknown(unknown.Get());
+    GetCachedSoundSystem()->DispatchEvent(event.Get());
 }
 
-// 0x22ca32 / 0x22c8c4: the cache's resource by id as `iid`; else, with a zero resource word, the first key of the map
-// (in its list order) with the id's instance gives it; the key's resource from the persist system's resource manager.
-bool cTSAudioResourceManager::GetCached(AudioCache &cache, AudioKeyMap &keys, uint64_t id, uint32_t iid, void **out,
-                                        uint32_t missingLine, uint32_t missingFormat, uint32_t failedLine, uint32_t failedFormat)
+// ORIGINAL-BUG: the persist system is used unchecked (0x22cb12, 0x22c9a4, 0x22bec2); there is none before Init and after
+// Shutdown, which keep the key maps.
+cIGZPersistResourceManager *cTSAudioResourceManager::GetPersistResourceManager() const
+{
+    return static_cast<cIGZPersistResourceManager *>(mPersist->GetResourceManager());
+}
+
+namespace {
+
+// The resource half of an id that has none: that of the first key with the instance.
+uint32_t FindResource(const AudioKeyMap &keys, uint32_t instance)
+{
+    for (const auto &[id, key] : keys) {
+        if (key.instance == instance) return key.resource;
+    }
+    return 0;
+}
+
+const cGZPersistResourceKey *FindKey(const AudioKeyMap &keys, uint32_t instance, uint32_t &resource)
+{
+    if (!resource) resource = FindResource(keys, instance);
+    const auto found = keys.find(IdOf(instance, resource));
+    return found == keys.end() ? nullptr : &found->second;
+}
+
+} // namespace
+
+// The resource with the id from the cache, else from the persist system. An id without its resource half takes any.
+bool cTSAudioResourceManager::GetCached(AudioCache &cache, const AudioKeyMap &keys, uint64_t id, uint32_t iid, void **out,
+                                        const LookupLog &log)
 {
     if (!mPreloadStarted) StartPreloading();
-    const auto hit = cache.find(id);
-    if (hit != cache.end() && RawSlot<0, bool>(hit->second.Get(), iid, out)) return true;
+    if (const auto cached = cache.find(id); cached != cache.end() && cached->second->QueryInterface(iid, out)) return true;
+
     const uint32_t instance = static_cast<uint32_t>(id);
     uint32_t resource = static_cast<uint32_t>(id >> 32);
-    if (!resource) {
-        for (const auto &entry : keys)
-            if (entry.second.instance == instance) {
-                resource = entry.second.resource;
-                break;
-            }
-    }
-    const auto found = keys.find(IdOf(instance, resource));
-    if (found == keys.end()) {
-        Log(missingLine, 5, missingFormat, instance, resource);
+    const cGZPersistResourceKey *const key = FindKey(keys, instance, resource);
+    if (!key) {
+        Log(log.missingLine, kDetail, log.missingFormat, instance, resource);
         return false;
     }
-    const cGZPersistResourceKey *const key = &found->second;
-    // ORIGINAL-BUG: mPersist is used unchecked; it is null before Init and after Shutdown, which keep the key maps.
-    void *const resources = RawSlot<3, void *>(mPersist.Get());
-    if (RawSlot<3, bool>(resources, key, iid, out, 0u, 0u)) return true;
-    Log(failedLine, 5, failedFormat, key->type, key->group, key->instance);
+    if (static_cast<uint8_t>(GetPersistResourceManager()->GetResource(*key, iid, out, 0, 0))) return true;
+    Log(log.failedLine, kDetail, log.failedFormat, key->type, key->group, key->instance);
     return false;
 }
 
 bool cTSAudioResourceManager::GetSoundDefinition(uint64_t id, uint32_t iid, void **out)
 {
-    return GetCached(mSoundDefinitions, mSoundDefinitionKeys, id, iid, out, 0x149, 0xdaaed0, 0x144, 0xdaae80);
+    return GetCached(mSoundDefinitions, mSoundDefinitionKeys, id, iid, out,
+                     {0x149, "cTSAudioResourceManager::GetSoundDefinition failed to find key for %llx\n", 0x144,
+                      "cTSAudioResourceManager::GetSoundDefinition failed for key %08x:%08x:%08x\n"});
 }
 
 bool cTSAudioResourceManager::GetHitList(uint64_t id, uint32_t iid, void **out)
 {
-    return GetCached(mHitLists, mHitListKeys, id, iid, out, 0x186, 0xdaaf68, 0x181, 0xdaaf20);
+    return GetCached(mHitLists, mHitListKeys, id, iid, out,
+                     {0x186, "cTSAudioResourceManager::GetHitList failed to find key for %llx\n", 0x181,
+                      "cTSAudioResourceManager::GetHitList failed for key %08x:%08x:%08x\n"});
 }
 
-// 0x22bd57 (771 B): a cached data source as a memory record's stream; else the key's record from the persist system's
-// resource manager (slot 34), its stream (slot 22), as the stream interface; each through CreateDecoder (slot 11).
+// The sound with the id, from its buffer when it is preloaded, else from its segment, as a data source.
 bool cTSAudioResourceManager::OpenDecoder(uint64_t id, void **out)
 {
+    if (const auto cached = mDataSources.find(id); cached != mDataSources.end()) {
+        const cRZAutoRefCount<cTSAudioResourceMemoryBuffer> buffer(static_cast<cTSAudioResourceMemoryBuffer *>(cached->second.Get()));
+        const cRZAutoRefCount<cGZPersistDBSerialRecord> record(new cTSAudioResourceMemorySerialRecord(buffer.Get()));
+        cRZAutoRefCount<cIGZPersistDBSerialRecord> stream;
+        record->QueryInterface(kSerialRecordIid, stream.AsPPVoid());
+        return CreateDecoder(stream.Get(), out);
+    }
+
     const uint32_t instance = static_cast<uint32_t>(id);
     uint32_t resource = static_cast<uint32_t>(id >> 32);
-    const auto hit = mDataSources.find(id);
-    if (hit != mDataSources.end()) {
-        AudioRef buffer(hit->second.Get());
-        cIGZUnknown *const made = NewMemoryRecord(buffer.Get());
-        AudioRef record(made);
-        AudioRef stream;
-        RawSlot<0, bool>(record.Get(), kStreamIid, stream.AsPPVoid());
-        return CreateDecoder(static_cast<cIGZUnknown *>(stream.Get()), out);
-    }
-    if (!resource) {
-        for (const auto &entry : mDataSourceKeys)
-            if (entry.second.instance == instance) {
-                resource = entry.second.resource;
-                break;
-            }
-    }
-    const auto found = mDataSourceKeys.find(IdOf(instance, resource));
-    if (found == mDataSourceKeys.end()) {
-        Log(0x1cc, 5, 0xdab004, instance, resource);
+    const cGZPersistResourceKey *const key = FindKey(mDataSourceKeys, instance, resource);
+    if (!key) {
+        Log(0x1cc, kDetail, "Data source invalid for resource id %llx\n", instance, resource);
         return false;
     }
-    const cGZPersistResourceKey *const key = &found->second;
-    AudioRef record;
-    // ORIGINAL-BUG: mPersist used unchecked, as in GetCached (0x22bec2).
-    void *const resources = RawSlot<3, void *>(mPersist.Get());
-    if (RawSlot<34, bool>(resources, key, record.AsPPVoid())) {
-        AudioRef data;
-        if (!RawSlot<22, bool>(record.Get(), key, data.AsPPVoid(), 1u)) {
-            Log(0x1bb, 5, 0xdaafac, key->type, key->group, key->instance);
+    cRZAutoRefCount<cIGZPersistDBSegment> segment;
+    if (GetPersistResourceManager()->FindSegmentWithKey(*key, segment.AsOut())) {
+        cRZAutoRefCount<cIGZPersistDBRecord> record;
+        if (!segment->OpenRecord(*key, record.AsOut(), 1)) {
+            Log(0x1bb, kDetail, kRecordFailFormat, key->type, key->group, key->instance);
             return false;
         }
-        {
-            AudioRef stream;
-            if (RawSlot<0, bool>(data.Get(), kStreamIid, stream.AsPPVoid())) return CreateDecoder(stream.Get(), out);
-            RawSlot<6, void>(data.Get());
-        }
+        cRZAutoRefCount<cIGZPersistDBSerialRecord> stream;
+        if (record->QueryInterface(kSerialRecordIid, stream.AsPPVoid())) return CreateDecoder(stream.Get(), out);
+        record->Close();
     }
-    Log(0x1c8, 5, 0xdaafd8, key->type, key->group, key->instance);
+    Log(0x1c8, kDetail, "Data source invalid for key %08x:%08x:%08x\n", key->type, key->group, key->instance);
     return false;
 }
 
-// 0x22c05a (430 B): the first decoder that opens the stream (slot 3 takes it, slot 13 opens; a failed one is given a null
-// stream): the framework's class 0x6d4df5bf, the two built-in decoders, the framework's class 0x3cec2b47. The stream is
-// rewound (its slot 55) before each.
-bool cTSAudioResourceManager::CreateDecoder(cIGZUnknown *stream, void **out)
+// The first data source that supports the stream.
+bool cTSAudioResourceManager::CreateDecoder(cIGZPersistDBSerialRecord *stream, void **out)
 {
-    AudioRef decoder;
-    const auto open = [&]() {
-        RawSlot<3, void>(decoder.Get(), stream);
-        if (RawSlot<13, bool>(decoder.Get())) return true;
-        RawSlot<3, void>(decoder.Get(), nullptr);
+    using gzsnd::cIGZSndDataSource;
+    cRZAutoRefCount<cIGZSndDataSource> source;
+    const auto supports = [&] {
+        source->SetStream(stream);
+        if (source->IsSupported()) return true;
+        source->SetStream(nullptr);
         return false;
     };
-    bool made = false;
-    {
-        void *const framework = GetDirectorFrameworkObject();
-        void **const slot = decoder.AsPPVoid();
-        if (RawSlot<3, bool>(framework, 0x6d4df5bfu, 0x3afd825fu, slot)) {
-            RawSlot<55, void>(stream, 0u);
-            made = open();
+    const auto find = [&] {
+        if (CreateObject(kFirstDataSourceClass, cIGZSndDataSource::kIid, source)) {
+            stream->SeekAbsolute(0);
+            if (supports()) return true;
         }
-    }
-    if (!made) {
-        RawSlot<55, void>(stream, 0u);
-        decoder.Assign(NewDecoderA());
-        made = open();
-    }
-    if (!made) {
-        RawSlot<55, void>(stream, 0u);
-        decoder.Assign(NewDecoderB());
-        made = open();
-    }
-    if (!made) {
-        void *const framework = GetDirectorFrameworkObject();
-        void **const slot = decoder.AsPPVoid();
-        if (!RawSlot<3, bool>(framework, 0x3cec2b47u, 0x3afd825fu, slot)) return false;
-        RawSlot<55, void>(stream, 0u);
-        made = open();
-    }
-    if (!made) return false;
-    *out = decoder.Get();
-    decoder->AddRef();
+        stream->SeekAbsolute(0);
+        source = new cGZSndSegmentDataSourceXA;
+        if (supports()) return true;
+        stream->SeekAbsolute(0);
+        source = new cGZSndSegmentWavDataSource;
+        if (supports()) return true;
+        if (!CreateObject(kLastDataSourceClass, cIGZSndDataSource::kIid, source)) return false;
+        stream->SeekAbsolute(0);
+        return supports();
+    };
+    if (!find()) return false;
+    *out = source.Get();
+    source->AddRef();
     return true;
 }
 
 // ---- cIGZSndEventHandler ----
 
-// 0x22c64e (243 B): start preloading (the preload state 1 with 384 MB of memory or more, else 0); segment added (the
-// payload's slot 32, as the segment interface 0x656b8f0c: its keys); build the maps; shut down.
-bool cTSAudioResourceManager::HandleEvent(cIGZUnknown *event)
+bool cTSAudioResourceManager::HandleEvent(cIGZUnknown *unknown)
 {
+    auto *const event = static_cast<cIGZSndEventStd *>(unknown);
     if (!event) return false;
-    switch (RawSlot<4>(event)) {
-    case kStartPreloading: {
-        alignas(appbase::cRZVersion) uint8_t storage[sizeof(appbase::cRZVersion)];
-        auto *const version = reinterpret_cast<appbase::cRZVersion *>(storage);
-        version->Construct();
+    switch (event->GetEventId()) {
+    case kStartPreloadingEvent: {
+        const appbase::cRZVersion version;
         uint32_t total = 0, available = 0;
-        version->GetMemory(&total, &available);
-        mPreloadState = total >= 0x180 ? 1 : 0;
-        version->Destruct();
+        version.GetMemory(&total, &available);
+        mPreloadState = total >= kPreloadMemory ? kPreloadBegin : kPreloadIdle;
         return true;
     }
-    case kSegmentAdded: {
-        void *const segment = RawSlot<32, void *>(RawSlot<6, void *>(event));
-        if (segment) {
-            AudioRef keys;
-            if (static_cast<cIGZUnknown *>(segment)->QueryInterface(0x656b8f0cu, keys.AsPPVoid())) AddSegmentKeys(keys.Get());
+    case kSegmentAddedEvent:
+        if (cIGZUnknown *const object = event->AsMessage()->GetIGZUnknown()) {
+            cRZAutoRefCount<cIGZPersistDBSegment> segment;
+            if (object->QueryInterface(cIGZPersistDBSegment::kIID, segment.AsPPVoid())) AddSegmentKeys(segment.Get());
         }
         return true;
-    }
-    case kBuildMaps:
-        BuildResourceMaps(static_cast<cITSAudioResourceManager *>(this));
+    case kBuildMapsEvent:
+        BuildResourceMaps();
         return true;
     case kShutdownEvent:
         return true;
@@ -436,52 +362,56 @@ bool cTSAudioResourceManager::HandleEvent(cIGZUnknown *event)
 
 // ---- cIGZSndUpdateTarget ----
 
-// 0x22e8a3 (190 B): the preloader's states (1 begin, 3..8 the passes, 2 end).
 void cTSAudioResourceManager::Update(uint32_t)
 {
     switch (mPreloadState) {
-    case 1:
-        Log(0x274, 5, 0xdab030); // "Begin idle preloading."
-        mPreloadState = 3;
+    case kPreloadBegin:
+        Log(0x274, kDetail, "Begin idle preloading.\n");
+        mPreloadState = kSoundDefinitionsBegin;
         break;
-    case 2:
-        Log(0x279, 5, 0xdab048); // "End idle preloading."
-        mPreloadState = 0;
+    case kPreloadEnd:
+        Log(0x279, kDetail, "End idle preloading.\n");
+        mPreloadState = kPreloadIdle;
         break;
-    case 3: // 0x22bb4c
+    case kSoundDefinitionsBegin: // 0x22bb4c
         mPreloadCursor = mSoundDefinitionPreload.begin();
         mSoundDefinitionsLoaded = 0;
-        mPreloadState = 4;
+        mPreloadState = kSoundDefinitions;
         break;
-    case 4: PreloadPass(mSoundDefinitionPreload, 5, 0); break; // 0x22bcba
-    case 5: // 0x22bb2f
+    case kSoundDefinitions: // 0x22bcba
+        PreloadPass(mSoundDefinitionPreload, kHitListsBegin, [this](const cGZPersistResourceKey *key) { PreloadSoundDefinition(key); });
+        break;
+    case kHitListsBegin: // 0x22bb2f
         mPreloadCursor = mHitListPreload.begin();
         mHitListsLoaded = 0;
-        mPreloadState = 6;
+        mPreloadState = kHitLists;
         break;
-    case 6: PreloadPass(mHitListPreload, 7, 1); break; // 0x22bc1d
-    case 7: // 0x22bb12
+    case kHitLists: // 0x22bc1d
+        PreloadPass(mHitListPreload, kDataSourcesBegin, [this](const cGZPersistResourceKey *key) { PreloadHitList(key); });
+        break;
+    case kDataSourcesBegin: // 0x22bb12
         mPreloadCursor = mDataSourcePreload.begin();
         mDataSourcesLoaded = 0;
-        mPreloadState = 8;
+        mPreloadState = kDataSources;
         break;
-    case 8: PreloadPass(mDataSourcePreload, 2, 2); break; // 0x22bb70
+    case kDataSources: // 0x22bb70
+        PreloadPass(mDataSourcePreload, kPreloadEnd, [this](const cGZPersistResourceKey *key) {
+            if (IsPreloadGroup(key)) PreloadDataSource(key);
+        });
+        break;
     default: break;
     }
 }
 
-// 0x22bcba / 0x22bc1d / 0x22bb70: from the cursor, while the stopwatch (mode 3) says under 4000, each key preloaded (the
-// data sources only in an allowed group); at the list's end the list is cleared and the next state set.
-void cTSAudioResourceManager::PreloadPass(AudioKeyList &list, uint32_t nextState, int kind)
+// Goes on from the cursor for as long as an update may take. At the end the list is emptied.
+template <class PreloadKey>
+void cTSAudioResourceManager::PreloadPass(AudioKeyList &list, PreloadState nextState, PreloadKey preloadKey)
 {
     cRZStopwatch watch;
     watch.Construct(3);
     watch.Start();
-    while (watch.Elapsed() < 4000 && mPreloadCursor != list.end()) {
-        const cGZPersistResourceKey *const key = &*mPreloadCursor;
-        if (kind == 0) PreloadSoundDefinition(key);
-        else if (kind == 1) PreloadHitList(key);
-        else if (IsPreloadGroup(key)) PreloadDataSource(key);
+    while (watch.Elapsed() < kPreloadMilliseconds && mPreloadCursor != list.end()) {
+        preloadKey(&*mPreloadCursor);
         ++mPreloadCursor;
     }
     if (mPreloadCursor == list.end()) {
@@ -492,100 +422,91 @@ void cTSAudioResourceManager::PreloadPass(AudioKeyList &list, uint32_t nextState
 
 // ---- cIGZMessageTarget2 ----
 
-// 0x22c741 (250 B): the segment message (0x2df90c05, as cIGZMessage2Standard) becomes a segment-added message to the
-// renderer with the message's slot 32 object.
+// A message of the message server about a new segment goes on to HandleEvent, by way of the sound system.
 bool cTSAudioResourceManager::DoMessage(void *message)
 {
-    AudioRef standard;
-    if (!As<ifaces::cIGZMessage2Standard>(message)->QueryInterface(0x65297976u, standard.AsPPVoid()) || As<ifaces::cIGZMessage2Standard>(standard.Get())->GetType() != kSegmentMessage) return false;
-    if (SoundProbe()) {
-        AudioRef posted;
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, bool>(framework, kMessageClass, kMessageIid, posted.AsPPVoid());
-        if (posted) {
-            RawSlot<5, void>(posted.Get(), kSegmentAdded);
-            void *const payload = RawSlot<6, void *>(posted.Get());
-            void *const segment = RawSlot<32, void *>(standard.Get());
-            RawSlot<33, void>(payload, segment);
-            RawSlot<8, void>(SoundProbe(), posted.Get());
-        }
+    cRZAutoRefCount<cIGZMessage2Standard> standard;
+    if (!static_cast<cIGZUnknown *>(message)->QueryInterface(cIGZMessage2Standard::kIid, standard.AsPPVoid()) ||
+        standard->GetType() != kSegmentMessage)
+        return false;
+    if (!GetCachedSoundSystem()) return true;
+    cRZAutoRefCount<cITSAudioEvent> event;
+    CreateObject(kSoundEventClass, cITSAudioEvent::kIid, event);
+    if (event) {
+        event->SetEventId(kSegmentAddedEvent);
+        cIGZMessage2Standard *const eventMessage = event->AsMessage();
+        eventMessage->SetIGZUnknown(standard->GetIGZUnknown());
+        GetCachedSoundSystem()->DispatchEvent(event.Get());
     }
     return true;
 }
 
-// ---- members ----
+// ---- keys ----
 
-// 0x22b97b (191 B): the segment's keys (slot 19, into an allocator-service vector) registered as data sources, hit lists
-// and sound definitions through the three filters.
-void cTSAudioResourceManager::AddSegmentKeys(cIGZUnknown *segment)
+void cTSAudioResourceManager::AddSegmentKeys(cIGZPersistDBSegment *segment)
 {
     if (!segment) return;
-    struct {
-        cGZPersistResourceKey *first, *last, *end;
-    } keys{};
-    As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, nullptr);
-    RegisterKeys(keys.first, keys.last, &mDataSourceFilter, &mDataSourceKeys, &mDataSourcePreload);
-    RegisterKeys(keys.first, keys.last, &mHitListFilter, &mHitListKeys, &mHitListPreload);
-    RegisterKeys(keys.first, keys.last, &mSoundDefinitionFilter, &mSoundDefinitionKeys, &mSoundDefinitionPreload);
-    if (keys.first) FreeThroughAllocatorService(keys.first, static_cast<uint32_t>(keys.end - keys.first));
+    cIGZPersistResourceKeyList keys;
+    segment->GetResourceKeyList(&keys, nullptr);
+    const cGZPersistResourceKey *const first = keys.data(), *const last = first + keys.size();
+    RegisterKeys(first, last, &mDataSourceFilter, &mDataSourceKeys, &mDataSourcePreload);
+    RegisterKeys(first, last, &mHitListFilter, &mHitListKeys, &mHitListPreload);
+    RegisterKeys(first, last, &mSoundDefinitionFilter, &mSoundDefinitionKeys, &mSoundDefinitionPreload);
 }
 
-// 0x22b7fc (383 B).
+// The first key with an id stays. Two resources with an id and different names are reported.
 void cTSAudioResourceManager::RegisterKeys(const cGZPersistResourceKey *first, const cGZPersistResourceKey *last,
                                            cIGZPersistResourceKeyFilter *filter, AudioKeyMap *keys, AudioKeyList *preload)
 {
     for (const cGZPersistResourceKey *key = first; key != last; ++key) {
         if (!filter->IsKeyIncluded(&key->type)) continue;
-        const uint64_t id = IdOf(key);
-        const auto found = keys->find(id);
-        if (found == keys->end()) {
-            keys->try_emplace(id).first->second = *key;
+        const auto [entry, added] = keys->try_emplace(IdOf(*key), *key);
+        if (added) {
             preload->push_back(*key);
             continue;
         }
-        AudioResourceString name, existing;
-        if (GetKeyName(key, AsString(name)) && GetKeyName(&found->second, AsString(existing)) &&
-            !(name.s.mString == existing.s.mString))
-            Log(0x438, 2, 0xdab1b4, name.s.ToChar(), existing.s.ToChar());
+        cRZString name, existing;
+        if (GetKeyName(key, &name) && GetKeyName(&entry->second, &existing) && name.mString != existing.mString)
+            Log(0x438, kProblem, "Namespace collision found %s with existing %s\n", name.ToChar(), existing.ToChar());
     }
 }
 
-// 0x22e7d4 (207 B): the key's name from its record's namer (slot 17); without a record or a namer the key as
-// "%08x:%08x:%08x" (the string's slot 31) and false.
+// The name of the resource's file; without one the key as text, and false.
 bool cTSAudioResourceManager::GetKeyName(const cGZPersistResourceKey *key, cIGZString *out)
 {
-    AudioRef record;
-    void *const resources = ResourceManager();
-    if (As<ifaces::cIGZPersistResourceManager>(resources)->FindSegmentWithKey(key, record.AsPPVoid())) {
-        AudioRef namer;
-        if (RawSlot<0, bool>(record.Get(), kNamerIid, namer.AsPPVoid())) return RawSlot<17, bool>(namer.Get(), key, out);
+    cRZAutoRefCount<cIGZPersistDBSegment> segment;
+    if (GetCachedResourceManager()->FindSegmentWithKey(*key, segment.AsOut())) {
+        cRZAutoRefCount<cIGZPersistDBSegmentDirectoryFiles> directory;
+        if (segment->QueryInterface(cIGZPersistDBSegmentDirectoryFiles::kIid, directory.AsPPVoid()))
+            return directory->GetFileName(key, out);
     }
-    VirtualSlot<void(__cdecl *)(cIGZString *, const char *, ...)>(out, 31)(out, GameAddress<char>(0xdab1e4), key->type,
-                                                                          key->group, key->instance);
+    out->Sprintf("%08x:%08x:%08x", key->type, key->group, key->instance);
     return false;
 }
 
-// 0x22e38c / 0x22e1ef: a key not cached yet loaded (interface 1) and cached; a cached or missing one logged by name.
+// ---- preloading ----
+
+void cTSAudioResourceManager::LogKeyName(uint32_t line, const char *format, const cGZPersistResourceKey *key)
+{
+    cRZString name;
+    GetKeyName(key, &name);
+    Log(line, kProblem, format, name.ToChar());
+}
+
 bool cTSAudioResourceManager::Preload(AudioCache &cache, uint32_t &loaded, const cGZPersistResourceKey *key, uint32_t cachedLine,
                                       uint32_t failedLine)
 {
-    const uint64_t id = IdOf(key);
-    const auto logName = [&](uint32_t line, uint32_t format) {
-        AudioResourceString name;
-        GetKeyName(key, AsString(name));
-        Log(line, 2, format, name.s.ToChar());
-    };
-    if (cache.find(id) != cache.end()) {
-        logName(cachedLine, 0xdab23c);
+    const uint64_t id = IdOf(*key);
+    if (cache.contains(id)) {
+        LogKeyName(cachedLine, kAlreadyCachedFormat, key);
         return false;
     }
     AudioRef resource;
-    void *const resources = ResourceManager();
-    if (!As<ifaces::cIGZPersistResourceManager>(resources)->GetResource(key, 1u, resource.AsPPVoid(), 0, 0u)) {
-        logName(failedLine, 0xdab270);
+    if (!static_cast<uint8_t>(GetCachedResourceManager()->GetResource(*key, kUnknownIid, resource.AsPPVoid(), 0, 0))) {
+        LogKeyName(failedLine, "Failed to cache resource. %s\n", key);
         return false;
     }
-    cache[id].Assign(resource.Get());
+    cache[id] = resource;
     ++loaded;
     return true;
 }
@@ -600,41 +521,34 @@ bool cTSAudioResourceManager::PreloadHitList(const cGZPersistResourceKey *key)
     return Preload(mHitLists, mHitListsLoaded, key, 0x4f4, 0x4fd);
 }
 
-// 0x22df9d (594 B): the key's data read whole into a new memory buffer (its interface 1 cached).
 bool cTSAudioResourceManager::PreloadDataSource(const cGZPersistResourceKey *key)
 {
-    const uint64_t id = IdOf(key);
-    if (mDataSources.find(id) != mDataSources.end()) {
-        AudioResourceString name;
-        GetKeyName(key, AsString(name));
-        Log(0x53e, 2, 0xdab23c, name.s.ToChar());
+    const uint64_t id = IdOf(*key);
+    if (mDataSources.contains(id)) {
+        LogKeyName(0x53e, kAlreadyCachedFormat, key);
         return false;
     }
-    AudioRef record;
-    void *const resources = ResourceManager();
-    if (!As<ifaces::cIGZPersistResourceManager>(resources)->FindSegmentWithKey(key, record.AsPPVoid())) {
-        Log(0x545, 5, 0xdab290, key->type, key->group, key->instance);
+    cRZAutoRefCount<cIGZPersistDBSegment> segment;
+    if (!GetCachedResourceManager()->FindSegmentWithKey(*key, segment.AsOut())) {
+        Log(0x545, kDetail, "FindDBSegment failed for key %08x:%08x:%08x\n", key->type, key->group, key->instance);
         return false;
     }
-    AudioRef data;
-    if (!RawSlot<22, bool>(record.Get(), key, data.AsPPVoid(), 1u)) {
-        Log(0x54c, 5, 0xdaafac, key->type, key->group, key->instance);
+    cRZAutoRefCount<cIGZPersistDBRecord> record;
+    if (!segment->OpenRecord(*key, record.AsOut(), 1)) {
+        Log(0x54c, kDetail, kRecordFailFormat, key->type, key->group, key->instance);
         return false;
     }
-    AudioRef buffer(NewMemoryBuffer());
-    FillMemoryBuffer(buffer.Get(), data.Get());
-    RawSlot<6, void>(data.Get());
+    const cRZAutoRefCount<cTSAudioResourceMemoryBuffer> buffer(new cTSAudioResourceMemoryBuffer);
+    buffer->Load(record.Get());
+    record->Close();
     AudioRef unknown;
-    RawSlot<0, bool>(buffer.Get(), 1u, unknown.AsPPVoid());
-    mDataSources[id].Assign(unknown.Get());
+    buffer->QueryInterface(kUnknownIid, unknown.AsPPVoid());
+    mDataSources[id] = unknown;
     ++mDataSourcesLoaded;
     return true;
 }
 
-// 0x22e6ad: the key's group among the allowed groups.
 bool cTSAudioResourceManager::IsPreloadGroup(const cGZPersistResourceKey *key) const
 {
-    for (uint32_t group : mPreloadGroups)
-        if (group == key->group) return true;
-    return false;
+    return std::ranges::find(mPreloadGroups, key->group) != mPreloadGroups.end();
 }

@@ -1,51 +1,35 @@
-// nGZEvent::cAttributeIDIterator (lane VX). See gz/cAttributeIDIterator.h.
+// nGZEvent::cAttributeIDIterator. See gz/cAttributeIDIterator.h.
 #include "gz/cAttributeIDIterator.h"
 
-#include "game/vtable.h"
-
-#include <cstring>
 #include <new>
+
+// Our vtable under a C name (cAttributeIDIterator::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cAttributeIDIterator_vftable=??_7cAttributeIDIterator@nGZEvent@@6B@")
 
 namespace nGZEvent {
 
-cAttributeIDIterator *cAttributeIDIterator::Construct(cIGZUnknown *ids, const uint32_t *const *cursor)
+cAttributeIDIterator::cAttributeIDIterator(cIGZUnknown *ids, const uint32_t *cursor)
+    : mRefCount(0), mIds(ids), mAt(cursor)
 {
-    mRefCount = 0;
-    mVTable = &ts2_rva_d9bd10;
-    mIds = ids;
-    if (ids) ids->AddRef();
-    mAt = *cursor;
-    return this;
-}
-
-cAttributeIDIterator *cAttributeIDIterator::CopyConstruct(const cAttributeIDIterator &source)
-{
-    mRefCount = 0;
-    mVTable = &ts2_rva_d9bd10;
-    mIds = source.mIds;
     if (mIds) mIds->AddRef();
-    mAt = source.mAt;
-    return this;
 }
 
-void cAttributeIDIterator::Destruct()
+cAttributeIDIterator::cAttributeIDIterator(const cAttributeIDIterator &source)
+    : mRefCount(0), mIds(source.mIds), mAt(source.mAt)
 {
-    mVTable = &ts2_rva_d9bd10;
+    if (mIds) mIds->AddRef();
+}
+
+cAttributeIDIterator::~cAttributeIDIterator()
+{
     if (mIds) mIds->Release();
 }
 
-void *cAttributeIDIterator::DeletingDestructor(uint32_t flags)
+bool cAttributeIDIterator::QueryInterface(uint32_t riid, void **ppvObj)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
-bool cAttributeIDIterator::QueryInterface(uint32_t riid, void **out)
-{
-    if (out && riid == 1) {
-        *out = this;
-        RawSlot<1>(this);
+    if (ppvObj && riid == 1) {
+        *ppvObj = this;
+        AddRef();
         return true;
     }
     return false;
@@ -60,25 +44,23 @@ uint32_t cAttributeIDIterator::Release()
 {
     const uint32_t count = --mRefCount;
     if (count == 0) {
-        RawSlot<7, void *>(this, 1u);
+        delete this;
         return 0;
     }
     return count;
 }
 
-cAttributeIDIterator *cAttributeIDIterator::Clone() const
+cIAttributeIDIterator *cAttributeIDIterator::Clone()
 {
-    auto *const copy = static_cast<cAttributeIDIterator *>(::operator new(sizeof(cAttributeIDIterator)));
-    if (copy) return copy->CopyConstruct(*this);
-    return nullptr;
+    return new cAttributeIDIterator(*this);
 }
 
-bool cAttributeIDIterator::IsEqual(const cAttributeIDIterator *other) const
+bool cAttributeIDIterator::IsEqual(const cIAttributeIDIterator *other)
 {
-    return mAt == other->mAt;
+    return mAt == static_cast<const cAttributeIDIterator *>(other)->mAt;
 }
 
-uint32_t cAttributeIDIterator::Get() const
+uint32_t cAttributeIDIterator::Get()
 {
     return *mAt;
 }
@@ -88,28 +70,45 @@ void cAttributeIDIterator::Next()
     ++mAt;
 }
 
-} // namespace nGZEvent
+// ---- the hooked entry points ----
 
-// The table an image-free program stores in place of 0xd9bd10 (standalone/owned_statics.cpp aliases the owned static to
-// it): our members slot for slot, each the function the hooked game runs for that image slot where it is hooked.
-namespace {
-template <typename T> const void *Member(T pmf)
+using A = cAttributeIDIteratorAdapters;
+
+A::Self *__fastcall A::Construct(Self *self, void *, cIGZUnknown *ids, const uint32_t *const *cursor)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    [[msvc::forceinline_calls]] return ::new (self) Self(ids, *cursor);
 }
-using nGZEvent::cAttributeIDIterator;
-} // namespace
 
-extern "C" const void *ts2_own_vt_d9bd10[8] = {
-    Member(&cAttributeIDIterator::QueryInterface),     // 0x1a849d
-    Member(&cAttributeIDIterator::AddRef),             // 0x148fb0
-    Member(&cAttributeIDIterator::Release),            // 0x1a84c0
-    Member(&cAttributeIDIterator::Clone),              // 0x1a8475
-    Member(&cAttributeIDIterator::IsEqual),            // 0x178550
-    Member(&cAttributeIDIterator::Get),                // 0x1a8492
-    Member(&cAttributeIDIterator::Next),               // 0x1a8498
-    Member(&cAttributeIDIterator::DeletingDestructor), // 0x1468b0
-};
+A::Self *__fastcall A::CopyConstruct(Self *self, void *, const Self *source)
+{
+    [[msvc::forceinline_calls]] return ::new (self) Self(*source);
+}
+
+void __fastcall A::Destructor(Self *self)
+{
+    [[msvc::forceinline_calls]] self->Self::~Self();
+}
+
+A::Self *__fastcall A::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->Self::~Self();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}
+
+cIAttributeIDIterator *__fastcall A::Clone(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->Self::Clone();
+}
+
+uint32_t __fastcall A::Get(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->Self::Get();
+}
+
+void __fastcall A::Next(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] self->Self::Next();
+}
+
+} // namespace nGZEvent

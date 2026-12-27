@@ -44,15 +44,18 @@ uint32_t Convert(const void *src, uint32_t srcLength, int32_t srcEncoding, void 
 uint32_t ConvertViaUtf16(const void *src, uint32_t srcLength, int32_t srcEncoding, void *dst, uint32_t *dstLength,
                          int32_t dstEncoding);
 
-// 0x1afc1f: converts the text of a cIGZString (UTF-8) like Convert, with the same result.
+// 0x1afc1f: converts the text of a cIGZString (UTF-8) like Convert, with the same result. When dstEncoding is the
+// string's own (or kDefault) the bytes are copied: at most *dstLength of them, which becomes the count copied and is
+// returned.
 uint32_t ConvertString(const cIGZString &src, void *dst, uint32_t *dstLength, int32_t dstEncoding);
 
 // 0x1b025d: converts src's text to dstEncoding and stores it in dst (as bytes). True if all of
 // it converted. Same encoding (or -2): a plain copy.
 bool ConvertStringToString(const cIGZString &src, cIGZString &dst, int32_t dstEncoding);
 
-// 0x1c2ad8: the UTF-16 form of a cIGZString, as a std::u16string (constructed in *out).
-std::u16string *ToUtf16(std::u16string *out, const cIGZString &src);
+// 0x1c2ad8: the UTF-16 form of a cIGZString. Returned by value: the hidden result pointer, also returned in eax, is the
+// original's first argument (the hook row and tests/rz_text.cpp call it that way).
+std::u16string ToUtf16(const cIGZString &src);
 
 } // namespace RZText
 

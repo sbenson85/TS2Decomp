@@ -21,8 +21,12 @@
 #include <string>
 #include <vector>
 
+#include "game/owned.h"
 #include "gz/PixelFormatsManager.h"
 #include "pixel_format_report.h"
+#include "rz/RZFastFixedAllocators.h"
+
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x14>, fec088){}; // cPixelFormatIterator (owned_graphics.cpp in gfx targets)
 
 #ifndef PIXELFORMAT_REFERENCE
 #define PIXELFORMAT_REFERENCE "pixelformat_report.txt"
@@ -58,12 +62,11 @@ int main(int argc, char **argv)
         else referencePath = argv[i];
     }
 
-    // The manager, on raw storage as the game's constructor sees it.
-    alignas(8) unsigned char storage[nGZGraphic4::cPixelFormatsManagerDX::kSize];
-    auto *manager = reinterpret_cast<nGZGraphic4::cPixelFormatsManagerDX *>(storage);
-    manager->Construct();
-    std::string report = pfreport::BuildReport(manager);
-    manager->Destruct();
+    std::string report;
+    {
+        nGZGraphic4::cPixelFormatsManagerDX manager;
+        report = pfreport::BuildReport(&manager);
+    }
 
     if (print) std::fputs(report.c_str(), stdout);
 

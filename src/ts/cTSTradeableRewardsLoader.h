@@ -46,12 +46,12 @@ public:
     // for 11).
     bool EndElement(const char *) override { return true; }
     bool CharacterData(const char *, uint32_t) override { return true; }
-    bool Callback6() override { return true; }
-    bool Callback7() override { return true; }
-    bool Callback8(uint32_t, uint32_t) override { return true; }
-    bool Callback9(uint32_t) override { return true; }
-    bool Callback10(uint32_t, uint32_t) override { return true; }
-    bool Callback11(uint32_t, uint32_t, uint32_t, uint32_t) override { return true; }
+    bool StartCdataSection() override { return true; }
+    bool EndCdataSection() override { return true; }
+    bool UnidentifiedSlot8(uint32_t, uint32_t) override { return true; }
+    bool UnidentifiedSlot9(uint32_t) override { return true; }
+    bool InternalParsedEntityDecl(const char *, const char *) override { return true; }
+    bool NotationDecl(const char *, const char *, const char *, const char *) override { return true; }
 
     // The element handlers (__thiscall, ret 8: the attribute list and its count).
     void ReadVersion(const char **attributes, uint32_t count);  // 0xd09300 "TradeableRewards"

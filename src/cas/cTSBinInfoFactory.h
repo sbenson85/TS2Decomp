@@ -1,17 +1,21 @@
 #pragma once
+#include "gz/cIGZPersistResourceFactory.h"
+#include "rz/cRZRefCount.h"
+
 #include <cstdint>
 
 // nTSCASCore::cTSBinInfoFactory: the persist factory of three CAS record types that are stored as binary string
-// property sets (format in src/gz/cGZPropertySetSerializer.h). Structure pass: lane DM (notes/feedback/DM.md).
+// property sets (format in src/gz/cGZPropertySetSerializer.h).
 // /O2 code; RVAs 1.18.0.187.
 //
 // Created and registered inline in nTSCASCore::cTSBinCatalog::Init (0xb8c0db: new, vtables 0xe8af20 / 0xe8af40 with
 // the cRZUnknown part built by 0x1b9052, AddRef, then resource-manager slot 20 RegisterFactory(0x8c4f2caa, type,
-// factory) for 0xac598eac, 0x6c4f359d, 0x0c560f39). Layout as cGZPropertySetFactory: vtable, cRZUnknown {vtable,
-// refcount}.
+// factory) for 0xac598eac, 0x6c4f359d, 0x0c560f39). Layout as cGZPropertySetFactory:
+// cIGZPersistResourceFactory (+0), cRZUnknown (+4: vtable, refcount).
 // Slots: 0 QI 0xb7bd10 (shared), 1/2 shared AddRef/Release, 3 CreateInstance 0x5522d0 (shared by many factories:
 // slot 4 then slot 5 Read, then QI riid on the new object), 4 CreateInstance2 0xb89520, 5 Read 0xb8ddb0,
-// 6 Write 0xb90e10. +4 face: all shared.
+// 6 Write 0xb90e10. +4 face: slots 0-2 are adjustor thunks (0xb7bd37, 0x1dab28, 0x1e3978); slot 3 is the deleting
+// destructor thunk (0xb87779).
 //
 // The resource classes are CAS, not persistence (each its own group):
 //   0x0c560f39 BINX  cTSSimFragment   (new 0x74, ctor 0xb86ea0, vtable 0xe8ad90, iid 0x0c560f33):
@@ -23,42 +27,57 @@
 // stringsetidx (all others AnyUint32).
 namespace nTSCASCore {
 
-class cTSBinInfoFactory {
+class cTSBinInfoFactory : public cIGZPersistResourceFactory, public cRZUnknown {
 public:
     static constexpr uint32_t kVTable = 0xe8af20;
     static constexpr uint32_t kUnknownVTable = 0xe8af40;
+    static constexpr uint32_t kFactoryIid = 0xa56b8f17; // cIGZPersistResourceFactory
     static constexpr uint32_t kTypeSimFragment = 0x0c560f39;
     static constexpr uint32_t kTypeBinInfo = 0x6c4f359d;
     static constexpr uint32_t kTypeOutfitData = 0xac598eac;
     static constexpr uint32_t kIidSimFragment = 0x0c560f33;
     static constexpr uint32_t kIidBinInfo = 0x6c4f3599;
     static constexpr uint32_t kIidOutfitData = 0xac598ea8;
-    static constexpr uint32_t kSimFragmentSize = 0x74;  // what CreateInstance2 allocates for each
-    static constexpr uint32_t kBinInfoSize = 0x5c;
-    static constexpr uint32_t kOutfitDataSize = 0x18c;
     static constexpr uint32_t kKeyListType = 0xac506764;     // 3IDR: the record's resource key list
     static constexpr uint32_t kKeyListIid = 0x6cd04176;
     static constexpr uint32_t kSegmentIid = 0x656b8f0c;      // record slot 15 (segment of the record)
-    static constexpr uint32_t kRegisterClass = 0x8c4f2caa;   // first argument of RegisterFactory
     static constexpr uint32_t kIStreamIidForRead = 0x051b11bd;  // record QI: cIGZIStream
     static constexpr uint32_t kOStreamIidForWrite = 0xc51b11cb; // record QI: cIGZOStream
 
+    cTSBinInfoFactory() = default;
+    ~cTSBinInfoFactory() override = default; // +4 slot 3: deleting destructor thunk 0xb87779
+    cTSBinInfoFactory(const cTSBinInfoFactory &) = delete;
+    cTSBinInfoFactory &operator=(const cTSBinInfoFactory &) = delete;
+
+    // slot 0, folded 0xb7bd10 (ret 8): kFactoryIid gives this, anything else cRZUnknown::QueryInterface on +4.
+    bool QueryInterface(uint32_t riid, void **out) override;
+    // slots 1 / 2, folded 0x1dab20 / 0x1e3970: forward to cRZUnknown on +4.
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+    // slot 3, folded 0x5522d0 (ret 0x14): CreateInstanceByType(record->GetKey().type, riid, ...), Read, then QI(riid).
+    bool CreateInstance(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out, uint32_t a4,
+                        uint32_t a5) override;
     // slot 4, 0xb89520 (ret 0x14, SEH): new resource by type (above), AddRef, slot 8 SetType(type), QI(riid, out);
     // unknown type -> 0.
-    bool CreateInstance2(uint32_t type, uint32_t riid, void **out, uint32_t a4, uint32_t a5);
+    bool CreateInstanceByType(uint32_t type, uint32_t riid, void **out, uint32_t a4, uint32_t a5) override;
     // slot 5, 0xb8ddb0 (ret 8, SEH, 792 B): temporary cGZPropertySetResourceString, serializer Read, the 3IDR list
-    // (resource manager slot 5 GetResource, key {0xac506764, group, instance, high}), the segment (manager primary
+    // (persist system slot 5 GetResource, key {0xac506764, group, instance, high}), the segment (manager primary
     // slot 34, else record slot 15), then the resource's Load; returns 1 once the load is called (its result ignored).
-    bool Read(void *resource, void *record);
+    bool Read(cIGZUnknown *resource, cIGZUnknown *record) override;
     // slot 6, 0xb90e10 (ret 8, SEH, 861 B): temporary set; key list from the manager, or a new one (framework create
     // 0xac506764 / 0x6cd04176, persist face SetKey, record segment); resource Save; list slot 4(segment); serializer
     // Write(stream, set, 1).
-    bool Write(void *resource, void *record);
-
-    const void *mVTable;        // +0
-    const void *mUnknownVTable; // +4
-    uint32_t mRefCount;         // +8
+    bool Write(cIGZUnknown *resource, cIGZUnknown *record) override;
 };
 static_assert(sizeof(cTSBinInfoFactory) == 0xc);
+
+// Non-virtual hook-table entry points: call the class's bodies without virtual dispatch.
+struct cTSBinInfoFactoryAdapters {
+    using Self = cTSBinInfoFactory;
+    static bool __fastcall CreateInstance2(Self *self, void *, uint32_t type, uint32_t riid, void **out, uint32_t a4,
+                                           uint32_t a5);
+    static bool __fastcall Read(Self *self, void *, cIGZUnknown *resource, cIGZUnknown *record);
+    static bool __fastcall Write(Self *self, void *, cIGZUnknown *resource, cIGZUnknown *record);
+};
 
 } // namespace nTSCASCore

@@ -79,7 +79,7 @@ DIFF_TEST(cGZLogParser_RegisterCommands, 0xcaf620)
         orig(log, face);
         std::vector<Call> callsA = gCalls;
         gCalls.clear();
-        log->RegisterCommands(face);
+        log->RegisterCommands(static_cast<nGZCommandParser::cIBaseParser *>(face));
         std::vector<Call> callsB = gCalls;
         ++ctx.cases;
         if (callsA.size() != 13) ctx.Fail("round %d: the original made %zu calls (13)", round, callsA.size());

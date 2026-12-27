@@ -2,16 +2,16 @@
 #include "gz/cGZFontSys.h"
 
 #include "game/game.h"
-#include "game/import.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "gz/GZCOM.h"
 #include "gz/cGZFont.h"
 #include "gz/cIGZCOM.h"
 #include "rz/DirectoryScan.h"
 #include "rz/RZTextConvert.h"
+#include "rz/PathFileOps.h"
 #include "rz/RZTextParse.h"
 #include "rz/StaticGetters.h"
-#include "rz/StringKeyParser.h" // cRZStringHelpers::LowerCase
+#include "rz/StringKeyParser.h" // rzstring::LowerCase
 #include "rz/cRZFile.h"
 #include "rz/cRZRefCount.h"
 
@@ -25,25 +25,28 @@
 
 namespace {
 
-constexpr uint32_t kIatGetWindowsDirectoryA = 0xd9a440;
-constexpr uint32_t kFontsFolderRva = 0xe50a38; // "Fonts" (5 characters; the folder under the Windows directory)
-constexpr uint32_t kFontsMarkerRva = 0xe50a40; // a marker AddFontDirectory counts a file name for once more
-constexpr uint32_t kPatternGlobalRva[4] = {0x10618b0, 0x10618b4, 0x10618b8, 0x10618bc}; // the file patterns (char *)
-constexpr uint32_t kDefaultFaceRva[4] = {0xe50a04, 0xe50a14, 0xe50a1c, 0xe50a28};      // Init's default faces
+constexpr IatSlot kIatGetWindowsDirectoryA = &ts2_rva_d9a440;
+constexpr char kFontsFolder[] = "Fonts";    // the folder under the Windows directory
+constexpr char kFontsMarker[] = ".PFB";     // AddFontDirectory counts a file name that has it once more
+// Init's default faces, one for each of kDefaultFaceKind.
+constexpr const char *kDefaultFaces[4] = {"Times New Roman", "Arial", "Courier New", "Lucida Console"};
+
+// The file patterns AddFontDirectory scans for (image globals 0x10618b0..0x10618bc).
+constexpr const char *kFontPatterns[4] = {"*.tt?", "*.pfb", "*.mxf", "*.otf"};
 constexpr int kDefaultFaceKind[4] = {5, 9, 6, 10};
 constexpr uint32_t kBufferChars = 0x200;
-constexpr uint32_t kAtlasFlags = 0x8000000; // GetFontByGroup's second argument to the font's slot 14
+constexpr uint32_t kDefaultShadowColour = 0x8000000; // "the font's own colour": GetFontByGroup's shadow argument to SetColours
 
 void Lower(FontSysString &s)
 {
-    reinterpret_cast<cRZStringHelpers *>(&s.s)->LowerCase();
+    rzstring::LowerCase(s.s);
 }
 
-// The original reads the last character raw (an empty string reads the byte before the buffer).
+// Adds a '\\' unless the path already ends with a separator. An empty path gets one too (the original reads the byte
+// before the buffer there).
 void EndWithSeparator(std::string &s)
 {
-    const char last = s.data()[s.size() - 1];
-    if (last != '\\' && last != '/') s.push_back('\\');
+    if (s.empty() || (s.back() != '\\' && s.back() != '/')) s.push_back('\\');
 }
 
 // "<Windows directory>\Fonts\" into `path` (the Windows directory replaces it) when GetWindowsDirectoryA answers.
@@ -52,13 +55,13 @@ void EndWithSeparator(std::string &s)
 bool WindowsFontsFolder(FontSysString &path, bool convert)
 {
     char buffer[kBufferChars];
-    const uint32_t n = ImportFunction<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
+    const uint32_t n = ImportSlot<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
     if (n - 1 > 0x1ff) return false;
     const uint32_t length = static_cast<uint32_t>(std::strlen(buffer));
     if (convert) ConvertBytesToString(buffer, length, -1, path.s.AsInterface());
     else path.s.mString.assign(buffer, length);
     EndWithSeparator(path.s.mString);
-    path.s.mString.append(GameAddress<const char>(kFontsFolderRva), 5);
+    path.s.mString.append(kFontsFolder);
     path.s.mString.push_back('\\');
     return true;
 }
@@ -74,18 +77,7 @@ struct FontFile {
     bool Open(const cIGZString *path) { return file->Open(path); }
     void Name(cIGZString *out, uint32_t which) { file->Name(out, which); }
     uint32_t Style() { return file->Style(); }
-    bool HasCharmap() const { return file->HasCharmap(); }
-};
-
-// A cRZFile on the stack (0x1c0c07 / 0x1c0e6d), built and destroyed by hand as the original does.
-struct LocalFile {
-    union {
-        cRZFile f;
-    };
-    explicit LocalFile(const cIGZString &path) { f.Construct(path); }
-    ~LocalFile() { f.Destruct(); }
-    LocalFile(const LocalFile &) = delete;
-    LocalFile &operator=(const LocalFile &) = delete;
+    bool IsFixedPitch() const { return file->IsFixedPitch(); }
 };
 
 // A directory scan on the stack: our ::DirectoryScan (src/rz/DirectoryScan.h), built and destroyed through its adapters.
@@ -106,7 +98,7 @@ struct LocalScan {
 cIGZFont *NewFont()
 {
     cIGZFont *font = nullptr;
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (!static_cast<uint8_t>(com->GetClassObject(cIGZFont::kClassId, cIGZFont::kIid, reinterpret_cast<void **>(&font)))) {
         font = cGZFont::Create();
         font->AddRef();
@@ -121,7 +113,7 @@ cIGZFont *NewFont()
 // 0x90f626: the maps empty, the four file patterns from the game's globals, the encoding of cIGZString text.
 cGZFontSys::cGZFontSys()
 {
-    for (uint32_t rva : kPatternGlobalRva) mPatterns.push_back(FontSysString(*GameAddress<const char *>(rva)));
+    for (unsigned i = 0; i < 4; ++i) mPatterns.push_back(FontSysString(kFontPatterns[i]));
     mEncoding = static_cast<uint32_t>(RZText::DefaultEncoding());
 }
 
@@ -195,7 +187,7 @@ bool cGZFontSys::Init()
 {
     if (!mInitialised) {
         for (unsigned i = 0; i < 4; ++i) {
-            FontSysString face(GameAddress<const char>(kDefaultFaceRva[i]));
+            FontSysString face(kDefaultFaces[i]);
             SetDefaultFace(kDefaultFaceKind[i], *face.s.AsInterface());
         }
         mInitialised = true;
@@ -212,9 +204,10 @@ bool cGZFontSys::Shutdown()
             for (const FontSysElement &element : file.second.fonts) {
                 cIGZFont *const font = element.font;
                 if (!font) continue;
+                // The original asks a font that lives on for its family and never uses the answer; kept (a call on the font).
                 if (font->Release()) {
                     FontSysString family;
-                    font->vf5(family.s.AsInterface());
+                    font->GetFamily(family.s.AsInterface());
                 }
             }
             file.second.fonts.clear();
@@ -274,7 +267,7 @@ cIGZFont *cGZFontSys::GetFontByGroup(uint32_t group, uint32_t size, uint32_t sty
 {
     FontSysString names;
     cIGZFont *const font = FindFont(names.s.AsInterface(), group, size, style, shared);
-    if (font) font->vf14(colour, kAtlasFlags);
+    if (font) font->SetColours(colour, kDefaultShadowColour);
     return font;
 }
 
@@ -287,11 +280,11 @@ cIGZFont *cGZFontSys::LoadFont(const cIGZString *name, uint32_t size, uint32_t s
     if (!cRZFile::PathExists(*path.s.AsInterface())) {
         FontSysString original(path);
         char buffer[kBufferChars];
-        const uint32_t n = ImportFunction<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
+        const uint32_t n = ImportSlot<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
         if (n - 1 <= 0x1ff) {
             path.s.mString.assign(buffer, std::strlen(buffer));
             EndWithSeparator(path.s.mString);
-            path.s.mString.append(GameAddress<const char>(kFontsFolderRva), 5);
+            path.s.mString.append(kFontsFolder);
             path.s.mString.push_back('\\');
             path.s.mString.append(original.s.mString);
         }
@@ -304,7 +297,7 @@ cIGZFont *cGZFontSys::LoadFont(const cIGZString *name, uint32_t size, uint32_t s
         for (auto &file : mFiles) {
             if (!file.first.s.AsInterface()->IsEqual(path.s.AsInterface(), true)) continue;
             for (const FontSysElement &element : file.second.fonts) {
-                if (element.font->vf10() == size && element.style == style) {
+                if (element.font->GetSize() == size && element.style == style) {
                     font = element.font;
                     break;
                 }
@@ -313,22 +306,22 @@ cIGZFont *cGZFontSys::LoadFont(const cIGZString *name, uint32_t size, uint32_t s
     }
     if (!font) {
         font = NewFont();
-        font->vf22(path.s.AsInterface());
-        font->vf11(size);
-        font->vf8(style, 1);
-        font->vf24(mEncoding);
-        font->vf55(mRenderer);
+        font->SetPath(path.s.AsInterface());
+        font->SetSize(size);
+        font->SetStyle(style, true);
+        font->SetEncoding(static_cast<int32_t>(mEncoding));
+        font->SetRenderer(mRenderer);
         mode = mQuality;
         if (mSizeLow > size || size > mSizeHigh) {
             FontSysString family;
-            font->vf5(family.s.AsInterface());
+            font->GetFamily(family.s.AsInterface());
             const auto range = mRanges.find(family.s);
             if (range != mRanges.end() && !(range->second.low > size) && size <= range->second.high) mode = 1;
         } else {
             mode = 1;
         }
-        font->vf16(mode);
-        if (!font->vf3()) {
+        font->SetQuality(mode);
+        if (!font->Load()) {
             font->Release();
             return nullptr;
         }
@@ -339,9 +332,9 @@ cIGZFont *cGZFontSys::LoadFont(const cIGZString *name, uint32_t size, uint32_t s
                 std::list<FontSysElement> list;
                 list.push_back({font, style});
                 FontSysString family;
-                font->vf5(family.s.AsInterface());
-                const uint32_t recordStyle = font->vf7();
-                const uint32_t group = font->vf9();
+                font->GetFamily(family.s.AsInterface());
+                const uint32_t recordStyle = font->GetStyle();
+                const uint32_t group = font->GetGroup();
                 mFiles.emplace(FontSysString(path), FontSysRecord(std::move(list), family, recordStyle, group, 0));
                 Lower(family);
                 mFamilies.insert(family);
@@ -365,21 +358,21 @@ cIGZFont *cGZFontSys::FindFont(const cIGZString *names, uint32_t group, uint32_t
     FontSysString recordName;
     const uint32_t flags = style & 0xffffffc3;
     Lower(wanted);
-    FontSysString parts[32];
+    cRZString parts[32];
     uint32_t count = 32;
     rztext::SplitText(wanted.s.mString.c_str(), static_cast<uint32_t>(wanted.s.mString.size()), ',',
-                      reinterpret_cast<cRZString *>(parts), &count);
+                      parts, &count);
     for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
-        FontSysString &part = parts[i];
+        cRZString &part = parts[i];
         for (auto &entry : mAliases) {
             std::vector<FontSysString> &aliases = entry.second;
             for (uint32_t j = 0; j < aliases.size(); ++j) {
-                if (!part.s.AsInterface()->IsEqual(aliases[j].s.AsInterface(), false)) continue;
-                FontSysString lowered(part);
+                if (!part.AsInterface()->IsEqual(aliases[j].s.AsInterface(), false)) continue;
+                FontSysString lowered(*part.AsInterface());
                 Lower(lowered);
                 if (mFamilies.find(lowered.s) == mFamilies.end()) {
-                    part.s.mString = entry.first.s.mString;
-                    Lower(part);
+                    part.mString = entry.first.s.mString;
+                    rzstring::LowerCase(part);
                     j = static_cast<uint32_t>(aliases.size()) - 1;
                 }
             }
@@ -396,7 +389,7 @@ cIGZFont *cGZFontSys::FindFont(const cIGZString *names, uint32_t group, uint32_t
             recordName.s.mString = record.name.s.mString;
             Lower(recordName);
             uint32_t k = 0;
-            while (k < count && !(parts[k].s.mString == recordName.s.mString)) ++k;
+            while (k < count && !(parts[k].mString == recordName.s.mString)) ++k;
             score = k < count ? (k > 0 ? 2 : 0) : 0x20;
         } else {
             score = record.group == group ? 0 : 4;
@@ -411,7 +404,7 @@ cIGZFont *cGZFontSys::FindFont(const cIGZString *names, uint32_t group, uint32_t
     if (!best) return nullptr;
     if (shared) {
         for (const FontSysElement &element : best->fonts) {
-            if (element.font->vf10() == size && element.style == style) {
+            if (element.font->GetSize() == size && element.style == style) {
                 element.font->AddRef();
                 return element.font;
             }
@@ -445,27 +438,27 @@ bool cGZFontSys::AddFont(cIGZFont *font)
 {
     if (!font) return false;
     FontSysString path;
-    font->vf21(path.s.AsInterface());
+    font->GetPath(path.s.AsInterface());
     const auto file = mFiles.find(path.s);
     if (file == mFiles.end()) {
         std::list<FontSysElement> list;
         FontSysString family;
-        font->vf5(family.s.AsInterface());
-        const uint32_t recordStyle = font->vf7();
-        const uint32_t group = font->vf9();
+        font->GetFamily(family.s.AsInterface());
+        const uint32_t recordStyle = font->GetStyle();
+        const uint32_t group = font->GetGroup();
         font->AddRef();
-        list.push_back({font, font->vf7()});
+        list.push_back({font, font->GetStyle()});
         mFiles.emplace(FontSysString(path), FontSysRecord(std::move(list), family, recordStyle, group, 0));
         Lower(family);
         mFamilies.insert(family);
         return true;
     }
     for (const FontSysElement &element : file->second.fonts) {
-        const uint32_t size = font->vf10();
-        if (element.font->vf10() == size) return false;
+        const uint32_t size = font->GetSize();
+        if (element.font->GetSize() == size) return false;
     }
     font->AddRef();
-    file->second.fonts.push_back({font, font->vf7()});
+    file->second.fonts.push_back({font, font->GetStyle()});
     return true;
 }
 
@@ -479,11 +472,11 @@ bool cGZFontSys::AddFontFile(const cIGZString *path)
     if (mFiles.find(key.s) != mFiles.end()) return false;
     if (!cRZFile::PathExists(*original.s.AsInterface())) {
         char buffer[kBufferChars];
-        const uint32_t n = ImportFunction<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
+        const uint32_t n = ImportSlot<UINT(WINAPI *)(LPSTR, UINT), kIatGetWindowsDirectoryA>()(buffer, kBufferChars);
         if (n - 1 <= 0x1ff) {
             ConvertBytesToString(buffer, static_cast<uint32_t>(std::strlen(buffer)), -1, original.s.AsInterface());
             EndWithSeparator(original.s.mString);
-            original.s.mString.append(GameAddress<const char>(kFontsFolderRva), 5);
+            original.s.mString.append(kFontsFolder);
             original.s.mString.push_back('\\');
             const uint32_t length = path->Strlen();
             const char *const data = path->Data();
@@ -491,6 +484,7 @@ bool cGZFontSys::AddFontFile(const cIGZString *path)
         }
     }
     if (!cRZFile::PathExists(*original.s.AsInterface())) return false;
+    // The original converts the path and never uses the result; kept so the two call the same things.
     FontSysString converted;
     RZText::ConvertStringToString(*original.s.AsInterface(), *converted.s.AsInterface(), -1);
     FontSysString family;
@@ -500,7 +494,7 @@ bool cGZFontSys::AddFontFile(const cIGZString *path)
         file.Name(family.s.AsInterface(), 1);
         const uint32_t style = file.Style();
         added = !family.s.mString.empty();
-        const uint32_t group = file.HasCharmap() ? 2 : 1;
+        const uint32_t group = file.IsFixedPitch() ? 2 : 1;
         if (!family.s.mString.empty()) {
             mFiles.emplace(FontSysString(original),
                            FontSysRecord(std::list<FontSysElement>(), family, style, group, kind));
@@ -528,7 +522,7 @@ uint32_t cGZFontSys::AddFontDirectory(const cIGZString *directory)
             for (const dscan::Path &entry : files) {
                 FontSysString full;
                 full.s.mString = dir.s.mString + entry.s.mString;
-                if (entry.s.mString.find(GameAddress<const char>(kFontsMarkerRva), 0) != std::string::npos) ++total;
+                if (entry.s.mString.find(kFontsMarker, 0) != std::string::npos) ++total;
                 if (AddFontFile(full.s.AsInterface())) ++total;
             }
         }
@@ -608,8 +602,8 @@ uint32_t cGZFontSys::GetAliases(const cIGZString *name, cIGZString **out, uint32
     const std::vector<FontSysString> &aliases = it->second;
     uint32_t n = static_cast<uint32_t>(aliases.size());
     if (n > count) n = count;
-    // ORIGINAL-BUG: the loop runs to `count`, not `n`: with more strings than aliases it reads past the vector.
-    for (uint32_t i = 0; i < count; ++i) {
+    // ORIGINAL-BUG: the original's loop runs to `count`, reading past the vector; this stops at `n`.
+    for (uint32_t i = 0; i < n; ++i) {
         if (!out[i]) continue;
         const FontSysString &alias = aliases.data()[i];
         out[i]->FromChar(alias.s.mString.c_str(), static_cast<uint32_t>(alias.s.mString.size()));
@@ -655,7 +649,7 @@ bool cGZFontSys::ResolveAlias(const cIGZString *name, cIGZString *out)
 uint32_t cGZFontSys::DetectKind(const cIGZString &path)
 {
     FontSysString extension;
-    OriginalFunction<bool(__cdecl *)(const cIGZString *, cIGZString *), 0x1c1e0e>()(&path, extension.s.AsInterface());
+    ExtensionOf(&path, extension.s.AsInterface());
     Lower(extension);
     const std::string &ext = extension.s.mString;
     uint32_t kind = 0;
@@ -664,18 +658,18 @@ uint32_t cGZFontSys::DetectKind(const cIGZString &path)
     else if (ext == ".pfb") kind = 2;
     if (kind != 0) return kind;
 
-    LocalFile file(path);
-    if (file.f.Open(1, 2, 1)) {
+    cRZFile file(path); // 0x1c0c07; destroyed by 0x1c0e6d
+    if (file.Open(1, 2, 1)) {
         constexpr uint32_t kHeaderBytes = 0x20;
         std::string header(kHeaderBytes, '\0');
-        if (file.f.Read(header.data(), kHeaderBytes)) {
+        if (file.Read(header.data(), kHeaderBytes)) {
             // The original searches with memchr and memcmp for the first byte of each pattern, which finds what
             // std::string::find finds (all three patterns lie inside the 32 bytes).
             if (header.find("%!PS", 0, 4) != std::string::npos) kind = 2;
             else if (header.compare(0, 4, "\x00\x01\x00\x00", 4) == 0) kind = 1;
             else if (header.compare(0, 4, "ttcf", 4) == 0) kind = 4;
         }
-        file.f.Close();
+        file.Close();
     }
     return kind;
 }

@@ -1,11 +1,13 @@
 // nTSCASCore::cTSCASBodyPartSystem (lane JY): adding morphs to the modifier stack (slots 48, 49), importing per-part
 // data from another object (slot 5) and the face-0 resource cache (face-0 slot 14).
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSCASBodyPartSystemMesh.h" // PartIdentity
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "cas/cTSBodyPartData.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StringKeyParser.h"
+#include "sg/SGNodeInterfaces.h"
+#include "ts/cTSPersistSystem.h"
 
 #include <cstring>
 #include <string>
@@ -15,41 +17,7 @@ namespace nTSCASCore {
 
 namespace {
 
-cTSCASBodyPartSystem *SystemOf(BodyPartSystemIface *iface)
-{
-    return reinterpret_cast<cTSCASBodyPartSystem *>(reinterpret_cast<uint8_t *>(iface) - 0x1c);
-}
-
-// Appends a copy of the record to the stack (spare capacity: the copy constructor, else the growing append), then
-// destroys the temporary.
-void AppendAndDestroy(BodyPartEntryVector *stack, BodyPartEntry &entry)
-{
-    BodyPartEntry *const last = stack->mLast;
-    if (last == stack->mEnd) {
-        OriginalFunction<void(__thiscall *)(BodyPartEntryVector *, BodyPartEntry *, const BodyPartEntry *), 0xcda310>()(stack, last, &entry);
-    } else {
-        OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xcddbc0>()(last, &entry);
-        stack->mLast = stack->mLast + 1;
-    }
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *), 0xcdf820>()(&entry);
-}
-
-int32_t RecordCount(const BodyPartEntryVector *stack)
-{
-    return static_cast<int32_t>(stack->mLast - stack->mFirst);
-}
-
-// The mesh entries 0xcf06e0 collects (ret 4: appends to the vector).
-using MeshEntryVector = std::vector<PartMeshEntry *, CasAlloc<PartMeshEntry *>>;
-void CollectMeshEntries(cTSCASBodyPartSystem *system, MeshEntryVector *out)
-{
-    OriginalFunction<void(__thiscall *)(void *, MeshEntryVector *), 0xcf06e0>()(system, out);
-}
-
-const char *NameOf(const BodyPartEntry *e)
-{
-    return e->Name();
-}
+int32_t RecordCount(const BodyPartEntryVector *stack) { return static_cast<int32_t>(stack->size()); }
 
 } // namespace
 
@@ -57,10 +25,9 @@ const char *NameOf(const BodyPartEntry *e)
 
 void BodyPartSystemIface::AddMorph(const char *name, float weight, uint8_t merge)
 {
-    BodyPartEntryVector *stack = mStack;
-    if (stack->mFirst != stack->mLast && merge != 0) {
-        BodyPartEntry *const top = stack->mLast - 1;
-        if (top->mKind == 1 && _stricmp(NameOf(top), name) == 0) {
+    if (!mStack->empty() && merge != 0) {
+        BodyPartEntry *const top = &mStack->back();
+        if (top->mKind == 1 && _stricmp(top->Name(), name) == 0) {
             float w = weight + top->mWeight;
             top->mWeight = w;
             if (w > 1.0f) {
@@ -68,15 +35,16 @@ void BodyPartSystemIface::AddMorph(const char *name, float weight, uint8_t merge
                 w = 1.0f;
             }
             if (0.0f > w) top->mWeight = 0.0f;
-            MeshEntryVector entries;
-            cTSCASBodyPartSystem *const system = SystemOf(this);
-            CollectMeshEntries(system, &entries);
+            PartMeshPointers entries;
+            cTSCASBodyPartSystem *const system = System();
+            system->CollectMeshes(&entries);
             for (PartMeshEntry *e : entries) {
                 if (e->mStackIndex != RecordCount(mStack) || e->mEnabled == 0) continue;
                 if (e->mKind == mLastKind && e->mKey == mLastKey) {
-                    for (PartMeshGroup *g = e->mGroupsFirst; g != e->mGroupsLast; ++g)
-                        for (PartMeshVertex *v = g->mFirst; v != g->mLast; ++v) std::memcpy(v->mPosition, v->mBase, 12);
-                    OriginalFunction<void(__thiscall *)(void *, BodyPartEntry *, PartMeshEntry *), 0xce18c0>()(system, top, e);
+                    for (PartMeshGroup &group : e->mGroups) {
+                        for (PartMeshVertex &v : group) std::memcpy(v.mPosition, v.mBase, sizeof(v.mPosition));
+                    }
+                    system->ApplyArchetype(top, e);
                 } else {
                     e->mStackIndex = -1;
                 }
@@ -84,9 +52,7 @@ void BodyPartSystemIface::AddMorph(const char *name, float weight, uint8_t merge
             return;
         }
     }
-    BodyPartEntry e;
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *, const char *, int32_t, int32_t, float), 0xcddc80>()(&e, name, 1, 0, weight);
-    AppendAndDestroy(mStack, e);
+    mStack->push_back(BodyPartEntry(name, 1, weight));
 }
 
 // ---- Slot 49: a named weight, relative -------------------------------------------------------------------------------
@@ -94,21 +60,20 @@ void BodyPartSystemIface::AddMorph(const char *name, float weight, uint8_t merge
 void BodyPartSystemIface::AddNamedWeight(const char *name, float weight)
 {
     if (name == nullptr) return;
-    BodyPartEntryVector *stack = mStack;
-    if (stack->mFirst != stack->mLast) {
-        BodyPartEntry *const top = stack->mLast - 1;
-        if (top->mKind == 7 && _stricmp(NameOf(top), name) == 0) {
+    if (!mStack->empty()) {
+        BodyPartEntry *const top = &mStack->back();
+        if (top->mKind == 7 && _stricmp(top->Name(), name) == 0) {
             const float weightBefore = top->mWeight;
             const float from = weightBefore + top->mExtra;
             const float to = from + weight;
             top->mWeight = weightBefore + weight;
-            MeshEntryVector entries;
-            cTSCASBodyPartSystem *const system = SystemOf(this);
-            CollectMeshEntries(system, &entries);
+            PartMeshPointers entries;
+            cTSCASBodyPartSystem *const system = System();
+            system->CollectMeshes(&entries);
             for (PartMeshEntry *e : entries) {
                 if (e->mStackIndex != RecordCount(mStack)) continue;
                 if (e->mKind == mLastKind && e->mKey == mLastKey) {
-                    OriginalFunction<void(__thiscall *)(void *, BodyPartEntry *, PartMeshEntry *, float, float), 0xce1550>()(system, top, e, from, to);
+                    system->ChangeNamedModifierWeight(top, e, from, to);
                 } else {
                     e->mStackIndex = -1;
                 }
@@ -116,10 +81,14 @@ void BodyPartSystemIface::AddNamedWeight(const char *name, float weight)
             return;
         }
     }
-    const float extra = VirtualCall<float(__thiscall *)(void *, const char *, uint32_t), 50>(this, name, 0);
-    BodyPartEntry e;
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *, const char *, int32_t, int32_t, float, float), 0xcddd40>()(&e, name, 7, 0, weight, extra);
-    AppendAndDestroy(mStack, e);
+    const float extra = Face()->SumNamedWeights(name, 0);
+    mStack->push_back(BodyPartEntry(name, 7, weight, extra));
+}
+
+void cTSCASBodyPartSystem::PushNamedWeight(const char *name, float weight, bool merged)
+{
+    const float extra = Iface()->SumNamedWeights(name, 0);
+    mStack->push_back(BodyPartEntry(name, merged ? 2 : 7, weight, extra));
 }
 
 // ---- Slot 5: per-part data from another object ------------------------------------------------------------------------
@@ -128,46 +97,105 @@ void BodyPartSystemIface::ImportPartData(void *source, const char *name)
 {
     if (source == nullptr || name == nullptr) return;
     const std::string unused(name); // the original builds (and destroys) a copy of the name it never reads
-    const IdVector *ids = VirtualCall<const IdVector *(__thiscall *)(void *), 14>(source);
-    for (const uint32_t *id = ids->data(); id != ids->data() + ids->size(); ++id) {
-        uint32_t kind, key, c, d;
-        VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *), 16>(source, *id, &kind, &key, &c, &d);
-        const PartPoints *points = VirtualCall<const PartPoints *(__thiscall *)(void *, uint32_t), 13>(source, *id);
+    auto *const parts = static_cast<cITSBodyPartData *>(source);
+    for (const uint32_t partDataId : *parts->GetIds()) {
+        uint32_t kind, key, level, id;
+        parts->SplitId(partDataId, &kind, &key, &level, &id);
+        const PartPointVector *const points = parts->GetPoints(partDataId);
         if (points == nullptr) continue;
         if (kind == 7) kind = 3;
-        uint8_t *const entry = OriginalFunction<uint8_t *(__thiscall *)(void *, const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 0xcec500>()(
-            SystemOf(this), name, kind, d == 0 ? key : 0, d, c, 0, 1);
-        PartPoints *const dest = reinterpret_cast<PartPoints *>(entry + 0x40);
-        OriginalFunction<void(__thiscall *)(PartPoints *, int32_t), 0xcfd180>()(dest, static_cast<int32_t>(points->mLast - points->mFirst));
-        PartPoint *out = dest->mFirst;
-        for (const PartPoint *p = points->mFirst; p != points->mLast; ++p, ++out) *out = *p;
+        Archetype *const archetype = System()->GetOrLoadArchetype(name, kind, id == 0 ? key : 0, id, level, false, true);
+        archetype->mPoints = *points;
     }
 }
 
 // ---- Face-0 slot 14: the resource cache -------------------------------------------------------------------------------
 
+namespace {
+
+// A human's age in the names of its resources (one sex for both 'u', until the teens).
+const char *HumanFaceName(uint32_t kind, bool female)
+{
+    switch (kind) {
+    case 0: return "puFace";
+    case 1: return "cuFace";
+    case 2: return female ? "tfFace" : "tmFace";
+    case 4: return female ? "efFace" : "emFace";
+    default: return female ? "afFace" : "amFace";
+    }
+}
+
+// A pet's species, and whether it is young.
+const char *PetPrefix(uint32_t age, bool young)
+{
+    switch (age) {
+    case 1: return young ? "wu" : "du";
+    case 2: return young ? "wu" : "lu";
+    case 3: return young ? "ku" : "fu";
+    default: return nullptr;
+    }
+}
+
+struct PetPartName {
+    uint32_t mCategory; // OutfitCategory bit
+    const char *mName;
+};
+constexpr PetPartName kEars[] = {{0x80, "EarsUp"}, {0x200, "EarsFlop"}};
+constexpr PetPartName kTails[] = {{0x40, "TailLong"},     {0x100, "TailBob"},    {0x400, "TailLongBrush"},
+                                  {0x800, "TailBobBrush"}, {0x1000, "TailSpitz"}, {0x2000, "TailSpitzBrush"}};
+
+template <size_t N> const char *NameInCategories(const PetPartName (&names)[N], uint32_t categories)
+{
+    for (const PetPartName &part : names) {
+        if ((categories & part.mCategory) != 0) return part.mName;
+    }
+    return nullptr;
+}
+
+const char *PetPartNameOf(uint32_t id, uint32_t categories)
+{
+    switch (id) {
+    case 1: return "Body";
+    case 2: return "Face";
+    case 3: return NameInCategories(kEars, categories);
+    case 4: return NameInCategories(kTails, categories);
+    default: return nullptr;
+    }
+}
+
+} // namespace
+
+bool cTSCASBodyPartSystem::GetPartResourceName(uint32_t kind, uint32_t key, uint32_t id, cRZString *name) const
+{
+    if (mAge == 0) {
+        if (id != 0) return false;
+        name->mString = HumanFaceName(kind, key == 1);
+        return true;
+    }
+    const char *const prefix = PetPrefix(mAge, kind == 5);
+    if (prefix == nullptr) return false;
+    name->mString = prefix;
+    const char *const part = PetPartNameOf(id, mCategoryMask);
+    if (part == nullptr) return false;
+    name->mString += part;
+    return true;
+}
+
 void *cTSCASBodyPartSystem::GetPartResource(uint32_t kind, uint32_t key, uint32_t flag)
 {
-    if (kind == 7) kind = 3;
-    const uint32_t partKey = flag == 0 ? key : 0;
-    const uint32_t mapKey = ((((flag & 0xff) << 7) | (kind & 0x7f)) * 2) | (partKey & 1);
-    ResourceRef &ref = (*reinterpret_cast<ResourceMap *>(static_cast<TreeHeader *>(&mResources)))[mapKey];
-    if (ref.mObject == nullptr) {
-        LocalRZString name;
-        if (OriginalFunction<bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, cRZString *), 0xcf18b0>()(this, kind, partKey, flag, &name.mText)) {
-            name.mText.mString.append("_cres", 5);
+    const PartIdentity part(kind, key, flag);
+    cRZAutoRefCount<cIGZUnknown> &resource = mResources[static_cast<uint32_t>(part.TableKey())];
+    if (resource.Get() == nullptr) {
+        cRZString name;
+        if (GetPartResourceName(part.mKind, part.mKey, flag, &name)) {
+            name.mString += "_cres";
             StringKeyParser::Result resourceKey = {};
-            StringKeyParser::ParseKey(&resourceKey, VirtualCall<const char *(__thiscall *)(void *), 5>(&name.mText), 0xe519c933, nullptr);
-            void *const persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-            if (void *const old = ref.mObject) {
-                ref.mObject = nullptr;
-                VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
-            }
-            VirtualCall<bool(__thiscall *)(void *, const StringKeyParser::Result *, uint32_t, void **, uint32_t, uint32_t), 5>(
-                persist, &resourceKey, 0x4512dd13, &ref.mObject, 0, 0);
+            StringKeyParser::ParseKey(&resourceKey, name.ToChar(), 0xe519c933, nullptr);
+            CachedService<cITSPersistSystem, ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>()->GetResource(
+                &resourceKey.value, nGZSceneGraph::cICompositionTreeNode::kIid, resource.AsPPVoid(), 0, 0);
         }
     }
-    return ref.mObject;
+    return resource.Get();
 }
 
 } // namespace nTSCASCore

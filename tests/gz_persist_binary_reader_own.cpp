@@ -3,6 +3,7 @@
 // through OwnVTable() against the original body, with the deleting destructor (slot 29) replaced by a recorder.
 #include "difftest.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
 #include "gz/cGZPersistBinaryReader.h"
 
 #include <cstring>
@@ -42,7 +43,7 @@ DIFF_TEST(cGZPersistBinaryReader_Constructor, 0x9bf9a0)
             for (int k = 0; k < 10; ++k) r[k] = fill();
             void *result;
             difftest::AllocationCounter heap;
-            result = side == 0 ? orig(r) : static_cast<Reader *>(static_cast<void *>(r))->Construct();
+            result = side == 0 ? orig(r) : ::new (static_cast<void *>(r)) Reader;
             heap.Stop();
             blocks[side] = heap.Blocks();
             bytes[side] = heap.Bytes();
@@ -53,8 +54,9 @@ DIFF_TEST(cGZPersistBinaryReader_Constructor, 0x9bf9a0)
             if (node == nullptr || node[0] != uint32_t(uintptr_t(r + 2)) || node[1] != 0)
                 ctx.Fail("side %d: ring node %p", side, static_cast<const void *>(node));
             std::memcpy(words[side], r, sizeof(words[side]));
+            if (side == 1) words[side][0] = vtpair::ToGame(words[side][0]); // our constructor stores our table
             words[side][2] = 0;
-            std::destroy_at(&static_cast<Reader *>(static_cast<void *>(r))->Ring());
+            std::destroy_at(&static_cast<Reader *>(static_cast<void *>(r))->mEntries);
             ::operator delete(r);
         }
         ++ctx.cases;
@@ -65,6 +67,43 @@ DIFF_TEST(cGZPersistBinaryReader_Constructor, 0x9bf9a0)
         }
         if (words[0][0] != uint32_t(uintptr_t(ctx.image.At(Reader::kVTable)))) ctx.Fail("original's vtable word %08x", words[0][0]);
         if (blocks[0] != blocks[1] || bytes[0] != bytes[1]) ctx.Fail("heap: %lld/%lld vs %lld/%lld", blocks[0], bytes[0], blocks[1], bytes[1]);
+    }
+}
+
+// 0x9b3030, the COM factory: a 0x28-byte reader as the constructor leaves it, on dirty heap blocks; its own deleting
+// destructor frees everything the factory allocated. Narrowed: 0x9b303c gives null when the allocation fails, which is not
+// injected.
+DIFF_TEST(cGZPersistBinaryReader_Create, 0x9b3030)
+{
+    const auto original = ctx.Original<void *(__cdecl *)()>(0x9b3030);
+    for (int i = 0; i < 50; ++i) {
+        uint32_t words[2][10];
+        long long bytes[2];
+        for (int side = 0; side < 2; ++side) {
+            for (int block = 0; block < 4; ++block) {
+                void *const dirty = ::operator new(sizeof(Reader));
+                std::memset(dirty, 0x31 + i, sizeof(Reader));
+                ::operator delete(dirty);
+            }
+            difftest::AllocationCounter heap;
+            auto *const reader = static_cast<uint32_t *>(side == 0 ? original() : static_cast<void *>(Reader::Create()));
+            bytes[side] = heap.Bytes();
+            ++ctx.cases;
+            if (reader == nullptr) return ctx.Fail("side %d: no reader", side);
+            std::memcpy(words[side], reader, sizeof(words[side]));
+            const auto which = side == 0 ? vtpair::Side::Original : vtpair::Side::Ours;
+            if (!vtpair::IsTableOf(words[side][0], which, Reader::kVTable)) ctx.Fail("side %d: vtable %08x", side, words[side][0]);
+            const auto *const node = reinterpret_cast<const uint32_t *>(uintptr_t(words[side][2]));
+            if (node == nullptr || node[0] != uint32_t(uintptr_t(reader + 2))) ctx.Fail("side %d: ring node", side);
+            words[side][0] = words[side][2] = 0; // checked above
+            void *table;
+            std::memcpy(&table, reader, sizeof table);
+            reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(static_cast<void **>(table)[29])(reader, 1);
+            heap.Stop();
+            if (heap.Blocks() != 0) ctx.Fail("side %d: %lld blocks left", side, static_cast<long long>(heap.Blocks()));
+        }
+        if (std::memcmp(words[0], words[1], sizeof(words[0])) != 0) return ctx.Fail("the new readers differ (case %d)", i);
+        if (bytes[0] != bytes[1]) return ctx.Fail("allocated %lld and %lld bytes", bytes[0], bytes[1]);
     }
 }
 

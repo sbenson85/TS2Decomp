@@ -34,16 +34,17 @@ static_assert(offsetof(SimDataRef, mMax) == 0xa, "SimDataRef layout");
 
 // The operand block of the Expression primitive (same 0x18 bytes as every *Param; names for this primitive).
 struct ExpressionParam {
-    const void *mVTable;  // +0x00
-    uint16_t mLhsData;    // +0x04 data index of the left operand (the destination)
-    uint16_t mRhsData;    // +0x06 data index of the right operand
-    uint8_t mByte8;       // +0x08 not used by the handler
-    uint8_t mOperator;    // +0x09 0..0x15, see ExpressionOperator
-    uint8_t mLhsOwner;    // +0x0a data owner of the left operand
-    uint8_t mRhsOwner;    // +0x0b data owner of the right operand (7: literal)
-    uint8_t mRest[8];     // +0x0c .. +0x13
-    uint8_t mVersion;     // +0x14
-    uint8_t mSpare[3];    // +0x15
+    uint32_t mParamHead;     // +0x00 the XPrimParam vptr (class table 0xdc941c), not read by the handler
+    uint16_t mLhsData;       // +0x04 data index of the left operand (the destination)
+    uint16_t mRhsData;       // +0x06 data index of the right operand
+    // UNKNOWN: the primitive (0x5890c0) never reads this operand byte.
+    uint8_t mUnidentified8;  // +0x08
+    uint8_t mOperator;       // +0x09 0..0x15, see ExpressionOperator
+    uint8_t mLhsOwner;       // +0x0a data owner of the left operand
+    uint8_t mRhsOwner;       // +0x0b data owner of the right operand (7: literal)
+    uint8_t mRest[8];        // +0x0c .. +0x13
+    uint8_t mVersion;        // +0x14
+    uint8_t mSpare[3];       // +0x15
 
     uint8_t *OperatorPtr();  // 0x57e4c0 (4 bytes, not hooked): &mOperator
     uint8_t *RhsOwnerPtr();  // 0x57e950 (4 bytes, not hooked): &mRhsOwner
@@ -81,11 +82,16 @@ enum ExpressionOperator : uint8_t {
     kExprXor = 19,           // lhs ^= rhs
     kExprAssignAbs = 20,     // lhs = |rhs|
     kExprCopyTwo = 21,       // copy two consecutive 16-bit values from rhs's run to lhs's run
+    kExprCount = 22,
 };
 
-// The object the handler runs on (a cTSObject; the layout is not modelled: it reads the pointer at +0x40 and the
-// secondary subobject at +4).
+// The object the handler runs on (the prefix of cTSObject that Prim02 reads: the cTSTreeSim secondary subobject
+// at +0x04 and the cITSGlobals context pointer at +0x40).
 struct ExpressionPrimitive {
+    uint32_t mObjectHead;    // +0x00 the primary cTSObject vptr, not read here
+    uint8_t mTreeSim[0x3c];  // +0x04 cTSTreeSim secondary subobject (operand reader)
+    void *mGlobals;          // +0x40 context (cITSGlobals)
+
     // 0x5890c0 (__thiscall, ret 8): `frame` is the cTSTreeStackElem (slot 16 gives a byte the data switch gets),
     // `param` the node's ExpressionParam. Returns 1 or 0 (the branch taken: 1 true target, 0 false target).
     // Errors are thrown as C++ `short` exceptions: 1 unknown operator, 8 no object for the person/owner pair,
@@ -93,3 +99,5 @@ struct ExpressionPrimitive {
     // 0x26 division by zero, 0x78 copy without storage on the right side.
     int32_t Execute(void *frame, ExpressionParam *param);
 };
+static_assert(offsetof(ExpressionPrimitive, mTreeSim) == 0x04, "ExpressionPrimitive::mTreeSim");
+static_assert(offsetof(ExpressionPrimitive, mGlobals) == 0x40, "ExpressionPrimitive::mGlobals");

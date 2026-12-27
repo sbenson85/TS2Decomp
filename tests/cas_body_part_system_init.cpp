@@ -8,8 +8,12 @@
 // event log, every container of the object walked node by node (tree links as in-order indexes, colours, texts, refcounts,
 // vtable words), the object's other bytes, the heap frees (FreeRecorder) and the canaries.
 #include "difftest.h"
+#include "sg/cTSSGSystemHelpers.h"
+#include "vt_pairs.h"
 #include "code_patch.h"
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSCASCheats.h"
+#include "cas_body_part_system_tables.h"
 #include "game/game.h"
 
 #include <windows.h>
@@ -151,7 +155,7 @@ void DumpText(Dump &d, const std::string &s)
 }
 template <bool V> void DumpName(Dump &d, const BasicCasName<V> &n)
 {
-    d.push_back(n.mText.mVTable == GameAddress<void>(cRZString::kVTable) ? 1u : 0xbad0u);
+    d.push_back(vtpair::IsTable(n.mText.mVTable, cRZString::kVTable) ? 1u : 0xbad0u);
     d.push_back(n.mText.mRefCount);
     DumpText(d, n.mText.mString);
 }
@@ -224,7 +228,7 @@ void DumpBytes(Dump &d, const Side &s, std::initializer_list<std::pair<uint32_t,
 
 // ---- the two sides of a case ------------------------------------------------------------------------------------------
 
-struct Outcome {
+struct SideOutcome {
     uint64_t result = 0;
     std::vector<Event> log;
     Dump state;
@@ -232,7 +236,7 @@ struct Outcome {
     bool canaries = true;
 };
 
-void CompareOutcomes(difftest::Context &ctx, const char *name, uint32_t seed, const Outcome &a, const Outcome &b)
+void CompareOutcomes(difftest::Context &ctx, const char *name, uint32_t seed, const SideOutcome &a, const SideOutcome &b)
 {
     ++ctx.cases;
     if (a.result != b.result) ctx.Fail("%s seed %u: result original %llx, ours %llx", name, seed, a.result, b.result);
@@ -269,7 +273,7 @@ std::vector<size_t> Frees(const difftest::FreeRecorder &rec)
 template <typename Build, typename Run, typename State, typename Teardown>
 void Pair(difftest::Context &ctx, const char *name, uint32_t seed, Build build, Run run, State state, Teardown teardown)
 {
-    Outcome out[2];
+    SideOutcome out[2];
     for (int k = 0; k < 2; ++k) {
         Side &s = gSides[k];
         gBase = s.object;
@@ -410,6 +414,8 @@ DIFF_TEST(cTSCASBodyPartSystem_InitTargetSurfaceNames, 0xcf9340)
 
 namespace {
 
+// The original has GetZeroResourceKey (0x4f8e50) inlined: the shared zero key at 0x10d9f54, copied on the first use from another
+// zero (0x10d9f44; nothing writes either).
 constexpr uint32_t kKeyGuard = 0x10d9f64, kKeyStatic = 0x10d9f54, kKeySource = 0x10d9f44;
 
 void __fastcall StoreKeyFake(void *self, void *, uint32_t index, const uint32_t *key)
@@ -429,15 +435,12 @@ DIFF_TEST(cTSCASBodyPartSystem_ResetKeys, 0xce9690)
     for (uint32_t seed = 1; seed <= 200; ++seed) {
         std::mt19937 rng(seed);
         const bool firstUse = rng() % 2 == 0;
-        uint32_t source[4], current[4];
-        for (auto &w : source) w = static_cast<uint32_t>(rng());
-        for (auto &w : current) w = static_cast<uint32_t>(rng());
         Pair(
             ctx, "ResetKeys", seed,
             [&](Side &s) {
                 Prepare(ctx, s, seed, [](Side &side) { side.faceVt[58] = reinterpret_cast<const void *>(&StoreKeyFake); });
-                std::memcpy(GameAddress<uint32_t>(kKeySource), source, 16);
-                std::memcpy(GameAddress<uint32_t>(kKeyStatic), current, 16);
+                std::memset(GameAddress<uint32_t>(kKeySource), 0, 16);
+                std::memset(GameAddress<uint32_t>(kKeyStatic), 0, 16);
                 // The guard: 0 takes the first-use path (the copy) on both CRTs; INT32_MIN counts as built for both.
                 *GameAddress<int32_t>(kKeyGuard) = firstUse ? 0 : INT32_MIN;
             },
@@ -446,13 +449,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ResetKeys, 0xce9690)
                 else s.S()->ResetKeys();
                 return 0;
             },
-            [](Dump &d, Side &s) {
-                const uint32_t *key = GameAddress<uint32_t>(kKeyStatic);
-                d.insert(d.end(), key, key + 4);
-                const int32_t guard = *GameAddress<int32_t>(kKeyGuard);
-                d.push_back(guard == 0 ? 0u : guard == -1 ? 1u : 2u); // each CRT stamps its own epoch: "built" is the state
-                DumpBytes(d, s, {});
-            },
+            [](Dump &d, Side &s) { DumpBytes(d, s, {}); },
             [](Side &) {});
     }
 }
@@ -498,19 +495,33 @@ DIFF_TEST(cTSCASBodyPartSystem_QueryInterface, 0xcf5f00)
 
 namespace {
 
-constexpr uint32_t kPersistCache = 0x10faf6c;  // CachedServiceGetter<0x10faf6c, ...> (0xb390c0)
-constexpr uint32_t kServiceObject = 0x10c9378; // GetServiceObject (0x1427b5)
+constexpr uint32_t kPersistCache = 0x10faf6c;  // CachedServiceGetter<ts2_rva_10faf6c, ...> (0xb390c0)
+constexpr uint32_t kServiceObject = 0x10c9378; // RZFramework (0x1427b5)
 constexpr uint32_t kDirector = 0x10c9390, kDirectorGuard = 0x10c93f4;
 
 struct FakeObject {
     const void *const *vt;
 };
 
+const void *TableOfBlendLimitCheat()
+{
+    static cBlendLimitCheat cheat;
+    return shape::VTableAt(&cheat, 0);
+}
+const void *TableOfPurgeCheat()
+{
+    static cPurgeFaceSystemMemoryCheat cheat;
+    return shape::VTableAt(&cheat, 0);
+}
+constexpr vtpair::Entry kCheatPairs[] = {{"cBlendLimitCheat", cBlendLimitCheat::kVTable, &TableOfBlendLimitCheat},
+                                         {"cPurgeFaceSystemMemoryCheat", cPurgeFaceSystemMemoryCheat::kVTable, &TableOfPurgeCheat}};
+REGISTER_VT_PAIRS(kCheatPairs);
+
 // A heap object as the fakes see it: its first three words (vtable as a code, then two words).
 uint32_t VtCode(const void *vt)
 {
-    for (uint32_t rva : {0xeba300u, 0xeba440u, 0xeba3b4u, 0xda6718u}) {
-        if (vt == GameAddress<void>(rva)) return rva;
+    for (uint32_t rva : {0xeba300u, 0xeba320u, 0xeba440u, 0xeba3b4u, 0xda6718u}) {
+        if (vt == GameAddress<void>(rva) || vtpair::IsTable(vt, rva)) return rva;
     }
     return 0xbadbadu;
 }
@@ -560,7 +571,7 @@ uint32_t __fastcall CheatRelease(void *, void *)
 const void *gCheatVt[8];
 FakeObject gCheat{gCheatVt};
 
-// The framework (GetServiceObject): slot 5 answers the cheat system for its ids.
+// The framework (RZFramework): slot 5 answers the cheat system for its ids.
 uint32_t __fastcall FrameworkQuery(void *, void *, uint32_t clsid, uint32_t iid, void **out)
 {
     gLog.push_back({0xf5, clsid, iid});
@@ -646,7 +657,7 @@ DIFF_TEST(cTSCASBodyPartSystem_Init, 0xcf3580)
 {
     auto orig = ctx.Original<bool(__thiscall *)(void *)>(0xcf3580);
     InitGlobals globals;
-    shape::CodePatch cheat(0xb39640, reinterpret_cast<const void *>(&RegisterCheatFake)); // ours calls it as an original
+    shape::StandIn cheat(0xb39640, &nTSSG::RegisterCheatIfTestingEnabled, &RegisterCheatFake);
     for (uint32_t seed = 1; seed <= 60; ++seed) {
         gManagerKeeps = seed % 3 == 0;
         gHaveCheatSystem = seed % 4 != 1;
@@ -684,29 +695,7 @@ namespace {
 void __fastcall Slot9Fake(void *self, void *) { gLog.push_back({9, Rel(self)}); }
 void __fastcall Slot10Fake(void *self, void *) { gLog.push_back({10, Rel(self)}); }
 
-// The original erase helpers of the two maps and the locked-object manager's clear: recorded (the maps' nodes are tokens).
-void __fastcall EraseCdbf10(void *self, void *, void *tree, void *root)
-{
-    gLog.push_back({0xcdbf10, Rel(self), Rel(tree), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(root))});
-}
-void __fastcall EraseCdbc10(void *self, void *, void *tree, void *root)
-{
-    gLog.push_back({0xcdbc10, Rel(self), Rel(tree), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(root))});
-}
-void __fastcall ClearLocked(void *self, void *) { gLog.push_back({0xcfebc0, Rel(self)}); }
-
-// A head node whose links are tokens (the stood-in erase never walks it), and the state the clear leaves.
-struct HeadNode {
-    void *left, *parent, *right;
-};
-uint32_t HeadState(const HeadNode *h, uint32_t size)
-{
-    const bool reset = h->left == h && h->parent == h && h->right == h;
-    return reset ? size : 0xbad00000u | size;
-}
-
-HeadNode gHeads[2][2];        // per side: the +0x20 map's head and the +0x4c map's head
-uint32_t gHeap20[2][2];       // per side: the +0x20 map object (head pointer, size)
+bpt::Fakes gFakes[2]; // per side: what the resources and the locked objects hold
 
 } // namespace
 
@@ -714,9 +703,7 @@ DIFF_TEST(cTSCASBodyPartSystem_Shutdown, 0xcfa200)
 {
     ServiceScope services;
     auto orig = ctx.Original<bool(__thiscall *)(void *)>(0xcfa200);
-    shape::CodePatch e1(0xcdbf10, reinterpret_cast<const void *>(&EraseCdbf10));
-    shape::CodePatch e2(0xcdbc10, reinterpret_cast<const void *>(&EraseCdbc10));
-    shape::CodePatch e3(0xcfebc0, reinterpret_cast<const void *>(&ClearLocked));
+    bpt::ImageHeap heap(ctx);
     for (uint32_t seed = 1; seed <= 200; ++seed) {
         int side = 0;
         Pair(
@@ -738,16 +725,11 @@ DIFF_TEST(cTSCASBodyPartSystem_Shutdown, 0xcfa200)
                     records->push_back(r);
                 }
                 sys->mRecords = records;
-                const uint32_t token = static_cast<uint32_t>(rng() % 1000);
-                gHeads[side][0] = {reinterpret_cast<void *>(0x11110000u + token), reinterpret_cast<void *>(0x22220000u + token),
-                                   reinterpret_cast<void *>(0x33330000u + token)};
-                gHeads[side][1] = {reinterpret_cast<void *>(0x44440000u + token), reinterpret_cast<void *>(0x55550000u + token),
-                                   reinterpret_cast<void *>(0x66660000u + token)};
-                gHeap20[side][0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gHeads[side][0]));
-                gHeap20[side][1] = rng() % 40;
-                sys->mTree20 = reinterpret_cast<TreeHeader *>(gHeap20[side]);
-                reinterpret_cast<uint32_t *>(static_cast<TreeHeader *>(&sys->mResources))[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gHeads[side][1]));
-                reinterpret_cast<uint32_t *>(static_cast<TreeHeader *>(&sys->mResources))[1] = rng() % 40;
+                gFakes[side] = {};
+                sys->mOffsetLimits = new OffsetLimitTable;
+                bpt::Fill(*sys->mOffsetLimits, rng);
+                bpt::Fill(*new (&sys->mResources) ResourceMap, rng, gFakes[side]);
+                bpt::Fill(*new (&sys->mLockedObjects) cTSCASLockedObjectManager, rng, gFakes[side]);
             },
             [&](Side &s, bool original) -> uint64_t {
                 const bool r = original ? orig(s.S()) : cTSCASBodyPartSystemAdapters::Shutdown(s.S(), nullptr);
@@ -757,13 +739,16 @@ DIFF_TEST(cTSCASBodyPartSystem_Shutdown, 0xcfa200)
                 Sys *sys = s.S();
                 d.push_back(static_cast<uint32_t>(sys->mRecords->size()));
                 d.push_back(static_cast<uint32_t>(sys->mRecords->capacity()));
-                d.push_back(HeadState(&gHeads[side][0], gHeap20[side][1]));
-                d.push_back(HeadState(&gHeads[side][1], reinterpret_cast<uint32_t *>(static_cast<TreeHeader *>(&sys->mResources))[1]));
-                d.push_back(gHeap20[side][0] == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gHeads[side][0])));
-                d.push_back(reinterpret_cast<uint32_t *>(static_cast<TreeHeader *>(&sys->mResources))[0] == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gHeads[side][1])));
-                d.push_back(sys->mTree20 == reinterpret_cast<TreeHeader *>(gHeap20[side]));
-                DumpBytes(d, s, {{0x20, 8}, {0x4c, 4}});
+                d.push_back(static_cast<uint32_t>(sys->mOffsetLimits->size() + sys->mLockedObjects.mObjects.size()));
+                for (const auto &fake : gFakes[side].mObjects) d.push_back(static_cast<uint32_t>(fake->mCount));
+                DumpBytes(d, s, {{0x20, 8}, {0x4c, 4}, {0x14c, 12}});
             },
-            [](Side &s) { delete s.S()->mRecords; });
+            [](Side &s) {
+                Sys *sys = s.S();
+                delete sys->mRecords;
+                delete sys->mOffsetLimits;
+                std::destroy_at(&sys->mResources);
+                std::destroy_at(&sys->mLockedObjects);
+            });
     }
 }

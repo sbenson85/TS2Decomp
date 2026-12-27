@@ -1,13 +1,49 @@
 #include "ts/cTSString.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "ifaces/cIGZPersistResourceManager.h"
+#include "gz/cGZPersistResourceManager.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "rz/RZAutoRef.h"
 
+#include <cstring>
 #include <new>
 
 namespace {
+
+// Real polymorphic layout of cTSString (deriving from cRZString) so the compiler emits its 34-slot vtable
+// (cRZString's slots, with operator= forwarded and ~TSStringObject deleting 0x34 bytes) and installs it in
+// constructors without raw vtable stores or GameAddress references.
+class TSStringObject : public cRZString {
+public:
+    TSStringObject()
+        : cRZString(), mResourceType(0), mGroup(0), mEntry(0), mTable(0), mKeyWord3(0), mLoaded(0), mLoadFlags(0)
+    {
+    }
+    TSStringObject(uint16_t table, uint16_t entry, uint32_t group, int8_t loadFlags, uint32_t resourceType)
+        : cRZString(), mResourceType(resourceType), mGroup(group), mEntry(entry), mTable(table), mKeyWord3(0),
+          mLoaded(0), mLoadFlags(loadFlags)
+    {
+        reinterpret_cast<cTSString *>(this)->Load();
+    }
+    explicit TSStringObject(const cGZPersistResourceKey &key)
+        : cRZString(), mResourceType(key.type), mGroup(key.group), mEntry(static_cast<uint16_t>(key.instance)),
+          mTable(static_cast<uint16_t>(key.instance >> 16)), mKeyWord3(key.resource), mLoaded(0), mLoadFlags(0)
+    {
+        reinterpret_cast<cTSString *>(this)->Load();
+    }
+    cRZString &operator=(const cIGZString &other) override { return cRZString::operator=(other); }
+    ~TSStringObject() override = default;
+
+    uint32_t mResourceType;
+    uint32_t mGroup;
+    uint16_t mEntry;
+    uint16_t mTable;
+    uint32_t mKeyWord3;
+    uint8_t mLoaded;
+    int8_t mLoadFlags;
+};
+static_assert(sizeof(TSStringObject) == sizeof(cTSString), "TSStringObject layout");
+static_assert(offsetof(TSStringObject, mResourceType) == offsetof(cTSString, mResourceType), "TSStringObject layout");
+static_assert(offsetof(TSStringObject, mLoadFlags) == offsetof(cTSString, mLoadFlags), "TSStringObject layout");
 
 // Strings the loader searches and replaces with (their text is UTF-8).
 constexpr char kBulletUtf8[] = "\xe2\x80\xa2";        // U+2022 BULLET
@@ -34,61 +70,35 @@ struct HeldResource {
 
 } // namespace
 
+const void *cTSString::OwnVTable()
+{
+    TSStringObject probe;
+    const void *vt = nullptr;
+    std::memcpy(&vt, &probe, sizeof(vt));
+    return vt;
+}
+
 cTSString *cTSString::ConstructEmpty()
 {
-    // (A default-constructed std::string clears its whole inline buffer, as the original does.)
-    new (&mString.mString) std::string();
-    mString.mRefCount = 0;
-    mString.mVTable = GameAddress(kVTable);
-    mResourceType = 0;
-    mGroup = 0;
-    mEntry = 0;
-    mTable = 0;
-    mKeyWord3 = 0;
-    mLoaded = 0;
-    mLoadFlags = 0;
+    ::new (this) TSStringObject();
     return this;
 }
 
 cTSString *cTSString::Construct(uint16_t table, uint16_t entry, uint32_t group, uint8_t loadFlags, uint32_t resourceType)
 {
-    new (&mString.mString) std::string();
-    mString.mRefCount = 0;
-    mString.mVTable = GameAddress(kVTable);
-    mResourceType = resourceType;
-    mGroup = group;
-    mEntry = entry;
-    mTable = table;
-    mKeyWord3 = 0;
-    mLoaded = 0;
-    mLoadFlags = static_cast<int8_t>(loadFlags);
-    try {
-        Load();
-    } catch (...) {
-        mString.Destruct(); // (the original unwinds into the string's destructor)
-        throw;
-    }
+    ::new (this) TSStringObject(table, entry, group, static_cast<int8_t>(loadFlags), resourceType);
     return this;
 }
 
 cTSString *cTSString::Construct(uint16_t table, uint16_t entry, uint32_t group, uint32_t resourceType)
 {
-    new (&mString.mString) std::string();
-    mString.mRefCount = 0;
-    mString.mVTable = GameAddress(kVTable);
-    mResourceType = resourceType;
-    mGroup = group;
-    mEntry = entry;
-    mTable = table;
-    mKeyWord3 = 0;
-    mLoaded = 0;
-    mLoadFlags = 0;
-    try {
-        Load();
-    } catch (...) {
-        mString.Destruct();
-        throw;
-    }
+    ::new (this) TSStringObject(table, entry, group, 0, resourceType);
+    return this;
+}
+
+cTSString *cTSString::Construct(const cGZPersistResourceKey &key)
+{
+    ::new (this) TSStringObject(key);
     return this;
 }
 
@@ -99,8 +109,9 @@ bool cTSString::Load()
     if (manager != nullptr) {
         {
             HeldResource held;
-            found = (As<ifaces::cIGZPersistResourceManager>(manager)->GetResource(ResourceKey(), cRZString::kGZIID_cIGZString, &held.mRef.mObject,
-                                                                                 mLoadFlags, 0) & 0xff) != 0;
+            found = (static_cast<cIGZPersistResourceManager *>(manager)->GetResource(
+                         *static_cast<const cGZPersistResourceKey *>(ResourceKey()), cRZString::kGZIID_cIGZString,
+                         &held.mRef.mObject, mLoadFlags, 0) & 0xff) != 0;
             if (found) {
                 mLoaded = 1;
                 const cIGZString *const resourceText = static_cast<const cIGZString *>(held.mRef.mObject);
@@ -142,7 +153,7 @@ cTSString *cTSString::Assign(const cTSString *other)
 
 cRZString *cTSString::AssignString(const cIGZString &other)
 {
-    return mString.Assign(other);
+    return &(mString = other);
 }
 
 cTSString *cTSString::DeletingDestructor(uint32_t flags)

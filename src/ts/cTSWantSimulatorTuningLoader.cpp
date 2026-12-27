@@ -1,17 +1,26 @@
-// cTSWantSimulatorTuningLoader (lane IL): see the header. Element and attribute names are the image's strings, read through
-// their pointer cells at run time.
+// cTSWantSimulatorTuningLoader (lane IL): see the header. Element, attribute, and keyword names are internal XML schema
+// tokens stored directly as C++ string literals.
 #include "ts/cTSWantSimulatorTuningLoader.h"
+#include "ts/cTSPiecewiseFunction.h"
+#include "ts/cTSWantDefinition.h"
+#include "ts/cTSWantInstance.h"
+#include "ts/cTSWantSimulator.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZExpatXmlParser.h" // the framework parser class (kClassId)
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cGZPersistDBRecord.h"
+#include "ifaces/cGZPersistDBSerialRecord.h"
 #include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cTSObject.h"
 #include "misc/HexParse.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
-#include "ts/cTSWantSimulator.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -28,46 +37,67 @@ static_assert(offsetof(cTSWantSimulatorTuningLoader, mHasCareers) == 0x38, "mHas
 
 namespace wanttuning {
 
-// Pointer cells of the image's strings (0x1012d28 ..): element names, attribute names, attribute values.
-enum Cell : uint32_t {
-    kWantSimulator = 0x1012d28, kInfluence = 0x1012d2c, kInfluenceTuning = 0x1012d30, kLifetimeGoals = 0x1012d34,
-    kLifetimeWants = 0x1012d38, kAspiration = 0x1012d3c, kWant = 0x1012d40, kLevels = 0x1012d44, kLevel = 0x1012d48,
-    kThreshold = 0x1012d4c, kCategories = 0x1012d50, kCategory = 0x1012d54, kSkills = 0x1012d58, kSkill = 0x1012d5c,
-    kBadges = 0x1012d60, kBadge = 0x1012d64, kCareers = 0x1012d68, kCareer = 0x1012d6c, kPersonData = 0x1012d70,
-    // attributes
-    kName = 0x1012d74, kGuid = 0x1012d78, kScore = 0x1012d7c, kId = 0x1012d80, kPrimaryIcon = 0x1012d84,
-    kSecondaryIcon = 0x1012d88, kStringSet = 0x1012d8c, kType = 0x1012d90, kCurve = 0x1012d94, kObject = 0x1012d98,
-    kNumber = 0x1012d9c,
-    // career type values
-    kAdult = 0x1012dfc, kMajor = 0x1012e00,
-};
+// Internal XML element names, attribute names, and career type values (originally at 0x1012d28..0x1012e00).
+constexpr const char *kWantSimulator = "wantSimulator";
+constexpr const char *kInfluence = "influence";
+constexpr const char *kInfluenceTuning = "influenceTuning";
+constexpr const char *kLifetimeGoals = "lifetimeGoals";
+constexpr const char *kLifetimeWants = "lifetimeWants";
+constexpr const char *kAspiration = "aspiration";
+constexpr const char *kWant = "want";
+constexpr const char *kLevels = "levels";
+constexpr const char *kLevel = "age";
+constexpr const char *kThreshold = "threshold";
+constexpr const char *kCategories = "categories";
+constexpr const char *kCategory = "category";
+constexpr const char *kSkills = "skills";
+constexpr const char *kSkill = "skill";
+constexpr const char *kBadges = "badges";
+constexpr const char *kBadge = "badge";
+constexpr const char *kCareers = "careers";
+constexpr const char *kCareer = "career";
+constexpr const char *kPersonData = "persondata";
+// attributes
+constexpr const char *kName = "name";
+constexpr const char *kGuid = "guid";
+constexpr const char *kScore = "score";
+constexpr const char *kId = "id";
+constexpr const char *kPrimaryIcon = "primaryIcon";
+constexpr const char *kSecondaryIcon = "secondaryIcon";
+constexpr const char *kStringSet = "stringSet";
+constexpr const char *kType = "type";
+constexpr const char *kCurve = "curve";
+constexpr const char *kObject = "object";
+constexpr const char *kNumber = "number";
+// career type values
+constexpr const char *kAdult = "Adult";
+constexpr const char *kMajor = "Major";
 
-const char *Text(uint32_t cell) { return *GameAddress<const char *>(cell); }
-bool Is(const char *text, uint32_t cell) { return std::strcmp(text, Text(cell)) == 0; }
+bool Is(const char *text, const char *token) { return std::strcmp(text, token) == 0; }
 
 // The aspiration names (attribute `name` of an aspiration element) and their category flags, as the original tests them.
 struct Mapping {
-    uint32_t cell;
+    const char *name;
     uint32_t value;
 };
 constexpr Mapping kAspirations[] = {
-    {0x1012da4, 2},    {0x1012da0, 1},    {0x1012da8, 4},    {0x1012dac, 4},    {0x1012db0, 0x10},
-    {0x1012db4, 0x10}, {0x1012db8, 0x20}, {0x1012dbc, 0x40}, {0x1012dc0, 0x80}, {0x1012dc4, 0x100},
+    {"Family", 2},     {"Romance", 1},    {"Wealth", 4},         {"Fortune", 4},        {"Reputation", 0x10},
+    {"Popularity", 0x10}, {"Knowledge", 0x20}, {"Grow Up", 0x40}, {"PleasureSeeker", 0x80}, {"GrilledCheese", 0x100},
 };
-// Life stage names (attribute `name` of a level element) and their level keys.
+// Life stage names (attribute `name` of an age element) and their level keys.
 constexpr Mapping kLevelNames[] = {
-    {0x1012dc8, 0xd}, {0x1012dcc, 2}, {0x1012dd0, 1}, {0x1012dd4, 3}, {0x1012dd8, 0}, {0x1012ddc, 4},
+    {"Baby", 0xd}, {"Toddler", 2}, {"Child", 1}, {"Teen", 3}, {"Adult", 0}, {"Elder", 4},
 };
 // Threshold names (attribute `name` of a threshold element) and their index in the level's table.
 constexpr Mapping kThresholds[] = {
-    {0x1012df8, 0}, {0x1012df4, 1}, {0x1012df0, 2}, {0x1012dec, 3}, {0x1012de8, 4}, {0x1012de4, 5}, {0x1012de0, 6},
+    {"rock bottom", 0}, {"severe failure", 1}, {"neutral", 2}, {"bronze", 3}, {"silver", 4}, {"gold", 5}, {"perfect", 6},
 };
 
 // The value of the first mapping whose name is `text`; `previous` when none is.
 template <size_t N> uint32_t Map(const Mapping (&map)[N], const char *text, uint32_t previous)
 {
     for (const Mapping &m : map)
-        if (Is(text, m.cell)) return m.value;
+        if (Is(text, m.name)) return m.value;
     return previous;
 }
 
@@ -76,59 +106,49 @@ constexpr int32_t kLowestScore = -0x50000;         // a threshold's score is cla
 constexpr int32_t kHighestScore = 0x4fff6;
 constexpr int32_t kUnset = int32_t(0x80000000);    // threshold index and score before their attributes
 constexpr uint32_t kWantInstanceSize = 0x3c;       // cTSWantInstance (pooled, 0x54e570)
-constexpr uint32_t kCurveSize = 0x24;              // cTSPiecewiseFunction (constructor 0x54b890)
-constexpr uint32_t kCurveRange = 0x20;
+constexpr int32_t kCurveRange = 0x20;
 constexpr int32_t kAnySim = -1;
 
-// Object kinds of career objects (an object's slot 13 with 0x3b).
+// Object kinds of career objects (cTSObject::GetAttribute(0x3b)).
 constexpr int16_t kAdultCareer = 0x20;
 constexpr int16_t kTeenElderCareer = 0x2e;
 constexpr int16_t kMajorCareer = 0x61;
 constexpr uint32_t kKindQuery = 0x3b;
 
-// The tuning record's key and the parser's class and interface.
+// The tuning record's key and stream interface.
 constexpr uint32_t kTuningType = 0xcda53b6f;
 constexpr uint32_t kTuningGroup = 0x2d7ee26b;
 constexpr uint32_t kStreamIid = 0xc56b8f08;
-constexpr uint32_t kParserClass = 0x6b6b01d1;
-constexpr uint32_t kParserIid = 0x6b6b01cd;
 // The thresholds a level gets when there is no tuning record, and the levels that get them.
 constexpr int32_t kDefaultThresholds[kLevelCount] = {-1000, -500, 0, 4000, 8000, 12000, 16000};
 constexpr int32_t kDefaultLevelKeys[] = {0, 1, 2, 3, 4, 0xd};
 
-void AddRefObject(void *object) { VirtualCall<uint32_t(__thiscall *)(void *), 1>(object); }
-void ReleaseObject(void *object) { VirtualCall<uint32_t(__thiscall *)(void *), 2>(object); }
-
-// A piecewise function (cTSPiecewiseFunction, still the game's class): a new one, counted, or null when the allocation
-// fails. Slot 3 resets it, slot 4 sets its range, slot 5 adds a point, slot 6 reads points from text, slot 9 counts them,
-// slot 10 reads one.
+// A piecewise function (cTSPiecewiseFunction): a new one, counted, reset to kCurveRange.
 struct CurvePoint {
     float x;
     float y;
 };
-void *NewCurve()
+cITSPiecewiseFunction *NewCurve()
 {
-    void *memory = ::operator new(kCurveSize);
-    void *curve = OriginalFunction<void *(__thiscall *)(void *), 0x54b890>()(memory);
-    if (curve) AddRefObject(curve);
-    VirtualCall<void(__thiscall *)(void *), 3>(curve);
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 4>(curve, kCurveRange);
+    auto *const memory = static_cast<cTSPiecewiseFunction *>(::operator new(sizeof(cTSPiecewiseFunction)));
+    auto *const curve = cTSPiecewiseFunctionAdapters::Construct(memory, nullptr);
+    curve->AddRef();
+    curve->Clear();
+    curve->Reset(kCurveRange);
     return curve;
 }
 
 // A counted pointer field of the simulator takes `object` (the same object: nothing happens).
-void Assign(WantRef &field, void *object)
+void Assign(WantRef &field, cIGZUnknown *object)
 {
-    void *const old = field.object;
+    auto *const old = static_cast<cIGZUnknown *>(field.object);
     if (object == old) return;
-    if (object) AddRefObject(object);
+    if (object) object->AddRef();
     field.object = object;
-    if (old) ReleaseObject(old);
+    if (old) old->Release();
 }
 
-int16_t ObjectKind(void *object) { return VirtualCall<int16_t(__thiscall *)(void *, uint32_t), 13>(object, kKindQuery); }
-void *ObjectTable() { return As<ifaces::cITSGlobals>(GetCachedSingleton())->GetObjectTable(); }
-void *CareerDefinition(void *object) { return VirtualCall<void *(__thiscall *)(void *), 61>(object); }
+ifaces::GscObjectTable *ObjectTable() { return As<ifaces::GscObjectTable>(TSGlobals()->GetObjectTable()); }
 
 // The object list of the object table (slot 31): a ring of {next, prev, object} with a head node.
 struct ObjectNode {
@@ -150,11 +170,10 @@ void cTSWantSimulatorTuningLoader::CollectSkillIds(std::set<int16_t> *skills)
 void cTSWantSimulatorTuningLoader::CollectCareerObjects(std::set<void *> *adult, std::set<void *> *teenElder,
                                                         std::set<void *> *major)
 {
-    void *const table = ObjectTable();
-    ObjectNode *const head = *VirtualCall<ObjectNode **(__thiscall *)(void *), 31>(table);
+    ObjectNode *const head = *static_cast<ObjectNode **>(ObjectTable()->GetObjectList());
     for (ObjectNode *node = head->next; node != head; node = node->next) {
         void *const object = node->object;
-        const int16_t kind = ObjectKind(object);
+        const int16_t kind = As<ifaces::cTSObject>(object)->GetAttribute(kKindQuery);
         if (kind == kAdultCareer) adult->insert(object);
         else if (kind == kTeenElderCareer) teenElder->insert(object);
         else if (kind == kMajorCareer) major->insert(object);
@@ -202,19 +221,19 @@ bool cTSWantSimulatorTuningLoader::StartElement(const char *name, const char **a
         // Every curve attribute: the influence curve from its points, and its inverse (each point's x and y swapped).
         for (uint32_t i = 0; i < count; i += 2) {
             if (!Is(attributes[i], kCurve)) continue;
-            void *const curve = NewCurve();
-            VirtualCall<void(__thiscall *)(void *, const char *), 6>(curve, attributes[i + 1]);
-            void *const inverse = NewCurve();
-            for (int32_t p = 0; p < VirtualCall<int32_t(__thiscall *)(void *), 9>(curve); ++p) {
+            cITSPiecewiseFunction *const curve = NewCurve();
+            curve->ParsePoints(attributes[i + 1]);
+            cITSPiecewiseFunction *const inverse = NewCurve();
+            for (int32_t p = 0; p < curve->GetPointCount(); ++p) {
                 CurvePoint point;
-                VirtualCall<void(__thiscall *)(void *, CurvePoint *, int32_t), 10>(curve, &point, p);
+                curve->GetPoint(&point, p);
                 CurvePoint swapped{point.y, point.x};
-                VirtualCall<void(__thiscall *)(void *, CurvePoint *), 5>(inverse, &swapped);
+                inverse->AddPoint(&swapped);
             }
-            Assign(owner->mRef1c, curve);
-            Assign(owner->mRef20, inverse);
-            if (inverse) ReleaseObject(inverse);
-            if (curve) ReleaseObject(curve);
+            Assign(owner->mInfluenceCurve, curve);
+            Assign(owner->mInverseInfluenceCurve, inverse);
+            if (inverse) inverse->Release();
+            if (curve) curve->Release();
         }
     } else if (Is(name, kLifetimeGoals)) {
         mMode = kModeLifetimeGoals;
@@ -241,20 +260,20 @@ bool cTSWantSimulatorTuningLoader::StartElement(const char *name, const char **a
                 else if (Is(attributes[i], kNumber)) number = uint16_t(std::atoi(value));
             }
             if (!guid) return true;
-            void *const definition = reinterpret_cast<void *>(uintptr_t(owner->GetWantDefinition(guid)));
+            cITSWantDefinition *const definition = owner->GetWantDefinition(guid);
             if (!definition) return true;
             WantInstanceParam param;
-            OriginalFunction<WantInstanceParam *(__thiscall *)(WantInstanceParam *), 0x54e500>()(&param);
+            param.Construct();
             param.value = object;
             param.extra = int16_t(number);
-            param.kind = VirtualCall<uint32_t(__thiscall *)(void *), 16>(definition);
-            void *want = nullptr;
-            if (void *block = OriginalFunction<void *(__cdecl *)(uint32_t), 0x54e570>()(kWantInstanceSize))
-                want = OriginalFunction<void *(__thiscall *)(void *, int32_t, uint32_t, WantInstanceParam *, void *, void *),
-                                        0x54e2b0>()(block, kAnySim, guid, &param, nullptr, nullptr);
-            if (want) AddRefObject(want);
-            reinterpret_cast<ServiceRefVector *>(&owner->mVec68)->PushBack(want);
-            if (want) ReleaseObject(want);
+            param.kind = definition->GetObjectType();
+            cIGZUnknown *want = nullptr;
+            if (void *block = cTSWantInstanceAdapters::Allocate(kWantInstanceSize))
+                want = static_cast<cITSWantInstance *>(
+                    cTSWantInstanceAdapters::ConstructParams(block, nullptr, kAnySim, guid, &param, nullptr, nullptr));
+            if (want) want->AddRef();
+            reinterpret_cast<ServiceRefVector *>(&owner->mDefaultWants)->PushBack(want);
+            if (want) want->Release();
         }
     } else if (Is(name, kLevels)) {
     } else if (Is(name, kLevel)) {
@@ -320,7 +339,7 @@ bool cTSWantSimulatorTuningLoader::StartElement(const char *name, const char **a
             }
         }
         if (mHasCareers) {
-            void *const object = VirtualCall<void *(__thiscall *)(void *, uint32_t), 42>(ObjectTable(), guid);
+            void *const object = ObjectTable()->FindObjectWithGuid(guid);
             if (major) mMajorCareers.erase(object);
             else if (adult) mAdultCareers.erase(object);
             else mTeenElderCareers.erase(object);
@@ -340,17 +359,15 @@ bool cTSWantSimulatorTuningLoader::EndElement(const char *name)
         for (int16_t skill : mSkills) {
             alignas(4) uint8_t bytes[sizeof(cRZString)];
             auto *const text = reinterpret_cast<cRZString *>(bytes);
-            OriginalFunction<cRZString *(__cdecl *)(cRZString *, uint32_t), 0x496af0>()(text, uint16_t(skill));
+            WantGetSkillDisplayName(text, skill);
             text->Destruct();
         }
         for (std::set<void *> *careers : {&mAdultCareers, &mTeenElderCareers, &mMajorCareers})
             for (void *object : *careers) {
-                VirtualCall<uint32_t(__thiscall *)(void *), 28>(CareerDefinition(object));
-                alignas(4) uint8_t bytes[sizeof(cRZString)];
-                auto *const text = reinterpret_cast<cRZString *>(bytes);
-                text->Construct();
-                VirtualCall<void(__thiscall *)(void *, cRZString *), 49>(CareerDefinition(object), text);
-                text->Destruct();
+                // Preserved: original calls GetObjectInfo twice per career (0x48e46c, 0x48e4ad) and ignores GetGUID.
+                As<ifaces::cITSObjectSelector>(As<ifaces::cTSObject>(object)->GetObjectInfo())->GetGUID();
+                cRZString text;
+                As<ifaces::cITSObjectSelector>(As<ifaces::cTSObject>(object)->GetObjectInfo())->CopyCatalogName(&text);
             }
     } else if (Is(name, kInfluence) || Is(name, kInfluenceTuning)) {
     } else if (Is(name, kLifetimeGoals) || Is(name, kLifetimeWants)) {
@@ -373,49 +390,46 @@ bool cTSWantSimulatorTuningLoader::EndElement(const char *name)
 void cTSWantSimulatorTuningLoader::LoadTuning(cTSWantSimulator *simulator)
 {
     simulator->mCategoryWants.clear();
-    reinterpret_cast<RefPtrVector *>(&simulator->mVec68)->Clear();
+    reinterpret_cast<RefPtrVector *>(&simulator->mDefaultWants)->Clear();
 
-    void *const resources = OriginalFunction<void *(__cdecl *)(), 0x20deb5>()();
+    auto *const resources = As<ifaces::PersistResourceManager>(GetCachedPersistResourceManager());
     struct RecordKey {
         uint32_t words[4];
     } key{{0, kTuningType, kTuningGroup, 0}};
     void *record = nullptr;
-    const bool found =
-        VirtualCall<bool(__thiscall *)(void *, RecordKey *, void **, uint32_t), 39>(resources, &key, &record, 0);
-    if (found) {
+    if (resources->OpenRecord(&key, &record, 0)) {
         void *stream = nullptr;
-        if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(record, kStreamIid, &stream)) {
-            const uint32_t size = VirtualCall<uint32_t(__thiscall *)(void *), 52>(stream);
+        if (static_cast<cIGZUnknown *>(record)->QueryInterface(kStreamIid, &stream)) {
+            const uint32_t size = static_cast<uint32_t>(As<ifaces::cGZPersistDBSerialRecord>(stream)->GetSize());
             auto *const buffer = new uint8_t[size];
-            VirtualCall<bool(__thiscall *)(void *, void *, uint32_t), 27>(stream, buffer, size);
-            void *const read = stream;
+            As<ifaces::cGZPersistDBSerialRecord>(stream)->GetFieldVoid(buffer, size);
+            auto *const read = static_cast<cIGZUnknown *>(stream);
             stream = nullptr;
-            ReleaseObject(read);
+            read->Release();
 
-            void *parser = nullptr;
-            void *const framework = GetDirectorFrameworkObject();
-            if (VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(framework, kParserClass, kParserIid,
-                                                                                        &parser)) {
+            cRZAutoRefCount<cIGZExpatXmlParser> parser;
+            cIGZCOM *const framework = GZCOM();
+            if (static_cast<uint8_t>(framework->GetClassObject(cGZExpatXmlParser::kClassId, cIGZExpatXmlParser::kIid,
+                                                               parser.AsPPVoid()))) {
                 auto *const loader = new cTSWantSimulatorTuningLoader;
                 loader->AddRef();
                 loader->mOwner = simulator;
                 simulator->mCategoryWants.clear();
                 simulator->mLevelTables.clear();
                 simulator->mMap7c.clear();
-                VirtualCall<void(__thiscall *)(void *, cIGZExpatContentHandler *), 8>(parser, loader);
-                VirtualCall<bool(__thiscall *)(void *, const void *, uint32_t, uint32_t), 3>(parser, buffer, size, 1);
+                parser->SetContentHandler(loader);
+                parser->Parse(reinterpret_cast<const char *>(buffer), size, true);
                 loader->Release();
             }
             delete[] buffer;
-            if (parser) ReleaseObject(parser);
         }
-        VirtualCall<void(__thiscall *)(void *), 6>(record);
-        if (stream) ReleaseObject(stream);
+        As<ifaces::cGZPersistDBRecord>(record)->Close();
+        if (stream) static_cast<cIGZUnknown *>(stream)->Release();
     } else {
         const std::vector<int32_t> thresholds(std::begin(kDefaultThresholds), std::end(kDefaultThresholds));
         for (int32_t level : kDefaultLevelKeys) simulator->mLevelTables[level] = thresholds;
     }
-    if (record) ReleaseObject(record);
+    if (record) static_cast<cIGZUnknown *>(record)->Release();
 }
 
 void __fastcall cTSWantSimulatorTuningLoaderAdapters::LoadTuning(cTSWantSimulator *simulator, void *)

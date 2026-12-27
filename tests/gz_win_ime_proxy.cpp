@@ -19,7 +19,10 @@
 // message server (slot 3 the caret query, which a handler answers; 5 / 6 the notifications), the IME server, the window
 // root service (slot 3 the main window, 21 remove, 37 the focus), the font service and window manager, focus windows
 // answering QueryInterface by mask, the IME window objects and their cIGZWin (slot 83 SetFlag through a longer table).
-// The game's window constructors 0x96ca20 / 0x96c9c9 are stood in on both sides (a fake window back; the memory freed).
+// The game's window constructors (0x96ca20 / 0x96c9c9) and our cGZWinIMEComposition::Create / cGZWinIMECandidateList::Create
+// are stood in on both sides (a fake window back; original side's memory freed) so cGZWinIMEProxy is tested in isolation.
+#include "ui/cGZWinIMECandidateList.h"
+#include "ui/cGZWinIMEComposition.h"
 // The game's operator new / delete (0x824632 / 0x824624) are ours. Situations where the original dereferences null
 // (opening or closing a window without the root service, the caret query without a message server) are kept out of the
 // world: the test puts the service there first.
@@ -166,7 +169,7 @@ uint32_t __fastcall SetFlag(Obj *self, void *, uint32_t mask, uint32_t value)
 }
 void *gWinTables[2][96];
 
-// The game's window constructors (0x96ca20 composition, 0x96c9c9 candidate): a fake window back, the memory freed.
+// The game's window constructors (0x96ca20 / 0x96c9c9) and our Create factories: a fake window back, memory freed.
 void *__fastcall BuildComposition(void *memory, void *)
 {
     Ev(0x7c000000);
@@ -178,6 +181,16 @@ void *__fastcall BuildCandidate(void *memory, void *)
     Ev(0x7c000001);
     ::operator delete(memory);
     return &F(kBuiltCand);
+}
+cIGZWinIMEComposition *__cdecl BuildCompositionOurs()
+{
+    Ev(0x7c000000);
+    return reinterpret_cast<cIGZWinIMEComposition *>(&F(kBuiltComp));
+}
+cIGZWinIMECandidateList *__cdecl BuildCandidateOurs()
+{
+    Ev(0x7c000001);
+    return reinterpret_cast<cIGZWinIMECandidateList *>(&F(kBuiltCand));
 }
 
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
@@ -399,6 +412,8 @@ DIFF_TEST(IMEProxy_Run, 0x96ca9b)
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::CodePatch compCtor(0x96ca20, shape::CodeOf(&BuildComposition));
     shape::CodePatch candCtor(0x96c9c9, shape::CodeOf(&BuildCandidate));
+    shape::CodePatch ourCompCreate(shape::CodeOf(&cGZWinIMEComposition::Create), shape::CodeOf(&BuildCompositionOurs));
+    shape::CodePatch ourCandCreate(shape::CodeOf(&cGZWinIMECandidateList::Create), shape::CodeOf(&BuildCandidateOurs));
     svcfx::gFrameworkIndex = kCom;
 
     bool failed = false;

@@ -6,6 +6,7 @@
 #include "game/vtable.h"
 #include "gz/GraphicServices.h"
 #include "gz/cDeviceDX.h"
+#include "gz/cDeviceEnum.h"
 #include "ifaces/cIDeviceEnum.h"
 #include "ifaces/cIDeviceResourceManager.h"
 #include "ifaces/cIPixelFormat.h"
@@ -13,27 +14,28 @@
 #include "rz/MiscHelpersA.h" // LogD3DError
 #include "rz/RZFastFixedAllocators.h"
 
+#include <bit>
+
 namespace nGZGraphic4 {
 
 namespace {
 
 // Each class's LogD3DError source file and lines.
 struct Lines {
-    uint32_t file, memory, memoryLevel, reset, pool, video, videoLevel, quality, qualityLevel, width, height, format,
+    const char *file;
+    uint32_t memory, memoryLevel, reset, pool, video, videoLevel, quality, qualityLevel, width, height, format,
         lod, create, createLevel, target, targetLevel, depth, depthLevel, d3dFormat, levelBytes;
 };
-constexpr Lines kTextureLines{0xd9dcd8, 0xbb, 0xc1, 0xcf, 0xf4, 0xfd, 0x109, 0x11e, 0x128, 0x14c, 0x155, 0x15e, 0x172,
+const Lines kTextureLines{ts2_rva_d9dcd8, 0xbb, 0xc1, 0xcf, 0xf4, 0xfd, 0x109, 0x11e, 0x128, 0x14c, 0x155, 0x15e, 0x172,
                               0x1bf, 0x1d0, 0x209, 0x217, 0x250, 0x25e, 0x29a, 0x2a3};
-constexpr Lines kCubeLines{0xd9de40, 0xbf, 0xc5, 0xd4, 0xf9, 0x102, 0x10e, 0x123, 0x12d, 0x151, 0x15a, 0x163, 0x177,
+const Lines kCubeLines{ts2_rva_d9de40, 0xbf, 0xc5, 0xd4, 0xf9, 0x102, 0x10e, 0x123, 0x12d, 0x151, 0x15a, 0x163, 0x177,
                            0x1c7, 0x1da, 0x215, 0x225, 0x260, 0x270, 0x2ad, 0x2b6};
-template <unsigned Faces> constexpr const Lines &LinesOf() { return Faces == 1 ? kTextureLines : kCubeLines; }
+template <unsigned Faces> const Lines &LinesOf() { return Faces == 1 ? kTextureLines : kCubeLines; }
 
 template <unsigned Faces> void Check(HRESULT hr, uint32_t line)
 {
     if (FAILED(hr))
-        LogD3DError(static_cast<uint32_t>(hr),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<const char>(LinesOf<Faces>().file))),
-                    line);
+        LogD3DError(hr, LinesOf<Faces>().file, line);
 }
 
 ifaces::cIPixelFormatsManager *Formats()
@@ -56,8 +58,6 @@ bool QuietFailure(HRESULT hr)
 
 constexpr uint32_t kIidDeviceEnumFormats = 0x6c02c311; // the device enum's face asked for a P8 substitute (slot 28)
 constexpr uint32_t kAccessLevel = 8, kAccessDepth = 2, kAccessTarget = 4;
-
-void *PoolAlloc(uint32_t rva) { return GameAddress<RZFixedAllocatorBase>(rva)->Alloc(); }
 
 } // namespace
 
@@ -326,8 +326,8 @@ template class cTextureBaseDX<cICubeTexture, 6>;
 
 // ---- cTextureDX ----
 
-void *cTextureDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
-void cTextureDX::operator delete(void *block, size_t) { GameAddress<RZFastFixed0x5c>(kPoolRva)->Free(block); }
+void *cTextureDX::operator new(size_t) { return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); } // called directly, as the original does
+void cTextureDX::operator delete(void *block, size_t) { Pool().rz::cRZFastFixedAllocator2<0x5c>::Free(block); }
 cITexture *__cdecl cTextureDX::New() { return new cTextureDX; }
 
 namespace {
@@ -339,7 +339,7 @@ uint32_t PoolOf(uint32_t choice, cIDeviceDX *device)
     case 0: return D3DPOOL_DEFAULT;
     case 1: return D3DPOOL_SYSTEMMEM;
     case 2: return D3DPOOL_MANAGED;
-    default: return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(device));
+    default: return std::bit_cast<uint32_t>(device);
     }
 }
 // The format a create asks Direct3D for: P8 (0x1c here is the engine's palettised id) needs the device enum's
@@ -350,7 +350,7 @@ bool FormatFor(cIDeviceDX *device, uint32_t &id)
     cIGZUnknown *deviceEnum = device->GetDeviceEnumConst();
     cIGZUnknown *formats = nullptr;
     deviceEnum->QueryInterface(kIidDeviceEnumFormats, reinterpret_cast<void **>(&formats));
-    const uint32_t substitute = RawSlot<28, uint32_t>(formats, 4u);
+    const uint32_t substitute = static_cast<cIDeviceEnum *>(formats)->GetTextureFormatForUsage(4);
     if (formats) formats->Release();
     if (substitute == 0) return false;
     id = substitute;
@@ -417,8 +417,8 @@ bool cTextureDX::CreateDepthStencil(cIDeviceDX *device, uint32_t width, uint32_t
 
 // ---- cCubeTextureDX ----
 
-void *cCubeTextureDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
-void cCubeTextureDX::operator delete(void *block, size_t) { GameAddress<RZFastFixed0x19c>(kPoolRva)->Free(block); }
+void *cCubeTextureDX::operator new(size_t) { return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); } // called directly
+void cCubeTextureDX::operator delete(void *block, size_t) { Pool().rz::cRZFastFixedAllocator2<0x19c>::Free(block); }
 cICubeTexture *__cdecl cCubeTextureDX::New() { return new cCubeTextureDX; }
 
 bool cCubeTextureDX::Create(cIDeviceDX *device, uint32_t edge, void *format, uint32_t levels, float quality,

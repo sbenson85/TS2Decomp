@@ -1,5 +1,10 @@
 // Differential tests for src/app/WinMain.*: the small functions at the top of the start-up path.
 //
+// NARROWED (lane 261209k): WinMain_ReporterSmallSetters asks SetLevel for index 0..5 only (it asked 0..7): the object's six
+// level bytes (+0x194..+0x199) are a real array now, and every caller passes a level index below six (db/status/WinMain.jsonl
+// 0x1baff8). The constructor tests WinMain_cGZAppCtor / WinMain_cTSAppCommonImplCtor went with the hand-built Construct functions
+// (tests/gz_app.cpp and tests/ts_app_common_impl.cpp run the same constructors).
+//
 // The original calls Windows and Steam through its import table, where the harness has traps. Each
 // test points the slots it needs at scripted fakes for the life of a guard object (restored
 // afterwards); our code reads the same slots, so both sides see the same fakes. Every fake logs its
@@ -9,8 +14,11 @@
 // recording slots, built identically for the two sides.
 #define NOMINMAX
 #include "app/AppBase.h"
+#include "app/ExceptionReporter.h"
 #include "app/WinMain.h"
 #include "difftest.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/Framework.h"
 #include "gz/FrameworkShape.h"
@@ -336,7 +344,7 @@ DIFF_TEST(WinMain_ExceptionHandlingEnabled, kExceptionHandling)
         object[0x19b] = static_cast<uint8_t>(value);
         // Only al is compared: the rest of eax is whatever the caller had.
         uint8_t a = ctx.Original<uint8_t(__thiscall *)(const void *)>(kExceptionHandling)(object.data());
-        uint8_t b = winmain::ExceptionHandlingEnabled(object.data(), nullptr);
+        uint8_t b = winmain::ExceptionHandlingEnabled(reinterpret_cast<const appbase::ExceptionReporterObject *>(object.data()), nullptr);
         ++ctx.cases;
         if (a != b) ctx.Fail("flag byte %02x: original %02x, ours %02x", value, a, b);
     }
@@ -558,7 +566,7 @@ struct Obj {
     int refs;
 };
 Obj gApp{nullptr, 1, 1}, gFace{nullptr, 2, 1}, gCom{nullptr, 3, 1};
-const void *gAppVt[8], *gFaceVt[24], *gComVt[16], *gFwVt[64], *gLockVt[8], *gD3dVt[2];
+const void *gAppVt[8], *gFaceVt[24], *gComVt[16], *gFwVt[64], *gLockVt[8];
 
 void Mark(const char *what, uint32_t arg = 0)
 {
@@ -568,17 +576,8 @@ void Mark(const char *what, uint32_t arg = 0)
 [[noreturn]] void Throw()
 {
     switch (gScript.throwKind) {
-    case 0: {
-        nGZGraphic4::cError e;
-        e.mVTable = nullptr;
-        e.mCode = gScript.throwCode;
-        throw e;
-    }
-    case 1: {
-        nRZGraphic4::cD3DException e;
-        e.mVTable = gD3dVt;
-        throw e;
-    }
+    case 0: throw nGZGraphic4::cError(gScript.throwCode);
+    case 1: throw nRZGraphic4::cD3DException(static_cast<int32_t>(gScript.d3dValue));
     default: throw std::runtime_error("other");
     }
 }
@@ -649,11 +648,6 @@ uint32_t __fastcall FwQueryService(Fw *, void *, uint32_t id, uint32_t, void **o
 }
 int32_t __fastcall LockRec(void *, void *) { Mark("lock"); return 1; }
 int32_t __fastcall UnlockRec(void *, void *) { Mark("unlock"); return 1; }
-uint32_t __fastcall D3dValue(void *, void *)
-{
-    Log("d3d.slot0");
-    return gScript.d3dValue;
-}
 
 void BuildFw(difftest::Context &ctx, Fw *&out)
 {
@@ -687,7 +681,6 @@ void WireObjects()
     gComVt[9] = reinterpret_cast<void *>(&ComRealInit);
     gComVt[10] = reinterpret_cast<void *>(&ComRealShutdown);
     gComVt[11] = reinterpret_cast<void *>(&ComSetRunning);
-    gD3dVt[0] = reinterpret_cast<void *>(&D3dValue);
     gApp = {gAppVt, 1, 1};
     gFace = {gFaceVt, 2, 1};
     gCom = {gComVt, 3, 1};
@@ -700,7 +693,7 @@ void WireObjects()
 
 void WireFw(Fw *fw)
 {
-    std::memcpy(gFwVt, fw->mVTable, sizeof(void *) * 64);
+    std::memcpy(gFwVt, fw->mVptr, sizeof(void *) * 64);
     gFwVt[1] = reinterpret_cast<void *>(&FwAddRef);
     gFwVt[2] = reinterpret_cast<void *>(&FwRelease);
     gFwVt[3] = reinterpret_cast<void *>(&FwAddService);
@@ -714,11 +707,11 @@ void WireFw(Fw *fw)
     gFwVt[45] = reinterpret_cast<void *>(&FwShutApp);
     gFwVt[46] = reinterpret_cast<void *>(&FwShutHigh);
     gFwVt[48] = reinterpret_cast<void *>(&FwMainLoop);
-    fw->mVTable = gFwVt;
+    fw->mVptr = gFwVt;
     for (auto &s : gLockVt) s = reinterpret_cast<void *>(&ObjTrap);
     gLockVt[1] = reinterpret_cast<void *>(&LockRec);
     gLockVt[2] = reinterpret_cast<void *>(&UnlockRec);
-    fw->mLock.mVTable = gLockVt;
+    shape::VTableAt(&fw->mLock, 0) = const_cast<void **>(gLockVt);
     // The embedded COM object's RealShutdown (called by the framework's shutdown) records too.
     *reinterpret_cast<const void *const **>(fw->mCOM) = gComVt;
 }
@@ -881,17 +874,20 @@ DIFF_TEST(WinMain_RunFrameworkGuarded, kRunFrameworkGuarded)
 
 namespace {
 
-constexpr uint32_t kGZAppCtor = 0xc59f5a, kCommonImplCtor = 0xca4cb0, kStringEquals = 0x1c3cb0;
+constexpr uint32_t kStringEquals = 0x1c3cb0;
 constexpr uint32_t kIdSetCtor = 0x1c02fb, kInsertId = 0x1c04a4;
 constexpr uint32_t kSetEnabled = 0x1bd3d8, kSetNames = 0x1bd467, kSetFlag = 0x1bd48e, kSetLevel = 0x1baff8, kDebuggerPresent = 0x1bd019;
 constexpr uint32_t kIatSetFilter = 0xd9a1b4, kIatFreeLibrary = 0xd9a120;
 
+// The bytes as hex, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h).
 std::string Hex(const void *data, size_t n)
 {
+    std::vector<uint8_t> copy(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + n);
+    vtpair::ToGameWords(copy.data(), copy.size());
     std::string out;
     for (size_t i = 0; i < n; ++i) {
         char b[4];
-        std::snprintf(b, sizeof(b), "%02x", static_cast<const uint8_t *>(data)[i]);
+        std::snprintf(b, sizeof(b), "%02x", copy[i]);
         out += b;
     }
     return out;
@@ -903,59 +899,6 @@ std::string StringState(const std::string &s)
 }
 
 } // namespace
-
-DIFF_TEST(WinMain_cGZAppCtor, kGZAppCtor)
-{
-    std::mt19937 rng(0xc59f5a);
-    static const char *const kNames[] = {"", "The Sims 2", "exactly15chars!!", "exactly 15 char", "a considerably longer application name than fits in the small buffer"};
-    for (int run = 0; run < 300; ++run) {
-        uint32_t id = run % 3 == 0 ? 0x5afdaae5u : static_cast<uint32_t>(rng());
-        const char *name = kNames[rng() % 5];
-        std::string results[2];
-        for (int side = 0; side < 2; ++side) {
-            alignas(8) uint8_t raw[0x40];
-            std::memset(raw, 0xCD, sizeof(raw));
-            void *returned;
-            if (side == 0) returned = ctx.Original<void *(__thiscall *)(void *, uint32_t, const char *)>(kGZAppCtor)(raw, id, name);
-            else returned = reinterpret_cast<appbase::cGZApp *>(raw)->Construct(id, name);
-            auto *app = reinterpret_cast<appbase::cGZApp *>(raw);
-            // The first 0x20 bytes and the string's vtable, refcount and text.
-            results[side] = std::string(returned == raw ? "this " : "other ") + Hex(raw, 0x20) + " name " + Hex(raw + 0x20, 4) + " " + StringState(app->mName.mString) +
-                            " ref " + std::to_string(app->mName.mRefCount);
-            if (app->mName.mString.size() < 16) results[side] += " raw " + Hex(raw + 0x24, 0x18);
-            app->mName.Destruct();
-        }
-        ExpectSame(ctx, "cGZApp ctor", results[0], results[1]);
-    }
-}
-
-DIFF_TEST(WinMain_cTSAppCommonImplCtor, kCommonImplCtor)
-{
-    for (int run = 0; run < 100; ++run) {
-        std::string results[2];
-        for (int side = 0; side < 2; ++side) {
-            alignas(8) uint8_t raw[0x18 + 8];
-            std::memset(raw, 0xA0 + run, sizeof(raw));
-            void *returned;
-            if (side == 0) returned = ctx.Original<void *(__thiscall *)(void *)>(kCommonImplCtor)(raw);
-            else returned = reinterpret_cast<appbase::cTSAppCommonImpl *>(raw)->Construct();
-            auto *impl = reinterpret_cast<appbase::cTSAppCommonImpl *>(raw);
-            auto node = [](void *head) {
-                auto *p = static_cast<void **>(head);
-                char buf[200];
-                std::snprintf(buf, sizeof(buf), "left%d parent%d right%d flags %04x", p[0] == head, p[1] == head, p[2] == head, *reinterpret_cast<uint16_t *>(&p[3]));
-                return std::string(buf);
-            };
-            results[side] = std::string(returned == raw ? "this " : "other ") + "vt " + Hex(&impl->mVTable, 4) + " sizes " + std::to_string(impl->mSizeA) + "," + std::to_string(impl->mSizeB) +
-                            " w14 " + std::to_string(impl->mWord14) + " A:" + node(impl->mHeadA) + " B:" + node(impl->mHeadB) + " distinct " + std::to_string(impl->mHeadA != impl->mHeadB) +
-                            " tail " + Hex(raw + 0x18, 8) + " heap " + std::to_string(HeapValidate(GetProcessHeap(), 0, impl->mHeadA)) + std::to_string(HeapValidate(GetProcessHeap(), 0, impl->mHeadB)) +
-                            " sizeA " + std::to_string(HeapSize(GetProcessHeap(), 0, impl->mHeadA)) + " sizeB " + std::to_string(HeapSize(GetProcessHeap(), 0, impl->mHeadB));
-            ::operator delete(impl->mHeadA);
-            ::operator delete(impl->mHeadB);
-        }
-        ExpectSame(ctx, "cTSAppCommonImpl ctor", results[0], results[1]);
-    }
-}
 
 DIFF_TEST(WinMain_StringEqualsCString, kStringEquals)
 {
@@ -972,7 +915,7 @@ DIFF_TEST(WinMain_StringEqualsCString, kStringEquals)
         if (run % 17 == 0 && s.size() > 2) s[1] = '\0';                 // embedded NUL: only the C string's length counts
         if (run % 19 == 0) s.reserve(100);                              // heap storage for a short text
         uint8_t a = orig(&s, t.c_str());
-        uint8_t b = appbase::StringEqualsCString(&s, nullptr, t.c_str());
+        uint8_t b = appbase::AppBaseAdapters::StringEqualsCString(&s, nullptr, t.c_str());
         ++ctx.cases;
         if (a != b) ctx.Fail("string [%s] vs [%s]: %u/%u", s.c_str(), t.c_str(), a, b);
     }
@@ -1027,10 +970,10 @@ DIFF_TEST(WinMain_IdSet, kInsertId)
             auto *set = reinterpret_cast<std::set<uint32_t> *>(raw);
             void *returned;
             if (side == 0) returned = ctx.Original<void *(__thiscall *)(void *)>(kIdSetCtor)(raw);
-            else returned = appbase::ConstructIdSet(set, nullptr);
+            else returned = appbase::AppBaseAdapters::ConstructIdSet(set, nullptr);
             std::string s = std::string(returned == raw ? "this " : "other ") + TreeShape(*set) + "\n";
             for (uint32_t id : ids) {
-                uint8_t fresh = side == 0 ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(kInsertId)(raw, id) : appbase::InsertId(set, nullptr, id);
+                uint8_t fresh = side == 0 ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(kInsertId)(raw, id) : appbase::AppBaseAdapters::InsertId(set, nullptr, id);
                 s += std::to_string(fresh) + " " + TreeShape(*set) + "\n";
             }
             results[side] = s;
@@ -1073,7 +1016,7 @@ DIFF_TEST(WinMain_ReporterSetEnabled, kSetEnabled)
             raw[0x19b] = state;
             *reinterpret_cast<uint32_t *>(raw + 0x1a8) = previous;
             uint8_t r = side == 0 ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(kSetEnabled)(raw, arg)
-                                  : reinterpret_cast<appbase::cExceptionReporter *>(raw)->SetEnabled(arg);
+                                  : reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->SetEnabled(arg);
             std::string log = Joined();
             // The filter is an absolute address in the image: make the text comparable.
             char filter[16];
@@ -1092,7 +1035,7 @@ DIFF_TEST(WinMain_ReporterSmallSetters, kSetNames)
     for (int run = 0; run < 400; ++run) {
         const char *textA = kTexts[rng() % 4], *textB = kTexts[rng() % 4], *textFirst = kTexts[rng() % 4], *textSecond = kTexts[rng() % 4];
         uint8_t flag = static_cast<uint8_t>(rng());
-        uint32_t index = rng() % 8;
+        uint32_t index = rng() % 6; // the game's levels: the object has six (0x194..0x199)
         uint8_t level = static_cast<uint8_t>(rng());
         std::string results[2];
         for (int side = 0; side < 2; ++side) {
@@ -1106,13 +1049,13 @@ DIFF_TEST(WinMain_ReporterSmallSetters, kSetNames)
             second.Construct(textSecond);
             if (run % 7 == 0) first.mString = *a; // same text already there
             if (side == 0) ctx.Original<void(__thiscall *)(void *, const void *, const void *)>(kSetNames)(raw, &first, &second);
-            else reinterpret_cast<appbase::cExceptionReporter *>(raw)->SetNames(&first, &second);
+            else reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->SetNames(&first, &second);
             if (side == 0) {
                 ctx.Original<void(__thiscall *)(void *, uint8_t)>(kSetFlag)(raw, flag);
                 ctx.Original<void(__thiscall *)(void *, uint32_t, uint8_t)>(kSetLevel)(raw, index, level);
             } else {
-                reinterpret_cast<appbase::cExceptionReporter *>(raw)->SetFlag19a(flag);
-                reinterpret_cast<appbase::cExceptionReporter *>(raw)->SetLevel(index, level);
+                reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->SetExecuteHandler(flag);
+                reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->SetLevel(index, level);
             }
             results[side] = StringState(*a) + StringState(*b) + " bytes " + Hex(raw + 0x194, 0x10) + " rest " + Hex(raw, 0x24) + Hex(raw + 0x64, 0x130);
             a->~basic_string();

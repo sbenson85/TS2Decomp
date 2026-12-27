@@ -3,7 +3,7 @@
 // ResumeFrame 0x577810). The world is the fake of simantics_treesim.h; see there.
 #include "simantics_treesim_world.h"
 
-#include "hook/hooks.h" // MemberAddress only
+#include "shape.h" // MemberCode
 
 #include <windows.h>
 
@@ -37,7 +37,7 @@ void *FrameArg(World &w)
 DIFF_TEST(TreeSim_DoNodeAction, 0x5762d0)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, uint32_t);
-    auto original = ctx.Original<Fn>(0x5762d0);
+    auto original = SimSlot<Fn>(ctx, 0x5762d0);
     Stats st;
     auto setup = [](World &w, uint32_t seed) {
         std::mt19937 r(seed ^ 0xa5a5a5a5u);
@@ -50,7 +50,7 @@ DIFF_TEST(TreeSim_DoNodeAction, 0x5762d0)
         }
     };
     Compare(ctx, "DoNodeAction", 60000, setup, [&](World &w) { return original(Sim(w), FrameArg(w), 0); },
-            [&](World &w) { return Sim(w)->DoNodeAction(FrameArg(w), 0); }, st);
+            [&](World &w) { return cTSTreeSimAdapters::DoNodeAction(Sim(w), nullptr, static_cast<cTSTreeStackElem *>(FrameArg(w)), 0); }, st);
     Report("DoNodeAction", st);
 }
 
@@ -59,7 +59,7 @@ DIFF_TEST(TreeSim_DoNodeAction, 0x5762d0)
 DIFF_TEST(TreeSim_DoNodeActionRun, 0x5762d0)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, uint32_t);
-    auto original = ctx.Original<Fn>(0x5762d0);
+    auto original = SimSlot<Fn>(ctx, 0x5762d0);
     Stats st;
     auto setup = [](World &w, uint32_t seed) {
         std::mt19937 r(seed ^ 0x6d6d6d6du);
@@ -88,7 +88,7 @@ DIFF_TEST(TreeSim_DoNodeActionRun, 0x5762d0)
         return h;
     };
     Compare(ctx, "DoNodeActionRun", 40000, setup, [&](World &w) { return run(w, [&](void *f) { return original(Sim(w), f, 0); }); },
-            [&](World &w) { return run(w, [&](void *f) { return Sim(w)->DoNodeAction(f, 0); }); }, st);
+            [&](World &w) { return run(w, [&](void *f) { return cTSTreeSimAdapters::DoNodeAction(Sim(w), nullptr, static_cast<cTSTreeStackElem *>(f), 0); }); }, st);
     Report("DoNodeActionRun", st);
 }
 
@@ -140,12 +140,12 @@ void __fastcall RecordStub(void *self, void *, uint32_t flags, uint32_t cache, u
 DIFF_TEST(TreeSim_DoNodeActionReplay, 0x576e70)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, uint32_t);
-    auto original = ctx.Original<Fn>(0x5762d0);
+    auto original = SimSlot<Fn>(ctx, 0x5762d0);
     ImagePatch patchReplay(ctx, 0x576e70, reinterpret_cast<void *>(&ReplayStub));
     ImagePatch patchRecord(ctx, 0x575ed0, reinterpret_cast<void *>(&RecordStub));
     // Our own record/replay functions get the same stubs, so both sides of the comparison see the scripted answers.
-    ImagePatch patchOurReplay(static_cast<uint8_t *>(MemberAddress(&cTSTreeSim::ReplayResult)), reinterpret_cast<void *>(&ReplayStub));
-    ImagePatch patchOurRecord(static_cast<uint8_t *>(MemberAddress(&cTSTreeSim::RecordResult)), reinterpret_cast<void *>(&RecordStub));
+    ImagePatch patchOurReplay(static_cast<uint8_t *>(shape::MemberCode(&cTSTreeSim::ReplayResult)), reinterpret_cast<void *>(&ReplayStub));
+    ImagePatch patchOurRecord(static_cast<uint8_t *>(shape::MemberCode(&cTSTreeSim::RecordResult)), reinterpret_cast<void *>(&RecordStub));
     Stats st;
     auto setup = [](World &w, uint32_t seed) {
         std::mt19937 r(seed ^ 0x2468ace1u);
@@ -172,6 +172,6 @@ DIFF_TEST(TreeSim_DoNodeActionReplay, 0x576e70)
         return h;
     };
     Compare(ctx, "DoNodeActionReplay", 40000, setup, [&](World &w) { return run(w, [&](void *f) { return original(Sim(w), f, 0); }); },
-            [&](World &w) { return run(w, [&](void *f) { return Sim(w)->DoNodeAction(f, 0); }); }, st);
+            [&](World &w) { return run(w, [&](void *f) { return cTSTreeSimAdapters::DoNodeAction(Sim(w), nullptr, static_cast<cTSTreeStackElem *>(f), 0); }); }, st);
     Report("DoNodeActionReplay", st);
 }

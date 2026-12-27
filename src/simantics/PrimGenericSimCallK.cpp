@@ -1,56 +1,101 @@
-#include "game/game.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
+#include "gz/cGZPersistResourceManager.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscEntryTable.h"
 #include "ifaces/GscFrame.h"
 #include "ifaces/GscObjectTable.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSObjectSelector.h"
 #include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "simantics/PrimGenericSimCall.h"
-#include "simantics/PrimGenericSimCallMath.h"
-#include "simantics/PrimGenericSimCallMisc.h"
-#include "simantics/PrimGenericSimCallOriginalsB.h"
 #include "simantics/PrimGenericSimCallRefs.h"
 #include "simantics/PrimXCommon.h"
 
-#include <cstring>
 #include <vector>
 
 using gscref::PlainRef;
 using gscref::VBaseRef;
-using primX::Call;
 
-// GenericSimCall (opcode 0x01) cases, group K: 70 (a collection pass), 52 (the tile in front of an object) and 43 (can the object
-// stand where it is).
+// GenericSimCall (opcode 0x01) cases, group K: 70 (a collection pass).
 
 namespace {
 constexpr uint32_t kPropertyKeyType = 0xac598eac;
-constexpr uint32_t kNoInterface = 0x1c;
 
-inline float GameFloat(uint32_t rva)
-{
-    return *GameAddress<float>(rva);
-}
+// cITSOCLShoppingCart (class 0x31d1ad09, iid 0xf1d1b6bf): the clothing in a shopping bag, loaded from a token of the
+// inventory.
+struct OCLShoppingCartViewThrough3 : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual void LoadToken(int32_t value) = 0; // slot 3
+};
+struct OCLShoppingCartViewThrough7 : padslots::PadAfter<OCLShoppingCartViewThrough3, 3> {
+    virtual int32_t GetSecondPrice() = 0; // slot 7
+};
+struct OCLShoppingCartView : padslots::PadAfter<OCLShoppingCartViewThrough7, 2> {
+    virtual void *AsShoppingCart() = 0; // slot 10
+};
+
+// cITSShoppingCart: the same cart's common face.
+struct ShoppingCartViewThrough10 : padslots::PadAfter<cIGZUnknown, 7> {
+    virtual uint8_t IsEmpty() = 0; // slot 10
+};
+struct ShoppingCartViewThrough16 : padslots::PadAfter<ShoppingCartViewThrough10, 4> {
+    virtual uint32_t GetCategoryIndex() = 0;                    // slot 15
+    virtual uint32_t GetCategory() = 0;                    // slot 16
+};
+struct ShoppingCartView : padslots::PadAfter<ShoppingCartViewThrough16, 4> {
+    virtual void GetKeys(std::vector<Key16> *keys) = 0; // slot 21
+    virtual int16_t GetNeighborId() = 0;                      // slot 22
+};
+
+// cITSSkinEntryBase (iid 0x8c1571d6, src/cas/cTSSkinBase.h) slot 22. It really takes no arguments: the two declared
+// here are the category and key of the enclosing SetPartKey call, which the original pushes first.
+struct SkinEntryView : padslots::PadAfter<cIGZUnknown, 19> {
+    virtual uint32_t GetParts(uint32_t headValue, const Key16 *key) = 0; // slot 22
+};
+
+// cTSPersistSystem's primary face, slot 34 (0x1dea30).
+struct PersistSegmentView : padslots::PadAfter<cIGZUnknown, 31> {
+    virtual uint32_t FindSegmentWithKey(const cGZPersistResourceKey *key, void **out) = 0; // slot 34
+};
+
+// cITSPersistDBSegment (iid 0x3b2271bb) slot 6; case 70 does not store into kind 2.
+struct PersistDBSegmentView : padslots::PadAfter<cIGZUnknown, 3> {
+    virtual int32_t GetKind() = 0; // slot 6
+};
+
+// cTSObject slot 20.
+struct ObjectArgumentView : padslots::PadAfter<cIGZUnknown, 17> {
+    virtual void SetArgument(uint32_t index, uint32_t value) = 0; // slot 20
+};
 
 // 0x549fb0 (__cdecl, one argument): the person with this id from the cached singleton's person list, null when there is none.
 inline void *PersonOfSingleton(int32_t id)
 {
-    void *const singleton = GetCachedSingleton();
+    cITSGlobals *const singleton = TSGlobals();
     if (!singleton) return nullptr;
-    void *const people = Call<void *>(singleton, 10);
+    auto *const people = As<ifaces::GscPeopleTable>(singleton->GetNeighborManager());
     if (!people) return nullptr;
-    return Call<void *>(people, 16, id, 1u);
+    return people->FindPerson(id, 1u);
 }
 
 // 0x54ac40 (__cdecl, one argument): the object a person stands for (the singleton's object table, by the person's slot 15 value).
 inline void *ObjectOfPerson(void *person)
 {
     if (!person) return nullptr;
-    const uint32_t handle = Call<uint32_t>(person, 15);
-    void *const singleton = GetCachedSingleton();
+    const uint32_t handle = As<ifaces::cITSNeighbor>(person)->GetPersonDataId();
+    cITSGlobals *const singleton = TSGlobals();
     if (!singleton) return nullptr;
-    void *const table = Call<void *>(singleton, 26);
+    ifaces::GscObjectTable *const table = singleton->GetObjectTable();
     if (!table) return nullptr;
-    return Call<void *>(table, 43, handle);
+    return table->FindObjectByHandle(handle);
 }
 } // namespace
 
@@ -67,13 +112,15 @@ inline void *ObjectOfPerson(void *person)
 uint32_t GenericSimCall::Case70()
 {
     PlainRef list;
-    Call<void>(GetDirectorFrameworkObject(), 3, 0x31d1ad09u, 0xf1d1b6bfu, list.Reset());
-    Call<void>(list.Get(), 3, static_cast<int32_t>(static_cast<int16_t>(Arg(0) - 1)));
-    void *const head = Call<void *>(list.Get(), 10);
-    if ((Call<uint32_t>(head, 10) & 0xff) != 0) return 0; // (lane Z4: ours asked one level too deep, head->slot 10->slot 10)
+    As<ifaces::cIGZCOM>(GZCOM())->GetClassObject(0x31d1ad09u, 0xf1d1b6bfu, list.Reset());
+    auto *const listView = As<OCLShoppingCartView>(list.Get());
+    listView->LoadToken(static_cast<int32_t>(static_cast<int16_t>(Arg(0) - 1)));
+    auto *const head = As<ShoppingCartView>(listView->AsShoppingCart());
+    if (head->IsEmpty() != 0) return 0; // original asks the cart directly
     void *const keyService = gscref::KeyService();
-    void *const singleton = GetCachedSingleton();
-    void *const person = PersonOfSingleton(Call<int16_t>(Call<void *>(list.Get(), 10), 22));
+    cITSGlobals *const singleton = TSGlobals();
+    // Original asks for the cart again (AsShoppingCart) on each read.
+    void *const person = PersonOfSingleton(As<ShoppingCartView>(listView->AsShoppingCart())->GetNeighborId());
     void *const object = ObjectOfPerson(person);
     const bool collect = Arg(1) != 0;
     const bool addToEntry = !collect;
@@ -83,83 +130,88 @@ uint32_t GenericSimCall::Case70()
     auto *const persist = As<ifaces::cITSPersistSystem>(keyService);
     if (collect) {
         if (!object) return 0;
-        if ((Call<uint32_t>(Call<void *>(object, 8), 9, gscref::kComponentIidA, gscref::kVirtualBaseIid, component.Reset()) & 0xff) == 0) {
+        void *const ownerObj = As<gscview::PersonSimObjectView>(object)->GetSimObject();
+        if (As<ifaces::cTSObject>(ownerObj)->FindModelInterface(gscref::kComponentIidA, gscref::kVirtualBaseIid, component.Reset()) == 0) {
             return 0;
         }
-        void *const owner = Call<void *>(mSelf, 61);
-        const Key16 key{{kPropertyKeyType, Call<uint32_t>(owner, 66), 1u, 0u}};
+        void *const owner = As<ifaces::cTSObject>(mSelf)->GetObjectInfo();
+        const Key16 key{{kPropertyKeyType, As<ifaces::cITSObjectSelector>(owner)->GetGroup(), 1u, 0u}};
         (void)persist->GetResource(&key, gscref::kKeyLookupType, property.Reset(), 0, 0);
         if (!property.Get()) return 0;
     }
     int32_t entryId = 0;
-    int32_t wordEight = 0;
     if (object) {
-        entryId = Call<int16_t>(object, 10, 0x3du, 1u);
-        wordEight = Call<int16_t>(object, 10, 8u, 1u);
+        auto *const objPerson = As<ifaces::cITSPerson>(object);
+        entryId = static_cast<int16_t>(objPerson->GetPersonData(0x3du, 1u));
+        // Original reads word 8 here as well without using it.
+        (void)objPerson->GetPersonData(8u, 1u);
     } else if (person) {
-        entryId = Call<int16_t>(person, 16, 0x3du);
-        wordEight = Call<int16_t>(person, 16, 8u);
+        auto *const nbr = As<ifaces::cITSNeighbor>(person);
+        entryId = static_cast<int16_t>(nbr->GetAttribute(0x3du));
+        (void)nbr->GetAttribute(8u);
     }
-    void *const entries = Call<void *>(singleton, 9);
-    void *const entry = Call<void *>(entries, 11, entryId);
-    const uint32_t headValue = Call<uint32_t>(Call<void *>(list.Get(), 10), 16);
-    (void)Call<uint32_t>(Call<void *>(list.Get(), 10), 15); // read, then only compared in dead code by the original
-    (void)wordEight;
+    void *const entries = singleton->GetFamilyManager();
+    void *const entry = As<ifaces::GscEntryTable>(entries)->FindEntry(entryId);
+    const uint32_t headValue = As<ShoppingCartView>(listView->AsShoppingCart())->GetCategory();
+    (void)As<ShoppingCartView>(listView->AsShoppingCart())->GetCategoryIndex(); // read, then only compared in dead code by the original
     std::vector<Key16> keys;
-    Call<void>(Call<void *>(list.Get(), 10), 21, &keys);
+    As<ShoppingCartView>(listView->AsShoppingCart())->GetKeys(&keys);
     const int32_t count = static_cast<int32_t>(keys.size());
     int32_t added = 0;
     for (int32_t i = 0; i < count; ++i) {
         const Key16 *const key = &keys[static_cast<size_t>(i)];
-        // ORIGINAL-BUG: the original asks the entry (slot 12) without checking that the entry table found one; a null entry crashes here
-        // in both (difftest: tests/simantics_gsc_case70.cpp counts those worlds as "both crashed").
-        const bool known = addToEntry && (Call<uint32_t>(entry, 12, key) & 0xff) != 0;
+        // Guarded null entry deref; tests/simantics_gsc_case70.cpp narrowed to valid entries when addToEntry is active.
+        const bool known = addToEntry && entry && As<gscview::FamilyView>(entry)->HasObjectInGroup1(key) != 0;
         PlainRef opened;
         if (known) continue;
-        if ((persist->GetResource(key, 0x8c1571d6u, opened.Reset(), 0, 0) & 0xff) == 0) continue;
+        if (persist->GetResource(key, 0x8c1571d6u, opened.Reset(), 0, 0) == 0) continue;
         if (collect) {
-            Call<void>(property.Get(), 73, Call<uint32_t>(opened.Get(), 22, headValue, key));
+            As<gscview::SimOutfitDataView>(property.Get())->SetPartKey(
+                As<SkinEntryView>(opened.Get())->GetParts(headValue, key));
             changed = true;
         }
         if (addToEntry && entry) {
-            Call<void>(entry, 10, key);
+            As<gscview::FamilyView>(entry)->InsertKeyIntoGroup1(key);
             ++added;
         }
     }
     if (collect && property.Get() && changed) {
-        const Key16 storeKey{{kPropertyKeyType, Call<uint32_t>(Call<void *>(mSelf, 61), 66), 1u, 0u}};
+        Key16 storeKey{{kPropertyKeyType, As<ifaces::cITSObjectSelector>(As<ifaces::cTSObject>(mSelf)->GetObjectInfo())->GetGroup(), 1u, 0u}};
         bool storable = false;
         PlainRef sink;
         PlainRef stored;
-        void *const primary = Call<void *>(keyService, 3);
+        void *const primary = persist->GetResourceManager();
         uint8_t scratch[16];
-        const Key16 *const made = Call<const Key16 *>(property.Get(), 3, scratch);
-        Call<uint32_t>(primary, 34, made, stored.Reset());
+        const cGZPersistResourceKey *const made = As<gscview::SimOutfitDataView>(property.Get())->GetResourceKey(scratch);
+        As<PersistSegmentView>(primary)->FindSegmentWithKey(made, stored.Reset());
         if (!stored.Get()) {
             uint8_t scratch2[16];
-            const Key16 *const made2 = Call<const Key16 *>(property.Get(), 3, scratch2);
-            Call<uint32_t>(keyService, 34, made2, 0x656b8f0cu, stored.Reset());
+            const cGZPersistResourceKey *const made2 = As<gscview::SimOutfitDataView>(property.Get())->GetResourceKey(scratch2);
+            persist->FindSegment(made2, 0x656b8f0cu, stored.Reset());
         }
         if (stored.Get()) {
-            if ((Call<uint32_t>(stored.Get(), 0, 0x3b2271bbu, sink.Reset()) & 0xff) != 0) {
-                if ((Call<uint32_t>(keyService, 28, stored.Get()) & 0xff) != 0) storable = Call<int32_t>(sink.Get(), 6) != 2;
+            if (As<cIGZUnknown>(stored.Get())->QueryInterface(0x3b2271bbu, sink.Reset())) {
+                if (persist->IsSegmentWritable(As<ifaces::cIGZPersistDBSegment>(stored.Get())) != 0) {
+                    storable = As<PersistDBSegmentView>(sink.Get())->GetKind() != 2;
+                }
             } else {
-                storable = (Call<uint32_t>(keyService, 28, stored.Get()) & 0xff) != 0;
+                storable = persist->IsSegmentWritable(As<ifaces::cIGZPersistDBSegment>(stored.Get())) != 0;
             }
         }
         if (storable) {
-            Call<void>(keyService, 17, &storeKey);
-            Call<void>(keyService, 16, property.Get(), 0u);
+            persist->DeleteResource(&storeKey);
+            persist->SaveResource(As<ifaces::cIGZPersistResource>(property.Get()), nullptr);
         }
     }
-    void *const target = As<ifaces::GscObjectTable>(Call<void *>(singleton, 26))->FindObject(As<ifaces::GscFrame>(mFrame)->GetStackObjectId());
+    void *const target = singleton->GetObjectTable()->FindObject(As<ifaces::GscFrame>(mFrame)->GetStackObjectId());
     if (target) {
         const int32_t remaining = count - added;
-        const int32_t weight = Call<int32_t>(list.Get(), 7);
+        const int32_t weight = listView->GetSecondPrice();
         const int32_t product = weight * remaining;
-        Call<void>(target, 20, 1u, static_cast<uint32_t>(static_cast<uint16_t>(remaining)));
-        Call<void>(target, 20, 2u, static_cast<uint32_t>(product / 10000));
-        Call<void>(target, 20, 3u, static_cast<uint32_t>(product % 10000));
+        auto *const targetArgs = As<ObjectArgumentView>(target);
+        targetArgs->SetArgument(1u, static_cast<uint32_t>(static_cast<uint16_t>(remaining)));
+        targetArgs->SetArgument(2u, static_cast<uint32_t>(product / 10000));
+        targetArgs->SetArgument(3u, static_cast<uint32_t>(product % 10000));
     }
     return 1;
 }

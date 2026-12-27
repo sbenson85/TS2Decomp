@@ -116,7 +116,7 @@ void CheckRate(difftest::Context &ctx, const char *name, unsigned trues, unsigne
 // A frame of junk words (flags as any of the combinations the inverse tests, matrices of noise or rotation-like).
 void JunkFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
-    f.mUnknown0 = rng() % 8 ? (rng() & 0x1f) : rng();
+    f.mFlags = rng() % 8 ? (rng() & 0x1f) : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     if (rng() % 3 == 0) {
         const float c = Num(rng), s = Num(rng), k = rng() % 2 ? 1.0f : Num(rng);
@@ -131,11 +131,11 @@ void SensibleFrame(AffineTransform3 &f, std::mt19937 &rng, bool lattice)
 {
     const float identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::memcpy(f.mMatrix, identity, sizeof(identity));
-    f.mUnknown0 = 0;
+    f.mFlags = 0;
     for (float &o : f.mOffset) o = lattice ? float(int(rng() % 5) - 2) : Unit(rng) * 2.0f;
     const unsigned variant = lattice ? 0 : rng() % 8;
     if (variant == 1 || variant == 2) {
-        f.mUnknown0 = 2;
+        f.mFlags = 2;
         float x = Unit(rng), y = Unit(rng), z = Unit(rng);
         const float n = std::sqrt(x * x + y * y + z * z);
         if (n < 0.01f) {
@@ -156,11 +156,11 @@ void SensibleFrame(AffineTransform3 &f, std::mt19937 &rng, bool lattice)
                             2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
         std::memcpy(f.mMatrix, r, sizeof(r));
     } else if (variant == 3) {
-        f.mUnknown0 = 6;
+        f.mFlags = 6;
         const float k = 0.5f + float(rng() % 3000) / 1000.0f;
         for (unsigned i = 0; i < 9; ++i) f.mMatrix[i] = i % 4 == 0 ? k : 0.0f;
     } else if (variant == 4) {
-        f.mUnknown0 = 0x10;
+        f.mFlags = 0x10;
         for (unsigned i = 0; i < 9; ++i) f.mMatrix[i] = (i % 4 == 0 ? 1.0f : 0.0f) + Unit(rng) * 0.4f;
     }
 }
@@ -257,13 +257,13 @@ DIFF_TEST(CompGeomSeparating_Frames, 0x19cca0)
                 ++ctx.cases;
                 if (!SameBytes(c[0], c[1]) || r[0] != &c[0].a || r[1] != &c[1].a) {
                     ctx.Fail("Invert case %u (flags %08x) differs: offset %08x %08x %08x / %08x %08x %08x", i,
-                             c[0].a.mUnknown0, Bits(c[0].a.mOffset[0]), Bits(c[0].a.mOffset[1]), Bits(c[0].a.mOffset[2]),
+                             c[0].a.mFlags, Bits(c[0].a.mOffset[0]), Bits(c[0].a.mOffset[1]), Bits(c[0].a.mOffset[2]),
                              Bits(c[1].a.mOffset[0]), Bits(c[1].a.mOffset[1]), Bits(c[1].a.mOffset[2]));
                     ++failures;
                 }
                 for (unsigned s = 0; s < 2; ++s) r[s] = comp[s](&c[s].a, &c[s].b);
                 if (!SameBytes(c[0], c[1]) || r[0] != &c[0].a || r[1] != &c[1].a) {
-                    ctx.Fail("Compose case %u (flags %08x %08x) differs", i, c[0].a.mUnknown0, c[0].b.mUnknown0);
+                    ctx.Fail("Compose case %u (flags %08x %08x) differs", i, c[0].a.mFlags, c[0].b.mFlags);
                     ++failures;
                 }
             }
@@ -298,8 +298,8 @@ DIFF_TEST(CompGeomSeparating_Frames, 0x19cca0)
                 if (std::memcmp(buffer[0], buffer[1], sizeof(buffer[0])) != 0) {
                     unsigned first = 0;
                     while (buffer[0][first] == buffer[1][first]) ++first;
-                    ctx.Fail("Build case %u (flags %08x %08x): context differs at byte 0x%x", i, in.a.mUnknown0,
-                             in.b.mUnknown0, first);
+                    ctx.Fail("Build case %u (flags %08x %08x): context differs at byte 0x%x", i, in.a.mFlags,
+                             in.b.mFlags, first);
                     ++failures;
                 }
             }

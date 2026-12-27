@@ -30,7 +30,7 @@ public:
     virtual ~cTSPersistResourceFactoryFamilyRelationshipArray();          // slot 7: scalar deleting destructor 0x4f2170 (ret 4)
     cTSPersistResourceFactoryFamilyRelationshipArray(const cTSPersistResourceFactoryFamilyRelationshipArray &) = delete;
     cTSPersistResourceFactoryFamilyRelationshipArray &operator=(const cTSPersistResourceFactoryFamilyRelationshipArray &) = delete;
-    static cTSPersistResourceFactoryFamilyRelationshipArray *Create(); // 0x4f2740 (cdecl): new 8, null on failure
+    static cTSPersistResourceFactoryFamilyRelationshipArray *Create(); // 0x4f2740 (cdecl): new 8 (the original's null test is moot: new throws)
 
     bool QueryInterface(uint32_t riid, void **out) override; // slot 0, folded 0x1ee250 (ret 8): 1 and kFactoryId give this
     uint32_t AddRef() override;                              // slot 1, folded 0x148fb0

@@ -2,6 +2,7 @@
 // the same sequences. Each side's registry is torn down by the other's code, so the two agree on the layout as well.
 #include "code_patch.h"
 #include "difftest.h"
+#include <bit>
 #include "shape.h"
 
 #include "ts/cTSEffectsExtension.h"
@@ -51,7 +52,7 @@ std::string Picture(Side &side)
         order.push_back(record);
         const auto object = static_cast<Counted *>(record->instance);
         std::snprintf(line, sizeof(line), "[%s|%s|%x|%x|%d|%u|%u|%u|%u|%d]\n", record->firstText.c_str(), record->secondText.c_str(),
-                      record->hashValue, record->unknown24, record->previous == before, record->unknown44,
+                      record->hashValue, record->firstRefCount, record->previous == before, record->secondRefCount,
                       object ? uint32_t(object - side.objects) : 99u, record->kind, uint32_t(record->flag),
                       record->firstTextVTable == record->nameProviderVTable);
         out += line;
@@ -63,7 +64,7 @@ std::string Picture(Side &side)
             if (order[i] == word) return int(i);
         return -2;
     };
-    std::snprintf(line, sizeof(line), "%u %x %u %u %u %d\n", registry->count, registry->unknown0, registry->bucketMask, registry->bucketCount,
+    std::snprintf(line, sizeof(line), "%u %x %u %u %u %d\n", registry->count, std::bit_cast<uint32_t>(registry->maxLoadFactor), registry->bucketMask, registry->bucketCount,
                   uint32_t(static_cast<void **>(registry->bucketEnd) - static_cast<void **>(registry->buckets)),
                   int(static_cast<void **>(registry->bucketCapacityEnd) - static_cast<void **>(registry->buckets)));
     out += line;
@@ -100,8 +101,8 @@ DIFF_TEST(EffectsRegistry_Insert, 0xcc4e30)
         auto *sides = new Side[2]();
         const float load = kLoads[seed % 4];
         for (int s = 0; s < 2; ++s) {
-            sides[s].Extension()->Construct(1);
-            std::memcpy(&sides[s].Registry()->unknown0, &load, 4);
+            ::new (sides[s].Extension()) cTSEffectsExtension;
+            sides[s].Registry()->maxLoadFactor = load;
         }
         const uint32_t length = seed % 8 == 7 ? 300 + r() % 300 : r() % 40;
         for (uint32_t step = 0; step < length; ++step) {

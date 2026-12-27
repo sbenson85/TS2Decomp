@@ -1,22 +1,68 @@
 // nTSSG::cTSSGSystem: the per-frame update (lane JD; slot 17). See src/sg/cTSSGSystem.h.
 #include "sg/DetailObject.h"
 #include "sg/cTSSGSystem.h"
+#include "world/WorldHeights.h"
+#include "sg/cTSSGSystemRefs.h"
 
 #include "compgeom/CompGeom.h"
 #include "compgeom/Rigid.h"
-#include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cFileParser.h"
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
+#include "gz/cIBaseParser.h"
 #include "gz/cIGZPropertySet.h"
+#include "ifaces/cILotImposterDisplay.h"
+#include "ifaces/cINHoodAutomata.h"
+#include "ifaces/cINHoodOccupantManager.h"
+#include "ifaces/cITSConfigurationChangeManager.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectAssetCollector.h"
+#include "ifaces/cITSWeatherInfo.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSSimulator.h"
 #include "misc/UtilitiesE.h"
+#include "rz/ServiceGetters.h" // GetCachedEffectsManager (0xb39000)
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
+#include "sg/SGLightInterfaces.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGUtilities.h"
+#include "sg/cAwningManager.h"
+#include "sg/cCurvedPoolManager.h"
+#include "sg/cDisplayListCensorRenderStrategy.h"
+#include "sg/cFenceManager.h"
+#include "sg/cFloorManager.h"
+#include "sg/cIAnimManager.h"
+#include "sg/cIAnimTimer.h"
+#include "sg/cIDisplayList.h"
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cIViewerRefNode.h"
+#include "sg/cLODLevels.h"
+#include "sg/cLightMapManager.h"
+#include "sg/cLightRigManager.h"
+#include "sg/cLightingManager.h"
+#include "sg/cMaterialDefinition.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cNHoodTerrain.h"
+#include "sg/cObject.h"
+#include "sg/cObjectModule.h"
+#include "sg/cPoolManager.h"
+#include "sg/cRugManager.h"
+#include "sg/cSceneGraphSystem.h"
+#include "sg/cSceneManager.h"
+#include "sg/cShadowManager.h"
+#include "sg/cTSCameraGenericController.h"
+#include "sg/cTerrain.h"
+#include "sg/cTerrainCutoutObjectManager.h"
+#include "sg/cTerrainSnowManager.h"
+#include "sg/cViewerRefNodeImpl.h"
+#include "sg/cWallManager.h"
 #include "simantics/SimGeometry.h"
+#include "ts/cTSEffectsManager.h"
 
 #include <cmath>
 #include <cstring>
@@ -24,18 +70,7 @@
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
-
-// A virtual base of an object built with virtual inheritance: the virtual-base table pointer at +vbptr, entry `entry`.
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
+using nTSSG::VirtualBase;
 
 // A tick or counter that has not been set.
 constexpr int32_t kNoTick = int32_t(0x80000100);
@@ -44,76 +79,63 @@ constexpr uint32_t kStatBuckets = 10;
 constexpr int32_t kStatBucketTicks = 1000;
 // Simulation time running backwards by more than this many ticks resets the reference.
 constexpr int32_t kSimRewind = 10000;
-// GetCachedSlot23's slot 5 for a lot.
+// GetGameStateController's slot 5 for a lot.
 constexpr uint32_t kLotWorld = 0x0bea28c2;
 
-// Game constants (read at run time): 0.001 as a float and as a double, the clock's wrap (3600 seconds), pi, 1, 0.5.
-constexpr uint32_t kMilliF = 0xda20dc;
-constexpr uint32_t kMilliD = 0xdaf070;
-constexpr uint32_t kClockWrap = 0xdaf078;
-constexpr uint32_t kPi = 0xda77d8;
-constexpr uint32_t kOne = 0xd9c698;
-constexpr uint32_t kHalf32 = 0xd9c694;
-constexpr uint32_t kHalf = 0xda1870;
-float ConstF(uint32_t rva) { return *GameAddress<const float>(rva); }
-double ConstD(uint32_t rva) { return *GameAddress<const double>(rva); }
+// Game constants (byte-verified against unpacked image).
+constexpr float kMilliF = 0.001f;             // 0xda20dc (0x3a83126f)
+constexpr double kMilliD = 0.001;             // 0xdaf070 (0x3f50624dd2f1a9fc)
+constexpr float kClockWrap = 3600.0f;         // 0xdaf078 (0x45610000)
+constexpr float kPi = 3.14159274f;            // 0xda77d8 (0x40490fdb)
+constexpr float kOne = 1.0f;                  // 0xd9c698 (0x3f800000)
+constexpr float kHalf32 = 0.5f;               // 0xd9c694 (0x3f000000)
+constexpr double kHalf = 0.5;                 // 0xda1870 (0x3fe0000000000000)
 
-// Game text: the settings' shader switch, the object fade properties.
-constexpr uint32_t kReparseShaders = 0xdae768;
-constexpr uint32_t kFadeDistance = 0xdae830;
-constexpr uint32_t kFadeFalloff = 0xdae844;
-constexpr uint32_t kFadeAllObjects = 0xdae858;
-constexpr uint32_t kFadeCineCam = 0xdae870;
+// Game text (byte-verified against unpacked image): the settings' shader switch, the object fade properties.
+constexpr char kReparseShaders[] = "reparseShaders";           // 0xdae768
+constexpr char kFadeDistance[] = "objectFadeDistance";         // 0xdae830
+constexpr char kFadeFalloff[] = "objectFadeFalloff";           // 0xdae844
+constexpr char kFadeAllObjects[] = "objectFadeAllObjects";     // 0xdae858
+constexpr char kFadeCineCam[] = "objectFadeCineCam";           // 0xdae870
 
-// The settings service's property set (GetServiceObject slot 5 with these ids): slot 9 reads a property into an any,
-// slot 3 sets one.
+// The settings service's property set (RZFramework slot 5 with these ids).
 constexpr uint32_t kSettingsClass = 0x0ac1887e;
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr int kSettingsGet = 9;
-constexpr int kSettingsSet = 3;
-
-// The global the detail object's slot 43 value goes to every frame.
-constexpr uint32_t kDetailLevelCell = 0xff81d8;
 
 // Callees nobody has replaced yet.
-void RestartWatch(cRZStopwatch *watch) { OriginalFunction<void(__thiscall *)(cRZStopwatch *), 0x1c95ec>()(watch); }
-void *LiveHousehold() { return OriginalFunction<void *(__cdecl *)(), 0x20df9a>()(); }
-void *DetailObject() { return nGZSceneGraph::GetDetailObject(); }
-void *CarManager() { return OriginalFunction<void *(__cdecl *)(), 0xb39000>()(); }
-uint8_t IsNight(void *time) { return OriginalFunction<uint8_t(__cdecl *)(void *), 0x7e2180>()(time); }
-void RefreshNhoodShaders() { OriginalFunction<void(__cdecl *)(), 0x24b870>()(); }
-
-void ReleaseRef(void *object) { Call<2>(object); }
+ifaces::cTSSimulator *LiveHousehold() { return As<ifaces::cTSSimulator>(GetCachedSimulator()); }
+nGZSceneGraph::cIDisplayList *DetailObject() { return As<nGZSceneGraph::cIDisplayList>(nGZSceneGraph::GetDetailObject()); }
+cITSEffectsManager *CarManager() { return static_cast<cITSEffectsManager *>(GetCachedEffectsManager()); }
+uint8_t IsNight(void *time) { return worldheights::IsPointOutside(static_cast<const float *>(time)) ? 1 : 0; }
 
 // A reference AddRef'd when taken and released when it goes (null allowed).
-struct CountedRef {
-    void *p;
-    explicit CountedRef(void *object) : p(object)
+template <class T> struct ScopedAddRef {
+    T *p;
+    explicit ScopedAddRef(T *object) : p(object)
     {
-        if (p) Call<1>(p);
+        if (p) As<cIGZUnknown>(p)->AddRef();
     }
-    CountedRef(const CountedRef &) = delete;
-    CountedRef &operator=(const CountedRef &) = delete;
-    ~CountedRef()
+    ScopedAddRef(const ScopedAddRef &) = delete;
+    ScopedAddRef &operator=(const ScopedAddRef &) = delete;
+    ~ScopedAddRef()
     {
-        if (p) ReleaseRef(p);
+        if (p) As<cIGZUnknown>(p)->Release();
     }
 };
 
 // A stopwatch count in milliseconds as seconds, the way the original converts it (unsigned to double, to float, times
 // the float 0.001).
-float Seconds(uint32_t milliseconds) { return static_cast<float>(static_cast<double>(milliseconds)) * ConstF(kMilliF); }
+float Seconds(uint32_t milliseconds) { return static_cast<float>(static_cast<double>(milliseconds)) * kMilliF; }
 
-
-// The forward axis the camera's rotation turns (a game global, three floats).
-constexpr uint32_t kForwardAxis = 0xff78f4;
-// Game constants: the share of an actor's height cut from its top and from its bottom (the head and the feet), the share
-// of the bounds' half-diagonal that counts.
-constexpr uint32_t kTopCut = 0xdaf068;
-constexpr uint32_t kBottomCut = 0xdadf5c;
-constexpr uint32_t kRadiusShare = 0xdaf06c;
+// The forward axis the camera's rotation turns (0xff78f4, .data, only read by original at 0x24817d and 0x24662a: {0, 1, 0}).
+constexpr float kForwardAxis[3] = {0.0f, 1.0f, 0.0f};
+// Game constants (byte-verified against unpacked image): the share of an actor's height cut from its top and from its
+// bottom (the head and the feet), the share of the bounds' half-diagonal that counts.
+constexpr float kTopCut = 0.05f;       // 0xdaf068 (0x3d4ccccd)
+constexpr float kBottomCut = 0.3f;     // 0xdadf5c (0x3e99999a)
+constexpr float kRadiusShare = 0.6f;   // 0xdaf06c (0x3f19999a)
 // An actor whose trimmed bounds' half-diagonal is under this counts only when its slot 120 object's slot 98 is this kind.
-constexpr uint32_t kSmallActorKind = 2;
+constexpr int32_t kSmallActorKind = 2;
 // The bounds query's skip flag (0xae7d00: children with flag 15 are left out).
 constexpr int32_t kBoundsFlags = 0xf;
 
@@ -128,10 +150,9 @@ void Empty(float *box)
     for (int i = 0; i < 3; ++i) box[i] = std::numeric_limits<float>::max(), box[i + 3] = -std::numeric_limits<float>::max();
 }
 
-void ActorBounds(Box *box, void *scene, void *actor)
+void ActorBounds(Box *box, nGZSceneGraph::cICompositionTreeNode *scene, void *actor)
 {
-    nGZSceneGraph::GrowByShapeBounds(reinterpret_cast<float *>(box), kBoundsFlags,
-                                     static_cast<nGZSceneGraph::cICompositionTreeNode *>(scene),
+    nGZSceneGraph::GrowByShapeBounds(reinterpret_cast<float *>(box), kBoundsFlags, scene,
                                      static_cast<nGZSceneGraph::cICompositionTreeNode *>(actor));
 }
 void Grow(float *bounds, const Box *box)
@@ -147,55 +168,85 @@ const char *ActorName(void *actor) // 0xae7900, ours
 // The length of (x, y, z), squared in float, the root taken in double.
 float Length(float x, float y, float z) { return static_cast<float>(std::sqrt(static_cast<double>(x * x + y * y + z * z))); }
 
+// Game text (byte-verified against unpacked image): the screen-effect skybox material and its texture property, the
+// reflection skybox material, the texture kind that is copied, the reflection material's property.
+constexpr char kScreenSkybox[] = "ScreenEffectSkyboxMaterial";     // 0xdaee38
+constexpr char kScreenTexture[] = "screenEffectTexture";           // 0xdaee54
+constexpr char kReflectionSkybox[] = "nhoodreflectionskybox";      // 0xdaee68
+constexpr char kEnvCube[] = "envcube";                             // 0xdaee80
+constexpr char kSkyboxCubeTexture[] = "skyboxCubeTexture";         // 0xdaee88
+
 } // namespace
 
 namespace nTSSG {
 
+void RefreshNhoodShaders()
+{
+    auto *manager = static_cast<nGZSceneGraph::cIMaterialManager *>(GetCachedQueriedObject());
+    const nGZSceneGraph::MaterialInfo screen = manager->GetInfoByName(kScreenSkybox);
+    if (screen.name == nullptr || screen.material == nullptr) return;
+    const char *texture = As<nGZSceneGraph::cIMaterialDefinition>(screen.material)->FindProperty(kScreenTexture);
+    nGZSceneGraph::ShapeMaterialHandle copied;
+    nGZSceneGraph::ShapeMaterialHandle reflection(kReflectionSkybox);
+    if (reflection.mIndex == -1) return;
+    const nGZSceneGraph::MaterialInfo info = manager->GetInfo(reflection.mIndex);
+    ScopedAddRef<nGZSceneGraph::cIMaterialDefinition> object(
+        As<nGZSceneGraph::cIMaterialDefinition>(info.material)->Clone());
+    if (std::strstr(texture, kEnvCube) == nullptr) return;
+    // The object is used unchecked (the original does too).
+    object.p->SetProperty(kSkyboxCubeTexture, texture);
+    nGZSceneGraph::ShapeMaterialHandle added(
+        static_cast<int32_t>(manager->AddMaterial(static_cast<cIGZUnknown *>(object.p), 0)));
+    copied.Assign(added);
+}
+
 void cTSSGSystem::Update()
 {
-    if (!mFlag16A || !mFlag16B) return;
+    if (!mLightsSetUp || !mWorldLoaded) return;
     uint32_t elapsed = mFrameWatch.Elapsed();
-    RestartWatch(&mFrameWatch);
-    if (mUnknown38 && elapsed < mUnknown38) elapsed = mUnknown38;
-    uint32_t simElapsed = Call<26, uint8_t>(LiveHousehold()) ? 0 : elapsed;
-    OriginalFunction<void(__thiscall *)(cTSSGSystem *), 0x24ab50>()(this);
+    mFrameWatch.Restart();
+    if (mMinFrameTime && elapsed < mMinFrameTime) elapsed = mMinFrameTime;
+    uint32_t simElapsed = LiveHousehold()->IsPaused() ? 0 : elapsed;
+    ReparseChangedFiles();
 
     ScopedRef settings{nullptr};
-    if (void *service = GetServiceObject()) Call<5>(service, kSettingsClass, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(kSettingsClass, kSettingsIid, &settings.mObject);
     if (settings.mObject) {
-        AnyBoolean reparse{GameAddress<const void>(gzany::kBooleanVTable), 0, {}};
+        gz::AnyBoolean reparse(0);
         {
-            GZServiceString key(GameAddress<const char>(kReparseShaders));
-            Call<kSettingsGet>(settings.mObject, &key, &reparse);
+            GZServiceString key(kReparseShaders);
+            As<cIGZPropertySetString>(settings.mObject)->GetPropertyValue(&key, &reparse);
         }
         if (reparse.mValue) {
             {
-                GZServiceString key(GameAddress<const char>(kReparseShaders));
-                AnyBoolean off{GameAddress<const void>(gzany::kBooleanVTable), 0, {}};
-                Call<kSettingsSet>(settings.mObject, &key, &off);
+                GZServiceString key(kReparseShaders);
+                gz::AnyBoolean off(0);
+                As<cIGZPropertySetString>(settings.mObject)->SetProperty(&key, &off);
             }
-            Call<24>(GetCachedQueriedObject(), 0u, 1u);
+            static_cast<nGZSceneGraph::cIMaterialManager *>(GetCachedQueriedObject())->ReloadAll(nullptr, 1u);
         }
     }
-    Call<8>(Call<12, void *>(mScene.mObject));
-    *GameAddress<uint32_t>(kDetailLevelCell) = Call<43>(DetailObject());
+    As<nGZSceneGraph::cISceneGraphSystem>(mScene.mObject)->GetLODLevels()->Update();
+    DetailLevelCell() = DetailObject()->GetFrame();
 
-    const uint32_t clockSpan = Call<5>(GetCachedSlot23()) == kLotWorld ? simElapsed : elapsed;
+    const uint32_t clockSpan =
+        As<ifaces::cITSGameStateController>(GetGameStateController())->GetModeId() == kLotWorld ? simElapsed : elapsed;
     mAnimClock = Seconds(clockSpan) + mAnimClock;
-    if (mAnimClock > ConstF(kClockWrap)) mAnimClock = mAnimClock - ConstF(kClockWrap);
+    if (mAnimClock > kClockWrap) mAnimClock = mAnimClock - kClockWrap;
 
-    void *clock = Call<52, void *>(this);
-    const int32_t tick = Call<11, int32_t>(VirtualBase(clock, 4, 2));
+    void *clock = GetAnimTimer();
+    auto *timer = As<nGZSceneDBAnim::cIAnimTimer>(VirtualBase(clock, 4, 2));
+    const int32_t tick = timer->GetTicks();
     int32_t tickDelta = 0;
     if (tick != mCounter194) {
-        Call<2>(Call<51, void *>(this), 1u, 1u);
+        As<nGZSceneDBAnim::cIAnimManager>(GetAnimManager())->Update(true, true);
         const int32_t previous = mCounter194;
         mCounter194 = tick;
-        Call<29>(this, 0u);
+        EndCinematic(0u);
         tickDelta = previous == kNoTick ? 0 : int32_t(uint32_t(tick) - uint32_t(previous));
     }
     if (mRenderOptions[5]) {
-        const int32_t simTick = Call<12, int32_t>(VirtualBase(clock, 4, 2));
+        const int32_t simTick = static_cast<int32_t>(timer->GetTime());
         if (simTick > mCounter198) {
             simElapsed = uint32_t(simTick) - uint32_t(mCounter198);
             mCounter198 = simTick;
@@ -213,7 +264,7 @@ void cTSSGSystem::Update()
             mStatBucketStart[i] = tick;
             mPersistHitsFlagged[i] = 0;
             mCacheHits[i] = 0;
-            mCacheHitsSlot59[i] = 0;
+            mCacheHitsFlagged[i] = 0;
             mPersistHits[i] = 0;
             mPersistTimeFlagged[i] = 0;
             mPersistTime[i] = 0;
@@ -227,79 +278,82 @@ void cTSSGSystem::Update()
         mStatBucketStart[fresh] = tick;
         mPersistHitsFlagged[mStatBucket] = 0;
         mCacheHits[mStatBucket] = 0;
-        mCacheHitsSlot59[mStatBucket] = 0;
+        mCacheHitsFlagged[mStatBucket] = 0;
         mPersistHits[mStatBucket] = 0;
         mPersistTimeFlagged[mStatBucket] = 0;
         mPersistTime[mStatBucket] = 0;
     }
 
-    Call<7>(mLightRigManager.mObject);
-    Call<25>(mRefB4.mObject, elapsed);
-    if (void *properties = Call<37, void *>(mRefB4.mObject)) {
-        // The original reads the two flags through the stack slot that still holds the clock pointer.
-        uint32_t scratch = uint32_t(reinterpret_cast<uintptr_t>(clock));
-        float &value = reinterpret_cast<float &>(scratch);
-        mObjectFadeSet = Call<17, uint8_t>(properties, GameAddress<const char>(kFadeDistance), &mObjectFade.distance);
+    As<cILightRigManager>(mLightRigManager.mObject)->Update();
+    auto *viewService = As<cITSCameraControllerManager>(mViewService.mObject);
+    viewService->Update(elapsed);
+    if (cITSCameraGenericController *properties = viewService->GetActiveController()) {
+        float value = 0.0f;
+        mObjectFadeSet = properties->GetParam(kFadeDistance, reinterpret_cast<uint32_t *>(&mObjectFade.distance)) ? 1 : 0;
         if (mObjectFadeSet) {
-            Call<17, uint8_t>(properties, GameAddress<const char>(kFadeFalloff), &mObjectFade.falloff);
-            if (Call<17, uint8_t>(properties, GameAddress<const char>(kFadeAllObjects), &value))
+            properties->GetParam(kFadeFalloff, reinterpret_cast<uint32_t *>(&mObjectFade.falloff));
+            if (properties->GetParam(kFadeAllObjects, reinterpret_cast<uint32_t *>(&value)))
                 mObjectFade.allObjects = value > 0.0f;
-            if (Call<17, uint8_t>(properties, GameAddress<const char>(kFadeCineCam), &value))
-                mObjectFade.cineCam = value > 0.0f && !mField161 ? 1 : 0;
+            if (properties->GetParam(kFadeCineCam, reinterpret_cast<uint32_t *>(&value)))
+                mObjectFade.cineCam = value > 0.0f && !mCinematicHiding ? 1 : 0;
         }
-        if (Call<5>(GetCachedSlot23()) == kLotWorld) {
-            uint8_t time[16];
-            const uint8_t night = IsNight(Call<14, void *>(properties, time));
-            // The original pushes the whole register the flag was moved into: the tick's upper 24 bits come along.
-            Call<31>(CarManager(), 0xbu, (uint32_t(tick) & 0xffffff00u) | night);
-            CountedRef app(Call<33, void *>(GetCachedSingleton()));
-            if (app.p) Call<40>(app.p, uint32_t(night ^ 1));
+        if (As<ifaces::cITSGameStateController>(GetGameStateController())->GetModeId() == kLotWorld) {
+            nGZCompGeom::Vec3 position = properties->GetPosition();
+            const uint8_t night = IsNight(&position);
+            CarManager()->SetDebugBit(0xbu, night != 0);
+            ScopedAddRef<ifaces::cITSWeatherInfo> app(As<ifaces::cITSWeatherInfo>(TSGlobals()->GetWeatherInfo()));
+            if (app.p) app.p->SetDaytime(uint32_t(night ^ 1));
         }
     }
-    if (mObjectFade.cineCam) Call<99>(this);
-    if (mNHoodOccupants.mObject) Call<10>(mNHoodOccupants.mObject);
-    if (mRef84.mObject) Call<17>(mRef84.mObject);
+    if (mObjectFade.cineCam) UpdateCinematicFade();
+    if (mNHoodOccupants.mObject) As<ifaces::cINHoodOccupantManager>(mNHoodOccupants.mObject)->Update();
+    if (mNHoodTerrain.mObject) As<cINHoodTerrain>(mNHoodTerrain.mObject)->Update();
     if (mLotRefreshPending) {
-        Call<5>(mRefC0.mObject);
+        As<cIObjectModule>(mObjectModule.mObject)->RefreshNodes();
         mLotRefreshPending = 0;
     }
-    Call<15>(mSceneManager.mObject);
-    if (void *view = Call<20, void *>(Call<22, void *>(GetCachedSingleton()))) Call<5>(view);
-    Call<23>(mWallManager.mObject);
-    Call<2>(mRefC0.mObject);
-    Call<15>(mFloorManager.mObject);
-    if (mTerrain.mObject) Call<7>(mTerrain.mObject);
-    if (mRugManager.mObject) Call<6>(mRugManager.mObject);
-    if (mCurvedPoolManager.mObject) Call<6>(mCurvedPoolManager.mObject);
-    if (mTerrainCutoutManager.mObject) Call<6>(mTerrainCutoutManager.mObject);
-    if (mTerrainSnowManager.mObject) Call<8>(mTerrainSnowManager.mObject);
-    if (mAwningManager.mObject) Call<6>(mAwningManager.mObject);
-    if (mRef90.mObject) Call<8>(mRef90.mObject);
-    Call<7>(mLightMapManager.mObject);
-    Call<17>(mFenceManager.mObject);
+    auto *sceneManager = As<cISceneManager>(mSceneManager.mObject);
+    sceneManager->UpdateStats();
+    auto *configChange = As<ifaces::cITSConfigurationChangeManager>(TSGlobals()->GetConfigurationChangeManager());
+    // Slot 20: the configuration manager's render strategy (cTSConfigurationChangeManager::GetRenderStrategy).
+    if (void *const strategy = configChange->UnidentifiedSlot20()) static_cast<cITSDisplayListRenderStrategy *>(strategy)->Clear();
+    As<cIWallManager>(mWallManager.mObject)->Update();
+    As<cIObjectModule>(mObjectModule.mObject)->Show();
+    As<cIFloorManager>(mFloorManager.mObject)->Update();
+    if (mTerrain.mObject) As<cITerrain>(mTerrain.mObject)->Update();
+    if (mRugManager.mObject) As<cIRugManager>(mRugManager.mObject)->Update();
+    if (mCurvedPoolManager.mObject) As<cICurvedPoolManager>(mCurvedPoolManager.mObject)->Update();
+    if (mTerrainCutoutManager.mObject) As<cITerrainCutoutObjectManager>(mTerrainCutoutManager.mObject)->Update();
+    if (mTerrainSnowManager.mObject) As<cITerrainSnowManager>(mTerrainSnowManager.mObject)->Update();
+    if (mAwningManager.mObject) As<cIAwningManager>(mAwningManager.mObject)->Update();
+    if (mLotImposterDisplay.mObject) As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->Refresh();
+    As<cILightMapManager>(mLightMapManager.mObject)->Update();
+    As<cIFenceManager>(mFenceManager.mObject)->Update();
 
-    if (mRef358.mObject) {
+    if (mPulseLight.mObject) {
         // The pulse: 1 - depth + depth * (sin(2 pi rate t) + 1) / 2, partly in double as the original computes it.
         float phase = Seconds(mStartupWatch.Elapsed());
         phase = phase + phase;
-        phase = phase * ConstF(kPi);
+        phase = phase * kPi;
         phase = phase * mPulseRate;
-        const float wave = static_cast<float>(std::sin(static_cast<double>(phase))) + ConstF(kOne);
-        const float floor = ConstF(kOne) - mPulseDepth;
-        const float pulse = static_cast<float>(static_cast<double>(wave) * (static_cast<double>(mPulseDepth) * ConstD(kHalf)) +
-                                               static_cast<double>(floor));
-        if (Call<52, float>(mRef358.mObject) != pulse) Call<42>(mRef358.mObject, pulse);
+        const float wave = static_cast<float>(std::sin(static_cast<double>(phase))) + kOne;
+        const float floor = kOne - mPulseDepth;
+        const float pulse =
+            static_cast<float>(static_cast<double>(wave) * (static_cast<double>(mPulseDepth) * kHalf) +
+                               static_cast<double>(floor));
+        auto *pulseLight = As<nGZSceneGraph::cIStandardLight>(mPulseLight.mObject);
+        if (pulseLight->GetIntensity() != pulse) pulseLight->SetIntensity(pulse);
     }
-    if (void *cars = CarManager()) {
-        Call<40>(cars, Call<18, void *>(mSceneManager.mObject));
-        Call<20>(cars, tickDelta, elapsed);
+    if (cITSEffectsManager *cars = CarManager()) {
+        cars->SetCamera(sceneManager->GetViewer());
+        cars->UpdateMs(static_cast<uint32_t>(tickDelta), elapsed);
     }
     if (mPoolManager.mObject)
-        Call<5>(mPoolManager.mObject, static_cast<float>(static_cast<double>(simElapsed) * ConstD(kMilliD)));
-    if (mRef94.mObject) Call<5>(mRef94.mObject);
-    Call<10>(mLightingManager.mObject);
-    if (mAssetCollector.mObject) Call<8>(mAssetCollector.mObject);
-    Call<5>(mShadowManager.mObject);
+        As<cIPoolManager>(mPoolManager.mObject)->Update(static_cast<float>(static_cast<double>(simElapsed) * kMilliD));
+    if (mNHoodAutomata.mObject) As<ifaces::cINHoodAutomata>(mNHoodAutomata.mObject)->Update();
+    mLightingManager->Update();
+    if (mAssetCollector.mObject) As<ifaces::cITSObjectAssetCollector>(mAssetCollector.mObject)->Update();
+    As<cIShadowManager>(mShadowManager.mObject)->Update();
     if (mNhoodRefreshPending) {
         mNhoodRefreshPending = 0;
         RefreshNhoodShaders();
@@ -308,42 +362,54 @@ void cTSSGSystem::Update()
     settings.ReleaseObject();
 }
 
+void cTSSGSystem::ReparseChangedFiles()
+{
+    auto *parser = As<nGZCommandParser::cIFileParser>(mCommandParser.mObject);
+    if (parser->IsDirty()) {
+        parser->RunFiles();
+        ReadLotTunables(parser->GetParser());
+    }
+    if (As<nGZSceneGraph::cISceneGraphSystem>(mScene.mObject)->GetFileParser()->IsDirty()) RunSceneFiles();
+}
+
+void cTSSGSystem::RunSceneFiles() { As<nGZSceneGraph::cISceneGraphSystem>(mScene.mObject)->GetFileParser()->RunFiles(); }
+
 void cTSSGSystem::UpdateCinematicFade()
 {
-    void *camera = Call<18, void *>(mSceneManager.mObject);
+    auto *sceneManager = As<cISceneManager>(mSceneManager.mObject);
+    nGZSceneGraph::cIViewerRefNode *camera = sceneManager->GetViewer();
     // The camera's transform: the position, then the rotation (a quaternion) at +0xc.
-    float transform[16];
-    Call<140>(camera, transform, 0u);
-    std::memcpy(mCameraPosition, transform, sizeof(mCameraPosition));
+    nGZSceneGraph::cRigidTransform transform{};
+    camera->GetView(&transform, 0u);
+    std::memcpy(mCameraPosition, transform.Translation(), sizeof(mCameraPosition));
     float forward[3];
-    std::memcpy(forward, GameAddress<const float>(kForwardAxis), sizeof(forward));
-    simgeom::RotateByQuaternion(forward, transform + 3);
+    std::memcpy(forward, kForwardAxis, sizeof(forward));
+    simgeom::RotateByQuaternion(forward, transform.Rotation());
     std::memcpy(mCameraDirection, forward, sizeof(mCameraDirection));
-    if (Call<5>(GetCachedSlot23()) == kLotWorld) {
-        // The original pushes a whole stack word whose upper bytes it never wrote; the flag is its low byte.
+    if (As<ifaces::cITSGameStateController>(GetGameStateController())->GetModeId() == kLotWorld) {
         const uint8_t night = IsNight(mCameraPosition);
-        Call<31>(CarManager(), 0xbu, uint32_t(night));
-        CountedRef app(Call<33, void *>(GetCachedSingleton()));
-        if (app.p) Call<40>(app.p, uint32_t(night ^ 1));
+        CarManager()->SetDebugBit(0xbu, night != 0);
+        ScopedAddRef<ifaces::cITSWeatherInfo> app(As<ifaces::cITSWeatherInfo>(TSGlobals()->GetWeatherInfo()));
+        if (app.p) app.p->SetDaytime(uint32_t(night ^ 1));
     }
 
-    void *scene = Call<17, void *>(mSceneManager.mObject);
+    nGZSceneGraph::cISceneNode *scene = sceneManager->GetScene();
     Empty(mActorBounds);
     for (cTSSGCinematicActor *it = mCinematicActors.data(), *end = it + mCinematicActors.size(); it != end; ++it) {
         void *actor = it->mObject.mObject;
-        if (!actor || !Call<120, void *>(actor) || !Call<188, uint8_t>(Call<120, void *>(actor))) continue;
+        if (!actor || !As<cIObject>(actor)->GetOwner() || !As<cIObject>(actor)->GetOwner()->IsAvailable()) continue;
         Box box;
         Empty(box.min);
         ActorBounds(&box, scene, actor);
         // An empty box (a minimum above its maximum) is left out; NaN bounds are not.
         if (!(box.min[0] > box.max[0]) && !(box.min[1] > box.max[1]) && !(box.min[2] > box.max[2])) {
             const float height = box.max[2] - box.min[2];
-            box.max[2] = box.max[2] - height * ConstF(kTopCut);
-            box.min[2] = height * ConstF(kBottomCut) + box.min[2];
-            const float half = ConstF(kHalf32);
-            const float radius = Length((box.max[0] - box.min[0]) * half, (box.max[1] - box.min[1]) * half,
-                                        (box.max[2] - box.min[2]) * half);
-            if (radius >= half || Call<98>(Call<120, void *>(actor)) == kSmallActorKind) Grow(mActorBounds, &box);
+            box.max[2] = box.max[2] - height * kTopCut;
+            box.min[2] = height * kBottomCut + box.min[2];
+            const float radius = Length((box.max[0] - box.min[0]) * kHalf32, (box.max[1] - box.min[1]) * kHalf32,
+                                        (box.max[2] - box.min[2]) * kHalf32);
+            if (radius >= kHalf32 || As<cIObject>(actor)->GetOwner()->ObjectKind() == kSmallActorKind)
+                Grow(mActorBounds, &box);
         }
         // The original copies the actor's name into a local string and drops it.
         SGLocalString name;
@@ -352,23 +418,19 @@ void cTSSGSystem::UpdateCinematicFade()
     if (mActorBounds[0] > mActorBounds[3] || mActorBounds[1] > mActorBounds[4] || mActorBounds[2] > mActorBounds[5])
         for (float &b : mActorBounds) b = 0.0f;
 
-    const float half = ConstF(kHalf32);
     float toCentre[3];
     for (int i = 0; i < 3; ++i)
-        toCentre[i] = ((mActorBounds[i + 3] - mActorBounds[i]) * half + mActorBounds[i]) - mCameraPosition[i];
+        toCentre[i] = ((mActorBounds[i + 3] - mActorBounds[i]) * kHalf32 + mActorBounds[i]) - mCameraPosition[i];
     mObjectFade.cameraDistance = Dot(toCentre, mCameraDirection);
     if (mObjectFade.cameraDistance <= 0.0f) mObjectFade.cameraDistance = 0.0f;
-    const float hx = (mActorBounds[3] - mActorBounds[0]) * half;
-    const float hy = (mActorBounds[4] - mActorBounds[1]) * half;
-    const float hz = (mActorBounds[5] - mActorBounds[2]) * half;
-    const auto *view = Call<139, const uint8_t *>(camera, 0u);
-    const float radius = Length(hy, hx, hz) * ConstF(kRadiusShare);
-    float fov;
-    constexpr size_t kViewFovOffset = 0x3c; // the camera view's field of view (no typed view struct exists yet)
-    std::memcpy(&fov, view + kViewFovOffset, sizeof(fov));
-    const float spread = static_cast<float>(std::tan(static_cast<double>(fov * half))) * mObjectFade.cameraDistance;
+    const float hx = (mActorBounds[3] - mActorBounds[0]) * kHalf32;
+    const float hy = (mActorBounds[4] - mActorBounds[1]) * kHalf32;
+    const float hz = (mActorBounds[5] - mActorBounds[2]) * kHalf32;
+    const nGZSceneGraph::cViewerRefEntry *view = camera->GetEntry(0u);
+    const float radius = Length(hy, hx, hz) * kRadiusShare;
+    const float spread = static_cast<float>(std::tan(static_cast<double>(view->mFov * kHalf32))) * mObjectFade.cameraDistance;
     mObjectFade.cameraRatio = radius / spread;
-    if (mObjectFade.cameraRatio > ConstF(kOne)) mObjectFade.cameraRatio = 1.0f;
+    if (mObjectFade.cameraRatio > kOne) mObjectFade.cameraRatio = 1.0f;
 }
 
 } // namespace nTSSG

@@ -19,7 +19,6 @@ namespace {
 
 constexpr uint32_t kQueryFirstId = 0x0ac1887e;
 constexpr uint32_t kQuerySecondId = 0x4bb0d269;
-constexpr int kQuerySlot = 5;
 
 // The type ids of the value objects (tentative names).
 constexpr uint32_t kTypeInt32 = 0x0c264712;
@@ -27,10 +26,13 @@ constexpr uint32_t kTypeUint32 = 0xeb61e4f7;
 constexpr uint32_t kTypeFloat = 0xabc78708;
 constexpr uint32_t kTypeText = 0x0b8bea18;
 
-// The value objects: a vtable and one dword (a number, a float, or a pointer to the text object).
-struct ValueObject {
-    void **mVTable;
-    uint32_t mValue;
+// The value objects: the property value interface and one dword (a number, a float, or a pointer to the text object).
+struct ValueObject : ifaces::PropertyValue {
+    union {
+        uint32_t mValue;
+        float mFloat;
+        cIGZString *mText;
+    };
 };
 
 // The reference to the property service; released through its slot 2 when the function leaves (also by an exception).
@@ -38,9 +40,8 @@ struct HeldPropertyService {
     ScopedRef mRef{nullptr};
     HeldPropertyService()
     {
-        if (void *framework = GetServiceObject()) {
-            using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Query, kQuerySlot>(framework, kQueryFirstId, kQuerySecondId, &mRef.mObject);
+        if (cIGZFrameWork *framework = RZFramework()) {
+            framework->GetSystemService(kQueryFirstId, kQuerySecondId, &mRef.mObject);
         }
     }
     HeldPropertyService(const HeldPropertyService &) = delete;
@@ -55,11 +56,11 @@ struct ServiceText {
     explicit ServiceText(const char *text)
     {
         std::memset(&mString, 0, sizeof(mString));
-        as2::AssignServiceString(&mString, nullptr, text, static_cast<uint32_t>(std::strlen(text)));
+        mString.Assign(text, static_cast<uint32_t>(std::strlen(text)));
     }
     ServiceText(const ServiceText &) = delete;
     ServiceText &operator=(const ServiceText &) = delete;
-    ~ServiceText() { as2::TidyString(&mString, nullptr); }
+    ~ServiceText() { mString.Tidy(); }
 };
 
 // The format the float is printed with.
@@ -86,32 +87,23 @@ uint8_t __cdecl FormatPropertyText(const char *source, cRZString *out)
     }
     if (!value) return 0;
 
-    switch (As<PropertyValue>(value)->GetTypeId()) {
+    switch (value->GetTypeId()) {
     case kTypeInt32: {
         // A signed 32-bit number as a 64-bit one (the high half is the sign).
         const int32_t number = static_cast<int32_t>(value->mValue);
-        using Format = uint8_t(__thiscall *)(void *, int32_t, int32_t, void *);
-        void *language = As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0);
-        return VirtualCall<Format, 18>(language, number, number >> 31, out);
+        return As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0)->FormatInteger(number, number >> 31, out);
     }
     case kTypeUint32: {
-        using Format = uint8_t(__thiscall *)(void *, int32_t, int32_t, void *);
-        void *language = As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0);
-        return VirtualCall<Format, 18>(language, static_cast<int32_t>(value->mValue), 0, out);
+        return As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0)->FormatInteger(static_cast<int32_t>(value->mValue), 0, out);
     }
     case kTypeFloat: {
-        void *language = As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0);
         FloatFormat format;
-        float number;
-        std::memcpy(&number, &value->mValue, sizeof(number));
-        using Format = uint8_t(__thiscall *)(void *, double, void *, void *);
-        return VirtualCall<Format, 19>(language, static_cast<double>(number), out, &format.mText);
+        return As<TokenLanguageService>(appinit::GetLanguageService())->GetLanguage(0)->FormatFloat(static_cast<double>(value->mFloat), out, &format.mText);
     }
     case kTypeText: {
         // The value holds a pointer to a text object; nothing printable when it is null.
-        void *text = reinterpret_cast<void *>(static_cast<uintptr_t>(value->mValue));
-        if (!text) return 0;
-        As<cIGZString>(out)->FromChar(As<cIGZString>(text)->ToChar());
+        if (!value->mText) return 0;
+        As<cIGZString>(out)->FromChar(value->mText->ToChar());
         return 1;
     }
     default:

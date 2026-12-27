@@ -16,6 +16,18 @@ Usage: tools/py -I tools/callers.py <rva>... [--assume <rva>...] [--handled <rva
                 its entry's trap is "Hooks.<that hook>=1" (the host reports every hook as that switch, 1 when
                 installed); with several, their conjunction "Hooks.A=1&Hooks.B=1" (armed only while all are
                 installed). --check verifies the trap names exactly those hooks.
+       tools/py -I tools/callers.py --write-dead [--dry-run] [--canaries <json> | --rvas 0x..,0x..]
+                                                 [--dispositions <json>] [--details] [--binary <exe>]
+       tools/py -I tools/callers.py --check-dead [--binary <exe>]
+  --write-dead  record the dead proofs (docs/verification.md, "Recorded dead"): every function tools/liveleft.py classes
+                DEAD goes through DeadProofs.prove(), and db/dead.jsonl is replaced by the rows that pass ({"rva",
+                "trap", "check", "hooks"}); the others are counted by what refused them (--details names them). One that
+                came back to life is simply not written, and so is open again. --canaries (a JSON list of RVAs) and
+                --rvas make those the only rows, for a first run with few traps; --dispositions gives the written
+                reason a vtable slot's body over 16 bytes needs ({rva: text}; kept in its row from then on). --dry-run
+                writes nothing; without it a current host build is needed. Then --write-traps. About two minutes.
+  --check-dead  exits 1 when a recorded row no longer has the proof it states. status.py --check does the same, all but
+                the liveleft.py part.
   <rva>...      functions to check (hex RVAs).
   --assume      treat these as replaced through their callers before their status entries say so (a plan): they
                 then cover the references inside them when their own check is clean. The checked RVAs are assumed
@@ -24,7 +36,8 @@ Usage: tools/py -I tools/callers.py <rva>... [--assume <rva>...] [--handled <rva
                 below); repeatable.
   --json        one JSON object per RVA instead of the text report.
   --write-traps write the host's trap table (default src/hook/trap_table.cpp) from the status entries with
-                "in_effect": "callers"; --check-traps exits 1 if that file is out of date.
+                "in_effect": "callers" and the recorded dead proofs (db/dead.jsonl, when there is one); --check-traps
+                exits 1 if that file is out of date.
 
 What it sees (each reference gets a site key, used by "callers_handled"):
   code:0x...   direct calls and jumps: rel32 `call` / `jmp` / `jcc` anywhere in executable sections, rel8 `jmp` /
@@ -94,7 +107,7 @@ import json
 import re
 import struct
 import sys
-from collections import namedtuple
+from collections import Counter, namedtuple
 from datetime import date
 from pathlib import Path
 
@@ -112,11 +125,13 @@ XC_TABLE = (0xd9a724, 0xd9b3a8)
 OWNED_LIST = re.compile(r"src:src/app/StaticInit\w*\.cpp:\d+$")
 XC_TRAP = "Startup.OwnStart=1,2&Startup.OwnStatics=1"
 HOOK_ROW = re.compile(r'^\s*\{\s*"([^"]*)"\s*,\s*(0x[0-9a-fA-F]+)\s*,', re.M)
+HOOK_LEN = re.compile(r'^\s*\{\s*"([^"]*)"\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*(\w+)\s*,\s*0x[0-9a-fA-F]+\s*,', re.M)
 HOOK_CRC = re.compile(r'\{\s*"[^"]*"\s*,\s*0x[0-9a-fA-F]+\s*,\s*\w+\s*,\s*(0x[0-9a-fA-F]+)\s*,')  # hook and trap rows
 HEX = re.compile(r"\b0x[0-9a-fA-F]{5,8}\b")
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 SHORT_BRANCH = re.compile(rb"[\xeb\x70-\x7f]")
-TRAP = re.compile(r"([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)=(\d+(?:,\d+)*)")
+PROVEN = ("verified", "replaced", "trace-verified")  # statuses a hook a dead proof rests on may have
+TRAP = re.compile(r"([A-Za-z0-9_]+)\.([A-Za-z0-9_:<>~]+)=(\d+(?:,\d+)*)")
 
 
 def check_version():
@@ -336,6 +351,7 @@ class Db:
         self.table_rows = tsdb.jsonl("data-tables.jsonl")  # data_tables()
         self.names = {int(n["rva"], 16): n.get("name", "") for n in tsdb.jsonl("names.jsonl")}
         self.status = {int(e["rva"], 16): e for _, e in (tsdb.status_entries() if entries is None else entries)}
+        self.dead_proofs = tsdb.dead_proofs()  # db/dead.jsonl
         self.hooked = set()
         self.hook_names = {}  # rva -> the hook's name (its ini key: [Hooks] <name>)
         for p in (tsdb.ROOT / "src/hook/tables").glob("*.cpp"):
@@ -469,9 +485,10 @@ class Db:
                 if not code and site % 4:
                     continue  # data holds pointers aligned: an unaligned match straddles two fields (a hook row's
                     # target and the next row's name pointer read as 0xa0140050)
-                if code and site % 4 and ourrefs.undecorate(name).startswith("$LN"):
-                    continue  # a switch's jump table ($LN label) in .text: entries are aligned addresses in our exe, so
-                    # an unaligned match straddles two entries (0x005ce0a0, 0x005ce6a0 read as 0xa0e6005c)
+                if code and ourrefs.undecorate(name).startswith("$LN") and (site - b.symbol_at(site)[0]) % 4:
+                    continue  # a switch's jump table ($LN label) in .text: its entries are addresses in our exe, 4 bytes
+                    # apart from the label on, so a match between them straddles two (0x005ce0a0, 0x005ce6a0 read as
+                    # 0xa0e6005c). From the label, not from 0: a table needn't be aligned itself ($LN168 at 0xa03729)
                 where = (f"{b.exe.name} {site:#x} in {ourrefs.undecorate(name)[:60]} ({obj}): "
                          f"{'an operand' if code else 'data'} holds the {how} {value:#x}")
                 if what == "vt":
@@ -500,6 +517,7 @@ class Db:
         conservative). A vtable used this way may be stored into objects by our code."""
         consts = {}  # path -> {name: {values}}
         in_class = {}  # (class, name) -> {values}
+        aliases = []  # (path, owner_class_or_None, name, target_scope_or_None, target_name)
         stripped = {}
         for path in self.sources:
             code = self._code(path)
@@ -511,15 +529,44 @@ class Db:
                 owner = bisect.bisect_left(class_starts, m.start())
                 if owner:  # the innermost class declared before it (approximate: nesting and closing aren't tracked)
                     in_class.setdefault((classes[owner - 1][1], m.group(1)), set()).add(int(m.group(2), 16))
-        every = {}
-        for table in consts.values():
-            for name, values in table.items():
-                every.setdefault(name, set()).update(values)
+            for m in re.finditer(r"\b(k\w+)\s*=\s*(?:(\w+)::)?(k\w+)\b", code):
+                owner = bisect.bisect_left(class_starts, m.start())
+                cls = classes[owner - 1][1] if owner else None
+                aliases.append((path, cls, m.group(1), m.group(2), m.group(3)))
         by_stem = {}  # file name without directory or extensions -> {name: {values}}
         for path, table in consts.items():
             stem = path.rsplit("/", 1)[-1].split(".")[0]
             for name, values in table.items():
                 by_stem.setdefault(stem, {}).setdefault(name, set()).update(values)
+        # Resolve constant aliases (e.g. `cRZOStreamLayout::kVTable = cRZOStream::kVTable`) so they do not fall
+        # through to `every["kVTable"]` and implicate unrelated classes' tables.
+        for _ in range(4):
+            changed = False
+            for path, cls, name, tscope, tname in aliases:
+                if tscope:
+                    vals = in_class.get((tscope, tname)) or by_stem.get(tscope, {}).get(tname)
+                else:
+                    stem = path.split(".")[0]
+                    vals = consts.get(path, {}).get(tname) or consts.get(stem + ".h", {}).get(tname)
+                if not vals:
+                    continue
+                target_set = consts.setdefault(path, {}).setdefault(name, set())
+                if not vals <= target_set:
+                    target_set.update(vals)
+                    changed = True
+                if cls:
+                    cset = in_class.setdefault((cls, name), set())
+                    if not vals <= cset:
+                        cset.update(vals)
+                        changed = True
+                fstem = path.rsplit("/", 1)[-1].split(".")[0]
+                by_stem.setdefault(fstem, {}).setdefault(name, set()).update(vals)
+            if not changed:
+                break
+        every = {}
+        for table in consts.values():
+            for name, values in table.items():
+                every.setdefault(name, set()).update(values)
         out = {}
         for path, code in stripped.items():
             stem = path.split(".")[0]
@@ -1045,7 +1092,8 @@ def check_status(entries, image=None, db=None, table=None, sources=None, found=N
         callers.append((where, e, trap))
     path = Path(table) if table else tsdb.ROOT / TRAP_TABLE
     stale = f"{TRAP_TABLE} is out of date: tools/py -I tools/callers.py --write-traps"
-    if not callers:
+    dead = tsdb.dead_proofs() if db is None else getattr(db, "dead_proofs", ())
+    if not callers and not dead:
         if not path.exists() or path.read_text(encoding="utf-8") != trap_table_text([]):
             problems.append(stale)
         return problems, notes
@@ -1122,30 +1170,272 @@ def check_status(entries, image=None, db=None, table=None, sources=None, found=N
         elif deps:
             notes.append(f"{where}: the check rests on the hooks {', '.join(names)}: with one turned off in the ini, "
                          f"the original may run while the trap {e.get('trap')} is armed")
-    if not path.exists() or path.read_text(encoding="utf-8") != trap_table_text(trap_rows(db, image)):
+    if dead:
+        problems += dead_problems(checker, dead)
+        if note:
+            problems.append(f"{note} (the {len(dead)} dead proofs in db/{tsdb.DEAD_PROOFS} rest on the scan)")
+    rows = trap_rows(db, image)
+    if not path.exists() or path.read_text(encoding="utf-8") != trap_table_text(rows):
         problems.append(stale)
+    problems += site_clashes(rows)
     return problems, notes
 
 
+SLOT_BODY = 16  # a vtable slot's record longer than this is a body, not a thunk: its dead proof needs a disposition
+
+
+class Refused(Exception):
+    """Why a function gets no dead proof: (rule, detail). The rule is one of a few fixed texts, for the counts."""
+
+
+class DeadProofs:
+    """The strict per-row proof behind the `recorded dead` column (docs/verification.md, "Recorded dead"): stricter than
+    dead(), which the verdicts of replaced functions use, because nothing but the trap checks a dead row afterwards."""
+
+    def __init__(self, checker):
+        self.chk, self.db = checker, checker.db
+        self._ends = []  # the furthest end of a record starting at or before each of db.starts
+        end = 0
+        for s in self.db.starts:
+            end = max(end, s + self.db.funcs[s]["size"])
+            self._ends.append(end)
+        self._marks = sorted(set(self.db.starts) | set(self.db.status))  # every known start, fused bodies' included
+
+    def site_problem(self, rva):
+        """Rules 6 and 7: what in the function's own record rules out a proof, before any reference is looked at."""
+        if rva in self.db.status:
+            return "has a status entry of its own", self.db.status[rva].get("status", "")
+        if rva in self.db.hooked:
+            return "is hooked", ""
+        if rva not in self.db.funcs:
+            return "is no known function start", ""
+        size = self.db.funcs[rva]["size"]
+        if size < PATCH_LEN:
+            return "is under 5 bytes", f"{size}"
+        i = bisect.bisect_left(self.db.starts, rva)
+        if i and self._ends[i - 1] > rva:
+            return "starts inside another function", ""
+        j = bisect.bisect_right(self._marks, rva)
+        if j < len(self._marks) and self._marks[j] < rva + size:
+            return "is a fused record in front of another body", f"{self._marks[j]:#x}"
+        return None
+
+    def prove(self, rva, disposition=None):
+        """{"rva", "trap", "check", "hooks"[, "disposition"]} for a function whose original never runs in our build, or
+        Refused. Nomination (liveleft.py DEAD) is the caller's."""
+        problem = self.site_problem(rva)
+        if problem:
+            raise Refused(*problem)
+        refs = self.chk.references(rva)
+        hooks = self.chk._cut(("f", rva))[0]  # no depth limit, unlike dead()'s DEAD_DEPTH
+        if hooks is None:
+            raise Refused("is reached by something live", "")
+        terms = self._walk(("f", rva))
+        if not hooks:
+            raise Refused("rests on startup switches alone, no hook" if terms else "rests on no hook", trap_text(terms))
+        weak = sorted(h for h in hooks if self.db.status.get(h, {}).get("status") not in PROVEN)
+        if weak:
+            raise Refused("rests on a hook that is not verified", ", ".join(
+                f"{h:#x} {self.db.status.get(h, {}).get('status', 'no status')}" for h in weak[:4]))
+        size = self.db.funcs[rva]["size"]
+        if size > SLOT_BODY and not disposition and any(kind == "vtable" for *_, kind in refs):
+            raise Refused("is a slot body without a written disposition", f"{size} B")
+        names = sorted({self.db.hook_names.get(h, f"{h:#x}") for h in hooks})
+        trap = trap_text(terms + [("Hooks", n, {1}) for n in names])
+        if parse_trap(trap) is None:
+            raise Refused("rests on a hook name the trap parser refuses", trap)
+        row = {"rva": f"{rva:#x}", "trap": trap, "check": check_version(), "hooks": names}
+        return {**row, "disposition": disposition} if disposition else row
+
+    def _walk(self, start):
+        """Rules 4 and 5 over everything the cut rests on, and the switches other than hooks it needs: the terms of
+        every function on the way that is replaced through its callers (its trap: Startup.* for the start path)."""
+        seen, stack, terms = {start}, [start], {}
+        while stack:
+            for nxt in self._leads(*stack.pop(), terms):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return [(s, k, vs) for (s, k), vs in sorted(terms.items())]
+
+    def _leads(self, kind, at, terms):
+        """The nodes ("f" original code, "deps" a function replaced through its callers, "vt" a vtable; as _cut's) whose
+        references decide this node, taking the turns _cut takes."""
+        if kind == "vt":
+            sites = self.chk.image.relocations().get(at, [])
+            if not sites:
+                raise Refused("rests on a vtable nothing references", f"{at:#x}")
+            for site in sites:
+                owner = self.db.function_at(site)
+                if owner is None:
+                    raise Refused("rests on a reference from data", f"{site:#x} to the vtable {at:#x}")
+                yield from self._through(owner, terms)
+            return
+        refs = [r for r in self.chk.references(at) if r[2] != at or r[3] != "code"]
+        if not refs:  # a recursive call is no visible way in either
+            raise Refused("rests on a body nothing references", f"{at:#x} {self.db.name(at)}")
+        covered = set()  # sites a replaced function's own check answers for: handled by the host, an XC slot
+        if kind == "deps":
+            verdict = self.chk.verdict(at)
+            self.chk._cut(("deps", at))
+            if verdict["open"] or self.chk.uncut.get(at):
+                raise Refused("rests on a replaced function whose own check has open references", f"{at:#x}")
+            handled = set(self.db.status.get(at, {}).get("callers_handled", {}))
+            covered = {r["site"] for r in verdict["references"] if r.get("xc") or r["site"] in handled}
+        for site, what, owner, ref in refs:
+            if site in covered:
+                continue
+            if ref == "vtable":
+                yield "vt", owner[0]
+            elif ref == "code" and owner is not None:
+                yield from self._through(owner, terms)
+            elif ref == "code":
+                raise Refused("rests on a reference from code outside any function (EH funclets)", f"{site} to {at:#x}")
+            else:
+                raise Refused("rests on a reference from data", f"{site} to {at:#x}")
+
+    def _through(self, owner, terms):
+        """The nodes behind a reference in the code of `owner` (_cut_code's cases)."""
+        if owner in self.db.hooked:
+            if self.chk.vtables_only(owner) and self.chk._cut(("f", owner))[0] is not None:
+                yield "f", owner  # dead without its hook: _cut names the deeper ones
+            return
+        e = self.db.status.get(owner, {})
+        if e.get("in_effect") != "callers" or e.get("status") not in tsdb.OURS:
+            yield "f", owner
+            return
+        for section, key, values in parse_trap(e.get("trap")) or ():
+            if section != "Hooks":  # the hooks are the cut's
+                held = terms.get((section, key), values) & values
+                if not held:
+                    raise Refused("rests on one switch at two values", f"{section}.{key}")
+                terms[section, key] = held
+        yield "deps", owner
+
+
+def dead_problems(checker, rows):
+    """What is wrong with the recorded dead proofs `rows` (db/dead.jsonl): a proof that no longer holds, or holds with
+    another trap. Such a function is open again: --write-dead leaves it out or updates it."""
+    proofs, seen, out = DeadProofs(checker), set(), []
+    for row in rows:
+        where, rva = f"db/{tsdb.DEAD_PROOFS}: {row.get('rva')}", int(row["rva"], 16)
+        if rva in seen:
+            out.append(f"{where}: listed twice")
+        seen.add(rva)
+        try:
+            now = proofs.prove(rva, row.get("disposition"))
+        except Refused as e:
+            out.append(f"{where} {refusal(*e.args)}: no dead proof any more (tools/callers.py --write-dead)")
+            continue
+        if (now["trap"], now["hooks"]) != (row.get("trap"), row.get("hooks")):
+            out.append(f"{where}: the proof now needs the trap {now['trap']}, not {row.get('trap')} "
+                       "(tools/callers.py --write-dead)")
+    return out
+
+
+def refusal(rule, detail):
+    return rule + (f" ({detail})" if detail else "")
+
+
+def dead_text(rows, old=()):
+    """db/dead.jsonl's text: a line per row by RVA. A row that says what the old one said keeps its "check" stamp while
+    the tool's version is the same, so a regeneration's diff shows the changed proofs only."""
+    before = {r["rva"]: r for r in old}
+
+    def stamped(row):
+        o = before.get(row["rva"], {})
+        same = {**o, "check": ""} == {**row, "check": ""} and str(o.get("check")).startswith(f"callers.py v{VERSION} ")
+        return o if same else row
+    return "".join(json.dumps(stamped(r), ensure_ascii=False) + "\n"
+                   for r in sorted(rows, key=lambda r: int(r["rva"], 16)))
+
+
+def prove_rows(checker, rvas, dispositions):
+    """(rows, {rva: (rule, detail)}): the dead proofs of `rvas`, and why the others have none."""
+    proofs, rows, refused = DeadProofs(checker), [], {}
+    for rva in rvas:
+        try:
+            rows.append(proofs.prove(rva, dispositions.get(rva)))
+        except Refused as e:
+            refused[rva] = e.args
+    return rows, refused
+
+
+PATCH_LEN = 5  # a hook's or a trap's jump (src/hook/hooks.cpp, src/hook/traps.h)
+
+
+def site_clashes(rows):
+    """Hook and trap sites the host would refuse: a site's checked bytes [rva, rva + checkLen) overlap the jump another
+    site writes before it is checked. Hooks install in RVA order, then traps arm in table (RVA) order (src/hook/hooks.cpp,
+    traps.cpp), so a hook's window clashes with a lower hook's jump, and a trap's with any hook's or a lower trap's."""
+    hooks = []  # (rva, checkLen, name)
+    for p in sorted((tsdb.ROOT / "src/hook/tables").glob("*.cpp")):
+        for name, r, n in HOOK_LEN.findall(p.read_text(encoding="utf-8", errors="replace")):
+            hooks.append((int(r, 16), int(n, 0), name))
+    hooks.sort()
+    traps = sorted((row[0], row[2], row[1]) for row in rows)
+    jumps = sorted({(r, name, "hook") for r, _, name in hooks} | {(r, name, "trap") for r, _, name in traps})
+    starts = [j[0] for j in jumps]
+    problems = []
+    for kind, sites in (("hook", hooks), ("trap", traps)):
+        for rva, n, name in sites:
+            for j in range(bisect.bisect_left(starts, rva - PATCH_LEN + 1), len(jumps)):
+                at, other, other_kind = jumps[j]
+                if at >= rva + n:
+                    break
+                if at == rva:
+                    continue
+                if (kind == "hook" and other_kind == "trap") or (kind == other_kind and at > rva):
+                    continue  # written after this site is checked
+                problems.append(f"{kind} {name} at {rva:#x} checks {n} bytes, but the {other_kind} {other}'s jump at "
+                                f"{at:#x} changes some of them first: the host would not arm it")
+    return problems
+
+
 def trap_rows(db, image):
-    """(rva, name, checkLen, crc, section, key, mask[, also]) for status entries replaced through their callers; `also`
-    ([(section, key, mask)], the conjunction's further switches) only when the trap has several."""
+    """(rva, name, checkLen, crc, section, key, mask[, also]) for status entries replaced through their callers and the
+    recorded dead proofs (db/dead.jsonl); `also` ([(section, key, mask)], the conjunction's further switches) only when
+    the trap has several. A function with a status entry has that entry's trap, if any, never a dead proof's."""
     import zlib
     rows = []
-    for rva, e in sorted(db.status.items()):
-        if e.get("in_effect") != "callers":
-            continue
-        trap = parse_trap(e.get("trap"))
+    traps = {rva: e.get("trap") for rva, e in db.status.items() if e.get("in_effect") == "callers"}
+    for e in getattr(db, "dead_proofs", ()):
+        if int(e["rva"], 16) not in db.status and int(e["rva"], 16) not in db.hooked:
+            traps.setdefault(int(e["rva"], 16), e.get("trap"))
+    for rva, trap in sorted(traps.items()):
+        trap = parse_trap(trap)
         if not trap:
             continue
         size = db.funcs.get(rva, {}).get("size", 0)
-        n = min(size, 32)
+        # The window ends at the next function's start: a body the db still fuses with this one (a vtordisp thunk and
+        # the slot body after it, split in db/missed-functions.jsonl) may be hooked, and its jump would change the bytes.
+        i = bisect.bisect_right(db.starts, rva)
+        n = min(size, 32, (db.starts[i] - rva) if i < len(db.starts) else size)
         crc = zlib.crc32(image.bytes_at(rva, n)) & 0xFFFFFFFF
         key = re.sub(r"[^A-Za-z0-9]+", "_", db.name(rva).replace("::", "_")).strip("_")
         masks = [(s, k, sum(1 << v for v in vs)) for s, k, vs in trap]
         row = (rva, key, n, crc) + masks[0]
         rows.append(row + (masks[1:],) if len(masks) > 1 else row)
-    return rows
+    keys = unique_trap_keys([(r[0], r[1], db.name(r[0])) for r in rows])
+    return [(r[0], keys[r[0]]) + r[2:] for r in rows]
+
+
+def unique_trap_keys(named):
+    """{rva: key} for [(rva, key, name)] sorted by rva. A destructor flattens to the same key as its class's constructor
+    (`~` is not a name character: Pool::~Pool and Pool::Pool both give ..._Pool_Pool), so a trap's log line would name
+    the wrong one: a destructor whose key another trap has gets _dtor (and _<rva> after that if two destructors still
+    share it). Other shared keys (overloads, thunks, names cut at 60 characters) stay as they are: the log line gives
+    the rva too, and renaming them would rewrite some 1400 rows of src/hook/trap_table.cpp (lane 261204s)."""
+    count = Counter(k for _, k, _ in named)
+    keys, seen = {}, set()
+    for rva, k, name in named:
+        if count[k] > 1 and "~" in name:
+            k += "_dtor"
+            if k in seen:
+                k += f"_{rva:x}"
+            seen.add(k)
+        keys[rva] = k
+    return keys
 
 
 def trap_table_text(rows):
@@ -1232,6 +1522,89 @@ def report(v):
         print(f"  note: callers_handled lists {s}, which is not a reference (stale?)")
 
 
+def liveleft_dead(binary):
+    """(checker, [rva]): the functions tools/liveleft.py classes DEAD (nomination only), and its checker."""
+    import liveleft
+    a = liveleft.Analysis(binary=binary, runs=False)
+    return a.chk, sorted(r for r in a.rows if a.verdicts[r][0] == "DEAD")
+
+
+def dead_main(args, nominate=liveleft_dead):
+    """--write-dead / --check-dead; the exit code."""
+    path = tsdb.ROOT / "db" / tsdb.DEAD_PROOFS
+    old = tsdb.dead_proofs()
+    exe = Path(args.binary) if args.binary else ourrefs.default_exe()
+    if not args.binary and not exe.exists():
+        exe = tsdb.main_root() / "build/Release/ts2host.exe"  # a worktree without a build
+    checker, nominated = nominate(exe)
+    funcs, note = checker.db.funcs, checker.db.binary_note
+    if note:
+        print(f"warning: {note}", file=sys.stderr)
+    dispositions = {int(r["rva"], 16): r["disposition"] for r in old if r.get("disposition")}
+    if args.dispositions:
+        dispositions.update((int(r, 16), text.strip()) for r, text in
+                            json.loads(Path(args.dispositions).read_text(encoding="utf-8")).items() if text.strip())
+    chosen = [int(r, 16) for r in args.dead_rvas.split(",")] if args.dead_rvas else []
+    if args.canaries:
+        chosen += [int(r, 16) for r in json.loads(Path(args.canaries).read_text(encoding="utf-8"))]
+    dead = set(nominated)
+    if args.check_dead:
+        chosen = [int(r["rva"], 16) for r in old]
+    targets = sorted(set(chosen) & dead) if chosen or args.check_dead else nominated
+    rows, refused = prove_rows(checker, targets, dispositions)
+    refused.update({r: ("is not DEAD in liveleft.py", "") for r in set(chosen) - dead})
+
+    def total(rvas):
+        known = {hex(r): funcs[r] for r in rvas if r in funcs}
+        return f"{len(rvas):,} rows, {tsdb.covered_bytes(known, list(known)):,} bytes"
+
+    print(f"nominated by liveleft.py: {total(nominated)}" + (f"; looked at: {total(set(chosen))}" if chosen else ""))
+    print(f"proved dead: {total([int(r['rva'], 16) for r in rows])}")
+    for rule, n in Counter(why[0] for why in refused.values()).most_common():
+        print(f"  not recorded, {rule}: {total([r for r, why in refused.items() if why[0] == rule])}")
+    if chosen or args.details:
+        for r in sorted(refused):
+            print(f"  {r:#x} {checker.db.name(r)}: {refusal(*refused[r])}")
+    if args.check_dead:
+        # What the file must say is what the same rows prove today; that more could be recorded is no fault.
+        problems = [f"{len(refused)} recorded rows have no proof any more"] if refused else []
+        if dead_text(rows, old) != (path.read_text(encoding="utf-8") if path.exists() else "") and not problems:
+            problems.append("the recorded rows' traps or stamps differ from today's proofs")
+        if note and old:
+            problems.append("the proofs need a current host build")
+        for p in problems:
+            print(f"db/{tsdb.DEAD_PROOFS} is out of date: {p}: tools/py -I tools/callers.py --write-dead")
+        return 1 if problems else 0
+    clashes = site_clashes(trap_rows(dead_db(checker.db, rows), checker.image))
+    for c in clashes:
+        print(c)
+    if clashes:
+        print(f"not written: {len(clashes)} hook or trap sites the host would not arm")
+        return 1
+    if args.dry_run:
+        print("dry run: nothing written")
+        return 0
+    if note:
+        print("not written: a dead proof rests on the scan of our build (build ts2host first)")
+        return 1
+    text = dead_text(rows, old)
+    if not path.exists() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8", newline="\n")
+    recorded = {r["rva"] for r in rows}
+    gone = [r["rva"] for r in old if r["rva"] not in recorded]
+    print(f"{path}: {len(rows)} dead proofs" + (f"; {len(gone)} open again: {', '.join(gone[:20])}" if gone else "")
+          + "; now tools/callers.py --write-traps")
+    return 0
+
+
+def dead_db(db, rows):
+    """`db` as trap_rows() reads it, with these dead proofs."""
+    import copy
+    out = copy.copy(db)
+    out.dead_proofs = rows
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("rvas", nargs="*")
@@ -1240,14 +1613,27 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-traps", nargs="?", const=TRAP_TABLE)
     ap.add_argument("--check-traps", nargs="?", const=TRAP_TABLE)
+    ap.add_argument("--write-dead", action="store_true")
+    ap.add_argument("--check-dead", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="with --write-dead: report, write nothing")
+    ap.add_argument("--canaries", help="with --write-dead: only the RVAs of this JSON list")
+    ap.add_argument("--rvas", dest="dead_rvas", help="with --write-dead: only these RVAs (comma-separated)")
+    ap.add_argument("--dispositions", help="with --write-dead: a JSON object {rva: why this slot body is dead}")
+    ap.add_argument("--details", action="store_true", help="with --write-dead: name every refused function")
     ap.add_argument("--vtable-only", action="store_true")
     ap.add_argument("--class", dest="classes", action="append", default=[])
     ap.add_argument("--group", dest="groups", action="append", default=[])
     ap.add_argument("--binary", default=None, help=f"our built host to scan (default {ourrefs.DEFAULT_EXE})")
     ap.add_argument("--no-binary", action="store_true", help="skip the binary scan (source rules only)")
     args = ap.parse_args()
+    if args.write_dead or args.check_dead:
+        if args.rvas or args.write_traps or args.check_traps or args.vtable_only or (args.write_dead and args.check_dead):
+            ap.error("--write-dead and --check-dead run alone (then --write-traps)")
+        sys.exit(dead_main(args))
+    if args.dry_run or args.canaries or args.dead_rvas or args.dispositions or args.details:
+        ap.error("--dry-run, --canaries, --rvas, --dispositions and --details go with --write-dead")
     if not (args.rvas or args.write_traps or args.check_traps or args.vtable_only):
-        ap.error("give RVAs, --vtable-only, --write-traps or --check-traps")
+        ap.error("give RVAs, --vtable-only, --write-traps, --check-traps, --write-dead or --check-dead")
     image = Image()
     db = Db(binary=False if args.no_binary or ((args.write_traps or args.check_traps) and not args.rvas) else args.binary,
             image=image)
@@ -1291,6 +1677,11 @@ def main():
             print(f"{path}: {len(rows)} traps" + (" (unchanged)" if unchanged else ""))
         elif not path.exists() or path.read_text(encoding="utf-8") != text:
             sys.exit(f"{path} is out of date: run tools/py -I tools/callers.py --write-traps")
+        clashes = site_clashes(rows)
+        for c in clashes:
+            print(c)
+        if clashes:
+            sys.exit(f"{len(clashes)} hook or trap sites the host would not arm")
         if not args.rvas:
             return
     handled = {}

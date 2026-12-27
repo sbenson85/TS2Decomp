@@ -1,0 +1,1 @@
+{"rva": "0x4519b0", "name": "ClearGlobalMenuSim", "status": "verified", "src": "src/world/GlobalMenuSim.cpp", "test": "tests/world_lot_helpers.cpp", "original_calls": [], "notes": "Lane 261215v. Hooked directly. WorldLotHelpers_ClearGlobalMenuSim. Mutants: notes/feedback/261215v.md."}

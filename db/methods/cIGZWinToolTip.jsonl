@@ -1,0 +1,3 @@
+{"iface": "cIGZWinToolTip", "slot": 3, "name": "GetWindow", "ret": "void*", "params": [], "source": "lane 261216j (annotate)", "lane": "261216j"}
+{"iface": "cIGZWinToolTip", "slot": 4, "name": "SetFont", "ret": "bool", "params": [{"name": "font", "type": "void*"}, {"name": "padX", "type": "i8"}, {"name": "padY", "type": "i8"}], "source": "lane 261216j (annotate)", "lane": "261216j"}
+{"iface": "cIGZWinToolTip", "slot": 5, "name": "SetRequest", "ret": "bool", "params": [{"name": "request", "type": "void*"}], "source": "lane 261216j (annotate)", "lane": "261216j"}

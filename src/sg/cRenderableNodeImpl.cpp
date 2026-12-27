@@ -2,8 +2,7 @@
 #include "sg/DetailObject.h"
 #include "sg/cRenderableNodeImpl.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "sg/cIDisplayList.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
 #include "sg/SGLocalString.h"
@@ -15,14 +14,10 @@ namespace nGZSceneGraph {
 
 namespace {
 
-// The detail object (0xaead80, __cdecl): slot 43 is the limit a renderable node caches.
 cIRenderGroupRegistry *Registry() { return RenderGroupRegistry(); }
 
-uint32_t DetailLimit()
-{
-    void *detail = nGZSceneGraph::GetDetailObject();
-    return VirtualCall<uint32_t(__thiscall *)(void *), 43>(detail);
-}
+// The detail object (0xaead80) is the scene's display list; the limit a renderable node caches is its frame (slot 43).
+uint32_t DetailLimit() { return static_cast<cIDisplayList *>(GetDetailObject())->GetFrame(); }
 
 } // namespace
 
@@ -71,7 +66,7 @@ cRenderGroupNameRange *cRenderableNodeImpl::MakeLayerNames(cRenderGroupNameRange
     return out;
 }
 
-void cRenderableNodeImpl::SetWorldTransform(const cRigidTransform *transform, uint32_t, uint32_t)
+void cRenderableNodeImpl::SetWorldTransform(const cRigidTransform *transform, const cLimitTransform *, uint32_t)
 {
     SetFlag(kStaleFlag, false);
     mWorld = *transform;
@@ -102,7 +97,7 @@ bool cRenderableNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cBounde
 cPersistTypeInfo *cRenderableNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cRenderableNode");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }
@@ -118,7 +113,7 @@ void cRenderableNodeImpl::Write(cIBoundedNode *outer, ifaces::cIGZPersistWriter 
     cRenderGroupNameRange range;
     MakeLayerNames(&range);
     while (!range.mCurrent->IsEqual(range.mEnd)) {
-        writer->WriteRZCharStr(const_cast<char *>(range.mCurrent->Get()));
+        writer->WriteRZCharStr(range.mCurrent->Get());
         range.mCurrent->Next();
     }
     if (range.mEnd) range.mEnd->Release();

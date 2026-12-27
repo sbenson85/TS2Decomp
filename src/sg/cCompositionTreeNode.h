@@ -27,14 +27,14 @@ public:
     static cCompositionTreeNode *__cdecl Create();
 
     // 15 (shared 0xa373c0): the context's copy if it has one, else a new node (counted); its content copied by the
-    // Impl's CloneInto (CloneCompositionInto, sg/cNodeCloneContext.h) unless mode is 2; viewed as `iid` in *out.
+    // Impl's CloneInto (sg/cNodeCloneContext.cpp) unless mode is 2; viewed as `iid` in *out.
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
 
     // 43 / 44 / 51 (0xa37380 / 0xa37360 / 0xa37260): the Impl's iterator builders 0xa37fd0 / 0xa37e40 (thiscall on the
     // Impl: out, the node, a, b), ours (MakeConstTreeIterators / MakeTreeIterators, sg/cCompositionTreeIterators.h), and 0xa37d80 (out, a), ours (MakeEmptyAttributeEntryRange,
     // sg/cNullArrayAttributeEntryIterator.h); each returns out.
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
 };
 

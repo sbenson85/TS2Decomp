@@ -60,12 +60,11 @@ void cNodeCloneContext::FindClone(cIObjectGraphNode *asked, uint32_t iid, void *
         *static_cast<void **>(out) = nullptr;
 }
 
-void __fastcall CloneCompositionInto(cCompositionTreeNodeImpl *impl, void *, cICompositionTreeNode *source,
-                                     cICompositionTreeNode *clone, cCompositionTreeNodeImpl *cloneImpl, uint32_t mode,
-                                     cINodeCloneContext *context)
+void cCompositionTreeNodeImpl::CloneInto(cICompositionTreeNode *source, cICompositionTreeNode *clone,
+                                         cCompositionTreeNodeImpl *cloneImpl, uint32_t mode, cINodeCloneContext *context)
 {
-    impl->CopyTo(source, clone, mode, context);
-    cloneImpl->mFlags = impl->mFlags;
+    CopyTo(source, clone, mode, context);
+    cloneImpl->mFlags = mFlags;
     cloneImpl->SetFlag(kQueuedFlag, false);
     cloneImpl->SetFlag(kStaleFlag, true);
     if (mode != kDeepClone) return;
@@ -73,7 +72,7 @@ void __fastcall CloneCompositionInto(cCompositionTreeNodeImpl *impl, void *, cIC
     // One context for the whole subtree: the caller's, or ours (released at the end, which frees it).
     cINodeCloneContext *const shared = context ? context : new cNodeCloneContext(source, clone);
     shared->AddRef();
-    for (cICompositionTreeNode *child = impl->mFirstChild; child; child = child->GetNextSiblingConst()) {
+    for (cICompositionTreeNode *child = mFirstChild; child; child = child->GetNextSiblingConst()) {
         cICompositionTreeNode *copy = nullptr;
         child->Clone(kDeepClone, cICompositionTreeNode::kIid, reinterpret_cast<void **>(&copy), shared);
         clone->AddChild(copy);

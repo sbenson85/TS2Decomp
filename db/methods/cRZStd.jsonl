@@ -1,0 +1,1 @@
+{"iface": "cRZStd", "class": "cRZStd", "slot": 1, "name": "Assert", "ret": "i32", "params": [{"type": "const char*", "name": "text"}], "source": "lane 261201f: vtable 0xda3e6c slot 1 0x1bf9c4 (thiscall, ret 4, reimplemented in src/rz/cRZStd.cpp): the assertion; slot 0 Printf (cdecl) calls it through the vtable with its formatted text", "tentative": true, "lane": "261201f"}

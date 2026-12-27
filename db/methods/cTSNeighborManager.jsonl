@@ -3,3 +3,4 @@
 {"iface": "cITSDataTables", "class": "cTSDataTables", "vtable": 0, "slot": 14, "name": "IsModified", "ret": "u8", "params": [], "source": "lane DE: shared 0x44c530 reads the byte +0x40", "lane": "DE"}
 {"iface": "cITSDataTables", "class": "cTSDataTables", "vtable": 0, "slot": 15, "name": "SetModified", "ret": "void", "params": [{"type": "u8", "name": "modified"}], "source": "lane DE: shared 0x44cfc0 stores the byte +0x40 (ret 4)", "lane": "DE"}
 {"iface": "cITSDataTables", "class": "cTSDataTables", "vtable": 0, "slot": 17, "name": "IsEmpty", "ret": "u8", "params": [], "source": "lane DE: 0xb631f0: the count at +0x18 is 0; SaveNeighbors deletes the record of an empty one", "lane": "DE"}
+{"iface": "cITSDataTables", "class": "cTSDataTables", "vtable": 0, "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "factgen: cRZUnknown::Release 0x1b94e9 (verified), 1 of 1 implementers ours and agreeing", "tentative": true, "lane": "261121k"}

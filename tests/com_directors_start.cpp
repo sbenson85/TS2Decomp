@@ -14,7 +14,7 @@
 //    overrides call;
 //  - the directors started through their getters: their statics are fake objects whose slot 4 is logged (the guards
 //    marked built, so the original's getters and ours return the static); the root director (0x10c9390, for
-//    GetDirectorFrameworkObject) likewise, its slot 12 returning COM object 2;
+//    GZCOM) likewise, its slot 12 returning COM object 2;
 //  - the game classes constructed by original code (0x1d8b90, 0x246110, 0x416810, 0x9704bb; ours of 0x1d8b90, 0x246110, 0x416810 and
 //    0x9704bb through their adapters, cTSPersistSystemAdapters::Construct, nTSSG::cTSSGSystemAdapters::Construct,
 //    cGZRealtimeDebugDisplayAdapters::Construct, cTSSimSystemAdapters::Construct): their constructors are
@@ -28,13 +28,17 @@
 // Constraints: where the original dereferences what it got without a test (QueryInterface after a successful creation,
 // HitMan's registry and target services, Sound's slot 43 object), the scenarios always give an object.
 #include "rz/RZMessageServer.h"
+#include "code_patch.h"
 #include "difftest.h"
+#include "ui/cTSUIToolHotKeyFilter.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "gz/cGZRealtimeDebugDisplay.h"
 #include "rz/COMDirectors.h"
 #include "rz/RZCOMDllDirectorShape.h"
 #include "rz/RZMemory.h"
+#include "rz/cRZString.h"
 #include "sg/cTSSGSystem.h"
 #include "ts/cTSPersistSystem.h"
 #include "ts/cTSSimSystem.h"
@@ -45,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <cstdlib>
 #include <string>
@@ -99,12 +104,15 @@ enum Kind { kCom, kService, kObject, kSubDirector, kRoot, kUnderTest, kMessage, 
 void **gMessageVt = nullptr;
 bool gSettingsCase = false;
 
-// TSUI OnStart (lane FB): the service object's slot 21 gives an options object (a created object) whose slot 8 reads
-// "XBreak" into a cRZString (found or not, a value from kOptionValues); the director's class map holds the tool classes
-// OnStart may erase (and two others), and its keys are logged after the call.
+// TSUI OnStart (lane FB; narrowed in lane 261221o per docs/contracts/xbreak-drm.md, user-approved 2026-12-21):
+// the dead SafeDisc/SecuROM XBreak option read (framework slot 21, options slot 8) and the eight anti-tamper
+// dispatchers (0x5b68ba..0x5b6b22) are dropped on ours. The original runs with XBreak absent and its real unpatched
+// dispatchers (null SecuROM hook pointers); the director's class map holds the five tool classes and two others, and
+// its keys are compared after the call.
 bool gOptionsCase = false;
-int gOptionReads = 0;
-const char *const kOptionValues[] = {"7", "1,7", "8", "3,8,7", ",,7,", "07", "7x", " 7", "x", "", "8,7", "70", "-7", "2,3,4,5,6,7,8,9,10,11,12,13"};
+int gXBreakServiceCalls = 0;
+int gXBreakOptionCalls = 0;
+bool gUnexpectedOptionKey = false;
 constexpr uint32_t kMapClasses[] = {0x6bb9232a, 0x27d98e43, 0xa9e3b32b, 0x29638d09, 0x4be71e86, 0x11111111, 0x7d0e0f00};
 
 void *gComVt[64], *gServiceVt[64], *gObjectVt[64], *gSubVt[64], *gRootVt[64], *gServerVt[64];
@@ -126,7 +134,7 @@ Kind KindOf(void *self)
     if (vt == gObjectVt) return kObject;
     if (vt == gSubVt) return kSubDirector;
     if (vt == gRootVt) return kRoot;
-    if (gMessageVt && vt == gMessageVt) return kMessage;
+    if (gMessageVt && (vt == gMessageVt || vt == vtpair::OurTable(0xda4064))) return kMessage; // either side's table
     return kOther;
 }
 
@@ -140,6 +148,20 @@ void *NewPoolObject()
 uint32_t Behave(void *self, int slot, int arity, const uint32_t *args)
 {
     Kind kind = KindOf(self);
+    if (gOptionsCase && kind == kService && slot == 21) {
+        // Narrowed per docs/contracts/xbreak-drm.md (user-approved 2026-12-21): XBreak CommandLine() lookup dropped
+        // on ours; return fake options object without logging or counting in gCalls (verified below by key & count).
+        ++gXBreakServiceCalls;
+        return U(NewPoolObject());
+    }
+    if (gOptionsCase && kind == kObject && slot == 8) {
+        const auto *key = reinterpret_cast<const cRZString *>(args[0]);
+        if (key && key->mString == "XBreak") {
+            ++gXBreakOptionCalls;
+            return 0x100; // option absent (authentic-copy path)
+        }
+        gUnexpectedOptionKey = true;
+    }
     gLog.push_back(0x100 + slot);
     gLog.push_back(IdOf(U(self)));
     for (int i = 0; i < arity; ++i) gLog.push_back(IdOf(args[i]));
@@ -164,11 +186,10 @@ uint32_t Behave(void *self, int slot, int arity, const uint32_t *args)
         if (slot == 3) {
             int k = gCreates++;
             if ((gCreateOut >> k) & 1) *reinterpret_cast<void **>(args[2]) = NewPoolObject();
-            return (gCreateRet >> k) & 1;
+            return 0x100 | ((gCreateRet >> k) & 1); // a bool in al: the callers test the low byte only
         }
         break;
     case kService:
-        if (slot == 21 && gOptionsCase) return U(NewPoolObject());
         if (slot == 5) {
             int k = gQueries++;
             if (!((gQueryNull >> k) & 1)) *reinterpret_cast<void **>(args[2]) = NewPoolObject();
@@ -183,21 +204,6 @@ uint32_t Behave(void *self, int slot, int arity, const uint32_t *args)
             return 1;
         }
         if (slot == 43) return U(NewPoolObject());
-        if (slot == 8 && gOptionsCase) {
-            // The key (a cRZString: vtable, std::string at +4, count at +0x1c), then the out string filled.
-            auto *key = reinterpret_cast<const uint32_t *>(args[0]);
-            gLog.push_back(key[0]);
-            gLog.push_back(key[7]);
-            const std::string &text = *reinterpret_cast<const std::string *>(key + 1);
-            gLog.push_back(static_cast<uint32_t>(text.size()));
-            for (char c : text) gLog.push_back(static_cast<uint8_t>(c));
-            auto *out = reinterpret_cast<uint32_t *>(args[1]);
-            gLog.push_back(out[0]);
-            int k = gOptionReads++;
-            const size_t count = sizeof(kOptionValues) / sizeof(kOptionValues[0]);
-            reinterpret_cast<std::string *>(out + 1)->assign(kOptionValues[(gCreateRet >> (8 * k + 16)) % count]);
-            return ((gCreateOut >> (k + 20)) & 1) ? 0x101 : 0x100;
-        }
         if (slot == 9 && gSettingsCase) {
             // The name (a std::string-shaped service string: text at +0 or through it, size at +0x10, capacity at +0x14).
             auto *s = reinterpret_cast<const uint32_t *>(args[0]);
@@ -206,7 +212,9 @@ uint32_t Behave(void *self, int slot, int arity, const uint32_t *args)
             for (uint32_t i = 0; i < s[4]; ++i) gLog.push_back(static_cast<uint8_t>(text[i]));
             gLog.push_back(reinterpret_cast<uint8_t *>(args[1])[4]);
             reinterpret_cast<uint8_t *>(args[1])[4] = static_cast<uint8_t>(gCreateRet >> 8);
-            gLog.push_back(reinterpret_cast<uint32_t *>(args[1])[0]); // the AnyBoolean's vtable (an image address)
+            uint32_t vt = reinterpret_cast<uint32_t *>(args[1])[0];
+            vtpair::ToGameWords(&vt, sizeof(vt));
+            gLog.push_back(vt); // the AnyBoolean's vtable (mapped to the game's image address)
         }
         break;
     case kSubDirector:
@@ -396,12 +404,12 @@ struct Case {
     bool qi;          // a successful creation always gives an object (QueryInterface follows)
     bool nullableQueries;
     bool objectSlot3TakesId;
-    bool root;        // the root director (GetDirectorFrameworkObject)
+    bool root;        // the root director (GZCOM)
     bool soundCache;  // the cached sound service global 0x10f51b4
     bool alwaysOut = false; // every creation gives an object (the original uses it untested)
 };
 
-// 0x5b7a9c (TSUI's, cdecl, no arguments; still the game's): patched to a logged call.
+// 0x5b7a9c (RegisterUIToolHotKeyFilter, cdecl, no arguments): patched on both sides to a logged call.
 void __cdecl FakeTSUIRegister()
 {
     gLog.push_back(0x5b7a);
@@ -489,7 +497,8 @@ Outcome RunRoute(difftest::Context &ctx, const Case &t, int route, uint32_t cach
     gPoolUsed = 0;
     gCtorCount = 0;
     gCreates = gQueries = gQis = gCalls = 0;
-    gOptionReads = 0;
+    gXBreakServiceCalls = gXBreakOptionCalls = 0;
+    gUnexpectedOptionKey = false;
     if (gOptionsCase)
         for (uint32_t clsid : kMapClasses) reinterpret_cast<Base *>(d)->Base::AddCls(clsid, &gRoot);
     gLog.clear();
@@ -505,6 +514,11 @@ Outcome RunRoute(difftest::Context &ctx, const Case &t, int route, uint32_t cach
     out.calls = gCalls;
     out.log = gLog;
     if (gOptionsCase) {
+        if (gUnexpectedOptionKey) ctx.Fail("%s: non-XBreak option key passed to slot 8", t.name);
+        if (route == 0 && out.escaped == 0 && (gXBreakServiceCalls != 2 || gXBreakOptionCalls != 2)) {
+            ctx.Fail("%s: expected exactly 2 XBreak CommandLine/IsSwitchPresent reads on original, got %d / %d",
+                     t.name, gXBreakServiceCalls, gXBreakOptionCalls);
+        }
         // The class map after the call, in key order.
         std::vector<uint32_t> keys;
         for (const auto &entry : reinterpret_cast<Base *>(d)->mClasses) keys.push_back(entry.first);
@@ -530,7 +544,8 @@ Outcome RunRoute(difftest::Context &ctx, const Case &t, int route, uint32_t cach
     return out;
 }
 
-void RunCase(difftest::Context &ctx, const Case &t)
+// The world of case `t` around `scenarios`, which runs its routes.
+template <class Scenarios> void InWorld(difftest::Context &ctx, const Case &t, Scenarios scenarios)
 {
     BuildWorld(t.objectSlot3TakesId);
     EpochScope epoch(ctx);
@@ -547,7 +562,7 @@ void RunCase(difftest::Context &ctx, const Case &t)
     ctors.push_back(std::make_unique<Jump>(reinterpret_cast<void *>(&cGZRealtimeDebugDisplayAdapters::Construct), reinterpret_cast<void *>(&FakeCtor)));
     // And the sim system (0x416810), ours through cTSSimSystemAdapters::Construct.
     ctors.push_back(std::make_unique<Jump>(reinterpret_cast<void *>(&cTSSimSystemAdapters::Construct), reinterpret_cast<void *>(&FakeCtor)));
-    Jump tsuiRegister(ctx.image.At(0x5b7a9c), reinterpret_cast<void *>(&FakeTSUIRegister));
+    shape::StandIn tsuiRegister(0x5b7a9c, &RegisterUIToolHotKeyFilter, &FakeTSUIRegister);
     std::vector<std::unique_ptr<FakeStatic>> statics;
     for (unsigned i : t.subs)
         statics.push_back(std::make_unique<FakeStatic>(ctx, kDirectorSpecs[i].staticRva, (kDirectorSpecs[i].flags & kStaticInit) ? 0 : kDirectorSpecs[i].guardRva, gSubVt));
@@ -558,6 +573,15 @@ void RunCase(difftest::Context &ctx, const Case &t)
     *serviceGlobal = &gService;
     uint32_t savedCache = *ctx.image.At<uint32_t>(0x10f51b4);
 
+    scenarios();
+
+    gThrowAt = -1;
+    *serviceGlobal = savedService;
+    *ctx.image.At<uint32_t>(0x10f51b4) = savedCache;
+}
+
+void RunRandomScenarios(difftest::Context &ctx, const Case &t)
+{
     std::mt19937 rng(0xE7000 + t.rva);
     unsigned withThrows = 0, compared = 0;
     for (int scenario = 0; scenario < 48; ++scenario) {
@@ -587,10 +611,9 @@ void RunCase(difftest::Context &ctx, const Case &t)
             ++compared;
             if (mode >= 0) ++withThrows;
             for (int route = 1; route < routes; ++route) {
-                bool same = o[0].escaped == o[route].escaped && o[0].log == o[route].log && (o[0].escaped != 0 || o[0].result == o[route].result);
+                bool same = o[0].escaped == o[route].escaped && vtpair::SameWords(o[0].log, o[route].log) && (o[0].escaped != 0 || o[0].result == o[route].result);
                 if (!same) {
-                    size_t at = 0;
-                    while (at < o[0].log.size() && at < o[route].log.size() && o[0].log[at] == o[route].log[at]) ++at;
+                    const size_t at = vtpair::FirstDiff(o[0].log, o[route].log);
                     ctx.Fail("%s %s (scenario %d, throw at %d): escaped %lx/%lx, result %d/%d, logs %zu/%zu words, first difference at word %zu (%x/%x)",
                              t.name, route == 1 ? "ours" : "adapter", scenario, mode, o[0].escaped, o[route].escaped, o[0].result, o[route].result,
                              o[0].log.size(), o[route].log.size(), at, at < o[0].log.size() ? o[0].log[at] : 0, at < o[route].log.size() ? o[route].log[at] : 0);
@@ -599,22 +622,27 @@ void RunCase(difftest::Context &ctx, const Case &t)
             }
         }
     }
-    gThrowAt = -1;
-    *serviceGlobal = savedService;
-    *ctx.image.At<uint32_t>(0x10f51b4) = savedCache;
     if (withThrows == 0 && t.what != What::Free) ctx.Fail("%s: no exception scenario ran", t.name);
     if (compared == 0) ctx.Fail("%s: nothing compared", t.name);
+}
+
+void RunCase(difftest::Context &ctx, const Case &t)
+{
+    InWorld(ctx, t, [&] { RunRandomScenarios(ctx, t); });
 }
 
 template <unsigned N> void *OnStartAdapter() { return reinterpret_cast<void *>(&rz::cCOMDirectorAdapters<N>::OnStart); }
 
 // TSUI PostAppInit's allocation (the image's RZMalloc 0x1be3b0 behind 0x1c03b7, and our RZMemory::Malloc): plain poisoned
-// memory, logged with its size; the message is known by identity 0x700.
+// memory, logged with its size; the message is known by identity 0x700. At the scenario's failure point it gives null
+// rather than throwing: the game's allocator reports failure that way and never throws, and our message's operator new is
+// noexcept (the new expression checks the block, as the game's call site does). A narrowing (lane 261201r): the case that
+// threw out of the allocation now runs the null-block path on both sides.
 void *__cdecl TestMalloc(uint32_t bytes)
 {
     gLog.push_back(0xA110);
     gLog.push_back(bytes);
-    if (gCalls++ == gThrowAt) throw 12;
+    if (gCalls++ == gThrowAt) return nullptr;
     void *p = malloc(bytes);
     std::memset(p, 0xcd, bytes);
     Know(p, 0x700);
@@ -632,6 +660,7 @@ void *__cdecl FakeMessageServer()
 struct MessageVtablePatch {
     void **vt;
     void *saved[12];
+    std::optional<vtpair::MirrorSlots> ours; // our messages reach the same recorders through our table
     explicit MessageVtablePatch(difftest::Context &ctx) : vt(ctx.image.At<void *>(0xda4064))
     {
         DWORD old;
@@ -641,6 +670,7 @@ struct MessageVtablePatch {
         vt[2] = kRecs[0][2];
         vt[5] = kRecs[1][5];
         vt[11] = kRecs[1][11];
+        ours.emplace(0xda4064u, vt, std::initializer_list<unsigned>{1, 2, 5, 11});
         gMessageVt = vt;
     }
     MessageVtablePatch(const MessageVtablePatch &) = delete;
@@ -651,25 +681,6 @@ struct MessageVtablePatch {
         gMessageVt = nullptr;
     }
 };
-
-// TSUI OnStart's dispatchers (cdecl, two arguments; the game's on both sides), patched to logged fakes. The two queries
-// answer from the scenario; the two checks give their argument back or the value that skips the erase.
-template <uint32_t Rva> int __cdecl FakeDispatch(int a, int b)
-{
-    gLog.push_back(Rva);
-    gLog.push_back(static_cast<uint32_t>(a));
-    gLog.push_back(static_cast<uint32_t>(b));
-    if (gCalls++ == gThrowAt) throw 14;
-    switch (Rva) {
-    case 0x5b696a: return ((gCreateRet >> 40) & 1) ? 0x1cf : 0x77;
-    case 0x5b6a72: return ((gCreateRet >> 41) & 1) ? -0x16 : 0x55;
-    case 0x5b68ba: return ((gCreateRet >> 42) & 1) ? a : 0x1cf;
-    case 0x5b69c2: return ((gCreateRet >> 43) & 1) ? b : -0x16;
-    default: return 0x3c3c;
-    }
-}
-// 0x830972 (atoi, the CRT's): the library function, so the original's import-using copy is not run.
-int __cdecl LibraryAtoi(const char *text) { return std::atoi(text); }
 
 const std::vector<unsigned> kAppSubs = {kDir_Event, kDir_CompGeom, kDir_Graphics, kDir_Draw2D, kDir_TSSG, kDir_TSUI, kDir_TSPersist, kDir_TSSim,
                                         kDir_PathPlan, kDir_Expat, kDir_TSWeb, kDir_TSCommon, kDir_TSCAS, kDir_Lua5, kDir_MadCow};
@@ -700,6 +711,44 @@ DIFF_TEST(COMDirectorsStart_TSCAS, 0xcb54a0)
 {
     // Adapter dropped (lane GT; trapped under the constructor and destructor-body switches): two routes.
     RunCase(ctx, {"TSCAS", 0xcb54a0, What::OnStart, kDir_TSCAS, 0, nullptr, {}, true, false, true, false, false});
+}
+
+// Every way TSCAS's three services can get lost: the class object not there (its out parameter left alone, or filled and
+// still refused), or there without the cIGZSystemService interface. The start goes on and answers true whatever happens, so a
+// lost service is seen in the framework's list alone: ours must ask for the same classes and add the same objects.
+DIFF_TEST(COMDirectorsStart_TSCASLostServices, 0xcb54a0)
+{
+    const Case t{"TSCAS", 0xcb54a0, What::OnStart, kDir_TSCAS, 0, nullptr, {}, true, false, true, false, false};
+    constexpr uint32_t kClasses[][2] = {{0xeb7d6500, 0xcb7d64f8}, {0x2c4f295b, 0x2c4f2954}, {0x0bcf1b60, 0x0bcf1b58}};
+    constexpr uint32_t kSlot3 = 0x103, kComObject = 2, kFramework = 3; // as Behave logs GetClassObject and AddSystemService
+    InWorld(ctx, t, [&] {
+        gThrowAt = -1;
+        gQueryNull = 0;
+        for (uint32_t scenario = 0; scenario < 128; ++scenario) {
+            const uint32_t found = scenario & 7, lacksInterface = scenario >> 3 & 7;
+            const bool filledWhenRefused = (scenario & 64) != 0;
+            gCreateRet = found;
+            gCreateOut = filledWhenRefused ? 7 : found;
+            gQiNull = lacksInterface; // the k-th query, so of the k-th class found
+            const Outcome original = RunRoute(ctx, t, 0, 0), ours = RunRoute(ctx, t, 1, 0);
+            ++ctx.cases;
+            if (original.escaped || ours.escaped || !original.result || !ours.result)
+                ctx.Fail("TSCAS, scenario %u: escaped %lx/%lx, result %d/%d", scenario, original.escaped, ours.escaped, original.result, ours.result);
+            if (!vtpair::SameWords(original.log, ours.log)) ctx.Fail("TSCAS, scenario %u: the calls differ", scenario);
+
+            std::vector<uint32_t> asked;
+            unsigned added = 0, addedNull = 0;
+            for (size_t i = 0; i + 2 < ours.log.size(); ++i) {
+                if (ours.log[i] != kSlot3) continue;
+                if (ours.log[i + 1] == kComObject) asked.insert(asked.end(), {ours.log[i + 2], ours.log[i + 3]});
+                if (ours.log[i + 1] == kFramework) ++(ours.log[i + 2] ? added : addedNull);
+            }
+            if (asked.size() != 6 || std::memcmp(asked.data(), kClasses, sizeof(kClasses)) != 0) ctx.Fail("TSCAS, scenario %u: other classes asked for", scenario);
+            const unsigned count = std::popcount(found), without = std::popcount(lacksInterface & ((1u << count) - 1));
+            if (added != count - without || addedNull != without)
+                ctx.Fail("TSCAS, scenario %u: %u services and %u nulls added, not %u and %u", scenario, added, addedNull, count - without, without);
+        }
+    });
 }
 
 DIFF_TEST(COMDirectorsStart_TSAppFW, 0xc2beec)
@@ -763,23 +812,13 @@ DIFF_TEST(COMDirectorsStart_TSUIPostAppInit, 0x5b763c)
     gSettingsCase = false;
 }
 
-// Lane FB. The four sub-directors are fake statics; the COM argument creates the five services (or not, with any
-// answer); the options object's two reads and the four dispatchers answer from the scenario; the class map's keys after
-// the call are compared. (Every erased class is present, so the original's erase of an absent class, end(), is not run.)
+// Lane FB; narrowed in lane 261221o per docs/contracts/xbreak-drm.md (user-approved 2026-12-21): the original runs its
+// real unpatched anti-tamper dispatchers (null SecuROM hook pointers) with XBreak absent; ours drops the XBreak scan
+// and dispatcher calls. Every non-DRM call, argument, throw mode, and class-map key is still compared identically.
 DIFF_TEST(COMDirectorsStart_TSUIOnStart, 0x5b72e7)
 {
     gOptionsCase = true;
     {
-        std::vector<std::unique_ptr<Jump>> patches;
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b696a), reinterpret_cast<void *>(&FakeDispatch<0x5b696a>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b6a72), reinterpret_cast<void *>(&FakeDispatch<0x5b6a72>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b68ba), reinterpret_cast<void *>(&FakeDispatch<0x5b68ba>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b69c2), reinterpret_cast<void *>(&FakeDispatch<0x5b69c2>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b6aca), reinterpret_cast<void *>(&FakeDispatch<0x5b6aca>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b6912), reinterpret_cast<void *>(&FakeDispatch<0x5b6912>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b6b22), reinterpret_cast<void *>(&FakeDispatch<0x5b6b22>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x5b6a1a), reinterpret_cast<void *>(&FakeDispatch<0x5b6a1a>)));
-        patches.push_back(std::make_unique<Jump>(ctx.image.At(0x830972), reinterpret_cast<void *>(&LibraryAtoi)));
         RunCase(ctx, {"TSUIOnStart", 0x5b72e7, What::OnStart, kDir_TSUI, 0, nullptr /* adapter dropped, lane GT */, {kDir_Win, kDir_Script, kDir_UIScript, kDir_XmlUtils},
                       false, false, true, false, false});
     }

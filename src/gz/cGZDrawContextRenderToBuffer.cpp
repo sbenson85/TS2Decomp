@@ -15,6 +15,13 @@ using namespace nGZDrawSoftRender;
 
 namespace {
 
+// A channel moved toward `to` by weight/256 of the way, rounded to nearest (the coverage blend of FillPolygon).
+inline uint8_t BlendChannel(uint8_t from, int32_t to, int32_t weight)
+{
+    constexpr int32_t kHalf = 0x80;
+    return static_cast<uint8_t>(from + (((to - from) * weight + kHalf) >> 8));
+}
+
 // A float rounded to the nearest integer, ties to even (the original's fistp, in the default rounding mode).
 inline int32_t RoundToInt(float value) { return _mm_cvtss_si32(_mm_set_ss(value)); }
 
@@ -151,10 +158,10 @@ void cGZDrawContextRenderToBuffer::SetColors(uint32_t first, uint32_t count, con
     }
 }
 
-void cGZDrawContextRenderToBuffer::vf8(uint32_t value) { mBlend = static_cast<int32_t>(value) > 0; }
-void cGZDrawContextRenderToBuffer::vf9(uint8_t value) { mFlag42 = value; }
-void cGZDrawContextRenderToBuffer::vf10(uint8_t value) { mModulate = value; }
-void cGZDrawContextRenderToBuffer::vf11(uint8_t value) { mAntialias = value; }
+void cGZDrawContextRenderToBuffer::SetBlendMode(uint32_t value) { mBlend = static_cast<int32_t>(value) > 0; }
+void cGZDrawContextRenderToBuffer::SetPremultipliedAlpha(uint8_t value) { mPremultiplied = value; }
+void cGZDrawContextRenderToBuffer::SetTextureModulate(uint8_t value) { mModulate = value; }
+void cGZDrawContextRenderToBuffer::SetAntialias(uint8_t value) { mAntialias = value; }
 void cGZDrawContextRenderToBuffer::SetLineWidth(float) {}
 
 void cGZDrawContextRenderToBuffer::SetGradient(const float *coefficients, float x, float y)
@@ -226,15 +233,15 @@ void cGZDrawContextRenderToBuffer::SetTextureClip(const cGZRect *clip)
     mTextureClip = *clip;
 }
 
-void cGZDrawContextRenderToBuffer::vf17() {}
+void cGZDrawContextRenderToBuffer::Flush() {}
 
-void cGZDrawContextRenderToBuffer::vf18()
+void cGZDrawContextRenderToBuffer::BeginBatch()
 {
     mBatchLevel = 0;
     UpdateLock();
 }
 
-void cGZDrawContextRenderToBuffer::vf19()
+void cGZDrawContextRenderToBuffer::EndBatch()
 {
     mBatchLevel = 2;
     UpdateLock();
@@ -325,7 +332,7 @@ void cGZDrawContextRenderToBuffer::DrawSpans(const int32_t *spanWords, uint32_t 
     }
     params.color = mColors[0];
     uint32_t mode;
-    if (mBlend) mode = mModulate ? 3 + (mFlag42 != 0 ? 1 : 0) : 1;
+    if (mBlend) mode = mModulate ? 3 + (mPremultiplied != 0 ? 1 : 0) : 1;
     else mode = mModulate ? 2 : 0;
 
     if (mTextureClipped) {
@@ -437,9 +444,9 @@ void cGZDrawContextRenderToBuffer::FillPolygon(const float *points, int32_t coun
                             const uint32_t pixel = mTarget->GetPixel(x, row);
                             uint8_t r, g, b;
                             mTarget->ConvertNativeValueToRGB(pixel, &r, &g, &b);
-                            r = static_cast<uint8_t>(r + (((red - r) * weight + 0x80) >> 8));
-                            g = static_cast<uint8_t>(g + (((green - g) * weight + 0x80) >> 8));
-                            b = static_cast<uint8_t>(b + (((blue - b) * weight + 0x80) >> 8));
+                            r = BlendChannel(r, red, weight);
+                            g = BlendChannel(g, green, weight);
+                            b = BlendChannel(b, blue, weight);
                             mTarget->SetPixel(x, row, mTarget->ConvertRGBValueToNative(r, g, b));
                         }
                     }

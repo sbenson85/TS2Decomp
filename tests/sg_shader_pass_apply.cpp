@@ -11,6 +11,7 @@
 #include "game/game.h"
 #include "gz/RenderStates.h"
 #include "sg/cShader.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -45,7 +46,7 @@ struct FakeState : Pads<11> {
     virtual void ApplyCommand(uint32_t command)                               // 12
     {
         const auto *c = reinterpret_cast<const nGZGraphic4::cClippingState *>(uintptr_t(command));
-        Note("st-command", Id(c->mVTable) - Id(GameAddress<void>(nGZGraphic4::cClippingState::kVTable)), c->mId, c->mSize,
+        Note("st-command", vtpair::IsTable(*reinterpret_cast<const void *const *>(c), nGZGraphic4::cClippingState::kVTable), c->mId, c->mSize,
              c->mEnabled);
     }
     virtual void p13() {}
@@ -73,33 +74,40 @@ struct FakeGeometry : Pads<6> {
     }
 };
 
+// An address as whatever interface a pass member holds it as.
+struct AnyPtr {
+    uintptr_t v;
+    template <class T> operator T *() const { return reinterpret_cast<T *>(v); }
+};
+AnyPtr Any(const void *p) { return AnyPtr{reinterpret_cast<uintptr_t>(p)}; }
+
 // A part: 8 maps the frame (the mapper), 11 applies (a controller); any other slot logs that it was called.
 ShaderFrame *gMapped = nullptr;
-struct FakePart : cIShaderPart {
+struct FakePart {
     uint32_t id = 0;
-    void Slot0() override { Note("s0", id); }
-    void AddRef() override { Note("s1", id); }
-    void Release() override { Note("s2", id); }
-    void Reset() override { Note("s3", id); }
-    void Slot4() override { Note("s4", id); }
-    void Slot5() override { Note("s5", id); }
-    void Slot6() override { Note("s6", id); }
-    void Slot7() override { Note("s7", id); }
-    ShaderFrame *MapFrame(ShaderFrame *frame, ShaderRenderCtx *ctx) override
+    virtual void Slot0() { Note("s0", id); }
+    virtual void AddRef() { Note("s1", id); }
+    virtual void Release() { Note("s2", id); }
+    virtual void Reset() { Note("s3", id); }
+    virtual void Slot4() { Note("s4", id); }
+    virtual void Slot5() { Note("s5", id); }
+    virtual void Slot6() { Note("s6", id); }
+    virtual void Slot7() { Note("s7", id); }
+    virtual ShaderFrame *MapFrame(ShaderFrame *frame, cGeometryRenderContext *ctx)
     {
         Note("map", id, Id(frame), Id(ctx));
         return gMapped;
     }
-    const uint32_t *Slot9(void *, const void *) override { Note("s9", id); return nullptr; }
-    void Slot10() override { Note("s10", id); }
-    void Apply(ShaderRenderCtx *ctx, ShaderFrame *frame) override { Note("apply", id, Id(ctx), Id(frame)); }
-    void Slot12(void *, const void *) override { Note("s12", id); }
-    void EndState(void *) override { Note("s13", id); }
+    virtual const uint32_t *Slot9(void *, const void *) { Note("s9", id); return nullptr; }
+    virtual void Slot10() { Note("s10", id); }
+    virtual void Apply(cGeometryRenderContext *ctx, ShaderFrame *frame) { Note("apply", id, Id(ctx), Id(frame)); }
+    virtual void Slot12(void *, const void *) { Note("s12", id); }
+    virtual void EndState(cGeometryRenderContext *) { Note("s13", id); }
 };
 
 constexpr uint32_t kApplyRvas[8] = {0xaa44d0, 0xaa3d70, 0xaa3e90, 0xaa3f70, 0xaa40a0, 0xaa4180, 0xaa42b0, 0xaa43a0};
 
-void SetVec(ShaderPartVec &v, std::vector<cIShaderPart *> &store)
+void SetVec(ShaderPartVec &v, std::vector<cIShaderComponent *> &store)
 {
     v.mBegin = store.data();
     v.mEnd = store.data() + store.size();
@@ -123,7 +131,7 @@ void RunApply(difftest::Context &ctx, uint32_t index)
     FakePart parts[8];
     for (uint32_t i = 0; i < 8; ++i) parts[i].id = 0x10 + i;
     std::vector<uint8_t> rcMem(0x2c0), frameA(0x40), frameB(0x40);
-    ShaderRenderCtx *rc = reinterpret_cast<ShaderRenderCtx *>(rcMem.data());
+    cGeometryRenderContext *rc = reinterpret_cast<cGeometryRenderContext *>(rcMem.data());
     ShaderFrame *fa = reinterpret_cast<ShaderFrame *>(frameA.data());
     ShaderFrame *fb = reinterpret_cast<ShaderFrame *>(frameB.data());
     int drawn = 0, skipped = 0, blocks = 0, clipOn = 0;
@@ -133,8 +141,8 @@ void RunApply(difftest::Context &ctx, uint32_t index)
         for (auto &b : frameA) b = uint8_t(rng());
         for (auto &b : frameB) b = uint8_t(rng());
         rc->mState = reinterpret_cast<nGZGraphic4::cIDeviceState *>(&state);
-        fa->m0c = Id(&geoA);
-        fb->m0c = Id(&geoB);
+        fa->mGeometry = Any(&geoA);
+        fb->mGeometry = Any(&geoB);
         gMapped = fb;
         geoA.prepared = (bits & 3) == 0 ? 0xffffffff : rng();
         geoB.prepared = (bits & 0xc) == 0 ? 0xffffffff : rng();
@@ -144,22 +152,22 @@ void RunApply(difftest::Context &ctx, uint32_t index)
         ShaderPass pass;
         std::memset(&pass, 0, sizeof(pass));
         for (uint32_t i = 0; i < sizeof(pass); ++i) reinterpret_cast<uint8_t *>(&pass)[i] = uint8_t(rng());
-        pass.mB4 = Flag(rng());
-        pass.mB5 = Flag(rng());
-        pass.mB6 = Flag(rng());
-        pass.mB7 = Flag(rng());
-        pass.mB3e = Flag(rng());
-        pass.mP8 = &parts[0];
-        pass.mPc = reinterpret_cast<cIShaderPart *>(uintptr_t(0x5000 + (rng() & 0xff)));
-        pass.mP10 = reinterpret_cast<cIShaderPart *>(uintptr_t(0x6000 + (rng() & 0xff)));
-        pass.mP20 = reinterpret_cast<cIShaderPart *>(uintptr_t(0x7000 + (rng() & 0xff)));
-        std::vector<cIShaderPart *> v14, v24, v30, v58;
-        for (uint32_t n = rng() % 4, i = 0; i < n; ++i) v14.push_back(&parts[1 + rng() % 7]);
-        for (uint32_t n = rng() % 4, i = 0; i < n; ++i) v24.push_back(&parts[1 + rng() % 7]);
-        SetVec(pass.mV14, v14);
-        SetVec(pass.mV24, v24);
-        SetVec(pass.mV30, v30);
-        SetVec(pass.mV58, v58);
+        pass.mAlwaysApplyStateBlock = Flag(rng());
+        pass.mHardware = Flag(rng());
+        pass.mHardwareVertexProcessing = Flag(rng());
+        pass.mWholeVertexFormat = Flag(rng());
+        pass.mClipAlways = Flag(rng());
+        pass.mStrategy = Any(&parts[0]);
+        pass.mPreprocessProgram = AnyPtr{uintptr_t(0x5000 + (rng() & 0xff))};
+        pass.mPreprocessDeclaration = AnyPtr{uintptr_t(0x6000 + (rng() & 0xff))};
+        pass.mStateBlock = AnyPtr{uintptr_t(0x7000 + (rng() & 0xff))};
+        std::vector<cIShaderComponent *> v14, v24, v30, v58;
+        for (uint32_t n = rng() % 4, i = 0; i < n; ++i) v14.push_back(Any(&parts[1 + rng() % 7]));
+        for (uint32_t n = rng() % 4, i = 0; i < n; ++i) v24.push_back(Any(&parts[1 + rng() % 7]));
+        SetVec(pass.mPreprocessControllers, v14);
+        SetVec(pass.mDynamicControllers, v24);
+        SetVec(pass.mEndStateControllers, v30);
+        SetVec(pass.mControllers, v58);
         const uint32_t outIn = (bits & 0x30) == 0 ? 0xffffffff : rng();
         const uint32_t flag = (bits & 0x40) ? rng() & ~0xffu : rng();
 

@@ -19,8 +19,7 @@ void SimTraceLog::LogSearchStart(const char *name, int32_t tick, int32_t objectI
 
     if (mSink == nullptr) {
         // A text file stream (cRZOFStream, rz/RZFileStreams.h): the name and four zeros.
-        void *const block = ::operator new(sizeof(cRZOFStream));
-        mSink = block ? static_cast<cRZOFStream *>(block)->Construct(*fileName.mString.AsInterface(), 0, 0, 0, 0) : nullptr;
+        mSink = new cRZOFStream(*fileName.mString.AsInterface(), 0, 0, 0, 0);
     }
     ifaces::TraceSink *const sink = As<ifaces::TraceSink>(mSink);
     sink->WriteText("Me Object");

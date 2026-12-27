@@ -1,8 +1,10 @@
 // Differential tests for cRZString's mutating, searching and refcounting methods. Each case builds
-// two identical objects (both with the original vtable), runs the original method on one and ours
-// on the other, then compares return values and the whole objects. Positions stay in range: out of
+// two identical objects, the original's with the game's vtable and ours built by our constructor (our vtable, so
+// ours runs our members and our inner slot calls), runs the original method on one and ours on the other, then
+// compares return values and the whole objects. Argument strings carry the game's table on both sides. Positions stay in range: out of
 // range ones throw std::out_of_range in both versions, which the harness can't run for the original.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "rz/cRZString.h"
 
 #include <windows.h>
@@ -31,19 +33,27 @@ struct Gen {
     bool Coin() { return rng() % 2 != 0; }
 };
 
-cRZString *New(const difftest::Context &ctx, const std::string &s, uint32_t refs = 1)
+// A string with the game's table (`game`) or our constructor's.
+cRZString *New(const difftest::Context &ctx, const std::string &s, uint32_t refs = 1, bool game = true)
 {
-    auto *r = new cRZString{};
-    r->mVTable = ctx.image.At(kVTable);
+    auto *r = new cRZString(s.c_str());
     r->mString = s;
     r->mRefCount = refs;
+    if (game) r->mVTable = ctx.image.At(kVTable);
     return r;
+}
+
+// Frees a string from New without a virtual call (the game's table would run the original slot 33).
+void Free(cRZString *s)
+{
+    s->cRZString::~cRZString();
+    ::operator delete(s);
 }
 
 struct Pair {
     cRZString *orig, *ours;
-    Pair(const difftest::Context &ctx, const std::string &s, uint32_t refs = 1) : orig(New(ctx, s, refs)), ours(New(ctx, s, refs)) {}
-    ~Pair() { delete orig; delete ours; }
+    Pair(const difftest::Context &ctx, const std::string &s, uint32_t refs = 1) : orig(New(ctx, s, refs)), ours(New(ctx, s, refs, false)) {}
+    ~Pair() { Free(orig); delete ours; }
     bool Same() const { return orig->mString == ours->mString && orig->mRefCount == ours->mRefCount; }
 };
 
@@ -90,7 +100,7 @@ DIFF_TEST(cRZString_CopyAssignResize, 0x1accfe)
         const cIGZString &o = *other->AsInterface();
         Pair a(ctx, start), b(ctx, start), c(ctx, start);
         void *ret = assign(a.orig, other);
-        cRZString *got = a.ours->Assign(o);
+        cRZString *got = &(*a.ours = o);
         copy(b.orig, other);
         b.ours->Copy(o);
         uint32_t n = g.Below(50);
@@ -101,7 +111,7 @@ DIFF_TEST(cRZString_CopyAssignResize, 0x1accfe)
         if (!b.Same()) ctx.Fail("Copy '%s' <- '%s'", Show(start).c_str(), Show(src).c_str());
         if (!c.Same()) ctx.Fail("Resize(%u) '%s'", n, Show(start).c_str());
         if (other->mString != src) ctx.Fail("source string modified");
-        delete other;
+        Free(other);
     }
 }
 
@@ -139,7 +149,7 @@ DIFF_TEST(cRZString_AppendInsertReplaceErase, 0x1acabf)
         { Pair x(ctx, start); check("Replace(obj)", x, replaceObj(x.orig, pos, other), x.ours->Replace(pos, o)); }
         { Pair x(ctx, start); check("Replace(char*,count)", x, replaceLen(x.orig, pos, p, count), x.ours->Replace(pos, p, count)); }
         { Pair x(ctx, start); check("Erase", x, erase(x.orig, pos, count), x.ours->Erase(pos, count)); }
-        delete other;
+        Free(other);
     }
 }
 
@@ -161,7 +171,7 @@ DIFF_TEST(cRZString_FindRFind, 0x1ace61)
         }
         bool cs = g.Coin();
         uint32_t pos = g.Below(4) == 0 ? UINT32_MAX : g.Below(static_cast<uint32_t>(hay.size()) + 3);
-        cRZString *self = New(ctx, hay), *other = New(ctx, needle);
+        cRZString *self = New(ctx, hay, 1, false), *other = New(ctx, needle);
         const cIGZString &o = *other->AsInterface();
         int32_t w, r;
         ctx.cases += 4;
@@ -175,7 +185,7 @@ DIFF_TEST(cRZString_FindRFind, 0x1ace61)
             ctx.Fail("RFind(char*) '%s' in '%s' pos %d cs %d: original %d, ours %d", Show(needle).c_str(), Show(hay).c_str(), (int)pos, cs, w, r);
         if (self->mString != hay || other->mString != needle) ctx.Fail("Find modified a string");
         delete self;
-        delete other;
+        Free(other);
     }
 }
 
@@ -201,13 +211,13 @@ DIFF_TEST(cRZString_RefCountQueryInterface, 0x1ad1c0)
             if (wa != wb || !x.Same()) ctx.Fail("AddRef refs %u: original %u, ours %u", refs, wa, wb);
         }
         // Release: at refs <= 1 the object deletes itself through its vtable (slot 33).
-        cRZString *a = New(ctx, s, refs), *b = New(ctx, s, refs);
+        cRZString *a = New(ctx, s, refs), *b = New(ctx, s, refs, false);
         uint32_t ra = release(a), rb = b->Release();
         ++ctx.cases;
         if (ra != rb) ctx.Fail("Release refs %u: original %u, ours %u", refs, ra, rb);
         if (refs > 1) {
             if (a->mRefCount != b->mRefCount) ctx.Fail("Release refs %u: counts differ", refs);
-            delete a;
+            Free(a);
             delete b;
         }
     }
@@ -219,9 +229,9 @@ namespace {
 // otherwise the visible state (heap pointers differ).
 bool SameConstructed(const cRZString &a, const cRZString &b)
 {
-    if (a.mVTable != b.mVTable || a.mRefCount != b.mRefCount || a.mString != b.mString) return false;
+    if (!vtpair::Same(a.mVTable, b.mVTable) || a.mRefCount != b.mRefCount || a.mString != b.mString) return false;
     if (a.mString.capacity() != b.mString.capacity()) return false;
-    return a.mString.capacity() > 15 || std::memcmp(&a, &b, sizeof(a)) == 0;
+    return a.mString.capacity() > 15 || vtpair::SameBytes(&a, &b, sizeof(a));
 }
 
 } // namespace
@@ -258,8 +268,8 @@ DIFF_TEST(cRZString_Constructors, 0x144f5b)
         dtor(a);
         b->Destruct();
         ++ctx.cases;
-        if (a->mVTable != b->mVTable) ctx.Fail("destructor vtable differs");
-        delete source;
+        if (!vtpair::Same(a->mVTable, b->mVTable)) ctx.Fail("destructor vtable differs");
+        Free(source);
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }

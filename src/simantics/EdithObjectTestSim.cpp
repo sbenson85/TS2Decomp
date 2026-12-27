@@ -1,22 +1,36 @@
 #include "simantics/EdithObjectTestSim.h"
 
-#include "game/game.h"
 #include "ifaces/CheckRecorder.h"
 #include "ifaces/InteractionTableEntry.h"
 #include "ifaces/cITSPerson.h"
+#include "ifaces/cITSGlobals.h"
 #include "ifaces/cTSInteraction.h"
 #include "ifaces/cTSObject.h"
+#include "ifaces/cTSSimulator.h"
 #include "ifaces/cTSTreeSim.h"
 #include "rz/Singleton_20ddfb.h"
 #include "simantics/PrimPersonCommon.h"
 #include "simantics/SimTraceLog.h"
 
+#include <new>
+
 namespace {
 
 using Interaction = ifaces::cTSInteraction;
 
-// Slots of the test sim itself.
-constexpr int kSetObjectKeySlot = 5;
+constexpr uint32_t kUnknownIid = 1;
+constexpr int32_t kObjectKindPerson = 2;
+constexpr uint32_t kSourceKindMenu = 0x32;
+constexpr int16_t kEntryCheat = -2;
+constexpr int16_t kEntryAgeCheat = -1;
+constexpr uint16_t kSellBitAttribute = 0x6a;
+
+// Debug interaction flag bits for AppendDebugInteractions (0x44f8d0).
+constexpr uint32_t kDebugFlagAddToFamily = 0x10;
+constexpr uint32_t kDebugFlagSetAge = 0x01;
+constexpr uint32_t kDebugFlagGeneral = 0x02;
+constexpr uint32_t kDebugFlagOwnership = 0x04;
+constexpr uint32_t kDebugFlagShowFlags = 0x08;
 
 // Attributes of the actor's object the check tree reports through (cleared before a run, copied to the interaction after).
 constexpr uint32_t kAttributeCheckFailed = 0x32;
@@ -30,41 +44,39 @@ constexpr uint32_t kObjectFlagAutonomyVeto = 0x2000;
 constexpr uint32_t kRecorderCounterKind = 0xd;
 constexpr uint32_t kTableEntryCheckFlag = 1;
 
-// Slots with no name yet. The singleton the settings come from (0x20ddfb) hands out a tuning object (slot 3) whose slot 15
-// reads a value by id; the singleton's slot 31 is a boolean setting.
-constexpr int kSingletonTuningSlot = 3;
-constexpr int kTuningValueSlot = 15;
-constexpr int kSingletonAutonomySlot = 31;
-// The stack object's boolean slots 135 and 190 (the latter takes flag A) both veto the interaction.
-constexpr int kStackObjectVetoSlot = 135;
-constexpr int kStackObjectFlagVetoSlot = 190;
-// The actor's boolean slots 30 and 38; slot 38 gates the counter record.
-constexpr int kActorChecksEntrySlot = 30;
-constexpr int kActorCountsSlot = 38;
-// The interaction's setters for the four copied attributes: slot 42 (attribute 0x32 as a boolean), 56 (attribute 6 as a
-// boolean), 75 (attribute 0x65) and 77 (attribute 0x68).
-constexpr int kInteractionStoreSecondSlot = 56;
-constexpr int kInteractionStoreFailedSlot = 42;
-constexpr int kInteractionStoreThirdSlot = 75;
-constexpr int kInteractionStoreFourthSlot = 77;
+// ORIGINAL-BUG (0x44f8d0): AppendDebugInteractions's 0x10 branch calls three virtual slots on mObjectKey (a cTSObject)
+// with stale signatures from an older layout. In 1.18.0.187, cTSObject slot 47 is GetObjectId (ret 0), slot 89 is
+// GetTreeOwner (ret 0), and slot 241 takes 7 arguments (ret 0x1c); calling them on a real Sim would corrupt the stack.
+// Only this class's own unused vtable slot 8 reaches 0x44f8d0.
+template <int N> struct StalePad : StalePad<N - 1> {
+    virtual void StalePadSlot(StalePad *) = 0;
+};
+template <> struct StalePad<0> {};
+
+struct StaleDebugFindTree : StalePad<47> {
+    virtual uint16_t FindDebugTree(const char *name, uint32_t a, uint32_t b, uint32_t c, uint32_t d) = 0;
+};
+struct StaleDebugGetTree : StalePad<89> {
+    virtual uint32_t GetDebugTree(uint32_t id) = 0;
+};
+struct StaleDebugCheckTree : StalePad<241> {
+    virtual uint32_t CheckDebugTree(uint32_t tree) = 0;
+};
 
 } // namespace
 
-cEdithObjectTestSim *cEdithObjectTestSim::Construct()
+cIGZUnknown *__cdecl cEdithObjectTestSim::Create()
 {
-    mVTable = GameAddress<void *>(kVTable);
-    mRefCount = 0;
-    mPerson = nullptr;
-    mObjectKey = 0;
-    mFlagA = 0;
-    mFlagB = 0;
-    mSavedFor = nullptr;
-    return this;
+    return new cEdithObjectTestSim;
 }
 
-void cEdithObjectTestSim::Destruct() noexcept
+cEdithObjectTestSim::cEdithObjectTestSim()
+    : mRefCount(0), mPerson(nullptr), mObjectKey(nullptr), mFlagA(0), mFlagB(0), mSavedFor(nullptr)
 {
-    mVTable = GameAddress<void *>(kVTable);
+}
+
+cEdithObjectTestSim::~cEdithObjectTestSim() noexcept
+{
     if (mSavedFor) {
         for (int i = 0; i < kArgumentCount; ++i) {
             ifaces::cTSObject *const actorObject = As<ifaces::cITSPerson>(mSavedFor)->GetSimObject();
@@ -74,16 +86,37 @@ void cEdithObjectTestSim::Destruct() noexcept
     }
 }
 
+bool cEdithObjectTestSim::QueryInterface(uint32_t iid, void **out)
+{
+    if (iid != kUnknownIid && iid != cIEdithObjectTestSim::kIid) return false;
+    *out = static_cast<cIEdithObjectTestSim *>(this);
+    AddRef();
+    return true;
+}
+
+uint32_t cEdithObjectTestSim::AddRef()
+{
+    return ++mRefCount;
+}
+
+uint32_t cEdithObjectTestSim::Release()
+{
+    if (mRefCount < 2) {
+        delete this;
+        return 0;
+    }
+    return --mRefCount;
+}
+
 uint8_t cEdithObjectTestSim::Begin(void *personInterface, void *stackObject, uint32_t flagA, uint32_t flagB)
 {
-    void **const vtable = mVTable;
     mPerson = personInterface;
     mFlagA = static_cast<uint8_t>(flagA);
     mFlagB = static_cast<uint8_t>(flagB);
-    mObjectKey = 0;
+    mObjectKey = nullptr;
     mSavedFor = nullptr;
     const uint32_t key = As<ifaces::cTSObject>(stackObject)->GetObjectKey();
-    reinterpret_cast<uint32_t(__thiscall *)(void *, uint32_t)>(vtable[kSetObjectKeySlot])(this, key);
+    SetObjectKey(key);
     return 1;
 }
 
@@ -92,18 +125,63 @@ uint8_t cEdithObjectTestSim::SetPerson(void *personInterface, uint32_t flagA, ui
     mPerson = personInterface;
     mFlagA = static_cast<uint8_t>(flagA);
     mFlagB = static_cast<uint8_t>(flagB);
-    mObjectKey = 0;
+    mObjectKey = nullptr;
     mSavedFor = nullptr;
     return 1;
 }
 
 void cEdithObjectTestSim::SetObjectKey(uint32_t key)
 {
-    reinterpret_cast<uint32_t(__thiscall *)(void *, uint32_t)>(mVTable[kSetObjectKeySlot])(this, key);
+    mObjectKey = reinterpret_cast<void *>(key);
 }
 
-void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, void *recorderPtr, uint32_t runTree, uint32_t extraArgument,
-                                       uint32_t bypassVeto)
+void cEdithObjectTestSim::SetEntryIndexes(const std::vector<uint32_t> *entryIndexes)
+{
+    mEntryIndexes = entryIndexes;
+}
+
+void cEdithObjectTestSim::AppendDebugInteractions(uint32_t flags, ServiceRefVector *list)
+{
+    if ((flags & kDebugFlagAddToFamily) != 0 && As<ifaces::cTSObject>(mObjectKey)->ObjectKind() == kObjectKindPerson) {
+        const uint16_t treeId = static_cast<StaleDebugFindTree *>(mObjectKey)->FindDebugTree(
+            "DEBUG - Add Neighbor to Family - TEST", 0, 0, 0, 0);
+        const uint32_t tree = static_cast<StaleDebugGetTree *>(mObjectKey)->GetDebugTree(treeId);
+        if (static_cast<uint8_t>(static_cast<StaleDebugCheckTree *>(mObjectKey)->CheckDebugTree(tree)) != 0) {
+            AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Add Sim to Family", 0x237f);
+        }
+    }
+    if ((flags & kDebugFlagSetAge) != 0 && As<ifaces::cTSObject>(mObjectKey)->ObjectKind() == kObjectKindPerson) {
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryAgeCheat, kSourceKindMenu, "Set Age/Toddler", 0x2010);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryAgeCheat, kSourceKindMenu, "Set Age/Child", 0x2011);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryAgeCheat, kSourceKindMenu, "Set Age/Teen", 0x202a);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryAgeCheat, kSourceKindMenu, "Set Age/Adult", 0x202b);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryAgeCheat, kSourceKindMenu, "Set Age/Elder", 0x202c);
+    }
+    if ((flags & kDebugFlagGeneral) != 0) {
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Toggle Debug Window", 0x1ed);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Start Playfield Anim Ticker", 0x1ee);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Toggle Show Bones", 0x1fc);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Toggle Anim Info to Debug Window", 0x103);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Ultra Slow Mo", 0x267);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Medium Slow Mo", 0x268);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Barely Slow Mo", 0x269);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Turn Off Slow Mo", 0x26a);
+        const bool sellBit = (As<ifaces::cTSObject>(mObjectKey)->GetAttribute(kSellBitAttribute) & 1) != 0;
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu,
+                            sellBit ? "Toggle Sell Bit Off" : "Toggle Sell Bit On", 0x4b5);
+    }
+    if ((flags & kDebugFlagOwnership) != 0) {
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Display Ownership value", 0x2c8);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Increment Ownership by 5", 0x2c7);
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Decrement Ownership by 5", 0x2c9);
+    }
+    if ((flags & kDebugFlagShowFlags) != 0) {
+        AddCheatInteraction(list, mPerson, mObjectKey, kEntryCheat, kSourceKindMenu, "Debug - Show Flags", 0x12a);
+    }
+}
+
+void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, void *recorderPtr, uint32_t runTree,
+                                       uint32_t extraArgument, uint32_t bypassVeto)
 {
     Interaction *const interaction = As<Interaction>(interactionPtr);
     ifaces::CheckRecorder *const recorder = As<ifaces::CheckRecorder>(recorderPtr);
@@ -127,9 +205,7 @@ void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, 
     actorObject->SetAttribute(kAttributeCheckThird, 0);
     actorObject->SetAttribute(kAttributeCheckFourth, 0);
 
-    // The verdict is held in the low byte of the stack slot of the first argument (the interaction's address); the call
-    // that stores it passes the whole slot, so the upper three bytes of the address travel along. The setter reads the low
-    // byte only. The tree's answer is kept as it comes (a byte), not reduced to 0 / 1.
+    // The tree's answer is kept as it comes (a byte), not reduced to 0 / 1.
     uint8_t verdict;
     bool passed;
     {
@@ -140,19 +216,19 @@ void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, 
     }
     if (passed) {
         // Vetoes: each can only clear the verdict.
-        if (PCall<uint8_t>(actor, kActorChecksEntrySlot) != 0) passed = (tableEntry->CheckAllowed(kTableEntryCheckFlag) != 0) && passed;
-        if (PCall<uint8_t>(stackObject, kStackObjectVetoSlot) != 0) {
+        if (As<ifaces::cITSPerson>(actor)->PicksBestOnly() != 0) passed = (tableEntry->CheckAllowed(kTableEntryCheckFlag) != 0) && passed;
+        if (stackObject->IsAttribute8Bit9Set()) {
             passed = false;
-        } else if (PCall<uint8_t>(stackObject, kStackObjectFlagVetoSlot, static_cast<uint32_t>(mFlagA)) != 0) {
+        } else if (As<ifaces::cTSObject>(stackObject)->IsBusy(static_cast<uint32_t>(mFlagA)) != 0) {
             passed = false;
         } else {
-            void *const tuning = PCall<void *>(GetCachedSingleton(), kSingletonTuningSlot);
-            if (PCall<int16_t>(tuning, kTuningValueSlot, kTuningCheckRestricted) != 0 && tableEntry->IsRestricted()) passed = false;
+            void *const simulator = TSGlobals()->GetSimulator();
+            if (As<ifaces::cTSSimulator>(simulator)->GetGlobal(kTuningCheckRestricted) != 0 && tableEntry->IsRestricted()) passed = false;
         }
         verdict = passed ? 1 : 0;
 
-        void *const settings = GetCachedSingleton();
-        if (mFlagA == 0 && stackObject->TestFlags(kObjectFlagAutonomyVeto) != 0 && PCall<uint8_t>(settings, kSingletonAutonomySlot) != 0 &&
+        ifaces::cITSGlobals *const settings = As<ifaces::cITSGlobals>(TSGlobals());
+        if (mFlagA == 0 && stackObject->TestFlags(kObjectFlagAutonomyVeto) != 0 && settings->TestingCheatsEnabled() != 0 &&
             (bypassVeto & 0xff) == 0) {
             passed = (tableEntry->IsDebugOnly() != 0) && passed;
             verdict = passed ? 1 : 0;
@@ -170,7 +246,8 @@ void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, 
         } else {
             if (mSavedFor == nullptr) {
                 mSavedFor = actor;
-                for (int i = 0; i < kArgumentCount; ++i) mSavedArguments[i] = static_cast<uint16_t>(actorObject->GetArgument(static_cast<uint32_t>(i)));
+                for (int i = 0; i < kArgumentCount; ++i)
+                    mSavedArguments[i] = static_cast<uint16_t>(actorObject->GetArgument(static_cast<uint32_t>(i)));
             }
             SimTraceLog *const log = SimTraceLog::Get();
             if (log->IsActive()) {
@@ -194,7 +271,7 @@ void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, 
             // When actor and stack object have different owners, a Sim-aware recorder resets or negates its counter.
             const uint16_t actorOwner = actorObject->GetOwnerId();
             const uint16_t stackOwner = stackObject->GetOwnerId();
-            if (stackOwner != actorOwner && PCall<uint8_t>(actor, kActorCountsSlot) != 0) {
+            if (stackOwner != actorOwner && As<ifaces::cITSPerson>(actor)->IsHuman() != 0) {
                 uint16_t *const record = recorder->GetCounterRecord(kRecorderCounterKind, actor->GetLifeStage(), 1, 1);
                 if (record) {
                     const int16_t counter = static_cast<int16_t>(record[3]);
@@ -209,9 +286,66 @@ void cEdithObjectTestSim::RunCheckTree(void *interactionPtr, uint32_t callMode, 
         }
     }
 
-    interaction->SetCheckPassed((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(interactionPtr)) & ~0xffu) | verdict);
-    PCall<void>(interaction, kInteractionStoreFailedSlot, static_cast<uint32_t>(actorObject->GetAttribute(kAttributeCheckFailed) != 0));
-    PCall<void>(interaction, kInteractionStoreSecondSlot, static_cast<uint32_t>(actorObject->GetAttribute(kAttributeCheckSecond) != 0));
-    PCall<void>(interaction, kInteractionStoreThirdSlot, static_cast<uint32_t>(actorObject->GetAttribute(kAttributeCheckThird)));
-    PCall<void>(interaction, kInteractionStoreFourthSlot, static_cast<uint32_t>(actorObject->GetAttribute(kAttributeCheckFourth)));
+    interaction->SetCheckPassed(verdict);
+    interaction->SetFlag4(actorObject->GetAttribute(kAttributeCheckFailed) != 0);
+    interaction->SetVetoed(actorObject->GetAttribute(kAttributeCheckSecond) != 0);
+    interaction->SetWord32(actorObject->GetAttribute(kAttributeCheckThird));
+    interaction->SetWord34(actorObject->GetAttribute(kAttributeCheckFourth));
+}
+
+// ---- adapters ----
+
+cEdithObjectTestSim *__fastcall cEdithObjectTestSimAdapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cEdithObjectTestSim();
+}
+
+void __fastcall cEdithObjectTestSimAdapters::Destruct(cEdithObjectTestSim *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cEdithObjectTestSim::~cEdithObjectTestSim();
+}
+
+cEdithObjectTestSim *__fastcall cEdithObjectTestSimAdapters::DeletingDestructor(cEdithObjectTestSim *self, void *,
+                                                                                  uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cEdithObjectTestSim::~cEdithObjectTestSim();
+    if (flags & 1) ::operator delete(self, sizeof(cEdithObjectTestSim));
+    return self;
+}
+
+bool __fastcall cEdithObjectTestSimAdapters::QueryInterface(cEdithObjectTestSim *self, void *, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cEdithObjectTestSim::QueryInterface(iid, out);
+}
+
+uint8_t __fastcall cEdithObjectTestSimAdapters::Begin(cEdithObjectTestSim *self, void *, void *personInterface,
+                                                      void *stackObject, uint32_t flagA, uint32_t flagB)
+{
+    [[msvc::forceinline_calls]] return self->cEdithObjectTestSim::Begin(personInterface, stackObject, flagA, flagB);
+}
+
+uint8_t __fastcall cEdithObjectTestSimAdapters::SetPerson(cEdithObjectTestSim *self, void *, void *personInterface,
+                                                          uint32_t flagA, uint32_t flagB)
+{
+    [[msvc::forceinline_calls]] return self->cEdithObjectTestSim::SetPerson(personInterface, flagA, flagB);
+}
+
+void __fastcall cEdithObjectTestSimAdapters::AppendInteractions(cEdithObjectTestSim *self, void *, ServiceRefVector *list,
+                                                                uint32_t functionMask, uint32_t stopAtFirst)
+{
+    [[msvc::forceinline_calls]] self->cEdithObjectTestSim::AppendInteractions(list, functionMask, stopAtFirst);
+}
+
+void __fastcall cEdithObjectTestSimAdapters::AppendDebugInteractions(cEdithObjectTestSim *self, void *, uint32_t flags,
+                                                                     ServiceRefVector *list)
+{
+    [[msvc::forceinline_calls]] self->cEdithObjectTestSim::AppendDebugInteractions(flags, list);
+}
+
+void __fastcall cEdithObjectTestSimAdapters::RunCheckTree(cEdithObjectTestSim *self, void *, void *interaction,
+                                                          uint32_t callMode, void *recorder, uint32_t runTree,
+                                                          uint32_t extraArgument, uint32_t bypassVeto)
+{
+    [[msvc::forceinline_calls]] self->cEdithObjectTestSim::RunCheckTree(interaction, callMode, recorder, runTree,
+                                                                        extraArgument, bypassVeto);
 }

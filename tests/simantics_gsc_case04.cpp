@@ -21,7 +21,7 @@ std::vector<TypeSpec> Types()
     t.push_back(SelfType({}));
     {
         // The resume state; once it is nonzero the later-visit path runs, where the original dereferences the person's entry
-        // without a null check (a null entry crashes the original and ours alike), so the table then always finds one.
+        // without a null check (a null entry crashes the original; ours guards it in PrimGenericSimCallH.cpp, and the test always supplies one).
         TypeSpec f = FrameType("i{0,0,0,5,0x7cff,0x1234,-4}");
         f.slots[1].hook = [](Call &c) -> uint32_t {
             static const uint32_t pool[] = {0, 0, 0, 5, 0x7cff, 0x1234, 0xfffffffcu};

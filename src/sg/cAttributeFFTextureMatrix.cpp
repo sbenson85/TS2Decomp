@@ -27,21 +27,10 @@ constexpr uint8_t kTextureTransformTypeId = 0x10;
 constexpr float kUp[3] = {0.0f, 0.0f, 1.0f};
 constexpr float kIdentity3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
 
-// A render state command built on the stack: the state's game vtable (named at each call, so tools/callers.py sees
-// it), its id and its size; the rest zero.
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
-
 // The stage's matrix command, the identity.
 cFFTextureMatrixState MatrixCommand(uint32_t stage)
 {
-    auto command = Command<cFFTextureMatrixState>(kTextureMatrixId, GameAddress<void>(cFFTextureMatrixState::kVTable));
+    auto command = nGZGraphic4::cStateHeader::Make<cFFTextureMatrixState>(kTextureMatrixId);
     command.mStage = stage;
     command.mRows[0].r = 1.0f;
     command.mRows[1].g = 1.0f;
@@ -53,15 +42,14 @@ cFFTextureMatrixState MatrixCommand(uint32_t stage)
 // The stage's transform type command (no coordinates transformed).
 cFFTextureTransformTypeState TypeCommand(uint32_t stage)
 {
-    auto command = Command<cFFTextureTransformTypeState>(kTextureTransformTypeId,
-                                                         GameAddress<void>(cFFTextureTransformTypeState::kVTable));
+    auto command = nGZGraphic4::cStateHeader::Make<cFFTextureTransformTypeState>(kTextureTransformTypeId);
     command.mStage = stage;
     return command;
 }
 
 void Send(nGZGraphic4::cIDeviceState *state, const void *command)
 {
-    state->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(command)));
+    state->ApplyStateCommand(command);
 }
 
 float *Rows(cFFTextureMatrixState &command) { return &command.mRows[0].r; }
@@ -186,13 +174,12 @@ void cAttributeFFTextureMatrix::BuildMatrix(float *out, const uint8_t *values) c
     std::memcpy(out, m, sizeof m);
 }
 
-void cAttributeFFTextureMatrix::Slot9(void *device, const void *)
+void cAttributeFFTextureMatrix::RecordState(nGZGraphic4::cIDeviceState *state, const ShaderKey *)
 {
     if (mSource != kSourceMatrix || IsDynamic()) return;
     float m[9];
     BuildMatrix(m, nullptr);
     if (!TextureMatrixDiffers(m, kIdentity3) && mSwizzle == kNoSwizzle) return;
-    auto *const state = static_cast<nGZGraphic4::cIDeviceState *>(device);
     auto matrix = MatrixCommand(mStage);
     SetUpper(Rows(matrix), m);
     if (mSwizzle != kNoSwizzle) SwizzleTextureRows(Rows(matrix), mSwizzle);
@@ -202,7 +189,7 @@ void cAttributeFFTextureMatrix::Slot9(void *device, const void *)
     Send(state, &type);
 }
 
-uint32_t cAttributeFFTextureMatrix::Slot10()
+uint32_t cAttributeFFTextureMatrix::GetDynamicStateFlags()
 {
     if (IsDynamic()) {
         mCacheValid = false;
@@ -214,10 +201,8 @@ uint32_t cAttributeFFTextureMatrix::Slot10()
     return 1;
 }
 
-void cAttributeFFTextureMatrix::Apply(void *ctx, void *itemPtr)
+void cAttributeFFTextureMatrix::Apply(cGeometryRenderContext *c, ShaderFrame *item)
 {
-    const cShaderApplyContext *const c = static_cast<cShaderApplyContext *>(ctx);
-    const cShaderApplyItem *const item = static_cast<cShaderApplyItem *>(itemPtr);
     auto matrix = MatrixCommand(mStage);
     auto type = TypeCommand(mStage);
     float m[9];
@@ -239,15 +224,14 @@ void cAttributeFFTextureMatrix::Apply(void *ctx, void *itemPtr)
         break;
     case kSourceFrame: {
         float frame[16] = {};
-        const float *const f = static_cast<const nGZCompGeom::FrameMath *>(
-                                   reinterpret_cast<const AffineTransform3 *>(c->mFrame))->ToMatrix4(frame);
+        const float *const f = nGZCompGeom::AsFrame(c->mView).ToMatrix4(frame);
         std::memcpy(rows, f, sizeof frame);
         finish();
         type.mCount = 3;
         break;
     }
     case kSourceFrameMatrix: {
-        const float *source = c->mFrame + 1;
+        const float *source = c->mView.mMatrix;
         if (mHasTransform) source = nGZCompGeom::MatrixProduct(product, source, m);
         SetUpper(rows, source);
         type.mCount = 3;
@@ -276,7 +260,7 @@ void cAttributeFFTextureMatrix::Apply(void *ctx, void *itemPtr)
         break;
     }
     case kSourceProjection:
-        std::memcpy(rows, &c->mProjection, 64);
+        std::memcpy(rows, c->mProjection, 64);
         finish();
         type.mCount = 4;
         type.mProjected = 1;
@@ -298,9 +282,8 @@ void cAttributeFFTextureMatrix::Apply(void *ctx, void *itemPtr)
     Send(c->mState, &matrix);
 }
 
-void cAttributeFFTextureMatrix::Slot12(void *device, const void *)
+void cAttributeFFTextureMatrix::PrepareDevice(nGZGraphic4::cIDeviceState *state, const ShaderKey *)
 {
-    auto *const state = static_cast<nGZGraphic4::cIDeviceState *>(device);
     auto matrix = MatrixCommand(mStage);
     auto type = TypeCommand(mStage);
     float *const rows = Rows(matrix);
@@ -379,7 +362,11 @@ void cAttributeFFTextureMatrix::SetInvert(bool on)
     mHasTransform = true;
 }
 
-uint32_t cAttributeFFTextureMatrix::HashParams() { return JenkinsHash(&mStage, 0x50, 0); }
+uint32_t cAttributeFFTextureMatrix::HashParams()
+{
+    constexpr size_t kParamBytes = offsetof(cAttributeFFTextureMatrix, mCache) - offsetof(cAttributeFFTextureMatrix, mStage);
+    return JenkinsHash(&mStage, kParamBytes, 0);
+}
 
 bool cAttributeFFTextureMatrix::EqualParams(cIAttributeFFTextureMatrix *other)
 {

@@ -14,7 +14,8 @@
 
 namespace {
 
-using Sub = nGZSceneDBAnim::cAnimResourceConstSubobject;
+// The hook rows' adapters (static __fastcall, `this` the face at object + 0x2c).
+using RA = nGZSceneDBAnim::cAnimResourceConstAdapters;
 
 constexpr int kEntries = 8;
 constexpr int kObjectSize = 0x60;
@@ -63,9 +64,9 @@ void Build(Side &s, const State &st)
 }
 
 // The subobject: `this` for every call (object + 0x2c).
-Sub *SubOf(Side &s)
+void *SubOf(Side &s)
 {
-    return reinterpret_cast<Sub *>(s.object + 0x2c);
+    return s.object + 0x2c;
 }
 
 // Object bytes with the two pointer fields zeroed (they are checked separately), then the record and entries.
@@ -103,18 +104,18 @@ void CheckState(difftest::Context &ctx, const char *name, const Side &a, const S
     if (!CanariesIntact(a) || !CanariesIntact(b)) ctx.Fail("%s: canaries overwritten", name);
 }
 
-// Member function pointers of this class are plain code addresses (no virtual or multiple inheritance).
-template <typename T> const void *Addr(T pmf)
+// The adapters' code addresses.
+template <typename T> const void *Addr(T fn)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
+    static_assert(sizeof(T) == sizeof(void *), "plain function pointers only");
     const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
+    std::memcpy(&p, &fn, sizeof(p));
     return p;
 }
 
-template <typename Fn, typename Pmf> Fn AsFn(Pmf pmf)
+template <typename Fn, typename F> Fn AsFn(F fn)
 {
-    return reinterpret_cast<Fn>(const_cast<void *>(Addr(pmf)));
+    return reinterpret_cast<Fn>(const_cast<void *>(Addr(fn)));
 }
 
 uint64_t FloatBits(float f)
@@ -139,7 +140,7 @@ uint64_t EntryOffset(const Side &s, const void *p)
 // Runs a no-argument getter: the original and ours on identical states, comparing the normalised result.
 // Only the bytes the caller reads are compared (al for uint8_t, eax for uint32_t, st(0) bits for float).
 template <typename R, typename Norm>
-void CheckGetter(difftest::Context &ctx, const char *name, uint32_t rva, R (Sub::*pmf)(), std::mt19937 &rng, int trials,
+void CheckGetter(difftest::Context &ctx, const char *name, uint32_t rva, R(__fastcall *pmf)(void *, void *), std::mt19937 &rng, int trials,
                  Norm norm)
 {
     using Fn = R(__thiscall *)(void *);
@@ -164,7 +165,7 @@ void CheckGetter(difftest::Context &ctx, const char *name, uint32_t rva, R (Sub:
 
 // Runs a one-argument getter (the argument is a 32-bit stack slot; ret 4).
 template <typename R, typename Norm>
-void CheckIndexed(difftest::Context &ctx, const char *name, uint32_t rva, R (Sub::*pmf)(uint32_t), std::mt19937 &rng,
+void CheckIndexed(difftest::Context &ctx, const char *name, uint32_t rva, R(__fastcall *pmf)(void *, void *, uint32_t), std::mt19937 &rng,
                   int trials, Norm norm)
 {
     using Fn = R(__thiscall *)(void *, uint32_t);
@@ -195,7 +196,7 @@ void CheckSetFlagBits(difftest::Context &ctx, uint32_t rva, std::mt19937 &rng, i
 {
     using Fn = void(__thiscall *)(void *, uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(rva);
-    auto ours = AsFn<Fn>(&Sub::SetFlagBits);
+    auto ours = AsFn<Fn>(&RA::SetFlagBits);
     auto pick = [&rng]() -> uint32_t {
         switch (rng() % 5) {
         case 0: return 0;
@@ -224,7 +225,7 @@ void CheckSetFlagBits(difftest::Context &ctx, uint32_t rva, std::mt19937 &rng, i
 DIFF_TEST(cAnimResourceConst_FlagBit0, 0x57e910)
 {
     std::mt19937 rng(0x1001);
-    CheckGetter<uint8_t>(ctx, "FlagBit0", 0x57e910, &Sub::FlagBit0, rng, 2000,
+    CheckGetter<uint8_t>(ctx, "FlagBit0", 0x57e910, &RA::FlagBit0, rng, 2000,
                          [](const Side &, uint8_t v) -> uint64_t { return v; });
 }
 
@@ -232,7 +233,7 @@ DIFF_TEST(cAnimResourceConst_FlagBit0, 0x57e910)
 DIFF_TEST(cAnimResourceConst_RecordFieldC, 0xa111b0)
 {
     std::mt19937 rng(0x1002);
-    CheckGetter<void *>(ctx, "RecordFieldC", 0xa111b0, &Sub::RecordFieldC, rng, 1000,
+    CheckGetter<void *>(ctx, "RecordFieldC", 0xa111b0, &RA::EventChannel, rng, 1000,
                         [](const Side &s, void *p) -> uint64_t { return RecordOffset(s, p); });
 }
 
@@ -240,7 +241,7 @@ DIFF_TEST(cAnimResourceConst_RecordFieldC, 0xa111b0)
 DIFF_TEST(cAnimResourceConst_EntryAt, 0xa10da0)
 {
     std::mt19937 rng(0x1003);
-    CheckIndexed<void *>(ctx, "EntryAt", 0xa10da0, &Sub::EntryAt, rng, 4000,
+    CheckIndexed<void *>(ctx, "EntryAt", 0xa10da0, reinterpret_cast<void *(__fastcall *)(void *, void *, uint32_t)>(&RA::GetTarget), rng, 4000,
                          [](const Side &s, void *p) -> uint64_t { return EntryOffset(s, p); });
 }
 
@@ -248,7 +249,7 @@ DIFF_TEST(cAnimResourceConst_EntryAt, 0xa10da0)
 DIFF_TEST(cAnimResourceConst_HasFlagBits0To1, 0xa15e90)
 {
     std::mt19937 rng(0x1004);
-    CheckGetter<bool>(ctx, "HasFlagBits0To1", 0xa15e90, &Sub::HasFlagBits0To1, rng, 2000,
+    CheckGetter<bool>(ctx, "HasFlagBits0To1", 0xa15e90, &RA::HasFlagBits0To1, rng, 2000,
                       [](const Side &, bool v) -> uint64_t { return v ? 1 : 0; });
 }
 
@@ -256,7 +257,7 @@ DIFF_TEST(cAnimResourceConst_HasFlagBits0To1, 0xa15e90)
 DIFF_TEST(cAnimResourceConst_RecordFlagBit0, 0xa15eb0)
 {
     std::mt19937 rng(0x1005);
-    CheckGetter<uint8_t>(ctx, "RecordFlagBit0", 0xa15eb0, &Sub::RecordFlagBit0, rng, 2000,
+    CheckGetter<uint8_t>(ctx, "RecordFlagBit0", 0xa15eb0, &RA::HeaderFlagBit0, rng, 2000,
                          [](const Side &, uint8_t v) -> uint64_t { return v; });
 }
 
@@ -264,7 +265,7 @@ DIFF_TEST(cAnimResourceConst_RecordFlagBit0, 0xa15eb0)
 DIFF_TEST(cAnimResourceConst_RecordFlagBit1, 0xa16380)
 {
     std::mt19937 rng(0x1006);
-    CheckGetter<uint8_t>(ctx, "RecordFlagBit1", 0xa16380, &Sub::RecordFlagBit1, rng, 2000,
+    CheckGetter<uint8_t>(ctx, "RecordFlagBit1", 0xa16380, &RA::HeaderFlagBit1, rng, 2000,
                          [](const Side &, uint8_t v) -> uint64_t { return v; });
 }
 
@@ -272,7 +273,7 @@ DIFF_TEST(cAnimResourceConst_RecordFlagBit1, 0xa16380)
 DIFF_TEST(cAnimResourceConst_RecordField8Bits12To23, 0xa16490)
 {
     std::mt19937 rng(0x1007);
-    CheckGetter<uint32_t>(ctx, "RecordField8Bits12To23", 0xa16490, &Sub::RecordField8Bits12To23, rng, 2000,
+    CheckGetter<uint32_t>(ctx, "RecordField8Bits12To23", 0xa16490, &RA::Kind, rng, 2000,
                           [](const Side &, uint32_t v) -> uint64_t { return v; });
 }
 
@@ -280,7 +281,7 @@ DIFF_TEST(cAnimResourceConst_RecordField8Bits12To23, 0xa16490)
 DIFF_TEST(cAnimResourceConst_RecordWord2, 0xa16530)
 {
     std::mt19937 rng(0x1008);
-    CheckGetter<uint32_t>(ctx, "RecordWord2", 0xa16530, &Sub::RecordWord2, rng, 2000,
+    CheckGetter<uint32_t>(ctx, "RecordWord2", 0xa16530, &RA::TargetCount, rng, 2000,
                           [](const Side &, uint32_t v) -> uint64_t { return v; });
 }
 
@@ -288,7 +289,7 @@ DIFF_TEST(cAnimResourceConst_RecordWord2, 0xa16530)
 DIFF_TEST(cAnimResourceConst_RecordField8Bits8To11, 0xa16590)
 {
     std::mt19937 rng(0x1009);
-    CheckGetter<uint32_t>(ctx, "RecordField8Bits8To11", 0xa16590, &Sub::RecordField8Bits8To11, rng, 2000,
+    CheckGetter<uint32_t>(ctx, "RecordField8Bits8To11", 0xa16590, &RA::RecordField8Bits8To11, rng, 2000,
                           [](const Side &, uint32_t v) -> uint64_t { return v; });
 }
 
@@ -296,7 +297,7 @@ DIFF_TEST(cAnimResourceConst_RecordField8Bits8To11, 0xa16590)
 DIFF_TEST(cAnimResourceConst_RecordDword14, 0xa17770)
 {
     std::mt19937 rng(0x100a);
-    CheckGetter<uint32_t>(ctx, "RecordDword14", 0xa17770, &Sub::RecordDword14, rng, 2000,
+    CheckGetter<uint32_t>(ctx, "RecordDword14", 0xa17770, reinterpret_cast<uint32_t(__fastcall *)(void *, void *)>(&RA::NameText), rng, 2000,
                           [](const Side &, uint32_t v) -> uint64_t { return v; });
 }
 
@@ -304,7 +305,7 @@ DIFF_TEST(cAnimResourceConst_RecordDword14, 0xa17770)
 DIFF_TEST(cAnimResourceConst_RecordDword18, 0xa17780)
 {
     std::mt19937 rng(0x100b);
-    CheckGetter<uint32_t>(ctx, "RecordDword18", 0xa17780, &Sub::RecordDword18, rng, 2000,
+    CheckGetter<uint32_t>(ctx, "RecordDword18", 0xa17780, reinterpret_cast<uint32_t(__fastcall *)(void *, void *)>(&RA::PropertyText), rng, 2000,
                           [](const Side &, uint32_t v) -> uint64_t { return v; });
 }
 
@@ -319,7 +320,7 @@ DIFF_TEST(cAnimResourceConst_SetFlagBits, 0xa175c0)
 DIFF_TEST(cAnimResourceConst_RecordFloat1C, 0xa125f0)
 {
     std::mt19937 rng(0x100d);
-    CheckGetter<float>(ctx, "RecordFloat1C", 0xa125f0, &Sub::RecordFloat1C, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat1C", 0xa125f0, &RA::RecordFloat1C, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -327,7 +328,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat1C, 0xa125f0)
 DIFF_TEST(cAnimResourceConst_RecordFloat20, 0xa163a0)
 {
     std::mt19937 rng(0x100e);
-    CheckGetter<float>(ctx, "RecordFloat20", 0xa163a0, &Sub::RecordFloat20, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat20", 0xa163a0, &RA::Rate, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -335,7 +336,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat20, 0xa163a0)
 DIFF_TEST(cAnimResourceConst_RecordFloat24, 0xa16390)
 {
     std::mt19937 rng(0x100f);
-    CheckGetter<float>(ctx, "RecordFloat24", 0xa16390, &Sub::RecordFloat24, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat24", 0xa16390, &RA::PhaseFraction, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -343,7 +344,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat24, 0xa16390)
 DIFF_TEST(cAnimResourceConst_RecordFloat28, 0xa16470)
 {
     std::mt19937 rng(0x1010);
-    CheckGetter<float>(ctx, "RecordFloat28", 0xa16470, &Sub::RecordFloat28, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat28", 0xa16470, &RA::Length, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -351,7 +352,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat28, 0xa16470)
 DIFF_TEST(cAnimResourceConst_RecordFloat2C, 0xa16480)
 {
     std::mt19937 rng(0x1011);
-    CheckGetter<float>(ctx, "RecordFloat2C", 0xa16480, &Sub::RecordFloat2C, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat2C", 0xa16480, &RA::RecordFloat2C, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -359,7 +360,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat2C, 0xa16480)
 DIFF_TEST(cAnimResourceConst_RecordFloat30, 0xa17870)
 {
     std::mt19937 rng(0x1012);
-    CheckGetter<float>(ctx, "RecordFloat30", 0xa17870, &Sub::RecordFloat30, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat30", 0xa17870, &RA::Time, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -367,7 +368,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat30, 0xa17870)
 DIFF_TEST(cAnimResourceConst_RecordFloat34, 0xa17790)
 {
     std::mt19937 rng(0x1013);
-    CheckGetter<float>(ctx, "RecordFloat34", 0xa17790, &Sub::RecordFloat34, rng, 2000,
+    CheckGetter<float>(ctx, "TurnAngle", 0xa17790, &RA::TurnAngle, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -375,7 +376,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat34, 0xa17790)
 DIFF_TEST(cAnimResourceConst_RecordFloat38, 0xa16580)
 {
     std::mt19937 rng(0x1014);
-    CheckGetter<float>(ctx, "RecordFloat38", 0xa16580, &Sub::RecordFloat38, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat38", 0xa16580, &RA::RecordFloat38, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
@@ -383,11 +384,11 @@ DIFF_TEST(cAnimResourceConst_RecordFloat38, 0xa16580)
 DIFF_TEST(cAnimResourceConst_RecordFloat3C, 0xa17100)
 {
     std::mt19937 rng(0x1015);
-    CheckGetter<float>(ctx, "RecordFloat3C", 0xa17100, &Sub::RecordFloat3C, rng, 2000,
+    CheckGetter<float>(ctx, "RecordFloat3C", 0xa17100, &RA::RecordFloat3C, rng, 2000,
                        [](const Side &, float v) -> uint64_t { return FloatBits(v); });
 }
 
-// ---- The subobject at object + 0x58 (cAnimResourceConstSecondary): thunks into the cSGResource bodies ----
+// ---- The subobject at object + 0x58 (the virtual base, cAnimResourceConstAdapters' rows): thunks into the cSGResource bodies ----
 //
 // Each case builds one random state three times, as tests/sg_anim_resource.cpp does: the original thunk runs on
 // the first copy, our function directly on the second, and our function reached through the subobject vtable
@@ -398,7 +399,7 @@ DIFF_TEST(cAnimResourceConst_RecordFloat3C, 0xa17100)
 // Peer calls (QueryInterface, AddRef, Release, slot 21) are fakes that log their calls by offset from their side.
 namespace {
 
-using Sec = nGZSceneDBAnim::cAnimResourceConstSecondary;
+using Sec = nGZSceneDBAnim::cAnimResourceConstAdapters;
 using SecEvents = std::vector<std::pair<uint32_t, uint32_t>>; // (kind, value), in call order
 SecEvents gSecEvents;
 
@@ -545,7 +546,7 @@ struct SecVtables {
 SecVtables SecSetup(const difftest::Context &ctx, int slot, const void *ours)
 {
     SecVtables v{};
-    std::memcpy(v.plain.slots, ctx.image.At(Sec::kVTable), sizeof(v.plain.slots));
+    std::memcpy(v.plain.slots, ctx.image.At(0xe6657c), sizeof(v.plain.slots));
     std::memcpy(v.prim.slots, ctx.image.At(0xe66434), sizeof(v.prim.slots));
     v.routed = v.plain;
     v.routed.slots[slot] = ours;
@@ -643,7 +644,7 @@ void SecCheckVirtualBaseIfObject(difftest::Context &ctx, std::mt19937 &rng, int 
         SecState st = SecRandomState(rng);
         SecCompare(ctx, "Secondary VirtualBaseIfObject", st, v, [&](int which, SecSide &, void *sub) -> uint64_t {
             if (which == 0) return SecNorm(orig(sub));
-            if (which == 1) return SecNorm(reinterpret_cast<Sec *>(sub)->VirtualBaseIfObject());
+            if (which == 1) return SecNorm(Sec::VirtualBaseIfObject(sub, nullptr));
             return SecNorm(VirtualSlot<void *(__thiscall *)(void *)>(sub, 6)(sub));
         });
     }
@@ -659,7 +660,7 @@ void SecCheckOwner(difftest::Context &ctx, std::mt19937 &rng, int trials)
         SecState st = SecRandomState(rng);
         SecCompare(ctx, "Secondary GetOwner", st, v, [&](int which, SecSide &, void *sub) -> uint64_t {
             if (which == 0) return SecNorm(orig(sub));
-            if (which == 1) return SecNorm(reinterpret_cast<Sec *>(sub)->GetOwner());
+            if (which == 1) return SecNorm(Sec::GetOwner(sub, nullptr));
             return SecNorm(VirtualSlot<void *(__thiscall *)(void *)>(sub, 7)(sub));
         });
     }
@@ -676,7 +677,7 @@ void SecCheckVirtualBase(difftest::Context &ctx, std::mt19937 &rng, int trials)
         void *arg = rng() % 2 ? nullptr : reinterpret_cast<void *>(static_cast<uintptr_t>(rng() | 1));
         SecCompare(ctx, "Secondary GetVirtualBase", st, v, [&](int which, SecSide &, void *sub) -> uint64_t {
             if (which == 0) return SecNorm(orig(sub, arg));
-            if (which == 1) return SecNorm(reinterpret_cast<Sec *>(sub)->GetVirtualBase(arg));
+            if (which == 1) return SecNorm(Sec::GetVirtualBase(sub, nullptr, arg));
             return SecNorm(VirtualSlot<void *(__thiscall *)(void *, void *)>(sub, 9)(sub, arg));
         });
     }
@@ -699,7 +700,7 @@ void SecCheckIdentity(difftest::Context &ctx, std::mt19937 &rng, int trials)
         SecCompare(ctx, "Secondary CompareIdentity", st, v, [&](int which, SecSide &s, void *sub) -> uint64_t {
             void *other = SecPeerFor(s, argKind);
             if (which == 0) return static_cast<uint32_t>(orig(sub, other));
-            if (which == 1) return static_cast<uint32_t>(reinterpret_cast<Sec *>(sub)->CompareIdentity(other));
+            if (which == 1) return static_cast<uint32_t>(Sec::CompareIdentity(sub, nullptr, other));
             return static_cast<uint32_t>(VirtualSlot<int32_t(__thiscall *)(void *, void *)>(sub, 11)(sub, other));
         });
     }
@@ -717,7 +718,7 @@ void SecCheckSetResource(difftest::Context &ctx, std::mt19937 &rng, int trials)
         SecCompare(ctx, "Secondary SetResource", st, v, [&](int which, SecSide &s, void *sub) -> uint64_t {
             void *resource = SecPeerFor(s, newKind);
             if (which == 0) return orig(sub, resource) & 0xffu;
-            if (which == 1) return static_cast<uint8_t>(reinterpret_cast<Sec *>(sub)->SetResource(resource));
+            if (which == 1) return static_cast<uint8_t>(Sec::SetResource(sub, nullptr, resource));
             return VirtualSlot<uint8_t(__thiscall *)(void *, void *)>(sub, 15)(sub, resource) & 0xffu;
         });
     }
@@ -736,7 +737,7 @@ void SecCheckSetFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
             if (which == 0) {
                 orig(sub, value);
             } else if (which == 1) {
-                reinterpret_cast<Sec *>(sub)->SetFlag(value);
+                Sec::SetFlag(sub, nullptr, value);
             } else {
                 VirtualSlot<void(__thiscall *)(void *, uint32_t)>(sub, 16)(sub, value);
             }
@@ -761,7 +762,7 @@ void SecCheckCopyKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
             if (which == 0) {
                 ret = orig(sub, out);
             } else if (which == 1) {
-                ret = reinterpret_cast<Sec *>(sub)->CopyKeyTo(out);
+                ret = Sec::CopyKeyTo(sub, nullptr, out);
             } else {
                 ret = VirtualSlot<void *(__thiscall *)(void *, void *)>(sub, 22)(sub, out);
             }
@@ -783,7 +784,7 @@ void SecCheckFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
         SecState st = SecRandomState(rng);
         SecCompare(ctx, "Secondary GetFlag", st, v, [&](int which, SecSide &, void *sub) -> uint64_t {
             if (which == 0) return orig(sub) & 0xffu;
-            if (which == 1) return reinterpret_cast<Sec *>(sub)->GetFlag() & 0xffu;
+            if (which == 1) return Sec::GetFlag(sub, nullptr) & 0xffu;
             return VirtualSlot<uint8_t(__thiscall *)(void *)>(sub, 23)(sub) & 0xffu;
         });
     }
@@ -800,7 +801,7 @@ void SecCheckForwardKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
         gSecRet21 = static_cast<uint32_t>(rng());
         SecCompare(ctx, "Secondary ForwardKey", st, v, [&](int which, SecSide &, void *sub) -> uint64_t {
             if (which == 0) return orig(sub);
-            if (which == 1) return reinterpret_cast<Sec *>(sub)->ForwardKey();
+            if (which == 1) return Sec::ForwardKey(sub, nullptr);
             return VirtualSlot<uint32_t(__thiscall *)(void *)>(sub, 24)(sub);
         });
     }

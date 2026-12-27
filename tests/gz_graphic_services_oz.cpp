@@ -170,3 +170,174 @@ DIFF_TEST(GraphicServices_PixelFormatForColorType, 0x18a7f0)
     }
     *ctx.image.At<void *>(kCache) = nullptr;
 }
+
+// ---- the current device's flag setter 0x18af30 (lane 261128g) ---------------------------------------------------------
+// The cached graphic system (cell 0x10ca87c) answers index gCurrentIndex (negative: no device) and, for any index, the fake
+// device below. Device slots (each `ret` checked in the image: 0x167ce0 ret 4, 0x169690 ret, 0x16a590 ret 4, 0x16a800 ret):
+// 21 SetFlags(flags) answering the next planted answer, 24 OnDeviceLost(), 33 GetSettings (hidden return, 0x2c bytes, the
+// flags at +0x28), 34 HasDeviceOrLost. Answers carry high bytes (only the low byte counts). Compared: the return's low
+// byte and every call with its arguments.
+namespace {
+FakeObject gDevice{};
+void *gDeviceTable[40];
+uint32_t gSetFlagsAnswers[2];
+int gSetFlagsCalls = 0;
+uint32_t gHadDevice = 0;
+uint32_t gSettings[11];
+void *__fastcall AnswerFlagDevice(void *self, void *, uint32_t index)
+{
+    gCalls.push_back({24, self, index, 0, 0, 0, 0});
+    return &gDevice;
+}
+uint32_t __fastcall DeviceSetFlags(void *self, void *, uint32_t flags)
+{
+    gCalls.push_back({1021, self, flags, 0, 0, 0, 0});
+    return gSetFlagsAnswers[gSetFlagsCalls++ & 1];
+}
+void __fastcall DeviceLost(void *self, void *) { gCalls.push_back({1024, self, 0, 0, 0, 0, 0}); }
+void *__fastcall DeviceSettings(void *self, void *, uint32_t *out)
+{
+    gCalls.push_back({1033, self, 0, 0, 0, 0, 0});
+    std::memcpy(out, gSettings, sizeof(gSettings));
+    return out;
+}
+uint32_t __fastcall DeviceHad(void *self, void *)
+{
+    gCalls.push_back({1034, self, 0, 0, 0, 0, 0});
+    return gHadDevice;
+}
+} // namespace
+
+DIFF_TEST(GraphicServices_SetCurrentDeviceFlag, 0x18af30)
+{
+    constexpr uint32_t kCache = 0x10ca87c;
+    using Fn = uint32_t(__cdecl *)(uint32_t, uint32_t);
+    SetupFakes();
+    gSystemTable[24] = reinterpret_cast<void *>(&AnswerFlagDevice);
+    std::memset(gDeviceTable, 0, sizeof(gDeviceTable));
+    gDeviceTable[21] = reinterpret_cast<void *>(&DeviceSetFlags);
+    gDeviceTable[24] = reinterpret_cast<void *>(&DeviceLost);
+    gDeviceTable[33] = reinterpret_cast<void *>(&DeviceSettings);
+    gDeviceTable[34] = reinterpret_cast<void *>(&DeviceHad);
+    gDevice.vtable = gDeviceTable;
+    const Fn orig = ctx.Original<Fn>(0x18af30);
+    *ctx.image.At<void *>(kCache) = &gCachedSystem;
+    const uint32_t masks[] = {0, 1, 2, 4, 8, 0x40, 0x41, 0x80000000u, 0xffffffffu};
+    const uint32_t ons[] = {0, 1, 0x80, 0x100, 0xffffff00u, 0x12345601u};
+    const uint32_t flagsIn[] = {0, 0x45, 0xffffffffu, 0x80000002u};
+    const uint32_t answers[] = {0, 1, 0x100, 0xffffff01u};
+    uint32_t seed = 0x18af30;
+    for (int32_t index : {-1, 0, 2})
+        for (uint32_t mask : masks)
+            for (uint32_t on : ons)
+                for (uint32_t flags : flagsIn) {
+                    if (index < 0 && flags != 0) continue;
+                    for (int combo = 0; combo < 4 * 4 * 2; ++combo) {
+                        // A cheap pseudo-random fill for the settings' other words.
+                        for (uint32_t &word : gSettings) word = seed = seed * 1664525u + 1013904223u;
+                        gSettings[10] = flags;
+                        gSetFlagsAnswers[0] = answers[combo % 4];
+                        gSetFlagsAnswers[1] = answers[(combo / 4) % 4];
+                        gHadDevice = combo / 16 ? 0xffffff00u : (combo % 3 ? 1u : 0x80u);
+                        gCurrentIndex = index;
+                        gCalls.clear();
+                        gSetFlagsCalls = 0;
+                        const uint32_t a = orig(mask, on) & 0xff;
+                        const std::vector<Call> callsA = gCalls;
+                        gCalls.clear();
+                        gSetFlagsCalls = 0;
+                        const uint32_t b = nGZGraphic4::SetCurrentDeviceFlag(mask, on) ? 1u : 0u;
+                        ++ctx.cases;
+                        if (a != b || !SameCalls(callsA, gCalls)) {
+                            size_t k = 0;
+                            while (k < callsA.size() && k < gCalls.size() &&
+                                   std::memcmp(&callsA[k], &gCalls[k], sizeof(Call)) == 0)
+                                ++k;
+                            const Call none{};
+                            const Call &ca = k < callsA.size() ? callsA[k] : none, &cb = k < gCalls.size() ? gCalls[k] : none;
+                            ctx.Fail("device flag index=%d mask=%08x on=%08x flags=%08x combo %d: original %u (%u calls), ours %u "
+                                     "(%u calls); call %u: slot %d a %08x / slot %d a %08x",
+                                     index, mask, on, flags, combo, unsigned(a), unsigned(callsA.size()), unsigned(b), unsigned(gCalls.size()),
+                                     unsigned(k), ca.slot, ca.a, cb.slot, cb.a);
+                            break;
+                        }
+                    }
+                }
+    *ctx.image.At<void *>(kCache) = nullptr;
+    *ctx.image.At<void *>(0x10c9378) = nullptr;
+}
+
+// ---- the current device's multisample setter 0x18afc0 (lane 261210d) -------------------------------------------------------
+// The same cached graphic system and fake device. Device slots: 23 ApplySettings(settings*) (ret 4; logs the multisample
+// words, the first and the last of the 0x2c-byte block and a fold of the other seven, answers the next planted answer), 24 OnDeviceLost, 33 GetSettings
+// (hidden return; multisample type at +0x20, quality at +0x24), 35 IsDeviceReady. Answers carry high bytes (only the low byte
+// counts). Compared: the return's low byte and every call with its arguments.
+namespace {
+uint32_t gReady = 0;
+uint32_t gApplyAnswers[2];
+int gApplyCalls = 0;
+uint32_t __fastcall DeviceApply(void *self, void *, const uint32_t *settings)
+{
+    // All eleven words matter: the four of interest are logged as they are, the other seven folded into the last field.
+    uint32_t rest = 0;
+    for (unsigned i : {1u, 2u, 3u, 4u, 5u, 6u, 7u}) rest = rest * 31u + settings[i];
+    gCalls.push_back({1023, self, settings[8], settings[9], settings[0], settings[10], rest});
+    return gApplyAnswers[gApplyCalls++ & 1];
+}
+uint32_t __fastcall DeviceReady(void *self, void *)
+{
+    gCalls.push_back({1035, self, 0, 0, 0, 0, 0});
+    return gReady;
+}
+} // namespace
+
+DIFF_TEST(GraphicServices_SetAntialiasMode, 0x18afc0)
+{
+    constexpr uint32_t kCache = 0x10ca87c;
+    using Fn = uint32_t(__cdecl *)(uint32_t, uint32_t);
+    SetupFakes();
+    gSystemTable[24] = reinterpret_cast<void *>(&AnswerFlagDevice);
+    std::memset(gDeviceTable, 0, sizeof(gDeviceTable));
+    gDeviceTable[23] = reinterpret_cast<void *>(&DeviceApply);
+    gDeviceTable[24] = reinterpret_cast<void *>(&DeviceLost);
+    gDeviceTable[33] = reinterpret_cast<void *>(&DeviceSettings);
+    gDeviceTable[35] = reinterpret_cast<void *>(&DeviceReady);
+    gDevice.vtable = gDeviceTable;
+    const Fn orig = ctx.Original<Fn>(0x18afc0);
+    *ctx.image.At<void *>(kCache) = &gCachedSystem;
+    const uint32_t types[] = {0, 2, 4, 0x80000000u, 0xffffffffu};
+    const uint32_t qualities[] = {0, 1, 3, 0xffffffffu};
+    const uint32_t answers[] = {0, 1, 0x100, 0xffffff01u};
+    uint32_t seed = 0x18afc0;
+    for (int32_t index : {-1, 0, 2})
+        for (uint32_t readyIn : {0u, 1u, 0x80u, 0xffffff00u})
+            for (uint32_t curType : types)
+                for (uint32_t curQuality : qualities)
+                    for (uint32_t wantType : types)
+                        for (uint32_t wantQuality : qualities) {
+                            if (index < 0 && (readyIn != 1 || curType != 0)) continue;
+                            for (int combo = 0; combo < 16; ++combo) {
+                                for (uint32_t &word : gSettings) word = seed = seed * 1664525u + 1013904223u;
+                                gSettings[8] = curType;
+                                gSettings[9] = curQuality;
+                                gApplyAnswers[0] = answers[combo % 4];
+                                gApplyAnswers[1] = answers[combo / 4];
+                                gReady = readyIn;
+                                gCurrentIndex = index;
+                                gCalls.clear();
+                                gApplyCalls = 0;
+                                const uint32_t a = orig(wantType, wantQuality) & 0xff;
+                                const std::vector<Call> callsA = gCalls;
+                                gCalls.clear();
+                                gApplyCalls = 0;
+                                const uint32_t b = nGZGraphic4::SetAntialiasMode(wantType, wantQuality) ? 1u : 0u;
+                                ++ctx.cases;
+                                if (a != b || !SameCalls(callsA, gCalls))
+                                    ctx.Fail("antialias index=%d ready=%08x cur=(%u,%u) want=(%u,%u) combo %d: original %u (%u calls), ours %u (%u calls)",
+                                             index, readyIn, curType, curQuality, wantType, wantQuality, combo, unsigned(a),
+                                             unsigned(callsA.size()), unsigned(b), unsigned(gCalls.size()));
+                            }
+                        }
+    *ctx.image.At<void *>(kCache) = nullptr;
+    *ctx.image.At<void *>(0x10c9378) = nullptr;
+}

@@ -6,10 +6,14 @@
 // info service at 0x10fc6c0). The object's vtable is a copy of the original's with slot 104 (the recursion) and slot
 // 25 (the optional part bits) replaced by recorders. Every call into a fake is recorded with the ids of the objects
 // and the contents of the keys passed; the event lists and the object bytes are compared.
+// The textures' loading (0xb9bec0, PreloadMaterialTextures; tested in tests/cas_sim_outfit_data_textures.cpp) is stood in for
+// on both sides.
 // Not compared: whether the item vectors handed out by the fake resources are freed (both sides free them through
 // ServiceBlockVector::FreeBlock / 0x195720; the harness has no cheap per-block check for the allocator service).
 #include "difftest.h"
+#include "code_patch.h"
 #include "simantics_autonomy_records.h" // GameAllocatorFixture
+#include "cas/OutfitHelpers.h"
 #include "cas/cTSSimOutfitData.h"
 #include "rz/RZMemory.h"
 
@@ -121,7 +125,7 @@ bool __fastcall ManagerGet(void *, void *, const void *key, uint32_t type, void 
 {
     gEvents.insert(gEvents.end(), {0x30, type, a, b, static_cast<uint32_t>(*out != nullptr)});
     RecordKey(key);
-    if (type != kPartType || !key) return false; // 0xb9bec0's own lookups find nothing
+    if (type != kPartType || !key) return false;
     uint32_t words[4];
     std::memcpy(words, key, sizeof(words));
     const uint32_t h = Mix(words[0] ^ gWorld->seed);
@@ -137,6 +141,13 @@ void __fastcall ManagerPreload(void *, void *, const void *key, uint32_t a, uint
 {
     gEvents.insert(gEvents.end(), {0x31, a, b, c, d});
     RecordKey(key);
+}
+
+bool __cdecl StandPreloadMaterialTextures(const cGZPersistResourceKey *material)
+{
+    gEvents.push_back(0x60);
+    RecordKey(material);
+    return true;
 }
 
 uint32_t __fastcall PartInfoFlags(void *, void *, uint32_t part)
@@ -273,6 +284,7 @@ struct AllocatorScope {
 DIFF_TEST(cTSSimOutfitData_PreloadParts, 0xb9c110)
 {
     InitVTables();
+    shape::StandIn textures{0xb9bec0, &nTSCASCore::PreloadMaterialTextures, &StandPreloadMaterialTextures};
     GameAllocatorFixture gameAllocator;
     AllocatorScope allocator(ctx);
     void **managerCache = static_cast<void **>(ctx.image.At(0x10fc6bc));
@@ -329,7 +341,7 @@ DIFF_TEST(cTSSimOutfitData_PreloadParts, 0xb9c110)
             if (side == 0) {
                 orig(s.body, age, part);
             } else {
-                reinterpret_cast<Obj *>(s.body)->PreloadParts(age, part);
+                reinterpret_cast<Obj *>(s.body)->Obj::PreloadParts(age, part);
             }
             ev[side] = gEvents;
         }

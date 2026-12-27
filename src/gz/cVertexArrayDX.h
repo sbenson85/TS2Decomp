@@ -23,6 +23,16 @@
 #include <cstdint>
 
 #include "gz/cSurfaceDX.h" // cIAllocDeviceResource, the resource ids
+#include "game/owned.h"
+#include "rz/RZFastFixedAllocators.h"
+
+// The arrays' LogD3DError source file (kArraySourceFileRva) and the leaves' fixed-size pools (kPoolRva; operator new /
+// delete): owned statics.
+TS2_OWNED_STATIC(const char, d9e2f8)[];
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x1c>, 10ca160);
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x28>, 10ca16c);
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x1c>, 10ca178);
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x28>, 10ca184);
 
 namespace nGZGraphic4 {
 
@@ -187,9 +197,10 @@ protected:
     void Discard();
 };
 
-class cStaticVertexComponentArrayDX final : public cStaticVertexArrayDX<ComponentTraits> {
+class cStaticVertexComponentArrayDX : public cStaticVertexArrayDX<ComponentTraits> {
 public:
     static constexpr uint32_t kSize = 0x1c, kPoolRva = 0x10ca160;
+    static rz::cRZFastFixedAllocator2<0x1c> &Pool() { return ts2_rva_10ca160; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cIStaticVertexArray *__cdecl New(); // the creator 0x165fa0 (hooked)
@@ -198,9 +209,10 @@ public:
     ~cStaticVertexComponentArrayDX() override = default;
 };
 
-class cDynamicVertexComponentArrayDX final : public cDynamicVertexArrayDX<ComponentTraits> {
+class cDynamicVertexComponentArrayDX : public cDynamicVertexArrayDX<ComponentTraits> {
 public:
     static constexpr uint32_t kSize = 0x28, kPoolRva = 0x10ca16c;
+    static rz::cRZFastFixedAllocator2<0x28> &Pool() { return ts2_rva_10ca16c; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cIDynamicVertexArray *__cdecl New(); // 0x165ea0 (hooked)
@@ -210,9 +222,10 @@ public:
     ~cDynamicVertexComponentArrayDX() override = default;
 };
 
-class cStaticVertexIndexArrayDX final : public cStaticVertexArrayDX<IndexTraits> {
+class cStaticVertexIndexArrayDX : public cStaticVertexArrayDX<IndexTraits> {
 public:
     static constexpr uint32_t kSize = 0x1c, kPoolRva = 0x10ca178;
+    static rz::cRZFastFixedAllocator2<0x1c> &Pool() { return ts2_rva_10ca178; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cIStaticVertexArray *__cdecl New(); // 0x166000 (hooked)
@@ -221,9 +234,10 @@ public:
     ~cStaticVertexIndexArrayDX() override = default;
 };
 
-class cDynamicVertexIndexArrayDX final : public cDynamicVertexArrayDX<IndexTraits> {
+class cDynamicVertexIndexArrayDX : public cDynamicVertexArrayDX<IndexTraits> {
 public:
     static constexpr uint32_t kSize = 0x28, kPoolRva = 0x10ca184;
+    static rz::cRZFastFixedAllocator2<0x28> &Pool() { return ts2_rva_10ca184; }
     static void *operator new(size_t size);
     static void operator delete(void *block, size_t size);
     static cIDynamicVertexArray *__cdecl New(); // 0x165f20 (hooked)

@@ -5,12 +5,16 @@
 // built by the allocator and the game's vtable; the message server is a fake that logs them), the generator
 // (a real cRZRandom with the same state on both sides) and the director singleton (set up as in the Prim30 test).
 // The route check 0x7e8c60 is redirected to a logging stand-in.
+#include "code_patch.h"
 #include "game_allocator.h"
+#include "world/ObjectPlacement.h"
 #include "simantics_prims_r.h"
+#include "scoped_restore.h"
 
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZMessage2Standard.h"
+#include "vt_pairs.h"
 #include "rz/cRZRandom.h"
 
 #include <cstdlib>
@@ -229,6 +233,19 @@ void *__cdecl TestMalloc(uint32_t bytes)
     return p;
 }
 
+// The tracer's slot 86 (arg, label): logs the string content rather than the .rdata pointer.
+uint32_t __fastcall Tracer86(void *self, void *, uint32_t arg, const char *label)
+{
+    Tick();
+    gTrace.push_back(Off(self));
+    gTrace.push_back(86u << 8 | 2u);
+    gTrace.push_back(arg);
+    if (label) {
+        for (const char *p = label; *p; ++p) gTrace.push_back(static_cast<uint8_t>(*p));
+    }
+    return 0;
+}
+
 void Build10(World &w, uint32_t seed)
 {
     std::mt19937 r(seed * 2654435761u + 606);
@@ -355,7 +372,7 @@ void Build10(World &w, uint32_t seed)
     // The tracer: a virtual-base object (vbptr at +4, entry 1 -> the released subobject, entry 2 -> the traced one).
     tracer.pad = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gVbTable));
     Use(tracerRelease.vt, 2, 0);
-    Use(tracerSub.vt, 86, 2);
+    tracerSub.vt[86] = reinterpret_cast<void *>(&Tracer86);
 
     // The interface the walker offers.
     Use(iface.vt, 2, 0);
@@ -396,13 +413,17 @@ void Build10(World &w, uint32_t seed)
 
 DIFF_TEST(PrimR_Prim10, 0x58ae50)
 {
-    CodePatch p1(ctx, 0x7e8c60, reinterpret_cast<void *>(&StubRouteAllowed));
+    shape::StandIn p1{0x7e8c60u, &ObjectPlacement::Validate, &StubRouteAllowed};
     CodePatch p2(ctx, 0x1be3b0, reinterpret_cast<void *>(&TestMalloc));
     auto *allocator = static_cast<GeneralAllocator *>(::operator new(sizeof(GeneralAllocator)));
     allocator->Construct(nullptr, 0, 0, 0, nullptr, nullptr);
+    const ScopedRestore allocatorPointer(RZMemory::testGlobalAllocator);
     RZMemory::testGlobalAllocator = allocator;
     void **msgVtable = ctx.image.At<void *>(cRZMessage2Standard::kVTable);
-    void *savedSlots[4] = {msgVtable[1], msgVtable[2], msgVtable[5], msgVtable[12]};
+    const ScopedRestore slot1(msgVtable[1]);
+    const ScopedRestore slot2(msgVtable[2]);
+    const ScopedRestore slot5(msgVtable[5]);
+    const ScopedRestore slot12(msgVtable[12]);
     {
         DWORD old;
         VirtualProtect(msgVtable, 64, PAGE_READWRITE, &old);
@@ -411,15 +432,15 @@ DIFF_TEST(PrimR_Prim10, 0x58ae50)
     msgVtable[2] = reinterpret_cast<void *>(&MsgRelease);
     msgVtable[5] = reinterpret_cast<void *>(&MsgSetId);
     msgVtable[12] = reinterpret_cast<void *>(&MsgSlot12);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, msgVtable, {1, 2, 5, 12}); // our messages reach the same stand-ins through our table
 
     // The director singleton in the image (as in the Prim30 test), the cached message server and the vb table.
     uint8_t *director = ctx.image.At<uint8_t>(0x10c9390);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
-    const int savedGuard = *ctx.image.At<int>(0x10c93f4);
-    uint8_t savedBytes[0x64];
-    std::memcpy(savedBytes, director, sizeof(savedBytes));
+    const ScopedRestore epoch(tls[1]);
+    const ScopedRestore guard(*ctx.image.At<int>(0x10c93f4));
+    const ScopedRestore directorBytes(director, 0x64);
     static void *fakeVTable[32];
     static struct {
         void *vtable;
@@ -427,16 +448,16 @@ DIFF_TEST(PrimR_Prim10, 0x58ae50)
     } fakeService;
     fakeVTable[23] = reinterpret_cast<void *>(+[](void *, void *) -> void * { return nullptr; });
     fakeService.vtable = fakeVTable;
-    void *const savedService = *ctx.image.At<void *>(0x10c9378);
+    const ScopedRestore service(*ctx.image.At<void *>(0x10c9378));
     *ctx.image.At<void *>(0x10c9378) = &fakeService;
     std::memset(director, 0xCD, 0x64);
     ctx.Original<void *(__thiscall *)(void *)>(0x144897)(director);
     *ctx.image.At<int>(0x10c93f4) = 5;
     tls[1] = 0x7fffffff;
     void **server = ctx.image.At<void *>(0x10f519c);
-    void *const savedServer = *server;
+    const ScopedRestore restoreServer(*server);
 
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         ResetQueues();
         *reinterpret_cast<void **>(director + 0x30) = &w.fk[12];
         *server = &w.fk[9];
@@ -451,21 +472,11 @@ DIFF_TEST(PrimR_Prim10, 0x58ae50)
         // The destination list's vector.
         gVector[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.bytes));
         gVector[1] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.bytes + w.bytes[0x3c] * 4));
-    };
+    });
     Stats st = RunHandler(ctx, "Prim10", 0x58ae50, 80000, Build10,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim10(f, p);
                           });
-    gBeforeRun = nullptr;
-    tls[1] = savedEpoch;
-    *ctx.image.At<int>(0x10c93f4) = savedGuard;
-    std::memcpy(director, savedBytes, sizeof(savedBytes));
-    *ctx.image.At<void *>(0x10c9378) = savedService;
-    *server = savedServer;
-    msgVtable[1] = savedSlots[0];
-    msgVtable[2] = savedSlots[1];
-    msgVtable[5] = savedSlots[2];
-    msgVtable[12] = savedSlots[3];
     RZMemory::testGlobalAllocator = nullptr;
     difftest_alloc::ShutdownAndRelease(allocator);
     ::operator delete(allocator);

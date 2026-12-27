@@ -14,9 +14,11 @@
 #include "app_debugger_fakes.h"
 #include "code_patch.h"
 #include "gz/cGZPersistCacheStrategyBasic.h"
+#include "ts/cTSPersistCacheStrategyGenerational.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cTSDirectoryCache.h"
 #include "ts/cTSPersistSystem.h"
 #include "ts_persist_system_shape.h"
 
@@ -276,13 +278,13 @@ PS_TEST(TSPersistSystemES_OpenContentPaths, 0x1dae90)
 // The service Init (cIGZSystemService slot 8, this = primary + 4).
 //
 // Kinds: the primary (+0) is kConsole (slots 20 RegisterFactory, 41 AddCacheStrategy), the ITS face kConsoleFace (19),
-// GetServiceObject's object kFramework (21; also 7 and 9 when it becomes the cached service), the cached service
+// RZFramework's object kFramework (21; also 7 and 9 when it becomes the cached service), the cached service
 // (0x10f5194) kConsoleService (7, 9), the COM director static (0x10c9390) kAdapter (12), the framework COM object
 // kLogService (3 GetClassObject), objects it hands out and the fields' previous objects kStreamBase (1, 2, 3), the cache
 // strategies made by the constructor stand-ins kOther (1, 2, 5, 20, 21). The Version.sig probe goes to the harness's
 // sandbox through the game's wide file functions: one folder there has the file, one does not, others do not exist.
-// Stand-ins: 0x1f3b70 (a global set-up), the two cache constructors 0x1fb300 / 0x9b35f0 (on both sides: ours is
-// cGZPersistCacheStrategyBasic::Construct) and the path-group table's
+// Stand-ins: 0x1f3b70 (the directory cache's Startup; on both sides since lane 261213m), the two cache constructors 0x1fb300 / 0x9b35f0 (on both sides: ours are
+// the two classes' Construct) and the path-group table's
 // try_emplace 0x1d7390 (its nodes are a scratch array whose group words are compared). The stopwatch reads a fake
 // performance counter (the import slot for the original, the test override for ours).
 
@@ -384,7 +386,12 @@ PS_TEST(TSPersistSystemES_Init, 0x1e0d60)
     for (int s : {1, 2, 3}) Def(adt::kStreamBase, s, 0, "");
     Def(adt::kOther, 1, 0, "");
     Def(adt::kOther, 2, 0, "");
-    Def(adt::kOther, 5, 1, "p");
+    Def(adt::kOther, 5, 1, "", [](void *, const uint32_t *args) {
+        if (!gLog.empty()) gLog.pop_back();
+        const auto *filter = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(args[0]));
+        gLog.push_back(std::string("set_key_filter(") + (filter && filter[0] != 0 && filter[1] == 0 ? "ok" : "bad") + ")");
+        return 1u;
+    });
     Def(adt::kOther, 20, 1, "i");
     Def(adt::kOther, 21, 1, "i");
     Def(adt::kCommonImpl, 5, 5, "iqiii", [](void *, const uint32_t *args) {
@@ -423,10 +430,11 @@ PS_TEST(TSPersistSystemES_Init, 0x1e0d60)
     std::vector<std::unique_ptr<adt::GlobalOverride<void *>>> wide;
     for (int i = 0; i < 6; ++i) wide.emplace_back(new adt::GlobalOverride<void *>(ctx, kWideGlobals[i], difftest::SandboxFunction(kWideNames[i])));
     cRZStopwatch::sPerformanceCounterOverride = &FakeQpcOverride;
-    CodePatch setupPatch(ctx.image.At<uint8_t>(0x1f3b70), reinterpret_cast<void *>(&SetupStand));
-    CodePatch ctor78Patch(ctx.image.At<uint8_t>(0x1fb300), reinterpret_cast<void *>(&CacheCtor78));
+    shape::StandIn setupPatch(0x1f3b70, &cTSDirectoryCache::Startup, &SetupStand); // ours since lane 261213m
+    shape::StandIn ctor78Patch(0x1fb300, &cTSPersistCacheStrategyGenerational::Construct, &CacheCtor78);
     shape::StandIn ctor34Patch(0x9b35f0, &cGZPersistCacheStrategyBasic::Construct, &CacheCtor34); // ours since lane QQ
-    CodePatch emplacePatch(ctx.image.At<uint8_t>(0x1d7390), reinterpret_cast<void *>(&EmplaceStand));
+    auto buildPathGroups = ctx.Original<void(__thiscall *)(void *)>(0x1d8a50);
+    auto destroyPathGroups = ctx.Original<void(__thiscall *)(void *)>(0x1d91e0);
     adt::gFakes[gPrimary] = adt::kConsole;
     adt::gFakes[gPrimary + kSub] = adt::kConsoleFace;
     adt::gFakes[ctx.image.At<uint8_t>(kDirectorStatic)] = adt::kAdapter;
@@ -450,6 +458,7 @@ PS_TEST(TSPersistSystemES_Init, 0x1e0d60)
             std::memset(gGroupNodes, 0, sizeof(gGroupNodes));
             adt::ResetSide();
             BuildPrimary();
+            buildPathGroups(gPrimary + 0x1e8);
             auto put = [](uint32_t off, const void *p) {
                 uint32_t v = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
                 std::memcpy(gPrimary + off, &v, 4);
@@ -464,6 +473,13 @@ PS_TEST(TSPersistSystemES_Init, 0x1e0d60)
             uint32_t r = side == 0 ? orig(face) : psshape::Call(PSX(Init), face);
             sides[side].ret = r & 0xff;
             sides[side].log = gLog;
+            // Collect the inserted mPathGroups entries (head at +0x1ec), then destroy and zero the map bytes.
+            struct PathNode { PathNode *next; PathNode *prev; cRZString key; uint32_t group; };
+            PathNode *pgHead = nullptr;
+            std::memcpy(&pgHead, gPrimary + 0x1ec, sizeof(pgHead));
+            for (PathNode *n = pgHead->next; n != pgHead; n = n->next) groups[side].push_back(n->group);
+            destroyPathGroups(gPrimary + 0x1e8);
+            std::memset(gPrimary + 0x1e8, 0, 0x20);
             // Fields holding a created cache: its creation index instead of its address.
             for (size_t off = 0; off + 4 <= sizeof(gPrimary); off += 4) {
                 uint32_t v;
@@ -475,7 +491,6 @@ PS_TEST(TSPersistSystemES_Init, 0x1e0d60)
                     }
             }
             sides[side].primary.assign(gPrimary, gPrimary + sizeof(gPrimary));
-            for (uint32_t i = 0; i < gGroupNext && i < 32; ++i) groups[side].push_back(gGroupNodes[i].group);
             alloc.Release();
         }
         ++ctx.cases;
@@ -536,6 +551,9 @@ PS_TEST(TSPersistSystemES_AddCategoryPath, 0x1da360)
     using F = void(__thiscall *)(void *, int32_t, const char *);
     auto orig = ctx.Original<F>(0x1da360);
     const void *stringVTable = ctx.image.At<uint8_t>(cRZString::kVTable);
+    cRZString sampleString;
+    const void *ownStringVTable = nullptr;
+    std::memcpy(&ownStringVTable, &sampleString, sizeof(ownStringVTable));
     static const char *const kNames[] = {"Neighborhoods", "", "MixedCase\xc4Name", "UPPER", "already lower",
                                          "A Much Longer Folder Name Past Sixteen", "x", "Downloads\\Sub\\DIR"};
     static const int32_t kKeys[] = {0xf, 0xf0, 0xf00, 0xf000, 0, -1, 0x7fffffff, static_cast<int32_t>(0x80000000u), 0x123};
@@ -556,11 +574,12 @@ PS_TEST(TSPersistSystemES_AddCategoryPath, 0x1da360)
         std::vector<uint8_t> primaries[2];
         uint32_t sizes[2] = {};
         for (int side = 0; side < 2; ++side) {
+            const void *expectedVTable = side == 0 ? stringVTable : ownStringVTable;
             gSeed = seed;
             BuildPrimary();
             CatMap map;
             for (const auto &entry : start)
-                for (const std::string &name : entry.second) map[entry.first].push_back({stringVTable, name, 0});
+                for (const std::string &name : entry.second) map[entry.first].push_back({expectedVTable, name, 0});
             for (const auto &entry : start) map[entry.first]; // masks with no names
             std::memcpy(gPrimary + 0x23c, &map, 8);
             void *face = gPrimary + kSub;
@@ -572,7 +591,7 @@ PS_TEST(TSPersistSystemES_AddCategoryPath, 0x1da360)
             }
             std::memcpy(&sizes[side], gPrimary + 0x240, 4);
             std::memcpy(&map, gPrimary + 0x23c, 8); // the head is unchanged; the size word comes back
-            maps[side] = DescribeMap(map, stringVTable);
+            maps[side] = DescribeMap(map, expectedVTable);
             std::memset(gPrimary + 0x23c, 0, 8);
             primaries[side].assign(gPrimary, gPrimary + sizeof(gPrimary));
         }

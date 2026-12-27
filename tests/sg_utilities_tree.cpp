@@ -20,11 +20,16 @@
 //   SG_Utilities_SwapSidePrefix             0xae68a0 (a name object whose slot 25 logs and replaces; prefixes in mixed
 //                                           case, one-character and empty names)
 //   SG_Utilities_IsAncestorOf               0xaeaae0 (parent chains through slot 33, some looping back)
+//   SG_Utilities_AssignNearestOfKind        0x256d10 (lane 261126e; parent chains through slot 34, IsKindOf, QI)
 //   SG_Utilities_NodeKindName               0xaeab10 (kinds 0-9, boundaries and random words; the texts compared)
-//   SG_Utilities_SetFlagInTree              0xaeac50 (slot 29 logs the raw words)
+//   SG_Utilities_SetFlagInTree              0xaeac50 (slot 29 logs the bit and the bool's byte)
 //   SG_Utilities_CollectTextureNames        0xae8090 (shapes' subset bindings, a material manager planted in its cache
 //                                           0x10f8fcc, materials with 0-3 texture names; the vector pre-filled and
 //                                           sometimes reserved; size, capacity, cells and their counts noted)
+//
+// Narrowed (261207p): the node's SetFlag and SetBoundFlag take a bool. The original forwards its whole argument word, ours
+// the bool made from the word's low byte, so the value drawn for SetFlagInTree and SetBoundFlagInTree has a low byte of
+// 0 or 1 (what a caller's bool is) under random upper bytes, and the slots log the low byte.
 //
 // Each seed builds 1-10 node fakes in a tree, each with random flags (10 bits), a tag from a pool (mixed case, empty,
 // null), the kinds it is (slot 25 IsKindOf) and, separately, the interfaces its QueryInterface answers (itself,
@@ -66,11 +71,11 @@ constexpr std::array<Slot, kTreeSlotCount> TreeSlots()
     r[77] = {1, Ret::Int, true, "AddLayer", "s"};
     r[79] = {1, Ret::Int, true, "RemoveLayer", "s"};
     r[93] = {1, Ret::Int, true, "GetShapes", "i"};
-    r[66] = {1, Ret::Int, true, "SetBoundFlag", "u"}; // lane 261111f: the raw word
+    r[66] = {1, Ret::Int, true, "SetBoundFlag", "b"}; // a bool: only the low byte is the argument
     r[78] = {1, Ret::Int, true, "AddLayerBits", "u"};
     r[80] = {1, Ret::Int, true, "RemoveLayerBits", "u"};
     r[81] = {1, Ret::Int, true, "SetLayerTag", "u"};
-    r[29] = {2, Ret::Int, true, "SetFlag", "uu"}; // lane 261111l: SetFlagInTree passes both whole words
+    r[29] = {2, Ret::Int, true, "SetFlag", "ub"}; // the bit, then a bool (low byte)
     r[92] = {1, Ret::Int, true, "GetShapesConst", "i"};
     return r;
 }
@@ -617,7 +622,7 @@ DIFF_TEST(SG_Utilities_GetOrAddDataList, 0xaeb3f0)
 {
     using Fn = void *(__cdecl *)(void *, const char *, bool);
     const Fn original = ctx.Original<Fn>(0xaeb3f0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     Check(ctx, "GetOrAddDataList", [&](bool isOriginal, std::mt19937 &rng) {
         if (gw.sparesUsed == kSpares) return; // creation would fail (the original names it through null)
         Fake &node = AnyNode(rng);
@@ -713,7 +718,7 @@ DIFF_TEST(SG_Utilities_Slot77IsNotDefault, 0xae4470)
                          for (int k = 0; k < 8; ++k) {
                              gSlot77.value[0] = kAnswers[rng() % 6];
                              gSlot77.On(77, &Word<0>);
-                             drawfx::Note("al", isOriginal ? original(&gSlot77) : uint8_t(Slot77IsNotDefault(&gSlot77)));
+                             drawfx::Note("al", isOriginal ? original(&gSlot77) : uint8_t(LookAtClassIsNotDefault(reinterpret_cast<nGZSceneDBAnim::cIChoreoQueue *>(&gSlot77))));
                          }
                      });
 }
@@ -782,7 +787,8 @@ DIFF_TEST(SG_Utilities_SetBoundFlagInTree, 0xaeb210)
     const Fn original = ctx.Original<Fn>(0xaeb210);
     Check(ctx, "SetBoundFlagInTree", [&](bool isOriginal, std::mt19937 &rng) {
         Fake &node = AnyNode(rng);
-        const uint32_t value = rng() % 3 == 0 ? 0 : rng();
+        const uint32_t upper = rng() & 0xffffff00u;
+        const uint32_t value = upper | (rng() % 3 == 0 ? 0u : 1u);
         // Masks of 0-3 bits of the 10 the flags use, so every branch (and its overlaps) is reached.
         auto mask = [&] {
             uint32_t m = 0;
@@ -993,8 +999,9 @@ DIFF_TEST(SG_Utilities_PassToSlot50Object, 0xaebc70)
                              drawfx::Note("call", {nullNode, hasTarget, argument});
                              void *node = nullNode ? nullptr : &gHolder;
                              drawfx::Note("al", isOriginal ? original(node, argument)
-                                                           : uint8_t(PassToSlot50Object(
-                                                                 reinterpret_cast<cICompositionTreeNode *>(node), argument)));
+                                                           : uint8_t(FillGeometryContainer(
+                                                                 reinterpret_cast<cICompositionTreeNode *>(node),
+                                                                 reinterpret_cast<void *>(uintptr_t(argument)))));
                              drawfx::Note("refs", uint32_t(gTarget.refs));
                          }
                      });
@@ -1192,7 +1199,7 @@ DIFF_TEST(SG_Utilities_CollectNodes, 0xaea980)
         if (isOriginal)
             original(node, &out);
         else
-            CollectNodes(node ? AsNode(*node) : nullptr, out);
+            CollectNodes(node ? AsNode(*node) : nullptr, reinterpret_cast<std::vector<cICompositionTreeNode *> &>(out));
         NoteVector(out);
     });
 }
@@ -1209,7 +1216,7 @@ DIFF_TEST(SG_Utilities_CollectShapes, 0xaea9f0)
         if (isOriginal)
             original(node, &out);
         else
-            CollectShapes(node ? AsNode(*node) : nullptr, out);
+            CollectShapes(node ? AsNode(*node) : nullptr, reinterpret_cast<std::vector<cIShape *> &>(out));
         NoteVector(out);
     });
 }
@@ -1277,7 +1284,7 @@ DIFF_TEST(SG_Utilities_ApplyNamedPairs, 0xaeab90)
 {
     using Fn = uint8_t(__cdecl *)(uint32_t, uint32_t, uint32_t, const char *, const char *, uint32_t, void *);
     const Fn original = ctx.Original<Fn>(0xaeab90);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework2};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework2};
     sgfx::CheckSides(ctx, "ApplyNamedPairs", 48, [](uint32_t, drawfx::Cells &) {},
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (int k = 0; k < 5; ++k) {
@@ -1303,7 +1310,8 @@ DIFF_TEST(SG_Utilities_ApplyNamedPairs, 0xaeab90)
                              const uint32_t a1 = rng(), a2 = rng(), value = rng();
                              drawfx::Note("call", {present, mode, gTable.value[0], gEntryCount, a1, a2, value});
                              const bool done = isOriginal ? original(a1, a2, mode, first, second, value, &gCell) != 0
-                                                          : ApplyNamedPairs(a1, a2, mode, first, second, value, &gCell);
+                                                          : ApplyNamedPairs(reinterpret_cast<cICompositionTreeNode *>(a1), a2, mode, first, second,
+                                                                            reinterpret_cast<const nGZEvent::cAttributeValue *>(value), &gCell);
                              drawfx::Note("done", {done, gCell == reinterpret_cast<cIGZUnknown *>(&gTable), gTable.value[0]});
                              for (unsigned i = 0; i < kEntries; ++i) {
                                  const Entry &e = gEntries[i];
@@ -1432,6 +1440,35 @@ DIFF_TEST(SG_Utilities_IsAncestorOf, 0xaeaae0)
                      });
 }
 
+// Lane 261126e. Each node's slot 34 GetParent answers its tree parent as slot 33 does (logged, so the order of
+// GetParent and IsKindOf is compared); kinds and QueryInterface answers differ per node (Build), so a match, a walk to
+// the root with no match, and a root that answers nothing all occur. The holder starts with a marked word (the body
+// empties it without releasing); the returned pointer, the holder and every count are noted.
+DIFF_TEST(SG_Utilities_AssignNearestOfKind, 0x256d10)
+{
+    using Fn = void *(__fastcall *)(void *, void *, void *, uint32_t);
+    const Fn original = ctx.Original<Fn>(0x256d10);
+    sgfx::CheckSides(ctx, "AssignNearestOfKind", kSeeds,
+                     [](uint32_t seed, drawfx::Cells &) {
+                         Build(seed), BuildParents();
+                         for (unsigned i = 0; i < gw.count; ++i) gw.nodes[i].On(34, &ParentOf);
+                     },
+                     [&](bool isOriginal, std::mt19937 &rng) {
+                         for (unsigned k = 0; k < 8; ++k) {
+                             Fake *node = rng() % 8 == 0 ? nullptr : &AnyNode(rng);
+                             const uint32_t iid = rng() % 8 ? kIids[rng() % 4] : 0x33330000u;
+                             NodeInterfaceRef holder{reinterpret_cast<void *>(uintptr_t(0x5a5a5a5au))};
+                             drawfx::Note("call", {node ? node->id : 0u, iid});
+                             void *const back =
+                                 isOriginal ? original(&holder, nullptr, node, iid)
+                                            : holder.AssignNearestOfKind(node ? AsNode(*node) : nullptr, iid);
+                             drawfx::Note("returned this", back == &holder);
+                             NoteFound("holder", holder.pointer);
+                             NoteState();
+                         }
+                     });
+}
+
 DIFF_TEST(SG_Utilities_NodeKindName, 0xaeab10)
 {
     using Fn = const char *(__cdecl *)(uint32_t);
@@ -1454,7 +1491,8 @@ DIFF_TEST(SG_Utilities_SetFlagInTree, 0xaeac50)
         Fake &node = AnyNode(rng);
         // Whole words: bits past 31 and values past one byte (the slot gets them as passed).
         const uint32_t bit = rng() % 4 ? rng() % 32 : uint32_t(rng());
-        const uint32_t value = rng() % 3 == 0 ? 0 : rng() % 2 ? 1 : uint32_t(rng());
+        const uint32_t upper = rng() & 0xffffff00u;
+        const uint32_t value = upper | (rng() % 3 == 0 ? 0u : 1u);
         drawfx::Note("call", {node.id, bit, value});
         if (isOriginal)
             original(&node, bit, value);

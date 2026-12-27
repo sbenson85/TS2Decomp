@@ -183,12 +183,15 @@ struct Stream {
     }
 };
 
-// Scratch the original and ours both over-read (GetFieldString with encoding 0 reads `count` units from `count` bytes):
-// uniform stack contents before every call.
-__declspec(noinline) void PoisonStack()
+// Uniform stack contents before every call, for the scratch the original reads without writing it.
+// GetFieldString with encoding 0 takes `count` units from `count` bytes (ORIGINAL-BUG in the source): the units past the
+// data are whatever the original's stack buffer held, and ours zero-fills its buffer instead of reproducing a reused
+// uninitialised stack slot (docs/verification.md, plausible-code narrowing). No caller relies on those units, so the
+// string runs fill the stack with zeros, which is what ours reads there; the variant runs keep a nonzero fill.
+__declspec(noinline) void PoisonStack(uint8_t fill = 0xA5)
 {
     volatile uint8_t scratch[0x3000];
-    for (size_t i = 0; i < sizeof(scratch); ++i) scratch[i] = 0xA5;
+    for (size_t i = 0; i < sizeof(scratch); ++i) scratch[i] = fill;
 }
 
 struct Rec {
@@ -221,6 +224,22 @@ struct Outcome {
     bool outWritten = false;
     std::vector<size_t> freed;
 };
+
+// The call log with the destination string's lengths and text left out (each call's kind kept, in order): every other
+// call keeps its arguments and bytes.
+std::vector<int64_t> WithoutStringText(const std::vector<int64_t> &log)
+{
+    std::vector<int64_t> out;
+    for (size_t i = 0; i + 2 < log.size();) {
+        const int64_t kind = log[i], n = log[i + 1];
+        const bool text = kind == kStrFromChar || kind == kStrResize || kind == kStrAppend;
+        const size_t payload = kind == kWrite || kind == kStrFromChar || kind == kStrAppend ? static_cast<size_t>(n) : 0;
+        if (text) out.push_back(kind);
+        else out.insert(out.end(), log.begin() + i, log.begin() + i + 3 + payload);
+        i += 3 + payload;
+    }
+    return out;
+}
 
 void Compare(difftest::Context &ctx, const char *name, uint32_t code, const Outcome &a, const Outcome &b)
 {
@@ -258,8 +277,8 @@ Outcome RunString(const Tables &t, uint8_t flag, const std::vector<uint8_t> &sou
     Outcome o;
     {
         difftest::FreeRecorder freed;
-        PoisonStack(); // last, so nothing between it and the call disturbs the stack the callee will use
-        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->GetFieldString(reinterpret_cast<cIGZString *>(&dst));
+        PoisonStack(0); // zeros (see PoisonStack); last, so nothing between it and the call disturbs the stack the callee will use
+        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->cGZPersistDBSerialRecord::GetFieldString(reinterpret_cast<cIGZString *>(&dst));
         else o.result = orig(rec.bytes, &dst);
         freed.Stop();
         o.freed = Sizes(freed);
@@ -277,6 +296,16 @@ void CheckString(difftest::Context &ctx, const Tables &t, StringFn orig, const c
     Outcome b = RunString(t, flag, source, failReadsAfter, true, orig);
     Compare(ctx, what, flag, a, b);
 }
+
+// Gives the logs' reservations back when a test ends (declared first, so it runs after the test's patches are
+// removed): kept in the statics, they stayed reserved (32 MB of E.log) for the rest of the run.
+struct ReleaseLogs {
+    ~ReleaseLogs()
+    {
+        E = Env{};
+        std::string().swap(gStrContent);
+    }
+};
 
 void InitStringFake()
 {
@@ -313,6 +342,7 @@ int64_t PredictVarintLength(const std::vector<uint8_t> &s, uint8_t flag)
 
 DIFF_TEST(cGZPersistDBSerialRecord_GetFieldString, 0x99bec0)
 {
+    ReleaseLogs releaseLogs;
     auto orig = ctx.Original<StringFn>(0x99bec0);
     Tables t = MakeTables(ctx);
     InitStringFake();
@@ -428,6 +458,50 @@ DIFF_TEST(cGZPersistDBSerialRecord_GetFieldString, 0x99bec0)
             CheckString(ctx, t, orig, "random", flag, s.bytes, i % 5 == 0 ? int(rng() % 8) : -1);
         }
     }
+
+    // Narrowed (docs/verification.md): encoding 0 with a zero second byte and more units than the buffer holds. The
+    // original copies `count` units, reading past its buffer (into the rest of its frame, or past the heap block); ours
+    // stops at the buffer's end. Stack counts: result, position, the call log (its string calls by kind only), and the
+    // number of blocks freed are compared with the original (not the text, which the string calls' lengths and bytes and
+    // the freed blocks' sizes carry too: the original's tail is whatever its frame held), and ours must start with the
+    // count / 2 data units. Heap counts: ours
+    // only; the block holds `count` bytes, so exactly count / 2 units come out, all of them data.
+    for (uint8_t flag : {uint8_t(0), uint8_t(1)}) {
+        const bool swap = flag == 0;
+        for (uint32_t count : {0x1f1u, 0x201u, 0x300u, 0x400u}) {
+            Stream s{{}, swap};
+            s.U32(count);
+            std::string want;
+            for (uint32_t i = 0; i < count; ++i) s.U8(i & 1 ? 0 : static_cast<uint8_t>('a' + i / 2 % 26));
+            for (uint32_t i = 0; i < count / 2; ++i) want.push_back(static_cast<char>('a' + i % 26));
+            Outcome a = RunString(t, flag, s.bytes, -1, false, orig);
+            Outcome b = RunString(t, flag, s.bytes, -1, true, orig);
+            if (flag == 1 && b.text.compare(0, want.size(), want) != 0) {
+                ctx.Fail("stack UTF-16 by heuristic %x: text does not start with the %zu data units", count, want.size());
+            }
+            if (a.freed.size() != b.freed.size()) {
+                ctx.Fail("stack UTF-16 by heuristic %x: %zu blocks freed, original %zu", count, b.freed.size(), a.freed.size());
+            }
+            a.text = b.text;
+            a.log = WithoutStringText(a.log);
+            b.log = WithoutStringText(b.log);
+            a.freed = b.freed;
+            Compare(ctx, "counted, UTF-16 by heuristic past the stack buffer", count, a, b);
+        }
+        for (uint32_t count : {0x401u, 0x402u, 0x800u, 0x1001u}) {
+            Stream s{{}, swap};
+            s.U32(count);
+            std::string want;
+            for (uint32_t i = 0; i < count; ++i) s.U8(i & 1 ? 0 : static_cast<uint8_t>('a' + i / 2 % 26));
+            for (uint32_t i = 0; i < count / 2; ++i) want.push_back(static_cast<char>('a' + i % 26));
+            Outcome b = RunString(t, flag, s.bytes, -1, true, orig);
+            ++ctx.cases;
+            if (!b.result || b.pos != 4 + count) ctx.Fail("heap UTF-16 by heuristic %x: result %d, position %zu", count, b.result, b.pos);
+            // Unswapped (flag 1) the units are the letters; swapped they are other characters, but still count / 2.
+            if (flag == 1 && b.text != want) ctx.Fail("heap UTF-16 by heuristic %x: text of %zu bytes, want %zu letters", count, b.text.size(), want.size());
+            if (flag == 0 && b.text.size() != 3 * (count / 2)) ctx.Fail("heap UTF-16 by heuristic %x (swapped): text of %zu bytes", count, b.text.size());
+        }
+    }
 }
 
 // ---- SetFieldVariant ------------------------------------------------------------------------------------------------
@@ -474,7 +548,7 @@ Outcome RunSet(const Tables &t, uint8_t flag, bool ours, VariantInFn orig, int f
     Outcome o;
     {
         difftest::FreeRecorder freed;
-        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->SetFieldVariant(reinterpret_cast<const cRZVariant *>(&variant));
+        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->cGZPersistDBSerialRecord::SetFieldVariant(reinterpret_cast<const cRZVariant *>(&variant));
         else o.result = orig(rec.bytes, &variant);
         freed.Stop();
         o.freed = Sizes(freed);
@@ -487,6 +561,7 @@ Outcome RunSet(const Tables &t, uint8_t flag, bool ours, VariantInFn orig, int f
 
 DIFF_TEST(cGZPersistDBSerialRecord_SetFieldVariant, 0x99d660)
 {
+    ReleaseLogs releaseLogs;
     auto orig = ctx.Original<VariantInFn>(0x99d660);
     Tables t = MakeTables(ctx);
     InitVariantFake();
@@ -520,6 +595,19 @@ DIFF_TEST(cGZPersistDBSerialRecord_SetFieldVariant, 0x99d660)
             for (int failAt = 0; failAt <= 3; ++failAt) Run(0xe | 0x8000, len, flag, failAt);
         }
     }
+
+    // Narrowed (docs/verification.md): a tag past the 20-entry code table. The original reads past the table; ours returns
+    // false having asked only for the type, with nothing written. Ours only.
+    for (uint32_t tag : {0x14u, 0x15u, 0x100u, 0x7fffu}) {
+        for (uint32_t arrayBit : {0u, 0x8000u}) {
+            V.tag = tag | arrayBit;
+            V.count = 1;
+            Outcome b = RunSet(t, 0, true, orig, 0);
+            ++ctx.cases;
+            const std::vector<int64_t> want = {kVariantSlot, 3, 0};
+            if (b.result || b.log != want) ctx.Fail("SetFieldVariant tag %x: result %d, %zu log entries", tag | arrayBit, b.result, b.log.size());
+        }
+    }
 }
 
 // ---- GetFieldVariant ------------------------------------------------------------------------------------------------
@@ -549,7 +637,7 @@ Outcome RunGet(const Tables &t, uint8_t flag, const std::vector<uint8_t> &source
     Outcome o;
     {
         difftest::FreeRecorder freed;
-        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->GetFieldVariant(reinterpret_cast<cRZVariant **>(&out));
+        if (ours) o.result = reinterpret_cast<cGZPersistDBSerialRecord *>(rec.bytes)->cGZPersistDBSerialRecord::GetFieldVariant(reinterpret_cast<cRZVariant **>(&out));
         else o.result = orig(rec.bytes, &out);
         freed.Stop();
         o.freed = Sizes(freed);
@@ -592,6 +680,7 @@ void CheckGet(difftest::Context &ctx, const Tables &t, VariantOutFn orig, uint8_
 
 DIFF_TEST(cGZPersistDBSerialRecord_GetFieldVariant, 0x99c280)
 {
+    ReleaseLogs releaseLogs;
     auto orig = ctx.Original<VariantOutFn>(0x99c280);
     Tables t = MakeTables(ctx);
     InitStringFake();

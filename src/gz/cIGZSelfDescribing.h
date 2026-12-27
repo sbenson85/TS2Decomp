@@ -5,7 +5,7 @@
 
 // cIGZSelfDescribing (interface id 0x51f85085): an object that can describe itself to a target, for classes in the standalone
 // shape (docs/standalone-shape.md) to derive from. The original's name and slot order (global, as its RTTI). Implemented by
-// cTSNeighborhoodInfo (+0xc); also a face of cTSLotInfo (+0x14) and cTSSimOutfitData (+8), still hook-shaped.
+// cTSNeighborhoodInfo (+0xc); also a face of cTSLotInfo (+0x14) and nTSCASCore::cTSSimOutfitData (+8, where both answer false).
 class cIGZSelfDescribing : public cIGZUnknown {
 public:
     // slot 3 (ret 4): the implementers seen hand a text (the object's name) to the target's slot 16; true.

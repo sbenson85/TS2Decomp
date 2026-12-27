@@ -247,8 +247,8 @@ needs `PrimAAObject::Prim70` / `Prim6D`.
   from the language entry's slot 11 or 0x7fd46cd0), reference holders released through slot 2, and two handle tags
   (`Tag`, the 0xae8260 family with the service 0xae8750; `Tag2`, the 0xae8820 family with the verified
   `GetCachedQueriedObject`) whose constructor takes a reference and destructor gives it back.
-- Cached services behind original getters (still original calls): 0x20e031 (dialog service holder; slot 4 the service,
-  slot 7 its panel object), 0x20e006 (UI service: slots 6/7 return handles), 0x20df26 (file/material service), 0x20deb5,
+- Cached services behind getters: `GetUIServiceManager` 0x20e031 (ours; slot 4 the dialog service, slot 7 its panel object);
+  still original calls: 0x20e006 (UI service: slots 6/7 return handles), 0x20df26 (file/material service), 0x20deb5,
   0x211da3 (wall-art/station service), 0xb3c1d0 (a scene component's effect manager, created on demand), 0xae7340 (string
   key parser), 0xaece50, 0x54a410, 0xb394b0 (option mask bit).
 - The game's vector shapes appear (`ShortVec`: 16-bit values; `AttrVec`: 0x14-byte records; first/last/end, elements from
@@ -331,7 +331,7 @@ for the frames and the stack vector): `tests/simantics_treesim*.h/.cpp`, `simant
 `simantics_treesim.h`; the loop test runs 60,000 worlds plus 40,000 multi-step worlds with the replay table live.
 
 Status: the lane's functions are `verified` in `db/status/SimAnticsTreeSim.jsonl` (difftest on the fake world plus chosen
-mutants killed); the exceptions are `SimTraceLog::LogNode` and `ClearReplayCache` (`reimplemented`). The tests also record
+mutants killed). The tests also record
 the run flag at each step, the sim's error word when the error handler runs, and throw at any of the first 30 fake calls.
 The in-game trace has to show: person actions through Prim03 (replay switch live) with trees flagged 8, tree calls in all
 three argument modes, the CallTree error path with service C, the step-limit option 0x33, the edithConfigFlags
@@ -383,12 +383,22 @@ Code (RVAs 1.18.0.187):
   (+0x5a8, the action queue) and `History()` (+0x5c8); the interaction holders are +0x5bc current, +0x5c0 previous, +0x5c4 selected.
 - `src/simantics/PersonInteractions.cpp`: `ClearActionQueue` 0x512c30, `RejectInteraction` 0x5120c0, `PublishActionQueue` 0x520e40,
   `PublishPendingQueue` 0x5208a0, `SelectInteraction` 0x5205c0, `StartInteraction` 0x520360, `CountInteractionUse` 0x523da0 (the
-  per-Sim use counter, capped at 100; opcode 0x1e inlines the same code), and `SetUiManager` 0x4529c0 (the global 0x10da968).
+  per-Sim use counter, capped at 100; opcode 0x1e inlines the same code), and `SetUiManager` 0x4529c0 (the global 0x10da968, the
+  interaction whose check tree is running). What MakeActionString offers meanwhile: `ActionStringInteraction.*`
+  (`SetCheckedInteractionParameters` 0x4529d0, `AddActionStringInteraction` 0x4526a0).
   Person Data field numbers they write are named in `PersonData.h`.
-- `src/simantics/EdithObjectTestSim.*`: `cEdithObjectTestSim` (0x2c bytes): constructor 0x44f510, destructor 0x44f540 (noexcept: it
-  writes back the actor object's eight saved tree arguments), `Begin` 0x451060 (vf3), `RunCheckTree` 0x451f00 (vf9, `ret 0x18`:
-  six stack arguments). `TestSimScope` is the frame holder the primitives use. `SimTraceLogInteractionCheck.cpp`: 0x526fc0 and
-  0x526b60, the trace-log writers around a check tree.
+- `src/simantics/EdithObjectTestSim.*`: `cIEdithObjectTestSim` (IID `0xdc130260`, `cIGZUnknown` base) and real C++
+  `cEdithObjectTestSim` (CLSID `0xdc130261`, vtable `0xdc8490`, 11 slots, `0x2c` bytes; converted to standalone shape in
+  lane 261219w with compiler-emitted vtable, 0 shape findings, 0 unaccounted `slotaudit` slots, 0 `original_calls`,
+  `cEdithObjectTestSimAdapters` for virtual hooks, and `REGISTER_VT_PAIRS` in `tests/simantics_edith_testsim.cpp`):
+  COM factory `0x450a30`, ctor `0x44f510`, non-deleting dtor `0x44f540` (noexcept: restores the actor object's eight
+  saved tree arguments), `QueryInterface` `0x451530` (slot 0), `AddRef` `0x148fb0` (slot 1, shared), `Release` `0x451970`
+  (slot 2, cross-family folded — unhooked override), `Begin` `0x451060` (slot 3), `SetPerson` `0x4510b0` (slot 4),
+  `SetObjectKey` `0x149c60` (slot 5, shared), `AppendInteractions` `0x44fb90` (slot 6), `SetEntryIndexes` `0x20daf0`
+  (slot 7, shared), `AppendDebugInteractions` `0x44f8d0` (slot 8; `ORIGINAL-BUG`: flag `0x10` calls stale `cTSObject`
+  slots 47/89/241), `RunCheckTree` `0x451f00` (slot 9, `ret 0x18`), deleting dtor `0x44f5b0` (slot 10). `TestSimScope`
+  holds aligned storage with placement `new` / explicit destructor. `SimTraceLogInteractionCheck.cpp`: `0x526fc0` and
+  `0x526b60`, the trace-log writers around a check tree. 18/18 mutants killed (`build/m261219w_final.log`).
 - Method facts: `db/methods/SimAnticsPerson.jsonl` (cTSInteraction, InteractionTableEntry, cITSPerson, cTSObject additions, CheckRecorder,
   AttributeTable, SimRowTable). Hooks: `src/hook/tables/SimAnticsPersonInteractions.cpp`. Status: `db/status/SimAnticsPersonInteractions.jsonl`.
 
@@ -584,7 +594,7 @@ Code (RVAs 1.18.0.187):
   & 5) and, unless Prim03's flag 0x81c limits the search to the object the frame's argument 0 names, those whose owner id is in the set
   the person's cITSPerson slot 150 fills. Each kept object goes to the test sim's `AppendInteractions` (flag A set: autonomy gather).
 - `cEdithObjectTestSim` gather members (`EdithObjectTestSimGather.cpp`): `AppendInteractions` 0x44fb90 (slot 6), `AppendAutonomousInteractions`
-  0x44fbc0, `AppendInteractionsForMenu` 0x44ff80 (also publishes itself and the list in globals 0x10da960 / 0x10da964 for 0x4526a0),
+  0x44fbc0, `AppendInteractionsForMenu` 0x44ff80 (also publishes itself and the list in globals 0x10da960 / 0x10da964 for `AddActionStringInteraction` 0x4526a0),
   `AppendIfPasses` 0x4519c0 (check tree run, then list), `AddCheatInteraction` 0x44f760 (cdecl, 7 arguments). The sim's field +0x14 is
   `mEntryIndexes` (the group's vector, set by the one-store setter 0x20daf0, not hooked); +0xc is the stack object itself (slot 95 returns `this`).
 - `ServiceRefVector` (`ServiceRefVector.{h,cpp}`): vectors of counted pointers whose storage is the allocator service (= RZMemory::Malloc/Free):
@@ -635,7 +645,7 @@ Snap-side bodies; 0x5a98e0/0x5a9bd0/0x5a9c60/0x5a9970 are unoptimised debug-iter
 The whole class in the standalone shape: `src/simantics/cTSTreeTableEntry.{h,cpp}` (our class deriving
 `cITSTreeTableEntry : cIGZSerializable`, compiler vtable, 99 slots), hooks `src/hook/tables/cTSTreeTableEntry.cpp`, test
 `tests/simantics_tree_table_entry.cpp`, status `db/status/cTSTreeTableEntry.jsonl`. vftable 0xdc4440, 0x7c bytes; built by
-cTSTreeTable (0x431410 slot 15, 0x433b10 Read) and one site at 0x432896 (outside a known function).
+cTSTreeTable (0x431410 slot 15, 0x433b10 Read; ours) and one site at 0x432896 (outside a known function).
 
 Layout (+0x04 refcount, +0x08 check tree id, +0x0a action tree id, +0x0c UI display type (i16), +0x10 motive ads by life stage
 0..4 (vector of vector of cTSTreeTableAd), +0x1c trait ads by life stage 5..12 (three levels, cTSTraitAdValue), +0x28 attenuation code
@@ -679,6 +689,25 @@ instantiations the class used (0x435d90, 0x435ed0, 0x435cf0, 0x435e30, 0x435c70,
 other classes still call them was not checked (`tools/callers.py`). The ad element classes (cTSTriple and its two subclasses) are ours in our
 entries; entries built while the Construct hook is off keep the game's element vtables (shared deleting destructor 0x4311c0).
 
+## Lane 261217k: cTSTreeTable, the interaction table, and its persist resource factory (2026-12-17)
+
+Both classes in the standalone shape: `src/simantics/cTSTreeTable.{h,cpp}` (0x54 bytes, `cITSTreeTable : cIGZSerializable` 27
+slots, `cIGZPersistResource` at +4) and `cTSPersistResourceFactoryTreeTable.{h,cpp}`. Tests
+`tests/simantics_tree_table.cpp`, `tests/simantics_persist_resource_factory_tree_table.cpp`. Two hooks, the class factories
+0x432820 and 0x4327f0 (registered by address with the sim COM director). The other functions are trapped behind them, except
+the folded shared bodies, which stay in the game for other classes and are implemented in our vtables.
+
+- A table is resource 'TTAB'. The rows' display names are not in it: they are strings of the 'TTAs' string set with the same
+  group and instance, row index + 1. A row with no string there is named after its action tree's 'BHAV' record, or "?" and
+  the tree's number.
+- The record is 0x40 bytes of name, then the stream format: two -1 shorts, version 0x55, an unused word, the row count, the
+  rows, and (from version 0x47) the name again. Files without the marker start with the count and a version of 8 or more.
+  The version travels to the rows as the stream's owner variant.
+- Saving writes the names twice when unused strings were blanked. ORIGINAL-BUGs: a name over 0x40 bytes shifts the rows
+  (0x434ab0); a debug-only row's comment gains a "!" on every save (0x434c40); the factory returns false with the resource
+  still handed out when its Read fails (0x431e60).
+- Open: the meaning of +0x0c (slots 10/11) and +0x10 (slot 8); nothing identified uses either.
+
 ## Lane GU: cTSBehavior, an object's behaviour context (2026-10-18)
 
 The whole class in the standalone shape: `src/simantics/cTSBehavior.{h,cpp}` (our class deriving `cITSBehavior : cIGZUnknown`,
@@ -695,7 +724,7 @@ primitives, 0x100..0xfff global, 0x1000..0x1fff private, 0x2000..0x2710 semi-glo
 semi-global; slot 47 / 0x46f230 compares unsigned, slots 12 and 17 signed). Trees are BHAV resources {0x42484156, group of the id,
 id sign-extended, 0} from the resource cache (GetCachedSingletonC slot 72, interface 0x5b267c7c); constants are BCON the same
 way. Breakpoints live in a static `std::vector` of 0x28-byte {cRZString source name, int tree id, int node} at 0x10da9f4,
-shared with the original file reader 0x46f290: ours works on the game's vector directly.
+owned by us (`ts2_rva_10da9f4`, `TS2_OWNED_STATIC`; ownedcheck confirms the layout), read by the file reader 0x46f290 (ours).
 
 Facts that were easy to get wrong:
 - The factory leaves +0x0c (global group) and +0x20 (owner) unwritten; ours does too (the test leaves those two words out of the
@@ -720,8 +749,13 @@ adapters the adapter on the original's object with a trap in its slot; compared 
 every fake's reference count, the test strings and the game's breakpoint list. The folded slots (AddRef, Release, the plain
 getters, the empty slots, AsBehavior) are checked against the game's slots in `Behavior_Slots`.
 
-Left: the file work stays original code, called through `OriginalFunction`: the breakpoint file reader 0x46f290 (slot 41) and
-the tree dump writer 0x46c610 (slot 43; it calls 0x46ca20, which calls KindName and KindForId, both hooked). GetBaseIdForKind and
+Closure (lane 261218zt): the file work is ours too: the breakpoint file reader 0x46f290 (slot 41), the tree dump writer 0x46c610
+(slot 43), the node writer 0x46ca20 and the target formatter 0x46bf50 are static members, verified in `Behavior_Files` (the
+original's C runtime, operator new/delete and allocator service patched with the toolchain's, since the harness does not start
+them). Original quirks the test narrows: the dump header line prints the name's cRZString by value (the original writes the
+vtable's bytes; ours the name), and the by-name flag of DumpNode is a raw byte (the target fake answers 0/1). The tree id is
+printed as passed (sign-extended by the writer) and looked up by its low 16 bits. The class has no raw slot calls, offsets or
+game addresses left. GetBaseIdForKind and
 GetMaxIdForKind compile to the original's instructions, but matchcheck counts our jump table (placed inside our function) in the
 size, so they are difftest-verified and have no hook. In game: anything that runs trees exercises GetTree, GetGroupForId and
 GetSourceForId; the SimAntics debugger exercises breakpoints; SaveTree runs when the tree editor saves.
@@ -767,6 +801,162 @@ The 10 difftested slots (Read, SetUpBetween, SetUp, CopyFrom, GetActor, GetTable
 deleting destructor) have no adapter and no hook: `"in_effect": "callers"`, trapped under `Hooks.cTSInteraction_Create=1`. The 17
 folded slots (shared_vf_*) are ours in our vtable and tested against the game's slot, never hooked. No original calls.
 
+## Lane 261219af: cTSPerson Slice 1, the `cITSPerson` face's leaf queries (2026-12-19)
+
+39 slots of the person face at primary + 0x2f0 (vtable 0xdcf430, slots 11-71) in `src/ts/cTSPersonSlice1.cpp`, hooked by
+`MemberAddress(&cTSPersonITS::X)` in `src/hook/tables/cTSPerson.cpp`, tested in `tests/ts_person_slice1.cpp` on the shared
+fixture `tests/ts_person_world.h` (namespace `personworld`: fake person/object/motives/service/info vtables, a
+person-data planter, the sim-service singleton cells).
+
+- Person data is 0xe7 words at sub + 0x356 (primary + 0x646). Known indices are in `PersonDataIndex` (`cTSPerson.h`): age
+  0x3a, gender 0x41 (0 male), species 0xba (0 human), young-adult 0xaf, the flag words 0x4a/0x54/0x9e, the link flag 0x39 and
+  link guid 0x59/0x5a. The motives interface (`cITSMotives`) is at sub + 0x524. `GetMotive` alone checks it for null
+  (and answers 0); `SetMotive`, `GetAutonomyScoreTable` and `GetOldMotivePtr` call through it unchecked, as the original does.
+- Age bands (baby ≤ 1, toddler 2, child 3-0xf, teen 0x10-0x12, adult 0x13-0x32): `IsBaby`, `IsChild`, `IsTeen`,
+  `IsYoungAdult`, `IsAdult` and `IsPetCode19To50` compare the age as an unsigned word; `GetAgeCategory`, `GetAgeFlag`,
+  `IsElder`, `IsYoungPet` and `IsPetCodeAbove50` compare it signed. Pet bands first ask `IsPet` (slot 46) through the vtable.
+- `IsAutonomyEnabled` (slot 31, 0x51c0d0): the person's own bit is 0x9e bit 0; when the sim service exists and the
+  person's `PicksBestOnly` (slot 30) is set, the service's override (its slot 43) or 0x9e bit 3 (slot 55) also enables it.
+- `GetGenderFlag` (slot 23) gives 2 for male, 1 for any other gender code; `GetAgeMask` maps the life stage (slot 20) to
+  the age bit masks used by interaction tests.
+- Still to do from slots 11-71: slots 24-28 (route and motion, the larger bodies), 53, 59, 62-64, 67, 69 and 70; slot 65 is done
+  in Slice 2 (below). Slot 68 (linked object info) stays original and is faked in the fixture.
+
+## Lane 261219ap: cTSPerson Slice 2, behaviour constants of the linked, school and major objects (2026-12-19)
+
+43 functions in `src/ts/cTSPersonSlice2.cpp`: three cTSPerson helpers, face slot 65, and face slots 72-77, 80, 82-86, 89,
+92-98, 100-113 and 116-120. Tests are in `tests/ts_person_slice2.cpp`, on the same `tests/ts_person_world.h` fixture, which
+gains fakes for the globals, object table, found object, tree owner, constants and selector.
+
+- Three objects are each named by a GUID held in two Person Data words (high:low): the linked object (0x5a:0x59), the
+  "school" object (0x6c:0x6b) and the "major" object (0xab:0xaa). The names "school", "major" and "semester" are guesses.
+  - `GetLinkedConstant` 0x5197d0 and `GetSchoolConstant` 0x51b170 find the object in the context's object table
+    (`mTreeSim.mContext->GetObjectTable()`, not checked for null). Each takes behaviour constants `id` of the object's tree
+    owner and reads one entry: index Person Data 0x39 for the linked object, `IsTeen()` for the school object.
+  - `GetMajorConstant(id, index)` 0x518420 uses the major object info's selector behaviour; that behaviour is not checked
+    for null. Index -1 means the current semester, `GetSemester()` (slot 95), which clamps Person Data 0xae to 1..8.
+  - All three answer 0 when there is no object or no constants.
+- Object-info slots 80, 86 and 98 (`GuidObjectInfo`) do check the object table for null.
+- The rank slots 100, 110 and 111 compare a value against threshold constants (12 of id 0x2008, or 3 of id 0x2004) and
+  answer the first threshold reached, counting down.
+- Slots 116-120 get and set the target object and container ids (+0x5b2 / +0x5b4) and +0x5b6.
+- `standalone/lot_route_person.h`: the slots that were `LOT_UNASKED` are now typed `Unasked` overrides.
+- Narrowing: the helper tests, and the tests of slots that call the helpers, always provide an object table. The original
+  does not check for one, and a null table faults in both versions.
+- Deferred to Slice 3 because they need callees that are not yet ported: 79, 81, 87, 88, 90, 91, 114 and 115 (see
+  `notes/feedback/261219ap.md`). Slots 78 and 99 belong to another lane.
+
+## Lane 261219ay: cTSPerson Slice 3, the interaction queues, reaction stack, inventories and extra bits (2026-12-19)
+
+36 face slots (35 RVAs; 145 and 146 share one body) in `src/ts/cTSPersonSlice3.cpp`: 125, 127-138, 140-142, 145/146,
+147, 149, 151-158, 160, 162, 165-168, 170 and 171. None calls an original. Tests are in `tests/ts_person_slice3.cpp`, on
+`tests/ts_person_world.h`, which gains fakes for the interactions, settings service, inventory tokens, object table,
+routing aggregate and the learned behaviours.
+
+- Queues: the pending queue (face +0x2a4) and the action queue (+0x2b8) are deques of `cITSInteraction *`. Slots 129 and
+  130 answer null when the index is out of range. `HasPendingBelowPriority` (128) compares each priority signed. The face
+  also keeps the current, previous and selected interactions (+0x2cc, +0x2d0, +0x2d4).
+- `HasPendingInterrupt` (138): Person Data 0x47 set means no interrupt. Otherwise the answer is yes when the selected
+  interaction has flag 8. It is also yes when the front pending priority is above the floor in Person Data 0x21, or when
+  the current interaction has flag 8.
+- `UpdateUnidentified2EC` (141) recomputes the byte at +0x2ec. Only the low byte of its bool argument counts. When the
+  current interaction's extra object is another person and the argument is set, it follows that person's flag. Otherwise
+  the flag is set when nothing is pending and the current interaction has flag 8, or when the front pending priority is
+  above 50 and the current priority is not.
+- Reaction stack (`mReactions`, a vector of 12-byte entries at +0x2f0): slots 134-137 read it. `GetAnimDefSource` (142)
+  answers the top entry's object, or the person itself when the stack is empty.
+- `CanCancelInteraction` (125): humans not under the player's or forced control can always cancel. All others read the
+  "petActionCancel" setting, which answers 0 when there is no settings service.
+- Inventory and records:
+  - `GetInventory` is one body for both slots 145 and 146. It answers the neighbourhood's Sim inventory for the Sim row.
+  - `CanPutInPersonalInventory` (153) runs two named object trees with the Sim row as parameter 0. The second tree runs
+    only if the first allowed it.
+  - Slots 154, 157 and 158 pass the person's record group to the object table.
+  - Slots 155 and 156 load an object from records with the placement words {1, owner kind, owner id, 1-based token
+    position}. Owner kind 3 with the Sim row means the Sim's inventory; owner kind 1 with the lot number means the lot's
+    inventory. Slot 156 answers 0 when the globals, controller, neighbourhood or lot inventory is missing.
+- `SetTemporaryObject` (149) adds the object to the routing aggregate's owned list, found through `FindModelInterface`.
+  The reference is released through the aggregate's virtual base.
+- Slots 151 and 152 store a word in their own field and also mirror it into Person Data 0xb2 or 0xb0.
+- `DecayPersonDataAC` (160): only in a neighbourhood of kind 2, it lowers Person Data 0xac by one while the value is above
+  -10.
+- `RankPersonData14` (165) loads its thresholds once into statics from BCONs. The rank is the index of the first of four
+  thresholds that Person Data 0x14 reaches, or 4 when it reaches none.
+- `ApplyPetScale` (166) sets the portal point offset by species and age. Slots 167-171 test, set, get and store the two
+  extra bit words (+0x614 and +0x618). Bits 0-31 are in word 1 and the rest are in word 2; the bit index compares as
+  unsigned.
+- Narrowing (written in the test file): queue and reaction entries are in range and non-null. The neighbourhood,
+  controller and learned behaviours are present. `FindModelInterface`'s al agrees with the pointer it hands out.
+- GscObjectTable slots 86-89 were renamed in Ghidra (RunObjectTreeByName, StoreObjectRecords, LoadObjectFromRecords,
+  ReadObjectRecordIds). `standalone/lot_geometry_surroundings.h` follows the new names.
+- Deferred to Slice 4 because a callee is not yet ported:
+
+  | Slot | Unported callee(s) |
+  |---|---|
+  | 122 | done in Slice 10b (lane 261221ag) |
+  | 123 | done in Slice 10b (lane 261221ag) |
+  | 143 | 0x523970 |
+  | 144 | 0x5101c0 |
+  | 150 | done in Slice 10b (lane 261221ag) |
+  | 161 | done in Slice 12 (lane 261221ai) |
+  | 163 | done in Slice 12 (lane 261221ai) |
+  | 164 | done in Slice 12 (lane 261221ai) |
+
+  See `notes/feedback/261219ay.md`.
+
+## Lane 261220d: cTSPerson Slice 4, the primary and cTSTreeSim simulation overrides (2026-12-20)
+
+18 functions (5268 bytes) in `src/ts/cTSPersonSlice4.cpp`. None calls an original. They are primary slots 5, 37, 65,
+119, 211, 212, 299 and 335-345, the two queue-front cancels and LoadMotiveCurves that the slots share, and cTSTreeSim
+(+4) slots 9 and 36. Tests are in `tests/ts_person_slice4.cpp`. They run on the slice-3 world, which moved into
+`tests/ts_person_slice3_world.h` so both test files can share it.
+
+- The reaction-stack element is now a real class, `cTSPersonObjectRecord` (`src/ts/cTSPersonObjectRecord.h`, moved out
+  of `src/misc/ClassesRound3.h`; game vtable 0xdced38). It holds one counted reference to its object, the tree-sim frame
+  count when it was pushed (+8), and whether it hands the object to the interaction as group object (+0xa). Write and
+  Read stay in `ClassesRound3.cpp`. `RefCountedDeque` gains `Back` and `PopBack` for the history deque (primary +0x5c8).
+- Slot 345 pushes a record. The record takes its reference to the object before the frame count is asked for. When the
+  flag's low byte is set, the selected interaction (or else the current one) gets the object as group object and its
+  parameters cleared. The object's attribute 0x3e counts the records that point at it.
+- cTSTreeSim slot 9 (`OnFramePopped`) pops the reaction of the frame just popped and hands the group back to every
+  group-setting record below it. A stale record above the stack is popped without that. The selected interaction ends
+  when the stack is back to its starting count; the current one ends one level below its own. A fresh interaction then
+  comes from COM. The history is checked first: when it is empty, or when the pending front has flag 1, the fresh
+  interaction starts. Otherwise the last history entry resumes. A default current interaction is replaced in place,
+  which also clears the history.
+- Slot 337 (`ShouldSkipReset`) zeroes all 0xe7 Person Data words except 0x20, 0x22, 0x23 and 0x58. When all ten
+  motive weights read 0, it installs the defaults; the negative values pass sign-extended. It sets marker 0x26ac in
+  0x2b, copies the neighbour in, reloads the curves and always answers false.
+- Slot 340 (`OnPhaseAdvance`) deletes a person built from the transient selector. Below phase 50 (signed) it drops every
+  use counter that names a transient (kind 2) object, restarting the walk after each removal.
+- `LoadMotiveCurves` takes the global string table instance 0x298 when Person Data 0x54 bit 9 is set, else the object's
+  own instance (attribute 0x33), else the age category. With testing cheats on, `-dumpCurves` writes
+  `<life stage>EffectWeights.txt`.
+- Slot 336 (`OnDetach`) removes the routing aggregate, clears the search vectors and motive snapshots, drops the
+  motives, the three interactions, both queues (cancelling each front), the history and the reactions.
+- Narrowing (written in the test file): the current interaction is non-null in slot 9. The selected or current
+  interaction is non-null for group-setting records. COM always hands out an interaction. There are 0-4 use counters.
+  SetPersonData is a recording stand-in. Slot 345's object is non-null and its flag's low byte is 0 or 1. The reaction
+  vector has spare capacity.
+- Deferred from Slice 4: 0x513170, 0x51e320, 0x51c800 and 0x512090. See `notes/feedback/261220d.md`.
+
+### Saving and loading a person (slice 9, lane 261221x; 2026-12-21)
+
+`src/ts/cTSPersonSlice9.cpp`, tests `tests/ts_person_slice9.cpp`: `cTSPerson::Write` (primary slot 3, 0x524440), `Read`
+(slot 4, 0x51e9d0) and Read's helper `SkipLegacyBlock` (0x51f7a0).
+- A person's part follows `cTSObject`'s: tag 0xdeadbeef and format 2, the 16 motives, the 16 old motives, the 0xe7
+  Person Data words, a 0 that Read skips, the current and previous interaction, the pending queue, the reactions, the
+  motive increments, the two reaction counts, the selected interaction (a flag first), the action queue, the action's
+  name and parameters, eight int16 and one int32 of unknown meaning (+0x5f4, +0x60c), the history and two extra words.
+- Write only writes the newest layout. Read takes the save version from the stream's metadata and guards each value
+  with it; `kSavedPersonDataCounts` lists how many Person Data words each version has. Missing words become 0, and a
+  person whose ten motive weights are all 0 gets the same defaults as in slot 337.
+- Below version 0x2d Person Data 1, 8 and 0x15-0x1a are reset to 0.
+- `SkipLegacyBlock` reads the tag from version 0x3e on and returns at format 2; an older save has three floats, an
+  int16 pair count with int32 pairs, string pairs, and trailing floats, which are all dropped. The strings are read
+  through the stream's persist record (0x3b2271c0). Without the tag the original tests an uninitialised format number
+  (ORIGINAL-BUG at the source).
+
 ## Simulation lanes
 
 (Moved from `docs/lane/brief.md`, 2026-11-09.) The default route is `trace-verified` (docs/verification.md), not a per-function difftest: port the function, hook it, check
@@ -776,3 +966,854 @@ the seeded trace scenarios and promotes it. Write a difftest only where it is ch
 helpers, value conversions) or where a case is unlikely to be reached by the scenarios; say which.
 Spend the time saved on understanding the code: the trace check only catches what the scenarios
 reach, so a careful port matters more here.
+
+## Lane 261219ad: cTSObject Slice 7 (tree calls, routing-slot names, interaction table; 2026-12-19)
+
+`src/ts/cTSObjectSlice7.cpp`, tests `tests/ts_object_slice7.cpp` (world fixture `tests/ts_object_world.h`). Slots:
+56 NotifyStateChanged 0x534080, 81 GetRoutingSlotSubCount 0x5432f0, 82 GetSlotName 0x543090, 88 LoadInteractionTable
+0x534b60, 112 GetClaimLabel 0x530a50, 210 ApplyOwnerDataChange 0x534180, 237 CancelAction 0x530f50, 241 RunTreeByName
+0x53d460, 247 QueueTreeCallWithOwner 0x530da0, 248 QueueTreeCall 0x530cb0, 312/313 Get/SetInventoryGuid 0x52fbc0 /
+0x53d770, 351 FindMaterialAnimIndex 0x52fd50; slot 322 NotifyPlaceablesOwnerChanged 0x540ce0 (was RunModelPlaceableSlot7; named for its only caller, ApplyOwnerIdChange, slot 209) is in `cTSObjectSlice5.cpp`.
+- Facts the tests forced: the 0x92 data-word snapshots in the state-changed message go out sign-extended; slots 81, 82
+  and 248 reach the tree owner through the virtual GetTreeOwner (slot 89), not the direct 0x52f0e0; slot 247 hands its
+  fifth argument to slot 345; slot 351 loads the material anim table through the object info's selector face
+  (cITSObjectSelector::LoadAnimTable, a virtual call).
+- Routing-slot names: string table 0x90, entry = the slot's word 9 (GetUnidentified1C) + 1, in the tree owner's private
+  group; the list is comma-separated, and each name is trimmed.
+- Deferred: slot 260 0x57cfb0 (helpers 0x57cb40, 0x57cb60), slot 290 0x52d490 (helper 0xb39070; 0x52d240 is STL), and
+  the +8-face deleting destructor 0x52d370 (thunk 0x52d363), which belongs with the class's destructor chain.
+
+## Lane 261219al: cTSObject Slice 8 (destructors, footprint rects, tree-stack dump, material overrides; 2026-12-19)
+
+`src/ts/cTSObjectSlice8.cpp`, tests `tests/ts_object_slice8.cpp` (world fixture `tests/ts_object_world.h`) and
+`tests/ts_object_destructor.cpp` (own file: the destructor needs the tsw fixtures, which clash with tsworld in one
+translation unit). Stream operators `operator<<(cIGZOStream &, const cIGZString &)` 0x57cb40 and `(…, const char *)`
+0x57cb60 are in `src/gz/cIGZOStream.cpp`. Functions: `~cTSObject` 0x52cef0 and the deleting destructor 0x52d370 (the
++8-face thunk 0x52d363 is an adjustor, not hooked; storage 0x2f0 bytes); slots 52/53 GetTableEntry1/2OrField12
+0x52f9d0 / 0x52faa0; footprint slots 163-169 (0x5469b0, 0x544960, 0x5468d0, 0x542ed0, 0x5443c0, 0x5448c0, 0x544450)
+with helper QuadrantCornerRect 0x544700; 188 IsAvailable 0x542fc0; 207 NotifyEvent9AndRoutingOwner 0x5344d0; 209
+ApplyOwnerIdChange 0x534540 (helper NotifyRoutingOwnerEvent 0x5aea60); 256 AppendRoutingSlot 0x52dc60; 260
+DumpTreeStack 0x57cfb0; 290 ApplyMaterialOverride 0x52d490 (service getter 0xb39070). With these, `slotaudit
+cTSObject` has no gaps.
+- The material-override map (0x288) holds counted entries: its value type is `cRZAutoRefCount<cITSModelMaterialEntry>`
+  (the map node destructor 0x1d9ab0 releases the entry), so the destructor's release of each entry, right after the
+  data tables, is the map's own `clear()`; Slice 5/6 readers use `.Get()`.
+- ApplyMaterialOverride compares material families as 16-byte keys; the subset/material names reach the model's
+  ForEachSkinExtension (cIObject slot 104), now typed `(const char *, const char *, uint32_t)`.
+- DumpTreeStack: the original calls the tree sim's GetStack at slot 4, ours its const twin at slot 3; both are the one
+  body 0x158f90.
+- Deferred to Slice 9: 0x5aad40, 0x5ac9f0, 0x5aacf0, 0x5aea00.
+
+## Lane 261220u: cTSObject Slice 12 (routing / entry-point & named-link cluster; 2026-12-20)
+
+`src/ts/cTSObjectSlice12.cpp`, tests `tests/ts_object_slice12.cpp`, hooks in `src/hook/tables/cTSObject.cpp`,
+companion overrides in `standalone/lot_route_person.h` (slots 226, 230, 348, 358). 11 functions verified (`9,771 B`,
+`original_calls: []`):
+- Slots: 228 `GetPortalIndex` (`0x5ae8d0`, 294 B), 230 `FindNamedPairForRooms` (`0x5adfd0`, 611 B), 231
+  `FindRoutingSlotIndex` (`0x5adca0`, 242 B), 347 `CollectNamedLinks` (`0x5ac9f0`, 185 B), 348
+  `CollectRoutingSlotLinks` (`0x5acfb0`, 3,308 B), 349 `AppendRoomPortalLinks` (`0x5ae550`, 891 B).
+- Private helpers: `OppositeDirectionName` (`0x5aed30`, 2,428 B), `CollectLinkedObjectPortal` (`0x5acab0`, 1,275 B),
+  `FindContainmentSlotIndexByName` (`0x5adda0`, 361 B), `FindNamedEntryIndex` (`0x5aeb50`, 127 B),
+  `TSObjectNamedEntry::TSObjectNamedEntry` (`0x5aaae0`, 49 B).
+- Allocators & folded/STL callees: `mNamedEntries`, `mNamedPairs`, `cRZString`, and `TSRoomPortalLink` vectors all use
+  the CRT allocator (`0x824632`/`0x824624`, confirmed from `0x5aa070`/`0x5aa330`/`0x41dcf0`). Folded destructors
+  `0x4df1c0` (`~TSObjectNamedPair`) and `0x511820` (`~TSObjectNamedEntry`) and STL `vector::push_back`
+  `0x5afca0`/`0x5afd40` are left unhooked.
+- `ORIGINAL-BUG` (`0x5acecb` in `CollectLinkedObjectPortal`): checks `sourceSlot->NegatesActorRadius()` instead of
+  `targetSlot->NegatesActorRadius()` when building the target `#IOPL` entry; guarded against null `sourceSlot`.
+- 100% line coverage (245/245 lines), 99/99 aimed mutants killed (0 survived, 0 invalid), 4-way populated cross-lifetime
+  tests pass with 0 leaked CRT blocks.
+
+## Lane 261221a: cTSObject Slice 13c (route-obstacle registration & 100% cTSObject closure; 2026-12-21)
+
+`src/ts/cTSObjectSlice13c.cpp`, tests `tests/ts_object_slice13c.cpp`, hooks in `src/hook/tables/cTSObject.cpp`.
+5 functions verified (`7,150 B`, `original_calls: []`), closing the final open virtual slot in `cTSObject`:
+- Slot 356 `AddRouteObstacles` (`0x5aad40`, 43 B; already named in `db/methods/cTSObjectSlots2.jsonl` and
+  `standalone/lot_route_person.h` — confirmed in Ghidra, no standalone header edit required).
+- Private helper `AddRouteObstaclesImpl` (`0x5aad70`, 5,980 B; also tail-called by `cEdithMTObject::vf356` `0x548500`).
+- Private helper `GetNamedEntryWorldFacing` (`0x5adf10`, 180 B; sibling of `GetNamedEntryWorldPosition` `0x5ae240`).
+- Route-manager callbacks `PortalBlockedCallback` (`0x5af7c0`, 677 B) and `PortalClosedCallback` (`0x5af6b0`, 270 B
+  spanning `0x5af6b0..0x5af7bd`; Ghidra records 47 B up to its first `ret` at `0x5af6de`). Both are only referenced by
+  `0x5aad70`, so implementing and hooking them eliminates all image callback addresses (`original_calls: []`).
+- STL & allocator boundaries: `0x5aa7c0` (398 B) and `0x5aaaa0` (55 B) confirmed from disassembly as pure MSVC STL
+  `std::vector<ResolvedEntry, std::allocator<ResolvedEntry>>::_Resize_reallocate` + `_Uninitialized_value_construct_n`
+  (CRT `0x824632`/`0x824624` with `>= 0x1000` big-block alignment) and left unhooked; `portalEndpoints` (`0x5aa610`)
+  also uses CRT `std::allocator`; `RectBuffer` uses `GZServiceAllocator` (`0x197100` `FreeThroughAllocatorService`).
+  Verified with `svcfx::AllocatorScope`, >4 KB big-block CRT vector growth, and `AllocationCounter::Blocks() == 0`.
+- `ORIGINAL-BUG` (`0x5abd48` in `AddRouteObstaclesImpl`): the layer-2 door-footprint pass swaps rectangle center
+  `(centerX, centerY)` against portal endpoints stored in planner `(Y, X)` order (reproduced faithfully and tested
+  with asymmetric distractors).
+- 136/136 mutants killed (0 survived, 0 invalid; `build/mut_261221a.json`, `build/m261221a_final2.log`).
+
+## Lane 261221j: cTSObject constructor & mTreeSim subobject ctor (Cluster 1 `lot_tick` A1; 2026-12-21)
+
+`src/ts/cTSObjectCtor.cpp`, tests `tests/ts_object_ctor.cpp`, hooks in `src/hook/tables/cTSObject.cpp`.
+2 functions verified (`2,124 B`, `original_calls: []`):
+- `cEdithObject::cEdithObject` / `cTSObject::ConstructTreeSim` (`0x578b50`, 66 B): constructs embedded `mTreeSim`
+  (`cTSObjectTreeSim` -> `cEdithObject` -> `cTSTreeSim` `0x5755e0`), installs `cEdithObject` vtables (`+0`, `+4`,
+  `+0x70`), zero-initializes `mComponents`, returns `this` in `eax`.
+- `cTSObject::cTSObject` (`0x52c4b0`, 2,058 B): constructs `cTSObject` (`__thiscall`, `ret 8`, returns `this` in `eax`),
+  writes pre-A2 face vtables (`+0` `0xdd2f0c`, `+4` `0xdd34ac`, `+8` `0xdd3578`, `+0x74` `0xdd3594`), allocates
+  `cTSRelationshipTable` into `mAttachment` (`+0x1c8`, confirming `cITSObjectAttachment` slot 8 is
+  `cITSRelationshipTable::Clear(bool)`), resolves all 9 untyped receiver slot calls to typed interfaces, allocates and
+  zeroes `mOwnerTable1`/`mOwnerTable2` (`operator new[]`), sizes `mObjectArrays` (clamped `<= 0x100`, capacity 16 via
+  `ReallocateWordArrayExact` / `GZServiceAllocator`) and `mObjectArrayCursors` (`-1` via `FillWordRange`), creates
+  `mStringSet`/`mInventoryCursor` via `GZCOM`, and fetches `mSimulator` from `TSGlobals`.
+- Verified with `TSObject_ConstructTreeSim` (1,000 cases), `TSObject_Construct` (600 cases), and full 4-way populated
+  lifetime matrix `TSObject_ConstructDestructMatrix` (`(orig/our ctor) x (orig/our dtor)`, 200 seeds, 0 leaks on CRT
+  `AllocationCounter` and `GeneralAllocator` `HeapWatcher`). 95/95 lines covered (0 missed); 36/36 frozen mutants
+  killed (`build/mut_261221j.json`, `build/m261221j_final.log`).
+
+## Lane 261221l: cTSPerson Slice 6 (`OnRunFinished` slot 343 leaf prerequisites; 2026-12-21)
+
+`src/ts/cTSPersonSlice6.cpp`, `src/simantics/cEdithObjectModule.cpp`, tests `tests/ts_person_slice6.cpp`, hooks in
+`src/hook/tables/cTSPerson.cpp`. 9 functions verified (`5,427 B`, `original_calls: []`):
+- Mood-entry partial-sort helpers & calculator: `MakeMoodEntryHeap` (`0x50e8f0`, 507 B), `PopMoodEntryHeapHole`
+  (`0x50f340`, 388 B), `PartialSortCopyMoodEntries` (`0x510530`, 711 B), `cTSPerson::UpdateMoodFromEntries` (`0x5200d0`,
+  646 B). Identifies `cTSPersonITS::mUnidentified5BC` (`+0x5bc`, primary `+0x8ac`) as `MoodEntryVector` (28-byte entries
+  with `mScore` at `+0x0c`, `mBonus` at `+0x10`, `mMask` at `+0x18`, local top-3 vector backed by `GZServiceAllocator`).
+- Action-stats record constructor: `ActionStatsRecord::ActionStatsRecord` (`0x526240`, 1,171 B, 0x54 bytes; CRT-backed
+  `cRZString` object/interaction names defaulting to `"Self"`/`"Idle"` when `FindRecord` returns null).
+- Close / visible people maintenance: `cTSPerson::UpdateClosePeople` (slot 359, `0x522e40`, 686 B) and
+  `cTSPerson::UpdateVisiblePeople` (slot 360, `0x523fe0`, 954 B), plus `cEdithObjectModule::GetPersons` (slot 45,
+  `0x4283e0`, 7 B, returning `&mPersons` at `+0x1a70`). `mClosePeople` (`+0x32c`) and `mVisiblePeople` (`+0x334`) are
+  `std::set<int16_t, std::less<int16_t>, GZServiceAllocator<int16_t>>` (matching `0x4051c0`/`0x510470`/`0x197100`);
+  `mUnidentified33C`/`mUnidentified33D` gate `OnClosePeopleChanged` (slot 363) and `OnVisiblePeopleChanged` (slot 364).
+  `shared_vf_512840` (`0x512840`, 7 B) is folded across unrelated `cTSPerson` and `cEdithMTObject` vtables and left
+  unhooked; callers dispatch virtually through `cITSPerson::GetSimObject()`.
+- Cooldown ticker: `cTSLearnedBehaviors::TickTargetCooldown` (`0x55d360`, 357 B; decrements data table 7 key 2 on
+  `mTarget` when key 1 is nonzero and owner2 word `0x18` bit `0x200` is clear).
+- Selective coverage: 205/206 lines on `cTSPersonSlice6.cpp` (only folded epilogue `return;`), 1/1 line on
+  `cEdithObjectModule::GetPersons`. 41/41 frozen mutants killed (0 survived, 0 invalid; `build/mut_261221l.json`,
+  `build/m261221l_final3.log`).
+
+## Lane 261221k: cTSPerson Slice 7 (`OnRunFinished` slot 343 + `UpdateMoodFromInventory` + `ActionStatsTracker`; 2026-12-21)
+
+`src/ts/cTSPersonSlice7.cpp`, tests `tests/ts_person_slice7.cpp`, hooks in `src/hook/tables/cTSPerson.cpp`. 6 functions
+verified (`3,453 B`, `original_calls: []`):
+- `cTSPerson::OnRunFinished` (slot 343, `0x51e320`, 406 B): marks `mVisibleDirty` (`+0x354`, primary `+0x644`), updates
+  motives and inventory mood every 60 ticks (`mLastMotiveUpdateTick` at `+0x004`, primary `+0x2f4`) when Person Data
+  `0x1d == 0`, increments Person Data `0x1b`, applies `mMotiveIncs` when `int16_t(PersonData[0x1d]) < 2`, calls
+  `mLearnedBehaviors->TickTargetCooldown()`, clears Person Data `1` when nonzero, records action stats when
+  `ActionStats().mEnabled != 0`, refreshes close/visible people (slots 359/360), and calls `NotifyWantFearService`
+  (slot 365) when initialized and mirrored Person Data `0xb0` or `0xb2` changed.
+- `cTSPerson::UpdateMoodFromInventory` (`0x523970`, 1,067 B): gates on dirty/`mInventoryMoodUpdated` (`+0x604`, primary
+  `+0x8f4`), prunes inactive expired mood tokens when `TokenCount() > 1000` (down to `remaining < 100`), steps token
+  property 10 by `abs(prop9)` clamped between `prop7` and `prop8`, rebuilds `mUnidentified5BC` (`MoodEntryVector` backed
+  by `GZServiceAllocator`), calls `UpdateMoodFromEntries()`, and optionally posts `cRZMessage2Standard` (`0xea990d2`).
+- Action-stats tracker (`0x10dacc0`, `0x1c` bytes, zero-initialized `.bss` tail of `.data`, XC slot 231 atexit
+  `0xd930d0`): `ActionMotiveSnapshot::ActionMotiveSnapshot` (`0x5266e0`, 288 B, `0x38` bytes),
+  `ActionStatsRecord::~ActionStatsRecord` (`0x526930`, 164 B), `ActionStatsTracker::FindOrCreatePersonState` (`0x526c90`,
+  398 B, `0x234`-byte `PersonActionState`), and `ActionStatsTracker::RecordPersonAction` (`0x5275c0`, 1,130 B, `0x50`-byte
+  `ActionStatsSample` records). Pure MSVC STL helpers (`0x50d880`, `0x50d0e0`, `0x525940`, `0x525ad0`, `0x525d20`,
+  `0x525f50`) and cross-family `shared_vf_512840` (`0x512840`) are left unhooked.
+- Selective coverage: 194/194 lines on `cTSPersonSlice7.cpp` (100%, 0 missed). 23/23 frozen mutants killed
+  (`build/mut_261221k.json`).
+
+## Lane 261221n: `cTSObject` compiler-vtable conversion (Cluster 1 `lot_tick` A2; 2026-12-21)
+
+`src/ts/cTSObject.h`, `src/ts/cTSObjectAdapters.cpp`, `src/ts/cTSObjectCtor.cpp`, `src/simantics/cEdithObject.h/.cpp`,
+`src/hook/tables/{cTSObject,cTSPerson,SimAnticsTreeSim}.cpp`, `tests/vt_pairs.cpp`, `tests/ts_object_vtable.cpp`:
+- Converted `cTSObject` from manual `WriteVTable` + non-virtual methods into a real standalone-shape virtual C++ class
+  inheriting `cITSObject` (`+0x00`, 359 slots, `0xdd2f0c`) and `cEdithObject` (`+0x04` `cITSTreeSim` 50 slots
+  `0xdd34ac`, `+0x08` `cRZUnknown` 6 slots `0xdd3578`, `+0x74` `cIEdithObject` 14 slots `0xdd3594`) with exact
+  `sizeof(cTSObject) == 0x2f0` and **zero image references** in `cTSObject::cTSObject` (`0x52c4b0`), `ShowErrorReport`
+  (`0x52a670`), and `FormatTreeError` (`0x5290e0`).
+- Resolved the 5 multiple-inheritance slot collisions cleanly: renamed `+0` slot 236 to `RunObjectToCompletion`
+  (keeping `+4` slot 36 `RunToCompletion`), and renamed the 4 colliding `cEdithObject` `+4` component slots (43, 44,
+  46, 49) to `ShouldComponentsSkipReset`, `LoadOrQueueComponentModels`, `OnComponentsPhaseAdvance`,
+  `SaveComponentsToFileRef` (preserving `cEdithObjectAdapters::*` names). Implemented all 25 folded `shared_vf_*`
+  `+0` overrides cleanly on `cTSObject` without hooking cross-family bodies.
+- Retired the `cITSObjectAttachment` placeholder: `mAttachment` (`+0x1c8`) is now typed directly as
+  `cITSRelationshipTable *` calling `mAttachment->Clear(false)` in `Detach`.
+- Migrated all virtual RVA hooks across `src/hook/tables/cTSObject.cpp` (327 qualified non-virtual `__fastcall`
+  `cTSObjectAdapters::*`, including guaranteed-elision sret `QueryNodePosition`), `src/hook/tables/cTSPerson.cpp`
+  (14 `cTSPersonAdapters::*` + `MemberAddress<&cTSPerson::...>()`), and `src/hook/tables/SimAnticsTreeSim.cpp`
+  (`CallTree`, `RunToCompletion`, `RunNode`, `EdithMTObjectQueryInterface`).
+- Registered all 4 `cTSObject` compiler vtables in `tests/vt_pairs.cpp` and proved full ABI/vtable/cross-face IUnknown/
+  26-folded-slot/secondary-face/adapter-trap/`cTSPerson`-override parity in `tests/ts_object_vtable.cpp` alongside
+  the full 4-way populated ctor×dtor matrix in `tests/ts_object_ctor.cpp`.
+
+## Lane 261221q: cTSPerson Slice 8 (primary overrides + 9 pure-leaf `cITSPerson` slots + `0x54b020` + `0x4281a0` + Slice 6/7 `freefn` cleanup; 2026-12-21)
+
+`src/ts/cTSPersonSlice8.cpp`, `src/simantics/cEdithObjectModule.cpp`, tests `tests/ts_person_slice8.cpp` +
+`tests/ts_object_vtable.cpp`, hooks in `src/hook/tables/cTSPerson.cpp` and `src/hook/tables/cEdithObjectModule.cpp`. 14 functions verified (`2,721 B`,
+`original_calls: []`, `shape.py` 0 findings on `cTSPersonSlice6.cpp`, `cTSPersonSlice7.cpp`, `cTSPersonSlice8.cpp`, and
+`cEdithObjectModule.cpp`):
+- 3 primary `+0` `cTSPerson` overrides (all marked `override` matching `cTSObject`, hooked via qualified
+  `cTSPersonAdapters`, and verified via live `cITSObject*` virtual dispatch in `TSObject_PersonOverrideRegression`):
+  `SetFacing` (slot 170, `0x51e7e0`, 5 B), `SetPosition` (slot 171, `0x520a90`, 28 B), and `DecayNeedStep` (slot 259,
+  `0x513170`, 105 B; decrements Person Data `0xc8` while `> -10` in kind 5/6/7 neighbourhoods, then calls
+  `cTSObject::DecayNeedStep` and `UpdateMoodFromInventory(true, true)`).
+- 9 `+0x2f0` (`cITSPerson`) pure-leaf methods + `cTSPerson::HasMarker0xCB` (`0x54b020`, 33 B): `PassesMarker0xCBCheck`
+  (slot 53, `0x51bfb0`, 47 B), `GetNextLinkedConstant` (slot 62, `0x51a7d0`, 254 B),
+  `GetAdjustedNextLinkedConstant1003` (slot 63, `0x518e60`, 879 B; BCON `0x1003` adjusted by inventory tokens
+  `0x74bf3b69` and `0x53fea775`), `GetLinkedFemaleTextOffset` (slot 67, `0x5195a0`, 286 B), `GetLinkedObjectInfo`
+  (slot 68, `0x519a40`, 87 B), `GetLinkedText1`/`GetLinkedText2` (slots 69/70, `0x519aa0`/`0x5198e0`, 335/338 B;
+  per-slot static `cRZString` loading STR# `0x93`), `GetObjectBonus` (slot 79, `0x51a980`, 171 B; reads owned statics
+  `ts2_rva_10dac48` and `ts2_rva_101452c`), and `CopyMoodEntries` (slot 143, `0x519c70`, 93 B; `MoodEntryVector` backed
+  by `GZServiceAllocator`, verified via `0x525480 -> 0x50f680 -> 0x50d0e0 / 0x524730`).
+- `cEdithObjectModule::FindObjectWithGuid` (slot 42, `0x4281a0`, 60 B): looks up the definition via
+  `TSGlobals()->GetObjectDefTable()->FindRecord(guid)` and returns the first object from `GetObjectsOfDefinition` (slot
+  34).
+- Moved the 3 `__fastcall` ctor/dtor hook adapters (`ConstructActionStatsRecord`, `ConstructActionMotiveSnapshot`,
+  `DestructActionStatsRecord`) out of `cTSPersonSlice6.cpp` and `cTSPersonSlice7.cpp` into `cTSPersonHookAdapters`
+  (declared in `src/ts/cTSPerson.h`, defined out-of-line in `src/hook/tables/cTSPerson.cpp`), keeping both direct and
+  hooked adapter paths differentially tested while bringing Slices 6, 7, and 8 to 0 `shape.py` findings.
+
+## Lane 261221t: cTSPerson Slice 11a + `WantMemoryStore::CollectMemoriesForGuid` + retiring `0x3b1d10` (2026-12-21)
+
+`src/ts/cTSPerson.h`, `src/ts/cTSPersonSlice11.cpp`, `src/ts/cTSWantSimulator.h/.cpp`, tests
+`tests/ts_person_slice11.cpp`, hooks in `src/hook/tables/{cTSPerson,cTSWantSimulator}.cpp`. 4 functions verified
+(`4,764 B`, `original_calls: []`, `shape.py` 0 findings on `cTSPersonSlice11.cpp` and improved on
+`cTSWantSimulator.cpp`, retiring both `#4` `0x3b1d10` and `#5` `0x550ff0` link blockers):
+- `cTSPerson::CollectReachableRooms` (primary slot 367, `0x517030`, 2,824 B; `cTSPerson`-only slot past `cTSObject`'s
+  359 slots): BFS from `startRoom` across partition adjacency (`cIWorldDB::GetPartitions()->AdjacentRooms`) and passable
+  group-`0xf` portals (`cEdithObjectModule` slot 32), running portal check trees (`RunTree` with 9-word argument block)
+  when `leadObj->GetAttribute(0x16) & 4` is set. Preserves `ORIGINAL-BUG` (`0x5177fd..0x517853`: `entryPart`/`exitPart`
+  initialised to `portalObj` so the multi-tile host scan exits on iteration 0). `ReachableRoomSet` output and
+  `PortalObjectSet` snapshot copy use `GZServiceAllocator`; local BFS containers use CRT `std::allocator`.
+- `cTSPersonITS::GetInteractionFactor` (`cITSPerson` slot 78, `0x517b90`, 981 B): computes the autonomy bias multiplier
+  from furious-Sim preference (`mFuriousSimRows` `+0x5a8`), group-outing joinable tuning (`mGroupJoinMembers` `+0x5a0`
+  with `operator[]`, `mGroupLeaderSimRow` `+0x5b0`), and linear-falloff spatial bias regions (`mAutonomyBiasRegions`
+  `+0x594`), raising positive/negative totals to `ts2_rva_1014534`/`ts2_rva_1014538` with a `0.0001f` floor. Typed the
+  entire `+0x594..+0x5b1` region in `cTSPersonITS` (all three containers use CRT `std::allocator`).
+- `cTSPersonITS::IsPrimaryOwnerOf` (`cITSPerson` slot 144, `0x51c530`, 713 B): returns whether this Sim has strictly more
+  column-1 uses (`cITSRelationshipTable`) than every other Sim on a single-tile or multi-tile object (`0x5a6216f6`)
+  whose flag `0x19` bit 0 is set.
+- `WantMemoryStore::CollectMemoriesForGuid` (`0x550ff0`, 246 B): iterates `byGuid[guid]` (`operator[]`) and appends
+  counted non-hidden memories to `out`. Switched `cTSWantSimulator::AddDefaultMemory` (`0x486310`) off `0x550ff0` and
+  switched `NewMemoryNode` off `0x3b1d10` onto `GZServiceAllocator<MemoryNode>`, clearing both `0x3b1d10` and `0x550ff0`
+  from `original_calls` in `db/status/cTSWantSimulator.jsonl` and retiring both from `ts2host.map`. All 12 STL/allocator helper RVAs (`0x3b1d10`, `0x41e2f0`,
+  `0x421ba0`, `0x42d5f0`, `0x50e230`, `0x50e500`, `0x50ffe0`, `0x5101c0`, `0x511e10`, `0x511ef0`, `0x524ce0`,
+  `0x550b90`) confirmed pure MSVC STL / `GZServiceAllocator` instantiations (unhooked).
+- Selective coverage: 146/146 lines (100%, 0 missed) on `src/ts/cTSPersonSlice11.cpp` and 100% on
+  `WantMemoryStore::CollectMemoriesForGuid` (`src/ts/cTSWantSimulator.cpp`).
+
+## Lane 261221aa: `cTSWantSimulator` 11 bottom-up leaf blockers & prerequisites (2026-12-21)
+
+`src/ts/cTSWantSimulator.h`, `src/ts/cTSWantSimulator.cpp`, `src/ts/cTSWantSimulatorDump.cpp`,
+`src/ts/cTSWantSimulatorLeaves.cpp`, tests `tests/ts_want_simulator_leaves.cpp` (plus StandIn updates in
+`tests/ts_want_simulator_gf.cpp`), hooks in `src/hook/tables/cTSWantSimulator.cpp`. 11 functions verified
+(`2,888 B`, `original_calls: []`, `shape.py` 0 findings on `cTSWantSimulatorLeaves.cpp`):
+- `WantRefList::Assign` (`0x483930`, 294 B, `#7` link blocker): `std::vector<counted ptr>::_Assign_counted_range`
+  over `GZServiceAllocatorBase::AllocateWords` / `FreeThroughAllocatorService`. Switched `cTSWantSimulator.cpp:1009`
+  (`QueueSimUpdate` `0x494870` -> `original_calls: []`) and `cTSWantSimulatorDump.cpp:112`.
+- `WantQuoteCsv` (`0x498d20`, 731 B, `#15` link blocker): constructs a `cRZString` copy, doubles `"` to `""`, and wraps
+  non-empty text in `"..."`. Switched `cTSWantSimulatorDump.cpp:475,476`.
+- `WantCompareByIdAsc` (`0x487bc0`, 28 B, `#8` link blocker): ascending signed `cITSWantInstance::GetId()` (slot 24).
+  Switched predicate address at `cTSWantSimulatorDump.cpp:225`.
+- `WantCompareByWeightDesc` (`0x487b90`, 45 B): descending float `cITSWantInstance::GetWeight()` (slot 25, `seta`).
+- `WantCopyMemoryNodes` (`0x484fe0`, 110 B): copies `count` `MemoryNode::memory` pointers with `AddRef` and throw
+  rollback.
+- `WantRefList::AssignFromMemoryNodes` (`0x4850c0`, 320 B, `#10` link blocker): assigns `WantRefList` from intrusive
+  `MemoryNode` ring `[first, last)`. Switched `cTSWantSimulatorDump.cpp:223`.
+- `WantMemoryStore::CollectMatchingMemories` (`0x551220`, 254 B): appends non-transient memories for `wantNode`'s
+  definition id that match `wantNode` and are parameter-compatible with `param` (reusing `MemoryList` /
+  `GZServiceAllocator<MemoryNode>`).
+- `MemoryList::~MemoryList` (`0x485a20`, 127 B): hooked via `MemoryListDestructAdapter` in
+  `src/hook/tables/cTSWantSimulator.cpp` to the existing destructor in `src/ts/cTSWantSimulator.cpp`.
+- `WantGetSecondaryAspiration` (`0x54add0`, 174 B): looks up token `0x53d08989` in `person->GetSimInventory()`
+  (slot 146) and returns property `0` or `-1`. Switched `cTSWantSimulatorDump.cpp:268`.
+- `WantLerpFactor` (`0x499110`, 108 B): clamped linear interpolation factor in `[0.0f, 1.0f]` (`min == max` returns
+  `1.0f` when reached).
+- `WantBuildInstanceParam` (`0x491e80`, 697 B): constructs `WantInstanceParam` from `cITSWantNode` and optional
+  ancestor chain (cases 0..6, default).
+- `cTSWantSimulator::DumpScoredWants` (`0x489210`) `original_calls` reduced from 10 to 5 (`0x4978e0`, `0x492160`,
+  `0x495650`, `0x484e00`, `0x4865b0`). Unhooked STL/folded helpers confirmed: `0x4841d0` (`_Insertion_sort`),
+  `0x484a50` (`_Adjust_heap`), `0x498990`, `0x550b90`, `0x551930`, `0x3b1d10`, `0x54fc20`, `0x23e5c0`.
+
+## Lane 261221ad: cTSPerson Slice 10a (leaves under slots 59, 122, 123, 150 and 334; 2026-12-21)
+
+`src/ts/cTSPersonSlice10Prereqs.cpp`, `src/ts/cEdithObjectRoomConnectivityGraph.{h,cpp}`,
+`src/simantics/cEdithObjectModule.{h,cpp}` and `src/world/ObjectPlacement.{h,cpp}`, tested by
+`tests/ts_person_slice10_prereqs.cpp`. 6 functions, `original_calls: []`:
+- `cTSPerson::RebuildAutonomyBiasRegions` (`0x5224d0`): turns the furious (`0xcf505ab0`), group (`0xef5079e1`) and
+  attraction (`0x2f4d6811`) tokens of an inventory into `mAutonomyBiasRegions`, one region where each named Sim stands.
+  `GetInteractionFactor` (slice 11a) reads them back. Sims that are off the lot or not available make no region; group
+  tokens count only for the group leader, and group and attraction tokens are skipped for a Sim this person is furious at.
+- `cEdithObjectModule` slots 50 `TryQueuedActionsWith` (`0x4252f0`) and 53 `GetRoomConnectivityGraph` (`0x428330`,
+  field `+0x1b30`).
+- `cEdithObjectRoomConnectivityGraph::CollectReachableRooms` (slot 0, `0x427970`): breadth-first walk over the module's
+  cached room graph. A portal with attribute `0x16` bits 2-3 set asks its check tree (function 0xf). Nodes carry
+  the stamp of the last walk instead of being cleared; ORIGINAL-BUG (`0x4279f1`): the walk on which the stamp wraps to 0
+  finds nothing. This is the cached counterpart of `cTSPerson::CollectReachableRooms` (`0x517030`), which walks the
+  partitions themselves. The rest of the class: lane 261221ak below.
+- `ObjectPlacement::ValidateInPlace` (`0x7e87a0`) and `ValidatePartInPlace` (`0x7e88a0`): whether an object, all its parts
+  included, may stay where it is, in its container's slot or on the ground.
+
+Six STL callees were identified by algorithm (not byte-matched) and left unhooked: `0x524a70` (`deque::erase(first, last)`),
+`0x50d180` (`deque::_Assign_range`) over counted pointers (matching `RefCountedDeque`), `0x42ddf0` / `0x42e070`
+(`_Hash::_Unchecked_erase` / `clear` of `ReachableRoomSet`, freeing via `FreeThroughAllocatorService`), `0x50e060`
+(`std::vector<AutonomyBiasRegion>::_Emplace_reallocate` in `0x5224d0`), and `0x420bd0` (`std::list` / `std::vector`
+allocation/growth throwing `_Xlength_error` in `0x427970`). Evidence: `notes/feedback/261221ad.md`.
+
+## Lane 261221af: the want update steps and `DumpScoredWants` closed (2026-12-21)
+
+`src/ts/cTSWantSimulatorScoring.cpp` (new), `src/ts/cTSWantSimulatorDump.cpp`, `src/ts/cTSWantSimulator.h`; tests
+`tests/ts_want_simulator_dump_closure.cpp` (new) and the stand-ins of `tests/ts_want_simulator_gf.cpp`. 8 functions
+verified (8,929 B, `original_calls: []`), and `cTSWantSimulator::DumpScoredWants` (`0x489210`) has no original calls left.
+
+How a sim's wants are chosen (`RunUpdate` `0x4880b0`, `0x48ceb0` and the dump run the same steps):
+1. `GatherCandidates` (`0x4978e0`): each want tree's root is matched against the sim's memories
+   (`WantMemoryStore::CollectMemoriesForNode` `0x5510f0`), and each match is followed down through later memories within the
+   child's lifetime. A visible child the chain could go on with is a candidate, and so is a root without a memory (or one that
+   regenerates). It works in time slices: `false` means call again; a tree that takes 500 ms is given up.
+2. `ScoreCandidates` (`0x492160`): `ScoreWant` (`0x4865b0`) puts the weighted mean of seven factors (age, aspiration, mood,
+   personality, relationship, aspiration score, Person Data) into the node's score range, times the lifetime left. A factor
+   marked "super zero" that comes out 0 excludes the want. A match on the secondary aspiration only counts for a tuned share.
+3. `ChooseWants` (`0x495650`): keeps the locked wants and the ones still allowed, then `PlaceWant` (`0x495990`) gives each
+   candidate with a positive weight its slot: that of a more general want for the same event, its previous one, or a free one.
+   `PassesCheckTree` (`0x48dfe0`) runs the definition's SimAntics check tree, one answer kept per want for the pass.
+
+- **Library code, not hooked:** `0x484e00` is `std::sort` over counted pointers: insertion sort up to 32 elements
+  (`0x4841d0`), the ideal count shrinking by `(i >> 1) + (i >> 2)`, the heap sort fallback (`0x484a50`), the median partition
+  (`0x4843f0`) and recursion into the smaller side. `0x484120` and `0x550b90` are map lookups, `0x3b1d10` a list node.
+- **The check answers' map** (`mRefMapA8`, `0xa8`) is ordered by `0x486280` (definition id, then parameter value and extra,
+  signed), not by address. The member is still declared with the address order and read through `CheckResults()`.
+- `mUnidentified110`: non-zero scores every want by the middle of its range only. `ChooseTestWants` (`0x48ceb0`) sets
+  it while it runs.
+
+## Lane 261221ag: cTSPerson Slice 10b (slots 59, 122, 123, 150 and 334; 2026-12-21)
+
+`src/ts/cTSPersonSlice10.cpp`, tested by `tests/ts_person_slice10.cpp`. 7 functions, `original_calls: []`:
+- `cTSPersonITS::PushInteraction` (cITSPerson slot 122, `0x512120`): where every interaction enters a person. One of the
+  sub-queue type goes to `mActionQueue` and is refused unless the current interaction allows a sub queue; the rest go to
+  `mPendingQueue`. Entries from the first of lower priority on are cancelled to make way; an interaction with flag 1 goes
+  to the front and cancels nothing. Index -2, or a table entry marked to run immediately, skips the queues: the check
+  tree runs, then the action tree on the spot (`cITSTreeSim::CallTree`), with Person Data 0x21 and 0xa6 replaced
+  meanwhile. Only one such interaction runs at a time, game-wide (`0x10daca8` the interaction, `0x10dacac` its person);
+  what it queues with flag 6 takes its name.
+- `cTSPersonITS::CancelInteraction` (slot 123, `0x51fa30`): by serial, the first of: the current interaction (flag 8 asks
+  its tree to end; interaction 0x21 is pushed unless an interrupt is pending; the selected one and the whole action queue
+  are cancelled with it), the selected one, all pending entries of that serial, all action entries of that serial.
+- `cTSPerson::HandleObjectReset` (primary slot 334, `0x51c800`): a null object resets the person itself. A person reacting
+  to the object, or naming it in Person Data 0x9d or 0x50, starts over: routing stopped, the tree frames of its reactions
+  popped, put back in its container or on the nearest free place (same room, then any; the middle of the lot when it was
+  off it), main tree restarted, a fresh interaction started. Every interaction stacked on the object is then dropped, and
+  those with it as group object leave their group.
+- `cTSPersonITS::SetSearching` (slot 59, `0x522470`): rebuilds the three things the autonomy bias reads from the person's
+  neighbourhood inventory: `RebuildFuriousSimRows` (`0x522ab0`), `RebuildGroup` (`0x522c80`) and
+  `RebuildAutonomyBiasRegions` (`0x5224d0`, slice 10a). The first two are this class's own code, not library
+  instantiations. `RebuildGroup` finds the leader's Sim row and, when the flag is set, who else of the group is doing what,
+  keyed by (object, entry) of their interaction (Person Data 0x50, 0x15).
+- `cTSPersonITS::CollectReachableRooms` (slot 150, `0x516fd0`): clears the set and asks the module's room graph.
+
+`RefCountedDeque` gained `PushFront`, `TruncateFrom` (for the toolchain's `erase`, `0x524a70`) and `Assign` (for
+`_Assign_range`, `0x50d180`). `0x42e070`, `0x42ddf0`, `0x4051c0`, `0x511ef0` and `0x5103b0` are library code: not hooked.
+
+### cTSPerson slice 11b: the autonomy search's debug dump (lane 261221ah)
+
+`src/ts/cTSPersonSlice11b.cpp`, tested by `tests/ts_person_slice11b.cpp`. 3 functions, `original_calls: []`:
+- `cTSPersonITS::DumpScoredInteractions` (cITSPerson slot 24, `0x5144a0`): with testing cheats on, writes the last search
+  to `<name><id>_ScoredInteractions_<ticks>.xls` (tab-separated text) in the current folder: a summary, the motives now
+  and at the search (`mSnapshotA`, `mSnapshotB`), each scored (`mCandidates`) and failed (`mRejected`) interaction, then
+  `cTSObject::DumpObjectDetails` and `DumpLotObjects`. It then opens the file with the shell unless the debugger service
+  is absent or holds reports back (its slot 5).
+- `cTSPerson::DumpScoredInteraction` (`0x5131e0`): one interaction: a header, a row, and the advertisements by motive.
+  People get minimum, maximum and personality type (`ScoreRecord::mTableAds`); pets get a row for each alternative of
+  each of their five traits (`mTraitAds`). A relationship line follows when `mSkillValues[2]` is not -1.
+- `cTSPerson::GetMotiveDebugName` (`0x54a890`): the 16 motive names by id.
+
+The headings say what some fields hold: `mSkillValues` is long-term score, short-term score, relationship bits and family
+relation; `mSearchTime` is the "Base Happy" value and `mChosenInput` the "Check Trees" count; `ScoreRecord::mFlags` 4 is a
+failed check tree and 0x10 a removal because of dynamic interactions. `cDebugStream::mUnused` holds a title here.
+
+## Lane 261221ak: the room connectivity graph finished (2026-12-21)
+
+`src/ts/cEdithObjectRoomConnectivityGraph.{h,cpp}`, `src/simantics/cEdithObjectModule.{h,cpp}` and
+`src/simantics/cEdithMTObject.{h,cpp}`, tested by `tests/ts_room_connectivity_graph.cpp`. 5 functions,
+`original_calls: []`; the graph is now a concrete class with the compiler's own vtables:
+- `cEdithObjectRoomConnectivityGraph::Rebuild` (slot 2, `0x424850`): one node for each room the partition manager lists
+  (kind 2) and one for outside (room 0); an edge without a portal to each neighbour the partitions name; then the edges
+  of the portals (object group 0xf), which each portal lists itself (`cTSObject` slot 232). Portals off the lot, or with
+  slot flag 1A, add none. `Clear` (slot 1, `0x425340`) empties it and keeps the node buffer. The constructor has no address:
+  it is inlined in the module's (`0x421822`). The deleting destructor is `0x422890`, reached by the thunk `0x422851`.
+- `cEdithObjectModule::GetObjectGroup` (slot 32, `0x427e50`): one of 57 sets of counted objects (`+0x1ae4`).
+- `cEdithMTObject` slot 232 (`0x548630`): a part's portal links are those of the whole object (its lead part), which is
+  asked through slot 349 with this part's object id.
+
+Library callees left unhooked are listed with their evidence in `notes/feedback/261221ak.md`.
+
+## Lane 261221an: `cTSWantSimulator` Slice A, events, scores and slots (2026-12-21)
+
+`src/ts/cTSWantSimulatorSlots.cpp`, tested by `tests/ts_want_simulator_slice_a.cpp`. 24 functions, `original_calls: []`. Four
+slots of the class are still the game's: 58 `0x4908e0`, 59 `0x494a70`, 60 `0x490300`, 61 `0x48ca60`.
+
+What happens when a want's event does (slot 34 `ForEachWantOf`, `0x491960`):
+1. A definition with a sim array tree is about the sims that tree names (`CollectSimArray` `0x48dcc0`: the tree leaves an
+   object id, the object's first array is the list); any other is about the sim given.
+2. `RecordEvent` (`0x491140`), per sim: the event becomes a memory. The lifetime want, if it matches and has no id yet, gets
+   one and stays. Every want or fear that matches is worth its score and influence and leaves its slot. Before the first one
+   goes, `SnapshotWants` (`0x4963e0`) keeps the sim's lists in +0x50 and +0x58 and clears their ids, unless the sim already
+   waits for an update.
+3. `ApplyScore` (`0x487250`) gives the sum to the live person, or to the neighbour when the sim is away: aspiration value
+   within the age's thresholds (skipped for a live sim whose aspiration is fixed), a tenth of it as reward points, influence
+   times the "Boundless Influence" tuning when the sim has that perk. A sim away gets the influence twice (an original bug, kept).
+4. `RunFeedbackTree` (`0x491bb0`) hands the definition's feedback tree 13 words: the want, its worth, the aspiration before.
+
+The rest:
+- The aspiration score (-100..100) and the value behind it convert through seven thresholds per age (`mLevelTables`):
+  `ScoreForValue`, and `ValueForScore` (slot 43, `0x492840`) the other way. Slots 39 and 40 set them for a neighbour or a person.
+- Slot 36 `RecheckWants` (`0x494540`) empties the slots of wants no longer allowed. Slot 50 `SetSlotCounts` (`0x496010`)
+  changes how many slots a sim has.
+- `ChooseLifetimeWant` (`0x487790`): one of the default wants the sim may have, at random or the one after the present one.
+- Slot 54 `ValidateDefinitions` (`0x497590`) loads every definition's icons, texts and trees; the release build reports nothing.
+- **Library code, not hooked:** `0x486050` and `0x486110` are `std::map::operator[]`.
+
+## Lane 261221ai: cTSPerson Slice 12, construction, destruction and the five vtables (2026-12-21)
+
+`src/ts/cTSPersonCtor.cpp`, tested by `tests/ts_person_ctor_dtor.cpp`: the constructor (`0x510c50`), the destructor
+(`0x511990`), the deleting destructor (`0x512090`), and slots 161, 163 and 164 of the cITSPerson face with the three
+`cTSLearnedBehaviors` methods behind them (`src/ts/cTSLearnedBehavior.cpp`). `original_calls: []`. No cTSPerson slot calls
+the original any more.
+
+- **Vtables.** All five are the compiler's: `cTSPerson` derives from `cTSObject` (+0 368 slots, +4 50, +8 6, +0x74 14), and
+  the +0x2f0 face is the member `mITS`, a `cTSPersonITS` that implements the 172-slot interface `cITSPerson`. It is a member,
+  not a base, because its fields are named relative to it all over the slices; `Person()` goes back to the person.
+- **Constructor.** After cTSObject's: two interactions from GZCOM (current, previous; left null when there is no class),
+  the motives, Person Data cleared, the application's option mask fetched by the first person made (`0x1014408`, guard
+  `0x10dac28`), the routing aggregate added as a component, and the learned behaviours. Left as the allocator gave them:
+  the action string fields, `mReactionCountSelected`, the action parameters and the other fields without an initialiser in
+  `cTSPerson.h`.
+- **A person counts itself** through its motives and its learned behaviours (`SetPerson`, `SetTarget`). Its last holder can
+  only delete it after those two are gone.
+- **Learned behaviours.** `HasKind` (`0x55cfe0`): any known behaviour of the kinds asked for. `CollectRequiredCommands`
+  (`0x55c810`): the pet commands the linked object's constants 0x1004 name (pairs of command number and level) up to one
+  level above the person's, less the ones known at score 1000. The number to GUID map (`0x10db07c`) is filled from the object
+  definitions on first use. `IsTargetCoolingDown` (`0x55d1d0`): data table 7, key 1 set and key 2 above 0
+  (`TickTargetCooldown` counts it down).
+- **Callees not hooked.** `0x511580`, `0x5116d0`, `0x511500` and `0x511820` are `std::vector` destructors (reactions, score
+  records, recent actions, and one recent action's body) and `0x2e57d0` is the allocator service's 16-byte node allocation:
+  compiler or library code that our containers instantiate for themselves. `0x4043a0` is a counted-pointer setter folded
+  across unrelated classes.
+- **Hooks.** Every row of `src/hook/tables/cTSPerson.cpp` on a virtual member goes through `FACE_SLOT` / `PERSON_SLOT`, a
+  qualified call: `&cTSPerson::Method` would be a virtual call, and on the game's object that is the hook itself.
+  `TSPersonVtable_HooksNeverLoop` checks it for every slot of the five tables.
+
+## Lane 261222b: `cTSObjectSlice13b.cpp` & `cTSObjectSlice13c.cpp` shape cleanup (9 -> 0 findings; 2026-12-22)
+
+Eliminated all 9 `shape.py` findings across `src/ts/cTSObjectSlice13b.cpp` (1 `ptrword` -> 0) and
+`src/ts/cTSObjectSlice13c.cpp` (2 `freefn` + 6 `ptrword` -> 0), preserving exact ABI and layout:
+- `src/ts/cTSNeighborManager.h` / `cTSObjectSlice13b.cpp` / `tests/ts_object_slice13b.cpp`: changed
+  `cITSNeighborManager::IgnoreRequest` (folded `ret 4` `0x300a0`) from `uint32_t` to `cIGZOStream *` and passed `out`.
+- `src/ts/cTSObject.h` / `cTSObjectSlice13c.cpp`: moved `RemoveDoorFootprintPortalEdges`, `AddStairLandingObstacles`,
+  `FindClosestPortal`, and `struct PortalEndpoint` into `private:` members of `cTSObject`.
+- `src/ts/cTSRouteManager.h` / `cTSObjectSlice13c.cpp`: added typed inline wrappers on `cITSRouteManager` for
+  `AddPortal` and `AddLink` taking `const nPathPlanner::cPortalSideWords *` and typed `PortalBlockedCb` /
+  `PortalClosedCb` pointers (exact Win32 ABI, existing raw `uint32_t` virtual slots and callers preserved). Packed side
+  tags directly into `nPathPlanner::cPortalSideWords` via `PackSideTag`. **Deferred boundary debt:** the two inline
+  wrappers still retain 7 `std::bit_cast<uint32_t>` pointer/fn-ptr-to-word conversions (4 in `AddPortal`, 3 in
+  `AddLink`) until the virtual slot signatures and verified implementers (`cTSRouteManager.cpp`,
+  `tests/ts_route_manager.cpp`, `standalone/lot_route_summary.h`) are typed directly.
+
+## lot_tick: objects and a sim living on a lot without the image (lane 261222a; 2026-12-22)
+
+`standalone/lot_tick.cpp` is the simulation's milestone program (9th noimage gate). `lot_tick_scenario.h` has the steps and
+the lines compared, `lot_tick_world.h` the classes, services and stand-ins; `tests/lot_tick_acceptance.cpp` runs the same
+steps with the original's classes. Lot 16 of N001: `108` answers, digest `a653ac05d94d319f`; the sim chooses the TV's
+interaction 0 (score bits `3afbb8b5`).
+
+What a scenario needs before shipped trees run without errors:
+- **Globals.** A made `cTSSimulator` has undefined globals and counters until `Reset`. Global 10 is the lot in play; at 0 the
+  sim's main tree (0x2001) goes to "CAS Main" (0x2160), which stands the sim still and sets person data 0x1d (needs
+  stopped). The lot's own main loop starts with generic call 0x2f, which needs the sim's scene model.
+- **Object data.** Every object needs its lead tile's id (data 0x13), or check trees that compare lead tiles stop. A sim
+  needs an age (data 0x3a), or the age switch in its trees stops with error 0x3e.
+- **Neighbour.** Operand owner 38 reads the sim's neighbour record: `cTSNeighborManager`, `cTSFamilyManager` and the
+  family trees have to be there.
+- **Model.** Primitives 0x69, 0x6a, 0x6b, 0x6c, 0x6e, 0x6f and 0x72 ask the model, whose answers here are "done".
+- **Teardown.** A sim and its learned behaviours hold each other, and `Detach` does not part them: call
+  `cTSLearnedBehaviors::SetTarget(nullptr)`, or the sim is never freed.
+
+Services cache interface pointers in globals, so one process holds one loaded lot; the program repeats the scenario on it.
+Left for a fuller lot: the real `cEdithObjectModule` as the object table, scene models, and a family in play.
+
+An AddressSanitizer build (`/fsanitize=address`, STL annotations off, as in `docs/subsystems/world-lot.md`) gives the same
+digest and has no finding, with `new_delete_type_mismatch` on or off.
+
+## Lane 261221as: `cTSWantSimulator` Slice B, the want tree test tools and history files (2026-12-21)
+
+`src/ts/cTSWantSimulatorSliceB.cpp`, tests `tests/ts_want_simulator_slice_b.cpp`. 8 functions, `original_calls: []`; with
+them all 64 slots are ours. (`RunUpdate` `0x4880b0`, no slot, followed in lane 261222i, below.)
+
+| Slot / RVA | Name | What it does |
+| --- | --- | --- |
+| 58, `0x4908e0` | `SaveTreeTestCase` | with exactly one want tree loaded: the selected sim's memories (`test<N>_history.csv`), the wants they give (`_result.csv`) and a copy of the wants folder's tree file (`_tree.xml`), in `<wants folder>Test\` |
+| 59, `0x494a70` | `RunTreeTests` | each test replayed on a store of its own; a difference is written to `test<N>_failed.csv`; then the trees are reloaded |
+| 60, `0x490300` | `LoadMemoryHistory` | a sim's memories replaced by those of `<first name><id>_history.csv` |
+| 61, `0x48ca60` | `SaveMemoryHistory` | the memories written to that file, oldest first, then opened by the shell unless the debugger suppresses reports |
+| `0x493730` / `0x4987c0` | `LoadTestWants` / `SaveTestWants` | the csv: a header (version 2, the store's clock, slot counts), a column line, one line per want (`*` = locked) |
+| `0x48ceb0` | `ChooseTestWants` | an update run on empty slots that scores by the middle of each range, so it repeats |
+| `0x1ad5f0` | `cRZString::SkipPast` (`src/rz`) | erases through the first separator |
+
+- The slots have no caller but the vtable (`in_effect: "callers"`, trapped under `Hooks.cTSWantSimulator_Construct`);
+  the four helpers are hooked.
+- `+0x10c` is the store these tools work on (`mHistoryStore`).
+- `DEVIATION(ub-fix)`: `0x4908e0` with no file in the wants folder appends whatever the listing's head node holds; ours
+  appends nothing.
+
+## Lane 261222i: `cTSWantSimulator`'s update closed (2026-12-22)
+
+`src/ts/cTSWantSimulatorUpdate.cpp` (new), tests `tests/ts_want_simulator_finale.cpp` (new). No function of the class has an
+original call left, and its 13 source files have no raw slot calls, offsets, image addresses or placeholder members.
+
+`RunUpdate` (`0x4880b0`) takes one step of one sim's update; `Update` calls it once a tick with 5 ms, the functions that must
+not leave an update behind (`StoreSimWants`, `DeleteSim`, `ResetMemories`, `FlushUpdates`) loop on it with 100 ms.
+
+| `mUpdateState` | Step |
+| --- | --- |
+| 0 | takes a sim out of `mPendingSims`: the one asked for, else the selected sim, else the first. Its context, store, clock and the wants it had when it was queued (`mMap50` / `mMap58`) are set |
+| 1 | `GatherCandidates` within the time given, until it is done |
+| 2 | `ScoreCandidates` |
+| 3 | `ChooseWants`; a sim without a lifetime want gets one |
+| 4 | tells the UI, repeats the debug dump if asked, ages the memories; idle again |
+
+- **Priority** (the queue's value): 0 and 1 replace the wants and the fears, 2 only the fears, a higher one fills empty slots.
+- **Message `0x2d2fa4e6`** (live sims only, posted, object = the person): with priority 0 one without data; otherwise one per
+  changed slot, the want slot in data 1 or the fear slot in data 2. An empty slot always counts as changed.
+- **`mUpdateContext`** (`0xbc`) is one embedded `WantSimContext`; its destructor is `0x257a90`, its assignment `0x485e40`.
+- **`AgeUnusedMemories`** (`0x4921e0`): `mRefMap98` maps each chain link to the memory it copies, `mOpenChainLinks` each tree
+  node to the links that can still go on. A memory in no open chain is marked (`SetFulfilled`) by one update and made
+  transient, so not saved, by the next; the default memory and wants with a level are kept.
+- **Unreachable:** state 0 ends with `RestoreSimWants` for a sim without a person or a store, but `GetMemoryStore` has just
+  made the store.
+- **Library code, not hooked:** `0x498c80` is `std::map::find`, `0x472800` and `0x486050` are `std::map::operator[]`,
+  `0x3b1d10` allocates a list node.
+
+## Lane 261222e: `cEdithObjectModule` slice 1 (43 leaf slots)
+
+`src/simantics/cEdithObjectModuleSlice1.cpp` (test `tests/edith_object_module_slice1.cpp`, hooks in
+`src/hook/tables/cEdithObjectModule.cpp`): slots 0, 1, 6, 9, 26-28, 30, 31, 33, 36, 37, 39, 41, 43, 44, 46, 47, 49,
+51, 52, 60-64, 69, 79, 95-104, 109, 111, 112 and the two thunks of the `+4` face. Names are tentative.
+
+Layout (from the constructor `0x421310`):
+- `+0x4` message target face; `+0x8` interaction groups, `[13 life stages][16 object functions]` of 0x20-byte maps
+  (slot 49 copies their sizes; the annotation `GetFunctionTable` of slot 49 predates this).
+- `+0x1a24` objects by number; `+0x1a3c` `std::list` of objects; `+0x1a70` persons; `+0x1a7c` selectable persons;
+  `+0x1a94` routing slots; `+0x1aa0` queued entries (class unidentified, slot 7 is a state).
+- `+0x1ab0` `std::unordered_map<id, nTSSG::cIEdithObjectModuleAggregate *>` of the attached scene modules (slots 95-104
+  pass their calls on); `+0x1ad0` reference count.
+
+The containers are declared by their MSVC layouts, because `standalone/` and tests read them through the module's fields;
+the constructor builds the real ones (lane 261222zu, below).
+
+## Lane 261222j: `cEdithObjectModule` slice 2 (31 slots)
+
+`src/simantics/cEdithObjectModuleSlice2.cpp` (test `tests/edith_object_module_slice2.cpp`): slots 3, 5, 8, 12, 13, 19,
+21-23, 25, 38, 40, 54-57, 66, 67, 71-78, 80, 81, 83, 86 and 93. Names are tentative.
+
+Layout added:
+- `+0x1a30` `std::vector` of one word per object number: low 16 bits a value (slots 71, 73; slot 72 puts it back into a
+  tree frame), high 16 bits flags (74, 75; `cTSObject::HandleError` sets flag 4 through slot 74, which the generated
+  interface calls `NotifyObjectError`).
+- `+0x1a50` object numbers waiting to be deleted (slot 21), `+0x1a5c` numbers slot 19 flagged; both `std::vector<short>`.
+- `+0x1a68` `std::map<int, std::vector<> *>` (slot 22, contents unidentified).
+- `+0x1aa0` holds object dialogs (class `0x3798e2db`, iid `0x797ea13`; slots 76-78).
+- `+0x1ad4` the message target's `MessageIdSet`; `+0x1adc` `std::map<int, cITSObjectGroup *>` (slot 83).
+
+Behaviour worth knowing: slot 5 (save) returns 0; slot 8 keeps one instance of each object-type-7 definition in the
+mask (none in build mode when definition field `0x1a` is set); slot 56 runs an event on objects stored in inventory
+tokens by loading, storing and deleting each one.
+
+## Lane 261222n: `cEdithObjectModule` slice 3 (16 slots)
+
+`src/simantics/cEdithObjectModuleSlice3.cpp` (test `tests/edith_object_module_slice3.cpp`): slots 11, 20, 65, 68, 89,
+90, 94, 105-107 and 113-118. Names are tentative.
+
+Layout added: `+0x1aac` a byte set while an object dialog runs (slot 107 answers 1 and does nothing while it is set);
+`+0x1b10` the message handlers, a `std::unordered_map<message id, std::unordered_map<object id, tree name>>`
+(saved by slot 114, re-registered through slot 58 by slot 113 from save version `0xc4`).
+
+Behaviour worth knowing:
+- Slot 65 is the lot's value and contents summary: objects the lot reset would delete count as furnishings, others
+  (only of definition field 45, or of object kinds `0xb` / `0xc`, with a catalog bonus) as unfurnished value; of a
+  multi-tile object only the lead tile counts.
+- Slot 89 reads the object ids from a saved object record (type `0x4f6fd33d`); slot 90 deletes it with the records of
+  types `0xaf74f8cd` / `0xaf74f8e0` of the same instance. Both find the segment through the persist system's slot 34.
+- Slot 115 drops every object group when the saved format is 1.
+
+## Lane 261222t: `cEdithObjectModule` slice 4 (10 slots, 3 helpers and slot 48's second half)
+
+`src/simantics/cEdithObjectModuleSlice4.cpp` (test `tests/edith_object_module_slice4.cpp`): slots 4, 24, 34, 48, 58, 59,
+70, 82, 84 and 85, and `RemoveObject` (`0x42ab40`), `RemoveFromInteractionGroups` (`0x42b090`) and
+`RemoveObjectMessageHandlers` (`0x42c5a0`). Names are tentative. `0x428259` is not a function of its own: it is slot 48's
+body after the life-stage check (entered by the `jl` at `0x42824f`, sharing the frame), so it is in effect through the
+slot 48 hook and trapped.
+
+Layout added: `+0x1a14` a counted object and `+0x1a18` a `std::list` (both only released by slot 4, contents unidentified);
+`+0x1a68` is `std::map<guid, vector of counted instances *>` (slots 22 and 34); `+0x1af0`
+`std::unordered_map<object id, std::unordered_set<message id>>`, the reverse of the handlers at `+0x1b10`; each
+`+0x8` interaction group is `std::unordered_map<object, std::vector<4-byte>>` over the allocator service.
+
+`RemoveObject` takes an object out of, in order: its number slot, the pending and flagged delete lists, the object list,
+the person list (then slot 35), the `+0x1a88` list (object kinds `0x12` / `0xd`), the interaction groups, 18 object groups
+(a fixed list in the original's `.rdata` at `0xdc3ca0`; group `0x18` is listed twice), the `+0x1a44` vector, the
+definition's instances, the dialogs, the message handlers, the attached modules (slot 99); then detaches it and drops
+its object group when empty.
+
+Library bodies reached by these slots, not hooked (our source uses the containers):
+| RVA | instantiation |
+|---|---|
+| `0x41e030` | `std::vector<8-byte, allocator-service>::_Emplace_reallocate` (slot 48's output; also `0x559950`, `0xd005e0`, `0xd017c0`) |
+| `0x41fef0`, `0x420350`, `0x420140` | `std::unordered_map` insert (`operator[]`) for the two handler maps and the inner tree names |
+| `0x42e1c0`, `0x421000` | `std::unordered_map::erase` by key (inner tree names) and by iterator (a message's entry) |
+| `0x422560`, `0x42e280` | `std::map::operator[]` and `erase(key)` for the object groups by id |
+| `0x42e140` | `std::list::clear` over the allocator service |
+
+## Lane 261222u: cEdithMTObject, slice 1 (2026-12-22)
+
+`src/ts/cEdithMTObject.h`, `src/ts/cEdithMTObjectSlice1.cpp` (`src/simantics/cEdithMTObject.h` forwards to it), tested by
+`tests/ts_edith_mtobject_slice1.cpp`. 42 rows, `original_calls: []`. The object is 0x314 bytes: cTSObject, then the
+cIEdithMTObject face (interface 0x5a6216f6, 21 slots) at +0x2f0, the lead part's face (+0x2f4, null on the lead), the
+next part's face (+0x2f8), the part's tile (+0x2fc: y, x, level) and the tile turned by the lead's facing (+0x308).
+- The object overrides walk the parts from the lead: a part answers for the group (footprints go to the lead, flags
+  are any part's, moves and notices reach each part).
+- Face slots 16 to 18 keep the chain: join, leave, and refresh adjacency. Entry event 8 gets the mask of the eight
+  neighbouring tiles that hold a part of the same group (0x549620).
+- ORIGINAL-BUG: a saved lead id that names no object crashes the load (0x548991).
+- 0x547a70 reads past the neighbouring object (0x547bc4) and guards a merge that never runs; neither is reproduced.
+- The constructor, destructor and primary slots 201 and up followed in slice 2 (below).
+
+## Lane 261222zb: `cEdithObjectModule` slice 5 (end of life and object records)
+
+`src/simantics/cEdithObjectModuleSlice5.cpp` (test `tests/edith_object_module_slice5.cpp`): `Release` on both faces
+(`0x42a9b0`, thunk `0x42a9ce`), the scalar deleting destructor (`0x422860`, slot 108), the destructor body
+(`0x4221b0`, our destructor) and slots 87 (`0x423b30`, `StoreObjectRecords`) and 88 (`0x425af0`,
+`LoadObjectFromRecords`). Names are tentative.
+
+An object record is type `0x4f6fd33d`, the lot's group, an instance from `cTSInventory::ReserveObjectIds`: version 4,
+the save version `0xd8`, the skin keys (type, instance, resource), the object count, each object's master GUID, then
+per object its GUID, a word from `cTSObject` slot 105 (read back as the part count) and `WriteWithModel`. Versions
+2 and 3 added the skin keys and the leading GUIDs. Materials (`TXMT`) and textures (`TXTR`) of the lot's group are
+copied beside the record as types `0xaf74f8cd` / `0xaf74f8e0` (resource: the key's 1-based place in the list) and
+copied back on load.
+
+`0x421de0` is `std::list<T, GZServiceAllocator<T>>::~list` (the destructor's two lists): library code, not hooked.
+`0x4228e0` is the `push_back` of the stack sink slot 87 hands to `cTSObject` slot 285 (vtable `0xdc42e0`), reached
+only through it: not hooked either.
+
+## Lane 261222zc: cEdithMTObject, slice 2 (2026-12-22)
+
+`src/ts/cEdithMTObjectSlice2.cpp`, tested by `tests/ts_edith_mtobject_slice2.cpp`: 40 rows (38 primary slots, the
+constructor 0x546be0 and the deleting destructor 0x546cc0), `original_calls: []`. The class is complete: it has a real
+compiler vtable for all five faces, and construction stores no game static.
+- Slots 359 to 362 are the class's own, past cITSObject's: set lead, set next part, set low state flags on the parts,
+  centre of the parts' positions (integer sum, float division, truncated).
+- The lead answers for the group: most slots on another part forward to the lead, then walk the chain. The lead counts
+  `BeginPlacementChange` nesting; footprints come out on begin and go back on end unless a route wait is pending.
+- `IsClosestTileForRoutingSlot` (slot 226): of the parts that have the routing slot and a cleanup tree, the one whose
+  offset is shortest in x/y, the first of equals.
+- ORIGINAL-BUG: reset copies the definition's word 0x6a into data word 0x52 where 0x6b was meant (0x548f22, 0x548f3c).
+- The this-8 thunk at 0x546caf (8 bytes, face slot 3 of cRZUnknown) is not hooked itself; it jumps straight to the
+  hooked deleting destructor at 0x546cc0.
+- Tests narrow only where the original calls through a pointer it never checks (selector, definition, master definition
+  in slots 201 and 352; see the test file).
+
+Slots with no row of their own (folded bodies shared with unrelated classes or too small to hook; our class has the
+same behaviour from C++):
+- Primary: `AddRef` (0x512780 -> 0x148fb0), `Release` (0x51fa00, cRZUnknown's, hooked under cRZRefCount), 23
+  (0x4d9eb0), 57 (0x534030), 108 / 109 (0x1d3da0), 179 (0x1b9a50, a no-op our class declares); 8 to 11 are the
+  inherited cEdithObject slots, verified there.
+- Face: 7 (0x46390, reads the next part), 10 (0x15e550, reads the facing-turned tile's level), 11 / 12 (0x512840, the
+  7-byte `this - 0x2f0` also used by cTSPerson).
+
+## Lane 261222zi: `cEdithObjectModule` slice 6 (creating, deleting and loading objects)
+
+`src/simantics/cEdithObjectModuleSlice6.cpp` (test `tests/edith_object_module_slice6.cpp`): slots 7, 10, 14, 15, 16, 17,
+18 and 110, and five helpers. Names are tentative.
+
+| RVA | Ours | What it does |
+|---|---|---|
+| `0x42bd00` | slot 7 `StepLoadObjects` | one step of a lot load (`LoadStep`, nine steps; slot 6 calls it until it is done) |
+| `0x429a70` | slot 10 `RunPostLoadPass` | `cTSObject` slot 202 on every object, a holder before what it holds |
+| `0x422d70` | slot 14 `AddObject` | `InsertObject` at the front of the list |
+| `0x4258e0` | slot 15 `CreateObjectInterface` | asks the attached modules, else makes a `cEdithMTObject`, `cTSPerson` or `cTSObject` |
+| `0x429310` | slot 16 `CreateObject` | makes, numbers and announces an object with all its parts |
+| `0x428810` | slot 17 `DeleteObject` | deletes now, through `DestroyObject` |
+| `0x423150` | slot 18 `DeleteObjectDeferred` | flags the object, takes it out of its container and lists it for slot 21 |
+| `0x42ea30` | slot 110 `LoadObjectIndex` | creates each object of the saved index under its number |
+| `0x422910` | `InsertObject` | number slot, state word, object list and every other table |
+| `0x422f40` | `AddToInteractionGroups` | the object's entries by (life stage, function) |
+| `0x428dc0` | `DestroyObject` | messages 0x82 and 0x83 around emptying the slots and `RemoveObject` |
+| `0x42a570` | `FlagForDeletion` | flag 0x10000 on the parts and on what the slots hold, persons excepted |
+| `0x42b5a0` | `AnnounceCutoutRemoval` | message 0x118853d9 for a terrain cutout |
+
+Layout added: `+0x1a0c` the version of the object index being loaded (-1 outside a load), `+0x1a10` the next load step,
+`+0x1a14` the object index record (type `ObjM`, instance 1; the object groups are instance 2), held from the step that
+creates the objects to the end; `+0x1a18` the objects whose saved data is still to be read.
+
+Behaviour worth knowing:
+- A load reads a fifth of the objects per step (all of them when that rounds to none).
+- An object whose definition is gone is created from what the save says of the definition: its GUID again, else the
+  placeholder or the transient person definition. Such stand-ins (also object types 0x10 and 0x11) are deleted at step 4,
+  with the persons whose data 0x20 is 3 and who are not available.
+- Creating an object sets attribute 0x29 (value) after `ResetObjectData` for a single tile and before it for a multi-tile
+  object. When one part fails, the parts made so far are destroyed.
+- A deferred delete does nothing when something that holds the object is being deleted already, except for a person.
+- Slot 10 gives up on order when holders form a ring or are not listed, and runs the rest as they come.
+
+Library or folded bodies reached by these slots, not hooked (our source uses the containers and the classes' own slots):
+| RVA | instantiation |
+|---|---|
+| `0x41d8f0` | `std::list<T, GZServiceAllocator<T>>` assignment from a range (slot 7's `unread = listed`) |
+| `0x41db50`, `0x421240` | the same list's insert of one node, and its constructor |
+| `0x421de0`, `0x42e140` | its destructor and `clear` |
+| `0x217dd1`, `0x3b1d10` | `GZServiceAllocator::allocate` for 12-byte nodes |
+| `0x42e4b0` | `std::unordered_set` insert of a counted object into an object group |
+| `0x4207b0` | `std::unordered_map::operator[]` of an interaction group |
+| `0x1d3da0`, `0x512840`, `0x264260` | folded one-line slots of unrelated classes |
+
+## Lane 261222zu: `cEdithObjectModule` slice 7 (construction and messages; the class is complete)
+
+`src/simantics/cEdithObjectModuleSlice7.cpp` (test `tests/edith_object_module_slice7.cpp`). Every function of the class is
+ours, with no call to an original. It is a real class: `cEdithObjectModule : cIEdithObjectModule (+0, 119 slots, game table
+0xdc40d8), cIGZMessageTarget2 (+4, 4 slots, 0xdc42b8)`, 0x1b34 bytes, with the compiler's vtables; its own slots are
+virtual calls on `this`. Names are tentative.
+
+| RVA | Ours | What it does |
+|---|---|---|
+| `0x421310` | constructor | the containers, room for 0x400 objects and 0x10 persons, 57 object groups, the room graph, the message ids |
+| `0x427900` | `Create` | a module on the heap |
+| `0x42cf90` | slot 35 `UpdateSelectablePersons` | lists the persons that can be selected; says so when their Sims changed |
+| `0x422610` | `ComesBefore` | the order of that list |
+| `0x426bb0` | `DoMessage` (target face slot 3) | the messages below |
+| `0x42c850` | `UpdateObjectGroups` | puts an object in the group of each function it has a tree for, out of the others |
+| `0x42c9d0` | `OnWallChanged` | the objects on both sides of a wall: available placement off, scene model placed again |
+| `0x42cdb0` | `OnRoomChanged` | gives the objects on a room's tiles the room and its environment score room |
+
+Messages (the constructor's list; the rest go to the handlers objects registered with slot 58, and `DoMessage` answers
+false for them):
+| Id | Effect |
+|---|---|
+| `0x2b4d18f6` | `OnRoomChanged(data 1)` |
+| `0xb4cf313`, `0x2b4cf319` | a wall was added / removed (`cWallAddSpec` / `cWallRemoveSpec`): `OnWallChanged` |
+| `0xac` | the routing slots are read again (as slot 93) |
+| `0xa9` | slot 20, `DeleteObjectsOutsideLot` |
+| `0x9a` | selects a person when none is selected |
+| `0xa3` | the interactions of a definition or of one object changed: interaction groups, object groups, queued actions |
+| `0x8b`, `0x8c` | every object's slot 212 / 211 (0x8b after the room graph is built again), then message `0x709ae21b` with 1 / 0 |
+
+Behaviour worth knowing:
+- Selectable persons: Sims before pets, then by a score of three person data words (`0x3a` * 1000 - `0x5b` + `0x9c`), then by
+  name, then by guid, high to low. ORIGINAL-BUG: only the low byte of the name comparison counts (`0x4227b1`, `0x4227fd`),
+  so an accented letter can come out on the wrong side of a plain one.
+- A new list is announced with message `0x95`, an empty one also with `0x96` when slot 37 says yes; when nobody is
+  selected the next person is.
+
+Library or folded bodies reached by these functions, not hooked (our source uses the containers):
+| RVA | instantiation |
+|---|---|
+| `0x41fd10`, `0x41e830`, `0x41e400`, `0x41f670`, `0x421190`, `0x41e7c0` | `std::sort` of the selectable persons and its parts |
+| `0x421270`, `0x421b10`, `0x421dc0` | constructor and destructors of an interaction group (`std::unordered_map`) |
+| `0x42d5f0` | the bucket vector's `_Assign_grow` |
+| `0x41f960`, `0x420600`, `0x421ba0` | `std::vector<ObjectGroup>::resize`, its value construction, an `ObjectGroup`'s destructor |
+| `0x41e2f0` | release of a list's nodes |
+| `0x42e4b0`, `0x1d8790` | `std::unordered_set` insert, `std::unordered_map::find` |
+| `0x4051c0` | `std::set<int16_t>` lower bound |
+
+Slots without a row of their own: 91 and 92 (`0x1413e0`, `mov eax, ecx; ret`, 3 bytes, folded over many classes) answer the
+module itself. UNKNOWN: who calls them (no caller through a known receiver); they are overrides in our table only. The
+folded `0x512840` stays unhooked too.
+
+## Behaviour constant tables in the editor, and the object probe (lane 261223za)
+
+`cTSTreeConstants` (0x44 bytes, `Create` `0x44c3c0`, class 'TRCN'; tables `0xdc8248` and `0xdc82b0` at +4) is a constant table
+as Edith shows it. Two records make it: 'BCON' has the values (what `cTSBehaviorConstants` reads at run time) and 'TRCN'
+the names, descriptions, ranges and display order. `src/ts/cTSTreeConstants.*`; one constant is a `cTSTreeConstant`
+(0x5c bytes, table `0xdc81f4`, `src/ts/cTSTreeConstant.*`), which only the table builds.
+
+- **Index and order:** behaviours name a constant by its index, so removing one from the middle leaves an unused gap that the
+  next `AddConstant` fills; only the last one is really removed. A new constant's value is the number of the others, and its
+  order one past the greatest.
+- **`Load`** has the persist system read the 'TRCN' into the table, then takes the values, the name and the flag (bit 15 of the
+  'BCON' count word) from the 'BCON'. **`SaveTo`** writes the 'TRCN', drops both records from the caches, then writes the 'BCON' by
+  hand: the count word and the values.
+- **Versions of 'TRCN':** ranges from version 1, strings as GZ strings from 0x3f (before that padded C strings, read
+  through the stream's `cITSPersistDBRecord`), written as 0x55. A constant from before version 1 gets its default range wrong
+  (ORIGINAL-BUG at `0x44ca71`: 100 goes into the low end).
+- **The sorted list's storage** (+0x30) is the allocator service's, the constants' own vector (+0x24) `operator new`'s.
+
+`cTSObjectProbe` (0x50 bytes, `Create` `0x4de6c0`, class 0x01043951; table `0xdcd840`; `src/ts/cTSObjectProbe.*`) is a profiler
+of object behaviour: a ring of 300 frames, each with the trees run in it (tree 0 is "unknown tree") and their numbered steps, and
+the average of the last 300 frame times. Nothing in the image asks for its interface (0xb43591), so its slot and record names
+come from the bodies alone, and what the two watches at +0x10 and +0x28 of a frame time is unknown.
+
+Library code reached by these functions, not hooked (our source uses the containers):
+| RVA | instantiation |
+|---|---|
+| `0x44bbe0`, `0x44b3a0`, `0x44b150`, `0x44ba60`, `0x44bdc0`, `0x44b320` | `std::sort` of counted pointers and its parts (median partition, heap fallback) |
+| `0x38c9a0` | `std::vector` growth over counted pointers, storage from the allocator service |
+| `0x4dceb0`, `0x4dd0f0` | `std::vector<ObjectProbeStats>` and `<ObjectProbeTree>` growth |
+| `0x4dd4c0`, `0x4dd770` | `std::vector<ObjectProbeFrame>::resize` growth and its move of the old frames |
+| `0x4dd6c0`, `0x4dd900` | uninitialised copies of steps and of trees |
+| `0xc0b944`, `0xc0b9cb` | `reserve` of steps and of trees |
+| `0x176ff0` | `_snprintf` |
+
+## Names settled from the callers (lane 261226zp)
+
+A naming pass over `src/simantics/`: what the callers in `src/ts`, `src/ui` and `src/sg` show about what the interpreter's
+lanes had left open. Older sections above still use the former names.
+
+- **Object module (`cEdithObjectModule`).** `mLotChangeBlockers` (+0x1a44) are the objects that block a lot change: generic
+  calls 10 and 11 add and remove one, and message 0xde tells the UI whether there are none. `mInstancesByGuid` (+0x1a68) are the
+  live instances of each definition. `mObjectDialogs` (+0x1aa0) hold `cITSObjectDialog`s (state 0 waiting, 5 closed). Slot 37
+  means "nobody can be played"; slot 66 fills in the lot statistics.
+- **Interactions (`cTSInteraction`).** Flag 10: the person's own choice (person data 0xa6 while it runs); 11: picked by the
+  autonomy search; 12 and 13: disabled in the pie menu, with or without the categories on its path. +0x32 is the icon mask
+  (object attribute 0x65), +0x34 the menu order (attribute 0x68).
+- **Person data.** 0x47: takes no interruption; 0x49: footprint state; 0x6d: the interaction's link id; 0x6e: a linked
+  interaction was cancelled.
+- **Frames (`cTSTreeStackElem`).** +0x18 and +0x1a: the object that runs the tree and the one it runs on; +0x1c: the call mode.
+- **Set-operand owners** that read the world: owner 23, sub-id 2 gives the *level* of a room's first tile, not a room id.
+- **Arguments that belong to the next call.** Some views give a slot arguments it does not take, because the original pushes
+  the arguments of an outer call before the inner one (generic calls 45, 50, 59 and 70, and opcodes that call `AddEntryCount`).
+  The stack balances only as a pair, so they are kept as they are here; the lane's feedback file lists the real signatures.
+
+## cEdithLanguage: the instruction set of behaviour trees (lanes 261225a, 261225zw, 261226zj, zl, zm, zs)
+
+`cEdithLanguage` (`src/ts/cEdithLanguage.*`, 12 bytes, class id 0xdb241995, vtable 0xdc4bfc) is a real class, all of it ours:
+- **A whole node:** slot 5 (`0x44a280`) writes the text the debugger shows: whose tree the node calls, the name, and (through
+  `DescribeOperands`, `0x444450`) what the operands mean. A called tree whose results are kept (flag 8 of its flags) adds
+  "[Cacheable": flag 0x10 leaves the stack object out of the cache key, and its cache flags are the temps that are in it, a bit each.
+  An expression has neither name nor scope. `DescribeOperands` picks the describer by opcode; eight primitives it describes itself, and
+  the rest, and calls of trees, go to `edith::DescribeTreeCall`. A primitive whose first eight operand bytes are -1 was never set.
+- **Nodes:** slot 8 (`0x44ad90`) says whether a node can only leave by its true exit, slot 9 (`0x44afb0`) whether it can take time.
+- **Constants in operands:** slots 11 and 12 decode and encode a table's constant (7 bits of table, 7 of index), 13 and 14 one
+  whose index is in a temp (10 bits of table, 3 of temp). Tables count from 0x1000 (private), 0x2000 (semi-global), 0x100 (global).
+- **Values with names:** slot 15 (`0x449f90`) gives the string set that names a variable's values.
+- **Described objects:** slots 16 and 17 keep, uncounted, the objects whose attributes the descriptions name (statics `0x10da958`,
+  `0x10da954`; the game's descriptions read the same words in the hooked game).
+- **Names:** slot 4 (`0x44aca0`) names a type of tree, slot 7 (`0x44abf0`) a primitive, slot 6 (`0x44a810`) what a node runs: a
+  primitive, or whose tree it calls. The names are string sets of the group "behavior" (`edith::StringSet`); an entry's number is
+  its value plus one.
+- **Describers without callees** (`src/ts/cEdithLanguageFormattersL0.*`, namespace `edith`): 15 functions, one a primitive, append
+  the meaning of its operands (`XPrimParam`) in parentheses. They are `__stdcall` and need no language; those of UserEvent and Loco
+  take the tree's id too. `cEdithLanguage::DescribeOperand` (`0x4453f0`, 42 call sites) appends the name of a variable from its
+  data owner and index: from a string set of the shared group, or of the object's or semi-global file's own, from the tree's
+  properties (parameters and locals) or from a table of constants. Their hooks date from when the game's slot 5 still led to
+  them. The describers that name variables are in `...FormattersL1A*` and `L1B*`.
+- **ORIGINAL-BUG** (kept): the words for a token's flags say "memory" by the visible flag, not the memory one (`0x441390`).
+
+## The want simulator's cheats (lane 261225ze, 2026-12-25)
+
+`src/ts/cTSWantCheats.{h,cpp}`, tests `tests/ts_want_cheats.cpp`: `aspiration`, `aspirationLevel`, `aspirationPoints` and
+`dumpWants` are real classes on `cCheatCommand`, made by `cTSWantSimulator::Init` (`0x4905e0`) alone; the originals are trapped
+(`in_effect: "callers"`), not hooked. The usage is in the header.
+- **Slot 9** is `0x3a0650`, folded across cheat classes: `cCheatCommand`'s deleting destructor that stores the base's table
+  `0xda502c` first. Ours is the compiler's.
+- **ORIGINAL-BUG** (kept): `aspirationLevel Platinum` compares four letters, so only `Plat` is that level and the whole word
+  gives level 0 (`0x48c290`).
+- `dumpWants` asks for a switch `-f` and drops the answer (`0x48c60c`); ours doesn't ask.
+
+## Snap, the trace log's node lines and opcode 0x1e (lane 261226zy, 2026-12-26)
+
+- **Snap** (opcode `0x2e`, `0x5a5210`, `src/simantics/PrimX2E.cpp`, test `tests/simantics_prim2e.cpp`): puts the object onto the
+  stack object (mode 1), one tile in front of it (2), or at one of its routing slots: the one a frame value names (0), one by
+  number (3), or an entry of its module's list (4). A routing slot either leads into a container slot or gives a free offset,
+  turned with the stack object. `SnapTo` (`0x5a6780`) does the placing.
+- A failed snap leaves its reason in attribute `0x34`: 1 a Sim was in the way and agreed to step aside, 2 the worker's
+  outcome (another room), otherwise the first report's code plus 2 (so 2 as well when there is no report).
+- The original also formats the reason as text behind the globals' slot 31, then drops it. Ours leaves the text out.
+- **`SimTraceLog::LogNode`** (`0x5270a0`) swallows every C++ error. **ORIGINAL-BUG** (kept): a node text of 240 characters or
+  more leaves its 256-byte line without a terminator (`0x527245`).

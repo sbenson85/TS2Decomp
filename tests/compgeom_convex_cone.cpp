@@ -8,7 +8,8 @@
 //   shape's radius is bisected for the answer's flip point on each side and the neighbours probed.
 // - CompGeomConvexCone_Helpers: Cone::BoxInFrame 0x193630, Cone::BoxInRigid 0x1936b0, Cone::BoxAt 0x193730,
 //   Cone::SupportAlong 0x194450 and ConvexBox::TransformRigid 0x19da20, directly, with NaNs (same-axis pairs with different
-//   payloads), plus probes of SupportAlong's two edges (the apex test and the degenerate cut-off).
+//   payloads), plus probes of SupportAlong's two edges (the apex test and the degenerate cut-off); Cone::Height 0x193ad0
+//   on random half heights and the float edges.
 // Both run at the harness's 53-bit x87 precision and at the game's 24-bit.
 // Slot bodies the Slots test runs on all three sides: 0x193a80 (Create) 0x193f60 0x193fb0 (slots 6, 7 and 9) 0x193fd0
 // 0x194180 0x194270 0x1942f0 0x194080 0x193f40 (slots 17, 18 and 19) 0x194100 0x194060 0x194040 0x194020 0x194250
@@ -129,6 +130,14 @@ void __cdecl HookDelete(void *p)
 void __cdecl HookSizedDelete(void *p, size_t) { HookDelete(p); }
 
 struct Fixture {
+    // Gives the logs' reservations back when the test ends (declared first, so after the new/delete patches are
+    // removed): kept in the statics, every CompGeom test's logs stayed reserved for the rest of the run.
+    struct ReleaseLogs {
+        ~ReleaseLogs()
+        {
+            for (SideLog &s : gSides) s = SideLog{};
+        }
+    } releaseLogs;
     shape::CodePatch gameNew, gameDelete, ourNew, ourDelete, ourSizedDelete;
     explicit Fixture(difftest::Context &)
         : gameNew(0x824632, reinterpret_cast<void *>(&HookNew)), gameDelete(0x824624, reinterpret_cast<void *>(&HookDelete)),
@@ -313,7 +322,7 @@ float Extent(std::mt19937 &rng)
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     // Rotations stay rotations most of the time (the scale is the first column's length: a scale flag makes it).
     for (float &o : f.mOffset) o = Num(rng);
@@ -768,6 +777,30 @@ void RunHelpers(difftest::Context &ctx, const char *suffix)
                         ctx.Fail("Cone::SupportAlong apex diagonal r %g h %g%s differs", sh[0], sh[1], suffix);
                 }
             }
+        }
+    }
+    // Cone::Height (0x193ad0): the full height in st0, read back as a double. Random bit patterns for the half height
+    // (NaNs of both kinds, infinities, denormals, values whose double leaves the float range), then the edges; the radius
+    // beside it is only kept, and the shape must not change.
+    {
+        using HeightFn = double(__thiscall *)(const void *);
+        HeightFn height[2] = {ctx.Original<HeightFn>(0x193ad0), nullptr};
+        if (!PickOurs(ctx, 0x193ad0, height[1])) return;
+        std::mt19937 random(0x193ad0u + (suffix[0] ? 1u : 0u));
+        const uint32_t edges[] = {0u,          0x80000000u, 0x00000001u, 0x807fffffu, 0x3f800000u, 0xbfc00000u,
+                                  0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u,
+                                  0xffbfffffu, 0x7fa5a5a5u, 0x3eaaaaabu, 0x4b7fffffu};
+        for (unsigned n = 0; n < 20000 + sizeof(edges) / sizeof(edges[0]); ++n) {
+            const uint32_t bits = n < sizeof(edges) / sizeof(edges[0]) ? edges[n] : static_cast<uint32_t>(random());
+            const float in[2] = {Float(static_cast<uint32_t>(random())), Float(bits)};
+            float a[2], b[2];
+            std::memcpy(a, in, sizeof(in));
+            std::memcpy(b, in, sizeof(in));
+            const double ra = height[0](a), rb = height[1](b);
+            ++ctx.cases;
+            if (std::memcmp(&ra, &rb, sizeof(ra)) != 0 || std::memcmp(a, b, sizeof(a)) != 0 ||
+                std::memcmp(a, in, sizeof(in)) != 0)
+                ctx.Fail("Cone::Height h 0x%08x%s: %a against our %a", bits, suffix, ra, rb);
         }
     }
 }

@@ -1,0 +1,2 @@
+{"iface": "cTSObject", "class": "cTSObject", "vtable": 0, "slot": 56, "name": "NotifyStateChanged", "ret": "void", "params": [], "source": "0x534080 posts message 0x92 with object fields; called by Prim02 (0x5890c0) when storing data 0x56 on owner 3 or 4 and by OnRunFinished (0x534600)", "tentative": true, "lane": "261214o"}
+{"iface": "GscObjectDefTable", "slot": 56, "name": "GetMessageCount", "ret": "u32", "params": [], "source": "Prim02 (0x5890c0) polls it after kExprLess when lhs == 0x89; nonzero flips result to 0", "tentative": true, "lane": "261214o"}

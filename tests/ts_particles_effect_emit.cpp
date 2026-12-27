@@ -86,7 +86,7 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
             if (r() % 3 == 0) d.m30 = {-1.0f, d.m30.y};
             if (r() % 6 == 0) d.mLife = {0.01f, 0.03f}; // dies in the first integration
             d.mPreroll = r() % 3 == 0 ? float(1 + r() % 3) * 0.25f : 0.0f;
-            d.m160 = r() % 3 == 0 ? Positive(r) / 2.0f : (r() % 2 ? 0.0f : -1.0f);
+            d.mRateBySpeed = r() % 3 == 0 ? Positive(r) / 2.0f : (r() % 2 ? 0.0f : -1.0f);
             switch (r() % 6) {
             case 0: d.mStretch = 0.0f; break;
             case 1: d.mStretch = -0.0f; break;
@@ -94,14 +94,14 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
             default: d.mStretch = Positive(r); break;
             }
             const auto tame3 = [&] { return fxdesc::Vector3{Tame(r), Tame(r), Tame(r)}; };
-            d.m38 = tame3();
-            d.m44 = tame3();
-            if (r() % 5 == 0) d.m38 = d.m44 = {0.0f, 0.0f, 0.0f}; // no velocity: not stretched
-            if (r() % 12 == 0) d.m38 = d.m44 = {std::bit_cast<float>(0x358637bdu), 0.0f, 0.0f}; // the threshold itself (1e-6 as a float)
+            d.mDirectionMin = tame3();
+            d.mDirectionMax = tame3();
+            if (r() % 5 == 0) d.mDirectionMin = d.mDirectionMax = {0.0f, 0.0f, 0.0f}; // no velocity: not stretched
+            if (r() % 12 == 0) d.mDirectionMin = d.mDirectionMax = {std::bit_cast<float>(0x358637bdu), 0.0f, 0.0f}; // the threshold itself (1e-6 as a float)
             if (r() % 8 == 0) { // only one axis moving (the longest component must be found on each)
                 const float v = Tame(r);
                 const unsigned axis = r() % 3;
-                d.m38 = d.m44 = {axis == 0 ? v : 0.0f, axis == 1 ? v : 0.0f, axis == 2 ? v : 0.0f};
+                d.mDirectionMin = d.mDirectionMax = {axis == 0 ? v : 0.0f, axis == 1 ? v : 0.0f, axis == 2 ? v : 0.0f};
             }
             d.mEmitVolume = {r() % 3 == 0 ? 0.0f : Tame(r), Tame(r)};
             d.mSourceRing = -1.0f;
@@ -155,14 +155,16 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
             o.mLocal.translation = {Tame(r) / 64.0f, Tame(r) / 64.0f, Tame(r) / 64.0f};
             o.mPreviousPosition = r() % 3 == 0 ? o.mLocal.translation : Vector3{Tame(r) / 64.0f, Tame(r) / 64.0f, Tame(r) / 64.0f};
             if (r() % 3 == 0) { // the box already holds something (min then max); or it is the empty one (min over max)
+                float *const b = &o.mBound.mMin.x;
                 for (int k = 0; k < 3; ++k) {
-                    o.mBound[k] = Tame(r);
-                    o.mBound[3 + k] = o.mBound[k] + (r() % 5 ? Positive(r) : 0.0f);
+                    b[k] = Tame(r);
+                    b[3 + k] = b[k] + (r() % 5 ? Positive(r) : 0.0f);
                 }
             } else if (r() % 2) {
+                float *const b = &o.mBound.mMin.x;
                 for (int k = 0; k < 3; ++k) {
-                    o.mBound[k] = 1.0f;
-                    o.mBound[3 + k] = -1.0f;
+                    b[k] = 1.0f;
+                    b[3 + k] = -1.0f;
                 }
             }
             bool nan = false, edge = false, lifeEdge = false, pauseEdge = false, zeroPause = false, restEdge = false, boostEdge = false, oldBlock = false;
@@ -193,7 +195,7 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
                 (which == Which::kOnce || which == Which::kBursts ? o.mEmitRemainder : o.mDelay) = std::bit_cast<float>(0x7fc00000u); // (a NaN count hangs the continuous one)
                 nan = true;
             } else if (special == 7) {
-                o.mBound[1] = std::bit_cast<float>(0x7fc00000u);
+                o.mBound.mMin.y = std::bit_cast<float>(0x7fc00000u);
                 nan = true;
             } else if (special == 8) { // the burst is late by exactly the particles' longest life (the bursts' strict comparison)
                 d.mRateVary = 2.0f;
@@ -224,7 +226,7 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
                 o.mDelay = 0.0f;
                 restEdge = true;
             } else if (special == 12) { // a boost of 0 over a step so small that the speed ratio overflows
-                d.m160 = 0.0f;
+                d.mRateBySpeed = 0.0f;
                 steps[0] = std::bit_cast<float>(1u);
                 o.mDelay = 0.0f;
                 o.mLocal.translation = {1.0f, 0.0f, 0.0f};
@@ -253,7 +255,7 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
                 cover.noStretch += d.mStretch == 0.0f;
                 cover.stretched += d.mStretch != 0.0f && d.mStretch == d.mStretch;
                 cover.rateByScale += (flags & 0x3800) != 0;
-                cover.boost += d.m160 > 0.0f;
+                cover.boost += d.mRateBySpeed > 0.0f;
                 cover.keepLimit += (flags & 4) && d.mRateMode != 0;
                 cover.nanStep += nan;
                 cover.clockEdge += special == 0;
@@ -265,7 +267,7 @@ void RunEmit(difftest::Context &ctx, const char *name, uint32_t rva, Which which
                 cover.boostEdge += boostEdge;
                 cover.oldBlock += oldBlock;
                 cover.limitEdge += d.mRateMode != 0 && uint32_t(o.mEmitted) + 1 == d.mRateMode;
-                cover.still += d.m38.x == 0.0f && d.m38.y == 0.0f && d.m38.z == 0.0f;
+                cover.still += d.mDirectionMin.x == 0.0f && d.mDirectionMin.y == 0.0f && d.mDirectionMin.z == 0.0f;
                 cover.bothPrecisions += seed % 2;
             }
             Fingerprint(b);

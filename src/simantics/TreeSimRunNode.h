@@ -16,9 +16,8 @@
 struct TreeRunNodeObject {
     int32_t RunNode(void *frame, void *node); // 0x53e560, __thiscall ret 8
 
-    void **mVTable;           // +0x00
-    uint8_t mPad04[0x2c4];    // +0x04
-    void *mGate;              // +0x2c8
+    uint8_t mObjectFields[0x2c8]; // the other cTSObject fields (ts/cTSObject.h), not used here
+    void *mGate;                  // +0x2c8 cITSSimulator
 };
 
 static_assert(offsetof(TreeRunNodeObject, mGate) == 0x2c8, "TreeRunNodeObject layout");

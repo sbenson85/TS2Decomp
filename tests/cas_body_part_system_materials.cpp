@@ -201,7 +201,7 @@ struct Fixture {
           r2(0xae7340, &nGZSceneGraph::ResolveResourceName, &F_ae7340), atoiStand(ctx, 0x830972, reinterpret_cast<const void *>(&StandAtoi)),
           newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew)),
           deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete)),
-          sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf)
+          sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf)
     {
         Fill(gQueriedVt, gQueried);
         gQueriedVt[19] = reinterpret_cast<const void *>(&QueriedKey);
@@ -278,8 +278,11 @@ DIFF_TEST(cTSCASBodyPartSystem_CreateSkinMaterial, 0xcea630)
         const uint8_t eye = rng() % 2 ? 0 : static_cast<uint8_t>(rng() % 3 == 0 ? 0x80 : 1);
         Compare(ctx, "CreateSkinMaterial", sc, fx.vt, [&](World &w, bool original) -> uint64_t {
             const int taken = gNamesTaken;
-            const uint32_t r = original ? orig(w.S(), id, resourceArg, name, keyArg, eye)
-                                        : w.S()->CreateSkinMaterial(id, resourceArg, name, keyArg, eye);
+            const uint32_t r = original
+                                   ? orig(w.S(), id, resourceArg, name, keyArg, eye)
+                                   : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.S()->CreateSkinMaterial(
+                                         reinterpret_cast<const char *>(uintptr_t(id)),
+                                         reinterpret_cast<cIGZUnknown *>(uintptr_t(resourceArg)), name, keyArg, eye)));
             gNamesTaken = taken;
             return r;
         });
@@ -305,8 +308,11 @@ DIFF_TEST(cTSCASBodyPartSystem_CreateHairMaterial, 0xcea2f0)
         const uint8_t hair = rng() % 2 ? 0 : static_cast<uint8_t>(rng() % 3 == 0 ? 0x80 : 1);
         Compare(ctx, "CreateHairMaterial", sc, fx.vt, [&](World &w, bool original) -> uint64_t {
             const int taken = gNamesTaken;
-            const uint32_t r = original ? orig(w.S(), id, resourceArg, name, keyArg, a, b, species, hair)
-                                        : w.S()->CreateHairMaterial(id, resourceArg, name, keyArg, a, b, species, hair);
+            const uint32_t r = original
+                                   ? orig(w.S(), id, resourceArg, name, keyArg, a, b, species, hair)
+                                   : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.S()->CreateHairMaterial(
+                                         reinterpret_cast<const char *>(uintptr_t(id)),
+                                         reinterpret_cast<cIGZUnknown *>(uintptr_t(resourceArg)), name, keyArg, a, b, species, hair)));
             gNamesTaken = taken;
             return r;
         });

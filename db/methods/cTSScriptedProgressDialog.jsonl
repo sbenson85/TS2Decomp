@@ -1,0 +1,1 @@
+{"iface": "cITSUIDialogManager", "class": "cTSUIDialogManager", "vtable": 8, "slot": 25, "name": "GetScriptedProgressDialog", "ret": "cITSScriptedProgressDialog*", "params": [], "source": "lane 261224zd: the progress dialog on screen, null when there is none (folded getter 0x1d3db0, +0x70 of the +8 face); 0x572600 calls its slot 7", "lane": "261224zd"}

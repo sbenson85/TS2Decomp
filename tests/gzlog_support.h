@@ -5,6 +5,8 @@
 #include "free_recorder.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZStopwatch.h"
+#include "rz/nGZLog.h"
+#include "vt_pairs.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -15,10 +17,45 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace gzlog_test {
+
+// The service's cIService face sits at +0x1c (the cases build services in raw blocks and call the slots' adapters
+// with that face, as the slot callers do).
+constexpr size_t kServiceFace = 0x1c;
+inline nGZLog::cIService *Face(void *face) { return static_cast<nGZLog::cIService *>(face); }
+
+// The log thread's routine as a name: the original starts the thread on its own entry (0xc9e8ab, which the game's hook
+// table points at cService::ThreadEntry), ours on cService::ThreadEntry; either is "ThreadEntry", anything else
+// its address. Set gImageThreadEntry (ctx.image.At(kThreadEntryRva)) before a case.
+constexpr uint32_t kThreadEntryRva = 0xc9e8ab;
+inline const void *gImageThreadEntry = nullptr;
+inline std::string ThreadRoutineName(const void *callback)
+{
+    if (callback && (callback == gImageThreadEntry || callback == reinterpret_cast<const void *>(&nGZLog::cService::ThreadEntry)))
+        return "ThreadEntry";
+    char text[24];
+    std::snprintf(text, sizeof text, "%p", callback);
+    return text;
+}
+
+// A fake record (a block with a fake table) as the record the service's queue and pool hold.
+inline nGZLog::cGZLogRecord *AsRecord(void *fake) { return static_cast<nGZLog::cGZLogRecord *>(fake); }
+
+// Stores a fake object in a counted member of a service built in a raw block, without counting it (the fixture owns
+// the reference).
+template <class T> void StoreRaw(cRZAutoRefCount<T> &ref, void *object) { std::memcpy(&ref, &object, sizeof object); }
+
+// Puts a fake object (a block with a fake table) in one of the service's counted lists (AddRef'd, as the list's own
+// copy would).
+template <class List> void PushRaw(List &list, void *object)
+{
+    using Element = std::remove_pointer_t<decltype(list.front().Get())>;
+    list.push_back(typename List::value_type(static_cast<Element *>(object)));
+}
 
 // Replaces entries of the mapped image's import table (or any pointer slot) for the length of a
 // test, restoring them on destruction. Both the original and our code call through these slots.
@@ -129,23 +166,33 @@ struct Pair {
 };
 
 // Compares a[0, n) with b[0, n) except the byte ranges in `skip` (offset, length). Returns the first
-// differing offset, or -1.
+// differing offset, or -1. An aligned word holding a table pair (the game's table on a's side, ours on b's:
+// tests/vt_pairs.h) counts as equal.
+// A constructor's or destructor's hook entry point (its C name, an alternatename of the compiler's symbol) as a callable.
+template <class Fn> Fn EntryPoint(const uint8_t &symbol) { return reinterpret_cast<Fn>(const_cast<uint8_t *>(&symbol)); }
+
 inline int FirstDifference(const uint8_t *a, const uint8_t *b, size_t n, std::vector<std::pair<size_t, size_t>> skip = {})
 {
     for (size_t i = 0; i < n; ++i) {
         bool skipped = false;
         for (auto &s : skip)
             if (i >= s.first && i < s.first + s.second) skipped = true;
-        if (!skipped && a[i] != b[i]) return static_cast<int>(i);
+        if (skipped || a[i] == b[i]) continue;
+        const size_t word = i & ~size_t(3);
+        if (word + 4 <= n && vtpair::Same(vtpair::WordAt(a, word), vtpair::WordAt(b, word))) {
+            i = word + 3;
+            continue;
+        }
+        return static_cast<int>(i);
     }
     return -1;
 }
 
-// A critical section member: same vtable, a live block with a zero lock count on each side. The
+// A critical section member: same vtable (a's the game's, b's ours: a vtable pair), a live block with a zero lock count on each side. The
 // block pointers differ, so the caller skips the 8 bytes in its masked compare.
 inline bool SameLock(const cRZCriticalSection &a, const cRZCriticalSection &b, std::string &why)
 {
-    if (a.mVTable != b.mVTable) { why = "vtable"; return false; }
+    if (!vtpair::Same(vtpair::WordAt(&a), vtpair::WordAt(&b))) { why = "vtable"; return false; }
     if (!a.mBlock || !b.mBlock) { why = "no block"; return false; }
     if (a.mBlock->lockCount != b.mBlock->lockCount) { why = "lock count"; return false; }
     return true;

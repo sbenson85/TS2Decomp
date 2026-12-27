@@ -13,6 +13,7 @@
 #pragma once
 
 #include "code_patch.h"
+#include "world/WorldStructureQueries.h"
 #include "difftest.h"
 #include "sg_lighting_common.h"
 
@@ -130,7 +131,7 @@ inline void FillSegment(WallDiffusionSegment &s, std::mt19937 &gen, const Shape 
     s.mAbove = Ref(gen);
     s.mBelow = Ref(gen);
     s.mFlag = Flag(gen);
-    RandomBytes(s.mPad175, sizeof(s.mPad175), gen);
+    RandomBytes(s.mUnwritten175, sizeof(s.mUnwritten175), gen);
 }
 
 // One run: its segments (with spare capacity now and then), indices among `runs` runs, angle and flags.
@@ -152,19 +153,19 @@ inline void FillRun(WallDiffusionRun &r, std::mt19937 &gen, const Shape &shape, 
     r.mNext = index();
     r.mAngle = Angle(gen, shape);
     r.mDiagonal = Flag(gen);
-    r.mFlag19 = Flag(gen);
-    r.mFlag1A = Flag(gen);
-    r.mFlag1B = Flag(gen);
+    r.mBright = Flag(gen);
+    r.mVisited = Flag(gen);
+    r.mNextDone = Flag(gen);
 }
 
 inline void FillChange(WallDiffusionChange &c, std::mt19937 &gen, const Shape &shape)
 {
     c.mA[0] = Value(gen, shape);
     c.mA[1] = Value(gen, shape);
-    c.mA2 = gen();
+    c.mAWord = gen();
     c.mB[0] = Value(gen, shape);
     c.mB[1] = Value(gen, shape);
-    c.mB2 = gen();
+    c.mBWord = gen();
 }
 
 // The same manager on both sides from `seed`: on a constructed manager (ours), every setting random, then the runs, the
@@ -214,7 +215,7 @@ inline void DumpSegment(Blob &b, const WallDiffusionSegment &s, bool pads)
 {
     Words(b, &s, offsetof(WallDiffusionSegment, mFlag));
     b.push_back(s.mFlag);
-    if (pads) b.push_back(uint32_t(s.mPad175[0]) | uint32_t(s.mPad175[1]) << 8 | uint32_t(s.mPad175[2]) << 16);
+    if (pads) b.push_back(uint32_t(s.mUnwritten175[0]) | uint32_t(s.mUnwritten175[1]) << 8 | uint32_t(s.mUnwritten175[2]) << 16);
 }
 
 inline void DumpRun(Blob &b, const WallDiffusionRun &r, bool pads)
@@ -371,7 +372,7 @@ namespace {
 // The cases over whole managers: the world's level stood in, its locations logged by their words (the runs' blocks lie
 // apart differently on the two sides), the answer's low half zeroed now and then (the inside test both ways).
 struct QueryModes {
-    shape::CodePatch level{0x7f2260u, shape::CodeOf(&StandCellQuery)};
+    shape::StandIn level{0x7f2260u, &worldstructure::RoomAtWallSide, &StandCellQuery};
     QueryModes() { gQueryWords = gQueryZeroLow = true; }
     ~QueryModes() { gQueryWords = gQueryZeroLow = false; }
     QueryModes(const QueryModes &) = delete;

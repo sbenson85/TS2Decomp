@@ -5,7 +5,7 @@ namespace {
 
 const HookSpec kHooks[] = {
     {"nGZSceneGraph_cMaterialManager_Get", 0xacc040, 32, 0x804f61c9, reinterpret_cast<void *>(&nGZSceneGraph::cMaterialManager::Get)},
-    {"nGZSceneGraph_MixHash3", 0x98bf70, 32, 0xe5478cbf, reinterpret_cast<void *>(&nGZSceneGraph::MixHash3)},
+    {"nGZSceneGraph_MixHash3", 0x98bf70, 32, 0xe5478cbf, reinterpret_cast<void *>(&nGZSceneGraph::cMaterialManager::VariantHash::Mix)},
     // The behaviour registry: the game's cAbstractBehaviorTypeT instantiation for the manager (0xaca910, 0xacab80,
     // 0xacc4c0) still names it.
     {"nGZSceneGraph_cMaterialManager_Registry", 0xacc550, 32, 0x6d656ec3,

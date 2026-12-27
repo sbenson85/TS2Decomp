@@ -15,6 +15,7 @@
 #include "difftest.h"
 #include "game/vtable.h"
 #include "rz/nGZLog.h"
+#include "vt_pairs.h"
 
 #include <climits>
 #include <cstdarg>
@@ -119,6 +120,11 @@ const char *__fastcall RecordGroup(FakeRecord *self, void *)
 }
 void *gRecordVTable[8];
 
+// The fakes are laid out as objects whose first word is their (hand-built, game-shaped) vtable, so both sides call
+// their slots the same way; our typed members take them as the interfaces they stand in for.
+cIGZOStream *AsStream(FakeStream *stream) { return reinterpret_cast<cIGZOStream *>(stream); }
+cIGZLogRecord *AsRecord(FakeRecord *record) { return reinterpret_cast<cIGZLogRecord *>(record); }
+
 struct Setup {
     Setup()
     {
@@ -132,7 +138,7 @@ struct Setup {
 // The group level stand-in Accept reaches through slot 10.
 int32_t gGroupAnswer = 0;
 const void *gFilterSelf = nullptr;
-int32_t __fastcall StandGroupLevel(cLogFilterGroupLevels *self, void *, const char *group)
+int32_t __fastcall StandGroupLevel(cGZLogFilterGroupLevels *self, void *, const char *group)
 {
     Log("groupLevel(%s, '%s')=%d", self == gFilterSelf ? "this" : "other", group ? group : "(null)", gGroupAnswer);
     return gGroupAnswer;
@@ -152,13 +158,13 @@ constexpr size_t kGroupCount = sizeof(kGroups) / sizeof(kGroups[0]);
 // A pair of filters, A built and driven by the image, B by ours.
 struct Filters {
     difftest::Context &ctx;
-    cLogFilterGroupLevels *a, *b;
+    cGZLogFilterGroupLevels *a, *b;
     explicit Filters(difftest::Context &c, const std::string &name) : ctx(c)
     {
-        a = static_cast<cLogFilterGroupLevels *>(::operator new(cLogFilterGroupLevels::kSize));
-        b = static_cast<cLogFilterGroupLevels *>(::operator new(cLogFilterGroupLevels::kSize));
-        ctx.Original<cLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor)(a);
-        b->Construct();
+        a = static_cast<cGZLogFilterGroupLevels *>(::operator new(cGZLogFilterGroupLevels::kSize));
+        b = static_cast<cGZLogFilterGroupLevels *>(::operator new(cGZLogFilterGroupLevels::kSize));
+        ctx.Original<cGZLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor)(a);
+        cGZLogFilterGroupLevelsAdapters::Construct(b);
         a->mName.mString = name;
         b->mName.mString = name;
     }
@@ -166,7 +172,7 @@ struct Filters {
     {
         ctx.Original<void(__thiscall *)(void *)>(kFilterDtor)(a);
         ::operator delete(a);
-        b->Destruct();
+        cGZLogFilterGroupLevelsAdapters::Destruct(b);
         ::operator delete(b);
     }
     Filters(const Filters &) = delete;
@@ -180,13 +186,13 @@ struct Filters {
             const char *group = kGroups[rng() % kGroupCount];
             const int32_t level = RandomLevel(rng);
             set(a, group, level);
-            b->SetGroupLevel(group, level);
+            b->cGZLogFilterGroupLevels::SetGroupLevel(group, level);
         }
     }
 };
 
 // The table in list order, the two levels and the bucket words (mask and maximum index at +0x18 / +0x1c).
-std::string Contents(const cLogFilterGroupLevels *f)
+std::string Contents(const cGZLogFilterGroupLevels *f)
 {
     std::string s = "any=" + std::to_string(f->mAnyGroupLevel) + " none=" + std::to_string(f->mNoGroupLevel) + " [";
     for (const auto &entry : f->mLevels) s += entry.first.mString + "=" + std::to_string(static_cast<int32_t>(entry.second)) + ",";
@@ -224,7 +230,7 @@ DIFF_TEST(GZLogFilter_GroupLevel, kGroupLevel)
         f.Fill(rng, static_cast<int>(rng() % 30));
         for (size_t g = 0; g < kGroupCount; ++g) {
             const int32_t ra = original(f.a, kGroups[g]);
-            const int32_t rb = f.b->GroupLevel(kGroups[g]);
+            const int32_t rb = f.b->cGZLogFilterGroupLevels::GroupLevel(kGroups[g]);
             ++ctx.cases;
             if (ra != rb) ctx.Fail("case %d '%s': %d / %d", i, kGroups[g], ra, rb);
         }
@@ -248,7 +254,7 @@ DIFF_TEST(GZLogFilter_Write, kWrite)
         const std::string logA = gLog;
         gLog.clear();
         gWriteCount = 0;
-        f.b->Write(&stream);
+        f.b->cGZLogFilterGroupLevels::Write(AsStream(&stream));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: %.240s / %.240s", i, logA.c_str(), gLog.c_str());
     }
@@ -257,22 +263,22 @@ DIFF_TEST(GZLogFilter_Write, kWrite)
 DIFF_TEST(GZLogFilter_Clone, kClone)
 {
     Globals globals(ctx);
-    auto original = ctx.Original<cLogFilterGroupLevels *(__thiscall *)(void *)>(kClone);
+    auto original = ctx.Original<cGZLogFilterGroupLevels *(__thiscall *)(void *)>(kClone);
     std::mt19937 rng(kClone);
     for (int i = 0; i < 200; ++i) {
         PointGlobals(globals, kReserved[i % 3]);
         Filters f(ctx, "Source");
         f.Fill(rng, static_cast<int>(rng() % 30));
-        cLogFilterGroupLevels *ca = original(f.a);
-        cLogFilterGroupLevels *cb = f.b->Clone();
+        cGZLogFilterGroupLevels *ca = original(f.a);
+        cGZLogFilterGroupLevels *cb = f.b->cGZLogFilterGroupLevels::Clone();
         ++ctx.cases;
         const std::string sa = Contents(ca), sb = Contents(cb);
         if (sa != sb) ctx.Fail("case %d: %.200s / %.200s", i, sa.c_str(), sb.c_str());
         if (ca->mName.mString != cb->mName.mString || !cb->mName.mString.empty()) ctx.Fail("case %d: names '%s' / '%s'", i, ca->mName.mString.c_str(), cb->mName.mString.c_str());
-        if (ca->mVTable != cb->mVTable || ca->mUnknown.mVTable != cb->mUnknown.mVTable || ca->mUnknown.mRefCount != cb->mUnknown.mRefCount) ctx.Fail("case %d: vtables or count", i);
+        if (!vtpair::Same(vtpair::WordAt(ca), vtpair::WordAt(cb)) || !vtpair::Same(vtpair::WordAt(ca, 4), vtpair::WordAt(cb, 4)) || ca->mRefCount != cb->mRefCount) ctx.Fail("case %d: vtables or count", i);
         ctx.Original<void(__thiscall *)(void *)>(kFilterDtor)(ca);
         ::operator delete(ca);
-        cb->Destruct();
+        cGZLogFilterGroupLevelsAdapters::Destruct(cb);
         ::operator delete(cb);
     }
 }
@@ -281,7 +287,7 @@ DIFF_TEST(GZLogFilter_Accept, kAccept)
 {
     Globals globals(ctx);
     auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *)>(kAccept);
-    shape::StandIn groupLevel(kGroupLevel, &cLogFilterGroupLevels::GroupLevel, &StandGroupLevel);
+    shape::StandIn groupLevel(kGroupLevel, shape::OurVirtualBody<cGZLogFilterGroupLevels>(&cGZLogFilterGroupLevels::GroupLevel), &StandGroupLevel);
     std::mt19937 rng(kAccept);
     static const char *const kRecordGroups[] = {"Net", "", "AnyGroup", nullptr};
     for (int i = 0; i < 4000; ++i) {
@@ -301,7 +307,7 @@ DIFF_TEST(GZLogFilter_Accept, kAccept)
         gLog.clear();
         gFilterSelf = f.b;
         record.next = 0;
-        const uint8_t rb = f.b->Accept(&record);
+        const uint8_t rb = f.b->cGZLogFilterGroupLevels::Accept(AsRecord(&record));
         ++ctx.cases;
         if (ra != rb) ctx.Fail("case %d: any %d group %d levels %d,%d: %u / %u", i, any, gGroupAnswer, record.levels[0], record.levels[1], ra, rb);
         if (logA != gLog) ctx.Fail("case %d: %.200s / %.200s", i, logA.c_str(), gLog.c_str());

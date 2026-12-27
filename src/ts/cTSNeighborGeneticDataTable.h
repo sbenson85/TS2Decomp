@@ -1,111 +1,151 @@
 #pragma once
+#include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZSerializable.h"
+#include "gz/cIGZUnknown.h"
+#include "gz/cRZAutoRefCount.h"
+#include "ifaces/cIGZPropertySetString.h" // the data objects
+#include "ts/cITSDataContainer.h"
+#include "ts/NeighborDataRef.h" // not used here: the neighbourhood classes include it through this header
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
 
-// A counted reference to one of the table's data objects (a cIGZUnknown-style object: slot 1 AddRef, slot 2 Release, null
-// allowed). It is the value type of the table's map, so the map's node (0x18 bytes: three links, colour and nil bytes,
-// the id, this pointer) has the game's layout, and erasing a node releases its object as the game's map code does.
-class NeighborDataRef {
+// cTSNeighborGeneticDataTable: the genetic data of every neighbour (sim) of a neighbourhood: neighbour id -> a counted
+// property set, each saved as its own resource of type 0xebfee33f in the group of the table's key; the table's record
+// (class id 0x2c310f46) holds the ids. 0x2c bytes. RTTI bases: cITSNeighborGeneticDataTable (+0, itself a
+// cIGZSerializable; vtable 0xdcdf6c), cITSDataContainer (+4, 0xdcdfc8), cIGZPersistResource (+8, 0xdcdfe4).
+// RVAs 1.18.0.187; all /O2.
+//
+// Standalone shape (docs/standalone-shape.md): the compiler emits the three vtables and the adjustor thunks. The game
+// creates tables through Create (0x4f0f30) and the persist resource factory (0x4f0c50), both through the constructor
+// 0x4f0ac0, so every table carries our vtables. There is no virtual destructor: Release destroys the object itself.
+
+namespace ifaces {
+class cIGZIStream;
+class cIGZOStream;
+class cITSDataImportExportContext;
+} // namespace ifaces
+
+// The table's own interface (RTTI: derived from cIGZSerializable, slots 0-5; 22 slots). The slot names are ours.
+class cITSNeighborGeneticDataTable : public cIGZSerializable {
 public:
-    NeighborDataRef() = default;
-    explicit NeighborDataRef(void *object) : mObject(object) { Retain(); }
-    NeighborDataRef(const NeighborDataRef &other) : mObject(other.mObject) { Retain(); }
-    NeighborDataRef &operator=(const NeighborDataRef &other) { Assign(other.mObject); return *this; }
-    ~NeighborDataRef() noexcept(false) { Drop(mObject); }
-
-    // Counts the new object, stores it, then releases the old one (in that order: a throwing AddRef leaves the old object in
-    // place); nothing happens for the same pointer.
-    void Assign(void *object)
-    {
-        void *old = mObject;
-        if (object == old) return;
-        Hold(object);
-        mObject = object;
-        Drop(old);
-    }
-    void *Get() const { return mObject; }
-
-private:
-    void Retain() const { Hold(mObject); }
-    static void Hold(void *object);
-    static void Drop(void *object);
-    void *mObject = nullptr;
+    virtual bool Clear() = 0;                                                     // slot 6
+    virtual bool Save() = 0;                                                      // slot 7
+    virtual bool Set(uint32_t id, ifaces::cIGZPropertySetString *data) = 0;       // slot 8
+    virtual bool Remove(uint32_t id) = 0;                                         // slot 9
+    virtual bool IsModified() = 0;                                                // slot 10
+    virtual void SetModified() = 0;                                               // slot 11
+    virtual ifaces::cIGZPropertySetString *Get(uint32_t id) = 0;                  // slot 12
+    virtual uint32_t Count() = 0;                                                 // slot 13
+    virtual uint32_t FirstId() = 0;                                               // slot 14
+    virtual uint32_t NextId(uint32_t id) = 0;                                     // slot 15
+    virtual ifaces::cIGZPropertySetString *CreateData() = 0;                      // slot 16
+    virtual ifaces::cIGZPropertySetString *LoadOrCreate(uint32_t id) = 0;         // slot 17
+    virtual uint32_t GetRefCount() = 0;                                           // slot 18
+    virtual bool ReadFromHolder(cIGZUnknown *holder) = 0;                         // slot 19
+    virtual bool WriteToHolder(cIGZUnknown *holder) = 0;                          // slot 20
+    virtual cIGZPersistResource *GetPersistResource() = 0;                        // slot 21
 };
-static_assert(sizeof(NeighborDataRef) == 4);
 
-// The map the table keeps: id -> data object. MSVC 14.40's std::map, as in the game.
-using NeighborDataMap = std::map<uint32_t, NeighborDataRef>;
-static_assert(sizeof(NeighborDataMap) == 8);
+using NeighborGeneticDataRef = cRZAutoRefCount<ifaces::cIGZPropertySetString>;
 
-class cTSNeighborGeneticDataTable;
+// neighbour id -> data object: MSVC 14.40's std::map, as in the game (node 0x18 bytes; erasing one releases its object).
+using NeighborGeneticDataMap = std::map<uint32_t, NeighborGeneticDataRef>;
+static_assert(sizeof(NeighborGeneticDataMap) == 8);
 
-// The cITSDataContainer face at +4 (only its vtable pointer). The game's two container slots run with `this` at
-// this subobject.
-struct NeighborContainerFace {
-    const void *mVTable; // +0x04 of the table
-
-    // Slot 4, 0x4f1b60 (ret 4): copies the table's data objects into a new table (created by class id 0x2c310f46,
-    // keyed by the container's group) and saves that table into the container's DB segment. AL = result of the save, 0
-    // when the container does not give the id source or the segment. A null container returns 0.
-    uint8_t ExportTo(void *container);
-
-    // Slot 5, 0x4f13b0 (ret 4): loads the table the container's group names (instance 1, else instance 0) from the
-    // persist system and, for every id the container lists, copies that id's data object into this table under the
-    // id the container maps it to. AL = 1 when the table was found and every id mapped, else 0.
-    uint8_t ImportFrom(void *container);
-
-    cTSNeighborGeneticDataTable *Owner() { return reinterpret_cast<cTSNeighborGeneticDataTable *>(reinterpret_cast<char *>(this) - 4); }
-};
-static_assert(sizeof(NeighborContainerFace) == 4);
-
-// The genetic data table of a neighborhood: the data object of every neighbor (sim) id, stored as resources of type
-// 0xebfee33f in the group of the table's own key. Primary interface cITSNeighborGeneticDataTable (also cIGZSerializable /
-// cIGZUnknown) at +0, cITSDataContainer at +4, cIGZPersistResource at +8. The constructor's object is 0x2c bytes.
-// There is no virtual destructor: Release destroys the object itself.
-class cTSNeighborGeneticDataTable {
+class cTSNeighborGeneticDataTable : public cITSNeighborGeneticDataTable, public cITSDataContainer, public cIGZPersistResource {
 public:
-    static constexpr uint32_t kVTable = 0xdcdf6c;
+    static constexpr uint32_t kVTable = 0xdcdf6c; // the game's
     static constexpr uint32_t kContainerVTable = 0xdcdfc8;
     static constexpr uint32_t kPersistVTable = 0xdcdfe4;
-    static constexpr uint32_t kClassId = 0x2c310f46;
+    static constexpr uint32_t kClassId = 0x2c310f46;          // GetGZCLSID, the resource key's type
+    static constexpr uint32_t kIid = 0xec2391bf;              // cITSNeighborGeneticDataTable
     static constexpr uint32_t kDataResourceType = 0xebfee33f; // the type word of the data objects' resource keys
+    static constexpr uint32_t kNoId = 0xffffffff;             // FirstId / NextId: no (more) entry
+    static const void *OwnVTable();                           // ours: the words our constructor stores
+    static const void *OwnContainerVTable();
+    static const void *OwnPersistVTable();
 
-    static cTSNeighborGeneticDataTable *__cdecl Create(); // 0x4f0f30: allocate 0x2c bytes and construct
-    cTSNeighborGeneticDataTable *Construct(); // 0x4f0ac0: install the three vtables, zero the fields, create the empty map
-    uint8_t QueryInterface(uint32_t id, void **out); // 0x4f10c0: ids give this, the container face or the persist face, counted; AL only
-    uint32_t Release(); // 0x4f1660: counts above one are decremented, otherwise the table destroys itself and frees its memory
-    uint8_t Write(void *stream); // 0x4f1950: version 1, count, then each id and its data object saved under the table's key
-    uint8_t Read(void *stream); // 0x4f1130: version, count, then each id's data object is fetched from the persist system and added
-    uint32_t GetGZCLSID(); // 0x4f0fc0: 0x2c310f46
-    uint8_t Clear(); // 0x4f1920: release every data object and empty the map; clears the modified flag; returns 1
-    uint8_t Save(); // 0x4f1860: save the table into the DB segment that holds its key; clears the modified flag
-    uint8_t Set(uint32_t id, void *data); // 0x4f0b80: replace (returns 1) or add (returns 0) the data object of an id; marks modified
-    uint8_t Remove(uint32_t id); // 0x4f16c0: remove an id and release its data object; marks modified when it existed
-    void SetModified(); // 0x4f10b0
-    void *Get(uint32_t id); // 0x4f1000: the id's data object (uncounted) or null
-    uint32_t FirstId(); // 0x4f0fe0: the smallest id, 0xffffffff when empty
-    uint32_t NextId(uint32_t id); // 0x4f1050: the next id after `id`, 0xffffffff when none
-    void *CreateData(); // 0x4f0ea0: a new empty data object from the resource manager (uncounted), null without a manager
-    void *LoadOrCreate(uint32_t id); // 0x4f0d00: the id's data resource from the resource manager (or a new one), stored in the table
-    uint8_t ReadFromHolder(void *holder); // 0x4f1760: Read through the reader the holder offers (0x051b11bd)
-    uint8_t WriteToHolder(void *holder); // 0x4f17e0: Write through the writer the holder offers (0xc51b11cb)
+    static cTSNeighborGeneticDataTable *__cdecl Create(); // 0x4f0f30: the COM factory, a new one, not counted
 
-    const void *mVTable; // +0x00
-    NeighborContainerFace mContainer; // +0x04
-    const void *mPersistVTable; // +0x08
-    uint32_t mRefCount; // +0x0c
-    uint32_t mKey[4]; // +0x10: the table's resource key: type, group, instance, resource (the persist face's slots 3/4 copy it)
-    uint8_t mModified; // +0x20 (the three bytes after it are never written)
-    NeighborDataMap mData; // +0x24: ids -> data objects (head pointer, count)
+    cTSNeighborGeneticDataTable();  // 0x4f0ac0; hook entry: cTSNeighborGeneticDataTableAdapters::Construct
+    ~cTSNeighborGeneticDataTable(); // no game function: Release (0x4f1660) inlines it
+    cTSNeighborGeneticDataTable(const cTSNeighborGeneticDataTable &) = delete;
+    cTSNeighborGeneticDataTable &operator=(const cTSNeighborGeneticDataTable &) = delete;
+
+    // cIGZUnknown (the faces' slots 0-2 are the compiler's adjustor thunks, as in the original)
+    bool QueryInterface(uint32_t riid, void **out) override; // slot 0, 0x4f10c0
+    uint32_t AddRef() override;                              // slot 1, folded 0x15e520
+    uint32_t Release() override;                             // slot 2, 0x4f1660
+
+    // cIGZSerializable
+    bool Write(ifaces::cIGZOStream *stream) override; // slot 3, 0x4f1950: the ids, and each data object as its own resource
+    bool Read(ifaces::cIGZIStream *stream) override;  // slot 4, 0x4f1130: the ids; their data objects from the persist system
+    uint32_t GetGZCLSID() override;                   // slot 5, 0x4f0fc0
+
+    // cITSNeighborGeneticDataTable
+    bool Clear() override; // slot 6, 0x4f1920: releases every data object; not modified any more; true
+    bool Save() override;  // slot 7, 0x4f1860: into the database segment that holds the table's key
+    bool Set(uint32_t id, ifaces::cIGZPropertySetString *data) override; // slot 8, 0x4f0b80: true if replaced, false if added
+    bool Remove(uint32_t id) override;                                   // slot 9, 0x4f16c0: true if there was one
+    bool IsModified() override;                                          // slot 10, folded 0x46a260
+    void SetModified() override;                                         // slot 11, 0x4f10b0
+    ifaces::cIGZPropertySetString *Get(uint32_t id) override;            // slot 12, 0x4f1000: not counted, or null
+    uint32_t Count() override;                                           // slot 13, folded 0x15f390
+    uint32_t FirstId() override;                                         // slot 14, 0x4f0fe0: the smallest id, or kNoId
+    uint32_t NextId(uint32_t id) override;                               // slot 15, 0x4f1050: the one after `id`, or kNoId
+    ifaces::cIGZPropertySetString *CreateData() override;                // slot 16, 0x4f0ea0: a new empty one, owned by its cache
+    ifaces::cIGZPropertySetString *LoadOrCreate(uint32_t id) override;   // slot 17, 0x4f0d00: the saved one or a new one, stored
+    uint32_t GetRefCount() override;                                     // slot 18, folded 0x145770 (+8 slot 11: thunk 0x4f1099)
+    bool ReadFromHolder(cIGZUnknown *holder) override;                   // slot 19, 0x4f1760: Read from its stream reader
+    bool WriteToHolder(cIGZUnknown *holder) override;                    // slot 20, 0x4f17e0: Write to its stream writer
+    cIGZPersistResource *GetPersistResource() override;                  // slot 21, folded 0x3a4f40
+
+    // cITSDataContainer (+4)
+    bool CollectReferenced(ifaces::cITSDataImportExportContext *context) override; // slot 3, folded 0x18a7a0: false
+    bool Export(ifaces::cITSDataImportExportContext *context) override;            // slot 4, 0x4f1b60
+    bool Import(ifaces::cITSDataImportExportContext *context) override;            // slot 5, 0x4f13b0
+
+    // cIGZPersistResource (+8; all folded with the other persist resources)
+    cGZPersistResourceKey GetKey() override;                // slot 3, folded 0x1ebbd0
+    bool SetKey(const cGZPersistResourceKey &key) override; // slot 4, folded 0x1eec50
+    uint32_t GetType() override;                            // slot 5, folded 0x46390
+    uint32_t GetGroup() override;                           // slot 6, folded 0x145770
+    uint32_t GetInstance() override;                        // slot 7, folded 0x149cf0
+    bool SetType(uint32_t type) override;                   // slot 8, folded 0x1eefc0
+    bool SetGroup(uint32_t group) override;                 // slot 9, folded 0x1eeb70
+    bool SetInstance(uint32_t instance) override;           // slot 10, folded 0x1eec40
+
+    uint32_t mRefCount;          // +0x0c
+    cGZPersistResourceKey mKey;  // +0x10 {kClassId, group, instance, 0}; zero after construction
+    bool mModified;              // +0x20 set by Set, Remove and SetModified; cleared by Save and Clear
+    NeighborGeneticDataMap mData; // +0x24
 
 private:
-    void Destroy() noexcept;
+    cGZPersistResourceKey DataKey(uint32_t id) const { return {kDataResourceType, mKey.group, id, 0}; }
 };
 static_assert(sizeof(cTSNeighborGeneticDataTable) == 0x2c);
-static_assert(offsetof(cTSNeighborGeneticDataTable, mContainer) == 0x04);
-static_assert(offsetof(cTSNeighborGeneticDataTable, mPersistVTable) == 0x08);
 static_assert(offsetof(cTSNeighborGeneticDataTable, mRefCount) == 0x0c);
 static_assert(offsetof(cTSNeighborGeneticDataTable, mKey) == 0x10);
 static_assert(offsetof(cTSNeighborGeneticDataTable, mModified) == 0x20);
 static_assert(offsetof(cTSNeighborGeneticDataTable, mData) == 0x24);
+
+// The RVA hooks' entry points where the game calls an old function directly (src/hook/tables/cTSNeighborGeneticDataTable.cpp).
+struct cTSNeighborGeneticDataTableAdapters {
+    using Self = cTSNeighborGeneticDataTable;
+    static Self *__fastcall Construct(void *memory, void *);
+    static uint32_t __fastcall GetGZCLSID(cIGZSerializable *face, void *);
+};
+
+// The compiler's vtables of the class, as plain symbols.
+extern "C" const uint8_t ts2_cTSNeighborGeneticDataTable_vftable;
+extern "C" const uint8_t ts2_cTSNeighborGeneticDataTable_container_vftable;
+extern "C" const uint8_t ts2_cTSNeighborGeneticDataTable_persist_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cTSNeighborGeneticDataTable_vftable=??_7cTSNeighborGeneticDataTable@@6BcITSNeighborGeneticDataTable@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSNeighborGeneticDataTable_container_vftable=??_7cTSNeighborGeneticDataTable@@6BcITSDataContainer@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSNeighborGeneticDataTable_persist_vftable=??_7cTSNeighborGeneticDataTable@@6BcIGZPersistResource@@@")
+inline const void *cTSNeighborGeneticDataTable::OwnVTable() { return &ts2_cTSNeighborGeneticDataTable_vftable; }
+inline const void *cTSNeighborGeneticDataTable::OwnContainerVTable() { return &ts2_cTSNeighborGeneticDataTable_container_vftable; }
+inline const void *cTSNeighborGeneticDataTable::OwnPersistVTable() { return &ts2_cTSNeighborGeneticDataTable_persist_vftable; }

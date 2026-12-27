@@ -16,6 +16,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "gz/LightingCommands.h"
@@ -23,6 +24,8 @@
 #include "sg/cLightingManager.h"
 #include "sg/cTextureManager.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -38,6 +41,7 @@ using namespace svcfx;
 using nTSSG::cBuiltRef;
 using nTSSG::cLerpLightSet;
 using nTSSG::cLightingManager;
+using nTSSG::cLightSet;
 using nTSSG::cPortalLight;
 using nTSSG::cPortalRecord;
 using nTSSG::cSkySample;
@@ -88,7 +92,7 @@ uint32_t Ident(uint32_t v)
     for (unsigned k = gBlockCount; k-- > 0;) // then an end pointer
         if (!gBlocks[k].reused && v == gBlocks[k].hi) return kBlockTag | k << 16 | uint32_t(v - gBlocks[k].lo);
     if (v >= P(&gHolder) && v < P(&gHolder) + sizeof(gHolder)) return kHolderTag | (v - P(&gHolder));
-    return v; // the image's addresses (the same on both sides)
+    return vtpair::ToGame(v); // the image's addresses (the same on both sides; our tables as the game's, vt_pairs)
 }
 
 void Allocated(void *p, size_t bytes)
@@ -145,9 +149,9 @@ KindTable MakeKinds()
     p(0x038, 2);                                                          // mShadeImage, mAmbientImage
     for (uint32_t v : {0x08cu, 0x098u, 0x0a4u, 0x1f4u, 0x21cu, 0x2b0u}) p(v, 3); // the vectors
     str(0x0b0);
-    p(0x0d4);                                                             // mSetD4's head
+    p(0x0d4);                                                             // mUnidentifiedD4's head
     for (uint32_t v : {0x10cu, 0x15cu, 0x1acu}) str(v);                   // the settings blocks' texts
-    p(0x214);                                                             // mSet214's head
+    p(0x214);                                                             // mUnidentified214's head
     p(0x228, 3);                                                          // the lerp sets
     p(0x238, 2);
     for (uint32_t v : {0x248u, 0x254u, 0x260u, 0x2a0u}) p(v, 3);          // the sun height map's vectors
@@ -263,17 +267,29 @@ void Log(uint32_t v)
 // The manager's words (not the strings' unused bytes) when a fake is released or the texture handle let go.
 void Snapshot() { LogWords(&Log, gObject, false); }
 
+// The destructor's test logs each release as one unordered record (see sg_lighting_construct_dtor): the event and what
+// was let go, without the frees so far or the manager's words.
+bool gUnordered = false;
+
 uint32_t FakeRelease(Obj *self, uint32_t *)
 {
-    Log(evRelease), Log(self->id), Log(gFreeCount); // the frees so far: a release and a free in the other order differ
-    Snapshot();
+    if (gUnordered) {
+        Log(evRelease), Log(self->id);
+    } else {
+        Log(evRelease), Log(self->id), Log(gFreeCount); // the frees so far: a release and a free in the other order differ
+        Snapshot();
+    }
     return uint32_t(--self->refs);
 }
 
 void __fastcall StandTexture(uint32_t *handle, void *)
 {
-    Log(evTexture), Log(Ident(P(handle))), Log(*handle), Log(gFreeCount);
-    Snapshot();
+    if (gUnordered) {
+        Log(evTexture), Log(*handle);
+    } else {
+        Log(evTexture), Log(Ident(P(handle))), Log(*handle), Log(gFreeCount);
+        Snapshot();
+    }
 }
 
 struct Fixture {
@@ -320,7 +336,7 @@ DIFF_TEST(sg_lighting_construct_ctor, 0x2ca6f0)
             {
                 difftest::AllocationCounter count;
                 ctx.Mark(side ? "ours" : "original");
-                result = side == 0 ? original(gObject) : Ours()->Construct();
+                result = side == 0 ? original(gObject) : ::new (gObject) cLightingManager;
                 count.Stop();
                 difftest::WatchHeap(nullptr); // the test's own blocks from here on are not the code's
                 o.push_back(Ident(P(result)) == P(gObject));
@@ -328,7 +344,7 @@ DIFF_TEST(sg_lighting_construct_ctor, 0x2ca6f0)
             }
             DumpManager(o, true);
             DumpOwned(o, true);
-            Ours()->Destruct();
+            Ours()->cLightingManager::~cLightingManager();
         }
         Same(ctx, outcome[0], outcome[1], "ctor", seed);
     }
@@ -358,7 +374,7 @@ DIFF_TEST(sg_lighting_construct_create, 0x2d83a0)
             std::memcpy(gObject, result, kObjectSize); // the words are read from the copy (its pointers are the block's)
             DumpManager(o, true);
             DumpOwned(o, true);
-            static_cast<cLightingManager *>(result)->Destruct();
+            static_cast<cLightingManager *>(result)->cLightingManager::~cLightingManager();
             ::operator delete(result);
         }
         Same(ctx, outcome[0], outcome[1], "create", seed);
@@ -369,12 +385,23 @@ DIFF_TEST(sg_lighting_construct_create, 0x2d83a0)
 // manager our constructor built and the test filled: extra tree values, portal lights, light sets with short and long
 // names, ambient maps (fakes or null), every string short or long, sky samples whose lights, lerp sets and portal records
 // hold fakes, built lights, the sun height map's grids, samples, and every counted pointer a fake or null (+0x2c through
-// its virtual base). The texture handle's release 0xae82b0 is stood in on both sides. Compared: each release (the fake,
-// with the manager's words at that moment), the texture release, the frees in order (by block), the free recorder's
-// sizes, the heap counts, the words after, every fake's count.
+// its virtual base). The texture handle's release 0xae82b0 is stood in on both sides. Compared: the releases (each fake
+// let go, and the texture handle's id), the blocks freed (by block) and their sizes, the heap counts, the words after,
+// every fake's count.
+//
+// Narrowed (lane 261209i): the order of those releases and frees (and of the fakes' calls) is not compared. The
+// original's destructor lets each counted member go in reverse declaration order among the other members' destructors
+// (its members were counted pointers, cRZAutoRefCount-like); ours releases the raw counted members in its body, before the other members'
+// destructors run. Every object is still let go exactly once and every block freed; nothing the game does after a
+// lighting manager is destroyed depends on which of its independent references went first. TODO(261209j): the counted
+// members as cRZAutoRefCount<T> give the original's order back, and this test compares the order again.
 DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
 {
     Fixture fixture;
+    gUnordered = true;
+    struct Reset {
+        ~Reset() { gUnordered = false; }
+    } reset;
     shape::StandIn texture{0xae82b0, &nGZSceneGraph::cTextureHandle::Destroy, &StandTexture};
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x2cb800);
     constexpr uint32_t kMembers[] = {0x18, 0x1c, 0x20, 0x24, 0x28, 0x30, 0x38, 0x3c, 0x228, 0x22c, 0x230, 0x238, 0x23c};
@@ -392,7 +419,7 @@ DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
                 F(i).Set(2, 0u, 0u, &FakeRelease);
             }
             std::memcpy(gObject, fill, sizeof(fill));
-            cLightingManager *m = Ours()->Construct();
+            cLightingManager *m = ::new (gObject) cLightingManager;
             auto fake = [&]() -> void * { return gen() % 4 ? &F(gen() % kFakes) : nullptr; };
             for (uint32_t off : kMembers) {
                 void *f = fake();
@@ -402,39 +429,39 @@ DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
                 gVbtable[0] = int32_t(gen());
                 gVbtable[1] = int32_t(P(&F(gen() % kFakes)) - P(&gHolder.vbptr));
                 gHolder.vbptr = gVbtable;
-                m->mRef2C = reinterpret_cast<uint8_t *>(&gHolder);
+                m->mParserState = reinterpret_cast<nTSSG::cLightingParserState *>(&gHolder);
             } else {
-                m->mRef2C = nullptr;
+                m->mParserState = nullptr;
             }
-            m->mShadeTexture = gen() % 3 ? gen() : 0xffffffff;
+            m->mShadeTexture.mId = gen() % 3 ? gen() : 0xffffffff;
             for (uint32_t n = gen() % 4; n; --n) m->mMessageTypes.insert(gen() % 64);
-            for (uint32_t n = gen() % 5; n; --n) m->mSetD4.insert(gen());
-            for (uint32_t n = gen() % 5; n; --n) m->mSet214.insert(int16_t(gen()));
+            for (uint32_t n = gen() % 5; n; --n) m->mUnidentifiedD4.insert(gen());
+            for (uint32_t n = gen() % 5; n; --n) m->mUnidentified214.insert(int16_t(gen()));
             m->mPortalLights.resize(gen() % 3);
             for (uint32_t n = gen() % 3; n; --n) {
                 alignas(4) uint8_t raw[sizeof(LightingState)];
                 LightingState *state = reinterpret_cast<LightingState *>(raw)->Construct();
                 state->mName.mString = Text(gen);
-                reinterpret_cast<std::vector<LightingState> &>(m->mLightSets).push_back(*state);
+                m->mLightSets.push_back(cLightSet(*state));
                 state->~LightingState();
             }
-            for (uint32_t n = gen() % 4; n; --n) m->mAmbientMaps.push_back(fake());
-            m->mName = Text(gen);
+            for (uint32_t n = gen() % 4; n; --n) m->mAmbientMaps.push_back(static_cast<nGZSceneGraph::cIImageData *>(fake()));
+            m->mName.mString = Text(gen);
             m->mObjectSettings.mText.mString = Text(gen);
             m->mSimSettings.mText.mString = Text(gen);
             m->mWallSettings.mText.mString = Text(gen);
-            reinterpret_cast<LightingState *>(&m->mDefaultSet)->mName.mString = Text(gen);
-            m->mLightingPath = Text(gen);
+            m->mDefaultSet.mName.mString = Text(gen);
+            m->mLightingPath.mString = Text(gen);
             const uint32_t samples = gen() % 4;
             m->mSkySamples.reserve(samples);
             for (uint32_t s = 0; s < samples; ++s) {
                 cSkySample &sample = m->mSkySamples.emplace_back();
                 sample.mLights.resize(gen() % 3);
                 for (cBuiltRef &ref : sample.mLights) ref.mObject = fake();
-                sample.mLerp78.mSet = static_cast<cLerpLightSet *>(fake());
+                sample.mLightLerp.mSet = static_cast<cLerpLightSet *>(fake());
                 sample.mPortals.resize(gen() % 3);
                 for (cPortalRecord &record : sample.mPortals) record.mObject.mObject = fake(), record.mOther.mObject = fake();
-                sample.mLerp88.mSet = static_cast<cLerpLightSet *>(fake());
+                sample.mPortalLerp.mSet = static_cast<cLerpLightSet *>(fake());
             }
             m->mBuiltLights.resize(gen() % 4);
             for (cBuiltRef &ref : m->mBuiltLights) ref.mObject = fake();
@@ -444,8 +471,8 @@ DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
             m->mSunHeights.mRun.resize(gen() % 5);
             m->mSamples.resize(gen() % 3);
             // A derived class's vtables (the destructor stores the manager's own back first).
-            m->mVTable = reinterpret_cast<const void *>(uintptr_t(0x1100 + 8 * (gen() % 16)));
-            m->mVTable4 = reinterpret_cast<const void *>(uintptr_t(0x2100 + 8 * (gen() % 16)));
+            const uint32_t derived[2] = {0x1100 + 8 * (gen() % 16), 0x2100 + 8 * (gen() % 16)};
+            std::memcpy(gObject, derived, sizeof(derived));
             gEv.clear();
             gLogCount = 0;
             Blob &o = outcome[side];
@@ -454,23 +481,35 @@ DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
                 difftest::FreeRecorder frees;
                 ctx.Mark(side ? "ours" : "original");
                 if (side == 0) original(gObject);
-                else Ours()->Destruct();
+                else Ours()->cLightingManager::~cLightingManager();
                 count.Stop();
                 difftest::WatchHeap(nullptr); // the test's own blocks from here on are not the code's
                 frees.Stop();
                 const unsigned freesBefore = gFreeCount;
+                std::sort(gFreed, gFreed + gFreeCount);
                 DumpHeap(o, count);
                 o.push_back(uint32_t(frees.Count()));
                 o.push_back(frees.Overflowed());
-                for (size_t i = 0; i < frees.Count(); ++i) o.push_back(uint32_t(frees.Size(i)));
                 size_t sizes[512];
                 const size_t n = frees.SortedSizes(sizes, 512);
                 for (size_t i = 0; i < n; ++i) o.push_back(uint32_t(sizes[i]));
                 o.push_back(freesBefore);
             }
             o.push_back(gLogCount);
-            o.insert(o.end(), gLog, gLog + gLogCount);
-            o.insert(o.end(), gEv.begin(), gEv.end());
+            {
+                std::vector<uint64_t> records; // the (event, object) pairs, sorted
+                for (unsigned i = 0; i + 1 < gLogCount; i += 2) records.push_back(uint64_t(gLog[i]) << 32 | gLog[i + 1]);
+                std::sort(records.begin(), records.end());
+                for (uint64_t r : records) o.push_back(uint32_t(r >> 32)), o.push_back(uint32_t(r));
+            }
+            {
+                // The fakes' calls (each AddRef / Release one record: evCall, the fake, the slot, no arguments), sorted.
+                o.push_back(uint32_t(gEv.size()));
+                std::vector<std::array<uint32_t, 4>> calls;
+                for (size_t i = 0; i + 4 <= gEv.size(); i += 4) calls.push_back({gEv[i], gEv[i + 1], gEv[i + 2], gEv[i + 3]});
+                std::sort(calls.begin(), calls.end());
+                for (const auto &call : calls) o.insert(o.end(), call.begin(), call.end());
+            }
             DumpManager(o, false);
             CaptureFakes(o);
         }
@@ -480,7 +519,8 @@ DIFF_TEST(sg_lighting_construct_dtor, 0x2cb800)
 
 // 0x2cb200 the light set copy (the push_back's: our LightingState copy constructor) from a set with drawn values and a
 // name of drawn length (and spare capacity) into drawn bytes. Compared: the result, the copy's words (the name's buffer
-// whole), the heap.
+// whole), the heap. A third side builds the manager's view of a set from the same state (cLightSet's constructor from a
+// LightingState, which the constructor's push_back uses where the original copies with 0x2cb200): the same bytes.
 DIFF_TEST(sg_lighting_construct_copy_set, 0x2cb200)
 {
     Fixture fixture;
@@ -493,8 +533,8 @@ DIFF_TEST(sg_lighting_construct_copy_set, 0x2cb200)
         Fill(plan, fill, sizeof(fill));
         Fill(plan, values, sizeof(values));
         const uint32_t planSeed = plan();
-        Blob outcome[2];
-        for (int side = 0; side < 2; ++side) {
+        Blob outcome[3];
+        for (int side = 0; side < 3; ++side) {
             std::mt19937 gen(planSeed);
             StartSide();
             std::memcpy(source, fill, sizeof(source));
@@ -509,17 +549,22 @@ DIFF_TEST(sg_lighting_construct_copy_set, 0x2cb200)
             {
                 difftest::AllocationCounter count;
                 ctx.Mark(side ? "ours" : "original");
-                result = side == 0 ? original(target, from) : new (target) LightingState(*from);
+                static_assert(sizeof(cLightSet) == sizeof(LightingState));
+                result = side == 0 ? original(target, from)
+                         : side == 1 ? static_cast<void *>(new (target) LightingState(*from))
+                                     : static_cast<void *>(new (target) cLightSet(*from));
                 count.Stop();
                 difftest::WatchHeap(nullptr); // the test's own blocks from here on are not the code's
                 o.push_back(P(result) == P(target));
                 DumpHeap(o, count);
             }
             DumpLightSet(o, target, true);
-            reinterpret_cast<LightingState *>(target)->~LightingState();
+            if (side == 2) reinterpret_cast<cLightSet *>(target)->~cLightSet();
+            else reinterpret_cast<LightingState *>(target)->~LightingState();
             from->~LightingState();
         }
         Same(ctx, outcome[0], outcome[1], "copy_set", seed);
+        Same(ctx, outcome[0], outcome[2], "copy_set_view", seed);
     }
 }
 

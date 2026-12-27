@@ -20,9 +20,9 @@
 // Stand-ins on both sides: GroundHeightAt 0x7e4680 (a height per level rising 3 a level from -5 to 6, some levels
 // raised or lowered, 0 from 7 up, -1e30 from -6 down, NaN now and then), WithLevelOfGround 0x7ddd90, the half-space
 // light's constructor 0x3c7de0 (frees the block, returns a pool object whose +0x2c is a fake light that logs its name),
-// the framework getter 0x1ae18d (slot 3 hands out pool nodes), cRZString::Sprintf 0x1ad6f7, and the two original-only
-// callees 0x7e37b0 (the wall-side object: a pool object or null) and 0x7f2340 (a side's room: 0..9 with junk upper
-// bytes; in half the cases the tag side's room is sometimes 0x7fff, 0x8000, 0x8001, 0xa5c3 or 0xffff, while the sample
+// the framework getter 0x1ae18d (slot 3 hands out pool nodes), cRZString::Sprintf 0x1ad6f7, and the two
+// callees (ours and the image's) 0x7e37b0 (the wall-side object: a pool object or null) and 0x7f2340 (a side's room:
+// 0..9 with junk upper bytes; in half the cases the tag side's room is sometimes 0x7fff, 0x8000, 0x8001, 0xa5c3 or 0xffff, while the sample
 // side's stays 0..9: a sample room of 0x8000 and up is the ORIGINAL-BUG of src and never drawn; see StandSideRoom). In
 // 0x2d50f0's test AddRoomPortal is stood in too (it logs the portal and both sides). The wall-side objects log AddRef /
 // Release and slot 9 (writes a drawn portal or null). EdgeNormal, SegmentToQuadrants, the rigid-transform helpers,
@@ -36,6 +36,7 @@
 // the up vector 0xffd918, the zero vector, the grey, the portal light colour 0x100e4fc; drawn and restored after the
 // test) and the heap blocks each side made; at the x87's 53-bit and 24-bit precision.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "sg_lighting_fakes.h"
 
@@ -44,11 +45,13 @@
 #include "misc/SmallVirtuals.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
+#include "gz/cFloatEvents.h"
 #include "sg/cLightingManager.h"
 #include "sg/nTSSGLights.h"
 #include "world/WorldHeights.h"
 #include "world/WorldTileMath.h"
 #include "world/cWorldDB.h"
+#include "world/WorldStructureQueries.h"
 
 #include <cmath>
 #include <cstdarg>
@@ -183,11 +186,22 @@ uint32_t Id(const void *p)
     return 0xbad00000u | (P(p) & 0xfffff);
 }
 
+// The first word of an object: its vtable.
+uint32_t FirstWord(const void *object)
+{
+    uint32_t word;
+    std::memcpy(&word, object, sizeof word);
+    return word;
+}
+
 uint32_t EventKind(const void *event)
 {
     const uint32_t vt = *static_cast<const uint32_t *>(event);
-    if (vt == P(GameAddress<const void>(0xdb07f4))) return 1;
-    if (vt == P(GameAddress<const void>(0xdb5e70))) return 2;
+    // The original's events, or ours (the code under test makes real nGZEvent events).
+    const nGZEvent::cFloatEvent ourFloat(0.0f);
+    const nGZEvent::cVector3fEvent ourVector(0.0f, 0.0f, 0.0f);
+    if (vt == P(GameAddress<const void>(0xdb07f4)) || vt == FirstWord(&ourFloat)) return 1;
+    if (vt == P(GameAddress<const void>(0xdb5e70)) || vt == FirstWord(&ourVector)) return 2;
     return 0xbad;
 }
 constexpr uint32_t kAttrOne = 0xe9d24d51, kAttrColor = 0x29de3049, kAttrValue = 0x49e37821;
@@ -264,7 +278,7 @@ void *__fastcall ExtBaseClone(uint8_t *base, void *)
 void __fastcall PortalRange(FakePortal *self, void *, void **range, uint32_t a, const uint32_t *filter)
 {
     L(0x302c), L(Id(self)), L(a);
-    L(filter[0] == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable))), L(filter[1]),
+    L(vtpair::ToGame(filter[0]) == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable))), L(filter[1]),
         L(filter[2]);
     gIters[0].portal = self, gIters[0].pos = 0;
     range[0] = &gIters[0];
@@ -382,7 +396,7 @@ int32_t *__cdecl StandLevel(int32_t *out, const float *in)
     return out;
 }
 
-// 0x7e37b0 and 0x7f2340 (original-only)
+// 0x7e37b0 and 0x7f2340 (stood in on both sides)
 uint32_t gSideSalt, gSideCalls;
 void *__cdecl StandSideObject(const float *side)
 {
@@ -503,7 +517,9 @@ void DrawGlobals(std::mt19937 &gen)
     float *const grey = GameAddress<float>(kGrey);
     for (int k = 0; k < 3; ++k) grey[k] = gen() % 4 ? 1.0f : Wide(gen, 1.0f);
     float *const color = GameAddress<float>(kLightColor);
-    for (int k = 0; k < 3; ++k) color[k] = gen() % 4 ? 1.0f : Wide(gen, 1.0f);
+    // The portal light's colour is a literal in our source (the game's as-loaded 1, 1, 1): fixed on both sides, a
+    // documented narrowing (notes/feedback/261209j.md).
+    for (int k = 0; k < 3; ++k) color[k] = 1.0f;
 }
 
 // ---- the drawn world ----
@@ -649,8 +665,8 @@ World Draw(uint32_t seed, int mode)
         const uint32_t lights = gen() % 3;
         s.mLights.resize(lights);
         for (auto &l : s.mLights) l.mObject = &gNodes[gen() % kNodes];
-        s.mLerp78.mSet = gen() % 3 ? reinterpret_cast<nTSSG::cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
-        s.mLerp88.mSet = gen() % 3 ? reinterpret_cast<nTSSG::cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
+        s.mLightLerp.mSet = gen() % 3 ? reinterpret_cast<nTSSG::cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
+        s.mPortalLerp.mSet = gen() % 3 ? reinterpret_cast<nTSSG::cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
         const uint32_t records = gen() % 4;
         s.mPortals.reserve(records + (gen() % 2 ? gen() % 3 : 0));
         s.mPortals.resize(records);
@@ -671,8 +687,8 @@ void AppendRecord(Blob &o, const cPortalRecord &r)
     // the padding: neither the constructor nor the copy writes it (copies are member by member)
     std::memset(e + 0x0a, 0, 2);
     std::memset(e + 0x3d, 0, 3);
-    std::memset(e + 0x60 + offsetof(cPortalLight, mPad25), 0, 3);
-    std::memset(e + 0x60 + offsetof(cPortalLight, mPad6A), 0, 2);
+    std::memset(e + 0x60 + offsetof(cPortalLight, mDirectional) + 1, 0, 3);
+    std::memset(e + 0x60 + offsetof(cPortalLight, mReachedLevel) + 2, 0, 2);
     o.push_back(Id(r.mObject.mObject)), o.push_back(Id(r.mOther.mObject));
     for (uint32_t k = 8; k < sizeof e; k += 4) o.push_back(Word<uint32_t>(e, k));
 }
@@ -692,7 +708,7 @@ Blob Snapshot(const Globals &globals, long long blocks, long long bytes)
         for (uint32_t k = 0; k < 0x6c; k += 4) o.push_back(Word<uint32_t>(raw, k));
         o.push_back(uint32_t(s.mLights.size())), o.push_back(uint32_t(s.mLights.capacity()));
         for (const auto &l : s.mLights) o.push_back(Id(l.mObject));
-        o.push_back(Id(s.mLerp78.mSet)), o.push_back(Id(s.mLerp88.mSet));
+        o.push_back(Id(s.mLightLerp.mSet)), o.push_back(Id(s.mPortalLerp.mSet));
         o.push_back(uint32_t(s.mPortals.size())), o.push_back(uint32_t(s.mPortals.capacity()));
         for (const cPortalRecord &r : s.mPortals) AppendRecord(o, r);
     }
@@ -713,10 +729,10 @@ struct Stands {
     shape::StandIn ground{0x7e4680, &worldheights::GroundHeightAt, &StandGround};
     shape::StandIn level{0x7ddd90, &worldheights::WithLevelOfGround, &StandLevel};
     shape::StandIn halfspace{0x3c7de0, &cHalfspacePointLight_Constructor, &MakeHalfspace};
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
-    shape::StandIn sprintf{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
-    shape::CodePatch sideObject{0x7e37b0u, reinterpret_cast<const void *>(&StandSideObject)};
-    shape::CodePatch sideRoom{0x7f2340u, reinterpret_cast<const void *>(&StandSideRoom)};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
+    shape::StandIn sprintf{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
+    shape::StandIn sideObject{0x7e37b0u, &worldstructure::WallSideObject, &StandSideObject};
+    shape::StandIn sideRoom{0x7f2340u, &worldstructure::RoomBehindWall, &StandSideRoom};
 };
 
 struct Scope {

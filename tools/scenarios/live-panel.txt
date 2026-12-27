@@ -1,0 +1,21 @@
+# Live mode's control panel on an occupied lot (lot 10, household FAMI 0x8), for comparing UI pictures between the
+# reference and our build: the load-states flow (whenstate, aftertime), the tutorial's four Continue clicks and "No" on
+# game tips, then pictures. The lot stays paused. Run: scenario.ps1 @live-panel -ResetUserData -Quiet [-Reference]
+start; wait:5
+ctl:whenstate menu aftertime 2000 click 1004 660     # Belladonna Cove thumbnail
+ctl:whenstate menu aftertime 8000 click 1216 1022    # Play
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 2000 click 1272 858    # OK on the notice
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 10000 click 1280 962   # close the welcome album
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 loadlot 10
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 6000 click 2376 116     # Continue, tutorial steps 1-4
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 8000 click 2376 116
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 10000 click 2376 116
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 12000 click 2376 116
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 14000 click 1346 766    # No on "enable Game Tips?"
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 17000 frameshot live-panel
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 18000 click 802 1248     # the career tab (the desk icon in the panel's tab column)
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 21000 frameshot live-career
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftertime 22000 mark panel-shot
+until:control: mark panel-shot,600
+wait:3
+stop

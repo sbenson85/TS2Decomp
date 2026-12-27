@@ -5,6 +5,7 @@
 // flag (+0x2c) and a command table (+0x30) built by the original's own constructor and insert. The
 // blocks, the commands and the line are fakes that record their calls.
 #include "command_parser_env.h"
+#include "gz/cBaseParser.h"
 
 #include <windows.h>
 
@@ -113,7 +114,7 @@ void BuildStateTable(difftest::Context &ctx, uint8_t *state, const std::vector<s
     alignas(8) uint8_t scratch[0x50];
     ctor(scratch);
     auto *block = reinterpret_cast<cp::cBlockCommandBase *>(scratch);
-    block->mNames.Destruct(); // the pool is not needed: keys belong to the test
+    std::destroy_at(&block->mNames); // the pool is not needed: keys belong to the test
     std::memcpy(state + 0x30, &block->mCommands, sizeof(CommandTable));
     auto *table = reinterpret_cast<CommandTable *>(state + 0x30);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -186,7 +187,7 @@ DIFF_TEST(CommandParser_NextToken, 0xaf6b80)
     }
 }
 
-DIFF_TEST(cParserState_FindCommand, 0xaff340)
+DIFF_TEST(cBaseParser_FindCommand, 0xaff340)
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *, const char *, uint32_t)>(0xaff340);
     std::mt19937 gen(0xaff340);
@@ -220,11 +221,11 @@ DIFF_TEST(cParserState_FindCommand, 0xaff340)
             static const char *const probes[] = {"alpha", "ALPHA", "beta", "BETA", "gamma", "Delta", "delta", "nothing", ""};
             std::string name = gen() % 7 == 0 ? std::string(0x70 + gen() % 0x20, 'a') : std::string(probes[gen() % 9]);
             Differential(
-                ctx, "cParserState::FindCommand", {{state, sizeof(state)}},
+                ctx, "cBaseParser::FindCommand", {{state, sizeof(state)}},
                 [&]() { return RunGuarded([&]() -> uint32_t { return reinterpret_cast<uint32_t>(orig(state, name.c_str(), static_cast<uint32_t>(name.size()))); }); },
                 [&]() {
                     return RunGuarded([&]() -> uint32_t {
-                        return reinterpret_cast<uint32_t>(reinterpret_cast<cp::cParserState *>(state)->FindCommand(name.c_str(), static_cast<uint32_t>(name.size())));
+                        return reinterpret_cast<uint32_t>(reinterpret_cast<cp::cBaseParser *>(state)->FindCommand(name.c_str(), static_cast<uint32_t>(name.size())));
                     });
                 });
         }
@@ -280,7 +281,7 @@ DIFF_TEST(cIfCommand_HandleLine, 0xb03a20)
             Differential(
                 ctx, "cIfCommand::HandleLine", {{state, sizeof(state)}, {command, sizeof(command)}},
                 [&]() { return RunGuarded([&]() -> uint32_t { return orig(command, &line, junk) & 0xff; }); },
-                [&]() { return RunGuarded([&]() -> uint32_t { return reinterpret_cast<cp::cIfCommand *>(command)->HandleLine(&line, junk) ? 1 : 0; }); });
+                [&]() { return RunGuarded([&]() -> uint32_t { return reinterpret_cast<cp::cIfCommand *>(command)->cIfCommand::HandleLine(reinterpret_cast<cIGZString *>(&line), junk) ? 1 : 0; }); });
         }
         FreeStateTable(state);
     }

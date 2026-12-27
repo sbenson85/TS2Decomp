@@ -24,7 +24,7 @@ cIArrayAttributeEntryIterator *cNullArrayAttributeEntryIterator::Clone() { retur
 
 bool cNullArrayAttributeEntryIterator::IsEqual(const cIArrayAttributeEntryIterator *) { return true; }
 
-cArrayAttributeEntryName cNullArrayAttributeEntryIterator::Get() { return {0, 0}; }
+cArrayAttributeEntryName cNullArrayAttributeEntryIterator::Get() { return {nullptr, nullptr}; }
 
 void cNullArrayAttributeEntryIterator::Next() {}
 
@@ -34,8 +34,7 @@ void cNullArrayAttributeEntryIterator::Advance(int32_t) {}
 
 cArrayAttributeEntryName cNullArrayAttributeEntryIterator::At(int32_t) { return Get(); }
 
-cArrayAttributeEntryRange *__fastcall MakeEmptyAttributeEntryRange(void *, void *, cArrayAttributeEntryRange *out,
-                                                                   uint32_t)
+cArrayAttributeEntryRange *cNullArrayAttributeEntryIterator::MakeEmptyRange(cArrayAttributeEntryRange *out)
 {
     cNullArrayAttributeEntryIterator *const end = new cNullArrayAttributeEntryIterator;
     cNullArrayAttributeEntryIterator *const begin = new cNullArrayAttributeEntryIterator;
@@ -46,6 +45,13 @@ cArrayAttributeEntryRange *__fastcall MakeEmptyAttributeEntryRange(void *, void 
     out->mEnd = end;
     end->AddRef();
     return out;
+}
+
+cArrayAttributeEntryRange *__fastcall MakeEmptyAttributeEntryRange(void *, void *edx, cArrayAttributeEntryRange *out,
+                                                                   uint32_t)
+{
+    (void)edx;
+    return cNullArrayAttributeEntryIterator::MakeEmptyRange(out);
 }
 
 } // namespace nGZSceneGraph

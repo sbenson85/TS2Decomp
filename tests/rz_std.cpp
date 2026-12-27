@@ -233,7 +233,7 @@ void *gLockVTable[3];
 
 int32_t __fastcall FakeAssertSlot(cRZStd *self, void *, const char *text)
 {
-    Log("slot1 %u [%s]", self->mSecond, text);
+    Log("slot1 %u [%s]", self->mLine, text);
     return gS.assertAnswer;
 }
 void *gStdVTable[3];
@@ -523,9 +523,10 @@ void ForceLogServiceTakes()
 
 void FillStd(cRZStd &s, std::mt19937 &rng, const char *file)
 {
-    s.mVTable = gStdVTable;
-    s.mFirst = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(file));
-    s.mSecond = rng() % 5000;
+    void *const table = gStdVTable; // the fake table on both sides: slot 1 (Assert) is FakeAssertSlot
+    std::memcpy(&s, &table, sizeof(table));
+    s.mFile = file;
+    s.mLine = rng() % 5000;
     s.mFlags = rng() & 0xff;
 }
 
@@ -545,9 +546,9 @@ DIFF_TEST(RZStd_Assert, kAssert)
         const char *file = rng() % 4 == 0 ? nullptr : kFiles[rng() % 4];
         const std::string text = RandomText(rng);
         const bool nullText = rng() % 20 == 0;
-        cRZStd a, b;
+        cRZStd a(0, nullptr, 0), b(0, nullptr, 0);
         FillStd(a, rng, file);
-        b = a;
+        std::memcpy(&b, &a, sizeof(b)); // the table word too
         const int32_t level = EffectiveLevel(start);
         if (level != 0 && level != 1 && level != 2) {
             // Above level 2 the original's "report" byte is unset (ORIGINAL-BUG): let the service take the line,
@@ -565,7 +566,7 @@ DIFF_TEST(RZStd_Assert, kAssert)
         const std::string sa = scene.End(0);
         scene.Begin(1, start);
         difftest::FreeRecorder freesB;
-        const int32_t rb = b.Assert(argument);
+        const int32_t rb = b.cRZStd::Assert(argument); // ours, not the table's
         freesB.Stop();
         const std::string sb = scene.End(1);
         ++ctx.cases;
@@ -604,9 +605,9 @@ DIFF_TEST(RZStd_PrintfReport, kPrintf)
         const int32_t levels[] = {-1, 2, 3, 5, 6, 9};
         const int32_t level = levels[rng() % 6];
         const int32_t start = static_cast<int32_t>(rng() % 3);
-        cRZStd a, b;
+        cRZStd a(0, nullptr, 0), b(0, nullptr, 0);
         FillStd(a, rng, file);
-        b = a;
+        std::memcpy(&b, &a, sizeof(b)); // the table word too
         const bool viaPrintf = i % 2 == 0;
 
         scene.Begin(0, start);
@@ -616,8 +617,8 @@ DIFF_TEST(RZStd_PrintfReport, kPrintf)
         const std::string sa = scene.End(0);
         scene.Begin(1, start);
         difftest::FreeRecorder freesB;
-        const int32_t rb = viaPrintf ? cRZStd::Printf(&b, format, number, word.c_str())
-                                     : cRZStd::Report(&b, group, level, format, number, word.c_str());
+        const int32_t rb = viaPrintf ? b.cRZStd::Printf(format, number, word.c_str())
+                                     : b.cRZStd::Report(group, level, format, number, word.c_str());
         freesB.Stop();
         const std::string sb = scene.End(1);
         ++ctx.cases;

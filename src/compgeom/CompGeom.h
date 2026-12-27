@@ -17,6 +17,12 @@
 // Two shapes test each other by double dispatch: a line's slot taking a bound calls the bound's slot for the line's kind.
 namespace nGZCompGeom {
 
+// nGZNumerics::cVector<2, cTypeTraits<float>>.
+struct Vec2 {
+    float x, y;
+};
+static_assert(sizeof(Vec2) == 8);
+
 // nGZNumerics::cVector<3, cTypeTraits<float>>.
 struct Vec3 {
     float x, y, z;
@@ -62,6 +68,8 @@ struct BoundBox {
     // max side reads it after the min side is stored (a point inside the box object sees the new min).
     // eax-ignored: eax holds the stored max.z bits (a spill).
     void Extend(const Vec3 &p);
+    // 0x19d5f0 (__thiscall, ret 8): the box `half` to each side of `centre`. eax-ignored: eax holds max.z's bits (a spill).
+    void SetAround(const Vec3 &centre, const Vec3 &half);
 
     // 0x19d390 (__thiscall, ret 8; returns out): corner `index` (bit 0 picks max.x, bit 1 max.y, bit 2 max.z, else min).
     Vec3 *Corner(Vec3 *out, uint32_t index) const;
@@ -72,6 +80,9 @@ struct BoundBox {
     // 0x19d2f0 (__thiscall, ret 4): `other` lies inside this box: false when this.min exceeds other.min or other.max exceeds
     // this.max on any axis (strict, ordered comparisons: a NaN coordinate never makes it false).
     bool Contains(const BoundBox &other) const;
+    // 0x19d340 (__thiscall, ret 4): point `p` lies inside this box: false when this.min exceeds `p` or `p` exceeds this.max
+    // on any axis (strict, ordered comparisons: a NaN coordinate never makes it false).
+    bool Contains(const Vec3 &p) const;
 };
 static_assert(sizeof(BoundBox) == 0x18);
 
@@ -110,8 +121,7 @@ struct RigidTransform3 {
 static_assert(sizeof(RigidTransform3) == 0x1c);
 
 // ---- shape data the linear shapes test against ----
-// Owned by the bound shapes (cConvexT / cBoundT, a later lane): only the part each forwarding slot hands on is known
-// here, so these stay opaque and the offsets are named.
+// Declared here for the interfaces; their layouts are in src/compgeom/ConvexShapes.h.
 struct OrientedCone;     // cone dimensions, then the cone's frame at +8
 struct TranslatedCone;   // cone dimensions, then its position at +8
 struct TranslatedSphere; // radius, then the centre at +4
@@ -133,16 +143,6 @@ struct Cuboid {
     BoundBox BoxInRigid(const RigidTransform3 &rigid) const;
 };
 struct TriangleSet;      // a triangle set (its tree at +0x1c)
-
-constexpr uint32_t kConeFrameOffset = 8;
-constexpr uint32_t kSphereCentreOffset = 4;
-constexpr uint32_t kCuboidFrameOffset = 0xc;
-
-// A part of a shape at a byte offset (the forwarders pass the shape and its frame or position as two pointers).
-inline const void *ShapePart(const void *shape, uint32_t offset)
-{
-    return static_cast<const uint8_t *>(shape) + offset;
-}
 
 // ---- interfaces ----
 
@@ -218,30 +218,6 @@ public:
     virtual BoundBox *GetBoundBoxIn(BoundBox *out, const AffineTransform3 *frame) = 0;   // 37: this bound placed by `frame`
     virtual BoundBox *GetBoundBoxRigid(BoundBox *out, const RigidTransform3 *rigid) = 0; // 38: placed by a rigid transform
     virtual BoundBox *GetBoundBox(BoundBox *out) = 0;                                    // 39: the box as it is
-
-    // The numbered forms some callers still use (src/sg): the same calls.
-    uint32_t Slot19(uint32_t frame, uint32_t cuboid, uint32_t otherFrame)
-    {
-        return IntersectsCuboidInAt(reinterpret_cast<const AffineTransform3 *>(uintptr_t(frame)),
-                                    reinterpret_cast<const Cuboid *>(uintptr_t(cuboid)),
-                                    reinterpret_cast<const AffineTransform3 *>(uintptr_t(otherFrame)));
-    }
-    uint32_t Slot20(uint32_t frame, uint32_t bound, uint32_t otherFrame)
-    {
-        return IntersectsBoundInAt(reinterpret_cast<const AffineTransform3 *>(uintptr_t(frame)),
-                                   reinterpret_cast<cIBound *>(uintptr_t(bound)),
-                                   reinterpret_cast<const AffineTransform3 *>(uintptr_t(otherFrame)));
-    }
-    uint32_t Slot37(uint32_t out, uint32_t frame)
-    {
-        GetBoundBoxIn(reinterpret_cast<BoundBox *>(uintptr_t(out)), reinterpret_cast<const AffineTransform3 *>(uintptr_t(frame)));
-        return out;
-    }
-    uint32_t Slot38(uint32_t out, uint32_t rigid)
-    {
-        GetBoundBoxRigid(reinterpret_cast<BoundBox *>(uintptr_t(out)), reinterpret_cast<const RigidTransform3 *>(uintptr_t(rigid)));
-        return out;
-    }
 };
 
 // nGZCompGeom::cILinear3 (id 0xfce591cb): lines, rays and segments (slots 5-33). Every test returns AL. "In" variants take

@@ -1,85 +1,61 @@
 #include "ts/cTSNeighborGeneticDataTable.h"
+
 #include "app/AppDebugger.h"
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
-#include "gz/cIGZUnknown.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "ifaces/ComFramework.h"
-#include "ifaces/NeighborDataContainer.h"
-#include "ifaces/NeighborDbSegment.h"
-#include "ifaces/NeighborGeneticData.h"
-#include "ifaces/NeighborIdSource.h"
-#include "ifaces/NeighborPersistSystem.h"
-#include "ifaces/NeighborResourceManager.h"
-#include "ifaces/NeighborStreamReader.h"
-#include "ifaces/NeighborStreamWriter.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZPersistDBSegment.h"
 #include "ifaces/cIGZPersistResource.h"
-#include "ifaces/cITSNeighborGeneticDataTable.h"
-#include "misc/UtilitiesC.h"
+#include "ifaces/cITSDataImportExportContext.h"
+#include "ifaces/cITSNeighborDataImportExportContext.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "rz/cRZVariant.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
-#include "simantics/ServiceRefVector.h"
+#include "ts/cTSFamilyDataImportExportContext.h" // ServiceWordVector
+
 #include <cstring>
 #include <new>
 #include <string>
-#include <tuple>
 
 namespace {
-constexpr uint32_t kUnknownInterface = 1;
-constexpr uint32_t kTableInterfaceA = 0xe4fda3d4; // the table's own interface ids
-constexpr uint32_t kTableInterfaceB = 0xec2391bf;
-constexpr uint32_t kContainerInterface = 0x8db5bf48; // the cITSDataContainer face
-constexpr uint32_t kPersistResourceInterface = 0x456b8f1d;
-constexpr uint32_t kDbSegmentInterface = 0x656b8f0c;
-constexpr uint32_t kDataInterface = 0x4bb0d269; // asked of the resource manager for the data objects
-constexpr uint32_t kIdSourceInterface = 0x0db5c0c2; // what ExportTo/ImportFrom ask the container for
-constexpr uint32_t kReaderInterface = 0x051b11bd;
-constexpr uint32_t kWriterInterface = 0xc51b11cb;
-constexpr uint32_t kNoId = 0xffffffff;
+constexpr uint32_t kUnknownId = 1;
+constexpr uint32_t kSerializableId = 0xe4fda3d4;
+constexpr uint32_t kDataContainerId = 0x8db5bf48;
+constexpr uint32_t kPersistResourceId = 0x456b8f1d;
+constexpr uint32_t kPropertySetId = 0x4bb0d269;     // the data objects' interface
+constexpr uint32_t kDBSegmentId = 0x656b8f0c;       // cIGZPersistDBSegment
+constexpr uint32_t kNeighborContextId = 0x0db5c0c2; // cITSNeighborDataImportExportContext, asked of a context
+constexpr uint32_t kStreamReaderId = 0x051b11bd;    // ReadFromHolder asks its holder for this
+constexpr uint32_t kStreamWriterId = 0xc51b11cb;    // WriteToHolder
 constexpr uint32_t kFormatVersion = 1;
+constexpr uint32_t kExportInstance = 1; // Export's key instance; Import tries 1, then 0
 
-// The persist system (cache 0x10faf6c, the getter 0xb390c0).
-ifaces::NeighborPersistSystem *PersistSystem()
+ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::NeighborPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
-// The cached resource manager (0x20deb5: not replaced yet).
-ifaces::NeighborResourceManager *ResourceManager()
+cIGZPersistResourceManager *ResourceManager()
 {
-    return As<ifaces::NeighborResourceManager>(OriginalFunction<void *(__cdecl *)(), 0x20deb5>()());
+    return static_cast<cIGZPersistResourceManager *>(GetCachedPersistResourceManager());
 }
 
-// An object pointer held by a local variable of the original: released when it goes out of scope.
-struct Held {
-    void *object = nullptr;
-    Held() = default;
-    Held(const Held &) = delete;
-    Held &operator=(const Held &) = delete;
-    ~Held() noexcept(false) { if (object) As<cIGZUnknown>(object)->Release(); }
-    // The original releases a stale pointer before reusing the slot.
-    void Reset()
-    {
-        void *old = object;
-        object = nullptr;
-        if (old) As<cIGZUnknown>(old)->Release();
-    }
-};
+// The persist system's resource under a key, into `out`. Its interface declares the key (four words) as Key16.
+bool GetResource(ifaces::cITSPersistSystem *persist, const cGZPersistResourceKey &key, uint32_t riid, void **out)
+{
+    return persist->GetResource(reinterpret_cast<const ::Key16 *>(&key), riid, out, 0, 0) != 0;
+}
 
-// A vector of 32-bit ids filled by the container through the allocator service (begin, end, capacity limit).
-struct IdList : ServiceBlockVector {
-    IdList() : ServiceBlockVector{} {}
-    ~IdList() noexcept { FreeBlock(); }
-    const uint32_t *Begin() const { return static_cast<const uint32_t *>(mFirst); }
-    const uint32_t *End() const { return static_cast<const uint32_t *>(mLast); }
-};
-
-// The property name buffer of the copy loops: an empty std::string with zeroed small buffer. The data objects fill it
+// The property name buffer of the copy loop: an empty std::string with a zeroed small buffer. The data objects fill it
 // with text allocated through the allocator service, so a heap buffer is freed the same way (0x152b80).
 struct PropertyName {
     std::string text;
     PropertyName() { std::memset(text.data(), 0, 16); }
     PropertyName(const PropertyName &) = delete;
+    PropertyName &operator=(const PropertyName &) = delete;
     ~PropertyName() noexcept
     {
         if (text.capacity() > 15) appdebugger::FreeStringBuffer(&text, text.data(), uint32_t(text.capacity()));
@@ -87,332 +63,305 @@ struct PropertyName {
     }
 };
 
-// Copies every (name, value) property of `from` into `to` (the first call starts the enumeration, the second continues
-// it after the name). False when `from` has no property at all.
-bool CopyProperties(void *from, void *to, uint32_t &value)
+// Copies every (name, value) property of `from` into `to`. False when `from` has no property at all.
+bool CopyProperties(ifaces::cIGZPropertySetString *from, ifaces::cIGZPropertySetString *to)
 {
     PropertyName name;
-    auto *source = As<ifaces::NeighborGeneticData>(from);
-    if (!source->GetFirstProperty(&name.text, &value)) return false;
+    void *value = nullptr;
+    if (!from->GetFirst(&name.text, &value)) return false;
     do {
-        As<ifaces::NeighborGeneticData>(to)->SetProperty(&name.text, value);
-    } while (source->GetNextProperty(&name.text, &value));
+        to->SetProperty(&name.text, value);
+    } while (from->GetNext(&name.text, &value)); // the property after `name`
     return true;
 }
 } // namespace
 
-void NeighborDataRef::Hold(void *object)
-{
-    if (object) As<cIGZUnknown>(object)->AddRef();
-}
+cTSNeighborGeneticDataTable *__cdecl cTSNeighborGeneticDataTable::Create() { return new cTSNeighborGeneticDataTable; }
 
-void NeighborDataRef::Drop(void *object)
-{
-    if (object) As<cIGZUnknown>(object)->Release();
-}
+cTSNeighborGeneticDataTable::cTSNeighborGeneticDataTable() : mRefCount(0), mKey{}, mModified(false), mData() {}
 
-cTSNeighborGeneticDataTable *cTSNeighborGeneticDataTable::Create()
-{
-    auto *memory = static_cast<cTSNeighborGeneticDataTable *>(::operator new(sizeof(cTSNeighborGeneticDataTable)));
-    if (!memory) return nullptr;
-    try { return memory->Construct(); }
-    catch (...) { ::operator delete(memory, sizeof(cTSNeighborGeneticDataTable)); throw; }
-}
+cTSNeighborGeneticDataTable::~cTSNeighborGeneticDataTable() = default;
 
-cTSNeighborGeneticDataTable *cTSNeighborGeneticDataTable::Construct()
-{
-    mVTable = GameAddress(kVTable);
-    mContainer.mVTable = GameAddress(kContainerVTable);
-    mPersistVTable = GameAddress(kPersistVTable);
-    mRefCount = 0;
-    for (auto &word : mKey) word = 0;
-    mModified = 0;
-    new (&mData) NeighborDataMap;
-    return this;
-}
+// ---- cIGZUnknown ----
 
-uint8_t cTSNeighborGeneticDataTable::QueryInterface(uint32_t id, void **out)
+bool cTSNeighborGeneticDataTable::QueryInterface(uint32_t riid, void **out)
 {
-    void *face;
-    switch (id) {
-    case kUnknownInterface:
-    case kTableInterfaceA:
-    case kTableInterfaceB: face = this; break;
-    case kPersistResourceInterface: face = &mPersistVTable; break;
-    case kContainerInterface: face = &mContainer; break;
-    default: return 0;
+    switch (riid) {
+    case kUnknownId:
+    case kSerializableId:
+    case kIid: *out = static_cast<cITSNeighborGeneticDataTable *>(this); break;
+    case kPersistResourceId: *out = static_cast<cIGZPersistResource *>(this); break;
+    case kDataContainerId: *out = static_cast<cITSDataContainer *>(this); break;
+    default: return false;
     }
-    *out = face;
-    As<ifaces::cITSNeighborGeneticDataTable>(this)->AddRef();
-    return 1;
+    AddRef();
+    return true;
 }
 
-void cTSNeighborGeneticDataTable::Destroy() noexcept
-{
-    mVTable = GameAddress(kVTable);
-    mContainer.mVTable = GameAddress(kContainerVTable);
-    mPersistVTable = GameAddress(kPersistVTable);
-    mData.~NeighborDataMap();
-}
+uint32_t cTSNeighborGeneticDataTable::AddRef() { return ++mRefCount; }
 
 uint32_t cTSNeighborGeneticDataTable::Release()
 {
-    if (mRefCount > 1) return --mRefCount;
-    // The last reference: no virtual destructor, the table destroys itself (data objects released) and frees its memory.
-    Destroy();
-    ::operator delete(this, sizeof(*this));
-    return 0;
+    if (mRefCount <= 1) {
+        delete this;
+        return 0;
+    }
+    return --mRefCount;
 }
 
-uint32_t cTSNeighborGeneticDataTable::GetGZCLSID()
-{
-    return kClassId;
-}
+// ---- cIGZSerializable ----
 
-uint8_t cTSNeighborGeneticDataTable::Write(void *stream)
+// Version, metadata, count, then every id; the id's data object goes into the database as a resource of its own.
+bool cTSNeighborGeneticDataTable::Write(ifaces::cIGZOStream *stream)
 {
-    auto *out = As<ifaces::NeighborStreamWriter>(stream);
-    out->SetSint32(kFormatVersion);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata->Construct(kFormatVersion);
-    out->SetMetadata(metadata);
-    out->SetSint32(uint32_t(mData.size()));
-    uint8_t ok = 1;
-    auto *persist = PersistSystem();
-    if (!persist) return 0;
-    for (auto entry = mData.begin(); entry != mData.end(); ++entry) {
-        const uint32_t id = entry->first;
-        out->SetSint32(id);
-        NeighborDataRef data(entry->second.Get());
-        uint32_t resourceKey[4] = {kDataResourceType, mKey[1], id, 0};
-        Held resource;
+    stream->SetUint32(kFormatVersion);
+    stream->SetMetadata(new cRZVariant(uint32_t(kFormatVersion)));
+    stream->SetUint32(uint32_t(mData.size()));
+    ifaces::cITSPersistSystem *persist = PersistSystem();
+    if (!persist) return false;
+    bool saved = true;
+    for (const auto &[id, entry] : mData) {
+        stream->SetUint32(id);
+        const NeighborGeneticDataRef data(entry);
+        cRZAutoRefCount<cIGZPersistResource> resource;
         // ORIGINAL-BUG: a null data object (Set(id, null), or a Read whose lookup hands out null) is queried through its
         // null vtable here and crashes.
-        if (As<ifaces::NeighborGeneticData>(data.Get())->QueryInterface(kPersistResourceInterface, &resource.object)) {
-            // The data object is saved under this table's group and the id, then gets its own key back.
-            uint32_t ownKey[4];
-            auto *face = As<ifaces::cIGZPersistResource>(resource.object);
-            face->GetKey(ownKey);
-            face->SetKey(resourceKey);
-            ok &= persist->SaveResource(resource.object, nullptr);
-            face->SetKey(ownKey);
+        if (data->QueryInterface(kPersistResourceId, resource.AsPPVoid())) {
+            // Saved under this table's group and the neighbour's id, then it gets its own key back.
+            const cGZPersistResourceKey ownKey = resource->GetKey();
+            resource->SetKey(DataKey(id));
+            if (!persist->SaveResource(As<ifaces::cIGZPersistResource>(resource.Get()), nullptr)) saved = false;
+            resource->SetKey(ownKey);
         }
     }
-    return ok;
+    return saved;
 }
 
-uint8_t cTSNeighborGeneticDataTable::Read(void *stream)
+// Version (ignored), count, then every id. An id whose data object is not in the database is dropped; one that the table
+// already has keeps its object.
+bool cTSNeighborGeneticDataTable::Read(ifaces::cIGZIStream *stream)
 {
-    auto *in = As<ifaces::NeighborStreamReader>(stream);
-    // The original leaves all three locals unwritten when a read fails (stack bytes); a failing read leaves these as they are.
+    // Failed reads leave these as they were (stack words in the original): they start at zero.
     uint32_t version = 0, count = 0, id = 0;
-    in->GetSint32(&version);
-    in->GetSint32(&count);
-    auto *persist = PersistSystem();
-    if (!persist) return 0;
-    for (uint32_t index = 0; index < count; ++index) {
-        in->GetSint32(&id);
-        Held data;
-        uint32_t resourceKey[4] = {kDataResourceType, mKey[1], id, 0};
-        if (persist->GetResource(resourceKey, kDataInterface, &data.object, 0, 0)) {
-            // The id is added only when it is new; a counted copy goes through the insert either way.
-            NeighborDataRef pending(data.object);
-            if (mData.find(id) == mData.end())
-                mData.emplace(std::piecewise_construct, std::forward_as_tuple(id), std::forward_as_tuple(pending));
+    stream->GetUint32(&version);
+    stream->GetUint32(&count);
+    ifaces::cITSPersistSystem *persist = PersistSystem();
+    if (!persist) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        stream->GetUint32(&id);
+        NeighborGeneticDataRef data;
+        if (GetResource(persist, DataKey(id), kPropertySetId, data.AsPPVoid())) {
+            const NeighborGeneticDataMap::value_type entry(id, data);
+            mData.insert(entry);
         }
     }
-    return 1;
+    return true;
 }
 
-uint8_t cTSNeighborGeneticDataTable::Clear()
+uint32_t cTSNeighborGeneticDataTable::GetGZCLSID() { return kClassId; }
+
+// ---- cITSNeighborGeneticDataTable ----
+
+bool cTSNeighborGeneticDataTable::Clear()
 {
     mData.clear();
-    mModified = 0;
-    return 1;
+    mModified = false;
+    return true;
 }
 
-uint8_t cTSNeighborGeneticDataTable::Save()
+bool cTSNeighborGeneticDataTable::Save()
 {
-    uint8_t saved = 0;
-    Held segment;
-    if (auto *persist = PersistSystem()) {
-        uint32_t keyCopy[4];
-        void *key = As<ifaces::cIGZPersistResource>(&mPersistVTable)->GetKey(keyCopy);
-        if (persist->FindSegment(key, kDbSegmentInterface, &segment.object)) {
-            saved = persist->SaveResource(&mPersistVTable, segment.object);
-            saved &= As<ifaces::NeighborDbSegment>(segment.object)->Flush();
-            mModified = 0;
-        }
+    ifaces::cITSPersistSystem *persist = PersistSystem();
+    if (!persist) return false;
+    cRZAutoRefCount<ifaces::cIGZPersistDBSegment> segment;
+    const cGZPersistResourceKey key = GetKey();
+    if (!persist->FindSegment(&key, kDBSegmentId, segment.AsPPVoid())) return false;
+    cIGZPersistResource *self = this;
+    const bool saved = persist->SaveResource(As<ifaces::cIGZPersistResource>(self), segment.Get()) != 0;
+    const bool flushed = segment->Flush() != 0; // flushed whether or not the save worked
+    mModified = false;
+    return saved && flushed;
+}
+
+bool cTSNeighborGeneticDataTable::Set(uint32_t id, ifaces::cIGZPropertySetString *data)
+{
+    mModified = true;
+    const auto found = mData.find(id);
+    if (found != mData.end()) {
+        found->second.Assign(data);
+        return true;
     }
-    return saved;
+    const NeighborGeneticDataMap::value_type entry(id, data); // one counted reference, released after the insert
+    mData.insert(entry);
+    return false;
 }
 
-uint8_t cTSNeighborGeneticDataTable::Set(uint32_t id, void *data)
+bool cTSNeighborGeneticDataTable::Remove(uint32_t id)
 {
-    mModified = 1;
-    auto entry = mData.find(id);
-    if (entry != mData.end()) {
-        entry->second.Assign(data);
-        return 1;
-    }
-    // A counted copy goes into the insert, which counts the new entry's own reference; the copy is released afterwards.
-    NeighborDataRef pending(data);
-    mData.emplace(std::piecewise_construct, std::forward_as_tuple(id), std::forward_as_tuple(pending));
-    return 0;
+    const auto found = mData.find(id);
+    if (found == mData.end()) return false;
+    mModified = true;
+    mData.erase(found);
+    return true;
 }
 
-uint8_t cTSNeighborGeneticDataTable::Remove(uint32_t id)
+bool cTSNeighborGeneticDataTable::IsModified() { return mModified; }
+
+void cTSNeighborGeneticDataTable::SetModified() { mModified = true; }
+
+ifaces::cIGZPropertySetString *cTSNeighborGeneticDataTable::Get(uint32_t id)
 {
-    auto entry = mData.find(id);
-    if (entry == mData.end()) return 0;
-    mModified = 1;
-    // The node handle releases the data object, then frees the node.
-    auto removed = mData.extract(entry);
-    return 1;
+    const auto found = mData.find(id);
+    return found != mData.end() ? found->second.Get() : nullptr;
 }
 
-void cTSNeighborGeneticDataTable::SetModified()
-{
-    mModified = 1;
-}
+uint32_t cTSNeighborGeneticDataTable::Count() { return uint32_t(mData.size()); }
 
-void *cTSNeighborGeneticDataTable::Get(uint32_t id)
-{
-    auto entry = mData.find(id);
-    return entry == mData.end() ? nullptr : entry->second.Get();
-}
+uint32_t cTSNeighborGeneticDataTable::FirstId() { return mData.empty() ? kNoId : mData.begin()->first; }
 
-uint32_t cTSNeighborGeneticDataTable::FirstId()
-{
-    auto first = mData.begin();
-    return first == mData.end() ? kNoId : first->first;
-}
-
+// kNoId as well when `id` itself is not in the table.
 uint32_t cTSNeighborGeneticDataTable::NextId(uint32_t id)
 {
-    for (auto entry = mData.begin(); entry != mData.end(); ++entry) {
-        if (entry->first != id) continue;
-        ++entry;
-        return entry == mData.end() ? kNoId : entry->first;
-    }
-    return kNoId;
+    auto entry = mData.find(id);
+    if (entry == mData.end() || ++entry == mData.end()) return kNoId;
+    return entry->first;
 }
 
-void *cTSNeighborGeneticDataTable::CreateData()
+ifaces::cIGZPropertySetString *cTSNeighborGeneticDataTable::CreateData()
 {
-    Held created;
-    auto *manager = ResourceManager();
+    cIGZPersistResourceManager *manager = ResourceManager();
     if (!manager) return nullptr;
-    manager->CreateResource(kDataResourceType, kDataInterface, &created.object, 0, 0);
-    return created.object;
+    NeighborGeneticDataRef created;
+    manager->CreateResourceWithNewKey(kDataResourceType, kPropertySetId, created.AsPPVoid(), 0, 0);
+    return created.Get();
 }
 
-void *cTSNeighborGeneticDataTable::LoadOrCreate(uint32_t id)
+// Leaves the modified flag alone: what it stores is in the database already, or empty.
+ifaces::cIGZPropertySetString *cTSNeighborGeneticDataTable::LoadOrCreate(uint32_t id)
 {
-    Held found;
-    auto *manager = ResourceManager();
+    cIGZPersistResourceManager *manager = ResourceManager();
     if (!manager) return nullptr;
-    uint32_t resourceKey[4] = {kDataResourceType, mKey[1], id, 0};
-    if (!manager->GetResource(resourceKey, kDataInterface, &found.object, 0, 0)) {
-        found.Reset();
-        manager->CreateResource(kDataResourceType, kDataInterface, &found.object, 0, 0);
+    NeighborGeneticDataRef data;
+    const bool loaded = static_cast<uint8_t>(manager->GetResource(DataKey(id), kPropertySetId, data.AsPPVoid(), 0, 0)) != 0;
+    if (!loaded) manager->CreateResourceWithNewKey(kDataResourceType, kPropertySetId, data.AsPPVoid(), 0, 0);
+    if (data) mData[id].Assign(data.Get());
+    return data.Get();
+}
+
+uint32_t cTSNeighborGeneticDataTable::GetRefCount() { return mRefCount; }
+
+bool cTSNeighborGeneticDataTable::ReadFromHolder(cIGZUnknown *holder)
+{
+    cRZAutoRefCount<ifaces::cIGZIStream> reader;
+    return holder->QueryInterface(kStreamReaderId, reader.AsPPVoid()) && Read(reader.Get());
+}
+
+bool cTSNeighborGeneticDataTable::WriteToHolder(cIGZUnknown *holder)
+{
+    cRZAutoRefCount<ifaces::cIGZOStream> writer;
+    return holder->QueryInterface(kStreamWriterId, writer.AsPPVoid()) && Write(writer.Get());
+}
+
+cIGZPersistResource *cTSNeighborGeneticDataTable::GetPersistResource() { return this; }
+
+// ---- cITSDataContainer ----
+
+bool cTSNeighborGeneticDataTable::CollectReferenced(ifaces::cITSDataImportExportContext *) { return false; }
+
+// Saves a copy of the data of the context's neighbours as a new table (instance 1 of the context's group) into the
+// context's database segment. False without a neighbour context or a segment.
+bool cTSNeighborGeneticDataTable::Export(ifaces::cITSDataImportExportContext *context)
+{
+    cRZAutoRefCount<ifaces::cITSNeighborDataImportExportContext> neighbors;
+    if (!context || !context->QueryInterface(kNeighborContextId, neighbors.AsPPVoid())) return false;
+    cRZAutoRefCount<cIGZUnknown> segment;
+    if (!context->QueryHeld(kDBSegmentId, segment.AsPPVoid())) return false;
+    ServiceWordVector ids;
+    neighbors->CopyAll(&ids);
+    cRZAutoRefCount<cITSNeighborGeneticDataTable> copy;
+    GZCOM()->GetClassObject(kClassId, kIid, copy.AsPPVoid()); // not checked: a failed creation faults below
+    const cGZPersistResourceKey copyKey = {kClassId, context->GetGroup(), kExportInstance, 0};
+    copy->GetPersistResource()->SetKey(copyKey);
+    for (uint32_t id : ids) {
+        ifaces::cIGZPropertySetString *data = Get(id);
+        if (!data) continue;
+        ifaces::cIGZPropertySetString *duplicate = copy->CreateData();
+        CopyProperties(data, duplicate);
+        copy->Set(id, duplicate); // also when the data object has no property
     }
-    void *data = found.object;
-    if (data) {
-        auto entry = mData.find(id);
-        if (entry == mData.end())
-            entry = mData.emplace(std::piecewise_construct, std::forward_as_tuple(id), std::forward_as_tuple()).first;
-        entry->second.Assign(data);
-    }
-    return data;
+    return PersistSystem()->SaveResource(As<ifaces::cIGZPersistResource>(copy->GetPersistResource()), segment.Get()) != 0;
 }
 
-uint8_t cTSNeighborGeneticDataTable::ReadFromHolder(void *holder)
+// Reads the table of the context's group (instance 1, else instance 0) and copies the data of every neighbour the context
+// lists into this table, under the id the context maps it to. True when there is such a table and every id is mapped.
+bool cTSNeighborGeneticDataTable::Import(ifaces::cITSDataImportExportContext *context)
 {
-    Held reader;
-    if (!As<ifaces::NeighborDataContainer>(holder)->QueryInterface(kReaderInterface, &reader.object)) return 0;
-    return As<ifaces::cITSNeighborGeneticDataTable>(this)->Read(reader.object);
-}
-
-uint8_t cTSNeighborGeneticDataTable::WriteToHolder(void *holder)
-{
-    Held writer;
-    if (!As<ifaces::NeighborDataContainer>(holder)->QueryInterface(kWriterInterface, &writer.object)) return 0;
-    return As<ifaces::cITSNeighborGeneticDataTable>(this)->Write(writer.object);
-}
-
-uint8_t NeighborContainerFace::ExportTo(void *container)
-{
-    uint8_t saved = 0;
-    if (!container) return 0;
-    auto *table = As<ifaces::cITSNeighborGeneticDataTable>(Owner());
-    auto *source = As<ifaces::NeighborDataContainer>(container);
-    Held idSource;
-    if (!source->QueryInterface(kIdSourceInterface, &idSource.object)) return 0;
-    Held segment;
-    if (source->GetInterface(kDbSegmentInterface, &segment.object)) {
-        IdList ids;
-        As<ifaces::NeighborIdSource>(idSource.object)->GetIds(&ids);
-        Held copy;
-        As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(cTSNeighborGeneticDataTable::kClassId, kTableInterfaceB, &copy.object);
-        // The new table's key: its class, the container's group and instance 1.
-        uint32_t copyKey[4] = {cTSNeighborGeneticDataTable::kClassId, source->GetGroup(), 1, 0};
-        // The creation result is not checked: a failed creation faults here.
-        auto *newTable = As<ifaces::cITSNeighborGeneticDataTable>(copy.object);
-        As<ifaces::cIGZPersistResource>(newTable->GetPersistResource())->SetKey(copyKey);
-        // The first property value slot is the stack slot that held `this` on entry.
-        uint32_t value = uint32_t(reinterpret_cast<uintptr_t>(this));
-        for (const uint32_t *entry = ids.Begin(); entry != ids.End(); ++entry) {
-            const uint32_t id = *entry;
-            void *data = table->Get(id);
-            if (!data) continue;
-            void *duplicate = newTable->CreateData();
-            CopyProperties(data, duplicate, value);
-            newTable->Set(id, duplicate); // stored even when the data object had no property
+    cRZAutoRefCount<ifaces::cITSNeighborDataImportExportContext> neighbors;
+    if (!context || !context->QueryInterface(kNeighborContextId, neighbors.AsPPVoid())) return false;
+    cRZAutoRefCount<cIGZUnknown> segment; // only asked for: without one there is nothing to import from
+    if (!context->QueryHeld(kDBSegmentId, segment.AsPPVoid())) return false;
+    const uint32_t group = context->GetGroup();
+    ifaces::cITSPersistSystem *persist = PersistSystem();
+    cRZAutoRefCount<cITSNeighborGeneticDataTable> loaded;
+    if (!GetResource(persist, {kClassId, group, kExportInstance, 0}, kIid, loaded.AsPPVoid()) &&
+        !GetResource(persist, {kClassId, group, 0, 0}, kIid, loaded.AsPPVoid()))
+        return false;
+    bool allMapped = true;
+    ServiceWordVector ids;
+    neighbors->CopyAll(&ids);
+    for (uint32_t id : ids) {
+        uint32_t mapped = 0;
+        if (!neighbors->MapId(id, &mapped)) {
+            allMapped = false;
+            continue;
         }
-        auto *persist = PersistSystem();
-        saved = persist->SaveResource(newTable->GetPersistResource(), segment.object);
+        ifaces::cIGZPropertySetString *duplicate = CreateData();
+        ifaces::cIGZPropertySetString *data = loaded->Get(id);
+        if (data && CopyProperties(data, duplicate)) Set(mapped, duplicate);
     }
-    return saved;
+    return allMapped;
 }
 
-uint8_t NeighborContainerFace::ImportFrom(void *container)
+// ---- cIGZPersistResource ----
+
+cGZPersistResourceKey cTSNeighborGeneticDataTable::GetKey() { return mKey; }
+
+bool cTSNeighborGeneticDataTable::SetKey(const cGZPersistResourceKey &key)
 {
-    uint8_t result = 0;
-    if (!container) return 0;
-    auto *table = As<ifaces::cITSNeighborGeneticDataTable>(Owner());
-    auto *source = As<ifaces::NeighborDataContainer>(container);
-    Held idSource;
-    if (!source->QueryInterface(kIdSourceInterface, &idSource.object)) return 0;
-    Held segment;
-    if (source->GetInterface(kDbSegmentInterface, &segment.object)) {
-        Held loaded;
-        // The table is stored as instance 1 of the container's group, or else as instance 0.
-        const uint32_t group = source->GetGroup();
-        uint32_t firstKey[4] = {cTSNeighborGeneticDataTable::kClassId, group, 1, 0};
-        uint32_t secondKey[4] = {cTSNeighborGeneticDataTable::kClassId, group, 0, 0};
-        auto *persist = PersistSystem();
-        bool found = persist->GetResource(firstKey, kTableInterfaceB, &loaded.object, 0, 0);
-        if (!found) {
-            loaded.Reset();
-            found = persist->GetResource(secondKey, kTableInterfaceB, &loaded.object, 0, 0);
-        }
-        if (found) {
-            result = 1;
-            IdList ids;
-            As<ifaces::NeighborIdSource>(idSource.object)->GetIds(&ids);
-            uint32_t value = 0; // never written before the first successful GetFirstProperty
-            for (const uint32_t *entry = ids.Begin(); entry != ids.End(); ++entry) {
-                const uint32_t id = *entry;
-                uint32_t mapped = 0;
-                const uint8_t mappedOk = As<ifaces::NeighborIdSource>(idSource.object)->MapId(id, &mapped);
-                result &= mappedOk;
-                if (!mappedOk) continue;
-                void *duplicate = table->CreateData();
-                void *original = As<ifaces::cITSNeighborGeneticDataTable>(loaded.object)->Get(id);
-                if (original && CopyProperties(original, duplicate, value)) table->Set(mapped, duplicate);
-            }
-        }
-    }
-    return result;
+    mKey = key;
+    return true;
+}
+
+uint32_t cTSNeighborGeneticDataTable::GetType() { return mKey.type; }
+uint32_t cTSNeighborGeneticDataTable::GetGroup() { return mKey.group; }
+uint32_t cTSNeighborGeneticDataTable::GetInstance() { return mKey.instance; }
+
+bool cTSNeighborGeneticDataTable::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSNeighborGeneticDataTable::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSNeighborGeneticDataTable::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+// ---- the RVA hooks' adapters (qualified calls, see the header) ----
+
+cTSNeighborGeneticDataTable *__fastcall cTSNeighborGeneticDataTableAdapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cTSNeighborGeneticDataTable;
+}
+
+uint32_t __fastcall cTSNeighborGeneticDataTableAdapters::GetGZCLSID(cIGZSerializable *face, void *)
+{
+    return static_cast<Self *>(face)->Self::GetGZCLSID();
 }

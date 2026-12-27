@@ -91,16 +91,67 @@ where the implementations read the low byte (cGZWin::SetFlag 0x932c88 does: `cmp
 wrong high bytes survives. A stack pointer with kind `i` logs as the marker: its contents are not compared; give the
 param a pointer kind when they matter (a rect, a point).
 
+### Honest fakes
+
+Two sides that both did nothing agree. A fake that answers "no" because nobody told it otherwise, or answers more cleanly
+than the game does, hides bugs at 100% line coverage (30,523 silent "not registered" answers, lane 261223zn).
+
+**Unprogrammed slots.** `Reset` leaves every slot answering 0. For the slots in `drawfx::kCriticalSlots`
+(`tests/drawfx_core.h`: interface, slot, and what the 0 means there) that answer ends the scenario, so being asked fails the
+test, on any table that carries the interface's name:
+
+```
+drawfx: cIGZWinMgr.IsWindowRegistered (slot 22) was asked on fake 210, and nobody programmed it. ...
+```
+
+- Program it: `Returns(slot, value)`, `On(slot, handler)`, or a stand-in that keeps state (`winmsg::Know`,
+  `tests/win_messages.h`). A programmed 0 is an answer.
+- If the "no" is what the test is about: `fake.AllowDefault(22, "no window is registered: the message is dropped")`, after
+  `Reset` (which forgets it). The reason is for the reader; "makes the test pass" is not one.
+- If the code under test discards the answer (`parent->RemoveChild(window);`), let it vary (`Returns(20, rng() % 2)`): that
+  tests the discarding.
+- Add a slot to the list when its 0 makes callers in the game return early *and* a test went vacuous over it or easily could.
+  A slot whose answer callers ignore does not belong there.
+
+Every other default answer is counted: `drawfx::DefaultAnswers(iface, slot)` in a test, or for an audit
+`TS2_DRAWFX_DEFAULTS=1 TS2_FAILURE_NOTES=1`, which prints each test's as `note: <test>: default <interface> <slot> <name> x<n>`
+in `build/difftest.out.txt`.
+
+**Narrow answers.** A `bool` or `uint8_t` function defines only `al`; code of ours that reads all of `eax` works against a fake
+that answers a clean 0 or 1, and fails in the game (lane 261223zg, `TellTool`). A slot declared `Ret::Byte` answers in `al` with
+busy bytes above, whatever its handler returns. `tools/slotsig.py --header` writes it where the method fact returns `bool`,
+`u8` or `i8` *and* the bodies set `al` alone (it reports the facts the bodies do not bear out and leaves those `Ret::Int`). In a
+test's own table write it only for a slot whose declaration in `src/` is `bool` / `uint8_t`; never on a guess, and never for a
+32-bit answer. Fakes that are not drawfx's return `fuzz::DirtyBool(answer, slot)` / `fuzz::DirtyByte(...)`; on
+`tests/ui_vacation_dialogs_fx.h`'s `Obj`, a handler that returns `bool` (`return true`, not `1u`) does it by itself.
+
+If a dirty answer makes a test differ, find out which side reads too much: ours is a bug in `src/`; the original means that the
+slot's type is wrong (fix the declaration or fact); a test that reads the original's answer as `uint32_t` should read `bool`.
+
+**Witnesses, seeds and sequences** (`tests/fuzz_helpers.h`):
+
+| Helper | Use |
+|---|---|
+| `RequireOccurred(ctx, "a child was adopted", count)` | fails when the scenario never took place. Count what the test is for, on the original's side, not a call made on the way |
+| `RequireBothRan(ctx, label, original, ours)` | the same for something counted on each side |
+| `for (uint32_t seed : fuzz::Seeds(3000))` | seeds the environment can move (`TS2_SEED_OFFSET=100`), multiply (`TS2_FUZZ_SCALE=5`) or narrow to one (`TS2_FUZZ_ONLY=<seed>`), without a rebuild. `SeedOffset()` and `SeedCount(base)` for loops written by hand |
+| `RunSequence(ctx, what, {.seeds, .steps}, make, draw, apply, describe)` | random operations on an object that keeps state, the same ones on both sides. The first mismatch names seed and step, and the shortest sequence that still differs |
+
+Use a sequence where the bugs are in what one call leaves for the next (a container, a cursor, open and close, add and
+remove). Its operations must be legal in any state (`index % count` inside `apply`), and `apply` returns what to compare: the
+answer and the state after it. Worked examples: `tests/fuzz_helpers_selftest.cpp`, `GZMessageQueue_Sequence` in
+`tests/gz_message_queue.cpp`; seeds and a witness in an older loop: `tests/ui_ts_leaf_pause.cpp`.
+Run a test that uses the helpers with `TS2_SEED_OFFSET=0` and `=100` before handing it over: a failure at another offset is a
+narrowing you have not written down, or a bug.
+
 ### Adding names, kinds or an interface
 
 1. Establish the slot from the bodies (`tools/py -I tools/slotsig.py cIGZDrawContext --slots 30-40`; tail calls into
    another object: `--field 0x18=cIGZDrawContextEngine`) and the disassembly.
 2. Record a method fact (iface, class, slot, name, ret, params with `fx` where needed) with
    `tools/ghidra.py annotate --lane X` (docs/lane/understand.md), then `export --lane X`.
-3. Regenerate the tables (one command, every interface; add yours to the list):
-   ```
-   tools/py -I tools/slotsig.py --header tests/fx_slots.h cIGZDrawContext@0x18=cIGZDrawContextEngine nGZGraphic4::cIDraw2D cIGZFontRenderer cIGZGraphicSystem cIGZWin cIGZWinMgr
-   ```
+3. Regenerate the tables: `tools/py -I tools/slotsig.py --header tests/fx_slots.h <interfaces>`, one command with every
+   interface. The list it was last written with is on the second line of `tests/fx_slots.h`; add yours to it.
    It warns when a fact's parameter count disagrees with the bodies (the bodies win). `name@OFF=IFACE;OFF2=IFACE2`
    resolves tail calls through a field.
 4. An interface no class implements in the image (or a test-only one): write a `drawfx::Slot[]` table in the test
@@ -131,8 +182,7 @@ small set (lookups hit, miss and meet duplicates), random areas and flags, in a 
 `World::State()` is their state afterwards (ids, areas, flags, references, child order). `winfx::Mgr` is a plain
 recording cIGZWinMgr; program what the code under test asks of it.
 
-What winfx does not have yet: a caption (no caption slot is established on cIGZWin; cGZWinText keeps its text in a
-std::string at +0x64 and its setter was not found), messages (DoMessage, slot 3, just logs: a window procedure test
+What winfx does not have yet: a caption setter (cGZWin stores its caption string at +0x60, dumped by `wintree`; cGZWinText keeps text in a std::string at +0x64 and its setter is not mapped), messages (DoMessage, slot 3, just logs: a window procedure test
 builds its message object itself), the window manager's slots' meanings.
 
 ### Lessons from the proof functions (tests/gz_win_helpers.cpp)
@@ -144,7 +194,7 @@ builds its message object itself), the window manager's slots' meanings.
 - The original reads the input rect between the draw calls; ours reads it once. The fakes never write to the caller's
   rect, so the two are the same for any real draw context (cGZDrawContext::FillRect 0x8bbbb0 only reads it); a fake
   that changed it would tell them apart.
-- Out-parameters a fake fills (GetArea) end with `difftest::FillOut` (docs/lane/test.md).
+- Out-parameters a fake fills (GetArea) end with `difftest::FillOut` (docs/lane/test/pitfalls.md).
 - State-backed fakes make the window helpers' read-modify-restore sequences checkable (IsFlagSet, SetFlag, then
   SetFlag back): a mutant that restores the wrong value leaves a different flag word in `World::State()`.
 
@@ -542,8 +592,205 @@ Each object must pass a check before the dump calls a slot on it:
 - the vtable seen is the primary one.
 
 **Not dumped:**
-- caption text: no text slot is established;
+- editable text-field contents stored outside `cGZWin`'s `+0x60` caption string;
 - windows outside the focused window's tree, if the manager keeps more than one top window.
+
+### Scenario commands: windows, states, camera (lane 261201c)
+
+Scenarios that wait on what the game shows, not on time or pixels. Each command is a host control command (a `ctl:`
+step in a scenario, or one `gamectl.ps1` call); code in host/control_ui.cpp, host/control_camera.cpp,
+host/control_loadstate.cpp (`whenstate`, docs/coverage.md "Load-finished states").
+
+**Window commands** (paths are window ids from the top window down, hex, `/`-separated; `0` matches any id at that
+level, so `0/a` is "a child with id a of any top-level panel"; a path names only shown windows):
+- `findwin PATH`, `buttons PATH`: log the window (class, area, flags) or the buttons below it;
+- `press PATH`: the button's own click (its command message, as a mouse click would send it; no cursor, no pixels).
+  `clickwin PATH` posts a mouse click at the window's centre instead;
+- the scenario step `press:PATH[,N]` (tools/scenario.ps1) is `whenwin PATH press PATH` plus the check: it waits up to N s
+  (60) for the host's own "press PATH: ..." line and fails the run when the window never shows, is disabled or isn't a
+  button. `ctl:press` only logs a miss. Prefer it: it needs no fixed wait, and a wrong id fails at its own step;
+- `whenwin PATH CMD`, `whengone PATH CMD`: run CMD once the window is shown / no longer shown;
+- `modal`, `whenmodal CMD`: log the modal dialog that is up (or none) / run CMD once one is up (a hidden modal does not
+  count); `dismiss [ID]`: press button ID (default its first) of the modal that is up;
+- `everywin PATH dismiss ID`: a standing dismissal: every time the window shows, press its button ID (logged
+  `control: everywin PATH shown`); `forgetwin PATH` ends it. For dialogs that come at an unknown time or more than once;
+- `caption PATH`: log a window's caption (never commit what it shows);
+- `aftertime MS CMD`, `aftersimframes N CMD`, `mark NAME` (logs `control: mark NAME (frame F, sim frame S)`).
+
+**State waits.** `whenstate menu|hood|lot CMD` (above) replaces the fixed waits for "menu ready", "neighbourhood
+loaded", "lot loaded and simulating". "Dialog showing" is `whenwin`/`whenmodal`; "save finished" is the scenario step
+`saved[:N]` (scenario.ps1: the neighbourhood package written, counted from the last `ctl:`/`until:` step, since loading a
+lot writes the package too). `until:REGEX,SECONDS` matches over the whole host log, so end a mark with ` \(` when its
+name is a prefix of another (`phase-hood \(` would otherwise match `phase-hoodview`).
+
+**Ids** (from wintree dumps; the same in every run):
+
+| What | Path |
+|---|---|
+| Menu: neighbourhood thumbnail, then Play | `cda360ce/cda360ce/0/a2`, `a001/b2` |
+| Start-up notices (come ~25 s after hoodview under -Quiet) | `0/a` dismiss `a`, `0/cc800571` dismiss `cc800571` |
+| Hood: family bin button; Create New Family | `c9615a3f/4be6ed7d/2be6f563`; `c9615a3f/0/a` |
+| Lot panel: Live, Buy, Build, Options | `480e8304/f15c6b85/` + `37d97b25`, `67d97b2a`, `77d97b28`, `67d97b2f` |
+| Options: Save, Neighborhood | `480e8304/37d986aa/a200/a230`, `.../a200/a210` |
+| Speeds (puck): pause, normal, high, ultra | `480e8304/77d986a1/27d7258f`, `.../0/57e01cc1`, `.../0/37e01cc3`, `.../0/47e01cc5` |
+| Clock caption | `480e8304/77d986a1/37d82a93` |
+| Lot tutorial (4 steps), Game Tips question | `everywin 4d2b68a1/a9000006 dismiss a9000006`, `everywin ec360e31/3 dismiss 3` |
+| Leave-lot question (cTSWinPictureDialog) | `everywin 8c3512b2 dismiss 5301814c` (save; `53018149` don't save, `53018147` cancel) |
+| CAS: wait for, cancel (X), then Yes | `whenwin 0/1/6cb7ea1a`, `press 0/1/6cb7ea1a/105`, `whenmodal dismiss 5301814c` |
+
+`480e8304/f15c6b85/1000`-`1003` are the camera disc, not speeds. Lot 6 (120 Siena Street) shows no clock or speed
+buttons (3 of 3 runs). Leaving a lot that has simulated since its save asks the leave-lot question; without the
+everywin, a210 stays on the lot.
+
+**Camera.** `camera` logs the neighbourhood camera (target x z, distance, zoom level, heading); `camera set|snap X Z
+DIST ZOOM HEADING`, `camera pin ...` (re-applied each tick while the game moves it) and `camera unpin`, on the hood view's
+cCameraNeighborhood. The camera differs per entry (the first arrival's fly-in, then the view the player left), so
+pixel clicks on hood lots miss. Pinned after the start-up notices (the fly-in is over by then) the pin re-applied 0 times
+in 3 of 3 tours; pinned at the hood-ready state it does re-apply. Only scenarios that click or compare hood pixels need
+it (live-belladonna, hood-view-shots, hood-riverblossom-shots, ui-compare's hood device list); lots are entered with
+`loadlot N`, which needs no camera.
+
+**Step-wise mode** (`tools/gamectl.ps1`): `gamectl.ps1 -Instance 19 start [-Seed N] [-ResetUserData]` starts the
+instance quietly and returns once its fresh host log shows the control worker; then each call sends one command and
+prints the host's new `control:` lines (until quiet for `-Settle` ms, or `-Until REGEX` within `-Wait` s), then a
+frameshot to local/screenshots/<stamp>-i<N>-ctl-<word>.png. `gamectl.ps1 -Instance 19 stop` ends it. Tested with state,
+press, whenwin, whenstate ... -Until, everywin, camera, loadlot, modal: 13 of 13 calls answered.
+
+**Phase times:** `tools/py -I tools/phases.py LOG... [--table]` gives each `mark`'s wall seconds, frames and simulator
+frames from host logs (kept logs: local/saves/<stamp>-i<N>-<keep>.ts2host.log).
+
+**Reliability** (instance 19, -Quiet -ResetUserData, seeds 1-4, 2026-12-01; 11 scenario runs and one gamectl session):
+
+| Command / recipe | Passed / runs |
+|---|---|
+| whenstate menu, hoodview, hood, lot | 12/12 each (hood: one miss was the `until:` prefix bug above) |
+| start-up notices whenwin + dismiss | 10/10 |
+| tutorial and Game Tips everywin | 6/6 runs each |
+| leave-lot question everywin | 6/6 |
+| Save a230 + `saved:` | 6/6 |
+| Neighborhood a210 back to the hood | 9/11 (both failures before the leave-lot everywin existed; 6/6 since) |
+| CAS entry whenwin; CAS cancel + Yes | 4/4; 3/3 |
+| game's own quit (`quit:`), exit code 0 | 3/3 |
+| press (18 per tour) | all, except the lot-6 speed button (no such window there: removed) |
+| gamectl calls | 13/13 |
+
+**On our own exe.** `boot_window_unmapped` takes the same commands without the host or the image (`scenario.ps1 -Unmapped`,
+`smoke.py --unmapped`; the differences are in `docs/subsystems/startup/boot-gate.md`, "Scenarios without the image").
+
+### Tours
+
+`tools/scenarios/tour-belladonna.txt`: one run through menu -> Belladonna Cove -> lot 10 (tutorial and tips cleared)
+-> live at each speed -> buy -> build -> save -> Neighborhood -> lot 6 -> Neighborhood -> Create New Family (CAS) ->
+cancel -> the game's own quit, every input a window press or a state wait, with `mark phase-NAME` between phases. Run
+`scenario.ps1 @tour-belladonna -Quiet -ResetUserData [-Seed N]`; the coverage, slot-trace and profile switches ride on
+it like any scenario. Passed 3 of 3 (seeds 1-3); phase seconds (phases.py):
+
+| Phase | s1 | s2 | s3 |
+|---|---:|---:|---:|
+| start (to the menu) | 15.9 | 19.3 | 19.1 |
+| menu (thumbnail, Play) | 5.5 | 10.9 | 6.1 |
+| hoodview (to the notices) | 26.0 | 24.6 | 25.8 |
+| hood (pin, shot, loadlot 10) | 17.4 | 17.7 | 15.5 |
+| lot (to tips) | 8.1 | 7.5 | 7.4 |
+| live (4 speeds, 300 sim frames) | 28.1 | 27.7 | 27.6 |
+| buy | 4.0 | 4.0 | 4.0 |
+| build | 6.1 | 6.0 | 6.0 |
+| save | 7.2 | 7.5 | 6.9 |
+| to hood | 11.2 | 11.0 | 11.0 |
+| hood2 (loadlot 6) | 9.1 | 9.4 | 10.0 |
+| lot2 (300 sim frames) | 16.1 | 16.5 | 16.0 |
+| to hood again | 10.9 | 11.0 | 10.4 |
+| hood3 (family bin) | 17.8 | 17.6 | 21.9 |
+| CAS (entry, cancel) | 12.7 | 13.0 | 13.0 |
+| hood4 | 3.2 | 3.3 | 3.3 |
+| quit | 2.1 | 2.1 | 1.9 |
+| total | 201.3 | 209.1 | 206.0 |
+
+**Old -> new.** Run times of the validation scenarios are from smoke batch local/traces/smoke-611b021c (parallel
+instances, so slower than a lone run); the tour's from lone runs.
+
+| Scenario (validation) | Time | What it covers | Covered by the tour? |
+|---|---:|---|---|
+| own-start-menu | 0:56 | boot, menu, the game's own quit | yes (start, menu, quit; the tour quits from the hood) |
+| services-menu (validate.sh) | ~0:51 | own-start-menu + `services` at the menu | stays: the measurement is at the menu; a `services` step could ride on the tour's phase-menu |
+| lot-resave | 5:02 | lot 10 load, UI save, screenshots | yes (phase-lot, phase-save), without pixel clicks |
+| lot-save-frames (validate.sh) | ~5:07 | lot 6 saved at fixed ticks, for save diffs | stays: the save must come at an exact frame |
+| lot-townie-trace | 5:02 | lot 6 load with a simtrace | stays: the trace window must start at the enter-lot request |
+| lot-simtrace, lot-simtrace-108 | 5:16, 5:48 | 300000 primitives on lot 10 / 108 | stays: fixed trace windows compared across runs |
+| cas | 8:41 | CAS: create a Sim, ages, randomize, 48 clicks | partly (entry and exit only); stays until a CAS tour does its edits by press |
+| **tour-belladonna** | 3:25 | all of the above flows in one run | new |
+
+Superseded (kept, referenced or useful for reference, not deleted): live-belladonna (marked UNRELIABLE: its pixel lot
+click; the tour's lot phases do it by loadlot) and the five surveys (wintree-survey, ctl-commands-, ctl-save-,
+ctl-save2-, ctl-save3-survey: they found the ids above). The lot-save-probe* files stay as they are: diagnostic
+variants of lot-save-frames for one investigation each, tied to its fixed ticks.
+
+**Validation's smoke set** (user decision 2026-12-01, notes/decisions.md; in tools/validate.sh since then):
+own-start-menu and lot-resave are replaced by tour-belladonna x3 (about 3.5 min instead of 1 + 5 min a run, and it adds buy, build, a second lot, CAS
+entry and exit, and the hood round trips); kept: lot-save-frames, lot-townie-trace and the lot-simtrace pair for their
+exact windows, services-menu for its measurement, and cas until a CAS tour presses its edits.
+
+`tools/scenarios/tour-wide.txt` (lane 261201c, for coverage): menu -> Belladonna Cove -> hood decorations (the five
+categories, Flora's first item, a placement click with the camera pinned, undo) -> lot 10 -> buy (nine categories,
+each with its Back, then Seating's first item placed by a click, undo) -> build (twelve categories with their Backs)
+-> save -> Neighborhood -> Main menu -> Desiderata Valley (its three arrival notices) -> the game's own quit. Every
+input a press, a state or window wait, except the two placement clicks (client pixels on a pinned or saved camera).
+Three traced runs (seeds 1-3, ~4.5 min each) each reached the quit; runs 1-2 had the category steps wrong, run 3 is the
+committed script with every step taking (one run of this version: its reliability is not yet measured). Its coverage
+per phase: docs/coverage.md, "Coverage per scenario phase". What it found:
+- a category button aN00 (buy `480e8304/37d986a2/a00/a000/aN00`, build `480e8304/17d986a3/a8/a000/aN00`) replaces
+  the category list by its subcategory panel bN00, whose Back is `.../bN00/bN10` (hex digit N: build goes to ac00);
+  a second category press without the Back reads "no shown window";
+- the buy catalog's first item is `480e8304/37d986a2/898f42cd/8f42cd01/3`, the hood decorations' `c9615a3f/0/2d51756d/
+  51756d01/3`; undo is `480e8304/37d986a2/cc607033` (buy: enabled after a valid placement) and `c9615a3f/0/a1`
+  (decorations: never enabled, because no tried spot took the item: the clicks at 384,704 and 512,832 on the pinned
+  camera fell in a lot, 576,461 on a road; a spot of open land is still to be found);
+- a click in the lot's 3D view leaves no window focused, and the window commands found their tree from the focus:
+  every command read "no shown window" until the next UI click. host/control_wintree.cpp's GameTopWindow now keeps
+  the last top window found and uses it while nothing has focus;
+- the Main menu over a neighbourhood (`c9615a3f/4be6ed7e/2`) is the chooser with its thumbnails one level less deep
+  than at start-up: `cda360ce/N/a2` (1 Desiderata Valley), then Play `a001/b2`; leaving a just-saved hood asks
+  nothing. Desiderata's arrival notices are modal buttons c3 (the expansion's welcome), a, then cc800571, ~80 s after
+  Play under -Quiet, and hood-view stays 1 under the chooser, so the waits are on the notices' windows.
+
+### UI coverage tours
+
+Three scenarios that open the panels and dialogs the validation scenarios never reach (lane 261224q). Each goes to
+Belladonna Cove, presses its way through, saves nothing and ends with the game's own quit. Run them together with
+`tools/py -I tools/smoke.py --suite extended --repeats 2 --reset-userdata --seed 0x5eed0001`. They are not in validate.sh.
+
+| Scenario | What it opens | Wall time | Hooks run | New against CP#114 (only this tour) |
+|---|---|---:|---:|---:|
+| `tour-lot-ui` | live subpanels, family and aspiration trees, a pie-menu order, buy and build with undo/redo, design tool, album, options | 154 s | 916 | 163 (113) |
+| `tour-cas-editor` | a Sim and a cat through all CAS steps, family tree dialog, options | 148-154 s | 946 | 91 (46) |
+| `tour-nhood-ui` | lot card, bins, decorations, story album, options, all neighbourhood choosers, seasons | 119-124 s | 633 | 67 (19) |
+
+Batch scen261224q, build 237b7b2355: 9 of 9 passed (3 repeats, 3 instances, one seed), no faults, no traps, exit code 0. Hooks are
+those that ran in every repeat; the counters' last flush sometimes falls inside the shutdown and then adds up to 45
+destructors. With CP#114's seven logs (968 of 18,803 hooks, 87 of 1,346 constructors and factories) the union is 1,196 (6.4%) and
+98 (7.3%).
+
+What they check: every window shows, every button is enabled when its turn comes, nothing faults and the game quits with
+exit code 0. They do not check what a panel shows (`frameshot` steps keep a few pictures to look at).
+
+**What the hook percentage means.** `validate_result.py execution` counts calls that arrive through a patched original
+entry. Our code calling our code, and virtual calls through our vtables, are not counted, so the share *falls* as whole classes
+become ours, with the same scenarios. Compare runs of one build only, and read it as a lower bound of what ran.
+
+**Traps for whoever extends them:**
+- Pressing the live tab that is already selected folds the panel.
+- `press` goes past modality: a dialog under another one still takes it. Close dialogs in the order they opened.
+- A click in the 3D view only lands on what the comment says with the camera pinned (hood) or the lot's saved camera.
+- The wall view button (`480e8304/f15c6b85/1101`) opens a chooser with a modal loop of its own. Quitting with it open
+  faults (0xc0000005 at image rva 0x672e49), with our replacements and with `-Reference` alike, so it is the original's.
+  Always pick an entry (`480e8304/f15c6b85/4000/4`).
+- "Learn to Play" (`cda360ce/cda360ce/a2`) throws a C++ exception the game catches (a command file that isn't there), again
+  with `-Reference` too. The host's fault logger then probes the thrown object and logs access violations of its own
+  (KERNEL32, `IsBadReadPtr`), so the tours leave that button out.
+- CAS under `-Quiet` draws only sky and a tree, no room and no Sim; `-Reference` gives the same picture (25 pixels
+  differ). Its frames show the panels only.
+- CAS needs a first name before its accept button works: `clickwin` on the field, then `type:`.
+- The host logs the hook counters every 5 s: `wait:6` before `quit:`, or the last presses are not counted.
 
 ### Coordinator: the in-game comparison
 

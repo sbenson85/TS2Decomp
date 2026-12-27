@@ -364,7 +364,7 @@ uint32_t __cdecl BlockCompress(const Info *info, int32_t stride, const uint8_t *
         int32_t written;
         if (InfoInt(info, kInfoCompression) == 3) written = EncodeRecord(dest, image, imageBytes, &mode);
         else written = EncodeColourRecord(dest, reinterpret_cast<const uint32_t *>(image), imageBytes, &mode);
-        const uint32_t padded = static_cast<uint32_t>(written + 0xf) & ~0xfu;
+        const uint32_t recordBytes = static_cast<uint32_t>(written + 15) & ~15u; // rounded up to sixteen
         const int32_t area = height * width * 2;
         dest[4] = static_cast<uint8_t>(area);
         dest[2] = static_cast<uint8_t>(static_cast<uint32_t>(area) >> 16);
@@ -372,12 +372,12 @@ uint32_t __cdecl BlockCompress(const Info *info, int32_t stride, const uint8_t *
         dest[6] = static_cast<uint8_t>(static_cast<uint32_t>(width) >> 8);
         dest[7] = static_cast<uint8_t>(width);
         FreeMemory(image);
-        result = padded;
+        result = recordBytes;
         if (dropHeader != 0) {
-            result = padded - 8;
+            result = recordBytes - 8;
             std::memmove(dest, dest + 8, result);
             std::memset(dest + result, 0, 4);
-            std::memset(dest + (padded - 4), 0, 4);
+            std::memset(dest + (recordBytes - 4), 0, 4);
         }
     }
     return result;

@@ -1,22 +1,28 @@
 // Differential tests for nGZSceneGraph::cShader, part 1 (lane RT, src/sg/cShader.*).
 //
-// The game keeps its vtable and constructor; these are the bodies hooked at their RVAs. Each test builds objects in
+// cShader is a real class; our virtuals are called qualified (what the RVA adapters do), the destructor, deleting
+// destructor and constructor through the hook table's adapters, and the shared slot bodies through our compiler vtables
+// (cShader's, and BaseShader's for the template level the image has at 0xe758a0). Each test builds objects in
 // raw memory (the layout the header asserts), runs the original body and ours over the same bytes (the object put back
 // between the runs), and compares the answer, the object afterwards and the log of every call made on the fakes.
 //   SG_ShaderPartVecDiffer 0xaa3d20     SG_ShaderPassEquals 0xaa6510      SG_ShaderPassReset 0xaa6b60
 //   SG_ShaderPassEndState 0xaa6e50      SG_ShaderQueryInterface 0xaa6950  SG_ShaderResetPasses 0xaa6b30
 //   SG_ShaderIsEqual 0xaa6470           SG_ShaderApply 0xaa69e0
-// The fake parts (cIShaderPart) log every slot; the fake shaders log QueryInterface / AddRef; the apply functions log
+// The fake parts log every slot; the fake shaders log QueryInterface / AddRef; the apply functions log
 // their five arguments. The texture handles of a pass go through the texture manager the image caches at 0x10f8f94: a
 // fake planted there answers slot 23 (the lookup) with a fake part.
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
+#include "fuzz_helpers.h"
 #include "game/game.h"
 #include "hook/hooks.h"
 #include "rz/cRZStd.h"
 #include "rz/cRZString.h"
+#include "shape.h"
 #include "sg/cShader.h"
+#include "sg/cShaderInit.h"
+#include "vt_pairs.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -40,34 +46,45 @@ void Note(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint
     gLog += buf;
 }
 
-struct FakePart : cIShaderPart {
+struct FakePart {
     uint32_t id = 0;
-    void Slot0() override { Note("s0", id); }
-    void AddRef() override { Note("s1", id); }
-    void Release() override { Note("release", id); }
-    void Reset() override { Note("reset", id); }
-    void Slot4() override { Note("s4", id); }
-    void Slot5() override { Note("s5", id); }
-    void Slot6() override { Note("s6", id); }
-    void Slot7() override { Note("s7", id); }
-    ShaderFrame *MapFrame(ShaderFrame *, ShaderRenderCtx *) override { Note("s8", id); return nullptr; }
+    virtual void Slot0() { Note("s0", id); }
+    virtual void AddRef() { Note("s1", id); }
+    virtual void Release() { Note("release", id); }
+    virtual void Reset() { Note("reset", id); }
+    virtual void Slot4() { Note("s4", id); }
+    virtual void Slot5() { Note("s5", id); }
+    virtual void Slot6() { Note("s6", id); }
+    virtual void Slot7() { Note("s7", id); }
+    virtual ShaderFrame *MapFrame(ShaderFrame *, cGeometryRenderContext *) { Note("s8", id); return nullptr; }
     // Slot 9 maps a key: the answer is the part's own key array (the scratch argument is left alone).
     uint32_t mapped[3] = {0, 0, 0};
-    const uint32_t *Slot9(void *, const void *key) override
+    virtual const uint32_t *Slot9(void *, const void *key)
     {
         const uint32_t *k = static_cast<const uint32_t *>(key);
         Note("s9", id, k[0], k[1], k[2]);
         return mapped;
     }
-    void Slot10() override { Note("s10", id); }
-    void Apply(ShaderRenderCtx *, ShaderFrame *) override { Note("s11", id); }
-    void Slot12(void *device, const void *key) override
+    virtual void Slot10() { Note("s10", id); }
+    virtual void Apply(cGeometryRenderContext *, ShaderFrame *) { Note("s11", id); }
+    virtual void Slot12(void *device, const void *key)
     {
         const uint32_t *k = static_cast<const uint32_t *>(key);
         Note("s12", id, uint32_t(uintptr_t(device)), k[0], k[1] * 7 + k[2]);
     }
-    void EndState(void *c) override { Note("endstate", id, uint32_t(uintptr_t(c))); }
+    virtual void EndState(cGeometryRenderContext *c) { Note("endstate", id, uint32_t(uintptr_t(c))); }
 };
+
+// A fake part as whatever interface a pass member holds it as.
+struct AnyPart {
+    FakePart *p;
+    template <class T> operator T *() const { return reinterpret_cast<T *>(p); }
+};
+cIShaderComponent *Part(FakePart &p) { return AnyPart{&p}; }
+template <class T> void Flip(T *&field, FakePart &p) { field = field ? nullptr : static_cast<T *>(AnyPart{&p}); }
+
+// The pass's padding byte at +0x3f.
+uint8_t &Pad3f(ShaderPass &p) { return reinterpret_cast<uint8_t *>(&p)[0x3f]; }
 
 // QueryInterface answers: 0 false, 1 true and *out = gQiTarget, 2 true and *out untouched.
 int gQiMode = 0;
@@ -78,14 +95,13 @@ struct FakeShader : cShader {
     uint32_t id = 0;
     FakeShader()
     {
-        mRefCount = 0;
-        mEnabled = 0;
-        std::memset(mPad9, 0, sizeof(mPad9));
         std::memset(&mPasses, 0, sizeof(mPasses));
         std::memset(mRanges, 0, sizeof(mRanges));
         std::memset(&mInfo, 0, sizeof(mInfo));
         mHash = 0;
     }
+    // The passes are the test's storage: the base destructor must not free them.
+    ~FakeShader() override { mPasses = PassVec{}; }
     bool QueryInterface(uint32_t iid, void **out) override
     {
         Note("qi", id, iid, out ? 1 : 0);
@@ -95,38 +111,37 @@ struct FakeShader : cShader {
     }
     uint32_t AddRef() override { Note("addref", id); return ++mRefCount; }
     uint32_t Release() override { return 0; }
-    void ResetPasses() override {}
-    void SetEnabled(bool) override {}
-    bool GetEnabled() override { return false; }
+    void Reset() override {}
+    void SetRegistered(bool) override {}
+    bool IsRegistered() override { return false; }
     uint32_t GetHash() override { return 0; }
-    bool IsEqual(cShader *) override { return false; }
-    bool Build(void *, const ShaderInitView *, const uint32_t *, const ShaderKey *, bool) override { return false; }
+    bool IsEquivalent(cIShader *) override { return false; }
+    bool Build(nGZGraphic4::cIDeviceDX *, const ShaderInitData *, const ShaderBufferTable *, const ShaderKey *, bool) override { return false; }
     ShaderInfo *GetInfo() override { Note("getinfo", id); return &mInfo; }
     // Slot 10 as Build asks it (the answer is the test's; the arguments are logged: the same objects on both sides).
-    bool Slot10(void *a, void *b, void *c, void *d) override
+    bool Validate(const ShaderKey *a, const ShaderKey *b, const ShaderBufferTable *c, nGZGraphic4::cIDeviceDX *d) override
     {
         Note("slot10", uint32_t(uintptr_t(a)), uint32_t(uintptr_t(b)), uint32_t(uintptr_t(c)), uint32_t(uintptr_t(d)));
         return gSlot10;
     }
-    void Apply(ShaderRenderCtx *, ShaderFrame *) override {}
-    void Dump(void *, uint32_t) override {}
-    void Delete(uint32_t) override {}
+    void Apply(cGeometryRenderContext *, ShaderFrame *) override {}
+    void Dump(cIGZOStream *, uint32_t) override {}
 };
 
 // Everything one pass or shader needs to live: the parts, the vectors' storage.
 struct Rig {
     FakePart parts[4];
-    std::deque<std::vector<cIShaderPart *>> vecs;
+    std::deque<std::vector<cIShaderComponent *>> vecs;
     Rig()
     {
         for (uint32_t i = 0; i < 4; ++i) parts[i].id = i + 1;
     }
-    cIShaderPart *Pick(std::mt19937 &rng, bool allowNull)
+    AnyPart Pick(std::mt19937 &rng, bool allowNull)
     {
         const uint32_t k = rng() % (allowNull ? 5 : 4);
-        return k == 4 ? nullptr : &parts[k];
+        return AnyPart{k == 4 ? nullptr : &parts[k]};
     }
-    void SetVec(ShaderPartVec &v, std::vector<cIShaderPart *> contents)
+    void SetVec(ShaderPartVec &v, std::vector<cIShaderComponent *> contents)
     {
         vecs.push_back(std::move(contents));
         auto &s = vecs.back();
@@ -136,34 +151,34 @@ struct Rig {
     }
     void RandVec(std::mt19937 &rng, ShaderPartVec &v)
     {
-        std::vector<cIShaderPart *> c;
-        for (uint32_t n = rng() % 4; n > 0; --n) c.push_back(&parts[rng() % 4]);
+        std::vector<cIShaderComponent *> c;
+        for (uint32_t n = rng() % 4; n > 0; --n) c.push_back(Part(parts[rng() % 4]));
         SetVec(v, std::move(c));
     }
     void RandPass(std::mt19937 &rng, ShaderPass &p, bool handles)
     {
         std::memset(&p, 0, sizeof(p));
-        p.mB4 = rng() % 3;
-        p.mB5 = rng() % 2;
-        p.mB6 = rng() % 2;
-        p.mB7 = rng() % 2;
-        p.mB3c = rng() % 2;
-        p.mB3d = rng() % 2;
-        p.mB3e = rng() % 2;
-        p.m40 = rng() % 3;
-        p.m44 = rng();
-        p.mP8 = Pick(rng, true);
-        p.mPc = Pick(rng, true);
-        p.mP10 = Pick(rng, true);
-        p.mP20 = Pick(rng, true);
-        p.mP48 = Pick(rng, true);
-        p.mP4c = Pick(rng, true);
-        p.mP50 = Pick(rng, true);
-        p.mP54 = Pick(rng, true);
-        RandVec(rng, p.mV14);
-        RandVec(rng, p.mV24);
-        RandVec(rng, p.mV30);
-        RandVec(rng, p.mV58);
+        p.mAlwaysApplyStateBlock = rng() % 3;
+        p.mHardware = rng() % 2;
+        p.mHardwareVertexProcessing = rng() % 2;
+        p.mWholeVertexFormat = rng() % 2;
+        p.mModifiedEachFrame = rng() % 2;
+        p.mRenderEachFrame = rng() % 2;
+        p.mClipAlways = rng() % 2;
+        p.mLayer = rng() % 3;
+        p.mHash = rng();
+        p.mStrategy = Pick(rng, true);
+        p.mPreprocessProgram = Pick(rng, true);
+        p.mPreprocessDeclaration = Pick(rng, true);
+        p.mStateBlock = Pick(rng, true);
+        p.mDeclaration = Pick(rng, true);
+        p.mHardwareDeclaration = Pick(rng, true);
+        p.mVertexProgram = Pick(rng, true);
+        p.mPixelProgram = Pick(rng, true);
+        RandVec(rng, p.mPreprocessControllers);
+        RandVec(rng, p.mDynamicControllers);
+        RandVec(rng, p.mEndStateControllers);
+        RandVec(rng, p.mControllers);
         for (uint32_t &h : p.mHandles) h = (handles && rng() % 3 == 0) ? 1 + rng() % 50 : 0xffffffffu;
     }
     // A pass equal to src in value, with vectors of its own.
@@ -171,12 +186,12 @@ struct Rig {
     {
         dst = src;
         auto copy = [&](const ShaderPartVec &from, ShaderPartVec &to) {
-            SetVec(to, std::vector<cIShaderPart *>(from.mBegin, from.mEnd));
+            SetVec(to, std::vector<cIShaderComponent *>(from.mBegin, from.mEnd));
         };
-        copy(src.mV14, dst.mV14);
-        copy(src.mV24, dst.mV24);
-        copy(src.mV30, dst.mV30);
-        copy(src.mV58, dst.mV58);
+        copy(src.mPreprocessControllers, dst.mPreprocessControllers);
+        copy(src.mDynamicControllers, dst.mDynamicControllers);
+        copy(src.mEndStateControllers, dst.mEndStateControllers);
+        copy(src.mControllers, dst.mControllers);
     }
 };
 
@@ -227,15 +242,15 @@ DIFF_TEST(SG_ShaderPartVecDiffer, 0xaa3d20)
     std::mt19937 rng(0xaa3d20);
     Rig rig;
     for (int i = 0; i < 600; ++i) {
-        std::vector<cIShaderPart *> a, b;
+        std::vector<cIShaderComponent *> a, b;
         const uint32_t na = rng() % 4;
-        for (uint32_t k = 0; k < na; ++k) a.push_back(&rig.parts[rng() % 4]);
+        for (uint32_t k = 0; k < na; ++k) a.push_back(Part(rig.parts[rng() % 4]));
         b = a;
         switch (i % 5) {
-        case 1: if (!b.empty()) b[rng() % b.size()] = &rig.parts[rng() % 4]; break; // may or may not differ
-        case 2: b.push_back(&rig.parts[0]); break;
+        case 1: if (!b.empty()) b[rng() % b.size()] = Part(rig.parts[rng() % 4]); break; // may or may not differ
+        case 2: b.push_back(Part(rig.parts[0])); break;
         case 3: if (!b.empty()) b.pop_back(); break;
-        case 4: b.clear(); for (uint32_t k = rng() % 4; k > 0; --k) b.push_back(&rig.parts[rng() % 4]); break;
+        case 4: b.clear(); for (uint32_t k = rng() % 4; k > 0; --k) b.push_back(Part(rig.parts[rng() % 4])); break;
         default: break;
         }
         ShaderPartVec va{}, vb{};
@@ -263,31 +278,31 @@ DIFF_TEST(SG_ShaderPassEquals, 0xaa6510)
             ShaderPass b;
             rig.CopyPass(a, b);
             switch (k) {
-            case 0: b.mB4 ^= 1; break;
-            case 1: b.mB5 ^= 1; break;
-            case 2: b.mB6 ^= 1; break;
-            case 3: b.mB7 ^= 1; break;
-            case 4: b.mB3c ^= 1; break;
-            case 5: b.mB3d ^= 1; break;
-            case 6: b.mB3e ^= 1; break;
-            case 7: b.mP8 = b.mP8 ? nullptr : &rig.parts[0]; break;
-            case 8: b.mPc = b.mPc ? nullptr : &rig.parts[0]; break;
-            case 9: b.mP10 = b.mP10 ? nullptr : &rig.parts[0]; break;
-            case 10: b.mP20 = b.mP20 ? nullptr : &rig.parts[0]; break;
-            case 11: rig.SetVec(b.mV14, std::vector<cIShaderPart *>(a.mV14.mBegin, a.mV14.mEnd)); if (a.mV14.mBegin != a.mV14.mEnd) *b.mV14.mBegin = *b.mV14.mBegin == &rig.parts[3] ? &rig.parts[2] : &rig.parts[3]; break;
-            case 12: { std::vector<cIShaderPart *> v(a.mV24.mBegin, a.mV24.mEnd); v.push_back(&rig.parts[1]); rig.SetVec(b.mV24, v); break; }
-            case 13: rig.SetVec(b.mV24, std::vector<cIShaderPart *>(a.mV24.mBegin, a.mV24.mEnd)); if (a.mV24.mBegin != a.mV24.mEnd) *b.mV24.mBegin = *b.mV24.mBegin == &rig.parts[3] ? &rig.parts[2] : &rig.parts[3]; break;
-            case 14: { std::vector<cIShaderPart *> v(a.mV30.mBegin, a.mV30.mEnd); v.push_back(&rig.parts[1]); rig.SetVec(b.mV30, v); break; }
-            case 15: rig.SetVec(b.mV30, std::vector<cIShaderPart *>(a.mV30.mBegin, a.mV30.mEnd)); if (a.mV30.mBegin != a.mV30.mEnd) *b.mV30.mBegin = *b.mV30.mBegin == &rig.parts[3] ? &rig.parts[2] : &rig.parts[3]; break;
-            case 16: b.m40 ^= 1; break;
+            case 0: b.mAlwaysApplyStateBlock ^= 1; break;
+            case 1: b.mHardware ^= 1; break;
+            case 2: b.mHardwareVertexProcessing ^= 1; break;
+            case 3: b.mWholeVertexFormat ^= 1; break;
+            case 4: b.mModifiedEachFrame ^= 1; break;
+            case 5: b.mRenderEachFrame ^= 1; break;
+            case 6: b.mClipAlways ^= 1; break;
+            case 7: Flip(b.mStrategy, rig.parts[0]); break;
+            case 8: Flip(b.mPreprocessProgram, rig.parts[0]); break;
+            case 9: Flip(b.mPreprocessDeclaration, rig.parts[0]); break;
+            case 10: Flip(b.mStateBlock, rig.parts[0]); break;
+            case 11: rig.SetVec(b.mPreprocessControllers, std::vector<cIShaderComponent *>(a.mPreprocessControllers.mBegin, a.mPreprocessControllers.mEnd)); if (a.mPreprocessControllers.mBegin != a.mPreprocessControllers.mEnd) *b.mPreprocessControllers.mBegin = *b.mPreprocessControllers.mBegin == Part(rig.parts[3]) ? Part(rig.parts[2]) : Part(rig.parts[3]); break;
+            case 12: { std::vector<cIShaderComponent *> v(a.mDynamicControllers.mBegin, a.mDynamicControllers.mEnd); v.push_back(Part(rig.parts[1])); rig.SetVec(b.mDynamicControllers, v); break; }
+            case 13: rig.SetVec(b.mDynamicControllers, std::vector<cIShaderComponent *>(a.mDynamicControllers.mBegin, a.mDynamicControllers.mEnd)); if (a.mDynamicControllers.mBegin != a.mDynamicControllers.mEnd) *b.mDynamicControllers.mBegin = *b.mDynamicControllers.mBegin == Part(rig.parts[3]) ? Part(rig.parts[2]) : Part(rig.parts[3]); break;
+            case 14: { std::vector<cIShaderComponent *> v(a.mEndStateControllers.mBegin, a.mEndStateControllers.mEnd); v.push_back(Part(rig.parts[1])); rig.SetVec(b.mEndStateControllers, v); break; }
+            case 15: rig.SetVec(b.mEndStateControllers, std::vector<cIShaderComponent *>(a.mEndStateControllers.mBegin, a.mEndStateControllers.mEnd)); if (a.mEndStateControllers.mBegin != a.mEndStateControllers.mEnd) *b.mEndStateControllers.mBegin = *b.mEndStateControllers.mBegin == Part(rig.parts[3]) ? Part(rig.parts[2]) : Part(rig.parts[3]); break;
+            case 16: b.mLayer ^= 1; break;
             // fields the comparison ignores
-            case 17: b.m44 ^= 0x55; break;
-            case 18: b.mP48 = b.mP48 ? nullptr : &rig.parts[0]; break;
-            case 19: b.mP4c = b.mP4c ? nullptr : &rig.parts[0]; break;
-            case 20: rig.SetVec(b.mV58, {&rig.parts[0], &rig.parts[1]}); break;
+            case 17: b.mHash ^= 0x55; break;
+            case 18: Flip(b.mDeclaration, rig.parts[0]); break;
+            case 19: Flip(b.mHardwareDeclaration, rig.parts[0]); break;
+            case 20: rig.SetVec(b.mControllers, {Part(rig.parts[0]), Part(rig.parts[1])}); break;
             case 21: b.mHandles[3] ^= 1; break;
             case 22: b.mApply = reinterpret_cast<ShaderPass::ApplyFn>(uintptr_t(0x1234)); break;
-            case 23: b.mPad3f = 7; break;
+            case 23: Pad3f(b) = 7; break;
             default: break;
             }
             const bool x = original(&a, &b);
@@ -309,7 +324,7 @@ DIFF_TEST(SG_ShaderPassReset, 0xaa6b60)
         ShaderPass p;
         rig.RandPass(rng, p, true);
         if (i % 7 == 0) std::fill(std::begin(p.mHandles), std::end(p.mHandles), 0xffffffffu);
-        if (i % 11 == 0) std::memset(&p.mP8, 0, 0xc); // the first three pointers null
+        if (i % 11 == 0) std::memset(&p.mStrategy, 0, 0xc); // the first three pointers null
         ShaderPass saved = p;
         gLog.clear();
         original(&p);
@@ -340,7 +355,7 @@ DIFF_TEST(SG_ShaderPassEndState, 0xaa6e50)
         original(&p, arg);
         const std::string logA = gLog;
         gLog.clear();
-        p.EndState(arg);
+        p.EndState(static_cast<cGeometryRenderContext *>(arg));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: original\n%sours\n%s", i, logA.c_str(), gLog.c_str());
     }
@@ -360,7 +375,7 @@ DIFF_TEST(SG_ShaderQueryInterface, 0xaa6950)
             const bool x = original(&a, iid, nullOut ? nullptr : &outA);
             const std::string logA = gLog;
             gLog.clear();
-            const bool y = b.QueryInterfaceBody(iid, nullOut ? nullptr : &outB);
+            const bool y = b.cShader::QueryInterface(iid, nullOut ? nullptr : &outB);
             ++ctx.cases;
             const bool sameOut = (outA == reinterpret_cast<void *>(0x12345678)) == (outB == reinterpret_cast<void *>(0x12345678)) &&
                                  (outA != &a || outB == &b);
@@ -390,7 +405,7 @@ DIFF_TEST(SG_ShaderResetPasses, 0xaa6b30)
         const std::vector<ShaderPass> after = passes;
         passes = saved;
         gLog.clear();
-        s.ResetPassesBody();
+        s.cShader::Reset();
         ++ctx.cases;
         bool same = after.size() == passes.size();
         for (size_t k = 0; same && k < after.size(); ++k) same = std::memcmp(&after[k], &passes[k], sizeof(ShaderPass)) == 0;
@@ -423,7 +438,7 @@ DIFF_TEST(SG_ShaderIsEqual, 0xaa6470)
             if (k >= 0 && k < 26) b.mRanges[k] ^= 1;
             if (k == 26) { qb.push_back(qb.empty() ? ShaderPass{} : qb.back()); }
             if (k == 27 && !qb.empty()) qb.pop_back();
-            if (k >= 28 && k < 31 && size_t(k - 28) < qb.size()) qb[k - 28].mB4 ^= 1;
+            if (k >= 28 && k < 31 && size_t(k - 28) < qb.size()) qb[k - 28].mAlwaysApplyStateBlock ^= 1;
             SetPasses(a, qa);
             SetPasses(b, qb);
             FakeShader a2; // a third shader with a's contents: the answer of mode 3
@@ -438,7 +453,7 @@ DIFF_TEST(SG_ShaderIsEqual, 0xaa6470)
                 const bool x = original(&a, &b);
                 const std::string logA = gLog;
                 gLog.clear();
-                const bool y = a.IsEqualBody(&b);
+                const bool y = a.cShader::IsEquivalent(&b);
                 ++ctx.cases;
                 if (x != y || logA != gLog)
                     ctx.Fail("base %d variation %d mode %d: original %d (%s), ours %d (%s)", base, k, mode, x, logA.c_str(), y,
@@ -451,7 +466,7 @@ DIFF_TEST(SG_ShaderIsEqual, 0xaa6470)
             const bool x = original(&a, &a);
             const std::string logA = gLog;
             gLog.clear();
-            const bool y = a.IsEqualBody(&a);
+            const bool y = a.cShader::IsEquivalent(&a);
             ++ctx.cases;
             if (x != y || logA != gLog) ctx.Fail("self: original %d ours %d", x, y);
         }
@@ -462,18 +477,20 @@ DIFF_TEST(SG_ShaderIsEqual, 0xaa6470)
 // ---- 0xaa69e0 -----------------------------------------------------------------------------------------------------------
 namespace {
 ShaderPass *gFirstPass = nullptr;
-void __fastcall ApplyPass(ShaderPass *self, void *, ShaderRenderCtx *rc, ShaderFrame *frame, uint32_t *out, uint32_t flag)
+void __fastcall ApplyPass(ShaderPass *self, void *, cGeometryRenderContext *rc, ShaderFrame *frame, uint32_t *out, uint32_t flag)
 {
-    Note("apply", uint32_t(self - gFirstPass), uint32_t(uintptr_t(rc)) ^ uint32_t(uintptr_t(frame)), *out, flag);
+    // Narrowed to the flag's low byte: 0xaa69e0 passes a stack dword (the argument slot of the context pointer) with only
+    // that byte written, and the eight apply functions (0xaa44d0 .. 0xaa43a0) read only it.
+    Note("apply", uint32_t(self - gFirstPass), uint32_t(uintptr_t(rc)) ^ uint32_t(uintptr_t(frame)), *out, flag & 0xff);
     *out += 0x10 + uint32_t(self - gFirstPass);
 }
 } // namespace
 
 DIFF_TEST(SG_ShaderApply, 0xaa69e0)
 {
-    auto original = ctx.Original<void(__thiscall *)(cShader *, ShaderRenderCtx *, ShaderFrame *)>(0xaa69e0);
+    auto original = ctx.Original<void(__thiscall *)(cShader *, cGeometryRenderContext *, ShaderFrame *)>(0xaa69e0);
     std::vector<uint8_t> rcMem(0x2c0);
-    ShaderRenderCtx *rc = reinterpret_cast<ShaderRenderCtx *>(rcMem.data());
+    cGeometryRenderContext *rc = reinterpret_cast<cGeometryRenderContext *>(rcMem.data());
     std::vector<uint8_t> frameMem(0x40);
     ShaderFrame *frame = reinterpret_cast<ShaderFrame *>(frameMem.data());
     uint32_t pool = 0x77;
@@ -494,8 +511,8 @@ DIFF_TEST(SG_ShaderApply, 0xaa69e0)
         for (ShaderPass &p : pp) rig.RandPass(rng, p, false);
         SetPasses(cur, pc);
         SetPasses(prev, pp);
-        prev.mInfo.m90 = (bits >> 12) & 1;
-        cur.mInfo.m90 = (bits >> 13) & 1;
+        prev.mInfo.mHasEndState = (bits >> 12) & 1;
+        cur.mInfo.mHasEndState = (bits >> 13) & 1;
         gFirstPass = pc.data();
         const int shape = (bits >> 14) % 4; // 0 and 3 the same shader, 1 another shader, 2 none
         mode = shape == 1 ? &prev : shape == 2 ? nullptr : &cur;
@@ -503,16 +520,16 @@ DIFF_TEST(SG_ShaderApply, 0xaa69e0)
         rc->mShader = mode;
         std::memset(frameMem.data(), 0, frameMem.size());
         pool = 0x77 + (bits & 1);
-        frame->m0c = 0x40 + ((bits >> 1) & 1);
-        frame->m2c = &pool;
-        rc->m294 = 0x40 + (rng() & 1);
-        rc->m290 = 0x77 + (rng() & 1);
+        frame->mGeometry = reinterpret_cast<cIGeometryRender *>(uintptr_t(0x40 + ((bits >> 1) & 1)));
+        frame->mNodeRecord = reinterpret_cast<cIRenderableNode *const *>(&pool);
+        rc->mLastGeometry = reinterpret_cast<cIGeometryRender *>(uintptr_t(0x40 + (rng() & 1)));
+        rc->mLastNode = reinterpret_cast<cIRenderableNode *>(uintptr_t(0x77 + (rng() & 1)));
         if (shape == 0 || shape == 3) { // mostly equal, so that the reuse answer is reached and each test fails in turn
-            if (bits & (1u << 20)) rc->m294 = frame->m0c;
-            if (bits & (1u << 21)) rc->m290 = pool;
+            if (bits & (1u << 20)) rc->mLastGeometry = frame->mGeometry;
+            if (bits & (1u << 21)) rc->mLastNode = reinterpret_cast<cIRenderableNode *>(uintptr_t(pool));
         }
-        frame->m16 = ((bits >> 4) & 3) == 0 ? 8 : ((bits >> 24) & 1) ? 0xf7 : 0;
-        frame->m38 = ((bits >> 6) & 3) == 0 ? 2 : (bits >> 22) & 1 ? 5 : 0;
+        frame->mDrawFlags = ((bits >> 4) & 3) == 0 ? 8 : ((bits >> 24) & 1) ? 0xf7 : 0;
+        frame->mStateBits = ((bits >> 6) & 3) == 0 ? 2 : (bits >> 22) & 1 ? 5 : 0;
         std::vector<uint8_t> saved = rcMem;
         gLog.clear();
         original(&cur, rc, frame);
@@ -520,9 +537,9 @@ DIFF_TEST(SG_ShaderApply, 0xaa69e0)
         const std::vector<uint8_t> after = rcMem;
         rcMem = saved;
         gLog.clear();
-        cur.ApplyBody(rc, frame);
+        cur.cShader::Apply(rc, frame);
         ++ctx.cases;
-        if (mode == &cur && rc->mSame) ++sameCases;
+        if (mode == &cur && rc->mSamePass) ++sameCases;
         if (logA != gLog || after != rcMem) ctx.Fail("iter %d shape %d count %d: original\n%sours\n%s(state equal %d)", iter, shape, count, logA.c_str(), gLog.c_str(), after == rcMem);
     }
     if (sameCases < 20) ctx.Fail("only %d cases reached the reuse answer", sameCases);
@@ -590,14 +607,22 @@ int32_t __cdecl StandReport(cRZStd *self, const char *group, int32_t level, cons
     const uint32_t pass = std::strchr(format, '%') ? va_arg(args, uint32_t) : 0;
     va_end(args);
     gLog += "report ";
-    gLog += self->File();
+    gLog += self->mFile;
     gLog += " ";
     gLog += group;
     char buf[64];
-    std::snprintf(buf, sizeof(buf), " %u %d %x %x\n", self->mSecond, level, self->mFlags, pass);
+    std::snprintf(buf, sizeof(buf), " %u %d %x %x\n", self->mLine, level, self->mFlags, pass);
     gLog += buf;
     gLog += format;
     return 0;
+}
+
+// Random words for the buffer pointers (nothing follows them).
+void FillTable(ShaderBufferTable &table, std::mt19937 &rng)
+{
+    uint32_t words[0x22];
+    for (uint32_t &w : words) w = rng();
+    std::memcpy(&table, words, sizeof(table));
 }
 
 struct ValidateRig {
@@ -605,7 +630,7 @@ struct ValidateRig {
     FakeDevB dev;
     FakeSet sets[3];
     FakeList lists[3];
-    uint32_t table[0x22];
+    ShaderBufferTable table;
     ShaderKey key;
     explicit ValidateRig(std::mt19937 &rng)
     {
@@ -616,19 +641,19 @@ struct ValidateRig {
             lists[i].count = rng() % 4;
             sets[i].list = &lists[i];
         }
-        for (uint32_t &t : table) t = rng();
+        FillTable(table, rng);
         for (uint32_t &w : key.w) w = rng();
     }
     // A pass drawn at random whose set members are the fake sets.
     void Pass(std::mt19937 &rng, ShaderPass &p)
     {
         rig.RandPass(rng, p, false);
-        auto set = [&]() { return rng() % 5 == 0 ? nullptr : reinterpret_cast<cIShaderPart *>(&sets[rng() % 3]); };
-        p.mP10 = set();
-        p.mP48 = set();
-        p.mP4c = set();
-        if (!p.mP4c) p.mB5 = 0;
-        if (!p.mP10 || !p.mP48) p.mPc = nullptr; // that block needs both sets
+        auto set = [&]() { return reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(rng() % 5 == 0 ? nullptr : &sets[rng() % 3]); };
+        p.mPreprocessDeclaration = set();
+        p.mDeclaration = set();
+        p.mHardwareDeclaration = set();
+        if (!p.mHardwareDeclaration) p.mHardware = 0;
+        if (!p.mPreprocessDeclaration || !p.mDeclaration) p.mPreprocessProgram = nullptr; // that block needs both sets
     }
 };
 
@@ -636,26 +661,27 @@ struct ValidateRig {
 
 DIFF_TEST(SG_ShaderPassValidate, 0xaa6e80)
 {
-    auto original = ctx.Original<bool(__thiscall *)(ShaderPass *, void *, uint32_t, const uint32_t *, const ShaderKey *, uint32_t)>(0xaa6e80);
+    auto original = ctx.Original<bool(__thiscall *)(ShaderPass *, void *, uint32_t, const ShaderBufferTable *, const ShaderKey *, uint32_t)>(0xaa6e80);
     shape::CodePatch reportPatch(0x1bfb92, reinterpret_cast<const void *>(&StandReport));
+    vtpair::MirrorSlots ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     std::mt19937 rng(0xaa6e80);
     int reached[4] = {};
     for (int iter = 0; iter < 3000; ++iter) {
         ValidateRig v(rng);
         ShaderPass p;
         v.Pass(rng, p);
-        if (iter % 3 == 0 && p.mP10 && p.mP48 && !p.mPc) p.mPc = &v.rig.parts[0];
+        if (iter % 3 == 0 && p.mPreprocessDeclaration && p.mDeclaration && !p.mPreprocessProgram) p.mPreprocessProgram = AnyPart{&v.rig.parts[0]};
         gDev27 = rng() % 3 != 0;
         gDev28 = rng() % 3 != 0;
         const uint32_t report = rng() % 2;
         const uint32_t index = rng() % 5;
         gLog.clear();
-        const bool x = original(&p, &v.dev, index, v.table, &v.key, report);
+        const bool x = original(&p, &v.dev, index, &v.table, &v.key, report);
         const std::string logA = gLog;
         gLog.clear();
-        const bool y = p.Validate(&v.dev, index, v.table, &v.key, report != 0);
+        const bool y = p.Validate(reinterpret_cast<nGZGraphic4::cIDeviceState *>(&v.dev), index, &v.table, &v.key, report != 0);
         ++ctx.cases;
-        ++reached[(x ? 1 : 0) + (p.mPc ? 2 : 0)];
+        ++reached[(x ? 1 : 0) + (p.mPreprocessProgram ? 2 : 0)];
         if (x != y || logA != gLog) ctx.Fail("iter %d: original %d, ours %d\n%s---\n%s", iter, x, y, logA.c_str(), gLog.c_str());
     }
     for (int r : reached)
@@ -664,8 +690,9 @@ DIFF_TEST(SG_ShaderPassValidate, 0xaa6e80)
 
 DIFF_TEST(SG_ShaderValidate, 0xaa6c80)
 {
-    auto original = ctx.Original<bool(__thiscall *)(cShader *, const ShaderKey *, const ShaderKey *, const uint32_t *, void *)>(0xaa6c80);
+    auto original = ctx.Original<bool(__thiscall *)(cShader *, const ShaderKey *, const ShaderKey *, const ShaderBufferTable *, void *)>(0xaa6c80);
     shape::CodePatch reportPatch(0x1bfb92, reinterpret_cast<const void *>(&StandReport));
+    vtpair::MirrorSlots ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     std::mt19937 rng(0xaa6c80);
     int bySteps[4] = {};
     for (int iter = 0; iter < 6000; ++iter) {
@@ -706,12 +733,12 @@ DIFF_TEST(SG_ShaderValidate, 0xaa6c80)
         FakeCtx fc;
         fc.dev = &v.dev;
         void *cx = rng() % 6 == 0 ? nullptr : &fc;
-        const uint32_t *tbl = rng() % 6 == 0 ? nullptr : v.table;
+        const ShaderBufferTable *tbl = rng() % 6 == 0 ? nullptr : &v.table;
         gLog.clear();
         const bool x = original(&s, &k1, &k2, tbl, cx);
         const std::string logA = gLog;
         gLog.clear();
-        const bool y = s.ValidateBody(&k1, &k2, tbl, cx);
+        const bool y = s.cShader::Validate(&k1, &k2, tbl, static_cast<nGZGraphic4::cIDeviceDX *>(cx));
         ++ctx.cases;
         ++bySteps[(x ? 1 : 0) + (logA.empty() ? 0 : 2)];
         if (x != y || logA != gLog) ctx.Fail("iter %d: original %d, ours %d\n%s---\n%s", iter, x, y, logA.c_str(), gLog.c_str());
@@ -735,15 +762,15 @@ void HeapVec(ShaderPartVec &v, std::mt19937 &rng, Rig &rig)
     const uint32_t n = rng() % 4;
     const bool large = k == 5;
     const uint32_t cap = large ? 1024 + (rng() % 3) * 4 : n + 1 + rng() % 3;
-    cIShaderPart **first;
+    cIShaderComponent **first;
     if (large) {
         uint8_t *raw = static_cast<uint8_t *>(::operator new(cap * 4 + 0x23));
-        first = reinterpret_cast<cIShaderPart **>((reinterpret_cast<uintptr_t>(raw) + 0x23) & ~uintptr_t(0x1f));
+        first = reinterpret_cast<cIShaderComponent **>((reinterpret_cast<uintptr_t>(raw) + 0x23) & ~uintptr_t(0x1f));
         reinterpret_cast<void **>(first)[-1] = raw;
     } else {
-        first = static_cast<cIShaderPart **>(::operator new(cap * 4));
+        first = static_cast<cIShaderComponent **>(::operator new(cap * 4));
     }
-    for (uint32_t i = 0; i < n; ++i) first[i] = &rig.parts[rng() % 4];
+    for (uint32_t i = 0; i < n; ++i) first[i] = Part(rig.parts[rng() % 4]);
     v.mBegin = first;
     v.mEnd = first + n;
     v.mCap = first + cap;
@@ -754,13 +781,13 @@ void BuildHeapPass(uint32_t seed, ShaderPass &p, Rig &rig)
     std::mt19937 rng(seed);
     rig.RandPass(rng, p, true);
     p.mApply = nullptr;
-    HeapVec(p.mV14, rng, rig);
-    HeapVec(p.mV24, rng, rig);
-    HeapVec(p.mV30, rng, rig);
-    HeapVec(p.mV58, rng, rig);
+    HeapVec(p.mPreprocessControllers, rng, rig);
+    HeapVec(p.mDynamicControllers, rng, rig);
+    HeapVec(p.mEndStateControllers, rng, rig);
+    HeapVec(p.mControllers, rng, rig);
     if (seed % 5 == 0) std::fill(std::begin(p.mHandles), std::end(p.mHandles), 0xffffffffu);
-    if (seed % 7 == 0) std::memset(&p.mP8, 0, 0xc);
-    if (seed % 11 == 0) std::memset(&p.mP48, 0, 0x10);
+    if (seed % 7 == 0) std::memset(&p.mStrategy, 0, 0xc);
+    if (seed % 11 == 0) std::memset(&p.mDeclaration, 0, 0x10);
 }
 
 // n passes (0 gives a null vector) in a block that is large when 25 or more fit.
@@ -850,7 +877,7 @@ DIFF_TEST(SG_ShaderPassDestruct, 0xaa4ea0)
         }
         BuildHeapPass(i + 1, *a, rig);
         BuildHeapPass(i + 1, *b, rig);
-        for (auto *v : {&a->mV14, &a->mV24, &a->mV30, &a->mV58})
+        for (auto *v : {&a->mPreprocessControllers, &a->mDynamicControllers, &a->mEndStateControllers, &a->mControllers})
             if (v->mBegin && v->mCap - v->mBegin >= 1024) ++large;
         gLog.clear();
         difftest::AllocationCounter countA;
@@ -904,18 +931,31 @@ DIFF_TEST(SG_ShaderPassVecDestroy, 0xaa4ce0)
     if (nonEmpty < 100 || large < 10) ctx.Fail("coverage: non-empty %d large %d", nonEmpty, large);
 }
 
+// The hook table's adapter at `rva`.
+template <class Fn> Fn Adapter(uint32_t rva)
+{
+    for (const HookSpec *h : RegisteredHooks())
+        if (h->rva == rva) return reinterpret_cast<Fn>(h->replacement);
+    return nullptr;
+}
+
+constexpr uint32_t kPrimary[1] = {0};
+const shape::OurTables<1> &OurShader() { return shape::Ours<cShader>(kPrimary); }
+
 // ---- 0xaa4d70 -----------------------------------------------------------------------------------------------------------
 DIFF_TEST(SG_ShaderDestructBody, 0xaa4d70)
 {
     auto original = ctx.Original<void(__thiscall *)(cShader *)>(0xaa4d70);
     PlantManager plant(ctx); gLog.reserve(1 << 16);
+    const auto &ours = OurShader();
+    const auto destruct = Adapter<void(__thiscall *)(cShader *)>(0xaa4d70);
     Rig rig;
     for (uint32_t i = 0; i < 60; ++i) {
         alignas(16) uint8_t bufA[sizeof(cShader)], bufB[sizeof(cShader)];
         std::memset(bufA, 0x5a, sizeof(bufA));
         std::memset(bufB, 0x5a, sizeof(bufB));
         *reinterpret_cast<void **>(bufA) = GameAddress<void>(0xe758dc);
-        *reinterpret_cast<const void **>(bufB) = static_cast<const void *>(cShader::kOwnVTable);
+        *reinterpret_cast<void ***>(bufB) = ours.face[0];
         auto *a = reinterpret_cast<cShader *>(bufA);
         auto *b = reinterpret_cast<cShader *>(bufB);
         BuildPassVec(i + 1, a->mPasses, rig);
@@ -927,12 +967,12 @@ DIFF_TEST(SG_ShaderDestructBody, 0xaa4d70)
         const std::string logA = gLog;
         gLog.clear();
         difftest::AllocationCounter countB;
-        b->DestructBody();
+        destruct(b);
         countB.Stop();
         ++ctx.cases;
         // After the body the object holds the base table: the image's 0xe758a0 and ours.
         if (*reinterpret_cast<void **>(bufA) != GameAddress<void>(0xe758a0) ||
-            *reinterpret_cast<const void **>(bufB) != static_cast<const void *>(cShader::kOwnBaseVTable))
+            *reinterpret_cast<void ***>(bufB) != ours.destroyed)
             ctx.Fail("case %u: base table word is not the expected one", i);
         *reinterpret_cast<void **>(bufA) = *reinterpret_cast<void **>(bufB) = nullptr;
         if (logA != gLog || countA.Blocks() != countB.Blocks() || std::memcmp(bufA, bufB, sizeof(bufA)) != 0)
@@ -950,6 +990,10 @@ DIFF_TEST(SG_ShaderDelete, 0xaa4e60)
     gLog.reserve(1 << 16); // so growing the log never counts as a block
     Rig rig;
     const uint32_t flagSets[] = {0, 1, 4, 5, 2, 3, 0xfffffff1, 0xfffffff4};
+    const auto &ours = OurShader();
+    const auto adapter = Adapter<cShader *(__thiscall *)(cShader *, uint32_t)>(0xaa4e60);
+    // Without bit 2 our own slot 13 must do the same (the compiler gives that bit its own meaning).
+    const auto slot13 = reinterpret_cast<cShader *(__thiscall *)(cShader *, uint32_t)>(ours.face[0][13]);
     int pooled = 0;
     for (uint32_t i = 0; i < 80; ++i) {
         const uint32_t flags = flagSets[i % 8];
@@ -964,20 +1008,19 @@ DIFF_TEST(SG_ShaderDelete, 0xaa4e60)
             const bool inPool = (flags & 1) && !(flags & 4);
             if (inPool) mem = pool.Take();
             std::memset(mem, 0x5a, sizeof(cShader));
-            *reinterpret_cast<const void **>(mem) = side ? static_cast<const void *>(cShader::kOwnVTable) : GameAddress<void>(0xe758dc);
+            *reinterpret_cast<void ***>(mem) = side ? ours.face[0] : static_cast<void **>(GameAddress<void *>(0xe758dc));
             auto *s = reinterpret_cast<cShader *>(mem);
             BuildPassVec(i + 1, s->mPasses, rig);
             gLog.clear();
             difftest::AllocationCounter count;
-            cShader *r = side ? s->DeleteBody(flags) : original(s, flags);
+            cShader *r = side ? ((!(flags & 4) && (i / 8) % 2) ? slot13 : adapter)(s, flags) : original(s, flags);
             count.Stop();
             (side ? retB : retA) = r == s ? reinterpret_cast<cShader *>(1) : nullptr;
             (side ? blocksB : blocksA) = count.Blocks();
             (side ? pageB : pageA) = pool.Bytes();
             (side ? memB : memA).assign(reinterpret_cast<const char *>(mem), inPool ? 0 : sizeof(cShader));
             if (!inPool) { // the base table word: the image's on one side, ours on the other
-                void *const expect = side ? static_cast<void *>(const_cast<void *>(static_cast<const void *>(cShader::kOwnBaseVTable)))
-                                          : GameAddress<void>(0xe758a0);
+                void *const expect = side ? static_cast<void *>(ours.destroyed) : static_cast<void *>(GameAddress<void>(0xe758a0));
                 if (*reinterpret_cast<void **>(mem) != expect) ctx.Fail("case %u: base table word", i);
                 (side ? memB : memA).replace(0, 4, 4, '\0');
             }
@@ -1046,10 +1089,12 @@ struct FakeStreamB : PadsAfter<4, FakeStreamA> {
         gLog += s;
         gLog += '\n';
     }
-    // The string object the manager filled: its first 0x20 bytes (the table word is the game's on both sides).
+    // The string object the manager filled: its first 0x20 bytes (the table word written as the game's: a vtable pair,
+    // tests/vt_pairs.h).
     virtual void Str(const uint8_t *s)
     {
         char buf[20];
+        const uint32_t table = vtpair::ToGame(vtpair::WordAt(s));
         gLog += "string:";
         const bool heap = *reinterpret_cast<const uint32_t *>(s + 0x18) > 0xf;
         if (heap) { // the buffer pointer differs between runs: show its text instead
@@ -1060,7 +1105,7 @@ struct FakeStreamB : PadsAfter<4, FakeStreamA> {
             return;
         }
         for (int i = 0; i < 0x20; ++i) {
-            std::snprintf(buf, sizeof(buf), "%02x", s[i]);
+            std::snprintf(buf, sizeof(buf), "%02x", i < 4 ? uint8_t(table >> (8 * i)) : s[i]);
             gLog += buf;
         }
         gLog += '\n';
@@ -1093,13 +1138,13 @@ DIFF_TEST(SG_ShaderDump, 0xaa65e0)
         std::vector<ShaderPass> passes(n + 1);
         for (ShaderPass &p : passes) {
             std::memset(&p, 0, sizeof(p));
-            if (rng() % 2) p.mPc = reinterpret_cast<cIShaderPart *>(uintptr_t(1 + rng() % 100));
-            if (rng() % 2) p.mP50 = reinterpret_cast<cIShaderPart *>(uintptr_t(1 + rng() % 100));
-            if (rng() % 2) p.mP54 = reinterpret_cast<cIShaderPart *>(uintptr_t(1 + rng() % 100));
+            if (rng() % 2) p.mPreprocessProgram = reinterpret_cast<nGZGraphic4::cIShaderProgram *>(uintptr_t(1 + rng() % 100));
+            if (rng() % 2) p.mVertexProgram = reinterpret_cast<nGZGraphic4::cIShaderProgram *>(uintptr_t(1 + rng() % 100));
+            if (rng() % 2) p.mPixelProgram = reinterpret_cast<nGZGraphic4::cIShaderProgram *>(uintptr_t(1 + rng() % 100));
         }
         FakeShader s;
         s.mInfo.mFirstPass = passes.data();
-        s.mInfo.m84 = rng();
+        s.mInfo.mLayer = rng();
         s.mInfo.mCount = n;
         FakeStreamB stream;
         gLog.clear();
@@ -1109,7 +1154,7 @@ DIFF_TEST(SG_ShaderDump, 0xaa65e0)
         const std::string logA = gLog;
         gLog.clear();
         difftest::AllocationCounter countB;
-        s.DumpBody(&stream, indent);
+        s.cShader::Dump(reinterpret_cast<cIGZOStream *>(&stream), indent);
         countB.Stop();
         ++ctx.cases;
         blocks += logA.find("manager") != std::string::npos;
@@ -1126,16 +1171,18 @@ DIFF_TEST(SG_ShaderDump, 0xaa65e0)
 DIFF_TEST(SG_ShaderConstruct, 0xaa4a40)
 {
     auto original = ctx.Original<cShader *(__thiscall *)(cShader *)>(0xaa4a40);
+    const auto construct = Adapter<cShader *(__thiscall *)(void *)>(0xaa4a40);
+    void **const ourTable = OurShader().face[0];
     for (uint32_t i = 0; i < 20; ++i) {
         alignas(16) uint8_t bufA[sizeof(cShader)], bufB[sizeof(cShader)];
         std::memset(bufA, 0x11 * (i + 1), sizeof(bufA));
         std::memset(bufB, 0x11 * (i + 1), sizeof(bufB));
         cShader *x = original(reinterpret_cast<cShader *>(bufA));
-        cShader *y = reinterpret_cast<cShader *>(bufB)->Construct();
+        cShader *y = construct(bufB);
         ++ctx.cases;
         // The table word: the image's 0xe758dc on one side, ours on the other (the table test compares the tables).
         if (*reinterpret_cast<void *const *>(bufA) != GameAddress<void>(0xe758dc) ||
-            *reinterpret_cast<void *const *>(bufB) != static_cast<const void *>(cShader::kOwnVTable))
+            *reinterpret_cast<void ***>(bufB) != ourTable)
             ctx.Fail("fill %u: table word is not the expected one", i);
         *reinterpret_cast<void **>(bufA) = *reinterpret_cast<void **>(bufB) = nullptr;
         if (x !=reinterpret_cast<cShader *>(bufA) || y != reinterpret_cast<cShader *>(bufB) || std::memcmp(bufA, bufB, sizeof(bufA)) != 0)
@@ -1147,6 +1194,7 @@ DIFF_TEST(SG_ShaderCreate, 0xaa4fa0)
 {
     auto original = ctx.Original<cShader *(__cdecl *)()>(0xaa4fa0);
     ShaderPool pool;
+    void **const ourTable = OurShader().face[0];
     for (uint32_t i = 0; i < 6; ++i) {
         pool.Reset();
         std::string pageA, pageB;
@@ -1165,7 +1213,7 @@ DIFF_TEST(SG_ShaderCreate, 0xaa4fa0)
         uint32_t wordA, wordB;
         std::memcpy(&wordA, pageA.data() + at, 4);
         std::memcpy(&wordB, pageB.data() + at, 4);
-        if (wordA != uint32_t(uintptr_t(GameAddress<void>(0xe758dc))) || wordB != uint32_t(uintptr_t(static_cast<const void *>(cShader::kOwnVTable))))
+        if (wordA != uint32_t(uintptr_t(GameAddress<void>(0xe758dc))) || wordB != shape::P(ourTable))
             ctx.Fail("round %u: table words %x/%x", i, wordA, wordB);
         pageA.replace(at, 4, 4, '\0');
         pageB.replace(at, 4, 4, '\0');
@@ -1204,23 +1252,23 @@ void SnapPass(std::string &o, const ShaderPass &p)
 {
     ShaderPass c;
     std::memcpy(&c, &p, sizeof(c));
-    std::memset(&c.mV14, 0, sizeof(c.mV14));
-    std::memset(&c.mV24, 0, sizeof(c.mV24));
-    std::memset(&c.mV30, 0, sizeof(c.mV30));
-    std::memset(&c.mV58, 0, sizeof(c.mV58));
-    c.mPad3f = 0;
+    std::memset(&c.mPreprocessControllers, 0, sizeof(c.mPreprocessControllers));
+    std::memset(&c.mDynamicControllers, 0, sizeof(c.mDynamicControllers));
+    std::memset(&c.mEndStateControllers, 0, sizeof(c.mEndStateControllers));
+    std::memset(&c.mControllers, 0, sizeof(c.mControllers));
+    Pad3f(c) = 0;
     SnapBytes(o, &c, sizeof(c));
-    SnapVec(o, p.mV14);
-    SnapVec(o, p.mV24);
-    SnapVec(o, p.mV30);
-    SnapVec(o, p.mV58);
+    SnapVec(o, p.mPreprocessControllers);
+    SnapVec(o, p.mDynamicControllers);
+    SnapVec(o, p.mEndStateControllers);
+    SnapVec(o, p.mControllers);
 }
 
 std::string SnapShader(const cShader &s)
 {
     std::string o;
     SnapBytes(o, &s.mRefCount, 4);
-    SnapBytes(o, &s.mEnabled, 1);
+    SnapBytes(o, &s.mRegistered, 1);
     SnapBytes(o, s.mRanges, sizeof(s.mRanges));
     ShaderInfo info = s.mInfo;
     uint32_t first = 0xffffffffu;
@@ -1276,7 +1324,7 @@ struct RawShader {
     }
 };
 
-template <class Fn> Fn Slot(const void *const *table, int i) { return reinterpret_cast<Fn>(const_cast<void *>(table[i])); }
+template <class Fn> Fn Slot(void *const *table, int i) { return reinterpret_cast<Fn>(table[i]); }
 
 // The fake of the ctx for Build: slot 16 gives X, slot 20 the device, slot 35 the switch.
 struct BuildX : Pads<20> {
@@ -1361,12 +1409,12 @@ DIFF_TEST(SG_ShaderPartVecCopy, 0xaa4980)
     int large = 0, withNull = 0, empty = 0;
     for (uint32_t i = 0; i < 160; ++i) {
         const uint32_t n = i < 12 ? sizes[i] : (rng() % 16 == 0 ? 1024 + rng() % 40 : rng() % 9);
-        std::vector<cIShaderPart *> src;
+        std::vector<cIShaderComponent *> src;
         bool hasNull = false;
         for (uint32_t k = 0; k < n; ++k) {
             const bool isNull = rng() % 7 == 0;
             hasNull |= isNull;
-            src.push_back(isNull ? nullptr : &rig.parts[rng() % 4]);
+            src.push_back(isNull ? nullptr : Part(rig.parts[rng() % 4]));
         }
         ShaderPartVec from;
         rig.SetVec(from, src);
@@ -1418,15 +1466,15 @@ DIFF_TEST(SG_ShaderPassCopy, 0xaa4ae0)
     for (uint32_t i = 0; i < 200; ++i) {
         ShaderPass src;
         rig.RandPass(rng, src, true);
-        src.mPad3f = 0x5a;
+        Pad3f(src) = 0x5a;
         if (i % 9 == 0) {
-            std::vector<cIShaderPart *> big;
-            for (uint32_t k = 0; k < 1100; ++k) big.push_back(&rig.parts[k % 4]);
-            rig.SetVec(src.mV24, std::move(big));
+            std::vector<cIShaderComponent *> big;
+            for (uint32_t k = 0; k < 1100; ++k) big.push_back(Part(rig.parts[k % 4]));
+            rig.SetVec(src.mDynamicControllers, std::move(big));
             ++large;
         }
-        if (i % 5 == 0) src.mP8 = src.mPc = src.mP10 = src.mP20 = nullptr;
-        if (i % 6 == 0) src.mP48 = src.mP4c = src.mP50 = src.mP54 = nullptr;
+        if (i % 5 == 0) src.mStrategy = nullptr, src.mPreprocessProgram = nullptr, src.mPreprocessDeclaration = nullptr, src.mStateBlock = nullptr;
+        if (i % 6 == 0) src.mDeclaration = nullptr, src.mHardwareDeclaration = nullptr, src.mVertexProgram = nullptr, src.mPixelProgram = nullptr;
         for (uint32_t h : src.mHandles) handles += h != 0xffffffffu;
         alignas(16) uint8_t bufA[sizeof(ShaderPass)], bufB[sizeof(ShaderPass)];
         std::memset(bufA, 0xcc, sizeof(bufA));
@@ -1451,22 +1499,23 @@ DIFF_TEST(SG_ShaderPassCopy, 0xaa4ae0)
             ctx.Fail("case %u: blocks %lld/%lld bytes %lld/%lld contents equal %d pad %02x/%02x\noriginal\n%sours\n%s", i, countA.Blocks(),
                      countB.Blocks(), countA.Bytes(), countB.Bytes(), sa == sb, bufA[0x3f], bufB[0x3f], logA.c_str(), gLog.c_str());
         for (ShaderPass *p : {a, b})
-            for (ShaderPartVec *v : {&p->mV14, &p->mV24, &p->mV30, &p->mV58}) FreeBlock(*v);
+            for (ShaderPartVec *v : {&p->mPreprocessControllers, &p->mDynamicControllers, &p->mEndStateControllers, &p->mControllers}) FreeBlock(*v);
     }
     if (handles < 100 || large < 10) ctx.Fail("coverage: handles %d large %d", handles, large);
 }
 
 // ---- 0xaa5030 -------------------------------------------------------------------------------------------------------------
 // Build: the success path of the pass setup (0xaa53e0, the image's, run for real on our objects) needs the graphics
-// managers, so the passes it is given fail early (the device query of pass 0 answers yes and the key's bit 0 is clear: the
+// managers, so here (SG_ShaderBuildPasses has the success) the passes it is given fail early (the device query of pass 0 answers yes and the key's bit 0 is clear: the
 // image logs line 0x72 and gives false). That path still runs the whole resizing machinery (0xaa47f0, 0xaa45e0, the extra
 // passes' destruction) and the logging; the tail (info block and hash) runs with no descriptors and with no context, no
 // table, or a context that says no.
 DIFF_TEST(SG_ShaderBuild, 0xaa5030)
 {
-    using BuildFn = bool(__thiscall *)(cShader *, void *, const ShaderInitView *, const uint32_t *, const ShaderKey *, bool);
+    using BuildFn = bool(__thiscall *)(cShader *, void *, const ShaderInitData *, const ShaderBufferTable *, const ShaderKey *, bool);
     auto original = ctx.Original<BuildFn>(0xaa5030);
     shape::CodePatch reportPatch(0x1bfb92, reinterpret_cast<const void *>(&StandReport));
+    vtpair::MirrorSlots ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     PlantManager plant(ctx);
     gLog.reserve(1 << 18);
     std::mt19937 rng(0xaa5030);
@@ -1478,18 +1527,17 @@ DIFF_TEST(SG_ShaderBuild, 0xaa5030)
         for (FakePart &p : rig.parts) p.mapped[2] &= ~1u;
         const uint32_t mode = iter % 6; // 0 slot 10 says no, 1 no context, 2 no table, 3 slot 35 says no, 4 and 5 the full path
         const uint32_t wanted = (mode >= 4 || mode == 3) ? rng() % 5 : rng() % 3;
-        std::vector<uint8_t> desc(size_t(wanted) * ShaderInitView::kDescriptorBytes, 0);
+        std::vector<uint8_t> desc(size_t(wanted) * sizeof(ShaderDescriptor), 0);
         for (uint32_t d = 0; d < wanted; ++d)
-            for (uint32_t k = 0xc4; k < 0xc8; ++k) desc[d * ShaderInitView::kDescriptorBytes + k] = uint8_t(rng());
-        ShaderInitView init;
+            for (uint32_t k = 0xc4; k < 0xc8; ++k) desc[d * sizeof(ShaderDescriptor) + k] = uint8_t(rng());
+        ShaderInitData init;
         std::memset(&init, 0, sizeof(init));
-        const uint32_t word = rng();
-        std::memcpy(init.mPad0, &word, 4);
-        init.mDescBegin = desc.data();
-        init.mDescEnd = desc.data() + desc.size();
+        init.mAttribute = rng();
+        init.mDescs.mBegin = reinterpret_cast<ShaderDescriptor *>(desc.data());
+        init.mDescs.mEnd = init.mDescs.mBegin + wanted;
         for (uint32_t &r : init.mRanges) r = rng();
-        uint32_t table[0x22];
-        for (uint32_t &t : table) t = rng();
+        ShaderBufferTable table;
+        FillTable(table, rng);
         ShaderKey key;
         for (uint32_t &w : key.w) w = rng();
         key.w[2] &= ~1u;
@@ -1502,15 +1550,15 @@ DIFF_TEST(SG_ShaderBuild, 0xaa5030)
         gBuildCtx35 = mode != 3;
         gSlot10 = mode != 0;
         void *cx = mode == 1 ? nullptr : &bctx;
-        const uint32_t *tbl = mode == 2 ? nullptr : table;
+        const ShaderBufferTable *tbl = mode == 2 ? nullptr : &table;
         FakeShader s[2];
         for (int side = 0; side < 2; ++side) {
             std::mt19937 prime(iter * 977 + 1);
             for (uint32_t &r : s[side].mRanges) r = prime();
             s[side].mHash = prime();
-            s[side].mInfo.m84 = prime();
+            s[side].mInfo.mLayer = prime();
             s[side].mInfo.mCount = prime();
-            s[side].mInfo.m90 = uint8_t(prime());
+            s[side].mInfo.mHasEndState = uint8_t(prime());
             for (uint8_t &f : s[side].mInfo.mFlags) f = uint8_t(prime());
             BuildPassVec(iter * 13 + 5, s[side].mPasses, rig);
         }
@@ -1523,7 +1571,7 @@ DIFF_TEST(SG_ShaderBuild, 0xaa5030)
         const std::string logA = gLog;
         gLog.clear();
         difftest::AllocationCounter countB;
-        const bool rb = s[1].BuildBody(cx, &init, tbl, &key, report);
+        const bool rb = s[1].cShader::Build(static_cast<nGZGraphic4::cIDeviceDX *>(cx), &init, tbl, &key, report);
         countB.Stop();
         ++ctx.cases;
         const std::string snapA = SnapShader(s[0]), snapB = SnapShader(s[1]);
@@ -1552,7 +1600,7 @@ DIFF_TEST(SG_ShaderBuild, 0xaa5030)
 // passes' fields.
 DIFF_TEST(SG_ShaderBuildTail, 0xaa5030)
 {
-    using BuildFn = bool(__thiscall *)(cShader *, void *, const ShaderInitView *, const uint32_t *, const ShaderKey *, bool);
+    using BuildFn = bool(__thiscall *)(cShader *, void *, const ShaderInitData *, const ShaderBufferTable *, const ShaderKey *, bool);
     auto original = ctx.Original<BuildFn>(0xaa5030);
     gLog.reserve(1 << 16);
     std::mt19937 rng(0xaa5031);
@@ -1563,9 +1611,9 @@ DIFF_TEST(SG_ShaderBuildTail, 0xaa5030)
         std::vector<ShaderPass> passes(n);
         for (ShaderPass &p : passes) {
             rig.RandPass(rng, p, false);
-            if (rng() % 3 == 0) p.mV30.mEnd = p.mV30.mBegin;
+            if (rng() % 3 == 0) p.mEndStateControllers.mEnd = p.mEndStateControllers.mBegin;
         }
-        ShaderInitView init;
+        ShaderInitData init;
         std::memset(&init, 0, sizeof(init));
         for (uint32_t &r : init.mRanges) r = rng();
         ShaderKey key;
@@ -1578,17 +1626,17 @@ DIFF_TEST(SG_ShaderBuildTail, 0xaa5030)
             s[side].mHash = prime();
             SetPasses(s[side], passes);
             s[side].mInfo.mCount = prime();
-            s[side].mInfo.m84 = prime();
+            s[side].mInfo.mLayer = prime();
         }
         gLog.clear();
         const bool ra = original(&s[0], nullptr, &init, nullptr, &key, iter % 2 == 0);
         const std::string logA = gLog;
         gLog.clear();
-        const bool rb = s[1].BuildBody(nullptr, &init, nullptr, &key, iter % 2 == 0);
+        const bool rb = s[1].cShader::Build(nullptr, &init, nullptr, &key, iter % 2 == 0);
         ++ctx.cases;
         nonEmpty += n != 0;
         for (int f = 0; f < 4; ++f) withFlags[f] += s[0].mInfo.mFlags[f];
-        withFlags[4] += s[0].mInfo.m90;
+        withFlags[4] += s[0].mInfo.mHasEndState;
         if (!ra || ra != rb || logA != gLog || SnapShader(s[0]) != SnapShader(s[1]))
             ctx.Fail("iter %u (%u passes): result %d/%d\noriginal\n%sours\n%s", iter, n, ra, rb, logA.c_str(), gLog.c_str());
     }
@@ -1597,8 +1645,112 @@ DIFF_TEST(SG_ShaderBuildTail, 0xaa5030)
     if (nonEmpty < 300) ctx.Fail("coverage: non-empty %d", nonEmpty);
 }
 
+// The passes set up and checked: Setup (0xaa53e0) and the pass's Validate (0xaa6e80), each with tests of its own, are
+// stand-ins on both sides that note what they were given, change the pass (so the tail reads what they left) and answer
+// no at a drawn call.
+namespace {
+int gBuildFailAt = -1; // which of the calls below answers no
+int gBuildCalls = 0;
+const cShader *gBuilding = nullptr;
+
+bool NoteBuildStep(const char *step, ShaderPass *pass, uint32_t index, std::initializer_list<const void *> given, bool report)
+{
+    Note(step, uint32_t(pass - gBuilding->mPasses.mBegin), index, report);
+    for (const void *p : given) Note("given", Id(p));
+    return gBuildCalls++ != gBuildFailAt;
+}
+bool __fastcall StandPassSetup(ShaderPass *pass, void *, void *device, uint32_t index, const ShaderInitData *init,
+                               const ShaderKey *key, bool report)
+{
+    pass->mHash = ShaderHashMix(init->mRanges[2 + index % 24] + index);
+    pass->mLayer = pass->mHash >> 7;
+    pass->mModifiedEachFrame = pass->mHash >> 3 & 1;
+    pass->mRenderEachFrame = pass->mHash >> 4 & 1;
+    pass->mHardware = pass->mHash >> 5 & 1;
+    return NoteBuildStep("setup", pass, index, {device, init, key}, report);
+}
+bool __fastcall StandPassValidate(ShaderPass *pass, void *, void *state, uint32_t index, const ShaderBufferTable *table,
+                                  const ShaderKey *key, bool report)
+{
+    pass->mHardwareVertexProcessing = pass->mHash >> 6 & 1;
+    return NoteBuildStep("validate", pass, index, {state, table, key}, report);
+}
+} // namespace
+
+DIFF_TEST(SG_ShaderBuildPasses, 0xaa5030)
+{
+    using BuildFn = bool(__thiscall *)(cShader *, void *, const ShaderInitData *, const ShaderBufferTable *, const ShaderKey *, bool);
+    const auto original = ctx.Original<BuildFn>(0xaa5030);
+    shape::StandIn setup{0xaa53e0u, shape::MemberCode(&ShaderPass::Setup), &StandPassSetup};
+    shape::StandIn validate{0xaa6e80u, shape::MemberCode(&ShaderPass::Validate), &StandPassValidate};
+    PlantManager plant(ctx);
+    gLog.reserve(1 << 18);
+    uint32_t built = 0, setupFailed = 0, validateFailed = 0;
+    for (const uint32_t seed : fuzz::Seeds(600)) {
+        std::mt19937 rng(seed);
+        Rig rig;
+        const uint32_t wanted = rng() % 5;
+        std::vector<uint8_t> desc(size_t(wanted) * sizeof(ShaderDescriptor), 0);
+        ShaderInitData init;
+        std::memset(&init, 0, sizeof(init));
+        init.mDescs.mBegin = reinterpret_cast<ShaderDescriptor *>(desc.data());
+        init.mDescs.mEnd = init.mDescs.mBegin + wanted;
+        for (uint32_t &r : init.mRanges) r = rng();
+        ShaderBufferTable table;
+        FillTable(table, rng);
+        ShaderKey key;
+        for (uint32_t &w : key.w) w = rng();
+        const bool report = rng() % 2;
+        gBuildFailAt = rng() % 2 ? int(rng() % (2 * wanted + 1)) : -1;
+        gBuildCtx35 = gSlot10 = true;
+        FakeDevB dev;
+        BuildCtx device;
+        device.dev = &dev;
+
+        ShaderPass earlier{};
+        std::string seen[2];
+        for (int side = 0; side < 2; ++side) {
+            FakeShader shader;
+            std::mt19937 prime(seed);
+            for (uint32_t &r : shader.mRanges) r = prime();
+            shader.mHash = prime();
+            shader.mInfo.mLayer = prime();
+            shader.mInfo.mFirstPass = &earlier; // of an earlier build
+            BuildPassVec(seed, shader.mPasses, rig);
+            gLog.clear();
+            gBuildCalls = 0;
+            gBuilding = &shader;
+            const bool ok = side == 0 ? original(&shader, &device, &init, &table, &key, report)
+                                      : shader.cShader::Build(reinterpret_cast<nGZGraphic4::cIDeviceDX *>(&device), &init,
+                                                              &table, &key, report);
+            const bool kept = shader.mInfo.mFirstPass == &earlier;
+            if (kept) shader.mInfo.mFirstPass = nullptr; // no pass of this shader's: SnapShader counts from its first
+            seen[side] = gLog + (ok ? "built " : "refused ") + (kept ? "first pass kept " : "") + SnapShader(shader);
+            if (side == 0) ++(ok ? built : gBuildCalls <= int(wanted) ? setupFailed : validateFailed);
+            shader.mPasses.Destroy();
+        }
+        ++ctx.cases;
+        if (seen[0] != seen[1]) return ctx.Fail("seed %u: original\n%.900s\nours\n%.900s", seed, seen[0].c_str(), seen[1].c_str());
+    }
+    fuzz::RequireOccurred(ctx, "a shader was built", built);
+    fuzz::RequireOccurred(ctx, "a pass's setup failed", setupFailed);
+    fuzz::RequireOccurred(ctx, "a pass's check failed", validateFailed);
+}
+
 // ---- the shared slot bodies, tested through our table ------------------------------------------------------------------
 namespace {
+
+// The template level alone (the image's 0xe758a0): the slots the image leaves pure are filled in so it can be built.
+struct BaseShader : cShaderComponentT<cIShader> {
+    uint32_t GetHash() override { return 0; }
+    bool IsEquivalent(cIShader *) override { return false; }
+    bool Build(nGZGraphic4::cIDeviceDX *, const ShaderInitData *, const ShaderBufferTable *, const ShaderKey *, bool) override { return false; }
+    ShaderInfo *GetInfo() override { return nullptr; }
+    bool Validate(const ShaderKey *, const ShaderKey *, const ShaderBufferTable *, nGZGraphic4::cIDeviceDX *) override { return false; }
+    void Apply(cGeometryRenderContext *, ShaderFrame *) override {}
+    void Dump(cIGZOStream *, uint32_t) override {}
+};
+const shape::OurTables<1> &OurBase() { return shape::Ours<BaseShader>(kPrimary); }
 
 void InitFakeTables()
 {
@@ -1626,14 +1778,14 @@ void CheckAddRef(difftest::Context &ctx, uint32_t rva, const void *ours)
 
 } // namespace
 
-DIFF_TEST(SG_ShaderAddRef, 0x146a50) { CheckAddRef(ctx, 0x146a50, cShader::kOwnVTable[1]); }
-DIFF_TEST(SG_ShaderBaseAddRef, 0x148fb0) { CheckAddRef(ctx, 0x148fb0, cShader::kOwnBaseVTable[1]); }
+DIFF_TEST(SG_ShaderAddRef, 0x146a50) { CheckAddRef(ctx, 0x146a50, OurShader().face[0][1]); }
+DIFF_TEST(SG_ShaderBaseAddRef, 0x148fb0) { CheckAddRef(ctx, 0x148fb0, OurBase().face[0][1]); }
 
 DIFF_TEST(SG_ShaderSetEnabled, 0x1489f0)
 {
     auto original = ctx.Original<void(__thiscall *)(cShader *, uint8_t)>(0x1489f0);
-    auto mine = Slot<void(__thiscall *)(cShader *, uint8_t)>(cShader::kOwnVTable, 4);
-    auto base = Slot<void(__thiscall *)(cShader *, uint8_t)>(cShader::kOwnBaseVTable, 4);
+    auto mine = Slot<void(__thiscall *)(cShader *, uint8_t)>(OurShader().face[0], 4);
+    auto base = Slot<void(__thiscall *)(cShader *, uint8_t)>(OurBase().face[0], 4);
     std::mt19937 rng(0x1489f0);
     for (int i = 0; i < 100; ++i) {
         RawShader a, b, c;
@@ -1652,8 +1804,8 @@ DIFF_TEST(SG_ShaderSetEnabled, 0x1489f0)
 DIFF_TEST(SG_ShaderGetEnabled, 0x1480a0)
 {
     auto original = ctx.Original<uint8_t(__thiscall *)(cShader *)>(0x1480a0);
-    auto mine = Slot<uint8_t(__thiscall *)(cShader *)>(cShader::kOwnVTable, 5);
-    auto base = Slot<uint8_t(__thiscall *)(cShader *)>(cShader::kOwnBaseVTable, 5);
+    auto mine = Slot<uint8_t(__thiscall *)(cShader *)>(OurShader().face[0], 5);
+    auto base = Slot<uint8_t(__thiscall *)(cShader *)>(OurBase().face[0], 5);
     std::mt19937 rng(0x1480a0);
     for (int i = 0; i < 100; ++i) {
         RawShader a;
@@ -1668,7 +1820,7 @@ DIFF_TEST(SG_ShaderGetEnabled, 0x1480a0)
 DIFF_TEST(SG_ShaderGetHash, 0x24bde0)
 {
     auto original = ctx.Original<uint32_t(__thiscall *)(cShader *)>(0x24bde0);
-    auto mine = Slot<uint32_t(__thiscall *)(cShader *)>(cShader::kOwnVTable, 6);
+    auto mine = Slot<uint32_t(__thiscall *)(cShader *)>(OurShader().face[0], 6);
     std::mt19937 rng(0x24bde0);
     for (int i = 0; i < 100; ++i) {
         RawShader a;
@@ -1683,7 +1835,7 @@ DIFF_TEST(SG_ShaderGetHash, 0x24bde0)
 DIFF_TEST(SG_ShaderGetInfo, 0xaa6b20)
 {
     auto original = ctx.Original<ShaderInfo *(__thiscall *)(cShader *)>(0xaa6b20);
-    auto mine = Slot<ShaderInfo *(__thiscall *)(cShader *)>(cShader::kOwnVTable, 9);
+    auto mine = Slot<ShaderInfo *(__thiscall *)(cShader *)>(OurShader().face[0], 9);
     std::mt19937 rng(0xaa6b20);
     for (int i = 0; i < 20; ++i) {
         RawShader a;
@@ -1699,7 +1851,7 @@ DIFF_TEST(SG_ShaderGetInfo, 0xaa6b20)
 DIFF_TEST(SG_ShaderBaseDoNothing, 0x140fe0)
 {
     auto original = ctx.Original<void(__thiscall *)(cShader *)>(0x140fe0);
-    auto mine = Slot<void(__thiscall *)(cShader *)>(cShader::kOwnBaseVTable, 3);
+    auto mine = Slot<void(__thiscall *)(cShader *)>(OurBase().face[0], 3);
     std::mt19937 rng(0x140fe0);
     for (int i = 0; i < 10; ++i) {
         RawShader a;
@@ -1744,17 +1896,17 @@ static void CheckRelease(difftest::Context &ctx, uint32_t rva, const void *ours)
     }
     if (deleted < 20 || released < 10) ctx.Fail("coverage: deleted %d released %d", deleted, released);
 }
-DIFF_TEST(SG_ShaderRelease, 0xaa69d0) { CheckRelease(ctx, 0xaa69d0, cShader::kOwnVTable[2]); }
-DIFF_TEST(SG_ShaderBaseRelease, 0xaa69a0) { CheckRelease(ctx, 0xaa69a0, cShader::kOwnBaseVTable[2]); }
+DIFF_TEST(SG_ShaderRelease, 0xaa69d0) { CheckRelease(ctx, 0xaa69d0, OurShader().face[0][2]); }
+DIFF_TEST(SG_ShaderBaseRelease, 0xaa69a0) { CheckRelease(ctx, 0xaa69a0, OurBase().face[0][2]); }
 
 DIFF_TEST(SG_ShaderBaseQueryInterface, 0xaa6920)
 {
     auto original = ctx.Original<bool(__thiscall *)(cShader *, uint32_t, void **)>(0xaa6920);
-    auto mine = Slot<bool(__thiscall *)(cShader *, uint32_t, void **)>(cShader::kOwnBaseVTable, 0);
+    auto mine = Slot<bool(__thiscall *)(cShader *, uint32_t, void **)>(OurBase().face[0], 0);
     InitFakeTables();
     gLog.reserve(1 << 16);
     std::mt19937 rng(0xaa6920);
-    const uint32_t ids[] = {1, 0x9c544810, cShader::kIidCounted, 0, 2, cShader::kIidA, cShader::kIidB, 0xffffffffu, 0x9c544811, 0xfc17e650};
+    const uint32_t ids[] = {1, 0x9c544810, cIShader::kIid, 0, 2, cShader::kIidA, cShader::kIidB, 0xffffffffu, 0x9c544811, 0xfc17e650};
     int yes = 0;
     for (int i = 0; i < 100; ++i) {
         RawShader a;
@@ -1783,7 +1935,7 @@ DIFF_TEST(SG_ShaderBaseQueryInterface, 0xaa6920)
 DIFF_TEST(SG_ShaderBaseDelete, 0xaa4e40)
 {
     auto original = ctx.Original<cShader *(__thiscall *)(cShader *, uint32_t)>(0xaa4e40);
-    auto mine = Slot<cShader *(__thiscall *)(cShader *, uint32_t)>(cShader::kOwnBaseVTable, 13);
+    auto mine = Slot<cShader *(__thiscall *)(cShader *, uint32_t)>(OurBase().face[0], 13);
     const uint32_t flagSets[] = {0, 1, 2, 3, 0xfffffffe, 0xffffffff, 4, 5};
     std::mt19937 rng(0xaa4e40);
     int freed = 0;
@@ -1797,7 +1949,7 @@ DIFF_TEST(SG_ShaderBaseDelete, 0xaa4e40)
             b = static_cast<uint8_t *>(::operator new(0xc));
         }
         for (int k = 0; k < 0xc; ++k) a[k] = b[k] = uint8_t(rng());
-        std::string memA, memB;
+        shape::VTableAt(b, 0) = OurBase().face[0];
         difftest::AllocationCounter countA;
         cShader *x = original(reinterpret_cast<cShader *>(a), flags);
         countA.Stop();
@@ -1810,7 +1962,7 @@ DIFF_TEST(SG_ShaderBaseDelete, 0xaa4e40)
                     countA.Bytes() == countB.Bytes();
         if (!heap) { // the object is still there: the table word is the base's, the rest as it was
             same = same && *reinterpret_cast<void **>(a) == GameAddress<void>(0xe758a0) &&
-                   *reinterpret_cast<const void *const *>(b) == static_cast<const void *>(cShader::kOwnBaseVTable) &&
+                   shape::VTableAt(b, 0) == OurBase().destroyed &&
                    std::memcmp(a + 4, b + 4, 8) == 0;
         }
         if (!same) ctx.Fail("case %d flags %x: blocks %lld/%lld", i, flags, countA.Blocks(), countB.Blocks());
@@ -1819,6 +1971,12 @@ DIFF_TEST(SG_ShaderBaseDelete, 0xaa4e40)
 }
 
 // ---- the tables: slot order and count as the image's --------------------------------------------------------------------
+// Both image tables (0xe758dc, the class; 0xe758a0, the base) are checked entry by entry against the RVAs below. Ours:
+// slots 0-12 of cShader by the declaring slot of each member. Narrowed (lane 261208b): our base table is the compiler's
+// (cShaderComponentT<cIShader>), no longer a hand-written list, so it is not compared slot by slot with 0xe758a0; only
+// slots 1, 4 and 5 (the class does not override them) and slot 3 (it does) are checked against the class's. Its slots
+// 6-12 are pure in both, and nothing in the image calls through 0xe758a0: it is stored only while constructing and
+// destroying (0xaa4962, 0xaa4cd2).
 DIFF_TEST(SG_ShaderTables, 0xe758dc)
 {
     const uint32_t derived[14] = {0xaa6950, 0x146a50, 0xaa69d0, 0xaa6b30, 0x1489f0, 0x1480a0, 0x24bde0,
@@ -1833,25 +1991,23 @@ DIFF_TEST(SG_ShaderTables, 0xe758dc)
             ctx.Fail("image table 0xe758dc slot %d is not %x", i, derived[i]);
         if (imageBase[i] != uint32_t(uintptr_t(GameAddress<void>(base[i])))) ctx.Fail("image table 0xe758a0 slot %d is not %x", i, base[i]);
     }
-    // Ours, slot by slot: the member (or hooked replacement) whose image counterpart is at that slot above.
-    const void *const ours[14] = {MemberAddress(&cShader::QueryInterfaceBody), MemberAddress(&cShader::AddRefBody),
-                                  MemberAddress(&cShader::ReleaseBody), MemberAddress(&cShader::ResetPassesBody),
-                                  MemberAddress(&cShader::SetEnabledBody), MemberAddress(&cShader::GetEnabledBody),
-                                  MemberAddress(&cShader::GetHashBody), MemberAddress(&cShader::IsEqualBody),
-                                  MemberAddress(&cShader::BuildBody), MemberAddress(&cShader::GetInfoBody),
-                                  MemberAddress(&cShader::ValidateBody), MemberAddress(&cShader::ApplyBody),
-                                  MemberAddress(&cShader::DumpBody), MemberAddress(&cShader::DeleteBody)};
-    for (int i = 0; i < 14; ++i)
-        if (cShader::kOwnVTable[i] != ours[i]) ctx.Fail("our table slot %d", i);
-    const void *const oursBase[14] = {MemberAddress(&cShader::BaseQueryInterfaceBody), MemberAddress(&cShader::AddRefBody),
-                                      MemberAddress(&cShader::ReleaseBody), MemberAddress(&cShader::BaseDoNothing),
-                                      MemberAddress(&cShader::SetEnabledBody), MemberAddress(&cShader::GetEnabledBody),
-                                      cShader::kOwnBaseVTable[6], cShader::kOwnBaseVTable[7], cShader::kOwnBaseVTable[8],
-                                      cShader::kOwnBaseVTable[9], cShader::kOwnBaseVTable[10], cShader::kOwnBaseVTable[11],
-                                      cShader::kOwnBaseVTable[12], MemberAddress(&cShader::BaseDeleteBody)};
-    for (int i = 0; i < 14; ++i)
-        if (cShader::kOwnBaseVTable[i] != oursBase[i]) ctx.Fail("our base table slot %d", i);
-    // The pure slots all hold one function (the image's slots 6..12 are one folded body too).
-    for (int i = 7; i < 13; ++i)
-        if (cShader::kOwnBaseVTable[i] != cShader::kOwnBaseVTable[6]) ctx.Fail("base table pure slot %d differs", i);
+    // Ours, slot by slot: the virtual the image has there (the destructor is slot cIShader::kSlots).
+    const void *const members[13] = {
+        shape::MemberCodeWord(&cShader::QueryInterface), shape::MemberCodeWord(&cShader::AddRef),
+        shape::MemberCodeWord(&cShader::Release),        shape::MemberCodeWord(&cShader::Reset),
+        shape::MemberCodeWord(&cShader::SetRegistered),  shape::MemberCodeWord(&cShader::IsRegistered),
+        shape::MemberCodeWord(&cShader::GetHash),        shape::MemberCodeWord(&cShader::IsEquivalent),
+        shape::MemberCodeWord(&cShader::Build),          shape::MemberCodeWord(&cShader::GetInfo),
+        shape::MemberCodeWord(&cShader::Validate),       shape::MemberCodeWord(&cShader::Apply),
+        shape::MemberCodeWord(&cShader::Dump)};
+    for (int k = 0; k < 13; ++k) {
+        uint32_t offset = 0;
+        if (!shape::VcallThunkOffset(members[k], &offset) || offset != uint32_t(k) * 4) ctx.Fail("our slot %d", k);
+    }
+    static_assert(cIShader::kSlots == 13, "the destructor's slot");
+    // Slots 4 and 5 are one body in both image tables. Slot 1 is two there (0x146a50 in the class's, 0x148fb0 in the
+    // base's, both counting up at +4); ours has the one template body, so all three are shared.
+    for (int k : {1, 4, 5})
+        if (OurShader().face[0][k] != OurBase().face[0][k]) ctx.Fail("our inherited slot %d differs", k);
+    if (OurShader().face[0][3] == OurBase().face[0][3]) ctx.Fail("cShader does not override slot 3");
 }

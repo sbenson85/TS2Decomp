@@ -26,6 +26,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "vt_pairs.h"
 
 using namespace nGZSceneGraph;
 
@@ -55,6 +56,11 @@ uint32_t ApplyId(ShaderPass::ApplyFn fn)
     return Id(p);
 }
 
+// An address as whatever interface a pass member holds it as.
+struct AnyPtr {
+    uintptr_t v;
+    template <class T> operator T *() const { return reinterpret_cast<T *>(v); }
+};
 // An out-pointer: its offset in the pass, or "elsewhere" (a local of the function under test).
 uint32_t Where(const void *p)
 {
@@ -90,7 +96,7 @@ struct FakeProgram : PadsAfter<3, FakeUnk> {
     virtual nGZGraphic4::cShaderProgramInfo *GetInfo() { Note("prog-info", id); return &info; } // 10
 };
 
-// The part mapper (the pass's mP8): slot 9 maps a key.
+// The part mapper (the pass's mStrategy): slot 9 maps a key.
 struct FakeMapper : PadsAfter<6, FakeUnk> {
     uint32_t words[3] = {};
     virtual const uint32_t *Map(void *, const ShaderKey *key) { Note("map", id, key->w[0], key->w[1], key->w[2]); return words; } // 9
@@ -213,7 +219,11 @@ struct FakeMaterials : Pads<26> {
     FakeMapper *mapper = nullptr;
     virtual uint32_t Register(void *object, uint32_t iid, void **out) // 26
     {
-        Note("mat-register", Id(object), iid, Where(out));
+        // Narrowed for the mapper: 0xaa53e0 hands the manager &mStrategy itself (just cleared), ours a typed local it then
+        // stores; the pass compared afterwards holds the same either way. The controllers' out is a local on both sides.
+        // The address cannot matter later: slot 26 (0xacc840) only hands `out` on to the registered object's
+        // QueryInterface and keeps the object, never the pointer.
+        Note("mat-register", Id(object), iid, object == mapperSource ? 0 : Where(out));
         void *answer = object == mapperSource ? static_cast<void *>(mapper) : static_cast<void *>(static_cast<FakeController *>(object)->reg);
         if (answer) static_cast<FakeUnk *>(answer)->AddRef();
         *out = answer;
@@ -234,7 +244,7 @@ struct FakeTextures : Pads<18> {
     virtual TextureInfo GetInfo(uint32_t id) // 24
     {
         Note("tm-info", id);
-        return TextureInfo{id < 4 ? Id(kTextureNames[id]) : 0u, 3};
+        return TextureInfo{id < 4 ? kTextureNames[id] : nullptr, 3};
     }
 };
 
@@ -275,9 +285,9 @@ int32_t __cdecl StandReport(cRZStd *self, const char *group, int32_t level, cons
     }
     va_end(args);
     char buf[64];
-    std::snprintf(buf, sizeof(buf), " %u %d %x ", self->mSecond, level, self->mFlags);
-    gLog += std::string("report ") + self->File() + " " + group + buf + arg + "\n" + format;
-    gLines.insert(self->mSecond);
+    std::snprintf(buf, sizeof(buf), " %u %d %x ", self->mLine, level, self->mFlags);
+    gLog += std::string("report ") + self->mFile + " " + group + buf + arg + "\n" + format;
+    gLines.insert(self->mLine);
     return 0;
 }
 
@@ -302,7 +312,7 @@ void SnapVec(std::string &o, const ShaderPartVec &v)
     char b[32];
     std::snprintf(b, sizeof(b), "[%u/%u:", uint32_t(v.mEnd - v.mBegin), uint32_t(v.mCap - v.mBegin));
     o += b;
-    for (cIShaderPart *const *it = v.mBegin; it != v.mEnd; ++it) {
+    for (cIShaderComponent *const *it = v.mBegin; it != v.mEnd; ++it) {
         std::snprintf(b, sizeof(b), " %x", Id(*it));
         o += b;
     }
@@ -314,19 +324,19 @@ std::string Snap(const ShaderPass &p)
 {
     std::string o;
     char b[64];
-    std::snprintf(b, sizeof(b), "apply %x b %x %x %x %x p %x %x %x ", ApplyId(p.mApply), p.mB4, p.mB5,
-                  p.mB6, p.mB7, Id(p.mP8), Id(p.mPc), Id(p.mP10));
+    std::snprintf(b, sizeof(b), "apply %x b %x %x %x %x p %x %x %x ", ApplyId(p.mApply), p.mAlwaysApplyStateBlock, p.mHardware,
+                  p.mHardwareVertexProcessing, p.mWholeVertexFormat, Id(p.mStrategy), Id(p.mPreprocessProgram), Id(p.mPreprocessDeclaration));
     o += b;
-    SnapVec(o, p.mV14);
-    std::snprintf(b, sizeof(b), " p20 %x ", Id(p.mP20));
+    SnapVec(o, p.mPreprocessControllers);
+    std::snprintf(b, sizeof(b), " p20 %x ", Id(p.mStateBlock));
     o += b;
-    SnapVec(o, p.mV24);
-    SnapVec(o, p.mV30);
-    std::snprintf(b, sizeof(b), " b %x %x %x %x m %x %x ", p.mB3c, p.mB3d, p.mB3e, p.mPad3f, p.m40, p.m44);
+    SnapVec(o, p.mDynamicControllers);
+    SnapVec(o, p.mEndStateControllers);
+    std::snprintf(b, sizeof(b), " b %x %x %x %x m %x %x ", p.mModifiedEachFrame, p.mRenderEachFrame, p.mClipAlways, reinterpret_cast<const uint8_t *>(&p)[0x3f], p.mLayer, p.mHash);
     o += b;
-    std::snprintf(b, sizeof(b), "p %x %x %x %x ", Id(p.mP48), Id(p.mP4c), Id(p.mP50), Id(p.mP54));
+    std::snprintf(b, sizeof(b), "p %x %x %x %x ", Id(p.mDeclaration), Id(p.mHardwareDeclaration), Id(p.mVertexProgram), Id(p.mPixelProgram));
     o += b;
-    SnapVec(o, p.mV58);
+    SnapVec(o, p.mControllers);
     for (uint32_t h : p.mHandles) {
         std::snprintf(b, sizeof(b), " %x", h);
         o += b;
@@ -335,14 +345,14 @@ std::string Snap(const ShaderPass &p)
 }
 
 // A vector with room for `cap` (none: null) holding `items`.
-void MakeVec(ShaderPartVec &v, const std::vector<cIShaderPart *> &items, uint32_t cap)
+void MakeVec(ShaderPartVec &v, const std::vector<cIShaderComponent *> &items, uint32_t cap)
 {
     v = ShaderPartVec{};
     if (cap == 0) return;
-    v.mBegin = static_cast<cIShaderPart **>(::operator new(cap * sizeof(void *)));
+    v.mBegin = static_cast<cIShaderComponent **>(::operator new(cap * sizeof(void *)));
     v.mEnd = v.mBegin;
     v.mCap = v.mBegin + cap;
-    for (cIShaderPart *p : items) *v.mEnd++ = p;
+    for (cIShaderComponent *p : items) *v.mEnd++ = p;
 }
 
 // One case's world.
@@ -382,7 +392,9 @@ struct World {
         for (FakeController &c : controller) c.id = next++;
         device.caps = &caps;
         device.state = &state;
-        caps.caps[0] = uint8_t(chance(2) ? 0 : (chance(2) ? 1 : 0x41));
+        // Narrowed from 0 / 1 / 0x41: the real enumeration's processing[0] is DevCaps bit 16 or 0 (cDeviceEnumDX), and
+        // the pass hands the byte on as a bool parameter, so a non-0/1 byte is no game state.
+        caps.caps[0] = uint8_t(chance(2) ? 0 : 1);
         caps.caps[3] = uint8_t(chance(12) ? 0 : 1);
         state.block = chance(25) ? nullptr : &block;
         block.created = !chance(25);
@@ -426,11 +438,11 @@ struct World {
             ShaderDescriptor &s = descs[d];
             std::memset(&s, 0, sizeof(s));
             const bool preprocess = chance(2);
-            s.mObject00 = chance(3) ? reinterpret_cast<cIShaderObject *>(&mapperSource) : nullptr;
-            s.mObject1c = preprocess ? reinterpret_cast<cIShaderObject *>(&program[0]) : nullptr;
-            s.mObject20 = (preprocess != chance(20)) ? reinterpret_cast<cIShaderObject *>(&format[3]) : nullptr;
-            s.mObject24 = chance(3) ? nullptr : reinterpret_cast<cIShaderObject *>(&program[1]);
-            s.mObject28 = chance(3) ? nullptr : reinterpret_cast<cIShaderObject *>(&program[2]);
+            s.mPartMapper = chance(3) ? reinterpret_cast<cIShaderObject *>(&mapperSource) : nullptr;
+            s.mPreprocessProgram = preprocess ? reinterpret_cast<cIShaderObject *>(&program[0]) : nullptr;
+            s.mOutputFormat = (preprocess != chance(20)) ? reinterpret_cast<cIShaderObject *>(&format[3]) : nullptr;
+            s.mVertexProgram = chance(3) ? nullptr : reinterpret_cast<cIShaderObject *>(&program[1]);
+            s.mPixelProgram = chance(3) ? nullptr : reinterpret_cast<cIShaderObject *>(&program[2]);
             const uint32_t nA = (preprocess || chance(20)) ? rng() % 3 : 0;
             for (uint32_t k = 0; k < nA; ++k) {
                 FakeController *c = &controller[rng() % 3];
@@ -447,10 +459,10 @@ struct World {
                 t.mHandle = chance(4) ? rng() % 4 : 0xffffffff;
                 t.mValue = rng() % 8;
             }
-            s.mByteC4 = uint8_t(rng() % 2);
-            s.mByteC5 = uint8_t(rng() % 2);
-            s.mByteC6 = uint8_t(rng() % 2);
-            s.mByteC7 = uint8_t(rng() % 2);
+            s.mUseGeomVertexData = uint8_t(rng() % 2);
+            s.mModifiedEachFrame = uint8_t(rng() % 2);
+            s.mRenderEachFrame = uint8_t(rng() % 2);
+            s.mClipAlways = uint8_t(rng() % 2);
         }
         const uint32_t nObjects = rng() % 3;
         for (uint32_t k = 0; k < nObjects; ++k) initObjects.push_back(reinterpret_cast<cIShaderObject *>(&controller[3 + rng() % 5]));
@@ -502,26 +514,26 @@ struct World {
         auto chance = [&](uint32_t n) { return rng() % n == 0; };
         std::memset(&p, 0, sizeof(p));
         for (uint32_t &h : p.mHandles) h = chance(5) ? rng() % 4 : 0xffffffff;
-        p.mB4 = uint8_t(rng() % 2);
-        p.mB7 = uint8_t(chance(6) ? 1 : 0);
-        p.mPad3f = uint8_t(rng());
-        p.m40 = rng();
-        p.m44 = rng();
-        auto part = [](void *f) { return reinterpret_cast<cIShaderPart *>(f); };
-        if (chance(3)) p.mP8 = part(&mapper[1]);
-        if (chance(4)) p.mPc = part(chance(2) ? &program[3] : &program[0]);
-        if (chance(4)) p.mP10 = part(&oldDecl);
-        if (chance(4)) p.mP20 = part(&oldDecl);
-        if (chance(4)) p.mP48 = part(&oldDecl);
-        if (chance(4)) p.mP4c = part(&oldDecl);
-        if (chance(4)) p.mP50 = part(chance(2) ? &program[3] : &program[1]);
-        if (chance(4)) p.mP54 = part(&program[3]);
-        std::vector<cIShaderPart *> held;
+        p.mAlwaysApplyStateBlock = uint8_t(rng() % 2);
+        p.mWholeVertexFormat = uint8_t(chance(6) ? 1 : 0);
+        reinterpret_cast<uint8_t *>(&p)[0x3f] = uint8_t(rng());
+        p.mLayer = rng();
+        p.mHash = rng();
+        auto part = [](void *f) { return AnyPtr{reinterpret_cast<uintptr_t>(f)}; };
+        if (chance(3)) p.mStrategy = part(&mapper[1]);
+        if (chance(4)) p.mPreprocessProgram = part(chance(2) ? &program[3] : &program[0]);
+        if (chance(4)) p.mPreprocessDeclaration = part(&oldDecl);
+        if (chance(4)) p.mStateBlock = part(&oldDecl);
+        if (chance(4)) p.mDeclaration = part(&oldDecl);
+        if (chance(4)) p.mHardwareDeclaration = part(&oldDecl);
+        if (chance(4)) p.mVertexProgram = part(chance(2) ? &program[3] : &program[1]);
+        if (chance(4)) p.mPixelProgram = part(&program[3]);
+        std::vector<cIShaderComponent *> held;
         if (chance(6)) held.push_back(part(&controller[3 + rng() % 5]));
-        MakeVec(p.mV14, {}, chance(2) ? 0 : 1 + rng() % 3);
-        MakeVec(p.mV24, held, held.empty() && chance(2) ? 0 : 1 + rng() % 3);
-        MakeVec(p.mV30, {}, chance(2) ? 0 : 1 + rng() % 3);
-        MakeVec(p.mV58, {}, chance(2) ? 0 : 1 + rng() % 3);
+        MakeVec(p.mPreprocessControllers, {}, chance(2) ? 0 : 1 + rng() % 3);
+        MakeVec(p.mDynamicControllers, held, held.empty() && chance(2) ? 0 : 1 + rng() % 3);
+        MakeVec(p.mEndStateControllers, {}, chance(2) ? 0 : 1 + rng() % 3);
+        MakeVec(p.mControllers, {}, chance(2) ? 0 : 1 + rng() % 3);
     }
 
     void Rewind() { declarations.calls = 0; }
@@ -537,20 +549,20 @@ size_t Diverge(const std::string &a, const std::string &b)
 void Clone(ShaderPass &to, const ShaderPass &from)
 {
     to = from;
-    ShaderPartVec ShaderPass::*const vecs[] = {&ShaderPass::mV14, &ShaderPass::mV24, &ShaderPass::mV30, &ShaderPass::mV58};
+    ShaderPartVec ShaderPass::*const vecs[] = {&ShaderPass::mPreprocessControllers, &ShaderPass::mDynamicControllers, &ShaderPass::mEndStateControllers, &ShaderPass::mControllers};
     for (auto v : vecs) {
         const ShaderPartVec &src = from.*v;
-        std::vector<cIShaderPart *> items(src.mBegin, src.mEnd);
+        std::vector<cIShaderComponent *> items(src.mBegin, src.mEnd);
         MakeVec(to.*v, items, uint32_t(src.mCap - src.mBegin));
     }
 }
 
 void FreePass(ShaderPass &p)
 {
-    FreeVec(p.mV14);
-    FreeVec(p.mV24);
-    FreeVec(p.mV30);
-    FreeVec(p.mV58);
+    FreeVec(p.mPreprocessControllers);
+    FreeVec(p.mDynamicControllers);
+    FreeVec(p.mEndStateControllers);
+    FreeVec(p.mControllers);
 }
 
 } // namespace
@@ -561,6 +573,7 @@ DIFF_TEST(SG_ShaderPassSetup, 0xaa53e0)
     using SetupFn = bool(__thiscall *)(ShaderPass *, void *, uint32_t, const void *, const ShaderKey *, bool);
     auto original = ctx.Original<SetupFn>(0xaa53e0);
     shape::CodePatch reportPatch(0x1bfb92, reinterpret_cast<const void *>(&StandReport));
+    vtpair::MirrorSlots ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     shape::StandIn stream(0x18d990, &MakeStreamVertexFormat, &StandStream);
     shape::StandIn device(0x18daa0, &MakeDeviceVertexFormat, &StandDevice);
     gLog.reserve(1 << 16);
@@ -587,7 +600,7 @@ DIFF_TEST(SG_ShaderPassSetup, 0xaa53e0)
         gPassBase = reinterpret_cast<const uint8_t *>(&b);
         w.Rewind();
         const bool rb = b.Setup(reinterpret_cast<nGZGraphic4::cIDeviceDX *>(&w.device), w.index,
-                                reinterpret_cast<const ShaderInitView *>(&w.init), &w.key, w.report);
+                                reinterpret_cast<const ShaderInitData *>(&w.init), &w.key, w.report);
         ++ctx.cases;
 
         const std::string sa = Snap(a), sb = Snap(b);
@@ -603,7 +616,7 @@ DIFF_TEST(SG_ShaderPassSetup, 0xaa53e0)
         std::snprintf(refused, sizeof(refused), "st-validate %x ", w.state.failAt);
         if (!ra && logA.find(refused) != std::string::npos) ++validateRefused;
         if (logA.find("map ") != std::string::npos) ++mapped;
-        if (ra && w.descs[w.index].mObject20) ++withOutput;
+        if (ra && w.descs[w.index].mOutputFormat) ++withOutput;
         FreePass(a);
         FreePass(b);
         if (ctx.failures.size() > 3) break;
@@ -630,10 +643,10 @@ DIFF_TEST(SG_ShaderPartVecHash, 0xaa4fe0)
     std::mt19937 rng(0xaa4fe0);
     for (int iter = 0; iter < 4000; ++iter) {
         const uint32_t n = iter < 4 ? uint32_t(iter) : rng() % 12;
-        std::vector<cIShaderPart *> items(n);
-        for (cIShaderPart *&p : items) {
+        std::vector<cIShaderComponent *> items(n);
+        for (cIShaderComponent *&p : items) {
             const uint32_t r = rng();
-            p = reinterpret_cast<cIShaderPart *>(uintptr_t(rng() % 4 == 0 ? 0 : rng() % 3 == 0 ? r : r & ~3u));
+            p = reinterpret_cast<cIShaderComponent *>(uintptr_t(rng() % 4 == 0 ? 0 : rng() % 3 == 0 ? r : r & ~3u));
         }
         ShaderPartVec v{};
         if (n) {

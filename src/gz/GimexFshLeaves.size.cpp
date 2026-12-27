@@ -1,10 +1,8 @@
 // The leaves of FSH's back end (lane MQ; src/gz/GimexFshLeaves.h, 0x88374d..0x885849): page swizzles, words by
-// platform, colour converters, tiled addressing and the record-type pickers. Pure helpers over buffers; the swizzles
-// read their permutation tables from the image (32 and 256 entries, GameAddress).
+// platform, colour converters, tiled addressing and the record-type pickers. Pure helpers over buffers.
 #include "gz/GimexFshLeaves.h"
 
-#include "game/game.h"
-
+#include <array>
 #include <cstring>
 
 namespace gimex {
@@ -12,25 +10,6 @@ namespace gimex {
 namespace fsh {
 
 namespace {
-
-// ---- swizzle tables (the image's, int32 each) ----
-constexpr uint32_t kTableNibblesUnswizzle = 0x105cdc0;  // 256 entries: nibble index per output byte pair
-constexpr uint32_t kTableNibblesSwizzle = 0x105c3c0;
-constexpr uint32_t kTableBytesUnswizzle = 0x105c8c0;    // 256 entries
-constexpr uint32_t kTableBytesSwizzle = 0x105c0c0;      // 128 entries, two halves alternating
-constexpr uint32_t kTablePositions4Unswizzle = 0x105d240;  // the inverse of the block order: block -> (column, row)
-constexpr uint32_t kTableOrder4Unswizzle = 0x105d1c0;
-constexpr uint32_t kTablePositions8Unswizzle = 0x105cd40;
-constexpr uint32_t kTableOrder8Unswizzle = 0x105ccc0;
-constexpr uint32_t kTablePositions4Swizzle = 0x105c840;
-constexpr uint32_t kTableOrder4Swizzle = 0x105c7c0;
-constexpr uint32_t kTablePositions8Swizzle = 0x105c340;
-constexpr uint32_t kTableOrder8Swizzle = 0x105c2c0;
-
-const int32_t *Table(uint32_t rva)
-{
-    return GameAddress<const int32_t>(rva);
-}
 
 // Pixel (x, y) of a swizzled 16-bit image.
 constexpr uint32_t kSwizzle16MinWidth = 0xf;     // narrower images are plain rows
@@ -51,18 +30,82 @@ constexpr uint32_t kBlockRows = 16;
 constexpr uint32_t kBlockRowBytes = 4;
 constexpr uint32_t kNibbleHalfTable = 128;       // entries per group, two groups alternating
 constexpr uint32_t kByteHalfTable = 64;
-constexpr uint32_t kBytesInBlock = 0x100;
 constexpr uint32_t kNibbleLow = 0xf;
 
-int32_t PermuteNibbles(const uint8_t *in, uint8_t *out, const int32_t *table)
+// ---- swizzle tables ----
+// Paletted pages are stored as the PlayStation 2's graphics memory keeps them when they are uploaded as 32-bit pixels: a page is 32
+// blocks, a block 0x100 bytes in four groups (columns), and the pixels of each are shuffled bit by bit of their numbers.
+constexpr uint32_t Bit(uint32_t value, uint32_t bit) { return value >> bit & 1; }
+
+// Where pixel `pixel` of a linear pair of groups (16 or, for nibbles, 32 pixels a row) lies in the swizzled one.
+constexpr uint32_t SwizzledByte(uint32_t pixel)
+{
+    return Bit(pixel, 5) | Bit(pixel, 3) << 1 | Bit(pixel, 0) << 2 | Bit(pixel, 1) << 3 |
+           (Bit(pixel, 2) ^ Bit(pixel, 5) ^ Bit(pixel, 6)) << 4 | Bit(pixel, 4) << 5;
+}
+constexpr uint32_t SwizzledNibble(uint32_t pixel)
+{
+    return Bit(pixel, 6) | Bit(pixel, 3) << 1 | Bit(pixel, 4) << 2 | Bit(pixel, 0) << 3 | Bit(pixel, 1) << 4 |
+           (Bit(pixel, 2) ^ Bit(pixel, 6) ^ Bit(pixel, 7)) << 5 | Bit(pixel, 5) << 6;
+}
+
+// For each output place its input place, within the group: two groups, which alternate.
+using NibbleTable = std::array<uint8_t, kNibbleHalfTable * 2>;
+using ByteTable = std::array<uint8_t, kByteHalfTable * 2>;
+constexpr NibbleTable kUnswizzleNibbles = [] {
+    NibbleTable table{};
+    for (uint32_t pixel = 0; pixel < table.size(); ++pixel) table[pixel] = static_cast<uint8_t>(SwizzledNibble(pixel));
+    return table;
+}();
+constexpr NibbleTable kSwizzleNibbles = [] {
+    NibbleTable table{};
+    for (uint32_t pixel = 0; pixel < table.size(); ++pixel) {
+        const uint32_t group = pixel / kNibbleHalfTable * kNibbleHalfTable;
+        table[group + SwizzledNibble(pixel)] = static_cast<uint8_t>(pixel - group);
+    }
+    return table;
+}();
+constexpr ByteTable kUnswizzleBytes = [] {
+    ByteTable table{};
+    for (uint32_t pixel = 0; pixel < table.size(); ++pixel) table[pixel] = static_cast<uint8_t>(SwizzledByte(pixel));
+    return table;
+}();
+constexpr ByteTable kSwizzleBytes = [] {
+    ByteTable table{};
+    for (uint32_t pixel = 0; pixel < table.size(); ++pixel) {
+        const uint32_t group = pixel / kByteHalfTable * kByteHalfTable;
+        table[group + SwizzledByte(pixel)] = static_cast<uint8_t>(pixel - group);
+    }
+    return table;
+}();
+
+// The block at each place of a page, row by row: of 8 blocks across (32-bit and 8-bit pixels) or of 4 (4-bit pixels).
+constexpr uint32_t kPageBlocks = 32;
+using BlockOrder = std::array<int32_t, kPageBlocks>;
+constexpr BlockOrder kBlocksEightAcross = [] {
+    BlockOrder order{};
+    for (uint32_t at = 0; at < kPageBlocks; ++at) {
+        order[at] = static_cast<int32_t>(Bit(at, 0) | Bit(at, 3) << 1 | Bit(at, 1) << 2 | Bit(at, 4) << 3 | Bit(at, 2) << 4);
+    }
+    return order;
+}();
+constexpr BlockOrder kBlocksFourAcross = [] {
+    BlockOrder order{};
+    for (uint32_t at = 0; at < kPageBlocks; ++at) {
+        order[at] = static_cast<int32_t>(Bit(at, 2) | Bit(at, 0) << 1 | Bit(at, 3) << 2 | Bit(at, 1) << 3 | Bit(at, 4) << 4);
+    }
+    return order;
+}();
+
+int32_t PermuteNibbles(const uint8_t *in, uint8_t *out, const NibbleTable &table)
 {
     uint32_t outIndex = 0;
     for (uint32_t group = 0; group < kBlockGroups; ++group) {
         uint32_t entry = (group & 1) * kNibbleHalfTable;
         for (uint32_t row = 0; row < kBlockRows; ++row) {
             for (uint32_t column = 0; column < kBlockRowBytes; ++column) {
-                const uint32_t lowIndex = static_cast<uint32_t>(table[entry]);
-                const uint32_t highIndex = static_cast<uint32_t>(table[entry + 1]);
+                const uint32_t lowIndex = table[entry];
+                const uint32_t highIndex = table[entry + 1];
                 entry += 2;
                 const uint32_t lowShift = (lowIndex & 1) << 2;
                 const uint32_t highShift = (highIndex & 1) << 2;
@@ -96,19 +139,18 @@ struct PageShape {
     uint32_t acrossShift;        // blocks across = width >> shift (32 or 16 pixels per block)
     uint32_t linearStride;       // bytes between the linear rows of a block
     uint32_t linearRowAdvance;   // bytes between the block rows in the linear image
-    uint32_t positions;          // table: block -> column, row
-    uint32_t order;              // table: block order
+    const BlockOrder *order;     // the blocks of the linear image's page
 };
 
 using Permute = int32_t(__cdecl *)(const uint8_t *, uint8_t *);
 
-void BlockPositions(const PageShape &shape, int32_t *columns, int32_t *rows)
+// Where each block of the swizzled page lies.
+void BlockPositions(int32_t *columns, int32_t *rows)
 {
-    const int32_t *positions = Table(shape.positions);
     uint32_t index = 0;
     for (int32_t row = 0; row < kPositionRows; ++row) {
         for (int32_t column = 0; column < kPositionColumns; ++column) {
-            const int32_t block = positions[index++];
+            const int32_t block = kBlocksEightAcross[index++];
             columns[block] = column;
             rows[block] = row;
         }
@@ -126,12 +168,12 @@ int32_t UnswizzlePage(const PageShape &shape, Permute permute, int32_t width, in
 {
     int32_t *const columns = static_cast<int32_t *>(Allocate(kPositionBytes));
     int32_t *const rows = static_cast<int32_t *>(Allocate(kPositionBytes));
-    BlockPositions(shape, columns, rows);
+    BlockPositions(columns, rows);
     const int32_t across = BlocksOf(width, shape.acrossShift);
     const int32_t down = BlocksOf(height, 4);
     uint8_t gathered[kBufferBytes] = {};
     uint8_t permuted[kBufferBytes] = {};
-    const int32_t *order = Table(shape.order);
+    const int32_t *order = shape.order->data();
     for (int32_t blockRow = 0; blockRow < down; ++blockRow) {
         const int32_t *entry = order;
         uint8_t *linear = dest;
@@ -166,12 +208,12 @@ int32_t SwizzlePage(const PageShape &shape, Permute permute, int32_t width, int3
 {
     int32_t *const columns = static_cast<int32_t *>(Allocate(kPositionBytes));
     int32_t *const rows = static_cast<int32_t *>(Allocate(kPositionBytes));
-    BlockPositions(shape, columns, rows);
+    BlockPositions(columns, rows);
     const int32_t across = BlocksOf(width, shape.acrossShift);
     const int32_t down = BlocksOf(height, 4);
     uint8_t gathered[kBufferBytes] = {};
     uint8_t permuted[kBufferBytes] = {};
-    const int32_t *order = Table(shape.order);
+    const int32_t *order = shape.order->data();
     for (int32_t blockRow = 0; blockRow < down; ++blockRow) {
         const int32_t *entry = order;
         const uint8_t *linear = source;
@@ -201,11 +243,6 @@ int32_t SwizzlePage(const PageShape &shape, Permute permute, int32_t width, int3
     return 0;
 }
 
-constexpr PageShape kShape4Unswizzle = {5, 0x40, 0x400, kTablePositions4Unswizzle, kTableOrder4Unswizzle};
-constexpr PageShape kShape8Unswizzle = {4, 0x80, 0x800, kTablePositions8Unswizzle, kTableOrder8Unswizzle};
-constexpr PageShape kShape4Swizzle = {5, 0x40, 0x400, kTablePositions4Swizzle, kTableOrder4Swizzle};
-constexpr PageShape kShape8Swizzle = {4, 0x80, 0x800, kTablePositions8Swizzle, kTableOrder8Swizzle};
-
 // ---- whole images in pages ----
 constexpr int32_t kPageWidth = 0x80;             // pixels per page row
 constexpr int32_t kPageHeight4 = 0x80;
@@ -220,6 +257,17 @@ constexpr int32_t kPageRowBytes = 0x100;         // bytes of a swizzled page row
 constexpr int32_t kPageRows8 = 0x20;
 constexpr uint32_t kPageBufferBytes = 0x2000;
 constexpr int32_t kRowBytes8 = 0x80;
+
+int32_t PermuteBytes(const uint8_t *in, uint8_t *out, const ByteTable &table)
+{
+    uint32_t outIndex = 0;
+    for (uint32_t group = 0; group < kBlockGroups; ++group) {
+        uint32_t entry = (group & 1) * kByteHalfTable;
+        for (uint32_t byte = 0; byte < kBlockGroupBytes; ++byte) out[outIndex++] = in[table[entry++]];
+        in += kBlockGroupBytes;
+    }
+    return 0;
+}
 
 int32_t PagesOf(int32_t extent)
 {
@@ -257,61 +305,56 @@ int32_t __cdecl Swizzle16Offset(uint32_t x, uint32_t y, int32_t width)
 // 0x8837a5
 int32_t __cdecl UnswizzleNibbles(const uint8_t *in, uint8_t *out)
 {
-    return PermuteNibbles(in, out, Table(kTableNibblesUnswizzle));
+    return PermuteNibbles(in, out, kUnswizzleNibbles);
 }
 
 // 0x883bf0
 int32_t __cdecl SwizzleNibbles(const uint8_t *in, uint8_t *out)
 {
-    return PermuteNibbles(in, out, Table(kTableNibblesSwizzle));
+    return PermuteNibbles(in, out, kSwizzleNibbles);
 }
 
 // 0x883851
 int32_t __cdecl UnswizzleBytes(const uint8_t *in, uint8_t *out)
 {
-    const int32_t *const table = Table(kTableBytesUnswizzle);
-    for (uint32_t index = 0; index < kBytesInBlock; ++index) out[index] = in[table[index]];
-    return 0;
+    return PermuteBytes(in, out, kUnswizzleBytes);
 }
 
 // 0x883c9c
 int32_t __cdecl SwizzleBytes(const uint8_t *in, uint8_t *out)
 {
-    const int32_t *const table = Table(kTableBytesSwizzle);
-    uint32_t outIndex = 0;
-    for (uint32_t group = 0; group < kBlockGroups; ++group) {
-        uint32_t entry = (group & 1) * kByteHalfTable;
-        for (uint32_t byte = 0; byte < kBlockRows * kBlockRowBytes; ++byte) out[outIndex++] = in[table[entry++]];
-        in += kBlockGroupBytes;
-    }
-    return 0;
+    return PermuteBytes(in, out, kSwizzleBytes);
 }
 
 // 0x883876
 int32_t __cdecl UnswizzlePage4(int32_t width, int32_t height, const void *source, void *dest)
 {
-    return UnswizzlePage(kShape4Unswizzle, &UnswizzleNibbles, width, height, static_cast<const uint8_t *>(source),
+    const PageShape shape = {5, 0x40, 0x400, &kBlocksFourAcross};
+    return UnswizzlePage(shape, &UnswizzleNibbles, width, height, static_cast<const uint8_t *>(source),
                          static_cast<uint8_t *>(dest));
 }
 
 // 0x883a33
 int32_t __cdecl UnswizzlePage8(int32_t width, int32_t height, const void *source, void *dest)
 {
-    return UnswizzlePage(kShape8Unswizzle, &UnswizzleBytes, width, height, static_cast<const uint8_t *>(source),
+    const PageShape shape = {4, 0x80, 0x800, &kBlocksEightAcross};
+    return UnswizzlePage(shape, &UnswizzleBytes, width, height, static_cast<const uint8_t *>(source),
                          static_cast<uint8_t *>(dest));
 }
 
 // 0x883cf7
 int32_t __cdecl SwizzlePage4(int32_t width, int32_t height, const void *source, void *dest)
 {
-    return SwizzlePage(kShape4Swizzle, &SwizzleNibbles, width, height, static_cast<const uint8_t *>(source),
+    const PageShape shape = {5, 0x40, 0x400, &kBlocksFourAcross};
+    return SwizzlePage(shape, &SwizzleNibbles, width, height, static_cast<const uint8_t *>(source),
                        static_cast<uint8_t *>(dest));
 }
 
 // 0x883eb9
 int32_t __cdecl SwizzlePage8(int32_t width, int32_t height, const void *source, void *dest)
 {
-    return SwizzlePage(kShape8Swizzle, &SwizzleBytes, width, height, static_cast<const uint8_t *>(source),
+    const PageShape shape = {4, 0x80, 0x800, &kBlocksEightAcross};
+    return SwizzlePage(shape, &SwizzleBytes, width, height, static_cast<const uint8_t *>(source),
                        static_cast<uint8_t *>(dest));
 }
 

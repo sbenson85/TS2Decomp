@@ -1,18 +1,25 @@
 // Every slot of every pixel format vtable, called through the object's own vtable pointer: the original's
 // objects (original constructors, the image's vtables) and ours (our constructors, the vtables our build
 // emits) are driven with the same inputs and the slot results and the objects afterwards are compared.
-// Our code is reached only through our vtables here, so a wrong function, a swapped pair of slots or a
-// wrong slot count in src/gz/PixelFormatVTables.cpp fails these tests even though the per-function tests
-// (pixel_format.cpp, which call our members directly) would still pass.
+// Our code is reached only through our vtables here (the compiler's, from the class declarations in
+// src/gz/PixelFormat.h), so a wrong slot order or slot count in the interfaces (gz/cIPixelFormat.h) fails these
+// tests even though the per-function tests (pixel_format.cpp, which call our members directly) would still pass.
 //
 // The vtable word itself is the one thing that differs between the sides; it is checked, never ignored:
 // pixel_format_vtables.h asserts that each side holds exactly its mapped vtable of the class.
+//
+// Narrowing, documented: the cPixelFormatBaseT<> instantiations are abstract in our source, so no compiler table
+// of them exists and the BaseT tests below drive the original's BaseT tables (slots 0-5, 10 and the deleting
+// destructor; every other slot must be _purecall) against our BaseT members called by qualified name (the
+// pointer of the original object is checked to be exactly the mapped BaseT table).
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "gz/PixelFormat.h"
+#include "hook/tables/PixelFormatAdapters.h"
 #include "gz/PixelFormatStore.h"
 #include "gz/PixelFormatsManager.h"
+#include "hook/tables/PixelFormatsManagerAdapters.h"
 #include "pixel_format_fixture.h"
 #include "pixel_format_vtables.h"
 
@@ -26,10 +33,16 @@
 extern "C" int __cdecl _purecall(void);
 
 using namespace nGZGraphic4;
+using pftest::FormatClass;
 
 namespace {
 
 constexpr uint32_t kPurecallRva = 0x8261ba; // the image's _purecall
+
+// Slots of each class's vtable (the last is the deleting destructor), in FormatClass order.
+constexpr int kClassSlots[] = {12, 17, 19, 17, 18, 15, 12, 13};
+constexpr int kManagerSlots = 13; // cIPixelFormatsManager: 0-2 cIGZUnknown, 3-11, 12 the destructor
+constexpr int kFormatClassCount = 8;
 
 uint32_t Pick(std::mt19937 &rng, std::initializer_list<uint32_t> values)
 {
@@ -110,30 +123,30 @@ Obj Make(const difftest::Context &ctx, std::mt19937 &rng, FormatClass cls)
     case FormatClass::Base:
         if (rng() % 3 == 0) id = static_cast<uint32_t>(rng()) | 0x10000000; // a long name (heap)
         CallOrig<void *(__thiscall *)(void *, uint32_t)>(ctx, 0x15b840, o.orig, id);
-        reinterpret_cast<cPixelFormat *>(o.ours)->Construct(id);
+        pftest::ConstructAt<cPixelFormat>(o.ours, id);
         break;
     case FormatClass::ABGRFloat:
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(ctx, 0x15ba30, o.orig, id, a, b, c, d);
-        reinterpret_cast<cPixelFormatABGRFloat *>(o.ours)->Construct(id, a, b, c, d);
+        pftest::ConstructAt<cPixelFormatABGRFloat>(o.ours, id, a, b, c, d);
         break;
     case FormatClass::ARGB:
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(ctx, 0x15bf40, o.orig, id, e, a, b, c, d);
-        reinterpret_cast<cPixelFormatARGB *>(o.ours)->Construct(id, e, a, b, c, d);
+        pftest::ConstructAt<cPixelFormatARGB>(o.ours, id, e, a, b, c, d);
         break;
     case FormatClass::AlphaLuminance:
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t)>(ctx, 0x15c5b0, o.orig, id, e, a, b);
-        reinterpret_cast<cPixelFormatAlphaLuminance *>(o.ours)->Construct(id, e, a, b);
+        pftest::ConstructAt<cPixelFormatAlphaLuminance>(o.ours, id, e, a, b);
         break;
     case FormatClass::DXT: {
         uint32_t version = rng() % 4 == 0 ? static_cast<uint32_t>(rng() % 9) : 1 + rng() % 5;
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t)>(ctx, 0x15c9c0, o.orig, id, version);
-        reinterpret_cast<cPixelFormatDXT *>(o.ours)->Construct(id, version);
+        pftest::ConstructAt<cPixelFormatDXT>(o.ours, id, version);
         break;
     }
     case FormatClass::DepthStencil: {
         uint32_t flag = rng() % 2;
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(ctx, 0x15cc10, o.orig, id, e, a, b, flag);
-        reinterpret_cast<cPixelFormatDepthStencil *>(o.ours)->Construct(id, e, a, b, static_cast<uint8_t>(flag));
+        pftest::ConstructAt<cPixelFormatDepthStencil>(o.ours, id, e, a, b, static_cast<uint8_t>(flag));
         break;
     }
     case FormatClass::Unknown: {
@@ -141,14 +154,14 @@ Obj Make(const difftest::Context &ctx, std::mt19937 &rng, FormatClass cls)
         // is initialised the way the image's startup does it.
         pftest::EnsureStatics(ctx);
         std::memcpy(o.orig, ctx.image.At(pftest::kOriginalUnknown), o.size);
-        reinterpret_cast<cPixelFormatUnknown *>(o.ours)->InitStatic();
+        pftest::ConstructAt<cPixelFormatUnknown>(o.ours);
         break;
     }
     case FormatClass::YUV: {
         const char *fourcc[] = {"YUY2", "UYVY", "NV12", "AbCd"};
         const char *f = fourcc[rng() % 4];
         CallOrig<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(ctx, 0x15d230, o.orig, id, uint32_t(f[0]), uint32_t(f[1]), uint32_t(f[2]), uint32_t(f[3]));
-        reinterpret_cast<cPixelFormatYUV *>(o.ours)->Construct(id, f[0], f[1], f[2], f[3]);
+        pftest::ConstructAt<cPixelFormatYUV>(o.ours, id, f[0], f[1], f[2], f[3]);
         break;
     }
     }
@@ -157,11 +170,11 @@ Obj Make(const difftest::Context &ctx, std::mt19937 &rng, FormatClass cls)
 
 void SwitchToBaseT(Obj &o, const difftest::Context &ctx)
 {
+    // Only the original's word changes: ours has no BaseT table (see the header); the BaseT tests call our
+    // BaseT members by qualified name.
     const pftest::VTableMapEntry &e = pftest::EntryFor(o.cls, true);
     const void *orig = ctx.image.At(e.originalRva);
-    const void *ours = pftest::OursOf(e);
     std::memcpy(o.orig, &orig, 4);
-    std::memcpy(o.ours, &ours, 4);
     o.baseT = true;
 }
 
@@ -192,7 +205,7 @@ enum class Arg { None, Name, QueryInterface, Width, Less, Pack, Unpack, Dtor };
 
 Arg KindOf(FormatClass cls, int slot)
 {
-    int last = kVTableSlots[int(cls)] - 1;
+    int last = kClassSlots[int(cls)] - 1;
     if (slot == last) return Arg::Dtor;
     if (slot == 0) return Arg::QueryInterface;
     if (slot == 4) return Arg::Name;
@@ -216,16 +229,15 @@ using Fn1 = uint32_t(__thiscall *)(void *, uint32_t);
 void RunSlots(difftest::Context &ctx, std::mt19937 &rng, const Obj &o, const Obj &other)
 {
     const char *label = pftest::EntryFor(o.cls, o.baseT).name;
-    int slots = kVTableSlots[int(o.cls)];
+    int slots = kClassSlots[int(o.cls)];
     const void *const *origTable = static_cast<const void *const *>(ctx.image.At(pftest::EntryFor(o.cls, o.baseT).originalRva));
     const void *origPurecall = ctx.image.At(kPurecallRva);
     for (int slot = 0; slot < slots - 1; ++slot) {
         Arg kind = KindOf(o.cls, slot);
         const void *oursSlot = static_cast<const void *const *>(pftest::VTableOf(o.ours))[slot];
         if (origTable[slot] == origPurecall) {
-            // The original has _purecall here (BaseT vtables): ours must have the CRT's.
             ++ctx.cases;
-            if (oursSlot != reinterpret_cast<const void *>(&_purecall)) ctx.Fail("%s slot %d: original has _purecall, ours has %p", label, slot, oursSlot);
+            ctx.Fail("%s slot %d: the original has _purecall in a class table", label, slot);
             continue;
         }
         if (oursSlot == reinterpret_cast<const void *>(&_purecall)) {
@@ -312,6 +324,59 @@ void RunSlots(difftest::Context &ctx, std::mt19937 &rng, const Obj &o, const Obj
     }
 }
 
+// The slots the cPixelFormatBaseT<> instantiations implement (every other slot is _purecall in the original's
+// BaseT tables), and the BaseT test of one object pair: the original through its BaseT table, ours through the
+// BaseT members called by qualified name.
+bool BaseTImplements(int slot, int last) { return slot <= 5 || slot == 10 || slot == last; }
+
+template <class B> void RunBaseTSlotsOf(difftest::Context &ctx, std::mt19937 &rng, const Obj &o, const Obj &other)
+{
+    const pftest::VTableMapEntry &e = pftest::EntryFor(o.cls, true);
+    const void *const *origTable = static_cast<const void *const *>(ctx.image.At(e.originalRva));
+    const void *origPurecall = ctx.image.At(kPurecallRva);
+    int last = e.slots - 1;
+    for (int slot = 0; slot < last; ++slot) {
+        ++ctx.cases;
+        bool purecall = origTable[slot] == origPurecall;
+        if (purecall == BaseTImplements(slot, last)) ctx.Fail("%s slot %d: original %s _purecall", e.name, slot, purecall ? "has" : "lacks");
+    }
+    B *ours = reinterpret_cast<B *>(o.ours);
+    for (int rep = 0; rep < 6; ++rep) {
+        const uint32_t known[] = {kIidUnknown, kIidPixelFormat, kIidRgbColorSpace, kIidABGRFloat, kIidARGB, kIidAlphaLuminance, kIidDXT, kIidDepthStencil, kIidUnknownFormat, kIidYUV, 0, 2};
+        uint32_t riid = rng() % 5 == 0 ? static_cast<uint32_t>(rng()) : known[rng() % (sizeof(known) / sizeof(known[0]))];
+        void *pa = reinterpret_cast<void *>(0x1234abcd), *pb = pa;
+        using QiFn = uint32_t(__thiscall *)(void *, uint32_t, void **);
+        uint32_t qa = reinterpret_cast<QiFn>(origTable[0])(o.orig, riid, &pa) & 0xff;
+        uint32_t qb = ours->B::QueryInterface(riid, &pb) ? 1 : 0;
+        ++ctx.cases;
+        if (qa != qb || (pa == o.orig) != (pb == o.ours) || (pa == reinterpret_cast<void *>(0x1234abcd)) != (pb == reinterpret_cast<void *>(0x1234abcd)))
+            ctx.Fail("%s slot 0 (%08x): original %u ours %u", e.name, riid, qa, qb);
+        ++ctx.cases;
+        if (reinterpret_cast<Fn0>(origTable[1])(o.orig) != ours->B::AddRef() || reinterpret_cast<Fn0>(origTable[2])(o.orig) != ours->B::Release()) ctx.Fail("%s slots 1/2", e.name);
+        ++ctx.cases;
+        if (reinterpret_cast<Fn0>(origTable[3])(o.orig) != ours->B::GetFormatId()) ctx.Fail("%s slot 3", e.name);
+        ++ctx.cases;
+        if (reinterpret_cast<Fn0>(origTable[5])(o.orig) != ours->B::GetClassId()) ctx.Fail("%s slot 5", e.name);
+        const char *na = reinterpret_cast<const char *(__thiscall *)(void *)>(origTable[4])(o.orig);
+        const char *nb = ours->B::GetName();
+        ++ctx.cases;
+        if ((na == reinterpret_cast<std::string *>(o.orig + 8)->c_str()) != (nb == reinterpret_cast<std::string *>(o.ours + 8)->c_str()) || std::strcmp(na, nb) != 0) ctx.Fail("%s slot 4", e.name);
+        bool strict = rng() % 2;
+        using LessFn = uint32_t(__thiscall *)(void *, const void *, uint32_t);
+        uint32_t ra = reinterpret_cast<LessFn>(origTable[10])(o.orig, other.orig, strict ? (rng() | 1) & 0xff : 0) & 0xff;
+        uint32_t rb = ours->B::Less(reinterpret_cast<const cIPixelFormat *>(other.ours), strict) ? 1 : 0;
+        ++ctx.cases;
+        if (ra != rb) ctx.Fail("%s slot 10: original %u ours %u", e.name, ra, rb);
+        std::string diff = Differences(ctx, o);
+        if (!diff.empty()) ctx.Fail("%s slots changed the object differently (%s)", e.name, diff.c_str());
+    }
+}
+
+void RunBaseTSlots(difftest::Context &ctx, std::mt19937 &rng, const Obj &o, const Obj &other)
+{
+    pftest::WithBaseT(o.cls, [&](auto tag) { RunBaseTSlotsOf<typename decltype(tag)::Type>(ctx, rng, o, other); });
+}
+
 // ---------------------------------------------------------------------------------------------------
 
 DIFF_TEST(PixelFormatVTables_Layout, 0x15f980)
@@ -319,12 +384,14 @@ DIFF_TEST(PixelFormatVTables_Layout, 0x15f980)
     // The map lists 8 class vtables, 8 BaseT vtables and the manager; slot counts agree with ours.
     for (const pftest::VTableMapEntry &e : pftest::kVTableMap) {
         ++ctx.cases;
-        int expected = e.cls < 0 ? kManagerVTableSlots : kVTableSlots[e.cls];
+        int expected = e.cls < 0 ? kManagerSlots : kClassSlots[e.cls];
         if (e.slots != expected) ctx.Fail("%s: map says %d slots, ours has %d", e.name, e.slots, expected);
         const void *ours = pftest::OursOf(e);
+        if (e.baseT) {
+            if (ours) ctx.Fail("%s: a table exists for an abstract BaseT", e.name);
+            continue;
+        }
         if (!ours) ctx.Fail("%s: no vtable", e.name);
-        // The word before slot 0 (where the original keeps its RTTI locator) is null in ours.
-        if (ours && static_cast<const void *const *>(ours)[-1] != nullptr) ctx.Fail("%s: word before slot 0 is not null", e.name);
         // No two of our vtables are the same table, and none lies inside the image.
         uintptr_t base = ctx.image.Base();
         if (reinterpret_cast<uintptr_t>(ours) >= base && reinterpret_cast<uintptr_t>(ours) < base + ctx.image.Size()) ctx.Fail("%s: our vtable is inside the image", e.name);
@@ -384,7 +451,7 @@ DIFF_TEST(PixelFormatVTables_BaseTSlots, 0x15f9b0)
                 other = Make(ctx, rng, cls);
             }
             SwitchToBaseT(o, ctx);
-            RunSlots(ctx, rng, o, other);
+            RunBaseTSlots(ctx, rng, o, other);
             Destroy(o);
             Destroy(other);
         }
@@ -416,7 +483,12 @@ DIFF_TEST(PixelFormatVTables_DeletingDestructorSlots, 0x15dcb0)
                 bool objFreedA = (flags & 1) && recA.Freed(o.orig);
                 bool bufFreedA = bufA == nullptr || recA.Freed(bufA);
                 difftest::FreeRecorder recB;
-                void *rb = VirtualSlot<DtorFn>(o.ours, slot)(o.ours, flags);
+                // Ours: the class's deleting destructor through its own vtable, or the BaseT's destructor body.
+                void *rb = baseT ? pftest::WithBaseT(cls, [&](auto tag) -> void * {
+                    using B = typename decltype(tag)::Type;
+                    return PixelFormatAdapters::DeletingDestructor<B>(reinterpret_cast<B *>(o.ours), nullptr, flags);
+                })
+                                 : VirtualSlot<DtorFn>(o.ours, slot)(o.ours, flags);
                 recB.Stop();
                 bool objFreedB = (flags & 1) && recB.Freed(o.ours);
                 bool bufFreedB = bufB == nullptr || recB.Freed(bufB);
@@ -479,8 +551,8 @@ DIFF_TEST(PixelFormatVTables_ManagerSlots, 0x15fc70)
     StoreScope scope(&StandaloneStore);
     const PixelFormatStore &ours = StandaloneStore();
     // The image's table, with the formats built (the manager tests' fixture, here rebuilt by the same initialisers).
-    std::vector<cPixelFormat *> origTable = pftest::OriginalTable(ctx);
-    cPixelFormat *origUnknown = pftest::OriginalUnknown(ctx);
+    std::vector<cIPixelFormat *> origTable = pftest::OriginalTable(ctx);
+    cIPixelFormat *origUnknown = pftest::OriginalUnknown(ctx);
     auto indexOrig = [&](const void *p) {
         if (!p) return -1;
         if (p == origUnknown) return int(kFormatCount);
@@ -504,7 +576,7 @@ DIFF_TEST(PixelFormatVTables_ManagerSlots, 0x15fc70)
     std::memset(a, 0, cPixelFormatsManagerDX::kSize);
     std::memset(b, 0, cPixelFormatsManagerDX::kSize);
     ctx.Original<void *(__thiscall *)(void *)>(0x15d4b0)(a);
-    reinterpret_cast<cPixelFormatsManagerDX *>(b)->Construct();
+    pftest::ConstructManagerAt(b);
     ++ctx.cases;
     if (!pftest::VTablesCorrespond(ctx, e, pftest::VTableOf(a), pftest::VTableOf(b))) ctx.Fail("manager vtable pair");
     const void *const *oursVT = static_cast<const void *const *>(pftest::VTableOf(b));
@@ -561,12 +633,13 @@ DIFF_TEST(PixelFormatVTables_ManagerSlots, 0x15fc70)
         if (r != out || gRecorded.calls != 1 || gRecorded.self != reinterpret_cast<cPixelFormatsManagerDX *>(b) || gRecorded.out != out || gRecorded.flags != 0x1234abcd) ctx.Fail("manager slot 3 does not forward (self, out, flags)");
     }
 
-    reinterpret_cast<cPixelFormatsManagerDX *>(a)->Destruct();
-    reinterpret_cast<cPixelFormatsManagerDX *>(b)->Destruct();
+    pftest::DestroyManagerAt(a);
+    pftest::DestroyManagerAt(b);
     ::operator delete(a);
     ::operator delete(b);
 
-    // Slot 12: the deleting destructor of a freshly built manager of each world.
+    // Slot 12: the deleting destructor of a freshly built manager of each world. Ours is called alternately through our
+    // table and through the hook adapter the image's 0x15e3d0 is pointed at.
     using DtorFn = void *(__thiscall *)(void *, uint32_t);
     for (int i = 0; i < 100; ++i) {
         uint32_t flags = i % 4 == 0 ? static_cast<uint32_t>(rng()) : rng() % 4;
@@ -575,7 +648,7 @@ DIFF_TEST(PixelFormatVTables_ManagerSlots, 0x15fc70)
         std::memset(ma, 0, cPixelFormatsManagerDX::kSize);
         std::memset(mb, 0, cPixelFormatsManagerDX::kSize);
         ctx.Original<void *(__thiscall *)(void *)>(0x15d4b0)(ma);
-        reinterpret_cast<cPixelFormatsManagerDX *>(mb)->Construct();
+        pftest::ConstructManagerAt(mb);
         void *blocksA[3] = {*reinterpret_cast<void **>(ma + 0x24), *reinterpret_cast<void **>(ma + 8), *reinterpret_cast<void **>(ma + 0x10)};
         void *blocksB[3] = {*reinterpret_cast<void **>(mb + 0x24), *reinterpret_cast<void **>(mb + 8), *reinterpret_cast<void **>(mb + 0x10)};
         bool freedA = true, freedB = true;
@@ -585,7 +658,8 @@ DIFF_TEST(PixelFormatVTables_ManagerSlots, 0x15fc70)
         bool objA = (flags & 1) && recA.Freed(ma);
         for (void *q : blocksA) freedA = freedA && recA.Freed(q);
         difftest::FreeRecorder recB;
-        void *rb = VirtualSlot<DtorFn>(mb, 12)(mb, flags);
+        void *rb = i % 2 ? VirtualSlot<DtorFn>(mb, 12)(mb, flags)
+                         : cPixelFormatsManagerDXAdapters::DeletingDestructor(reinterpret_cast<cPixelFormatsManagerDX *>(mb), nullptr, flags);
         recB.Stop();
         bool objB = (flags & 1) && recB.Freed(mb);
         for (void *q : blocksB) freedB = freedB && recB.Freed(q);

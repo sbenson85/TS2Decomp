@@ -14,7 +14,7 @@
 // / AddRef / Release on every face (the thunks 0xb25cb6 / 0xb25cbe / 0xb25cc6, 0xb25f2b / 0xb25f33 / 0xb25f3b) and the
 // service accessors.
 //
-// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's cell
+// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's cell
 // 0x10c9378), the renderer (the probe 0x9c5b7e stood in for on both sides), the resource manager, a name string and six
 // items that answer QueryInterface by a mask, create (slot 3), start (slot 6) and poll (slot 7). Their QueryInterface,
 // AddRef, Release and slot 3 also log the manager's five busy counts and its lock's count, so what runs under the lock or a
@@ -24,6 +24,7 @@
 // containers by content (the hash maps' lists and buckets as list indices, mask, size), the lock count, the event log and
 // every fake's count.
 #include "code_patch.h"
+#include "rz/ServiceGetters.h"
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
@@ -244,7 +245,7 @@ void Dump(Blob &b, void *object, bool ours)
     for (const auto &e : mgr.mObjects2)
         b.push_back(uint32_t(e.first)), b.push_back(uint32_t(e.first >> 32)), b.push_back(svcfx::Norm(P(e.second.Get())));
     b.push_back(Word(m, 0xa8));
-    b.push_back(uint32_t(mgr.mMapAC.size()));
+    b.push_back(uint32_t(mgr.mUnusedAC.size()));
     b.push_back(Word(m, 0xb4));
     b.push_back(Word(m, 0xb8));
     LogState(); // the lock's count (and the busy counts again)
@@ -410,7 +411,7 @@ DIFF_TEST(SndMgr_Run, 0xb256f5)
     globals.SetWord(0x10c9378, 0);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch probe(0x9c5b7e, shape::CodeOf(&StandProbe));
+    shape::StandIn probe(0x9c5b7e, &GetCachedSoundProbe, &StandProbe);
 
     for (uint32_t seed = 1; seed <= 2500; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);

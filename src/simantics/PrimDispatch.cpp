@@ -7,6 +7,7 @@
 
 #include "game/original.h"
 #include "game/vtable.h"
+#include "ifaces/ObjectTrackerHost.h"
 #include "simantics/OperandReader.h"
 #include "simantics/PrimHandlers.h"
 #include "simantics/PrimMid.h"
@@ -19,30 +20,70 @@
 #include "simantics/PrimX.h"
 
 #include <cstring>
+#include "ifaces/cTSBehaviorNode.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSTreeStackElem.h"
 
 namespace {
 
-template <typename R, typename... A> inline R Call(const void *obj, int slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
-}
+// ---- the slots no generated interface names yet ----------------------------------------------------------------
+
+// The primary vtable of the object the shared case forwards to; only slot 246 (RunNode, 0x53e560) is called.
+class NodeRunner : public vtable_detail::Pad<246> {
+public:
+    virtual int32_t RunNode(void *frame, void *node) = 0; // 246
+};
+
+// The person's +0x2ec face (cITSPerson's), as far as its slot 12 goes: the table of the 0xe7 person data words (0x51aa50).
+class PersonDataFace : public vtable_detail::Pad<12> {
+public:
+    virtual int16_t *GetPersonDataTable() = 0; // 12
+};
+
+// cITSTreeTableEntry, the motive advertisements of an interaction: for a motive and the person's life stage the
+// addresses of the change it promises (owner 0x0c), the least it promises (0x1d) and the kind of the advertisement,
+// 0..0x16 (0x1c).
+class MotiveAdView : public vtable_detail::Pad<53> {
+public:
+    virtual int16_t *GetMotiveAdDelta(int32_t motive, uint32_t lifeStage) = 0;
+    virtual int16_t *GetMotiveAdMin(int32_t motive, uint32_t lifeStage) = 0;
+    virtual int16_t *GetMotiveAdType(int32_t motive, uint32_t lifeStage) = 0;
+};
+
+// cITSSimSystem slot 63 (0x418aa0): the interaction table entry whose check tree is running.
+class SimSystemView : public vtable_detail::Pad<63> {
+public:
+    virtual MotiveAdView *GetOwnEntry() = 0; // 63
+};
+
+// The tree-sim subobject (object + 4) as the operand reader sees it.
+struct PersonTreeSimView {
+    uint8_t mSimFields[0x44];   // the other cTSTreeSim fields (TreeSim.h), not used here
+    SimSystemView *mSimSystem;  // +0x44 cTSTreeSim::mServiceC
+};
+
+// The param of opcode 0x1e: the selector at +4 is all the dispatch reads.
+class PersonSelectorParam : public vtable_detail::Pad<1> { // a polymorphic XPrimParam
+public:
+    int16_t mSelector; // +0x04
+};
 
 // ---- the handler table ----------------------------------------------------------------------------------------
 
-template <typename T, uint32_t (T::*M)(void *, const PrimParamView *)> uint32_t Via(void *self, void *frame, void *param)
+template <typename T, uint32_t (T::*M)(void *, const PrimParamView *)> uint32_t Via(void *subject, void *frame, void *param)
 {
-    return (static_cast<T *>(self)->*M)(frame, static_cast<const PrimParamView *>(param));
+    return (static_cast<T *>(subject)->*M)(frame, static_cast<const PrimParamView *>(param));
 }
 
 // The Expression handler returns a signed value; the dispatch stores eax as it is.
-uint32_t ViaExpression(void *self, void *frame, void *param)
+uint32_t ViaExpression(void *subject, void *frame, void *param)
 {
-    return static_cast<uint32_t>(static_cast<ExpressionPrimitive *>(self)->Execute(frame, static_cast<ExpressionParam *>(param)));
+    return static_cast<uint32_t>(static_cast<ExpressionPrimitive *>(subject)->Execute(frame, static_cast<ExpressionParam *>(param)));
 }
 
-uint32_t ViaSetToNext(void *self, void *frame, void *param)
+uint32_t ViaSetToNext(void *subject, void *frame, void *param)
 {
-    return static_cast<SetToNextObject *>(self)->SetToNext(frame, param);
+    return static_cast<SetToNextObject *>(subject)->SetToNext(frame, param);
 }
 
 // The handlers nobody has replaced yet: __thiscall (this, frame, param), ret 8.
@@ -100,13 +141,13 @@ PrimHandlerTable MakeTable()
 
 // The reference the shared case keeps in its frame: released (slot 2) when the case throws or returns.
 struct HeldInterface {
-    void *mObject = nullptr;
+    ifaces::ObjectTrackerHost *mHost = nullptr;
     HeldInterface() = default;
     HeldInterface(const HeldInterface &) = delete;
     HeldInterface &operator=(const HeldInterface &) = delete;
     ~HeldInterface() noexcept
     {
-        if (mObject) Call<uint32_t>(mObject, 2);
+        if (mHost) mHost->Release();
     }
 };
 
@@ -121,11 +162,11 @@ const PrimHandlerTable &DefaultPrimHandlers()
 }
 
 // 0x534650. The EH frame covers only the interface reference (unwound by releasing it).
-uint8_t DispatchPrimitive(void *self, void *frame, void *node, int32_t *result, const PrimHandlerTable &table)
+uint8_t DispatchPrimitive(void *subject, void *frame, void *node, int32_t *result, const PrimHandlerTable &table)
 {
     *result = -1;
-    void *const param = Call<void *>(node, 16);
-    const int32_t opcode = Call<int16_t>(node, 3);
+    void *const param = reinterpret_cast<void *>(As<ifaces::cTSBehaviorNode>(node)->GetParam());
+    const int32_t opcode = static_cast<int16_t>(As<ifaces::cTSBehaviorNode>(node)->GetOpcode());
 
     if (static_cast<uint32_t>(opcode) >= static_cast<uint32_t>(kPrimOpcodeCount)) return 0;
 
@@ -140,29 +181,31 @@ uint8_t DispatchPrimitive(void *self, void *frame, void *node, int32_t *result, 
     case 0x6e:
     case 0x6f: {
         // Slot 104 says whether the object forwards; then the interface's owner chain leads to the object that
-        // runs the primitive (slot 246 of it), unless that is this object or it declines (slot 64).
-        if (As<ifaces::cTSObject>(self)->ForwardsPrimitives()) {
+        // runs the primitive (slot 246 of it), unless that is this object or it has no attribute table (slot 64).
+        auto *const object = As<ifaces::cTSObject>(subject);
+        if (object->ForwardsPrimitives()) {
             HeldInterface held;
-            Call<uint32_t>(self, 0, kIidForwarder, &held.mObject);
-            void *const step = Call<void *>(held.mObject, 6);
-            void *const target = Call<void *>(step, 11);
-            if (target != self && Call<uint32_t>(target, 64) != 0) {
-                *result = static_cast<int32_t>(Call<uint32_t>(target, 246, frame, node));
-                void *const toRelease = held.mObject;
-                held.mObject = nullptr;
-                if (toRelease) Call<uint32_t>(toRelease, 2);
+            void *forwarder = nullptr;
+            object->QueryInterface(kIidForwarder, &forwarder);
+            held.mHost = static_cast<ifaces::ObjectTrackerHost *>(forwarder);
+            ifaces::cTSObject *const target = held.mHost->GetLeadHost()->GetMainObject();
+            if (target != object && target->GetAttributeTable() != nullptr) {
+                *result = As<NodeRunner>(target)->RunNode(frame, node);
+                ifaces::ObjectTrackerHost *const toRelease = held.mHost;
+                held.mHost = nullptr;
+                if (toRelease) toRelease->Release();
                 return 1;
             }
         }
         // Declined: the opcode is asked for again and picks the error (0x92 for ChangeLight, else 0x47).
-        const int16_t again = Call<int16_t>(node, 3);
+        const int16_t again = static_cast<int16_t>(As<ifaces::cTSBehaviorNode>(node)->GetOpcode());
         if (again == 0x6f) throw static_cast<short>(0x92);
         throw static_cast<short>(0x47);
     }
     default: {
         const PrimHandlerFn handler = table.mByOpcode[opcode];
         if (!handler) return 0;
-        *result = static_cast<int32_t>(handler(self, frame, param));
+        *result = static_cast<int32_t>(handler(subject, frame, param));
         return 1;
     }
     }
@@ -179,9 +222,9 @@ uint8_t PrimDispatchObject::Dispatch(void *frame, void *node, int32_t *result)
 
 namespace {
 
-uint8_t BaseDispatch(void *self, void *frame, void *node, int32_t *result)
+uint8_t BaseDispatch(void *subject, void *frame, void *node, int32_t *result)
 {
-    return DispatchPrimitive(self, frame, node, result, DefaultPrimHandlers());
+    return DispatchPrimitive(subject, frame, node, result, DefaultPrimHandlers());
 }
 
 } // namespace
@@ -195,38 +238,38 @@ const PersonPrimHandlers &DefaultPersonPrimHandlers()
 }
 
 // 0x51e4c0 (no EH frame).
-uint8_t DispatchPersonPrimitive(void *self, void *frame, void *node, int32_t *result, ObjectDispatchFn base,
+uint8_t DispatchPersonPrimitive(void *subject, void *frame, void *node, int32_t *result, ObjectDispatchFn base,
                                 const PersonPrimHandlers &handlers)
 {
     *result = -1;
-    void *const param = Call<void *>(node, 16);
-    const int32_t opcode = Call<int16_t>(node, 3);
+    void *const param = reinterpret_cast<void *>(As<ifaces::cTSBehaviorNode>(node)->GetParam());
+    const int32_t opcode = static_cast<int16_t>(As<ifaces::cTSBehaviorNode>(node)->GetOpcode());
 
     switch (opcode) {
     case 0x03:
-        *result = static_cast<int32_t>(handlers.mOp03(self, frame, param));
+        *result = static_cast<int32_t>(handlers.mOp03(subject, frame, param));
         return 1;
     case 0x11: // IdleForInput
-        *result = static_cast<int32_t>(handlers.mOp11(self, frame, param));
+        *result = static_cast<int32_t>(handlers.mOp11(subject, frame, param));
         return 1;
     case 0x1d:
-        *result = static_cast<int32_t>(As<ifaces::cTSPerson>(self)->SetMotiveDelta(frame, static_cast<const PrimParamView *>(param)));
+        *result = static_cast<int32_t>(As<ifaces::cTSPerson>(subject)->SetMotiveDelta(frame, static_cast<const PrimParamView *>(param)));
         return 1;
     case 0x1e: {
         // The frame's slot 12 word must be non-zero, the param present and its selector 0..3: selector 0 runs
         // 0x525520, the others leave the result at -1.
-        if (static_cast<int16_t>(Call<int16_t>(frame, 12)) == 0) throw static_cast<short>(0x15);
+        if (static_cast<int16_t>(static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId())) == 0) throw static_cast<short>(0x15);
         if (!param) throw static_cast<short>(0x0a);
-        const int32_t selector = static_cast<int16_t>(static_cast<const PrimParamView *>(param)->mWord4);
+        const int32_t selector = static_cast<const PersonSelectorParam *>(param)->mSelector;
         if (static_cast<uint32_t>(selector) > 3) throw static_cast<short>(0x0d);
-        if (selector == 0) *result = static_cast<int32_t>(handlers.mOp1E0(self, frame, param));
+        if (selector == 0) *result = static_cast<int32_t>(handlers.mOp1E0(subject, frame, param));
         return 1;
     }
     case 0x25:
-        *result = static_cast<int32_t>(As<ifaces::cTSPerson>(self)->TestInteractingWith(frame, static_cast<const PrimParamView *>(param)));
+        *result = static_cast<int32_t>(As<ifaces::cTSPerson>(subject)->TestInteractingWith(frame, static_cast<const PrimParamView *>(param)));
         return 1;
     default:
-        return base(self, frame, node, result);
+        return base(subject, frame, node, result);
     }
 }
 
@@ -248,9 +291,9 @@ uint32_t BaseReader(void *s, int32_t owner, uint32_t id, SimDataRef *dest, uint3
 }
 
 // The object must report 2 from its slot 98 (the person kind) for any of the person's own owners.
-void RequirePerson(void *object)
+void RequirePerson(ifaces::cTSObject *person)
 {
-    if (As<ifaces::cTSObject>(object)->ObjectKind() != 2) throw static_cast<short>(0x1c);
+    if (person->ObjectKind() != 2) throw static_cast<short>(0x1c);
 }
 
 } // namespace
@@ -260,7 +303,8 @@ uint32_t PersonReadOperand(void *s, int32_t ownerArg, uint32_t idArg, SimDataRef
                            uint32_t clearFlag, [[maybe_unused]] uint32_t arg7, OperandReadFn base)
 {
     uint8_t *const sub = static_cast<uint8_t *>(s);
-    void *const object = sub - 4;
+    auto *const object = As<ifaces::cTSObject>(sub - 4);
+    auto *const personData = As<PersonDataFace>(sub + 0x2ec);
 
     SimDataRef local;
     SimDataRef *const d = destArg ? destArg : &local;
@@ -270,32 +314,27 @@ uint32_t PersonReadOperand(void *s, int32_t ownerArg, uint32_t idArg, SimDataRef
 
     const uint16_t idu = static_cast<uint16_t>(idArg);
     const int16_t id16 = static_cast<int16_t>(idArg);
-    int slot = 0; // 53, 54 or 55 for the run-of-values owners
+    const int16_t ownerKind = static_cast<int16_t>(ownerArg);
     int16_t *table = nullptr;
 
-    switch (static_cast<int16_t>(ownerArg)) {
+    switch (ownerKind) {
     case 0x0c:
-        slot = 53;
-        break;
     case 0x1d:
-        slot = 54;
-        break;
     case 0x1c:
-        slot = 55;
         break;
     case 0x12: {
         RequirePerson(object);
         if (idu > 0xe6) throw static_cast<short>(0x21);
-        table = Call<int16_t *>(sub + 0x2ec, 12);
+        table = personData->GetPersonDataTable();
         static_cast<OperandRef *>(d)->MakeFromBase(table, id16, 0xe7);
         break;
     }
     case 0x1e: {
         RequirePerson(object);
         if (idu > 7) throw static_cast<short>(2);
-        const uint16_t index = static_cast<uint16_t>(As<ifaces::cTSObject>(object)->GetArgument(idArg));
+        const uint16_t index = static_cast<uint16_t>(object->GetArgument(idArg));
         if (index > 0xe6) throw static_cast<short>(0x21);
-        table = Call<int16_t *>(sub + 0x2ec, 12);
+        table = personData->GetPersonDataTable();
         static_cast<OperandRef *>(d)->MakeFromBase(table, static_cast<int16_t>(index), 0xe7);
         break;
     }
@@ -304,20 +343,22 @@ uint32_t PersonReadOperand(void *s, int32_t ownerArg, uint32_t idArg, SimDataRef
     }
 
     int16_t *run = nullptr;
-    if (slot != 0) {
+    if (ownerKind == 0x0c || ownerKind == 0x1d || ownerKind == 0x1c) {
         RequirePerson(object);
         if (idu > 0xf) throw static_cast<short>(0x1a);
-        const uint32_t extra = Call<uint32_t>(sub + 0x2ec, 20);
-        void *const person = *reinterpret_cast<void *const *>(sub + 0x44);
-        void *const holder = Call<void *>(person, 63);
-        run = Call<int16_t *>(holder, slot, static_cast<int32_t>(id16), extra);
+        const uint32_t extra = As<ifaces::cITSPerson>(sub + 0x2ec)->GetLifeStage();
+        MotiveAdView *const ads = reinterpret_cast<PersonTreeSimView *>(sub)->mSimSystem->GetOwnEntry();
+        const int32_t id32 = static_cast<int32_t>(id16);
+        run = ownerKind == 0x0c   ? ads->GetMotiveAdDelta(id32, extra)
+              : ownerKind == 0x1d ? ads->GetMotiveAdMin(id32, extra)
+                                  : ads->GetMotiveAdType(id32, extra);
         d->mLength = run != nullptr ? 1 : 0;
         d->mIndex = 0;
         d->mPtr = run;
         d->mMin = INT16_MIN;
         d->mMax = INT16_MAX;
         if (!run) throw static_cast<short>(0x1a);
-        if (slot == 55) {
+        if (ownerKind == 0x1c) {
             d->mMin = 0;
             d->mMax = 0x16;
         }
@@ -325,7 +366,7 @@ uint32_t PersonReadOperand(void *s, int32_t ownerArg, uint32_t idArg, SimDataRef
 
     const uint32_t value = static_cast<uint16_t>(d->Get());
 
-    if (slot == 55) {
+    if (ownerKind == 0x1c) {
         // The stored value must be 0..0x16; otherwise it is clamped in place and the read fails.
         if (*run < 0) {
             *run = 0;

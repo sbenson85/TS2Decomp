@@ -1,12 +1,12 @@
 #include "hook/hooks.h"
-#include "gz/cGZSndEa.h"
+#include "gz/cGZSndEa3d.h"
 
 namespace {
 
+// Every sound comes from the two factories, so every sound carries our vtables.
 const HookSpec kHooks[] = {
-    {"cGZSndEa_QueryInterface", 0xb146c1, 32, 0x319bc487, MemberAddress(&cGZSndEa::QueryInterface)},
-    {"cGZSndEa_AddRef", 0xb14128, 17, 0xa6a0a525, MemberAddress(&cGZSndEa::AddRef)},
-    {"cGZSndEa_Release", 0xb14787, 32, 0xc5becfc7, MemberAddress(&cGZSndEa::Release)},
+    {"cGZSndEa_Create", 0xb12bcd, 25, 0x2604eca4, reinterpret_cast<void *>(&cGZSndEa::Create)},
+    {"cGZSndEa3d_Create", 0xb12bb4, 25, 0x8a4ec45a, reinterpret_cast<void *>(&cGZSndEa3d::Create)},
 };
 REGISTER_HOOKS(kHooks);
 

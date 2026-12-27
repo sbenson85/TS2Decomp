@@ -1,4 +1,4 @@
-// Differential test for cGZPersistResourceManager::vf14 (0x9b5610, writes a resource into a DB
+// Differential test for cGZPersistResourceManager::SaveResourceTo (0x9b5610, writes a resource into a DB
 // segment). Every object it touches is a recording fake: the resource (slot 3 GetKey), the segment
 // (slots 20 TestForRecord, 22 OpenRecord, 23 CreateNewRecord, 24 CloseRecord, 25 AbortRecord), the
 // manager itself (slot 24 FindFactory), the record (slot 11, slot 2 Release) and the factory (slot 6
@@ -6,7 +6,7 @@
 // bytes) and whether the out-parameter slots write an object, null or nothing. Both sides must make
 // the same calls with the same arguments (fakes as ids, the key contents) and return the same byte.
 #include "difftest.h"
-#include "gz/cGZPersistResourceManager.h"
+#include "gz_persist_resource_manager_ours.h"
 
 #include <cstring>
 #include <random>
@@ -201,7 +201,7 @@ DIFF_TEST(GZPersistResourceManager_WriteResource, 0x9b5610)
         uint8_t ra = vf14(&gSelf, &gRes, keyArg, &gSeg);
         std::vector<uint32_t> ta = gTrace;
         gTrace.clear();
-        uint8_t rb = reinterpret_cast<cGZPersistResourceManager *>(&gSelf)->vf14(&gRes, keyArg, &gSeg);
+        uint8_t rb = Ours(&cGZPersistResourceManagerAdapters::SaveResourceTo, &gSelf, &gRes, keyArg, &gSeg);
         std::vector<uint32_t> tb = gTrace;
         ++ctx.cases;
         if (ra != rb || ta != tb)

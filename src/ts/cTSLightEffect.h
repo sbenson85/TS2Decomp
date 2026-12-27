@@ -22,7 +22,7 @@ public:
 
     void Attach(cIGZUnknown *owner) override;                     // 0: 0xc0a080
     void Detach() override;                                       // 1: 0xc0a120: the node dropped
-    bool HandleEvent(uint32_t kind, void *a, void *b) override;   // 7: 0xc0a0e0: true for kinds 3 and 4
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override;   // 7: 0xc0a0e0: true for kinds 3 and 4
     void SetFlagged(bool value) override;                         // 9: 0xc0a100
 
     float mColor[4]; // +0x1c all 1 from the constructor, read by no slot

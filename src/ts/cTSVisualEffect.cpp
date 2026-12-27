@@ -1,14 +1,15 @@
 #include "ts/cTSVisualEffect.h"
 
-#include "game/original.h"
 #include "compgeom/CompGeom.h"
 #include "compgeom/Matrix4.h"
 #include "compgeom/SeparatingAxes.h"
-#include "game/vtable.h"
+#include "gz/cGZMessageServer2.h"
 #include "gz/cIGZString.h"
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
 #include "rz/cRZMessage2Standard.h"
+#include "sg/cIViewerRefNode.h"
+#include "sg/cViewerRefNodeImpl.h"
 #include "ts/cTSEffectsCollection.h"
 
 #include <bit>
@@ -33,14 +34,8 @@ constexpr uint32_t kEffectFlagIndexStep = 4;
 constexpr uint32_t kChildFlagNoEvents = 0x20; // a child's flags (+0x44)
 constexpr uint32_t kChildFlagIndexes = 8; // a child's flags: takes event indexes
 
-constexpr uint32_t kCameraIid = 0xe51c10f5; // cITransformNode: the camera a resource of kind 2 is
+constexpr uint32_t kCameraIid = 0xe51c10f5; // cITransformNode: the camera a resource of kind 2
 constexpr uint32_t kStringIid = 0x89b7dc8;  // cIGZString: the texture's name, a resource of kind 0
-
-// The camera node's slots the effect calls (the node is a cITransformNode; the numbers are the vtable's) and the manager's.
-constexpr int kNodeHasParent = 34; // 0x88: non-zero when the node is in a tree
-constexpr int kNodeWorld = 54;     // 0xd8 (out): the world placement (seven floats: translation, rotation x y z w), also returned
-constexpr int kNodeMatrix = 139;   // 0x22c (0): an object with the node's 4x4 world matrix at +0x74
-constexpr int kNodeRigid = 140;    // 0x230 (out, 0): the world placement again, written to `out` and returned
 
 // The description's flag bits Update and the follow read.
 constexpr uint32_t kDescBillboard = 1;       // faces the camera (about the vertical, or aimed when kDescAim)
@@ -151,7 +146,7 @@ void InitBlock(EffectsTransform &block)
     block.translation = {0.0f, 0.0f, 0.0f};
 }
 
-void *FloatArgument(float value) { return reinterpret_cast<void *>(static_cast<uintptr_t>(std::bit_cast<uint32_t>(value))); }
+void *FloatArgument(float value) { return std::bit_cast<void *>(value); }
 
 // What the child's copies share: the flag byte, a zero version, the rotation, scale and translation.
 void CopyPlacement(EffectsTransform &to, const EffectsTransform &from)
@@ -170,7 +165,7 @@ EffectsTransform fx::ComposedPlacement(const EffectsTransform &target, const Eff
     return ComposeCopy(target, source);
 }
 
-cTSVisualChild::cTSVisualChild() : effect(nullptr), unknown3c(0), weight(0.0f), flags(0)
+cTSVisualChild::cTSVisualChild() : effect(nullptr), componentIndex(0), weight(0.0f), flags(0)
 {
     placement.flags = 0;
     placement.Version() = 0;
@@ -178,14 +173,14 @@ cTSVisualChild::cTSVisualChild() : effect(nullptr), unknown3c(0), weight(0.0f), 
 }
 
 cTSVisualChild::cTSVisualChild(const cTSVisualChild &other)
-    : effect(other.effect), unknown3c(other.unknown3c), weight(other.weight), flags(other.flags), indexes(other.indexes)
+    : effect(other.effect), componentIndex(other.componentIndex), weight(other.weight), flags(other.flags), indexes(other.indexes)
 {
     CopyPlacement(placement, other.placement);
     if (effect) effect->AddRef();
 }
 
 cTSVisualChild::cTSVisualChild(cTSVisualChild &&other)
-    : effect(other.effect), unknown3c(other.unknown3c), weight(other.weight), flags(other.flags),
+    : effect(other.effect), componentIndex(other.componentIndex), weight(other.weight), flags(other.flags),
       indexes(std::move(other.indexes))
 {
     CopyPlacement(placement, other.placement);
@@ -201,7 +196,7 @@ cTSVisualChild &cTSVisualChild::operator=(const cTSVisualChild &other)
         effect = other.effect;
         if (old) old->Release();
     }
-    unknown3c = other.unknown3c;
+    componentIndex = other.componentIndex;
     weight = other.weight;
     flags = other.flags;
     indexes = other.indexes;
@@ -217,10 +212,10 @@ cTSVisualChild::~cTSVisualChild()
 cTSVisualEffect::cTSVisualEffect()
 {
     mRefs = 0;
-    mUnknown2c = 0;
-    mUnknown30 = 0;
+    mFirstAlias = 0;
+    mSecondAlias = 0;
     mEffectIndex = -1;
-    mUnknown38 = 0;
+    mIsChild = 0;
     mUpdated = 0;
     mRunning = 0;
     mStopping = 0;
@@ -266,18 +261,17 @@ void cTSVisualEffect::Slot3(uint32_t a)
 {
     if (!mDescription) return;
     for (cTSVisualChild &child : mChildren) child.effect->Start(a);
-    if (mParameter48 != 0 && (mDescription->flags & kFlagSound)) {
+    if (mParameter48 != 0 && (mDescription->mFlags & kFlagSound)) {
         // A message for the message server: id = parameter 48, value 0 = parameter 4c, value 1 = 1, carrying this effect; posted
         // through the server's slot 4. (The original calls an allocation failure's null object; here nothing is posted.)
-        if (void *service = GetCachedMessageServer()) {
-            void *memory = RZMemory::Malloc(cRZMessage2Standard::kSize);
-            if (cRZMessage2Standard *message = memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr) {
+        if (auto *service = static_cast<cIGZMessageServer2 *>(GetCachedMessageServer())) {
+            if (cRZMessage2Standard *message = new cRZMessage2Standard) {
                 message->AddRef();
-                message->SetId(mParameter48);
-                message->SetValue0(mParameter4c);
-                message->SetValue1(1);
-                message->SetObject(static_cast<cITSVisualEffect *>(this));
-                VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(service, 4)(service, message, 0);
+                message->SetType(mParameter48);
+                message->SetData1(mParameter4c);
+                message->SetData2(1);
+                message->SetIGZUnknown(static_cast<cITSVisualEffect *>(this));
+                service->MessagePost(message, false);
                 message->Release();
             }
         }
@@ -287,7 +281,7 @@ void cTSVisualEffect::Slot3(uint32_t a)
         mFlags &= ~kEffectFlagIndexStep;
     }
     mUpdated = 0;
-    mFlag3a = 1;
+    mPendingSceneAdd = 1;
     mRunning = 1;
     mStopping = 0;
 }
@@ -295,7 +289,7 @@ void cTSVisualEffect::Slot3(uint32_t a)
 void cTSVisualEffect::Slot4(uint32_t a)
 {
     if (!mDescription) return;
-    if (a == 0 && (mDescription->flags & kFlagStopAtOnce)) a = 1;
+    if (a == 0 && (mDescription->mFlags & kFlagStopAtOnce)) a = 1;
     for (cTSVisualChild &child : mChildren) child.effect->Stop(a);
     if (a != 0) {
         mRunning = 0;
@@ -305,14 +299,16 @@ void cTSVisualEffect::Slot4(uint32_t a)
     mStopping = 1;
 }
 
-void cTSVisualEffect::SetSuspended(bool on)
+void cTSVisualEffect::SetSuspended(uint32_t value)
 {
+    const bool on = static_cast<uint8_t>(value) != 0;
     if (on) mFlags |= kEffectFlagSuspended;
     else mFlags &= ~kEffectFlagSuspended;
 }
 
-void cTSVisualEffect::SetHidden(bool on)
+void cTSVisualEffect::SetHidden(uint32_t value)
 {
+    const bool on = static_cast<uint8_t>(value) != 0;
     if (on != ((mFlags & kEffectFlagHidden) != 0)) static_cast<cITSComponentEffect *>(this)->SetFlagged(!on);
 }
 
@@ -336,7 +332,7 @@ bool cTSVisualEffect::EventAlias(uint32_t kind, const float *values, uint32_t co
 
 bool cTSVisualEffect::Event(uint32_t kind, const float *values, uint32_t count)
 {
-    if (mDescription && (mDescription->flags & kFlagNoEvents)) return false;
+    if (mDescription && (mDescription->mFlags & kFlagNoEvents)) return false;
     if (static_cast<int32_t>(count) < 1) return false;
     if (kind > 0x11) {
         if (kind != 0x101) return false;
@@ -364,7 +360,7 @@ bool cTSVisualEffect::Event(uint32_t kind, const float *values, uint32_t count)
     bool taken = false;
     for (cTSVisualChild &child : mChildren) {
         if ((child.flags & kChildFlagNoEvents) == 0) {
-            if (child.effect->HandleEvent(kind, const_cast<float *>(values), reinterpret_cast<void *>(static_cast<uintptr_t>(count))) || taken) taken = true;
+            if (child.effect->HandleEvent(kind, values, count) || taken) taken = true;
         }
     }
     return taken;
@@ -428,7 +424,7 @@ void cTSVisualEffect::SetEvent16(bool on)
 
 void cTSVisualEffect::Attach(cIGZUnknown *owner)
 {
-    mUnknown38 = 0;
+    mIsChild = 0;
     mUpdated = 0;
     mRunning = 0;
     mStopping = 0;
@@ -457,8 +453,8 @@ void cTSVisualEffect::Detach()
     mValues.clear();
     mResources.clear();
     mCamera.Reset();
-    mUnknown2c = 0;
-    mUnknown30 = 0;
+    mFirstAlias = 0;
+    mSecondAlias = 0;
     mEffectIndex = -1;
     mName.clear();
     for (cTSVisualChild &child : mChildren) {
@@ -470,9 +466,9 @@ void cTSVisualEffect::Detach()
 void cTSVisualEffect::AddToScene(void *time, void *counters)
 {
     int32_t *count = static_cast<int32_t *>(counters);
-    const float t = std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(time)));
+    const float t = std::bit_cast<float>(time);
     ++count[0];
-    mFlag3a = 0;
+    mPendingSceneAdd = 0;
     if (!(mFlags & kEffectFlagHidden)) Follow();
     for (cTSVisualChild &child : mChildren) {
         if (child.effect->IsRunning()) {
@@ -482,9 +478,9 @@ void cTSVisualEffect::AddToScene(void *time, void *counters)
     }
 }
 
-bool cTSVisualEffect::Query(void *kind, void *resource)
+bool cTSVisualEffect::Query(uint32_t kind, cIGZUnknown *resource)
 {
-    return SetResource(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kind)), static_cast<cIGZUnknown *>(resource));
+    return SetResource(kind, resource);
 }
 
 void cTSVisualEffect::SetFlagged(bool value)
@@ -499,44 +495,43 @@ void cTSVisualEffect::WalkIndex(int32_t index)
         if (child.effect && (child.flags & kChildFlagIndexes) && index >= 0 &&
             static_cast<uint32_t>(index) < child.indexes.size()) {
             if (index > 0) mFlags |= kEffectFlagIndexStep;
-            // No bound is checked on the way down (the tables are trusted): the effect's component, its type's table, the
-            // description by the component's index.
+            // ORIGINAL-BUG: 0xbe95d0 checks only the child index. 0xbe95eb-0xbe9614 trust the effect,
+            // component, type and description indexes without checking the corresponding tables.
             cTSEffectsManager *manager = static_cast<cTSEffectsManager *>(mOwner.Get());
             const EffectComponent &component =
                 manager->mEffects.data()[mEffectIndex].mComponents.data()[child.indexes.data()[index]];
             cITSComponentDescription *description =
                 manager->mTables.data()[component.mType - 1].mDescriptions.data()[component.mIndex].Get();
-            if (description) child.effect->Slot11(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(description)));
+            if (description) child.effect->SetDescription(description);
         }
     }
 }
 
 void cTSVisualEffect::Describe(const EffectEntry *entry)
 {
-    mDescription = reinterpret_cast<const cTSVisualDescription *>(entry);
+    mDescription = entry;
     mParameter48 = entry->mParams[1];
     mParameter4c = entry->mParams[2];
-    if (mDescription->flags & kDescOwnerCamera)
-        mCamera.Assign(VirtualSlot<cIGZUnknown *(__thiscall *)(void *)>(mOwner.Get(), 43)(mOwner.Get()));
+    if (mDescription->mFlags & kDescOwnerCamera)
+        mCamera.Assign(mOwner->GetCamera());
 }
 
 bool cTSVisualEffect::IsDone()
 {
     if (!mRunning || mEffectIndex < 0) return true;
-    if (!mStopping && (mDescription->flags & kDescWaitForStop)) return false;
+    if (!mStopping && (mDescription->mFlags & kDescWaitForStop)) return false;
     for (cTSVisualChild &child : mChildren)
         if (!(child.flags & 1) && child.effect->IsRunning()) return false;
     Slot4(1);
     if (mParameter48 != 0) {
-        if (void *service = GetCachedMessageServer()) {
+        if (auto *service = static_cast<cIGZMessageServer2 *>(GetCachedMessageServer())) {
             // The original calls an allocation failure's null object; here nothing is posted.
-            void *memory = RZMemory::Malloc(cRZMessage2Standard::kSize);
-            if (cRZMessage2Standard *message = memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr) {
+            if (cRZMessage2Standard *message = new cRZMessage2Standard) {
                 message->AddRef();
-                message->SetId(mParameter48);
-                message->SetValue0(mParameter4c);
-                message->SetValue1(0);
-                VirtualSlot<void(__thiscall *)(void *, void *, uint32_t)>(service, 4)(service, message, 0);
+                message->SetType(mParameter48);
+                message->SetData1(mParameter4c);
+                message->SetData2(0);
+                service->MessagePost(message, false);
                 message->Release();
             }
         }
@@ -553,7 +548,7 @@ void cTSVisualEffect::ReplayEvents()
             cTSVisualChild &child = mChildren.data()[i];
             if ((child.flags & kChildFlagNoEvents) == 0) {
                 const cTSVisualEntry &entry = mEntries.data()[kind];
-                child.effect->HandleEvent(kind, mValues.data() + entry.offset, reinterpret_cast<void *>(static_cast<uintptr_t>(entry.count)));
+                child.effect->HandleEvent(kind, mValues.data() + entry.offset, static_cast<uint32_t>(entry.count));
             }
         }
         if (kind == 0xf) {
@@ -566,15 +561,15 @@ void cTSVisualEffect::ReplayEvents()
         for (size_t i = 0; i != mChildren.size(); ++i) {
             cTSVisualChild &child = mChildren.data()[i];
             if ((child.flags & kChildFlagNoEvents) == 0)
-                child.effect->Query(reinterpret_cast<void *>(static_cast<uintptr_t>(kind)), mResources.data()[kind].Get());
+                child.effect->Query(kind, mResources.data()[kind].Get());
         }
     }
 }
 
 bool cTSVisualEffect::SetResource(uint32_t kind, cIGZUnknown *resource)
 {
-    if ((mDescription && (mDescription->flags & kFlagNoEvents)) || kind > 4) return false;
-    if (kind == 2 && (!mDescription || !(mDescription->flags & kDescCamera))) {
+    if ((mDescription && (mDescription->mFlags & kFlagNoEvents)) || kind > 4) return false;
+    if (kind == 2 && (!mDescription || !(mDescription->mFlags & kDescCamera))) {
         if (!resource) {
             mCamera.Reset();
             return true;
@@ -606,7 +601,7 @@ bool cTSVisualEffect::SetResource(uint32_t kind, cIGZUnknown *resource)
     bool taken = false;
     for (cTSVisualChild &child : mChildren) {
         if (!(child.flags & kChildFlagNoEvents)) {
-            if (child.effect->Query(reinterpret_cast<void *>(static_cast<uintptr_t>(kind)), resource) || taken) taken = true;
+            if (child.effect->Query(kind, resource) || taken) taken = true;
         }
     }
     if (name) name->Release();
@@ -616,28 +611,27 @@ bool cTSVisualEffect::SetResource(uint32_t kind, cIGZUnknown *resource)
 void cTSVisualEffect::Follow()
 {
     // ORIGINAL-BUG: the description is not checked (an effect made without one crashes here).
-    const uint32_t flags = mDescription->flags;
+    const uint32_t flags = mDescription->mFlags;
     const bool needs = (flags & kDescBillboard) || (flags & kDescAim) || (flags & kDescFollowCamera) || (flags & kDescCamera);
     bool refreshed = false;
     cITSComponentEffect *face = static_cast<cITSComponentEffect *>(this);
-    if (cIGZUnknown *camera = mCamera.Get()) {
-        if (!VirtualSlot<int(__thiscall *)(void *)>(camera, kNodeHasParent)(camera)) {
+    if (auto *camera = static_cast<nGZSceneGraph::cITransformNode *>(mCamera.Get())) {
+        if (!camera->GetParent()) {
             Slot4(1);
             return;
         }
-        float placement[7];
-        VirtualSlot<float *(__thiscall *)(void *, float *)>(camera, kNodeWorld)(camera, placement);
-        bool moved = Differs(placement[0], mFollow[0]) || Differs(placement[1], mFollow[1]) || Differs(placement[2], mFollow[2]);
+        const nGZSceneGraph::cRigidTransform placement = camera->GetWorldTransform();
+        bool moved = Differs(placement.mValues[0], mFollow[0]) || Differs(placement.mValues[1], mFollow[1]) || Differs(placement.mValues[2], mFollow[2]);
         if (!moved) {
             // The rotation moved, and not just by its sign (a quaternion and its negative are one rotation).
-            const bool differs = Differs(placement[3], mFollow[3]) || Differs(placement[4], mFollow[4]) ||
-                                 Differs(placement[5], mFollow[5]) || Differs(placement[6], mFollow[6]);
+            const bool differs = Differs(placement.mValues[3], mFollow[3]) || Differs(placement.mValues[4], mFollow[4]) ||
+                                 Differs(placement.mValues[5], mFollow[5]) || Differs(placement.mValues[6], mFollow[6]);
             if (differs) {
                 const uint32_t sign = 0x80000000u;
-                moved = Differs(std::bit_cast<uint32_t>(placement[3]), std::bit_cast<uint32_t>(mFollow[3]) ^ sign) ||
-                        Differs(std::bit_cast<uint32_t>(placement[4]), std::bit_cast<uint32_t>(mFollow[4]) ^ sign) ||
-                        Differs(std::bit_cast<uint32_t>(placement[5]), std::bit_cast<uint32_t>(mFollow[5]) ^ sign) ||
-                        Differs(std::bit_cast<uint32_t>(placement[6]), std::bit_cast<uint32_t>(mFollow[6]) ^ sign);
+                moved = Differs(std::bit_cast<uint32_t>(placement.mValues[3]), std::bit_cast<uint32_t>(mFollow[3]) ^ sign) ||
+                        Differs(std::bit_cast<uint32_t>(placement.mValues[4]), std::bit_cast<uint32_t>(mFollow[4]) ^ sign) ||
+                        Differs(std::bit_cast<uint32_t>(placement.mValues[5]), std::bit_cast<uint32_t>(mFollow[5]) ^ sign) ||
+                        Differs(std::bit_cast<uint32_t>(placement.mValues[6]), std::bit_cast<uint32_t>(mFollow[6]) ^ sign);
             }
         }
         if (moved || needs) {
@@ -645,29 +639,28 @@ void cTSVisualEffect::Follow()
             ++mBlockB.Version();
             mBlockB.scale = 1.0f;
             float matrix[9];
-            reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(placement)->ToMatrix(matrix);
+            reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(placement.mValues)->ToMatrix(matrix);
             std::memcpy(&mBlockB.m[0][0], matrix, sizeof(matrix));
             mBlockB.flags |= EffectsTransform::kRotated;
             ++mBlockB.Version();
             mBlockB.flags |= EffectsTransform::kTranslated;
             ++mBlockB.Version();
-            mBlockB.translation = {placement[0], placement[1], placement[2]};
+            mBlockB.translation = {placement.mValues[0], placement.mValues[1], placement.mValues[2]};
             face->Update(&mBlockB, &mBlockA);
         }
     }
     if (!needs && !refreshed && mBlendA < 0.0f) return;
     face->Update(&mBlockB, &mBlockA);
-    if (cIGZUnknown *camera = mCamera.Get()) {
-        float scratch[7];
-        const float *placement = VirtualSlot<float *(__thiscall *)(void *, float *)>(camera, kNodeWorld)(camera, scratch);
-        std::memcpy(mFollow, placement, sizeof(mFollow));
+    if (auto *camera = static_cast<nGZSceneGraph::cITransformNode *>(mCamera.Get())) {
+        const nGZSceneGraph::cRigidTransform placement = camera->GetWorldTransform();
+        std::memcpy(mFollow, placement.mValues, sizeof(mFollow));
     }
 }
 
 void cTSVisualEffect::Update(const EffectsTransform *local, const EffectsTransform *parent)
 {
     if (!mDescription) return;
-    const uint32_t flags = mDescription->flags;
+    const uint32_t flags = mDescription->mFlags;
     if (mUpdated && mRunning && (flags & kDescFrozen)) return;
     mBlockB = *local;
     mBlockA = *parent;
@@ -685,7 +678,7 @@ void cTSVisualEffect::Update(const EffectsTransform *local, const EffectsTransfo
     mBlockC = mBlockA;
     if (0.0f <= mBlendA) {
         // Blended with the owner's progress: C's scale and the pivot D's translation stay fixed under it.
-        const float progress = *reinterpret_cast<const float *>(static_cast<const uint8_t *>(mOwner->GetParams()) + 0xc);
+        const float progress = mOwner->GetParams()->mDetailFraction;
         const fx::Vector3 pivot = mBlockD.translation;
         mBlockC.flags |= 1;
         ++mBlockC.Version();
@@ -700,28 +693,27 @@ void cTSVisualEffect::Update(const EffectsTransform *local, const EffectsTransfo
     if (flags & kDescFollowCamera) {
         fx::Vector3 point = mBlockD.translation;
         mBlockC.Apply(&point);
-        if (cIGZUnknown *camera = mOwner->GetCamera()) {
-            float tmp[7];
-            const float *rigid = VirtualSlot<float *(__thiscall *)(void *, float *, int)>(camera, kNodeRigid)(camera, tmp, 0);
+        if (auto *camera = static_cast<nGZSceneGraph::cIViewerRefNode *>(mOwner->GetCamera())) {
+            nGZSceneGraph::cRigidTransform tmp;
+            const nGZSceneGraph::cRigidTransform *rigid = camera->GetView(&tmp, 0);
             float inverse[7];
-            std::memcpy(inverse, rigid, sizeof(inverse));
+            std::memcpy(inverse, rigid->mValues, sizeof(inverse));
             reinterpret_cast<nGZCompGeom::RigidTransform3 *>(inverse)->Invert();
-            const uint8_t *object = VirtualSlot<const uint8_t *(__thiscall *)(void *, int)>(camera, kNodeMatrix)(camera, 0);
+            const nGZSceneGraph::cViewerRefEntry *entry = camera->GetEntry(0);
             float view[16];
             reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(inverse)->ToMatrix4(view);
             float product[16];
-            nGZCompGeom::Matrix4Multiply(product, view, reinterpret_cast<const float *>(object + 0x74));
+            nGZCompGeom::Matrix4Multiply(product, view, entry->mProjection);
             const float sum = ((product[5] * product[5] + product[1] * product[1]) + product[9] * product[9]) +
                               ((product[4] * product[4] + product[0] * product[0]) + product[8] * product[8]);
             const float length = Root(sum);
             const float depth = ((point.y * product[13] + point.x * product[12]) + point.z * product[14]) + product[15];
             const float distance = (length * 10.0f) / depth;
             // The distance limited to the description's range (an ease at both ends, or a hard clamp when flag bit 16).
-            const float low = *reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(mDescription) + 0x14);
-            const float high = *reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(mDescription) + 0x18);
+            const auto [low, high] = mDescription->GetDistanceRange();
             const float over = distance - low;
             float limited;
-            if (!((reinterpret_cast<const uint8_t *>(mDescription))[2] & 1)) {
+            if (!(flags & (1u << 16))) {
                 const float above = (std::fabs(over) + over) * 0.5f + low;
                 const float room = high - above;
                 const float t = ((high - (std::fabs(room) + room) * 0.5f) - low) / (high - low);
@@ -765,13 +757,13 @@ void cTSVisualEffect::Update(const EffectsTransform *local, const EffectsTransfo
         InitBlock(turn);
         fx::Vector3 point = mBlockD.translation;
         mBlockC.Apply(&point);
-        if (cIGZUnknown *camera = mOwner->GetCamera()) {
+        if (auto *camera = static_cast<nGZSceneGraph::cIViewerRefNode *>(mOwner->GetCamera())) {
             if (!(flags & kDescAim)) {
                 // Turned about the vertical to face the camera's sideways direction.
-                float tmp[7];
-                const float *rigid = VirtualSlot<float *(__thiscall *)(void *, float *, int)>(camera, kNodeRigid)(camera, tmp, 0);
+                nGZSceneGraph::cRigidTransform tmp;
+                const nGZSceneGraph::cRigidTransform *rigid = camera->GetView(&tmp, 0);
                 float v[3] = {0.0f, 1.0f, 0.0f};
-                reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(rigid)->RotateVector(v);
+                reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(rigid->mValues)->RotateVector(v);
                 const float angle = static_cast<float>(std::atan2(static_cast<double>(v[1]), static_cast<double>(v[0])));
                 const float s = static_cast<float>(std::sin(static_cast<double>(angle)));
                 const float c = static_cast<float>(std::cos(static_cast<double>(angle)));
@@ -786,11 +778,11 @@ void cTSVisualEffect::Update(const EffectsTransform *local, const EffectsTransfo
                 m[2][0] = s * m21 + m[2][0] * c;
             } else {
                 // Aimed at the camera: the first column points at it, the others from the cross with the camera's forward.
-                float out[7];
-                VirtualSlot<float *(__thiscall *)(void *, float *, int)>(camera, kNodeRigid)(camera, out, 0);
-                const float cx = out[0], cy = out[1], cz = out[2];
+                nGZSceneGraph::cRigidTransform out;
+                camera->GetView(&out, 0);
+                const float cx = out.mValues[0], cy = out.mValues[1], cz = out.mValues[2];
                 float v[3] = {0.0f, 0.0f, 1.0f};
-                reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(out)->RotateVector(v);
+                reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(out.mValues)->RotateVector(v);
                 float dx = cx - point.x;
                 float dy = cy - point.y;
                 float dz = cz - point.z;

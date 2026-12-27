@@ -298,7 +298,7 @@ About *__stdcall NewAbout()
         about->version = kInfoVersion;
         about->flags = (about->flags & kAboutFlagsMask) | kAboutFlags;
         about->defaultQuality = 100;
-        about->unknown1c = kAboutTag;
+        about->tag = kAboutTag;
         std::strcpy(about->extensions[0], ".tga");
         std::strcpy(about->extensions[1], ".vda");
         std::strcpy(about->extensions[2], ".icb");
@@ -342,8 +342,8 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *, i
 {
     Instance *instance = static_cast<Instance *>(Allocate(kInstanceBytes));
     if (instance == nullptr) return 0;
-    instance->unknownC = 0;
-    instance->unknown14 = 0;
+    instance->frameIndex = 0;
+    instance->codecData = nullptr;
     instance->stream = stream;
     instance->frameCount = 1;
     instance->fourcc = kFourcc;
@@ -407,7 +407,7 @@ Info *__stdcall GetInfo(Instance *instance, int32_t)
     if (depth < 0xf) {
         if (depth == 0) depth = 8;
         info->sourceBits = static_cast<int32_t>(depth);
-        info->unknown20 = colorMapFirst;
+        info->paletteFirst = colorMapFirst;
         uint32_t count = 1u << (depth & 31);
         if (mapCount != 0) count = mapCount;
         if (static_cast<int32_t>(count) > static_cast<int32_t>(kPaletteEntries)) count = kPaletteEntries;
@@ -550,7 +550,7 @@ int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *p
     }
     if (info->jpegFlag != 0) imageType |= kTypeRunLength;
     if (hasColorMap) {
-        const uint8_t *first = &info->palette[info->unknown20][0];
+        const uint8_t *first = &info->palette[info->paletteFirst][0];
         if (info->redBits == 5 && info->greenBits == 5 && info->blueBits == 5 && alphaBits < 2) {
             entryBits = 0x10;
             for (int32_t i = 0; i < paletteCount; ++i) {
@@ -585,7 +585,7 @@ int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *p
     header[kOffsetIdLength] = 0;
     header[kOffsetColorMapType] = hasColorMap ? 1 : 0;
     header[kOffsetImageType] = static_cast<uint8_t>(imageType);
-    Store16(header, kOffsetColorMapFirst, info->unknown20);
+    Store16(header, kOffsetColorMapFirst, info->paletteFirst);
     Store16(header, kOffsetColorMapLength, static_cast<uint32_t>(paletteCount));
     header[kOffsetColorMapEntryBits] = static_cast<uint8_t>(entryBits);
     Store16(header, kOffsetOriginX, static_cast<uint32_t>(info->originX));
@@ -598,7 +598,8 @@ int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *p
     const int32_t tableBits = entryBits * paletteCount;
     const int32_t tableBytes = (tableBits + (tableBits >> 31 & 7)) >> 3;
     if (written != 0 && !gray && tableBytes != 0) written = StreamWrite(stream, table, tableBytes);
-    uint8_t *const buffer = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(rowBytes * 3 + 0x10)));
+    const int32_t bufferBytes = rowBytes * 3 + 0x10;
+    uint8_t *const buffer = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(bufferBytes)));
     if (buffer != nullptr) {
         if (height > 0) {
             const uint8_t *row = static_cast<const uint8_t *>(pixels) + (height - 1) * pitch;

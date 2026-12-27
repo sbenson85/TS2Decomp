@@ -11,8 +11,8 @@
 // filled from the test (nothing in the image inserts) and the face's vtable swapped for one whose slot 4 erases the key
 // (its own slot 4 is the no-op, and a filled map would loop for ever on both sides).
 //
-// Every object reached is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's cell
-// 0x10c9378) and its window manager service (slot 5), the COM object (the director's slot 12: GetDirectorFrameworkObject,
+// Every object reached is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's cell
+// 0x10c9378) and its window manager service (slot 5), the COM object (the director's slot 12: GZCOM,
 // slot 3 GetClassObject), windows (QueryInterface by mask, slot 7 set-procedure) and procedures. The game's operator new /
 // delete (0x824632 / 0x824624) are ours, so map nodes either side allocates may be freed by the other's code. Compared
 // after every operation: the result and out word, the vtable words, the service fields, the map by content, the default

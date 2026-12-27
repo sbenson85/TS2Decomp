@@ -7,7 +7,7 @@
 #include "gz/cIGZFrameWork.h"
 #include "gz/cSurfaceLockAsGZBuffer.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 #include <cstring>
 #include <new>
@@ -28,36 +28,16 @@ constexpr uint32_t kFontQuality = 1;
 constexpr int32_t kLeft = 4;
 constexpr uint32_t kFontColour2 = 0x8000000; // the font's own second colour
 
-// The text as a cRZString on the stack (vtable, the text, count 0), destroyed at the end of the scope.
-struct LocalName {
-    union {
-        cRZString mText;
-    };
-    explicit LocalName(const char *text)
-    {
-        ::new (&mText.mString) std::string(text);
-        mText.mVTable = cRZString::VTable();
-        mText.mRefCount = 0;
-    }
-    LocalName(const LocalName &) = delete;
-    LocalName &operator=(const LocalName &) = delete;
-    ~LocalName() { mText.Destruct(); }
-};
-
 } // namespace
 
 cTextureTextUpdateStrategy::Line::Line()
 {
-    ::new (&mText.mString) std::string();
-    mText.mVTable = cRZString::VTable();
-    mText.mRefCount = 0;
+    ::new (&mText) cRZString();
 }
 
 cTextureTextUpdateStrategy::Line::Line(const Line &other) : mColour(other.mColour)
 {
-    ::new (&mText.mString) std::string(other.mText.mString);
-    mText.mVTable = cRZString::VTable();
-    mText.mRefCount = 0;
+    ::new (&mText) cRZString(other.mText);
 }
 
 cTextureTextUpdateStrategy::Line::~Line() { mText.Destruct(); }
@@ -66,14 +46,14 @@ cTextureTextUpdateStrategy::cTextureTextUpdateStrategy(uint32_t height, uint32_t
 {
     RZAutoRef fonts;
     fonts.mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        static_cast<cIGZFrameWork *>(framework)->GetSystemService(cIGZFontSys::kServiceId, cIGZFontSys::kIid,
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(cIGZFontSys::kServiceId, cIGZFontSys::kIid,
                                                                    &fonts.mObject);
     // ORIGINAL-BUG: neither the font system nor the font is checked before it is used, and a font with a line spacing
     // of 0 divides by zero below.
     {
-        LocalName name(kFontName);
-        mFont = static_cast<cIGZFontSys *>(fonts.mObject)->FindFont(name.mText.AsInterface(), 0, fontSize, 0, true);
+        cRZString name(kFontName);
+        mFont = static_cast<cIGZFontSys *>(fonts.mObject)->FindFont(name.AsInterface(), 0, fontSize, 0, true);
     }
     fonts.ReleaseObject();
     mFont->SetQuality(kFontQuality);

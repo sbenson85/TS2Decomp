@@ -13,6 +13,7 @@ struct Vector3 {
 // An effect's placement (0x38 bytes): flag bit 1 = rotated, the rotation's rows, a uniform scale, the translation. A point
 // goes to the world as rotation * p * scale + translation.
 struct EffectsTransform {
+    static constexpr uint8_t kScaled = 1;
     static constexpr uint8_t kRotated = 2;
     static constexpr uint8_t kTranslated = 4;
 
@@ -31,8 +32,26 @@ struct EffectsTransform {
     void Reset();
     // 0xbc1010 (ret 4): a point to the outer space, in place: Rotate, then the scale, then the translation.
     void Apply(Vector3 *point) const;
+    // 0xc017e0 (ret 4): the rotation turned about z by `angle`; the flags and version updated (cTSMetaParticlesPlace.cpp).
+    void RotateZ(float angle);
+    // 0xbd1760 (ret 4) and 0xbd1870 (ret 4): the same about x and y.
+    void RotateX(float angle);
+    void RotateY(float angle);
+    // The turn itself, from the sine and cosine (the effects text's rotations compute those in double, from turns): each row
+    // of the two columns involved becomes (second * sine + first * cosine, second * cosine - first * sine), the columns
+    // (first, second) being (0, 1) about z, (1, 2) about x and (2, 0) about y. The rotated flag set, one more version.
+    void TurnX(float sine, float cosine) { Turn(1, 2, sine, cosine); }
+    void TurnY(float sine, float cosine) { Turn(2, 0, sine, cosine); }
+    void TurnZ(float sine, float cosine) { Turn(0, 1, sine, cosine); }
+    // The translation moved by `offset`; the translated flag set, one more version (the effects text's `offset`).
+    void Translate(const Vector3 &offset);
+    // The uniform scale multiplied by `factor` (kScaled set, one more version).
+    void ScaleBy(float factor);
 
     uint16_t &Version() { return *reinterpret_cast<uint16_t *>(pad + 1); }
+
+private:
+    void Turn(int first, int second, float sine, float cosine);
 };
 static_assert(sizeof(EffectsTransform) == 0x38, "EffectsTransform layout");
 

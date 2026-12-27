@@ -6,6 +6,7 @@
 #include "compgeom/Frames.h"  // AsFrame(...).ToMatrix4
 #include "compgeom/Matrix4.h" // Matrix4Multiply
 #include "game/game.h"
+#include "gz/cVertexFormat.h"
 #include "game/owned.h"
 #include "gz/cParserTexts.h" // the line end 0xd9e644
 #include "gz/GraphicServices.h" // GetCurrentDeviceCached
@@ -74,7 +75,7 @@ void cDisplayList::SetupTopPass()
     pass->mLayerState[0] = 0xffffffffu;
     pass->mLayerState[1] = 0;
     pass->mLayerTagMatch = kSetupLayerTagMatch;
-    pass->mTextureMode = 0;
+    pass->mVisibilityFilter = nullptr;
     pass->mViewportMin[0] = 0.0f;
     pass->mViewportMin[1] = 0.0f;
     pass->mViewportMax[0] = 1.0f;
@@ -84,7 +85,7 @@ void cDisplayList::SetupTopPass()
     pass->mColorSurface = nullptr;
     pass->mDepthSurface = nullptr;
     pass->mTextureCount = 0;
-    pass->mTextureRef94 = nullptr;
+    pass->mTextureDepthSurface = nullptr;
     pass->mHandleTexture = nullptr;
     pass->mWidth = 0;
     pass->mHeight = 0;
@@ -94,10 +95,10 @@ void cDisplayList::SetupTopPass()
     pass->mDrawStats[0] = pass->mDrawStats[1] = pass->mDrawStats[2] = 0;
     pass->mDevice = nGZGraphic4::GetCurrentDeviceCached();
     pass->mDeviceState = pass->mDevice->GetStateConst();
-    pass->mVertices1 = mVertices1.p;
-    pass->mVertices2 = mVertices2.p;
-    pass->mIndices1 = mIndices1.p;
-    pass->mIndices2 = mIndices2.p;
+    pass->mVertices1 = mVertices1.Get();
+    pass->mVertices2 = mVertices2.Get();
+    pass->mIndices1 = mIndices1.Get();
+    pass->mIndices2 = mIndices2.Get();
     pass->mFrameCache = nullptr;
     pass->mEntryCountA = 0;
     pass->mEntryCountB = 0;
@@ -111,11 +112,11 @@ void cDisplayList::SetupTopPass()
     record.mPlacement = ts2_rva_106e3d8;
     record.mBounds = nGZCompGeom::BoundBox{};
     // The render slots' counts.
-    mCount54 = 0;
-    mCount64 = 0;
-    mCount74 = 0;
-    mWords84[0] = mWords84[1] = mWords84[2] = mWords84[3] = 0;
-    mWordA0 = 0;
+    mLightCount = 0;
+    mCurrentLightCount = 0;
+    mAmbientCount = 0;
+    mCurrentAmbientCount = mLightEntryIndex = mNodeIndex = mBoneFrameCount = 0;
+    mLightBytesUsed = 0;
     mSortedCount = 0;
 }
 
@@ -145,21 +146,22 @@ bool cDisplayList::BuildDrawItem(DrawItem *item, cIGeometryRender *geometry, cIM
     item->mSubKey = kNewSubKey;
     item->mLayer = info->mLayer;
     item->mDepth = 0.0f;
-    item->mWords20[0] = item->mWords20[1] = 0;
+    item->mSubsetWord = 0;
+    item->mBlendWeights = nullptr;
     item->mPlacement = &ts2_rva_10728c8;
     item->mMaterialIndex = material;
     item->mRecord = pass->mRecord;
-    item->mWord3c = 0;
+    item->mLightBlock = nullptr;
     item->mState[0] = item->mState[1] = item->mState[2] = 0;
     // The state's third word: the format's bits at 4, the pass's render type at 11, the info's flag at 0.
-    uint32_t state = (info->mFormat->GetFormatBits() << 4) & 0x7f0;
+    uint32_t state = (info->mFormat->GetId() << 4) & 0x7f0;
     state |= (pass->mRenderType << 11) & 0x7800;
     state |= info->mFlag != 0 ? 1u : 0u;
     item->mState[2] = state;
     cIGZUnknown *const variant = materialManager->GetVariant(static_cast<uint32_t>(material), item->mState, 0, 0, 0);
     item->mMaterial = variant;
     const ShaderInfo *const shader = reinterpret_cast<cShader *>(variant)->GetInfo();
-    item->mSortKey = static_cast<int32_t>(shader->m84);
+    item->mSortKey = static_cast<int32_t>(shader->mLayer);
     if (shader->mCount == 0) return false;
     return geometry->IsSupported(shader->mFlags[0]);
 }
@@ -187,35 +189,35 @@ void cDisplayList::DrawPass(uint32_t count, const int32_t *materials, uint32_t u
         for (PassEntry *entry = pass->mEntriesA.data(); entry != pass->mEntriesA.data() + pass->mEntryCountA;
              ++entry)
             static_cast<cIRenderableNode *>(entry->mObject)
-                ->Slot83(pass, reinterpret_cast<void *>(static_cast<uintptr_t>(entry->mFlag)));
+                ->DrawInPass(pass, entry->mFlag);
     }
-    // The lights (slot 26), counted in mWords84[1] as they draw.
-    mWords84[1] = 0;
+    // The lights (slot 26), counted in mLightEntryIndex as they draw.
+    mLightEntryIndex = 0;
     if (pass->mEntryCountB != 0) {
         do {
-            const PassEntry &entry = pass->mEntriesB.data()[mWords84[1]];
+            const PassEntry &entry = pass->mEntriesB.data()[mLightEntryIndex];
             static_cast<cIRenderableNode *>(entry.mObject)
-                ->Slot83(pass, reinterpret_cast<void *>(static_cast<uintptr_t>(entry.mFlag)));
-            ++mWords84[1];
-        } while (mWords84[1] != pass->mEntryCountB);
+                ->DrawInPass(pass, entry.mFlag);
+            ++mLightEntryIndex;
+        } while (mLightEntryIndex != pass->mEntryCountB);
     }
-    // The nodes (slot 25), counted in mWords84[2]; each sees the sorted count so far.
+    // The nodes (slot 25), counted in mNodeIndex; each sees the sorted count so far.
     const uint32_t nodeCount = pass->mNodeCount;
     if (nodeCount != 0) {
         NodeRecord *record = pass->mNodes.data();
-        mWords84[2] = 0;
+        mNodeIndex = 0;
         do {
-            mWordE4 = mSortedCount;
-            record->mNode->Slot83(pass, reinterpret_cast<void *>(static_cast<uintptr_t>(record->mPlaneMask)));
-            ++mWords84[2];
+            mNodeFirstSorted = mSortedCount;
+            record->mNode->DrawInPass(pass, record->mPlaneMask);
+            ++mNodeIndex;
             ++record;
-        } while (mWords84[2] != nodeCount);
+        } while (mNodeIndex != nodeCount);
     }
     const uint32_t frame = mFrame;
     pass->mFrameCache->Flip(GetSlotCount(), frame);
     // The lights' records forget their index.
-    for (int32_t i = 0; i < static_cast<int32_t>(mCount54); ++i)
-        mRecords58[i].mNode->SetWord78(-1);
+    for (int32_t i = 0; i < static_cast<int32_t>(mLightCount); ++i)
+        mLightRecords[i].mNode->SetListIndex(-1);
     if (mSortedCount != 0) {
         DrawItem *const items = mItems.data();
         DisplayListSort::SortItems(items, items + mSortedCount, static_cast<ptrdiff_t>(mSortedCount), DrawItemOrder{});
@@ -224,33 +226,33 @@ void cDisplayList::DrawPass(uint32_t count, const int32_t *materials, uint32_t u
     // The screen rect once per material.
     for (uint32_t i = 0; i < count; ++i) {
         DrawItem item{};
-        if (BuildDrawItem(&item, mScreenRect.p, mMaterialManager, materials[i], pass)) {
+        if (BuildDrawItem(&item, mScreenRect.Get(), mMaterialManager, materials[i], pass)) {
             item.mUserData = i + userDataBase;
             InsertDrawItem(&item);
         }
     }
-    if (mLog.p) {
-        cIDisplayListLog *log = static_cast<cIDisplayListLog *>(mLog.p);
+    if (mLog.Get()) {
+        cIDisplayListLog *log = static_cast<cIDisplayListLog *>(mLog.Get());
         log->SetRZCharStr(kLogViewText);
         log->SetUint32(pass->mViewer->GetRenderType());
         log->SetRZCharStr(kLogViewEndText);
-        log = static_cast<cIDisplayListLog *>(mLog.p);
+        log = static_cast<cIDisplayListLog *>(mLog.Get());
         log->SetRZCharStr(kLogItemsText);
         log->SetUint32(mSortedCount);
         log->SetRZCharStr(kLogLineEnd);
-        LogDrawItems(static_cast<cIDisplayListLog *>(mLog.p), mItems.data(), static_cast<int32_t>(mSortedCount));
-        static_cast<cIDisplayListLog *>(mLog.p)->SetRZCharStr(kLogLineEnd);
+        LogDrawItems(static_cast<cIDisplayListLog *>(mLog.Get()), mItems.data(), static_cast<int32_t>(mSortedCount));
+        static_cast<cIDisplayListLog *>(mLog.Get())->SetRZCharStr(kLogLineEnd);
     }
     if (mSwitches[1]) {
         cIDisplayListRenderStrategy *strategy = pass->mViewer->GetRenderStrategy();
-        if (!strategy) strategy = mStrategy.p;
+        if (!strategy) strategy = mStrategy.Get();
         pass->mLastShader = nullptr;
         pass->mDrawStats[0] = pass->mDrawStats[1] = pass->mDrawStats[2] = 0;
         RenderWithStrategy(strategy, pass);
         mStats[0] += pass->mDrawStats[0];
         mStats[4] += pass->mDrawStats[1];
         mStats[5] += pass->mDrawStats[2];
-        mStats[1] += mCount54;
+        mStats[1] += mLightCount;
     }
     SetupTopPass();
     mPassStack.pop_back();
@@ -272,7 +274,7 @@ Pass *cDisplayList::DrawViewer(cIViewerRefNodeBase *viewer, const float *viewpor
     pass->mLayerState[0] = viewer->GetLayerState(layerState)[0];
     pass->mLayerState[1] = viewer->GetLayerState(layerState)[1];
     pass->mLayerTagMatch = viewer->GetLayerTagMatch();
-    pass->mTextureMode = viewer->GetTextureMode();
+    pass->mVisibilityFilter = viewer->GetVisibilityFilter();
     pass->mViewportMin[1] = viewportMin[1];
     pass->mViewportMin[0] = viewportMin[0];
     pass->mViewportMax[1] = viewportMax[1];
@@ -282,10 +284,10 @@ Pass *cDisplayList::DrawViewer(cIViewerRefNodeBase *viewer, const float *viewpor
     pass->mColorSurface = viewer->GetColorSurface();
     pass->mDepthSurface = viewer->GetDepthSurface();
     pass->mTextureCount = viewer->GetTextureCount();
-    pass->mTextureRef94 = viewer->GetTextureRef94();
+    pass->mTextureDepthSurface = viewer->GetTextureDepthSurface();
     pass->mHandleTexture = viewer->GetHandleTexture();
     // ORIGINAL-BUG: the count is not bounded by the four texture words: a fifth texture and on overwrite the words after
-    // them (mTextureRef94, mHandleTexture, the size...).
+    // them (mTextureDepthSurface, mHandleTexture, the size...).
     cIGZUnknown **const textures = reinterpret_cast<cIGZUnknown **>(reinterpret_cast<uint8_t *>(pass) +
                                                                      offsetof(Pass, mTextures));
     for (uint32_t i = 0; i < pass->mTextureCount; ++i) textures[i] = viewer->GetTexture(static_cast<int32_t>(i));

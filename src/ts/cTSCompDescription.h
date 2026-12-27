@@ -28,42 +28,42 @@ cRZString &EffectsReadBuffer();
 // still builds with the game's vtables) and the description serializers (cdecl: stream, version, D / stream, D). RVAs
 // 1.18.0.187; all /O2.
 //
-// Streams are cIGZIStream / cIGZOStream used through their vtables (5 Uint8, 6 Sint16, 7 Uint16, 9 Uint32, 12 Float32).
+// The serializers read from a cIGZIStream and write to a cIGZOStream.
 
 namespace fxdesc {
 
-void GetSint8(void *stream, uint8_t *value); // slot 4
-void PutSint8(void *stream, uint8_t value);
+void GetSint8(cIGZIStream *stream, uint8_t *value); // slot 4
+void PutSint8(cIGZOStream *stream, uint8_t value);
 // The flags word: read over a temporary that starts as the stream pointer (the originals read into their stream argument's
 // stack slot), then masked.
-uint32_t GetMasked(void *stream, uint32_t mask);
-void GetUint8(void *stream, uint8_t *value);
-void GetSint16(void *stream, int16_t *value);
-void GetUint16(void *stream, uint16_t *value);
-void GetUint32(void *stream, uint32_t *value);
-void GetFloat(void *stream, float *value);
-void PutUint8(void *stream, uint8_t value);
-void PutSint16(void *stream, int16_t value);
-void PutUint16(void *stream, uint16_t value);
-void PutUint32(void *stream, uint32_t value);
-void PutFloat(void *stream, float value);
+uint32_t GetFlags(cIGZIStream *stream, uint32_t mask);
+void GetUint8(cIGZIStream *stream, uint8_t *value);
+void GetSint16(cIGZIStream *stream, int16_t *value);
+void GetUint16(cIGZIStream *stream, uint16_t *value);
+void GetUint32(cIGZIStream *stream, uint32_t *value);
+void GetFloat(cIGZIStream *stream, float *value);
+void PutUint8(cIGZOStream *stream, uint8_t value);
+void PutSint16(cIGZOStream *stream, int16_t value);
+void PutUint16(cIGZOStream *stream, uint16_t value);
+void PutUint32(cIGZOStream *stream, uint32_t value);
+void PutFloat(cIGZOStream *stream, float value);
 
 struct Vector2 {
     float x, y;
 };
 // The game's generic vector stream operators (0x1a81c0 / 0x1a8260): the two floats in order.
-void GetVector2(void *stream, Vector2 *v);
-void PutVector2(void *stream, const Vector2 &v);
+void GetVector2(cIGZIStream *stream, Vector2 *v);
+void PutVector2(cIGZOStream *stream, const Vector2 &v);
 struct Vector3 {
     float x, y, z;
 };
 // 0x1a81f0 / 0x1a82a0: the three floats in order.
-void GetVector3(void *stream, Vector3 *v);
-void PutVector3(void *stream, const Vector3 &v);
+void GetVector3(cIGZIStream *stream, Vector3 *v);
+void PutVector3(cIGZOStream *stream, const Vector3 &v);
 // A string: read (slot 15) into the effects code's shared read buffer (src/ts/cTSEffectsResource.cpp), then copied over;
 // written (slot 14) as its C string.
-void GetText(void *stream, std::string *text);
-void PutText(void *stream, const std::string &text);
+void GetText(cIGZIStream *stream, std::string *text);
+void PutText(cIGZOStream *stream, const std::string &text);
 
 // A colour of the screen and light descriptions (three floats). Its constructor leaves it unset, as the original's: a
 // vector of them grown by resize holds whatever its memory held.
@@ -74,84 +74,93 @@ struct Color {
 };
 static_assert(sizeof(Color) == 12);
 // The game's vector stream operators (0x1a81f0 / 0x1a82a0) on a colour.
-void GetColor(void *stream, Color *c);
-void PutColor(void *stream, const Color &c);
+void GetColor(cIGZIStream *stream, Color *c);
+void PutColor(cIGZOStream *stream, const Color &c);
 
 } // namespace fxdesc
 
 // ---- the description structs ----
 
 // type 4. Constructor 0xbf8600 (also inline in the parser's cGroupBrushCommand), serializers 0xbf89e0 / 0xbf8ba0.
+// Filled by the parser's `brushEffect` command (cGroupBrushCommand::Execute, cTSEffectsParserCommands.cpp), whose
+// switches name the fields; no effect of ours reads them back.
 struct cTSBrushDescription {
-    uint32_t mFlags = 0;                    // +0x00
-    float mFloat4 = 1.0f;                   // +0x04
-    float mFloat8 = 0.0f;                   // +0x08
-    uint8_t mByteC = 0;                     // +0x0c
-    uint32_t mValue10 = 0xffffffffu;        // +0x10
-    fxdesc::Vector2 mVector14{1.0f, 1.0f};  // +0x14
-    fxdesc::Vector2 mVector1C{1.0f, 1.0f};  // +0x1c
-    float mFloat24 = 100.0f;                // +0x24
+    uint32_t mFlags = 0;                           // +0x00
+    float mRate = 1.0f;                            // +0x04 -rate, or -apply
+    float mLength = 0.0f;                          // +0x08
+    uint8_t mApplies = 0;                          // +0x0c 1: mRate was given with -apply
+    uint32_t mZoom = 0xffffffffu;                  // +0x10 0 to 4 (-zoom counts from 1); -1: not given
+    fxdesc::Vector2 mStrength{1.0f, 1.0f};         // +0x14
+    fxdesc::Vector2 mWidth{1.0f, 1.0f};            // +0x1c
+    float mLevel = 100.0f;                         // +0x24
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect() { return nullptr; } // no effect of its own
-    static void __cdecl Read(void *stream, uint32_t version, cTSBrushDescription *d); // 0xbf89e0
-    static void __cdecl Write(void *stream, const cTSBrushDescription *d);          // 0xbf8ba0
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSBrushDescription *d); // 0xbf89e0
+    static void __cdecl Write(cIGZOStream *stream, const cTSBrushDescription *d);          // 0xbf8ba0
 };
-static_assert(sizeof(cTSBrushDescription) == 0x28 && offsetof(cTSBrushDescription, mValue10) == 0x10);
+static_assert(sizeof(cTSBrushDescription) == 0x28 && offsetof(cTSBrushDescription, mZoom) == 0x10);
 
 // type 5. Constructor 0xbf9f80 (inline in the factory), serializers 0xbfa0a0 / 0xbfa1f0.
+// UNKNOWN: the fields' meanings. No parser command makes this type and it has no effect, so only the defaults
+// (0xbf9f80) and the saved order (0xbfa0a0/0xbfa1f0) are known.
 struct cTSScrubberDescription {
-    uint32_t mFlags = 0;                   // +0x00 (4 bits read)
-    uint32_t mValue4 = 0;                  // +0x04
-    uint32_t mValue8 = 0;                  // +0x08
-    uint32_t mValueC = 0;                  // +0x0c
-    float mFloat10 = 0.0f;                 // +0x10
-    float mFloat14 = 0.0f;                 // +0x14
-    uint32_t mValue18 = 0;                 // +0x18
-    uint32_t mValue1C = 0;                 // +0x1c
-    float mFloat20 = 16.0f;                // +0x20
-    fxdesc::Vector2 mVector24{0.0f, 0.0f}; // +0x24
-    float mFloat2C = 0.0f;                 // +0x2c
-    float mFloat30 = 0.0f;                 // +0x30
+    uint32_t mFlags = 0;                          // +0x00 (4 bits read)
+    static constexpr uint32_t kFlagBits = 0xf; // the bits the reader keeps
+    uint32_t mUnidentified04 = 0;                 // +0x04
+    uint32_t mUnidentified08 = 0;                 // +0x08
+    uint32_t mUnidentified0C = 0;                 // +0x0c
+    float mUnidentified10 = 0.0f;                 // +0x10
+    float mUnidentified14 = 0.0f;                 // +0x14
+    uint32_t mUnidentified18 = 0;                 // +0x18
+    uint32_t mUnidentified1C = 0;                 // +0x1c
+    float mUnidentified20 = 16.0f;                // +0x20
+    fxdesc::Vector2 mUnidentified24{0.0f, 0.0f};  // +0x24
+    float mUnidentified2C = 0.0f;                 // +0x2c
+    float mUnidentified30 = 0.0f;                 // +0x30
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect() { return nullptr; } // no effect of its own
-    static void __cdecl Read(void *stream, uint32_t version, cTSScrubberDescription *d); // 0xbfa0a0
-    static void __cdecl Write(void *stream, const cTSScrubberDescription *d);          // 0xbfa1f0
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSScrubberDescription *d); // 0xbfa0a0
+    static void __cdecl Write(cIGZOStream *stream, const cTSScrubberDescription *d);          // 0xbfa1f0
 };
 static_assert(sizeof(cTSScrubberDescription) == 0x34);
 
 // type 7. Constructor 0xbf2110 (also inline in the parser's cGroupSoundCommand), serializers 0xbf2580 / 0xbf2720; the
-// preparation pass is the sound code's 0xc05670 (not ours yet).
+// preparation pass is the sound code's 0xc05670 (cTSSoundEffect.cpp).
 struct cTSSoundDescription {
-    uint32_t mFlags = 0;     // +0x00 (2 bits read)
-    uint32_t mSound = 0;     // +0x04
-    float mFloat8 = 0.5f;    // +0x08
-    float mFloatC = 0.0f;    // +0x0c
-    float mFloat10 = 0.0f;   // +0x10
+    uint32_t mFlags = 0;        // +0x00 (2 bits read; bit 0 looped/mode, bit 1 has volume)
+    static constexpr uint32_t kFlagBits = 0x3; // the bits the reader keeps
+    uint32_t mSound = 0;        // +0x04
+    float mRepeatPeriod = 0.5f; // +0x08 seconds between repeat messages (cTSSoundEffect::AddToScene)
+    float mDuration = 0.0f;     // +0x0c lifetime in seconds before Stop(1) (cTSSoundEffect::AddToScene)
+    float mVolume = 0.0f;       // +0x10 message kKeyVolume when mFlags & 2 (cTSSoundEffect::Start)
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSSoundDescription *d); // 0xbf2580
-    static void __cdecl Write(void *stream, const cTSSoundDescription *d);          // 0xbf2720
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSSoundDescription *d); // 0xbf2580
+    static void __cdecl Write(cIGZOStream *stream, const cTSSoundDescription *d);          // 0xbf2720
 };
 static_assert(sizeof(cTSSoundDescription) == 0x14);
 
 // type 9. Constructor inline in the factory (the folded 4-word clear 0x57c720), serializers 0xbfa350 / 0xbfa460.
+// UNKNOWN: the fields' meanings. No parser command makes this type and it has no effect, so only the defaults
+// (0x57c720) and the saved order (0xbfa350/0xbfa460) are known.
 struct cTSGameDescription {
-    uint32_t mFlags = 0;   // +0x00 (3 bits read)
-    uint32_t mValue4 = 0;  // +0x04
-    uint32_t mValue8 = 0;  // +0x08
-    float mFloatC = 0.0f;  // +0x0c
+    uint32_t mFlags = 0;          // +0x00 (3 bits read)
+    static constexpr uint32_t kFlagBits = 0x7; // the bits the reader keeps
+    uint32_t mUnidentified04 = 0; // +0x04
+    uint32_t mUnidentified08 = 0; // +0x08
+    float mUnidentified0C = 0.0f; // +0x0c
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect() { return nullptr; } // no effect of its own
-    static void __cdecl Read(void *stream, uint32_t version, cTSGameDescription *d); // 0xbfa350
-    static void __cdecl Write(void *stream, const cTSGameDescription *d);          // 0xbfa460
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSGameDescription *d); // 0xbfa350
+    static void __cdecl Write(cIGZOStream *stream, const cTSGameDescription *d);          // 0xbfa460
 };
 static_assert(sizeof(cTSGameDescription) == 0x10);
 
@@ -161,30 +170,27 @@ static_assert(sizeof(cTSGameDescription) == 0x10);
 struct cTSWaterDescription {
     uint32_t mId = 0x0c92aee0u;  // +0x00 (not serialized)
     uint32_t mFlags = 0;         // +0x04 (1 bit read)
+    static constexpr uint32_t kFlagBits = 0x1; // the bits the reader keeps
     union {
         struct {
-            uint8_t mByte8;
-            uint8_t mByte9;
-            int16_t mShortA;
+            uint8_t mCols;       // +0x08 water body grid columns
+            uint8_t mRows;       // +0x09 water body grid rows
+            int16_t mMode;       // +0x0a water body mode
         };
-        float mFloat8;           // +0x08
+        float mSplashSize;       // +0x08 splash size (when mFlags & 1 is clear)
     };
-    float mFloatC = 1.0f;        // +0x0c
-    float mFloat10 = 0.0f;       // +0x10
-    float mFloat14 = 30.0f;      // +0x14
-    float mFloat18 = 0.01f;      // +0x18
-    float mFloat1C = 100.0f;     // +0x1c
-    float mFloat20 = 0.01f;      // +0x20
-    float mFloat24 = 0.25f;      // +0x24
+    float mSplashStrength = 1.0f; // +0x0c splash strength
+    float mSplashInterval = 0.0f; // +0x10 seconds between splashes (0 = single splash)
+    float mParams[5] = {30.0f, 0.01f, 100.0f, 0.01f, 0.25f}; // +0x14 cITSCommonPoolWater::SetParams
 
-    cTSWaterDescription() : mFloat8(1.0f) {}
+    cTSWaterDescription() : mSplashSize(1.0f) {}
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSWaterDescription *d); // 0xbf6ef0
-    static void __cdecl Write(void *stream, const cTSWaterDescription *d);          // 0xbf71a0
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSWaterDescription *d); // 0xbf6ef0
+    static void __cdecl Write(cIGZOStream *stream, const cTSWaterDescription *d);          // 0xbf71a0
 };
-static_assert(sizeof(cTSWaterDescription) == 0x28 && offsetof(cTSWaterDescription, mFloat14) == 0x14);
+static_assert(sizeof(cTSWaterDescription) == 0x28 && offsetof(cTSWaterDescription, mParams) == 0x14);
 
 // type 6. Constructor 0xbf38a0 (the factory's and the parser's cSequenceEffectCommand's), serializers 0xbf42b0 / 0xbf4550
 // with the entry serializers 0xbf3930 / 0xbf3a10; the preparation pass is 0xc07490 (not ours yet).
@@ -192,8 +198,8 @@ struct cTSSequenceEntry {
     fxdesc::Vector2 mPosition{0.0f, 0.0f}; // +0x00
     std::string mName;                     // +0x08
 
-    static void __cdecl Read(void *stream, cTSSequenceEntry *e);        // 0xbf3930
-    static void __cdecl Write(void *stream, const cTSSequenceEntry *e); // 0xbf3a10
+    static void __cdecl Read(cIGZIStream *stream, cTSSequenceEntry *e);        // 0xbf3930
+    static void __cdecl Write(cIGZOStream *stream, const cTSSequenceEntry *e); // 0xbf3a10
 };
 static_assert(sizeof(cTSSequenceEntry) == 0x20 && offsetof(cTSSequenceEntry, mName) == 8);
 
@@ -201,12 +207,13 @@ struct cTSSequenceDescription {
     uint32_t mId = 0xebb8e525u;              // +0x00 (not serialized)
     std::vector<cTSSequenceEntry> mEntries;  // +0x04
     uint32_t mFlags = 0;                     // +0x10 (4 bits read)
+    static constexpr uint32_t kFlagBits = 0xf; // the bits the reader keeps
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSSequenceDescription *d); // 0xbf42b0
-    static void __cdecl Write(void *stream, const cTSSequenceDescription *d);          // 0xbf4550
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSSequenceDescription *d); // 0xbf42b0
+    static void __cdecl Write(cIGZOStream *stream, const cTSSequenceDescription *d);          // 0xbf4550
 };
 static_assert(sizeof(cTSSequenceDescription) == 0x14 && offsetof(cTSSequenceDescription, mFlags) == 0x10);
 
@@ -214,19 +221,20 @@ static_assert(sizeof(cTSSequenceDescription) == 0x14 && offsetof(cTSSequenceDesc
 // serializers 0xbf2f50 / 0xbf3260; the preparation pass is 0xc06c00 (not ours yet).
 struct cTSModelDescription {
     uint32_t mId = 0xebb8e524u;                    // +0x00 (not serialized)
-    uint32_t mValue4 = 0;                          // +0x04 (not serialized)
+    // UNKNOWN: always 0 in constructor 0xbf2780; not serialized in Read/Write (0xbf2f50/0xbf3260) or read in cTSModelEffect.
+    uint32_t mUnidentified04 = 0;                  // +0x04
     std::string mName;                             // +0x08
-    float mFloat20 = 1.0f;                         // +0x20
-    fxdesc::Vector3 mVector24{1.0f, 1.0f, 1.0f};   // +0x24
-    float mFloat30 = 1.0f;                         // +0x30
+    float mSize = 1.0f;                            // +0x20 primitive size (cTSModelEffect::AddPrimitive)
+    fxdesc::Vector3 mColor{1.0f, 1.0f, 1.0f};      // +0x24 RGB colour (cTSModelEffect::Attach / HandleEvent)
+    float mAlpha = 1.0f;                           // +0x30 alpha (cTSModelEffect::Attach / HandleEvent)
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSModelDescription *d); // 0xbf2f50
-    static void __cdecl Write(void *stream, const cTSModelDescription *d);          // 0xbf3260
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSModelDescription *d); // 0xbf2f50
+    static void __cdecl Write(cIGZOStream *stream, const cTSModelDescription *d);          // 0xbf3260
 };
-static_assert(sizeof(cTSModelDescription) == 0x34 && offsetof(cTSModelDescription, mFloat20) == 0x20);
+static_assert(sizeof(cTSModelDescription) == 0x34 && offsetof(cTSModelDescription, mSize) == 0x20);
 
 // type 8 (lane IW). Constructor 0xbf4610, destructor 0xbf4720, move assignment 0xbf4a50 and copy assignment 0xbf4d20 (all
 // the compiler's, member by member; the parser's camera and shake blocks call them), serializers 0xbf6150 / 0xbf65f0; the
@@ -234,6 +242,7 @@ static_assert(sizeof(cTSModelDescription) == 0x34 && offsetof(cTSModelDescriptio
 struct cTSCameraDescription {
     uint32_t mId = 0xcbb908f4u;  // +0x00 (not serialized)
     uint32_t mFlags = 0;         // +0x04 (18 bits read)
+    static constexpr uint32_t kFlagBits = 0x3ffff; // the bits the reader keeps
     float mLife = 0.0f;          // +0x08 camera life, shake length
     float mFade = 1.0f;          // +0x0c shake -fade
     cTSEffectCurve mAmplitude;   // +0x10 shake amplitude
@@ -255,15 +264,15 @@ struct cTSCameraDescription {
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSCameraDescription *d); // 0xbf6150
-    static void __cdecl Write(void *stream, const cTSCameraDescription *d);          // 0xbf65f0
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSCameraDescription *d); // 0xbf6150
+    static void __cdecl Write(cIGZOStream *stream, const cTSCameraDescription *d);          // 0xbf65f0
 };
 static_assert(offsetof(cTSCameraDescription, mShakeAspect) == 0x30 && offsetof(cTSCameraDescription, mHeading) == 0x38 &&
               offsetof(cTSCameraDescription, mZoom) == 0xa8 && offsetof(cTSCameraDescription, mSelect) == 0xac &&
               sizeof(cTSCameraDescription) == 0xc8);
 
 // type 11 (lane IW). Constructor 0xbf7280, destructor 0xbf7320, copy assignment 0xbf73c0 (the compiler's), serializers
-// 0xbf8190 / 0xbf8550; the preparation pass is 0xc09ee0 (not ours).
+// 0xbf8190 / 0xbf8550; its effect's factory is cTSScreenEffect::Create 0xc09ee0 (ts/cTSScreenEffect.h).
 struct cTSScreenDescription {
     uint32_t mId = 0xcbce1184u;          // +0x00 (not serialized)
     uint32_t mMode = 0;                  // +0x04 (serialized as a byte)
@@ -277,39 +286,43 @@ struct cTSScreenDescription {
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSScreenDescription *d); // 0xbf8190
-    static void __cdecl Write(void *stream, const cTSScreenDescription *d);          // 0xbf8550
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSScreenDescription *d); // 0xbf8190
+    static void __cdecl Write(cIGZOStream *stream, const cTSScreenDescription *d);          // 0xbf8550
 };
 static_assert(offsetof(cTSScreenDescription, mStrength) == 0x18 && offsetof(cTSScreenDescription, mTexture) == 0x30 &&
               sizeof(cTSScreenDescription) == 0x48);
 
 // type 13 (lane IW). The whole object's constructor 0xbf8c20 (the factory's and the parser's light commands', not ours),
 // destructor 0xbf8cd0, copy assignment 0xbf8d80 (the compiler's), serializers 0xbf9280 / 0xbf95a0; the preparation pass is
-// 0xc0a140 (not ours).
+// 0xc0a140 (cTSLightEffect.cpp, which does not read these fields).
+// UNKNOWN: the fields' meanings. No reader but the serializers 0xbf9280 / 0xbf95a0: the parser's `light` block has no
+// commands inside it (gz/EffectCommands.h), so the colours, two curves and last number come from saved effects only.
 struct cTSLightDescription {
     uint32_t mId = 0xcd338355u;          // +0x00 (not serialized)
     uint32_t mFlags = 0;                 // +0x04 (2 bits read)
-    uint32_t mValue8 = 1;                // +0x08 (not serialized)
+    static constexpr uint32_t kFlagBits = 0x3; // the bits the reader keeps
+    uint32_t mUnidentified08 = 1;        // +0x08 (not serialized)
     std::vector<fxdesc::Color> mColors;  // +0x0c
-    cTSEffectCurve mCurve18;             // +0x18
-    cTSEffectCurve mCurve28;             // +0x28
-    float mFloat38 = 0.0f;               // +0x38
+    cTSEffectCurve mUnidentified18;      // +0x18
+    cTSEffectCurve mUnidentified28;      // +0x28
+    float mUnidentified38 = 0.0f;        // +0x38
 
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSLightDescription *d); // 0xbf9280
-    static void __cdecl Write(void *stream, const cTSLightDescription *d);          // 0xbf95a0
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSLightDescription *d); // 0xbf9280
+    static void __cdecl Write(cIGZOStream *stream, const cTSLightDescription *d);          // 0xbf95a0
 };
-static_assert(offsetof(cTSLightDescription, mCurve28) == 0x28 && sizeof(cTSLightDescription) == 0x3c);
+static_assert(offsetof(cTSLightDescription, mUnidentified28) == 0x28 && sizeof(cTSLightDescription) == 0x3c);
 
 // ---- decal (type 3, lane IW) ----
 // cTSDecalDescription (0x8c). Constructor 0xbeb2c0, destructor 0xbeb410, move 0xbeb5a0, copy 0xbeb760 (member-wise),
-// serializers 0xbec8e0 / 0xbecd10. The parser's `decal` block names the fields (src/gz/ParticleCommands.h DecalDescription,
-// the same layout, with its flag bits).
+// serializers 0xbec8e0 / 0xbecd10. The parser's `decal` block fills it (src/gz/EffectCommands.h, with
+// the flag bits, DecalFlags).
 struct cTSDecalDescription {
     uint32_t mId = 0x2c0fcaceu;          // +0x00 (not serialized)
     uint32_t mFlags = 0;                 // +0x04 (7 bits read)
+    static constexpr uint32_t kFlagBits = 0x7f; // the bits the reader keeps
     std::string mTexture;                // +0x08
     uint8_t mDraw = 0;                   // +0x20
     uint8_t mLifeMode = 0;               // +0x21
@@ -328,8 +341,8 @@ struct cTSDecalDescription {
     static constexpr uint16_t kVersion = 1;
     static bool Accepts(uint16_t version) { return version == 1; }
     cITSComponentEffect *CreateEffect();
-    static void __cdecl Read(void *stream, uint32_t version, cTSDecalDescription *d); // 0xbec8e0
-    static void __cdecl Write(void *stream, const cTSDecalDescription *d);          // 0xbecd10
+    static void __cdecl Read(cIGZIStream *stream, uint32_t version, cTSDecalDescription *d); // 0xbec8e0
+    static void __cdecl Write(cIGZOStream *stream, const cTSDecalDescription *d);          // 0xbecd10
 };
 static_assert(offsetof(cTSDecalDescription, mLife) == 0x24 && offsetof(cTSDecalDescription, mColors) == 0x58 &&
               offsetof(cTSDecalDescription, mAspect) == 0x64 && offsetof(cTSDecalDescription, mOffset) == 0x84 &&
@@ -359,13 +372,13 @@ public:
         if (theirs == GetType()) CopyDescription(static_cast<cTSCompDescriptionBaseT *>(to)->mDescription, mDescription);
     }
     void *GetDescription() override { return &mDescription; }
-    void Read(void *stream) override
+    void Read(cIGZIStream *stream) override
     {
-        uint16_t version;
+        uint16_t version = 0;
         fxdesc::GetUint16(stream, &version);
         if (D::Accepts(version)) D::Read(stream, version, &mDescription);
     }
-    void Write(void *stream) override
+    void Write(cIGZOStream *stream) override
     {
         fxdesc::PutUint16(stream, D::kVersion);
         D::Write(stream, &mDescription);
@@ -438,6 +451,6 @@ template <class T> struct cTSCompDescriptionAdapters {
     static int32_t __fastcall GetType(T *self, void *) { [[msvc::forceinline_calls]] return self->T::GetType(); }
     static cITSComponentEffect *__fastcall CreateEffect(T *self, void *) { [[msvc::forceinline_calls]] return self->T::CreateEffect(); }
     static void __fastcall CopyTo(T *self, void *, cITSComponentDescription *to) { [[msvc::forceinline_calls]] self->T::CopyTo(to); }
-    static void __fastcall Read(T *self, void *, void *stream) { [[msvc::forceinline_calls]] self->T::Read(stream); }
-    static void __fastcall Write(T *self, void *, void *stream) { [[msvc::forceinline_calls]] self->T::Write(stream); }
+    static void __fastcall Read(T *self, void *, cIGZIStream *stream) { [[msvc::forceinline_calls]] self->T::Read(stream); }
+    static void __fastcall Write(T *self, void *, cIGZOStream *stream) { [[msvc::forceinline_calls]] self->T::Write(stream); }
 };

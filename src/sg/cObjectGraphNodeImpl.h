@@ -24,10 +24,12 @@ namespace nGZSceneGraph {
 // (0x1d05597b) events.
 struct cObjectGraphBehaviorTraits {
     // 0x264010 (cdecl): built on first use (its holder 0x255910 runs 0x2570a0: the base events, then the two events stored
-    // here; the map is a copy of the base registry 0x1480d0); a non-zero id stores `attribute` under it. 0x25f030 is this
-    // with id 0. Our own map (the original's is the game global 0x10cc9f4). Not inlined: tests stand in for it.
+    // here; the map is a copy of the base registry 0x1480d0); a non-zero id stores `attribute` under it. Our own map (the
+    // original's is the game global 0x10cc9f4). Not inlined: tests stand in for it.
     __declspec(noinline) static nGZEvent::cEventAttributeMap *__cdecl RegistryFor(uint32_t id,
                                                                                 const nGZEvent::cEventAttribute *attribute);
+    // 0x25f030 (cdecl, no arguments): the map, with id 0 (the derived registries copy it when they are built).
+    static nGZEvent::cEventAttributeMap *__cdecl Registry();
     static void ResetRegistryForTest(); // tests only: the next use builds the registry again
     // What 0x2570a0 does (the first step of every derived registry's holder): the base events, then the connection and
     // subordinates events stored through RegistryFor. The plain form is for our own callers.

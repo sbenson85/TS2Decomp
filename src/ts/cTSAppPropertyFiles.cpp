@@ -1,17 +1,16 @@
 // The application's property files (lane MA, F4d). See cTSAppPropertyFiles.h.
 #include "ts/cTSAppPropertyFiles.h"
 
-#include "app/AppInit.h"        // appinit::CommonImplSlot4 / 5
+#include "app/AppInit.h"        // appinit::GetAppOptionText / 5
 #include "app/AppServices2.h"   // as2::DirectoryExists
 #include "app/IniFile.h"        // inifile::IsCanonicalAbsolutePathString
-#include "app/ReportBlockers.h" // appbase::ReadLineToString
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
 #include "gz/cGZPropertySetSerializer.h"
 #include "gz/cIGZFrameWork.h"
 #include "rz/PathAttributes.h"
 #include "rz/RZFileStreams.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/cRZCmdLine.h"      // cIGZCmdLine
 #include "rz/cRZFile.h"
 #include "rz/cRZIniFile.h"      // cRZIniStringHelpers::TrimBoth
@@ -51,10 +50,8 @@ constexpr bool kTrimQuotes = true; // cIGZCmdLine::IsSwitchPresent(name, value, 
 // cIGZCmdLine slot 9: IsSwitchPresent(name), through the command line's own vtable.
 bool SwitchPresent(cIGZCmdLine *commandLine, const char *name)
 {
-    cRZString key;
-    key.Construct(name);
+    cRZString key(name);
     const bool found = commandLine->IsSwitchPresent(*key.AsInterface());
-    key.Destruct();
     return found;
 }
 
@@ -68,13 +65,11 @@ void AssignJoined(cRZString &out, const cRZString &directory, const char *name)
 template <class Use> void FirstExistingDirectory(uint32_t option, Use use)
 {
     OptionStringList list;
-    appinit::CommonImplSlot5(option, reinterpret_cast<uint32_t>(&list), 1, 0, static_cast<uint32_t>(kOptionNoMask));
+    appinit::GetAppOptionList(option, &list, 1, 0, static_cast<uint32_t>(kOptionNoMask));
     for (const OptionString &text : list) {
-        cRZString directory;
-        directory.Construct(text.c_str());
+        cRZString directory(text.c_str());
         const bool exists = as2::DirectoryExists(&directory);
         if (exists) use(directory);
-        directory.Destruct();
         if (exists) break;
     }
 }
@@ -102,7 +97,7 @@ cTSAppPropertyFiles *cTSAppPropertyFiles::Construct(bool enabled)
     mDataDirectory.Construct();
     mOverrideDirectory.Construct();
     cIGZPropertySetString *service = nullptr;
-    if (auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *framework = RZFramework())
         framework->GetSystemService(kPropertyServiceClass, cGZPropertySetString::kIid, reinterpret_cast<void **>(&service));
     if (service != mProperties) {
         if (service) service->AddRef();
@@ -143,9 +138,8 @@ void cTSAppPropertyFiles::SetupPaths()
     AssignJoined(mGlobalPropsPath, mDataDirectory, kGlobalPropsFile);
 
     cRZString user;
-    user.Construct();
     if (mOverrideDirectory.Strlen() == 0)
-        appinit::CommonImplSlot4(kUserDirectoryOption, reinterpret_cast<uint32_t>(&user), 1, 0, static_cast<uint32_t>(kOptionNoMask));
+        appinit::GetAppOptionText(kUserDirectoryOption, &user, 1, 0, static_cast<uint32_t>(kOptionNoMask));
     else
         user.mString = mOverrideDirectory.mString;
     AssignJoined(mUserPropsPath, user, kUserPropsFile);
@@ -154,14 +148,13 @@ void cTSAppPropertyFiles::SetupPaths()
         FirstExistingDirectory(kConfigDirectoriesOption, [this](const cRZString &directory) { AssignJoined(mConfigPropsPath, directory, kConfigPropsFile); });
     else
         AssignJoined(mConfigPropsPath, mOverrideDirectory, kConfigPropsFile);
-    user.Destruct();
 }
 
 // ---- 0xcb18a0
 
 void cTSAppPropertyFiles::LoadProperties()
 {
-    cIGZCmdLine *commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
+    cIGZCmdLine *commandLine = RZFramework()->CommandLine();
     cGZPropertySetString loaded;
     if (SwitchPresent(commandLine, kNoSaveSwitch) || SwitchPresent(commandLine, kCardConfigSwitch)) mSave = false;
     if (SwitchPresent(commandLine, kNoLoadSwitch) || SwitchPresent(commandLine, kCardConfigSwitch)) mLoadUser = false;
@@ -230,16 +223,12 @@ bool cTSAppPropertyFiles::LoadUserProperties(cIGZPropertySetString *target, cons
 void cTSAppPropertyFiles::LoadPropertyList(cIGZPropertySetString *target, const cRZString *list)
 {
     cRZString file;
-    file.Construct();
-    cRZString rest;
-    rest.Construct(*list, 0, 0xffffffff);
+    cRZString rest(*list, 0, 0xffffffff);
     auto *tokens = reinterpret_cast<cRZStringTokenizer *>(&rest);
     while (tokens->NextToken(kListDelimiter, &file)) {
         if (!inifile::IsCanonicalAbsolutePathString(&file)) file.mString = mDataDirectory.mString + file.mString;
         LoadXml(target, &file);
     }
-    rest.Destruct();
-    file.Destruct();
 }
 
 // ---- 0xcb2240
@@ -266,10 +255,8 @@ void cTSAppPropertyFiles::Save()
     serializer->AddRef();
     const cIGZString &path = *mUserPropsPath.AsInterface();
     if (!cRZFile::PathExists(path) || PathAttributesMatch(&path, kAttributesWritable)) {
-        alignas(cRZOFStream) unsigned char storage[sizeof(cRZOFStream)];
-        auto *stream = reinterpret_cast<cRZOFStream *>(storage)->Construct(path, 0, 0, 0, 0);
-        serializer->Write(stream, &saved, 0);
-        stream->Destruct();
+        cRZOFStream stream(path, 0, 0, 0, 0);
+        serializer->Write(&stream, &saved, 0);
     }
     serializer->Release();
 }
@@ -300,11 +287,12 @@ bool __stdcall cTSAppPropertyFiles::LoadXml(cIGZPropertySetString *target, const
     cGZPropertySetString loaded;
     auto *serializer = new cGZPropertySetSerializerXmlString();
     serializer->AddRef();
-    alignas(cRZIFStream) unsigned char storage[sizeof(cRZIFStream)];
-    auto *stream = reinterpret_cast<cRZIFStream *>(storage)->Construct(text, 0, 0);
-    const bool read = serializer->Read(stream, &loaded);
-    if (read) CopyAll(&loaded, target);
-    stream->Destruct();
+    bool read;
+    {
+        cRZIFStream stream(text, 0, 0);
+        read = serializer->Read(static_cast<cIGZIStream *>(&stream), &loaded);
+        if (read) CopyAll(&loaded, target);
+    } // the stream closes before the serializer is released, as in the original
     serializer->Release();
     return read;
 }
@@ -314,23 +302,18 @@ bool __stdcall cTSAppPropertyFiles::LoadXml(cIGZPropertySetString *target, const
 void __stdcall cTSAppPropertyFiles::ReadKeyNames(const char *path, KeyNameSet *names)
 {
     names->clear();
-    alignas(cRZTextFile) unsigned char storage[sizeof(cRZTextFile)];
-    auto *file = reinterpret_cast<cRZTextFile *>(storage);
-    file->Construct(path);
-    if (file->mOpen || file->Open(kTextAccess, kTextCreation, kTextSharing)) {
+    cRZTextFile file(path);
+    if (file.mOpen || file.Open(kTextAccess, kTextCreation, kTextSharing)) {
         cRZString line;
-        line.Construct();
         line.mString.reserve(kReserveLine);
-        while (appbase::ReadLineToString(file, nullptr, line.AsInterface()) & 0xff) {
+        while (file.ReadLine(*line.AsInterface())) {
             reinterpret_cast<cRZIniStringHelpers *>(&line)->TrimBoth();
             try {
                 if (!line.mString.empty() && line.mString[0] != kCommentStart) names->insert(GZServiceString(line.ToChar()));
             } catch (...) {
             }
         }
-        line.Destruct();
     }
-    file->Destruct();
 }
 
 } // namespace ts

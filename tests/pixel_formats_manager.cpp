@@ -10,8 +10,8 @@
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "gz/PixelFormatStore.h"
-#include "gz/PixelFormatVTables.h"
 #include "gz/PixelFormatsManager.h"
+#include "hook/tables/PixelFormatsManagerAdapters.h"
 #include "pixel_format_fixture.h"
 #include "pixel_format_vtables.h"
 
@@ -24,10 +24,13 @@
 #include <vector>
 
 using namespace nGZGraphic4;
+using pftest::ClassVTable;
+using pftest::FormatClass;
 
 namespace {
 
 using Mgr = cPixelFormatsManagerDX;
+using Adapters = cPixelFormatsManagerDXAdapters;
 using CtorFn = void *(__thiscall *)(void *);
 
 uint32_t Pick(std::mt19937 &rng, std::initializer_list<uint32_t> values)
@@ -53,7 +56,7 @@ using pftest::OriginalUnknown;
 
 // A format pointer as its position in a world's table: 0..55, kFormatCount for the unknown format,
 // -1 for null, -2 for anything else.
-int IndexIn(const std::vector<cPixelFormat *> &table, const cPixelFormat *unknown, const void *p)
+int IndexIn(const std::vector<cIPixelFormat *> &table, const cIPixelFormat *unknown, const void *p)
 {
     if (!p) return -1;
     if (p == unknown) return static_cast<int>(kFormatCount);
@@ -65,8 +68,8 @@ int IndexIn(const std::vector<cPixelFormat *> &table, const cPixelFormat *unknow
 
 // Both worlds' tables for index conversion.
 struct Worlds {
-    std::vector<cPixelFormat *> origTable, oursTable;
-    cPixelFormat *origUnknown, *oursUnknown;
+    std::vector<cIPixelFormat *> origTable, oursTable;
+    cIPixelFormat *origUnknown, *oursUnknown;
     explicit Worlds(const difftest::Context &ctx)
     {
         EnsureStatics(ctx);
@@ -111,16 +114,17 @@ uint32_t SizeOf(FormatClass c)
 
 // One format of each world compared: vtables through the map, id and fields byte for byte, name by
 // text, size and capacity. Returns an empty string when they agree.
-std::string CompareFormats(const difftest::Context &ctx, FormatClass cls, const cPixelFormat *orig, const cPixelFormat *ours)
+std::string CompareFormats(const difftest::Context &ctx, FormatClass cls, const cIPixelFormat *orig, const cIPixelFormat *ours)
 {
     const uint8_t *a = reinterpret_cast<const uint8_t *>(orig), *b = reinterpret_cast<const uint8_t *>(ours);
     if (!pftest::VTablesCorrespond(ctx, cls, false, pftest::VTableOf(a), pftest::VTableOf(b))) return "vtable";
     if (std::memcmp(a + 4, b + 4, 4) != 0) return "format id";
     uint32_t size = SizeOf(cls);
     if (size > 0x20 && std::memcmp(a + 0x20, b + 0x20, size - 0x20) != 0) return "fields";
-    if (orig->mName.size() != ours->mName.size() || orig->mName.capacity() != ours->mName.capacity() ||
-        std::memcmp(orig->mName.c_str(), ours->mName.c_str(), orig->mName.size() + 1) != 0)
-        return "name \"" + std::string(orig->mName.c_str()) + "\" vs \"" + std::string(ours->mName.c_str()) + "\"";
+    const auto &nameA = *reinterpret_cast<const std::string *>(a + 8);
+    const auto &nameB = *reinterpret_cast<const std::string *>(b + 8);
+    if (nameA.size() != nameB.size() || nameA.capacity() != nameB.capacity() || std::memcmp(nameA.c_str(), nameB.c_str(), nameA.size() + 1) != 0)
+        return "name \"" + nameA + "\" vs \"" + nameB + "\"";
     return "";
 }
 
@@ -158,7 +162,7 @@ template <typename IndexFn> MgrState StateOf(const Mgr *m, IndexFn index)
     s.buckets = m->mById.bucket_count();
     s.size = m->mById.size();
     for (auto &kv : m->mById) s.entries.emplace_back(kv.first, index(kv.second));
-    for (cPixelFormat *f : m->mSorted) s.sorted.push_back(index(f));
+    for (cIPixelFormat *f : m->mSorted) s.sorted.push_back(index(f));
     s.sortedCapacity = m->mSorted.capacity();
     return s;
 }
@@ -178,12 +182,12 @@ struct Pair {
         std::memset(orig, 0, Mgr::kSize);
         std::memset(ours, 0, Mgr::kSize);
         ctx.Original<CtorFn>(0x15d4b0)(orig);
-        AsMgr(ours)->Construct();
+        Adapters::Construct(AsMgr(ours), nullptr);
     }
     ~Pair()
     {
-        AsMgr(orig)->Destruct(); // the destructor body has no world-specific part beyond the vtable it writes
-        AsMgr(ours)->Destruct();
+        Adapters::Destruct(AsMgr(orig), nullptr); // the destructor body has no world-specific part beyond the vtable it writes
+        Adapters::Destruct(AsMgr(ours), nullptr);
         ::operator delete(orig);
         ::operator delete(ours);
     }
@@ -222,7 +226,7 @@ DIFF_TEST(PixelFormatsManager_Construct, 0x15d4b0)
         std::vector<uint8_t> image = RandomImage(rng, Mgr::kSize);
         uint8_t *a = NewManager(image), *b = NewManager(image);
         void *ra = ctx.Original<CtorFn>(0x15d4b0)(a);
-        void *rb = AsMgr(b)->Construct();
+        void *rb = Adapters::Construct(AsMgr(b), nullptr);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct: return value");
         if (!pftest::VTablesCorrespond(ctx, pftest::ManagerEntry(), pftest::VTableOf(a), pftest::VTableOf(b))) ctx.Fail("Construct: manager vtable is not the mapped pair");
@@ -234,8 +238,8 @@ DIFF_TEST(PixelFormatsManager_Construct, 0x15d4b0)
             if (idx < 0 || idx >= int(kFormatCount)) ctx.Fail("Construct: sorted entry %d is not one of our 56 formats", idx);
         }
         // Bytes outside the vtable, the map and the vector (the object is 0x30 bytes, all of it covered): none.
-        AsMgr(a)->Destruct();
-        AsMgr(b)->Destruct();
+        Adapters::Destruct(AsMgr(a), nullptr);
+        Adapters::Destruct(AsMgr(b), nullptr);
         ::operator delete(a);
         ::operator delete(b);
     }
@@ -273,7 +277,7 @@ DIFF_TEST(PixelFormatsManager_Instance, 0x15eb10)
     ++ctx.cases;
     if (ours != Mgr::Instance()) ctx.Fail("Instance: a different object on the second call");
     if (reinterpret_cast<uint8_t *>(ours) == ctx.image.At<uint8_t>(kStatic)) ctx.Fail("Instance: the image's static");
-    if (ours->mVTable != ManagerVTable() || ours->mVTable == static_cast<const void *>(ctx.image.At<uint8_t>(kImageVTable))) ctx.Fail("Instance: not our vtable");
+    if (pftest::VTableOf(ours) != Mgr::OwnVTable() || pftest::VTableOf(ours) == static_cast<const void *>(ctx.image.At<uint8_t>(kImageVTable))) ctx.Fail("Instance: not our vtable");
     const MgrState sa = StateOf(AsMgr(orig), [&](const void *p) { return w.Orig(p); });
     const MgrState sb = StateOf(ours, [&](const void *p) {
         const int i = w.Orig(p);
@@ -282,7 +286,7 @@ DIFF_TEST(PixelFormatsManager_Instance, 0x15eb10)
     if (!(sa == sb))
         ctx.Fail("Instance: contents differ (size %zu/%zu, buckets %zu/%zu, order equal %d)", sa.size, sb.size, sa.buckets,
                  sb.buckets, sa.sorted == sb.sorted);
-    AsMgr(orig)->Destruct();
+    Adapters::Destruct(AsMgr(orig), nullptr);
     ::operator delete(orig);
 }
 
@@ -295,11 +299,7 @@ DIFF_TEST(PixelFormatsManager_Destruct, 0x15db70)
         std::vector<uint8_t> image = RandomImage(rng, Mgr::kSize);
         uint8_t *a = NewManager(image), *b = NewManager(image);
         ctx.Original<CtorFn>(0x15d4b0)(a);
-        AsMgr(b)->Construct();
-        // The destructor writes the vtable pointer itself (derived classes run it as a base part).
-        const uint32_t scribble = 0xdeadbeef;
-        std::memcpy(a, &scribble, 4);
-        std::memcpy(b, &scribble, 4);
+        Adapters::Construct(AsMgr(b), nullptr);
         // The blocks the destructor frees: the vector's buffer and the map's list head and bucket vector.
         auto blocks = [](uint8_t *m) {
             std::vector<void *> v;
@@ -315,7 +315,7 @@ DIFF_TEST(PixelFormatsManager_Destruct, 0x15db70)
         bool freedA = true;
         for (void *p : blocksA) freedA = freedA && recA.Freed(p);
         difftest::FreeRecorder recB;
-        AsMgr(b)->Destruct();
+        Adapters::Destruct(AsMgr(b), nullptr);
         recB.Stop();
         bool freedB = true;
         for (void *p : blocksB) freedB = freedB && recB.Freed(p);
@@ -357,7 +357,7 @@ DIFF_TEST(PixelFormatsManager_QueryInterface, 0x15fc70)
         uint8_t ra = static_cast<uint8_t>(ctx.Original<QiFn>(0x15fc70)(a, riid, nullOut ? nullptr : &outA));
         int refsA = gAddRefs;
         gAddRefs = 0;
-        uint8_t rb = AsMgr(b)->QueryInterface(riid, nullOut ? nullptr : &outB) ? 1 : 0;
+        uint8_t rb = Adapters::QueryInterface(AsMgr(b), nullptr, riid, nullOut ? nullptr : &outB) ? 1 : 0;
         int refsB = gAddRefs;
         ++ctx.cases;
         if (ra != rb || refsA != refsB) ctx.Fail("Manager QI(%08x): result %u/%u, AddRef %d/%d", riid, ra, rb, refsA, refsB);
@@ -402,7 +402,7 @@ DIFF_TEST(PixelFormatsManager_Lookups, 0x15f480)
         ib = m.w.Ours(b);
     };
     int hits[6] = {};
-    for (cPixelFormat *fmt : mgr->mSorted) {
+    for (cIPixelFormat *fmt : mgr->mSorted) {
         const uint8_t *o = reinterpret_cast<const uint8_t *>(fmt);
         uint32_t w[5];
         for (int k = 0; k < 5; ++k) std::memcpy(&w[k], o + 0x20 + 4 * k, 4);
@@ -429,7 +429,7 @@ DIFF_TEST(PixelFormatsManager_Lookups, 0x15f480)
                 hits[2] += ra != nullptr;
             } else if (v == ClassVTable(FormatClass::YUV)) {
                 uint8_t chars[4];
-                const std::string &name = fmt->mName;
+                const std::string &name = *reinterpret_cast<const std::string *>(o + 8);
                 for (int k = 0; k < 4; ++k) chars[k] = k < static_cast<int>(name.size()) ? static_cast<uint8_t>(name[k]) : 0;
                 if (variant) chars[rng() % 4] ^= static_cast<uint8_t>(rng());
                 ra = ctx.Original<FP>(0x15f810)(m.orig, chars);
@@ -449,7 +449,7 @@ DIFF_TEST(PixelFormatsManager_Lookups, 0x15f480)
             }
             int ia, ib;
             idx(ra, rb, ia, ib);
-            if (ia != ib) ctx.Fail("lookup of format %s (variant %d): original #%d ours #%d", fmt->mName.c_str(), variant, ia, ib);
+            if (ia != ib) ctx.Fail("lookup of format %s (variant %d): original #%d ours #%d", reinterpret_cast<const std::string *>(o + 8)->c_str(), variant, ia, ib);
         }
     }
     for (int k = 0; k < 6; ++k) {
@@ -489,13 +489,13 @@ DIFF_TEST(PixelFormatsManager_ImageStore, 0x15d4b0)
         uint8_t bytes[kStaticFormatStorage];
     };
     std::vector<Saved> saved;
-    auto save = [&](cPixelFormat *f) {
+    auto save = [&](cIPixelFormat *f) {
         Saved s;
         s.where = f;
         std::memcpy(s.bytes, f, kStaticFormatStorage);
         saved.push_back(s);
     };
-    for (cPixelFormat *f : w.origTable) save(f);
+    for (cIPixelFormat *f : w.origTable) save(f);
     save(w.origUnknown);
 
     // The image store's table is the original's table, pointer for pointer.
@@ -537,7 +537,7 @@ DIFF_TEST(PixelFormatsManager_ImageStore, 0x15d4b0)
         std::memset(a, 0, Mgr::kSize);
         std::memset(b, 0, Mgr::kSize);
         ctx.Original<CtorFn>(0x15d4b0)(a);
-        AsMgr(b)->Construct();
+        Adapters::Construct(AsMgr(b), nullptr);
         ++ctx.cases;
         auto same = [](const void *p) { return static_cast<int>(reinterpret_cast<intptr_t>(p)); }; // one world: pointers compare directly
         MgrState sa = StateOf(AsMgr(a), same);
@@ -550,7 +550,7 @@ DIFF_TEST(PixelFormatsManager_ImageStore, 0x15d4b0)
         if (AsMgr(b)->GetFormat(0xdeadbeef) != w.origUnknown || AsMgr(b)->GetUnknownFormat() != w.origUnknown) ctx.Fail("unknown format over the image's objects");
         // Lookups: ours and the original's on each object's own parameters.
         using F5 = void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-        for (cPixelFormat *f : w.origTable) {
+        for (cIPixelFormat *f : w.origTable) {
             if (pftest::VTableOf(f) != ClassVTable(FormatClass::ARGB)) continue;
             uint32_t p[5];
             std::memcpy(p, reinterpret_cast<const uint8_t *>(f) + 0x20, sizeof(p));
@@ -559,8 +559,8 @@ DIFF_TEST(PixelFormatsManager_ImageStore, 0x15d4b0)
             void *rb = AsMgr(b)->GetARGB(p[0], p[1], p[2], p[3], p[4]);
             if (ra != rb || ra != f) ctx.Fail("GetARGB over the image's objects: original %p ours %p expected %p", ra, rb, static_cast<void *>(f));
         }
-        AsMgr(a)->Destruct();
-        AsMgr(b)->Destruct();
+        Adapters::Destruct(AsMgr(a), nullptr);
+        Adapters::Destruct(AsMgr(b), nullptr);
         ::operator delete(a);
         ::operator delete(b);
     }
@@ -667,8 +667,9 @@ DIFF_TEST(PixelFormatsManager_LookupCalls, 0x15f640)
         for (auto &h : gQiHit) h = rng() % 3 != 0;
         uint8_t raw[Mgr::kSize] = {};
         Mgr *mgr = AsMgr(raw);
-        new (&mgr->mSorted) std::vector<cPixelFormat *>(n);
-        for (int k = 0; k < n; ++k) mgr->mSorted[k] = reinterpret_cast<cPixelFormat *>(&gFakes[k]);
+        // Only the sorted vector is filled in (no vtable, no map): the lookups are called by name, not through slots.
+        new (&mgr->mSorted) std::vector<cIPixelFormat *>(n);
+        for (int k = 0; k < n; ++k) mgr->mSorted[k] = reinterpret_cast<cIPixelFormat *>(&gFakes[k]);
         uint32_t p[5];
         for (auto &x : p) x = rng() % 4 == 0 ? static_cast<uint32_t>(rng()) : rng() % 20;
         uint8_t chars[4] = {uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), uint8_t(rng())};
@@ -686,12 +687,12 @@ DIFF_TEST(PixelFormatsManager_LookupCalls, 0x15f640)
         std::vector<uint32_t> logA = gCompareLog;
         gCompareLog.clear();
         switch (kind) {
-        case 0: rb = mgr->GetARGB(p[0], p[1], p[2], p[3], p[4]); break;
-        case 1: rb = mgr->GetAlphaLuminance(p[0], p[1], p[2]); break;
-        case 2: rb = mgr->GetABGRFloat(p[0], p[1], p[2], p[3]); break;
-        case 3: rb = mgr->GetYUV(chars); break;
-        case 4: rb = mgr->GetDXT(p[0]); break;
-        default: rb = mgr->GetDepthStencil(p[0], p[1], p[2], p[3] | 0x100); break;
+        case 0: rb = mgr->Mgr::GetARGB(p[0], p[1], p[2], p[3], p[4]); break;
+        case 1: rb = mgr->Mgr::GetAlphaLuminance(p[0], p[1], p[2]); break;
+        case 2: rb = mgr->Mgr::GetABGRFloat(p[0], p[1], p[2], p[3]); break;
+        case 3: rb = mgr->Mgr::GetYUV(chars); break;
+        case 4: rb = mgr->Mgr::GetDXT(p[0]); break;
+        default: rb = mgr->Mgr::GetDepthStencil(p[0], p[1], p[2], p[3] | 0x100); break;
         }
         ++ctx.cases;
         if (ra != rb) ctx.Fail("lookup kind %d (n=%d): original %p ours %p", kind, n, ra, rb);
@@ -702,17 +703,17 @@ DIFF_TEST(PixelFormatsManager_LookupCalls, 0x15f640)
 
 DIFF_TEST(PixelFormatsManager_EqualRange, 0x15b4a0)
 {
-    using RangeFn = Mgr::Range *(__cdecl *)(Mgr::Range *, cPixelFormat *const *, cPixelFormat *const *, cPixelFormat *const *, uint32_t);
+    using RangeFn = Mgr::Range *(__cdecl *)(Mgr::Range *, cIPixelFormat *const *, cIPixelFormat *const *, cIPixelFormat *const *, uint32_t);
     gFakeVTable[10] = reinterpret_cast<void *>(&FakeLess);
     std::mt19937 rng(0x15b4a0);
     for (int i = 0; i < 6000; ++i) {
         int n = i < 90 ? i % 70 : static_cast<int>(rng() % (kMaxFakes + 1));
         int spread = Pick(rng, {1, 2, 3, 10, 40, 1000});
         SetupFakes(rng, n, spread);
-        std::vector<cPixelFormat *> v(n);
-        for (int k = 0; k < n; ++k) v[k] = reinterpret_cast<cPixelFormat *>(&gFakes[k]);
-        std::stable_sort(v.begin(), v.end(), [](cPixelFormat *x, cPixelFormat *y) { return gRank[FakeIndex(x)] < gRank[FakeIndex(y)]; });
-        cPixelFormat *key = reinterpret_cast<cPixelFormat *>(&gFakes[kMaxFakes + (i & 1)]); // outside the array
+        std::vector<cIPixelFormat *> v(n);
+        for (int k = 0; k < n; ++k) v[k] = reinterpret_cast<cIPixelFormat *>(&gFakes[k]);
+        std::stable_sort(v.begin(), v.end(), [](cIPixelFormat *x, cIPixelFormat *y) { return gRank[FakeIndex(x)] < gRank[FakeIndex(y)]; });
+        cIPixelFormat *key = reinterpret_cast<cIPixelFormat *>(&gFakes[kMaxFakes + (i & 1)]); // outside the array
         if (n && i % 3 == 0) key = v[rng() % n];
         Mgr::Range ra{}, rb{};
         gCompareLog.clear();

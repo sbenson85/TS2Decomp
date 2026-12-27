@@ -10,7 +10,7 @@
 // getters, QueryInterface 0x73fa3f on every face (the thunks 0x73fa7c / 0x73fa84 / 0x73fa8c), AddRef / Release and the
 // service accessors.
 //
-// Every object reached is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's cell 0x10c9378:
+// Every object reached is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's cell 0x10c9378:
 // GetSystemService, AddToTick, RemoveFromTick) and the services it hands out (the window manager, the message server the
 // message walkers 0x1c0458 / 0x1c081e query, the shutdown message's 0xa417445e service and the object its slot 3 returns,
 // with slots 5 and 85), the COM object (the director's slot 12; GetClassObject answering with a noisy high byte, so the
@@ -28,6 +28,7 @@
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
+#include "ui/cTSToolTipManager.h"
 #include "ui/cTSUIServiceManager.h"
 
 #include <cstdio>
@@ -59,8 +60,17 @@ enum : unsigned {
     kCom,
     kCellObj,  // the cell 0x10de488's object
     kMsg,      // the message handed to DoMessage
-    kSvc0,     // UI services
+    kSvc0,     // UI services (7..12)
     kSvcs = 6,
+    kCtrlMgr = kSvc0 + kSvcs,
+    kFontSys,
+    kAppCommon,
+    kCursorMgr,
+    kViewSvc,
+    kSettings,
+    kWinProcMgr,
+    kOldMainWin,
+    kToolTipMgr,
 };
 
 constexpr uint32_t kOtherIid = 0x11111111;
@@ -91,8 +101,15 @@ uint32_t GetSystemService(Obj *, uint32_t *a)
 {
     void **out = reinterpret_cast<void **>(uintptr_t(a[2]));
     Obj *answer = nullptr;
-    if (a[0] == 0xc2c2eb0f && a[1] == 0x22c2eb1f) answer = gWorld.winMgr ? &F(kWinMgr) : nullptr;
+    if (a[0] == 0xc2c2eb0f && a[1] == 0x22c2eb1f) answer = gWorld.winMgr ? &F(kCtrlMgr) : nullptr;
     else if (a[0] == 0xa417445e && a[1] == 0x5a4) answer = gWorld.quitSvc ? &F(kQuitSvc) : nullptr;
+    else if (a[0] == 0x20673960 && a[1] == 0x673960) answer = nullptr; // LoadFontStyles early-returns cleanly
+    else if (a[0] == 0xfb6372ee && a[1] == 0x5b637209) answer = nullptr; // SetUpMainWindow early-returns cleanly
+    else if (a[0] == 0x0ac1887e && a[1] == 0x4bb0d269) answer = &F(kSettings);
+    else if (a[0] == 0x17aa3541 && a[1] == 0x47aa34da) answer = nullptr;
+    else if (a[0] == 0x2073215d && a[1] == 0xe0203660) answer = nullptr;
+    else if (a[0] == 0x056b906e && a[1] == 0x656b8efc) answer = nullptr;
+    else if (a[0] == cRZCallbackTimer::kServiceIid && a[1] == cRZCallbackTimer::kServiceClsid) answer = nullptr;
     else answer = &F(kServer); // the message server the walkers ask for
     if (!answer) return 0x100;
     ++answer->refs;
@@ -100,6 +117,47 @@ uint32_t GetSystemService(Obj *, uint32_t *a)
     return 0x101;
 }
 uint32_t QuitSvcObject(Obj *, uint32_t *) { return gWorld.bigObject ? P(&gBig) : 0; }
+uint32_t EmptyOptionList(Obj *, uint32_t *) { return 0; }
+uint32_t CtrlSetString8C(Obj *, uint32_t *a)
+{
+    Ev(0x5600008c);
+    Ev(a[0]);
+    return 0;
+}
+cTSToolTipManager *gLiveToolTip = nullptr;
+bool __fastcall FakeToolTipInit(cTSToolTipManager *self, void *, cIGZFont *font, int8_t padX, int8_t padY)
+{
+    gLiveToolTip = self;
+    svcfx::AddRange(self, cTSToolTipManager::kSize, 0x56000000u);
+    Ev(0x5600007cu);
+    Ev(svcfx::Norm(P(font)));
+    Ev(uint32_t(uint8_t(padX)));
+    Ev(uint32_t(uint8_t(padY)));
+    return true;
+}
+bool __fastcall FakeToolTipShutdown(cTSToolTipManager *, void *)
+{
+    Ev(0x5600007du);
+    return true;
+}
+struct TimerGlobalsGuard {
+    uint8_t savedSet[sizeof(std::set<const cRZCallbackTimer *>)]{};
+    uint8_t savedLock[sizeof(cRZCriticalSection)]{};
+    TimerGlobalsGuard()
+    {
+        std::memcpy(savedSet, GameAddress<void>(cRZCallbackTimer::kLiveSetRva), sizeof(savedSet));
+        std::memcpy(savedLock, GameAddress<void>(cRZCallbackTimer::kLiveLockRva), sizeof(savedLock));
+        ::new (GameAddress<void>(cRZCallbackTimer::kLiveSetRva)) std::set<const cRZCallbackTimer *>();
+        GameAddress<cRZCriticalSection>(cRZCallbackTimer::kLiveLockRva)->Construct();
+    }
+    ~TimerGlobalsGuard()
+    {
+        GameAddress<cRZCriticalSection>(cRZCallbackTimer::kLiveLockRva)->Destruct();
+        std::destroy_at(GameAddress<std::set<const cRZCallbackTimer *>>(cRZCallbackTimer::kLiveSetRva));
+        std::memcpy(GameAddress<void>(cRZCallbackTimer::kLiveLockRva), savedLock, sizeof(savedLock));
+        std::memcpy(GameAddress<void>(cRZCallbackTimer::kLiveSetRva), savedSet, sizeof(savedSet));
+    }
+};
 
 uint32_t GetClassObject(Obj *, uint32_t *a)
 {
@@ -146,14 +204,6 @@ uint32_t Post(Obj *, uint32_t *a)
     return 0x301;
 }
 
-// The UI set-up steps stood in on both sides.
-void __fastcall Stand7408f4(void *self, void *) { Ev(0x56000001), Ev(svcfx::Norm(P(self))); }
-void __fastcall Stand7406c1(void *self, void *, void *winMgr) { Ev(0x56000002), Ev(svcfx::Norm(P(self))), Ev(svcfx::Norm(P(winMgr))); }
-void __fastcall Stand740c99(void *self, void *) { Ev(0x56000003), Ev(svcfx::Norm(P(self))); }
-void __cdecl Stand7436b1() { Ev(0x56000004); }
-void __fastcall Stand73ffae(void *self, void *) { Ev(0x56000005), Ev(svcfx::Norm(P(self))); }
-void __fastcall Stand740422(void *self, void *) { Ev(0x56000006), Ev(svcfx::Norm(P(self))); }
-
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 
@@ -175,6 +225,15 @@ void BuildFakes(uint32_t seed)
     F(kServer).Set(5, "pd", 0x501);
     F(kServer).Set(6, "pd", 0x601);
     F(kQuitSvc).Set(3, 0, 0, &QuitSvcObject);
+    F(kQuitSvc).Set(33, 0, P(&F(kCursorMgr)));
+    F(kCtrlMgr).Set(5, "d", 0u);
+    F(kCtrlMgr).Set(6, "dp", 0u);
+    F(kCtrlMgr).Set(33, "dddd", 0u);
+    F(kCtrlMgr).Set(36, "dp", 0u, &CtrlSetString8C);
+    F(kSettings).Set(9, "pp", 0u);
+    F(kAppCommon).Set(5, "dpddd", 0u, &EmptyOptionList);
+    F(kToolTipMgr).Set(4, "pdd", 1u);
+    F(kToolTipMgr).Set(5, 0, 1u);
     F(kCom).Set(3, "ddp", 0, &GetClassObject);
     F(kCellObj).Set(5, 0, 0x55);
     F(kMsg).Set(0, "dp", 0, &MsgQuery);
@@ -194,6 +253,8 @@ void BuildFakes(uint32_t seed)
     *GameAddress<void *>(svcfx::kMessageServerCell) = &F(kServer);
     if (gWorld.cell) ++F(kCellObj).refs;
     *GameAddress<void *>(0x10de488) = gWorld.cell ? &F(kCellObj) : nullptr;
+    *GameAddress<void *>(0x10cc040) = &F(kAppCommon);
+    *GameAddress<void *>(0x10cc2e0) = nullptr;
 }
 
 template <class R, class... A> R Slot(void *face, unsigned slot, A... a)
@@ -266,6 +327,17 @@ void RunOp(Blob &b, void *object, const Op &op)
     void *const face = Face(object, 0x1c);
     void *const target = Face(object, 0x20);
     const uint32_t a = op.arg, c = op.arg2;
+    const bool savedWin = gWorld.winMgr, savedQuit = gWorld.quitSvc;
+    if (op.kind == 3 || op.kind == 4 || op.kind >= 11) {
+        const uint32_t mType = (op.kind >= 11) ? Mgr::kMsgAppInit : PickType(a);
+        if (mType == Mgr::kMsgAppInit) {
+            // Needs the framework: DoMessage (0x73f524), SetUpUIControls (0x7408f4), and LoadCursors (0x73ffae)
+            // dereference RZFramework() / QueryWithIdsC / QueryWithIdsA unchecked on kMsgAppInit.
+            if (!gWorld.framework) return;
+            gWorld.winMgr = true;
+            gWorld.quitSvc = true;
+        }
+    }
     switch (op.kind) {
     case 0: // Init (needs the framework: the original calls it unchecked)
         if (!gWorld.framework) return;
@@ -327,6 +399,8 @@ void RunOp(Blob &b, void *object, const Op &op)
         b.push_back(Slot<uint32_t>(target, 3, static_cast<void *>(&F(kMsg))) & 0xff);
         break;
     }
+    gWorld.winMgr = savedWin;
+    gWorld.quitSvc = savedQuit;
 }
 
 } // namespace uisvcmgr_test
@@ -342,14 +416,15 @@ DIFF_TEST(UIServiceMgr_Run, 0x73f21e)
     globals.SetWord(0x10c9378, 0);
     globals.SetWord(svcfx::kMessageServerCell, 0);
     globals.SetWord(0x10de488, 0);
+    globals.SetWord(0x10cc040, 0);
+    globals.SetWord(0x10cc2e0, 0);
+    TimerGlobalsGuard timerGlobals;
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch s1(0x7408f4, shape::CodeOf(&Stand7408f4));
-    shape::CodePatch s2(0x7406c1, shape::CodeOf(&Stand7406c1));
-    shape::CodePatch s3(0x740c99, shape::CodeOf(&Stand740c99));
-    shape::CodePatch s4(0x7436b1, shape::CodeOf(&Stand7436b1));
-    shape::CodePatch s5(0x73ffae, shape::CodeOf(&Stand73ffae));
-    shape::CodePatch s6(0x740422, shape::CodeOf(&Stand740422));
+    shape::StandIn tipInit(0x7cdb4e, shape::OurVirtualBody<cTSToolTipManager>(&cTSToolTipManager::Init),
+                           shape::CodeOf(&FakeToolTipInit));
+    shape::StandIn tipShutdown(0x7ce0ba, shape::OurVirtualBody<cTSToolTipManager>(&cTSToolTipManager::Shutdown),
+                               shape::CodeOf(&FakeToolTipShutdown));
     svcfx::gFrameworkIndex = kCom;
 
     bool failed = false;
@@ -378,6 +453,11 @@ DIFF_TEST(UIServiceMgr_Run, 0x73f21e)
                 svcfx::CaptureFakes(b, kValueKinds);
                 results[side].push_back(std::move(b));
             }
+            if (*GameAddress<void *>(0x10de488) == gLiveToolTip && gLiveToolTip) {
+                static_cast<cIGZUnknown *>(gLiveToolTip)->Release();
+                *GameAddress<void *>(0x10de488) = nullptr;
+            }
+            gLiveToolTip = nullptr;
             svcfx::gRanges.clear();
         }
         for (size_t i = 0; i < results[0].size(); ++i) {

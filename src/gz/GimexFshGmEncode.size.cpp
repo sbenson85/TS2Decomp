@@ -2,11 +2,10 @@
 // the colour conversion and the stream driver. The arithmetic is single precision float with the original's evaluation order.
 #include "gz/GimexFshGmEncode.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
-
-#include "game/game.h"
 
 namespace gimex {
 
@@ -16,20 +15,6 @@ GmEncodeState gGmEncodeState = {};
 uint32_t gGmEncodeWarnings = 0;
 
 namespace {
-
-// ---- tables in the original image (RVAs) ----
-constexpr uint32_t kZigzag = 0x105e1f8;
-constexpr uint32_t kQuantMatrix = 0x105e238;
-constexpr uint32_t kLumaDcCodes = 0x105e2f8;       // 4 bytes per size: u16 code, s8 length
-constexpr uint32_t kChromaDcCodes = 0x105e328;
-constexpr uint32_t kShortRunCodes = 0x105e356;     // runs 0 and 1, levels 0..40: 2 bytes (code, length) each
-constexpr uint32_t kLongRunCodes = 0x105e3e2;      // runs 2..31, levels 0..5
-constexpr uint32_t kAddressCodes = 0x105e526;      // macroblock address increments 0..33
-constexpr uint32_t kHeaderCodes = 0x105e530;       // 32 entries per group
-
-template <class T> const T *Table(uint32_t rva) {
-    return GameAddress<T>(rva);
-}
 
 // ---- the stream ----
 constexpr uint32_t kMagic = 0x4d47;
@@ -68,9 +53,6 @@ constexpr int32_t kBitsRoundUp = 7;
 
 // ---- the codes ----
 constexpr int32_t kFirstQuantiserBits = 5;
-constexpr int32_t kHeaderGroup = 1;
-constexpr int32_t kHeaderFirst = 0x11;
-constexpr int32_t kHeaderNext = 1;
 constexpr int32_t kNextIncrement = 1;
 constexpr int32_t kBlockEndBits = 2;
 constexpr uint32_t kBlockEndCode = 2;
@@ -78,12 +60,8 @@ constexpr int32_t kLumaBlocks = 4;
 constexpr int32_t kDcMaxMagnitude = 0xff;
 constexpr int32_t kAcMaxMagnitude = 0xff;
 constexpr uint32_t kMaxRun = 0x3f;
-constexpr int32_t kShortRuns = 2;
-constexpr int32_t kShortRunLevels = 0x28;
-constexpr int32_t kShortRunLimit = 0x29;
-constexpr int32_t kLongRuns = 0x20;
-constexpr int32_t kLongRunLevels = 5;
-constexpr int32_t kLongRunLimit = 6;
+constexpr uint32_t kCodedRuns = 0x20;              // longer runs and higher levels have no code
+constexpr int32_t kCodedLevels = 0x29;
 constexpr int32_t kEscapeMarker = 1;
 constexpr int32_t kEscapeMarkerBits = 6;
 constexpr int32_t kEscapeRunBits = 6;
@@ -95,10 +73,19 @@ constexpr int32_t kAddressBitsPerStep = 11;
 constexpr uint32_t kAddressEscapeCode = 8;
 constexpr int32_t kAddressSteps = 0x21;
 constexpr int32_t kAddressEscapeBase = 0x22;
-constexpr int32_t kHeaderGroupShift = 5;
 constexpr int32_t kBlockCoefficients = 64;
 constexpr int32_t kChromaBlue = 4;
 constexpr int32_t kChromaBlockMask = 1;
+
+// The code of each run and level (0 bits: none).
+constexpr auto kPairCodes = [] {
+    std::array<std::array<gm::PrefixCode, kCodedLevels>, kCodedRuns> codes{};
+    for (const gm::RunLevelCode &pair : gm::kRunLevelCodes) {
+        if (pair.run == gm::kEndOfBlock || pair.run == gm::kEscape) continue;
+        codes[static_cast<size_t>(pair.run)][static_cast<size_t>(pair.level)] = {pair.code, pair.bits};
+    }
+    return codes;
+}();
 
 // ---- the quantiser ----
 constexpr int32_t kDcDivisor = 8;
@@ -218,7 +205,7 @@ int32_t __cdecl BitsWritten() {
 }
 
 // 0x89e098
-void __cdecl WriteDc(const void *table, int32_t difference) {
+void __cdecl WriteDc(const gm::PrefixCode *sizeCodes, int32_t difference) {
     int32_t magnitude = difference < 0 ? -difference : difference;
     int32_t size = 0;
     if (magnitude > kDcMaxMagnitude) {
@@ -230,8 +217,7 @@ void __cdecl WriteDc(const void *table, int32_t difference) {
         size++;
         magnitude >>= 1;
     }
-    const uint8_t *entry = static_cast<const uint8_t *>(table) + size * 4;
-    PutBits(static_cast<uint32_t>(entry[0] | (entry[1] << 8)), static_cast<int8_t>(entry[2]));
+    PutBits(sizeCodes[size].code, sizeCodes[size].bits);
     if (size != 0) {
         int32_t bits = difference;
         if (bits < 0) bits = bits - 1 + (1 << size);
@@ -247,25 +233,13 @@ void __cdecl WriteRunLevel(uint32_t run, int32_t level) {
         std::printf("warning:: AC value out of range (run=%d, signed_level=%d)\n", run, level);
         magnitude = kAcMaxMagnitude;
     }
-    const uint8_t *entry = nullptr;
-    int32_t length = 0;
-    bool useTables = true;
-    if (static_cast<int32_t>(run) < kShortRuns) {
-        if (magnitude < kShortRunLimit) {
-            entry = Table<uint8_t>(kShortRunCodes) + (static_cast<int32_t>(run) * kShortRunLevels + magnitude) * 2;
-        } else {
-            useTables = false;
+    if (run < kCodedRuns && magnitude < kCodedLevels) {
+        const gm::PrefixCode &pair = kPairCodes[run][static_cast<size_t>(magnitude)];
+        if (pair.bits != 0) {
+            PutBits(pair.code, pair.bits);
+            PutBits(static_cast<uint32_t>(level) >> 31, kSignBits);
+            return;
         }
-    } else if (static_cast<int32_t>(run) < kLongRuns && magnitude < kLongRunLimit) {
-        entry = Table<uint8_t>(kLongRunCodes) + (static_cast<int32_t>(run) * kLongRunLevels + magnitude) * 2;
-    } else {
-        useTables = false;
-    }
-    if (useTables) length = static_cast<int8_t>(entry[1]);
-    if (useTables && length != 0) {
-        PutBits(entry[0], length);
-        PutBits(static_cast<uint32_t>(level) >> 31, kSignBits);
-        return;
     }
     PutBits(kEscapeMarker, kEscapeMarkerBits);
     PutBits(run, kEscapeRunBits);
@@ -284,14 +258,15 @@ void __cdecl WriteAddressIncrement(int32_t count) {
             steps--;
         } while (steps != 0);
     }
-    const uint8_t *entry = Table<uint8_t>(kAddressCodes) + count * 2;
-    PutBits(entry[0], static_cast<int8_t>(entry[1]));
+    const gm::PrefixCode &increment = gm::kAddressIncrementCodes[count];
+    PutBits(increment.code, increment.bits);
 }
 
 // 0x89e14a
-void __cdecl WriteHeaderCode(int32_t group, int32_t index) {
-    const uint8_t *entry = Table<uint8_t>(kHeaderCodes) + (group * (1 << kHeaderGroupShift) + index) * 2;
-    PutBits(entry[0], static_cast<int8_t>(entry[1]));
+void __cdecl WriteMacroblockType(int32_t picture, int32_t flags) {
+    for (const gm::MacroblockTypeCode &type : gm::kMacroblockTypeCodes) {
+        if (type.picture == picture && type.flags == flags) PutBits(type.code.code, type.code.bits);
+    }
 }
 
 // 0x89d947
@@ -299,22 +274,21 @@ void __cdecl WriteBlock(const int32_t *levels, uint32_t block) {
     GmEncodeState &s = gGmEncodeState;
     const int32_t dc = levels[0];
     int32_t previous;
-    const void *table;
+    const gm::PrefixCode *sizeCodes;
     if (static_cast<int32_t>(block) < kLumaBlocks) {
         previous = s.dcPredictor[0];
         s.dcPredictor[0] = dc;
-        table = Table<uint8_t>(kLumaDcCodes);
+        sizeCodes = gm::kLumaDcCodes;
     } else {
         const int32_t slot = 1 + static_cast<int32_t>(block & kChromaBlockMask);
         previous = s.dcPredictor[slot];
         s.dcPredictor[slot] = dc;
-        table = Table<uint8_t>(kChromaDcCodes);
+        sizeCodes = gm::kChromaDcCodes;
     }
-    WriteDc(table, dc - previous);
+    WriteDc(sizeCodes, dc - previous);
     uint32_t run = 0;
-    const uint8_t *zigzag = Table<uint8_t>(kZigzag);
     for (int32_t i = 1; i < kBlockCoefficients; i++) {
-        const int32_t level = levels[zigzag[i]];
+        const int32_t level = levels[gm::kZigzag[i]];
         if (level == 0) {
             run++;
         } else {
@@ -426,13 +400,13 @@ void __cdecl ConvertToBlocks(const uint32_t *pixels, int32_t stride, int32_t blo
 // 0x89dd9b
 void __cdecl WriteMacroblock(int32_t first, int32_t quantiser) {
     GmEncodeState &s = gGmEncodeState;
-    WriteHeaderCode(kHeaderGroup, first == 0 ? kHeaderNext : kHeaderFirst);
+    WriteMacroblockType(gm::kPictureIntra, first == 0 ? gm::kMacroblockIntra : gm::kMacroblockQuantiser | gm::kMacroblockIntra);
     if (first == 0) WriteAddressIncrement(kNextIncrement);
     else PutBits(static_cast<uint32_t>(quantiser), kFirstQuantiserBits);
     for (int32_t block = 0; block < kBlocksPerMacroblock; block++) {
         int32_t *levels = s.levels[block];
         DctBlock(s.pixels[block], levels);
-        QuantiseBlock(levels, levels, 0, Table<uint8_t>(kQuantMatrix), quantiser * kQuantiserScale);
+        QuantiseBlock(levels, levels, 0, gm::kQuantiserMatrix, quantiser * kQuantiserScale);
         WriteBlock(levels, static_cast<uint32_t>(block));
     }
 }

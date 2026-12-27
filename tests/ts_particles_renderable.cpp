@@ -125,7 +125,9 @@ constexpr drawfx::Iface kFramework{"Framework", 6, kFrameworkSlots.data()};
 constexpr std::array<Slot, 4> MakeResourcesSlots()
 {
     std::array<Slot, 4> a = BaseSlots<4>();
-    a[3] = {5, Ret::Int, true, "Load", "W4uauu"};
+    // Arg 2 is W0 (initial value check) instead of a: ours passes a local void* stack slot to GetResource
+    // rather than &mShape.mObject (normalization per docs/verification.md).
+    a[3] = {5, Ret::Int, true, "Load", "W4uW0uu"};
     return a;
 }
 constexpr auto kResourcesSlots = MakeResourcesSlots();
@@ -284,11 +286,12 @@ void RandomEffect(std::mt19937 &rng)
 {
     const int32_t counts[] = {0, 1, 2, 77, -1, INT32_MIN};
     gEffect.mCount = counts[rng() % 6];
-    for (float &f : gEffect.mBound) f = RandomBoundWord(rng);
+    float *const bound = &gEffect.mBound.mMin.x;
+    for (int i = 0; i < 6; ++i) bound[i] = RandomBoundWord(rng);
     if (rng() % 3 == 0) { // a box the frustum can sort
         for (unsigned k = 0; k < 3; ++k) {
-            gEffect.mBound[k] = sgtx::RandomFloat(rng);
-            gEffect.mBound[k + 3] = gEffect.mBound[k] + float(rng() % 5);
+            bound[k] = sgtx::RandomFloat(rng);
+            bound[k + 3] = bound[k] + float(rng() % 5);
         }
     }
     DescriptionFlags() = rng() % 2 ? 0x800000ull : 0ull;
@@ -796,7 +799,7 @@ void OperateDraw(difftest::Context &ctx, int k, std::mt19937 &rng)
     case 4:
     case 5:
     case 6: // 83
-        s->Slot83(&gView, reinterpret_cast<void *>(uintptr_t(rng())));
+        s->DrawInPass(&gView, uint32_t(rng()));
         NoteBlocks();
         break;
     case 7:
@@ -806,13 +809,13 @@ void OperateDraw(difftest::Context &ctx, int k, std::mt19937 &rng)
         RandomEffect(rng);
         break;
     case 9: { // 87-90
-        if (rng() % 2) s->SetWord6c(rng() % 2 ? 0 : uint32_t(rng()));
-        drawfx::Note("words", {s->GetRenderableKind(), s->GetDetailLimit(), s->GetWord6c()});
+        if (rng() % 2) s->SetDrawFrame(rng() % 2 ? 0 : uint32_t(rng()));
+        drawfx::Note("words", {s->GetRenderableKind(), s->GetDetailLimit(), s->GetDrawFrame()});
         break;
     }
     case 10: { // 60
         const cRigidTransform t = sgtx::RandomRigid(rng); // (slot 60 here is the Impl's SetWorldTransform 0xae04b0)
-        n->OnContentChanged(P(&t), 0, 0);
+        n->OnContentChanged(&t, nullptr, 0);
         const cRigidTransform world = n->GetWorldTransform();
         sgtx::NoteFloats("world", world.mValues, 7);
         break;
@@ -906,8 +909,8 @@ DIFF_TEST(Particles_Renderable_Setup, kSetup)
 {
     gCtx = &ctx;
     Pilot::Registries registries;
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &StandDirector};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn director{0x1ae18d, &GZCOM, &StandDirector};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     sgfx::CheckSides(ctx, "setup", 4096, BuildSetupWorld, [&](bool original, std::mt19937 &rng) {
         WithNode(original, rng, [&](cICompositionTreeNode *n) {
             CallSetup(original, n);
@@ -924,8 +927,8 @@ DIFF_TEST(Particles_Renderable_BuildMaterial, kBuildMaterial)
 {
     gCtx = &ctx;
     Pilot::Registries registries;
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &StandDirector};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn director{0x1ae18d, &GZCOM, &StandDirector};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     sgfx::CheckSides(ctx, "build material", 4096, BuildSetupWorld, [&](bool original, std::mt19937 &rng) {
         WithNode(original, rng, [&](cICompositionTreeNode *n) { CallBuildMaterial(original, n); });
     });

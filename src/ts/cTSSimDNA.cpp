@@ -1,26 +1,27 @@
 #include "ts/cTSSimDNA.h"
-#include "game/game.h"
+#include "cas/cTSSkinCatalog.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/DNAInputAppearance.h"
 #include "ifaces/DNAOutputAppearance.h"
+#include "ifaces/DNASelectionPolicy.h"
 #include "ifaces/DNASelectionSingleton.h"
+#include "ifaces/DNASkinToneEntry.h"
+#include "ifaces/DNASkinToneProperties.h"
 #include "ifaces/cIGZPropertySetString.h"
-#include "ifaces/DNAMemoryAllocator.h"
-#include "ifaces/DNAOwnedString.h"
-#include "game/original.h"
+#include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cGZAllocatorService.h"
 #include "app/AppDebugger.h"
 #include "std/StdInstances.h"
 #include "misc/HexParse.h"
+#include "rz/RZTextParse.h"
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <new>
 #include <vector>
-
-extern "C" __declspec(thread) int _Init_thread_epoch;
 
 namespace nTSGenetics {
 namespace {
@@ -28,6 +29,9 @@ constexpr uint32_t kFirstGene = 1, kGeneEnd = 16, kExcludedGene = 4;
 constexpr uint32_t kWeightedCount = 10, kFirstStringCount = 11, kSecondStringCount = 15;
 constexpr uint32_t kWeightedNameBase = 0x400, kWeightedValueBase = 0x800, kWeightBase = 0xc00;
 constexpr uint32_t kFirstStringBase = 0x1000, kSecondStringBase = 0x1400;
+constexpr const char *kIntFormat = "%d";   // 0xd9b648 (.rdata)
+constexpr const char *kFloatFormat = "%f"; // 0xdce3c8 (.rdata)
+constexpr const char *kEmptyText = "";     // 0xd9b9d0 (.rdata)
 uint32_t ReadCount(cIGZString *text);
 
 struct RetainedPair {
@@ -48,45 +52,24 @@ DNAStringPair FetchPair(cITSSimDNA *dna, uint32_t gene)
 }
 struct TemporaryString {
     cRZString text;
-    TemporaryString() {
-        std::memset(text.mString.data(), 0, 16);
-        text.mVTable = GameAddress(cRZString::kVTable);
-        text.mRefCount = 0;
-    }
-    ~TemporaryString() { text.mVTable = GameAddress(cRZString::kVTable); }
 };
 // The resource formatter writes a 24-byte string whose heap storage is owned by
 // the allocator service. Keep the STL layout, but release through that service.
 struct ResourceText {
-    std::string text;
-    ResourceText() { std::memset(text.data(), 0, 16); }
-    ~ResourceText() noexcept {
-        if (text.capacity() > 15) appdebugger::FreeStringBuffer(&text, text.data(), uint32_t(text.capacity()));
-        new (&text) std::string();
-    }
+    GZServiceString text;
 };
 struct PropertyKey : ResourceText {
     explicit PropertyKey(const char *value) {
         reinterpret_cast<ServiceStringObject *>(&text)->ConstructFromText(value); // 0x1773e0 (src/std/StdInstances.h)
     }
 };
-struct AnyString {
-    const void *vtable;
-    cIGZString *value;
-    AnyString() : vtable(GameAddress(0xda3d98)), value(nullptr) {}
-    explicit AnyString(const char *text) {
-        reinterpret_cast<::AnyString *>(this)->Construct(text); // 0x213fbb (src/gz/cGZAny.size.cpp)
-    }
-    ~AnyString() noexcept { if (value) value->Release(); }
-};
-static_assert(sizeof(AnyString) == 8);
 void FormatResource(const DNAResourceKey &key, ResourceText &out)
 {
-    OriginalFunction<void(__thiscall *)(const DNAResourceKey *, std::string *), 0x4fdd30>()(&key, &out.text);
+    nTSCASCore::SkinKeyToText(key.words, &out.text);
 }
 void ReplaceString(cIGZString *&target, cRZString *replacement)
 {
-    auto *text = reinterpret_cast<cIGZString *>(replacement);
+    auto *text = static_cast<cIGZString *>(replacement);
     if (target == text) return;
     if (text) text->AddRef();
     auto *old = target;
@@ -133,7 +116,7 @@ struct ScopedStringFloat {
         Get()->value = source.value;
     }
     ~ScopedStringFloat() noexcept {
-        OriginalFunction<void(__thiscall *)(DNAStringFloat *), 0x1d99b0>()(Get());
+        Get()->text.Destruct();
     }
 };
 struct ScopedReference {
@@ -143,27 +126,15 @@ struct ScopedReference {
 struct ScopedWeightedVector {
     DNAWeightedVector values{};
     ~ScopedWeightedVector() noexcept {
-        OriginalFunction<void(__thiscall *)(DNAWeightedVector *), 0x4f5cc0>()(&values);
+        values.Clear();
     }
 };
-struct ScopedStringVector {
-    DNAStringVector values{};
-    ~ScopedStringVector() noexcept {
-        if (!values.begin) return;
-        for (auto *text = values.begin; text != values.end; ++text)
-            As<ifaces::DNAOwnedString>(text)->DeletingDestructor(0);
-        FreeThroughAllocatorService(values.begin, uint32_t(values.capacity - values.begin));
-        values = {};
-    }
-};
-void DestroyWeighted(DNAWeightedGene *value)
-{
-    OriginalFunction<void(__thiscall *)(DNAWeightedGene *), 0x257860>()(value);
-}
 void CopyWeighted(DNAWeightedGene *out, const DNAWeightedGene *value)
 {
-    OriginalFunction<DNAWeightedGene *(__thiscall *)(DNAWeightedGene *, const DNAWeightedGene *), 0x4f5a10>()(out, value);
+    out->ConstructCopy(value);
 }
+// Same semantics as ConstructCopy (0x4f5a10), inlined on the second-channel spare-capacity path
+// where the original inlines the two cRZString copy-constructions rather than calling 0x4f5a10.
 void CopyWeightedInline(DNAWeightedGene *out, const DNAWeightedGene &value)
 {
     std::memset(&out->name.mString, 0, 24);
@@ -175,33 +146,19 @@ void CopyWeightedInline(DNAWeightedGene *out, const DNAWeightedGene &value)
     out->weight = value.weight;
 }
 struct ScopedWeightedGene {
-    alignas(DNAWeightedGene) uint8_t storage[68];
+    alignas(DNAWeightedGene) uint8_t storage[sizeof(DNAWeightedGene)];
     DNAWeightedGene *Get() { return reinterpret_cast<DNAWeightedGene *>(storage); }
     ScopedWeightedGene() {
         std::memset(storage, 0, sizeof(storage));
         Get()->name.Construct(); Get()->value.Construct(); Get()->weight = 255;
     }
-    ~ScopedWeightedGene() noexcept { DestroyWeighted(Get()); }
+    ~ScopedWeightedGene() noexcept { Get()->~DNAWeightedGene(); }
 };
 void CopyWeightedRange(DNAWeightedGene *first, DNAWeightedGene *last, DNAWeightedGene *out)
 {
     auto *end = out;
     try { for (; first != last; ++first, ++end) CopyWeighted(end, first); }
-    catch (...) { for (auto *value = out; value != end; ++value) DestroyWeighted(value); throw; }
-}
-void *AllocateVectorBlock(uint32_t bytes)
-{
-    auto *guard = &ts2_rva_10c95d8;
-    auto **service = &ts2_rva_10c95d4;
-    if (*guard > _Init_thread_epoch) {
-        _Init_thread_header(guard);
-        if (*guard == -1) {
-            try { *service = GetAllocatorService(); }
-            catch (...) { _Init_thread_abort(guard); throw; }
-            _Init_thread_footer(guard);
-        }
-    }
-    return As<ifaces::DNAMemoryAllocator>(*service)->Allocate(bytes);
+    catch (...) { for (auto *value = out; value != end; ++value) value->~DNAWeightedGene(); throw; }
 }
 struct PairFailureGuard {
     DNAStringPair *out;
@@ -223,8 +180,7 @@ cRZString *AllocateString(const cIGZString *value)
 }
 uint8_t ReadStrings(cITSSimDNA *dna, DNAStringVector *out, uint32_t countGene, uint32_t base)
 {
-    for (auto *value = out->begin; value != out->end; ++value) As<ifaces::DNAOwnedString>(value)->DeletingDestructor(0);
-    out->end = out->begin;
+    out->clear();
     if (!dna->HasGene(countGene)) return 0;
     RetainedPair count(FetchPair(dna, countGene));
     const int32_t size = int32_t(ReadCount(count.strings.first));
@@ -233,30 +189,25 @@ uint8_t ReadStrings(cITSSimDNA *dna, DNAStringVector *out, uint32_t countGene, u
         if (!pair.strings.first) continue;
         TemporaryString text;
         text.text.Copy(*pair.strings.first);
-        if (out->end == out->capacity)
-            OriginalFunction<cRZString *(__thiscall *)(DNAStringVector *, cRZString *, const cRZString *), 0x38c670>()(out, out->end, &text.text);
-        else {
-            std::memset(&out->end->mString, 0, 24);
-            out->end->Construct(text.text, 0, UINT32_MAX);
-            ++out->end;
-        }
+        out->push_back(text.text);
     }
     return 1;
 }
 void WriteStrings(cITSSimDNA *dna, const DNAStringVector *values, uint8_t both, uint32_t countGene, uint32_t base)
 {
+    const uint32_t size = uint32_t(values->size());
     RetainedPair count(FetchPair(dna, countGene));
     {
         TemporaryString number;
-        number.text.Sprintf(GameAddress<char>(0xd9b648), values->Size());
+        number.text.Sprintf(kIntFormat, size);
         count.strings.first->Copy(*number.text.AsInterface());
         if (both) count.strings.second->Copy(*number.text.AsInterface());
         dna->SetGene(countGene, &count.strings);
-        for (uint32_t index = 0; index < values->Size(); ++index) {
-            const cRZString *value = &values->begin[index];
+        for (uint32_t index = 0; index < size; ++index) {
+            const cRZString &value = (*values)[index];
             RetainedPair pair(FetchPair(dna, base + index));
-            pair.strings.first->Copy(*value->AsInterface());
-            if (both) pair.strings.second->Copy(*value->AsInterface());
+            pair.strings.first->Copy(*value.AsInterface());
+            if (both) pair.strings.second->Copy(*value.AsInterface());
             dna->SetGene(base + index, &pair.strings);
         }
     }
@@ -271,7 +222,7 @@ uint32_t ReadCount(cIGZString *text)
 
 // ---- construction and destruction ----
 
-// 0x4f9020: operator new(12), the constructor inline (vtable, count 0, no store); null on a failed allocation.
+// 0x4f9020: operator new(12) + constructor inline (vtable, count 0, no store); throws on OOM (null only if new is redirected).
 cTSSimDNA *cTSSimDNA::Create()
 {
     return new cTSSimDNA;
@@ -377,8 +328,7 @@ void cTSSimDNA::CaptureAppearance(void *appearance, uint32_t mask)
         auto *defaultKey = static_cast<DNAResourceKey *>(source->GetDefaultIdentifier());
         const uint32_t selection = source->GetSelectionIndex();
         DNAResourceKey selected;
-        OriginalFunction<DNAResourceKey *(__cdecl *)(DNAResourceKey *, uint32_t, uint32_t, const DNAResourceKey *), 0xb5e590>()
-            (&selected, 8, selection, defaultKey);
+        ValidateOrPickSkinKey(&selected, 8, selection, defaultKey);
         const DNAResourceKey first = *static_cast<DNAResourceKey *>(source->GetPrimaryIdentifier());
         const DNAResourceKey third = *static_cast<DNAResourceKey *>(source->GetSecondaryIdentifier());
         RetainedPair gene6(FetchPair(this, 6));
@@ -431,7 +381,7 @@ void cTSSimDNA::CaptureAppearance(void *appearance, uint32_t mask)
         RetainedPair gene13(FetchPair(this, 13));
         {
             TemporaryString number;
-            number.text.Sprintf(GameAddress<char>(0xdce3c8), double(value.Get()->value));
+            number.text.Sprintf(kFloatFormat, double(value.Get()->value));
             ReplaceBoth(gene13, number.text);
             SetGene(13, &gene13.strings);
         }
@@ -441,7 +391,7 @@ void cTSSimDNA::CaptureAppearance(void *appearance, uint32_t mask)
         const uint32_t value = source->GetNumericValue();
         {
             TemporaryString number;
-            number.text.Sprintf(GameAddress<char>(0xd9b648), value);
+            number.text.Sprintf(kIntFormat, value);
             ReplaceBoth(pair, number.text);
             SetGene(9, &pair.strings);
         }
@@ -468,19 +418,16 @@ void cTSSimDNA::ApplyAppearance(void *appearance)
     auto key3 = parse(gene3.strings.first);
     auto key1 = parse(gene1.strings.first);
     ScopedReference selected;
-    void *policy = As<ifaces::DNASelectionSingleton>(GetCachedSingleton())->GetPolicy();
-    // The original snapshots policy slot 9 before SelectIdentifier can mutate it.
-    auto shouldOverride = VirtualSlot<uint8_t(__thiscall *)(void *, uint32_t)>(policy, 9);
+    auto *policy = As<ifaces::DNASelectionPolicy>(As<ifaces::DNASelectionSingleton>(TSGlobals())->GetPolicy());
     const int32_t result = target->SelectIdentifier(this, &selected.text);
-    if (shouldOverride(policy, uint32_t(result == 2))) key1 = parse(selected.text);
+    if (policy->ShouldOverride(uint32_t(result == 2))) key1 = parse(selected.text);
     target->SetPrimaryIdentifier(&key6);
     target->SetSelectedIdentifier(&key1);
     target->SetSecondaryIdentifier(&key3);
     if (target->GetType() == 1) return;
     RetainedPair gene14(FetchPair(this, 14));
     if (gene14.strings.first) {
-        auto parsed = parse(gene14.strings.first);
-        (void)parsed;
+        parse(gene14.strings.first);
         // ORIGINAL-BUG: gene 14 is parsed, but the gene 3 key is passed instead.
         target->SetAlternateIdentifier(&key3);
     }
@@ -493,9 +440,9 @@ void cTSSimDNA::ApplyAppearance(void *appearance)
     if (gene12.strings.first && gene13.strings.first) {
         auto key = parse(gene12.strings.first);
         const char *number = gene13.strings.first->ToChar();
-        const float value = float(OriginalFunction<double(__cdecl *)(const char *), 0x1b0ff4>()(number));
+        const float value = float(rztext::ParseStrtod(number));
         ScopedStringFloat combined;
-        OriginalFunction<void(__thiscall *)(DNAResourceKey *, cRZString *), 0x4fdcf0>()(&key, &combined.Get()->text);
+        nTSCASCore::SkinKeyToGZString(key.words, combined.Get()->text.AsInterface());
         combined.Get()->value = value;
         target->SetStringFloat(combined.Get());
     }
@@ -506,10 +453,10 @@ void cTSSimDNA::ApplyAppearance(void *appearance)
     }
     ScopedWeightedVector weighted;
     if (GetWeightedGenes(&weighted.values, 0)) target->SetWeightedGenes(&weighted.values);
-    ScopedStringVector strings;
-    if (GetStringGenes(&strings.values)) target->SetStringGenes(&strings.values);
-    ScopedStringVector additional;
-    if (GetAdditionalStringGenes(&additional.values)) target->SetAdditionalStringGenes(&additional.values);
+    DNAStringVector strings;
+    if (GetStringGenes(&strings)) target->SetStringGenes(&strings);
+    DNAStringVector additional;
+    if (GetAdditionalStringGenes(&additional)) target->SetAdditionalStringGenes(&additional);
 }
 
 DNAStringPair *cTSSimDNA::GetGene(DNAStringPair *out, uint32_t gene)
@@ -520,16 +467,16 @@ DNAStringPair *cTSSimDNA::GetGene(DNAStringPair *out, uint32_t gene)
         ReplaceString(out->first, AllocateText(""));
         ReplaceString(out->second, AllocateText(""));
     } else {
-        AnyString value;
+        gz::AnyString value;
         TemporaryString number;
         for (unsigned channel = 0; channel < 2; ++channel) {
-            number.text.Sprintf(GameAddress<char>(0xd9b648), gene | (channel ? 0x10000000u : 0));
+            number.text.Sprintf(kIntFormat, gene | (channel ? 0x10000000u : 0));
             uint8_t found;
             {
                 PropertyKey key(number.text.mString.c_str());
                 found = As<ifaces::cIGZPropertySetString>(mPropertyStore)->GetPropertyValue(&key.text, &value);
             }
-            ReplaceString(channel ? out->second : out->first, AllocateString(found ? value.value : nullptr));
+            ReplaceString(channel ? out->second : out->first, AllocateString(found ? value.mString : nullptr));
         }
     }
     result.returned = true;
@@ -540,12 +487,12 @@ uint8_t cTSSimDNA::SetGene(uint32_t gene, const DNAStringPair *values)
     if (!mPropertyStore) return 0;
     TemporaryString number;
     for (unsigned channel = 0; channel < 2; ++channel) {
-        number.text.Sprintf(GameAddress<char>(0xd9b648), gene | (channel ? 0x10000000u : 0));
+        number.text.Sprintf(kIntFormat, gene | (channel ? 0x10000000u : 0));
         auto *text = channel ? values->second : values->first;
         PropertyKey key(number.text.mString.c_str());
-        void *store = mPropertyStore;
-        const char *data = text ? text->ToChar() : GameAddress<char>(0xd9b9d0);
-        AnyString value(data);
+        void *store = mPropertyStore; // Captured before ToChar(), which may mutate mPropertyStore.
+        const char *data = text ? text->ToChar() : kEmptyText;
+        gz::AnyString value(data);
         As<ifaces::cIGZPropertySetString>(store)->SetProperty(&key.text, &value);
     }
     return 0;
@@ -553,10 +500,10 @@ uint8_t cTSSimDNA::SetGene(uint32_t gene, const DNAStringPair *values)
 uint8_t cTSSimDNA::HasGene(uint32_t gene)
 {
     if (!mPropertyStore) return 0;
-    AnyString unused;
+    gz::AnyString unused;
     TemporaryString number;
     for (unsigned channel = 0; channel < 2; ++channel) {
-        number.text.Sprintf(GameAddress<char>(0xd9b648), gene | (channel ? 0x10000000u : 0));
+        number.text.Sprintf(kIntFormat, gene | (channel ? 0x10000000u : 0));
         uint8_t found;
         { PropertyKey key(number.text.mString.c_str()); found = As<ifaces::cIGZPropertySetString>(mPropertyStore)->HasProperty(&key.text); }
         if (found) return 1;
@@ -565,7 +512,7 @@ uint8_t cTSSimDNA::HasGene(uint32_t gene)
 }
 uint8_t cTSSimDNA::GetWeightedGenes(DNAWeightedVector *out, uint8_t second)
 {
-    for (auto *value = out->begin; value != out->end; ++value) DestroyWeighted(value);
+    for (auto *value = out->begin; value != out->end; ++value) value->~DNAWeightedGene();
     out->end = out->begin;
     if (!HasGene(10)) return 0;
     RetainedPair count(FetchPair(this, 10));
@@ -613,7 +560,7 @@ uint8_t cTSSimDNA::SetWeightedGenes(const DNAWeightedVector *values, uint8_t bot
     RetainedPair count(FetchPair(this, 10));
     {
         TemporaryString number;
-        number.text.Sprintf(GameAddress<char>(0xd9b648), values->Size());
+        number.text.Sprintf(kIntFormat, values->Size());
         count.strings.first->Copy(*number.text.AsInterface());
         if (both) count.strings.second->Copy(*number.text.AsInterface());
         SetGene(10, &count.strings);
@@ -624,11 +571,11 @@ uint8_t cTSSimDNA::SetWeightedGenes(const DNAWeightedVector *values, uint8_t bot
             RetainedPair weight(FetchPair(this, 0xc00 + index));
             name.strings.first->Copy(*gene.name.AsInterface());
             value.strings.first->Copy(*gene.value.AsInterface());
-            weight.strings.first->Sprintf(GameAddress<char>(0xd9b648), gene.weight);
+            weight.strings.first->Sprintf(kIntFormat, gene.weight);
             if (both) {
                 name.strings.second->Copy(*gene.name.AsInterface());
                 value.strings.second->Copy(*gene.value.AsInterface());
-                weight.strings.second->Sprintf(GameAddress<char>(0xd9b648), gene.weight);
+                weight.strings.second->Sprintf(kIntFormat, gene.weight);
             }
             SetGene(0x400 + index, &name.strings);
             SetGene(0x800 + index, &value.strings);
@@ -636,6 +583,127 @@ uint8_t cTSSimDNA::SetWeightedGenes(const DNAWeightedVector *values, uint8_t bot
         }
     }
     return 1;
+}
+
+DNAWeightedGene::DNAWeightedGene(const DNAWeightedGene &other)
+    : name(other.name, 0, UINT32_MAX), value(other.value, 0, UINT32_MAX), weight(other.weight)
+{
+}
+
+DNAWeightedGene *DNAWeightedGene::ConstructCopy(const DNAWeightedGene *other)
+{
+    return ::new (this) DNAWeightedGene(*other);
+}
+
+template<> void DNAVector<DNAWeightedGene>::Clear() noexcept
+{
+    if (!begin) return;
+    for (auto *element = begin; element != end; ++element) element->~DNAWeightedGene();
+    FreeThroughAllocatorService(begin, static_cast<uint32_t>(capacity - begin));
+    begin = nullptr;
+    end = nullptr;
+    capacity = nullptr;
+}
+
+cRZRandom *&GeneticsRandomSlot()
+{
+    static cRZRandom *sRandom = nullptr;
+    return sRandom;
+}
+
+cRZRandom *__cdecl GetGeneticsRandom()
+{
+    cRZRandom *&slot = GeneticsRandomSlot();
+    if (!slot) {
+        auto *rng = static_cast<cRZRandom *>(::operator new(0x18));
+        try {
+            // 0xb5e953 / 0xb5e974 are the original's return-address site tags for cRZRandom's
+            // deterministic-seed / clock-seed hooks (src/rz/cRZRandom.h).
+            rng->ConstructAt(UINT32_MAX, 0xb5e953);
+        } catch (...) {
+            ::operator delete(rng, 0x18);
+            throw;
+        }
+        slot = rng;
+        slot->Seed(ClockSeedAt(0xb5e974));
+    }
+    return slot;
+}
+
+namespace {
+bool SameResourceKey(const DNAResourceKey &a, const DNAResourceKey &b)
+{
+    return a.words[0] == b.words[0] && a.words[1] == b.words[1] &&
+           a.words[2] == b.words[2] && a.words[3] == b.words[3];
+}
+DNAResourceKey ParseResourceKey(const char *text)
+{
+    DNAResourceKey key{};
+    hexparse::ParseGuidText(&key, text);
+    return key;
+}
+} // namespace
+
+DNAResourceKey *__cdecl ValidateOrPickSkinKey(DNAResourceKey *out, uint32_t ages, uint32_t genders,
+                                              const DNAResourceKey *key)
+{
+    constexpr uint8_t kAllAges = 0xff, kAllGenders = 0xff, kAllFlags = 0xff;
+    constexpr uint32_t kAllMasks = 0xffffffffu;
+    auto *catalog = CachedService<nTSCASCore::cITSSkinCatalog, ts2_rva_10faf74,
+                                  nTSCASCore::cTSSkinCatalog::kServiceId, nTSCASCore::cTSSkinCatalog::kIid>();
+    nTSCASCore::SkinPtrVector entries;
+    // ORIGINAL-BUG: the original ANDs whole flag bytes (and byte ptr [ebp-0xd], al at 0xb5e61a)
+    // starting from 1 and gates the retry loop on `== 0`, rather than testing bit 0 explicitly.
+    // Preserved verbatim (since 1 & x retains only bit 0, the predicate matches the original).
+    uint8_t flagByteAnd = 1;
+    catalog->FindType3(&entries, static_cast<uint8_t>(ages), static_cast<uint8_t>(genders), kAllFlags, kAllMasks, nullptr);
+    const DNAResourceKey fallback = *key;
+    for (void *rawEntry : entries) {
+        auto *entry = As<ifaces::DNASkinToneEntry>(rawEntry);
+        flagByteAnd &= As<ifaces::DNASkinToneProperties>(entry->GetProperties())->GetFlags();
+        if ((As<ifaces::DNASkinToneProperties>(entry->GetProperties())->GetFlags() & 1) == 0) {
+            const auto *entryKey = static_cast<const DNAResourceKey *>(entry->GetSkinKey());
+            if (SameResourceKey(*entryKey, *key)) {
+                *out = *static_cast<const DNAResourceKey *>(entry->GetSkinKey());
+                return out;
+            }
+        }
+    }
+    // Elders (ages 0x10) have grey hair, and grey is no hair tone to inherit: anyone else gets a random one of the
+    // catalogue's, black when there is none (the hair tones of cas/cTSCASBodyPartSystemPartMaterials.cpp; .rdata
+    // 0xe46fc4 / 0xe46fe8).
+    static const DNAResourceKey kGreyHair = ParseResourceKey("00000005-0000-0000-0000-000000000000");
+    if (ages == 0x10) {
+        *out = kGreyHair;
+        return out;
+    }
+    if (SameResourceKey(*key, kGreyHair)) {
+        if (entries.empty()) {
+            hexparse::ParseGuidText(out, "00000001-0000-0000-0000-000000000000");
+            return out;
+        }
+        const auto count = static_cast<uint32_t>(entries.size());
+        void *pickedRaw = entries[GetGeneticsRandom()->RandomUint32Uniform(count)];
+        if (flagByteAnd == 0) {
+            while ((As<ifaces::DNASkinToneProperties>(
+                        As<ifaces::DNASkinToneEntry>(pickedRaw)->GetProperties())->GetFlags() & 1) != 0) {
+                pickedRaw = entries[GetGeneticsRandom()->RandomUint32Uniform(count)];
+            }
+        }
+        *out = *static_cast<const DNAResourceKey *>(As<ifaces::DNASkinToneEntry>(pickedRaw)->GetBaseSkinKey());
+        return out;
+    }
+    catalog->FindType3(&entries, kAllAges, kAllGenders, kAllFlags, kAllMasks, nullptr);
+    for (void *rawEntry : entries) {
+        auto *entry = As<ifaces::DNASkinToneEntry>(rawEntry);
+        const auto *entryKey = static_cast<const DNAResourceKey *>(entry->GetSkinKey());
+        if (SameResourceKey(*entryKey, *key)) {
+            *out = *static_cast<const DNAResourceKey *>(entry->GetBaseSkinKey());
+            return out;
+        }
+    }
+    *out = fallback;
+    return out;
 }
 
 template<> DNAWeightedGene *DNAVector<DNAWeightedGene>::InsertReallocate(DNAWeightedGene *position, const DNAWeightedGene *value)
@@ -647,7 +715,7 @@ template<> DNAWeightedGene *DNAVector<DNAWeightedGene>::InsertReallocate(DNAWeig
     uint32_t newCapacity = oldCapacity > kMaximum - oldCapacity / 2 ? kMaximum : oldCapacity + oldCapacity / 2;
     if (newCapacity < size + 1) newCapacity = size + 1;
     const uint32_t offset = begin ? uint32_t(position - begin) : 0;
-    auto *storage = static_cast<DNAWeightedGene *>(AllocateVectorBlock(newCapacity * 68));
+    auto *storage = static_cast<DNAWeightedGene *>(AllocateThroughAllocatorService(newCapacity * sizeof(DNAWeightedGene)));
     auto *inserted = storage + offset;
     auto *cleanupFirst = inserted + 1;
     try {
@@ -660,12 +728,12 @@ template<> DNAWeightedGene *DNAVector<DNAWeightedGene>::InsertReallocate(DNAWeig
             CopyWeightedRange(position, end, inserted + 1);
         }
     } catch (...) {
-        for (auto *element = cleanupFirst; element != inserted + 1; ++element) DestroyWeighted(element);
+        for (auto *element = cleanupFirst; element != inserted + 1; ++element) element->~DNAWeightedGene();
         FreeThroughAllocatorService(storage, newCapacity);
         throw;
     }
     if (begin) {
-        for (auto *element = begin; element != end; ++element) DestroyWeighted(element);
+        for (auto *element = begin; element != end; ++element) element->~DNAWeightedGene();
         FreeThroughAllocatorService(begin, oldCapacity);
     }
     begin = storage; end = storage + size + 1; capacity = storage + newCapacity;
@@ -685,5 +753,36 @@ bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t id, void *
 uint32_t __fastcall Adapters::Release(Self *self, void *)
 {
     [[msvc::forceinline_calls]] return self->Self::Release();
+}
+void __fastcall DNAWeightedGeneAdapters::Destruct(DNAWeightedGene *self, void *)
+{
+    [[msvc::forceinline_calls]] self->~DNAWeightedGene();
+}
+}
+
+namespace nTSCASCore {
+void SkinKeyToText(const void *key, GZServiceString *out)
+{
+    uint32_t words[4];
+    std::memcpy(words, key, sizeof(words));
+    char buffer[37];
+    std::snprintf(buffer, sizeof(buffer), "%08x-%04x-%04x-%04x-%04x%08x",
+                  words[0], words[1] >> 16, words[1] & 0xffffu,
+                  words[2] >> 16, words[2] & 0xffffu, words[3]);
+    out->assign(buffer, 36);
+}
+void SkinKeyToGZString(const uint32_t *words, cIGZString *out)
+{
+    out->Sprintf("%08x-%04x-%04x-%04x-%04x%08x",
+                 words[0], words[1] >> 16, words[1] & 0xffffu,
+                 words[2] >> 16, words[2] & 0xffffu, words[3]);
+}
+void __fastcall SkinKeyFormatAdapters::ToText(const void *key, void *, GZServiceString *out)
+{
+    SkinKeyToText(key, out);
+}
+void __fastcall SkinKeyFormatAdapters::ToGZString(const uint32_t *words, void *, cIGZString *out)
+{
+    SkinKeyToGZString(words, out);
 }
 }

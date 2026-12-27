@@ -51,9 +51,13 @@ Usage: python -I tools/libmatch.py [--dry-run] [.lib/.obj files or directories o
          --stlprobe DIR (any mode): the probe objects from DIR (a lane's stlprobe.ps1 -Out DIR) instead of local/stlprobe;
                                     a DIR built with -Only or -Missing lists its base directory in base.txt, whose other
                                     objects are read too, so a lane copies nothing.
-       python -I tools/libmatch.py --add-objects DIR|OBJ... [--dry-run] [--out FILE]   index only these objects, and append or
-                                    extend db/library-matches.jsonl with what they match; every other row stays as it is
-                                    (add_objects() says how it differs from a full run). The lane's way to record rows.
+       python -I tools/libmatch.py --add-objects DIR|OBJ... [--dry-run] [--out FILE] [--extend-existing]   index only these objects,
+                                    and append new rows to db/library-matches.jsonl; pre-existing rows stay byte-for-byte
+                                    unchanged unless --extend-existing is passed (add_objects() says how it differs from a full run).
+       python -I tools/libmatch.py --harvest-core [--obj-dir DIR] [--dry-run] [--out FILE] [--extend-existing]   harvest clean
+                                    std:: / stdext:: COMDAT bodies from ts2core objects (default: build/CMakeFiles/ts2core.dir)
+                                    into db/library-matches.jsonl, hard-skipping status and original_calls RVAs.
+       python -I tools/libmatch.py [--drop-harvested] ...   in full-run mode, preserve existing ts2core-stl rows unless --drop-harvested.
        python -I tools/libmatch.py [--stlprobe DIR] --write-stamp   records the probe sources' hash (stlprobe.ps1 runs it)
        python -I tools/libmatch.py --callees 0xRVA        relocation sites of the match at RVA: offset, symbol, game target
        python -I tools/libmatch.py --relocation-names [--json|--all] targets named by the relocations of matched callers
@@ -66,6 +70,7 @@ Usage: python -I tools/libmatch.py [--dry-run] [.lib/.obj files or directories o
                                                                         difference outside the relocation mask
 """
 import bisect
+import datetime
 import json
 import struct
 import sys
@@ -318,11 +323,19 @@ class Library:
     def is_probe(self, pathidx):
         return self.paths[pathidx].name.startswith("probe")
 
+    def lib_label(self, pathidx):
+        return THIRDPARTY_OF.get(str(self.paths[pathidx]), self.paths[pathidx].name)
+
+    def accept_symbol(self, name):
+        return True
+
     def add_object(self, pathidx, objname, obj):
         self.objects += 1
         if self.objects % PROGRESS == 0:
             print(f"indexed {self.objects} objects, {self.total} functions", flush=True)
         for name, body, mask in coff_functions(obj):
+            if not self.accept_symbol(name):
+                continue
             self.defined.add(name)
             full = bytes(0 if i in mask else b for i, b in enumerate(body))
             if len(body) < MIN_SIZE:
@@ -373,6 +386,41 @@ class Library:
 
     def names(self, bid):
         return {n for n, _, _ in self.entries[bid]}
+
+
+STL_SKIP_PREFIXES = ("??__E", "??__F", "??_G", "??_E", "??_7", "??_R")
+
+
+class StlOnlyLibrary(Library):
+    """Library subclass that indexes strictly std:: / stdext::-owned COMDAT bodies from game object files
+    (e.g. ts2core.dir) and treats them conservatively as probe inputs under lib label 'ts2core-stl'."""
+
+    def __init__(self, undecorate=None):
+        super().__init__()
+        self._undecorate = undecorate
+        self._stl_cache = {}
+
+    def is_probe(self, pathidx):
+        return True
+
+    def lib_label(self, pathidx):
+        return "ts2core-stl"
+
+    def accept_symbol(self, name):
+        hit = self._stl_cache.get(name)
+        if hit is not None:
+            return hit
+        if (not name.startswith("?") or ("@std@@" not in name and "@stdext@@" not in name)
+                or name.startswith(STL_SKIP_PREFIXES)):
+            self._stl_cache[name] = False
+            return False
+        if self._undecorate is None:
+            from names import undecorate
+            self._undecorate = undecorate
+        plain = self._undecorate(name)
+        hit = plain.startswith(("std::", "stdext::"))
+        self._stl_cache[name] = hit
+        return hit
 
 
 def match_exact(lib, image, sizes):
@@ -820,7 +868,8 @@ def format_rows(lib, rows, raw_sizes, merged_sizes, funcs_sorted):
         if row["kind"] == "inside" or row.get("drop"):
             continue
         entries = row["entries"]
-        libs = sorted({THIRDPARTY_OF.get(str(lib.paths[p]), lib.paths[p].name) for _, p, _ in entries})
+        label_of = getattr(lib, "lib_label", lambda p: THIRDPARTY_OF.get(str(lib.paths[p]), lib.paths[p].name))
+        libs = sorted({label_of(p) for _, p, _ in entries})
         # The first LIB_CAP inputs (readers take lib[0]): one instantiation is in hundreds of stlprobe probe_one units
         # (lane WB), which would add megabytes to the file. "lib_count" keeps the total.
         m = {"rva": hex(at), "names": sorted({n for n, _, _ in entries}), "lib": libs[:LIB_CAP],
@@ -892,16 +941,17 @@ def main():
     if "--boundaries" in args:
         return boundaries("--json" in args)
     for mode, fn in (("--score", score), ("--cover", cover), ("--diff", diff), ("--near", near),
-                     ("--add-objects", add_objects)):
+                     ("--add-objects", add_objects), ("--harvest-core", harvest_core)):
         if mode in args:
             return fn([a for a in args if a != mode])
     dry_run = "--dry-run" in args
+    drop_harvested = "--drop-harvested" in args
     out_path = None
     if "--out" in args:  # with --dry-run: the rows go to this file instead of db/library-matches.jsonl
         out_path = args[args.index("--out") + 1]
         args = [a for i, a in enumerate(args) if a != "--out" and (i == 0 or args[i - 1] != "--out")]
     paths = []
-    for arg in (a for a in args if a != "--dry-run"):
+    for arg in (a for a in args if a not in ("--dry-run", "--drop-harvested")):
         paths += sorted(Path(arg).glob("*.obj")) if Path(arg).is_dir() else [Path(arg)]
     lib = Library()
     for p in paths or DEFAULT_LIBS:
@@ -916,7 +966,8 @@ def main():
     raw_sizes = {int(f["rva"], 16): f["size"] for f in tsdb.jsonl("functions.jsonl")}
     merged = {int(f["rva"], 16): f["size"] for f in funcs}
     rows, conflicts = locate(lib, image, funcs, text[0], text[1])
-    rejected = apply_exclusions(rows, load_exclusions())
+    excluded = load_exclusions()
+    rejected = apply_exclusions(rows, excluded)
     if rejected:
         print(f"rejected by db/library-exclusions.jsonl: {', '.join(hex(r) for r in rejected)}")
     funcs_sorted = sorted(merged.items())
@@ -945,11 +996,47 @@ def main():
         extra = {k: o[k] for k in ("name", "note") if k in o}
         if extra and extra.get("name", m["names"][0] if m["names"] else None) in m["names"]:
             m.update(extra)
+    lines, preserved = preserve_harvested(lines, old, excluded, drop_harvested=drop_harvested)
+    if preserved:
+        print(f"preserved {len(preserved)} ts2core-stl harvested rows (pass --drop-harvested to drop)")
+    # 10-byte throw stubs, which the byte match drops as not unique: verified by their string and thrown class instead.
+    import stlthrowstubs
+    stubs = stlthrowstubs.stub_rows(stlthrowstubs.load_image(), funcs, lines, stlthrowstubs.vtable_classes(),
+                                    set(excluded) | stlthrowstubs.claimed_rvas())
+    lines = sorted(lines + stubs, key=lambda m: int(m["rva"], 16))
     if not dry_run or out_path:
         with open(out_path or path, "w", newline="\n") as out:
             for m in lines:
                 out.write(json.dumps(m) + "\n")
     summarise(lines, old, merged)
+
+
+def preserve_harvested(lines, old, excluded=(), drop_harvested=False):
+    """Preserve pre-existing ['ts2core-stl'] rows across a full libmatch rebuild unless drop_harvested is True,
+    or the RVA is now matched by default libs/probes or excluded. Returns (merged_lines, preserved_rows)."""
+    if drop_harvested or not old:
+        return lines, []
+    matched_rvas = {m["rva"] for m in lines}
+    kept_parents = set()
+    preserved = []
+    for o in old.values():
+        if o.get("lib") != ["ts2core-stl"] or o.get("kind") == "inside":
+            continue
+        if o["rva"] in matched_rvas or int(o["rva"], 16) in excluded:
+            continue
+        preserved.append(o)
+        kept_parents.add(o["rva"])
+    for o in old.values():
+        if o.get("lib") != ["ts2core-stl"] or o.get("kind") != "inside":
+            continue
+        if o["rva"] in matched_rvas or int(o["rva"], 16) in excluded:
+            continue
+        if o.get("in") in kept_parents or o.get("in") in matched_rvas:
+            preserved.append(o)
+    if not preserved:
+        return lines, []
+    merged_lines = sorted(list(lines) + preserved, key=lambda m: int(m["rva"], 16))
+    return merged_lines, preserved
 
 
 def rank(m):
@@ -964,9 +1051,10 @@ def extend_row(o, n):
     names = sorted(set(o["names"]) | set(n["names"]))
     added = set(n["lib"]) - set(o["lib"])
     count = o.get("lib_count", len(o["lib"])) + len(added) + n.get("lib_count", len(n["lib"])) - len(n["lib"])
-    libs = sorted(set(o["lib"]) | added)
+    libs = sorted((list(o["lib"]) + sorted(x for x in added if x not in o["lib"]))[:max(LIB_CAP, len(o["lib"]))])
+    objs = sorted((list(o["objects"]) + sorted(x for x in n["objects"] if x not in o["objects"]))[:max(5, len(o["objects"]))])
     out.pop("lib_count", None)
-    out.update(names=names, lib=libs[:LIB_CAP], objects=sorted(set(o["objects"]) | set(n["objects"]))[:5])
+    out.update(names=names, lib=libs, objects=objs)
     if count > LIB_CAP:
         out["lib_count"] = count
     good_o, good_n = o.get("names_by_relocs", o["names"]), n.get("names_by_relocs", n["names"])
@@ -983,16 +1071,20 @@ def extend_row(o, n):
     return out
 
 
-def merge_added(old_lines, new_lines, sizes, excluded=()):
-    """The rows of old_lines with those of new_lines (the matches of a few new objects, indexed alone) merged in, as a
-    full run would place them: an exact match beats a non-exact one at the same address, the longer non-exact one wins,
-    equal bodies extend the row, a non-exact match inside an accepted one is dropped and one around a gap or unlisted
-    row replaces it. An exact match inside a longer one keeps both, and its "inside" row goes. Rows the merge doesn't
-    reach are returned unchanged. sizes: rva -> db size; excluded: rvas to remove (db/library-exclusions.jsonl), with
-    their pieces. Returns (lines, {"added": [...], "extended": [...], "replaced": [...], "skipped": [...],
+def merge_added(old_lines, new_lines, sizes, excluded=(), extend_existing=False):
+    """The rows of old_lines with those of new_lines (the matches of a few new objects, indexed alone) merged in.
+    By default (extend_existing=False), every pre-existing row in old_lines is preserved untouched (only brand-new RVAs
+    are inserted in sorted RVA order, and excluded RVAs removed). In append mode, a brand-new non-exact match whose
+    span encloses a pre-existing gap/unlisted row leaves that pre-existing row intact (both rows stay), while still
+    replacing any enclosed gap/unlisted row that was newly added in the same batch. When extend_existing=True, rows are
+    merged as a full run would place them: an exact match beats a non-exact one at the same address, the longer
+    non-exact one wins, equal bodies extend the row, a non-exact match inside an accepted one is dropped and one around
+    a gap or unlisted row replaces it. sizes: rva -> db size; excluded: rvas to remove (db/library-exclusions.jsonl),
+    with their pieces. Returns (lines, {"added": [...], "extended": [...], "replaced": [...], "skipped": [...],
     "excluded": [...]}), rvas as text."""
     report = {"added": [], "extended": [], "replaced": [], "skipped": [], "excluded": []}
     rows = {m["rva"]: dict(m) for m in old_lines}
+    old_rvas = set(rows)
     span = lambda m: m.get("size") or sizes.get(int(m["rva"], 16), 0)
     taken = sorted((int(r, 16), int(r, 16) + span(m), r) for r, m in rows.items() if m.get("kind") != "inside")
 
@@ -1016,7 +1108,7 @@ def merge_added(old_lines, new_lines, sizes, excluded=()):
         if n.get("kind", "exact") != "exact":
             end = at + span(n)
             for a, b, r in [t for t in taken if at < t[0] and t[1] <= end]:
-                if rows[r].get("kind") in ("gap", "unlisted"):
+                if rows[r].get("kind") in ("gap", "unlisted") and (extend_existing or r not in old_rvas):
                     remove(r)
                     report["replaced"].append(r)
         rows[n["rva"]] = n
@@ -1026,18 +1118,22 @@ def merge_added(old_lines, new_lines, sizes, excluded=()):
     for n in sorted((m for m in new_lines if m.get("kind") != "inside"), key=lambda m: (-span(m), int(m["rva"], 16))):
         at, kind = int(n["rva"], 16), n.get("kind", "exact")
         o = rows.get(n["rva"])
-        if o is not None and o.get("kind") != "inside":
-            old_kind = o.get("kind", "exact")
-            if kind == old_kind == "exact" or (kind != "exact" != old_kind and span(n) == span(o)):
-                rows[n["rva"]] = extend_row(o, n)
-                report["extended"].append(n["rva"])
-            elif kind == "exact" or (old_kind != "exact" and span(n) > span(o)):
-                place(n)
-                accepted.add(n["rva"])
-                report["replaced"].append(n["rva"])
-            else:
+        if o is not None:
+            if not extend_existing:
                 report["skipped"].append(n["rva"])
-            continue
+                continue
+            if o.get("kind") != "inside":
+                old_kind = o.get("kind", "exact")
+                if kind == old_kind == "exact" or (kind != "exact" != old_kind and span(n) == span(o)):
+                    rows[n["rva"]] = extend_row(o, n)
+                    report["extended"].append(n["rva"])
+                elif kind == "exact" or (old_kind != "exact" and span(n) > span(o)):
+                    place(n)
+                    accepted.add(n["rva"])
+                    report["replaced"].append(n["rva"])
+                else:
+                    report["skipped"].append(n["rva"])
+                continue
         k = bisect.bisect_left(taken, (at,)) - 1
         if kind != "exact" and any(a < at < b for a, b, _ in taken[max(0, k - 4):k + 1]):
             report["skipped"].append(n["rva"])
@@ -1046,11 +1142,14 @@ def merge_added(old_lines, new_lines, sizes, excluded=()):
         accepted.add(n["rva"])
         report["added"].append(n["rva"])
     for n in new_lines:  # the pieces of what was placed; a piece of an extended row is there already
-        if n.get("kind") == "inside" and n["in"] in accepted and rows.get(n["rva"], n).get("kind") == "inside":
+        if (n.get("kind") == "inside" and n["in"] in accepted
+                and rows.get(n["rva"], n).get("kind") == "inside"
+                and (extend_existing or n["rva"] not in old_rvas)):
             rows[n["rva"]] = n
-    for m in list(rows.values()):  # pieces of a row whose names grew
-        if m.get("kind") == "inside" and m["in"] in rows:
-            m.update(piece_of=rows[m["in"]]["names"], lib=rows[m["in"]]["lib"])
+    if extend_existing:
+        for m in list(rows.values()):  # pieces of a row whose names grew
+            if m.get("kind") == "inside" and m["in"] in rows:
+                m.update(piece_of=rows[m["in"]]["names"], lib=rows[m["in"]]["lib"])
     for at in sorted(excluded):
         if hex(at) in rows:
             remove(hex(at))
@@ -1059,18 +1158,15 @@ def merge_added(old_lines, new_lines, sizes, excluded=()):
 
 
 def add_objects(args):
-    """--add-objects DIR|OBJ... [--dry-run] [--out FILE]: what these objects match, merged into the rows as they are.
-    No other row is rewritten and no row is lost (bar an excluded one). The differences from a full run: relocations
-    are checked against the existing rows and the new objects only, so a target that is some old input's body but no row
-    counts as "unknown", not "missing" (no family_likely flag there); and a body the new objects define that an old input
-    also places elsewhere is not compared with it (the under-MIN_SIZE and under-SHORT_PREFIX uniqueness rules see only
-    the new objects). A full run on main settles both; at the same probes it adds nothing else."""
+    """--add-objects DIR|OBJ... [--dry-run] [--out FILE] [--extend-existing]: what these objects match, merged into
+    db/library-matches.jsonl. Pre-existing rows stay byte-for-byte unchanged unless --extend-existing is passed."""
     dry_run = "--dry-run" in args
+    extend_existing = "--extend-existing" in args
     out_path = None
     if "--out" in args:
         i = args.index("--out")
         out_path, args = args[i + 1], args[:i] + args[i + 2:]
-    paths = _paths([a for a in args if a != "--dry-run"])
+    paths = _paths([a for a in args if a not in ("--dry-run", "--extend-existing")])
     if not paths:
         raise SystemExit("--add-objects: no objects")
     lib = Library()
@@ -1093,7 +1189,7 @@ def add_objects(args):
     analyse_relocs(rows, reloc_tables(lib, rows), image, base, text, known_library(old_lines + lines, undecorate),
                    undecorate, lib, statics)
     lines = format_rows(lib, rows, raw_sizes, merged, funcs_sorted)
-    result, report = merge_added(old_lines, lines, merged, excluded)
+    result, report = merge_added(old_lines, lines, merged, excluded, extend_existing=extend_existing)
     for k, v in report.items():
         print(f"{k} {len(v)}" + (f": {', '.join(v[:40])}" if v else ""))
     if not dry_run or out_path:
@@ -1103,7 +1199,128 @@ def add_objects(args):
     summarise(result, {m["rva"]: m for m in old_lines}, merged)
 
 
-def summarise(lines, old, sizes=None):
+def harvest_obj_paths(obj_dir):
+    """Collect .obj files under obj_dir: Release/**/*.obj and RelWithDebInfo/**/*.obj when present, else all *.obj."""
+    obj_dir = Path(obj_dir)
+    if (obj_dir / "Release").is_dir() or (obj_dir / "RelWithDebInfo").is_dir():
+        paths = []
+        for cfg in ("Release", "RelWithDebInfo"):
+            if (obj_dir / cfg).is_dir():
+                paths += sorted((obj_dir / cfg).rglob("*.obj"))
+        return paths
+    return sorted(obj_dir.rglob("*.obj"))
+
+
+def filter_harvest_safety(lines, status_rvas, orig_call_rvas):
+    """Hard-skip any candidate row overlapping status_rvas or orig_call_rvas (and any 'inside' piece of a dropped row).
+    Returns (safe_lines, skipped_status, skipped_orig)."""
+    dropped_parents = set()
+    skipped_status, skipped_orig = [], []
+    kept = []
+    for m in lines:
+        if m.get("kind") == "inside":
+            continue
+        rva = int(m["rva"], 16)
+        if rva in status_rvas:
+            skipped_status.append(m["rva"])
+            dropped_parents.add(m["rva"])
+        elif rva in orig_call_rvas:
+            skipped_orig.append(m["rva"])
+            dropped_parents.add(m["rva"])
+        else:
+            kept.append(m)
+    for m in lines:
+        if m.get("kind") != "inside":
+            continue
+        rva = int(m["rva"], 16)
+        if m.get("in") in dropped_parents:
+            continue
+        if rva in status_rvas:
+            skipped_status.append(m["rva"])
+            continue
+        if rva in orig_call_rvas:
+            skipped_orig.append(m["rva"])
+            continue
+        kept.append(m)
+    kept.sort(key=lambda m: int(m["rva"], 16))
+    return kept, skipped_status, skipped_orig
+
+
+def harvest_core(args):
+    """--harvest-core [--obj-dir DIR] [--dry-run] [--out FILE] [--extend-existing]: harvest strictly std::/stdext::
+    COMDAT bodies from ts2core objects into db/library-matches.jsonl (append-only by default; hard-skips status and
+    original_calls RVAs)."""
+    dry_run = "--dry-run" in args
+    extend_existing = "--extend-existing" in args
+    out_path = None
+    obj_dir = tsdb.main_root() / "build/CMakeFiles/ts2core.dir"
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--dry-run", "--extend-existing"):
+            i += 1
+        elif a == "--out":
+            out_path = args[i + 1]
+            i += 2
+        elif a == "--obj-dir":
+            obj_dir = Path(args[i + 1])
+            i += 2
+        else:
+            rest.append(a)
+            i += 1
+    if rest:
+        raise SystemExit(f"--harvest-core: unexpected arguments: {' '.join(rest)}")
+    paths = harvest_obj_paths(obj_dir)
+    if not paths:
+        raise SystemExit(f"--harvest-core: no .obj files found under {obj_dir}")
+    newest_mtime = max(p.stat().st_mtime for p in paths)
+    newest_ts = datetime.datetime.fromtimestamp(newest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"--harvest-core: {len(paths)} .obj files in {obj_dir} (newest .obj: {newest_ts})")
+    from names import undecorate
+    lib = StlOnlyLibrary(undecorate=undecorate)
+    for p in paths:
+        lib.add_path(p)
+    print(f"{lib.total} STL COMDAT functions indexed from {len(lib.paths)} objects in {obj_dir}")
+    image, text, base = load_image()
+    funcs = tsdb.functions()
+    raw_sizes = {int(f["rva"], 16): f["size"] for f in tsdb.jsonl("functions.jsonl")}
+    merged = {int(f["rva"], 16): f["size"] for f in funcs}
+    rows, _ = locate(lib, image, funcs, text[0], text[1])
+    excluded = load_exclusions()
+    rejected = apply_exclusions(rows, excluded)
+    if rejected:
+        print(f"rejected by db/library-exclusions.jsonl: {len(rejected)} ({', '.join(hex(r) for r in rejected[:15])})")
+    funcs_sorted = sorted(merged.items())
+    lines = format_rows(lib, rows, raw_sizes, merged, funcs_sorted)
+    path = ROOT / "db/library-matches.jsonl"
+    old_lines = tsdb.jsonl("library-matches.jsonl")
+    old_rvas = {m["rva"] for m in old_lines}
+    statics = {int(e["rva"], 16) for e in tsdb.jsonl("static-initializers.jsonl") if e.get("table") != "initterm_e"}
+    analyse_relocs(rows, reloc_tables(lib, rows), image, base, text, known_library(old_lines + lines, undecorate),
+                   undecorate, lib, statics)
+    lines = format_rows(lib, rows, raw_sizes, merged, funcs_sorted)
+    status = tsdb.load_status()
+    status_rvas = {int(r, 16) for r in status}
+    orig_call_rvas = {int(c, 16) for e in status.values() for c in (e.get("original_calls") or ())}
+    safe_lines, skipped_status, skipped_orig = filter_harvest_safety(lines, status_rvas, orig_call_rvas)
+    new_skipped_status = [r for r in skipped_status if r not in old_rvas]
+    new_skipped_orig = [r for r in skipped_orig if r not in old_rvas]
+    print(f"safety skipped: status {len(skipped_status)} ({len(new_skipped_status)} new"
+          + (f": {', '.join(new_skipped_status[:10])}" if new_skipped_status else "") + "), "
+          f"original_calls {len(skipped_orig)} ({len(new_skipped_orig)} new"
+          + (f": {', '.join(new_skipped_orig[:10])}" if new_skipped_orig else "") + ")")
+    result, report = merge_added(old_lines, safe_lines, merged, excluded, extend_existing=extend_existing)
+    for k, v in report.items():
+        print(f"{k} {len(v)}" + (f": {', '.join(v[:40])}" if v else ""))
+    if not dry_run or out_path:
+        with open(out_path or path, "w", newline="\n") as out:
+            for m in result:
+                out.write(json.dumps(m) + "\n")
+    summarise(result, {m["rva"]: m for m in old_lines}, merged)
+
+
+def summarise(lines, old, sizes=None, annotations=None):
     by_kind, by_lib = defaultdict(lambda: [0, 0]), defaultdict(int)
     for m in lines:
         k = m.get("kind", "exact")
@@ -1134,6 +1351,24 @@ def summarise(lines, old, sizes=None):
         flags = [k for k in ("family", "family_likely") if m.get(k)] + (["new"] if m["rva"] not in old else [])
         print(f"  match on a status entry: {m['rva']} {m.get('kind', 'exact')} [{e['status']}, {e['_file']}] "
               f"{e.get('name', '')[:60]} = {name[:100]}" + (f" ({', '.join(flags)})" if flags else ""))
+    if annotations is None:
+        annotations = {e["rva"]: e.get("name", "") for e in tsdb.jsonl("annotations.jsonl")
+                       if e.get("kind") == "name" and e.get("rva")}
+    for m, ann_name in annotation_conflicts(new, annotations):
+        name = (m.get("names_by_relocs") or m["names"] or m.get("piece_of") or ["?"])[0]
+        print(f"  match on an annotated RVA: {m['rva']} [{ann_name}] = {name[:100]}")
+
+
+def annotation_conflicts(new_lines, annotations):
+    """New library matches landing on an RVA with a non-std::/stdext:: name annotation in db/annotations.jsonl."""
+    out = []
+    for m in new_lines:
+        if tsdb.lookalike(m):
+            continue
+        ann = annotations.get(m["rva"])
+        if ann and not ann.startswith(("std::", "stdext::")):
+            out.append((m, ann))
+    return out
 
 
 def status_entry_matches(lines, status):

@@ -43,7 +43,9 @@ public:
 
     // +0x00 the vtable pointer
     volatile int32_t mRefCount = 0;   // +0x04 (RZAtomicAdd)
-    uint32_t mField8 = 0;             // +0x08 nothing in the class reads it
+    // +0x08, unused: the constructor 0x9b5fd0 zeroes it and no slot of cGZPersistResource or of the derived resources
+    // reads it.
+    uint32_t mUnidentified08 = 0;
     cGZPersistResourceKey mKey = {};  // +0x0c
 };
 static_assert(sizeof(cGZPersistResource) == 0x1c);

@@ -11,17 +11,43 @@
 #include <list>
 #include <vector>
 
+class cRZString;
+
 namespace startupobj {
 
-// Slot 212's object (and six other callers' locals): a vector of 20-byte elements nothing destroys one by one, and a
-// word after it.
-struct Element20 {
-    uint32_t words[5];
+// A raw (key, value) input point for ZeroedVector20::SetPoints (0xc0a77a).
+struct CurvePoint {
+    float x;
+    float y;
 };
+static_assert(sizeof(CurvePoint) == 8);
+
+// Slot 212's object (and six other callers' locals): a piecewise-linear curve. Its points (20 bytes each, sorted by key)
+// are a std::vector the loader (0xc0a86a / 0xc0a77a) fills, nothing destroys one by one; a count follows the vector.
+struct Element20 {
+    float key;    // +0x00: the input this point sits at
+    float value;  // +0x04: the curve's value at the key
+    float origin; // +0x08: the line from the previous point to this one: (x - origin) * slope + offset
+    float offset; // +0x0c
+    float slope;  // +0x10
+};
+static_assert(sizeof(Element20) == 0x14);
 struct ZeroedVector20 {
     std::vector<Element20> items; // +0 (first, last, end)
-    uint32_t extra;               // +0xc
+    int32_t count;                // +0xc: the points the evaluator reads (the loader sets it; the constructor zeroes it)
     ZeroedVector20 *Construct();  // 0xc0a664 (thiscall, returns this): the four words zero
+    // 0xc0a6a1 (thiscall, ret 4, the answer in st0): the curve at x. A binary search over the count finds the first point
+    // whose key is above x (a NaN x or key is never above). With none before it (index 0, or a count of 0 or 1) the answer
+    // is the first point's value; with x at or past the last key (not a NaN) the last point's; else the line stored with
+    // that point, in float arithmetic. The vector is read unchecked (an empty one with a count reads through its null
+    // first pointer).
+    float Evaluate(float x) const;
+    // 0xc0a77a (thiscall, ret 4, bool in al): replaces the curve's segments from `points` (keeping capacity), updates
+    // `count`, and returns whether `points` is non-empty.
+    __declspec(noinline) bool SetPoints(const std::vector<CurvePoint> &points);
+    // 0xc0a86a (thiscall, ret 4, bool in al): splits comma-separated `text` into up to 40 tokens; when the token count is
+    // even, parses (x, y) float pairs with rztext::ParseDouble and loads them via SetPoints.
+    __declspec(noinline) bool ParseFromString(const cRZString &text);
 };
 static_assert(sizeof(ZeroedVector20) == 16);
 

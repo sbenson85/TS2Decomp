@@ -19,6 +19,8 @@
 // (src/ts/cTSCommonSystemObjects.h); the product helpers 0xcb4690 / 0xcb4950 since lane MB (src/app/ProductInfo.h).
 // The scenegraph walker 0xae8090 is ours since lane 261111l (nGZSceneGraph::CollectTextureNames).
 // Still original: the expression-function registry getter 0xae8980 and 0xb3bbd0 (the effects renderer handed on).
+#include "game/owned.h"
+#include "gz/cGZAny.h"                 // gz::AnyBoolean
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
@@ -34,6 +36,11 @@ class cIGZString;
 // CollectTextureKeys' output: the texture keys (16 bytes each; storage from the allocator service, growth 0x1d1370).
 using CommonTextureKeys = std::vector<StringKeyParser::Result, GZServiceAllocator<StringKeyParser::Result>>;
 static_assert(sizeof(CommonTextureKeys) == 0xc, "MSVC 14.40 vector");
+
+// The values of the "floorCollisions" / "wallCollisions" settings, which the effects' colliders read
+// (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(gz::AnyBoolean, 1087514); // floorCollisions
+TS2_OWNED_STATIC(gz::AnyBoolean, 108751c); // wallCollisions
 
 // cITSCommonSystem (iid 0x4af76d8c): slots 3-21. The registry slots read and write values under HKEY_CURRENT_USER, under
 // the key of `product` (an executable name, as 0xcb4690 maps it) with `subkey` (null for none) appended.

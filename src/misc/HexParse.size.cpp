@@ -7,7 +7,7 @@ namespace hexparse {
 
 uint32_t __cdecl ParseHex32(const char *text)
 {
-    while (isspace(*text)) ++text;
+    while (std::isspace(static_cast<unsigned char>(*text))) ++text; // unsigned char: HexParse.h
     const int start = text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 2 : 0;
     // The digits' values, then summed from the last one up (the original keeps them in an array the same way).
     int digits[8];

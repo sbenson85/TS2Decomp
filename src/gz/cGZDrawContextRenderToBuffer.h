@@ -40,18 +40,18 @@ public:
     cGZRect *GetBounds(cGZRect *bounds) override;                                         // 0x8c8130
     void SetClip(const cGZRect *clip) override;                                           // 0x8c8140
     void SetColors(uint32_t first, uint32_t count, const uint32_t *argb) override;        // 0x8c8150
-    void vf8(uint32_t value) override;                                                    // 0x8c84e0 blend: value > 0
-    void vf9(uint8_t value) override;                                                     // 0x8c84f0
-    void vf10(uint8_t value) override;                                                    // 0x8c8500 textures modulated
-    void vf11(uint8_t value) override;                                                    // 0x8c8510 antialias
+    void SetBlendMode(uint32_t value) override;                                           // 0x8c84e0 blend: value > 0
+    void SetPremultipliedAlpha(uint8_t value) override;                                   // 0x8c84f0
+    void SetTextureModulate(uint8_t value) override;                                      // 0x8c8500 textures modulated
+    void SetAntialias(uint8_t value) override;                                            // 0x8c8510 antialias
     void SetLineWidth(float width) override;                                              // 0x8c8520 (nothing)
     void SetGradient(const float *coefficients, float x, float y) override;               // 0x8c8530
     bool SetTexture(cIGZUnknown *texture, float x, float y, float sx, float sy, cGZRect *area) override; // 0x8c81b0
     void ClearTextureClip() override;                                                     // 0x8c84b0
     void SetTextureClip(const cGZRect *clip) override;                                    // 0x8c84c0
-    void vf17() override;                                                                 // 0x8c8620 (nothing)
-    void vf18() override;                                                                 // 0x8c8630 batch lock off
-    void vf19() override;                                                                 // 0x8c8640 batch lock on
+    void Flush() override;                                                                // 0x8c8620 (nothing)
+    void BeginBatch() override;                                                           // 0x8c8630 batch lock off
+    void EndBatch() override;                                                             // 0x8c8640 batch lock on
     bool LockSurface(cGZDrawSurface *surface, uint32_t readOnly) override;                // 0x8c8650
     void UnlockSurface() override;                                                        // 0x8c8690
     uint32_t ChooseRoute(uint32_t kind, const float *points, uint32_t count) override;    // 0x8c86a0
@@ -78,13 +78,11 @@ public:
     int32_t mStepY;                       // +0x3c
     bool mScaled;                         // +0x40
     bool mBlend = false;                  // +0x41
-    uint8_t mFlag42;                      // +0x42 (vf9)
-    uint8_t mModulate;                    // +0x43 (vf10)
-    uint8_t mAntialias = 0;               // +0x44 (vf11)
-    uint8_t mPad45[3];
+    uint8_t mPremultiplied;               // +0x42 (SetPremultipliedAlpha)
+    uint8_t mModulate;                    // +0x43 (SetTextureModulate)
+    uint8_t mAntialias = 0;               // +0x44 (SetAntialias)
     nGZDrawSoftRender::Gradient mGradient; // +0x48
     bool mGradientOn = false;             // +0x78
-    uint8_t mPad79[3];
     int32_t mLockLevel = 0;               // +0x7c what the target is locked at
     int32_t mBatchLevel = 0;              // +0x80
     int32_t mSurfaceLevel = 0;            // +0x84
@@ -92,7 +90,6 @@ public:
     uint32_t mBytesPerPixel;              // +0xa0 (SetTarget's)
     cGZRect mTextureClip;                 // +0xa4
     bool mTextureClipped;                 // +0xb4
-    uint8_t mPadB5[3];
     int32_t mTextureAreaWidth;            // +0xb8
     int32_t mTextureAreaHeight;           // +0xbc
     nGZDrawSoftRender::cSpanRenderBase *mRenderer = nullptr; // +0xc0

@@ -183,7 +183,7 @@ apply: computed addresses, jumps into the middle of a function.
 | 7.1 | the colliders and constraints | lane RY, with their registrar (0.5, not filed here) |
 | 6.4 | cTSEffectCheat, cTSEffectsManagerCheat: their bodies, the two cheat constructors 0xbc46d0 / 0xbc4fb0, their maker 0xbc5aa0 and the SciTE launcher 0xbc9c00 with 0x1b14c5 / 0x1b184b / 0x1b18c4 | command-parser, with cOverlayCheat |
 | 0.6 | the cConvexT shape instances | compgeom |
-| 0.4 | cViewportBrush (vtable 0xdd9574, made at 0x5c23ac / 0x5c244e from cTSWinPersonHead) | ui-game, with the head window |
+| 0.4 | cViewportBrush (vtable 0xdd9574): done with cTSWinPersonHead, which alone makes it (lane 261226s) | ui-game, with the head window |
 | 2.7 | 109 small rows: cRZMemPtrIterator, cVectorEvent, behaviour type stubs, `shared_vf_` bodies (1.0 KB ran) | deferred: the last pass over this campaign, most stay unhooked |
 | 12.8 | guesses that are not rendering's: left as `other` | their callers' campaigns |
 
@@ -225,8 +225,8 @@ filed under rendering-gfx (111 KB executed), and about 58 KB of effects under ot
 
 | family | groups (todo / exec) | KB |
 |---|---|---:|
-| device leftovers and gates | **Lane WI (2026-11-04), done but for the items marked left.** Verified and hooked: 0x15e3d0 (vf12, byte match), 26 class-id stubs (the "6-byte helper stubs", group GraphicsClassIds, byte matches), 0x1773b0 HoldGraphicService (byte match), the getters 0x159390 / 0x167e00 (difftest tests/gz_graphic_event_managers.cpp), cGZBufferStub 0x18a8c0 / 0x18a8f0 / 0x18a320 (through callers); cError's strings and vtable 0xd9cd70 are ours. Misfiled to library (lane RL): 0x15acf0 / 0x15af60 / 0x15ac90 (std::sort internals), 0x17abe0 / 0x17ac80 (heap helpers); 0x1771b0 / 0x177300 / 0x17bc20 were already library matches. Dead: the behaviour base destructor 0x167330 is reached only from the unwind funclet 0xd1a180 of the hooked constructor 0x167200, so its vtable 0xd9e3ac and slot 0x169bb0 never run (0x159d50 already "never runs"). Left then, closed by lane WN (row RD): GetDraw2DCached 0x18c000 hooked, the cPixelFormatRange copy constructor 0x167180 (not library; inline in ours, in effect through callers), cLockableSurfaceDX<cIImageSurface>'s QueryInterface 0x1628e0 and thunk 0x16295d (an abstract base's slot, tested on a complete class of the test's). 0x162c55 and 0x162c75 are `shared_vf_` adjustor thunks: no entry. 0x18a400 verified on a complete class of the test's. The row before: nGZGraphic4::cPixelFormatsManagerDX 939 / 713 (0x15acf0 621 B, 0x15af60, 0x15ac90, vf12 0x15e3d0); cDeviceResourceManagerDX 622 / 464 (0x17bc20 357 B, 0x17abe0, 0x17ac80; shared_vf_17b050 4 B stays); cDeviceEnumDX 387 / 0 (0x1771b0, 0x177300, 0x1773b0); cGraphicSystemDX's 150 B of helpers and its `GameAddress<const char>` (the GetMessage strings, the cError vtable 0xd9cd70); nRZGraphic4::cGZBufferStub 130 / 65 (QueryInterface 0x18a8c0, Release 0x18a8f0, 0x18a320, 0x18a400, the vtable 0xda0c00, the unwind funclets 0xd18c2f / 0xd1b103) with the back-buffer buffer 0x1468d0; cLockableSurfaceDX<cIImageSurface> 133; nGZGraphic4's 6-byte helper stubs 397 / 386; the behaviour bases of cGraphicSystemDX, cDeviceDX and cDraw2D (~270 B) | 3.0 |
-| brushes and surfaces | **Done but cViewportBrush** (re-check by lane YB, 2026-11-08: cPatternBrush, cColorBrush, cOutlineColorBrush and the cMemBlock surface classes are verified, db/status/cBrushes.jsonl and cMemBlock.jsonl). Left: cViewportBrush 435 B (vf4 0x5c2524, vf5 0x5c24bf, QI 0x5c2aae), made only by cTSWinPersonHead (0x5c23ac / 0x5c244e): take it with that UI class | 0.4 |
+| device leftovers and gates | **Lane WI (2026-11-04), done but for the items marked left.** Verified and hooked: 0x15e3d0 (vf12, byte match), 26 class-id stubs (the "6-byte helper stubs", group GraphicsClassIds, byte matches), 0x1773b0 HoldGraphicService (byte match; lane 261204ao: the constructor of cGraphicServiceHolder, src/gz/cDeviceEnumDX.h), the getters 0x159390 / 0x167e00 (difftest tests/gz_graphic_event_managers.cpp), cGZBufferStub 0x18a8c0 / 0x18a8f0 / 0x18a320 (through callers); cError's strings and vtable 0xd9cd70 are ours. Misfiled to library (lane RL): 0x15acf0 / 0x15af60 / 0x15ac90 (std::sort internals), 0x17abe0 / 0x17ac80 (heap helpers); 0x1771b0 / 0x177300 / 0x17bc20 were already library matches. Dead: the behaviour base destructor 0x167330 is reached only from the unwind funclet 0xd1a180 of the hooked constructor 0x167200, so its vtable 0xd9e3ac and slot 0x169bb0 never run (0x159d50 already "never runs"). Left then, closed by lane WN (row RD): GetDraw2DCached 0x18c000 hooked, the cPixelFormatRange copy constructor 0x167180 (not library; inline in ours, in effect through callers), cLockableSurfaceDX<cIImageSurface>'s QueryInterface 0x1628e0 and thunk 0x16295d (an abstract base's slot, tested on a complete class of the test's). 0x162c55 and 0x162c75 are `shared_vf_` adjustor thunks: no entry. 0x18a400 verified on a complete class of the test's. The row before: nGZGraphic4::cPixelFormatsManagerDX 939 / 713 (0x15acf0 621 B, 0x15af60, 0x15ac90, vf12 0x15e3d0); cDeviceResourceManagerDX 622 / 464 (0x17bc20 357 B, 0x17abe0, 0x17ac80; shared_vf_17b050 4 B stays); cDeviceEnumDX 387 / 0 (0x1771b0, 0x177300, 0x1773b0); cGraphicSystemDX's 150 B of helpers and its `GameAddress<const char>` (the GetMessage strings, the cError vtable 0xd9cd70); nRZGraphic4::cGZBufferStub 130 / 65 (QueryInterface 0x18a8c0, Release 0x18a8f0, 0x18a320, 0x18a400, the vtable 0xda0c00, the unwind funclets 0xd18c2f / 0xd1b103) with the back-buffer buffer 0x1468d0; cLockableSurfaceDX<cIImageSurface> 133; nGZGraphic4's 6-byte helper stubs 397 / 386; the behaviour bases of cGraphicSystemDX, cDeviceDX and cDraw2D (~270 B) | 3.0 |
+| brushes and surfaces | **Done** (lane YB, 2026-11-08: cPatternBrush, cColorBrush, cOutlineColorBrush and the cMemBlock surface classes are verified, db/status/cBrushes.jsonl and cMemBlock.jsonl). cViewportBrush came with cTSWinPersonHead, which alone makes it (lane 261226s, db/status/cTSWinPersonHead.jsonl) | 0.4 |
 | draw contexts, fonts, text | **Lane WL (2026-11-04): seven library matches recorded** (probe_font.cpp, C++14, /O1 variants with /Ob1 or /GS-: 0x1af945 / 0x1af9da / 0x90a4a5 unordered_set<uint>::emplace, 0x1afac9 the _Hash constructor, 0x1c0ab6 / 0x1c3ce0 u16string _Reallocate_for / assign, 0x90a53a vector<int16_t>::emplace; 0x64a7ee and 0x90a0bb were already rows). Left, with blockers: LegacyCalculateUIScale 0x8b8390 (game code, reads the framework service 0x14323f, a property get through its slot +0x14, a std::string key through slot +0x24, FreeStringBuffer and ScopedRef release: the seams outweigh 398 B), 0x90afb0 (61 B, fills the glyph-name map 0x10ecd04 from a 495-entry table at first lookup; tied to StaticInitContainers IntIntMap), 0x8baca0 / 0x8bab40 / 0x8bae00 / 0x8c0ad0 (vector internals with an EH frame and out-of-line allocate / construct / move helpers that no probe shape reproduced), 0x90efbb / 0x90f043 / 0x90f0cb / 0x90f153 (map<int, V>::try_emplace, V non-trivially destructible of 32 and 80 bytes; Blob4 probes 0.31 similar), 0x90f21e (equal_range on a tree keyed by {int, string}, not probed). The row before: cGZDrawContextRenderToHardware 1,282 / 1,039 (LegacyCalculateUIScale 0x8b8390, 0x8baca0, 0x8bab40, 0x8bae00); nGZDrawSoftRender::cSpanRenderBase 348; cGZDrawSystem 494 / 490 (0x8c0ad0 404 B); cGZFontSys 1,288 / 952 (0x90f21e and four 135-byte siblings 0x90efbb..0x90f0cb, 0x64a7ee); cGZFont 399 (0x1af9da, 0x90a4a5, 0x90a53a); cGZFontFile 206 (0x90a0bb, 0x90afb0); RZText 458 (0x1af945, 0x1c0ab6, 0x1c3ce0, 0x1afac9) | 4.5 |
 | library instances | after lanes WJ (RL), WM (RL2) and XI, see "XI result": 5.2 KB library-shaped and left, each with the reason there: the pixel Shader sorts and equal_range 0x171ff0 / 0x170070 / 0x171880 / 0x1730c0 / 0x1732e0 (3.9 KB), Elem16 Med3 0x16c540 and sort 0x16caa0 (832 B), 0xbf99f0 269, 0x90f21e 145. cTSFloatConstants' insert(pos, n, x) 0x4dfc90 800 stays `reimplemented`, unmatched. Not library: the comparators 0x1747d0 / 0x1749b0 / 0x174920, cPixelFormatBaseT x8 (destructors reached from cPixelFormatsManagerDX's unwind funclets), the cRZMemPtrIterator slots 282 (game templates), 0x194d20 (cAABBTreeBuilder::Node's allocator-service allocate, game code) | 5.2 |
 | effects: descriptions, maps, transforms | cTSMetaParticlesDescription 1,962 / 1,828; cTSParticleEffectDescriptor 820 / 0 (vf12 0x4dc6e0, Write 0x4dca30); cITSVisualEffect 800 / 800 (0xbe86a0); cEMObjectQualityEffect 612 / 265; cTSBaseParticlesDescription 576 / 0 (0xbfc270, 0xbfb8b0); cTSEffectsMaps 568 / 344 (vf6 0xbd9a00, vf4 0xbd9b00); cTSLightEffect 450; EffectsTransform 243 | 6.0 |
@@ -242,7 +242,7 @@ filed under rendering-gfx (111 KB executed), and about 58 KB of effects under ot
 Gate references: render_object's noimage count is 2 after lane WI and lane WN (2 before each), both scenegraph's: the address 0x0
 data reference from cDisplayList::Init, the cMaterialParser adapter thunk and cShapeRefNodeImpl::RebuildMaterialBlock,
 and the cTextureHandleIterator vtable 0xe7c7f4 (cTextureManager's NewHandleIterator). Rendering's own references are
-gone. History: lane VX's count (7 left; scenegraph.md "Milestone O"): cGraphicSystemDX's
+gone. History: lane VX's count (7 left; scenegraph/milestones-n-o.md "Milestone O"): cGraphicSystemDX's
 `GameAddress<const char>` and cGZBufferStub's pieces were lane RA's; the others were foundations FA (the stopwatch
 cells), FB (the cRZOFStream vtable), FD (cVectorEvent<cVector4f>), FA (the cRZStd vtable) and the scenegraph's
 cTextureHandleIterator vtable 0xe7c7f4 (scenegraph.md "Open").
@@ -250,8 +250,7 @@ cTextureHandleIterator vtable 0xe7c7f4 (scenegraph.md "Open").
 Owned or hooked but not verified: nGZEvent's 32 B `reimplemented` (scenegraph items 0xa606d0 / 0xa633d0, filed here:
 scenegraph's); the folded slot bodies of 0xda0ca8 (not claimed: shared); cTSFloatConstants' five STL vector helpers
 0x4ded40 / 0x4dedc0 / 0x4def60 / ... (lane WJ: four are library matches, entries retired; 0x4dfc90 insert(pos, n, x) is still `reimplemented`, unmatched
-by the probes); cTSConstantsClient::vf2 0x4df450 (4 B, `mapped`: under 5 bytes, never hooked); the
-cAABBNoLeafTree<TriangleSet> deleting destructor 0x195a40 (compgeom's).
+by the probes); cTSConstantsClient::vf2 0x4df450 (4 B, `mapped`: under 5 bytes, never hooked).
 
 ### Filed here, owned elsewhere
 
@@ -260,7 +259,7 @@ cAABBNoLeafTree<TriangleSet> deleting destructor 0x195a40 (compgeom's).
 | command-parser | cTSEffectCheat 4.3 KB, cTSEffectsManagerCheat 2.6 KB (cheat commands; they call cOverlayCheat's option-spec parser, also command-parser's); the effects script commands (cMetaParticle*Command, cParticleInjectCommand, cGroupEffectCommand, cSequenceEffectCommand, ...) are filed there already |
 | compgeom (docs/subsystems/compgeom.md) | nGZCompGeom::cBoundT<cITriangleSetShape> 327, the cConvexT shape instances (~1 KB) |
 | scenegraph | the nGZEvent group's 0xa606d0 / 0xa633d0; cTSCameraEffect and nTSSG::cCameraEffectsSupport (camera, scenegraph's C rows) |
-| ui-game / sim-person | cTSScreenEffect 4.0 KB; cTSMotiveEffects 3.9 KB |
+| ui-game / sim-person | cTSMotiveEffects 3.9 KB (cTSScreenEffect is done here: lane 261204ae) |
 
 ### Lane order
 
@@ -450,6 +449,12 @@ time. E1..E14 are a chain apart from E2 / E3 (parallel after E1) and E10 / E11 (
 
 ### The effects world (lane WO, row E1; what E2 onward start from)
 
+**Effects dispatch (261212n):** The manager, resource, resource factory, collection and scene-graph extension now
+install compiler tables through their constructor hooks. The 88 former vtable-only hooks are trapped through callers;
+keep the constructor hooks enabled when checking those traps. `EffectPlacement` resets its version on copy construction,
+not on assignment. The extension forwards full state arguments even though the visual effect consumes the low byte.
+`EffectRecord_ComponentDefaults` compares the component construction loop before stream reads overwrite those defaults.
+
 **Done in E1:** EffectsTransform::ToLocal, cTSLightEffect whole, cTSEffectsMaps whole, cTSParticleEffectDescriptor whole.
 The audit row's other names: cTSMetaParticlesDescription's and cTSBaseParticlesDescription's bytes are nearly all
 standard-library shapes (27 library rows added, the unmatched left are vector and tree helpers with no game logic; lane
@@ -487,7 +492,7 @@ src/ts/CountedRef.h: fx::CountedRef<T>, the inlined cRZAutoRefCount.
 | sequence e91494 | c071d0 | . | c07310 | c07360 | c07210 | c06e80 | c07290 | . | . | c07230 | . | . |
 | water e91594 | 405100 | . | c091c0 | c091f0 | 150f10 | c08f40 | c09080 | . | . | . | . | . |
 | sound e9132c | . | . | c05410 | c05580 | 2279f0 | c051a0 | c052d0 | . | . | . | . | . |
-| screen e91618 | c09820 | . | c09e40 | c09e90 | 16db30 | c09420 | . | . | . | . | . | . |
+| screen e91618 (ours) | c09820 | . | c09e40 | c09e90 | 16db30 | c09420 | . | . | . | . | . | . |
 | camera e914fc | c08160 | . | c08530 | c08a00 | 1fc030 | c07d70 | c083b0 | c083a0 | . | . | . | . |
 | light e918dc (ours) | c0a080 | c0a120 | c06bb0 | c06bc0 | 150f10 | c05ad0 | c069e0 | c0a0e0 | . | c0a100 | . | . |
 | model e9139c | c05cf0 | c06b80 | c06bb0 | c06bc0 | 150f10 | c05ad0 | c069e0 | c06710 | . | c069c0 | . | . |
@@ -517,6 +522,18 @@ only Create 0xbfd440 hooked, and all four CreateEffects are ours).
 - Originals bugs found, not reproduced (tests avoid them): water Start with the body flag and no owner dereferences null;
   a negative splash interval loops forever. Sequence Start without restart leaves the index past the end, then reads garbage.
 - FewValues / FewOrUniform include inf, NaN and huge values: never feed them to a time step that drives a loop.
+
+**cTSScreenEffect (lane 261204ae).** Whole class in src/ts/cTSScreenEffect.h/.cpp (0x48; tables 0xe91618 / 0xe91654,
+destroyed 0xe8bd68 / 0xda2fa8), only Create 0xc09ee0 hooked. Attach builds a full-screen quad shape, binds the mode's
+material (or a per-texture copy "<material>_<texture>" added to the manager), and hangs it on a cScreenShapeRef (our
+cShapeRefNode, IsEverywhere true); it caches the first binding's "color" / "alpha" attribute indices. AddToScene runs the
+phase (loop / hold / stop), adds the node under the owner's scene once, writes colour and strength, and has the detail
+list's TS strategy redraw when the picture changed. Tests: tests/ts_screen_effect.cpp (construct; every slot through the
+vtable with Attach's results injected). Attach is `reimplemented` only: a fair test needs real shape-ref nodes on both
+sides (the original's material block, its statics, detail registration), the sg_shape_ref_node fixture, which is file-local.
+- ORIGINAL-BUG (reproduced): an empty colour list reads before the vector; a loop subtracts one length once, so a phase
+  still past 1 (a step longer than the length, a delay below -length) or NaN indexes past the colours. Tests keep steps in
+  range (`Within`, not FewOrUniform). Attach uses a failed material clone unchecked.
 
 **The owner** Attach gets is the cTSEffectsManager (checked 2026-11-05, lane XD; the earlier note said cTSVisualEffect's +4 face):
 slot 23 (+0x5c, 0x238f10, a folded getter of +0x84) gives the kind (2 and 3 set flags in 0xbe9150), slot 26 (+0x68, 0xbc9e10)
@@ -594,7 +611,7 @@ unhookable), 0x824624, 0xa39700 NodeTransformChanged. Uncalled: 0xbb5270 (base d
 **The test.** tests/ts_particles_effect.cpp has the world every row after this one uses: read its header. Particles_Effect_Frame
 already runs the game's 0xbb6830 on our object for 32 frames, so everything E5 and E6 write is running there today, game
 code against our layout. Its comparison is the frame-by-frame whole-object fingerprint; new tests add to it rather than
-replace it. When a replacement lands, stand the callee in on both sides (docs/lane/test.md) only where it receives no
+replace it. When a replacement lands, stand the callee in on both sides (docs/lane/test/fixtures.md, "Stand-ins over code") only where it receives no
 object of our side; these all receive our effect, so **their test calls the original and ours for real**, one side each,
 with the same seed. Move the world (lines 84..690: ResetWorld, the fakes, the fingerprint) to a tests/ts_particles_world.h
 before adding a second test file. Slots takes about 50 s at 600 seeds, Frame a few seconds.
@@ -620,8 +637,7 @@ before adding a second test file. Slots takes about 50 s at 600 seeds, Frame a f
 - The mask at 0x107dda8 (8 bytes, the integrator choice) is in .data, never written: read through GameAddress, the harness has it.
 - `in_ECX` is not always the effect: see the owners under Filing. Check before writing a member.
 
-**cTSEffectsParser's set +0x278.** `EffectsBlob56Less` is a placeholder: only clear and destroy are ours, the game's
-cEffectRemapCommand 0xbce130 inserts with its own comparator. Whoever replaces that command takes the real one from it.
+**cTSEffectsParser's set +0x278.** Resolved in lane 261225s (`cEffectRemapCommand` 0xbce130): keyed by the remapped name comparator in `cTSEffectsParserCommands.cpp`.
 
 **E5 landed (lane WV).** All of it hooked and `verified` (RandomInBox and RandomInEllipsoid by byte match, the rest by difftest and
 mutants; the mutant counts are in db/status/cTSParticlesEffect.jsonl). What the recipe below missed, for E6 and later work:
@@ -2088,3 +2104,4 @@ large (lot runs several GB): delete after use. Our own device log (`devlog.py`) 
 - Shaders (NR): mutant #27 (AddFragment AddRefs the made name on a duplicate) invisible: the harness cannot count our side's cRZString temporaries; RawSlot<27> in tests/gz_dx_shaders.cpp waits on NQ's graphic-system slot fact; STL in 0x16f520..0x173950 is a stlprobe candidate. 0x176e40 (32 B, releases and nulls the shader programs manager's fragment linker i at +4+i*4; only caller cGraphicSystemDX::OnEvent): make it a cShaderProgramsManagerDX member (layout guarded by a static_assert in src/gz/cGraphicSystemDX.cpp), then drop it from original_calls.
 - Fonts: standalone engine is FreeType behind a T2K-shaped shim (decision 2026-10-27; plan R6; lane after cGZFont is complete; OC). Shim gaps (OJ): no embedded bitmaps (sbits), grey bitmaps from FreeType's smooth rasteriser (~1/4 of grey pixels differ by a level), LetterGothic section sign advance off by 1 px at 60/70 px (v35 hinting); visual check needs a visible run (ask the user). ScaleUnits mutants 'num > 0x8000' and 'no even reduction' survive (equivalent below ppem 512): add ppem 512+ cases to tests/font_fusion.cpp. OF: BreakLine's space fix-up survivor ("a cluster swallows its trailing spaces") has no confirming input: build one when the Thai shaper lane runs; GZFont_Text skips wrapping ops (5-12) on double-byte code pages (original hangs/overreads): wrapping in 932/936/949/950 untested.
 - 0xaa8990 (cShaderDynamicRectPreRenderStrategy, listed as cIShaderComponent slot 8 Init) returns lea eax,[ebx+0x10] and ends ret 8 while cIShaderComponent::Init is ret 0x10: the class's slot 8 is probably another interface's (TU, 2026-11-02); settle when a lane takes the strategy class.
+- **Lane 261203n:** cTSCompDescriptions stream calls are typed (`cIGZIStream` / `cIGZOStream` helpers in `fxdesc`; GetMasked became GetFlags(stream, bits)). The last `OriginalFunction` (cTSScreenEffect::Create 0xc09ee0) went with lane 261204ae; every CreateEffect is ours. Narrowed on purpose: the original's masked reads (flags, camera table byte, screen mode) read into a temporary that starts as a stack address, so a failing read leaves address bits; ours start at 0 and no caller relies on the difference, so `tests/ts_comp_description.cpp` tapes never fail those reads.

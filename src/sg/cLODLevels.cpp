@@ -3,114 +3,75 @@
 
 #include "game/game.h"
 #include "game/owned.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "misc/SmallVirtuals.h" // cBranchNodesIIDFilter's vtable 0xe7cf54
+#include "misc/SmallVirtuals.h" // nRZSceneGraph::cBranchNodesIIDFilter
 #include "gz/CommandParser.h"
+#include "gz/cArguments.h"
 #include "gz/cBaseParser.h"
 #include "gz/cFileParser.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
 #include "gz/cIGZMessage2Standard.h"
-#include "gz/cGZPropertySet.h"  // gzany:: the value vtables
+#include "gz/cGZAny.h"
+#include "gz/cGZPropertyManager.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
+#include "sg/cCompositionTreeNode.h"
 #include "sg/cSceneGraphSystem.h"
+#include "sg/cShape.h"
+#include "sg/cShapeRefNode.h"
 #include "sg/cSkinExtension.h"
 
 #include <algorithm>
 #include <cstring>
 #include <new>
 
-// The table's own tables (owned statics: the image's in the hooked game, cLODLevelsTable::kOwn* in an image-free build).
-TS2_OWNED_STATIC(const OwnedVTable, e767b8);  // kVTable
-TS2_OWNED_STATIC(const OwnedVTable, e767d0);  // kUnknownVTable
-TS2_OWNED_STATIC(const OwnedVTable, e767e0);  // kParserVTable
-TS2_OWNED_STATIC(const int32_t, e768ac)[3];   // kVbTable
-TS2_OWNED_STATIC(const int32_t, e768b8)[2];   // kParserFaceVbTable
+// The command's vtable and name (owned statics: the image's in the hooked game, ours in an image-free build).
 TS2_OWNED_STATIC(const OwnedVTable, e76914);  // cLODCommand::kVTable (ours: cLODLevelsTables.cpp)
 TS2_OWNED_STATIC(const char, e6f73c)[];       // cLODCommand::kName, "LOD"
 
+// The compiler's constructor for the hook table.
+#pragma comment(linker, "/alternatename:_AN_cLODLevelsTable_Constructor=??0cLODLevelsTable@nGZSceneGraph@@QAE@XZ")
+
 namespace nGZSceneGraph {
-
-using nGZCommandParser::cBaseParser;
-
-namespace {
-
-// The cIGZUnknown slots of a face.
-cIGZUnknown *Unknown(void *face) { return static_cast<cIGZUnknown *>(face); }
-
-// The argument list's slots the command uses (cIArguments: 15 prepares, 11 gives `count` argument texts).
-using ArgsVoidFn = void(__thiscall *)(void *);
-using ArgsGetFn = const char *const *(__thiscall *)(void *, uint32_t);
-using EvalIntFn = int32_t(__thiscall *)(void *, const char *); // cIBaseParser slot 32
-using RegisterCommandFn = void(__thiscall *)(void *, void *);  // cIBaseParser slot 4
-using ParserShutdownFn = bool(__thiscall *)(void *);           // cIBaseParser slot 1
-
-} // namespace
 
 // ---- cLODLevelsTable -------------------------------------------------------------------------------------------------
 
-cLODLevelsTable *cLODLevelsTable::Construct(uint32_t mostDerived)
-{
-    if (mostDerived) {
-        *reinterpret_cast<const void **>(mBase + 8) = ts2_rva_e768ac;
-        mParserFaceVbTable = ts2_rva_e768b8;
-        mUnknownFaceVTable = &ts2_rva_d9b428;
-        mParserFaceVTable = &ts2_rva_db574c;
-        // cIBaseParser's view of its cIGZUnknown, through the face's own vbptr.
-        char *const faceVbptr = reinterpret_cast<char *>(&mParserFaceVbTable);
-        *reinterpret_cast<const void **>(faceVbptr + mParserFaceVbTable[1]) = &ts2_rva_db581c;
-    }
-    Parser()->Construct(0);
-    *reinterpret_cast<const void **>(mBase) = &ts2_rva_e767b8;
-    *static_cast<const void **>(UnknownFace()) = &ts2_rva_e767d0;
-    *static_cast<const void **>(ParserFace()) = &ts2_rva_e767e0;
-    *reinterpret_cast<int32_t *>(static_cast<char *>(UnknownFace()) - 4) = 0;
-    *reinterpret_cast<int32_t *>(static_cast<char *>(ParserFace()) - 4) = 0;
-    ::new (&mLevels) std::vector<LODLevel>();
-    return this;
-}
+cLODLevelsTable::cLODLevelsTable() = default;
 
 void *__cdecl cLODLevelsTable::Create()
 {
     void *const memory = ::operator new(kSize);
-    cLODLevelsTable *const table = memory ? static_cast<cLODLevelsTable *>(memory)->Construct(1) : nullptr;
-    return table ? table->UnknownFace() : nullptr;
-}
-
-cLODLevelsTable *cLODLevelsTable::DeletingDestructor(uint32_t flags)
-{
-    mLevels.~vector();
-    Parser()->Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    cLODLevelsTable *const table = memory ? ::new (memory) cLODLevelsTable : nullptr;
+    return table ? static_cast<cIGZUnknown *>(table) : nullptr;
 }
 
 bool cLODLevelsTable::Initialise(uint8_t caseSensitive)
 {
-    Parser()->Initialise(caseSensitive);
-    void *const memory = ::operator new(sizeof(nGZCommandParser::cCommandT));
-    nGZCommandParser::cCommand *command = nullptr;
+    cBaseParser::Initialise(caseSensitive); // the result is not looked at
+    // The command as the original makes it: operator new, cCommand's constructor, the command's vtable, registered with
+    // the parser (null when new gave none).
+    void *const memory = ::operator new(sizeof(cLODCommand));
     if (memory) {
-        command = static_cast<nGZCommandParser::cCommand *>(memory)->Construct();
+        // Hook-compatible cLODCommand object: construct base cCommand and stamp the game's cLODCommand vtable
+        // (0xe76914) so unreplaced parser/command dispatch sees the expected vtable.
+        static_cast<nGZCommandParser::cCommand *>(memory)->Construct();
         *static_cast<const void **>(memory) = &ts2_rva_e76914;
     }
-    VirtualCall<RegisterCommandFn, 4>(ParserFace(), static_cast<void *>(command));
+    RegisterCommand(memory);
     return true;
 }
 
 bool cLODLevelsTable::Shutdown()
 {
-    Parser()->Shutdown();
+    cBaseParser::Shutdown(); // the result is not looked at
     mLevels.clear();
     return true;
 }
 
 void cLODLevelsTable::Reset()
 {
-    Parser()->Reset();
+    cBaseParser::Reset();
     mLevels.clear();
 }
 
@@ -118,35 +79,15 @@ void cLODLevelsTable::Reset()
 
 void cLODCommand::Execute(nGZCommandParser::cIArguments *args)
 {
-    VirtualCall<ArgsVoidFn, 15>(args);
-    const char *const *const argv = VirtualCall<ArgsGetFn, 11>(args, 2u);
-    const int32_t size = VirtualCall<EvalIntFn, 32>(mTable->ParserFace(), argv[1]);
-    const int32_t level = VirtualCall<EvalIntFn, 32>(mTable->ParserFace(), argv[0]);
-    mTable->mLevels.push_back(LODLevel{size, std::min(level, cLODLevelsTable::kLevelLimit)});
+    args->CheckSwitchesUsed();
+    const char *const *const argv = args->PositionalExactly(2);
+    cLODLevelsTable *const table = State();
+    const int32_t size = table->EvalInt(argv[1]);
+    const int32_t level = table->EvalInt(argv[0]);
+    table->mLevels.push_back(LODLevel{size, std::min(level, cLODLevelsTable::kLevelLimit)});
 }
 
 const char *cLODCommand::GetName() const { return ts2_rva_e6f73c; }
-
-// ---- the table's hook entries --------------------------------------------------------------------------------------
-
-cLODLevelsTable *__fastcall cLODLevelsTableAdapters::Construct(cLODLevelsTable *self, void *, uint32_t mostDerived)
-{
-    return self->Construct(mostDerived);
-}
-cLODLevelsTable *__fastcall cLODLevelsTableAdapters::DeletingDestructor(cLODLevelsTable *self, void *, uint32_t flags)
-{
-    return self->DeletingDestructor(flags);
-}
-bool __fastcall cLODLevelsTableAdapters::Initialise(void *face, void *, uint8_t caseSensitive)
-{
-    return cLODLevelsTable::FromParserFace(face)->Initialise(caseSensitive);
-}
-bool __fastcall cLODLevelsTableAdapters::Shutdown(void *face, void *) { return cLODLevelsTable::FromParserFace(face)->Shutdown(); }
-void __fastcall cLODLevelsTableAdapters::Reset(void *face, void *) { cLODLevelsTable::FromParserFace(face)->Reset(); }
-void __fastcall cLODLevelsTableAdapters::NoOp(void *, void *) {}
-int32_t __fastcall cLODLevelsTableAdapters::GetVersion(void *face, void *) { return cBaseParser::FromParserFace(face)->mVersion; }
-void __fastcall cLODLevelsTableAdapters::Execute(cLODCommand *self, void *, nGZCommandParser::cIArguments *args) { self->Execute(args); }
-const char *__fastcall cLODLevelsTableAdapters::GetName(cLODCommand *self, void *) { return self->GetName(); }
 
 // ---- cLODLevelsStore -----------------------------------------------------------------------------------------------
 
@@ -163,20 +104,10 @@ constexpr uint32_t kExtensionNodeIid = 0x7d14eb66; // the nodes the second walk 
 ScopedRef Settings()
 {
     ScopedRef settings{nullptr};
-    if (void *const framework = GetServiceObject())
-        static_cast<cIGZFrameWork *>(framework)->GetSystemService(kSettingsClass, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kSettingsClass, kSettingsIid, &settings.mObject);
     return settings;
 }
-
-// The settings service's typed default values (cAnyBoolean, cAnyUint32): the destructor stores the base's vtable.
-template <class T> struct AnyValue {
-    const void *mVTable;
-    T mValue;
-    AnyValue(const void *vtable, T value) : mVTable(vtable), mValue(value) {}
-    AnyValue(const AnyValue &) = delete;
-    AnyValue &operator=(const AnyValue &) = delete;
-    ~AnyValue() { *static_cast<const void *volatile *>(&mVTable) = gzany::AnyVTable(); }
-};
 
 // The three counted iterators a range is made of (the cursor, the begin, the end), released end first.
 struct NodeRange {
@@ -196,40 +127,13 @@ struct NodeRange {
 };
 static_assert(sizeof(NodeRange) == sizeof(cSceneNodeRange), "NodeRange: a cSceneNodeRange");
 
-// The filter by interface id a node's child range (slot 44) takes: an nRZSceneGraph::cBranchNodesIIDFilter (vtable
-// 0xe7cf54, built inline: 0xaea7a0 / 0xaea7e0).
-struct TypeFilter {
-    const void *mVTable;
-    uint32_t mIid;
-    explicit TypeFilter(uint32_t iid) : mVTable(&ts2_rva_e7cf54), mIid(iid) {}
-    TypeFilter(const TypeFilter &) = delete;
-    TypeFilter &operator=(const TypeFilter &) = delete;
-    ~TypeFilter() { *static_cast<const void *volatile *>(&mVTable) = &ts2_rva_e7cf54; }
-};
-
-// What a shape node's slot 93 fills: a cursor and an end three words apart (the middle word unused here; not released).
-struct ChildList {
-    void **mCursor;
-    void *mMiddle;
-    void **mEnd;
-};
-
-// 0xaea060 (ours, src/sg/cSkinExtension.cpp): a node's skin extension after `previous` (its first when null). The walk's
-// node pointers are the nodes' cIObjectGraphNode faces (the search is their slot 24).
-void *NextExtension(void *node, void *previous)
-{
-    return NextSkinExtension(static_cast<cIObjectGraphNode *>(node), static_cast<cISkinExtension *>(previous));
-}
-
-void ReleaseTable(cLODLevelsTable *table) { Unknown(table->UnknownFace())->Release(); }
-
 } // namespace
 
 cILODLevelsStore *__cdecl cLODLevelsStore::Create() { return new (std::nothrow) cLODLevelsStore; }
 
 cLODLevelsStore::~cLODLevelsStore()
 {
-    if (mTable) ReleaseTable(mTable);
+    if (mTable) mTable->Release();
     if (mFileParser) mFileParser->Release();
 }
 
@@ -257,29 +161,30 @@ cIGZMessageTarget2 *cLODLevelsStore::GetMessageTarget2() { return this; }
 bool cLODLevelsStore::Init()
 {
     ScopedRef settings = Settings();
+    auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject);
     cIGZMessageTarget2 *const target = this;
     {
         GZServiceString key("useLODs");
-        AnyValue<bool> value(gzany::BooleanVTable(), false);
+        gz::AnyBoolean value{false};
         // ORIGINAL-BUG: the settings service is used without a null check.
-        RawSlot<4>(settings.mObject, target, kUseLODsSetting, &key, &value);
+        manager->AddNotification(target, kUseLODsSetting, &key, &value);
     }
     {
         GZServiceString key("lodOverride");
-        AnyValue<uint32_t> value(gzany::Uint32VTable(), 0);
-        RawSlot<4>(settings.mObject, target, kOverrideSetting, &key, &value);
+        gz::AnyUint32 value{0};
+        manager->AddNotification(target, kOverrideSetting, &key, &value);
     }
 
     void *const memory = ::operator new(cLODLevelsTable::kSize);
-    cLODLevelsTable *const table = memory ? static_cast<cLODLevelsTable *>(memory)->Construct(1) : nullptr;
+    cLODLevelsTable *const table = memory ? ::new (memory) cLODLevelsTable : nullptr;
     if (table != mTable) {
         cLODLevelsTable *const old = mTable;
-        if (table) Unknown(table->UnknownFace())->AddRef();
+        if (table) table->AddRef();
         mTable = table;
-        if (old) ReleaseTable(old);
+        if (old) old->Release();
     }
 
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (nGZCommandParser::cIFileParser *const old = mFileParser) {
         mFileParser = nullptr;
         old->Release();
@@ -287,7 +192,7 @@ bool cLODLevelsStore::Init()
     com->GetClassObject(nGZCommandParser::cFileParser::kClassId, nGZCommandParser::cFileParser::kInterfaceId,
                         reinterpret_cast<void **>(&mFileParser));
     mFileParser->Init(); // no null check in the original
-    mFileParser->SetParser(mTable ? static_cast<nGZCommandParser::cIBaseParser *>(mTable->ParserFace()) : nullptr, 1);
+    mFileParser->SetParser(static_cast<nGZCommandParser::cIBaseParser *>(mTable), 1);
     settings.ReleaseObject();
     return true;
 }
@@ -302,21 +207,22 @@ bool cLODLevelsStore::Shutdown()
         }
     }
     if (mTable) {
-        VirtualCall<ParserShutdownFn, 1>(mTable->ParserFace());
+        mTable->Shutdown();
         if (cLODLevelsTable *const table = mTable) {
             mTable = nullptr;
-            ReleaseTable(table);
+            table->Release();
         }
     }
     ScopedRef settings = Settings();
+    auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject);
     cIGZMessageTarget2 *const target = this;
     {
         GZServiceString key("useLODs");
-        RawSlot<5>(settings.mObject, target, kUseLODsSetting, &key);
+        manager->RemoveNotification(target, kUseLODsSetting, &key);
     }
     {
         GZServiceString key("lodOverride");
-        RawSlot<5>(settings.mObject, target, kOverrideSetting, &key);
+        manager->RemoveNotification(target, kOverrideSetting, &key);
     }
     settings.ReleaseObject();
     return true;
@@ -352,6 +258,7 @@ int32_t cLODLevelsStore::GetLevel(float width, float height)
     const LODLevel *const found =
         std::lower_bound(first, last, key, [](const LODLevel &level, int32_t k) { return level.size < k; });
     // ORIGINAL-BUG: past the largest size the last row answers; with no rows that reads the word before the storage.
+    // Callers are expected to guard with IsEnabled(), which requires !mTable->mLevels.empty().
     if (found == last) return last[-1].level;
     return found->level;
 }
@@ -363,8 +270,8 @@ int32_t cLODLevelsStore::GetOverride() { return mOverride; }
 void cLODLevelsStore::Refresh()
 {
     ScopedRef service{nullptr};
-    if (void *const framework = GetServiceObject())
-        static_cast<cIGZFrameWork *>(framework)->GetSystemService(kSceneGraphService, cISceneGraphSystem::kIid, &service.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kSceneGraphService, cISceneGraphSystem::kIid, &service.mObject);
     void *const system = service.mObject;
     service.ReleaseObject(); // the framework keeps the system alive
     if (!system) return;
@@ -373,26 +280,29 @@ void cLODLevelsStore::Refresh()
     *reinterpret_cast<cSceneNodeRange *>(&nodes) = static_cast<cISceneGraphSystem *>(system)->GetSceneNodes();
     while (!nodes.AtEnd()) {
         {
-            TypeFilter filter(kShapeNodeIid);
+            nRZSceneGraph::cBranchNodesIIDFilter filter(kShapeNodeIid);
             NodeRange children;
-            RawSlot<44>(nodes.mCursor->Get(), &children, 0u, &filter); // the node's children of that interface
+            static_cast<cICompositionTreeNode *>(nodes.mCursor->Get())->MakeIterator44(&children, 0u, &filter);
             while (!children.AtEnd()) {
-                ChildList list;
-                RawSlot<93>(children.mCursor->Get(), &list);
-                for (; list.mCursor != list.mEnd; ++list.mCursor) RawSlot<44>(*list.mCursor);
+                const cShapeRange list =
+                    static_cast<cIShapeRefNode *>(static_cast<cICompositionTreeNode *>(children.mCursor->Get()))->GetShapes();
+                for (cIShape **it = list.mFirst; it != list.mEnd; ++it) (*it)->UpdateLods();
                 children.mCursor->Next();
             }
         }
         {
-            TypeFilter filter(kExtensionNodeIid);
+            nRZSceneGraph::cBranchNodesIIDFilter filter(kExtensionNodeIid);
             NodeRange children;
-            RawSlot<44>(nodes.mCursor->Get(), &children, 0u, &filter);
+            static_cast<cICompositionTreeNode *>(nodes.mCursor->Get())->MakeIterator44(&children, 0u, &filter);
             while (!children.AtEnd()) {
-                for (void *extension = NextExtension(children.mCursor->Get(), nullptr); extension;
-                     extension = NextExtension(children.mCursor->Get(), extension)) {
-                    const uint32_t count = RawSlot<15>(extension);
+                for (cISkinExtension *extension =
+                         NextSkinExtension(static_cast<cIObjectGraphNode *>(children.mCursor->Get()), nullptr);
+                     extension;
+                     extension = NextSkinExtension(static_cast<cIObjectGraphNode *>(children.mCursor->Get()), extension)) {
+                    const uint32_t count = extension->GetPairCount();
                     for (uint32_t i = 0; i < count; ++i)
-                        if (void *const item = reinterpret_cast<void *>(RawSlot<5>(extension, i))) RawSlot<44>(item);
+                        if (cIGZUnknown *const item = extension->GetPairSecond(i))
+                            static_cast<cIShape *>(item)->UpdateLods();
                 }
                 children.mCursor->Next();
             }

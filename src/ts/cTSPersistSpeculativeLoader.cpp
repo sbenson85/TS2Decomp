@@ -1,12 +1,14 @@
 #include "ts/cTSPersistSpeculativeLoader.h"
 
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "gz/cGZPersistDBSerialRecord.h"
+#include "ts/cPreloadedRecord.h"
+#include "ts/cTSCommonSystem.h"
+#include "ts/cTSPersistSystem.h"
 #include "rz/RZAutoRef.h"
 #include "rz/RZMemory.h"
-#include "rz/TrivialAccessors.h"
 #include "rz/cRZLock.h"
 #include "rz/cRZFastCompression3.h"
 #include "simantics/ServiceRefVector.h"
@@ -16,27 +18,28 @@
 #include <ctime>
 
 #include <new>
+#include "ifaces/cIGZFrameWork.h"
+#include "ifaces/cIGZPersistResourceManager.h"
+#include "ifaces/cITSPersistSpeculativeLoader.h"
+#include "ifaces/cGZDBSegmentPackedFile.h"
+#include "ifaces/cGZPersistDBRecord.h"
+#include "ifaces/cGZPersistDBSegment.h"
+#include "ifaces/cGZPersistDBSerialRecord.h"
+#include "ifaces/cIGZDBSegmentPackedFile.h"
+#include "ifaces/cIGZPersistDBSegment.h"
+#include "ifaces/cIGZCriticalSection.h"
+#include "ifaces/cIGZPersistDBRecord.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cIGZThreadSignal.h"
+#include "ifaces/cIGZPersistDBSerialRecord.h"
+#include "ifaces/cIGZPersistResourceFactory.h"
+#include "ifaces/cIGZThread.h"
 
 namespace {
 
 using Key = cGZPersistResourceKey;
 using Request = SpecLoaderRequest;
-
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using QueryInterfaceFn = bool(__thiscall *)(void *, uint32_t, void **);
-using CallFn = void(__thiscall *)(void *);
-using LockFn = int32_t(__thiscall *)(void *);
-
-// A virtual call with a real narrow (bool) result: MSVC then loads the slot into a register before the call, as the
-// original does.
-template <int N, class R, class... A> struct NarrowSlot : vtable_detail::Pad<N> {
-    virtual R __thiscall call(A...) = 0;
-};
-
-template <int N, class... A> inline bool NarrowCall(void *object, A... args)
-{
-    return static_cast<NarrowSlot<N, bool, A...> *>(object)->call(args...);
-}
+constexpr int32_t kStopwatchModeMilliseconds = 4;
 
 // A key compare is always field by field: type, group, instance, resource.
 inline bool KeyEquals(const Key &a, const Key &b)
@@ -49,7 +52,7 @@ struct CountedRef {
     void *object = nullptr;
     ~CountedRef()
     {
-        if (object) VirtualCall<AddRefFn, 2>(object);
+        if (object) As<::cIGZUnknown>(object)->Release();
     }
 };
 
@@ -57,8 +60,8 @@ struct CountedRef {
 void Abandon(const SpecLoaderObjectRef &ref)
 {
     CountedRef holder;
-    if (ref.mObject && NarrowCall<0>(ref.mObject, SpecLoader::kDBRecordIid, &holder.object))
-        VirtualCall<CallFn, 6>(holder.object);
+    if (ref.mObject && As<::cIGZUnknown>(ref.mObject)->QueryInterface(SpecLoader::kDBRecordIid, &holder.object))
+        As<ifaces::cGZPersistDBRecord>(holder.object)->Close();
 }
 
 // The resource manager, held as the original's RZAutoRef local: released with RZAutoRef::ReleaseObject (0x1466e0).
@@ -68,9 +71,11 @@ struct ResourceManagerHolder {
 
     ResourceManagerHolder()
     {
-        if (void *service = GetServiceObject())
-            VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(
-                service, SpecLoader::kServiceId, SpecLoader::kResourceManagerIid, &ref.mObject);
+        if (cIGZFrameWork *service = RZFramework()) {
+            void *raw = nullptr;
+            service->GetSystemService(SpecLoader::kServiceId, SpecLoader::kResourceManagerIid, &raw);
+            ref.mObject = static_cast<::cIGZUnknown *>(raw);
+        }
     }
     ~ResourceManagerHolder() { ref.ReleaseObject(); }
     void *Get() const { return ref.mObject; }
@@ -78,17 +83,12 @@ struct ResourceManagerHolder {
     ResourceManagerHolder &operator=(const ResourceManagerHolder &) = delete;
 };
 
-using HasKeyFn = bool(__thiscall *)(void *, const Key *);
-using GetUint32Fn = bool(__thiscall *)(void *, uint32_t *);
-using GetPositionFn = uint32_t(__thiscall *)(void *);
-using SetPositionFn = void(__thiscall *)(void *, uint32_t);
-
 // Releases the object a holder has and clears the holder first: `if (p) { field = 0; p->Release(); }`.
 inline void ResetHolder(void *&field)
 {
     if (void *old = field) {
         field = nullptr;
-        VirtualCall<AddRefFn, 2>(old);
+        As<::cIGZUnknown>(old)->Release();
     }
 }
 
@@ -96,52 +96,14 @@ inline void ResetHolder(void *&field)
 inline void AssignObject(SpecLoaderObjectRef &target, void *p)
 {
     if (p != target.mObject) {
-        if (p) VirtualCall<AddRefFn, 1>(p);
+        if (p) As<::cIGZUnknown>(p)->AddRef();
         void *old = target.mObject;
         target.mObject = p;
-        if (old) VirtualCall<AddRefFn, 2>(old);
+        if (old) As<ifaces::cIGZPersistDBRecord>(old)->Release();
     }
 }
 
-// cPreloadedRecord (another class, anonymous namespace in the game, 0x58 bytes): a DB serial record whose bytes were read
-// raw (possibly compressed) by the worker thread. Only what the loader touches; its base is constructed by the original
-// our cGZPersistDBSerialRecord::Construct (0x99b7c0). Its face at +4 is what a request's object holds.
-class PreloadedRecord {
-public:
-    explicit PreloadedRecord(const Key &key)
-    {
-        reinterpret_cast<cGZPersistDBSerialRecord *>(this)->Construct(&key, nullptr, 1);
-        mVTable = GameAddress(0xda6f2c);
-        mVTable4 = GameAddress(0xda7028);
-        mVTable20 = GameAddress(0xda7080);
-        mVTable30 = GameAddress(0xda70e4);
-        mField44 = 0;
-        mData = nullptr;
-        mSize = 0;
-        mFlags54 = 0;
-    }
-
-    const void *mVTable;     // +0x00
-    const void *mVTable4;    // +0x04
-    uint8_t mBase8[0x18];    // +0x08 (the base class's)
-    const void *mVTable20;   // +0x20
-    uint8_t mBase24[0xc];    // +0x24
-    const void *mVTable30;   // +0x30
-    uint8_t mBase34[0x10];   // +0x34
-    uint32_t mField44;       // +0x44
-    void *mData;             // +0x48 the raw bytes (RZMemory::Malloc)
-    uint32_t mSize;          // +0x4c
-    uint32_t mField50;       // +0x50 the segment's slot 21 answer for the key (the uncompressed size, per Update's use)
-    union {
-        uint16_t mFlags54;       // +0x54 cleared as one word
-        struct {
-            uint8_t mByte54;     // +0x54 unused
-            uint8_t mCompressed; // +0x55 1 when the bytes are compressed (the packed segment's slot 41)
-        };
-    };
-    uint8_t mPad56[2];
-};
-static_assert(sizeof(PreloadedRecord) == SpecLoader::kPreloadedRecordSize, "cPreloadedRecord size");
+static_assert(sizeof(cPreloadedRecord) == SpecLoader::kPreloadedRecordSize, "cPreloadedRecord size");
 
 } // namespace
 
@@ -235,41 +197,54 @@ bool cTSPersistSpeculativeLoaderQueue::Insert(const SpecLoaderRequest &request)
     return inserted;
 }
 
+cTSPersistSpeculativeLoaderQueue::~cTSPersistSpeculativeLoaderQueue() noexcept
+{
+    Clear();
+}
+
 // 0x1f7710 (slot 0)
 cTSPersistSpeculativeLoaderQueue *cTSPersistSpeculativeLoaderQueue::DeletingDestructor(uint32_t flags) noexcept
 {
-    mVTable = GameAddress(kVTable);
-    Clear();
-    mList.~SpecLoaderList();
+    this->cTSPersistSpeculativeLoaderQueue::~cTSPersistSpeculativeLoaderQueue();
     if (flags & 1) ::operator delete(this, sizeof(*this));
     return this;
+}
+
+cTSPersistSpeculativeLoaderPool::~cTSPersistSpeculativeLoaderPool()
+{
+    mList.clear();
 }
 
 // 0x1f76b0 (slot 0)
 cTSPersistSpeculativeLoaderPool *cTSPersistSpeculativeLoaderPool::DeletingDestructor(uint32_t flags)
 {
-    mVTable = GameAddress(kVTable);
-    mList.clear();
-    mList.~SpecLoaderList();
+    this->cTSPersistSpeculativeLoaderPool::~cTSPersistSpeculativeLoaderPool();
     if (flags & 1) ::operator delete(this, sizeof(*this));
     return this;
 }
 
 // ---- Layers ----
 
+cTSPersistSpeculativeLoaderLayer::~cTSPersistSpeculativeLoaderLayer() = default;
+
 // 0x1f7600 (slot 0)
 cTSPersistSpeculativeLoaderLayer *cTSPersistSpeculativeLoaderLayer::DeletingDestructor(uint32_t flags)
 {
-    mVTable = GameAddress(kVTable);
+    this->cTSPersistSpeculativeLoaderLayer::~cTSPersistSpeculativeLoaderLayer();
     if (flags & 1) ::operator delete(this, sizeof(*this));
     return this;
 }
 
-// 0x1f7690 (slot 0; lane IG): the physical layer's destructor (0x1f7370, still the original's: three queues, the lock
-// and the signal, whose destructor closes the event through an import), then the free.
+// 0x1f7370: the physical layer's destructor (three queues, the lock, the signal, then the base layer).
+void cTSPersistSpeculativeLoaderPhysicalLayer::Destruct()
+{
+    this->cTSPersistSpeculativeLoaderPhysicalLayer::~cTSPersistSpeculativeLoaderPhysicalLayer();
+}
+
+// 0x1f7690 (slot 0): the physical layer's destructor, then the free.
 cTSPersistSpeculativeLoaderPhysicalLayer *cTSPersistSpeculativeLoaderPhysicalLayer::DeletingDestructor(uint32_t flags)
 {
-    OriginalFunction<void(__thiscall *)(cTSPersistSpeculativeLoaderPhysicalLayer *), 0x1f7370>()(this);
+    this->cTSPersistSpeculativeLoaderPhysicalLayer::~cTSPersistSpeculativeLoaderPhysicalLayer();
     if (flags & 1) ::operator delete(this, sizeof(*this));
     return this;
 }
@@ -277,10 +252,7 @@ cTSPersistSpeculativeLoaderPhysicalLayer *cTSPersistSpeculativeLoaderPhysicalLay
 // 0x1f7630 (slot 0; lane IG): the pool's destructor inlined (as 0x1f76b0 without the free), then the base's vtable.
 cTSPersistSpeculativeLoaderLogicalLayer *cTSPersistSpeculativeLoaderLogicalLayer::DeletingDestructor(uint32_t flags)
 {
-    mPool.mVTable = GameAddress(cTSPersistSpeculativeLoaderPool::kVTable);
-    mPool.mList.clear();
-    mPool.mList.~SpecLoaderList();
-    mVTable = GameAddress(cTSPersistSpeculativeLoaderLayer::kVTable);
+    this->cTSPersistSpeculativeLoaderLogicalLayer::~cTSPersistSpeculativeLoaderLogicalLayer();
     if (flags & 1) ::operator delete(this, sizeof(*this));
     return this;
 }
@@ -310,7 +282,7 @@ bool cTSPersistSpeculativeLoader::QueryInterface(uint32_t riid, void **out)
     case 1:
     case SpecLoader::kInterfaceId:
         *out = this;
-        VirtualCall<AddRefFn, 1>(this);
+        AddRef();
         return true;
     }
     return false;
@@ -355,7 +327,7 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::Submit(const SpecLoaderRequest &r
         return true;
     }
     bool queued = mPending.Insert(request);
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(&mSignal); // wake the worker, whatever Insert said
+    As<ifaces::cIGZThreadSignal>(&mSignal)->Signal(); // wake the worker, whatever Insert said
     return queued;
 }
 
@@ -382,29 +354,29 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::QueueReferences(SpecLoaderRequest
 {
     CountedRef stream; // the record's stream face, released through slot 2
     request.followReferences = false;
-    if (record && NarrowCall<0>(record, SpecLoader::kRecordStreamIid, &stream.object)) {
-        uint32_t savedPosition = VirtualCall<GetPositionFn, 54>(stream.object);
+    if (record && As<::cIGZUnknown>(record)->QueryInterface(SpecLoader::kRecordStreamIid, &stream.object)) {
+        auto *serial = As<ifaces::cIGZPersistDBSerialRecord>(stream.object);
+        uint32_t savedPosition = static_cast<uint32_t>(As<ifaces::cGZPersistDBSerialRecord>(stream.object)->GetPosition());
         uint32_t version = 0;
         uint32_t count;
-        if (!NarrowCall<13>(stream.object, &count)) return false;
+        if (!serial->GetFieldUint32(&count)) return false;
         if ((count & 0xffff0000) == 0xffff0000) {
             version = count & 0xffff;
-            if (!NarrowCall<13>(stream.object, &count)) return false;
+            if (!serial->GetFieldUint32(&count)) return false;
         }
         SpecLoaderRequest child;
         child.key = request.key;
         if (count != 0) {
             uint32_t index = 0;
+            // ORIGINAL-BUG: instanceHigh is only read when version >= 1; for version 0 the children's fourth key word is
+            // whatever the stack held (preserved across iterations in the original's frame).
+            uint32_t instanceHigh = 0;
             do {
                 uint32_t skipped, instance, type;
-                // ORIGINAL-BUG: instanceHigh is only read when version >= 1; for version 0 the children's fourth key word is
-                // whatever the stack held.
-#pragma warning(suppress : 4701)
-                uint32_t instanceHigh;
-                if (!NarrowCall<13>(stream.object, &skipped) ||
-                    !NarrowCall<13>(stream.object, &instance) ||
-                    (version != 0 && !NarrowCall<13>(stream.object, &instanceHigh)) ||
-                    !NarrowCall<13>(stream.object, &type))
+                if (!serial->GetFieldUint32(&skipped) ||
+                    !serial->GetFieldUint32(&instance) ||
+                    (version != 0 && !serial->GetFieldUint32(&instanceHigh)) ||
+                    !serial->GetFieldUint32(&type))
                     return false;
                 child.parentKey = cGZPersistResourceKey{};
                 if (index == count - 1) child.parentKey = request.key;
@@ -424,7 +396,7 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::QueueReferences(SpecLoaderRequest
                 request.followReferences = true;
             } while (index < count);
         }
-        VirtualCall<SetPositionFn, 55>(stream.object, savedPosition);
+        As<ifaces::cIGZPersistDBSerialRecord>(stream.object)->SeekAbsolute(savedPosition);
     }
     return true;
 }
@@ -440,13 +412,13 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::Process(uint32_t now)
     while (mPending.PopBack(request)) {
         if (request.lifetime != 0 && now >= request.time + request.lifetime) continue; // expired, not abandoned
         mCurrent = &request;
-        VirtualCall<LockFn, 2>(&mLock);
+        As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
         CountedRef segment;
-        bool loaded = NarrowCall<34>(rm.Get(), &request.key, &segment.object);
+        bool loaded = As<ifaces::cIGZPersistResourceManager>(rm.Get())->FindSegmentWithKey(&request.key, &segment.object) != 0;
         if (!loaded) {
             request.key.group = SpecLoader::kLocalGroup;
             ResetHolder(segment.object);
-            loaded = NarrowCall<34>(rm.Get(), &request.key, &segment.object);
+            loaded = As<ifaces::cIGZPersistResourceManager>(rm.Get())->FindSegmentWithKey(&request.key, &segment.object) != 0;
         }
         bool opened = false;
         CountedRef record;
@@ -454,34 +426,33 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::Process(uint32_t now)
             CountedRef packed;
             if ((!request.followReferences || request.key.type == SpecLoader::kRawTypeA ||
                  request.key.type == SpecLoader::kRawTypeB || request.key.type == SpecLoader::kRawTypeC) &&
-                NarrowCall<0>(segment.object, SpecLoader::kPackedSegmentIid, &packed.object)) {
-                PreloadedRecord *raw = new PreloadedRecord(request.key);
-                if (raw) VirtualCall<AddRefFn, 1>(raw);
-                uint32_t size = VirtualCall<uint32_t(__thiscall *)(void *, const Key *), 27>(packed.object, &request.key);
-                uint32_t field50 = VirtualCall<uint32_t(__thiscall *)(void *, const Key *), 21>(segment.object, &request.key);
-                raw->mCompressed = VirtualCall<uint8_t(__thiscall *)(void *, const Key *), 41>(packed.object, &request.key);
-                raw->mData = RZMemory::Malloc(size);
+                As<::cIGZUnknown>(segment.object)->QueryInterface(SpecLoader::kPackedSegmentIid, &packed.object)) {
+                cPreloadedRecord *raw = new cPreloadedRecord(request.key);
+                raw->AddRef();
+                auto *packedFile = As<ifaces::cIGZDBSegmentPackedFile>(packed.object);
+                uint32_t size = packedFile->GetRecordStoredSize(&request.key);
+                uint32_t uncompressedSize = As<ifaces::cIGZPersistDBSegment>(segment.object)->GetRecordSize(&request.key);
+                raw->mCompressed = packedFile->IsRecordCompressed(&request.key);
+                raw->mData = static_cast<uint8_t *>(RZMemory::Malloc(size));
                 raw->mSize = size;
-                raw->mField50 = field50;
+                raw->mUncompressedSize = uncompressedSize;
                 uint32_t readSize = size;
-                VirtualCall<uint32_t(__thiscall *)(void *, const Key *, void *, uint32_t *), 28>(packed.object, &request.key,
-                                                                                               raw->mData, &readSize);
+                packedFile->ReadRecordData(&request.key, raw->mData, &readSize);
                 if (readSize == size)
-                    AssignObject(request.object, &raw->mVTable4);
+                    AssignObject(request.object, static_cast<cGZPersistDBRecord *>(raw));
                 else
                     loaded = false;
-                VirtualCall<AddRefFn, 2>(raw);
+                raw->Release();
             } else {
                 ResetHolder(record.object);
-                loaded = NarrowCall<22>(segment.object, &request.key,
-                                                                                                   &record.object, 1);
+                loaded = As<ifaces::cIGZPersistDBSegment>(segment.object)->OpenRecord(&request.key, &record.object, 1);
                 if (loaded) {
                     AssignObject(request.object, record.object);
                     opened = true;
                 }
             }
         }
-        VirtualCall<LockFn, 1>(&mLock);
+        As<ifaces::cIGZCriticalSection>(&mLock)->Lock();
         SpecLoaderRequest *current = mCurrent;
         mCurrent = nullptr;
         bool ok = current ? loaded : false; // Shutdown or Cancel may have cleared mCurrent while unlocked
@@ -514,7 +485,7 @@ bool cTSPersistSpeculativeLoaderPhysicalLayer::Process(uint32_t now)
             it = mWaiting.mList.erase(it);
         }
     }
-    if (mPending.mList.empty() && mWaiting.mList.empty()) VirtualCall<uint32_t(__thiscall *)(void *), 6>(&mSignal);
+    if (mPending.mList.empty() && mWaiting.mList.empty()) As<ifaces::cIGZThreadSignal>(&mSignal)->Reset();
     return !mQuit;
 }
 
@@ -523,7 +494,7 @@ int __cdecl cTSPersistSpeculativeLoaderPhysicalLayer::ThreadMain(cTSPersistSpecu
 {
     if (!layer) return -1;
     do {
-        VirtualCall<uint32_t(__thiscall *)(void *, int), 3>(&layer->mSignal, -1); // wait
+        As<ifaces::cIGZThreadSignal>(&layer->mSignal)->Wait(-1); // wait
         if (layer->mQuit) break;
     } while (layer->Process(static_cast<uint32_t>(clock())));
     return 0;
@@ -559,7 +530,7 @@ bool cTSPersistSpeculativeLoaderLogicalLayer::Update(uint32_t now, uint32_t budg
 {
     if (!mPhysical) return false;
     cRZStopwatch timer;
-    timer.Construct(4);
+    timer.Construct(kStopwatchModeMilliseconds);
     timer.Start();
     int32_t count = 0;
     int32_t limit = cTSPersistSpeculativeLoader::kUpdateItemLimit;
@@ -581,23 +552,22 @@ bool cTSPersistSpeculativeLoaderLogicalLayer::Update(uint32_t now, uint32_t budg
         if (request.object.mObject) {
             CountedRef rawRecord;
             bool handled = false;
-            if (NarrowCall<0>(request.object.mObject, SpecLoader::kPreloadedRecordIid, &rawRecord.object) &&
-                static_cast<PreloadedRecord *>(rawRecord.object)->mCompressed != 0) {
-                PreloadedRecord *raw = static_cast<PreloadedRecord *>(rawRecord.object);
-                PreloadedRecord *expanded = new PreloadedRecord(request.key);
-                if (expanded) VirtualCall<AddRefFn, 1>(expanded);
-                uint32_t sourceLength = VirtualCall<uint32_t(__thiscall *)(void *), 52>(raw);
-                uint32_t size = raw->mField50;
-                void *buffer = RZMemory::Malloc(size);
+            if (As<::cIGZUnknown>(request.object.mObject)->QueryInterface(SpecLoader::kPreloadedRecordIid, &rawRecord.object) &&
+                static_cast<cPreloadedRecord *>(rawRecord.object)->mCompressed != 0) {
+                cPreloadedRecord *raw = static_cast<cPreloadedRecord *>(rawRecord.object);
+                cPreloadedRecord *expanded = new cPreloadedRecord(request.key);
+                expanded->AddRef();
+                uint32_t sourceLength = raw->GetSize();
+                uint32_t size = raw->mUncompressedSize;
+                uint8_t *buffer = static_cast<uint8_t *>(RZMemory::Malloc(size));
                 expanded->mData = buffer;
                 expanded->mSize = size;
-                expanded->mField50 = size;
+                expanded->mUncompressedSize = size;
                 cRZFastCompression3 decompressor;
-                OriginalFunction<void(__thiscall *)(void *), 0x9cc0c2>()(&decompressor);
                 uint32_t decompressedSize;
                 if (decompressor.DecompressData(raw->mData, sourceLength, expanded->mData, size, &decompressedSize) &&
                     decompressedSize == size) {
-                    AssignObject(request.object, &expanded->mVTable4);
+                    AssignObject(request.object, static_cast<cGZPersistDBRecord *>(expanded));
                     cTSPersistSpeculativeLoaderPhysicalLayer *doneOwner = mPhysical;
                     {
                         cRZLock lock(&doneOwner->mLock);
@@ -606,41 +576,44 @@ bool cTSPersistSpeculativeLoaderLogicalLayer::Update(uint32_t now, uint32_t budg
                     ++limit;
                     handled = true;
                 }
-                decompressor.Destruct();
-                VirtualCall<AddRefFn, 2>(expanded);
+                expanded->Release();
             }
             CountedRef dbRecord;
-            if (!handled && NarrowCall<0>(request.object.mObject, SpecLoader::kDBRecordIid, &dbRecord.object)) {
+            if (!handled && As<::cIGZUnknown>(request.object.mObject)->QueryInterface(SpecLoader::kDBRecordIid, &dbRecord.object)) {
                 ResourceManagerHolder rm;
                 CountedRef factory;
-                if (NarrowCall<23>(rm.Get(), &request.key, &factory.object)) {
+                auto *rmIface = As<::cIGZPersistResourceManager>(rm.Get());
+                cIGZPersistResourceFactory *rawFactory = nullptr;
+                const bool gotFactory = static_cast<uint8_t>(rmIface->FindFactoryForKey(request.key, &rawFactory)) != 0;
+                factory.object = rawFactory;
+                if (gotFactory) {
                     CountedRef resource;
-                    if (NarrowCall<3>(
-                            factory.object, dbRecord.object, SpecLoader::kPersistResourceIid, &resource.object, 0, 0)) {
-                        VirtualCall<void(__thiscall *)(void *, const Key *), 4>(resource.object, &request.key);
+                    if (As<ifaces::cIGZPersistResourceFactory>(factory.object)->CreateInstanceFromRecord(
+                            static_cast<ifaces::cIGZPersistDBRecord *>(dbRecord.object), SpecLoader::kPersistResourceIid,
+                            &resource.object, 0, 0) != 0) {
+                        As<ifaces::cIGZPersistResource>(resource.object)->SetKey(&request.key);
                         AssignObject(request.object, resource.object);
                         if (request.poolOnly || request.retain) mPool.mList.push_back(request);
-                        if (!request.poolOnly) VirtualCall<void(__thiscall *)(void *, void *), 8>(rm.Get(), resource.object);
+                        if (!request.poolOnly)
+                            As<ifaces::cIGZPersistResourceManager>(rm.Get())->CacheResource(
+                                static_cast<ifaces::cIGZPersistResource *>(resource.object));
                         if (request.followReferences) {
                             ServiceBlockVector references = {nullptr, nullptr, nullptr};
                             ScopedRef referenceService;
                             referenceService.mObject = nullptr;
-                            if (void *service = GetServiceObject())
-                                VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(
-                                    service, SpecLoader::kReferenceServiceId, SpecLoader::kReferenceServiceIid,
-                                    &referenceService.mObject);
+                            if (cIGZFrameWork *service = RZFramework())
+                                service->GetSystemService(SpecLoader::kReferenceServiceId, SpecLoader::kReferenceServiceIid, &referenceService.mObject);
                             if (referenceService.mObject &&
-                                NarrowCall<6>(
-                                    referenceService.mObject, resource.object, &references)) {
+                                As<cITSCommonSystem>(referenceService.mObject)->CollectTextureKeys(
+                                    static_cast<::cIGZUnknown *>(resource.object),
+                                    reinterpret_cast<CommonTextureKeys *>(&references))) {
                                 Key *last = static_cast<Key *>(references.mLast);
                                 for (Key *key = static_cast<Key *>(references.mFirst); key != last; ++key) {
                                     RZAutoRef persistSystem{nullptr};
-                                    if (void *service = GetServiceObject())
-                                        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(
-                                            service, SpecLoader::kServiceId, SpecLoader::kPersistSystemIid,
-                                            &persistSystem.mObject);
-                                    VirtualCall<uint32_t(__thiscall *)(void *, const Key *, uint32_t, uint32_t, uint32_t, uint32_t),
-                                                6>(persistSystem.mObject, key, 0, request.lifetime, 0, 0);
+                                    if (cIGZFrameWork *service = RZFramework())
+                                        service->GetSystemService(SpecLoader::kServiceId, SpecLoader::kPersistSystemIid, &persistSystem.mObject);
+                                    As<cITSPersistSystem>(persistSystem.mObject)->QueueResourceLoad(
+                                        reinterpret_cast<const cGZPersistResourceKey *>(key), 0, request.lifetime, 0, 0);
                                     persistSystem.ReleaseObject();
                                 }
                             }
@@ -649,7 +622,7 @@ bool cTSPersistSpeculativeLoaderLogicalLayer::Update(uint32_t now, uint32_t budg
                         }
                     }
                 }
-                VirtualCall<CallFn, 6>(dbRecord.object); // Close
+                As<ifaces::cGZPersistDBRecord>(dbRecord.object)->Close(); // Close
             }
         }
         if (timer.Elapsed() > budget) break;
@@ -661,7 +634,6 @@ bool cTSPersistSpeculativeLoaderLogicalLayer::Update(uint32_t now, uint32_t budg
         else
             it = mPool.mList.erase(it);
     }
-    acc::DoNothing(&timer, nullptr);
     return true;
 }
 
@@ -675,9 +647,9 @@ bool cTSPersistSpeculativeLoader::Init()
     mExpired = 0;
     mHits = 0;
     mLogical.mPhysical = &mPhysical;
-    NarrowCall<12>(&mThread, GameAddress<const char>(SpecLoader::kThreadNameRva));
-    VirtualCall<uint32_t(__thiscall *)(void *, int(__cdecl *)(cTSPersistSpeculativeLoaderPhysicalLayer *), void *), 2>(
-        &mThread, &cTSPersistSpeculativeLoaderPhysicalLayer::ThreadMain, &mPhysical);
+    As<ifaces::cIGZThread>(&mThread)->SetName("TSPersistSpecLoaderThread");
+    mThread.StartRoutine(reinterpret_cast<cRZThread::Routine>(&cTSPersistSpeculativeLoaderPhysicalLayer::ThreadMain),
+                         &mPhysical);
     mLogical.mOwner = this;
     return true;
 }
@@ -688,9 +660,9 @@ bool cTSPersistSpeculativeLoader::Shutdown()
     {
         cRZLock lock(&mPhysical.mLock);
         mPhysical.mQuit = true;
-        VirtualCall<uint32_t(__thiscall *)(void *), 1>(&mPhysical.mSignal);
+        As<ifaces::cIGZThreadSignal>(&mPhysical.mSignal)->Signal();
     }
-    return VirtualCall<uint32_t(__thiscall *)(void *, int), 8>(&mThread, -1) != 0;
+    return As<ifaces::cIGZThread>(&mThread)->Join(-1) != 0;
 }
 
 // 0x1f8450 (slot 5)
@@ -699,7 +671,7 @@ bool cTSPersistSpeculativeLoader::Preload(const cGZPersistResourceKey &key, bool
 {
     {
         ResourceManagerHolder rm;
-        if (NarrowCall<11>(rm.Get(), &key)) return true;
+        if (As<ifaces::cIGZPersistResourceManager>(rm.Get())->IsResourceCached(&key) != 0) return true;
     }
     SpecLoaderRequest request;
     request.key = key;
@@ -733,7 +705,7 @@ bool cTSPersistSpeculativeLoader::IsAvailable(const cGZPersistResourceKey &key)
 {
     {
         ResourceManagerHolder rm;
-        if (NarrowCall<11>(rm.Get(), &key)) return true;
+        if (As<ifaces::cIGZPersistResourceManager>(rm.Get())->IsResourceCached(&key) != 0) return true;
     }
     for (SpecLoaderRequest &pooled : mLogical.mPool.mList) {
         if (KeyEquals(pooled.key, key)) return true;
@@ -756,7 +728,7 @@ bool cTSPersistSpeculativeLoader::GetResource(const cGZPersistResourceKey &key, 
     for (auto it = mLogical.mPool.mList.begin(); it != mLogical.mPool.mList.end(); ++it) {
         if (KeyEquals(it->key, key)) {
             pooled.object = it->object.mObject;
-            VirtualCall<AddRefFn, 1>(pooled.object); // no null check
+            As<::cIGZUnknown>(pooled.object)->AddRef(); // no null check
             mLogical.mPool.mList.erase(it);
             hit = true;
             break;
@@ -766,15 +738,14 @@ bool cTSPersistSpeculativeLoader::GetResource(const cGZPersistResourceKey &key, 
     bool result;
     if (hit) {
         ++mHits;
-        result = NarrowCall<0>(pooled.object, riid, out); // no null check
+        result = As<::cIGZUnknown>(pooled.object)->QueryInterface(riid, out); // no null check
     } else {
-        if (NarrowCall<6>(this, &key))
+        if (Cancel(key))
             ++mCancelled;
         else
             ++mMisses;
         ResourceManagerHolder rm;
-        result = NarrowCall<5>(
-            rm.Get(), &key, riid, out, a4, a5);
+        result = static_cast<uint8_t>(As<ifaces::cIGZPersistResourceManager>(rm.Get())->GetPrivateResource(&key, riid, out, a4, a5)) != 0;
     }
     return result;
 }
@@ -783,7 +754,7 @@ bool cTSPersistSpeculativeLoader::GetResource(const cGZPersistResourceKey &key, 
 bool cTSPersistSpeculativeLoader::Update()
 {
     uint32_t budget = kDefaultBudget;
-    if (OriginalFunction<bool(__thiscall *)(void *), 0x1c95cf>()(&mFrameTimer)) {
+    if (mFrameTimer.IsRunning()) {
         mAverageFrameTime += (static_cast<float>(mFrameTimer.Elapsed()) - mAverageFrameTime) * 0.001f;
         budget = static_cast<uint32_t>(mAverageFrameTime * 0.2f);
         if (budget < kMinBudget)
@@ -792,7 +763,7 @@ bool cTSPersistSpeculativeLoader::Update()
             budget = kMaxBudget;
     }
     bool result = mLogical.Update(static_cast<uint32_t>(clock()), budget);
-    OriginalFunction<void(__thiscall *)(void *), 0x1c95ec>()(&mFrameTimer);
+    mFrameTimer.Restart();
     return result;
 }
 
@@ -808,3 +779,27 @@ void cTSPersistSpeculativeLoader::Clear()
     }
     mLogical.mPool.mList.clear();
 }
+
+cTSPersistSpeculativeLoader::cTSPersistSpeculativeLoader()
+    : mRefCount(0), mPhysical(), mLogical(), mThread(), mFrameTimer{},
+      mAverageFrameTime(kInitialAverageFrameTime), mHits(0), mExpired(0), mCancelled(0), mMisses(0)
+{
+    mFrameTimer.Construct(kStopwatchModeMilliseconds);
+}
+
+// 0x1f7ba0
+cTSPersistSpeculativeLoader *__cdecl cTSPersistSpeculativeLoader::Create()
+{
+    return new cTSPersistSpeculativeLoader();
+}
+
+// 0x1f7580 (slot 13)
+cTSPersistSpeculativeLoader *cTSPersistSpeculativeLoader::DeletingDestructor(uint32_t flags)
+{
+    this->cTSPersistSpeculativeLoader::~cTSPersistSpeculativeLoader();
+    if (flags & 1) ::operator delete(this, sizeof(*this));
+    return this;
+}
+
+cTSPersistSpeculativeLoaderPhysicalLayer::~cTSPersistSpeculativeLoaderPhysicalLayer() = default;
+cTSPersistSpeculativeLoader::~cTSPersistSpeculativeLoader() = default;

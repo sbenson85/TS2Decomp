@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include "gz/cIGZString.h"
+#include "gz/cIGZOStream.h"
 
 namespace nGZCommandParser {
 
 namespace {
 
-inline void Write(void *output, const char *text) { VirtualCall<void(__thiscall *)(void *, const char *), 14>(output, text); }
+inline void Write(cIGZOStream *output, const char *text) { output->SetRZCharStr(text); }
 
 constexpr const char *kCheckingVariable = ts2_rva_e7f38c; // "checking for var '"
 constexpr const char *kQuote = ts2_rva_dddf9c;            // "'"
@@ -32,14 +34,14 @@ constexpr const char *kCloseParenthesis = ts2_rva_db12b0; // ")"
 bool IsDigit(uint8_t c) { return c >= '0' && c <= '9'; }
 bool IsLetter(uint8_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
-[[noreturn]] void ThrowText(const char *text) { ThrowFormatted(text); }
+[[noreturn]] void ThrowText(const char *text) { throw cError(text); }
 
 } // namespace
 
 const char *cBaseParser::FindVariable(const char *name)
 {
     if (mTraceVariables) {
-        void *output = mOutput;
+        cIGZOStream *output = mOutput;
         Write(output, kCheckingVariable);
         Write(output, name);
         Write(output, kQuote);
@@ -80,7 +82,7 @@ const char *cBaseParser::FindVariable(const char *name)
         if (!node || node == ns->mVariables.head) continue;
         const char *value = node->value.c_str();
         if (mTraceVariables) {
-            void *output = mOutput;
+            cIGZOStream *output = mOutput;
             Write(output, kFoundValue);
             Write(output, value);
             Write(output, kQuoteNewline);
@@ -91,18 +93,18 @@ const char *cBaseParser::FindVariable(const char *name)
     return nullptr;
 }
 
-void cBaseParser::ExpandVariables(void *text, bool parenthesize)
+void cBaseParser::ExpandVariables(cIGZString *text, bool parenthesize)
 {
-    const uint32_t length = VirtualCall<uint32_t(__thiscall *)(void *), 7>(text); // Strlen
+    const uint32_t length = text->Strlen();
     if (length == 0) return;
-    const char *data = VirtualCall<const char *(__thiscall *)(void *), 5>(text); // ToChar
+    const char *data = text->ToChar();
     uint32_t dollar = static_cast<uint32_t>(std::find(data, data + length, '$') - data);
     if (dollar == length) return;
     if (length > 0x7ff) ThrowText(kBufferOverflow);
     char buffer[0x800];
     std::memcpy(buffer, data, length + 1);
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 18>(text, 0); // emptied, then rebuilt piece by piece
-    auto append = [text](const char *p, uint32_t n) { VirtualCall<void(__thiscall *)(void *, const char *, uint32_t), 20>(text, p, n); };
+    text->Resize(0); // emptied, then rebuilt piece by piece
+    auto append = [text](const char *p, uint32_t n) { text->Append(p, n); };
     auto nameChar = [](uint8_t c) { return IsLetter(c) || IsDigit(c) || c == '_' || c == ':'; };
     uint32_t pos = 0;
     do {
@@ -125,8 +127,8 @@ void cBaseParser::ExpandVariables(void *text, bool parenthesize)
             char *const cut = buffer + end;
             const char saved = *cut;
             *cut = 0;
-            const char *value = VirtualCall<const char *(__thiscall *)(void *, const char *), 27>(ParserFace(), buffer + start);
-            if (!value) ThrowFormatted(kUnknownVariable, buffer + start);
+            const char *value = FindVariable(buffer + start);
+            if (!value) throw cError(kUnknownVariable, buffer + start);
             *cut = saved;
             if (kind != '{' && parenthesize) append(kOpenParenthesis, 1);
             append(value, static_cast<uint32_t>(std::strlen(value)));
@@ -144,11 +146,11 @@ void cBaseParser::ExpandVariables(void *text, bool parenthesize)
 
 const char *__fastcall cBaseParserAdapters::FindVariable(void *face, void *, const char *name)
 {
-    return cBaseParser::FromParserFace(face)->FindVariable(name);
+    [[msvc::forceinline_calls]] return cBaseParser::FromParserFace(face)->cBaseParser::FindVariable(name);
 }
 void __fastcall cBaseParserAdapters::ExpandVariables(void *face, void *, void *text, bool parenthesize)
 {
-    cBaseParser::FromParserFace(face)->ExpandVariables(text, parenthesize);
+    [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::ExpandVariables(static_cast<cIGZString *>(text), parenthesize);
 }
 
 } // namespace nGZCommandParser

@@ -5,15 +5,15 @@
 // calls through a vtable is a fake whose slots log the call (slot, the object's identity, the arguments with known
 // objects mapped to identities and stack addresses to one marker):
 //  - the message (id 1): slot 0 QueryInterface (answer and out object from the scenario), slot 4 the type;
-//  - the director block (id 0x10; its +0x64 face id 0x74, &mField90 id 0x90): slot 12 gives the framework COM object;
+//  - the director block (id 0x10; its +0x64 face id 0x74, &mSplashMusicKey id 0x90): slot 12 gives the framework COM object;
 //    the +0x64 vtable is all traps (the handler must not dispatch to its own face);
 //  - the framework COM object (id 2): slot 3 creates (an object or none, per call);
 //  - created and held objects (ids 0x400+): slot 0 QueryInterface (always an object, the answer per call), slots 3 / 7 /
 //    15 answer per call (words whose low byte decides, e.g. 0x100 is "no"), slot 6 gives an object;
 //  - the sound service (id 3), what 0x9c5b7e returns or null: slot 13 makes an object;
-//  - game code still called by both sides, patched to logged fakes: 0x20f60e, 0x20f028, 0x20f805 (the director's own
-//    helpers), 0xb39640 (cheat registration: the command's vtable RVA, two words and allocation size are logged, then it
-//    is freed), 0x9c5b7e; the log object's slot 2 (vtable 0xda3e6c) logs the cRZStd as built and the line's arguments.
+//  - callees stood in on both sides by logged fakes: 0x20f60e, 0x20f028, 0x20f805 (the director's own helpers, tested in
+//    tests/com_directors_music.cpp), 0xb39640 (cheat registration: the command's vtable RVA (ours read as the game's),
+//    two words and allocation size are logged, then it is freed), 0x9c5b7e; the log object's slot 2 (vtable 0xda3e6c) logs the cRZStd as built and the line's arguments.
 //    The image's operator new / delete (0x824632 / 0x824624) go to malloc / free, as ours do.
 // Routes: the original on the block, and ours (the hooked member, called on the same block). The hook is the member
 // itself (the audio director is hook-shaped: no adapter, no vtable of ours), so the third route of ET's tests (an
@@ -24,7 +24,11 @@
 // noexcept regions) throws, for every k: the holders must be released the same way.
 // Constraint: the original uses three objects untested (reference 1's created object, what it answers for 0x89e51472,
 // the sound service's made object): the scenarios always give those (a null there is an access violation in both).
+// Narrowing (0x20f60e): the `this` DoMessage 0x20e7c7 leaves in ecx for it is not compared. The callee never reads it, and
+// ours is a static member.
 #include "difftest.h"
+#include "rz/ServiceGetters.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "game/game.h"
 #include "hook/hooks.h"
 #include "rz/COMDirectors.h"
@@ -40,6 +44,9 @@
 #include <random>
 #include <utility>
 #include <vector>
+#include "shape.h"
+#include "vt_pairs.h"
+#include <optional>
 
 namespace {
 
@@ -239,10 +246,9 @@ struct Jump {
 void *__cdecl ImageNew(size_t size) { return malloc(size); }
 void __cdecl ImageSizedDelete(void *p, size_t) { free(p); }
 
-void __fastcall FakeReset(void *self, void *)
+void __cdecl FakeReset()
 {
     gLog.push_back(0x20f6);
-    gLog.push_back(IdOf(U(self)));
     Throwable();
 }
 void __fastcall FakeReload(void *self, void *)
@@ -265,7 +271,7 @@ void __cdecl FakeRegisterCheat(void *command)
         gLog.push_back(0);
     } else {
         auto *w = static_cast<uint32_t *>(command);
-        gLog.push_back(w[0] - U(gImage));
+        gLog.push_back(vtpair::ToGame(w[0]) - U(gImage)); // our cheats' tables read as the game's
         gLog.push_back(w[1]);
         gLog.push_back(w[2]);
         gLog.push_back(static_cast<uint32_t>(_msize(command)));
@@ -279,16 +285,26 @@ void *__cdecl FakeSoundService()
     Throwable();
     return gS.soundGiven ? &gSound : nullptr;
 }
+// Hash a C string's bytes for log comparison (keeps pointer sentinels like 0x5a5a0001 verbatim).
+uint32_t LogTextKey(const void *ptr)
+{
+    const uint32_t addr = U(ptr);
+    if (!ptr || addr == 0x5a5a0001u) return addr;
+    const auto *s = static_cast<const unsigned char *>(ptr);
+    uint32_t h = 2166136261u;
+    while (*s) h = (h ^ *s++) * 16777619u;
+    return h;
+}
 void __cdecl FakeLogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *text)
 {
     gLog.push_back(0x77);
-    gLog.push_back(U(self->mVTable) - U(gImage));
-    gLog.push_back(self->mFirst - U(gImage));
-    gLog.push_back(self->mSecond);
+    gLog.push_back(vtpair::ToGame(vtpair::WordAt(self)) - U(gImage)); // our table read as the game's (narrowing: either side)
+    gLog.push_back(LogTextKey(self->mFile));
+    gLog.push_back(self->mLine);
     gLog.push_back(self->mFlags);
-    gLog.push_back(channel);
+    gLog.push_back(LogTextKey(reinterpret_cast<const void *>(static_cast<uintptr_t>(channel))));
     gLog.push_back(level);
-    gLog.push_back(U(text) - U(gImage));
+    gLog.push_back(LogTextKey(text));
     Throwable();
 }
 
@@ -301,7 +317,9 @@ struct LogVtablePatch {
         VirtualProtect(slot, 4, PAGE_READWRITE, &old);
         saved = *slot;
         *slot = reinterpret_cast<void *>(&FakeLogLine);
+        ourSlot.emplace(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), std::initializer_list<unsigned>{2});
     }
+    std::optional<vtpair::MirrorSlots> ourSlot; // our cRZStd objects reach the same slot 2 through our table
     LogVtablePatch(const LogVtablePatch &) = delete;
     LogVtablePatch &operator=(const LogVtablePatch &) = delete;
     ~LogVtablePatch() { *slot = saved; }
@@ -361,7 +379,7 @@ Outcome RunRoute(difftest::Context &ctx, int route)
     gLog.clear();
     gTrapHit = false;
 
-    void *fn = route == 0 ? ctx.image.At(0x20e7c7) : MemberAddress(&AudioMessageTarget::DoMessage);
+    void *fn = route == 0 ? ctx.image.At(0x20e7c7) : reinterpret_cast<void *>(&AudioDirectorAdapters::DoMessage);
     Invocation call{fn, d + 0x64, gNullMessage ? nullptr : &gMsg, false};
     Outcome out;
     out.escaped = InvokeGuarded(&call);
@@ -392,8 +410,13 @@ DIFF_TEST(COMDirectorsMsg_AudioDoMessage, 0x20e7c7)
     Jump reset(ctx.image.At(0x20f60e), reinterpret_cast<void *>(&FakeReset));
     Jump reload(ctx.image.At(0x20f028), reinterpret_cast<void *>(&FakeReload));
     Jump rebind(ctx.image.At(0x20f805), reinterpret_cast<void *>(&FakeRebind));
+    Jump resetOurs(reinterpret_cast<void *>(&AudioDirector::ApplyDefaultOutputMode), reinterpret_cast<void *>(&FakeReset));
+    Jump reloadOurs(shape::MemberCode(&AudioDirector::StartSplashMusic), reinterpret_cast<void *>(&FakeReload));
+    Jump rebindOurs(shape::MemberCode(&AudioDirector::PlaySplashMusic), reinterpret_cast<void *>(&FakeRebind));
     Jump cheat(ctx.image.At(0xb39640), reinterpret_cast<void *>(&FakeRegisterCheat));
+    Jump cheatOurs(reinterpret_cast<void *>(&nTSSG::RegisterCheatIfTestingEnabled), reinterpret_cast<void *>(&FakeRegisterCheat));
     Jump sound(ctx.image.At(0x9c5b7e), reinterpret_cast<void *>(&FakeSoundService));
+    Jump soundOurs(reinterpret_cast<void *>(&GetCachedSoundProbe), reinterpret_cast<void *>(&FakeSoundService));
     LogVtablePatch logPatch(ctx);
     uint32_t *channel = ctx.image.At<uint32_t>(0xff5f10);
     uint32_t savedChannel = *channel;

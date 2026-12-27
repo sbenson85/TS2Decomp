@@ -21,7 +21,7 @@ const HookSpec kHooks[] = {
     {"cTSFamilyRelationshipArray_vf6", 0x4f2e80, 5, 0x83867cd9, reinterpret_cast<void *>(&A::SetDirty)},
     {"cTSFamilyRelationshipArray_vf17", 0x4f3d90, 32, 0x12b0f7c6, reinterpret_cast<void *>(&A::Clear)},
     {"cTSFamilyRelationshipArray_GetGZCLSID", 0x4f2770, 6, 0xb4fe63d3, reinterpret_cast<void *>(&A::GetGZCLSID)},
-    {"SimIdVector_Destroy", 0x4f2110, 32, 0x4ff9eaf1, MemberAddress(&SimIdVectorTidy::Destroy)},
+    {"SimIdVector_Destroy", 0x4f2110, 32, 0x4ff9eaf1, reinterpret_cast<void *>(&SimIdVectorTidy::Destroy)},
 };
 REGISTER_HOOKS(kHooks);
 

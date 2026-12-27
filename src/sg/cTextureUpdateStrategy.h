@@ -11,8 +11,9 @@
 // texture manager makes ours (src/sg/cTextureManager.cpp), so the missing strategy's constructor 0xadd030 and its slots
 // 4 and 6 are in effect through it. Slots 0, 1, 2, 3 and 5 are bodies folded with other classes (shared_vf_178b20,
 // 148fb0, 4b1d00, 147110, 140fe0): reproduced, never hooked. The plain strategy's Update 0xaed030 is hooked: the
-// video strategy's Update (0x405130) calls it directly. The base constructor 0xaebd30 and destructor 0xaebd40 stay the
-// game's for the game's own derived strategies (terrain paint, video, text).
+// video strategy's Update (0x405130) calls it directly. The base constructor 0xaebd30 and destructor 0xaebd40 are hooked
+// (the game's own derived strategies, terrain paint, video and text, call them as their base part), so the vtable 0xe7d084
+// and its deleting destructor 0xaebd50 are reached by no live object.
 #include "gz/cIGZUnknown.h"
 #include "rz/cRZString.h"
 
@@ -38,8 +39,9 @@ public:
 
 class cTextureUpdateStrategy : public cITextureUpdateStrategy {
 public:
-    cTextureUpdateStrategy() = default; // 0xaebd30 (its own objects only; the game's derived classes keep the game's)
-    ~cTextureUpdateStrategy() override = default; // 0xaebd40; the deleting destructor 0xaebd50 (slot 6)
+    cTextureUpdateStrategy();           // 0xaebd30 (hooked: the game's derived strategies call it as their base part)
+    ~cTextureUpdateStrategy() override; // 0xaebd40 (hooked, through Destruct); the deleting destructor 0xaebd50 (slot 6)
+    static void __fastcall Destruct(cTextureUpdateStrategy *self, void *); // 0xaebd40's hook target
     cTextureUpdateStrategy(const cTextureUpdateStrategy &) = delete;
     cTextureUpdateStrategy &operator=(const cTextureUpdateStrategy &) = delete;
 
@@ -58,9 +60,14 @@ public:
 
 } // namespace nRZSceneGraph
 
+// 0xaebd30's hook: the address of our constructor (`??0cTextureUpdateStrategy@nRZSceneGraph@@QAE@XZ`, thiscall, no
+// arguments), which C++ cannot name: a C name the linker resolves to the decorated one (/alternatename in
+// cTextureUpdateStrategy.cpp; a wrong decoration fails the link). Code, never data.
+extern "C" const uint8_t cTextureUpdateStrategy_Constructor;
+
 namespace nGZSceneGraph {
 
-class cMissingTextureUpdateStrategy final : public nRZSceneGraph::cTextureUpdateStrategy {
+class cMissingTextureUpdateStrategy : public nRZSceneGraph::cTextureUpdateStrategy {
 public:
     static constexpr uint32_t kSize = 0x28;
 

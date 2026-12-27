@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <malloc.h>
 #include <memory>
 #include <unordered_map>
 
@@ -127,7 +128,7 @@ struct BlockPair {
             ctor(raw[i]);
             Block(i)->mFlag = caseSensitive;
             Block(i)->mParser = reinterpret_cast<void *>(0x1000 + 7);
-            Block(i)->mValue = 0x2000 + 9;
+            Block(i)->mValue = reinterpret_cast<void *>(0x2000 + 9);
         }
         (void)gen;
     }
@@ -199,13 +200,13 @@ DIFF_TEST(cBlockCommandBase_Construct, 0xaf7750)
         if (DumpPool(a->mNames) != DumpPool(b->mNames)) ctx.Fail("Construct: pool differs");
         // The words the constructor sets (the first 0x10 bytes, the table's and pool's own words are
         // compared as data above), and the ones it does not touch: the flag, the padding and the state.
-        if (std::memcmp(theirs, ours, 0x10) != 0) ctx.Fail("Construct: the first 0x10 bytes differ");
+        if (!vtpair::SameBytes(theirs, ours, 0x10)) ctx.Fail("Construct: the first 0x10 bytes differ");
         for (size_t k = 0x3c; k < 0x50; ++k)
             if (ours[k] != theirs[k]) ctx.Fail("Construct: byte +%zx differs", k);
-        a->mNames.Destruct();
-        a->mCommands.Destruct();
-        b->mNames.Destruct();
-        b->mCommands.Destruct();
+        std::destroy_at(&a->mNames);
+        std::destroy_at(&a->mCommands);
+        std::destroy_at(&b->mNames);
+        std::destroy_at(&b->mCommands);
     }
 }
 
@@ -218,7 +219,7 @@ DIFF_TEST(cMetaCommand_Construct, 0xaf7860)
         for (int k = 0; k < 6; ++k) a[k] = b[k] = gen();
         void *ra = orig(a), *rb = reinterpret_cast<cp::cMetaCommand *>(b)->Construct();
         ++ctx.cases;
-        if (ra != a || rb != b || std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("cMetaCommand::Construct differs");
+        if (ra != a || rb != b || !vtpair::SameBytes(a, b, sizeof(a))) ctx.Fail("cMetaCommand::Construct differs");
     }
 }
 
@@ -227,15 +228,16 @@ DIFF_TEST(CommandNamePool_Construct, 0xaf66b0)
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xaf66b0);
     std::mt19937 gen(0xaf66b0);
     for (int i = 0; i < 20; ++i) {
-        NamePool a, b;
-        std::memset(&a, 0xCD, sizeof(a));
-        std::memset(&b, 0xCD, sizeof(b));
-        void *ra = orig(&a), *rb = b.Construct();
+        alignas(NamePool) uint8_t storageA[sizeof(NamePool)], storageB[sizeof(NamePool)];
+        std::memset(storageA, 0xCD, sizeof(storageA));
+        std::memset(storageB, 0xCD, sizeof(storageB));
+        auto *a = static_cast<NamePool *>(orig(storageA));
+        NamePool *b = ::new (storageB) NamePool;
         ++ctx.cases;
-        if (ra != &a || rb != &b) ctx.Fail("NamePool::Construct: return value");
-        if (DumpPool(a) != DumpPool(b) || a.used != 0x1000 || a.count != 0) ctx.Fail("NamePool::Construct: state differs");
-        a.Destruct();
-        b.Destruct();
+        if (static_cast<void *>(a) != storageA || static_cast<void *>(b) != storageB) ctx.Fail("NamePool::Construct: return value");
+        if (DumpPool(*a) != DumpPool(*b) || a->used != 0x1000 || a->count != 0) ctx.Fail("NamePool::Construct: state differs");
+        std::destroy_at(a);
+        std::destroy_at(b);
     }
 }
 
@@ -245,8 +247,6 @@ DIFF_TEST(CommandNamePool_Store, 0xaf69b0)
     std::mt19937 gen(0xaf69b0);
     for (int round = 0; round < 6; ++round) {
         NamePool a, b;
-        a.Construct();
-        b.Construct();
         for (int i = 0; i < 400; ++i) {
             // Lengths up to a few hundred, so that chunks fill and a new one is taken; never empty
             // (the first empty key would give a pointer made from an uninitialised word).
@@ -268,16 +268,12 @@ DIFF_TEST(CommandNamePool_Store, 0xaf69b0)
             if (offsetA != offsetB) ctx.Fail("Store: offset %u vs %u (used %u, count %u)", offsetA, offsetB, usedBefore, countBefore);
             if (DumpPool(a) != DumpPool(b)) ctx.Fail("Store: pool state differs");
         }
-        a.Destruct();
-        b.Destruct();
     }
     // Exact fits: a name that fills a block, and names that end exactly at 0x1000 or one byte over.
     static const std::vector<std::vector<size_t>> sequences = {
         {4096}, {4096, 1}, {100, 3996, 1}, {100, 3997, 1}, {1, 4095, 4095, 1}, {2000, 2096, 2096, 1, 1}, {4095, 1, 1, 4095}};
     for (const auto &lengths : sequences) {
         NamePool a, b;
-        a.Construct();
-        b.Construct();
         for (size_t length : lengths) {
             std::string text(length, 'k');
             for (auto &c : text) c = static_cast<char>(gen());
@@ -290,8 +286,29 @@ DIFF_TEST(CommandNamePool_Store, 0xaf69b0)
             if (offsetA != offsetB || DumpPool(a) != DumpPool(b) || std::memcmp(outB.ptr, text.data(), length) != 0)
                 ctx.Fail("Store of %zu bytes (offset %u vs %u): differs", length, offsetA, offsetB);
         }
-        a.Destruct();
-        b.Destruct();
+    }
+    // Names longer than a block: ours only. The original copies them past the end of its 4 KB block (an ORIGINAL-BUG,
+    // src/gz/CommandParser.cpp, NamePool::Store), so its side is not run; ours must take a block at least as long as the
+    // name, keep the whole copy, and give the next name a new block. Narrowed beyond the original (docs/verification.md).
+    static const std::vector<std::vector<size_t>> oversized = {{4097}, {5000, 1}, {100, 9000, 20}, {4097, 4097}};
+    for (const auto &lengths : oversized) {
+        NamePool b;
+        for (size_t length : lengths) {
+            std::string text(length, 'q');
+            for (auto &c : text) c = static_cast<char>(gen());
+            KeyView key{text.data(), static_cast<uint32_t>(text.size())}, out{};
+            const uint32_t countBefore = b.count, usedBefore = b.used;
+            b.Store(&out, &key);
+            ++ctx.cases;
+            const uint8_t *block = b.head->prev->block;
+            const bool newBlock = usedBefore + length > 0x1000;
+            const size_t blockSize = _msize(const_cast<uint8_t *>(block));
+            const size_t offset = static_cast<size_t>(reinterpret_cast<const uint8_t *>(out.ptr) - block);
+            if (out.length != length || std::memcmp(out.ptr, text.data(), length) != 0) ctx.Fail("Store of %zu bytes: copy", length);
+            if (b.count != countBefore + (newBlock ? 1u : 0u)) ctx.Fail("Store of %zu bytes: chunk count %u", length, b.count);
+            if (offset + length > blockSize) ctx.Fail("Store of %zu bytes: block of %zu, copy ends at %zu", length, blockSize, offset + length);
+            if (b.used != (newBlock ? 0u : usedBefore) + length) ctx.Fail("Store of %zu bytes: used %u", length, b.used);
+        }
     }
 }
 
@@ -300,32 +317,34 @@ DIFF_TEST(CommandNamePool_Destruct, 0xaf6770)
     auto orig = ctx.Original<void(__thiscall *)(NamePool *)>(0xaf6770);
     std::mt19937 gen(0xaf6770);
     for (int round = 0; round < 30; ++round) {
-        NamePool pools[2];
+        // Raw storage: each side's destructor runs once, in the loop below.
+        alignas(NamePool) uint8_t storage[2][sizeof(NamePool)];
+        NamePool &first = *::new (storage[0]) NamePool, &second = *::new (storage[1]) NamePool;
+        NamePool *const pools[2] = {&first, &second};
         std::vector<const void *> blocks[2];
-        for (auto &p : pools) p.Construct();
         size_t chunks = round % 5;
         for (int side = 0; side < 2; ++side) {
             for (size_t c = 0; c < chunks; ++c) {
                 KeyView key{"some name", 9};
                 KeyView out;
-                pools[side].used = 0x1000; // forces a new chunk for each copy
-                pools[side].Store(&out, &key);
+                pools[side]->used = 0x1000; // forces a new chunk for each copy
+                pools[side]->Store(&out, &key);
             }
-            for (auto *c = pools[side].head->next; c != pools[side].head; c = c->next) blocks[side].push_back(c->block);
-            blocks[side].push_back(pools[side].head);
-            for (auto *c = pools[side].head->next; c != pools[side].head; c = c->next) blocks[side].push_back(c);
+            for (auto *c = pools[side]->head->next; c != pools[side]->head; c = c->next) blocks[side].push_back(c->block);
+            blocks[side].push_back(pools[side]->head);
+            for (auto *c = pools[side]->head->next; c != pools[side]->head; c = c->next) blocks[side].push_back(c);
         }
         bool freed[2][16] = {};
         for (int side = 0; side < 2; ++side) {
             difftest::FreeRecorder rec;
-            if (side == 0) orig(&pools[0]);
-            else pools[1].Destruct();
+            if (side == 0) orig(pools[0]);
+            else std::destroy_at(pools[1]);
             rec.Stop();
             for (size_t k = 0; k < blocks[side].size(); ++k) freed[side][k] = rec.Freed(blocks[side][k]);
         }
         ++ctx.cases;
-        if (pools[0].used != pools[1].used || pools[0].used != 0x1000) ctx.Fail("NamePool::Destruct: used %x vs %x", pools[0].used, pools[1].used);
-        if (pools[0].count != pools[1].count) ctx.Fail("NamePool::Destruct: count");
+        if (pools[0]->used != pools[1]->used || pools[0]->used != 0x1000) ctx.Fail("NamePool::Destruct: used %x vs %x", pools[0]->used, pools[1]->used);
+        if (pools[0]->count != pools[1]->count) ctx.Fail("NamePool::Destruct: count");
         for (int side = 0; side < 2; ++side)
             for (size_t k = 0; k < blocks[side].size(); ++k)
                 if (!freed[side][k]) ctx.Fail("NamePool::Destruct: side %d left block %zu allocated", side, k);
@@ -574,7 +593,7 @@ DIFF_TEST(CommandTable_Destruct, 0xaf7870)
         size_t keptA = 0, keptB = 0;
         Differential(
             ctx, "CommandTable::Destruct", {}, [&] { return RunKept(a.allocations, &keptA, [&] { orig(&a.T()); }); },
-            [&] { return RunKept(b.allocations, &keptB, [&] { b.T().Destruct(); }); });
+            [&] { return RunKept(b.allocations, &keptB, [&] { std::destroy_at(&b.T()); }); });
         if (keptA) ctx.Fail("Destruct: original left %zu blocks allocated", keptA);
         if (keptB) ctx.Fail("Destruct: replacement left %zu blocks allocated", keptB);
         if (a.T().buckets.data() != nullptr || b.T().buckets.data() != nullptr) ctx.Fail("Destruct: bucket pointers not cleared");
@@ -701,7 +720,7 @@ template <class Obj> void DestructorTest(difftest::Context &ctx, const char *nam
             auto *b = static_cast<cp::cBlockCommandBase *>(objects[s]);
             b->mFlag = 0;
             b->mParser = reinterpret_cast<void *>(0x1000);
-            b->mValue = 0x2000;
+            b->mValue = reinterpret_cast<void *>(0x2000);
             for (int k = 0; k < commands; ++k) add(b, &fakes.cmds[k % 6]);
             blocks[s] = BlockAllocations(b);
             b->mVTable = reinterpret_cast<const void *>(0xdead0000); // the destructor sets it again
@@ -725,7 +744,7 @@ template <class Obj> void DestructorTest(difftest::Context &ctx, const char *nam
             if (kept[s]) ctx.Fail("%s: side %d left %zu blocks allocated", name, s, kept[s]);
         if (freedA != freedB || freedA != ((flags & 1) != 0)) ctx.Fail("%s: object freed %d vs %d (flags %x)", name, freedA, freedB, flags);
         if (!(flags & 1)) {
-            if (std::memcmp(objects[0], objects[1], 4) != 0) ctx.Fail("%s: vtable word differs", name);
+            if (!vtpair::SameBytes(objects[0], objects[1], 4)) ctx.Fail("%s: vtable word differs", name);
             ::operator delete(objects[0]);
             ::operator delete(objects[1]);
         }
@@ -759,7 +778,7 @@ DIFF_TEST(cBlockCommandBase_Destruct, 0xaf7970)
         bool same = logA.size() == gLog.size();
         for (size_t k = 0; same && k < logA.size(); ++k) same = logA[k] == gLog[k];
         if (!(oa == ob) || !same) ctx.Fail("Block Destruct: outcome or calls differ (%zu vs %zu)", logA.size(), gLog.size());
-        if (pair.Block(0)->mVTable != pair.Block(1)->mVTable) ctx.Fail("Block Destruct: vtable differs");
+        if (!vtpair::SameBytes(pair.raw[0], pair.raw[1], 4)) ctx.Fail("Block Destruct: vtable differs");
         for (int s = 0; s < 2; ++s)
             if (kept[s]) ctx.Fail("Block Destruct: side %d left %zu blocks allocated", s, kept[s]);
     }

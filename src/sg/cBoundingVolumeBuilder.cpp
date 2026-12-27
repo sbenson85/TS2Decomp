@@ -6,7 +6,7 @@
 #include "gz/cIGZCOM.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject: the COM
+#include "rz/StaticGetters.h" // GZCOM: the COM
 #include "sg/SGLocalString.h"
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
@@ -71,7 +71,7 @@ nGZCompGeom::Vec3 ToVec3(const cGeometryVector<3> &v)
 // A new triangle set from the COM director (class and interface 0xfcfe5320) into `out`.
 void NewMesh(cITriangleSetShape **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(cITriangleSetShape::kClassId, cITriangleSetShape::kClassId, reinterpret_cast<void **>(out));
 }
 
@@ -156,7 +156,7 @@ cPersistTypeInfo cBoundingVolumeBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cBoundingVolumeBuilder");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -171,7 +171,7 @@ void cBoundingVolumeBuilder::Write(ifaces::cIGZPersistWriter *writer)
     cGeometryBuilder::Write(writer);
     writer->SetUint8(mNamedOnly);
     writer->SetUint32(static_cast<uint32_t>(mNames.size()));
-    for (const std::string &name : mNames) writer->WriteRZCharStr(const_cast<char *>(name.c_str()));
+    for (const std::string &name : mNames) writer->WriteRZCharStr(name.c_str());
 }
 
 // 0xa84d89.

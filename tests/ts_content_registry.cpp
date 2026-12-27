@@ -14,10 +14,10 @@
 // 0xb58170, ExpandPortable 0xb57e50, Load 0xb58f80, ReadHeader 0xb591e0, ReadKeys 0xb592c0, WriteHeader 0xb59d90,
 // WriteKeys 0xb59fc0, Clear 0xb59c40, AddEntry 0xb573b0, AddSegmentKey 0xb59680, the service primer 0xb57380.
 //
-// Every object the registry reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's
+// Every object the registry reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's
 // cell 0x10c9378 and the director's framework: GetSystemService, GetClassObject of the packed-file segment), the resource
 // manager, the packages (segments) and their records (header, keys, properties; the serial face reads a scripted stream
-// with counts at the loop boundaries: 0, 1, 2, 3, 5). Stood in for on both sides: CommonImplSlot4 (0x1d0c00: the user
+// with counts at the loop boundaries: 0, 1, 2, 3, 5). Stood in for on both sides: GetAppOptionText (0x1d0c00: the user
 // data directory, the data directories by option bit, the registry files), cRZFile::PathExists (0x1c1242), cRZFileName's
 // Init / GetDrivePath (0x1c8bb8 / 0x1c87c7: the real ones reach GetCurrentDirectoryW) and the text getter 0xaeb800; on the
 // image the file attribute setter 0x1c3505 and the file deleter 0x1c2e25 (game code ours calls). The option mask cell
@@ -36,6 +36,7 @@
 // RemoveSegment 0xb57cc0).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "rz/PathFileOps.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
@@ -132,7 +133,7 @@ const uint32_t kSizes[] = {0, 1, 5, 0x7ff, 0x800, 0x801, 0x1400};
 const uint32_t kMasks[] = {0x1001, 0x1003, 0x1007, 0x101f, 0x1000, 0x80001001, 0x1023, 0x100f};
 
 struct World {
-    bool framework;       // GetServiceObject answers
+    bool framework;       // RZFramework answers
     bool manager;         // the persist system hands out the resource manager
     bool prime;           // the service 0x2a4915ea is there
     bool segments;        // the director's framework makes segments
@@ -537,7 +538,7 @@ const uint8_t *At(uint32_t p) { return reinterpret_cast<const uint8_t *>(uintptr
 
 void DumpString(Blob &b, const uint8_t *at)
 {
-    b.push_back(Word(at, 0) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(at, 0)) - P(GameAddress<void>(0)));
     const auto *s = reinterpret_cast<const std::string *>(at + 4);
     b.push_back(uint32_t(s->size()));
     b.push_back(uint32_t(s->capacity()));
@@ -887,13 +888,13 @@ DIFF_TEST(ContentRegistry_Run, 0xb58b40)
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::CodePatch gameFree(0x6c4b50, shape::CodeOf(&GameFree));
-    shape::CodePatch attributes(0x1c3505, shape::CodeOf(&StandAttributes));
+    shape::StandIn attributes(0x1c3505, &PathSetAttributes, &StandAttributes);
     shape::StandIn remove(0x1c2e25, &PathDelete, &StandRemoveFile);
-    shape::StandIn common(0x1d0c00, &appinit::CommonImplSlot4, &StandCommonSlot4);
+    shape::StandIn common(0x1d0c00, &appinit::GetAppOptionText, &StandCommonSlot4);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
     shape::StandIn fileNameInit(0x1c8bb8, &cRZFileName::Init, &StandFileNameInit);
     shape::StandIn drivePath(0x1c87c7, &cRZFileName::GetDrivePath, &StandDrivePath);
-    shape::StandIn dispatch(0xaeb800, &Dispatch8, &StandDispatch8);
+    shape::StandIn dispatch(0xaeb800, &ServiceCell::GetText, &StandDispatch8);
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);

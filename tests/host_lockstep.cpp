@@ -803,44 +803,111 @@ DIFF_TEST(HostLockstep_MainSpin, 0)
     ++ctx.cases;
 }
 
+namespace {
+
+// One run of the no-tick scenario. `hard` collects failures that no machine load can cause (a report or the free too
+// EARLY, a wrong line, a report while ticks came at an ordinary pace); `late` says the watchdog or the test's own
+// threads ran later than the bounds allow, which a loaded machine does (the watchdog polls once a second in real time,
+// as do the test's sleeps), so the test runs the scenario again, up to kNoTickAttempts times.
+struct NoTickRun {
+    std::vector<std::string> hard;
+    std::string late;
+    ULONGLONG reportedAt = 0, freedAt = 0;
+};
+
+constexpr int kNoTickAttempts = 5;
+
+void RunNoTick(NoTickRun &r)
+{
+    gNever = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    {
+        Run run(500);
+        HANDLE h = run.s.CreateThread(nullptr, 0, &NeverWoken, nullptr, 0, nullptr);
+        // Ticks 300 ms apart for 2.4 s: no report (each tick restarts the count). The report comes at 2 x 500 ms with no
+        // tick, so only a gap between two ticks of that long (a starved main thread) can excuse one.
+        ULONGLONG maxGap = 0, lastTickAt = GetTickCount64();
+        for (uint32_t tick = 1; tick <= 8; ++tick) {
+            const ULONGLONG at = GetTickCount64();
+            if (tick > 1 && at - lastTickAt > maxGap) maxGap = at - lastTickAt;
+            lastTickAt = at;
+            run.Tick(tick);
+            ::Sleep(300);
+        }
+        if (GetTickCount64() - lastTickAt > maxGap) maxGap = GetTickCount64() - lastTickAt;
+        if (Logged("no tick")) {
+            if (maxGap >= 950)
+                r.late = "a gap of " + std::to_string(maxGap) + " ms between ticks";
+            else
+                r.hard.push_back("a no-tick report while ticks came");
+        }
+        if (r.late.empty() && r.hard.empty()) {
+        const ULONGLONG real0 = GetTickCount64();
+        while (!run.s.Free() && GetTickCount64() - real0 < 10000) {
+            run.s.Sleep(0);
+            if (!r.reportedAt && Logged("lockstep: no tick for ")) r.reportedAt = GetTickCount64() - real0;
+        }
+        r.freedAt = GetTickCount64() - real0;
+        // The free line and the report are logged just after the flag goes up.
+        for (int i = 0; i < 200 && !Logged("lockstep: stuck: driver stack: "); ++i) ::Sleep(10);
+        if (!run.s.Free()) {
+            r.late = "not free after 10 s";
+        } else if (LoggedLine("free from here on").find("no tick for") == std::string::npos) {
+            // The stuck rule got there first: the main thread's spin made no progress for a whole poll, which only a
+            // starved main thread does.
+            r.late = LoggedLine("free from here on");
+        } else {
+            // Too early cannot be load; too late can.
+            if (!r.reportedAt && Logged("lockstep: no tick for ")) r.late = "the report seen only after the free";
+            else if (!r.reportedAt) r.hard.push_back("no report before the free");
+            else if (r.reportedAt < 400) r.hard.push_back("report at " + std::to_string(r.reportedAt) + " ms (want about 1000)");
+            else if (r.reportedAt > 2500) r.late = "report at " + std::to_string(r.reportedAt) + " ms";
+            if (r.freedAt < 2400) r.hard.push_back("free at " + std::to_string(r.freedAt) + " ms (want about 3000)");
+            else if (r.freedAt > 5000) r.late = "free at " + std::to_string(r.freedAt) + " ms";
+            // The watchdog's own count of the seconds without a tick: 3 at its first poll past 3 s; more only when its
+            // poll came late.
+            const std::string line = LoggedLine("free from here on: no tick for ");
+            unsigned seconds = 0;
+            const size_t at = line.find("free from here on: no tick for ");
+            if (at == std::string::npos || std::sscanf(line.c_str() + at, "free from here on: no tick for %u s", &seconds) != 1)
+                r.hard.push_back("free line: " + LoggedLine("free from here on"));
+            else if (seconds < 3)
+                r.hard.push_back("free line: " + line);
+            else if (seconds > 3)
+                r.late = "the free line says " + std::to_string(seconds) + " s";
+            // The report: the scheduler's state, the census, the driver's stack, from both the report and the free
+            // (logged just after the free line).
+            if (!Logged("lockstep: no tick: token thread 0, ") || !Logged("lockstep: no tick: thread 1 (id ") ||
+                !Logged("lockstep: no tick: driver stack: eip ") || !Logged("lockstep: stuck: driver stack: eip "))
+                r.hard.push_back("report: " + LoggedLine("no tick: token") + " / " + LoggedLine("driver stack"));
+        }
+        }
+        SetEvent(gNever);
+        run.s.WaitForSingleObject(h, 5000);
+        CloseHandle(h);
+    }
+    CloseHandle(gNever);
+}
+
+} // namespace
+
 DIFF_TEST(HostLockstep_NoTick, 0)
 {
     // The main thread spins on Sleep(0) (a hand-over each time, so the stuck rule sees progress) and no tick comes, while
-    // a worker waits for ever: the watchdog reports at 2 x the stuck time, then ends lockstep at 6 x.
-    gNever = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    Run run(500);
-    HANDLE h = run.s.CreateThread(nullptr, 0, &NeverWoken, nullptr, 0, nullptr);
-    // Ticks 300 ms apart for 2.4 s: no report (each tick restarts the count).
-    for (uint32_t tick = 1; tick <= 8; ++tick) {
-        run.Tick(tick);
-        ::Sleep(300);
+    // a worker waits for ever: the watchdog reports at 2 x the stuck time, then ends lockstep at 6 x. The watchdog and the
+    // test's sleeps run in real time: a machine under load delays them, so a run that was only LATE (the bounds' upper
+    // ends, a gap between ticks that itself exceeds the report time) is run again, up to kNoTickAttempts times in all;
+    // a report or free that comes early, a wrong line, or lateness every time, fails.
+    NoTickRun r;
+    for (int attempt = 1; attempt <= kNoTickAttempts; ++attempt) {
+        r = NoTickRun();
+        RunNoTick(r);
+        if (!r.hard.empty() || r.late.empty()) break;
     }
-    if (Logged("no tick")) ctx.Fail("a no-tick report while ticks came");
-    const ULONGLONG real0 = GetTickCount64();
-    ULONGLONG reportedAt = 0;
-    while (!run.s.Free() && GetTickCount64() - real0 < 10000) {
-        run.s.Sleep(0);
-        if (!reportedAt && Logged("lockstep: no tick for ")) reportedAt = GetTickCount64() - real0;
-    }
-    const ULONGLONG freedAt = GetTickCount64() - real0;
-    // The free line and the report are logged just after the flag goes up.
-    for (int i = 0; i < 200 && !Logged("lockstep: stuck: driver stack: "); ++i) ::Sleep(10);
-    if (!run.s.Free()) ctx.Fail("not free after 10 s");
-    if (!reportedAt || reportedAt < 400 || reportedAt > 2500) ctx.Fail("report at %llu ms (want about 1000)", reportedAt);
-    if (freedAt < 2400 || freedAt > 5000) ctx.Fail("free at %llu ms (want about 3000)", freedAt);
-    if (!Logged("free from here on: no tick for 3 s")) ctx.Fail("free line: %s", LoggedLine("free from here on").c_str());
+    for (const std::string &f : r.hard) ctx.Fail("%s", f.c_str());
+    if (r.hard.empty() && !r.late.empty())
+        ctx.Fail("late in all %d runs, the last: %s (report %llu ms, free %llu ms)", kNoTickAttempts, r.late.c_str(), r.reportedAt, r.freedAt);
     ++ctx.cases;
-    // The report: the scheduler's state, the census, the driver's stack, from both the report and the free (logged just
-    // after the free line).
-    for (int i = 0; i < 200 && !Logged("lockstep: stuck: driver stack: "); ++i) ::Sleep(10);
-    if (!Logged("lockstep: no tick: token thread 0, ") || !Logged("lockstep: no tick: thread 1 (id ") ||
-        !Logged("lockstep: no tick: driver stack: eip ") || !Logged("lockstep: stuck: driver stack: eip "))
-        ctx.Fail("report: %s / %s", LoggedLine("no tick: token").c_str(), LoggedLine("driver stack").c_str());
     ++ctx.cases;
-    SetEvent(gNever);
-    run.s.WaitForSingleObject(h, 5000);
-    CloseHandle(h);
-    CloseHandle(gNever);
 }
 
 // ---- threads our code starts through our CRT (host/shared/ourcrt.h) ----

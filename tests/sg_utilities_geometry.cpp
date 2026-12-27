@@ -354,7 +354,7 @@ void RandomBox(std::mt19937 &rng)
             g->mPrimType = FieldValue(rng);
             g->mIndexCount = rng();
             g->mLinkIndex = FieldValue(rng);
-            g->mWord10 = int32_t(rng());
+            g->mDrawOrder = int32_t(rng());
             g->mName = kNames[rng() % 8];
             g->mBoneCount = rng();
         }

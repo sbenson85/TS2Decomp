@@ -308,12 +308,16 @@ uint32_t __fastcall CastRay(BigObj *self, void *, float *range, uint32_t lot, co
     // The game's cRay3 vtable (the original's constructor) or ours (the ray's constructor is ours now, 0x18e720).
     static const void *const oursVTable = [] {
         nGZCompGeom::cRay3 probe;
-        return *reinterpret_cast<const void *const *>(&probe);
+        const void *word;
+        std::memcpy(&word, static_cast<const void *>(&probe), sizeof word);
+        return word;
     }();
-    Ev(ray->mVTable == GameAddress<void>(0xda139c) || ray->mVTable == oursVTable);
-    Ev(ray->mWord1c);
+    const void *rayVTable;
+    std::memcpy(&rayVTable, static_cast<const void *>(ray), sizeof rayVTable);
+    Ev(rayVTable == GameAddress<void>(0xda139c) || rayVTable == oursVTable);
+    Ev(ray->mRefCount);
     if (gScript.aimed) {
-        for (const AudioPoint *p : {&ray->mOrigin, &ray->mDirection})
+        for (const nGZCompGeom::Vec3 *p : {&ray->mShape.origin, &ray->mShape.direction})
             for (float v : {p->x, p->y, p->z}) Ev(Bits(v));
         gScript.aimed = false;
     }
@@ -671,7 +675,7 @@ void DumpMonitor(Blob &b, const tMonitorEntry &m, bool ours, bool points)
     b.push_back(svcfx::Norm(P(m.mLot.Get())));
     b.push_back(svcfx::Norm(P(m.mObject.Get())));
     b.push_back(svcfx::Norm(P(m.mModel.Get())));
-    b.push_back(svcfx::Norm(P(m.mRef18.Get())));
+    b.push_back(svcfx::Norm(P(m.mUnused18.Get())));
     for (uint32_t v : {m.mRegistered, m.mUpdatedAt, m.mStepAt, m.mInterval, uint32_t(m.mObjectId), uint32_t(m.mRoom),
                        uint32_t(m.mFloor), Bits(m.mAudibility), m.mSoundCount, Bits(m.mDistance), uint32_t(m.mEnabled)})
         b.push_back(v);
@@ -1002,7 +1006,7 @@ MemberObjects BuildMembers(difftest::Context &ctx, const MemberCase &c, bool our
     o.demon = Build(ctx, ours);
     Slot<uint32_t>(o.demon, 1);
     auto *const demon = static_cast<Demon *>(o.demon);
-    demon->mModeWord5c = c.demonFloor;
+    demon->mViewFloor = c.demonFloor;
 
     void *memory = ::operator new(tMonitorEntry::kSize);
     std::memset(memory, 0xc5, tMonitorEntry::kSize);
@@ -1060,7 +1064,7 @@ void RunMember(difftest::Context &ctx, Blob &b, const MemberCase &c, MemberObjec
         break;
     case 2: {
         AudioRay ray;
-        std::memset(&ray, 0xc5, sizeof(ray));
+        std::memset(static_cast<void *>(&ray), 0xc5, sizeof(ray));
         const bool aimed =
             ours ? m->AimRay(&ray) : ctx.Original<bool(__thiscall *)(void *, AudioRay *)>(0x2296d2)(m, &ray);
         b.push_back(aimed);
@@ -1122,11 +1126,11 @@ struct Fixture {
     shape::CodePatch gameNew{0x824632, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624, shape::CodeOf(&GameDelete)};
     FilledHeap filledHeap; // ours' allocations filled as GameNew fills the original's
-    shape::CodePatch restart{0x1c95ec, shape::CodeOf(&StandRestart)};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &StandRestart};
     shape::StandIn findNode{0xae7490, &nGZSceneGraph::FindNodeByName, &StandFindNode};
     shape::StandIn bounds{0xae7d00, &nGZSceneGraph::GrowByShapeBounds, &StandBounds};
-    shape::StandIn walk5{0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5};
-    shape::StandIn walk6{0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6};
+    shape::StandIn walk5{0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5};
+    shape::StandIn walk6{0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6};
     shape::StandIn elapsed{0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed};
 
     Fixture()
@@ -1136,7 +1140,7 @@ struct Fixture {
         for (uint32_t cell : {0x10c9378u, 0x10f5194u, svcfx::kAppCell, 0x10cc458u, 0x10f51b4u, 0x10cc5a0u, 0x10cc5a4u,
                               0x10cc5a8u, 0x10cc648u})
             globals.SetWord(cell, 0);
-        svcfx::gFrameworkIndex = kCom; // the director's framework (GetDirectorFrameworkObject): the event maker
+        svcfx::gFrameworkIndex = kCom; // the director's framework (GZCOM): the event maker
         BuildVtables();
     }
 };

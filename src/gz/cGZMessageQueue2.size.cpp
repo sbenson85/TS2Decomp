@@ -1,24 +1,13 @@
 // cGZMessageQueue2 in the standalone shape (lane LR). Built for size, as the game's (0xc66b0d..0xc67db1).
 #include "gz/cGZMessageQueue.h"
 
-#include "game/vtable.h"
-#include "ifaces/cIGZCriticalSection.h"
 #include "ifaces/cIGZThreadSignal.h"
 
 #include <new>
 
 namespace {
 
-class Locked {
-public:
-    explicit Locked(cRZCriticalSection *lock) : mLock(As<ifaces::cIGZCriticalSection>(lock)) { mLock->Lock(); }
-    ~Locked() { mLock->Unlock(); }
-    Locked(const Locked &) = delete;
-    Locked &operator=(const Locked &) = delete;
-
-private:
-    ifaces::cIGZCriticalSection *mLock;
-};
+using gzqueue::Locked;
 
 cIGZMessage2 *MessageOf(const FwRef &ref) { return static_cast<cIGZMessage2 *>(ref.mObject); }
 
@@ -45,21 +34,22 @@ uint32_t cGZMessageQueue2::Release()
     return 0;
 }
 
-// The message is held by a temporary reference while a copy of it (a second reference) goes into the list.
-void cGZMessageQueue2::Insert(std::list<FwRef>::iterator where, cIGZMessage2 *message)
+// The message is held by a temporary reference while a copy of it (a second reference) goes into the list. The
+// insertion point is read under the lock (the original's 0xc67a3e reads the head's first node after Lock).
+void cGZMessageQueue2::Insert(bool atFront, cIGZMessage2 *message)
 {
     Locked lock(&mLock);
     const size_t before = mMessages.size();
     {
         const FwRef held(message);
-        mMessages.insert(where, held);
+        mMessages.insert(atFront ? mMessages.begin() : mMessages.end(), held);
     }
     if (before == 0) As<ifaces::cIGZThreadSignal>(&mSignal)->Signal();
 }
 
-void cGZMessageQueue2::PushBack(cIGZMessage2 *message) { Insert(mMessages.end(), message); }
+void cGZMessageQueue2::PushBack(cIGZMessage2 *message) { Insert(false, message); }
 
-void cGZMessageQueue2::PushFront(cIGZMessage2 *message) { Insert(mMessages.begin(), message); }
+void cGZMessageQueue2::PushFront(cIGZMessage2 *message) { Insert(true, message); }
 
 bool cGZMessageQueue2::RemoveFirstWithType(uint32_t type)
 {

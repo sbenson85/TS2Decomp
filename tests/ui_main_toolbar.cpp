@@ -18,23 +18,31 @@
 // 0x1e5370, 0x5bb9f1, 0x61e327, 0x24b400, 0x24bdb0, 0x475440, 0x418bc0.
 //
 // Every object the toolbar reaches is a recording fake (tests/ts_services_fixture.h). Stood in for on both sides: the
-// note object's constructor UtilObjectB::Construct (0x9c7b3d, to know the notes the recorders may read) and on the image
-// the game's operator new / delete, the cached getters still game code (0x211da3, 0x20df9a, 0x9c5ab4, 0x9c5a89, 0x9c5b7e:
-// the cell, never the framework fallback), the trace calls (0x61ea5d, 0x61eb0d, 0x620af9, 0x620b15, 0x620b4d, 0x620b69,
-// 0x620bbd), the string entry 0xb39350, cTSString's constructor 0x1d0e90 (and ours), the tick hand-off 0xb42250 (and ours, ApplyScriptConditions), the window
-// callback 0x61e12f, the UCP state constructor 0x671b29, the panel's members (0x61b843, 0x620643, 0x61b61e, 0x61b75f) and
-// the entries of the slots still game code (0x621006, 0x620c7e, 0x621ba2, 0x61b1d5, 0x61b36c, 0x61fc26, 0x61fed5, and the
-// DoMessages 0x61b99c / 0x61bc58): each a recorder logging its arguments. Compared after every operation: the result (the
+// note object's constructor, cRZVariant(uint32_t) (0x9c7b3d, to know the notes the recorders may read) and on the image
+// the game's operator new / delete, the cached getters still game code (0x20df9a, 0x9c5ab4, 0x9c5a89, 0x9c5b7e: the
+// cell, never the framework fallback; the state service 0x211da3 is ours since lane 261112j and runs for real on both
+// sides, on its cell 0x10cc458, which is set), the trace calls (0x61ea5d, 0x61eb0d, 0x620af9, 0x620b15, 0x620b4d, 0x620b69,
+// 0x620bbd), the string entry 0xb39350, cTSString's constructor 0x1d0e90 (and ours), the tick hand-off 0xb42250 (and ours, ApplyScriptConditions), the
+// UCP state constructor 0x671b29 (the real cTSUCPState, as ours makes it), the panel's members (0x61b843, 0x620643, 0x61b61e,
+// 0x61b75f) and the slots with tests of their own: ui_main_toolbar_slots2.cpp (0x620c7e, 0x621ba2, 0x61b1d5, 0x61b36c,
+// 0x61fc26, 0x61fed5), ui_main_toolbar_mode.cpp (0x621006) and ui_main_toolbar_messages.cpp (0x61b99c / 0x61bc58), each a
+// recorder logging its arguments. Slot 32's visitor 0x61e12f runs for real, over the control panel and one window in it. Compared after every operation: the result (the
 // low byte where the original answers a bool in al), the event log, every field (the message id set and the tick list by
 // content, the help text by content; the bytes the constructor leaves alone too: blocks start as 0xc5), every fake's count.
+//
+// Not compared: 0x62179b and 0x621772: slots 86 and 89 return nothing: they end in a jump to the smart pointer's assignment
+// (0x6217a1, 0x621778) and leave its result.
 //
 // Left out, with the original code that makes them crash on both sides: slots 12 and 77 without the +0x90 window (0x620448
 // calls it unchecked), slot 80 without a controller (0x622554 jumps through it), slots 40 / 41 / 43 when the state
 // service's slot 53 object is null (0x61838f queries its virtual base unchecked), slot 81 with no object when the service
 // object D's slot 3 answers (0x61df34 calls the object's slot 83 unchecked).
 #include "rz/RZMessageServer.h"
+#include "rz/ServiceGetters.h"
+#include "rz/StaticGetters2.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -43,9 +51,14 @@
 #include "gz/LoadUIScript.h"
 #include "misc/UtilitiesC.h"
 #include "rz/cRZString.h"
+#include "rz/cRZVariant.h"
+#include "ts/cTSProductInfo.h"
 #include "ts/cTSString.h"
 #include "ui/cTSMainToolbar.h"
+#include "ui/cTSUCPState.h"
+#include "ui/cTSUIMode.h"
 
+#include <intrin.h>
 #include <cstring>
 #include <list>
 #include <new>
@@ -74,7 +87,7 @@ enum : unsigned {
     kService = 0, kFramework, kTesting, kWalk, kNotifier, kServer, kSound, kClock, kState, kView, kObj38, kApp, kSel, kD,
     kD3, kPersist, kOStream, kIStream, kW78, kW78a, kW78b, kCtrl, kCtrlFace, kW90,
 };
-enum : unsigned { mPanel = 0, mDC, mBC, mArg, mA, mB, mRef0, mRef3 = mRef0 + 3, mTick0, mTick3 = mTick0 + 3, kMore };
+enum : unsigned { mPanel = 0, mDC, mBC, mArg, mA, mB, mRef0, mRef3 = mRef0 + 3, mTick0, mTick3 = mTick0 + 3, mChild, mButton, kMore };
 Obj gMore[kMore];
 Obj &M(unsigned i) { return gMore[i]; }
 
@@ -142,18 +155,11 @@ uint32_t __fastcall BigSlot83(Big *self, void *, uint32_t a, uint32_t b)
 }
 Big gBig;
 
-// ---- the UCP state (0x671b29 stand-in): an object at +8 with a counting AddRef / Release ----
+// ---- the UCP state (0x671b29 stand-in): the real cTSUCPState, as ours makes it ----
 
-void *gUcpVt[3];
-uint32_t __fastcall UcpCount(void *, void *)
-{
-    Ev(0x7c01);
-    return 1;
-}
 void *__fastcall StandUcp(void *self, void *)
 {
-    Ev(0x671b29);
-    *reinterpret_cast<void ***>(static_cast<uint8_t *>(self) + 8) = gUcpVt;
+    new (self) cTSUCPState();
     return self;
 }
 
@@ -161,42 +167,23 @@ void *__fastcall StandUcp(void *self, void *)
 
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
+int32_t __cdecl StubAtexit(void (*)()) { return 0; }
 template <uint32_t Cell> void *__cdecl StandGetter() { return *GameAddress<void *>(Cell); }
 
-void __cdecl StandTraceA(uint32_t a, uint32_t b)
-{
-    Ev(0x61ea5d);
-    Ev(a);
-    Ev(b);
-}
-void __cdecl StandTraceB(uint32_t a, uint32_t b)
-{
-    Ev(0x61eb0d);
-    Ev(a);
-    Ev(b);
-}
-// The traces' values by trace: 'p' a pointer to a pair on the stack (the pair is logged too), 'd' data.
-constexpr char TraceKind(uint32_t rva)
-{
-    switch (rva) {
-    case 0x620af9: case 0x620b69: return 'p';
-    case 0x620b15: case 0x620b4d: case 0x620bbd: return 'd';
-    default: return 0;
+struct EpochScope {
+    int *tls = nullptr;
+    int saved = 0;
+    explicit EpochScope(difftest::Context &ctx)
+    {
+        const uint32_t index = *ctx.image.At<uint32_t>(0x10df814);
+        const auto *tlsArray = reinterpret_cast<const uint8_t *>(__readfsdword(0x2c));
+        std::memcpy(&tls, tlsArray + index * sizeof(void *), sizeof(tls));
+        saved = tls[1];
+        tls[1] = -1;
     }
-}
-// The value the trace reads, and when it is a pointer (to a pair on the stack), the pair.
-template <uint32_t Rva> void __cdecl StandTrace(void *, const uint32_t *value)
-{
-    Ev(Rva);
-    const uint32_t w = *value;
-    char what[64];
-    std::snprintf(what, sizeof(what), "StandTrace<%#x> value", Rva);
-    Ev(svcfx::Word(TraceKind(Rva), w, [&] { return std::string(what); }, "in TraceKind"));
-    if (TraceKind(Rva) == 'p' && w) {
-        Ev(reinterpret_cast<const uint32_t *>(uintptr_t(w))[0] - P(GameAddress<void>(0)));
-        Ev(reinterpret_cast<const uint32_t *>(uintptr_t(w))[1] - P(GameAddress<void>(0)));
-    }
-}
+    ~EpochScope() { tls[1] = saved; }
+};
+
 uint32_t __cdecl StandEntry()
 {
     Ev(0xb39350);
@@ -206,15 +193,6 @@ void __cdecl StandTick(void *object)
 {
     Ev(0xb42250);
     Ev(svcfx::Norm(P(object)));
-}
-uint32_t __cdecl StandWindowCallback(uint32_t a, uint32_t b, void *window, const uint8_t *value)
-{
-    Ev(0x61e12f);
-    Ev(a);
-    Ev(b);
-    Ev(svcfx::Norm(P(window)));
-    Ev(*value);
-    return gRng();
 }
 cTSString *__fastcall StandTSString(cTSString *self, void *, uint16_t table, uint16_t entry, uint32_t group, uint32_t type)
 {
@@ -228,16 +206,18 @@ cTSString *__fastcall StandTSString(cTSString *self, void *, uint16_t table, uin
 }
 
 std::set<const void *> gNotes;
-UtilObjectB *__fastcall StandNote(UtilObjectB *self, void *, uint32_t arg)
+// The uint32 cRZVariant constructor's stand-in (both sides): the game's table and a uint32 variant's words, written by
+// hand (constructing a cRZVariant here would re-enter the patched constructor).
+void *__fastcall StandNote(void *self, void *, uint32_t arg)
 {
     Ev(0x9c7b3d);
     Ev(arg);
-    self->mVTable = GameAddress<void>(0xe6180c);
-    self->mArg = arg;
-    self->mZero8 = 0;
-    self->mWordC = 0;
-    self->mWordE = 6;
-    self->mZero10 = 0;
+    auto *words = static_cast<uint32_t *>(self);
+    words[0] = uint32_t(uintptr_t(GameAddress<void>(0xe6180c)));
+    words[1] = arg;
+    words[2] = 0;
+    words[3] = uint32_t(cRZVariant::kTypeUint32) << 16; // count 0 at +0xc, tag 6 at +0xe
+    words[4] = 0;
     gNotes.insert(self);
     return self;
 }
@@ -267,7 +247,7 @@ template <class What> void LogMaybeNote(uint32_t word, char kind, What &&what)
         return svcfx::detail::KindWord(svcfx::gEv, kind ? kind : '-', word, what);
     const auto *note = reinterpret_cast<const uint32_t *>(uintptr_t(word));
     Ev(0x407e);
-    Ev(note[0] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(note[0]) - P(GameAddress<void>(0)));
     for (int i = 1; i < 5; ++i) Ev(note[i]);
 }
 
@@ -346,11 +326,33 @@ uint32_t HandOutIf(Obj &obj, uint32_t out, bool yes)
     *reinterpret_cast<void **>(uintptr_t(out)) = &obj;
     return 0x101;
 }
-uint32_t W78Query(Obj *, uint32_t *a) { return HandOutIf(F(kW78a), a[1], Draw(4) != 0); }
+// The control panel and the window in it answer cIGZWinBtn's id (0x8810) as a button now and then.
+uint32_t W78Query(Obj *, uint32_t *a) { return HandOutIf(a[0] == 0x8810 ? M(mButton) : F(kW78a), a[1], Draw(4) != 0); }
+// VisitChildren: the visitor (0x61e12f, ours or the game's) on the control panel's one child.
+uint32_t W78Visit(Obj *self, uint32_t *a)
+{
+    using Visitor = uint8_t(__cdecl *)(void *, uint32_t, void *, void *);
+    Ev(*reinterpret_cast<const uint8_t *>(uintptr_t(a[2])));
+    if (self == &F(kW78)) Ev(reinterpret_cast<Visitor>(uintptr_t(a[1]))(self, a[0], &M(mChild), reinterpret_cast<void *>(uintptr_t(a[2]))));
+    return 1;
+}
+// SetStyle's `on`: a byte (0x61e145 fills no more of the word it pushes).
+uint32_t ButtonStyle(Obj *, uint32_t *a)
+{
+    Ev(a[1] & 0xff);
+    return 1;
+}
 uint32_t W78aQuery(Obj *, uint32_t *a) { return HandOutIf(F(kW78b), a[1], Draw(4) != 0); }
 uint32_t CtrlQuery(Obj *, uint32_t *a) { return HandOutIf(F(kCtrlFace), a[1], Draw(3) != 0); }
 uint32_t Drawn(Obj *, uint32_t *) { return gRng(); }
 uint32_t DrawnBool(Obj *, uint32_t *) { return Bool(); }
+template <class R, class... A> R Slot(void *face, unsigned slot, A... a);
+void *gToolbarFace; // the toolbar a slot is called on
+uint32_t ModalDialog(Obj *, uint32_t *)
+{
+    Ev(Slot<uint32_t>(gToolbarFace, 91) & 0xff); // the toolbar knows that it runs one
+    return gRng();
+}
 uint32_t DrawnSmall(Obj *, uint32_t *) { return Draw(6); }
 uint32_t ReadWord(Obj *self, uint32_t *a)
 {
@@ -379,7 +381,6 @@ void BuildFakes(uint32_t seed)
     gBig.vt = gBigVt;
     gBig.id = 0xb16;
     gBigVt[83] = reinterpret_cast<void *>(&BigSlot83);
-    gUcpVt[1] = gUcpVt[2] = reinterpret_cast<void *>(&UcpCount);
 
     gWorld.testing = rng() % 4 != 0;
     gWorld.sound = rng() % 4 != 0;
@@ -418,7 +419,7 @@ void BuildFakes(uint32_t seed)
     F(kSel).Set(39, 0, 0, &Drawn);
     F(kSel).Set(41, 0, 0x41);
     F(kD).Set(22, "p", 0, &DrawnBool);
-    F(kD).Set(42, "p", 0, &Drawn);
+    F(kD).Set(42, "p", 0, &ModalDialog);
     F(kD).Set(3, 0, gWorld.d3 ? &F(kD3) : nullptr);
     F(kD3).Set(19, "p", 0x19);
     F(kPersist).Set(72, "pdd", 0, &Drawn);
@@ -428,6 +429,10 @@ void BuildFakes(uint32_t seed)
     F(kIStream).Set(8, "p", 0, &ReadWord);
     F(kIStream).Set(18, 0, 0, &DrawnBool);
     F(kW78).Set(0, "dp", 0, &W78Query);
+    F(kW78).Set(37, "dxx", 0, &W78Visit);
+    M(mChild).Set(0, "dp", 0, &W78Query);
+    M(mChild).Set(37, "dxx", 0, &W78Visit);
+    M(mButton).Set(5, "dx", 0, &ButtonStyle);
     F(kW78a).Set(9, "dp", 0, &W78aQuery);
     F(kW78b).Set(6, "d", 0, &Drawn);
     F(kCtrl).Set(0, "dp", 0, &CtrlQuery);
@@ -491,7 +496,6 @@ bool Unwritten(uint32_t off)
 
 bool gFactory;
 // 0x5bb9f1 on the original's side, the hook's adapter on ours.
-uint32_t(__fastcall *gIsBuildMode)(void *face, void *edx);
 void *Build(difftest::Context &ctx, Blob &b, bool ours)
 {
     if (gFactory) {
@@ -550,7 +554,7 @@ void Dump(Blob &b, void *object, bool ours, const shape::OurTables<6> &tables)
         }
         if (off == 0x104) { // the help text
             const auto *s = reinterpret_cast<const cRZString *>(m + 0x104);
-            b.push_back(Word(m, 0x104) - P(GameAddress<void>(0)));
+            b.push_back(vtpair::ToGame(Word(m, 0x104)) - P(GameAddress<void>(0)));
             b.push_back(uint32_t(s->mString.size()));
             b.push_back(uint32_t(s->mString.capacity()));
             for (char c : s->mString) b.push_back(uint8_t(c));
@@ -573,7 +577,7 @@ std::vector<Op> MakeOps(uint32_t seed)
     std::vector<Op> ops;
     const unsigned n = 4 + rng() % 40;
     if (rng() % 3) ops.push_back({0, 0, 0, 0});
-    // A state as the game code the toolbar still forwards to (slots 25, 29, the DoMessages) leaves it: fields poked.
+    // A state as the stood-in slots (25, 29, the DoMessages) leave it: fields poked.
     const unsigned pokes = rng() % 16;
     for (unsigned i = 0; i < pokes; ++i) ops.push_back({8, uint32_t(rng()), uint32_t(rng()), 0});
     for (unsigned i = 0; i < n; ++i) ops.push_back({1 + unsigned(rng() % 12), uint32_t(rng()), uint32_t(rng()), uint32_t(rng())});
@@ -616,7 +620,7 @@ constexpr char kResult[] = "www"
                            "vbbbbbvbvv" // 53..62
                            "vwwwvvvvbv" // 63..72
                            "bbvwvvvwww" // 73..82
-                           "wwwwbwwbbb" // 83..92
+                           "wwwvbwvbbb" // 83..92
                            "v";         // 93
 static_assert(sizeof(kResult) == 95, "one letter per slot");
 
@@ -628,7 +632,7 @@ void Poke(uint8_t *m, uint32_t a, uint32_t c)
     };
     switch (a % 20) {
     case 14: *reinterpret_cast<int32_t *>(m + 0x4c) = int32_t(c % 4) - 1; break; // the pause count
-    case 15: *reinterpret_cast<int32_t *>(m + 0x50 + 4 * (c % 2)) = int32_t((c >> 1) % 4); break; // Word50 / Word54
+    case 15: *reinterpret_cast<int32_t *>(m + 0x50 + 4 * (c % 2)) = int32_t((c >> 1) % 4); break; // Level / View
     case 16: *reinterpret_cast<int32_t *>(m + 0x68) = int32_t(c % 4); break;
     case 17: m[0x70] = uint8_t(c % 2); break; // paused
     case 18: m[0x31 + c % 3] = uint8_t((c >> 2) % 2); break; // the modified flags
@@ -667,7 +671,7 @@ void Poke(uint8_t *m, uint32_t a, uint32_t c)
 // One toolbar slot with arguments drawn for it.
 void RunToolbarSlot(Blob &b, uint8_t *m, unsigned slot, uint32_t a, uint32_t c)
 {
-    void *const face = m + 0x1c;
+    void *const face = gToolbarFace = m + 0x1c;
     uint32_t w[5] = {Pick(a), Pick(c), Pick(a ^ c), Pick(a >> 7), Pick(c >> 9)};
     const uint32_t boolA = (a & 1) | (a & 2 ? 0x100 : 0), boolC = (c & 1) | (c & 0x10 ? 0xff00 : 0);
     const bool view = gWorld.view;
@@ -676,6 +680,7 @@ void RunToolbarSlot(Blob &b, uint8_t *m, unsigned slot, uint32_t a, uint32_t c)
     case 12: // 0x620448 calls the +0x90 window unchecked
         if (!Word(m, 0x90)) return;
         w[0] = a % 4 ? P(&F(kCtrl)) : 0;
+        if (!w[0] && c % 2) Slot<uint32_t>(face, slot, P(&F(kCtrl))); // one to let go of
         break;
     case 77:
         if (!Word(m, 0x90)) return;
@@ -770,13 +775,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         break;
     }
     case 7:
-        if (a % 4 == 3) { // slot 71's hook (0x5bb9f1, called directly by cTSWinSceneGraph): the RVA's code on the face, then
-                          // the adapter (on the original's side, the adapter route: an object with the game's vtables)
-            b.push_back(gIsBuildMode(m + 0x1c, nullptr) & 0xff);
-            b.push_back(cTSMainToolbarAdapters::IsBuildMode(reinterpret_cast<cITSMainToolbar *>(m + 0x1c), nullptr) & 0xff);
-            break;
-        }
-        // the message faces (both still game code)
+        // the message faces (stood in for)
         b.push_back(Slot<uint32_t>(m + (a % 2 ? 0x20 : 0x24), 3, Pick(c)));
         break;
     case 8: Poke(m, a, c); break;
@@ -800,7 +799,10 @@ DIFF_TEST(MainToolbar_Run, 0x619068)
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
     for (uint32_t cell : {0x10c9378u, 0x10f5194u, 0x10f5198u, 0x10f519cu, 0x10f51b4u, 0x10cc2acu, 0x10cc458u,
-                          svcfx::kAppCell, 0x10f51acu, svcfx::kPersistCell, 0x10dc598u})
+                          svcfx::kAppCell, 0x10f51acu, svcfx::kPersistCell, 0x10dc598u,
+                          0x101ede4u, 0x101ee44u, 0x101edacu, 0x101edb8u, 0x101ee0cu, 0x101ee18u,
+                          0x10dbfa8u, 0x10dbfacu, 0x10dbfb0u, 0x10dbfb4u, 0x10dbfb8u, 0x10dbfbcu,
+                          0x10dbfc0u, 0x10dbfc4u, 0x10dbfc8u, 0x10dbfccu, 0x10dbfd0u, 0x10dbfd4u})
         globals.SetWord(cell, *GameAddress<uint32_t>(cell));
     // The sound keys (the audio code fills them; the harness doesn't): fastest, fast, pause, play told apart.
     globals.SetWord(0x10de54c, 0x50000004);
@@ -810,38 +812,35 @@ DIFF_TEST(MainToolbar_Run, 0x619068)
 
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch getState(0x211da3, shape::CodeOf(&StandGetter<0x10cc458>));
-    shape::CodePatch getClock(0x20df9a, shape::CodeOf(&StandGetter<0x10cc2ac>));
+    EpochScope epoch(ctx);
+    shape::CodePatch atexitPatch(0x824cbe, shape::CodeOf(&StubAtexit));
+    shape::StandIn getClock(0x20df9a, &GetCachedSimulator, &StandGetter<0x10cc2ac>);
     shape::CodePatch getNotifier(0x9c5ab4, shape::CodeOf(&StandGetter<0x10f5198>));
     shape::StandIn getServer(0x9c5a89, &GetCachedMessageServer, &StandGetter<0x10f519c>);
-    shape::CodePatch getSound(0x9c5b7e, shape::CodeOf(&StandGetter<0x10f51b4>));
-    shape::CodePatch traceA(0x61ea5d, shape::CodeOf(&StandTraceA));
-    shape::CodePatch traceB(0x61eb0d, shape::CodeOf(&StandTraceB));
-    shape::CodePatch trace1(0x620af9, shape::CodeOf(&StandTrace<0x620af9>));
-    shape::CodePatch trace2(0x620b15, shape::CodeOf(&StandTrace<0x620b15>));
-    shape::CodePatch trace4(0x620b4d, shape::CodeOf(&StandTrace<0x620b4d>));
-    shape::CodePatch trace5(0x620b69, shape::CodeOf(&StandTrace<0x620b69>));
-    shape::CodePatch trace8(0x620bbd, shape::CodeOf(&StandTrace<0x620bbd>));
-    shape::CodePatch entry(0xb39350, shape::CodeOf(&StandEntry));
+    shape::StandIn getSound(0x9c5b7e, &GetCachedSoundProbe, &StandGetter<0x10f51b4>);
+    shape::StandIn entry(0xb39350, &cTSProductInfo::RunningProduct, &StandEntry);
     shape::StandIn tick(0xb42250, &ApplyScriptConditions, &StandTick);
-    shape::CodePatch callback(0x61e12f, shape::CodeOf(&StandWindowCallback));
     shape::CodePatch ucp(0x671b29, shape::CodeOf(&StandUcp));
     using TSStringConstruct = cTSString *(cTSString::*)(uint16_t, uint16_t, uint32_t, uint32_t);
     shape::StandIn tsString(0x1d0e90, static_cast<TSStringConstruct>(&cTSString::Construct), &StandTSString);
-    shape::StandIn note(0x9c7b3d, &UtilObjectB::Construct, &StandNote);
-    shape::CodePatch p1(0x61b843, RecordFor<0x61b843, 2>());
-    shape::CodePatch p2(0x620643, RecordFor<0x620643, 0>());
-    shape::CodePatch p3(0x61b61e, RecordFor<0x61b61e, 2>());
-    shape::CodePatch p4(0x61b75f, RecordFor<0x61b75f, 2>());
-    shape::CodePatch r25(0x621006, RecordFor<0x621006, 2>());
-    shape::CodePatch r27(0x620c7e, RecordFor<0x620c7e, 1>());
-    shape::CodePatch r29(0x621ba2, RecordFor<0x621ba2, 1>());
-    shape::CodePatch r37(0x61b1d5, RecordFor<0x61b1d5, 1>());
-    shape::CodePatch r38(0x61b36c, RecordFor<0x61b36c, 1>());
-    shape::CodePatch r76(0x61fc26, RecordFor<0x61fc26, 3>());
-    shape::CodePatch r82(0x61fed5, RecordFor<0x61fed5, 5>());
-    shape::CodePatch m1(0x61b99c, RecordFor<0x61b99c, 1>());
-    shape::CodePatch m2(0x61bc58, RecordFor<0x61bc58, 1>());
+    shape::StandIn note(0x9c7b3d, const_cast<uint8_t *>(&cRZVariant_ConstructorUint32), &StandNote);
+    shape::StandIn p1(0x61b843, &cTSUIModeReward::SelectTool, RecordFor<0x61b843, 2>());
+    shape::StandIn p2(0x620643, &cTSUIModeReward::ReleaseTool, RecordFor<0x620643, 0>());
+    shape::StandIn p3(0x61b61e, &cTSUIModeBuild::SelectTool, RecordFor<0x61b61e, 2>());
+    shape::StandIn p4(0x61b75f, &cTSUIModeToolHolder::SelectTool, RecordFor<0x61b75f, 2>());
+    // Slots whose own tests are in ui_main_toolbar_slots2.cpp: stood in on both sides, our virtual bodies included.
+    static const uint32_t kOffsets[6] = {0, 4, 0x1c, 0x20, 0x24, 0x28};
+    const shape::OurTables<6> &tables = shape::Ours<Sys>(kOffsets);
+    void *const *const face = static_cast<void *const *>(tables.face[2]);
+    shape::StandIn r25(0x621006, shape::VirtualMemberCode(&cITSMainToolbar::SetPanelMode, face), RecordFor<0x621006, 2>());
+    shape::StandIn r27(0x620c7e, shape::VirtualMemberCode(&cITSMainToolbar::SetLevel, face), RecordFor<0x620c7e, 1>());
+    shape::StandIn r29(0x621ba2, shape::VirtualMemberCode(&cITSMainToolbar::SetView, face), RecordFor<0x621ba2, 1>());
+    shape::StandIn r37(0x61b1d5, shape::VirtualMemberCode(&cITSMainToolbar::GoToObject, face), RecordFor<0x61b1d5, 1>());
+    shape::StandIn r38(0x61b36c, shape::VirtualMemberCode(&cITSMainToolbar::FollowPerson, face), RecordFor<0x61b36c, 1>());
+    shape::StandIn r76(0x61fc26, shape::VirtualMemberCode(&cITSMainToolbar::PickLotPoint, face), RecordFor<0x61fc26, 3>());
+    shape::StandIn r82(0x61fed5, shape::VirtualMemberCode(&cITSMainToolbar::ShowDialog, face), RecordFor<0x61fed5, 5>());
+    shape::StandIn m1(0x61b99c, static_cast<void *const *>(tables.face[3])[3], RecordFor<0x61b99c, 1>());
+    shape::StandIn m2(0x61bc58, static_cast<void *const *>(tables.face[4])[3], RecordFor<0x61bc58, 1>());
 
     // The forwarded slots are where the game's toolbar vtable has them.
     static const uint32_t kForwarded[][2] = {{25, 0x621006}, {27, 0x620c7e}, {29, 0x621ba2}, {37, 0x61b1d5},
@@ -852,8 +851,6 @@ DIFF_TEST(MainToolbar_Run, 0x619068)
             ctx.Fail("game toolbar slot %u is not %x", g[0], g[1]);
     }
 
-    static const uint32_t kOffsets[6] = {0, 4, 0x1c, 0x20, 0x24, 0x28};
-    const shape::OurTables<6> &tables = shape::Ours<Sys>(kOffsets);
     svcfx::gEv.clear();
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
@@ -868,9 +865,6 @@ DIFF_TEST(MainToolbar_Run, 0x619068)
             svcfx::AddRange(&gBig, sizeof(gBig), kVTag | 0x20000);
             gRng.seed(seed * 1000 + 3);
             Blob first;
-            using BuildModeFn = uint32_t(__fastcall *)(void *, void *);
-            gIsBuildMode = side == 1 ? reinterpret_cast<BuildModeFn>(&cTSMainToolbarAdapters::IsBuildMode)
-                                     : ctx.Original<BuildModeFn>(0x5bb9f1);
             void *object = Build(ctx, first, side == 1);
             svcfx::AddRange(object, Sys::kSize, kTag);
             Dump(first, object, side == 1, tables);

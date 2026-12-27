@@ -10,7 +10,8 @@
 //   +0x2c mWidth, +0x30 mHeight     the level's size in pixels
 //   +0x34 mPitch                    bytes per row (per row of 4x4 blocks for the DXT formats)
 //   +0x38 mByteCount                the level's byte size
-//   +0x3c mFlag                     slots 15 / 16
+//   +0x3c mFlag                     slots 15 / 16: the image saves this level as a resource of its own, by its name,
+//                                   and not its pixels inline (cImageData::Write 0xab3b20)
 //   +0x40 mPixels                   the level's bytes (LevelPixels: VirtualAlloc'd from 0x1000 bytes up)
 //   +0x4c the vtordisp, +0x50 the virtual base cISGResource (vtable 0xe7648c, 25 slots; 18 / 19 answer "_lifo" / "6li")
 //
@@ -80,7 +81,7 @@ public:
     void Read(ifaces::cIGZPersistReader *reader) override;  // 0xab2cf0
     cPersistTypeInfo GetTypeInfo() override;                // 0xab3a30: {"cLevelInfo", 0xed534136, 9}
     void Write(ifaces::cIGZPersistWriter *writer) override; // 0xab3f10
-    uint32_t GetOwnerInfo() override;                       // the cSGResource part's (0xa3c750)
+    void *GetOwnerInfo() override;                       // the cSGResource part's (0xa3c750)
 
     // ---- cISGResource (the virtual base) ----
     const void *GetRecord18() override; // 0xab1c10: "_lifo"
@@ -89,7 +90,7 @@ public:
     // ---- this class's own slots (13-16 of the primary vtable) ----
     virtual cISGResource *GetResourceConst();  // 13 (0xab0350, both): the virtual base, null for null
     virtual cISGResource *GetResource();       // 14
-    virtual void SetFlag15(uint8_t value);     // 15 (0x677f80, folded)
+    virtual void SetFlag15(uint8_t value);     // 15 (0x677f80, folded): mFlag
     virtual uint8_t GetFlag16();               // 16 (shared 0x78e3d0)
 
     // 0xab0120 (thiscall, ret 4; returns this): the size words, the flag and a copy of the pixels; not the resource part.

@@ -3,7 +3,7 @@
 //
 // The world (tests/ts_services_fixture.h): the object starts as random bytes with its vtable a table of logging functions
 // (slots 25, 52, 76, 77, 96, 97, 98 log their arguments and answer what the seed sets), its animation system, persist
-// service and entry list (mRefB4) recording fakes; the stream is a fake whose dword reads (slots 8 and 9) take the next
+// service and entry list (mViewService) recording fakes; the stream is a fake whose dword reads (slots 8 and 9) take the next
 // word of a queue the seed draws, and whose string slot (15) logs the string it is given. cRZStopwatch::Elapsed (ours,
 // 0x1c9256) is stood in on both sides with a counter. Keys handed by address are logged word by word by the fakes.
 //
@@ -11,6 +11,7 @@
 // fake's reference count and the live-household cell.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
@@ -142,7 +143,8 @@ uint32_t __fastcall Self52(void *self, void *)
 }
 template <int S> uint32_t __fastcall SelfEntry(void *self, void *, uint32_t group, uint32_t name)
 {
-    Ev(evSelf), Ev(S), Ev(Norm(P(self))), Ev(group), Ev(name);
+    Ev(evSelf), Ev(S), Ev(Norm(P(self))), Ev(group);
+    LogText(reinterpret_cast<const char *>(uintptr_t(name)));
     return gA.self[S];
 }
 template <int S> uint32_t __fastcall SelfStream(void *self, void *, uint32_t stream)
@@ -163,9 +165,15 @@ uint32_t __fastcall StandElapsed(const void *watch, void *)
 uint32_t AnimLook(Obj *, uint32_t *args) // slot 17 (key, name, out)
 {
     LogKey(args[0], 2);
+    Ev(Norm(KeyWord(args[2], 0)));
     if (gA.animFinds == 1) Put(args[2], 0);
     if (gA.animFinds == 2) Put(args[2], P(&F(fFound)));
     return gA.animLooks;
+}
+uint32_t AddedKey(Obj *, uint32_t *args)
+{
+    LogKey(args[0], 2);
+    return 0;
 }
 uint32_t PersistFind(Obj *, uint32_t *args) // slot 7 (key, type, out, flag)
 {
@@ -221,7 +229,7 @@ uint32_t StreamRead(Obj *, uint32_t *args) // stream slots 8 / 9 when reading
 uint32_t StreamString(Obj *, uint32_t *args) // stream slot 15 (cIGZString *)
 {
     const auto *text = reinterpret_cast<const cRZString *>(uintptr_t(args[0]));
-    Ev(P(text->mVTable) == P(GameAddress<void>(cRZString::kVTable))), Ev(text->mRefCount);
+    Ev(vtpair::IsTable(P(text->mVTable), 0xd9b470)), Ev(text->mRefCount);
     Ev(uint32_t(text->mString.capacity()));
     LogText(text->mString.c_str());
     return 1;
@@ -265,8 +273,10 @@ struct Fixture {
 // Sets every fake's slots (the answers come from gA).
 void Wire(bool streamReads)
 {
-    F(fAnim).Set(17, "ppp", 0u, &AnimLook);
-    F(fAnim).Set(14, "p");
+    // Typed key and output temporaries may live on the stack. Compare both key words and the incoming
+    // resource, then the returned resource in gData, rather than the addresses of the temporaries.
+    F(fAnim).Set(17, "xpx", 0u, &AnimLook);
+    F(fAnim).Set(14, "x", 0u, &AddedKey);
     F(fAnim).Set(15, "pd");
     F(fAnim).Set(20, "d");
     F(fAnim).Set(33, 0, gA.self[0]);
@@ -360,10 +370,11 @@ void DrawWorld(std::mt19937 &gen, uint8_t *start, uint32_t *data)
 {
     for (uint32_t i = 0; i < kObjectSize; ++i) start[i] = uint8_t(gen());
     auto *sys = reinterpret_cast<cTSSGSystem *>(start);
-    sys->mVTable = gSelfVTable;
+    const void *const table = gSelfVTable; // the object's vtable word: the logging table
+    std::memcpy(sys, &table, sizeof table);
     sys->mAnimSystem.mObject = &F(fAnim);
     sys->mPersistService.mObject = &F(fPersist);
-    sys->mRefB4.mObject = gen() % 8 ? &F(fList) : nullptr;
+    sys->mViewService.mObject = gen() % 8 ? &F(fList) : nullptr;
     sys->mStatBucket = gen() % 10;
     for (unsigned i = 0; i < 16; ++i) data[i] = gen();
     std::memset(&gA, 0, sizeof(gA));
@@ -407,7 +418,7 @@ DIFF_TEST(sg_tssg_system_find_anim_resource, 0x24a470)
             const char *name = named ? gText[1] : nullptr;
             void **out = reinterpret_cast<void **>(&gData[4]);
             if (useOriginal) return original(gObject, gData, name, a3, out, force);
-            return Ours()->FindAnimResource(gData, name, a3, out, force);
+            return Ours()->cTSSGSystem::FindAnimResource(gData, name, a3, out, force);
         });
     }
 }
@@ -428,7 +439,7 @@ DIFF_TEST(sg_tssg_system_find_persist_resource, 0x24b410)
             const char *name = named ? gText[1] : nullptr;
             void **out = reinterpret_cast<void **>(&gData[4]);
             if (useOriginal) return original(gObject, gData, name, out);
-            return Ours()->FindPersistResource(gData, name, out);
+            return Ours()->cTSSGSystem::FindPersistResource(gData, name, out);
         });
     }
 }
@@ -446,7 +457,7 @@ DIFF_TEST(sg_tssg_system_load_entry, 0x24b720)
         const uint32_t group = gen();
         Compare(ctx, "load_entry", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, group, gText[1]);
-            return Ours()->LoadEntry(group, gText[1]);
+            return Ours()->cTSSGSystem::LoadEntry(group, gText[1]);
         });
     }
 }
@@ -464,7 +475,7 @@ DIFF_TEST(sg_tssg_system_save_entry, 0x2548b0)
         const uint32_t group = gen();
         Compare(ctx, "save_entry", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, group, gText[1]);
-            return Ours()->SaveEntry(group, gText[1]);
+            return Ours()->cTSSGSystem::SaveEntry(group, gText[1]);
         });
     }
 }
@@ -481,7 +492,7 @@ DIFF_TEST(sg_tssg_system_save, 0x24c890)
         DrawWorld(gen, start, data);
         Compare(ctx, "save", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, &F(fStream));
-            return Ours()->Save(&F(fStream));
+            return Ours()->cTSSGSystem::Save(&F(fStream));
         });
     }
 }
@@ -498,7 +509,7 @@ DIFF_TEST(sg_tssg_system_load, 0x24bf20)
         DrawWorld(gen, start, data);
         Compare(ctx, "load", seed, start, data, false, true, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, &F(fStream));
-            return Ours()->Load(&F(fStream));
+            return Ours()->cTSSGSystem::Load(&F(fStream));
         });
     }
 }
@@ -518,7 +529,7 @@ DIFF_TEST(sg_tssg_system_read_state, 0x24b9a0)
         gA.queue[4] = gen() % 6;
         Compare(ctx, "read_state", seed, start, data, true, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, &F(fStream));
-            return Ours()->ReadState(&F(fStream));
+            return Ours()->cTSSGSystem::ReadState(&F(fStream));
         });
     }
 }
@@ -535,7 +546,7 @@ DIFF_TEST(sg_tssg_system_write_state, 0x254a30)
         DrawWorld(gen, start, data);
         Compare(ctx, "write_state", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return original(gObject, &F(fStream));
-            return Ours()->WriteState(&F(fStream));
+            return Ours()->cTSSGSystem::WriteState(&F(fStream));
         });
     }
 }
@@ -552,7 +563,7 @@ DIFF_TEST(sg_tssg_system_load_neighborhood_animation, 0x24b520)
         DrawWorld(gen, start, data);
         Compare(ctx, "load_neighborhood_animation", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else Ours()->LoadNeighborhoodAnimation();
+            else Ours()->cTSSGSystem::LoadNeighborhoodAnimation();
             return 0;
         });
     }
@@ -570,7 +581,7 @@ DIFF_TEST(sg_tssg_system_save_neighborhood_animation, 0x2546a0)
         DrawWorld(gen, start, data);
         Compare(ctx, "save_neighborhood_animation", seed, start, data, false, false, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else Ours()->SaveNeighborhoodAnimation();
+            else Ours()->cTSSGSystem::SaveNeighborhoodAnimation();
             return 0;
         });
     }

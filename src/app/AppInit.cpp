@@ -1,14 +1,20 @@
 #include "app/AppInit.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/Singleton_20ddfb.h"
+#include "game/import_slots.h"
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZString.h"
+#include "gz/cIGZApp.h"
+#include "gz/cIGZFrameWork.h"
+#include "misc/ClassesRound4.h" // BitMask (0xb39370)
 
 namespace appinit {
 
 namespace {
+
+// The app common globals once looked up, and the processor mask as first read.
+inline cITSAppCommon *&AppCommonCache() { return ts2_rva_10cc040; }
+inline uint32_t &OptionMaskCell() { return ts2_rva_10faf94; }
+inline SteamContext *SteamAppsContext() { return &ts2_rva_1081a88; }
 
 struct LanguageName {
     const char *name;
@@ -23,13 +29,23 @@ constexpr LanguageName kLanguages[] = {
     {"schinese", 0x11},  {"thai", 0x13},    {"koreana", 0x14},
 };
 
-// The import at 0xd9a700 (SteamInternal_ContextInit, __cdecl, one argument: the address of a static
-// context at 0x1081a88). Its result points to the interface pointer.
-constexpr uint32_t kSteamContextInitSlotRva = 0xd9a700;
-constexpr uint32_t kSteamAppsContextRva = 0x1081a88;
-constexpr int kSteamAppsGetCurrentGameLanguage = 4;
-constexpr int kFrameworkSlotCommandLine = 21;
-constexpr int kCmdLineSlotSwitchWithValue = 8;
+// The part of Steam's ISteamApps the game uses (the SDK's slot order).
+class ISteamApps {
+public:
+    virtual bool BIsSubscribed() = 0;
+    virtual bool BIsLowViolence() = 0;
+    virtual bool BIsCybercafe() = 0;
+    virtual bool BIsVACBanned() = 0;
+    virtual const char *GetCurrentGameLanguage() = 0; // slot 4
+};
+
+// The import at 0xd9a700 (SteamInternal_ContextInit, __cdecl): given the address of the game's static
+// ISteamApps context (0x1081a88), it returns the context, whose first word is the interface.
+ISteamApps *SteamApps()
+{
+    using ContextInit = ISteamApps **(__cdecl *)(void *context);
+    return *ImportSlot<ContextInit, &ts2_rva_d9a700>()(SteamAppsContext());
+}
 
 } // namespace
 
@@ -40,94 +56,60 @@ int32_t LanguageIdFromName(const std::string &name)
     return -1;
 }
 
-void __fastcall InitLanguage(void *, void *)
+void InitLanguage()
 {
-    int32_t language = 1;
+    uint32_t language = 1;
 
-    void *framework = GetServiceObject();
-    using GetCmdLine = cIGZCmdLine *(__thiscall *)(void *);
-    cIGZCmdLine *source = VirtualCall<GetCmdLine, kFrameworkSlotCommandLine>(framework);
-    cRZCmdLine commandLine;
-    commandLine.Construct(source);
+    cRZCmdLine commandLine(RZFramework()->CommandLine());
 
     cRZString value;
-    value.Construct();
-    cRZString key;
-    key.Construct("l");
-    using IsSwitch = uint32_t(__thiscall *)(void *, const void *, void *, uint32_t);
-    bool present = static_cast<uint8_t>(VirtualCall<IsSwitch, kCmdLineSlotSwitchWithValue>(&commandLine, &key, &value, 1)) != 0;
-    key.Destruct();
-
-    bool known = false;
-    if (present) {
-        void *service = GetLanguageService();
-        using Lookup = uint32_t(__thiscall *)(void *, const void *, int32_t *);
-        known = static_cast<uint8_t>(VirtualCall<Lookup, kLanguageSlotLookup>(service, &value, &language)) != 0;
+    bool present = commandLine.IsSwitchPresent(cRZString("l"), value, true);
+    if (!present || !LanguageManager()->LanguageFromName(&value, &language)) {
+        language = static_cast<uint32_t>(LanguageIdFromName(SteamApps()->GetCurrentGameLanguage()));
     }
-    if (!known) {
-        language = -1;
-        using ContextInit = void **(__cdecl *)(void *);
-        void **context = (*GameAddress<ContextInit>(kSteamContextInitSlotRva))(GameAddress<void>(kSteamAppsContextRva));
-        void *apps = *context;
-        using GetLanguage = const char *(__thiscall *)(void *);
-        std::string name(VirtualCall<GetLanguage, kSteamAppsGetCurrentGameLanguage>(apps));
-        language = LanguageIdFromName(name);
-    }
-
-    void *service = GetLanguageService();
-    using SetLanguage = uint32_t(__thiscall *)(void *, int32_t);
-    VirtualCall<SetLanguage, kLanguageSlotSetLanguage>(service, language);
-
-    value.Destruct();
-    commandLine.Destruct();
+    LanguageManager()->SetLanguage(language);
 }
 
-void *GetCachedCommonImpl()
+cITSAppCommon *GetCachedCommonImpl()
 {
-    void **cache = GameAddress<void *>(kCommonImplCacheRva);
-    if (*cache == nullptr) {
-        void *framework = GetServiceObject();
-        using GetApp = void *(__thiscall *)(void *);
-        void *app = VirtualCall<GetApp, kFrameworkSlotApp>(framework);
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, void **);
-        VirtualCall<Query, 0>(app, kCommonImplInterfaceId, cache);
-        void *found = *cache;
-        using Release = uint32_t(__thiscall *)(void *);
-        VirtualCall<Release, 2>(found);
+    cITSAppCommon *&cache = AppCommonCache();
+    if (cache == nullptr) {
+        RZFramework()->Application()->QueryInterface(kCommonImplInterfaceId, reinterpret_cast<void **>(&cache));
+        cache->Release();
     }
-    return *cache;
+    return cache;
 }
 
-namespace {
-template <int Slot> uint32_t ForwardToCommonImpl(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
+bool __cdecl AddAppOption(uint32_t group, uint32_t id, const char *text, uint32_t flag, int32_t length)
 {
-    void *object = GetCachedCommonImpl();
-    using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<Fn, Slot>(object, a, b, c, d, e);
+    return GetCachedCommonImpl()->AddOption(group, id, text, flag, length);
 }
-} // namespace
 
-uint32_t __cdecl CommonImplSlot3(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) { return ForwardToCommonImpl<3>(a, b, c, d, e); }
-uint32_t __cdecl CommonImplSlot4(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) { return ForwardToCommonImpl<4>(a, b, c, d, e); }
-uint32_t __cdecl CommonImplSlot5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) { return ForwardToCommonImpl<5>(a, b, c, d, e); }
+bool __cdecl GetAppOptionText(uint32_t id, cIGZString *out, uint32_t a, uint32_t b, int32_t mask)
+{
+    return GetCachedCommonImpl()->GetOptionText(id, out, a, b, mask);
+}
+
+bool __cdecl GetAppOptionList(uint32_t id, void *list, uint32_t a, uint32_t b, int32_t mask)
+{
+    return GetCachedCommonImpl()->GetOptionList(id, list, a, b, mask);
+}
 
 // ---- option flags ----
 
 uint32_t __cdecl GetOptionMask()
 {
-    uint32_t *mask = GameAddress<uint32_t>(kOptionMaskRva);
-    if (*mask == 0) {
+    uint32_t &mask = OptionMaskCell();
+    if (mask == 0) {
         cRZString text;
-        text.Construct();
         uint32_t bit = 1;
         for (int i = 0; i < 32; ++i) {
-            if (static_cast<uint8_t>(CommonImplSlot4(kOptionQueryId, reinterpret_cast<uint32_t>(&text), 1, 0, bit)) != 0) *mask |= bit;
+            if (GetAppOptionText(kOptionQueryId, &text, 1, 0, static_cast<int32_t>(bit))) mask |= bit;
             bit = (bit << 1) | (bit >> 31);
         }
-        *mask |= 0x1000;
-        text.Destruct();
+        mask |= 0x1000;
     }
-    return *mask;
+    return mask;
 }
 
 uint32_t __cdecl HighestOptionBit()
@@ -147,53 +129,36 @@ uint32_t __cdecl HasOptionBits(uint32_t bits)
     return (common & ~0xffu) | static_cast<uint32_t>(common == bits);
 }
 
-void __fastcall ReadApplicationOptions(void *, void *)
+uint32_t __cdecl IsOptionSet(uint32_t index)
 {
-    void *framework = GetServiceObject();
-    using GetCmdLine = cIGZCmdLine *(__thiscall *)(void *);
-    cIGZCmdLine *commandLine = VirtualCall<GetCmdLine, 21>(framework);
-    cRZString commandText;
-    commandText.Construct();
-    cIGZCmdLine *line = commandLine;
-    using GetText = uint32_t(__thiscall *)(void *, void *);
-    VirtualCall<GetText, 5>(line, &commandText);
+    return HasOptionBits(BitMask(index));
+}
 
-    cRZString optionA, optionB, optionC;
-    optionA.Construct();
-    CommonImplSlot4(0x2bcfce83, reinterpret_cast<uint32_t>(&optionA), 1, 0, 0xffffffffu);
-    optionB.Construct();
-    CommonImplSlot4(0xebcfce8e, reinterpret_cast<uint32_t>(&optionB), 1, 0, 0xffffffffu);
-    optionC.Construct();
-    CommonImplSlot4(0x6bcfce93, reinterpret_cast<uint32_t>(&optionC), 1, 0, 0xffffffffu);
+void ReadApplicationOptions()
+{
+    cRZString commandText;
+    RZFramework()->CommandLine()->GetCommandLineText(commandText);
+
+    cRZString optionA;
+    GetAppOptionText(0x2bcfce83, &optionA, 1, 0, -1);
+    cRZString optionB;
+    GetAppOptionText(0xebcfce8e, &optionB, 1, 0, -1);
+    cRZString optionC;
+    GetAppOptionText(0x6bcfce93, &optionC, 1, 0, -1);
 
     cRZString flagText;
-    flagText.Construct();
     uint32_t top = HighestOptionBit();
-    for (uint32_t bit = 0; bit <= top; ++bit) CommonImplSlot4(kOptionQueryId, reinterpret_cast<uint32_t>(&flagText), 1, 0, 1u << bit);
-
-    flagText.Destruct();
-    optionC.Destruct();
-    optionB.Destruct();
-    optionA.Destruct();
-    commandText.Destruct();
+    for (uint32_t bit = 0; bit <= top; ++bit) GetAppOptionText(kOptionQueryId, &flagText, 1, 0, static_cast<int32_t>(1u << bit));
 }
 
-// ---- constructors ----
-
-
-cGZPropertySetBase *cGZPropertySetBase::Construct()
+void __fastcall AppInitAdapters::InitLanguage(void *, void *)
 {
-    mVTable = GameAddress(kVTable);
-    for (uint32_t &f : mFields) f = 0;
-    return this;
+    appinit::InitLanguage();
 }
 
-cGZPropertySetString *cGZPropertySetString::Construct()
+void __fastcall AppInitAdapters::ReadApplicationOptions(void *, void *)
 {
-    cGZPropertySetBase::Construct();
-    mVTable = GameAddress(kVTable);
-    mTail[0] = mTail[1] = mTail[2] = 0;
-    return this;
+    appinit::ReadApplicationOptions();
 }
 
 } // namespace appinit

@@ -2,31 +2,35 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
+#include "game/owned.h"
+#include "gz/cGZDBSDFRecord.h"
+#include "gz/cGZPersistDBSegment.h"
+#include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cGZRESIDtoExtensionMap.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "gz/cRZAutoRefCount.h"
+#include "rz/GameAllocator.h" // GZServiceAllocator
+#include "rz/cRZCallbackTimer.h"
+#include "rz/cRZRandom.h"
+#include "rz/cRZString.h"
 
-class cIGZString;
-class cRZString;
+class DirectoryScan;
+class cIGZFileNameToResKeyConverter;
+class cIGZPersistResourceKeyFilter;
 
 // The containers are MSVC 14.40 std::unordered_map / std::list, the same types and layout the game uses, so the
 // game's tables can be worked on with ours. The hashers are not noexcept on purpose: the game's clear() is the
 // plain one (free every node, reset every bucket), which MSVC uses only when the hasher may throw.
 
-// A resource key as the directory segment stores it: type, group, instance, and the high instance ("resource").
-struct DirResourceKey {
-    uint32_t type;
-    uint32_t group;
-    uint32_t instance;
-    uint32_t resource;
+// The file table hashes a key by its instance and compares all four fields.
+struct DirKeyHash {
+    size_t operator()(const cGZPersistResourceKey &key) const { return key.instance; }
 };
-struct DirResourceKeyHash {
-    size_t operator()(const DirResourceKey &key) const { return key.instance; } // the instance is the hash
-};
-struct DirResourceKeyEqual {
-    bool operator()(const DirResourceKey &a, const DirResourceKey &b) const
+struct DirKeyEqual {
+    bool operator()(const cGZPersistResourceKey &a, const cGZPersistResourceKey &b) const
     {
         return a.type == b.type && a.group == b.group && a.instance == b.instance && a.resource == b.resource;
     }
@@ -34,364 +38,422 @@ struct DirResourceKeyEqual {
 
 // A cached answer to "which file has this instance with resource 0 ignored" (see FindEntry).
 struct DirInstanceProbe {
-    bool found;        // node +0x0c
-    uint32_t resource; // node +0x10: the high instance of the file that matched
+    bool found;
+    uint32_t resource; // the resource of the file that matched
 };
 struct DirInstanceHash {
     size_t operator()(uint32_t instance) const { return instance; }
 };
 
-// A counted pointer to an open record (a cGZDBSDFRecord; its cIGZPersistDBRecord face is at +8). Destroying it
-// releases the record through its slot 2, as the game's list node destructor does.
+// A counted pointer to an open record. Destroying it releases the record, as the game's list node destructor does.
 struct DirOpenRecord {
-    void *record = nullptr;
-    explicit DirOpenRecord(void *r) : record(r) {}
-    DirOpenRecord(const DirOpenRecord &) = delete;
+    cGZDBSDFRecord *record = nullptr;
+    explicit DirOpenRecord(cGZDBSDFRecord *r) : record(r) {}
+    DirOpenRecord(const DirOpenRecord &other) : record(other.record)
+    {
+        if (record) record->AddRef();
+    }
     DirOpenRecord &operator=(const DirOpenRecord &) = delete;
-    ~DirOpenRecord();
-    // The record's interface pointer as the game compares it: record + 8, or null for a null record.
-    const void *Face() const { return record ? static_cast<const uint8_t *>(record) + 8 : nullptr; }
+    ~DirOpenRecord()
+    {
+        if (record) record->Release();
+    }
+    // The record's handle as the game compares it (its cGZPersistDBRecord face; null for a null record).
+    const cIGZPersistDBRecord *Face() const { return static_cast<const cGZPersistDBRecord *>(record); }
 };
 
-// A file name kept as a cRZString value (vtable, std::string, reference count; 0x20 bytes).
-struct DirFileName {
-    const void *vtable; // the game's cRZString vtable
-    std::string text;
-    uint32_t refCount;
-};
-
-// One file of the directory: its name (relative to the segment's path) and its open records.
+// One file of the directory: its name (relative to the segment's path) and its open records, newest first.
 struct DirFileEntry {
-    DirFileName name;                 // node +0x18
-    std::list<DirOpenRecord> open;    // node +0x38
+    cRZString name;
+    std::list<DirOpenRecord> open;
 
-    // 0x9a0d70 (__thiscall on the entry, one stack argument): removes the first open record whose face is `face`.
-    void RemoveOpenRecord(const void *face);
+    DirFileEntry() = default;
+    // 0x99e3e0: constructs an entry with `fileName` and an empty open-record list.
+    explicit DirFileEntry(const cRZString &fileName) : name(fileName) {}
+    // 0x99e2c0: copies `name` and each open record (AddRef on each non-null record).
+    DirFileEntry(const DirFileEntry &other) = default;
+    DirFileEntry(DirFileEntry &&) = default;
+    DirFileEntry &operator=(const DirFileEntry &) = delete;
+    // 0x99e7b0: destroys `open` (releasing each record) then `name`.
+    ~DirFileEntry() = default;
+
+    // 0x9a0d70: removes the first open record whose handle is `face`.
+    void RemoveOpenRecord(const cIGZPersistDBRecord *face);
 };
 
 using DirProbeMap = std::unordered_map<uint32_t, DirInstanceProbe, DirInstanceHash>;
-using DirFileMap = std::unordered_map<DirResourceKey, DirFileEntry, DirResourceKeyHash, DirResourceKeyEqual>;
+using DirFileMap = std::unordered_map<cGZPersistResourceKey, DirFileEntry, DirKeyHash, DirKeyEqual>;
 static_assert(sizeof(DirProbeMap) == 0x20 && sizeof(DirFileMap) == 0x20, "MSVC unordered_map layout");
 static_assert(sizeof(DirFileEntry) == 0x28, "file entry: name and list");
 
 // The key list GetResourceKeyList appends to: its memory comes from the allocator service.
-using DirKeyVector = std::vector<DirResourceKey, GZServiceAllocator<DirResourceKey>>;
+using DirKeyVector = std::vector<cGZPersistResourceKey, GZServiceAllocator<cGZPersistResourceKey>>;
 
-// cGZDBSegmentDirectoryFiles: a database segment backed by a directory of loose files, next to the .package
-// segments (cGZDBSegmentPackedFile). Primary vtable 0xe5ed64 (37 slots: cIGZPersistDBSegmentDirectoryFiles
-// and cIGZUnknown at +0); the cGZPersistDBSegment subobject at +4 has vtable 0xe5edfc (50 slots). RVAs are
-// 1.18.0.187.
+// cGZDBSegmentDirectoryFiles: a database segment backed by a directory of loose files (one file per resource key),
+// next to the .package segments (cGZDBSegmentPackedFile). RVAs are 1.18.0.187.
 //
-// Field map, from the code of the slots below (primary offsets):
-//   +0x00  primary vtable (37 slots)
-//   +0x04  cGZPersistDBSegment subobject (0x18 bytes, see cGZPersistDBSegment.h); its vtable is 0xe5edfc
-//   +0x08  reference count (int32) shared with the subobject: Release updates it with RZAtomicAdd
-//   +0x0c..+0x1b  the subobject's lock, segment cache and namespace (not used by these slots)
-//   +0x3c  byte flag, set to 1 by vf4 (only once)
-//   +0x4c  embedded object (its vtable pointer is at +0x4c); vf9 calls its slot 16 with the argument
-//   +0x78, +0x79, +0x7a  bytes stored by vf15 and vf16 (meaning not known)
-//   +0x7c  embedded object (vf14 forwards to its slot 3; not mapped further)
-//   +0xac  object pointer, reference-counted by vf23 (SetObjectAC)
-//   +0xb0  byte stored by vf28 (meaning not known)
-//   +0x44  state dword (the subobject reads it at sub +0x40): bits 0..1 nonzero means open; IsWritable
-//          reads bit 1
-//   +0x48  byte (sub +0x44), set by AutoOpen
-//   +0x49  byte (sub +0x45), set by AutoOpen
-//   +0x50  path: std::string (MSVC layout: buffer at +0x50, size at +0x60, capacity at +0x64). vf8 (GetPath)
-//          passes it to the output string's FromChar(data, size)
-//   +0x70  dword (sub +0x6c): SetSegmentID stores the ID here, but only while this is zero
-//   +0x74  dword (sub +0x70): SetSegmentID stores the ID here every time
-// Not mapped yet: +0x18..+0x3b beyond the subobject, +0x68..+0x6f, +0x7b..+0xab apart from +0x7c's embedded object,
-// and the members after +0xb0.
+// Faces in the game's order:
+//   +0  cIGZPersistDBSegmentDirectoryFiles 0xe5ed64 (37 slots)
+//   +4  cGZPersistDBSegment                0xe5edfc (50 slots; QueryInterface, AddRef, Release, Init, Shutdown, Open,
+//                                                    GetPath, SetPath and the deleting destructor are shared with the
+//                                                    +0 face, the game's +4 entries being adjustor thunks)
 //
-// Calls through other objects' vtables (the primary's slot 1 for AddRef, the subobject's slot 34 for the
-// deleting destructor, the output string's slot 3) are made as the original makes them.
-class cGZDBSegmentDirectoryFiles {
+// Files are named by their key: the instance in hex (and the group, when it is not the segment's), or through a key
+// converter set with SetKeyConverter; the extension gives the type (the extension map, filled from the "CN_DBSDF"
+// registry entries on Open). The table of files is built on Open (BuildKeyList, from the segment cache when it still
+// matches the directory) and kept up to date by Refresh, on a timer when auto-refresh is on.
+class cGZDBSegmentDirectoryFiles : public cIGZPersistDBSegmentDirectoryFiles, public cGZPersistDBSegment {
 public:
-    static constexpr uint32_t kVTable = 0xe5ed64;
+    static constexpr uint32_t kVTable = 0xe5ed64;    // the game's tables
     static constexpr uint32_t kSubVTable = 0xe5edfc;
-    static constexpr uint32_t kIdSelf = 0x856c8cf7;  // cIGZPersistDBSegmentDirectoryFiles: +0
-    static constexpr int kDeleteSlot = 34;           // subobject's slot 0x88: deleting destructor
+    static const void *OwnVTable();                  // ours (vtable pairs, tests/vt_pairs.cpp)
+    static const void *OwnSegmentVTable();           // the +4 face's
+    static constexpr uint32_t kIdSelf = cIGZPersistDBSegmentDirectoryFiles::kIid; // +0
 
-    // Slot 0, 0x9a2660. The id 0x856c8cf7 stores this in *ppvObj and calls AddRef through the vtable of this.
-    // Any other id goes to the subobject's QueryInterface (cGZPersistDBSegment, 0x99cf70) with this + 4,
-    // which accepts the ids 1 and 0x656b8f0c.
-    bool QueryInterface(uint32_t riid, void **ppvObj);
-    // Slot 2, 0x9a27b0: RZAtomicAdd on the count at +8 by -1. A nonzero result is returned as is. At zero,
-    // the subobject's slot 34 is called with no arguments (the count is not reset) and 0 is returned.
-    uint32_t Release();
-    // Slot 4, 0x9a1de0: sets the flag at +0x3c to 1 if it is zero. Returns nothing (the original leaves
-    // al = 1, which no caller reads).
-    void SetFlag3C();
-    // Slot 8, 0x9a1b70: out->FromChar(path data, path size), out's slot 3 (cIGZString, this = out).
-    void GetPath(cIGZString *out);
-    // Slot 9, 0x9a29c0 (one argument): false when the state has bits 0..1 set or when arg's slot 8 answers
-    // nonzero. Otherwise calls the embedded object's slot 16 with arg, appends '\\' to the path unless its
-    // last character is '\\' or '/', and returns true. ORIGINAL-BUG: an empty path reads the byte before its
-    // buffer for that test (see the comment at the spot).
-    bool Vf9(void *arg);
-    // Slot 15, 0x9a28b0 (two byte arguments): stores them at +0x78 and +0x79. Returns nothing.
-    void SetBytes78(uint8_t a, uint8_t b);
-    // Slot 16, 0x9a28a0 (one byte argument): stores it at +0x7a.
-    void SetByte7A(uint8_t a);
-    // Slot 23, 0x9a2980 (one argument): the object pointer at +0xac becomes obj. AddRef on obj (when it is not
-    // null and differs from the old one) is called before the Release of the old one. Returns true.
-    bool SetObjectAC(void *obj);
-    // Slot 28, 0x1d3ac0 (one byte argument): stores it at +0xb0.
-    void SetByteB0(uint8_t a);
-    // Slot 31, 0x9a0990 (two arguments): calls its own slot 32 with (a, b, 2) and returns that call's eax.
-    uint32_t Vf31(uint32_t a, uint32_t b);
-    // Slot 36, 0x9a2fa0 (three arguments): a tail jump to its own slot 35 with the same arguments.
-    uint32_t Vf36(uint32_t a, uint32_t b, uint32_t c);
+    // 0x99e4c0: empty tables and path, the hex naming with leading digits, a refresh period of 120 seconds, the random
+    // source seeded from the clock.
+    cGZDBSegmentDirectoryFiles();
+    // 0x99ebf0 (the deleting destructor; the +4 face's slot 33 is its thunk 0x99eaeb): Shutdown, then the members (the
+    // timer, then the key converter's reference) and the base. noexcept because ~cRZAutoRefCount is noexcept(false)
+    // (mKeyConverter), which would otherwise make this destructor potentially-throwing against the base's (C2694).
+    ~cGZDBSegmentDirectoryFiles() noexcept override;
+    cGZDBSegmentDirectoryFiles(const cGZDBSegmentDirectoryFiles &) = delete;
+    cGZDBSegmentDirectoryFiles &operator=(const cGZDBSegmentDirectoryFiles &) = delete;
 
-    // Slot 5, 0x9a2a60 (Shutdown): true at once when +0x3c is clear. Otherwise clears it, stops the timer (its
-    // slot 7), closes through the subobject's slot 9 when open, resets +0x40 = 1, the path, +0x70/+0x74 = 0 and the
-    // bytes +0x78/+0x79 = 1/0, destroys and frees the +0x6c object, clears the extension map (its slot 6) and the
-    // files, releases +0xac (nulled first) and returns the base's Shutdown.
-    bool Shutdown();
-    // Slot 14, 0x99ed70: a tail jump to slot 3 of the extension map at +0x7c with the caller's arguments.
-    // Two stack arguments are forwarded; the map's answer is returned.
-    uint32_t Vf14(uint32_t a, uint32_t b);
-    // Slot 17, 0x9a14a0 (key, out): EnsureOpen; false when FindEntry finds nothing, else out's slot 17 (Copy)
-    // gets the file's name and true is returned.
-    bool GetFileName(const DirResourceKey *key, cIGZString *out);
-    // Slot 18, 0x9a1520 (key, out): this's slot 17 into a local cRZString; on success out = the path (out's
-    // slot 17 with +0x4c) followed by the name (slot 20, Append(data, size)).
-    bool GetFilePath(const DirResourceKey *key, cIGZString *out);
-    // Slot 21, 0x9a1100 (type, out key): EnsureOpen; false unless +0x3c is set. out = {type, +0x70, n, (left)}
-    // for n counting up from +0x40 (which is advanced past each n tried) until a key is not in the files table;
-    // true then. False when +0x40 reaches 0xffffffff.
-    bool NewKey(uint32_t type, DirResourceKey *out);
-    // Slot 22, 0x9a0c80 (names, max): under the lock, EnsureOpen; without names returns the file count, else
-    // writes file names (FromChar, slot 3) into names[0..] in table order until max or a null entry; returns n.
-    uint32_t GetFileNames(cIGZString **names, uint32_t max);
-    // Slot 26, 0x9a2920 (enable byte, seconds): when enable differs from +0xb2: off stops the timer (slot 7), on
-    // starts it (StartRefreshTimer) if +0x3c is set; stores it. +0xb4 = max(seconds, 15). Returns true.
-    bool SetAutoRefresh(uint8_t enable, uint32_t seconds);
-    // Slot 35, 0x9a2fb0 (key, out name, extension): the key is copied and translated by the namespace (+0x18,
-    // slot 3) when there is one; with an object at +0xac its slot 5 (key copy, out, extension, this) answers. Otherwise
-    // the extension map's slot 5 (&type, extension) must accept the type (else this's slot 30 logs and false);
-    // out's Sprintf (slot 31) then writes the instance in hex (format 0xe5f120), or instance and group (0xe5f128)
-    // when the group is not +0x70. Returns true.
-    bool GetFileNameFromKey(const DirResourceKey *key, cIGZString *out, uint32_t extension);
+    // cIGZUnknown, for both faces.
+    // Slot 0, 0x9a2660: kIdSelf answers the +0 face; any other id goes to the base (the +4 face's ids).
+    bool QueryInterface(uint32_t riid, void **ppvObj) override;
+    // Slot 1, 0x99f310 (folded with other classes' counters, so not hooked): the count goes up by one.
+    uint32_t AddRef() override;
+    // Slot 2, 0x9a27b0: the count goes down by one; at zero, Destroy (the count is not reset) and 0.
+    uint32_t Release() override;
 
-    // Slot 6, 0x9a1fc0 (Open: read, write bytes): true at once when already open. Without +0x3c, with an empty
-    // path or with neither access asked: slot 30 logs 0xe5ef20, the state is cleared and false returned. Else the
-    // state becomes 1 (read) | 2 (write); for writing with +0x3d set the directory must exist (DirectoryExists, else
-    // log 0xe5eec8, state cleared, false). A DirectoryScan of the path (not scanned) goes to +0x6c when there is none;
-    // the framework's slot 5 (0x25076b9e, 0xa237613c) gives a listener whose slot 7 registers "CN_DBSDF" with the
-    // callback 0x99fb10 and this (false: released, false returned). Then slot 33 (BuildKeyList) answers; on success
-    // with +0xb2 the refresh timer is started. The listener is released (slot 2).
-    bool Open(uint8_t read, uint8_t write);
-    // Slot 13, 0x9a1bb0 (out): a new extension map (refcount 1) filled from the one at +0x7c (CopyFrom) into *out;
-    // true.
-    bool CopyExtensionMap(void **out);
-    // Slot 19, 0x9a15f0 (name, extension, out key): the key a file name stands for. With +0xac: the name and extension
-    // are joined (0x1c2732) and +0xac's slot 4 (path, out, this) answers. Else instance and group come from hex digits:
-    // with +0x78, 8 leading hex digits are the instance (16: then the group); else with +0x79, 8 trailing ones the
-    // instance (16: instance then group); else with +0x7a the instance is Crc24(name) | 0xff000000; the group is +0x70
-    // unless read. The extension map's slot 4 gives the type (else false). out = {type, group, instance}
-    // (resource untouched); the namespace (+0x18, slot 4) translates it in place. True.
-    bool KeyFromFileName(const cIGZString *name, const cIGZString *extension, DirResourceKey *out);
-    // Slot 20, 0x9a1e80 (file name): with +0xac its slot 3 (name, this) answers. Else the name without extension
-    // (0x1c1ea9) and the extension (0x1c1e0e, its leading '.' removed) go to slot 19 with a scratch key.
-    bool IsResourceFileName(const cIGZString *fileName);
+    // cIGZPersistDBSegmentDirectoryFiles (the +0 face).
+    // Slot 3, 0x1c04e0 (shared): the +4 face.
+    cIGZPersistDBSegment *AsPersistDBSegment() override;
+    // Slot 4, 0x9a1de0 (+4 slot 3): marks the segment initialised. True.
+    bool Init() override;
+    // Slot 5, 0x9a2a60 (+4 slot 4): true at once unless initialised. Otherwise stops the refresh timer, closes when
+    // open, resets the path, ids, next instance and hex naming, drops the scan, the extensions and the files, releases
+    // the key converter and returns the base's Shutdown.
+    bool Shutdown() override;
+    // Slot 6, 0x9a1fc0 (+4 slot 5): true at once when already open. Not initialised, an empty path or neither access
+    // asked: logged, false. For writing with mWriteNeedsDirectory the directory must exist. Fills the extension map
+    // from the registry's "CN_DBSDF" entries for the group (AddRegisteredExtensions), then BuildKeyList answers; on
+    // success with auto-refresh the timer is started.
+    uint8_t Open(bool read, bool write) override;
+    // Slot 7, 0x1d3f80 (shared): the path.
+    const cIGZString *GetPathString() override;
+    // Slot 8, 0x9a1b70 (+4 slot 11): path = the directory.
+    void GetPath(cIGZString &path) override;
+    // Slot 9, 0x9a29c0 (+4 slot 12): false while open or for an empty path. Otherwise stores it, a '\\' appended unless
+    // it ends in one or in '/'. True.
+    bool SetPath(const cIGZString &path) override;
+    // Slot 10, 0x1d44f0 (shared).
+    void SetGroupID(uint32_t group) override;
+    // Slot 11, 0x1d3db0 (folded with the +4 face's GetSegmentID: the same body at another offset).
+    uint32_t GetGroupID() override;
+    // Slot 12, 0x1d3ae0 (shared): the extension map itself, no reference added.
+    cIGZPersistRESIDtoExtensionMap *GetExtensionMap() override;
+    // Slot 13, 0x9a1bb0: a new map (one reference) holding a copy of the extensions, into *out. True.
+    bool CopyExtensionMap(cIGZPersistRESIDtoExtensionMap **out) override;
+    // Slot 14, 0x99ed70: the extension map's AddExtension.
+    bool AddExtension(uint32_t type, const cIGZString &extension) override;
+    // Slot 15, 0x9a28b0: which hex digits of a file name are its instance (see KeyFromFileName).
+    void SetHexInstanceDigits(bool leading, bool trailing) override;
+    // Slot 16, 0x9a28a0: names without hex digits get the hash of the name as instance.
+    void SetHashNameInstances(bool hash) override;
+    // Slot 17, 0x9a14a0: EnsureOpen; false when FindEntry finds nothing, else out = the file's name. True.
+    bool GetFileName(const cGZPersistResourceKey *key, cIGZString *out) override;
+    // Slot 18, 0x9a1520: GetFileName into a local; on success out = the path followed by the name.
+    bool GetFilePath(const cGZPersistResourceKey *key, cIGZString *out) override;
+    // Slot 19, 0x9a15f0: the key a file name (without extension) and extension stand for. With a key converter: the
+    // joined name answers through it. Else instance and group come from hex digits: with mHexLeading, 8 leading hex
+    // digits are the instance (16: then the group); else with mHexTrailing, 8 trailing ones the instance (16: instance
+    // then group); else with mHashNameInstances the instance is Crc24(name) | 0xff000000; the group is the segment's
+    // unless read. The extension gives the type (else false). out = {type, group, instance} (resource untouched); the
+    // namespace translates it in place. True.
+    bool KeyFromFileName(const cIGZString *name, const cIGZString *extension, cGZPersistResourceKey *out) override;
+    // Slot 20, 0x9a1e80: with a key converter it answers. Else the name without extension and the extension (its
+    // leading '.' removed) go to KeyFromFileName with a scratch key.
+    bool IsResourceFileName(const cIGZString *fileName) override;
+    // Slot 21, 0x9a1100: EnsureOpen; false unless initialised. out = {type, group, n} for n counting up from
+    // mNextInstance (advanced past each n tried) until a key is not in the files table; true then. False when
+    // mNextInstance reaches 0xffffffff.
+    bool NewKey(uint32_t type, cGZPersistResourceKey *out) override;
+    // Slot 22, 0x9a0c80: under the lock, EnsureOpen; without names the file count, else the file names into
+    // names[0..] in table order until max or a null entry; the count written.
+    uint32_t GetFileNames(cIGZString **names, uint32_t max) override;
+    // Slot 23, 0x9a2980: the new converter gets a reference (when it is not null and differs) before the old one is
+    // released. True.
+    bool SetKeyConverter(cIGZFileNameToResKeyConverter *converter) override;
+    // Slot 24, 0x24ad60 (shared): no reference added.
+    cIGZFileNameToResKeyConverter *GetKeyConverter() override;
+    // Slot 25, 0x67ef90 (shared).
+    bool GetAutoRefresh() override;
+    // Slot 26, 0x9a2920: a change of `enable` stops the timer, or starts it when initialised. The period becomes
+    // max(seconds, 15). True.
+    bool SetAutoRefresh(bool enable, uint32_t seconds) override;
+    // Slot 27, 0x9a00b0: false unless initialised. Lists the directory's files and keeps those IsResourceFileName
+    // accepts, lowercased; when some are kept and the table has files, the table's names (lowercased) are matched
+    // against them: every unmatched name is reported removed and every unmatched listed file added (FileChanged); true
+    // when anything was reported. With auto-refresh the timer is restarted with a fresh random delay.
+    bool Refresh() override;
+    // Slot 28, 0x1d3ac0: FindEntry may match a key with resource 0 by its instance alone.
+    void SetMatchInstanceOnly(bool value) override;
+    // Slot 29, 0x1d3aa0 (shared): FindEntry may match a key with a resource by its resource-0 file.
+    void SetMatchResourceZero(bool value) override;
+    // Slot 30, 0x300a0 (shared, empty in this build): the log the other slots write to.
+    void Log(const char *text) override;
+    // Slot 31, 0x9a0990: OpenRecordFile for writing.
+    bool OpenRecordForWrite(const cGZPersistResourceKey *key, cIGZPersistDBRecord **out) override;
+    // Slot 32, 0x9a2110 (access: 1 read, 2 write, 3 create; the game's log calls it OpenRecordInternal): EnsureOpen;
+    // false (logged) unless initialised or with access 0. A key FindEntry doesn't find can't be read; a file with open
+    // records can't be written or created, nor read when its newest record is open for writing (each logged). The
+    // file name: GetFileNameAndExtension (joined with '.') to create, else GetFileName. A new record is opened on the
+    // segment's path + name; on success it joins the front of the file's open list (a new file gets an entry named by
+    // the name) and its handle answers out; failing that it is removed from the open list of the entry at the exact
+    // key (ORIGINAL-BUG, see the .cpp). True only when both succeeded.
+    bool OpenRecordFile(const cGZPersistResourceKey *key, cIGZPersistDBRecord **out, uint32_t access) override;
+    // Slot 33, 0x99f360: false (logged) when the directory is missing. With a segment cache and a volume stamp the key
+    // list is read from the cache record {0xa079ce1b, 0, Crc32(path)} (stamp, count, then key, name size and name per
+    // file); when that fails the directory is listed: every file whose name gives a key is added, a key already present
+    // is logged. Then the list is written back to the cache when there is one. True. Needs mScan: Open makes it first
+    // (the game's only caller), and listing the directory goes through it unchecked.
+    bool BuildKeyList() override;
+    // Slot 34, 0x99ed80 (a file name relative to the path): a file appeared in or left the directory. EnsureOpen.
+    // Added: the name's key gets an entry named by it unless the table has the key already; false. Removed: the first
+    // file in table order with no open records whose lowercased name equals the name exactly is erased; true then,
+    // else false.
+    bool FileChanged(const cRZString *fileName, bool added) override;
+    // Slot 35, 0x9a2fb0: the key, translated by the namespace when there is one, goes to the key converter when there
+    // is one. Otherwise the extension map must know the type (else logged, false); name = the instance in hex, or
+    // instance and group when the group is not the segment's. True.
+    bool GetFileNameFromKey(const cGZPersistResourceKey *key, cIGZString *name, cIGZString *extension) override;
+    // Slot 36, 0x9a2fa0: GetFileNameFromKey.
+    bool GetFileNameAndExtension(const cGZPersistResourceKey *key, cIGZString *name, cIGZString *extension) override;
 
-    // Slot 34, 0x99ed80 (file name relative to the path, added): a file appeared in or left the directory. EnsureOpen.
-    // Added: the name's key (slot 19 on the name without extension and the extension without its first character)
-    // gets an entry named fileName unless the table has the key already; false. Removed: the first file in table
-    // order with no open records whose lowercased name equals fileName exactly is erased; true then, else false.
-    bool FileChanged(const cRZString *fileName, uint8_t added);
-    // Slot 27, 0x9a00b0 (Refresh): false without +0x3c. Lists the directory's files (a DirectoryScan of the path) and
-    // keeps those slot 20 accepts, lowercased; when some are kept and the table has files, the table's names (slot 22,
-    // lowercased) are matched against them: each listed file that has a name is dropped, every unmatched name is
-    // reported removed (slot 34 with 0) and every unmatched listed file added (slot 34 with 1); true when anything was
-    // reported. With +0xb2 the timer is restarted with a fresh random delay (no IsRunning test).
-    bool Refresh();
-    // Slot 33, 0x99f360 (BuildKeyList): false (logged, 0xe5f3f0) when the directory is missing. With a segment cache
-    // (+0x14) and a volume stamp (0x9a11c0) the key list is read from the cache record {0xa079ce1b, 0, Crc32(path)}
-    // (stamp, count, then key, name size and name per file); when that fails the directory is listed (the +0x6c scan):
-    // every file whose name gives a key (slot 19) is added, a key already present is logged (0xe5f378). Then the list
-    // is written back to the cache when there is one. True.
-    bool BuildKeyList();
-    // Slot 32, 0x9a2110 (key, out record, access: 1 read, 2 write, 3 create): EnsureOpen; false (logged, 0xe5f310)
-    // without +0x3c or with access 0. A key FindEntry doesn't find can't be read (logged, 0xe5f1a0); a file with open
-    // records can't be written or created (logged, 0xe5f210), nor read when its first record isn't open for reading
-    // (logged, 0xe5f288). The file name: slot 36 (name and extension, joined with '.') to create, else slot 17. A new
-    // cGZDBSDFRecord (0x188 bytes: the cGZPersistDBSerialRecord base 0x99b840 with this + 4, its five vtables, two
-    // cRZFiles, access +0x184 = 0) is AddRef'd and opened (its slot 14: key, segment path + name, access). On success
-    // it joins the front of the file's open list (a new file gets an entry named by the name) and its QueryInterface (0xe56b8f03)
-    // answers out; failing that it is removed from the open list of the entry at the exact key (inserted when missing:
-    // ORIGINAL-BUG, see the .cpp). The record is released; true only when both succeeded.
-    bool OpenRecordFile(const DirResourceKey *key, void **out, uint32_t access);
+    // cGZPersistDBSegment (the +4 face's own slots).
+    // Slot 6, 0x99f340: the access EnsureOpen opens with. True.
+    bool AutoOpen(bool read, bool write) override;
+    // Slot 7, 0x1d3df0.
+    bool IsOpen() const override;
+    // Slot 8, 0x1d3e00.
+    bool IsWritable() const override;
+    // Slot 9, 0x99f980: true at once unless open. Closes every open record (no null check) and empties each file's
+    // open list (releasing the records), then clears the state, the extensions and the files and drops the scan. True.
+    uint8_t Close() override;
+    // Slot 10, 0x144910 (shared, not hooked): nothing to flush. True.
+    uint8_t Flush() override { return true; }
+    // Slot 15, 0x1d3db0 (folded with the +0 face's GetGroupID).
+    uint32_t GetSegmentID() const override;
+    // Slot 16, 0x9a2a20: the group follows the first segment id set. True.
+    bool SetSegmentID(const uint32_t *id) override;
+    // Slot 34, 0x9a0ee0: Shutdown through the +0 face, then the base's Destroy (the deleting destructor).
+    void Destroy() override;
 
-    // 0x99e4c0 (constructor, returns this): the cGZPersistDBSegment base (ours), the two vtables, empty probe and file
-    // tables, +0x3c/+0x3d = 0, +0x3e = 1, +0x40 = 1, state 0, +0x48/+0x49 = 0, an empty path (the game's cRZString
-    // vtable, count 0), +0x6c..+0x77 = 0, +0x78 = 1, +0x79/+0x7a = 0, an empty extension map (the game's vtable
-    // 0xe5ed38, count 0), +0xac = 0, +0xb0..+0xb2 = 0, +0xb4 = 120 seconds, the timer (cRZCallbackTimer::Construct) and
-    // the cRZRandom seeded with 0xffffffff (from the clock).
-    cGZDBSegmentDirectoryFiles *Construct();
-    // 0x99ebf0 (deleting destructor, flags; returns this): the two vtables, Shutdown, the timer's destructor, a Release
-    // of +0xac when set, the file table, the extension map (the game's vtable, then its tree), the path, the probe
-    // table and the base's destructor; the 0xf8 bytes are freed when flags has bit 0.
-    cGZDBSegmentDirectoryFiles *DeletingDestructor(uint32_t flags);
+protected:
+    // Slot 35, 0x9a0bf0: EnsureOpen, then whether FindEntry finds the key.
+    bool DoTestForRecord(const cGZPersistResourceKey &key) override;
+    // Slot 36, 0x9a0650: EnsureOpen; -1 unless initialised, or (logged) when FindEntry finds nothing. Every open record
+    // open for writing answers its size (the last answer counts); that answer when it is not -1, else the file's length
+    // (-1 when there is no file).
+    uint32_t DoGetRecordSize(const cGZPersistResourceKey &key) override;
+    // Slot 37, 0x9a08e0: EnsureOpen; mode bit 1 opens for writing, else bit 0 for reading, else false.
+    bool DoOpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out, uint32_t mode) override;
+    // Slot 38, 0x99ff20: OpenRecordFile to create; on success the instance's probe is erased.
+    bool DoCreateNewRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out) override;
+    // Slots 39 (0x99fe80) and 40 (0x99fde0): the record's key finds its file, whose first open record with that handle
+    // is closed (or aborted) and removed. False when the file or the record is not found, or the record is null.
+    bool DoCloseRecord(cIGZPersistDBRecord *record) override;
+    bool DoAbortRecord(cIGZPersistDBRecord *record) override;
+    // Slot 41, 0x99ff60: EnsureOpen; false unless initialised, when FindEntry finds nothing or when the file has open
+    // records (each logged). Else the entry is erased, the file deleted (its answer ignored) and the instance's probe
+    // erased. True.
+    bool DoDeleteRecord(const cGZPersistResourceKey &key) override;
+    // Slot 42, 0x9a09b0: EnsureOpen; -1 and *size = 0 unless initialised, when FindEntry finds nothing or when the
+    // file's only open record is open for writing (each logged). Without a buffer: *size = 0 and the file's length.
+    // Else the file is opened for reading: failing, *size = 0 and -1; else min(length, *size) bytes are read into it,
+    // *size = the count read, and that count returned.
+    uint32_t DoReadRecord(const cGZPersistResourceKey &key, void *data, uint32_t *size) override;
+    // Slot 43, 0x1474a0 (shared, not hooked): records are written through their handles only.
+    bool DoWriteRecord(const cGZPersistResourceKey &, const void *, uint32_t) override { return false; }
+    // Slot 44, 0x9a0630: DoGetResourceKeyList without a list.
+    uint32_t DoGetRecordCount(cIGZPersistResourceKeyFilter *filter) override;
+    // Slot 45, 0x9a0810: EnsureOpen; counts the files, in table order, that the filter accepts (all of them without
+    // one), appending their keys to the list when there is one.
+    uint32_t DoGetResourceKeyList(cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter) override;
+    // Slot 47, 0x9a0520, no EnsureOpen: false unless initialised or when FindEntry finds nothing. Else *changeId = 0
+    // and, unless the file's only open record is open for writing, when the file has a length and a modification time
+    // that is not 0, *changeId = time ^ length. True.
+    bool DoGetRecordChangeID(const cGZPersistResourceKey &key, uint32_t *changeId) override;
 
-    // Non-virtual helpers.
-    // 0x9a0f00 (__thiscall, out iterator, key): the files table's node for key, else the end (the list head).
-    // See the .cpp for the instance-only matching through the +0x1c probes.
-    DirFileMap::iterator FindEntry(const DirResourceKey &key);
-    // 0x9a1df0 (__thiscall, one stack argument, the key): erases probe key->instance.
-    void EraseProbe(const DirResourceKey *key);
-    // 0x9a2f30 (__thiscall on the files table, no stack arguments; __fastcall takes it in ecx the same way).
-    static void __fastcall ClearFiles(DirFileMap *files);
-    // 0x9a2b30: unless the timer runs (its slot 8), a random delay in [+0xb4, 2 * +0xb4] seconds is drawn from the
-    // cRZRandom at +0xe0; the timer gets the callback 0x9a2b90 with this (slot 9) and is started with the delay in
-    // ms and this (slot 6).
-    void StartRefreshTimer();
-    // The prologue the record functions share: when the state has no open bits and +0x48 or +0x49 is set, Open
-    // (slot 6) with (+0x48, +0x49); if that fails and both are set, Open again with (+0x48, 0).
-    void EnsureOpen();
-
-    const void *mVTable;            // +0x00
-    const void *mSubVTable;         // +0x04
-    int32_t mRefCount;              // +0x08
-    const void *mLock;              // +0x0c: the subobject's lock (embedded; slot 1 Lock, slot 2 Unlock)
-    uint8_t mUnmapped10[0x14 - 0x10];
-    void *mSegmentCache;            // +0x14: the subobject's segment cache (BuildKeyList keeps the key list there)
-    void *mNamespace;               // +0x18: the subobject's namespace (key translation, its slot 3)
-    DirProbeMap mProbes;            // +0x1c: instance -> cached FindEntry answer
-    uint8_t mFlag3C;                // +0x3c: initialised (vf4 sets it, Shutdown clears it)
-    uint8_t mWriteNeedsDirectory;   // +0x3d: Open for writing fails unless the directory exists
-    uint8_t mByte3E;                // +0x3e: 1 after construction
-    uint8_t mUnmapped3F;
-    uint32_t mNextInstance;         // +0x40: next instance vf21 hands out (1 after construction and Shutdown)
-    uint32_t mState;                // +0x44
-    uint8_t mAutoOpen48;            // +0x48
-    uint8_t mAutoOpen49;            // +0x49
-    uint8_t mUnmapped4A[0x4c - 0x4a];
-    const void *mEmbedded4C;        // +0x4c: vtable pointer of the path's cRZString (the path is +0x4c..+0x6b)
-    std::string mPath;              // +0x50, 0x18 bytes
-    uint32_t mPathRefCount;         // +0x68
-    void *mScan;                    // +0x6c: 0x5c-byte object (destroyed by 0x1c49eb, then freed) or null
-    uint32_t mSegmentIDOnce;        // +0x70
-    uint32_t mSegmentID;            // +0x74
-    uint8_t mByte78;                // +0x78
-    uint8_t mByte79;                // +0x79
-    uint8_t mByte7A;                // +0x7a
-    uint8_t mUnmapped7B;
-    const void *mExtensionMap;      // +0x7c: cGZRESIDtoExtensionMap embedded here (its vtable pointer); 0x10 bytes
-    uint8_t mUnmapped80[0x8c - 0x80];
-    DirFileMap mFiles;              // +0x8c: resource key -> file
-    void *mObjectAC;                // +0xac
-    uint8_t mByteB0;                // +0xb0: FindEntry may match a key with resource 0 by instance
-    uint8_t mByteB1;                // +0xb1: FindEntry may match a key with a resource by its resource-0 file
-    uint8_t mAutoRefresh;           // +0xb2: the refresh timer is wanted (vf26)
-    uint8_t mUnmappedB3;
-    uint32_t mRefreshSeconds;       // +0xb4: at least 15 (vf26); the timer runs between this and twice this
-    const void *mTimer;             // +0xb8: timer object embedded here (its vtable pointer)
-    uint8_t mUnmappedBC[0xe0 - 0xbc];
-    uint8_t mRandom[12];            // +0xe0: cRZRandom
-};
-
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mVTable) == 0, "cGZDBSegmentDirectoryFiles: vtable at +0");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mSubVTable) == 4, "cGZDBSegmentDirectoryFiles: subobject at +4");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mRefCount) == 8, "cGZDBSegmentDirectoryFiles: refcount at +8");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mFlag3C) == 0x3c, "cGZDBSegmentDirectoryFiles: flag at +0x3c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mState) == 0x44, "cGZDBSegmentDirectoryFiles: state at +0x44");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mAutoOpen48) == 0x48, "cGZDBSegmentDirectoryFiles: +0x48");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mAutoOpen49) == 0x49, "cGZDBSegmentDirectoryFiles: +0x49");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mPath) == 0x50, "cGZDBSegmentDirectoryFiles: path at +0x50");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mSegmentIDOnce) == 0x70, "cGZDBSegmentDirectoryFiles: +0x70");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mSegmentID) == 0x74, "cGZDBSegmentDirectoryFiles: +0x74");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mEmbedded4C) == 0x4c, "cGZDBSegmentDirectoryFiles: +0x4c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mByte78) == 0x78, "cGZDBSegmentDirectoryFiles: +0x78");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mByte7A) == 0x7a, "cGZDBSegmentDirectoryFiles: +0x7a");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mObjectAC) == 0xac, "cGZDBSegmentDirectoryFiles: +0xac");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mByteB0) == 0xb0, "cGZDBSegmentDirectoryFiles: +0xb0");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mProbes) == 0x1c, "cGZDBSegmentDirectoryFiles: probes at +0x1c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mFiles) == 0x8c, "cGZDBSegmentDirectoryFiles: files at +0x8c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mScan) == 0x6c, "cGZDBSegmentDirectoryFiles: +0x6c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mExtensionMap) == 0x7c, "cGZDBSegmentDirectoryFiles: +0x7c");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mTimer) == 0xb8, "cGZDBSegmentDirectoryFiles: +0xb8");
-static_assert(offsetof(cGZDBSegmentDirectoryFiles, mRandom) == 0xe0, "cGZDBSegmentDirectoryFiles: +0xe0");
-
-// The cGZPersistDBSegment subobject at +4 of cGZDBSegmentDirectoryFiles, entered by the original with
-// ecx = object + 4. `this` here is the subobject; offsets in the comments are relative to it (primary offset
-// = subobject offset + 4). The class has no data members: fields are reached through the pointer.
-class DirectorySegmentView {
 public:
-    // Sub slot 7, 0x1d3df0: true when the state byte (sub +0x40) has bits 0..1 set.
-    bool IsOpen() const;
-    // Sub slot 8, 0x1d3e00: bit 1 of the dword at sub +0x40.
-    bool IsWritable() const;
-    // Sub slot 6, 0x99f340 (two stack arguments, bytes used): sub +0x44 = state, sub +0x45 = flag. Returns true.
-    bool AutoOpen(uint8_t state, uint8_t flag);
-    // Sub slot 16, 0x9a2a20: sub +0x70 = *id; sub +0x6c = *id only when sub +0x6c was zero. Returns true.
-    bool SetSegmentID(const uint32_t *id);
-    // Sub slot 3, 0x1d3db4: a tail jump to the primary's slot 4 (SetFlag3C), with this - 4.
-    void Init();
-    // Sub slot 11, 0x1d3b56: a tail jump to the primary's slot 8 (GetPath), with this - 4.
-    void GetPath(cIGZString *out);
-    // Sub slot 5, 0x1d3f3b: a tail jump to the primary's slot 6 (Open), with this - 4.
-    bool OpenThunk(uint8_t read, uint8_t write);
-    // Sub slot 44, 0x9a0630 (one argument): calls its own slot 45 with (0, arg) and returns that call's eax.
-    uint32_t Vf44(uint32_t arg);
-
-    // Sub slots 0 (0x9a2687) and 2 (0x9a27d5): tail jumps to the primary's QueryInterface and Release, with this - 4.
-    bool QueryInterfaceThunk(uint32_t riid, void **ppvObj);
-    uint32_t ReleaseThunk();
-    // Sub slot 4, 0x9a2b22: a tail jump to the primary's slot 5 (Shutdown), with this - 4.
-    bool ShutdownThunk();
-    // Sub slot 12, 0x1d4505: a tail jump to the primary's slot 9 (Vf9, sets the path), with this - 4.
-    bool SetPathThunk(void *path);
-    // Sub slot 34, 0x9a0ee0: the primary's slot 5 (Shutdown) through its vtable, then the base's slot 34 helper
-    // (cGZPersistDBSegment::vf34, which calls slot 33 with 1: the deleting destructor).
-    void DeleteSelf();
-    // Sub slot 9, 0x99f980: true at once unless open. Calls slot 15 of every open record (no null check) and
-    // empties each file's open list (releasing the records), clears the state, the extension map (slot 6) and the
-    // files, destroys and frees the +0x6c object. Returns true.
-    bool Close();
-    // Sub slot 35, 0x9a0bf0: EnsureOpen, then whether FindEntry finds the key.
-    bool TestForRecord(const DirResourceKey *key);
-    // Sub slot 37, 0x9a08e0 (key, out, mode): EnsureOpen; mode bit 1 asks the primary's slot 32 for (key, out, 2),
-    // else bit 0 for (key, out, 1), else false.
-    bool OpenRecord(const DirResourceKey *key, void **out, uint32_t mode);
-    // Sub slot 38, 0x99ff20 (key, out): the primary's slot 32 with (key, out, 3); on success the instance's probe is
-    // erased. Returns slot 32's answer.
-    bool CreateNewRecord(const DirResourceKey *key, void **out);
-    // Sub slots 39 (0x99fe80) and 40 (0x99fde0), one argument, a record's face (record + 8): the face's slot 3 gives
-    // its key; in the FindEntry file's open list the first record with that face gets its slot 15 (Close) or 16
-    // (Abort) and is removed (RemoveOpenRecord). False when the file or the record is not found, or the record is null.
-    bool CloseRecord(void *face);
-    bool AbortRecord(void *face);
-    // Sub slot 45, 0x9a0810 (out vector, filter): EnsureOpen; counts the files, in table order, that the filter's
-    // slot 3 accepts (all of them without a filter), appending their keys to out when out is not null.
-    uint32_t GetResourceKeyList(DirKeyVector *out, void *filter);
-
-    // The record functions on the file system (lane NP). "Open for writing" below means a record whose +0x184 (the
-    // access it was opened with) is 2 or 3. The file's path is the segment's path followed by its name.
-    // Sub slot 36, 0x9a0650 (key): EnsureOpen; -1 without +0x3c, or (logged, 0xe5f030) when FindEntry finds nothing.
-    // Every open record open for writing answers its slot 3 (the last answer counts); that answer when it is not -1,
-    // else the file's length (cRZFile::LengthOfPath, -1 when there is no file).
-    uint32_t GetRecordSize(const DirResourceKey *key);
-    // Sub slot 41, 0x99ff60 (key): EnsureOpen; false without +0x3c, when FindEntry finds nothing (logged, 0xe5efd8)
-    // or when the file has open records (logged, 0xe5ef70). Else the entry is erased, the file deleted (0x1c2e25,
-    // its answer ignored) and the instance's probe erased; true.
-    bool DeleteRecord(const DirResourceKey *key);
-    // Sub slot 42, 0x9a09b0 (key, buffer, in/out size): EnsureOpen; -1 and *size = 0 without +0x3c, when FindEntry
-    // finds nothing (logged, 0xe5f0e0) or when the file's only open record is open for writing (logged, 0xe5f078).
-    // Without a buffer: *size = 0 and the file's length (LengthOfPath). Else the file is opened (cRZFile, read,
-    // open-existing, share-read): failing, *size = 0 and -1; else min(length, *size) bytes are read (ReadWithCount,
-    // which stores the count read in *size), the file is closed and *size returned.
-    int32_t ReadRecord(const DirResourceKey *key, void *buffer, uint32_t *size);
-    // Sub slot 47, 0x9a0520 (key, out stamp), no EnsureOpen: false without +0x3c or when FindEntry finds nothing.
-    // Else *out = 0 and, unless the file's only open record is open for writing, when the file has a length and a
-    // modification time (0x1c2068 with 2) that is not 0, *out = time ^ length. True.
-    bool GetRecordStamp(const DirResourceKey *key, uint32_t *out);
-    // Sub slot 33, 0x99eaeb: a tail jump to the primary's deleting destructor (0x99ebf0) with this - 4.
-    cGZDBSegmentDirectoryFiles *DeletingDestructorThunk(uint32_t flags);
+    // Non-virtual helpers (public for their hook rows).
+    // 0x9a0f00: the files table's entry for key, else the end. See the .cpp for the instance-only matching through
+    // the probes.
+    DirFileMap::iterator FindEntry(const cGZPersistResourceKey &key);
+    // 0x9a1df0: forgets the probe of key->instance.
+    void EraseProbe(const cGZPersistResourceKey *key);
+    // 0x9a2f30 (a __thiscall on the files table; __fastcall takes it in ecx the same way).
+    static void __fastcall ClearFiles(DirFileMap *files);
+    // 0x9a11c0 (__cdecl): the stamp BuildKeyList checks the cached key list against. The path is copied without one
+    // trailing separator; the volume of its drive (GetVolumeInformationA on "<drive>\", or on null when the path names
+    // no drive) decides: a volume that answers with a file system name not starting with "NTFS" gives 0; otherwise
+    // (a name starting with NTFS, or the call failed) the directory's modification time (PathFileTime 0x1c2068 with 2).
+    // The same as DirectoryListing's FolderStamp (0x1f6870), which the game builds as its own copy.
+    static uint32_t __cdecl VolumeStamp(const cRZString &path);
+    // 0x9a2b30: unless the timer runs, a random delay in [period, 2 * period] seconds; the timer calls
+    // RefreshCallback with this once after it.
+    void StartRefreshTimer();
 
 private:
-    cGZDBSegmentDirectoryFiles *Primary();
-    bool FinishRecord(void *face, int slot);
+    // The prologue the record functions share: when not open and an auto-open access is set, Open with it; if that
+    // fails and both accesses are set, Open again for reading only.
+    void EnsureOpen();
+    // DoCloseRecord and DoAbortRecord.
+    bool FinishRecord(cIGZPersistDBRecord *record, bool abort);
+
+    DirProbeMap mProbes;                 // +0x1c: instance -> cached FindEntry answer
+    bool mInitialized = false;           // +0x3c: Init sets it, Shutdown clears it
+    bool mWriteNeedsDirectory = false;   // +0x3d: Open for writing fails unless the directory exists
+    // Unused: the constructor (0x99e4c0) sets it to true and nothing reads it.
+    bool mUnused3E = true;         // +0x3e
+    uint32_t mNextInstance = 1;          // +0x40: next instance NewKey tries
+    uint32_t mState = 0;                 // +0x44: bit 0 open for reading, bit 1 for writing
+    bool mAutoOpenRead = false;          // +0x48: AutoOpen
+    bool mAutoOpenWrite = false;         // +0x49
+    cRZString mPath;                     // +0x4c: the directory, '\\'-terminated
+    DirectoryScan *mScan = nullptr;      // +0x6c: the directory's scan, made by Open
+    uint32_t mGroupID = 0;               // +0x70: the group of keys named by instance alone
+    uint32_t mSegmentID = 0;             // +0x74: SetSegmentID stores it, Shutdown clears it; nothing here reads it
+    bool mHexLeading = true;             // +0x78: SetHexInstanceDigits
+    bool mHexTrailing = false;           // +0x79
+    bool mHashNameInstances = false;     // +0x7a
+    cGZRESIDtoExtensionMap mExtensionMap; // +0x7c: type <-> file extension
+    DirFileMap mFiles;                   // +0x8c: resource key -> file
+    cRZAutoRefCount<cIGZFileNameToResKeyConverter> mKeyConverter; // +0xac: released after the timer is destroyed
+    bool mMatchInstanceOnly = false;     // +0xb0
+    bool mMatchResourceZero = false;     // +0xb1
+    bool mAutoRefresh = false;           // +0xb2
+    uint32_t mRefreshSeconds = 120;      // +0xb4: at least 15; the timer runs between this and twice this
+    cRZCallbackTimer mTimer;             // +0xb8: the refresh timer
+    cRZRandom mRandom;                   // +0xe0: the refresh delays
+    // Unused: the last 12 bytes of the 0xf8-byte object, which the constructor (0x99e4c0) leaves as allocated and
+    // nothing touches.
+    uint8_t mUnusedEC[12];         // +0xec
+
+    friend struct cGZDBSegmentDirectoryFilesAdapters;
+    friend struct cGZDBSegmentDirectoryFilesLayoutCheck;
+};
+
+struct cGZDBSegmentDirectoryFilesLayoutCheck {
+    using F = cGZDBSegmentDirectoryFiles;
+    static_assert(sizeof(F) == 0xf8, "cGZDBSegmentDirectoryFiles: 0xf8 bytes (the size 0x99ebf0 frees)");
+    static_assert(offsetof(F, mRefCount) == 8, "count at +8");
+    static_assert(offsetof(F, mSegmentCache) == 0x14 && offsetof(F, mNamespace) == 0x18, "base members");
+    static_assert(offsetof(F, mProbes) == 0x1c, "probes at +0x1c");
+    static_assert(offsetof(F, mInitialized) == 0x3c, "+0x3c");
+    static_assert(offsetof(F, mWriteNeedsDirectory) == 0x3d, "+0x3d");
+    static_assert(offsetof(F, mUnused3E) == 0x3e, "+0x3e");
+    static_assert(offsetof(F, mNextInstance) == 0x40, "+0x40");
+    static_assert(offsetof(F, mState) == 0x44, "state at +0x44");
+    static_assert(offsetof(F, mAutoOpenRead) == 0x48 && offsetof(F, mAutoOpenWrite) == 0x49, "+0x48");
+    static_assert(offsetof(F, mPath) == 0x4c, "path at +0x4c");
+    static_assert(offsetof(F, mScan) == 0x6c, "scan at +0x6c");
+    static_assert(offsetof(F, mGroupID) == 0x70 && offsetof(F, mSegmentID) == 0x74, "ids at +0x70");
+    static_assert(offsetof(F, mHexLeading) == 0x78 && offsetof(F, mHashNameInstances) == 0x7a, "+0x78");
+    static_assert(offsetof(F, mExtensionMap) == 0x7c, "extension map at +0x7c");
+    static_assert(offsetof(F, mFiles) == 0x8c, "files at +0x8c");
+    static_assert(offsetof(F, mKeyConverter) == 0xac, "+0xac");
+    static_assert(offsetof(F, mMatchInstanceOnly) == 0xb0 && offsetof(F, mAutoRefresh) == 0xb2, "+0xb0");
+    static_assert(offsetof(F, mRefreshSeconds) == 0xb4, "+0xb4");
+    static_assert(offsetof(F, mTimer) == 0xb8, "timer at +0xb8");
+    static_assert(offsetof(F, mRandom) == 0xe0, "random at +0xe0");
+    static_assert(offsetof(F, mUnusedEC) == 0xec, "+0xec");
+};
+
+extern "C" const OwnedVTable ts2_cGZDBSegmentDirectoryFiles_vftable;         // the +0 face's
+extern "C" const OwnedVTable ts2_cGZDBSegmentDirectoryFiles_segment_vftable; // the +4 face's
+extern "C" const uint8_t cGZDBSegmentDirectoryFiles_Constructor; // cGZDBSegmentDirectoryFiles(), for the 0x99e4c0 row
+inline const void *cGZDBSegmentDirectoryFiles::OwnVTable() { return &ts2_cGZDBSegmentDirectoryFiles_vftable; }
+inline const void *cGZDBSegmentDirectoryFiles::OwnSegmentVTable()
+{
+    return &ts2_cGZDBSegmentDirectoryFiles_segment_vftable;
+}
+
+// The hook rows' entry points (__thiscall bodies as __fastcall with the unused edx): each runs our member, qualified,
+// on the object it is given. The +4 face's own slots receive the cGZPersistDBSegment subobject, as the game's do.
+struct cGZDBSegmentDirectoryFilesAdapters {
+    using Self = cGZDBSegmentDirectoryFiles;
+    using Segment = cGZPersistDBSegment;
+    using Key = cGZPersistResourceKey;
+    using Record = cIGZPersistDBRecord;
+    using Filter = cIGZPersistResourceKeyFilter;
+    // +0 face (and the slots it shares with the +4 face)
+    static Self *__fastcall DeletingDestructor(Self *self, void *, uint32_t flags);
+    static bool __fastcall QueryInterface(Self *self, void *, uint32_t riid, void **out);
+    static uint32_t __fastcall Release(Self *self, void *);
+    static bool __fastcall Init(Self *self, void *);
+    static bool __fastcall Shutdown(Self *self, void *);
+    static uint8_t __fastcall Open(Self *self, void *, bool read, bool write);
+    static void __fastcall GetPath(Self *self, void *, cIGZString &path);
+    static bool __fastcall SetPath(Self *self, void *, const cIGZString &path);
+    static bool __fastcall CopyExtensionMap(Self *self, void *, cIGZPersistRESIDtoExtensionMap **out);
+    static bool __fastcall AddExtension(Self *self, void *, uint32_t type, const cIGZString &extension);
+    static void __fastcall SetHexInstanceDigits(Self *self, void *, bool leading, bool trailing);
+    static void __fastcall SetHashNameInstances(Self *self, void *, bool hash);
+    static bool __fastcall GetFileName(Self *self, void *, const Key *key, cIGZString *out);
+    static bool __fastcall GetFilePath(Self *self, void *, const Key *key, cIGZString *out);
+    static bool __fastcall KeyFromFileName(Self *self, void *, const cIGZString *name, const cIGZString *extension,
+                                           Key *out);
+    static bool __fastcall IsResourceFileName(Self *self, void *, const cIGZString *fileName);
+    static bool __fastcall NewKey(Self *self, void *, uint32_t type, Key *out);
+    static uint32_t __fastcall GetFileNames(Self *self, void *, cIGZString **names, uint32_t max);
+    static bool __fastcall SetKeyConverter(Self *self, void *, cIGZFileNameToResKeyConverter *converter);
+    static bool __fastcall SetAutoRefresh(Self *self, void *, bool enable, uint32_t seconds);
+    static bool __fastcall Refresh(Self *self, void *);
+    static void __fastcall SetMatchInstanceOnly(Self *self, void *, bool value);
+    static bool __fastcall OpenRecordForWrite(Self *self, void *, const Key *key, Record **out);
+    static bool __fastcall OpenRecordFile(Self *self, void *, const Key *key, Record **out, uint32_t access);
+    static bool __fastcall BuildKeyList(Self *self, void *);
+    static bool __fastcall FileChanged(Self *self, void *, const cRZString *fileName, bool added);
+    static bool __fastcall GetFileNameFromKey(Self *self, void *, const Key *key, cIGZString *name,
+                                              cIGZString *extension);
+    static bool __fastcall GetFileNameAndExtension(Self *self, void *, const Key *key, cIGZString *name,
+                                                   cIGZString *extension);
+    // +4 face's own slots
+    static bool __fastcall AutoOpen(Segment *self, void *, bool read, bool write);
+    static bool __fastcall IsOpen(Segment *self, void *);
+    static bool __fastcall IsWritable(Segment *self, void *);
+    static uint8_t __fastcall Close(Segment *self, void *);
+    static bool __fastcall SetSegmentID(Segment *self, void *, const uint32_t *id);
+    static void __fastcall Destroy(Segment *self, void *);
+    static bool __fastcall DoTestForRecord(Segment *self, void *, const Key &key);
+    static uint32_t __fastcall DoGetRecordSize(Segment *self, void *, const Key &key);
+    static bool __fastcall DoOpenRecord(Segment *self, void *, const Key &key, Record **out, uint32_t mode);
+    static bool __fastcall DoCreateNewRecord(Segment *self, void *, const Key &key, Record **out);
+    static bool __fastcall DoCloseRecord(Segment *self, void *, Record *record);
+    static bool __fastcall DoAbortRecord(Segment *self, void *, Record *record);
+    static bool __fastcall DoDeleteRecord(Segment *self, void *, const Key &key);
+    static uint32_t __fastcall DoReadRecord(Segment *self, void *, const Key &key, void *data, uint32_t *size);
+    static uint32_t __fastcall DoGetRecordCount(Segment *self, void *, Filter *filter);
+    static uint32_t __fastcall DoGetResourceKeyList(Segment *self, void *, cIGZPersistResourceKeyList *list,
+                                                    Filter *filter);
+    static bool __fastcall DoGetRecordChangeID(Segment *self, void *, const Key &key, uint32_t *changeId);
+    // Callbacks: the refresh timer's (0x9a2b90) and the registry enumeration's (0x99fb10: a "CN_DBSDF" entry named by
+    // the group in hex lists "type:extension" pairs, comma-separated, an extension marked ":filenameasinstanceid"
+    // turning on SetHashNameInstances).
+    static void __cdecl RefreshCallback(void *data);
+    static void __cdecl AddRegisteredExtensions(const cIGZString *key, const cIGZString *value, void *data);
+    // DirFileEntry helpers.
+    static void __fastcall DestructDirFileEntry(DirFileEntry *self, void *) { self->~DirFileEntry(); } // 0x99e7b0
+    static DirFileEntry *__fastcall CopyDirFileEntry(DirFileEntry *self, void *, const DirFileEntry &other) // 0x99e2c0
+    {
+        return ::new (self) DirFileEntry(other);
+    }
+    static DirFileEntry *__fastcall ConstructDirFileEntry(DirFileEntry *self, void *, const cRZString &name) // 0x99e3e0
+    {
+        return ::new (self) DirFileEntry(name);
+    }
 };

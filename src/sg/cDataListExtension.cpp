@@ -6,7 +6,7 @@
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject: the COM
+#include "rz/StaticGetters.h" // GZCOM: the COM
 #include "rz/cRZString.h"
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
 
@@ -22,21 +22,14 @@ namespace {
 cIDataListItem *NewItem()
 {
     void *item = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(cDataListItem::kClassId, cIDataListItem::kIid, &item);
+    GZCOM()->GetClassObject(cDataListItem::kClassId, cIDataListItem::kIid, &item);
     return static_cast<cIDataListItem *>(item);
 }
 
-// The value byte of a bool item passed on as it is (the original pushes the byte GetBool returned; a bool conversion
-// would turn a stored 2 into 1).
-bool RawBool(uint8_t byte)
-{
-    bool value;
-    std::memcpy(&value, &byte, 1);
-    return value;
-}
-
 // The named setters' shape (0xa99430 .. 0xa99910): the found item set; else a new item named, set, added (counted by
-// the list) and the setter's own reference dropped.
+// the list) and the setter's own reference dropped. The original holds the new item in a counted holder whose
+// destructor releases it if set, but calls through it unchecked first: the COM director always makes its own
+// registered cDataListItem class, so a null item is not a reachable state (it would fault on SetName in both).
 template <class Set> void SetNamed(cIDataListItem *list, const char *name, Set &&set)
 {
     const int32_t index = list->FindByName(name);
@@ -48,7 +41,7 @@ template <class Set> void SetNamed(cIDataListItem *list, const char *name, Set &
     item->SetName(name);
     set(item);
     list->AddItem(item);
-    if (item) item->Release();
+    item->Release();
 }
 
 // The named getters' shape (0xa98b50 .. 0xa99f30): the item called `name` if it is there with `type`, else null.
@@ -71,10 +64,11 @@ cIGZUnknown *__cdecl cDataListExtension::Create()
     return face;
 }
 
-// 0xa98950: cExtension's part (0xa3b7d0), then the list item through the COM director, made a list (slot 28).
+// 0xa98950: cExtension's part (0xa3b7d0), then the list item through the COM director, made a list (slot 28). Unchecked,
+// as the original: the director always makes its own registered cDataListItem class (see SetNamed).
 cDataListExtension::cDataListExtension()
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(cDataListItem::kClassId, cIDataListItem::kIid, reinterpret_cast<void **>(&mItem));
     mItem->MakeList();
 }
@@ -83,7 +77,7 @@ cDataListExtension::cDataListExtension()
 // copied into it (0xa98c90).
 cDataListExtension::cDataListExtension(const cDataListExtension &other) : cExtension(other)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(cDataListItem::kClassId, cIDataListItem::kIid, reinterpret_cast<void **>(&mItem));
     mItem->MakeList();
     CopyList(other.mItem, mItem);
@@ -112,7 +106,7 @@ void cDataListExtension::CopyList(cIDataListItem *from, cIDataListItem *to)
         cIDataListItem *const item = from->GetItemAt(i);
         copy->SetName(item->GetName());
         switch (item->GetType()) {
-        case cIDataListItem::kBool: copy->SetBool(RawBool(item->GetBool())); break;
+        case cIDataListItem::kBool: copy->SetBool(item->GetBool() != 0); break;
         case cIDataListItem::kSint32: copy->SetSint32(item->GetSint32()); break;
         case cIDataListItem::kFloat32: copy->SetFloat32(item->GetFloat32()); break;
         case cIDataListItem::kVector2: {
@@ -144,7 +138,7 @@ void cDataListExtension::CopyList(cIDataListItem *from, cIDataListItem *to)
         default: break;
         }
         to->AddItem(copy);
-        if (copy) copy->Release();
+        copy->Release();
     }
 }
 
@@ -177,7 +171,7 @@ cPersistTypeInfo cDataListExtension::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cDataListExtension");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -219,10 +213,8 @@ void cDataListExtension::GetDescription(cIGZString *text)
     const uint32_t count = mItem->GetCount();
     const char *const name = mItem->GetName();
     cRZString description;
-    description.Construct();
     description.Sprintf("(%s n%d)", name, count);
     *text = *description.AsInterface();
-    description.Destruct();
 }
 
 // ---- cIDataListExtension ----
@@ -293,8 +285,8 @@ bool cDataListExtension::GetBool(const char *name, bool *out)
 {
     cIDataListItem *const item = FindTyped(mItem, name, cIDataListItem::kBool);
     if (!item) return false;
-    const uint8_t byte = item->GetBool();
-    std::memcpy(out, &byte, 1);
+    // The original copies the value byte as it is; every setter stores a C++ bool (0 or 1), so the test is the same.
+    *out = item->GetBool() != 0;
     return true;
 }
 
@@ -342,13 +334,14 @@ bool cDataListExtension::GetQuaternion(const char *name, float *out)
     return true;
 }
 
-// 0xa99d30 (ret 8): the text's FromChar (slot 4) of the value, or of the image's empty string for a null value.
+// 0xa99d30 (ret 8): the text's FromChar (slot 4) of the value, or of an empty string for a null value (the original's
+// is the image's empty string 0xd9b9d0; FromChar copies the characters, so which "" it is cannot be seen).
 bool cDataListExtension::GetString(const char *name, cIGZString *out)
 {
     cIDataListItem *const item = FindTyped(mItem, name, cIDataListItem::kString);
     if (!item) return false;
     const char *const text = item->GetString();
-    out->FromChar(text ? text : ts2_rva_d9b9d0);
+    out->FromChar(text ? text : "");
     return true;
 }
 

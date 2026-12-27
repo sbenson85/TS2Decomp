@@ -178,7 +178,7 @@ public:
 private:
     // The draw loop Cull and Render share (inlined twice in the game): each entry with at least a pixel of the target
     // handed to `*list` (read for each call; DrawViewer, then its pass drawn with the entry's materials).
-    void DrawEntries(cIBoundedNode *outer, cIDisplayList *const *list, uint32_t parentWord);
+    void DrawEntries(cIBoundedNode *outer, cIDisplayList *const *list, cISceneNode *scene);
     // Read's two kinds of entry record (inlined in the game's).
     static void ReadEntry(cViewerRefEntry &entry, uint32_t version, ifaces::cIGZPersistReader *reader);
     static void ReadLegacyEntry(cViewerRefEntry &entry, uint32_t version, ifaces::cIGZPersistReader *reader);

@@ -46,8 +46,8 @@ public:
     virtual void AddNormals(uint32_t count, const float *vectors) = 0;                    // 4 (0xa7d780)
     virtual void AddTexCoords(uint32_t count, const float *coords, uint32_t set) = 0;     // 5 (0xa7dc90)
     virtual void AddColours(uint32_t count, const float *rgba, uint32_t set) = 0;         // 6 (0xa7c670)
-    virtual void AddWordsA(uint32_t count, const uint32_t *values) = 0;                   // 7 (0xa7dcc7)
-    virtual void AddWordsB(uint32_t count, const uint32_t *values) = 0;                   // 8 (0xa7db33)
+    virtual void AddUnidentified78(uint32_t count, const uint32_t *values) = 0;                   // 7 (0xa7dcc7)
+    virtual void AddUnidentified84(uint32_t count, const uint32_t *values) = 0;                   // 8 (0xa7db33)
     virtual void AddPosition(const float *point) = 0;                                     // 9 (0xa7d960)
     virtual void AddNormal(const float *vector) = 0;                                      // 10 (0xa7d590)
     virtual void AddTexCoord(const float *coord, uint32_t set) = 0;                       // 11 (0xa7dbc8)
@@ -98,28 +98,17 @@ struct Float2 {
     float v[2];
 };
 
-// A cRZString held by value, built the way the scene graph's functions build theirs (the game's vtable, the string,
-// count 0) and destroyed without a vtable call; copyable (a vector of morph targets grows).
+// A cRZString held by value: built by its constructors (the table, the string, count 0) and destroyed as a member (no
+// vtable call); copyable (a vector of morph targets grows).
 struct HeldString {
     cRZString value;
-    HeldString()
-    {
-        value.mVTable = cRZString::VTable();
-        ::new (&value.mString) std::string();
-        value.mRefCount = 0;
-    }
-    HeldString(const HeldString &other)
-    {
-        value.mVTable = cRZString::VTable();
-        ::new (&value.mString) std::string(other.value.mString);
-        value.mRefCount = 0;
-    }
+    HeldString() {}
+    HeldString(const HeldString &other) : value(other.value) {}
     HeldString &operator=(const HeldString &other)
     {
         value.mString = other.value.mString;
         return *this;
     }
-    ~HeldString() { value.mString.~basic_string(); }
 };
 static_assert(sizeof(HeldString) == 0x20, "HeldString layout");
 
@@ -182,7 +171,7 @@ float *__cdecl QuaternionFromMatrix(float *out, const float *matrix);
 // C4250 ("inherits ... via dominance"): intended, as cCompactorBuilder's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cIndexedMeshBuilder final : public cGeometryBuilder, public virtual cIIndexedMeshBuilder {
+class cIndexedMeshBuilder : public cGeometryBuilder, public virtual cIIndexedMeshBuilder {
 public:
     static constexpr uint32_t kClassId = 0x9bffc10d;
     static constexpr uint32_t kVersion = 10; // the type-info record's version (0xa81fc0)
@@ -213,8 +202,8 @@ public:
     void AddNormals(uint32_t count, const float *vectors) override;
     void AddTexCoords(uint32_t count, const float *coords, uint32_t set) override;
     void AddColours(uint32_t count, const float *rgba, uint32_t set) override;
-    void AddWordsA(uint32_t count, const uint32_t *values) override;
-    void AddWordsB(uint32_t count, const uint32_t *values) override;
+    void AddUnidentified78(uint32_t count, const uint32_t *values) override;
+    void AddUnidentified84(uint32_t count, const uint32_t *values) override;
     void AddPosition(const float *point) override;
     void AddNormal(const float *vector) override;
     void AddTexCoord(const float *coord, uint32_t set) override;
@@ -260,9 +249,12 @@ public:
     std::vector<indexedmesh::Float3> mNormals;           // +0x20
     std::vector<indexedmesh::Float2> mTexCoords[4];      // +0x2c, 12 apart
     std::vector<uint32_t> mColours[2];                   // +0x5c, 12 apart: packed 0xRRGGBBAA-ish, four bytes
-    uint32_t mWord74 = 0;                                // +0x74
-    std::vector<uint32_t> mWordsA;                       // +0x78
-    std::vector<uint32_t> mWordsB;                       // +0x84
+    uint32_t mVertexCount = 0;                           // +0x74 vertices after welding (streamed)
+    // One word per position: the vertex format's "vertexid" and "seamvertexid" elements (gz/cVertexFormat.cpp). Filled by
+    // slots 7 and 8 (0xa7dcc7, 0xa7db33), read, written and saved whole; a non-zero word sets bit 0x400 (vertex ids) or
+    // 0x800 (seam vertex ids) in the flags of its group.
+    std::vector<uint32_t> mVertexIds;                       // +0x78
+    std::vector<uint32_t> mSeamVertexIds;                       // +0x84
     std::vector<indexedmesh::Group> mGroups;             // +0x90
     std::vector<indexedmesh::Run> mRuns;                 // +0x9c
     std::vector<std::string> mNames;                     // +0xa8: the group names, in the order first met

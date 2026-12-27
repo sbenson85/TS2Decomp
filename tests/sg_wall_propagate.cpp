@@ -12,7 +12,7 @@
 // NaN order question arises. The loops (0x410890, 0x40f0f0) get unbounded step counts only where they settle.
 //
 // The walks (0x4108d0, 0x410fe0) have no cycle guard: a reference cycle recurses until the stack runs out (each call
-// clears its targets' mFlag1A before testing it). Real data is acyclic: mAbove names the wall a level up and mBelow the
+// clears its targets' mVisited before testing it). Real data is acyclic: mAbove names the wall a level up and mBelow the
 // one a level down, and each walk follows one of the two. The cases draw references to later runs only (climbing), which
 // is acyclic, but let two paths reach one run (it is walked once per path: each walk re-clears its own targets' flags),
 // and chain runs for depth (up to 12 deep).
@@ -252,7 +252,7 @@ DIFF_TEST(sg_wall_propagate_spread_within, 0x411160)
 
 // The walk `Fn` (DiffuseWithin 0x410fe0 or DiffuseBetween 0x4108d0) from a random run of WalkShape's manager, the
 // direction and apply bytes (0, 1, 2, 0x80, 0xff) with junk above them, the distance drawn: al only, and the manager
-// whole (every segment's packed words and every run's mFlag1A).
+// whole (every segment's packed words and every run's mVisited).
 template <class Original, class Ours>
 void WalkCases(difftest::Context &ctx, const char *what, uint32_t salt, Original original, Ours ours)
 {

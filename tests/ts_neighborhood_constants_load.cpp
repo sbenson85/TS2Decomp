@@ -11,7 +11,9 @@
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
+#include "game/vtable.h"
 #include "rz/Singleton_20ddfb.h"
+#include "shape.h"
 #include "ts/cTSAutonomyConstantsClient.h"
 #include "ts/cTSNeighborhoodConstants.h"
 
@@ -177,6 +179,11 @@ struct Cells {
     }
 };
 
+struct FakeLoadConstants : Constants {
+    void *GetSegment() override { return ObjSegment(this, nullptr); }
+    uint16_t GetTableId() override { return static_cast<uint16_t>(ObjId(this, nullptr)); }
+};
+
 } // namespace
 
 DIFF_TEST(TSNeighborhoodConstants_Load, 0x47a630)
@@ -188,8 +195,16 @@ DIFF_TEST(TSNeighborhoodConstants_Load, 0x47a630)
         for (int side = 0; side < 2; ++side) {
             std::mt19937 rng(seed * 17 + 3);
             auto *object = static_cast<uint32_t *>(::operator new(Constants::kObjectSize));
-            for (int i = 0; i < 10; ++i) object[i] = uint32_t(rng());
-            object[0] = uint32_t(uintptr_t(gObjectVT));
+            uint32_t saved[10];
+            for (int i = 0; i < 10; ++i) saved[i] = uint32_t(rng());
+            if (side == 0) {
+                std::memcpy(object, saved, sizeof(saved));
+                object[0] = uint32_t(uintptr_t(gObjectVT));
+            } else {
+                new (object) FakeLoadConstants();
+                std::memcpy(object + 1, saved + 1, sizeof(saved) - sizeof(uint32_t));
+            }
+            const uint32_t expectedVt = object[0];
             gSegment = rng() % 5 == 0 ? nullptr : &gFileRef;
             gIdWord = rng();
             for (int i = 0; i < 7; ++i) cells.globals[i] = 0xa5a50000u + i;
@@ -197,12 +212,13 @@ DIFF_TEST(TSNeighborhoodConstants_Load, 0x47a630)
             ResetLog();
             difftest::FreeRecorder frees;
             if (side == 0) ctx.Original<void(__thiscall *)(void *)>(0x47a630)(object);
-            else reinterpret_cast<Constants *>(object)->Load();
+            else VirtualSlot<void(__thiscall *)(void *)>(object, 3)(object);
             frees.Stop();
             Blob &b = sides[side];
             b.assign(gLog.begin(), gLog.end());
             b.push_back(0xf7ee);
-            b.insert(b.end(), object, object + 10);
+            b.push_back(object[0] == expectedVt ? 0u : object[0]);
+            b.insert(b.end(), object + 1, object + 10);
             b.insert(b.end(), cells.globals, cells.globals + 7);
             size_t sizes[256];
             const size_t n = frees.SortedSizes(sizes, 256);
@@ -255,13 +271,14 @@ DIFF_TEST(TSConstantsClient_GetSegment, 0x4df3d0)
     gSecond = Holder{gSecondVT, 0x222};
     *cell = &gFirst;
     uint32_t dummy[4] = {0x1234, 0x5678, 0x9abc, 0xdef0};
+    auto *ours = new (dummy) cTSConstantsClient();
     for (uint32_t seed = 0; seed < 8; ++seed) {
         Blob sides[2];
         for (int side = 0; side < 2; ++side) {
             gRng.seed(seed);
             ResetLog();
             void *r = side == 0 ? ctx.Original<void *(__thiscall *)(void *)>(0x4df3d0)(dummy)
-                                : reinterpret_cast<cTSConstantsClient *>(dummy)->GetSegment();
+                                : VirtualSlot<void *(__thiscall *)(void *)>(ours, 0)(ours);
             sides[side].assign(gLog.begin(), gLog.end());
             sides[side].push_back(uintptr_t(r));
         }
@@ -297,7 +314,10 @@ DIFF_TEST(TSAutonomyConstantsClient_DeletingDestructor, 0x417030)
             for (size_t i = 0; i < n; ++i) b.push_back(uint32_t(sizes[i]));
             b.push_back(frees.Freed(object));
             if ((flags & 1) == 0) {
-                b.push_back(object[0] - uint32_t(uintptr_t(GameAddress<void>(cTSConstantsClient::kVTable))));
+                static const uint32_t kFace[] = {0};
+                const uint32_t expectedVt = side == 0 ? uint32_t(uintptr_t(GameAddress<void>(cTSConstantsClient::kVTable)))
+                                                      : shape::P(shape::Ours<cTSConstantsClient>(kFace).face[0]);
+                b.push_back(object[0] - expectedVt);
                 b.insert(b.end(), object + 1, object + 3);
                 ::operator delete(object, cTSAutonomyConstantsClient::kObjectSize);
             }

@@ -125,8 +125,7 @@ public:
 
     // +0x00 .. +0x1b: cRZSystemService; +0x1c: the cITSPatternCatalog vtable
     uint32_t mCount;            // 0x20 the patterns the loads filed (zeroed by Load; not set by the constructor)
-    bool mLoaded;               // 0x24 set by Load, cleared by ClearAll
-    uint8_t mPad25[3];          // 0x25 never written
+    bool mLoaded;               // 0x24 set by Load, cleared by ClearAll (3 bytes compiler padding to +0x28)
     PatternRef mDefaultSegment; // 0x28 AddPattern's segment of last resort (never set in the image)
     PatternMap mKind1;          // 0x2c 0xcca8e925, the resource's slot 13 answering 1
     PatternMap mKind2;          // 0x34 0xcca8e925, slot 13 answering 2

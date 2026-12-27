@@ -51,13 +51,17 @@ public:
     virtual ~cIProceduralTexture() = default;                          // 14
 };
 
-class cProceduralTexture final : public cIProceduralTexture {
+class cProceduralTexture : public cIProceduralTexture {
 public:
     static constexpr uint32_t kSize = 0x28;
     static constexpr uint32_t kKindTexture = 4, kKindCube = 6, kKindUnset = 0xe;
     static constexpr uint32_t kIidTexture = 0x4a95f211; // the cITexture id QueryInterface also answers
 
     static cProceduralTexture *__cdecl New(); // 0xab4d90: the director's factory (cdecl, no arguments; hooked)
+    // 0xab4ec0 (cdecl, no arguments): the factory's class id; its one caller is the director's constructor 0xa33bf0
+    // (ours, whose table src/rz/COMDirectorData.cpp holds the id).
+    static constexpr uint32_t kDirectorClassId = 0x6b81dfe9;
+    static uint32_t __cdecl GetClassId();
 
     cProceduralTexture() = default;  // 0xab4230
     ~cProceduralTexture() override;  // 0xab44f0; the deleting destructor 0xab4640 (slot 14)

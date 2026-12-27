@@ -12,7 +12,8 @@ const char *__cdecl FindNoCase(const char *text, const char *part)
         // Compare from this position until `part` ends (found), the characters differ or `text` ends.
         const char *p = part;
         const char *t = text;
-        while (*p != '\0' && std::tolower(*p) == std::tolower(*t)) {
+        while (*p != '\0' &&
+               std::tolower(static_cast<unsigned char>(*p)) == std::tolower(static_cast<unsigned char>(*t))) {
             ++p;
             ++t;
             if (*t == '\0') break;

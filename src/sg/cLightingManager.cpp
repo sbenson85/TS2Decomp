@@ -1,20 +1,36 @@
 // nTSSG::cLightingManager (lane IR). See src/sg/cLightingManager.h.
+#include "sg/RoofFaces.h"
 #include "sg/cLightingManager.h"
 
 #include "compgeom/ConvexMath.h"
+#include "world/WorldStructureQueries.h"
 #include "compgeom/Rigid.h"
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
+#include "ifaces/cILightingManager.h"
+#include "sg/SGLightingReceivers.h"
+#include "sg/cDataListExtension.h"
+#include "sg/cDiffusionManager.h"
+#include "sg/cFloorColorGrid.h"
+#include "sg/cImageData.h"
+#include "sg/cLightMapManager.h"
+#include "sg/cLightingManagerDetail.h"
+#include "ts/cTSLotInfo.h"
+#include "ifaces/cIPartitionManager.h"
 #include "misc/X87.h"
 #include "rz/GameAllocator.h"
 #include "rz/StaticGetters2.h"
+#include "ui/cTSUIPaintingService.h"
 #include "sg/SGUtilities.h"
+#include "sg/cLightingParserState.h"
 #include "simantics/ServiceRefVector.h"
 #include "world/WorldHeights.h"
 #include "world/WorldTileMath.h"
 #include "world/cWorldDB.h"
+#include "world/cWorldRoof.h"
+#include "rz/StaticGetters.h"
 
 #include <cmath>
 #include <emmintrin.h>
@@ -23,21 +39,22 @@
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
+using nTSWorld::WorldTile;
+
+// Whether the tile's floor is empty for the segment mask (nTSWorld::cIWorldDB::IsFloorEmpty, slot 61, whose mask is a
+// byte: the original pushes it as a whole zero-extended dword, the callee reads its low byte).
+__forceinline bool FloorEmpty(nTSWorld::cIWorldDB *terrain, const WorldTile *tile, int8_t mask)
 {
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
+    return terrain->IsFloorEmpty(tile, mask);
 }
 
 constexpr uint32_t kIidLightingManager = 0x6b390bfe;
 constexpr uint32_t kIidMessageTarget2 = 0x452294aa;
-// Game data: the default name, slot 20's switch and slot 34's luminance factors.
-constexpr uint32_t kDefaultName = 0xdaefa0;
-constexpr uint32_t kRefreshSwitch = 0xffde64;
-constexpr uint32_t kLuminanceX = 0xdadf5c;
-constexpr uint32_t kLuminanceY = 0xdb687c;
-constexpr uint32_t kLuminanceZ = 0xdb6874;
-
-float Factor(uint32_t rva) { return *GameAddress<const float>(rva); }
+// Game data: the default light set's name and slot 34's luminance factors (the weights of the red, green and blue).
+constexpr const char *kDefaultName = "auto";
+constexpr float kLuminanceX = 0.3f;
+constexpr float kLuminanceY = 0.59f;
+constexpr float kLuminanceZ = 0.11f;
 
 // The original's SSE operations with their operand order (of two NaNs the first operand's survives; MSVC may swap the
 // operands of + and *), docs/lane/test.md "NaN operand order".
@@ -93,13 +110,13 @@ void Scale(float *v, float factor)
     v[2] = MulS(factor, v[2]);
 }
 
-// Image slots of an ambient map (receiver class not identified): 26 / 27 width and height of a level, 38 a texel's
-// colour (returned through the first argument's buffer).
-uint32_t MapWidth(const void *map) { return Call<26>(map, 0u); }
-uint32_t MapHeight(const void *map) { return Call<27>(map, 0u); }
-const float *MapTexel(const void *map, float *buffer, uint32_t x, uint32_t y)
+// An ambient map is an image (mAmbientMaps holds them counted): its top level's size and a texel's colour (written to
+// the buffer).
+uint32_t MapWidth(nGZSceneGraph::cIImageData *map) { return static_cast<uint32_t>(map->LevelWidth(0)); }
+uint32_t MapHeight(nGZSceneGraph::cIImageData *map) { return static_cast<uint32_t>(map->LevelHeight(0)); }
+const float *MapTexel(nGZSceneGraph::cIImageData *map, float *buffer, uint32_t x, uint32_t y)
 {
-    return Call<38, const float *>(map, buffer, x, y, 0u);
+    return map->GetPixelRGB(buffer, static_cast<int32_t>(x), static_cast<int32_t>(y), 0);
 }
 
 // --- vertex lighting helpers (LG2) ---
@@ -144,11 +161,18 @@ float TileStep(double numerator, uint32_t span)
     return static_cast<float>(numerator / static_cast<double>(static_cast<float>(UnsignedToDouble(static_cast<int32_t>(span)))));
 }
 
-// Slot 22 of the light source slot 39 asks for vertex normals (class not identified): the normal at vertex (x, y).
-void VertexNormal(const void *normals, float *out, int32_t x, int32_t y) { Call<22, float *>(normals, out, x, y); }
+// The terrain's vertex normals (the cTSSGSystem's slot 39, a cITerrainNormals): the normal at vertex (x, y).
+void VertexNormal(nTSSG::cITerrainNormals *normals, float *out, int32_t x, int32_t y)
+{
+    normals->GetVertexNormal(out, x, y);
+}
+// The terrain normals of the scene graph system.
+nTSSG::cITerrainNormals *TerrainNormals()
+{
+    return As<nTSSG::cITSSGSystemTerrain>(nTSSG::GetCachedSgSystem())->GetTerrain();
+}
 
 // The shadowed lighters (0x2dd1b0 and its kin): the global up normal, a grid cell and an alpha byte.
-constexpr uint32_t kUpNormal = 0xffd918;
 const float &GridAt(const float *grid, uint32_t cell)
 {
     return *reinterpret_cast<const float *>(reinterpret_cast<uintptr_t>(grid) + cell * 4u);
@@ -158,7 +182,6 @@ uint32_t AlphaByte(float a);
 
 // The game's zero vector (0x2d7ad0 compares the sky colour with it) and the original's 32-ulp equality: both
 // floats' bits made ordered integers, their difference in [-32, 31].
-constexpr uint32_t kZeroVector = 0x10d9424;
 bool NearlyEqual(float a, float b)
 {
     const uint32_t ia = BitsOf(a), ib = BitsOf(b), sa = ia >> 31, sb = ib >> 31;
@@ -177,15 +200,11 @@ uint32_t AlphaByte(float a)
 
 // --- lightmap walls and rooms (LG2, slots 39 to 44) ---
 
-// A lightmap tile record (slots 39, 41, 43, 44): {x, y, level, face kind byte}.
-struct Tile {
-    int32_t x, y, level;
-    uint8_t kind, pad[3];
-};
-static_assert(sizeof(Tile) == 16, "Tile layout");
+// A lightmap tile record (slots 39, 41, 43, 44): {x, y, level, face kind byte}, the world's tile with its segment mask.
+using Tile = WorldTile;
 
-// A wall segment {x0, y0, level, x1, y1, level} (the levels int32), as mWorld's slot 56 and mLitObject's slots 17 and
-// 19 give them and the segment sets hold them.
+// A wall segment {x0, y0, level, x1, y1, level} (the levels int32), as mWorld's GetSegment and mLitObject's slots 17
+// and 19 give them and the segment sets hold them.
 struct Segment {
     float v[6];
 };
@@ -199,7 +218,7 @@ struct SegmentOrder {
 // freed through 0x197100.
 using SegmentSet = std::set<Segment, SegmentOrder, GZServiceAllocator<Segment>>;
 
-// The tile lists mWorld's slot 76 fills: storage from the allocator service, freed by 0x195720 when the list goes.
+// The tile lists mWorld's GetTiles fills: storage from the allocator service, freed by 0x195720 when the list goes.
 struct TileList : ServiceBlockVector {
     TileList() { mFirst = mLast = mEnd = nullptr; }
     ~TileList() { FreeBlock(); }
@@ -207,14 +226,8 @@ struct TileList : ServiceBlockVector {
     TileList &operator=(const TileList &) = delete;
 };
 
-// The global switch slot 39 reads per shaded tile: shadow masks (LightQuadShadowMask) when set, else sun shading.
-constexpr uint32_t kShadowMaskSwitch = 0xffdeac;
-
-// 0x7f2340 (__cdecl (wall, 0); not ours, nor a leaf): the room behind a wall side, in ax.
-uint16_t RoomOfWall(const float *wall)
-{
-    return OriginalFunction<uint16_t(__cdecl *)(const float *, int32_t), 0x7f2340>()(wall, 0);
-}
+// The room behind a wall side (0x7f2340, kind 0), in ax.
+uint16_t RoomOfWall(const float *wall) { return worldstructure::RoomBehindWall(wall, 0); }
 
 // A room's weight: the original indexes the weights with the sign-extended 16-bit room, unchecked.
 float WeightAt(const std::vector<float> &weights, int16_t room)
@@ -230,6 +243,61 @@ void SwapEnds(Segment &w)
     w = far;
 }
 
+// The light map manager's tile and wall lookups (slots 19 and 21): the rectangle in texels and the image's index. The
+// records are the lighting manager's own (a 16-byte tile {x, y, level, kind byte}, a 24-byte wall segment) and read as
+// the manager's FloorUse and WallKey.
+bool FloorRect(nTSSG::cILightMapManager *maps, const WorldTile &tile, uint32_t *x0, uint32_t *y0, uint32_t *x1, uint32_t *y1,
+               int32_t *index)
+{
+    nTSSG::FloorUse use;
+    static_assert(sizeof(use) == sizeof(tile), "FloorUse is the tile");
+    std::memcpy(&use, &tile, sizeof(use));
+    int32_t left, top, right, bottom;
+    uint32_t image;
+    const bool found = maps->GetFloorRect(&use, &left, &top, &right, &bottom, &image);
+    *x0 = static_cast<uint32_t>(left);
+    *y0 = static_cast<uint32_t>(top);
+    *x1 = static_cast<uint32_t>(right);
+    *y1 = static_cast<uint32_t>(bottom);
+    *index = static_cast<int32_t>(image);
+    return found;
+}
+bool WallRect(nTSSG::cILightMapManager *maps, const float *wall, uint32_t *x0, uint32_t *y0, uint32_t *x1, uint32_t *y1,
+              int32_t *index)
+{
+    nTSSG::WallKey key;
+    std::memcpy(&key, wall, sizeof(key));
+    int32_t left, top, right, bottom;
+    uint32_t image;
+    const bool found = maps->GetWallRect(&key, &left, &top, &right, &bottom, &image);
+    *x0 = static_cast<uint32_t>(left);
+    *y0 = static_cast<uint32_t>(top);
+    *x1 = static_cast<uint32_t>(right);
+    *y1 = static_cast<uint32_t>(bottom);
+    *index = static_cast<int32_t>(image);
+    return found;
+}
+
+// The tiles and walls mLitObject lists (its slots 16 to 19), in the lighting manager's records.
+std::vector<Tile> ListedTiles(nTSSG::cIDiffusionManager *diffusion, bool second)
+{
+    std::vector<nTSSG::DiffusionTile> raw;
+    if (second) diffusion->CollectTiles2(&raw);
+    else diffusion->CollectTiles(&raw);
+    std::vector<Tile> tiles(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) std::memcpy(&tiles[i], &raw[i], sizeof(Tile));
+    return tiles;
+}
+std::vector<Segment> ListedWalls(nTSSG::cIDiffusionManager *diffusion, bool second)
+{
+    std::vector<nTSSG::DiffusionWall> raw;
+    if (second) diffusion->CollectWalls2(&raw);
+    else diffusion->CollectWalls(&raw);
+    std::vector<Segment> walls(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) std::memcpy(&walls[i], &raw[i], sizeof(Segment));
+    return walls;
+}
+
 } // namespace
 
 namespace nTSSG {
@@ -240,60 +308,60 @@ bool cLightingManager::QueryInterface(uint32_t iid, void **out)
     if (iid == 1 || iid == kIidLightingManager) {
         *out = this;
     } else if (iid == kIidMessageTarget2) {
-        *out = &mVTable4;
+        *out = static_cast<cIGZMessageTarget2 *>(this);
     } else {
         return false;
     }
-    Call<1>(this);
+    AddRef();
     return true;
 }
 
 uint32_t cLightingManager::Release()
 {
     if (--mRefCount) return mRefCount;
-    Call<38>(this, 1u);
+    delete this;
     return 0;
 }
 
-void cLightingManager::SetFlag44(uint8_t value)
+void cLightingManager::SetSkyLightEnabled(uint8_t value)
 {
-    mFlag44 = value;
+    mSkyLightEnabled = value;
     mUseDefaultName = 1;
 }
 
 void cLightingManager::Refresh()
 {
     RebuildAll(0);
-    if (*GameAddress<uint8_t>(kRefreshSwitch)) EvaluateLerpLights(1.0f);
-    mFlag81 = 1;
+    if (LightingSwitchOn(LightingOption::kLerpLights)) EvaluateLerpLights(1.0f);
+    mBuilt = 1;
 }
 
 void cLightingManager::AddSample(const float *values, float weight)
 {
     cLightSample sample;
-    for (int i = 0; i < 4; ++i) reinterpret_cast<uint32_t *>(sample.mValues)[i] = reinterpret_cast<const uint32_t *>(values)[i];
+    std::memcpy(sample.mValues, values, sizeof(sample.mValues));
     sample.mWeight = weight;
     mSamples.push_back(sample);
 }
 
 const char *cLightingManager::Name()
 {
-    if (mUseDefaultName) return GameAddress<const char>(kDefaultName);
-    return mName.c_str();
+    if (mUseDefaultName) return kDefaultName;
+    return mName.mString.c_str();
 }
 
-uint32_t cLightingManager::Value404() { return *reinterpret_cast<const uint32_t *>(mRef2C + 0x404); }
+cILightSettings *cLightingManager::LightSettings() { return mParserState->mSettings.Get(); }
 
 const cLightSet &cLightingManager::CurrentSet() const
 {
     return mCurrentSet < uint32_t(mLightSets.end() - mLightSets.begin()) ? mLightSets.begin()[mCurrentSet] : mDefaultSet;
 }
 
-cLightVector cLightingManager::Vector18C() { return CurrentSet().mVector18C; }
+cLightVector cLightingManager::UIShade() { return CurrentSet().mUIShade; }
 
-cLightVector cLightingManager::Vector19C() { return CurrentSet().mVector19C; }
+cLightVector cLightingManager::FlatShade() { return CurrentSet().mFlatShade; }
 
-cLightVector cLightingManager::Vector174() { return CurrentSet().mVector174; }
+cLightVector cLightingManager::Environment() { return CurrentSet().mEnvironment; }
 
 cLightVector cLightingManager::NegatedDirection()
 {
@@ -301,96 +369,94 @@ cLightVector cLightingManager::NegatedDirection()
     return cLightVector{-d.x, -d.y, -d.z};
 }
 
-cLightVector cLightingManager::Vector2C4() { return mVector2C4; }
+cLightVector cLightingManager::ShadowTint() { return mShadowTint; }
 
 float cLightingManager::Luminance(uint32_t key)
 {
     cLightVector colour;
-    Call<16>(mRef24, &colour, key);
-    return colour.x * Factor(kLuminanceX) + colour.y * Factor(kLuminanceY) + colour.z * Factor(kLuminanceZ);
-}
-
-cLightingManager *cLightingManager::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cLightingManager));
-    return this;
+    // The original hands the key itself to GetFloorLight as its position pointer (a word in a pointer's place; the
+    // callers' keys and the tests' are not addresses the light map manager could read).
+    const float *position;
+    static_assert(sizeof(position) == sizeof(key), "the key is a 32-bit word");
+    std::memcpy(&position, &key, sizeof(position));
+    mLightMaps->GetFloorLight(&colour.x, position);
+    return colour.x * kLuminanceX + colour.y * kLuminanceY + colour.z * kLuminanceZ;
 }
 
 // The lifecycle's small slots (lane 261108h).
 
 namespace {
 
-constexpr uint32_t kObjectLighting = 0xdb60bc;    // "ObjectLighting"
-constexpr uint32_t kSimAnticsStrength = 0xdb61f4; // "SimAnticsStrength"
-constexpr uint32_t kStrength = 0xdb61e8;          // "Strength"
+constexpr const char *kObjectLighting = "ObjectLighting";
+constexpr const char *kSimAnticsStrength = "SimAnticsStrength";
+constexpr const char *kStrength = "Strength";
 
 // An object's "ObjectLighting" extension (0xaeb5b0, nGZSceneGraph::FindDataList), or null.
-void *ObjectLighting(void *object)
+nGZSceneGraph::cIDataListExtension *ObjectLighting(void *node)
 {
-    return nGZSceneGraph::FindDataList(static_cast<nGZSceneGraph::cICompositionTreeNode *>(object),
-                                       GameAddress<const char>(kObjectLighting), nullptr);
+    return nGZSceneGraph::FindDataList(static_cast<nGZSceneGraph::cICompositionTreeNode *>(node), kObjectLighting, nullptr);
 }
-void SetValue(void *extension, uint32_t name, float value)
+void SetValue(nGZSceneGraph::cIDataListExtension *extension, const char *name, float value)
 {
-    Call<3, void>(extension, GameAddress<const char>(name), value);
+    extension->SetFloat32(name, value);
 }
-bool GetValue(void *extension, uint32_t name, float *value)
+bool GetValue(nGZSceneGraph::cIDataListExtension *extension, const char *name, float *value)
 {
-    return Call<15, bool>(extension, GameAddress<const char>(name), value);
+    return extension->GetFloat32(name, value);
 }
 
 } // namespace
 
 void cLightingManager::ResetObjectLighting(void *object)
 {
-    uint8_t *extension = static_cast<uint8_t *>(ObjectLighting(object));
+    nGZSceneGraph::cIDataListExtension *const extension = ObjectLighting(object);
     if (!extension) return;
-    Call<14, void>(this, object, 0u, 0.0f, 0u);
-    // The extension's virtual base, through the vbptr at +4 (its second entry).
-    const int32_t *vbtable = *reinterpret_cast<const int32_t *const *>(extension + 4);
-    void *base = extension + 4 + vbtable[1];
-    void *handler = Call<18, void *>(base);
-    Call<23, void>(handler, base);
+    As<ifaces::cILightingManager>(this)->SetObjectStrength(object, 0u, 0.0f, 0u);
+    // The extension's owner (its virtual base cIExtension's slot 18) drops it.
+    nGZSceneGraph::cIExtension *const base = extension;
+    base->GetOwner()->RemoveExtension(base);
 }
 
 void cLightingManager::SetObjectStrength(void *object, uint32_t, float strength, uint32_t)
 {
     if (!mWorld) return;
-    void *extension = ObjectLighting(object);
+    nGZSceneGraph::cIDataListExtension *const extension = ObjectLighting(object);
     if (!extension) return;
-    const bool keep = mFlag4D && (CurrentSet().mEnabled >> 12 & 1);
+    const bool keep = mKeepStrength && (CurrentSet().mEnabled >> 12 & 1);
     SetValue(extension, kSimAnticsStrength, strength);
     if (!keep) strength = 1.0f;
     float current;
     // fabs(strength - current) as a double; an unordered difference counts as changed.
     if (GetValue(extension, kStrength, &current) && 0.001 > static_cast<double>(Abs(SubS(strength, current)))) return;
     SetValue(extension, kStrength, strength);
-    Call<13, void>(this, object, 0u);
+    ApplyObjectLighting(object, nullptr);
     mDirty = 1;
-    const float raised = MulS(mField508, 1000.0f);
-    mField500 = raised > mField500 ? raised : mField500;
+    const float raised = MulS(mStrengthFadeDelay, 1000.0f);
+    mFadeDuration = raised > mFadeDuration ? raised : mFadeDuration;
 }
 
 void cLightingManager::UpdateObjectStrength(void *object, void *source, float strength, uint32_t)
 {
     if (!mWorld) return;
-    void *extension = ObjectLighting(object);
+    nGZSceneGraph::cIDataListExtension *const extension = ObjectLighting(object);
     if (!extension) return;
-    const bool keep = mFlag4D && (CurrentSet().mEnabled >> 12 & 1);
+    const bool keep = mKeepStrength && (CurrentSet().mEnabled >> 12 & 1);
     SetValue(extension, kSimAnticsStrength, strength);
     SetValue(extension, kStrength, keep ? strength : 1.0f);
-    const uint32_t value = Call<5>(source);
-    Call<13, void>(this, object, value);
-    if (!Call<134, bool>(object)) return;
+    // The source is a cIGZString; its text names the lighting to apply.
+    const char *const text = static_cast<cIGZString *>(source)->ToChar();
+    ApplyObjectLighting(object, text);
+    // The object's byte +0x117: it is running its material tree (cTSObject raises it with slot 107 around function table
+    // entry 0x36). A tree that changes the lighting gets the lit objects refreshed and a fade over the whole delay.
+    if (!static_cast<cIObject *>(object)->GetUnidentified117()) return;
     mDirty = 1;
-    const float raised = MulS(mField508, 1000.0f);
-    mField500 = raised > mField500 ? raised : mField500;
+    const float raised = MulS(mStrengthFadeDelay, 1000.0f);
+    mFadeDuration = raised > mFadeDuration ? raised : mFadeDuration;
 }
 
 bool cLightingManager::AmbientImageAt(const float *xy, float *out)
 {
-    const void *image = mAmbientImage;
+    nGZSceneGraph::cIImageData *const image = mAmbientImage;
     if (!image) return false;
     const int32_t x = FloorToInt(MulS(mTerrainScale, xy[0]));
     const int32_t y = FloorToInt(MulS(mTerrainScale, xy[1]));
@@ -404,7 +470,7 @@ bool cLightingManager::AmbientImageAt(const float *xy, float *out)
 
 void cLightingManager::SelectLightSet(const char *name)
 {
-    if (std::strcmp(name, GameAddress<const char>(kDefaultName)) == 0) {
+    if (std::strcmp(name, kDefaultName) == 0) {
         mUseDefaultName = 1;
         SelectTimeOfDayLightSet();
         return;
@@ -413,14 +479,20 @@ void cLightingManager::SelectLightSet(const char *name)
     if (!SelectHoodLightSet(name)) return;
     ApplyLightSet();
     mDirty = 1;
-    mFlag83 = 1;
+    mLightingChanged = 1;
 }
 
-uint32_t cLightingManager::LotValue(uint32_t id) { return Call<55>(Call<9, void *>(GetCachedSlot23()), id); }
+uint32_t cLightingManager::LotValue(uint32_t id)
+{
+    return As<nTSSG::cITSGameStateControllerLots>(GetGameStateController())->GetLotInfo()->GetMappedValue(static_cast<int16_t>(id));
+}
 
 uint32_t cLightingManager::SetLotValue(uint32_t id, uint32_t value)
 {
-    return Call<56>(Call<10, void *>(GetCachedSlot23()), id, value);
+    As<nTSSG::cITSGameStateControllerLots>(GetGameStateController())
+        ->GetLotInfoForWrite()
+        ->SetMappedValue(static_cast<int16_t>(id), static_cast<int16_t>(value));
+    return 0;
 }
 
 // Light evaluation (lane 261108a).
@@ -428,7 +500,8 @@ uint32_t cLightingManager::SetLotValue(uint32_t id, uint32_t value)
 void cLightingManager::EvaluateAmbient(const float *normal, float *out)
 {
     const uint32_t current = mCurrentSet;
-    const void *map = current < uint32_t(mAmbientMaps.end() - mAmbientMaps.begin()) ? mAmbientMaps.begin()[current] : nullptr;
+    nGZSceneGraph::cIImageData *const map =
+        current < uint32_t(mAmbientMaps.end() - mAmbientMaps.begin()) ? mAmbientMaps.begin()[current] : nullptr;
     if (map) {
         const uint32_t width = MapWidth(map);
         const uint32_t height = MapHeight(map);
@@ -470,7 +543,8 @@ void cLightingManager::EvaluateAmbientShaded(const float *normal, float shade, f
 {
     const uint32_t current = mCurrentSet;
     const cLightSet &set = CurrentSet();
-    const void *map = current < uint32_t(mAmbientMaps.end() - mAmbientMaps.begin()) ? mAmbientMaps.begin()[current] : nullptr;
+    nGZSceneGraph::cIImageData *const map =
+        current < uint32_t(mAmbientMaps.end() - mAmbientMaps.begin()) ? mAmbientMaps.begin()[current] : nullptr;
     if (map) {
         float bent[3];
         mSunHeights.Blend(bent, normal, &set.mLights[1].mDirection.x, shade);
@@ -514,13 +588,13 @@ void cLightingManager::EvaluateAmbientShaded(const float *normal, float shade, f
 void cLightingManager::EvaluateAmbientScaled(const float *normal, float *out)
 {
     EvaluateAmbient(normal, out);
-    Scale(out, mAmbientScale1EC);
+    Scale(out, mPortalAmbientScale);
 }
 
 void cLightingManager::AmbientForNormal(uint32_t, const float *normal, float *out)
 {
     EvaluateAmbient(normal, out);
-    Scale(out, mAmbientScale1F0);
+    Scale(out, mTileAmbientScale);
 }
 
 void cLightingManager::AmbientAt(float x, float y, float *out)
@@ -528,13 +602,13 @@ void cLightingManager::AmbientAt(float x, float y, float *out)
     float normal[3];
     TerrainNormal(normal, x, y);
     EvaluateAmbient(normal, out);
-    Scale(out, mAmbientScale1F0);
+    Scale(out, mTileAmbientScale);
 }
 
 double cLightingManager::TerrainHeight(int32_t i, int32_t j)
 {
-    const int32_t vertex[3] = {i, j, 0};
-    return Call<62, double>(mTerrain, vertex);
+    const WorldTile vertex = {i, j, 0, 0, {}};
+    return mTerrain->GetElevation(&vertex);
 }
 
 float *cLightingManager::TerrainNormal(float *out, float x, float y)
@@ -631,9 +705,9 @@ float cLightingManager::SampleLuminance(int16_t index)
     if (index == 0) {
         const cSetLight &light = CurrentSet().mLights[0];
         const float intensity = light.mIntensity;
-        const float r = MulS(MulS(MulS(light.mColour.x, intensity), 0.25f), Factor(kLuminanceX));
-        const float g = MulS(MulS(MulS(light.mColour.y, intensity), 0.25f), Factor(kLuminanceY));
-        const float b = MulS(MulS(MulS(light.mColour.z, intensity), 0.25f), Factor(kLuminanceZ));
+        const float r = MulS(MulS(MulS(light.mColour.x, intensity), 0.25f), kLuminanceX);
+        const float g = MulS(MulS(MulS(light.mColour.y, intensity), 0.25f), kLuminanceY);
+        const float b = MulS(MulS(MulS(light.mColour.z, intensity), 0.25f), kLuminanceZ);
         return AddS(AddS(g, r), b);
     }
     if (index < 0) return 0.0f;
@@ -641,15 +715,14 @@ float cLightingManager::SampleLuminance(int16_t index)
     if (uint32_t(int32_t(index)) >= count) return 0.0f;
     float average[3];
     AverageOfSix(average, SkySample(uint32_t(int32_t(index))).mVectors[0]);
-    return AddS(AddS(MulS(average[0], Factor(kLuminanceX)), MulS(average[1], Factor(kLuminanceY))),
-                MulS(average[2], Factor(kLuminanceZ)));
+    return AddS(AddS(MulS(average[0], kLuminanceX), MulS(average[1], kLuminanceY)),
+                MulS(average[2], kLuminanceZ));
 }
 
 int32_t cLightingManager::FindLightSet(const cIGZString &name)
 {
     for (uint32_t i = 0; i < uint32_t(mLightSets.end() - mLightSets.begin()); ++i) {
-        const auto *setName = reinterpret_cast<const cIGZString *>(&mLightSets.begin()[i]);
-        if (setName->IsEqual(name, false)) return int32_t(i);
+        if (mLightSets.begin()[i].mName.IsEqual(name, false)) return int32_t(i);
     }
     return -1;
 }
@@ -759,25 +832,25 @@ void cLightingManager::AddFlatTriangle(char kind, const float *colour, uint32_t 
     }
 }
 
-void cLightingManager::LightQuad(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0, uint32_t x1,
+void cLightingManager::LightQuad(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0, uint32_t x1,
                                  uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTile(normals, tile, x0, y0, x1, y1, pixels, stride, scale, false);
 }
 
-void cLightingManager::LightTriangle(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0, uint32_t x1,
+void cLightingManager::LightTriangle(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0, uint32_t x1,
                                      uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTile(normals, tile, x0, y0, x1, y1, pixels, stride, scale, true);
 }
 
-void cLightingManager::LightTile(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0, uint32_t x1,
+void cLightingManager::LightTile(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0, uint32_t x1,
                                  uint32_t y1, uint32_t *pixels, int32_t stride, float scale, bool half)
 {
     float sign = 0.0f, offset = 0.0f;
     bool flag = false;
-    if (half) FaceKind(static_cast<char>(tile[3]), &sign, &offset, &flag);
-    const int32_t x = tile[0], y = tile[1];
+    if (half) FaceKind(static_cast<char>(tile.segments), &sign, &offset, &flag);
+    const int32_t x = tile.x, y = tile.y;
     float n00[3], n10[3], n01[3], n11[3];
     VertexNormal(normals, n00, x, y);
     VertexNormal(normals, n10, Plus(x, 1), y);
@@ -788,7 +861,7 @@ void cLightingManager::LightTile(const void *normals, const int32_t *tile, uint3
     EvaluateAmbient(n10, c10);
     EvaluateAmbient(n01, c01);
     EvaluateAmbient(n11, c11);
-    scale = MulS(scale, mAmbientScale1F0);
+    scale = MulS(scale, mTileAmbientScale);
     const float du = TileStep(1.0, x1 - x0), dv = TileStep(-1.0, y1 - y0);
     float v = AddS(dv, 1.0f);
     for (uint32_t row = y0; row < y1; ++row, v = AddS(v, dv)) {
@@ -810,41 +883,41 @@ void cLightingManager::LightTile(const void *normals, const int32_t *tile, uint3
     }
 }
 
-void cLightingManager::LightQuadShadowMask(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0,
+void cLightingManager::LightQuadShadowMask(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0,
                                            uint32_t x1, uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTileShadowed(normals, tile, x0, y0, x1, y1, pixels, stride, scale, false, false);
 }
 
-void cLightingManager::LightTriangleShadowMask(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0,
+void cLightingManager::LightTriangleShadowMask(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0,
                                                uint32_t x1, uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTileShadowed(normals, tile, x0, y0, x1, y1, pixels, stride, scale, true, false);
 }
 
-void cLightingManager::LightQuadSunShaded(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0,
+void cLightingManager::LightQuadSunShaded(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0,
                                           uint32_t x1, uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTileShadowed(normals, tile, x0, y0, x1, y1, pixels, stride, scale, false, true);
 }
 
-void cLightingManager::LightTriangleSunShaded(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0,
+void cLightingManager::LightTriangleSunShaded(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0,
                                               uint32_t x1, uint32_t y1, uint32_t *pixels, int32_t stride, float scale)
 {
     LightTileShadowed(normals, tile, x0, y0, x1, y1, pixels, stride, scale, true, true);
 }
 
-void cLightingManager::LightTileShadowed(const void *normals, const int32_t *tile, uint32_t x0, uint32_t y0,
+void cLightingManager::LightTileShadowed(nTSSG::cITerrainNormals *normals, const WorldTile &tile, uint32_t x0, uint32_t y0,
                                          uint32_t x1, uint32_t y1, uint32_t *pixels, int32_t stride, float scale,
                                          bool half, bool shaded)
 {
-    const uint8_t kind = reinterpret_cast<const uint8_t *>(tile)[12];
-    const bool perVertex = tile[2] == 0 && Call<61, bool>(mTerrain, tile, static_cast<uint32_t>(kind));
+    const uint8_t kind = static_cast<uint8_t>(tile.segments);
+    const bool perVertex = tile.level == 0 && FloorEmpty(mTerrain, &tile, tile.segments);
     float sign = 0.0f, offset = 0.0f;
     bool flag = false;
     if (half) FaceKind(static_cast<char>(kind), &sign, &offset, &flag);
-    scale = MulS(scale, mAmbientScale1F0);
-    const int32_t x = tile[0], y = tile[1];
+    scale = MulS(scale, mTileAmbientScale);
+    const int32_t x = tile.x, y = tile.y;
     const uint32_t colOffset = static_cast<uint32_t>(x) * 8u - x0;
     const uint32_t rowBase = static_cast<uint32_t>(y) * 8u - 1u + y1;
     const uint32_t width = static_cast<uint32_t>(mSunHeights.mWidth);
@@ -929,9 +1002,9 @@ void cLightingManager::LightTileShadowed(const void *normals, const int32_t *til
         }
         return;
     }
-    const int32_t vertex[3] = {x, y, tile[2]};
-    const float height = static_cast<float>(Call<62, double>(mTerrain, vertex));
-    const float *up = GameAddress<const float>(kUpNormal);
+    const WorldTile vertex = {x, y, tile.level, 0, {}};
+    const float height = mTerrain->GetElevation(&vertex);
+    const float *up = UpNormal();
     float flat[3] = {};
     EvaluateAmbient(up, flat);
     float v = AddS(dv, 1.0f);
@@ -950,11 +1023,11 @@ void cLightingManager::LightTileShadowed(const void *normals, const int32_t *til
 
 bool cLightingManager::AddSkyLight(const uint8_t *lights, int32_t count, std::vector<float> *weights)
 {
-    if (mSkySamples.empty() || !mFlag44) return false;
+    if (mSkySamples.empty() || !mSkyLightEnabled) return false;
     const cLightSet &set = CurrentSet();
     const float colour[3] = {set.mSkyColour.x, set.mSkyColour.y, set.mSkyColour.z};
     const float reach = set.mSkyReach;
-    const float *zero = GameAddress<const float>(kZeroVector);
+    const float *zero = ZeroVector();
     if (NearlyEqual(colour[0], zero[0]) && NearlyEqual(colour[1], zero[1]) && NearlyEqual(colour[2], zero[2])) return false;
     const int32_t samples = static_cast<int32_t>(SkySampleCount());
     std::vector<float> &w = *weights;
@@ -998,57 +1071,54 @@ void cLightingManager::SendSkyLight(const uint8_t *lights, int32_t count)
         if (!(weights[i] > 0.0f)) continue;
         const uint32_t index = static_cast<uint16_t>(i);
         if (index == 0) continue; // the 16-bit test AddSkyLight makes
-        const int16_t percent = static_cast<int16_t>(Call<36>(this, index));
+        const int16_t percent = static_cast<int16_t>(LotValue(index));
         const float w = weights[i];
         const float k = MulS(static_cast<float>(percent), 0.01f);
         const float light[3] = {MulS(MulS(colour[0], w), k), MulS(MulS(colour[1], w), k), MulS(MulS(colour[2], w), k)};
-        Call<22>(mLitObject, index, light);
+        mLitObject->Mark(index, light);
     }
 }
 
 void cLightingManager::LoadTexture(uint32_t level, uint32_t index, uint32_t *&pixels, int32_t &stride)
 {
-    const void *image = Call<22, const void *>(mRef24, level, index);
-    uint32_t *texels = Call<9, uint32_t *>(image, 0u);
-    const uint32_t pitch = Call<28>(image, 0u) >> 2;
-    const uint32_t height = Call<27>(image, 0u);
+    nGZSceneGraph::cIImageData *const image = mLightMaps->GetImage(level, index);
+    uint32_t *texels = reinterpret_cast<uint32_t *>(image->LevelData(0u));
+    const uint32_t pitch = static_cast<uint32_t>(image->LevelPitch(0u)) >> 2;
+    const uint32_t height = static_cast<uint32_t>(image->LevelHeight(0u));
     pixels = texels + (height - 1) * pitch;
     stride = -static_cast<int32_t>(pitch);
 }
 
 void cLightingManager::LightTiles()
 {
-    std::vector<Tile> tiles;
-    Call<16>(mLitObject, &tiles);
-    const float scale = Call<23, float>(mRef24, 1u);
+    const std::vector<Tile> tiles = ListedTiles(mLitObject, false);
+    const float scale = mLightMaps->GetScale(1);
     float ambient[3] = {0.0f, 0.0f, 0.0f};
-    EvaluateAmbient(GameAddress<const float>(kUpNormal), ambient);
-    const float s = MulS(scale, mAmbientScale1F0);
+    EvaluateAmbient(UpNormal(), ambient);
+    const float s = MulS(scale, mTileAmbientScale);
     for (float &a : ambient) a = MulS(a, s);
-    const void *service = OriginalFunction<void *(__cdecl *)(), 0x20defb>()();
-    const void *normals = Call<39, const void *>(service);
+    nTSSG::cITerrainNormals *const normals = TerrainNormals();
     int32_t texture = -1;
     uint32_t *pixels = nullptr;
     int32_t stride = 0;
     for (const Tile &tile : tiles) {
         uint32_t x0, y0, x1, y1;
         int32_t index;
-        if (!Call<19, bool>(mRef24, &tile, &x0, &y0, &x1, &y1, &index)) continue;
+        if (!FloorRect(mLightMaps, tile, &x0, &y0, &x1, &y1, &index)) continue;
         if (index != texture) {
             texture = index;
             LoadTexture(1u, static_cast<uint32_t>(index), pixels, stride);
         }
-        const int32_t *record = &tile.x;
-        if (tile.kind == 15) {
-            if (mShadeTiles) LightQuadSunShaded(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-            else if (tile.level == 0 && Call<61, bool>(mTerrain, record, uint32_t{15}))
-                LightQuad(normals, record, x0, y0, x1, y1, pixels, stride, scale);
+        if (tile.segments == 15) {
+            if (mShadeTiles) LightQuadSunShaded(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+            else if (tile.level == 0 && FloorEmpty(mTerrain, &tile, 15))
+                LightQuad(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
             else AddFlatQuad(ambient, x0, y0, x1, y1, pixels, stride);
         } else {
-            if (mShadeTiles) LightTriangleSunShaded(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-            else if (tile.level == 0 && Call<61, bool>(mTerrain, record, static_cast<uint32_t>(tile.kind)))
-                LightTriangle(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-            else AddFlatTriangle(static_cast<char>(tile.kind), ambient, x0, y0, x1, y1, pixels, stride);
+            if (mShadeTiles) LightTriangleSunShaded(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+            else if (tile.level == 0 && FloorEmpty(mTerrain, &tile, tile.segments))
+                LightTriangle(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+            else AddFlatTriangle(static_cast<char>(tile.segments), ambient, x0, y0, x1, y1, pixels, stride);
         }
     }
 }
@@ -1078,7 +1148,7 @@ void cLightingManager::LightWallShaded(const float *wall, const float *normal, u
     float q[12];
     WallCorners(wall, q);
     const uint32_t width = x1 - x0, height = y1 - y0;
-    scale = MulS(scale, mAmbientScale1F0);
+    scale = MulS(scale, mTileAmbientScale);
     float u0, du, v, dv;
     if (width == 4 && height == 8) {
         // The game's 4 x 8 wall texels: half-texel steps from outside the corners (0xdb6888, 0xdb6884, 0xdb6878).
@@ -1094,7 +1164,7 @@ void cLightingManager::LightWallShaded(const float *wall, const float *normal, u
     }
     float colour[3] = {0.0f, 0.0f, 0.0f}; // kept from texel to texel
     if (y0 >= y1) return;
-    const float nudge = Factor(0xda20dc); // 0.001
+    const float nudge = 0.001f;
     uint32_t *row = Texel(pixels, stride, x0, y0);
     for (uint32_t r = height; r != 0; --r) {
         float u = u0;
@@ -1127,70 +1197,71 @@ void cLightingManager::LightWallShaded(const float *wall, const float *normal, u
     }
 }
 
-bool cLightingManager::TileShown(const int32_t *tile)
+bool cLightingManager::TileShown(const WorldTile &tile)
 {
-    const uint32_t kind = reinterpret_cast<const Tile *>(tile)->kind;
-    return Call<53, bool>(mTerrain, tile, kind, 1u) || Call<55, bool>(mTerrain, tile, kind, 1u);
+    // nTSWorld::cIWorldDB::HasAnyFloorOrGround and HasAnyFloorAbove (masks are bytes, as FloorEmpty's).
+    return mTerrain->HasAnyFloorOrGround(&tile, tile.segments, true) ||
+           mTerrain->HasAnyFloorAbove(&tile, tile.segments, true);
 }
 
 void cLightingManager::LightOutdoorTiles()
 {
     if (!mWorld) return;
     TileList tiles;
-    Call<76>(mWorld, 0u, &tiles, 0u);
-    const float scale = Call<23, float>(mRef24, 1u);
+    World(mWorld)->GetTiles(0u, &tiles, 0u);
+    const float scale = mLightMaps->GetScale(1);
     float ambient[3] = {0.0f, 0.0f, 0.0f};
-    EvaluateAmbient(GameAddress<const float>(kUpNormal), ambient);
-    const float s = MulS(scale, mAmbientScale1F0);
+    EvaluateAmbient(UpNormal(), ambient);
+    const float s = MulS(scale, mTileAmbientScale);
     ambient[0] = MulS(s, ambient[0]);
     ambient[1] = MulS(ambient[1], s);
     ambient[2] = MulS(ambient[2], s);
-    const void *service = OriginalFunction<void *(__cdecl *)(), 0x20defb>()();
-    const void *normals = Call<39, const void *>(service);
+    nTSSG::cITerrainNormals *const normals = TerrainNormals();
     int32_t texture = -1;
     uint32_t *pixels = nullptr;
     int32_t stride = 0;
-    for (const Tile *tile = static_cast<const Tile *>(tiles.mFirst); tile != tiles.mLast; ++tile) {
-        const int32_t *record = &tile->x;
-        if (!TileShown(record)) continue;
+    for (const Tile *listed = static_cast<const Tile *>(tiles.mFirst); listed != tiles.mLast; ++listed) {
+        const Tile &tile = *listed;
+        if (!TileShown(tile)) continue;
         uint32_t x0, y0, x1, y1;
         int32_t index;
-        if (!Call<19, bool>(mRef24, record, &x0, &y0, &x1, &y1, &index)) continue;
+        if (!FloorRect(mLightMaps, tile, &x0, &y0, &x1, &y1, &index)) continue;
         if (index != texture) {
             texture = index;
             LoadTexture(1u, static_cast<uint32_t>(index), pixels, stride);
         }
-        // The switch is read per shaded tile, as the original.
-        const auto masks = [] { return *GameAddress<const uint8_t>(kShadowMaskSwitch) != 0; };
-        if (tile->kind == 15) {
+        // The integratedShadows switch is read per shaded tile, as the original: shadow masks (LightQuadShadowMask)
+        // when set, else sun shading.
+        const auto masks = [] { return LightingSwitchOn(LightingOption::kIntegratedShadows); };
+        if (tile.segments == 15) {
             if (mShadeTiles) {
-                if (masks()) LightQuadShadowMask(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-                else LightQuadSunShaded(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-            } else if (tile->level == 0 && Call<61, bool>(mTerrain, record, uint32_t{15})) {
-                LightQuad(normals, record, x0, y0, x1, y1, pixels, stride, scale);
+                if (masks()) LightQuadShadowMask(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+                else LightQuadSunShaded(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+            } else if (tile.level == 0 && FloorEmpty(mTerrain, &tile, 15)) {
+                LightQuad(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
             } else {
                 AddFlatQuad(ambient, x0, y0, x1, y1, pixels, stride);
             }
         } else {
             if (mShadeTiles) {
-                if (masks()) LightTriangleShadowMask(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-                else LightTriangleSunShaded(normals, record, x0, y0, x1, y1, pixels, stride, scale);
-            } else if (tile->level == 0 && Call<61, bool>(mTerrain, record, static_cast<uint32_t>(tile->kind))) {
-                LightTriangle(normals, record, x0, y0, x1, y1, pixels, stride, scale);
+                if (masks()) LightTriangleShadowMask(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+                else LightTriangleSunShaded(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
+            } else if (tile.level == 0 && FloorEmpty(mTerrain, &tile, tile.segments)) {
+                LightTriangle(normals, tile, x0, y0, x1, y1, pixels, stride, scale);
             } else {
-                AddFlatTriangle(static_cast<char>(tile->kind), ambient, x0, y0, x1, y1, pixels, stride);
+                AddFlatTriangle(static_cast<char>(tile.segments), ambient, x0, y0, x1, y1, pixels, stride);
             }
         }
     }
     if (!mDrawSunHeights) return;
     // The debug view: level 1's texture 0 overwritten top row first (rows mSunHeights.mWidth texels) with each value / 3
     // as three ramps: red 1 - |v|, green 1 - |v - 1|, blue 1 - |v - 2|, each clamped to [0, 1] and quartered.
-    const void *image = Call<22, const void *>(mRef24, 1u, 0u);
-    const uintptr_t texels = reinterpret_cast<uintptr_t>(Call<9, void *>(image, 0u));
-    const uint32_t pitch = Call<28>(image, 0u) >> 2;
-    const uintptr_t bottom = texels + (Call<27>(image, 0u) - 1) * pitch * 4u;
-    const uint32_t rows = Call<27>(image, 0u);
-    Call<26>(image, 0u);
+    nGZSceneGraph::cIImageData *const image = mLightMaps->GetImage(1u, 0u);
+    const uintptr_t texels = reinterpret_cast<uintptr_t>(image->LevelData(0u));
+    const uint32_t pitch = static_cast<uint32_t>(image->LevelPitch(0u)) >> 2;
+    const uintptr_t bottom = texels + (static_cast<uint32_t>(image->LevelHeight(0u)) - 1) * pitch * 4u;
+    const uint32_t rows = static_cast<uint32_t>(image->LevelHeight(0u));
+    image->LevelWidth(0u); // read and unused
     uintptr_t line = bottom + (4u - rows * 4u) * pitch;
     const auto ramp = [](float t) {
         const float h = SubS(0.5f, MulS(AddS(Abs(t), t), 0.25f));
@@ -1218,7 +1289,7 @@ void cLightingManager::LightWallSide(float *wall, int32_t kind, const float *sun
     const float normal[3] = {edge[0], edge[1], 0.0f};
     uint32_t x0, y0, x1, y1;
     int32_t index;
-    if (!Call<21, bool>(mRef24, wall, &x0, &y0, &x1, &y1, &index)) return;
+    if (!WallRect(mLightMaps, wall, &x0, &y0, &x1, &y1, &index)) return;
     if (index != texture) {
         texture = index;
         LoadTexture(0u, static_cast<uint32_t>(index), pixels, stride);
@@ -1242,17 +1313,17 @@ void cLightingManager::LightWallSide(float *wall, int32_t kind, const float *sun
 void cLightingManager::LightWalls()
 {
     if (!mWorld) return;
-    const float scale = Call<23, float>(mRef24, 0u);
+    const float scale = mLightMaps->GetScale(0);
     const cLightVector light = CurrentSet().mLights[0].mDirection;
     const float sun[3] = {light.x, light.y, light.z};
     int32_t texture = -1;
     uint32_t *pixels = nullptr;
     int32_t stride = 0;
     SegmentSet done;
-    for (uint32_t i = 0; i < Call<55>(mWorld); ++i) {
+    for (uint32_t i = 0; i < World(mWorld)->SegmentCount(); ++i) {
         Segment wall;
-        Call<56>(mWorld, &wall, i);
-        const int32_t kind = Call<50, int32_t>(mWorld, &wall);
+        World(mWorld)->GetSegment(&wall, i);
+        const int32_t kind = static_cast<int32_t>(World(mWorld)->GetWallId(wall.v));
         Segment key;
         OrderSegment(key.v, wall.v);
         if (done.find(key) != done.end()) continue;
@@ -1266,18 +1337,17 @@ void cLightingManager::LightWalls()
 
 void cLightingManager::LightListedWalls()
 {
-    const float scale = Call<23, float>(mRef24, 0u);
+    const float scale = mLightMaps->GetScale(0);
     const cLightVector light = CurrentSet().mLights[0].mDirection;
     const float sun[3] = {light.x, light.y, light.z};
     int32_t texture = -1;
     uint32_t *pixels = nullptr;
     int32_t stride = 0;
-    std::vector<Segment> walls;
-    Call<17>(mLitObject, &walls);
+    const std::vector<Segment> walls = ListedWalls(mLitObject, false);
     const int32_t count = static_cast<int32_t>(walls.size());
     for (int32_t i = 0; i < count; ++i) {
         Segment wall = walls[static_cast<uint32_t>(i)];
-        const int32_t kind = Call<50, int32_t>(mWorld, &wall);
+        const int32_t kind = static_cast<int32_t>(World(mWorld)->GetWallId(wall.v));
         LightWallSide(wall.v, kind, sun, scale, texture, pixels, stride);
     }
 }
@@ -1288,7 +1358,7 @@ void cLightingManager::LightRoomsBySky(const uint8_t *lights, int32_t count)
     std::vector<float> weights;
     if (!AddSkyLight(lights, count, &weights)) return;
     const cLightVector sky = CurrentSet().mSkyColour;
-    const float tileScale = Call<23, float>(mRef24, 1u);
+    const float tileScale = mLightMaps->GetScale(1);
     const float tileColour[3] = {MulS(sky.x, tileScale), MulS(sky.y, tileScale), MulS(sky.z, tileScale)};
     TileList tiles;
     int32_t texture = -1;
@@ -1299,30 +1369,30 @@ void cLightingManager::LightRoomsBySky(const uint8_t *lights, int32_t count)
         const uint32_t room = static_cast<uint16_t>(i);
         if (room == 0) continue;
         tiles.mLast = tiles.mFirst;
-        Call<76>(mWorld, room, &tiles, 0u);
-        for (const Tile *tile = static_cast<const Tile *>(tiles.mFirst); tile != tiles.mLast; ++tile) {
-            const int32_t *record = &tile->x;
-            if (!TileShown(record)) continue;
+        World(mWorld)->GetTiles(room, &tiles, 0u);
+        for (const Tile *listed = static_cast<const Tile *>(tiles.mFirst); listed != tiles.mLast; ++listed) {
+            const Tile &tile = *listed;
+            if (!TileShown(tile)) continue;
             uint32_t x0, y0, x1, y1;
             int32_t index;
-            if (!Call<19, bool>(mRef24, record, &x0, &y0, &x1, &y1, &index)) continue;
+            if (!FloorRect(mLightMaps, tile, &x0, &y0, &x1, &y1, &index)) continue;
             if (index != texture) {
                 texture = index;
                 LoadTexture(1u, static_cast<uint32_t>(index), pixels, stride);
             }
             const float w = weights[i];
             const float colour[3] = {MulS(tileColour[0], w), MulS(tileColour[1], w), MulS(tileColour[2], w)};
-            if (tile->kind == 15) AddFlatQuad(colour, x0, y0, x1, y1, pixels, stride);
-            else AddFlatTriangle(static_cast<char>(tile->kind), colour, x0, y0, x1, y1, pixels, stride);
+            if (tile.segments == 15) AddFlatQuad(colour, x0, y0, x1, y1, pixels, stride);
+            else AddFlatTriangle(static_cast<char>(tile.segments), colour, x0, y0, x1, y1, pixels, stride);
         }
     }
-    const float wallScale = Call<23, float>(mRef24, 0u);
+    const float wallScale = mLightMaps->GetScale(0);
     const float wallColour[3] = {MulS(sky.x, wallScale), MulS(sky.y, wallScale), MulS(sky.z, wallScale)};
     texture = -1;
     SegmentSet done;
-    for (uint32_t n = 0; n < Call<55>(mWorld); ++n) {
+    for (uint32_t n = 0; n < World(mWorld)->SegmentCount(); ++n) {
         Segment wall;
-        Call<56>(mWorld, &wall, n);
+        World(mWorld)->GetSegment(&wall, n);
         Segment key;
         OrderSegment(key.v, wall.v);
         if (done.find(key) != done.end()) continue;
@@ -1334,7 +1404,7 @@ void cLightingManager::LightRoomsBySky(const uint8_t *lights, int32_t count)
             if (!(w > 0.0f) || roomBits == 0) continue;
             uint32_t x0, y0, x1, y1;
             int32_t index;
-            if (!Call<21, bool>(mRef24, wall.v, &x0, &y0, &x1, &y1, &index)) continue;
+            if (!WallRect(mLightMaps, wall.v, &x0, &y0, &x1, &y1, &index)) continue;
             if (index != texture) {
                 texture = index;
                 LoadTexture(0u, static_cast<uint32_t>(index), pixels, stride);
@@ -1351,33 +1421,32 @@ void cLightingManager::LightListedBySky(const uint8_t *lights, int32_t count)
     std::vector<float> weights;
     if (!AddSkyLight(lights, count, &weights)) return;
     const cLightVector sky = CurrentSet().mSkyColour;
-    const float tileScale = Call<23, float>(mRef24, 1u);
+    const float tileScale = mLightMaps->GetScale(1);
     const float tileColour[3] = {MulS(sky.x, tileScale), MulS(sky.y, tileScale), MulS(sky.z, tileScale)};
     int32_t texture = -1;
     uint32_t *pixels = nullptr;
     int32_t stride = 0;
-    std::vector<Tile> tiles;
-    Call<18>(mLitObject, &tiles);
+    const std::vector<Tile> tiles = ListedTiles(mLitObject, true);
     for (const Tile &tile : tiles) {
-        const int16_t room = static_cast<int16_t>(Call<79>(mWorld, &tile, 0u, 1u));
+        WorldTile where = tile; // the generated interface takes the tile mutable
+        const int16_t room = static_cast<int16_t>(World(mWorld)->GetRoomAtTile(&where, 0u, 1u));
         const float w = WeightAt(weights, room);
         if (!(w > 0.0f)) continue;
         uint32_t x0, y0, x1, y1;
         int32_t index;
-        if (!Call<19, bool>(mRef24, &tile, &x0, &y0, &x1, &y1, &index)) continue;
+        if (!FloorRect(mLightMaps, tile, &x0, &y0, &x1, &y1, &index)) continue;
         if (index != texture) {
             texture = index;
             LoadTexture(1u, static_cast<uint32_t>(index), pixels, stride);
         }
         const float colour[3] = {MulS(tileColour[0], w), MulS(tileColour[1], w), MulS(tileColour[2], w)};
-        if (tile.kind == 15) AddFlatQuad(colour, x0, y0, x1, y1, pixels, stride);
-        else AddFlatTriangle(static_cast<char>(tile.kind), colour, x0, y0, x1, y1, pixels, stride);
+        if (tile.segments == 15) AddFlatQuad(colour, x0, y0, x1, y1, pixels, stride);
+        else AddFlatTriangle(static_cast<char>(tile.segments), colour, x0, y0, x1, y1, pixels, stride);
     }
-    const float wallScale = Call<23, float>(mRef24, 0u);
+    const float wallScale = mLightMaps->GetScale(0);
     const float wallColour[3] = {MulS(sky.x, wallScale), MulS(sky.y, wallScale), MulS(sky.z, wallScale)};
     texture = -1;
-    std::vector<Segment> walls;
-    Call<19>(mLitObject, &walls);
+    const std::vector<Segment> walls = ListedWalls(mLitObject, true);
     const int32_t walled = static_cast<int32_t>(walls.size());
     for (int32_t i = 0; i < walled; ++i) {
         const Segment wall = walls[static_cast<uint32_t>(i)];
@@ -1386,7 +1455,7 @@ void cLightingManager::LightListedBySky(const uint8_t *lights, int32_t count)
         if (!(w > 0.0f) || roomBits == 0) continue;
         uint32_t x0, y0, x1, y1;
         int32_t index;
-        if (!Call<21, bool>(mRef24, wall.v, &x0, &y0, &x1, &y1, &index)) continue;
+        if (!WallRect(mLightMaps, wall.v, &x0, &y0, &x1, &y1, &index)) continue;
         if (index != texture) {
             texture = index;
             LoadTexture(0u, static_cast<uint32_t>(index), pixels, stride);
@@ -1401,13 +1470,13 @@ void cLightingManager::LightListedBySky(const uint8_t *lights, int32_t count)
 namespace {
 
 // The 0x20e006 service: slot 3 (kind, key, &colour) gives a floor object's (kind 1) or a wall name's (kind 2) colour.
-void *ColourService() { return OriginalFunction<void *(__cdecl *)(), 0x20e006>()(); }
+cITSUIPaintingService *ColourService() { return GetCachedPaintingService(); }
 
 // s * (v - g) + g towards the game's grey g (0xffd994, data), with the original's operand order: the first component
 // (v - g) * s, the others s * (v - g).
 void TowardsGrey(const float *v, float s, float *out)
 {
-    const float *const g = GameAddress<const float>(0xffd994);
+    const float *const g = Grey();
     out[0] = AddS(MulS(SubS(v[0], g[0]), s), g[0]);
     out[1] = AddS(MulS(s, SubS(v[1], g[1])), g[1]);
     out[2] = AddS(MulS(s, SubS(v[2], g[2])), g[2]);
@@ -1416,9 +1485,7 @@ void TowardsGrey(const float *v, float s, float *out)
 // A tile list's length: the byte span shifted right (signed), as the original counts it.
 uint32_t TileCount(const TileList &tiles)
 {
-    const int32_t bytes = static_cast<int32_t>(reinterpret_cast<uintptr_t>(tiles.mLast) -
-                                               reinterpret_cast<uintptr_t>(tiles.mFirst));
-    return static_cast<uint32_t>(bytes >> 4);
+    return static_cast<uint32_t>(static_cast<const Tile *>(tiles.mLast) - static_cast<const Tile *>(tiles.mFirst));
 }
 
 } // namespace
@@ -1430,19 +1497,19 @@ void __cdecl cLightingManager::WallCorners(const float *wall, float *quad)
     const float ground0 = static_cast<float>(worldheights::GroundHeightAt(&first));
     const float ground1 = static_cast<float>(worldheights::GroundHeightAt(&second));
     // receiver: nTSWorld::cIWorldDB (0x20e0b2's object; slot 36): cWorldRoof
-    void *const roofs = static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()())->GetRoofs();
+    auto *const roofs = static_cast<nTSWorld::cIWorldRoof *>(static_cast<nTSWorld::cIWorldDB *>(GetWorldDB())->GetRoofs());
     float top0;
-    // receiver: nTSWorld::cIWorldRoof (vf37 the point under a roof; vf22 (ret 8) the roof's height there, in st0)
-    if (roofs && RawSlot<37, bool>(roofs, &first)) {
-        top0 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &first, 1) - 0.25));
+    // Under a gable end: the highest gable-end roof height there, less a quarter.
+    if (roofs && roofs->IsOnAnyGableEnd(&first)) {
+        top0 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&first, true) - 0.25));
     } else {
         ++first.level;
         top0 = static_cast<float>(worldheights::GroundHeightAt(&first));
     }
     float top1;
-    // receiver: nTSWorld::cIWorldRoof (vf37, vf22 as above)
-    if (roofs && RawSlot<37, bool>(roofs, &second)) {
-        top1 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &second, 1) - 0.25));
+    // The same for the second point.
+    if (roofs && roofs->IsOnAnyGableEnd(&second)) {
+        top1 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&second, true) - 0.25));
     } else {
         ++second.level;
         top1 = static_cast<float>(worldheights::GroundHeightAt(&second));
@@ -1463,44 +1530,43 @@ void __cdecl cLightingManager::WallCorners(const float *wall, float *quad)
 void cLightingManager::SampleRoomTiles()
 {
     if (!mWorld) return;
-    uint32_t unused[2];
-    Call<40>(mTerrain, unused); // receiver: mTerrain (class not identified); what it fills is not read
-    void *const service = ColourService();
+    mTerrain->GetEmptyPatternName(); // not read
+    cITSUIPaintingService *const service = ColourService();
     std::set<int16_t, std::less<int16_t>, GZServiceAllocator<int16_t>> rooms;
-    Call<81>(mWorld, 0u, &rooms); // receiver: mWorld (class not identified): fills the set of rooms
+    World(mWorld)->GetRooms(0u, &rooms); // the set of rooms
     if (rooms.empty()) return;
     const int32_t largest = *rooms.rbegin();
     if (SkySampleCount() <= static_cast<uint32_t>(largest)) mSkySamples.resize(static_cast<uint32_t>(largest + 1));
-    TileList tiles; // kept across the rooms: slot 76 adds to it
+    TileList tiles; // kept across the rooms: GetTiles adds to it
     for (const int16_t room : rooms) {
         const int32_t index = room;
         if (static_cast<uint32_t>(index) >= SkySampleCount()) continue;
         cSkySample &sample = mSkySamples.data()[static_cast<uint32_t>(index)];
-        Call<76>(mWorld, static_cast<uint32_t>(static_cast<uint16_t>(room)), &tiles, 0u); // receiver: mWorld
+        World(mWorld)->GetTiles(static_cast<uint32_t>(static_cast<uint16_t>(room)), &tiles, 0u);
         for (uint32_t i = 0; i < TileCount(tiles); ++i) {
             for (int32_t bit = 0; bit < 4; ++bit) {
                 const Tile &tile = static_cast<const Tile *>(tiles.mFirst)[i];
                 const uint8_t mask = static_cast<uint8_t>(1u << bit);
-                if (!(tile.kind & mask)) continue;
-                worldmath::TileQuadrant quadrant{tile.x, tile.y, tile.level, mask};
-                void *object = nullptr;
-                Call<43>(mTerrain, &object, &quadrant); // receiver: mTerrain: the floor object on the quadrant
+                if (!(tile.segments & mask)) continue;
+                const WorldTile quadrant = {tile.x, tile.y, tile.level, static_cast<int8_t>(mask), {}};
+                const char *const object = mTerrain->GetFloorPatternName(&quadrant).text;
                 if (!object) continue;
                 float colour[3] = {0.0f, 0.0f, 0.0f};
-                Call<3>(service, 1u, object, colour); // receiver: the 0x20e006 service (class not identified)
+                service->GetLotColor(1, object, colour);
                 float centre[3];
-                worldmath::QuadrantCentre(centre, &quadrant);
+                const worldmath::TileQuadrant corner{tile.x, tile.y, tile.level, mask};
+                worldmath::QuadrantCentre(centre, &corner);
                 float out[3];
-                const float *const lit = Call<23, const float *>(mLitObject, out, centre); // receiver: mLitObject
+                const float *const lit = mLitObject->GetFloorColor(out, centre);
                 const float c0 = MulS(lit[0], 0.25f), c1 = MulS(lit[1], 0.25f), c2 = MulS(lit[2], 0.25f);
                 float grey[3];
-                TowardsGrey(colour, mField1D4, grey);
+                TowardsGrey(colour, mSampleSaturation, grey);
                 float *const v4 = sample.mVectors[4];
                 v4[1] = AddS(MulS(c1, grey[1]), v4[1]);
                 v4[2] = AddS(MulS(c2, grey[2]), v4[2]);
                 v4[0] = AddS(MulS(grey[0], c0), v4[0]);
                 sample.mWeights[4] = AddS(sample.mWeights[4], 1.0f);
-                const float t = mField1CC;
+                const float t = mTileToCeiling;
                 float *const v5 = sample.mVectors[5];
                 v5[0] = AddS(MulS(t, c0), v5[0]);
                 v5[1] = AddS(MulS(t, c1), v5[1]);
@@ -1517,14 +1583,14 @@ void cLightingManager::SampleRoomTiles()
 void cLightingManager::SampleWallPortals()
 {
     if (!mWorld) return;
-    void *const service = ColourService();
+    cITSUIPaintingService *const service = ColourService();
     SegmentSet done;
-    const uint32_t inner = Call<22>(mWorld); // receiver: mWorld (class not identified)
-    const uint32_t total = Call<55>(mWorld); // receiver: mWorld: the walls
-    const uint32_t split = total - inner;    // the walls from here on are named by slot 52
+    const uint32_t fences = World(mWorld)->FenceCount();
+    const uint32_t total = World(mWorld)->SegmentCount(); // the walls, then the fences
+    const uint32_t split = total - fences;
     for (uint32_t i = 0; i < total; ++i) {
         Segment wall;
-        Call<56>(mWorld, &wall, i); // receiver: mWorld
+        World(mWorld)->GetSegment(&wall, i);
         Segment key;
         OrderSegment(key.v, wall.v);
         if (done.find(key) != done.end()) continue;
@@ -1534,18 +1600,19 @@ void cLightingManager::SampleWallPortals()
             const uint16_t roomBits = RoomOfWall(wall.v);
             if (roomBits == 0xffffu || roomBits == 0) continue;
             uint32_t record[4];
-            // receiver: mWorld: slots 51 / 52 return a record whose first dword is the wall's name
-            const char *const *const named = i < split ? Call<51, const char *const *>(mWorld, record, &wall)
-                                                       : Call<52, const char *const *>(mWorld, record, &wall);
+            // The wall's or fence's record: its first dword is the name.
+            const char *const *const named = static_cast<const char *const *>(
+                i < split ? World(mWorld)->GetWallRecord(record, wall.v)
+                          : World(mWorld)->GetFenceRecord(record, wall.v));
             const char *const name = *named;
             if (!name || !*name) continue;
             float colour[3] = {0.0f, 0.0f, 0.0f};
-            Call<3>(service, 2u, name, colour); // receiver: the 0x20e006 service (class not identified)
+            service->GetLotColor(2, name, colour);
             float out[3];
-            const float *const lit = Call<24, const float *>(mLitObject, out, &wall); // receiver: mLitObject
+            const float *const lit = mLitObject->GetWallColor(out, wall.v);
             const float c0 = MulS(lit[0], 0.5f), c1 = MulS(lit[1], 0.5f), c2 = MulS(lit[2], 0.5f);
             float grey[3];
-            TowardsGrey(colour, mField1D4, grey);
+            TowardsGrey(colour, mSampleSaturation, grey);
             const float a = MulS(grey[0], c0), b = MulS(c1, grey[1]), c = MulS(c2, grey[2]);
             const float dx = SubS(wall.v[4], wall.v[1]);
             const float dy = Negated(SubS(wall.v[3], wall.v[0]));

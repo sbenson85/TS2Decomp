@@ -5,7 +5,8 @@
 
 #include "compgeom/CompGeom.h"
 #include "compgeom/ConvexMath.h"
-#include "game/game.h"
+#include "gz/cFloatEvents.h"
+#include "gz/cVector4fEvent.h"
 #include "misc/Quaternion.h"
 #include "sg/SGNodeInterfaces.h"
 #include "sg/cIndexedMeshBuilder.h"
@@ -41,15 +42,6 @@ constexpr double kNearZero = 1e-6;
 constexpr uint32_t kEventScalar = 0x09f5fdb0;
 constexpr uint32_t kEventVector3 = 0x09f5fdbc;
 constexpr uint32_t kEventVector4 = 0x09f5fdc0;
-// The vtables of the event objects a child's SetAttribute is handed; it reads the floats after the first word.
-constexpr uint32_t kScalarEventVTable = 0xdb07f4;  // cScalarEvent<float>
-constexpr uint32_t kVector3EventVTable = 0xdb5e70; // cVectorEvent<cVector<3>>
-constexpr uint32_t kVector4EventVTable = 0xdb07d4; // cVector4fEvent
-
-struct cParticleEvent {
-    const void *mVTable;
-    float mValues[4];
-};
 
 // The description's mAlignment (+0xec): how a particle's orientation follows its motion. Each of the others turns a model
 // axis on to the direction flattened into the z = 0 plane; the first three then turn on to the whole direction.
@@ -221,24 +213,37 @@ void cTSParticlesRenderable::UpdateParticleChildren(cTSParticlesDescription *d)
         const auto wanted = [&](int parameter, uint32_t id) {
             if (static_cast<int32_t>(mParams[parameter]) < 0) return false;
             const nGZEvent::cEventAttribute info = child->GetEventAttribute(id);
-            return mParams[parameter] < info.mWord08;
+            return mParams[parameter] < info.mCount;
         };
-        const auto send = [&](int parameter, uint32_t id, uint32_t vtable, float v0, float v1, float v2, float v3) {
-            cParticleEvent event{GameAddress<const void>(vtable), {v0, v1, v2, v3}};
-            child->SetAttribute(id, mParams[parameter], static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&event)));
-        };
-        if (wanted(0, kEventVector3)) send(0, kEventVector3, kVector3EventVTable, colour[0], colour[1], colour[2], 0.0f);
-        if (wanted(1, kEventScalar)) send(1, kEventScalar, kScalarEventVTable, alpha, 0.0f, 0.0f, 0.0f);
-        if (wanted(2, kEventScalar)) send(2, kEventScalar, kScalarEventVTable, clamped, 0.0f, 0.0f, 0.0f);
-        if (wanted(3, kEventVector4)) send(3, kEventVector4, kVector4EventVTable, colour[0], colour[1], colour[2], alpha);
-        if (wanted(4, kEventVector4)) send(4, kEventVector4, kVector4EventVTable, clamped, clamped, clamped, 1.0f);
+        if (wanted(0, kEventVector3)) {
+            nGZEvent::cVector3fEvent event(colour[0], colour[1], colour[2]);
+            child->SetAttribute(kEventVector3, mParams[0], nGZEvent::AsAttributeValue(&event));
+        }
+        if (wanted(1, kEventScalar)) {
+            nGZEvent::cFloatEvent event(alpha);
+            child->SetAttribute(kEventScalar, mParams[1], nGZEvent::AsAttributeValue(&event));
+        }
+        if (wanted(2, kEventScalar)) {
+            nGZEvent::cFloatEvent event(clamped);
+            child->SetAttribute(kEventScalar, mParams[2], nGZEvent::AsAttributeValue(&event));
+        }
+        if (wanted(3, kEventVector4)) {
+            nGZEvent::cVector4fEvent event(colour[0], colour[1], colour[2], alpha);
+            child->SetAttribute(kEventVector4, mParams[3], nGZEvent::AsAttributeValue(&event));
+        }
+        if (wanted(4, kEventVector4)) {
+            nGZEvent::cVector4fEvent event(clamped, clamped, clamped, 1.0f);
+            child->SetAttribute(kEventVector4, mParams[4], nGZEvent::AsAttributeValue(&event));
+        }
         if (wanted(5, kEventVector4)) {
             const fx::Vector3 &v = p->mVelocity;
-            send(5, kEventVector4, kVector4EventVTable, v.x, v.y, v.z, fx::SqrtF(Add(Add(Mul(v.y, v.y), Mul(v.x, v.x)), Mul(v.z, v.z))));
+            nGZEvent::cVector4fEvent event(v.x, v.y, v.z, fx::SqrtF(Add(Add(Mul(v.y, v.y), Mul(v.x, v.x)), Mul(v.z, v.z))));
+            child->SetAttribute(kEventVector4, mParams[5], nGZEvent::AsAttributeValue(&event));
         }
         if (wanted(6, kEventVector4)) {
-            send(6, kEventVector4, kVector4EventVTable, t, static_cast<float>(effect->mEmitClock),
-                 Stored(Mul87(fx::EvaluateCurve(d->mAlpha, t), p->mAspect)), d->mFrameSpeed);
+            nGZEvent::cVector4fEvent event(t, static_cast<float>(effect->mEmitClock),
+                                           Stored(Mul87(fx::EvaluateCurve(d->mAlpha, t), p->mAspect)), d->mFrameSpeed);
+            child->SetAttribute(kEventVector4, mParams[6], nGZEvent::AsAttributeValue(&event));
         }
     }
     ++effect->mFramesDrawn;

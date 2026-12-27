@@ -11,9 +11,10 @@ using ExtensionAdapters = nGZSceneGraph::cExtensionAdapters;
 // bodies below (this = object + 0xc, + 0x10 or + 0x1c, whatever the derived class). Through callers only: the deleting
 // destructor 0xa3b910, the behaviour template's constructor / destructor / deleting destructor 0xa3b710 / 0xa3b850 /
 // 0xa3b8f0, its Release 0xa3bee0, the event-manager getter 0xa3bac0 and the two vtables' thunks. Left original (folded
-// with other families): 0xa3bde0 (the template's QueryInterface), 0xa3bd80 (OnQuery), 0x258280 / 0x2582b0 (AddRef),
-// 0x9dc310 (Read), 0x9e8850 / 0x9e7e90 (the owner / next getters), 0x144910. Bisect: the rows together (a derived object
-// would otherwise mix the game's and our vtables).
+// with other families): 0xa3bde0 (the template's QueryInterface), 0xa3bd80 (OnQuery: verified, no hook), 0x258280 / 0x2582b0 (AddRef),
+// 0x9e8850 / 0x9e7e90 (the owner / next getters), 0x144910. Read 0x9dc310 (multi-family: verified, no hook): our
+// vtables call ours, but the game's direct callers 0x3b7bd0 / 0xa965a0 and the adjustor 0x9dc2fd still reach the
+// original. Bisect: the rows together (a derived object would otherwise mix the game's and our vtables).
 const HookSpec kHooks[] = {
     {"cExtension_Construct", 0xa3b7d0, 32, 0x83f444a8, const_cast<uint8_t *>(&OY_cExtension_Constructor)},
     {"cExtension_CopyConstruct", 0xa3b750, 32, 0x83f444a8, const_cast<uint8_t *>(&OY_cExtension_CopyConstructor)},

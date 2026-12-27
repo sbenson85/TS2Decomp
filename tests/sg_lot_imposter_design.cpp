@@ -5,10 +5,10 @@
 // Each side runs its own chain (the original's callers call the original's members, ours call ours). Stood in for on
 // both sides (shape::StandIn, the image's RVA and ours): the skin extension walk NextSkinExtension 0xaea060, DesignMode's
 // ListedSlaveSubsets 0x3ab1d0, FormatMaterialName 0x3ab7a0 and CollectSubsetNames 0x3aa420, GetOrAddDataList 0xaeb3f0 and
-// ApplyDesignModesToTree 0x3f8990 (it notes the node and the modes it is handed). Patched for both sides (not ours): the
-// object check 0x3a97f0, the scene graph system 0x20defb (its slot 23 finds a resource node by name), and the slave
-// material name builder 0x3ac300 / 0x3ac840 / 0x3ac3e0 (four strings: the material, the slave set into part 1, joined
-// with '|'). The game's new / delete (0x824632 / 0x824624) are patched to the test's heap; the allocator service (cell
+// ApplyDesignModesToTree 0x3f8990 (it notes the node and the modes it is handed), and the slave material name builder
+// nTSSG::cMaterialNameParts 0x3ac300 / 0x3ac840 / 0x3ac3e0 (ours since lane 261115a, tests/sg_material_name_parts.cpp;
+// four strings: the material, the slave set into part 1, joined with '|'). Patched for both sides (not ours): the object
+// check 0x3a97f0 and the scene graph system 0x20defb (its slot 23 finds a resource node by name). The game's new / delete (0x824632 / 0x824624) are patched to the test's heap; the allocator service (cell
 // 0x10c95d4, its guard set) frees the subset strings' heap buffers (slot 4).
 //
 // The game object is a fake with its node tag (slot 26), model (slot 120) and model name (slot 124); the model is a
@@ -24,7 +24,9 @@
 // LotImposterDesign_LoadByName: names with level-of-detail tags, null and empty, group null or a word; a node held before.
 // LotImposterDesign_LoadForObject: the formatted name found or not, then the model name.
 // LotImposterDesign_Take: a mapped set with zero to four modes, or the node's own modes (the alias).
-// LotImposterDesign_SetFromObject: the object check, the local load, the model found, the tree's subset names.
+// LotImposterDesign_SetFromObject: the object check, the local load, the model found, the tree's subset names; the list's
+// set item notes the node's modes, its strings' homes (stack copies or not) and the heap; its Release notes the heap.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "sgfx.h"
 
@@ -33,11 +35,13 @@
 #include "sg/DesignMode.h"
 #include "sg/SGUtilities.h"
 #include "sg/cLotImposterDesignModes.h"
+#include "sg/cMaterialNameParts.h"
 #include "sg/cSkinExtension.h"
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <intrin.h>
 #include <new>
 #include <random>
 #include <string>
@@ -251,13 +255,14 @@ void *__cdecl SceneGraphSystem()
     return gw.systemNull ? nullptr : &gw.system;
 }
 cRZString *Part(void *parts, int i) { return reinterpret_cast<cRZString *>(static_cast<uint8_t *>(parts) + i * 0x20); }
-void __fastcall PartsBuild(void *parts, void *, const char *material)
+void *__fastcall PartsBuild(void *parts, void *, const char *material)
 {
     NoteText("parts from", material);
     Part(parts, 0)->Construct(material);
     Part(parts, 1)->Construct("#");
     Part(parts, 2)->Construct("");
     Part(parts, 3)->Construct("tail_text_over_sixteen");
+    return parts;
 }
 bool __fastcall PartsSet(void *parts, void *, int32_t which, const char *text)
 {
@@ -287,6 +292,25 @@ void NoteModes(const char *what, const cDesignModes &m)
         NoteText("value", e.second.mString.c_str());
         drawfx::Note("refcounts", {e.first.mRefCount, e.second.mRefCount});
     }
+}
+
+// The data list's set item (slot 6) and its base's Release (slot 2) note what is live when they run: the node's modes
+// (stored before or after the item), whether the strings handed in are the stack copies (short strings, in place), and
+// the heap's live blocks (the subset name set destroyed before the list is released, or after).
+const cDesignModeNode *gNode;
+difftest::AllocationCounter *gHeap;
+uint32_t OnStack(uint32_t p) { return p >= __readfsdword(8) && p < __readfsdword(4) ? 1u : 0u; }
+uint32_t ListSet(Fake &self, const uint32_t *args)
+{
+    drawfx::Note("set item strings on the stack", {OnStack(args[0]), OnStack(args[1])});
+    if (gNode) NoteModes("modes at set item", gNode->mModes);
+    if (gHeap) drawfx::Note("heap at set item", uint32_t(gHeap->Blocks()));
+    return self.ret[6];
+}
+uint32_t ListBaseRelease(Fake &self, const uint32_t *)
+{
+    if (gHeap) drawfx::Note("heap at list release", uint32_t(gHeap->Blocks()));
+    return uint32_t(--self.refs);
 }
 
 nGZSceneGraph::cISkinExtension *__cdecl NextExtension(nGZSceneGraph::cIObjectGraphNode *node,
@@ -371,7 +395,9 @@ void BuildWorld(uint32_t seed, drawfx::Cells &cells)
     gw.allocator.Reset<kAllocator>(751);
     gw.allocator.On(4, &AllocatorFree);
     gw.list.Reset<kList>(752);
+    gw.list.On(6, &ListSet);
     gw.listBase.Reset<kPlain>(753);
+    gw.listBase.On(2, &ListBaseRelease);
     gw.list.Embed(&gw.listFace);
     gw.vbtable[0] = -4;
     gw.vbtable[1] = int32_t(drawfx::P(&gw.listBase) - drawfx::P(&gw.listFace.vbptr));
@@ -500,15 +526,19 @@ void EndNode(Api &api, cDesignModeNode *n)
     if (n->mNode.mNode) n->mNode.mNode->Release();
 }
 
+// The parts constructor from a C string (0x3ac300; Construct is overloaded).
+constexpr auto kPartsFromText = static_cast<nTSSG::cMaterialNameParts *(nTSSG::cMaterialNameParts::*)(const char *)>(
+    &nTSSG::cMaterialNameParts::Construct);
+
 // Every stand-in and patch, alive for the test.
 struct Patches {
     shape::CodePatch gameNew{0x824632, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624, shape::CodeOf(&GameDelete)};
-    shape::CodePatch accept{0x3a97f0, shape::CodeOf(&AcceptObject)};
-    shape::CodePatch system{0x20defb, shape::CodeOf(&SceneGraphSystem)};
-    shape::CodePatch partsBuild{0x3ac300, shape::CodeOf(&PartsBuild)};
-    shape::CodePatch partsSet{0x3ac840, shape::CodeOf(&PartsSet)};
-    shape::CodePatch partsJoin{0x3ac3e0, shape::CodeOf(&PartsJoin)};
+    shape::StandIn accept{0x3a97f0, &nTSSG::ObjectHasLod, shape::CodeOf(&AcceptObject)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&SceneGraphSystem)};
+    shape::StandIn partsBuild{0x3ac300, kPartsFromText, &PartsBuild};
+    shape::StandIn partsSet{0x3ac840, &nTSSG::cMaterialNameParts::SetPart, &PartsSet};
+    shape::StandIn partsJoin{0x3ac3e0, &nTSSG::cMaterialNameParts::Join, &PartsJoin};
     shape::StandIn next{0xaea060, &nGZSceneGraph::NextSkinExtension, &NextExtension};
     shape::StandIn slaves{0x3ab1d0, &DesignMode::ListedSlaveSubsets, &ListedSlaves};
     shape::StandIn format{0x3ab7a0, &DesignMode::FormatMaterialName, &FormatName};
@@ -526,7 +556,9 @@ template <class Body> void Check(difftest::Context &ctx, const char *what, unsig
                          gw.ours = !original;
                          Api api{ctx, original};
                          difftest::AllocationCounter heap;
+                         gHeap = &heap;
                          body(api, g);
+                         gHeap = nullptr;
                          drawfx::Note("heap", {uint32_t(heap.Blocks()), uint32_t(heap.Allocations())});
                          FinishLog();
                          ++ctx.cases;
@@ -627,7 +659,9 @@ DIFF_TEST(LotImposterDesign_SetFromObject, 0x3f7f40)
         alignas(cDesignModeNode) unsigned char storage[sizeof(cDesignModeNode)];
         cDesignModeNode *const n = MakeNode(storage, g);
         void *const object = g() % 12 == 0 ? nullptr : &gw.object;
+        gNode = n;
         const bool r = api.SetFromObject(n, object);
+        gNode = nullptr;
         NoteNode("set from object", *n, r);
         if (gw.ours) applied += r && n->mModes.mModes.size() > 0, failed += !r;
         EndNode(api, n);

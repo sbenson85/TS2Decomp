@@ -34,6 +34,7 @@
 #define NOMINMAX
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "gzlog_support.h"
 #include "shape.h"
@@ -318,7 +319,7 @@ void RunOp(Blob &b, const Op &op)
         }
         // The made message: its vtable, count, flags and id words, then let go of (its own Release frees it).
         const auto *made = static_cast<const uint32_t *>(out);
-        b.push_back(made[0] == svcfx::P(GameAddress<void>(0xda4064)) ? 1u : made[0]);
+        b.push_back(vtpair::IsTable(made[0], 0xda4064) ? 1u : made[0]); // either side's table
         b.push_back(made[1]);
         b.push_back(made[2] & 0xff);
         for (unsigned i = 3; i < 11; ++i) b.push_back(made[i]);

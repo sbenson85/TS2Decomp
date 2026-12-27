@@ -14,8 +14,9 @@
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZPersistWriter.h"
+#include "ifaces/cIPixelFormatsManager.h"
 #include "ifaces/cIGZPropertySetString.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/StringKeyParser.h"
 #include "sg/DrawMissingTextureName.h"
 #include "sg/SGResourceHelpers.h"
@@ -56,8 +57,8 @@ struct ServiceRef {
     void *p = nullptr;
     ServiceRef(uint32_t service, uint32_t iid)
     {
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(service, iid, &p);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(service, iid, &p);
     }
     ServiceRef(const ServiceRef &) = delete;
     ServiceRef &operator=(const ServiceRef &) = delete;
@@ -67,22 +68,8 @@ struct ServiceRef {
     }
 };
 
-// A cRZString on the stack (empty, refcount 0), destroyed at scope end.
-struct LocalName {
-    union {
-        cRZString s;
-    };
-    LocalName() { s.Construct(); }
-    LocalName(const LocalName &) = delete;
-    LocalName &operator=(const LocalName &) = delete;
-    ~LocalName() { s.Destruct(); }
-};
-
-// The reader's slot 23: skips n bytes of the stream.
-void Skip(ifaces::cIGZPersistReader *reader, uint32_t n)
-{
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 23>(reader, n);
-}
+// Skips n bytes of the stream (the reader's answer is not looked at).
+void Skip(ifaces::cIGZPersistReader *reader, uint32_t n) { reader->Skip(n); }
 
 // The colour word a stream holds: r, g, b, a from the high byte down, each over 255.
 void UnpackColour(uint32_t word, float *colour)
@@ -308,20 +295,19 @@ int32_t cImageData::GetFormat() { return mFormat; }
 void *cImageData::PixelFormat()
 {
     void *const formats = nGZGraphic4::GetPixelFormatsManagerCached();
-    using Masks = void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    using Luminance = void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    using Dxt = void *(__thiscall *)(void *, uint32_t);
+    using ifaces::cIPixelFormatsManager;
+    cIPixelFormatsManager *const manager = As<cIPixelFormatsManager>(formats);
     switch (mFormat) {
-    case cLevelInfo::kFormatRgba32: return VirtualCall<Masks, 6>(formats, 32u, 8u, 8u, 8u, 8u);
+    case cLevelInfo::kFormatRgba32: return manager->GetARGB(32u, 8u, 8u, 8u, 8u);
     case cLevelInfo::kFormatRgb24:
-    case cLevelInfo::kFormatRgb24B: return VirtualCall<Masks, 6>(formats, 24u, 0u, 8u, 8u, 8u);
-    case cLevelInfo::kFormatByte: return VirtualCall<Masks, 6>(formats, 8u, 8u, 0u, 0u, 0u);
-    case cLevelInfo::kFormatDxt1: return VirtualCall<Dxt, 10>(formats, 1u);
-    case cLevelInfo::kFormatDxt3: return VirtualCall<Dxt, 10>(formats, 3u);
-    case cLevelInfo::kFormatByteB: return VirtualCall<Luminance, 7>(formats, 8u, 0u, 8u);
-    case cLevelInfo::kFormatWord: return VirtualCall<Luminance, 7>(formats, 16u, 0u, 16u);
-    case cLevelInfo::kFormatDxt5: return VirtualCall<Dxt, 10>(formats, 5u);
-    default: return VirtualCall<void *(__thiscall *)(void *), 5>(formats);
+    case cLevelInfo::kFormatRgb24B: return manager->GetARGB(24u, 0u, 8u, 8u, 8u);
+    case cLevelInfo::kFormatByte: return manager->GetARGB(8u, 8u, 0u, 0u, 0u);
+    case cLevelInfo::kFormatDxt1: return manager->GetDXT(1u);
+    case cLevelInfo::kFormatDxt3: return manager->GetDXT(3u);
+    case cLevelInfo::kFormatByteB: return manager->GetAlphaLuminance(8u, 0u, 8u);
+    case cLevelInfo::kFormatWord: return manager->GetAlphaLuminance(16u, 0u, 16u);
+    case cLevelInfo::kFormatDxt5: return manager->GetDXT(5u);
+    default: return manager->GetUnknownFormat();
     }
 }
 
@@ -660,7 +646,7 @@ cPersistTypeInfo cImageData::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cImageData");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -707,7 +693,7 @@ void cImageData::Read(ifaces::cIGZPersistReader *reader)
             manager = managerRef.p; // kept uncounted, as the original does
         }
 
-        LocalName missing;
+        cRZString missing;
         bool failed = false;
         if (reduction < levelCount) {
             // Fewer levels: the top `skip` skipped (a small image keeps them all).
@@ -717,7 +703,7 @@ void cImageData::Read(ifaces::cIGZPersistReader *reader)
             if (info.mVersion > 6) reader->GetGZStr(mName.AsInterface());
             for (uint32_t i = 0; i < entryCount; ++i) {
                 if (failed) break;
-                if (!ReadLevels(reader, &info, skipBytes, manager, &mEntries[i], &missing.s)) failed = true;
+                if (!ReadLevels(reader, &info, skipBytes, manager, &mEntries[i], &missing)) failed = true;
                 if (info.mVersion < 6) {
                     for (float &c : mEntries[i].mColour) c = 1.0f;
                 } else {
@@ -743,7 +729,7 @@ void cImageData::Read(ifaces::cIGZPersistReader *reader)
             if (info.mVersion > 6) reader->GetGZStr(mName.AsInterface());
             for (uint32_t i = 0; i < entryCount; ++i) {
                 if (failed) break;
-                if (!ReadLevels(reader, &info, skipBytes, manager, &read[i], &missing.s)) failed = true;
+                if (!ReadLevels(reader, &info, skipBytes, manager, &read[i], &missing)) failed = true;
                 {
                     const LevelRef target(mEntries[i].mLevels[0]);
                     LevelTexture to(this, target.Get());
@@ -764,7 +750,7 @@ void cImageData::Read(ifaces::cIGZPersistReader *reader)
             Init(static_cast<int32_t>(width), static_cast<int32_t>(height), 1, 1, 1.0f, 1);
             const LevelRef top(mEntries[0].mLevels[0]);
             LevelTexture texture(this, top.Get());
-            nGZSceneGraph::DrawMissingTextureName(texture.block.LevelSurface(0), missing.s.AsInterface());
+            nGZSceneGraph::DrawMissingTextureName(texture.block.LevelSurface(0), missing.AsInterface());
         }
     }
     if (info.mName) info.mName->Release();
@@ -804,18 +790,18 @@ bool cImageData::ReadLevels(ifaces::cIGZPersistReader *reader, const cPersistTyp
             }
             continue;
         }
-        LocalName name;
-        reader->GetGZStr(name.s.AsInterface());
+        cRZString name;
+        reader->GetGZStr(name.AsInterface());
         if (i >= levels) continue;
-        LocalName resolved;
-        ResolveResourceName(resolved.s.AsInterface(), name.s.ToChar(), 0, nullptr);
+        cRZString resolved;
+        ResolveResourceName(resolved.AsInterface(), name.ToChar(), 0, nullptr);
         StringKeyParser::Result key = {};
-        StringKeyParser::ParseKey(&key, resolved.s.ToChar(), 0, nullptr);
+        StringKeyParser::ParseKey(&key, resolved.ToChar(), 0, nullptr);
         cLevelInfo *found = nullptr;
         const bool ok = As<ifaces::cIGZPersistResourceManager>(manager)->GetResource(
                             &key, cLevelInfo::kIidSelf, reinterpret_cast<void **>(&found), 0, 0) != 0;
         if (!ok || !found) {
-            if (missingName) missingName->mString = name.s.mString;
+            if (missingName) missingName->mString = name.mString;
             LevelRef::Drop(found);
             return false;
         }
@@ -844,10 +830,10 @@ void cImageData::Write(ifaces::cIGZPersistWriter *writer)
     writer->SetUint32(static_cast<uint32_t>(EntriesBetween(mEntries)));
     writer->SetUint32(mCurrent);
     writer->WriteGZStr(mName.AsInterface());
-    void *manager;
+    ifaces::cIGZPersistResourceManager *manager;
     {
         const ServiceRef managerRef(kResourceManagerService, kResourceManagerIid);
-        manager = managerRef.p;
+        manager = As<ifaces::cIGZPersistResourceManager>(managerRef.p);
     }
     for (uint32_t i = 0; i < static_cast<uint32_t>(EntriesBetween(mEntries)); ++i) {
         // ORIGINAL-BUG: the count written is the current entry's, whichever entry follows.
@@ -861,11 +847,12 @@ void cImageData::Write(ifaces::cIGZPersistWriter *writer)
                 writer->SetVoid(level->mPixels.mData, level->mPixels.mSize);
             } else {
                 cISGResource *const face = level->Face();
-                writer->WriteRZCharStr(const_cast<char *>(face->GetName()));
+                writer->WriteRZCharStr(face->GetName());
                 StringKeyParser::Result key = {};
                 StringKeyParser::ParseKey(&key, face->GetName(), 0, nullptr);
-                VirtualCall<uint8_t(__thiscall *)(void *, void *, void *, void *), 14>(manager, level.Get(), &key,
-                                                                                       face->GetSegment());
+                manager->SaveResourceTo(As<ifaces::cIGZPersistResource>(static_cast<cIGZPersistResource *>(level.Get())),
+                                        reinterpret_cast<const cGZPersistResourceKey *>(&key),
+                                        As<ifaces::cIGZPersistDBSegment>(face->GetSegment()));
             }
         }
         const float *const colour = mEntries[i].mColour;
@@ -875,7 +862,7 @@ void cImageData::Write(ifaces::cIGZPersistWriter *writer)
     }
 }
 
-uint32_t cImageData::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cImageData::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 const void *cImageData::GetRecord18() { return ts2_rva_db0818; }
 const void *cImageData::GetRecord19() { return ts2_rva_da6450; }
@@ -1006,14 +993,14 @@ void *cImageDataSubobject::VirtualBaseIfObject()
     return secondary->VirtualBaseIfObject();
 }
 
-void *cImageDataSubobject::ConstantSlot18()
+void *cImageDataSubobject::TextureSuffixThunk()
 {
     // sub ecx,[ecx-4] (the read faults on a null this, as the original's does); the body returns a constant.
     (void)*reinterpret_cast<volatile const uint32_t *>(reinterpret_cast<uintptr_t>(this) - 4);
     return const_cast<char *>(ts2_rva_db0818);
 }
 
-void *cImageDataSubobject::ConstantSlot19()
+void *cImageDataSubobject::TextureTagThunk()
 {
     (void)*reinterpret_cast<volatile const uint32_t *>(reinterpret_cast<uintptr_t>(this) - 4);
     return const_cast<char *>(ts2_rva_da6450);

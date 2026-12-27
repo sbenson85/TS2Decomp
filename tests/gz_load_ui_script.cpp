@@ -22,6 +22,7 @@
 // some cases start it unbuilt (guard 0, the thread's statics epoch -1), so its framework query runs.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 #include "winfx.h"
@@ -448,12 +449,13 @@ void LogMessage(const char *label, uint32_t pointer)
     const auto *m = reinterpret_cast<const cRZMessage2Standard *>(uintptr_t(pointer));
     drawfx::Call c;
     c.note = label;
-    c.words = {m->mRefCount, m->mFlags, m->mId, m->mValue[0], m->mValue[1], m->mValue[2], m->mValue[3]};
-    for (void *field : {m->mPtr20, m->mPtr24, m->mPtr28}) {
+    c.words = {m->mRefCount, m->mFlags, m->mType, m->mData[0], m->mData[1], m->mData[2], m->mData[3]};
+    for (const void *field : {static_cast<const void *>(m->mString), static_cast<const void *>(m->mObject),
+                              static_cast<const void *>(m->mExtra)}) {
         const auto *s = static_cast<const cRZString *>(field);
         if (!field) {
             c.words.push_back(0);
-        } else if (s->mVTable == GameAddress<void>(cRZString::kVTable)) {
+        } else if (vtpair::IsTable(s->mVTable, 0xd9b470)) {
             c.words.push_back(1);
             c.words.push_back(s->mRefCount);
             c.text += s->mString;
@@ -470,9 +472,9 @@ uint32_t __fastcall MessageSend(Obj *, void *, uint32_t message)
 {
     LogMessage("send", message);
     const auto *m = reinterpret_cast<const cRZMessage2Standard *>(uintptr_t(message));
-    if (m->mId != 0x8e9dce8e) return 1;
-    const auto *name = static_cast<const cRZString *>(m->mPtr20);
-    const auto *value = static_cast<const cRZString *>(m->mPtr24);
+    if (m->mType != 0x8e9dce8e) return 1;
+    const auto *name = static_cast<const cRZString *>(static_cast<const void *>(m->mString));
+    const auto *value = static_cast<const cRZString *>(static_cast<const void *>(m->mObject));
     const uint32_t h = uint32_t(name ? name->mString.size() * 7 : 3) + uint32_t(value ? value->mString.size() * 3 : 5) +
                        uint32_t(value && !value->mString.empty() ? uint8_t(value->mString[0]) : 0);
     if (h % 9 == 0) return 0x2200;
@@ -594,7 +596,7 @@ using namespace load_ui_script_test;
 DIFF_TEST(LoadUIScript_Condition, 0xb40d20)
 {
     Scope scope;
-    using EvalFn = bool(__cdecl *)(uint32_t, void *, bool *);
+    using EvalFn = bool(__cdecl *)(uint32_t, void *, uint8_t *);
     for (uint32_t seed = 1; seed <= 6000; ++seed) {
         gRng.seed(seed);
         BuildSettings();
@@ -623,8 +625,8 @@ DIFF_TEST(LoadUIScript_Condition, 0xb40d20)
             if (!statics.guard) scope.epoch.Unbuilt();
             void *const target = window == 0xffffffffu ? nullptr : &gWorld[window].f;
             uint8_t out[4] = {0xcc, initial, 0xcc, 0xcc};
-            const bool r = side ? EvaluateWindowCondition(property, static_cast<cIGZUnknown *>(target), reinterpret_cast<bool *>(&out[1]))
-                                : ctx.Original<EvalFn>(0xb40d20)(property, target, reinterpret_cast<bool *>(&out[1]));
+            const bool r = side ? EvaluateWindowCondition(property, static_cast<cIGZUnknown *>(target), &out[1])
+                                : ctx.Original<EvalFn>(0xb40d20)(property, target, &out[1]);
             Blob &b = results[side];
             b.push_back(r);
             for (uint8_t v : out) b.push_back(v);
@@ -757,6 +759,9 @@ DIFF_TEST(LoadUIScript_Load, 0xb41b50)
                 setIndex.clear();
                 const uint32_t count = Draw(7);
                 for (uint32_t i = 0; i < count; ++i) setIndex.push_back(Draw(12) ? int(Draw(gWindows)) : -1);
+                // Narrowing (original 0xb420a8..0xb420c0): when winProc is non-null, LoadUIScript unconditionally
+                // dereferences set->GetWindowAt(0); no valid game script loaded with a winProc has an empty set or
+                // null root window.
                 withProc = !setIndex.empty() && setIndex[0] >= 0 && Draw(2);
                 statics = DrawStatics();
             }
@@ -773,7 +778,8 @@ DIFF_TEST(LoadUIScript_Load, 0xb41b50)
             uint32_t out[3] = {0xc0c0c0c0, 0xc1c1c1c1, 0xc2c2c2c2};
             void **const outArg = withOut ? reinterpret_cast<void **>(&out[1]) : nullptr;
             void *const proc = withProc ? &gWinProc : nullptr;
-            const bool r = side ? LoadUIScript(instance, scriptArg, static_cast<cIGZUnknown *>(proc),
+            const bool r = side ? LoadUIScript(instance, reinterpret_cast<cIGZUnknown *>(uintptr_t(scriptArg)),
+                                               static_cast<cIGZWinProc *>(proc),
                                                reinterpret_cast<cIGZScriptableControlSet **>(outArg), sized)
                                 : ctx.Original<LoadFn>(0xb41b50)(instance, scriptArg, proc, outArg, sized);
             Blob &b = results[side];

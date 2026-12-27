@@ -119,3 +119,4 @@
 {"iface": "cITSFamily", "class": "cTSFamily", "vtable": 0, "slot": 67, "name": "GetFlagBit0", "ret": "u8", "params": [], "source": "lane DE: 0x49eec0 (verified); QueryNeighbor 7 loads the slot into a register (narrow)", "lane": "DE"}
 {"iface": "cITSFamily", "class": "cTSFamily", "vtable": 0, "slot": 69, "name": "GetFlagBit1", "ret": "u8", "params": [], "source": "lane DE: 0x49eeb0 (verified); QueryNeighbor 10 (register form)", "lane": "DE"}
 {"iface": "cITSFamily", "class": "cTSFamily", "vtable": 0, "slot": 71, "name": "GetFlagBit2", "ret": "u8", "params": [], "source": "lane DE: 0x49eea0 (verified); QueryNeighbor 8 (register form)", "lane": "DE"}
+{"iface": "FamilyLiveHousehold", "slot": 15, "name": "GetHouseholdFlag", "ret": "i16", "params": [{"type": "u32", "name": "field"}], "source": "lane 261210h: cCameraLive::EnableMessages 0x359660 calls FamilyLiveHousehold slot 15 with 0x2d and tests int16_t != 0", "tentative": true, "lane": "261210h"}

@@ -583,8 +583,8 @@ DIFF_TEST(sg_image_data_subobject_constant_slot_18, 0xab1bf6)
         uint8_t *raw = gArena.bytes;
         for (size_t j = 0; j < sizeof(gArena.bytes); ++j) raw[j] = static_cast<uint8_t>(gen());
         const uintptr_t sub = reinterpret_cast<uintptr_t>(raw + 0x200);
-        RunArena(ctx, "ConstantSlot18", i, [&] { return Packed(original(reinterpret_cast<void *>(sub))); },
-                 [&] { return Packed(reinterpret_cast<nGZSceneGraph::cImageDataSubobject *>(sub)->ConstantSlot18()); });
+        RunArena(ctx, "TextureSuffixThunk", i, [&] { return Packed(original(reinterpret_cast<void *>(sub))); },
+                 [&] { return Packed(reinterpret_cast<nGZSceneGraph::cImageDataSubobject *>(sub)->TextureSuffixThunk()); });
     }
 }
 
@@ -596,7 +596,7 @@ DIFF_TEST(sg_image_data_subobject_constant_slot_19, 0xab1bd4)
         uint8_t *raw = gArena.bytes;
         for (size_t j = 0; j < sizeof(gArena.bytes); ++j) raw[j] = static_cast<uint8_t>(gen());
         const uintptr_t sub = reinterpret_cast<uintptr_t>(raw + 0x200);
-        RunArena(ctx, "ConstantSlot19", i, [&] { return Packed(original(reinterpret_cast<void *>(sub))); },
-                 [&] { return Packed(reinterpret_cast<nGZSceneGraph::cImageDataSubobject *>(sub)->ConstantSlot19()); });
+        RunArena(ctx, "TextureTagThunk", i, [&] { return Packed(original(reinterpret_cast<void *>(sub))); },
+                 [&] { return Packed(reinterpret_cast<nGZSceneGraph::cImageDataSubobject *>(sub)->TextureTagThunk()); });
     }
 }

@@ -1,52 +1,45 @@
 // nTSSG::cTSSGSystem: resources by name (lane IR). See src/sg/cTSSGSystem.h.
 #include "sg/cTSSGSystem.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cIGZPersistResourceManager.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/StringKeyParser.h"
+#include "rz/cRZCmdLine.h" // cRZStringVector
 #include "sg/SGLocalString.h"
+#include "sg/SGNodeInterfaces.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cConfigParserState.h"
+#include "sg/cLightSettings.h"
+#include "sg/cLightingManager.h"
+#include "sg/cSceneDBAnimSystem.h"
+#include "sg/cShape.h"
 
 #include <cstring>
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
+using nGZSceneDBAnim::cIAnimResourceConst;
+using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cIShape;
 
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
-
-// Name suffixes and the special model name (game text).
-constexpr uint32_t kAnimSuffix = 0xdae018;  // "_anim"
-constexpr uint32_t kModelSuffix = 0xdadfe8; // "_cres"
-constexpr uint32_t kShapeSuffix = 0xdae030; // "_shpe"
-constexpr uint32_t kNoModel = 0xdae7b0;     // "nomodel_cres"
-constexpr uint32_t kSuffixLength = 5;
-// Key presets for ParseKey and the resource types the resource manager is asked for.
+// Name suffixes and the special model name.
+constexpr char kAnimSuffix[] = "_anim";
+constexpr char kModelSuffix[] = "_cres";
+constexpr char kShapeSuffix[] = "_shpe";
+constexpr char kNoModel[] = "nomodel_cres";
+// Key presets for ParseKey.
 constexpr uint32_t kAnimKey = 0xfb00791e;
 constexpr uint32_t kModelKey = 0xe519c933;
-constexpr uint32_t kModelType = 0x4512dd13;
 constexpr uint32_t kShapeKey = 0xfc6eb1f7;
-constexpr uint32_t kShapeType = 0x3c6eb1f0;
-// The object's own slots.
-constexpr int kSelfFindAnim = 25;
-constexpr int kSelfFindPersist = 98;
-// The parser target's string vector (32-byte cRZStrings).
-constexpr uint32_t kNamesBegin = 0x1ac;
-constexpr uint32_t kNamesEnd = 0x1b0;
-constexpr uint32_t kNameSize = 0x20;
 
-// The cached resource manager (0x20deb5, not replaced yet).
-void *ResourceManager() { return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()(); }
+// The cached resource manager (0x20deb5).
+cIGZPersistResourceManager *ResourceManager()
+{
+    return static_cast<cIGZPersistResourceManager *>(GetCachedPersistResourceManager());
+}
 
-// An interface reference released (slot 2) when it goes or is dropped.
+// An interface reference released when it goes or is dropped.
 struct Held {
     void *object = nullptr;
     Held() = default;
@@ -57,29 +50,30 @@ struct Held {
     {
         if (void *old = object) {
             object = nullptr;
-            Call<2>(old);
+            static_cast<cIGZUnknown *>(old)->Release();
         }
     }
 };
 
 // Appends the five-character suffix unless the text already ends with it (case-sensitively).
-void EnsureSuffix(nTSSG::SGLocalString &text, uint32_t suffixRva)
+template <size_t N> void EnsureSuffix(nTSSG::SGLocalString &text, const char (&suffix)[N])
 {
-    const char *suffix = GameAddress<const char>(suffixRva);
-    if (!text.Helpers()->EndsWith(suffix, kSuffixLength, 1)) text.value.mString.append(suffix);
+    if (!text.Helpers()->EndsWith(suffix, N - 1, 1)) text.value.mString.append(suffix);
 }
 
-// ParseKey of the text with the preset; `virtualText`: the text read through the string's own slot 5, as some callers do.
-StringKeyParser::Result Parse(nTSSG::SGLocalString &text, uint32_t preset, bool virtualText)
+StringKeyParser::Result Parse(const char *text, uint32_t preset)
 {
     StringKeyParser::Result key{};
-    const char *chars = virtualText ? Call<5, const char *>(&text.value) : text.Text();
-    StringKeyParser::ParseKey(&key, chars, preset, nullptr);
+    StringKeyParser::ParseKey(&key, text, preset, nullptr);
     return key;
 }
 
-// Releases a resource held through its virtual base (table at +4, entry 1).
-void ReleaseResource(void *object) { Call<2>(VirtualBase(object, 4, 1)); }
+// The resource key ParseKey makes of the text with the preset (the text read through the string's ToChar).
+cGZPersistResourceKey ResourceKey(nTSSG::SGLocalString &text, uint32_t preset)
+{
+    const StringKeyParser::Result parsed = Parse(text.value.ToChar(), preset);
+    return {parsed.value, parsed.id, parsed.hash24, parsed.crc32};
+}
 
 } // namespace
 
@@ -88,46 +82,44 @@ namespace nTSSG {
 void cTSSGSystem::PreloadAnimations()
 {
     if (!mRenderOptions[0] || !mParserTarget) return;
+    const cRZStringVector &names = mParserTarget->mPreloadAnims;
     void *resource = nullptr;
-    for (uint32_t i = 0;; ++i) {
-        auto *target = static_cast<uint8_t *>(mParserTarget);
-        uint8_t *const begin = *reinterpret_cast<uint8_t **>(target + kNamesBegin);
-        uint8_t *const end = *reinterpret_cast<uint8_t **>(target + kNamesEnd);
-        if (i >= uint32_t(int32_t(end - begin) >> 5)) break;
-        SGLocalString text(Call<5, const char *>(begin + i * kNameSize));
+    for (int32_t i = 0; i < names.Count(); ++i) {
+        SGLocalString text(names.mFirst[i].ToChar());
         EnsureSuffix(text, kAnimSuffix);
         text.Helpers()->LowerCase();
-        const StringKeyParser::Result parsed = Parse(text, kAnimKey, false);
+        const StringKeyParser::Result parsed = Parse(text.Text(), kAnimKey);
         if (!parsed.hash24) continue;
         uint32_t key[2] = {parsed.hash24, parsed.crc32};
         if (void *old = resource) {
             resource = nullptr;
-            ReleaseResource(old);
+            static_cast<cIAnimResourceConst *>(old)->Release();
         }
-        if (Call<kSelfFindPersist, uint8_t>(this, key, text.Text(), &resource)) Call<13>(mAnimSystem.mObject, resource);
+        if (FindPersistResource(key, text.Text(), &resource))
+            mAnimSystem->AddResident(static_cast<cIAnimResourceConst *>(resource));
     }
-    if (resource) ReleaseResource(resource);
+    if (resource) static_cast<cIAnimResourceConst *>(resource)->Release();
 }
 
 bool cTSSGSystem::HasModel(const char *name, const uint32_t *group)
 {
     SGLocalString text(name);
     EnsureSuffix(text, kModelSuffix);
-    if (text.value.IsEqual(GameAddress<const char>(kNoModel), false)) return false;
-    void *manager = ResourceManager();
-    StringKeyParser::Result key = Parse(text, kModelKey, true);
+    if (text.value.IsEqual(kNoModel, false)) return false;
+    cIGZPersistResourceManager *manager = ResourceManager();
+    cGZPersistResourceKey key = ResourceKey(text, kModelKey);
     if (group) {
-        const uint32_t parsed = key.id;
-        key.id = *group;
-        const bool found = Call<15, uint8_t>(manager, &key) != 0;
-        key.id = parsed;
+        const uint32_t parsed = key.group;
+        key.group = *group;
+        const bool found = uint8_t(manager->TestForKey(key)) != 0;
+        key.group = parsed;
         if (found) return true;
     }
-    return Call<15, uint8_t>(manager, &key) != 0;
+    return uint8_t(manager->TestForKey(key)) != 0;
 }
 
 void cTSSGSystem::FindModel(const char *name, const uint32_t *group, const char *fallback, uint32_t iid, void **out,
-                            uint32_t)
+                            const char *)
 {
     *out = nullptr;
     SGLocalString text(name);
@@ -136,36 +128,39 @@ void cTSSGSystem::FindModel(const char *name, const uint32_t *group, const char 
         fallback = nullptr;
     }
     EnsureSuffix(text, kModelSuffix);
-    if (_stricmp(text.Text(), GameAddress<const char>(kNoModel)) == 0) return;
+    if (_stricmp(text.Text(), kNoModel) == 0) return;
 
-    void *manager = ResourceManager();
+    cIGZPersistResourceManager *manager = ResourceManager();
     Held resource;
-    StringKeyParser::Result key = Parse(text, kModelKey, true);
+    cGZPersistResourceKey key = ResourceKey(text, kModelKey);
     bool found = false;
     if (group) {
-        const uint32_t parsed = key.id;
-        key.id = *group;
+        const uint32_t parsed = key.group;
+        key.group = *group;
         resource.Drop();
-        found = Call<3, uint8_t>(manager, &key, kModelType, &resource.object, 0u, 0u) != 0;
-        if (!found) key.id = parsed;
+        found = uint8_t(manager->GetResource(key, cICompositionTreeNode::kIid, &resource.object, 0, 0)) != 0;
+        if (!found) key.group = parsed;
     }
     if (!found) {
         resource.Drop();
-        found = Call<3, uint8_t>(manager, &key, kModelType, &resource.object, 0u, 0u) != 0;
+        found = uint8_t(manager->GetResource(key, cICompositionTreeNode::kIid, &resource.object, 0, 0)) != 0;
         if (!found && fallback) {
             text.value.mString.assign(fallback);
-            text.value.mString.append(GameAddress<const char>(kModelSuffix));
-            StringKeyParser::Result second = Parse(text, kModelKey, true);
-            void *again = ResourceManager();
+            text.value.mString.append(kModelSuffix);
+            const cGZPersistResourceKey second = ResourceKey(text, kModelKey);
+            cIGZPersistResourceManager *again = ResourceManager();
             resource.Drop();
-            Call<3>(again, &second, kModelType, &resource.object, 0u, 0u);
+            again->GetResource(second, cICompositionTreeNode::kIid, &resource.object, 0, 0);
         }
     }
     if (resource.object) {
+        // A copy of the model, lit by the current light settings, handed out as `iid`.
+        // ORIGINAL-BUG: 0x24a650 uses the copy unchecked (a failed Clone leaves it null).
         Held model;
-        Call<15>(resource.object, 1u, kModelType, &model.object, 0u);
-        Call<9>(Call<25, void *>(mLightingManager.mObject), model.object);
-        Call<0>(model.object, iid, out);
+        static_cast<cICompositionTreeNode *>(resource.object)->Clone(1, cICompositionTreeNode::kIid, &model.object, nullptr);
+        auto *copy = static_cast<cICompositionTreeNode *>(model.object);
+        mLightingManager->LightSettings()->Apply(copy);
+        copy->QueryInterface(iid, out);
     }
 }
 
@@ -175,14 +170,15 @@ bool cTSSGSystem::FindShape(const char *name, void **out)
     SGLocalString text(name);
     EnsureSuffix(text, kShapeSuffix);
     Held resource;
-    StringKeyParser::Result key = Parse(text, kShapeKey, true);
-    void *manager = ResourceManager();
+    const cGZPersistResourceKey key = ResourceKey(text, kShapeKey);
+    cIGZPersistResourceManager *manager = ResourceManager();
     resource.Drop();
     bool found = false;
-    if (Call<3, uint8_t>(manager, &key, kShapeType, &resource.object, 0u, 0u) && resource.object) {
+    if (uint8_t(manager->GetResource(key, cIShape::kIid, &resource.object, 0, 0)) && resource.object) {
+        // A copy of the shape. ORIGINAL-BUG: 0x24a970 uses the copy unchecked (a failed Clone leaves it null).
         Held shape;
-        Call<15>(resource.object, 1u, kShapeType, &shape.object, 0u);
-        found = Call<0, uint8_t>(shape.object, kShapeType, out) != 0;
+        static_cast<cIShape *>(resource.object)->Clone(1, cIShape::kIid, &shape.object, nullptr);
+        found = static_cast<cIShape *>(shape.object)->QueryInterface(cIShape::kIid, out);
     }
     return found;
 }
@@ -195,9 +191,9 @@ bool cTSSGSystem::FindAnimation(const char *name, void **out, uint8_t force)
         EnsureSuffix(text, kAnimSuffix);
         text.Helpers()->LowerCase();
     }
-    const StringKeyParser::Result parsed = Parse(text, kAnimKey, false);
+    const StringKeyParser::Result parsed = Parse(text.Text(), kAnimKey);
     uint32_t key[2] = {parsed.hash24, parsed.crc32};
-    return Call<kSelfFindAnim, uint8_t>(this, key, text.Text(), 1u, out, uint32_t(force)) != 0;
+    return FindAnimResource(key, text.Text(), 1u, out, force);
 }
 
 } // namespace nTSSG

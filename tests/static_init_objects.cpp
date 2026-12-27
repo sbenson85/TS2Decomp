@@ -29,6 +29,7 @@
 //     (0x83a46e), both redirected to stubs (time T, clock 0: seed T); ours takes the same reading through
 //     gRZRandomClockSeedOverride (the seed-control seam), which must see this entry's call site.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "app/StaticInit.h"
 #include "app/StaticInitAllocators.h"
@@ -55,7 +56,7 @@
 
 namespace {
 
-using nGZGraphic4::FormatClass;
+using pftest::FormatClass;
 using nGZGraphic4::StaticKind;
 
 constexpr uint32_t kXcFirst = 0xd9a724, kXcLast = 0xd9b3a8;
@@ -108,10 +109,14 @@ bool SlotHolds(difftest::Context &ctx, uint32_t slot, uint32_t rva)
     return false;
 }
 
+// The window's bytes, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h; a saved window put
+// back then holds the game's table, which runs the same members).
 std::vector<uint8_t> Window(const difftest::Context &ctx, uint32_t storage, uint32_t size)
 {
     const uint8_t *p = ctx.image.At<uint8_t>(storage - kMargin);
-    return std::vector<uint8_t>(p, p + size + 2 * kMargin);
+    std::vector<uint8_t> w(p, p + size + 2 * kMargin);
+    vtpair::ToGameWords(w.data(), w.size());
+    return w;
 }
 
 void Put(const difftest::Context &ctx, uint32_t storage, const std::vector<uint8_t> &w)
@@ -207,7 +212,13 @@ bool SameFormat(const difftest::Context &ctx, FormatClass cls, VTableCheck vt, c
         }
         return false;
     }
-    if (vt != VTableCheck::Raw && !pftest::VTablesCorrespond(ctx, cls, vt == VTableCheck::BaseT, a.vtable, b.vtable)) {
+    // Window() has already put the game's table for each of ours (vtpair::ToGameWords): a built object of ours
+    // therefore carries exactly the original's mapped table when ours is exactly our registered one.
+    const bool baseT = vt == VTableCheck::BaseT;
+    const void *oursFound = baseT ? b.vtable : pftest::OursOf(pftest::EntryFor(cls, false));
+    const void *oursAsGame = baseT ? nullptr : b.vtable;
+    if (vt != VTableCheck::Raw && !(baseT ? pftest::VTablesCorrespond(ctx, cls, true, a.vtable, oursFound)
+                                          : (a.vtable == oursAsGame && a.vtable == ctx.image.At(pftest::EntryFor(cls, false).originalRva)))) {
         why = "vtable";
         return false;
     }
@@ -734,11 +745,27 @@ DIFF_TEST(StaticInit_ObjectsOnImageTable, 0x137ca0)
         }
     };
 
+    // The launch prompt (slots 654-673) and the fatal graphics errors (757-761) are our own wording (DEVIATION(prose)), so
+    // their blocks' sizes differ: each side's own are taken out of its freed sizes, and the rest compared.
     auto lifo = [&](std::vector<size_t> &freed) {
+        std::vector<size_t> prose;
+        size_t count = 0;
+        for (const auto *p = staticinit::RZStringStatics(&count), *end = p + count; p != end; ++p) {
+            if (!((p->slot >= 654 && p->slot <= 673) || (p->slot >= 757 && p->slot <= 761))) continue;
+            uint32_t capacity;
+            std::memcpy(&capacity, ctx.image.At<uint8_t>(p->storage + 0x18), 4);
+            prose.push_back(capacity + 1);
+        }
         difftest::FreeRecorder rec;
         for (auto it = gRegistered.rbegin(); it != gRegistered.rend(); ++it) (*it)();
         rec.Stop();
         freed = Sizes(rec);
+        if (prose.size() != 25) ctx.Fail("prose strings: %u (25)", static_cast<unsigned>(prose.size()));
+        for (const size_t size : prose) {
+            const auto at = std::find(freed.begin(), freed.end(), size);
+            if (at == freed.end()) ctx.Fail("no block of %u freed for a prose string", static_cast<unsigned>(size));
+            else freed.erase(at);
+        }
     };
 
     restore();

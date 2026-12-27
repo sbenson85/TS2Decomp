@@ -4,10 +4,12 @@
 // section needs (DbgHelp table, module lookup, source-line reading, text-file lines) are in
 // ReporterDump.h and ReportBlockers.h.
 #include "app/ExceptionReporter.h"
+#include "app/ReportFinishProcessor.h"
 #include "app/ReporterDump.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 #define NOMINMAX
 #include <windows.h>
@@ -69,7 +71,8 @@ static_assert(sizeof(ImageHelpLine) == 0x14, "IMAGEHLP_LINE size");
 // when the source file cannot be read, the line number and ": <unknown code>" (then an empty line).
 // ORIGINAL-BUG: when the source line is found, the number printed is one higher than the line
 // number the lookup returned (the unreadable-file path prints it unchanged).
-void __fastcall WriteCallStack(ExceptionReporterObject *self, void *edx, const CONTEXT *context);
+// 0x1bc29e (__thiscall on the reporter, ret 4; declared on ExceptionReporterObject in app/ExceptionReporter.h):
+// the "Call stack:" section of the report.
 
 // ---- the version/system information class (RTTI cRZVersion, vtable 0xda4580, 0x30 bytes) ----
 //
@@ -79,11 +82,18 @@ struct cRZVersion {
     static constexpr uint32_t kVTable = 0xda4580;
     static constexpr uint32_t kSize = 0x30;
 
-    // 0x1c98ab (__thiscall, ret 4): the path is a copy of `path`'s text; nothing is loaded yet. Returns this.
+    // 0x1c98ab (__thiscall, ret 4): the path is a copy of `path`'s text; nothing is loaded yet.
+    explicit cRZVersion(const cRZString *path);
+    // 0x1c98d6 (__thiscall): the path is the running executable's (GetModulePath).
+    cRZVersion();
+    // 0x1c9901 (__thiscall; slot 0 deleting destructor 0x1c992d): frees the version data (delete[]) and destroys the path string.
+    virtual ~cRZVersion();
+    cRZVersion(const cRZVersion &) = delete;
+    cRZVersion &operator=(const cRZVersion &) = delete;
+
+    // Out-of-line placement helpers for raw unconstructed storage (test stand-ins patch these entry points).
     cRZVersion *ConstructFromPath(const cRZString *path);
-    // 0x1c98d6 (__thiscall): the path is the running executable's (GetModulePath). Returns this.
     cRZVersion *Construct();
-    // 0x1c9901 (__thiscall): frees the version data (delete[]) and destroys the path string.
     void Destruct();
     // 0x1c992d (vtable slot 0, __thiscall, ret 4): Destruct, then a sized operator delete(this, 0x30)
     // when bit 0 of `flags` is set. Returns this.
@@ -98,6 +108,9 @@ struct cRZVersion {
     void Load();
     // 0x1c9b58 (__thiscall, ret 4): the path text assigned to `out`. Returns 1.
     uint8_t GetPath(cRZString *out) const;
+    // 0x1c99d2 (__thiscall, ret 8; this is unused): GetComputerNameA into `out` (returns 1); on failure assigns
+    // `fallback` if non-null else "localhost" (returns 0). al only.
+    uint8_t GetHostName(cRZString *out, const cRZString *fallback) const;
     // 0x1c9ad1 / 0x1c9b6d / 0x1c9a4a (__thiscall, ret 4): the "FileDescription", "FileVersion" and
     // "Debug Version" strings of the version resource ("\\StringFileInfo\\<language><code page>\\<name>")
     // assigned to `out` (cleared when the value is missing). Loads first; 0 when nothing could be
@@ -116,11 +129,33 @@ struct cRZVersion {
     // it needs: the call fails and the numbers are whatever the stack held.
     uint8_t GetMemory(uint32_t *totalMegabytes, uint32_t *availableMegabytes) const;
 
-    const void *mVTable;       // 0x00
+    // The processor's feature bits (processor::ProcessorFeatures). The game's own member is a jump to it (0x1c994c).
+    uint32_t GetProcessorFeatures() const { return processor::ProcessorFeatures(); }
+    // 0x1c9951 (__thiscall, ret 4; this is unused): the processor's vendor text ("GenuineIntel") assigned to `out`,
+    // cleared when the processor cannot tell. Whether it could.
+    bool GetProcessorVendor(cRZString *out) const;
+    // 0x1c99ad (__thiscall; this is unused): the processor's clock in megahertz, measured (takes about 0.15 s).
+    uint32_t GetProcessorSpeed() const;
+    // 0x1c9bf4 (__thiscall, ret 4; this is unused): CPUID leaf 1 into `registers` (processor::ProcessorSignature).
+    uint32_t GetProcessorSignature(uint32_t registers[4]) const;
+    // 0x1c9c93 (__thiscall, ret 8; this is unused): the Windows user's name assigned to `out`; without one `fallback`, or
+    // "?" when that is null. Whether Windows gave a name.
+    bool GetLoginName(cRZString *out, const cRZString *fallback) const;
+
     cRZString mPath;           // 0x04: the module's path
     uint32_t mUnused24;        // 0x24: zeroed, never used
     char *mData;               // 0x28: the version resource (new[]), or null
     uint16_t *mTranslation;    // 0x2c: language and code page of the first translation, inside mData
+
+private:
+    uint8_t QueryValue(cRZString *out, const char *name);
+};
+
+struct cRZVersionAdapters {
+    static cRZVersion *__fastcall ConstructFromPath(void *memory, void *, const cRZString *path); // 0x1c98ab
+    static cRZVersion *__fastcall Construct(void *memory, void *);                                // 0x1c98d6
+    static void __fastcall Destruct(cRZVersion *self, void *);                                    // 0x1c9901
+    static cRZVersion *__fastcall DeletingDestructor(cRZVersion *self, void *, uint32_t flags);   // 0x1c992d
 };
 
 static_assert(sizeof(cRZVersion) == cRZVersion::kSize, "cRZVersion size");
@@ -129,6 +164,13 @@ static_assert(offsetof(cRZVersion, mData) == 0x28 && offsetof(cRZVersion, mTrans
 // 0x1c9d0b (__cdecl): VerifyVersionInfoW for "at least this major.minor and service pack major"
 // (all three compared with greater-or-equal) on an otherwise zeroed OSVERSIONINFOEXW. al only.
 uint8_t __cdecl VerifyWindowsVersion(uint32_t major, uint32_t minor, uint32_t servicePackMajor);
+
+// Game globals read by cRZVersion::GetMemory (0x1c9c01) when total is nonzero.
+TS2_OWNED_STATIC(uint32_t, 10cb6a8); // g_MemoryOverrideTotal
+TS2_OWNED_STATIC(uint32_t, 10cb6ac); // g_MemoryOverrideAvailable
+
+// 0x1c9e49 (__cdecl): stores the system memory override values (total and available megabytes).
+void __cdecl SetSystemMemoryOverride(uint32_t totalMegabytes, uint32_t availableMegabytes);
 
 // 0x1bb94c (__stdcall, ret 4): appends the "system information" text of the report to `out`: the
 // application path, version name, version, debug version, system version, memory and

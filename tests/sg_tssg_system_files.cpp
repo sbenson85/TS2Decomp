@@ -1,8 +1,9 @@
 // Differential tests for nTSSG::cTSSGSystem::LoadDataFile (slot 84) and CheckDataFile (slot 85),
 // src/sg/cTSSGSystemFiles.cpp. Hook shape: the original runs on the same object image as ours.
 //
-// The reader class nobody has replaced is stood in over the image (constructor 0x3a6a30, destructor 0x3a6b10, open
-// 0x3a8690, the header test 0x3a8660, the steps 0x3a8720 / 0x3a92c0 / 0x3a87f0 and the four list fills); the stand-ins
+// The reader (nTSSG::cSC4Importer, tested in tests/sg_tssg_system_sc4.cpp) is stood in on both sides (constructor
+// 0x3a6a30, destructor 0x3a6b10, open 0x3a8690, the header test 0x3a8660, the steps 0x3a8720 / 0x3a92c0 / 0x3a87f0 and
+// the two loads and two placements of the tile lists); the stand-ins
 // log the reader's address (a stack address normalises to one value), the path's cRZString (vtable, text, count) and
 // append records to the lists the way the game does (nodes of 0xcc / 0xec bytes whose record owns a vector of 76-byte
 // entries at +0xa4, 0..70 entries: past 4 KB the vector's block is the aligned kind). Slot 84 drops both lists: the
@@ -15,6 +16,7 @@
 
 #include "game/game.h"
 #include "sg/cTSSGSystem.h"
+#include "sg/cSC4Importer.h"
 
 #include <array>
 #include <cstdint>
@@ -83,10 +85,11 @@ uint32_t __fastcall StandCurrent(void *reader, void *)
     return 0xabcd0000u | gD.current;
 }
 template <uint32_t kRva> void __fastcall StandStep(void *reader, void *) { Ev(evStand), Ev(kRva), Ev(Norm(P(reader))); }
-template <uint32_t kRva, unsigned kFill, size_t kNodeSize> void __fastcall StandFill(void *reader, void *, List *list)
+template <uint32_t kRva, unsigned kFill, size_t kNodeSize> bool __fastcall StandFill(void *reader, void *, List *list)
 {
     Ev(evStand), Ev(kRva), Ev(Norm(P(reader))), Ev(Norm(P(list))), Ev(list->size);
     Append(list, kNodeSize, gD.nodes[kFill], gD.entries[kFill]);
+    return true;
 }
 
 void *gSelfVTable[100];
@@ -97,17 +100,17 @@ void *__fastcall Self41(void *self, void *)
 }
 
 struct Fixture {
-    shape::CodePatch construct{GameAddress<void>(0x3a6a30), shape::CodeOf(&StandConstruct)};
-    shape::CodePatch destruct{GameAddress<void>(0x3a6b10), shape::CodeOf(&StandDestruct)};
-    shape::CodePatch open{GameAddress<void>(0x3a8690), shape::CodeOf(&StandOpen)};
-    shape::CodePatch current{GameAddress<void>(0x3a8660), shape::CodeOf(&StandCurrent)};
-    shape::CodePatch step1{GameAddress<void>(0x3a8720), shape::CodeOf(&StandStep<0x3a8720>)};
-    shape::CodePatch step2{GameAddress<void>(0x3a92c0), shape::CodeOf(&StandStep<0x3a92c0>)};
-    shape::CodePatch step3{GameAddress<void>(0x3a87f0), shape::CodeOf(&StandStep<0x3a87f0>)};
-    shape::CodePatch fill1{GameAddress<void>(0x3a90b0), shape::CodeOf(&StandFill<0x3a90b0, 0, 0xcc>)};
-    shape::CodePatch fill2{GameAddress<void>(0x3a7220), shape::CodeOf(&StandFill<0x3a7220, 1, 0xcc>)};
-    shape::CodePatch fill3{GameAddress<void>(0x3a87c0), shape::CodeOf(&StandFill<0x3a87c0, 2, 0xec>)};
-    shape::CodePatch fill4{GameAddress<void>(0x3a71e0), shape::CodeOf(&StandFill<0x3a71e0, 3, 0xec>)};
+    shape::StandIn construct{0x3a6a30, const_cast<uint8_t *>(&cSC4Importer_Constructor), &StandConstruct};
+    shape::StandIn destruct{0x3a6b10, const_cast<uint8_t *>(&cSC4Importer_Destructor), &StandDestruct};
+    shape::StandIn open{0x3a8690, &nTSSG::cSC4Importer::Open, &StandOpen};
+    shape::StandIn current{0x3a8660, &nTSSG::cSC4Importer::IsCurrent, &StandCurrent};
+    shape::StandIn step1{0x3a8720, &nTSSG::cSC4Importer::AcquireNeighborhoodRefs, &StandStep<0x3a8720>};
+    shape::StandIn step2{0x3a92c0, &nTSSG::cSC4Importer::LoadTerrain, &StandStep<0x3a92c0>};
+    shape::StandIn step3{0x3a87f0, &nTSSG::cSC4Importer::LoadFlora, &StandStep<0x3a87f0>};
+    shape::StandIn fill1{0x3a90b0, &nTSSG::cSC4Importer::LoadNetworkTiles, &StandFill<0x3a90b0, 0, 0xcc>};
+    shape::StandIn fill2{0x3a7220, &nTSSG::cSC4Importer::PlaceRoads, &StandFill<0x3a7220, 1, 0xcc>};
+    shape::StandIn fill3{0x3a87c0, &nTSSG::cSC4Importer::LoadModelNetworkTiles, &StandFill<0x3a87c0, 2, 0xec>};
+    shape::StandIn fill4{0x3a71e0, &nTSSG::cSC4Importer::PlaceModelRoads, &StandFill<0x3a71e0, 3, 0xec>};
     Fixture() { gSelfVTable[41] = reinterpret_cast<void *>(&Self41); }
 };
 
@@ -171,7 +174,7 @@ DIFF_TEST(sg_tssg_system_load_data_file, 0x24ad90)
         const char *path = kPaths[gen() % 4];
         Compare(ctx, "load_data_file", seed, [&](bool useOriginal) {
             if (useOriginal) original(gObject, path);
-            else Ours()->LoadDataFile(path);
+            else Ours()->cTSSGSystem::LoadDataFile(path);
             return 0u;
         });
     }
@@ -187,7 +190,7 @@ DIFF_TEST(sg_tssg_system_check_data_file, 0x24b2d0)
         DrawCase(gen);
         const char *path = kPaths[gen() % 4];
         Compare(ctx, "check_data_file", seed, [&](bool useOriginal) {
-            return uint32_t(useOriginal ? original(gObject, path) : Ours()->CheckDataFile(path));
+            return uint32_t(useOriginal ? original(gObject, path) : Ours()->cTSSGSystem::CheckDataFile(path));
         });
     }
 }

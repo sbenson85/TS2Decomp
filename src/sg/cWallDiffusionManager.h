@@ -15,8 +15,8 @@
 // the count's shared bodies), 0x60 bytes. The game's vector, set and allocator instances over these records
 // (0x40aed0-0x40bad0, 0x40be30, 0x40bf50, 0x4122a0-0x412510) are library code.
 //
-// Game code still called (original_calls): the world's cell query 0x7f2260 (__cdecl; not read further) in FrontCellQuery
-// and BuildRuns; row LD2k (lane 261110h): the partitions' getter 0x20de97 (cPartitionManager's service, not ours) in
+// The world's cell query 0x7f2260 is worldstructure::RoomAtWallSide (lane 261209p), called by FrontCellQuery and
+// BuildRuns. Game code still called (original_calls): row LD2k (lane 261110h): the partitions' getter 0x20de97 (cPartitionManager's service, not ours) in
 // AddSegment and BuildAll, the world's getter 0x20e0b2 in LinkLevels; row LD2l: the scene graph system's getter 0x20defb
 // in BlendLightMap; row LD2m: the partitions' getter 0x20de97 and its slot 50 (the catalog id) in ApplyLights.
 #include "rz/RZRefCountBase.h"
@@ -74,7 +74,7 @@ struct WallLight {
     int32_t mLevel;         // +0x14 the light's level (compared signed with a run's level word)
     uint32_t mCellAndLevelBits[3];  // +0x18 cPortalLight's mCell[2] and mLevelAgain (the same record; not read by the walls)
     uint8_t mDirectional;   // +0x24 nonzero: the facing below weighs the light
-    uint8_t mPad25[0x0b];   // +0x25
+    uint8_t mUnread25[0x0b];   // +0x25
     float mAngle;           // +0x30 its direction in radians (cos, sin)
     float mFocus;           // +0x34 clamped to 0..1: how much the facing matters
     float mSpread;          // +0x38 times the manager's mThreshold: Light's spread (FloorLight's mKey)
@@ -85,7 +85,7 @@ struct WallLight {
     float mMin[2];          // +0x58 the box it lights (x, y): Step lights from its centre
     float mMax[2];          // +0x60
     int16_t mLevelId;       // +0x68 compared with the low 16 bits of a run's FrontCellQuery
-    uint8_t mPad6A[2];         // +0x6a
+    uint8_t mUnread6A[2];         // +0x6a
 };
 static_assert(sizeof(WallLight) == 0x6c, "WallLight size");
 static_assert(offsetof(WallLight, mLevel) == 0x14 && offsetof(WallLight, mDirectional) == 0x24 &&
@@ -107,7 +107,7 @@ struct WallDiffusionSegment {
     WallSegmentRef mAbove;    // +0x15c the matching segment one level up (0x40d850, through the run), or none
     WallSegmentRef mBelow;    // +0x168 one level down
     uint8_t mFlag;            // +0x174 1 at first
-    uint8_t mPad175[3];       //        never written, never copied
+    uint8_t mUnwritten175[3];       //        never written, never copied
 
     // 0x40bd90.
     WallDiffusionSegment();
@@ -183,9 +183,9 @@ struct WallDiffusionRun {
     int32_t mNext;                               // +0x10 the run after it, or -1
     float mAngle;                                // +0x14 the line's angle in radians (0 at first; folded getter 0x410160)
     uint8_t mDiagonal;                           // +0x18 SetAngle's: the angle within pi/8 of a diagonal
-    uint8_t mFlag19;                             // +0x19 getter 0x410220, setter 0x4119e0 (the passes' 0x40d010 / 0x4119f0)
-    uint8_t mFlag1A;                             // +0x1a getter 0x410230 (folded), setter 0x411b50 (0x40fa40's)
-    uint8_t mFlag1B;                             // +0x1b getter 0x410240, setter 0x411b90 (folded; 0x40fa40's)
+    uint8_t mBright;                             // +0x19 getter 0x410220, setter 0x4119e0 (the passes' 0x40d010 / 0x4119f0)
+    uint8_t mVisited;                             // +0x1a getter 0x410230 (folded), setter 0x411b50 (0x40fa40's)
+    uint8_t mNextDone;                             // +0x1b getter 0x410240, setter 0x411b90 (folded; 0x40fa40's)
 
     // 0x40bc90.
     WallDiffusionRun();
@@ -208,7 +208,7 @@ struct WallDiffusionRun {
     uint32_t FrontLocationWord2() const;
     // 0x411420: the last segment's location (not checked).
     uint32_t *BackLocation();
-    // 0x411460: the world's 0x7f2260 about the first segment's location (flag 0); its answer as it is.
+    // 0x411460: worldstructure::RoomAtWallSide (0x7f2260) about the first segment's location (flag 0); its answer as it is.
     uint32_t FrontCellQuery();
     // 0x4114e0 (ret 4): segment i's location.
     uint32_t *LocationAt(uint32_t i);
@@ -227,11 +227,11 @@ struct WallDiffusionRun {
     // in double, returned as float.
     float Length() const;
     // 0x4119e0 / 0x411b50 (ret 4): the argument's low byte as it is.
-    void SetFlag19(uint8_t value) { mFlag19 = value; }
-    void SetFlag1A(uint8_t value) { mFlag1A = value; }
+    void SetBright(uint8_t value) { mBright = value; }
+    void SetVisited(uint8_t value) { mVisited = value; }
     // Folded or under 5 bytes (never hooked): 0x410160 mAngle, 0x410220 / 0x410230 / 0x410240 the flags,
-    // 0x411b90 mFlag1B's setter.
-    void SetFlag1B(uint8_t value) { mFlag1B = value; }
+    // 0x411b90 mNextDone's setter.
+    void SetNextDone(uint8_t value) { mNextDone = value; }
 
     // ---- row LD2h ----
     // 0x40cec0 (ret 4): every segment's SetPacked.
@@ -248,8 +248,8 @@ struct WallDiffusionRun {
     // 0x40fe70 (ret 0xc): segment i's eight neighbours (FillBlock's n[]) through its references into `runs`; where the
     // segment has no segment above (or below), the corner ones from the neighbouring segments' references.
     void Neighbours(std::vector<WallDiffusionRun> *runs, uint32_t i, WallDiffusionSegment **out);
-    // 0x4119f0 (ret 0xc; the low bytes of the two words): mFlag19 = flag, then the runs the segments reference upwards
-    // (up) or downwards: their mFlag1A cleared, then each one still clear walked the same way and marked.
+    // 0x4119f0 (ret 0xc; the low bytes of the two words): mBright = flag, then the runs the segments reference upwards
+    // (up) or downwards: their mVisited cleared, then each one still clear walked the same way and marked.
     void Walk(std::vector<WallDiffusionRun> *runs, uint8_t flag, uint8_t up);
 
     // ---- row LD2l (lane 261110j): the floor's light onto the run ----
@@ -265,7 +265,7 @@ struct WallDiffusionRun {
     bool BlendFloors(cIDiffusionManager *floors, float weight);
 
     // ---- the propagation (row LD2i; distance is the manager's mThreshold, each bool al only) ----
-    // Both recursive walks first clear mFlag1A of every run the segments reference (up: above, else below), then visit
+    // Both recursive walks first clear mVisited of every run the segments reference (up: above, else below), then visit
     // each referenced run still clear and mark it; nothing stops a cycle (the references climb or descend a level, so the
     // game's graph has none), and a run two paths reach is visited once per path.
     // 0x410fe0 (ret 0x10): with `apply`, each segment's SpreadWithin; then the referenced runs the same way (apply 1).
@@ -330,9 +330,9 @@ static_assert(offsetof(WallDiffusionRun, mPrev) == 0xc && offsetof(WallDiffusion
 // (library).
 struct WallDiffusionChange {
     float mA[2] = {-1.0f, -1.0f};
-    uint32_t mA2 = 0;
+    uint32_t mAWord = 0;
     float mB[2] = {-1.0f, -1.0f};
-    uint32_t mB2 = 0;
+    uint32_t mBWord = 0;
 };
 static_assert(sizeof(WallDiffusionChange) == 0x18, "WallDiffusionChange");
 
@@ -343,7 +343,7 @@ struct WallBlob {
     uint32_t mFront[5]; // +0x14 the second run's first segment's location
     uint8_t mOctant;    // +0x28 WallOctant of the corner's mean direction
     uint8_t mSingle;    // +0x29 either run one segment long
-    uint8_t mPad2a[2];  // +0x2a not written by the original's in-place append; not read
+    uint8_t mUnwritten2a[2];  // +0x2a not written by the original's in-place append; not read
 };
 static_assert(sizeof(WallBlob) == 0x2c && offsetof(WallBlob, mFront) == 0x14 && offsetof(WallBlob, mOctant) == 0x28 &&
                   offsetof(WallBlob, mSingle) == 0x29,
@@ -397,7 +397,7 @@ public:
     // of its FrontCellQuery are not 0, else outside. (The original first copies a static vector, 0x10da730, into out; it
     // is overwritten whole, so that is not done.)
     float *AmbientFor(float *out, WallDiffusionRun *run);
-    // 0x40d010: every run's segments set to its ambient colour, and its mFlag19 cleared.
+    // 0x40d010: every run's segments set to its ambient colour, and its mBright cleared.
     void AmbientPass();
     // 0x411c60: every run's PaintGradient (cDiffusionManager's short pass, the debug switch 0x10da3dc / 0x10da3de).
     void GradientPass();
@@ -444,7 +444,7 @@ public:
     // then along SymOnextC (slot 27) until back at that start, each edge flagged (SetFlag(1)) and made a segment
     // (AddSegment of its two ends, each WithGroundHeight'd, the far one first; the cell CellOfRect of {origin, dest}).
     // The run so far is closed (appended, linked mNext / mPrev to the one before it in this side's chain) where the angle
-    // leaves the run's or the cell's level (the low 16 bits of the world's 0x7f2260, flag 0) changes; a run of the
+    // leaves the run's or the cell's level (the low 16 bits of worldstructure::RoomAtWallSide, 0x7f2260, kind 0) changes; a run of the
     // remaining segments is appended at the end, and the side's chain is closed into a ring (the last run's mNext the
     // first, the first's mPrev the last) when it holds two runs or more. A run closed before its first segment (the
     // first edge's angle not near itself: a NaN) is appended empty.
@@ -475,17 +475,17 @@ public:
     // mSpread * mThreshold, point, light); when that paints, Walk(&mRuns, 1, 1) and the run's index into mMarkedRuns.
     // The world is the cached world database (worldsvc::CachedWorldDB, read once).
     void Step(const std::vector<WallLight> *lights);
-    // 0x40edb0: every run with mFlag19 set (nonzero) whose neighbour run (mPrev, then mNext, when not negative) has a
-    // different mFlag19 byte and meets it a quarter turn apart (WallAnglesQuarterApart(prev angle, this), or (this,
+    // 0x40edb0: every run with mBright set (nonzero) whose neighbour run (mPrev, then mNext, when not negative) has a
+    // different mBright byte and meets it a quarter turn apart (WallAnglesQuarterApart(prev angle, this), or (this,
     // next)): the run's end rows blended towards its AmbientFor colour by BlendRowAt: at the start rows 0, 1 (0.8) and
     // 2 (0.4), and 4 (0.4) for two or more segments, else 3; at the far end rows 4n - 1, 4n - 2 (0.8), 4n - 3 (0.4), and
     // 4n - 5 or, for one segment, 4n - 4 (0.4).
     void BlobPass();
-    // 0x40fa40 (ret 4; nothing in eax): `out` emptied (the capacity kept), every run's mFlag1A and mFlag1B cleared, then
-    // for each run (count re-read): with a next run (mNext not negative), mFlag1B clear, not both mFlag19 set and
-    // WallAnglesQuarterApart(this, next): this one's mFlag1B and next's mFlag1A set, a blob of the two appended. Then the
-    // same with the previous run (mPrev): this one's mFlag1A (re-read) clear, not both set, QuarterApart(prev, this): prev's
-    // mFlag1B and this one's mFlag1A set, a blob of prev and this. A blob of `from` and `to` (WallBlob): from's
+    // 0x40fa40 (ret 4; nothing in eax): `out` emptied (the capacity kept), every run's mVisited and mNextDone cleared, then
+    // for each run (count re-read): with a next run (mNext not negative), mNextDone clear, not both mBright set and
+    // WallAnglesQuarterApart(this, next): this one's mNextDone and next's mVisited set, a blob of the two appended. Then the
+    // same with the previous run (mPrev): this one's mVisited (re-read) clear, not both set, QuarterApart(prev, this): prev's
+    // mNextDone and this one's mVisited set, a blob of prev and this. A blob of `from` and `to` (WallBlob): from's
     // BackLocation, to's FrontLocation, WallOctant((float)(((from angle - pi) + to angle) * 0.5), in double for the
     // halving), and whether either has exactly one segment. The original writes the 42 bytes in place when there is room
     // (its padding left as the vector's storage held it) or grows through the library 0x40aed0 from a stack record (the
@@ -493,7 +493,7 @@ public:
     void CollectBlobs(std::vector<DiffusionBlob44> *out);
 
     // ---- row LD2l (lane 261110j): the blends cDiffusionManager's Diffuse / DiffuseUnlit call after Step ----
-    // 0x40f6a0 (ret 8; nothing in eax): each run (count re-read, unsigned) with its weight, `bright` when its mFlag19
+    // 0x40f6a0 (ret 8; nothing in eax): each run (count re-read, unsigned) with its weight, `bright` when its mBright
     // byte is set, else `dark`; when the weight is not 0 (a NaN is not) and BlendLightMap(weight) changed a byte, the
     // run's index into mMarkedRuns.
     void Blend(float bright, float dark);

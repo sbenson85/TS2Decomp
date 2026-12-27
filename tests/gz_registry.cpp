@@ -9,6 +9,7 @@
 // QueryInterface 0xc6cdfd and its thunks 0xc6ce1f (+4) / 0xc6ce27 (+8); the folded slots our vtables now hold: AddRef
 // 0x145240, Release 0x1a85b0 (and their thunks), and cRZSystemService's.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "service_shape.h"
 #include "gz/cGZRegistry.h"
@@ -235,7 +236,8 @@ DIFF_TEST(cGZRegistryNode_Destroy, 0xc6cb8a)
         ++ctx.cases;
         // Everything but the node block itself (bit 0) is freed.
         if (liveA != liveB || (liveA & ~1ull) != 0) ctx.Fail("run %d: value destruction frees differ: %llx/%llx", run, liveA, liveB);
-        if (a->mKey.mVTable != b->mKey.mVTable || a->mFirst.mVTable != b->mFirst.mVTable || a->mSecond.mVTable != b->mSecond.mVTable
+        if (!vtpair::Same(a->mKey.mVTable, b->mKey.mVTable) || !vtpair::Same(a->mFirst.mVTable, b->mFirst.mVTable)
+            || !vtpair::Same(a->mSecond.mVTable, b->mSecond.mVTable)
             || a->mKey.mString.capacity() != b->mKey.mString.capacity() || a->mSecond.mString.size() != b->mSecond.mString.size()) {
             ctx.Fail("run %d: strings after destruction differ", run);
         }

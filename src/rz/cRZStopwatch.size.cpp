@@ -42,7 +42,18 @@ void cRZStopwatch::Start()
     else ReadPerformanceCounter(&mStart);
 }
 
-uint32_t cRZStopwatch::Elapsed() const
+void cRZStopwatch::Restart()
+{
+    Start();
+    mAccumulated = 0;
+}
+
+bool cRZStopwatch::IsRunning() const
+{
+    return mStart != 0;
+}
+
+uint64_t cRZStopwatch::Total() const
 {
     uint64_t total = mAccumulated;
     if (mStart != 0) {
@@ -54,6 +65,12 @@ uint32_t cRZStopwatch::Elapsed() const
         // A span within the reading overhead still counts as one tick.
         total += span > overhead ? span - overhead : 1;
     }
+    return total;
+}
+
+uint32_t cRZStopwatch::Elapsed() const
+{
+    const uint64_t total = Total();
     if (mMode == 0 || mMode == 1) return static_cast<uint32_t>(total);
     if (mMode < 2 || mMode > 6) return 0;
     float scale = ts2_rva_10cb648.scale[mMode - 2];

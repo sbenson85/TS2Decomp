@@ -22,8 +22,6 @@ constexpr uint32_t kCheckCallMode = 7;
 // Score record flags set for a rejected interaction: the check tree failed or vetoed it (4), or it made an action string (0x10).
 constexpr uint32_t kRejectedByCheck = 4;
 constexpr uint32_t kRejectedByActionString = 0x10;
-// The tuning float the distance scale is asked for (game global 0x1014404, 10.0).
-constexpr uint32_t kGlobalDefaultDistance = 0x1014404;
 
 } // namespace
 
@@ -37,7 +35,7 @@ bool PrimPersonObject::CheckInteraction(void *interactionPtr)
     ifaces::InteractionTableEntry *const recorder = As<ifaces::PersonServices>(mHolder48)->GetOwnEntry();
 
     TestSimScope sim;
-    sim->SetPerson(&mPersonVTable, 1, 0);
+    sim->SetPerson(mPersonFace, 1, 0);
     sim->SetObjectKey(stackObject->GetObjectKey());
     sim->RunCheckTree(interactionPtr, kCheckCallMode, recorder, 1, 0, 0);
     ++mCheckTreeRuns;
@@ -50,9 +48,9 @@ bool PrimPersonObject::CheckInteraction(void *interactionPtr)
     } else if (!rejected) {
         return true;
     }
-    if (!recording) return !rejected;
+    if (!recording) return false;
     ifaces::cTSObject *const recordedObject = interaction->GetStackObject();
-    if (!recordedObject) return !rejected;
+    if (!recordedObject) return false;
 
     // Why it was rejected: an action record (without the interaction) and a score record, kept for the log.
     // (Fields the original leaves as stack leftovers are zero here.)
@@ -61,19 +59,20 @@ bool PrimPersonObject::CheckInteraction(void *interactionPtr)
     action.mStackObjectId = recordedObject->GetObjectId();
     action.mEntryIndex = static_cast<uint16_t>(entry->GetEntryIndex());
     action.mScore = -1.0f;
-    *reinterpret_cast<cIGZString *>(&action.mName) = *static_cast<cIGZString *>(entry->GetNameString());
+    const auto *const entryName = static_cast<cIGZString *>(entry->GetNameString());
+    action.mName.Text().assign(entryName->Data(), entryName->Strlen());
 
     ScoreRecord score;
     score.mObjectCategory = stackObject->GetCategory();
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     const float objectBonus = sub->GetObjectBonus(stackObject);
     const float interactionFactor = sub->GetInteractionFactor(stackObject, interaction);
-    const float distanceScale = As<ifaces::cTSObject>(this)->GetDistanceScale(stackObject, *GameAddress<float>(kGlobalDefaultDistance));
+    const float distanceScale = As<ifaces::cTSObject>(this)->GetDistanceScale(stackObject, autonomy_tuning::DefaultDistance());
     score.mScore = -1.0f;
     score.mFlags = actionStringShown ? kRejectedByActionString : kRejectedByCheck;
     score.mObjectBonus = objectBonus;
     score.mInteractionFactor = interactionFactor;
-    score.mInput = mResult830;
+    score.mInput = mActiveInput;
     score.mProximityFactor = -1.0f;
     for (uint32_t &skill : score.mSkillValues) skill = 0xffffffffu;
     action.mDistanceScale = distanceScale;
@@ -81,5 +80,5 @@ bool PrimPersonObject::CheckInteraction(void *interactionPtr)
 
     mRejected.push_back(action);
     mRejectedScores.push_back(score);
-    return !rejected;
+    return false;
 }

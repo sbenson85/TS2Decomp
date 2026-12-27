@@ -31,17 +31,19 @@ public:
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
 
     // 43 / 44 / 51: the Impl's iterator builders (see cCompositionTreeNode.h), ours; each returns out.
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
 };
 
 namespace node_family {
 // The builders every node of the composition family's slots 43 / 44 / 51 call (0xa37fd0 / 0xa37e40 thiscall on the Impl:
-// out, the node, a, b, ours: sg/cCompositionTreeIterators.h; 0xa37d80: out, a, ours: MakeEmptyAttributeEntryRange, sg/cNullArrayAttributeEntryIterator.h).
+// out, the node, order, filter: cCompositionTreeNodeImpl::MakeConstTreeIterators / MakeTreeIterators; 0xa37d80: out, a, ours: MakeEmptyAttributeEntryRange, sg/cNullArrayAttributeEntryIterator.h).
 // Defined with cTransformNode and shared by the family's pilots.
-void *BuildIterator43(void *impl, void *out, cICompositionTreeNode *node, uint32_t a, uint32_t b);
-void *BuildIterator44(void *impl, void *out, cICompositionTreeNode *node, uint32_t a, uint32_t b);
+void *BuildIterator43(cCompositionTreeNodeImpl *impl, void *out, cICompositionTreeNode *node, uint32_t order,
+                      const void *filter);
+void *BuildIterator44(cCompositionTreeNodeImpl *impl, void *out, cICompositionTreeNode *node, uint32_t order,
+                      const void *filter);
 void *BuildIterator51(void *impl, void *out, uint32_t a);
 } // namespace node_family
 

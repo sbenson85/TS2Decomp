@@ -5,8 +5,8 @@
 // The game's stopwatch (0x18 bytes, no vtable; the class name is not known): a mode, a start
 // counter value and an accumulated count. Used by the timer service, the callback thread and some
 // forty other constructors/functions (RVAs 1.18.0.187: 0x1c9030 constructor, 0x1c982b Start, 0x1c9256
-// Elapsed). These, the two counter readers, SetCount (0x1c960f) and the calibration probe
-// MeasureFrequency (0x1c906a) are here; 0x1c9368, 0x1c948d and 0x1c9842 are in StopwatchMore.h.
+// Elapsed, 0x1c95ec Restart). These, the two counter readers, SetCount (0x1c960f) and the calibration probe
+// MeasureFrequency (0x1c906a) are here; 0x1c9368, 0x1c948d and 0x1c9842 are in StopwatchMore.size.cpp.
 //
 // Modes: 0 reads the CPU time-stamp counter (after cpuid, so the read is serialised), every other
 // mode reads QueryPerformanceCounter. Elapsed returns the accumulated count in a unit that depends
@@ -53,6 +53,7 @@ public:
 
     cRZStopwatch *Construct(int32_t mode);   // 0x1c9030: mode, start and accumulated count zero (the dword at +4 is left alone)
     void Start();                            // 0x1c982b: start = the counter now
+    void Restart();                          // 0x1c95ec: start = the counter now, then the accumulated count cleared
     // 0x1c960f (__thiscall, ret 8): sets the accumulated count from a count in the mode's unit and
     // restarts the clock. Modes 0 and 1: accumulated = units. Modes 2..6: units as a float (int64 to
     // double to float) times the mode's inverse scale, converted to a 64-bit count (values from 2^63 up
@@ -61,12 +62,37 @@ public:
     // accumulated count alone. Then start = the counter now (time-stamp counter in mode 0, else
     // performance counter).
     void SetCount(int64_t units);
+    // 0x1c95cf (__thiscall, 14 bytes; al only): whether the watch has been started (mStart is not 0).
+    bool IsRunning() const;
     uint32_t Elapsed() const;               // 0x1c9256: the accumulated count plus the span since Start, in the mode's unit
+
+    // 0x1c9368 (__thiscall, ret 4): the total as a float, written to *out. Modes 0 and 1: the count
+    // itself (64-bit integer to double to float); modes 2..6: that times the mode's scale factor;
+    // any other mode: 0.0f.
+    void ElapsedAsFloat(float *out) const;
+    // 0x1c948d (__thiscall, ret 4): the total as a 64-bit count, written to *out. Modes 0 and 1: the
+    // total; modes 2..6: the scaled float truncated to 64 bits, of which only the low 32 bits are kept
+    // (the high half is 0); any other mode: 0.
+    void ElapsedAs64(uint64_t *out) const;
+    // 0x1c9842 (__thiscall, no arguments): adds the span since Start (less the overhead, one tick if
+    // within it) to the accumulated count and clears the start. Does nothing when not started.
+    // ORIGINAL-BUG: reads QueryPerformanceCounter whatever the mode, though a mode 0 stopwatch started
+    // from the time-stamp counter: the span is then the difference of two unrelated counters.
+    void Stop();
+    // 0x1c9211 (__thiscall, ret 4; app/ReportWrite.size.cpp): waits for `units` stopwatch units by
+    // starting a new stopwatch of the same mode and calling Sleep(0) until Elapsed >= units.
+    void Wait(uint32_t units) const;
 
     int32_t mMode;         // 0x00
     uint32_t mUnused;      // 0x04 never written by the constructor
     uint64_t mStart;       // 0x08 counter value at Start (0 = not started)
     uint64_t mAccumulated; // 0x10
+
+private:
+    // The accumulated count plus the span since Start (the reading is the time-stamp counter in mode 0, the
+    // performance counter otherwise), counting a span within the reading overhead as one tick. Shared by Elapsed
+    // and the two ElapsedAs functions.
+    uint64_t Total() const;
 };
 #pragma pack(pop)
 

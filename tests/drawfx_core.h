@@ -22,6 +22,8 @@
 //   r  pointer to an int rect (4 words)   R  pointer to a float rect (4 floats)
 //   p  pointer to an int point (2 words)  P  pointer to a float point (2 floats)
 //   F<n> pointer to n floats   W<n> pointer to n words
+//   I  pointer to an interface / class id (REFIID, REFGUID): its 16 bytes; never the address, even on a COM fake (each
+//      side keeps its own copy of the id)
 //   @<a>x<n> pointer to (argument a) * n words: an array whose length is another argument (shader constants, Clear's
 //      rects); logs the presence word, the word count, then the words
 //   s  const char * text       w  const wchar_t * text    S  cIGZString * (its text, through slots 6 and 7)
@@ -31,10 +33,19 @@
 //
 // COM interfaces (Iface::com, Direct3D: tests/fx_d3d9.h, tests/d3dfx.h) are `__stdcall` with `this` as the first stack
 // argument; their thunks take it from there instead of ecx. Everything else (logging, handlers, faces) is the same.
+//
+// Honest answers (docs/ui-testing.md, "Honest fakes"):
+//   - A slot declared Ret::Byte answers in al: the bytes above are busy, as a real bool function leaves them, so code that
+//     tests all of eax is found.
+//   - A slot nobody programmed answers 0. Where that "no" quietly ends the scenario (kCriticalSlots below: is this window
+//     registered?), the call fails the test, unless the test programs the slot or says that "no" is what it wants
+//     (Fake::AllowDefault). Every other default answer is counted (DefaultAnswers, TS2_DRAWFX_DEFAULTS).
 #include "difftest.h"
+#include "fuzz_helpers.h"
 #include "game/game.h"
 #include "norm_audit.h"
 #include "norm_words.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 #include <bit>
@@ -48,10 +59,12 @@
 
 namespace drawfx {
 
-enum class Ret : uint8_t { Int, Float };
+// What a slot answers with. Byte: a bool or a uint8_t, which only defines al; only for a slot whose declaration (a db/methods
+// fact, or the interface in src/) says so and whose body agrees. Int: all of eax, or nothing, or not known to be narrower.
+enum class Ret : uint8_t { Int, Float, Byte };
 struct Slot {
     uint8_t words;    // stack arguments (`ret N` / 4)
-    Ret ret;          // eax (or nothing) / ST0
+    Ret ret;          // eax (or nothing) / ST0 / al
     bool settled;     // the implementations agree (or a method fact says); an unsettled slot fails the test when called
     const char *name; // from db/methods, or ""
     const char *args; // argument kinds, or "" (all 'i': undeclared)
@@ -68,6 +81,30 @@ struct Iface {
     const char *declare = nullptr;
 };
 inline constexpr const char *kTestTable = "in the test's drawfx::Slot table for this interface";
+
+// The slots whose unprogrammed 0 is an answer that ends the scenario on both sides alike, so that the test passes whatever
+// the code after it does. By interface name, so that a test's own table of the interface is held to it too.
+struct Critical {
+    const char *iface;
+    unsigned slot;
+    const char *name, *why;
+};
+inline constexpr Critical kCriticalSlots[] = {
+    {"cIGZWinMgr", 22, "IsWindowRegistered",
+     "0 is \"no such window\": SendMessageStruct delivers nothing and InsertChild takes nothing in (winmsg::Know)"},
+    // Adoption: cGZWin::InsertChild gives up when the child refuses its parent or does not start, cGZWin::SetParent when the
+    // old parent does not let go, and cGZWinMgr::DoModal when the main window does not take the window in.
+    {"cIGZWin", 4, "Activate", "0 is \"did not start\": the parent takes the child out again"},
+    {"cIGZWin", 12, "SetParent", "0 is \"refuses this parent\": the child is not taken in"},
+    {"cIGZWin", 19, "InsertChild", "0 is \"not taken in\": what should happen to the new child does not"},
+    {"cIGZWin", 20, "RemoveChild", "0 is \"does not let go\": the child keeps its old parent"},
+};
+inline const Critical *CriticalSlot(const char *iface, unsigned slot)
+{
+    for (const Critical &c : kCriticalSlots)
+        if (c.slot == slot && std::strcmp(c.iface, iface) == 0) return &c;
+    return nullptr;
+}
 
 constexpr unsigned kMaxSlots = 192;
 constexpr uint32_t kStackMarker = 0x5ac00000;
@@ -147,10 +184,12 @@ struct Fake {
     // Makes this a fake of interface I with the given id: every slot logs and returns 0, AddRef / Release (slots 1, 2)
     // count, QueryInterface (slot 0) answers the faces added with AddFace. Registers it for normalisation.
     template <const Iface &I> void Reset(uint32_t newId);
-    void Returns(unsigned slot, uint32_t result) { ret[slot] = result; }
-    void Returns(unsigned slot, const void *result) { ret[slot] = uint32_t(uintptr_t(result)); }
-    void ReturnsFloat(unsigned slot, float result) { ret[slot] = std::bit_cast<uint32_t>(result); }
+    void Returns(unsigned slot, uint32_t result) { ret[slot] = result, programmed[slot] = true; }
+    void Returns(unsigned slot, const void *result) { Returns(slot, uint32_t(uintptr_t(result))); }
+    void ReturnsFloat(unsigned slot, float result) { Returns(slot, std::bit_cast<uint32_t>(result)); }
     void On(unsigned slot, Handler fn) { handler[slot] = fn; }
+    // The slot's 0 is what this test is about (a manager that does not know the window): `why` says so to the reader.
+    void AllowDefault(unsigned slot, [[maybe_unused]] const char *why) { programmed[slot] = true; }
     // QueryInterface(iid, out) on this fake answers `face` (AddRef'd), and true.
     void AddFace(uint32_t iid, Fake &face) { faces[faceCount++] = {iid, &face}; }
     // Gives an unsettled slot the argument count and return kind the caller's code shows (and settles it), and, when
@@ -159,6 +198,8 @@ struct Fake {
     const char *SlotName(unsigned slot) const;
     bool settledOverride[kMaxSlots];
     const char *settledKinds[kMaxSlots];
+    bool programmed[kMaxSlots]; // Returns or AllowDefault: its answer is the test's, not a default
+    bool narrow[kMaxSlots];     // answers in al (Ret::Byte)
     // Embedded faces (lane UD): makes the face of the object under test at `face` answer through this fake. The
     // face's vtable word is set to a thunk table of this fake's interface whose thunks find the fake by their `this`
     // (the face, not the fake), so code that calls the object's own slots (a control calling its own vtable, or a
@@ -175,7 +216,11 @@ inline uint32_t P(const void *p) { return uint32_t(reinterpret_cast<uintptr_t>(p
 inline void ResetAll()
 {
     gLog.clear();
-    if (gLog.capacity() < kLogReserve) gLog.reserve(kLogReserve); // no growth (and free) inside a FreeRecorder window
+    {
+        difftest::NotCounted bookkeeping;
+        if (gLog.capacity() < kLogReserve) gLog.reserve(kLogReserve); // no growth (and free) inside a FreeRecorder window
+        if (gLog.guesses.capacity() < kGuessReserve) gLog.guesses.reserve(kGuessReserve);
+    }
     gErrors.clear();
     gRanges.clear();
     gFakes.clear();
@@ -320,6 +365,10 @@ inline uint32_t Norm(uint32_t value, std::source_location where = std::source_lo
     difftest::NotCounted bookkeeping; // the sweep's own strings and table
     return Guess(value, ("Norm " + normwords::Site(where)).c_str());
 }
+inline uint32_t Norm(const void *value, std::source_location where = std::source_location::current())
+{
+    return Norm(P(value), where);
+}
 // A word the test filled with either one of its fakes or data (a union the test made): tagged by identity with the fakes'
 // exact addresses, never by range. Pushes 1 and the fake's id, or 0 and the word as it is.
 inline void FakeOrData(std::vector<uint32_t> &out, uint32_t value)
@@ -360,6 +409,41 @@ inline void Words(std::vector<uint32_t> &out, const void *object, unsigned count
 // under test passes on without reading it, as the Direct3D flush does with seeded state) or is implausibly long.
 constexpr uint32_t kUnreadable = 0x0bad0bad;
 constexpr unsigned kMaxPointeeWords = 0x10000;
+
+// ---- default answers: which slots answered 0 because nobody programmed them, since the test began ----
+// Fixed storage: a table that grew would free its old block inside a FreeRecorder window.
+struct DefaultAnswer {
+    const Iface *iface;
+    unsigned slot;
+    uint64_t count;
+};
+inline DefaultAnswer gDefaults[256];
+inline unsigned gDefaultCount = 0;
+inline void CountDefault(const Iface &iface, unsigned slot)
+{
+    for (unsigned i = 0; i < gDefaultCount; ++i)
+        if (gDefaults[i].iface == &iface && gDefaults[i].slot == slot) return void(++gDefaults[i].count);
+    if (gDefaultCount < std::size(gDefaults)) gDefaults[gDefaultCount++] = {&iface, slot, 1};
+}
+// How often this slot answered an unprogrammed 0 in this test so far.
+inline uint64_t DefaultAnswers(const Iface &iface, unsigned slot)
+{
+    for (unsigned i = 0; i < gDefaultCount; ++i)
+        if (gDefaults[i].iface == &iface && gDefaults[i].slot == slot) return gDefaults[i].count;
+    return 0;
+}
+// With TS2_DRAWFX_DEFAULTS and TS2_FAILURE_NOTES set, every test's default answers are printed as its notes (an audit).
+inline void ReportDefaults(bool, std::vector<std::string> &out)
+{
+    if (!GetEnvironmentVariableA("TS2_DRAWFX_DEFAULTS", nullptr, 0)) return;
+    for (unsigned i = 0; i < gDefaultCount; ++i) {
+        const DefaultAnswer &d = gDefaults[i];
+        out.push_back(std::string("default ") + d.iface->name + " " + std::to_string(d.slot) + " " +
+                      (d.slot < d.iface->count ? d.iface->slots[d.slot].name : "") + " x" + std::to_string(d.count));
+    }
+}
+inline const bool gDefaultsHooked =
+    (difftest::FailureNoteSources().push_back({[] { gDefaultCount = 0; }, &ReportDefaults}), true);
 
 namespace detail {
 // Copies n bytes, false if any of them cannot be read.
@@ -449,6 +533,23 @@ inline uint32_t UndeclaredArg(const Iface &iface, unsigned slot, unsigned i, uin
     return normwords::Undeclared(a, ArgName(iface, slot, i), declare, gRanges);
 }
 
+// A slot nobody programmed was asked and answers 0.
+inline void Defaulted(const Fake &self, unsigned slot)
+{
+    CountDefault(*self.iface, slot);
+    const Critical *const critical = CriticalSlot(self.iface->name, slot);
+    if (!critical) return;
+    difftest::NotCounted bookkeeping;
+    char text[480];
+    std::snprintf(text, sizeof(text),
+                  "drawfx: %s.%s (slot %u) was asked on fake %u, and nobody programmed it. Its default, %s. Program it (Returns, "
+                  "On), or AllowDefault(%u, \"why\") if this \"no\" is the case under test",
+                  self.iface->name, critical->name, slot, self.id, critical->why, slot);
+    char key[80];
+    std::snprintf(key, sizeof(key), "default %s %u", self.iface->name, slot);
+    normwords::Error(text, key);
+}
+
 inline void Record(Fake &self, unsigned slot, const uint32_t *args, unsigned count)
 {
     // The log's growth is the test's, never the code under test's (difftest::AllocationCounter), and its blocks are not
@@ -483,6 +584,7 @@ inline void Record(Fake &self, unsigned slot, const uint32_t *args, unsigned cou
         case 'r': case 'R': Pointee(c, a, 4, presence()); break;
         case 'p': case 'P': Pointee(c, a, 2, presence()); break;
         case 'F': case 'W': Pointee(c, a, Count(k), presence()); break;
+        case 'I': Pointee(c, a, 4, a != 0); break;
         // 'G': like 'F' but from the second word (the first is an object's own vtable pointer, each side's own).
         case 'G': Pointee(c, a ? a + 4 : 0, Count(k), presence()); break;
         case '@': {
@@ -508,9 +610,9 @@ inline void Record(Fake &self, unsigned slot, const uint32_t *args, unsigned cou
     gLog.push_back(std::move(c));
 }
 
-inline uint32_t Dispatch(Fake &self, unsigned slot, const uint32_t *args, unsigned count)
+// The slot's answer: its handler's, or the programmed word.
+inline uint32_t Answer(Fake &self, unsigned slot, const uint32_t *args, unsigned count)
 {
-    Record(self, slot, args, count);
     if (slot < self.iface->count && !self.iface->slots[slot].settled && !self.settledOverride[slot]) {
         char buf[200];
         std::snprintf(buf, sizeof(buf), "%s slot %u called on fake %u: its argument count is not settled "
@@ -519,6 +621,7 @@ inline uint32_t Dispatch(Fake &self, unsigned slot, const uint32_t *args, unsign
         gErrors.emplace_back(buf);
     }
     if (self.handler[slot]) return self.handler[slot](self, args);
+    if (slot > 2 && !self.programmed[slot] && !self.ret[slot]) Defaulted(self, slot);
     if (slot == 0 && count == 2) {
         for (unsigned i = 0; i < self.faceCount; ++i)
             if (self.faces[i].iid == args[0]) {
@@ -533,8 +636,15 @@ inline uint32_t Dispatch(Fake &self, unsigned slot, const uint32_t *args, unsign
     if (slot == 2) return uint32_t(--self.refs);
     return self.ret[slot];
 }
+inline uint32_t Dispatch(Fake &self, unsigned slot, const uint32_t *args, unsigned count)
+{
+    Record(self, slot, args, count);
+    const uint32_t answer = Answer(self, slot, args, count);
+    return self.narrow[slot] ? fuzz::DirtyByte(uint8_t(answer), slot) : answer;
+}
 
 template <size_t> using Word = uint32_t;
+constexpr Ret Register(Ret r) { return r == Ret::Float ? Ret::Float : Ret::Int; } // the thunk's: ST0 or eax
 template <unsigned Slot, Ret R, class Seq> struct Gen;
 template <unsigned Slot, size_t... I> struct Gen<Slot, Ret::Int, std::index_sequence<I...>> {
     static uint32_t __fastcall Fn(Fake *self, void *, Word<I>... a)
@@ -562,7 +672,7 @@ template <unsigned Slot, size_t... I> struct Gen<Slot, Ret::Float, std::index_se
 };
 template <unsigned Slot, unsigned Words, Ret R> void *Thunk(bool com = false)
 {
-    using G = Gen<Slot, R, std::make_index_sequence<Words>>;
+    using G = Gen<Slot, Register(R), std::make_index_sequence<Words>>;
     return com ? reinterpret_cast<void *>(&G::Com) : reinterpret_cast<void *>(&G::Fn);
 }
 template <const Iface &I, size_t... S> void *const *Table(std::index_sequence<S...>)
@@ -606,7 +716,7 @@ template <unsigned Slot, size_t... I> struct GenE<Slot, Ret::Float, std::index_s
 };
 template <unsigned Slot, unsigned Words, Ret R> void *EThunk(bool com)
 {
-    using G = GenE<Slot, R, std::make_index_sequence<Words>>;
+    using G = GenE<Slot, Register(R), std::make_index_sequence<Words>>;
     return com ? reinterpret_cast<void *>(&G::Com) : reinterpret_cast<void *>(&G::Fn);
 }
 template <const Iface &I, size_t... S> void *const *ETable(std::index_sequence<S...>)
@@ -618,6 +728,7 @@ template <const Iface &I, size_t... S> void *const *ETable(std::index_sequence<S
 
 inline void Fake::Embed(void *face)
 {
+    difftest::NotCounted bookkeeping;
     owner = face;
     *static_cast<void *const **>(face) = etable;
     for (Embedding &e : gEmbeds)
@@ -642,6 +753,8 @@ template <const Iface &I> void Fake::Reset(uint32_t newId)
         handler[i] = nullptr;
         settledOverride[i] = false;
         settledKinds[i] = nullptr;
+        programmed[i] = false;
+        narrow[i] = i < I.count && I.slots[i].ret == Ret::Byte;
         table[i] = i < I.count ? thunks[i] : nullptr;
     }
     bool known = false;
@@ -654,6 +767,7 @@ template <unsigned Slot, unsigned Words, Ret R> void Fake::Settle(const char *ki
     table[Slot] = detail::Thunk<Slot, Words, R>(iface->com);
     settledOverride[Slot] = true;
     settledKinds[Slot] = kinds;
+    if constexpr (R != Ret::Int) narrow[Slot] = R == Ret::Byte; // (Int is what a caller says who only settles the arguments)
 }
 
 inline const char *Fake::SlotName(unsigned slot) const
@@ -722,8 +836,8 @@ inline std::string Describe(const Call &c)
         unsigned n = 0;
         switch (kind) {
         case 'f': out += flt(); break;
-        case 'r': case 'p': case 'W':
-            n = kind == 'r' ? 4 : kind == 'p' ? 2 : detail::Count(k);
+        case 'r': case 'p': case 'W': case 'I':
+            n = kind == 'r' ? 4 : kind == 'p' ? 2 : kind == 'I' ? 4 : detail::Count(k);
             if (!word()) { out += "null"; break; }
             if (w < c.words.size() && c.words[w] == kUnreadable) { ++w, out += "unreadable"; break; }
             out += kind == 'r' ? "rect{" : "{";
@@ -812,11 +926,11 @@ inline GuessPairs PairGuesses(const Log &orig, const Log &ours)
 inline bool SameCall(const Call &a, const Call &b, const GuessPairs &pairs)
 {
     if (a == b) return true;
-    if (pairs.equal.empty() || a.iface != b.iface || a.object != b.object || a.slot != b.slot ||
-        std::strcmp(a.note, b.note) != 0 || a.text != b.text || a.words.size() != b.words.size())
+    if (a.iface != b.iface || a.object != b.object || a.slot != b.slot || std::strcmp(a.note, b.note) != 0 ||
+        a.text != b.text || a.words.size() != b.words.size())
         return false;
     for (size_t w = 0; w < a.words.size(); ++w) {
-        if (a.words[w] == b.words[w]) continue;
+        if (vtpair::Same(a.words[w], b.words[w])) continue; // equal, or a vtable pair (tests/vt_pairs.h)
         bool equal = false;
         for (const auto &p : pairs.equal) equal = equal || (p.first == a.words[w] && p.second == b.words[w]);
         if (!equal) return false;
@@ -859,7 +973,11 @@ template <class Build, class Run> std::pair<Log, std::vector<std::string>> Side(
     build();
     // The moved-from log of the last side has no capacity: reserve before `run`, whose FreeRecorder windows must not see
     // the log's own reallocation as a free (the runner fails a test whose window did).
-    if (gLog.capacity() < gLog.size() + kLogReserve) gLog.reserve(gLog.size() + kLogReserve);
+    {
+        difftest::NotCounted bookkeeping;
+        if (gLog.capacity() < gLog.size() + kLogReserve) gLog.reserve(gLog.size() + kLogReserve);
+        if (gLog.guesses.capacity() < kGuessReserve) gLog.guesses.reserve(kGuessReserve);
+    }
     run();
     std::pair<Log, std::vector<std::string>> out{std::move(gLog), std::move(gErrors)};
     ResetAll();

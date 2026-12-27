@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+class cITSComponentDescription; // src/ts/cTSEffectsCollection.h
+
 class cITSComponentEffect {
 public:
     // Out of line, so a derived destructor stores this class's vtable as the game's does (an inline empty one is dead-store
@@ -31,11 +33,11 @@ public:
     virtual void AddToScene(void *a, void *b) = 0;                  // 5 (ret 8)
     // 6 (ret 8): the effect placed by `local` inside `parent`.
     virtual void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) = 0;
-    virtual bool HandleEvent(uint32_t kind, void *a, void *b) = 0;  // 7 (ret 0xc)
-    virtual bool Query(void *a, void *b) = 0;                       // 8 (ret 8)
+    virtual bool HandleEvent(uint32_t kind, const void *values, uint32_t count) = 0;  // 7 (ret 0xc)
+    virtual bool Query(uint32_t kind, cIGZUnknown *resource) = 0;                       // 8 (ret 8)
     virtual void SetFlagged(bool value) = 0;                        // 9 (ret 4): the light: its node's persisted flag 10
-    virtual void Slot10(uint32_t a) = 0;                            // 10 (ret 4)
-    virtual void Slot11(uint32_t a) = 0;                            // 11 (ret 4)
+    virtual void SetFollower(cITSComponentEffect *follower) = 0;                       // 10 (ret 4)
+    virtual void SetDescription(cITSComponentDescription *description) = 0;                    // 11 (ret 4)
     virtual uint32_t AddRef() = 0;                                  // 12
     virtual uint32_t Release() = 0;                                 // 13
 };
@@ -54,11 +56,11 @@ public:
     void Detach() override {}                              // shared 0x140fe0 (under 5 bytes)
     void AddToScene(void *, void *) override {}            // shared 0x1b9a50 (under 5 bytes)
     void Update(const fx::EffectsTransform *, const fx::EffectsTransform *) override {} // shared 0x1b9a50
-    bool HandleEvent(uint32_t, void *, void *) override { return false; }               // shared 0x1474a0
-    bool Query(void *, void *) override { return false; }  // shared 0x1474b0
+    bool HandleEvent(uint32_t, const void *, uint32_t) override { return false; }               // shared 0x1474a0
+    bool Query(uint32_t, cIGZUnknown *) override { return false; }  // shared 0x1474b0
     void SetFlagged(bool) override {}                      // shared 0x300a0
-    void Slot10(uint32_t) override {}                      // shared 0x300a0
-    void Slot11(uint32_t) override {}                      // shared 0x300a0
+    void SetFollower(cITSComponentEffect *) override {}                 // shared 0x300a0
+    void SetDescription(cITSComponentDescription *) override {}              // shared 0x300a0
     uint32_t AddRef() override { return rz::cRZRefCount::AddRef(); }   // shared 0x1dab20
     uint32_t Release() override { return rz::cRZRefCount::Release(); } // shared 0x5b7980
 

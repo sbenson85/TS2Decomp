@@ -22,7 +22,7 @@
 #include "gz/cIGZUnknown.h"
 
 #include "game/owned.h"
-TS2_OWNED_STATIC(const char, d9e880)[]; // the source file of the class's reports (kSourceFileRva)
+TS2_OWNED_STATIC(const char, d9e880)[]; // the source file of the class's reports (SourceFile())
 
 namespace nGZGraphic4 {
 
@@ -58,7 +58,6 @@ public:
 class cImageManipDX : public cIImageManip {
 public:
     static constexpr uint32_t kIid = 0x1b954bf1;          // cIImageManip
-    static constexpr uint32_t kSourceFileRva = 0xd9e880;  // LogD3DError's source file for every report in this class
 
     bool QueryInterface(uint32_t riid, void **ppvObj) override; // slot 0 (0x16c120)
     uint32_t AddRef() override;                                 // slot 1 (shared_vf_15e510: 1)

@@ -6,19 +6,21 @@
 #include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "misc/SmallVirtuals.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/StringKeyParser.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGNodeInterfaces.h"
 #include "sg/cDataListExtension.h"
 #include "sg/cFindBonesTraversal.h"
+#include "sg/cGeometryNode.h"
 #include "sg/cSceneGraphSystem.h" // cISceneNodeIterator
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
 #include "sg/cSkinExtension.h"
 
 #include <cstring>
+#include <new>
 #include <string.h> // _stricmp
 
 namespace nGZSceneGraph {
@@ -37,7 +39,7 @@ using ServiceQueryFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *
 
 template <class T> void Create(uint32_t classId, uint32_t iid, T **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, iid, reinterpret_cast<void **>(out));
+    GZCOM()->GetClassObject(classId, iid, reinterpret_cast<void **>(out));
 }
 
 cIExtension *AsExtension(cISkinExtension *skin) { return skin ? static_cast<cIExtension *>(skin) : nullptr; }
@@ -49,7 +51,6 @@ cIShape *AsShape(cIGZUnknown *p) { return reinterpret_cast<cIShape *>(p); }
 cIGZUnknown *AsUnknown(void *p) { return reinterpret_cast<cIGZUnknown *>(p); }
 cITransformNode *AsTransform(cICompositionTreeNode *p) { return reinterpret_cast<cITransformNode *>(p); }
 
-uint32_t WordOf(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 
 // The three counted iterators slot 44 fills (the cursor, the begin, the end), released end first.
 struct NodeRange {
@@ -160,18 +161,64 @@ void RebindSkin(cISkinExtension *skin, const char *material, const char *subset)
                 if (subset)
                     clone->BindMaterial(material, subset);
                 else
-                    clone->BindMaterialToAllSubsets(WordOf(material));
+                    clone->BindMaterialToAllSubsets(material);
                 skin->SetPairSecond(i, AsUnknown(clone));
                 if (clone) clone->Release();
             } else if (subset) {
                 shape->BindMaterial(material, subset);
             } else {
-                shape->BindMaterialToAllSubsets(WordOf(material));
+                shape->BindMaterialToAllSubsets(material);
             }
         }
         if (shape) shape->Release();
     }
     skin->MapName(material, subset);
+}
+
+void BindSubsetMaterial(cICompositionTreeNode *node, const char *material, const char *subset)
+{
+    // A node with a skin extension is rebound through the skin (its pairs know their shapes).
+    // (The original's unwind table releases the skin, the copy and the filter, and ends the iterator, on a throw.)
+    // The skin is released through its cIExtension base (a virtual base: not the face the pointer has).
+    struct SkinHold {
+        cISkinExtension *p = nullptr;
+        ~SkinHold() { if (p) static_cast<cIExtension *>(p)->Release(); }
+    } skin;
+    void *found = nullptr;
+    const bool hasSkin = node->FindExtension(cISkinExtension::kIid, &found, nullptr);
+    skin.p = static_cast<cISkinExtension *>(found); // released on every way out, a miss's too
+    if (hasSkin) {
+        RebindSkin(skin.p, material, subset);
+    } else {
+        // Otherwise every shape under it (mask bit 0xf, interface cIShapeRefNode) whose first part has the subset.
+        nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter(0xf, cIShapeRefNode::kIid);
+        {
+            NodeRange range;
+            node->MakeIterator44(&range, 0, &filter);
+            while (!range.AtEnd()) {
+                auto *const holder = reinterpret_cast<cIShapeRefNode *>(range.Get());
+                const cShapeRange shapes = holder->GetShapes();
+                for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
+                    auto *const part = static_cast<cIGeometryNode *>((*shape)->FirstPartObject2());
+                    if (!part || static_cast<int32_t>(part->CountSubset(subset)) <= 0) continue;
+                    if (static_cast<int32_t>((*shape)->GetReferrerCount()) < 2) {
+                        (*shape)->BindMaterial(material, subset);
+                    } else {
+                        // Shared with others: this holder gets a copy of its own to bind.
+                        Held<cIShape> copy;
+                        void *clone = nullptr;
+                        (*shape)->Clone(kCloneDeep, cIShape::kIid, &clone, nullptr);
+                        copy.p = static_cast<cIShape *>(clone);
+                        holder->RemoveShape(*shape);
+                        holder->AddShape(copy.p);
+                        // ORIGINAL-BUG: 0x3ad4a0 uses a failed copy without a null test.
+                        copy.p->BindMaterial(material, subset);
+                    }
+                }
+                range.Next();
+            }
+        }
+    }
 }
 
 void UndoSkin(cISkinExtension *skin)
@@ -293,16 +340,14 @@ bool SetUpSkinning(cICompositionTreeNode *node, cICompositionTreeNode *tree, Ski
         adjust = FindDataList(tree, "bone_adjust", adjust); // asked before the string goes
     }
 
-    nRZSceneGraph::cBranchNodesIIDFilter byIid{&ts2_rva_e7cf54, cITransformNode::kIid};
-    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter byMask{
-        GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable), static_cast<uint32_t>(filter),
-        cITransformNode::kIid};
+    nRZSceneGraph::cBranchNodesIIDFilter byIid(cITransformNode::kIid);
+    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter byMask(static_cast<uint32_t>(filter), cITransformNode::kIid);
     const void *const chosen = filter < 0 ? static_cast<const void *>(&byIid) : static_cast<const void *>(&byMask);
     int32_t type = 0; // the original's is not set first; every read is after a GetSint32 that answered true
 
     {
         NodeRange range;
-        tree->MakeIterator44(&range, 0, WordOf(chosen));
+        tree->MakeIterator44(&range, 0, chosen);
         while (!range.AtEnd()) {
             {
                 Held<cITransformNode> transform;
@@ -317,7 +362,7 @@ bool SetUpSkinning(cICompositionTreeNode *node, cICompositionTreeNode *tree, Ski
 
     {
         NodeRange range;
-        tree->MakeIterator44(&range, 0, WordOf(chosen));
+        tree->MakeIterator44(&range, 0, chosen);
         while (!range.AtEnd()) {
             cIDataListExtension *base = FindDataList(range.Get(), "IKTargetMorphBase", nullptr);
             if (base && base->GetSint32("IKTargetMorphSkinType", &type)) {
@@ -359,8 +404,6 @@ bool SetUpSkinning(cICompositionTreeNode *node, cICompositionTreeNode *tree, Ski
         }
     }
 
-    byMask.Destruct();
-    byIid.Destruct();
     return true;
 }
 
@@ -373,8 +416,8 @@ cISkinExtension *LoadObjectModel(cICompositionTreeNode *node, const char *name, 
         StringKeyParser::Result key = {0, 0, 0, 0};
         StringKeyParser::ParseKey(&key, text.Text(), 0xe519c933, nullptr);
         cIResourceLoader *loader = nullptr;
-        if (void *service = GetServiceObject())
-            VirtualCall<ServiceQueryFn, 5>(service, 0x056b906e, 0x656b8efc, reinterpret_cast<void **>(&loader)); // receiver: cIGZFrameWork (GetSystemService, slot 5, ret 12)
+        if (cIGZFrameWork *service = RZFramework())
+            service->GetSystemService(0x056b906e, 0x656b8efc, reinterpret_cast<void **>(&loader)); // receiver: cIGZFrameWork (GetSystemService, slot 5, ret 12)
         cIResourceNode *loaded = nullptr;
         // ORIGINAL-BUG: a service that gave no manager is dereferenced all the same.
         const bool found = loader->Load(&key, cIResourceNode::kIid, reinterpret_cast<void **>(&loaded), 0, 0);
@@ -384,7 +427,7 @@ cISkinExtension *LoadObjectModel(cICompositionTreeNode *node, const char *name, 
             return nullptr;
         }
         resource = loaded;
-        word = resource->Slot64();
+        word = resource->UnidentifiedSlot64();
         // The count is dropped here; the resource is used below uncounted (the manager keeps it).
         if (loaded) loaded->Release();
     }
@@ -404,7 +447,7 @@ cISkinExtension *LoadObjectModel(cICompositionTreeNode *node, const char *name, 
 
     {
         NodeRange range;
-        resource->MakeIterator44(&range, 0, 0);
+        resource->MakeIterator44(&range, 0, nullptr);
         while (!range.AtEnd()) {
             {
             Held<cITransformNode> transform;
@@ -511,9 +554,11 @@ bool LoadPersonPart(cICompositionTreeNode *node, SkinVector *sources, int32_t fi
             const char *const mapped = source->GetMappedName(j);
             skin->MapName(mapped, source->GetMappedKey(j));
         }
-        if (!tree) // the owner is not checked
-            static_cast<cIExtension *>(source)->GetOwner()->QueryInterface(cICompositionTreeNode::kIid,
-                                                                          reinterpret_cast<void **>(&tree));
+        if (!tree) { // the owner is not checked
+            void *owner = nullptr;
+            static_cast<cIExtension *>(source)->GetOwner()->QueryInterface(cICompositionTreeNode::kIid, &owner);
+            tree = static_cast<cICompositionTreeNode *>(owner);
+        }
         if (skin) static_cast<cIExtension *>(skin)->Release();
     }
 
@@ -532,17 +577,12 @@ namespace nRZSceneGraph {
 
 cBranchNodesIIDFilter *IidFilterConstructor::Construct(uint32_t iid)
 {
-    mIID = iid;
-    mVTable = &ts2_rva_e7cf54;
-    return this;
+    return new (this) cBranchNodesIIDFilter(iid);
 }
 
 cBranchNodesMaskBitAndIIDFilter *MaskFilterConstructor::Construct(uint32_t maskBit, uint32_t iid)
 {
-    mMaskBit = maskBit;
-    mIID = iid;
-    mVTable = GameAddress<const void>(kVTable);
-    return this;
+    return new (this) cBranchNodesMaskBitAndIIDFilter(maskBit, iid);
 }
 
 } // namespace nRZSceneGraph

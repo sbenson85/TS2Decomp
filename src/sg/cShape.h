@@ -21,6 +21,7 @@
 // our object (OriginalFunction, `this` the face the game's vtable would pass): the layout is the game's to the byte (the
 // members are MSVC 14.40 STL types, as the game's).
 #include "game/owned.h"
+#include "rz/GameAllocator.h" // GZServiceAllocator
 #include "sg/SGLightTemplates.h"
 #include "sg/cMaterialParser.h" // OwnedCell, CellLess
 
@@ -33,7 +34,35 @@
 
 struct ServiceCell;
 
+namespace nGZCompGeom {
+struct BoundBox;
+struct RigidTransform3;
+class cIBound;
+} // namespace nGZCompGeom
+
 namespace nGZSceneGraph {
+
+class cIDisplayList;      // sg/cIDisplayList.h
+class cILODLevelsStore;   // sg/cLODLevels.h
+struct OwnedCell;
+
+// Slot 56's vector: the caller owns it and frees it, so its blocks come from the allocator service.
+using ShapeLodVector = std::vector<int32_t, GZServiceAllocator<int32_t>>;
+
+// What slot 52 fills in (0x20 bytes; 0xa5d7f0). The first word is both the length of the material index list 0xa589a0
+// walks and the display-list slot count 0xa59340 reserves for the shape.
+struct cShapeLodInfo {
+    uint32_t mDetailKey;                                 // +0x00: the first part's material index count
+    const uint32_t *mMaterialIndices;                    // +0x04: material manager indices
+    uint32_t mMorphCount;                                // +0x08
+    uint32_t mTransformCount;                            // +0x0c: transform slots the block reserves
+    uint32_t mPartCount;                                 // +0x10
+    // UNKNOWN: the first part's record word 3 (cShape::GetRenderInfo 0xa5d7f0 fills it); no reader is known
+    uint32_t mUnidentified14;                            // +0x14
+    const nGZCompGeom::RigidTransform3 *mRestTransforms; // +0x18: one per transform slot, or null
+    nGZCompGeom::cIBound *const *mPartBounds;            // +0x1c: the first part's bounds
+};
+static_assert(sizeof(cShapeLodInfo) == 0x20, "cShapeLodInfo size");
 
 // nGZSceneGraph::cIShape (interface id 0x3c6eb1f0): slots 34-60 after the referent node's. Names are tentative where
 // only the arguments are known; `this` in each body is the node face (+0x2c). The returns are the bodies' eax (words).
@@ -42,7 +71,7 @@ public:
     static constexpr uint32_t kIid = 0x3c6eb1f0;
 
     virtual uint32_t BindMaterial(const char *material, const char *subset) = 0;  // 34 (0xa5f5b0, ret 8)
-    virtual uint32_t BindMaterialToAllSubsets(uint32_t a) = 0;                                       // 35 (0xa5f620, ret 4)
+    virtual uint32_t BindMaterialToAllSubsets(const char *material) = 0;         // 35 (0xa5f620, ret 4)
     virtual uint32_t AddRenderGroup(const char *group, const char *subset) = 0;   // 36 (0xa5cad0, ret 8)
     virtual uint32_t SetRenderGroupMask(uint32_t mask, const char *subset) = 0;   // 37 (0xa5cb10, ret 8): -1 is all
     virtual uint32_t RemoveRenderGroup(const char *group, const char *subset) = 0; // 38 (0xa5f180, ret 8): slot 39 of the group's bit
@@ -53,29 +82,31 @@ public:
     virtual uint32_t LoadNamedParts() = 0;                                                 // 43 (0xa5dd50)
     virtual uint32_t UpdateLods() = 0;                                             // 44 (0xa5efe0): 0xa5e280 -> 0xa5de40 -> 0xa5fa10
     virtual uint32_t PrepareSubsetVariants(const char *subset) = 0;                // 45 (0xa5d9c0, ret 4)
-    // 46 (0xa5c6f0, ret 0x18): hands the part to show to the draw sink (`sink` points at the pointer to the sink object); `tablePtr` and
-    // `weightsPtr` point at pointers that are advanced past the part's own records.
-    virtual uint32_t QueuePartDraw(uint32_t flags, uint32_t tablePtr, uint32_t weightsPtr, uint32_t transforms, uint32_t sink,
-                                   uint32_t detailHandle) = 0;
-    virtual uint32_t PartObjectAtLod(uint32_t a) = 0;                                       // 47 (0xa5d430, ret 4)
-    virtual uint32_t PartObjectAtLod2(uint32_t a) = 0;                                       // 48 (0xa5d430, the same body)
-    virtual uint32_t FirstPartObject() = 0;                                        // 49 (0xa5d420): the first part's object
-    virtual uint32_t FirstPartObject2() = 0;                                       // 50 (0xa5d420, the same body)
-    virtual uint32_t SetLods(uint32_t a, uint32_t b) = 0;                           // 51 (0xa5f540, ret 8: the levels)
-    virtual uint32_t GetRenderInfo(void *out) = 0;                                        // 52 (0xa5d7f0, ret 4: returns out)
-    virtual uint32_t MaterialNameOf(const char *subset) = 0;                       // 53 (0xa5cfd0, ret 4): null without one
-    virtual uint32_t GetSubsetBindings(void *out, const char *subset) = 0;         // 54 (0xa5f840, ret 8: returns out)
-    virtual uint32_t GetPartNameAtLod(uint32_t a, uint32_t b) = 0;                           // 55 (0xa5e1d0, ret 8)
-    virtual uint32_t GetPartLods(uint32_t a) = 0;                                       // 56 (0xa5dca0, ret 4)
+    // 46 (0xa5c6f0, ret 0x18): hands the part to show to the display list `*sink`; `subsetWords` and `blendWeights` point
+    // at pointers that are advanced past the part's own records.
+    virtual uint32_t QueuePartDraw(uint32_t flags, const uint32_t **subsetWords, const float **blendWeights,
+                                   const nGZCompGeom::RigidTransform3 *bonePoses, cIDisplayList *const *sink,
+                                   uint32_t userData) = 0;
+    virtual cIGZUnknown *PartObjectAtLod(uint32_t lod) = 0;                        // 47 (0xa5d430, ret 4)
+    virtual cIGZUnknown *PartObjectAtLod2(uint32_t lod) = 0;                       // 48 (0xa5d430, the same body)
+    virtual cIGZUnknown *FirstPartObject() = 0;                                    // 49 (0xa5d420): the first part's object
+    virtual cIGZUnknown *FirstPartObject2() = 0;                                   // 50 (0xa5d420, the same body)
+    virtual uint32_t SetLods(uint32_t count, const int32_t *levels) = 0;           // 51 (0xa5f540, ret 8)
+    virtual void *GetRenderInfo(void *out) = 0;                                    // 52 (0xa5d7f0, ret 4: returns out, a cShapeLodInfo)
+    virtual const char *MaterialNameOf(const char *subset) = 0;                    // 53 (0xa5cfd0, ret 4): null without one
+    virtual void *GetSubsetBindings(void *out, const char *subset) = 0;            // 54 (0xa5f840, ret 8: returns out)
+    virtual OwnedCell *GetPartNameAtLod(OwnedCell *out, int32_t lod) = 0;          // 55 (0xa5e1d0, ret 8)
+    virtual uint32_t GetPartLods(ShapeLodVector *out) = 0;                         // 56 (0xa5dca0, ret 4)
     virtual uint32_t GetShownLod() = 0;                                                 // 57 (0xa5dc60)
-    virtual uint32_t QueryPair(void *out, uint32_t a) = 0;                        // 58 (0xa5e170, ret 8: returns out)
-    virtual uint32_t GrowBoxByPartsMoved(uint32_t a, uint32_t b, uint32_t c, uint32_t d) = 0;   // 59 (0xa5d590, ret 0x10)
-    virtual uint32_t GrowBoxByParts(uint32_t a) = 0;                                       // 60 (0xa5d4f0, ret 4)
+    virtual void *QueryPair(void *out, uint32_t a) = 0;                            // 58 (0xa5e170, ret 8: returns out)
+    virtual uint32_t GrowBoxByPartsMoved(nGZCompGeom::BoundBox *target, const nGZCompGeom::RigidTransform3 *base,
+                                         uint32_t count, const nGZCompGeom::RigidTransform3 *rigids) = 0; // 59 (0xa5d590, ret 0x10)
+    virtual uint32_t GrowBoxByParts(nGZCompGeom::BoundBox *target) = 0;            // 60 (0xa5d4f0, ret 4)
 };
 
 // The preferred level's fallback (0xa5e280's function statics): the object of the service 0xe5074b6b / 0x25074b4d slot 12
 // returns, cached under a thread-safe guard.
-TS2_OWNED_STATIC(void *, 10f6310);
+TS2_OWNED_STATIC(cILODLevelsStore *, 10f6310);
 TS2_OWNED_STATIC(int, 10f6314);
 
 // The registry of the shape's behaviour (0xa5f010 builds it on first use, the shared map shape of 0x3a5d00).
@@ -179,10 +210,10 @@ private:
     {
         if (mObject) mObject->AddRef();
     }
-    static cIGZUnknown *Taken(cIGZUnknown *object)
+    static cIGZUnknown *Taken(cIGZUnknown *part)
     {
-        if (object) object->AddRef();
-        return object;
+        if (part) part->AddRef();
+        return part;
     }
 };
 static_assert(sizeof(ShapePart) == 0x20, "ShapePart size");
@@ -212,6 +243,10 @@ public:
     static constexpr uint32_t kKeyType = 0x7ba3838c; // the type Write keys a named part's resource with
     static constexpr int32_t kDefaultLod = 15;       // the level Read lists when the stream lists none (0xe6f1d8)
 
+    // The preferred level's cached fallback store and its initialisation guard (0xa5e280's function statics).
+    static cILODLevelsStore *&CachedLodStore() { return ts2_rva_10f6310; }
+    static int &LodStoreGuard() { return ts2_rva_10f6314; }
+
     cShape();           // 0xa5bd40 (flag 1)
     ~cShape() override; // 0xa5c140; deleting 0xa5c4b0 (primary 12), 0xa5c442 (node face 61)
 
@@ -223,11 +258,13 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override;
     uint32_t AddRef() override { return Node::AddRef(); }   // (0x3a46c0: the node's)
     uint32_t Release() override { return Node::Release(); } // 0xa5f160: the node's; the last one deletes
+    // Primary slot 11 (0x3a56a0 via adjustor 0x3a56b0): refcount via cSGResource::GetRefCount (inherits from cSGResource).
 
     // ---- the behaviour ----
     // 0xa5d710 (ret 0x10): the behaviour's, then on 0x1d05597b three notifications (one a
     // cMaterialBindingsUpdated) and on 0x9bb24282 0xa5fbb0.
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender) override;
+    // Slots 12-14 (0xa5e230, 0xa5cba0, 0xa5ce10) are inherited from cAbstractBehaviorTypeST<cIShape, cShapeBehaviorTraits>.
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender) override;
 
     // ---- cIObjectGraphNode ----
     // 15 (0xa5d070, ret 0x10): a new shape, CopyContentTo, viewed as `iid` in *out (counted when answered).
@@ -240,7 +277,7 @@ public:
 
     // ---- cIShape (34-60; ours: 49 / 50 / 58, the bodies sg/SGShapeGeometry.h hooked before the class) ----
     uint32_t BindMaterial(const char *material, const char *subset) override;
-    uint32_t BindMaterialToAllSubsets(uint32_t a) override;
+    uint32_t BindMaterialToAllSubsets(const char *material) override;
     uint32_t AddRenderGroup(const char *group, const char *subset) override;
     uint32_t SetRenderGroupMask(uint32_t mask, const char *subset) override;
     uint32_t RemoveRenderGroup(const char *group, const char *subset) override;
@@ -251,22 +288,24 @@ public:
     uint32_t LoadNamedParts() override;
     uint32_t UpdateLods() override;
     uint32_t PrepareSubsetVariants(const char *subset) override;
-    uint32_t QueuePartDraw(uint32_t flags, uint32_t tablePtr, uint32_t weightsPtr, uint32_t transforms, uint32_t sink,
-                           uint32_t detailHandle) override;
-    uint32_t PartObjectAtLod(uint32_t a) override;
-    uint32_t PartObjectAtLod2(uint32_t a) override;
-    uint32_t FirstPartObject() override;
-    uint32_t FirstPartObject2() override;
-    uint32_t SetLods(uint32_t a, uint32_t b) override;
-    uint32_t GetRenderInfo(void *out) override;
-    uint32_t MaterialNameOf(const char *subset) override;
-    uint32_t GetSubsetBindings(void *out, const char *subset) override;
-    uint32_t GetPartNameAtLod(uint32_t a, uint32_t b) override;
-    uint32_t GetPartLods(uint32_t a) override;
+    uint32_t QueuePartDraw(uint32_t flags, const uint32_t **subsetWords, const float **blendWeights,
+                           const nGZCompGeom::RigidTransform3 *bonePoses, cIDisplayList *const *sink,
+                           uint32_t userData) override;
+    cIGZUnknown *PartObjectAtLod(uint32_t lod) override;
+    cIGZUnknown *PartObjectAtLod2(uint32_t lod) override;
+    cIGZUnknown *FirstPartObject() override;
+    cIGZUnknown *FirstPartObject2() override;
+    uint32_t SetLods(uint32_t count, const int32_t *levels) override;
+    void *GetRenderInfo(void *out) override;
+    const char *MaterialNameOf(const char *subset) override;
+    void *GetSubsetBindings(void *out, const char *subset) override;
+    OwnedCell *GetPartNameAtLod(OwnedCell *out, int32_t lod) override;
+    uint32_t GetPartLods(ShapeLodVector *out) override;
     uint32_t GetShownLod() override;
-    uint32_t QueryPair(void *out, uint32_t a) override;
-    uint32_t GrowBoxByPartsMoved(uint32_t a, uint32_t b, uint32_t c, uint32_t d) override;
-    uint32_t GrowBoxByParts(uint32_t a) override;
+    void *QueryPair(void *out, uint32_t a) override;
+    uint32_t GrowBoxByPartsMoved(nGZCompGeom::BoundBox *target, const nGZCompGeom::RigidTransform3 *base, uint32_t count,
+                                 const nGZCompGeom::RigidTransform3 *rigids) override;
+    uint32_t GrowBoxByParts(nGZCompGeom::BoundBox *target) override;
 
     // ---- cIGZPersistSerializableReferent (+0x34, and the virtual base's 3-6) ----
     // 0xa5e580 (ret 4): the record, the cSGResource part, the node (version 5 on: the referent Impl's record first), the
@@ -275,7 +314,7 @@ public:
     cPersistTypeInfo GetTypeInfo() override; // 0xa5fb00: {"cShape", 0xfc6eb1f7, 8}
     // 0xa5fef0 (ret 4): the mirror of Read at version 8 (every part by name when it has one).
     void Write(ifaces::cIGZPersistWriter *writer) override;
-    uint32_t GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); } // shared 0x3a5fb0 -> 0xa3c750
+    void *GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); } // shared 0x3a5fb0 -> 0xa3c750
 
     // ---- cIGZPersistResource (the primary) ----
     uint32_t GetRefCount() override { return this->Node::mRefCount & nGZEvent::behavior_mt::kCountMask; }

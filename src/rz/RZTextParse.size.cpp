@@ -5,6 +5,7 @@
 
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace rztext {
@@ -13,10 +14,18 @@ namespace {
 
 bool IsBlank(char c) { return c == ' ' || c == '\t'; }
 
+// The original passes the plain (signed) char to the image's static CRT, whose classifiers answer 0 for any negative
+// value (isspace 0x831700, isdigit 0x8314c0 and isalpha 0x8313a0 test `c + 1 < 0x101`, and -1 reads the table's empty
+// EOF entry). So a byte of 0x80 or above is never white space, a digit or a letter; ours says so without handing a
+// negative value to the CRT, which is undefined.
+bool IsSpace(int c) { return c >= 0 && isspace(c) != 0; }
+bool IsDigit(int c) { return c >= 0 && isdigit(c) != 0; }
+bool IsAlpha(int c) { return c >= 0 && isalpha(c) != 0; }
+
 // A part in double quotes loses them: the last character first, then (if anything is left) the first.
 void StripQuotes(std::string &part)
 {
-    if (part[0] == '"' && part[part.size() - 1] == '"') {
+    if (!part.empty() && part.front() == '"' && part.back() == '"') {
         part.erase(part.size() - 1, 1);
         if (!part.empty()) part.erase(0, 1);
     }
@@ -26,7 +35,7 @@ void StripQuotes(std::string &part)
 
 uint64_t __cdecl ParseHex64(const char *text)
 {
-    while (isspace(*text)) ++text;
+    while (IsSpace(*text)) ++text;
     const int start = text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 2 : 0;
     // At most 16 digits, so shifting each in is the original's sum of digit * 16^k.
     uint64_t value = 0;
@@ -44,7 +53,7 @@ uint64_t __cdecl ParseHex64(const char *text)
 
 uint64_t __cdecl ParseInt64(const char *text)
 {
-    while (isspace(*text)) ++text;
+    while (IsSpace(*text)) ++text;
     char sign = '+';
     int c = *text++;
     if (c == '-' || c == '+') {
@@ -64,8 +73,8 @@ uint64_t __cdecl ParseInt64(const char *text)
     uint64_t value = 0;
     for (;;) {
         uint32_t digit;
-        if (isdigit(c)) digit = c - '0';
-        else if (isalpha(c)) digit = toupper(c) - ('A' - 10);
+        if (IsDigit(c)) digit = c - '0';
+        else if (IsAlpha(c)) digit = toupper(c) - ('A' - 10);
         else break;
         if (digit >= base) break;
         value = value * base + digit;
@@ -81,7 +90,7 @@ double __cdecl PowerOf(int base, int exponent)
 
 double __cdecl ReadDouble(const char *text, const char **end)
 {
-    while (isspace(*text)) ++text;
+    while (IsSpace(*text)) ++text;
     char sign = '+';
     const char *at = text; // the character in c: the first one not taken yet
     int c = *at;
@@ -129,6 +138,12 @@ double __cdecl ParseDouble(const char *text)
     return ReadDouble(text, &end);
 }
 
+double __cdecl ParseStrtod(const char *text)
+{
+    char *end;
+    return std::strtod(text, &end);
+}
+
 bool __cdecl SplitText(const char *text, uint32_t size, char separator, cRZString *parts, uint32_t *count)
 {
     const char *const textEnd = text + size;
@@ -138,11 +153,10 @@ bool __cdecl SplitText(const char *text, uint32_t size, char separator, cRZStrin
         *count = 0;
         return true;
     }
-    // ORIGINAL-BUG: the trailing white space loop tests the first character (never blank here) instead of the last,
-    // so the end is never trimmed and the last part keeps its trailing white space.
-    const char *last = textEnd - 1;
-    while (last >= text && IsBlank(*first)) --last;
-    const std::string whole(first, last - first + 1);
+    // ORIGINAL-BUG: 0x1b1557's trailing white space loop tests the first character (never blank here) instead of the
+    // last, so it never runs: the end is never trimmed and the last part keeps its trailing white space. Ours keeps the
+    // result and drops the loop.
+    const std::string whole(first, textEnd);
 
     const uint32_t room = *count;
     *count = 0;

@@ -2,7 +2,6 @@
 
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
 #include "rz/cRZString.h"
 #include "rz/cRZVariant.h"
 #include "ts/EffectsTransform.h"
@@ -13,36 +12,10 @@
 #include <cstring>
 #include <new>
 
-// cTSEffectsResource (lane IT). The stream calls go through the streams' vtables (cIGZOStream: 7 SetUint16, 9 SetUint32,
-// 14 the C string; cIGZIStream: 7 GetUint16, 9 GetUint32, 15 the cRZString, 19 the metadata). Calls into code nobody has
-// replaced yet go through OriginalFunction (the status entries list them).
+// cTSEffectsResource (lane IT). Calls into code nobody has replaced yet go through OriginalFunction (the status entries list
+// them).
 
 namespace {
-
-void PutUint16(void *stream, uint16_t value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint16_t)>(stream, 7)(stream, value);
-}
-void PutUint32(void *stream, uint32_t value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t)>(stream, 9)(stream, value);
-}
-void PutText(void *stream, const char *text)
-{
-    VirtualSlot<bool(__thiscall *)(void *, const char *)>(stream, 14)(stream, text);
-}
-void GetUint16(void *stream, uint16_t *value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint16_t *)>(stream, 7)(stream, value);
-}
-void GetUint32(void *stream, uint32_t *value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t *)>(stream, 9)(stream, value);
-}
-void GetText(void *stream, cRZString *text)
-{
-    VirtualSlot<bool(__thiscall *)(void *, cRZString *)>(stream, 15)(stream, text);
-}
 
 // The text the reads go through (the original's is a function-local static shared by Read and 0xbd8a70; a string read that
 // fails leaves the previous text in it, which both keep).
@@ -151,146 +124,143 @@ void cTSEffectsResource::MergeInto(cTSEffectsCollection *target)
 
 namespace {
 
-fx::EffectsTransform &Placement(EffectComponent &component) { return *reinterpret_cast<fx::EffectsTransform *>(&component.mFlags20); }
-const fx::EffectsTransform &Placement(const EffectComponent &component)
-{
-    return *reinterpret_cast<const fx::EffectsTransform *>(&component.mFlags20);
-}
-
 // 0xbf9b00 (cdecl): a component; before version 3 (the stream's metadata, slot 20, its slot 74) the debug value and mask are
 // 16-bit. The rotation goes column by column (0x1a5910).
-void ReadComponent(void *stream, EffectComponent &component)
+void ReadComponent(cIGZIStream *stream, EffectComponent &component)
 {
-    // The metadata is a cRZVariant; its slot 74 (0x18ea60, pops nothing) returns the address of its value.
-    void *const metadata = VirtualSlot<void *(__thiscall *)(void *)>(stream, 20)(stream);
-    const uint16_t version = *VirtualSlot<const uint16_t *(__thiscall *)(void *)>(metadata, 74)(metadata);
+    // The metadata is a cRZVariant holding the resource's version.
+    const uint16_t version = *stream->GetOwner()->AsUint16Ref();
     ReadParticleText(stream, &component.mName);
     uint8_t type = 0;
     fxdesc::GetUint8(stream, &type);
     component.mType = type;
     uint32_t word = 0;
     fxdesc::GetUint32(stream, &word);
-    component.mWord1c = word & 0x3f;
-    fxdesc::GetUint8(stream, &component.mFlags20.mByte);
-    fx::EffectsTransform &placement = Placement(component);
+    component.mComponentFlags = word & 0x3f;
+    fxdesc::GetUint8(stream, &component.mPlacement.flags);
+    fx::EffectsTransform &placement = component.mPlacement;
     fxdesc::GetFloat(stream, &placement.scale);
     for (int column = 0; column < 3; ++column)
         for (int row = 0; row < 3; ++row) fxdesc::GetFloat(stream, &placement.m[row][column]);
-    fxdesc::GetVector3(stream, reinterpret_cast<fxdesc::Vector3 *>(&placement.translation));
-    fxdesc::GetUint8(stream, &component.mByte58);
-    fxdesc::GetUint8(stream, &component.mByte59);
-    for (int i = 0; i < 6; ++i) fxdesc::GetFloat(stream, reinterpret_cast<float *>(&component.mWords5c[i]));
+    auto translation = std::bit_cast<fxdesc::Vector3>(placement.translation);
+    fxdesc::GetVector3(stream, &translation);
+    placement.translation = std::bit_cast<fx::Vector3>(translation);
+    fxdesc::GetUint8(stream, &component.mMinDetail);
+    fxdesc::GetUint8(stream, &component.mMaxDetail);
+    for (int i = 0; i < 6; ++i) fxdesc::GetFloat(stream, &component.mBlend[i]);
     if (version < 3) {
         uint16_t half = 0;
         fxdesc::GetUint16(stream, &half);
-        component.mWords5c[6] = half;
+        component.mDebugValue = half;
         fxdesc::GetUint16(stream, &half);
-        component.mWords5c[7] = half;
+        component.mDebugMask = half;
     } else {
-        fxdesc::GetUint32(stream, &component.mWords5c[6]);
-        fxdesc::GetUint32(stream, &component.mWords5c[7]);
+        fxdesc::GetUint32(stream, &component.mDebugValue);
+        fxdesc::GetUint32(stream, &component.mDebugMask);
     }
-    fxdesc::GetUint16(stream, &component.mHalf7c);
-    fxdesc::GetUint16(stream, &component.mHalf7e);
-    fxdesc::GetFloat(stream, reinterpret_cast<float *>(&component.mWord80));
-    VirtualSlot<bool(__thiscall *)(void *, int32_t *)>(stream, 8)(stream, &component.mIndex);
+    fxdesc::GetUint16(stream, &component.mChoiceGroup);
+    fxdesc::GetUint16(stream, &component.mChoiceWeight);
+    fxdesc::GetFloat(stream, &component.mWeight);
+    stream->GetSint32(&component.mIndex);
 }
 
 // 0xbf9c60 (cdecl): the reverse, the two words always 32-bit (0x1a5950 the rotation).
-void WriteComponent(void *stream, const EffectComponent &component)
+void WriteComponent(cIGZOStream *stream, const EffectComponent &component)
 {
-    PutText(stream, component.mName.c_str());
+    stream->SetRZCharStr(component.mName.c_str());
     fxdesc::PutUint8(stream, static_cast<uint8_t>(component.mType));
-    PutUint32(stream, component.mWord1c);
-    fxdesc::PutUint8(stream, component.mFlags20.mByte);
-    const fx::EffectsTransform &placement = Placement(component);
+    stream->SetUint32(component.mComponentFlags);
+    fxdesc::PutUint8(stream, component.mPlacement.flags);
+    const fx::EffectsTransform &placement = component.mPlacement;
     fxdesc::PutFloat(stream, placement.scale);
     for (int column = 0; column < 3; ++column)
         for (int row = 0; row < 3; ++row) fxdesc::PutFloat(stream, placement.m[row][column]);
-    fxdesc::PutVector3(stream, reinterpret_cast<const fxdesc::Vector3 &>(placement.translation));
-    fxdesc::PutUint8(stream, component.mByte58);
-    fxdesc::PutUint8(stream, component.mByte59);
-    for (int i = 0; i < 6; ++i) fxdesc::PutFloat(stream, std::bit_cast<float>(component.mWords5c[i]));
-    PutUint32(stream, component.mWords5c[6]);
-    PutUint32(stream, component.mWords5c[7]);
-    PutUint16(stream, component.mHalf7c);
-    PutUint16(stream, component.mHalf7e);
-    fxdesc::PutFloat(stream, std::bit_cast<float>(component.mWord80));
-    VirtualSlot<bool(__thiscall *)(void *, int32_t)>(stream, 8)(stream, component.mIndex);
+    fxdesc::PutVector3(stream, std::bit_cast<fxdesc::Vector3>(placement.translation));
+    fxdesc::PutUint8(stream, component.mMinDetail);
+    fxdesc::PutUint8(stream, component.mMaxDetail);
+    for (int i = 0; i < 6; ++i) fxdesc::PutFloat(stream, component.mBlend[i]);
+    stream->SetUint32(component.mDebugValue);
+    stream->SetUint32(component.mDebugMask);
+    stream->SetUint16(component.mChoiceGroup);
+    stream->SetUint16(component.mChoiceWeight);
+    fxdesc::PutFloat(stream, component.mWeight);
+    stream->SetSint32(component.mIndex);
 }
 
 } // namespace
 
 // 0xbf9da0: the flags (17 bits), the variant, the first parameter (16-bit before version 3), two more, a vector pair, the
 // components, resized to their count.
-__declspec(noinline) void cTSEffectsResource::ReadEffect(void *stream, uint32_t version, EffectEntry *entry)
+__declspec(noinline) void cTSEffectsResource::ReadEffect(cIGZIStream *stream, uint32_t version, EffectEntry *entry)
 {
     uint32_t word = 0;
-    GetUint32(stream, &word);
+    stream->GetUint32(&word);
     entry->mFlags = word & 0x1ffff;
-    GetUint16(stream, &entry->mVariant);
+    stream->GetUint16(&entry->mVariant);
     if (static_cast<int32_t>(version) < 3) {
         uint16_t half = 0;
-        GetUint16(stream, &half);
+        stream->GetUint16(&half);
         entry->mParams[0] = half;
     } else {
-        GetUint32(stream, &entry->mParams[0]);
+        stream->GetUint32(&entry->mParams[0]);
     }
-    GetUint32(stream, &entry->mParams[1]);
-    GetUint32(stream, &entry->mParams[2]);
-    fxdesc::GetVector2(stream, reinterpret_cast<fxdesc::Vector2 *>(&entry->mParams[3]));
+    stream->GetUint32(&entry->mParams[1]);
+    stream->GetUint32(&entry->mParams[2]);
+    auto range = std::bit_cast<fxdesc::Vector2>(entry->GetDistanceRange());
+    fxdesc::GetVector2(stream, &range);
+    entry->SetDistanceRange({range.x, range.y});
     uint32_t count = 0;
-    GetUint32(stream, &count);
+    stream->GetUint32(&count);
     entry->mComponents.resize(count);
     for (uint32_t i = 0; i < count; ++i) ReadComponent(stream, entry->mComponents[i]);
 }
 
 // 0xbf9ee0: the reverse (the first parameter always 32-bit).
-__declspec(noinline) void cTSEffectsResource::WriteEffect(void *stream, const EffectEntry *entry)
+__declspec(noinline) void cTSEffectsResource::WriteEffect(cIGZOStream *stream, const EffectEntry *entry)
 {
-    PutUint32(stream, entry->mFlags);
-    PutUint16(stream, entry->mVariant);
-    PutUint32(stream, entry->mParams[0]);
-    PutUint32(stream, entry->mParams[1]);
-    PutUint32(stream, entry->mParams[2]);
-    fxdesc::PutVector2(stream, reinterpret_cast<const fxdesc::Vector2 &>(entry->mParams[3]));
+    stream->SetUint32(entry->mFlags);
+    stream->SetUint16(entry->mVariant);
+    stream->SetUint32(entry->mParams[0]);
+    stream->SetUint32(entry->mParams[1]);
+    stream->SetUint32(entry->mParams[2]);
+    fxdesc::PutVector2(stream, std::bit_cast<fxdesc::Vector2>(entry->GetDistanceRange()));
     const uint32_t count = static_cast<uint32_t>(entry->mComponents.size());
-    PutUint32(stream, count);
+    stream->SetUint32(count);
     for (uint32_t i = 0; i < count; ++i) WriteComponent(stream, entry->mComponents[i]);
 }
 
 // 0xbd41c0 (ret 4): version 0, the 13 description tables (count, then each description's slot 5); version 3, the effects
 // (0xbf9ee0 each); the name index in list order ending with "end" and -1; the aliases; version 0, the triggers.
-bool cTSEffectsResource::Write(void *stream)
+bool cTSEffectsResource::Write(cIGZOStream *stream)
 {
-    PutUint16(stream, 0);
+    stream->SetUint16(0);
     for (uint32_t t = 0; t < kTypeCount; ++t) {
         const std::vector<EffectDescriptionRef> &descriptions = mTables[t].mDescriptions;
-        PutUint32(stream, static_cast<uint32_t>(descriptions.size()));
+        stream->SetUint32(static_cast<uint32_t>(descriptions.size()));
         for (uint32_t i = 0; i < descriptions.size(); ++i) {
             cITSComponentDescription *description = descriptions[i].Get();
             description->Write(stream);
         }
     }
-    PutUint16(stream, 3);
-    PutUint32(stream, static_cast<uint32_t>(mEffects.size()));
+    stream->SetUint16(3);
+    stream->SetUint32(static_cast<uint32_t>(mEffects.size()));
     for (uint32_t i = 0; i < mEffects.size(); ++i)
         WriteEffect(stream, &mEffects[i]);
     for (auto it = mEffectsByName.begin(); it != mEffectsByName.end(); ++it) {
-        PutText(stream, it->first.c_str());
-        PutUint32(stream, it->second);
+        stream->SetRZCharStr(it->first.c_str());
+        stream->SetUint32(it->second);
     }
-    PutText(stream, "end");
-    PutUint32(stream, 0xffffffffu);
-    PutUint32(stream, static_cast<uint32_t>(mMessageAliases.size()));
+    stream->SetRZCharStr("end");
+    stream->SetUint32(0xffffffffu);
+    stream->SetUint32(static_cast<uint32_t>(mMessageAliases.size()));
     for (uint32_t i = 0; i < mMessageAliases.size(); ++i) {
         const EffectMessageAlias &alias = mMessageAliases[i];
-        PutText(stream, alias.mEffect.c_str());
-        PutUint32(stream, alias.mFirst);
-        PutUint32(stream, alias.mSecond);
+        stream->SetRZCharStr(alias.mEffect.c_str());
+        stream->SetUint32(alias.mFirst);
+        stream->SetUint32(alias.mSecond);
     }
-    PutUint16(stream, 0);
-    PutUint32(stream, static_cast<uint32_t>(mMessageTriggers.size()));
+    stream->SetUint16(0);
+    stream->SetUint32(static_cast<uint32_t>(mMessageTriggers.size()));
     for (uint32_t i = 0; i < mMessageTriggers.size(); ++i) WriteEffectTrigger(stream, &mMessageTriggers[i]);
     return true;
 }
@@ -299,15 +269,15 @@ bool cTSEffectsResource::Write(void *stream)
 // to its count and every entry replaced by a new description of the table's type that reads itself (slot 4); the second
 // version goes to the stream as its metadata (a cRZVariant of it); the effects are read by 0xbf9da0 with it; the name index
 // is read until "end" with -1 (entries added to the map); the aliases; the third version is the triggers'.
-bool cTSEffectsResource::Read(void *stream)
+bool cTSEffectsResource::Read(cIGZIStream *stream)
 {
     uint16_t version = 0;
-    GetUint16(stream, &version);
+    stream->GetUint16(&version);
     if (version != 0) return false;
     for (uint32_t t = 0; t < kTypeCount; ++t) {
         std::vector<EffectDescriptionRef> &descriptions = mTables[t].mDescriptions;
         uint32_t count = 0;
-        GetUint32(stream, &count);
+        stream->GetUint32(&count);
         descriptions.resize(count);
         for (uint32_t i = 0; i < descriptions.size(); ++i) {
             cITSComponentDescription *created = CreateDescription(t);
@@ -316,37 +286,35 @@ bool cTSEffectsResource::Read(void *stream)
             description->Read(stream);
         }
     }
-    GetUint16(stream, &version);
-    void *metadata = ::operator new(0x14);
-    if (metadata) metadata = static_cast<cIGZVariant *>(::new (metadata) cRZVariant(version));
-    VirtualSlot<void(__thiscall *)(void *, void *)>(stream, 19)(stream, metadata);
+    stream->GetUint16(&version);
+    stream->SetOwner(new cRZVariant(version)); // the version the components read back
     uint32_t count = 0;
-    GetUint32(stream, &count);
+    stream->GetUint32(&count);
     mEffects.resize(count);
     for (uint32_t i = 0; i < mEffects.size(); ++i)
         ReadEffect(stream, version, &mEffects[i]);
     for (;;) {
         cRZString &text = ReadBuffer();
-        GetText(stream, &text);
+        stream->GetGZStr(&text);
         std::string name(text.mString);
         uint32_t index = 0;
-        GetUint32(stream, &index);
+        stream->GetUint32(&index);
         if (name == "end" && index == 0xffffffffu) break;
         const std::pair<std::string, uint32_t> entry(name, index);
         mEffectsByName.emplace(entry);
     }
-    GetUint32(stream, &count);
+    stream->GetUint32(&count);
     mMessageAliases.resize(count);
     for (uint32_t i = 0; i < mMessageAliases.size(); ++i) {
         EffectMessageAlias &alias = mMessageAliases[i];
         cRZString &text = ReadBuffer();
-        GetText(stream, &text);
+        stream->GetGZStr(&text);
         if (&alias.mEffect != &text.mString) alias.mEffect.assign(text.mString.c_str(), text.mString.size());
-        GetUint32(stream, &alias.mFirst);
-        GetUint32(stream, &alias.mSecond);
+        stream->GetUint32(&alias.mFirst);
+        stream->GetUint32(&alias.mSecond);
     }
-    GetUint16(stream, &version);
-    GetUint32(stream, &count);
+    stream->GetUint16(&version);
+    stream->GetUint32(&count);
     mMessageTriggers.resize(count);
     for (uint32_t i = 0; i < mMessageTriggers.size(); ++i) ReadEffectTrigger(stream, version, &mMessageTriggers[i]);
     return true;
@@ -361,18 +329,18 @@ uint32_t cTSEffectsResource::GetClassId()
 // ---- the trigger serializers ----
 
 // 0xbd8dc0 (cdecl)
-void WriteEffectTrigger(void *stream, const EffectMessageTrigger *trigger)
+void WriteEffectTrigger(cIGZOStream *stream, const EffectMessageTrigger *trigger)
 {
-    PutUint32(stream, trigger->mMessage);
-    PutText(stream, trigger->mEffect.c_str());
+    stream->SetUint32(trigger->mMessage);
+    stream->SetRZCharStr(trigger->mEffect.c_str());
 }
 
 // 0xbd8a70 (cdecl)
-void ReadEffectTrigger(void *stream, uint32_t, EffectMessageTrigger *trigger)
+void ReadEffectTrigger(cIGZIStream *stream, uint32_t, EffectMessageTrigger *trigger)
 {
-    GetUint32(stream, &trigger->mMessage);
+    stream->GetUint32(&trigger->mMessage);
     cRZString &text = ReadBuffer();
-    GetText(stream, &text);
+    stream->GetGZStr(&text);
     if (&trigger->mEffect != &text.mString) trigger->mEffect.assign(text.mString.c_str(), text.mString.size());
 }
 
@@ -391,23 +359,9 @@ void __fastcall Adapters::Destruct(Self *self, void *)
     self->Res::~Res();
 }
 
-Res *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
-{
-    self->Res::~Res();
-    if (flags & 1) ::operator delete(self, sizeof(Res));
-    return self;
-}
-
 #define IT_ADAPT(ret, name, params, args)                                                                                   \
     ret __fastcall Adapters::name params { [[msvc::forceinline_calls]] return self->Res::name args; }
 
-IT_ADAPT(bool, QueryInterface, (Self * self, void *, uint32_t riid, void **out), (riid, out))
-IT_ADAPT(uint32_t, AddRef, (Self * self, void *), ())
-IT_ADAPT(uint32_t, Release, (Self * self, void *), ())
 IT_ADAPT(void, SetName, (Self * self, void *, const char *name), (name))
-IT_ADAPT(const char *, GetName, (Self * self, void *), ())
-IT_ADAPT(void, MergeInto, (Self * self, void *, cTSEffectsCollection *target), (target))
-IT_ADAPT(bool, Write, (Self * self, void *, void *stream), (stream))
-IT_ADAPT(bool, Read, (Self * self, void *, void *stream), (stream))
 IT_ADAPT(uint32_t, GetClassId, (Self * self, void *), ())
 #undef IT_ADAPT

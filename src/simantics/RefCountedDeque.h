@@ -31,9 +31,28 @@ public:
     // The address of element `index` (std::deque::at: the game's 0x524900 is the toolchain's instantiation, so it is not
     // hooked); an index at or past the end raises the deque's range error.
     void **At(uint32_t index);
+    void *const *At(uint32_t index) const { return &mItems.at(index); }
 
-    // The first element, without a range check (an empty deque reads the block the offset points at).
+    // The first element, without a range check: must not be called on an empty deque (the game's inline read takes
+    // whatever the block the offset points at holds).
     void *Front() const { return mItems.front(); }
+    // The last element, without a range check: must not be called on an empty deque.
+    void *Back() const { return mItems.back(); }
+
+    // pop_back, as the game writes it out inline (cTSPerson's cTSTreeSim slot 9): releases the back element (null is
+    // skipped) and then removes it; the offset restarts at 0 when the deque becomes empty. Must not be called on an
+    // empty deque.
+    void PopBack() noexcept;
+
+    // push_front of a counted copy of `item`, as cITSPerson slot 122 (0x512120) writes it out inline.
+    void PushFront(void *item);
+
+    // erase from element `index` to the end (the toolchain's erase, 0x524a70, pops them from the back). The storage stays.
+    void TruncateFrom(uint32_t index) noexcept;
+
+    // Copy assignment (the toolchain's _Assign_range, 0x50d180): takes the elements of `other`, counted, in place of its
+    // own, and keeps the storage it has. `other` must be another deque.
+    void Assign(const RefCountedDeque &other);
 
 private:
     std::deque<void *> mItems;

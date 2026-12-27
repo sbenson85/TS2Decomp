@@ -19,7 +19,7 @@ const HookSpec kHooks[] = {
     {"CompareScoreRecords", 0x512db0, 32, 0x8ace4730, reinterpret_cast<void *>(&CompareScoreRecords)},
     {"cTSPerson_ChooseAction", 0x5150d0, 32, 0x299690b9, MemberAddress(&PrimPersonObject::ChooseAction)},
     {"cTSPerson_CheckInteraction", 0x515c80, 32, 0x0df2cbd2, MemberAddress(&PrimPersonObject::CheckInteraction)},
-    {"cEdithObjectTestSim_vf4_SetPerson", 0x4510b0, 32, 0xccae4e21, MemberAddress(&cEdithObjectTestSim::SetPerson)},
+    {"cEdithObjectTestSim_vf4_SetPerson", 0x4510b0, 32, 0xccae4e21, reinterpret_cast<void *>(&cEdithObjectTestSimAdapters::SetPerson)},
     {"SetActionStringShown", 0x4529b0, 10, 0x9d7c1add, reinterpret_cast<void *>(&SetActionStringShown)},
     {"WasActionStringShown", 0x452690, 6, 0x79d6f17f, reinterpret_cast<void *>(&WasActionStringShown)},
     {"cTSPerson_ScoreInteraction", 0x516160, 32, 0xfb55776b, MemberAddress(&PrimPersonObject::ScoreInteraction)},

@@ -30,8 +30,8 @@
 
 namespace {
 
-using Key = cGZPersistCacheStrategyBasic::Key;
-using KeyList = cGZPersistCacheStrategyBasic::KeyList;
+using Key = cGZPersistResourceKey;
+using KeyList = cIGZPersistResourceKeyList;
 constexpr uint32_t kCtor = 0x9b35f0;
 constexpr uint32_t kGameVTable = 0xe60148;
 
@@ -55,7 +55,7 @@ void Log(std::initializer_list<uint32_t> words)
     difftest::NotCounted bookkeeping;
     gLog.insert(gLog.end(), words);
 }
-void LogKey(const Key *k) { Log({k->mWords[0], k->mWords[1], k->mWords[2], k->mWords[3]}); }
+void LogKey(const Key *k) { Log({k->type, k->group, k->instance, k->resource}); }
 
 // ---- fakes ----
 struct Fake {
@@ -119,7 +119,7 @@ uint32_t __fastcall FilterAccepts(Fake *self, void *, const Key *key)
 {
     Log({0xb3, self->id});
     LogKey(key);
-    const bool yes = (key->mWords[0] + key->mWords[2] + self->salt) % 3 != 0;
+    const bool yes = (key->type + key->instance + self->salt) % 3 != 0;
     return yes ? 0x5a5a5a01u : 0x5a5a5a00u; // a bool in al, the high bytes junk
 }
 void __fastcall Unexpected(Fake *self, void *)
@@ -144,7 +144,7 @@ void ResetFakes(uint32_t seed)
 {
     for (unsigned i = 0; i < kResources; ++i) {
         gResources[i] = {gResourceVT, 0x100 + i, 50, 0, 0, {}, false};
-        gResources[i].key = {{0xdead0000 + i, 0, 0, 0}};
+        gResources[i].key = {0xdead0000 + i, 0, 0, 0};
     }
     for (unsigned i = 0; i < kFilters; ++i) gFilters[i] = {gFilterVT, 0x200 + i, 50, 0, seed + i, {}, false};
 }
@@ -189,10 +189,10 @@ Key MakeKey(std::mt19937 &rng)
     static const uint32_t kTypes[] = {0xac4f8687, 0x7ba3838c, 0x49596978, 0};
     static const uint32_t kInstances[] = {0, 1, 2, 3, 8, 9, 16, 0x80000001, 0xffffffff};
     Key k;
-    k.mWords[0] = kTypes[rng() % 4];
-    k.mWords[1] = rng() % 3 ? 0x7f000000 : rng() % 4;
-    k.mWords[2] = kInstances[rng() % 9];
-    k.mWords[3] = rng() % 4 ? 0 : rng() % 3;
+    k.type = kTypes[rng() % 4];
+    k.group = rng() % 3 ? 0x7f000000 : rng() % 4;
+    k.instance = kInstances[rng() % 9];
+    k.resource = rng() % 4 ? 0 : rng() % 3;
     return k;
 }
 
@@ -325,7 +325,7 @@ std::vector<uint32_t> RunSide(void *(*build)(difftest::Context &), difftest::Con
             }
             if (keys && rng() % 3 == 0) keys->push_back(*key()); // appended to, not cleared
             const uint32_t r = op == 12 ? Call<uint32_t>(object, 12, keys, FilterArg(rng))
-                                        : Call<uint32_t>(object, 13, keys, pool[rng() % pool.size()].mWords[0]);
+                                        : Call<uint32_t>(object, 13, keys, pool[rng() % pool.size()].type);
             Log({r});
             if (keys) {
                 LogKeys(*keys);

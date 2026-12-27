@@ -30,22 +30,29 @@ void Note(const char *what, uint32_t a = 0, uint32_t b = 0)
     gLog += buf;
 }
 
-struct FakePart : cIShaderPart {
+// An address as whatever interface a pass member holds it as.
+struct AnyPtr {
+    uintptr_t v;
+    template <class T> operator T *() const { return reinterpret_cast<T *>(v); }
+};
+AnyPtr Any(const void *p) { return AnyPtr{reinterpret_cast<uintptr_t>(p)}; }
+
+struct FakePart {
     uint32_t id = 0;
-    void Slot0() override { Note("s0", id); }
-    void AddRef() override { Note("addref", id); }
-    void Release() override { Note("release", id); }
-    void Reset() override { Note("reset", id); }
-    void Slot4() override { Note("s4", id); }
-    void Slot5() override { Note("s5", id); }
-    void Slot6() override { Note("s6", id); }
-    void Slot7() override { Note("s7", id); }
-    ShaderFrame *MapFrame(ShaderFrame *, ShaderRenderCtx *) override { Note("s8", id); return nullptr; }
-    const uint32_t *Slot9(void *, const void *) override { Note("s9", id); return nullptr; }
-    void Slot10() override { Note("s10", id); }
-    void Apply(ShaderRenderCtx *, ShaderFrame *) override { Note("s11", id); }
-    void Slot12(void *, const void *) override { Note("s12", id); }
-    void EndState(void *) override { Note("endstate", id); }
+    virtual void Slot0() { Note("s0", id); }
+    virtual void AddRef() { Note("addref", id); }
+    virtual void Release() { Note("release", id); }
+    virtual void Reset() { Note("reset", id); }
+    virtual void Slot4() { Note("s4", id); }
+    virtual void Slot5() { Note("s5", id); }
+    virtual void Slot6() { Note("s6", id); }
+    virtual void Slot7() { Note("s7", id); }
+    virtual ShaderFrame *MapFrame(ShaderFrame *, cGeometryRenderContext *) { Note("s8", id); return nullptr; }
+    virtual const uint32_t *Slot9(void *, const void *) { Note("s9", id); return nullptr; }
+    virtual void Slot10() { Note("s10", id); }
+    virtual void Apply(cGeometryRenderContext *, ShaderFrame *) { Note("s11", id); }
+    virtual void Slot12(void *, const void *) { Note("s12", id); }
+    virtual void EndState(cGeometryRenderContext *) { Note("endstate", id); }
 };
 
 FakePart gParts[5];
@@ -98,32 +105,32 @@ void HeapVec(ShaderPartVec &v, std::mt19937 &rng)
     }
     const uint32_t n = rng() % 4;
     const uint32_t cap = k == 5 ? 1024 + (rng() % 3) * 4 : n + 1 + rng() % 3;
-    auto **first = static_cast<cIShaderPart **>(NewBlock(cap * sizeof(void *)));
-    for (uint32_t i = 0; i < n; ++i) first[i] = &gParts[rng() % 4];
+    auto **first = static_cast<cIShaderComponent **>(NewBlock(cap * sizeof(void *)));
+    for (uint32_t i = 0; i < n; ++i) first[i] = Any(&gParts[rng() % 4]);
     v.mBegin = first;
     v.mEnd = first + n;
     v.mCap = first + cap;
 }
 
-cIShaderPart *Pick(std::mt19937 &rng) { return rng() % 5 == 4 ? nullptr : &gParts[rng() % 4]; }
+AnyPtr Pick(std::mt19937 &rng) { return Any(rng() % 5 == 4 ? nullptr : &gParts[rng() % 4]); }
 
 void HeapPass(std::mt19937 &rng, ShaderPass &p)
 {
     for (uint32_t i = 0; i < sizeof(p); ++i) reinterpret_cast<uint8_t *>(&p)[i] = uint8_t(rng());
     p.mApply = nullptr;
-    p.mB4 = rng() % 3;
-    p.mP8 = Pick(rng);
-    p.mPc = Pick(rng);
-    p.mP10 = Pick(rng);
-    p.mP20 = Pick(rng);
-    p.mP48 = Pick(rng);
-    p.mP4c = Pick(rng);
-    p.mP50 = Pick(rng);
-    p.mP54 = Pick(rng);
-    HeapVec(p.mV14, rng);
-    HeapVec(p.mV24, rng);
-    HeapVec(p.mV30, rng);
-    HeapVec(p.mV58, rng);
+    p.mAlwaysApplyStateBlock = rng() % 3;
+    p.mStrategy = Pick(rng);
+    p.mPreprocessProgram = Pick(rng);
+    p.mPreprocessDeclaration = Pick(rng);
+    p.mStateBlock = Pick(rng);
+    p.mDeclaration = Pick(rng);
+    p.mHardwareDeclaration = Pick(rng);
+    p.mVertexProgram = Pick(rng);
+    p.mPixelProgram = Pick(rng);
+    HeapVec(p.mPreprocessControllers, rng);
+    HeapVec(p.mDynamicControllers, rng);
+    HeapVec(p.mEndStateControllers, rng);
+    HeapVec(p.mControllers, rng);
     const bool handles = rng() % 3 != 0;
     for (uint32_t &h : p.mHandles) h = (handles && rng() % 3 == 0) ? 1 + rng() % 50 : 0xffffffffu;
 }
@@ -162,16 +169,16 @@ void SnapPass(std::string &o, const ShaderPass &p)
 {
     ShaderPass c;
     std::memcpy(&c, &p, sizeof(c));
-    std::memset(&c.mV14, 0, sizeof(c.mV14));
-    std::memset(&c.mV24, 0, sizeof(c.mV24));
-    std::memset(&c.mV30, 0, sizeof(c.mV30));
-    std::memset(&c.mV58, 0, sizeof(c.mV58));
-    c.mPad3f = 0;
+    std::memset(&c.mPreprocessControllers, 0, sizeof(c.mPreprocessControllers));
+    std::memset(&c.mDynamicControllers, 0, sizeof(c.mDynamicControllers));
+    std::memset(&c.mEndStateControllers, 0, sizeof(c.mEndStateControllers));
+    std::memset(&c.mControllers, 0, sizeof(c.mControllers));
+    reinterpret_cast<uint8_t *>(&c)[0x3f] = 0;
     SnapBytes(o, &c, sizeof(c));
-    SnapVec(o, p.mV14);
-    SnapVec(o, p.mV24);
-    SnapVec(o, p.mV30);
-    SnapVec(o, p.mV58);
+    SnapVec(o, p.mPreprocessControllers);
+    SnapVec(o, p.mDynamicControllers);
+    SnapVec(o, p.mEndStateControllers);
+    SnapVec(o, p.mControllers);
 }
 
 std::string SnapPassVec(const cShader::PassVec &v)
@@ -206,7 +213,7 @@ DIFF_TEST(SG_ShaderPassFillDefault, 0xaa47f0)
         auto *a = reinterpret_cast<ShaderPass *>(bufA) + start;
         auto *b = reinterpret_cast<ShaderPass *>(bufB) + start;
         ShaderPass *x = original(a, count, &vec);
-        ShaderPass *y = cShader::PassVec::FillDefault(b, count, &vec);
+        ShaderPass *y = cShader::PassVec::FillDefault(b, count);
         ++ctx.cases;
         filled += count != 0;
         if (x - a != y - b || std::memcmp(bufA, bufB, sizeof(bufA)) != 0)
@@ -246,7 +253,7 @@ DIFF_TEST(SG_ShaderPassReallocate, 0xaa45e0)
         const std::string logA = gLog;
         gLog.clear();
         difftest::AllocationCounter countB;
-        b.Reallocate(size, &scratch);
+        b.Reallocate(size);
         countB.Stop();
         ++ctx.cases;
         const std::string sa = SnapPassVec(a), sb = SnapPassVec(b);

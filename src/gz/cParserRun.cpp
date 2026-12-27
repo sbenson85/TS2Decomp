@@ -5,11 +5,13 @@
 #include "gz/cBaseParser.h"
 
 #include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
+#include "gz/cICommand.h"
+#include "gz/cIGZString.h"
+#include "gz/ParserFunctions.h"
 #include "gz/cParserTexts.h"
+#include "gz/cIGZOStream.h"
 #include "rz/DirectoryScan.h"
 #include "rz/cRZFileName.h"
 
@@ -33,22 +35,13 @@ constexpr const char *kUnknownErrorInCommand = ts2_rva_e7f2f4; // "%s (unknown e
 // The blanks of the game's character table (0xe7d528, bit 1): tab, line feed, carriage return and space.
 inline bool IsBlank(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
-using VoidFn = void(__thiscall *)(void *);
-using MetaAcceptsFn = bool(__thiscall *)(void *, cRZString *, uint32_t);   // meta block slot 10 (ret 8)
-using ExpandFn = void(__thiscall *)(void *, cRZString *, uint32_t);        // face slot 29 (ret 8)
-using CommandLevelFn = int32_t(__thiscall *)(void *);                      // command slot 8
-using CommandExecuteFn = void(__thiscall *)(void *, cIArguments *);        // command slot 4 (ret 4)
-using CommandChecksSwitchesFn = bool(__thiscall *)(void *);                // command slot 7 (al)
-using ErrorTextFn = const char *(__thiscall *)(const void *);              // cIGZExceptionBase slot 0
-using SprintfFn = cRZString *(__cdecl *)(void *, const char *, const char *, const char *); // cRZString slot 31
-
 } // namespace
 
 bool cBaseParser::AppendUncommented(const char *text, std::string *out)
 {
     const char *begin = text;
     const char *end = text + std::strlen(text);
-    if (mFieldF4 == 0) {
+    if (mCommentDepth == 0) {
         while (begin < end && IsBlank(*begin)) ++begin;
         if (begin < end)
             while (IsBlank(end[-1])) {
@@ -66,66 +59,67 @@ bool cBaseParser::AppendUncommented(const char *text, std::string *out)
                 if (*next == '<') {
                     // Only the text before the outermost "#<" is kept (`begin` stays: the text after a "#<" inside a
                     // comment is not).
-                    if (mFieldF4 == 0 && begin < hash) out->append(begin, hash - begin);
-                    ++mFieldF4;
+                    if (mCommentDepth == 0 && begin < hash) out->append(begin, hash - begin);
+                    ++mCommentDepth;
                 } else {
-                    if (mFieldF4 == 0) ThrowFormatted(kHashCloseWithoutOpen);
-                    if (--mFieldF4 == 0) begin = next = hash + 2;
+                    if (mCommentDepth == 0) throw cError(kHashCloseWithoutOpen);
+                    if (--mCommentDepth == 0) begin = next = hash + 2;
                 }
                 hash = static_cast<const char *>(std::memchr(next, '#', end - next));
                 continue;
             }
         }
         // A plain '#' (or the end): the rest is a comment.
-        if (mFieldF4 == 0 && stop != begin) out->append(begin, stop - begin);
+        if (mCommentDepth == 0 && stop != begin) out->append(begin, stop - begin);
         return out->size() != 0;
     }
 }
 
 void cBaseParser::RunLine(const char *text)
 {
-    mFieldE4 = static_cast<uint32_t>(-1);
+    mCommandDepth = static_cast<uint32_t>(-1);
     // Both handlers end the same way: the blocks reset, then a cError naming the line. ORIGINAL-BUG: the message is the
     // new error's format string (a '%' in the line or the error's text is read as a conversion again).
     auto rethrow = [&](const char *format, const cIGZExceptionBase *error) {
-        VirtualCall<VoidFn, 10>(ParserFace()); // ResetBlocks
-        const char *message = VirtualCall<ErrorTextFn, 0>(error);
-        VirtualCall<SprintfFn, 31>(&mText, format, message, text);
-        ThrowFormatted(mText.mString.c_str());
+        ResetBlocks();
+        const char *message = error->GetText();
+        mText.AsInterface()->Sprintf(format, message, text);
+        throw cError(mText.mString.c_str());
     };
     try {
-        if (mList1A4.empty()) {
+        if (mSpareLines.empty()) {
             ListItem spare;
-            mList1A4.push_back(spare);
+            mSpareLines.push_back(spare);
         }
-        mList19C.splice(mList19C.begin(), mList1A4, mList1A4.begin());
-        const auto node = mList19C.begin();
+        mRunningLines.splice(mRunningLines.begin(), mSpareLines, mSpareLines.begin());
+        const auto node = mRunningLines.begin();
         ListItem &item = *node;
         try {
             item.text.mString.clear();
-            if (mPendingCalls.first == mPendingCalls.last) AppendUncommented(text, &item.text.mString);
+            if (mPendingCalls.empty()) AppendUncommented(text, &item.text.mString);
             else item.text.mString.assign(text); // inside a call being recorded: kept as it is
             if (!item.text.mString.empty() &&
-                (mMetaBlocks.empty() || VirtualCall<MetaAcceptsFn, 10>(mMetaBlocks.back(), &item.text, mConditions.back().active))) {
-                VirtualCall<ExpandFn, 29>(ParserFace(), &item.text, 1u);
+                (mMetaBlocks.empty() ||
+                 static_cast<cIMetaCommand *>(mMetaBlocks.back())->HandleLine(item.text.AsInterface(), mConditions.back().active))) {
+                ExpandVariables(item.text.AsInterface(), true);
                 cArguments &arguments = item.arguments;
                 arguments.Parse(item.text.mString.c_str(), 1, mCaseSensitive);
                 if (arguments.Count() != 0) {
                     const int32_t length = arguments.ArgumentLength(0);
                     const char *name = arguments.Argument(0);
-                    void *command = reinterpret_cast<cParserState *>(this)->FindCommand(name, static_cast<uint32_t>(length));
+                    cICommand *command = FindCommand(name, static_cast<uint32_t>(length));
                     ThrowIfNull(command, kUnknownCommand);
                     const int32_t depth = static_cast<int32_t>(mConditions.size());
-                    mFieldE4 = static_cast<uint32_t>(depth + VirtualCall<CommandLevelFn, 8>(command));
-                    VirtualCall<CommandExecuteFn, 4>(command, &arguments);
-                    if (VirtualCall<CommandChecksSwitchesFn, 7>(command)) arguments.CheckSwitchesUsed();
+                    mCommandDepth = static_cast<uint32_t>(depth + static_cast<int32_t>(command->GetLevelOffset()));
+                    command->Execute(&arguments);
+                    if (command->ChecksSwitches()) arguments.CheckSwitchesUsed();
                 }
             }
         } catch (...) {
-            mList1A4.splice(mList1A4.begin(), mList19C, node);
+            mSpareLines.splice(mSpareLines.begin(), mRunningLines, node);
             throw;
         }
-        mList1A4.splice(mList1A4.begin(), mList19C, node);
+        mSpareLines.splice(mSpareLines.begin(), mRunningLines, node);
     } catch (const cError &error) {
         rethrow(kErrorInCommand, &error);
     } catch (const cIGZExceptionBase &error) {
@@ -144,16 +138,6 @@ constexpr const char *kQuote = ts2_rva_dddf9c;            // "'"
 constexpr const char *kQuoteEquals = ts2_rva_e7eb00;      // "' = '"
 constexpr const char *kQuoteLine = ts2_rva_d9f86c;        // "'\n"
 
-using RunLineFn = void(__thiscall *)(void *, const char *);                          // face slot 15 (ret 4)
-using RunTextFn = void(__thiscall *)(void *, char *, uint32_t, const char *);        // face slot 14 (ret 0xc)
-using ResolvePathFn = void(__thiscall *)(void *, const char *, const char *, cRZString *); // source slot 6
-using AcceptsPathFn = bool(__thiscall *)(void *, const char *);                      // source slot 3 (al)
-using FileData = std::vector<char, GZServiceAllocator<char>>;
-using ReadFileFn = bool(__thiscall *)(void *, const char *, FileData *);             // source slot 5 (al)
-using Sprintf1Fn = cRZString *(__cdecl *)(void *, const char *, const char *);       // cRZString slot 31
-using WriteTextFn = void(__thiscall *)(void *, const char *);                        // output slot 14
-using RegisterFn = void(__thiscall *)(void *, void *);                               // face slots 4 and 7
-using SetOutputFn = void(__thiscall *)(void *, void *);                              // face slot 24
 
 // A cRZString local, built and destroyed by the game's bodies (Construct / Destruct) as the original's are.
 struct LocalString {
@@ -174,18 +158,6 @@ constexpr const char *kErrorsParsingFiles = ts2_rva_e7f1d0; // "Errors parsing f
 constexpr const char *kNewline = ts2_rva_d9e644;            // "\n"
 constexpr const char *kNewlineTab = ts2_rva_df7240;         // "\n\t"
 constexpr const char *kUnknownException = ts2_rva_e7f1e8;   // "\n\tUnknown exception"
-using RunFileFn = void(__thiscall *)(void *, const char *, uint32_t);   // face slot 12 (ret 8)
-
-// A cRZFileName local (the game's constructor and destructor bodies).
-struct LocalFileName {
-    union {
-        cRZFileName value;
-    };
-    explicit LocalFileName(const cRZString *path) { value.Construct(path); }
-    ~LocalFileName() { value.Destruct(); }
-    LocalFileName(const LocalFileName &) = delete;
-    LocalFileName &operator=(const LocalFileName &) = delete;
-};
 
 // A directory scan on the stack (our ::DirectoryScan, src/rz/DirectoryScan.h; lane LY switched it from the original
 // callees): built for a directory, it finds the entries matching a name pattern; the matches are then listed by name,
@@ -209,68 +181,6 @@ public:
 private:
     alignas(::DirectoryScan) unsigned char mRaw[sizeof(::DirectoryScan)];
     ::DirectoryScan *mScan;
-};
-
-// The built-in commands slot 0 registers, in its order: the object's size, which base constructor builds it, and
-// the class's vtable (an owned static, CommandParserTables.h: the game's in the hooked game, ours in an image-free program).
-enum class Base : uint8_t { kCommand, kBlock, kMeta };
-struct BuiltIn {
-    uint32_t size;
-    Base base;
-    const OwnedVTable *vtable;
-};
-const BuiltIn kBuiltIns[] = {
-    {0x10, Base::kCommand, &ts2_rva_e7dc6c}, // cIncludeCommand
-    {0x10, Base::kCommand, &ts2_rva_e7dcbc}, // cSincludeCommand
-    {0x10, Base::kCommand, &ts2_rva_e7dd38}, // cWildIncludeCommand
-    {0x10, Base::kCommand, &ts2_rva_e7dde8}, // cEndCommand
-    {0x10, Base::kCommand, &ts2_rva_e7de38}, // cIgnoreErrorsCommand
-    {0x10, Base::kCommand, &ts2_rva_e7dea0}, // cListCommandsCommand
-    {0x10, Base::kCommand, &ts2_rva_e7df1c}, // cEvalCommand
-    {0x10, Base::kCommand, &ts2_rva_e7df78}, // cAssertCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e004}, // cSetCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e054}, // cSetECommand
-    {0x10, Base::kCommand, &ts2_rva_e7e0e0}, // cSetBCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e13c}, // cSetICommand
-    {0x10, Base::kCommand, &ts2_rva_e7e1b0}, // cSetFCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e230}, // cSetCCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e294}, // cSetV2Command
-    {0x10, Base::kCommand, &ts2_rva_e7e304}, // cSetV3Command
-    {0x10, Base::kCommand, &ts2_rva_e7e378}, // cSetV4Command
-    {0x44, Base::kBlock, &ts2_rva_e7e3e0},   // cNamespaceCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e444}, // cPurgeCommand
-    {0x0c, Base::kMeta, &ts2_rva_e7e4d0},    // cIfCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e540}, // cElseIfCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e5d4}, // cElseCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e658}, // cEndIfCommand
-    {0x0c, Base::kMeta, &ts2_rva_e7e6c8},    // cDefineCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e748}, // cEndDefCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e7bc}, // cUndefineCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e850}, // cCreateCommand
-    {0x10, Base::kCommand, &ts2_rva_e7e980}, // cArrayCreateCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ea90}, // cDumpParserStateCommand
-    {0x10, Base::kCommand, &ts2_rva_e7eb20}, // cDebugParserCommand
-    {0x10, Base::kCommand, &ts2_rva_e7eba8}, // cShowArgumentsCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ec18}, // cDebuggerBreakCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ec70}, // cVersionCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ea04}, // cTraceCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ea4c}, // cLogCommand
-    {0x10, Base::kCommand, &ts2_rva_e7ed78}, // cAliasCommand
-};
-
-// The evaluator functions slot 0 registers (cFunctionT<cBaseParser>, 0x10 bytes): the class's two vtables.
-const OwnedVTable *const kFunctionTFaceVTable = &ts2_rva_e7eefc; // cFunctionT<cBaseParser>'s face vtable, written in between
-struct BuiltInFunction {
-    const OwnedVTable *vtable;
-    const OwnedVTable *faceVTable;
-};
-const BuiltInFunction kBuiltInFunctions[] = {
-    {&ts2_rva_e7ef1c, &ts2_rva_e7ef28}, // cVarExistsFunction
-    {&ts2_rva_e7ef90, &ts2_rva_e7ef9c}, // cDefinitionExistsFunction
-    {&ts2_rva_e7f000, &ts2_rva_e7f00c}, // cCommandExistsFunction
-    {&ts2_rva_e7f068, &ts2_rva_e7f074}, // cMinVersionFunction
-    {&ts2_rva_e7f0dc, &ts2_rva_e7f0e8}, // cMaxVersionFunction
-    {&ts2_rva_e7f150, &ts2_rva_e7f15c}, // cMatchFunction
 };
 
 // Memory from operator new handed to a constructor body: freed again if the body throws.
@@ -310,55 +220,55 @@ void cBaseParser::RunText(char *text, uint32_t /*size*/, const char *fileName)
         }
         try {
             mLine = line;
-            VirtualCall<RunLineFn, 15>(ParserFace(), start);
+            RunLine(start);
         } catch (const cIGZExceptionBase &) {
-            if (!mField198) {
+            if (!mErrorPrefixed) {
                 LocalString prefix;
                 prefix.value.Sprintf(kLinePrefix, fileName, line);
                 mText.mString.insert(0, prefix.value.mString);
             }
-            if (!mFlagE8) {
-                mField198 = 1;
+            if (!mIgnoreErrors) {
+                mErrorPrefixed = 1;
                 // ORIGINAL-BUG: the text is the new cError's format string (a '%' in it is read as a conversion).
-                ThrowFormatted(mText.mString.c_str());
+                throw cError(mText.mString.c_str());
             }
         }
     }
-    if (mOpenBlocks.size() != openBlocks) ThrowFormatted(kUnbalancedBlock, fileName);
-    if (mMetaBlocks.size() != metaBlocks) ThrowFormatted(kUnbalancedMeta, fileName);
+    if (mOpenBlocks.size() != openBlocks) throw cError(kUnbalancedBlock, fileName);
+    if (mMetaBlocks.size() != metaBlocks) throw cError(kUnbalancedMeta, fileName);
     mFileName = saved;
 }
 
 void cBaseParser::RunFile(const char *path, uint32_t flags)
 {
     LocalString resolved(path);
-    if (flags & 1) VirtualCall<ResolvePathFn, 6>(mSource, path, mFileName.c_str(), &resolved.value);
-    if (!VirtualCall<AcceptsPathFn, 3>(mSource, resolved.value.mString.c_str())) {
-        VirtualCall<Sprintf1Fn, 31>(&mText, kPathNotSupported, path);
+    if (flags & 1) mSource->ResolvePath(path, mFileName.c_str(), resolved.value.AsInterface());
+    if (!mSource->AcceptsPath(resolved.value.mString.c_str())) {
+        mText.AsInterface()->Sprintf(kPathNotSupported, path);
         // ORIGINAL-BUG: the message is the new cError's format string (a '%' in the path is read as a conversion).
-        ThrowFormatted(mText.mString.c_str());
+        throw cError(mText.mString.c_str());
     }
     FileData data;
-    if (VirtualCall<ReadFileFn, 5>(mSource, resolved.value.mString.c_str(), &data))
-        VirtualCall<RunTextFn, 14>(ParserFace(), data.data(), static_cast<uint32_t>(data.size()) - 1, resolved.value.mString.c_str());
+    if (mSource->ReadFile(resolved.value.mString.c_str(), &data))
+        RunText(data.data(), static_cast<uint32_t>(data.size()) - 1, resolved.value.mString.c_str());
     else if (!(flags & 2))
-        ThrowFormatted(kFileNotFound);
+        throw cError(kFileNotFound);
 }
 
 void cBaseParser::RunFiles(const char *pattern, uint32_t flags)
 {
     LocalString resolved(pattern);
-    if (flags & 1) VirtualCall<ResolvePathFn, 6>(mSource, pattern, mFileName.c_str(), &resolved.value);
+    if (flags & 1) mSource->ResolvePath(pattern, mFileName.c_str(), resolved.value.AsInterface());
     flags &= ~1u;
-    LocalFileName fileName(&resolved.value);
-    LocalString directory(std::in_place, [&](cRZString *out) { fileName.value.GetDrivePath(out); });
-    FileScan files(&fileName.value);
+    cRZFileName fileName(resolved.value);
+    LocalString directory(std::in_place, [&](cRZString *out) { fileName.GetDrivePath(out); });
+    FileScan files(&fileName);
     dscan::PathList list;
     {
         // The name and extension (0x1c8804: Assemble(0xc), then a copy of the assembled path).
         LocalString spec(std::in_place, [&](cRZString *out) {
-            fileName.value.Assemble(0xc);
-            out->Construct(fileName.value.mFull, 0, 0xFFFFFFFF);
+            fileName.Assemble(0xc);
+            out->Construct(fileName.mFull, 0, 0xFFFFFFFF);
         });
         files.Find(&spec.value);
     }
@@ -377,46 +287,72 @@ void cBaseParser::RunFiles(const char *pattern, uint32_t flags)
         if (fullPaths) item.value.mString = node.s.mString;
         else item.value.mString = directory.value.mString + node.s.mString;
         try {
-            VirtualCall<RunFileFn, 12>(ParserFace(), item.value.mString.c_str(), flags);
+            RunFile(item.value.mString.c_str(), flags);
         } catch (const cIGZExceptionBase &error) {
             // The original has a cError handler and a cIGZExceptionBase one doing the same (cError is one).
             noteFailure(item.value.mString);
             errors.value.mString.append(kNewlineTab);
-            errors.value.mString.append(VirtualCall<ErrorTextFn, 0>(&error));
+            errors.value.mString.append(error.GetText());
         } catch (...) {
             noteFailure(item.value.mString);
             errors.value.mString.append(kUnknownException);
         }
     }
     // ORIGINAL-BUG: the collected text is the new cError's format string (a '%' in a path or message is a conversion).
-    if (!errors.value.mString.empty()) ThrowFormatted(errors.value.mString.c_str());
+    if (!errors.value.mString.empty()) throw cError(errors.value.mString.c_str());
 }
 
 bool cBaseParser::Initialise(uint8_t caseSensitive)
 {
     if (mInitialised) return false;
     mInitialised = 1;
-    VirtualCall<VoidFn, 8>(ParserFace()); // RestartViaReset
+    RestartViaReset();
     mCaseSensitive = caseSensitive;
-    VirtualCall<SetOutputFn, 24>(ParserFace(), nullptr);
-    for (const BuiltIn &b : kBuiltIns) {
-        void *command = ConstructIn(b.size, [&](void *raw) {
-            if (b.base == Base::kCommand) static_cast<cCommand *>(raw)->Construct();
-            else if (b.base == Base::kBlock) static_cast<cBlockCommandBase *>(raw)->Construct();
-            else static_cast<cMetaCommand *>(raw)->Construct();
-            *static_cast<const void **>(raw) = b.vtable;
-        });
-        VirtualCall<RegisterFn, 4>(ParserFace(), command);
-    }
-    for (const BuiltInFunction &f : kBuiltInFunctions) {
-        auto *function = static_cast<cExpressionFunction *>(ConstructIn(0x10, [&](void *raw) {
-            auto *base = static_cast<cExpressionFunction *>(raw)->Construct();
-            base->mFaceVTable = kFunctionTFaceVTable;
-            base->mVTable = f.vtable;
-            base->mFaceVTable = f.faceVTable;
-        }));
-        VirtualCall<RegisterFn, 7>(ParserFace(), &function->mFaceVTable); // the cIExpressionFunction face
-    }
+    SetOutput(nullptr);
+    // The built-in commands (gz/CommandParser.h), in the original's order.
+    RegisterCommand(new cIncludeCommand);
+    RegisterCommand(new cSincludeCommand);
+    RegisterCommand(new cWildIncludeCommand);
+    RegisterCommand(new cEndCommand);
+    RegisterCommand(new cIgnoreErrorsCommand);
+    RegisterCommand(new cListCommandsCommand);
+    RegisterCommand(new cEvalCommand);
+    RegisterCommand(new cAssertCommand);
+    RegisterCommand(new cSetCommand);
+    RegisterCommand(new cSetECommand);
+    RegisterCommand(new cSetBCommand);
+    RegisterCommand(new cSetICommand);
+    RegisterCommand(new cSetFCommand);
+    RegisterCommand(new cSetCCommand);
+    RegisterCommand(new cSetV2Command);
+    RegisterCommand(new cSetV3Command);
+    RegisterCommand(new cSetV4Command);
+    RegisterCommand(new cNamespaceCommand);
+    RegisterCommand(new cPurgeCommand);
+    RegisterCommand(new cIfCommand);
+    RegisterCommand(new cElseIfCommand);
+    RegisterCommand(new cElseCommand);
+    RegisterCommand(new cEndIfCommand);
+    RegisterCommand(new cDefineCommand);
+    RegisterCommand(new cEndDefCommand);
+    RegisterCommand(new cUndefineCommand);
+    RegisterCommand(new cCreateCommand);
+    RegisterCommand(new cArrayCreateCommand);
+    RegisterCommand(new cDumpParserStateCommand);
+    RegisterCommand(new cDebugParserCommand);
+    RegisterCommand(new cShowArgumentsCommand);
+    RegisterCommand(new cDebuggerBreakCommand);
+    RegisterCommand(new cVersionCommand);
+    RegisterCommand(new cTraceCommand);
+    RegisterCommand(new cLogCommand);
+    RegisterCommand(new cAliasCommand);
+    // The evaluator functions (cFunctionT<cBaseParser>), registered through their cIExpressionFunction face.
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cVarExistsFunction));
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cDefinitionExistsFunction));
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cCommandExistsFunction));
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cMinVersionFunction));
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cMaxVersionFunction));
+    RegisterMetaCommand(static_cast<gzexpr::cIExpressionFunction *>(new cMatchFunction));
     return true;
 }
 
@@ -484,15 +420,15 @@ VariableTable::InsertResult *VariableTable::Insert(InsertResult *out, const KeyV
 
 void cBaseParser::SetVariable(const char *name, const char *value)
 {
-    if (mFieldEA) {
+    if (mTraceAssignments) {
         std::string path(mNamespacePath);
         path.append(name);
-        void *output = mOutput;
-        VirtualCall<WriteTextFn, 14>(output, kQuote);
-        VirtualCall<WriteTextFn, 14>(output, path.c_str());
-        VirtualCall<WriteTextFn, 14>(output, kQuoteEquals);
-        VirtualCall<WriteTextFn, 14>(output, value);
-        VirtualCall<WriteTextFn, 14>(output, kQuoteLine);
+        cIGZOStream *output = mOutput;
+        output->SetRZCharStr(kQuote);
+        output->SetRZCharStr(path.c_str());
+        output->SetRZCharStr(kQuoteEquals);
+        output->SetRZCharStr(value);
+        output->SetRZCharStr(kQuoteLine);
     }
     ParserNamespace *ns = mNamespaces.back();
     // "a:b:name": each name before a ':' is a child namespace, made when missing (its name is copied into the pool
@@ -528,32 +464,18 @@ void cBaseParser::SetVariable(const char *name, const char *value)
     *target = copy;
 }
 
-cExpressionFunction *cExpressionFunction::Construct()
-{
-    mVTable = &ts2_rva_e7d7c4;
-    mFaceVTable = &ts2_rva_e7d7d0;
-    mRefCount = 0;
-    return this;
-}
-
-void cExpressionFunction::Destruct()
-{
-    mVTable = &ts2_rva_e7d7c4;
-    mFaceVTable = &ts2_rva_e7d7d0;
-}
-
-void __fastcall cBaseParserAdapters::RunLine(void *face, void *, const char *text) { cBaseParser::FromParserFace(face)->RunLine(text); }
+void __fastcall cBaseParserAdapters::RunLine(void *face, void *, const char *text) { [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::RunLine(text); }
 void __fastcall cBaseParserAdapters::RunText(void *face, void *, char *text, uint32_t size, const char *fileName)
 {
-    cBaseParser::FromParserFace(face)->RunText(text, size, fileName);
+    [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::RunText(text, size, fileName);
 }
-void __fastcall cBaseParserAdapters::RunFile(void *face, void *, const char *path, uint32_t flags) { cBaseParser::FromParserFace(face)->RunFile(path, flags); }
+void __fastcall cBaseParserAdapters::RunFile(void *face, void *, const char *path, uint32_t flags) { [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::RunFile(path, flags); }
 void __fastcall cBaseParserAdapters::RunFiles(void *face, void *, const char *pattern, uint32_t flags)
 {
-    cBaseParser::FromParserFace(face)->RunFiles(pattern, flags);
+    [[msvc::forceinline_calls]] cBaseParser::FromParserFace(face)->cBaseParser::RunFiles(pattern, flags);
 }
-bool __fastcall cBaseParserAdapters::Initialise(void *face, void *, uint8_t caseSensitive) { return cBaseParser::FromParserFace(face)->Initialise(caseSensitive); }
-void __fastcall cBaseParserAdapters::SetVariable(cBaseParser *self, void *, const char *name, const char *value) { self->SetVariable(name, value); }
+bool __fastcall cBaseParserAdapters::Initialise(void *face, void *, uint8_t caseSensitive) { [[msvc::forceinline_calls]] return cBaseParser::FromParserFace(face)->cBaseParser::Initialise(caseSensitive); }
+void __fastcall cBaseParserAdapters::SetVariable(cBaseParser *self, void *, const char *name, const char *value) { [[msvc::forceinline_calls]] self->cBaseParser::SetVariable(name, value); }
 VariableTable::InsertResult *__fastcall cBaseParserAdapters::InsertVariable(VariableTable *table, void *, VariableTable::InsertResult *out, const KeyView *key)
 {
     return table->Insert(out, key);
@@ -561,7 +483,7 @@ VariableTable::InsertResult *__fastcall cBaseParserAdapters::InsertVariable(Vari
 
 bool __fastcall cBaseParserAdapters::AppendUncommented(cBaseParser *self, void *, const char *text, std::string *out)
 {
-    return self->AppendUncommented(text, out);
+    [[msvc::forceinline_calls]] return self->cBaseParser::AppendUncommented(text, out);
 }
 
 } // namespace nGZCommandParser

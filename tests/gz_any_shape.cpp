@@ -1,4 +1,6 @@
-// Differential tests for AnyUint32, AnyBoolean and AnyFloat32 in the standalone shape (src/gz/cGZAny.h, lane GZ).
+// Differential tests for AnyUint32, AnyBoolean, AnyFloat32, AnySint32 and AnyAny in the standalone shape
+// (src/gz/cGZAny.h, lanes GZ, 261204a). AnySint32's and AnyAny's slots 0 and 1 are the folded bodies 0x1bedcb /
+// 0x1bf068, hooked through AnySint32's adapter only: these tests are what reach our AnyAny's own Assign.
 //
 // Original side: an object as the game builds it (the game's vtable and the value), each slot called through the
 // game's vtable, i.e. the image's slot functions. Our side: an object built by our constructor, each slot called
@@ -22,7 +24,7 @@
 
 namespace {
 
-enum class Kind { Uint32, Boolean, Float32 };
+enum class Kind { Uint32, Boolean, Float32, Sint32, AnyAny };
 
 struct ValueClass {
     Kind kind;
@@ -36,6 +38,8 @@ const ValueClass kClasses[] = {
     {Kind::Uint32, "AnyUint32", 0xd9f534, {0x14c5f0, 0x177b90, 0x177b70, 0x177ab0, 0x179d00, 0x179d10}, 0xeb61e4f7},
     {Kind::Boolean, "AnyBoolean", 0xd9c670, {0x14c5f0, 0x14e760, 0x14e5b0, 0x14df70, 0x1522b0, 0x1522c0}, 0xcba908e1},
     {Kind::Float32, "AnyFloat32", 0xda3d70, {0x1bedcb, 0x1bf068, 0x1befac, 0x1bef35, 0x1bf5bf, 0x1bf5d7}, 0xabc78708},
+    {Kind::Sint32, "AnySint32", 0xda3d48, {0x1bedcb, 0x1bf068, 0x1befcf, 0x1bef56, 0x1bf5c5, 0x1bf5dd}, 0x0c264712},
+    {Kind::AnyAny, "AnyAny", 0xda3e00, {0x1bedcb, 0x1bf068, 0x1bef94, 0x1bef14, 0x1bf5b9, 0x1bf5d1}, 0xae24d4f7},
 };
 
 constexpr uint32_t kAnyVTable = 0xd9c654; // cIGZAny's
@@ -58,6 +62,8 @@ std::string OurName(Kind kind)
     switch (kind) {
     case Kind::Uint32: return ".?AUAnyUint32@gz@@";
     case Kind::Boolean: return ".?AUAnyBoolean@gz@@";
+    case Kind::Sint32: return ".?AUAnySint32@gz@@";
+    case Kind::AnyAny: return ".?AUAnyAny@gz@@";
     default: return ".?AUAnyFloat32@gz@@";
     }
 }
@@ -68,6 +74,9 @@ cIGZAny *MakeOurs(Kind kind, void *memory, uint32_t payload)
     switch (kind) {
     case Kind::Uint32: return ::new (memory) gz::AnyUint32(payload);
     case Kind::Boolean: return ::new (memory) gz::AnyBoolean(static_cast<uint8_t>(payload));
+    case Kind::Sint32: return ::new (memory) gz::AnySint32(static_cast<int32_t>(payload));
+    // The held value is only copied and compared as an address here (never called): any word stands for one.
+    case Kind::AnyAny: return ::new (memory) gz::AnyAny(reinterpret_cast<cIGZAny *>(static_cast<uintptr_t>(payload)));
     default: {
         float value;
         std::memcpy(&value, &payload, 4);
@@ -355,6 +364,30 @@ DIFF_TEST(GZAnyShape_Float32, 0x1befac)
     TestCompare(ctx, c, rng);            // 0x1befac
     TestClone(ctx, c, rng);              // 0x1bef35
     TestTypeSlots(ctx, c);               // 0x1bf5bf, 0x1bf5d7
+}
+
+DIFF_TEST(GZAnyShape_Sint32, 0x1befcf)
+{
+    const ValueClass &c = kClasses[3];
+    std::mt19937 rng(25);
+    TestConstruct(ctx, c, rng);
+    TestDeletingDestructor(ctx, c, rng); // 0x1bedcb
+    TestAssign(ctx, c, rng);             // 0x1bf068
+    TestCompare(ctx, c, rng);            // 0x1befcf
+    TestClone(ctx, c, rng);              // 0x1bef56
+    TestTypeSlots(ctx, c);               // 0x1bf5c5, 0x1bf5dd
+}
+
+DIFF_TEST(GZAnyShape_AnyAny, 0x1bef94)
+{
+    const ValueClass &c = kClasses[4];
+    std::mt19937 rng(26);
+    TestConstruct(ctx, c, rng);
+    TestDeletingDestructor(ctx, c, rng); // 0x1bedcb
+    TestAssign(ctx, c, rng);             // 0x1bf068
+    TestCompare(ctx, c, rng);            // 0x1bef94
+    TestClone(ctx, c, rng);              // 0x1bef14
+    TestTypeSlots(ctx, c);               // 0x1bf5b9, 0x1bf5d1
 }
 
 // ---- the adapters (hook entry points) on game-built objects ----

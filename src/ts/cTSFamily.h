@@ -49,6 +49,7 @@ static_assert(sizeof(FamilyServiceIdSet) == 8);
 
 class cTSFamily;
 struct ServiceRefVector;
+namespace ifaces { class FamilyCurrentLot; }
 
 // cITSFamily: the household's own face (+0), slots 6..79 after cIGZSerializable's, in slot order; slot 77 is the deleting
 // destructor (the interface's virtual destructor). The comments on cTSFamily's overrides say what each does. Callers of other
@@ -111,7 +112,7 @@ public:
     virtual void SetField0C(uint32_t value) = 0;                        // 58
     virtual uint32_t GetHomeLotWorth() = 0;                             // 59
     virtual uint32_t GetRegistryEntry() = 0;                            // 60
-    virtual void FlushChanges() = 0;                                    // 61
+    virtual uint32_t FlushChanges() = 0;                                // 61: how many ids the id set has
     virtual void AddToIdSet(uint32_t id) = 0;                           // 62
     virtual void ClearIdSet() = 0;                                      // 63
     virtual void CopyIdSet(FamilyServiceIdSet *out) = 0;                // 64
@@ -144,7 +145,7 @@ public:
     static constexpr uint32_t kOriginalVTable = 0xdcb774, kOriginalPersistVTable = 0xdcb8b8;
     static constexpr uint32_t kClassId = 0x46414d49;
     static constexpr uint32_t kVersion = 0x55;
-    static constexpr uint32_t kMaxFamilyId = 32000; // ids 1..32000 are valid (0x15 - 1 below 31999 in the loaders)
+    static constexpr uint32_t kMaxFamilyId = 32000; // ids 1..32000 are valid
 
     // 0x49b340: an empty household (id 0, funds 0, both texts empty, no members, empty maps and set).
     cTSFamily();
@@ -166,8 +167,8 @@ public:
     uint32_t Release() override;
 
     // cIGZSerializable
-    // 0x4a1100 (slot 3, ret 4): writes the record, version 0x55: class id, version, a spare word, the three lots, mField68, the
-    // funds (slot 53), mIdCount, mFlags, the member id count and ids, mUniqueId, mField0C, mField70. AL = no stream error.
+    // 0x4a1100 (slot 3, ret 4): writes the record, version 0x55: class id, version, a spare word, the three lots, mCreationOrder, the
+    // funds (slot 53), mIdCount, mFlags, the member id count and ids, mUniqueId, mNeighborhoodType, mLastSavedFunds. AL = no stream error.
     bool Write(ifaces::cIGZOStream *stream) override;
     // 0x49fa30 (slot 4, ret 4): reads a record of any version up to 0x55 (older versions fill the missing fields from others
     // or defaults; below version 5 the name comes from a string reader the stream hands out). AL = no stream error.
@@ -235,7 +236,7 @@ public:
     uint32_t GetRegistryEntry() override;
     // 0x49e0d0 (slot 61): when flag +0x79 is set, tells the neighbor manager (singleton slot 10) and clears it; then mIdCount
     // becomes the size of the id set.
-    void FlushChanges() override;
+    uint32_t FlushChanges() override;
     // 0x49e330 (slot 76, ret 8): when a member's neighbor (neighbor manager slot 17) has the short id, writes +0x60 to *out.
     void FindMemberLot(uint32_t shortId, uint32_t *out) override;
     // 0x4a0e60 (slot 30, ret 4): whether the id the object leads to (its slot 8, then 61, then 28) is a member id.
@@ -282,8 +283,8 @@ public:
     // 0x49d150 (slot 16, ret 4): imports the member keys of a lot (singleton slot 24, then its slot 14 with the argument):
     // every key of the lot-objects resource {0xac598eac, group, 1, 0} becomes a member object handed to slot 18.
     void ImportLotObjects(uint32_t lot) override;
-    // 0x49d950 (slot 24, ret 4): counts the members by flags: a member for which 0x54ab60(id, 0xba) answers counts when flag 2
-    // is set (plus 0x54aa00(id) with flag 8), any other when flag 1 is set (plus 0x54aa00(id) with flag 4).
+    // 0x49d950 (slot 24, ret 4): counts the members by flags: a member for which PersonAttribute(id, 0xba) answers counts when flag 2
+    // is set (plus NeighborExtraMembers(id) with flag 8), any other when flag 1 is set (plus NeighborExtraMembers(id) with flag 4).
     uint32_t CountMembers(uint32_t flags) override;
     // 0x49e5c0 (slot 21, ret 4): CollectObjectsOfGroup1 (group 1 as well), keeping only the objects that answer interface
     // 0x0c1fe23e (their answer is released again).
@@ -351,12 +352,12 @@ public:
     uint32_t GetVacationLot() override { return mVacationLot; }    // slot 46, 0x229b60
     void SetVacationLot(uint32_t lot) override { mVacationLot = lot; } // slot 47, 0x230ec0
     void SetUniqueId(uint32_t id) override { mUniqueId = id; }     // slot 50, 0x3bdbc0
-    uint32_t GetField68() override { return mField68; }            // slot 51, 0x254bb0
-    void SetField68(uint32_t value) override { mField68 = value; } // slot 52, 0x209e20
-    uint32_t GetField70() override { return mField70; }            // slot 55, 0x1d3db0
-    void SetField70(uint32_t value) override { mField70 = value; } // slot 56, 0x1d44f0
-    uint32_t GetField0C() override { return mField0C; }            // slot 57, 0x145770
-    void SetField0C(uint32_t value) override { mField0C = value; } // slot 58, 0x149c60
+    uint32_t GetField68() override { return mCreationOrder; }            // slot 51, 0x254bb0
+    void SetField68(uint32_t value) override { mCreationOrder = value; } // slot 52, 0x209e20
+    uint32_t GetField70() override { return mLastSavedFunds; }            // slot 55, 0x1d3db0
+    void SetField70(uint32_t value) override { mLastSavedFunds = value; } // slot 56, 0x1d44f0
+    uint32_t GetField0C() override { return mNeighborhoodType; }            // slot 57, 0x145770
+    void SetField0C(uint32_t value) override { mNeighborhoodType = value; } // slot 58, 0x149c60
 
     // cIGZPersistResource (+4; these run with this = the face): the record key at +0x8c (the face's +0x88). Folded bodies.
     cGZPersistResourceKey GetKey() override;                     // slot 3, 0x49e6c0
@@ -369,10 +370,15 @@ public:
     bool SetInstance(uint32_t instance) override { mRecordKey[2] = instance; return true; } // slot 10, 0x4799c0
     uint32_t GetRefCount() override { return mRefCount; }       // slot 11, 0x147a30 (the face's +4)
 
+    bool IsActiveOnLot(ifaces::FamilyCurrentLot *lot, bool checkClass);
+
     // +0x00 / +0x04: the two vtable pointers. The members with constructors sit in anonymous unions: the constructor and
     // destructor bodies build and destroy them in the original's order (the texts are still hook-shaped cRZStrings).
     uint32_t mRefCount;                // +0x08
-    uint32_t mField0C;                 // +0x0c: starts at 1; persisted last-but-one (versions above 0x4e)
+    // The kind of neighbourhood the family belongs to: 1 the main one, 2 a university
+    // (cTSFamilyManager::ReplaceHomelessFamily passes the kind; exported as "NeighborhoodType"). Saved for version >
+    // 0x4e.
+    uint32_t mNeighborhoodType;          // +0x0c
     uint32_t mIdCount;                 // +0x10: mirrors the size of mIdSet after the set operations
     union { cRZString mName; };        // +0x14: string table entry 1 of the family's text resource
     union { cRZString mDescription; }; // +0x34: string table entry 2
@@ -381,15 +387,20 @@ public:
     uint32_t mVacationLot;             // +0x5c (tentative)
     uint32_t mBusinessLot;             // +0x60 (tentative)
     uint32_t mUniqueId;                // +0x64: filled lazily from the framework (GetUniqueId)
-    uint32_t mField68;                 // +0x68: starts at 0xffffffff
+    // The order of creation: CreateFamily (0x4b5c00) gives the highest one in use + 1, and the family list is sorted
+    // by it. 0xffffffff until then; saved for version != 0.
+    uint32_t mCreationOrder;          // +0x68
     int32_t mFunds;                    // +0x6c: the household's money
-    uint32_t mField70;                 // +0x70: persisted last
+    // The funds as they were last saved (Lua GetLastSavedFunds, 0x5632a0). Saved last; mFunds for version < 0x51.
+    uint32_t mLastSavedFunds;          // +0x70
     uint8_t mModified;                 // +0x74: starts at 1
     uint8_t mGroup1Dirty;              // +0x75
     uint8_t mGroup1Loaded;             // +0x76
     uint8_t mGroup2Dirty;              // +0x77
     uint8_t mGroup2Loaded;             // +0x78
-    uint8_t mFlag79;                   // +0x79: starts at 1
+    // The family's friends must be counted again: with it set the queries tell the neighbour manager (slot 10,
+    // OnFamilyChanged) first and clear it. Starts at 1.
+    uint8_t mFriendsStale;           // +0x79
     uint8_t mPadding7A[2];             // +0x7a: the constructor leaves these untouched
     union { std::vector<uint32_t> mMemberIds; }; // +0x7c
     uint32_t mFlags;                   // +0x88: bits 0..3 have accessors (slots 66..73)
@@ -410,7 +421,7 @@ static_assert(offsetof(cTSFamily, mFamilyId) == 0x54);
 static_assert(offsetof(cTSFamily, mUniqueId) == 0x64);
 static_assert(offsetof(cTSFamily, mFunds) == 0x6c);
 static_assert(offsetof(cTSFamily, mModified) == 0x74);
-static_assert(offsetof(cTSFamily, mFlag79) == 0x79);
+static_assert(offsetof(cTSFamily, mFriendsStale) == 0x79);
 static_assert(offsetof(cTSFamily, mMemberIds) == 0x7c);
 static_assert(offsetof(cTSFamily, mFlags) == 0x88);
 static_assert(offsetof(cTSFamily, mRecordKey) == 0x8c);
@@ -470,7 +481,7 @@ struct cTSFamilyAdapters {
     static void __fastcall SetFunds(Self *self, void *, int32_t funds);
     static uint32_t __fastcall GetHomeLotWorth(Self *self, void *);
     static uint32_t __fastcall GetRegistryEntry(Self *self, void *);
-    static void __fastcall FlushChanges(Self *self, void *);
+    static uint32_t __fastcall FlushChanges(Self *self, void *);
     static void __fastcall FindMemberLot(Self *self, void *, uint32_t shortId, uint32_t *out);
     static uint8_t __fastcall HasMemberObject(Self *self, void *, void *object);
     static void __fastcall ForgetResources(Self *self, void *);

@@ -1,0 +1,1 @@
+{"rva": "0xc0a727", "name": "GetCurvePoints", "status": "verified", "src": "src/world/CurvePoints.cpp", "test": "tests/world_lot_helpers.cpp", "original_calls": [], "notes": "Lane 261215v. Hooked via CurvePointsAdapters::GetCurvePoints; WorldLotHelpers_GetCurvePoints. Mutants: notes/feedback/261215v.md."}

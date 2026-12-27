@@ -1,7 +1,7 @@
 // The product helpers 0xcb4690..0xcb4cc0 (lane MB). See ProductInfo.h.
 #include "app/ProductInfo.h"
 
-#include "game/import.h"
+#include "game/import_slots.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -14,7 +14,7 @@
 namespace product {
 namespace {
 
-constexpr uint32_t kIatGetModuleFileNameA = 0xd9a16c;
+constexpr IatSlot kIatGetModuleFileNameA = &ts2_rva_d9a16c;
 constexpr uint32_t kModulePathSize = 0x200;    // the original's buffer for the executable's path
 constexpr uint32_t kFolderSize = 0x1e;         // its buffer for the product's folder name (strcpy_s's size)
 constexpr uint32_t kListBufferSize = 0x400;    // its copy of the product list
@@ -45,6 +45,14 @@ void CopyOut(char *buffer, uint32_t *length, const char *text)
     strncpy_s(buffer, n + 1, text, n);
 }
 
+// Appends `text` to the NUL-terminated `path`, truncating at the buffer's end. The original strcats into its 0x200-byte
+// buffer unchecked; every reachable path (an install directory, '', a short folder name) fits, so this differs only
+// where the original would overrun its stack.
+template <size_t N> void Append(char (&path)[N], const char *text)
+{
+    strncat_s(path, N, text, _TRUNCATE);
+}
+
 // Cuts the path at its last '\' or '/' unless that is the first character (or there is none).
 void StripLastComponent(char *path)
 {
@@ -63,19 +71,26 @@ bool __cdecl GetProductPaths(const char *executable, char *key, uint32_t *keyLen
 {
     CopyOut(key, keyLength, kProductKey);
 
-    char path[kModulePathSize];
-    ImportFunction<decltype(&GetModuleFileNameA), kIatGetModuleFileNameA>()(nullptr, path, kModulePathSize);
+    // The original leaves its buffer as GetModuleFileNameA left it; on a failed call (0) that is uninitialised stack, so
+    // ours starts it empty and terminates it on a failure or a truncated path.
+    char path[kModulePathSize] = {};
+    const DWORD written = ImportSlot<decltype(&::GetModuleFileNameA), kIatGetModuleFileNameA>()(nullptr, path, kModulePathSize);
+    if (written == 0) path[0] = 0;
+    if (written >= kModulePathSize) path[kModulePathSize - 1] = 0;
     CopyOut(modulePath, modulePathLength, path);
     for (int i = 0; i < 3; ++i) StripLastComponent(path);
-    std::strcat(path, "\\");
+    Append(path, "\\");
 
-    char folder[kFolderSize];
-    strcpy_s(folder, kFolderSize, executable + kFolderOffset);
+    // The original's strcpy_s(folder, 0x1e, executable + 5): every caller passes a "Sims2..." name of up to 16
+    // characters. Ours treats a name shorter than "Sims2" as having no folder and truncates an over-long one, where the
+    // original reads before the name's end or stops in the CRT's invalid-parameter handler.
+    char folder[kFolderSize] = {};
+    if (std::strlen(executable) >= kFolderOffset) strncpy_s(folder, kFolderSize, executable + kFolderOffset, _TRUNCATE);
     const size_t length = std::strlen(folder);
     // ORIGINAL-BUG: the original clears folder[length - 4] without checking the length: a name with fewer than four
     // characters after "Sims2" clears a byte below its buffer (a saved register). No caller passes one; ours leaves it.
     if (length >= kExtensionLength) folder[length - kExtensionLength] = 0;
-    std::strcat(path, folder[0] ? folder : kBaseFolder);
+    Append(path, folder[0] ? folder : kBaseFolder);
 
     CopyOut(directory, directoryLength, path);
     if (directoryExists) *directoryExists = directory ? (_access(path, 0) == 0) : 0;
@@ -96,12 +111,18 @@ bool __cdecl ListProductExecutables(const char *, char ***names, int32_t *count,
     const int32_t slots = minimum > *count ? minimum : *count;
     *names = slots ? static_cast<char **>(std::malloc(static_cast<size_t>(slots) * sizeof(char *))) : nullptr;
     if (*count == 0) return false;
+    // The original uses its allocations unchecked. Ours reports an out-of-memory array as an empty list (every caller
+    // handles false) and leaves a name whose buffer failed null (every reader tests for null).
+    if (!*names) {
+        *count = 0;
+        return false;
+    }
     for (int32_t i = 0; i < slots; ++i) (*names)[i] = static_cast<char *>(std::calloc(kNameSize, 1));
     char *name = list;
     for (int32_t i = 0; name; ++i) {
         char *next = std::strchr(name, ',');
         if (next) *next++ = 0;
-        std::strcpy((*names)[i], name);
+        if ((*names)[i]) strncpy_s((*names)[i], kNameSize, name, _TRUNCATE);
         name = next;
     }
     return true;
@@ -116,21 +137,36 @@ bool __cdecl InstalledProductDirectories(const char *key, char ***directories, i
         return false;
     }
     *directories = static_cast<char **>(std::malloc(static_cast<size_t>(*count) * sizeof(char *)));
-    for (int32_t i = 0; i < *count; ++i) {
+    for (int32_t i = 0; *directories && i < *count; ++i) {
         uint32_t exists = 0;
         char *directory = static_cast<char *>(std::malloc(kNameSize));
         (*directories)[i] = directory;
         bool keep = false;
-        if (names[i][0]) {
+        if (directory && names[i] && names[i][0]) {
+            // ORIGINAL-BUG: 0xcb4bb0 has GetProductPaths write straight into the 0x104-byte block; since 0xcb4690
+            // copies strlen + 1 bytes whatever the length it is given, an install path of 0x104 characters or more
+            // overruns the heap block. Ours builds the directory in a buffer of the path's own size and keeps it only
+            // when it fits (a longer one is reported as not installed); every real install path is far shorter, so the
+            // results match.
+            char found[kModulePathSize];
             uint32_t length = kNameSize;
-            GetProductPaths(names[i], nullptr, nullptr, directory, &length, nullptr, nullptr, &exists);
-            keep = exists != 0;
+            GetProductPaths(names[i], nullptr, nullptr, found, &length, nullptr, nullptr, &exists);
+            keep = exists != 0 && length < kNameSize;
+            if (keep) std::memcpy(directory, found, length + 1);
         }
         if (!keep) {
             std::free(directory);
             (*directories)[i] = nullptr;
         }
         std::free(names[i]);
+    }
+    if (!*directories) {
+        // Out of memory for the array (the original writes through null): free the list and report none, as for an
+        // empty list.
+        for (int32_t i = 0; i < *count; ++i) std::free(names[i]);
+        std::free(names);
+        *count = 0;
+        return false;
     }
     std::free(names);
     return true;

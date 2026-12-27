@@ -7,87 +7,44 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "app/AppServices2.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZString.h"
+#include "misc/ClassesRound4.h"
 #include "rz/RZMemory.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
+#include "ts/TSNeighborhoodPaths.h"
 
 #include <cstring>
 #include <new>
 #include <string.h>
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cITSNeighborhoodInfo.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSSaveGameInfo.h"
 
 namespace {
-// Calls slot `slot` of `object` (__thiscall) with the given dword arguments.
-template <typename R = uint32_t, typename... A> R Call(const void *object, int slot, A... args)
-{
-    using Fn = R(__thiscall *)(const void *, A...);
-    return VirtualSlot<Fn>(object, slot)(object, args...);
-}
-
-constexpr uint32_t kCStringVTable = 0xd9b470; // cRZString
-constexpr int kAddRef = 1;
-constexpr int kReleaseSlot = 2;
-
-// Slots of the neighbourhood objects the manager uses.
-constexpr int kHoodHidden = 14;     // (slot 14, one argument) reports whether the neighbourhood is left out
-constexpr int kHoodKindA = 18;      // slot 18: compared with the first filter value
-constexpr int kHoodKindB = 22;      // slot 22: compared with the second filter value
-constexpr int kHoodShutdown = 26;   // slot 26: called when the manager lets go of the neighbourhoods
-constexpr int kHoodGroup = 4;       // slot 4: the object FindAccepting asks
-constexpr int kGroupAccepts = 10;   // its slot 10 (value, 0)
-constexpr int kHoodSetId = 11;      // slot 11: sets the id
-constexpr int kHoodId = 12;         // slot 12: the id (-1 or 0 when it has none)
-constexpr int kHoodName = 8;        // slot 8: the name (cIGZString)
-constexpr int kHoodPersist = 24;    // slot 24: the persist resource face (slot 6 the group, slot 4 sets the key)
-constexpr int kHoodSave = 27;       // slot 27: saves it
-constexpr int kStringData = 6;      // cIGZString slots
-constexpr int kStringLength = 7;
-constexpr int kStringEquals = 9;    // (text, length, case insensitive)
-constexpr int kStringSprintf = 31;  // __cdecl (this, format, ...)
-constexpr int kStringText = 5;
-constexpr int kMessageSetId = 5;    // cRZMessage2Standard slots
-constexpr int kMessageValue0 = 11;
-constexpr int kMessageObject = 30;
-constexpr int kMainNeighborhood = 1; // slot 18 of a main neighbourhood (not a sub-neighbourhood)
+constexpr int kMainNeighborhood = 1; // cITSNeighborhoodInfo::GetKind of a main neighbourhood (not a sub-neighbourhood)
 constexpr uint32_t kMessageAdded = 0xc3;      // message ids posted by Add / Remove
 constexpr uint32_t kMessageMainRemoved = 0xc4;
 constexpr uint32_t kMessageRemoved = 0xc6;
-constexpr int kResourceGroup = 6;   // persist resource faces: slot 6 the group, slot 4 sets the key
-constexpr int kResourceSetKey = 4;
-constexpr int kPersistSave = 16;      // persist system slots Save uses: 16 saves a resource (face, 0)
-constexpr int kPersistCollect = 48;   // (group, list) adds the group's records to the list
-constexpr int kPersistCloseList = 49; // (list)
-constexpr int kPersistCommit = 50;    // (list, 1)
-constexpr int kFrameworkCreate = 3;   // framework: (class, interface, out)
 constexpr uint32_t kSaveListenerClass = 0xcdcbe0e3; // cTSSaveGameInfo (src/ts/cTSSaveGameInfo.h)
 constexpr uint32_t kSaveListenerInterface = 0xcdcbe0dd; // cITSSaveGameInfo
-constexpr int kListenerBegin = 3;   // cITSSaveGameInfo::Fill (no arguments), then
-constexpr int kListenerSaved = 10;  // cITSSaveGameInfo::Save(group, instance 1) (returns bool, ignored here)
 constexpr uint32_t kHoodRecordType = 0xac8a7a2e; // resource type of a neighbourhood's record
-constexpr uint32_t kNameFormat = 0xdcbc6c;    // "N%03d"
-constexpr uint32_t kTutorialName = 0xdcbc44;  // the tutorial neighbourhood's name
+constexpr char kNameFormat[] = "N%03d";          // the folder names of the player's neighbourhoods
+constexpr char kTutorialPrefix[] = "Tutorial";   // the tutorial neighbourhood's folder and file prefix
 constexpr uint32_t kOptionQuery = 0x4c4324c5;     // the common implementation query Open makes
 constexpr uint32_t kPersistInterface = 0x656b8f0c; // what Open asks the persist system for (slot 21)
 
-// Tree successor of an MSVC 14.40 map node (_Tree_unchecked_const_iterator::operator++).
-NeighborhoodTreeNode *NextNode(NeighborhoodTreeNode *node)
+inline ifaces::cITSPersistSystem *PersistSystem()
 {
-    if (!node->mRight->mIsNil) {
-        node = node->mRight;
-        while (!node->mLeft->mIsNil) node = node->mLeft;
-        return node;
-    }
-    NeighborhoodTreeNode *parent;
-    while (!(parent = node->mParent)->mIsNil && node == parent->mRight) node = parent;
-    return parent;
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-
-void AddRefObject(void *object) { Call(object, kAddRef); }
-void ReleaseObject(void *object) { Call(object, kReleaseSlot); }
-
-// The destructor of the lists (0x1e6a40, an original callee).
-void DestroyList(ServiceRefVector *list) { OriginalFunction<void(__thiscall *)(void *), 0x1e6a40>()(list); }
 
 // vector assign (0x41d6e0, ServiceRefVector::AssignCounted since lane FU): out = [first, first + count).
 void AssignList(ServiceRefVector *out, void **first, uint32_t count)
@@ -98,9 +55,9 @@ void AssignList(ServiceRefVector *out, void **first, uint32_t count)
 // push_back of a counted pointer, as the filters write it: held while stored.
 void AppendCounted(ServiceRefVector *out, void *item)
 {
-    if (item) AddRefObject(item);
+    if (item) As<cIGZUnknown>(item)->AddRef();
     out->PushBack(item);
-    if (item) ReleaseObject(item);
+    if (item) As<cIGZUnknown>(item)->Release();
 }
 
 // The record of `name`: the first entry not below it (case insensitive), when the name is not below that entry either.
@@ -120,62 +77,40 @@ NeighborhoodNameEntry *FindNamed(HoodNameMap &names, const char *text)
 // The name of a neighbourhood (its slot 8, a cIGZString) as a map key.
 NeighborhoodName NameOf(void *hood)
 {
-    void *name = Call<void *>(hood, kHoodName);
-    const uint32_t length = Call(name, kStringLength);
-    const char *data = Call<const char *>(name, kStringData);
+    auto *name = As<cIGZString>(As<ifaces::cITSNeighborhoodInfo>(hood)->GetFilePrefix());
+    const uint32_t length = name->Strlen();
+    const char *data = name->Data();
     return NeighborhoodName(data, length);
 }
 
-// Allocates and builds a framework message (cRZMessage2Standard, as 0x1c033d does) holding one reference, with the id set.
-void *NewMessage(uint32_t id)
+// Allocates a framework message (custom operator new can return null) holding one reference, with the id set.
+cRZMessage2Standard *NewMessage(uint32_t id)
 {
-    auto *message = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
+    auto *message = new cRZMessage2Standard;
     if (message) {
-        message->mVTable = GameAddress(cRZMessage2Standard::kVTable);
-        message->mRefCount = 0;
-        message->mFlags = 0;
-        message->mId = 0;
-        for (uint32_t &value : message->mValue) value = 0;
-        message->mPtr20 = message->mPtr24 = message->mPtr28 = nullptr;
-        AddRefObject(message);
+        message->AddRef();
+        message->SetType(id);
     }
-    Call(message, kMessageSetId, id);
     return message;
 }
 
 // Posts a message to the cached message server (0x9c5a89, an original callee) and lets go of it.
-void PostAndRelease(void *message)
+void PostAndRelease(cRZMessage2Standard *message)
 {
     void *server = GetCachedMessageServer();
-    Call(server, 3, message);
-    if (message) ReleaseObject(message);
+    As<ifaces::cIGZMessageServer2>(server)->MessageSend(message);
+    if (message) message->Release();
 }
 
-// The neighbourhood path helpers (__cdecl (name, out path, 1, -1), original callees): 0xc0b362 takes the name's text, 0xc0b232
-// and 0xc0b150 the name object.
-using PathFromText = uint8_t(__cdecl *)(const char *, void *, uint32_t, uint32_t);
-using PathFromName = uint8_t(__cdecl *)(void *, void *, uint32_t, uint32_t);
-
-// The neighbourhood an id map node holds.
-void *HoodAt(NeighborhoodTreeNode *node) { return *reinterpret_cast<void **>(reinterpret_cast<char *>(node) + 0x14); }
+// PathFromText/PathFromName live in TSNeighborhoodPaths.h (lane 261216l).
 
 bool Matches(void *hood, int32_t a, int32_t b)
 {
-    return (a == 0 || Call<int32_t>(hood, kHoodKindA) == a) && (b == -1 || Call<int32_t>(hood, kHoodKindB) == b);
+    return (a == 0 || static_cast<int32_t>(As<ifaces::cITSNeighborhoodInfo>(hood)->GetKind()) == a) && (b == -1 || As<ifaces::cITSNeighborhoodInfo>(hood)->GetCategory() == b);
 }
 } // namespace
 
 // ---- the name map ----
-
-NeighborhoodName::NeighborhoodName(const char *text)
-    : mVTable(GameAddress(kCStringVTable)), mString(text, std::strlen(text)), mRefCount(0)
-{
-}
-
-NeighborhoodName::NeighborhoodName(const char *data, uint32_t length)
-    : mVTable(GameAddress(kCStringVTable)), mString(data, length), mRefCount(0)
-{
-}
 
 bool NeighborhoodNameLess::operator()(const NeighborhoodName &a, const NeighborhoodName &b) const
 {
@@ -184,16 +119,16 @@ bool NeighborhoodNameLess::operator()(const NeighborhoodName &a, const Neighborh
 
 NeighborhoodNameEntry::~NeighborhoodNameEntry()
 {
-    DestroyList(&mHoods);
-    if (mObject) ReleaseObject(mObject);
+    mHoods.ReleaseAndFree();
+    if (mObject) As<cIGZUnknown>(mObject)->Release();
 }
 
 // ---- construction ----
 
 cTSNeighborhoodManager *cTSNeighborhoodManager::Create() { return new (std::nothrow) cTSNeighborhoodManager; }
 
-// The members after the body: the name map, then the id map (the list is a plain struct: the original's list destructor here).
-cTSNeighborhoodManager::~cTSNeighborhoodManager() { DestroyList(&mHoods); }
+// The members after the body: the name map, then the id map (the list is a plain struct, released here).
+cTSNeighborhoodManager::~cTSNeighborhoodManager() { mHoods.ReleaseAndFree(); }
 
 // ---- cIGZUnknown / cIGZSerializable ----
 
@@ -230,9 +165,9 @@ uint32_t cTSNeighborhoodManager::GetGZCLSID() { return kClassId; }
 
 bool cTSNeighborhoodManager::Write(ifaces::cIGZOStream *stream)
 {
-    Call<uint8_t>(stream, 9, uint32_t(2));
-    Call<uint8_t>(stream, 9, kStreamVersion);
-    return Call<uint8_t>(stream, 18) == 0;
+    stream->SetUint32(uint32_t(2));
+    stream->SetUint32(kStreamVersion);
+    return stream->GetError() == 0;
 }
 
 bool cTSNeighborhoodManager::Read(ifaces::cIGZIStream *stream)
@@ -241,28 +176,28 @@ bool cTSNeighborhoodManager::Read(ifaces::cIGZIStream *stream)
     // the stream pointer and the saved ecx (the serial face). Reproduced.
     int32_t version = int32_t(uintptr_t(stream));
     uint32_t second = uint32_t(uintptr_t(static_cast<cIGZSerializable *>(this)));
-    Call<uint8_t>(stream, 8, &version);
+    stream->GetSint32(&version);
     if (version >= 2) {
-        Call<uint8_t>(stream, 9, &second);
+        stream->GetUint32(&second);
         if (second > kStreamVersion) return false;
     }
-    return Call<uint8_t>(stream, 18) == 0;
+    return stream->GetError() == 0;
 }
 
 // ---- walking and lookups ----
 
 void *cTSNeighborhoodManager::First()
 {
-    mCursor = IdHead()->mLeft;
+    mCursor = mHoodsById.begin();
     return Next();
 }
 
 void *cTSNeighborhoodManager::Next()
 {
-    while (mCursor != IdHead()) {
-        void *hood = *reinterpret_cast<void **>(reinterpret_cast<char *>(mCursor) + 0x14);
-        const bool hidden = Call<uint8_t>(hood, kHoodHidden, uint32_t(1)) != 0;
-        mCursor = NextNode(mCursor);
+    while (mCursor != mHoodsById.end()) {
+        void *hood = mCursor->second.Get();
+        const bool hidden = As<ifaces::cITSNeighborhoodInfo>(hood)->HasFlags(1u);
+        ++mCursor;
         if (!hidden) return hood;
     }
     return nullptr;
@@ -280,12 +215,12 @@ void *cTSNeighborhoodManager::GetByName(const char *name)
     return entry ? entry->mObject : nullptr;
 }
 
-void *cTSNeighborhoodManager::FindAccepting(uint32_t value)
+void *cTSNeighborhoodManager::FindAccepting(const char *value)
 {
     for (auto &pair : mHoodsById) {
         void *hood = pair.second.Get();
-        void *group = Call<void *>(hood, kHoodGroup);
-        if (Call<uint8_t>(group, kGroupAccepts, value, uint32_t(0)) != 0) return hood;
+        auto *name = As<cIGZString>(As<ifaces::cITSNeighborhoodInfo>(hood)->GetName());
+        if (name->IsEqual(value, false)) return hood;
     }
     return nullptr;
 }
@@ -319,7 +254,7 @@ bool cTSNeighborhoodManager::Filter(ServiceRefVector *out, int32_t a, int32_t b)
     return out->mFirst != out->mLast;
 }
 
-int32_t cTSNeighborhoodManager::FilterWith(ServiceRefVector *out, void *predicate)
+int32_t cTSNeighborhoodManager::FilterWith(ServiceRefVector *out, cITSNeighborhoodInfoFilter *predicate)
 {
     const int32_t before = int32_t(out->Size());
     if (!predicate) {
@@ -327,39 +262,38 @@ int32_t cTSNeighborhoodManager::FilterWith(ServiceRefVector *out, void *predicat
     } else {
         for (void **p = mHoods.mFirst; p != mHoods.mLast; ++p) {
             void *hood = *p;
-            if (Call<uint8_t>(predicate, 0, hood) != 0) AppendCounted(out, hood);
+            if (predicate->Accept(hood)) AppendCounted(out, hood);
         }
     }
     return int32_t(out->Size()) - before;
 }
 
-void cTSNeighborhoodManager::Open(const uint32_t *key, uint32_t extra)
+void cTSNeighborhoodManager::Open(const cGZPersistResourceKey &key, const char *fileName)
 {
-    // An empty cRZString the option query fills.
-    NeighborhoodName option("");
-    appinit::CommonImplSlot4(kOptionQuery, uint32_t(uintptr_t(&option)), 1, 0, 0xffffffffu);
-    void *persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    // An empty string the option query fills.
+    cRZString option("");
+    appinit::GetAppOptionText(kOptionQuery, &option, 1, 0, 0xffffffffu);
+    auto *persist = PersistSystem();
     void *holder = nullptr;
-    using Open21 = uint32_t(__thiscall *)(void *, uint32_t, void **, uint32_t, const char *, uint32_t, uint32_t, uint32_t);
-    VirtualCall<Open21, 21>(persist, kPersistInterface, &holder, 1, option.mString.c_str(), extra, 1, 1);
-    SetKey(*reinterpret_cast<const cGZPersistResourceKey *>(key));
+    persist->OpenSegmentFromValues(kPersistInterface, &holder, 1, option.mString.c_str(), fileName, 1, 1);
+    SetKey(key);
     Load();
-    if (holder) ReleaseObject(holder);
+    if (holder) As<cIGZUnknown>(holder)->Release();
 }
 
 void cTSNeighborhoodManager::Clear()
 {
-    for (NeighborhoodTreeNode *node = IdHead()->mLeft; node != IdHead(); node = NextNode(node))
-        Call(*reinterpret_cast<void **>(reinterpret_cast<char *>(node) + 0x14), kHoodShutdown);
+    for (auto &pair : mHoodsById)
+        As<ifaces::cITSNeighborhoodInfo>(pair.second.Get())->Unload();
     mHoodsById.clear();
     mHoodsByName.clear();
     mNextId = 1;
-    mCursor = IdHead();
-    for (void **p = mHoods.mFirst; p != mHoods.mLast; ++p) Call(*p, kHoodShutdown);
+    mCursor = mHoodsById.end();
+    for (void **p = mHoods.mFirst; p != mHoods.mLast; ++p) As<ifaces::cITSNeighborhoodInfo>(*p)->Unload();
     void **end = mHoods.mLast;
     if (mHoods.mFirst != end) {
         for (void **p = mHoods.mFirst; p != end; ++p)
-            if (*p) ReleaseObject(*p);
+            if (*p) As<cIGZUnknown>(*p)->Release();
         mHoods.mLast = mHoods.mFirst;
     }
 }
@@ -368,67 +302,68 @@ void cTSNeighborhoodManager::Clear()
 
 uint8_t cTSNeighborhoodManager::Save()
 {
-    void *persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    auto *persist = PersistSystem();
     ServiceRefVector records{};
-    Call(persist, kPersistCollect, GetGroup(), &records);
-    for (NeighborhoodTreeNode *node = IdHead()->mLeft; node != IdHead(); node = NextNode(node)) {
-        void *hood = HoodAt(node);
-        if (hood && !Call<uint8_t>(hood, kHoodHidden, 1u))
-            Call(persist, kPersistCollect, Call(Call<void *>(hood, kHoodPersist), kResourceGroup), &records);
+    persist->GetSegmentsForGroup(GetGroup(), &records);
+    for (auto &pair : mHoodsById) {
+        void *hood = pair.second.Get();
+        if (hood && !As<ifaces::cITSNeighborhoodInfo>(hood)->HasFlags(1u))
+            persist->GetSegmentsForGroup(As<cIGZPersistResource>(As<ifaces::cITSNeighborhoodInfo>(hood)->AsPersistResource())->GetGroup(), &records);
     }
-    Call(persist, kPersistCloseList, &records);
-    uint8_t ok = Call<uint8_t>(persist, kPersistSave, static_cast<cIGZPersistResource *>(this), 0u);
+    void *recordsPtr = &records;
+    persist->FlushRollbackSegments(static_cast<void *const *>(recordsPtr));
+    uint8_t ok = persist->SaveResource(As<ifaces::cIGZPersistResource>(static_cast<cIGZPersistResource *>(this)), nullptr);
 
     void *holder = nullptr;
-    void *framework = GetDirectorFrameworkObject();
-    Call(framework, kFrameworkCreate, kSaveListenerClass, kSaveListenerInterface, &holder);
+    GZCOM()->GetClassObject(kSaveListenerClass, kSaveListenerInterface, &holder);
     if (holder) {
-        Call(holder, kListenerBegin);
+        As<ifaces::cITSSaveGameInfo>(holder)->Fill();
         const uint32_t group = GetGroup();
-        Call(holder, kListenerSaved, group, 1u);
+        As<ifaces::cITSSaveGameInfo>(holder)->Save(group, 1u);
     }
     uint8_t result = ok;
     if (ok) {
-        for (NeighborhoodTreeNode *node = IdHead()->mLeft; node != IdHead(); node = NextNode(node)) {
-            void *hood = HoodAt(node);
-            if (!hood || Call<uint8_t>(hood, kHoodHidden, 1u)) continue;
-            const uint32_t group = Call(Call<void *>(hood, kHoodPersist), kResourceGroup);
-            const uint32_t key[4] = {kHoodRecordType, group, 1, 0};
-            Call(Call<void *>(hood, kHoodPersist), kResourceSetKey, key);
-            ok &= Call<uint8_t>(hood, kHoodSave);
-            if (holder) Call(holder, kListenerSaved, group, 1u);
+        for (auto &pair : mHoodsById) {
+            void *hood = pair.second.Get();
+            if (!hood || As<ifaces::cITSNeighborhoodInfo>(hood)->HasFlags(1u)) continue;
+            // Original calls AsPersistResource() twice per hood (observed by NeighborhoodManager_Save).
+            auto *hoodInfo = As<ifaces::cITSNeighborhoodInfo>(hood);
+            const uint32_t group = As<cIGZPersistResource>(hoodInfo->AsPersistResource())->GetGroup();
+            const cGZPersistResourceKey key = {kHoodRecordType, group, 1, 0};
+            As<cIGZPersistResource>(hoodInfo->AsPersistResource())->SetKey(key);
+            ok &= hoodInfo->StoreTexts();
+            if (holder) As<ifaces::cITSSaveGameInfo>(holder)->Save(group, 1u);
         }
-        result = ok & Call<uint8_t>(persist, kPersistCommit, &records, 1u);
+        result = ok & persist->CommitSegmentsWithBackup(&records, 1u);
     }
-    if (holder) ReleaseObject(holder);
+    if (holder) As<cIGZUnknown>(holder)->Release();
     records.ReleaseAndFree();
     return result;
 }
 
-void cTSNeighborhoodManager::NextFreeName(void *name)
+void cTSNeighborhoodManager::NextFreeName(cIGZString *name)
 {
-    using Sprintf = void(__cdecl *)(void *, const char *, ...);
-    const char *format = GameAddress<const char>(kNameFormat);
+    const char *format = kNameFormat;
     int32_t number = 1;
     do {
-        VirtualSlot<Sprintf>(name, kStringSprintf)(name, format, number);
+        name->Sprintf(format, number);
         ++number;
-    } while (FindNamed(mHoodsByName, Call<const char *>(name, kStringText)));
+    } while (FindNamed(mHoodsByName, name->ToChar()));
 
-    NeighborhoodName path("");
-    auto *pathString = reinterpret_cast<cRZString *>(&path);
-    OriginalFunction<PathFromText, 0xc0b362>()(Call<const char *>(name, kStringText), &path, 1, 0xffffffffu);
-    if (as2::DirectoryExists(pathString)) {
+    cRZString path("");
+    BuildNeighborhoodPathFromChars(name->ToChar(), path.AsInterface(), true, -1);
+    if (as2::DirectoryExists(&path)) {
         do {
-            VirtualSlot<Sprintf>(name, kStringSprintf)(name, format, number);
+            name->Sprintf(format, number);
             ++number;
-            OriginalFunction<PathFromText, 0xc0b362>()(Call<const char *>(name, kStringText), &path, 1, 0xffffffffu);
-        } while (as2::DirectoryExists(pathString));
+            BuildNeighborhoodPathFromChars(name->ToChar(), path.AsInterface(), true, -1);
+        } while (as2::DirectoryExists(&path));
     }
 }
 
 bool cTSNeighborhoodManager::Add(void *hood)
 {
+    auto *hoodInfo = As<ifaces::cITSNeighborhoodInfo>(hood);
     const auto named = FindName(mHoodsByName, NameOf(hood));
     if (named != mHoodsByName.end()) {
         const NeighborhoodNameEntry &entry = named->second;
@@ -438,65 +373,64 @@ bool cTSNeighborhoodManager::Add(void *hood)
     }
 
     // A fresh id when it has none (the tutorial keeps 0) or when its id is taken.
-    bool fresh = Call<int32_t>(hood, kHoodId) == -1;
-    if (!fresh && Call(hood, kHoodId) == 0) {
-        void *text = Call<void *>(hood, kHoodName);
-        fresh = !Call<uint8_t>(text, kStringEquals, GameAddress<const char>(kTutorialName), 0xffffffffu, 1u);
+    bool fresh = hoodInfo->GetNumber() == -1;
+    if (!fresh && hoodInfo->GetNumber() == 0) {
+        auto *text = As<cIGZString>(hoodInfo->GetFilePrefix());
+        fresh = !text->IsEqual(kTutorialPrefix, 0xffffffffu, true);
     }
-    if (fresh) Call(hood, kHoodSetId, mNextId++);
-    while (mHoodsById.find(Call(hood, kHoodId)) != mHoodsById.end()) Call(hood, kHoodSetId, mNextId++);
+    if (fresh) hoodInfo->SetNumber(mNextId++);
+    while (mHoodsById.find(uint32_t(hoodInfo->GetNumber())) != mHoodsById.end()) hoodInfo->SetNumber(mNextId++);
 
     {
-        const uint32_t id = Call(hood, kHoodId);
-        AddRefObject(hood); // the original holds it while it inserts
+        const uint32_t id = uint32_t(hoodInfo->GetNumber());
+        As<cIGZUnknown>(hood)->AddRef(); // the original holds it while it inserts
         // The loop above leaves the id unmapped, so this always inserts; the original still checks.
         auto inserted = mHoodsById.try_emplace(id);
         if (inserted.second) inserted.first->second.Assign(hood);
-        ReleaseObject(hood);
+        As<cIGZUnknown>(hood)->Release();
     }
 
     if (named == mHoodsByName.end()) {
         // The original builds the record on the stack (one reference), copies it into a pair (another) and the pair into the
         // map (the one that stays), then lets go of the two copies.
-        AddRefObject(hood);
+        As<cIGZUnknown>(hood)->AddRef();
         NeighborhoodName key = NameOf(hood);
-        AddRefObject(hood);
+        As<cIGZUnknown>(hood)->AddRef();
         NeighborhoodNameEntry &entry = mHoodsByName.try_emplace(key).first->second;
-        AddRefObject(hood);
+        As<cIGZUnknown>(hood)->AddRef();
         entry.mObject = hood;
-        ReleaseObject(hood);
-        ReleaseObject(hood);
+        As<cIGZUnknown>(hood)->Release();
+        As<cIGZUnknown>(hood)->Release();
     } else {
         NeighborhoodNameEntry &entry = named->second;
-        if (Call<int32_t>(hood, kHoodKindA) == kMainNeighborhood) {
+        if (static_cast<int32_t>(hoodInfo->GetKind()) == kMainNeighborhood) {
             // A main neighbourhood takes the record's place; the one it replaces joins the list.
             entry.mHoods.PushBack(entry.mObject);
             void *old = entry.mObject;
             if (hood != old) {
-                AddRefObject(hood);
+                As<cIGZUnknown>(hood)->AddRef();
                 entry.mObject = hood;
-                if (old) ReleaseObject(old);
+                if (old) As<cIGZUnknown>(old)->Release();
             }
         } else {
-            AddRefObject(hood);
+            As<cIGZUnknown>(hood)->AddRef();
             entry.mHoods.PushBack(hood);
-            ReleaseObject(hood);
+            As<cIGZUnknown>(hood)->Release();
         }
     }
 
-    CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); // fetched and never used
-    NeighborhoodName savePath("");
-    OriginalFunction<PathFromName, 0xc0b232>()(Call<void *>(hood, kHoodName), &savePath, 1, 0xffffffffu);
-    // 0x1c5031, ours (lane LY); the name has cRZString's layout.
-    folders::EnsureDirectory(reinterpret_cast<cRZString *>(&savePath));
-    NeighborhoodName storePath("");
-    OriginalFunction<PathFromName, 0xc0b150>()(Call<void *>(hood, kHoodName), &storePath, 1, 0xffffffffu);
-    folders::EnsureDirectory(reinterpret_cast<cRZString *>(&storePath));
+    PersistSystem(); // fetched and never used
+    cRZString savePath("");
+    BuildNeighborhoodLotsPath(As<cIGZString>(hoodInfo->GetFilePrefix()), savePath.AsInterface(), true, -1);
+    // 0x1c5031, ours (lane LY).
+    folders::EnsureDirectory(&savePath);
+    cRZString storePath("");
+    BuildNeighborhoodCharactersPath(As<cIGZString>(hoodInfo->GetFilePrefix()), storePath.AsInterface(), true, -1);
+    folders::EnsureDirectory(&storePath);
 
-    void *message = NewMessage(kMessageAdded);
-    void *text = ::operator new(sizeof(NeighborhoodName));
-    if (text) text = new (text) NeighborhoodName(NameOf(hood));
-    Call(message, kMessageObject, text);
+    cRZMessage2Standard *message = NewMessage(kMessageAdded);
+    auto *text = new (std::nothrow) cRZString(NameOf(hood));
+    message->SetString(text);
     PostAndRelease(message);
     return 1;
 }
@@ -504,17 +438,17 @@ bool cTSNeighborhoodManager::Add(void *hood)
 bool cTSNeighborhoodManager::Remove(void *hood)
 {
     if (!hood) return 0;
-    const uint32_t id = Call(hood, kHoodId);
-    const int32_t kind = Call<int32_t>(hood, kHoodKindA);
-    void *message;
+    auto *hoodInfo = As<ifaces::cITSNeighborhoodInfo>(hood);
+    const uint32_t id = uint32_t(hoodInfo->GetNumber());
+    const int32_t kind = static_cast<int32_t>(hoodInfo->GetKind());
+    cRZMessage2Standard *message;
     if (kind == kMainNeighborhood) {
         message = NewMessage(kMessageMainRemoved);
-        void *text = ::operator new(sizeof(NeighborhoodName));
-        if (text) text = static_cast<cRZString *>(text)->Construct(*static_cast<const cIGZString *>(Call<void *>(hood, kHoodName)));
-        Call(message, kMessageObject, text);
+        auto *text = new (std::nothrow) cRZString(*As<cIGZString>(hoodInfo->GetFilePrefix()));
+        message->SetString(text);
     } else {
         message = NewMessage(kMessageRemoved);
-        Call(message, kMessageValue0, Call(hood, kHoodId));
+        message->SetData1(uint32_t(hoodInfo->GetNumber()));
     }
     PostAndRelease(message);
 
@@ -526,7 +460,7 @@ bool cTSNeighborhoodManager::Remove(void *hood)
     if (kind == kMainNeighborhood) {
         void **end = list.mLast;
         // ORIGINAL-BUG: a null entry in the list is asked for its id (slot 12 through a null pointer) and crashes.
-        for (void **p = list.mFirst; p != end; ++p) mHoodsById.erase(Call(*p, kHoodId));
+        for (void **p = list.mFirst; p != end; ++p) mHoodsById.erase(uint32_t(As<ifaces::cITSNeighborhoodInfo>(*p)->GetNumber()));
         mHoodsByName.erase(named);
         return 1;
     }
@@ -539,11 +473,11 @@ bool cTSNeighborhoodManager::Remove(void *hood)
         void *moved = *next;
         void *old = next[-1];
         if (moved == old) continue;
-        if (moved) AddRefObject(moved);
+        if (moved) As<cIGZUnknown>(moved)->AddRef();
         next[-1] = moved;
-        if (old) ReleaseObject(old);
+        if (old) As<cIGZUnknown>(old)->Release();
     }
-    if (void *last = list.mLast[-1]) ReleaseObject(last);
+    if (void *last = list.mLast[-1]) As<cIGZUnknown>(last)->Release();
     --list.mLast;
     return 1;
 }
@@ -564,7 +498,6 @@ uint32_t __fastcall Adapters::Release(Self *self, void *)
     [[msvc::forceinline_calls]] return self->Self::Release();
 }
 
-
 bool __fastcall Adapters::HasPackage(Self *self, void *, void *hood)
 {
     [[msvc::forceinline_calls]] return self->Self::HasPackage(hood);
@@ -580,28 +513,10 @@ void __fastcall Adapters::DeleteFiles(Self *self, void *, void *hood)
     [[msvc::forceinline_calls]] return self->Self::DeleteFiles(hood);
 }
 
-
-
 void *__fastcall Adapters::First(Self *self, void *)
 {
     [[msvc::forceinline_calls]] return self->Self::First();
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-// 0x4a1fb0: the scalar deleting destructor (the destructor is inline in the original too).
-
-
 
 uint32_t __fastcall Adapters::GetGZCLSID(cIGZSerializable *face, void *)
 {

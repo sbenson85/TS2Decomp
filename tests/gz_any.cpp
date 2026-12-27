@@ -1,9 +1,14 @@
 // Differential tests for the cIGZAny values (src/gz/cGZAny.*): the scalar Anys, AnyAny and AnyString. AnyStringSet
 // and its set are in tests/gz_any_string_set.cpp.
 //
+// Our side calls the hook entry points (gz::AnyAdapters and the constructor / destructor adapters, src/gz/cGZAny.h) on
+// objects laid out as the game's; the words our code leaves where the original leaves a game vtable (a copy's, a clone's,
+// cIGZAny's after a destructor) are compared as vtable pairs (tests/vt_pairs.cpp).
+//
 // Calls the values make through other objects' vtables (GetType of the source and of this in Assign, AddRef /
 // Release / CompareTo of the held strings) reach recording fakes, and the logs are compared with the results.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "gz/cGZAny.h"
 #include "heap_poison.h"
@@ -119,7 +124,8 @@ template <typename Ours> void RunScalarAssign(difftest::Context &ctx, uint32_t r
             FakeAny source{gFakeAnyVTable, valueSource, typeSource, 2};
             const void *from = self ? &target : &source;
             gEvents.clear();
-            result[side] = side == 0 ? orig(&target, from) : reinterpret_cast<Ours *>(&target)->Assign(from);
+            result[side] = side == 0 ? orig(&target, from) : gz::AnyAdapters<Ours>::Assign(reinterpret_cast<Ours *>(&target), nullptr,
+                                                                                 static_cast<const cIGZAny *>(from));
             after[side] = target.value;
             events[side] = gEvents;
             if (source.value != valueSource) ctx.Fail("Assign wrote the source");
@@ -145,7 +151,8 @@ template <typename Ours> void RunCompare(difftest::Context &ctx, uint32_t rva, u
         if (rng() % 8 == 0) b = a ^ (1u << (rng() % 32)); // neighbours, sign flips
         uint32_t objA[2] = {0, a}, objB[2] = {0, b};
         int32_t want = orig(objA, objB);
-        int32_t got = reinterpret_cast<const Ours *>(objA)->Compare(objB);
+        int32_t got = gz::AnyAdapters<Ours>::Compare(reinterpret_cast<const Ours *>(objA), nullptr,
+                                                     reinterpret_cast<const cIGZAny *>(objB));
         ++ctx.cases;
         if (want != got) ctx.Fail("Compare %08x with %08x: %d/%d", a, b, want, got);
     }
@@ -174,7 +181,7 @@ template <typename Ours> void RunClone(difftest::Context &ctx, uint32_t rva, uin
         uint32_t made[2][2];
         heappoison::Scope poison(ctx, i % 2 ? 0x5a : 0xcd); // every heap block poisoned on both sides (DT)
         for (int side = 0; side < 2; ++side) {
-            void *copy = side == 0 ? orig(source) : static_cast<void *>(reinterpret_cast<const Ours *>(source)->Clone());
+            void *copy = side == 0 ? orig(source) : static_cast<void *>(gz::AnyAdapters<Ours>::Clone(reinterpret_cast<const Ours *>(source), nullptr));
             if (!copy) {
                 ctx.Fail("Clone returned null");
                 return;
@@ -187,7 +194,7 @@ template <typename Ours> void RunClone(difftest::Context &ctx, uint32_t rva, uin
         // byte at +4): under the poisoned heap they hold the pattern on both sides, so the two clones are compared whole;
         // only the comparison with the source is limited to the byte.
         uint32_t mask = byteOnly ? 0xffu : 0xffffffffu;
-        if (made[0][0] != made[1][0] || made[0][0] != reinterpret_cast<uintptr_t>(gameVTable) ||
+        if (made[0][0] != reinterpret_cast<uintptr_t>(gameVTable) || !vtpair::Same(made[0][0], made[1][0]) ||
             made[0][1] != made[1][1] || (made[0][1] & mask) != (source[1] & mask))
             ctx.Fail("Clone of %08x: %08x %08x / %08x %08x", source[1], made[0][0], made[0][1], made[1][0], made[1][1]);
     }
@@ -195,7 +202,9 @@ template <typename Ours> void RunClone(difftest::Context &ctx, uint32_t rva, uin
 
 // ---- deleting destructors: the vtable becomes cIGZAny's, the object is freed on flags & 1, this returned ----
 
-template <typename Ours> void RunDeletingDestructor(difftest::Context &ctx, uint32_t rva, uint32_t size, uint32_t seed)
+template <typename Ours>
+void RunDeletingDestructor(difftest::Context &ctx, uint32_t rva, uint32_t size, uint32_t seed,
+                           Ours *(__fastcall *ours)(Ours *, void *, uint32_t))
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(rva);
     const uintptr_t anyVTable = reinterpret_cast<uintptr_t>(ctx.image.At<void>(gzany::kAnyVTable));
@@ -208,7 +217,7 @@ template <typename Ours> void RunDeletingDestructor(difftest::Context &ctx, uint
             obj[0] = rng();
             obj[1] = payload;
             difftest::FreeRecorder rec;
-            void *ret = side == 0 ? orig(obj, flags) : reinterpret_cast<Ours *>(obj)->DeletingDestructor(flags);
+            void *ret = side == 0 ? orig(obj, flags) : static_cast<void *>(ours(reinterpret_cast<Ours *>(obj), nullptr, flags));
             rec.Stop();
             bool freed = rec.Freed(obj);
             ++ctx.cases;
@@ -216,7 +225,8 @@ template <typename Ours> void RunDeletingDestructor(difftest::Context &ctx, uint
             if (freed != ((flags & 1) != 0) || rec.Count() != (freed ? 1u : 0u))
                 ctx.Fail("deleting destructor side %d flags %08x: freed %d, %zu frees", side, flags, freed, rec.Count());
             if (!freed) {
-                if (obj[0] != anyVTable || obj[1] != payload) ctx.Fail("deleting destructor side %d left %08x %08x", side, obj[0], obj[1]);
+                bool reset = side == 0 ? obj[0] == anyVTable : vtpair::Same(anyVTable, obj[0]);
+                if (!reset || obj[1] != payload) ctx.Fail("deleting destructor side %d left %08x %08x", side, obj[0], obj[1]);
                 ::operator delete(obj);
             }
         }
@@ -231,60 +241,55 @@ template <typename Ours> void RunTypeSlots(difftest::Context &ctx, uint32_t type
     auto name = ctx.Original<const char *(__thiscall *)(const void *)>(nameRva);
     uint32_t obj[2] = {0, 0};
     ++ctx.cases;
-    if (type(obj) != reinterpret_cast<const Ours *>(obj)->GetType()) ctx.Fail("GetType differs");
-    ++ctx.cases;
-    if (name(obj) != reinterpret_cast<const Ours *>(obj)->GetTypeName()) ctx.Fail("GetTypeName differs");
+    if (type(obj) != gz::AnyAdapters<Ours>::GetType(reinterpret_cast<const Ours *>(obj), nullptr)) ctx.Fail("GetType differs");
+    ++ctx.cases; // the text, not the pointer: the original returns its own string, ours a literal of ours
+    if (std::strcmp(name(obj), gz::AnyAdapters<Ours>::GetTypeName(reinterpret_cast<const Ours *>(obj), nullptr)) != 0)
+        ctx.Fail("GetTypeName differs");
 }
 
 } // namespace
 
 DIFF_TEST(GZAny_cIGZAnyDeletingDestructor, 0x14c840)
 {
-    RunDeletingDestructor<cGZAny>(ctx, 0x14c840, 4, 1);
+    RunDeletingDestructor<cIGZAny>(ctx, 0x14c840, 4, 1, &cIGZAnyAdapters::DeletingDestructor);
 }
 
-// AnyUint32, AnyBoolean and AnyFloat32 are in the standalone shape: tests/gz_any_shape.cpp.
+// AnyUint32, AnyBoolean and AnyFloat32 objects of ours: tests/gz_any_shape.cpp.
 
-// 0x14c5f0: AnyUint32's and AnyBoolean's slot 0 (8-byte objects), hooked as cGZAny::ValueDeletingDestructor.
-namespace {
-struct ValueAny : cGZAny {
-    void *DeletingDestructor(uint32_t flags) { return ValueDeletingDestructor(flags); }
-};
-} // namespace
-
+// 0x14c5f0: AnyUint32's and AnyBoolean's slot 0 (8-byte objects), hooked through AnyUint32's adapter.
 DIFF_TEST(GZAny_ValueDeletingDestructor, 0x14c5f0)
 {
-    RunDeletingDestructor<ValueAny>(ctx, 0x14c5f0, 8, 2);
+    RunDeletingDestructor<gz::AnyUint32>(ctx, 0x14c5f0, 8, 2, &gz::AnyAdapters<gz::AnyUint32>::DeletingDestructor);
 }
 
 DIFF_TEST(GZAny_ScalarDeletingDestructors, 0x1bedcb)
 {
-    RunDeletingDestructor<AnySint32>(ctx, 0x1bedcb, 8, 3);
+    RunDeletingDestructor<gz::AnySint32>(ctx, 0x1bedcb, 8, 3, &gz::AnyAdapters<gz::AnySint32>::DeletingDestructor);
 }
 
 DIFF_TEST(GZAny_ScalarAssign, 0x1bf068)
 {
-    RunScalarAssign<AnySint32>(ctx, 0x1bf068, false, 6);
+    RunScalarAssign<gz::AnySint32>(ctx, 0x1bf068, false, 6);
 }
 
 DIFF_TEST(GZAny_ScalarCompare, 0x1befcf)
 {
-    RunCompare<AnySint32>(ctx, 0x1befcf, &Payload, 9);
-    RunCompare<AnyAny>(ctx, 0x1bef94, &Payload, 11);
+    RunCompare<gz::AnySint32>(ctx, 0x1befcf, &Payload, 9);
+    RunCompare<gz::AnyAny>(ctx, 0x1bef94, &Payload, 11);
 }
 
 DIFF_TEST(GZAny_ScalarClone, 0x1bef56)
 {
-    RunClone<AnySint32>(ctx, 0x1bef56, gzany::kSint32VTable, false, 14);
-    RunClone<AnyAny>(ctx, 0x1bef14, gzany::kAnyAnyVTable, false, 16);
+    RunClone<gz::AnySint32>(ctx, 0x1bef56, gzany::kSint32VTable, false, 14);
+    RunClone<gz::AnyAny>(ctx, 0x1bef14, gzany::kAnyAnyVTable, false, 16);
 }
 
 DIFF_TEST(GZAny_TypeSlots, 0x1bf5c5)
 {
-    RunTypeSlots<AnySint32>(ctx, 0x1bf5c5, 0x1bf5dd);
-    RunTypeSlots<AnyAny>(ctx, 0x1bf5b9, 0x1bf5d1);
-    RunTypeSlots<AnyString>(ctx, 0x1bf5cb, 0x1bf5e3);
-    RunTypeSlots<AnyStringSet>(ctx, 0x238790, 0x238796);
+    RunTypeSlots<gz::AnySint32>(ctx, 0x1bf5c5, 0x1bf5dd);
+    RunTypeSlots<gz::AnyAny>(ctx, 0x1bf5b9, 0x1bf5d1);
+    RunTypeSlots<gz::AnyString>(ctx, 0x1bf5cb, 0x1bf5e3);
+    RunTypeSlots<gz::AnyStringSet>(ctx, 0x238790, 0x238796);
 }
 
 // ---- AnyString ----
@@ -324,7 +329,8 @@ DIFF_TEST(GZAny_StringCopyConstruct, 0x1bec79)
             uint32_t target[2] = {rng(), rng()};
             gEvents.clear();
             void *ret = side == 0 ? orig(target, source)
-                                  : reinterpret_cast<AnyString *>(target)->Construct(*reinterpret_cast<const AnyString *>(source));
+                                  : gz::AnyStringAdapters::CopyConstruct(target, nullptr,
+                                                                         reinterpret_cast<const gz::AnyString *>(source));
             if (ret != target) ctx.Fail("copy construct returned another object");
             made[side][0] = target[0];
             made[side][1] = static_cast<uint32_t>(w.IndexOf(reinterpret_cast<void *>(static_cast<uintptr_t>(target[1]))));
@@ -332,7 +338,7 @@ DIFF_TEST(GZAny_StringCopyConstruct, 0x1bec79)
             finalRefs[side] = held < 0 ? 0 : w.strings[held].refs;
         }
         ++ctx.cases;
-        if (made[0][0] != vt || made[1][0] != vt || made[0][1] != made[1][1] || events[0] != events[1] ||
+        if (made[0][0] != vt || !vtpair::Same(vt, made[1][0]) || made[0][1] != made[1][1] || events[0] != events[1] ||
             finalRefs[0] != finalRefs[1])
             ctx.Fail("AnyString copy of string %d differs", held);
     }
@@ -362,9 +368,10 @@ DIFF_TEST(GZAny_StringDestruct, 0x1bed50)
             difftest::FreeRecorder rec;
             if (!viaDeleting) {
                 if (side == 0) orig(obj);
-                else reinterpret_cast<AnyString *>(obj)->Destruct();
+                else gz::AnyStringAdapters::Destruct(reinterpret_cast<gz::AnyString *>(obj), nullptr);
             } else {
-                void *ret = side == 0 ? deleting(obj, flags) : reinterpret_cast<AnyString *>(obj)->DeletingDestructor(flags);
+                void *ret = side == 0 ? deleting(obj, flags) : static_cast<void *>(gz::AnyAdapters<gz::AnyString>::DeletingDestructor(
+                                                       reinterpret_cast<gz::AnyString *>(obj), nullptr, flags));
                 if (ret != obj) ctx.Fail("deleting destructor returned another object");
             }
             rec.Stop();
@@ -381,7 +388,7 @@ DIFF_TEST(GZAny_StringDestruct, 0x1bed50)
         ++ctx.cases;
         bool shouldFree = viaDeleting && (flags & 1);
         if (freed[0] != shouldFree || freed[1] != shouldFree || events[0] != events[1] ||
-            (!shouldFree && (made[0][0] != anyVT || made[1][0] != anyVT || made[0][1] != made[1][1])))
+            (!shouldFree && (made[0][0] != anyVT || !vtpair::Same(anyVT, made[1][0]) || made[0][1] != made[1][1])))
             ctx.Fail("AnyString destruct (deleting %d, flags %08x, string %d) differs", viaDeleting, flags, held);
     }
 }
@@ -406,7 +413,8 @@ DIFF_TEST(GZAny_StringAssign, 0x1bf097)
             FakeAny source{gFakeAnyVTable, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.Get(heldSource))), typeSource, 2};
             const void *from = self ? &target : &source;
             gEvents.clear();
-            result[side] = side == 0 ? orig(&target, from) : reinterpret_cast<AnyString *>(&target)->Assign(from);
+            result[side] = side == 0 ? orig(&target, from) : gz::AnyAdapters<gz::AnyString>::Assign(reinterpret_cast<gz::AnyString *>(&target), nullptr,
+                                                                                         static_cast<const cIGZAny *>(from));
             after[side] = w.IndexOf(reinterpret_cast<void *>(static_cast<uintptr_t>(target.value)));
             events[side] = gEvents;
             for (int k = 0; k < 3; ++k) refs[side][k] = w.strings[k].refs;
@@ -433,7 +441,8 @@ DIFF_TEST(GZAny_StringCompare, 0x1befeb)
             int32_t want = orig(objA, objB);
             std::vector<uint32_t> wantEvents = gEvents;
             gEvents.clear();
-            int32_t got = reinterpret_cast<const AnyString *>(objA)->Compare(objB);
+            int32_t got = gz::AnyAdapters<gz::AnyString>::Compare(reinterpret_cast<const gz::AnyString *>(objA), nullptr,
+                                                                  reinterpret_cast<const cIGZAny *>(objB));
             ++ctx.cases;
             if (want != got || wantEvents != gEvents) ctx.Fail("AnyString Compare %d %d: %d/%d", a, b, want, got);
         }
@@ -453,8 +462,10 @@ DIFF_TEST(GZAny_StringClone, 0x1bef77)
             StringWorld w{{{gFakeStringVTable, 4, 0}, {gFakeStringVTable, 4, 1}, {gFakeStringVTable, 4, 2}}};
             uint32_t source[2] = {0x5a5a5a5a, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w.Get(held)))};
             gEvents.clear();
-            auto *copy = static_cast<uint32_t *>(side == 0 ? orig(source)
-                                                           : static_cast<void *>(reinterpret_cast<const AnyString *>(source)->Clone()));
+            auto *copy = static_cast<uint32_t *>(
+                side == 0 ? orig(source)
+                          : static_cast<void *>(gz::AnyAdapters<gz::AnyString>::Clone(
+                                reinterpret_cast<const gz::AnyString *>(source), nullptr)));
             made[side][0] = copy[0];
             made[side][1] = static_cast<uint32_t>(w.IndexOf(reinterpret_cast<void *>(static_cast<uintptr_t>(copy[1]))));
             ::operator delete(copy);
@@ -462,7 +473,8 @@ DIFF_TEST(GZAny_StringClone, 0x1bef77)
             refs[side] = held < 0 ? 0 : w.strings[held].refs;
         }
         ++ctx.cases;
-        if (made[0][0] != vt || made[1][0] != vt || made[0][1] != made[1][1] || events[0] != events[1] || refs[0] != refs[1])
+        if (made[0][0] != vt || !vtpair::Same(vt, made[1][0]) || made[0][1] != made[1][1] || events[0] != events[1] ||
+            refs[0] != refs[1])
             ctx.Fail("AnyString Clone of string %d differs", held);
     }
 }
@@ -485,10 +497,11 @@ DIFF_TEST(GZAny_StringConstructFromText, 0x1ce6ab)
                 uint32_t obj[2] = {0x11111111, 0x22222222};
                 void *ret;
                 if (useChar)
-                    ret = side == 0 ? fromChar(obj, text) : reinterpret_cast<AnyString *>(obj)->Construct(text);
+                    ret = side == 0 ? fromChar(obj, text) : static_cast<void *>(gz::AnyStringAdapters::ConstructFromChar(obj, nullptr, text));
                 else
                     ret = side == 0 ? fromString(obj, src)
-                                    : reinterpret_cast<AnyString *>(obj)->Construct(*reinterpret_cast<const cIGZString *>(src));
+                                    : static_cast<void *>(gz::AnyStringAdapters::ConstructFromString(
+                                          obj, nullptr, reinterpret_cast<const cIGZString *>(src)));
                 if (ret != obj) ctx.Fail("text constructor returned another object");
                 auto *made = reinterpret_cast<cRZString *>(static_cast<uintptr_t>(obj[1]));
                 vts[side] = obj[0];
@@ -501,7 +514,7 @@ DIFF_TEST(GZAny_StringConstructFromText, 0x1ce6ab)
                 ::operator delete(src);
             }
             ++ctx.cases;
-            if (vts[0] != vt || vts[1] != vt || strVts[0] != stringVT || strVts[1] != stringVT || seen[0] != text ||
+            if (vts[0] != vt || !vtpair::Same(vt, vts[1]) || strVts[0] != stringVT || !vtpair::Same(uint32_t(stringVT), strVts[1]) || seen[0] != text ||
                 seen[1] != text || refs[0] != 1 || refs[1] != 1)
                 ctx.Fail("AnyString from \"%s\" (char %d): refs %u/%u", text, useChar, refs[0], refs[1]);
         }

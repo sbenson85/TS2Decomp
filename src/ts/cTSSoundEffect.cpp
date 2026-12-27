@@ -1,7 +1,7 @@
 #include "ts/cTSSoundEffect.h"
+#include "rz/ServiceGetters.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "audio/cTSAudioEvent.h" // cITSAudioEvent
 #include "gz/cIGZCOM.h"
 #include "rz/StaticGetters.h"
 #include "ts/EffectsPosition.h"
@@ -18,28 +18,19 @@ namespace {
 constexpr uint32_t kMessageClass = 0xcbc79579; // the director's message to the sound renderer
 constexpr uint32_t kMessageIid = 0x0bc7957d;
 
-// The message object's slots (named from their uses here).
-using SetTypeFn = void(__thiscall *)(void *, uint32_t);
-using SetWordFn = void(__thiscall *)(void *, uint32_t, uint32_t);
-using SetFloatFn = void(__thiscall *)(void *, uint32_t, float);
-using SetVectorFn = void(__thiscall *)(void *, uint32_t, const float *);
-using SendFn = void(__thiscall *)(void *, void *);
-
-void SetType(void *m, uint32_t type) { VirtualCall<SetTypeFn, 5>(m, type); }
-void SetWord(void *m, uint32_t key, uint32_t value) { VirtualCall<SetWordFn, 12>(m, key, value); }
-void SetFloat(void *m, uint32_t key, float value) { VirtualCall<SetFloatFn, 9>(m, key, value); }
-void SetVector(void *m, uint32_t key, const float *value) { VirtualCall<SetVectorFn, 18>(m, key, value); }
-
 // A message made by the director framework, null when it can't (the holder drops its reference when it goes).
 struct Message {
     fx::CountedRef<cIGZUnknown> mRef;
     bool Make()
     {
-        auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+        cIGZCOM *com = GZCOM();
         mRef.Reset();
-        return uint8_t(com->GetClassObject(kMessageClass, kMessageIid, reinterpret_cast<void **>(mRef.Address()))) != 0;
+        void *raw = nullptr;
+        const bool ok = uint8_t(com->GetClassObject(kMessageClass, kMessageIid, &raw)) != 0;
+        mRef.Adopt(static_cast<cIGZUnknown *>(raw));
+        return ok;
     }
-    void *Get() const { return mRef.Get(); }
+    cITSAudioEvent *Get() const { return static_cast<cITSAudioEvent *>(mRef.Get()); }
 };
 
 // Keys of the message's words.
@@ -66,21 +57,21 @@ cITSComponentEffect *__cdecl cTSSoundEffect::Create(const cTSSoundDescription *d
 void cTSSoundEffect::Start(uint32_t)
 {
     if (mRunning) return;
-    mService.Assign(static_cast<cIGZUnknown *>(OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()()));
+    mService.Assign(static_cast<cIGZUnknown *>(GetCachedSoundProbe()));
     mElapsed = 0;
     mNextRepeat = 0;
-    mHandle = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this));
+    mHandle = std::bit_cast<uint32_t>(this);
     if (mService.Get()) {
         Message message;
         if (message.Make()) {
-            SetType(message.Get(), 0xea451903);
-            SetWord(message.Get(), kKeySound, mDescription->mSound);
-            SetWord(message.Get(), kKeyHandle, mHandle);
-            SetWord(message.Get(), kKeyOwner, 0);
-            SetWord(message.Get(), kKeyMode, 0);
-            SetWord(message.Get(), kKeyFlag, mDescription->mFlags & 1);
-            if ((mDescription->mFlags >> 1) & 1) SetFloat(message.Get(), kKeyVolume, mDescription->mFloat10);
-            VirtualCall<SendFn, 12>(mService.Get(), message.Get());
+            message.Get()->SetEventId(0xea451903);
+            message.Get()->SetUint32(kKeySound, mDescription->mSound);
+            message.Get()->SetUint32(kKeyHandle, mHandle);
+            message.Get()->SetUint32(kKeyOwner, 0);
+            message.Get()->SetUint32(kKeyMode, 0);
+            message.Get()->SetUint32(kKeyFlag, mDescription->mFlags & 1);
+            if ((mDescription->mFlags >> 1) & 1) message.Get()->SetFloat(kKeyVolume, mDescription->mVolume);
+            static_cast<cITSSoundEffectRenderer *>(mService.Get())->Send(message.Get());
         }
     }
     mRunning = true;
@@ -93,32 +84,32 @@ void cTSSoundEffect::Stop(uint32_t how)
     if (!mService.Get()) return;
     Message message;
     if (message.Make()) {
-        SetType(message.Get(), 0x6a451908);
-        SetWord(message.Get(), kKeyHandle, mHandle);
-        SetWord(message.Get(), kKeyFlag, how == 1);
-        VirtualCall<SendFn, 12>(mService.Get(), message.Get());
+        message.Get()->SetEventId(0x6a451908);
+        message.Get()->SetUint32(kKeyHandle, mHandle);
+        message.Get()->SetUint32(kKeyFlag, how == 1);
+        static_cast<cITSSoundEffectRenderer *>(mService.Get())->Send(message.Get());
     }
     mService.Reset();
 }
 
 void cTSSoundEffect::AddToScene(void *step, void *)
 {
-    const float elapsed = Add(std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(step))), mElapsed);
+    const float elapsed = Add(std::bit_cast<float>(step), mElapsed);
     mElapsed = elapsed;
-    const float period = mDescription->mFloat8;
+    const float period = mDescription->mRepeatPeriod;
     if (period > 0.0f && elapsed > mNextRepeat) {
         mNextRepeat = Add(period, elapsed);
         if (mService.Get()) {
             Message message;
             if (message.Make()) {
-                SetType(message.Get(), 0xca45190f);
-                SetWord(message.Get(), kKeyHandle, mHandle);
-                SetVector(message.Get(), kKeyPosition, mPosition);
-                VirtualCall<SendFn, 12>(mService.Get(), message.Get());
+                message.Get()->SetEventId(0xca45190f);
+                message.Get()->SetUint32(kKeyHandle, mHandle);
+                message.Get()->SetVector3(kKeyPosition, mPosition);
+                static_cast<cITSSoundEffectRenderer *>(mService.Get())->Send(message.Get());
             }
         }
     }
-    const float duration = mDescription->mFloatC;
+    const float duration = mDescription->mDuration;
     if (duration > 0.0f && duration < mElapsed) Stop(1);
 }
 

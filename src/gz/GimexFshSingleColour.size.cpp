@@ -8,8 +8,6 @@
 // may read, so they stay there.
 #include "gz/GimexFshEncode.h"
 
-#include "game/game.h"
-
 #include <cmath>
 
 namespace gimex {
@@ -18,13 +16,6 @@ namespace fsh {
 
 namespace {
 
-constexpr uint32_t kTableRva = 0x10e9858;       // [value][channel][position] of {present, low end, high end}
-constexpr uint32_t kBuiltRva = 0x10eb358;
-constexpr uint32_t kErrorsRva = 0x10e9840;      // the total error of each position, 3 doubles
-constexpr uint32_t kDirectionErrorsRva = 0x10eb360; // the error of the two directions, 2 doubles
-constexpr uint32_t kBitsRva = 0x105dea0;        // bits of each channel: 5, 6, 5
-constexpr uint32_t kPositionsRva = 0x105deac;   // 3 rows of {a, b, c, d}: (a * x + b * y + c) / d
-
 constexpr int32_t kChannels = 3;
 constexpr int32_t kPositions = 3;
 constexpr int32_t kEntryBytes = 3;
@@ -32,13 +23,6 @@ constexpr int32_t kValues = 256;
 constexpr int32_t kValueStride = kChannels * kPositions * kEntryBytes; // 27
 constexpr double kByteScale = 255.0;
 constexpr double kHalf = 0.5;
-
-struct Position {
-    int32_t a;
-    int32_t b;
-    int32_t c;
-    int32_t d;
-};
 
 int32_t Clamp255(int32_t value)
 {
@@ -49,10 +33,10 @@ int32_t Clamp255(int32_t value)
 
 void BuildTable()
 {
-    uint8_t *table = GameAddress<uint8_t>(kTableRva);
-    const int32_t *bits = GameAddress<const int32_t>(kBitsRva);
-    const Position *positions = GameAddress<const Position>(kPositionsRva);
-    *GameAddress<int32_t>(kBuiltRva) = 1;
+    uint8_t *table = ts2_rva_10e9858;
+    const int32_t *bits = ts2_rva_105dea0;
+    const SingleColourMix *positions = ts2_rva_105deac;
+    ts2_rva_10eb358 = 1;
     for (int32_t channel = 0; channel < kChannels; ++channel) {
         const int32_t channelBits = bits[channel];
         const int32_t top = (1 << channelBits) - 1;
@@ -63,8 +47,8 @@ void BuildTable()
             for (int32_t high = top; high >= 0; --high) {
                 const int32_t high8 = high >> widen | high << spread;
                 for (int32_t position = 0; position < kPositions; ++position) {
-                    const Position &row = positions[position];
-                    const int32_t value = (row.b * high8 + row.a * low8 + row.c) / row.d;
+                    const SingleColourMix &row = positions[position];
+                    const int32_t value = (row.high * high8 + row.low * low8 + row.bias) / row.divisor;
                     uint8_t *entry = table + ((value * kChannels + channel) * kPositions + position) * kEntryBytes;
                     const int32_t oldGap = entry[0] == 0 ? 0 : (entry[2] > entry[1] ? entry[2] - entry[1] : entry[1] - entry[2]);
                     const int32_t newGap = high8 > low8 ? high8 - low8 : low8 - high8;
@@ -85,11 +69,11 @@ void BuildTable()
 double __cdecl FitSingleColour(int32_t *levels, int32_t count, const double *colours, const double *weights, int32_t *endpoints,
                                int32_t *indices)
 {
-    uint8_t *table = GameAddress<uint8_t>(kTableRva);
-    double *totals = GameAddress<double>(kErrorsRva);
-    double *errors = GameAddress<double>(kDirectionErrorsRva);
-    const int32_t *bits = GameAddress<const int32_t>(kBitsRva);
-    if (*GameAddress<int32_t>(kBuiltRva) == 0) BuildTable();
+    uint8_t *table = ts2_rva_10e9858;
+    double *totals = ts2_rva_10e9840;
+    double *errors = ts2_rva_10eb360;
+    const int32_t *bits = ts2_rva_105dea0;
+    if (ts2_rva_10eb358 == 0) BuildTable();
 
     const int32_t levelCount = *levels;
     int32_t best = 0;

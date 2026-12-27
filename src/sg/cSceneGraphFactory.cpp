@@ -8,49 +8,34 @@
 #include "gz/cIStreamStringBehaviourAdaptor.h"
 #include "gz/cOStreamStringBehaviourAdaptor.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject: the framework
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject: the COM
+#include "sg/cSGResource.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework: the framework
+#include "rz/StaticGetters.h"    // GZCOM: the COM
 
 #include <new>
+#include "ifaces/cGZPersistDBRecord.h"
+#include "ifaces/cIGZCriticalSection.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZPersistResourceManager.h"
 
 namespace nGZSceneGraph {
 
 namespace {
 
-using LockFn = int32_t(__thiscall *)(void *);
-using NoArgFn = uint32_t(__thiscall *)(void *);
-using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
-using RegisterFn = bool(__thiscall *)(void *, uint32_t, uint32_t, void *);
-
 constexpr uint32_t kResourcesService = 0x056b906e; // the framework's persist resource manager service
 constexpr uint32_t kResourcesIid = 0x656b8efc;
-constexpr int kResourceManagerRegisterSlot = 20;
-constexpr int kRecordContextSlot = 15; // the record's slot (offset 0x3c): the reader's context, by id
-constexpr int kSerialGroupSlot = 20;   // the serial's slot (offset 0x50): the writer's context word
-
-cGZPersistResourceFactory *Base(cSceneGraphFactory *self)
-{
-    return reinterpret_cast<cGZPersistResourceFactory *>(static_cast<cSceneGraphFactoryBase *>(self));
-}
-
-void ReleaseIfAny(cIGZUnknown *object)
-{
-    if (object) object->Release();
-}
-
-cIGZCOM *COM() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 } // namespace
 
 // 0x9b6010 (count 0, the lock) and 0x9b6040 (the lock), the base part of every persist resource factory.
-cSceneGraphFactoryBase::cSceneGraphFactoryBase() : mRefCount(0)
-{
-    mLock.Construct();
-}
+cSceneGraphFactoryBase::cSceneGraphFactoryBase() : mRefCount(0) {}
 
-cSceneGraphFactoryBase::~cSceneGraphFactoryBase()
+cSceneGraphFactoryBase::~cSceneGraphFactoryBase() = default;
+
+cGZPersistResourceFactory *cSceneGraphFactoryBase::PersistPart()
 {
-    mLock.Destruct();
+    return reinterpret_cast<cGZPersistResourceFactory *>(this);
 }
 
 cSceneGraphFactory *cSceneGraphFactory::Get()
@@ -78,10 +63,10 @@ cSceneGraphFactory::cSceneGraphFactory()
 cSceneGraphFactory::~cSceneGraphFactory()
 {
     ts2_rva_10f61b0 = nullptr;
-    ReleaseIfAny(mWriter);
-    ReleaseIfAny(mReader);
-    ReleaseIfAny(mWriterSource);
-    ReleaseIfAny(mUnused);
+    if (mWriter) mWriter->Release();
+    if (mReader) mReader->Release();
+    if (mWriterSource) mWriterSource->Release();
+    if (mUnused) mUnused->Release();
 }
 
 bool cSceneGraphFactory::QueryInterface(uint32_t riid, void **out)
@@ -93,21 +78,21 @@ bool cSceneGraphFactory::QueryInterface(uint32_t riid, void **out)
         static_cast<cIGZUnknown *>(face)->AddRef();
         return true;
     }
-    return Base(this)->QueryInterface(riid, out);
+    return PersistPart()->cGZPersistResourceFactory::QueryInterface(riid, out);
 }
 
-uint32_t cSceneGraphFactory::AddRef() { return Base(this)->AddRef(); }
-uint32_t cSceneGraphFactory::Release() { return Base(this)->Release(); }
+uint32_t cSceneGraphFactory::AddRef() { return PersistPart()->cGZPersistResourceFactory::AddRef(); }
+uint32_t cSceneGraphFactory::Release() { return PersistPart()->cGZPersistResourceFactory::Release(); }
 
 bool cSceneGraphFactory::CreateInstance(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out, uint32_t a4,
                                         uint32_t a5)
 {
-    return Base(this)->CreateInstance(record, riid, out, a4, a5);
+    return PersistPart()->cGZPersistResourceFactory::CreateInstance(record, riid, out, a4, a5);
 }
 
 bool cSceneGraphFactory::CreateInstanceByType(uint32_t type, uint32_t riid, void **out, uint32_t a4, uint32_t a5)
 {
-    return Base(this)->CreateInstance2(type, riid, out, a4, a5);
+    return PersistPart()->cGZPersistResourceFactory::CreateInstanceByType(type, riid, out, a4, a5);
 }
 
 bool cSceneGraphFactory::CreateInstance3(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out)
@@ -119,7 +104,7 @@ uint32_t cSceneGraphFactory::CreateResource(uint32_t type, uint32_t riid, void *
 {
     if (!out) return 0;
     *out = nullptr;
-    return COM()->GetClassObject(type, riid, out); // the callers read the low byte of the COM's word, as with the original
+    return GZCOM()->GetClassObject(type, riid, out); // the callers read the low byte of the COM's word, as with the original
 }
 
 bool cSceneGraphFactory::ReadRecord(cIGZUnknown *, cIGZUnknown *) { return false; }
@@ -127,51 +112,45 @@ bool cSceneGraphFactory::WriteRecord(cIGZUnknown *, cIGZUnknown *) { return fals
 
 bool cSceneGraphFactory::Read(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    VirtualCall<LockFn, 1>(&mLock);
+    As<ifaces::cIGZCriticalSection>(&mLock)->Lock();
     bool result = false;
-    cIGZUnknown *stream = nullptr;
+    cIGZIStream *stream = nullptr;
     if (record->QueryInterface(kIStreamId, reinterpret_cast<void **>(&stream))) {
         cIGZUnknown *serial = nullptr;
         resource->QueryInterface(kSerialIdRead, reinterpret_cast<void **>(&serial)); // the answer is not looked at
-        auto *const adapter = new (std::nothrow) cIStreamStringBehaviourAdaptor;
-        if (adapter) {
-            adapter->Construct(stream);
-            VirtualCall<NoArgFn, 1>(adapter);
-        }
+        auto *const adapter = new (std::nothrow) cIStreamStringBehaviourAdaptor(stream);
+        if (adapter) adapter->AddRef();
         cIGZUnknown *context = nullptr;
-        VirtualCall<QueryFn, kRecordContextSlot>(record, kContextId, reinterpret_cast<void **>(&context));
-        GetBinaryReader()->ReadRoot(serial, adapter, context);
+        As<ifaces::cGZPersistDBRecord>(record)->QueryChild(kContextId, reinterpret_cast<void **>(&context));
+        GetBinaryReader()->ReadRoot(serial, static_cast<cIGZIStream *>(adapter), context);
         result = true;
-        ReleaseIfAny(context);
-        if (adapter) VirtualCall<NoArgFn, 2>(adapter);
-        ReleaseIfAny(serial);
+        if (context) context->Release();
+        if (adapter) adapter->Release();
+        if (serial) serial->Release();
     }
-    ReleaseIfAny(stream);
-    VirtualCall<LockFn, 2>(&mLock);
+    if (stream) stream->Release();
+    As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
     return result;
 }
 
 bool cSceneGraphFactory::Write(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    VirtualCall<LockFn, 1>(&mLock);
+    As<ifaces::cIGZCriticalSection>(&mLock)->Lock();
     bool result = false;
-    cIGZUnknown *stream = nullptr;
+    cIGZOStream *stream = nullptr;
     if (record->QueryInterface(kOStreamId, reinterpret_cast<void **>(&stream))) {
-        cIGZUnknown *serial = nullptr;
+        cISGResource *serial = nullptr;
         resource->QueryInterface(kSerialIdWrite, reinterpret_cast<void **>(&serial)); // the answer is not looked at
-        auto *const adapter = new (std::nothrow) cOStreamStringBehaviourAdaptor;
-        if (adapter) {
-            adapter->Construct(stream);
-            VirtualCall<NoArgFn, 1>(adapter);
-        }
-        const uint32_t context = VirtualCall<NoArgFn, kSerialGroupSlot>(serial); // no null check on the serial
-        GetBinaryWriter()->WriteRoot(serial, adapter, reinterpret_cast<void *>(context));
+        auto *const adapter = new (std::nothrow) cOStreamStringBehaviourAdaptor(stream);
+        if (adapter) adapter->AddRef();
+        cIGZUnknown *const segment = serial->GetSegment(); // no null check on the serial
+        GetBinaryWriter()->WriteRoot(serial, adapter, segment);
         result = true;
-        if (adapter) VirtualCall<NoArgFn, 2>(adapter);
-        ReleaseIfAny(serial);
+        if (adapter) adapter->Release();
+        if (serial) serial->Release();
     }
-    ReleaseIfAny(stream);
-    VirtualCall<LockFn, 2>(&mLock);
+    if (stream) stream->Release();
+    As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
     return result;
 }
 
@@ -180,9 +159,9 @@ bool cSceneGraphFactory::Write(cIGZUnknown *resource, cIGZUnknown *record)
 void cSceneGraphFactory::RegisterClass(uint32_t classId)
 {
     RZAutoRef resources{};
-    if (auto *const framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kResourcesService, kResourcesIid, &resources.mObject);
-    VirtualCall<RegisterFn, kResourceManagerRegisterSlot>(resources.mObject, kClassId, classId, nullptr);
+    As<ifaces::cIGZPersistResourceManager>(resources.mObject)->RegisterFactory(kClassId, classId, nullptr);
     resources.ReleaseObject();
 }
 
@@ -235,14 +214,14 @@ cIGZPersistResourceFactory *cSceneGraphFactory::GetResourceFactory()
 
 cIBinaryReader *cSceneGraphFactory::GetBinaryReader()
 {
-    if (!mReader) COM()->GetClassObject(kReaderClass, kReaderIid, reinterpret_cast<void **>(&mReader));
+    if (!mReader) GZCOM()->GetClassObject(kReaderClass, kReaderIid, reinterpret_cast<void **>(&mReader));
     return mReader;
 }
 
 cIBinaryWriter *cSceneGraphFactory::GetBinaryWriter()
 {
     if (!mWriter) {
-        COM()->GetClassObject(kWriterClass, kWriterIid, reinterpret_cast<void **>(&mWriterSource));
+        GZCOM()->GetClassObject(kWriterClass, kWriterIid, reinterpret_cast<void **>(&mWriterSource));
         if (mOption18 == 0) {
             mWriterSource->AddRef(); // no null check
             mWriter = mWriterSource;
@@ -261,10 +240,11 @@ uint32_t __cdecl cSceneGraphClassIds::View() { return 0xbca76ddc; }
 uint32_t __cdecl cSceneGraphClassIds::GeometryNode() { return 0x7ba3838c; }
 uint32_t __cdecl cSceneGraphClassIds::IndexedMeshBuilder() { return 0x9bffc10d; }
 uint32_t __cdecl cSceneGraphClassIds::CompactorBuilder() { return 0xdcdda078; }
+uint32_t __cdecl cSceneGraphClassIds::OptimizedGeometryBuilder() { return 0x4d87df09; }
 uint32_t __cdecl cSceneGraphClassIds::BoundingVolumeBuilder() { return 0x1cfeceb8; }
 uint32_t __cdecl cSceneGraphClassIds::TangentSpaceBuilder() { return 0x5d054225; }
 uint32_t __cdecl cSceneGraphClassIds::OldPart() { return 0x5ce7e026; }
-uint32_t __cdecl cSceneGraphClassIds::Unknown925d0() { return 0xac689a41; }
+uint32_t __cdecl cSceneGraphClassIds::AlphaSortBuilder() { return 0xac689a41; }
 uint32_t __cdecl cSceneGraphClassIds::MaterialDefinition() { return 0x49596978; }
 uint32_t __cdecl cSceneGraphClassIds::Texture() { return 0x1c4a276c; }
 uint32_t __cdecl cSceneGraphClassIds::LevelOfDetail() { return 0xed534136; }

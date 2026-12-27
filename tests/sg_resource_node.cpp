@@ -167,7 +167,7 @@ void NoteNodes(const char *label)
         const int32_t *vbtable = *reinterpret_cast<const int32_t *const *>(b + kVbptr);
         cIResourceNode *r = R(w.nodes[i]);
         const uint32_t flags = reinterpret_cast<const uint32_t *>(b)[20] & 0xffff; // +0x50 / +0x51
-        drawfx::Note(label, {i, uint32_t(vbtable[0]), uint32_t(vbtable[1]), flags, r->Slot64(),
+        drawfx::Note(label, {i, uint32_t(vbtable[0]), uint32_t(vbtable[1]), flags, r->UnidentifiedSlot64(),
                              drawfx::Norm(P(r->GetResource())), drawfx::Norm(P(r->GetResourceConst()))});
     }
 }
@@ -297,7 +297,7 @@ void Operate(difftest::Context &ctx, sgfx::Factory make, int k, std::mt19937 &rn
     case 6: { // children, links, the composition defaults
         const cChildRange a = n->GetChildren(), b = n->GetChildrenConst();
         drawfx::Note("children", {drawfx::Norm(P(a.mCurrent)), drawfx::Norm(P(a.mEnd)), drawfx::Norm(P(b.mBegin)),
-                                  uint8_t(n->HasChildren()), n->GetLimit55(), n->GetFromParent31()});
+                                  uint8_t(n->HasChildren()), n->GetLimit55(), drawfx::P(n->GetSceneConst())});
         break;
     }
     case 7: { // traversals: the visitor's slot 12
@@ -316,8 +316,8 @@ void Operate(difftest::Context &ctx, sgfx::Factory make, int k, std::mt19937 &rn
         break;
     }
     case 9: // the word
-        if (rng() % 2) R(n)->Slot63(rng());
-        drawfx::Note("word", R(n)->Slot64());
+        if (rng() % 2) R(n)->UnidentifiedSlot63(rng());
+        drawfx::Note("word", R(n)->UnidentifiedSlot64());
         break;
     case 10: { // the virtual base: segment (the node's own releases the source first), flag, the three assignments,
                // name, key
@@ -454,7 +454,7 @@ DIFF_TEST(SG_ResourceNode_Persist, kFactory)
             if (cICompositionTreeNode *clone = CloneOf(source, rng() % 2 ? 0 : 2, sgfx::kIidTree, nullptr)) n = clone;
         if (rng() % 2) n->SetTag("alpha");
         if (rng() % 2) n->AddExtension(reinterpret_cast<cIExtension *>(&w.ext[0]));
-        if (rng() % 2) R(n)->Slot63(rng());
+        if (rng() % 2) R(n)->UnidentifiedSlot63(rng());
         cISGResource *face = R(n)->GetResource();
         if (rng() % 2)
             n->GetReferent()->Write(reinterpret_cast<ifaces::cIGZPersistWriter *>(&sgfx::gWriter.fake));
@@ -523,7 +523,7 @@ DIFF_TEST(SG_ResourceNode_Clone, kFactory)
             cICompositionTreeNode *n = w.nodes[rng() % w.nodes.count];
             if (rng() % 2) n->SetTag("lamp_cres");
             if (rng() % 3 == 0) n->AddExtension(reinterpret_cast<cIExtension *>(&w.ext[k % 3]));
-            if (rng() % 2) R(n)->Slot63(rng());
+            if (rng() % 2) R(n)->UnidentifiedSlot63(rng());
             const uint32_t mode = rng() % 3;
             // A context answering a held node (not n), or none; only when no children are cloned (mode 1 asks the
             // context for every child's clone, and the fake answers the same node each time).
@@ -598,7 +598,7 @@ DIFF_TEST(SG_ResourceNode_Events, kFactory)
                        // registered, so its record is the missing one, 0x106b328)
                 drawfx::Note("event count", n->GetEventCount());
                 const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 3 ? event : 0x5678u);
-                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
                 break;
             }
             }

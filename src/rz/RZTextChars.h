@@ -14,6 +14,11 @@ bool IsLeadByte(uint32_t byte, int32_t codePage);
 // of a double-byte code page with a second unit available takes 2. Anything else (and UTF-16) takes 1.
 uint32_t CharLength(const void *text, uint32_t length, int32_t encoding);
 
+// 0x1b0759 (__cdecl, end, maxUnits, encoding): the units of the character immediately preceding `end`, scanning at most
+// `maxUnits` units back (0 for maxUnits == 0). UTF-8 walks back over continuation bytes (0x80..0xbf); DBCS scans forward
+// from `end - maxUnits` to detect whether the last byte is a trail byte; ASCII and UTF-16 return 1.
+uint32_t PrevCharLength(const void *end, uint32_t maxUnits, int32_t encoding);
+
 // 0x1b0d66 (__cdecl, text, count, encoding): the units the first `count` characters take (each measured against an
 // unlimited length).
 uint32_t CharsLength(const void *text, uint32_t count, int32_t encoding);

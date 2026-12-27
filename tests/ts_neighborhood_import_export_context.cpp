@@ -1,34 +1,38 @@
 // Differential tests for cTSNeighborhoodDataImportExportContext (src/ts/cTSNeighborhoodDataImportExportContext.*).
 //
-// A world is a context built by the original factory (0x473be0, which answers the +8 face) and then filled through our std
-// containers (same layout): the two id sets, the three neighbour tables, the three id tables (+0x18, +0x38, +0x60), the pair at
-// +0x58, the key, the object list, the held object, the count. The out-vectors the Copy slots fill live in the allocator
-// service's memory, so every test runs inside one svcfx::AllocatorScope. The counted objects are recording fakes (slot 0
-// query, 1 AddRef, 2 Release; every call is appended to the event log with pointers normalised to ids), the stream a scripted
-// fake (slots 8 / 9 read the next scripted word or log the written one, slot 18 answers the error state), and the context's
-// own vtable a copy with slot 1 (AddRef) replaced by a recorder. Both sides start from worlds built from one seed; compared
-// are the result, the event log, the whole state afterwards (sets in order, tables in list order with their bucket counts, the
-// list, the held object, the key, the count) and the fakes' reference counts. 8-bit answers are read as 8-bit.
+// Side 0 builds a context with the original factory (0x473be0, which answers the +8 face) and calls the original RVA.
+// Side 1 builds a context with our real C++ constructor (Ctx::Create / placement new) and calls every verified virtual
+// slot through our real compiler-emitted vtables. Both sides are filled through our std containers (same layout): the
+// two id sets, the three neighbour tables, the three id tables (+0x18, +0x38, +0x60), the pair at +0x58, the key, the
+// object list, the held object, the count. The out-vectors the Copy slots fill live in the allocator service's memory,
+// so every test runs inside one svcfx::AllocatorScope. The counted objects are recording fakes (slot 0 query, 1 AddRef,
+// 2 Release; every call is appended to the event log with pointers normalised to ids), and the stream is a scripted fake
+// (slots 8 / 9 read the next scripted word or log the written one, slot 18 answers the error state). Both sides start
+// from worlds built from one seed; compared are the result, the event log, the whole state afterwards (sets in order,
+// tables in list order with their bucket counts, the list, the held object, the key, the count) and the fakes' reference
+// counts. 8-bit answers are read as 8-bit.
 #include "difftest.h"
 #include "free_recorder.h"
-#include "game/game.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 #include "ts/cTSNeighborhoodDataImportExportContext.h"
 #include "ts_services_fixture.h"
 
 #include <cstring>
+#include <new>
 #include <random>
 #include <vector>
 
 namespace {
 
 using Ctx = cTSNeighborhoodDataImportExportContext;
-using Hood = NeighborhoodContextHoodFace;
-using Fam = NeighborhoodContextFamilyFace;
-using Nbr = NeighborhoodContextNeighborFace;
-using Ser = NeighborhoodContextSerialFace;
+using Hood = cITSNeighborhoodDataImportExportContext;
+using Fam = cITSFamilyDataImportExportContext;
+using Nbr = cITSNeighborDataImportExportContext;
+using Ser = cIGZSerializable;
 using Blob = std::vector<uint32_t>;
 
-enum : uint32_t { evQuery = 1, evAddRef, evRelease, evRead, evWrite, evError, evOwnAddRef };
+enum : uint32_t { evQuery = 1, evAddRef, evRelease, evRead, evWrite, evError };
 
 Blob gEv;
 void Ev(std::initializer_list<uint32_t> words) { gEv.insert(gEv.end(), words); }
@@ -122,20 +126,6 @@ void SetupStream(bool reading, Blob script, uint32_t error)
     gStream.error = error;
 }
 
-// ---- the context ----
-uint32_t __fastcall OwnAddRef(Ctx *self, void *)
-{
-    Ev({evOwnAddRef});
-    return ++self->mRefCount;
-}
-void *gOwnVT[6];
-void UseOwnVTable(Ctx *c)
-{
-    std::memcpy(gOwnVT, GameAddress<void>(Ctx::kVTable), sizeof(gOwnVT));
-    gOwnVT[1] = reinterpret_cast<void *>(&OwnAddRef);
-    c->mVTable = gOwnVT;
-}
-
 int32_t SmallId(std::mt19937 &rng) { return rng() % 5 == 0 ? int32_t(rng()) : int32_t(rng() % 14) - 3; }
 uint32_t SmallValue(std::mt19937 &rng) { return rng() % 4 == 0 ? Ctx::kNoValue : uint32_t(rng() % 20); }
 
@@ -144,10 +134,15 @@ void FillMap(NhIdMap &map, std::mt19937 &rng)
     for (unsigned i = 0, n = rng() % 8; i < n; ++i) map[uint32_t(SmallId(rng))] = SmallValue(rng);
 }
 
-Ctx *BuildCtx(difftest::Context &ctx, std::mt19937 &rng)
+Ctx *BuildCtx(difftest::Context &ctx, std::mt19937 &rng, int side)
 {
-    void *face = ctx.Original<void *(__cdecl *)()>(0x473be0)();
-    Ctx *c = reinterpret_cast<Ctx *>(static_cast<uint8_t *>(face) - 8);
+    Ctx *c = nullptr;
+    if (side == 0) {
+        void *face = ctx.Original<void *(__cdecl *)()>(0x473be0)();
+        c = reinterpret_cast<Ctx *>(static_cast<uint8_t *>(face) - 8);
+    } else {
+        c = new Ctx();
+    }
     gCtx = c;
     for (unsigned i = 0, n = rng() % 7; i < n; ++i) c->mResolved.insert(SmallId(rng));
     for (unsigned i = 0, n = rng() % 7; i < n; ++i) c->mPending.insert(SmallId(rng));
@@ -157,20 +152,21 @@ Ctx *BuildCtx(difftest::Context &ctx, std::mt19937 &rng)
         c->mHeld = &gFakes[8 + rng() % 4];
         ++static_cast<Fake *>(c->mHeld)->refs;
     }
-    for (auto &w : c->mKey.words) w = rng();
+    c->mKey.type = rng();
+    c->mKey.group = rng();
+    c->mKey.instance = rng();
+    c->mKey.resource = rng();
     c->mPairKey = rng() % 3 == 0 ? Ctx::kNoValue : uint32_t(SmallId(rng));
     c->mPairValue = rng();
-    c->mField10C = rng();
+    c->mContextGroup = rng();
     c->mRefCount = rng() % 4;
     return c;
 }
 
 void Capture(Blob &b, Ctx *c)
 {
-    b.insert(b.end(), {0xeeee0000u, uint32_t(reinterpret_cast<uintptr_t>(c->mVTable)), c->mRefCount,
-                       uint32_t(reinterpret_cast<uintptr_t>(c->mHoodVTable)), uint32_t(reinterpret_cast<uintptr_t>(c->mFamilyVTable)),
-                       uint32_t(reinterpret_cast<uintptr_t>(c->mNeighborVTable)), uint32_t(reinterpret_cast<uintptr_t>(c->mSerialVTable)),
-                       c->mPairKey, c->mPairValue, c->mField10C, c->mKey.words[0], c->mKey.words[1], c->mKey.words[2], c->mKey.words[3],
+    b.insert(b.end(), {0xeeee0000u, c->mRefCount, c->mPairKey, c->mPairValue, c->mContextGroup,
+                       c->mKey.type, c->mKey.group, c->mKey.instance, c->mKey.resource,
                        uint32_t(c->mResolved.size()), uint32_t(c->mPending.size()), uint32_t(c->mObjects.size()), Id(c->mHeld)});
     for (int32_t id : c->mResolved) b.push_back(uint32_t(id));
     for (int32_t id : c->mPending) b.push_back(uint32_t(id));
@@ -182,10 +178,10 @@ void Capture(Blob &b, Ctx *c)
     for (const auto &f : gFakes) b.push_back(uint32_t(f.refs));
 }
 
-void Destroy(Ctx *c)
+void Destroy(difftest::Context &ctx, Ctx *c, int side)
 {
-    c->mVTable = GameAddress<void>(Ctx::kVTable);
-    c->DeletingDestructor(1);
+    if (side == 0) ctx.Original<Ctx *(__thiscall *)(void *, uint32_t)>(0x4728f0)(c, 1);
+    else delete c;
 }
 
 // One case on both sides: build from the seed, `setup` adjusts the world, `call` runs the function (side 0 the original).
@@ -196,7 +192,7 @@ void Case(difftest::Context &ctx, const char *name, uint32_t seed, Setup setup, 
     for (int side = 0; side < 2; ++side) {
         ResetFakes();
         std::mt19937 rng(seed);
-        Ctx *c = BuildCtx(ctx, rng);
+        Ctx *c = BuildCtx(ctx, rng, side);
         setup(rng, c);
         gEv.clear();
         const uint32_t r = call(side, rng, c);
@@ -204,7 +200,7 @@ void Case(difftest::Context &ctx, const char *name, uint32_t seed, Setup setup, 
         blobs[side].push_back(r);
         Capture(blobs[side], c);
         gCtx = c;
-        Destroy(c);
+        Destroy(ctx, c, side);
     }
     svcfx::Same(ctx, blobs[0], blobs[1], name, seed);
 }
@@ -213,9 +209,9 @@ void NoSetup(std::mt19937 &, Ctx *) {}
 
 void *AnyFake(std::mt19937 &rng) { return rng() % 5 == 0 ? nullptr : &gFakes[rng() % kFakes]; }
 
-// Calls the original (side 0) or the replacement member on `face`.
-template <class Face, class R, class... A>
-R Run(difftest::Context &ctx, int side, uint32_t rva, Face *face, R (Face::*ours)(A...), A... args)
+// Calls the original (side 0) or the replacement virtual member on `face`.
+template <class Face, class Base, class R, class... A>
+R Run(difftest::Context &ctx, int side, uint32_t rva, Face *face, R (Base::*ours)(A...), A... args)
 {
     if (side == 0) return ctx.Original<R(__thiscall *)(Face *, A...)>(rva)(face, args...);
     return (face->*ours)(args...);
@@ -239,6 +235,11 @@ uint32_t PickKey(uint32_t seed, std::mt19937 &rng, const NhIdMap &map)
     return uint32_t(SmallId(rng));
 }
 
+Hood *HoodOf(Ctx *c) { return static_cast<Hood *>(c); }
+Fam *FamOf(Ctx *c) { return static_cast<Fam *>(c); }
+Nbr *NbrOf(Ctx *c) { return static_cast<Nbr *>(c); }
+Ser *SerOf(Ctx *c) { return static_cast<Ser *>(c); }
+
 } // namespace
 
 // ---- construction and destruction ----
@@ -252,15 +253,15 @@ DIFF_TEST(NeighborhoodContext_Construct, 0x472040)
             ResetFakes();
             auto *c = static_cast<Ctx *>(::operator new(Ctx::kSize));
             std::memset(c, 0xcd, Ctx::kSize);
-            Ctx *r = side == 0 ? ctx.Original<Ctx *(__thiscall *)(void *)>(0x472040)(c) : c->Construct();
+            Ctx *r = side == 0 ? ctx.Original<Ctx *(__thiscall *)(void *)>(0x472040)(c) : ::new (c) Ctx();
             gCtx = c;
             Capture(blobs[side], c);
             blobs[side].push_back(r == c);
             blobs[side].push_back(uint32_t(c->mHoodIds.max_load_factor() * 100));
             // Destroying it frees every block the constructor made: the same sizes show the same allocations.
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
-            c->DeletingDestructor(1);
+            Destroy(ctx, c, side);
             rec.Stop();
             size_t sizes[16];
             const unsigned n = unsigned(rec.SortedSizes(sizes, 16));
@@ -278,14 +279,14 @@ DIFF_TEST(NeighborhoodContext_Create, 0x473be0)
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
             ResetFakes();
-            void *face = side == 0 ? ctx.Original<void *(__cdecl *)()>(0x473be0)() : Ctx::Create();
+            void *face = side == 0 ? ctx.Original<void *(__cdecl *)()>(0x473be0)() : static_cast<void *>(Ctx::Create());
             auto *c = reinterpret_cast<Ctx *>(static_cast<uint8_t *>(face) - 8);
             gCtx = c;
             Capture(blobs[side], c);
             blobs[side].push_back(uint32_t(c->mHoodIds.max_load_factor() * 100));
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
-            c->DeletingDestructor(1);
+            Destroy(ctx, c, side);
             rec.Stop();
             size_t sizes[16];
             const unsigned n = unsigned(rec.SortedSizes(sizes, 16));
@@ -305,28 +306,18 @@ DIFF_TEST(NeighborhoodContext_DeletingDestructor, 0x4728f0)
         for (int side = 0; side < 2; ++side) {
             ResetFakes();
             std::mt19937 rng(seed);
-            Ctx *c = BuildCtx(ctx, rng);
-            c->mVTable = nullptr;
-            c->mHoodVTable = nullptr;
-            c->mFamilyVTable = nullptr;
-            c->mNeighborVTable = nullptr;
-            c->mSerialVTable = nullptr;
+            Ctx *c = BuildCtx(ctx, rng, side);
             gEv.clear();
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
-            Ctx *r = side == 0 ? ctx.Original<Ctx *(__thiscall *)(void *, uint32_t)>(0x4728f0)(c, flags) : c->DeletingDestructor(flags);
+            Ctx *r = nullptr;
+            if (side == 0) r = ctx.Original<Ctx *(__thiscall *)(void *, uint32_t)>(0x4728f0)(c, flags);
+            else r = (*reinterpret_cast<Ctx *(__thiscall ***)(void *, uint32_t)>(c))[3](c, flags);
             rec.Stop();
             blobs[side] = gEv;
             blobs[side].push_back(r == c);
             blobs[side].push_back(rec.Freed(c));
-            if (!rec.Freed(c)) { // a freed block's words are the heap's now
-                blobs[side].push_back(c->mHoodVTable == GameAddress<void>(Ctx::kHoodVTable));
-                blobs[side].push_back(c->mFamilyVTable == GameAddress<void>(Ctx::kFamilyVTable));
-                blobs[side].push_back(c->mNeighborVTable == GameAddress<void>(Ctx::kNeighborVTable));
-                blobs[side].push_back(c->mSerialVTable == GameAddress<void>(Ctx::kSerialVTable));
-                blobs[side].push_back(uint32_t(reinterpret_cast<uintptr_t>(c->mVTable)));
-                ::operator delete(c);
-            }
+            if (!rec.Freed(c)) ::operator delete(c);
             blobs[side].push_back(uint32_t(rec.Count()));
             size_t sizes[48];
             const unsigned n = unsigned(rec.SortedSizes(sizes, 48));
@@ -345,12 +336,13 @@ DIFF_TEST(NeighborhoodContext_QueryInterface, 0x477240)
     uint32_t seed = 0;
     for (uint32_t id : ids) {
         for (int nullOut = 0; nullOut < 2; ++nullOut, ++seed) {
-            Case(ctx, "QueryInterface", seed, [](std::mt19937 &, Ctx *c) { UseOwnVTable(c); },
+            Case(ctx, "QueryInterface", seed, NoSetup,
                  [&](int side, std::mt19937 &, Ctx *c) {
                      void *out = reinterpret_cast<void *>(0x1234);
                      void **target = nullOut ? nullptr : &out;
+                     cRZUnknown *unk = c;
                      using Fn = uint8_t(__thiscall *)(void *, uint32_t, void **);
-                     const uint32_t r = side == 0 ? ctx.Original<Fn>(0x477240)(c, id, target) : c->QueryInterface(id, target);
+                     const uint32_t r = side == 0 ? ctx.Original<Fn>(0x477240)(c, id, target) : (unk->QueryInterface(id, target) ? 1u : 0u);
                      Ev({Id(out)}); // 0x2000 + the offset into the context, or the untouched marker
                      return r;
                  });
@@ -365,9 +357,10 @@ DIFF_TEST(NeighborhoodContext_GetKey, 0x4749f0)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 6; ++seed) {
         Case(ctx, "GetKey", seed, NoSetup, [&](int side, std::mt19937 &, Ctx *c) {
-            NeighborhoodResourceKey out = {{0xa1, 0xa2, 0xa3, 0xa4}};
-            Run(ctx, side, 0x4749f0, c->HoodFace(), &Hood::GetKey, &out);
-            Ev({out.words[0], out.words[1], out.words[2], out.words[3]});
+            cGZPersistResourceKey out{0xa1, 0xa2, 0xa3, 0xa4};
+            if (side == 0) ctx.Original<void(__thiscall *)(Hood *, cGZPersistResourceKey *)>(0x4749f0)(HoodOf(c), &out);
+            else out = HoodOf(c)->GetKey();
+            Ev({out.type, out.group, out.instance, out.resource});
             return 0u;
         });
     }
@@ -378,8 +371,9 @@ DIFF_TEST(NeighborhoodContext_SetKey, 0x479a40)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 6; ++seed) {
         Case(ctx, "SetKey", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            NeighborhoodResourceKey in = {{rng(), rng(), rng(), rng()}};
-            return uint32_t(Run(ctx, side, 0x479a40, c->HoodFace(), &Hood::SetKey, static_cast<const NeighborhoodResourceKey *>(&in)));
+            cGZPersistResourceKey in{rng(), rng(), rng(), rng()};
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, const cGZPersistResourceKey *)>(0x479a40)(HoodOf(c), &in));
+            return uint32_t(HoodOf(c)->SetKey(in) ? 1 : 0);
         });
     }
 }
@@ -389,7 +383,9 @@ DIFF_TEST(NeighborhoodContext_SetType, 0x479cb0)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 6; ++seed) {
         Case(ctx, "SetType", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            return uint32_t(Run(ctx, side, 0x479cb0, c->HoodFace(), &Hood::SetType, uint32_t(rng())));
+            const uint32_t v = rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, uint32_t)>(0x479cb0)(HoodOf(c), v));
+            return uint32_t(HoodOf(c)->SetType(v) ? 1 : 0);
         });
     }
 }
@@ -399,7 +395,9 @@ DIFF_TEST(NeighborhoodContext_SetInstance, 0x479a00)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 6; ++seed) {
         Case(ctx, "SetInstance", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            return uint32_t(Run(ctx, side, 0x479a00, c->HoodFace(), &Hood::SetInstance, uint32_t(rng())));
+            const uint32_t v = rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, uint32_t)>(0x479a00)(HoodOf(c), v));
+            return uint32_t(HoodOf(c)->SetInstance(v) ? 1 : 0);
         });
     }
 }
@@ -419,8 +417,9 @@ DIFF_TEST(NeighborhoodContext_QueryHeld, 0x4741c0)
              [&](int side, std::mt19937 &rng, Ctx *c) {
                  void *out = reinterpret_cast<void *>(0x77);
                  const uint32_t id = rng();
-                 // With nothing held the answer is 0 (al); the fakes answer 0 or 1.
-                 const uint32_t r = Run(ctx, side, 0x4741c0, c->HoodFace(), &Hood::QueryHeld, id, &out);
+                 const uint32_t r = side == 0
+                                        ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, uint32_t, void **)>(0x4741c0)(HoodOf(c), id, &out))
+                                        : uint32_t(HoodOf(c)->QueryHeld(id, &out) ? 1 : 0);
                  Ev({Id(out)});
                  return r;
              });
@@ -433,7 +432,7 @@ DIFF_TEST(NeighborhoodContext_SetHeld, 0x479940)
     for (uint32_t seed = 0; seed < 60; ++seed) {
         Case(ctx, "SetHeld", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             void *object = seed % 6 == 0 ? c->mHeld : AnyFake(rng);
-            Run(ctx, side, 0x479940, c->HoodFace(), &Hood::SetHeld, object);
+            Run(ctx, side, 0x479940, HoodOf(c), &Hood::SetHeld, object);
             return 0u;
         });
     }
@@ -444,7 +443,7 @@ DIFF_TEST(NeighborhoodContext_SetField10C, 0x479990)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 6; ++seed) {
         Case(ctx, "SetField10C", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            Run(ctx, side, 0x479990, c->HoodFace(), &Hood::SetField10C, uint32_t(rng()));
+            Run(ctx, side, 0x479990, HoodOf(c), &Hood::SetContextGroup, uint32_t(rng()));
             return 0u;
         });
     }
@@ -455,7 +454,7 @@ DIFF_TEST(NeighborhoodContext_AddObject, 0x472d30)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 60; ++seed) {
         Case(ctx, "AddObject", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            Run(ctx, side, 0x472d30, c->HoodFace(), &Hood::AddObject, AnyFake(rng));
+            Run(ctx, side, 0x472d30, HoodOf(c), &Hood::AddObject, AnyFake(rng));
             return 0u;
         });
     }
@@ -473,7 +472,7 @@ DIFF_TEST(NeighborhoodContext_RemoveObject, 0x4789c0)
              },
              [&](int side, std::mt19937 &rng, Ctx *c) {
                  void *object = seed % 7 == 0 ? static_cast<void *>(&gFakes[15]) : static_cast<void *>(&gFakes[rng() % 8]);
-                 Run(ctx, side, 0x4789c0, c->HoodFace(), &Hood::RemoveObject, object);
+                 Run(ctx, side, 0x4789c0, HoodOf(c), &Hood::RemoveObject, object);
                  return 0u;
              });
     }
@@ -484,8 +483,7 @@ DIFF_TEST(NeighborhoodContext_ClearObjects, 0x4737a0)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 20; ++seed) {
         Case(ctx, "ClearObjects", seed, NoSetup, [&](int side, std::mt19937 &, Ctx *c) {
-            Run(ctx, side, 0x4737a0, c->HoodFace(), &Hood::ClearObjects);
-            // The emptied list must be a valid empty list again.
+            Run(ctx, side, 0x4737a0, HoodOf(c), &Hood::ClearObjects);
             Ev({uint32_t(c->mObjects.size()), uint32_t(c->mObjects.begin() == c->mObjects.end())});
             return 0u;
         });
@@ -493,8 +491,26 @@ DIFF_TEST(NeighborhoodContext_ClearObjects, 0x4737a0)
 }
 
 // The slots that append to a caller's vector in the allocator service's memory.
+DIFF_TEST(NeighborhoodContext_CopyObjects, 0x474160)
+{
+    svcfx::AllocatorScope allocator;
+    for (uint32_t seed = 0; seed < 100; ++seed) {
+        Case(ctx, "CopyObjects", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
+            auto *out = new ServicePointerVector();
+            const unsigned preset = rng() % 9;
+            if (seed % 3 == 0) out->reserve(preset + rng() % 12);
+            for (unsigned i = 0; i < preset; ++i) out->push_back(reinterpret_cast<void *>(uintptr_t(0x1000 + i)));
+            Run(ctx, side, 0x474160, HoodOf(c), &Hood::CopyObjects, out);
+            Ev({uint32_t(out->size()), uint32_t(out->capacity())});
+            for (void *v : *out) Ev({Id(v)});
+            delete out;
+            return 0u;
+        });
+    }
+}
+
 template <class Face, class Get>
-static void CopyTest(difftest::Context &ctx, uint32_t rva, void (Face::*ours)(ServiceWordVector *), Get face, bool objects)
+static void CopyTest(difftest::Context &ctx, uint32_t rva, void (Face::*ours)(ServiceWordVector *), Get face)
 {
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 100; ++seed) {
@@ -505,39 +521,22 @@ static void CopyTest(difftest::Context &ctx, uint32_t rva, void (Face::*ours)(Se
             for (unsigned i = 0; i < preset; ++i) out->push_back(0x1000 + i);
             Run(ctx, side, rva, face(c), ours, out);
             Ev({uint32_t(out->size()), uint32_t(out->capacity())});
-            for (uint32_t v : *out) Ev({objects ? Id(reinterpret_cast<void *>(uintptr_t(v))) : v});
+            for (uint32_t v : *out) Ev({v});
             delete out;
             return 0u;
         });
     }
 }
-DIFF_TEST(NeighborhoodContext_CopyObjects, 0x474160)
-{
-    CopyTest(ctx, 0x474160, &Hood::CopyObjects, [](Ctx *c) { return c->HoodFace(); }, true);
-}
-DIFF_TEST(NeighborhoodContext_Hood_CopyIds, 0x474db0)
-{
-    CopyTest(ctx, 0x474db0, &Hood::CopyIds, [](Ctx *c) { return c->HoodFace(); }, false);
-}
-DIFF_TEST(NeighborhoodContext_Family_CopyIds, 0x474210)
-{
-    CopyTest(ctx, 0x474210, &Fam::CopyIds, [](Ctx *c) { return c->FamilyFace(); }, false);
-}
-DIFF_TEST(NeighborhoodContext_CopyResolved, 0x474370)
-{
-    CopyTest(ctx, 0x474370, &Nbr::CopyResolved, [](Ctx *c) { return c->NeighborFace(); }, false);
-}
-// CopyAll's slot 29 call reaches the game's own slot 29 through the context's vtable (the original, on both sides).
-DIFF_TEST(NeighborhoodContext_CopyAll, 0x474310)
-{
-    CopyTest(ctx, 0x474310, &Nbr::CopyAll, [](Ctx *c) { return c->NeighborFace(); }, false);
-}
+DIFF_TEST(NeighborhoodContext_Hood_CopyIds, 0x474db0) { CopyTest(ctx, 0x474db0, &Hood::CopyNeighborhoodIds, HoodOf); }
+DIFF_TEST(NeighborhoodContext_Family_CopyIds, 0x474210) { CopyTest(ctx, 0x474210, &Fam::CopyFamilyIds, FamOf); }
+DIFF_TEST(NeighborhoodContext_CopyResolved, 0x474370) { CopyTest(ctx, 0x474370, &Nbr::CopyResolved, NbrOf); }
+DIFF_TEST(NeighborhoodContext_CopyAll, 0x474310) { CopyTest(ctx, 0x474310, &Nbr::CopyAll, NbrOf); }
 
 DIFF_TEST(NeighborhoodContext_GetClassId, 0x473f20)
 {
     svcfx::AllocatorScope allocator;
     Case(ctx, "GetClassId", 0, NoSetup,
-         [&](int side, std::mt19937 &, Ctx *c) { return Run(ctx, side, 0x473f20, c->HoodFace(), &Hood::GetClassId); });
+         [&](int side, std::mt19937 &, Ctx *c) { return Run(ctx, side, 0x473f20, HoodOf(c), &Hood::GetClassId); });
 }
 
 // The three id tables with a mapped id: AddId (adds with no mapping unless present), SetMappedId, GetMappedId.
@@ -548,7 +547,7 @@ static void AddIdTest(difftest::Context &ctx, uint32_t rva, void (Face::*ours)(u
     for (uint32_t seed = 0; seed < 120; ++seed) {
         Case(ctx, "AddId", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t id = PickKey(seed, rng, c->*table);
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
             Run(ctx, side, rva, face(c), ours, id);
             rec.Stop();
@@ -558,47 +557,48 @@ static void AddIdTest(difftest::Context &ctx, uint32_t rva, void (Face::*ours)(u
     }
 }
 template <class Face, class Get>
-static void SetMappedTest(difftest::Context &ctx, uint32_t rva, uint8_t (Face::*ours)(uint32_t, uint32_t), Get face, NhIdMap Ctx::*table)
+static void SetMappedTest(difftest::Context &ctx, uint32_t rva, bool (Face::*ours)(uint32_t, uint32_t), Get face, NhIdMap Ctx::*table)
 {
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 120; ++seed) {
         Case(ctx, "SetMappedId", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t id = PickKey(seed, rng, c->*table);
-            return uint32_t(Run(ctx, side, rva, face(c), ours, id, uint32_t(seed % 4 == 0 ? Ctx::kNoValue : rng())));
+            const uint32_t mapped = seed % 4 == 0 ? Ctx::kNoValue : rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Face *, uint32_t, uint32_t)>(rva)(face(c), id, mapped));
+            return uint32_t((face(c)->*ours)(id, mapped) ? 1 : 0);
         });
     }
 }
 template <class Face, class Get>
-static void GetMappedTest(difftest::Context &ctx, uint32_t rva, uint8_t (Face::*ours)(uint32_t, uint32_t *), Get face, NhIdMap Ctx::*table)
+static void GetMappedTest(difftest::Context &ctx, uint32_t rva, bool (Face::*ours)(uint32_t, uint32_t *), Get face, NhIdMap Ctx::*table)
 {
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 120; ++seed) {
         Case(ctx, "GetMappedId", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t id = PickKey(seed, rng, c->*table);
             uint32_t out = 0x5a5a5a5a;
-            const uint32_t r = Run(ctx, side, rva, face(c), ours, id, &out);
+            const uint32_t r = side == 0
+                                   ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Face *, uint32_t, uint32_t *)>(rva)(face(c), id, &out))
+                                   : uint32_t((face(c)->*ours)(id, &out) ? 1 : 0);
             Ev({out});
             return r;
         });
     }
 }
-static Hood *HoodOf(Ctx *c) { return c->HoodFace(); }
-static Fam *FamOf(Ctx *c) { return c->FamilyFace(); }
-static Nbr *NbrOf(Ctx *c) { return c->NeighborFace(); }
 
-DIFF_TEST(NeighborhoodContext_Hood_AddId, 0x475ed0) { AddIdTest(ctx, 0x475ed0, &Hood::AddId, HoodOf, &Ctx::mHoodIds); }
-DIFF_TEST(NeighborhoodContext_Hood_SetMappedId, 0x478920) { SetMappedTest(ctx, 0x478920, &Hood::SetMappedId, HoodOf, &Ctx::mHoodIds); }
-DIFF_TEST(NeighborhoodContext_Hood_GetMappedId, 0x4759c0) { GetMappedTest(ctx, 0x4759c0, &Hood::GetMappedId, HoodOf, &Ctx::mHoodIds); }
-DIFF_TEST(NeighborhoodContext_Family_AddId, 0x475e40) { AddIdTest(ctx, 0x475e40, &Fam::AddId, FamOf, &Ctx::mFamilyIds); }
-DIFF_TEST(NeighborhoodContext_Family_SetMappedId, 0x4787b0) { SetMappedTest(ctx, 0x4787b0, &Fam::SetMappedId, FamOf, &Ctx::mFamilyIds); }
-DIFF_TEST(NeighborhoodContext_Family_GetMappedId, 0x475810) { GetMappedTest(ctx, 0x475810, &Fam::GetMappedId, FamOf, &Ctx::mFamilyIds); }
+DIFF_TEST(NeighborhoodContext_Hood_AddId, 0x475ed0) { AddIdTest(ctx, 0x475ed0, &Hood::AddNeighborhoodId, HoodOf, &Ctx::mHoodIds); }
+DIFF_TEST(NeighborhoodContext_Hood_SetMappedId, 0x478920) { SetMappedTest(ctx, 0x478920, &Hood::SetMappedNeighborhoodId, HoodOf, &Ctx::mHoodIds); }
+DIFF_TEST(NeighborhoodContext_Hood_GetMappedId, 0x4759c0) { GetMappedTest(ctx, 0x4759c0, &Hood::GetMappedNeighborhoodId, HoodOf, &Ctx::mHoodIds); }
+DIFF_TEST(NeighborhoodContext_Family_AddId, 0x475e40) { AddIdTest(ctx, 0x475e40, &Fam::AddFamilyId, FamOf, &Ctx::mFamilyIds); }
+DIFF_TEST(NeighborhoodContext_Family_SetMappedId, 0x4787b0) { SetMappedTest(ctx, 0x4787b0, &Fam::SetMappedFamilyId, FamOf, &Ctx::mFamilyIds); }
+DIFF_TEST(NeighborhoodContext_Family_GetMappedId, 0x475810) { GetMappedTest(ctx, 0x475810, &Fam::GetMappedFamilyId, FamOf, &Ctx::mFamilyIds); }
 
 DIFF_TEST(NeighborhoodContext_SetPairKey, 0x4789b0)
 {
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 8; ++seed) {
         Case(ctx, "SetPairKey", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            Run(ctx, side, 0x4789b0, c->HoodFace(), &Hood::SetPairKey, uint32_t(rng()), uint32_t(rng()));
+            Run(ctx, side, 0x4789b0, HoodOf(c), &Hood::SetPairKey, uint32_t(rng()), uint32_t(rng()));
             return 0u;
         });
     }
@@ -611,7 +611,9 @@ DIFF_TEST(NeighborhoodContext_GetPairValue, 0x475a50)
         Case(ctx, "GetPairValue", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t key = seed % 2 ? c->mPairKey : uint32_t(SmallId(rng));
             uint32_t out = 0x5a5a5a5a;
-            const uint32_t r = Run(ctx, side, 0x475a50, c->HoodFace(), &Hood::GetPairValue, key, &out);
+            const uint32_t r = side == 0
+                                   ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, uint32_t, uint32_t *)>(0x475a50)(HoodOf(c), key, &out))
+                                   : uint32_t(HoodOf(c)->GetPairValue(key, &out) ? 1 : 0);
             Ev({out});
             return r;
         });
@@ -624,9 +626,9 @@ DIFF_TEST(NeighborhoodContext_AddAux, 0x478720)
     for (uint32_t seed = 0; seed < 120; ++seed) {
         Case(ctx, "AddAux", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t id = PickKey(seed, rng, c->mAux);
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
-            Run(ctx, side, 0x478720, c->HoodFace(), &Hood::AddAux, id, uint32_t(rng()));
+            Run(ctx, side, 0x478720, HoodOf(c), &Hood::AddAux, id, uint32_t(rng()));
             rec.Stop();
             Ev({uint32_t(rec.Count())});
             return 0u;
@@ -641,7 +643,9 @@ DIFF_TEST(NeighborhoodContext_GetAux, 0x475780)
         Case(ctx, "GetAux", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const uint32_t id = PickKey(seed, rng, c->mAux);
             uint32_t out = 0x5a5a5a5a;
-            const uint32_t r = Run(ctx, side, 0x475780, c->HoodFace(), &Hood::GetAux, id, &out);
+            const uint32_t r = side == 0
+                                   ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Hood *, uint32_t, uint32_t *)>(0x475780)(HoodOf(c), id, &out))
+                                   : uint32_t(HoodOf(c)->GetAux(id, &out) ? 1 : 0);
             Ev({out});
             return r;
         });
@@ -656,9 +660,11 @@ DIFF_TEST(NeighborhoodContext_Family_QueryOwner, 0x475210)
     const uint32_t ids[] = {1, 0x6db6f3ff, 0xe4fda3d4, 0xdb5c0c2, 0x456b8f1d, 7};
     uint32_t seed = 0;
     for (uint32_t id : ids) {
-        Case(ctx, "QueryOwner", seed++, [](std::mt19937 &, Ctx *c) { UseOwnVTable(c); }, [&](int side, std::mt19937 &, Ctx *c) {
+        Case(ctx, "QueryOwner", seed++, NoSetup, [&](int side, std::mt19937 &, Ctx *c) {
             void *out = nullptr;
-            const uint32_t r = Run(ctx, side, 0x475210, c->FamilyFace(), &Fam::QueryOwner, id, &out);
+            const uint32_t r = side == 0
+                                   ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Fam *, uint32_t, void **)>(0x475210)(FamOf(c), id, &out))
+                                   : uint32_t(FamOf(c)->QueryDestination(id, &out) ? 1 : 0);
             Ev({Id(out)});
             return r;
         });
@@ -672,9 +678,8 @@ DIFF_TEST(NeighborhoodContext_Neighbor_AddListedId, 0x472e00)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 60; ++seed) {
         Case(ctx, "AddListedId", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            // Reaches the game's own family slot 22 through the +0xc vtable (the original, on both sides).
             const uint32_t id = PickKey(seed, rng, c->mFamilyIds);
-            Run(ctx, side, 0x472e00, c->NeighborFace(), &Nbr::AddListedId, id);
+            Run(ctx, side, 0x472e00, NbrOf(c), &Nbr::AddListedId, id);
             return 0u;
         });
     }
@@ -688,11 +693,15 @@ static void IdTest(difftest::Context &ctx, const char *name, uint32_t rva, Ret (
     for (uint32_t seed = 0; seed < 150; ++seed) {
         Case(ctx, name, seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const int32_t id = PickId(seed, rng, c);
-            gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
+            gEv.reserve(gEv.size() + 4096);
             difftest::FreeRecorder rec;
             uint32_t r = 0;
-            if constexpr (std::is_void_v<Ret>) Run(ctx, side, rva, c->NeighborFace(), ours, id);
-            else r = uint32_t(Run(ctx, side, rva, c->NeighborFace(), ours, id));
+            if constexpr (std::is_void_v<Ret>) {
+                Run(ctx, side, rva, NbrOf(c), ours, id);
+            } else {
+                r = side == 0 ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Nbr *, int32_t)>(rva)(NbrOf(c), id))
+                              : uint32_t((NbrOf(c)->*ours)(id) ? 1 : 0);
+            }
             rec.Stop();
             Ev({uint32_t(rec.Count())});
             return r;
@@ -711,7 +720,9 @@ DIFF_TEST(NeighborhoodContext_SetMapA, 0x478890)
     for (uint32_t seed = 0; seed < 150; ++seed) {
         Case(ctx, "SetMapA", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
             const int32_t id = PickId(seed, rng, c);
-            return uint32_t(Run(ctx, side, 0x478890, c->NeighborFace(), &Nbr::SetMapA, id, uint32_t(rng())));
+            const uint32_t val = rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Nbr *, int32_t, uint32_t)>(0x478890)(NbrOf(c), id, val));
+            return uint32_t(NbrOf(c)->SetMapA(id, val) ? 1 : 0);
         });
     }
 }
@@ -721,10 +732,11 @@ DIFF_TEST(NeighborhoodContext_AddMapC, 0x479a80)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 150; ++seed) {
         Case(ctx, "AddMapC", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            // Known ids that the table already has, known ones it lacks, and unknown ones.
             int32_t id = PickId(seed, rng, c);
             if (seed % 5 == 4 && !c->mMapC.empty()) id = int32_t(c->mMapC.begin()->first);
-            return uint32_t(Run(ctx, side, 0x479a80, c->NeighborFace(), &Nbr::AddMapC, id, uint32_t(rng())));
+            const uint32_t val = rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Nbr *, int32_t, uint32_t)>(0x479a80)(NbrOf(c), id, val));
+            return uint32_t(NbrOf(c)->AddMapC(id, val) ? 1 : 0);
         });
     }
 }
@@ -740,7 +752,9 @@ DIFF_TEST(NeighborhoodContext_SetMapBForValue, 0x478840)
                 std::advance(it, rng() % c->mMapC.size());
                 a = it->second;
             }
-            return uint32_t(Run(ctx, side, 0x478840, c->NeighborFace(), &Nbr::SetMapBForValue, a, uint32_t(rng())));
+            const uint32_t b = rng();
+            if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Nbr *, uint32_t, uint32_t)>(0x478840)(NbrOf(c), a, b));
+            return uint32_t(NbrOf(c)->SetMapBForValue(a, b) ? 1 : 0);
         });
     }
 }
@@ -750,19 +764,21 @@ DIFF_TEST(NeighborhoodContext_GetMapC, 0x475220)
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 100; ++seed) {
         Case(ctx, "GetMapC", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
-            return Run(ctx, side, 0x475220, c->NeighborFace(), &Nbr::GetMapC, PickKey(seed, rng, c->mMapC));
+            return Run(ctx, side, 0x475220, NbrOf(c), &Nbr::GetMapC, PickKey(seed, rng, c->mMapC));
         });
     }
 }
 
-// Slots 32 and 36: a table's value into an out word.
-static void GetMapTest(difftest::Context &ctx, uint32_t rva, uint8_t (Nbr::*ours)(uint32_t, uint32_t *), NhIdMap Ctx::*table)
+static void GetMapTest(difftest::Context &ctx, uint32_t rva, bool (Nbr::*ours)(uint32_t, uint32_t *), NhIdMap Ctx::*table)
 {
     svcfx::AllocatorScope allocator;
     for (uint32_t seed = 0; seed < 100; ++seed) {
         Case(ctx, "GetMap", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
+            const uint32_t key = PickKey(seed, rng, c->*table);
             uint32_t out = 0x5a5a5a5a;
-            const uint32_t r = Run(ctx, side, rva, c->NeighborFace(), ours, PickKey(seed, rng, c->*table), &out);
+            const uint32_t r = side == 0
+                                   ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Nbr *, uint32_t, uint32_t *)>(rva)(NbrOf(c), key, &out))
+                                   : uint32_t((NbrOf(c)->*ours)(key, &out) ? 1 : 0);
             Ev({out});
             return r;
         });
@@ -779,7 +795,9 @@ DIFF_TEST(NeighborhoodContext_Write, 0x47b150)
     for (uint32_t seed = 0; seed < 60; ++seed) {
         Case(ctx, "Write", seed, [&](std::mt19937 &, Ctx *) { SetupStream(false, {}, seed % 4 == 0); },
              [&](int side, std::mt19937 &, Ctx *c) {
-                 return uint32_t(Run(ctx, side, 0x47b150, c->SerialFace(), &Ser::Write, static_cast<void *>(&gStream)));
+                 auto *stream = reinterpret_cast<ifaces::cIGZOStream *>(&gStream);
+                 if (side == 0) return uint32_t(ctx.Original<uint8_t(__thiscall *)(Ser *, void *)>(0x47b150)(SerOf(c), &gStream));
+                 return uint32_t(SerOf(c)->Write(stream) ? 1 : 0);
              });
     }
 }
@@ -821,12 +839,92 @@ DIFF_TEST(NeighborhoodContext_Read, 0x477980)
                  SetupStream(true, script, seed % 5 == 0);
              },
              [&](int side, std::mt19937 &, Ctx *c) {
-                 gEv.reserve(gEv.size() + 4096); // the fakes log during the call: the log's growth must not be recorded as a free
-                 difftest::FreeRecorder rec; // clearing frees the old nodes; inserting an id twice must not allocate and free
-                 const uint32_t r = Run(ctx, side, 0x477980, c->SerialFace(), &Ser::Read, static_cast<void *>(&gStream));
+                 gEv.reserve(gEv.size() + 4096);
+                 difftest::FreeRecorder rec;
+                 auto *stream = reinterpret_cast<ifaces::cIGZIStream *>(&gStream);
+                 const uint32_t r = side == 0
+                                        ? uint32_t(ctx.Original<uint8_t(__thiscall *)(Ser *, void *)>(0x477980)(SerOf(c), &gStream))
+                                        : uint32_t(SerOf(c)->Read(stream) ? 1 : 0);
                  rec.Stop();
                  Ev({uint32_t(rec.Count())});
                  return r;
              });
     }
+}
+
+// Non-hooked virtual slots exercised through both real vtables (B3), plus routed GetClassId adapter test (B2).
+DIFF_TEST(NeighborhoodContext_OtherSlots, 0x473be0)
+{
+    using U32Fn = uint32_t(__thiscall *)(void *);
+    using SetU32Fn = uint8_t(__thiscall *)(void *, uint32_t);
+    using VoidPtrFn = void(__thiscall *)(void *, void *);
+    using PtrFn = void *(__thiscall *)(void *);
+    using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, void **);
+
+    svcfx::AllocatorScope allocator;
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        Case(ctx, "OtherSlots", seed, NoSetup, [&](int side, std::mt19937 &rng, Ctx *c) {
+            cRZUnknown *unk = c;
+            Hood *hood = HoodOf(c);
+            Fam *fam = FamOf(c);
+            Nbr *nbr = NbrOf(c);
+            Ser *ser = SerOf(c);
+            void **vtUnk = *reinterpret_cast<void ***>(unk);
+            void **vtHood = *reinterpret_cast<void ***>(hood);
+            void **vtFam = *reinterpret_cast<void ***>(fam);
+            void **vtNbr = *reinterpret_cast<void ***>(nbr);
+            void **vtSer = *reinterpret_cast<void ***>(ser);
+            const auto addRefRel = [&](void *face, void **vt, auto fnAdd, auto fnRel) {
+                const uint32_t a = side == 0 ? reinterpret_cast<U32Fn>(vt[1])(face) : fnAdd();
+                const uint32_t r = side == 0 ? reinterpret_cast<U32Fn>(vt[2])(face) : fnRel();
+                Ev({a, r});
+            };
+            // Keep refcount >= 1 so Release on each face never frees mid-test.
+            c->mRefCount += 1;
+            addRefRel(unk, vtUnk, [&] { return unk->AddRef(); }, [&] { return unk->Release(); });
+            addRefRel(hood, vtHood, [&] { return hood->AddRef(); }, [&] { return hood->Release(); });
+            addRefRel(fam, vtFam, [&] { return fam->AddRef(); }, [&] { return fam->Release(); });
+            addRefRel(nbr, vtNbr, [&] { return nbr->AddRef(); }, [&] { return nbr->Release(); });
+            addRefRel(ser, vtSer, [&] { return ser->AddRef(); }, [&] { return ser->Release(); });
+
+            const uint32_t rType = side == 0 ? reinterpret_cast<U32Fn>(vtHood[5])(hood) : hood->GetType();
+            const uint32_t rGroup = side == 0 ? reinterpret_cast<U32Fn>(vtHood[6])(hood) : hood->GetGroup();
+            const uint32_t rInst = side == 0 ? reinterpret_cast<U32Fn>(vtHood[7])(hood) : hood->GetInstance();
+            const uint32_t newG = rng();
+            const uint32_t rSetG = side == 0 ? uint32_t(reinterpret_cast<SetU32Fn>(vtHood[9])(hood, newG) & 0xff)
+                                             : uint32_t(hood->SetGroup(newG) ? 1 : 0);
+            const uint32_t rRef = side == 0 ? reinterpret_cast<U32Fn>(vtHood[11])(hood) : hood->GetRefCount();
+            const uint32_t rCG = side == 0 ? reinterpret_cast<U32Fn>(vtHood[14])(hood) : hood->GetContextGroup();
+            void *asRes = side == 0 ? reinterpret_cast<PtrFn>(vtHood[21])(hood) : static_cast<void *>(hood->AsPersistResource());
+            void *asFam = side == 0 ? reinterpret_cast<PtrFn>(vtHood[30])(hood) : static_cast<void *>(hood->AsFamilyContext());
+            void *asNbr = side == 0 ? reinterpret_cast<PtrFn>(vtHood[31])(hood) : static_cast<void *>(hood->AsNeighborContext());
+
+            auto *listed = new ServiceWordVector();
+            if (side == 0) reinterpret_cast<VoidPtrFn>(vtNbr[23])(nbr, listed);
+            else nbr->CopyListedIds(listed);
+            Ev({uint32_t(listed->size())});
+            for (uint32_t v : *listed) Ev({v});
+            delete listed;
+
+            if (side == 0) reinterpret_cast<VoidPtrFn>(vtFam[26])(fam, &gFakes[0]);
+            else fam->SetDestinationFrom(&gFakes[0]);
+
+            void *qout = nullptr;
+            const uint32_t rSerQ = side == 0 ? uint32_t(reinterpret_cast<QueryFn>(vtSer[0])(ser, Ctx::kSerializableId, &qout) & 0xff)
+                                             : uint32_t(ser->QueryInterface(Ctx::kSerializableId, &qout) ? 1 : 0);
+            const uint32_t rClsid = side == 0 ? reinterpret_cast<U32Fn>(vtSer[5])(ser) : ser->GetGZCLSID();
+            // Balance the AddRef from QueryInterface above.
+            c->mRefCount -= 1;
+            Ev({rType, rGroup, rInst, rSetG, rRef, rCG, Id(asRes), Id(asFam), Id(asNbr), rSerQ, Id(qout), rClsid});
+            return 0u;
+        });
+    }
+    // Routed adapter check for GetClassId (0x473f20) with a trap vtable (proves adapter never dispatches virtually).
+    void *trapVT[32]{};
+    struct TrapObj {
+        void **vt;
+    } fake{trapVT};
+    const uint32_t origId = ctx.Original<U32Fn>(0x473f20)(&fake);
+    const uint32_t oursId = cTSNeighborhoodDataImportExportContextAdapters::GetClassId(reinterpret_cast<Hood *>(&fake), nullptr);
+    svcfx::Same(ctx, {origId}, {oursId}, "GetClassId_AdapterTrapVT", 0);
 }

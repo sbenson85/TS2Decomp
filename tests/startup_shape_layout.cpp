@@ -12,10 +12,10 @@
 static_assert(sizeof(::cGZCOM) == 0x70, "cGZCOM: in the shape (lane EN), the hook-shaped struct is gone");
 static_assert(sizeof(gz::cGZFramework) == sizeof(::cGZFramework), "cGZFramework: shape and hook shape agree");
 static_assert(sizeof(gz::cCTGFramework) == sizeof(::cCTGFramework), "cCTGFramework: shape and hook shape agree");
-static_assert(sizeof(rz::cRZSystemService) == sizeof(::cRZSystemService), "cRZSystemService: shape and hook shape agree");
-static_assert(sizeof(rz::cRZCOMDllDirector) == sizeof(::cRZCOMDllDirector), "cRZCOMDllDirector: shape and hook shape agree");
-static_assert(sizeof(gz::cGZApp) == sizeof(appbase::cGZApp), "cGZApp: shape and hook shape agree");
-static_assert(sizeof(ts::cTSAppCommonImpl) == sizeof(appbase::cTSAppCommonImpl), "cTSAppCommonImpl: shape and hook shape agree");
+static_assert(sizeof(rz::cRZSystemService) == 0x1c, "cRZSystemService: the game object size (the hook-shaped struct is gone, lane 261226zo)");
+static_assert(sizeof(rz::cRZCOMDllDirector) == 0x64, "cRZCOMDllDirector: the game object size (the hook-shaped struct is gone, lane 261202h)");
+static_assert(sizeof(gz::cGZApp) == 0x40, "cGZApp: the game object size");
+static_assert(sizeof(ts::cTSAppCommonImpl) == 0x18, "cTSAppCommonImpl: the game object size");
 static_assert(sizeof(ts::cTSAppFW) == 0x268, "cTSAppFW: the game object size (the hook-shaped struct is gone, lane FG)");
 
 // The faces sit where the game's vtables are.

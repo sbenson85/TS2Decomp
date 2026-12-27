@@ -5,6 +5,9 @@
 // the vtable run our code on that side. Strings are long enough to own heap blocks, and frees are
 // observed per block right after each side's call.
 #include "difftest.h"
+#include "wide_file_functions.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
@@ -24,19 +27,14 @@ namespace {
 
 constexpr int kSlots = 34;
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
+using A = cRZFileAdapters;
+using T = cRZTextFileAdapters;
+template <typename Fn> void *Ad(Fn fn) { return reinterpret_cast<void *>(fn); }
 
-using SetPathChar = void (cRZFile::*)(const char *);
-using SetPathString = void (cRZFile::*)(const cIGZString &);
-using GetPathString = void (cRZFile::*)(cIGZString &) const;
-using CopyFile = bool (cRZFile::*)(const void *, uint8_t);
-using CopyPath = bool (cRZFile::*)(const cIGZString &, uint8_t);
+void SetTable(void *f, const void *table)
+{
+    shape::VTableAt(f, 0) = static_cast<void **>(const_cast<void *>(table));
+}
 
 // The original cRZTextFile vtable with every slot we reimplement pointing at our function: the
 // text file's Open and deleting destructor, and the cRZFile slots (Open reads through them, and
@@ -47,52 +45,43 @@ struct OurTextVTable {
     explicit OurTextVTable(const difftest::Context &ctx)
     {
         std::memcpy(slots, ctx.image.At(cRZTextFile::kVTable), sizeof(slots));
-        slots[0] = Addr(&cRZFile::QueryInterface);
-        slots[1] = Addr(&cRZFile::AddRef);
-        slots[2] = Addr(&cRZFile::Release);
-        slots[3] = Addr(&cRZTextFile::Open);
-        slots[5] = Addr(&cRZFile::Close);
-        slots[6] = Addr(&cRZFile::Position);
-        slots[7] = Addr(&cRZFile::Length);
-        slots[8] = Addr(&cRZFile::SetLength);
-        slots[9] = Addr(&cRZFile::SeekToBegin);
-        slots[10] = Addr(&cRZFile::SeekToEnd);
-        slots[11] = Addr(&cRZFile::SeekToRelativePosition);
-        slots[12] = Addr(&cRZFile::SeekToPosition);
-        slots[13] = Addr(&cRZFile::Seek);
-        slots[14] = Addr(&cRZFile::Read);
-        slots[15] = Addr(&cRZFile::ReadWithCount);
-        slots[16] = Addr(&cRZFile::Write);
-        slots[17] = Addr(&cRZFile::WriteWithCount);
-        slots[18] = Addr(&cRZFile::Flush);
-        slots[19] = Addr(&cRZFile::SysFlush);
-        slots[20] = Addr(&cRZFile::Remove);
-        slots[21] = Addr(&cRZFile::Rename);
-        slots[22] = Addr(&cRZFile::Exists);
-        slots[23] = Addr(static_cast<CopyFile>(&cRZFile::Copy));
-        slots[24] = Addr(static_cast<CopyPath>(&cRZFile::Copy));
-        slots[26] = Addr(static_cast<GetPathString>(&cRZFile::GetPath));
-        slots[28] = Addr(static_cast<SetPathChar>(&cRZFile::SetPath));
-        slots[29] = Addr(static_cast<SetPathString>(&cRZFile::SetPath));
-        slots[30] = Addr(&cRZFile::GetOpenModes);
-        slots[31] = Addr(&cRZFile::GetBuffering);
-        slots[32] = Addr(&cRZFile::SetBuffering);
-        slots[33] = Addr(&cRZTextFile::DeletingDestructor);
+        slots[0] = Ad(&A::QueryInterface);
+        slots[1] = Ad(&A::AddRef);
+        slots[2] = Ad(&A::Release);
+        slots[3] = Ad(&T::Open);
+        slots[5] = Ad(&A::Close);
+        slots[6] = Ad(&A::Position);
+        slots[7] = Ad(&A::Length);
+        slots[8] = Ad(&A::SetLength);
+        slots[9] = Ad(&A::SeekToBegin);
+        slots[10] = Ad(&A::SeekToEnd);
+        slots[11] = Ad(&A::SeekToRelativePosition);
+        slots[12] = Ad(&A::SeekToPosition);
+        slots[13] = Ad(&A::Seek);
+        slots[14] = Ad(&A::Read);
+        slots[15] = Ad(&A::ReadWithCount);
+        slots[16] = Ad(&A::Write);
+        slots[17] = Ad(&A::WriteWithCount);
+        slots[18] = Ad(&A::Flush);
+        slots[19] = Ad(&A::SysFlush);
+        slots[20] = Ad(&A::Remove);
+        slots[21] = Ad(&A::Rename);
+        slots[22] = Ad(&A::Exists);
+        slots[23] = Ad(&A::CopyFromFile);
+        slots[24] = Ad(&A::CopyFromPath);
+        slots[26] = Ad(&A::GetPath);
+        slots[28] = Ad(&A::SetPathChar);
+        slots[29] = Ad(&A::SetPathString);
+        slots[30] = Ad(&A::GetOpenModes);
+        slots[31] = Ad(&A::GetBuffering);
+        slots[32] = Ad(&A::SetBuffering);
+        slots[33] = Ad(&T::DeletingDestructor);
     }
 };
 
 template <typename Fn> Fn Slot(const cRZFile *f, int slot)
 {
-    return reinterpret_cast<Fn>(static_cast<void *const *>(f->mVTable)[slot]);
-}
-
-// The file system the cRZFile tests use for wide paths (see tests/rz_file.cpp).
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
-void SetWideMode(difftest::Context &ctx, bool wide)
-{
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = wide ? difftest::SandboxFunction(kWideNames[i]) : nullptr;
+    return reinterpret_cast<Fn>(shape::VTableAt(const_cast<cRZFile *>(f), 0)[slot]);
 }
 
 std::string Utf8(const std::wstring &w)
@@ -178,8 +167,8 @@ std::string Describe(const cRZTextFile &f)
 // byte of each buffer (the rest of a freed heap pointer is not comparable between the two sides).
 bool SameDestroyedState(const cRZTextFile &a, const cRZTextFile &b)
 {
-    return a.mVTable == b.mVTable && a.mCharSize == b.mCharSize && a.mByteOrderMark == b.mByteOrderMark
-        && a.mText.mVTable == b.mText.mVTable && a.mText.mRefCount == b.mText.mRefCount
+    return vtpair::Same(shape::Word(&a, 0), shape::Word(&b, 0)) && a.mCharSize == b.mCharSize && a.mByteOrderMark == b.mByteOrderMark
+        && vtpair::Same(a.mText.mVTable, b.mText.mVTable) && a.mText.mRefCount == b.mText.mRefCount
         && a.mText.mString.size() == b.mText.mString.size() && a.mText.mString.capacity() == b.mText.mString.capacity()
         && a.mLine.size() == b.mLine.size() && a.mLine.capacity() == b.mLine.capacity()
         && a.mWide.size() == b.mWide.size() && a.mWide.capacity() == b.mWide.capacity()
@@ -211,14 +200,14 @@ DIFF_TEST(cRZTextFile_Construct, 0x1c3ec4)
         std::memset(a, 0xCD, sizeof(cRZTextFile));
         std::memset(b, 0xCD, sizeof(cRZTextFile));
         cRZTextFile *ra = origCtor(a, path);
-        cRZTextFile *rb = b->Construct(path);
+        cRZTextFile *rb = ::new (b) cRZTextFile(path);
         ++ctx.cases;
         // The path's heap block (long paths) is allocated separately on each side, so its pointer
         // differs; everything else, including the padding after the bool at 0xa0, must match.
-        bool same = ra == a && rb == b && a->mVTable == b->mVTable && a->mPath.mVTable == b->mPath.mVTable
+        bool same = ra == a && rb == b && vtpair::Same(shape::Word(a, 0), shape::Word(b, 0)) && vtpair::Same(a->mPath.mVTable, b->mPath.mVTable)
             && a->mPath.mRefCount == b->mPath.mRefCount && a->mPath.mString == b->mPath.mString
-            && std::memcmp(reinterpret_cast<const char *>(a) + 0x24, reinterpret_cast<const char *>(b) + 0x24,
-                           sizeof(cRZTextFile) - 0x24) == 0;
+            && vtpair::SameBytes(reinterpret_cast<const char *>(a) + 0x24, reinterpret_cast<const char *>(b) + 0x24,
+                                 sizeof(cRZTextFile) - 0x24);
         if (!same) ctx.Fail("constructor('%s') differs (return %d)", path, ra == a && rb == b);
         ::operator delete(a);
         ::operator delete(b);
@@ -238,12 +227,12 @@ DIFF_TEST(cRZTextFile_ConstructString, 0x1c3e4a)
         std::memset(a, 0xCD, sizeof(cRZTextFile));
         std::memset(b, 0xCD, sizeof(cRZTextFile));
         cRZTextFile *ra = origCtor(a, *name.AsInterface());
-        cRZTextFile *rb = b->Construct(*name.AsInterface());
+        cRZTextFile *rb = ::new (b) cRZTextFile(*name.AsInterface());
         ++ctx.cases;
-        bool same = ra == a && rb == b && a->mVTable == b->mVTable && a->mPath.mVTable == b->mPath.mVTable
+        bool same = ra == a && rb == b && vtpair::Same(shape::Word(a, 0), shape::Word(b, 0)) && vtpair::Same(a->mPath.mVTable, b->mPath.mVTable)
             && a->mPath.mRefCount == b->mPath.mRefCount && a->mPath.mString == b->mPath.mString
-            && std::memcmp(reinterpret_cast<const char *>(a) + 0x24, reinterpret_cast<const char *>(b) + 0x24,
-                           sizeof(cRZTextFile) - 0x24) == 0;
+            && vtpair::SameBytes(reinterpret_cast<const char *>(a) + 0x24, reinterpret_cast<const char *>(b) + 0x24,
+                                 sizeof(cRZTextFile) - 0x24);
         if (!same) ctx.Fail("constructor(string '%s') differs (return %d)", path, ra == a && rb == b);
         ::operator delete(a);
         ::operator delete(b);
@@ -264,7 +253,7 @@ DIFF_TEST(cRZTextFile_Destruct, 0x1bab55)
         std::memset(b, 0xCD, sizeof(cRZTextFile));
         std::string path = "t" + std::to_string(run) + ".bin";
         ctorOrig(a, path.c_str());
-        b->Construct(path.c_str());
+        ::new (b) cRZTextFile(path.c_str());
 
         // Long strings on both sides (heap blocks), and short ones.
         uint32_t lineLength = run % 3 == 0 ? 0 : run % 2 ? 1 + rng() % 15 : 16 + rng() % 300;
@@ -299,8 +288,8 @@ DIFF_TEST(cRZTextFile_Destruct, 0x1bab55)
         bool aLineFreed = lineBlock && !Live(lineBlock), aWideFreed = wideBlock && !Live(wideBlock);
         bool aTextFreed = textBlock && !Live(textBlock);
         difftest::BeginFrees();
-        if (deleting) b->DeletingDestructor(0);
-        else b->Destruct();
+        if (deleting) T::DeletingDestructor(b, nullptr, 0);
+        else T::Destructor(b, nullptr);
         bool bLineFreed = lineBlockB && !Live(lineBlockB), bWideFreed = wideBlockB && !Live(wideBlockB);
         bool bTextFreed = textBlockB && !Live(textBlockB);
         ++ctx.cases;
@@ -334,7 +323,7 @@ DIFF_TEST(cRZTextFile_DeletingDestructor, 0x1c3ff8)
         std::memset(a, 0xCD, sizeof(cRZTextFile));
         std::memset(b, 0xCD, sizeof(cRZTextFile));
         ctorOrig(a, "f.bin");
-        b->Construct("f.bin");
+        ::new (b) cRZTextFile("f.bin");
         std::string line = LongText(rng, run % 3 == 0 ? 3 : 20 + rng() % 200);
         a->mLine.assign(line);
         b->mLine.assign(line);
@@ -345,7 +334,7 @@ DIFF_TEST(cRZTextFile_DeletingDestructor, 0x1c3ff8)
         bool aObjectFreed = flags && !Live(a);
         bool aLineFreed = lineBlock && !Live(lineBlock);
         difftest::BeginFrees();
-        cRZTextFile *rb = b->DeletingDestructor(flags);
+        cRZTextFile *rb = T::DeletingDestructor(b, nullptr, flags);
         bool bObjectFreed = flags && !Live(b);
         bool bLineFreed = lineBlockB && !Live(lineBlockB);
         ++ctx.cases;
@@ -369,9 +358,10 @@ DIFF_TEST(cRZTextFile_Open, 0x1c401a)
     auto origDtor = ctx.Original<void(__thiscall *)(void *)>(0x1bab55);
     const uint32_t accesses[] = {1, 1, 1, 2, 3, 0, 7};
     const uint32_t creations[] = {2, 2, 2, 2, 2, 3, 0, 1, 4, 5};
+    testhelp::ScopedWideFileFunctions wideFiles(false);
     std::mt19937 rng(0xB0A7E);
     for (uint32_t run = 0; run < 400; ++run) {
-        SetWideMode(ctx, run % 2 == 0);
+        wideFiles.Set(run % 2 == 0);
         std::vector<char> content = MakeContent(rng);
         bool missing = rng() % 12 == 0;
         std::wstring pathA = difftest::SandboxPath(L"t" + std::to_wstring(run) + L"a.bin");
@@ -386,8 +376,8 @@ DIFF_TEST(cRZTextFile_Open, 0x1c401a)
         std::memset(b, 0xCD, sizeof(cRZTextFile));
         std::string narrowA = Utf8(pathA), narrowB = Utf8(pathB);
         origCtor(a, narrowA.c_str());
-        b->Construct(narrowB.c_str());
-        b->mVTable = ours.slots;
+        ::new (b) cRZTextFile(narrowB.c_str());
+        SetTable(b, ours.slots);
         // Open must leave these alone unless it finds a mark: start from random values.
         const int32_t sizes[] = {0, 2, 5, 0, -1};
         int32_t charSize = sizes[rng() % 5];
@@ -423,10 +413,71 @@ DIFF_TEST(cRZTextFile_Open, 0x1c401a)
             ctx.Fail("run %u (creation %u): file contents differ or changed", run, creation);
         }
         origDtor(a);
-        b->Destruct();
+        T::Destructor(b, nullptr);
         ::operator delete(a);
         ::operator delete(b);
     }
-    SetWideMode(ctx, false);
+    difftest::EmptySandbox();
+}
+
+// 0x1c4396: cRZTextFile::WriteFormatted (__cdecl variadic) — short (<1024), exact 1024, heap-grown (>1024 up to 99999),
+// and oversized (>=100000, skipped) formatted lines, in narrow and UTF-16 (mCharSize == 2) modes.
+DIFF_TEST(cRZTextFile_WriteFormatted, 0x1c4396)
+{
+    OurTextVTable ours(ctx);
+    auto origCtor = ctx.Original<cRZTextFile *(__thiscall *)(void *, const char *)>(0x1c3ec4);
+    auto origDtor = ctx.Original<void(__thiscall *)(void *)>(0x1bab55);
+    auto origFmt = ctx.Original<uint8_t(__cdecl *)(cRZTextFile *, const char *, ...)>(0x1c4396);
+
+    const size_t sizes[] = {0, 1, 17, 1023, 1024, 1025, 2047, 2048, 4096, 20000, 65536, 110000};
+    for (size_t sIdx = 0; sIdx < std::size(sizes); ++sIdx) {
+        for (int wideMode = 0; wideMode < 2; ++wideMode) {
+            ++ctx.cases;
+            const std::wstring pathA =
+                difftest::SandboxPath(L"wf_" + std::to_wstring(sIdx) + L"_" + std::to_wstring(wideMode) + L"a.txt");
+            const std::wstring pathB =
+                difftest::SandboxPath(L"wf_" + std::to_wstring(sIdx) + L"_" + std::to_wstring(wideMode) + L"b.txt");
+            const std::string narrowA = Utf8(pathA);
+            const std::string narrowB = Utf8(pathB);
+
+            auto *a = static_cast<cRZTextFile *>(::operator new(sizeof(cRZTextFile)));
+            auto *b = static_cast<cRZTextFile *>(::operator new(sizeof(cRZTextFile)));
+            origCtor(a, narrowA.c_str());
+            ::new (b) cRZTextFile(narrowB.c_str());
+            SetTable(b, ours.slots);
+
+            Slot<bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(a, 3)(a, 2, 1, 0);
+            Slot<bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(b, 3)(b, 2, 1, 0);
+            a->mCharSize = b->mCharSize = (wideMode != 0) ? 2 : 0;
+
+            std::string payload(sizes[sIdx], static_cast<char>('A' + (sIdx % 26)));
+            const uint8_t ra = origFmt(a, "%s", payload.c_str());
+            const uint8_t rb = b->WriteFormatted("%s", payload.c_str()) ? 1u : 0u;
+            if (ra != rb) {
+                ctx.Fail("size %zu wide %d: return differs (%u vs %u)", sizes[sIdx], wideMode, ra, rb);
+            }
+
+            if (sIdx == 2) {
+                const uint8_t ra2 = origFmt(a, "v %d %.2f %s", -42, 3.25, "ok");
+                const uint8_t rb2 = b->WriteFormatted("v %d %.2f %s", -42, 3.25, "ok") ? 1u : 0u;
+                if (ra2 != rb2) ctx.Fail("multi-arg format return differs");
+            }
+
+            Slot<bool(__thiscall *)(void *)>(a, 5)(a);
+            Slot<bool(__thiscall *)(void *)>(b, 5)(b);
+
+            const auto bytesA = FileBytes(pathA);
+            const auto bytesB = FileBytes(pathB);
+            if (bytesA != bytesB) {
+                ctx.Fail("size %zu wide %d: file bytes differ (%zu vs %zu)", sizes[sIdx], wideMode, bytesA.size(),
+                         bytesB.size());
+            }
+
+            origDtor(a);
+            T::Destructor(b, nullptr);
+            ::operator delete(a);
+            ::operator delete(b);
+        }
+    }
     difftest::EmptySandbox();
 }

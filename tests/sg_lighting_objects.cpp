@@ -4,7 +4,7 @@
 // (ApplyObjectLighting). Hook shape: the original runs on the same manager image as ours.
 //
 // The world (sgobjfx below): the manager is 0x548 bytes of drawn floats with three light sets (0x98 / 0x9c / 0xa0, 0..3
-// of them, the index 0xd0 in range or not, else the default set at 0x2d0), mField50 drawn wide and mObjectLightJitter
+// of them, the index 0xd0 in range or not, else the default set at 0x2d0), mObjectLightScale drawn wide and mObjectLightJitter
 // (+0x70) drawn at 0, tiny, 1, above 1, NaN and a few others. The object (slot 120 its owner, whose slot 98 answers 8,
 // 9, 7, 10, 0x108 or 8 / 9 with junk upper bytes; slot 44 a node range of 0..6 pool nodes, some of which the filter
 // rejects (the fake iterator skips a node whose mask misses the filter's bit or whose iid is not the filter's), with
@@ -27,10 +27,12 @@
 // the sets, the pools' reference counts, the globals and the heap blocks each side made; at the x87's 53-bit and 24-bit
 // precision.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "sg_lighting_common.h"
 
 #include "hook/hooks.h"
+#include "gz/cFloatEvents.h"
 #include "misc/SmallVirtuals.h"
 #include "rz/cRZString.h"
 #include "sg/DesignMode.h"
@@ -161,10 +163,21 @@ void Probe()
 }
 uint32_t Junk(uint32_t answer) { return (Mix2(gJunk, answer) & ~0xffu) | answer; }
 
+// The first word of an object: its vtable.
+uint32_t FirstWord(const void *object)
+{
+    uint32_t word;
+    std::memcpy(&word, object, sizeof word);
+    return word;
+}
+
 uint32_t EventKind(const void *event)
 {
     const uint32_t vt = *static_cast<const uint32_t *>(event);
-    return vt == P(GameAddress<const void>(0xdb07f4)) ? 1 : 0xbad;
+    // The original's float event, or ours (the code under test makes a real nGZEvent::cFloatEvent).
+    const nGZEvent::cFloatEvent ours(0.0f);
+    const bool isFloat = vt == P(GameAddress<const void>(0xdb07f4)) || vt == FirstWord(&ours);
+    return isFloat ? 1 : 0xbad;
 }
 
 // ---- the nodes ----
@@ -257,7 +270,7 @@ void Skip(Iter *it)
 void __fastcall ObjectRange(Object *self, void *, void **range, uint32_t a, const uint32_t *filter)
 {
     L(0x22c), L(Id(self)), L(a), Probe();
-    L(filter[0] == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable))), L(filter[1]),
+    L(vtpair::ToGame(filter[0]) == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable))), L(filter[1]),
         L(filter[2]);
     gFilter = filter;
     gIters[0].object = self, gIters[0].pos = 0;
@@ -282,7 +295,7 @@ void __fastcall IterNext(Iter *self, void *)
 void __fastcall IterRelease(Iter *self, void *)
 {
     L(0x702), L(Id(self)), L(self->pos), Probe();
-    L(gFilter && gFilter[0] == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable)));
+    L(gFilter && vtpair::ToGame(gFilter[0]) == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable)));
 }
 
 // ---- the stand-ins ----
@@ -559,10 +572,9 @@ DIFF_TEST(sg_lighting_objects_prepare, 0x2d14b0)
     Scope scope;
     using Prepare = void(__thiscall *)(void *, void *);
     auto original = ctx.Original<Prepare>(0x2d14b0);
-    auto ours = reinterpret_cast<Prepare>(MemberAddress<&cLightingManager::PrepareObjectLighting>());
     Run(ctx, scope, "prepare object", 3000, 1, [&](int side, const World &w) {
         if (side == 0) original(gManager, w.object);
-        else ours(gManager, w.object);
+        else reinterpret_cast<cLightingManager *>(gManager)->cLightingManager::PrepareObjectLighting(w.object);
     });
 }
 
@@ -573,9 +585,8 @@ DIFF_TEST(sg_lighting_objects_apply, 0x2e4c40)
     Scope scope;
     using Apply = void(__thiscall *)(void *, void *, const char *);
     auto original = ctx.Original<Apply>(0x2e4c40);
-    auto ours = reinterpret_cast<Apply>(MemberAddress<&cLightingManager::ApplyObjectLighting>());
     Run(ctx, scope, "apply object lighting", 4000, 2, [&](int side, const World &w) {
         if (side == 0) original(gManager, w.object, w.name);
-        else ours(gManager, w.object, w.name);
+        else reinterpret_cast<cLightingManager *>(gManager)->cLightingManager::ApplyObjectLighting(w.object, w.name);
     });
 }

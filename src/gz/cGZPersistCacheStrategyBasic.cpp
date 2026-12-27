@@ -1,33 +1,15 @@
 #include "gz/cGZPersistCacheStrategyBasic.h"
-#include "game/vtable.h"
+#include "gz/cIGZPersistResource.h"
 #include "gz/cGZPersistResourceKeyFilterByType.h"
 
 #include <new>
 
 namespace {
 
-using Key = cGZPersistCacheStrategyBasic::Key;
-
-// The resource's slots used here: 1 AddRef, 2 Release, 3 its key (into the buffer), 4 set its key, 11 its use count.
-void AddRefObject(void *object)
+// Whether the filter accepts the key (a filter reads the key's words from its type on).
+bool Accepts(cIGZPersistResourceKeyFilter *filter, const cGZPersistResourceKey &key)
 {
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(object);
-}
-
-void ReleaseObject(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
-}
-
-uint32_t UseCount(void *resource)
-{
-    return VirtualCall<uint32_t(__thiscall *)(void *), 11>(resource);
-}
-
-// A key filter's slot 3: whether it accepts the key (al).
-bool Accepts(void *filter, const Key *key)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, const Key *), 3>(filter, key) != 0;
+    return filter->IsKeyIncluded(&key.type);
 }
 
 } // namespace
@@ -63,7 +45,7 @@ uint32_t cGZPersistCacheStrategyBasic::Release()
     return 0;
 }
 
-void cGZPersistCacheStrategyBasic::vf3()
+void cGZPersistCacheStrategyBasic::Init()
 {
 }
 
@@ -71,7 +53,7 @@ void cGZPersistCacheStrategyBasic::Shutdown()
 {
     Clear(); // slot 18 through the vtable
     for (auto &entry : mMap)
-        if (entry.second) ReleaseObject(entry.second);
+        if (entry.second) entry.second->Release();
     mMap.clear();
 }
 
@@ -89,58 +71,58 @@ cIGZUnknown *cGZPersistCacheStrategyBasic::GetKeyFilter()
     return mFilter;
 }
 
-bool cGZPersistCacheStrategyBasic::Get(const Key *key, void **out)
+uint8_t cGZPersistCacheStrategyBasic::Get(const cGZPersistResourceKey &key, void **out)
 {
-    const auto found = mMap.find(*key);
+    const auto found = mMap.find(key);
     if (found == mMap.end()) return false;
     *out = found->second;
-    AddRefObject(found->second);
+    found->second->AddRef();
     return true;
 }
 
-bool cGZPersistCacheStrategyBasic::Add(const Key *key, cIGZUnknown *resource)
+uint8_t cGZPersistCacheStrategyBasic::Add(const cGZPersistResourceKey &key, cIGZUnknown *resource)
 {
-    if (mMap.find(*key) != mMap.end()) return false;
+    if (mMap.find(key) != mMap.end()) return false;
     resource->AddRef();
-    VirtualCall<void(__thiscall *)(void *, const Key *), 4>(resource, key);
-    mMap.emplace(*key, resource); // the key is read after the resource has been given it, as the game's
+    auto *const cached = static_cast<cIGZPersistResource *>(resource);
+    cached->SetKey(key);
+    mMap.emplace(key, cached); // the key is read after the resource has been given it, as the game's
     return true;
 }
 
-bool cGZPersistCacheStrategyBasic::Remove(const Key *key)
+uint8_t cGZPersistCacheStrategyBasic::Remove(const cGZPersistResourceKey &key)
 {
-    const auto found = mMap.find(*key);
+    const auto found = mMap.find(key);
     if (found == mMap.end()) return false;
-    ReleaseObject(found->second);
+    found->second->Release();
     mMap.erase(found);
     return true;
 }
 
-bool cGZPersistCacheStrategyBasic::Contains(const Key *key)
+uint8_t cGZPersistCacheStrategyBasic::Contains(const cGZPersistResourceKey &key)
 {
-    return mMap.find(*key) != mMap.end();
+    return mMap.find(key) != mMap.end();
 }
 
-bool cGZPersistCacheStrategyBasic::IsKeyAccepted(const Key *key)
+uint8_t cGZPersistCacheStrategyBasic::IsKeyAccepted(const cGZPersistResourceKey &key)
 {
-    return mFilter == nullptr || Accepts(mFilter, key);
+    return mFilter == nullptr || Accepts(static_cast<cIGZPersistResourceKeyFilter *>(mFilter), key);
 }
 
-uint32_t cGZPersistCacheStrategyBasic::GetKeys(KeyList *keys, cIGZUnknown *filter)
+uint32_t cGZPersistCacheStrategyBasic::GetKeys(cIGZPersistResourceKeyList *keys, cIGZPersistResourceKeyFilter *filter)
 {
     uint32_t count = 0;
     for (const auto &entry : mMap) {
-        Key key;
-        VirtualCall<const Key *(__thiscall *)(void *, Key *), 3>(entry.second, &key);
-        if (mFilter != nullptr && !Accepts(mFilter, &key)) continue;
-        if (filter != nullptr && !Accepts(filter, &key)) continue;
+        const cGZPersistResourceKey key = entry.second->GetKey();
+        if (mFilter != nullptr && !Accepts(static_cast<cIGZPersistResourceKeyFilter *>(mFilter), key)) continue;
+        if (filter != nullptr && !Accepts(filter, key)) continue;
         if (keys != nullptr) keys->push_back(key);
         ++count;
     }
     return count;
 }
 
-uint32_t cGZPersistCacheStrategyBasic::GetKeysOfType(KeyList *keys, uint32_t type)
+uint32_t cGZPersistCacheStrategyBasic::GetKeysOfType(cIGZPersistResourceKeyList *keys, uint32_t type)
 {
     auto *filter = new cGZPersistResourceKeyFilterByType(type);
     filter->AddRef();
@@ -149,7 +131,7 @@ uint32_t cGZPersistCacheStrategyBasic::GetKeysOfType(KeyList *keys, uint32_t typ
     return count;
 }
 
-bool cGZPersistCacheStrategyBasic::OnAccess(uint32_t /*unused*/)
+uint8_t cGZPersistCacheStrategyBasic::OnAccess(uint32_t /*unused*/)
 {
     if (mAutoPurge != 0 && ++mAccesses > 0x80) {
         mAccesses = 0;
@@ -163,12 +145,12 @@ uint8_t cGZPersistCacheStrategyBasic::GetAutoPurge()
     return mAutoPurge;
 }
 
-void cGZPersistCacheStrategyBasic::SetAutoPurge(uint8_t on)
+void cGZPersistCacheStrategyBasic::SetAutoPurge(uint32_t on)
 {
-    mAutoPurge = on;
+    mAutoPurge = static_cast<uint8_t>(on);
 }
 
-bool cGZPersistCacheStrategyBasic::AdvanceGeneration()
+uint8_t cGZPersistCacheStrategyBasic::AdvanceGeneration()
 {
     uint32_t passes = 0;
     while (PurgeUnused()) { // slot 20 through the vtable
@@ -180,7 +162,7 @@ bool cGZPersistCacheStrategyBasic::AdvanceGeneration()
 void cGZPersistCacheStrategyBasic::Clear()
 {
     for (auto &entry : mMap)
-        if (entry.second) ReleaseObject(entry.second);
+        if (entry.second) entry.second->Release();
     mMap.clear();
 }
 
@@ -194,14 +176,14 @@ bool cGZPersistCacheStrategyBasic::PurgeUnused()
 {
     bool released = false;
     for (auto it = mMap.begin(); it != mMap.end();) {
-        void *resource = it->second;
+        cIGZPersistResource *resource = it->second;
         if (resource != nullptr) {
-            if (UseCount(resource) >= 2) {
+            if (resource->GetRefCount() >= 2) {
                 ++it;
                 continue;
             }
             released = true;
-            ReleaseObject(resource);
+            resource->Release();
             it->second = nullptr;
         }
         it = mMap.erase(it);

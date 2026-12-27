@@ -7,13 +7,19 @@
 #include "game/vtable.h"
 #include "gz/ExpressionEvaluator.h"
 #include "misc/Quaternion.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/SGNodeInterfaces.h"
+#include "sg/cActiveAnimLookAt.h" // cIActiveAnimLookAt
+#include "sg/cChoreoHandlerIK.h"
+#include "sg/cIChoreoQueue.h"
+#include "sg/cShape.h" // cIShape
 #include "sg/cDataListExtension.h"
 #include "sg/cShapeRefNode.h"
 
 #include <cstring>
 #include <string.h> // _stricmp
+#include "ifaces/cIBaseParser.h"
+#include "ifaces/cIGZCOM.h"
 
 namespace nGZSceneGraph {
 
@@ -21,16 +27,14 @@ namespace {
 
 // ---- property readers ----
 
-constexpr int kParserGetFunctions = 23, kParserFindVariable = 27;
-
 // The variable's value, or false when the parser is null or has no such variable.
 bool EvaluateVariable(void *parser, const char *name, gzexpr::Value *value)
 {
     if (!parser) return false;
     // receiver: the parser's cBaseParser face (gz/cBaseParser.h).
-    const char *text = RawSlot<kParserFindVariable, const char *>(parser, name);
+    const char *text = As<ifaces::cIBaseParser>(parser)->FindVariable(name);
     if (!text) return false;
-    auto *functions = RawSlot<kParserGetFunctions, nGZCommandParser::EvalFunctionTable *>(parser);
+    auto *functions = static_cast<nGZCommandParser::EvalFunctionTable *>(As<ifaces::cIBaseParser>(parser)->GetFunctions());
     nGZCommandParser::ExpressionEvaluator::Of(functions)->Evaluate(value, text);
     return true;
 }
@@ -79,9 +83,6 @@ void *VirtualBase(void *face, int index)
 // The face's virtual base cIExtension (vbptr at +4, the base's offset in its second entry).
 cIExtension *ExtensionBase(void *face) { return static_cast<cIExtension *>(VirtualBase(face, 1)); }
 
-constexpr uint32_t kChannelExtensionIid = 0x48ece762, kChannelOwnerIid = 0x6a6fd04d;
-constexpr int kAnimatedFindExtension = 59; // the animated face's (iid, out, start)
-constexpr int kChannelQuery = 12;          // the extension's second virtual base: (iid, out, start)
 
 constexpr uint32_t kAnimatedFaceIid = 0x1aff3bd4;
 constexpr uint32_t kDataListClass = 0x6a836d56;
@@ -200,17 +201,17 @@ void SetLayersByFlag(cICompositionTreeNode *node, uint32_t bit, const char *add,
 }
 
 // 0xaed420
-void ForEachShapeBind(cICompositionTreeNode *node, void *a, const char *b)
+void ForEachShapeBind(cICompositionTreeNode *node, void *material, const char *subset)
 {
     cIShapeRefNode *shapes = nullptr;
     if (node->QueryInterface(cIShapeRefNode::kIid, reinterpret_cast<void **>(&shapes))) {
         const cShapeRange range = shapes->GetShapes();
         for (cIShape **shape = range.mFirst; shape != range.mEnd; ++shape)
-            RawSlot<34, uint32_t>(*shape, a, b); // receiver: a cIShape (cShape's slot 34)
+            (*shape)->BindMaterial(static_cast<const char *>(material), subset);
     }
     const cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
-        ForEachShapeBind(child, a, b);
+        ForEachShapeBind(child, material, subset);
     if (shapes) shapes->Release();
 }
 
@@ -220,12 +221,12 @@ void GrowByShapeBounds(float *box, int32_t skipFlag, cICompositionTreeNode *fram
     if (node->TestFlag(cShapeRefNode::kShapeRefFlag)) {
         // receiver: cIShapeRefNode (flag 4 marks the shape-ref nodes).
         auto *shapes = static_cast<cIShapeRefNode *>(node);
-        if (!shapes->IsEverywhere() && shapes->AnyShapeSlot52()) {
+        if (!shapes->IsEverywhere() && shapes->HasShapeParts()) {
             cRigidTransform inverse = frameNode->GetWorldTransform();
             auto *rigid = reinterpret_cast<nGZCompGeom::RigidTransform3 *>(&inverse);
             rigid->Invert();
             nGZCompGeom::FrameMath frame;
-            frame.mUnknown0 = 1;
+            frame.mFlags = 1;
             std::memcpy(frame.mOffset, &rigid->translation, sizeof frame.mOffset);
             frame.SetRotation(rigid->rotation);
             const cBoundBox bounds = shapes->GetBoundBoxIn(reinterpret_cast<const cTransform34 *>(&frame));
@@ -252,15 +253,13 @@ void *AnimatedFaceOf(cICompositionTreeNode *node)
 // 0xae42c0
 void *ChannelOwnerOf(void *animated)
 {
-    using Find = uint8_t(__thiscall *)(void *, uint32_t, void **, void *);
+    using namespace nGZSceneDBAnim;
     void *extension = nullptr;
     void *owner = nullptr;
-    // receiver: the animated face (slot 59 finds its extensions).
-    if (VirtualCall<Find, kAnimatedFindExtension>(animated, kChannelExtensionIid, &extension, nullptr)) {
+    if (static_cast<cIChoreoQueue *>(animated)->FindHandler(cIChoreoHandlerIK::kIid, &extension, 0)) {
         void *answer = nullptr;
-        // receiver: the channel extension's second virtual base.
-        const bool found =
-            VirtualCall<Find, kChannelQuery>(VirtualBase(extension, 2), kChannelOwnerIid, &answer, nullptr) != 0;
+        cIChoreoHandler *const handler = static_cast<cIChoreoHandlerIK *>(extension);
+        const bool found = handler->FindInterface(cIActiveAnimLookAt::kIid, &answer, 0);
         if (answer) ExtensionBase(answer)->Release();
         if (found) owner = answer;
     }
@@ -271,9 +270,8 @@ void *ChannelOwnerOf(void *animated)
 // 0xae43a0 (lane 261111l)
 void *ChannelSourceOf(void *animated)
 {
-    constexpr int kOwnerSource = 8; // the channel owner's slot 8
     void *owner = ChannelOwnerOf(animated);
-    return owner ? VirtualCall<void *(__thiscall *)(void *), kOwnerSource>(owner) : nullptr;
+    return owner ? static_cast<nGZSceneDBAnim::cIActiveAnimLookAt *>(owner)->Target() : nullptr;
 }
 
 // 0xaeb5b0
@@ -311,10 +309,9 @@ cIDataListExtension *GetOrAddDataList(cICompositionTreeNode *node, const char *n
             return held;
         }
     }
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     // receiver: the framework (cIGZFrameworkW32's slot 3, CreateInstance).
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kFrameworkCreate>(
-        framework, kDataListClass, cIDataListExtension::kIid, reinterpret_cast<void **>(&held));
+    framework->GetClassObject(kDataListClass, cIDataListExtension::kIid, reinterpret_cast<void **>(&held));
     node->AddExtension(static_cast<cIExtension *>(held));
     // ORIGINAL-BUG: a failed creation is named through null (the original does not check either).
     held->SetListName(name);

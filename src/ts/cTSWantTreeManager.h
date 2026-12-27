@@ -40,7 +40,7 @@ public:
     virtual cIGZUnknown *GetDefinition(uint32_t guid) = 0; // slot 5 (ret 4): not counted
     virtual WantTreeRefMap *GetTrees() = 0;           // slot 6 (folded 0x49d5c0: lea eax, [ecx + 0x34])
     virtual WantTreeRefMap *GetDefinitions() = 0;     // slot 7 (folded 0x44c520: lea eax, [ecx + 0x3c])
-    virtual bool LoadTreesFromFile(uint32_t unused) = 0; // slot 8 (ret 4)
+    virtual bool LoadTreesFromFile(uint32_t testNumber) = 0; // slot 8 (ret 4)
     virtual bool Reload() = 0;                        // slot 9
 };
 
@@ -86,7 +86,7 @@ public:
     cIGZUnknown *GetDefinition(uint32_t guid) override;     // 0x5525a0
     WantTreeRefMap *GetTrees() override { return &mTrees; }             // folded 0x49d5c0
     WantTreeRefMap *GetDefinitions() override { return &mDefinitions; } // folded 0x44c520
-    bool LoadTreesFromFile(uint32_t unused) override;       // 0x554a50 (still the game's body: forwarded)
+    bool LoadTreesFromFile(uint32_t testNumber) override;   // 0x554a50
     bool Reload() override;                                 // 0x556510
 
     // ---- cIGZPersistResourceFactory (+4) ----

@@ -99,7 +99,7 @@ public:
     virtual ~cIVertexFormatsManager() = default;          // 9
 };
 
-class cVertexFormat final : public cIVertexFormat {
+class cVertexFormat : public cIVertexFormat {
 public:
     bool QueryInterface(uint32_t riid, void **out) override;
     uint32_t AddRef() override { return ++mRefs; }
@@ -130,7 +130,7 @@ private:
 };
 static_assert(sizeof(cVertexFormat) == 0x18, "cVertexFormat size");
 
-class cVertexFormatsManager final : public cIVertexFormatsManager {
+class cVertexFormatsManager : public cIVertexFormatsManager {
 public:
     static constexpr uint32_t kGetterRva = 0x16db40;
     static cVertexFormatsManager *Instance(); // the getter (hooked)
@@ -178,7 +178,7 @@ public:
     virtual ~cIVertexDeclarationsManagerDX() = default;               // 7
 };
 
-class cVertexDeclarationDX final : public cIVertexDeclarationDX {
+class cVertexDeclarationDX : public cIVertexDeclarationDX {
 public:
     static constexpr uint32_t kPoolRva = 0xfed220; // RZFastFixed0x58
     static rz::cRZFastFixedAllocator2<0x58> &Pool() { return ts2_rva_fed220; }
@@ -215,7 +215,7 @@ private:
 };
 static_assert(sizeof(cVertexDeclarationDX) == 0x58, "cVertexDeclarationDX size");
 
-class cVertexDeclarationsManagerDX final : public cIVertexDeclarationsManagerDX {
+class cVertexDeclarationsManagerDX : public cIVertexDeclarationsManagerDX {
 public:
     static constexpr uint32_t kGetterRva = 0x16e760;
     static cVertexDeclarationsManagerDX *Instance(); // the getter (hooked)

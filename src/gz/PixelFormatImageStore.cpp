@@ -17,14 +17,23 @@ constexpr uint32_t kImageFormatRva[kFormatCount] = {
     0x10c9ce0, 0x10c9d10, 0x10c9dd0, 0x10c9d40, 0x10c9a2c, 0x10c9fd0, 0x10c9df0, 0x10c9ab0, 0x10c9ae0, 0x10c9b10, 0x10c9b40, 0x10c9b70, 0x10c9ba0, 0x10c9e10,
 };
 constexpr uint32_t kImageUnknownRva = 0xfec094;
-constexpr uint32_t kImageCreateIteratorRva = 0x15e860; // cPixelFormatsManagerDX slot 3 (not reimplemented)
+constexpr uint32_t kImageCreateIteratorRva = 0x15e860; // cPixelFormatsManagerDX slot 3 (hooked to cPixelFormatIterator::CreateRange)
 
 struct ImageObjects {
-    cPixelFormat *table[kFormatCount];
+    cIPixelFormat *table[kFormatCount];
     PixelFormatStore store;
     bool built;
 };
 ImageObjects gImage;
+
+// Adopt a constant-initialised image object as a Format: only its vtable word is ours to write (the object was
+// never constructed; the rest is the image's .data).
+template <class Format> Format *AdoptImageObject(uint32_t rva)
+{
+    Format *format = GameAddress<Format>(rva);
+    *reinterpret_cast<const void **>(format) = Format::OwnVTable();
+    return format;
+}
 
 } // namespace
 
@@ -33,15 +42,15 @@ const PixelFormatStore &ImageStore()
     ImageObjects &o = gImage;
     if (!o.built) {
         for (uint32_t i = 0; i < kFormatCount; ++i) {
-            cPixelFormat *format = GameAddress<cPixelFormat>(kImageFormatRva[i]);
-            o.table[i] = format;
             // Adopt the constant-initialised objects: they were never constructed, so only the vtable
             // (and nothing the image's initialisers set: names) needs to become ours.
-            if (kStaticFormatSpecs[i].kind == StaticKind::DXT) format->mVTable = ClassVTable(FormatClass::DXT);
+            if (kStaticFormatSpecs[i].kind == StaticKind::DXT)
+                o.table[i] = AdoptImageObject<cPixelFormatDXT>(kImageFormatRva[i]);
+            else
+                o.table[i] = GameAddress<cPixelFormat>(kImageFormatRva[i]);
         }
         o.store.table = o.table;
-        o.store.unknown = GameAddress<cPixelFormat>(kImageUnknownRva);
-        o.store.unknown->mVTable = ClassVTable(FormatClass::Unknown);
+        o.store.unknown = AdoptImageObject<cPixelFormatUnknown>(kImageUnknownRva);
         o.store.createIterator = reinterpret_cast<decltype(o.store.createIterator)>(GameAddress<void>(kImageCreateIteratorRva));
         o.built = true;
     }

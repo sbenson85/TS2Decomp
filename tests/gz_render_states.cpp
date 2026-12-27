@@ -1,8 +1,10 @@
 // Differential tests for the nGZGraphic4 render states' two slots (src/gz/RenderStates.h): CloneInto (slot 1), the
-// out-of-line copy constructors of the three large states, and the deleting destructors (slot 0, one body per size).
+// out-of-line copy constructors of the three large states, and the deleting destructors (slot 0, one body per size), each
+// through its hook adapter. The vtable word a side stores is compared as a pair (tests/vt_pairs.cpp).
 #include "difftest.h"
 #include "free_recorder.h"
-#include "gz/RenderStates.h"
+#include "gz/RenderStateAdapters.h"
+#include "vt_pairs.h" // the vtable word: ours stores our compiler's table
 
 #include <cstring>
 #include <new>
@@ -33,9 +35,9 @@ template <class State> void CheckCloneInto(difftest::Context &ctx, uint32_t rva,
         std::memcpy(src[1], src[0], n);
         std::memcpy(dst[1], dst[0], n + kSlack);
         orig(src[0], dst[0]);
-        reinterpret_cast<const State *>(src[1])->CloneInto(dst[1]);
+        RenderStateAdapters::CloneInto<State>(reinterpret_cast<const State *>(src[1]), 0, dst[1]);
         ++ctx.cases;
-        if (std::memcmp(dst[0], dst[1], n + kSlack) != 0 || std::memcmp(src[0], src[1], n) != 0) {
+        if (!vtpair::SameBytes(dst[0], dst[1], n + kSlack) || std::memcmp(src[0], src[1], n) != 0) {
             size_t at = 0;
             while (at < n + kSlack && dst[0][at] == dst[1][at]) ++at;
             ctx.Fail("0x%x case %d: destinations differ at +0x%zx (original %02x, ours %02x)", rva, i, at,
@@ -58,9 +60,9 @@ template <class State> void CheckCopyFrom(difftest::Context &ctx, uint32_t rva, 
         std::memcpy(src[1], src[0], n);
         std::memcpy(dst[1], dst[0], n + kSlack);
         void *r0 = orig(dst[0], src[0]);
-        void *r1 = reinterpret_cast<State *>(dst[1])->CopyFrom(*reinterpret_cast<const State *>(src[1]));
+        void *r1 = RenderStateAdapters::Copy<State>(dst[1], 0, *reinterpret_cast<const State *>(src[1]));
         ++ctx.cases;
-        if (r0 != dst[0] || r1 != dst[1] || std::memcmp(dst[0], dst[1], n + kSlack) != 0 ||
+        if (r0 != dst[0] || r1 != dst[1] || !vtpair::SameBytes(dst[0], dst[1], n + kSlack) ||
             std::memcmp(src[0], src[1], n) != 0) {
             ctx.Fail("0x%x case %d: results or destinations differ", rva, i);
             return;
@@ -90,14 +92,14 @@ template <class State> void CheckDeletingDestructor(difftest::Context &ctx, uint
             std::memcpy(blocks[side], bytes, n);
             difftest::FreeRecorder rec;
             results[side] = side == 0 ? orig(blocks[side], flags)
-                                      : reinterpret_cast<cStateHeader *>(blocks[side])->DeletingDestructor<State>(flags);
+                                      : RenderStateAdapters::DeletingDestructor<State>(reinterpret_cast<State *>(blocks[side]), 0, flags);
             rec.Stop();
             freed[side] = rec.Freed(blocks[side]);
             frees[side] = rec.Count();
         }
         ++ctx.cases;
         bool same = results[0] == blocks[0] && results[1] == blocks[1] && freed[0] == freed[1] && frees[0] == frees[1];
-        if (same && !freed[0]) same = std::memcmp(blocks[0], blocks[1], n) == 0;
+        if (same && !freed[0]) same = vtpair::SameBytes(blocks[0], blocks[1], n);
         if (!same) {
             ctx.Fail("0x%x flags 0x%x: original freed %d (%zu frees), ours freed %d (%zu frees)", rva, flags, freed[0],
                      frees[0], freed[1], frees[1]);

@@ -68,7 +68,7 @@ inline constexpr drawfx::Slot kCopyDeviceSlots[] = {
     U, U,
     {0, drawfx::Ret::Int, true, "InScene", ""}, // 36
     U, U, U, U, U, U, U, U,
-    {0, drawfx::Ret::Int, true, "GetDeviceEnum45", ""}, // 45
+    {0, drawfx::Ret::Int, true, "GetDeviceEnumDXConst", ""}, // 45
     {0, drawfx::Ret::Int, true, "WaitForGpu", ""},      // 46
     U,
     {0, drawfx::Ret::Int, true, "GetD3DDevice", ""}, // 48

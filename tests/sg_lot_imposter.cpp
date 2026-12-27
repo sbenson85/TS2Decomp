@@ -22,6 +22,7 @@
 #include "sgfx.h"
 
 #include "app/AppInit.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/StringKeyParser.h"
 #include "sg/SGUtilities.h"
 #include "sg/cLotImposter.h"
@@ -539,7 +540,7 @@ DIFF_TEST(LotImposter_Load, 0x36cb20)
     shape::StandIn set(0x3f7e90, &cDesignModeNode::Set, &SetStand);
     shape::StandIn season(0x3f8a10, &cDesignModeNode::ApplySeason, &SeasonStand);
     shape::StandIn tree(0x3f8990, &cDesignModeNode::ApplyDesignModesToTree, &TreeStand);
-    shape::CodePatch manager(0x20deb5, reinterpret_cast<const void *>(&ResourcesStand));
+    shape::StandIn manager(0x20deb5, &GetCachedPersistResourceManager, &ResourcesStand);
     shape::DeleteRecorder deletes;
     unsigned loaded = 0, walked = 0;
     sgfx::CheckSides(

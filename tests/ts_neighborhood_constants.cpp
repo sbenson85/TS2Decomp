@@ -8,6 +8,8 @@
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
+#include "game/vtable.h"
+#include "shape.h"
 #include "ts/cTSNeighborhoodConstants.h"
 
 #include <cstring>
@@ -44,15 +46,24 @@ uint32_t RandomFloatBits(std::mt19937 &rng)
     return uint32_t(rng());
 }
 
-void Fill(uint32_t *words, std::mt19937 &rng)
+struct LoggingConstants : Constants {
+    void Load() override { FakeLoad(this, nullptr); }
+};
+
+void Fill(uint32_t *words, std::mt19937 &rng, int side)
 {
-    words[0] = uint32_t(uintptr_t(gTable));
+    uint32_t oursVt = 0;
+    if (side == 1) {
+        new (words) LoggingConstants();
+        oursVt = words[0];
+    }
     for (int i = 1; i < 10; ++i) words[i] = uint32_t(rng());
     // The loaded byte (+0xc) with the next three bytes: 0, 1, a set byte under random bytes, a clear one under them.
     static const uint32_t kLoaded[] = {0u, 1u, 0x5a5a5a01u, 0x5a5a5a00u, 0x00010000u};
     words[3] = rng() % 3 == 0 ? kLoaded[rng() % 5] : uint32_t(rng());
     for (int i = 7; i < 10; ++i) words[i] = RandomFloatBits(rng);
     for (int i = 0; i < 6; ++i) gLoadWords[i] = i < 3 ? uint32_t(rng()) : RandomFloatBits(rng);
+    words[0] = side == 0 ? uint32_t(uintptr_t(gTable)) : oursVt;
 }
 
 template <class Call> void RunGetter(difftest::Context &ctx, const char *what, uint32_t salt, Call &&call)
@@ -62,7 +73,8 @@ template <class Call> void RunGetter(difftest::Context &ctx, const char *what, u
         Blob sides[2];
         for (int side = 0; side < 2; ++side) {
             std::mt19937 rng(seed ^ salt);
-            Fill(object, rng);
+            Fill(object, rng, side);
+            const uint32_t expectedVt = object[0];
             static const uint32_t kIds[] = {0, 1, 2, 3, 4, 5, 6, 0xffffffffu, 0x80000003u, 0x103u};
             const uint32_t id = kIds[rng() % 10];
             uint32_t out = 0x0badf00d;
@@ -72,7 +84,8 @@ template <class Call> void RunGetter(difftest::Context &ctx, const char *what, u
             b = gLog;
             b.push_back(r & 0xff);
             b.push_back(out);
-            b.insert(b.end(), object, object + 10);
+            b.push_back(object[0] == expectedVt ? 0u : object[0]);
+            b.insert(b.end(), object + 1, object + 10);
         }
         if (sides[0] != sides[1]) {
             ctx.Fail("%s seed %u differs", what, seed);
@@ -88,7 +101,7 @@ DIFF_TEST(TSNeighborhoodConstants_GetFloat, 0x474100)
 {
     RunGetter(ctx, "GetFloat", 0x474100, [&](int side, Constants *c, uint32_t id, uint32_t *out) -> uint32_t {
         return side == 0 ? ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, uint32_t *)>(0x474100)(c, id, out)
-                         : uint32_t(c->GetFloat(id, reinterpret_cast<float *>(out)));
+                         : VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t, uint32_t *)>(c, 5)(c, id, out);
     });
 }
 
@@ -96,7 +109,7 @@ DIFF_TEST(TSNeighborhoodConstants_GetValue, 0x4740a0)
 {
     RunGetter(ctx, "GetValue", 0x4740a0, [&](int side, Constants *c, uint32_t id, uint32_t *out) -> uint32_t {
         return side == 0 ? ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, uint32_t *)>(0x4740a0)(c, id, out)
-                         : uint32_t(c->GetValue(id, out));
+                         : VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t, uint32_t *)>(c, 6)(c, id, out);
     });
 }
 
@@ -104,19 +117,29 @@ DIFF_TEST(TSNeighborhoodConstants_DeletingDestructor, 0x417060)
 {
     // A heap object of random words, flags 0, 1 or 0x100. Compared: the result, whether the object was freed and
     // with what size, and its words when it was not (the vtable as an offset from the base class's).
+    // Side 0: original; side 1: ours via real vtable slot 4; side 2: non-virtual DeletingDestructor adapter body.
     for (uint32_t seed = 0; seed < 600; ++seed) {
         std::mt19937 rng(seed * 11 + 5);
         const uint32_t flags = rng() % 2 ? 1u : rng() % 2 ? 0x100u : 0u;
         uint32_t words[10];
         for (uint32_t &w : words) w = uint32_t(rng());
-        Blob sides[2];
-        for (int side = 0; side < 2; ++side) {
+        Blob sides[3];
+        for (int side = 0; side < 3; ++side) {
             auto *object = static_cast<uint32_t *>(::operator new(Constants::kObjectSize));
-            std::memcpy(object, words, sizeof(words));
+            if (side == 1) {
+                new (object) Constants();
+                std::memcpy(object + 1, words + 1, sizeof(words) - sizeof(uint32_t));
+            } else {
+                std::memcpy(object, words, sizeof(words));
+            }
             difftest::FreeRecorder frees;
-            void *result = side == 0
-                ? ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x417060)(object, flags)
-                : static_cast<void *>(reinterpret_cast<Constants *>(object)->DeletingDestructor(flags));
+            void *result = nullptr;
+            if (side == 0)
+                result = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x417060)(object, flags);
+            else if (side == 1)
+                result = VirtualSlot<void *(__thiscall *)(void *, uint32_t)>(object, 4)(object, flags);
+            else
+                result = static_cast<void *>(reinterpret_cast<Constants *>(object)->DeletingDestructor(flags));
             frees.Stop();
             Blob &b = sides[side];
             b.clear();
@@ -127,12 +150,15 @@ DIFF_TEST(TSNeighborhoodConstants_DeletingDestructor, 0x417060)
             for (size_t i = 0; i < n; ++i) b.push_back(uint32_t(sizes[i]));
             b.push_back(frees.Freed(object));
             if ((flags & 1) == 0) {
-                b.push_back(object[0] - uint32_t(uintptr_t(GameAddress<void>(cTSConstantsClient::kVTable))));
+                static const uint32_t kFace[] = {0};
+                const uint32_t expectedVt = side == 0 ? uint32_t(uintptr_t(GameAddress<void>(cTSConstantsClient::kVTable)))
+                                                      : shape::P(shape::Ours<cTSConstantsClient>(kFace).face[0]);
+                b.push_back(object[0] - expectedVt);
                 b.insert(b.end(), object + 1, object + 10);
                 ::operator delete(object);
             }
         }
-        if (sides[0] != sides[1]) {
+        if (sides[0] != sides[1] || sides[0] != sides[2]) {
             ctx.Fail("DeletingDestructor seed %u differs", seed);
             break;
         }
@@ -153,7 +179,11 @@ DIFF_TEST(TSConstantsClient_Destruct, 0x4df1b0)
             else
                 reinterpret_cast<cTSConstantsClient *>(words[side])->Destruct();
         }
-        if (std::memcmp(words[0], words[1], sizeof(words[0])) != 0) {
+        static const uint32_t kFace[] = {0};
+        const uint32_t origVt = uint32_t(uintptr_t(GameAddress<void>(cTSConstantsClient::kVTable)));
+        const uint32_t oursVt = shape::P(shape::Ours<cTSConstantsClient>(kFace).face[0]);
+        if (words[0][0] != origVt || words[1][0] != oursVt ||
+            std::memcmp(words[0] + 1, words[1] + 1, sizeof(words[0]) - sizeof(uint32_t)) != 0) {
             ctx.Fail("Destruct seed %u differs", seed);
             break;
         }

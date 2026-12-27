@@ -27,6 +27,9 @@ const HookSpec kHooks[] = {
     {"nGZSceneGraph_cRigidTransform_CarryPlane", 0x19ca50, 32, 0x0cd24ed0, MemberAddress(&nGZCompGeom::RigidTransform3::TransformPlane)},
     {"nGZCompGeom_RigidNearlyEqual", 0xae79e0, 32, 0x224ca6c4, reinterpret_cast<void *>(&nGZCompGeom::RigidNearlyEqual)},
     {"FUN_a019d4a0", 0x19d4a0, 32, 0x098fe834, MemberAddress(&nGZCompGeom::BoundBox::Extend)},
+    {"nGZCompGeom_BoundBoxSetAround", 0x19d5f0, 32, 0xa8355418, MemberAddress(&nGZCompGeom::BoundBox::SetAround)},
+    {"nGZCompGeom_BoundBoxContainsPoint", 0x19d340, 32, 0x04875f85,
+     MemberAddress(static_cast<bool (nGZCompGeom::BoundBox::*)(const nGZCompGeom::Vec3 &) const>(&nGZCompGeom::BoundBox::Contains))},
 };
 REGISTER_HOOKS(kHooks);
 

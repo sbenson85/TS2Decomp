@@ -12,12 +12,15 @@
 #include <cstdint>
 #include <vector>
 
+namespace nTSWorld {
+class cIWallEdge;
+class cIWallVertex;
+} // namespace nTSWorld
+
 namespace nTSSG {
 
-// A wall piece of the world's wall graph, as the record walks it (slots by number; the class is the world's).
-struct cImposterWallVertex; // slot 5: its position (x, y, level)
-struct cImposterWall;       // slots 5 SetMarked(bool), 21 Previous, 23 Next, 30 Angle (st0), 34 IsSkipped,
-                            // 35 StartVertex, 36 EndVertex
+using cImposterWallVertex = nTSWorld::cIWallVertex;
+using cImposterWall = nTSWorld::cIWallEdge;
 
 // A wall piece's two ends ({x, y, level} each): what WorldUtils::SegmentEndHeight (0x7e59c0) takes.
 struct cImposterWallEnds {

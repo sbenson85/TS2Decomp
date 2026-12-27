@@ -1,34 +1,25 @@
 #include "rz/RZAutoRef.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 
 #include <new>
 
 namespace {
 
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-
-// Results of AddRef and Release are not used by any of these functions.
-void AddRefTo(void *object)
+// The held objects are cIGZUnknown faces. Results of AddRef and Release are not used by any of these functions.
+cIGZUnknown *Unknown(void *held)
 {
-    VirtualCall<AddRefFn, 1>(object);
+    return static_cast<cIGZUnknown *>(held);
 }
 
-void ReleaseTo(void *object)
+// The cIGZUnknown base of `derived`, a class with a virtual base: the vbptr is at derived+4, and entry 1 of its table
+// (at vbptr+4) is the displacement from derived+4 to the base (any such class: the holders' owners are not identified).
+cIGZUnknown *VirtualBaseOf(void *derived)
 {
-    VirtualCall<ReleaseFn, 2>(object);
-}
-
-// Releases the base subobject of object that sits at the virtual base offset. The vbptr is at
-// object+4, and entry 1 of its table (at vbptr+4) is the displacement from object+4 to the base.
-void ReleaseVirtualBaseOf(void *object)
-{
-    char *base = static_cast<char *>(object);
-    char *vbptr = *reinterpret_cast<char **>(base + 4);
-    int32_t displacement = *reinterpret_cast<int32_t *>(vbptr + 4);
-    void *subobject = base + 4 + displacement;
-    ReleaseTo(subobject);
+    char *const base = static_cast<char *>(derived);
+    const char *const vbptr = *reinterpret_cast<char **>(base + 4);
+    const int32_t displacement = *reinterpret_cast<const int32_t *>(vbptr + 4);
+    return reinterpret_cast<cIGZUnknown *>(base + 4 + displacement);
 }
 
 } // namespace
@@ -39,14 +30,14 @@ void RZAutoRef::ReleaseObject() noexcept
     // one try block whose catch(...) is C++ only). Our /EHsc catch(...) does the same.
     if (!mObject) return;
     try {
-        ReleaseTo(mObject);
+        Unknown(mObject)->Release();
     } catch (...) {
     }
 }
 
 void RZAutoRef::ReleaseUnguarded() noexcept
 {
-    if (mObject) ReleaseTo(mObject);
+    if (mObject) Unknown(mObject)->Release();
 }
 
 RZAutoRef *RZAutoRef::DeletingDestructor(uint32_t flags)
@@ -60,42 +51,42 @@ RZAutoRef *RZAutoRef::Reset()
 {
     void *object = mObject;
     mObject = nullptr;
-    if (object) ReleaseTo(object);
+    if (object) Unknown(object)->Release();
     return this;
 }
 
 void RZAutoRef::ReleaseVirtualBase() noexcept
 {
-    if (mObject) ReleaseVirtualBaseOf(mObject);
+    if (mObject) VirtualBaseOf(mObject)->Release();
 }
 
 RZAutoRef *RZAutoRef::ResetVirtualBase()
 {
     void *object = mObject;
     mObject = nullptr;
-    if (object) ReleaseVirtualBaseOf(object);
+    if (object) VirtualBaseOf(object)->Release();
     return this;
 }
 
 template <uint32_t Offset> void RZRefField<Offset>::ReleaseRef() noexcept
 {
-    if (mRef) ReleaseTo(mRef);
+    if (mRef) Unknown(mRef)->Release();
 }
 
 template <uint32_t Offset> void RZRefField<Offset>::AssignRef(void *p)
 {
     if (p == mRef) return;
-    if (p) AddRefTo(p);
+    if (p) Unknown(p)->AddRef();
     void *old = mRef;
-    if (old) ReleaseTo(old);
+    if (old) Unknown(old)->Release();
     mRef = p;
 }
 
 template <uint32_t Offset> void RZRefField<Offset>::AssignRefAlways(void *p)
 {
-    if (p) AddRefTo(p);
+    if (p) Unknown(p)->AddRef();
     void *old = mRef;
-    if (old) ReleaseTo(old);
+    if (old) Unknown(old)->Release();
     mRef = p;
 }
 

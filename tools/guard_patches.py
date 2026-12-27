@@ -4,7 +4,7 @@ When a branch hooks a function (a line added to src/hook/tables/*.cpp) or record
 db/status diff), the game's callers reach ours from then on. A test elsewhere that patched the image's function alone
 (shape::CodePatch, a Patches.Image, a local jmp-writing helper) or planted the image function's private statics (a
 registry map, a once byte) no longer covers what it did, and fails only in the full suite (lane SM, 2026-11-01: 11
-sg_ tests). This lists them as warnings (tools/guard.py runs it; docs/lane/test.md, Pitfalls):
+sg_ tests). This lists them as warnings (tools/guard.py runs it; docs/lane/test/pitfalls.md):
 
   - patch: a statement naming the RVA (a hex literal, or a constant defined in tests/ to it) that patches code
     (Patch / Redirect / Detour / Jmp / Stub in a name, `.Image(`, `CodeOf(`) and is not a both-sides stand-in
@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cppscan  # noqa: E402
 import gitblob  # noqa: E402
 import tsdb  # noqa: E402
 
@@ -184,12 +185,6 @@ def private_statics(rvas, exe=None, funcs=None):
 
 # --- tests/ ------------------------------------------------------------------------------------------------------
 
-def strip_comments(text):
-    """The text with comments and string literals blanked (newlines kept, so offsets and line numbers hold)."""
-    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', lambda m: re.sub(r"[^\n]", " ", m.group(0)), text,
-                  flags=re.S)
-
-
 def statement(code, at):
     """The statement around offset `at`: back to the previous `;` (or a brace ending a line), on to the next `;`."""
     lo = max(0, at - STATEMENT_CHARS)
@@ -224,7 +219,7 @@ def scan(files, targets, cells=None, ours_cells=frozenset(), callees=None):
     over a function also covers the statics of what it calls (a registry's holder, run only from inside it)."""
     callees = callees or {}
     cells = {c: fs & set(targets) for c, fs in (cells or {}).items() if c not in ours_cells}
-    codes = {p: strip_comments(t) for p, t in files.items()}
+    codes = {p: cppscan.strip_comments(t) for p, t in files.items()}
     # Constants naming a target RVA, per defining file.
     defs = {}
     for path, code in codes.items():
@@ -287,7 +282,7 @@ def ours_cell_names(src_files):
     """Cells our source names itself (GameAddress literals, ts2_rva_ names): state both sides share."""
     out = set()
     for text in src_files.values():
-        code = strip_comments(text)
+        code = cppscan.strip_comments(text)
         out |= {int(m.group(1), 16) for m in TS2_RVA.finditer(code)}
         out |= {int(m.group(1), 16) for m in re.finditer(r"GameAddress\s*<[^;]*?>\s*\(\s*0x([0-9a-fA-F]{5,8})", code)}
     return out
@@ -333,7 +328,7 @@ def branch_check(branch, base="main", mb=None, tests_at=None):
     lines = report(hits, targets)
     if lines:
         out.append(f"{len(lines)} test file(s) stand in for or plant state of functions the branch makes ours on the "
-                   "game's side only (docs/lane/test.md, Pitfalls); the full suite must pass:")
+                   "game's side only (docs/lane/test/pitfalls.md); the full suite must pass:")
         out += ["  " + l for l in lines]
     return out
 

@@ -117,18 +117,4 @@ public:
     // 65: makes the cache's bitmap at least width x height, keeping what it holds (lane OF); always true
     virtual bool GrowCache(cGZFontGlyphCache *cache, uint32_t width, uint32_t height) = 0;
 
-    // The names the font system (src/gz/cGZFontSys.size.cpp, lane OA) calls the slots by.
-    bool vf3() { return Load(); }
-    void vf5(cIGZString *name) { GetFamily(name); }
-    uint32_t vf7() { return GetStyle(); }
-    void vf8(uint32_t style, uint32_t apply) { SetStyle(style, apply != 0); }
-    uint32_t vf9() { return GetGroup(); }
-    uint32_t vf10() { return GetSize(); }
-    bool vf11(uint32_t size) { return SetSize(size); }
-    void vf14(uint32_t colour, uint32_t shadow) { SetColours(colour, shadow); }
-    void vf16(uint32_t mode) { SetQuality(mode); }
-    void vf21(cIGZString *path) { GetPath(path); }
-    void vf22(const cIGZString *path) { SetPath(path); }
-    bool vf24(uint32_t encoding) { return SetEncoding(static_cast<int32_t>(encoding)); }
-    void vf55(cIGZFontRenderer *renderer) { SetRenderer(renderer); }
 };

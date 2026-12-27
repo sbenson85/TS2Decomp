@@ -17,6 +17,9 @@
 //                  *(ebp + off). Diagnostic only.
 //   loadlot <id> [v0] post the enter-lot request the neighbourhood's lot dialog posts (value 0 can be
 //                  overridden). The loadLot cheat posts a different request that doesn't enter lots here.
+//   aftertime <ms> <command> run <command> at the first framework tick at least ms milliseconds from now (wall
+//                  clock): for waits that are the game's own animations or dialogs, which take the same time however
+//                  fast frames run (with "presentevery" a frame count is a fraction of a second).
 //   afterframes <n> <command> run <command> when n more framework ticks have run (counted at
 //                  cCTGFramework::OnTick 0xc2d427, the game's frame tick), e.g. to save at a fixed
 //                  frame after entering a lot, independent of how long the frames take.
@@ -53,6 +56,18 @@
 //   post <id> [v0 [v1]] post a cRZMessage2Standard with that id and values (default 0) to the message
 //                  server, as UI code does; e.g. "post 0xacfd5984" is what the options panel's save
 //                  button posts (cTSWinProcOptionsPanel slot 25, 0x64a0da; values 0 and 0).
+//   frameshot <label> write the next frame the game presents to ts2frame-<label>.bmp next to the executable, read
+//                  from Direct3D inside the process (so quiet runs and a sleeping display don't matter; src/hook/
+//                  frameshot.h), logging each step as "control: frameshot <label>: ..." and finally "<w>x<h> written"
+//                  or "failed: <why>" (the game carries on either way), e.g. "atframe 4200 frameshot lot".
+//                  tools/scenario.ps1 turns the run's BMPs into PNGs in local/screenshots/.
+//   whenstate <menu|hood|lot> <command> run <command> once the game has reached that state and finished loading it
+//                  (the main menu's chooser, a neighbourhood's view, a lot's running simulation; host/shared/loadstate.h
+//                  says what each means), logging "control: state <name> ready ..." first; e.g.
+//                  "whenstate hood mark hood-ready". Read from the game's objects each tick: works in -Reference runs.
+//   state          log what the load states see now (game state id, the three window chains, simulator frames).
+//   presentevery <N|Nms> only every Nth Present (or one per N ms) reaches Direct3D; 0 turns it off (src/hook/
+//                  frameshot.h; also TS2HOST_PRESENT_EVERY at start). Frame captures always reach it.
 //   quit [value]   post the game's own quit request (id 0x4beb45bb, value 0 = 0x40000: no dialog, no save), as the
 //                  options panel's Quit does once confirmed and as the launcher's shutdown request does. The game
 //                  leaves its state and quits through its framework, so WinMain returns and the CRT's exit (and the
@@ -62,6 +77,7 @@
 #include "game/game.h"
 #include "gz/FrameworkShape.h"
 #include "hook/coverage.h"
+#include "hook/frameshot.h"
 #include "hook/log.h"
 
 #define NOMINMAX
@@ -258,6 +274,11 @@ struct Scheduled {
     bool sim; // frame counts simulator frames (aftersimframes)
 };
 std::vector<Scheduled> gScheduled; // main thread only
+struct Timed {
+    ULONGLONG due; // GetTickCount64
+    std::string command;
+};
+std::vector<Timed> gTimed; // main thread only (aftertime)
 
 void Run(const std::string &command);
 
@@ -277,6 +298,23 @@ void __cdecl OnFrame()
         Run(command);
         i = 0;
     }
+    if (!gTimed.empty()) {
+        const ULONGLONG now = GetTickCount64();
+        for (size_t i = 0; i < gTimed.size();) {
+            if (gTimed[i].due > now) {
+                ++i;
+                continue;
+            }
+            std::string command = gTimed[i].command;
+            gTimed.erase(gTimed.begin() + i);
+            Log("control: frame %u (sim frame %u): %s", gFrame, SimFrames(), command.c_str());
+            Run(command);
+            i = 0;
+        }
+    }
+    LoadStateOnFrame(gFrame, &Run); // "whenstate" commands and TS2HOST_PRESENT_EVERY (host/control_loadstate.cpp)
+    UiOnFrame(gFrame, &Run);        // whenwin, whengone, whenmodal (host/control_ui.cpp)
+    CameraOnFrame(gFrame);          // "camera pin" (host/control_camera.cpp)
 }
 
 void InstallFrameCounter()
@@ -338,6 +376,14 @@ void Run(const std::string &command)
         Log("control: frame %u: \"%s\" scheduled for frame %u", gFrame, end, frame);
         return;
     }
+    if (command.rfind("aftertime ", 0) == 0) {
+        char *end = nullptr;
+        uint32_t ms = static_cast<uint32_t>(std::strtoul(command.c_str() + 10, &end, 0));
+        while (*end == ' ') ++end;
+        gTimed.push_back({GetTickCount64() + ms, end});
+        Log("control: frame %u: \"%s\" scheduled %u ms from now", gFrame, end, ms);
+        return;
+    }
     if (command.rfind("aftersimframes ", 0) == 0) {
         char *end = nullptr;
         uint32_t n = static_cast<uint32_t>(std::strtoul(command.c_str() + 15, &end, 0));
@@ -373,6 +419,7 @@ void Run(const std::string &command)
     }
     if (command.rfind("mark ", 0) == 0) { // a checkpoint for scenarios' until: steps
         Log("control: mark %s (frame %u, sim frame %u)", command.c_str() + 5, gFrame, SimFrames());
+        ProfileMark(command.c_str() + 5); // a new phase of the profile (TS2HOST_PROFILE; nothing when off)
         return;
     }
     if (command.rfind("coverage ", 0) == 0) { // a new first-call round (TS2HOST_COVERAGE, src/hook/coverage.h)
@@ -394,6 +441,17 @@ void Run(const std::string &command)
         } else {
             PostMessageW(gWindow, WM_LBUTTONUP, 0, at);
         }
+        return;
+    }
+    if (command.rfind("presentevery ", 0) == 0) { // src/hook/frameshot.h: the fast-present option (N or Nms)
+        SetPresentEvery(command.c_str() + 13);
+        return;
+    }
+    if (LoadStateCommand(command)) return; // whenstate, state (host/control_loadstate.cpp)
+    if (UiCommand(command, &Run)) return;  // findwin, clickwin, press, whenwin, modal, dismiss... (host/control_ui.cpp)
+    if (CameraCommand(command)) return;    // camera (host/control_camera.cpp)
+    if (command == "frameshot" || command.rfind("frameshot ", 0) == 0) { // src/hook/frameshot.h
+        RequestFrameShot(gDirectory, command.size() > 10 ? command.c_str() + 10 : "");
         return;
     }
     if (command.rfind("simtrace ", 0) == 0) {
@@ -478,6 +536,7 @@ DWORD WINAPI ControlWorker(void *)
         gPrevious = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(found, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ControlProc)));
         gWindow = found;
         Log("control: window %p subclassed", static_cast<void *>(found));
+        ProfileMark("window"); // the profile's second phase: the game's window exists (TS2HOST_PROFILE)
     }
     size_t offset = 0;
     std::string pending;
@@ -517,10 +576,20 @@ uint32_t ControlFrame()
     return gFrame;
 }
 
+bool ControlClientSize(int *width, int *height)
+{
+    RECT r{};
+    if (!gWindow || !GetClientRect(gWindow, &r)) return false;
+    *width = r.right - r.left;
+    *height = r.bottom - r.top;
+    return *width > 0 && *height > 0;
+}
+
 void StartControl(const std::wstring &directory)
 {
     gDirectory = directory;
     gPath = directory + L"ts2control.txt";
+    StartLoadState(); // reads TS2HOST_PRESENT_EVERY
     InstallFrameCounter();
     if (HANDLE t = CreateThread(nullptr, 0, ControlWorker, nullptr, 0, nullptr)) CloseHandle(t);
 }

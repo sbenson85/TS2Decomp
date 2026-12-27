@@ -2,8 +2,8 @@
 // 0x8040b0, Write 0x804d40, Read 0x803340, slot 6 0x801730, the destructor body 0x801440 and slot 5 0x4af570 (shared by
 // the three c2DArray copies), original (by RVA) against ours on equal arrays. Streams: gridfx's slot-tagged fakes
 // (tests/world_grid_fx.h), mode A (a failed read zeroes a stack local, leaves a heap byte as it was), a throw at every
-// stream call in turn. Read runs under both values of the terrain record version it consults (0x10df504: < 4 reads each
-// paint byte as a u16).
+// stream call in turn. Read runs under both values of the terrain record version it consults (0x10df504 in the original,
+// gTerrainReadVersion in ours: < 4 reads each paint byte as a u16).
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
@@ -20,6 +20,7 @@ namespace {
 using namespace gridfx;
 using nTSWorld::tVertPaintInfo;
 using Paint = nTSWorld::c2DArray<tVertPaintInfo>;
+using Adapters = nTSWorld::c2DArrayAdapters<tVertPaintInfo>;
 
 constexpr uint32_t kResize = 0x8040b0, kWrite = 0x804d40, kRead = 0x803340, kVf6 = 0x801730, kBody = 0x801440,
                    kClsid = 0x4af570, kTerrainVersion = 0x10df504;
@@ -41,12 +42,12 @@ tVertPaintInfo Value(std::mt19937 &rng)
 Paint *Make(uint32_t seed, uint32_t w, uint32_t h, uint32_t extra)
 {
     std::mt19937 rng(seed);
-    auto *a = static_cast<Paint *>(::operator new(sizeof(Paint)));
-    a->mVTable = GameAddress<void>(Paint::kVTable);
+    auto *a = new Paint;
+    // The original reaches its own bodies through the game's vtable; ours is called through the adapters.
+    *reinterpret_cast<const void **>(a) = GameAddress<void>(Paint::kVTable);
     a->mRefCount = 1 + seed % 3;
     a->mWidth = w;
     a->mHeight = h;
-    new (&a->mData) std::vector<tVertPaintInfo>();
     a->mData.reserve(w * h + extra);
     for (uint32_t i = 0; i < w * h; ++i) a->mData.push_back(Value(rng));
     // Spare capacity holds random bytes: a grow within capacity must store the defaults itself.
@@ -57,7 +58,7 @@ Paint *Make(uint32_t seed, uint32_t w, uint32_t h, uint32_t extra)
 
 void CaptureArray(Blob &out, const Paint *a)
 {
-    out.insert(out.end(), {uint32_t(a->mVTable == GameAddress<void>(Paint::kVTable)), a->mRefCount, a->mWidth, a->mHeight,
+    out.insert(out.end(), {a->mRefCount, a->mWidth, a->mHeight,
         uint32_t(a->mData.size()), uint32_t(a->mData.capacity()), uint32_t(a->mData.data() != nullptr)});
     for (const tVertPaintInfo &v : a->mData) {
         uint32_t bits;
@@ -100,7 +101,7 @@ Blob RunWrite(difftest::Context &ctx, bool ours, uint32_t seed, uint32_t w, uint
     uint8_t returned = 0;
     bool threw = false;
     try {
-        returned = ours ? a->Write(OutStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(kWrite)(a, OutStream());
+        returned = ours ? Adapters::Write(a, nullptr, OutStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(kWrite)(a, OutStream());
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -149,14 +150,15 @@ std::vector<Item> Record(uint32_t seed, uint32_t w, uint32_t h, uint32_t element
 }
 
 Blob RunRead(difftest::Context &ctx, bool ours, const std::vector<Item> &script, uint32_t seed, uint32_t w, uint32_t h,
-    int fail, int *total, bool keep = false)
+    int fail, int *total, bool keep = false, uint32_t poison = 0)
 {
     Begin(script, fail, keep);
     auto *a = Make(seed, w, h, seed % 3 == 2 ? 40 : seed % 5);
     uint8_t returned = 0;
     bool threw = false;
     try {
-        returned = ours ? a->Read(InStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(kRead)(a, InStream());
+        if (ours && poison) PoisonStack(poison);
+        returned = ours ? Adapters::Read(a, nullptr, InStream()) : ctx.Original<uint8_t(__thiscall *)(void *, void *)>(kRead)(a, InStream());
     } catch (int) { threw = true; }
     gFailAt = -1;
     if (total) *total = gTick;
@@ -187,11 +189,11 @@ void ReadCases(difftest::Context &ctx)
     scripts.push_back(Record(78, 2, 2, 7, false, false));
     scripts.push_back(Record(79, 3, 3, 9, false, false, id, 1, false)); // the name is a number, not text: still consumed
     uint32_t &terrainVersion = *GameAddress<uint32_t>(kTerrainVersion);
-    const uint32_t saved = terrainVersion;
+    const uint32_t saved = terrainVersion, savedOurs = nTSWorld::gTerrainReadVersion;
     const uint64_t before = gThrown;
     size_t index = 0;
     for (uint32_t version : {3u, 4u, 0u, 7u}) {
-        terrainVersion = version;
+        terrainVersion = nTSWorld::gTerrainReadVersion = version; // the image's global for the original, ours for ours
         for (auto &script : scripts) {
             // Mode B (a failed read leaves its target as it was) where every local the original reads uninitialised is
             // written first: a whole header and the first count, and no u16 bytes (version >= 4). A failed count then
@@ -205,7 +207,7 @@ void ReadCases(difftest::Context &ctx)
                     Blob original = RunRead(ctx, false, script, uint32_t(index), w, h, fail, fail < 0 ? &total : nullptr, keep);
                     Blob ours = RunRead(ctx, true, script, uint32_t(index), w, h, fail, nullptr, keep);
                     if (original != ours)
-                        ctx.Fail("Read version %u script %zu mode %c start %ux%u fail %d: result / calls / array differ", version,
+                        ctx.Fail("Read version %u script %zu mode %c start %ux%u fail %d: result / calls / array differ",
                             index, keep ? 'B' : 'A', w, h, fail);
                     ++ctx.cases;
                 }
@@ -214,7 +216,35 @@ void ReadCases(difftest::Context &ctx)
         }
     }
     terrainVersion = saved;
+    nTSWorld::gTerrainReadVersion = savedOurs;
     std::printf("  Read: exceptions injected %llu\n", gThrown - before);
+}
+
+// Silent streams: the record cut anywhere up to its first count (so every failed read is into a local not yet written).
+// Ours in mode B on a poisoned stack against the original in mode A: ours must start its locals at 0 (a missing class id
+// or version fails the read, a missing size gives an empty array, a missing count none of the element's bytes).
+void SilentCases(difftest::Context &ctx)
+{
+    const std::vector<Item> whole = Record(77, 3, 3, 9, true, false);
+    uint32_t &terrainVersion = *GameAddress<uint32_t>(kTerrainVersion);
+    const uint32_t saved = terrainVersion, savedOurs = nTSWorld::gTerrainReadVersion;
+    for (uint32_t version : {3u, 4u}) for (size_t cut = 0; cut <= 5; ++cut) for (uint32_t start = 0; start < 3; ++start)
+    {
+        terrainVersion = nTSWorld::gTerrainReadVersion = version; // the image's global for the original, ours for ours
+        const std::vector<Item> script(whole.begin(), whole.begin() + cut);
+        const uint32_t w = start * 2, h = start + 1, seed = uint32_t(cut * 3 + start);
+        Blob original = RunRead(ctx, false, script, seed, w, h, -1, nullptr, false);
+        // The class id as poison too: a class id local left unwritten would then pass the check and read on.
+        for (uint32_t poison : {kPoisons[0], kPoisons[1], Paint::kClassId}) {
+            Blob ours = RunRead(ctx, true, script, seed, w, h, -1, nullptr, true, poison);
+            if (original != ours)
+                ctx.Fail("silent Read version %u cut %zu start %ux%u poison 0x%x: result / calls / array differ",
+                    version, cut, w, h, poison);
+            ++ctx.cases;
+        }
+    }
+    terrainVersion = saved;
+    nTSWorld::gTerrainReadVersion = savedOurs;
 }
 
 void DtorCases(difftest::Context &ctx)
@@ -224,22 +254,23 @@ void DtorCases(difftest::Context &ctx)
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
             auto *a = Make(flags + shape[0], shape[0], shape[1], flags);
-            a->mVTable = nullptr; // the original stores its vtable itself
+            *reinterpret_cast<const void **>(a) = nullptr; // the original stores its vtable itself
             difftest::FreeRecorder rec;
             void *r = nullptr;
             if (body) {
-                if (side) a->Destruct();
+                if (side) Adapters::Destruct(a, nullptr);
                 else ctx.Original<void(__thiscall *)(void *)>(kBody)(a);
             } else {
-                r = side ? a->DeletingDestructor(flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(kVf6)(a, flags);
+                r = side ? Adapters::DeletingDestructor(a, nullptr, flags) : ctx.Original<void *(__thiscall *)(void *, uint32_t)>(kVf6)(a, flags);
             }
             rec.Stop();
             size_t sizes[4]{};
             const size_t freedCount = rec.SortedSizes(sizes, 4);
             blobs[side] = {uint32_t(r == a), uint32_t(rec.Freed(a)), uint32_t(freedCount), uint32_t(sizes[0]), uint32_t(sizes[1])};
             if (!rec.Freed(a)) {
-                CaptureArray(blobs[side], a);
-                Destroy(a);
+                // Destroyed but not freed: only the header words are left to compare.
+                blobs[side].insert(blobs[side].end(), {a->mRefCount, a->mWidth, a->mHeight});
+                ::operator delete(a, sizeof(Paint));
             }
         }
         if (blobs[0] != blobs[1]) ctx.Fail("%s flags %u %ux%u: frees / state differ", body ? "Destruct" : "DeletingDestructor", flags, shape[0], shape[1]);
@@ -252,9 +283,10 @@ void ClassIdCases(difftest::Context &ctx)
     // Slot 5 of every copy: the same body; called on each copy's layout.
     auto *paint = Make(1, 2, 2, 0);
     const uint32_t original = ctx.Original<uint32_t(__thiscall *)(void *)>(kClsid)(paint);
-    if (original != paint->GetGZCLSID()) ctx.Fail("GetGZCLSID: 0x%08x against ours 0x%08x", original, paint->GetGZCLSID());
-    nTSWorld::c2DArray<float> heights{};
-    nTSWorld::c2DArray<uint8_t> bytes{};
+    if (original != Adapters::GetGZCLSID(paint, nullptr))
+        ctx.Fail("GetGZCLSID: 0x%08x against ours 0x%08x", original, Adapters::GetGZCLSID(paint, nullptr));
+    nTSWorld::c2DArray<float> heights;
+    nTSWorld::c2DArray<uint8_t> bytes;
     if (original != heights.GetGZCLSID() || original != bytes.GetGZCLSID()) ctx.Fail("GetGZCLSID: the float / u8 copies differ");
     Destroy(paint);
     ++ctx.cases;
@@ -263,6 +295,6 @@ void ClassIdCases(difftest::Context &ctx)
 
 DIFF_TEST(C2DArrayPaint_Resize, 0x8040b0) { ResizeCases(ctx); }
 DIFF_TEST(C2DArrayPaint_Write, 0x804d40) { WriteCases(ctx); }
-DIFF_TEST(C2DArrayPaint_Read, 0x803340) { ReadCases(ctx); }
+DIFF_TEST(C2DArrayPaint_Read, 0x803340) { ReadCases(ctx); SilentCases(ctx); }
 DIFF_TEST(C2DArrayPaint_Destructors, 0x801730) { DtorCases(ctx); } // and the body 0x801440
 DIFF_TEST(C2DArrayPaint_GetGZCLSID, 0x4af570) { ClassIdCases(ctx); }

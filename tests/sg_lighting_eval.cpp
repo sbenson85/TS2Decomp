@@ -83,7 +83,7 @@ DIFF_TEST(sg_lighting_eval_ambient, 0x2d6740)
             } else {
                 if (which == 0) Ours()->EvaluateAmbient(n, out);
                 else if (which == 1) Ours()->EvaluateAmbientScaled(n, out);
-                else Ours()->AmbientForNormal(unused, n, out);
+                else Ours()->cLightingManager::AmbientForNormal(unused, n, out);
             }
             const uint32_t values[3] = {U(out[0]), U(out[1]), U(out[2])};
             outcome[side] = End(values, 3);
@@ -150,7 +150,7 @@ DIFF_TEST(sg_lighting_eval_terrain, 0x2e3280)
                 values[3] = uint32_t(bits) ^ uint32_t(bits >> 32) * 31;
             } else {
                 if (side == 0) slot16(gObject, x, y, out);
-                else Ours()->AmbientAt(x, y, out);
+                else Ours()->cLightingManager::AmbientAt(x, y, out);
             }
             values[0] = U(out[0]), values[1] = U(out[1]), values[2] = U(out[2]);
             outcome[side] = End(values, 4);
@@ -219,7 +219,7 @@ DIFF_TEST(sg_lighting_eval_sun, 0x2e31d0)
             uint32_t values[4] = {0, 0, 0, 0};
             ctx.Mark(side ? "ours" : "original");
             if (which == 0) {
-                values[3] = U(side == 0 ? visibility(gObject, pp) : Ours()->SunVisibility(pp));
+                values[3] = U(side == 0 ? visibility(gObject, pp) : Ours()->cLightingManager::SunVisibility(pp));
             } else if (which == 1) {
                 const double d = side == 0 ? above(gObject + kSunMap, pp) : OurSun()->HeightAbove(pp);
                 uint64_t bits;
@@ -304,7 +304,7 @@ DIFF_TEST(sg_lighting_eval_helpers, 0x2e3120)
                 break;
             case 3: values[0] = (side == 0 ? sum(out, input) : cLightingManager::SumOfSix(out, input)) == out; break;
             case 4: values[0] = (side == 0 ? average(out, input) : cLightingManager::AverageOfSix(out, input)) == out; break;
-            case 5: values[0] = U(side == 0 ? luminance(gObject, index) : Ours()->SampleLuminance(index)); break;
+            case 5: values[0] = U(side == 0 ? luminance(gObject, index) : Ours()->cLightingManager::SampleLuminance(index)); break;
             default:
                 values[0] = uint32_t(side == 0 ? find(gObject, gQueryName)
                                                : Ours()->FindLightSet(*reinterpret_cast<const cIGZString *>(gQueryName)));

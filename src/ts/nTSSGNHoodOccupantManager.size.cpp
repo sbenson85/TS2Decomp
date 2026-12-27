@@ -18,4 +18,11 @@ bool __fastcall Adapters::MessageQueryInterface(cIGZMessageTarget2 *face, void *
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::QueryInterface(riid, out);
 }
 
+SGTextPair::SGTextPair(const SGTextPair &other) : mFirst(other.mFirst), mSecond(other.mSecond) {}
+
+SGTextPair *__fastcall Adapters::CopyConstructTextPair(SGTextPair *self, void *, const SGTextPair *other)
+{
+    return ::new (self) SGTextPair(*other);
+}
+
 } // namespace nTSSG

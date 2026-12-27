@@ -1,16 +1,23 @@
 // Lane IV: cTSWantSimulator's Init (slot 3, 0x4905e0), Shutdown (slot 4, 0x496720) and AddCategoryWant (slot 5, 0x486430).
 #include "ts/cTSWantSimulator.h"
+#include "ts/cTSWantDefinition.h"
+#include "ts/cTSWantInstance.h"
+#include "sg/cTSSGSystemHelpers.h"
 
 #include "app/AppInit.h" // GetOptionMask
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
-#include "misc/UtilitiesC.h"   // KeyMapSlot5Walker
-#include "rz/MiscHelpersB.h"   // KeyMapWalker
+#include "ifaces/cGZFramework.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectDefinition.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "misc/UtilitiesC.h"   // MessageIdSet
+#include "rz/MiscHelpersB.h"   // MessageIdSet
 #include "rz/Singleton_20ddfb.h"
 #include "simantics/ServiceRefVector.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector
+#include "ts/cITSCheatSystem.h"
+#include "ts/cTSCatalog.h"
+#include "ts/cTSWantCheats.h"
 #include "ts/cTSWantSimulatorTuningLoader.h"
 #include "ts/cTSWantTreeManager.h"
 
@@ -18,52 +25,50 @@
 
 namespace {
 
-// The cheat registry Init adds two of its cheats to (the framework's slot 5 GetSystemService(class, iid, out); the
-// registry's slot 4 adds a command). The other two go through 0xb39640, which adds them only when cheats are enabled.
-constexpr uint32_t kCheatRegistryClass = 0x2a4915ea;
-constexpr uint32_t kCheatRegistryIid = 0x4a490e00;
 constexpr uint32_t kWantInstanceSize = 0x3c; // cTSWantInstance (pooled, 0x54e570)
 
-// Init's cheat commands: game classes (cITSCheatSystem::cCheatCommand, 0xc bytes: vtable, two words), built inline as the
-// original does and handed over uncounted (the registry counts them; nobody frees one the registry never took).
-constexpr uint32_t kAspirationCheatVTable = 0xdcb348;
-constexpr uint32_t kDumpWantsVTable = 0xdcb278;
-constexpr uint32_t kAspirationPointsCheatVTable = 0xdcb3bc;
-constexpr uint32_t kAspirationLevelCheatVTable = 0xdcb448;
-
-struct GameCheatCommand {
-    const void *vtable;
-    uint32_t word4;
-    uint32_t word8;
+// cTSProductObject's secondary face (+280, vtable 0xe924ec): slot 0 binds the selector, slot 1 returns it.
+class cICatalogObjectEntry {
+public:
+    virtual void SetSelector(ifaces::cITSObjectSelector *selector) = 0; // slot 0 (0xc155d0)
+    virtual ifaces::cITSObjectSelector *GetSelector() = 0;             // slot 1 (0x2b6337)
 };
-static_assert(sizeof(GameCheatCommand) == 0xc, "cCheatCommand size");
 
-void *NewCheat(uint32_t vtable)
-{
-    auto *const cheat = static_cast<GameCheatCommand *>(::operator new(sizeof(GameCheatCommand)));
-    cheat->word4 = 0;
-    cheat->word8 = 0;
-    cheat->vtable = GameAddress<void>(vtable);
-    return cheat;
-}
+// Object-definition fields read by Init's aspiration-level scan.
+constexpr uint32_t kAspirationKeyField = 0x2f;
+constexpr uint32_t kAspirationEnabledField = 0x27;
+constexpr uint32_t kPrimaryQualifyField = 0x45;
+constexpr uint32_t kSecondaryQualifyFieldA = 0x28;
+constexpr uint32_t kSecondaryQualifyFieldB = 0x5e;
+constexpr uint32_t kAspirationLevelField = 0x12;
 
-void AddCheatIfEnabled(void *cheat) { OriginalFunction<void(__cdecl *)(void *), 0xb39640>()(cheat); }
+// Init's cheat commands are handed over uncounted (the registry counts them; nobody frees one the registry never took).
+void AddCheatIfEnabled(nGZCommandParser::cICommand *cheat) { nTSSG::RegisterCheatIfTestingEnabled(cheat); }
 
-void AddCheat(void *cheat)
+void AddCheat(nGZCommandParser::cICommand *cheat)
 {
     ScopedRef registry{nullptr};
-    if (void *const framework = GetServiceObject())
-        VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(framework, kCheatRegistryClass, kCheatRegistryIid,
-                                                                                &registry.mObject);
-    if (registry.mObject) VirtualCall<bool(__thiscall *)(void *, void *), 4>(registry.mObject, cheat);
+    if (cIGZFrameWork *const framework = RZFramework())
+        As<ifaces::cGZFramework>(framework)->GetSystemService(cITSCheatSystem::kClsid, cITSCheatSystem::kIid,
+                                                              &registry.mObject);
+    if (registry.mObject) static_cast<cITSCheatSystem *>(registry.mObject)->AddCommand(cheat);
     registry.ReleaseObject();
 }
 
-// The aspiration-level scan's object-definition reads (slots 3 / 4 of what an entry's slot 1 then slot 4 return).
-int32_t Field(void *data, uint32_t id) { return VirtualCall<int32_t(__thiscall *)(void *, uint32_t), 3>(data, id); }
-bool Field(void *data, uint32_t id, int32_t *out) { return VirtualCall<bool(__thiscall *)(void *, uint32_t, int32_t *), 4>(data, id, out); }
+// The aspiration-level scan's object-definition reads (slots 3 / 4 of what an entry's GetSelector then GetDefinition return).
+int32_t Field(ifaces::cITSObjectDefinition *data, uint32_t id) { return data->GetField(id); }
+bool Field(ifaces::cITSObjectDefinition *data, uint32_t id, int32_t *out) { return data->TryGetField(id, out); }
 
 } // namespace
+
+// 0x54e500 (22 B, __thiscall): zeroes kind, value and extra; leaves padding untouched.
+__declspec(noinline) WantInstanceParam *WantInstanceParam::Construct()
+{
+    kind = 0;
+    extra = 0;
+    value = 0;
+    return this;
+}
 
 // 0x4905e0 (slot 3): once. The option mask; a new want tree manager (definitions and trees) initialised; the tuning;
 // the four cheats; the highest level of every object-definition entry per aspiration key; the message ids registered.
@@ -81,36 +86,36 @@ uint32_t cTSWantSimulator::Init()
             if (old) static_cast<cIGZUnknown *>(old)->Release();
         }
     }
-    VirtualCall<bool(__thiscall *)(void *), 3>(mDefinitions.object); // cITSWantTreeManager::Init (no null test)
+    static_cast<cITSWantTreeManager *>(mDefinitions.object)->Init(); // no null test
     cTSWantSimulatorTuningLoader::LoadTuning(this);
-    AddCheatIfEnabled(NewCheat(kAspirationCheatVTable));
-    AddCheatIfEnabled(NewCheat(kDumpWantsVTable));
-    AddCheat(NewCheat(kAspirationPointsCheatVTable));
-    AddCheat(NewCheat(kAspirationLevelCheatVTable));
-    if (void *const globals = GetCachedSingleton()) {
-        if (void *const table = VirtualCall<void *(__thiscall *)(void *), 16>(globals)) {
-            const int32_t count = VirtualCall<int32_t(__thiscall *)(void *), 11>(table);
+    AddCheatIfEnabled(new cAspirationCheat);
+    AddCheatIfEnabled(new cDumpWants);
+    AddCheat(new cAspirationPointsCheat);
+    AddCheat(new cAspirationLevelCheat);
+    if (cITSGlobals *const globals = TSGlobals()) {
+        if (auto *const table = reinterpret_cast<cITSCatalog *>(globals->GetCatalog())) {
+            const int32_t count = int32_t(table->GetObjectCount());
             for (int32_t i = 0; i < count; ++i) {
-                void *entry = VirtualCall<void *(__thiscall *)(void *, int32_t), 13>(table, i);
+                auto *const entry = static_cast<cICatalogObjectEntry *>(table->GetObjectAt(uint32_t(i)));
                 if (!entry) continue;
-                entry = VirtualCall<void *(__thiscall *)(void *), 1>(entry);
-                if (!entry) continue;
-                void *const data = VirtualCall<void *(__thiscall *)(void *), 4>(entry);
+                ifaces::cITSObjectSelector *const selector = entry->GetSelector();
+                if (!selector) continue;
+                auto *const data = static_cast<ifaces::cITSObjectDefinition *>(selector->GetDefinition());
                 if (!data) continue;
-                int32_t key = Field(data, 0x2f);
-                if (!key || !Field(data, 0x27)) continue;
+                const int32_t key = Field(data, kAspirationKeyField);
+                if (!key || !Field(data, kAspirationEnabledField)) continue;
                 int32_t a = 0, b = 0, c = 0;
-                const bool qualifies = (Field(data, 0x45, &a) && a > 0) ||
-                                       (Field(data, 0x28, &b) && Field(data, 0x5e, &c) && b > 0 && c > 0);
+                const bool qualifies = (Field(data, kPrimaryQualifyField, &a) && a > 0) ||
+                                       (Field(data, kSecondaryQualifyFieldA, &b) &&
+                                        Field(data, kSecondaryQualifyFieldB, &c) && b > 0 && c > 0);
                 if (!qualifies) continue;
-                const int32_t level = Field(data, 0x12);
+                const int32_t level = Field(data, kAspirationLevelField);
                 int32_t &highest = mMap84[key];
                 if (highest < level) highest = level;
             }
         }
     }
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(uint32_t(uintptr_t(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     return uint32_t(uintptr_t(*reinterpret_cast<void *const *>(&mMessageIds))); // what the walk leaves in eax: the set's head
 }
 
@@ -132,17 +137,16 @@ uint32_t cTSWantSimulator::Shutdown()
 {
     if (!mInitialized) return 0;
     mInitialized = 0;
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(uint32_t(uintptr_t(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     mLifetimeWants.clear();
-    reinterpret_cast<RefPtrVector *>(&mVec68)->Clear();
+    reinterpret_cast<RefPtrVector *>(&mDefaultWants)->Clear();
     mMap48.clear();
     mWants.clear();
     mFears.clear();
     mMap50.clear();
     mMap58.clear();
     if (mDefinitions.object) {
-        VirtualCall<bool(__thiscall *)(void *), 4>(mDefinitions.object); // cITSWantTreeManager::Shutdown
+        static_cast<cITSWantTreeManager *>(mDefinitions.object)->Shutdown();
         Drop(mDefinitions);
     }
     for (auto &entry : mMemoryStores) {
@@ -159,25 +163,24 @@ uint32_t cTSWantSimulator::Shutdown()
     mCategoryWants.clear();
     mLevelTables.clear();
     mMap7c.clear();
-    Drop(mRef90);
-    Drop(mRef94);
-    Drop(mRef1c);
-    return Drop(mRef20);
+    Drop(mWantDefRecordObject);
+    Drop(mWantObject);
+    Drop(mInfluenceCurve);
+    return Drop(mInverseInfluenceCurve);
 }
 
 // 0x486430 (slot 5): a want of `guid` (any sim, its parameter's kind the definition's object type) appended to the
 // category's list, when the guid has a definition.
 uint32_t cTSWantSimulator::AddCategoryWant(uint32_t category, uint32_t guid)
 {
-    void *const definition = reinterpret_cast<void *>(uintptr_t(GetWantDefinition(guid))); // slot 23, through the vtable
+    cITSWantDefinition *const definition = GetWantDefinition(guid); // slot 23, through the vtable
     if (!definition) return 0;
     WantInstanceParam param;
-    OriginalFunction<WantInstanceParam *(__thiscall *)(WantInstanceParam *), 0x54e500>()(&param);
-    param.kind = VirtualCall<uint32_t(__thiscall *)(void *), 16>(definition); // GetObjectType
+    param.Construct();
+    param.kind = definition->GetObjectType();
     void *want = nullptr;
-    if (void *block = OriginalFunction<void *(__cdecl *)(uint32_t), 0x54e570>()(kWantInstanceSize))
-        want = OriginalFunction<void *(__thiscall *)(void *, int32_t, uint32_t, WantInstanceParam *, void *, void *), 0x54e2b0>()(
-            block, -1, guid, &param, nullptr, nullptr);
+    if (void *block = cTSWantInstanceAdapters::Allocate(kWantInstanceSize))
+        want = cTSWantInstanceAdapters::ConstructParams(block, nullptr, -1, guid, &param, nullptr, nullptr);
     WantRefList &list = mCategoryWants[int32_t(category)];
     if (want) static_cast<cIGZUnknown *>(want)->AddRef();
     reinterpret_cast<ServiceRefVector *>(&list)->PushBack(want);

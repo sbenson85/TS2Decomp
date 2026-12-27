@@ -11,46 +11,48 @@
 #include "gz/cGZPropertySetResource.h"
 #include "ifaces/cIGZPersistDBRecord.h"
 #include "rz/RZMemory.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/cGZAllocatorService.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
+#include "rz/cRZTextFile.h"
+#include "gz/cGZExpatXmlParser.h"
 #include "ts/cTSWantDefinition.h"
+#include "ts/cTSWantNode.h"
+#include "ts/cTSWantSimulator.h"
 #include "ts/cTSWantTreeLoader.h"
 
 #include <new>
+#include "ifaces/cGZPersistDBSegment.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cIGZPersistDBSegment.h"
+#include "ifaces/cIGZPersistResourceManager.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cGZRESIDtoExtensionMap.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "ifaces/cIGZPersistDirectoryWatcher.h"
+#include "ifaces/cIGZPropertySetSerializer.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cRZMessage2Standard.h"
 
 namespace {
 
-constexpr uint32_t kIStreamIid = 0x051b11bd;      // the record's cIGZIStream (Read)
-constexpr uint32_t kOStreamIid = 0xc51b11cb;      // the record's cIGZOStream (Write)
 constexpr uint32_t kSerializerIid = 0xebe701f3;   // the property set resource's serializer dispatcher
 constexpr uint32_t kPackageClass = 0x086d4a89;    // the COM framework's packed file (DBPF) segment
-constexpr uint32_t kSegmentIid = 0x656b8f0c;      // cIGZPersistDBSegment
 constexpr uint32_t kDirectoryClass = 0xa079ce1b;  // the COM framework's directory segment
 constexpr uint32_t kDirectoryIid = 0x856c8cf7;
 constexpr uint32_t kWatcherClass = 0xe953da68;    // cGZPersistDirectoryWatcher
 constexpr uint32_t kWatcherIid = 0xe953da64;
 constexpr uint32_t kWatchFilter = 0x18;           // the change filter the watchers get
 
-// The cached resource manager (0x20deb5, an original callee) and message server (0x9c5a89, an original callee).
-void *ResourceManager() { return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()(); }
+// The cached resource manager (0x20deb5) and message server (0x9c5a89).
+void *ResourceManager() { return GetCachedPersistResourceManager(); }
 void *MessageServer() { return GetCachedMessageServer(); }
-
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-// A cRZString local (the hook-shaped string is built and destroyed by hand, as the original's inlined code does).
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-};
 
 // The directory list cTSAppCommonImpl slot 5 fills (nodes and texts in the allocator service's memory).
 using DirectoryList = std::list<GZString, GZServiceAllocator<GZString>>;
@@ -72,8 +74,8 @@ struct KeyList {
 // GetClassObject (the COM framework's slot 3) into a counted pointer, released first.
 bool GetClassObject(uint32_t classId, uint32_t iid, WantTreeRef &out)
 {
-    void *const framework = GetDirectorFrameworkObject();
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(framework, classId, iid, out.AsPPVoid());
+    cIGZCOM *const framework = GZCOM();
+    return static_cast<uint8_t>(framework->GetClassObject(classId, iid, out.AsPPVoid())) != 0;
 }
 
 // The segments in `found` added to the resource manager (slot 27 AddSegment) and appended to `segments`.
@@ -81,7 +83,7 @@ template <class It> void AddSegments(void *resources, It begin, It end, WantTree
 {
     for (It it = begin; it != end; ++it) {
         cIGZUnknown *const segment = it->Get();
-        VirtualCall<bool(__thiscall *)(void *, void *), 27>(resources, segment);
+        As<ifaces::cIGZPersistResourceManager>(resources)->AddSegment(reinterpret_cast<ifaces::cIGZPersistDBSegment *>(segment));
         const WantTreeRef held(segment);
         segments->push_back(held);
     }
@@ -127,40 +129,40 @@ bool cTSWantTreeManager::Init()
     mInitialized = true;
     void *resources = ResourceManager();
     if (!resources) return false;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void *), 20>(resources, kFactoryId, kDefinitionType,
+    As<ifaces::cIGZPersistResourceManager>(resources)->RegisterFactory(kFactoryId, kDefinitionType,
                                                                              static_cast<cIGZPersistResourceFactory *>(this));
     {
-        LocalString name("Wants.package");
-        AddPackage(kPackageFolder, &name.s, &mWantPackages);
+        cRZString name("Wants.package");
+        AddPackage(kPackageFolder, &name, &mWantPackages);
     }
     bool found;
     {
-        LocalString extension("xml");
-        found = AddDirectory(kWantsXmlFolder, kWantsXmlGroup, &extension.s, kDefinitionType, &mWantPackages);
+        cRZString extension("xml");
+        found = AddDirectory(kWantsXmlFolder, kWantsXmlGroup, &extension, kDefinitionType, &mWantPackages);
     }
     if (found) WatchDirectories(kWantsXmlFolder, static_cast<cIGZMessageTarget2 *>(this), &mWantWatchers);
     {
-        LocalString name("WantTrees.package");
-        AddPackage(kPackageFolder, &name.s, &mTreePackages);
+        cRZString name("WantTrees.package");
+        AddPackage(kPackageFolder, &name, &mTreePackages);
     }
     {
-        LocalString extension("xml");
-        found = AddDirectory(kTreesXmlFolder, kTreesXmlGroup, &extension.s, kTreeType, &mTreePackages);
+        cRZString extension("xml");
+        found = AddDirectory(kTreesXmlFolder, kTreesXmlGroup, &extension, kTreeType, &mTreePackages);
     }
     if (found) WatchDirectories(kTreesXmlFolder, static_cast<cIGZMessageTarget2 *>(this), &mTreeWatchers);
     {
         resources = ResourceManager();
         KeyList keys;
-        VirtualCall<uint32_t(__thiscall *)(void *, KeyList *, uint32_t), 19>(resources, &keys, kDefinitionType);
+        As<ifaces::cIGZPersistResourceManager>(resources)->GetResourceKeyListOfType(&keys, kDefinitionType);
         for (cGZPersistResourceKey *key = keys.first; key != keys.last; ++key) LoadDefinition(key, this);
     }
     {
         resources = ResourceManager();
         KeyList keys;
-        VirtualCall<uint32_t(__thiscall *)(void *, KeyList *, uint32_t), 19>(resources, &keys, kTreeType);
+        As<ifaces::cIGZPersistResourceManager>(resources)->GetResourceKeyListOfType(&keys, kTreeType);
         for (cGZPersistResourceKey *key = keys.first; key != keys.last; ++key) cTSWantTreeLoader::LoadTree(key, this);
     }
-    VirtualCall<bool(__thiscall *)(void *, void *, uint32_t), 5>(MessageServer(), static_cast<cIGZMessageTarget2 *>(this),
+    As<ifaces::cIGZMessageServer2>(MessageServer())->AddNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(static_cast<cIGZMessageTarget2 *>(this)),
                                                                  kReloadMessage);
     return true;
 }
@@ -172,8 +174,8 @@ void cTSWantTreeManager::ShutdownSegments(WantTreeRefList &segments, void *resou
     if (segments.empty()) return;
     for (WantTreeRef &entry : segments) {
         const WantTreeRef segment(entry.Get());
-        VirtualCall<bool(__thiscall *)(void *, void *), 30>(resources, segment.Get());
-        VirtualCall<void(__thiscall *)(void *), 4>(segment.Get());
+        As<ifaces::PersistResourceManager>(resources)->RemoveSegment(segment.Get());
+        As<ifaces::cGZPersistDBSegment>(segment.Get())->Shutdown();
     }
     segments.clear();
 }
@@ -182,19 +184,19 @@ bool cTSWantTreeManager::Shutdown()
 {
     if (!mInitialized) return true;
     mInitialized = false;
-    VirtualCall<bool(__thiscall *)(void *, void *, uint32_t), 6>(MessageServer(), static_cast<cIGZMessageTarget2 *>(this),
+    As<ifaces::cIGZMessageServer2>(MessageServer())->RemoveNotification(reinterpret_cast<ifaces::cIGZMessageTarget2 *>(static_cast<cIGZMessageTarget2 *>(this)),
                                                                  kReloadMessage);
     void *const resources = ResourceManager();
     if (!resources) return false;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t), 21>(resources, kFactoryId);
+    As<ifaces::cIGZPersistResourceManager>(resources)->UnregisterFactory(kFactoryId);
     ShutdownSegments(mWantPackages, resources);
     ShutdownSegments(mTreePackages, resources);
-    for (auto &tree : mTrees) VirtualCall<void(__thiscall *)(void *), 3>(tree.second.Get());
+    for (auto &tree : mTrees) reinterpret_cast<cITSWantNode *>(tree.second.Get())->Detach();
     mTrees.clear();
     mDefinitions.clear();
     for (WantTreeRefList *watchers : {&mWantWatchers, &mTreeWatchers}) {
         if (watchers->empty()) continue;
-        for (WantTreeRef &watcher : *watchers) VirtualCall<bool(__thiscall *)(void *), 5>(watcher.Get());
+        for (WantTreeRef &watcher : *watchers) As<ifaces::cIGZPersistDirectoryWatcher>(watcher.Get())->Shutdown();
         watchers->clear();
     }
     return true;
@@ -206,17 +208,49 @@ cIGZUnknown *cTSWantTreeManager::GetDefinition(uint32_t guid)
     return it == mDefinitions.end() ? nullptr : it->second.Get();
 }
 
-bool cTSWantTreeManager::LoadTreesFromFile(uint32_t unused)
+// Loads the trees of the test file "<wants folder>Test\\test<N>_tree.xml" (N is the argument) after dropping the current
+// ones; true when the file existed and filled at least one tree.
+bool cTSWantTreeManager::LoadTreesFromFile(uint32_t testNumber)
 {
-    // Still the game's body (it parses <data>\..._tree.xml from disk with a game-built cTSWantTreeLoader); listed in the
-    // constructor entry's original_calls.
-    return OriginalFunction<bool(__thiscall *)(cITSWantTreeManager *, uint32_t), 0x554a50>()(this, unused);
+    for (auto &tree : mTrees) reinterpret_cast<cITSWantNode *>(tree.second.Get())->Detach();
+    mTrees.clear();
+
+    DirectoryList directories;
+    appinit::GetAppOptionList(kPackageFolder, &directories, 1, 0, 0xffffffffu);
+    cRZString path;
+    path.Sprintf("%sTest%ctest%d", directories.back().c_str(), '\\', testNumber);
+    path.mString.append("_tree.xml");
+    if (!cRZFile::PathExists(*path.AsInterface())) return false;
+
+    cRZTextFile file(*path.AsInterface());
+    file.Open(1, 2, 1);
+    const uint32_t size = file.Length();
+    auto *const buffer = new uint8_t[size];
+    file.Read(buffer, size);
+    file.Close();
+    {
+        cRZAutoRefCount<cIGZExpatXmlParser> parser;
+        cIGZCOM *const framework = GZCOM();
+        if (static_cast<uint8_t>(framework->GetClassObject(cGZExpatXmlParser::kClassId, cIGZExpatXmlParser::kIid,
+                                                           parser.AsPPVoid()))) {
+            auto *const loader = new cTSWantTreeLoader;
+            loader->AddRef();
+            loader->mManager = this;
+            loader->mParser = parser.Get();
+            loader->mParser->AddRef();
+            parser->SetContentHandler(loader);
+            parser->Parse(reinterpret_cast<const char *>(buffer), size, true);
+            loader->Reset();
+            loader->Release();
+        }
+    }
+    delete[] buffer;
+    return !mTrees.empty();
 }
 
 bool cTSWantTreeManager::Reload()
 {
-    void *const simulator = VirtualCall<void *(__thiscall *)(void *), 4>(GetCachedSingleton()); // GetWantFearService
-    VirtualCall<void(__thiscall *)(void *), 55>(simulator);                                       // FlushUpdates
+    TSGlobals()->GetWantFearService()->FlushUpdates();
     Shutdown();
     return Init();
 }
@@ -257,13 +291,13 @@ bool cTSWantTreeManager::Read(cIGZUnknown *resource, cIGZUnknown *record)
         {
             WantTreeRef serializer;
             if (!set->QueryInterface(kSerializerIid, serializer.AsPPVoid()) ||
-                !VirtualCall<bool(__thiscall *)(void *, void *, void *), 3>(serializer.Get(), stream.Get(), set) ||
-                *static_cast<const uint32_t *>(VirtualCall<const void *(__thiscall *)(void *), 3>(record)) != kDefinitionType) {
+                !As<ifaces::cIGZPropertySetSerializer>(serializer.Get())->Read(stream.Get(), set) ||
+                *static_cast<const uint32_t *>(As<ifaces::cIGZPersistDBRecord>(record)->GetKey()) != kDefinitionType) {
                 result = false;
             } else {
                 WantTreeRef definition;
                 result = resource->QueryInterface(kDefinitionIid, definition.AsPPVoid());
-                if (result) VirtualCall<void(__thiscall *)(void *, void *), 21>(definition.Get(), set); // ReadProperties
+                if (result) reinterpret_cast<cITSWantDefinition *>(definition.Get())->ReadProperties(set);
             }
         }
         set->Release();
@@ -284,16 +318,15 @@ bool cTSWantTreeManager::Write(cIGZUnknown *resource, cIGZUnknown *record)
             WantTreeRef serializer;
             if (!set->QueryInterface(kSerializerIid, serializer.AsPPVoid())) {
                 result = false;
-            } else if (*static_cast<const uint32_t *>(VirtualCall<const void *(__thiscall *)(void *), 3>(record)) != kDefinitionType) {
+            } else if (*static_cast<const uint32_t *>(As<ifaces::cIGZPersistDBRecord>(record)->GetKey()) != kDefinitionType) {
                 result = false;
             } else {
                 WantTreeRef definition;
                 if (!resource->QueryInterface(kDefinitionIid, definition.AsPPVoid())) {
                     result = false;
                 } else {
-                    VirtualCall<void(__thiscall *)(void *, void *), 20>(definition.Get(), set); // WriteProperties
-                    result = VirtualCall<bool(__thiscall *)(void *, void *, void *, uint32_t), 4>(serializer.Get(), stream.Get(),
-                                                                                                set, 0);
+                    reinterpret_cast<cITSWantDefinition *>(definition.Get())->WriteProperties(set);
+                    result = As<ifaces::cIGZPropertySetSerializer>(serializer.Get())->Write(stream.Get(), set, false);
                 }
             }
         }
@@ -306,34 +339,33 @@ bool cTSWantTreeManager::Write(cIGZUnknown *resource, cIGZUnknown *record)
 
 bool cTSWantTreeManager::DoMessage(void *message)
 {
-    const uint32_t type = VirtualCall<uint32_t(__thiscall *)(void *), 4>(message);
+    const uint32_t type = As<ifaces::cIGZMessage2Standard>(message)->GetType();
     if (type == kReloadMessage) {
         mReloadPending = false;
-        void *const globals = GetCachedSingleton();
+        cITSGlobals *const globals = TSGlobals();
         if (!globals) return false;
-        void *const objects = VirtualCall<void *(__thiscall *)(void *), 26>(globals);   // GetObjectTable
-        void *const simulator = VirtualCall<void *(__thiscall *)(void *), 4>(globals);  // GetWantFearService
+        ifaces::GscObjectTable *const objects = globals->GetObjectTable();
+        cITSWantSimulator *const simulator = globals->GetWantFearService();
         if (!objects || !simulator) return false;
-        VirtualCall<void(__thiscall *)(void *), 55>(simulator); // FlushUpdates
+        simulator->FlushUpdates();
         Shutdown();
         Init();
-        void **const *persons = VirtualCall<void **const *(__thiscall *)(void *), 46>(objects); // {begin, end}
+        void **const *persons = static_cast<void **const *>(objects->GetPersonVector()); // {begin, end}
         for (void **it = persons[0]; it != persons[1]; ++it) {
             if (!*it) continue;
-            const uint16_t sim = VirtualCall<uint16_t(__thiscall *)(void *), 57>(*it); // the person's sim id
-            VirtualCall<void(__thiscall *)(void *, uint32_t, int32_t), 35>(simulator, sim, 0); // QueueSimUpdate(sim, 0)
+            const uint16_t sim = As<ifaces::cITSPerson>(*it)->GetSimRow(); // the person's sim id
+            simulator->QueueSimUpdate(static_cast<int16_t>(sim), 0);
         }
         return false;
     }
     if (type != kChangedMessage) return false;
     if (!mReloadPending) {
         mReloadPending = true;
-        void *const memory = RZMemory::Malloc(0x2c);
-        void *const posted = memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr;
+        void *const posted = new cRZMessage2Standard;
         const WantTreeRef held(static_cast<cIGZUnknown *>(posted));
         if (posted) {
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 5>(posted, kReloadMessage); // SetId
-            VirtualCall<bool(__thiscall *)(void *, void *, uint32_t), 4>(MessageServer(), posted, 0);
+            As<ifaces::cRZMessage2Standard>(posted)->SetId(kReloadMessage);
+            As<ifaces::cIGZMessageServer2>(MessageServer())->MessagePost(posted, false);
         }
     }
     return true;
@@ -346,16 +378,16 @@ bool cTSWantTreeManager::AddPackage(uint32_t folder, cRZString *name, WantTreeRe
     void *const resources = ResourceManager();
     if (!resources) return false;
     WantTreeRefList found;
-    LocalString directory;
-    appinit::CommonImplSlot4(folder, Word(&directory.s), 1, 0, 0xffffffffu);
-    LocalString path;
-    path.s.mString.assign(directory.s.mString.data(), directory.s.mString.size());
-    path.s.mString.append(name->mString.data(), name->mString.size());
-    if (cRZFile::PathExists(*path.s.AsInterface())) {
+    cRZString directory;
+    appinit::GetAppOptionText(folder, &directory, 1, 0, 0xffffffffu);
+    cRZString path;
+    path.mString.assign(directory.mString.data(), directory.mString.size());
+    path.mString.append(name->mString.data(), name->mString.size());
+    if (cRZFile::PathExists(*path.AsInterface())) {
         WantTreeRef segment;
         if (GetClassObject(kPackageClass, kSegmentIid, segment)) {
-            VirtualCall<bool(__thiscall *)(void *, cIGZString *), 12>(segment.Get(), path.s.AsInterface()); // the path
-            VirtualCall<bool(__thiscall *)(void *), 3>(segment.Get());                                       // Init
+            As<ifaces::cGZPersistDBSegment>(segment.Get())->SetPath(path.AsInterface()); // the path
+            As<ifaces::cIGZPersistDBSegment>(segment.Get())->Init();
             found.push_back(segment);
         }
     }
@@ -369,21 +401,20 @@ bool cTSWantTreeManager::AddDirectory(uint32_t folder, uint32_t group, cRZString
     void *const resources = ResourceManager();
     if (!resources) return false;
     WantTreeRefList found;
-    LocalString directory;
-    appinit::CommonImplSlot4(folder, Word(&directory.s), 1, 0, 0xffffffffu);
-    if (as2::DirectoryExists(&directory.s)) {
+    cRZString directory;
+    appinit::GetAppOptionText(folder, &directory, 1, 0, 0xffffffffu);
+    if (as2::DirectoryExists(&directory)) {
         WantTreeRef segment;
         if (!GetClassObject(kDirectoryClass, kDirectoryIid, segment)) return false;
-        void *const s = segment.Get();
-        VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 15>(s, 1, 1);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 16>(s, 1);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 10>(s, group);
-        void *const types = VirtualCall<void *(__thiscall *)(void *), 12>(s);
-        VirtualCall<void(__thiscall *)(void *, uint32_t, cRZString *), 3>(types, type, extension);
-        VirtualCall<bool(__thiscall *)(void *), 4>(s);
-        VirtualCall<bool(__thiscall *)(void *, cRZString *), 9>(s, &directory.s);
-        VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t), 6>(s, 1, 1);
-        const WantTreeRef opened(VirtualCall<cIGZUnknown *(__thiscall *)(void *), 3>(s));
+        ifaces::cIGZPersistDBSegmentDirectoryFiles *const s = As<ifaces::cIGZPersistDBSegmentDirectoryFiles>(segment.Get());
+        s->SetBytes78(1, 1);
+        s->SetByte7A(1);
+        s->SetResourceGroup(group);
+        As<ifaces::cGZRESIDtoExtensionMap>(s->GetExtensionMap())->AddExtension(type, extension);
+        s->SetFlag3C();
+        s->SetDirectory(&directory);
+        s->Open(1, 1);
+        const WantTreeRef opened(static_cast<cIGZUnknown *>(s->GetSegment()));
         found.push_back(opened);
     }
     AddSegments(resources, found.rbegin(), found.rend(), segments);
@@ -393,16 +424,17 @@ bool cTSWantTreeManager::AddDirectory(uint32_t folder, uint32_t group, cRZString
 void cTSWantTreeManager::WatchDirectories(uint32_t folder, cIGZMessageTarget2 *target, WantTreeRefList *watchers)
 {
     DirectoryList directories;
-    appinit::CommonImplSlot5(folder, Word(&directories), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionList(folder, &directories, 1, 0, 0xffffffffu);
     for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
-        LocalString path(it->c_str());
+        cRZString path(it->c_str());
         WantTreeRef watcher;
         GetClassObject(kWatcherClass, kWatcherIid, watcher);
         if (void *const w = watcher.Get()) {
-            VirtualCall<bool(__thiscall *)(void *), 4>(w); // Init
-            VirtualCall<void(__thiscall *)(void *, cIGZMessageTarget2 *), 8>(w, target);
-            VirtualCall<void(__thiscall *)(void *, cIGZString *, uint32_t, uint32_t), 10>(w, path.s.AsInterface(), kWatchFilter, 0);
-            VirtualCall<bool(__thiscall *)(void *), 6>(w); // Start
+            ifaces::cIGZPersistDirectoryWatcher *const dw = As<ifaces::cIGZPersistDirectoryWatcher>(w);
+            dw->Init();
+            dw->SetTarget(target);
+            dw->SetDirectory(path.AsInterface(), kWatchFilter, 0);
+            dw->Start();
         }
         if (watchers) watchers->push_front(watcher); // inserted before head->next (0x497368): the list ends up in folder order
     }
@@ -412,9 +444,8 @@ void cTSWantTreeManager::LoadDefinition(const void *key, cTSWantTreeManager *man
 {
     void *const resources = ResourceManager();
     WantTreeRef definition;
-    if (VirtualCall<bool(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t), 3>(
-            resources, key, kDefinitionIid, definition.AsPPVoid(), 0, 0)) {
-        const uint32_t guid = VirtualCall<uint32_t(__thiscall *)(void *), 3>(definition.Get()); // GetId
+    if (As<ifaces::PersistResourceManager>(resources)->GetResource(key, kDefinitionIid, definition.AsPPVoid(), 0, 0)) {
+        const uint32_t guid = reinterpret_cast<cITSWantDefinition *>(definition.Get())->GetId();
         manager->mDefinitions[guid].Assign(definition.Get());
     }
 }

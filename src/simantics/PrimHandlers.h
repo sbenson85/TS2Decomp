@@ -12,12 +12,12 @@
 // A destination for a 16-bit result, built by the operand reader (0x531700) in the caller's frame:
 // 12 bytes, constructed by 0x57c8d0 (zero, zero, range -32768..32767).
 struct PrimShortDest {
-    uint32_t mUnknown0;  // +0x00 zeroed by the constructor and by the reader; not read by the helpers
-    int16_t *mTarget;    // +0x04 where the value goes (null: the operand cannot be written)
-    int16_t mMin;        // +0x08 lowest value Set accepts
-    int16_t mMax;        // +0x0a highest value Set accepts
+    uint32_t mLengthAndIndex; // +0x00 SimDataRef's length and index words (the operand reader sets them; not used here)
+    int16_t *mTarget;        // +0x04 where the value goes (null: the operand cannot be written)
+    int16_t mMin;            // +0x08 lowest value Set accepts
+    int16_t mMax;            // +0x0a highest value Set accepts
 
-    PrimShortDest *Construct();    // 0x57c8d0: zero, zero, min -32768, max 32767; returns this
+    PrimShortDest();               // 0x57c8d0: zero, zero, min -32768, max 32767
     bool HasTarget() const;        // 0x57cc90: target != null (only al is set)
     bool Set(int32_t value);       // 0x57ed80 (ret 4): stores the low 16 bits when target is set and in range
 };
@@ -25,23 +25,19 @@ static_assert(sizeof(PrimShortDest) == 12, "PrimShortDest layout");
 
 // The operand block of a node as the handlers read it: XPrimParam (SimAnticsParams.h) bytes +4...
 struct PrimParamView {
-    const void *mVTable;  // +0x00
-    uint16_t mWord4;      // +0x04
-    uint16_t mWord6;      // +0x06
-    uint16_t mWord8;      // +0x08
-    uint16_t mWordA;      // +0x0a
-    uint8_t mRest[0x0c];  // +0x0c..+0x17
+    uint32_t mParamHead;     // +0x00 XPrimParam vptr (not read directly by handlers)
+    uint16_t mOperands[4];   // +0x04..+0x0b
+    uint8_t mRest[0x0c];     // +0x0c..+0x17
 };
 static_assert(sizeof(PrimParamView) == 0x18, "PrimParamView layout");
 
 // The object as the handlers see it: two vtables and the field at +0x48. Not a complete cTSObject.
 struct PrimObject {
-    void **mVTable;         // +0x00 primary vtable (cTSObject, 0xdd2f0c)
-    void **mTreeSimVTable;  // +0x04 vtable of the cTSTreeSim subobject (0xdd34ac): slot 7 reads an operand
-    uint8_t mPad[0x38];     // +0x08..+0x3f
-    void *mSubobject40;     // +0x40 object whose slot 26 returns a lookup object (Prim07)
-    uint8_t mPad2[4];       // +0x44
-    void *mRandomOwner;    // +0x48 object whose slot 55 returns the cRZRandom to draw from
+    uint32_t mObjectHead;             // +0x00 primary cTSObject vptr (0xdd2f0c)
+    uint8_t mTreeSim[0x3c];           // +0x04 embedded cTSTreeSim subobject (0xdd34ac): slot 7 reads an operand
+    void *mOwnerLookup;               // +0x40 object whose slot 26 returns a lookup object (Prim07)
+    uint8_t mReservedBeforeRandom[4]; // +0x44
+    void *mRandomOwner;               // +0x48 object whose slot 55 returns the cRZRandom to draw from
 
     // Slot 7 of the subobject at +4 (cTSObject::vf4_7, 0x531700, __thiscall ret 0x1c): reads the operand
     // (scope, id) and returns its value as a 16-bit word (in ax). With a destination it also fills

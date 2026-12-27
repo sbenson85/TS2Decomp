@@ -1,16 +1,15 @@
 #include "rz/StringKeyParser.h"
 #include "game/game.h"
-#include "game/vtable.h"
+#include "gz/cIGZFrameWork.h"
 #include "rz/Singleton_20ddfb.h"
+#include "rz/cRZString.h"
+#include "ts/cTSPersistSystem.h" // nRZSceneGraph::cGroupNameTranslationProvider
 
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <ctype.h>
 #include <string.h>
-
-// Invalid-parameter handler of the CRT (library code, the same one the original calls).
-extern "C" void __cdecl _invalid_parameter_noinfo(void);
 
 namespace {
 
@@ -44,9 +43,11 @@ uint8_t *CrcTablesReady()
     return &ts2_rva_10f59d0;
 }
 
-// Fills both tables (0x9cbb60's body). The flag is set before the tables are written, as the original does.
+// Fills both tables (0x9cbb60's body).
 void FillCrcTables()
 {
+    // ORIGINAL-BUG: the built flag is set before the tables are written, with no lock, so a second thread hashing
+    // during the first call reads a partly filled (zeroed) table and gets a wrong hash (0x9cbb60).
     *CrcTablesReady() = 1;
     uint32_t *t24 = ts2_rva_10f51d0;
     uint32_t *t32 = ts2_rva_10f55d0;
@@ -75,11 +76,11 @@ void EnsureCrcTables()
     if (*CrcTablesReady() == 0) FillCrcTables();
 }
 
-// Constructs the local cRZString the parser works on: the game's vtable, empty text, refcount 0.
-void InitLocal(cRZString &s)
+// The cached object ParseKey names keys through: the persist system's group-name translation face (the framework's
+// GetSystemService for 0x056b906e with iid 0x2efe1873; cTSPersistSystem answers with its subobject at +0xb0).
+nRZSceneGraph::cGroupNameTranslationProvider *Translator()
 {
-    s.mVTable = cRZString::VTable();
-    s.mRefCount = 0;
+    return static_cast<nRZSceneGraph::cGroupNameTranslationProvider *>(ts2_rva_10f8f2c);
 }
 
 // The suffix test of 0x1acd83 in its case-sensitive form (shared with the lowercased path).
@@ -93,7 +94,9 @@ bool SuffixMatch(const std::string &s, const char *text, uint32_t length)
     return true;
 }
 
-// Compares a key with a table entry: the hash difference when they differ, else _stricmp of the texts.
+// Compares a key with a table entry: the hash difference when they differ, else _stricmp of the texts. The
+// difference cannot overflow: table hashes are CRC24 | 0xff000000, and a probe is either the same form or 0 (empty
+// text), which no entry has, so it sorts after all of them and is simply not found.
 int32_t CompareHashed(const HashedText *key, const HashedText *entry)
 {
     if (key->hash != entry->hash) return static_cast<int32_t>(key->hash - entry->hash);
@@ -101,11 +104,10 @@ int32_t CompareHashed(const HashedText *key, const HashedText *entry)
 }
 
 // Looks up the keyword table: the value of the first literal the local text ends with, else 0.
-uint32_t KeywordValue(cRZString &local)
+uint32_t KeywordValue(const cRZString &local)
 {
-    cRZStringHelpers *helpers = reinterpret_cast<cRZStringHelpers *>(&local);
     for (const Keyword &kw : kKeywords) {
-        if (helpers->EndsWith(kw.text, kKeywordLength, 1)) return kw.value;
+        if (rzstring::EndsWith(local, kw.text, kKeywordLength, true)) return kw.value;
     }
     return 0;
 }
@@ -122,31 +124,42 @@ void *CrcTables::Initialize()
     return this;
 }
 
-uint32_t Crc24(const char *text, uint8_t lower)
+uint32_t Crc24(const char *text, bool lower)
 {
     EnsureCrcTables();
     const uint32_t *table = ts2_rva_10f51d0;
     uint32_t h = kCrc24Seed;
     for (const char *p = text; *p; ++p) {
-        int c = static_cast<signed char>(*p); // movsx: negative for bytes 0x80-0xff
-        if (lower) c = tolower(c);
+        // The original sign-extends (movsx) and hands bytes 0x80-0xff to tolower as negative values, which the C
+        // locale returns unchanged; lowering the unsigned byte and sign-extending it gives the same index bits.
+        int c = static_cast<signed char>(*p);
+        if (lower) c = static_cast<signed char>(tolower(static_cast<unsigned char>(*p)));
         uint32_t index = (h >> 16) ^ static_cast<uint32_t>(c);
         h = (h << 8) ^ table[index & 0xff];
     }
     return h & 0xffffff;
 }
 
-uint32_t Crc32(const char *text, uint8_t lower)
+uint32_t Crc32(const char *text, bool lower)
 {
     EnsureCrcTables();
     const uint32_t *table = ts2_rva_10f55d0;
     uint32_t h = 0xffffffff;
     for (const char *p = text; *p; ++p) {
-        int c = static_cast<signed char>(*p);
-        if (lower) c = tolower(c);
+        int c = static_cast<signed char>(*p); // as Crc24
+        if (lower) c = static_cast<signed char>(tolower(static_cast<unsigned char>(*p)));
         uint32_t index = (h >> 24) ^ static_cast<uint32_t>(c);
         h = (h << 8) ^ table[index & 0xff];
     }
+    return h;
+}
+
+uint32_t __cdecl Crc32OfBytes(const void *data, uint32_t size)
+{
+    EnsureCrcTables();
+    const auto *const bytes = static_cast<const uint8_t *>(data);
+    uint32_t h = 0xffffffff;
+    for (uint32_t i = 0; i < size; ++i) h = h << 8 ^ ts2_rva_10f55d0[h >> 24 ^ bytes[i]];
     return h;
 }
 
@@ -164,11 +177,11 @@ void EnsureServiceObject()
 {
     void **cache = &ts2_rva_10f8f2c;
     if (*cache != nullptr) return;
-    void *service = GetServiceObject();
-    using Query = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-    if (VirtualCall<Query, 5>(service, 0x056b906e, 0x2efe1873, cache) != 0) {
-        void *object = *cache;
-        VirtualCall<uint32_t(__thiscall *)(void *), 1>(object); // AddRef
+    // The framework exists for the whole run (no null test, as the original).
+    if (RZFramework()->GetSystemService(0x056b906e, 0x2efe1873, cache)) {
+        // GetSystemService's QueryInterface took a reference; slot 1 of the face (cTSPersistSystem's Release, thunk
+        // 0x1e39ab) gives it back. The cache stays a weak pointer: the persist system outlives every key parsed.
+        Translator()->Release();
     }
 }
 
@@ -180,7 +193,6 @@ int32_t CompareEntry(const void *key, const void *entry)
 bool ParseKey(Result *out, const char *key, uint32_t preset, const char *ext)
 {
     cRZString local;
-    InitLocal(local);
 
     const char *sep = std::strchr(key, '!');
     if (sep == nullptr) {
@@ -192,10 +204,9 @@ bool ParseKey(Result *out, const char *key, uint32_t preset, const char *ext)
     } else if (sep == key + 1 && key[0] == '*' && ext != nullptr && ext[0] != '\0') {
         // "*!text": the identifier comes from the service with the extra name (or a CRC when there is no service).
         EnsureServiceObject();
-        void *service = ts2_rva_10f8f2c;
         uint32_t id;
-        if (service != nullptr) {
-            id = VirtualCall<uint32_t(__thiscall *)(void *, const char *), 0>(service, ext);
+        if (nRZSceneGraph::cGroupNameTranslationProvider *translator = Translator()) {
+            id = translator->GetGroupIdForPathChars(ext);
         } else {
             id = Crc24(ext, 1) | 0x7f000000;
         }
@@ -208,15 +219,12 @@ bool ParseKey(Result *out, const char *key, uint32_t preset, const char *ext)
     } else {
         // "name!text": the name is hashed (through the service when it is available).
         cRZString name;
-        name.mVTable = cRZString::VTable();
-        name.mRefCount = 0;
         name.mString.assign(key, static_cast<size_t>(sep - key));
         local.FromChar(sep + 1);
         EnsureServiceObject();
-        void *service = ts2_rva_10f8f2c;
         uint32_t id;
-        if (service != nullptr) {
-            id = VirtualCall<uint32_t(__thiscall *)(void *, const char *), 0>(service, name.Data());
+        if (nRZSceneGraph::cGroupNameTranslationProvider *translator = Translator()) {
+            id = translator->GetGroupIdForPathChars(name.Data());
         } else {
             id = Crc24(name.Data(), 1) | 0x7f000000;
         }
@@ -245,36 +253,54 @@ bool ParseKey(Result *out, const char *key, uint32_t preset, const char *ext)
 
 // ---- cRZString helpers -------------------------------------------------------------------------
 
+namespace rzstring {
+
+void LowerCase(cRZString &s)
+{
+    _strlwr(&s.mString[0]);
+}
+
+void UpperCase(cRZString &s)
+{
+    _strupr(&s.mString[0]);
+}
+
+bool EndsWith(const cRZString &s, const char *text, uint32_t length, bool caseSensitive)
+{
+    if (caseSensitive) return SuffixMatch(s.mString, text, length);
+
+    // Case-insensitive: lowercased copies of the string and of the text, compared the same way.
+    cRZString lowered(s, 0, 0xFFFFFFFF);
+    LowerCase(lowered);
+
+    cRZString other;
+    other.mString.assign(text, length);
+    LowerCase(other);
+
+    return SuffixMatch(lowered.mString, other.mString.c_str(), static_cast<uint32_t>(other.mString.size()));
+}
+
+} // namespace rzstring
+
 void cRZStringHelpers::LowerCase()
 {
-    cRZString *self = reinterpret_cast<cRZString *>(this);
-    _strlwr(&self->mString[0]);
+    rzstring::LowerCase(*reinterpret_cast<cRZString *>(this));
+}
+
+void cRZStringHelpers::UpperCase()
+{
+    rzstring::UpperCase(*reinterpret_cast<cRZString *>(this));
 }
 
 bool cRZStringHelpers::EndsWithObject(void *other, uint8_t caseSensitive)
 {
-    uint32_t length = VirtualCall<uint32_t(__thiscall *)(void *), 7>(other);
-    const char *data = VirtualCall<const char *(__thiscall *)(void *), 5>(other);
+    const cIGZString *string = static_cast<const cIGZString *>(other);
+    uint32_t length = string->Strlen();
+    const char *data = string->ToChar();
     return EndsWith(data, length, caseSensitive);
 }
 
 bool cRZStringHelpers::EndsWith(const char *text, uint32_t length, uint8_t caseSensitive)
 {
-    cRZString *self = reinterpret_cast<cRZString *>(this);
-    if (caseSensitive != 0) return SuffixMatch(self->mString, text, length);
-
-    // Case-insensitive: lowercased copies of this and of the text, compared the same way.
-    cRZString lowered;
-    lowered.mVTable = cRZString::VTable();
-    lowered.mRefCount = 0;
-    lowered.mString = self->mString;
-    _strlwr(&lowered.mString[0]);
-
-    cRZString other;
-    other.mVTable = cRZString::VTable();
-    other.mRefCount = 0;
-    other.mString.assign(text, length);
-    _strlwr(&other.mString[0]);
-
-    return SuffixMatch(lowered.mString, other.mString.c_str(), static_cast<uint32_t>(other.mString.size()));
+    return rzstring::EndsWith(*reinterpret_cast<const cRZString *>(this), text, length, caseSensitive != 0);
 }

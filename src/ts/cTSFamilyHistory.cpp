@@ -1,8 +1,10 @@
 ﻿#include "ts/cTSFamilyHistory.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
-#include "misc/UtilitiesC.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZVariant.h"
+#include "rz/cRZVariant.h"
 
 #include <cstdio>
 #include <cstring>
@@ -11,24 +13,11 @@
 
 namespace {
 
-// The serialization streams (cIGZIStream / cIGZOStream) by slot: 5 byte, 6 16-bit, 8 32-bit signed, 9 32-bit unsigned,
-// 15 string, 18 error state, 19 set metadata, 20 get metadata. Reads take a pointer, writes the value.
-template <typename R, typename... A> R StreamCall(void *stream, unsigned slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(stream, slot)(stream, args...);
-}
-
-uint8_t StreamFailed(void *stream)
-{
-    return StreamCall<uint8_t>(stream, 18);
-}
-
 // The version a stream was given through its metadata: slot 20's object, slot 78 of that returns a pointer to it.
-uint32_t StreamVersion(void *stream)
+uint32_t StreamVersion(ifaces::cIGZIStream *stream)
 {
-    void *metadata = StreamCall<void *>(stream, 20);
-    const uint32_t *version = VirtualCall<const uint32_t *(__thiscall *)(void *), 78>(metadata);
-    return *version;
+    auto *metadata = static_cast<ifaces::cIGZVariant *>(stream->GetMetadata());
+    return *metadata->AsUint32Ref();
 }
 
 } // namespace
@@ -37,7 +26,7 @@ uint32_t StreamVersion(void *stream)
 
 FamilyHistoryText::FamilyHistoryText(const cRZString &from)
 {
-    new (&value) cRZString{GameAddress<void>(cRZString::kVTable), std::string(from.mString.data(), from.mString.size()), 0};
+    new (&value) cRZString(from);
 }
 
 FamilyHistoryText &FamilyHistoryText::operator=(const FamilyHistoryText &other)
@@ -48,14 +37,16 @@ FamilyHistoryText &FamilyHistoryText::operator=(const FamilyHistoryText &other)
 
 FamilyHistoryText::~FamilyHistoryText()
 {
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), 33>(&value, 0);
+    cRZString *str = &value;
+    str->~cRZString();
 }
 
 // ---- FamilyHistoryEntry ----
 
 FamilyHistoryEntry::FamilyHistoryEntry()
-    : words{}, value10(0), value14(0), word18(0), word1A(0), values1C{}, value34(0), value38(0), word3C(0), word3E(0),
-      flag40(0), flag41(0), flag42(0), pad43(0), texts(), word50(0), pad52(0)
+    : words{}, objectsValue(0), architectureValue(0), houseSquareFeet(0), houseSize(0), budgetValues{}, archSpend(0),
+      funds(0), maxAspirationScore(0), minAspirationScore(0), agingTurnedOn(0), freeWillTurnedOn(0),
+      onCommunityLot(0), padAfterFlags(0), texts(), friendCount(0), padEnd(0)
 {
 }
 
@@ -67,95 +58,95 @@ FamilyHistoryEntry::FamilyHistoryEntry(const FamilyHistoryEntry &other) : Family
 FamilyHistoryEntry &FamilyHistoryEntry::operator=(const FamilyHistoryEntry &other)
 {
     for (int i = 0; i < 8; ++i) words[i] = other.words[i];
-    value10 = other.value10;
-    value14 = other.value14;
-    word18 = other.word18;
-    word1A = other.word1A;
-    for (int i = 0; i < 6; ++i) values1C[i] = other.values1C[i];
-    value34 = other.value34;
-    value38 = other.value38;
-    word50 = other.word50;
-    word3C = other.word3C;
-    word3E = other.word3E;
-    flag40 = other.flag40;
-    flag41 = other.flag41;
-    flag42 = other.flag42;
+    objectsValue = other.objectsValue;
+    architectureValue = other.architectureValue;
+    houseSquareFeet = other.houseSquareFeet;
+    houseSize = other.houseSize;
+    for (int i = 0; i < 6; ++i) budgetValues[i] = other.budgetValues[i];
+    archSpend = other.archSpend;
+    funds = other.funds;
+    friendCount = other.friendCount;
+    maxAspirationScore = other.maxAspirationScore;
+    minAspirationScore = other.minAspirationScore;
+    agingTurnedOn = other.agingTurnedOn;
+    freeWillTurnedOn = other.freeWillTurnedOn;
+    onCommunityLot = other.onCommunityLot;
     if (&texts != &other.texts) texts.assign(other.texts.begin(), other.texts.end());
     return *this;
 }
 
-uint8_t FamilyHistoryEntry::Read(void *stream)
+uint8_t FamilyHistoryEntry::Read(ifaces::cIGZIStream *stream)
 {
     const uint32_t version = StreamVersion(stream);
-    for (auto &word : words) StreamCall<uint8_t>(stream, 6, &word);
+    for (auto &word : words) stream->GetSint16(&word);
     // A failed 16-bit read leaves the scratch word as it was (a stack word in the original).
     int16_t scratch = 0;
     if (version < 0x29) {
-        StreamCall<uint8_t>(stream, 6, &scratch);
-        value10 = scratch;
-        StreamCall<uint8_t>(stream, 6, &scratch);
-        value14 = scratch;
+        stream->GetSint16(&scratch);
+        objectsValue = scratch;
+        stream->GetSint16(&scratch);
+        architectureValue = scratch;
     } else {
-        StreamCall<uint8_t>(stream, 8, &value10);
-        StreamCall<uint8_t>(stream, 8, &value14);
+        stream->GetSint32(&objectsValue);
+        stream->GetSint32(&architectureValue);
     }
-    StreamCall<uint8_t>(stream, 6, &word18);
-    StreamCall<uint8_t>(stream, 6, &word1A);
-    uint32_t unused = 0; // five retired 16-bit fields
-    for (int i = 0; i < 5; ++i) StreamCall<uint8_t>(stream, 6, &unused);
+    stream->GetSint16(&houseSquareFeet);
+    stream->GetSint16(&houseSize);
+    int16_t unused = 0; // five retired 16-bit fields
+    for (int i = 0; i < 5; ++i) stream->GetSint16(&unused);
     if (version == 0) {
-        for (auto &value : values1C) {
-            StreamCall<uint8_t>(stream, 6, &scratch);
+        for (auto &value : budgetValues) {
+            stream->GetSint16(&scratch);
             value = scratch;
         }
     } else {
-        for (auto &value : values1C) StreamCall<uint8_t>(stream, 8, &value);
+        for (auto &value : budgetValues) stream->GetSint32(&value);
     }
-    StreamCall<uint8_t>(stream, 8, &value34);
-    StreamCall<uint8_t>(stream, 8, &value38);
-    StreamCall<uint8_t>(stream, 6, &word50);
+    stream->GetSint32(&archSpend);
+    stream->GetSint32(&funds);
+    stream->GetSint16(&friendCount);
     if (version > 0x4d) {
-        StreamCall<uint8_t>(stream, 6, &word3C);
-        StreamCall<uint8_t>(stream, 6, &word3E);
+        stream->GetSint16(&maxAspirationScore);
+        stream->GetSint16(&minAspirationScore);
         uint8_t a = 0, b = 0, c = 0;
-        StreamCall<uint8_t>(stream, 5, &a);
-        flag40 = a != 0;
-        StreamCall<uint8_t>(stream, 5, &b);
-        flag41 = b != 0;
-        StreamCall<uint8_t>(stream, 5, &c);
-        flag42 = c != 0;
+        stream->GetUint8(&a);
+        agingTurnedOn = a != 0;
+        stream->GetUint8(&b);
+        freeWillTurnedOn = b != 0;
+        stream->GetUint8(&c);
+        onCommunityLot = c != 0;
         texts.clear();
         uint32_t count = 0;
-        StreamCall<uint8_t>(stream, 9, &count);
+        stream->GetUint32(&count);
         for (uint32_t i = 0; i < count; ++i) {
-            cRZString text{GameAddress<void>(cRZString::kVTable), std::string(), 0};
-            StreamCall<uint8_t>(stream, 15, &text);
+            cRZString text;
+            stream->GetGZStr(&text);
             texts.push_back(FamilyHistoryText(text));
         }
     }
-    return StreamFailed(stream) == 0;
+    return stream->GetError() == 0;
 }
 
-uint8_t FamilyHistoryEntry::Write(void *stream) const
+uint8_t FamilyHistoryEntry::Write(ifaces::cIGZOStream *stream) const
 {
-    for (int16_t word : words) StreamCall<uint8_t>(stream, 6, word);
-    StreamCall<uint8_t>(stream, 8, value10);
-    StreamCall<uint8_t>(stream, 8, value14);
-    StreamCall<uint8_t>(stream, 6, word18);
-    StreamCall<uint8_t>(stream, 6, word1A);
-    for (int i = 0; i < 5; ++i) StreamCall<uint8_t>(stream, 6, int16_t(0));
-    for (int32_t value : values1C) StreamCall<uint8_t>(stream, 8, value);
-    StreamCall<uint8_t>(stream, 8, value34);
-    StreamCall<uint8_t>(stream, 8, value38);
-    StreamCall<uint8_t>(stream, 6, word50);
-    StreamCall<uint8_t>(stream, 6, word3C);
-    StreamCall<uint8_t>(stream, 6, word3E);
-    StreamCall<uint8_t>(stream, 5, uint8_t(flag40 != 0));
-    StreamCall<uint8_t>(stream, 5, uint8_t(flag41 != 0));
-    StreamCall<uint8_t>(stream, 5, uint8_t(flag42 != 0));
-    StreamCall<uint8_t>(stream, 9, uint32_t(texts.size()));
-    for (const auto &text : texts) StreamCall<uint8_t>(stream, 15, &text.value);
-    return StreamFailed(stream) == 0;
+    for (int16_t word : words) stream->SetSint16(word);
+    stream->SetSint32(objectsValue);
+    stream->SetSint32(architectureValue);
+    stream->SetSint16(houseSquareFeet);
+    stream->SetSint16(houseSize);
+    for (int i = 0; i < 5; ++i) stream->SetSint16(0);
+    for (int32_t value : budgetValues) stream->SetSint32(value);
+    stream->SetSint32(archSpend);
+    stream->SetSint32(funds);
+    stream->SetSint16(friendCount);
+    stream->SetSint16(maxAspirationScore);
+    stream->SetSint16(minAspirationScore);
+    stream->SetUint8(uint8_t(agingTurnedOn != 0));
+    stream->SetUint8(uint8_t(freeWillTurnedOn != 0));
+    stream->SetUint8(uint8_t(onCommunityLot != 0));
+    stream->SetUint32(uint32_t(texts.size()));
+    for (const auto &text : texts) stream->SetGZStr(const_cast<cRZString *>(&text.value));
+    return stream->GetError() == 0;
 }
 
 // ---- cTSFamilyHistory ----
@@ -228,19 +219,19 @@ void cTSFamilyHistory::WriteText(cIGZString *path)
         } else {
             const FamilyHistoryEntry &entry = mEntries[row];
             for (int16_t word : entry.words) sPrint(file, "%d\t", int(word));
-            sPrint(file, "%d\t", entry.value10);
-            sPrint(file, "%d\t", entry.value14);
-            sPrint(file, "%d\t", int(entry.word18));
-            sPrint(file, "%d\t", int(entry.word1A));
-            for (int32_t value : entry.values1C) sPrint(file, "%d\t", value);
-            sPrint(file, "%d\t", entry.value34);
-            sPrint(file, "%d\t", entry.value38);
-            sPrint(file, "%d\t", int(entry.word50));
-            sPrint(file, "%d\t", int(entry.word3C));
-            sPrint(file, "%d\t", int(entry.word3E));
-            sPrint(file, "%d\t", unsigned(entry.flag40));
-            sPrint(file, "%d\t", unsigned(entry.flag41));
-            sPrint(file, "%d\t", unsigned(entry.flag42));
+            sPrint(file, "%d\t", entry.objectsValue);
+            sPrint(file, "%d\t", entry.architectureValue);
+            sPrint(file, "%d\t", int(entry.houseSquareFeet));
+            sPrint(file, "%d\t", int(entry.houseSize));
+            for (int32_t value : entry.budgetValues) sPrint(file, "%d\t", value);
+            sPrint(file, "%d\t", entry.archSpend);
+            sPrint(file, "%d\t", entry.funds);
+            sPrint(file, "%d\t", int(entry.friendCount));
+            sPrint(file, "%d\t", int(entry.maxAspirationScore));
+            sPrint(file, "%d\t", int(entry.minAspirationScore));
+            sPrint(file, "%d\t", unsigned(entry.agingTurnedOn));
+            sPrint(file, "%d\t", unsigned(entry.freeWillTurnedOn));
+            sPrint(file, "%d\t", unsigned(entry.onCommunityLot));
             std::string texts;
             for (const FamilyHistoryText &text : entry.texts) texts.append(text.value.mString + ". ");
             sPrint(file, "%s\t", texts.c_str());
@@ -250,44 +241,40 @@ void cTSFamilyHistory::WriteText(cIGZString *path)
     sClose(file);
 }
 
-bool cTSFamilyHistory::Write(ifaces::cIGZOStream *out)
+bool cTSFamilyHistory::Write(ifaces::cIGZOStream *stream)
 {
-    void *stream = out;
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(kVersion);
-    StreamCall<void>(stream, 19, metadata);
+    auto *metadata = new cRZVariant(uint32_t(kVersion));
+    stream->SetMetadata(metadata);
     const uint32_t classId = GetGZCLSID();
-    StreamCall<uint8_t>(stream, 9, classId);
-    StreamCall<uint8_t>(stream, 9, kVersion);
-    StreamCall<uint8_t>(stream, 9, uint32_t(0));
-    StreamCall<uint8_t>(stream, 5, uint8_t(0));
+    stream->SetUint32(classId);
+    stream->SetUint32(kVersion);
+    stream->SetUint32(0);
+    stream->SetUint8(0);
     const uint32_t count = uint32_t(mEntries.size());
-    StreamCall<uint8_t>(stream, 9, count);
+    stream->SetUint32(count);
     for (uint32_t i = 0; i < count; ++i) mEntries[i].Write(stream);
-    return StreamFailed(stream) == 0;
+    return stream->GetError() == 0;
 }
 
-bool cTSFamilyHistory::Read(ifaces::cIGZIStream *in)
+bool cTSFamilyHistory::Read(ifaces::cIGZIStream *stream)
 {
-    void *stream = in;
     // Failed reads leave these as they were (stack words in the original): they start at zero.
     uint32_t classId = 0, version = 0, spare = 0, count = 0;
     uint8_t unusedFlag = 0;
-    StreamCall<uint8_t>(stream, 9, &classId);
-    StreamCall<uint8_t>(stream, 9, &version);
-    StreamCall<uint8_t>(stream, 9, &spare);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(version);
-    StreamCall<void>(stream, 19, metadata);
-    StreamCall<uint8_t>(stream, 5, &unusedFlag);
-    StreamCall<uint8_t>(stream, 9, &count);
+    stream->GetUint32(&classId);
+    stream->GetUint32(&version);
+    stream->GetUint32(&spare);
+    auto *metadata = new cRZVariant(uint32_t(version));
+    stream->SetMetadata(metadata);
+    stream->GetUint8(&unusedFlag);
+    stream->GetUint32(&count);
     mEntries.clear();
     {
         const FamilyHistoryEntry blank;
         mEntries.insert(mEntries.begin(), count, blank);
     }
     for (uint32_t i = 0; i < count; ++i) mEntries[i].Read(stream);
-    return StreamFailed(stream) == 0;
+    return stream->GetError() == 0;
 }
 
 uint32_t cTSFamilyHistory::GetGZCLSID()

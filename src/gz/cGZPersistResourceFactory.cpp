@@ -1,53 +1,30 @@
 #include "gz/cGZPersistResourceFactory.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistResource.h"
+#include "ifaces/cIGZPersistDBSerialRecord.h"
+#include "ifaces/cRZCriticalSection.h"
 
 #include <new>
 
 namespace {
 
-using LockFn = int32_t(__thiscall *)(void *);
-using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using KeyFn = const uint32_t *(__thiscall *)(void *);
-using SetKeyFn = void(__thiscall *)(void *, const void *);
-using CreateFn = bool(__thiscall *)(void *, uint32_t, uint32_t, void **);
-using Create5Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t);
-using IoFn = bool(__thiscall *)(void *, void *, void *);
-
-void Lock(cRZCriticalSection *lock) { VirtualCall<LockFn, 1>(lock); }
-void Unlock(cRZCriticalSection *lock) { VirtualCall<LockFn, 2>(lock); }
+// The lock is called through its vtable, as the original does.
+void Lock(cRZCriticalSection &lock) { As<ifaces::cRZCriticalSection>(&lock)->Lock(); }
+void Unlock(cRZCriticalSection &lock) { As<ifaces::cRZCriticalSection>(&lock)->Unlock(); }
 
 } // namespace
 
-cGZPersistResourceFactory *cGZPersistResourceFactory::Construct()
-{
-    mVTable = GameAddress(kVTable);
-    mRefCount = 0;
-    mLock.Construct();
-    return this;
-}
+cGZPersistResourceFactory::cGZPersistResourceFactory() : mRefCount(0) {}
 
-void cGZPersistResourceFactory::Destruct()
-{
-    mVTable = GameAddress(kVTable);
-    mLock.Destruct();
-}
+cGZPersistResourceFactory::~cGZPersistResourceFactory() = default;
 
-cGZPersistResourceFactory *cGZPersistResourceFactory::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
-bool cGZPersistResourceFactory::QueryInterface(uint32_t riid, void **ppvObj)
+bool cGZPersistResourceFactory::QueryInterface(uint32_t riid, void **out)
 {
     if (riid == kIdFactory || riid == 1) {
-        *ppvObj = this;
-        VirtualCall<AddRefFn, 1>(this);
+        *out = this;
+        AddRef();
         return true;
     }
     return false;
@@ -55,80 +32,140 @@ bool cGZPersistResourceFactory::QueryInterface(uint32_t riid, void **ppvObj)
 
 uint32_t cGZPersistResourceFactory::AddRef()
 {
-    Lock(&mLock);
-    uint32_t count = mRefCount + 1;
-    mRefCount = count;
-    Unlock(&mLock);
+    Lock(mLock);
+    const uint32_t count = ++mRefCount;
+    Unlock(mLock);
     return count;
 }
 
 uint32_t cGZPersistResourceFactory::Release()
 {
-    Lock(&mLock);
-    uint32_t count = mRefCount;
-    if (count <= 1) {
-        Unlock(&mLock);
-        // Through the vtable, slot 7 (deleting destructor), flags 1.
-        VirtualCall<void *(__thiscall *)(void *, uint32_t), 7>(this, 1);
+    Lock(mLock);
+    if (mRefCount <= 1) {
+        Unlock(mLock);
+        delete this;
         return 0;
     }
-    --count;
-    mRefCount = count;
-    Unlock(&mLock);
+    const uint32_t count = --mRefCount;
+    Unlock(mLock);
     return count;
 }
 
-bool cGZPersistResourceFactory::CreateInstance(void *record, uint32_t riid, void **ppvObj, uint32_t arg4, uint32_t arg5)
+bool cGZPersistResourceFactory::CreateInstance(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out, uint32_t a4,
+                                               uint32_t a5)
 {
-    Lock(&mLock);
-    void *created = this; // the original's local is an uninitialised stack slot that holds `this`
-    bool ok;
-    const uint32_t *key = VirtualCall<KeyFn, 3>(record);
-    if (arg4 == 0 && arg5 == 0)
-        ok = VirtualCall<CreateFn, kCreateSlot>(this, *key, kIdResourceIface, &created);
-    else
-        ok = VirtualCall<Create5Fn, 4>(this, *key, kIdResourceIface, &created, arg4, arg5);
+    Lock(mLock);
+    void *created = nullptr;
+    const auto *const source = As<const ::cIGZPersistDBRecord>(record);
+    const uint32_t type = source->GetKey().type;
+    bool ok = a4 == 0 && a5 == 0 ? CreateResource(type, kIdResourceIface, &created)
+                                 : CreateInstanceByType(type, kIdResourceIface, &created, a4, a5);
     if (ok) {
-        auto setKey = VirtualSlot<SetKeyFn>(created, 4); // read before the key getter runs, as the original does
-        key = VirtualCall<KeyFn, 3>(record);
-        setKey(created, key);
-        if (VirtualCall<IoFn, 5>(this, created, record))
-            ok = VirtualCall<QueryFn, 0>(created, riid, ppvObj);
-        else
-            ok = false;
-        VirtualCall<ReleaseFn, 2>(created);
+        auto *const resource = static_cast<cIGZPersistResource *>(created);
+        resource->SetKey(source->GetKey());
+        ok = Read(resource, As<cIGZUnknown>(record)) && resource->QueryInterface(riid, out);
+        resource->Release();
     }
-    Unlock(&mLock);
+    Unlock(mLock);
     return ok;
 }
 
-bool cGZPersistResourceFactory::CreateInstance2(uint32_t typeId, uint32_t riid, void **ppvObj, uint32_t, uint32_t)
+bool cGZPersistResourceFactory::CreateInstanceByType(uint32_t type, uint32_t riid, void **out, uint32_t, uint32_t)
 {
-    return VirtualCall<CreateFn, kCreateSlot>(this, typeId, riid, ppvObj);
+    return CreateResource(type, riid, out);
 }
 
-bool cGZPersistResourceFactory::Read(void *resource, void *record)
+bool cGZPersistResourceFactory::Read(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    Lock(&mLock);
-    void *serial = this; // uninitialised stack slot in the original: holds `this`
+    Lock(mLock);
+    void *serial = nullptr;
     bool ok = false;
-    if (VirtualCall<QueryFn, 0>(record, kIdSerialRecord, &serial)) {
-        ok = VirtualCall<IoFn, kReadRecordSlot>(this, resource, serial);
-        VirtualCall<ReleaseFn, 2>(serial);
+    if (record->QueryInterface(kIdSerialRecord, &serial)) {
+        auto *const stream = static_cast<ifaces::cIGZPersistDBSerialRecord *>(serial);
+        ok = ReadRecord(resource, stream);
+        stream->Release();
     }
-    Unlock(&mLock);
+    Unlock(mLock);
     return ok;
 }
 
-bool cGZPersistResourceFactory::Write(void *resource, void *record)
+bool cGZPersistResourceFactory::Write(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    Lock(&mLock);
-    void *serial = this;
+    Lock(mLock);
+    void *serial = nullptr;
     bool ok = false;
-    if (VirtualCall<QueryFn, 0>(record, kIdSerialRecord, &serial)) {
-        ok = VirtualCall<IoFn, kWriteRecordSlot>(this, resource, serial);
-        VirtualCall<ReleaseFn, 2>(serial);
+    if (record->QueryInterface(kIdSerialRecord, &serial)) {
+        auto *const stream = static_cast<ifaces::cIGZPersistDBSerialRecord *>(serial);
+        ok = WriteRecord(resource, stream);
+        stream->Release();
     }
-    Unlock(&mLock);
+    Unlock(mLock);
     return ok;
+}
+
+bool cGZPersistResourceFactory::CreateInstance3(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out)
+{
+    return CreateInstance(record, riid, out, 0, 0);
+}
+
+bool cGZPersistResourceFactory::CreateResource(uint32_t, uint32_t, void **) { return false; }
+bool cGZPersistResourceFactory::ReadRecord(cIGZUnknown *, ifaces::cIGZPersistDBSerialRecord *) { return false; }
+bool cGZPersistResourceFactory::WriteRecord(cIGZUnknown *, ifaces::cIGZPersistDBSerialRecord *) { return false; }
+
+// ---- the RVA hooks' entry points ----
+
+using Adapters = cGZPersistResourceFactoryAdapters;
+
+Adapters::Self *__fastcall Adapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cGZPersistResourceFactory;
+}
+
+void __fastcall Adapters::Destruct(Self *self, void *)
+{
+    self->cGZPersistResourceFactory::~cGZPersistResourceFactory();
+}
+
+Adapters::Self *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->cGZPersistResourceFactory::~cGZPersistResourceFactory();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}
+
+bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::QueryInterface(riid, out);
+}
+
+uint32_t __fastcall Adapters::AddRef(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::AddRef();
+}
+
+uint32_t __fastcall Adapters::Release(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::Release();
+}
+
+bool __fastcall Adapters::CreateInstance(Self *self, void *, ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out,
+                                         uint32_t a4, uint32_t a5)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::CreateInstance(record, riid, out, a4, a5);
+}
+
+bool __fastcall Adapters::CreateInstanceByType(Self *self, void *, uint32_t type, uint32_t riid, void **out, uint32_t a4,
+                                               uint32_t a5)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::CreateInstanceByType(type, riid, out, a4, a5);
+}
+
+bool __fastcall Adapters::Read(Self *self, void *, cIGZUnknown *resource, cIGZUnknown *record)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::Read(resource, record);
+}
+
+bool __fastcall Adapters::Write(Self *self, void *, cIGZUnknown *resource, cIGZUnknown *record)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistResourceFactory::Write(resource, record);
 }

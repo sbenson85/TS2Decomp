@@ -25,6 +25,12 @@ struct KindedTile {
     int32_t kind;
     int32_t tile[3];
     KindedTile *__thiscall Set(const int32_t *tile3); // 0x7dde80 (ret 4): kind = 0, the tile copied; returns this
+    // 0x7dede0 (ret 4): the tile's edge for the current kind as a wall segment {x0, y0, level, x1, y1, level}: kinds 0-3 are the
+    // four sides and 4, 5 the two diagonals (unit offsets from the tile corner, the level word copied raw to both ends).
+    // Returns out.
+    float *__thiscall Edge(float *out) const;
+    bool __thiscall AtEnd() const;      // 0x7de310: kind == 6, every edge has been visited
+    KindedTile *__thiscall Advance();   // 0x7ddea0: ++kind; returns this
 };
 
 // ---- tile bytes and fixed values ----
@@ -95,7 +101,7 @@ float *__cdecl TileCentreOnGround(float *out, const int32_t *tile);
 float *__cdecl PositionToTileCentre(float *out, const float *position);
 // 0x7dddc0: out = (in.x, in.y, GroundHeightAt(in)).
 float *__cdecl WithGroundHeight(float *out, const float *in);
-// 0x7ddd30: out = (in.x, in.y, <0x7e2cc0 of in>), the third a callee's result (an original here).
+// 0x7ddd30: out = (in.x, in.y, worldheights::NearestGroundLevel(in)); in holds float bits.
 int32_t *__cdecl WithTileValue(int32_t *out, const int32_t *in);
 
 // ---- quadrant bytes ----
@@ -112,5 +118,17 @@ uint8_t __cdecl CompassToQuadrant(const uint32_t *compass);
 // 0x7dd250: the tile and quadrant reached from `tile` by a turn/step code (0 and 1: stepping the sides and rotating, larger:
 // the neighbour in a direction). Returns out.
 TileQuadrant *__cdecl StepQuadrantTile(TileQuadrant *out, const TileQuadrant *tile, uint32_t step);
+
+// ---- heights and lines ----
+// 0x7e0fd0: the height at a position, bilinear between the four tile corners around it (x and y floored the compiler's
+// way; the corners (x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1) on the position's level). The corner equal to `corner`
+// takes `cornerHeight`, the others the world DB's elevation (slot 62). The world DB is not checked for null.
+float __cdecl HeightAtPosition(const int32_t *corner, float cornerHeight, const nTSWorld::WorldPoint *position);
+// 0x7f1ec0: the 2D cross product a.x * b.y - a.y * b.x (x87, returned unrounded).
+double __cdecl Cross2D(const float *a, const float *b);
+// 0x7f2510: whether the wall segment {x0, y0, level, x1, y1, level} and the path from `from` to `to` cross: the line
+// through `from` along `direction` puts the segment's ends on opposite sides (or both on it), and the segment's line puts
+// `from` and `to` on opposite sides (or both on it). Each cross product is stored as a float before its sign is taken.
+bool __cdecl SegmentCrossesPath(const float *segment, const float *from, const float *to, const float *direction);
 
 } // namespace worldmath

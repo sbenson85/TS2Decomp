@@ -81,7 +81,7 @@ public:
     uint32_t GetTick() override;                                                         // 0x8c0720
     void GetHardwareCacheUsage(uint32_t *count, uint32_t *bytes) override;               // 0x8c0730
     void GetTransientBufferUsage(uint32_t *count, uint32_t *ready, uint32_t *bytes) override; // 0x8c07e0
-    bool vf18(uint32_t, uint32_t) override;                                                               // 0x8c08c0: false
+    bool UnidentifiedSlot18(uint32_t *total, uint32_t *totalBytes) override; // 0x8c08c0: false
     void SetFlag(bool value) override;                                                   // 0x8c08d0
     bool GetFlag() override;                                                             // 0x8c08e0
 
@@ -109,16 +109,8 @@ public:
         float weight;
     };
 
-    // The lock as a member (the game's cRZCriticalSection, constructed and destroyed with the service).
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
-
     std::list<FactoryRef> mFactories;                 // +0x20 (head, size)
-    OwnedLock mLock;                                  // +0x28 the caches and buffers
+    cRZCriticalSection mLock;                                  // +0x28 the caches and buffers
     std::vector<cIGZBufferHardwareCache *> mCaches;   // +0x30 (uncounted)
     uint32_t mTick;                                   // +0x3c OnTick's count
     std::vector<WatchedBuffer> mWatched;              // +0x40 (uncounted)

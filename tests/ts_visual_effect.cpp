@@ -136,7 +136,7 @@ struct Obj {
     uint32_t qiWeird;   // QueryInterface's answer is the opposite of what it did
     Obj *qiCam;         // what QueryInterface gives for the camera interface (null: nothing)
     Str *qiStr;         // ... and for the string interface
-    float world[7], worldAlt[7]; // slot 54: written to the argument / the array it returns
+    float world[7];              // slot 54: returned by value in the caller's cRigidTransform buffer
     float rigid[7], rigidAlt[7]; // slot 140
     uint8_t matrixObject[0x74 + 64]; // slot 139: the object whose 4x4 matrix is at +0x74
 };
@@ -146,7 +146,7 @@ struct Owner {
     uint32_t pad[7];
     uint32_t effects[3]; // +0x30: the effect table (a vector)
     uint32_t tables[3];  // +0x3c: the description tables (a vector)
-    float params[4];     // GetParams' block: the progress at +0xc
+    EffectsParameters params;     // GetParams' block: the progress at +0xc
     Obj *camera;
 };
 static_assert(offsetof(Owner, effects) == 0x30 && offsetof(Owner, tables) == 0x3c);
@@ -262,9 +262,10 @@ void *gChildVT[14];
 // The sound service and the sound object (slots called through our Start).
 void __fastcall SvcSlot4(Snd *s, void *, void *object, uint32_t b)
 {
-    const auto *m = static_cast<const cRZMessage2Standard *>(object);
-    Ev({evSound | 4, s->id, b, m->GetId(), m->HasValue0(), m->GetValue0(), m->HasValue1(), m->GetValue1(), m->HasValue2(), m->HasValue3(),
-        m->HasPtr20(), m->HasPtr24(), m->HasExtra()});
+    using M = cRZMessage2Standard;
+    auto *const m = static_cast<M *>(object); // read through its members, qualified (either side's table)
+    Ev({evSound | 4, s->id, b, m->M::GetType(), m->M::HasData1(), m->M::GetData1(), m->M::HasData2(), m->M::GetData2(),
+        m->M::HasData3(), m->M::HasData4(), m->M::HasString(), m->M::HasIGZUnknown(), m->M::HasExtra()});
     ++gHit[hSoundService];
 }
 void __fastcall SndBad(Snd *s, void *) { Ev({evBad, s->id}); }
@@ -295,7 +296,10 @@ float *__fastcall ObjWorld(Obj *o, void *, float *out)
 {
     Ev({evObj | 54, o->id});
     std::memcpy(out, o->world, sizeof(o->world));
-    return o->worldAlt;
+    // Narrowed (lane 261213za): slot 54 (cICompositionTreeNode::GetWorldTransform, SGNodeInterfaces.h:229) returns
+    // cRigidTransform by value, so every real implementation (e.g. 0xa3a730: `mov eax, [esp+4]; ret 4`) returns `out`.
+    // Returning a separate `worldAlt` buffer is unreachable under the MSVC struct-return ABI.
+    return out;
 }
 float *__fastcall ObjRigid(Obj *o, void *, float *out, int zero)
 {
@@ -340,10 +344,10 @@ uint32_t __fastcall StrBad(Str *s, void *)
 void *gStrVT[16];
 
 // The owner (the effect manager): GetParams (slot 21) and GetCamera (slot 43).
-void *__fastcall OwnerGetParams(Owner *o, void *)
+EffectsParameters *__fastcall OwnerGetParams(Owner *o, void *)
 {
     Ev({evOwnerGet | 21, o->base.id});
-    return o->params;
+    return &o->params;
 }
 Obj *__fastcall OwnerGetCamera(Owner *o, void *)
 {
@@ -405,7 +409,7 @@ struct World {
     Obj nodes[8];
     Str strs[3];
     Child children[6];
-    uint32_t description[16];
+    EffectEntry description;
     Manager manager;
     EffectsTransform transforms[2];
 };
@@ -479,17 +483,6 @@ void Place(Obj &n, std::mt19937 &r)
     };
     for (int i = 0; i < 3; ++i) n.world[i] = Value(r) * 2.0f;
     unit(n.world + 3);
-    std::memcpy(n.worldAlt, n.world, sizeof(n.world));
-    switch (r() % 4) {
-    case 1: n.worldAlt[0] += 0.5f; break;
-    case 2:
-        for (int i = 3; i < 7; ++i) n.worldAlt[i] = -n.worldAlt[i];
-        break;
-    case 3:
-        for (int i = 0; i < 7; ++i) n.worldAlt[i] = std::bit_cast<float>(std::bit_cast<uint32_t>(n.worldAlt[i]) + 1);
-        break;
-    default: break;
-    }
     for (int i = 0; i < 3; ++i) n.rigid[i] = Value(r) * 2.0f;
     if (r() % 4 == 0) n.rigid[0] = n.rigid[1] = n.rigid[2] = 0.0f; // at the origin: an aim from there has no sideways direction
     unit(n.rigid + 3);
@@ -510,7 +503,10 @@ void Reset(World &w, uint32_t seed)
 {
     FillTables();
     std::mt19937 r(seed * 977u + 1);
-    for (uint32_t &x : w.description) x = r();
+    w.description.mFlags = r();
+    w.description.mVariant = uint16_t(r());
+    for (uint32_t &word : w.description.mParams) word = r();
+    r.discard(9);
     gAnswers.seed(seed * 13u + 7);
     gEv.clear();
     gEv.reserve(1 << 20);
@@ -563,7 +559,7 @@ void Reset(World &w, uint32_t seed)
         o.tables[0] = uint32_t(reinterpret_cast<uintptr_t>(w.manager.tables[0]));
         o.tables[1] = uint32_t(reinterpret_cast<uintptr_t>(w.manager.tables[3 - 0]));
         o.tables[2] = o.tables[1];
-        for (float &p : o.params) p = Value(r);
+        o.params = {Value(r), Value(r), Value(r), Value(r)};
         o.camera = r() % 4 ? &w.nodes[r() % 8] : nullptr;
     }
     for (uint32_t i = 0; i < 6; ++i) w.children[i] = Child{gChildVT, 0x70 + i, 0, 0};
@@ -599,7 +595,7 @@ void PushObject(Blob &b, const uint8_t *o, const World &w)
     }
     for (int i = 11; i < 16; ++i) b.push_back(x[i]);
     // The description by its place in the world's block.
-    b.push_back(x[16] ? uint32_t(x[16] - uint32_t(reinterpret_cast<uintptr_t>(w.description))) : 0xffffffffu);
+    b.push_back(x[16] ? uint32_t(x[16] - uint32_t(reinterpret_cast<uintptr_t>(&w.description))) : 0xffffffffu);
     // The flags, parameters and the four placement blocks (A +0x50, B +0x88, C +0xc0, D +0xf8; each one's flags word without its
     // unused second byte).
     for (int i = 17; i < 76; ++i) b.push_back(i == 20 || i == 34 || i == 48 || i == 62 ? x[i] & ~0xff00u : x[i]);
@@ -762,11 +758,10 @@ void SetDescription(uint8_t *o, World &w, std::mt19937 &r, bool force)
         if (r() % oneIn == 0) flags |= bit;
     }
     if (r() % 10 == 0) flags = r();
-    w.description[0] = flags;
+    w.description.mFlags = flags;
     const float low = 0.75f * float(r() % 4);
-    w.description[5] = Word(low);
-    w.description[6] = Word(low + 0.5f + 0.75f * float(r() % 4));
-    x[16] = uint32_t(reinterpret_cast<uintptr_t>(w.description));
+    w.description.SetDistanceRange({low, low + 0.5f + 0.75f * float(r() % 4)});
+    x[16] = uint32_t(reinterpret_cast<uintptr_t>(&w.description));
 }
 
 uint32_t EventKind(std::mt19937 &r)
@@ -931,7 +926,7 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                     const uint32_t tweak = r() % 8;
                     Owner *ownerNow = x[99] ? reinterpret_cast<Owner *>(uintptr_t(x[99])) : nullptr;
                     if (x[16]) {
-                        const uint32_t dflags = w.description[0];
+                        const uint32_t dflags = w.description.mFlags;
                         const bool skipped = (dflags & 0x2000) && o[0x39] && o[0x3b];
                         if (tweak == 0) {
                             // A first column with no horizontal part: the flatten keeps the identity (its length is exactly 0).
@@ -961,7 +956,7 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                         }
                     }
                     if (x[16]) {
-                        const uint32_t flags = w.description[0];
+                        const uint32_t flags = w.description.mFlags;
                         const bool camera = reinterpret_cast<const Owner *>(uintptr_t(x[99]))->camera != nullptr;
                         if (o[0x39] && o[0x3b] && (flags & 0x2000)) {
                             ++gHit[hUpdFrozen];
@@ -1063,7 +1058,7 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                     if (!(x[17] & 2)) { // not hidden: the follow runs
                         ++gHit[hFollow];
                         if (!x[89]) ++gHit[hFolNoCamera];
-                        if (w.description[0] & 0x8007) ++gHit[hFolNeeds];
+                        if (w.description.mFlags & 0x8007) ++gHit[hFolNeeds];
                     }
                     CallSlot<void>(e4, 5, reinterpret_cast<void *>(uintptr_t(Word(t))), static_cast<void *>(counters));
                     b.push_back(uint32_t(counters[0]));
@@ -1098,7 +1093,7 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                     Place(w.nodes[r() % 8], r);
                     Owner &owner = w.owners[r() % 3];
                     owner.camera = r() % 5 ? &w.nodes[r() % 8] : nullptr;
-                    owner.params[3] = Value(r);
+                    owner.params.mDetailFraction = Value(r);
                     break;
                 }
                 case 36:
@@ -1139,13 +1134,13 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                 case 53: {
                     // 0xbe8de0: with an index or not, stopping or not, a message id or none, the description's bit 3 either way.
                     // Everything it changes goes back after: the walks read the owner's tables by the index, Update the rest.
-                    const uint32_t index = x[13], waiting = o[0x3c], message = x[18], value = x[19], flagWord = w.description[0];
+                    const uint32_t index = x[13], waiting = o[0x3c], message = x[18], value = x[19], flagWord = w.description.mFlags;
                     x[13] = r() % 4 ? r() % 3 : 0xffffffffu;
                     o[0x3c] = uint8_t(r() % 2);
                     x[18] = r() % 2 ? 0u : 0x1234u + r() % 8;
                     x[19] = r();
                     if (x[16] == 0) SetDescription(o, w, r, true);
-                    if (r() % 2) w.description[0] ^= 8;
+                    if (r() % 2) w.description.mFlags ^= 8;
                     // A child with bit 0 of its flags does not hold the effect up, running or not.
                     uint32_t childFlags[4] = {};
                     const uint32_t childCount = x[76] ? (x[77] - x[76]) / 0x54 : 0, childBuffer = x[76];
@@ -1163,7 +1158,7 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                     o[0x3c] = uint8_t(waiting);
                     x[18] = message;
                     x[19] = value;
-                    w.description[0] = flagWord;
+                    w.description.mFlags = flagWord;
                     break;
                 }
                 case 54: {
@@ -1173,15 +1168,15 @@ DIFF_TEST(VisualEffect_Slots, 0xbe9700)
                         owner->kind = r() % 5;
                         CallSlot<void>(e4, 0, static_cast<void *>(owner));
                     }
-                    const uint32_t saved[3] = {w.description[0], w.description[3], w.description[4]};
-                    w.description[0] = r() & 0x1000f;
-                    w.description[3] = r();
-                    w.description[4] = r();
-                    if (mode) reinterpret_cast<cTSVisualEffect *>(e)->Describe(reinterpret_cast<const EffectEntry *>(w.description));
-                    else ctx.Original<void(__thiscall *)(void *, void *)>(0xbe9670)(e, w.description);
-                    w.description[0] = saved[0];
-                    w.description[3] = saved[1];
-                    w.description[4] = saved[2];
+                    const uint32_t saved[3] = {w.description.mFlags, w.description.mParams[1], w.description.mParams[2]};
+                    w.description.mFlags = r() & 0x1000f;
+                    w.description.mParams[1] = r();
+                    w.description.mParams[2] = r();
+                    if (mode) reinterpret_cast<cTSVisualEffect *>(e)->Describe(&w.description);
+                    else ctx.Original<void(__thiscall *)(void *, void *)>(0xbe9670)(e, &w.description);
+                    w.description.mFlags = saved[0];
+                    w.description.mParams[1] = saved[1];
+                    w.description.mParams[2] = saved[2];
                     break;
                 }
                 case 52: {

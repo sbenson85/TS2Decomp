@@ -3,7 +3,8 @@
 //
 // The lot info is a zeroed 0xac-byte block with the game's five vtables and the base (+0x80) a recording fake; the app
 // singleton, persist system, current-lot cache, second-language cache and director (framework) are fakes too. The helpers
-// 0x55d500 / 0x55d4d0 (-> 0x54a290) run as original code on both sides against the app fake chain.
+// GetNeighborhoodInfoSlotValue (0x55d500) / LookupLotWeatherConstant (0x55d4d0 -> LookupObjectBconValue 0x54a290) run as
+// our verified implementations on our side and original code on the original side against the app fake chain.
 #include "ts_services_fixture.h"
 
 #include "rz/RZMemory.h"
@@ -185,8 +186,8 @@ uint32_t InfoSlot4(Obj *, uint32_t *a)
     LogKey(reinterpret_cast<const uint32_t *>(a[0]));
     return 0;
 }
-// 0x55d500's chain: app slot 6 -> X slot 15 -> Y slot 29(arg) ; 0x54a290's: app slot 24 -> Z slot 14 -> W slot 18 -> V slot 29
-// (a, iid, &out) -> U slot 9 (count), slot 11 (index) -> int16
+// GetNeighborhoodInfoSlotValue (0x55d500)'s chain: app slot 6 -> X slot 15 -> Y slot 29(arg) ;
+// LookupObjectBconValue (0x54a290)'s: app slot 24 -> Z slot 14 -> W slot 18 -> V slot 29 (a, iid, &out) -> U slot 9 (count), slot 11 (index) -> int16
 uint32_t VLookup(Obj *o, uint32_t *a)
 {
     if (!o->value[0]) return 0;
@@ -242,7 +243,7 @@ DIFF_TEST(LotInfoServices_GetOrCreateExtraInfo, 0x4c9970)
             g.Set(kPersistCell, &F(ePersist));
             g.Set(kSlot23Cache, rng() % 2 ? &F(eCurrent) : nullptr);
             gFrameworkIndex = eFramework;
-            if (rng() % 3 == 0) lot->mField84 = &F(eInfo);
+            if (rng() % 3 == 0) lot->mExtraInfo = &F(eInfo);
             void *out = nullptr;
             const uint8_t create = uint8_t(rng() % 3 ? 1 : 0);
             using Fn = uint8_t(__thiscall *)(void *, void **, uint32_t);
@@ -363,9 +364,10 @@ uint32_t RecordBlocks(Obj *o, uint32_t *a)
     vec[2] = block + total * 16;
     return 0;
 }
+// The notice is a placeholder of our own (DEVIATION(prose): 0xdccd58): that one is passed.
 uint32_t SettingsNotice(Obj *, uint32_t *a)
 {
-    LogCText(reinterpret_cast<const cRZString *>(a[0]));
+    Ev(reinterpret_cast<const cRZString *>(a[0])->mString.empty() ? 0u : 1u);
     return 0;
 }
 
@@ -404,7 +406,7 @@ DIFF_TEST(LotInfoServices_CreateNewLotInfo, 0x4ca7f0)
             F(nwPersist).Set(48, "dp", 0u, &PersistOthers);
             F(nwPersist).Set(53, 0, 0u);
             F(nwPersist).Set(38, "ppd", 0u);
-            F(nwPersist).Set(69, "pd-pp-", 1u, &PersistLoaded);
+            F(nwPersist).Set(69, "pd-dp-", 1u, &PersistLoaded);
             F(nwLots).value[0] = rng();
             F(nwLots).Set(68, 0, 0x100 + (rng() & 0xff));
             F(nwLots).Set(69, "pdd", 0u, &LotsHeading);

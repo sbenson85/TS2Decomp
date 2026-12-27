@@ -266,6 +266,30 @@ DIFF_TEST(StringKeyParser_Crc32, 0x9cbc3e)
     }
 }
 
+// Any bytes, zeros among them, from none to more than a locked object's key has.
+DIFF_TEST(StringKeyParser_Crc32OfBytes, 0x9cbc97)
+{
+    auto orig = Orig<uint32_t(__cdecl *)(const void *, uint32_t)>(ctx, 0x9cbc97);
+    const TableState built = Capture(ctx); // for the tests that follow
+    Gen g(4);
+    for (int i = 0; i < 5000; ++i) {
+        uint8_t bytes[0x60];
+        for (uint8_t &byte : bytes) byte = g.Below(4) == 0 ? uint8_t(0) : uint8_t(g.rng());
+        const uint32_t size = g.Below(4) == 0 ? 0x44 : g.Below(sizeof(bytes) + 1);
+        TableState start = StartState(ctx, g);
+        Restore(ctx, start);
+        uint32_t a = orig(bytes, size);
+        TableState sa = Capture(ctx);
+        Restore(ctx, start);
+        uint32_t b = StringKeyParser::Crc32OfBytes(bytes, size);
+        TableState sb = Capture(ctx);
+        ++ctx.cases;
+        if (a != b) ctx.Fail("Crc32OfBytes, %u bytes: original %08x, ours %08x", size, a, b);
+        if (!SameState(sa, sb)) ctx.Fail("Crc32OfBytes, %u bytes: table state differs", size);
+    }
+    Restore(ctx, built);
+}
+
 DIFF_TEST(StringKeyParser_ParseNumber, 0x1b10f3)
 {
     auto orig = Orig<uint32_t(__cdecl *)(const char *)>(ctx, 0x1b10f3);
@@ -362,6 +386,7 @@ DIFF_TEST(StringKeyParser_EnsureServiceObject, 0xae7300)
             ctx.Fail("EnsureServiceObject: calls differ (cached %d, result %x): original %zu, ours %zu", cached, gQueryResult, logA.size(), gLog.size());
     }
     SetServiceState(ctx, nullptr);
+    *ctx.image.At<void *>(kServiceGlobal) = nullptr; // the fake framework must not outlive the test (Family_ImportLotObjects crashed on it, 2026-12-01)
 }
 
 DIFF_TEST(StringKeyParser_CompareEntry, 0xae7460)
@@ -395,6 +420,23 @@ DIFF_TEST(cRZString_LowerCase, 0x1ad167)
         ++ctx.cases;
         if (a->mString != b->mString || a->mVTable != b->mVTable || a->mRefCount != b->mRefCount)
             ctx.Fail("LowerCase('%s'): original '%s', ours '%s'", Show(text).c_str(), Show(a->mString).c_str(), Show(b->mString).c_str());
+        delete a;
+        delete b;
+    }
+}
+
+DIFF_TEST(cRZString_UpperCase, 0x1ad17a)
+{
+    auto orig = Orig<void(__thiscall *)(void *)>(ctx, 0x1ad17a);
+    Gen g(12);
+    for (int i = 0; i < 20000; ++i) {
+        std::string text = g.Mixed(40);
+        cRZString *a = NewString(ctx, text), *b = NewString(ctx, text);
+        orig(a);
+        reinterpret_cast<cRZStringHelpers *>(b)->UpperCase();
+        ++ctx.cases;
+        if (a->mString != b->mString || a->mVTable != b->mVTable || a->mRefCount != b->mRefCount)
+            ctx.Fail("UpperCase('%s'): original '%s', ours '%s'", Show(text).c_str(), Show(a->mString).c_str(), Show(b->mString).c_str());
         delete a;
         delete b;
     }

@@ -1,10 +1,22 @@
 // nTSSG::cNHoodOccupantManager (lane GO): occupants coming and going, node flags and colours, the fade and the per-frame update.
 // Split from one file along these concerns; the shared helpers are in nTSSGNHoodOccupantManagerInternal.h.
+#include "compgeom/CompGeom.h"
+#include "gz/cIGZMessage2Standard.h"
+#include "gz/cVector4fEvent.h"
+#include "sg/cIDisplayList.h"
+#include "sg/cIViewerRefNode.h"
+#include "sg/cSceneManager.h"
+#include "ts/cITSEffectsExtension.h"
+#include "ts/cNHoodOccupantExtension.h"
 #include "sg/DetailObject.h"
 #include "std/StdInstances.h"
 #include "ts/nTSSGNHoodOccupantManager.h"
+#include <cstring>
 #include "ts/nTSSGNHoodOccupantManagerInternal.h"
+#include <cstring>
 #include "world/WorldTileMath.h"
+#include "ifaces/cITSNHoodOccupant.h"
+#include "ifaces/cITSSGSystem.h"
 
 namespace nTSSG {
 
@@ -12,52 +24,16 @@ using namespace occupant_detail;
 
 namespace {
 
-constexpr unsigned kSceneViewSlot = 18;     // scene: the object slot 11 works on (counted by the caller)
-
-// Scene nodes (the framework's group / shape nodes).
-constexpr unsigned kNodeEventSlot = 7;        // (event id, arg, event)
-constexpr unsigned kNextSiblingSlot = 38;     // on a child: the next one (the range's end after the last)
-
-constexpr unsigned kNodeHasFeatureSlot = 48;  // (4) -> bool
-
-constexpr unsigned kSetFlagsSlot = 78;        // (flags)
-constexpr unsigned kClearFlagsSlot = 80;      // (flags)
 constexpr uint32_t kNodeFeature = 4;
 constexpr uint32_t kColorEventId = 0x8c798726;
-constexpr uint32_t kColorEventVTable = 0xdb07d4; // nGZEvent::cVectorEvent<cVector<4, float>, ...>
-constexpr uint32_t kEventHeaderVTable = 0xd9ca58; // nGZEvent::cIEventHeader (what the event's destructor 0x154ba0 leaves)
 
-// The occupant's placement (occupant slot 3): slot 6 its position (three floats), slot 8 its footprint (x0, y0, x1, y1).
-constexpr unsigned kOccupantPlacementSlot = 3;
-
-constexpr unsigned kFootprintRectSlot = 8;
 constexpr int32_t kLayerCellSize = 640;
-
-// The colour event on the stack: the game's event vtable and the four floats. The destructor only puts the base's vtable
-// back (0x154ba0), which the original does on unwinding alone.
-struct ColorEvent {
-    const void *mVTable;
-    float mValue[4];
-    explicit ColorEvent(const float *rgba) : mVTable(GameAddress(kColorEventVTable))
-    {
-        for (int i = 0; i < 4; ++i) mValue[i] = rgba[i];
-    }
-    ColorEvent(const ColorEvent &) = delete;
-    ColorEvent &operator=(const ColorEvent &) = delete;
-    ~ColorEvent() { mVTable = GameAddress(kEventHeaderVTable); }
-};
 
 // An occupant's faces (QI), by the node builder that takes each.
 constexpr uint32_t kFloraFaceIid = 0x4bd0e45b;     // AddFloraOccupant 0x2a5ef0; its position gives the layer
 constexpr uint32_t kOccupantFaceBIid = 0xabd4c3f4; // 0x2a69b0
 constexpr uint32_t kOccupantFaceCIid = 0x6bd4d6ce; // 0x2a7130
 constexpr uint32_t kOtherFaceIid = 0x2c0c10c8;     // AddOtherOccupant 0x2a63a0
-constexpr unsigned kOccupantSetNodeSlot = 10;      // (node); RemoveOccupant clears it
-constexpr unsigned kNodeObjectSlot = 24;           // node: (id, out, 0), the out counted through its virtual base
-constexpr uint32_t kNodeObjectId = 0x0bb263d5;
-constexpr unsigned kNodeObjectDetachSlot = 8;      // that object: (0)
-
-constexpr unsigned kMergeListSlot = 6;             // a layer's merge node: (occupant, list) -> the occupant's props entries
 
 // The original's round-down of a float (x - 0.5 + 1.5 * 2^23, the mantissa read back; one up where that lands one short).
 int32_t RoundDown(float value)
@@ -67,42 +43,8 @@ int32_t RoundDown(float value)
     return static_cast<float>(result + 1) == value ? result + 1 : result;
 }
 
-// The camera service, cached in game global 0x10cc45c.
-constexpr uint32_t kCameraCache = 0x10cc45c;
-constexpr uint32_t kCameraIdA = 0x4a037ee3;
-constexpr uint32_t kCameraIdB = 0x49ff7d6f;
-constexpr unsigned kCameraContainsSlot = 69; // (point from 0x7ddd30) -> inside the bounds
-constexpr unsigned kCameraMinXSlot = 75;
-constexpr unsigned kCameraMinYSlot = 76;
-constexpr unsigned kCameraMaxXSlot = 77;
-constexpr unsigned kCameraMaxYSlot = 78;
-constexpr unsigned kViewPositionSlot = 140;  // (out vec3, 0)
-constexpr unsigned kShapeBoxSlot = 72;       // (out box: min xyz, max xyz)
-constexpr unsigned kDetailLevelSlot = 89;
-constexpr unsigned kDetailLimitSlot = 43;    // 0xaead80's object
+// The camera service (the world DB service), cached in game global 0x10cc45c.
 constexpr uint32_t kDetailIid = 0x1c585e30;
-
-struct Vec3 {
-    float x, y, z;
-};
-struct Box {
-    Vec3 min, max;
-};
-// 0x7ddd30's result: the position's x and y with the terrain height there (which the caller then drops).
-struct GroundPoint {
-    float x, y, z;
-};
-
-// The camera's bounds slots return through x87; the original stores each as a float.
-float CameraBound(void *camera, unsigned slot)
-{
-    switch (slot) {
-    case kCameraMinXSlot: return VirtualCall<float(__thiscall *)(void *), kCameraMinXSlot>(camera);
-    case kCameraMinYSlot: return VirtualCall<float(__thiscall *)(void *), kCameraMinYSlot>(camera);
-    case kCameraMaxXSlot: return VirtualCall<float(__thiscall *)(void *), kCameraMaxXSlot>(camera);
-    default: return VirtualCall<float(__thiscall *)(void *), kCameraMaxYSlot>(camera);
-    }
-}
 
 // The inlined float compare of the original: `value` within 32 units in the last place of 1.0 (the bits mapped to a
 // monotonic integer, the difference's high bits all equal).
@@ -118,44 +60,41 @@ bool NearlyOne(float value)
 
 // 0x2a5560 (cdecl, recursive): on the node, where its slot 48 answers for 4, the flags `clear` cleared (slot 80) and `set`
 // set (slot 78); then the same on each child (slot 42 gives the range, a child's slot 38 the next).
-void __cdecl cNHoodOccupantManager::ChangeNodeFlags(void *node, uint32_t set, uint32_t clear)
+void __cdecl cNHoodOccupantManager::ChangeNodeFlags(nGZSceneGraph::cIRenderableNode *renderable, uint32_t set, uint32_t clear)
 {
-    if (VirtualCall<bool(__thiscall *)(void *, uint32_t), kNodeHasFeatureSlot>(node, kNodeFeature)) {
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kClearFlagsSlot>(node, clear);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kSetFlagsSlot>(node, set);
+    if (renderable->TestFlag(kNodeFeature)) {
+        renderable->RemoveLayerBits(clear);
+        renderable->AddLayerBits(set);
     }
-    NodeChildren children;
-    VirtualCall<NodeChildren *(__thiscall *)(void *, NodeChildren *), kChildrenSlot>(node, &children);
-    for (void *child = children.mFirst; child != children.mEnd;
-         child = VirtualCall<void *(__thiscall *)(void *), kNextSiblingSlot>(child))
-        ChangeNodeFlags(child, set, clear);
+    const nGZSceneGraph::cChildRange children = renderable->GetChildren();
+    for (nGZSceneGraph::cICompositionTreeNode *child = children.mCurrent; child != children.mEnd;
+         child = child->GetNextSibling())
+        ChangeNodeFlags(static_cast<nGZSceneGraph::cIRenderableNode *>(child), set, clear);
 }
 
 // 0x2a55e0 (cdecl, recursive, EH): on the node, where its slot 48 answers for 4, the colour event (a
 // nGZEvent::cVectorEvent<cVector<4, float>> on the stack, vtable 0xdb07d4) sent through slot 7 with id 0x8c798726 and `arg`;
 // then the same on each child.
-void __cdecl cNHoodOccupantManager::SetNodeColor(void *node, uint32_t arg, const float *rgba)
+void __cdecl cNHoodOccupantManager::SetNodeColor(nGZSceneGraph::cIRenderableNode *renderable, uint32_t arg, const float *rgba)
 {
-    if (VirtualCall<bool(__thiscall *)(void *, uint32_t), kNodeHasFeatureSlot>(node, kNodeFeature)) {
-        ColorEvent event(rgba);
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, ColorEvent *), kNodeEventSlot>(node, kColorEventId, arg,
-            &event);
+    if (renderable->TestFlag(kNodeFeature)) {
+        nGZEvent::cVector4fEvent event(rgba[0], rgba[1], rgba[2], rgba[3]);
+        renderable->SetAttribute(kColorEventId, arg, nGZEvent::AsAttributeValue(&event));
     }
-    NodeChildren children;
-    VirtualCall<NodeChildren *(__thiscall *)(void *, NodeChildren *), kChildrenSlot>(node, &children);
-    for (void *child = children.mFirst; child != children.mEnd;
-         child = VirtualCall<void *(__thiscall *)(void *), kNextSiblingSlot>(child))
-        SetNodeColor(child, arg, rgba);
+    const nGZSceneGraph::cChildRange children = renderable->GetChildren();
+    for (nGZSceneGraph::cICompositionTreeNode *child = children.mCurrent; child != children.mEnd;
+         child = child->GetNextSibling())
+        SetNodeColor(static_cast<nGZSceneGraph::cIRenderableNode *>(child), arg, rgba);
 }
 
 // 0x2a7f20 (cdecl): -1 for no occupant; else its position (slot 3's object, slot 6) rounded down per axis (RoundDown), each
 // divided by 640 (truncating), qx + 2 qy capped at 3.
-int32_t __cdecl cNHoodOccupantManager::LayerOf(void *occupant)
+int32_t __cdecl cNHoodOccupantManager::LayerOf(cIGZUnknown *occupant)
 {
     if (!occupant) return -1;
-    void *placement = reinterpret_cast<void *>(uintptr_t(VirtualCall<Get0, kOccupantPlacementSlot>(occupant)));
+    auto *placement = static_cast<cINHoodPlacement *>(As<ifaces::cITSNHoodOccupant>(occupant)->GetPlacement());
     float position[3]; // the original's 12-byte frame (sub esp, 0xc)
-    VirtualCall<uint32_t(__thiscall *)(void *, float *), kPlacementPositionSlot>(placement, position);
+    placement->GetPosition(position);
     const int32_t qx = RoundDown(position[0]) / kLayerCellSize;
     const int32_t qy = RoundDown(position[1]) / kLayerCellSize;
     const int32_t layer = qx + qy * 2;
@@ -164,10 +103,10 @@ int32_t __cdecl cNHoodOccupantManager::LayerOf(void *occupant)
 
 // 0x2a8570 (cdecl): the footprint (slot 8 fills x0, y0, x1, y1) and the rectangle overlap and, with `whole`, the footprint
 // lies wholly inside (its intersection with the rectangle is the footprint). The result is al only.
-bool __cdecl cNHoodOccupantManager::FootprintIn(void *footprint, const int32_t *rect, uint8_t whole)
+bool __cdecl cNHoodOccupantManager::FootprintIn(cIGZUnknown *footprint, const int32_t *rect, uint8_t whole)
 {
     int32_t box[4];
-    VirtualCall<uint32_t(__thiscall *)(void *, int32_t *), kFootprintRectSlot>(footprint, box);
+    As<ifaces::cITSNHoodOccupant>(footprint)->GetTileBounds(box);
     if (box[2] >= rect[0] && box[0] <= rect[2] && box[3] >= rect[1] && box[1] <= rect[3]) {
         const int32_t x0 = box[0] > rect[0] ? box[0] : rect[0];
         const int32_t y0 = box[1] > rect[1] ? box[1] : rect[1];
@@ -185,23 +124,23 @@ bool __cdecl cNHoodOccupantManager::FootprintIn(void *footprint, const int32_t *
 void cNHoodOccupantManager::AddOccupant(cIGZUnknown *occupant)
 {
     if (OccupantNode(occupant)) return;
-    SGRef faceC, faceB, flora, other; // destroyed (released) as other, flora, faceB, faceC
-    if (VirtualCall<Query, 0>(occupant, kFloraFaceIid, &flora.mObject) & 0xff) {
+    SGCountedRef faceC, faceB, flora, other; // destroyed (released) as other, flora, faceB, faceC
+    if (flora.Resolve(occupant, kFloraFaceIid)) {
         AddFloraOccupant(flora.mObject);
         return;
     }
     faceB.Reset();
-    if (VirtualCall<Query, 0>(occupant, kOccupantFaceBIid, &faceB.mObject) & 0xff) {
+    if (faceB.Resolve(occupant, kOccupantFaceBIid)) {
         AddRoadOccupant(faceB.mObject);
         return;
     }
     faceC.Reset();
-    if (VirtualCall<Query, 0>(occupant, kOccupantFaceCIid, &faceC.mObject) & 0xff) {
+    if (faceC.Resolve(occupant, kOccupantFaceCIid)) {
         AddFaceCOccupant(faceC.mObject);
         return;
     }
     other.Reset();
-    if (VirtualCall<Query, 0>(occupant, kOtherFaceIid, &other.mObject) & 0xff) AddOtherOccupant(other.mObject);
+    if (other.Resolve(occupant, kOtherFaceIid)) AddOtherOccupant(other.mObject);
 }
 
 // 0x2a8e70 (ret 4, EH): an occupant's node taken down: the node's object 0xbb263d5 (slot 24; a class with a virtual base,
@@ -211,47 +150,71 @@ void cNHoodOccupantManager::RemoveOccupant(cIGZUnknown *occupant)
 {
     void *node = OccupantNode(occupant);
     if (!node) return;
-    void *object;
-    {
-        VirtualBaseRef out; // the out reference, dropped before the held one counts (the original's order)
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, void **, uint32_t), kNodeObjectSlot>(node, kNodeObjectId,
-            &out.mObject, 0);
-        object = out.mObject;
-    }
-    VirtualBaseRef held(object);
-    if (object) VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kNodeObjectDetachSlot>(object, 0);
-    const uint32_t type = VirtualCall<Get0, kOccupantTypeSlot>(occupant);
-    VirtualCall<uint32_t(__thiscall *)(void *, void *), kRemoveChildSlot>(mLayerNodes[type].mObject, node);
-    VirtualCall<uint32_t(__thiscall *)(void *, void *), kOccupantSetNodeSlot>(occupant, nullptr);
+    // The effects extension (a class with a virtual base, counted through it): the count the lookup took is dropped
+    // before the held one is taken (the original's order); the held one is released at the end.
+    void *found = nullptr;
+    static_cast<nGZSceneGraph::cIObjectGraphNode *>(node)->FindExtension(
+        nGZSceneGraph::cITSEffectsExtension::kIid, &found, nullptr);
+    auto *object = static_cast<nGZSceneGraph::cITSEffectsExtension *>(found);
+    nGZSceneGraph::cIExtension *counted = object;
+    if (counted) counted->Release();
+    if (counted) counted->AddRef();
+    if (object) object->RemoveByKind(0);
+    const uint32_t type = OccupantType(occupant);
+    static_cast<nGZSceneGraph::cICompositionTreeNode *>(mLayerNodes[type].mObject)
+        ->RemoveChild(static_cast<nGZSceneGraph::cICompositionTreeNode *>(node));
+    As<ifaces::cITSNHoodOccupant>(occupant)->SetNode(nullptr);
     if (mLayerNodes[0].mObject) {
-        SGRef flora;
-        // ORIGINAL-BUG: a face answered as null gives layer -1, which marks the byte before the flags (+0xb7).
-        if (VirtualCall<Query, 0>(occupant, kFloraFaceIid, &flora.mObject) & 0xff) mLayerDirty[LayerOf(flora.mObject)] = 1;
+        SGCountedRef flora;
+        // ORIGINAL-BUG: LayerOf caps the layer at 3 but not below, so an occupant at a negative position (qx + 2 qy < 0) marks
+        // a byte before mLayerDirty (the field before it, +0xb7 and below).
+        if (flora.Resolve(occupant, kFloraFaceIid)) mLayerDirty[LayerOf(flora.mObject)] = 1;
     }
+    if (counted) counted->Release();
+}
+
+// 0x2a53f0 (ret 8, EH): the occupant is taken down first (its old node leaves its layer); the node's "nhoodOcc" extension
+// (made and added when the node has none) remembers the occupant; the node goes under the layer node of the occupant's type
+// and the occupant is told its node.
+void cNHoodOccupantManager::AttachOccupantNode(cIGZUnknown *occupant, cIGZUnknown *node)
+{
+    RemoveOccupant(occupant);
+    auto *graphNode = static_cast<nGZSceneGraph::cIObjectGraphNode *>(node);
+    void *found = nullptr;
+    graphNode->FindExtension(cINHoodOccupantExtension::kIid, &found, nullptr);
+    auto *held = static_cast<cINHoodOccupantExtension *>(found);
+    if (!held) {
+        held = new cNHoodOccupantExtension;
+        held->AddRef();
+        graphNode->AddExtension(held->AsExtension());
+    }
+    held->SetOccupant(occupant);
+    static_cast<nGZSceneGraph::cICompositionTreeNode *>(mLayerNodes[OccupantType(occupant)].mObject)
+        ->AddChild(static_cast<nGZSceneGraph::cICompositionTreeNode *>(node));
+    As<ifaces::cITSNHoodOccupant>(occupant)->SetNode(node);
+    held->Release();
 }
 
 // 0x2a9100 (ret 4, EH; reached through the thunk 0x2a8560): a queued occupant's props handed to its layer's target in the
 // merged flora node (slot 93's table): the layer's merge node (slot 6) lists the occupant's entries, each a pair of names
 // (slot 34 (second, first)) and the first name under "Props" and "Shade" (slot 36; game text at 0xdb076c / 0xdb34ec).
-void cNHoodOccupantManager::HandOnPending(void *occupant)
+void cNHoodOccupantManager::HandOnPending(cIGZUnknown *occupant)
 {
-    void *flora = mFloraNode.mObject;
+    auto *flora = static_cast<nGZSceneGraph::cIShapeRefNode *>(mFloraNode.mObject);
     const int32_t layer = LayerOf(occupant);
     if (layer == -1) return;
-    uint32_t scratch[3]; // the original's 12-byte frame slot the call gets
-    auto *targets = VirtualCall<void ***(__thiscall *)(void *, uint32_t *), kFloraTargetsSlot>(flora, scratch);
-    CountedLocal target(static_cast<cIGZUnknown *>((*targets)[layer]));
+    CountedLocal target(static_cast<cIGZUnknown *>(flora->GetShapes().mFirst[layer]));
     PropsList list;
-    if (VirtualCall<bool(__thiscall *)(void *, void *, PropsList *), kMergeListSlot>(mMergeNodes[layer].mObject, occupant,
-            &list)) {
+    // The merge node answers cINHoodLayerMerge (the original calls its slot unchecked).
+    if (static_cast<cINHoodLayerMerge *>(mMergeNodes[layer].mObject)->ListProps(occupant, &list)) {
         for (uint32_t i = 0; i < uint32_t(list.mLast - list.mFirst); ++i) {
             PropsEntry &entry = list.mFirst[i];
             const char *first = entry.mFirst.mCapacity > 15 ? entry.mFirst.mPtr : entry.mFirst.mBuf;
             const char *second = entry.mSecond.mCapacity > 15 ? entry.mSecond.mPtr : entry.mSecond.mBuf;
-            using Names = uint32_t(__thiscall *)(void *, const char *, const char *);
-            VirtualCall<Names, kTargetPairSlot>(target.mObject, second, first);
-            VirtualCall<Names, kTargetGroupSlot>(target.mObject, GameAddress<const char>(kPropsText), first);
-            VirtualCall<Names, kTargetGroupSlot>(target.mObject, GameAddress<const char>(kShadeText), first);
+            auto *shape = static_cast<nGZSceneGraph::cIShape *>(target.mObject);
+            shape->BindMaterial(second, first);
+            shape->AddRenderGroup("Props", first);
+            shape->AddRenderGroup("Shade", first);
         }
     }
 }
@@ -264,9 +227,9 @@ void cNHoodOccupantManager::Update()
         RebuildMergedLayers();
         mFloraPending = 0;
     }
-    void *system = CachedServiceGetter<kSgSystemCache, kSgSystemIdA, kSgSystemIdB>();
-    void *scene = VirtualCall<void *(__thiscall *)(void *), kSceneOfSystemSlot>(system);
-    auto *view = VirtualCall<cIGZUnknown *(__thiscall *)(void *), kSceneViewSlot>(scene);
+    void *system = InlinedStateService(); // inlined in the original
+    auto *scene = static_cast<cISceneManager *>(As<ifaces::cITSSGSystem>(system)->GetSceneManager());
+    cIGZUnknown *view = scene->GetViewer();
     if (view) view->AddRef();
     UpdateFade(view);
     if (view) view->Release();
@@ -276,55 +239,60 @@ void cNHoodOccupantManager::Update()
 void cNHoodOccupantManager::UpdateFade(cIGZUnknown *view)
 {
     if (mBuildAll || !mFadeDistanceSq || mNodes.empty() || !view) return;
-    void *camera = CachedServiceGetter<kCameraCache, kCameraIdA, kCameraIdB>();
-    Vec3 position;
+    auto *camera = worldsvc::CachedWorldDB();
+    nGZCompGeom::Vec3 position;
     {
-        Vec3 out;
-        VirtualCall<uint32_t(__thiscall *)(void *, Vec3 *, uint32_t), kViewPositionSlot>(view, &out, 0);
-        position = out;
+        // The view's slot writes a whole rigid transform, of which only the translation is read.
+        nGZSceneGraph::cRigidTransform out;
+        static_cast<nGZSceneGraph::cIViewerRefNode *>(view)->GetView(&out, 0);
+        position = {out.mValues[0], out.mValues[1], out.mValues[2]};
     }
-    GroundPoint ground;
-    worldmath::WithTileValue(reinterpret_cast<int32_t *>(&ground), reinterpret_cast<const int32_t *>(&position)); // 0x7ddd30
-    ground.z = 0.0f; // the camera asks about the ground plane
-    const bool inside = VirtualCall<uint32_t(__thiscall *)(void *, GroundPoint *), kCameraContainsSlot>(camera, &ground) & 0xff;
+    nTSWorld::WorldPoint ground;
+    {
+        // 0x7ddd30 works on the three words of a point; copied through word arrays (no aliasing of the float members).
+        int32_t in[3], out[3] = {};
+        static_assert(sizeof(in) == sizeof(position) && sizeof(out) == sizeof(ground));
+        std::memcpy(in, &position, sizeof(in));
+        worldmath::WithTileValue(out, in);
+        std::memcpy(&ground, out, sizeof(ground));
+    }
+    ground.level = 0; // the camera asks about the ground plane
+    const bool inside = camera->IsInWorldPoint(&ground);
     // the view's distance (squared) to the bounds; 0 inside
     float boundsDistance = 0.0f;
     if (!inside) {
-        const float maxX = CameraBound(camera, kCameraMaxXSlot);
-        const float halfWidth = float((double(maxX) - double(CameraBound(camera, kCameraMinXSlot))) * 0.5);
-        const float maxY = CameraBound(camera, kCameraMaxYSlot);
-        const float halfHeight = float((double(maxY) - double(CameraBound(camera, kCameraMinYSlot))) * 0.5);
+        const float maxX = camera->GetMaxXF();
+        const float halfWidth = float((double(maxX) - double(camera->GetMinXF())) * 0.5);
+        const float maxY = camera->GetMaxYF();
+        const float halfHeight = float((double(maxY) - double(camera->GetMinYF())) * 0.5);
         float x = halfWidth;
-        if (position.x > CameraBound(camera, kCameraMinXSlot) && CameraBound(camera, kCameraMaxXSlot) > position.x)
-            x = position.x;
+        if (position.x > camera->GetMinXF() && camera->GetMaxXF() > position.x) x = position.x;
         float y = halfHeight;
-        if (position.y > CameraBound(camera, kCameraMinYSlot) && CameraBound(camera, kCameraMaxYSlot) > position.y)
-            y = position.y;
+        if (position.y > camera->GetMinYF() && camera->GetMaxYF() > position.y) y = position.y;
         boundsDistance = (x - position.x) * (x - position.x) + (y - position.y) * (y - position.y) + 0.0f;
     }
     const uint32_t mask = ShapeColorMask();
-    void *detail = nGZSceneGraph::GetDetailObject();
-    const uint32_t detailLimit = VirtualCall<uint32_t(__thiscall *)(void *), kDetailLimitSlot>(detail) - 1;
+    const uint32_t detailLimit = static_cast<nGZSceneGraph::cIDisplayList *>(nGZSceneGraph::GetDetailObject())->GetFrame() - 1;
     for (SGNodeEntry *entry = mNodes.data(), *end = entry + mNodes.size(); entry != end; ++entry) {
         cIGZUnknown *node = entry->mNode.mObject;
         const uint8_t faded = entry->mFaded;
         if (node) node->AddRef();
         {
-            SGRef shape;
-            if (!(VirtualCall<Query, 0>(node, kShapeNodeIid, &shape.mObject) & 0xff)) goto next;
-            SGRef level;
-            const bool hasLevel = VirtualCall<Query, 0>(shape.mObject, kDetailIid, &level.mObject) & 0xff;
-            if (!hasLevel || detailLimit <= VirtualCall<Get0, kDetailLevelSlot>(level.mObject)) {
+            SGCountedRef shape;
+            if (!shape.Resolve(node, kShapeNodeIid)) goto next;
+            SGCountedRef level;
+            const bool hasLevel = level.Resolve(shape.mObject, kDetailIid);
+            if (!hasLevel || detailLimit <= static_cast<nGZSceneGraph::cIShapeRefNode *>(level.mObject)->GetDrawFrame()) {
                 bool fade = false;
                 float alpha = 1.0f;
-                Box box;
+                nGZCompGeom::BoundBox box;
                 if (!inside) {
-                    VirtualCall<uint32_t(__thiscall *)(void *, Box *), kShapeBoxSlot>(shape.mObject, &box);
+                    nGZSceneGraph::cBoundBox bounds = static_cast<nGZSceneGraph::cIBoundedNode *>(shape.mObject)->GetBoundBox();
+                    box = *nGZSceneGraph::AsCompGeomBox(&bounds);
                     const float top = box.max.z;
                     if (0.0f > top) goto next; // below the ground: left as it is
                     float nodeDistance;
-                    const Vec3 at = position;
-                    if (OriginalFunction<uint32_t(__thiscall *)(const Box *, const Vec3 *), 0x19d340>()(&box, &at) & 0xff) {
+                    if (box.Contains(position)) {
                         nodeDistance = 0.0f;
                     } else {
                         float cy = (box.max.y - box.min.y) * 0.5f + box.min.y;
@@ -345,15 +313,15 @@ void cNHoodOccupantManager::UpdateFade(cIGZUnknown *view)
                 }
                 if (fade) {
                     const float color[4] = {alpha, 1.0f, 1.0f, 1.0f};
-                    SetNodeColor(shape.mObject, 0, color);
+                    SetNodeColor(AsRenderable(shape.mObject), 0, color);
                     if (!faded) {
-                        ChangeNodeFlags(shape.mObject, mask, 0);
+                        ChangeNodeFlags(AsRenderable(shape.mObject), mask, 0);
                         entry->mFaded = 1;
                     }
                 } else if (faded) {
                     const float opaque[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                    SetNodeColor(shape.mObject, 0, opaque);
-                    ChangeNodeFlags(shape.mObject, 0, mask);
+                    SetNodeColor(AsRenderable(shape.mObject), 0, opaque);
+                    ChangeNodeFlags(AsRenderable(shape.mObject), 0, mask);
                     entry->mFaded = 0;
                 }
             }

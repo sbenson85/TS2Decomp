@@ -5,9 +5,14 @@
 // sizes, and the ordered log of every import and vtable call the constructor made. Imports are
 // faked through the game's import slots; the thread's start and naming slots (2 and 12 of the
 // cRZThread vtable) are replaced in the mapped image with recorders so no thread is created.
+// Narrowing (documented, docs/verification.md): the constructor (0xc9c309) starts the output thread on the
+// original's entry 0xc9e8ab or, in ours, cService::ThreadEntry; the recorder logs the routine by name
+// (ThreadRoutineName, gzlog_support.h), so both log "ThreadEntry" and any other routine still differs.
 #include "difftest.h"
+#include "rz/RZRefCountedLayout.h"
 #include "game/vtable.h"
 #include "gzlog_support.h"
+#include "vt_pairs.h"
 #include "rz/nGZLog.h"
 
 #include <windows.h>
@@ -90,7 +95,7 @@ uint32_t Rel(const void *p)
 
 void __fastcall FakeThreadStart(void *, void *, void *callback, void *param)
 {
-    Log("thread Start(callback %p, param this+%x)", callback, Rel(param));
+    Log("thread Start(callback %s, param this+%x)", ThreadRoutineName(callback).c_str(), Rel(param));
 }
 
 void __fastcall FakeThreadSetName(void *, void *, const char *name)
@@ -107,7 +112,7 @@ struct Dumper {
     std::string out;
 
     static constexpr uint32_t kFaceOffsets[3] = {0, 4, 0x1c};
-    static constexpr uint32_t kGameVTables[3] = {cLogService::kVTable, cLogService::kUnknownVTable, cLogService::kServiceVTable};
+    static constexpr uint32_t kGameVTables[3] = {cService::kVTable, cService::kUnknownVTable, cService::kServiceVTable};
 
     Dumper(const OriginalImage &i, const uint8_t *s, const uint32_t *ours) : image(i), service(s), oursVTables(ours) {}
 
@@ -121,7 +126,7 @@ struct Dumper {
             std::snprintf(b, sizeof(b), "img+%x", static_cast<unsigned>(a - image.Base()));
             return b;
         }
-        if (a >= reinterpret_cast<uintptr_t>(service) && a < reinterpret_cast<uintptr_t>(service) + cLogService::kSize) {
+        if (a >= reinterpret_cast<uintptr_t>(service) && a < reinterpret_cast<uintptr_t>(service) + cService::kSize) {
             char b[24];
             std::snprintf(b, sizeof(b), "svc+%x", static_cast<unsigned>(a - reinterpret_cast<uintptr_t>(service)));
             return b;
@@ -139,13 +144,18 @@ struct Dumper {
         out += '\n';
     }
     void Add(const char *label, uint64_t value) { Add(label, std::to_string(value)); }
+    // The vtable word an object holds at `offset`, as the game's table (tests/vt_pairs.h).
+    std::string Vt(const void *object, size_t offset = 0) const
+    {
+        return Ptr(vtpair::ToGamePtr(reinterpret_cast<const void *>(uintptr_t(vtpair::WordAt(object, offset)))));
+    }
     void Str(const char *label, const cRZString &s)
     {
-        Add(label, "'" + s.mString + "' ref" + std::to_string(s.mRefCount) + " vt" + Ptr(s.mVTable));
+        Add(label, "'" + s.mString + "' ref" + std::to_string(s.mRefCount) + " vt" + Ptr(vtpair::ToGamePtr(s.mVTable))); // tests/vt_pairs.h
     }
     void Lock(const char *label, const cRZCriticalSection &l)
     {
-        Add(label, Ptr(l.mVTable) + " block" + Ptr(l.mBlock) + " count" + std::to_string(l.mBlock ? l.mBlock->lockCount : -1));
+        Add(label, Ptr(vtpair::ToGamePtr(*reinterpret_cast<const void *const *>(&l))) +" block" + Ptr(l.mBlock) + " count" + std::to_string(l.mBlock ? l.mBlock->lockCount : -1));
     }
     void Unknown(const char *label, const RZUnknownLayout &u) { Add(label, Ptr(u.mVTable) + " ref" + std::to_string(u.mRefCount)); }
     template <typename Map> void Hash(const char *label, const Map &m)
@@ -153,16 +163,16 @@ struct Dumper {
         Add(label, "n" + std::to_string(m.size()) + " buckets" + std::to_string(m.bucket_count()));
     }
 
-    void Record(const cLogRecord *r, const char *label)
+    void Record(const cGZLogRecord *r, const char *label)
     {
         std::string key = label;
-        Add((key + ".vt").c_str(), Ptr(r->mVTable) + " " + Ptr(r->mUnknown.mVTable));
-        Add((key + ".ref").c_str(), r->mUnknown.mRefCount);
-        Str((key + ".text").c_str(), r->mText);
-        Str((key + ".text2").c_str(), r->mText2);
+        Add((key + ".vt").c_str(), Vt(r) + " " + Vt(r, 4));
+        Add((key + ".ref").c_str(), r->mRefCount);
+        Str((key + ".text").c_str(), r->mUnidentified10);
+        Str((key + ".text2").c_str(), r->mUnidentified34);
     }
 
-    void Run(const cLogService *s)
+    void Run(const cService *s)
     {
         Add("id", s->mServiceId);
         Add("prio", std::to_string(s->mPriority) + "/" + std::to_string(s->mTickPriority));
@@ -175,30 +185,30 @@ struct Dumper {
             vt += (oursVTables && word == oursVTables[i] ? Ptr(image.At(kGameVTables[i])) : Ptr(reinterpret_cast<const void *>(static_cast<uintptr_t>(word)), "unknown")) + " ";
         }
         Add("vtables", vt);
-        Add("f20/24", std::to_string(s->mField20) + "/" + std::to_string(s->mField24));
-        Lock("lock28", s->mLock28);
+        Add("f20/24", std::to_string(s->mRegisteredForTick) + "/" + std::to_string(s->mLevelLimit));
+        Lock("lock28", s->mNamesLock);
         Hash("names", s->mNames);
         Add("f50", s->mQueueCount);
         Add("list54", std::to_string(s->mQueue.size()) + "/" + std::to_string(s->mQueue.capacity()) + " " + Ptr(s->mQueue.data()));
         Add("outputs", s->mOutputs.size());
         Add("filters", s->mFilters.size());
         Add("formatters", s->mFormatters.size());
-        Add("f84", s->mField84);
-        Lock("lock90", s->mLock90);
+        Add("f84", reinterpret_cast<uintptr_t>(s->mUnidentified84.Get()));
+        Lock("lock90", s->mOutputsLock);
         Add("threadId", s->mThreadId);
         Add("f9c", s->mOutputThreadId);
-        Lock("lockA0", s->mLockA0);
-        Add("signal", Ptr(s->mSignal.mVTable) + " state" + Ptr(s->mSignal.mState));
+        Lock("lockA0", s->mQueueLock);
+        Add("signal", Ptr(vtpair::ToGamePtr(*reinterpret_cast<const void *const *>(&s->mSignal))) + " state" + Ptr(s->mSignal.mState));
         if (s->mSignal.mState) {
             Add("signal.event", reinterpret_cast<uintptr_t>(s->mSignal.mState->mEvent));
             Add("signal.manual", s->mSignal.mState->mManualReset);
             Str("signal.name", s->mSignal.mState->mName);
             Lock("signal.lock", s->mSignal.mState->mLock);
         }
-        Add("thread", Ptr(s->mThread.mVTable) + " state" + Ptr(s->mThread.mState));
+        Add("thread", Ptr(vtpair::ToGamePtr(*reinterpret_cast<const void *const *>(&s->mThread))) + " state" + Ptr(s->mThread.mState));
         if (s->mThread.mState) {
             const cRZThreadState *t = s->mThread.mState;
-            Add("thread.state", std::to_string(t->mField0) + " " + std::to_string(t->mField4) + " id" + std::to_string(t->mThreadId) + " magic" + std::to_string(t->mMagic) + " ref" + std::to_string(t->mRefCount));
+            Add("thread.state", std::to_string(t->mExitCode) + " " + std::to_string(reinterpret_cast<uintptr_t>(t->mHandle)) + " id" + std::to_string(t->mThreadId) + " magic" + std::to_string(t->mPriority) + " ref" + std::to_string(t->mRefCount));
             Str("thread.name", t->mName);
             Lock("thread.lock", t->mLock);
         }
@@ -206,8 +216,8 @@ struct Dumper {
         Add("recordCount", static_cast<uint32_t>(s->mRecordCount));
         Add("fC0", s->mFrame);
         Add("mapC4", s->mNesting.size());
-        Lock("lockCC", s->mLockCC);
-        Lock("lockE0", s->mLockE0);
+        Lock("lockCC", s->mNestingLock);
+        Lock("lockE0", s->mPoolLock);
         Add("flagF4", s->mCollectGroups);
 
         const cLogTimestamp *t = s->mTimestamp;
@@ -221,9 +231,9 @@ struct Dumper {
         const cLogProcessInfo *p = s->mProcessInfo;
         Add("procinfo", Ptr(p));
         if (p) {
-            Add("pi.a", std::to_string(p->mField0) + " " + std::to_string(p->mField4) + " has" + std::to_string(p->mHasProcessTimes));
+            Add("pi.a", std::to_string(p->mUnidentified00) + " " + std::to_string(p->mUnidentified04) + " has" + std::to_string(p->mHasProcessTimes));
             Add("pi.b", std::to_string(p->mKernelTimeLow) + " " + std::to_string(p->mKernelTimeHigh) + " " + std::to_string(p->mUserTimeLow) + " " + std::to_string(p->mUserTimeHigh));
-            Add("pi.c", std::to_string(p->mProcess) + " procs" + std::to_string(p->mProcessors) + " scaled" + std::to_string(p->mScaled));
+            Add("pi.c", std::to_string(reinterpret_cast<uintptr_t>(p->mProcess)) + " procs" + std::to_string(p->mProcessors) + " scaled" + std::to_string(p->mScaled));
         }
 
         // The record pool.
@@ -232,11 +242,11 @@ struct Dumper {
             char label[24];
             std::snprintf(label, sizeof(label), "rec%zu", i);
             Add(label, Ptr(s->mRecords[i]));
-            if (i < 3 || i + 1 == s->mRecords.size()) Record(static_cast<const cLogRecord *>(s->mRecords[i]), label);
+            if (i < 3 || i + 1 == s->mRecords.size()) Record(static_cast<const cGZLogRecord *>(s->mRecords[i]), label);
             else {
                 // The middle records are checked by a digest.
-                const cLogRecord *r = static_cast<const cLogRecord *>(s->mRecords[i]);
-                Add("recdigest", Ptr(r->mVTable) + std::to_string(r->mUnknown.mRefCount) + r->mText.mString + r->mText2.mString);
+                const cGZLogRecord *r = static_cast<const cGZLogRecord *>(s->mRecords[i]);
+                Add("recdigest", Vt(r) + std::to_string(r->mRefCount) + r->mUnidentified10.mString + r->mUnidentified34.mString);
             }
         }
 
@@ -251,12 +261,12 @@ struct Dumper {
         }
 
         // The default formatter (and the formatters list).
-        const cLogFormatterText *f = static_cast<const cLogFormatterText *>(s->mFormatter.mObject);
+        const cGZLogFormatterText *f = static_cast<const cGZLogFormatterText *>(s->mFormatter.Get());
         Add("formatter", Ptr(f));
-        Add("formatters[0]", s->mFormatters.empty() ? "none" : (s->mFormatters[0].mObject == f ? "same" : "other"));
+        Add("formatters[0]", s->mFormatters.empty() ? "none" : (s->mFormatters[0].Get() == f ? "same" : "other"));
         if (f) {
-            Add("fmt.vt", Ptr(f->mVTable) + " " + Ptr(f->mUnknown.mVTable));
-            Add("fmt.ref", f->mUnknown.mRefCount);
+            Add("fmt.vt", Vt(f) + " " + Vt(f, 4));
+            Add("fmt.ref", f->mRefCount);
             Str("fmt.s0c", f->mName);
             for (int i = 0; i < 5; ++i) {
                 Str(("fmt.fa" + std::to_string(i)).c_str(), f->mFormats[i]);
@@ -270,12 +280,12 @@ struct Dumper {
         }
 
         // The default filter (and the filters list).
-        const cLogFilterGroupLevels *g = static_cast<const cLogFilterGroupLevels *>(s->mFilter.mObject);
+        const cGZLogFilterGroupLevels *g = static_cast<const cGZLogFilterGroupLevels *>(s->mFilter.Get());
         Add("filter", Ptr(g));
-        Add("filters[0]", s->mFilters.empty() ? "none" : (s->mFilters[0].mObject == g ? "same" : "other"));
+        Add("filters[0]", s->mFilters.empty() ? "none" : (s->mFilters[0].Get() == g ? "same" : "other"));
         if (g) {
-            Add("flt.vt", Ptr(g->mVTable) + " " + Ptr(g->mUnknown.mVTable));
-            Add("flt.ref", g->mUnknown.mRefCount);
+            Add("flt.vt", Vt(g) + " " + Vt(g, 4));
+            Add("flt.ref", g->mRefCount);
             Str("flt.name", g->mName);
             Add("flt.f2c/30", std::to_string(g->mNoGroupLevel) + "/" + std::to_string(g->mAnyGroupLevel));
             Hash("flt.levels", g->mLevels);
@@ -438,16 +448,18 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
     slots.Set(cRZThreadSignal::kIatCreateEventA, reinterpret_cast<void *>(&FakeCreateEvent));
     // No real thread: slots 2 and 12 of the thread vtable (in the mapped image, so both sides use them).
     slots.Set(cRZThread::kVTable + 4 * 2, reinterpret_cast<void *>(&FakeThreadStart));
+    gImageThreadEntry = ctx.image.At(kThreadEntryRva);
     slots.Set(cRZThread::kVTable + 4 * 12, reinterpret_cast<void *>(&FakeThreadSetName));
+    vtpair::MirrorSlots threadSlots(cRZThread::kVTable, ctx.image.At<void *>(cRZThread::kVTable), {2, 12});
 
     Clocks clocks; // the wall clock and performance counter, scripted for both sides
     ClockScope clockScope(ctx, clocks);
-    auto original = ctx.Original<cLogService *(__thiscall *)(void *)>(kServiceCtor);
+    auto original = ctx.Original<cService *(__thiscall *)(void *)>(kServiceCtor);
     std::mt19937 rng(kServiceCtor);
     float *scale = ctx.image.At<float>(cRZStopwatch::kScalesRva + 8);
     float savedScale = *scale;
     // The preset-name pointer the formatter and alias table read from the game's data.
-    uint32_t *presetGlobal = ctx.image.At<uint32_t>(cLogService::kNoPresetPointerRva);
+    uint32_t *presetGlobal = ctx.image.At<uint32_t>(0x1085da0u);
     uint32_t savedPreset = *presetGlobal;
     uint32_t oursVTables[3] = {};
     for (int run = 0; run < 12; ++run) {
@@ -467,7 +479,7 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
         const uint64_t counterStart = 1000 + rng();
         clocks.counter = {counterStart, counterStart + 1 + rng() % 5000000};
 
-        Pair p(cLogService::kSize, rng);
+        Pair p(cService::kSize, rng);
         gBase = p.a;
         gHandleCounter = run;
         gLog.clear();
@@ -478,12 +490,12 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
         gHandleCounter = run;
         gLog.clear();
         clocks.Rewind();
-        auto *rb = cLogServiceAdapters::Construct(p.b, nullptr);
+        auto *rb = cServiceAdapters::Construct(p.b, nullptr);
         std::vector<std::string> logB = gLog;
         ++ctx.cases;
 
-        auto *a = reinterpret_cast<cLogService *>(p.a);
-        auto *b = reinterpret_cast<cLogService *>(p.b);
+        auto *a = reinterpret_cast<cService *>(p.a);
+        auto *b = reinterpret_cast<cService *>(p.b);
         if (ra != a || rb != b) ctx.Fail("run %d: returns this %p/%p", run, static_cast<void *>(ra), static_cast<void *>(rb));
         if (logA != logB) {
             size_t k = 0;
@@ -492,7 +504,7 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
         }
         if (!p.CanariesIntact()) ctx.Fail("run %d: wrote past the object", run);
 
-        int at = FirstDifference(p.a, p.b, cLogService::kSize, kPointerRanges);
+        int at = FirstDifference(p.a, p.b, cService::kSize, kPointerRanges);
         if (at >= 0) ctx.Fail("run %d: service bytes differ at 0x%x", run, at);
 
         // Our class's vtables, as our constructor leaves them in the first run; each must lie outside the image and stay
@@ -522,9 +534,9 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
             reinterpret_cast<void(__thiscall *)(void *, uint32_t)>(ourSlots[8])(faceB, level);
             reinterpret_cast<void(__thiscall *)(void *, uint32_t)>(ourSlots[26])(faceB, frame);
             ++ctx.cases;
-            at = FirstDifference(p.a, p.b, cLogService::kSize, kPointerRanges);
+            at = FirstDifference(p.a, p.b, cService::kSize, kPointerRanges);
             if (at >= 0) ctx.Fail("run %d: after slots 8/26 (%x, %x) bytes differ at 0x%x", run, level, frame, at);
-            if (b->mField24 != level || b->mFrame != frame) ctx.Fail("run %d: slots 8/26 left %x/%x", run, b->mField24, b->mFrame);
+            if (b->mLevelLimit != level || b->mFrame != frame) ctx.Fail("run %d: slots 8/26 left %x/%x", run, b->mLevelLimit, b->mFrame);
         }
         // Sanity of what the dump compared: the pool and the lists have their contents.
         if (b->mRecords.size() != 100 || b->mRecords.capacity() != 200 || b->mQueue.capacity() != 200 || b->mFormatters.size() != 1 || b->mFilters.size() != 1) ctx.Fail("run %d: pool sizes", run);
@@ -545,7 +557,7 @@ DIFF_TEST(GZLog_ServiceCtor, kServiceCtor)
             size_t where;
             ctx.Fail("run %d: after the slot round the object graph differs: %s", run, Context(ra2.out, rb2.out, where).c_str());
         }
-        if (FirstDifference(p.a, p.b, cLogService::kSize, kPointerRanges) >= 0) ctx.Fail("run %d: after the slot round the bytes differ", run);
+        if (FirstDifference(p.a, p.b, cService::kSize, kPointerRanges) >= 0) ctx.Fail("run %d: after the slot round the bytes differ", run);
         // The sub-objects of both sides are left alive: each run is a few kilobytes.
     }
     *scale = savedScale;

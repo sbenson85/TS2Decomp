@@ -20,6 +20,7 @@
 #include "ts_effects_collection.h"
 
 #include "free_recorder.h"
+#include "vt_pairs.h"
 #include "rz/cRZRandom.h"
 #include "rz/cRZString.h"
 #include "shape.h"
@@ -220,7 +221,7 @@ uint32_t TableCode(uint32_t word)
     return word;
 }
 
-uint32_t StringTableWord(uint32_t word) { return word - uint32_t(reinterpret_cast<uintptr_t>(GameAddress<void>(cRZString::kVTable))); }
+uint32_t StringTableWord(uint32_t word) { return vtpair::ToGame(word) - uint32_t(reinterpret_cast<uintptr_t>(GameAddress<void>(cRZString::kVTable))); }
 
 void PushHead(Blob &b, const uint32_t *w, const void *description)
 {

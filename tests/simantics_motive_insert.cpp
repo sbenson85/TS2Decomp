@@ -4,6 +4,7 @@
 #include "free_recorder.h"
 #include "game/game.h"
 #include "simantics/PrimPerson.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <memory>
@@ -14,6 +15,22 @@
 namespace {
 
 constexpr uint32_t kMotiveRealloc = 0x50da10;
+
+const void *MotiveIncOwnVTable()
+{
+    static const void *const vt = [] {
+        cTSPersonMotiveInc instance{};
+        const void *word = nullptr;
+        std::memcpy(&word, &instance, sizeof(word));
+        return word;
+    }();
+    return vt;
+}
+
+constexpr vtpair::Entry kMotiveIncPairs[] = {
+    {"cTSPerson::cMotiveInc", 0xdced28, &MotiveIncOwnVTable},
+};
+REGISTER_VT_PAIRS(kMotiveIncPairs);
 
 // A vector whose elements hold random words everywhere, including the vtable and the padding word the copy
 // constructor never writes, so a copied vtable or padding shows up as a difference.
@@ -43,15 +60,19 @@ struct RawMotiveVector {
 
 // The constructed state of an element: the vtable, the id word and the two floats' bits (not the padding).
 struct Fields {
-    const void *vtable;
+    uint32_t vtable;
     uint16_t motive;
     uint32_t rate, target;
+    bool SameAs(const Fields &o) const
+    {
+        return vtpair::Same(vtable, o.vtable) && motive == o.motive && rate == o.rate && target == o.target;
+    }
     bool operator==(const Fields &o) const { return vtable == o.vtable && motive == o.motive && rate == o.rate && target == o.target; }
 };
 
 Fields Of(const MotiveInc &m)
 {
-    Fields f{m.mVTable, m.mMotive, 0, 0};
+    Fields f{vtpair::WordAt(&m), static_cast<uint16_t>(m.mMotive), 0, 0};
     std::memcpy(&f.rate, &m.mRate, 4);
     std::memcpy(&f.target, &m.mTarget, 4);
     return f;
@@ -62,7 +83,7 @@ Fields Of(const MotiveInc &m)
 DIFF_TEST(PrimPerson_MotiveEmplaceReallocate, kMotiveRealloc)
 {
     auto original = ctx.Original<MotiveInc *(__thiscall *)(MotiveIncVector *, MotiveInc *, const MotiveInc *)>(kMotiveRealloc);
-    const void *vtable = GameAddress<void>(0xdced28);
+    const uint32_t vtable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xdced28)));
     std::mt19937 rng(kMotiveRealloc);
     uint32_t aliased = 0, atEnd = 0, inside = 0, empty = 0;
     for (int i = 0; i < 800; ++i) {
@@ -101,7 +122,7 @@ DIFF_TEST(PrimPerson_MotiveEmplaceReallocate, kMotiveRealloc)
         recA.Stop();
         bool freedA = oldA && smallBlock ? recA.Freed(oldA) : true;
         difftest::FreeRecorder recB;
-        MotiveInc *ib = MotiveEmplaceReallocate(&b.v, nullptr, b.v.mFirst + at, valueB);
+        MotiveInc *ib = b.v.EmplaceReallocate(b.v.mFirst + at, valueB);
         recB.Stop();
         bool freedB = oldB && smallBlock ? recB.Freed(oldB) : true;
         ++ctx.cases;
@@ -110,7 +131,7 @@ DIFF_TEST(PrimPerson_MotiveEmplaceReallocate, kMotiveRealloc)
         if (!ok) ctx.Fail("size %zu/%zu capacity %zu/%zu (old %zu/%zu)", a.Size(), b.Size(), a.Capacity(), b.Capacity(), size, capacity);
         else {
             for (size_t k = 0; k <= size; ++k) {
-                if (!(Of(a.v.mFirst[k]) == want[k]) || !(Of(b.v.mFirst[k]) == want[k])) {
+                if (!(Of(a.v.mFirst[k]) == want[k]) || !want[k].SameAs(Of(b.v.mFirst[k]))) {
                     ctx.Fail("element %zu differs (size %zu, inserted at %zu)", k, size, at);
                     break;
                 }
@@ -128,7 +149,7 @@ DIFF_TEST(PrimPerson_MotiveEmplaceReallocate, kMotiveRealloc)
 DIFF_TEST(PrimPerson_MotiveReallocateExactly, 0x50f4d0)
 {
     auto original = ctx.Original<void(__thiscall *)(MotiveIncVector *, const uint32_t *)>(0x50f4d0);
-    const void *vtable = GameAddress<void>(0xdced28);
+    const uint32_t vtable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xdced28)));
     std::mt19937 rng(0x50f4d0);
     uint32_t grown = 0, fromEmpty = 0, big = 0;
     for (int i = 0; i < 400; ++i) {
@@ -154,7 +175,7 @@ DIFF_TEST(PrimPerson_MotiveReallocateExactly, 0x50f4d0)
         recA.Stop();
         bool freedA = oldA && smallBlock ? recA.Freed(oldA) : true;
         difftest::FreeRecorder recB;
-        MotiveReallocateExactly(&b.v, nullptr, &wantB);
+        b.v.ReallocateExactly(&wantB);
         recB.Stop();
         bool freedB = oldB && smallBlock ? recB.Freed(oldB) : true;
         ++ctx.cases;
@@ -162,7 +183,7 @@ DIFF_TEST(PrimPerson_MotiveReallocateExactly, 0x50f4d0)
             ctx.Fail("size %zu/%zu capacity %zu/%zu, want %zu and %u", a.Size(), b.Size(), a.Capacity(), b.Capacity(), size, want);
         else
             for (size_t k = 0; k < size; ++k)
-                if (!(Of(a.v.mFirst[k]) == expected[k]) || !(Of(b.v.mFirst[k]) == expected[k])) {
+                if (!(Of(a.v.mFirst[k]) == expected[k]) || !expected[k].SameAs(Of(b.v.mFirst[k]))) {
                     ctx.Fail("element %zu differs (size %zu)", k, size);
                     break;
                 }
@@ -213,7 +234,7 @@ DIFF_TEST(PrimPerson_MotiveInsertN, 0x524d30)
 
         MotiveInc *outA = nullptr, *outB = nullptr;
         MotiveInc **ra2 = original(&a.v, &outA, a.v.mFirst + at, count, valueA);
-        MotiveInc **rb2 = MotiveInsertN(&b.v, nullptr, &outB, b.v.mFirst + at, count, valueB);
+        MotiveInc **rb2 = b.v.InsertN(&outB, b.v.mFirst + at, count, valueB);
         ++ctx.cases;
         if (ra2 != &outA || rb2 != &outB) ctx.Fail("returned %p/%p, want the out pointer", static_cast<void *>(ra2), static_cast<void *>(rb2));
         if (a.Size() != size + count || b.Size() != size + count || a.Capacity() != b.Capacity())
@@ -224,8 +245,8 @@ DIFF_TEST(PrimPerson_MotiveInsertN, 0x524d30)
                 Fields fa = Of(a.v.mFirst[k]), fb = Of(b.v.mFirst[k]);
                 // Without reallocation the whole element must match, padding included (neither side writes it,
                 // and an assigned element keeps its vtable); in a new block only the constructed fields.
-                bool same = grows ? fa == fb : std::memcmp(&a.v.mFirst[k], &b.v.mFirst[k], sizeof(MotiveInc)) == 0;
-                fa.vtable = fb.vtable = want[k].vtable = nullptr;
+                bool same = grows ? fa.SameAs(fb) : vtpair::SameBytes(&a.v.mFirst[k], &b.v.mFirst[k], sizeof(MotiveInc));
+                fa.vtable = fb.vtable = want[k].vtable = 0;
                 if (!same || !(fa == want[k]) || !(fb == want[k])) {
                     ctx.Fail("element %zu differs (size %zu, capacity %zu, %u at %zu)", k, size, capacity, count, at);
                     break;

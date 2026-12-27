@@ -6,6 +6,8 @@
 // fixture sets those on both sides (the game's CRT copy in the image, and ours) and restores them.
 #define NOMINMAX
 #include "app/ReportText.h"
+#include "hook/hooks.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "game/game.h"
 
@@ -202,11 +204,12 @@ DIFF_TEST(ReportText_DateCopy, kCopy)
         Garbage(a, rng);
         b = a;
         DateObject *ra = orig(&a, nullptr, &source);
-        cRZDate *rb = reinterpret_cast<cRZDate *>(&b)->Copy(reinterpret_cast<const cRZDate *>(&source));
+        cRZDate *rb = appbase::cRZDateAdapters::Copy(&b, nullptr, *reinterpret_cast<const cRZDate *>(&source));
         ++ctx.cases;
         if (ra != &a || rb != reinterpret_cast<cRZDate *>(&b)) ctx.Fail("copy: return value is not this");
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("copy: original %p/%x, ours %p/%x", a.vtable, a.julianDay, b.vtable, b.julianDay);
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("copy: original %p/%x, ours %p/%x", a.vtable, a.julianDay, b.vtable, b.julianDay);
         if (a.vtable != ctx.image.At(cRZDate::kVTable)) ctx.Fail("copy: vtable is not the game's");
+        if (!vtpair::IsTableOf(b.vtable, vtpair::Side::Ours, cRZDate::kVTable)) ctx.Fail("copy: vtable is not ours");
     }
 }
 
@@ -221,10 +224,10 @@ DIFF_TEST(ReportText_DateCtorDays, kCtorDays)
         Garbage(a, rng);
         b = a;
         DateObject *ra = orig(&a, nullptr, days, year);
-        cRZDate *rb = reinterpret_cast<cRZDate *>(&b)->ConstructDays(days, year);
+        cRZDate *rb = appbase::cRZDateAdapters::FromDays(&b, nullptr, days, year);
         ++ctx.cases;
         if (ra != &a || rb != reinterpret_cast<cRZDate *>(&b)) ctx.Fail("ctor days: return value is not this");
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("ctor days(%u, %u): original %x, ours %x", days, year, a.julianDay, b.julianDay);
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("ctor days(%u, %u): original %x, ours %x", days, year, a.julianDay, b.julianDay);
     }
 }
 
@@ -241,7 +244,7 @@ DIFF_TEST(ReportText_DateSet, kSet)
         orig(&a, nullptr, days, year); // eax on return is the sum, which no caller uses
         reinterpret_cast<cRZDate *>(&b)->Set(days, year);
         ++ctx.cases;
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("set(%u, %u): original %x, ours %x", days, year, a.julianDay, b.julianDay);
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("set(%u, %u): original %x, ours %x", days, year, a.julianDay, b.julianDay);
     }
 }
 
@@ -255,10 +258,10 @@ DIFF_TEST(ReportText_DateCtorDate, kCtorDate)
         Garbage(a, rng);
         b = a;
         DateObject *ra = orig(&a, nullptr, month, day, year);
-        cRZDate *rb = reinterpret_cast<cRZDate *>(&b)->ConstructDate(month, day, year);
+        cRZDate *rb = appbase::cRZDateAdapters::FromDate(&b, nullptr, month, day, year);
         ++ctx.cases;
         if (ra != &a || rb != reinterpret_cast<cRZDate *>(&b)) ctx.Fail("ctor date: return value is not this");
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("ctor date(%u,%u,%u): original %x, ours %x", month, day, year, a.julianDay, b.julianDay);
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("ctor date(%u,%u,%u): original %x, ours %x", month, day, year, a.julianDay, b.julianDay);
     }
 }
 
@@ -311,10 +314,12 @@ DIFF_TEST(ReportText_DatePreviousWeekday, kPrevWeekday)
         Garbage(a, rng);
         b = a;
         DateObject *ra = orig(&d, nullptr, &a, weekday);
-        cRZDate *rb = reinterpret_cast<const cRZDate *>(&d)->GetPreviousWeekday(reinterpret_cast<cRZDate *>(&b), weekday);
+        auto ours = reinterpret_cast<DateObject *(__fastcall *)(const DateObject *, void *, DateObject *, uint32_t)>(
+            MemberAddress(&cRZDate::GetPreviousWeekday));
+        DateObject *rb = ours(&d, nullptr, &b, weekday);
         ++ctx.cases;
-        if (ra != &a || rb != reinterpret_cast<cRZDate *>(&b)) ctx.Fail("previous weekday: return value is not out");
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("previous weekday(%x, %u): original %x, ours %x", d.julianDay, weekday, a.julianDay, b.julianDay);
+        if (ra != &a || rb != &b) ctx.Fail("previous weekday: return value is not out");
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("previous weekday(%x, %u): original %x, ours %x", d.julianDay, weekday, a.julianDay, b.julianDay);
     }
 }
 
@@ -369,7 +374,7 @@ DIFF_TEST(ReportText_DateFormat, kFormat)
             orig(&d, nullptr, &out, format);
             seen[0] = gRecord;
             gRecord = SprintfRecord();
-            reinterpret_cast<const cRZDate *>(&d)->Format(reinterpret_cast<cIGZString *>(&out), format);
+            appbase::cRZDateAdapters::Format(reinterpret_cast<const cRZDate *>(&d), nullptr, reinterpret_cast<cIGZString *>(&out), format);
             seen[1] = gRecord;
             ++ctx.cases;
             if (seen[0].calls != seen[1].calls || seen[0].self != seen[1].self || seen[0].format != seen[1].format ||
@@ -395,7 +400,7 @@ DIFF_TEST(ReportText_TimeFromDate, kFromDate)
         uint32_t hours = rng() % 3 ? rng() % 48 : rng();
         cRZTime a{0xA1A1A1A1}, b{0xA1A1A1A1};
         cRZTime *ra = orig(&a, &d, hours);
-        cRZTime *rb = cRZTime::FromDate(&b, reinterpret_cast<const cRZDate *>(&d), hours);
+        cRZTime *rb = reinterpret_cast<decltype(orig)>(&cRZTime::FromDate)(&b, &d, hours);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("from date: return value is not out");
         Expect(ctx, "from date", d.julianDay, a.seconds, b.seconds);
@@ -412,7 +417,7 @@ DIFF_TEST(ReportText_TimeDaylightStart, kDstStart)
         uint32_t year = i < 3000 ? i : RandomYear(rng);
         if (i >= 3000 && i < 3100) year = 1970 + i % 30;
         cRZTime a{0xA1A1A1A1}, b{0xA1A1A1A1};
-        cRZTime *ra = orig(&a, year), *rb = cRZTime::DaylightStart(&b, year);
+        cRZTime *ra = orig(&a, year), *rb = reinterpret_cast<decltype(orig)>(&cRZTime::DaylightStart)(&b, year);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("daylight start: return value is not out");
         Expect(ctx, "daylight start", year, a.seconds, b.seconds);
@@ -428,7 +433,7 @@ DIFF_TEST(ReportText_TimeDaylightEnd, kDstEnd)
         fixture.Set(RandomZone(rng), 1);
         uint32_t year = i < 3000 ? i : RandomYear(rng);
         cRZTime a{0xA1A1A1A1}, b{0xA1A1A1A1};
-        cRZTime *ra = orig(&a, year), *rb = cRZTime::DaylightEnd(&b, year);
+        cRZTime *ra = orig(&a, year), *rb = reinterpret_cast<decltype(orig)>(&cRZTime::DaylightEnd)(&b, year);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("daylight end: return value is not out");
         Expect(ctx, "daylight end", year, a.seconds, b.seconds);
@@ -513,7 +518,7 @@ DIFF_TEST(ReportText_TimeCtor, kTimeCtor)
         }
         cRZTime a{0xA1A1A1A1}, b{0xA1A1A1A1};
         cRZTime *ra = orig(&a, nullptr, &d, hour, minute, second);
-        cRZTime *rb = b.Construct(reinterpret_cast<const cRZDate *>(&d), hour, minute, second);
+        cRZTime *rb = appbase::cRZTimeAdapters::FromParts(&b, nullptr, *reinterpret_cast<const cRZDate *>(&d), hour, minute, second);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("time ctor: return value is not this");
         Expect(ctx, "time ctor", d.julianDay, a.seconds, b.seconds);
@@ -541,7 +546,7 @@ DIFF_TEST(ReportText_TimeNow, kTimeNow)
         fixture.Set(RandomZone(rng), RandomDaylight(rng));
         cRZTime a{0xA1A1A1A1}, b{0xA1A1A1A1};
         cRZTime *ra = orig(&a, nullptr);
-        cRZTime *rb = b.ConstructNow();
+        cRZTime *rb = appbase::cRZTimeAdapters::Now(&b, nullptr);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("now: return value is not this");
         ExpectClose(ctx, "now", a.seconds, b.seconds);
@@ -558,11 +563,11 @@ DIFF_TEST(ReportText_DateToday, kCtorToday)
         Garbage(a, rng);
         b = a;
         DateObject *ra = orig(&a, nullptr);
-        cRZDate *rb = reinterpret_cast<cRZDate *>(&b)->ConstructToday();
+        cRZDate *rb = appbase::cRZDateAdapters::Today(&b, nullptr);
         ++ctx.cases;
         if (ra != &a || rb != reinterpret_cast<cRZDate *>(&b)) ctx.Fail("today: return value is not this");
         // ORIGINAL-BUG (see ReportText.h): the date is Julian day 0 on both sides.
-        if (a.julianDay != b.julianDay || a.vtable != b.vtable) ctx.Fail("today: original %x, ours %x", a.julianDay, b.julianDay);
+        if (a.julianDay != b.julianDay || !vtpair::Same(a.vtable, b.vtable)) ctx.Fail("today: original %x, ours %x", a.julianDay, b.julianDay);
         if (a.julianDay != 0) ctx.Fail("today: expected the original's Julian day 0, got %x", a.julianDay);
     }
 }

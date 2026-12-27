@@ -12,15 +12,19 @@
 // bound and holder slots only, its own record in the persist stream) and the behaviour's cell.
 #include "difftest.h"
 #include "sg_transform_fx.h"
+#include "sg_tree_iterator_pools.h"
 #include "sgfx.h"
 
+#include "sg/cCompositionTreeIterators.h"
 #include "sg/cExplicitBoundNode.h"
 #include "sg/cTransformNode.h"
+#include "word_ptr.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <random>
+#include <vector>
 
 namespace sgtp {
 
@@ -195,7 +199,17 @@ private:
 // the class's own record and the level records: cSceneNode's cSGResource part) and NoteNode(label, node) (state of a node
 // kSkipWords leaves out, noted wherever the node words are) and kRootsOnly (every node a root: MakeTree links none, op 1
 // moves none, op 13's event names the node itself; a class whose nodes are scene roots, which the tree code cannot
-// nest: see tests/sg_scene_node.cpp) and kFixedFlags (flag bits 0-31 ops 2 and 20 never change).
+// nest: see tests/sg_scene_node.cpp) and kFixedFlags (flag bits 0-31 ops 2 and 20 never change). Lane 261126ad added
+// kTiedHits (op 22 sometimes starts slot 75's t at exactly the fake line's hit, so a strict hit < t comparison is tested
+// at its boundary; opt-in, so other Cfgs keep their draws).
+// A branch filter (cIBranchNodesStrategy) for the iterator walks: slot 0 classifies a node (0 visit, 1 skip its
+// children, 2 skip it and its children), by the node's place in the tree and a per-seed salt.
+inline constexpr Slot kFilterSlots[] = {
+    {1, Ret::Int, true, "Classify", "i"},
+    {1, Ret::Int, false, "DeletingDestructor", "u"},
+};
+inline constexpr drawfx::Iface kFilter{"BranchFilter", 2, kFilterSlots};
+
 namespace detail {
 struct NoScope {};
 template <class Cfg> constexpr uint32_t FixedFlagsOf()
@@ -243,11 +257,19 @@ public:
     struct World {
         sgfx::Nodes nodes;
         Fake ext[3];
-        Fake traversal, context, parent;
+        Fake traversal, context, parent, filter;
+        uint32_t filterSalt = 0;
         Parts parts;
         sgfx::Manager manager;
     };
     static inline World w;
+
+    static uint32_t Classify(Fake &, const uint32_t *a)
+    {
+        for (unsigned i = 0; i < w.nodes.count; ++i)
+            if (a[0] == P(w.nodes[i])) return (i * 7 + w.filterSalt) % 3;
+        return 0;
+    }
 
     static cICompositionTreeNode *__cdecl MakeOurs() { return Cfg::Create(); }
     static sgfx::Factory Maker(difftest::Context &ctx, bool original)
@@ -268,6 +290,11 @@ public:
         for (unsigned i = 0; i < 3; ++i) sgfx::MakeExtension(w.ext[i], 200 + i, rng() % 2);
         sgfx::MakeTraversal(w.traversal, 450, rng() % 3);
         sgfx::MakeNode(w.parent, 110);
+        w.parent.Returns(31, 0x31003100u); // its scene, so a climb that reaches it shows (const and not)
+        w.parent.Returns(32, 0x32003200u);
+        w.filter.Reset<kFilter>(760);
+        w.filter.On(0, &Classify);
+        w.filterSalt = rng() % 3;
         w.parts.Build(rng);
         w.nodes = sgfx::Nodes{};
         w.manager.Drop(); // the other side's
@@ -412,13 +439,32 @@ public:
             sgtx::NoteFloats("34 from", out34.mValues, 12);
             break;
         }
-        case 7: // the parent's answers (nodes or null: a scene node answers itself), the limit, the behaviour's
-            drawfx::Note("misc", {drawfx::Norm(n->GetFromParent31()), drawfx::Norm(n->GetFromParent32()), n->GetLimit55(),
+        case 7: { // the parent's answers (nodes or null: a scene node answers itself), the limit, the behaviour's;
+                  // then again with the roots under the fake parent, so the climb reaches a scene, and the roots restored
+            drawfx::Note("misc", {drawfx::Norm(n->GetSceneConst()), drawfx::Norm(n->GetScene()), n->GetLimit55(),
                                   n->IsActive(), n->GetEventCount()});
+            std::vector<cICompositionTreeNode *> roots;
+            for (unsigned i = 0; i < w.nodes.count; ++i)
+                if (!w.nodes[i]->GetParent()) roots.push_back(w.nodes[i]);
+            for (cICompositionTreeNode *r : roots)
+                r->SetLink(cICompositionTreeNode::kParentLink, reinterpret_cast<cICompositionTreeNode *>(&w.parent));
+            drawfx::Note("scene under a fake", {drawfx::Norm(n->GetSceneConst()), drawfx::Norm(n->GetScene())});
+            for (cICompositionTreeNode *r : roots) r->SetLink(cICompositionTreeNode::kParentLink, nullptr);
             break;
-        case 8: { // traversals
+        }
+        case 8: { // traversals, then a filtered iterator walk (43 / 44 with a filter, as the light rig asks)
             auto *t = reinterpret_cast<cICompositionTreeTraversal *>(&w.traversal);
             drawfx::Note("accept", {n->Accept(t), n->AcceptReadOnly(t)});
+            const bool isConst = rng() % 2;
+            const uint32_t order = rng() % 2;
+            cCompositionTreeNodeRange range{};
+            void *const result = isConst ? n->MakeIterator43(&range, order, &w.filter)
+                                         : n->MakeIterator44(&range, order, &w.filter);
+            drawfx::Note("filtered", {uint32_t(isConst), order, uint32_t(result == &range)});
+            unsigned steps = 0;
+            for (cICompositionTreeNodeIterator *it = range.mCurrent; it->Get() && steps++ < 64; it->Next())
+                drawfx::Note("walk", drawfx::Norm(it->Get()));
+            drawfx::Note("released", {range.mCurrent->Release(), range.mBegin->Release(), range.mEnd->Release()});
             break;
         }
         case 9: { // extensions
@@ -437,7 +483,7 @@ public:
         }
         case 10: { // content changed (the bounded levels take a transform; the transform node ignores them)
             cRigidTransform t = sgtx::RandomRigid(rng);
-            n->OnContentChanged(kBounded ? P(&t) : uint32_t(rng()), rng(), rng());
+            n->OnContentChanged(kBounded ? &t : AsPtr(rng()), AsPtr(rng()), rng());
             drawfx::Note("flags", n->GetFlags());
             if (kBounded) NoteTransform("world", n->GetWorldTransform());
             break;
@@ -490,11 +536,11 @@ public:
             for (float &f : v.mValues) f = sgtx::RandomFloat(rng);
             if (id == cITransformNode::kLimitAttribute) v.mValues[0] = std::bit_cast<float>(uint32_t(rng() % 2 ? 7 : rng()));
             const uint32_t extra = rng();
-            if (rng() % 2) n->SetAttribute(id, extra, P(&v));
+            if (rng() % 2) n->SetAttribute(id, extra, AsPtr(&v));
             cAttributeValue out;
             out.mType = 0x1111;
             for (float &f : out.mValues) f = 77.0f;
-            n->GetAttribute(P(&out), id, extra);
+            n->GetAttribute(AsPtr(&out), id, extra);
             drawfx::Note("type", out.mType);
             sgtx::NoteFloats("record", out.mValues, 7);
             NoteTransformState(As(n));
@@ -540,11 +586,13 @@ public:
             case 22: {
                 auto *lin = reinterpret_cast<nGZCompGeom::cILinear3 *>(&w.parts.linear);
                 float t = float(rng() % 100) / 4.0f;
+                if constexpr (requires { Cfg::kTiedHits; })
+                    if (rng() % 3 == 0) t = std::bit_cast<float>(w.parts.linear.value[0]);
                 if (rng() % 2) { // a stale cached transform when the slots run
                     const cRigidTransform moved = sgtx::RandomRigid(rng);
                     As(n)->SetTranslation(&moved.mValues[0]);
                 }
-                drawfx::Note("73", uint8_t(b->IntersectsBound(rng(), rng())));
+                drawfx::Note("73", uint8_t(b->IntersectsBound(AsPtr(rng()), AsPtr(rng()))));
                 drawfx::Note("74", uint8_t(b->IntersectsLinear(lin)));
                 const bool hit = b->FirstHitLinear(&t, lin);
                 drawfx::Note("75", {uint8_t(hit), std::bit_cast<uint32_t>(t)});
@@ -611,7 +659,12 @@ public:
     static void Slots(difftest::Context &ctx)
     {
         Registries registries;
-        sgfx::CheckSides(ctx, "slots", kSeeds, Build, [&](bool original, std::mt19937 &rng) {
+        sgpools::Pools pools; // the filtered walk's iterator blocks (op 8)
+        auto build = [](uint32_t seed, drawfx::Cells &cells) {
+            Build(seed, cells);
+            sgpools::Pools::Reset(seed);
+        };
+        sgfx::CheckSides(ctx, "slots", kSeeds, build, [&](bool original, std::mt19937 &rng) {
             MakeTree(Maker(ctx, original), rng);
             w.nodes.NoteShape("built");
             NoteNodes("built");

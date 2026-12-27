@@ -29,6 +29,7 @@
 // count, a missing overwrite or previous copy, a previous written when null.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
@@ -89,7 +90,7 @@ void DumpCell(Blob &b, const GridCell &cell)
     b.push_back(cell.mGroup);
     b.push_back(cell.mInstance);
     b.push_back(cell.mFlags);
-    b.push_back(cell.mText.mVTable == GameAddress<void>(cRZString::kVTable));
+    b.push_back(vtpair::IsTable(cell.mText.mVTable, 0xd9b470));
     b.push_back(cell.mText.mRefCount);
     b.push_back(HashText(cell.mText.ToChar()));
     b.push_back(cell.mText.Strlen());
@@ -167,7 +168,7 @@ DIFF_TEST(LegacyGridMatrix_Construct, 0x85d3bc)
             {
                 difftest::AllocationCounter counter;
                 if (side)
-                    result = legacygrid::ConstructGridMatrix(memory, nullptr);
+                    result = CellMatrix::Construct(reinterpret_cast<CellMatrix *>(memory), nullptr);
                 else
                     result = ctx.Original<ConstructFn>(kConstruct)(memory, nullptr);
                 counter.Stop();

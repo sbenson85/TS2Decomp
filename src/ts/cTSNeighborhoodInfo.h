@@ -177,7 +177,9 @@ public:
     uint32_t mVersion;                 // +0xa0 the version word of the last Read (10 by default)
     int32_t mCategory;                 // +0xa4 saved from version 8, else derived from mKind
     uint32_t mKind;                    // +0xa8 saved from version 4 (1 by default)
-    uint32_t mFieldAC;                 // +0xac saved from version 6
+    // Not 0 when the neighbourhood is shown at night (the game state controller then sets the clock state to night;
+    // cLightingManagerMessages toggles it). 1 for a downtown saved before version 6.
+    uint32_t mShownAtNight;          // +0xac saved from version 6
     cGZPersistResourceKey mKey;        // +0xb0 the persist face's resource key
     void *mRecord;                     // +0xc0 counted, created on demand
     int32_t mSlotValues[4];            // +0xc4 saved as bytes from version 10 (1, 2, 3, 0 by default)
@@ -196,7 +198,7 @@ namespace nhinfo {
 constexpr uint32_t kSerialFace = 0x4;
 constexpr uint32_t kPersistFace = 0x8;
 constexpr uint32_t kDescribeFace = 0xc;
-constexpr uint32_t kUnknownFace = 0x10;
+constexpr uint32_t kGZUnknownFace = 0x10;
 } // namespace nhinfo
 
 // The RVA hooks' entry points (src/hook/tables/cTSNeighborhoodInfo.cpp). Every record the game creates carries our vtables, so

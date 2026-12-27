@@ -19,10 +19,11 @@
 
 namespace nGZSceneGraph {
 
-// An entry of an array attribute's name list (8 bytes; the words are not interpreted here).
+// An entry of an array attribute's name list (8 bytes: two texts, the group and the name; cShapeRefNode's parameter lists hold the material's name
+// and the parameter's).
 struct cArrayAttributeEntryName {
-    uint32_t mWord0;
-    uint32_t mWord1;
+    const char *mGroup;
+    const char *mName;
 };
 static_assert(sizeof(cArrayAttributeEntryName) == 8, "cArrayAttributeEntryName size");
 
@@ -47,7 +48,7 @@ struct cArrayAttributeEntryRange {
 };
 static_assert(sizeof(cArrayAttributeEntryRange) == 0xc, "cArrayAttributeEntryRange size");
 
-class cNullArrayAttributeEntryIterator final : public cIArrayAttributeEntryIterator {
+class cNullArrayAttributeEntryIterator : public cIArrayAttributeEntryIterator {
 public:
     cNullArrayAttributeEntryIterator() = default;
     virtual ~cNullArrayAttributeEntryIterator() = default; // the deleting destructor 0xa37080 is slot 10
@@ -62,6 +63,8 @@ public:
     void Previous() override;                                               // shared 0x140fe0: nothing
     void Advance(int32_t count) override;                                   // shared 0x300a0: nothing
     cArrayAttributeEntryName At(int32_t index) override;                    // shared 0x1aac30: slot 5, the index ignored
+
+    static cArrayAttributeEntryRange *MakeEmptyRange(cArrayAttributeEntryRange *out);
 
     uint32_t mRefCount = 0; // +4
 };

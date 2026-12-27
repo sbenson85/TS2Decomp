@@ -24,7 +24,7 @@ public:
     virtual void Next() = 0;                                           // 6: to the next set bit with a name
 };
 
-class cRenderGroupNameIterator final : public cIRenderGroupNameIterator {
+class cRenderGroupNameIterator : public cIRenderGroupNameIterator {
 public:
     static constexpr int32_t kEnd = 0x20;
 

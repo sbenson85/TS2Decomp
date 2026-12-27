@@ -1,84 +1,77 @@
+// nTSSG::cTSSGSystem: the one-line slots (getters and setters of the primary face, the service face's id and priority).
+// See src/sg/cTSSGSystem.h.
 #include "sg/cTSSGSystem.h"
 
 namespace nTSSG {
 
-uint32_t cTSSGSystemPrimary::GetFieldDword2C4()
+// ---- cIGZSystemService ----
+
+uint32_t cTSSGSystem::GetServiceID() { return kServiceId; }
+
+int32_t cTSSGSystem::GetServicePriority() { return kPriority; }
+
+// ---- cITSSGSystem ----
+
+void cTSSGSystem::SetPrerenderFramesLeft(uint32_t value) { mPrerenderFramesLeft = value; }
+
+void cTSSGSystem::RequestNhoodRefresh() { mNhoodRefreshPending = 1; }
+
+void *cTSSGSystem::GetUnidentifiedC0() { return mObjectModule.mObject; }
+void *cTSSGSystem::GetSceneManager() { return mSceneManager.mObject; }
+void *cTSSGSystem::GetWallManager() { return mWallManager.mObject; }
+void *cTSSGSystem::GetFenceManager() { return mFenceManager.mObject; }
+void *cTSSGSystem::GetPoolManager() { return mPoolManager.mObject; }
+void *cTSSGSystem::GetLotSkirt() { return mLotSkirt.mObject; }
+void *cTSSGSystem::GetFloorManager() { return mFloorManager.mObject; }
+void *cTSSGSystem::GetTerrain() { return mTerrain.mObject; }
+void *cTSSGSystem::GetNHoodTerrain() { return mNHoodTerrain.mObject; }
+void *cTSSGSystem::GetNHoodOccupants() { return mNHoodOccupants.mObject; }
+void *cTSSGSystem::GetVideoBroadcastManager() { return mVideoBroadcastManager.mObject; }
+void *cTSSGSystem::GetLotImposterDisplay() { return mLotImposterDisplay.mObject; }
+void *cTSSGSystem::GetNHoodAutomata() { return mNHoodAutomata.mObject; }
+
+void *cTSSGSystem::GetOverlayManager(int32_t index)
 {
-    return *reinterpret_cast<uint32_t *>(reinterpret_cast<uintptr_t>(this) + 0x2c4);
+    // ORIGINAL-BUG: 0x250510 compares the index signed (jge 9), so a negative index reads before mOverlays. Every caller
+    // passes 0..8.
+    if (index >= 9) return nullptr;
+    return mOverlays[index].mObject;
 }
 
-void cTSSGSystemPrimary::SetFieldDword2C4(uint32_t value)
-{
-    *reinterpret_cast<uint32_t *>(reinterpret_cast<uintptr_t>(this) + 0x2c4) = value;
-}
+void *cTSSGSystem::GetQueryStrategyManager() { return mQueryStrategyManager.mObject; }
+void *cTSSGSystem::GetLightRigManager() { return mLightRigManager.mObject; }
+void *cTSSGSystem::GetLightMapManager() { return mLightMapManager.mObject; }
+void *cTSSGSystem::GetLightingManager() { return mLightingManager.mObject; }
+void *cTSSGSystem::GetShadowManager() { return mShadowManager.mObject; }
+void *cTSSGSystem::GetAnimManager() { return mAnimManager.mObject; }
+void *cTSSGSystem::GetAnimTimer() { return mAnimTimer.mObject; }
+void *cTSSGSystem::GetViewService() { return mViewService.mObject; }
+void *cTSSGSystem::GetCinematicController() { return mCinematicController.mObject; }
 
-void cTSSGSystemPrimary::SetFlag3A8()
-{
-    *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x3a8) = 1;
-}
+uint8_t cTSSGSystem::IsCinematicHeld() { return mCinematicHeld; }
 
-uint32_t cTSSGSystemPrimary::GetFieldDword3A4()
-{
-    return *reinterpret_cast<uint32_t *>(reinterpret_cast<uintptr_t>(this) + 0x3a4);
-}
+uint32_t cTSSGSystem::GetPrerenderFramesLeft() { return mPrerenderFramesLeft; }
 
-uint8_t cTSSGSystemPrimary::GetFieldByte162()
-{
-    return *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x162);
-}
+void *cTSSGSystem::GetRoofManager() { return mRoofManager.mObject; }
+void *cTSSGSystem::GetLotImposterManager() { return mLotImposterManager.mObject; }
+void *cTSSGSystem::Get3DUIManager() { return m3DUIManager.mObject; }
+void *cTSSGSystem::GetRugManager() { return mRugManager.mObject; }
+void *cTSSGSystem::GetCurvedPoolManager() { return mCurvedPoolManager.mObject; }
+void *cTSSGSystem::GetTerrainCutoutManager() { return mTerrainCutoutManager.mObject; }
+void *cTSSGSystem::GetTerrainSnowManager() { return mTerrainSnowManager.mObject; }
+void *cTSSGSystem::GetAwningManager() { return mAwningManager.mObject; }
+void *cTSSGSystem::GetSeasonManager() { return mSeasonManager.mObject; }
 
-uint8_t cTSSGSystemPrimary::GetFieldByte18E()
-{
-    return *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x18e);
-}
+// The render options DoMessage stores, one byte each.
+uint8_t cTSSGSystem::DisplayPaths() { return mRenderOptions[2]; }
+uint8_t cTSSGSystem::DisplayLookAtBoxes() { return mRenderOptions[3]; }
+uint8_t cTSSGSystem::DisplayMissingAnimations() { return mRenderOptions[4]; }
+uint8_t cTSSGSystem::AnimationPrediction() { return mRenderOptions[6]; }
 
-uint8_t cTSSGSystemPrimary::GetFieldByte18A()
-{
-    return *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x18a);
-}
+float *cTSSGSystem::GetCameraPosition() { return mCameraPosition; }
+float *cTSSGSystem::GetCameraDirection() { return mCameraDirection; }
+float *cTSSGSystem::GetActorBounds() { return mActorBounds; }
 
-uint8_t cTSSGSystemPrimary::GetFieldByte18B()
-{
-    return *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x18b);
-}
-
-uint8_t cTSSGSystemPrimary::GetFieldByte18C()
-{
-    return *reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(this) + 0x18c);
-}
-
-void *cTSSGSystemPrimary::AddressOf374()
-{
-    return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(this) + 0x374);
-}
-
-void *cTSSGSystemPrimary::AddressOf380()
-{
-    return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(this) + 0x380);
-}
-
-void *cTSSGSystemPrimary::AddressOf38C()
-{
-    return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(this) + 0x38c);
-}
-
-uint32_t cTSSGSystemPrimary::GetDwordArrayC4(int32_t index)
-{
-    // The original's cmp/jge is signed, so every negative index takes the read path. The address wraps modulo 2^32
-    // (index * 4 is a 32-bit lea/imul result), so index 0x80000000 reads the dword at +0xc4 itself.
-    if (index >= 9) return 0;
-    uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this)) + 0xc4u + static_cast<uint32_t>(index) * 4u;
-    return *reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(addr));
-}
-
-uint32_t cTSSGSystemServiceSub::GetServiceID()
-{
-    return 0x9a353ce8u;
-}
-
-uint32_t cTSSGSystemServiceSub::GetServicePriority()
-{
-    return 0xfff0bdc0u;
-}
+uint32_t cTSSGSystem::GetRenderInsideVisibleObjects() { return mRenderInsideVisibleObjects; }
 
 } // namespace nTSSG

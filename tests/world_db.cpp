@@ -17,13 +17,15 @@
 // 0xd0e000, 0xd0f630), heights (0xd0de50, 0xd13ac0, 0xd13700), bounds tests (0xd0f7f0, 0xd0f8f0, 0xd0f850, 0xd0f9a0,
 // 0xd0f690, 0xd0f700), the getters (0xd10ef0, 0xd10f20, 0xd10e40, 0xd10e80, 0xd10d80, 0xd10db0, 0xd11040, 0xd11070,
 // 0xd10f70, 0xd10de0, 0xd10ed0, 0xd10e00, 0xd10ec0, 0xd0e2c0, 0xd0db20, 0xd13160, 0xd10d40 and the folded one-liners), and
-// the forwarders of the slots still game code (Load 0xd0fb30, Create 0xd0ef80).
+// Load (0xd0fb30, with 0xd137b0) and Create (0xd0ef80). Init reaches SetUpStatics (0xd15080). Create and Load reach the lot
+// helpers through their callers: the lot heights (0xd155b0, 0xd165f0, 0xd16d20), the lot edges and road sides (0xd15240,
+// 0xd15860, 0xd15660, 0xd13a60) and the smoothing (0xd15190, 0xd16850, 0xd16da0, 0xd16e70, 0xd16cd0, 0xd15750).
 //
-// Every object the database reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject: the
+// Every object the database reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework: the
 // message registry, the settings service), the director's CreateInstance (terrain, roofs, pools, curved pools, partitions,
 // outside support, proxy manager), the app singleton, the persist system, the message server (0x9c5a89 stood in for: posted
 // and sent messages logged by content, with the change record they carry), streams, strings. Recorders stand in for the
-// original callees nobody has replaced (0xd15080, 0xd17090, 0xd0d040, 0x81e800, 0x81ea20, 0x801530, 0xd0fb30, 0xd0ef80);
+// original callees nobody has replaced (0x81e800, 0x81ea20, 0x81ee30, 0x801530; 0xd16a90 and 0x7e04a0 stand-ins log theirs);
 // the pattern table (0x813b30), cRZString and the tile of a point (0x7dd9d0) are the game's own code on both sides; the
 // object index is the game's cVertexLayer (0xd146c0, its Add / Remove / Contains / ValueOf) on the original side and ours
 // (world/cVertexLayer.h) on ours, its maps compared as trees;
@@ -35,15 +37,20 @@
 // FindObject, the heights' clamp against absolute bounds); the test calls those only with tiles whose cell the original's
 // indexing keeps inside the grid, and keeps the origin at -1 or 0 (AddObjectRects lists cells relative to the origin and
 // checks them against the absolute bounds).
+#include "free_recorder.h"
 #include "rz/RZMessageServer.h"
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "gz/cIGZPropertySet.h"
 #include "rz/cRZString.h"
+#include "world/WorldHeights.h"
+#include "world/WorldMessageData.h"
+#include "world/cLotEdgeHelper.h"
 #include "world/cWorldDB.h"
 
 #include <cmath>
@@ -59,6 +66,27 @@
 namespace worlddb_test {
 
 using namespace nTSWorld;
+
+template <class T> const void *VTableOf()
+{
+    static const void *const table = [] {
+        T obj{};
+        const void *word = nullptr;
+        std::memcpy(&word, &obj, sizeof word);
+        return word;
+    }();
+    return table;
+}
+
+const vtpair::Entry kWorldDBPairs[] = {
+    {"nTSWorld::cFloorPatternChange", cFloorPatternChange::kOriginalVTable, &VTableOf<cFloorPatternChange>},
+    {"nTSWorld::cFloorElevationChange", cFloorElevationChange::kOriginalVTable, &VTableOf<cFloorElevationChange>},
+    {"nTSWorld::cTerrainElevationChange", cTerrainElevationChange::kOriginalVTable, &VTableOf<cTerrainElevationChange>},
+    {"nTSWorld::cFloorVisibilityChange", cFloorVisibilityChange::kOriginalVTable, &VTableOf<cFloorVisibilityChange>},
+    {"cHighestAllowedLevelCheat", cHighestAllowedLevelCheat::kOriginalVTable, &VTableOf<cHighestAllowedLevelCheat>},
+    {"cRoofSlopeFactorCheat", cRoofSlopeFactorCheat::kOriginalVTable, &VTableOf<cRoofSlopeFactorCheat>},
+};
+REGISTER_VT_PAIRS(kWorldDBPairs);
 using svcfx::Blob;
 using svcfx::Ev;
 using svcfx::F;
@@ -74,6 +102,21 @@ enum : unsigned {
     kServer, kApp, kHolder, kLotLink, kLot, kCatalog, kEntry, kMessage, kStd, kStream, kName, kOut, kWriter,
 };
 
+// Two fakes answer a second role: the registry is also the cheat system (its slot 4 AddCommand: SetUpStatics), the
+// catalog also the object table (its slot 29 FindObject: RebuildDerived, which finds no object, so every entry is dropped;
+// tests/world_db_rebuild.cpp drives it with objects).
+constexpr unsigned kCheats = kRegistry;
+constexpr unsigned kObjects = kCatalog;
+// Create's (0xd0ef80) cast: the app singleton's neighbourhood (kHolder) hands out the lot info (kLotLink), whose base lot
+// info is kLot; the catalog entry is also the neighbourhood terrain (its slot 11 the height), the incoming message also
+// the globals' slot 12 object (only handed to the stood-in 0xd16a90), the writer also the lot's segment (passed through).
+constexpr unsigned kNeighborhood = kHolder;
+constexpr unsigned kLotInfo = kLotLink;
+constexpr unsigned kBaseLot = kLot;
+constexpr unsigned kNhoodTerrain = kEntry;
+constexpr unsigned kQuery = kMessage;
+constexpr unsigned kSegment = kWriter;
+
 std::mt19937 gRng;
 uint32_t Draw(uint32_t n) { return uint32_t(gRng() % n); }
 uint32_t Bool() { return 0x100u | Draw(2); }
@@ -82,6 +125,7 @@ struct World {
     bool settings;   // the settings service answers
     bool proxies;    // the director makes a proxy manager
     bool entry;      // the catalog has a default floor
+    bool cheats;     // the framework has a cheat system
     float values[4]; // the setting values handed to DoMessage
 };
 World gWorld;
@@ -108,6 +152,17 @@ void LogRZString(uint32_t at)
 const char *const kPatternNames[] = {"Floor_Wood", "floor_wood", "Tile_Blue", "Carpet", "A Long Pattern Name, Over Fifteen", "x"};
 constexpr unsigned kPatternCount = sizeof(kPatternNames) / sizeof(kPatternNames[0]);
 const char *PatternName(uint32_t k) { return k >= kPatternCount ? nullptr : kPatternNames[k]; }
+// A pattern name as logged: the catalog's strings (kPatternNames, the same pointers on both sides), null and the test's
+// unset marker by address; any other (the underlay: a literal in each side's image) by its text (FNV-1a, tagged).
+uint32_t NameWord(const char *name)
+{
+    if (!name || P(name) == 0x5e5e5e5eu) return P(name);
+    for (const char *k : kPatternNames)
+        if (name == k) return P(name);
+    uint32_t hash = 2166136261u;
+    for (const char *c = name; *c; ++c) hash = (hash ^ uint8_t(*c)) * 16777619u;
+    return 0x7e000000u | (hash & 0xffffff);
+}
 
 // ---- stand-ins ----
 
@@ -120,9 +175,6 @@ constexpr const char *RecordKinds(uint32_t rva)
 {
     switch (rva) {
     case 0x81e800: return "pd"; // the object, a word
-    case 0xd0d040: return "dd";
-    case 0xd0ef80: return "ddd";
-    case 0xd0fb30: return "dd";
     default: return "";
     }
 }
@@ -144,16 +196,6 @@ template <uint32_t Rva, unsigned... I> const void *RecordAt(std::integer_sequenc
     return reinterpret_cast<const void *>(&Record<Rva, I...>);
 }
 template <uint32_t Rva, unsigned N> const void *RecordFor() { return RecordAt<Rva>(std::make_integer_sequence<unsigned, N>()); }
-// The __cdecl callees: one argument (the database) or none.
-void __cdecl SetUpStatics()
-{
-    Ev(0xf0d15080u);
-}
-void __cdecl RebuildDerived(uint32_t world)
-{
-    Ev(0xf0d17090u);
-    Ev(svcfx::Norm(world));
-}
 
 // ---- fake handlers ----
 
@@ -163,8 +205,26 @@ uint32_t GetSystemService(Obj *, uint32_t *a)
     *reinterpret_cast<void **>(uintptr_t(a[2])) = nullptr;
     if (a[0] == 0x04fa845b) return HandOut(a[2], F(kRegistry));
     if (a[0] == 0x0ac1887e) return gWorld.settings ? HandOut(a[2], F(kSettings)) : 0;
+    if (a[0] == 0x2a4915ea) return gWorld.cheats ? HandOut(a[2], F(kCheats)) : 0;
     return 0;
 }
+// The cheat system's slot 4 (the command): the cheat logged by its vtable and fields, then freed (the game's system keeps it).
+uint32_t AddCommand(Obj *, uint32_t *a)
+{
+    auto *const cheat = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
+    Ev(vtpair::ToGame(cheat[0]) - P(GameAddress<void>(0)));
+    Ev(cheat[1]);
+    Ev(cheat[2]);
+    ::operator delete(cheat);
+    return Bool();
+}
+// The partitions' slot 11 (delta, top): `top` is a bool, its upper bytes left as they were.
+uint32_t ShiftPartitions(Obj *, uint32_t *a)
+{
+    Ev(a[1] & 0xff);
+    return 0;
+}
+
 // The director framework's slot 3 CreateInstance (class, iid, out).
 uint32_t CreateInstance(Obj *, uint32_t *a)
 {
@@ -189,7 +249,7 @@ uint32_t Watch(Obj *, uint32_t *a)
 {
     LogKey(a[2]);
     const auto *value = reinterpret_cast<const uint32_t *>(uintptr_t(a[3]));
-    Ev(value[0] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(value[0]) - P(GameAddress<void>(0))); // our Any table as the game's
     Ev(value[1] & 0xff);
     return Bool();
 }
@@ -202,7 +262,7 @@ uint32_t Unwatch(Obj *, uint32_t *a)
 // A posted or sent message: the fake incoming message by identity; a standard message by content and its change record.
 void LogRecord(const uint32_t *record)
 {
-    const uint32_t vt = record[0] - P(GameAddress<void>(0));
+    const uint32_t vt = vtpair::ToGame(record[0]) - P(GameAddress<void>(0));
     Ev(vt);
     Ev(record[1]);
     unsigned words = 0;
@@ -223,7 +283,7 @@ void LogPosted(uint32_t message)
         return;
     }
     const auto *words = reinterpret_cast<const uint32_t *>(uintptr_t(message));
-    Ev(words[0] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(words[0]) - P(GameAddress<void>(0)));
     Ev(words[1]);
     Ev(words[2] & 0xff);
     Ev(words[3]);
@@ -251,7 +311,12 @@ uint32_t __fastcall ServerSend(Obj *self, void *, uint32_t message, uint32_t fla
     return Bool();
 }
 
-// The incoming message's QueryInterface: the standard message face, or nothing.
+uint32_t NameIsEqual(Obj *, uint32_t *a)
+{
+    const char *const text = reinterpret_cast<const char *>(uintptr_t(a[0]));
+    LogText(text, text ? std::strlen(text) : 0);
+    return Bool();
+}
 uint32_t MessageQuery(Obj *, uint32_t *a)
 {
     if (a[0] != 0x65297976 || Draw(6) == 0) return 0;
@@ -301,6 +366,60 @@ uint32_t NameFromChar(Obj *, uint32_t *a)
     return 0;
 }
 
+// ---- Create's world (0xd0ef80): the lot, the neighbourhood, its terrain, the lot's saved bytes ----
+
+const float kElevations[] = {0.0f, 1.25f, -3.5f, 12.0f};
+struct LotSetup {
+    void *object;          // the database being made
+    int32_t originX, originY, width, depth, bounds[4];
+    float elevation, cellSize;
+    uint32_t roads;        // which tiles are roads (a hash seed)
+    unsigned read;         // the persist read: 0 nothing read, 1 read, 2 read but 0 returned, 3 read and 0x100 returned
+    bool wrongClass;       // the record's class id is not the grid's
+    bool loading;          // the reads are Load's (LoadRead), not Create's
+    int32_t lotId;         // the lot info's id (slot 18): 0 for none
+};
+LotSetup gLot;
+
+void LogMarker(Obj *self, unsigned slot)
+{
+    Ev(svcfx::evCall);
+    Ev(self->id);
+    Ev(slot);
+}
+float __fastcall CellSize(Obj *self, void *)
+{
+    LogMarker(self, 50);
+    return gLot.cellSize;
+}
+void __fastcall LotOrigin(Obj *self, void *, int32_t *x, int32_t *y)
+{
+    LogMarker(self, 10);
+    *x = gLot.originX;
+    *y = gLot.originY;
+}
+void __fastcall LotBounds(Obj *self, void *, int32_t *rect)
+{
+    LogMarker(self, 12);
+    for (int i = 0; i < 4; ++i) rect[i] = gLot.bounds[i];
+}
+float __fastcall LotElevation(Obj *self, void *)
+{
+    LogMarker(self, 16);
+    return gLot.elevation;
+}
+void __fastcall BaseSize(Obj *self, void *, int32_t *width, int32_t *depth)
+{
+    LogMarker(self, 5);
+    *width = gLot.width;
+    *depth = gLot.depth;
+}
+uint32_t Bits(float f);
+float __fastcall NhoodHeight(Obj *self, void *, float x, float z);
+bool __cdecl IsRoad(const int32_t *tile);
+void __fastcall MarkRoadSide(const uint8_t *edges, void *, int32_t side);
+uint32_t ReadFromSegment(Obj *, uint32_t *a);
+
 // ---- building the fakes ----
 
 void BuildFakes(uint32_t seed)
@@ -310,6 +429,7 @@ void BuildFakes(uint32_t seed)
     gWorld.settings = true;
     gWorld.proxies = rng() % 4 != 0;
     gWorld.entry = rng() % 4 != 0;
+    gWorld.cheats = rng() % 4 != 0;
     gSettingValue[0] = P(GameAddress<void>(0xd9f534));
     gSettingValue[1] = rng() % 3 == 0 ? 0x100u : rng() % 4 == 0 ? 0x80000000u | rng() % 9 : rng() % 9;
 
@@ -332,6 +452,10 @@ void BuildFakes(uint32_t seed)
     F(kPartitions).Set(6, "dd", 0x66);
     F(kPartitions).Set(7, "p", 0x77);
     F(kPartitions).Set(13, 0, 0x1313);
+    F(kPartitions).Set(11, "dx", 0, &ShiftPartitions);
+    F(kCheats).Set(4, "x", 0, &AddCommand);
+    F(kApp).Set(26, 0, &F(kObjects));
+    F(kObjects).Set(29, "d", 0u);
     F(kProxies).Set(7, "p", 0x77);
     F(kProxies).Set(5, "p", 0x55);
     F(kPersist).Set(72, "ppd", 0, [](Obj *, uint32_t *) { return Bool(); });
@@ -342,6 +466,7 @@ void BuildFakes(uint32_t seed)
     F(kHolder).Set(57, "d", &F(kLotLink));
     F(kLotLink).Set(4, 0, &F(kLot));
     F(kLot).Set(24, "d", 0, [](Obj *, uint32_t *) { return Bool(); });
+    F(kLot).Set(10, 0, static_cast<uint32_t>(rng() % 4)); // the base lot's rotation, for the lot-edge helper
     F(kCatalog).Set(43, "d", gWorld.entry ? &F(kEntry) : nullptr);
     F(kEntry).Set(7, 0, kPatternNames[rng() % kPatternCount]);
     F(kMessage).Set(0, "dp", 0, &MessageQuery);
@@ -353,8 +478,56 @@ void BuildFakes(uint32_t seed)
     F(kStream).Set(15, "p", 0, &StreamString);
     F(kName).Set(5, 0, gNameText);
     F(kName).Set(7, 0, 0u);
-    F(kName).Set(10, "p-", 0, [](Obj *, uint32_t *) { return Bool(); });
+    F(kName).Set(10, "x-", 0, &NameIsEqual);
     F(kOut).Set(4, "p", 0, &NameFromChar);
+
+    // Create's lot (see LotSetup): the neighbourhood, its terrain and the lot.
+    static const char *const kNhoodNames[] = {"European", "european", "Pleasantview", "EUROPEAN"};
+    gLot = {};
+    gLot.originX = int32_t(rng() % 3 == 0 ? 0x80000001u : rng() % 40);
+    gLot.originY = int32_t(rng() % 40);
+    gLot.width = int32_t(rng() % 7);
+    gLot.depth = int32_t(rng() % 7);
+    // The lot's rect: x0 <= x1, y0 <= y1 (LotEdges sizes a vector by its area, as the game's lots allow).
+    gLot.bounds[0] = int32_t(rng() % 8);
+    gLot.bounds[1] = int32_t(rng() % 8);
+    gLot.bounds[2] = gLot.bounds[0] + int32_t(rng() % 6);
+    gLot.bounds[3] = gLot.bounds[1] + int32_t(rng() % 6);
+    gLot.elevation = kElevations[rng() % 4];
+    gLot.cellSize = rng() % 2 ? 10.0f : 2.5f;
+    gLot.roads = uint32_t(rng());
+    gLot.read = unsigned(rng() % 4);
+    gLot.wrongClass = rng() % 5 == 0;
+    F(kApp).Set(11, 0, &F(kNhoodTerrain));
+    F(kApp).Set(12, 0, &F(kQuery));
+    F(kNhoodTerrain).table[11] = reinterpret_cast<void *>(&NhoodHeight);
+    F(kNeighborhood).table[50] = reinterpret_cast<void *>(&CellSize);
+    F(kNeighborhood).Set(52, 0, 0x40u + uint32_t(rng() % 3));
+    F(kNeighborhood).Set(53, 0, 0x40u + uint32_t(rng() % 3));
+    F(kNeighborhood).Set(65, 0, kNhoodNames[rng() % 4]);
+    F(kLotInfo).table[10] = reinterpret_cast<void *>(&LotOrigin);
+    F(kLotInfo).table[12] = reinterpret_cast<void *>(&LotBounds);
+    F(kLotInfo).table[16] = reinterpret_cast<void *>(&LotElevation);
+    F(kLotInfo).Set(23, 0, 0x5a5a5a00u | uint32_t(rng() % 4)); // a byte: the rest of EAX is junk
+    F(kBaseLot).table[5] = reinterpret_cast<void *>(&BaseSize);
+    F(kBaseLot).Set(14, "d", 0, [](Obj *, uint32_t *) { return Bool(); });
+    F(kTerrain).Set(7, "dp", 0x77);
+    F(kTerrain).Set(8, "dp", 0x88);
+    for (unsigned k : {kRoofs, kPools, kCurved}) F(k).Set(7, 0, 0x77);
+    F(kPartitions).Set(10, 0, 0x1010);
+    F(kPersist).Set(73, "ppdd", 0, &ReadFromSegment);
+    // Load's (0xd0fb30) cast: the framework's layers load from the segment, the lot info names its lot.
+    F(kTerrain).Set(6, "pp", 0x66);
+    F(kTerrain).Set(39, "p", 0x39);
+    for (unsigned k : {kRoofs, kPools, kCurved}) F(k).Set(6, "p", 0x66);
+    F(kPartitions).Set(8, "p", 0x88);
+    F(kPartitions).Set(12, "d", 0x1212);
+    F(kOutside).Set(6, 0, 0x66);
+    F(kProxies).Set(6, "p", 0x66);
+    F(kProxies).Set(8, "p", 0x88);
+    F(kBaseLot).Set(23, "d", 0x2323);
+    gLot.lotId = rng() % 3 == 0 ? 0 : 1 + int32_t(rng() % 40);
+    F(kLotInfo).Set(18, 0, uint32_t(gLot.lotId));
 
     *GameAddress<void *>(svcfx::kAppCell) = &F(kApp);
     *GameAddress<void *>(0x10c9378) = &F(kService);
@@ -387,6 +560,94 @@ void *Build(difftest::Context &ctx, Blob &b, bool ours)
 }
 
 uint32_t Word(const uint8_t *m, uint32_t off) { return *reinterpret_cast<const uint32_t *>(m + off); }
+
+// ---- Create's stand-ins that read the database ----
+
+// The neighbourhood terrain's height under a point: uneven, so the snapping and the smoothing have work to do.
+float __fastcall NhoodHeight(Obj *self, void *, float x, float z)
+{
+    LogMarker(self, 11);
+    Ev(Bits(x));
+    Ev(Bits(z));
+    // Returned rounded to a float, as the game's terrain returns it (the original subtracts the lot's elevation from
+    // the x87 return register as it stands: an unrounded return would differ from ours, which stores it first).
+    // A slope plus rough bumps: on a smooth slope the smoothing settles in a few passes, which hides its pass count.
+    const uint32_t cell = uint32_t(int32_t(std::floor(x))) * 0x9e3779b1u ^ uint32_t(int32_t(std::floor(z))) * 0x85ebca6bu;
+    const double bump = double((cell >> 13) % 9) * 0.45;
+    const volatile float height = float(std::fmod(double(x) * 0.137 + double(z) * 0.291, 3.7) + bump) + 0.5f;
+    return height;
+}
+// TerrainTypeIsRoad (0x7e04a0, __cdecl): the tile logged, a road where the hash says.
+bool __cdecl IsRoad(const int32_t *tile)
+{
+    Ev(0xf07e04a0u);
+    for (int i = 0; i < 3; ++i) Ev(uint32_t(tile[i]));
+    // One tile in five, or (a quarter of the lots) one in 97: roads fix the vertices around them, and a lot full of
+    // them leaves the smoothing only small patches, which settle in a few passes.
+    const uint32_t every = gLot.roads % 4 == 0 ? 97 : 5;
+    return (uint32_t(tile[0] * 7 + tile[1] * 13) + gLot.roads) % every == 0;
+}
+// 0xd16a90 (__thiscall, the edges object and a side): what the edges object holds by then, by value.
+void __fastcall MarkRoadSide(const uint8_t *edges, void *, int32_t side)
+{
+    const auto word = [edges](uint32_t off) { return *reinterpret_cast<const uint32_t *>(edges + off); };
+    Ev(0xf0d16a90u);
+    Ev(uint32_t(side));
+    for (uint32_t off = 0; off <= 0x10; off += 4) Ev(svcfx::Norm(word(off)));
+    Ev(edges[0x14]);
+    for (uint32_t off = 0x18; off <= 0x34; off += 4) Ev(word(off));
+    Ev(word(0x44));                       // the visited bits' count
+    Ev((word(0x3c) - word(0x38)) / 4);    // their words
+    Ev(word(0x48));
+}
+// The persist system's slot 73 (resource, segment, instance, metadata): the byte grid read from a scripted record (or
+// not), the answer as gLot says.
+uint32_t StreamReadByte(Obj *, uint32_t *a)
+{
+    *reinterpret_cast<uint8_t *>(uintptr_t(a[0])) = uint8_t(NextRead());
+    return Bool();
+}
+// A byte grid's own Read (slot 4) over a scripted record of the given size (its class id wrong when asked), logged.
+void ReadByteGrid(c3DArray<uint8_t> *grid, const int32_t (&size)[3], bool wrongClass)
+{
+    Obj &in = F(kStream);
+    in.Set(9, "p", 0, &StreamReadWord);
+    in.Set(8, "p", 0, &StreamReadWord);
+    in.Set(15, "p", 0, &StreamReadString);
+    in.Set(5, "p", 0, &StreamReadByte);
+    {
+        // The record's growth is the test's (it keeps its capacity from one side to the next; AllocationCounter).
+        difftest::NotCounted bookkeeping;
+        gReadWords.clear();
+        gReadAt = 0;
+        gReadWords.push_back(wrongClass ? 0x12345678u : c3DArray<uint8_t>::kClassId);
+        gReadWords.push_back(c3DArray<uint8_t>::kVersion);
+        for (int32_t v : size) gReadWords.push_back(uint32_t(v));
+        for (int32_t n = size[0] * size[1] * size[2]; n > 0; --n) gReadWords.push_back(Draw(4) == 0 ? 0xff : Draw(8));
+    }
+    Ev(Slot<uint32_t>(grid, 4, static_cast<void *>(&in)) & 0xff); // the grid's Read
+    // The stream is the out-stream again for the cases that write.
+    for (unsigned s : {5u, 8u, 9u}) in.Set(s, "d", 0, [](Obj *, uint32_t *) { return Bool(); });
+    in.Set(15, "p", 0, &StreamString);
+}
+uint32_t LoadRead(uint32_t *a);
+uint32_t ReadFromSegment(Obj *, uint32_t *a)
+{
+    if (gLot.loading) return LoadRead(a);
+    const auto *m = static_cast<const uint8_t *>(gLot.object);
+    auto *const grid = reinterpret_cast<c3DArray<uint8_t> *>(uintptr_t(a[0]));
+    Ev(a[0] == Word(m, 0xac)); // the database's own grid, or one read aside
+    if (gLot.read == 0) return 0;
+    // The database's grid reads its own size back (a short read: the size differs, and the read reports failure); the
+    // one read aside gets a lot's size in x and y and one level (the original writes past the lot's levels otherwise).
+    const bool own = a[0] == Word(m, 0xac);
+    int32_t size[3] = {grid->mSizeX, grid->mSizeY, grid->mSizeZ};
+    if (!own) size[0] = 1 + int32_t(Draw(6)), size[1] = 1 + int32_t(Draw(6)), size[2] = 1;
+    else if (gLot.read == 2 && Draw(2)) size[Draw(2)] += 1;
+    ReadByteGrid(grid, size, gLot.wrongClass);
+    return gLot.read == 1 ? 1u : gLot.read == 2 ? 0u : 0x100u;
+}
+
 
 template <class T> const c3DArray<T> *GridAt(const uint8_t *m, uint32_t off)
 {
@@ -461,7 +722,7 @@ void Dump(Blob &b, void *object, bool ours)
     b.push_back(uint32_t(ids.size()));
     for (uint32_t id : ids) b.push_back(id);
     b.push_back(Word(m, 0x54));
-    b.push_back(Word(m, 0x58) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(m, 0x58)) - P(GameAddress<void>(0))); // a string's table: a vtable pair (tests/vt_pairs.h)
     const auto *name = reinterpret_cast<const std::string *>(m + 0x5c);
     b.push_back(uint32_t(name->size()));
     b.push_back(uint32_t(name->capacity()));
@@ -498,12 +759,12 @@ void Dump(Blob &b, void *object, bool ours)
         const bool tableKnown = tableVTable == shape::GameVTable(cStringMap::kVTable) || tableVTable == shape::Ours<cStringMap>(kTableFace).face[0];
         b.push_back(tableKnown ? cStringMap::kVTable : P(tableVTable));
         b.push_back(table->mRefCount);
-        b.push_back(table->mWord8);
-        b.push_back(table->mByteC);
+        b.push_back(table->mTableKey);
+        b.push_back(table->mAllowZeroId);
         b.push_back(uint32_t(table->mUses.size()));
-        for (const auto &u : table->mUses) b.push_back(P(u.first)), b.push_back(u.second.id), b.push_back(u.second.count);
+        for (const auto &u : table->mUses) b.push_back(NameWord(u.first)), b.push_back(u.second.id), b.push_back(u.second.count);
         b.push_back(uint32_t(table->mNames.size()));
-        for (const auto &n : table->mNames) b.push_back(n.first), b.push_back(P(n.second));
+        for (const auto &n : table->mNames) b.push_back(n.first), b.push_back(NameWord(n.second));
     }
     // The object index: the game's cVertexLayer (the original's Init) or ours (our Init), its vtable word compared as "a
     // cVertexLayer vtable", then both maps as trees.
@@ -547,6 +808,58 @@ Bounds Current(const void *object)
     const auto *m = static_cast<const uint8_t *>(object);
     return {int32_t(Word(m, 0x24)), int32_t(Word(m, 0x28)), int32_t(Word(m, 0x2c)),
             int32_t(Word(m, 0x30)), int32_t(Word(m, 0x34)), int32_t(Word(m, 0x38))};
+}
+// Load's reads: the target named by its place in the database (the world face, a member grid or the pattern table, else
+// the visibility bytes read aside), then a read that fails (1 or 0x100: any non-zero word) or succeeds (0) with saved
+// content written into the target: pattern ids (some 0xffff, which Load repairs), the bytes (sometimes of another size,
+// which Load rebuilds around the roads), object footprints (negative ids), the pattern table's names. The bytes read
+// aside always fit the world (one per tile: the original reads past a smaller grid).
+uint32_t LoadRead(uint32_t *a)
+{
+    auto *const m = static_cast<uint8_t *>(gLot.object);
+    static const uint32_t kMembers[] = {0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac, 0xb0, 0xc0, 0xc4, 0xc8, 0xcc};
+    uint32_t which = a[0] == P(m + 0x1c) ? 0x1cu : 0xffu;
+    for (uint32_t off : kMembers)
+        if (a[0] == Word(m, off)) which = off;
+    Ev(which);
+    if (Draw(4) == 0) return Draw(2) ? 1u : 0x100u;
+    const Bounds now = Current(m);
+    const int32_t w = now.maxX - now.minX + 1, h = now.maxY - now.minY + 1, levels = now.maxLevel - now.minLevel + 1;
+    switch (which) {
+    case 0x94:
+    case 0x9c: {
+        static const uint16_t kIds[] = {0, 1, 2, 3, 5, 9, 0xffff, 0xffff};
+        for (FloorPatternTile &t : const_cast<c3DArray<FloorPatternTile> *>(GridAt<FloorPatternTile>(m, which))->mData)
+            if (Draw(2)) for (uint16_t &s : t.segment) s = kIds[Draw(8)];
+        break;
+    }
+    case 0xac:
+    case 0xff: {
+        int32_t size[3] = {w, h, levels};
+        if (which == 0xac && Draw(3) == 0) size[Draw(3)] += 1;
+        ReadByteGrid(reinterpret_cast<c3DArray<uint8_t> *>(uintptr_t(a[0])), size, false);
+        break;
+    }
+    case 0xb0: {
+        static const int32_t kIds[] = {-3, -7, 5, 0, -12}; // 0: neither an object nor a footprint
+        for (ObjectList &cell : const_cast<c3DArray<ObjectList> *>(GridAt<ObjectList>(m, 0xb0))->mData)
+            if (Draw(4) == 0) cell.push_back(kIds[Draw(5)]);
+        break;
+    }
+    case 0xc0: {
+        auto *const table = reinterpret_cast<PatternTable *>(uintptr_t(Word(m, 0xc0)));
+        for (uint16_t k = 0; k < kPatternCount; ++k) {
+            if (Draw(3) == 0) continue;
+            const uint16_t id = uint16_t(k + Draw(2));
+            if (table->mUses.count(kPatternNames[k]) || table->mNames.count(id)) continue;
+            table->mUses[kPatternNames[k]] = PatternUse{id, 1 + Draw(4)};
+            table->mNames[id] = kPatternNames[k];
+        }
+        break;
+    }
+    default: break;
+    }
+    return 0;
 }
 Bounds DrawBounds()
 {
@@ -623,7 +936,29 @@ std::vector<Op> MakeOps(uint32_t seed)
 }
 
 void SetBounds(void *world, const Bounds &b) { Slot<uint32_t>(world, 6, b.minX, b.minY, b.maxX, b.maxY); }
-void SetLevels(void *world, const Bounds &b) { Slot<uint32_t>(world, 7, b.minLevel, b.maxLevel); }
+// Whether the grids are sized for the bounds (the bytes w x h x levels, the elevations one more each way): the levels are
+// shifted (0xd0d040) only then. The game sets the bounds before the levels move (Create, Load); a database just
+// initialised has empty grids, where the original's shift writes the new levels' elevations through a null buffer.
+bool GridsFit(const void *object)
+{
+    const Bounds b = Current(object);
+    const int32_t w = b.maxX - b.minX + 1, h = b.maxY - b.minY + 1, levels = b.maxLevel - b.minLevel + 1;
+    const auto *m = static_cast<const uint8_t *>(object);
+    const auto *bytes = GridAt<uint8_t>(m, 0xac);
+    const auto *elevations = GridAt<float>(m, 0xa4);
+    return bytes && elevations && bytes->mSizeX == w && bytes->mSizeY == h && bytes->mSizeZ == levels &&
+           elevations->mSizeX == w + 1 && elevations->mSizeY == h + 1 && elevations->mSizeZ == levels;
+}
+void SetLevels(void *world, const Bounds &b)
+{
+    auto *const object = static_cast<uint8_t *>(world) - 0x1c;
+    if (!GridsFit(object)) return;
+    // A bottom raised together with a top raised writes past the grids in both (ORIGINAL-BUG at SetLevelsImpl): the top
+    // goes first, on its own.
+    const Bounds now = Current(object);
+    if (b.minLevel > now.minLevel && b.maxLevel > now.maxLevel) Slot<uint32_t>(world, 7, now.minLevel, b.maxLevel);
+    Slot<uint32_t>(world, 7, b.minLevel, b.maxLevel);
+}
 
 static const uint32_t kIids[] = {1, Sys::kIid, Sys::kClassId, 0x287fb697, 0x4a037ee3, 0x12345678};
 static const uint32_t kMessageTypes[] = {0xad, 0xad, 0x0c02efce, 0x2c02eff6, 0, 0x12345678};
@@ -633,7 +968,7 @@ uint32_t CallPattern(void *world, unsigned slot, const WorldTile &t)
 {
     WorldName out{reinterpret_cast<const char *>(uintptr_t(0x5e5e5e5e))};
     const uint32_t r = Slot<uint32_t>(world, slot, &out, &t);
-    return (r == P(&out) ? 0x10000000u : 0u) ^ P(out.text);
+    return (r == P(&out) ? 0x80000000u : 0u) ^ NameWord(out.text);
 }
 
 void RunOp(Blob &b, void *object, const Op &op)
@@ -715,7 +1050,9 @@ void RunOp(Blob &b, void *object, const Op &op)
         {
             uint32_t stored = 0x5e5e5e5e;
             b.push_back(Slot<uint32_t>(world, 42, &stored) == P(&stored));
-            b.push_back(stored - P(GameAddress<void>(0)));
+            // The underlay pattern's name: the text (the original's points into its image, ours at our literal).
+            const auto *const name = reinterpret_cast<const char *>(uintptr_t(stored));
+            b.push_back(name && std::strncmp(name, "156eb748", 9) == 0);
         }
         break;
     case 7: // Write
@@ -789,15 +1126,15 @@ void RunOp(Blob &b, void *object, const Op &op)
         Slot<uint32_t>(world, 20, uint32_t(a % 3 == 0 ? 0 : 0x100 | (a >> 2) % 3), &t);
         break;
     case 13: { // AddObjectRects (slot 21)
-        static std::vector<WorldRect> rects;
+        static std::vector<FootprintRect> rects; // read only between begin and end, as the footprint's vector
         rects.clear();
         const unsigned n = (a >> 2) % 4;
         for (unsigned i = 0; i < n; ++i) {
-            WorldRect r;
-            r.x0 = DrawCoord(bounds.minX, bounds.maxX);
-            r.y0 = DrawCoord(bounds.minY, bounds.maxY);
-            r.x1 = Draw(4) == 0 ? r.x0 - 1.0f : DrawCoord(bounds.minX, bounds.maxX);
+            FootprintRect r;
+            r.x1 = DrawCoord(bounds.minX, bounds.maxX);
             r.y1 = DrawCoord(bounds.minY, bounds.maxY);
+            r.x2 = Draw(4) == 0 ? r.x1 - 1.0f : DrawCoord(bounds.minX, bounds.maxX);
+            r.y2 = DrawCoord(bounds.minY, bounds.maxY);
             rects.push_back(r);
         }
         Slot<uint32_t>(world, 21, kObjectIds[a % 4], &rects, t.level);
@@ -902,7 +1239,7 @@ void RunOp(Blob &b, void *object, const Op &op)
             WorldName out{nullptr};
             const uint32_t r = Slot<uint32_t>(world, s, &out);
             b.push_back(r == P(&out));
-            b.push_back(P(out.text));
+            b.push_back(NameWord(out.text));
         }
         if (TileInGrid(object, 0x94, t)) {
             b.push_back(CallPattern(world, 43, t));
@@ -922,7 +1259,7 @@ void RunOp(Blob &b, void *object, const Op &op)
             if ((a >> 9) % 3 == 0) names.insert(kPatternNames[3]);
             Slot<uint32_t>(world, 47, (a >> 11) % 6 == 0 ? nullptr : static_cast<void *>(&names));
             b.push_back(uint32_t(names.size()));
-            for (const char *n : names) b.push_back(P(n));
+            for (const char *n : names) b.push_back(NameWord(n));
         }
         const WorldName name{PatternName((a >> 1) % kPatternCount)};
         b.push_back(Slot<uint32_t>(world, 48, &name) & 0xff);
@@ -985,10 +1322,63 @@ void RunOp(Blob &b, void *object, const Op &op)
     case 25: // Save
         b.push_back(Slot<uint32_t>(world, 8, static_cast<void *>(&F(kWriter)), 0x100u | (a % 2)) & 0xff);
         break;
-    case 26: // Load / Create (still game code: the forwarders)
-        b.push_back(Slot<uint32_t>(world, 9, a & 0xfffff, (a >> 8) & 0xfffff));
-        b.push_back(Slot<uint32_t>(world, 11, (a >> 4) & 0xfffff, a >> 12, a >> 16));
+    case 26: { // a new lot (Create), or a saved one (Load)
+        if (a % 3 == 0) {
+            // Load on an initialised database whose grids fit its bounds (a failed read of the database sets the levels
+            // to 0..0, which shifts them). The lot is never null: the original uses it unchecked near the end
+            // (ORIGINAL-BUG in Load; every caller passes one). A saved lot has area: on an empty database (a row or column
+            // count of 0) the original's tile walk in 0xd137b0 still visits the lot's tiles and writes through the null grid.
+            const Bounds now = Current(object);
+            bool ready = GridsFit(object) && now.maxX >= now.minX && now.maxY >= now.minY && now.maxLevel >= now.minLevel;
+            for (uint32_t off = 0x7c; off <= 0xcc; off += 4) ready = ready && (off == 0x90 || Word(m, off) != 0);
+            if (!ready) {
+                b.push_back(0xbad10adu);
+                break;
+            }
+            gLot.object = object;
+            gLot.loading = true;
+            *GameAddress<void *>(0x10cc45c) = world; // the cached world database (LotEdges asks for it)
+            uint32_t loaded;
+            long long blocks, bytes;
+            {
+                difftest::AllocationCounter heap; // the grids Load replaces are freed, none leak
+                loaded = Slot<uint32_t>(world, 9, static_cast<void *>(&F(kSegment)), static_cast<void *>(&F(kLotInfo)));
+                heap.Stop();
+                blocks = heap.Blocks(), bytes = heap.Bytes();
+            }
+            *GameAddress<void *>(0x10cc45c) = nullptr;
+            b.push_back(loaded & 0xff), b.push_back(uint32_t(blocks)), b.push_back(uint32_t(bytes));
+            gLot.loading = false;
+            break;
+        }
+        // Create works on a lot whose bounds start at 0 (as the game sets them first); the levels go to 0..0 (shifted
+        // only when the grids fit the bounds, see GridsFit).
+        const Bounds now = Current(object);
+        // Now and then a larger lot: on a small one the smoothing settles before its eighth pass.
+        const uint32_t span = (a >> 9) % 4 == 0 ? 24 : 5;
+        SetBounds(world, {0, 0, now.minLevel, 1 + int32_t(Draw(span)), 1 + int32_t(Draw(span)), now.maxLevel});
+        if (!GridsFit(object)) {
+            b.push_back(0xbad0b0u);
+            break;
+        }
+        gLot.object = object;
+        // A rotation of 0-3 (quarter turns): above 3 the original reads an uninitialised destination (ORIGINAL-BUG in
+        // Create; narrowed to what the game passes).
+        const uint32_t rotation = (a >> 4) % 4;
+        void *const segment = (a >> 6) % 4 == 0 ? nullptr : static_cast<void *>(&F(kSegment));
+        *GameAddress<void *>(0x10cc45c) = world; // the cached world database (LotEdges asks for it)
+        uint32_t created;
+        long long blocks, bytes;
+        {
+            difftest::AllocationCounter heap; // the rotation grid, edges and smoothing buffers are freed, none leak
+            created = Slot<uint32_t>(world, 11, int32_t(a >> 12) % 7, segment, rotation);
+            heap.Stop();
+            blocks = heap.Blocks(), bytes = heap.Bytes();
+        }
+        *GameAddress<void *>(0x10cc45c) = nullptr;
+        b.push_back(created & 0xff), b.push_back(uint32_t(blocks)), b.push_back(uint32_t(bytes));
         break;
+    }
     case 27: // slot 12
         Slot<uint32_t>(world, 12, a & 0xfffff);
         break;
@@ -1005,8 +1395,8 @@ void RunOp(Blob &b, void *object, const Op &op)
         WorldPoint point{float(t.x) + 0.5f, float(t.y) + 0.5f, t.level};
         Slot<uint32_t>(world, 22, id, &point);
         if ((a >> 4) % 3) {
-            static std::vector<WorldRect> rects;
-            rects.assign(1, WorldRect{float(t.x) - 0.5f, float(t.y), float(t.x) + 0.25f, float(t.y) + 0.5f});
+            static std::vector<FootprintRect> rects;
+            rects.assign(1, FootprintRect{float(t.x) - 0.5f, float(t.y), float(t.x) + 0.25f, float(t.y) + 0.5f});
             Slot<uint32_t>(world, 21, other, &rects, t.level);
         }
         if (TileInGrid(object, 0xb0, t)) {
@@ -1021,40 +1411,51 @@ void RunOp(Blob &b, void *object, const Op &op)
         if ((a >> 8) % 3 == 0) Slot<uint32_t>(world, 23, other);
         break;
     }
-    case 31: { // the helpers Load / Create call directly: the original on the original's object, the adapter on ours
+    case 31: { // the helpers Load / Create call directly: the original on the original's object, our member on ours
         WorldName name{PatternName(a % (kPatternCount + 2))};
+        auto *const db = static_cast<cWorldDB *>(primary);
         switch ((a >> 4) % 5) {
         case 0: {
             using Fn = uint16_t(__fastcall *)(void *, void *, const WorldName *);
-            const Fn fn = gOurs ? reinterpret_cast<Fn>(&cWorldDBAdapters::PatternId) : gCtx->Original<Fn>(0xd0e1d0);
-            b.push_back(fn(primary, nullptr, &name));
+            b.push_back(gOurs ? db->PatternId(&name) : gCtx->Original<Fn>(0xd0e1d0)(primary, nullptr, &name));
             break;
         }
         case 1: {
             using Fn = void(__fastcall *)(void *, void *, const WorldName *, const WorldTile *);
-            const Fn fn = gOurs ? reinterpret_cast<Fn>(&cWorldDBAdapters::SetPatternByNameB) : gCtx->Original<Fn>(0xd127b0);
-            if (TileInGrid(object, 0x9c, t)) fn(primary, nullptr, &name, &t);
+            if (!TileInGrid(object, 0x9c, t)) break;
+            if (gOurs) db->SetPatternByNameImplB(&name, &t);
+            else gCtx->Original<Fn>(0xd127b0)(primary, nullptr, &name, &t);
             break;
         }
         case 2: {
             using Fn = void(__fastcall *)(void *, void *, int32_t, int32_t);
-            const Fn fn = gOurs ? reinterpret_cast<Fn>(&cWorldDBAdapters::SetLevels) : gCtx->Original<Fn>(0xd13230);
             const Bounds nb = DrawBounds();
-            fn(primary, nullptr, nb.minLevel, nb.maxLevel);
+            if (GridsFit(object)) {
+                // As SetLevels above: a raised top on its own first when the bottom rises too.
+                const Bounds now = Current(object);
+                const auto set = [&](int32_t minLevel) {
+                    if (gOurs) db->SetLevelsImpl(minLevel, nb.maxLevel);
+                    else gCtx->Original<Fn>(0xd13230)(primary, nullptr, minLevel, nb.maxLevel);
+                };
+                if (nb.minLevel > now.minLevel && nb.maxLevel > now.maxLevel) set(now.minLevel);
+                set(nb.minLevel);
+            }
             SetBounds(world, nb); // the grids follow
             break;
         }
         case 3: {
             using Fn = void(__fastcall *)(void *, void *, uint32_t, const WorldTile *);
-            const Fn fn = gOurs ? reinterpret_cast<Fn>(&cWorldDBAdapters::SetByteTile) : gCtx->Original<Fn>(0xd13290);
-            fn(primary, nullptr, 0x300u | (a >> 8) % 5, &t);
+            const uint32_t value = 0x300u | (a >> 8) % 5; // the byte in the low 8 bits, garbage above
+            if (gOurs) db->SetByteTileImpl(static_cast<uint8_t>(value), &t);
+            else gCtx->Original<Fn>(0xd13290)(primary, nullptr, value, &t);
             break;
         }
         default: {
             using Fn = void(__fastcall *)(void *, void *, const WorldName *, const WorldName *, uint32_t);
-            const Fn fn = gOurs ? reinterpret_cast<Fn>(&cWorldDBAdapters::UsePatternName) : gCtx->Original<Fn>(0xd138d0);
             const WorldName old{PatternName((a >> 8) % (kPatternCount + 2))};
-            fn(primary, nullptr, &old, &name, 0x400u | (a >> 12) % 256);
+            const uint32_t segments = 0x400u | (a >> 12) % 256; // the mask in the low 8 bits, garbage above
+            if (gOurs) db->UsePatternName(&old, &name, static_cast<uint8_t>(segments));
+            else gCtx->Original<Fn>(0xd138d0)(primary, nullptr, &old, &name, segments);
             break;
         }
         }
@@ -1098,20 +1499,16 @@ DIFF_TEST(WorldDB_Run, 0xd0b6c0)
     svcfx::gTrace = GetEnvironmentVariableA("TS2_TEST_TRACE", traceFlag, sizeof(traceFlag)) != 0;
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
-    for (uint32_t cell : {svcfx::kAppCell, 0x10c9378u, svcfx::kPersistCell}) globals.SetWord(cell, 0);
+    for (uint32_t cell : {svcfx::kAppCell, 0x10c9378u, svcfx::kPersistCell, 0x10cc45cu}) globals.SetWord(cell, 0);
 
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::StandIn server(0x9c5a89, &GetCachedMessageServer, &StandServer);
-    shape::CodePatch statics(0xd15080, shape::CodeOf(&SetUpStatics));
-    shape::CodePatch derived(0xd17090, shape::CodeOf(&RebuildDerived));
-    shape::CodePatch shift(0xd0d040, RecordFor<0xd0d040, 2>());
-    shape::CodePatch helper1(0x81e800, RecordFor<0x81e800, 2>());
-    shape::CodePatch helper2(0x81ea20, RecordFor<0x81ea20, 0>());
-    shape::CodePatch helper3(0x801530, RecordFor<0x801530, 0>());
-    shape::CodePatch load(0xd0fb30, RecordFor<0xd0fb30, 2>());
-    shape::CodePatch create(0xd0ef80, RecordFor<0xd0ef80, 3>());
-    // The forwarded slots are where the game's cIWorldDB vtable has them.
+    shape::StandIn helper2(0x81ea20, &cLotEdgeHelper::PlaceEdgeObjects, RecordFor<0x81ea20, 0>());
+    shape::StandIn helper4(0x81ee30, &cLotEdgeHelper::BuildEdgeTerrain, RecordFor<0x81ee30, 0>());
+    shape::StandIn roadSide(0xd16a90, &LotEdges::MarkRoadSide, &MarkRoadSide);
+    shape::StandIn isRoad(0x7e04a0, &worldheights::TerrainTypeIsRoad, &IsRoad);
+    // Load and Create are where the game's cIWorldDB vtable has them.
     ++ctx.cases;
     if (GameAddress<void *>(Sys::kWorldVTable)[9] != GameAddress<void>(0xd0fb30) ||
         GameAddress<void *>(Sys::kWorldVTable)[11] != GameAddress<void>(0xd0ef80))

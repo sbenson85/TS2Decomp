@@ -1,8 +1,9 @@
 #include "rz/cRZLanguageManager.h"
 
 #include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
+#include "ifaces/DNAOwnedString.h"
 #include "rz/RZTextConvert.h"
 
 #include <windows.h>
@@ -14,13 +15,8 @@
 
 namespace {
 
-// Game texts (RVAs of C strings in the image).
-constexpr uint32_t kEmptyText = 0xd9b9d0;
-constexpr uint32_t kUntranslatedText = 0xe9f4a4;
-constexpr uint32_t kUnitedStatesText = 0xe9f7e4; // slot 34's answer for an unknown country
-constexpr uint32_t kIatGetUserDefaultLCID = 0xd9a34c;
-
-const char *Text(uint32_t rva) { return GameAddress<const char>(rva); }
+constexpr char kEmptyText[] = "";
+constexpr IatSlot kIatGetUserDefaultLCID = &ts2_rva_d9a34c;
 
 // A cRZString in the frame (the original's locals carry the game's string vtable, as these do).
 struct LocalText {
@@ -40,7 +36,8 @@ struct LcidLanguage {
     uint8_t language;
 };
 
-// The tables, read from the original's jump tables (entry i is id i + 1 unless said otherwise; values are text RVAs).
+// The tables, read from the original's jump tables (entry i is id i + 1 unless said otherwise). Codes and
+// locale names are internal tokens; the names shown to the player are owned statics (cRZLanguageManager.h).
 
 // Slot 11: each language's LCID (language 1 first).
 constexpr uint32_t kLanguageLcid[0x2c] = {
@@ -91,207 +88,207 @@ constexpr uint32_t kLanguageLcid[0x2c] = {
 };
 
 // Slot 13: each language's CRT locale name.
-constexpr uint32_t kLocaleNames[0x2c] = {
-    0xe9f1b4, // 0x1
-    0xe9f1b8, // 0x2
-    0xe9f1bc, // 0x3
-    0xe9f1c0, // 0x4
-    0xe9f1c4, // 0x5
-    0xe9f1c8, // 0x6
-    0xe9f1e0, // 0x7
-    0xe9f1cc, // 0x8
-    0xe9f1d0, // 0x9
-    0xe98e44, // 0xa
-    0xe9f1e4, // 0xb
-    0xe9f270, // 0xc
-    0xe9f1d4, // 0xd
-    0xe9f1e8, // 0xe
-    0xe9f1dc, // 0xf
-    0xe9f1d8, // 0x10
-    0xe9f1f0, // 0x11
-    0xe9f1f4, // 0x12
-    0xe98e90, // 0x13
-    0xe9f1f8, // 0x14
-    0xe9f22c, // 0x15
-    0xe9f234, // 0x16
-    0xe9f1d4, // 0x17
-    0xe9f1d4, // 0x18
-    0xe9f1d4, // 0x19
-    0xe9f1fc, // 0x1a
-    0xe9f214, // 0x1b
-    0xe9f218, // 0x1c
-    0xe9f21c, // 0x1d
-    0xe9f244, // 0x1e
-    0xe9f23c, // 0x1f
-    0xe8415c, // 0x20
-    0xe9f264, // 0x21
-    0xe9f228, // 0x22
-    0xe9f1ec, // 0x23
-    0xe9f20c, // 0x24
-    0xe9f208, // 0x25
-    0xe9f204, // 0x26
-    0xe9f210, // 0x27
-    0xe9f220, // 0x28
-    0xe9f200, // 0x29
-    0xe9f224, // 0x2a
-    0xe9f25c, // 0x2b
-    0xe9f250, // 0x2c
+constexpr const char *kLocaleNames[0x2c] = {
+    "enu", // 0x1
+    "eng", // 0x2
+    "fra", // 0x3
+    "deu", // 0x4
+    "ita", // 0x5
+    "esn", // 0x6
+    "nld", // 0x7
+    "dan", // 0x8
+    "sve", // 0x9
+    "norwegian", // 0xa
+    "fin", // 0xb
+    "hebrew", // 0xc
+    "rus", // 0xd
+    "ptg", // 0xe
+    "jpn", // 0xf
+    "plk", // 0x10
+    "chs", // 0x11
+    "cht", // 0x12
+    "thai", // 0x13
+    "kor", // 0x14
+    "hindi", // 0x15
+    "arabic", // 0x16
+    "rus", // 0x17
+    "rus", // 0x18
+    "rus", // 0x19
+    "csy", // 0x1a
+    "ell", // 0x1b
+    "hun", // 0x1c
+    "isl", // 0x1d
+    "romanian", // 0x1e
+    "latin", // 0x1f
+    "sky", // 0x20
+    "albanian", // 0x21
+    "trk", // 0x22
+    "ptb", // 0x23
+    "frs", // 0x24
+    "frc", // 0x25
+    "frb", // 0x26
+    "des", // 0x27
+    "its", // 0x28
+    "nlb", // 0x29
+    "esm", // 0x2a
+    "tagalog", // 0x2b
+    "vietnamese", // 0x2c
 };
 
 // Slot 16: each language's English name.
-constexpr uint32_t kLanguageNames[0x2c] = {
-    0xe9f278, // 0x1
-    0xe9f280, // 0x2
-    0xe9f28c, // 0x3
-    0xe9f294, // 0x4
-    0xe9f29c, // 0x5
-    0xe9f2a4, // 0x6
-    0xe9f2d4, // 0x7
-    0xe9f2ac, // 0x8
-    0xe9f2b4, // 0x9
-    0xe9f2dc, // 0xa
-    0xe9f2e8, // 0xb
-    0xe9f2bc, // 0xc
-    0xe9f2c4, // 0xd
-    0xe9f2fc, // 0xe
-    0xe9f2f0, // 0xf
-    0xe9f2cc, // 0x10
-    0xe9f320, // 0x11
-    0xe9f334, // 0x12
-    0xe9f348, // 0x13
-    0xe9f350, // 0x14
-    0xe9f358, // 0x15
-    0xe9f360, // 0x16
-    0xe9f368, // 0x17
-    0xe9f374, // 0x18
-    0xe9f380, // 0x19
-    0xe9f38c, // 0x1a
-    0xe9f394, // 0x1b
-    0xe9f39c, // 0x1c
-    0xe9f3a8, // 0x1d
-    0xe9f3b4, // 0x1e
-    0xe9f3c0, // 0x1f
-    0xe9f3c8, // 0x20
-    0xe9f3d0, // 0x21
-    0xe9f3dc, // 0x22
-    0xe9f308, // 0x23
-    0xe9f3e4, // 0x24
-    0xe9f3f4, // 0x25
-    0xe9f404, // 0x26
-    0xe9f414, // 0x27
-    0xe9f424, // 0x28
-    0xe9f434, // 0x29
-    0xe9f444, // 0x2a
-    0xe9f454, // 0x2b
-    0xe9f45c, // 0x2c
+constexpr const char *kLanguageNames[0x2c] = {
+    ts2_rva_e9f278, // 0x1
+    ts2_rva_e9f280, // 0x2
+    ts2_rva_e9f28c, // 0x3
+    ts2_rva_e9f294, // 0x4
+    ts2_rva_e9f29c, // 0x5
+    ts2_rva_e9f2a4, // 0x6
+    ts2_rva_e9f2d4, // 0x7
+    ts2_rva_e9f2ac, // 0x8
+    ts2_rva_e9f2b4, // 0x9
+    ts2_rva_e9f2dc, // 0xa
+    ts2_rva_e9f2e8, // 0xb
+    ts2_rva_e9f2bc, // 0xc
+    ts2_rva_e9f2c4, // 0xd
+    ts2_rva_e9f2fc, // 0xe
+    ts2_rva_e9f2f0, // 0xf
+    ts2_rva_e9f2cc, // 0x10
+    ts2_rva_e9f320, // 0x11
+    ts2_rva_e9f334, // 0x12
+    ts2_rva_e9f348, // 0x13
+    ts2_rva_e9f350, // 0x14
+    ts2_rva_e9f358, // 0x15
+    ts2_rva_e9f360, // 0x16
+    ts2_rva_e9f368, // 0x17
+    ts2_rva_e9f374, // 0x18
+    ts2_rva_e9f380, // 0x19
+    ts2_rva_e9f38c, // 0x1a
+    ts2_rva_e9f394, // 0x1b
+    ts2_rva_e9f39c, // 0x1c
+    ts2_rva_e9f3a8, // 0x1d
+    ts2_rva_e9f3b4, // 0x1e
+    ts2_rva_e9f3c0, // 0x1f
+    ts2_rva_e9f3c8, // 0x20
+    ts2_rva_e9f3d0, // 0x21
+    ts2_rva_e9f3dc, // 0x22
+    ts2_rva_e9f308, // 0x23
+    ts2_rva_e9f3e4, // 0x24
+    ts2_rva_e9f3f4, // 0x25
+    ts2_rva_e9f404, // 0x26
+    ts2_rva_e9f414, // 0x27
+    ts2_rva_e9f424, // 0x28
+    ts2_rva_e9f434, // 0x29
+    ts2_rva_e9f444, // 0x2a
+    ts2_rva_e9f454, // 0x2b
+    ts2_rva_e9f45c, // 0x2c
 };
 
 // Slot 24: each language's two-letter code.
-constexpr uint32_t kLanguageCodes[0x2c] = {
-    0xe9f4d4, // 0x1
-    0xe9f4d8, // 0x2
-    0xe9f4dc, // 0x3
-    0xe9f4e0, // 0x4
-    0xe9f4e4, // 0x5
-    0xe9f4e8, // 0x6
-    0xe9f4ec, // 0x7
-    0xe9f4f0, // 0x8
-    0xe9f4f4, // 0x9
-    0xdb2a5c, // 0xa
-    0xe522f8, // 0xb
-    0xe9f4f8, // 0xc
-    0xe9f4fc, // 0xd
-    0xe5cc00, // 0xe
-    0xe9f500, // 0xf
-    0xe9f504, // 0x10
-    0xe9f508, // 0x11
-    0xe9f508, // 0x12
-    0xe9f50c, // 0x13
-    0xe9f510, // 0x14
-    0xe9f51c, // 0x15
-    0xe9f520, // 0x16
-    0xe8a9a8, // 0x17
-    0xe9f4fc, // 0x18
-    0xe9f4d8, // 0x19
-    0xe9f524, // 0x1a
-    0xe9f528, // 0x1b
-    0xe9f52c, // 0x1c
-    0xe9f530, // 0x1d
-    0xe9f534, // 0x1e
-    0xe9f538, // 0x1f
-    0xe9f53c, // 0x20
-    0xe9f514, // 0x21
-    0xe9f518, // 0x22
-    0xe5cc00, // 0x23
-    0xe9f4dc, // 0x24
-    0xe9f4dc, // 0x25
-    0xe9f4dc, // 0x26
-    0xe9f540, // 0x27
-    0xe9f4e4, // 0x28
-    0xe9f4ec, // 0x29
-    0xe9f544, // 0x2a
-    0xe9f548, // 0x2b
-    0xe9f54c, // 0x2c
+constexpr const char *kLanguageCodes[0x2c] = {
+    "en", // 0x1
+    "uk", // 0x2
+    "fr", // 0x3
+    "de", // 0x4
+    "it", // 0x5
+    "es", // 0x6
+    "nl", // 0x7
+    "da", // 0x8
+    "sv", // 0x9
+    "no", // 0xa
+    "fi", // 0xb
+    "iw", // 0xc
+    "ru", // 0xd
+    "pt", // 0xe
+    "ja", // 0xf
+    "pl", // 0x10
+    "zh", // 0x11
+    "zh", // 0x12
+    "th", // 0x13
+    "ko", // 0x14
+    "hi", // 0x15
+    "ar", // 0x16
+    "bg", // 0x17
+    "ru", // 0x18
+    "uk", // 0x19
+    "cs", // 0x1a
+    "el", // 0x1b
+    "hu", // 0x1c
+    "is", // 0x1d
+    "ro", // 0x1e
+    "la", // 0x1f
+    "sk", // 0x20
+    "al", // 0x21
+    "tr", // 0x22
+    "pt", // 0x23
+    "fr", // 0x24
+    "fr", // 0x25
+    "fr", // 0x26
+    "gr", // 0x27
+    "it", // 0x28
+    "nl", // 0x29
+    "sp", // 0x2a
+    "tl", // 0x2b
+    "vi", // 0x2c
 };
 
 // Slot 26: each country's code (0: none, the default case).
-constexpr uint32_t kCountryCodes[0x38] = {
-    0xe9f514, // 0x1
-    0xe9f520, // 0x2
-    0xe9f550, // 0x3
-    0xe51e70, // 0x4
-    0xe9f554, // 0x5
-    0xe9f558, // 0x6
-    0xe8a9a8, // 0x7
-    0xe9f55c, // 0x8
-    0xe9f560, // 0x9
-    0xe9f564, // 0xa
-    0xe9f568, // 0xb
-    0xe9f56c, // 0xc
-    0xe9f570, // 0xd
-    0xe9f574, // 0xe
-    0xe9f578, // 0xf
-    0xe522f8, // 0x10
-    0xe9f4dc, // 0x11
-    0xe9f57c, // 0x12
-    0xe9f4e0, // 0x13
-    0xe9f540, // 0x14
-    0, // 0x15
-    0xe9f580, // 0x16
-    0xe9f52c, // 0x17
-    0xe9f530, // 0x18
-    0xe9f584, // 0x19
-    0xe9f588, // 0x1a
-    0xe9f58c, // 0x1b
-    0xe9f590, // 0x1c
-    0xe9f594, // 0x1d
-    0xe9f4e4, // 0x1e
-    0xe9f598, // 0x1f
-    0xe9f59c, // 0x20
-    0xe9f5a0, // 0x21
-    0xe9f4ec, // 0x22
-    0xe9f5a4, // 0x23
-    0xdb2a5c, // 0x24
-    0xe9f5a8, // 0x25
-    0xe9f504, // 0x26
-    0xe5cc00, // 0x27
-    0xe9f534, // 0x28
-    0xe9f4fc, // 0x29
-    0xe9f5ac, // 0x2a
-    0xe9f53c, // 0x2b
-    0xe9f5b0, // 0x2c
-    0xe9f4e8, // 0x2d
-    0xe04500, // 0x2e
-    0xe9f5b4, // 0x2f
-    0xe9f5b8, // 0x30
-    0xe9f5bc, // 0x31
-    0xe9f50c, // 0x32
-    0xe9f518, // 0x33
-    0xe9f5c0, // 0x34
-    0xe9f5c4, // 0x35
-    0xe9f5c8, // 0x36
-    0xe9f5cc, // 0x37
-    0xe9f5d0, // 0x38
+constexpr const char *kCountryCodes[0x38] = {
+    "al", // 0x1
+    "ar", // 0x2
+    "au", // 0x3
+    "at", // 0x4
+    "be", // 0x5
+    "br", // 0x6
+    "bg", // 0x7
+    "ca", // 0x8
+    "cl", // 0x9
+    "cn", // 0xa
+    "co", // 0xb
+    "cu", // 0xc
+    "cz", // 0xd
+    "dk", // 0xe
+    "eg", // 0xf
+    "fi", // 0x10
+    "fr", // 0x11
+    "ge", // 0x12
+    "de", // 0x13
+    "gr", // 0x14
+    nullptr, // 0x15
+    "hk", // 0x16
+    "hu", // 0x17
+    "is", // 0x18
+    "in", // 0x19
+    "ir", // 0x1a
+    "iq", // 0x1b
+    "ie", // 0x1c
+    "il", // 0x1d
+    "it", // 0x1e
+    "jp", // 0x1f
+    "kr", // 0x20
+    "mx", // 0x21
+    "nl", // 0x22
+    "nz", // 0x23
+    "no", // 0x24
+    "ph", // 0x25
+    "pl", // 0x26
+    "pt", // 0x27
+    "ro", // 0x28
+    "ru", // 0x29
+    "sg", // 0x2a
+    "sk", // 0x2b
+    "si", // 0x2c
+    "es", // 0x2d
+    "se", // 0x2e
+    "ch", // 0x2f
+    "sy", // 0x30
+    "tw", // 0x31
+    "th", // 0x32
+    "tr", // 0x33
+    "ua", // 0x34
+    "gb", // 0x35
+    "us", // 0x36
+    "vn", // 0x37
+    "yu", // 0x38
 };
 
 // Slot 30: each country's language, countries 2 to 0x38 (0: none, as the default).
@@ -402,63 +399,63 @@ constexpr uint32_t kLanguageCountry[0x2c] = {
 };
 
 // Slot 34: each country's English name.
-constexpr uint32_t kCountryNames[0x38] = {
-    0xe9f5d4, // 0x1
-    0xe9f5dc, // 0x2
-    0xe9f5e8, // 0x3
-    0xe9f5f4, // 0x4
-    0xe9f5fc, // 0x5
-    0xe9f604, // 0x6
-    0xe9f60c, // 0x7
-    0xe9f618, // 0x8
-    0xe9f620, // 0x9
-    0xe9f628, // 0xa
-    0xe9f630, // 0xb
-    0xe9f63c, // 0xc
-    0xe9f644, // 0xd
-    0xe9f654, // 0xe
-    0xe9f65c, // 0xf
-    0xe9f664, // 0x10
-    0xe9f66c, // 0x11
-    0xe9f674, // 0x12
-    0xe9f67c, // 0x13
-    0xe9f684, // 0x14
-    0xe9f68c, // 0x15
-    0xe9f698, // 0x16
-    0xe9f6a4, // 0x17
-    0xe9f6ac, // 0x18
-    0xe9f6b4, // 0x19
-    0xe9f6bc, // 0x1a
-    0xe9f6c4, // 0x1b
-    0xe9f6cc, // 0x1c
-    0xe9f6d4, // 0x1d
-    0xe9f6dc, // 0x1e
-    0xe9f6e4, // 0x1f
-    0xe9f6ec, // 0x20
-    0xe9f6f4, // 0x21
-    0xe9f6fc, // 0x22
-    0xe9f708, // 0x23
-    0xe9f714, // 0x24
-    0xe9f71c, // 0x25
-    0xe9f728, // 0x26
-    0xe9f730, // 0x27
-    0xe9f73c, // 0x28
-    0xe9f744, // 0x29
-    0xe9f74c, // 0x2a
-    0xe9f758, // 0x2b
-    0xe9f764, // 0x2c
-    0xe9f770, // 0x2d
-    0xe9f778, // 0x2e
-    0xe9f780, // 0x2f
-    0xe9f78c, // 0x30
-    0xd9b9d0, // 0x31
-    0xe9f794, // 0x32
-    0xe9f7a0, // 0x33
-    0xe9f7a8, // 0x34
-    0xe9f7b0, // 0x35
-    0xe9f7c0, // 0x36
-    0xe9f7d0, // 0x37
-    0xe9f7d8, // 0x38
+constexpr const char *kCountryNames[0x38] = {
+    ts2_rva_e9f5d4, // 0x1
+    ts2_rva_e9f5dc, // 0x2
+    ts2_rva_e9f5e8, // 0x3
+    ts2_rva_e9f5f4, // 0x4
+    ts2_rva_e9f5fc, // 0x5
+    ts2_rva_e9f604, // 0x6
+    ts2_rva_e9f60c, // 0x7
+    ts2_rva_e9f618, // 0x8
+    ts2_rva_e9f620, // 0x9
+    ts2_rva_e9f628, // 0xa
+    ts2_rva_e9f630, // 0xb
+    ts2_rva_e9f63c, // 0xc
+    ts2_rva_e9f644, // 0xd
+    ts2_rva_e9f654, // 0xe
+    ts2_rva_e9f65c, // 0xf
+    ts2_rva_e9f664, // 0x10
+    ts2_rva_e9f66c, // 0x11
+    ts2_rva_e9f674, // 0x12
+    ts2_rva_e9f67c, // 0x13
+    ts2_rva_e9f684, // 0x14
+    ts2_rva_e9f68c, // 0x15
+    ts2_rva_e9f698, // 0x16
+    ts2_rva_e9f6a4, // 0x17
+    ts2_rva_e9f6ac, // 0x18
+    ts2_rva_e9f6b4, // 0x19
+    ts2_rva_e9f6bc, // 0x1a
+    ts2_rva_e9f6c4, // 0x1b
+    ts2_rva_e9f6cc, // 0x1c
+    ts2_rva_e9f6d4, // 0x1d
+    ts2_rva_e9f6dc, // 0x1e
+    ts2_rva_e9f6e4, // 0x1f
+    ts2_rva_e9f6ec, // 0x20
+    ts2_rva_e9f6f4, // 0x21
+    ts2_rva_e9f6fc, // 0x22
+    ts2_rva_e9f708, // 0x23
+    ts2_rva_e9f714, // 0x24
+    ts2_rva_e9f71c, // 0x25
+    ts2_rva_e9f728, // 0x26
+    ts2_rva_e9f730, // 0x27
+    ts2_rva_e9f73c, // 0x28
+    ts2_rva_e9f744, // 0x29
+    ts2_rva_e9f74c, // 0x2a
+    ts2_rva_e9f758, // 0x2b
+    ts2_rva_e9f764, // 0x2c
+    ts2_rva_e9f770, // 0x2d
+    ts2_rva_e9f778, // 0x2e
+    ts2_rva_e9f780, // 0x2f
+    ts2_rva_e9f78c, // 0x30
+    ts2_rva_d9b9d0, // 0x31
+    ts2_rva_e9f794, // 0x32
+    ts2_rva_e9f7a0, // 0x33
+    ts2_rva_e9f7a8, // 0x34
+    ts2_rva_e9f7b0, // 0x35
+    ts2_rva_e9f7c0, // 0x36
+    ts2_rva_e9f7d0, // 0x37
+    ts2_rva_e9f7d8, // 0x38
 };
 
 // Slot 12: the LCIDs (low word) that map to a language other than the default (1), in order.
@@ -559,11 +556,11 @@ constexpr LcidLanguage kLcidLanguages[] = {
     {0x500a, 0x6},
 };
 
-// The text of `id` (1 to N) in `table`, or null (outside the table, or a 0 entry).
-template <size_t N> const char *TableText(const uint32_t (&table)[N], uint32_t id)
+// The text of `id` (1 to N) in `table`, or null (outside the table, or an empty entry).
+template <size_t N> const char *TableText(const char *const (&table)[N], uint32_t id)
 {
-    if (id - 1 >= N || table[id - 1] == 0) return nullptr;
-    return Text(table[id - 1]);
+    if (id - 1 >= N) return nullptr;
+    return table[id - 1];
 }
 
 } // namespace
@@ -582,7 +579,7 @@ cRZLanguageNameEntry::cRZLanguageNameEntry(const cRZLanguageNameEntry &other)
 
 cRZLanguageNameEntry::~cRZLanguageNameEntry()
 {
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), 33>(String(), 0u);
+    As<ifaces::DNAOwnedString>(String())->DeletingDestructor(0);
 }
 
 // ---- the CRT seam --------------------------------------------------------------------------------------------------
@@ -596,7 +593,7 @@ cRZLanguageManagerCrt &LanguageManagerCrt()
 // ---- construction --------------------------------------------------------------------------------------------------
 
 cRZLanguageManager::cRZLanguageManager()
-    : rz::cRZSystemService(kServiceId, kPriority), mUnknown20(0), mLanguage(kDefaultLanguage), mCountry(kDefaultCountry)
+    : rz::cRZSystemService(kServiceId, kPriority), mUnused20(0), mLanguage(kDefaultLanguage), mCountry(kDefaultCountry)
 {
     mUtility.Init();
     mUtility.SetLanguage(kDefaultLanguage);
@@ -663,7 +660,7 @@ bool cRZLanguageManager::IsLanguageAllowed(uint32_t language)
 
 uint32_t cRZLanguageManager::GetUserDefaultLanguage()
 {
-    const LCID lcid = ImportFunction<LCID(WINAPI *)(), kIatGetUserDefaultLCID>()();
+    const LCID lcid = ImportSlot<LCID(WINAPI *)(), kIatGetUserDefaultLCID>()();
     return LanguageFromLcid(static_cast<uint16_t>(lcid));
 }
 
@@ -715,7 +712,7 @@ bool cRZLanguageManager::GetLanguageName(cIGZString *out, uint32_t language)
     if (language == 0) language = mLanguage;
     const char *name = TableText(kLanguageNames, language);
     if (!name) {
-        out->FromChar(Text(kEmptyText));
+        out->FromChar(kEmptyText);
         return false;
     }
     out->FromChar(name);
@@ -725,42 +722,42 @@ bool cRZLanguageManager::GetLanguageName(cIGZString *out, uint32_t language)
 bool cRZLanguageManager::GetNativeLanguageName(cIGZString *out, uint32_t language)
 {
     if (language == 0) language = mLanguage;
-    uint32_t text = 0;
+    const char *text = nullptr;
     switch (language) {
     case 1:
     case 2:
-        text = 0xe9f278;
+        text = ts2_rva_e9f278;
         break;
     case 3:
-        text = 0xe9f468;
+        text = ts2_rva_e9f468;
         break;
     case 4:
-        text = 0xe9f474;
+        text = ts2_rva_e9f474;
         break;
     case 5:
-        text = 0xe9f47c;
+        text = ts2_rva_e9f47c;
         break;
     case 6:
-        text = 0xe9f488;
+        text = ts2_rva_e9f488;
         break;
     case 7:
-        text = 0xe9f4b4;
+        text = ts2_rva_e9f4b4;
         break;
     case 8:
-        text = 0xe9f494;
+        text = ts2_rva_e9f494;
         break;
     case 9:
-        text = 0xe9f49c;
+        text = ts2_rva_e9f49c;
         break;
     case 0xb:
-        text = 0xe9f4c0;
+        text = ts2_rva_e9f4c0;
         break;
     case 0xd:
-        text = 0xe9f2c4;
+        text = ts2_rva_e9f2c4;
         break;
     case 0xe:
     case 0x23:
-        text = 0xe9f4c8;
+        text = ts2_rva_e9f4c8;
         break;
     case 0xa:
     case 0xc:
@@ -770,17 +767,17 @@ bool cRZLanguageManager::GetNativeLanguageName(cIGZString *out, uint32_t languag
     case 0x12:
     case 0x13:
     case 0x14:
-        text = kUntranslatedText;
+        text = ts2_rva_e9f4a4;
         break;
     default:
         break;
     }
-    if (text != 0) out->FromChar(Text(text));
+    if (text) out->FromChar(text);
     bool result = true;
     // ORIGINAL-BUG: the test is inverted: a name just written (or text the string already held) is replaced by
     // "Untranslated" and the answer is false; only an unknown language with an empty string answers true.
     if (out->Strlen() != 0) {
-        out->FromChar(Text(kUntranslatedText));
+        out->FromChar(ts2_rva_e9f4a4);
         result = false;
     }
     cRZLanguageUtility::ToDefaultEncoding(out);
@@ -860,7 +857,7 @@ bool cRZLanguageManager::GetLanguageCode(cIGZString *out, uint32_t language)
     if (language == 0) language = mLanguage;
     const char *code = TableText(kLanguageCodes, language);
     if (!code) {
-        out->FromChar(Text(kEmptyText));
+        out->FromChar(kEmptyText);
         return false;
     }
     out->FromChar(code);
@@ -879,7 +876,7 @@ bool cRZLanguageManager::GetCountryCode(cIGZString *out, uint32_t country)
     if (country == 0) country = mCountry;
     const char *code = TableText(kCountryCodes, country);
     if (!code) {
-        out->FromChar(Text(kEmptyText));
+        out->FromChar(kEmptyText);
         return false;
     }
     out->FromChar(code);
@@ -915,15 +912,15 @@ uint32_t cRZLanguageManager::GetLanguageCountry(uint32_t language)
     return kLanguageCountry[language - 1];
 }
 
-int32_t cRZLanguageManager::vf32() { return -1; }
-bool cRZLanguageManager::vf33(uint32_t) { return true; }
+int32_t cRZLanguageManager::UnidentifiedNegativeOne() { return -1; }
+bool cRZLanguageManager::UnidentifiedAccept(uint32_t) { return true; }
 
 bool cRZLanguageManager::GetCountryName(cIGZString *out, uint32_t country)
 {
     if (country == 0) country = mCountry;
     const char *name = TableText(kCountryNames, country);
     if (!name) {
-        out->FromChar(Text(kUnitedStatesText));
+        out->FromChar(ts2_rva_e9f7e4);
         return false;
     }
     out->FromChar(name);
@@ -959,30 +956,30 @@ cIGZLanguageUtility *cRZLanguageManager::CreateLanguageUtility(uint32_t language
     return utility;
 }
 
-float cRZLanguageManager::vf40(uint32_t) { return 1.0f; }
-void cRZLanguageManager::vf41(uint32_t, uint32_t) {}
+float cRZLanguageManager::UnidentifiedFactor(uint32_t) { return 1.0f; }
+void cRZLanguageManager::UnidentifiedNoOp(uint32_t, uint32_t) {}
 
-bool cRZLanguageManager::vf42(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t)
+bool cRZLanguageManager::UnidentifiedCopyPair(uint32_t lo, uint32_t hi, uint32_t *out, uint32_t)
 {
     out[0] = lo;
     out[1] = hi;
     return true;
 }
 
-bool cRZLanguageManager::vf43(uint32_t value, uint32_t *out, uint32_t)
+bool cRZLanguageManager::UnidentifiedCopyWord(uint32_t value, uint32_t *out, uint32_t)
 {
     *out = value;
     return true;
 }
 
-bool cRZLanguageManager::vf44(uint32_t lo, uint32_t hi, uint32_t, uint32_t *out, uint32_t)
+bool cRZLanguageManager::UnidentifiedCopyPairWithArg(uint32_t lo, uint32_t hi, uint32_t, uint32_t *out, uint32_t)
 {
     out[0] = lo;
     out[1] = hi;
     return true;
 }
 
-bool cRZLanguageManager::vf45(uint32_t value, uint32_t, uint32_t *out, uint32_t)
+bool cRZLanguageManager::UnidentifiedCopyWordWithArg(uint32_t value, uint32_t, uint32_t *out, uint32_t)
 {
     *out = value;
     return true;

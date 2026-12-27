@@ -17,6 +17,24 @@
 
 struct cTSSoundDescription;
 
+class cITSAudioEvent;
+
+// The sound renderer's probe, as far as the sound effect uses it: the event posted by slot 12.
+class cITSSoundEffectRenderer : public cIGZUnknown {
+public:
+    // UNKNOWN: slots 3-11 are never called from this effect (0xc05410, 0xc05580, 0xc051a0 use slot 12 alone).
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void UnidentifiedSlot9() = 0;
+    virtual void UnidentifiedSlot10() = 0;
+    virtual void UnidentifiedSlot11() = 0;
+    virtual void Send(cITSAudioEvent *event) = 0; // 12
+};
+
 class cTSSoundEffect : public cITSComponentEffect, public rz::cRZRefCount {
 public:
     explicit cTSSoundEffect(const cTSSoundDescription *description); // 0xc05090
@@ -33,11 +51,11 @@ public:
     void AddToScene(void *step, void *unused) override;
     // 6: 0xc052d0: the position, `parent`'s rotation applied to its scale times `local`'s translation, plus `parent`'s.
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override;
-    bool HandleEvent(uint32_t, void *, void *) override { return false; } // shared 0x1474a0
-    bool Query(void *, void *) override { return false; }                  // shared 0x1474b0
+    bool HandleEvent(uint32_t, const void *, uint32_t) override { return false; } // shared 0x1474a0
+    bool Query(uint32_t, cIGZUnknown *) override { return false; }                  // shared 0x1474b0
     void SetFlagged(bool) override {}                                      // shared 0x300a0
-    void Slot10(uint32_t) override {}                                      // shared 0x300a0
-    void Slot11(uint32_t) override {}                                      // shared 0x300a0
+    void SetFollower(cITSComponentEffect *) override {}                                 // shared 0x300a0
+    void SetDescription(cITSComponentDescription *) override {}                              // shared 0x300a0
     uint32_t AddRef() override { return rz::cRZRefCount::AddRef(); }       // shared 0x1dab20
     uint32_t Release() override { return rz::cRZRefCount::Release(); }     // shared 0x5b7980
 

@@ -1,20 +1,23 @@
 #include "app/AppServices.h"
 
+#include "app/AppServices2.h" // VolumeName
 #include "app/ExceptionReporter.h" // GetModuleDirectory
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "game/owned.h"
 #include "gz/cIGZApp.h"
 #include "gz/cIGZFrameWork.h"
 #include "rz/DirectoryScan.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZIniFile.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <cstring>
 #include <list>
 #include <new>
 #include <string>
+
+// Default plug-in directory name pointer (cGZFileSystem::kPluginDirectoryNameGlobal).
+TS2_OWNED_STATIC(const char *, 1085c18);
 
 // ---- cGZFileSystem ----
 
@@ -30,7 +33,8 @@ cGZFileSystem::cGZFileSystem() : rz::cRZSystemService(kServiceId, kPriority)
     mAppExtension.Construct();
     mDataDirectory.Construct();
     mPlugInDirectory.Construct();
-    mPluginDirectoryName.Construct(*GameAddress<const char *>(kPluginDirectoryNameGlobal));
+    const char *defaultPluginDir = ts2_rva_1085c18;
+    mPluginDirectoryName.Construct(defaultPluginDir);
     mCDResolved = 0;
     mCDAppDrive.Construct();
     mCDAppDirectory.Construct();
@@ -135,12 +139,10 @@ const char *cGZFileSystem::CDPlugInDirectory()
     return mCDPlugInDirectory.mString.c_str();
 }
 
-uint32_t cGZFileSystem::GetPluginDirectoryName(cIGZString *dest)
+void cGZFileSystem::GetPluginDirectoryName(cIGZString *dest)
 {
     const std::string &name = mPluginDirectoryName.mString;
-    // dest's slot 3, FromChar(text, size); the original tail-jumps, so its eax comes back.
-    return VirtualCall<uint32_t(__thiscall *)(void *, const char *, uint32_t), 3>(dest, name.c_str(),
-                                                                                    static_cast<uint32_t>(name.size()));
+    dest->FromChar(name.c_str(), static_cast<uint32_t>(name.size()));
 }
 
 void cGZFileSystem::AllowRecursiveCDSearch(uint8_t value)
@@ -153,46 +155,24 @@ void cGZFileSystem::UseCDIniFile(uint8_t value)
     mUseCDIniFile = value;
 }
 
-namespace {
-
-// The string member's own slot 16 (operator=), through its vtable.
-void *AssignThroughSlot16(cRZString &s, const void *text)
-{
-    return VirtualCall<void *(__thiscall *)(void *, const void *), 16>(&s, text);
-}
-
-} // namespace
-
 void *cGZFileSystem::SetExpectedCDAppPath(const cIGZString *text)
 {
-    return AssignThroughSlot16(mExpectedCDAppPath, text);
+    return &(*mExpectedCDAppPath.AsInterface() = *text);
 }
 
 void *cGZFileSystem::SetExpectedCDName(const cIGZString *text)
 {
-    return AssignThroughSlot16(mExpectedCDName, text);
+    return &(*mExpectedCDName.AsInterface() = *text);
 }
 
 void *cGZFileSystem::SetPluginDirectoryName(const cIGZString *text)
 {
-    return AssignThroughSlot16(mPluginDirectoryName, text);
+    return &(*mPluginDirectoryName.AsInterface() = *text);
 }
 
 // ---- CheckCDDrive (slot 14) ----
 
 namespace {
-
-// A cRZString on the stack, built and destroyed by the hook-shaped members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
 
 // A directory scan on the stack: our ::DirectoryScan (src/rz/DirectoryScan.h; lane LY switched it from the original
 // callees), built and destroyed through its adapters, the addressable entry points tests stand in for.
@@ -209,12 +189,6 @@ struct LocalScan {
     LocalScan &operator=(const LocalScan &) = delete;
 };
 
-// 0x1c20d8 (cdecl): the volume name of the drive `root` into `out` (GetVolumeInformationA); al.
-bool VolumeName(const cRZString *root, cRZString *out)
-{
-    return OriginalFunction<bool(__cdecl *)(const cRZString *, cRZString *), 0x1c20d8>()(root, out);
-}
-
 } // namespace
 
 bool cGZFileSystem::CheckCDDrive()
@@ -222,16 +196,14 @@ bool cGZFileSystem::CheckCDDrive()
     if (mCDAppDrive.mString.empty()) return false;
     if (mUseCDIniFile) {
         // "<drive>Maxis.ini": [<application name>] App= / Data= / PlugIn=, each appended to the drive.
-        LocalString iniPath;
-        iniPath.s.mString = mCDAppDrive.mString + "Maxis.ini";
-        if (!cRZFile::PathExists(*iniPath.s.AsInterface())) return false;
-        cIGZFrameWork *framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
-        LocalString section(framework->Application()->ModuleName());
-        LocalString value;
-        if (section.s.mString.empty()) return false;
-        alignas(cRZIniFile) unsigned char iniRaw[0x40];
-        cRZIniFile &ini = *reinterpret_cast<cRZIniFile *>(iniRaw);
-        ini.Construct(*iniPath.s.AsInterface());
+        cRZString iniPath;
+        iniPath.mString = mCDAppDrive.mString + "Maxis.ini";
+        if (!cRZFile::PathExists(*iniPath.AsInterface())) return false;
+        cIGZFrameWork *framework = RZFramework();
+        cRZString section(framework->Application()->ModuleName());
+        cRZString value;
+        if (section.mString.empty()) return false;
+        cRZIniFile ini(*iniPath.AsInterface());
         struct Entry {
             const char *key;
             cRZString *target;
@@ -240,12 +212,11 @@ bool cGZFileSystem::CheckCDDrive()
         for (const Entry &entry : entries) {
             bool found;
             {
-                LocalString key(entry.key);
-                found = ini.GetString(*section.s.AsInterface(), *key.s.AsInterface(), value.s.AsInterface());
+                cRZString key(entry.key);
+                found = ini.GetString(*section.AsInterface(), *key.AsInterface(), value.AsInterface());
             }
-            if (found) reinterpret_cast<RZStringSlot *>(&entry.target->mString)->Assign(mCDAppDrive.mString + value.s.mString);
+            if (found) reinterpret_cast<RZStringSlot *>(&entry.target->mString)->Assign(mCDAppDrive.mString + value.mString);
         }
-        ini.Destruct();
         return true;
     }
     if (!mAllowRecursiveCDSearch) return false;
@@ -253,10 +224,10 @@ bool cGZFileSystem::CheckCDDrive()
     if (mExpectedCDName.mString.empty() && mExpectedCDAppPath.mString.empty()) {
         // The executable's name searched for on the whole drive; its first match's folder is the CD application
         // directory, and the data and plug-in directories are the installed ones.
-        LocalString pattern;
-        pattern.s.mString = mAppName.mString + mAppExtension.mString;
+        cRZString pattern;
+        pattern.mString = mAppName.mString + mAppExtension.mString;
         dscan::PathList found;
-        scan->SetPattern(&pattern.s, false);
+        scan->SetPattern(&pattern, false);
         if (!scan->ListFilesBelow(&mCDAppDrive, &found, true) || found.empty()) return false;
         appbase::GetModuleDirectory(found.front().s.AsInterface(), mCDAppDirectory.AsInterface());
         mCDDataDirectory.mString.assign(DataDirectory());
@@ -264,19 +235,18 @@ bool cGZFileSystem::CheckCDDrive()
         return true;
     }
     bool result = true;
-    LocalString volume;
+    cRZString volume;
     if (!mExpectedCDName.mString.empty()) {
-        if (!VolumeName(&mCDAppDrive, &volume.s)) return false;
-        // The expected name's own slot 5 (ToChar), compared without case.
-        const char *expected = VirtualCall<const char *(__thiscall *)(void *), 5>(&mExpectedCDName);
-        result = _stricmp(volume.s.mString.c_str(), expected) == 0;
+        if (!as2::VolumeName(mCDAppDrive.AsInterface(), volume.AsInterface())) return false;
+        const char *expected = mExpectedCDName.AsInterface()->ToChar();
+        result = _stricmp(volume.mString.c_str(), expected) == 0;
         if (!result) return false;
     }
     if (!mExpectedCDAppPath.mString.empty()) {
-        LocalString path;
-        path.s.mString = mCDAppDrive.mString + mExpectedCDAppPath.mString;
-        if (!cRZFile::PathExists(*path.s.AsInterface())) return false;
-        appbase::GetModuleDirectory(path.s.AsInterface(), mCDAppDirectory.AsInterface());
+        cRZString path;
+        path.mString = mCDAppDrive.mString + mExpectedCDAppPath.mString;
+        if (!cRZFile::PathExists(*path.AsInterface())) return false;
+        appbase::GetModuleDirectory(path.AsInterface(), mCDAppDirectory.AsInterface());
         reinterpret_cast<RZStringSlot *>(&mCDDataDirectory.mString)->Assign(mCDAppDirectory.mString);
         reinterpret_cast<RZStringSlot *>(&mCDPlugInDirectory.mString)->Assign(mCDAppDirectory.mString);
     }

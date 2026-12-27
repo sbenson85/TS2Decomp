@@ -7,11 +7,16 @@
 // the flag bytes +0x80..+0x87 (0, 1, 2, 0x80, 0xff), the next step (+0x88: every phase 0..23, past it, junk), the
 // portal lights (+0x8c: null, or a static array with an end anywhere around it: whole, partial, before the start), the
 // light sets (+0x98, zero to two; the current index +0xd0 in and out of range; the default set +0x2d0) with drawn
-// refresh delays (+0x200: zeros, NaN, infinities, denormals) and mField500 (zeros, NaN, values). The game's switch
+// refresh delays (+0x200: zeros, NaN, infinities, denormals) and mFadeDuration (zeros, NaN, values). The game's switch
 // bytes (0xffde88, 0xffde34, 0xffde40, 0xffde94, 0xffde58, 0xffde70, 0xffde64) are drawn 0, 1 or another non-zero byte
 // and restored. RebuildAll's argument is drawn with junk above the low byte. In half the draws every fake callee (the
-// builders, the lit object's, the lightmaps' and the manager's slots) now and then toggles a switch byte or mFlag83
+// builders, the lit object's, the lightmaps' and the manager's slots) now and then toggles a switch byte or mLightingChanged
 // after it runs, so each re-read of them must come after the same call as in the original.
+//
+// Narrowings (notes/feedback/261209j.md; the status rows of 0x2d3a50 and 0x2d4010): the fixed bounce colour 0xffd9a0
+// was drawn, but is now the image's as-loaded {1, 0, 0} (asserted before the overwrite), because our source holds it as
+// a literal; and the lightmaps' SetTransition argument is a bool in our source, where the original passes the
+// caller's byte with junk above it, so only whether the byte is non-zero is logged.
 //
 // The stopwatches are fakes (tests/sg_lighting_fakes.h, Stopwatches): construction numbered, Elapsed answering scripted
 // readings: under 10 (0, 1, 5, 9) until a drawn round, then 10 or more (10, 11, 1000, 2^31, 2^32 - 1) to end the
@@ -21,12 +26,17 @@
 // Fakes on both sides: the manager's builders (Builders), the stopwatch's Construct, Start and Elapsed, the scene manager
 // slot 17, the lit object's slots 8, 9 (fills an empty vector: one to three portal lights from the heap, its end drawn),
 // 13, 14, 15 and 21, the lightmaps' slots 8, 9 and 10, the manager's slots 39 to 45, the scene flag setter 0xaeeea0
-// (ours: RebuildLightBounds); on the image's side the stopwatch's Restart 0x1c95ec (called by ours as the original). Compared: the log,
+// (ours: RebuildLightBounds) and the stopwatch's Restart (0x1c95ec and ours). Compared: the log,
 // the manager's bytes (the portal vector as ids and spans), the sets' bytes, the switch bytes, the readings taken and
 // the heap blocks each side made or freed; at the x87's 53-bit and 24-bit precision.
 #include "sg_lighting_fakes.h"
 
 #include <memory>
+#include <windows.h>
+
+namespace nTSSG {
+extern const float kRebuildFixedColour[3]; // cLightingManagerRebuild.cpp: our literal for the game's 0xffd9a0
+}
 
 namespace {
 
@@ -65,13 +75,15 @@ uint32_t Id(const void *p)
     if (p == &gLightMaps) return 0x24;
     if (p == &gStepSceneManager) return 0x28;
     if (p == &gScene) return 0x5ce;
-    if (p == GameAddress<const void>(kFixedColour)) return 0xd9a0;
+    // The fixed bounce colour: the game's table, or the literal in our source (told by address, not content: the
+    // game's x axis table holds the same three floats).
+    if (a == P(&nTSSG::kRebuildFixedColour) || a == P(GameAddress<const float>(kFixedColour))) return 0xd9a0;
     const uint32_t here = P(&a);
     if (a - here + 0x10000u < 0x20000u) return 0x57ac; // the caller's own vector on the stack
     return 0xbad00000u | (a & 0xfffff);
 }
 
-// After a builder now and then (by gFlipSalt; 0: never): a switch byte or mFlag83 toggled, so that each read of them is
+// After a builder now and then (by gFlipSalt; 0: never): a switch byte or mLightingChanged toggled, so that each read of them is
 // placed after the right call.
 uint32_t gFlipSalt, gFlipCalls;
 void AfterBuilder(uint32_t tag)
@@ -119,7 +131,9 @@ void __fastcall Maps8(Plain *self, void *, const float *colour)
 {
     L(0x2408), L(Id(self)), L(Id(colour)), LF(colour, 3), AfterBuilder(0x2408);
 }
-void __fastcall Maps9(Plain *self, void *, uint32_t lerp) { L(0x2409), L(Id(self)), L(lerp), AfterBuilder(0x2409); }
+// The lerp argument is a bool (SetTransition): the original passes the caller's byte as it is (and junk above it), ours
+// passes the bool, so only whether the byte is non-zero is logged (notes/feedback/261209j.md).
+void __fastcall Maps9(Plain *self, void *, uint32_t lerp) { L(0x2409), L(Id(self)), L((lerp & 0xffu) != 0), AfterBuilder(0x2409); }
 void __fastcall Maps10(Plain *self, void *) { L(0x240a), L(Id(self)), AfterBuilder(0x240a); }
 
 #define STEP_MANAGER_SLOT(n) \
@@ -166,7 +180,11 @@ struct Globals : SavedGlobals {
     {
         for (uint32_t s : kSwitches) Save(s, 1);
         Save(kFixedColour, 12);
+        // The fixed colour is overwritten with our source's literal on both sides; it must be what the image holds.
+        const float *c = GameAddress<float>(kFixedColour);
+        asLoaded = c[0] == 1.0f && c[1] == 0.0f && c[2] == 0.0f;
     }
+    bool asLoaded = false;
 };
 
 // ---- the drawn world ----
@@ -234,7 +252,8 @@ void DrawCommon(std::mt19937 &gen)
     PutFloat(gManager, 0x500, f500 < 6 ? kField500[f500] : f500 == 6 ? NaN(gen) : Wide(gen, 1000.0f));
     // the switches and the fixed colour
     for (uint32_t s : kSwitches) *GameAddress<uint8_t>(s) = Flag(gen);
-    for (int k = 0; k < 3; ++k) GameAddress<float>(kFixedColour)[k] = Nice(gen);
+    // Our source has the as-loaded value as a literal, so both sides get it (a documented narrowing, notes/feedback/261209j.md).
+    GameAddress<float>(kFixedColour)[0] = 1.0f, GameAddress<float>(kFixedColour)[1] = 0.0f, GameAddress<float>(kFixedColour)[2] = 0.0f;
     // the scene and the fill
     static Plain *const kScenes[] = {&gScene, &gScene, &gScene, nullptr};
     gSceneAnswer = kScenes[gen() % std::size(kScenes)];
@@ -323,6 +342,7 @@ DIFF_TEST(sg_lighting_step, 0x2d3a50)
 {
     Scope scope;
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x2d3a50);
+    if (!scope.globals.asLoaded) ctx.Fail("the image's fixed bounce colour 0xffd9a0 is not {1, 0, 0}");
     SidesAtBothPrecisions(ctx, "step", 1500, false, [&](uint32_t draw, int side) {
         DrawStep(draw);
         gLog.clear();
@@ -342,6 +362,7 @@ DIFF_TEST(sg_lighting_step_all, 0x2d4010)
 {
     Scope scope;
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x2d4010);
+    if (!scope.globals.asLoaded) ctx.Fail("the image's fixed bounce colour 0xffd9a0 is not {1, 0, 0}");
     SidesAtBothPrecisions(ctx, "all", 1500, false, [&](uint32_t draw, int side) {
         DrawAll(draw);
         gLog.clear();

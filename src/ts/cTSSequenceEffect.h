@@ -15,6 +15,7 @@
 #include "gz/cIGZUnknown.h"
 #include "rz/RZRefCountBase.h"
 #include "ts/cTSEffectBase.h"
+#include "ts/cTSEffectsManager.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,11 +37,11 @@ public:
     bool IsRunning() override;                            // 4: 0xc07210
     void AddToScene(void *step, void *unused) override;   // 5: 0xc06e80 (the first argument is the time step: a float's bits)
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override; // 6: 0xc07290
-    bool HandleEvent(uint32_t, void *, void *) override { return false; } // shared 0x1474a0
-    bool Query(void *, void *) override { return false; }                  // shared 0x1474b0
+    bool HandleEvent(uint32_t, const void *, uint32_t) override { return false; } // shared 0x1474a0
+    bool Query(uint32_t, cIGZUnknown *) override { return false; }                  // shared 0x1474b0
     void SetFlagged(bool value) override;                 // 9: 0xc07230
-    void Slot10(uint32_t) override {}                     // shared 0x300a0
-    void Slot11(uint32_t) override {}                     // shared 0x300a0
+    void SetFollower(cITSComponentEffect *) override {}                // shared 0x300a0
+    void SetDescription(cITSComponentDescription *) override {}             // shared 0x300a0
     uint32_t AddRef() override { return rz::cRZRefCount::AddRef(); }       // shared 0x1dab20
     uint32_t Release() override { return rz::cRZRefCount::Release(); }     // shared 0x5b7980
 
@@ -56,9 +57,9 @@ public:
     fx::EffectsTransform mParent;               // +0x5c
     uint32_t mLoop;                             // +0x94 bit 1 of the description's flags
     uint32_t mStopOld;                          // +0x98 bit 2 of the description's flags
-    fx::CountedRef<cIGZUnknown> mCurrent;       // +0x9c the effect started last
-    std::vector<fx::CountedRef<cIGZUnknown>> mFinishing; // +0xa0 the ones before it that still run
-    fx::CountedRef<cIGZUnknown> mFactory;       // +0xac
+    fx::CountedRef<cITSVisualEffect> mCurrent;            // +0x9c the effect started last
+    std::vector<fx::CountedRef<cITSVisualEffect>> mFinishing; // +0xa0 the ones before it that still run
+    fx::CountedRef<cITSEffectsManager> mFactory;          // +0xac
 
 private:
     void DropFinished(); // 0xc070d0: the ones that no longer run released, the rest kept in order

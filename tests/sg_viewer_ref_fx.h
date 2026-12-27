@@ -88,8 +88,10 @@ inline constexpr drawfx::Iface kSurf{"Surface", 23, kSurfSlots.data()};
 // The device's target provider (its slot 6 fills five words: the size record the target-size function reads).
 inline constexpr auto kProvSlots = Sparse<7>({{6, {1, Ret::Int, true, "GetSize", "i"}}});
 inline constexpr drawfx::Iface kProv{"TargetProvider", 7, kProvSlots.data()};
-// The drawer a view holds: slot 27 draws a node with a plane mask.
-inline constexpr auto kDrawSlots = Sparse<28>({{27, {2, Ret::Int, true, "DrawNode", "iu"}}});
+// The drawer a view holds (a cIDisplayList): slot 27, AddPassEntry, takes a node and a plane-mask byte. Only the low byte
+// of the flag is logged: cDisplayList::AddPassEntry (0xa9f600) stores just that byte, while the original passes the word
+// (mask & 0xffffff00) | planes, the caller's upper bytes kept around it.
+inline constexpr auto kDrawSlots = Sparse<28>({{27, {2, Ret::Int, true, "DrawNode", "ib"}}});
 inline constexpr drawfx::Iface kDraw{"Drawer", 28, kDrawSlots.data()};
 #undef SVX_UNSETTLED
 
@@ -214,7 +216,7 @@ inline nGZGraphic4::cIDeviceDX *__cdecl StandDevice()
 }
 // The patches over the image's code and the getters (both sides at once for the ones that are ours).
 struct Stands {
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &StandDirector};
+    shape::StandIn director{0x1ae18d, &GZCOM, &StandDirector};
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
     Services services;
 };
@@ -319,28 +321,28 @@ inline void SeedState(std::mt19937 &rng)
     Vw &v = gVw;
     cViewerRefNodeBaseImpl *p = Impl();
     auto pick = [&]() -> cIGZUnknown * { return rng() % 3 == 0 ? nullptr : Held(&v.held[rng() % 12]); };
-    p->mRef70 = pick();
+    p->mVisibilityFilter = pick();
     p->mEvent74 = pick();
-    p->mWord78 = uint32_t(rng());
+    p->mLastFrame = uint32_t(rng());
     p->mMode = rng() % 5;
     p->mScale = sgtx::RandomFloat(rng);
     for (cIGZUnknown *&t : p->mTextures) t = pick();
-    p->mRef94 = pick();
+    p->mTextureDepthSurface = pick();
     p->mTextureHandle = rng() % 3 == 0 ? 0xffffffffu : 1u + rng() % 9;
     p->mColorSurface = pick();
     p->mDepthSurface = pick();
-    p->mRefA4 = pick();
-    p->mRefA8 = pick();
+    p->mRenderStrategy = pick();
+    p->mStrategyState = pick();
     p->mBound = rng() % 2 ? reinterpret_cast<cIBoundedNode *>(&v.bound) : nullptr;
     for (float &f : p->mPlane) f = sgtx::RandomFloat(rng);
     p->mPlaneFlags = uint32_t(rng());
-    p->mWordC4 = uint32_t(rng());
+    p->mRenderType = uint32_t(rng());
     const uint32_t wordC8 = uint32_t(rng());
     std::memcpy(reinterpret_cast<uint8_t *>(p) + 0xc8, &wordC8, 4);
-    p->mWordCC = uint32_t(rng());
-    for (float &f : p->mVec) f = sgtx::RandomFloat(rng);
-    p->mScaleE0 = sgtx::RandomFloat(rng);
-    p->mWordE4 = uint32_t(rng());
+    p->mClearFlags = uint32_t(rng());
+    for (float &f : p->mClearColor) f = sgtx::RandomFloat(rng);
+    p->mClearDepth = sgtx::RandomFloat(rng);
+    p->mClearStencil = uint32_t(rng());
 }
 
 // The renderable part: the layer words and the registry.

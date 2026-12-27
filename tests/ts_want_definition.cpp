@@ -20,7 +20,9 @@
 //   slot 15 GetSimArrayTree 0x5b1930; slot 20 WriteProperties 0x5b1500; slot 21 ReadProperties 0x5b19b0;
 //   face +4 slot 0 QueryInterface thunk 0x5b1999; slot 2 Release thunk 0x5b2748.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "ts_services_fixture.h"
+#include "inline_any.h"
 #include "ts_string_fake.h"
 
 #include "game/game.h"
@@ -167,7 +169,7 @@ void Fill(cGZPropertySetString *set, const std::vector<Property> &props)
             break;
         }
         case kS32: {
-            AnySint32 v{GameAddress<void>(gzany::kSint32VTable), int32_t(q.number)};
+            gz::AnySint32 v(int32_t(q.number));
             set->SetProperty(&key, &v);
             break;
         }
@@ -183,10 +185,10 @@ void Fill(cGZPropertySetString *set, const std::vector<Property> &props)
             text->mString = q.text;
             text->AddRef();
             gHeld.push_back(text);
-            AnyString v{GameAddress<void>(gzany::kStringVTable), text->AsInterface()};
-            text->AddRef();
+            // The value as the game builds it, sharing the text: SetProperty takes its own reference.
+            InlineAny v{GameAddress<const void>(gzany::kStringVTable)};
+            v.mHeld = text->AsInterface();
             set->SetProperty(&key, &v);
-            v.Destruct();
             break;
         }
         }
@@ -205,7 +207,7 @@ template <int Slot, class R = uint32_t, class... A> R Call(void *object, A... ar
 
 void DigestString(Blob &d, const cRZString &s)
 {
-    d.push_back(s.mVTable == GameAddress<void>(cRZString::kVTable));
+    d.push_back(vtpair::IsTable(s.mVTable, 0xd9b470));
     d.push_back(Hash(s.mString));
     d.push_back(uint32_t(s.mString.size()));
     d.push_back(s.mRefCount);
@@ -259,9 +261,9 @@ void DigestWrite(Blob &d, void *object)
     for (uint32_t name = 0; name < kNames; ++name) {
         const GZServiceString key(Text(kFirstName + 4 * name));
         gz::AnyUint32 u(0x5555);
-        AnySint32 s{GameAddress<void>(gzany::kSint32VTable), 0x6666};
+        gz::AnySint32 s(0x6666);
         gz::AnyBoolean b(0x77);
-        AnyString t{GameAddress<void>(gzany::kStringVTable), nullptr};
+        gz::AnyString t;
         d.push_back(set->GetPropertyValue(&key, &u));
         d.push_back(u.mValue);
         d.push_back(set->GetPropertyValue(&key, &s));
@@ -273,7 +275,6 @@ void DigestWrite(Blob &d, void *object)
             const auto *text = reinterpret_cast<const cRZString *>(t.mString);
             d.push_back(Off(object, text) < kSize); // a copy, not the definition's own string
             DigestString(d, *text);
-            Call<2>(t.mString);
         }
     }
     delete static_cast<cIGZPropertySetString *>(set);
@@ -307,11 +308,22 @@ void DigestPersistFace(Blob &d, void *object, std::mt19937 &rng)
     d.push_back(Call<2>(face));
 }
 
+// The persist system's group lookup (slot 10): the name is logged by its text, since the original passes the image's
+// literal and ours its own. (The 'x' signature makes the fake record only what this handler logs.)
+uint32_t GroupIdForName(svcfx::Obj *self, uint32_t *args)
+{
+    for (const char *c = reinterpret_cast<const char *>(uintptr_t(args[0]));; ++c) {
+        svcfx::gEv.push_back(uint8_t(*c));
+        if (!*c) break;
+    }
+    return self->ret[10];
+}
+
 // One case on one definition (`object`, freshly constructed), ending with its destruction.
 Blob Run(void *object, std::mt19937 &rng)
 {
     svcfx::ResetAll();
-    F(0).Set(10, "p", gPlan.group);
+    F(0).Set(10, "x", gPlan.group, &GroupIdForName);
     Blob d;
     DigestFields(d, object);
     if (gPlan.nameFirst) d.push_back(Off(object, Call<4, void *>(object)));

@@ -30,8 +30,8 @@ class cITSParticlesRenderable : public cIRenderableNode {
 public:
     virtual uint8_t GetRenderableKind() = 0;        // 87 (shared 0x559c60): 2
     virtual uint32_t GetDetailLimit() = 0;          // 88 (shared 0x251bf0: the Impl's +0x68)
-    virtual uint32_t GetWord6c() = 0;               // 89 (shared 0x24bdc0: the Impl's +0x6c)
-    virtual void SetWord6c(uint32_t value) = 0;     // 90 (shared 0x4daa20)
+    virtual uint32_t GetDrawFrame() = 0;               // 89 (shared 0x24bdc0: the Impl's +0x6c)
+    virtual void SetDrawFrame(uint32_t value) = 0;     // 90 (shared 0x4daa20)
 };
 
 // The behaviour cells of cAbstractBehaviorTypeT<cIRenderableNode, cRefSingleThreaded>: the cell 0x10fc820 (an owned static,
@@ -94,16 +94,16 @@ public:
     // 15 (shared 0xa3a3b0, cTransformNode's): the clone of a particles node is a plain transform node.
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
     // 30 / 50 (shared 0xa58940): the traversal's slot 7.
-    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot7(this); }
-    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot7(this); }
+    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitRenderable(this); }
+    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->VisitRenderable(this); }
     // 43 / 44 / 51 (shared 0xa37380, 0xa37360, 0xa37260).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
     // 60 (shared 0xa59320 -> 0xae04b0): the renderable Impl's SetWorldTransform.
-    void OnContentChanged(uint32_t transform, uint32_t b, uint32_t c) override
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) override
     {
-        mImpl.SetWorldTransform(reinterpret_cast<const cRigidTransform *>(uintptr_t(transform)), b, c);
+        mImpl.SetWorldTransform(transform, limits, count);
     }
     // 71 (0xbbca40) / 72 (0xbbcae0): the effect's bound, in `frame` or as it is.
     cBoundBox GetBoundBoxIn(const cTransform34 *frame) override;
@@ -112,7 +112,7 @@ public:
     // goes to the view's display list.
     void Draw(void *viewer, uint32_t planeMask) override;
     // 83 (0xbb58e0): the geometry and the meshes go to the view's display list, each with its material and item slots.
-    void Slot83(void *viewer, void *unused) override;
+    void DrawInPass(void *viewer, uint32_t unused) override;
 
     // 0xbbad30: the shape, the materials and the shader's parameters of a description.
     void Setup(cTSParticlesDescription *description);
@@ -130,8 +130,8 @@ public:
     // ---- cITSParticlesRenderable ----
     uint8_t GetRenderableKind() override { return 2; }
     uint32_t GetDetailLimit() override { return mImpl.mDetailLimit; }
-    uint32_t GetWord6c() override { return mImpl.mZero6c; }
-    void SetWord6c(uint32_t value) override { mImpl.mZero6c = value; }
+    uint32_t GetDrawFrame() override { return mImpl.mDrawFrame; }
+    void SetDrawFrame(uint32_t value) override { mImpl.mDrawFrame = value; }
 
     cTSParticlesEffect *mEffect;   // +0x7c not counted
     Held mShape;                       // +0x80 what a description naming a shape loaded

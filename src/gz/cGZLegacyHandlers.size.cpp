@@ -9,7 +9,7 @@
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZWin.h"
 #include "rz/MiscHelpersB.h"      // GetCachedServiceObjectB
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/cRZVariant.h"
 
 #include <algorithm>
@@ -111,7 +111,7 @@ cIGZLegacyImage *__cdecl LoadImageResource(uint32_t group, uint32_t instance)
 
 cIGZLegacyImage *__cdecl LoadImageByKey(const cGZPersistResourceKey *key)
 {
-    auto *const framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+    cIGZFrameWork *const framework = RZFramework();
     cIGZUIScriptService *service = nullptr;
     if (framework)
         framework->GetSystemService(cGZUIScriptService::kServiceId, cIGZUIScriptService::kIID,
@@ -252,18 +252,18 @@ bool __cdecl ApplyTextProperties(ifaces::cIGZWin *window, cGZScriptAttributes *a
         if (apply) {
             uint32_t value = 0;
             if (FindUint32Attribute(attributes, legacyattr::kNotify, &value))
-                face->SetFlag(cIGZWinText::kFlagNotify, value != 0);
+                face->SetStyle(cIGZWinText::kStyleNotify, value != 0);
             if (FindUint32Attribute(attributes, kWrappedAttribute, &value))
-                face->SetFlag(cIGZWinText::kFlagWrapped, value != 0);
+                face->SetStyle(cIGZWinText::kStyleWrap, value != 0);
             if (FindUint32Attribute(attributes, kOpaqueAttribute, &value)) {
-                face->SetFlag(cIGZWinText::kFlagOpaque, value != 0);
+                face->SetStyle(cIGZWinText::kStyleFill, value != 0);
                 if (value == 0) window->SetFlag(kWindowFlagTransparentToMouse, 1);
             }
 
             LegacyText text;
             uint32_t font;
             if (FindUint32Attribute(attributes, legacyattr::kFont, &font)) {
-                face->SetFont(font);
+                face->SetFontID(font);
                 SetUint32WindowProperty(window, font, 0);
             } else if (FindTextAttribute(attributes, legacyattr::kFont, &text.mText)) {
                 SetTextWindowProperty(window, &text.mText, 0);
@@ -277,18 +277,18 @@ bool __cdecl ApplyTextProperties(ifaces::cIGZWin *window, cGZScriptAttributes *a
 
             int32_t x, y;
             if (FindPairAttribute(attributes, legacyattr::kGutters, &x, &y))
-                face->SetGutters(x, y);
+                face->SetMargins(x, y);
             else
-                face->SetGutters(0, 0);
-            if (FindPairAttribute(attributes, kTextOffsetsAttribute, &x, &y)) face->SetTextOffsets(x, y);
+                face->SetMargins(0, 0);
+            if (FindPairAttribute(attributes, kTextOffsetsAttribute, &x, &y)) face->SetExtra(x, y);
         } else {
             uint32_t align;
             if (FindUint32Attribute(attributes, legacyattr::kAlign, &align))
-                face->SetAlign(align == legacyattr::kAlignCenterWord ? cIGZWinText::kAlignCenter : align);
+                face->SetAlignment(align == legacyattr::kAlignCenterWord ? cIGZWinText::kAlignCenter : align);
         }
         if (HasAttribute(attributes, kAutofitAttribute)) {
             window->SetProperty(kAutofitProperty, new cRZVariant(true));
-            face->FitToText(0, 0);
+            face->SizeToText(false, false);
         } else {
             window->SetProperty(kAutofitProperty, new cRZVariant(false));
         }

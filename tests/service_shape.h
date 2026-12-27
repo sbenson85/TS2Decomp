@@ -3,6 +3,7 @@
 // object by its stack-word count, and comparing two objects word by word with the vtable words (and other pointers that
 // differ by design, e.g. each side's own fake) mapped to codes first. Used by tests/rz_callback_system_service.cpp,
 // tests/gz_timer_service.cpp, tests/gz_registry.cpp, tests/services_b_clipboard.cpp and the other KD service tests.
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/RZSystemServiceBase.h"
 
@@ -64,8 +65,11 @@ struct CodeMap {
     std::vector<std::pair<uint32_t, uint32_t>> pairs; // word -> code
     void Add(const void *word, uint32_t code) { pairs.emplace_back(P(word), code); }
     void AddRva(uint32_t rva, uint32_t code) { pairs.emplace_back(P(GameAddress<void>(rva)), code); }
+    // A vtable pair's table of ours is looked up as the game's it stands for (tests/vt_pairs.h); the original never
+    // stores ours, so this narrows nothing on the game's side.
     uint32_t Code(uint32_t word) const
     {
+        word = vtpair::ToGame(word);
         for (const auto &p : pairs)
             if (p.first == word) return 0xc0de0000u | p.second;
         return word;
@@ -95,7 +99,8 @@ inline std::string Diff(const std::vector<uint32_t> &a, const std::vector<uint32
 
 // The vtables a destroyed service's rz::cRZSystemService part is left with, on both sides, mapped to codes base + 0..2:
 // the cIGZSystemService face's and cRZUnknownMT face's vtables of cRZSystemService (the game's 0xda3058 / 0xda3090, ours
-// from an object of our class), and cRZUnknownMT's own (0xda2fec; ours as our destructor leaves it).
+// from an object of our class), and cRZUnknownMT's own (0xda2fec; ours as our destructor leaves it). Ours are entered as
+// Code looks them up, through the vtable pairs (our cRZUnknownMT table reads as the game's).
 inline void AddServiceBaseCodes(CodeMap &game, CodeMap &ours, uint32_t base)
 {
     static uint32_t vt[3] = {};
@@ -110,7 +115,7 @@ inline void AddServiceBaseCodes(CodeMap &game, CodeMap &ours, uint32_t base)
     game.AddRva(0xda3058, base);
     game.AddRva(0xda3090, base + 1);
     game.AddRva(0xda2fec, base + 2);
-    for (uint32_t i = 0; i < 3; ++i) ours.pairs.emplace_back(vt[i], base + i);
+    for (uint32_t i = 0; i < 3; ++i) ours.pairs.emplace_back(vtpair::ToGame(vt[i]), base + i);
 }
 
 } // namespace svc

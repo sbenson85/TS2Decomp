@@ -1,0 +1,134 @@
+# Create-a-Sim's editors, for the hooks no other scenario runs (docs/ui-testing.md, "UI coverage tours"): Belladonna Cove ->
+# Create New Family -> a Sim through all six steps (randomize, gender, ages, skin, heads, hair and face tabs, makeup and
+# accessories, outfits, aspiration and turn-ons) with undo and redo -> a cat through its six steps -> the family tree dialog
+# -> options -> the family cancelled -> the game's own quit. Nothing is saved: accepting and saving a family is the cas
+# scenario's. Every input is a press on a window id (press: fails the run when its window never shows) or typed text (posted).
+# Run with -Quiet -ResetUserData [-Seed N].
+start; wait:5
+ctl:whenstate menu mark phase-menu
+until:control: mark phase-menu \(,300
+press:cda360ce/cda360ce/0/a2
+press:a001/b2
+# the two start-up notices, then the neighbourhood is up
+ctl:whenwin 0/a dismiss a
+ctl:whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+ctl:mark phase-cas
+press:c9615a3f/4be6ed7d/2be6f563
+press:c9615a3f/0/a
+press:0/1/4bdeffab/1/5,240
+press:0/1/4bdeffab/1/2de6b57c/cde6b91f
+# step 1: randomize twice, male, female, elder, child, teen, adult (each age builds its own body), skin tone, fitness
+ctl:mark phase-sim
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac3405df
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac3405df
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ec6b1c03/401
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ec6b1c03/400
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac6b1bc5/204
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac6b1bc5/201
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac6b1bc5/202
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/ac6b1bc5/203
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/0/2cb70002
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/0/2c720001
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e81/0/2c720000
+ctl:clickwin 0/1/8c6b1ca2/ccb7bd6a/cb980e81/8c6b1eb9/1
+wait:1
+type:Jh
+wait:1
+ctl:frameshot sim
+# step 2: heads
+press:0/1/8c6b1ca2/4c6b1d69/8c6b0001
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e88/4011/20000002/20000002
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e88/4011/20000001/20000001
+# step 3: hair colour and style, then every face tab
+press:0/1/8c6b1ca2/4c6b1d69/8c6b0002
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/6cb8a784/2ced6a8d/0/8801
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/6cb8a784/2ced6a8d/8cb8c2b9/40000004/40000004
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80006
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80001
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80002
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80003
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80004
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80005
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e82/4cb80000
+press:0/1/8c6b1ca2/8d24d87a
+press:0/1/8c6b1ca2/8d24d88d
+# step 4: lipstick, brows, glasses, costume makeup, jewelry
+press:0/1/8c6b1ca2/4c6b1d69/8c6b0003
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e1002/0/6ca52067/4011/20000002/20000002
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e0000
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e0001
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e0003
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e0006
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e85/0/6c6e0002
+# step 5: outfits of three categories
+press:0/1/8c6b1ca2/4c6b1d69/8c6b0004
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e84/0/bd73da0/10000004/10000004
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e84/0/2000005
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e84/0/bd73da0/10000001/10000001
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e84/0/2000006
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e84/0/2000009
+press:0/1/8c6b1ca2/8d24d87a
+press:0/1/8c6b1ca2/8d24d88d
+# step 6: aspiration, sign, a personality point, two turn-ons and a turn-off from the trait picker; done
+press:0/1/8c6b1ca2/4c6b1d69/8c6b0005
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06310/2da3d170/cdc0006
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06310/0/acdc0005
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06310/4bdeff01/6
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/6fa0634e
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06311/8001/8002
+press:0/0/1
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06311/9001/9002
+press:0/1005
+press:0/0/1
+press:0/1/8c6b1ca2/ccb7bd6a/cb980e83/2fa06311/a001/a002
+press:0/1005
+press:0/1005
+press:0/0/1
+press:0/1/8c6b1ca2/4c6b1d69/ec6b2109
+# a cat: randomize, gender, age, breed, coat, head shape, collar, traits and sign; done
+ctl:mark phase-pet
+press:0/1/4bdeffab/1/5,120
+press:0/1/4bdeffab/1/2de6b57c/f101b722
+press:0/1/d136a1c7/ccb7bd6a/feedca01/ac3405df
+press:0/1/d136a1c7/ccb7bd6a/feedca01/ec6b1c03/31371001
+press:0/1/d136a1c7/ccb7bd6a/feedca01/ac6b1bc5/31372003
+press:0/1/d136a1c7/ccb7bd6a/feedca01/ac6b1bc5/31372002
+ctl:clickwin 0/1/d136a1c7/ccb7bd6a/feedca01/8c6b1eb9/1
+wait:1
+type:Jp
+wait:1
+press:0/1/d136a1c7/4c6b1d69/8c6b0001
+press:0/1/d136a1c7/ccb7bd6a/feedca02/100a/4011/20000001/20000001
+press:0/1/d136a1c7/4c6b1d69/8c6b0004
+press:0/1/d136a1c7/ccb7bd6a/feedca05/d13bbec9/4011/20000001/20000001
+press:0/1/d136a1c7/ccb7bd6a/feedca05/91ccc219/51883085
+press:0/1/d136a1c7/4c6b1d69/8c6b0005
+press:0/1/d136a1c7/ccb7bd6a/feedca06/ed2a0009/713916a3/4011/77000001/77100001
+press:0/1/d136a1c7/4c6b1d69/8c6b0003
+press:0/1/d136a1c7/ccb7bd6a/feedca04/100b/4011/20000001/20000001
+press:0/1/d136a1c7/91df373e
+press:0/1/d136a1c7/91df3747
+press:0/1/d136a1c7/4c6b1d69/8c6b0006
+press:0/1/d136a1c7/ccb7bd6a/feedca07/2fa06310/a1000/1001/a
+press:0/1/d136a1c7/ccb7bd6a/feedca07/2fa06310/b0000/acdc0005
+press:0/1/d136a1c7/4c6b1d69/ec6b2109
+# the family tree dialog, options, then cancel the family (X, then Yes)
+ctl:mark phase-family
+press:0/1/6cb7ea1a/ccb70001,120
+ctl:frameshot family
+press:0/cc33de1f
+press:0/1/6cb7ea1a/ccb70002
+press:0/1/6cb7bf0d/a200/a240/a242
+press:0/1/6cb7bf0d/a200/a240/a247
+press:0/1/6cb7bf0d/a200/a240/a246
+press:0/1/6cb7ea1a/ccb70002
+ctl:mark phase-cancel
+press:0/1/6cb7ea1a/105
+ctl:whenmodal dismiss 5301814c
+ctl:whenstate hood mark phase-end
+until:control: mark phase-end \(,240
+# (the host logs hook counts every 5 s: let the last ones in)
+wait:6
+quit:300

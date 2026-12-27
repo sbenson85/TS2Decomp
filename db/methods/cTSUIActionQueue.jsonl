@@ -1,0 +1,4 @@
+{"iface": "cITSUIActionQueue", "class": "cTSUIActionQueue", "vtable": 8, "slot": 3, "name": "Add", "ret": "bool", "params": [{"name": "interaction", "type": "cITSInteraction*"}], "source": "lane 261225w (annotate)", "lane": "261225w"}
+{"iface": "cITSUIActionQueue", "class": "cTSUIActionQueue", "vtable": 8, "slot": 4, "name": "SetVisible", "ret": "void", "params": [{"name": "visible", "type": "bool"}], "source": "lane 261225w (annotate)", "lane": "261225w"}
+{"iface": "cITSUIActionQueue", "class": "cTSUIActionQueue", "vtable": 8, "slot": 5, "name": "IsVisible", "ret": "bool", "params": [], "source": "lane 261225w (annotate)", "lane": "261225w"}
+{"iface": "cITSUIActionQueue", "class": "cTSUIActionQueue", "vtable": 8, "slot": 6, "name": "KeepRightOf", "ret": "void", "params": [{"name": "x", "type": "i32"}], "source": "lane 261225w (annotate)", "lane": "261225w"}

@@ -140,7 +140,7 @@ void *StandMaterials()
 DIFF_TEST(ModelEffect_AxesPart, 0xaef310)
 {
     using Fn = void **(__cdecl *)(void **, float);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandCom};
     const Fn fns[2] = {ctx.Original<Fn>(0xaef310), &cTSModelEffect::MakeAxesPart};
     std::mt19937 r(0xaef310);
     for (uint32_t seed = 0; seed < 300; ++seed) {
@@ -169,7 +169,7 @@ DIFF_TEST(ModelEffect_AxesPart, 0xaef310)
 DIFF_TEST(ModelEffect_WhiteMaterial, 0xc05be0)
 {
     using Fn = uint32_t(__cdecl *)();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn manager{0xae8900, &GetCachedQueriedObject, &StandMaterials};
     const Fn fns[2] = {ctx.Original<Fn>(0xc05be0), &cTSModelEffect::GetWhiteMaterial};
     for (uint32_t seed = 0; seed < 8; ++seed) {

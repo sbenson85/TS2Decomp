@@ -6,7 +6,7 @@
 // shares slot 32's.
 namespace {
 
-#define THUNK(adapter) reinterpret_cast<void *>(&nGZCommandParser::VtordispThunk<&nGZCommandParser::cBaseParserAdapters::adapter>::Call)
+#define THUNK(adapter) reinterpret_cast<void *>(&nGZCommandParser::cBaseParserThunkAdapters::VtordispThunk<&nGZCommandParser::cBaseParserAdapters::adapter>::Call)
 
 const HookSpec kHooks[] = {
     {"cBaseParser_vf432_0", 0xb05933, 8, 0x60e71d3d, THUNK(QueryInterface)},

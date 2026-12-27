@@ -51,11 +51,11 @@ public:
 
     // 8 (0xac4180): the register files' ranges against the caps' limits (the vertex ones by `software`, the
     // software or hardware vertex processing limits; tentative), then each binding's count against its source's (a
-    // report line for the first failure when `report`'s low byte is set; false), then the template's hash.
-    bool Init(void *caps, void *key, void *software, void *report) override;
-    uint32_t Slot10() override;                 // 10 (0xac2b10): 1 when any file has a range
-    void Apply(void *ctx, void *item) override; // 11 (0xabf500)
-    void Slot12(void *state, const void *key) override; // 12 (0xac1930): every used range zeroed
+    // report line for the first failure when `report` is set; false), then the template's hash.
+    bool Init(nGZGraphic4::cIDeviceEnum *caps, const nGZSceneGraph::ShaderKey *key, bool hardware, bool report) override;
+    uint32_t GetDynamicStateFlags() override;                 // 10 (0xac2b10): 1 when any file has a range
+    void Apply(cGeometryRenderContext *ctx, ShaderFrame *item) override; // 11 (0xabf500)
+    void PrepareDevice(nGZGraphic4::cIDeviceState *state, const ShaderKey *key) override; // 12 (0xac1930): every used range zeroed
     void AddConstant(const void *binding) override;     // 14 (0xabeae0)
     uint32_t HashParams() override;                                  // 16 (0xac3560)
     bool EqualParams(cIApplyShaderProgramConstants *other) override; // 17 (0xac5380)

@@ -7,7 +7,11 @@
 // are tagged through gTags (the window is 1, the others have their own tags), so the logs compare equal across
 // the two copies.
 #include "difftest.h"
+#include "gz/cGZWinGrid.h"
 #include "ui/UIWinProcs.h"
+#include "ui/cTSUICASComponent.h"
+#include "ui/cTSWinProcGrid.h"
+#include "ui/cTSWinProcGridThumbnail.h"
 
 #include <cstring>
 #include <memory>
@@ -56,9 +60,10 @@ uint32_t Edge(std::mt19937 &rng, int i)
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------
-// cGZWinGrid::TestFlagsFC, 0x936a5c: setne al of (+0xfc & mask). Only al is compared (eax keeps the mask).
+// cGZWinGrid::HasFlags, 0x936a5c: setne al of (+0xfc & mask). Only al is compared (eax keeps the mask).
+// Ours is called as the game calls it, through the hook's adapter.
 
-DIFF_TEST(cGZWinGrid_TestFlagsFC, 0x936a5c)
+DIFF_TEST(cGZWinGrid_HasFlags, 0x936a5c)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(0x936a5c);
     std::mt19937 rng(9301);
@@ -70,15 +75,15 @@ DIFF_TEST(cGZWinGrid_TestFlagsFC, 0x936a5c)
         std::memcpy(b, a, sizeof(a));
         uint32_t mask = (i % 3 == 0) ? (1u << (rng() % 32)) : Edge(rng, i + 1);
         uint8_t ra = orig(a, mask);
-        uint8_t rb = reinterpret_cast<cGZWinGrid *>(b)->TestFlagsFC(mask) ? 1 : 0;
+        uint8_t rb = cGZWinGridAdapters::HasFlags(reinterpret_cast<cGZWinGrid *>(b), nullptr, mask) ? 1 : 0;
         ++ctx.cases;
-        if ((ra & 0xff) != rb) ctx.Fail("TestFlagsFC: al original %u, ours %u", ra, rb);
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("TestFlagsFC: object changed");
+        if ((ra & 0xff) != rb) ctx.Fail("HasFlags: al original %u, ours %u", ra, rb);
+        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("HasFlags: object changed");
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// cGZWinMsgBoxAt252::ForwardToSlot5, 0x9529e5: the object is at this - 0xfc; its slot 5 is called with the
+// cGZWinMsgBoxAt252::ForwardToTeardown, 0x9529e5: the object is at this - 0xfc; its slot 5 is called with the
 // object as `this`, and eax is passed through unchanged.
 
 namespace {
@@ -112,18 +117,18 @@ DIFF_TEST(cGZWinMsgBox_ForwardToSlot5, 0x9529e5)
 
         gTags = {{b, 1}};
         gLog.clear();
-        uint32_t rb = reinterpret_cast<cGZWinMsgBoxAt252 *>(b + 0xfc)->ForwardToSlot5();
+        uint32_t rb = reinterpret_cast<cGZWinMsgBoxAt252 *>(b + 0xfc)->ForwardToTeardown();
         std::vector<Event> lb = gLog;
 
         ++ctx.cases;
-        if (ra != rb) ctx.Fail("ForwardToSlot5: eax original %x, ours %x", ra, rb);
-        if (!(la == lb)) ctx.Fail("ForwardToSlot5: calls differ (original %zu, ours %zu)", la.size(), lb.size());
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("ForwardToSlot5: object changed");
+        if (ra != rb) ctx.Fail("ForwardToTeardown: eax original %x, ours %x", ra, rb);
+        if (!(la == lb)) ctx.Fail("ForwardToTeardown: calls differ (original %zu, ours %zu)", la.size(), lb.size());
+        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("ForwardToTeardown: object changed");
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// cTSWinProcGridThumbnail::Vf7, 0x75de32: RZUnknownSlot::Assign(null) on +0x10, +0xc and +8; returns al = 1.
+// cTSWinProcGridThumbnail::OnGenMessage6, 0x75de32: RZUnknownSlot::Assign(null) on +0x10, +0xc and +8; returns al = 1.
 
 namespace {
 uint32_t __fastcall FakeAddRef(void *self, void *)
@@ -174,7 +179,7 @@ DIFF_TEST(cTSWinProcGridThumbnail_Vf7, 0x75de32)
 
         gTags = {{&recsB[0], 10}, {&recsB[1], 11}, {&recsB[2], 12}};
         gLog.clear();
-        bool rb = reinterpret_cast<cTSWinProcGridThumbnail *>(b)->Vf7(0, 0);
+        bool rb = cTSWinProcGridThumbnailAdapters::OnGenMessage6(reinterpret_cast<cTSWinProcGridThumbnail *>(b), nullptr, nullptr, nullptr);
         std::vector<Event> lb = gLog;
 
         ++ctx.cases;
@@ -185,8 +190,8 @@ DIFF_TEST(cTSWinProcGridThumbnail_Vf7, 0x75de32)
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// cTSWinProcGrid::Vf39, 0x748af4: dispatches on the id at msg+8 to slot 26 (the field at +0x20 +/- 1), or to
-// slot 45 with (0, 1) or (1, 1) and then slot 3 of the child at +8. Returns al.
+// cTSWinProcGrid::OnGridCommand, 0x748af4: dispatches on the id at msg+8 to slot 26 (the field at +0x20 +/- 1),
+// or to slot 45 with (0, 1) or (1, 1) and then slot 3 of the child at +8. Returns al.
 
 namespace {
 void __fastcall FakeWinSlot26(void *self, void *, uint32_t v)
@@ -218,7 +223,7 @@ struct WinVtables {
 };
 } // namespace
 
-DIFF_TEST(cTSWinProcGrid_Vf39, 0x748af4)
+DIFF_TEST(cTSWinProcGrid_OnGridCommand, 0x748af4)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, const void *)>(0x748af4);
     static WinVtables *tables = nullptr;
@@ -254,13 +259,14 @@ DIFF_TEST(cTSWinProcGrid_Vf39, 0x748af4)
 
         gTags = {{winB, 1}, {winB + 8, 2}};
         gLog.clear();
-        bool rb = reinterpret_cast<cTSWinProcGrid *>(winB)->Vf39(0, msg);
+        bool rb = reinterpret_cast<cTSWinProcGrid *>(winB)->cTSWinProcGrid::OnGridCommand(
+            nullptr, reinterpret_cast<const WindowMessage *>(msg));
         std::vector<Event> lb = gLog;
 
         ++ctx.cases;
-        if ((ra & 0xff) != (rb ? 1 : 0)) ctx.Fail("Vf39 id %x: al original %u, ours %d", id, ra, rb ? 1 : 0);
-        if (!(la == lb)) ctx.Fail("Vf39 id %x: calls differ (original %zu, ours %zu)", id, la.size(), lb.size());
-        if (std::memcmp(winA, winB, sizeof(winA)) != 0) ctx.Fail("Vf39 id %x: window changed", id);
+        if ((ra & 0xff) != (rb ? 1 : 0)) ctx.Fail("OnGridCommand id %x: al original %u, ours %d", id, ra, rb ? 1 : 0);
+        if (!(la == lb)) ctx.Fail("OnGridCommand id %x: calls differ (original %zu, ours %zu)", id, la.size(), lb.size());
+        if (std::memcmp(winA, winB, sizeof(winA)) != 0) ctx.Fail("OnGridCommand id %x: window changed", id);
     }
 }
 
@@ -445,7 +451,8 @@ DIFF_TEST(cTSUICASComponent_Vf360_8, 0x7594a3)
 
         Register(*b, p);
         gLog.clear();
-        reinterpret_cast<nTSUICAS::cTSUICASComponent *>(b->window())->Vf360_8(arg);
+        nTSUICAS::cTSUICASComponentAdapters::NotifyPanels(reinterpret_cast<nTSUICAS::cITSUICASComponent *>(b->window()), nullptr,
+                                                          arg);
         std::vector<Event> lb = gLog;
 
         ++ctx.cases;

@@ -12,6 +12,7 @@
 #include "code_patch.h"
 #include "free_scope.h"
 #include "gz_base_parser_slots.h"
+#include "vt_pairs.h"
 
 #include "app/IniFile.h"
 #include "gz/CommandParser.h"
@@ -91,9 +92,8 @@ struct FaceVTable {
 std::string Text(const char *s) { return s ? std::string(s) : std::string("(null)"); }
 
 // An error that is a cIGZExceptionBase but not a cError.
-const char *__fastcall OtherErrorText(const void *, void *) { return "other failure"; }
-void *gOtherErrorVTable[1] = {reinterpret_cast<void *>(&OtherErrorText)};
 struct OtherError : cIGZExceptionBase {
+    const char *GetText() const override { return "other failure"; }
     uint32_t extra = 7;
 };
 
@@ -111,18 +111,17 @@ void __fastcall FakeRunLine(void *face, void *, const char *text)
     const int action = gLineActions.empty() ? kNothing : gLineActions[gLineIndex++ % gLineActions.size()];
     if (action == kThrowError || action == kSetTextAndThrow || action == kThrowOther) ++gLineThrows;
     switch (action) {
-    case kThrowError: cp::ThrowFormatted("line '%s' failed", text);
+    case kThrowError: throw cp::cError("line '%s' failed", text);
     case kSetTextAndThrow:
         p->mText.mString.assign("text of the failure in '");
         p->mText.mString.append(text);
         p->mText.mString.append("' (100%%)");
-        cp::ThrowFormatted("set and thrown");
+        throw cp::cError("set and thrown");
     case kThrowOther: {
         OtherError error;
-        error.mVTable = gOtherErrorVTable;
         throw error;
     }
-    case kOpenBlock: p->mOpenBlocks.push_back(reinterpret_cast<void *>(0x1234)); break;
+    case kOpenBlock: p->mOpenBlocks.push_back(reinterpret_cast<cp::cIBlockCommand *>(0x1234)); break;
     case kOpenMeta: p->mMetaBlocks.push_back(reinterpret_cast<void *>(0x5678)); break;
     case kCloseBlock:
         if (!p->mOpenBlocks.empty()) p->mOpenBlocks.pop_back();
@@ -184,11 +183,11 @@ DIFF_TEST(cBaseParser_RunText, 0xb046b0)
             vt.Install(s.parser);
             cp::cBaseParser *p = s.parser->P();
             p->mFileName.assign(oldName);
-            p->mFlagE8 = ignoreErrors;
-            p->mField198 = prefixed;
+            p->mIgnoreErrors = ignoreErrors;
+            p->mErrorPrefixed = prefixed;
             p->mLine = 77;
             p->mText.mString.assign("old text");
-            for (int i = 0; i < preOpenBlocks; ++i) p->mOpenBlocks.push_back(reinterpret_cast<void *>(0x99));
+            for (int i = 0; i < preOpenBlocks; ++i) p->mOpenBlocks.push_back(reinterpret_cast<cp::cIBlockCommand *>(0x99));
             for (int i = 0; i < preOpenMetas; ++i) p->mMetaBlocks.push_back(reinterpret_cast<void *>(0x98));
         };
         auto run = [&](Side &s, bool orig) {
@@ -278,7 +277,7 @@ void __fastcall FakeRunText(void *face, void *, char *text, uint32_t size, const
     else s += "'" + std::string(text, size) + "' end " + std::to_string(static_cast<unsigned char>(text[size]));
     (void)face;
     gCalls.push_back({21, 14, s});
-    if (gRunTextThrows) cp::ThrowFormatted("text of '%s' failed", fileName);
+    if (gRunTextThrows) throw cp::cError("text of '%s' failed", fileName);
 }
 
 } // namespace
@@ -445,10 +444,9 @@ void __fastcall FakeRunFile(void *face, void *, const char *path, uint32_t flags
     gCalls.push_back({22, 12, "'" + Text(path) + "'" + b + " file '" + p->mFileName + "'"});
     const int action = gFileActions.empty() ? kFileRuns : gFileActions[gFileIndex++ % gFileActions.size()];
     switch (action) {
-    case kFileThrowsError: cp::ThrowFormatted("cannot run '%s' (50%%%%)", path);
+    case kFileThrowsError: throw cp::cError("cannot run '%s' (50%%%%)", path);
     case kFileThrowsOther: {
         OtherError error;
-        error.mVTable = gOtherErrorVTable;
         throw error;
     }
     case kFileThrowsInt: throw 5;
@@ -543,7 +541,8 @@ int gThrowAt = -1;
 std::string Words(const uint8_t *o, size_t from, size_t to)
 {
     std::string s;
-    for (size_t off = from; off < to; off += 4) s += Word(W(o, off)) + ",";
+    // A table of ours stands for the game table it pairs with: our commands are real classes with our own vtables.
+    for (size_t off = from; off < to; off += 4) s += Word(vtpair::ToGame(W(o, off))) + ",";
     return s;
 }
 
@@ -574,7 +573,7 @@ void Registration(int slot, void *object)
 {
     gCalls.push_back({30, slot, Registered(static_cast<const uint8_t *>(object))});
     gRegistered.push_back(object);
-    if (gRegisterIndex++ == gThrowAt) cp::ThrowFormatted("registration %d refused", gThrowAt);
+    if (gRegisterIndex++ == gThrowAt) throw cp::cError("registration %d refused", gThrowAt);
 }
 void __fastcall FakeRegisterCommand(void *, void *, void *command) { Registration(4, command); }
 void __fastcall FakeRegisterFunction(void *, void *, void *face) { Registration(7, static_cast<uint8_t *>(face) - 4); }
@@ -638,17 +637,23 @@ DIFF_TEST(cBaseParser_Initialise, 0xb02880)
     }
 }
 
-// 0xaf7840 (__thiscall, returns this): cExpressionFunction's constructor body on blocks of 0x10 random bytes.
+// The base's constructor, as the hook installs it (gz/ExpressionFunctionBase.cpp names it).
+extern "C" const uint8_t gzexpr_cExpressionFunction_Constructor;
+
+// 0xaf7840 (__thiscall, returns this): cExpressionFunction's constructor (gzexpr; ours through the hook's alias) on
+// blocks of random bytes; our two table words read as the game's (vt_pairs).
 DIFF_TEST(cExpressionFunction_Construct, 0xaf7840)
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xaf7840);
+    const auto ours = reinterpret_cast<void *(__thiscall *)(void *)>(&gzexpr_cExpressionFunction_Constructor);
     std::mt19937 g(0xaf7840);
     for (int i = 0; i < 50; ++i) {
         alignas(8) uint8_t a[0x18], b[0x18];
         for (auto &x : a) x = static_cast<uint8_t>(g());
         std::memcpy(b, a, sizeof(a));
         void *ra = orig(a);
-        void *rb = reinterpret_cast<cp::cExpressionFunction *>(b)->Construct();
+        void *rb = ours(b);
+        vtpair::ToGameWords(b, 8);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct %d: returns %p / %p", i, ra, rb);
         if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("Construct %d: bytes differ", i);
@@ -689,8 +694,8 @@ DIFF_TEST(cBaseParser_SetVariable, 0xb06450)
         auto setup = [&](Side &s) {
             static const char *const kSpaces[] = {"outer", "inner"};
             for (int i = 0; i < pushes; ++i) CallFace<void>(ctx.image.At(0xb05770), s.parser->Face(), kSpaces[i]);
-            s.parser->P()->mFieldEA = trace;
-            s.parser->P()->mOutput = output;
+            s.parser->P()->mTraceAssignments = trace;
+            s.parser->P()->mOutput = reinterpret_cast<cIGZOStream *>(output); // a fake stream (its own table)
         };
         auto run = [&](Side &s, bool orig) {
             for (const auto &[name, value] : ops) {

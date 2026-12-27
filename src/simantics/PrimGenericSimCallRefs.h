@@ -2,6 +2,9 @@
 // Reference holders and small shared helpers of the GenericSimCall cases (opcode 0x01): the holders the original keeps in its
 // frame, the cached service getters the cases use, the string-table loader and the resource-key vectors.
 #include "game/game.h"
+#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/cITSGameStateController.h"
 #include "rz/RZAutoRef.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
@@ -30,6 +33,16 @@ struct VBaseRef {
         mRef.ResetVirtualBase();
         return &mRef.mObject;
     }
+    // The query slot (0) of the virtual base of `source` (vbptr at +4, its entry 1 at vbptr+4 the displacement from source+4).
+    bool QueryFrom(void *source, uint32_t iid)
+    {
+        Reset();
+        char *base = static_cast<char *>(source);
+        char *vbptr = *reinterpret_cast<char **>(base + 4);
+        const int32_t displacement = *reinterpret_cast<int32_t *>(vbptr + 4);
+        void *sub = base + 4 + displacement;
+        return As<cIGZUnknown>(sub)->QueryInterface(iid, &mRef.mObject);
+    }
     void *Get() const { return mRef.mObject; }
 };
 
@@ -41,7 +54,7 @@ struct PlainRef {
     explicit PlainRef(void *object)
     {
         mRef.mObject = object;
-        if (object) primX::Call<uint32_t>(object, 1); // AddRef
+        if (object) As<cIGZUnknown>(object)->AddRef();
     }
     PlainRef(const PlainRef &) = delete;
     PlainRef &operator=(const PlainRef &) = delete;
@@ -56,22 +69,12 @@ struct PlainRef {
     {
         if (object == mRef.mObject) return;
         void *const old = mRef.mObject;
-        if (object) primX::Call<uint32_t>(object, 1);
+        if (object) As<cIGZUnknown>(object)->AddRef();
         mRef.mObject = object;
-        if (old) primX::Call<uint32_t>(old, 2);
+        if (old) As<cIGZUnknown>(old)->Release();
     }
     void *Get() const { return mRef.mObject; }
 };
-
-// The query slot (0) of the virtual base of `object` (vbptr at +4, its entry 1 at vbptr+4 the displacement from object+4).
-inline bool QueryViaVirtualBase(void *object, uint32_t iid, void **out)
-{
-    char *base = static_cast<char *>(object);
-    char *vbptr = *reinterpret_cast<char **>(base + 4);
-    const int32_t displacement = *reinterpret_cast<int32_t *>(vbptr + 4);
-    void *sub = base + 4 + displacement;
-    return (primX::Call<uint32_t>(sub, 0, iid, out) & 0xff) != 0;
-}
 
 // (low word of lo) | (hi << 16), both words sign-extended first as the original does.
 inline uint32_t PackWords(int16_t lo, int16_t hi)
@@ -83,11 +86,11 @@ inline uint32_t PackWords(int16_t lo, int16_t hi)
 // 0xb39110.
 inline void *KeyService()
 {
-    return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    return CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
 }
 inline void *ResourceService()
 {
-    return CachedServiceGetter<0x10faf74, 0x4bcf1bb0, 0x0bcf1b58>();
+    return CachedServiceGetter<ts2_rva_10faf74, 0x4bcf1bb0, 0x0bcf1b58>();
 }
 
 // The resource-type words the cases use with the key service.
@@ -139,14 +142,6 @@ inline uint32_t CategoryBit(uint32_t index)
 inline bool IsFamilyKey(const Key16 *key)
 {
     return key->w[0] == 0xac598eacu && key->w[3] == 0xb0858c5fu;
-}
-
-// 0x54a380 (__cdecl, no arguments): slot 11 of the cached slot-23 object, 0 when there is none (the null pointer is returned
-// as it is).
-inline uint32_t CachedSlot23Key()
-{
-    void *const holder = GetCachedSlot23();
-    return holder ? primX::Call<uint32_t>(holder, 11) : 0u;
 }
 
 } // namespace gscref

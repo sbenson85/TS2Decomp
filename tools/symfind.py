@@ -1,14 +1,17 @@
 """Finds an existing helper, type, constant or test fake by what it does: one line per declaration, best first.
 
-Searches the declarations in src/**/*.h, tests/*.h and tests/*.cpp (functions, methods, classes / structs / enums,
+Searches the declarations in src/**/*.h, src/**/*.cpp, tests/*.h and tests/*.cpp (functions, methods, classes / structs / enums,
 aliases, templates, constants, globals, macros, DIFF_TESTs, and each file's header comment) by their name (split on
 case, digits and underscores) and the comment above or beside them. Name matches rank first. Before grepping src/ or
 tests/ for something that may already exist, ask this.
 
 Usage: tools/py -I tools/symfind.py walk the message ids and call slot 5     # words, any order
        tools/py -I tools/symfind.py director framework --tests               # only tests/ (fakes, stand-ins, helpers)
-       tools/py -I tools/symfind.py 0x1c0458                                 # the declarations naming an RVA, its hook
-  --all      every match, not the best 15                                     #   entry and its status line
+       tools/py -I tools/symfind.py 0x1c0458 0x2f72c0                        # per RVA: its hook entry, status line, the
+                                                                             #   declarations naming it, and the lines in
+                                                                             #   src/ that still call it as an original
+       tools/py -I tools/symfind.py src/sg/cLotSkirtBuildAll.cpp             # a file's outline: every declaration, by line
+  --all      every match, not the best 15
   --src / --tests   restrict to src/ or tests/
   --fields   also data members (off by default: tools/digest.py lists a class's members)
   --kind K   only one kind: function, method, type, alias, const, var, macro, test, file, field
@@ -27,8 +30,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "build/symfind-cache.pickle"
-PARSER_VERSION = 10  # bump when parse() changes: the cache is rebuilt
-GLOBS = ("src/**/*.h", "tests/*.h", "tests/*.cpp", "harness/*.h")  # harness/: the difftest helpers tests use
+PARSER_VERSION = 11  # bump when parse() changes: the cache is rebuilt
+# harness/: the difftest helpers tests use. src/**/*.cpp: the file-local helpers (anonymous namespaces) and the
+# `// 0xRVA.` comments over the definitions; a word search skips their out-of-class method definitions (the header
+# has the declaration), an RVA search shows them.
+GLOBS = ("src/**/*.h", "src/**/*.cpp", "tests/*.h", "tests/*.cpp", "harness/*.h")
+ORIGINAL_CALL = re.compile(r"OriginalFunction\s*<[^;]*?\b0[xX]([0-9a-fA-F]+)\s*>")
 HOOK_ENTRY = re.compile(r'^\s*\{\s*"[^"]*",\s*0[xX]([0-9a-fA-F]+)\s*,(.*)$')
 HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{4,8})\b")
 
@@ -661,6 +668,32 @@ def query_words(query):
     return [w for w in ws if w not in STOP and (len(w) > 1 or w.isdigit())] or ws
 
 
+def _cpp_definition(path, t):
+    """An out-of-class method definition in a src .cpp: the header's declaration is the hit to show."""
+    return path.startswith("src/") and path.endswith(".cpp") and t[0] == "method" and "::" in t[1]
+
+
+def original_calls(rvas, root=ROOT):
+    """{rva: ['path:line']} of the OriginalFunction<..., 0xRVA> uses in src/ (the callers still on the original)."""
+    out = {r: [] for r in rvas}
+    for f in sorted((root / "src").rglob("*")):
+        if f.suffix not in (".h", ".cpp"):
+            continue
+        text = f.read_text(encoding="utf-8", errors="replace")
+        if "OriginalFunction" not in text:
+            continue
+        for m in ORIGINAL_CALL.finditer(text):
+            r = int(m.group(1), 16)
+            if r in out:
+                out[r].append(f"{f.relative_to(root).as_posix()}:{text.count(chr(10), 0, m.start()) + 1}")
+    return out
+
+
+def outline(index, path):
+    """One line per declaration of a file, by line (fields too)."""
+    return [fmt(path, expand(t)) for t in sorted(index[path], key=lambda t: t[3])]
+
+
 def search(index, query, kinds=None, where=None, fields=False):
     """[(rank, path, decl dict)] best first: the declarations matching at least half the query's words."""
     qwords = query_words(query)
@@ -675,6 +708,8 @@ def search(index, query, kinds=None, where=None, fields=False):
             if kind == "macro-use" or (kind == "field" and not fields and kinds != {"field"}):
                 continue
             if kinds and kind not in kinds:
+                continue
+            if _cpp_definition(path, t):
                 continue
             s = score(t[7], kind, qpats)
             if s and t[4].endswith("= delete"):  # a deleted copy constructor or assignment says nothing
@@ -792,16 +827,29 @@ def main(argv=None):
     ap.add_argument("--fields", action="store_true")
     ap.add_argument("--kind", action="append")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # a cp1252 console fails on some names
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     index = load_index()
+    if len(args.query) == 1 and args.query[0].replace("\\", "/") in index:
+        for l in outline(index, args.query[0].replace("\\", "/")):
+            print(l)
+        return
     where = "src/" if args.src else ("tests/", "harness/") if args.tests else None
     if where:
         index = {p: d for p, d in index.items() if p.startswith(where)}
-    if len(args.query) == 1 and re.fullmatch(r"0[xX][0-9a-fA-F]+", args.query[0]):
-        lines = by_rva(index, int(args.query[0], 16))
-        for l in (lines if args.all else lines[:25]):
-            print(l)
-        if not lines:
-            print(f"nothing names {args.query[0]} (comments, hook tables, db/status); try tools/whereis.py")
+    if all(re.fullmatch(r"0[xX][0-9a-fA-F]+", q) for q in args.query):
+        rvas = [int(q, 16) for q in args.query]
+        calls = original_calls(set(rvas))
+        for q, rva in zip(args.query, rvas):
+            if len(rvas) > 1:
+                print(f"== {q}")
+            lines = by_rva(index, rva)
+            lines += [f"calls-original  {w}" for w in calls[rva]]
+            for l in (lines if args.all else lines[:25]):
+                print(l)
+            if not lines:
+                print(f"nothing names {q} (comments, hook tables, db/status, original calls); try tools/whereis.py")
         return
     hits = search(index, args.query, set(args.kind) if args.kind else None, None, args.fields)
     shown = hits if args.all else hits[:15]

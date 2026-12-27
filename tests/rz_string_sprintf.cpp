@@ -15,13 +15,12 @@ constexpr uint32_t kVTable = 0xd9b470;
 using OrigSprintf = void *(__cdecl *)(void *, const char *, ...);
 using OrigSprintfVa = void *(__thiscall *)(void *, const char *, va_list);
 
-cRZString Make(const difftest::Context &ctx, const std::string &s)
+// The original's string: the game's table. Ours are built by our constructor (our table).
+void Fill(cRZString &r, const std::string &s, const void *table = nullptr)
 {
-    cRZString r{};
-    r.mVTable = ctx.image.At(kVTable);
+    if (table) r.mVTable = table;
     r.mString = s;
     r.mRefCount = 1;
-    return r;
 }
 
 std::string Text(std::mt19937 &rng, size_t len)
@@ -53,7 +52,9 @@ DIFF_TEST(cRZString_Sprintf, 0x1ad6f7)
     for (int i = 0; i < 6000; ++i) {
         // Starting contents matter: the retry path sizes its first attempt from the current length.
         std::string start = Text(rng, rng() % 4 == 0 ? rng() % 2000 : rng() % 40);
-        cRZString a = Make(ctx, start), b = Make(ctx, start);
+        cRZString a, b;
+        Fill(a, start, ctx.image.At(kVTable));
+        Fill(b, start);
         void *ret = nullptr;
         int k = static_cast<int>(rng() % 9);
         if (i % 200 == 0) k = 9; // rare: huge output near the 1,000,000 retry cap
@@ -104,12 +105,15 @@ DIFF_TEST(cRZString_Sprintf, 0x1ad6f7)
                      a.mString.size(), a.mString.c_str(), b.mString.size(), b.mString.c_str());
     }
 
-    // Our Sprintf itself: formats through the object's slot 32 (here the original's) and returns this.
+    // Our Sprintf itself: formats through the object's slot 32 and returns this. Odd rounds give ours the game's table
+    // (its slot 32 the original's; our Sprintf called qualified), even rounds our own (through our table).
     for (int i = 0; i < 200; ++i) {
-        cRZString a = Make(ctx, "x"), b = Make(ctx, "x");
+        cRZString a, b;
+        Fill(a, "x", ctx.image.At(kVTable));
+        Fill(b, "x", i % 2 ? ctx.image.At(kVTable) : nullptr);
         int x = anyInt(rng);
         void *ret = orig(&a, "%d-%s", x, "y");
-        cRZString *got = b.Sprintf("%d-%s", x, "y");
+        cRZString *got = i % 2 ? b.cRZString::Sprintf("%d-%s", x, "y") : b.Sprintf("%d-%s", x, "y");
         ++ctx.cases;
         if (ret != &a || got != &b || a.mString != b.mString) ctx.Fail("Sprintf wrapper differs for %d", x);
     }

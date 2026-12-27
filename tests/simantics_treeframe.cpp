@@ -17,26 +17,29 @@ struct FrameObj {
     alignas(16) uint8_t raw[sizeof(cTSTreeStackElem)];
     cTSTreeStackElem *f;
 
-    FrameObj(uint32_t seed, IoFixture &io)
+    FrameObj(uint32_t seed, IoFixture &io, bool original)
     {
         std::mt19937 r(seed * 31337u + 17);
         f = new (raw) cTSTreeStackElem();
-        f->mVTable = GameAddress<void>(cTSTreeStackElem::kVTable);
+        if (original) {
+            const void *const origVt = GameAddress<void>(cTSTreeStackElem::kVTable);
+            std::memcpy(raw, &origVt, sizeof(origVt));
+        }
         f->mRefCount = 1 + r() % 3;
         const uint16_t words[] = {0, 1, 2, 0x7fff, 0x8000, 0x8001, 0xffff, 0x100, 0x1234, 0x9abc};
         f->mTreeWord = words[r() % 10];
         f->mStackObjectId = static_cast<uint16_t>(r());
         f->mNodeIndex = static_cast<uint16_t>(r());
-        f->mPad0e[0] = static_cast<uint8_t>(r());
-        f->mPad0e[1] = static_cast<uint8_t>(r());
+        f->mPaddingAfterNode[0] = static_cast<uint8_t>(r());
+        f->mPaddingAfterNode[1] = static_cast<uint8_t>(r());
         f->mResumeState = r();
-        f->mByte16 = static_cast<uint8_t>(r());
-        f->mPad17 = static_cast<uint8_t>(r());
-        f->mWord18 = static_cast<uint16_t>(r());
-        f->mWord1a = static_cast<uint16_t>(r());
-        f->mWord1c = static_cast<uint16_t>(r());
-        f->mByte1e = static_cast<uint8_t>(r());
-        f->mPad1f = static_cast<uint8_t>(r());
+        f->mReadOnlyData = static_cast<uint8_t>(r());
+        f->mPaddingAfterReadOnly = static_cast<uint8_t>(r());
+        f->mRunObjectId = static_cast<uint16_t>(r());
+        f->mRunningOnObjectId = static_cast<uint16_t>(r());
+        f->mCallMode = static_cast<uint16_t>(r());
+        f->mUnidentified1e = static_cast<uint8_t>(r());
+        f->mPaddingAfter1e = static_cast<uint8_t>(r());
         f->mOwner = (r() % 4 == 0) ? nullptr : static_cast<void *>(&io.owner);
         f->mArgCount = static_cast<uint8_t>(r() % 9);
         f->mLocalCount = static_cast<uint8_t>(r() % 9);
@@ -80,10 +83,9 @@ struct Result {
 
 template <typename Call> Result RunOne(uint32_t seed, Call call, bool original)
 {
-    (void)original;
     IoFixture io;
     BuildIo(io, seed);
-    FrameObj frame(seed, io);
+    FrameObj frame(seed, io, original);
     gTrace.clear();
     gHitCount = 0;
     gThrowAt = 0;
@@ -203,9 +205,26 @@ const uint16_t *Source(uint32_t seed)
 
 FRAME_TEST(SetArgs, 0x5783e0, 6000, uint32_t(__thiscall *)(void *, int32_t, const uint16_t *), (&f, static_cast<int32_t>(seed % 14) - 2, Source(seed)),
            (f.SetArgs(static_cast<int32_t>(seed % 14) - 2, Source(seed)), 0), 0)
-FRAME_TEST(QueryInterface, 0x577b50, 3000, uint32_t(__thiscall *)(void *, uint32_t, void **),
-           (&f, (seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 0x1234u)), reinterpret_cast<void **>(&io.ownerSlot)),
-           f.QueryInterface(seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 0x1234u), reinterpret_cast<void **>(&io.ownerSlot)), 0xff)
+DIFF_TEST(TreeFrame_QueryInterface, 0x577b50)
+{
+    auto fn = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **)>(0x577b50);
+    Compare(
+        ctx, "QueryInterface", 3000,
+        [&](cTSTreeStackElem &f, IoFixture &io, uint32_t seed) -> uint32_t {
+            void *out = reinterpret_cast<void *>(static_cast<uintptr_t>(io.ownerSlot));
+            const uint32_t iid = seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 0x1234u);
+            const uint32_t r = static_cast<uint32_t>(fn(&f, iid, &out)) & 0xff;
+            io.ownerSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out));
+            return r;
+        },
+        [&](cTSTreeStackElem &f, IoFixture &io, uint32_t seed) -> uint32_t {
+            void *out = reinterpret_cast<void *>(static_cast<uintptr_t>(io.ownerSlot));
+            const uint32_t iid = seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 0x1234u);
+            const uint32_t r = static_cast<uint32_t>(f.QueryInterface(iid, &out)) & 0xff;
+            io.ownerSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out));
+            return r;
+        });
+}
 FRAME_TEST(GetTreeName, 0x577420, 3000, uint32_t(__thiscall *)(void *, void *), (&f, &io.sink), (f.GetTreeName(&io.sink), 0), 0)
 FRAME_TEST(Write, 0x578520, 8000, uint32_t(__thiscall *)(void *, void *, void *), (&f, &io.out, &io.ownerWriter), f.Write(&io.out, &io.ownerWriter), 0xff)
 FRAME_TEST(Read, 0x577cf0, 12000, uint32_t(__thiscall *)(void *, void *, void *, uint32_t), (&f, &io.in, &io.ownerReader, Mix(seed, 7, 7)),
@@ -232,7 +251,10 @@ DIFF_TEST(TreeFrame_DestroyPooled, 0x575d70)
             const uint32_t k = r() % kBlocksPerPage;
             uint8_t *block = gPool.BlockAt(page, k);
             cTSTreeStackElem *f = new (block) cTSTreeStackElem();
-            f->mVTable = GameAddress<void>(cTSTreeStackElem::kVTable);
+            if (side == 0) {
+                const void *const origVt = GameAddress<void>(cTSTreeStackElem::kVTable);
+                std::memcpy(block, &origVt, sizeof(origVt));
+            }
             f->mRefCount = 1;
             f->mArgCount = static_cast<uint8_t>(r() % 9);
             f->mLocalCount = static_cast<uint8_t>(r() % 9);
@@ -253,6 +275,74 @@ DIFF_TEST(TreeFrame_DestroyPooled, 0x575d70)
             while (k < state[0].size() && k < state[1].size() && state[0][k] == state[1][k]) ++k;
             ctx.Fail("DestroyPooled seed %u: ret %u/%u state %zu/%zu (first diff at %zu: 0x%x/0x%x)", seed, ret[0], ret[1], state[0].size(),
                      state[1].size(), k, k < state[0].size() ? state[0][k] : 0xdead, k < state[1].size() ? state[1][k] : 0xdead);
+        }
+    }
+}
+
+// Exercises every non-pure virtual slot of cTSTreeStackElem through our real compiler-emitted vtable (cITSTreeStackElem *)
+// against the original vtable 0xdd771c, covering AddRef, Release, the shared-body getters/setters, Self40, and Self.
+DIFF_TEST(TreeFrame_OwnVTableSlots, 0xdd771c)
+{
+    for (uint32_t seed = 0; seed < 500; ++seed) {
+        std::vector<uint32_t> state[2];
+        for (int side = 0; side < 2; ++side) {
+            IoFixture io;
+            BuildIo(io, seed);
+            FrameObj obj(seed, io, side == 0);
+            cITSTreeStackElem *const v = obj.f;
+            auto &s = state[side];
+            const uint32_t w = Mix(seed, 11, 13);
+            s.push_back(v->AddRef());
+            s.push_back(v->GetWord18());
+            v->SetWord18(w);
+            s.push_back(v->GetWord18());
+            s.push_back(v->GetWord1a());
+            v->SetWord1a(w >> 3);
+            s.push_back(v->GetWord1a());
+            s.push_back(v->GetWord1c());
+            v->SetWord1c(w >> 6);
+            s.push_back(v->GetWord1c());
+            s.push_back(static_cast<uint32_t>(v->GetStackObjectIdAddress() == &obj.f->mStackObjectId));
+            s.push_back(v->GetStackObjectId());
+            v->SetStackObjectId(w >> 2);
+            s.push_back(v->GetStackObjectId());
+            s.push_back(v->GetNodeIndex());
+            v->SetNodeIndex(w >> 4);
+            s.push_back(v->GetNodeIndex());
+            s.push_back(v->GetFlag16());
+            v->SetFlag16(w);
+            s.push_back(v->GetFlag16());
+            s.push_back(static_cast<uint32_t>(v->GetResumeState()));
+            v->SetResumeState(static_cast<int32_t>(w));
+            s.push_back(static_cast<uint32_t>(v->GetResumeState()));
+            s.push_back(Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v->GetOwner()))));
+            v->SetOwner((seed & 1) ? static_cast<void *>(&io.owner) : nullptr);
+            s.push_back(Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v->GetOwner()))));
+            s.push_back(v->GetByte1e());
+            v->SetByte1e(w >> 5);
+            s.push_back(v->GetByte1e());
+            s.push_back(v->GetArgCount());
+            s.push_back(v->GetLocalCount());
+            s.push_back(static_cast<uint32_t>(v->Self40() == obj.f));
+            s.push_back(static_cast<uint32_t>(v->Self() == obj.f));
+            s.push_back(v->GetTreeId());
+            s.push_back(v->IsPaused() ? 1u : 0u);
+            v->SetTreeId(w);
+            s.push_back(v->GetTreeId());
+            v->SetPaused(static_cast<uint8_t>(seed & 1));
+            s.push_back(v->IsPaused() ? 1u : 0u);
+            s.push_back(v->Release());
+            obj.Snapshot(s);
+            gBase = nullptr;
+            gBaseSize = 0;
+            gIo = nullptr;
+        }
+        ++ctx.cases;
+        if (state[0] != state[1]) {
+            size_t k = 0;
+            while (k < state[0].size() && k < state[1].size() && state[0][k] == state[1][k]) ++k;
+            ctx.Fail("OwnVTableSlots seed %u: diff at %zu: 0x%x vs 0x%x", seed, k,
+                     k < state[0].size() ? state[0][k] : 0xdead, k < state[1].size() ? state[1][k] : 0xdead);
         }
     }
 }

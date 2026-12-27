@@ -2,6 +2,7 @@
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cIGZUnknown.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZThread.h"
@@ -10,15 +11,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include "ifaces/cIGZPersistDBRecord.h"
 
 // cTSPersistSpeculativeLoader: the persistence system's background resource preloader (cITSPersistSpeculativeLoader,
 // interface 0x6ccf488d, class 0x8ccf489d). RVAs are 1.18.0.187; every function is /O2 ("speed": any .cpp but *.size.cpp).
 //
 // Who uses it. cTSPersistSystem::Init (0x1e0d60) creates it through the framework (class 0x8ccf489d, registered with the
-// factory Create by the cTSPersistCOMDirector getter 0x1d3b70), keeps it at primary +0x1c0 ("object B" in
+// factory Create by the cTSPersistCOMDirector getter 0x1d3b70), keeps it at primary +0x1c0 (`mSpeculativeLoader` in
 // cTSPersistSystem.h) and calls Init. The persist system then forwards: cITSPersistSystem slot 6 (0x1e3ae0) -> Preload,
 // slot 7 (0x1e04e0) -> GetResource (its resource lookup goes through the loader whenever one exists), slot 8 -> IsAvailable,
-// slot 9 -> IsPending; OnTick (0x1e27c0) -> Update; primary vf54 (0x1defd0) -> Clear; PreAppShutdown (0x1e2ce0) -> Shutdown
+// slot 9 -> IsPending; OnTick (0x1e27c0) -> Update; ClearSpeculativeLoader (0x1defd0) -> Clear; PreAppShutdown (0x1e2ce0) -> Shutdown
 // and Release.
 //
 // How it works. A request (key + timing) goes to the physical layer's pending queue; a worker thread (ThreadMain ->
@@ -62,7 +64,6 @@ constexpr uint32_t kLocalGroup = 0x1c0532fa;             // Process retries the 
 constexpr uint32_t kRawTypeA = 0x1c4a276c;
 constexpr uint32_t kRawTypeB = 0xac4f8687;
 constexpr uint32_t kRawTypeC = 0xed534136;
-constexpr uint32_t kThreadNameRva = 0xda7144;            // "TSPersistSpecLoaderThread"
 constexpr uint32_t kPreloadedRecordSize = 0x58;
 } // namespace SpecLoader
 
@@ -84,7 +85,7 @@ static_assert(sizeof(SpecLoaderObjectRef) == 4, "object reference");
 
 inline SpecLoaderObjectRef::SpecLoaderObjectRef(const SpecLoaderObjectRef &other) : mObject(other.mObject)
 {
-    if (mObject) VirtualCall<uint32_t(__thiscall *)(void *), 1>(mObject);
+    if (mObject) As<::cIGZUnknown>(mObject)->AddRef();
 }
 
 inline SpecLoaderObjectRef &SpecLoaderObjectRef::operator=(const SpecLoaderObjectRef &other)
@@ -92,10 +93,10 @@ inline SpecLoaderObjectRef &SpecLoaderObjectRef::operator=(const SpecLoaderObjec
     if (&other.mObject != &mObject) {
         void *incoming = other.mObject;
         if (incoming != mObject) {
-            if (incoming) VirtualCall<uint32_t(__thiscall *)(void *), 1>(incoming);
+            if (incoming) As<ifaces::cIGZPersistDBRecord>(incoming)->AddRef();
             void *old = mObject;
             mObject = incoming;
-            if (old) VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
+            if (old) As<::cIGZUnknown>(old)->Release();
         }
     }
     return *this;
@@ -103,7 +104,7 @@ inline SpecLoaderObjectRef &SpecLoaderObjectRef::operator=(const SpecLoaderObjec
 
 inline SpecLoaderObjectRef::~SpecLoaderObjectRef()
 {
-    if (mObject) VirtualCall<uint32_t(__thiscall *)(void *), 2>(mObject);
+    if (mObject) As<::cIGZUnknown>(mObject)->Release();
 }
 
 // One preload request (0x38): the value of every list below (node 0x40: next, prev, value).
@@ -141,9 +142,9 @@ class cTSPersistSpeculativeLoaderQueue {
 public:
     static constexpr uint32_t kVTable = 0xda6ed0;
 
+    virtual ~cTSPersistSpeculativeLoaderQueue() noexcept;
     // Slot 0, 0x1f7710 (ret 4, EH frame): Clear, ~list, flags & 1: operator delete(this, 0xc). Returns this.
     cTSPersistSpeculativeLoaderQueue *DeletingDestructor(uint32_t flags) noexcept;
-    void Destruct();                                                  // 0x1f7450 (EH unwind only): Clear, ~list
     void Clear();                                                      // 0x1f7ae0 (ret 0, EH frame)
     bool Remove(const cGZPersistResourceKey &key);                     // 0x1f7900 (ret 4, EH frame)
     SpecLoaderRequest *Find(const cGZPersistResourceKey &key);         // 0x1f79f0 (ret 4)
@@ -151,7 +152,6 @@ public:
     bool PopBack(SpecLoaderRequest &out);                              // 0x1f7de0 (ret 4, EH frame)
     bool Insert(const SpecLoaderRequest &request);                     // 0x1f8800 (ret 4, EH frame)
 
-    const void *mVTable; // +0x00
     SpecLoaderList mList; // +0x04 head, +0x08 size
 };
 static_assert(sizeof(cTSPersistSpeculativeLoaderQueue) == 0xc, "queue");
@@ -162,10 +162,10 @@ class cTSPersistSpeculativeLoaderPool {
 public:
     static constexpr uint32_t kVTable = 0xda6ec8;
 
+    virtual ~cTSPersistSpeculativeLoaderPool();
     // Slot 0, 0x1f76b0 (ret 4): clear() (free the nodes, relink the head, size 0), ~list, flags & 1: delete 0xc.
     cTSPersistSpeculativeLoaderPool *DeletingDestructor(uint32_t flags);
 
-    const void *mVTable;  // +0x00
     SpecLoaderList mList; // +0x04
 };
 static_assert(sizeof(cTSPersistSpeculativeLoaderPool) == 0xc, "pool");
@@ -175,10 +175,11 @@ class cTSPersistSpeculativeLoaderLayer {
 public:
     static constexpr uint32_t kVTable = 0xda6ed8;
 
+    cTSPersistSpeculativeLoaderLayer() : mOwner(nullptr) {}
+    virtual ~cTSPersistSpeculativeLoaderLayer();
     // Slot 0, 0x1f7600 (ret 4): vtable, flags & 1: delete 8. 0x1f7310 (7 bytes, not hookable) is the plain destructor.
     cTSPersistSpeculativeLoaderLayer *DeletingDestructor(uint32_t flags);
 
-    const void *mVTable;                  // +0x00
     cTSPersistSpeculativeLoader *mOwner;  // +0x04 null after construction; Init sets only the logical layer's
 };
 static_assert(sizeof(cTSPersistSpeculativeLoaderLayer) == 8, "layer");
@@ -188,6 +189,9 @@ class cTSPersistSpeculativeLoaderPhysicalLayer : public cTSPersistSpeculativeLoa
 public:
     static constexpr uint32_t kVTable = 0xda6ee0;
 
+    cTSPersistSpeculativeLoaderPhysicalLayer()
+        : mSignal(1), mLock(), mQuit(false), mPending(), mWaiting(), mDone(), mCurrent(nullptr) {}
+    ~cTSPersistSpeculativeLoaderPhysicalLayer() override;
     // Slot 0, 0x1f7690 (ret 4): Destruct, flags & 1: delete 0x44.
     cTSPersistSpeculativeLoaderPhysicalLayer *DeletingDestructor(uint32_t flags);
     void Destruct();                                                   // 0x1f7370 (ret 0, EH frame)
@@ -221,9 +225,9 @@ class cTSPersistSpeculativeLoaderLogicalLayer : public cTSPersistSpeculativeLoad
 public:
     static constexpr uint32_t kVTable = 0xda6ee8;
 
+    cTSPersistSpeculativeLoaderLogicalLayer() : mPhysical(nullptr), mPool() {}
     // Slot 0, 0x1f7630 (ret 4): ~Pool inlined, Layer vtable, flags & 1: delete 0x18.
     cTSPersistSpeculativeLoaderLogicalLayer *DeletingDestructor(uint32_t flags);
-    void Destruct();                                                   // 0x1f7320 (EH unwind of the factory only)
     bool Cancel(const cGZPersistResourceKey &key);                     // 0x1f7790 (ret 4, EH frame)
     bool Update(uint32_t now, uint32_t budget);                        // 0x1f8d90 (ret 8, EH frame); budget in ms
 
@@ -244,34 +248,44 @@ public:
     static constexpr uint32_t kMaxBudget = 100;
     static constexpr uint32_t kUpdateItemLimit = 5000;          // LogicalLayer::Update's per-call cap (+1 per re-queue)
 
-    static cTSPersistSpeculativeLoader *__cdecl Create();       // 0x1f7ba0 (EH frame, 10 states): new 0xa0 + inlined ctors
+    cTSPersistSpeculativeLoader();
+    static cTSPersistSpeculativeLoader *__cdecl Create();       // 0x1f7ba0 (COM factory)
     static uint32_t __cdecl GetClassId();                       // 0x1f7d40: kClassId
 
-    // cITSPersistSpeculativeLoader (vtable 0xda6ef0)
-    bool QueryInterface(uint32_t riid, void **out);                 // slot 0, 0x1f8300 (ret 8)
-    //                                                                  slot 1 AddRef: folded 0x148fb0 (++mRefCount)
-    //                                                                  slot 2 Release: folded 0x151900 (0 -> slot 13(1))
-    bool Init();                                                    // slot 3, 0x1f8050 (ret 0)
-    bool Shutdown();                                                // slot 4, 0x1f8c70 (ret 0, EH frame)
-    bool Preload(const cGZPersistResourceKey &key, bool poolOnly, bool followReferences, uint32_t priority,
-                 uint32_t lifetime, uint32_t retain);               // slot 5, 0x1f8450 (ret 0x18, EH frame)
-    bool Cancel(const cGZPersistResourceKey &key);                  // slot 6, 0x1f7780 (8 bytes: add ecx, 0x4c; jmp)
-    bool IsAvailable(const cGZPersistResourceKey &key);             // slot 7, 0x1f80b0 (ret 4, EH frame)
-    bool IsPending(const cGZPersistResourceKey &key);               // slot 8, 0x1f8170 (ret 4)
-    bool GetResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5,
-                     bool *fromPool);                               // slot 9, 0x1f7ee0 (ret 0x18, EH frame)
-    bool Update();                                                  // slot 10, 0x1f8cf0 (ret 0)
-    void Clear();                                                   // slot 11, 0x1f7a40 (ret 0, EH frame)
-    bool GetStatistics(uint32_t *hits, uint32_t *expired, uint32_t *cancelled,
-                       uint32_t *misses);                           // slot 12, 0x1f7da0 (ret 0x10)
-    cTSPersistSpeculativeLoader *DeletingDestructor(uint32_t flags); // slot 13, 0x1f7580 (ret 4)
+    // cITSPersistSpeculativeLoader (vtable 0xda6ef0, 14 slots: 0..13)
+    virtual bool QueryInterface(uint32_t riid, void **out);         // slot 0, 0x1f8300 (ret 8)
+    virtual uint32_t AddRef() { return ++mRefCount; }               // slot 1, folded 0x148fb0
+    virtual uint32_t Release()                                      // slot 2, folded 0x151900 (0 -> slot 13(1))
+    {
+        uint32_t count = --mRefCount;
+        if (count == 0) {
+            delete this;
+            return 0;
+        }
+        return count;
+    }
+    virtual bool Init();                                            // slot 3, 0x1f8050 (ret 0)
+    virtual bool Shutdown();                                        // slot 4, 0x1f8c70 (ret 0, EH frame)
+    virtual bool Preload(const cGZPersistResourceKey &key, bool poolOnly, bool followReferences, uint32_t priority,
+                         uint32_t lifetime, uint32_t retain);       // slot 5, 0x1f8450 (ret 0x18, EH frame)
+    virtual bool Cancel(const cGZPersistResourceKey &key);          // slot 6, 0x1f7780 (8 bytes: add ecx, 0x4c; jmp)
+    virtual bool IsAvailable(const cGZPersistResourceKey &key);     // slot 7, 0x1f80b0 (ret 4, EH frame)
+    virtual bool IsPending(const cGZPersistResourceKey &key);       // slot 8, 0x1f8170 (ret 4)
+    virtual bool GetResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t a4, uint32_t a5,
+                             bool *fromPool);                       // slot 9, 0x1f7ee0 (ret 0x18, EH frame)
+    virtual bool Update();                                          // slot 10, 0x1f8cf0 (ret 0)
+    virtual void Clear();                                           // slot 11, 0x1f7a40 (ret 0, EH frame)
+    virtual bool GetStatistics(uint32_t *hits, uint32_t *expired, uint32_t *cancelled,
+                               uint32_t *misses);                   // slot 12, 0x1f7da0 (ret 0x10)
+    virtual ~cTSPersistSpeculativeLoader();                         // slot 13, 0x1f7580 (scalar deleting dtor)
 
-    const void *mVTable;                               // +0x00
+    cTSPersistSpeculativeLoader *DeletingDestructor(uint32_t flags); // scalar deleting destructor helper for 0x1f7580 hook/test
+
     uint32_t mRefCount;                                // +0x04
     cTSPersistSpeculativeLoaderPhysicalLayer mPhysical; // +0x08
     cTSPersistSpeculativeLoaderLogicalLayer mLogical;  // +0x4c
     cRZThread mThread;                                 // +0x64 slot 12 SetName, 2 start(fn, arg), 8 wait for exit(-1)
-    uint32_t mUnused6c;                                // +0x6c
+    uint32_t mFrameTimerAlignPad;                      // +0x6c alignment padding (unreferenced; untouched by Create 0x1f7ba0; cRZStopwatch is pack(4) in our header)
     cRZStopwatch mFrameTimer;                          // +0x70 mode 4; never Started by the ctor (Update restarts it)
     float mAverageFrameTime;                           // +0x88 ms
     uint32_t mHits;                                    // +0x8c GetResource served from the pool
@@ -279,7 +293,7 @@ public:
                                                        //       mOwner, which nothing sets: stays 0
     uint32_t mCancelled;                               // +0x94 GetResource missed, but the request was pending
     uint32_t mMisses;                                  // +0x98 GetResource missed, nothing pending
-    uint32_t mUnused9c;                                // +0x9c
+    uint32_t mTrailingAlignPad;                        // +0x9c trailing struct alignment padding (unreferenced; untouched by Create 0x1f7ba0)
 };
 static_assert(sizeof(cTSPersistSpeculativeLoader) == cTSPersistSpeculativeLoader::kSize, "loader");
 static_assert(offsetof(cTSPersistSpeculativeLoader, mPhysical) == 0x08, "loader");

@@ -214,7 +214,7 @@ void cViewerRefNodeImpl::SetProjection(uint32_t index, const float *matrix)
 
 // ---- the draw ----
 
-void cViewerRefNodeImpl::DrawEntries(cIBoundedNode *outer, cIDisplayList *const *list, uint32_t parentWord)
+void cViewerRefNodeImpl::DrawEntries(cIBoundedNode *outer, cIDisplayList *const *list, cISceneNode *scene)
 {
     cViewerTargetSize size;
     GetTargetSize(&size);
@@ -241,7 +241,7 @@ void cViewerRefNodeImpl::DrawEntries(cIBoundedNode *outer, cIDisplayList *const 
         GetViewport(viewport, i);
 
         nGZCompGeom::FramePlacement frame;
-        frame.mUnknown0 = 1;
+        frame.mFlags = 1;
         std::memcpy(frame.mOffset, eye.Translation(), sizeof frame.mOffset);
         game_code::SetFrameRotation(&frame, eye.Rotation());
 
@@ -250,8 +250,8 @@ void cViewerRefNodeImpl::DrawEntries(cIBoundedNode *outer, cIDisplayList *const 
         const float depth[2] = {entry->mDepthMin, entry->mDepthMax};
         Pass *const pass = (*list)->DrawViewer(static_cast<cIViewerRefNode *>(outer), minimum, maximum, depth,
                                                &frame, entry->mProjection, viewport);
-        // ORIGINAL-BUG: the parent's word is called through unchecked (a node with no parent crashes here).
-        RawSlot<93, void>(reinterpret_cast<void *>(static_cast<uintptr_t>(parentWord)), pass);
+        // ORIGINAL-BUG: 0xa661a0, 0xa674d0 call the scene unchecked (a node outside a scene crashes here).
+        scene->SceneCull(pass);
         const auto &materials = entry->mMaterials;
         (*list)->DrawPass(static_cast<uint32_t>(materials.size()),
                           materials.empty() ? nullptr : reinterpret_cast<const int32_t *>(materials.data()),
@@ -262,11 +262,11 @@ void cViewerRefNodeImpl::DrawEntries(cIBoundedNode *outer, cIDisplayList *const 
 void cViewerRefNodeImpl::Render(cIBoundedNode *outer)
 {
     RefreshAspect();
-    const uint32_t parentWord = mParent != nullptr ? mParent->GetFromParent32() : 0;
+    cISceneNode *const scene = mParent != nullptr ? mParent->GetScene() : nullptr;
     cIDisplayList *const list = DetailList();
     list->BeginScene();
-    mWord78 = list->GetFrame();
-    DrawEntries(outer, &list, parentWord);
+    mLastFrame = list->GetFrame();
+    DrawEntries(outer, &list, scene);
     list->EndScene();
 }
 
@@ -275,10 +275,9 @@ void cViewerRefNodeImpl::Cull(cIBoundedNode *outer, cViewerView *view, uint32_t)
     // The view's drawer is re-read for each call, as the original does.
     auto *const list = reinterpret_cast<cIDisplayList *const *>(&view->mDrawer);
     const uint32_t frame = (*list)->GetFrame();
-    if (mWord78 == frame) return;
-    mWord78 = frame;
-    const uint32_t parentWord = mParent != nullptr ? mParent->GetFromParent32() : 0;
-    DrawEntries(outer, list, parentWord);
+    if (mLastFrame == frame) return;
+    mLastFrame = frame;
+    DrawEntries(outer, list, mParent != nullptr ? mParent->GetScene() : nullptr);
 }
 
 // ---- the node's other slots ----
@@ -312,7 +311,7 @@ bool cViewerRefNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cViewerR
 cPersistTypeInfo *cViewerRefNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cViewerRefNode");
-    out->mWord4 = kTypeWord;
+    out->mTypeId = kTypeWord;
     out->mVersion = kVersion;
     return out;
 }
@@ -444,9 +443,7 @@ void WriteViewMaterials(const std::vector<cViewerMaterialHandle> &materials, ifa
 {
     writer->SetUint32(static_cast<uint32_t>(materials.size()));
     for (uint32_t m = 0; m < materials.size(); ++m) {
-        // The info's first word is the material's name text.
-        const MaterialInfo material = MaterialManager()->GetInfo(materials.data()[m].mIndex);
-        const char *const name = reinterpret_cast<const char *>(static_cast<uintptr_t>(material.nameHash));
+        const char *const name = MaterialManager()->GetInfo(materials.data()[m].mIndex).name;
         writer->SetUint8(name != nullptr);
         if (name) {
             std::string text = WrittenMaterialName(name);

@@ -1,6 +1,6 @@
 // Differential tests for nGZLog::cService's write path and its helpers (src/rz/nGZLogLifetime.size.cpp, lane LZ):
 // cLogTimestamp::CopyFrom (0xc9e950) and ElapsedMilliseconds (0xc9d4ef), cLogProcessInfo::Sample (0xc9cf24) and
-// CpuTime (0xc9d2a2), cLogRecord::Set (0xc9e57b), FormatText (0xc9d22a), the time-stamped file name (slot 23,
+// CpuTime (0xc9d2a2), cGZLogRecord::Set (0xc9e57b), FormatText (0xc9d22a), the time-stamped file name (slot 23,
 // 0xc9d505) and the write path (slot 28, 0xc9dd56).
 //
 // The service's collaborators are fakes whose slots log their calls (`this` relative to the service block where it is
@@ -41,7 +41,7 @@ constexpr uint32_t kRecordSet = 0xc9e57b, kFormatText = 0xc9d22a, kTimestampedNa
 constexpr uint32_t kTimestampCtor = 0xc9c291;
 constexpr uint32_t kIatGetCurrentThreadId = 0xd9a194, kIatGetProcessTimes = 0xd9a42c;
 constexpr uint32_t kImageSprintf = 0x14487d, kImageStrftime = 0x841593, kImageGmtime = 0x847b95, kImageLocaltime = 0x82fb65;
-constexpr size_t kSub = cLogService::kServiceSubobjectOffset;
+constexpr size_t kSub = kServiceFace;
 
 std::vector<std::string> gLog;
 const uint8_t *gBase = nullptr;
@@ -241,12 +241,12 @@ DIFF_TEST(GZLog_ProcessInfoTimes, kSample)
 
 namespace {
 
-std::string Texts(const cLogRecord *r)
+std::string Texts(const cGZLogRecord *r)
 {
     char head[64];
-    std::snprintf(head, sizeof(head), "%zu/%zu %zu/%zu ", r->mText.mString.size(), r->mText.mString.capacity(), r->mText2.mString.size(),
-                  r->mText2.mString.capacity());
-    return head + std::string(r->mText.mString.c_str()) + "|" + r->mText2.mString.c_str();
+    std::snprintf(head, sizeof(head), "%zu/%zu %zu/%zu ", r->mUnidentified10.mString.size(), r->mUnidentified10.mString.capacity(), r->mUnidentified34.mString.size(),
+                  r->mUnidentified34.mString.capacity());
+    return head + std::string(r->mUnidentified10.mString.c_str()) + "|" + r->mUnidentified34.mString.c_str();
 }
 
 std::string RandomText(std::mt19937 &rng)
@@ -264,29 +264,33 @@ DIFF_TEST(GZLog_RecordSet, kRecordSet)
     auto original = ctx.Original<SetFn>(kRecordSet);
     std::mt19937 rng(kRecordSet);
     for (int i = 0; i < 2000; ++i) {
-        Pair p(cLogRecord::kSize, rng);
-        auto *a = reinterpret_cast<cLogRecord *>(p.a);
-        auto *b = reinterpret_cast<cLogRecord *>(p.b);
-        a->Construct();
-        b->Construct();
+        Pair p(cGZLogRecord::kSize, rng);
+        auto *a = reinterpret_cast<cGZLogRecord *>(p.a);
+        auto *b = reinterpret_cast<cGZLogRecord *>(p.b);
+        cGZLogRecordAdapters::Construct(a);
+        cGZLogRecordAdapters::Construct(b);
         const std::string t1 = RandomText(rng), t2 = RandomText(rng);
-        a->mText.mString = t1;
-        b->mText.mString = t1;
-        a->mText2.mString = t2;
-        b->mText2.mString = t2;
+        a->mUnidentified10.mString = t1;
+        b->mUnidentified10.mString = t1;
+        a->mUnidentified34.mString = t2;
+        b->mUnidentified34.mString = t2;
         uint32_t v[11];
         for (uint32_t &x : v) x = rng();
         original(a, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
-        b->Set(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+        // The record only stores the words (the pointers are never followed), so random words stand in for the texts.
+        auto text = [](uint32_t w) { return reinterpret_cast<const char *>(uintptr_t(w)); };
+        auto n = [](uint32_t w) { return static_cast<int32_t>(w); };
+        b->Set(n(v[0]), text(v[1]), text(v[2]), v[3], n(v[4]), n(v[5]), n(v[6]), n(v[7]), n(v[8]), text(v[9]), n(v[10]));
         ++ctx.cases;
         // The strings' bytes hold heap pointers that differ: compared by content and size below.
-        if (FirstDifference(p.a, p.b, cLogRecord::kSize, {{0x14, 0x18}, {0x38, 0x18}}) >= 0 || !p.CanariesIntact()) ctx.Fail("bytes differ");
+        if (FirstDifference(p.a, p.b, cGZLogRecord::kSize, {{0x14, 0x18}, {0x38, 0x18}}) >= 0 || !p.CanariesIntact()) ctx.Fail("bytes differ");
         if (Texts(a) != Texts(b)) ctx.Fail("strings %s / %s", Texts(a).c_str(), Texts(b).c_str());
-        if (b->mLevel != v[0] || b->mGroup != v[1] || b->mMessage != v[2] || b->mThreadId != v[3] || b->mNumber != v[4] || b->mTime != v[5] ||
-            b->mCpuTime != v[6] || b->mField60 != v[7] || b->mFrame != v[8] || b->mFile != v[9] || b->mLine != v[10])
+        if (b->mLevel != n(v[0]) || b->mGroup != text(v[1]) || b->mMessage != text(v[2]) || b->mThreadId != v[3] || b->mNumber != n(v[4]) ||
+            b->mTime != n(v[5]) || b->mCpuTime != n(v[6]) || b->mExtraNumber != n(v[7]) || b->mFrame != n(v[8]) || b->mFile != text(v[9]) ||
+            b->mLine != n(v[10]))
             ctx.Fail("fields not where the getters read them");
-        a->Destruct();
-        b->Destruct();
+        cGZLogRecordAdapters::Destruct(a);
+        cGZLogRecordAdapters::Destruct(b);
     }
 }
 
@@ -386,8 +390,8 @@ DIFF_TEST(GZLog_ServiceTimestampedName, kTimestampedName)
         for (uint8_t &x : source.bytes) x = static_cast<uint8_t>(rng());
         source.Get()->mTime = 0x40000000u + static_cast<uint32_t>(rng() % 0x30000000u);
         source.Get()->mElapsedLow = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : static_cast<uint32_t>(rng() % 100000000);
-        Pair p(cLogService::kSize, rng);
-        for (uint8_t *o : {p.a, p.b}) reinterpret_cast<cLogService *>(o)->mTimestamp = source.Get();
+        Pair p(cService::kSize, rng);
+        for (uint8_t *o : {p.a, p.b}) reinterpret_cast<cService *>(o)->mTimestamp = source.Get();
         const std::string name = kNames[rng() % (sizeof(kNames) / sizeof(kNames[0]))];
         cRZString na, nb;
         na.Construct(name.c_str());
@@ -397,10 +401,10 @@ DIFF_TEST(GZLog_ServiceTimestampedName, kTimestampedName)
         clocks.Rewind();
         original(p.a + kSub, na.AsInterface());
         clocks.Rewind();
-        ServiceTimestampedName(p.b + kSub, nullptr, nb.AsInterface());
+        cServiceAdapters::TimestampedName(Face(p.b + kSub), nullptr, nb.AsInterface());
         ++ctx.cases;
         if (na.mString != nb.mString) ctx.Fail("'%s': '%s' / '%s'", name.c_str(), na.mString.c_str(), nb.mString.c_str());
-        if (FirstDifference(p.a, p.b, cLogService::kSize) >= 0 || !p.CanariesIntact()) ctx.Fail("service bytes changed");
+        if (FirstDifference(p.a, p.b, cService::kSize) >= 0 || !p.CanariesIntact()) ctx.Fail("service bytes changed");
         if (na.mString.size() < name.size()) ctx.Fail("'%s': result '%s' too short", name.c_str(), na.mString.c_str());
         na.Destruct();
         nb.Destruct();
@@ -431,21 +435,21 @@ struct FakeOut {
     uint32_t last;
 };
 
-const char *TextOf(uint32_t p)
+const char *TextOf(const char *p)
 {
-    return p ? reinterpret_cast<const char *>(static_cast<uintptr_t>(p)) : "(null)";
+    return p ? p : "(null)";
 }
 
-std::string RecordText(const cLogRecord *r, bool full)
+std::string RecordText(const cGZLogRecord *r, bool full)
 {
     char buf[300];
     std::snprintf(buf, sizeof(buf), "level %u group '%s' msg '%.40s' (len %zu) tid %x no %u time %u cpu %u f60 %u frame %u file '%s' line %u since %u",
                   r->mLevel, TextOf(r->mGroup), TextOf(r->mMessage), std::strlen(TextOf(r->mMessage)), r->mThreadId, r->mNumber, r->mTime,
-                  r->mCpuTime, r->mField60, r->mFrame, TextOf(r->mFile), r->mLine, full ? r->mSinceLast : 0);
+                  r->mCpuTime, r->mExtraNumber, r->mFrame, TextOf(r->mFile), r->mLine, full ? r->mSinceLast : 0);
     return buf;
 }
 
-uint8_t __fastcall OutAccept(FakeOut *self, void *, cLogRecord *record)
+uint8_t __fastcall OutAccept(FakeOut *self, void *, cGZLogRecord *record)
 {
     Log("out%d.accept(%s)", self->id, RecordText(record, false).c_str());
     if (gScript.throwAt == self->id && gScript.throwKind == 0) {
@@ -473,7 +477,7 @@ void ReenterVia(void *sub, const char *format, ...)
     va_end(args);
 }
 void *gSub = nullptr;
-void __fastcall OutOutput(FakeOut *self, void *, cLogRecord *record)
+void __fastcall OutOutput(FakeOut *self, void *, cGZLogRecord *record)
 {
     Log("out%d.output(%s)", self->id, RecordText(record, true).c_str());
     if (gScript.throwAt == self->id && gScript.throwKind == 1) {
@@ -532,17 +536,17 @@ struct Side {
     std::deque<FakeOut> outs;
     alignas(8) uint8_t info[cLogProcessInfo::kSize];
     Stamp stamp;
-    cLogService *S() { return reinterpret_cast<cLogService *>(block); }
+    cService *S() { return reinterpret_cast<cService *>(block); }
     Side(const std::vector<uint8_t> &bytes) : store(bytes.size() + 16)
     {
         block = store.data() + 8 - reinterpret_cast<uintptr_t>(store.data()) % 8;
         std::memcpy(block, bytes.data(), bytes.size());
         *reinterpret_cast<void **>(block) = gSvcVTable;
         *reinterpret_cast<void **>(block + kSub) = gSubVTable;
-        for (size_t off : {offsetof(cLogService, mLock28), offsetof(cLogService, mLock90), offsetof(cLogService, mLockCC)})
+        for (size_t off : {offsetof(cService, mNamesLock), offsetof(cService, mOutputsLock), offsetof(cService, mNestingLock)})
             *reinterpret_cast<void **>(block + off) = gLockVTable;
         new (&S()->mNames) NameSet();
-        new (&S()->mOutputs) std::vector<RefHolder>();
+        new (&S()->mOutputs) cService::OutputList();
         new (&S()->mNesting) std::map<uint32_t, uint32_t>();
         S()->mProcessInfo = reinterpret_cast<cLogProcessInfo *>(info);
         S()->mTimestamp = stamp.Get();
@@ -579,7 +583,7 @@ void CallWrite(WriteFn fn, void *sub, const char *file, uint32_t line, const cha
 
 void __fastcall OurWrite(void *sub, void *, const char *file, uint32_t line, const char *group, int32_t level, const char *format, va_list args)
 {
-    ServiceWrite(sub, nullptr, file, line, group, level, format, args);
+    cServiceAdapters::Write(Face(sub), nullptr, file, line, group, level, format, args);
 }
 
 } // namespace
@@ -599,7 +603,7 @@ DIFF_TEST(GZLog_ServiceWrite, kWrite)
     static const char *const kGroups[] = {"Alpha", "beta", "Gamma", "Alpha", ""};
     int written = 0, reentered = 0, thrown = 0, nested = 0;
     for (int i = 0; i < 1500; ++i) {
-        std::vector<uint8_t> bytes(cLogService::kSize);
+        std::vector<uint8_t> bytes(cService::kSize);
         for (uint8_t &x : bytes) x = static_cast<uint8_t>(rng());
         Side a(bytes), b(bytes);
         const int outputs = static_cast<int>(rng() % 4);
@@ -609,7 +613,7 @@ DIFF_TEST(GZLog_ServiceWrite, kWrite)
             for (int k = 0; k < outputs; ++k) s->outs.push_back({gOutVTable, k, lasts[k]});
             for (FakeOut &o : s->outs) {
                 void *object = &o;
-                s->S()->mOutputs.push_back(reinterpret_cast<const RefHolder &>(object));
+                PushRaw(s->S()->mOutputs, object);
             }
         }
         // The process probe and the time stamp: the same bytes on both sides.
@@ -641,7 +645,7 @@ DIFF_TEST(GZLog_ServiceWrite, kWrite)
             b.S()->mNesting[me] = pre;
         }
         const uint32_t maxNesting = rng() % 5 == 0 ? 0 : 1 + rng() % 4;
-        words.Set(cLogService::kMaxNestingRva, maxNesting);
+        words.Set(0x1085da4u, maxNesting);
 
         Script script;
         script.running = static_cast<uint8_t>(rng() % 8 ? 1 + rng() % 255 : 0);
@@ -692,7 +696,7 @@ DIFF_TEST(GZLog_ServiceWrite, kWrite)
         if (frees[0] != frees[1]) ctx.Fail("case %d: frees %s / %s", i, frees[0].c_str(), frees[1].c_str());
         // The containers' and the two objects' pointers differ by side; their contents are compared below.
         const std::vector<std::pair<size_t, size_t>> skip = {{0x30, 0x20}, {0x60, 0xc}, {0xc4, 8}, {0xd4, 8}};
-        int at = FirstDifference(a.block, b.block, cLogService::kSize, skip);
+        int at = FirstDifference(a.block, b.block, cService::kSize, skip);
         if (at >= 0) ctx.Fail("case %d: service bytes differ at 0x%x", i, at);
         if (std::memcmp(a.info, b.info, sizeof(a.info)) != 0) ctx.Fail("case %d: process probes differ", i);
         if (std::memcmp(a.stamp.bytes, b.stamp.bytes, sizeof(a.stamp.bytes)) != 0) ctx.Fail("case %d: time stamps differ", i);

@@ -16,8 +16,8 @@
 
 namespace qi {
 
-// 0xb6e020 (cRZWinProc4): riid 1 stores this with no null check; riid 0x22e85d8e checks ppv;
-// anything else returns false.
+// 0xb6e020: cRZWinProc4::QueryInterface (rz/cRZWinProc4.h), qualified, for the game's cTSWinProc* objects and ours:
+// riid 1 stores this with no null check; riid 0x22e85d8e checks ppv; anything else returns false.
 bool __fastcall WinProc4QueryInterface(void *self, void *edx, uint32_t riid, void **ppv);
 
 // 0x1b9650 (cRZSystemService): riid 0x287fb697 stores this; anything else tail-calls

@@ -1,0 +1,26 @@
+# Load times by game state, the profile-load-states marks with every input a window id (docs/coverage.md "Where the
+# time goes"; lane 261201c): menu-ready, hood-load (Play pressed), hood-view, hood-ready (the notices gone), lot-load,
+# lot-ready, lot-running (300 simulator frames). The notices are dismissed when they appear, not at fixed times, so
+# hood-view to hood-ready is the notices' own delay (~25 s quiet), not a load. Run with -ResetUserData -Quiet
+# [-Reference] [-FastPresent SPEC]; TS2HOST_PROFILE=1 for a profile of the phases.
+start; wait:5
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+ctl:whenstate menu mark menu-ready
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 mark hood-load
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview mark hood-view
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark hood-ready
+until:control: mark hood-ready \(,480
+wait:2
+ctl:mark lot-load
+ctl:loadlot 6
+ctl:whenstate lot mark lot-ready
+ctl:whenstate lot aftersimframes 300 mark lot-running
+until:control: mark lot-ready \(,420
+until:control: mark lot-running \(,300
+wait:12                            # one more 10 s write of the profile after the last mark
+stop

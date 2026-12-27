@@ -34,7 +34,7 @@ bool __cdecl IsAsciiLetter(char c)
 bool __cdecl IsCanonicalAbsolutePath(const char *text)
 {
     bool absolute = false;
-    if (std::isalpha(static_cast<int>(static_cast<signed char>(text[0]))) != 0 && text[1] == ':' && text[2] == '\\') absolute = true;
+    if (std::isalpha(static_cast<unsigned char>(text[0])) != 0 && text[1] == ':' && text[2] == '\\') absolute = true;
     else if (text[0] == '\\' && text[1] == '\\') absolute = true;
     if (!absolute) return false;
     if (std::strstr(text, "\\.") != nullptr) return false;
@@ -155,13 +155,13 @@ char *__cdecl MakeAbsolutePath(char *dest, const char *path, int32_t maxlen)
         if (second == ':' && IsAsciiLetter(first)) {
             letter = first >= 'a' ? static_cast<char>(first - 0x20) : first;
             s += 2;
-            drive = letter - 0x40;
+            drive = letter - 'A' + 1; // 1 = A:
             resolved = true;
         }
     }
     if (!resolved) {
         drive = ::_getdrive();
-        letter = drive != 0 ? static_cast<char>(drive + 0x40) : 'C';
+        letter = drive != 0 ? static_cast<char>('A' - 1 + drive) : 'C';
     }
 
     if (IsSlash(*s)) {
@@ -215,16 +215,6 @@ std::string *__cdecl ConcatMove(std::string *out, const std::string *left, std::
     return out;
 }
 
-namespace {
-
-// The temporary ini file on "<app directory><app name>.ini", read for one value and destroyed.
-struct TempIni {
-    alignas(cRZIniFile) unsigned char raw[0x40];
-    cRZIniFile &Ini() { return *reinterpret_cast<cRZIniFile *>(raw); }
-};
-
-} // namespace
-
 } // namespace inifile
 
 // ---- cGZFileSystem::DataDirectory (cIGZFileSystem slot 7, 0xc75ff9) and PlugInDirectory (slot 8, 0xc763f0) ----
@@ -232,32 +222,28 @@ struct TempIni {
 const char *cGZFileSystem::DataDirectory()
 {
     if (!mDataDirectorySet) {
-        cRZString appDirectory;
-        appDirectory.Construct(AppDirectory());
+        cRZString appDirectory(AppDirectory());
         cRZString appName;
         appName.Construct(AppName());
         std::string joined;
         inifile::ConcatMove(&joined, &appDirectory.mString, &appName.mString);
         joined.append(".ini", 4);
         cRZString iniPath;
-        iniPath.Construct();
         iniPath.mString = joined;
 
-        inifile::TempIni temp;
-        cRZIniFile &ini = temp.Ini();
-        ini.Construct(*iniPath.AsInterface());
-        cRZString key, section;
-        key.Construct("Data");
-        section.Construct("Directories");
-        ini.GetString(*section.AsInterface(), *key.AsInterface(), mDataDirectory.AsInterface());
-        key.Destruct();
-        section.Destruct();
-        if (mDataDirectory.mString.empty()) inifile::AssignString(mDataDirectory.mString, appDirectory.mString);
-        else inifile::ResolvePathString(&mDataDirectory, &mDataDirectory, &appDirectory);
-        mDataDirectorySet = 1;
-        ini.Destruct();
-        iniPath.Destruct();
-        appDirectory.Destruct();
+        {
+            // The temporary ini file on "<app directory><app name>.ini", read for one value and destroyed.
+            cRZIniFile ini(*iniPath.AsInterface());
+            cRZString key, section;
+            key.Construct("Data");
+            section.Construct("Directories");
+            ini.GetString(*section.AsInterface(), *key.AsInterface(), mDataDirectory.AsInterface());
+            key.Destruct();
+            section.Destruct();
+            if (mDataDirectory.mString.empty()) inifile::AssignString(mDataDirectory.mString, appDirectory.mString);
+            else inifile::ResolvePathString(&mDataDirectory, &mDataDirectory, &appDirectory);
+            mDataDirectorySet = 1;
+        }
     }
     return mDataDirectory.mString.c_str();
 }
@@ -280,24 +266,24 @@ const char *cGZFileSystem::PlugInDirectory()
         appDirectoryAgain.Destruct();
         appName.Destruct();
 
-        inifile::TempIni temp;
-        cRZIniFile &ini = temp.Ini();
-        ini.Construct(*iniPath.AsInterface());
-        cRZString key, section;
-        key.Construct("PlugIn");
-        section.Construct("Directories");
-        ini.GetString(*section.AsInterface(), *key.AsInterface(), mPlugInDirectory.AsInterface());
-        key.Destruct();
-        section.Destruct();
-        if (mPlugInDirectory.mString.empty()) {
-            inifile::AssignString(mPlugInDirectory.mString, appDirectory.mString);
-            mPlugInDirectory.mString.append(mPluginDirectoryName.mString);
-            mPlugInDirectory.mString.push_back('\\');
-        } else {
-            inifile::ResolvePathString(&mPlugInDirectory, &mPlugInDirectory, &appDirectory);
+        {
+            // The temporary ini file on "<app directory><app name>.ini", read for one value and destroyed.
+            cRZIniFile ini(*iniPath.AsInterface());
+            cRZString key, section;
+            key.Construct("PlugIn");
+            section.Construct("Directories");
+            ini.GetString(*section.AsInterface(), *key.AsInterface(), mPlugInDirectory.AsInterface());
+            key.Destruct();
+            section.Destruct();
+            if (mPlugInDirectory.mString.empty()) {
+                inifile::AssignString(mPlugInDirectory.mString, appDirectory.mString);
+                mPlugInDirectory.mString.append(mPluginDirectoryName.mString);
+                mPlugInDirectory.mString.push_back('\\');
+            } else {
+                inifile::ResolvePathString(&mPlugInDirectory, &mPlugInDirectory, &appDirectory);
+            }
+            mPlugInDirectorySet = 1;
         }
-        mPlugInDirectorySet = 1;
-        ini.Destruct();
         iniPath.Destruct();
         appDirectory.Destruct();
     }

@@ -61,6 +61,14 @@ DIFF_TEST(HexParse_Hex32, 0x1b0e2c)
         uint32_t a = image(t.c_str()), b = hexparse::ParseHex32(t.c_str());
         if (a != b) ctx.Fail("\"%s\": the image's %08x, ours %08x", t.c_str(), a, b);
     }
+    // Every leading byte above 0x7f, then digits: ours only (the image's isspace reads outside the CRT's table there).
+    // None is white space, so nothing is skipped and the text has no digits. A regression guard for high bytes, not a
+    // killer of the signed-char mutant: this CRT's signed isspace also answers 0 for all of them (lane 261204q).
+    for (int c = 0x80; c <= 0xff; ++c) {
+        const char t[] = {static_cast<char>(c), '1', 'f', '\0'};
+        ++ctx.cases;
+        if (uint32_t b = hexparse::ParseHex32(t)) ctx.Fail("high leading byte %02x: ours %08x, expected 0", c, b);
+    }
 }
 
 DIFF_TEST(HexParse_GuidText, 0x4f8eb0)

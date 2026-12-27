@@ -4,8 +4,6 @@
 #include "simantics/PrimPerson.h"
 #include "simantics/PrimPersonCommon.h"
 
-#include "game/game.h"
-#include "gz/cIGZString.h"
 #include "ifaces/InteractionTableEntry.h"
 #include "ifaces/KindEntry.h"
 #include "ifaces/KindList.h"
@@ -20,6 +18,7 @@
 #include "ifaces/cTSInteraction.h"
 #include "ifaces/cTSObject.h"
 #include "ifaces/cTSPerson.h"
+#include "gz/cIGZString.h"
 
 #include <cstring>
 
@@ -28,14 +27,6 @@
 // interactions, drops the ones the person may not take now and scores the rest.
 
 namespace {
-
-// Tuning globals (game data, set from the ini).
-constexpr uint32_t kGlobalPlainThreshold = 0x101450c;     // float: the lowest score kept (0.2)
-constexpr uint32_t kGlobalLowThreshold = 0x1014510;       // float: the same for a person that picks the best only (0.05)
-constexpr uint32_t kGlobalDefaultDistance = 0x1014404;    // float: the default distance handed to the distance scale (10.0)
-constexpr uint32_t kGlobalProximityCap = 0x1014530;       // float: numerator of the capped proximity (2.0)
-constexpr uint32_t kGlobalCappedProximity = 0x10dac40;    // int: use the capped proximity for gathered interactions
-constexpr uint32_t kGlobalNoRecentDiscount = 0x10dac44;   // int: ignore the recent-action discount
 
 constexpr uint32_t kPersonDataKind = 0x1f;                // Person Data: the Sim's kind (row of the preference tables)
 constexpr uint32_t kPersonDataFlag = 1;
@@ -80,20 +71,20 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
     ifaces::cTSInteraction *const interaction = As<ifaces::cTSInteraction>(interactionPtr);
     ifaces::InteractionTableEntry *const entry = As<ifaces::InteractionTableEntry>(entryPtr);
     ifaces::SimRowTable *const preferences = As<ifaces::SimRowTable>(preferencesPtr);
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
 
     if (mScoringObject == nullptr || As<ifaces::cTSObject>(mScoringObject)->IsAvailable() == 0) mScoringObject = this;
     const bool recording = As<ifaces::PersonEnvironment>(mEnvironment)->IsScoreRecordingOn() != 0;
-    const float threshold = sub->PicksBestOnly() != 0 ? *GameAddress<float>(kGlobalLowThreshold) : *GameAddress<float>(kGlobalPlainThreshold);
+    const float threshold = sub->PicksBestOnly() != 0 ? autonomy_tuning::LowThreshold() : autonomy_tuning::PlainThreshold();
 
     ifaces::cTSObject *const stackObject = interaction->GetStackObject();
-    const float distanceScale = As<ifaces::cTSObject>(mScoringObject)->GetDistanceScale(stackObject, *GameAddress<float>(kGlobalDefaultDistance));
+    const float distanceScale = As<ifaces::cTSObject>(mScoringObject)->GetDistanceScale(stackObject, autonomy_tuning::DefaultDistance());
     const float objectBonus = sub->GetObjectBonus(stackObject);
     const float interactionFactor = sub->GetInteractionFactor(stackObject, interaction);
 
     // The multiplier a Sim stack object's skill bonus gives (a person that uses table ads has none).
     float multiplier = 1.0f;
-    if (sub->UsesTableAds() == 0) {
+    if (sub->IsHuman() == 0) {
         PHeld tracker;
         tracker.mArmed = true;
         if (stackObject->QueryInterface(kSimInterfaceId, &tracker.mObject) == 0) {
@@ -117,9 +108,9 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
 
     float proximity;
     float scoreFactor;
-    if (gathered && *GameAddress<int32_t>(kGlobalCappedProximity) != 0) {
+    if (gathered && autonomy_tuning::CappedProximity() != 0) {
         const float distance = interaction->GetDistance();
-        const float capped = *GameAddress<float>(kGlobalProximityCap) / (distance * distanceScale + 1.0f);
+        const float capped = autonomy_tuning::ProximityCap() / (distance * distanceScale + 1.0f);
         proximity = (1.0f < capped) ? 1.0f : capped;
         scoreFactor = GetStackObjectScoreFactor(stackObject);
     } else {
@@ -130,7 +121,7 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
 
     // A gathered interaction that was checked already is scored against the person's own entry.
     ifaces::InteractionTableEntry *const scoreEntry = (gathered && checked) ? As<ifaces::PersonServices>(mHolder48)->GetOwnEntry() : entry;
-    const float motive = As<ifaces::PersonMotives>(&mObject60cVTable)->ScoreEntry(scoreEntry);
+    const float motive = As<ifaces::PersonMotives>(mMotivesFace)->ScoreEntry(scoreEntry);
     uint32_t flags = 0;
     float recentFactor = 1.0f;
     if (!mRecentActions.empty()) {
@@ -146,9 +137,9 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
             }
         }
     }
-    if (*GameAddress<int32_t>(kGlobalNoRecentDiscount) != 0) recentFactor = 1.0f;
+    if (autonomy_tuning::NoRecentDiscount() != 0) recentFactor = 1.0f;
 
-    const float time = As<ifaces::PersonMotives>(&mObject60cVTable)->GetMotiveTime();
+    const float time = As<ifaces::PersonMotives>(mMotivesFace)->GetMotiveTime();
     const int32_t category = stackObject->GetCategory();
 
     // The action record.
@@ -156,14 +147,14 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
     action.mStackObjectId = interaction->GetStackObject()->GetObjectId();
     action.mEntryIndex = 0;
     if (interaction->GetGroupObject() != nullptr) action.mParameterC = static_cast<int16_t>(interaction->GetGroupObject()->GetObjectId());
-    action.mFlag12 = interaction->ForcesChoice();
+    action.mForcesChoice = interaction->ForcesChoice();
     action.mDistance = interaction->GetDistance();
     {
         void *const nameObject = interaction->GetNameString();
         cIGZString *const nameString = static_cast<cIGZString *>(nameObject);
         const uint32_t length = nameString->Strlen();
         const char *const data = nameString->Data();
-        action.mName.mText.assign(data, length);
+        action.mName.Text().assign(data, length);
     }
     action.mInteraction.Hold(interactionPtr);
     interaction->GetParameters(&action.mParameterB, &action.mParameterA);
@@ -203,7 +194,7 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
         record.mObjectBonus = objectBonus;
         record.mInteractionFactor = interactionFactor;
         record.mObjectCategory = category;
-        record.mInput = mResult830;
+        record.mInput = mActiveInput;
         record.mScore = score;
         record.mProximityFactor = proximity;
         record.mFlags = flags;
@@ -222,7 +213,7 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
 
     if (recording) {
         // What the entry advertises for this Sim's life stage: its table ads or its trait ads.
-        const bool tableAds = sub->UsesTableAds() != 0;
+        const bool tableAds = sub->IsHuman() != 0;
         const uint32_t lifeStage = sub->GetLifeStage();
         if (tableAds) {
             std::vector<TreeTableAd> produced;
@@ -241,8 +232,8 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
             ifaces::cITSPerson *const simPerson = As<ifaces::cITSPerson>(tracker.mObject);
             const int32_t countRow = static_cast<int16_t>(simPerson->GetPersonData(kPersonDataKind, kPersonDataFlag));
             const uint32_t columns = preferences->GetColumnCount(static_cast<uint32_t>(countRow));
-            // Each column re-asks the Sim for its row; the columns land in the record in this order: 0 -> [1], 1 -> [2],
-            // 2 -> [0], 3 -> [3].
+            // Each column re-asks the Sim for its row; 0x516160 (verified in tests/simantics_autonomy_score.cpp) stores
+            // preference table columns into ScoreRecord::mSkillValues in the order 0 -> [1], 1 -> [2], 2 -> [0], 3 -> [3].
             static const int kRecordSlotOfColumn[kSkillColumns] = {1, 2, 0, 3};
             for (uint32_t column = 0; column < kSkillColumns && columns > column; ++column) {
                 const int32_t row = static_cast<int16_t>(simPerson->GetPersonData(kPersonDataKind, kPersonDataFlag));
@@ -258,7 +249,7 @@ void PrimPersonObject::ScoreInteraction(void *interactionPtr, void *entryPtr, vo
 
 void PrimPersonObject::ScorePending()
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     const int32_t actorId = static_cast<int16_t>(sub->GetSimObject()->GetObjectId());
     const int32_t tick = As<ifaces::WorldClock>(mClock)->GetTick();
     ifaces::KindList *const kinds = As<ifaces::PersonEnvironment>(mEnvironment)->GetKindList();

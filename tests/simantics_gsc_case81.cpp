@@ -1,8 +1,8 @@
 // Differential test for GenericSimCall (opcode 0x01, 0x58bc50) case 81 (src/simantics/PrimGenericSimCallI.cpp, Case81): hands the
 // resources two outfit-table rows point to over to the entry of a sim. Recording-fake world (tests/simantics_gsc_world.h): the
 // text service fills a vector of rows (nine references and a tenth word) that the original frees through the game allocator
-// (global 0x10c95d4, a quiet fake); the row indices are kept inside the eight rows the fake always gives (the original and ours read
-// the row at the index without a bounds check).
+// (global 0x10c95d4, a quiet fake); the row indices are kept inside the eight rows the fake always gives (the original reads
+// the row without a bounds check; ours guards the range, and the test keeps indices in range).
 #include "simantics_gsc_world.h"
 
 using namespace gscw;

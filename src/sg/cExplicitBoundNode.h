@@ -30,8 +30,8 @@ public:
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
 
     // 43 / 44 / 51: the Impl's iterator builders (cTransformNode.h), still game code; each returns out.
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
 };
 

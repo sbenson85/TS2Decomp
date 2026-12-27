@@ -7,10 +7,24 @@
 #                    (default 120) for the process to end by itself; prints the exit line
 #                    "exit code N (0x...)" from ts2exit.txt (game.ps1). Fails (and kills) at the deadline.
 #                    Runs without a quit step print the line at the end ("killed: ..." after stop).
+#   frame:NAME       capture the next frame the game presents, from Direct3D inside the process (host control
+#                    "frameshot <stamp>-NAME", src/hook/frameshot.h): works in quiet runs and with the display asleep,
+#                    unlike shot:. Waits up to 15 s for the host's "written" or "failed" line and prints it. At the end
+#                    of the run every ts2frame-*.bmp in the game folder (also from ctl:frameshot X or ctl:atframe N
+#                    frameshot X, named <stamp>-X) becomes local/screenshots/<stamp>-NAME.png and the BMPs are deleted.
 #   log              print the last host log line (hook call counts)
 #   cheat:TEXT       run a cheat-console command on the game's main thread (host/control.cpp)
 #   ctl:TEXT         send a host control command (host/control.cpp), e.g. ctl:loadlot 6
+#   press:PATH[,N]   press the UI button a window path names (host control "whenwin PATH press PATH", docs/ui-testing.md)
+#                    as soon as it is shown, and wait (up to N s, default 60) for the host to say it was pressed. Fails when
+#                    the window never shows, is disabled or isn't a button. The host reads commands in order, so the next
+#                    step runs after the press: no fixed wait, and the same path may be pressed again. (ctl:press only
+#                    logs a miss, and the run goes on.)
 #   until:REGEX[,N]  wait (up to N s, default 120) until the host log matches REGEX
+#   saved[:N]        wait (up to N s, default 120) for a finished neighbourhood save: a *_Neighborhood.package in the
+#                    user data written since the last ctl: or until: step (or the last saved: step's writes), then 3 s
+#                    without writes there. A lot load writes the neighbourhood too: put saved: right after the step
+#                    that presses Save (ctl:press ...) or that sees it pressed (until:control: mark ...)
 #   snap:NAME        copy the user-data folder to local/saves/<stamp>-NAME (for tools/savediff.py),
 #                    and the host log beside it; keeps the newest -KeepSnapshots (12) snapshot folders.
 #   keep:NAME        only the run's small files: local/saves/<stamp>-NAME.ts2host.log, .ts2devlog.txt,
@@ -32,9 +46,14 @@
 # user-data folder local/userdata-N (what -ResetUserData resets and snap: copies), never deploys (as
 # -NoDeploy does for instance 0), and warns if the real Documents user-data folder changed meanwhile.
 # Snapshots of instance runs are named <stamp>-iN-NAME; -SnapDir DIR puts them in DIR (not pruned).
+# -FastPresent SPEC: the fast-present option for the run (game.ps1; TS2HOST_PRESENT_EVERY: N or Nms, off by default).
+# -Unmapped runs our own standalone exe, without the original's image, in place of the host (game.ps1 -Unmapped;
+# docs/subsystems/startup/boot-gate.md, "Scenarios without the image"). Only with -Instance 1..99. The steps are the same:
+# click:, key: and type: go through the exe's control commands, and shot: is a frame: capture, since click.ps1 and
+# screenshot.ps1 find the host's window only. The run also fails when Documents\EA Games changed.
 # -DryRun prints the resolved steps and paths and runs nothing.
 param([Parameter(Mandatory)][string]$Steps, [switch]$ResetUserData, [switch]$Quiet, [switch]$Original, [switch]$Reference, [string]$Seed, [switch]$Draws, [string]$Coverage, [switch]$FrameClock, [string]$DeviceLog, [string]$Baseline, [int]$KeepSnapshots = 12,
-      [int]$Instance = 0, [switch]$NoDeploy, [string]$SnapDir, [switch]$DryRun)
+      [int]$Instance = 0, [switch]$NoDeploy, [string]$SnapDir, [string]$FastPresent, [switch]$Unmapped, [switch]$DryRun)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -42,6 +61,21 @@ $inst = Get-Instance $Instance
 $bin = $inst.Bin
 $live = $inst.UserData
 $tag = if ($Instance -gt 0) { "$stamp-i$Instance" } else { $stamp }
+# How the game is started. game.ps1 also says which switches go together: asked first, before anything is reset or started.
+$startArguments = @{ GameArgs = '-w'; Quiet = $Quiet; Original = $Original; Reference = $Reference; Seed = $Seed; Draws = $Draws; Coverage = $Coverage;
+    FrameClock = $FrameClock; DeviceLog = $DeviceLog; FastPresent = $FastPresent; Instance = $Instance; NoDeploy = $NoDeploy; Unmapped = $Unmapped }
+if ($Unmapped) { $wouldStart = & "$PSScriptRoot\game.ps1" start @startArguments -DryRun }
+# The game's processes: the host or the original (common.ps1), or the standalone exe of an -Unmapped run.
+$programs = 'Sims2EP9', 'ts2host', 'boot_window_unmapped'
+$unmappedExe = "$bin\boot_window_unmapped.exe"
+function Get-RunProcess {
+    if (-not $Unmapped) { return Get-InstanceProcess $Instance }
+    Get-Process boot_window_unmapped -ErrorAction SilentlyContinue | Where-Object {
+        $path = try { $_.Path } catch { $null }
+        if (-not $path) { $path = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).ExecutablePath }
+        $path -eq $unmappedExe
+    }
+}
 $saves = if ($SnapDir) { $SnapDir } else { "$local\saves" }
 # The run's conditions, written beside each snapshot as <stamp>-NAME.run.json (tools/lotcheck.py binds
 # fixtures to them): the scenario text, the baseline restored by -ResetUserData, the seed and flags.
@@ -60,10 +94,18 @@ function Get-TreeDigest([string]$dir) {
     [Array]::Sort($lines, [StringComparer]::Ordinal)
     Get-Sha256Text (($lines | ForEach-Object { "$_`n" }) -join '')
 }
-function Get-Deployed { if (Test-Path "$bin\ts2deploy.txt") { Get-Content "$bin\ts2deploy.txt" -TotalCount 1 } else { $null } }
-# The newest write in the real Documents user-data folder: an instance run must not change it.
+function Get-Deployed {
+    if ($Unmapped) {
+        $built = Get-Item "$build\Release\boot_window_unmapped.exe" -ErrorAction SilentlyContinue
+        if (-not $built) { return $null }
+        $dirty = if (& git -C $root status --porcelain --untracked-files=no) { ' dirty' }
+        return "boot_window_unmapped, checkout $(& git -C $root rev-parse --short HEAD)$dirty, built $($built.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+    }
+    if (Test-Path "$bin\ts2deploy.txt") { Get-Content "$bin\ts2deploy.txt" -TotalCount 1 } else { $null }
+}
+# The newest write in the real Documents user-data folder: no tooling run may change it.
 function Get-DocumentsStamp {
-    $docs = (Get-Instance 0).UserData
+    $docs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'EA Games\The Sims 2 Legacy'
     if (-not (Test-Path $docs)) { return 'absent' }
     $newest = Get-ChildItem $docs -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     "$((Get-ChildItem $docs -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object).Count) $($newest.FullName) $($newest.LastWriteTimeUtc.Ticks)"
@@ -71,6 +113,7 @@ function Get-DocumentsStamp {
 $manifest = [ordered]@{ scenario = $Steps; seed = $Seed; reference = [bool]$Reference; draws = [bool]$Draws; coverage = [bool]$Coverage;
     frameclock = [bool]$FrameClock; devlog = $(if ($DeviceLog) { $DeviceLog } else { $null }); original = [bool]$Original; reset_userdata = [bool]$ResetUserData; baseline = $null; baseline_sha256 = $null }
 if ($Instance -gt 0) { $manifest.instance = $Instance }
+if ($Unmapped) { $manifest.unmapped = $true }
 # '@name' runs tools/scenarios/name.txt (steps separated by ';' or newlines, '#' comments).
 if ($Steps.StartsWith('@')) {
     $file = "$PSScriptRoot\scenarios\$($Steps.Substring(1)).txt"
@@ -83,17 +126,19 @@ $stepList = @($Steps -split '[;\r\n]' | ForEach-Object { $_.Trim() } | Where-Obj
 if ($DryRun) {
     "instance $Instance : game $bin, user data $live, snapshots $saves\$tag-NAME"
     "deployed: $(Get-Deployed)"
+    $wouldStart
     if ($ResetUserData) { "reset user data from $(if ($Baseline) { $Baseline } else { "$local\userdata-baseline" })" }
     $stepList | ForEach-Object { "step: $_" }
     return
 }
-if ($Instance -gt 0) {
-    if (-not (Test-Path $bin)) { throw "no instance $Instance ($($inst.Root)): tools/instances.ps1 create" }
-    $documentsBefore = Get-DocumentsStamp
-}
+if ($Instance -gt 0 -and -not (Test-Path $bin)) { throw "no instance $Instance ($($inst.Root)): tools/instances.ps1 create" }
+$documentsBefore = Get-DocumentsStamp
 # -ResetUserData restores the game's user-data folder from the baseline first, so runs start from the
-# same state. It mirrors the baseline (removing anything else in that folder).
+# same state. It mirrors the baseline (removing anything else in that folder), strictly under local/.
 if ($ResetUserData) {
+    if (-not $live.StartsWith("$local\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing to -ResetUserData outside $local : $live"
+    }
     $Baseline = (Resolve-Path $(if ($Baseline) { $Baseline } else { "$local\userdata-baseline" })).Path
     $manifest.baseline = $Baseline
     $manifest.baseline_sha256 = Get-TreeDigest $Baseline
@@ -110,27 +155,108 @@ function Add-Control([string]$text) {
     }
 }
 
+# The host log's text from byte $from on, and its length now. The host keeps the log open for writing.
+function Read-HostLog([long]$from) {
+    $fs = [System.IO.File]::Open("$bin\ts2host.log", 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $end = $fs.Length
+        [void]$fs.Seek($from, 'Begin')
+        $text = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::ASCII).ReadToEnd()
+    } finally { $fs.Dispose() }
+    @{ Text = $text; End = $end }
+}
+# The press: step.
+function Invoke-Press([string]$path, [int]$limit) {
+    $from = (Read-HostLog ([System.IO.FileInfo]::new("$bin\ts2host.log").Length)).End
+    Add-Control "whenwin $path press $path"
+    $scale = if ($env:TS2_SCENARIO_TIMEOUT_SCALE) { [double]$env:TS2_SCENARIO_TIMEOUT_SCALE } else { 1 }
+    $deadline = (Get-Date).AddSeconds($scale * $limit)
+    # What control_ui.cpp logs for a press: "press PATH: <class> id ..." when it was pressed, else "press: disabled, not
+    # pressed: PATH: ...", "press: not a button: PATH: ...", "press PATH: no shown window ..." or "... raised exception ...".
+    $p = [regex]::Escape($path)
+    $outcome = [regex]"(?m)control: (press ${p}(?::| raised) .*|press: (?:disabled, not pressed|not a button): ${p}: .*)\r?\n"
+    for (;;) {
+        $m = $outcome.Match((Read-HostLog $from).Text)
+        if ($m.Success) {
+            $line = $m.Groups[1].Value.Trim()
+            if ($line -notmatch "^press ${p}: \S+ id ") { throw "press: $line" }
+            return
+        }
+        if ((Get-Date) -gt $deadline) { throw "press: $path was not shown within $limit s" }
+        if (-not (Get-RunProcess)) { throw "press: $path was not pressed and the game has exited" }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 # How the game ended (game.ps1 writes ts2exit.txt next to the host log: "exit code N (0x...)" when the game ended by itself,
 # "killed: ..." when stop force-closed it): printed once, after a quit step or at the end of the run, and kept in the
 # manifest (snap: steps after it carry it).
 $exitReported = $false
 function Write-ExitLine {
-    # The watcher writes the line moments after the process ends.
-    for ($i = 0; $i -lt 40 -and -not (Test-Path "$bin\ts2exit.txt"); $i++) { Start-Sleep -Milliseconds 250 }
+    # The watcher writes the line moments after the process ends. The standalone exe has written its own by then, without a
+    # crash on its way out: the watcher's is there once the copied exe is gone. Test-Path throws Access is denied during
+    # Windows's brief DELETE_PENDING window while the exe is being unlinked, which means it is still disappearing.
+    $exeGone = { try { -not (Test-Path $unmappedExe) } catch { $false } }
+    for ($i = 0; $i -lt 40 -and (-not (Test-Path "$bin\ts2exit.txt") -or ($Unmapped -and -not (& $exeGone))); $i++) { Start-Sleep -Milliseconds 250 }
     $line = if (Test-Path "$bin\ts2exit.txt") { (Get-Content "$bin\ts2exit.txt" -TotalCount 1) } else { 'exit code unknown: no ts2exit.txt (game started without game.ps1 start?)' }
-    $manifest.exit = $line
+    $manifest.exit = [string]$line
     Write-Output $line
     $script:exitReported = $true
 }
 
+# The run's frame captures (frame: steps, ctl:frameshot): each <bin>\ts2frame-LABEL.bmp becomes
+# local/screenshots/LABEL.png (LABEL gets the run's stamp in front unless it has it already) and the BMP is deleted.
+# A BMP that can't be read or converted stays, with a warning.
+function Convert-Frames {
+    $frames = @(Get-ChildItem "$bin\ts2frame-*.bmp" -ErrorAction SilentlyContinue)
+    if (-not $frames.Count) { return }
+    Add-Type -AssemblyName System.Drawing
+    if (-not (Test-Path "$local\screenshots")) { New-Item -ItemType Directory "$local\screenshots" | Out-Null }
+    foreach ($f in $frames) {
+        $label = $f.BaseName.Substring('ts2frame-'.Length)
+        if (-not $label.StartsWith($tag)) { $label = "$tag-$label" }
+        $out = "$local\screenshots\$label.png"
+        try {
+            $image = [System.Drawing.Bitmap]::new($f.FullName)
+            try { $image.Save($out, [System.Drawing.Imaging.ImageFormat]::Png); $size = "$($image.Width)x$($image.Height)" }
+            finally { $image.Dispose() }
+            Remove-Item $f.FullName -Force
+            Write-Output "frame: $out ($size)"
+        } catch {
+            Write-Warning "frame: could not convert $($f.FullName): $($_.Exception.Message)"
+        }
+    }
+}
+
+# The frame: step (and -Unmapped's shot:).
+function Invoke-FrameShot([string]$name) {
+    $label = "$tag-$name"
+    Add-Control "frameshot $label"
+    # The capture happens at the next Present: wait for its outcome line (not an error if it never comes; the
+    # game may be minimised or loading, and the BMP may still come later).
+    $scale = if ($env:TS2_SCENARIO_TIMEOUT_SCALE) { [double]$env:TS2_SCENARIO_TIMEOUT_SCALE } else { 1 }
+    $deadline = (Get-Date).AddSeconds($scale * 15)
+    $pattern = "control: frameshot $([regex]::Escape($label)): (\d+x\d+ written|failed)"
+    $outcome = $null
+    while (-not $outcome -and (Get-Date) -lt $deadline) {
+        $outcome = Select-String -Path "$bin\ts2host.log" -Pattern $pattern -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if (-not $outcome) { Start-Sleep -Milliseconds 250 }
+    }
+    if ($outcome) { Write-Output "frame: $($outcome.Line)" }
+    else { Write-Output "frame: no outcome for '$label' within 15 s (see the host log's 'control: frameshot' lines)" }
+}
+
 # A failed run (a step throws, e.g. until: after the game faulted) keeps its host log and manifest as
 # local/saves/<stamp>-failed.*, since the next run overwrites the live log.
+$runStarted = Get-Date
+$savedSince = $null
+$stepMark = $null
 try {
 foreach ($step in $stepList) {
     $name, $arg = $step.Trim() -split ':', 2
     switch ($name) {
         'start' {
-            & "$PSScriptRoot\game.ps1" start -GameArgs '-w' -Quiet:$Quiet -Original:$Original -Reference:$Reference -Seed $Seed -Draws:$Draws -Coverage $Coverage -FrameClock:$FrameClock -DeviceLog $DeviceLog -Instance $Instance -NoDeploy:$NoDeploy
+            & "$PSScriptRoot\game.ps1" start @startArguments
             # [string]: Get-Content's string carries PSPath and friends, which ConvertTo-Json wrote into run.json.
             $deployedLine = Get-Deployed
             $manifest.deployed = if ($deployedLine) { [string]$deployedLine } else { $null }
@@ -142,26 +268,32 @@ foreach ($step in $stepList) {
             Add-Control 'quit'
             $scale = if ($env:TS2_SCENARIO_TIMEOUT_SCALE) { [double]$env:TS2_SCENARIO_TIMEOUT_SCALE } else { 1 }
             $deadline = (Get-Date).AddSeconds($scale * $(if ($arg) { [int]$arg } else { 120 }))
-            while (Get-InstanceProcess $Instance | Where-Object ProcessName -in 'Sims2EP9', 'ts2host') {
+            while (Get-RunProcess | Where-Object ProcessName -in $programs) {
                 if ((Get-Date) -gt $deadline) { throw "quit: the game did not exit within $(if ($arg) { $arg } else { 120 }) s" }
                 Start-Sleep -Milliseconds 250
             }
             Write-ExitLine
         }
         'wait'  { Start-Sleep ([int]$arg) }
-        'click' { $x, $y = $arg -split ','; & "$PSScriptRoot\click.ps1" -X ([int]$x) -Y ([int]$y) -Instance $Instance }
-        'key'   { & "$PSScriptRoot\click.ps1" -Key ([Convert]::ToInt32($arg, 16)) -Instance $Instance }
-        'type'  { & "$PSScriptRoot\click.ps1" -Text $arg -Instance $Instance }
-        'shot'  { & "$PSScriptRoot\screenshot.ps1" -Out "$local\screenshots\$tag-$(if ($arg) { $arg } else { 'shot' }).png" -Instance $Instance }
+        'click' { $x, $y = $arg -split ','; if ($Unmapped) { Add-Control "click $x $y" } else { & "$PSScriptRoot\click.ps1" -X ([int]$x) -Y ([int]$y) -Instance $Instance } }
+        'key'   { if ($Unmapped) { Add-Control "key $([Convert]::ToInt32($arg, 16))" } else { & "$PSScriptRoot\click.ps1" -Key ([Convert]::ToInt32($arg, 16)) -Instance $Instance } }
+        'type'  { if ($Unmapped) { Add-Control "type $arg" } else { & "$PSScriptRoot\click.ps1" -Text $arg -Instance $Instance } }
+        'shot'  { if ($Unmapped) { Invoke-FrameShot $(if ($arg) { $arg } else { 'shot' }) } else { & "$PSScriptRoot\screenshot.ps1" -Out "$local\screenshots\$tag-$(if ($arg) { $arg } else { 'shot' }).png" -Instance $Instance } }
+        'frame' { Invoke-FrameShot $(if ($arg) { $arg } else { 'frame' }) }
         'log'   { Get-Content "$bin\ts2host.log" -Tail 1 }
-        'ctl'   { Add-Control $arg }
+        'ctl'   { Add-Control $arg; $stepMark = Get-Date }
+        'press' {
+            $path, $limit = $arg -split ',', 2
+            Invoke-Press $path $(if ($limit) { [int]$limit } else { 60 })
+            $stepMark = Get-Date
+        }
         'cheat' { Add-Control "cheat $arg" }
         'snap'  {
             if (-not (Test-Path $saves)) { New-Item -ItemType Directory $saves | Out-Null }
             # The game's files can stay locked for a moment after a forced stop (smoke-f2daf79: the two Thumbnails
             # packages): wait for the instance's processes to be gone; snapstore retries locked files and prints errors.
             $deadline = (Get-Date).AddSeconds(30)
-            while ((Get-InstanceProcess $Instance | Where-Object ProcessName -in 'Sims2EP9', 'ts2host') -and (Get-Date) -lt $deadline) {
+            while ((Get-RunProcess | Where-Object ProcessName -in $programs) -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 250
             }
             # tools/snapstore.py: the files the run left as they were are hardlinks to a content-addressed store
@@ -212,8 +344,8 @@ foreach ($step in $stepList) {
             while (-not (Select-String -Path "$bin\ts2host.log" -Pattern $pattern -Quiet -ErrorAction SilentlyContinue)) {
                 if ((Get-Date) -gt $deadline) { throw "until: '$pattern' not seen in the host log" }
                 # A game that has exited will never log it: fail now rather than at the deadline (unless -Original,
-                # whose process also counts; Get-InstanceProcess finds both).
-                if (-not (Get-InstanceProcess $Instance)) {
+                # whose process also counts; Get-RunProcess finds both).
+                if (-not (Get-RunProcess)) {
                     Start-Sleep -Milliseconds 500
                     if (-not (Select-String -Path "$bin\ts2host.log" -Pattern $pattern -Quiet -ErrorAction SilentlyContinue)) {
                         throw "until: '$pattern' not seen and the game has exited"
@@ -221,27 +353,58 @@ foreach ($step in $stepList) {
                 }
                 Start-Sleep -Milliseconds 250
             }
+            $stepMark = Get-Date
+        }
+        'saved' {
+            # A finished save: a neighbourhood's <hood>_Neighborhood.package written since the last ctl: or until:
+            # step ended (or the last saved: step's last write, whichever is later), then no user-data file under Neighborhoods written for 3 s (the save writes the
+            # characters' packages, the neighbourhood's and NeighborhoodManager.package within ~2 s).
+            $scale = if ($env:TS2_SCENARIO_TIMEOUT_SCALE) { [double]$env:TS2_SCENARIO_TIMEOUT_SCALE } else { 1 }
+            $deadline = (Get-Date).AddSeconds($scale * $(if ($arg) { [int]$arg } else { 120 }))
+            if (-not $savedSince) { $savedSince = $runStarted }
+            if ($stepMark -and $stepMark -gt $savedSince) { $savedSince = $stepMark }
+            $hoods = "$live\Neighborhoods"
+            for (;;) {
+                $written = @(Get-ChildItem $hoods -Filter '*_Neighborhood.package' -Recurse -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -gt $savedSince })
+                if ($written.Count) {
+                    $newest = Get-ChildItem $hoods -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if (((Get-Date) - $newest.LastWriteTime).TotalSeconds -ge 3) {
+                        Write-Output "saved: $(($written | ForEach-Object Name) -join ', ') at $($written[0].LastWriteTime.ToString('HH:mm:ss')); last write $($newest.LastWriteTime.ToString('HH:mm:ss'))"
+                        $savedSince = $newest.LastWriteTime
+                        break
+                    }
+                }
+                if ((Get-Date) -gt $deadline) { throw "saved: no neighbourhood save finished within $(if ($arg) { $arg } else { 120 }) s" }
+                if (-not (Get-RunProcess)) { throw "saved: no neighbourhood save and the game has exited" }
+                Start-Sleep -Milliseconds 500
+            }
         }
         default { throw "unknown step '$step'" }
     }
 }
 if (-not $exitReported -and ($stepList | Where-Object { $_ -match '^(start|stop)\b' })) {
-    if (Get-InstanceProcess $Instance | Where-Object ProcessName -in 'Sims2EP9', 'ts2host') { Write-Output 'exit code: none yet, the game is still running' }
+    if (Get-RunProcess | Where-Object ProcessName -in $programs) { Write-Output 'exit code: none yet, the game is still running' }
     else { Write-ExitLine }
 }
+# Compares Documents\EA Games with the start's listing and throws when it changed.
+if ($Unmapped -and -not (Get-RunProcess)) { & "$PSScriptRoot\game.ps1" stop -Instance $Instance | Out-Null }
 } catch {
     if (-not (Test-Path $saves)) { New-Item -ItemType Directory $saves | Out-Null }
     # A game that ended by itself (a fault, a trap) has its exit code; one still running is killed below.
-    if (-not $exitReported -and -not (Get-InstanceProcess $Instance | Where-Object ProcessName -in 'Sims2EP9', 'ts2host')) { Write-ExitLine }
+    if (-not $exitReported -and -not (Get-RunProcess | Where-Object ProcessName -in $programs)) { Write-ExitLine }
     Copy-Item "$bin\ts2host.log" "$saves\$tag-failed.ts2host.log" -ErrorAction SilentlyContinue
     if ($DeviceLog) { Copy-Item "$bin\ts2devlog.txt" "$saves\$tag-failed.ts2devlog.txt" -ErrorAction SilentlyContinue }
     $manifest | ConvertTo-Json | Set-Content "$saves\$tag-failed.run.json" -Encoding utf8
     Write-Output "failed: $_ (host log kept as $saves\$tag-failed.ts2host.log)"
     # Don't leave the instance running: the next run would refuse to start.
-    try { & "$PSScriptRoot\game.ps1" stop -Instance $Instance | Out-Null } catch {}
+    # -Unmapped: stop is also what compares Documents\EA Games, so what it says belongs to the failure.
+    try { & "$PSScriptRoot\game.ps1" stop -Instance $Instance | Out-Null } catch { Write-Output "failed: game.ps1 stop: $_" }
+    if ($Unmapped) { Copy-Item "$bin\ts2documents-changed.txt" "$saves\$tag-failed.ts2documents-changed.txt" -ErrorAction SilentlyContinue }
     throw
 } finally {
-    if ($Instance -gt 0 -and $documentsBefore -ne (Get-DocumentsStamp)) {
-        Write-Output "WARNING: the Documents user-data folder changed during this instance run (another game running, or a path the instance doesn't redirect)"
+    try { Convert-Frames } catch { Write-Warning "frame: converting the captures failed: $($_.Exception.Message)" }
+    if ($null -ne $documentsBefore -and $documentsBefore -ne (Get-DocumentsStamp)) {
+        Write-Output "WARNING: the Documents user-data folder changed during this scenario run (another game running, or a path the instance didn't redirect)"
     }
 }

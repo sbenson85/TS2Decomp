@@ -5,8 +5,9 @@
 #include "gz/cIGZMessageTarget.h" // cGZMessage
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZMessageServer.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
+#include <algorithm>
 #include <new>
 
 namespace {
@@ -21,7 +22,7 @@ namespace gz {
 // ---- cGZRTDEntry ----
 
 // 0x970399
-cGZRTDEntry::cGZRTDEntry(uint32_t key) : mKind(0), mRefs(0), mKey(key) { mName.Construct(); }
+cGZRTDEntry::cGZRTDEntry(const void *key) : mKind(0), mRefs(0), mKey(key) { mName.Construct(); }
 
 // 0x9704f9: the name's destructor.
 cGZRTDEntry::~cGZRTDEntry() { mName.Destruct(); }
@@ -47,16 +48,16 @@ uint32_t cGZRTDEntry::Release()
 // ---- cGZRTDValueEntry ----
 
 // 0x9703bd
-cGZRTDValueEntry::cGZRTDValueEntry(uint32_t key, uint32_t value)
-    : cGZRTDEntry(0), mValueKey(key), mValue(value), mTexts(nullptr), mTextCount(0)
+cGZRTDValueEntry::cGZRTDValueEntry(const float *values, uint32_t count)
+    : cGZRTDEntry(nullptr), mValues(values), mValueCount(count), mTexts(nullptr), mTextCount(0)
 {
 }
 
 // 0x9703fc
-cGZRTDValueEntry::cGZRTDValueEntry(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count)
-    : cGZRTDEntry(0), mValueKey(key), mValue(value), mTexts(texts), mTextCount(count)
+cGZRTDValueEntry::cGZRTDValueEntry(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount)
+    : cGZRTDEntry(nullptr), mValues(values), mValueCount(count), mTexts(texts), mTextCount(textCount)
 {
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < textCount; ++i) {
         texts[i]->AddRef(); // ORIGINAL-BUG: never released
         cRZString *copy = static_cast<cRZString *>(::operator new(sizeof(cRZString), std::nothrow));
         // ORIGINAL-BUG: a failed allocation is used as the copy (AddRef on null).
@@ -70,6 +71,20 @@ cGZRTDValueEntry::cGZRTDValueEntry(uint32_t key, uint32_t value, cIGZString *con
 cGZRTDValueEntry::~cGZRTDValueEntry()
 {
     for (uint32_t i = 0; i < mTextCount; ++i) mCopies[i]->AsInterface()->Release();
+}
+
+// 0x970924
+bool cGZRTDValueEntry::KeepChangedValues()
+{
+    // DEVIATION(ub-fix): 0x970924 only reserves the room, and reads and writes the values past the vector's (empty) end.
+    bool changed = mKeptValues.size() != mValueCount;
+    if (changed) mKeptValues.resize(mValueCount);
+    for (uint32_t i = 0; i < mValueCount && !changed; ++i) {
+        const float difference = mValues[i] - mKeptValues[i];
+        changed = difference > 1.0f || difference < -1.0f;
+    }
+    if (changed) std::copy_n(mValues, mValueCount, mKeptValues.begin());
+    return changed;
 }
 
 } // namespace gz
@@ -104,8 +119,8 @@ ifaces::cIGZMessageServer *cGZRealtimeDebugDisplay::Server()
 {
     if (!mServer) {
         void *held = nullptr;
-        if (void *framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kMessageServerId, kMessageServerIid, &held);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(kMessageServerId, kMessageServerIid, &held);
         mServer = static_cast<cIGZUnknown *>(held);
         // ORIGINAL-BUG: no null test (a missing message server crashes here).
         mServer->AddRef();
@@ -198,7 +213,7 @@ uint8_t cGZRealtimeDebugDisplay::Hide()
 bool cGZRealtimeDebugDisplay::IsVisible() { return mVisible; }
 
 // 0x9706fc: a kind 0 entry with `key`. ORIGINAL-BUG (every add slot): a failed allocation is used as the entry.
-bool cGZRealtimeDebugDisplay::AddEntry0(uint32_t key)
+bool cGZRealtimeDebugDisplay::AddEntry0(const void *key)
 {
     cGZRTDEntry *entry = new (std::nothrow) cGZRTDEntry(key);
     entry->AddRef();
@@ -206,7 +221,7 @@ bool cGZRealtimeDebugDisplay::AddEntry0(uint32_t key)
 }
 
 // 0x970aae: the first kind 0 entry with `key` (at +8).
-bool cGZRealtimeDebugDisplay::RemoveEntry0(uint32_t key)
+bool cGZRealtimeDebugDisplay::RemoveEntry0(const void *key)
 {
     cGZRTDEntry *found = nullptr;
     for (cGZRTDEntry *entry : mEntries) {
@@ -218,59 +233,59 @@ bool cGZRealtimeDebugDisplay::RemoveEntry0(uint32_t key)
 }
 
 // 0x970669: a kind 1 entry with copies of the texts.
-bool cGZRealtimeDebugDisplay::AddTextEntry1(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count)
+bool cGZRealtimeDebugDisplay::AddTextEntry1(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount)
 {
-    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(key, value, texts, count);
+    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(values, count, texts, textCount);
     entry->AddRef();
     entry->mKind = 1;
     return Add(entry);
 }
 
 // 0x9705dc
-bool cGZRealtimeDebugDisplay::AddEntry1(uint32_t key, uint32_t value)
+bool cGZRealtimeDebugDisplay::AddEntry1(const float *values, uint32_t count)
 {
-    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(key, value);
+    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(values, count);
     entry->AddRef();
     entry->mKind = 1;
     return Add(entry);
 }
 
-// 0x9709fc: the first kind 1 entry with `key` (at +0x2c).
-bool cGZRealtimeDebugDisplay::RemoveEntry1(uint32_t key)
+// 0x9709fc: the first kind 1 entry over `values`.
+bool cGZRealtimeDebugDisplay::RemoveEntry1(const float *values)
 {
     cGZRTDEntry *found = nullptr;
     for (cGZRTDEntry *entry : mEntries) {
         if (found) break;
-        if (entry->mKind == 1 && static_cast<cGZRTDValueEntry *>(entry)->mValueKey == key) found = entry;
+        if (entry->mKind == 1 && static_cast<cGZRTDValueEntry *>(entry)->mValues == values) found = entry;
     }
     if (!found) return false;
     return Remove(found);
 }
 
 // 0x970818: as AddTextEntry1, but the kind is left 0 (so only RemoveEntry0 with key 0 finds it).
-bool cGZRealtimeDebugDisplay::AddTextEntry0(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count)
+bool cGZRealtimeDebugDisplay::AddTextEntry0(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount)
 {
-    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(key, value, texts, count);
+    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(values, count, texts, textCount);
     entry->AddRef();
     return Add(entry);
 }
 
 // 0x97078b
-bool cGZRealtimeDebugDisplay::AddEntry2(uint32_t key, uint32_t value)
+bool cGZRealtimeDebugDisplay::AddEntry2(const float *values, uint32_t count)
 {
-    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(key, value);
+    cGZRTDValueEntry *entry = new (std::nothrow) cGZRTDValueEntry(values, count);
     entry->AddRef();
     entry->mKind = 2;
     return Add(entry);
 }
 
-// 0x970b60: the first kind 2 entry with `key` (at +0x2c).
-bool cGZRealtimeDebugDisplay::RemoveEntry2(uint32_t key)
+// 0x970b60: the first kind 2 entry over `values`.
+bool cGZRealtimeDebugDisplay::RemoveEntry2(const float *values)
 {
     cGZRTDEntry *found = nullptr;
     for (cGZRTDEntry *entry : mEntries) {
         if (found) break;
-        if (entry->mKind == 2 && static_cast<cGZRTDValueEntry *>(entry)->mValueKey == key) found = entry;
+        if (entry->mKind == 2 && static_cast<cGZRTDValueEntry *>(entry)->mValues == values) found = entry;
     }
     if (!found) return false;
     return Remove(found);

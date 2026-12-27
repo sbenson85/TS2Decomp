@@ -8,7 +8,9 @@
 #include "difftest.h"
 #include "heap_poison.h"
 #include "ts/cTSNeighborhood.h"
+#include "ts/cTSNeighborhoodConstants.h"
 #include "ts_neighborhood_shape.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 #include <intrin.h>
@@ -355,7 +357,7 @@ void Build(difftest::Context &ctx, bool original, uint32_t seed, uint32_t fill)
     if (fill & fOwners) {
         n->mSecondOwner = &w.objs[35]; ++w.objs[35].refs;
         n->mOwner = &w.objs[34]; ++w.objs[34].refs;
-        n->mField_A4 = &w.objs[34]; ++w.objs[34].refs;
+        n->mStringTable = &w.objs[34]; ++w.objs[34].refs;
     }
     if (fill & fTexts) {
         auto it = n->mTexts.emplace().first;
@@ -428,8 +430,8 @@ void Capture(Blob &b, bool objectAlive = true)
 bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    size_t at = 0;
-    while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+    // The name's vtable word is a pair: the game's cRZString table there, ours here.
+    const size_t at = vtpair::FirstDiff(a, b);
     if (at == a.size() && at == b.size()) return true;
     ctx.Fail("%s seed %u differs at word %zu (original %x, replacement %x; sizes %zu/%zu)", what, seed, at,
         at < a.size() ? a[at] : 0xdeadbeef, at < b.size() ? b[at] : 0xdeadbeef, a.size(), b.size());
@@ -525,7 +527,7 @@ DIFF_TEST(Neighborhood_Construct, 0x471d90)
             ids[0] = words[0xb4 / 4]; ids[1] = words[0xb4 / 4 + 1];
             for (unsigned off : {0x5c, 0x64, 0x70, 0x78, 0x80, 0x88, 0xa8, 0xb4}) words[off / 4] = 0;
         }
-        if (std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) != 0) ctx.Fail("construct seed %u bytes differ", seed);
+        if (!vtpair::SameBytes(a.bytes, b.bytes, sizeof(a.bytes))) ctx.Fail("construct seed %u bytes differ", seed);
         if (std::memcmp(a.before, b.before, 16) != 0 || std::memcmp(a.after, b.after, 16) != 0) ctx.Fail("construct seed %u guards", seed);
         // Free the nodes (the set's three nodes included) with the replacement's destructor on both objects.
         // (the pointers were zeroed above: rebuild a throwaway object instead of destroying these)
@@ -548,7 +550,7 @@ DIFF_TEST(Neighborhood_Create, 0x473b80)
         if (HeapSize(GetProcessHeap(), 0, a) < 0xcc || HeapSize(GetProcessHeap(), 0, b) < 0xcc) ctx.Fail("create block too small");
         if (a->mServiceIds.size() != 3 || b->mServiceIds.size() != 3 || a->mFlags != 1 || b->mFlags != 1 || a->mWidth != 0x80 || b->mWidth != 0x80)
             ctx.Fail("create fields");
-        if (std::memcmp(&a->mName, &b->mName, sizeof(cRZString)) != 0) ctx.Fail("create name bytes");
+        if (!vtpair::SameBytes(&a->mName, &b->mName, sizeof(cRZString))) ctx.Fail("create name bytes");
         uint32_t wordsA[0xcc / 4], wordsB[0xcc / 4];
         std::memcpy(wordsA, a, sizeof(wordsA));
         std::memcpy(wordsB, b, sizeof(wordsB));
@@ -556,7 +558,7 @@ DIFF_TEST(Neighborhood_Create, 0x473b80)
         nbshape::Norm(reinterpret_cast<uint8_t *>(wordsB));
         for (unsigned off : {0x5c, 0x64, 0x70, 0x78, 0x80, 0x88, 0xa8, 0xb4}) wordsA[off / 4] = wordsB[off / 4] = 0;
         for (unsigned k = 0; k < 0xcc / 4; ++k)
-            if (wordsA[k] != wordsB[k]) {
+            if (!vtpair::Same(wordsA[k], wordsB[k])) {
                 ctx.Fail("create %u: word +0x%x differs (original %08x, ours %08x)", i, k * 4, wordsA[k], wordsB[k]);
                 break;
             }
@@ -879,7 +881,7 @@ DIFF_TEST(Neighborhood_CollectLotsOverlapping, 0x475100)
     Globals globals(ctx);
     for (uint32_t seed = 0; seed < 150; ++seed) {
         Pair(ctx, "CollectLotsOverlapping", seed, fLots, [&](bool original) {
-            using Fn = void(__thiscall *)(Nb *, const int32_t *, std::vector<void *> *);
+            using Fn = void(__thiscall *)(Nb *, const int32_t *, LotRecordVector *); // the service-allocated vector (same layout)
             uint32_t sum = 0;
             std::mt19937 q(seed + 1);
             for (int i = 0; i < 6; ++i) {
@@ -888,7 +890,7 @@ DIFF_TEST(Neighborhood_CollectLotsOverlapping, 0x475100)
                 rect[3] = rect[1] + int32_t(q() % 10);
                 std::vector<void *> out;
                 out.reserve(64); out.push_back(&gW.objs[0]); // cleared first; room for every record, so neither side reallocates (the test heap vs the game CRT)
-                nbshape::Call<Fn>(ctx, original, N(), 0, 0x475100, NB_ADAPTER(CollectLotsOverlapping), rect, &out);
+                nbshape::Call<Fn>(ctx, original, N(), 0, 0x475100, NB_ADAPTER(CollectLotsOverlapping), rect, reinterpret_cast<LotRecordVector *>(&out));
                 sum = sum * 131 + uint32_t(out.size());
                 for (void *p : out) sum = sum * 131 + uint32_t(reinterpret_cast<uintptr_t>(p));
             }
@@ -897,9 +899,32 @@ DIFF_TEST(Neighborhood_CollectLotsOverlapping, 0x475100)
     }
 }
 
+// The three tuning values (zero until the game reads its constants) told apart for a test, and put back after it.
+struct TuningValues {
+    const float lotSize = ts_neighborhood_constants::LotSizeWeight();
+    const float yard = ts_neighborhood_constants::YardScoreMultiplier();
+    const int32_t fill = ts_neighborhood_constants::LayoutHistoryFillValue();
+
+    TuningValues()
+    {
+        ts_neighborhood_constants::LotSizeWeight() = 3.0f;
+        ts_neighborhood_constants::YardScoreMultiplier() = 0.33f;
+        ts_neighborhood_constants::LayoutHistoryFillValue() = 200;
+    }
+    TuningValues(const TuningValues &) = delete;
+    TuningValues &operator=(const TuningValues &) = delete;
+    ~TuningValues()
+    {
+        ts_neighborhood_constants::LotSizeWeight() = lotSize;
+        ts_neighborhood_constants::YardScoreMultiplier() = yard;
+        ts_neighborhood_constants::LayoutHistoryFillValue() = fill;
+    }
+};
+
 DIFF_TEST(Neighborhood_Constants, 0x475c60)
 {
     Globals globals(ctx);
+    const TuningValues values;
     ++ctx.cases;
     using WordFn = uint32_t(__thiscall *)(Nb *);
     using FloatFn = float(__thiscall *)(Nb *);
@@ -911,7 +936,7 @@ DIFF_TEST(Neighborhood_Constants, 0x475c60)
     const float a = ORIG(FloatFn, 0x475c70)(nullptr), b = ORIG(FloatFn, 0x475c80)(nullptr), ten = ORIG(FloatFn, 0x47a4a0)(nullptr);
     if (a != reinterpret_cast<FloatFn>(ours[34])(nullptr) || a != A::GetGlobalFloatA(nullptr, nullptr)) ctx.Fail("GetGlobalFloatA");
     if (b != reinterpret_cast<FloatFn>(ours[33])(nullptr) || b != A::GetGlobalFloatB(nullptr, nullptr)) ctx.Fail("GetGlobalFloatB");
-    if (ten != reinterpret_cast<FloatFn>(ours[50])(nullptr) || ten != A::GetTen(nullptr, nullptr)) ctx.Fail("GetTen");
+    if (ten != reinterpret_cast<FloatFn>(ours[50])(nullptr) || ten != A::GetTerrainCellSize(nullptr, nullptr)) ctx.Fail("GetTen");
 }
 
 DIFF_TEST(Neighborhood_PersistFace, 0x4749d0)

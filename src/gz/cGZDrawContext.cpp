@@ -7,7 +7,7 @@
 #include "gz/cGZRect.h" // GZRectIntersect
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 namespace {
 
@@ -22,10 +22,10 @@ cGZDrawContext::cGZDrawContext()
 {
     // The origin, the clips, the clip flag, the bounds, the texture fields and the state's pad byte are left as they
     // were: the original's constructor does not write them (the pad byte is copied into mSent along with the state).
-    mState.byte0 = 0;
-    mState.byte1 = 0;
-    mState.byte2 = 0;
-    mState.word = 0;
+    mState.antialias = 0;
+    mState.modulate = 0;
+    mState.premultiplied = 0;
+    mState.blendMode = 0;
     mState.lineWidth = 1.0f;
     mState.lineWidthRounded = 1;
     mBatchDepth = 0;
@@ -115,10 +115,10 @@ void cGZDrawContext::PopState()
 {
     if (mStates.empty()) return;
     const State saved = mStates.back();
-    vf25(saved.byte0);
-    vf24(saved.byte1);
-    vf22(saved.word);
-    vf23(saved.byte2);
+    SetAntialias(saved.antialias);
+    SetTextureModulate(saved.modulate);
+    SetBlendMode(saved.blendMode);
+    SetPremultipliedAlpha(saved.premultiplied);
     SetLineWidth(saved.lineWidth);
     mStates.pop_back();
 }
@@ -170,8 +170,8 @@ void cGZDrawContext::SetTarget(cIGZBuffer *target)
 
     // The draw system makes the engine. Its absence is not checked: the original then calls through null.
     RZAutoRef system{nullptr};
-    if (void *const framework = GetServiceObject())
-        static_cast<ifaces::cIGZFrameWork *>(framework)->GetSystemService(cIGZDrawSystem::kServiceId,
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(cIGZDrawSystem::kServiceId,
                                                                           cIGZDrawSystem::kIid, &system.mObject);
     cIGZDrawSystem *const drawSystem = static_cast<cIGZDrawSystem *>(system.mObject);
     if (cIGZDrawContextEngine *const old = mEngine.p) {
@@ -184,10 +184,10 @@ void cGZDrawContext::SetTarget(cIGZBuffer *target)
     mEngine.p->SetTarget(target);
     mEngine.p->SetClip(&mClip);
     mEngine.p->SetColors(0, 4, mColors);
-    mEngine.p->vf8(mSent.word);
-    mEngine.p->vf9(mSent.byte2);
-    mEngine.p->vf10(mSent.byte1);
-    mEngine.p->vf11(mSent.byte0);
+    mEngine.p->SetBlendMode(mSent.blendMode);
+    mEngine.p->SetPremultipliedAlpha(mSent.premultiplied);
+    mEngine.p->SetTextureModulate(mSent.modulate);
+    mEngine.p->SetAntialias(mSent.antialias);
     mEngine.p->SetLineWidth(mSent.lineWidth);
     mStateDirty = false;
     cGZRect textureArea;
@@ -205,10 +205,10 @@ cIGZDrawContextEngine *cGZDrawContext::GetEngine() { return mEngine.p; }
 
 void cGZDrawContext::ResetState()
 {
-    vf22(0);
-    vf23(0);
-    vf24(0);
-    vf25(0);
+    SetBlendMode(kBlendNone);
+    SetPremultipliedAlpha(0);
+    SetTextureModulate(0);
+    SetAntialias(0);
     SetLineWidth(1.0f);
     ClearTexture();
     ClearTextureClip();
@@ -223,27 +223,27 @@ void cGZDrawContext::SetColorAt(uint32_t index, uint32_t argb)
 
 void cGZDrawContext::SetColor(uint32_t argb) { SetColorAt(0, argb); }
 
-void cGZDrawContext::vf22(uint32_t value)
+void cGZDrawContext::SetBlendMode(uint32_t mode)
 {
-    mState.word = value;
+    mState.blendMode = mode;
     mStateDirty = true;
 }
 
-void cGZDrawContext::vf23(uint8_t value)
+void cGZDrawContext::SetPremultipliedAlpha(uint8_t on)
 {
-    mState.byte2 = value;
+    mState.premultiplied = on;
     mStateDirty = true;
 }
 
-void cGZDrawContext::vf24(uint8_t value)
+void cGZDrawContext::SetTextureModulate(uint8_t on)
 {
-    mState.byte1 = value;
+    mState.modulate = on;
     mStateDirty = true;
 }
 
-void cGZDrawContext::vf25(uint8_t value)
+void cGZDrawContext::SetAntialias(uint8_t on)
 {
-    mState.byte0 = value;
+    mState.antialias = on;
     mStateDirty = true;
 }
 
@@ -328,17 +328,19 @@ void cGZDrawContext::FillRect(const cGZRect *rect)
     DrawPrimitives(3, points, 2);
 }
 
-void cGZDrawContext::vf37(int32_t left, int32_t top, int32_t right, int32_t bottom)
+void cGZDrawContext::FillEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
     const float points[4] = {static_cast<float>(left), static_cast<float>(top), static_cast<float>(right),
                              static_cast<float>(bottom)};
     DrawPrimitives(5, points, 2);
 }
 
-void cGZDrawContext::vf38(int32_t left, int32_t top, int32_t right, int32_t bottom)
+void cGZDrawContext::DrawEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
     const float points[4] = {static_cast<float>(left), static_cast<float>(top), static_cast<float>(right),
                              static_cast<float>(bottom)};
+    // ORIGINAL-BUG: 0x8bbc40 passes the filled kind 5, as FillEllipse does, not the outline kind 4 its place beside it
+    // suggests; outlines are only reached through DrawPrimitives.
     DrawPrimitives(5, points, 2);
 }
 
@@ -365,20 +367,20 @@ void cGZDrawContext::DrawTextureClipped(cIGZUnknown *texture, const cGZRect *cli
     ClearTexture();
 }
 
-void cGZDrawContext::vf41() { mEngine.p->vf17(); }
+void cGZDrawContext::Flush() { mEngine.p->Flush(); }
 
 bool cGZDrawContext::InBatch() { return mBatchDepth > 0; }
 
 void cGZDrawContext::BeginBatch()
 {
     ++mBatchDepth;
-    mEngine.p->vf17();
-    mEngine.p->vf18();
+    mEngine.p->Flush();
+    mEngine.p->BeginBatch();
 }
 
 void cGZDrawContext::EndBatch()
 {
-    if (mBatchDepth != 0 && --mBatchDepth == 0) mEngine.p->vf19();
+    if (mBatchDepth != 0 && --mBatchDepth == 0) mEngine.p->EndBatch();
 }
 
 void cGZDrawContext::DrawPrimitives(uint32_t kind, const float *points, int32_t count)
@@ -410,21 +412,21 @@ void cGZDrawContext::FlushState()
     if (!mEngine.p) return;
     if (mStateDirty) {
         mStateDirty = false;
-        if (mSent.word != mState.word) {
-            mSent.word = mState.word;
-            mEngine.p->vf8(mState.word);
+        if (mSent.blendMode != mState.blendMode) {
+            mSent.blendMode = mState.blendMode;
+            mEngine.p->SetBlendMode(mState.blendMode);
         }
-        if (mSent.byte2 != mState.byte2) {
-            mSent.byte2 = mState.byte2;
-            mEngine.p->vf9(mState.byte2);
+        if (mSent.premultiplied != mState.premultiplied) {
+            mSent.premultiplied = mState.premultiplied;
+            mEngine.p->SetPremultipliedAlpha(mState.premultiplied);
         }
-        if (mSent.byte1 != mState.byte1) {
-            mSent.byte1 = mState.byte1;
-            mEngine.p->vf10(mState.byte1);
+        if (mSent.modulate != mState.modulate) {
+            mSent.modulate = mState.modulate;
+            mEngine.p->SetTextureModulate(mState.modulate);
         }
-        if (mSent.byte0 != mState.byte0) {
-            mSent.byte0 = mState.byte0;
-            mEngine.p->vf11(mState.byte0);
+        if (mSent.antialias != mState.antialias) {
+            mSent.antialias = mState.antialias;
+            mEngine.p->SetAntialias(mState.antialias);
         }
         const float width = mState.lineWidth;
         if (mSent.lineWidth != width) { // NaN differs from everything, -0 equals 0

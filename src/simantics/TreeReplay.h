@@ -41,7 +41,9 @@ static_assert(offsetof(TreeReplayRow, mTemps) == 0x10, "TreeReplayRow layout");
 struct TreeReplayNode : StdHashNode {
     TreeReplayKey mKey;                // +0x08
     std::vector<TreeReplayRow> mRows;  // +0x10
-    uint32_t mUnused1c;                // +0x1c never written
+    // UNKNOWN: neither 0x575280 nor 0x576e70 writes or reads it (the node is allocated with 0x20 bytes, so probably only
+    // the alignment of its 8-byte key).
+    uint32_t mUnidentified1c;          // +0x1c
 
     static constexpr uint32_t kSize = 0x20;
 };
@@ -81,11 +83,13 @@ public:
         uint8_t mInserted;
     };
 
-    // Builds the empty table: the sentinel node pointing at itself, eight buckets (sixteen vector entries) all at the
+    // Builds the empty table: the sentinel node pointing at itself, eight buckets, both ends of each at the
     // sentinel (part of the cTSTreeSim constructor, 0x5755e0).
-    void Construct();
-    // The destructor (0x5757a0): frees the bucket storage, then the nodes and the sentinel (FreeNodes).
-    void Destroy();
+    TreeReplayMap();
+    // 0x5757a0: frees the bucket storage, then the nodes and the sentinel (FreeNodes).
+    ~TreeReplayMap();
+    TreeReplayMap(const TreeReplayMap &) = delete;
+    TreeReplayMap &operator=(const TreeReplayMap &) = delete;
     // Empties the table, keeping the sentinel and the bucket vector (0x5787b0; cTSTreeSim slot 32).
     void Clear();
     // The node recorded for a key, or null.
@@ -99,14 +103,11 @@ public:
 
     float mMaxLoadFactor;                     // +0x00 1.0: more elements per bucket than this triggers a rehash
     TreeReplayList mList;                     // +0x04 the nodes
-    std::vector<TreeReplayNode *> mBuckets;  // +0x0c two entries per bucket: first, last
+    std::vector<TreeReplayBucket> mBuckets;   // +0x0c at least mBucketCount of them
     uint32_t mMask;                           // +0x18 bucket count - 1
     uint32_t mBucketCount;                    // +0x1c a power of two
 
-    TreeReplayBucket *BucketFor(uint32_t hash)
-    {
-        return reinterpret_cast<TreeReplayBucket *>(mBuckets.data()) + (hash & mMask);
-    }
+    TreeReplayBucket *BucketFor(uint32_t hash) { return &mBuckets[hash & mMask]; }
 
 private:
     StdHashTable *AsHashTable() { return reinterpret_cast<StdHashTable *>(this); }

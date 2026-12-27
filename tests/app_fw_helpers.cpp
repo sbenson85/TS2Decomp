@@ -8,6 +8,7 @@
 // log. Compared: the result (al / eax) and the log of every call with its arguments.
 #define NOMINMAX
 #include "app/AppInit.h"
+#include "ts/TSNeighborhoodPaths.h"
 #include "app/ExceptionReporter.h"
 #include "app/ReportFinish.h"
 #include "app/WinMain.h"
@@ -15,8 +16,10 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
+#include "gz/cGZAny.h"
 #include "gz/cIGZString.h"
 #include "rz/DirectoryScan.h"
+#include "rz/RZWildcard.h"
 #include "rz/RZTextConvert.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters2.h"
@@ -69,7 +72,7 @@ constexpr uint32_t kAddExtraData = 0x1bac12;
 constexpr uint32_t kVersionConstruct = 0x1c98d6;
 constexpr uint32_t kVersionDestruct = 0x1c9901;
 constexpr uint32_t kVersionHostName = 0x1c99d2;
-constexpr uint32_t kGetCachedSlot23 = 0x20dde0;
+constexpr uint32_t kGetGameStateController = 0x20dde0;
 constexpr uint32_t kGetCachedSingleton = 0x20ddfb;
 constexpr uint32_t kNeighborhoodDirectory = 0xc0b314;
 constexpr uint32_t kWildcardMatch = 0x9cce18;
@@ -638,7 +641,7 @@ intptr_t __cdecl FakeSpawn(const char *path, const char *const *argv)
 
 DIFF_TEST(cTSAppFW_LaunchExceptionUploader, kLaunchUploader)
 {
-    shape::StandIn option{kCommonImplSlot4, &appinit::CommonImplSlot4, &FakeOption};
+    shape::StandIn option{kCommonImplSlot4, &appinit::GetAppOptionText, &FakeOption};
     shape::StandIn exists{kPathExists, &cRZFile::PathExists, &FakePathExists};
     shape::StandIn convert{kConvertStringToString, &RZText::ConvertStringToString, &FakeConvert};
     shape::StandIn spawn{kSpawnAndWait, &appfw::SpawnAndWait, &FakeSpawn};
@@ -863,9 +866,9 @@ DIFF_TEST(cTSAppFW_AddCrashData, kAddCrashData)
     shape::StandIn extra{kAddExtraData, &appbase::ExceptionReporterObject::AddExtraData, &FakeAddExtraData};
     shape::StandIn versionConstruct{kVersionConstruct, &appbase::cRZVersion::Construct, &FakeVersionConstruct};
     shape::StandIn versionDestruct{kVersionDestruct, &appbase::cRZVersion::Destruct, &FakeVersionDestruct};
-    shape::CodePatch hostName{kVersionHostName, reinterpret_cast<const void *>(&FakeHostName)};
+    shape::StandIn hostName{kVersionHostName, &appbase::cRZVersion::GetHostName, &FakeHostName};
     shape::StandIn usage{kPagefileUsage, &appfw::ProcessPagefileUsage, &FakeUsage};
-    shape::StandIn gameState{kGetCachedSlot23, &GetCachedSlot23, &FakeGameState};
+    shape::StandIn gameState{kGetGameStateController, &GetGameStateController, &FakeGameState};
     using Fn = void(__thiscall *)(void *);
     auto original = ctx.Original<Fn>(kAddCrashData);
     auto ours = reinterpret_cast<Fn>(shape::CodeOf(&ts::cTSAppFW::AddCrashData));
@@ -915,10 +918,15 @@ UnlockScript gUnlock;
 
 Fake gSettings("settings"), gCommandLine("commandLine"), gGlobals("globals"), gPackages("packages");
 
+const void *gAnyBoolGameVt = nullptr;
+const void *gAnyBoolOwnVt = nullptr;
+
 uint32_t __fastcall SettingsGet(void *self, void *, const void *name, void *value)
 {
-    const uint32_t vt = *static_cast<const uint32_t *>(value);
-    Log(Fmt("%s.get(name, value vt %x, byte %x)", NameOf(self), vt, static_cast<const uint8_t *>(value)[4]));
+    const void *const vt = *static_cast<const void *const *>(value);
+    // Collapse the game's and our own AnyBoolean vtable pointers: the standalone object carries OwnVTable().
+    const char *vtName = vt == gAnyBoolGameVt || vt == gAnyBoolOwnVt ? "AnyBoolean" : "other";
+    Log(Fmt("%s.get(name, value vt %s, byte %x)", NameOf(self), vtName, static_cast<const uint8_t *>(value)[4]));
     if (gUnlock.settingFound) static_cast<uint8_t *>(value)[4] = gUnlock.settingValue;
     (void)name;
     return Al(gUnlock.settingFound);
@@ -1048,15 +1056,17 @@ DIFF_TEST(cTSAppFW_UnlockNeighborhoodFiles, kUnlockNeighborhood)
     gAllocator.Set(4, &AllocatorFree);
     adt::GlobalOverride<uint32_t> allocator(ctx, 0x10c95d4, Address(&gAllocator));
     adt::GlobalOverride<int32_t> allocatorGuard(ctx, 0x10c95d8, INT32_MIN);
-    shape::StandIn globals{kGetCachedSingleton, &GetCachedSingleton, &FakeGlobals};
-    shape::StandIn option{kCommonImplSlot4, &appinit::CommonImplSlot4, &FakeOption};
-    shape::CodePatch hoodDirectory{kNeighborhoodDirectory, reinterpret_cast<const void *>(&FakeNeighborhoodDirectory)};
-    shape::CodePatch wildcard{kWildcardMatch, reinterpret_cast<const void *>(&FakeWildcardMatch)};
+    shape::StandIn globals{kGetCachedSingleton, &TSGlobals, &FakeGlobals};
+    shape::StandIn option{kCommonImplSlot4, &appinit::GetAppOptionText, &FakeOption};
+    shape::StandIn hoodDirectory{kNeighborhoodDirectory, &BuildNeighborhoodPath, &FakeNeighborhoodDirectory};
+    shape::StandIn wildcard{kWildcardMatch, &RZWildcard::MatchCaseString, &FakeWildcardMatch};
     shape::StandIn scanConstruct{kScanConstruct, &DirectoryScanAdapters::Construct, &FakeScanConstruct};
     shape::StandIn scanDestruct{kScanDestruct, &DirectoryScanAdapters::Destruct, &FakeScanDestruct};
     shape::StandIn entryAt{kScanEntryAt, &DirectoryScanAdapters::EntryAt, &FakeEntryAt};
     shape::StandIn fullPath{kEntryFullPath, &DirectoryScanAdapters::FullPath, &FakeFullPath};
     gLogsDirectory = "C:/Users/sim/";
+    gAnyBoolGameVt = ctx.image.At<const void>(gz::AnyBoolean::kGameVTable);
+    gAnyBoolOwnVt = gz::AnyBoolean::OwnVTable();
     using Fn = void(__thiscall *)(void *, void *);
     auto original = ctx.Original<Fn>(kUnlockNeighborhood);
     auto ours = reinterpret_cast<Fn>(shape::CodeOf(&ts::cTSAppFW::UnlockNeighborhoodFiles));

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 
+class cIGZOStream;
 class cIGZString;
 
 // cTSTreeTableEntry: one interaction of an interaction table (a TTAB row; the table is cTSTreeTable): its action and check
@@ -15,8 +16,8 @@ class cIGZString;
 // cIGZUnknown, all at +0 (one vtable, 0xdc4440, 99 slots). 0x7c bytes. RVAs 1.18.0.187.
 //
 // Standalone shape (docs/standalone-shape.md, lane GN): a real C++ class; the compiler emits its vtable. Creation: the
-// constructor 0x430f60 (called by the table's slot 15 0x431410 and Read 0x433b10, both game code: reached through the
-// Construct hook, a placement new) and the copy constructor 0x430d20 (called only by Write, ours). The game's vtable is
+// constructor 0x430f60 (called only by the table's slot 15 0x431410 and Read 0x433b10, ours: cTSTreeTable; the Construct
+// hook is a placement new) and the copy constructor 0x430d20 (called only by Write, ours). The game's vtable is
 // referenced only by those two and the destructor 0x4310e0. The RVA hooks on the old slot functions are adapters
 // (cTSTreeTableEntryAdapters) for objects built while the Construct hook is off.
 //
@@ -169,7 +170,7 @@ public:
     virtual bool GetName(cIGZString *out) = 0;                      // 89
     virtual cRZString *GetNameString() = 0;                         // 90
     virtual cIGZString *SetName(const cIGZString &name) = 0;        // 91: the name's slot 16 (operator=)
-    virtual void DumpText(void *stream, uint32_t unused) = 0;       // 92: tab-separated debug text (ret 8: the second dword is never read)
+    virtual uint32_t DumpText(cIGZOStream *stream, uint32_t row) = 0; // 92: tab-separated debug text from line `row`; the next free line (0x431fd0's next `row`)
     virtual void Trim() = 0;                                        // 93: drops trailing empty ads
     virtual bool GetAffectsOwnership() = 0;                         // 94: bit 18
     virtual void SetAffectsOwnership(bool on) = 0;                  // 95
@@ -185,7 +186,7 @@ public:
     static constexpr uint32_t kInterfaceId = 0xfb5a203a;  // cITSTreeTableEntry
     static constexpr uint32_t kClassId = 0x1b5a2044;      // the implementation (CopyFrom's fast path asks for it)
     static constexpr uint32_t kSerializableId = 0xe4fda3d4;
-    static constexpr uint32_t kMotiveTable = 0xdc4314;    // 12-byte rows by ad type: {person data index, inverted, ?}
+    static constexpr uint32_t kMotiveTable = 0xdc4314;    // the original's motive table, now only read by the test
     static constexpr size_t kSize = 0x7c;
 
     cTSTreeTableEntry();                                  // 0x430f60
@@ -288,7 +289,7 @@ public:
     bool GetName(cIGZString *out) override;
     cRZString *GetNameString() override;
     cIGZString *SetName(const cIGZString &name) override;
-    void DumpText(void *stream, uint32_t unused) override;
+    uint32_t DumpText(cIGZOStream *stream, uint32_t row) override;
     void Trim() override;
     bool GetAffectsOwnership() override;
     void SetAffectsOwnership(bool on) override;
@@ -349,6 +350,7 @@ struct cTSTreeTableEntryAdapters {
     static uint32_t __fastcall Release(Self *self, void *);
     static bool __fastcall Write(Self *self, void *, ifaces::cIGZOStream *stream);
     static bool __fastcall Read(Self *self, void *, ifaces::cIGZIStream *stream);
+    static uint32_t __fastcall DumpText(Self *self, void *, cIGZOStream *stream, uint32_t row);
     static bool __fastcall ResetToDefaults(Self *self, void *, uint32_t unused);
     static void __fastcall CopyFrom(Self *self, void *, cITSTreeTableEntry *other);
     static bool __fastcall HasFlags(Self *self, void *, uint32_t mask);

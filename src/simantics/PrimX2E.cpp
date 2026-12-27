@@ -1,387 +1,272 @@
-#include "simantics/SnapReport.h"
-#include "simantics/SimGeometry.h"
-#include "game/game.h"
-#include "game/vtable.h"
-#include "ifaces/cTSObject.h"
-#include "game/original.h"
-#include "rz/RZAutoRef.h"
 #include "simantics/PrimXCommon.h"
 
-#include <emmintrin.h>
-#include <xmmintrin.h>
+#include "compgeom/CompGeom.h"
+#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscFrame.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/ObjectModule.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cITSRoutingSlot.h"
+#include "ifaces/cITSSlot.h"
+#include "ifaces/cTSInteraction.h"
+#include "ifaces/cTSObject.h"
+#include "rz/RZAutoRef.h"
+#include "simantics/PrimSpatialHelpers.h"
+#include "simantics/SimGeometry.h"
+#include "simantics/SnapReport.h"
+#include "ts/cTSRoutingObjectAggregate.h"
+#include "world/SnapState.h"
+#include "world/WorldTileMath.h"
+
+#include <vector>
 
 using namespace primX;
 
 // SimAntics opcode 0x2e, Snap (0x5a5210).
 //
-// Moves (snaps) the object onto a target: a place beside, on a slot of, or on an object in the stack object's lot
-// position. The target is worked out as a fixed-point tile position (16.16 x/y), a level, an optional object, a slot
-// index and a rotation, then the worker 0x5a6780 does the placing and reports through a "snap state" (0x20 bytes of
-// containers, 0x7f02f0 / 0x7f04e0) and an error report. The error branch only builds debug text (dropped) and stores
-// the error code into the object's data word 0x34 (slot 14).
+// Moves (snaps) the object onto a target: the stack object itself, the tile in front of it, or one of its routing slots.
+// The target is worked out as a fixed-point tile position (16.16 x/y), a level, an optional object to be put into, a slot
+// index and a rotation; then the worker SnapTo (0x5a6780) does the placing and reports what was in the way through a snap
+// state. A failed snap leaves its reason in the object's attribute 0x34. The original also formats that reason as text when
+// the globals' slot 31 says so, and then drops the text: only pure reads go into it, so it is left out here.
 
 namespace {
 
-struct Vec3 {
-    float x, y, z;
-};
-struct Quat {
-    float x, y, z, w;
-};
-// A fixed-point position: two 16.16 coordinates (x at +0, y at +4).
-struct Pair {
-    int32_t x, y;
+using nGZCompGeom::Vec3;
+using RoutingSlotList = std::vector<ifaces::cITSRoutingSlot *>;
+
+constexpr uint32_t kAttributeRotation = 1;
+constexpr uint32_t kAttributeSnapFailure = 0x34; // 0 none, 1 the Sim in the way was asked to move, 2 another room, else code + 2
+constexpr uint32_t kFailureAskedToMove = 1;
+constexpr uint32_t kFailureOutcome = 2;
+constexpr int32_t kFailureCodeBase = 2;
+constexpr uint32_t kIidPerson = 0x5a69d3d5;
+constexpr uint32_t kClassRoutingAggregate = 0xbc66baec;
+constexpr uint32_t kIidRoutingAggregate = 0x3c66baf1;
+constexpr uint32_t kSlotHasCatalogNames = 0x20000; // cITSSlot::GetFlags
+constexpr int32_t kReportObjectInTheWay = 0xc;
+constexpr int32_t kObjectKindPerson = 2;
+
+enum SnapMode : int16_t {
+    kSnapToFrameSlot = 0, // the routing slot named by one of the frame's values
+    kSnapOntoObject = 1,
+    kSnapInFront = 2, // one tile from the stack object, the way it faces
+    kSnapToSlot = 3,  // a routing slot by number
+    kSnapToModuleSlot = 4, // an entry of the routing slot list of the stack object's module
 };
 
-// The snap state (0x7f02f0 constructs it, 0x7f04e0 destroys it): four containers, 0x20 bytes.
-struct SnapState {
-    alignas(4) uint8_t mBytes[0x20];
-    SnapState() { OriginalFunction<void *(__thiscall *)(void *), 0x7f02f0>()(mBytes); }
-    SnapState(const SnapState &) = delete;
-    SnapState &operator=(const SnapState &) = delete;
-    ~SnapState() { OriginalFunction<void(__thiscall *)(void *), 0x7f04e0>()(mBytes); }
-};
+// The operands of the node (param, 0x18 bytes).
+struct SnapOperands {
+    uint32_t mNodeHeader; // +0x00 (the node's own header word)
+    int16_t mSlotNumber;  // +0x04
+    int16_t mMode;        // +0x06 a SnapMode
+    uint16_t mFlags;      // +0x08
+    uint16_t mPad[2];     // +0x0a
+    uint16_t mStartMode;  // +0x0e: 1 starts from the stack object's routing slot that argument 1 names
+    uint8_t mRest[8];     // +0x10
 
-// The error report the state builds (0x7f0ca0): the code at +0, a reference at +0x10 (released at the end), kind at +0x14.
-struct SnapReport {
-    alignas(4) uint8_t mBytes[0x34];
-    SnapReport() { std::memset(mBytes, 0, sizeof(mBytes)); }
-    SnapReport(const SnapReport &) = delete;
-    SnapReport &operator=(const SnapReport &) = delete;
-    ~SnapReport() noexcept { reinterpret_cast<RZRefField<0x10> *>(mBytes)->ReleaseRef(); } // 0x416c90
-    int32_t Code() const { return *reinterpret_cast<const int32_t *>(mBytes); }                 // 0x2ecf00
-    void *Reference() const { return *reinterpret_cast<void *const *>(mBytes + 0x10); }          // 0x149cf0
-    // 0x7f0c00 (__thiscall, ret 4): looks up the error's message string; false when there is none.
-    bool Message(void **out)
+    bool AsksPersonToMove() const { return (mFlags >> 1 & 1) != 0; }  // 0x57e4d0
+    bool SlotFromArgument() const { return (mFlags >> 3 & 1) != 0; }  // 0x57e830
+    bool IsTestOnly() const { return (mFlags >> 4 & 1) != 0; }        // 0x57e810
+};
+static_assert(sizeof(SnapOperands) == sizeof(PrimParamView), "SnapOperands layout");
+static_assert(offsetof(SnapOperands, mStartMode) == 0xe, "SnapOperands layout");
+
+// The first report of a snap state, with its counted reference to the object the report is about.
+struct FirstReport : ::SnapErrorReport {
+    explicit FirstReport(const ObjectPlacement::SnapState &state) : ::SnapErrorReport{}
     {
-        return reinterpret_cast<::SnapErrorReport *>(mBytes)->LookupMessage(out) != 0;
+        reinterpret_cast<const SnapStateReports &>(state).BuildReport(this);
+    }
+    FirstReport(const FirstReport &) = delete;
+    FirstReport &operator=(const FirstReport &) = delete;
+    ~FirstReport()
+    {
+        if (mObject) As<cIGZUnknown>(mObject)->Release();
     }
 };
 
-// 0x45c160 (__thiscall on the output pair, ret 4): the unit tile offset of a rotation notch (low 3 bits).
-Pair NotchOffset(uint32_t notch)
+// A reference to an object whose cIGZUnknown is a virtual base.
+struct AggregateRef {
+    RZAutoRef mRef{nullptr};
+    AggregateRef() = default;
+    AggregateRef(const AggregateRef &) = delete;
+    AggregateRef &operator=(const AggregateRef &) = delete;
+    ~AggregateRef() { mRef.ReleaseVirtualBase(); }
+};
+
+// Turns an offset by a facing (an object's rotation attribute).
+void TurnToFacing(Vec3 &offset, int16_t rotation)
 {
-    static const int8_t kX[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
-    static const int8_t kY[8] = {0, 1, 1, 1, 0, -1, -1, -1};
-    return {kX[notch & 7] * 65536, kY[notch & 7] * 65536};
+    float turn[4];
+    simgeom::NotchQuaternion(turn, static_cast<uint16_t>(rotation));
+    simgeom::RotateByQuaternion(&offset.x, turn);
 }
 
-// 0x57ce60: pair += other.
-inline void AddPair(Pair &p, const Pair &o)
+int32_t ToFixed(float tiles)
 {
-    p.y += o.y;
-    p.x += o.x;
+    return static_cast<int32_t>(tiles * 65536.0f);
 }
-
-// 0x57c660 (the pair from two floats): each coordinate times 65536 (game global 0xdb1df4), truncated. The first
-// argument is y, the second x.
-inline Pair FromFloats(float y, float x)
-{
-    const float scale = 65536.0f;
-    Pair r;
-    r.y = _mm_cvttss_si32(_mm_set_ss(y * scale));
-    r.x = _mm_cvttss_si32(_mm_set_ss(x * scale));
-    return r;
-}
-
-// 0x7dcc50 (__cdecl): the position as floats (x, y times 2^-16, global 0xdc87b8) and the level minus one stored as an
-// integer in the third float slot.
-inline Vec3 ToWorld(const Pair &p, int32_t level)
-{
-    const float scale = 1.52587890625e-05f;
-    Vec3 r;
-    r.x = static_cast<float>(p.x) * scale;
-    r.y = static_cast<float>(p.y) * scale;
-    const int32_t z = level - 1;
-    std::memcpy(&r.z, &z, 4);
-    return r;
-}
-
-// 0x7dd090 (__cdecl, pointer to an int): (8 - value) modulo 8, in 0..7.
-inline int32_t Complement8(const int32_t *value)
-{
-    int32_t v = (8 - *value) & static_cast<int32_t>(0x80000007);
-    if (v < 0) v = ((v - 1) | static_cast<int32_t>(0xfffffff8)) + 1;
-    return v;
-}
-
-// The notch (rotation 0..7) reduced the way the original does after adding an offset: & 0x80000007, negative
-// results brought back into 0..7.
-inline int32_t ReduceNotch(int32_t v)
-{
-    v &= static_cast<int32_t>(0x80000007);
-    if (v < 0) v = ((v - 1) | static_cast<int32_t>(0xfffffff8)) + 1;
-    return v;
-}
-
-inline void CopyVec(Vec3 &to, const float *from)
-{
-    to.x = from[0];
-    to.y = from[1];
-    to.z = from[2];
-}
-
-// 0x7dccd0 (__cdecl): the rotation quaternion of a notch.
-inline void NotchQuat(Quat *out, uint32_t notch)
-{
-    simgeom::NotchQuaternion(reinterpret_cast<float *>(out), static_cast<int32_t>(notch));
-}
-
-// 0x1a6c40 (__cdecl): rotates the vector by the quaternion in place.
-inline void Rotate(Vec3 *v, const Quat *q)
-{
-    simgeom::RotateByQuaternion(reinterpret_cast<float *>(v), reinterpret_cast<const float *>(q));
-}
-
-// The worker 0x5a6780 (__thiscall on the object, 56 stack bytes).
-using SnapWorker = uint32_t(__thiscall *)(void *, Vec3, Vec3, void *, int32_t, uint32_t, uint32_t, int32_t, uint32_t, void *, int16_t *);
 
 } // namespace
 
 uint32_t PrimXObject::Prim2E(void *frame, const PrimParamView *param)
 {
-    const uint8_t *p = reinterpret_cast<const uint8_t *>(param);
+    const SnapOperands &operands = *reinterpret_cast<const SnapOperands *>(param);
+    auto *const stackFrame = As<ifaces::GscFrame>(frame);
+    auto *const self = As<ifaces::cTSObject>(this);
 
-    // The stack object (the frame's id in the context's slot-26 list, slot 30).
-    void *table = Call<void *>(mContext, 26);
-    void *target = Call<void *>(table, 30, static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(frame, 12))));
+    ifaces::GscObjectTable *const objects = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    ifaces::cTSObject *const target = objects->GetObjectById(stackFrame->GetStackObjectId());
     if (!target) Raise(0x15);
-    // Both object flags must be clear (slot 25 tests 0x10000 and 0x20000).
-    const bool flagsClear = (Call<uint32_t>(this, 25, 0x10000u) & 0xff) == 0 && (Call<uint32_t>(this, 25, 0x20000u) & 0xff) == 0;
-    if (!flagsClear) Raise(0x17);
+    if (self->TestFlags(0x10000u) != 0 || self->TestFlags(0x20000u) != 0) Raise(0x17);
 
-    Pair pos{0, 0};         // 0x57c690
-    int32_t level = 0;      // v6c
-    void *objectPtr = nullptr; // v70
-    int32_t slot = 0;       // v20
-    uint8_t byte22 = 0, byte21 = 0;
-    int32_t rotation = 0;   // v38
-    void *entry = nullptr;  // v18
-    Vec3 offset{0, 0, 0};   // v68 (zeroed for the slot modes)
-    const uint32_t thisFloat = Dword(this, 0x220);
-    const int16_t mode = static_cast<int16_t>(Word(p, 6));
+    primspatial::FixedOffset2D position{0, 0};
+    int32_t level = 0;
+    ifaces::cTSObject *container = nullptr;
+    int32_t slot = 0;
+    bool ignoresRoom = false, ignoresWall = false;
+    int32_t rotation = 0;
+    const float portalOffset = self->GetPortalPointOffset();
 
-    auto takePosition = [&]() {
-        const uint32_t *t = Call<const uint32_t *>(target, 33);
-        pos.x = static_cast<int32_t>(t[0]);
-        pos.y = static_cast<int32_t>(t[1]);
-        level = static_cast<int16_t>(Call<uint32_t>(target, 36));
+    const auto rotationOf = [](ifaces::cTSObject *object) {
+        return static_cast<int16_t>(object->GetAttribute(kAttributeRotation));
+    };
+    // Asks the Sim in the way to step aside for `self`, with the priority of what `self` is doing (0 when it is no
+    // person), and notes in `self` that it agreed.
+    const auto askToStepAside = [&](ifaces::cTSObject *inTheWay) {
+        int32_t priority = 0;
+        HeldRef person;
+        if (self->QueryInterface(kIidPerson, &person.mObject) != 0) {
+            priority = static_cast<int32_t>(As<ifaces::cITSPerson>(person.mObject)->GetCurrentInteraction()->GetPriority());
+        }
+        HeldRef other;
+        if (inTheWay->QueryInterface(kIidPerson, &other.mObject) == 0) return;
+        AggregateRef routing;
+        ifaces::cTSObject *const sim = As<ifaces::cITSPerson>(other.mObject)->GetSimObject();
+        if (sim->FindModelInterface(kClassRoutingAggregate, kIidRoutingAggregate, &routing.mRef.mObject) == 0) return;
+        if (static_cast<cITSRoutingObjectAggregate *>(routing.mRef.mObject)->StepAside(priority) != 0) {
+            self->SetAttribute(kAttributeSnapFailure, kFailureAskedToMove);
+        }
+    };
+    const auto takeTargetPosition = [&] {
+        const int32_t *const fixed = static_cast<const int32_t *>(target->GetFixedPosition());
+        position = {fixed[0], fixed[1]};
+        level = target->GetCategory();
+    };
+    const auto isRoutingSlot = [&](int32_t index) {
+        return index >= 0 && index < static_cast<int32_t>(target->GetRoutingSlotCount());
+    };
+    const auto routingSlotOffset = [&](int32_t index) {
+        Vec3 offset{0, 0, 0};
+        const float *const v = target->GetRoutingSlotOffset(&offset.x, static_cast<uint32_t>(index), portalOffset);
+        return Vec3{v[0], v[1], v[2]};
     };
 
-    if (mode == 2) {
-        // Beside the stack object: its tile plus the unit offset of its rotation notch.
-        takePosition();
-        objectPtr = nullptr;
-        slot = 0;
-        byte22 = 0;
-        byte21 = 0;
-        rotation = static_cast<int16_t>(Call<uint32_t>(this, 13, 1u));
-        const Pair step = NotchOffset(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(target, 13, 1u)))));
-        AddPair(pos, step);
-    } else if (mode == 1) {
-        // On the stack object itself.
-        takePosition();
-        objectPtr = target;
-        slot = 0;
-        byte22 = 0;
-        byte21 = 0;
-        rotation = static_cast<int16_t>(Call<uint32_t>(this, 13, 1u));
+    if (operands.mMode == kSnapInFront) {
+        takeTargetPosition();
+        rotation = rotationOf(self);
+        primspatial::FixedOffset2D step;
+        step.FromDirection(rotationOf(target));
+        position.mX += step.mX;
+        position.mY += step.mY;
+    } else if (operands.mMode == kSnapOntoObject) {
+        takeTargetPosition();
+        container = target;
+        rotation = rotationOf(self);
     } else {
-        const int16_t word4 = static_cast<int16_t>(Word(p, 4));
-        auto checkSlot = [&]() {
-            if (slot < 0 || !(slot < Call<int32_t>(target, 250))) Raise(0x1b);
-        };
-        if (mode == 0) {
-            // A slot of the stack object by the node's slot number, translated through the frame's table.
-            if (word4 < 0 || !(word4 < static_cast<int16_t>(Call<uint32_t>(frame, 26) & 0xff))) Raise(8);
-            slot = static_cast<int16_t>(Call<uint32_t>(frame, 30, static_cast<int32_t>(word4)));
-            checkSlot();
-            entry = Call<void *>(target, 251, slot);
-            {
-                Vec3 buffer;
-                CopyVec(offset, Call<const float *>(target, 76, &buffer, slot, thisFloat));
-            }
-        } else if (mode == 3) {
-            // A slot by number: from the object's data word 0x96 (bit 3 of param word +8) or the node's word.
-            slot = (static_cast<int16_t>(Word(p, 8)) >> 3 & 1) ? static_cast<int16_t>(static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetArgument(0u))) : static_cast<int16_t>(Word(p, 4));
-            checkSlot();
-            entry = Call<void *>(target, 251, slot);
-            {
-                Vec3 buffer;
-                CopyVec(offset, Call<const float *>(target, 76, &buffer, slot, thisFloat));
-            }
+        ifaces::cITSRoutingSlot *entry;
+        Vec3 offset{0, 0, 0};
+        if (operands.mMode == kSnapToFrameSlot) {
+            if (operands.mSlotNumber < 0 || operands.mSlotNumber >= stackFrame->GetValueCount()) Raise(8);
+            slot = static_cast<int16_t>(stackFrame->GetValue(operands.mSlotNumber));
+        } else if (operands.mMode == kSnapToSlot || operands.mMode == kSnapToModuleSlot) {
+            slot = operands.SlotFromArgument() ? static_cast<int16_t>(self->GetArgument(0u)) : operands.mSlotNumber;
         } else {
-            if (mode != 4) Raise(0x24);
-            slot = (static_cast<int16_t>(Word(p, 8)) >> 3 & 1) ? static_cast<int16_t>(static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetArgument(0u))) : static_cast<int16_t>(Word(p, 4));
-            // An entry of the stack object's list (slot 63's slot-52 vector of object pointers).
-            if (slot < 0) Raise(0x1b);
-            const uint32_t *list = Call<const uint32_t *>(Call<void *>(target, 63), 52);
-            const int32_t count = static_cast<int32_t>(list[1] - list[0]) >> 2;
-            if (!(static_cast<uint32_t>(slot) < static_cast<uint32_t>(count))) Raise(0x1b);
-            const uint32_t *list2 = Call<const uint32_t *>(Call<void *>(target, 63), 52);
-            entry = *reinterpret_cast<void **>(list2[0] + static_cast<uint32_t>(slot) * 4);
-            void *entryObject = Call<void *>(entry, 3);
-            {
-                Vec3 buffer;
-                CopyVec(offset, simgeom::ReadObjectVector(reinterpret_cast<float *>(&buffer), entryObject));
-            }
+            Raise(0x24);
+        }
+        if (operands.mMode == kSnapToModuleSlot) {
+            const auto moduleSlots = [&]() -> const RoutingSlotList & {
+                return *static_cast<const RoutingSlotList *>(target->GetObjectModule()->GetRoutingSlots());
+            };
+            if (slot < 0 || static_cast<uint32_t>(slot) >= moduleSlots().size()) Raise(0x1b);
+            entry = moduleSlots()[static_cast<size_t>(slot)];
+            simgeom::ReadObjectVector(&offset.x, static_cast<::cITSSlot *>(entry->GetSlotData()));
+        } else {
+            if (!isRoutingSlot(slot)) Raise(0x1b);
+            entry = static_cast<ifaces::cITSRoutingSlot *>(target->GetRoutingSlot(static_cast<uint32_t>(slot)));
+            offset = routingSlotOffset(slot);
         }
 
-        if ((Call<uint32_t>(entry, 57) & 0xff) != 0) {
-            rotation = static_cast<int16_t>(Call<uint32_t>(target, 13, 1u));
-            void *entryObject = Call<void *>(entry, 3);
-            if ((Call<uint32_t>(entryObject, 8) & 0x20000) != 0) {
-                void *other = Call<void *>(entry, 3);
-                const int32_t key = Call<int32_t>(target, 84, other, 0u);
-                rotation += static_cast<int16_t>(Complement8(&key));
+        if (entry->IsFacingRelative() != 0) {
+            rotation = rotationOf(target);
+            if ((static_cast<ifaces::cITSSlot *>(entry->GetSlotData())->GetFlags() & kSlotHasCatalogNames) != 0) {
+                const int32_t facing = target->GetSlotFacing(entry->GetSlotData(), 0u);
+                rotation += worldmath::FacingPtrToNotch(&facing);
             } else {
-                rotation += Call<int32_t>(entry, 58);
+                rotation += entry->GetFirstApproachDirection();
             }
-            rotation = ReduceNotch(rotation);
+            rotation %= 8;
         } else {
-            rotation = static_cast<int16_t>(Call<uint32_t>(this, 13, 1u));
+            rotation = rotationOf(self);
         }
 
-        if (Call<int32_t>(entry, 56) >= 0) {
-            // The entry names a slot of the stack object: it must exist (error 0x20).
-            if (Call<void *>(target, 68, Call<int32_t>(entry, 56)) == nullptr) Raise(0x20);
-            takePosition();
-            objectPtr = target;
-            slot = Call<int32_t>(entry, 56);
-            byte22 = static_cast<uint8_t>(Call<uint32_t>(entry, 17));
-            byte21 = static_cast<uint8_t>(Call<uint32_t>(entry, 19));
+        if (entry->GetTargetSlotIndex() >= 0) {
+            // The routing slot leads into a container slot of the stack object.
+            if (target->GetSlot(entry->GetTargetSlotIndex()) == nullptr) Raise(0x20);
+            takeTargetPosition();
+            container = target;
+            slot = entry->GetTargetSlotIndex();
         } else {
-            // A free offset from the stack object's position, turned by its rotation.
-            level = static_cast<int16_t>(Call<uint32_t>(target, 36));
-            Vec3 where{0, 0, 0};
-            Call<uint32_t>(target, 40, &where);
-            Quat q;
-            NotchQuat(&q, static_cast<uint16_t>(Call<uint32_t>(target, 13, 1u)));
-            Rotate(&offset, &q);
-            where.x = where.x + offset.x;
-            where.y = where.y + offset.y;
-            where.z = where.z + offset.z;
-            pos = FromFloats(where.y, where.x);
-            objectPtr = nullptr;
+            // A free place: the slot's offset from the stack object, turned with it.
+            level = target->GetCategory();
+            Vec3 place{0, 0, 0};
+            target->GetPlacedPosition(&place.x);
+            TurnToFacing(offset, rotationOf(target));
+            position = {ToFixed(place.x + offset.x), ToFixed(place.y + offset.y)};
             slot = 0;
-            byte22 = static_cast<uint8_t>(Call<uint32_t>(entry, 17));
-            byte21 = static_cast<uint8_t>(Call<uint32_t>(entry, 19));
         }
+        ignoresRoom = entry->IgnoresRoom();
+        ignoresWall = entry->IgnoresWall();
     }
 
-    Vec3 goal = ToWorld(pos, level);
+    Vec3 goal{0, 0, 0};
+    simgeom::PositionToFloats(&goal.x, &position.mX, level);
     Vec3 here{0, 0, 0};
-    Call<uint32_t>(this, 42, &here);
-
-    if (Word(p, 0xe) == 1) {
-        // Start from the stack object's position plus the rotated slot offset named by this object's data word.
-        const int32_t index = static_cast<int16_t>(static_cast<uint32_t>(As<ifaces::cTSObject>(this)->GetArgument(1u)));
-        Vec3 slotOffset{0, 0, 0};
-        if (index < 0 || !(index < Call<int32_t>(target, 250))) Raise(0x1b);
-        {
-            Vec3 buffer;
-            CopyVec(slotOffset, Call<const float *>(target, 76, &buffer, index, thisFloat));
-        }
-        Quat q;
-        NotchQuat(&q, static_cast<uint16_t>(Call<uint32_t>(target, 13, 1u)));
-        Rotate(&slotOffset, &q);
-        Vec3 scratch;
-        const float *at = Call<const float *>(target, 42, &scratch);
-        here.x = at[0];
-        here.y = at[1];
-        here.z = at[2];
-        here.x = here.x + slotOffset.x;
-        here.y = here.y + slotOffset.y;
+    self->GetDefinitionKey(&here);
+    if (operands.mStartMode == 1) {
+        const int32_t startSlot = static_cast<int16_t>(self->GetArgument(1u));
+        if (!isRoutingSlot(startSlot)) Raise(0x1b);
+        Vec3 offset = routingSlotOffset(startSlot);
+        TurnToFacing(offset, rotationOf(target));
+        target->GetDefinitionKey(&here);
+        here.x += offset.x;
+        here.y += offset.y;
     }
 
-    const uint32_t flag = (static_cast<int16_t>(Word(p, 8)) >> 4) & 1; // 0x57e810
     int16_t outcome = 0;
-    SnapState state;
-    const uint32_t result = OriginalFunction<SnapWorker, 0x5a6780>()(this, here, goal, objectPtr, slot, byte22, byte21, rotation, flag,
-                                                                    state.mBytes, &outcome);
-    HeldRef service;
-    Call<uint32_t>(this, 0, 0x5a69d3d5u, &service.mObject);
-    Call<uint32_t>(this, 14, 0x34u, 0u);
+    ObjectPlacement::SnapState state;
+    const uint32_t result = SnapTo(here, goal, container, slot, ignoresRoom, ignoresWall, rotation, operands.IsTestOnly(), &state, &outcome);
+    HeldRef person; // held to the end, not otherwise used
+    self->QueryInterface(kIidPerson, &person.mObject);
+    self->SetAttribute(kAttributeSnapFailure, 0u);
     if (result == 1) return result;
 
-    void *context = mContext;
-    const bool describe = context != nullptr && (Call<uint32_t>(context, 31) & 0xff) != 0;
-    int16_t errorId = 0; // v4c
-    Text text;
     if (outcome != 0) {
-        Call<uint32_t>(this, 14, 0x34u, 2u);
-        if (describe) text.mText.Sprintf("Snap location not in same room");
-    } else {
-        SnapReport report;
-        reinterpret_cast<const ::SnapStateReports *>(state.mBytes)->BuildReport(reinterpret_cast<::SnapErrorReport *>(report.mBytes));
-        const int32_t code = report.Code();
-        void *failing = report.Reference();
-        if (code == 0xc && failing != nullptr) {
-            errorId = static_cast<int16_t>(Call<uint32_t>(failing, 47));
-            if (Call<int32_t>(failing, 98) == 2 && ((Word(p, 8) >> 1) & 1) != 0) {
-                uint32_t reach = 0; // ve0
-                HeldRef a;           // v30: this object's interface
-                if ((Call<uint32_t>(this, 0, 0x5a69d3d5u, &a.mObject) & 0xff) != 0) {
-                    void *x = Call<void *>(a.mObject, 132);
-                    reach = Call<uint32_t>(x, 22);
-                }
-                HeldRef b; // v2c: the failing object's interface
-                b.Reset();
-                if ((Call<uint32_t>(failing, 0, 0x5a69d3d5u, &b.mObject) & 0xff) != 0) {
-                    void *sub = Call<void *>(b.mObject, 8);
-                    struct VirtualBaseRef {
-                        RZAutoRef mRef{nullptr};
-                        ~VirtualBaseRef() noexcept { mRef.ReleaseVirtualBase(); }
-                    } holder;
-                    // 0x57cf20: clears the holder (nothing to release yet).
-                    if ((Call<uint32_t>(sub, 9, 0xbc66baecu, 0x3c66baf1u, &holder.mRef.mObject) & 0xff) != 0) {
-                        if ((Call<uint32_t>(holder.mRef.mObject, 16, reach) & 0xff) != 0) {
-                            if (describe) text.mText.Sprintf("Asked person to move (id = %d)", static_cast<int32_t>(errorId));
-                            Call<uint32_t>(this, 14, 0x34u, 1u);
-                        }
-                    }
-                }
-            }
-            if (static_cast<int16_t>(Call<uint32_t>(this, 13, 0x34u)) == 0) {
-                if (describe) {
-                    HeldRef message;
-                    void *found = nullptr;
-                    if (report.Message(&message.mObject) && (found = message.mObject) != nullptr && Call<uint32_t>(found, 7) > 0) {
-                        text.mText.Sprintf("%s (id = %d)", Call<const char *>(found, 5), static_cast<int32_t>(errorId));
-                    } else {
-                        text.mText.mString.append("unknown error msg -- associated string table entry not found");
-                    }
-                }
-                Call<uint32_t>(this, 14, 0x34u, static_cast<uint32_t>(code + 2));
-            }
-        }
-        if (static_cast<int16_t>(Call<uint32_t>(this, 13, 0x34u)) == 0) {
-            if (describe) {
-                HeldRef message;
-                if (report.Message(&message.mObject) && message.mObject != nullptr && Call<uint32_t>(message.mObject, 7) > 0) {
-                    text.mText.mString.assign(Call<const char *>(message.mObject, 5));
-                } else {
-                    text.mText.mString.append("unknown error msg -- associated string table entry not found");
-                }
-            }
-            Call<uint32_t>(this, 14, 0x34u, static_cast<uint32_t>(code + 2));
-        }
+        self->SetAttribute(kAttributeSnapFailure, kFailureOutcome);
+        return result;
     }
 
-    if (describe && !text.mText.mString.empty()) {
-        // The report line is built and dropped.
-        Text nameText, scratch;
-        void *people = Call<void *>(mContext, 26);
-        void *person = Call<void *>(people, 29, static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(frame, 12))));
-        if (person) {
-            void *named = Call<void *>(person, 61);
-            nameText.str().assign(Call<const char *>(named, 8));
-            scratch.mText.Sprintf(", ID %d", static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(person, 47))));
-            nameText.AppendText(scratch);
-            Text line;
-            const int16_t value = static_cast<int16_t>(Call<uint32_t>(this, 13, 0x34u));
-            line.mText.Sprintf("Snap failed with error code %d : %s\n", static_cast<int32_t>(value), text.c_str());
-        }
+    const FirstReport report(state);
+    const int32_t code = static_cast<int32_t>(report.mCode);
+    const auto hasReason = [&] { return static_cast<int16_t>(self->GetAttribute(kAttributeSnapFailure)) != 0; };
+    if (code == kReportObjectInTheWay && report.mObject) {
+        auto *const inTheWay = As<ifaces::cTSObject>(report.mObject);
+        if (inTheWay->ObjectKind() == kObjectKindPerson && operands.AsksPersonToMove()) askToStepAside(inTheWay);
+        if (!hasReason()) self->SetAttribute(kAttributeSnapFailure, static_cast<uint32_t>(code + kFailureCodeBase));
     }
+    if (!hasReason()) self->SetAttribute(kAttributeSnapFailure, static_cast<uint32_t>(code + kFailureCodeBase));
     return result;
 }

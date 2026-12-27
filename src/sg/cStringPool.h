@@ -9,20 +9,20 @@
 // interning never counts, the caller's AddRefHandle does, and ReleaseHandle drops the entry when its count reaches zero.
 // Equal texts are found by their Jenkins hash (0x98bff0, seed 0), their length and their bytes.
 //
-// The game's object (0x70 bytes; vtable 0xe7c844, 14 slots) holds a started flag at +4, the hash table (MSVC's
-// unordered_map internals, +8..+0x27: entries are 0x38-byte list nodes), the handle table (std::vector of entry pointers,
-// +0x28), the free indices (std::vector, +0x34) and a scratch key (+0x40: count, hash, crc, index, a cRZString at +0x50).
-// Nothing but its own slots reaches those fields, and only the getter reaches the object, so ours keeps its own containers
-// (the key and the scratch string were the original's way of calling its find; they hold nothing between calls).
+// The game's object (0x70 bytes; vtable 0xe7c844, 14 slots) holds a started flag at +4, the set of keys (an MSVC
+// unordered_set, +8..+0x27), the handle table (std::vector of key pointers, +0x28), the free indices (std::vector, +0x34)
+// and a scratch key (+0x40) Intern fills to look a text up and empties again. Ours has the same members but the scratch
+// key: Intern looks up with a local key (the scratch holds nothing between calls).
 #include "rz/RZFastFixedAllocators.h"
 #include "game/owned.h"
 #include "gz/cGZEventReflector.h" // nGZEvent::cIAttributeIDIterator, cAttributeIDRange
 #include "gz/cIGZUnknown.h"
+#include "rz/cRZString.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nGZSceneGraph {
@@ -47,35 +47,7 @@ public:
     virtual nGZEvent::cAttributeIDRange GetHandles() = 0;                 // 12: the live handles (counted iterators)
 };
 
-// nGZSceneGraph::cStringHandleIterator (vtable 0xe7c880, 0x10 bytes: vtable, count, index, the table): a forward iterator
-// over the pool's live handles (the indices whose entry is not empty). Its blocks come from the class's fixed-size pool
-// (0x10f8c60, a cRZFastFixedAllocator2<0x10>; the game's 0xadf510 / 0xadf540), as the game's.
-TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f8c60); // cStringHandleIterator's pool (operator new / delete)
-class cStringHandleIterator final : public nGZEvent::cIAttributeIDIterator {
-public:
-    static constexpr uint32_t kPool = 0x10f8c60;
-    static void *operator new(size_t size) noexcept;
-    static void operator delete(void *block) noexcept;
-
-    cStringHandleIterator(const std::vector<void *> *table, uint32_t index); // 0xadf0e0: at the first live index >= index
-    cStringHandleIterator(const cStringHandleIterator &other);              // 0xadf0b0: same place, its own count
-    virtual ~cStringHandleIterator() = default;                             // 7 (0xadf5c0)
-
-    bool QueryInterface(uint32_t riid, void **out) override;                // 0 (shared 0x178b20): only cIGZUnknown
-    uint32_t AddRef() override;                                             // 1 (shared 0x148fb0)
-    uint32_t Release() override;                                            // 2 (shared 0x1a84c0)
-    cIAttributeIDIterator *Clone() override;                                // 3 (0xadf6e0)
-    bool IsEqual(const cIAttributeIDIterator *other) override;              // 4 (shared 0x17b680): same index
-    uint32_t Get() override;                                                // 5 (shared 0x46390): the handle
-    void Next() override;                                                   // 6 (shared 0xacc480): the next live one
-
-private:
-    uint32_t mCount;                       // +4
-    uint32_t mIndex;                       // +8
-    const std::vector<void *> *mTable;     // +0xc
-};
-
-class cStringPool final : public cIStringPool {
+class cStringPool : public cIStringPool {
 public:
     // 0xadf8b0 (__cdecl): the singleton, built on first use (a function-local static, destroyed at exit).
     static cStringPool *Instance();
@@ -97,22 +69,66 @@ public:
     uint32_t GetCrc(uint32_t handle) override;                 // 11 (0xadfb20)
     nGZEvent::cAttributeIDRange GetHandles() override;         // 12 (0xadf620)
 
-private:
-    // An interned text (the game's 0x30-byte value in its hash node: count, hash, crc, index, a cRZString).
-    struct Entry {
-        int32_t mCount;    // references the callers took (AddRefHandle); may go below zero, as in the original
-        uint32_t mHash;    // JenkinsHash of the text
-        uint32_t mCrc;     // CRC32 of the lowercased text, 0 until GetCrc makes it
-        uint32_t mIndex;   // its handle
-        const std::string *mText; // the map's key
+    // An interned text: the game's 0x30-byte key, the value of its hash set's 0x38-byte nodes (its destructor 0xadf3f0,
+    // folded with ContentKeyMap's value). The set's elements are const; the count and the crc change in place.
+    struct Key {
+        Key(const char *text, uint32_t hash, uint32_t index) : mCount(0), mHash(hash), mCrc(0), mIndex(index), mText(text) {}
+
+        mutable int32_t mCount; // +0 references the callers took (AddRefHandle); may go below zero, as in the original
+        uint32_t mHash;         // +4 JenkinsHash of the text
+        mutable uint32_t mCrc;  // +8 CRC32 of the lowercased text, 0 until GetCrc makes it
+        uint32_t mIndex;        // +0xc its handle
+        cRZString mText;        // +0x10
     };
+    static_assert(sizeof(Key) == 0x30, "cStringPool::Key size");
+    // The set's hash is the key's own; equal keys have equal hashes, lengths and bytes (find 0xaded50: the hash, the
+    // length, then cRZString's IsEqual with case kept).
+    struct KeyHash {
+        size_t operator()(const Key &key) const { return key.mHash; }
+    };
+    struct KeyEq {
+        bool operator()(const Key &a, const Key &b) const
+        {
+            return a.mHash == b.mHash && a.mText.Strlen() == b.mText.Strlen() && a.mText.IsEqual(&b.mText, true);
+        }
+    };
+    using Table = std::vector<const Key *>; // handle -> key, or null for a free index
 
-    Entry *Find(uint32_t handle) const; // the live entry of `handle`, or null (also when not started)
+private:
+    const Key *Find(uint32_t handle) const; // the live key of `handle`, or null (also when not started)
 
-    bool mStarted = false;                            // +4 in the game's
-    std::unordered_map<std::string, Entry> mEntries;  // by text (the game's hash table, +8)
-    std::vector<void *> mTable;                       // handle -> Entry * or null (+0x28; the iterators read it)
-    std::vector<uint32_t> mFree;                      // released handles, reused last first (+0x34)
+    bool mStarted = false;                                   // +4
+    std::unordered_set<Key, KeyHash, KeyEq> mKeys;           // +8 (find 0xaded50, emplace 0xadede0, clear 0xadfda0)
+    Table mTable;                                            // +0x28 (the iterators read it)
+    std::vector<uint32_t> mFree;                             // +0x34 released handles, reused last first
+};
+
+// nGZSceneGraph::cStringHandleIterator (vtable 0xe7c880, 0x10 bytes: vtable, count, index, the table): a forward iterator
+// over the pool's live handles (the indices whose entry is not empty). Its blocks come from the class's fixed-size pool
+// (0x10f8c60, a cRZFastFixedAllocator2<0x10>; the game's 0xadf510 / 0xadf540), as the game's.
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f8c60); // cStringHandleIterator's pool (operator new / delete)
+class cStringHandleIterator : public nGZEvent::cIAttributeIDIterator {
+public:
+    static constexpr uint32_t kPool = 0x10f8c60;
+    static void *operator new(size_t size) noexcept;
+    static void operator delete(void *block) noexcept;
+
+    cStringHandleIterator(const cStringPool::Table *table, uint32_t index); // 0xadf0e0: at the first live index >= index
+    cStringHandleIterator(const cStringHandleIterator &other);              // 0xadf0b0: same place, its own count
+    virtual ~cStringHandleIterator() = default;                             // 7 (0xadf5c0)
+
+    bool QueryInterface(uint32_t riid, void **out) override;                // 0 (shared 0x178b20): only cIGZUnknown
+    uint32_t AddRef() override;                                             // 1 (shared 0x148fb0)
+    uint32_t Release() override;                                            // 2 (shared 0x1a84c0)
+    cIAttributeIDIterator *Clone() override;                                // 3 (0xadf6e0)
+    bool IsEqual(const cIAttributeIDIterator *other) override;              // 4 (shared 0x17b680): same index
+    uint32_t Get() override;                                                // 5 (shared 0x46390): the handle
+    void Next() override;                                                   // 6 (shared 0xacc480): the next live one
+
+private:
+    uint32_t mCount;                       // +4
+    uint32_t mIndex;                       // +8
+    const cStringPool::Table *mTable;      // +0xc
 };
 
 } // namespace nGZSceneGraph

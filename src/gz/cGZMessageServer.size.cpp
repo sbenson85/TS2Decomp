@@ -4,7 +4,7 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 #include <algorithm>
 
@@ -68,18 +68,18 @@ uint32_t cGZMessageServer::Release() { return rz::cRZSystemService::Release(); }
 
 bool cGZMessageServer::Init()
 {
-    void *const framework = GetServiceObject();
+    cIGZFrameWork *const framework = RZFramework();
     if (!framework) return false;
-    return As<ifaces::cIGZFrameWork>(framework)->AddToTick(
-        As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+    return framework->AddToTick(
+        static_cast<rz::cRZSystemService *>(this));
 }
 
 bool cGZMessageServer::Shutdown()
 {
-    void *const framework = GetServiceObject();
+    cIGZFrameWork *const framework = RZFramework();
     if (!framework) return true;
-    return As<ifaces::cIGZFrameWork>(framework)->RemoveFromTick(
-        As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+    return framework->RemoveFromTick(
+        static_cast<rz::cRZSystemService *>(this));
 }
 
 bool cGZMessageServer::OnTick(uint32_t)

@@ -8,6 +8,7 @@
 #include "difftest.h"
 #include "rz/RZFixedAllocator.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz_fixed_pool.h"
 
 #include <malloc.h>
 
@@ -68,7 +69,7 @@ std::string Ring(int side, RZFixedPage *start)
     return out + "...";
 }
 
-std::string Describe(int side, const RZFixedAllocatorBase &pool)
+std::string Describe(int side, const GamePool &pool)
 {
     std::string out = "cur " + Ring(side, pool.mCurrent) + " full " + Ring(side, pool.mFull) + " pages";
     for (int i = 0; i < kPages; ++i) {
@@ -104,7 +105,7 @@ DIFF_TEST(RZFixedAllocator_Operations, 0x1be2bc)
         for (auto &p : s.pages) p = static_cast<uint8_t *>(_aligned_malloc(0x800, 0x800));
     std::mt19937 rng(0xF1D);
     for (int run = 0; run < 300; ++run) {
-        RZFixedAllocatorBase pool[2];
+        GamePool pool[2];
         // Start: a ring of 1-3 pages as current, and maybe a ring of full pages.
         uint32_t nCur = 1 + rng() % 3, nFull = rng() % 4;
         for (int side = 0; side < 2; ++side) {
@@ -126,7 +127,7 @@ DIFF_TEST(RZFixedAllocator_Operations, 0x1be2bc)
                 }
                 return reinterpret_cast<RZFixedPage *>(s.pages[first]);
             };
-            pool[side].mVTable = gVTable;
+            pool[side].vtable = gVTable;
             pool[side].mCurrent = link(0, nCur, 0);
             pool[side].mFull = link(4, nFull, 0x40000000);
             s.nextFresh = 8;
@@ -143,24 +144,24 @@ DIFF_TEST(RZFixedAllocator_Operations, 0x1be2bc)
             uint32_t ra = 0, rb = 0;
             for (int side = 0; side < 2; ++side) {
                 gActive = side;
-                RZFixedAllocatorBase &p = pool[side];
+                GamePool &p = pool[side];
                 auto page = [&](const std::vector<int> &from) { return reinterpret_cast<RZFixedPage *>(gSide[side].pages[from[static_cast<size_t>(pick) % from.size()]]); };
                 uint32_t r = 0;
                 switch (op) {
                 case 0:
-                    r = static_cast<uint32_t>(IndexOf(side, side ? p.TakeFreePage() : takeFreePage(&p)));
+                    r = static_cast<uint32_t>(IndexOf(side, side ? p.As()->TakeFreePage() : takeFreePage(&p)));
                     break;
                 case 1:
-                    r = static_cast<uint32_t>(IndexOf(side, side ? p.ReturnFullPage(page(full)) : returnFullPage(&p, page(full))));
+                    r = static_cast<uint32_t>(IndexOf(side, side ? p.As()->ReturnFullPage(page(full)) : returnFullPage(&p, page(full))));
                     break;
                 case 2:
-                    if (side) p.ReleaseEmptyPage(page(cur));
+                    if (side) p.As()->ReleaseEmptyPage(page(cur));
                     else releaseEmptyPage(&p, page(cur));
                     break;
                 default: {
                     bool which = pick & 1;
                     RZFixedPage *ring = which ? p.mFull : p.mCurrent;
-                    if (side) reinterpret_cast<RZListNodeVisitor *>(&p)->VisitNodesThenHead(ring);
+                    if (side) reinterpret_cast<rz::cRZFastFixedAllocator2Common *>(&p)->FreeRing(ring);
                     else freeRing(&p, ring);
                     break;
                 }

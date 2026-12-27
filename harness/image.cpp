@@ -607,6 +607,14 @@ void WatchedAllocation(void *p, size_t bytes)
     if (p && !gWatchPaused)
         if (const HeapWatcher *w = Watcher()) w->allocated(p, bytes);
 }
+void *UnwatchedMalloc(size_t bytes)
+{
+    const bool pause = Watcher() != nullptr; // this thread's watch only (another thread's allocations are not watched)
+    if (pause) ++gWatchPaused;
+    void *const p = std::malloc(bytes);
+    if (pause && gWatchPaused) --gWatchPaused;
+    return p;
+}
 void WatchedResize(void *p, size_t bytes)
 {
     if (p)
@@ -618,8 +626,14 @@ void WatchedFree(void *p)
         if (const HeapWatcher *w = Watcher()) w->freed(p);
 }
 
+namespace {
+thread_local unsigned gNotCountedDepth = 0;
+}
+bool InsideNotCounted() { return gNotCountedDepth != 0; }
+
 NotCounted::NotCounted() : generation_(0), watchPaused_(false)
 {
+    ++gNotCountedDepth;
     if (Watcher()) watchPaused_ = true, ++gWatchPaused;
     if (gCounterThread == 0 || static_cast<DWORD>(gCounterThread) != GetCurrentThreadId()) return;
     generation_ = gCounterGeneration;
@@ -627,6 +641,7 @@ NotCounted::NotCounted() : generation_(0), watchPaused_(false)
 }
 NotCounted::~NotCounted()
 {
+    if (gNotCountedDepth) --gNotCountedDepth;
     if (generation_ && generation_ == gCounterGeneration && gCounterPaused) --gCounterPaused;
     if (watchPaused_ && gWatchPaused) --gWatchPaused;
 }

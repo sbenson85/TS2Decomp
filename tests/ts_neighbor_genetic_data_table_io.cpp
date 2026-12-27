@@ -1,5 +1,5 @@
 // Differential tests for the persistence side of cTSNeighborGeneticDataTable: Read/Write through a stream, Save into a
-// DB segment, the holder wrappers and the two container slots (ExportTo / ImportFrom). The fake world is in
+// DB segment, the holder wrappers and the two container slots (Export / Import). The fake world is in
 // ts_neighbor_genetic_data_table_world.cpp.
 #include "ts_neighbor_genetic_data_table.h"
 #include <cstdio>
@@ -8,7 +8,21 @@ using namespace ngdt;
 
 namespace {
 Seeded Plain(unsigned seed, unsigned entries) { return {seed, entries, (seed & 1) != 0, seed % 5 + 1}; }
-constexpr uint8_t kResults[] = {0, 1, 0x80, 0xff, 3, 2, 0x7f};
+// What the table's own virtual Read and Write answer when they are faked: both are bool here, so only 0 and 1.
+constexpr uint8_t kBoolResults[] = {0, 1, 1, 0, 1, 0, 1};
+// What SaveResource and Flush answer, which return a byte: 0 and odd bytes, no even ones (docs/verification.md, documented
+// narrowing). What the originals do with the bytes, where ours takes each as true or false:
+//   Save (0x4f1860)    returns the SaveResource byte AND the Flush byte (and bl, al at 0x4f18e5);
+//   Write (0x4f1950)   ANDs each SaveResource byte into one that starts at 1 (0x4f19be, 0x4f1a7d), so it answers 0 or 1;
+//   Export (0x4f1b60)  returns the SaveResource byte as it is (0x4f1d72).
+// An even byte would tell them apart, but the game never answers one: SaveResource (0x1e3b20) answers 0 or 1, and so does
+// every segment's Flush: the packed file's (0x9ab4f0: 1, or the bool of the commit step that failed), the rollback ones that
+// answer 1 or pass another segment's on (0x1d3b10, 0x1d3af0), and the directory and multi-file ones, which answer 1.
+// Truth() compares the results as true or false for the same reason.
+constexpr uint8_t kByteResults[] = {0, 1, 0x81, 0xff, 3, 5, 0x7f};
+uint8_t Truth(uint8_t result) { return result != 0; }
+using DataContext = ifaces::cITSDataImportExportContext;
+void *ContainerFace() { return static_cast<cITSDataContainer *>(T()); }
 }
 
 DIFF_TEST(NeighborGeneticDataTable_Save, 0x4f1860)
@@ -19,14 +33,14 @@ DIFF_TEST(NeighborGeneticDataTable_Save, 0x4f1860)
     for (unsigned i = 0; i < 280; ++i) {
         Config cfg;
         cfg.findSegmentFail = i % 5 == 1;
-        cfg.saveResult[0] = kResults[i % 7];
-        cfg.flushResult = kResults[i / 7 % 7];
+        cfg.saveResult[0] = kByteResults[i % 7];
+        cfg.flushResult = kByteResults[i / 7 % 7];
         globals.SetService(i % 9 == 8);
         Pair(ctx, "Save", i, Plain(i, i % 4), cfg, [&](bool original, Blob &b) {
             using Fn = uint8_t(__thiscall *)(Table *);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f1860)(T()) : T()->Save();
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f1860)(T()) : T()->Table::Save();
             b.Mark("result");
-            b.Add(r);
+            b.Add(Truth(r));
             if (original && W().cfg.throwAt < 0) {
                 if (i % 9 == 8) ++noService; else if (cfg.findSegmentFail) ++noSegment;
                 else if (r == 0) ++flushFailed; else ++saved;
@@ -45,10 +59,10 @@ DIFF_TEST(NeighborGeneticDataTable_ReadFromHolder, 0x4f1760)
     for (unsigned i = 0; i < 112; ++i) {
         Config cfg;
         cfg.holderFail = i % 4 == 3;
-        cfg.tableReadResult = kResults[i % 7];
+        cfg.tableReadResult = kBoolResults[i % 7];
         Pair(ctx, "ReadFromHolder", i, Plain(i, i % 3), cfg, [&](bool original, Blob &b) {
             using Fn = uint8_t(__thiscall *)(Table *, void *);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f1760)(T(), &W().holder) : T()->ReadFromHolder(&W().holder);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f1760)(T(), &W().holder) : T()->Table::ReadFromHolder(reinterpret_cast<cIGZUnknown *>(&W().holder));
             b.Mark("result");
             b.Add(r);
             if (original && W().cfg.throwAt < 0 && cfg.holderFail) ++queryFailed;
@@ -64,10 +78,10 @@ DIFF_TEST(NeighborGeneticDataTable_WriteToHolder, 0x4f17e0)
     for (unsigned i = 0; i < 112; ++i) {
         Config cfg;
         cfg.holderFail = i % 4 == 3;
-        cfg.tableWriteResult = kResults[i % 7];
+        cfg.tableWriteResult = kBoolResults[i % 7];
         Pair(ctx, "WriteToHolder", i, Plain(i, i % 3), cfg, [&](bool original, Blob &b) {
             using Fn = uint8_t(__thiscall *)(Table *, void *);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f17e0)(T(), &W().holder) : T()->WriteToHolder(&W().holder);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f17e0)(T(), &W().holder) : T()->Table::WriteToHolder(reinterpret_cast<cIGZUnknown *>(&W().holder));
             b.Mark("result");
             b.Add(r);
         });
@@ -95,7 +109,7 @@ DIFF_TEST(NeighborGeneticDataTable_Read, 0x4f1130)
         Pair(ctx, "Read", i, s, cfg, [&](bool original, Blob &b) {
             SetStreamMode(true);
             using Fn = uint8_t(__thiscall *)(Table *, void *);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f1130)(T(), &W().stream) : T()->Read(&W().stream);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f1130)(T(), &W().stream) : T()->Table::Read(reinterpret_cast<ifaces::cIGZIStream *>(&W().stream));
             b.Mark("result");
             b.Add(r);
             if (original && W().cfg.throwAt < 0) {
@@ -126,15 +140,15 @@ DIFF_TEST(NeighborGeneticDataTable_Write, 0x4f1950)
         Config cfg;
         cfg.streamFail = i % 4 == 3 ? uint32_t(rng()) : 0;
         cfg.queryFail = i % 3 == 1 ? uint32_t(rng()) : 0;
-        for (auto &r : cfg.saveResult) r = kResults[rng() % 7];
+        for (auto &r : cfg.saveResult) r = kByteResults[rng() % 7];
         globals.SetService(i % 19 == 18);
         const Seeded s = Plain(i, i % 14);
         Pair(ctx, "Write", i, s, cfg, [&](bool original, Blob &b) {
             SetStreamMode(false);
             using Fn = uint8_t(__thiscall *)(Table *, void *);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f1950)(T(), &W().stream) : T()->Write(&W().stream);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f1950)(T(), &W().stream) : T()->Table::Write(reinterpret_cast<ifaces::cIGZOStream *>(&W().stream));
             b.Mark("result");
-            b.Add(r);
+            b.Add(Truth(r));
             if (original && W().cfg.throwAt < 0) {
                 if (i % 19 == 18) ++noService;
                 else { entriesSaved += uint32_t(T()->mData.size()); if (r == 0) ++refused; }
@@ -153,10 +167,10 @@ void FillIds(Config &cfg, std::mt19937 &rng, unsigned count)
 }
 }
 
-DIFF_TEST(NeighborGeneticDataTable_ExportTo, 0x4f1b60)
+DIFF_TEST(NeighborGeneticDataTable_Export, 0x4f1b60)
 {
     Globals globals(ctx);
-    SweepReport report("ExportTo");
+    SweepReport report("Export");
     unsigned noContainer = 0, noIdSource = 0, noSegment = 0, exported = 0, withLong = 0, skipped = 0;
     for (unsigned i = 0; i < 480; ++i) {
         std::mt19937 rng(i * 15485863u + 3);
@@ -168,15 +182,15 @@ DIFF_TEST(NeighborGeneticDataTable_ExportTo, 0x4f1b60)
         cfg.group = rng();
         cfg.dataMissing = i % 3 == 1 ? uint32_t(rng()) : 0;
         cfg.emptyProps = i % 4 == 2 ? uint32_t(rng()) : 0;
-        for (auto &r : cfg.saveResult) r = kResults[rng() % 7];
+        for (auto &r : cfg.saveResult) r = kByteResults[rng() % 7];
         const bool nullContainer = i % 29 == 28;
         const Seeded s = Plain(i, i % 12);
-        Pair(ctx, "ExportTo", i, s, cfg, [&](bool original, Blob &b) {
-            using Fn = uint8_t(__thiscall *)(NeighborContainerFace *, void *);
+        Pair(ctx, "Export", i, s, cfg, [&](bool original, Blob &b) {
+            using Fn = uint8_t(__thiscall *)(void *, void *);
             void *container = nullContainer ? nullptr : &W().container;
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f1b60)(&T()->mContainer, container) : T()->mContainer.ExportTo(container);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f1b60)(ContainerFace(), container) : T()->Table::Export(static_cast<DataContext *>(container));
             b.Mark("result");
-            b.Add(r);
+            b.Add(Truth(r));
             if (original && W().cfg.throwAt < 0) {
                 if (nullContainer) ++noContainer; else if (cfg.idSourceFail) ++noIdSource; else if (cfg.segmentFail) ++noSegment;
                 else {
@@ -190,14 +204,14 @@ DIFF_TEST(NeighborGeneticDataTable_ExportTo, 0x4f1b60)
             }
         });
     }
-    std::printf("  ExportTo: 480 cases: %u null containers, %u without id source, %u without segment, %u exports (%u ids skipped as missing, %u long property names freed)\n",
+    std::printf("  Export: 480 cases: %u null containers, %u without id source, %u without segment, %u exports (%u ids skipped as missing, %u long property names freed)\n",
         noContainer, noIdSource, noSegment, exported, skipped, withLong);
 }
 
-DIFF_TEST(NeighborGeneticDataTable_ImportFrom, 0x4f13b0)
+DIFF_TEST(NeighborGeneticDataTable_Import, 0x4f13b0)
 {
     Globals globals(ctx);
-    SweepReport report("ImportFrom");
+    SweepReport report("Import");
     unsigned noContainer = 0, noIdSource = 0, noSegment = 0, notFound = 0, fallback = 0, imported = 0, unmapped = 0;
     for (unsigned i = 0; i < 480; ++i) {
         std::mt19937 rng(i * 32452843u + 9);
@@ -214,10 +228,10 @@ DIFF_TEST(NeighborGeneticDataTable_ImportFrom, 0x4f13b0)
         cfg.failWritesOut = i % 3 != 0;
         const bool nullContainer = i % 29 == 28;
         const Seeded s = Plain(i, i % 6);
-        Pair(ctx, "ImportFrom", i, s, cfg, [&](bool original, Blob &b) {
-            using Fn = uint8_t(__thiscall *)(NeighborContainerFace *, void *);
+        Pair(ctx, "Import", i, s, cfg, [&](bool original, Blob &b) {
+            using Fn = uint8_t(__thiscall *)(void *, void *);
             void *container = nullContainer ? nullptr : &W().container;
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f13b0)(&T()->mContainer, container) : T()->mContainer.ImportFrom(container);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f13b0)(ContainerFace(), container) : T()->Table::Import(static_cast<DataContext *>(container));
             b.Mark("result");
             b.Add(r);
             if (original && W().cfg.throwAt < 0) {
@@ -230,6 +244,6 @@ DIFF_TEST(NeighborGeneticDataTable_ImportFrom, 0x4f13b0)
             }
         });
     }
-    std::printf("  ImportFrom: 480 cases: %u null containers, %u without id source, %u without segment, %u tables not found, %u found at instance 0, %u fully imported, %u with an unmapped id\n",
+    std::printf("  Import: 480 cases: %u null containers, %u without id source, %u without segment, %u tables not found, %u found at instance 0, %u fully imported, %u with an unmapped id\n",
         noContainer, noIdSource, noSegment, notFound, fallback, imported, unmapped);
 }

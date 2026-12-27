@@ -1,8 +1,10 @@
 // Differential tests for cTSBehaviorTree (src/simantics/cTSBehaviorTree.*): the interface slots QueryInterface
 // 0x46d0e0, GetGZCLSID 0x46a120, vf12/vf14/vf15/vf17/vf20/vf22 (0x46bd30, 0x46a7d0, 0x46e150, 0x46e0d0, 0x46a190,
 // 0x46a170), the node list (AddNode 0x469910, Clear 0x469c90, IsJumpTarget 0x46c3f0, CheckNode 0x46c470, ExportTo
-// 0x469cb0, SetName 0x46e170, AnalyseFlags 0x469a30), Write 0x46ef80, Read 0x46d530, the constructor 0x46a020, the
-// deleting destructor 0x469740 and the two vector helpers 0x176f00 / 0x14c060.
+// 0x469cb0, SetName 0x46e170, AnalyseFlags 0x469a30, VisitGraph 0x46e3f0), SetPrimitives 0x46e120, Release
+// 0x437f80, Write 0x46ef80, Read 0x46d530, the constructor 0x46a020, the deleting destructor 0x469740, the two
+// vector helpers 0x176f00 / 0x14c060, plus standalone-shape vtable slots (0xdc9020 +0 / 0xdc90bc +4) and
+// trap-vtable adapter checks.
 //
 // One work environment holds the tree buffer and 48 mock objects (nodes, sub-trees, streams, a sink, a provider,
 // a validator). Their vtables are recording fakes: every call appends (code, object id, arguments) to a trace, so
@@ -10,14 +12,17 @@
 // then ours from the same initial state (the work environment is rebuilt from the same plan: bytes, name string,
 // freshly allocated vector storage) and compares the return value (under a mask), the final state (tree bytes, name,
 // vector contents and capacity, the mock objects), the trace and the node/param pools (see
-// simantics_params_fixture.h). Read, Write and AddNode also run real nodes: Read and AddNode allocate them from the
-// image's pools, so the node and param pools are the fakes of the fixture.
+// simantics_params_fixture.h, with vtable words paired via REGISTER_VT_PAIRS). Read, Write and AddNode also run
+// real nodes: Read and AddNode allocate them from the pools, so the node and param pools are the fakes of the
+// fixture.
 #include "difftest.h"
 #include "free_scope.h"
 #include "game/game.h"
 #include "game/vtable.h"
+#include "shape.h"
 #include "simantics/cTSBehaviorTree.h"
 #include "simantics_params_fixture.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 
@@ -30,6 +35,53 @@
 namespace {
 
 using namespace simfix;
+
+struct TreeTables {
+    const void *face0 = nullptr;
+    const void *face4 = nullptr;
+    const void *persistBase = nullptr;
+};
+
+const TreeTables &OurTreeTables()
+{
+    static TreeTables t;
+    static bool done = false;
+    if (!done) {
+        alignas(8) static uint8_t buf[sizeof(cTSBehaviorTree)];
+        cTSBehaviorTree *obj = ::new (buf) cTSBehaviorTree();
+        t.face0 = shape::VTableAt(buf, 0);
+        t.face4 = shape::VTableAt(buf, 4);
+        obj->cTSBehaviorTree::~cTSBehaviorTree();
+        // Read the raw storage bytes MSVC writes into +4 during ~cTSPersistResourceImpl (exact post-destructor
+        // byte state compared by cTSBehaviorTree_DeletingDestructor when flags == 0).
+        t.persistBase = shape::VTableAt(buf, 4);
+        done = true;
+    }
+    return t;
+}
+
+const void *OurTreeVTable() { return OurTreeTables().face0; }
+const void *OurTreePersistVTable() { return OurTreeTables().face4; }
+const void *OurPersistBaseVTable() { return OurTreeTables().persistBase; }
+
+const vtpair::Entry kTreeVtPairs[] = {
+    {"cTSBehaviorTree", cTSBehaviorTree::kOriginalVTable, &OurTreeVTable},
+    {"cTSBehaviorTree_Persist", cTSBehaviorTree::kOriginalPersistVTable, &OurTreePersistVTable},
+    {"cTSPersistResourceImpl", cTSPersistResourceImpl::kOriginalVTable, &OurPersistBaseVTable},
+};
+REGISTER_VT_PAIRS(kTreeVtPairs);
+
+bool SamePools(const Snapshot &orig, const Snapshot &ours)
+{
+    if (orig.size() != ours.size()) return false;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        if (orig[i].region.size() != ours[i].region.size()) return false;
+        if (!vtpair::SameBytes(orig[i].region.data(), ours[i].region.data(), orig[i].region.size())) return false;
+        if (std::memcmp(orig[i].alloc, ours[i].alloc, sizeof(orig[i].alloc)) != 0) return false;
+        if (orig[i].nextPage != ours[i].nextPage || orig[i].freed != ours[i].freed) return false;
+    }
+    return true;
+}
 
 // ----- mock objects ----------------------------------------------------------------------------------
 
@@ -54,6 +106,7 @@ constexpr int kSinkObj = 41;
 constexpr int kProviderObj = 42;
 constexpr int kValidatorObj = 43;
 constexpr int kNameObj = 44; // an object handed to SetName
+constexpr int kVisitorObj = 45;
 
 struct Env {
     alignas(8) uint8_t tree[0x60];
@@ -78,6 +131,7 @@ void *gStreamVT[24];
 void *gSinkVT[32];
 void *gProvVT[32];
 void *gValVT[16];
+void *gVisVT[8];
 
 uint32_t NextRand()
 {
@@ -147,6 +201,11 @@ void __fastcall TAnalyse(Obj *s, void *, void *provider)
     T(0x222, s, Norm(provider));
     s->flagsNow = s->flags[1];
 }
+void *__fastcall TDelete4(void *s, void *, uint32_t flags)
+{
+    T(0x2cc, s, flags);
+    return s;
+}
 
 // -- provider and validator
 void *__fastcall ProvGet(Obj *s, void *, uint32_t opcode)
@@ -161,19 +220,41 @@ uint32_t __fastcall ValCheck(Obj *s, void *, void *node)
     return s->ret;
 }
 
-// -- sink (ExportTo)
+// -- visitor (VisitGraph)
+void __fastcall VisBegin(Obj *s, void *) { T(0x700, s); }
+void __fastcall VisOnNode(Obj *s, void *, uint32_t idx, uint32_t tt, uint32_t ft)
+{
+    T(0x701, s, idx & 0xffffu, tt & 0xffffu, ft & 0xffffu);
+}
+void __fastcall VisOnBackEdge(Obj *s, void *, uint32_t par, uint32_t parDepth, uint32_t idx, uint32_t depth)
+{
+    T(0x702, s, par & 0xffffu, parDepth & 0xffffu, idx & 0xffffu, depth & 0xffffu);
+}
+void __fastcall VisOnUnreachable(Obj *s, void *, uint32_t idx) { T(0x703, s, idx & 0xffffu); }
+void __fastcall VisEnd(Obj *s, void *) { T(0x704, s); }
+
+// -- sink (ExportTo) — narrowed to the defined 8/16-bit parameter widths of cITSBehaviorTree's setters.
 void __fastcall SinkBegin(Obj *s, void *) { T(0x41a, s); }
-void __fastcall SinkVersion(Obj *s, void *, uint32_t v) { T(0x407, s, v); }
-void __fastcall SinkType(Obj *s, void *, uint32_t v) { T(0x40b, s, v); }
-void __fastcall SinkArgs(Obj *s, void *, uint32_t v) { T(0x40d, s, v); }
-void __fastcall SinkLocals(Obj *s, void *, uint32_t v) { T(0x40f, s, v); }
-void __fastcall SinkFlags(Obj *s, void *, uint32_t v) { T(0x411, s, v); }
-void __fastcall SinkCache(Obj *s, void *, uint32_t v) { T(0x413, s, v); }
+void __fastcall SinkVersion(Obj *s, void *, uint32_t v) { T(0x407, s, v & 0xffffu); }
+void __fastcall SinkType(Obj *s, void *, uint32_t v) { T(0x40b, s, v & 0xffu); }
+void __fastcall SinkArgs(Obj *s, void *, uint32_t v) { T(0x40d, s, v & 0xffu); }
+void __fastcall SinkLocals(Obj *s, void *, uint32_t v) { T(0x40f, s, v & 0xffu); }
+void __fastcall SinkFlags(Obj *s, void *, uint32_t v) { T(0x411, s, v & 0xffu); }
+void __fastcall SinkCache(Obj *s, void *, uint32_t v) { T(0x413, s, v & 0xffu); }
 void __fastcall SinkTreeVersion(Obj *s, void *, uint32_t v) { T(0x409, s, v); }
 void __fastcall SinkNode(Obj *s, void *, uint32_t op, uint32_t t, uint32_t f, const uint32_t *param)
 {
-    T(0x418, s, op, t, f);
-    for (int i = 0; i < 6; ++i) gTrace.push_back(param[i]);
+    T(0x418, s, op & 0xffffu, t & 0xffffu, f & 0xffffu);
+    // Normalize XPrimParam's base vtable pointer (paired across image 0xe9199c and compiler-emitted XPrimParam).
+    uint32_t w0 = param[0];
+    if (vtpair::IsTableOf(w0, vtpair::Side::Original, XPrimParam::kBaseVTable) ||
+        vtpair::IsTableOf(w0, vtpair::Side::Ours, XPrimParam::kBaseVTable)) {
+        w0 = XPrimParam::kBaseVTable;
+    }
+    gTrace.push_back(w0);
+    // Bytes +0x04..+0x14 are 16 operand bytes and mVersion; +0x15..+0x17 are unwritten padding (SimAnticsParams.h).
+    for (int i = 1; i < 5; ++i) gTrace.push_back(param[i]);
+    gTrace.push_back(param[5] & 0xffu);
 }
 
 // -- streams (reading and writing)
@@ -218,20 +299,36 @@ void __fastcall RdDword(void *s, void *, void *out)
     uint32_t v = NextRand();
     std::memcpy(out, &v, 4);
 }
+__declspec(noinline) void DirtyStackFrame()
+{
+    volatile char junk[512];
+    for (size_t i = 0; i < sizeof(junk); ++i) junk[i] = 'Z';
+}
+
+bool gForceNoNulBlock = false;
+bool gSilentRdBlock = false;
+
 void __fastcall RdBlock(void *s, void *, void *out, uint32_t len)
 {
     T(0x311, s, Norm(out), len);
     uint8_t *b = static_cast<uint8_t *>(out);
-    uint32_t r = NextRand();
-    static constexpr uint32_t kLens[] = {0, 1, 15, 16, 17, 31, 32, 63};
-    uint32_t n = r % 3 == 0 ? kLens[(r >> 4) % 8] : (r >> 4) % 64;
-    for (uint32_t i = 0; i < len; ++i) b[i] = static_cast<uint8_t>(NextRand());
-    for (uint32_t i = 0; i < n && i < len; ++i) b[i] = static_cast<uint8_t>('a' + NextRand() % 26);
-    if (n < len) b[n] = 0;
+    if (gSilentRdBlock) {
+        // Leave caller's buffer untouched to verify zero-initialization narrowing.
+    } else if (gForceNoNulBlock) {
+        for (uint32_t i = 0; i < len; ++i) b[i] = static_cast<uint8_t>('A' + (i % 26));
+    } else {
+        uint32_t r = NextRand();
+        static constexpr uint32_t kLens[] = {0, 1, 15, 16, 17, 31, 32, 63};
+        uint32_t n = r % 3 == 0 ? kLens[(r >> 4) % 8] : (r >> 4) % 64;
+        for (uint32_t i = 0; i < len; ++i) b[i] = static_cast<uint8_t>(NextRand());
+        for (uint32_t i = 0; i < n && i < len; ++i) b[i] = static_cast<uint8_t>('a' + NextRand() % 26);
+        if (n < len) b[n] = 0;
+    }
 }
-void __fastcall WrByte(void *s, void *, uint32_t v) { T(0x305, s, v); }
-void __fastcall WrWord(void *s, void *, uint32_t v) { T(0x306, s, v); }
-void __fastcall WrWord7(void *s, void *, uint32_t v) { T(0x307, s, v); }
+// Narrowed to defined widths of cIGZOStream::SetUint8 (8 bits) and SetSint16/SetUint16 (16 bits).
+void __fastcall WrByte(void *s, void *, uint32_t v) { T(0x305, s, v & 0xffu); }
+void __fastcall WrWord(void *s, void *, uint32_t v) { T(0x306, s, v & 0xffffu); }
+void __fastcall WrWord7(void *s, void *, uint32_t v) { T(0x307, s, v & 0xffffu); }
 void __fastcall WrDword(void *s, void *, uint32_t v) { T(0x308, s, v); }
 void __fastcall WrBlock(void *s, void *, const uint8_t *p, uint32_t len)
 {
@@ -245,8 +342,8 @@ void __fastcall WrBlock(void *s, void *, const uint8_t *p, uint32_t len)
 
 void InitVTables(const difftest::Context &ctx, bool reading)
 {
-    std::memcpy(gTreeVT, ctx.image.At(cTSBehaviorTree::kVTable), sizeof(gTreeVT));
-    std::memcpy(gTree2VT, ctx.image.At(cTSBehaviorTree::kVTable2), sizeof(gTree2VT));
+    std::memcpy(gTreeVT, ctx.image.At(cTSBehaviorTree::kOriginalVTable), sizeof(gTreeVT));
+    std::memcpy(gTree2VT, ctx.image.At(cTSBehaviorTree::kOriginalPersistVTable), sizeof(gTree2VT));
     gTreeVT[1] = reinterpret_cast<void *>(&TAddRef);
     gTreeVT[2] = reinterpret_cast<void *>(&TRelease);
     gTreeVT[16] = reinterpret_cast<void *>(&TFlags);
@@ -254,6 +351,7 @@ void InitVTables(const difftest::Context &ctx, bool reading)
     gTreeVT[22] = reinterpret_cast<void *>(&TGetNode);
     gTreeVT[34] = reinterpret_cast<void *>(&TAnalyse);
     gTree2VT[1] = reinterpret_cast<void *>(&TAddRef);
+    gTree2VT[12] = reinterpret_cast<void *>(&TDelete4);
     std::memset(gNodeVT, 0, sizeof(gNodeVT));
     gNodeVT[1] = reinterpret_cast<void *>(&NAddRef);
     gNodeVT[2] = reinterpret_cast<void *>(&NRelease);
@@ -287,13 +385,21 @@ void InitVTables(const difftest::Context &ctx, bool reading)
     std::memset(gProvVT, 0, sizeof(gProvVT));
     gProvVT[23] = reinterpret_cast<void *>(&ProvGet);
     std::memset(gValVT, 0, sizeof(gValVT));
+    gValVT[1] = reinterpret_cast<void *>(&NAddRef);
+    gValVT[2] = reinterpret_cast<void *>(&NRelease);
     gValVT[8] = reinterpret_cast<void *>(&ValCheck);
+    std::memset(gVisVT, 0, sizeof(gVisVT));
+    gVisVT[0] = reinterpret_cast<void *>(&VisBegin);
+    gVisVT[1] = reinterpret_cast<void *>(&VisOnNode);
+    gVisVT[2] = reinterpret_cast<void *>(&VisOnBackEdge);
+    gVisVT[3] = reinterpret_cast<void *>(&VisOnUnreachable);
+    gVisVT[4] = reinterpret_cast<void *>(&VisEnd);
 }
 
 // ----- the plan: what the tree looks like before a call -------------------------------------------------
 
 struct Plan {
-    std::vector<int> elems;  // object indices in the node vector
+    std::vector<int> elems;  // object indices in the node vector (-1 = nullptr)
     uint32_t cap = 0;        // vector capacity (>= elems.size())
     std::string name;        // the name string
     int32_t fakeCount = 0;   // what slot 20 returns
@@ -329,10 +435,9 @@ void RandomInit(Init &in, uint32_t seed)
         if (i == kProviderObj) o.vt = gProvVT;
         if (i == kValidatorObj) o.vt = gValVT;
         if (i == kNameObj) o.vt = gNodeVT; // unused
+        if (i == kVisitorObj) o.vt = gVisVT;
     }
 }
-
-uint32_t gStorageBytes = 0;
 
 // Rebuilds the work environment from `in` and `plan`: the tree bytes with both vtables, the name string, the
 // vector in freshly allocated storage.
@@ -341,24 +446,28 @@ void Prepare(const Init &in, const Plan &plan)
     std::memcpy(gWork.tree, in.tree, 0x60);
     std::memcpy(gWork.objs, in.objs, sizeof(gWork.objs));
     cTSBehaviorTree *t = reinterpret_cast<cTSBehaviorTree *>(gWork.tree);
-    t->mVTable = gTreeVT;
-    t->mVTable2 = gTree2VT;
-    t->mOwned3C = &gWork.objs[kValidatorObj];
-    t->mName.mVTable = GameAddress<void>(cRZString::kVTable);
-    new (&t->mName.mString) std::string(plan.name);
+    shape::VTableAt(t, 0) = gTreeVT;
+    shape::VTableAt(t, 4) = gTree2VT;
+    t->mPrimitives = reinterpret_cast<cITSBehaviorPrimitives *>(&gWork.objs[kValidatorObj]);
+    ::new (&t->mName) cRZString(plan.name);
     uint32_t cap = plan.cap < plan.elems.size() ? static_cast<uint32_t>(plan.elems.size()) : plan.cap;
     if (cap == 0) {
         t->mNodes.mFirst = t->mNodes.mLast = t->mNodes.mEnd = nullptr;
     } else {
         void **st = static_cast<void **>(::operator new(cap * 4));
-        for (uint32_t i = 0; i < cap; ++i) st[i] = i < plan.elems.size() ? static_cast<void *>(&gWork.objs[plan.elems[i]]) : reinterpret_cast<void *>(0xdead0000u + i);
+        for (uint32_t i = 0; i < cap; ++i) {
+            if (i < plan.elems.size())
+                st[i] = plan.elems[i] < 0 ? nullptr : static_cast<void *>(&gWork.objs[plan.elems[i]]);
+            else
+                st[i] = reinterpret_cast<void *>(0xdead0000u + i);
+        }
         t->mNodes.mFirst = st;
         t->mNodes.mLast = st + plan.elems.size();
         t->mNodes.mEnd = st + cap;
     }
     gFakeN = 0;
     for (int e : plan.elems)
-        if (gFakeN < 64) gFakeNodes[gFakeN++] = &gWork.objs[e];
+        if (gFakeN < 64) gFakeNodes[gFakeN++] = e < 0 ? nullptr : &gWork.objs[e];
     gFakeCount = plan.fakeCount;
     gFakeCountHigh = plan.fakeHigh;
     if (!plan.fakeSlots) {
@@ -382,7 +491,9 @@ struct State {
     std::vector<uint8_t> objs;
     bool operator==(const State &o) const
     {
-        return tree == o.tree && name == o.name && nameCap == o.nameCap && elems == o.elems && cap == o.cap && objs == o.objs;
+        return tree.size() == o.tree.size() &&
+               vtpair::SameBytes(tree.data(), o.tree.data(), tree.size()) &&
+               name == o.name && nameCap == o.nameCap && elems == o.elems && cap == o.cap && objs == o.objs;
     }
 };
 
@@ -399,7 +510,7 @@ State Finish()
     for (void **p = t->mNodes.mFirst; p != t->mNodes.mLast; ++p) s.elems.push_back(Norm(*p));
     s.cap = static_cast<uint32_t>(t->mNodes.mEnd - t->mNodes.mFirst);
     s.objs.assign(reinterpret_cast<uint8_t *>(gWork.objs), reinterpret_cast<uint8_t *>(gWork.objs) + sizeof(gWork.objs));
-    t->mName.mString.~basic_string();
+    t->mName.cRZString::~cRZString();
     if (t->mNodes.mFirst) ::operator delete(t->mNodes.mFirst);
     t->mNodes.mFirst = t->mNodes.mLast = t->mNodes.mEnd = nullptr;
     return s;
@@ -423,11 +534,12 @@ void Run(difftest::Context &ctx, const char *what, uint32_t seed, const Init &in
     if ((ra & retMask) != (rb & retMask)) ctx.Fail("%s seed %u: original returned %08x, ours %08x", what, seed, ra, rb);
     if (!(sa == sb)) {
         const char *which = "tree bytes";
-        if (sa.tree == sb.tree) which = sa.name != sb.name || sa.nameCap != sb.nameCap ? "name" : sa.elems != sb.elems || sa.cap != sb.cap ? "vector" : "mock objects";
+        if (vtpair::SameBytes(sa.tree.data(), sb.tree.data(), sa.tree.size()))
+            which = sa.name != sb.name || sa.nameCap != sb.nameCap ? "name" : sa.elems != sb.elems || sa.cap != sb.cap ? "vector" : "mock objects";
         ctx.Fail("%s seed %u: final state differs (%s)", what, seed, which);
     }
     if (ta != gTrace) ctx.Fail("%s seed %u: recorded calls differ (%zu vs %zu words)", what, seed, ta.size(), gTrace.size());
-    if (!(pa == Take())) ctx.Fail("%s seed %u: pool state differs", what, seed);
+    if (!SamePools(pa, Take())) ctx.Fail("%s seed %u: pool state differs", what, seed);
 }
 
 cTSBehaviorTree *Tree() { return reinterpret_cast<cTSBehaviorTree *>(gWork.tree); }
@@ -450,13 +562,13 @@ DIFF_TEST(cTSBehaviorTree_GetClassId, 0x46a120)
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x46a120);
     uint8_t buf[0x60] = {};
     ++ctx.cases;
-    if (orig(buf) != reinterpret_cast<cTSBehaviorTree *>(buf)->GetClassId()) ctx.Fail("GetClassId differs");
+    if (orig(buf) != cTSBehaviorTreeAdapters::GetGZCLSID(reinterpret_cast<cTSBehaviorTree *>(buf), nullptr))
+        ctx.Fail("GetClassId differs");
 }
 
 DIFF_TEST(cTSBehaviorTree_QueryInterface, 0x46d0e0)
 {
     InitVTables(ctx, true);
-    auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0x46d0e0);
     std::mt19937 rng(0x51);
     static constexpr uint32_t kIds[] = {1, 0x5b267c7c, 0xe4fda3d4, 0x456b8f1d, 0, 2, 0x456b8f1c, 0x456b8f1e, 0x5b267c7d, 0xffffffffu};
     for (uint32_t seed = 0; seed < 200; ++seed) {
@@ -468,10 +580,17 @@ DIFF_TEST(cTSBehaviorTree_QueryInterface, 0x46d0e0)
         void *outA = reinterpret_cast<void *>(0x1234);
         void *outB = outA;
         Run(ctx, "QueryInterface", seed, in, plan,
-            [&](uint8_t *t) { outA = reinterpret_cast<void *>(0x1234); return static_cast<uint32_t>(ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0x46d0e0)(t, iid, &outA)) | static_cast<uint32_t>(Norm(outA)) << 8; },
-            [&](uint8_t *t) { outB = reinterpret_cast<void *>(0x1234); return static_cast<uint32_t>(Tree()->QueryInterface(iid, &outB)) | static_cast<uint32_t>(Norm(outB)) << 8; }, 0xffffff00u | 0xff);
+            [&](uint8_t *t) {
+                outA = reinterpret_cast<void *>(0x1234);
+                return static_cast<uint32_t>(ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0x46d0e0)(t, iid, &outA)) |
+                       static_cast<uint32_t>(Norm(outA)) << 8;
+            },
+            [&](uint8_t *) {
+                outB = reinterpret_cast<void *>(0x1234);
+                return static_cast<uint32_t>(cTSBehaviorTreeAdapters::QueryInterface(Tree(), nullptr, iid, &outB)) |
+                       static_cast<uint32_t>(Norm(outB)) << 8;
+            });
     }
-    (void)orig;
 }
 
 DIFF_TEST(cTSBehaviorTree_GetArgCount, 0x46bd30)
@@ -489,7 +608,9 @@ DIFF_TEST(cTSBehaviorTree_GetArgCount, 0x46bd30)
             std::memcpy(in.tree + 0x1c, &v, 2);
             in.tree[0x21] = static_cast<uint8_t>(b);
             Plan plan;
-            Run(ctx, "GetArgCount", seed, in, plan, [&](uint8_t *t) { return orig(t); }, [&](uint8_t *) { return Tree()->GetArgCount(); });
+            // Narrowing (0x46bd30): only low byte al is defined; original leaves mVersion's high byte in ah.
+            Run(ctx, "GetArgCount", seed, in, plan, [&](uint8_t *t) { return orig(t); },
+                [&](uint8_t *) { return static_cast<uint32_t>(cTSBehaviorTreeAdapters::GetArgCount(Tree(), nullptr)); }, 0xff);
         }
 }
 
@@ -508,7 +629,9 @@ DIFF_TEST(cTSBehaviorTree_GetLocalCount, 0x46a7d0)
             std::memcpy(in.tree + 0x1c, &v, 2);
             in.tree[0x22] = static_cast<uint8_t>(b);
             Plan plan;
-            Run(ctx, "GetLocalCount", seed, in, plan, [&](uint8_t *t) { return orig(t); }, [&](uint8_t *) { return Tree()->GetLocalCount(); });
+            // Narrowing (0x46a7d0): only low byte al is defined; original leaves mVersion's high byte in ah.
+            Run(ctx, "GetLocalCount", seed, in, plan, [&](uint8_t *t) { return orig(t); },
+                [&](uint8_t *) { return static_cast<uint32_t>(cTSBehaviorTreeAdapters::GetLocalCount(Tree(), nullptr)); }, 0xff);
         }
 }
 
@@ -522,7 +645,8 @@ DIFF_TEST(cTSBehaviorTree_SetLocalCount, 0x46e150)
         RandomInit(in, seed);
         Plan plan;
         uint32_t v = rng();
-        Run(ctx, "SetLocalCount", seed, in, plan, [&](uint8_t *t) { orig(t, v); return 0u; }, [&](uint8_t *) { Tree()->SetLocalCount(v); return 0u; });
+        Run(ctx, "SetLocalCount", seed, in, plan, [&](uint8_t *t) { orig(t, v); return 0u; },
+            [&](uint8_t *) { cTSBehaviorTreeAdapters::SetLocalCount(Tree(), nullptr, v); return 0u; });
     }
 }
 
@@ -536,7 +660,8 @@ DIFF_TEST(cTSBehaviorTree_SetFlags, 0x46e0d0)
         RandomInit(in, seed);
         Plan plan;
         uint32_t v = rng();
-        Run(ctx, "SetFlags", seed, in, plan, [&](uint8_t *t) { orig(t, v); return 0u; }, [&](uint8_t *) { Tree()->SetFlags(v); return 0u; });
+        Run(ctx, "SetFlags", seed, in, plan, [&](uint8_t *t) { orig(t, v); return 0u; },
+            [&](uint8_t *) { cTSBehaviorTreeAdapters::SetFlags(Tree(), nullptr, v); return 0u; });
     }
 }
 
@@ -549,7 +674,8 @@ DIFF_TEST(cTSBehaviorTree_GetNodeCount, 0x46a190)
         RandomInit(in, seed);
         Plan plan;
         // Only ax is defined: the original leaves the upper half of eax as it was.
-        Run(ctx, "GetNodeCount", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t)); }, [&](uint8_t *) { return static_cast<uint32_t>(Tree()->GetNodeCount()); }, 0xffff);
+        Run(ctx, "GetNodeCount", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t)); },
+            [&](uint8_t *) { return static_cast<uint32_t>(cTSBehaviorTreeAdapters::GetNodeCount(Tree(), nullptr)); }, 0xffff);
     }
 }
 
@@ -567,7 +693,8 @@ DIFF_TEST(cTSBehaviorTree_GetNode, 0x46a170)
                 Plan plan;
                 for (uint32_t i = 0; i < n; ++i) plan.elems.push_back(static_cast<int>(rng() % 30));
                 plan.cap = cap > n ? cap : n;
-                Run(ctx, "GetNode", seed, in, plan, [&](uint8_t *t) { return Norm(orig(t, index)); }, [&](uint8_t *) { return Norm(Tree()->GetNode(index)); });
+                Run(ctx, "GetNode", seed, in, plan, [&](uint8_t *t) { return Norm(orig(t, index)); },
+                    [&](uint8_t *) { return Norm(cTSBehaviorTreeAdapters::GetNode(Tree(), nullptr, index)); });
             }
         }
     }
@@ -577,19 +704,58 @@ DIFF_TEST(cTSBehaviorTree_SetName, 0x46e170)
 {
     InitVTables(ctx, true);
     std::mt19937 rng(0x17);
-    // The call goes to slot 16 of the name object (cRZString::operator=, the image's own code on both sides).
     auto orig = ctx.Original<void *(__thiscall *)(void *, void *)>(0x46e170);
     for (uint32_t seed = 0; seed < 100; ++seed) {
         Init in;
         RandomInit(in, seed);
         Plan plan;
         plan.name = RandomName(rng);
-        // The argument: a cRZString of the game, built per side from the same text (it is read, not changed).
         std::string text = RandomName(rng);
-        cRZString arg;
-        arg.Construct(text.c_str());
-        Run(ctx, "SetName", seed, in, plan, [&](uint8_t *t) { return Norm(orig(t, &arg)); }, [&](uint8_t *) { return Norm(Tree()->SetName(&arg)); });
-        arg.Destruct();
+        cRZString arg(text.c_str());
+        Run(ctx, "SetName", seed, in, plan, [&](uint8_t *t) { return Norm(orig(t, &arg)); },
+            [&](uint8_t *) { return Norm(cTSBehaviorTreeAdapters::SetName(Tree(), nullptr, &arg)); });
+    }
+}
+
+DIFF_TEST(cTSBehaviorTree_SetPrimitives, 0x46e120)
+{
+    InitVTables(ctx, true);
+    auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x46e120);
+    for (int oldIdx : {-1, 0, 1}) {
+        for (int newIdx : {-1, 0, 1, 2}) {
+            Init in;
+            RandomInit(in, static_cast<uint32_t>((oldIdx + 2) * 17 + (newIdx + 2)));
+            Plan plan;
+            void *oldPtr = oldIdx < 0 ? nullptr : static_cast<void *>(&gWork.objs[oldIdx]);
+            void *newPtr = newIdx < 0 ? nullptr : static_cast<void *>(&gWork.objs[newIdx]);
+            Run(ctx, "SetPrimitives", static_cast<uint32_t>((oldIdx + 2) * 10 + newIdx + 2), in, plan,
+                [&](uint8_t *t) {
+                    reinterpret_cast<cTSBehaviorTree *>(t)->mPrimitives = reinterpret_cast<cITSBehaviorPrimitives *>(oldPtr);
+                    orig(t, newPtr);
+                    return 0u;
+                },
+                [&](uint8_t *) {
+                    Tree()->mPrimitives = reinterpret_cast<cITSBehaviorPrimitives *>(oldPtr);
+                    Tree()->cTSBehaviorTree::SetPrimitives(reinterpret_cast<cITSBehaviorPrimitives *>(newPtr));
+                    return 0u;
+                });
+        }
+    }
+}
+
+DIFF_TEST(cTSBehaviorTree_Release, 0x437f80)
+{
+    InitVTables(ctx, true);
+    auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x437f80);
+    static constexpr uint32_t kCounts[] = {0, 1, 2, 3, 10, 0x80000000u, 0xffffffffu};
+    for (uint32_t seed = 0; seed < 7; ++seed) {
+        Init in;
+        RandomInit(in, 0x900 + seed);
+        uint32_t rc = kCounts[seed];
+        std::memcpy(in.tree + 0x18, &rc, 4);
+        Plan plan;
+        Run(ctx, "Release", seed, in, plan, [&](uint8_t *t) { return orig(t); },
+            [&](uint8_t *) { return Tree()->cTSBehaviorTree::Release(); });
     }
 }
 
@@ -608,7 +774,8 @@ DIFF_TEST(cTSBehaviorTree_ClearNodes, 0x469c90)
         for (uint32_t i = 0; i < n; ++i) plan.elems.push_back(static_cast<int>(rng() % 30));
         if (seed % 5 == 1 && n) plan.elems[rng() % n] = kNameObj; // a null-free vector; objects may repeat
         plan.cap = n + rng() % 3;
-        Run(ctx, "ClearNodes", seed, in, plan, [&](uint8_t *t) { orig(t); return 0u; }, [&](uint8_t *) { Tree()->ClearNodes(); return 0u; });
+        Run(ctx, "ClearNodes", seed, in, plan, [&](uint8_t *t) { orig(t); return 0u; },
+            [&](uint8_t *) { cTSBehaviorTreeAdapters::ClearNodes(Tree(), nullptr); return 0u; });
     }
 }
 
@@ -626,17 +793,23 @@ DIFF_TEST(cTSBehaviorTree_IsJumpTarget, 0x46c3f0)
         for (uint32_t i = 0; i < n; ++i) {
             int idx = static_cast<int>(i);
             plan.elems.push_back(idx);
-            // Targets: small values so that matches happen; some with garbage above the low 16 bits.
             in.objs[idx].trueT = (rng() % 3 ? rng() % (n + 2) : 0xfffe) | (rng() % 2 ? 0xabcd0000u : 0u);
             in.objs[idx].falseT = (rng() % 3 ? rng() % (n + 2) : 0xfffe) | (rng() % 2 ? 0x12340000u : 0u);
         }
-        // A count above the vector size would make the original dereference a null node; smaller counts are fine.
         plan.fakeCount = rng() % 5 == 0 && n ? static_cast<int32_t>(n) - static_cast<int32_t>(rng() % 2) : static_cast<int32_t>(n);
         if (rng() % 8 == 0) plan.fakeCount = -static_cast<int32_t>(rng() % 5) - 1;
         plan.fakeHigh = rng() % 2 ? rng() & 0xffff : 0;
         for (int32_t index : {-3, -1, 0, 1, 2, 3, 7, 8, 9, 0xfffe, 0x7fffffff}) {
-            Run(ctx, "IsJumpTarget", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, index)); }, [&](uint8_t *) { return static_cast<uint32_t>(Tree()->IsJumpTarget(index)); }, 0xff);
+            Run(ctx, "IsJumpTarget", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, index)); },
+                [&](uint8_t *) { return static_cast<uint32_t>(cTSBehaviorTreeAdapters::IsJumpTarget(Tree(), nullptr, index)); }, 0xff);
         }
+    }
+    // UB-guard narrowing (0x46c3f0): failed Read can leave mNodeCount > mNodes.Size(); verify null nodes do not crash.
+    {
+        cTSBehaviorTree tree;
+        tree.mNodeCount = 3;
+        ++ctx.cases;
+        if (tree.IsJumpTarget(1)) ctx.Fail("IsJumpTarget null-node narrowing: expected false");
     }
 }
 
@@ -654,7 +827,6 @@ DIFF_TEST(cTSBehaviorTree_CheckNode, 0x46c470)
         for (uint32_t i = 0; i < n; ++i) {
             int idx = static_cast<int>(i);
             plan.elems.push_back(idx);
-            // Opcodes around the 0x100 limit (primitive vs subroutine call), including negative 16-bit values.
             static constexpr uint32_t kOps[] = {0, 1, 0xff, 0x100, 0x101, 0x7fff, 0x8000, 0xffff, 0x8100};
             in.objs[idx].opcode = (rng() % 2 ? kOps[rng() % 9] : rng() % 0x200) | (rng() % 2 ? 0x55550000u : 0u);
             in.objs[idx].trueT = rng() % 4 == 0 ? 0xfffe : rng() % 6;
@@ -667,8 +839,25 @@ DIFF_TEST(cTSBehaviorTree_CheckNode, 0x46c470)
         if (rng() % 10 == 0) plan.fakeCount = -2;
         plan.fakeHigh = rng() % 2 ? rng() & 0xffff : 0;
         for (int16_t index : {int16_t(-2), int16_t(-1), int16_t(0), int16_t(1), int16_t(2), int16_t(3), int16_t(5), int16_t(6), int16_t(7)}) {
-            Run(ctx, "CheckNode", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, index)); }, [&](uint8_t *) { return static_cast<uint32_t>(Tree()->CheckNode(index)); }, 0xff);
+            Run(ctx, "CheckNode", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, index)); },
+                [&](uint8_t *) { return static_cast<uint32_t>(cTSBehaviorTreeAdapters::CheckNode(Tree(), nullptr, index)); }, 0xff);
         }
+    }
+    // UB-guard narrowing (0x46c470): failed Read can leave mNodeCount > mNodes.Size(); verify subroutine check handles null nodes safely.
+    {
+        cTSBehaviorTree tree;
+        cTSBehaviorNode subNode;
+        subNode.mRefCount = 2;
+        subNode.mOpcode = 0x100;
+        subNode.mTrue = 0xfffd;
+        subNode.mFalse = 0xfffc;
+        void *elems[1] = {&subNode};
+        tree.mNodes = {elems, elems + 1, elems + 1};
+        tree.mNodeCount = 3;
+        uint8_t ok = tree.CheckNode(0);
+        tree.mNodes = {nullptr, nullptr, nullptr};
+        ++ctx.cases;
+        if (ok != 1) ctx.Fail("CheckNode null-node narrowing: expected 1, got %u", ok);
     }
 }
 
@@ -684,10 +873,23 @@ DIFF_TEST(cTSBehaviorTree_ExportTo, 0x469cb0)
         uint32_t n = seed % 6 == 0 ? 0 : rng() % 8;
         for (uint32_t i = 0; i < n; ++i) plan.elems.push_back(static_cast<int>(i));
         plan.cap = n;
-        // The count in the tree's own field (slot 22 serves the nodes); it decides the loop, as a signed 16-bit value.
         uint16_t count = seed % 7 == 1 ? 0 : seed % 7 == 2 ? 0x8000 + rng() % 4 : static_cast<uint16_t>(n);
         std::memcpy(in.tree + 0x1e, &count, 2);
-        Run(ctx, "ExportTo", seed, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kSinkObj]); return 0u; }, [&](uint8_t *) { Tree()->ExportTo(&gWork.objs[kSinkObj]); return 0u; });
+        Run(ctx, "ExportTo", seed, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kSinkObj]); return 0u; },
+            [&](uint8_t *) {
+                cTSBehaviorTreeAdapters::ExportTo(Tree(), nullptr, reinterpret_cast<cITSBehaviorTree *>(&gWork.objs[kSinkObj]));
+                return 0u;
+            });
+    }
+    // UB-guard narrowing (0x469cb0): failed Read can leave mNodeCount > mNodes.Size(); verify null slots do not crash.
+    {
+        cTSBehaviorTree tree;
+        tree.mNodeCount = 2;
+        gWork.objs[kSinkObj].vt = gSinkVT;
+        gTrace.clear();
+        tree.ExportTo(reinterpret_cast<cITSBehaviorTree *>(&gWork.objs[kSinkObj]));
+        ++ctx.cases;
+        if (gTrace.empty()) ctx.Fail("ExportTo null-node narrowing: expected header sink calls");
     }
 }
 
@@ -696,7 +898,6 @@ DIFF_TEST(cTSBehaviorTree_AnalyseFlags, 0x469a30)
     InitVTables(ctx, true);
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x469a30);
     std::mt19937 rng(0x1c);
-    // Opcodes: the ones the switch names (2, 20, 28, 50, 126), their neighbours, the 0x100 limit, subroutine calls.
     const std::vector<uint32_t> ops = {0, 1, 2, 3, 19, 20, 21, 27, 28, 29, 49, 50, 51, 100, 125, 126, 127, 128, 0xff, 0x100, 0x101, 0x1ff, 0x2000, 0x7fff, 0x8000, 0xffff};
     for (uint32_t seed = 0; seed < 600; ++seed) {
         Init in;
@@ -707,9 +908,8 @@ DIFF_TEST(cTSBehaviorTree_AnalyseFlags, 0x469a30)
             int idx = static_cast<int>(i);
             plan.elems.push_back(idx);
             in.objs[idx].opcode = (rng() % 4 ? ops[rng() % ops.size()] : rng() % 0x300) | (rng() % 2 ? 0x77770000u : 0u);
-            // Operand bytes: the values the nested tables pick on (+0xa: 12, 28, 29 and neighbours; +9: 3..21).
             static constexpr uint8_t kA[] = {11, 12, 13, 14, 15, 16, 17, 18, 27, 28, 29, 30, 0, 255};
-            in.objs[idx].param[0xa] = rng() % 2 ? kA[rng() % 14] : rng() % 2 ? static_cast<uint8_t>(rng()) : static_cast<uint8_t>(12 + (rng() % 3) * 8 + (rng() % 3 == 0)); // 12, 20, 28, 29
+            in.objs[idx].param[0xa] = rng() % 2 ? kA[rng() % 14] : rng() % 2 ? static_cast<uint8_t>(rng()) : static_cast<uint8_t>(12 + (rng() % 3) * 8 + (rng() % 3 == 0));
             in.objs[idx].param[9] = rng() % 3 ? static_cast<uint8_t>(2 + rng() % 21) : static_cast<uint8_t>(rng());
         }
         for (int k = 0; k < 9; ++k) {
@@ -720,15 +920,16 @@ DIFF_TEST(cTSBehaviorTree_AnalyseFlags, 0x469a30)
         uint16_t count = seed % 8 == 1 ? static_cast<uint16_t>(n + 2) : seed % 8 == 2 ? 0x8001 : seed % 8 == 3 ? 0 : static_cast<uint16_t>(n);
         std::memcpy(in.tree + 0x1e, &count, 2);
         plan.cap = n;
-        // count > n would read past the vector: the original reads a null node and crashes; keep it consistent.
         if (static_cast<int16_t>(count) > static_cast<int16_t>(n)) {
             count = static_cast<uint16_t>(n);
             std::memcpy(in.tree + 0x1e, &count, 2);
         }
-        Run(ctx, "AnalyseFlags", seed, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kProviderObj]); return 0u; }, [&](uint8_t *) { Tree()->AnalyseFlags(&gWork.objs[kProviderObj]); return 0u; });
+        Run(ctx, "AnalyseFlags", seed, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kProviderObj]); return 0u; },
+            [&](uint8_t *) {
+                cTSBehaviorTreeAdapters::AnalyseFlags(Tree(), nullptr, reinterpret_cast<ifaces::cTSBehavior *>(&gWork.objs[kProviderObj]));
+                return 0u;
+            });
     }
-    // Opcode 2 alone, over every operand byte pair around the values the nested tables pick on: byte +0xa in
-    // 10..32 and 0xff, byte +9 in 0..31 and 0xff.
     for (uint32_t a = 10; a <= 33; ++a) {
         for (uint32_t b = 0; b <= 32; ++b) {
             Init in;
@@ -742,8 +943,123 @@ DIFF_TEST(cTSBehaviorTree_AnalyseFlags, 0x469a30)
             uint16_t count = 1;
             std::memcpy(in.tree + 0x1e, &count, 2);
             in.tree[0x23] = 0;
-            Run(ctx, "AnalyseFlags(op 2)", a * 64 + b, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kProviderObj]); return 0u; }, [&](uint8_t *) { Tree()->AnalyseFlags(&gWork.objs[kProviderObj]); return 0u; });
+            Run(ctx, "AnalyseFlags(op 2)", a * 64 + b, in, plan, [&](uint8_t *t) { orig(t, &gWork.objs[kProviderObj]); return 0u; },
+                [&](uint8_t *) {
+                    cTSBehaviorTreeAdapters::AnalyseFlags(Tree(), nullptr, reinterpret_cast<ifaces::cTSBehavior *>(&gWork.objs[kProviderObj]));
+                    return 0u;
+                });
         }
+    }
+    // UB-guard narrowing (0x469a30): failed Read can leave mNodeCount > mNodes.Size(); verify null slots do not crash.
+    {
+        cTSBehaviorTree tree;
+        tree.mNodeCount = 2;
+        tree.AnalyseFlags(reinterpret_cast<ifaces::cTSBehavior *>(&gWork.objs[kProviderObj]));
+        ++ctx.cases;
+        if (tree.mFlags != 1) ctx.Fail("AnalyseFlags null-node narrowing: expected flags=1, got %u", tree.mFlags);
+    }
+}
+
+DIFF_TEST(cTSBehaviorTree_VisitGraph, 0x46e3f0)
+{
+    InitVTables(ctx, true);
+    auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x46e3f0);
+    auto runCase = [&](uint32_t seed, const Init &in, const Plan &plan) {
+        Run(ctx, "VisitGraph", seed, in, plan,
+            [&](uint8_t *t) { orig(t, &gWork.objs[kVisitorObj]); return 0u; },
+            [&](uint8_t *) {
+                cTSBehaviorTreeAdapters::VisitGraph(Tree(), nullptr, reinterpret_cast<cITSBehaviorTreeVisitor *>(&gWork.objs[kVisitorObj]));
+                return 0u;
+            });
+    };
+
+    // Directed graph topologies:
+    // 0: empty tree (node 0 is null)
+    {
+        Init in;
+        RandomInit(in, 1);
+        Plan plan;
+        plan.fakeCount = 0;
+        runCase(1, in, plan);
+    }
+    // 1: diamond where false branch reaches node 3 in depth 1 while true branch reaches node 3 in depth 2
+    //    (exercises minDepth update in Pass 1 + OnBackEdge in Pass 2 + unreachable node 4 in Pass 3)
+    {
+        Init in;
+        RandomInit(in, 2);
+        Plan plan;
+        for (int i = 0; i < 5; ++i) plan.elems.push_back(i);
+        plan.fakeCount = 5;
+        in.objs[0].trueT = 1;
+        in.objs[0].falseT = 3;
+        in.objs[1].trueT = 2;
+        in.objs[1].falseT = 0xfffe;
+        in.objs[2].trueT = 3;
+        in.objs[2].falseT = 0xfffd;
+        in.objs[3].trueT = 0xfffc;
+        in.objs[3].falseT = 0xffff;
+        in.objs[4].trueT = 0; // unreachable
+        in.objs[4].falseT = 0;
+        runCase(2, in, plan);
+    }
+    // 2: reverse diamond (true hits 3 at depth 2 first, false hits 3 at depth 1 second -> depth < minDepth[3]!)
+    {
+        Init in;
+        RandomInit(in, 3);
+        Plan plan;
+        for (int i = 0; i < 5; ++i) plan.elems.push_back(i);
+        plan.fakeCount = 5;
+        in.objs[0].trueT = 1;
+        in.objs[0].falseT = 3;
+        in.objs[1].trueT = 2;
+        in.objs[1].falseT = 2; // true == false deduplication
+        in.objs[2].trueT = 3;
+        in.objs[2].falseT = 2; // self-loop on false
+        in.objs[3].trueT = 3;  // self-loop on true
+        in.objs[3].falseT = 0; // back-edge to root (minDepth[0] == 0 < depth)
+        in.objs[4].trueT = 0xfffe;
+        in.objs[4].falseT = 0xfffe;
+        runCase(3, in, plan);
+    }
+    // 3: cycle 0 -> 1 -> 2 -> 0 + null node in middle + negative fakeCount
+    {
+        Init in;
+        RandomInit(in, 4);
+        Plan plan;
+        plan.elems = {0, 1, -1, 3};
+        plan.fakeCount = 4;
+        in.objs[0].trueT = 1;
+        in.objs[0].falseT = 2;
+        in.objs[1].trueT = 0;
+        in.objs[1].falseT = 3;
+        in.objs[3].trueT = 0xfffc;
+        in.objs[3].falseT = 0xfffb; // < 0xfffc, out-of-range -> null node
+        runCase(4, in, plan);
+    }
+    // 4: 120 random graphs (DAGs, cycles, unreachable nodes, special targets 0xfffb..0xffff)
+    std::mt19937 rng(0x3535);
+    for (uint32_t seed = 10; seed < 130; ++seed) {
+        Init in;
+        RandomInit(in, seed);
+        Plan plan;
+        uint32_t n = rng() % 12;
+        for (uint32_t i = 0; i < n; ++i) {
+            plan.elems.push_back(rng() % 15 == 0 ? -1 : static_cast<int>(i));
+            auto pickTarget = [&]() -> uint32_t {
+                uint32_t r = rng() % 10;
+                if (r == 0) return 0xfffbu;
+                if (r == 1) return 0xfffcu;
+                if (r == 2) return 0xfffdu;
+                if (r == 3) return 0xfffeu;
+                if (r == 4) return 0xffffu;
+                return n ? rng() % n : 0u;
+            };
+            in.objs[i].trueT = pickTarget() | (rng() % 2 ? 0xaa0000u : 0u);
+            in.objs[i].falseT = (rng() % 5 == 0 ? in.objs[i].trueT : pickTarget()) | (rng() % 2 ? 0x550000u : 0u);
+        }
+        plan.fakeCount = rng() % 10 == 0 ? -1 : static_cast<int32_t>(n);
+        plan.fakeHigh = rng() % 2 ? (rng() & 0xffffu) : 0u;
+        runCase(seed, in, plan);
     }
 }
 
@@ -758,15 +1074,40 @@ DIFF_TEST(cTSBehaviorTree_Write, 0x46ef80)
         Init in;
         RandomInit(in, seed);
         Plan plan;
-        // Names up to 0x40 bytes. ORIGINAL-BUG: a longer name overflows the 0x40-byte block (not tested).
+        // Names up to 0x40 bytes for differential parity. UB-guard narrowing (0x46ef80): original memcpy'd full
+        // length into the 0x40-byte buffer (heap overflow); ours clamps to 0x40 bytes, verified below.
         plan.name = RandomName(rng);
         uint32_t n = seed % 6 == 0 ? 0 : rng() % 7;
         for (uint32_t i = 0; i < n; ++i) plan.elems.push_back(static_cast<int>(i));
         plan.cap = n;
         gErrAt = seed % 3 == 0 ? 0xffffffffu : rng() % (n + 6);
-        Run(ctx, "Write", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, &gWork.objs[kStreamObj])); }, [&](uint8_t *) { return static_cast<uint32_t>(Tree()->Write(&gWork.objs[kStreamObj])); }, 0xff);
+        Run(ctx, "Write", seed, in, plan,
+            [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, &gWork.objs[kStreamObj])); },
+            [&](uint8_t *) {
+                return static_cast<uint32_t>(cTSBehaviorTreeAdapters::Write(Tree(), nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&gWork.objs[kStreamObj])));
+            },
+            0xff);
     }
     gErrAt = 0xffffffffu;
+    // UB-guard narrowing (0x46ef80): verify our Write clamps names of length 0x41..0x50 to 0x40 bytes cleanly.
+    for (size_t len = 0x41; len <= 0x50; ++len) {
+        cTSBehaviorTree tree;
+        std::string longName;
+        longName.reserve(len);
+        for (size_t i = 0; i < len; ++i) longName.push_back(static_cast<char>('a' + (i % 26)));
+        tree.mName.mString = longName;
+        gWork.objs[kStreamObj].vt = gStreamVT;
+        gErrCalls = 0;
+        gTrace.clear();
+        bool ok = tree.Write(reinterpret_cast<ifaces::cIGZOStream *>(&gWork.objs[kStreamObj]));
+        ++ctx.cases;
+        if (!ok || gTrace.size() < 19) ctx.Fail("Write long-name narrowing len=%zu failed (ok=%d trace=%zu)", len, ok, gTrace.size());
+        // WrBlock logs: tag 0x311, stream id, len(0x40), then 16 dwords of the 0x40-byte block.
+        uint8_t written[0x40];
+        for (size_t i = 0; i < 16; ++i) std::memcpy(written + i * 4, &gTrace[3 + i], 4);
+        if (std::memcmp(written, longName.data(), 0x40) != 0)
+            ctx.Fail("Write long-name narrowing len=%zu: 0x40-byte prefix mismatch", len);
+    }
 }
 
 DIFF_TEST(cTSBehaviorTree_Read, 0x46d530)
@@ -776,7 +1117,6 @@ DIFF_TEST(cTSBehaviorTree_Read, 0x46d530)
     NodePoolFixture npool(ctx);
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x46d530);
     std::mt19937 rng(0x1e);
-    // Format words: the old format (a positive node count) and every signature 0x8000..0x8009, then others.
     std::vector<uint16_t> versions = {0, 1, 2, 3, 7, 0x7fff, 0x8000, 0x8001, 0x8002, 0x8003, 0x8004, 0x8005, 0x8006, 0x8007, 0x8008, 0x8009, 0x800a, 0xffff, 0xc000};
     const std::vector<PoolCase> cases = PoolCases(6, 127);
     uint32_t seed = 0;
@@ -793,18 +1133,58 @@ DIFF_TEST(cTSBehaviorTree_Read, 0x46d530)
             uint32_t before = rng() % 5;
             for (uint32_t i = 0; i < before; ++i) plan.elems.push_back(static_cast<int>(rng() % 30));
             plan.cap = before + (rng() % 3 == 0 ? 0 : rng() % 20);
-            // Node count of the new format: small, sometimes none, negative, or large with a stream error that stops it.
             static constexpr uint16_t kCounts[] = {0, 1, 2, 5, 9, 12, 0x8000, 0xffff, 0x7fff};
             gScript6[0] = v;
             gScript6[1] = kCounts[rng() % 9];
             bool huge = (v == 0x7fff || gScript6[1] == 0x7fff);
             gErrAt = huge ? 14 + rng() % 8 : seed % 4 == 0 ? rng() % 30 : 0xffffffffu;
             uint32_t gen = seed * 2654435761u + 1;
-            Run(ctx, "Read", seed, in, plan, [&](uint8_t *t) { gRand = gen; return static_cast<uint32_t>(orig(t, &gWork.objs[kStreamObj])); },
-                [&](uint8_t *) { gRand = gen; return static_cast<uint32_t>(Tree()->Read(&gWork.objs[kStreamObj])); }, 0xff);
+            Run(ctx, "Read", seed, in, plan,
+                [&](uint8_t *t) { gRand = gen; return static_cast<uint32_t>(orig(t, &gWork.objs[kStreamObj])); },
+                [&](uint8_t *) {
+                    gRand = gen;
+                    return static_cast<uint32_t>(cTSBehaviorTreeAdapters::Read(Tree(), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&gWork.objs[kStreamObj])));
+                },
+                0xff);
         }
     }
     gErrAt = 0xffffffffu;
+    // UB-guard narrowing (0x46d530): verify our Read handles a 0x40-byte name field with no NUL terminator cleanly.
+    {
+        cTSBehaviorTree tree;
+        gWork.objs[kStreamObj].vt = gStreamVT;
+        gForceNoNulBlock = true;
+        g6Calls = 0;
+        gScript6[0] = 0x8009;
+        gScript6[1] = 0;
+        gErrCalls = 0;
+        gRand = 0x1234u;
+        bool ok = tree.Read(reinterpret_cast<ifaces::cIGZIStream *>(&gWork.objs[kStreamObj]));
+        gForceNoNulBlock = false;
+        ++ctx.cases;
+        std::string expected(0x40, 'A');
+        for (size_t i = 0; i < 0x40; ++i) expected[i] = static_cast<char>('A' + (i % 26));
+        if (!ok || tree.mName.mString != expected)
+            ctx.Fail("Read no-NUL narrowing: ok=%d len=%zu", ok, tree.mName.mString.size());
+    }
+    // UB-guard narrowing (0x46d530): verify our Read zero-initializes the name buffer when GetVoid writes nothing.
+    {
+        cTSBehaviorTree tree;
+        tree.mName.mString = "prior";
+        gWork.objs[kStreamObj].vt = gStreamVT;
+        gSilentRdBlock = true;
+        g6Calls = 0;
+        gScript6[0] = 0x8009;
+        gScript6[1] = 0;
+        gErrCalls = 0;
+        gRand = 0x5678u;
+        DirtyStackFrame();
+        bool ok = tree.Read(reinterpret_cast<ifaces::cIGZIStream *>(&gWork.objs[kStreamObj]));
+        gSilentRdBlock = false;
+        ++ctx.cases;
+        if (!ok || !tree.mName.mString.empty())
+            ctx.Fail("Read silent-GetVoid narrowing: ok=%d len=%zu", ok, tree.mName.mString.size());
+    }
 }
 
 DIFF_TEST(cTSBehaviorTree_AddNode, 0x469910)
@@ -827,14 +1207,18 @@ DIFF_TEST(cTSBehaviorTree_AddNode, 0x469910)
             Plan plan;
             uint32_t n = rng() % 6;
             for (uint32_t i = 0; i < n; ++i) plan.elems.push_back(static_cast<int>(rng() % 30));
-            plan.cap = k % 2 ? n : n + 1 + rng() % 4; // full (grows) or with room
+            plan.cap = k % 2 ? n : n + 1 + rng() % 4;
             plan.fakeSlots = true;
             uint32_t opcode = rng() % 3 ? rng() % 0x80 : static_cast<uint32_t>(rng());
             uint32_t tt = rng(), ff = rng();
             alignas(4) uint8_t param[0x18];
             for (auto &x : param) x = static_cast<uint8_t>(rng());
-            Run(ctx, "AddNode", seed, in, plan, [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, opcode, tt, ff, param)); },
-                [&](uint8_t *) { return static_cast<uint32_t>(Tree()->AddNode(opcode, tt, ff, reinterpret_cast<const XPrimParam *>(param))); }, 0xff);
+            Run(ctx, "AddNode", seed, in, plan,
+                [&](uint8_t *t) { return static_cast<uint32_t>(orig(t, opcode, tt, ff, param)); },
+                [&](uint8_t *) {
+                    return static_cast<uint32_t>(cTSBehaviorTreeAdapters::AddNode(Tree(), nullptr, opcode, tt, ff, reinterpret_cast<const XPrimParam *>(param)));
+                },
+                0xff);
         }
     }
     // The size limit: a vector of 0xfffb pointers is full (no element is dereferenced).
@@ -843,7 +1227,6 @@ DIFF_TEST(cTSBehaviorTree_AddNode, 0x469910)
         RandomInit(in, size);
         Plan plan;
         uint8_t param[0x18] = {};
-        // Fake vector: addresses only (nothing is dereferenced when the limit stops the call).
         Prepare(in, plan);
         void **fake = reinterpret_cast<void **>(0x10000000);
         Tree()->mNodes.mFirst = fake;
@@ -853,11 +1236,11 @@ DIFF_TEST(cTSBehaviorTree_AddNode, 0x469910)
         uint8_t ra = orig(gWork.tree, 1, 2, 3, param);
         Snapshot pa = Take();
         Restore(start);
-        bool rb = Tree()->AddNode(1, 2, 3, reinterpret_cast<const XPrimParam *>(param));
+        bool rb = cTSBehaviorTreeAdapters::AddNode(Tree(), nullptr, 1, 2, 3, reinterpret_cast<const XPrimParam *>(param));
         ++ctx.cases;
-        if ((ra != 0) != rb || !(pa == Take()) || Tree()->mNodes.Size() != size) ctx.Fail("AddNode at the limit %u differs", size);
+        if ((ra != 0) != rb || !SamePools(pa, Take()) || Tree()->mNodes.Size() != size) ctx.Fail("AddNode at the limit %u differs", size);
         Tree()->mNodes.mFirst = Tree()->mNodes.mLast = Tree()->mNodes.mEnd = nullptr;
-        Tree()->mName.mString.~basic_string();
+        Tree()->mName.cRZString::~cRZString();
     }
 }
 
@@ -871,13 +1254,17 @@ DIFF_TEST(cTSBehaviorTree_Create, 0x46a020)
         cTSBehaviorTree *a = orig();
         cTSBehaviorTree *b = cTSBehaviorTree::Create();
         ++ctx.cases;
+        if (!vtpair::IsTableOf(vtpair::WordAt(b, 0), vtpair::Side::Ours, cTSBehaviorTree::kOriginalVTable) ||
+            !vtpair::IsTableOf(vtpair::WordAt(b, 4), vtpair::Side::Ours, cTSBehaviorTree::kOriginalPersistVTable)) {
+            ctx.Fail("Create: our tree does not carry our vtables");
+        }
         std::vector<uint8_t> ba(reinterpret_cast<uint8_t *>(a), reinterpret_cast<uint8_t *>(a) + 0x60);
         std::vector<uint8_t> bb(reinterpret_cast<uint8_t *>(b), reinterpret_cast<uint8_t *>(b) + 0x60);
         // +0x25..0x27 are padding the constructor never writes.
         for (int k = 0x25; k < 0x28; ++k) ba[k] = bb[k] = 0;
-        if (ba != bb) ctx.Fail("Create: the constructed objects differ");
-        a->mName.mString.~basic_string();
-        b->mName.mString.~basic_string();
+        if (!vtpair::SameBytes(ba.data(), bb.data(), ba.size())) ctx.Fail("Create: the constructed objects differ");
+        a->mName.cRZString::~cRZString();
+        b->mName.cRZString::~cRZString();
         ::operator delete(a);
         ::operator delete(b);
     }
@@ -885,8 +1272,6 @@ DIFF_TEST(cTSBehaviorTree_Create, 0x46a020)
 
 namespace {
 
-// A tree on the heap for the destructor: vtables, name, owned objects, vector storage (small or the large
-// aligned layout), optionally with a null element.
 struct HeapTree {
     uint8_t *tree = nullptr;
     void *rawStorage = nullptr; // the block to free for the vector
@@ -899,19 +1284,17 @@ HeapTree BuildHeapTree(std::mt19937 &rng, uint32_t nElems, uint32_t cap, bool bi
     h.tree = static_cast<uint8_t *>(::operator new(0x60));
     for (int i = 0; i < 0x60; ++i) h.tree[i] = static_cast<uint8_t>(rng());
     cTSBehaviorTree *t = reinterpret_cast<cTSBehaviorTree *>(h.tree);
-    t->mVTable = gTreeVT;
-    t->mVTable2 = gTree2VT;
-    t->mName.mVTable = GameAddress<void>(cRZString::kVTable);
-    new (&t->mName.mString) std::string(RandomName(rng, 80));
-    t->mOwned3C = owned ? &gWork.objs[kValidatorObj] : nullptr;
-    t->mOwned38 = owned ? &gWork.objs[kSinkObj] : nullptr;
+    shape::VTableAt(t, 0) = gTreeVT;
+    shape::VTableAt(t, 4) = gTree2VT;
+    ::new (&t->mName) cRZString(RandomName(rng, 80));
+    t->mPrimitives = owned ? reinterpret_cast<cITSBehaviorPrimitives *>(&gWork.objs[kValidatorObj]) : nullptr;
+    t->mUnidentified38 = owned ? reinterpret_cast<cIGZUnknown *>(&gWork.objs[kSinkObj]) : nullptr;
     if (cap == 0) {
         t->mNodes.mFirst = t->mNodes.mLast = t->mNodes.mEnd = nullptr;
     } else if (!big) {
         h.rawStorage = ::operator new(cap * 4);
         h.first = static_cast<void **>(h.rawStorage);
     } else {
-        // 32-byte aligned with the original pointer stored in the dword before.
         h.rawStorage = ::operator new(cap * 4 + 0x23);
         uintptr_t a = (reinterpret_cast<uintptr_t>(h.rawStorage) + 0x23) & ~static_cast<uintptr_t>(0x1f);
         h.first = reinterpret_cast<void **>(a);
@@ -919,7 +1302,7 @@ HeapTree BuildHeapTree(std::mt19937 &rng, uint32_t nElems, uint32_t cap, bool bi
     }
     if (cap) {
         for (uint32_t i = 0; i < cap; ++i) h.first[i] = i < nElems ? static_cast<void *>(&gWork.objs[i % 30]) : reinterpret_cast<void *>(0xdead0000u + i);
-        if (nElems > 2 && rng() % 2) h.first[1] = nullptr; // null elements are skipped
+        if (nElems > 2 && rng() % 2) h.first[1] = nullptr;
         t->mNodes.mFirst = h.first;
         t->mNodes.mLast = h.first + nElems;
         t->mNodes.mEnd = h.first + cap;
@@ -929,7 +1312,7 @@ HeapTree BuildHeapTree(std::mt19937 &rng, uint32_t nElems, uint32_t cap, bool bi
 
 bool Live(void *p)
 {
-    return p && !difftest::FreedSinceBegin(p); // the call under test ran after difftest::BeginFrees()
+    return p && !difftest::FreedSinceBegin(p);
 }
 
 } // namespace
@@ -938,24 +1321,23 @@ DIFF_TEST(cTSBehaviorTree_DeletingDestructor, 0x469740)
 {
     InitVTables(ctx, true);
     auto orig = ctx.Original<cTSBehaviorTree *(__thiscall *)(void *, uint32_t)>(0x469740);
-    gTrace.reserve(1 << 14); // the recording must not allocate during the call
+    gTrace.reserve(1 << 14);
     Init in;
     RandomInit(in, 99);
     for (uint32_t variant = 0; variant < 160; ++variant) {
         std::mt19937 pick(variant * 77 + 1);
         bool big = variant % 4 == 3;
-        // 1024 elements are exactly 0x1000 bytes (the smallest aligned block), 1023 the largest plain one.
         uint32_t cap = big ? (variant % 8 == 3 ? 1024 : 1024 + pick() % 40) : variant % 8 == 1 ? 1023 : pick() % 6 == 0 ? 0 : 1 + pick() % 10;
         uint32_t nElems = cap ? pick() % (cap + 1) : 0;
         bool owned = variant % 3 != 0;
-        uint32_t flags = variant % 2 ? 1 : (variant % 6 == 0 ? 4 : 0); // bit 0 deletes the object
+        uint32_t flags = variant % 2 ? 1 : (variant % 6 == 0 ? 4 : 0);
         std::vector<uint32_t> trace[2];
         std::vector<uint8_t> after[2];
         bool freedTree[2], freedVec[2], freedStr[2];
         bool retOk[2];
         for (int side = 0; side < 2; ++side) {
             std::memcpy(gWork.objs, in.objs, sizeof(gWork.objs));
-            gWork.objs[kValidatorObj].vt = gNodeVT; // owned objects are released through slot 2
+            gWork.objs[kValidatorObj].vt = gNodeVT;
             gWork.objs[kSinkObj].vt = gNodeVT;
             std::mt19937 r2(variant + 1000);
             HeapTree h = BuildHeapTree(r2, nElems, cap, big, owned);
@@ -964,8 +1346,7 @@ DIFF_TEST(cTSBehaviorTree_DeletingDestructor, 0x469740)
             void *strBlock = s.capacity() > 15 ? const_cast<char *>(s.data()) : nullptr;
             gTrace.clear();
             difftest::BeginFrees();
-            cTSBehaviorTree *ret = side == 0 ? orig(h.tree, flags) : t->DeletingDestructor(flags);
-            // Measured right after the call, before anything allocates (a later allocation can reuse a freed block).
+            cTSBehaviorTree *ret = side == 0 ? orig(h.tree, flags) : cTSBehaviorTreeAdapters::DeletingDestructor(t, nullptr, flags);
             retOk[side] = ret == t;
             freedTree[side] = !Live(h.tree);
             freedVec[side] = h.rawStorage ? !Live(h.rawStorage) : true;
@@ -983,7 +1364,8 @@ DIFF_TEST(cTSBehaviorTree_DeletingDestructor, 0x469740)
         if (freedTree[0] != freedTree[1] || freedTree[1] != ((flags & 1) != 0)) ctx.Fail("destructor variant %u: tree block freed original %d, ours %d", variant, freedTree[0], freedTree[1]);
         if (!freedVec[0] || !freedVec[1]) ctx.Fail("destructor variant %u: vector storage freed original %d, ours %d", variant, freedVec[0], freedVec[1]);
         if (!freedStr[0] || !freedStr[1]) ctx.Fail("destructor variant %u: long name freed original %d, ours %d", variant, freedStr[0], freedStr[1]);
-        if (after[0] != after[1]) ctx.Fail("destructor variant %u: object bytes after differ", variant);
+        if (after[0].size() != after[1].size() || !vtpair::SameBytes(after[0].data(), after[1].data(), after[0].size()))
+            ctx.Fail("destructor variant %u: object bytes after differ", variant);
     }
 }
 
@@ -1002,7 +1384,6 @@ DIFF_TEST(cTSBehaviorTree_VectorClear, 0x176f00)
         for (int side = 0; side < 2; ++side) {
             std::memcpy(gWork.objs, in.objs, sizeof(gWork.objs));
             void **st = static_cast<void **>(::operator new(cap * 4 + 4));
-            // Null elements are skipped (same positions on both sides).
             for (uint32_t i = 0; i < cap; ++i)
                 st[i] = i < n ? ((i * 7 + k) % 5 == 0 ? nullptr : static_cast<void *>(&gWork.objs[i])) : reinterpret_cast<void *>(0xdead0000u + i);
             RefPtrVector v{st, st + n, st + cap};
@@ -1053,7 +1434,7 @@ DIFF_TEST(cTSBehaviorTree_VectorDestroy, 0x14c060)
             gTrace.clear();
             difftest::BeginFrees();
             if (side == 0) orig(&v); else v.Destroy();
-            freed[side] = raw ? !Live(raw) : true; // right after the call
+            freed[side] = raw ? !Live(raw) : true;
             trace[side] = gTrace;
             after[side][0] = reinterpret_cast<uintptr_t>(v.mFirst) != 0;
             after[side][1] = reinterpret_cast<uintptr_t>(v.mLast) != 0;
@@ -1063,4 +1444,324 @@ DIFF_TEST(cTSBehaviorTree_VectorDestroy, 0x14c060)
         if (trace[0] != trace[1] || std::memcmp(after[0], after[1], sizeof(after[0])) != 0) ctx.Fail("vector Destroy case %u differs (trace/pointers)", k);
         if (!freed[0] || !freed[1]) ctx.Fail("vector Destroy case %u: storage freed original %d, ours %d", k, freed[0], freed[1]);
     }
+}
+
+// ===== standalone-shape vtable slots & trap-vtable adapter tests ==============================================
+
+namespace {
+
+uint32_t gTreeAdapterTrapHits = 0;
+
+template <typename Fn, typename... Args>
+auto CallSlot(void *face, unsigned slot, Args... args)
+{
+    void *const *vt = nullptr;
+    std::memcpy(&vt, face, sizeof(vt));
+    return reinterpret_cast<Fn>(vt[slot])(face, args...);
+}
+
+} // namespace
+
+// Exercises ALL 38 slots of +0 (0xdc9020) and ALL 13 slots of +4 (0xdc90bc) through both the game's vtables
+// (original 0x46a020 object) and our compiler-emitted vtables (cTSBehaviorTree::Create() object).
+DIFF_TEST(cTSBehaviorTree_Slots, 0xdc9020)
+{
+    InitVTables(ctx, false);
+    PoolFixture params(ctx);
+    NodePoolFixture nodes(ctx);
+    params.Randomize(0x501, 20, true, 0);
+    nodes.Randomize(0x502, 10, true, 0);
+    Snapshot start = Take();
+    auto origCreate = ctx.Original<cTSBehaviorTree *(__cdecl *)()>(0x46a020);
+
+    Init in;
+    RandomInit(in, 0x503);
+
+    struct SlotResult {
+        uint32_t qi0Tree = 0, qi0Persist = 0, qi0Bad = 0;
+        ptrdiff_t qi0TreeOff = 0, qi0PersistOff = 0;
+        uint32_t qi4Tree = 0, qi4Persist = 0, qi4Bad = 0;
+        ptrdiff_t qi4TreeOff = 0, qi4PersistOff = 0;
+        uint32_t add0 = 0, add4 = 0, refCount4 = 0, rel4 = 0, rel0Final = 0;
+        uint32_t clsid = 0;
+        int16_t fmtVer = 0;
+        uint32_t treeVer = 0, argCnt = 0, locCnt = 0;
+        uint8_t treeType = 0, flags = 0, cacheFlags = 0;
+        uint16_t nodeCnt = 0;
+        bool hasNode0 = false, slot23Null = false, addNodeOk = false, slot25False = false;
+        bool isJump = false;
+        uint8_t checkNodeRes = 0;
+        void *gotPrim = nullptr;
+        ptrdiff_t nameOff = 0, asTree0 = 0, asTree1 = 0;
+        std::string nameText;
+        cGZPersistResourceKey keyAfterSet = {};
+        uint32_t keyType = 0, keyGroup = 0, keyInst = 0;
+        bool setKeyOk = false, setTypeOk = false, setGroupOk = false, setInstOk = false;
+        uint8_t writeOk = 0, readOk = 0;
+        std::vector<uint32_t> exportTrace, visitTrace, writeTrace, readTrace, primTrace;
+        bool freedAtEnd = false;
+    } res[2];
+
+    for (int side = 0; side < 2; ++side) {
+        Restore(start);
+        std::memcpy(gWork.objs, in.objs, sizeof(gWork.objs));
+        gWork.objs[kValidatorObj].vt = gValVT;
+        gWork.objs[kValidatorObj].ret = 1;
+        gValVT[1] = reinterpret_cast<void *>(&NAddRef);
+        gValVT[2] = reinterpret_cast<void *>(&NRelease);
+
+        cTSBehaviorTree *obj = side == 0 ? origCreate() : cTSBehaviorTree::Create();
+        void *f0 = obj;
+        void *f4 = reinterpret_cast<uint8_t *>(obj) + 4;
+        auto &r = res[side];
+
+        // +0 and +4 QueryInterface (slot 0), AddRef (slot 1), Release (slot 2), +4 GetRefCount (slot 11)
+        void *out = nullptr;
+        r.qi0Tree = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f0, 0, cTSBehaviorTree::kIidTree, &out);
+        r.qi0TreeOff = reinterpret_cast<uint8_t *>(out) - reinterpret_cast<uint8_t *>(obj);
+        r.qi0Persist = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f0, 0, cTSBehaviorTree::kIidPersistResource, &out);
+        r.qi0PersistOff = reinterpret_cast<uint8_t *>(out) - reinterpret_cast<uint8_t *>(obj);
+        r.qi0Bad = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f0, 0, 0xdeadbeefu, &out);
+
+        r.qi4Tree = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f4, 0, cTSBehaviorTree::kIidSerializable, &out);
+        r.qi4TreeOff = reinterpret_cast<uint8_t *>(out) - reinterpret_cast<uint8_t *>(obj);
+        r.qi4Persist = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f4, 0, cTSBehaviorTree::kIidUnknown, &out);
+        r.qi4PersistOff = reinterpret_cast<uint8_t *>(out) - reinterpret_cast<uint8_t *>(obj);
+        r.qi4Bad = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(f4, 0, 0x11111111u, &out);
+
+        r.add0 = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 1); // 5
+        r.add4 = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 1); // 6
+        r.refCount4 = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 11);
+        r.rel4 = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 2); // 5
+
+        // +4 cTSPersistResourceImpl key slots 3..10
+        cGZPersistResourceKey k1{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        r.setKeyOk = CallSlot<uint8_t(__thiscall *)(void *, const cGZPersistResourceKey &)>(f4, 4, k1) != 0;
+        r.setTypeOk = CallSlot<uint8_t(__thiscall *)(void *, uint32_t)>(f4, 8, 0xaaaa1111u) != 0;
+        r.setGroupOk = CallSlot<uint8_t(__thiscall *)(void *, uint32_t)>(f4, 9, 0xbbbb2222u) != 0;
+        r.setInstOk = CallSlot<uint8_t(__thiscall *)(void *, uint32_t)>(f4, 10, 0xcccc3333u) != 0;
+        r.keyType = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 5);
+        r.keyGroup = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 6);
+        r.keyInst = CallSlot<uint32_t(__thiscall *)(void *)>(f4, 7);
+        cGZPersistResourceKey gotKey{};
+        CallSlot<cGZPersistResourceKey *(__thiscall *)(void *, cGZPersistResourceKey *)>(f4, 3, &gotKey);
+        r.keyAfterSet = gotKey;
+
+        // +0 slots 5..21 (header getters & setters)
+        r.clsid = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 5);
+        CallSlot<void(__thiscall *)(void *, int16_t)>(f0, 7, static_cast<int16_t>(0x8009));
+        r.fmtVer = CallSlot<int16_t(__thiscall *)(void *)>(f0, 6);
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(f0, 9, 0x00001234u);
+        r.treeVer = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 8);
+        CallSlot<void(__thiscall *)(void *, uint8_t)>(f0, 11, uint8_t(3));
+        r.treeType = CallSlot<uint8_t(__thiscall *)(void *)>(f0, 10);
+        CallSlot<void(__thiscall *)(void *, uint8_t)>(f0, 13, uint8_t(5));
+        r.argCnt = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 12) & 0xffu;
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(f0, 15, 6);
+        r.locCnt = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 14) & 0xffu;
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(f0, 17, 0x12);
+        r.flags = CallSlot<uint8_t(__thiscall *)(void *)>(f0, 16);
+        CallSlot<void(__thiscall *)(void *, uint8_t)>(f0, 19, uint8_t(0x34));
+        r.cacheFlags = CallSlot<uint8_t(__thiscall *)(void *)>(f0, 18);
+        CallSlot<void(__thiscall *)(void *, uint16_t)>(f0, 21, uint16_t(99)); // no-op
+
+        // +0 slots 29, 30 (GetPrimitives, SetPrimitives)
+        gTrace.clear();
+        CallSlot<void(__thiscall *)(void *, void *)>(f0, 30, &gWork.objs[kValidatorObj]);
+        r.gotPrim = CallSlot<void *(__thiscall *)(void *)>(f0, 29);
+        r.primTrace = gTrace;
+
+        // +0 slots 32, 33 (GetName, SetName)
+        cRZString nm("SlotsTestTree");
+        CallSlot<void *(__thiscall *)(void *, const cIGZString *)>(f0, 33, &nm);
+        cIGZString *namePtr = CallSlot<cIGZString *(__thiscall *)(void *)>(f0, 32);
+        r.nameOff = reinterpret_cast<uint8_t *>(namePtr) - reinterpret_cast<uint8_t *>(obj);
+        r.nameText = namePtr->ToChar();
+
+        // +0 slots 24 (AddNode), 20 (GetNodeCount), 22 (GetNode), 23, 25, 27 (IsJumpTarget), 28 (CheckNode)
+        alignas(4) uint8_t param[0x18] = {};
+        r.addNodeOk = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, const void *)>(f0, 24, 2, 1, 0xfffd, param) != 0;
+        CallSlot<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, const void *)>(f0, 24, 20, 0xfffc, 0xfffd, param);
+        r.nodeCnt = CallSlot<uint16_t(__thiscall *)(void *)>(f0, 20);
+        r.hasNode0 = CallSlot<void *(__thiscall *)(void *, uint32_t)>(f0, 22, 0) != nullptr;
+        r.slot23Null = CallSlot<void *(__thiscall *)(void *, uint32_t)>(f0, 23, 0) == nullptr;
+        r.slot25False = CallSlot<uint8_t(__thiscall *)(void *, uint32_t)>(f0, 25, 0) == 0;
+        r.isJump = CallSlot<uint8_t(__thiscall *)(void *, int32_t)>(f0, 27, 1) != 0;
+        r.checkNodeRes = CallSlot<uint8_t(__thiscall *)(void *, int16_t)>(f0, 28, int16_t(0));
+
+        // +0 slot 34 (AnalyseFlags)
+        CallSlot<void(__thiscall *)(void *, void *)>(f0, 34, &gWork.objs[kProviderObj]);
+
+        // +0 slot 31 (ExportTo)
+        gTrace.clear();
+        CallSlot<void(__thiscall *)(void *, void *)>(f0, 31, &gWork.objs[kSinkObj]);
+        r.exportTrace = gTrace;
+
+        // +0 slot 35 (VisitGraph)
+        gTrace.clear();
+        CallSlot<void(__thiscall *)(void *, void *)>(f0, 35, &gWork.objs[kVisitorObj]);
+        r.visitTrace = gTrace;
+
+        // +0 slot 3 (Write) and slot 4 (Read)
+        InitVTables(ctx, false);
+        gErrAt = 0xffffffffu;
+        gErrCalls = 0;
+        gTrace.clear();
+        r.writeOk = CallSlot<uint8_t(__thiscall *)(void *, void *)>(f0, 3, &gWork.objs[kStreamObj]);
+        r.writeTrace = gTrace;
+
+        // +0 slot 26 (ClearNodes)
+        CallSlot<void(__thiscall *)(void *)>(f0, 26);
+
+        InitVTables(ctx, true);
+        gErrAt = 0xffffffffu;
+        gErrCalls = 0;
+        g6Calls = 0;
+        gScript6[0] = 0x8009;
+        gScript6[1] = 0;
+        gRand = 0x7777u;
+        gTrace.clear();
+        r.readOk = CallSlot<uint8_t(__thiscall *)(void *, void *)>(f0, 4, &gWork.objs[kStreamObj]);
+        r.readTrace = gTrace;
+
+        // +0 slots 36, 37 (AsBehaviorTree)
+        r.asTree0 = reinterpret_cast<uint8_t *>(CallSlot<void *(__thiscall *)(void *)>(f0, 36)) - reinterpret_cast<uint8_t *>(obj);
+        r.asTree1 = reinterpret_cast<uint8_t *>(CallSlot<void *(__thiscall *)(void *)>(f0, 37)) - reinterpret_cast<uint8_t *>(obj);
+
+        // Release remaining 5 refs down to 0 -> triggers +4 slot 12 (DeletingDestructor) through our vtable!
+        for (int k = 0; k < 4; ++k) CallSlot<uint32_t(__thiscall *)(void *)>(f0, 2);
+        difftest::BeginFrees();
+        r.rel0Final = CallSlot<uint32_t(__thiscall *)(void *)>(f0, 2);
+        r.freedAtEnd = !Live(obj);
+    }
+
+    ++ctx.cases;
+    const auto &a = res[0];
+    const auto &b = res[1];
+    if (a.qi0Tree != b.qi0Tree || a.qi0Persist != b.qi0Persist || a.qi0Bad != b.qi0Bad ||
+        a.qi0TreeOff != b.qi0TreeOff || a.qi0PersistOff != b.qi0PersistOff ||
+        a.qi4Tree != b.qi4Tree || a.qi4Persist != b.qi4Persist || a.qi4Bad != b.qi4Bad ||
+        a.qi4TreeOff != b.qi4TreeOff || a.qi4PersistOff != b.qi4PersistOff)
+        ctx.Fail("cTSBehaviorTree_Slots: QI diverged");
+    if (a.add0 != b.add0 || a.add4 != b.add4 || a.refCount4 != b.refCount4 ||
+        a.rel4 != b.rel4 || a.rel0Final != b.rel0Final || a.freedAtEnd != b.freedAtEnd || !b.freedAtEnd)
+        ctx.Fail("cTSBehaviorTree_Slots: refcount/lifetime diverged (ref4=%u/%u rel0=%u/%u freed=%d/%d)",
+                 a.refCount4, b.refCount4, a.rel0Final, b.rel0Final, a.freedAtEnd, b.freedAtEnd);
+    if (a.clsid != b.clsid || a.fmtVer != b.fmtVer || a.treeVer != b.treeVer || a.argCnt != b.argCnt ||
+        a.locCnt != b.locCnt || a.treeType != b.treeType || a.flags != b.flags || a.cacheFlags != b.cacheFlags ||
+        a.nodeCnt != b.nodeCnt || a.hasNode0 != b.hasNode0 || a.slot23Null != b.slot23Null ||
+        a.addNodeOk != b.addNodeOk || a.slot25False != b.slot25False || a.isJump != b.isJump ||
+        a.checkNodeRes != b.checkNodeRes || a.gotPrim != b.gotPrim ||
+        a.nameOff != b.nameOff || a.nameText != b.nameText || a.asTree0 != b.asTree0 || a.asTree1 != b.asTree1)
+        ctx.Fail("cTSBehaviorTree_Slots: header/node slots diverged (arg=%u/%u loc=%u/%u flags=%u/%u name=%s/%s)",
+                 a.argCnt, b.argCnt, a.locCnt, b.locCnt, a.flags, b.flags, a.nameText.c_str(), b.nameText.c_str());
+    if (std::memcmp(&a.keyAfterSet, &b.keyAfterSet, sizeof(a.keyAfterSet)) != 0 ||
+        a.keyType != b.keyType || a.keyGroup != b.keyGroup || a.keyInst != b.keyInst ||
+        a.setKeyOk != b.setKeyOk || a.setTypeOk != b.setTypeOk || a.setGroupOk != b.setGroupOk || a.setInstOk != b.setInstOk)
+        ctx.Fail("cTSBehaviorTree_Slots: persist key slots diverged");
+    if (a.writeOk != b.writeOk || a.readOk != b.readOk ||
+        a.exportTrace != b.exportTrace || a.visitTrace != b.visitTrace ||
+        a.writeTrace != b.writeTrace || a.readTrace != b.readTrace || a.primTrace != b.primTrace) {
+        ctx.Fail("cTSBehaviorTree_Slots: trace/io diverged (w=%u/%u r=%u/%u exp=%d vis=%d wt=%d rt=%d pr=%d)",
+                 a.writeOk, b.writeOk, a.readOk, b.readOk,
+                 a.exportTrace == b.exportTrace, a.visitTrace == b.visitTrace,
+                 a.writeTrace == b.writeTrace, a.readTrace == b.readTrace, a.primTrace == b.primTrace);
+    }
+}
+
+// Calls every kept cTSBehaviorTreeAdapters::* entry on an original-built tree whose own slot is replaced by an
+// arity-matched trap, proving adapters invoke qualified members and never dispatch back into their own slot.
+DIFF_TEST(cTSBehaviorTree_Adapters, 0x46d0e0)
+{
+    InitVTables(ctx, false);
+    PoolFixture params(ctx);
+    NodePoolFixture nodes(ctx);
+    params.Randomize(0x601, 20, true, 0);
+    nodes.Randomize(0x602, 10, true, 0);
+    auto origCreate = ctx.Original<cTSBehaviorTree *(__cdecl *)()>(0x46a020);
+    cTSBehaviorTree *obj = origCreate();
+
+    Init in;
+    RandomInit(in, 0x603);
+    std::memcpy(gWork.objs, in.objs, sizeof(gWork.objs));
+    gWork.objs[kValidatorObj].vt = gValVT;
+    gWork.objs[kValidatorObj].ret = 1;
+    gValVT[1] = reinterpret_cast<void *>(&NAddRef);
+    gValVT[2] = reinterpret_cast<void *>(&NRelease);
+    obj->mPrimitives = reinterpret_cast<cITSBehaviorPrimitives *>(&gWork.objs[kValidatorObj]);
+
+    void *trap0[38];
+    void *trap4[13];
+    std::memcpy(trap0, ctx.image.At(cTSBehaviorTree::kOriginalVTable), sizeof(trap0));
+    std::memcpy(trap4, ctx.image.At(cTSBehaviorTree::kOriginalPersistVTable), sizeof(trap4));
+    auto trap = [](unsigned words) { return shape::TrapFor<shape::Count<gTreeAdapterTrapHits>>(words); };
+    trap0[0] = trap(2);  // QueryInterface
+    trap0[3] = trap(1);  // Write
+    trap0[4] = trap(1);  // Read
+    trap0[5] = trap(0);  // GetGZCLSID
+    trap0[12] = trap(0); // GetArgCount
+    trap0[14] = trap(0); // GetLocalCount
+    trap0[15] = trap(1); // SetLocalCount
+    trap0[17] = trap(1); // SetFlags
+    trap0[20] = trap(0); // GetNodeCount
+    trap0[22] = trap(1); // GetNode
+    trap0[24] = trap(4); // AddNode
+    trap0[26] = trap(0); // ClearNodes
+    trap0[27] = trap(1); // IsJumpTarget
+    trap0[28] = trap(1); // CheckNode
+    trap0[31] = trap(1); // ExportTo
+    trap0[33] = trap(1); // SetName
+    trap0[34] = trap(1); // AnalyseFlags
+    trap0[35] = trap(1); // VisitGraph
+    trap4[0] = trap(2);  // +4 QueryInterface
+    trap4[12] = trap(1); // +4 DeletingDestructor
+    shape::VTableAt(obj, 0) = trap0;
+    shape::VTableAt(obj, 4) = trap4;
+
+    gTreeAdapterTrapHits = 0;
+    void *out = nullptr;
+    cTSBehaviorTreeAdapters::QueryInterface(obj, nullptr, cTSBehaviorTree::kIidTree, &out);
+    if (out != obj) ctx.Fail("Tree Adapters: QueryInterface");
+    if (cTSBehaviorTreeAdapters::GetGZCLSID(obj, nullptr) != cTSBehaviorTree::kClassId) ctx.Fail("Tree Adapters: GetGZCLSID");
+    cTSBehaviorTreeAdapters::SetLocalCount(obj, nullptr, 3);
+    cTSBehaviorTreeAdapters::SetFlags(obj, nullptr, 2);
+    (void)cTSBehaviorTreeAdapters::GetArgCount(obj, nullptr);
+    (void)cTSBehaviorTreeAdapters::GetLocalCount(obj, nullptr);
+    alignas(4) uint8_t param[0x18] = {};
+    cTSBehaviorTreeAdapters::AddNode(obj, nullptr, 2, 0xfffc, 0xfffd, reinterpret_cast<const XPrimParam *>(param));
+    if (cTSBehaviorTreeAdapters::GetNodeCount(obj, nullptr) != 1) ctx.Fail("Tree Adapters: GetNodeCount");
+    if (!cTSBehaviorTreeAdapters::GetNode(obj, nullptr, 0)) ctx.Fail("Tree Adapters: GetNode");
+
+    // IsJumpTarget, CheckNode, ExportTo, VisitGraph legitimately call GetNodeCount(20) / GetNode(22) on this:
+    trap0[20] = ctx.image.At(0x46a190);
+    trap0[22] = ctx.image.At(0x46a170);
+    (void)cTSBehaviorTreeAdapters::IsJumpTarget(obj, nullptr, 0);
+    (void)cTSBehaviorTreeAdapters::CheckNode(obj, nullptr, 0);
+    cTSBehaviorTreeAdapters::ExportTo(obj, nullptr, reinterpret_cast<cITSBehaviorTree *>(&gWork.objs[kSinkObj]));
+    cTSBehaviorTreeAdapters::VisitGraph(obj, nullptr, reinterpret_cast<cITSBehaviorTreeVisitor *>(&gWork.objs[kVisitorObj]));
+    trap0[20] = trap(0);
+    trap0[22] = trap(1);
+
+    cTSBehaviorTreeAdapters::AnalyseFlags(obj, nullptr, reinterpret_cast<ifaces::cTSBehavior *>(&gWork.objs[kProviderObj]));
+    cRZString nm("AdapterTree");
+    cTSBehaviorTreeAdapters::SetName(obj, nullptr, &nm);
+
+    InitVTables(ctx, false);
+    gErrAt = 0xffffffffu;
+    gErrCalls = 0;
+    cTSBehaviorTreeAdapters::Write(obj, nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&gWork.objs[kStreamObj]));
+    cTSBehaviorTreeAdapters::ClearNodes(obj, nullptr);
+
+    InitVTables(ctx, true);
+    gErrAt = 0xffffffffu;
+    gErrCalls = 0;
+    g6Calls = 0;
+    gScript6[0] = 0x8009;
+    gScript6[1] = 0;
+    cTSBehaviorTreeAdapters::Read(obj, nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&gWork.objs[kStreamObj]));
+
+    obj->mPrimitives = nullptr;
+    cTSBehaviorTreeAdapters::DeletingDestructor(obj, nullptr, 1);
+    ++ctx.cases;
+    if (gTreeAdapterTrapHits != 0) ctx.Fail("cTSBehaviorTree_Adapters: %u trap hit(s)", gTreeAdapterTrapHits);
 }

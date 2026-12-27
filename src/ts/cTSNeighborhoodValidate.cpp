@@ -17,9 +17,9 @@
 #include "ifaces/cITSNeighborManager.h"
 #include "ifaces/cITSNeighborhood.h"
 #include "rz/Singleton_20ddfb.h"
-#include "rz/StopwatchMore.h"
 #include "rz/cRZStopwatch.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/TSNeighborhoodHelpers.h"
 #include "ts/cTSNeighborhood.h"
 #include "ts/cTSNeighborhoodInternal.h"
 
@@ -30,7 +30,7 @@ namespace {
 using namespace nbhood;
 
 // A set of object ids whose nodes come from the allocator service, as the inventories' token validation fills them.
-using KnownIds = std::set<uint32_t, std::less<uint32_t>, GZServiceAllocator<uint32_t>>;
+using KnownIds = KnownResourceIds;
 
 constexpr int32_t kStopwatchMode = 5;
 constexpr uint32_t kKindGroupInfo = 9;       // GetKind argument; the answer 0x10 marks a neighbour whose inventory is dropped
@@ -43,10 +43,10 @@ void Validate(ifaces::cITSInventory *inventory, KnownIds *known)
     inventory->ValidateTokens(known, &countA, &countB, &countC);
 }
 
-// 0x4eaa70 (cdecl, an original function): removes from the group's resources the objects that are not in the set.
+// 0x4eaa70 (cdecl): removes from the group's resources the objects that are not in the set.
 void RemoveUnknown(KnownIds *known, uint32_t group)
 {
-    OriginalFunction<int32_t(__cdecl *)(void *, uint32_t, uint32_t), 0x4eaa70>()(known, group, 0);
+    RemoveUnknownGroupResources(known, group, nullptr);
 }
 } // namespace
 
@@ -56,7 +56,7 @@ void cTSNeighborhood::ValidateInventories()
     stopwatch.Construct(kStopwatchMode);
     stopwatch.Start();
     if (mDelegate) As<ifaces::cITSNeighborhood>(mDelegate)->ValidateInventories();
-    auto *app = As<ifaces::cITSGlobals>(GetCachedSingleton());
+    cITSGlobals *app = TSGlobals();
     if (!app) return;
     ifaces::cITSFamilyManager *families = app->GetFamilyManager();
     ifaces::cITSNeighborManager *neighbors = app->GetNeighborManager();
@@ -72,7 +72,7 @@ void cTSNeighborhood::ValidateInventories()
     }
     EnsureStateHelper(this);
     if (mStateHelper) Validate(As<ifaces::cITSInventory>(mStateHelper), &knownHelper);
-    if (mByteC8) {
+    if (mLotsLoaded) {
         // The lot inventories whose lot is gone are dropped (the walk then starts again from the first).
         auto member = mMembers1.begin();
         while (member != mMembers1.end()) {
@@ -113,7 +113,7 @@ void cTSNeighborhood::ValidateInventories()
         families->GetFamilyIds(&ids);
         for (auto *id = static_cast<int16_t *>(ids.mFirst); id != static_cast<int16_t *>(ids.mLast); ++id) {
             if (ifaces::cITSFamily *found = families->GetFamily(static_cast<uint32_t>(static_cast<int32_t>(*id))))
-                GetOrCreateMember2(found->GetFamilyId()); // the family inventory (slot 38)
+                GetFamilyInventory(found->GetFamilyId()); // slot 38
         }
         auto sim = mMembers3.begin();
         while (sim != mMembers3.end()) {
@@ -151,7 +151,7 @@ void cTSNeighborhood::ValidateInventories()
     if (!knownHelper.empty()) RemoveUnknown(&knownHelper, helperGroup);
     if (!knownNeighbor.empty()) RemoveUnknown(&knownNeighbor, neighborGroup);
     float elapsed = 0.0f;
-    stopwatch_more::ElapsedAsFloat(&stopwatch, nullptr, &elapsed);   // the answer is not used
+    stopwatch.ElapsedAsFloat(&elapsed);   // the answer is not used
 }
 
 // ---- adapters (the RVA hooks; src/hook/tables/cTSNeighborhood.cpp): next to the bodies they inline ----

@@ -26,29 +26,49 @@ struct cRZMutexData {
 static_assert(sizeof(cRZMutexData) == 0x28, "cRZMutexData size");
 static_assert(offsetof(cRZMutexData, mName) == 0x08, "cRZMutexData layout");
 
-class cRZMutex {
+class cIGZMutex {
+public:
+    virtual uint32_t Delete() = 0;            // slot 0
+    virtual uint32_t Lock() = 0;              // slot 1
+    virtual uint32_t Unlock() = 0;            // slot 2
+    virtual uint32_t TryLock() = 0;           // slot 3
+    virtual uint32_t IsValid() = 0;           // slot 4
+    virtual ~cIGZMutex() = default;           // slot 5 (scalar deleting destructor)
+    virtual uint32_t GetHandle(void **out) = 0; // slot 6
+};
+
+class cRZMutex : public cIGZMutex {
 public:
     static constexpr uint32_t kVTable = 0xe9ebf0;
     static constexpr uint32_t kSize = 8;
-    static constexpr int kSlotDeletingDestructor = 5;
-    // The cString calls the constructor makes through vtables.
-    static constexpr int kNameSlotAssign = 16;   // cRZString::operator=(const cIGZString&) on the copy
-    // The Windows calls (imports in the game): CreateMutexA 0xd9a3ec, WaitForSingleObject 0xd9a184,
-    // ReleaseMutex 0xd9a3f0 and CloseHandle 0xd9a17c are the import-table slots they go through.
 
-    cRZMutex *Construct(const cIGZString &name);        // 0xc6c85e: creates the named mutex
-    void Destruct();                                    // 0xc6c8c3: closes the handle, frees the data
-    cRZMutex *DeletingDestructor(uint32_t flags);       // slot 5, 0xc6c8e0
+    cRZMutex() : mData(nullptr) {}
+    explicit cRZMutex(const cIGZString &name);          // 0xc6c85e: creates the named mutex
+    ~cRZMutex() override;                               // 0xc6c8c3 / slot 5 0xc6c8e0: closes the handle, frees the data
 
-    uint32_t Delete();                                  // slot 0, 0x9ccb85 (shared with another class): deletes itself through slot 5
-    uint32_t Lock();                                    // slot 1, 0xc6c906: wait forever; false only if the wait failed
-    uint32_t Unlock();                                  // slot 2, 0xc6c93e: ReleaseMutex
-    uint32_t TryLock();                                 // slot 3, 0xc6c91e: wait 0; true when acquired (also abandoned)
-    uint32_t IsValid();                                 // slot 4, 0xc6c8ff: the data's valid flag
-    uint32_t GetHandle(void **out);                     // slot 6, 0x9ccb69 (shared with another class): stores the handle, returns 1
+    cRZMutex(const cRZMutex &) = delete;
+    cRZMutex &operator=(const cRZMutex &) = delete;
 
-    const void *mVTable;   // +0x00
+    cRZMutex *Construct(const cIGZString &name) { return ::new (this) cRZMutex(name); }
+
+    uint32_t Delete() override;                         // slot 0, 0x9ccb85 (shared with another class): deletes itself through slot 5
+    uint32_t Lock() override;                           // slot 1, 0xc6c906: wait forever; false only if the wait failed
+    uint32_t Unlock() override;                         // slot 2, 0xc6c93e: ReleaseMutex
+    uint32_t TryLock() override;                        // slot 3, 0xc6c91e: wait 0; true when acquired (also abandoned)
+    uint32_t IsValid() override;                        // slot 4, 0xc6c8ff: the data's valid flag
+    uint32_t GetHandle(void **out) override;            // slot 6, 0x9ccb69 (shared with another class): stores the handle, returns 1
+
     cRZMutexData *mData;   // +0x04
 };
 
 static_assert(sizeof(cRZMutex) == cRZMutex::kSize, "cRZMutex size");
+
+struct cRZMutexAdapters {
+    static cRZMutex *__fastcall Construct(void *memory, void *edx, const cIGZString &name);
+    static void __fastcall Destruct(cRZMutex *self, void *edx);
+    static cRZMutex *__fastcall DeletingDestructor(cRZMutex *self, void *edx, uint32_t flags);
+    static uint32_t __fastcall Lock(cRZMutex *self, void *edx);
+    static uint32_t __fastcall Unlock(cRZMutex *self, void *edx);
+    static uint32_t __fastcall TryLock(cRZMutex *self, void *edx);
+    static uint32_t __fastcall IsValid(cRZMutex *self, void *edx);
+};

@@ -7,10 +7,16 @@
 // and the event log of every fake call. Request time fields are compared exactly except where clock() writes them (Preload).
 #include "game_allocator.h"
 #include "difftest.h"
+#include "vt_pairs.h"
+#include "shape.h"
+#include "code_patch.h"
 #include "game/game.h"
+#include "game/import_slots.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
+#include "rz/cRZFastCompression3.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cPreloadedRecord.h"
 #include "ts/cTSPersistSpeculativeLoader.h"
 
 #include <windows.h>
@@ -178,7 +184,15 @@ uint32_t __fastcall RmCache(Obj *, void *, void *resource)
 }
 uint32_t __fastcall FactoryCreate(Obj *, void *, void *record, uint32_t iid, void **out, uint32_t a, uint32_t b)
 {
-    Ev({evCreate, IdOf(record), iid, a, b});
+    const uint32_t id = IdOf(record);
+    Ev({evCreate, id, iid, a, b});
+    if (id == 0xfffe && record) {
+        // A cPreloadedRecord (+4 face): record its fields and payload bytes so decompressed output is compared.
+        const auto *rec = reinterpret_cast<const cPreloadedRecord *>(static_cast<const uint8_t *>(record) - 4);
+        Ev({rec->mSize, rec->mUncompressedSize, rec->mCompressed});
+        const uint8_t *data = rec->mData;
+        for (uint32_t i = 0; data && i < rec->mSize && i < 64; ++i) gEv.push_back(data[i]);
+    }
     if (gUpd.createOk) *out = &gResource;
     return 0x3300 | gUpd.createOk;
 }
@@ -263,7 +277,7 @@ uint32_t __fastcall ThreadStart(void *self, void *, void *fn, void *arg)
 }
 uint32_t __fastcall ThreadSetName(void *, void *, const char *name)
 {
-    Ev({evSetName, name == GameAddress<const char>(SpecLoader::kThreadNameRva)});
+    Ev({evSetName, name && std::strcmp(name, "TSPersistSpecLoaderThread") == 0});
     return 0;
 }
 uint32_t __fastcall ThreadWait(void *, void *, int32_t t)
@@ -511,27 +525,27 @@ struct World {
     void Build(bool ownerSet = false)
     {
         std::memset(raw, 0xcd, sizeof(raw));
-        L()->mVTable = gLoaderVT;
+        shape::VTableAt(L(), 0) = gLoaderVT;
         L()->mRefCount = 1;
-        P().mVTable = nullptr;
+        shape::VTableAt(&P(), 0) = nullptr;
         P().mOwner = ownerSet ? L() : nullptr;
-        P().mSignal.mVTable = gSignalVT;
+        shape::VTableAt(&P().mSignal, 0) = gSignalVT;
         P().mSignal.mState = nullptr;
-        P().mLock.mVTable = gCsVT;
+        shape::VTableAt(&P().mLock, 0) = gCsVT;
         P().mLock.mBlock = nullptr;
         P().mQuit = false;
         for (Queue *q : {&P().mPending, &P().mWaiting, &P().mDone}) {
-            q->mVTable = nullptr;
+            shape::VTableAt(q, 0) = nullptr;
             new (&q->mList) List();
         }
         P().mCurrent = nullptr;
-        L()->mLogical.mVTable = nullptr;
+        shape::VTableAt(&L()->mLogical, 0) = nullptr;
         L()->mLogical.mOwner = L();
         L()->mLogical.mPhysical = &P();
-        L()->mLogical.mPool.mVTable = nullptr;
+        shape::VTableAt(&L()->mLogical.mPool, 0) = nullptr;
         new (&L()->mLogical.mPool.mList) List();
         L()->mHits = L()->mExpired = L()->mCancelled = L()->mMisses = 0;
-        L()->mThread.mVTable = gThreadVT;
+        *reinterpret_cast<const void **>(&L()->mThread) = gThreadVT;
         L()->mThread.mState = nullptr;
     }
     void Destroy()
@@ -712,18 +726,24 @@ DIFF_TEST(SpecLoader_Queue_DeletingDestructor, 0x1f7710)
             ResetObjects(seed);
             // A heap block so the block's own free is exercised (flag 1); the list is destroyed by the call.
             auto *q = static_cast<Queue *>(::operator new(sizeof(Queue)));
-            q->mVTable = nullptr;
+            shape::VTableAt(q, 0) = nullptr;
             new (&q->mList) List();
             Fill(r, q->mList, r() % 5, false);
-            const uint32_t flags = seed % 2;
+            const uint32_t flags = seed % 2 ? (1u | (seed << 24)) : (seed << 24);
             gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
             Queue *res;
             if (side == 0) res = ctx.Original<Queue *(__thiscall *)(void *, uint32_t)>(0x1f7710)(q, flags);
             else res = q->DeletingDestructor(flags);
+            deletes.End();
+            const bool freed = deletes.Deleted(q);
             blobs[side].push_back(res == q);
+            blobs[side].push_back(freed);
             blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
             for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
-            if (!flags) ::operator delete(q, sizeof(Queue));
+            if (!freed) ::operator delete(q, sizeof(Queue));
+            deletes.Release();
         }
         Same(ctx, blobs[0], blobs[1], "Queue::DeletingDestructor", seed);
     }
@@ -926,7 +946,7 @@ DIFF_TEST(SpecLoader_Loader_Preload, 0x1f8450)
             if (side == 0)
                 res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(0x1f8450)(
                     w.L(), &key, poolOnly, follow, priority, lifetime, retain));
-            else res = w.L()->Preload(key, poolOnly != 0, follow != 0, priority, lifetime, retain);
+            else res = w.L()->Loader::Preload(key, poolOnly != 0, follow != 0, priority, lifetime, retain);
             blobs[side].push_back(res);
             blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
             CaptureWorld(blobs[side], w);
@@ -951,7 +971,7 @@ DIFF_TEST(SpecLoader_Loader_IsAvailable, 0x1f80b0)
             gEv.clear();
             uint8_t res;
             if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *)>(0x1f80b0)(w.L(), &key));
-            else res = w.L()->IsAvailable(key);
+            else res = w.L()->Loader::IsAvailable(key);
             blobs[side].push_back(res);
             blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
             CaptureWorld(blobs[side], w);
@@ -983,7 +1003,7 @@ DIFF_TEST(SpecLoader_Loader_GetResource, 0x1f7ee0)
             if (side == 0)
                 res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t, bool *)>(0x1f7ee0)(
                     w.L(), &key, riid, &out, a4, a5, fromPoolPtr));
-            else res = w.L()->GetResource(key, riid, &out, a4, a5, fromPoolPtr);
+            else res = w.L()->Loader::GetResource(key, riid, &out, a4, a5, fromPoolPtr);
             blobs[side].push_back(res);
             blobs[side].push_back(uint32_t(reinterpret_cast<uintptr_t>(out) - reinterpret_cast<uintptr_t>(&gObjs[0])) < sizeof(gObjs) ? 1u : uint32_t(reinterpret_cast<uintptr_t>(out)));
             blobs[side].push_back(*reinterpret_cast<uint8_t *>(&fromPool));
@@ -1008,7 +1028,7 @@ DIFF_TEST(SpecLoader_Loader_Clear, 0x1f7a40)
             BuildPhysical(r, w, current, seed % 2);
             gEv.clear();
             if (side == 0) ctx.Original<void(__thiscall *)(void *)>(0x1f7a40)(w.L());
-            else w.L()->Clear();
+            else w.L()->Loader::Clear();
             blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
             CaptureWorld(blobs[side], w);
             current.object.mObject = nullptr;
@@ -1032,7 +1052,7 @@ DIFF_TEST(SpecLoader_Loader_Shutdown, 0x1f8c70)
             gEv.clear();
             uint8_t res;
             if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *)>(0x1f8c70)(w.L()));
-            else res = w.L()->Shutdown();
+            else res = w.L()->Loader::Shutdown();
             blobs[side].push_back(res);
             blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
             CaptureWorld(blobs[side], w);
@@ -1060,7 +1080,7 @@ DIFF_TEST(SpecLoader_Loader_Init, 0x1f8050)
             gEv.clear();
             uint8_t res;
             if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *)>(0x1f8050)(w.L()));
-            else res = w.L()->Init();
+            else res = w.L()->Loader::Init();
             blobs[side].push_back(res);
             blobs[side].push_back(w.L()->mLogical.mPhysical == &w.P());
             blobs[side].push_back(w.L()->mLogical.mOwner == w.L());
@@ -1139,6 +1159,21 @@ DIFF_TEST(SpecLoader_Logical_Update, 0x1f8d90)
 {
     Globals globals(ctx);
     const uint32_t nows[] = {0, 30, 500, 0x7fffffffu};
+    // Prepare a real RefPack-compressed payload once so compressed cPreloadedRecord paths run identically on both sides.
+    std::vector<uint8_t> plainPayload(96);
+    for (size_t i = 0; i < plainPayload.size(); ++i) plainPayload[i] = static_cast<uint8_t>((i * 7 + (i / 8)) & 0xff);
+    std::vector<uint8_t> compPayload(plainPayload.size() + 64);
+    uint32_t compLen = static_cast<uint32_t>(compPayload.size());
+    {
+        cRZFastCompression3 comp;
+        if (!comp.CompressData(plainPayload.data(), static_cast<uint32_t>(plainPayload.size()), compPayload.data(),
+                               &compLen)) {
+            ctx.Fail("CompressData failed while preparing SpecLoader_Logical_Update test data");
+            return;
+        }
+        compPayload.resize(compLen);
+    }
+
     for (uint32_t seed = 0; seed < kSeeds * 3; ++seed) {
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
@@ -1150,6 +1185,46 @@ DIFF_TEST(SpecLoader_Logical_Update, 0x1f8d90)
             Fill(r, w.L()->mLogical.mPool.mList, r() % 4, false);
             for (Request &q : w.L()->mLogical.mPool.mList) q.time = r() % 2 ? 0u : 0x7f000000u;
             for (Request &q : w.P().mDone.mList) q.time = r() % 2 ? 0u : 0x7f000000u;
+            if (seed % 5 == 0) w.P().mOwner = w.L(); // exercise mOwner->mExpired increment
+            // Inject real cPreloadedRecord requests (valid compressed, wrong uncompressed size, corrupt, uncompressed).
+            if (seed % 4 == 0) {
+                Request rawReq;
+                RandomRequest(r, rawReq);
+                rawReq.retain = 1;
+                rawReq.time = 0x7f000000u;
+                auto *rec = new cPreloadedRecord(rawReq.key);
+                const uint32_t mode = (seed / 4) % 4;
+                if (mode == 0 || mode == 1) {
+                    // Valid compressed bytes; mode 0 has exact uncompressed size, mode 1 has mismatched size.
+                    rec->mData = static_cast<uint8_t *>(RZMemory::Malloc(compLen));
+                    std::memcpy(rec->mData, compPayload.data(), compLen);
+                    rec->mSize = compLen;
+                    rec->mUncompressedSize = mode == 0 ? static_cast<uint32_t>(plainPayload.size())
+                                                       : static_cast<uint32_t>(plainPayload.size()) + 4;
+                    rec->mCompressed = 1;
+                } else if (mode == 2) {
+                    // Corrupt compressed bytes -> DecompressData fails.
+                    const uint32_t badLen = 8;
+                    rec->mData = static_cast<uint8_t *>(RZMemory::Malloc(badLen));
+                    std::memset(rec->mData, 0xff, badLen);
+                    rec->mSize = badLen;
+                    rec->mUncompressedSize = 32;
+                    rec->mCompressed = 1;
+                } else {
+                    // Uncompressed cPreloadedRecord -> skips decompression, goes straight to factory.
+                    const uint32_t rawLen = 16;
+                    rec->mData = static_cast<uint8_t *>(RZMemory::Malloc(rawLen));
+                    for (uint32_t i = 0; i < rawLen; ++i) rec->mData[i] = static_cast<uint8_t>(0x30 + i);
+                    rec->mSize = rawLen;
+                    rec->mUncompressedSize = rawLen;
+                    rec->mCompressed = 0;
+                }
+                // Request holds the +4 (cGZPersistDBRecord) face with a counted reference.
+                auto *recordFace = static_cast<cGZPersistDBRecord *>(rec);
+                recordFace->AddRef();
+                rawReq.object.mObject = recordFace;
+                w.P().mDone.mList.push_back(rawReq);
+            }
             gUpd = UpdCfg();
             gUpd.factoryFound = r() % 4 != 0;
             gUpd.createOk = r() % 4 != 0;
@@ -1171,10 +1246,71 @@ DIFF_TEST(SpecLoader_Logical_Update, 0x1f8d90)
         }
         Same(ctx, blobs[0], blobs[1], "LogicalUpdate", seed);
     }
+
+    // Exercise the per-call item limit with compressed records: decompressing re-queues the record and increments
+    // `limit` so decompression passes do not consume the item budget (kills `++limit` -> `--limit`).
+    {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(9999u);
+            ResetObjects(9999u);
+            World w;
+            w.Build(0);
+            const uint32_t total = static_cast<uint32_t>(cTSPersistSpeculativeLoader::kUpdateItemLimit) + 2u;
+            for (uint32_t i = 0; i < total; ++i) {
+                Request rawReq;
+                RandomRequest(r, rawReq);
+                rawReq.retain = 1;
+                rawReq.time = 0x7f000000u;
+                auto *rec = new cPreloadedRecord(rawReq.key);
+                rec->mData = static_cast<uint8_t *>(RZMemory::Malloc(compLen));
+                std::memcpy(rec->mData, compPayload.data(), compLen);
+                rec->mSize = compLen;
+                rec->mUncompressedSize = static_cast<uint32_t>(plainPayload.size());
+                rec->mCompressed = 1;
+                auto *recordFace = static_cast<cGZPersistDBRecord *>(rec);
+                recordFace->AddRef();
+                rawReq.object.mObject = recordFace;
+                w.P().mDone.mList.push_back(rawReq);
+            }
+            gUpd = UpdCfg();
+            gUpd.factoryFound = true;
+            gUpd.createOk = true;
+            gUpd.refsOk = false;
+            gUpd.nKeys = 0;
+            gUpd.hasRefs = false;
+            w.P().mCurrent = nullptr;
+            gEv.clear();
+            uint8_t res;
+            if (side == 0)
+                res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, uint32_t)>(0x1f8d90)(
+                    &w.L()->mLogical, 100u, 0xffffffffu));
+            else
+                res = w.L()->mLogical.Update(100u, 0xffffffffu);
+            blobs[side].push_back(res);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            w.L()->mLogical.mPhysical = &w.P();
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "LogicalUpdate_CompressedLimit", 9999u);
+    }
 }
 
-// The frame timer is never started here (the real-time path is not testable: IsStarted / Elapsed read the performance counter in
-// the original on both sides), so the budget stays at its default; the logical layer's Update and the timer restart still run.
+// Covers both the not-started timer path (default budget 10, real LogicalLayer::Update, timer restart) and the
+// started-timer path (deterministic QPC override + scale, EMA update on mAverageFrameTime, and budget clamp [5..100]
+// verified via the budget argument received by LogicalLayer::Update).
+namespace {
+uint64_t gUpdateQpcNow = 0;
+void FakeUpdateQpc(uint64_t *out) { *out = gUpdateQpcNow; }
+uint32_t gLastUpdateBudget = 0;
+bool __fastcall LogLogicalUpdate(cTSPersistSpeculativeLoaderLogicalLayer *, void *, uint32_t, uint32_t budget)
+{
+    gLastUpdateBudget = budget;
+    return true;
+}
+} // namespace
+
 DIFF_TEST(SpecLoader_Loader_Update, 0x1f8cf0)
 {
     Globals globals(ctx);
@@ -1194,7 +1330,7 @@ DIFF_TEST(SpecLoader_Loader_Update, 0x1f8cf0)
             gEv.clear();
             uint8_t res;
             if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *)>(0x1f8cf0)(w.L()));
-            else res = w.L()->Update();
+            else res = w.L()->Loader::Update();
             blobs[side].push_back(res);
             uint32_t avg;
             std::memcpy(&avg, &w.L()->mAverageFrameTime, 4);
@@ -1207,6 +1343,63 @@ DIFF_TEST(SpecLoader_Loader_Update, 0x1f8cf0)
         }
         Same(ctx, blobs[0], blobs[1], "LoaderUpdate", seed);
     }
+
+    // Started-timer path: patch ReadPerformanceCounter (0x1c95c4) to ours with a deterministic override and set
+    // mode-4 scale = 1.0f (1 tick = 1 ms), overhead = 0.
+    shape::CodePatch qpcPatch(0x1c95c4, &cRZStopwatch::ReadPerformanceCounter);
+    shape::StandIn logicalUpdate(0x1f8d90, &cTSPersistSpeculativeLoaderLogicalLayer::Update, &LogLogicalUpdate);
+    auto *overheadPtr = GameAddress<uint64_t>(cRZStopwatch::kOverheadRva);
+    auto *scalePtr = GameAddress<float>(cRZStopwatch::kScalesRva) + (4 - 2);
+    const uint64_t savedOverhead = *overheadPtr;
+    const float savedScale = *scalePtr;
+    const auto savedOverride = cRZStopwatch::sPerformanceCounterOverride;
+    *overheadPtr = 0;
+    *scalePtr = 1.0f;
+    cRZStopwatch::sPerformanceCounterOverride = &FakeUpdateQpc;
+
+    struct StartedCase {
+        float initialAvg;
+        uint64_t startTick;
+        uint64_t nowTick;
+    };
+    const StartedCase cases[] = {
+        {10.0f, 1000, 1005},     // small avg -> budget < 5 (clamped to kMinBudget = 5)
+        {33.333332f, 1000, 1050}, // normal avg -> budget = 6 (in range)
+        {120.0f, 5000, 5200},    // medium avg -> budget = 24 (in range)
+        {600.0f, 2000, 3000},    // large avg -> budget > 100 (clamped to kMaxBudget = 100)
+        {0.0f, 100, 200000},     // big jump in EMA
+        {500.0f, 100, 101},      // near upper clamp boundary
+    };
+    for (uint32_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            World w;
+            w.Build();
+            std::memset(&w.L()->mFrameTimer, 0, sizeof(w.L()->mFrameTimer));
+            w.L()->mFrameTimer.mMode = 4;
+            w.L()->mFrameTimer.mStart = cases[ci].startTick;
+            w.L()->mFrameTimer.mAccumulated = 0;
+            w.L()->mAverageFrameTime = cases[ci].initialAvg;
+            gUpdateQpcNow = cases[ci].nowTick;
+            gLastUpdateBudget = 0xffffffffu;
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *)>(0x1f8cf0)(w.L()));
+            else res = w.L()->Loader::Update();
+            uint32_t avgBits = 0;
+            std::memcpy(&avgBits, &w.L()->mAverageFrameTime, 4);
+            blobs[side].push_back(res);
+            blobs[side].push_back(avgBits);
+            blobs[side].push_back(gLastUpdateBudget);
+            blobs[side].push_back(static_cast<uint32_t>(w.L()->mFrameTimer.mStart));
+            blobs[side].push_back(static_cast<uint32_t>(w.L()->mFrameTimer.mAccumulated));
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "LoaderUpdate_Started", ci);
+    }
+
+    cRZStopwatch::sPerformanceCounterOverride = savedOverride;
+    *overheadPtr = savedOverhead;
+    *scalePtr = savedScale;
 }
 
 DIFF_TEST(SpecLoader_Physical_Process, 0x1f9360)
@@ -1235,6 +1428,11 @@ DIFF_TEST(SpecLoader_Physical_Process, 0x1f9360)
             gSeg.field50 = r();
             uint32_t version;
             BuildScript(r, version);
+            if (version == 0) {
+                // ORIGINAL-BUG (0x1f89d0): version 0 leaves instanceHigh uninitialised; avoid colliding our 0 with pre-seeded keys.
+                for (auto &req : w.P().mPending.mList)
+                    if (req.key.resource == 0) req.key.resource = 1;
+            }
             gMaskResource = true; // children's fourth key word may be garbage (ORIGINAL-BUG in QueueReferences, version 0)
             gUnderTest = &w.P();
             gUnlockClearsCurrent = r() % 5 == 0;
@@ -1253,5 +1451,722 @@ DIFF_TEST(SpecLoader_Physical_Process, 0x1f9360)
             w.Destroy();
         }
         Same(ctx, blobs[0], blobs[1], "Process", seed);
+    }
+}
+
+// ---- Queue lookups and removal (lane 261204ag) ----
+
+namespace {
+// A queue of 0..5 random requests (unsorted, keys from the small domain so duplicates occur) and a key that is, by turns,
+// the first, a middle or the last queued key, or a random one (often absent).
+Key QueueAndKey(std::mt19937 &r, List &l, uint32_t seed)
+{
+    Fill(r, l, seed % 6, false);
+    Key key;
+    RandomKey(r, key);
+    if (!l.empty() && seed % 4 != 3) {
+        auto it = l.begin();
+        if (seed % 4 == 1) std::advance(it, r() % l.size());
+        if (seed % 4 == 2) it = std::prev(l.end());
+        key = it->key;
+    }
+    if (seed % 7 == 0) key.resource = 1; // differs from every queued key in the last word only
+    return key;
+}
+// Where a returned request lies in the list (its index), or the raw pointer when it is not one of the nodes.
+uint32_t IndexIn(const List &l, const Request *p)
+{
+    uint32_t i = 0;
+    for (const Request &q : l) {
+        if (&q == p) return i;
+        ++i;
+    }
+    return p ? 0xf000u : 0xffffu;
+}
+} // namespace
+
+DIFF_TEST(SpecLoader_Queue_Find, 0x1f79f0)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w;
+            w.Build();
+            const Key key = QueueAndKey(r, w.P().mPending.mList, seed);
+            gEv.clear();
+            Request *res;
+            if (side == 0) res = ctx.Original<Request *(__thiscall *)(void *, const void *)>(0x1f79f0)(&w.P().mPending, &key);
+            else res = w.P().mPending.Find(key);
+            blobs[side].push_back(IndexIn(w.P().mPending.mList, res));
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Queue::Find", seed);
+    }
+}
+
+DIFF_TEST(SpecLoader_Queue_Contains, 0x1f8260)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w;
+            w.Build();
+            const Key key = QueueAndKey(r, w.P().mWaiting.mList, seed);
+            gEv.clear();
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *)>(0x1f8260)(&w.P().mWaiting, &key));
+            else res = w.P().mWaiting.Contains(key);
+            blobs[side].push_back(res);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Queue::Contains", seed);
+    }
+}
+
+// Remove: absent key (false, nothing touched), and the first match at the front, middle or back, whose object is null,
+// a plain object (QueryInterface only) or a DB record (QueryInterface, Close, the holder's Release), then the node's own
+// Release when it is erased.
+DIFF_TEST(SpecLoader_Queue_Remove, 0x1f7900)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds * 2; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w;
+            w.Build();
+            const Key key = QueueAndKey(r, w.P().mDone.mList, seed);
+            gEv.clear();
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *)>(0x1f7900)(&w.P().mDone, &key));
+            else res = w.P().mDone.Remove(key);
+            blobs[side].push_back(res);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Queue::Remove", seed);
+    }
+}
+
+// Clear: empty, one and several requests; each one's object abandoned in order from the front, then released.
+DIFF_TEST(SpecLoader_Queue_Clear, 0x1f7ae0)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w;
+            w.Build();
+            Fill(r, w.P().mPending.mList, seed % 6, true);
+            gEv.clear();
+            if (side == 0) ctx.Original<void(__thiscall *)(void *)>(0x1f7ae0)(&w.P().mPending);
+            else w.P().mPending.Clear();
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            // The list must still be usable (head relinked): add one and count it.
+            Request q;
+            w.P().mPending.mList.push_back(q);
+            blobs[side].push_back(uint32_t(w.P().mPending.mList.size()));
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Queue::Clear", seed);
+    }
+}
+
+// ---- The deleting destructors of the pool and the layers ----
+
+namespace {
+// The frees a deleting destructor made: count, then each block (the object itself as 1, else 2: a list node or head)
+// and size. Releases the kept blocks.
+void CaptureDeletes(Blob &b, shape::DeleteRecorder &deletes, const void *self)
+{
+    b.push_back(uint32_t(deletes.Count()));
+    for (int i = 0; i < deletes.Count(); ++i) b.insert(b.end(), {deletes.At(i).block == self ? 1u : 2u, uint32_t(deletes.At(i).size)});
+    deletes.Release();
+}
+Physical *gDestructed = nullptr;
+void __fastcall PhysicalDestructStand(Physical *self, void *)
+{
+    Ev({0x7370, self == gDestructed});
+}
+} // namespace
+
+DIFF_TEST(SpecLoader_Pool_DeletingDestructor, 0x1f76b0)
+{
+    using Pool = cTSPersistSpeculativeLoaderPool;
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < 60; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            auto *p = static_cast<Pool *>(::operator new(sizeof(Pool)));
+            shape::VTableAt(p, 0) = nullptr;
+            new (&p->mList) List();
+            Fill(r, p->mList, seed % 5, false);
+            const uint32_t flags = seed % 2 ? 1u : (seed % 4 == 0 ? 0u : 0xfffffffeu);
+            gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            Pool *res;
+            if (side == 0) res = ctx.Original<Pool *(__thiscall *)(void *, uint32_t)>(0x1f76b0)(p, flags);
+            else res = p->DeletingDestructor(flags);
+            deletes.End();
+            static const void *const kOurPoolVT = [] {
+                Pool tmp;
+                return shape::VTableAt(&tmp, 0);
+            }();
+            blobs[side].push_back(res == p);
+            blobs[side].push_back(shape::VTableAt(p, 0) == (side == 0 ? GameAddress<void>(Pool::kVTable) : kOurPoolVT)); // read before the kept block goes
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
+            const bool freed = deletes.Deleted(p);
+            CaptureDeletes(blobs[side], deletes, p);
+            if (!freed) ::operator delete(p, sizeof(Pool));
+        }
+        Same(ctx, blobs[0], blobs[1], "Pool::DeletingDestructor", seed);
+    }
+}
+
+DIFF_TEST(SpecLoader_Layer_DeletingDestructor, 0x1f7600)
+{
+    using Layer = cTSPersistSpeculativeLoaderLayer;
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            auto *l = static_cast<Layer *>(::operator new(sizeof(Layer)));
+            shape::VTableAt(l, 0) = nullptr;
+            l->mOwner = reinterpret_cast<cTSPersistSpeculativeLoader *>(uintptr_t(0x5a5a0000 + seed));
+            const uint32_t flags = seed & 1 ? 1u | (seed << 28) : seed << 28;
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            Layer *res;
+            if (side == 0) res = ctx.Original<Layer *(__thiscall *)(void *, uint32_t)>(0x1f7600)(l, flags);
+            else res = l->DeletingDestructor(flags);
+            deletes.End();
+            static const void *const kOurLayerVT = [] {
+                Layer tmp;
+                return shape::VTableAt(&tmp, 0);
+            }();
+            blobs[side].insert(blobs[side].end(), {res == l, shape::VTableAt(l, 0) == (side == 0 ? GameAddress<void>(Layer::kVTable) : kOurLayerVT), uint32_t(uintptr_t(l->mOwner))});
+            const bool freed = deletes.Deleted(l);
+            CaptureDeletes(blobs[side], deletes, l);
+            if (!freed) ::operator delete(l, sizeof(Layer));
+        }
+        ++ctx.cases;
+        if (blobs[0] != blobs[1]) ctx.Fail("Layer::DeletingDestructor flags %08x differ", seed & 1 ? 1u | (seed << 28) : seed << 28);
+    }
+}
+
+namespace {
+
+BOOL __stdcall FakeCloseHandleForDtor(HANDLE h)
+{
+    Ev({evReset, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(h))});
+    return TRUE;
+}
+
+HANDLE __stdcall FakeCreateEventForDtor(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR)
+{
+    return reinterpret_cast<HANDLE>(uintptr_t(0x12345678u));
+}
+
+struct SignalIatScope {
+    uintptr_t savedCreate;
+    uintptr_t savedClose;
+    SignalIatScope() : savedCreate(0), savedClose(0)
+    {
+        std::memcpy(&savedCreate, &ts2_rva_d9a244, sizeof(savedCreate));
+        std::memcpy(&savedClose, &ts2_rva_d9a17c, sizeof(savedClose));
+        const uintptr_t createFn = reinterpret_cast<uintptr_t>(&FakeCreateEventForDtor);
+        const uintptr_t closeFn = reinterpret_cast<uintptr_t>(&FakeCloseHandleForDtor);
+        std::memcpy(&ts2_rva_d9a244, &createFn, sizeof(createFn));
+        std::memcpy(&ts2_rva_d9a17c, &closeFn, sizeof(closeFn));
+    }
+    ~SignalIatScope()
+    {
+        std::memcpy(&ts2_rva_d9a244, &savedCreate, sizeof(savedCreate));
+        std::memcpy(&ts2_rva_d9a17c, &savedClose, sizeof(savedClose));
+    }
+};
+
+Physical *MakeRealPhysical(std::mt19937 &r, uint32_t seed)
+{
+    auto *p = static_cast<Physical *>(::operator new(sizeof(Physical)));
+    std::memset(p, 0, sizeof(Physical));
+    p->mOwner = reinterpret_cast<cTSPersistSpeculativeLoader *>(uintptr_t(0x5a5a0000));
+    p->mSignal.Construct(1);
+    p->mLock.Construct();
+    p->mQuit = (seed & 2) != 0;
+    for (Queue *q : {&p->mPending, &p->mWaiting, &p->mDone}) {
+        shape::VTableAt(q, 0) = nullptr;
+        new (&q->mList) List();
+        Fill(r, q->mList, r() % 4, false);
+    }
+    return p;
+}
+
+} // namespace
+
+// Tests both the deleting destructor (0x1f7690) and the plain destructor (0x1f7370) on real physical layers.
+DIFF_TEST(SpecLoader_Physical_DeletingDestructor, 0x1f7690)
+{
+    Globals globals(ctx);
+    SignalIatScope iatScope;
+    shape::CodePatch csDtor(0x1af68a, &cRZCriticalSection_Destructor);
+    shape::CodePatch sigDtor(0x9ccb13, &cRZThreadSignal_Destructor);
+    gEv.reserve(256); // pre-reserve so gEv reallocations are not recorded by DeleteRecorder
+    for (uint32_t seed = 0; seed < 24; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            Physical *p = MakeRealPhysical(r, seed);
+            const uint32_t flags = seed & 1 ? 1u | (seed << 28) : seed << 28;
+            gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            Physical *res;
+            if (side == 0) res = ctx.Original<Physical *(__thiscall *)(void *, uint32_t)>(0x1f7690)(p, flags);
+            else res = p->DeletingDestructor(flags);
+            deletes.End();
+            blobs[side].push_back(res == p);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
+            const bool freed = deletes.Deleted(p);
+            CaptureDeletes(blobs[side], deletes, p);
+            if (!freed) ::operator delete(p, sizeof(Physical));
+        }
+        Same(ctx, blobs[0], blobs[1], "Physical::DeletingDestructor", seed);
+    }
+}
+
+DIFF_TEST(SpecLoader_Physical_Destruct, 0x1f7370)
+{
+    Globals globals(ctx);
+    SignalIatScope iatScope;
+    shape::CodePatch csDtor(0x1af68a, &cRZCriticalSection_Destructor);
+    shape::CodePatch sigDtor(0x9ccb13, &cRZThreadSignal_Destructor);
+    gEv.reserve(256); // pre-reserve so gEv reallocations are not recorded by DeleteRecorder
+    for (uint32_t seed = 0; seed < 16; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed + 100);
+            ResetObjects(seed + 100);
+            Physical *p = MakeRealPhysical(r, seed);
+            gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            if (side == 0) ctx.Original<void(__thiscall *)(void *)>(0x1f7370)(p);
+            else p->Destruct();
+            deletes.End();
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
+            CaptureDeletes(blobs[side], deletes, p);
+            ::operator delete(p, sizeof(Physical));
+        }
+        Same(ctx, blobs[0], blobs[1], "Physical::Destruct", seed);
+    }
+}
+
+DIFF_TEST(SpecLoader_Logical_DeletingDestructor, 0x1f7630)
+{
+    using Logical = cTSPersistSpeculativeLoaderLogicalLayer;
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < 60; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            auto *l = static_cast<Logical *>(::operator new(sizeof(Logical)));
+            shape::VTableAt(l, 0) = nullptr;
+            l->mOwner = reinterpret_cast<cTSPersistSpeculativeLoader *>(uintptr_t(0x5a5a0000));
+            l->mPhysical = reinterpret_cast<Physical *>(uintptr_t(0x6b6b0000));
+            shape::VTableAt(&l->mPool, 0) = nullptr;
+            new (&l->mPool.mList) List();
+            Fill(r, l->mPool.mList, seed % 5, false);
+            const uint32_t flags = seed % 2 ? 1u : (seed % 4 == 0 ? 0u : 0xfffffffeu);
+            gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            Logical *res;
+            if (side == 0) res = ctx.Original<Logical *(__thiscall *)(void *, uint32_t)>(0x1f7630)(l, flags);
+            else res = l->DeletingDestructor(flags);
+            deletes.End();
+            static const void *const kOurLayerVT = [] {
+                cTSPersistSpeculativeLoaderLayer tmp;
+                return shape::VTableAt(&tmp, 0);
+            }();
+            static const void *const kOurPoolVT = [] {
+                cTSPersistSpeculativeLoaderPool tmp;
+                return shape::VTableAt(&tmp, 0);
+            }();
+            blobs[side].push_back(res == l);
+            blobs[side].push_back(shape::VTableAt(l, 0) == (side == 0 ? GameAddress<void>(cTSPersistSpeculativeLoaderLayer::kVTable) : kOurLayerVT));
+            blobs[side].push_back(shape::VTableAt(&l->mPool, 0) == (side == 0 ? GameAddress<void>(cTSPersistSpeculativeLoaderPool::kVTable) : kOurPoolVT));
+            blobs[side].insert(blobs[side].end(), {uint32_t(uintptr_t(l->mOwner)), uint32_t(uintptr_t(l->mPhysical))});
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
+            const bool freed = deletes.Deleted(l);
+            CaptureDeletes(blobs[side], deletes, l);
+            if (!freed) ::operator delete(l, sizeof(Logical));
+        }
+        Same(ctx, blobs[0], blobs[1], "Logical::DeletingDestructor", seed);
+    }
+}
+
+// ---- The loader's small slots ----
+
+DIFF_TEST(SpecLoader_Loader_GetClassId, 0x1f7d40)
+{
+    ++ctx.cases;
+    const uint32_t a = ctx.Original<uint32_t(__cdecl *)()>(0x1f7d40)();
+    const uint32_t b = cTSPersistSpeculativeLoader::GetClassId();
+    if (a != b) ctx.Fail("GetClassId %08x vs %08x", a, b);
+}
+
+DIFF_TEST(SpecLoader_Loader_GetStatistics, 0x1f7da0)
+{
+    std::mt19937 r(7);
+    for (uint32_t seed = 0; seed < 32; ++seed) {
+        uint32_t outs[2][5];
+        const uint32_t stats[4] = {r(), seed, r(), 0xffffffffu - seed};
+        for (int side = 0; side < 2; ++side) {
+            World w;
+            std::memset(w.raw, 0xcd, sizeof(w.raw));
+            w.L()->mHits = stats[0], w.L()->mExpired = stats[1], w.L()->mCancelled = stats[2], w.L()->mMisses = stats[3];
+            uint32_t *o = outs[side];
+            std::memset(o, 0xee, sizeof(outs[side]));
+            uint8_t res;
+            if (side == 0)
+                res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, uint32_t *, uint32_t *, uint32_t *, uint32_t *)>(0x1f7da0)(w.L(), &o[0], &o[1], &o[2], &o[3]));
+            else res = w.L()->Loader::GetStatistics(&o[0], &o[1], &o[2], &o[3]);
+            o[4] = res;
+        }
+        ++ctx.cases;
+        if (std::memcmp(outs[0], outs[1], sizeof(outs[0])) != 0) ctx.Fail("GetStatistics case %u differs", seed);
+    }
+}
+
+DIFF_TEST(SpecLoader_Loader_QueryInterface, 0x1f8300)
+{
+    Globals globals(ctx);
+    std::mt19937 r(3);
+    std::vector<uint32_t> ids = {1, SpecLoader::kInterfaceId, 0, 2, SpecLoader::kInterfaceId + 1, SpecLoader::kInterfaceId - 1,
+                                 SpecLoader::kClassId, SpecLoader::kInterfaceId ^ 0x80000000u, 0xffffffffu};
+    for (int i = 0; i < 24; ++i) ids.push_back(r());
+    for (uint32_t id : ids) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            World w;
+            w.Build();
+            w.L()->mRefCount = 5;
+            void *out = reinterpret_cast<void *>(0xdeadbeef);
+            gEv.clear();
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **)>(0x1f8300)(w.L(), id, &out));
+            else res = w.L()->Loader::QueryInterface(id, &out);
+            blobs[side].insert(blobs[side].end(), {res, out == w.L() ? 1u : uint32_t(uintptr_t(out)), w.L()->mRefCount});
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "QueryInterface", id);
+    }
+}
+
+DIFF_TEST(SpecLoader_Loader_Cancel, 0x1f7780)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w;
+            Request current;
+            BuildPhysical(r, w, current, seed % 2);
+            if (seed % 9 == 0) w.L()->mLogical.mPhysical = nullptr;
+            Key key;
+            RandomKey(r, key);
+            const auto pick = seed % 5;
+            if (pick == 0 && w.P().mCurrent) key = w.P().mCurrent->key;
+            if (pick == 1 && !w.P().mPending.mList.empty()) key = w.P().mPending.mList.back().key;
+            if (pick == 2 && !w.L()->mLogical.mPool.mList.empty()) key = w.L()->mLogical.mPool.mList.front().key;
+            gEv.clear();
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *)>(0x1f7780)(w.L(), &key));
+            else res = w.L()->Loader::Cancel(key);
+            blobs[side].push_back(res);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            w.L()->mLogical.mPhysical = &w.P();
+            current.object.mObject = nullptr;
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Loader::Cancel", seed);
+    }
+}
+
+// IsPending asks its own physical layer, then (if that says no) the logical layer's physical layer: the same one here, a
+// second World's, or none.
+DIFF_TEST(SpecLoader_Loader_IsPending, 0x1f8170)
+{
+    Globals globals(ctx);
+    for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            World w, other;
+            Request current, otherCurrent;
+            BuildPhysical(r, w, current, seed % 2);
+            BuildPhysical(r, other, otherCurrent, (seed >> 1) % 2);
+            if (seed % 3 == 1) w.L()->mLogical.mPhysical = &other.P();
+            if (seed % 3 == 2) w.L()->mLogical.mPhysical = nullptr;
+            Key key;
+            RandomKey(r, key);
+            gEv.clear();
+            uint8_t res;
+            if (side == 0) res = uint8_t(ctx.Original<uint32_t(__thiscall *)(void *, const void *)>(0x1f8170)(w.L(), &key));
+            else res = w.L()->Loader::IsPending(key);
+            blobs[side].push_back(res);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            CaptureWorld(blobs[side], w);
+            CaptureWorld(blobs[side], other);
+            current.object.mObject = otherCurrent.object.mObject = nullptr;
+            w.Destroy();
+            other.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "Loader::IsPending", seed);
+    }
+}
+
+// ---- The worker thread's routine ----
+
+namespace {
+// Scripted waits and Process answers: the wait sets mQuit at a chosen call, Process answers false at a chosen call.
+struct ThreadScript {
+    Physical *layer = nullptr;
+    uint32_t waits = 0, quitAtWait = 0, processes = 0, falseAtProcess = 0;
+} gTs;
+uint32_t __fastcall ScriptWait(void *self, void *, int32_t t)
+{
+    ++gTs.waits;
+    Ev({evWait, uint32_t(t), uint32_t(reinterpret_cast<uint8_t *>(self) - reinterpret_cast<uint8_t *>(gTs.layer))});
+    if (gTs.waits == gTs.quitAtWait) gTs.layer->mQuit = true;
+    return 0x77;
+}
+uint32_t __fastcall ScriptProcess(Physical *self, void *, uint32_t /* now: clock(), differs between runs */)
+{
+    ++gTs.processes;
+    Ev({0x9360, self == gTs.layer, gTs.processes});
+    return gTs.processes == gTs.falseAtProcess ? 0xab00u : 0xab01u;
+}
+void *gScriptSignalVT[8];
+} // namespace
+
+DIFF_TEST(SpecLoader_Physical_ThreadMain, 0x1f9860)
+{
+    Globals globals(ctx);
+    shape::StandIn process(0x1f9360, &Physical::Process, &ScriptProcess);
+    gScriptSignalVT[3] = reinterpret_cast<void *>(&ScriptWait);
+    for (uint32_t seed = 0; seed < 40; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            World w;
+            w.Build();
+            shape::VTableAt(&w.P().mSignal, 0) = gScriptSignalVT;
+            gTs = {};
+            gTs.layer = &w.P();
+            // Quit at wait 1..5 (or never), Process false at call 1..5 (or never; then the quit ends it).
+            gTs.quitAtWait = seed % 6 == 5 ? 0 : 1 + seed % 6;
+            gTs.falseAtProcess = (seed / 6) % 6;
+            if (gTs.quitAtWait == 0 && gTs.falseAtProcess == 0) gTs.quitAtWait = 7;
+            Physical *arg = seed == 0 ? nullptr : &w.P();
+            gEv.clear();
+            int res;
+            if (side == 0) res = ctx.Original<int(__cdecl *)(Physical *)>(0x1f9860)(arg);
+            else res = Physical::ThreadMain(arg);
+            blobs[side].push_back(uint32_t(res));
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            blobs[side].insert(blobs[side].end(), {gTs.waits, gTs.processes, uint32_t(w.P().mQuit)});
+            w.Destroy();
+        }
+        Same(ctx, blobs[0], blobs[1], "ThreadMain", seed);
+    }
+}
+
+// Verifies cTSPersistSpeculativeLoader's real compiler vtable (14 slots, matching 0xda6ef0) dispatches virtually.
+DIFF_TEST(SpecLoader_VirtualDispatch, 0x1f8300)
+{
+    World w;
+    std::memset(w.raw, 0xcd, sizeof(w.raw));
+    // Point the loader at our real compiler vtable (registered in tests/vt_pairs.cpp for 0xda6ef0).
+    void **ourVT = vtpair::OurTable(cTSPersistSpeculativeLoader::kVTable);
+    if (!ourVT) ctx.Fail("missing vtpair for cTSPersistSpeculativeLoader (0xda6ef0)");
+    shape::VTableAt(w.L(), 0) = ourVT;
+    Loader *iface = w.L();
+    iface->mRefCount = 1;
+    // Slot 0: QueryInterface (also exercises slot 1: AddRef)
+    void *out = nullptr;
+    if (!iface->QueryInterface(SpecLoader::kInterfaceId, &out) || out != iface || iface->mRefCount != 2)
+        ctx.Fail("virtual QueryInterface/AddRef dispatch failed");
+    // Slot 2: Release (back to 1, does not delete)
+    if (iface->Release() != 1 || iface->mRefCount != 1)
+        ctx.Fail("virtual Release dispatch failed");
+    // Slot 12: GetStatistics
+    iface->mHits = 11;
+    iface->mExpired = 22;
+    iface->mCancelled = 33;
+    iface->mMisses = 44;
+    uint32_t h = 0, e = 0, c = 0, m = 0;
+    if (!iface->GetStatistics(&h, &e, &c, &m) || h != 11 || e != 22 || c != 33 || m != 44)
+        ctx.Fail("virtual GetStatistics dispatch failed");
+    ++ctx.cases;
+    // Remaining vtable slots (Init, Shutdown, Preload, Cancel, IsAvailable, IsPending, GetResource, Update, Clear,
+    // GetClassId) are already exercised through their dedicated hooked-adapter differential tests above.
+}
+
+// Tests cTSPersistSpeculativeLoader::Create (0x1f7ba0): compares all initialized members, vtables (via vtpair),
+// empty lists, signal/lock/thread/stopwatch state, and initial average frame time (33.333332f).
+DIFF_TEST(SpecLoader_Loader_Create, 0x1f7ba0)
+{
+    Globals globals(ctx);
+    SignalIatScope iatScope;
+    shape::CodePatch csCtor(0x1af64e, &cRZCriticalSection_Constructor);
+    shape::CodePatch csDtor(0x1af68a, &cRZCriticalSection_Destructor);
+    shape::CodePatch sigCtor(0x9ccaa9, &cRZThreadSignal_Constructor);
+    shape::CodePatch sigDtor(0x9ccb13, &cRZThreadSignal_Destructor);
+    for (uint32_t seed = 0; seed < 4; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            Loader *obj = side == 0 ? ctx.Original<Loader *(__cdecl *)()>(0x1f7ba0)() : Loader::Create();
+            if (!obj) {
+                ctx.Fail("Create returned null on side %d", side);
+                return;
+            }
+            const vtpair::Side vtSide = side == 0 ? vtpair::Side::Original : vtpair::Side::Ours;
+            auto pushVT = [&](const void *p, uint32_t gameRva) {
+                uint32_t w = 0;
+                std::memcpy(&w, p, 4);
+                blobs[side].push_back(vtpair::IsTableOf(w, vtSide, gameRva) ? 1u : 0u);
+            };
+            pushVT(obj, Loader::kVTable);
+            pushVT(&obj->mPhysical, Physical::kVTable);
+            pushVT(&obj->mPhysical.mPending, Queue::kVTable);
+            pushVT(&obj->mPhysical.mWaiting, Queue::kVTable);
+            pushVT(&obj->mPhysical.mDone, Queue::kVTable);
+            pushVT(&obj->mLogical, cTSPersistSpeculativeLoaderLogicalLayer::kVTable);
+            pushVT(&obj->mLogical.mPool, cTSPersistSpeculativeLoaderPool::kVTable);
+            blobs[side].push_back(obj->mRefCount);
+            blobs[side].push_back(obj->mPhysical.mOwner == nullptr);
+            blobs[side].push_back(obj->mPhysical.mQuit);
+            blobs[side].push_back(obj->mPhysical.mCurrent == nullptr);
+            blobs[side].push_back(static_cast<uint32_t>(obj->mPhysical.mPending.mList.size()));
+            blobs[side].push_back(static_cast<uint32_t>(obj->mPhysical.mWaiting.mList.size()));
+            blobs[side].push_back(static_cast<uint32_t>(obj->mPhysical.mDone.mList.size()));
+            blobs[side].push_back(obj->mLogical.mOwner == nullptr);
+            blobs[side].push_back(static_cast<uint32_t>(obj->mLogical.mPool.mList.size()));
+            blobs[side].push_back(obj->mThread.mState != nullptr);
+            blobs[side].push_back(static_cast<uint32_t>(obj->mFrameTimer.mMode));
+            blobs[side].push_back(static_cast<uint32_t>(obj->mFrameTimer.mStart));
+            blobs[side].push_back(static_cast<uint32_t>(obj->mFrameTimer.mAccumulated));
+            uint32_t avgBits = 0;
+            std::memcpy(&avgBits, &obj->mAverageFrameTime, 4);
+            blobs[side].push_back(avgBits);
+            if (side == 0) ctx.Original<Loader *(__thiscall *)(void *, uint32_t)>(0x1f7580)(obj, 1);
+            else delete obj;
+        }
+        Same(ctx, blobs[0], blobs[1], "Loader::Create", seed);
+    }
+}
+
+// Tests cTSPersistSpeculativeLoader::DeletingDestructor (0x1f7580) for flags 0 and 1 with populated queues and pool.
+DIFF_TEST(SpecLoader_Loader_DeletingDestructor, 0x1f7580)
+{
+    Globals globals(ctx);
+    SignalIatScope iatScope;
+    shape::CodePatch csCtor(0x1af64e, &cRZCriticalSection_Constructor);
+    shape::CodePatch csDtor(0x1af68a, &cRZCriticalSection_Destructor);
+    shape::CodePatch sigCtor(0x9ccaa9, &cRZThreadSignal_Constructor);
+    shape::CodePatch sigDtor(0x9ccb13, &cRZThreadSignal_Destructor);
+    gEv.reserve(512);
+    for (uint32_t seed = 0; seed < 16; ++seed) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 r(seed);
+            ResetObjects(seed);
+            Loader *obj = Loader::Create();
+            Fill(r, obj->mPhysical.mPending.mList, r() % 3, false);
+            Fill(r, obj->mPhysical.mWaiting.mList, r() % 3, false);
+            Fill(r, obj->mPhysical.mDone.mList, r() % 3, false);
+            Fill(r, obj->mLogical.mPool.mList, r() % 3, false);
+            const uint32_t flags = (seed & 1) ? (1u | (seed << 24)) : (seed << 24);
+            gEv.clear();
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            Loader *res;
+            if (side == 0) res = ctx.Original<Loader *(__thiscall *)(void *, uint32_t)>(0x1f7580)(obj, flags);
+            else res = obj->DeletingDestructor(flags);
+            deletes.End();
+            blobs[side].push_back(res == obj);
+            const bool freed = deletes.Deleted(obj);
+            blobs[side].push_back(freed);
+            blobs[side].insert(blobs[side].end(), gEv.begin(), gEv.end());
+            for (unsigned i = 0; i < kObjects; ++i) blobs[side].push_back(uint32_t(gObjs[i].refs));
+            if (!freed) ::operator delete(obj, sizeof(Loader));
+            deletes.Release();
+        }
+        Same(ctx, blobs[0], blobs[1], "Loader::DeletingDestructor", seed);
+    }
+}
+
+// Tests cTSPersistSpeculativeLoader::Release (folded cross-family shared_vf_151900, unhooked): refcount > 1 decrements
+// without deleting; refcount == 1 decrements to 0 and deletes through slot 13.
+DIFF_TEST(SpecLoader_Loader_Release, 0x151900)
+{
+    Globals globals(ctx);
+    SignalIatScope iatScope;
+    shape::CodePatch csCtor(0x1af64e, &cRZCriticalSection_Constructor);
+    shape::CodePatch csDtor(0x1af68a, &cRZCriticalSection_Destructor);
+    shape::CodePatch sigCtor(0x9ccaa9, &cRZThreadSignal_Constructor);
+    shape::CodePatch sigDtor(0x9ccb13, &cRZThreadSignal_Destructor);
+    const uint32_t initialCounts[] = {1, 2, 3, 10};
+    for (uint32_t ci = 0; ci < sizeof(initialCounts) / sizeof(initialCounts[0]); ++ci) {
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            Loader *obj = side == 0 ? ctx.Original<Loader *(__cdecl *)()>(0x1f7ba0)() : Loader::Create();
+            obj->mRefCount = initialCounts[ci];
+            shape::DeleteRecorder deletes;
+            deletes.Begin();
+            uint32_t res;
+            if (side == 0) res = ctx.Original<uint32_t(__thiscall *)(void *)>(0x151900)(obj);
+            else res = obj->Release();
+            deletes.End();
+            const bool freed = deletes.Deleted(obj);
+            blobs[side].push_back(res);
+            blobs[side].push_back(freed);
+            if (!freed) {
+                blobs[side].push_back(obj->mRefCount);
+                if (side == 0) ctx.Original<Loader *(__thiscall *)(void *, uint32_t)>(0x1f7580)(obj, 1);
+                else delete obj;
+            }
+            deletes.Release();
+        }
+        Same(ctx, blobs[0], blobs[1], "Loader::Release", ci);
     }
 }

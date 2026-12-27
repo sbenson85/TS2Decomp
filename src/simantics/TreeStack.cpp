@@ -1,39 +1,19 @@
 #include "simantics/TreeStack.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 #include "ifaces/TreeInStream.h"
 #include "ifaces/TreeOutStream.h"
-#include "ifaces/cTSTreeStack.h"
-#include "ifaces/cTSTreeStackElem.h"
-#include "simantics/TreeHeld.h"
 
-#include <cstddef>
+cTSTreeStack::cTSTreeStack() = default;
 
-namespace {
-
-using RefFn = uint32_t(__thiscall *)(void *);
-
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
-
-void AddRef(void *object)
-{
-    VirtualCall<RefFn, kAddRefSlot>(object);
-}
-
-void Release(void *object)
-{
-    VirtualCall<RefFn, kReleaseSlot>(object);
-}
-
-} // namespace
+// Gives the references of the frames still on it back and frees the storage.
+cTSTreeStack::~cTSTreeStack() = default;
 
 bool cTSTreeStack::QueryInterface(uint32_t iid, void **out)
 {
     if (iid != kIidUnknown && iid != kIidStack) return false;
     *out = this;
-    AddRef(this); // slot 1: the shared `return 1`
+    AddRef();
     return true;
 }
 
@@ -47,9 +27,9 @@ void cTSTreeStack::Reset(uint32_t reserve)
 uint8_t cTSTreeStack::NewFrame(uint32_t iid, void **out)
 {
     cTSTreeStackElem *frame = cTSTreeStackElem::NewBlock();
-    AddRef(frame);
-    const uint8_t ok = As<ifaces::cTSTreeStackElem>(frame)->QueryInterface(iid, out);
-    Release(frame);
+    frame->AddRef();
+    const uint8_t ok = frame->QueryInterface(iid, out);
+    frame->Release();
     return ok;
 }
 
@@ -78,14 +58,20 @@ cTSTreeStackElem *cTSTreeStack::GetAt(int32_t index)
     return mFrames[static_cast<uint32_t>(index)].get();
 }
 
+const cTSTreeStackElem *cTSTreeStack::GetAt(int32_t index) const
+{
+    if (index < 0 || static_cast<uint32_t>(index) >= mFrames.size()) return nullptr;
+    return mFrames[static_cast<uint32_t>(index)].get();
+}
+
 uint8_t cTSTreeStack::Write(void *stream, void *argument)
 {
     ifaces::TreeOutStream *out = As<ifaces::TreeOutStream>(stream);
-    const int32_t count = As<ifaces::cTSTreeStack>(this)->Count();
+    const int32_t count = Count();
     out->PutDword(static_cast<uint32_t>(count));
     out->PutDword(0);
     for (int32_t i = 0; i < count; ++i)
-        As<ifaces::cTSTreeStackElem>(mFrames[static_cast<uint32_t>(i)].get())->Write(stream, argument);
+        mFrames[static_cast<uint32_t>(i)].get()->Write(stream, argument);
     return out->HasError() == 0;
 }
 
@@ -93,8 +79,8 @@ uint8_t cTSTreeStack::Read(void *stream, void *ownerReader, uint32_t defaultWord
 {
     ifaces::TreeInStream *in = As<ifaces::TreeInStream>(stream);
     if (TreeStreamVersion(stream) > 0x19) {
-        int32_t count;
-        int32_t second;
+        int32_t count = 0;
+        int32_t second = 0;
         in->GetDword(reinterpret_cast<uint32_t *>(&count));
         in->GetDword(reinterpret_cast<uint32_t *>(&second));
         for (int32_t i = 0; i < count; ++i) {
@@ -105,16 +91,60 @@ uint8_t cTSTreeStack::Read(void *stream, void *ownerReader, uint32_t defaultWord
                 TreeFrameRef local(frame);
                 mFrames.push_back(local);
             }
-            As<ifaces::cTSTreeStackElem>(mFrames.back().get())->Read(stream, ownerReader, defaultWord);
+            mFrames.back().get()->Read(stream, ownerReader, defaultWord);
         }
     }
     return in->HasError() == 0;
 }
 
-cTSTreeStack *cTSTreeStack::Destroy(uint32_t flags)
+bool __fastcall cTSTreeStackAdapters::QueryInterface(Self *self, void *, uint32_t iid, void **out)
 {
-    mVTable = GameAddress<void>(kVTable);
-    std::vector<TreeFrameRef>().swap(mFrames); // gives the references back and frees the storage
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    [[msvc::forceinline_calls]] return self->cTSTreeStack::QueryInterface(iid, out);
+}
+
+void __fastcall cTSTreeStackAdapters::Reset(Self *self, void *, uint32_t reserve)
+{
+    [[msvc::forceinline_calls]] self->cTSTreeStack::Reset(reserve);
+}
+
+uint8_t __fastcall cTSTreeStackAdapters::NewFrame(Self *self, void *, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cTSTreeStack::NewFrame(iid, out);
+}
+
+void __fastcall cTSTreeStackAdapters::Push(Self *self, void *, cTSTreeStackElem *frame, uint32_t debugging, void *context)
+{
+    [[msvc::forceinline_calls]] self->cTSTreeStack::Push(frame, debugging, context);
+}
+
+void __fastcall cTSTreeStackAdapters::Pop(Self *self, void *, uint32_t debugging, void *context)
+{
+    [[msvc::forceinline_calls]] self->cTSTreeStack::Pop(debugging, context);
+}
+
+void __fastcall cTSTreeStackAdapters::Clear(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cTSTreeStack::Clear();
+}
+
+cTSTreeStackElem *__fastcall cTSTreeStackAdapters::GetAt(Self *self, void *, int32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cTSTreeStack::GetAt(index);
+}
+
+uint8_t __fastcall cTSTreeStackAdapters::Write(Self *self, void *, void *stream, void *argument)
+{
+    [[msvc::forceinline_calls]] return self->cTSTreeStack::Write(stream, argument);
+}
+
+uint8_t __fastcall cTSTreeStackAdapters::Read(Self *self, void *, void *stream, void *ownerReader, uint32_t defaultWord)
+{
+    [[msvc::forceinline_calls]] return self->cTSTreeStack::Read(stream, ownerReader, defaultWord);
+}
+
+cTSTreeStack *__fastcall cTSTreeStackAdapters::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cTSTreeStack::~cTSTreeStack();
+    if (flags & 1) ::operator delete(self, sizeof(cTSTreeStack));
+    return self;
 }

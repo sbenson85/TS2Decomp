@@ -9,7 +9,9 @@
 // that change the lists or +0x84 (vf41, vf46): for those the lists and +0x84 are compared instead.
 #include "difftest.h"
 #include "free_recorder.h"
-#include "gz/cGZPersistResourceManager.h"
+#include "fuzz_helpers.h"
+#include "gz_persist_resource_manager_ours.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
 
 #include <windows.h>
 
@@ -18,6 +20,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -431,7 +434,7 @@ void Build(World &w, const difftest::Context &ctx, uint32_t seed)
     // Value list (lock C's list) of 0..4 nodes; the values are the first three value objects.
     uint32_t vcount = rng() % 5;
     w.vnodes.assign(vcount, cGZPersistValueNode{});
-    for (auto &n : w.vnodes) n.value = w.values[rng() % 3];
+    for (auto &n : w.vnodes) n.value = reinterpret_cast<cIGZPersistCacheStrategy *>(w.values[rng() % 3]);
     w.vsentinel = cGZPersistValueNode{};
     w.vsentinel.next = vcount ? &w.vnodes[0] : &w.vsentinel;
     w.vsentinel.prev = vcount ? &w.vnodes.back() : &w.vsentinel;
@@ -780,11 +783,11 @@ DIFF_TEST(GZPersistResourceManager_Deques, 0x9b5100)
                     },
                     [&](World &w) {
                         w.outVal = 0;
-                        uint8_t r = Mgr(w)->QueryInterface(riid, reinterpret_cast<void **>(&w.outVal));
+                        uint8_t r = Ours(&cGZPersistResourceManagerAdapters::QueryInterface, Mgr(w), riid, reinterpret_cast<void **>(&w.outVal));
                         return WithOut(r, w);
                     });
         CompareWith(ctx, "vf10", seed, prep, [&](World &w) { return vf10(w.self, a1); },
-                    [&](World &w) { return Mgr(w)->vf10(a1); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::ForgetResource, Mgr(w), a1); });
         CompareWith(ctx, "vf12", seed, prep,
                     [&](World &w) {
                         gRangeBase = w.rangeBuf;
@@ -792,21 +795,21 @@ DIFF_TEST(GZPersistResourceManager_Deques, 0x9b5100)
                     },
                     [&](World &w) {
                         gRangeBase = w.rangeBuf;
-                        return Mgr(w)->vf12(w.range, a2);
+                        return Ours(&cGZPersistResourceManagerAdapters::SaveResources, Mgr(w), w.range, a2);
                     });
         CompareWith(ctx, "vf16", seed, prep, [&](World &w) { return vf16(w.self, a1, a2); },
-                    [&](World &w) { return Mgr(w)->vf16(a1, a2); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetCachedKeyList, Mgr(w), a1, a2); });
         CompareWith(ctx, "vf24", seed, prep, [&](World &w) { return vf24(w.self, w.values[valueIndex], a2); },
-                    [&](World &w) { return Mgr(w)->vf24(w.values[valueIndex], a2); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::FindFactory, Mgr(w), w.values[valueIndex], a2); });
         CompareWith(ctx, "vf31", seed, prep, [&](World &w) { return vf31(w.self, PickValue(w, probe, a1)); },
-                    [&](World &w) { return Mgr(w)->vf31(PickValue(w, probe, a1)); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::IsSegmentRegistered, Mgr(w), PickValue(w, probe, a1)); });
         if (objects) {
             CompareWith(ctx, "vf15", seed, prep, [&](World &w) { return vf15(w.self, a1); },
-                        [&](World &w) { return Mgr(w)->vf15(a1); });
+                        [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::TestForKey, Mgr(w), a1); });
             CompareWith(ctx, "vf18", seed, prep, [&](World &w) { return vf18(w.self, a1, a2); },
-                        [&](World &w) { return Mgr(w)->vf18(a1, a2); });
+                        [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetResourceKeyList, Mgr(w), a1, a2); });
             CompareWith(ctx, "vf32", seed, prep, [&](World &w) { return vf32(w.self); },
-                        [&](World &w) { return Mgr(w)->vf32(); });
+                        [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::FlushSegments, Mgr(w)); });
             CompareWith(ctx, "vf33", seed, prep,
                         [&](World &w) {
                             w.outVal = 0;
@@ -815,13 +818,13 @@ DIFF_TEST(GZPersistResourceManager_Deques, 0x9b5100)
                         },
                         [&](World &w) {
                             w.outVal = 0;
-                            uint8_t r = Mgr(w)->vf33(PickKey(w, probe, a1), reinterpret_cast<void **>(&w.outVal));
+                            uint8_t r = Ours(&cGZPersistResourceManagerAdapters::FindSegmentWithID, Mgr(w), PickKey(w, probe, a1), reinterpret_cast<void **>(&w.outVal));
                             return WithOut(r, w);
                         });
         } else {
             // vf36 returns an element as is, which is an address in object mode: plain dwords only.
             CompareWith(ctx, "vf36", seed, prep, [&](World &w) { return vf36(w.self, index); },
-                        [&](World &w) { return Mgr(w)->vf36(index); });
+                        [&](World &w) { return Addr(Ours(&cGZPersistResourceManagerAdapters::GetSegmentAt, Mgr(w), index)); });
         }
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
@@ -849,23 +852,23 @@ DIFF_TEST(GZPersistResourceManager_All, 0x9b4d70)
         uint32_t index = rng() % 4 ? rng() % 7 : rng();
 
         Compare(ctx, "vf3", seed, false, [&](World &w) { return vf3(w.self, a1, a2, a3, a4, a5); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf3(a1, a2, a3, a4, a5); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetResource, w.self, a1, a2, a3, a4, a5); });
         Compare(ctx, "vf9", seed, false, [&](World &w) { return vf9(w.self, a1, w.obj2); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf9(a1, w.obj2); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::CacheResourceWithKey, w.self, a1, w.obj2); });
         Compare(ctx, "vf23", seed, false, [&](World &w) { return vf23(w.self, &w.key, b); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf23(&w.key, b); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::FindFactoryForKey, w.self, &w.key, b); });
         Compare(ctx, "vf25", seed, false, [&](World &w) { return vf25(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf25(); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetFactoryCount, w.self); });
         Compare(ctx, "vf26", seed, false, [&](World &w) { return vf26(w.self, index); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf26(index); });
+                [&](World &w) { return Addr(Ours(&cGZPersistResourceManagerAdapters::GetFactoryAt, w.self, index)); });
         Compare(ctx, "vf35", seed, false, [&](World &w) { return vf35(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf35(); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetSegmentCount, w.self); });
         Compare(ctx, "vf47", seed, false, [&](World &w) { return vf47(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf47(); });
+                [&](World &w) { return Addr(Ours(&cGZPersistResourceManagerAdapters::GetDefaultSegment, w.self)); });
         Compare(ctx, "vf47 (plain +0x84)", seed, true, [&](World &w) { return vf47(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf47(); });
+                [&](World &w) { return Addr(Ours(&cGZPersistResourceManagerAdapters::GetDefaultSegment, w.self)); });
         Compare(ctx, "vf48", seed, false, [&](World &w) { return vf48(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf48(); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::FlushDefaultSegment, w.self); });
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }
@@ -907,29 +910,29 @@ DIFF_TEST(GZPersistResourceManager_Lists, 0x9b4f80)
         };
 
         Compare(ctx, "vf11", seed, false, [&](World &w) { return vf11(w.self, a1); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf11(a1); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::IsResourceCached, w.self, a1); });
         Compare(ctx, "vf39", seed, false, [&](World &w) { return vf39(w.self, a1, a2, flag); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf39(a1, a2, flag); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::OpenRecord, w.self, a1, a2, flag); });
         Compare(ctx, "vf40", seed, false, [&](World &w) { return vf40(w.self, a1, &w.holder); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf40(a1, &w.holder); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::CloseRecord, w.self, a1, &w.holder); });
         Compare(ctx, "vf43", seed, false, [&](World &w) { return vf43(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf43(); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetAutoPurge, w.self); });
         Compare(ctx, "vf44", seed, false,
                 [&](World &w) { vf44(w.self, a1); return 0u; },
-                [&](World &w) { reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf44(a1); return 0u; });
+                [&](World &w) { Ours(&cGZPersistResourceManagerAdapters::SetAutoPurge, w.self, a1); return 0u; });
         Compare(ctx, "vf45", seed, false, [&](World &w) { return vf45(w.self); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf45(); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::AdvanceCacheGenerations, w.self); });
         Compare(ctx, "vf50", seed, false, [&](World &w) { return vf50(w.self, a1, a2); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf50(a1, a2); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::AddToCache, w.self, a1, a2); });
         Compare(ctx, "vf51", seed, false, [&](World &w) { return vf51(w.self, &w.key, a2, a3, a4, a5); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf51(&w.key, a2, a3, a4, a5); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::CreateResource, w.self, &w.key, a2, a3, a4, a5); });
         Compare(ctx, "OnIdle", seed, false, [&](World &w) { return onIdle(w.self + 4, a1); },
-                [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self + 4)->OnIdle(a1); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::OnIdle, w.self + 4, a1); });
 
         CompareMutating(ctx, "vf41", seed, overflow, [&](World &w) { return vf41(w.self, w.values[valueIndex]); },
-                        [&](World &w) { return reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf41(w.values[valueIndex]); });
+                        [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::AddCacheStrategy, w.self, w.values[valueIndex]); });
         CompareMutating(ctx, "vf46", seed, false, [&](World &w) { vf46(w.self, pickObj(w)); return 0u; },
-                        [&](World &w) { reinterpret_cast<cGZPersistResourceManager *>(w.self)->vf46(pickObj(w)); return 0u; });
+                        [&](World &w) { Ours(&cGZPersistResourceManagerAdapters::SetDefaultSegment, w.self, pickObj(w)); return 0u; });
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }
@@ -957,15 +960,15 @@ DIFF_TEST(GZPersistResourceManager_Interfaces, 0x9b4e40)
         auto keyArg = [](World &w) { return static_cast<uint32_t>(Addr(&w.key)); };
 
         Compare(ctx, "vf4", seed, false, [&](World &w) { return vf4(w.self, a1, a2, a3, a4, a5, a6); },
-                [&](World &w) { return Mgr(w)->vf4(a1, a2, a3, a4, a5, a6); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetResourceFromSegment, Mgr(w), a1, a2, a3, a4, a5, a6); });
         Compare(ctx, "vf5", seed, false, [&](World &w) { return vf5(w.self, a1, a2, a3, a4, a5); },
-                [&](World &w) { return Mgr(w)->vf5(a1, a2, a3, a4, a5); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::GetPrivateResource, Mgr(w), a1, a2, a3, a4, a5); });
         Compare(ctx, "vf49", seed, false, [&](World &w) { return vf49(w.self, a1, a2, a3); },
-                [&](World &w) { return Mgr(w)->vf49(a1, a2, a3); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::FindCachedResource, Mgr(w), a1, a2, a3); });
         Compare(ctx, "vf52", seed, false, [&](World &w) { return vf52(w.self, keyArg(w), a2, a3, a4, a5, a6); },
-                [&](World &w) { return Mgr(w)->vf52(keyArg(w), a2, a3, a4, a5, a6); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::LoadResource, Mgr(w), keyArg(w), a2, a3, a4, a5, a6); });
         Compare(ctx, "vf53", seed, false, [&](World &w) { return vf53(w.self, a1, w.fobj[0], w.fobj[1], a4, a5, a6, a7); },
-                [&](World &w) { return Mgr(w)->vf53(a1, w.fobj[0], w.fobj[1], a4, a5, a6, a7); });
+                [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::LoadResourceFromSegment, Mgr(w), a1, w.fobj[0], w.fobj[1], a4, a5, a6, a7); });
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }
@@ -993,7 +996,7 @@ DIFF_TEST(GZPersistResourceManager_DequeCopies, 0x9b4650)
                     },
                     [&](World &w) {
                         w.outVal = 0;
-                        uint8_t r = Mgr(w)->vf34(a1, reinterpret_cast<void **>(&w.outVal));
+                        uint8_t r = Ours(&cGZPersistResourceManagerAdapters::FindSegmentWithKey, Mgr(w), a1, reinterpret_cast<void **>(&w.outVal));
                         return WithOut(r, w);
                     });
 
@@ -1005,7 +1008,7 @@ DIFF_TEST(GZPersistResourceManager_DequeCopies, 0x9b4650)
         auto runVf38 = [&](World &w, bool original) {
             w.cnt = wanted;
             void **arr = nullArr ? nullptr : reinterpret_cast<void **>(w.arr);
-            uint32_t r = original ? vf38(w.self, arr, &w.cnt) : Mgr(w)->vf38(arr, &w.cnt);
+            uint32_t r = original ? vf38(w.self, arr, &w.cnt) : Ours(&cGZPersistResourceManagerAdapters::GetSegments, Mgr(w), arr, &w.cnt);
             // The count and the array, by object id (unwritten entries are random words).
             gTrace.push_back(w.cnt);
             for (uint32_t x : w.arr) gTrace.push_back(IdOfWord(x));
@@ -1131,7 +1134,7 @@ void HeapList(World &w, uint32_t seed)
     cGZPersistValueNode *nodes[4] = {};
     for (uint32_t i = 0; i < n; ++i) {
         nodes[i] = static_cast<cGZPersistValueNode *>(::operator new(sizeof(cGZPersistValueNode)));
-        nodes[i]->value = w.values[rng() % 3];
+        nodes[i]->value = reinterpret_cast<cIGZPersistCacheStrategy *>(w.values[rng() % 3]);
     }
     w.vsentinel = cGZPersistValueNode{};
     w.vsentinel.next = n ? nodes[0] : &w.vsentinel;
@@ -1220,7 +1223,7 @@ DIFF_TEST(GZPersistResourceManager_Part6, 0x9b4c20)
             std::memcpy(&sa, w.self + 0xa0, 4);
             Build(w, ctx, seed);
             PrepVf6(w);
-            Outcome ob = Run(w, [&] { return static_cast<uint32_t>(Mgr(w)->vf6(a1, a2, a3, a4, a5)); });
+            Outcome ob = Run(w, [&] { return static_cast<uint32_t>(Ours(&cGZPersistResourceManagerAdapters::CreateResourceWithNewKey, Mgr(w), a1, a2, a3, a4, a5)); });
             std::memcpy(&sb, w.self + 0xa0, 4);
             ++ctx.cases;
             if (oa.ret != ob.ret || oa.trace != ob.trace || oa.threw != ob.threw) {
@@ -1243,18 +1246,18 @@ DIFF_TEST(GZPersistResourceManager_Part6, 0x9b4c20)
         };
         CompareWith(ctx, "vf8", seed, PrepVf8,
                     [&](World &w) { return vf8(w.self, pickObj(w)); },
-                    [&](World &w) { return Mgr(w)->vf8(pickObj(w)); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::CacheResource, Mgr(w), pickObj(w)); });
 
         CompareWith(ctx, "vf27", seed, [](World &w) { w.selfVT[28] = reinterpret_cast<void *>(&Slot28Rec); },
                     [&](World &w) { return vf27(w.self, a1); },
-                    [&](World &w) { return Mgr(w)->vf27(a1); });
+                    [&](World &w) { return Ours(&cGZPersistResourceManagerAdapters::AddSegment, Mgr(w), a1); });
 
         // vf37: a null predicate or an empty deque returns the caller's eax (undefined): both sides
         // return 0 there and the traces are compared.
         auto runVf37 = [&](World &w, bool original) {
             uint32_t size = 0;
             std::memcpy(&size, w.self + 0x80, 4);
-            uint32_t r = original ? vf37(w.self, pred, a2) : Mgr(w)->vf37(pred, a2);
+            uint32_t r = original ? vf37(w.self, pred, a2) : Ours(&cGZPersistResourceManagerAdapters::ForEachSegment, Mgr(w), pred, a2);
             return pred == 0 || size == 0 ? 0u : r;
         };
         CompareWith(ctx, "vf37", seed, [&](World &w) { SetDeque(w, dqSeed, true); },
@@ -1274,7 +1277,7 @@ DIFF_TEST(GZPersistResourceManager_Part6, 0x9b4c20)
                 }
             }
             difftest::FreeRecorder rec;
-            uint32_t r = original ? vf42(w.self, value) : Mgr(w)->vf42(value);
+            uint32_t r = original ? vf42(w.self, value) : Ours(&cGZPersistResourceManagerAdapters::RemoveCacheStrategy, Mgr(w), value);
             rec.Stop();
             if (target) gTrace.push_back(rec.Freed(target) ? 1u : 0u);
             else gTrace.push_back(2u);
@@ -1333,7 +1336,7 @@ DIFF_TEST(GZPersistResourceManager_RemoveSegment, 0x9b5a60)
         SetDeque(w, dqSeed, true);
         uint32_t segB = PickValue(w, probe, a1);
         Outcome ob = Run(w, [&] {
-            return static_cast<uint32_t>(Mgr(w)->vf30(reinterpret_cast<void *>(static_cast<uintptr_t>(segB))));
+            return static_cast<uint32_t>(Ours(&cGZPersistResourceManagerAdapters::RemoveSegment, Mgr(w), reinterpret_cast<void *>(static_cast<uintptr_t>(segB))));
         });
         std::vector<uint32_t> sb = DequeSummary(w);
         ++ctx.cases;
@@ -1343,4 +1346,252 @@ DIFF_TEST(GZPersistResourceManager_RemoveSegment, 0x9b5a60)
         if (sa != sb) ctx.Fail("vf30 seed %u: the deque differs afterwards (%zu words against %zu)", seed, sa.size(), sb.size());
     }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
+}
+
+// vf28 (0x9b52c0) and vf29 (0x9b5200) move a segment to the front or the back of the deque: lock B, the segment's
+// AddRef, vf30 through the manager's own table (the game's, unpatched: its erase and Release run on both sides), the
+// push, the lock left. The segment is one of the fake objects, in the deque or not. The deque has at most six of its 32
+// places used, so neither push grows the map: the blocks DequeSummary reads hold every element.
+DIFF_TEST(GZPersistResourceManager_MoveSegment, 0x9b52c0)
+{
+    auto vf28 = ctx.Original<Vf11Fn>(0x9b52c0);
+    auto vf29 = ctx.Original<Vf11Fn>(0x9b5200);
+    std::mt19937 rng(28);
+    for (int i = 0; i < 3000; ++i) {
+        const bool back = i % 2;
+        uint32_t seed = rng();
+        uint32_t dqSeed = rng();
+        uint32_t probe = rng();
+        uint32_t other = rng() % 4;
+        gLeaveResult = rng();
+        gCallResult = Result(rng);
+        World &w = SharedWorld();
+        Build(w, ctx, seed);
+        SetDeque(w, dqSeed, true);
+        uint32_t segA = PickValue(w, probe, static_cast<uint32_t>(Addr(w.dq[other])));
+        Outcome oa = Run(w, [&] { return static_cast<uint32_t>((back ? vf29 : vf28)(w.self, segA)); });
+        std::vector<uint32_t> sa = DequeSummary(w);
+        Build(w, ctx, seed);
+        SetDeque(w, dqSeed, true);
+        uint32_t segB = PickValue(w, probe, static_cast<uint32_t>(Addr(w.dq[other])));
+        void *segment = reinterpret_cast<void *>(static_cast<uintptr_t>(segB));
+        Outcome ob = Run(w, [&] { return static_cast<uint32_t>(back ? Ours(&cGZPersistResourceManagerAdapters::AddSegmentToBack, Mgr(w), segment) : Ours(&cGZPersistResourceManagerAdapters::AddSegmentToFront, Mgr(w), segment)); });
+        std::vector<uint32_t> sb = DequeSummary(w);
+        ++ctx.cases;
+        const char *name = back ? "vf29" : "vf28";
+        if (oa.ret != ob.ret || oa.trace != ob.trace || oa.threw != ob.threw)
+            ctx.Fail("%s seed %u: original returned %u (%zu trace words), ours %u (%zu)", name, seed, oa.ret, oa.trace.size(),
+                     ob.ret, ob.trace.size());
+        if (sa != sb) ctx.Fail("%s seed %u: the deque differs afterwards (%zu words against %zu)", name, seed, sa.size(), sb.size());
+    }
+    if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
+}
+
+namespace {
+
+using Vf7Fn = uint8_t(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t);
+using Vf13Fn = uint8_t(__thiscall *)(void *, const void *, uint32_t);
+using Vf22Fn = uint8_t(__thiscall *)(void *, uint32_t, void **);
+
+// The resource the create / get slots hand out (fobj[0]): QueryInterface (slot 0) records the interface id and whether
+// the out pointer is the caller's (w.outVal), and fails about half the time; SetKey (slot 4) records the key.
+uint32_t gOutPtr = 0;
+
+uint32_t __fastcall ResourceQueryInterface(void *self, void *, uint32_t iid, uint32_t out)
+{
+    Note(200, self);
+    gTrace.push_back(iid);
+    gTrace.push_back(out == gOutPtr ? 1u : 0u);
+    return ByteResult();
+}
+
+void __fastcall ResourceSetKey(void *self, void *, uint32_t key)
+{
+    Note(204, self);
+    gTrace.push_back(NormKey(key));
+}
+
+// The manager's CreateResource (slot 51) and GetResource (slot 3): record the key, the interface id and the two
+// trailing arguments, hand out fobj[0] through `out` and answer gFindResult (a byte the callers test).
+uint32_t __fastcall SelfCreateOrGet(uint32_t slot, void *self, uint32_t key, uint32_t iid, uint32_t *out, uint32_t a4, uint32_t a5)
+{
+    Note(slot, self);
+    for (uint32_t x : {NormKey(key), iid, a4, a5}) gTrace.push_back(x);
+    *out = gOut3;
+    return static_cast<uint8_t>(gFindResult);
+}
+uint32_t __fastcall SelfCreate51(void *self, void *, uint32_t key, uint32_t iid, uint32_t *out, uint32_t a4, uint32_t a5)
+{
+    return SelfCreateOrGet(251, self, key, iid, out, a4, a5);
+}
+uint32_t __fastcall SelfGet3(void *self, void *, uint32_t key, uint32_t iid, uint32_t *out, uint32_t a4, uint32_t a5)
+{
+    return SelfCreateOrGet(203, self, key, iid, out, a4, a5);
+}
+
+// The manager's SaveResourceTo (slot 14): the resource, the key word and the store.
+uint32_t __fastcall SelfSave14(void *self, void *, uint32_t resource, uint32_t key, uint32_t store)
+{
+    Note(214, self);
+    for (uint32_t x : {IdOfWord(resource), NormKey(key), store}) gTrace.push_back(x);
+    return ByteResult();
+}
+
+void PrepResourceSlots(World &w)
+{
+    w.selfVT[3] = reinterpret_cast<void *>(&SelfGet3);
+    w.selfVT[14] = reinterpret_cast<void *>(&SelfSave14);
+    w.selfVT[51] = reinterpret_cast<void *>(&SelfCreate51);
+    w.fobjVT[0] = reinterpret_cast<void *>(&ResourceQueryInterface);
+    w.fobjVT[2] = reinterpret_cast<void *>(&Rec0<202>);
+    w.fobjVT[4] = reinterpret_cast<void *>(&ResourceSetKey);
+    gOutPtr = static_cast<uint32_t>(Addr(&w.outVal));
+}
+
+// vf22's two maps, built as the toolchain's unordered_map<uint32_t, uint32_t> (the layout cGZPersistHashMap reads: the
+// FNV-1a hash of the key's bytes, a power-of-two bucket vector) and copied over the manager's +0x28 and +0x48. Small
+// keys so lookups hit, miss and walk shared buckets. The factory map is a multimap (the manager keeps several factories
+// under one id), so a lookup has to pick the same one of them as the original.
+using Map = std::unordered_map<uint32_t, uint32_t>;
+static_assert(sizeof(Map) == sizeof(cGZPersistHashMap), "the map layout the manager reads");
+using MultiMap = std::unordered_multimap<uint32_t, uint32_t>;
+static_assert(sizeof(MultiMap) == sizeof(cGZPersistHashMap), "the multimap layout the manager reads");
+
+void FillMaps(std::mt19937 &rng, const World &w, Map &types, MultiMap &factories)
+{
+    types.clear();
+    factories.clear();
+    const uint32_t typeCount = rng() % 12, factoryCount = rng() % 12;
+    for (uint32_t i = 0; i < typeCount; ++i) types[rng() % 16] = rng() % 16;
+    for (uint32_t i = 0; i < factoryCount; ++i) {
+        const uint32_t id = rng() % 16;
+        factories.emplace(id, static_cast<uint32_t>(Addr(w.values[rng() % 4])));
+    }
+}
+
+} // namespace
+
+// vf7 (0x9b4b70: create, key, query, register), vf13 (0x9b55b0: get, save, release) and vf22 (0x9b47d0: the factory
+// for a type through the two maps). Every branch: the create / get call failing or not, the query failing or not, the
+// save result; for vf22 a type missing, a type whose id has no factory, and a found factory (AddRef, the out pointer).
+DIFF_TEST(GZPersistResourceManager_CreateGetFactory, 0x9b4b70)
+{
+    auto vf7 = ctx.Original<Vf7Fn>(0x9b4b70);
+    auto vf13 = ctx.Original<Vf13Fn>(0x9b55b0);
+    auto vf22 = ctx.Original<Vf22Fn>(0x9b47d0);
+    Map types;
+    MultiMap factories;
+    uint32_t hits[3] = {};
+    std::mt19937 rng(0x9b4b70);
+    for (int i = 0; i < 1500; ++i) {
+        const uint32_t seed = rng();
+        gLeaveResult = rng();
+        gCallResult = Result(rng);
+        gFindResult = Result(rng);
+        const uint32_t iid = rng(), a4 = rng(), a5 = rng(), store = rng();
+        gOut3 = 0; // Run sets it to obj2; the resource is fobj[0]
+        auto resource = [](World &w) { gOut3 = static_cast<uint32_t>(Addr(w.fobj[0])); };
+
+        CompareWith(ctx, "vf7", seed, PrepResourceSlots,
+                    [&](World &w) { resource(w); return WithOut(vf7(w.self, &w.key, iid, reinterpret_cast<void **>(&w.outVal), a4, a5), w); },
+                    [&](World &w) { resource(w); return WithOut(Ours(&cGZPersistResourceManagerAdapters::GetNewResource, Mgr(w), &w.key, iid, reinterpret_cast<void **>(&w.outVal), a4, a5), w); });
+        CompareWith(ctx, "vf13", seed, PrepResourceSlots,
+                    [&](World &w) { resource(w); return static_cast<uint32_t>(vf13(w.self, &w.key, store)); },
+                    [&](World &w) { resource(w); return static_cast<uint32_t>(Ours(&cGZPersistResourceManagerAdapters::SaveResource, Mgr(w), &w.key, store)); });
+
+        std::mt19937 maps(seed);
+        const uint32_t type = maps() % 4 == 0 ? maps() : maps() % 18;
+        auto prepMaps = [&](World &w) {
+            std::mt19937 fill(seed ^ 0x2545f491u);
+            FillMaps(fill, w, types, factories);
+            std::memcpy(w.self + 0x28, &factories, sizeof(MultiMap));
+            std::memcpy(w.self + 0x48, &types, sizeof(Map));
+        };
+        CompareWith(ctx, "vf22", seed, prepMaps,
+                    [&](World &w) { return WithOut(vf22(w.self, type, reinterpret_cast<void **>(&w.outVal)), w); },
+                    [&](World &w) { return WithOut(Ours(&cGZPersistResourceManagerAdapters::FindFactoryByType, Mgr(w), type, reinterpret_cast<void **>(&w.outVal)), w); });
+        const auto t = types.find(type);
+        ++hits[t == types.end() ? 0 : factories.count(t->second) ? 2 : 1];
+    }
+    // the three outcomes of vf22 all ran
+    for (int k = 0; k < 3; ++k)
+        if (hits[k] < 50) ctx.Fail("vf22 outcome %d ran only %u times", k, hits[k]);
+    if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
+}
+
+// ---- the key lists by type ----
+
+namespace {
+
+// What the listing slots (16 GetCachedKeyList, 18 GetResourceKeyList) do with the filter they are given: ask it about keys and
+// for its interfaces, hold it for a while, and count. Everything it answers is traced; the filter itself is not (each side
+// makes its own).
+uint32_t gFilterKeys[6][4];
+bool gKeepFilter;
+cIGZPersistResourceKeyFilter *gKeptFilter;
+
+template <uint32_t Slot> uint32_t __fastcall ListWithFilter(void *self, void *, uint32_t list, cIGZPersistResourceKeyFilter *filter)
+{
+    Note(Slot, self);
+    gTrace.push_back(list);
+    gTrace.push_back(filter->AddRef());
+    for (const uint32_t(&key)[4] : gFilterKeys) gTrace.push_back(filter->IsKeyIncluded(key));
+    for (const uint32_t iid : {0x8865cd89u, 1u, 0x12345678u}) {
+        void *face = nullptr;
+        const bool known = filter->QueryInterface(iid, &face);
+        gTrace.push_back(known);
+        gTrace.push_back(face == filter ? 1 : face ? 2 : 0);
+        if (known) gTrace.push_back(filter->Release());
+    }
+    if (gKeepFilter) gKeptFilter = filter;
+    else gTrace.push_back(filter->Release());
+    return NextResult();
+}
+
+} // namespace
+
+// vf17 (0x9b4df0) and vf19 (0x9b49f0): the keys of one type, listed by vf16 / vf18 with a filter made for the call. The filter
+// has one count then, is let go afterwards and freed with the last one: at once, or when the lister kept it, later.
+DIFF_TEST(GZPersistResourceManager_KeyListsOfType, 0x9b4df0)
+{
+    const auto cached = ctx.Original<Vf16Fn>(0x9b4df0);
+    const auto all = ctx.Original<Vf16Fn>(0x9b49f0);
+    uint32_t keptRuns = 0;
+    const auto prep = [](World &w) {
+        w.selfVT[16] = reinterpret_cast<void *>(&ListWithFilter<16>);
+        w.selfVT[18] = reinterpret_cast<void *>(&ListWithFilter<18>);
+    };
+    for (const uint32_t round : fuzz::Seeds(1000)) {
+        std::mt19937 rng(round);
+        const uint32_t seed = rng(), list = rng(), type = rng();
+        gCallResult = rng();
+        gKeepFilter = rng() % 3 == 0;
+        keptRuns += gKeepFilter;
+        for (uint32_t(&key)[4] : gFilterKeys)
+            for (uint32_t &word : key) word = rng() % 2 ? type : type ^ (1u << rng() % 32);
+        long long left[4] = {};
+        unsigned run = 0;
+        const auto traced = [&](auto call) {
+            gKeptFilter = nullptr;
+            // Only the filter: the trace's own storage is grown beforehand.
+            gTrace.reserve(256);
+            difftest::AllocationCounter blocks;
+            const uint32_t result = call();
+            blocks.Stop();
+            left[run++] = blocks.Blocks();
+            if (gKeptFilter) gTrace.push_back(gKeptFilter->Release());
+            return result;
+        };
+        CompareWith(ctx, "vf17", seed, prep, [&](World &w) { return traced([&] { return cached(w.self, list, type); }); },
+                    [&](World &w) {
+                        return traced([&] { return Ours(&cGZPersistResourceManagerAdapters::GetCachedKeyListOfType, Mgr(w), list, type); });
+                    });
+        CompareWith(ctx, "vf19", seed, prep, [&](World &w) { return traced([&] { return all(w.self, list, type); }); },
+                    [&](World &w) {
+                        return traced([&] { return Ours(&cGZPersistResourceManagerAdapters::GetResourceKeyListOfType, Mgr(w), list, type); });
+                    });
+        for (const long long blocks : left)
+            if (blocks != (gKeepFilter ? 1 : 0)) ctx.Fail("seed %u: %lld blocks left (kept %d)", seed, blocks, gKeepFilter);
+    }
+    fuzz::RequireOccurred(ctx, "a lister that kept the filter", keptRuns);
 }

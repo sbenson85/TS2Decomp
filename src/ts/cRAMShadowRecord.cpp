@@ -1,23 +1,22 @@
 #include "ts/cRAMShadowRecord.h"
 
-#include "game/game.h"
-
 #include <cstring>
 #include <new>
+
+#pragma comment(linker, "/alternatename:_ts2_cRAMShadowRecord_vftable=??_7cRAMShadowRecord@@6BcIGZPersistDBSerialRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRAMShadowRecord_record_vftable=??_7cRAMShadowRecord@@6BcGZPersistDBRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRAMShadowRecord_ostream_vftable=??_7cRAMShadowRecord@@6BcRZOStream@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRAMShadowRecord_istream_vftable=??_7cRAMShadowRecord@@6BcRZIStream@@@")
 
 // cTSPersistSystem's RAM copy of a record (see the header).
 
 cRAMShadowRecord::cRAMShadowRecord(const cGZPersistResourceKey *key)
+    : cGZPersistDBSerialRecord(key, nullptr, 1), mPosition(0), mError(0)
 {
-    cGZPersistDBSerialRecord::Construct(key, nullptr, 1);
-    uint8_t *self = reinterpret_cast<uint8_t *>(this);
-    mVTable = GameAddress(kVTable);
-    mRecordVTable = GameAddress(kRecordVTable);
-    *reinterpret_cast<const void **>(self + 0x20) = GameAddress(kOStreamVTable);
-    *reinterpret_cast<const void **>(self + 0x30) = GameAddress(kIStreamVTable);
-    mPosition = 0;
-    mError = 0;
 }
+
+// The vector frees itself; the base class's destructor runs after it.
+cRAMShadowRecord::~cRAMShadowRecord() noexcept(false) = default;
 
 // Slot 27, 0x1dff20: the raw read every typed getter goes through.
 bool cRAMShadowRecord::GetFieldVoid(void *dst, uint32_t n)
@@ -31,11 +30,25 @@ bool cRAMShadowRecord::GetFieldVoid(void *dst, uint32_t n)
     return true;
 }
 
+bool cRAMShadowRecord::SetFieldVoid(const void *, uint32_t)
+{
+    mError = 1;
+    return false;
+}
+
 // Slot 52, 0x1e0940.
 uint32_t cRAMShadowRecord::GetSize()
 {
     return static_cast<uint32_t>(mData.size());
 }
+
+bool cRAMShadowRecord::SetSize(uint32_t)
+{
+    mError = 1;
+    return false;
+}
+
+uint32_t cRAMShadowRecord::GetPosition() { return mPosition; }
 
 // Slot 55, 0x1e4a90.
 bool cRAMShadowRecord::SeekAbsolute(uint32_t pos)
@@ -61,11 +74,50 @@ bool cRAMShadowRecord::SeekRelative(int32_t delta)
     return true;
 }
 
-// 0x1da120 (+4 slot 19 and the stream faces' slot 21 reach it through thunks). The vector member is freed first, then
-// the base destructor (cGZPersistDBSerialRecord::DestructMembers) runs.
-cRAMShadowRecord *cRAMShadowRecord::DeletingDestructor(uint32_t flags)
+uint32_t cRAMShadowRecord::GetError() { return mError; }
+
+bool cRAMShadowRecord::Close()
 {
-    this->~cRAMShadowRecord();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    SetChild(nullptr);
+    return cGZPersistDBRecord::Close();
+}
+
+bool cRAMShadowRecord::Abort()
+{
+    SetChild(nullptr);
+    return cGZPersistDBRecord::Abort();
+}
+
+// ---- Hook-row adapters ----------------------------------------------------------------------------------------------------
+
+using A = cRAMShadowRecordAdapters;
+using R = cRAMShadowRecord;
+
+// 0x1da120 (+4 slot 19 and the stream faces' slot 21 reach it through thunks): the sized operator delete when bit 0 of
+// the flags is set.
+R *__fastcall A::DeletingDestructor(R *self, void *, uint32_t flags)
+{
+    self->R::~R();
+    if (flags & 1) ::operator delete(self, sizeof(R));
+    return self;
+}
+
+bool __fastcall A::GetFieldVoid(R *self, void *, void *dst, uint32_t n)
+{
+    [[msvc::forceinline_calls]] return self->R::GetFieldVoid(dst, n);
+}
+
+uint32_t __fastcall A::GetSize(R *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->R::GetSize();
+}
+
+bool __fastcall A::SeekAbsolute(R *self, void *, uint32_t pos)
+{
+    [[msvc::forceinline_calls]] return self->R::SeekAbsolute(pos);
+}
+
+bool __fastcall A::SeekRelative(R *self, void *, int32_t delta)
+{
+    [[msvc::forceinline_calls]] return self->R::SeekRelative(delta);
 }

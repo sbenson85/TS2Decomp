@@ -16,6 +16,10 @@
 #include <windows.h>
 #include <objbase.h>
 
+#include "game/owned.h"
+#include "gz/FrameworkShape.h"
+#include "ts/cTSAppFW.h"
+
 #include <cstdint>
 #include <string>
 
@@ -117,4 +121,39 @@ void __cdecl DestroyApp();
 // arguments are unused (the original ignores them too).
 int __stdcall WinMainBody(void *instance, void *previous, char *commandLine, int show);
 
+// Static storage unions for cRZMemoryReport, cCTGFramework, and cTSAppFW (zero static ctor/dtor in
+// standalone/owned_statics.cpp so unrelated standalone gates never pull in framework/reporter objects).
+union MemoryReportStorageSlot {
+    alignas(4) uint8_t bytes[0x24];
+    MemoryReportStorageSlot() {}
+    ~MemoryReportStorageSlot() {}
+};
+union FrameworkStorageSlot {
+    gz::cCTGFramework framework;
+    FrameworkStorageSlot() {}
+    ~FrameworkStorageSlot() {}
+};
+static_assert(sizeof(FrameworkStorageSlot) == sizeof(gz::cCTGFramework), "FrameworkStorageSlot size");
+union AppStorageSlot {
+    ts::cTSAppFW app;
+    AppStorageSlot() {}
+    ~AppStorageSlot() {}
+};
+static_assert(sizeof(AppStorageSlot) == sizeof(ts::cTSAppFW), "AppStorageSlot size");
+
 } // namespace winmaininfra
+
+class cRZMemoryReport;
+
+// Image CRT seam globals (used only by kImageCrt in hooked builds).
+TS2_OWNED_STATIC(void *, 10dfb80);
+TS2_OWNED_STATIC(DWORD, 104f89c);
+// Steam failure dialog strings (standalone uses own wording in owned_statics.cpp).
+TS2_OWNED_STATIC(const char, e98abc)[];
+TS2_OWNED_STATIC(const char, e98adc)[];
+// WinMain static storage and guards.
+TS2_OWNED_STATIC(winmaininfra::MemoryReportStorageSlot, 10fda2c);
+TS2_OWNED_STATIC(winmaininfra::FrameworkStorageSlot, 10fdb50);
+TS2_OWNED_STATIC(int32_t, 10fdce8);
+TS2_OWNED_STATIC(winmaininfra::AppStorageSlot, 10fdcf0);
+TS2_OWNED_STATIC(int32_t, 10fdf58);

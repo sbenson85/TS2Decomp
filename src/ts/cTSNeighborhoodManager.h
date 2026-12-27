@@ -1,6 +1,7 @@
 #pragma once
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZSerializable.h"
+#include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h" // ServiceRefVector: counted pointers in allocator-service storage
 #include "ts/cTSNeighborGeneticDataTable.h" // NeighborDataRef: the counted object reference a map node holds
 
@@ -17,25 +18,8 @@
 // insensitive) to a record holding a counted object and a list of counted neighbourhoods, the next id, a cursor over the id
 // map (vf7 / vf8 walk the visible neighbourhoods), and a list of counted neighbourhoods.
 
-// Tree node header of an MSVC 14.40 std::map node (the cursor points at one).
-struct NeighborhoodTreeNode {
-    NeighborhoodTreeNode *mLeft;
-    NeighborhoodTreeNode *mParent;
-    NeighborhoodTreeNode *mRight;
-    char mColor;
-    char mIsNil;
-};
-
-// The key of the name map: a cRZString (vtable, std::string, refcount; 0x20 bytes).
-struct NeighborhoodName {
-    const void *mVTable; // the game's cRZString vtable (0xd9b470)
-    std::string mString;
-    uint32_t mRefCount;
-
-    explicit NeighborhoodName(const char *text);
-    NeighborhoodName(const char *data, uint32_t length);
-    NeighborhoodName(const NeighborhoodName &) = default;
-};
+// The key of the name map: a cRZString (compiler-emitted vtable, std::string, refcount; 0x20 bytes).
+using NeighborhoodName = cRZString;
 static_assert(sizeof(NeighborhoodName) == 0x20);
 
 // Orders names case-insensitively (_stricmp), as the game's tree does.
@@ -50,7 +34,7 @@ struct NeighborhoodNameEntry {
     NeighborhoodNameEntry() : mObject(nullptr), mHoods{} {}
     NeighborhoodNameEntry(const NeighborhoodNameEntry &) = delete;
     NeighborhoodNameEntry &operator=(const NeighborhoodNameEntry &) = delete;
-    // As the game's: destroys the list (0x1e6a40, an original), then releases the object.
+    // As the game's: releases and frees the list, then releases the object.
     ~NeighborhoodNameEntry();
 };
 static_assert(sizeof(NeighborhoodNameEntry) == 16);
@@ -60,6 +44,9 @@ using HoodIdMap = std::map<uint32_t, NeighborDataRef>;
 static_assert(sizeof(HoodIdMap) == 8);
 using HoodNameMap = std::map<NeighborhoodName, NeighborhoodNameEntry, NeighborhoodNameLess>;
 static_assert(sizeof(HoodNameMap) == 8);
+
+class cIGZString;
+class cITSNeighborhoodInfoFilter;
 
 // The manager's own interface (RTTI cITSNeighborhoodManager at +0): slots 3..19, then the virtual destructor as slot 20 (the
 // scalar deleting destructor 0x4a1fb0). Neighbourhoods are passed as the objects' primary faces (void *: their interface is
@@ -74,13 +61,13 @@ public:
     virtual void *Next() = 0;                                                      // slot 8
     virtual void *GetById(uint32_t id) = 0;                                        // slot 9
     virtual void *GetByName(const char *name) = 0;                                 // slot 10
-    virtual void *FindAccepting(uint32_t value) = 0;                               // slot 11
+    virtual void *FindAccepting(const char *value) = 0;                            // slot 11
     virtual bool GetNamedList(const char *name, ServiceRefVector *out) = 0;        // slot 12
     virtual int32_t CountNamed(const char *name, int32_t a, int32_t b) = 0;        // slot 13
     virtual bool Filter(ServiceRefVector *out, int32_t a, int32_t b) = 0;          // slot 14
-    virtual int32_t FilterWith(ServiceRefVector *out, void *predicate) = 0;        // slot 15
-    virtual void Open(const uint32_t *key, uint32_t extra) = 0;                    // slot 16
-    virtual void NextFreeName(void *name) = 0;                                     // slot 17
+    virtual int32_t FilterWith(ServiceRefVector *out, cITSNeighborhoodInfoFilter *predicate) = 0; // slot 15
+    virtual void Open(const cGZPersistResourceKey &key, const char *fileName) = 0;       // slot 16
+    virtual void NextFreeName(cIGZString *name) = 0;                               // slot 17
     virtual bool Add(void *hood) = 0;                                              // slot 18
     virtual bool Remove(void *hood) = 0;                                           // slot 19
     virtual ~cITSNeighborhoodManager() = default;                                  // slot 20
@@ -117,7 +104,7 @@ public:
     uint32_t Release() override;
 
     // cITSNeighborhoodManager
-    // 0x4a4160 (slot 3): loads the neighbourhoods (still the original's body, see the .cpp).
+    // 0x4a4160 (slot 3): loads the neighbourhoods (defined in cTSNeighborhoodManagerLoad.cpp).
     void Load() override;
     // 0x4a5f00 (slot 4): calls slot 26 of every neighbourhood of the id map, empties both maps, restarts the ids at 1, puts
     // the cursor at the head, calls slot 26 of the list's entries, releases them and empties the list (storage kept).
@@ -141,7 +128,7 @@ public:
     // 0x4a5190 (slot 10, ret 4): the counted object of the name's record (case insensitive), or null.
     void *GetByName(const char *name) override;
     // 0x4a52a0 (slot 11, ret 4): the first neighbourhood (id order) whose slot 4 object accepts the value in slot 10 (value, 0).
-    void *FindAccepting(uint32_t value) override;
+    void *FindAccepting(const char *value) override;
     // 0x4a3bc0 (slot 12, ret 8): copies the name's list of neighbourhoods into `out` (not when it is that list); whether out
     // ends up non-empty. False when there is no such name.
     bool GetNamedList(const char *name, ServiceRefVector *out) override;
@@ -153,14 +140,14 @@ public:
     bool Filter(ServiceRefVector *out, int32_t a, int32_t b) override;
     // 0x4a4070 (slot 15, ret 8): appends the entries of this's list the predicate (its slot 0) accepts, or without a
     // predicate a copy of the whole list; returns how many entries out gained.
-    int32_t FilterWith(ServiceRefVector *out, void *predicate) override;
+    int32_t FilterWith(ServiceRefVector *out, cITSNeighborhoodInfoFilter *predicate) override;
     // 0x4a5cc0 (slot 16, ret 8): asks the common implementation for an option string, opens (persist system slot 21) a record
     // for the interface 0x656b8f0c with the string, sets the key (persist face slot 4), calls slot 3 and releases the holder.
-    void Open(const uint32_t *key, uint32_t extra) override;
+    void Open(const cGZPersistResourceKey &key, const char *fileName) override;
     // 0x4a3cf0 (slot 17, ret 4): writes the first free neighbourhood name into `name` (a cIGZString): formats N%03d into it
     // (slot 31, from 1 upwards) until no name record matches, then keeps counting while a directory of that name exists (the
     // path from 0xc0b362, DirectoryExists).
-    void NextFreeName(void *name) override;
+    void NextFreeName(cIGZString *name) override;
     // 0x4a2030 (slot 18, ret 4): adds a neighbourhood; false when its name record already holds it. Gives it a fresh id
     // (slot 11, from the next id) when it has none (slot 12 is -1, or 0 for anything but the tutorial) or its id is taken; maps
     // the id to it (unless the id is still mapped); files it under its name: a new record holds it, a main neighbourhood
@@ -215,12 +202,11 @@ public:
     HoodIdMap mHoodsById;             // +0x10
     HoodNameMap mHoodsByName;         // +0x18
     uint32_t mNextId = 1;             // +0x20
-    NeighborhoodTreeNode *mCursor = nullptr; // +0x24 a node of the id map (the head when the walk is over)
+    HoodIdMap::iterator mCursor{};    // +0x24 cursor over mHoodsById (end() when the walk is over)
     ServiceRefVector mHoods{};        // +0x28 counted neighbourhoods
     cGZPersistResourceKey mKey{};     // +0x34 the persist face's key, zero when built
-
-    NeighborhoodTreeNode *IdHead() { return *reinterpret_cast<NeighborhoodTreeNode **>(&mHoodsById); }
 };
+static_assert(sizeof(HoodIdMap::iterator) == 4);
 static_assert(offsetof(cTSNeighborhoodManager, mRefCount) == 0x0c);
 static_assert(offsetof(cTSNeighborhoodManager, mHoodsById) == 0x10);
 static_assert(offsetof(cTSNeighborhoodManager, mHoodsByName) == 0x18);

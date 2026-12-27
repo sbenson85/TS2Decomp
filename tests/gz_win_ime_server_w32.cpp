@@ -43,6 +43,7 @@
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
+#include "gz/cGZCanvas.h" // cIGZCanvasW32
 #include "gz/cGZWinIMEServerW32.h"
 
 #include <cstdio>
@@ -127,7 +128,7 @@ uint32_t GetSystemService(Obj *, uint32_t *a)
 // The window service's QueryInterface: the filter face (iid 0xe46397db) by the world; a failing query may still write.
 uint32_t WindowQuery(Obj *, uint32_t *a)
 {
-    if (a[0] == Server::kWindowFilterIid && gWorld.filterAnswers) {
+    if (a[0] == nGZGraphic4::cIGZCanvasW32::kIid && gWorld.filterAnswers) {
         PutOut(a[1], F(kWinFilter));
         return 0x7701;
     }

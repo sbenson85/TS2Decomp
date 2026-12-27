@@ -1,17 +1,19 @@
 #include "ts/cTSModelEffect.h"
 
 #include "compgeom/CompGeom.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cVector4fEvent.h"
+#include "ifaces/cIGZFrameWork.h"
 #include "misc/UtilitiesE.h" // GetCachedQueriedObject
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StringKeyParser.h"
 #include "rz/cRZString.h"
 #include "sg/SGUtilities.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cIndexedMeshBuilder.h"
+#include "sg/cMaterialDefinition.h"
+#include "sg/cMaterialManager.h"
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
 #include "ts/cTSCompDescription.h"
@@ -22,6 +24,10 @@
 #include <unordered_map>
 
 using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cIGeometryNode;
+using nGZSceneGraph::cIIndexedMeshBuilder;
+using nGZSceneGraph::cIMaterialDefinition;
+using nGZSceneGraph::cIMaterialManager;
 using nGZSceneGraph::cIRenderableNode;
 using nGZSceneGraph::cIShape;
 using nGZSceneGraph::cIShapeRefNode;
@@ -42,7 +48,7 @@ void SetColour(cICompositionTreeNode *node, uint32_t index, const float *colour)
         auto *renderable = static_cast<cIRenderableNode *>(node);
         renderable->AddLayer("ShapeColor");
         const nGZEvent::cVector4fEvent value(colour[0], colour[1], colour[2], colour[3]);
-        renderable->SetAttribute(kColorAttribute, index, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&value)));
+        renderable->SetAttribute(kColorAttribute, index, nGZEvent::AsAttributeValue(&value));
     }
     nGZSceneGraph::cChildRange range = node->GetChildren();
     for (cICompositionTreeNode *c = range.mCurrent; c != range.mEnd; c = c->GetNextSibling()) SetColour(c, index, colour);
@@ -75,21 +81,15 @@ bool AllOne(const float *colour)
 // original does).
 template <class T> void MakeObject(fx::CountedRef<T> &ref, uint32_t classId, uint32_t iid)
 {
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *com = GZCOM();
     ref.Reset();
     com->GetClassObject(classId, iid, reinterpret_cast<void **>(ref.Address()));
 }
 
-// The primitive parts' bones of a mesh: the object of class 0x9bffc10d, a builder face with a virtual cIGZUnknown base.
+// The primitive parts: a geometry node, and the indexed-mesh builder it takes (by the builder's virtual cIGeometryBuilder
+// base).
 namespace builder {
-constexpr uint32_t kPartClass = 0x7ba3838c, kPartIid = 0x5ba38381, kClass = 0x9bffc10d, kIid = 0x9bffc101;
-constexpr int kBegin = 0, kEnd = 1, kAddVertex = 9, kBeginSubset = 27, kBeginTriangle = 28, kEndTriangle = 29, kAddIndex = 35;
-constexpr int kPartSetMesh = 32;
-cIGZUnknown *AsUnknown(void *object)
-{
-    const int32_t *const bases = *reinterpret_cast<int32_t **>(static_cast<uint8_t *>(object) + 4);
-    return reinterpret_cast<cIGZUnknown *>(static_cast<uint8_t *>(object) + bases[1] + 4);
-}
+constexpr uint32_t kPartClass = 0x7ba3838c, kClass = 0x9bffc10d;
 } // namespace builder
 
 } // namespace
@@ -107,50 +107,48 @@ void **__cdecl cTSModelEffect::MakeAxesPart(void **out, float size)
     static const char *const kSubsets[3] = {"subsetX", "subsetY", "subsetZ"};
 
     *out = nullptr;
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-    com->GetClassObject(kPartClass, kPartIid, out);
-    void *mesh = nullptr;
-    com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-    com->GetClassObject(kClass, kIid, &mesh);
-    VirtualCall<void(__thiscall *)(void *, void *), kPartSetMesh>(*out, mesh ? AsUnknown(mesh) : nullptr);
-    VirtualCall<void(__thiscall *)(void *, int), kBegin>(mesh, 0);
+    cIGZCOM *com = GZCOM();
+    com->GetClassObject(kPartClass, cIGeometryNode::kIid, out);
+    void *builtMesh = nullptr;
+    com = GZCOM();
+    com->GetClassObject(kClass, cIIndexedMeshBuilder::kIid, &builtMesh);
+    auto *const mesh = static_cast<cIIndexedMeshBuilder *>(builtMesh);
+    static_cast<cIGeometryNode *>(*out)->AddPart(mesh);
+    mesh->Reset(false);
     for (const float *vertex = kVertices[0]; vertex != kVertices[0] + 36; vertex += 3) {
         const float scaled[3] = {vertex[0] * size, vertex[1] * size, vertex[2] * size};
-        VirtualCall<void(__thiscall *)(void *, const float *), kAddVertex>(mesh, scaled);
+        mesh->AddPosition(scaled);
     }
     for (int subset = 0; subset < 3; ++subset) {
-        VirtualCall<void(__thiscall *)(void *, const char *), kBeginSubset>(mesh, kSubsets[subset]);
+        mesh->SetGroupName(kSubsets[subset]);
         for (int corner = 0; corner < 9; corner += 3) {
-            VirtualCall<void(__thiscall *)(void *), kBeginTriangle>(mesh);
+            // UNKNOWN: builder slot 28 (0xa7e34d) sets the builder's +0x139; what reads it is not known.
+            mesh->MarkUnknown();
             for (int i = 0; i < 3; ++i)
-                VirtualCall<void(__thiscall *)(void *, int), kAddIndex>(mesh, kCorners[corner + i] + subset * 4);
-            VirtualCall<void(__thiscall *)(void *), kEndTriangle>(mesh);
+                mesh->AddPositionIndex(kCorners[corner + i] + subset * 4);
+            mesh->CommitGroup();
         }
     }
-    VirtualCall<void(__thiscall *)(void *), kEnd>(mesh);
-    if (mesh) AsUnknown(mesh)->Release();
+    mesh->Finish();
+    if (mesh) mesh->Release();
     return out;
 }
 
 // The white blended material of the primitives: the material manager's, made there the first time.
 uint32_t __cdecl cTSModelEffect::GetWhiteMaterial()
 {
-    constexpr int kHas = 31, kFind = 19, kAdd = 23;                       // the queried object
-    constexpr int kSetName = 10, kSetDefinition = 12, kSetProperty = 13; // the material
-    using SetFn = void(__thiscall *)(void *, const char *);
-    using PropertyFn = void(__thiscall *)(void *, const char *, const char *);
-    void *const materials = GetCachedQueriedObject();
-    if (VirtualCall<bool(__thiscall *)(void *, const char *), kHas>(materials, "modelEffectWhite"))
-        return VirtualCall<uint32_t(__thiscall *)(void *, const char *), kFind>(materials, "modelEffectWhite");
-    void *material = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(0x49596978, 0x49596972, &material);
-    VirtualCall<SetFn, kSetName>(material, "modelEffectWhite");
-    VirtualCall<SetFn, kSetDefinition>(material, "StandardMaterial");
-    VirtualCall<PropertyFn, kSetProperty>(material, "stdMatDiffCoef", "1, 1, 1");
-    VirtualCall<PropertyFn, kSetProperty>(material, "stdMatShapeColorIndex", "0");
-    VirtualCall<PropertyFn, kSetProperty>(material, "stdMatAlphaBlendMode", "blend");
-    const uint32_t id = VirtualCall<uint32_t(__thiscall *)(void *, void *, int), kAdd>(materials, material, 2);
-    if (material) static_cast<cIGZUnknown *>(material)->Release();
+    cIMaterialManager *const materials = GetCachedQueriedObject();
+    if (materials->IsLoaded("modelEffectWhite")) return materials->FindOrLoad("modelEffectWhite");
+    void *builtMaterial = nullptr;
+    GZCOM()->GetClassObject(0x49596978, cIMaterialDefinition::kIid, &builtMaterial);
+    auto *const material = static_cast<cIMaterialDefinition *>(builtMaterial);
+    material->SetMaterialName("modelEffectWhite");
+    material->SetMaterialType("StandardMaterial");
+    material->SetProperty("stdMatDiffCoef", "1, 1, 1");
+    material->SetProperty("stdMatShapeColorIndex", "0");
+    material->SetProperty("stdMatAlphaBlendMode", "blend");
+    const uint32_t id = materials->AddMaterial(material, 2);
+    if (material) material->Release();
     return id;
 }
 
@@ -168,7 +166,6 @@ struct Raw24 {
     uint32_t w[6];
 };
 
-using QueryFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
 
 } // namespace
 
@@ -195,16 +192,16 @@ void cTSModelEffect::SetFlagged(bool value)
     if (mNode.Get()) SetFlagTree(mNode.Get(), value);
 }
 
-bool cTSModelEffect::HandleEvent(uint32_t kind, void *a, void *)
+bool cTSModelEffect::HandleEvent(uint32_t kind, const void *values, uint32_t)
 {
     const cTSModelDescription *d = Desc(this);
-    const float *factors = static_cast<const float *>(a);
+    const float *factors = static_cast<const float *>(values);
     if (kind == 3) {
-        mColor[0] = d->mFloat30 * factors[0];
+        mColor[0] = d->mAlpha * factors[0];
     } else if (kind == 4) {
-        mColor[1] = d->mVector24.x * factors[0];
-        mColor[2] = d->mVector24.y * factors[1];
-        mColor[3] = d->mVector24.z * factors[2];
+        mColor[1] = d->mColor.x * factors[0];
+        mColor[2] = d->mColor.y * factors[1];
+        mColor[3] = d->mColor.z * factors[2];
     } else {
         return false;
     }
@@ -221,8 +218,8 @@ bool cTSModelEffect::SetModel(const char *text)
     StringKeyParser::Result key = {0, 0, 0, 0};
     StringKeyParser::ParseKey(&key, text, 0xe519c933, nullptr);
     cITSModelResources *manager = nullptr;
-    if (void *service = GetServiceObject())
-        VirtualCall<QueryFn, 5>(service, 0x056b906e, 0x656b8efc, reinterpret_cast<void **>(&manager));
+    if (cIGZFrameWork *service = RZFramework())
+        service->GetSystemService(0x056b906e, 0x656b8efc, reinterpret_cast<void **>(&manager));
     mModel.Reset();
     // ORIGINAL-BUG: a service that gave no manager is dereferenced all the same (the original crashes here too).
     const bool found = manager->Load(&key, 0xe519c92c, reinterpret_cast<void **>(mModel.Address()), 0, 0);
@@ -247,10 +244,10 @@ void cTSModelEffect::Attach(cIGZUnknown *owner)
             auto *tree = static_cast<cICompositionTreeNode *>(copy);
             mNode->AddChild(tree);
             d = Desc(this);
-            mColor[1] = d->mVector24.x;
-            mColor[2] = d->mVector24.y;
-            mColor[3] = d->mVector24.z;
-            mColor[0] = d->mFloat30;
+            mColor[1] = d->mColor.x;
+            mColor[2] = d->mColor.y;
+            mColor[3] = d->mColor.z;
+            mColor[0] = d->mAlpha;
             if (!AllOne(mColor)) SetColour(mNode.Get(), 0, mColor);
             tree->Release();
         }
@@ -260,7 +257,7 @@ void cTSModelEffect::Attach(cIGZUnknown *owner)
 // Attach's primitive path (0xc05cf0, the part after the "_cres" test).
 void cTSModelEffect::AddPrimitive(const cTSModelDescription *d)
 {
-    const float f = d->mFloat20;
+    const float f = d->mSize;
 
     struct KeyString : cRZString {
         KeyString() { Construct(); }
@@ -271,7 +268,7 @@ void cTSModelEffect::AddPrimitive(const cTSModelDescription *d)
     // ORIGINAL-BUG: the name (a std::string) goes into the variable arguments by value: "%s" takes its first four bytes as a
     // pointer (the buffer pointer of a long name, the first characters of a short one) and "%f" the next eight as the double,
     // which the float then follows. The key is therefore not made from the name.
-    key.Sprintf(GameAddress<const char>(0xe91434), raw, static_cast<double>(f));
+    key.Sprintf("%s_%f", raw, static_cast<double>(f));
 
     const std::string &name = Desc(this)->mName;
     // ORIGINAL-BUG: the lookup is by the name, the inserts below are by the key (made from the name's raw bytes), so the cache
@@ -292,7 +289,7 @@ void cTSModelEffect::AddPrimitive(const cTSModelDescription *d)
         fx::CountedRef<cIShape> shape;
         MakeObject(shape, kShapeClass, kShapeIid);
         void *part = nullptr;
-        MakeAxesPart(&part, Desc(this)->mFloat20);
+        MakeAxesPart(&part, Desc(this)->mSize);
         shape->AddPart(static_cast<cIGZUnknown *>(part), 0);
         shape->BindMaterial("MV_BoneMarkerX", "subsetX");
         shape->BindMaterial("MV_BoneMarkerY", "subsetY");

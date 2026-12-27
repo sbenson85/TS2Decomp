@@ -2,28 +2,30 @@
 // /O1 code in the original (0x1be000-0x1bf900), hence a .size.cpp.
 #include "gz/cGZPropertySet.h"
 
-#include "game/game.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
 #include "gz/cIGZString.h"
-#include "ifaces/cIGZAny.h"
 #include "ifaces/cIGZPropertySetString.h"
 #include "ifaces/cIGZPropertySetUint32.h"
 
 #include <algorithm>
+#include <cstdlib> // _purecall
 #include <cstring>
 #include <new>
+
+// FormatKey's "0x%08x" (owned static; also declared in rz/cRZVariant.h).
+TS2_OWNED_STATIC(const char, da3e60)[];
 
 namespace {
 
 constexpr uint32_t kIGZUnknownIid = 1;
 
-// The cIGZAny calls the set makes, through the value's own vtable (interface facts: lane DQ, db/methods/cGZAny.jsonl).
-uint32_t AnyGetType(void *any) { return As<ifaces::cIGZAny>(any)->GetType(); }
-void *AnyClone(void *any) { return As<ifaces::cIGZAny>(any)->Clone(); }
 // Assign's result is al (1 copied, 0 refused): the byte is what the set passes on.
-bool AnyAssign(void *any, void *source) { return static_cast<uint8_t>(As<ifaces::cIGZAny>(any)->Assign(source)) != 0; }
-void AnyDelete(void *any, uint32_t flags) { As<ifaces::cIGZAny>(any)->DeletingDestructor(flags); }
+bool AnyAssign(void *any, void *source)
+{
+    return static_cast<cIGZAny *>(any)->Assign(*static_cast<const cIGZAny *>(source));
+}
 
 } // namespace
 
@@ -32,53 +34,43 @@ void AnyDelete(void *any, uint32_t flags) { As<ifaces::cIGZAny>(any)->DeletingDe
 cGZPropertyEntry *cGZPropertyEntry::Construct(uint32_t key, void *value)
 {
     mKey = key;
-    const InlineAny *scalar = static_cast<const InlineAny *>(value);
-    switch (AnyGetType(value)) {
+    const cIGZAny &any = *static_cast<const cIGZAny *>(value);
+    switch (any.GetType()) {
     case gzany::kTypeString:
-        // AnyString's copy constructor shares the source's text object (AddRef).
-        reinterpret_cast<AnyString *>(&mValue)->Construct(*static_cast<const AnyString *>(value));
+        ::new (mValue) gz::AnyString(static_cast<const gz::AnyString &>(any)); // shares the source's text object
         break;
     case gzany::kTypeSint32:
-        mValue.mVTable = gzany::Sint32VTable();
-        mValue.mValue = scalar->mValue;
+        ::new (mValue) gz::AnySint32(static_cast<const gz::AnySint32 &>(any));
         break;
     case gzany::kTypeFloat32:
-        mValue.mVTable = gzany::Float32VTable();
-        mValue.mValue = scalar->mValue;
+        ::new (mValue) gz::AnyFloat32(static_cast<const gz::AnyFloat32 &>(any));
         break;
     case gzany::kTypeBoolean:
-        // Only the low byte is copied: the other three payload bytes keep what the entry's memory held.
-        mValue.mVTable = gzany::BooleanVTable();
-        *reinterpret_cast<uint8_t *>(&mValue.mValue) = *reinterpret_cast<const uint8_t *>(&scalar->mValue);
+        // Only the value byte is copied: the three bytes after it keep what the entry's memory held.
+        ::new (mValue) gz::AnyBoolean(static_cast<const gz::AnyBoolean &>(any));
         break;
     case gzany::kTypeUint32:
-        mValue.mVTable = gzany::Uint32VTable();
-        mValue.mValue = scalar->mValue;
+        ::new (mValue) gz::AnyUint32(static_cast<const gz::AnyUint32 &>(any));
         break;
-    default: {
-        // Any other type is held as a clone inside an AnyAny.
-        void *clone = AnyClone(value);
-        mValue.mVTable = gzany::AnyAnyVTable();
-        mValue.mValue = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(clone));
+    default:
+        ::new (mValue) gz::AnyAny(any.Clone()); // any other type is held as a clone inside an AnyAny
         break;
-    }
     }
     return this;
 }
 
 void *cGZPropertyEntry::Value()
 {
-    void *stored = &mValue;
-    if (AnyGetType(stored) == gzany::kTypeAnyAny) stored = reinterpret_cast<void *>(static_cast<uintptr_t>(mValue.mValue));
+    cIGZAny *stored = Stored();
+    if (stored->GetType() == gzany::kTypeAnyAny) return static_cast<gz::AnyAny *>(stored)->mHeld;
     return stored;
 }
 
 void cGZPropertyEntry::Destroy()
 {
-    if (AnyGetType(&mValue) == gzany::kTypeAnyAny) {
-        if (void *held = reinterpret_cast<void *>(static_cast<uintptr_t>(mValue.mValue))) AnyDelete(held, 1);
-    }
-    AnyDelete(&mValue, 0);
+    cIGZAny *stored = Stored();
+    if (stored->GetType() == gzany::kTypeAnyAny) delete static_cast<gz::AnyAny *>(stored)->mHeld;
+    stored->~cIGZAny();
 }
 
 // ---- gz::cGZPropertyTable: the bodies both sets run -----------------------------------------------------------
@@ -211,26 +203,36 @@ const char *cGZPropertySetUint32::KeyToString(uint32_t key, cIGZString *out) { r
 
 const char *__cdecl cGZPropertySetUint32::FormatKey(const uint32_t *key, cIGZString *out)
 {
-    out->Sprintf(GameAddress<const char>(0xda3e60), *key);
+    out->Sprintf(ts2_rva_da3e60, *key);
     return out->ToChar();
 }
 
-// ---- cGZPropertySetString ------------------------------------------------------------------------------------
+// ---- cGZPropertySetStringBase (cGZPropertySetT<string traits>) ------------------------------------------------
 
-// 0x1777e0: the key text first, then the base part (0x1bed22).
-cGZPropertySetString::~cGZPropertySetString()
-{
-    mKeyText.~vector();
-    ClearEntries();
-}
+// The base built alone (the hooked constructor 0x1bec45): the slots the original's table leaves to _purecall.
+class cGZPropertySetStringBaseShell : public cGZPropertySetStringBase {
+public:
+    bool SetProperty(const GZServiceString *, void *) override { return _purecall() != 0; }
+    bool RemoveProperty(const GZServiceString *) override { return _purecall() != 0; }
+    bool GetFirst(GZServiceString *, void **) override { return _purecall() != 0; }
+    bool GetNext(GZServiceString *, void **) override { return _purecall() != 0; }
+    void *GetProperty(const GZServiceString *) override
+    {
+        _purecall();
+        return nullptr;
+    }
+    bool GetPropertyValue(const GZServiceString *, void *) override { return _purecall() != 0; }
+    bool HasProperty(const GZServiceString *) override { return _purecall() != 0; }
+};
+static_assert(sizeof(cGZPropertySetStringBaseShell) == sizeof(cGZPropertySetStringBase));
 
-void cGZPropertySetString::DestroyEntries()
+void cGZPropertySetStringBase::DestroyEntries()
 {
     ClearEntries();
     mEntries.~EntryVector();
 }
 
-bool cGZPropertySetString::QueryInterface(uint32_t riid, void **out)
+bool cGZPropertySetStringBase::QueryInterface(uint32_t riid, void **out)
 {
     if (riid != kIGZUnknownIid && riid != kIid) return false;
     *out = this;
@@ -238,13 +240,13 @@ bool cGZPropertySetString::QueryInterface(uint32_t riid, void **out)
     return true;
 }
 
-uint32_t cGZPropertySetString::AddRef()
+uint32_t cGZPropertySetStringBase::AddRef()
 {
     return ++mRefCount;
 }
 
 // The uint32 set's body (one folded function 0x1bf485): a count of 0 or 1 deletes through slot 13.
-uint32_t cGZPropertySetString::Release()
+uint32_t cGZPropertySetStringBase::Release()
 {
     if (mRefCount <= 1) {
         delete this;
@@ -252,6 +254,26 @@ uint32_t cGZPropertySetString::Release()
     }
     return --mRefCount;
 }
+
+void cGZPropertySetStringBase::Clear() { ClearEntries(); }
+
+uint32_t cGZPropertySetStringBase::GetCount() { return EntryCount(); }
+
+void cGZPropertySetStringBase::CopyFrom(cIGZPropertySetString *other)
+{
+    // All through the vtables: this set's Clear and SetProperty, the source's GetFirst / GetNext.
+    Clear();
+    GZServiceString key;
+    void *value;
+    for (bool more = other->GetFirst(&key, &value); more; more = other->GetNext(&key, &value)) SetProperty(&key, value);
+}
+
+const char *cGZPropertySetStringBase::KeyToString(uint32_t key, cIGZString *out) { return cGZPropertySetUint32::FormatKey(&key, out); }
+
+// ---- cGZPropertySetString ------------------------------------------------------------------------------------
+
+// 0x1777e0: the key text (the member), then the base (0x1bed22).
+cGZPropertySetString::~cGZPropertySetString() = default;
 
 uint32_t cGZPropertySetString::FindKey(const GZServiceString *key)
 {
@@ -296,8 +318,6 @@ bool cGZPropertySetString::RemoveProperty(const GZServiceString *key)
     return true;
 }
 
-void cGZPropertySetString::Clear() { ClearEntries(); }
-
 void cGZPropertySetString::CopyKeyText(uint32_t offset, GZServiceString *key)
 {
     // Through a temporary, as the original (0x1bec0e construct, 0x1bed67 assign, 0x1bf753 tidy).
@@ -339,17 +359,6 @@ bool cGZPropertySetString::HasProperty(const GZServiceString *key)
 {
     const uint32_t offset = FindKey(key);
     return offset != kNoKey && Find(offset) != nullptr;
-}
-
-uint32_t cGZPropertySetString::GetCount() { return EntryCount(); }
-
-void cGZPropertySetString::CopyFrom(cIGZPropertySetString *other)
-{
-    // All through the vtables: this set's Clear and SetProperty, the source's GetFirst / GetNext.
-    Clear();
-    GZServiceString key;
-    void *value;
-    for (bool more = other->GetFirst(&key, &value); more; more = other->GetNext(&key, &value)) SetProperty(&key, value);
 }
 
 const char *cGZPropertySetString::KeyToString(uint32_t keyOffset, cIGZString *out)
@@ -410,6 +419,7 @@ void __fastcall U32Adapters::CopyFrom(Self *self, void *, cIGZPropertySetUint32 
 using StrAdapters = cGZPropertySetStringAdapters;
 
 StrAdapters::Self *__fastcall StrAdapters::Construct(void *memory, void *) { return ::new (memory) Self; }
+StrAdapters::Base *__fastcall StrAdapters::ConstructBase(void *memory, void *) { return ::new (memory) cGZPropertySetStringBaseShell; }
 void __fastcall StrAdapters::Destruct(Self *self, void *) { [[msvc::forceinline_calls]] self->Self::~Self(); }
 StrAdapters::Self *__fastcall StrAdapters::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
@@ -417,11 +427,11 @@ StrAdapters::Self *__fastcall StrAdapters::DeletingDestructor(Self *self, void *
     if (flags & 1) ::operator delete(self, sizeof(Self));
     return self;
 }
-void __fastcall StrAdapters::DestroyEntries(Self *self, void *) { [[msvc::forceinline_calls]] self->DestroyEntries(); }
-StrAdapters::Self *__fastcall StrAdapters::DeletingDestructorBase(Self *self, void *, uint32_t flags)
+void __fastcall StrAdapters::DestroyEntries(Base *self, void *) { [[msvc::forceinline_calls]] self->DestroyEntries(); }
+StrAdapters::Base *__fastcall StrAdapters::DeletingDestructorBase(Base *self, void *, uint32_t flags)
 {
     [[msvc::forceinline_calls]] self->DestroyEntries();
-    if (flags & 1) ::operator delete(self, sizeof(gz::cGZPropertyTable) + sizeof(void *)); // the RTTI base's size, 0x18
+    if (flags & 1) ::operator delete(self, sizeof(Base));
     return self;
 }
 bool __fastcall StrAdapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)

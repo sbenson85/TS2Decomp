@@ -86,7 +86,7 @@ cPersistTypeInfo cCompactorBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cCompactorBuilder");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }

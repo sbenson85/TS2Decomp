@@ -1,5 +1,6 @@
 #include "rz/Singleton_20ddfb.h"
 #include "simantics/TokenExpanderInline.h"
+#include "ts/cTSNeighborhood.h"
 
 using namespace ifaces;
 
@@ -170,12 +171,12 @@ void StringTokenExpander::ExpandGroupName()
 {
     ForEachMarker("$GroupName", true, [&](const Occurrence &at) {
         if (!HasLocal(at.mFirst)) return;
-        void *singleton = GetCachedSingleton();
-        if (!singleton) return;
-        TokenGroupNameService *names = As<TokenSingleton>(singleton)->GetGroupNameService();
-        if (!names) return;
+        ::cITSGlobals *globals = TSGlobals();
+        if (!globals) return;
+        ::cITSNeighborhood *hood = globals->GetNeighborhood();
+        if (!hood) return;
         ScopedText text;
-        if (names->GetGroupName(LocalInt16(at.mFirst), text.Interface())) Replace(at, text.CString());
+        if (hood->LookupEntryText(LocalInt16(at.mFirst), text.Interface())) Replace(at, text.CString());
     });
 }
 
@@ -192,12 +193,12 @@ void StringTokenExpander::ExpandWantFear(const char *marker, bool fear, bool hel
         cTSObject *object = FindObject(LocalInt16(at.mFirst));
         HeldReference withInterface;
         if (!object || !object->QueryInterface(kQueryUiId, withInterface.Out())) return;
-        TokenWantFearService *service = As<TokenSingleton>(GetCachedSingleton())->GetWantFearService();
+        TokenWantFearService *service = As<TokenSingleton>(TSGlobals())->GetWantFearService();
         if (!service) return;
         const uint32_t category = As<TokenQueried>(withInterface.Get())->GetCategoryId();
         ElementList *list = reinterpret_cast<ElementList *>(fear ? service->GetFearList(category) : service->GetWantList(category));
         const int32_t index = LocalInt16(at.mSecond);
-        const uint32_t count = static_cast<uint32_t>(static_cast<int32_t>(reinterpret_cast<intptr_t>(list->mLast) - reinterpret_cast<intptr_t>(list->mFirst)) >> 2);
+        const uint32_t count = static_cast<uint32_t>(list->mLast - list->mFirst);
         if (static_cast<uint32_t>(index) >= count) return;
         TokenListElement *element = As<TokenListElement>(list->mFirst[index]);
         ScopedText text;
@@ -245,7 +246,7 @@ void StringTokenExpander::ExpandGuidCatalogNameLocal()
         if (!HasLocal(at.mFirst) || !HasLocal(at.mSecond)) return;
         const uint32_t high = static_cast<uint32_t>(Widen(LocalInt16(at.mSecond))) << 16;
         const uint32_t packedId = high | LocalWord(at.mFirst);
-        GscObjectDefTable *definitions = As<TokenSingleton>(GetCachedSingleton())->GetObjectDefTable();
+        GscObjectDefTable *definitions = TSGlobals()->GetObjectDefTable();
         void *record = definitions->FindRecord(packedId);
         ScopedText text;
         if (record && As<TokenDefinition>(record)->GetNameInto(text.Interface())) Replace(at, text.CString());

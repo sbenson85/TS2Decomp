@@ -1,0 +1,18 @@
+{
+  "_about": "Expected no-image gate counts of the image-free programs (tools/noimage_gates.py; docs/orchestrator.md). refs: distinct image references left in linked code; trap: whether the trap is linked. A merge that raises a count fails the checks; lower a count here when a lane brings it down. boot_check and boot_window are the game's whole start and the only programs that may link the trap: their count is what a standalone exe still needs from the image, and a class factory that becomes ours can raise it (docs/subsystems/startup/boot-gate.md). unwired_factories: the COM class factories still the game's (gen_com_factories.py --stats, open), which no reference count shows; a rise fails too, and wiring one lowers it.",
+  "pixelformat_check": {"refs": 0, "trap": false},
+  "gmdc_decode": {"refs": 0, "trap": false},
+  "render_object": {"refs": 0, "trap": false},
+  "lot_geometry": {"refs": 0, "trap": false},
+  "anim_eval": {"refs": 0, "trap": false},
+  "lot_route": {"refs": 0, "trap": false},
+  "hood_load": {"refs": 0, "trap": false},
+  "ui_tree": {"refs": 0, "trap": false},
+  "bhav_run": {"refs": 0, "trap": false},
+  "lot_tick": {"refs": 0, "trap": false},
+  "lua_run": {"refs": 0, "trap": false},
+  "boot_check": {"refs": 0, "trap": false},
+  "boot_window": {"refs": 0, "trap": false},
+  "TS2Decomp": {"refs": 0, "trap": false},
+  "unwired_factories": 0
+}

@@ -2,9 +2,9 @@
 #include "sg/SGLightShapes.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cGZAny.h"
-#include "gz/cIGZPropertySet.h" // GZServiceString
+#include "gz/cIGZFrameWork.h"
+#include "gz/cIGZPropertySet.h" // cIGZPropertySetString, GZServiceString
 #include "rz/Singleton_20ddfb.h"
 
 #include <cmath>
@@ -14,38 +14,31 @@ namespace nGZSceneGraph {
 namespace {
 constexpr uint32_t kSettingsClass = 0x0ac1887e;
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr uint32_t kCutoffName = 0xdb6090; // "lightRadianceRangeCutoff"
-constexpr int kFrameworkGetService = 5;
-constexpr int kSettingsGet = 9;
+constexpr char kCutoffName[] = "lightRadianceRangeCutoff";
 constexpr float kDefaultCutoff = 0.5f;
 constexpr float kUnboundedRange = 10000.0f; // 0xdba8d4
 } // namespace
 
-EmbeddedSphereShape::EmbeddedSphereShape() : mVTable(GameAddress<const void>(kVTable)), mData{}, mRefCount(0) {}
-
-EmbeddedConeShape::EmbeddedConeShape() : mVTable(GameAddress<const void>(kVTable)), mData{}, mRefCount(0) {}
-
-void EmbeddedConeShape::Fit(float range, float falloffAngle, float coneAngle)
+void FitSpotCone(nGZCompGeom::TranslatedCone &cone, float range, float falloffAngle, float coneAngle)
 {
-    mData[1] = range * 0.5f;
-    mData[0] = static_cast<float>(std::tan(static_cast<double>((falloffAngle + coneAngle) * 0.5f))) * range;
-    mData[2] = 0.0f;
-    mData[3] = 0.0f;
-    mData[4] = -range * 0.5f;
+    cone.height = range * 0.5f;
+    cone.radius = static_cast<float>(std::tan(static_cast<double>((falloffAngle + coneAngle) * 0.5f))) * range;
+    cone.position.x = 0.0f;
+    cone.position.y = 0.0f;
+    cone.position.z = -range * 0.5f;
 }
 
 RadianceCutoff::RadianceCutoff()
 {
     ScopedRef settings{nullptr};
-    AnyFloat32 value{GameAddress<const void>(gzany::kFloat32VTable), kDefaultCutoff};
-    if (void *framework = GetServiceObject())
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kFrameworkGetService>(
-            framework, kSettingsClass, kSettingsIid, &settings.mObject);
+    gz::AnyFloat32 value(kDefaultCutoff);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kSettingsClass, kSettingsIid, &settings.mObject);
     mSettings = settings.mObject;
     {
-        GZServiceString key(GameAddress<const char>(kCutoffName));
+        GZServiceString key(kCutoffName);
         // ORIGINAL-BUG: a missing settings object is called through (the original does the same).
-        VirtualCall<uint32_t(__thiscall *)(void *, GZServiceString *, AnyFloat32 *), kSettingsGet>(mSettings, &key, &value);
+        static_cast<cIGZPropertySetString *>(mSettings)->GetPropertyValue(&key, &value);
     }
     mValue = value.mValue;
 }

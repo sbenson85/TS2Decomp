@@ -10,6 +10,7 @@
 #include "game_allocator.h"
 #include "app/ExceptionReporter.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
@@ -54,12 +55,16 @@ std::string Joined()
     return out;
 }
 
+// The bytes in hex, a vtable pair's table of ours written as the game's it stands for (tests/vt_pairs.h).
 std::string Hex(const void *data, size_t n)
 {
     std::string out;
     char b[4];
+    const auto *bytes = static_cast<const uint8_t *>(data);
     for (size_t i = 0; i < n; ++i) {
-        std::snprintf(b, sizeof(b), "%02x", static_cast<const uint8_t *>(data)[i]);
+        uint8_t v = bytes[i];
+        if (const size_t w = i & ~size_t(3); w + 4 <= n) v = uint8_t(vtpair::ToGame(vtpair::WordAt(bytes, w)) >> (8 * (i - w)));
+        std::snprintf(b, sizeof(b), "%02x", v);
         out += b;
     }
     return out;
@@ -149,9 +154,14 @@ DIFF_TEST(ExceptionReporter_TextFileCtor, kTextFileCtor)
         for (int side = 0; side < 2; ++side) {
             alignas(8) uint8_t raw[cRZTextFile::kSize + 8];
             std::memset(raw, 0x5A + run, sizeof(raw));
-            void *r = side == 0 ? ctx.Original<void *(__thiscall *)(void *)>(kTextFileCtor)(raw) : appbase::ConstructTextFile(reinterpret_cast<cRZTextFile *>(raw), nullptr);
-            results[side] = std::string(r == raw ? "this " : "other ") + Hex(raw, sizeof(raw));
-            reinterpret_cast<cRZTextFile *>(raw)->Destruct();
+            void *r = side == 0 ? ctx.Original<void *(__thiscall *)(void *)>(kTextFileCtor)(raw)
+                                : cRZTextFileAdapters::Construct(reinterpret_cast<cRZTextFile *>(raw), nullptr);
+            // Our side stores our tables (the file's and its path string's): compare them as the game's.
+            alignas(8) uint8_t shown[sizeof(raw)];
+            std::memcpy(shown, raw, sizeof(raw));
+            if (side == 1) vtpair::ToGameWords(shown, sizeof(shown));
+            results[side] = std::string(r == raw ? "this " : "other ") + Hex(shown, sizeof(shown));
+            cRZTextFileAdapters::Destructor(reinterpret_cast<cRZTextFile *>(raw), nullptr);
         }
         ExpectSame(ctx, "text file ctor", results[0], results[1]);
     }
@@ -344,7 +354,7 @@ DIFF_TEST(ExceptionReporter_WriteLine, kWriteLine)
             *reinterpret_cast<int32_t *>(raw + 0x9c) = charSize;
             gLog.clear();
             gWriteIndex = 0;
-            uint8_t r = side == 0 ? orig(raw, text, static_cast<uint32_t>(std::strlen(text))) : appbase::WriteLine(reinterpret_cast<cRZTextFile *>(raw), nullptr, text, static_cast<uint32_t>(std::strlen(text)));
+            uint8_t r = side == 0 ? orig(raw, text, static_cast<uint32_t>(std::strlen(text))) : reinterpret_cast<cRZTextFile *>(raw)->WriteLine(text, static_cast<uint32_t>(std::strlen(text)));
             results[side] = "al=" + std::to_string(r) + "\n" + Joined();
         }
         ExpectSame(ctx, "write line", results[0], results[1]);
@@ -610,6 +620,7 @@ DIFF_TEST(ExceptionReporter_Broadcast, kBroadcast)
     vtable[1] = reinterpret_cast<void *>(&MsgAddRef);
     vtable[2] = reinterpret_cast<void *>(&MsgRelease);
     vtable[5] = reinterpret_cast<void *>(&MsgSetId);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, vtable, {1, 2, 5}); // our messages reach the same stand-ins through our table
     struct Listener {
         void *vtable;
         uint32_t tag;

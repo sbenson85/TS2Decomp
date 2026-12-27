@@ -395,7 +395,7 @@ void Seeds(difftest::Context &ctx, const char *label, const Fns (&sides)[2], uin
 DIFF_TEST(WorldPlaneCollider_Slots, 0xbded70)
 {
     using namespace wp_test;
-    shape::StandIn framework(0x1ae18d, &GetDirectorFrameworkObject, &StandFramework);
+    shape::StandIn framework(0x1ae18d, &GZCOM, &StandFramework);
     const auto image = [&](uint32_t rva) { return reinterpret_cast<const void *>(ctx.Original<void(__cdecl *)()>(rva)); };
     const Fns sides[2] = {
         {image(0xbdf690), image(0xbded70), image(0xbdea30), image(0xbdf420)},

@@ -7,7 +7,7 @@
 #include "ifaces/cITSPerson.h"
 #include "ifaces/cTSObject.h"
 
-// The gather step of the person's FindBestAction (GatherInteractions, 0x5155b0). Lane AH.
+// The gather step of the person's FindBestAction (GatherInteractions, 0x5155b0).
 
 namespace {
 
@@ -45,25 +45,25 @@ constexpr uint32_t kArgumentTargetObject = 0;
 
 void PrimPersonObject::GatherInteractions()
 {
-    ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(mPersonFace);
 
     // Unless the search is limited to one object: the ids of the objects the Sim may use, which the module's candidates are
     // filtered by.
     OwnerIdSet allowedOwnerIds;
     bool filterByOwnerIds = false;
-    if (mFlag81c == 0) {
+    if (mLimitToTargetObject == 0) {
         const int16_t ownerId = As<ifaces::cTSObject>(this)->GetOwnerId();
         filterByOwnerIds = person->FillAllowedOwnerIds(&allowedOwnerIds, ownerId) != 0;
     }
     const int16_t targetObjectId = As<ifaces::cTSObject>(this)->GetArgument(kArgumentTargetObject);
 
     TestSimScope sim;
-    sim->SetPerson(&mPersonVTable, 1, 0);
+    sim->SetPerson(mPersonFace, 1, 0);
 
     // The interaction groups of the objects that offer the wanted function to a Sim of this life stage.
     GroupRanges ranges;
     ifaces::ObjectModule *const objectModule = As<ifaces::cTSObject>(this)->GetObjectModule();
-    objectModule->GetInteractionGroups(mResult830, person->GetLifeStage(), &ranges);
+    objectModule->GetInteractionGroups(mActiveInput, person->GetLifeStage(), &ranges);
 
     const InteractionGroupRange *const rangesEnd = static_cast<const InteractionGroupRange *>(ranges.mLast);
     for (const InteractionGroupRange *range = static_cast<const InteractionGroupRange *>(ranges.mFirst); range != rangesEnd; ++range) {
@@ -80,7 +80,7 @@ void PrimPersonObject::GatherInteractions()
             if ((stackObject->GetAttribute(kObjectAttributeState) & kObjectAttributeStateBlocked) != 0) continue;
 
             bool wanted;
-            if (mFlag81c == 0) {
+            if (mLimitToTargetObject == 0) {
                 wanted = true;
                 if (filterByOwnerIds) {
                     const int32_t ownerId = static_cast<int16_t>(stackObject->GetOwnerId());
@@ -90,13 +90,13 @@ void PrimPersonObject::GatherInteractions()
                 wanted = true;
             } else {
                 // (The object was available a moment ago: this takes the other candidates only if the answer changed.)
-                wanted = mFlag81d != 0 && stackObject->IsAvailable() == 0;
+                wanted = mIncludeBecameUnavailable != 0 && stackObject->IsAvailable() == 0;
             }
             if (!wanted) continue;
 
             sim->SetObjectKey(stackObject->GetObjectKey());
             sim->mEntryIndexes = &group->mEntryIndexes;
-            sim->AppendInteractions(&mPending, mResult830, 0);
+            sim->AppendInteractions(&mPending, mActiveInput, 0);
         }
     }
 }

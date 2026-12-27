@@ -3,13 +3,14 @@
 #include "gz/CommandParser.h"
 
 #include "gz/MacroDefinition.h"
+#include "gz/cArguments.h"
 #include "gz/cBaseParser.h"
+#include "gz/cIGZOStream.h"
+#include "gz/cIGZString.h"
 #include "gz/cParserTexts.h"
 
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
-#include "rz/TopCallersA.h"
 #include "rz/cRZString.h"
 #include "rz/cRZVariant.h"
 
@@ -17,123 +18,108 @@
 #include <cmath>
 #include <cstdio>
 #include <intrin.h>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
+
+// The pool's and the table's constructor and destructor, for the hook table.
+#pragma comment(linker, "/alternatename:_cp_NamePool_Constructor=??0NamePool@nGZCommandParser@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cp_NamePool_Destructor=??1NamePool@nGZCommandParser@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cp_CommandTable_Destructor=??1CommandTable@nGZCommandParser@@QAE@XZ")
 
 namespace nGZCommandParser {
 
 namespace {
 
-// The vtable of an object, read once, as the original does before it calls the argument list.
-using VTable = const void *const *;
-inline VTable VTableOf(const void *object) { return *static_cast<const VTable *>(object); }
-
-// Argument list (cIArguments) slots used by the commands.
-using ArgsVoidFn = void(__thiscall *)(void *);                                   // slot 15, 0x3c
-using ArgsGetFn = const char *const *(__thiscall *)(void *, uint32_t);           // slot 11, 0x2c
-
-using ArgsFindFn = const char *const *(__thiscall *)(void *, const char *, uint32_t); // slot 3, 0xc
-
-inline void ArgsPrepare(void *args) { VirtualCall<ArgsVoidFn, 15>(args); }
-inline const char *const *ArgsGet(void *args, uint32_t count)
-{
-    return VirtualCall<ArgsGetFn, 11>(args, count);
-}
-
-// Parser (cIBaseParser) slots used by the commands.
-using ParserTextFn = void(__thiscall *)(void *, const char *);                   // slot 15, 0x3c
-using ParserTextIntFn = void(__thiscall *)(void *, const char *, uint32_t);      // slot 12, 0x30
-using ParserBoolFn = uint8_t(__thiscall *)(void *, const char *);                // slot 30, 0x78 (al)
-
-// State slots: the variable store (slot 1) and the output object's text writer (slot 14).
-using StateSetFn = void(__thiscall *)(void *, const char *, const char *);       // slot 1, +4
-using OutputWriteFn = void(__thiscall *)(void *, const char *);                  // slot 14, 0x38
-
-inline void *StateOutput(void *state) { return *reinterpret_cast<void **>(static_cast<char *>(state) + 0x14); }
-
-// The parser state has a virtual base at +8: its offset is the third word of the vbtable that the
-// word at +8 points to. Some commands call that base (the scope handling) through its own vtable.
-inline void *StateVirtualBase(void *state)
-{
-    char *s = static_cast<char *>(state);
-    const int32_t *vbtable = *reinterpret_cast<const int32_t *const *>(s + 8);
-    return s + 8 + vbtable[2];
-}
-inline VTable StateVirtualBaseVTable(void *state)
-{
-    char *s = static_cast<char *>(state);
-    const int32_t *vbtable = *reinterpret_cast<const int32_t *const *>(s + 8);
-    return *reinterpret_cast<const VTable *>(s + vbtable[2] + 8);
-}
-
-// The conditional commands keep a stack of entries in the parser state (a vector at +0x110): one
-// for the enclosing text and one for each open if. `level` is how many entries the matching endif
-// removes; `active` says whether the text of the current branch is being run.
-struct ConditionEntry {
-    int32_t level;
-    uint8_t active;
-    uint8_t elseSeen;
-    uint8_t pad[2]; // not written by the original's code on some paths: stack garbage, see ElseIf
-};
-static_assert(sizeof(ConditionEntry) == 8, "ConditionEntry layout");
-using ConditionStack = std::vector<ConditionEntry>;
-inline ConditionStack &Conditions(void *state) { return *reinterpret_cast<ConditionStack *>(static_cast<char *>(state) + 0x110); }
-inline bool TraceOn(void *state) { return static_cast<uint8_t *>(state)[0xec] != 0; }
-
-inline void Write(void *output, const char *text) { VirtualCall<void(__thiscall *)(void *, const char *), 14>(output, text); }
+// The game's texts the commands use (gz/cParserTexts.h; the image's strings, so tests can compare the pointers).
+constexpr const char *kWrongNumberOfArguments = ts2_rva_db59cc;
+constexpr const char *kTrueString = ts2_rva_da4fac;                // set-boolean's value for true
+constexpr const char *kFalseString = ts2_rva_da4af4;               // ... and for a false one
+constexpr const char *kNewlineString = ts2_rva_d9e644;             // the line end the commands' output writes
+constexpr const char *kIndent = ts2_rva_dfd044;                    // "   ": a trace indent step
+constexpr const char *kTraceTrue = ts2_rva_da2d44;                 // "true": a traced condition's value
+constexpr const char *kTraceFalse = ts2_rva_da2d3c;                // "false"
+constexpr const char *kTraceBlockEnd = ts2_rva_e7e520;             // "}\n": the end of a traced condition
+constexpr const char *kTraceIf = ts2_rva_e7e524;                   // "if {"
+constexpr const char *kTraceElse = ts2_rva_e7e5c8;                 // "else {"
+constexpr const char *kTraceEndIf = ts2_rva_e7e6bc;                // "endif\n"
+constexpr const char *kTraceEndDef = ts2_rva_e7e7b0;               // "enddef\n"
+constexpr const char *kSpace = ts2_rva_da4ca4;                     // " "
+constexpr const char *kColonSpace = ts2_rva_da2cd8;                // ": "
+constexpr const char *kPathSeparator = ts2_rva_da9e7c;             // ":" (namespace paths; the trace's line numbers)
+constexpr const char *kOpenParen = ts2_rva_db12b4;                 // "("
+constexpr const char *kCloseParen = ts2_rva_db12b0;                // ")"
+constexpr const char *kCloseParenNewline = ts2_rva_df732c;         // ")\n"
+constexpr const char *kQuote = ts2_rva_dddf9c;                     // "'"
+constexpr const char *kQuoteNewline = ts2_rva_d9f86c;              // "'\n"
+constexpr const char *kQuoteEqualsQuote = ts2_rva_e7eb00;          // "' = '"
+constexpr const char *kAliasName = ts2_rva_daa7c8;                 // "alias"
+constexpr const char *kAliasHelp = ts2_rva_e7eda0;                 // the alias command's help (index 0)
+constexpr const char *kAliasLongHelp = ts2_rva_e7ee18;             // ... and its long help (index 1)
+constexpr const char *kAliasHelpFormat = ts2_rva_e7eeb8;           // an alias's help: the alias text
+constexpr const char *kAliasLongHelpFormat = ts2_rva_e7eec8;       // an alias's long help: its name and text
+constexpr const char *kTraceAssignmentsOption = ts2_rva_e7eb68;    // "varAssignment": the trace command's options
+constexpr const char *kTraceVariablesOption = ts2_rva_e7eb78;      // "varLookup"
+constexpr const char *kScopeOption = ts2_rva_e7eb14;               // "scope" (also dumpparserstate's switch)
+constexpr const char *kTraceConditionalsOption = ts2_rva_e7eb84;   // "conditionals"
+constexpr const char *kDefinitionsOption = ts2_rva_e7eb08;         // "definitions" (also dumpparserstate's switch)
+constexpr const char *kTraceInstantiationsOption = ts2_rva_e7eb94; // "instantiations"
+constexpr const char *kVariablesSwitch = ts2_rva_e7eaf4;           // "variables": dumpparserstate's switch
+constexpr const char *kSilentSwitch = ts2_rva_e7e818;              // "silent": undefine's switch
+constexpr const char *kNoOpenBlock = ts2_rva_e7de20;               // end with no block open
+constexpr const char *kBadNamespaceName = ts2_rva_e7e4b0;          // purge's name must end with ':' (the name)
+constexpr const char *kVersionTooLow = ts2_rva_e7ecbc;             // the version and the lowest accepted
+constexpr const char *kVersionTooHigh = ts2_rva_e7ed00;            // the version and the highest accepted
+constexpr const char *kArgumentsHeader = ts2_rva_e7ec08;           // "arguments:\n"
+constexpr const char *kElseWithoutIf = ts2_rva_e7e620;             // else outside a conditional
+constexpr const char *kElseAfterElse = ts2_rva_e7e640;             // a second else
+constexpr const char *kElseIfWithoutIf = ts2_rva_e7e58c;           // elseif outside a conditional
+constexpr const char *kElseIfAfterElse = ts2_rva_e7e5b0;           // elseif after else
+constexpr const char *kEndIfWithoutIf = ts2_rva_e7e698;            // endif outside a conditional
+constexpr const char *kArrayCreateFormat = ts2_rva_e7e9f0;         // "%s %s(%d %d)": the create line arraycreate runs
+constexpr const char *kCreateName = ts2_rva_e7e878;                // "create"
+constexpr const char *kInternalBufferOverflow = ts2_rva_e7e210;    // "INTERNAL BUFFER OVERFLOW"
+constexpr const char *kVector2Format = ts2_rva_e7e2f8;             // "(%g,%g)"
+constexpr const char *kVector3Format = ts2_rva_e7e368;             // "(%g,%g,%g)"
+constexpr const char *kVector4Format = ts2_rva_e7d48c;             // "(%g,%g,%g,%g)"
+constexpr const char *kAssertFailed = ts2_rva_e7dfe8;              // assert's message (the text given)
+constexpr const char *kNotDefining = ts2_rva_e7e790;               // enddef with no definition recording
+constexpr const char *kUnknownDefinition = ts2_rva_e7e8a4;         // create of an unknown definition (the name)
+constexpr const char *kUnbalancedDefinition = ts2_rva_e7e8c0;      // a definition's lines left a meta block open
+constexpr const char *kDefinitionError = ts2_rva_e7e954;           // a line failed: error, definition, line
+constexpr const char *kDefinitionFileError = ts2_rva_e7e924;       // ... with the file and line first
 
 // Indents the trace output: one "   " for each entry of the condition stack beyond `skip`. The
 // state is read again at every step. The count is unsigned: a stack with fewer than `skip` entries
 // would loop for a very long time; the callers have checked the depth.
-void TraceIndent(void *const *stateSlot, uint32_t skip)
+void TraceIndent(cBaseParser *const *state, uint32_t skip)
 {
-    uint32_t n = static_cast<uint32_t>(Conditions(*stateSlot).size()) - skip;
+    uint32_t n = static_cast<uint32_t>((*state)->mConditions.size()) - skip;
     if (n == 0) return;
     uint32_t i = 0;
     do {
-        Write(StateOutput(*stateSlot), ts2_rva_dfd044);
+        (*state)->mOutput->SetRZCharStr(kIndent);
         ++i;
-        n = static_cast<uint32_t>(Conditions(*stateSlot).size()) - skip;
+        n = static_cast<uint32_t>((*state)->mConditions.size()) - skip;
     } while (i < n);
 }
 
-constexpr const char *kFalseWord = ts2_rva_da2d3c; // "false"
-constexpr const char *kTrueWord = ts2_rva_da2d44;  // "true"
-
-using ArgsCountFn = int32_t(__thiscall *)(void *);                               // slot 7, 0x1c
-using ArgsTextFn = const char *(__thiscall *)(void *, uint32_t);                 // slot 4, 0x10
-using CommandVoidFn = void(__thiscall *)(void *);                                // slots 5, 9 of a command
-using CommandIntFn = void(__thiscall *)(void *, uint32_t);                       // slot 6 of a command
-using ScopeFn = void(__thiscall *)(void *, const char *);                        // slots 20 and 22 of the scope base
-using ScopeObjectFn = void(__thiscall *)(void *, void *);                        // slot 16 of the scope base
-using ParserIntFn = int32_t(__thiscall *)(void *, const char *);                 // slot 32, 0x80
-using ParserTextTextFn = void(__thiscall *)(void *, const char *, const char *); // output object slot 1
-
-constexpr const char *kWrongNumberOfArguments = ts2_rva_db59cc;
-
-using ArgsRangeFn = const char *const *(__thiscall *)(void *, int32_t *, uint32_t, uint32_t); // slot 10, 0x28
-using ParserRegisterFn = void(__thiscall *)(void *, void *);                      // slot 4, 0x10
-using ParserFlagsFn = void(__thiscall *)(void *, const char *, uint32_t);         // slot 13, 0x34
-
-// A cRZString local, built in place the way the original does (empty, count 0) and released when
-// it goes out of scope (the original's frame does that too, also when something throws).
-struct LocalString {
-    alignas(cRZString) unsigned char raw[sizeof(cRZString)];
-    LocalString() { get()->Construct(); }
-    ~LocalString() { get()->Destruct(); }
-    explicit LocalString(const char *text) { get()->Construct(text); }
-    LocalString(const LocalString &) = delete;
-    cRZString *get() { return reinterpret_cast<cRZString *>(raw); }
-};
-
-constexpr const char *kTrueString = ts2_rva_da4fac;  // what the set-boolean command stores for a true value
-constexpr const char *kFalseString = ts2_rva_da4af4; // ... and for a false one
-constexpr const char *kNewlineString = ts2_rva_d9e644; // the text the trace command writes after its message
+// The trace line of a conditional: `prefix`, "true" or "false" for the innermost condition, then the line's end.
+void TraceCondition(cBaseParser *state, const char *prefix)
+{
+    cIGZOStream *output = state->mOutput;
+    const cBaseParser::Condition &last = state->mConditions.back();
+    output->SetRZCharStr(prefix);
+    output->SetRZCharStr(last.active == 0 ? kTraceFalse : kTraceTrue); // "false", "true"
+    output->SetRZCharStr(kTraceBlockEnd);
+}
 
 } // namespace
+
 
 
 // ---- number formatting ----------------------------------------------------------------------------
@@ -326,15 +312,34 @@ int32_t EnumTable::Lookup(const char *name) const
     KeyRange key{name + std::strlen(name), name};
     EntryRange range;
     FindEnumRange(&range, entries.data(), entries.data() + entries.size(), &name, key);
-    if (range.first == range.last) ThrowFormatted(ts2_rva_e7d628, name);
+    if (range.first == range.last) throw cError("Unknown enum '%s'", name);
     return range.first->value;
+}
+
+int32_t EnumTable::LookupToken(const char *text, uint32_t length) const
+{
+    KeyRange key{text + length, text};
+    EntryRange range;
+    FindEnumRange(&range, entries.data(), entries.data() + entries.size(), &text, key);
+    // ORIGINAL-BUG: the message's %s is the token's start, so it shows the rest of the text after the name too.
+    if (range.first == range.last) throw cError("Unknown enum '%s'", text);
+    return range.first->value;
+}
+
+bool EnumTable::TryLookup(const char *name, int32_t *out) const
+{
+    KeyRange key{name + std::strlen(name), name};
+    EntryRange range;
+    FindEnumRange(&range, entries.data(), entries.data() + entries.size(), &name, key);
+    if (range.first == range.last) return false;
+    *out = range.first->value;
+    return true;
 }
 
 // ---- the command table of a block -----------------------------------------------------------------
 
 namespace {
 
-using NodeVoidFn = void(__thiscall *)(void *);
 
 bool SameBytes(const char *a, const char *b, uint32_t length)
 {
@@ -357,6 +362,8 @@ void MoveBefore(CommandNode *node, CommandNode *next, CommandNode *target)
     node->prev = targetPrev;
 }
 
+} // namespace
+
 // The bucket vector is filled as the original (a vector helper, 0x15fdc0) does it: when it already
 // has n elements or more they are all set to `value` and its size does not change; otherwise a block
 // of exactly n elements replaces it.
@@ -371,8 +378,6 @@ void FillBuckets(std::vector<CommandNode *> &buckets, size_t n, CommandNode *val
     fresh.assign(n, value);
     buckets.swap(fresh);
 }
-
-} // namespace
 
 uint32_t HashName(const char *name, uint32_t length)
 {
@@ -525,46 +530,86 @@ void __cdecl CommandTable::ClearNodes(void * /*unused*/, CommandNode *headNode)
     headNode->prev->next = nullptr;
     for (CommandNode *node = headNode->next; node;) {
         CommandNode *next = node->next;
-        if (node->value) VirtualSlot<NodeVoidFn>(node->value, 2)(node->value); // Release
+        if (node->value) static_cast<cICommand *>(node->value)->Release();
         ::operator delete(node, sizeof(CommandNode));
         node = next;
     }
 }
 
-void CommandTable::Destruct()
+CommandTable::CommandTable()
+    : maxLoad(1.0f), head(static_cast<CommandNode *>(::operator new(sizeof(CommandNode)))), size(0), mask(7), bucketCount(8)
 {
-    buckets.~vector();
+    head->next = head;
+    head->prev = head;
+    try {
+        buckets.assign(2 * bucketCount, head);
+    } catch (...) { // a constructor that throws runs no destructor: the sentinel would leak
+        ::operator delete(head, sizeof(CommandNode));
+        throw;
+    }
+}
+
+CommandTable::~CommandTable()
+{
+    // The bucket storage goes first, as in the original (callers that count frees see the same order).
+    std::vector<CommandNode *>().swap(buckets);
     ClearNodes(&head, head);
     ::operator delete(head, sizeof(CommandNode));
 }
 
-NamePool *NamePool::Construct()
+void CommandTable::Clear()
 {
-    head = nullptr;
-    count = 0;
-    head = static_cast<Chunk *>(::operator new(sizeof(Chunk)));
+    ClearNodes(&head, head);
     head->next = head;
     head->prev = head;
+    size = 0;
+    std::fill(buckets.begin(), buckets.end(), head);
+}
+
+NamePool::NamePool() : head(new Chunk), count(0), used(0x1000)
+{
+    head->next = head;
+    head->prev = head;
+}
+
+NamePool::~NamePool()
+{
+    Clear();
+    delete head;
+}
+
+void NamePool::Clear()
+{
+    while (count != 0) {
+        Chunk *last = head->prev;
+        delete[] last->block; // the original frees it as a scalar of one byte (harmless)
+        last->prev->next = last->next;
+        last->next->prev = last->prev;
+        --count;
+        delete last;
+    }
     used = 0x1000;
-    return this;
 }
 
 KeyView *NamePool::Store(KeyView *out, const KeyView *key)
 {
     uint32_t length = key->length;
     if (used + length > 0x1000) {
-        used = 0;
-        auto *block = static_cast<uint8_t *>(::operator new[](0x1000));
-        Chunk *sentinel = head;
+        // The original allocates the block first, then checks the list's limit and allocates the record, so a throw
+        // there leaks the block; ours checks, then builds the record, so a throw leaves the pool as it was.
         if (count == 0x15555555) throw std::range_error("list<T> too long");
-        auto *chunk = static_cast<Chunk *>(::operator new(sizeof(Chunk)));
-        chunk->block = block;
-        ++count;
-        Chunk *last = sentinel->prev;
-        chunk->next = sentinel;
+        std::unique_ptr<Chunk> chunk(new Chunk);
+        // ORIGINAL-BUG: the original's block is always 4 KB, so a name longer than that is copied past its end (no
+        // command, variable or namespace name the game's scripts use comes near it). Ours makes the block as long as
+        // the name; `used` then passes 4 KB, so the next name takes a new block, as after a full one.
+        chunk->block = new uint8_t[length > 0x1000 ? length : 0x1000];
+        Chunk *last = head->prev;
+        chunk->next = head;
         chunk->prev = last;
-        sentinel->prev = chunk;
-        last->next = chunk;
+        head->prev = chunk.get();
+        last->next = chunk.release();
+        ++count;
+        used = 0;
     }
     uint8_t *copy = head->prev->block + used;
     used += length;
@@ -574,85 +619,13 @@ KeyView *NamePool::Store(KeyView *out, const KeyView *key)
     return out;
 }
 
-void NamePool::Destruct()
-{
-    while (count != 0) {
-        Chunk *last = head->prev;
-        ::operator delete(last->block, 1);
-        Chunk *after = last->next;
-        --count;
-        last->prev->next = after;
-        after->prev = last->prev;
-        ::operator delete(last, sizeof(Chunk));
-    }
-    used = 0x1000;
-    Chunk *sentinel = head;
-    sentinel->prev->next = nullptr;
-    for (Chunk *chunk = sentinel->next; chunk;) {
-        Chunk *next = chunk->next;
-        ::operator delete(chunk, sizeof(Chunk));
-        chunk = next;
-    }
-    ::operator delete(head, sizeof(Chunk));
-}
-
 void __cdecl FoldName(KeyView *key)
 {
     char *p = const_cast<char *>(key->ptr);
     for (uint32_t i = 0; i < key->length; ++i) p[i] = static_cast<char>(p[i] & 0xdf);
 }
 
-cBlockCommandBase *cBlockCommandBase::Construct()
-{
-    mVTable = &ts2_rva_e7d758;
-    mParser = nullptr;
-    mRefCount = 0;
-    mValue = 0;
-    // The table: an empty node list (the sentinel points at itself), 8 buckets of two list pointers
-    // that all point at the sentinel, a load limit of 1.0.
-    mCommands.maxLoad = 0;
-    mCommands.head = nullptr;
-    mCommands.size = 0;
-    mCommands.head = static_cast<CommandNode *>(::operator new(sizeof(CommandNode)));
-    mCommands.head->next = mCommands.head;
-    mCommands.head->prev = mCommands.head;
-    new (&mCommands.buckets) std::vector<CommandNode *>();
-    mCommands.mask = 7;
-    mCommands.bucketCount = 8;
-    mCommands.maxLoad = 1.0f;
-    FillBuckets(mCommands.buckets, 0x10, mCommands.head);
-    mNames.Construct();
-    return this;
-}
-
-void cBlockCommandBase::AddCommand(void *command)
-{
-    const char *name = VirtualCall<const char *(__thiscall *)(void *), 5>(command);
-    KeyView key{name, static_cast<uint32_t>(std::strlen(name))};
-    if (mFlag == 0) {
-        KeyView copy;
-        mNames.Store(&copy, &key);
-        key = copy;
-        FoldName(&key);
-    }
-    InsertResult inserted;
-    mCommands.Insert(&inserted, &key);
-    CommandNode *node = inserted.node;
-    void *previous = node->value;
-    if (command != previous) {
-        VirtualCall<NodeVoidFn, 1>(command); // AddRef
-        node->value = command;
-        if (previous) VirtualCall<NodeVoidFn, 2>(previous); // Release
-    }
-    VirtualCall<void(__thiscall *)(void *, void *, uint32_t), 3>(command, mParser, mValue); // SetContext
-}
-
-namespace {
-
-// The lookup the block and the parser share: the key (folded to upper case first when `fold`) is
-// searched in the table; a hit gives its command, which is AddRef'd and released again (a smart
-// pointer's pair of calls), a miss null. A folding lookup of 0x80 bytes or more finds nothing.
-void *LookupCommand(CommandTable &table, const char *name, uint32_t length, bool fold)
+cICommand *LookupCommand(CommandTable &table, const char *name, uint32_t length, bool fold)
 {
     KeyView key{name, length};
     char folded[0x80];
@@ -666,22 +639,17 @@ void *LookupCommand(CommandTable &table, const char *name, uint32_t length, bool
     table.Find(&where, &key, HashName(key.ptr, key.length));
     CommandNode *node = where.found ? where.found : table.head;
     if (node == table.head) return nullptr;
-    void *command = node->value;
-    if (command) VirtualCall<NodeVoidFn, 1>(command); // AddRef
-    if (command) VirtualCall<NodeVoidFn, 2>(command); // Release
+    auto *command = static_cast<cICommand *>(node->value);
+    // A held pointer's copy and destruction (taken, then dropped), as the original's inlined cRZAutoRefCount does.
+    if (command) command->AddRef();
+    if (command) command->Release();
     return command;
-}
-
-} // namespace
-
-void *cBlockCommandBase::FindCommand(const char *name, uint32_t length)
-{
-    return LookupCommand(mCommands, name, length, mFlag == 0);
 }
 
 const char *__cdecl NextToken(uint32_t *length, const char *text)
 {
-    const char *separators = ts2_rva_107479c.c_str();
+    const std::string &separatorText = ts2_rva_107479c; // the game's separator string
+    const char *separators = separatorText.c_str();
     size_t leading = std::strspn(text, separators);
     const char *token = text + leading;
     size_t tokenLength = std::strcspn(token, separators);
@@ -689,287 +657,92 @@ const char *__cdecl NextToken(uint32_t *length, const char *text)
     return tokenLength == 0 ? nullptr : token;
 }
 
-void *cParserState::FindCommand(const char *name, uint32_t length)
+float __cdecl EvalFloatInRange(cIBaseParser *parser, const char *text, float minVal, float maxVal)
 {
-    char *state = reinterpret_cast<char *>(this);
-    int32_t top = (static_cast<int32_t>(*reinterpret_cast<uint32_t *>(state + 0x108) - *reinterpret_cast<uint32_t *>(state + 0x104)) >> 2) - 1;
-    while (top >= 0) {
-        void *block = (*reinterpret_cast<void ***>(state + 0x104))[top];
-        void *found = VirtualCall<void *(__thiscall *)(void *, const char *, uint32_t), 11>(block, name, length);
-        if (found) return found;
-        --top;
+    const float value = parser->EvalFloat(text);
+    // Match the original's comiss+ja checks (0xaf6fa8, 0xaf6fb0): NaN fails both strict comparisons and returns.
+    if (value < minVal || value > maxVal) {
+        throw cError("argument out of range: expecting [%g..%g], got %g", static_cast<double>(minVal),
+                     static_cast<double>(maxVal), static_cast<double>(value));
     }
-    return LookupCommand(*reinterpret_cast<CommandTable *>(state + 0x30), name, length, state[0x2c] == 0);
+    return value;
 }
 
-bool cIfCommand::HandleLine(void *line, uint32_t /*unused*/)
+cICommand *cBaseParser::FindCommand(const char *name, uint32_t length)
 {
-    void *state = mState;
-    if (Conditions(state).back().active != 0) return true;
-    const char *text = VirtualCall<const char *(__thiscall *)(void *), 5>(line);
+    // The open blocks first, innermost first, then the global commands.
+    for (int32_t top = static_cast<int32_t>(mOpenBlocks.size()) - 1; top >= 0; --top) {
+        if (cICommand *found = mOpenBlocks[top]->FindCommand(name, length)) return found;
+    }
+    return LookupCommand(mCommands, name, length, mCaseSensitive == 0);
+}
+
+bool cIfCommand::HandleLine(cIGZString *line, uint32_t /*active*/)
+{
+    if (mState->mConditions.back().active != 0) return true;
+    const char *text = line->ToChar();
     uint32_t length;
     const char *token = NextToken(&length, text);
     if (!token) return false;
     // The words that belong to the conditional commands themselves.
-    struct Keyword {
-        const uint32_t *length; // the game's global holding the word's length
-        const char *text;
-    };
-    static const Keyword kKeywords[] = {{&ts2_rva_10748f4, ts2_rva_e7e500}, {&ts2_rva_1074994, ts2_rva_e7e52c},
-                                        {&ts2_rva_1074998, ts2_rva_e7ae7c}, {&ts2_rva_107499c, ts2_rva_e7e534}};
-    for (const Keyword &keyword : kKeywords) {
-        uint32_t keywordLength = *keyword.length;
-        if (length == keywordLength && std::strncmp(token, keyword.text, keywordLength) == 0) return true;
-    }
-    void *command = static_cast<cParserState *>(state)->FindCommand(token, length);
-    if (command) {
-        void *meta = nullptr;
-        bool isMeta = VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(command, 0xcae872f1, &meta) != 0;
-        if (isMeta) VirtualCall<void(__thiscall *)(void *, const char *), 9>(meta, token + length);
-        if (meta) VirtualCall<NodeVoidFn, 2>(meta); // Release
+    // (The original compares against each word's length kept in a global, set at start-up to its strlen.)
+    static constexpr std::string_view kKeywords[] = {"if", "elseif", "else", "endif"};
+    for (std::string_view keyword : kKeywords)
+        if (std::string_view(token, length) == keyword) return true;
+    if (cICommand *command = mState->FindCommand(token, length)) {
+        cIMetaCommand *meta = nullptr;
+        if (command->QueryInterface(cIMetaCommand::kIid, reinterpret_cast<void **>(&meta))) meta->Open(token + length);
+        if (meta) meta->Release();
     }
     return false;
 }
 
-void cBlockCommandBase::Destruct()
-{
-    mVTable = &ts2_rva_e7d758;
-    mNames.Destruct();
-    mCommands.Destruct();
-}
-
-cBlockCommandBase *cBlockCommandBase::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cBlockCommandBase));
-    return this;
-}
-
-cBlockCommandT *cBlockCommandT::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cBlockCommandT));
-    return this;
-}
-
-cMetaCommand *cMetaCommand::Construct()
-{
-    mVTable = &ts2_rva_e7d790;
-    mRefCount = 0;
-    return this;
-}
-
 // ---- the throw helper -----------------------------------------------------------------------------
+
+namespace {
+
+// The error for a message the helpers formatted into their buffer: the text as it stands, one character short of the
+// buffer's length at most, so cError's own buffer of the same size always keeps its terminating NUL.
+// ORIGINAL-BUG: the original passes the formatted text to cError as its format string, with no arguments, so a '%'
+// that reached the text (from an argument such as a file name, or a "%%" in the format) is read as a conversion again,
+// its value taken from whatever the original's frame holds; and a text of 2048 characters or more, not terminated, is
+// read on past the buffer. Ours keeps the text (cut to 2047 characters): the same message whenever it holds no '%'
+// and is shorter than the buffer (the only case the game's own messages reach).
+[[noreturn]] void ThrowFormatted(const char *message, size_t capacity)
+{
+    throw cError("%.*s", static_cast<int>(strnlen(message, capacity - 1)), message);
+}
+
+} // namespace
 
 void __cdecl ThrowUnless(bool ok, const char *fmt, ...)
 {
     if (ok) return;
-    constexpr int kBufferSize = sizeof(ts2_rva_10f6bc8);
-    char *message = ts2_rva_10f6bc8; // a 2 KB buffer in the game's data
+    char (&message)[0x800] = ts2_rva_10f6bc8; // a 2 KB buffer in the game's data
     va_list ap;
     va_start(ap, fmt);
-    // ORIGINAL-BUG: a message of 2048 characters or more is not terminated, and the error built from
-    // it then takes its length with strlen, past the buffer.
-    _vsnprintf(message, kBufferSize, fmt, ap);
+    _vsnprintf(message, sizeof(message), fmt, ap); // not terminated at 2048 characters or more
     va_end(ap);
-    // ORIGINAL-BUG: the message is used as the format string of the error, and the arguments it can
-    // read are the words left on the original's stack (see the header).
-    ThrowFormatted(message, reinterpret_cast<uint32_t>(message), static_cast<uint32_t>(kBufferSize), reinterpret_cast<uint32_t>(fmt),
-                   reinterpret_cast<uint32_t>(ap), reinterpret_cast<uint32_t>(&ts2_rva_da5060), 0u, 0u, 0u, 0u, 0u, 0xfu, 0u);
+    ThrowFormatted(message, sizeof(message));
 }
 
 void __cdecl ThrowIfNull(const void *p, const char *fmt, ...)
 {
     if (p) return;
-    constexpr int kBufferSize = sizeof(ts2_rva_10fa248);
-    char *message = ts2_rva_10fa248; // ThrowUnless's twin has its own 2 KB buffer
+    char (&message)[0x800] = ts2_rva_10fa248; // ThrowUnless's twin has its own 2 KB buffer
     va_list ap;
     va_start(ap, fmt);
-    // ORIGINAL-BUG: as ThrowUnless (an unterminated message at 2048 characters, and the message used as the error's
-    // format string, its arguments the words the original's frame holds: the same frame as ThrowUnless's).
-    _vsnprintf(message, kBufferSize, fmt, ap);
+    _vsnprintf(message, sizeof(message), fmt, ap);
     va_end(ap);
-    ThrowFormatted(message, reinterpret_cast<uint32_t>(message), static_cast<uint32_t>(kBufferSize), reinterpret_cast<uint32_t>(fmt),
-                   reinterpret_cast<uint32_t>(ap), reinterpret_cast<uint32_t>(&ts2_rva_da5060), 0u, 0u, 0u, 0u, 0u, 0xfu, 0u);
-}
-
-// ---- cCommand -------------------------------------------------------------------------------------
-
-cCommand *cCommand::Construct()
-{
-    mVTable = &ts2_rva_e7d72c;
-    mParser = nullptr;
-    mRefCount = 0;
-    return this;
-}
-
-void cCommand::Destruct()
-{
-    mVTable = &ts2_rva_e7d72c;
-}
-
-cCommand *cCommand::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cCommand));
-    return this;
-}
-
-bool cCommand::QueryInterface(uint32_t iid, void **out)
-{
-    if (out == nullptr) return false;
-    if (iid != 1 && iid != 0xaada39c7) return false;
-    *out = this;
-    VirtualCall<void(__thiscall *)(void *), 1>(this); // AddRef
-    return true;
-}
-
-uint32_t cCommand::AddRef()
-{
-    return static_cast<uint32_t>(++mRefCount);
-}
-
-uint32_t cCommand::Release()
-{
-    uint32_t count = static_cast<uint32_t>(mRefCount) - 1;
-    mRefCount = static_cast<int32_t>(count);
-    if (count != 0) return count;
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 9>(this, 1);
-    return 0;
-}
-
-void cCommand::SetContext(void *parser, void * /*state*/)
-{
-    mParser = parser;
-}
-
-uint32_t cCommand::GetHelpDefault(uint32_t /*index*/)
-{
-    return 0;
-}
-
-bool cCommand::ReturnsFalse()
-{
-    return false;
-}
-
-uint32_t cCommand::ReturnsZero()
-{
-    return 0;
-}
-
-// ---- cCommandT ------------------------------------------------------------------------------------
-
-void cCommandT::SetContextAdjusted(void *parser, void *stateInterface)
-{
-    SetContext(parser, stateInterface);
-    mState = stateInterface ? static_cast<char *>(stateInterface) - 4 : nullptr;
-}
-
-void cCommandT::SetContextExact(void *parser, void *state)
-{
-    SetContext(parser, state);
-    mState = state;
-}
-
-cCommandT *cCommandT::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cCommandT));
-    return this;
-}
-
-// ---- cMetaCommand ---------------------------------------------------------------------------------
-
-void cMetaCommand::Destruct()
-{
-    mVTable = &ts2_rva_e7d790;
-}
-
-cMetaCommand *cMetaCommand::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cMetaCommand));
-    return this;
-}
-
-bool cMetaCommand::QueryInterface(uint32_t iid, void **out)
-{
-    if (out == nullptr) return false;
-    if (iid != 1 && iid != 0xaada39c7 && iid != 0xcae872f1) return false;
-    *out = this;
-    VirtualCall<void(__thiscall *)(void *), 1>(this); // AddRef
-    return true;
-}
-
-uint32_t cMetaCommand::AddRef()
-{
-    return static_cast<uint32_t>(++mRefCount);
-}
-
-uint32_t cMetaCommand::Release()
-{
-    uint32_t count = static_cast<uint32_t>(mRefCount) - 1;
-    mRefCount = static_cast<int32_t>(count);
-    if (count != 0) return count;
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 11>(this, 1);
-    return 0;
-}
-
-void cMetaCommand::SetContext(void * /*parser*/, void * /*state*/)
-{
-}
-
-void cMetaCommandT::SetContextAdjusted(void *parser, void *stateInterface)
-{
-    SetContext(parser, stateInterface);
-    mState = stateInterface ? static_cast<char *>(stateInterface) - 4 : nullptr;
-}
-
-cMetaCommandT *cMetaCommandT::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cMetaCommandT));
-    return this;
-}
-
-// ---- cBlockCommand --------------------------------------------------------------------------------
-
-bool cBlockCommandBase::QueryInterface(uint32_t iid, void **out)
-{
-    if (out == nullptr) return false;
-    if (iid != 1 && iid != 0xaada39c7 && iid != 0xcada39cd) return false;
-    *out = this;
-    VirtualCall<void(__thiscall *)(void *), 1>(this); // AddRef
-    return true;
-}
-
-uint32_t cBlockCommandBase::AddRef()
-{
-    return static_cast<uint32_t>(++mRefCount);
-}
-
-uint32_t cBlockCommandBase::Release()
-{
-    uint32_t count = static_cast<uint32_t>(mRefCount) - 1;
-    mRefCount = static_cast<int32_t>(count);
-    if (count != 0) return count;
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 12>(this, 1);
-    return 0;
-}
-
-void cBlockCommandT::SetContextAdjusted(void *object, void *stateInterface)
-{
-    // The base slot 3 (verified in rz/TopCallersA): stores the value and the object, then queries the object.
-    reinterpret_cast<nGZCommandParser::cBlockCommand *>(this)->StoreAndQuery(object, reinterpret_cast<uint32_t>(stateInterface));
-    mState = stateInterface ? static_cast<char *>(stateInterface) - 4 : nullptr;
+    ThrowFormatted(message, sizeof(message));
 }
 
 // ---- name and help strings ------------------------------------------------------------------------
 
+// Each command's name and help: the image's strings at the RVAs given (gz/cParserTexts.h).
 #define NGZ_STRINGS(cls, name, help)                                                                    \
-    const char *cls::GetName() const { return ts2_rva_##name; }                                        \
-    const char *cls::GetHelp(uint32_t) const { return ts2_rva_##help; }
+    const char *cls::GetName() { return ts2_rva_##name; }                                              \
+    const char *cls::GetHelp(uint32_t) { return ts2_rva_##help; }
 
 NGZ_STRINGS(cArrayCreateCommand, e7e9a8, e7e9b4);
 NGZ_STRINGS(cAssertCommand, e7dfa0, e7dfa8);
@@ -1009,653 +782,250 @@ NGZ_STRINGS(cWildIncludeCommand, e7dd60, e7dd70);
 
 #undef NGZ_STRINGS
 
-const char *cAliasCommand::GetName() const
+const char *cAliasCommand::GetName()
 {
-    return ts2_rva_daa7c8;
+    return kAliasName;
 }
 
-const char *cAliasCommand::GetHelp(uint32_t index) const
+const char *cAliasCommand::GetHelp(uint32_t index)
 {
-    if (index == 0) return ts2_rva_e7eda0;
-    if (index == 1) return ts2_rva_e7ee18;
+    if (index == 0) return kAliasHelp;
+    if (index == 1) return kAliasLongHelp;
     return nullptr;
 }
 
 // ---- cAliasStubCommand ----------------------------------------------------------------------------
 
-const char *cAliasStubCommand::GetName() const
+cAliasStubCommand::cAliasStubCommand(const char *name, const char *target, const char *shortHelp, const char *help)
+    : mName(name), mTarget(target), mShortHelp(shortHelp), mHelp(help)
+{
+}
+
+void cAliasStubCommand::SetContext(cIBaseParser *parser, void *state)
+{
+    mParser = parser;
+    mState = state;
+}
+
+const char *cAliasStubCommand::GetName()
 {
     return mName.c_str();
 }
 
-const char *cAliasStubCommand::GetHelp(uint32_t index) const
+const char *cAliasStubCommand::GetHelp(uint32_t index)
 {
     if (index == 0) return mShortHelp.c_str();
     if (index == 1) return mHelp.c_str();
     return nullptr;
 }
 
-void cAliasStubCommand::Destruct()
-{
-    // The four strings are destroyed from the last to the first, then the base.
-    mHelp.~basic_string();
-    mShortHelp.~basic_string();
-    mTarget.~basic_string();
-    mName.~basic_string();
-    cCommand::Destruct();
-}
-
-cAliasStubCommand *cAliasStubCommand::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cAliasStubCommand));
-    return this;
-}
-
 void cAliasStubCommand::Execute(cIArguments *args)
 {
     // The command line is the stored one with every argument after the first appended, space separated.
     std::string line(mTarget);
-    int32_t count = VirtualCall<ArgsCountFn, 7>(args);
+    int32_t count = args->Count();
     if (count > 1) {
         int32_t i = 1;
         do {
-            line.append(ts2_rva_da4ca4, 1);
-            const char *text = VirtualCall<ArgsTextFn, 4>(args, static_cast<uint32_t>(i));
+            line.append(kSpace, 1);
+            const char *text = args->Argument(static_cast<uint32_t>(i));
             line.append(text, std::strlen(text));
             ++i;
-            count = VirtualCall<ArgsCountFn, 7>(args);
+            count = args->Count();
         } while (i < count);
     }
-    VirtualCall<ParserTextFn, 15>(mParser, line.c_str());
+    mParser->RunLine(line.c_str());
 }
 
 // ---- Execute --------------------------------------------------------------------------------------
 
 void cEvalCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    VTable parserVTable = VTableOf(mParser);
-    const char *const *a = ArgsGet(args, 1);
-    reinterpret_cast<ParserTextFn>(parserVTable[15])(mParser, a[0]);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(1);
+    mParser->RunLine(a[0]);
 }
 
 void cIgnoreErrorsCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    VTable parserVTable = VTableOf(mParser);
-    const char *const *a = ArgsGet(args, 1);
-    uint8_t flag = reinterpret_cast<ParserBoolFn>(parserVTable[30])(mParser, a[0]);
-    // The state is read again after the call; its byte at +0xe8 takes the parser's answer.
-    *(static_cast<uint8_t *>(mState) + 0xe8) = flag;
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(1);
+    mState->mIgnoreErrors = mParser->EvalBool(a[0]);
 }
 
 void cIncludeCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    VTable parserVTable = VTableOf(mParser);
-    const char *const *a = ArgsGet(args, 1);
-    reinterpret_cast<ParserTextIntFn>(parserVTable[12])(mParser, a[0], 1);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(1);
+    mParser->RunFile(a[0], 1);
 }
 
 void cSincludeCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    VTable parserVTable = VTableOf(mParser);
-    const char *const *a = ArgsGet(args, 1);
-    reinterpret_cast<ParserTextIntFn>(parserVTable[12])(mParser, a[0], 3);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(1);
+    mParser->RunFile(a[0], 3);
 }
 
 void cTraceCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    void *output = StateOutput(mState);
-    const char *const *a = ArgsGet(args, 1);
-    VirtualCall<OutputWriteFn, 14>(output, a[0]);
-    VirtualCall<OutputWriteFn, 14>(output, kNewlineString);
+    args->CheckSwitchesUsed();
+    cIGZOStream *output = mState->mOutput;
+    const char *const *a = args->PositionalExactly(1);
+    output->SetRZCharStr(a[0]);
+    output->SetRZCharStr(kNewlineString);
 }
 
 void cSetCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    void *state = mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], a[1]);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    mState->SetVariable(a[0], a[1]);
 }
 
 void cSetBCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    uint8_t truth = VirtualCall<ParserBoolFn, 30>(mParser, a[1]);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
     // The variable gets one of two fixed strings: the first when the parser says the text is true.
-    const char *text = truth ? kTrueString : kFalseString;
-    void *state = mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], text);
+    const char *text = mParser->EvalBool(a[1]) ? kTrueString : kFalseString;
+    mState->SetVariable(a[0], text);
 }
 
 void cDebugParserCommand::Execute(cIArguments *args)
 {
-    // Each option of the command is looked up by name; when the argument list has it, the parser
-    // is asked whether its value is true, and the answer goes to a flag byte of the parser state.
-    // The parser and the state are read again at every step.
-    struct Option {
+    // Each option of the command is looked up by name; when the argument list has it, the parser is asked whether its
+    // value is true, and the answer goes to the parser's trace flag of that name.
+    const struct {
         const char *name; // the option name
-        uint32_t offset; // flag byte in the state
+        uint8_t &flag;    // the flag it sets
+    } options[] = {
+        {kTraceAssignmentsOption, mState->mTraceAssignments},  {kTraceVariablesOption, mState->mTraceVariables},
+        {kScopeOption, mState->mTraceNamespaces},   {kTraceConditionalsOption, mState->mTraceConditionals},
+        {kDefinitionsOption, mState->mTraceDefinitions},  {kTraceInstantiationsOption, mState->mTraceInstantiations},
     };
-    static const Option kOptions[] = {
-        {ts2_rva_e7eb68, 0xea}, {ts2_rva_e7eb78, 0xeb}, {ts2_rva_e7eb14, 0xe9}, {ts2_rva_e7eb84, 0xec}, {ts2_rva_e7eb08, 0xed}, {ts2_rva_e7eb94, 0xee},
-    };
-    for (const Option &option : kOptions) {
-        const char *const *value = VirtualCall<ArgsFindFn, 3>(args, option.name, 1);
-        if (value) {
-            uint8_t flag = VirtualCall<ParserBoolFn, 30>(mParser, value[0]);
-            static_cast<uint8_t *>(mState)[option.offset] = flag;
-        }
+    for (const auto &option : options) {
+        if (const char *const *value = args->TakeSwitchArgumentsExactly(option.name, 1)) option.flag = mParser->EvalBool(value[0]);
     }
-    ArgsPrepare(args);
+    args->CheckSwitchesUsed();
 }
 
 void cDebuggerBreakCommand::Execute(cIArguments *args)
 {
     // Only checks its argument count: `this` is not used.
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
 }
 
 void cEndCommand::Execute(cIArguments *args)
 {
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
-    // The state keeps the open blocks as a vector of command pointers (begin at +0x104, end at
-    // +0x108): the end command closes the last one.
-    uint32_t *state = static_cast<uint32_t *>(mState);
-    ThrowUnless(state[0x104 / 4] != state[0x108 / 4], ts2_rva_e7de20);
-    state = static_cast<uint32_t *>(mState);
-    uint32_t *last = reinterpret_cast<uint32_t *>(state[0x108 / 4] - 4);
-    void *block = reinterpret_cast<void *>(*last);
-    state[0x108 / 4] = reinterpret_cast<uint32_t>(last);
-    VirtualCall<CommandVoidFn, 9>(block);
+    // Closes the innermost open block.
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
+    ThrowUnless(!mState->mOpenBlocks.empty(), kNoOpenBlock);
+    cIBlockCommand *block = mState->mOpenBlocks.back();
+    mState->mOpenBlocks.pop_back();
+    block->EndBlock();
 }
 
 void cListCommandsCommand::Execute(cIArguments *args)
 {
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
-    // The state has a list of commands (its sentinel node at +0x34, each node holding a command at
-    // +0x10) and a vector of commands (begin at +0x16c, end at +0x170). Each command is asked for
-    // its name (slot 5) and its help (slot 6, index 0); the answers are not used.
-    char *state = static_cast<char *>(mState);
-    char *sentinel = *reinterpret_cast<char **>(state + 0x34);
-    char *node = *reinterpret_cast<char **>(sentinel);
-    if (node != sentinel) {
-        do {
-            void *command = *reinterpret_cast<void **>(node + 0x10);
-            VirtualCall<CommandVoidFn, 5>(command);
-            command = *reinterpret_cast<void **>(node + 0x10);
-            VirtualCall<CommandIntFn, 6>(command, 0);
-            state = static_cast<char *>(mState);
-            node = *reinterpret_cast<char **>(node);
-        } while (node != *reinterpret_cast<char **>(state + 0x34));
+    // Each global command, then each meta command, is asked for its name and its help (index 0); the answers are not
+    // used.
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
+    for (CommandNode *node = mState->mCommands.head->next; node != mState->mCommands.head; node = node->next) {
+        static_cast<cICommand *>(node->value)->GetName();
+        static_cast<cICommand *>(node->value)->GetHelp(0);
     }
-    void **item = *reinterpret_cast<void ***>(state + 0x16c);
-    if (item != *reinterpret_cast<void ***>(state + 0x170)) {
-        do {
-            VirtualCall<CommandVoidFn, 5>(*item);
-            VirtualCall<CommandIntFn, 6>(*item, 0);
-            ++item;
-        } while (item != *reinterpret_cast<void ***>(static_cast<char *>(mState) + 0x170));
+    for (void **item = mState->mMetaCommands.mFirst; item != mState->mMetaCommands.mLast; ++item) {
+        static_cast<cICommand *>(*item)->GetName();
+        static_cast<cICommand *>(*item)->GetHelp(0);
     }
 }
 
 void cPurgeCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 1);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(1);
     const char *name = a[0];
-    // The scope name must end with a colon (and have something before it).
+    // The namespace name must end with a colon (and have something before it).
     size_t length = std::strlen(name);
-    ThrowUnless(length > 1 && name[length - 1] == ':', ts2_rva_e7e4b0, name);
-    void *state = mState;
-    VTable scopeVTable = StateVirtualBaseVTable(state);
-    a = ArgsGet(args, 1);
-    void *scope = StateVirtualBase(state);
-    reinterpret_cast<ScopeFn>(scopeVTable[22])(scope, a[0]);
+    ThrowUnless(length > 1 && name[length - 1] == ':', kBadNamespaceName, name);
+    mState->PurgeNamespace(args->PositionalExactly(1)[0]);
 }
 
 void cNamespaceCommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    void *state = mState;
-    void *scope = StateVirtualBase(state);
-    reinterpret_cast<ScopeObjectFn>(VTableOf(scope)[16])(scope, this);
-    state = mState;
-    VTable scopeVTable = StateVirtualBaseVTable(state);
-    const char *const *a = ArgsGet(args, 1);
-    scope = StateVirtualBase(state);
-    reinterpret_cast<ScopeFn>(scopeVTable[20])(scope, a[0]);
+    args->CheckSwitchesUsed();
+    mState->PushOpenBlock(this);
+    mState->PushNamespace(args->PositionalExactly(1)[0]);
 }
 
 void cVersionCommand::Execute(cIArguments *args)
 {
-    const char *const *a = ArgsGet(args, 1);
-    int32_t version = VirtualCall<ParserIntFn, 32>(mParser, a[0]);
-    char *state = static_cast<char *>(mState);
-    *reinterpret_cast<int32_t *>(state + 0xf0) = version;
-    state = static_cast<char *>(mState);
-    // The state can limit the versions it accepts: a flag at +0x5c, then the lowest (+0x60) and the
-    // highest (+0x64).
-    if (state[0x5c] != 0) {
-        int32_t lowest = *reinterpret_cast<int32_t *>(state + 0x60);
-        if (version < lowest) ThrowFormatted(ts2_rva_e7ecbc, version, lowest);
-        int32_t highest = *reinterpret_cast<int32_t *>(state + 0x64);
-        if (version > highest) ThrowFormatted(ts2_rva_e7ed00, version, highest);
+    const char *const *a = args->PositionalExactly(1);
+    int32_t version = mParser->EvalInt(a[0]);
+    mState->mVersion = version;
+    // The parser can limit the versions it accepts.
+    if (mState->mVersionRangeSet != 0) {
+        if (version < mState->mLowestVersion) throw cError(kVersionTooLow, version, mState->mLowestVersion);
+        if (version > mState->mHighestVersion) throw cError(kVersionTooHigh, version, mState->mHighestVersion);
     }
-    ArgsPrepare(args);
+    args->CheckSwitchesUsed();
 }
 
 void cShowArgumentsCommand::Execute(cIArguments *args)
 {
-    void *output = StateOutput(mState);
-    VirtualCall<OutputWriteFn, 14>(output, ts2_rva_e7ec08);
-    int32_t count = VirtualCall<ArgsCountFn, 7>(args);
-    for (int32_t i = 0; i < count;) {
-        output = StateOutput(mState);
-        VirtualCall<CommandIntFn, 9>(output, static_cast<uint32_t>(i));
-        VirtualCall<OutputWriteFn, 14>(output, ts2_rva_da2cd8);
-        const char *text = VirtualCall<ArgsTextFn, 4>(args, static_cast<uint32_t>(i));
-        VirtualCall<OutputWriteFn, 14>(output, text);
-        VirtualCall<OutputWriteFn, 14>(output, kNewlineString);
-        ++i;
-        count = VirtualCall<ArgsCountFn, 7>(args);
+    mState->mOutput->SetRZCharStr(kArgumentsHeader);
+    for (int32_t i = 0; i < args->Count(); ++i) {
+        cIGZOStream *output = mState->mOutput;
+        output->SetUint32(static_cast<uint32_t>(i));
+        output->SetRZCharStr(kColonSpace);
+        output->SetRZCharStr(args->Argument(static_cast<uint32_t>(i)));
+        output->SetRZCharStr(kNewlineString);
     }
 }
 
 void cSetICommand::Execute(cIArguments *args)
 {
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
     // The number is written over a buffer that starts as the longest 64-bit decimal text.
     char buffer[22] = "-18446744073709551616";
-    int32_t value = VirtualCall<ParserIntFn, 32>(mParser, a[1]);
-    _itoa(value, buffer, 10);
-    void *state = mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], buffer);
+    _itoa(mParser->EvalInt(a[1]), buffer, 10);
+    mState->SetVariable(a[0], buffer);
 }
-
-namespace {
-
-using ParserFlagFn = uint8_t(__thiscall *)(void *); // slot 43, 0xac (al)
-
-} // namespace
 
 void cSetECommand::Execute(cIArguments *args)
 {
     // sete name value "choice choice ...": sets the variable only when the value is one of the choices.
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 3);
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(3);
     // The choices as a local cArguments (its members called directly, as the original does).
     cArguments choices;
-    uint8_t flag = VirtualCall<ParserFlagFn, 43>(mParser);
-    choices.cArguments::Parse(a[2], 0, flag);
-    int32_t count;
-    const char *const *list = choices.cArguments::Positional(reinterpret_cast<uint32_t *>(&count), 1, 0x7fffffff);
+    choices.cArguments::Parse(a[2], 0, mParser->IsCaseSensitive());
+    uint32_t count;
+    const char *const *list = choices.cArguments::Positional(&count, 1, 0x7fffffff);
     int32_t i = 0;
-    for (; i < count; ++i)
+    for (; i < static_cast<int32_t>(count); ++i)
         if (std::strcmp(list[i], a[1]) == 0) break;
-    ThrowUnless(i != count, ts2_rva_e7e0cc);
-    VirtualCall<StateSetFn, 1>(mState, a[0], a[1]);
+    ThrowUnless(i != static_cast<int32_t>(count), "Unknown enum");
+    mState->SetVariable(a[0], a[1]);
 }
 
 namespace {
 
-// The state's definitions (macros made by `define`): a vector of pointers at +0x6c (begin) / +0x70 (end), sorted by
-// name (a std::string at +8 of each definition) in the name-table order (length first, then the bytes from the last).
-// The definitions are reference counted through their own vtables; the vector's element copy (0xafcc10) takes a
-// reference to the new value (slot 2) and drops the old one (slot 1), and so does the erase below for the last one.
-struct DefinitionPointers {
-    void **first;
-    void **last;
-};
+// A definition's parameter names, as the interface the original calls them through.
+cIArguments *Parameters(cMacroDefinition *definition) { return &definition->mParameters; }
 
-// 0xafd520 (ours, gz/MacroDefinition.cpp): std::equal_range of the name [begin, end) over the definitions; `keyWord`
-// is passed along and not used (as FindEnumRange's).
-DefinitionPointers FindDefinitions(void **first, void **last, const void *keyWord, const char *end, const char *begin)
+// 0xafd520 (ours, gz/MacroDefinition.cpp): std::equal_range of `name` over the definitions; `keyWord` is passed along
+// and not used (as FindEnumRange's).
+DefinitionRange FindDefinitions(cBaseParser *parser, const void *keyWord, const char *name)
 {
+    std::vector<DefinitionRef> &definitions = parser->mDefinitions.mVector;
     DefinitionRange found;
-    EqualRangeDefinitions(&found, reinterpret_cast<DefinitionRef *>(first), reinterpret_cast<DefinitionRef *>(last), keyWord,
-                          DefinitionKey{end, begin});
-    return {reinterpret_cast<void **>(found.first), reinterpret_cast<void **>(found.last)};
+    EqualRangeDefinitions(&found, definitions.data(), definitions.data() + definitions.size(), keyWord,
+                          DefinitionKey{name + std::strlen(name), name});
+    return found;
 }
-
-using ArgsHasFn = uint8_t(__thiscall *)(void *, const char *); // slot 1, +4: is the option given? (al)
-using DefinitionDropFn = void(__thiscall *)(void *);           // slot 1, +4 of a definition
-
-} // namespace
-
-void cUndefineCommand::Execute(cIArguments *args)
-{
-    // undefine [-quiet] name: removes a definition. Not while a definition is being recorded; an unknown name throws
-    // unless the option is given.
-    uint8_t quiet = VirtualCall<ArgsHasFn, 1>(args, ts2_rva_e7e818);
-    ArgsPrepare(args);
-    uint8_t *state = static_cast<uint8_t *>(mState);
-    ThrowUnless(*reinterpret_cast<uint32_t *>(state + 0x11c) == *reinterpret_cast<uint32_t *>(state + 0x120),
-                ts2_rva_e7e820);
-    const char *const *a = ArgsGet(args, 1);
-    const char *name = a[0];
-    void **&defsBegin = *reinterpret_cast<void ***>(state + 0x6c);
-    void **&defsEnd = *reinterpret_cast<void ***>(state + 0x70);
-    DefinitionPointers found = FindDefinitions(defsBegin, defsEnd, a, name + std::strlen(name), name);
-    if (found.first == found.last) {
-        if (quiet) return;
-        ThrowFormatted(ts2_rva_e7e834, name);
-    }
-    if (state[0xed]) {
-        // Echo: the command's name, a space, the definition's name, a newline.
-        void *output = StateOutput(state);
-        VirtualCall<OutputWriteFn, 14>(output, VirtualCall<ArgsTextFn, 4>(args, 0u));
-        VirtualCall<OutputWriteFn, 14>(output, ts2_rva_da4ca4);
-        VirtualCall<OutputWriteFn, 14>(output, a[0]);
-        VirtualCall<OutputWriteFn, 14>(output, kNewlineString);
-    }
-    uint8_t *stateNow = static_cast<uint8_t *>(mState);
-    void **&end = *reinterpret_cast<void ***>(stateNow + 0x70);
-    MoveCountedPointers(found.first + 1, end, found.first);
-    if (void *last = end[-1]) VirtualCall<DefinitionDropFn, 1>(last);
-    --end;
-}
-
-void cElseCommand::Execute(cIArguments *args)
-{
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
-    ThrowUnless(Conditions(mState).size() != 1, ts2_rva_e7e620);
-    ThrowUnless(Conditions(mState).back().elseSeen == 0, ts2_rva_e7e640);
-    ConditionStack &stack = Conditions(mState);
-    // When the enclosing text is being run, the else flips the current branch.
-    if (stack.end()[-2].active != 0) {
-        ConditionEntry &last = Conditions(mState).back();
-        last.active = last.active == 0;
-    }
-    Conditions(mState).back().elseSeen = 1;
-    if (TraceOn(mState)) {
-        TraceIndent(&mState, 2);
-        void *output = StateOutput(mState);
-        const ConditionEntry &last = Conditions(mState).back();
-        Write(output, ts2_rva_e7e5c8);
-        Write(output, last.active == 0 ? kFalseWord : kTrueWord);
-        Write(output, ts2_rva_e7e520);
-    }
-}
-
-void cElseIfCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    ThrowUnless(Conditions(mState).size() != 1, ts2_rva_e7e58c);
-    ThrowUnless(Conditions(mState).back().elseSeen == 0, ts2_rva_e7e5b0);
-    if (Conditions(mState).end()[-2].active != 0) {
-        ConditionEntry &last = Conditions(mState).back();
-        last.active = last.active == 0;
-    }
-    if (TraceOn(mState)) {
-        TraceIndent(&mState, 2);
-        void *output = StateOutput(mState);
-        const ConditionEntry &last = Conditions(mState).back();
-        Write(output, ts2_rva_e7e5c8);
-        Write(output, last.active == 0 ? kFalseWord : kTrueWord);
-        Write(output, ts2_rva_e7e520);
-    }
-    // The new entry: one level deeper than the last; when the last is active, the parser evaluates
-    // the condition. Quirk (harmless): when the last is not active, the two padding bytes of
-    // the new entry are whatever the stack held; here they are zero.
-    ConditionEntry entry{};
-    entry.level = Conditions(mState).back().level + 1;
-    if (Conditions(mState).back().active != 0) {
-        VTable parserVTable = VTableOf(mParser);
-        const char *const *a = ArgsGet(args, 1);
-        entry.active = reinterpret_cast<ParserBoolFn>(parserVTable[30])(mParser, a[0]);
-    }
-    Conditions(mState).push_back(entry);
-    if (TraceOn(mState)) {
-        TraceIndent(&mState, 2);
-        void *output = StateOutput(mState);
-        const ConditionEntry &last = Conditions(mState).back();
-        Write(output, ts2_rva_e7e524);
-        Write(output, last.active == 0 ? kFalseWord : kTrueWord);
-        Write(output, ts2_rva_e7e520);
-    }
-}
-
-void cIfCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    void *scope = StateVirtualBase(mState);
-    reinterpret_cast<ScopeObjectFn>(VTableOf(scope)[17])(scope, this);
-    ConditionEntry entry{};
-    entry.level = 1;
-    if (Conditions(mState).back().active != 0) {
-        // The condition is evaluated by the state's virtual base (slot 30), not by the parser.
-        VTable scopeVTable = StateVirtualBaseVTable(mState);
-        const char *const *a = ArgsGet(args, 1);
-        scope = StateVirtualBase(mState);
-        entry.active = reinterpret_cast<ParserBoolFn>(scopeVTable[30])(scope, a[0]);
-    }
-    Conditions(mState).push_back(entry);
-    if (TraceOn(mState)) {
-        TraceIndent(&mState, 2);
-        void *output = StateOutput(mState);
-        const ConditionEntry &last = Conditions(mState).back();
-        Write(output, ts2_rva_e7e524);
-        Write(output, last.active == 0 ? kFalseWord : kTrueWord);
-        Write(output, ts2_rva_e7e520);
-    }
-}
-
-void cEndIfCommand::Execute(cIArguments *args)
-{
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
-    ThrowUnless(Conditions(mState).size() != 1, ts2_rva_e7e698);
-    void *scope = StateVirtualBase(mState);
-    VirtualCall<CommandVoidFn, 18>(scope);
-    ConditionStack &stack = Conditions(mState);
-    stack.resize(stack.size() - static_cast<uint32_t>(stack.back().level));
-    if (TraceOn(mState)) {
-        TraceIndent(&mState, 1);
-        Write(StateOutput(mState), ts2_rva_e7e6bc);
-    }
-}
-
-void cBlockCommandBase::EndBlock()
-{
-}
-
-uint32_t cNamespaceCommand::EndBlock()
-{
-    // A tail call in the original: the result is the callee's.
-    void *scope = StateVirtualBase(mState);
-    return VirtualCall<uint32_t(__thiscall *)(void *), 21>(scope);
-}
-
-uint32_t cMetaCommandT::RegisterInScope(void * /*unused*/)
-{
-    void *scope = StateVirtualBase(mState);
-    return reinterpret_cast<uint32_t(__thiscall *)(void *, void *)>(VTableOf(scope)[17])(scope, this);
-}
-
-int32_t cElseCommand::ReturnsMinusOne()
-{
-    return -1;
-}
-
-int32_t cEndIfCommand::NegatedBlockWord()
-{
-    return -*reinterpret_cast<int32_t *>(*reinterpret_cast<char **>(static_cast<char *>(mState) + 0x114) - 8);
-}
-
-void cWildIncludeCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    int32_t count = 0;
-    const char *const *a = VirtualCall<ArgsRangeFn, 10>(args, &count, 1, 2);
-    // One option is understood: the second argument "subfolders" (any case) makes the include recursive.
-    uint32_t flags = 1;
-    if (count == 2) {
-        LocalString option("subfolders");
-        if (option.get()->IsEqual(a[1], false)) flags = 5;
-    }
-    VirtualCall<ParserFlagsFn, 13>(mParser, a[0], flags);
-}
-
-void cArrayCreateCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    uint32_t count = static_cast<uint32_t>(VirtualCall<ParserIntFn, 32>(mParser, a[1]));
-    // Runs "create <name>(<index> <count>)" through the parser for each index.
-    for (uint32_t i = 0; i < count; ++i) {
-        LocalString command;
-        command.get()->Sprintf(ts2_rva_e7e9f0, ts2_rva_e7e878, a[0], i, count);
-        VirtualCall<ParserTextFn, 15>(mParser, command.get()->ToChar());
-    }
-}
-
-void cAliasCommand::Execute(cIArguments *args)
-{
-    // The argument list is asked for 2 to 4 arguments (the count goes back through the pointer; the
-    // original passes the address of the argument slot of its own frame, which holds `args`).
-    int32_t count = reinterpret_cast<int32_t>(args);
-    const char *const *a = VirtualCall<ArgsRangeFn, 10>(args, &count, 2, 4);
-    LocalString shortHelp, longHelp;
-    if (count > 2) shortHelp.get()->mString.assign(a[2], std::strlen(a[2]));
-    else shortHelp.get()->Sprintf(ts2_rva_e7eeb8, a[1]);
-    if (count > 3) longHelp.get()->mString.assign(a[3], std::strlen(a[3]));
-    else longHelp.get()->Sprintf(ts2_rva_e7eec8, a[0], a[1]);
-
-    // The stub is built in place like the original does: the base, the vtable, four strings.
-    auto *stub = static_cast<cAliasStubCommand *>(::operator new(sizeof(cAliasStubCommand)));
-    const char *shortText = shortHelp.get()->ToChar(), *longText = longHelp.get()->ToChar();
-    reinterpret_cast<cCommand *>(stub)->Construct();
-    stub->mVTable = &ts2_rva_e7ed4c;
-    new (&stub->mName) std::string(a[0], std::strlen(a[0]));
-    new (&stub->mTarget) std::string(a[1], std::strlen(a[1]));
-    new (&stub->mShortHelp) std::string(shortText, std::strlen(shortText));
-    new (&stub->mHelp) std::string(longText, std::strlen(longText));
-    VirtualCall<ParserRegisterFn, 4>(mParser, stub);
-}
-
-namespace {
-
-using ParserVectorFn = void(__thiscall *)(void *, float *, const char *, uint32_t); // slots 34 to 36
-using ParserVector4Fn = void(__thiscall *)(void *, float *, const char *);         // slot 37
-using ParserDoubleFn = double(__thiscall *)(void *, const char *);                 // slot 31
-
-// The set-vector commands: the parser reads a vector of `count` floats from the argument text; the
-// variable is set to its text "(x,y,...)" (formatted into a stack buffer of the given size).
-template <size_t N, size_t BufferSize, int Slot> void SetVector(cCommandT *self, const char *const *a, const char *format)
-{
-    float v[N];
-    VirtualSlot<ParserVectorFn>(self->mParser, Slot)(self->mParser, v, a[1], 1);
-    char text[BufferSize];
-    bool ok;
-    if constexpr (N == 2) ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]));
-    else if constexpr (N == 3) ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]), double(v[2]));
-    else ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]), double(v[2]), double(v[3]));
-    if (!ok) ThrowFormatted(ts2_rva_e7e210); // "INTERNAL BUFFER OVERFLOW"
-    void *state = self->mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], text);
-}
-
-} // namespace
-
-void cSetV2Command::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    SetVector<2, 0x2c, 34>(this, a, ts2_rva_e7e2f8);
-}
-
-void cSetV3Command::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    SetVector<3, 0x41, 35>(this, a, ts2_rva_e7e368);
-}
-
-void cSetV4Command::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    SetVector<4, 0x55, 36>(this, a, ts2_rva_e7d48c);
-}
-
-void cSetCCommand::Execute(cIArguments *args)
-{
-    // Four floats like the V4 command, but the parser is asked through slot 37 with two arguments.
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    float v[4];
-    VirtualCall<ParserVector4Fn, 37>(mParser, v, a[1]);
-    char text[0x55];
-    if (!PrintDoubles(text, 0x55, ts2_rva_e7d48c, double(v[0]), double(v[1]), double(v[2]), double(v[3])))
-        ThrowFormatted(ts2_rva_e7e210);
-    void *state = mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], text);
-}
-
-void cSetFCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
-    char text[0x20];
-    double value = VirtualCall<ParserDoubleFn, 31>(mParser, a[1]);
-    if (!FormatGeneral(value, text, 0x20, 6)) ThrowFormatted(ts2_rva_e7e210);
-    void *state = mState;
-    VirtualCall<StateSetFn, 1>(state, a[0], text);
-}
-
-void cLogCommand::Execute(cIArguments *args)
-{
-    // The arguments are a log level (one or two before the text): the level name is looked up in
-    // the game's table of log levels, which throws for a name it does not know. The result is not used.
-    int32_t count = reinterpret_cast<int32_t>(args);
-    const char *const *a = VirtualCall<ArgsRangeFn, 10>(args, &count, 1, 3);
-    if (count == 3) ts2_rva_10f9a30.Lookup(a[1]);
-    else if (count == 2) ts2_rva_10f9a30.Lookup(a[0]);
-    ArgsPrepare(args);
-}
-
-void cAssertCommand::Execute(cIArguments *args)
-{
-    ArgsPrepare(args);
-    VTable parserVTable = VTableOf(mParser);
-    const char *const *a = ArgsGet(args, 2);
-    if (reinterpret_cast<ParserBoolFn>(parserVTable[30])(mParser, a[0]) != 0) return;
-    a = ArgsGet(args, 2);
-    ThrowFormatted(ts2_rva_e7dfe8, a[1]);
-}
-
-// ---- definitions: enddef, create, dumpparserstate (lane HV) --------------------------------------
-
-namespace {
-
-// A definition (made by `define`, recorded until `enddef`) as the commands see it: reference counted through its own
-// vtable (slot 1 releases, slot 2 takes a reference), its name a std::string at +8, its parameter list an argument
-// object at +0x20 (cArguments: slot 4 gives argument i, slot 7 their number), its body text at +0x50.
-using DefinitionRefFn = void(__thiscall *)(void *); // slots 1 (release) and 2 (reference), +4 and +8
-inline const std::string &DefinitionName(const void *definition)
-{
-    return *reinterpret_cast<const std::string *>(static_cast<const char *>(definition) + 8);
-}
-inline void *DefinitionParameters(void *definition) { return static_cast<char *>(definition) + 0x20; }
-inline std::vector<char> &DefinitionBody(void *definition)
-{
-    return *reinterpret_cast<std::vector<char> *>(static_cast<char *>(definition) + 0x50);
-}
-inline void DefinitionAddRef(void *definition) { VirtualCall<DefinitionRefFn, 2>(definition); }
-inline void DefinitionRelease(void *definition) { VirtualCall<DefinitionRefFn, 1>(definition); }
-
-// The state's definitions, sorted by name (vector at +0x6c / +0x70), and the one being recorded (+0x15c, held).
-inline void **&DefinitionsBegin(void *state) { return *reinterpret_cast<void ***>(static_cast<char *>(state) + 0x6c); }
-inline void **&DefinitionsEnd(void *state) { return *reinterpret_cast<void ***>(static_cast<char *>(state) + 0x70); }
-inline void *&RecordedDefinition(void *state) { return *reinterpret_cast<void **>(static_cast<char *>(state) + 0x15c); }
-inline bool EchoOn(void *state) { return static_cast<uint8_t *>(state)[0xed] != 0; }
 
 // The name-table order (length first, then the bytes from the last one, as signed chars): true when a sorts before b.
 bool NameBefore(const std::string &a, const std::string &b)
@@ -1672,309 +1042,447 @@ bool NameBefore(const std::string &a, const std::string &b)
     return bEnd != bBegin;
 }
 
-// A reference to a definition held by a local (the original's cRZAutoRefCount): taken when made, dropped when it goes
-// out of scope (also when something throws).
-class HeldDefinition {
-public:
-    explicit HeldDefinition(void *definition) : mDefinition(definition)
-    {
-        if (mDefinition) DefinitionAddRef(mDefinition);
-    }
-    ~HeldDefinition()
-    {
-        if (mDefinition) DefinitionRelease(mDefinition);
-    }
-    HeldDefinition(const HeldDefinition &) = delete;
-    HeldDefinition &operator=(const HeldDefinition &) = delete;
-    void *const *Address() const { return &mDefinition; }
+} // namespace
 
-private:
-    void *mDefinition;
-};
-
-// 0xafc390 (__cdecl: a held reference by value, a format, varargs) as enddef uses it: the reference is the definition
-// being recorded. When there is one, the by-value copy's reference (taken by the caller, slot 2) is dropped (slot 1);
-// otherwise the message is formatted into the game's buffer 0x10f9a48 (2 KB) and a cError built from that text is
-// thrown. The message has no conversions and no arguments come with it, so the text is the message itself (the original
-// formats it once more as the error's format: the same text).
-void ThrowUnlessRecording(void *definition, const char *message)
+void cUndefineCommand::Execute(cIArguments *args)
 {
-    if (definition) {
-        DefinitionAddRef(definition);
-        DefinitionRelease(definition);
-        return;
+    // undefine [-quiet] name: removes a definition. Not while a definition is being run; an unknown name throws unless
+    // the option is given.
+    bool quiet = args->TakeSwitch(kSilentSwitch); // "silent" (the image's string: tests compare the pointer)
+    args->CheckSwitchesUsed();
+    ThrowUnless(mState->mPendingCalls.empty(), "Inside definition");
+    const char *const *a = args->PositionalExactly(1);
+    DefinitionRange found = FindDefinitions(mState, a, a[0]);
+    if (found.first == found.last) {
+        if (quiet) return;
+        throw cError("Unknown definition %s", a[0]);
     }
-    char *buffer = ts2_rva_10f9a48;
-    _snprintf(buffer, 0x800, "%s", message);
-    ThrowFormatted(buffer);
+    if (mState->mTraceDefinitions) {
+        // Echo: the command's name, a space, the definition's name, a newline.
+        cIGZOStream *output = mState->mOutput;
+        output->SetRZCharStr(args->Argument(0));
+        output->SetRZCharStr(kSpace);
+        output->SetRZCharStr(a[0]);
+        output->SetRZCharStr(kNewlineString);
+    }
+    // The ones after it moved down (each assignment counts the new one and releases the old), the last released.
+    std::vector<DefinitionRef> &definitions = mState->mDefinitions.mVector;
+    definitions.erase(definitions.begin() + (found.first - definitions.data()));
 }
 
-// The state's virtual base, slot 18 (+0x48): called with no arguments when a definition ends.
-using ScopeVoidFn = void(__thiscall *)(void *);
+void cElseCommand::Execute(cIArguments *args)
+{
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
+    ThrowUnless(mState->mConditions.size() != 1, kElseWithoutIf);
+    ThrowUnless(mState->mConditions.back().elseSeen == 0, kElseAfterElse);
+    // When the enclosing text is being run, the else flips the current branch.
+    if (mState->mConditions.end()[-2].active != 0) {
+        cBaseParser::Condition &last = mState->mConditions.back();
+        last.active = last.active == 0;
+    }
+    mState->mConditions.back().elseSeen = 1;
+    if (mState->mTraceConditionals) {
+        TraceIndent(&mState, 2);
+        TraceCondition(mState, kTraceElse);
+    }
+}
+
+void cElseIfCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    ThrowUnless(mState->mConditions.size() != 1, kElseIfWithoutIf);
+    ThrowUnless(mState->mConditions.back().elseSeen == 0, kElseIfAfterElse);
+    if (mState->mConditions.end()[-2].active != 0) {
+        cBaseParser::Condition &last = mState->mConditions.back();
+        last.active = last.active == 0;
+    }
+    if (mState->mTraceConditionals) {
+        TraceIndent(&mState, 2);
+        TraceCondition(mState, kTraceElse);
+    }
+    // The new entry: one level deeper than the last; when the last is active, the parser evaluates
+    // the condition. Quirk (harmless): when the last is not active, the two padding bytes of
+    // the new entry are whatever the stack held; here they are zero.
+    cBaseParser::Condition entry{};
+    entry.level = mState->mConditions.back().level + 1;
+    if (mState->mConditions.back().active != 0) entry.active = mParser->EvalBool(args->PositionalExactly(1)[0]);
+    mState->mConditions.push_back(entry);
+    if (mState->mTraceConditionals) {
+        TraceIndent(&mState, 2);
+        TraceCondition(mState, kTraceIf);
+    }
+}
+
+void cIfCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    mState->PushMetaBlock(this);
+    cBaseParser::Condition entry{};
+    entry.level = 1;
+    // The condition is evaluated by the parser state, not by the parser the command was registered with.
+    if (mState->mConditions.back().active != 0) entry.active = mState->EvalBool(args->PositionalExactly(1)[0]);
+    mState->mConditions.push_back(entry);
+    if (mState->mTraceConditionals) {
+        TraceIndent(&mState, 2);
+        TraceCondition(mState, kTraceIf);
+    }
+}
+
+void cEndIfCommand::Execute(cIArguments *args)
+{
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
+    ThrowUnless(mState->mConditions.size() != 1, kEndIfWithoutIf);
+    mState->PopMetaBlock();
+    std::vector<cBaseParser::Condition> &conditions = mState->mConditions;
+    conditions.resize(conditions.size() - static_cast<uint32_t>(conditions.back().level));
+    if (mState->mTraceConditionals) {
+        TraceIndent(&mState, 1);
+        mState->mOutput->SetRZCharStr(kTraceEndIf);
+    }
+}
+
+uint32_t cEndIfCommand::GetLevelOffset()
+{
+    return static_cast<uint32_t>(-mState->mConditions.back().level);
+}
+
+void cNamespaceCommand::EndBlock()
+{
+    mState->PopNamespace();
+}
+
+void cIfCommand::Open(const char * /*rest*/)
+{
+    mState->PushMetaBlock(this);
+}
+
+void cDefineCommand::Open(const char * /*rest*/)
+{
+    mState->PushMetaBlock(this);
+}
+
+void cWildIncludeCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    uint32_t count = 0;
+    const char *const *a = args->Positional(&count, 1, 2);
+    // One option is understood: the second argument "subfolders" (any case) makes the include recursive.
+    uint32_t flags = 1;
+    if (count == 2) {
+        cRZString option("subfolders");
+        if (option.IsEqual(a[1], false)) flags = 5;
+    }
+    mParser->RunFiles(a[0], flags);
+}
+
+void cArrayCreateCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    uint32_t count = static_cast<uint32_t>(mParser->EvalInt(a[1]));
+    // Runs "create <name>(<index> <count>)" through the parser for each index.
+    for (uint32_t i = 0; i < count; ++i) {
+        cRZString command;
+        command.Sprintf(kArrayCreateFormat, kCreateName, a[0], i, count);
+        mParser->RunLine(command.ToChar());
+    }
+}
+
+void cAliasCommand::Execute(cIArguments *args)
+{
+    // alias name "command line" [short help] [long help]: registers a command that runs the line with its own
+    // arguments appended. The argument list writes the count back (the original passes the address of the argument
+    // slot of its own frame, which holds `args`).
+    uint32_t count = 0;
+    const char *const *a = args->Positional(&count, 2, 4);
+    cRZString shortHelp, longHelp;
+    if (count > 2) shortHelp.mString.assign(a[2], std::strlen(a[2]));
+    else shortHelp.Sprintf(kAliasHelpFormat, a[1]);
+    if (count > 3) longHelp.mString.assign(a[3], std::strlen(a[3]));
+    else longHelp.Sprintf(kAliasLongHelpFormat, a[0], a[1]);
+    mParser->RegisterCommand(new cAliasStubCommand(a[0], a[1], shortHelp.ToChar(), longHelp.ToChar()));
+}
+
+namespace {
+
+// The set-vector commands: the variable is set to the text "(x,y,...)" of the vector the parser read, formatted into
+// a stack buffer of the given size.
+template <size_t N, size_t BufferSize> void SetVectorText(cBaseParser *state, const char *name, const float *v, const char *format)
+{
+    char text[BufferSize];
+    bool ok;
+    if constexpr (N == 2) ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]));
+    else if constexpr (N == 3) ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]), double(v[2]));
+    else ok = PrintDoubles(text, BufferSize, format, double(v[0]), double(v[1]), double(v[2]), double(v[3]));
+    if (!ok) throw cError(kInternalBufferOverflow); // "INTERNAL BUFFER OVERFLOW"
+    state->SetVariable(name, text);
+}
+
+} // namespace
+
+void cSetV2Command::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    float v[2];
+    mParser->EvalVector2(v, a[1], 1);
+    SetVectorText<2, 0x2c>(mState, a[0], v, kVector2Format);
+}
+
+void cSetV3Command::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    float v[3];
+    mParser->EvalVector3(v, a[1], 1);
+    SetVectorText<3, 0x41>(mState, a[0], v, kVector3Format);
+}
+
+void cSetV4Command::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    float v[4];
+    mParser->EvalVector4(v, a[1], 1);
+    SetVectorText<4, 0x55>(mState, a[0], v, kVector4Format);
+}
+
+void cSetCCommand::Execute(cIArguments *args)
+{
+    // Four floats like the V4 command, read as a colour.
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    float v[4];
+    mParser->EvalColorRGBA(v, a[1]);
+    SetVectorText<4, 0x55>(mState, a[0], v, kVector4Format);
+}
+
+void cSetFCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
+    char text[0x20];
+    double value = mParser->EvalFloat(a[1]);
+    if (!FormatGeneral(value, text, 0x20, 6)) throw cError(kInternalBufferOverflow);
+    mState->SetVariable(a[0], text);
+}
+
+void cLogCommand::Execute(cIArguments *args)
+{
+    // The arguments are a log level (one or two before the text): the level name is looked up in
+    // the game's table of log levels, which throws for a name it does not know. The result is not used.
+    uint32_t count = 0;
+    const char *const *a = args->Positional(&count, 1, 3);
+    EnumTable &logLevels = ts2_rva_10f9a30;
+    if (count == 3) logLevels.Lookup(a[1]);
+    else if (count == 2) logLevels.Lookup(a[0]);
+    args->CheckSwitchesUsed();
+}
+
+void cAssertCommand::Execute(cIArguments *args)
+{
+    args->CheckSwitchesUsed();
+    if (mParser->EvalBool(args->PositionalExactly(2)[0])) return;
+    throw cError(kAssertFailed, args->PositionalExactly(2)[1]);
+}
+
+// ---- definitions: enddef, create, dumpparserstate (lane HV) --------------------------------------
+
+namespace {
+
+// 0xafc390 (__cdecl: a held reference by value, a format, varargs) as enddef uses it: the reference is the definition
+// being recorded (the by-value copy takes a reference, dropped on return). Without one, the message is formatted into
+// the game's buffer 0x10f9a48 (2 KB) and a cError of that text is thrown. The message has no conversions and no
+// arguments come with it, so the text is the message itself (the original formats it once more as the error's format:
+// the same text, as the message has no '%').
+void ThrowUnlessRecording(DefinitionRef definition, const char *message)
+{
+    if (definition) return;
+    char (&buffer)[0x800] = ts2_rva_10f9a48;
+    snprintf(buffer, sizeof(buffer), "%s", message);
+    throw cError("%s", buffer);
+}
 
 } // namespace
 
 void cEndDefCommand::Execute(cIArguments *args)
 {
-    // enddef: the definition being recorded is added to the state's definitions, at its place in the name order (before
-    // any of the same name), and recording stops.
-    ThrowUnless(VirtualCall<ArgsCountFn, 7>(args) == 1, kWrongNumberOfArguments);
-    ThrowUnlessRecording(RecordedDefinition(mState), ts2_rva_e7e790);
-    void *scope = StateVirtualBase(mState);
-    VirtualCall<ScopeVoidFn, 18>(scope);
-    void *definition = RecordedDefinition(mState);
+    // enddef: the definition being recorded is added to the parser's definitions, at its place in the name order
+    // (before any of the same name), and recording stops.
+    ThrowUnless(args->Count() == 1, kWrongNumberOfArguments);
+    ThrowUnlessRecording(mState->mCurrentDefinition, kNotDefining);
+    cMacroDefinition *definition = mState->mCurrentDefinition.Get();
+    mState->PopMetaBlock();
     // The body's spare capacity is given back (a copy of exactly its size swapped in).
-    std::vector<char> &body = DefinitionBody(definition);
+    std::vector<char> &body = definition->mBody;
     if (body.capacity() > body.size()) std::vector<char>(body).swap(body);
-    void *state = mState;
-    void *key = RecordedDefinition(state);
-    void **where = std::lower_bound(DefinitionsBegin(state), DefinitionsEnd(state), key,
-                                    [](void *entry, void *k) { return NameBefore(DefinitionName(entry), DefinitionName(k)); });
+    std::vector<DefinitionRef> &definitions = mState->mDefinitions.mVector;
+    const std::string &name = definition->mName;
+    DefinitionRef *where = std::lower_bound(definitions.data(), definitions.data() + definitions.size(), name,
+                                            [](const DefinitionRef &entry, const std::string &key) { return NameBefore(entry.Name(), key); });
     {
-        HeldDefinition held(definition);
-        // 0xafd3c0 (ours, gz/MacroDefinition.cpp): std::vector<DefinitionRef>::emplace(where, value); the element's copy
-        // takes a reference (slot 2).
+        DefinitionRef held(definition);
+        // 0xafd3c0 (ours, gz/MacroDefinition.cpp): std::vector<DefinitionRef>::emplace(where, value).
         DefinitionRef *inserted;
-        reinterpret_cast<DefinitionVector *>(static_cast<char *>(mState) + 0x6c)
-            ->Insert(&inserted, reinterpret_cast<DefinitionRef *>(where), reinterpret_cast<const DefinitionRef *>(held.Address()));
+        mState->mDefinitions.Insert(&inserted, where, &held);
     }
-    state = mState;
-    if (void *recorded = RecordedDefinition(state)) {
-        RecordedDefinition(state) = nullptr;
-        DefinitionRelease(recorded);
-    }
-    state = mState;
-    if (EchoOn(state)) Write(StateOutput(state), ts2_rva_e7e7b0);
+    mState->mCurrentDefinition.Reset(nullptr);
+    if (mState->mTraceDefinitions) mState->mOutput->SetRZCharStr(kTraceEndDef);
 }
-
-namespace {
-
-// A variable scope of the parser state (the root at state+0x78): two hash tables of the CommandTable kind, the
-// variables (the node list's sentinel at +4) and the child scopes (sentinel at +0x24). A node: next, prev, the name's
-// characters and length (+8, +0xc), then the value: a std::string for a variable, the child scope for a scope.
-struct ScopeNode {
-    ScopeNode *next;
-    ScopeNode *prev;
-    const char *name;
-    uint32_t nameLength;
-};
-inline ScopeNode *VariablesHead(void *scope) { return *reinterpret_cast<ScopeNode **>(static_cast<char *>(scope) + 4); }
-inline ScopeNode *ChildrenHead(void *scope) { return *reinterpret_cast<ScopeNode **>(static_cast<char *>(scope) + 0x24); }
-inline const std::string &VariableValue(const ScopeNode *node)
-{
-    return *reinterpret_cast<const std::string *>(reinterpret_cast<const char *>(node) + 0x10);
-}
-inline void *ChildScope(const ScopeNode *node) { return *reinterpret_cast<void *const *>(reinterpret_cast<const char *>(node) + 0x10); }
-
-using ArgsHasOptionFn = uint8_t(__thiscall *)(void *, const char *); // slot 1, +4 (al)
-
-} // namespace
-
-namespace {
-
-// The state's stack of running definitions (+0x11c: a std::vector of PendingCall, cBaseParser.h): the definition
-// (held) and the arguments it was created with.
-inline PendingCallVector &Frames(void *state) { return *reinterpret_cast<PendingCallVector *>(static_cast<char *>(state) + 0x11c); }
-
-// A definition's recorded lines: a vector of (line number, depth) pairs at +0x5c / +0x60, one per line of the body
-// (NUL-separated texts at +0x50); its file name at +0x6c (a std::string) and its first line number at +0x84 (0: not
-// from a file).
-struct DefinitionLine {
-    int32_t number;
-    int32_t depth;
-};
-inline DefinitionLine *LinesBegin(void *definition) { return *reinterpret_cast<DefinitionLine **>(static_cast<char *>(definition) + 0x5c); }
-inline DefinitionLine *LinesEnd(void *definition) { return *reinterpret_cast<DefinitionLine **>(static_cast<char *>(definition) + 0x60); }
-inline std::string &DefinitionFile(void *definition) { return *reinterpret_cast<std::string *>(static_cast<char *>(definition) + 0x6c); }
-inline int32_t DefinitionFirstLine(void *definition) { return *reinterpret_cast<int32_t *>(static_cast<char *>(definition) + 0x84); }
-
-// The state's current file name (a std::string at +0xc8) and line number (+0xe0), the line the last command set
-// (+0xe4, negative: none) and the meta-command stack (pointers at +0xf8 / +0xfc).
-inline std::string &CurrentFile(void *state) { return *reinterpret_cast<std::string *>(static_cast<char *>(state) + 0xc8); }
-inline int32_t &CurrentLine(void *state) { return *reinterpret_cast<int32_t *>(static_cast<char *>(state) + 0xe0); }
-inline int32_t LastSetLine(void *state) { return *reinterpret_cast<int32_t *>(static_cast<char *>(state) + 0xe4); }
-inline uint32_t MetaDepth(void *state)
-{
-    char *s = static_cast<char *>(state);
-    return static_cast<uint32_t>(*reinterpret_cast<int32_t *>(s + 0xfc) - *reinterpret_cast<int32_t *>(s + 0xf8)) >> 2;
-}
-inline int32_t ConditionDepth(void *state)
-{
-    char *s = static_cast<char *>(state);
-    return (*reinterpret_cast<int32_t *>(s + 0x114) - *reinterpret_cast<int32_t *>(s + 0x110)) >> 3;
-}
-inline bool TraceCommands(void *state) { return static_cast<uint8_t *>(state)[0xee] != 0; }
-
-using OutputIntFn = void(__thiscall *)(void *, int32_t); // output object slot 9, +0x24
-using ErrorTextFn = const char *(__thiscall *)(const void *); // cError slot 0
-
-} // namespace
 
 void cCreateCommand::Execute(cIArguments *args)
 {
     // create name "arguments": runs a definition's lines with its parameters bound to the arguments, in a frame of the
-    // state's definition stack. Errors from the lines come back as one error naming the definition and the line.
-    ArgsPrepare(args);
-    const char *const *a = ArgsGet(args, 2);
+    // parser's definition stack. Errors from the lines come back as one error naming the definition and the line.
+    args->CheckSwitchesUsed();
+    const char *const *a = args->PositionalExactly(2);
     const char *name = a[0];
-    DefinitionPointers found = FindDefinitions(DefinitionsBegin(mState), DefinitionsEnd(mState), a, name + std::strlen(name), name);
-    ThrowUnless(found.first != found.last, ts2_rva_e7e8a4, name);
-    if (TraceCommands(mState)) {
-        void *output = StateOutput(mState);
+    DefinitionRange found = FindDefinitions(mState, a, name);
+    ThrowUnless(found.first != found.last, kUnknownDefinition, name);
+    if (mState->mTraceInstantiations) {
+        cIGZOStream *output = mState->mOutput;
         const char *text0 = a[0], *text1 = a[1];
-        Write(output, VirtualCall<ArgsTextFn, 4>(args, 0u));
-        Write(output, ts2_rva_da4ca4);
-        Write(output, text0);
-        Write(output, ts2_rva_db12b4);
-        Write(output, text1);
-        Write(output, ts2_rva_db12b0);
-        Write(output, kNewlineString);
+        output->SetRZCharStr(args->Argument(0));
+        output->SetRZCharStr(kSpace);
+        output->SetRZCharStr(text0);
+        output->SetRZCharStr(kOpenParen);
+        output->SetRZCharStr(text1);
+        output->SetRZCharStr(kCloseParen);
+        output->SetRZCharStr(kNewlineString);
     }
-    uint32_t metaDepth = MetaDepth(mState);
-    int32_t conditionDepth = ConditionDepth(mState);
+    size_t metaDepth = mState->mMetaBlocks.size();
+    int32_t conditionDepth = static_cast<int32_t>(mState->mConditions.size());
+    PendingCallVector &frames = mState->mPendingCalls;
     {
         PendingCall frame; // no definition, empty arguments
-        Frames(mState).push_back(frame);
+        frames.push_back(frame);
     }
-    // The new frame holds the definition (a held pointer's assignment: the new one referenced, then the old dropped).
-    void **top = &Frames(mState).back().held.definition;
-    if (found.first != top) {
-        void *definition = *found.first, *old = *top;
-        if (definition != old) {
-            if (definition) DefinitionAddRef(definition);
-            *top = definition;
-            if (old) DefinitionRelease(old);
-        }
-    }
-    cArguments *frameArguments = &Frames(mState).back().arguments;
-    frameArguments->Parse(a[1], 0, 1);
-    void *definition = *found.first;
-    frameArguments = &Frames(mState).back().arguments;
-    int32_t parameters = VirtualCall<ArgsCountFn, 7>(DefinitionParameters(definition));
-    if (parameters != frameArguments->Count()) {
-        Frames(mState).pop_back();
-        ThrowFormatted(kWrongNumberOfArguments);
+    frames.back().held = *found.first;
+    // ORIGINAL-BUG: the arguments are parsed outside the try below, so a parse error leaves the new frame on the stack
+    // (the parser then counts as inside a definition until it is reset); and when a line throws, the handler does not
+    // put back the file name and line the definition's lines set. Both as the original (0xaffe10; catch at 0xb00346).
+    frames.back().arguments.Parse(a[1], 0, 1);
+    cMacroDefinition *definition = found.first->Get();
+    int32_t parameters = Parameters(definition)->Count();
+    if (parameters != frames.back().arguments.Count()) {
+        frames.pop_back();
+        throw cError(kWrongNumberOfArguments);
     }
     int32_t lineNumber = 0, relativeLine = 0;
     std::string line;
     try {
-        const char *text = DefinitionBody(definition).data();
-        std::string savedFile(CurrentFile(mState));
-        int32_t savedLine = CurrentLine(mState);
-        if (DefinitionFirstLine(definition) != 0 && &CurrentFile(mState) != &DefinitionFile(definition))
-            CurrentFile(mState).assign(DefinitionFile(definition));
-        for (DefinitionLine *entry = LinesBegin(definition); entry != LinesEnd(definition); ++entry) {
+        const char *text = definition->mBody.data();
+        std::string savedFile(mState->mFileName);
+        uint32_t savedLine = mState->mLine;
+        if (definition->mFirstLine != 0 && &mState->mFileName != &definition->mFile) mState->mFileName.assign(definition->mFile);
+        for (MacroLine *entry = definition->mLines.data(); entry != definition->mLines.data() + definition->mLines.size(); ++entry) {
             lineNumber = entry->number;
-            relativeLine = lineNumber - DefinitionFirstLine(definition);
-            int32_t depth = ConditionDepth(mState) - conditionDepth;
+            relativeLine = lineNumber - definition->mFirstLine;
+            int32_t depth = static_cast<int32_t>(mState->mConditions.size()) - conditionDepth;
             size_t length = std::strlen(text);
             const char *next = text + length;
             // A line runs when the text around it is being run, or when it is a conditional of a nesting level below
             // the one the definition was recorded at (so that the conditionals stay balanced).
-            if (Conditions(mState).back().active != 0 || entry->depth < depth) {
+            if (mState->mConditions.back().active != 0 || entry->depth < depth) {
                 line.assign(text, length);
-                cMacroParser::Of(mState)->ExpandParameters(&line); // 0xb06920 (ours, gz/MacroDefinition.cpp)
-                if (TraceCommands(mState)) {
-                    void *output = StateOutput(mState);
+                mState->ExpandParameters(&line); // 0xb06920 (ours, gz/MacroDefinition.cpp)
+                if (mState->mTraceInstantiations) {
+                    cIGZOStream *output = mState->mOutput;
                     const char *expanded = line.c_str();
-                    Write(output, ts2_rva_dfd044);
-                    VirtualCall<OutputIntFn, 9>(output, relativeLine);
-                    Write(output, ts2_rva_da9e7c);
-                    Write(output, expanded);
-                    Write(output, kNewlineString);
+                    output->SetRZCharStr(kIndent);
+                    output->SetUint32(static_cast<uint32_t>(relativeLine));
+                    output->SetRZCharStr(kPathSeparator);
+                    output->SetRZCharStr(expanded);
+                    output->SetRZCharStr(kNewlineString);
                 }
-                if (DefinitionFirstLine(definition) != 0) CurrentLine(mState) = lineNumber;
-                VirtualCall<ParserTextFn, 15>(mParser, line.c_str());
-                int32_t set = LastSetLine(mState);
+                if (definition->mFirstLine != 0) mState->mLine = static_cast<uint32_t>(lineNumber);
+                mParser->RunLine(line.c_str());
+                int32_t set = static_cast<int32_t>(mState->mCommandDepth);
                 if (set >= 0) set -= conditionDepth;
-                if (entry->depth == -1000 || set >= 0) entry->depth = set;
+                if (entry->depth == MacroLine::kNotRun || set >= 0) entry->depth = set;
             }
             text = next + 1;
         }
-        if (&CurrentFile(mState) != &savedFile) CurrentFile(mState).assign(savedFile);
-        CurrentLine(mState) = savedLine;
-        if (MetaDepth(mState) != metaDepth) ThrowFormatted(ts2_rva_e7e8c0);
+        if (&mState->mFileName != &savedFile) mState->mFileName.assign(savedFile);
+        mState->mLine = savedLine;
+        if (mState->mMetaBlocks.size() != metaDepth) throw cError(kUnbalancedDefinition);
     } catch (cError &error) {
         // (The original also builds a cRZString of the message and searches it for a text, with the result unused.)
-        if (!Frames(mState).empty()) Frames(mState).pop_back();
-        const char *message = VirtualCall<ErrorTextFn, 0>(&error);
-        if (DefinitionFirstLine(definition) == 0)
-            ThrowFormatted(ts2_rva_e7e954, message, a[0], relativeLine);
-        ThrowFormatted(ts2_rva_e7e924, DefinitionFile(definition).c_str(), lineNumber, message, a[0], relativeLine);
+        // The definition's place is read while the frame still holds it (the original reads it after the pop, when the
+        // frame's reference may have been the last one).
+        const int32_t firstLine = definition->mFirstLine;
+        const std::string file = definition->mFile;
+        if (!frames.empty()) frames.pop_back();
+        const char *message = error.GetText();
+        if (firstLine == 0) throw cError(kDefinitionError, message, a[0], relativeLine);
+        throw cError(kDefinitionFileError, file.c_str(), lineNumber, message, a[0], relativeLine);
     }
-    if (!Frames(mState).empty()) Frames(mState).pop_back();
+    if (!frames.empty()) frames.pop_back();
 }
 
 void cDumpParserStateCommand::Execute(cIArguments *args)
 {
     // dumpparserstate [-variables] [-definitions] [-scope]: writes the parser state to the output.
-    if (VirtualCall<ArgsHasOptionFn, 1>(args, ts2_rva_e7eaf4)) {
-        // Every variable as 'path:name' = 'value', scope by scope, depth first from the root (the scopes still to visit
-        // are a stack: the last child found is visited first). The root's path is empty; a child's is its parent's, ':'
-        // and its name.
+    if (args->TakeSwitch(kVariablesSwitch)) {
+        // Every variable as 'path:name' = 'value', namespace by namespace, depth first from the global one (the
+        // namespaces still to visit are a stack: the last child found is visited first). The global namespace's path
+        // is empty; a child's is its parent's, ':' and its name.
         struct Pending {
             std::string path;
-            void *scope;
+            ParserNamespace *scope;
         };
         std::vector<Pending> pending(1);
-        pending.back().scope = static_cast<char *>(mState) + 0x78;
+        pending.back().scope = &mState->mGlobalNamespace;
         while (!pending.empty()) {
             std::string path(pending.back().path);
-            void *scope = pending.back().scope;
+            ParserNamespace *scope = pending.back().scope;
             pending.pop_back();
-            ScopeNode *head = VariablesHead(scope);
-            for (ScopeNode *node = head->next; node != head; node = node->next) {
-                std::string value(VariableValue(node));
-                std::string name(node->name, node->nameLength);
-                void *output = StateOutput(mState);
-                Write(output, ts2_rva_dddf9c);
-                Write(output, path.c_str());
-                Write(output, ts2_rva_da9e7c);
-                Write(output, name.c_str());
-                Write(output, ts2_rva_e7eb00);
-                Write(output, value.c_str());
-                Write(output, ts2_rva_dddf9c);
-                Write(output, kNewlineString);
+            VariableNode *variables = scope->mVariables.head;
+            for (VariableNode *node = variables->next; node != variables; node = node->next) {
+                std::string value(node->value);
+                std::string name(node->key, node->keyLength);
+                cIGZOStream *output = mState->mOutput;
+                output->SetRZCharStr(kQuote);
+                output->SetRZCharStr(path.c_str());
+                output->SetRZCharStr(kPathSeparator);
+                output->SetRZCharStr(name.c_str());
+                output->SetRZCharStr(kQuoteEqualsQuote);
+                output->SetRZCharStr(value.c_str());
+                output->SetRZCharStr(kQuote);
+                output->SetRZCharStr(kNewlineString);
             }
-            head = ChildrenHead(scope);
-            for (ScopeNode *node = head->next; node != head; node = node->next) {
-                std::string name(node->name, node->nameLength);
-                pending.push_back({path + ts2_rva_da9e7c + name, ChildScope(node)});
+            CommandNode *children = scope->mCommands.head;
+            for (CommandNode *node = children->next; node != children; node = node->next) {
+                std::string name(node->key, node->keyLength);
+                pending.push_back({path + kPathSeparator + name, static_cast<ParserNamespace *>(node->value)});
             }
         }
     }
-    if (VirtualCall<ArgsHasOptionFn, 1>(args, ts2_rva_e7eb08)) {
+    if (args->TakeSwitch(kDefinitionsOption)) {
         // Every definition as its name, a separator, then its parameters each after a space, and an end of line.
-        void **definition = DefinitionsBegin(mState);
-        if (definition != DefinitionsEnd(mState)) {
-            do {
-                void *output = StateOutput(mState);
-                Write(output, DefinitionName(*definition).c_str());
-                Write(output, ts2_rva_db12b4);
-                void *parameters = DefinitionParameters(*definition);
-                int32_t count = VirtualCall<ArgsCountFn, 7>(parameters);
-                for (int32_t i = 0; i < count; ++i) {
-                    void *def = *definition;
-                    output = StateOutput(mState);
-                    Write(output, ts2_rva_da4ca4);
-                    Write(output, VirtualCall<ArgsTextFn, 4>(DefinitionParameters(def), static_cast<uint32_t>(i)));
-                }
-                Write(StateOutput(mState), ts2_rva_df732c);
-                ++definition;
-            } while (definition != DefinitionsEnd(mState));
+        const std::vector<DefinitionRef> &definitions = mState->mDefinitions.mVector;
+        for (size_t i = 0; i < definitions.size(); ++i) {
+            cMacroDefinition *definition = definitions[i].Get();
+            mState->mOutput->SetRZCharStr(definition->mName.c_str());
+            mState->mOutput->SetRZCharStr(kOpenParen);
+            int32_t count = Parameters(definition)->Count();
+            for (int32_t p = 0; p < count; ++p) {
+                cIGZOStream *output = mState->mOutput;
+                output->SetRZCharStr(kSpace);
+                output->SetRZCharStr(Parameters(definition)->Argument(static_cast<uint32_t>(p)));
+            }
+            mState->mOutput->SetRZCharStr(kCloseParenNewline);
         }
     }
-    if (VirtualCall<ArgsHasOptionFn, 1>(args, ts2_rva_e7eb14)) {
-        // The current scope's path (a std::string at +0x134 of the state), quoted.
-        void *state = mState;
-        const std::string &scopePath = *reinterpret_cast<const std::string *>(static_cast<char *>(state) + 0x134);
-        const char *text = scopePath.c_str();
-        void *output = StateOutput(state);
-        Write(output, ts2_rva_dddf9c);
-        Write(output, text);
-        Write(output, ts2_rva_d9f86c);
+    if (args->TakeSwitch(kScopeOption)) {
+        // The current namespace's path, quoted.
+        const char *text = mState->mNamespacePath.c_str();
+        cIGZOStream *output = mState->mOutput;
+        output->SetRZCharStr(kQuote);
+        output->SetRZCharStr(text);
+        output->SetRZCharStr(kQuoteNewline);
     }
-    ArgsPrepare(args);
+    args->CheckSwitchesUsed();
 }
 
 } // namespace nGZCommandParser

@@ -8,9 +8,12 @@
 // must agree on the return value, the event log, the world bytes (object, records, out pointer, read
 // destination), the bytes consumed from the script and the bytes written to the sink.
 #include "difftest.h"
+#include "fuzz_helpers.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZDBSerialRecordAsIGZFile.h"
+#include "hook/tables/cGZDBSerialRecordAsIGZFileAdapters.h"
 
 #include <windows.h>
 
@@ -22,7 +25,20 @@
 namespace {
 
 using C = cGZDBSerialRecordAsIGZFile;
-using File = cGZDBSerialRecordAsIGZFile::File;
+using A = cGZDBSerialRecordAsIGZFileAdapters;
+
+// The object as the game lays it out (the tests build objects over raw memory, with the image's own tables, to run each
+// implementation on the same bytes): the primary table, the cIGZFile table, the count and the record.
+struct ObjLayout {
+    void **primaryVTable;
+    void **fileVTable;
+    uint32_t refs;
+    void *record;
+};
+static_assert(sizeof(ObjLayout) == sizeof(C), "ObjLayout is the class's layout");
+constexpr uint32_t kFileOffset = 4;    // the cIGZFile subobject
+constexpr int kSetRecordSlot = 3;      // primary slot 3, called by Release with null
+constexpr int kDeleteSlot = 6;         // primary slot 6 (deleting destructor)
 
 using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
 using RefFn = uint32_t(__thiscall *)(void *);
@@ -210,14 +226,6 @@ template <typename T> void *Fn(T f)
     return reinterpret_cast<void *>(f);
 }
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 // Vtables of the fake record (only the slots the object uses are real) and of its persist object.
 struct FakeVtables {
     void *record[57];
@@ -259,7 +267,7 @@ ObjTables MakeTables(const difftest::Context &ctx)
     std::memcpy(t.primary, ctx.image.At(C::kVTable), sizeof(t.primary));
     std::memcpy(t.file, ctx.image.At(C::kFileVTable), sizeof(t.file));
     t.primary[1] = Fn(&RecordObjAddRef);
-    t.primary[C::kDeleteSlot] = Fn(&RecordObjDelete);
+    t.primary[kDeleteSlot] = Fn(&RecordObjDelete);
     return t;
 }
 
@@ -353,11 +361,11 @@ template <typename Call> Outcome Run(const ObjTables &t, const Setup &s, Call ca
     std::memcpy(gBase + kPersistA, &persist, sizeof(persist));
     std::memcpy(gBase + kPersistB, &persist, sizeof(persist));
 
-    C obj{};
-    obj.mVTable = const_cast<void **>(t.primary);
-    obj.mFileVTable = const_cast<void **>(t.file);
-    obj.mRefCount = s.refs;
-    obj.mRecord = s.recordKind == 1 ? gBase + kRecA : (s.recordKind == 2 ? gBase + kRecB : nullptr);
+    ObjLayout obj{};
+    obj.primaryVTable = const_cast<void **>(t.primary);
+    obj.fileVTable = const_cast<void **>(t.file);
+    obj.refs = s.refs;
+    obj.record = s.recordKind == 1 ? gBase + kRecA : (s.recordKind == 2 ? gBase + kRecB : nullptr);
     std::memcpy(gBase + kObj, &obj, sizeof(obj));
 
     gEvents.clear();
@@ -456,7 +464,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_QueryInterface, 0x9adad0)
     std::mt19937 rng(0x0a1);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.primary[0] = Addr(&C::QueryInterface);
+    routed.primary[0] = Fn(&A::QueryInterface);
     auto orig = ctx.Original<QueryFn>(0x9adad0);
     const uint32_t riids[] = {1, 0xe0203645u, 0x8a32c0acu, 0, 0xffffffffu, 2, 0x8a32c0adu};
     for (int i = 0; i < kTrials; ++i) {
@@ -467,7 +475,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_QueryInterface, 0x9adad0)
             void *obj = b + kObj;
             switch (impl) {
             case Impl::Orig: return Ret(orig(obj, riid, out));
-            case Impl::Ours: return Ret(reinterpret_cast<C *>(obj)->QueryInterface(riid, out));
+            case Impl::Ours: return Ret(A::QueryInterface(reinterpret_cast<C *>(obj), nullptr, riid, out));
             case Impl::Routed: return Ret(VirtualSlot<QueryFn>(obj, 0)(obj, riid, out));
             }
             return 0;
@@ -480,8 +488,8 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Release, 0x9af990)
     std::mt19937 rng(0x0a2);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.primary[2] = Addr(&C::Release);
-    routed.primary[C::kSetRecordSlot] = Addr(&C::SetRecord);
+    routed.primary[2] = Fn(&A::Release);
+    routed.primary[kSetRecordSlot] = Fn(&A::SetRecord);
     auto orig = ctx.Original<RefFn>(0x9af990);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
@@ -489,7 +497,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Release, 0x9af990)
             void *obj = b + kObj;
             switch (impl) {
             case Impl::Orig: return orig(obj);
-            case Impl::Ours: return reinterpret_cast<C *>(obj)->Release();
+            case Impl::Ours: return A::Release(reinterpret_cast<C *>(obj), nullptr);
             case Impl::Routed: return VirtualSlot<RefFn>(obj, 2)(obj);
             }
             return 0;
@@ -502,7 +510,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SetRecord, 0x9afcd0)
     std::mt19937 rng(0x0a3);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.primary[C::kSetRecordSlot] = Addr(&C::SetRecord);
+    routed.primary[kSetRecordSlot] = Fn(&A::SetRecord);
     auto orig = ctx.Original<SetRecordFn>(0x9afcd0);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
@@ -511,11 +519,11 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SetRecord, 0x9afcd0)
         Check(ctx, "SetRecord", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
             void *obj = b + kObj;
             void *record = pick == 0 ? nullptr : (pick == 1 ? b + kRecA : (pick == 2 ? b + kRecB : nullptr));
-            if (pick == 3) record = reinterpret_cast<C *>(obj)->mRecord; // same record again (may be null)
+            if (pick == 3) record = reinterpret_cast<ObjLayout *>(obj)->record; // same record again (may be null)
             switch (impl) {
             case Impl::Orig: return Ret(orig(obj, record));
-            case Impl::Ours: return Ret(reinterpret_cast<C *>(obj)->SetRecord(record));
-            case Impl::Routed: return Ret(VirtualSlot<SetRecordFn>(obj, C::kSetRecordSlot)(obj, record));
+            case Impl::Ours: return Ret(A::SetRecord(reinterpret_cast<C *>(obj), nullptr, static_cast<cIGZPersistDBSerialRecord *>(record)));
+            case Impl::Routed: return Ret(VirtualSlot<SetRecordFn>(obj, kSetRecordSlot)(obj, record));
             }
             return 0;
         });
@@ -527,15 +535,15 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Close, 0x9a8090)
     std::mt19937 rng(0x0a5);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[5] = Addr(&File::Close);
+    routed.file[5] = Fn(&A::Close);
     auto orig = ctx.Original<BoolFn>(0x9a8090);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "Close", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return Ret(orig(file));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->Close());
+            case Impl::Ours: return Ret(A::Close(reinterpret_cast<cIGZFile *>(file), nullptr));
             case Impl::Routed: return Ret(VirtualSlot<BoolFn>(file, 5)(file));
             }
             return 0;
@@ -548,15 +556,15 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Position, 0x9ada80)
     std::mt19937 rng(0x0a6);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[6] = Addr(&File::Position);
+    routed.file[6] = Fn(&A::Position);
     auto orig = ctx.Original<IntFn>(0x9ada80);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "Position", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->Position();
+            case Impl::Ours: return A::Position(reinterpret_cast<cIGZFile *>(file), nullptr);
             case Impl::Routed: return VirtualSlot<IntFn>(file, 6)(file);
             }
             return 0;
@@ -569,15 +577,15 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Length, 0x9ad730)
     std::mt19937 rng(0x0a7);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[7] = Addr(&File::Length);
+    routed.file[7] = Fn(&A::Length);
     auto orig = ctx.Original<UintFn>(0x9ad730);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "Length", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->Length();
+            case Impl::Ours: return A::Length(reinterpret_cast<cIGZFile *>(file), nullptr);
             case Impl::Routed: return VirtualSlot<UintFn>(file, 7)(file);
             }
             return 0;
@@ -590,16 +598,16 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SetLength, 0x9b01e0)
     std::mt19937 rng(0x0a8);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[8] = Addr(&File::SetLength);
+    routed.file[8] = Fn(&A::SetLength);
     auto orig = ctx.Original<SetUintFn>(0x9b01e0);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         uint32_t length = i % 4 == 0 ? static_cast<uint32_t>(rng()) : rng() % 80;
         Check(ctx, "SetLength", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, length));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->SetLength(length));
+            case Impl::Ours: return Ret(A::SetLength(reinterpret_cast<cIGZFile *>(file), nullptr, length));
             case Impl::Routed: return Ret(VirtualSlot<SetUintFn>(file, 8)(file, length));
             }
             return 0;
@@ -612,15 +620,15 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SeekToBegin, 0x9afbe0)
     std::mt19937 rng(0x0a9);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[9] = Addr(&File::SeekToBegin);
+    routed.file[9] = Fn(&A::SeekToBegin);
     auto orig = ctx.Original<IntFn>(0x9afbe0);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "SeekToBegin", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->SeekToBegin();
+            case Impl::Ours: return A::SeekToBegin(reinterpret_cast<cIGZFile *>(file), nullptr);
             case Impl::Routed: return VirtualSlot<IntFn>(file, 9)(file);
             }
             return 0;
@@ -633,15 +641,15 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SeekToEnd, 0x9afc10)
     std::mt19937 rng(0x0aa);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[10] = Addr(&File::SeekToEnd);
+    routed.file[10] = Fn(&A::SeekToEnd);
     auto orig = ctx.Original<IntFn>(0x9afc10);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "SeekToEnd", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->SeekToEnd();
+            case Impl::Ours: return A::SeekToEnd(reinterpret_cast<cIGZFile *>(file), nullptr);
             case Impl::Routed: return VirtualSlot<IntFn>(file, 10)(file);
             }
             return 0;
@@ -654,16 +662,16 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SeekToRelativePosition, 0x9afc80)
     std::mt19937 rng(0x0ab);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[11] = Addr(&File::SeekToRelativePosition);
+    routed.file[11] = Fn(&A::SeekToRelativePosition);
     auto orig = ctx.Original<IntArgFn>(0x9afc80);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         int32_t offset = SmallInt(rng);
         Check(ctx, "SeekToRelativePosition", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file, offset);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->SeekToRelativePosition(offset);
+            case Impl::Ours: return A::SeekToRelativePosition(reinterpret_cast<cIGZFile *>(file), nullptr, offset);
             case Impl::Routed: return VirtualSlot<IntArgFn>(file, 11)(file, offset);
             }
             return 0;
@@ -676,16 +684,16 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_SeekToPosition, 0x9afc50)
     std::mt19937 rng(0x0ac);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[12] = Addr(&File::SeekToPosition);
+    routed.file[12] = Fn(&A::SeekToPosition);
     auto orig = ctx.Original<IntArgFn>(0x9afc50);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         int32_t position = SmallInt(rng);
         Check(ctx, "SeekToPosition", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file, position);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->SeekToPosition(position);
+            case Impl::Ours: return A::SeekToPosition(reinterpret_cast<cIGZFile *>(file), nullptr, position);
             case Impl::Routed: return VirtualSlot<IntArgFn>(file, 12)(file, position);
             }
             return 0;
@@ -698,7 +706,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Seek, 0x9af9c0)
     std::mt19937 rng(0x0ad);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[13] = Addr(&File::Seek);
+    routed.file[13] = Fn(&A::Seek);
     auto orig = ctx.Original<SeekOriginFn>(0x9af9c0);
     for (int i = 0; i < kTrials; ++i) {
         // Origins 0..2 are the cases; anything else falls through to -1.
@@ -706,10 +714,10 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Seek, 0x9af9c0)
         int32_t offset = SmallInt(rng);
         uint32_t origin = i % 5 == 4 ? static_cast<uint32_t>(rng()) : rng() % 4;
         Check(ctx, "Seek", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             switch (impl) {
             case Impl::Orig: return orig(file, offset, origin);
-            case Impl::Ours: return reinterpret_cast<File *>(file)->Seek(offset, origin);
+            case Impl::Ours: return A::Seek(reinterpret_cast<cIGZFile *>(file), nullptr, offset, origin);
             case Impl::Routed: return VirtualSlot<SeekOriginFn>(file, 13)(file, offset, origin);
             }
             return 0;
@@ -722,17 +730,17 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Read, 0x9ae4e0)
     std::mt19937 rng(0x0ae);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[14] = Addr(&File::Read);
+    routed.file[14] = Fn(&A::Read);
     auto orig = ctx.Original<ReadFn>(0x9ae4e0);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0x40);
         uint32_t n = rng() % 0x41;
         Check(ctx, "Read", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             void *dst = b + kDst;
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, dst, n));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->Read(dst, n));
+            case Impl::Ours: return Ret(A::Read(reinterpret_cast<cIGZFile *>(file), nullptr, dst, n));
             case Impl::Routed: return Ret(VirtualSlot<ReadFn>(file, 14)(file, dst, n));
             }
             return 0;
@@ -745,17 +753,17 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_ReadWithCount, 0x9af930)
     std::mt19937 rng(0x0af);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[15] = Addr(&File::ReadWithCount);
+    routed.file[15] = Fn(&A::ReadWithCount);
     auto orig = ctx.Original<ReadCountFn>(0x9af930);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0x40);
         Check(ctx, "ReadWithCount", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             void *dst = b + kDst;
             auto *length = reinterpret_cast<uint32_t *>(b + kLen);
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, dst, length));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->ReadWithCount(dst, *length));
+            case Impl::Ours: return Ret(A::ReadWithCount(reinterpret_cast<cIGZFile *>(file), nullptr, dst, *length));
             case Impl::Routed: return Ret(VirtualSlot<ReadCountFn>(file, 15)(file, dst, length));
             }
             return 0;
@@ -768,17 +776,17 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Write, 0x9b1180)
     std::mt19937 rng(0x0b0);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[16] = Addr(&File::Write);
+    routed.file[16] = Fn(&A::Write);
     auto orig = ctx.Original<WriteFn>(0x9b1180);
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         uint32_t n = rng() % 0x41;
         Check(ctx, "Write", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             const void *src = b + kDst;
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, src, n));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->Write(src, n));
+            case Impl::Ours: return Ret(A::Write(reinterpret_cast<cIGZFile *>(file), nullptr, src, n));
             case Impl::Routed: return Ret(VirtualSlot<WriteFn>(file, 16)(file, src, n));
             }
             return 0;
@@ -791,7 +799,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_WriteWithCount, 0x9b26b0)
     std::mt19937 rng(0x0b1);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[17] = Addr(&File::WriteWithCount);
+    routed.file[17] = Fn(&A::WriteWithCount);
     auto orig = ctx.Original<ReadCountFn>(0x9b26b0);
     int failed = 0, written = 0;
     for (int i = 0; i < kTrials; ++i) {
@@ -799,12 +807,12 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_WriteWithCount, 0x9b26b0)
         uint32_t n = rng() % 0x41;
         std::memcpy(&s.world[kLen], &n, sizeof(n));
         Check(ctx, "WriteWithCount", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             const void *src = b + kDst;
             auto *length = reinterpret_cast<uint32_t *>(b + kLen);
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, const_cast<void *>(src), length));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->WriteWithCount(src, *length));
+            case Impl::Ours: return Ret(A::WriteWithCount(reinterpret_cast<cIGZFile *>(file), nullptr, src, *length));
             case Impl::Routed: return Ret(VirtualSlot<ReadCountFn>(file, 17)(file, const_cast<void *>(src), length));
             }
             return 0;
@@ -820,18 +828,18 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_GetOpenModes, 0x9ac800)
     std::mt19937 rng(0x0b2);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.file[30] = Addr(&File::GetOpenModes);
+    routed.file[30] = Fn(&A::GetOpenModes);
     using ModesFn = bool(__thiscall *)(void *, uint32_t *, uint32_t *, uint32_t *);
     auto orig = ctx.Original<ModesFn>(0x9ac800);
     int bits[4] = {0, 0, 0, 0};
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
         Check(ctx, "GetOpenModes", plain, routed, s, [&](uint8_t *b, Impl impl) -> int64_t {
-            void *file = b + kObj + C::kFileOffset;
+            void *file = b + kObj + kFileOffset;
             auto *out = reinterpret_cast<uint32_t *>(b + kDst);
             switch (impl) {
             case Impl::Orig: return Ret(orig(file, out, out + 1, out + 2));
-            case Impl::Ours: return Ret(reinterpret_cast<File *>(file)->GetOpenModes(out, out + 1, out + 2));
+            case Impl::Ours: return Ret(A::GetOpenModes(reinterpret_cast<cIGZFile *>(file), nullptr, out, out + 1, out + 2));
             case Impl::Routed: return Ret(VirtualSlot<ModesFn>(file, 30)(file, out, out + 1, out + 2));
             }
             return 0;
@@ -847,13 +855,11 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_DeletingDestructor, 0x9a7b30)
     std::mt19937 rng(0x0b3);
     ObjTables plain = MakeTables(ctx);
     ObjTables routed = plain;
-    routed.primary[C::kDeleteSlot] = Addr(&C::DeletingDestructor);
+    routed.primary[kDeleteSlot] = Fn(&A::DeletingDestructor);
     using DtorFn = void *(__thiscall *)(void *, uint32_t);
     auto orig = ctx.Original<DtorFn>(0x9a7b30);
     // Bit 0 would free the world's buffer: the delete itself is the library's, exercised by the other bits only.
     const uint32_t flagValues[] = {0, 2, 0x100, 0xfffffffeu, 4};
-    const void *wantPrimary = ctx.image.At(C::kVTable);
-    const void *wantFile = ctx.image.At(C::kFileVTable);
     int closed = 0;
     for (int i = 0; i < kTrials; ++i) {
         Setup s = MakeSetup(rng, 0);
@@ -863,17 +869,65 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_DeletingDestructor, 0x9a7b30)
             void *ret = nullptr;
             switch (impl) {
             case Impl::Orig: ret = orig(obj, flags); break;
-            case Impl::Ours: ret = reinterpret_cast<C *>(obj)->DeletingDestructor(flags); break;
-            case Impl::Routed: ret = VirtualSlot<DtorFn>(obj, C::kDeleteSlot)(obj, flags); break;
+            case Impl::Ours: ret = A::DeletingDestructor(reinterpret_cast<C *>(obj), nullptr, flags); break;
+            case Impl::Routed: ret = VirtualSlot<DtorFn>(obj, kDeleteSlot)(obj, flags); break;
             }
-            // The result is the vtable words the destructor left (the class's own) and that it returns this.
-            const void *words[2];
-            std::memcpy(words, b + kObj, sizeof(words));
-            return (words[0] == wantPrimary ? 1 : 0) | (words[1] == wantFile ? 2 : 0) | (ret == obj ? 4 : 0);
+            // The result is that it returns this. The vtable words it leaves behind are the class's own tables (the game's
+            // original, ours a real C++ destructor's: its bases') and nothing reads them: the world compare masks them too.
+            return ret == obj ? 4 : 0;
         });
         closed += s.recordKind != 0;
     }
     if (closed < 1000) ctx.Fail("DeletingDestructor: only %d runs with a record", closed);
+}
+
+// 0x9a7620: the destructor alone; the record's database record is closed, then the record released and forgotten.
+DIFF_TEST(cGZDBSerialRecordAsIGZFile_Destructor, 0x9a7620)
+{
+    ObjTables plain = MakeTables(ctx);
+    auto orig = ctx.Original<void(__thiscall *)(void *)>(0x9a7620);
+    uint32_t with = 0, without = 0;
+    for (uint32_t seed : fuzz::Seeds(kTrials)) {
+        std::mt19937 rng(seed);
+        Setup s = MakeSetup(rng, 0);
+        Check(ctx, "Destructor", plain, plain, s, [&](uint8_t *b, Impl impl) -> int64_t {
+            if (impl == Impl::Orig) orig(b + kObj);
+            else reinterpret_cast<C *>(b + kObj)->cGZDBSerialRecordAsIGZFile::~cGZDBSerialRecordAsIGZFile();
+            return 0; // (the vtable words left behind: see the deleting destructor above)
+        });
+        ++(s.recordKind ? with : without);
+    }
+    fuzz::RequireOccurred(ctx, "a record to close", with);
+    fuzz::RequireOccurred(ctx, "no record", without);
+}
+
+// 0x9a70c0: a count of zero, and the record given is kept and counted, over whatever the block held.
+DIFF_TEST(cGZDBSerialRecordAsIGZFile_Construct, 0x9a70c0)
+{
+    ObjTables plain = MakeTables(ctx);
+    auto orig = ctx.Original<void *(__thiscall *)(void *, void *)>(0x9a70c0);
+    uint32_t with = 0, without = 0;
+    for (uint32_t seed : fuzz::Seeds(kTrials)) {
+        std::mt19937 rng(seed);
+        Setup s = MakeSetup(rng, 0);
+        const uint32_t held = static_cast<uint32_t>(rng()) | 1u;
+        Check(ctx, "Construct", plain, plain, s, [&](uint8_t *b, Impl impl) -> int64_t {
+            void *const object = b + kObj;
+            cIGZPersistDBSerialRecord *record = nullptr;
+            std::memcpy(&record, b + kObj + 0xc, sizeof(record));
+            for (size_t at = 0; at < 0x10; at += 4) std::memcpy(b + kObj + at, &held, sizeof(held));
+            const bool original = impl == Impl::Orig;
+            void *const made = original ? orig(object, record) : static_cast<void *>(::new (object) C(record));
+            const vtpair::Side side = original ? vtpair::Side::Original : vtpair::Side::Ours;
+            if (!vtpair::IsTableOf(vtpair::WordAt(object), side, C::kVTable) ||
+                !vtpair::IsTableOf(vtpair::WordAt(object, 4), side, C::kFileVTable))
+                ctx.Fail("Construct seed %u: the object's tables", seed);
+            return made == object;
+        });
+        ++(s.recordKind ? with : without);
+    }
+    fuzz::RequireOccurred(ctx, "a record given", with);
+    fuzz::RequireOccurred(ctx, "no record given", without);
 }
 
 DIFF_TEST(cGZDBSerialRecordAsIGZFile_GetPath1, 0x9ac870)
@@ -889,28 +943,34 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_GetPath1, 0x9ac870)
         *guard = 0;
     };
     reset();
+    // The string's bytes, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h).
+    auto state = [&] {
+        std::vector<uint8_t> s(path, path + 0x20);
+        vtpair::ToGameWords(s.data(), s.size());
+        return s;
+    };
     void *a;
     {
         AtexitRedirect redirect(ctx);
         a = orig(dummy + 4);
     }
-    std::vector<uint8_t> stateA(path, path + 0x20);
+    std::vector<uint8_t> stateA = state();
     int guardA = *guard;
     void *a2 = orig(dummy + 4); // the second call is the fast path
-    std::vector<uint8_t> stateA2(path, path + 0x20);
+    std::vector<uint8_t> stateA2 = state();
     reset();
-    void *b = reinterpret_cast<File *>(dummy + 4)->GetPath();
-    std::vector<uint8_t> stateB(path, path + 0x20);
+    const void *b = A::GetPath(reinterpret_cast<cIGZFile *>(dummy + 4), nullptr);
+    std::vector<uint8_t> stateB = state();
     int guardB = *guard;
-    void *b2 = reinterpret_cast<File *>(dummy + 4)->GetPath();
-    std::vector<uint8_t> stateB2(path, path + 0x20);
+    const void *b2 = A::GetPath(reinterpret_cast<cIGZFile *>(dummy + 4), nullptr);
+    std::vector<uint8_t> stateB2 = state();
     reset();
     void *vtable[33];
     std::memcpy(vtable, ctx.image.At(C::kFileVTable), sizeof(vtable));
-    vtable[25] = Addr(&File::GetPath);
+    vtable[25] = Fn(&A::GetPath);
     void *self[1] = {vtable};
     void *c = VirtualSlot<PathFn>(self, 25)(self);
-    std::vector<uint8_t> stateC(path, path + 0x20);
+    std::vector<uint8_t> stateC = state();
     ++ctx.cases;
     if (a != path || a2 != path || b != path || b2 != path || c != path) ctx.Fail("GetPath: the result is not the static string");
     if (stateA != stateB || stateA != stateC || stateA2 != stateA || stateB2 != stateB) ctx.Fail("GetPath: the string differs");
@@ -918,7 +978,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_GetPath1, 0x9ac870)
     if (gAtexitCalls != 1 || gAtexitHandler != GameAddress<void()>(0xd95310)) ctx.Fail("GetPath: the original registered %d exit handlers", gAtexitCalls);
     // Built: a later call does not rebuild the string.
     path[0x10] ^= 1;
-    reinterpret_cast<File *>(dummy + 4)->GetPath();
+    A::GetPath(reinterpret_cast<cIGZFile *>(dummy + 4), nullptr);
     ++ctx.cases;
     if (path[0x10] != (stateB[0x10] ^ 1)) ctx.Fail("GetPath: a second call rebuilt the string");
     path[0x10] ^= 1;
@@ -981,7 +1041,7 @@ DIFF_TEST(cGZDBSerialRecordAsIGZFile_Faces, 0xe5fbb0)
         check2("primary 5", s, [&](uint8_t *b, P p, P) -> int64_t { return Off(reinterpret_cast<V0>(p[5])(b + kObj)); });
         check2("primary 6", s, [&](uint8_t *b, P p, P) -> int64_t { reinterpret_cast<PV1>(p[6])(b + kObj, flags); return 0; });
         auto f = [&](const char *name, int slot, auto call) {
-            check2(name, s, [&, slot](uint8_t *b, P, P q) -> int64_t { return call(b + kObj + C::kFileOffset, q[slot], b); });
+            check2(name, s, [&, slot](uint8_t *b, P, P q) -> int64_t { return call(b + kObj + kFileOffset, q[slot], b); });
         };
         f("file 0", 0, [&](void *file, void *fn, uint8_t *b) -> int64_t {
             return word(reinterpret_cast<QueryFn>(fn)(file, riid, reinterpret_cast<void **>(b + kOut)));

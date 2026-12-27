@@ -1,7 +1,7 @@
 // Differential tests for nGZSceneGraph::cDataListItem (lane OX, src/sg/cDataListItem.*).
 //
 // Each side's items come from its own factory: the game's 0xac6d50 (new and the constructor 0xac6a80), ours Create. The
-// COM director's framework object 0x1ae18d (ours: GetDirectorFrameworkObject) is stood in for on both sides: its
+// COM director's framework object 0x1ae18d (ours: GZCOM) is stood in for on both sides: its
 // GetClassObject (slot 3) makes an item of the side being run, counted once, and logs the class and interface ids (Read,
 // ReadStream and Parse make their list children through it).
 //
@@ -191,7 +191,7 @@ struct FakeWriter {
         return 1;
     }
     SGDL_BAD(21) SGDL_BAD(22)
-    virtual uint32_t WriteRZCharStr(char *text) { Text("WriteRZCharStr", text ? text : "<null>"); return 1; } // 23
+    virtual uint32_t WriteRZCharStr(const char *text) { Text("WriteRZCharStr", text ? text : "<null>"); return 1; } // 23
     virtual uint32_t WriteGZStr(void *str) { Text("WriteGZStr", TextOf(str)); return 1; }                   // 24
 };
 
@@ -676,7 +676,7 @@ void ReleaseAll(Side &side)
 
 struct Run {
     difftest::Context &ctx;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     explicit Run(difftest::Context &c) : ctx(c) { gCtx = &c; }
     ~Run() { gLog = nullptr; }
     void Use(Side &side, bool game)

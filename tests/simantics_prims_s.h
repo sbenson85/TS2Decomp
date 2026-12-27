@@ -34,7 +34,6 @@ uint32_t ReadWord(std::mt19937 &r)
 }
 
 // The cached singleton 0x20ddfb returns: the game global 0x10cc288, pointed into the world being run.
-void *gSavedSingleton = nullptr;
 void SetSingleton(World &w)
 {
     *GameAddress<void *>(0x10cc288) = &w.fk[2];

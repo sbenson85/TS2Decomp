@@ -21,8 +21,15 @@
 namespace {
 
 using namespace svcfx;
-using nTSSG::cSceneFrame;
 using nTSSG::cSceneManager;
+
+// A frame level's image (nTSSG::cSceneFrame's layout without its counted pointer, so the test blocks stay plain bytes).
+struct cSceneFrame {
+    uint32_t mNode;
+    uint8_t mFlag;
+    uint8_t mPad[3];
+};
+static_assert(sizeof(cSceneFrame) == sizeof(nTSSG::cSceneFrame));
 
 constexpr uint32_t kObjectSize = 0x528;
 constexpr uint32_t kObjectTag = 0x5e000000;
@@ -124,8 +131,32 @@ Blob End(uint32_t result, const char *kinds = kObjectKinds)
 
 } // namespace
 
+// Slot 14 SetBlendFrames: the shared body 0x2bfcb0 (a byte stored at +0x28) on the same object.
+DIFF_TEST(sg_scene_manager_blend_frames, 0x2bfcb0)
+{
+    Fixture fixture;
+    auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x2bfcb0);
+    for (uint32_t seed = 0; seed < 100; ++seed) {
+        std::mt19937 gen(seed * 7919u + 0x2bfcb0u);
+        uint8_t start[kObjectSize];
+        Start(gen, start);
+        const bool blend = (seed & 1) != 0;
+        Blob outcome[2];
+        for (int side = 0; side < 2; ++side) {
+            Begin(start);
+            ctx.Mark(side ? "ours" : "original");
+            if (side)
+                Ours()->cSceneManager::SetBlendFrames(blend);
+            else
+                original(gObject, blend);
+            outcome[side] = End(gObject[0x28]);
+        }
+        if (!Same(ctx, outcome[0], outcome[1], "blend frames", seed)) return;
+    }
+}
+
 // 0x2bfa90 QueryInterface (ids 1, 0x69512c64, 0x69512c6d and neighbours; null out), 0x2bfac0 Release (counts 0..3,
-// high) and 0x2bff90 SetRef520 (null, the same or another object, old null or not).
+// high) and 0x2bff90 SetStatsSink (null, the same or another object, old null or not).
 DIFF_TEST(sg_scene_manager_query_release, 0x2bfa90)
 {
     Fixture fixture;
@@ -154,13 +185,13 @@ DIFF_TEST(sg_scene_manager_query_release, 0x2bfa90)
             uint32_t result = 0;
             if (which == 0) {
                 void **out = nullOut ? nullptr : reinterpret_cast<void **>(&cell);
-                result = (side == 0 ? query(gObject, iid, out) : Ours()->QueryInterface(iid, out)) ? 1 : 0;
+                result = (side == 0 ? query(gObject, iid, out) : Ours()->cSceneManager::QueryInterface(iid, out)) ? 1 : 0;
             } else if (which == 1) {
-                result = side == 0 ? release(gObject) : Ours()->Release();
+                result = side == 0 ? release(gObject) : Ours()->cSceneManager::Release();
             } else if (side == 0) {
                 setRef(gObject, object);
             } else {
-                Ours()->SetRef520(object);
+                Ours()->cSceneManager::SetStatsSink(static_cast<nTSSG::cIUnidentifiedFrameStatsSink *>(object));
             }
             outcome[side] = End(result);
             outcome[side].push_back(NormOut(cell, 0xcdcdcdcd));
@@ -200,9 +231,9 @@ DIFF_TEST(sg_scene_manager_frames, 0x2be7f0)
             for (unsigned i = 0; i < 16; ++i) gMap[i] = gBlocks[(i * 5 + seed) % 16];
             ctx.Mark(side ? "ours" : "original");
             uint32_t result;
-            if (which == 0) result = side == 0 ? last(gObject) : Ours()->LastFrame();
-            else if (which == 1) result = side == 0 ? value(gObject, frame) : Ours()->FrameValue(frame);
-            else result = side == 0 ? flag(gObject, frame) : Ours()->FrameFlag(frame);
+            if (which == 0) result = side == 0 ? last(gObject) : Ours()->cSceneManager::LastFrame();
+            else if (which == 1) result = side == 0 ? value(gObject, frame) : P(Ours()->cSceneManager::FrameNode(frame));
+            else result = side == 0 ? flag(gObject, frame) : Ours()->cSceneManager::FrameFlag(frame);
             outcome[side] = End(result);
         }
         Same(ctx, outcome[0], outcome[1], "frames", seed);
@@ -245,12 +276,12 @@ DIFF_TEST(sg_scene_manager_tick_names_samples, 0x2be6f0)
             ctx.Mark(side ? "ours" : "original");
             uint32_t result = 0;
             switch (which) {
-            case 0: result = Norm(P(side == 0 ? tick(gObject) : Ours()->Tick())); break;
-            case 1: result = P(side == 0 ? name1(gObject) : Ours()->Name1()); break;
-            case 2: result = P(side == 0 ? name10(gObject) : Ours()->Name10()); break;
+            case 0: result = Norm(P(side == 0 ? tick(gObject) : Ours()->cSceneManager::Tick())); break;
+            case 1: result = P(side == 0 ? name1(gObject) : Ours()->cSceneManager::FpsLine()); break;
+            case 2: result = P(side == 0 ? name10(gObject) : Ours()->cSceneManager::AllLines()); break;
             default:
                 if (side == 0) reset(gObject);
-                else Ours()->ResetSamples();
+                else Ours()->cSceneManager::ResetSamples();
             }
             outcome[side] = End(result, kSamplesKinds);
             for (unsigned i = 0; i < capacity; ++i) outcome[side].push_back(uint32_t(buffer[i] * 2));
@@ -261,13 +292,5 @@ DIFF_TEST(sg_scene_manager_tick_names_samples, 0x2be6f0)
     }
 }
 
-// 0x2bde20 the deleting destructor: the destructor 0x2bd900 stood in; flags 0..3 and random; 0x528 bytes freed on bit 0.
-DIFF_TEST(sg_scene_manager_deleting_destructor, 0x2bde20)
-{
-    Fixture fixture;
-    auto original = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x2bde20);
-    sgdel::Run(
-        ctx, 0x2bd900, kObjectSize, [&](void *p, uint32_t flags) { return original(p, flags); },
-        [](void *p, uint32_t flags) -> void * { return static_cast<cSceneManager *>(p)->DeletingDestructor(flags); },
-        0x2bde20u);
-}
+// 0x2bde20 the deleting destructor: with the class a real one (lane 261123j) it is the compiler's, checked with the
+// constructor and the destructor in tests/sg_scene_manager_lifecycle.cpp (sg_scene_manager_lifecycle).

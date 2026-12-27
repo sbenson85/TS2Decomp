@@ -20,10 +20,10 @@ namespace nGZSceneGraph {
 namespace game_code {
 // nGZCompGeom (0x19c080 / 0x19be70 / 0x19d0d0 / 0x19be20; thiscall on the first operand, which they update and return).
 // A rigid transform is a translation then a rotation quaternion; a frame is flags, nine matrix floats and an offset.
-cRigidTransform *ComposeRigid(cRigidTransform *self, const cRigidTransform *rhs);       // self = self then rhs
+cRigidTransform *ComposeRigid(cRigidTransform *lhs, const cRigidTransform *rhs);       // lhs = lhs then rhs
 void ComposeFrameWithRigid(AffineTransform3 *frame, const cRigidTransform *rigid);       // frame (13 words) with a rigid
 AffineTransform3 *SetFrameRotation(AffineTransform3 *frame, const float *quaternion);   // flags and matrix from a quaternion
-AffineTransform3 *ComposeFrames(AffineTransform3 *self, const AffineTransform3 *rhs);   // self = self then rhs
+AffineTransform3 *ComposeFrames(AffineTransform3 *lhs, const AffineTransform3 *rhs);   // lhs = lhs then rhs
 } // namespace game_code
 // The tree code (NodeTransformChanged when a transform or limit changes) is ours: sg/SGTreeCode.h.
 
@@ -58,7 +58,7 @@ public:
     bool IsKindOf(uint32_t iid);                                                  // 0xa3abe0
     cPersistTypeInfo *GetTypeInfo(cPersistTypeInfo *out);                        // 0xa3ac00 ("cTransformNode", 7)
     void Write(cICompositionTreeNode *outer, ifaces::cIGZPersistWriter *writer);  // 0xa3ad50
-    // 0xa3ae50: the composition part copied by the composition Impl's CloneInto (CloneCompositionInto, sg/cNodeCloneContext.h), then limit and transform into
+    // 0xa3ae50: the composition part copied by the composition Impl's CloneInto (sg/cNodeCloneContext.cpp), then limit and transform into
     // the clone's Impl (not the bounded levels' own state).
     void CloneInto(cICompositionTreeNode *source, cICompositionTreeNode *clone, cTransformNodeImpl *cloneImpl,
                    uint32_t mode, cINodeCloneContext *context);

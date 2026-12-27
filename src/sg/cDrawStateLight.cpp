@@ -46,7 +46,7 @@ cPersistTypeInfo cDrawStateLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cDrawStateLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 1;
     return info;
 }

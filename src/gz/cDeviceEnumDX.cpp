@@ -5,6 +5,7 @@
 #include <d3d9.h>
 
 #include <cstring>
+#include <iterator>
 #include <new>
 
 #include "game/game.h"
@@ -13,20 +14,22 @@
 #include "game/vtable.h"
 #include "gz/GraphicServices.h"
 #include "gz/cDeviceDX.h"
+#include "gz/cDisplayMonitorW32.h"
+#include "gz/cGraphicSystemDX.h"
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cGZAny.h"
 #include "gz/cIGZString.h"
 #include "gz/cSurfaceCopy.h"
 #include "ifaces/cIGZCOM.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZOStream.h"
-#include "ifaces/cIPixelFormatsManager.h"
 #include "rz/MiscHelpersA.h" // LogD3DError
 #include "rz/RZAutoRef.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFixedAllocator.h"
 #include "rz/RZTextConvert.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZString.h"
 
 namespace nGZGraphic4 {
@@ -88,9 +91,7 @@ constexpr uint32_t kLineMultisample = 0x433;
 
 void Report(HRESULT hr, uint32_t line)
 {
-    LogD3DError(static_cast<uint32_t>(hr),
-                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9f810)),
-                line);
+    LogD3DError(hr, ts2_rva_d9f810, line);
 }
 
 // A result the original reports only when it is a failure other than D3DERR_NOTAVAILABLE.
@@ -99,48 +100,31 @@ void ReportUnexpected(HRESULT hr, uint32_t line)
     if (hr != 0 && hr != kNotAvailable && hr < 0) Report(hr, line);
 }
 
-// A framework service held for a scope (released through 0x1466e0's guarded release).
-class HeldService {
-public:
-    HeldService(uint32_t id, uint32_t iid)
-    {
-        mRef.mObject = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &mRef.mObject);
-    }
-    ~HeldService() { mRef.ReleaseObject(); }
-    // The graphic service, through HoldGraphicService (0x1773b0).
-    HeldService() { HoldGraphicService(&mRef.mObject, nullptr); }
-    HeldService(const HeldService &) = delete;
-    HeldService &operator=(const HeldService &) = delete;
-    void *Get() const { return mRef.mObject; }
-
-private:
-    RZAutoRef mRef;
-};
-
 // The IDirect3D9 for a device type: the graphic service held only for the question (not checked for null).
 IDirect3D9 *Direct3DFor(uint32_t deviceType)
 {
-    HeldService graphics;
-    return RawSlot<25, IDirect3D9 *>(graphics.Get(), deviceType);
+    const cGraphicServiceHolder graphics;
+    return graphics.Get()->GetDirect3D(deviceType);
 }
 
 // 0x18acd0 (game code): the pixel formats manager (cached).
-void *FormatsManager() { return GetPixelFormatsManagerCached(); }
+cIPixelFormatsManager *FormatsManager() { return static_cast<cIPixelFormatsManager *>(GetPixelFormatsManagerCached()); }
 
 // The manager's slot 5: its "unknown" format, which the "for the display" slots pass for the desktop's format.
-cIPixelFormat *DesktopFormat() { return RawSlot<5, cIPixelFormat *>(FormatsManager()); }
+cIPixelFormat *DesktopFormat() { return FormatsManager()->GetUnknownFormat(); }
+
+// The aspect of the owner's display monitor (a cDisplayMonitorW32, the one class cDeviceDX::Init makes).
+float MonitorAspect(cIDeviceDX *owner) { return static_cast<cDisplayMonitorW32 *>(owner->GetDisplayMonitor())->GetAspect(); }
 
 cIPixelFormat *FormatFor(uint32_t d3dFormat)
 {
-    return static_cast<cIPixelFormat *>(As<ifaces::cIPixelFormatsManager>(FormatsManager())->GetFormat(d3dFormat));
+    return FormatsManager()->GetFormat(d3dFormat);
 }
 
 cIPixelFormatIterator *NewFormatIterator()
 {
     cIPixelFormatIterator *iterator = nullptr;
-    As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(kFormatIteratorClass, kFormatIteratorIid,
+    GZCOM()->GetClassObject(kFormatIteratorClass, kFormatIteratorIid,
                                                                        &iterator);
     return iterator;
 }
@@ -190,7 +174,7 @@ float ModeAspect(uint32_t width, uint32_t height, float monitorAspect)
 // The usage table's pair for a usage index. ORIGINAL-BUG: not bounds checked (an index past 10 reads the next table).
 void UsagePair(uint32_t usage, DWORD *d3dUsage, D3DRESOURCETYPE *type)
 {
-    const uint32_t *const pair = ts2_rva_d9f4b0[0] + usage * 2;
+    const uint32_t *const pair = ts2_rva_d9f4b0[usage];
     *d3dUsage = pair[0];
     *type = static_cast<D3DRESOURCETYPE>(pair[1]);
 }
@@ -216,9 +200,9 @@ int32_t StretchClass(uint32_t kind, uint32_t fallback)
 // power-of-two flags made consistent.
 void cDeviceEnumDX::ClampCaps(D3DCAPS9 *caps, bool noVertexShaders, bool noProjection)
 {
-    const uint8_t *const bytes = reinterpret_cast<const uint8_t *>(caps);
-    if (noVertexShaders && bytes[offsetof(D3DCAPS9, VertexShaderVersion) + 1] >= 1 &&
-        bytes[offsetof(D3DCAPS9, PixelShaderVersion) + 1] == 0) {
+    // The shader versions' major numbers (bits 8..15 of D3DVS_VERSION / D3DPS_VERSION).
+    if (noVertexShaders && D3DSHADER_VERSION_MAJOR(caps->VertexShaderVersion) >= 1 &&
+        D3DSHADER_VERSION_MAJOR(caps->PixelShaderVersion) == 0) {
         caps->VertexShaderVersion = 0;
         caps->MaxVertexShaderConst = 0;
         caps->VS20Caps.Caps = 0;
@@ -270,7 +254,7 @@ cDisplayModeIterator::~cDisplayModeIterator()
 void *cDisplayModeIterator::operator new(size_t size)
 {
     if (size != kSize) return ::operator new(size);
-    return reinterpret_cast<RZFixedAllocatorBase *>(&Pool())->Alloc();
+    return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); // called directly, as the original does
 }
 
 void cDisplayModeIterator::operator delete(void *block, size_t size)
@@ -279,7 +263,7 @@ void cDisplayModeIterator::operator delete(void *block, size_t size)
         ::operator delete(block);
         return;
     }
-    reinterpret_cast<RZFastFixed0x10 *>(&Pool())->Free(block);
+    Pool().rz::cRZFastFixedAllocator2<kSize>::Free(block);
 }
 
 bool cDisplayModeIterator::QueryInterface(uint32_t riid, void **ppvObj)
@@ -382,7 +366,7 @@ uint32_t cDeviceEnumDX::Uint32Property(const char *key, uint32_t fallback)
 
 uint32_t cDeviceEnumDX::Refresh(IDirect3DDevice9 *device, uint32_t flags)
 {
-    HeldService graphics(kGraphicServiceId, kGraphicServiceIid);
+    const cGraphicServiceHolder graphics;
     mDevice = device;
     mHardwareCapsValid = 0;
     mSoftwareCapsValid = 0;
@@ -390,14 +374,14 @@ uint32_t cDeviceEnumDX::Refresh(IDirect3DDevice9 *device, uint32_t flags)
     const uint8_t forceSoftware = BoolProperty("forceSoftwareDevice", 0);
     uint32_t type = ((flags & kFlagSoftwareDevice) || forceSoftware) ? D3DDEVTYPE_SW : D3DDEVTYPE_HAL;
     if (flags & kFlagReferenceDevice) type = D3DDEVTYPE_REF;
-    if (!RawSlot<26, bool>(graphics.Get(), type)) type = D3DDEVTYPE_HAL;
+    if (!graphics.Get()->HasDirect3D(type)) type = D3DDEVTYPE_HAL;
     if (type != mDeviceType) mModes.clear();
     mDeviceType = type;
 
     IDirect3D9 *const direct3d = Direct3DFor(mDeviceType);
 
     if (mModes.empty()) {
-        const float monitorAspect = RawSlot<6, float>(mOwner->GetDisplayMonitor());
+        const float monitorAspect = MonitorAspect(mOwner);
         const uint32_t *const formats = ts2_rva_d9f508;
         for (uint32_t f = 0; f < kModeFormatCount; ++f) {
             const int32_t count = static_cast<int32_t>(direct3d->GetAdapterModeCount(mAdapter, static_cast<D3DFORMAT>(formats[f])));
@@ -573,7 +557,6 @@ uint32_t cDeviceEnumDX::Refresh(IDirect3DDevice9 *device, uint32_t flags)
     }
 
     std::memset(mFeatures, 0, sizeof(mFeatures));
-    std::memset(&mMinTextureDimension, 0, sizeof(mMinTextureDimension));
     mFeatures[0] = BoolProperty("queriesOK", 0);
     mFeatures[1] = BoolProperty("skipValidateDevice", 0);
     mFeatures[2] = BoolProperty("enableDriverMemoryManager", 1);
@@ -588,7 +571,7 @@ uint32_t cDeviceEnumDX::Refresh(IDirect3DDevice9 *device, uint32_t flags)
     else
         mEnumerateMultisampleLevels = mDeviceType == D3DDEVTYPE_REF;
     mDisableTextureProjection = BoolProperty("disableTextureProjection", 0);
-    mMinTextureDimension = Uint32Property("minTextureDimensionForBalance", 0x40);
+    mMinTextureDimension = Uint32Property("minTextureDimensionForBalance", 64);
     return type;
 }
 
@@ -609,16 +592,10 @@ void cDeviceEnumDX::DumpInfo(cIGZUnknown *stream)
     out->SetRZCharStr(".");
     out->SetUint16(LOWORD(mIdentifier.DriverVersion.LowPart));
     out->SetRZCharStr("\n");
-    struct Text {
-        cRZString s;
-        Text() { s.Construct(); }
-        ~Text() { s.Destruct(); }
-        Text(const Text &) = delete;
-        Text &operator=(const Text &) = delete;
-    } ids;
-    ids.s.Sprintf("VendorId: 0x%04x\nDeviceId: 0x%04x\nSubSysId: 0x%08x\nRevision: 0x%04x\n", mIdentifier.VendorId,
-                  mIdentifier.DeviceId, mIdentifier.SubSysId, mIdentifier.Revision);
-    out->SetRZCharStr(ids.s.Data());
+    cRZString ids;
+    ids.Sprintf("VendorId: 0x%04x\nDeviceId: 0x%04x\nSubSysId: 0x%08x\nRevision: 0x%04x\n", mIdentifier.VendorId,
+                mIdentifier.DeviceId, mIdentifier.SubSysId, mIdentifier.Revision);
+    out->SetRZCharStr(ids.Data());
     out->SetRZCharStr("WHQL cert: ");
     const DWORD whql = mIdentifier.WHQLLevel;
     if (whql == 0) {
@@ -656,9 +633,9 @@ uint32_t cDeviceEnumDX::Release()
     return 0;
 }
 
-cIGZUnknown *cDeviceEnumDX::GetDevice() { return reinterpret_cast<cIGZUnknown *>(mOwner); }
+cIGZUnknown *cDeviceEnumDX::GetDevice() { return mOwner; }
 
-cIGZUnknown *cDeviceEnumDX::GetDeviceDX() { return reinterpret_cast<cIGZUnknown *>(mOwner); }
+cIGZUnknown *cDeviceEnumDX::GetDeviceDX() { return mOwner; }
 
 void cDeviceEnumDX::GetDescription(cIGZString *api, cIGZString *apiVersion, cIGZString *driver,
                                    cIGZString *driverVersion, cIGZString *description, cIGZString *ids)
@@ -679,8 +656,8 @@ void cDeviceEnumDX::GetDescription(cIGZString *api, cIGZString *apiVersion, cIGZ
         char *const narrow = narrowStore + 1;
         ImportSlot<int(WINAPI *)(REFGUID, LPOLESTR, int), &ts2_rva_d9a6d8>()(mIdentifier.DeviceIdentifier, wide, 0x50);
         uint32_t length = 0x50;
-        RZText::Convert(wide, 0xa0, 16, narrow, &length, -2);
-        narrow[std::strlen(narrow) - 1] = 0;
+        RZText::Convert(wide, std::size(wide), 16, narrow, &length, -2);
+        narrowStore[std::strlen(narrow)] = 0; // narrow[length - 1], or the spare byte before it when empty
         driverVersion->Sprintf("%d.%d.%d.%d, GUID: %s", product, version, subVersion, build, narrow + 1);
     }
     if (description) description->FromChar(mIdentifier.Description);
@@ -700,7 +677,7 @@ cDisplayMode cDeviceEnumDX::GetAdapterDisplayMode()
         const HRESULT hr = direct3d->GetAdapterDisplayMode(mAdapter, &mode);
         if (hr < 0) Report(hr, kLineAdapterDisplayMode);
     }
-    const float aspect = ModeAspect(mode.Width, mode.Height, RawSlot<6, float>(mOwner->GetDisplayMonitor()));
+    const float aspect = ModeAspect(mode.Width, mode.Height, MonitorAspect(mOwner));
     cIPixelFormat *const format = FormatFor(mode.Format);
     DesktopFormat(); // asked and dropped
     return cDisplayMode{mode.Width, mode.Height, aspect, mode.RefreshRate, format};
@@ -754,7 +731,7 @@ cPixelFormatRange cDeviceEnumDX::GetColorFormats(uint32_t usage, cIPixelFormat *
     cIPixelFormatIterator *const iterator = NewFormatIterator();
     iterator->SetFilter(iid);
     cPixelFormatRange candidates;
-    RawSlot<3, cPixelFormatRange *>(FormatsManager(), &candidates, iid);
+    FormatsManager()->CreateIterator(&candidates, iid);
     while (!candidates.mCurrent->IsEqual(candidates.mEnd)) {
         if (IsColorFormatSupported(candidates.mCurrent->Get(), usage, displayFormat))
             iterator->Insert(candidates.mCurrent->Get());
@@ -827,7 +804,7 @@ cPixelFormatRange cDeviceEnumDX::GetDepthFormats(uint32_t usage, cIPixelFormat *
     cIPixelFormatIterator *const iterator = NewFormatIterator();
     iterator->SetFilter(kDepthStencilFormatIid);
     cPixelFormatRange candidates;
-    RawSlot<3, cPixelFormatRange *>(FormatsManager(), &candidates, kDepthStencilFormatIid);
+    FormatsManager()->CreateIterator(&candidates, kDepthStencilFormatIid);
     while (!candidates.mCurrent->IsEqual(candidates.mEnd)) {
         if (IsDepthFormatSupported(candidates.mCurrent->Get(), usage, displayFormat, color))
             iterator->Insert(candidates.mCurrent->Get());
@@ -899,12 +876,16 @@ int32_t cDeviceEnumDX::GetMultisampleQualities(uint32_t type, cIPixelFormat *dis
     return -1;
 }
 
-void **__fastcall HoldGraphicService(void **holder, void *)
+cGraphicServiceHolder::cGraphicServiceHolder()
 {
-    *holder = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, holder);
-    return holder;
+    mRef.mObject = nullptr;
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &mRef.mObject);
+}
+
+cGraphicServiceHolder *__fastcall cGraphicServiceHolderAdapters::Construct(cGraphicServiceHolder *holder, void *)
+{
+    return new (holder) cGraphicServiceHolder;
 }
 
 bool cDeviceEnumDX::CanStretchRect(uint32_t srcKind, const cSurfaceExtent *srcSize, const RECT *srcRect,
@@ -944,8 +925,7 @@ bool cDeviceEnumDX::CanStretchRect(uint32_t srcKind, const cSurfaceExtent *srcSi
     if (srcClass < 0) return false;
     const int32_t dstClass = StretchClass(dstKind, dstKind);
     if (dstClass < 0) return false;
-    const uint8_t *const table = ts2_rva_d9f964[0][0] + (fromTextures ? 0x20 : 0) + (stretching ? 0x10 : 0);
-    return table[srcClass * 4 + dstClass] != 0;
+    return ts2_rva_d9f964[2 * fromTextures + stretching][srcClass][dstClass] != 0;
 }
 
 uint8_t cDeviceEnumDX::HasProcessingCap(uint32_t index) { return mProcessingCaps[index]; }
@@ -967,7 +947,21 @@ const D3DCAPS9 *cDeviceEnumDX::GetCurrentCaps()
 
 uint8_t cDeviceEnumDX::HasFeature(uint32_t index) { return mFeatures[index]; }
 
-uint32_t cDeviceEnumDX::GetSetting(uint32_t index) { return (&mMinTextureDimension)[index]; }
+uint32_t cDeviceEnumDX::GetSetting(uint32_t index)
+{
+    // The game asks only for setting 0, the minimum texture dimension (cDeviceResourceManagerDX). The original reads the
+    // dwords from +0x778 on, so 1 is the four flag bytes after it (low byte first) and 2 the texture-projection flag and
+    // the padding after it; ours builds those from the fields (the padding as zero).
+    switch (index) {
+    case 0: return mMinTextureDimension;
+    case 1:
+        return static_cast<uint32_t>(mForceSoftwareVertexProcessing) | static_cast<uint32_t>(mStreamOffsetCap) << 8 |
+               static_cast<uint32_t>(mWindowedFormatConversion) << 16 |
+               static_cast<uint32_t>(mEnumerateMultisampleLevels) << 24;
+    case 2: return mDisableTextureProjection;
+    default: return 0; // past the object
+    }
+}
 
 D3DADAPTER_IDENTIFIER9 cDeviceEnumDX::GetAdapterIdentifier() { return mIdentifier; }
 

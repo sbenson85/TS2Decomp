@@ -1,5 +1,5 @@
 // Differential tests for cTSNeighborhood's last game-code slots (lane EG): GetSyncTableCount (slot 31, 0x475330, a jmp to
-// 0x4b8fd0), RunLotResetCommands (slot 17, 0x479cd0). Fixture: tests/ts_services_fixture.h.
+// 0x4b8fd0), RunLotResetCommands (slot 17, 0x479cd0), and of HighlightLot (0x472e10, lane 261216t). Fixture: tests/ts_services_fixture.h.
 #include "ts_services_fixture.h"
 
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
@@ -52,11 +52,11 @@ DIFF_TEST(NeighborhoodDebug_GetSyncTableCount, 0x475330)
         ctx.Fail("count: original %u ours %u", original, ours);
 }
 
+// The command text is the game's own: its cell (0x1011d18) has this one reader and nothing writes it, so ours is a constant.
 DIFF_TEST(NeighborhoodDebug_RunLotResetCommands, 0x479cd0)
 {
     using Fn = void(__thiscall *)(Nb *, void *, void *, void *);
     unsigned ok = 0;
-    const char *texts[] = {"reset lot", "", "a command text longer than fifteen characters", "0123456789abcde"};
     for (uint32_t seed = 0; seed < 64; ++seed) {
         for (int route = 0; route < 2; ++route) {
             nbshape::gRoute = nbshape::Route(route);
@@ -65,8 +65,6 @@ DIFF_TEST(NeighborhoodDebug_RunLotResetCommands, 0x479cd0)
                 ResetAll();
                 std::mt19937 rng(seed * 7919u + 3);
                 Globals g;
-                const char *text = texts[seed % 4];
-                g.Set(0x1011d18, text);
                 g.SetWord(0x10daa30, rng());
                 alignas(8) uint8_t bytes[sizeof(Nb)] = {};
                 Nb *nb = reinterpret_cast<Nb *>(bytes);
@@ -96,8 +94,8 @@ DIFF_TEST(NeighborhoodDebug_RunLotResetCommands, 0x479cd0)
 
 // ================= DebugDrawFamilyArches (slot 66, 0x479de0) =================
 //
-// Fakes: 0 the SG system (cache 0x10cc458; slot 60 the debug draw, slot 40 the render id registry = none, so the original
-// HighlightLot 0x472e10 both sides call stops after the lot's bounds), 1 the debug draw, 2 the app singleton, 3 the terrain,
+// Fakes: 0 the SG system (cache 0x10cc458; slot 60 the debug draw, slot 40 the drawn terrain, missing in half
+// of the worlds: HighlightLot 0x472e10 then stops after the lot's bounds), 1 the debug draw, 2 the app singleton, 3 the terrain,
 // 4 the family manager, 5 the neighbour manager, 6 the family drawn, 8..13 families, 14..19 lots. The neighbourhood is built by
 // Construct and carries a copy of the game's vtable with slots 57 (GetLot) and 67 (UnregisterRenderIds) recording.
 namespace {
@@ -136,7 +134,7 @@ void __fastcall ArchDraw(Obj *, void *, const float *from, float x, float y, flo
     Ev(Bits(x));
     Ev(Bits(y));
     Ev(Bits(z));
-    Ev(P(material));
+    Ev(Hash(material, std::strlen(material)));
     Ev(Bits(width));
     Ev(segments);
     Ev(arg7);
@@ -160,7 +158,7 @@ uint32_t FamilyById(Obj *self, uint32_t *a)
     const uint32_t index = (a[0] & 0xffff) % 8; // 6 / 7: no family
     return (self->value[2] >> index) & 1 && index < kFamilyCount ? P(&F(kFamiliesFirst + index)) : 0;
 }
-// The render id registry's slot 11 (&bounds, 0, text, lot): the highlight text by content; answers a new render id.
+// The drawn terrain's AddLotTerrain (&bounds, height offset, material, lot): the material by content; answers a new key.
 uint32_t RegisterHighlight(Obj *self, uint32_t *a)
 {
     const auto *text = reinterpret_cast<const cRZString *>(uintptr_t(a[2]));
@@ -204,7 +202,7 @@ DIFF_TEST(NeighborhoodDebug_DebugDrawFamilyArches, 0x479de0)
                 const uint32_t shape = rng();
                 g.Set(0x10cc458, &F(0));
                 F(0).Set(60, 0, (shape % 16 == 0) ? nullptr : static_cast<void *>(&F(1)));
-                F(0).Set(40, 0, (shape & 0x10) ? static_cast<void *>(&F(20)) : nullptr); // the render id registry
+                F(0).Set(40, 0, (shape & 0x10) ? static_cast<void *>(&F(20)) : nullptr); // the drawn terrain
                 F(20).Set(11, "p-pd", 0, RegisterHighlight);
                 F(20).Set(12, 1);
                 F(1).Set(6, 0);
@@ -256,4 +254,63 @@ DIFF_TEST(NeighborhoodDebug_DebugDrawFamilyArches, 0x479de0)
         nbshape::gRoute = nbshape::kVTableRoute;
     }
     std::printf("  DebugDrawFamilyArches: %u worlds ok\n", ok);
+}
+
+// ================= HighlightLot (0x472e10) =================
+//
+// The fakes above: 0 the SG system, 14..19 the lots, 20 the drawn terrain. Several calls on one neighbourhood, so lots
+// are highlighted again (the old id is unregistered first) and by different materials, while the SG system and the registry
+// come and go.
+DIFF_TEST(NeighborhoodDebug_HighlightLot, 0x472e10)
+{
+    using Fn = void(__thiscall *)(Nb *, int32_t, const char *);
+    AllocatorScope allocator;
+    const char *const materials[] = {nullptr, "", "red", "0123456789abcde", "a material name longer than fifteen characters"};
+    unsigned highlighted = 0;
+    for (uint32_t seed = 0; seed < 300; ++seed)
+        for (int route = 0; route < 2; ++route) {
+            nbshape::gRoute = nbshape::Route(route);
+            Blob blobs[2];
+            for (int side = 0; side < 2; ++side) {
+                ResetAll();
+                std::mt19937 rng(seed * 7919u + 29);
+                Globals g;
+                alignas(8) uint8_t bytes[sizeof(Nb)] = {};
+                Nb *nb = reinterpret_cast<Nb *>(bytes);
+                nbshape::Build(ctx, side == 0, bytes);
+                void **savedVT = nbshape::VTableOf(nb, 0); // the side's own
+                std::memcpy(gArchVT, savedVT, sizeof(gArchVT));
+                gArchVT[57] = reinterpret_cast<void *>(&ArchGetLot);
+                nbshape::VTableOf(nb, 0) = gArchVT;
+
+                F(20).Set(11, "p-pd", 0, RegisterHighlight);
+                F(20).Set(12, "d");
+                for (unsigned i = 0; i < kLotCount; ++i) {
+                    Obj &lot = F(kLotsFirst + i);
+                    for (unsigned w = 0; w < 4; ++w) lot.value[w] = rng();
+                    lot.Set(12, "p", 0, LotBounds);
+                }
+                Blob &b = blobs[side];
+                for (int call = 0; call < 10; ++call) {
+                    g.Set(0x10cc458, rng() % 8 ? static_cast<const void *>(&F(0)) : nullptr);
+                    F(0).Set(40, "", rng() % 8 ? static_cast<const void *>(&F(20)) : nullptr);
+                    const int32_t number = int32_t(rng() % (kLotCount + 2)); // 0 and 7: unknown
+                    const char *material = materials[rng() % 5];
+                    if (side == 0) ctx.Original<Fn>(0x472e10)(nb, number, material);
+                    else if (route == nbshape::kAdapterRoute) cTSNeighborhoodAdapters::HighlightLot(nb, nullptr, number, material);
+                    else nb->HighlightLot(number, material);
+                    Ev(0xca11);
+                    b.push_back(uint32_t(nb->mPlain.size()));
+                    for (const auto &[lot, id] : nb->mPlain) b.push_back(lot), b.push_back(id);
+                }
+                highlighted += unsigned(nb->mPlain.size());
+                b.insert(b.end(), gEv.begin(), gEv.end());
+                CaptureFakes(b, kValueKinds);
+                nbshape::VTableOf(nb, 0) = savedVT;
+                nbshape::Destroy(ctx, side == 0, nb);
+            }
+            Same(ctx, blobs[0], blobs[1], "HighlightLot", seed);
+        }
+    nbshape::gRoute = nbshape::kVTableRoute;
+    if (!highlighted) ctx.Fail("no lot was ever highlighted");
 }

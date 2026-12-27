@@ -4,7 +4,7 @@
 // Each side's containers come from its own factory: the game's 0xa70aa0 (new 0x84, the constructor 0xa6ed50) and ours
 // Create. The triangle sets they hold are the geometry library's on both sides (the director's factory 0x196560 and the
 // library's fill functions, called as originals): the COM director's framework object 0x1ae18d (ours:
-// GetDirectorFrameworkObject) is stood in for on both sides, and its GetClassObject (slot 3) logs the ids and answers a
+// GZCOM) is stood in for on both sides, and its GetClassObject (slot 3) logs the ids and answers a
 // new triangle set, counted for the caller and once more for the test. At the end of a side the test drops its own
 // reference on every container and triangle set, in the order they were made, and notes each answer: anything leaked or
 // released once too often shows there, and so does the side's net count of heap blocks (difftest::AllocationCounter).
@@ -69,6 +69,7 @@
 #include <random>
 #include <string>
 #include <type_traits>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -375,110 +376,35 @@ WriteContext gContext;
 
 #undef PA_BAD
 
-// ---- our reader and writer, with vtables of their own members (a slot nobody calls is null: a call faults) ----
-struct NoCount {
-    uint32_t AddRef() { return 1; }
-    uint32_t Release() { return 1; }
-};
-void *gReaderSlots[30];
-void *gWriterSlots[32];
-
-void MakeTables()
-{
-    using R = cGZPersistBinaryReader;
-    void **r = gReaderSlots;
-    r[0] = MemberAddress(&R::QueryInterface);
-    r[1] = MemberAddress(&NoCount::AddRef);
-    r[2] = MemberAddress(&NoCount::Release);
-    r[3] = MemberAddress(&R::ReadRoot);
-    r[4] = MemberAddress(&R::GetBool);
-    r[5] = MemberAddress(&R::GetSint8);
-    r[6] = MemberAddress(&R::GetUint8);
-    r[7] = MemberAddress(&R::GetSint16);
-    r[8] = MemberAddress(&R::GetUint16);
-    r[9] = MemberAddress(&R::GetSint32);
-    r[10] = MemberAddress(&R::GetUint32);
-    r[11] = MemberAddress(&R::GetFloat32);
-    r[12] = MemberAddress(&R::GetFloat64);
-    r[13] = MemberAddress(&R::GetBoolArray);
-    r[14] = MemberAddress(&R::GetVoid);
-    r[15] = MemberAddress(&R::GetVoid);
-    r[16] = MemberAddress(&R::GetSint16Array);
-    r[17] = MemberAddress(&R::GetUint16Array);
-    r[18] = MemberAddress(&R::GetSint32Array);
-    r[19] = MemberAddress(&R::GetUint32Array);
-    r[20] = MemberAddress(&R::GetFloat32Array);
-    r[21] = MemberAddress(&R::GetFloat64Array);
-    r[22] = MemberAddress(&R::GetGZStr);
-    r[23] = MemberAddress(&R::Skip);
-    r[24] = MemberAddress(&R::ReadObject);
-    r[25] = MemberAddress(&R::GetObjectRef);
-    r[26] = MemberAddress(&R::ReadStringRecord);
-    r[29] = MemberAddress(&R::DeletingDestructor);
-
-    using W = cGZPersistBinaryWriter;
-    void **w = gWriterSlots;
-    w[0] = MemberAddress(&W::QueryInterface);
-    w[1] = MemberAddress(&NoCount::AddRef);
-    w[2] = MemberAddress(&NoCount::Release);
-    w[3] = MemberAddress(&W::WriteRoot);
-    w[4] = MemberAddress(&W::SetUint8);
-    w[5] = MemberAddress(&W::SetSint8);
-    w[6] = MemberAddress(&W::SetUint8);
-    w[7] = MemberAddress(&W::SetSint16);
-    w[8] = MemberAddress(&W::SetUint16);
-    w[9] = MemberAddress(&W::SetSint32);
-    w[10] = MemberAddress(&W::SetUint32);
-    w[11] = MemberAddress(&W::SetFloat32);
-    w[12] = MemberAddress(&W::SetFloat64);
-    w[13] = MemberAddress(&W::SetUint8Array);
-    w[14] = MemberAddress(&W::SetVoid);
-    w[15] = MemberAddress(&W::SetVoid);
-    w[16] = MemberAddress(&W::SetSint16Array);
-    w[17] = MemberAddress(&W::SetUint16Array);
-    w[18] = MemberAddress(&W::SetSint32Array);
-    w[19] = MemberAddress(&W::SetUint32Array);
-    w[20] = MemberAddress(&W::SetFloat32Array);
-    w[21] = MemberAddress(&W::SetFloat64Array);
-    w[22] = MemberAddress(&W::SetVoid);
-    w[23] = MemberAddress(&W::WriteRZCharStr);
-    w[24] = MemberAddress(&W::WriteGZStr);
-    w[25] = MemberAddress(&W::WriteSerialized);
-    w[27] = MemberAddress(&W::WriteFlaggedObject);
-    w[28] = MemberAddress(&W::WriteRecord);
-    w[29] = MemberAddress(&W::GetCurrent);
-    w[31] = MemberAddress(&W::DeletingDestructor);
-}
-
-cGZPersistBinaryReader gReaderObject;
+// ---- our reader and writer ----
+std::optional<cGZPersistBinaryReader> gReaderObject;
 
 ifaces::cIGZPersistReader *Reader()
 {
-    gReaderObject = cGZPersistBinaryReader{};
-    gReaderObject.mVTable = gReaderSlots;
-    gReaderObject.mRefCount = 1;
-    gReaderObject.mStream = &gIStream;
-    return reinterpret_cast<ifaces::cIGZPersistReader *>(&gReaderObject);
+    {
+        difftest::NotCounted quiet; // replacing the last case's reader frees its deque: the fixture's heap use
+        gReaderObject.emplace();
+    }
+    gReaderObject->mRefCount = 1;
+    gReaderObject->mStream = reinterpret_cast<cIGZIStream *>(&gIStream);
+    return reinterpret_cast<ifaces::cIGZPersistReader *>(&*gReaderObject);
 }
 
 // Our writer with one deque element (the write context), for a scope.
 struct WriterScope {
-    alignas(8) uint8_t storage[sizeof(cGZPersistBinaryWriter)] = {};
-    cGZPersistBinaryWriter *w;
+    std::optional<cGZPersistBinaryWriter> w;
     WriterScope()
     {
         difftest::NotCounted quiet;
-        w = reinterpret_cast<cGZPersistBinaryWriter *>(storage);
-        w->mVTable = gWriterSlots;
-        ::new (&w->Ring()) cGZPersistBinaryWriter::ElementRing();
-        w->Ring().emplace_back(&gContext);
+        w.emplace();
+        w->mElements.emplace_back(&gContext);
     }
     ~WriterScope()
     {
         difftest::NotCounted quiet;
-        std::destroy_at(&w->Ring());
+        w.reset();
     }
-    ifaces::cIGZPersistWriter *Get() { return reinterpret_cast<ifaces::cIGZPersistWriter *>(w); }
+    ifaces::cIGZPersistWriter *Get() { return reinterpret_cast<ifaces::cIGZPersistWriter *>(&*w); }
 };
 
 void NoteBytes(const char *label)
@@ -710,7 +636,7 @@ void TypeInfo(const char *label, cIGZPersistSerializableReferent *referent)
 {
     const cPersistTypeInfo info = referent->GetTypeInfo();
     sgfx::NoteText(label, TextOf(info.mName).c_str());
-    drawfx::Note("type info words", {info.mWord4, info.mVersion});
+    drawfx::Note("type info words", {info.mTypeId, info.mVersion});
     if (info.mName) info.mName->Release();
 }
 
@@ -901,7 +827,7 @@ void Operate(cIGeometryDataContainer *f, cIGeometryDataContainer *other, std::mt
         if (ng) {
             const uint32_t count = rng() % 9;
             Fill16(list, count, rng);
-            f->SetGroupVertexIndicesAndWord(rng() % ng, list, count, int32_t(SmallWord(rng)));
+            f->SetGroupVertexIndicesAndDrawOrder(rng() % ng, list, count, int32_t(SmallWord(rng)));
         }
         break;
     case 19:
@@ -953,7 +879,7 @@ void Operate(cIGeometryDataContainer *f, cIGeometryDataContainer *other, std::mt
         if (ng) f->CopyGroupTo(rng() % ng, other, rng() % 4);
         break;
     case 28:
-        f->Slot55();
+        f->CheckDataIntegrity();
         Query("face QI", f, rng);
         TypeInfo("face type info", f);
         break;
@@ -1126,8 +1052,7 @@ constexpr unsigned kSeeds = 48;
 
 DIFF_TEST(sg_geometry_data_factory, 0xa70aa0)
 {
-    MakeTables();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "factory", 32, Build, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
@@ -1151,8 +1076,7 @@ DIFF_TEST(sg_geometry_data_class_id, 0xa70b10)
 
 DIFF_TEST(sg_geometry_data_slots, 0xa6f800)
 {
-    MakeTables();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "slots", kSeeds, Build, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
@@ -1173,8 +1097,7 @@ DIFF_TEST(sg_geometry_data_slots, 0xa6f800)
 
 DIFF_TEST(sg_geometry_data_persist, 0xa73920)
 {
-    MakeTables();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "persist", kSeeds, Build, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
@@ -1197,8 +1120,7 @@ DIFF_TEST(sg_geometry_data_persist, 0xa73920)
 
 DIFF_TEST(sg_geometry_data_read, 0xa711b0)
 {
-    MakeTables();
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "read", kSeeds * 2, Build, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);

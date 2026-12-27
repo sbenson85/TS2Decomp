@@ -16,6 +16,7 @@
 #include "gz/MacroDefinition.h"
 #include "gz/cBaseParser.h"
 #include "rz/RZMemory.h"
+#include "vt_pairs.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -355,9 +356,14 @@ DIFF_TEST(cMacroDefinition_Destruct, 0xafe6c0)
             difftest::FreeRecorder freed;
             if (mode == 0) {
                 if (side == 0) destruct(d);
-                else d->Destruct();
+                else cp::cMacroDefinitionAdapters::Destruct(d);
             } else {
-                void *r = side == 0 ? deleting(d, flags) : d->DeletingDestructor(flags);
+                // Ours alternates between the hook's entry and slot 0 of our table (the compiler's deleting destructor).
+                using DeletingFn = void *(__thiscall *)(void *, uint32_t);
+                const auto viaTable = reinterpret_cast<DeletingFn>(static_cast<const void *const *>(cp::cMacroDefinition::OwnVTable())[0]);
+                void *r = side == 0 ? deleting(d, flags)
+                          : (i & 4) ? viaTable(d, flags)
+                                    : cp::cMacroDefinitionAdapters::DeletingDestructor(d, nullptr, flags);
                 sides[side].ret = r == d;
             }
             freed.Stop();
@@ -375,7 +381,7 @@ DIFF_TEST(cMacroDefinition_Destruct, 0xafe6c0)
         }
         ++ctx.cases;
         if (sides[0].sizes != sides[1].sizes || sides[0].self != sides[1].self || sides[0].ret != sides[1].ret ||
-            sides[0].words[0] != sides[1].words[0] || sides[0].words[1] != sides[1].words[1])
+            !vtpair::Same(sides[0].words[0], sides[1].words[0]) || sides[0].words[1] != sides[1].words[1])
             ctx.Fail("destructor case %u (mode %d, flags %x): freed %zu/%zu blocks, self %d/%d, ret %u/%u, vtable %08x/%08x, count %u/%u", i,
                      mode, flags, sides[0].sizes.size(), sides[1].sizes.size(), sides[0].self, sides[1].self, sides[0].ret, sides[1].ret,
                      sides[0].words[0], sides[1].words[0], sides[0].words[1], sides[1].words[1]);
@@ -427,7 +433,7 @@ const char *const kPieces[] = {"abc ", "x=", "&p", "&{p}", "&&", "&", "&{", "&{p
 
 } // namespace
 
-DIFF_TEST(cMacroParser_ExpandParameters, 0xb06920)
+DIFF_TEST(cBaseParser_ExpandParameters, 0xb06920)
 {
     // The parser is a block of random bytes with the pending calls (+0x11c: first, last, capacity) over a static array of
     // 0x34-byte frames: each a definition pointer (a block whose +0x20 is the parameter list) and the call's arguments at
@@ -488,7 +494,7 @@ DIFF_TEST(cMacroParser_ExpandParameters, 0xb06920)
             return RunGuarded([&] {
                 std::string *s = reinterpret_cast<std::string *>(textBox);
                 if (original) orig(parser, s);
-                else cp::cMacroParser::Of(parser)->ExpandParameters(s);
+                else reinterpret_cast<cp::cBaseParser *>(parser)->ExpandParameters(s);
             });
         };
         char what[200];

@@ -11,7 +11,9 @@
 // on the trace, the thrown code, the return value and the memory the handler may write (the object and the scratch area).
 #include "difftest.h"
 #include "game/game.h"
+#include "scoped_before_run.h"
 #include "simantics/PrimPerson.h"
+#include "vt_pairs.h"
 
 #include <climits>
 #include <cstdint>
@@ -367,6 +369,27 @@ struct Outcome {
 
 std::function<void(WorldP &)> gBeforeRun;
 
+// Saves the two globals the check-tree runner reads (the settings singleton and the trace log) when a test starts; its
+// destructor puts them back and drops gBeforeRun (the hook that points them at a world), however the test is left, so later
+// tests see the image as this one found it.
+struct SavedGlobals {
+    const OriginalImage &image;
+    void *settings;
+    uint8_t log[0x30];
+    explicit SavedGlobals(difftest::Context &ctx) : image(ctx.image), settings(*image.At<void *>(0x10cc288))
+    {
+        std::memcpy(log, image.At<uint8_t>(0x10149e8), sizeof(log));
+    }
+    SavedGlobals(const SavedGlobals &) = delete;
+    SavedGlobals &operator=(const SavedGlobals &) = delete;
+    ~SavedGlobals()
+    {
+        gBeforeRun = nullptr;
+        *image.At<void *>(0x10cc288) = settings;
+        std::memcpy(image.At<uint8_t>(0x10149e8), log, sizeof(log));
+    }
+};
+
 // The object's and the scratch area's dwords, with world addresses normalised.
 void Capture(WorldP &w, Outcome &o)
 {
@@ -443,7 +466,8 @@ Trial Try(WorldP &w, uint32_t seed, Build build, Orig original, Ours ours, bool 
     build(w, seed);
     t.oa = Run(w, [&](WorldP &x) { return original(x.obj, &x.fk[0], x.param); });
     const bool ignoreRet = skipRet && skipRet(t.oa);
-    t.bad = t.oa.thrown != t.ob.thrown || t.oa.trace != t.ob.trace || t.oa.state != t.ob.state ||
+    t.bad = t.oa.thrown != t.ob.thrown || !vtpair::SameWords(t.oa.trace, t.ob.trace) ||
+            !vtpair::SameWords(t.oa.state, t.ob.state) ||
             (t.oa.thrown < 0 && !ignoreRet && t.oa.ret != t.ob.ret);
     return t;
 }
@@ -452,10 +476,14 @@ Trial Try(WorldP &w, uint32_t seed, Build build, Orig original, Ours ours, bool 
 void InitPerson(WorldP &w)
 {
     auto *self = reinterpret_cast<PrimPersonObject *>(w.obj);
-    self->mVTable = w.vtThis;
-    self->mTreeSimVTable = w.vtTree;
-    self->mPersonVTable = w.vtPerson;
-    self->mObject60cVTable = w.vt60c;
+    void *const vtThis = w.vtThis;
+    void *const vtTree = w.vtTree;
+    void *const vtPerson = w.vtPerson;
+    void *const vt60c = w.vt60c;
+    std::memcpy(&self->mObjectHead, &vtThis, sizeof(vtThis));
+    std::memcpy(self->mTreeSimFace, &vtTree, sizeof(vtTree));
+    std::memcpy(self->mPersonFace, &vtPerson, sizeof(vtPerson));
+    std::memcpy(self->mMotivesFace, &vt60c, sizeof(vt60c));
     for (int i = 0; i < kFk; ++i) w.fk[i].vt = w.vtFk[i];
 }
 
@@ -508,8 +536,7 @@ void RunSeeds(difftest::Context &ctx, uint32_t seeds, Build build, Orig original
         stat(w, t);
         if (t.bad) {
             const Outcome &oa = t.oa, &ob = t.ob;
-            size_t k = 0;
-            while (k < oa.trace.size() && k < ob.trace.size() && oa.trace[k] == ob.trace[k]) ++k;
+            const size_t k = vtpair::FirstDiff(oa.trace, ob.trace);
             if (std::getenv("PERSON_TRACE") && ctx.failures.size() < 2) {
                 for (const Outcome *o : {&oa, &ob}) {
                     std::fprintf(stderr, "trace:");
@@ -517,11 +544,11 @@ void RunSeeds(difftest::Context &ctx, uint32_t seeds, Build build, Orig original
                     std::fprintf(stderr, "\n");
                 }
             }
-            size_t s = 0;
-            while (s < oa.state.size() && s < ob.state.size() && oa.state[s] == ob.state[s]) ++s;
+            const size_t s = vtpair::FirstDiff(oa.state, ob.state);
+            const bool stateSame = vtpair::SameWords(oa.state, ob.state);
             ctx.Fail("seed %u: (original/ours) thrown %d/%d ret 0x%x/0x%x trace %zu/%zu (first diff at %zu: 0x%x/0x%x) state %s (first diff %zu: 0x%x/0x%x)", seed,
                      oa.thrown, ob.thrown, oa.ret, ob.ret, oa.trace.size(), ob.trace.size(), k, k < oa.trace.size() ? oa.trace[k] : 0xdeadu,
-                     k < ob.trace.size() ? ob.trace[k] : 0xdeadu, oa.state == ob.state ? "same" : "DIFFERENT", s,
+                     k < ob.trace.size() ? ob.trace[k] : 0xdeadu, stateSame ? "same" : "DIFFERENT", s,
                      s < oa.state.size() ? oa.state[s] : 0xdeadu, s < ob.state.size() ? ob.state[s] : 0xdeadu);
         }
     }

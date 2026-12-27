@@ -1,5 +1,6 @@
 #pragma once
 // World construction, state capture and the compare loop of the interpreter tests (see simantics_treesim.h).
+#include "our_slot.h"
 #include "simantics_treesim.h"
 
 namespace tsw {
@@ -67,6 +68,16 @@ inline void Put16(uint8_t *p, uint16_t v)
     std::memcpy(p, &v, 2);
 }
 
+inline uint32_t PtrWord(const void *p)
+{
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+// A word of the fake sim, by its offset in the object.
+inline uint32_t &SimWord(World &w, uint32_t offset)
+{
+    return *reinterpret_cast<uint32_t *>(w.sim + offset);
+}
+
 // A random world. `stackDepth` frames sit on the stack (the last one is the top); frames are filled with plausible
 // values (tree ids that resolve through the owners, node indices inside the trees or special targets, pause bits,
 // resume states ...). Tests tweak the result before running.
@@ -78,9 +89,9 @@ inline void Build(World &w, uint32_t seed)
     BuildVtables(w);
 
     cTSTreeSim *sim = Sim(w);
-    sim->mVTable = w.vtSim;
-    sim->mUnknown.mVTable = w.vtUnknown;
-    sim->mStack.mVTable = w.vtStack;
+    SimWord(w, 0x00) = PtrWord(w.vtSim);
+    SimWord(w, 0x04) = PtrWord(w.vtUnknown);
+    SimWord(w, 0x18) = PtrWord(w.vtStack);
     w.vtUnknown[1] = reinterpret_cast<void *>(&AddRefFake);
     new (&sim->mStack.mFrames) std::vector<TreeFrameRef>();
 
@@ -160,17 +171,18 @@ inline void Build(World &w, uint32_t seed)
     // The sim.
     sim->mStepCount = Pick(r, {0, 5, 99990, 100000, 299999, r() % 400000});
     sim->mStepBase = r() % 1000;
-    sim->mField14 = r();
+    sim->mUnidentified14 = r();
     sim->mNextNode = Pick(r, {0xfffc, 0xfffd, 0xfffe, 3});
     sim->mLastBranch = static_cast<uint8_t>(r() % 2);
     sim->mDefaultArgs = w.defaultArgs;
     sim->mErrorCode = (r() % 10 == 0) ? static_cast<uint16_t>(0x400 + r() % 100) : 0;
     sim->mResult = static_cast<uint16_t>(r());
     sim->mCallDepth = static_cast<uint16_t>(r() % 4);
-    sim->mContext = &w.context;
-    sim->mDebugService = (r() % 3 == 0) ? nullptr : &w.debug;
-    sim->mServiceC = &w.serviceC;
-    sim->mGate = &w.gate;
+    // The services are put in as plain words: the setup must not count as references taken through the fakes.
+    SimWord(w, 0x3c) = PtrWord(&w.context);
+    SimWord(w, 0x40) = (r() % 3 == 0) ? 0u : PtrWord(&w.debug);
+    SimWord(w, 0x44) = PtrWord(&w.serviceC);
+    SimWord(w, 0x48) = PtrWord(&w.gate);
     sim->mRecording = r() % 2;
     w.temps.vt = w.vtTemps;
     w.temps.refs = 1;
@@ -184,7 +196,7 @@ inline void Build(World &w, uint32_t seed)
         m.mMaxLoadFactor = 1.0f;
         m.mList.mHead = head;
         m.mList.mSize = 0;
-        new (&m.mBuckets) std::vector<TreeReplayNode *>(0x10, head);
+        new (&m.mBuckets) std::vector<TreeReplayBucket>(8, TreeReplayBucket{head, head});
         m.mMask = 7;
         m.mBucketCount = 8;
     }
@@ -204,11 +216,11 @@ inline void Build(World &w, uint32_t seed)
         f->mOwner = (r() % 12 == 0) ? nullptr : &w.owner[r() % kOwners];
         f->mArgCount = static_cast<uint8_t>(r() % 9);
         f->mLocalCount = static_cast<uint8_t>(r() % 5);
-        f->mByte16 = static_cast<uint8_t>(r());
-        f->mWord18 = static_cast<uint16_t>(r());
-        f->mWord1a = static_cast<uint16_t>(r());
-        f->mWord1c = static_cast<uint16_t>(r());
-        f->mByte1e = static_cast<uint8_t>(r());
+        f->mReadOnlyData = static_cast<uint8_t>(r());
+        f->mRunObjectId = static_cast<uint16_t>(r());
+        f->mRunningOnObjectId = static_cast<uint16_t>(r());
+        f->mCallMode = static_cast<uint16_t>(r());
+        f->mUnidentified1e = static_cast<uint8_t>(r());
         for (uint16_t &a : w.frame[i].args) a = static_cast<uint16_t>(r());
         for (uint16_t &a : w.frame[i].locals) a = static_cast<uint16_t>(r());
         Frames(w).push_back(&w.frame[i]);
@@ -278,11 +290,13 @@ inline void AppendReplayBuckets(const TreeReplayMap &m, std::vector<uint32_t> &s
     s.push_back(static_cast<uint32_t>(m.mBuckets.size()));
     std::vector<const StdHashNode *> order;
     for (const StdHashNode *node = m.mList.mHead->next; node != m.mList.mHead; node = node->next) order.push_back(node);
-    for (const TreeReplayNode *entry : m.mBuckets) {
-        uint32_t position = 0xffffffffu;
-        for (size_t i = 0; i < order.size(); ++i)
-            if (order[i] == entry) position = static_cast<uint32_t>(i);
-        s.push_back(position);
+    for (const TreeReplayBucket &bucket : m.mBuckets) {
+        for (const TreeReplayNode *entry : {bucket.mFirst, bucket.mLast}) {
+            uint32_t position = 0xffffffffu;
+            for (size_t i = 0; i < order.size(); ++i)
+                if (order[i] == entry) position = static_cast<uint32_t>(i);
+            s.push_back(position);
+        }
     }
 }
 
@@ -298,7 +312,7 @@ inline void Capture(World &w, Outcome &o)
     s.push_back(sim->mErrorCode);
     s.push_back(sim->mResult);
     s.push_back(sim->mCallDepth);
-    for (void *p : {sim->mContext, sim->mDebugService, sim->mServiceC, sim->mGate}) s.push_back(Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p))));
+    for (int off : {0x3c, 0x40, 0x44, 0x48}) s.push_back(Norm(words[off / 4])); // context, debug, service C, gate
     s.push_back(sim->mRecording);
     s.push_back(static_cast<uint32_t>(sim->mStack.mFrames.size()));
     for (void *f : Frames(w)) s.push_back(Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(f))));
@@ -319,7 +333,7 @@ inline void Capture(World &w, Outcome &o)
     }
     for (const OwnerCell &t : w.owner) s.push_back(t.refs);
     s.push_back(w.debug.refs);
-    s.insert(s.end(), {w.gate.refs, w.gate.runState, w.context.refs, w.table.refs, w.serviceC.refs, w.nextSpare, w.simRefs, w.canary, sim->mUnknown.mRefCount});
+    s.insert(s.end(), {w.gate.refs, w.gate.runState, w.context.refs, w.table.refs, w.serviceC.refs, w.nextSpare, w.simRefs, w.canary, sim->mRefCount});
     for (const ObjectCell &t : w.object) s.push_back(t.refs);
     s.push_back(*GameAddress<uint8_t>(kGlobalRunFlag));
     s.push_back(static_cast<uint32_t>(*GameAddress<int32_t>(kGlobalLimit)));
@@ -387,8 +401,21 @@ struct Stats {
 
 struct Trial {
     bool bad = false;
+    bool throughTable = false; // what differed is the run through our vtable (tests/our_slot.h), then in `ob`
     Outcome oa, ob;
 };
+
+inline bool Differ(const Outcome &a, const Outcome &b, bool compareRet)
+{
+    return a.thrown != b.thrown || a.kind != b.kind || a.trace != b.trace || a.state != b.state ||
+           (compareRet && a.kind == 0 && a.ret != b.ret);
+}
+
+// The original of a cTSTreeSim function, or (in the third run) the function in the same slot of our table.
+template <typename Fn> ourslot::Routed<Fn> SimSlot(difftest::Context &ctx, uint32_t rva)
+{
+    return ourslot::Route<Fn>(ctx, rva, cTSTreeSim::kVTable, 38);
+}
 
 inline void(__thiscall *gMapDestroy)(void *) = nullptr; // the original map destructor (0x5757a0), set by the tests
 
@@ -441,18 +468,30 @@ Trial Try(World &w, uint32_t seed, Setup setup, Orig original, Ours ours, bool c
     setup(w, seed);
     const Globals ga = gGlobals;
     const uint32_t stepsA = gStepsLeft, modeA = gStepMode, throwA = gThrowAt;
+    ourslot::gHasSlot = false;
     t.oa = Run(w, [&](World &x) { return original(x); });
     FreeWorld(w);
-    Build(w, seed);
-    setup(w, seed);
-    gGlobals = ga;
-    gStepsLeft = stepsA;
-    gStepMode = modeA;
-    gThrowAt = throwA;
-    t.ob = Run(w, [&](World &x) { return ours(x); });
-    FreeWorld(w);
-    t.bad = t.oa.thrown != t.ob.thrown || t.oa.kind != t.ob.kind || t.oa.trace != t.ob.trace || t.oa.state != t.ob.state ||
-            (compareRet && t.oa.kind == 0 && t.oa.ret != t.ob.ret);
+    const auto again = [&](auto &&call) {
+        Build(w, seed);
+        setup(w, seed);
+        gGlobals = ga;
+        gStepsLeft = stepsA;
+        gStepMode = modeA;
+        gThrowAt = throwA;
+        Outcome o = Run(w, call);
+        FreeWorld(w);
+        return o;
+    };
+    t.ob = again([&](World &x) { return ours(x); });
+    t.bad = Differ(t.oa, t.ob, compareRet);
+    if (!t.bad && ourslot::gHasSlot) {
+        const ourslot::Through route;
+        Outcome table = again([&](World &x) { return original(x); });
+        if (Differ(t.oa, table, compareRet)) {
+            t.bad = t.throughTable = true;
+            t.ob = std::move(table);
+        }
+    }
     return t;
 }
 
@@ -492,8 +531,8 @@ void Compare(difftest::Context &ctx, const char *name, uint32_t seeds, Setup set
                     std::printf("\n");
                 }
             }
-            ctx.Fail("%s seed %u: thrown %d/%d kind %d/%d ret 0x%x/0x%x trace %zu/%zu (first diff at %zu: 0x%x/0x%x) state %s (first diff at %zu: 0x%x/0x%x)",
-                     name, seed, oa.thrown, ob.thrown, oa.kind, ob.kind, oa.ret, ob.ret, oa.trace.size(), ob.trace.size(), k,
+            ctx.Fail("%s%s seed %u: thrown %d/%d kind %d/%d ret 0x%x/0x%x trace %zu/%zu (first diff at %zu: 0x%x/0x%x) state %s (first diff at %zu: 0x%x/0x%x)",
+                     name, t.throughTable ? " (our table)" : "", seed, oa.thrown, ob.thrown, oa.kind, ob.kind, oa.ret, ob.ret, oa.trace.size(), ob.trace.size(), k,
                      k < oa.trace.size() ? oa.trace[k] : 0xdeadu, k < ob.trace.size() ? ob.trace[k] : 0xdeadu,
                      oa.state == ob.state ? "same" : "DIFFERENT", j, j < oa.state.size() ? oa.state[j] : 0xdeadu,
                      j < ob.state.size() ? ob.state[j] : 0xdeadu);

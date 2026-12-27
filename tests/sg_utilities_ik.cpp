@@ -44,6 +44,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <float.h>
+#include <immintrin.h>
 #include <optional>
 #include <random>
 
@@ -921,6 +923,38 @@ DIFF_TEST(SG_UtilitiesIK_QuatRotate, 0xc63380)
 // The angle: plain ones, multiples of pi near the ulp, edges, and from 2^64 up (the x87's unreduced case). Not drawn:
 // halves between 2^20 and 2^63, where the result follows the x87's 66-bit pi reduction (SinCos87 in
 // src/sg/SGUtilitiesIK.cpp); the game's angles are a turn or two.
+// The floating-point modes for a scope, each drawn: the x87 precision (24, 53, 64 bits), the x87 rounding control and
+// SSE's (nearest, down, up, toward zero). fsincos and its float stores follow the x87 rounding control (lane 261117r:
+// under down and toward zero the stored sine and cosine were one ulp off, 1 - tiny included); the SSE arithmetic
+// follows MXCSR's. Note() records both control words after the call (the x87's in the CRT's encoding, MXCSR without
+// its flags): a function that changes a mode and leaves it changed differs there.
+struct FpModeScope {
+    unsigned savedX87 = 0, savedSse = 0;
+    explicit FpModeScope(std::mt19937 &rng)
+    {
+        static constexpr unsigned kRc[] = {_RC_NEAR, _RC_DOWN, _RC_UP, _RC_CHOP};
+        static constexpr difftest::X87Pc kPc[] = {difftest::X87Pc::Bits24, difftest::X87Pc::Bits53,
+                                                  difftest::X87Pc::Bits64};
+        const unsigned pc = static_cast<unsigned>(kPc[rng() % 3]), x87Rc = kRc[rng() % 4], sseRc = kRc[rng() % 4];
+        unsigned a = 0, b = 0;
+        __control87_2(0, 0, &savedX87, &savedSse);
+        __control87_2(pc | x87Rc, _MCW_PC | _MCW_RC, &a, nullptr);
+        __control87_2(sseRc, _MCW_RC, nullptr, &b);
+    }
+    ~FpModeScope()
+    {
+        unsigned a = 0, b = 0;
+        __control87_2(savedX87, _MCW_PC | _MCW_RC, &a, nullptr);
+        __control87_2(savedSse, _MCW_RC, nullptr, &b);
+    }
+    static void Note()
+    {
+        unsigned x87 = 0;
+        __control87_2(0, 0, &x87, nullptr);
+        drawfx::Note("x87 control and MXCSR after", {uint32_t(x87), uint32_t(_mm_getcsr() & ~0x3fu)});
+    }
+};
+
 uint32_t AngleWord(std::mt19937 &rng)
 {
     switch (rng() % 10) {
@@ -934,6 +968,9 @@ uint32_t AngleWord(std::mt19937 &rng)
     case 2: return 0x5f800000u + (uint32_t(rng()) % 0x1f800000u) | (rng() % 2 ? 0x80000000u : 0u); // 2^64 up
     case 3: return std::bit_cast<uint32_t>(float(int(rng() % 17) - 8) * 3.14159265f) + uint32_t(int(rng() % 5) - 2);
     case 4: return Uniform(rng, -2.0e6f, 2.0e6f);
+    case 5: // tiny, 2^-41 .. 2^-17: sin x and cos x round to x and 1 in double, not on the x87 rounding down (lane 261117r)
+        if (rng() % 2) return 0x2b000000u + uint32_t(rng()) % 0x0c000000u | (rng() % 2 ? 0x80000000u : 0u);
+        return Uniform(rng, -7.0f, 7.0f);
     default: return Uniform(rng, -7.0f, 7.0f);
     }
 }
@@ -944,9 +981,7 @@ DIFF_TEST(SG_UtilitiesIK_QuatFromAxisAngle, 0xc63510)
     const Fn original = ctx.Original<Fn>(0xc63510);
     CheckPure(ctx, "QuatFromAxisAngle", [&](bool isOriginal, std::mt19937 &rng) {
         for (int k = 0; k < 8; ++k) {
-            // fsincos ignores precision control; the rest is SSE: the same at 24 bits.
-            std::optional<difftest::X87Precision> pc;
-            if (k % 2) pc.emplace(difftest::X87Pc::Bits24);
+            FpModeScope modes(rng); // fsincos ignores precision control, not rounding; the rest is SSE
             float buf[16];
             for (float &c : buf) c = std::bit_cast<float>(rng() % 3 ? Uniform(rng, -2.0f, 2.0f) : QuatWord(rng));
             // A fifth of the time NaNs everywhere half the time (two axis NaNs meet in a product).
@@ -963,6 +998,7 @@ DIFF_TEST(SG_UtilitiesIK_QuatFromAxisAngle, 0xc63510)
             drawfx::Note("stride and angle", {uint32_t(stride), angle});
             float *const r = isOriginal ? original(dst, axis, stride, angle)
                                         : QuatFromAxisAngle(dst, axis, stride, std::bit_cast<float>(angle));
+            FpModeScope::Note();
             drawfx::Note("returns out", uint32_t(r == dst));
             NoteFloats("buffer", buf, 16);
         }
@@ -1071,7 +1107,9 @@ DIFF_TEST(SG_UtilitiesIK_Matrix3ToEuler, 0xc63c50)
             // Out apart, or the matrix itself, or one to three words into it.
             const unsigned alias = rng() % 4 ? 0 : 1 + rng() % 4;
             float *const dst = alias ? m + (alias - 1) : out;
+            FpModeScope modes(rng); // every mode pair: atan2's result narrowed under MXCSR (lane 261121c)
             float *const r = isOriginal ? original(dst, m, order) : Matrix3ToEuler(dst, m, order);
+            FpModeScope::Note();
             drawfx::Note("order", order);
             drawfx::Note("returns out", uint32_t(r == dst));
             NoteFloats("out", out, 4);
@@ -1165,6 +1203,16 @@ uint32_t NearSlerpLimit(std::mt19937 &rng)
     return bits | (rng() % 2 ? 0x80000000u : 0u);
 }
 
+// Lane 261117q's case: (0.6, 0, 0, 0.8) to the identity at 1/17 (or its float neighbours, or a tiny t), either order.
+void Seventeenth(std::mt19937 &rng, float *a, float *b, uint32_t &t)
+{
+    const float p[4] = {0.6f, 0.0f, 0.0f, 0.8f}, q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const bool swap = rng() % 2;
+    for (int c = 0; c < 4; ++c) a[c] = swap ? q[c] : p[c], b[c] = swap ? p[c] : q[c];
+    t = rng() % 4 ? std::bit_cast<uint32_t>(float(0.05882352963089943)) + uint32_t(int(rng() % 5) - 2)
+                  : 0x2c000000u + uint32_t(rng()) % 0x08000000u; // 2^-39 .. 2^-31: cos rounds to 1 in double
+}
+
 } // namespace
 
 DIFF_TEST(SG_UtilitiesIK_QuatSlerp, 0xc63790)
@@ -1173,11 +1221,12 @@ DIFF_TEST(SG_UtilitiesIK_QuatSlerp, 0xc63790)
     const Fn original = ctx.Original<Fn>(0xc63790);
     CheckPure(ctx, "QuatSlerp", [&](bool isOriginal, std::mt19937 &rng) {
         for (int k = 0; k < 8; ++k) {
-            // The CRT's atan2 and fsincos are x87 code: at 24 bits too.
-            std::optional<difftest::X87Precision> pc;
-            if (k % 2) pc.emplace(difftest::X87Pc::Bits24);
+            // The CRT's atan2 and fsincos are x87 code: at every precision and rounding.
+            FpModeScope modes(rng);
             float a[4], b[4], out[4] = {9, 9, 9, 9};
-            switch (rng() % 6) {
+            uint32_t t = BlendWord(rng);
+            switch (rng() % 7) {
+            case 6: Seventeenth(rng, a, b, t); break;
             case 0:
             case 1: // two unit quaternions (both branches: random dots, and b near +-a)
                 UnitQuat(rng, a);
@@ -1192,11 +1241,11 @@ DIFF_TEST(SG_UtilitiesIK_QuatSlerp, 0xc63790)
                 for (float &c : b) c = std::bit_cast<float>(QuatWord(rng));
                 break;
             }
-            const uint32_t t = BlendWord(rng);
             const unsigned mode = rng() % 5; // 0-2 a separate out, 3 out is a, 4 out is b
             float *const dst = mode == 3 ? a : mode == 4 ? b : out;
             drawfx::Note("t", t);
             float *const r = isOriginal ? original(dst, t, a, b) : QuatSlerp(dst, std::bit_cast<float>(t), a, b);
+            FpModeScope::Note();
             drawfx::Note("returns out", uint32_t(r == dst));
             NoteFloats("out", out, 4);
             NoteFloats("a", a, 4);
@@ -1213,8 +1262,7 @@ template <class Ours> void CheckRotation(difftest::Context &ctx, const char *wha
     const Fn original = ctx.Original<Fn>(rva);
     CheckPure(ctx, what, [&](bool isOriginal, std::mt19937 &rng) {
         for (int k = 0; k < 8; ++k) {
-            std::optional<difftest::X87Precision> pc;
-            if (k % 2) pc.emplace(difftest::X87Pc::Bits24);
+            FpModeScope modes(rng);
             // The matrix at word 12 of a buffer of 7s: strides 3 and 4 (the callers'), and overlapping ones.
             float buf[32];
             for (float &c : buf) c = 7.0f;
@@ -1223,6 +1271,7 @@ template <class Ours> void CheckRotation(difftest::Context &ctx, const char *wha
             const uint32_t angle = AngleWord(rng);
             drawfx::Note("stride and angle", {uint32_t(stride), angle});
             isOriginal ? original(buf + 12, stride, angle) : ours(buf + 12, stride, std::bit_cast<float>(angle));
+            FpModeScope::Note();
             NoteFloats("buf", buf, 32);
         }
     });
@@ -1324,7 +1373,11 @@ DIFF_TEST(SG_UtilitiesIK_LookAngles, 0xae4780)
             const uint32_t flag = flags[rng() % std::size(flags)];
             const unsigned mode = rng() % 4; // 0-1 a separate out, 2 out is the direction, 3 one word past it
             float *const dst = mode == 2 ? buf : mode == 3 ? buf + 1 : out;
+            // Every mode pair (lane 261121c): atan2's double result is narrowed by cvtpd2ps under MXCSR's rounding,
+            // not the x87's, whatever the x87 precision.
+            FpModeScope modes(rng);
             (isOriginal ? original : ours)(flag, buf, dst);
+            FpModeScope::Note();
             NoteFloats("buf", buf, 4);
             NoteFloats("out", out, 3);
         }
@@ -1343,8 +1396,9 @@ DIFF_TEST(SG_UtilitiesIK_CanLookAt, 0xae4490)
                              DrawNeck(rng, point, able);
                              void *const subject = &gn.subject;
                              Fake &frame = gn.nodes[kFrame];
+                             FpModeScope modes(rng); // every mode pair (lane 261121c)
                              const uint8_t al = isOriginal ? original(subject, &frame, point)
-                                                           : uint8_t(CanLookAt(subject, AsNode(frame), point));
+                                                           : uint8_t(CanLookAt(static_cast<nGZSceneDBAnim::cIChoreoQueue *>(subject), AsNode(frame), point));
                              drawfx::Note("al", al);
                              NoteNeck();
                          }
@@ -1414,8 +1468,10 @@ DIFF_TEST(SG_UtilitiesIK_FindIKTargetNode, 0xae37c0)
         gIdCell = &id;
         drawfx::Note("call", {self ? self->id : 0, t.value[kKind]});
         const uint8_t al = isOriginal ? original(self, &gik.rig, &t, &id, reinterpret_cast<void **>(&node), &bone)
-                                      : uint8_t(FindIKTargetNode(self ? AsNode(*self) : nullptr, &gik.rig, &t, &id,
-                                                                 &node, &bone));
+                                      : uint8_t(FindIKTargetNode(
+                                          self ? AsNode(*self) : nullptr,
+                                          reinterpret_cast<nGZSceneDBAnim::cIChoreoRequestAnim *>(&gik.rig),
+                                          reinterpret_cast<nGZSceneDBAnim::cIIKTarget *>(&t), &id, &node, &bone));
         gNodeCell = nullptr;
         gBoneCell = nullptr;
         gIdCell = nullptr;
@@ -1458,7 +1514,7 @@ DIFF_TEST(SG_UtilitiesIK_ShowPlayingAnimations, 0xae2e70)
         void *const display = rng() % 4 ? static_cast<void *>(gDisplay) : nullptr;
         drawfx::Note("call", {node.id, uint32_t(gQueueCount)});
         if (isOriginal) original(&node, display);
-        else ShowPlayingAnimations(AsNode(node), display);
+        else ShowPlayingAnimations(AsNode(node), static_cast<const char *>(display));
         NoteQueue();
     });
 }
@@ -1695,14 +1751,15 @@ DIFF_TEST(SG_UtilitiesIK_MakeIKTargetsFromNames, 0xae6290)
 {
     using Fn = uint8_t(__cdecl *)(void *, void **);
     const Fn original = ctx.Original<Fn>(0xae6290);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(ctx, "MakeIKTargetsFromNames", 400, [](uint32_t seed, drawfx::Cells &) { BuildNames(seed); },
                      [&](bool isOriginal, std::mt19937 &) {
                          void *made = &gSentinel[0];
                          drawfx::AddRange(gSentinel, sizeof gSentinel, 0x7b000000);
                          gSetCell = &made;
                          const uint8_t al = isOriginal ? original(&gm.walker, &made)
-                                                       : uint8_t(MakeIKTargetsFromNames(&gm.walker, &made));
+                                                       : uint8_t(MakeIKTargetsFromNames(
+                                                             reinterpret_cast<nGZSceneDBAnim::cIChoreoQueue *>(&gm.walker), &made));
                          gSetCell = nullptr;
                          drawfx::Note("al", al);
                          drawfx::Note("made", drawfx::Norm(drawfx::P(made)));

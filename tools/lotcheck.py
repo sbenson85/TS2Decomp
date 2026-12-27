@@ -514,6 +514,29 @@ def countdowns(base, side, ids):
     return out, t, cut
 
 
+# (fixture userdata, snapshot, file) -> OBJM's schedule table [begin, end), set by normalise_lot for a package in
+# the accepted schedule-id class: the bytes outside it are explained by the object-id mapping.
+_OBJM_SCHEDULE_ONLY = {}
+
+
+def _objm_key(fixture_root, snapshot, file):
+    return (os.path.normcase(os.path.abspath(fixture_root)), os.path.normcase(os.path.abspath(snapshot)), file)
+
+
+def unexplained_bytes(run, ref, vals, mapped_outside=None):
+    """(fixed, diff, var) for a record against its closest reference `ref` and the same-age references `vals`
+    (all of the run's size): var = offsets where the references differ among themselves, diff = offsets where the
+    run differs from ref, fixed = the differing offsets where all references agree. mapped_outside = [begin, end):
+    differences outside that range are already explained by the object-id mapping (OBJM in the accepted
+    schedule-id class) and are not counted in fixed; inside it nothing changes."""
+    var = {i for i in range(len(run)) if len({v[i] for v in vals}) > 1}
+    diff = [i for i in range(len(run)) if ref is None or run[i] != ref[i]]
+    fixed = [i for i in diff if i not in var]
+    if mapped_outside is not None and ref is not None:
+        fixed = [i for i in fixed if mapped_outside[0] <= i < mapped_outside[1]]
+    return fixed, diff, var
+
+
 def normalise_lot(file, fixture_root, snapshot, base_root, prevs=None):
     """Normalised comparison of one lot package: (explained keys, bad keys, notes, {open key: why}).
     base_root is the chain's root (fresh objects and pass counts are measured from it); prevs = (fixture's,
@@ -650,6 +673,10 @@ def normalise_lot(file, fixture_root, snapshot, base_root, prevs=None):
         # against the references as bytes; the object records are still normalised, so a per-load object's varying
         # id doesn't show as a record missing (validation 20261109-190105-ea9ec3a8).
         notes.append("%s: object records normalised; OBJM's schedule ids stay a difference (accepted class)" % file)
+        # Everything in OBJM outside the schedule table is explained above (header equal, the object list a
+        # permutation by the mapping, the rest equal up to id words; the two layouts agree, the list and schedule
+        # lengths being equal): the byte check judges only the table (the user, notes/decisions.md 2026-11-12).
+        _OBJM_SCHEDULE_ONLY[_objm_key(fixture_root, snapshot, file)] = (F["schedule_at"], F["rest_at"])
         return explained - {OBJM_KEY} - set(opened), bad, notes, opened
     if bad:
         # The mapping and countdowns explain the package only as a whole: a record that contradicts them (even
@@ -805,13 +832,16 @@ def variation(d, best, same, every, snapshot):
     if len(lens) == 1 and len(run) not in lens:
         return False, "size %d; %d in all references" % (len(run), lens.pop())
     if len(lens) == 1 and all(present):
-        var = {i for i in range(len(run)) if len({v[i] for v in vals}) > 1}
         ref = get(os.path.join(best, "userdata"))
-        diff = [i for i in range(len(run)) if ref is None or run[i] != ref[i]]
-        fixed = [i for i in diff if i not in var]
+        table = _OBJM_SCHEDULE_ONLY.get(_objm_key(os.path.join(best, "userdata"), snapshot, file)) \
+            if key == OBJM_KEY else None
+        fixed, diff, var = unexplained_bytes(run, ref, vals, table)
         if fixed:
             return False, "%d bytes differ where all references agree (first at 0x%x)" % (len(fixed), fixed[0])
-        return True, "new value, only in bytes where references differ (%d of %d)" % (len(diff), len(var))
+        mapped = [i for i in diff if not table[0] <= i < table[1]] if table else []
+        return True, "new value, only in bytes where references differ (%d of %d)%s" % (
+            len(diff) - len(mapped), len(var),
+            "; %d bytes outside the schedule table explained by the object-id mapping" % len(mapped) if mapped else "")
     return True, "references differ in size or presence"
 
 
@@ -889,10 +919,13 @@ def check(snapshot, quiet=False):
         if not hard and not opened:
             show_normalised(f)
             say("%s: MATCH (fixture %s%s)" % (state, f, "; normalised" if normed else ""))
+            check.matched = f
             return MATCH, state, accepted(f, run_b, say)
     ok = [f for f in same if not results[f][0]]
     if ok:
-        f = min(ok, key=lambda x: (len(results[x][1]), not captured(x)))
+        # A captured fixture first: holding against any captured fixture within the open relations is the acceptance
+        # evidence, so a backfilled one with fewer open differences must not turn the run diagnostic (2026-11-29).
+        f = min(ok, key=lambda x: (not captured(x), len(results[x][1])))
         show_normalised(f)
         for d, why in results[f][1]:
             say("  open  %s (%s)" % (label(d), why))
@@ -929,6 +962,21 @@ def record(snapshot):
         sys.exit("no run manifest (.run.json) with scenario and baseline digests: rerun with scenario.ps1")
     out, state, _ = check(snapshot, quiet=True)     # selects the run's suite
     if out == MATCH:
+        # A reference run with its manifest that reproduces a backfilled fixture exactly is that fixture's capture:
+        # the fixture takes this run's binding (2026-11-29; before this, a backfilled variant could never become a
+        # captured one, because a matching run was not recorded, and every run matching it read DIAGNOSTIC).
+        f = getattr(check, "matched", None)
+        if f and not captured(f):
+            meta = fixture_meta(f)
+            keys = ("seed", "controls", "draws", "scenario_sha256", "baseline_sha256") + \
+                (("immediate_sha256",) if "immediate_sha256" in b else ())
+            meta["backfilled_binding"] = {"binding": meta.get("binding"), "binding_source": meta.get("binding_source")}
+            meta["binding"] = {k: b[k] for k in keys}
+            meta["binding_source"] = CAPTURED
+            meta["captured_by"] = {"source": os.path.abspath(snapshot), "git": git_rev()}
+            json.dump(meta, open(os.path.join(f, "fixture.json"), "w"), indent=1)
+            print("%s: matches backfilled fixture %s; its binding is now captured from this run" % (state, f))
+            return 0
         print("%s: matches a fixture already; not recorded" % state)
         return 0
     dest = os.path.join(FIXTURES, state, str(len(fixtures(state)) + 1))

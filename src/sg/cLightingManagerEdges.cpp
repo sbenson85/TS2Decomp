@@ -2,7 +2,10 @@
 // the portal records' shading the portal-light builders start with. See sg/cLightingManager.h.
 #include "sg/cLightingManager.h"
 #include "sg/cLightingManagerDetail.h"
+#include "sg/cLightMapManager.h"
+#include "sg/cWorldCurvedPoolQueries.h"
 
+#include "compgeom/Dot2.h"
 #include "compgeom/ConvexMath.h"
 #include "game/original.h"
 #include "game/vtable.h"
@@ -54,16 +57,16 @@ void Channels(uint32_t texel, float *out)
     out[3] = static_cast<float>(static_cast<int32_t>(texel & 0xffu)) / 255.0f;
 }
 
-// 0x19d250 (__cdecl, still the game's): a 2D dot product on the x87 stack, b's y times a's y plus the x's.
+// 0x19d250 (ours, compgeom/Dot2.cpp): a 2D dot product on the x87 stack, b's y times a's y plus the x's.
 double Dot2(const float *a, const float *b)
 {
-    return OriginalFunction<double(__cdecl *)(const float *, const float *), 0x19d250>()(a, b);
+    return nGZCompGeom::Dot2X87(a, b);
 }
 
-// A lightmap rectangle mRef24's slot 21 gives for a segment, and the texture it is in.
+// A lightmap rectangle mLightMaps's slot 21 gives for a segment, and the texture it is in.
 struct EdgeRect {
-    uint32_t x0, y0, x1, y1;
-    int32_t texture;
+    int32_t left, top, right, bottom;
+    uint32_t atlas;
 };
 
 } // namespace
@@ -110,12 +113,11 @@ void cLightingManager::BlendLotEdges()
 {
     nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
     if (!db) return;
-    void *const pools = db->GetCurvedPools(); // nTSWorld::cWorldCurvedPool
+    auto *const pools = As<cIWorldCurvedPoolQueries>(db->GetCurvedPools()); // nTSWorld::cWorldCurvedPool
     if (!pools) return;
 
-    ServiceBlockVector ids{};
-    RawSlot<11, void>(pools, &ids); // receiver: nTSWorld::cWorldCurvedPool (lists its edges' ids)
-    const uint32_t *const end = static_cast<const uint32_t *>(ids.mLast);
+    CurvedPoolIds ids;
+    pools->ListPools(&ids);
 
     // The texture last fetched (none yet: index -1, no texels) carries over from edge to edge.
     int32_t loaded = -1;
@@ -123,11 +125,12 @@ void cLightingManager::BlendLotEdges()
     int32_t stride = 0;
     EdgeRect r;
     const auto rectOf = [&](const float *segment) {
-        // receiver: the lightmaps (mRef24, class not identified), slot 21 a wall segment's texel rectangle
-        if (!RawSlot<21, bool>(mRef24, segment, &r.x0, &r.y0, &r.x1, &r.y1, &r.texture)) return false;
-        if (r.texture != loaded) {
-            LoadTexture(0, static_cast<uint32_t>(r.texture), texels, stride);
-            loaded = r.texture;
+        auto *const lightMaps = static_cast<cILightMapManager *>(mLightMaps);
+        if (!lightMaps->GetWallRect(reinterpret_cast<const WallKey *>(segment), &r.left, &r.top, &r.right, &r.bottom, &r.atlas))
+            return false;
+        if (int32_t(r.atlas) != loaded) {
+            LoadTexture(0, r.atlas, texels, stride);
+            loaded = int32_t(r.atlas);
         }
         return true;
     };
@@ -135,8 +138,8 @@ void cLightingManager::BlendLotEdges()
         return texels + static_cast<int32_t>(y * static_cast<uint32_t>(stride) + x);
     };
 
-    for (const uint32_t *id = static_cast<const uint32_t *>(ids.mFirst); id != end; ++id) {
-        const void *const edge = RawSlot<10, const void *>(pools, *id); // receiver: nTSWorld::cWorldCurvedPool
+    for (const int32_t id : ids) {
+        const CurvedPoolRecord *const edge = pools->GetPool(id);
         float a[6] = {-1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f};
         float b[6] = {-1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f};
         float c[6] = {-1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f};
@@ -146,10 +149,10 @@ void cLightingManager::BlendLotEdges()
         // The column at a's inner end (its last), and at b's (its first), top to bottom.
         std::vector<uint32_t> columns[2];
         if (rectOf(a)) {
-            for (uint32_t y = r.y0; y < r.y1; ++y) columns[0].push_back(*texel(r.x1 - 1, y));
+            for (uint32_t y = uint32_t(r.top); y < uint32_t(r.bottom); ++y) columns[0].push_back(*texel(uint32_t(r.right) - 1, y));
         }
         if (rectOf(b)) {
-            for (uint32_t y = r.y0; y < r.y1; ++y) columns[1].push_back(*texel(r.x0, y));
+            for (uint32_t y = uint32_t(r.top); y < uint32_t(r.bottom); ++y) columns[1].push_back(*texel(uint32_t(r.left), y));
         }
         // ORIGINAL-BUG: an edge with nothing in either column ends the whole pass, not just this edge.
         if (columns[0].empty() || columns[1].empty()) break;
@@ -158,17 +161,17 @@ void cLightingManager::BlendLotEdges()
         // ORIGINAL-BUG: a row of c or d past the columns' ends reads past them.
         for (int half = 0; half < 2; ++half) {
             if (!rectOf(half ? d : c)) continue;
-            const uint32_t span = r.x1 - r.x0;
+            const uint32_t span = uint32_t(r.right) - uint32_t(r.left);
             const float width = static_cast<float>(static_cast<double>(span));
             const float steps = std::max(2.0f, width + width) - 1.0f;
-            for (uint32_t y = r.y0; y < r.y1; ++y) {
+            for (uint32_t y = uint32_t(r.top); y < uint32_t(r.bottom); ++y) {
                 float from[4], to[4], delta[4];
-                Channels(columns[0].data()[y - r.y0], from);
-                Channels(columns[1].data()[y - r.y0], to);
+                Channels(columns[0].data()[y - uint32_t(r.top)], from);
+                Channels(columns[1].data()[y - uint32_t(r.top)], to);
                 for (int i = 0; i < 4; ++i) delta[i] = to[i] - from[i];
-                uint32_t *out = texel(r.x0, y);
-                for (uint32_t x = r.x0; x < r.x1; ++x) {
-                    const uint32_t step = half ? x - r.x0 + span : x - r.x0;
+                uint32_t *out = texel(uint32_t(r.left), y);
+                for (uint32_t x = uint32_t(r.left); x < uint32_t(r.right); ++x) {
+                    const uint32_t step = half ? x - uint32_t(r.left) + span : x - uint32_t(r.left);
                     const float t = static_cast<float>(static_cast<int32_t>(step)) / steps;
                     uint32_t value = 0;
                     for (int i = 0; i < 4; ++i) value = value << 8 | ChannelByte(t * delta[i] + from[i]);
@@ -177,7 +180,6 @@ void cLightingManager::BlendLotEdges()
             }
         }
     }
-    ids.FreeBlock();
 }
 
 void cLightingManager::ShadePortals(std::vector<cPortalRecord> *records)

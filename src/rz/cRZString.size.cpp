@@ -30,50 +30,16 @@ int32_t ToIndex(size_t pos)
 
 } // namespace
 
-cRZString *cRZString::Construct()
-{
-    new (&mString) std::string();
-    mRefCount = 0;
-    mVTable = VTable();
-    return this;
-}
+// Our vtable under a C name (cRZString::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZString_vftable=??_7cRZString@@6B@")
 
-cRZString *cRZString::Construct(const char *text)
-{
-    new (&mString) std::string(text);
-    mRefCount = 0;
-    mVTable = VTable();
-    return this;
-}
-
-cRZString *cRZString::Construct(const cIGZString &other)
-{
-    uint32_t len = other.Strlen();
-    new (&mString) std::string(other.Data(), len);
-    mRefCount = 0;
-    mVTable = VTable();
-    return this;
-}
-
-cRZString *cRZString::Construct(const cRZString &other, uint32_t pos, uint32_t count)
-{
-    new (&mString) std::string(other.mString, pos, count);
-    mRefCount = 0;
-    mVTable = VTable();
-    return this;
-}
-
-void cRZString::Destruct()
-{
-    mVTable = VTable();
-    mString.~basic_string();
-}
+cRZString::cRZString(const cIGZString &other) : mString(other.Data(), other.Strlen()), mRefCount(0) {}
 
 bool cRZString::QueryInterface(uint32_t riid, void **ppvObj)
 {
     if (riid != kGZIID_cIGZUnknown && riid != kGZIID_cIGZString) return false;
     *ppvObj = this;
-    AsInterface()->AddRef();
+    AddRef();
     return true;
 }
 
@@ -85,9 +51,7 @@ uint32_t cRZString::AddRef()
 uint32_t cRZString::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    // Scalar deleting destructor, slot 33 (after cIGZString's 33 slots), with "delete" flag.
-    using DeletingDtor = void *(__thiscall *)(cRZString *, uint32_t);
-    (*reinterpret_cast<DeletingDtor *const *>(this))[33](this, 1);
+    delete this; // slot 33 with the "delete" flag
     return 0;
 }
 
@@ -112,33 +76,14 @@ bool cRZString::IsEqual(const char *other, uint32_t len, bool caseSensitive) con
 
 bool cRZString::IsEqual(const char *other, bool caseSensitive) const
 {
-    return AsInterface()->IsEqual(other, static_cast<uint32_t>(std::strlen(other)), caseSensitive);
+    return IsEqual(other, static_cast<uint32_t>(std::strlen(other)), caseSensitive);
 }
 
-bool cRZString::IsEqual(const cIGZString &other, bool caseSensitive) const
+bool cRZString::IsEqual(const cIGZString *other, bool caseSensitive) const
 {
-    uint32_t len = other.Strlen();
+    uint32_t len = other->Strlen();
     if (len != mString.size()) return false;
-    return Compare(mString.c_str(), other.Data(), len, caseSensitive) == 0;
-}
-
-bool cRZString::IsEqualForward(const cIGZString &other, bool caseSensitive) const
-{
-    return VirtualCall<bool(__thiscall *)(const void *, const cIGZString *, bool), 12>(this, &other, caseSensitive);
-}
-
-void *cRZString::DeletingDestruct(uint32_t flags)
-{
-    if (flags & 2) {
-        // The compiler's `eh vector destructor iterator` (0x824e6f) with the destructor 0x141193: last element first.
-        uint32_t *block = reinterpret_cast<uint32_t *>(this) - 1;
-        for (uint32_t i = *block; i != 0;) this[--i].Destruct();
-        if (flags & 1) ::operator delete[](block, *block * sizeof(cRZString) + sizeof(uint32_t));
-        return block;
-    }
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZString));
-    return this;
+    return Compare(mString.c_str(), other->Data(), len, caseSensitive) == 0;
 }
 
 int32_t cRZString::CompareTo(const char *other, uint32_t len, bool caseSensitive) const
@@ -151,7 +96,7 @@ int32_t cRZString::CompareTo(const char *other, uint32_t len, bool caseSensitive
 
 int32_t cRZString::CompareTo(const char *other, bool caseSensitive) const
 {
-    return AsInterface()->CompareTo(other, static_cast<uint32_t>(std::strlen(other)), caseSensitive);
+    return CompareTo(other, static_cast<uint32_t>(std::strlen(other)), caseSensitive);
 }
 
 int32_t cRZString::CompareTo(const cIGZString &other, bool caseSensitive) const
@@ -162,17 +107,29 @@ int32_t cRZString::CompareTo(const cIGZString &other, bool caseSensitive) const
     return result != 0 ? result : static_cast<int32_t>(size - len);
 }
 
-cRZString *cRZString::Assign(const cIGZString &other)
+cRZString &cRZString::operator=(const cIGZString &other)
 {
-    AsInterface()->Copy(other);
-    return this;
+    Copy(other);
+    return *this;
+}
+
+cRZString &cRZString::operator=(const char *text)
+{
+    mString.assign(text);
+    return *this;
+}
+
+cRZString &cRZString::operator+=(const char *text)
+{
+    mString.append(text);
+    return *this;
 }
 
 void cRZString::Copy(const cIGZString &other)
 {
     uint32_t len = other.Strlen();
     const char *data = other.Data();
-    AsInterface()->FromChar(data, len);
+    FromChar(data, len);
 }
 
 void cRZString::Resize(uint32_t size)
@@ -281,7 +238,7 @@ cRZString *cRZString::Sprintf(const char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
-    AsInterface()->SprintfVaList(fmt, args);
+    SprintfVaList(fmt, args);
     va_end(args);
     return this;
 }
@@ -326,18 +283,12 @@ bool cRZString::StartsWith(const char *text, uint32_t len, bool caseSensitive) c
     }
     // The original builds two cRZString temporaries (a copy of this, and one from text/len), lowercases
     // both and compares them case-sensitively through the second one's vtable.
-    alignas(cRZString) unsigned char rawSelf[sizeof(cRZString)], rawText[sizeof(cRZString)];
-    cRZString *self = reinterpret_cast<cRZString *>(rawSelf);
-    cRZString *prefix = reinterpret_cast<cRZString *>(rawText);
-    self->Construct(*this, 0, 0xFFFFFFFF);
-    Lower(self->mString);
-    prefix->Construct();
-    prefix->mString.assign(text, len);
-    Lower(prefix->mString);
-    bool result = self->StartsWith(*prefix->AsInterface(), true);
-    prefix->Destruct();
-    self->Destruct();
-    return result;
+    cRZString self(*this, 0, 0xFFFFFFFF);
+    Lower(self.mString);
+    cRZString prefix;
+    prefix.mString.assign(text, len);
+    Lower(prefix.mString);
+    return self.StartsWith(prefix, true);
 }
 
 bool cRZString::StartsWith(const cIGZString &other, bool caseSensitive) const
@@ -347,124 +298,208 @@ bool cRZString::StartsWith(const cIGZString &other, bool caseSensitive) const
     return StartsWith(text, len, caseSensitive);
 }
 
-// Our vtable's slots (rzface::cRZString, the header): each runs the cRZString member, inlined where it is defined here.
-namespace rzface {
+// ---- the game's RVAs (src/hook/tables/cRZString.cpp) ----
 
-namespace {
-::cRZString *Self(cRZString *face) { return reinterpret_cast<::cRZString *>(face); }
-const ::cRZString *Self(const cRZString *face) { return reinterpret_cast<const ::cRZString *>(face); }
-} // namespace
+void __fastcall cRZStringAdapters::Destruct(cRZString *self)
+{
+    self->cRZString::~cRZString();
+}
 
-bool cRZString::QueryInterface(uint32_t riid, void **ppvObj)
+void *__fastcall cRZStringAdapters::DeletingDestructor(cRZString *self, void *, uint32_t flags)
 {
-    [[msvc::forceinline_calls]] return Self(this)->QueryInterface(riid, ppvObj);
+    if (flags & 2) {
+        // The compiler's `eh vector destructor iterator` (0x824e6f) with the destructor 0x141193: last element first.
+        std::size_t *block = reinterpret_cast<std::size_t *>(self) - 1;
+        for (std::size_t i = *block; i != 0;) self[--i].cRZString::~cRZString();
+        if (flags & 1) ::operator delete[](block, *block * sizeof(cRZString) + sizeof(std::size_t));
+        return block;
+    }
+    self->cRZString::~cRZString();
+    if (flags & 1) ::operator delete(self, sizeof(cRZString));
+    return self;
 }
-uint32_t cRZString::AddRef() { return Self(this)->AddRef(); }
-uint32_t cRZString::Release() { [[msvc::forceinline_calls]] return Self(this)->Release(); }
-void cRZString::FromChar(const char *src) { [[msvc::forceinline_calls]] Self(this)->FromChar(src); }
-void cRZString::FromChar(const char *src, uint32_t len) { [[msvc::forceinline_calls]] Self(this)->FromChar(src, len); }
-const char *cRZString::ToChar() const { return Self(this)->ToChar(); }
-const char *cRZString::Data() const { return Self(this)->Data(); }
-uint32_t cRZString::Strlen() const { return Self(this)->Strlen(); }
-bool cRZString::IsEmpty() const { return Self(this)->IsEmpty(); }
-bool cRZString::IsEqual(const cIGZString *other, bool caseSensitive) const
+
+bool __fastcall cRZStringAdapters::QueryInterface(cRZString *self, void *, uint32_t riid, void **ppvObj)
 {
-    [[msvc::forceinline_calls]] return Self(this)->IsEqual(*other, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::QueryInterface(riid, ppvObj);
 }
-bool cRZString::IsEqual(const cIGZString &other, bool caseSensitive) const
+
+uint32_t __fastcall cRZStringAdapters::Release(cRZString *self)
 {
-    [[msvc::forceinline_calls]] return Self(this)->IsEqualForward(other, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::Release();
 }
-bool cRZString::IsEqual(const char *other, bool caseSensitive) const
+
+void __fastcall cRZStringAdapters::FromCharLen(cRZString *self, void *, const char *src, uint32_t len)
 {
-    [[msvc::forceinline_calls]] return Self(this)->IsEqual(other, caseSensitive);
+    [[msvc::forceinline_calls]] self->cRZString::FromChar(src, len);
 }
-bool cRZString::IsEqual(const char *other, uint32_t len, bool caseSensitive) const
+
+void __fastcall cRZStringAdapters::FromChar(cRZString *self, void *, const char *src)
 {
-    [[msvc::forceinline_calls]] return Self(this)->IsEqual(other, len, caseSensitive);
+    [[msvc::forceinline_calls]] self->cRZString::FromChar(src);
 }
-int32_t cRZString::CompareTo(const cIGZString &other, bool caseSensitive) const
+
+bool __fastcall cRZStringAdapters::IsEmpty(const cRZString *self)
 {
-    [[msvc::forceinline_calls]] return Self(this)->CompareTo(other, caseSensitive);
+    return self->cRZString::IsEmpty();
 }
-int32_t cRZString::CompareTo(const char *other, bool caseSensitive) const
+
+bool __fastcall cRZStringAdapters::IsEqualCharLen(const cRZString *self, void *, const char *other, uint32_t len, bool cs)
 {
-    [[msvc::forceinline_calls]] return Self(this)->CompareTo(other, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::IsEqual(other, len, cs);
 }
-int32_t cRZString::CompareTo(const char *other, uint32_t len, bool caseSensitive) const
+
+bool __fastcall cRZStringAdapters::IsEqualChar(const cRZString *self, void *, const char *other, bool cs)
 {
-    [[msvc::forceinline_calls]] return Self(this)->CompareTo(other, len, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::IsEqual(other, cs);
 }
-cIGZString &cRZString::operator=(const cIGZString &other)
+
+bool __fastcall cRZStringAdapters::IsEqualString(const cRZString *self, void *, const cIGZString *other, bool cs)
 {
-    [[msvc::forceinline_calls]] return *Self(this)->Assign(other)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::IsEqual(other, cs);
 }
-void cRZString::Copy(const cIGZString &other) { [[msvc::forceinline_calls]] Self(this)->Copy(other); }
-void cRZString::Resize(uint32_t size) { [[msvc::forceinline_calls]] Self(this)->Resize(size); }
-cIGZString *cRZString::Append(const char *other)
+
+int32_t __fastcall cRZStringAdapters::CompareToCharLen(const cRZString *self, void *, const char *other, uint32_t len,
+                                                       bool cs)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Append(other)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::CompareTo(other, len, cs);
 }
-cIGZString *cRZString::Append(const char *other, uint32_t len)
+
+int32_t __fastcall cRZStringAdapters::CompareToChar(const cRZString *self, void *, const char *other, bool cs)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Append(other, len)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::CompareTo(other, cs);
 }
-cIGZString *cRZString::Append(const cIGZString &other)
+
+int32_t __fastcall cRZStringAdapters::CompareToString(const cRZString *self, void *, const cIGZString &other, bool cs)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Append(other)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::CompareTo(other, cs);
 }
-cIGZString *cRZString::Insert(uint32_t pos, const char *other, uint32_t len)
+
+cRZString *__fastcall cRZStringAdapters::Assign(cRZString *self, void *, const cIGZString &other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Insert(pos, other, len)->AsInterface();
+    [[msvc::forceinline_calls]] return &self->cRZString::operator=(other);
 }
-cIGZString *cRZString::Insert(uint32_t pos, const cIGZString &other)
+
+void __fastcall cRZStringAdapters::Copy(cRZString *self, void *, const cIGZString &other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Insert(pos, other)->AsInterface();
+    [[msvc::forceinline_calls]] self->cRZString::Copy(other);
 }
-cIGZString *cRZString::Replace(uint32_t pos, const char *other, uint32_t len)
+
+void __fastcall cRZStringAdapters::Resize(cRZString *self, void *, uint32_t size)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Replace(pos, other, len)->AsInterface();
+    [[msvc::forceinline_calls]] self->cRZString::Resize(size);
 }
-cIGZString *cRZString::Replace(uint32_t pos, const cIGZString &other)
+
+cRZString *__fastcall cRZStringAdapters::AppendString(cRZString *self, void *, const cIGZString &other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Replace(pos, other)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::Append(other);
 }
-cIGZString *cRZString::Erase(uint32_t start, uint32_t end)
+
+cRZString *__fastcall cRZStringAdapters::AppendCharLen(cRZString *self, void *, const char *other, uint32_t len)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Erase(start, end)->AsInterface();
+    [[msvc::forceinline_calls]] return self->cRZString::Append(other, len);
 }
-int32_t cRZString::Find(const char *other, uint32_t pos, bool caseSensitive) const
+
+cRZString *__fastcall cRZStringAdapters::AppendChar(cRZString *self, void *, const char *other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Find(other, pos, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::Append(other);
 }
-int32_t cRZString::Find(const cIGZString &other, uint32_t pos, bool caseSensitive) const
+
+cRZString *__fastcall cRZStringAdapters::InsertString(cRZString *self, void *, uint32_t pos, const cIGZString &other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Find(other, pos, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::Insert(pos, other);
 }
-int32_t cRZString::RFind(const char *other, uint32_t pos, bool caseSensitive) const
+
+cRZString *__fastcall cRZStringAdapters::InsertCharLen(cRZString *self, void *, uint32_t pos, const char *other,
+                                                       uint32_t len)
 {
-    [[msvc::forceinline_calls]] return Self(this)->RFind(other, pos, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::Insert(pos, other, len);
 }
-int32_t cRZString::RFind(const cIGZString &other, uint32_t pos, bool caseSensitive) const
+
+cRZString *__fastcall cRZStringAdapters::ReplaceString(cRZString *self, void *, uint32_t pos, const cIGZString &other)
 {
-    [[msvc::forceinline_calls]] return Self(this)->RFind(other, pos, caseSensitive);
+    [[msvc::forceinline_calls]] return self->cRZString::Replace(pos, other);
 }
-// Slot 31 (__cdecl, `this` on the stack): formats through this string's own slot 32, as cRZString::Sprintf.
-cIGZString *cRZString::Sprintf(const char *fmt, ...)
+
+cRZString *__fastcall cRZStringAdapters::ReplaceCharCount(cRZString *self, void *, uint32_t pos, const char *other,
+                                                          uint32_t count)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::Replace(pos, other, count);
+}
+
+cRZString *__fastcall cRZStringAdapters::Erase(cRZString *self, void *, uint32_t pos, uint32_t count)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::Erase(pos, count);
+}
+
+int32_t __fastcall cRZStringAdapters::FindString(const cRZString *self, void *, const cIGZString &other, uint32_t pos,
+                                                 bool cs)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::Find(other, pos, cs);
+}
+
+int32_t __fastcall cRZStringAdapters::FindChar(const cRZString *self, void *, const char *other, uint32_t pos, bool cs)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::Find(other, pos, cs);
+}
+
+int32_t __fastcall cRZStringAdapters::RFindString(const cRZString *self, void *, const cIGZString &other, uint32_t pos,
+                                                  bool cs)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::RFind(other, pos, cs);
+}
+
+int32_t __fastcall cRZStringAdapters::RFindChar(const cRZString *self, void *, const char *other, uint32_t pos, bool cs)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::RFind(other, pos, cs);
+}
+
+// Slot 31's body (a variadic member cannot be forwarded to): formats through the string's own slot 32, as the member.
+cRZString *__cdecl cRZStringAdapters::Sprintf(cRZString *self, const char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
-    SprintfVaList(fmt, args);
+    self->SprintfVaList(fmt, args);
     va_end(args);
-    return this;
-}
-cIGZString *cRZString::SprintfVaList(const char *fmt, va_list args)
-{
-    [[msvc::forceinline_calls]] return Self(this)->SprintfVaList(fmt, args)->AsInterface();
-}
-void *cRZString::DeletingDestructor(uint32_t flags)
-{
-    [[msvc::forceinline_calls]] return Self(this)->DeletingDestruct(flags);
+    return self;
 }
 
-} // namespace rzface
+cRZString *__fastcall cRZStringAdapters::SprintfVaList(cRZString *self, void *, const char *fmt, va_list args)
+{
+    [[msvc::forceinline_calls]] return self->cRZString::SprintfVaList(fmt, args);
+}
+
+bool cRZString::SkipPast(char separator)
+{
+    const size_t found = mString.find(separator, 0);
+    if (found == std::string::npos) {
+        mString.erase(0);
+        return false;
+    }
+    mString.erase(0, found + 1);
+    return true;
+}
+
+bool cRZString::SplitAt(char separator, cRZString &out)
+{
+    const size_t pos = mString.find(separator, 0);
+    if (pos == std::string::npos) {
+        out.mString.erase(0);
+        mString.swap(out.mString);
+        return false;
+    }
+    out.mString.assign(mString, 0, pos);
+    mString.erase(0, pos + 1);
+    return true;
+}
+
+bool __fastcall cRZStringAdapters::SkipPast(cRZString *self, void *, char separator)
+{
+    return self->SkipPast(separator);
+}
+
+bool __fastcall cRZStringAdapters::SplitAt(cRZString *self, void *, char separator, cRZString &out)
+{
+    return self->SplitAt(separator, out);
+}
+

@@ -134,7 +134,7 @@ DIFF_TEST(Meta_Place_RotateZ, 0xc017e0)
             static const float kAngles[] = {0.0f, 1.0f, -1.0f, 3.1415927f, 1.5707964f, 6.2831855f, 1e10f, 123456.7f,
                                             std::numeric_limits<float>::infinity()};
             const float angle = r() % 3 == 0 ? kAngles[r() % std::size(kAngles)] : Wild(r);
-            if (mode) fx::MetaRotateZ(&t, nullptr, angle);
+            if (mode) t.RotateZ(angle);
             else ctx.Original<RotateFn>(0xc017e0)(&t, angle);
             PushWords(b, &t, sizeof(t));
         }

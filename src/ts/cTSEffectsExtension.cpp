@@ -2,7 +2,9 @@
 
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
+#include "ts/cTSCommonSystem.h"
+#include "ts/cTSEffectsManager.h"
+#include "sg/cCameraEffectsSupport.h"
 #include "rz/Singleton_20ddfb.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGUtilities.h" // GetNodeTag, FindNodeByName
@@ -12,31 +14,25 @@
 #include <unordered_map>
 #include <functional>
 #include <vector>
+#include "ifaces/cIGZFrameWork.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 
 namespace nGZSceneGraph {
 namespace {
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-using AddRefFn = uint32_t(__thiscall *)(void *);
-
-void ReleaseObject(void *p) { if (p) VirtualCall<ReleaseFn, 2>(p); }
-
-using GetSystemServiceFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-using GetEffectsManagerFn = void *(__thiscall *)(void *);
-using CreateVisualEffectFn = uint8_t(__thiscall *)(void *, const char *, void **);
-
 constexpr uint32_t kCommonSystemClass = 0x8af76dc8;
 constexpr uint32_t kCommonSystemIid = 0x4af76d8c;
 
 // The effects manager of the common system service (not counted, as in the original): the framework's system service,
 // asked through its slot 5, then its slot 4. A missing framework or service gives null (the original dereferences them).
-void *GetEffectsManagerService()
+cITSEffectsManager *GetEffectsManagerService()
 {
     ScopedRef common{nullptr};
-    if (void *const framework = GetServiceObject())
-        VirtualCall<GetSystemServiceFn, 5>(framework, kCommonSystemClass, kCommonSystemIid, &common.mObject);
-    void *const effects = common.mObject ? VirtualCall<GetEffectsManagerFn, 4>(common.mObject) : nullptr;
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kCommonSystemClass, kCommonSystemIid, reinterpret_cast<void **>(&common.mObject));
+    auto *const effects = common.mObject ? static_cast<cITSCommonSystem *>(common.mObject)->GetEffectsManager() : nullptr;
     common.ReleaseObject();
-    return effects;
+    return static_cast<cITSEffectsManager *>(effects);
 }
 
 // The registry's hash of a record's key.
@@ -92,7 +88,7 @@ TSEffectRecord **cTSEffectsExtension::RemoveRecord(TSEffectRecord **result, TSEf
     --mRegistry.count;
     record->previous->next = next;
     next->previous = record->previous;
-    ReleaseObject(record->instance);
+    if (record->instance) static_cast<cIGZUnknown *>(record->instance)->Release();
     record->firstText.~basic_string();
     record->secondText.~basic_string();
     ::operator delete(record, sizeof(TSEffectRecord));
@@ -102,27 +98,19 @@ TSEffectRecord **cTSEffectsExtension::RemoveRecord(TSEffectRecord **result, TSEf
 
 void cTSEffectsExtension::ApplyStateBytes(void *instance)
 {
-    using SetValueFn = void(__thiscall *)(void *, uint32_t);
-    VirtualCall<SetValueFn, 7>(instance, *(reinterpret_cast<uint8_t *>(this) + 0x42));
-    VirtualCall<SetValueFn, 8>(instance, *(reinterpret_cast<uint8_t *>(this) + 0x41));
+    static_cast<nTSSG::cITSVisualEffectFull *>(instance)->SetSuspended(mState.suspended);
+    static_cast<nTSSG::cITSVisualEffectFull *>(instance)->SetHidden(mState.hidden);
 }
 
 void cTSEffectsExtension::ConfigureInstance(void *instance, void *node)
 {
-    using SetNodeFn = void(__thiscall *)(void *, uint32_t, void *);
-    VirtualCall<SetNodeFn, 14>(instance, 2, node);
+    static_cast<nTSSG::cITSVisualEffectFull *>(instance)->SetResource(2, static_cast<cIGZUnknown *>(node));
     ApplyStateBytes(instance);
 }
 
 TSEffectRecordKey::TSEffectRecordKey(const std::string &firstText, const std::string &secondText, uint32_t value)
-    : discriminator(value)
+    : first(firstText), second(secondText), discriminator(value)
 {
-    first.mVTable = cRZString::VTable();
-    first.mString = firstText;
-    first.mRefCount = 0;
-    second.mVTable = cRZString::VTable();
-    second.mString = secondText;
-    second.mRefCount = 0;
 }
 
 TSEffectRecordKey::TSEffectRecordKey(const TSEffectFindKey &key)
@@ -138,7 +126,7 @@ TSEffectRecordKey::TSEffectRecordKey(const TSEffectRecordKey &other)
 TSEffectRecordValue::TSEffectRecordValue(void *object, uint32_t kindValue, uint8_t flagValue)
     : instance(object), kind(kindValue), flag(flagValue)
 {
-    if (instance) VirtualCall<AddRefFn, 1>(instance);
+    if (instance) static_cast<nTSSG::cITSVisualEffectFull *>(instance)->AddRef();
 }
 
 TSEffectRecordValue::TSEffectRecordValue(const TSEffectRecordValue &other)
@@ -148,7 +136,7 @@ TSEffectRecordValue::TSEffectRecordValue(const TSEffectRecordValue &other)
 
 TSEffectRecordValue::~TSEffectRecordValue()
 {
-    ReleaseObject(instance);
+    if (instance) static_cast<cIGZUnknown *>(instance)->Release();
 }
 
 namespace {
@@ -183,56 +171,24 @@ void cTSEffectsExtension::DestroyRegistry()
     reinterpret_cast<RecordMap *>(&mRegistry)->~RecordMap();
 }
 
-cTSEffectsExtension::cTSEffectsExtension()
+cIExtension *__cdecl cTSEffectsExtension::Create()
 {
-    Construct(1);
+    return new cTSEffectsExtension;
 }
 
-cTSEffectsExtension *cTSEffectsExtension::Construct(uint32_t)
+cTSEffectsExtension::cTSEffectsExtension()
 {
-    mRegistry.unknown0 = 0x3f800000;
-    mRegistry.sentinel = nullptr;
-    mRegistry.count = 0;
-    mRegistry.buckets = nullptr;
-    mRegistry.bucketEnd = nullptr;
-    mRegistry.bucketCapacityEnd = nullptr;
-    mRegistry.bucketMask = 7;
-    mRegistry.bucketCount = 8;
-    mUnknown40 = 0;
-    mUnknown44 = 6;
-    mText.Construct();
-    mText.mString.clear();
-
-    // The list's sentinel and the eight two-word bucket ranges are separate game-heap allocations.
-    auto *sentinel = static_cast<TSEffectRecord *>(::operator new(sizeof(TSEffectRecord)));
-    mRegistry.sentinel = sentinel;
-    sentinel->next = sentinel;
-    sentinel->previous = sentinel;
-    auto **buckets = static_cast<uint32_t **>(::operator new(0x40));
-    mRegistry.buckets = buckets;
-    mRegistry.bucketEnd = buckets + 16;
-    mRegistry.bucketCapacityEnd = buckets + 16;
-    for (size_t i = 0; i < 8; ++i) {
-        buckets[2 * i] = reinterpret_cast<uint32_t *>(sentinel);
-        buckets[2 * i + 1] = reinterpret_cast<uint32_t *>(sentinel);
-    }
-    return this;
+    ::new (&mRegistry) RecordMap;
 }
 
 cTSEffectsExtension::~cTSEffectsExtension()
 {
-    Destruct();
-}
-
-void cTSEffectsExtension::Destruct()
-{
     DestroyRegistry();
-    mText.Destruct();
 }
 
 cTSEffectsExtension *cTSEffectsExtension::DeletingDestructor(uint32_t flags)
 {
-    this->~cTSEffectsExtension();
+    this->cTSEffectsExtension::~cTSEffectsExtension();
     if (flags & 1) ::operator delete(this, kSize);
     return this;
 }
@@ -261,65 +217,60 @@ bool cTSEffectsExtension::IsKindOf(uint32_t iid)
     return iid == kEffectsIid || cExtension::IsKindOf(iid);
 }
 
-uint8_t cTSEffectsExtension::vf0()
+uint8_t cTSEffectsExtension::CaptureOwnerName()
 {
     cIObjectGraphNode *const owner = GetOwner();
     // 0xae7900 (ours); the owner as the game passes it.
     const char *const displayName =
         nGZSceneGraph::GetNodeTag(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(owner));
     if (displayName) mText.mString.assign(displayName);
-    else mText.Sprintf("node 0x%08x", static_cast<uint32_t>(reinterpret_cast<uintptr_t>(owner)));
+    else mText.Sprintf("node 0x%08x", reinterpret_cast<uintptr_t>(owner));
     return 1;
 }
 uint8_t cTSEffectsExtension::Dispatch(uint32_t operation, const char *name, const char *nodeName, uint32_t kind,
                                       uint32_t discriminator, uint32_t flag)
 {
-    void *const face = reinterpret_cast<uint8_t *>(this) + 0x18;
-    using FindFn = void *(__thiscall *)(void *, const char *, const char *, uint32_t);
-    using CreateFn = void *(__thiscall *)(void *, uint32_t, const char *, const char *, uint32_t, uint32_t);
-    using RemoveFn = uint32_t(__thiscall *)(void *, const char *, const char *, uint32_t);
-    using SetStateFn = void(__thiscall *)(void *, uint32_t);
     switch (operation) {
     case 0: {
-        void *instance = VirtualCall<FindFn, 6>(face, name, nodeName, discriminator);
-        if (!instance) instance = VirtualCall<CreateFn, 2>(face, kind, name, nodeName, discriminator, flag);
+        void *instance = FindEffect(name, nodeName, discriminator);
+        if (!instance) instance = CreateEffect(kind, name, nodeName, discriminator, flag);
         if (!instance) return 0;
-        VirtualCall<SetStateFn, 3>(instance, 0);
+        static_cast<nTSSG::cITSVisualEffectFull *>(instance)->StartEffect(0);
         return 1;
     }
     case 1: {
-        void *const instance = VirtualCall<FindFn, 6>(face, name, nodeName, discriminator);
+        void *const instance = FindEffect(name, nodeName, discriminator);
         if (!instance) return 0;
-        VirtualCall<SetStateFn, 4>(instance, 0);
+        static_cast<nTSSG::cITSVisualEffectFull *>(instance)->StopEffect(0);
         return 1;
     }
     case 2: {
-        void *instance = VirtualCall<FindFn, 6>(face, name, nodeName, discriminator);
-        if (!instance) instance = VirtualCall<CreateFn, 2>(face, kind, name, nodeName, discriminator, 0);
+        void *instance = FindEffect(name, nodeName, discriminator);
+        if (!instance) instance = CreateEffect(kind, name, nodeName, discriminator, 0);
         if (!instance) return 0;
-        VirtualCall<SetStateFn, 3>(instance, 1);
+        static_cast<nTSSG::cITSVisualEffectFull *>(instance)->StartEffect(1);
         return 1;
     }
     case 3: {
-        void *const instance = VirtualCall<FindFn, 6>(face, name, nodeName, discriminator);
+        void *const instance = FindEffect(name, nodeName, discriminator);
         if (!instance) return 0;
-        VirtualCall<SetStateFn, 4>(instance, 1);
-        return static_cast<uint8_t>(VirtualCall<RemoveFn, 5>(face, name, nodeName, discriminator));
+        static_cast<nTSSG::cITSVisualEffectFull *>(instance)->StopEffect(1);
+        return static_cast<uint8_t>(RemoveEffect(name, nodeName, discriminator));
     }
     case 4: {
         // A standalone effect: made and started, not registered; the instance is released again on the way out.
-        void *const effects = GetEffectsManagerService();
+        auto *const effects = GetEffectsManagerService();
         void *instance = nullptr;
         void *const node = FindEffectNode(nodeName, GetOwner());
         if (node && effects) {
-            if (VirtualCall<CreateVisualEffectFn, 14>(effects, name, &instance)) {
+            if (effects->CreateVisualEffect(name, &instance)) {
                 ConfigureInstance(instance, node);
-                VirtualCall<SetStateFn, 3>(instance, 0);
-                ReleaseObject(instance);
+                static_cast<nTSSG::cITSVisualEffectFull *>(instance)->StartEffect(0);
+                if (instance) static_cast<cIGZUnknown *>(instance)->Release();
                 return 1;
             }
         }
-        ReleaseObject(instance);
+        if (instance) static_cast<cIGZUnknown *>(instance)->Release();
         return 0;
     }
     default:
@@ -339,22 +290,22 @@ void *cTSEffectsExtension::CreateEffect(uint32_t kind, const char *name, const c
     FindRecord(&found, &key, RecordHash(key.firstText, key.secondText, key.discriminator));
     if (found.found) return nullptr;
 
-    void *const effects = GetEffectsManagerService();
+    auto *const effects = GetEffectsManagerService();
     void *instance = nullptr;
     void *result = nullptr;
     if (effects) {
         // The manager's factory name: the debug stand-in while the debug byte (face +0x2b) is set.
-        const char *const factoryName = *(reinterpret_cast<uint8_t *>(this) + 0x43) ? "debugEffect" : name;
-        if (VirtualCall<CreateVisualEffectFn, 14>(effects, factoryName, &instance)) {
+        const char *const factoryName = mState.debugEffect ? "debugEffect" : name;
+        if (effects->CreateVisualEffect(factoryName, &instance)) {
             ConfigureInstance(instance, node);
             // The first record switches the extension to bound (face +0x10 is the registry's count).
-            if (mRegistry.count == 0 && *(reinterpret_cast<uint8_t *>(this) + 0x40) == 0)
-                *(reinterpret_cast<uint8_t *>(this) + 0x40) = 1;
+            if (mRegistry.count == 0 && mState.bound == 0)
+                mState.bound = 1;
             InsertRecord(key, instance, kind, flag);
             result = instance;
         }
     }
-    ReleaseObject(instance);
+    if (instance) static_cast<cIGZUnknown *>(instance)->Release();
     return result;
 }
 void *cTSEffectsExtension::FindEffectNode(const char *name, void *node)
@@ -363,12 +314,11 @@ void *cTSEffectsExtension::FindEffectNode(const char *name, void *node)
         return node;
     return nGZSceneGraph::FindNodeByName(name, static_cast<nGZSceneGraph::cICompositionTreeNode *>(node), 0xf);
 }
-bool cTSEffectsExtension::vf3(const uint16_t *name, std::vector<uint16_t> *out)
+bool cTSEffectsExtension::CollectDiscriminators(const uint16_t *name, std::vector<uint16_t> *out)
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
-        using GetNameFn = const uint16_t *(__thiscall *)(void *);
-        const uint16_t *candidate = VirtualCall<GetNameFn, 5>(&record->nameProviderVTable);
+        const uint16_t *candidate = reinterpret_cast<const uint16_t *>(reinterpret_cast<const cIGZString *>(&record->nameProviderVTable)->ToChar());
         const uint16_t *left = candidate;
         const uint16_t *right = name;
         while (*left && *left == *right) { ++left; ++right; }
@@ -381,8 +331,7 @@ bool cTSEffectsExtension::RemoveByInstance(void *instance)
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->instance == instance) {
-            using SetActiveFn = void(__thiscall *)(void *, uint32_t);
-            VirtualCall<SetActiveFn, 4>(record->instance, 1);
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StopEffect(1);
             TSEffectRecord *next;
             RemoveRecord(&next, record);
             return 1;
@@ -390,7 +339,7 @@ bool cTSEffectsExtension::RemoveByInstance(void *instance)
     }
     return 0;
 }
-uint32_t cTSEffectsExtension::vf5(const char *first, const char *second, uint32_t discriminator)
+uint32_t cTSEffectsExtension::RemoveEffect(const char *first, const char *second, uint32_t discriminator)
 {
     TSEffectFindKey key{};
     key.firstText.assign(first);
@@ -403,10 +352,8 @@ uint32_t cTSEffectsExtension::vf5(const char *first, const char *second, uint32_
     FindRecord(&result, &key, hash);
     if (auto *record = result.found) {
         if (record->instance) {
-            using IsActiveFn = uint8_t(__thiscall *)(void *);
-            if (VirtualCall<IsActiveFn, 5>(record->instance)) {
-                using SetActiveFn = void(__thiscall *)(void *, uint32_t);
-                VirtualCall<SetActiveFn, 4>(record->instance, 1);
+            if (static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning()) {
+                static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StopEffect(1);
             }
         }
         TSEffectRecord *next;
@@ -415,7 +362,7 @@ uint32_t cTSEffectsExtension::vf5(const char *first, const char *second, uint32_
     // 0xcc6620 explicitly clears AL on every exit; callers observe this byte result.
     return 0;
 }
-void *cTSEffectsExtension::vf6(const char *first, const char *second, uint32_t discriminator)
+void *cTSEffectsExtension::FindEffect(const char *first, const char *second, uint32_t discriminator)
 {
     TSEffectFindKey key{};
     key.firstText.assign(first);
@@ -428,35 +375,31 @@ void *cTSEffectsExtension::vf6(const char *first, const char *second, uint32_t d
     FindRecord(&result, &key, hash);
     return result.found ? result.found->instance : nullptr;
 }
-void cTSEffectsExtension::vf7(uint8_t flag, int32_t kind)
+void cTSEffectsExtension::StopByKind(uint8_t flag, int32_t kind)
 {
     if (flag != 0) {
-        vf8(static_cast<uint32_t>(kind));
+        RemoveByKind(static_cast<uint32_t>(kind));
         return;
     }
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (kind != 0 && static_cast<int32_t>(record->kind) != kind) continue;
         if (!record->instance) continue;
-        using IsActiveFn = uint8_t(__thiscall *)(void *);
-        using SetValueFn = void(__thiscall *)(void *, uint32_t);
-        if (VirtualCall<IsActiveFn, 5>(record->instance) && record->flag == 0)
-            VirtualCall<SetValueFn, 4>(record->instance, 0);
+        if (static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning() && record->flag == 0)
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StopEffect(0);
     }
 }
-void cTSEffectsExtension::vf8(uint32_t kind)
+void cTSEffectsExtension::RemoveByKind(uint32_t kind)
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel;) {
         auto *const next = record->next;
         if ((kind == 0 || record->kind == kind) && record->instance) {
-            using IsActiveFn = uint8_t(__thiscall *)(void *);
-            if (VirtualCall<IsActiveFn, 5>(record->instance) && record->flag == 0) {
-                using SetValueFn = void(__thiscall *)(void *, uint32_t);
-                VirtualCall<SetValueFn, 4>(record->instance, 1);
+            if (static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning() && record->flag == 0) {
+                static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StopEffect(1);
                 void *const instance = record->instance;
                 record->instance = nullptr;
-                ReleaseObject(instance);
+                if (instance) static_cast<cIGZUnknown *>(instance)->Release();
                 TSEffectRecord *removedNext;
                 RemoveRecord(&removedNext, record);
             }
@@ -464,7 +407,7 @@ void cTSEffectsExtension::vf8(uint32_t kind)
         record = next;
     }
 }
-void cTSEffectsExtension::vf9(uint8_t flag)
+void cTSEffectsExtension::ReleaseUnused(uint8_t flag)
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel;) {
@@ -474,18 +417,14 @@ void cTSEffectsExtension::vf9(uint8_t flag)
                 TSEffectRecord *removedNext;
                 RemoveRecord(&removedNext, record);
             } else {
-                using IsActiveFn = uint8_t(__thiscall *)(void *);
-                const bool active = VirtualCall<IsActiveFn, 5>(record->instance) != 0;
-                using IsReadyFn = uint8_t(__thiscall *)(void *);
-                if (!active || (flag != 0 && VirtualCall<IsReadyFn, 6>(record->instance) != 0)) {
-                    using AddRefFn = uint32_t(__thiscall *)(void *);
-                    using ReleaseFn = uint32_t(__thiscall *)(void *);
-                    VirtualCall<AddRefFn, 1>(record->instance);
-                    const int32_t references = static_cast<int32_t>(VirtualCall<ReleaseFn, 2>(record->instance));
+                const bool active = static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning() != 0;
+                if (!active || (flag != 0 && static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->Slot6() != 0)) {
+                    static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->AddRef();
+                    const int32_t references = static_cast<int32_t>(static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->Release());
                     if (references < 3) {
                         void *const instance = record->instance;
                         record->instance = nullptr;
-                        VirtualCall<ReleaseFn, 2>(instance);
+                        static_cast<nTSSG::cITSVisualEffectFull *>(instance)->Release();
                         TSEffectRecord *removedNext;
                         RemoveRecord(&removedNext, record);
                     }
@@ -495,71 +434,65 @@ void cTSEffectsExtension::vf9(uint8_t flag)
         record = next;
     }
 }
-void cTSEffectsExtension::vf10(uint32_t value)
+void cTSEffectsExtension::SetHidden(uint32_t value)
 {
-    auto *const byte = reinterpret_cast<uint8_t *>(this) + 0x41;
+    auto *const byte = &mState.hidden;
     if (*byte == static_cast<uint8_t>(value)) return;
     *byte = static_cast<uint8_t>(value);
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->instance) {
-            using SetValueFn = void(__thiscall *)(void *, uint32_t);
-            VirtualCall<SetValueFn, 8>(record->instance, value);
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->SetHidden(value);
         }
     }
 }
-void cTSEffectsExtension::vf11(uint32_t value)
+void cTSEffectsExtension::SetSuspended(uint32_t value)
 {
-    auto *const byte = reinterpret_cast<uint8_t *>(this) + 0x42;
+    auto *const byte = &mState.suspended;
     if (*byte == static_cast<uint8_t>(value)) return;
     *byte = static_cast<uint8_t>(value);
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->instance) {
-            using SetValueFn = void(__thiscall *)(void *, uint32_t);
-            VirtualCall<SetValueFn, 7>(record->instance, value);
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->SetSuspended(value);
         }
     }
 }
-void cTSEffectsExtension::vf12(uint32_t a, uint32_t b, uint32_t c)
+void cTSEffectsExtension::SendEvent(uint32_t event, const float *values, uint32_t count)
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->instance) {
-            using CallFn = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-            VirtualCall<CallFn, 13>(record->instance, a, b, c);
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->Event(event, values, count);
         }
     }
 }
-void cTSEffectsExtension::vf13(uint32_t a, uint32_t b)
+void cTSEffectsExtension::SetResource(uint32_t kind, cIGZUnknown *resource)
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->instance) {
-            using CallFn = void(__thiscall *)(void *, uint32_t, uint32_t);
-            VirtualCall<CallFn, 14>(record->instance, a, b);
+            static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->SetResource(kind, resource);
         }
     }
 }
-void cTSEffectsExtension::vf14()
+void cTSEffectsExtension::Unbind()
 {
     // The original slot is entered through the +0x18 effects face and tests face+0x28.
-    auto *const bound = reinterpret_cast<uint8_t *>(this) + 0x40;
+    auto *const bound = &mState.bound;
     if (*bound == 0) return;
     *bound = 0;
-    vf9(0);
+    ReleaseUnused(0);
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (!record->instance) continue;
-        using SetValueFn = void(__thiscall *)(void *, uint32_t);
-        using SetPairFn = void(__thiscall *)(void *, uint32_t, uint32_t);
-        VirtualCall<SetValueFn, 4>(record->instance, 1);
-        VirtualCall<SetPairFn, 14>(record->instance, 2, 0);
+        static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StopEffect(1);
+        static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->SetResource(2, nullptr);
     }
 }
-void cTSEffectsExtension::vf15()
+void cTSEffectsExtension::Bind()
 {
-    auto *const bound = reinterpret_cast<uint8_t *>(this) + 0x40;
+    auto *const bound = &mState.bound;
     if (*bound != 0) return;
     *bound = 1;
     void *const owner = GetOwner();
@@ -568,48 +501,41 @@ void cTSEffectsExtension::vf15()
         if (!record->instance) continue;
         void *const node = FindEffectNode(record->secondText.c_str(), owner);
         if (!node) continue;
-        using SetNodeFn = void(__thiscall *)(void *, uint32_t, void *);
-        using SetStateFn = void(__thiscall *)(void *, uint32_t);
-        VirtualCall<SetNodeFn, 14>(record->instance, 2, node);
-        VirtualCall<SetStateFn, 3>(record->instance, 1);
+        static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->SetResource(2, static_cast<cIGZUnknown *>(node));
+        static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->StartEffect(1);
     }
 }
-uint8_t cTSEffectsExtension::vf16() { return static_cast<uint8_t>(mUnknown40); }
-uint8_t cTSEffectsExtension::vf17()
+uint8_t cTSEffectsExtension::IsBound() { return mState.bound; }
+uint8_t cTSEffectsExtension::HasRunningEffects()
 {
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (!record->instance) continue;
-        using IsActiveFn = uint8_t(__thiscall *)(void *);
-        if (VirtualCall<IsActiveFn, 5>(record->instance)) return 1;
+        if (static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning()) return 1;
     }
     return 0;
 }
 void cTSEffectsExtension::ReadRecords(void *stream)
 {
-    using GetByteFn = uint8_t(__thiscall *)(void *, uint8_t *);
-    using GetWordFn = uint8_t(__thiscall *)(void *, uint16_t *);
-    using GetDwordFn = uint8_t(__thiscall *)(void *, uint32_t *);
-    using GetStringFn = uint8_t(__thiscall *)(void *, cRZString *);
     // The original dereferences a null framework or common system unchecked; here the manager is then null.
-    void *const effects = GetEffectsManagerService();
+    auto *const effects = GetEffectsManagerService();
     nTSSG::SGLocalString first, second;
     void *instance = nullptr;
     uint16_t version = 0;
-    VirtualCall<GetWordFn, 7>(stream, &version);
+    As<ifaces::cIGZIStream>(stream)->GetUint16(&version);
     uint32_t count = 0;
     if (static_cast<uint16_t>(version - 1) < 2) {
-        VirtualCall<GetDwordFn, 9>(stream, &count);
+        As<ifaces::cIGZIStream>(stream)->GetUint32(&count);
         if (count - 1 < 999) {
             for (uint32_t index = 0; index < count; ++index) {
                 uint32_t discriminator = 0, kind = 0;
                 // A version 1 stream has no flag byte; the original then stores an uninitialised stack byte, 0 here.
                 uint8_t flag = 0;
-                VirtualCall<GetStringFn, 15>(stream, &first.value);
-                VirtualCall<GetStringFn, 15>(stream, &second.value);
-                VirtualCall<GetDwordFn, 9>(stream, &discriminator);
-                VirtualCall<GetDwordFn, 9>(stream, &kind);
-                if (version > 1) VirtualCall<GetByteFn, 5>(stream, &flag);
+                As<ifaces::cIGZIStream>(stream)->GetGZStr(&first.value);
+                As<ifaces::cIGZIStream>(stream)->GetGZStr(&second.value);
+                As<ifaces::cIGZIStream>(stream)->GetUint32(&discriminator);
+                As<ifaces::cIGZIStream>(stream)->GetUint32(&kind);
+                if (version > 1) As<ifaces::cIGZIStream>(stream)->GetUint8(&flag);
                 TSEffectFindKey key{};
                 key.firstText = first.value.mString;
                 key.secondText = second.value.mString;
@@ -619,8 +545,8 @@ void cTSEffectsExtension::ReadRecords(void *stream)
                 if (!found.found && effects) {
                     void *const previous = instance;
                     instance = nullptr;
-                    ReleaseObject(previous);
-                    if (VirtualCall<CreateVisualEffectFn, 14>(effects, first.Text(), &instance)) {
+                    if (previous) static_cast<cIGZUnknown *>(previous)->Release();
+                    if (effects->CreateVisualEffect(first.Text(), &instance)) {
                         ApplyStateBytes(instance);
                         InsertRecord(key, instance, kind, flag);
                     }
@@ -628,39 +554,33 @@ void cTSEffectsExtension::ReadRecords(void *stream)
             }
         }
     }
-    ReleaseObject(instance);
+    if (instance) static_cast<cIGZUnknown *>(instance)->Release();
 }
-void cTSEffectsExtension::vf19(void *writer)
+void cTSEffectsExtension::WriteRecords(void *writer)
 {
-    void *const face = reinterpret_cast<uint8_t *>(this) + 0x18;
-    using ProcessUnusedFn = void(__thiscall *)(void *, uint32_t);
-    VirtualCall<ProcessUnusedFn, 9>(face, 1);
-    using WriteUintFn = uint32_t(__thiscall *)(void *, uint32_t);
-    using WriteStringFn = uint32_t(__thiscall *)(void *, const void *);
-    using WriteByteFn = uint32_t(__thiscall *)(void *, int8_t);
-    VirtualCall<WriteUintFn, 7>(writer, 2);
+    ReleaseUnused(1);
+    As<ifaces::cIGZOStream>(writer)->SetUint16(2);
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     uint32_t count = 0;
     for (auto *record = sentinel->next; record != sentinel; record = record->next)
         if (record->kind != 1) ++count;
-    VirtualCall<WriteUintFn, 9>(writer, count);
+    As<ifaces::cIGZOStream>(writer)->SetUint32(count);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
         if (record->kind == 1) continue;
-        VirtualCall<WriteStringFn, 15>(writer, &record->firstTextVTable);
-        VirtualCall<WriteStringFn, 15>(writer, &record->nameProviderVTable);
-        VirtualCall<WriteUintFn, 9>(writer, record->hashValue);
-        VirtualCall<WriteUintFn, 9>(writer, record->kind);
-        VirtualCall<WriteByteFn, 5>(writer, static_cast<int8_t>(record->flag));
+        As<ifaces::cIGZOStream>(writer)->SetGZStr(&record->firstTextVTable);
+        As<ifaces::cIGZOStream>(writer)->SetGZStr(&record->nameProviderVTable);
+        As<ifaces::cIGZOStream>(writer)->SetUint32(record->hashValue);
+        As<ifaces::cIGZOStream>(writer)->SetUint32(record->kind);
+        As<ifaces::cIGZOStream>(writer)->SetUint8(record->flag);
     }
 }
-void cTSEffectsExtension::SetByte2b(uint8_t value) { *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(this) + 0x43) = value; }
-void cTSEffectsExtension::SetWord2c(uint32_t value) { *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x44) = value; }
+void cTSEffectsExtension::SetDebugEffect(uint8_t value) { mState.debugEffect = value; }
+void cTSEffectsExtension::SetUnidentified44(uint32_t value) { mUnidentified44 = value; }
 std::string cTSEffectsExtension::StatusText()
 {
-    using IsActiveFn = uint8_t(__thiscall *)(void *);
     nTSSG::SGLocalString status, line;
     status.value.Sprintf("Effects status for '%s':\n", mText.mString.c_str());
-    if (*(reinterpret_cast<uint8_t *>(this) + 0x40) != 0) status.value.mString.append("  Effects are bound.\n", 21);
+    if (mState.bound != 0) status.value.mString.append("  Effects are bound.\n", 21);
     else status.value.mString.append("  Effects are unbound.\n", 23);
     auto *const sentinel = static_cast<TSEffectRecord *>(mRegistry.sentinel);
     for (auto *record = sentinel->next; record != sentinel; record = record->next) {
@@ -668,7 +588,7 @@ std::string cTSEffectsExtension::StatusText()
                            record->hashValue);
         status.value.mString.append(line.value.mString.c_str(), line.value.mString.size());
         if (!record->instance) status.value.mString.append(" is not instantiated\n", 21);
-        else if (VirtualCall<IsActiveFn, 5>(record->instance)) status.value.mString.append(" is started\n", 12);
+        else if (static_cast<nTSSG::cITSVisualEffectFull *>(record->instance)->IsEffectRunning()) status.value.mString.append(" is started\n", 12);
         else status.value.mString.append(" is stopped\n", 12);
     }
     return status.value.mString;
@@ -680,18 +600,9 @@ cTSEffectsExtension *__fastcall cTSEffectsExtensionAdapters::Construct(cTSEffect
 {
     return ::new (self) cTSEffectsExtension();
 }
-void __fastcall cTSEffectsExtensionAdapters::Destruct(cTSEffectsExtension *self, void *) { self->Destruct(); }
-cTSEffectsExtension *__fastcall cTSEffectsExtensionAdapters::DeletingDestructor(cTSEffectsExtension *self, void *, uint32_t flags)
+void __fastcall cTSEffectsExtensionAdapters::Destruct(cTSEffectsExtension *self, void *)
 {
-    return self->DeletingDestructor(flags);
-}
-bool __fastcall cTSEffectsExtensionAdapters::QueryInterface(void *face, void *, uint32_t iid, void **out)
-{
-    return reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0xc)->QueryInterface(iid, out);
-}
-uint32_t __fastcall cTSEffectsExtensionAdapters::ForwardNoArg(void *face, void *)
-{
-    return reinterpret_cast<cTSEffectsExtension *>(face)->AddRef();
+    self->cTSEffectsExtension::~cTSEffectsExtension();
 }
 void *__cdecl cTSEffectsExtensionAdapters::FindEffectNode(const char *name, void *node)
 {
@@ -710,112 +621,6 @@ TSEffectRecord **__fastcall cTSEffectsExtensionAdapters::RemoveRecord(void *regi
 {
     auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(registry) - 0x20);
     return self->RemoveRecord(result, record);
-}
-bool __fastcall cTSEffectsExtensionAdapters::RemoveByInstance(void *face, void *, void *instance)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->RemoveByInstance(instance);
-}
-uint8_t __fastcall cTSEffectsExtensionAdapters::HasActiveEffect(void *face, void *)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::vf17();
-}
-void __fastcall cTSEffectsExtensionAdapters::SetStateByte1(void *face, void *, uint32_t value)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf10(value);
-}
-void __fastcall cTSEffectsExtensionAdapters::SetStateByte2(void *face, void *, uint32_t value)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf11(value);
-}
-void __fastcall cTSEffectsExtensionAdapters::BroadcastThree(void *face, void *, uint32_t a, uint32_t b, uint32_t c)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf12(a, b, c);
-}
-void __fastcall cTSEffectsExtensionAdapters::BroadcastTwo(void *face, void *, uint32_t a, uint32_t b)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf13(a, b);
-}
-void __fastcall cTSEffectsExtensionAdapters::FilterActive(void *face, void *, uint8_t flag, int32_t kind)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf7(flag, kind);
-}
-void __fastcall cTSEffectsExtensionAdapters::RemoveActive(void *face, void *, uint32_t kind)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf8(kind);
-}
-void __fastcall cTSEffectsExtensionAdapters::Unbind(void *face, void *)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf14();
-}
-bool __fastcall cTSEffectsExtensionAdapters::CollectNamed(void *face, void *, const uint16_t *name,
-                                                          std::vector<uint16_t> *out)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::vf3(name, out);
-}
-uint8_t __fastcall cTSEffectsExtensionAdapters::GetDisplayName(void *face, void *)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::vf0();
-}
-void __fastcall cTSEffectsExtensionAdapters::BindEffects(void *face, void *)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf15();
-}
-void *__fastcall cTSEffectsExtensionAdapters::FindInstance(void *face, void *, const char *first,
-                                                            const char *second, uint32_t discriminator)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::vf6(first, second, discriminator);
-}
-uint32_t __fastcall cTSEffectsExtensionAdapters::RemoveByKey(void *face, void *, const char *first,
-                                                              const char *second, uint32_t discriminator)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::vf5(first, second, discriminator);
-}
-void __fastcall cTSEffectsExtensionAdapters::ProcessUnused(void *face, void *, uint8_t flag)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf9(flag);
-}
-uint8_t __fastcall cTSEffectsExtensionAdapters::Dispatch(void *face, void *, uint32_t operation, const char *name,
-                                                          const char *nodeName, uint32_t kind, uint32_t discriminator,
-                                                          uint32_t flag)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::Dispatch(operation, name, nodeName, kind, discriminator, flag);
-}
-void *__fastcall cTSEffectsExtensionAdapters::CreateEffect(void *face, void *, uint32_t kind, const char *name,
-                                                            const char *nodeName, uint32_t discriminator, uint8_t flag)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    return self->cTSEffectsExtension::CreateEffect(kind, name, nodeName, discriminator, flag);
-}
-void __fastcall cTSEffectsExtensionAdapters::ReadRecords(void *face, void *, void *stream)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::ReadRecords(stream);
-}
-void __fastcall cTSEffectsExtensionAdapters::BuildStatusText(void *face, void *)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::BuildStatusText();
-}
-void __fastcall cTSEffectsExtensionAdapters::WriteRecords(void *face, void *, void *writer)
-{
-    auto *self = reinterpret_cast<cTSEffectsExtension *>(static_cast<uint8_t *>(face) - 0x18);
-    self->cTSEffectsExtension::vf19(writer);
 }
 
 } // namespace nGZSceneGraph

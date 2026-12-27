@@ -3,14 +3,16 @@
 #include "rz/RZMessageServer.h"
 #include "gz/cGZWinIMEServerW32.h"
 
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "gz/cCanvasW32.h" // cCanvasW32::KeyModifiers
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cGZCanvas.h" // cIGZCanvasW32
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZMessageServer.h"
 #include "rz/RZTextConvert.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/cRZLanguageManager.h"
 
 #include <string>
 
@@ -21,7 +23,7 @@ namespace {
 template <class Ref> void GetService(uint32_t id, uint32_t iid, Ref &out)
 {
     void **const slot = out.AsPPVoid();
-    if (void *const framework = GetServiceObject()) As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, slot);
+    if (cIGZFrameWork *const framework = RZFramework()) framework->GetSystemService(id, iid, slot);
 }
 
 // A bool's byte as stored or passed: the original compares, tests and stores the raw byte (callers may pass any byte).
@@ -29,12 +31,10 @@ template <class Ref> void GetService(uint32_t id, uint32_t iid, Ref &out)
 uint8_t RawByte(const bool &value) { return *reinterpret_cast<const volatile uint8_t *>(&value); }
 void SetRawByte(bool &target, uint8_t value) { *reinterpret_cast<uint8_t *>(&target) = value; }
 
-constexpr uint32_t kLanguageServiceId = 0x441e5070, kLanguageServiceIid = 0x54b7d5;
-constexpr int kLanguageSlotCurrent = 7;   // the current language id
-constexpr int kLanguageSlotFromLayout = 12; // (keyboard layout) -> language id
-constexpr int kWindowSlotHandle = 4;      // the window filter face: the main window
-constexpr int kWindowSlotSetFilter = 6;   // (filter, add): adds or removes a window procedure filter
-constexpr int kServerSlotSend = 3;        // the IME message server (+0x2c, 0x64063387): send {id, data1..3}
+constexpr uint32_t kLanguageServiceId = 0x441e5070;
+
+// The language service as asked for (the manager's own interface).
+using LanguageRef = cRZAutoRefCount<cIGZLanguageManager>;
 
 // The cached message server (0x9c5a89, an original callee; cell 0x10f519c).
 cIGZUnknown *CachedMessageServer() { return static_cast<cIGZUnknown *>(GetCachedMessageServer()); }
@@ -42,9 +42,9 @@ cIGZUnknown *CachedMessageServer() { return static_cast<cIGZUnknown *>(GetCached
 // The language service's current language (0 without the service).
 uint32_t CurrentLanguage()
 {
-    UnknownRef languages;
-    GetService(kLanguageServiceId, kLanguageServiceIid, languages);
-    return languages ? RawSlot<kLanguageSlotCurrent>(languages.Get()) : 0;
+    LanguageRef languages;
+    GetService(kLanguageServiceId, cIGZLanguageManager::kIid, languages);
+    return languages ? languages->GetLanguage() : 0;
 }
 
 // The message mMessageServer sends (its handlers may write the data words).
@@ -68,19 +68,19 @@ using ImmSetOpenStatusFn = int(__stdcall *)(Himc context, int open);
 using ImmNotifyIMEFn = int(__stdcall *)(Himc context, uint32_t action, uint32_t index, uint32_t value);
 using DefWindowProcAFn = intptr_t(__stdcall *)(void *window, uint32_t message, uintptr_t wParam, intptr_t lParam);
 
-Himc GetContext(void *window) { return ImportFunction<ImmGetContextFn, 0xd9a0cc>()(window); }
-void ReleaseContext(void *window, Himc context) { ImportFunction<ImmReleaseContextFn, 0xd9a0e4>()(window, context); }
+Himc GetContext(void *window) { return ImportSlot<ImmGetContextFn, &ts2_rva_d9a0cc>()(window); }
+void ReleaseContext(void *window, Himc context) { ImportSlot<ImmReleaseContextFn, &ts2_rva_d9a0e4>()(window, context); }
 int32_t GetCompositionString(Himc context, uint32_t index, void *buffer, uint32_t bytes)
 {
-    return ImportFunction<ImmGetCompositionStringWFn, 0xd9a0e0>()(context, index, buffer, bytes);
+    return ImportSlot<ImmGetCompositionStringWFn, &ts2_rva_d9a0e0>()(context, index, buffer, bytes);
 }
 uint32_t GetCandidateList(Himc context, uint32_t index, void *list, uint32_t bytes)
 {
-    return ImportFunction<ImmGetCandidateListWFn, 0xd9a0d8>()(context, index, list, bytes);
+    return ImportSlot<ImmGetCandidateListWFn, &ts2_rva_d9a0d8>()(context, index, list, bytes);
 }
 int NotifyIME(Himc context, uint32_t action, uint32_t index, uint32_t value)
 {
-    return ImportFunction<ImmNotifyIMEFn, 0xd9a0d4>()(context, action, index, value);
+    return ImportSlot<ImmNotifyIMEFn, &ts2_rva_d9a0d4>()(context, action, index, value);
 }
 
 // imm.h values.
@@ -339,21 +339,21 @@ void cGZWinIMEServerW32::SetEnabled(bool enable)
     SetRawByte(mEnabled, raw);
     UnknownRef windows;
     GetService(kWindowServiceId, kWindowServiceIid, windows);
-    cIGZWinProcFilterW32 *const filter = this;
+    nGZGraphic4::cICanvasMessageHook *const hook = this;
     if (raw) {
         if (windows) {
-            cIGZUnknown *window = nullptr;
-            if (windows->QueryInterface(kWindowFilterIid, reinterpret_cast<void **>(&window))) {
-                mWindow = RawSlot<kWindowSlotHandle, void *>(window);
-                RawSlot<kWindowSlotSetFilter>(window, filter, 1u);
+            nGZGraphic4::cIGZCanvasW32 *window = nullptr;
+            if (windows->QueryInterface(nGZGraphic4::cIGZCanvasW32::kIid, reinterpret_cast<void **>(&window))) {
+                mWindow = window->GetHwnd();
+                window->SetMessageHook(hook, true);
             }
             if (window) window->Release();
         }
     } else {
         if (windows) {
-            cIGZUnknown *window = nullptr;
-            if (windows->QueryInterface(kWindowFilterIid, reinterpret_cast<void **>(&window)))
-                RawSlot<kWindowSlotSetFilter>(window, filter, 0u);
+            nGZGraphic4::cIGZCanvasW32 *window = nullptr;
+            if (windows->QueryInterface(nGZGraphic4::cIGZCanvasW32::kIid, reinterpret_cast<void **>(&window)))
+                window->SetMessageHook(hook, false);
             if (window) window->Release();
         }
         mWindow = nullptr;
@@ -364,7 +364,7 @@ bool cGZWinIMEServerW32::IsOpen()
 {
     const Himc context = GetContext(mWindow);
     if (!context) return false;
-    const int open = ImportFunction<ImmGetOpenStatusFn, 0xd9a0d0>()(context);
+    const int open = ImportSlot<ImmGetOpenStatusFn, &ts2_rva_d9a0d0>()(context);
     ReleaseContext(mWindow, context);
     return open != 0;
 }
@@ -373,7 +373,7 @@ bool cGZWinIMEServerW32::SetOpen(bool open)
 {
     const Himc context = GetContext(mWindow);
     if (!context) return false;
-    const int done = ImportFunction<ImmSetOpenStatusFn, 0xd9a0e8>()(context, RawByte(open));
+    const int done = ImportSlot<ImmSetOpenStatusFn, &ts2_rva_d9a0e8>()(context, RawByte(open));
     ReleaseContext(mWindow, context);
     return done != 0;
 }
@@ -396,7 +396,7 @@ bool cGZWinIMEServerW32::SetCompositionString(const char16_t *text, uint32_t len
     if (!mWindow) return false;
     // ORIGINAL-BUG: the input context is never released here.
     const Himc context = GetContext(mWindow);
-    if (!ImportFunction<ImmSetCompositionStringWFn, 0xd9a0dc>()(context, kScsSetStr, text, length * 2, nullptr, 0))
+    if (!ImportSlot<ImmSetCompositionStringWFn, &ts2_rva_d9a0dc>()(context, kScsSetStr, text, length * 2, nullptr, 0))
         return false;
     cGZWinIMEServer::SetCompositionString(text, length);
     return true;
@@ -508,13 +508,13 @@ intptr_t cGZWinIMEServerW32::FilterMessage(void *window, uint32_t message, uintp
 {
     *handled = false;
     cIGZUnknown *const server = mMessageServer.Get(); // (null only before Init; the original does not test it)
-    const auto send = [server](ImeMessage &m) { RawSlot<kServerSlotSend>(server, &m); };
+    const auto send = [server](ImeMessage &m) { As<ifaces::cIGZMessageServer>(server)->MessageSend(&m); };
     switch (message) {
     case kWmInputLangChange: {
-        UnknownRef languages;
-        GetService(kLanguageServiceId, kLanguageServiceIid, languages);
+        LanguageRef languages;
+        GetService(kLanguageServiceId, cIGZLanguageManager::kIid, languages);
         if (languages) {
-            const uint32_t language = RawSlot<kLanguageSlotFromLayout>(languages.Get(), lParam);
+            const uint32_t language = languages->LanguageFromLcid(static_cast<uint32_t>(lParam)); // the keyboard layout
             mComposition.language = language;
             mCandidates.language = language;
         }
@@ -560,7 +560,7 @@ intptr_t cGZWinIMEServerW32::FilterMessage(void *window, uint32_t message, uintp
     case kWmImeSetContext:
         *handled = true;
         // The IME's own composition window is not shown (ISC_SHOWUICOMPOSITIONWINDOW cleared).
-        return ImportFunction<DefWindowProcAFn, 0xd9a524>()(window, message, wParam, lParam & 0x7fffffff);
+        return ImportSlot<DefWindowProcAFn, &ts2_rva_d9a524>()(window, message, wParam, lParam & 0x7fffffff);
     case kWmImeNotify:
         *handled = true;
         if (wParam == kImnChangeCandidate) {

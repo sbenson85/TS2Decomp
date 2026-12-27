@@ -9,8 +9,14 @@
 // buffer with a drawn size and spare capacity (0 now and then, so a push reallocates and copies the nodes already there),
 // and its lerp set (+0x78) a fake or null. The config is twelve drawn words (NaNs, zeros, negatives; the type 0..10 or
 // wild). The game's globals the creators read (the zero vector, the up normal, the two bounce axes, the direction table,
-// the five fixed colours, the min-side 1) are drawn too (NaN payloads among them) and restored after the test; the two
-// adjustment tables are the image's. The refresh switch 0xffde64 is drawn.
+// the five fixed colours, the min-side 1) are restored after the test. Only the zero vector and the up normal (owned
+// statics) are drawn; the bounce axes, the five fixed colours, the direction table (18 floats) and the min-side 1 are
+// literals in our source, so both sides get the game's values (the vectors and the 1 asserted equal to the image's
+// as-loaded ones before the overwrite; the direction table is .bss that the static initialiser 0x1393a0 fills, so it
+// is written unchecked). The narrowing: the earlier test drew those globals too (NaN payloads among them, the
+// direction table's 18 floats and the min-side 1 as wide floats); the game never changes them, and ours are
+// constants, so the test no longer asks for the drawn values (notes/feedback/261209j.md; the status rows of 0x2ccec0,
+// 0x2ccf10, 0x2ce130 and 0x2ceee0). The two adjustment tables are the image's. The refresh switch 0xffde64 is drawn.
 //
 // Fakes on both sides: the framework getter 0x1ae18d (slot 3 hands out pool nodes and lights by class id), the node
 // (AddRef / Release, layer slots 78 / 80 / 81, light 93), the standard light (AddRef / Release, 41-43), the name and
@@ -189,6 +195,25 @@ const uint32_t kVectorGlobals[] = {0x10d9424, 0xffd918, 0xffd900, 0xffd90c,
 constexpr uint32_t kDirections = 0x10d93a8; // six vectors
 constexpr uint32_t kMinSideOne = 0xd9c698;  // one float
 
+// What the image holds as loaded, and what our source's literals are: both sides get these values.
+const float kFixedValues[][3] = {{1, 0, 0}, {0, 1, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {1, 0, 1}};
+const float kFixedDirections[18] = {1, 0, 0, -1, -0.0f, -0.0f, 0, 1, 0, -0.0f, -1, -0.0f, 0, 0, 1, -0.0f, -0.0f, -1};
+
+// The literal each fixed global holds: its row in kFixedValues.
+const float *FixedValue(uint32_t rva)
+{
+    switch (rva) {
+    case 0xffd900: return kFixedValues[0];
+    case 0xffd90c: return kFixedValues[1];
+    case 0xffd9a0: return kFixedValues[2];
+    case 0xffd9ac: return kFixedValues[3];
+    case 0xffd9b8: return kFixedValues[4];
+    case 0xffd9dc: return kFixedValues[5];
+    default: return kFixedValues[6];
+    }
+}
+bool IsDrawn(uint32_t rva) { return rva == 0x10d9424 || rva == 0xffd918; }
+
 struct Globals : SavedGlobals {
     Globals()
     {
@@ -196,7 +221,14 @@ struct Globals : SavedGlobals {
         for (uint32_t rva : kVectorGlobals) Save(rva, 12);
         Save(kDirections, 72);
         Save(kMinSideOne, 4);
+        // The overwritten values must be what the image holds as loaded, or the narrowing would change what is tested.
+        // (The directions are .bss the static initialiser 0x1393a0 fills, which a difftest does not run: the image
+        // reads zero there, so that table can only be written, not checked.)
+        asLoaded = *GameAddress<float>(kMinSideOne) == 1.0f;
+        for (uint32_t rva : kVectorGlobals)
+            if (!IsDrawn(rva) && std::memcmp(GameAddress<float>(rva), FixedValue(rva), 12) != 0) asLoaded = false;
     }
+    bool asLoaded = false;
 };
 
 // ---- the drawn world ----
@@ -258,20 +290,21 @@ World Draw(uint32_t seed)
     if (gen() % 3 == 0) PutWord(gConfig, 0x20, 0x80000000u); // -0 too
     // the globals
     *GameAddress<uint8_t>(kRefreshSwitch) = gen() % 2 ? 0 : uint8_t(1 + gen() % 255);
+    // Only the owned zero vector and up normal are drawn: the others are literals in our source (the as-loaded game
+    // values), so the original side gets those values too (a documented narrowing, notes/feedback/261209j.md).
     for (uint32_t rva : kVectorGlobals) {
         float *v = GameAddress<float>(rva);
+        if (!IsDrawn(rva)) {
+            std::memcpy(v, FixedValue(rva), 12);
+            continue;
+        }
         const bool nan = gen() % 12 == 0;
         for (int k = 0; k < 3; ++k) v[k] = gen() % 3 ? float(int(gen() % 5) - 2) * 0.5f : Wide(gen, 1.0f);
         if (nan) v[gen() % 3] = NaN(gen);
         if (rva == 0x10d9424 && gen() % 2) v[0] = v[1] = v[2] = 0.0f;
     }
-    float *dirs = GameAddress<float>(kDirections);
-    const bool nanDirections = gen() % 6 == 0; // NaNs in several directions at once (the min-side light's operand order)
-    for (int i = 0; i < 18; ++i) {
-        dirs[i] = gen() % 8 ? float(int(gen() % 5) - 2) * 0.5f : Wide(gen, 1.0f);
-        if (nanDirections && gen() % 3 == 0) dirs[i] = NaN(gen);
-    }
-    *GameAddress<float>(kMinSideOne) = gen() % 4 ? 1.0f : Wide(gen, 2.0f);
+    std::memcpy(GameAddress<float>(kDirections), kFixedDirections, sizeof kFixedDirections);
+    *GameAddress<float>(kMinSideOne) = 1.0f;
     // the call
     static const uint32_t kMasks[] = {0, 1, 0xffffffffu, 0x80000000u, 0x55};
     w.tag = gen() % 3 ? gen() % 4 : gen();
@@ -334,7 +367,7 @@ void FreeSampleLights()
 
 // The stand-ins every test needs.
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     shape::StandIn name{0xae78f0, &nGZSceneGraph::SetNodeTag, &SetName};
     shape::StandIn direction{0xaeee30, &nGZSceneGraph::AimNode, &SetDirection};
     shape::StandIn lightMap{0x3c7d30, &cAmbientFromLightMapLight_Constructor, &MakeLightMapAmbient};
@@ -358,6 +391,7 @@ struct Scope {
 // Runs `call(side, world)` on both sides of each case at both precisions and compares.
 template <class Call> void Run(difftest::Context &ctx, const Scope &scope, const char *what, uint32_t cases, Call call)
 {
+    if (!scope.globals.asLoaded) ctx.Fail("%s: the image's fixed vectors or min-side 1 are not the as-loaded values", what);
     SidesAtBothPrecisions(ctx, what, cases, false, [&](uint32_t draw, int side) {
         const World w = Draw(draw);
         gLog.clear();

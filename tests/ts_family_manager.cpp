@@ -10,11 +10,12 @@
 // compared.
 #include "game_allocator.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cGZDBSegmentPackedFile.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/cRZString.h"
 #include "shape.h"
 #include "ts/cTSFamilyManager.h"
@@ -576,10 +577,12 @@ uint32_t SegRecordQuery(SObj *s, uint32_t *a)
     return 0;
 }
 uint32_t ReaderGet(SObj *s, uint32_t *a) { *reinterpret_cast<uint32_t *>(a[0]) = s->value[0]; return 1; }
-// The metadata object is new heap memory: log its version only.
+// The metadata object is new heap memory (a uint32 cRZVariant): log its words, the table word as the game's (a pair).
 void *__fastcall MetaSlot(SObj *self, void *, void *metadata)
 {
-    Ev({evCall, self->id, 19, 1, metadata ? static_cast<const UtilObjectB *>(metadata)->mArg : 0xdead});
+    if (!metadata) return Ev({evCall, self->id, 19, 1, 0xdead}), nullptr;
+    const auto *words = static_cast<const uint32_t *>(metadata);
+    Ev({evCall, self->id, 19, 1, vtpair::ToGame(words[0]), words[1], words[2], words[3], words[4]});
     return nullptr;
 }
 uint32_t LotsLotData(SObj *s, uint32_t *) { return s->value[4] % 5 ? P(&S(kLotData)) : 0; }
@@ -856,14 +859,14 @@ void Capture(Blob &b, bool alive = true)
         b.push_back(m->mRefCount);
         b.push_back(m->mGroup);
         b.push_back(m->mRecording);
-        for (auto pad : m->mPad2D) b.push_back(pad);
+        for (auto pad : m->mAlignmentPad) b.push_back(pad);
         CaptureVector(b, m->mFamilies);
         CaptureVector(b, m->mRemovedFamilies);
         b.push_back(0xc0e0);
         for (auto v : m->mMessageIds) b.push_back(v);
         b.push_back(0xc0e1);
         for (auto &e : m->mLog) {
-            const auto *s = reinterpret_cast<const cRZString *>(e.mString);
+            const cRZString *s = &e.mText;
             b.push_back(P(s->mVTable));
             b.push_back(s->mRefCount);
             b.push_back(uint32_t(std::hash<std::string>()(s->mString)));
@@ -882,8 +885,7 @@ void Capture(Blob &b, bool alive = true)
 bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    size_t at = 0;
-    while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+    const size_t at = vtpair::FirstDiff(a, b); // a vtable pair's two tables count as the same word
     if (at == a.size() && at == b.size()) return true;
     if (std::getenv("FAMGR_DUMP")) {
         for (const Blob *blob : {&a, &b}) {
@@ -983,7 +985,7 @@ DIFF_TEST(FamilyManager_Destructor, 0x4b4550)
             for (auto &id : m->mMessageIds) blocks.push_back(reinterpret_cast<const uint8_t *>(&id) - 0x10);
             for (auto &e : m->mLog) {
                 blocks.push_back(reinterpret_cast<const uint8_t *>(&e) - 8);
-                const auto *s = reinterpret_cast<const cRZString *>(e.mString);
+                const cRZString *s = &e.mText;
                 if (s->mString.capacity() > 15) blocks.push_back(s->mString.data());
             }
             difftest::FreeRecorder rec;

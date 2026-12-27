@@ -1,0 +1,2 @@
+{"rva": "0x54a160", "name": "FindPersonOnLot", "status": "verified", "src": "src/ts/PersonOnLot.cpp", "test": "tests/ui_winproc_pick_neighborhood_location_dialog.cpp", "notes": "PersonOnLot_FindPersonOnLot: neighbours known and not, on the lot and elsewhere, and without each service.", "original_calls": []}
+{"rva": "0x54b420", "name": "IsWitch", "status": "verified", "src": "src/ts/PersonOnLot.cpp", "test": "tests/ui_winproc_pick_neighborhood_location_dialog.cpp", "notes": "PersonOnLot_IsWitch: each bit of the word alone and missing, and nobody.", "original_calls": []}

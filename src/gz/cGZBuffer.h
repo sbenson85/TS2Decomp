@@ -1,6 +1,8 @@
 #pragma once
 #include "gz/cIGZBuffer.h"
 
+class cIGZBufferHardwareCache; // gz/cIGZDrawContextEngine.h
+
 #include <cstddef>
 #include <cstdint>
 
@@ -44,6 +46,7 @@ public:
 
     static void *operator new(size_t size);                // 0x54 bytes from the pool, any other size from the heap
     static void operator delete(void *block, size_t size); // 0x8c78b0's flags & 1 path (the pool's Free inline)
+    static rz::cRZFastFixedAllocator2<kSize> &Pool() { return ts2_rva_105f82c; } // the 0x54 pool (kPool)
 
     // 0x8c75d0: the creator the COM director registers (pool block, constructor; the primary face back).
     static cIGZBuffer *__cdecl Create();
@@ -135,7 +138,7 @@ public:
     uint8_t *mPixels;              // +0x40
     uint32_t mStride;              // +0x44: bytes per row
     uint32_t mLockFlags;           // +0x48
-    cIGZUnknown *mHardwareCache;   // +0x4c (slot 3 takes the buffer, slot 9 hears of transparency changes)
+    cIGZBufferHardwareCache *mHardwareCache; // +0x4c (Attach takes the buffer, Invalidate hears of transparency changes)
     cIGZUnknown *mOuter;           // +0x50
 };
 

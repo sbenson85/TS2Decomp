@@ -62,8 +62,8 @@ DIFF_TEST(cTSCASBodyPartSystem_AverageWeightedOffset, 0xce16d0)
     gEvents.reserve(1024);
     VTable vt = CopyVTable(ctx);
     Env env(ctx);
-    Redirect f1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect f2(ctx, 0xcf29b0, reinterpret_cast<const void *>(&F_cf29b0));
+    EntryLookup f1(&F_cf04b0);
+    shape::StandIn f2(0xcf29b0, &nTSCASCore::cTSCASBodyPartSystem::GetRegionMask, &F_cf29b0);
     const float choices[] = {1.0f, 1.0f, 0.5f, 0.0f, 0.99999994f, 1.0000001f, -1.0f};
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
@@ -97,7 +97,7 @@ DIFF_TEST(cTSCASBodyPartSystem_AverageWeightedOffset, 0xce16d0)
         const uint32_t a = rng() % 6, b = static_cast<uint32_t>(rng()), c = rng() % 4;
         Compare(ctx, "AverageWeightedOffset", sc, vt, [&](World &w, bool original) -> uint64_t {
             float out[4] = {-7.0f, -7.0f, -7.0f, -7.0f};
-            const uint8_t r = original ? orig(w.S(), a, b, c, morph, out) : w.S()->AverageWeightedOffset(a, b, c, morph, out);
+            const uint8_t r = original ? orig(w.S(), a, b, c, morph, out) : w.S()->AverageWeightedOffset(a, b, c, reinterpret_cast<const char *>(morph), out);
             uint32_t bits[4];
             std::memcpy(bits, out, sizeof(bits));
             gEvents.push_back({0xfff0, bits[0], bits[1], bits[2], bits[3]});

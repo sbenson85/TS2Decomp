@@ -1,5 +1,5 @@
 // cTSNHoodOccupantManager (0xd0 bytes, five vtables): differential tests of the core, the grid and the persistence (lane DI),
-// removal, queries and roads (lane FY), on three routes (lane FY, the standalone shape: docs/standalone-shape.md, "Tests").
+// removal, queries and roads (lane FY), and the road tracing and snapping members (lane 261216k), on three routes (lane FY, the standalone shape: docs/standalone-shape.md, "Tests").
 // Every case builds the same manager three times from one seed, runs the original (route 0), our vtable's slot (route 1) and the
 // adapter with a trap in the slot it forwards to (route 2), and compares the return, the whole object (fields, the four lists
 // with their capacities, every grid cell, the pending vertices, the id set, the vtable words coded), every fake occupant's
@@ -8,6 +8,7 @@
 // The vtables the objects carry are copies of the route's own (the game's on routes 0 and 2, ours on route 1) whose manager-face
 // slots 10, 12, 14, 16, 18 (FindOccupantsInRect and the four Create functions) are fakes, so the occupants the Read creates are
 // scripted fake occupants, not the game's occupant classes.
+#include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
 #include "heap_poison.h"
@@ -16,6 +17,7 @@
 #include "ifaces/cIGZOStream.h"
 #include "rz/RZMemory.h"
 #include "ts/cTSNHoodOccupantManager.h"
+#include "ts/cTSNHoodRoadOccupant.h"
 #include "ts_nhood_fakes.h"
 #include "ts_services_fixture.h"
 
@@ -25,6 +27,7 @@
 #include <deque>
 #include <new>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 #include <windows.h>
@@ -57,8 +60,14 @@ struct Occ {
     uint32_t mark;  // road slot 23 stores it
     uint32_t s25;   // road slot 25 (a byte in al)
     uint32_t trace; // tiles the stood-in tracer 0x4a8930 adds for this road
+    // lane 261216k: the road tiles (gTileVT, gRoadFaceVT)
+    float position[3];    // occupant slots 5 / 6
+    uint32_t connections; // road slot 18: bit per side
 };
 std::deque<Occ> gOccs;
+// Each occupant's id by address (NewOcc adds, ResetWorld clears): the captures look up every list entry, and a walk of
+// gOccs per entry made them quadratic in the occupants a run creates.
+std::unordered_map<const void *, uint32_t> gOccIds;
 uint32_t gNextId;
 void *gOccVT[40]{};
 Mgr *gBase; // the object under test: pointers into it are logged as offsets
@@ -87,15 +96,15 @@ uint32_t Norm(const void *p)
     const auto u = reinterpret_cast<uintptr_t>(p);
     if (!p) return 0;
     for (Fake *f : {&gApp, &gNbhd, &gService, &gNotifier, &gPersist, &gSeg, &gServer, &gMsg, &gData}) if (p == f) return 0x100 + f->id;
-    for (const Occ &o : gOccs) if (p == &o) return 0x2000 + o.id;
+    if (auto it = gOccIds.find(p); it != gOccIds.end()) return 0x2000 + it->second;
     if (gBase && u >= reinterpret_cast<uintptr_t>(gBase) && u < reinterpret_cast<uintptr_t>(gBase) + sizeof(Mgr)) return 0x1000 + uint32_t(u - reinterpret_cast<uintptr_t>(gBase));
     return 0xbad00000;
 }
 uint32_t OccId(const void *p)
 {
     if (!p) return 0;
-    for (const Occ &o : gOccs) if (p == &o) return o.id;
-    return 0xbad;
+    auto it = gOccIds.find(p);
+    return it != gOccIds.end() ? it->second : 0xbad;
 }
 
 // slot 0 QueryInterface(iid, out): answers with a counted pointer to itself when the iid is in its mask
@@ -145,6 +154,7 @@ Occ *NewOcc(uint32_t mask, uint32_t cells = 12)
     o.vt = gOccVT;
     o.refs = 1;
     o.id = ++gNextId;
+    gOccIds[&o] = o.id;
     o.next = nullptr;
     o.layer = o.id % 2;
     o.flag12 = 1;
@@ -434,13 +444,13 @@ Mgr *MakeManager(uint32_t seed, const Plan &plan)
     FillList(m->mRoads, plan.pre[1], rng, kRoad, cells);
     FillList(m->mModelRoads, plan.pre[2], rng, kModelRoad, cells);
     FillList(m->mProps, plan.pre[3], rng, kProp, cells);
-    new (&m->mGrid) std::vector<RefPtrVector>(plan.cx * plan.cy);
-    for (RefPtrVector &cell : m->mGrid) cell = RefPtrVector{};
+    new (&m->mGrid) std::vector<ServiceRefVector>(plan.cx * plan.cy);
+    for (ServiceRefVector &cell : m->mGrid) cell = ServiceRefVector{};
     for (uint32_t i = 0; i < ((gSkip & 2) ? 0 : plan.seedCells) && !m->mGrid.empty(); ++i) {
         Occ *o = NewOcc(0, cells);
         o->bounds[0] = o->bounds[2] = int32_t(rng() % (plan.cx * 4));
         o->bounds[1] = o->bounds[3] = int32_t(rng() % (plan.cy * 4));
-        RefPtrVector &cell = m->mGrid[rng() % m->mGrid.size()];
+        ServiceRefVector &cell = m->mGrid[rng() % m->mGrid.size()];
         const uint32_t capacity = 1 + rng() % 3;
         cell.mFirst = static_cast<void **>(RZMemory::Malloc(capacity * 4)); // the cells live in the allocator service
         cell.mLast = cell.mFirst;
@@ -504,6 +514,7 @@ void Destroy(difftest::Context &ctx, Mgr *m) { ctx.Original<void *(__thiscall *)
 void ResetWorld()
 {
     gOccs.clear();
+    gOccIds.clear();
     gNextId = 0;
     gReadIndex = 0;
     gCreated = 0;
@@ -847,7 +858,7 @@ namespace {
 // The four Get functions: the caller's vector starts empty, partly full or with room to spare (storage from the allocator service).
 uint32_t GetList(difftest::Context &c, bool ours, Mgr *m, int which, uint32_t rva)
 {
-    RefPtrVector out{};
+    ServiceRefVector out{};
     if (gOutMode) {
         const uint32_t n = gOutMode == 1 ? 1 : 3, cap = gOutMode == 3 ? 8 : n;
         out.mFirst = static_cast<void **>(RZMemory::Malloc(cap * 4));
@@ -1168,6 +1179,46 @@ uint32_t CreateOccupant(difftest::Context &ctx, int route, int which, uint32_t r
                 ra = CreateOccupant(ctx, 0, which, rva, bytes, faceOff, a);                                              \
                 rb = CreateOccupant(ctx, route, which, rva, bytes, faceOff, b);                                          \
             }                                                                                                            \
+            /* All four occupant factories now construct our standalone-shape classes (lanes 261216a, 261216f):          \
+               normalise our vtable words to the game's paired tables and ignore words left uninitialised by the         \
+               original constructors (0x558890/0x558910/0x558990/0x558a10) that our C++ constructors zero-initialise. */ \
+            if ((which == 0 || which == 3) && a.size() == 13 && b.size() == 13) {                                        \
+                const uint32_t vt0 = which == 0 ? 0xdd4710u : 0xdd4934u;                                                 \
+                const uint32_t vt10 = which == 0 ? 0xdd475cu : 0xdd4980u;                                                \
+                if (vtpair::IsTableOf(a[0], vtpair::Side::Original, vt0) && vtpair::IsTableOf(b[0], vtpair::Side::Ours, vt0)) b[0] = a[0]; \
+                if (vtpair::IsTableOf(a[10], vtpair::Side::Original, vt10) && vtpair::IsTableOf(b[10], vtpair::Side::Ours, vt10)) b[10] = a[10]; \
+                if (b[7] == 0u) a[7] = 0u;                                                                               \
+                if (b[9] == 0u) a[9] = 0u;                                                                               \
+            } else if ((which == 1 && a.size() == 38 && b.size() == 38) ||                                               \
+                       (which == 2 && a.size() == 49 && b.size() == 49)) {                                               \
+                const uint32_t vt0 = which == 1 ? 0xdd478cu : 0xdd4848u;                                                 \
+                const uint32_t vt10 = which == 1 ? 0xdd47d8u : 0xdd4894u;                                                \
+                if (vtpair::IsTableOf(a[0], vtpair::Side::Original, vt0) && vtpair::IsTableOf(b[0], vtpair::Side::Ours, vt0)) b[0] = a[0]; \
+                if (vtpair::IsTableOf(a[10], vtpair::Side::Original, vt10) && vtpair::IsTableOf(b[10], vtpair::Side::Ours, vt10)) b[10] = a[10]; \
+                if (b[7] == 0u) a[7] = 0u;                                                                               \
+                if (b[9] == 0u) a[9] = 0u;                                                                               \
+                for (size_t w = 11; w <= 32; ++w) {                                                                      \
+                    if (b[w] == 0u) a[w] = 0u;                                                                           \
+                }                                                                                                        \
+                if ((b[33] & 0x00ff00ffu) == 0u) {                                                                       \
+                    a[33] &= 0x0000ff00u;                                                                                \
+                    b[33] &= 0x0000ff00u;                                                                                \
+                }                                                                                                        \
+                a[37] &= 0x000000ffu;                                                                                    \
+                b[37] &= 0x000000ffu;                                                                                    \
+                if (which == 2) {                                                                                        \
+                    if (vtpair::IsTableOf(a[38], vtpair::Side::Original, 0xdd4904u) &&                                   \
+                        vtpair::IsTableOf(b[38], vtpair::Side::Ours, 0xdd4904u)) {                                       \
+                        b[38] = a[38];                                                                                   \
+                    }                                                                                                    \
+                    for (size_t w = 39; w <= 41; ++w) {                                                                  \
+                        if (b[w] == 0u) a[w] = 0u;                                                                       \
+                    }                                                                                                    \
+                    for (size_t w = 46; w <= 48; ++w) {                                                                  \
+                        if (b[w] == 0u) a[w] = 0u;                                                                       \
+                    }                                                                                                    \
+                }                                                                                                        \
+            }                                                                                                            \
             ++ctx.cases;                                                                                                 \
             size_t at = 0;                                                                                               \
             while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;                                                \
@@ -1181,24 +1232,9 @@ CREATE_TEST(NHoodOcc_CreatePropOccupant, 3, 0x4a8f50, 0x34, 0x28)
 
 // ---- lane FY: removal, queries and roads (manager face slots 7, 8, 10, 19-23) ----
 namespace {
-// Two originals the road slots call are stood in on both sides (ours calls them at their RVA through OriginalFunction): the
-// road snap 0x4aaf80 (terrain heights, its own lane) and the road-group tracer 0x4a8930 (it searches the grid and draws random
-// numbers). The stand-ins log their arguments; the tracer adds `trace` tiles to the group it is handed.
-struct CodePatch {
-    uint8_t *site;
-    uint8_t saved[5];
-    CodePatch(void *at, const void *stand) : site(static_cast<uint8_t *>(at))
-    {
-        std::memcpy(saved, site, 5);
-        DWORD old;
-        VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old);
-        const int32_t rel = int32_t(reinterpret_cast<uintptr_t>(stand) - (reinterpret_cast<uintptr_t>(site) + 5));
-        site[0] = 0xe9;
-        std::memcpy(site + 1, &rel, 4);
-    }
-    CodePatch(const CodePatch &) = delete;
-    ~CodePatch() { std::memcpy(site, saved, 5); }
-};
+// Two members the road slots call are stood in on both sides (the image's function and ours): SnapRoad 0x4aaf80 and
+// TraceRoadGroup 0x4a8930, which have their own tests below. The stand-ins log their arguments; the tracer adds `trace` tiles to
+// the group it is handed.
 uint32_t GroupIndex(const void *group)
 {
     if (!gBase) return 0xbad;
@@ -1214,8 +1250,8 @@ void __fastcall StandTrace(Mgr *m, void *, Occ *road, cTSNHoodRoadTileVector *gr
     for (uint32_t i = 0; i < road->trace; ++i) group->push_back({int32_t(road->id), int32_t(i)});
 }
 struct Stands {
-    CodePatch snap{GameAddress<void>(0x4aaf80), reinterpret_cast<const void *>(&StandSnapRoad)};
-    CodePatch trace{GameAddress<void>(0x4a8930), reinterpret_cast<const void *>(&StandTrace)};
+    shape::StandIn snap{0x4aaf80, &Mgr::SnapRoad, &StandSnapRoad};
+    shape::StandIn trace{0x4a8930, &Mgr::TraceRoadGroup, &StandTrace};
 };
 
 // FindOccupantsInRect as a self-call: logged, then the original's body on the same object (both sides).
@@ -1266,7 +1302,7 @@ void Populate(difftest::Context &c, Mgr *m)
         if (!m->mGrid.empty()) c.Original<void(__thiscall *)(void *, void *)>(0x4a9c10)(m, s);
         gStrangers.push_back(s);
     }
-    for (RefPtrVector &cell : m->mGrid)
+    for (ServiceRefVector &cell : m->mGrid)
         for (void **at = cell.mFirst; at != cell.mLast; ++at) static_cast<Occ *>(*at)->vt = gRoadVT;
 }
 
@@ -1302,9 +1338,9 @@ void LogList(const RefPtrVector &v)
     for (void **p = v.mFirst; p != v.mLast; ++p) Ev(0x71, OccId(*p));
 }
 // A caller's vector for FindOccupantsInRect / SnapRoadsInRect: over the allocator service; empty, or holding counted entries.
-void FillOut(RefPtrVector &out, uint32_t plan)
+void FillOut(ServiceRefVector &out, uint32_t plan)
 {
-    out = RefPtrVector{};
+    out = ServiceRefVector{};
     if (plan == 0) return;
     const uint32_t capacity = plan == 1 ? 1 : 6;
     out.mFirst = static_cast<void **>(RZMemory::Malloc(capacity * 4));
@@ -1318,7 +1354,7 @@ void FillOut(RefPtrVector &out, uint32_t plan)
         }
     }
 }
-void FreeOut(difftest::Context &c, RefPtrVector &out) { c.Original<void(__thiscall *)(void *)>(0x22589e)(&out); }
+void FreeOut(difftest::Context &c, ServiceRefVector &out) { c.Original<void(__thiscall *)(void *)>(0x22589e)(&out); }
 } // namespace
 
 OCC_TEST(NHoodOcc_RemoveOccupant, 0x4aa830)
@@ -1361,9 +1397,9 @@ OCC_TEST(NHoodOcc_FindOccupantsInRect, 0x4a9450)
         gArg = mask;
         Sweep(ctx, CASE_LAMBDA(
             Populate(c, m);
-            RefPtrVector out;
+            ServiceRefVector out;
             FillOut(out, gOutPlan);
-            RefPtrVector *arg = gOutPlan == 4 ? nullptr : &out;
+            ServiceRefVector *arg = gOutPlan == 4 ? nullptr : &out;
             uint8_t r;
             r = OccCall<uint8_t(__thiscall *)(void *, const int32_t *, uint32_t, void *)>(c, m, 0x4a9450, 1, OCC_ADAPTER(FindOccupantsInRect), static_cast<const int32_t *>(gRect), gArg, static_cast<void *>(arg));
             LogList(out);
@@ -1454,6 +1490,245 @@ OCC_TEST(NHoodOcc_GetRoadGroup, 0x4a9260)
             return r;), RoadPlans(), {{}}, "GetRoadGroup", false);
     }
     gExtraGroups = 0;
+}
+
+// ---- lane 261216k: tracing and snapping roads (members without a slot: the adapters on routes 1 and 2) ----
+namespace {
+// A map of road tiles. Each tile holds an occupant (gTileVT) that answers the road iid with a second object, its road face
+// (gRoadFaceVT), whose slot 3 leads back. The terrain's heights, the lots and everything about a tile come from the manager's
+// seeded key, so the three runs of a case see the same map.
+void *gTileVT[40]{}, *gRoadFaceVT[40]{}, *gTerrainVT[16]{};
+Fake gTerrain{gTerrainVT, 20};
+uint32_t gMapSeed, gLotPercent;
+float gHeightRange;
+
+uint32_t Hash(uint32_t a, uint32_t b) { return ((a * 0x9e3779b1u) ^ (b * 0x85ebca77u) ^ gMapSeed) * 0xc2b2ae3du >> 7; }
+void __fastcall TileSetPosition(Occ *self, void *, const float *p) { Ev(0x80, self->id, Bits(p[0]), Bits(p[1])); Ev(0x81, Bits(p[2])); }
+void __fastcall TileGetPosition(Occ *self, void *, float *p) { Ev(0x82, self->id); std::memcpy(p, self->position, sizeof self->position); }
+Occ *__fastcall RoadAsOccupant(Occ *self, void *) { Ev(0x83, self->id); return self->next; }
+// The flags come back in al: the upper bits are junk.
+uint32_t __fastcall RoadConnected(Occ *self, void *, uint32_t side) { Ev(0x84, self->id, side); return (self->connections >> side & 1) | 0xabcd00; }
+void __fastcall RoadSnap(Occ *self, void *) { Ev(0x85, self->id); }
+void __fastcall RoadIncrement(Occ *self, void *) { Ev(0x86, self->id); ++self->s25; }
+void *__fastcall AppTerrain(Fake *, void *) { Ev(0x87); return &gTerrain; }
+void __fastcall TerrainSet(Fake *, void *, uint32_t x, uint32_t y, float height, uint32_t notify) { Ev(0x88, x, y, Bits(height)); Ev(0x89, notify & 0xff); }
+float __fastcall TerrainGet(Fake *, void *, int32_t x, int32_t y) { Ev(0x8a, uint32_t(x), uint32_t(y)); return float(Hash(uint32_t(x), uint32_t(y)) % 1000) * 0.001f * gHeightRange; }
+float __fastcall TerrainInterpolated(Fake *, void *, float x, float z) { Ev(0x8b, Bits(x), Bits(z)); return x * 0.25f - z * 0.5f; }
+void *__fastcall NbhdLot(Fake *, void *, const int32_t *r)
+{
+    Ev(0x8c, uint32_t(r[0]), uint32_t(r[1]), uint32_t(r[2]));
+    Ev(0x8d, uint32_t(r[3]));
+    return Hash(uint32_t(r[0] * 64 + r[2]), uint32_t(r[1] * 64 + r[3])) % 100 < gLotPercent ? &gNbhd : nullptr;
+}
+
+enum MapShape : uint32_t { kRows, kColumns, kFull, kRandom, kSparse, kMapShapes };
+struct Map {
+    MapShape shape;
+    uint32_t noise;         // percent of the sides whose connection does not match the neighbour
+    uint32_t intersections; // percent
+    uint32_t marks;         // group marks 0 .. marks-1 (0: every road unmarked)
+    uint32_t others;        // percent of the tiles with a second occupant: not a road, or a road that answers no road face
+};
+Map gMap;
+std::vector<Occ *> gTiles, gRoadFaces; // in step
+
+bool MapHasRoad(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (x < 0 || y < 0 || x >= w || y >= h) return false;
+    switch (gMap.shape) {
+    case kRows: return y % 2 == 0 && Hash(uint32_t(x), uint32_t(y) + 500) % 10 != 0;
+    case kColumns: return x % 2 == 0 && Hash(uint32_t(x), uint32_t(y) + 500) % 10 != 0;
+    case kFull: return true;
+    case kRandom: return Hash(uint32_t(x), uint32_t(y) + 500) % 10 < 7;
+    default: return Hash(uint32_t(x), uint32_t(y) + 500) % 10 < 3;
+    }
+}
+
+Occ *AddTile(difftest::Context &c, Mgr *m, int32_t x, int32_t y, uint32_t iids, uint32_t type)
+{
+    Occ *o = NewOcc(iids);
+    o->vt = gTileVT;
+    o->type3 = type | (o->id % 5) << 8;
+    const int32_t bounds[4] = {x, y, x + 1, y + 1};
+    std::memcpy(o->bounds, bounds, sizeof bounds);
+    o->position[0] = float(x) * 10.0f + float(o->id % 9) + 0.5f; // anywhere on the tile
+    o->position[1] = float(y) * 10.0f + float(o->id % 7) + 0.25f;
+    o->position[2] = 3.5f;
+    c.Original<void(__thiscall *)(void *, void *)>(0x4a9c10)(m, o);
+    return o;
+}
+
+void BuildMap(difftest::Context &c, Mgr *m)
+{
+    std::mt19937 rng(m->mKey[0]);
+    gMapSeed = m->mKey[1];
+    gTiles.clear();
+    gRoadFaces.clear();
+    std::memcpy(gTileVT, gOccVT, sizeof gTileVT);
+    gTileVT[3] = reinterpret_cast<void *>(&OccType3);
+    gTileVT[5] = reinterpret_cast<void *>(&TileSetPosition);
+    gTileVT[6] = reinterpret_cast<void *>(&TileGetPosition);
+    for (int slot = 0; slot < 3; ++slot) gRoadFaceVT[slot] = gOccVT[slot];
+    gRoadFaceVT[3] = reinterpret_cast<void *>(&RoadAsOccupant);
+    gRoadFaceVT[18] = reinterpret_cast<void *>(&RoadConnected);
+    gRoadFaceVT[19] = reinterpret_cast<void *>(&OccS19);
+    gRoadFaceVT[20] = reinterpret_cast<void *>(&RoadSnap);
+    gRoadFaceVT[23] = reinterpret_cast<void *>(&OccMark);
+    gRoadFaceVT[24] = reinterpret_cast<void *>(&RoadIncrement);
+    gRoadFaceVT[25] = reinterpret_cast<void *>(&OccS25);
+    gTerrainVT[8] = reinterpret_cast<void *>(&TerrainSet);
+    gTerrainVT[10] = reinterpret_cast<void *>(&TerrainGet);
+    gTerrainVT[11] = reinterpret_cast<void *>(&TerrainInterpolated);
+    gAppVT[11] = reinterpret_cast<void *>(&AppTerrain);
+    gNbhdVT[59] = reinterpret_cast<void *>(&NbhdLot);
+
+    const int32_t w = int32_t(m->mTerrainWidth), h = int32_t(m->mTerrainHeight);
+    constexpr int32_t sideX[4] = {-1, 0, 1, 0}, sideY[4] = {0, 1, 0, -1};
+    constexpr uint32_t otherTypes[5] = {1, 8, 4, 3, 2};
+    for (int32_t y = 0; y < h; ++y) for (int32_t x = 0; x < w; ++x) {
+        const bool other = rng() % 100 < gMap.others, otherFirst = rng() % 2 != 0;
+        const uint32_t otherType = otherTypes[rng() % 5];
+        if (other && otherFirst) AddTile(c, m, x, y, 0, otherType);
+        if (MapHasRoad(x, y, w, h)) {
+            Occ *tile = AddTile(c, m, x, y, 1u << kRoad, 2);
+            Occ *face = NewOcc(1u << kRoad);
+            face->vt = gRoadFaceVT;
+            face->next = tile;
+            tile->qiAs = face;
+            face->connections = 0;
+            for (int side = 0; side < 4; ++side) {
+                const bool joined = MapHasRoad(x + sideX[side], y + sideY[side], w, h) != (rng() % 100 < gMap.noise);
+                face->connections |= uint32_t(joined) << side;
+            }
+            face->s19 = uint32_t(rng() % 100 < gMap.intersections) | 0x700;
+            face->s25 = (gMap.marks ? rng() % gMap.marks : 0) | 0x300;
+            gTiles.push_back(tile);
+            gRoadFaces.push_back(face);
+        }
+        if (other && !otherFirst) AddTile(c, m, x, y, 0, otherType);
+    }
+}
+
+constexpr Map kMaps[] = {
+    {kRows, 0, 0, 0, 0},    {kColumns, 0, 0, 0, 0},   {kFull, 0, 0, 0, 0},       {kRandom, 0, 0, 0, 0},
+    {kRows, 4, 12, 3, 10},  {kColumns, 4, 12, 3, 10}, {kFull, 5, 10, 6, 15},     {kRandom, 10, 10, 6, 15},
+    {kSparse, 20, 10, 2, 30}, {kRows, 0, 100, 0, 0},  {kColumns, 0, 5, 1, 0},    {kRandom, 3, 0, 5, 0},
+};
+
+std::vector<Plan> MapPlans()
+{
+    std::vector<Plan> plans(4);
+    plans[0].cx = 4; plans[0].cy = 4;
+    plans[1].cx = 5; plans[1].cy = 2;
+    plans[2].cx = 1; plans[2].cy = 3; plans[2].seedCells = 0;
+    plans[3].cx = 1; plans[3].cy = 1;
+    return plans;
+}
+
+Occ *PickRoad() { return gRoadFaces.empty() ? nullptr : gRoadFaces[gPick * 7u % gRoadFaces.size()]; }
+void LogRect(const int32_t *r) { Ev(0x90, uint32_t(r[0]), uint32_t(r[1]), uint32_t(r[2])); Ev(0x91, uint32_t(r[3])); }
+struct FindForward { // every route: the self-calls of FindOccupantsInRect are logged and reach the original's body
+    explicit FindForward(difftest::Context &ctx) { gCtx = &ctx; gPatch[1][10] = reinterpret_cast<void *>(&FaceFindForward); }
+    ~FindForward() { gCtx = nullptr; }
+};
+} // namespace
+
+OCC_TEST(NHoodOcc_TraceRoadGroup, 0x4a8930)
+{
+    FindForward forward(ctx);
+    static uint32_t limitReached, turnedBack;
+    limitReached = turnedBack = 0;
+    for (const Map &map : kMaps) for (gPick = 0; gPick < 6; ++gPick) {
+        gMap = map;
+        Sweep(ctx, CASE_LAMBDA(
+            BuildMap(c, m);
+            cTSNHoodRoadTileVector group; // the caller's: empty, or holding tiles that go
+            for (uint32_t i = 0; i < gPick % 3 * 2; ++i) group.push_back({-1, int32_t(i)});
+            OccCall<void(__thiscall *)(void *, void *, void *)>(c, m, 0x4a8930, kNoFace, OCC_ADAPTER(TraceRoadGroup), gPick == 5 ? static_cast<void *>(nullptr) : PickRoad(), &group);
+            Ev(0x92, uint32_t(group.size()), uint32_t(group.capacity()));
+            for (const cTSNHoodRoadTile &t : group) Ev(0x93, uint32_t(t.x), uint32_t(t.y));
+            Ev(0x94, m->mRandom.mIntegerSeed, uint32_t(m->mRandom.mRealSeed));
+            limitReached += group.size() >= 220;
+            for (size_t i = 2; i < group.size(); ++i)
+                if (group[i].x == group[i - 2].x && group[i].y == group[i - 2].y) { ++turnedBack; break; }
+            return 0;), MapPlans(), {{}}, "TraceRoadGroup", false);
+    }
+    if (!limitReached || !turnedBack) ctx.Fail("coverage: %u traces at the tile limit, %u turned back", limitReached, turnedBack);
+}
+
+OCC_TEST(NHoodOcc_HasMarkedRoadInRect, 0x4a8e10)
+{
+    FindForward forward(ctx);
+    const int32_t rects[][4] = {{0, 0, 1, 1}, {-1, -1, 1, 1}, {2, 3, 4, 5}, {0, 0, 20, 20}, {5, 1, 6, 2}, {3, 3, 3, 3}, {30, 30, 32, 32}, {1, 2, 3, 4}};
+    for (const Map &map : kMaps) for (const auto &r : rects) {
+        gMap = map;
+        std::memcpy(gRect, r, sizeof gRect);
+        Sweep(ctx, CASE_LAMBDA(
+            BuildMap(c, m);
+            return OccCall<uint8_t(__thiscall *)(void *, const int32_t *)>(c, m, 0x4a8e10, kNoFace, OCC_ADAPTER(HasMarkedRoadInRect), gRect);), MapPlans(), {{}}, "HasMarkedRoadInRect", false);
+    }
+}
+
+OCC_TEST(NHoodOcc_CollectStraightRoadRun, 0x4a8640)
+{
+    FindForward forward(ctx);
+    static uint32_t longest;
+    longest = 0;
+    for (const Map &map : kMaps) for (gPick = 0; gPick < 8; ++gPick) {
+        gMap = map;
+        Sweep(ctx, CASE_LAMBDA(
+            BuildMap(c, m);
+            Occ *road = PickRoad();
+            if (!road) return 0;
+            int32_t rect[4] = {77, 78, 79, 80};
+            {
+                cTSNHoodRoadVector run; // the caller's: empty, or holding roads that go
+                for (uint32_t i = 0; i < gPick % 3; ++i) run.emplace_back(reinterpret_cast<cITSNHoodRoadOccupant *>(gRoadFaces[i % gRoadFaces.size()]));
+                OccCall<void(__thiscall *)(void *, void *, void *, int32_t *)>(c, m, 0x4a8640, kNoFace, OCC_ADAPTER(CollectStraightRoadRun), road, &run, rect);
+                LogRect(rect);
+                Ev(0x95, uint32_t(run.size()), uint32_t(run.capacity()));
+                for (const auto &held : run) Ev(0x96, OccId(held.Get()));
+                longest = (std::max)(longest, uint32_t(run.size()));
+            }
+            return 0;), MapPlans(), {{}}, "CollectStraightRoadRun", false);
+    }
+    if (longest < 8) ctx.Fail("coverage: the longest run has %u roads", longest);
+}
+
+OCC_TEST(NHoodOcc_SnapRoad, 0x4aaf80)
+{
+    FindForward forward(ctx);
+    for (const Map &map : kMaps) for (float range : {0.0f, 2.0f, 9.0f, 90.0f}) for (uint32_t lots : {0u, 12u}) for (gPick = 0; gPick < 3; ++gPick) {
+        gMap = map;
+        gHeightRange = range;
+        gLotPercent = lots;
+        Sweep(ctx, CASE_LAMBDA(
+            BuildMap(c, m);
+            if (Occ *road = PickRoad()) OccCall<void(__thiscall *)(void *, void *)>(c, m, 0x4aaf80, kNoFace, OCC_ADAPTER(SnapRoad), road);
+            return 0;), MapPlans(), {{}}, "SnapRoad", false);
+    }
+}
+
+OCC_TEST(NHoodOcc_SnapOccupantsAtVertex, 0x4a9850)
+{
+    FindForward forward(ctx);
+    const uint32_t vertices[][2] = {{0, 0}, {1, 1}, {5, 3}, {4, 8}, {16, 16}, {3, 0}, {40, 2}, {0, 9}};
+    for (const Map &map : kMaps) for (const auto &v : vertices) for (gPick = 0; gPick < 2; ++gPick) {
+        gMap = map;
+        gRect[0] = int32_t(v[0]);
+        gRect[1] = int32_t(v[1]);
+        Sweep(ctx, CASE_LAMBDA(
+            BuildMap(c, m);
+            cTSNHoodOccupantSet done; // the occupants already handled (pick 1: every third)
+            if (gPick == 1) for (Occ &o : gOccs) if (o.id % 3 == 0) done.insert(reinterpret_cast<const cITSNHoodOccupant *>(&o));
+            for (int call = 0; call < 2; ++call) // the second time, all are done
+                OccCall<void(__thiscall *)(void *, uint32_t, uint32_t, void *)>(c, m, 0x4a9850, kNoFace, OCC_ADAPTER(SnapOccupantsAtVertex), uint32_t(gRect[0]), uint32_t(gRect[1]), &done);
+            std::vector<uint32_t> ids;
+            for (const cITSNHoodOccupant *at : done) ids.push_back(OccId(at));
+            std::sort(ids.begin(), ids.end());
+            for (uint32_t id : ids) Ev(0x97, id);
+            return 0;), MapPlans(), {{}}, "SnapOccupantsAtVertex", false);
+    }
 }
 
 // ---- lane FY: the slots our class inherits or the compiler makes (no RVA hook of their own) ----

@@ -420,14 +420,14 @@ void RandomDescription(cTSParticlesDescription &d, std::mt19937 &r, bool tame, u
         RandomCurve(d.mRate, r, true);
         for (float &v : d.mRate.mValues) v *= 16.0f;
     }
-    d.m28 = {r() % 3 ? -1.0f : value(), value()};
+    d.mDelayRange = {r() % 3 ? -1.0f : value(), value()};
     d.m30 = {r() % 3 ? -1.0f : value(), value()};
     if (tame && d.m30.x >= 0.0f) { // a negative pause never ends the emitter's loop, in the game too
         d.m30.x = Positive(r);
         d.m30.y = d.m30.x + Positive(r);
     }
     if (!tame) {
-        if (r() % 8 == 0) d.m28.x = Wild(r);
+        if (r() % 8 == 0) d.mDelayRange.x = Wild(r);
         if (r() % 8 == 0) d.m30.x = Wild(r);
     }
     d.mEmitVolume = {value(), value()};

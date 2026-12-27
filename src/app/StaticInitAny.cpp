@@ -7,8 +7,10 @@
 #include "app/StaticInit.h"
 #include "game/game.h"
 #include "gz/cGZAny.h"
+#include "sg/cLightingManager.h" // the lighting's switch rows (owned)
 
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <iterator>
 #include <new>
@@ -61,13 +63,26 @@ constexpr AnyStatic kAnys[] = {
     {781, 0x140ab0, 0x108751c, 0xd98e00, B, 1},
 };
 
+// An entry's object. The lighting's switch rows (174-184) are an owned static, so their values are built in it; the
+// others are the image's storage.
+void *StorageOf(const AnyStatic &e)
+{
+    constexpr uint32_t kRows = 0xffde30, kStride = sizeof(nTSSG::LightingOption);
+    if (e.storage >= kRows && e.storage < kRows + kStride * nTSSG::LightingOption::kCount) {
+        static_assert(offsetof(nTSSG::LightingOption, mValue) == 0);
+        return &ts2_rva_ffde30[(e.storage - kRows) / kStride].mValue;
+    }
+    return GameAddress<void>(e.storage);
+}
+
 // What the image's thunk does: the object's destructor (cIGZAny's vtable stored), here ours.
 void DestroyAny(const AnyStatic &e)
 {
+    void *const storage = StorageOf(e);
     switch (e.kind) {
-    case AnyKind::Boolean: GameAddress<gz::AnyBoolean>(e.storage)->gz::AnyBoolean::~AnyBoolean(); break;
-    case AnyKind::Uint32: GameAddress<gz::AnyUint32>(e.storage)->gz::AnyUint32::~AnyUint32(); break;
-    case AnyKind::Float32: GameAddress<gz::AnyFloat32>(e.storage)->gz::AnyFloat32::~AnyFloat32(); break;
+    case AnyKind::Boolean: static_cast<gz::AnyBoolean *>(storage)->gz::AnyBoolean::~AnyBoolean(); break;
+    case AnyKind::Uint32: static_cast<gz::AnyUint32 *>(storage)->gz::AnyUint32::~AnyUint32(); break;
+    case AnyKind::Float32: static_cast<gz::AnyFloat32 *>(storage)->gz::AnyFloat32::~AnyFloat32(); break;
     }
 }
 
@@ -99,7 +114,7 @@ static_assert(SortedBySlot(), "cIGZAny XC entries: one per slot, in slot order")
 void __cdecl InitAny(const void *anyStatic)
 {
     const auto &e = *static_cast<const AnyStatic *>(anyStatic);
-    void *storage = GameAddress<void>(e.storage);
+    void *storage = StorageOf(e);
     switch (e.kind) {
     case AnyKind::Boolean: ::new (storage) gz::AnyBoolean(static_cast<uint8_t>(e.bits)); break;
     case AnyKind::Uint32: ::new (storage) gz::AnyUint32(e.bits); break;

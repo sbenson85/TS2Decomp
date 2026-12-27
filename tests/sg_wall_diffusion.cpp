@@ -296,7 +296,7 @@ DIFF_TEST(sg_wall_diffusion_run, 0x410680)
 DIFF_TEST(sg_wall_diffusion_front_query, 0x411460)
 {
     Fixture fixture;
-    shape::CodePatch level{0x7f2260u, shape::CodeOf(&StandCellQuery)};
+    shape::StandIn level{0x7f2260u, &worldstructure::RoomAtWallSide, &StandCellQuery};
     using Word = uint32_t(__thiscall *)(void *);
     auto frontLevel = ctx.Original<Word>(0x411460);
     SidesAtBothPrecisions(ctx, "front query", 120, false, [&](uint32_t seed, int side) {

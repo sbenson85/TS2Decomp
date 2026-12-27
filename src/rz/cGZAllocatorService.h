@@ -6,35 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 
-// The memory allocator service and its system-service base (1.18.0.187).
+// The memory allocator service (1.18.0.187).
 //
-// cRZSystemService (0x1c bytes): +0 cIGZSystemService vtable, +4 cRZUnknownMT base (vtable +4,
-// count +8), +0xc service id, +0x10 and +0x14 priority (both set from the constructor's argument),
-// +0x18 a byte cleared by the constructor.
-//
-// cGZAllocatorService (0x20 bytes): +0 cIGZAllocatorService vtable, then a cRZSystemService at +4.
-// Service id 0x3ae4bea3, interface id 0x3ae4beab, priority 0x895440. The game normally gets it from
-// the framework; GetAllocatorService falls back to a function-local static instance.
-
-class cRZSystemService {
-public:
-    static constexpr uint32_t kVTable = 0xda3058;     // cIGZSystemService
-    static constexpr uint32_t kBaseVTable = 0xda3090; // its cRZUnknownMT base
-    static constexpr uint32_t kTempVTable = 0xd9bc58; // set first, while the base is built
-
-    cRZSystemService *Construct(uint32_t serviceId, uint32_t priority); // 0x1b9584
-    void Destruct();                                                     // 0x1b95fe
-
-    const void *mVTable;          // +0x00
-    const void *mBaseVTable;      // +0x04 cRZUnknownMT
-    volatile int32_t mRefCount;   // +0x08
-    uint32_t mServiceId;          // +0x0c
-    uint32_t mPriority;           // +0x10
-    uint32_t mPriority2;          // +0x14
-    uint8_t mByte18;              // +0x18
-    uint8_t pad19[3];
-};
-static_assert(sizeof(cRZSystemService) == 0x1c, "cRZSystemService layout");
+// cGZAllocatorService (0x20 bytes): +0 cIGZAllocatorService vtable, then a cRZSystemService (rz/RZSystemServiceBase.h) at
+// +4. Service id 0x3ae4bea3, interface id 0x3ae4beab, priority 0x895440. The game normally gets it from the framework;
+// GetAllocatorService falls back to a function-local static instance.
 
 // The allocator interface (game vtable 0xda3cb8, the one the constructor stores first; RTTI cIGZAllocatorService, id
 // 0x3ae4beab). The game's slot bodies are shared with cGZDefaultAllocator (0x1be4c7, 0x1be4e8) or its own (0x1be654):
@@ -99,12 +75,19 @@ void *__cdecl GetAllocatorService();
 // GetAllocatorService on first use.
 void __stdcall FreeThroughAllocatorService(void *mem, uint32_t unused);
 
+// Allocates `bytes` through the same cached allocator service (slot 3).
+void *AllocateThroughAllocatorService(uint32_t bytes);
+
 // The service's function-local statics, owned (docs/standalone-shape.md, "Owned statics"): the image's in the hooked
 // game, standalone/owned_statics.cpp's in an image-free program. Our users name these, never the RVAs.
 TS2_OWNED_STATIC(void *, 10cb5b4); // GetAllocatorService's static instance (a cIGZAllocatorService *)
 TS2_OWNED_STATIC(int, 10cb5b8);    // its thread-safe-statics guard
 TS2_OWNED_STATIC(void *, 10c95d4); // the service the allocation helpers cache (FreeThroughAllocatorService and others)
 TS2_OWNED_STATIC(int, 10c95d8);    // its guard
+inline void *&StaticAllocatorService() { return ts2_rva_10cb5b4; }
+inline int &StaticAllocatorServiceGuard() { return ts2_rva_10cb5b8; }
+inline void *&HelpersCachedAllocatorService() { return ts2_rva_10c95d4; }
+inline int &HelpersCachedAllocatorServiceGuard() { return ts2_rva_10c95d8; }
 
 // The game's allocator for STL containers whose memory comes from the allocator service (an empty
 // object; `this` is never read).
@@ -112,4 +95,13 @@ struct GZServiceAllocatorBase {
     // 0x1d0903 (__thiscall, ret 8): deallocate(mem, count). The same body as 0x197100: frees `mem`
     // through slot 4 of the cached service; count is unused.
     void Deallocate(void *mem, uint32_t count);
+
+    // 0x1d4b10 (__cdecl): allocate(count) for four-byte elements: count * 4 bytes from slot 3 of the same cached
+    // service. The library's allocate-at-least helper over the allocator, so the allocator (unread) and the count
+    // come by reference; growing an IndexList of cTSSaveGameInfo (0xb5b2e0) and some thirty other vectors call it.
+    static void *__cdecl AllocateWords(const GZServiceAllocatorBase &allocator, const uint32_t &count);
+
+    // 0x194be0 (__cdecl): allocate(count) for two-byte elements: count * 2 bytes from slot 3 of the same cached
+    // service (twin of AllocateWords for int16_t vectors such as TSObjectWordArray).
+    static void *__cdecl AllocateShorts(const GZServiceAllocatorBase &allocator, const uint32_t &count);
 };

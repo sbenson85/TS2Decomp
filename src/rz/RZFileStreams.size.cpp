@@ -1,5 +1,4 @@
 #include "rz/RZFileStreams.h"
-#include "app/AppDebugger.h"
 #include "game/game.h"
 #include "game/import.h"
 #include "game/vtable.h"
@@ -7,30 +6,32 @@
 #include "rz/RZTextConvert.h"
 #include "rz/RZTextParse.h"
 #include "rz/cRZString.h"
+#include "ifaces/cIGZIStream.h"
 
 #include <cstdio>
 #include <cstring>
 #include <new>
+
+// Our tables and the constructors / destructors under C names (the header's externs).
+#pragma comment(linker, "/alternatename:_ts2_cRZTextOStream_vftable=??_7cRZTextOStream@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZTextODSStream_vftable=??_7cRZTextODSStream@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZOFStream_vftable=??_7cRZOFStream@@6B@")
+#pragma comment(linker, "/alternatename:_cRZTextOStream_Constructor=??0cRZTextOStream@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZTextOStream_Destructor=??1cRZTextOStream@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZTextODSStream_Constructor=??0cRZTextODSStream@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZTextODSStream_Destructor=??1cRZTextODSStream@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZOFStream_ConstructorFromString=??0cRZOFStream@@QAE@ABVcIGZString@@EIEE@Z")
+#pragma comment(linker, "/alternatename:_cRZOFStream_ConstructorFromChars=??0cRZOFStream@@QAE@PBDEIEE@Z")
+#pragma comment(linker, "/alternatename:_cRZOFStream_Destructor=??1cRZOFStream@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_ts2_cRZIFStream_vftable=??_7cRZIFStream@@6B@")
+#pragma comment(linker, "/alternatename:_cRZIFStream_Constructor=??0cRZIFStream@@QAE@ABVcIGZString@@EI@Z")
+#pragma comment(linker, "/alternatename:_cRZIFStream_Destructor=??1cRZIFStream@@UAE@XZ")
 
 // The game allocates the streams with these sizes; ours are the same classes.
 static_assert(sizeof(std::ofstream) == 0xb0, "std::ofstream matches the game's 0xb0 bytes");
 static_assert(sizeof(std::ifstream) == 0xb8, "std::ifstream matches the game's 0xb8 bytes");
 
 namespace {
-
-using WriteTextFn = uint8_t(__thiscall *)(void *, const char *);
-using ReadByteFn = uint8_t(__thiscall *)(void *, void *);
-using FlushFn = void(__thiscall *)(void *);
-using WriteRawFn = uint8_t(__thiscall *)(void *, const void *, uint32_t);
-
-// A cRZString on the stack (constructed and destroyed like the original's locals).
-struct LocalString {
-    cRZString text;
-    LocalString() { text.Construct(); }
-    ~LocalString() { text.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
 
 // rdstate() of the stream behind the pointer at +0x10: an std::istream or std::ostream subobject at
 // offset 0 of either file stream, each reaching the same basic_ios through its virtual base.
@@ -56,97 +57,108 @@ int InputMode(uint8_t binary)
     return (binary << 5) | std::ios::in;
 }
 
+// The constructors' heap stream, opened in the nothrow storage on the converted path.
+std::ofstream *OpenOutput(void *storage, const cIGZString &path, uint8_t binary, uint8_t append)
+{
+    const cRZString name = rzfilestreams::ConvertPath(path);
+    return ::new (storage) std::ofstream(name.ToChar(), OutputMode(binary, append), cRZOFStream::kShareDenyNone);
+}
+
 } // namespace
 
 // ---- 0x1b5fa4 ----
 
-cRZString *__cdecl rzfilestreams::ConvertPath(cRZString *out, const cIGZString &path)
+cRZString __cdecl rzfilestreams::ConvertPath(const cIGZString &path)
 {
-    out->Construct();
-    RZText::ConvertStringToString(path, *out->AsInterface(), -1);
+    cRZString out;
+    RZText::ConvertStringToString(path, *out.AsInterface(), -1);
     return out;
 }
 
 // ---- cRZTextOStream ----
 
+cRZTextOStream::cRZTextOStream() = default;
+
+cRZTextOStream::~cRZTextOStream() noexcept(false) = default;
+
 uint8_t cRZTextOStream::WriteText(const char *text)
 {
-    return VirtualCall<WriteTextFn, kSetRZCharStrSlot>(this, text);
+    return SetRZCharStr(text);
 }
 
 uint8_t cRZTextOStream::WriteFormatted(const char *format, int32_t value)
 {
-    LocalString text;
-    text.text.Sprintf(format, value);
-    return WriteText(text.text.ToChar());
+    cRZString text;
+    text.Sprintf(format, value);
+    return WriteText(text.ToChar());
 }
 
-uint8_t cRZTextOStream::SetSint8(int8_t value)
+uint32_t cRZTextOStream::SetSint8(int8_t value)
 {
     return WriteFormatted(ts2_rva_ff2414, value);
 }
 
-uint8_t cRZTextOStream::SetUint8(uint8_t value)
+uint32_t cRZTextOStream::SetUint8(uint8_t value)
 {
     return WriteFormatted(ts2_rva_ff2418, value);
 }
 
-uint8_t cRZTextOStream::SetSint16(int16_t value)
+uint32_t cRZTextOStream::SetSint16(int16_t value)
 {
     return WriteFormatted(ts2_rva_ff2414, value);
 }
 
-uint8_t cRZTextOStream::SetUint16(uint16_t value)
+uint32_t cRZTextOStream::SetUint16(uint16_t value)
 {
     return WriteFormatted(ts2_rva_ff2418, value);
 }
 
-uint8_t cRZTextOStream::SetSint32(int32_t value)
+uint32_t cRZTextOStream::SetSint32(int32_t value)
 {
     return WriteFormatted(ts2_rva_ff2414, value);
 }
 
-uint8_t cRZTextOStream::SetUint32(uint32_t value)
+uint32_t cRZTextOStream::SetUint32(uint32_t value)
 {
     return WriteFormatted(ts2_rva_ff2418, static_cast<int32_t>(value));
 }
 
-uint8_t cRZTextOStream::SetSint64(int64_t value)
+uint32_t cRZTextOStream::SetSint64(int64_t value)
 {
-    LocalString text;
-    text.text.Sprintf(ts2_rva_ff241c, value);
-    return WriteText(text.text.ToChar());
+    cRZString text;
+    text.Sprintf(ts2_rva_ff241c, value);
+    return WriteText(text.ToChar());
 }
 
-uint8_t cRZTextOStream::SetUint64(uint64_t value)
+uint32_t cRZTextOStream::SetUint64(uint64_t value)
 {
-    LocalString text;
-    text.text.Sprintf(ts2_rva_ff2420, value);
-    return WriteText(text.text.ToChar());
+    cRZString text;
+    text.Sprintf(ts2_rva_ff2420, value);
+    return WriteText(text.ToChar());
 }
 
-uint8_t cRZTextOStream::SetFloat32(float value)
+uint32_t cRZTextOStream::SetFloat32(float value)
 {
-    LocalString text;
-    text.text.Sprintf(ts2_rva_ff2424, static_cast<double>(value));
-    return WriteText(text.text.ToChar());
+    cRZString text;
+    text.Sprintf(ts2_rva_ff2424, static_cast<double>(value));
+    return WriteText(text.ToChar());
 }
 
-uint8_t cRZTextOStream::SetFloat64(double value)
+uint32_t cRZTextOStream::SetFloat64(double value)
 {
-    LocalString text;
+    cRZString text;
     // The original narrows the value to float and widens it back before formatting.
     const float narrowed = static_cast<float>(value);
-    text.text.Sprintf(ts2_rva_ff2424, static_cast<double>(narrowed));
-    return WriteText(text.text.ToChar());
+    text.Sprintf(ts2_rva_ff2424, static_cast<double>(narrowed));
+    return WriteText(text.ToChar());
 }
 
-uint32_t cRZTextOStream::SetGZStr(cIGZString *text)
+uint32_t cRZTextOStream::SetGZStr(const cIGZString *text)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *, const char *), kSetRZCharStrSlot>(this, text->ToChar());
+    return WriteText(text->ToChar());
 }
 
-uint8_t cRZTextOStream::SetVoid(const void *data, uint32_t size)
+uint32_t cRZTextOStream::SetVoid(const void *data, uint32_t size)
 {
     const auto *bytes = static_cast<const int8_t *>(data);
     bool ok = WriteText(ts2_rva_da2dcc) != 0;
@@ -163,26 +175,20 @@ uint8_t cRZTextOStream::SetVoid(const void *data, uint32_t size)
     return 1;
 }
 
-void cRZTextOStream::Destruct()
+uint32_t cRZTextOStream::GetError()
 {
-    mVTable = &ts2_rva_da2b4c;
-    cRZOStream::Destruct();
-}
-
-cRZTextOStream *cRZTextOStream::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZTextOStream));
-    return this;
+    return 1;
 }
 
 // ---- cRZTextODSStream ----
 
-cRZTextODSStream *cRZTextODSStream::Construct()
+cRZTextODSStream::cRZTextODSStream() = default;
+
+cRZTextODSStream::~cRZTextODSStream() noexcept(false) = default;
+
+uint32_t cRZTextODSStream::Flush()
 {
-    reinterpret_cast<appdebugger::OStreamBase *>(this)->ConstructTextOStream();
-    mVTable = &ts2_rva_da2bb0;
-    return this;
+    return 0;
 }
 
 uint8_t cRZTextODSStream::SetRZCharStr(const char *text)
@@ -191,90 +197,54 @@ uint8_t cRZTextODSStream::SetRZCharStr(const char *text)
     return 1;
 }
 
-void cRZTextODSStream::Destruct()
-{
-    mVTable = &ts2_rva_da2bb0;
-    cRZTextOStream::Destruct();
-}
-
-cRZTextODSStream *cRZTextODSStream::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZTextODSStream));
-    return this;
-}
-
 // ---- cRZOFStream ----
 
-cRZOFStream *cRZOFStream::Construct(const cIGZString &path, uint8_t binary, uint32_t order, uint8_t autoFlush,
-                                    uint8_t append)
+cRZOFStream::cRZOFStream(const cIGZString &path, uint8_t binary, uint32_t order, uint8_t autoFlush, uint8_t append)
 {
-    reinterpret_cast<appdebugger::OStreamBase *>(this)->ConstructTextOStream();
-    mVTable = &ts2_rva_da2c14;
-    std::ofstream *stream = static_cast<std::ofstream *>(::operator new(sizeof(std::ofstream), std::nothrow));
-    if (stream) {
-        cRZString name;
-        rzfilestreams::ConvertPath(&name, path);
-        stream = ::new (stream) std::ofstream(name.AsInterface()->ToChar(), OutputMode(binary, append), kShareDenyNone);
-        name.Destruct();
+    static_assert(offsetof(cRZOFStream, mStream) == 0x10, "cRZOFStream: stream at +0x10");
+    static_assert(offsetof(cRZOFStream, mBinary) == 0x14, "cRZOFStream: binary flag at +0x14");
+    static_assert(offsetof(cRZOFStream, mAutoFlush) == 0x15, "cRZOFStream: auto-flush flag at +0x15");
+    void *storage = ::operator new(sizeof(std::ofstream), std::nothrow);
+    mStream = storage ? OpenOutput(storage, path, binary, append) : nullptr;
+    mBinary = binary;
+    mAutoFlush = autoFlush;
+    cRZOStream::SetByteOrder(order);
+}
+
+cRZOFStream::cRZOFStream(const char *path, uint8_t binary, uint32_t order, uint8_t autoFlush, uint8_t append)
+{
+    void *storage = ::operator new(sizeof(std::ofstream), std::nothrow);
+    std::ofstream *stream = nullptr;
+    if (storage) {
+        const cRZString source(path);
+        stream = OpenOutput(storage, source, binary, append);
     }
     mStream = stream;
     mBinary = binary;
     mAutoFlush = autoFlush;
-    SetByteOrder(order);
-    return this;
+    cRZOStream::SetByteOrder(order);
 }
 
-cRZOFStream *cRZOFStream::Construct(const char *path, uint8_t binary, uint32_t order, uint8_t autoFlush,
-                                    uint8_t append)
+cRZOFStream::~cRZOFStream() noexcept(false)
 {
-    reinterpret_cast<appdebugger::OStreamBase *>(this)->ConstructTextOStream();
-    mVTable = &ts2_rva_da2c14;
-    std::ofstream *stream = static_cast<std::ofstream *>(::operator new(sizeof(std::ofstream), std::nothrow));
-    if (stream) {
-        cRZString source;
-        source.Construct(path);
-        cRZString name;
-        rzfilestreams::ConvertPath(&name, *source.AsInterface());
-        stream = ::new (stream) std::ofstream(name.ToChar(), OutputMode(binary, append), kShareDenyNone);
-        name.Destruct();
-        source.Destruct();
-    }
-    mStream = stream;
-    mBinary = binary;
-    mAutoFlush = autoFlush;
-    SetByteOrder(order);
-    return this;
-}
-
-void cRZOFStream::Destruct()
-{
-    mVTable = &ts2_rva_da2c14;
     delete mStream;
-    cRZTextOStream::Destruct();
 }
 
-cRZOFStream *cRZOFStream::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZOFStream));
-    return this;
-}
-
-void cRZOFStream::Flush()
+uint32_t cRZOFStream::Flush()
 {
     mStream->flush();
+    return 0;
 }
 
 uint32_t cRZOFStream::SetSint8(int8_t value)
 {
-    if (mBinary) return cRZOStream::SetSint8(static_cast<uint8_t>(value));
+    if (mBinary) return cRZOStream::SetSint8(value);
     return cRZTextOStream::SetSint8(value);
 }
 
 uint32_t cRZOFStream::SetUint8(uint8_t value)
 {
-    if (mBinary) return cRZOStream::SetSint8(value);
+    if (mBinary) return cRZOStream::SetUint8(value);
     return cRZTextOStream::SetUint8(value);
 }
 
@@ -298,7 +268,7 @@ uint32_t cRZOFStream::SetSint32(int32_t value)
 
 uint32_t cRZOFStream::SetUint32(uint32_t value)
 {
-    if (mBinary) return cRZOStream::SetSint32(static_cast<int32_t>(value));
+    if (mBinary) return cRZOStream::SetUint32(value);
     return cRZTextOStream::SetUint32(value);
 }
 
@@ -310,7 +280,7 @@ uint32_t cRZOFStream::SetSint64(int64_t value)
 
 uint32_t cRZOFStream::SetUint64(uint64_t value)
 {
-    if (mBinary) return cRZOStream::SetSint64(static_cast<int64_t>(value));
+    if (mBinary) return cRZOStream::SetUint64(value);
     return cRZTextOStream::SetUint64(value);
 }
 
@@ -330,121 +300,241 @@ uint8_t cRZOFStream::SetRZCharStr(const char *text)
 {
     uint8_t result;
     if (mBinary) {
-        result = VirtualCall<WriteRawFn, kSetVoidSlot>(this, text, static_cast<uint32_t>(std::strlen(text)));
+        result = static_cast<uint8_t>(SetVoid(text, static_cast<uint32_t>(std::strlen(text))));
     } else {
         *mStream << text;
         result = StreamGood(*mStream);
     }
-    if (mAutoFlush) VirtualCall<FlushFn, kFlushSlot>(this);
+    if (mAutoFlush) Flush();
     return result;
 }
 
-uint32_t cRZOFStream::SetGZStr(cIGZString *text)
+uint32_t cRZOFStream::SetGZStr(const cIGZString *text)
 {
     if (mBinary) return cRZOStream::SetGZStr(text);
     return cRZTextOStream::SetGZStr(text);
 }
 
-uint8_t cRZOFStream::SetVoid(const void *data, uint32_t size)
+uint32_t cRZOFStream::SetVoid(const void *data, uint32_t size)
 {
     mStream->write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
     return StreamGood(*mStream);
 }
 
-uint8_t cRZOFStream::GetError()
+uint32_t cRZOFStream::GetError()
 {
-    // Also cRZIFStream's slot 18: its +0x10 holds an std::ifstream, whose basic_ios is reached the
-    // same way through the virtual base (both stream classes start with their vbptr).
     return StateOf(mStream) != 0 ? 1 : 0;
+}
+
+// ---- the hook rows' entry points ----
+
+cRZTextOStream *__fastcall cRZTextOStreamAdapters::DeletingDestructor(cRZTextOStream *self, void *, uint32_t flags)
+{
+    self->cRZTextOStream::~cRZTextOStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZTextOStream));
+    return self;
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetSint8(cRZTextOStream *self, void *, int8_t value)
+{
+    return self->cRZTextOStream::SetSint8(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetUint8(cRZTextOStream *self, void *, uint8_t value)
+{
+    return self->cRZTextOStream::SetUint8(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetSint16(cRZTextOStream *self, void *, int16_t value)
+{
+    return self->cRZTextOStream::SetSint16(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetUint16(cRZTextOStream *self, void *, uint16_t value)
+{
+    return self->cRZTextOStream::SetUint16(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetSint32(cRZTextOStream *self, void *, int32_t value)
+{
+    return self->cRZTextOStream::SetSint32(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetUint32(cRZTextOStream *self, void *, uint32_t value)
+{
+    return self->cRZTextOStream::SetUint32(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetSint64(cRZTextOStream *self, void *, int64_t value)
+{
+    return self->cRZTextOStream::SetSint64(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetUint64(cRZTextOStream *self, void *, uint64_t value)
+{
+    return self->cRZTextOStream::SetUint64(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetFloat32(cRZTextOStream *self, void *, float value)
+{
+    return self->cRZTextOStream::SetFloat32(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetFloat64(cRZTextOStream *self, void *, double value)
+{
+    return self->cRZTextOStream::SetFloat64(value);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetGZStr(cRZTextOStream *self, void *, const cIGZString *text)
+{
+    return self->cRZTextOStream::SetGZStr(text);
+}
+uint32_t __fastcall cRZTextOStreamAdapters::SetVoid(cRZTextOStream *self, void *, const void *data, uint32_t size)
+{
+    return self->cRZTextOStream::SetVoid(data, size);
+}
+
+cRZTextODSStream *__fastcall cRZTextODSStreamAdapters::DeletingDestructor(cRZTextODSStream *self, void *,
+                                                                          uint32_t flags)
+{
+    self->cRZTextODSStream::~cRZTextODSStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZTextODSStream));
+    return self;
+}
+uint8_t __fastcall cRZTextODSStreamAdapters::SetRZCharStr(cRZTextODSStream *self, void *, const char *text)
+{
+    return self->cRZTextODSStream::SetRZCharStr(text);
+}
+
+cRZOFStream *__fastcall cRZOFStreamAdapters::DeletingDestructor(cRZOFStream *self, void *, uint32_t flags)
+{
+    self->cRZOFStream::~cRZOFStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZOFStream));
+    return self;
+}
+uint32_t __fastcall cRZOFStreamAdapters::Flush(cRZOFStream *self, void *) { return self->cRZOFStream::Flush(); }
+uint32_t __fastcall cRZOFStreamAdapters::SetSint8(cRZOFStream *self, void *, int8_t value)
+{
+    return self->cRZOFStream::SetSint8(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetUint8(cRZOFStream *self, void *, uint8_t value)
+{
+    return self->cRZOFStream::SetUint8(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetSint16(cRZOFStream *self, void *, int16_t value)
+{
+    return self->cRZOFStream::SetSint16(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetUint16(cRZOFStream *self, void *, uint16_t value)
+{
+    return self->cRZOFStream::SetUint16(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetSint32(cRZOFStream *self, void *, int32_t value)
+{
+    return self->cRZOFStream::SetSint32(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetUint32(cRZOFStream *self, void *, uint32_t value)
+{
+    return self->cRZOFStream::SetUint32(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetSint64(cRZOFStream *self, void *, int64_t value)
+{
+    return self->cRZOFStream::SetSint64(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetUint64(cRZOFStream *self, void *, uint64_t value)
+{
+    return self->cRZOFStream::SetUint64(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetFloat32(cRZOFStream *self, void *, float value)
+{
+    return self->cRZOFStream::SetFloat32(value);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetFloat64(cRZOFStream *self, void *, double value)
+{
+    return self->cRZOFStream::SetFloat64(value);
+}
+uint8_t __fastcall cRZOFStreamAdapters::SetRZCharStr(cRZOFStream *self, void *, const char *text)
+{
+    return self->cRZOFStream::SetRZCharStr(text);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetGZStr(cRZOFStream *self, void *, const cIGZString *text)
+{
+    return self->cRZOFStream::SetGZStr(text);
+}
+uint32_t __fastcall cRZOFStreamAdapters::SetVoid(cRZOFStream *self, void *, const void *data, uint32_t size)
+{
+    return self->cRZOFStream::SetVoid(data, size);
 }
 
 // ---- cRZIFStream ----
 
-cRZIFStream *cRZIFStream::Construct(const cIGZString &path, uint8_t binary, uint32_t order)
+cRZIFStream::cRZIFStream(const cIGZString &path, uint8_t binary, uint32_t order) : cRZIStream(order)
 {
-    cRZIStream::Construct(order);
-    mVTable = &ts2_rva_da2c78;
+    static_assert(offsetof(cRZIFStream, mStream) == 0x10, "cRZIFStream: stream at +0x10");
+    static_assert(offsetof(cRZIFStream, mBinary) == 0x14, "cRZIFStream: binary flag at +0x14");
     std::ifstream *stream = static_cast<std::ifstream *>(::operator new(sizeof(std::ifstream), std::nothrow));
     if (stream) {
-        cRZString name;
-        rzfilestreams::ConvertPath(&name, path);
-        stream = ::new (stream) std::ifstream(name.AsInterface()->ToChar(), InputMode(binary), kShareDenyNone);
-        name.Destruct();
+        const cRZString name = rzfilestreams::ConvertPath(path);
+        stream = ::new (stream) std::ifstream(name.ToChar(), InputMode(binary), kShareDenyNone);
     }
     mStream = stream;
     mBinary = binary;
     mStream->unsetf(std::ios::skipws);
-    return this;
 }
 
-void cRZIFStream::Destruct()
+cRZIFStream::~cRZIFStream() noexcept(false)
 {
-    mVTable = &ts2_rva_da2c78;
     delete mStream;
-    cRZIStream::Destruct();
 }
 
-cRZIFStream *cRZIFStream::DeletingDestructor(uint32_t flags)
+bool cRZIFStream::Good() const
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZIFStream));
-    return this;
+    return StreamGood(*mStream) != 0;
 }
 
-uint8_t cRZIFStream::Good() const
-{
-    return StreamGood(*mStream);
-}
-
-uint8_t cRZIFStream::Skip(uint32_t count)
+uint32_t cRZIFStream::Skip(uint32_t count)
 {
     mStream->ignore(static_cast<std::streamsize>(count), std::char_traits<char>::eof());
     return Good();
 }
 
-uint8_t cRZIFStream::GetSint8(void *dst)
+bool cRZIFStream::GetSint8(int8_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint8(dst);
-    *mStream >> *static_cast<char *>(dst);
+    if (mBinary) return cRZIStream::GetSint8(value);
+    *mStream >> *reinterpret_cast<char *>(value);
     return Good();
 }
 
-uint8_t cRZIFStream::GetSint16(void *dst)
+bool cRZIFStream::GetUint8(uint8_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint16(dst);
-    *mStream >> *static_cast<short *>(dst);
+    return cRZIFStream::GetSint8(reinterpret_cast<int8_t *>(value));
+}
+
+bool cRZIFStream::GetSint16(int16_t *value)
+{
+    if (mBinary) return cRZIStream::GetSint16(value);
+    *mStream >> *value;
     return Good();
 }
 
-uint8_t cRZIFStream::GetUint16(void *dst)
+bool cRZIFStream::GetUint16(uint16_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint16(dst);
-    *mStream >> *static_cast<unsigned short *>(dst);
+    if (mBinary) return cRZIStream::GetSint16(reinterpret_cast<int16_t *>(value));
+    *mStream >> *value;
     return Good();
 }
 
-uint8_t cRZIFStream::GetSint32(void *dst)
+bool cRZIFStream::GetSint32(int32_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint32(dst);
-    *mStream >> *static_cast<long *>(dst);
+    if (mBinary) return cRZIStream::GetSint32(value);
+    *mStream >> *reinterpret_cast<long *>(value);
     return Good();
 }
 
-uint8_t cRZIFStream::GetUint32(void *dst)
+bool cRZIFStream::GetUint32(uint32_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint32(dst);
-    *mStream >> *static_cast<unsigned long *>(dst);
+    if (mBinary) return cRZIStream::GetSint32(reinterpret_cast<int32_t *>(value));
+    *mStream >> *reinterpret_cast<unsigned long *>(value);
     return Good();
 }
 
-uint8_t cRZIFStream::GetSint64(void *dst)
+bool cRZIFStream::GetSint64(int64_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint64(dst);
+    if (mBinary) return cRZIStream::GetSint64(value);
     char digits[kDigitBufferSize] = {};
     int length = 0;
     int count = 0;
     char c;
-    if (VirtualCall<ReadByteFn, kGetUint8Slot>(this, &c)) {
+    if (GetUint8(reinterpret_cast<uint8_t *>(&c))) {
         bool collect;
         if (c == '-' || c == '+') {
             length = 1;
@@ -460,72 +550,137 @@ uint8_t cRZIFStream::GetSint64(void *dst)
         }
         if (collect) {
             do {
-                if (!VirtualCall<ReadByteFn, kGetUint8Slot>(this, &c)) break;
+                if (!GetUint8(reinterpret_cast<uint8_t *>(&c))) break;
                 digits[length++] = c;
                 ++count;
             } while (count <= kMaxDigits);
         }
     }
     digits[length] = 0;
-    *static_cast<uint64_t *>(dst) = rztext::ParseInt64(digits);
+    *value = static_cast<int64_t>(rztext::ParseInt64(digits));
     return Good();
 }
 
-uint8_t cRZIFStream::GetUint64(void *dst)
+bool cRZIFStream::GetUint64(uint64_t *value)
 {
-    if (mBinary) return cRZIStream::GetSint64(dst);
+    if (mBinary) return cRZIStream::GetSint64(reinterpret_cast<int64_t *>(value));
     char digits[kDigitBufferSize];
     int length = 0;
     char c;
-    if (VirtualCall<ReadByteFn, kGetUint8Slot>(this, &c)) {
+    if (GetUint8(reinterpret_cast<uint8_t *>(&c))) {
         const bool digit = static_cast<uint8_t>(c - '0') <= 9;
         if (digit || c == '+') {
             if (c != '+') digits[length++] = c;
             do {
-                if (!VirtualCall<ReadByteFn, kGetUint8Slot>(this, &c)) break;
+                if (!GetUint8(reinterpret_cast<uint8_t *>(&c))) break;
                 digits[length++] = c;
             } while (length <= kMaxDigits);
         }
     }
     digits[length] = 0;
-    *static_cast<uint64_t *>(dst) = rztext::ParseInt64(digits);
+    *value = static_cast<uint64_t>(rztext::ParseInt64(digits));
     return Good();
 }
 
-uint8_t cRZIFStream::GetFloat32(void *dst)
+bool cRZIFStream::GetFloat32(float *value)
 {
-    if (mBinary) return cRZIStream::GetFloat32(dst);
-    *mStream >> *static_cast<float *>(dst);
+    if (mBinary) return cRZIStream::GetFloat32(value);
+    *mStream >> *value;
     return Good();
 }
 
-uint8_t cRZIFStream::GetFloat64(void *dst)
+bool cRZIFStream::GetFloat64(double *value)
 {
-    if (mBinary) return cRZIStream::GetFloat64(dst);
-    *mStream >> *static_cast<double *>(dst);
+    if (mBinary) return cRZIStream::GetFloat64(value);
+    *mStream >> *value;
     return Good();
 }
 
-uint8_t cRZIFStream::GetRZCharStr(char *buf, uint32_t size)
+uint8_t cRZIFStream::GetRZCharStr(char *buffer, uint32_t size)
 {
-    if (mBinary) return cRZIStream::GetRZCharStr(buf, size);
-    mStream->get(buf, static_cast<std::streamsize>(size), '\0');
+    if (mBinary) return cRZIStream::GetRZCharStr(buffer, size);
+    mStream->get(buffer, static_cast<std::streamsize>(size), '\0');
     return Good();
 }
 
-uint8_t cRZIFStream::GetGZStr(cIGZString *out)
+uint8_t cRZIFStream::GetGZStr(cIGZString *text)
 {
-    if (mBinary) return cRZIStream::GetGZStr(out);
-    LocalString text;
+    if (mBinary) return cRZIStream::GetGZStr(text);
+    cRZString collected;
     char c = 0;
     // ORIGINAL-BUG (see the header): the original keeps looping after a failed read.
-    while (*mStream >> c, !mStream->fail() && c != 0) text.text.mString.push_back(c);
-    out->Copy(*text.text.AsInterface());
+    while (*mStream >> c, !mStream->fail() && c != 0) collected.mString.push_back(c);
+    text->Copy(*collected.AsInterface());
     return Good();
 }
 
-uint8_t cRZIFStream::GetVoid(void *dst, uint32_t size)
+uint32_t cRZIFStream::GetError()
 {
-    mStream->read(static_cast<char *>(dst), static_cast<std::streamsize>(size));
+    return StateOf(mStream) != 0 ? 1 : 0;
+}
+
+uint32_t cRZIFStream::GetVoid(void *data, uint32_t size)
+{
+    mStream->read(static_cast<char *>(data), static_cast<std::streamsize>(size));
     return Good();
+}
+
+// The hook rows' entry points.
+cRZIFStream *__fastcall cRZIFStreamAdapters::DeletingDestructor(cRZIFStream *self, void *, uint32_t flags)
+{
+    self->cRZIFStream::~cRZIFStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZIFStream));
+    return self;
+}
+uint32_t __fastcall cRZIFStreamAdapters::Skip(cRZIFStream *self, void *, uint32_t count)
+{
+    return self->cRZIFStream::Skip(count);
+}
+bool __fastcall cRZIFStreamAdapters::GetSint8(cRZIFStream *self, void *, int8_t *value)
+{
+    return self->cRZIFStream::GetSint8(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetSint16(cRZIFStream *self, void *, int16_t *value)
+{
+    return self->cRZIFStream::GetSint16(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetUint16(cRZIFStream *self, void *, uint16_t *value)
+{
+    return self->cRZIFStream::GetUint16(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetSint32(cRZIFStream *self, void *, int32_t *value)
+{
+    return self->cRZIFStream::GetSint32(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetUint32(cRZIFStream *self, void *, uint32_t *value)
+{
+    return self->cRZIFStream::GetUint32(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetSint64(cRZIFStream *self, void *, int64_t *value)
+{
+    return self->cRZIFStream::GetSint64(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetUint64(cRZIFStream *self, void *, uint64_t *value)
+{
+    return self->cRZIFStream::GetUint64(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetFloat32(cRZIFStream *self, void *, float *value)
+{
+    return self->cRZIFStream::GetFloat32(value);
+}
+bool __fastcall cRZIFStreamAdapters::GetFloat64(cRZIFStream *self, void *, double *value)
+{
+    return self->cRZIFStream::GetFloat64(value);
+}
+uint8_t __fastcall cRZIFStreamAdapters::GetRZCharStr(cRZIFStream *self, void *, char *buffer, uint32_t size)
+{
+    return self->cRZIFStream::GetRZCharStr(buffer, size);
+}
+uint8_t __fastcall cRZIFStreamAdapters::GetGZStr(cRZIFStream *self, void *, cIGZString *text)
+{
+    return self->cRZIFStream::GetGZStr(text);
+}
+uint32_t __fastcall cRZIFStreamAdapters::GetVoid(cRZIFStream *self, void *, void *data, uint32_t size)
+{
+    return self->cRZIFStream::GetVoid(data, size);
 }

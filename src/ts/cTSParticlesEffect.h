@@ -8,6 +8,7 @@
 // so every effect carries our vtables and the slots need no adapters. Slot 5, the step, is ours too (src/ts/cTSParticlesStep.cpp, rows E5, E6: 0xbb6830 is
 // in effect through its callers, the vtable). The
 // helpers are hooked at their RVAs; nothing here may move in the layout.
+#include "game/owned.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/RZRefCountBase.h"
 #include "rz/cRZString.h"
@@ -25,6 +26,44 @@ class cTSParticlesDescription;
 struct cTSParticleAttractor;
 struct cTSParticleCollider;
 
+// Particle pool globals (standalone/owned_statics.cpp): element size (0x7c), block size (0x3e00),
+// block list head (XC 0x140070), and free list head.
+TS2_OWNED_STATIC(uint32_t, 107cfc8);
+TS2_OWNED_STATIC(uint32_t, 107cfcc);
+TS2_OWNED_STATIC(uint32_t *, 107cfd0);
+TS2_OWNED_STATIC(void *, 107cfd4);
+// Zero velocity fallback when collider drag exceeds speed squared (cTSParticlesForces.cpp).
+TS2_OWNED_STATIC(float, 10fd170)[3];
+
+// Height-field surface returned by the effects world's surface provider (owner->GetBCC()->GetSurface(0)): cITSEffectMap
+// (ts/cTSOverlayManager.h).
+class cITSParticleSurface : public cIGZUnknown {
+public:
+    virtual void GetBounds(float *minX, float *minY, float *maxX, float *maxY) = 0; // slot 3
+    virtual bool Contains(float x, float y) = 0;                                  // slot 4
+    virtual float GetHeight(float x, float y) = 0;                                // slot 5
+    virtual fx::Vector3 *GetNormal(fx::Vector3 *out, float x, float y) = 0;       // slot 6
+    virtual float GetBaseHeight() = 0;                                            // slot 7
+};
+
+// Surface provider returned by cITSEffectsManager::GetBCC() (slot 24).
+class cITSParticleSurfaceProvider : public cIGZUnknown {
+public:
+    // UNKNOWN: slots 3 to 6; no code of ours calls them.
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual cITSParticleSurface *GetSurface(uint32_t index) = 0; // slot 7
+};
+
+namespace fx::particle_pool {
+inline uint32_t &ElementSize() { return ts2_rva_107cfc8; }
+inline uint32_t &BlockSize() { return ts2_rva_107cfcc; }
+inline uint32_t *&BlockList() { return ts2_rva_107cfd0; }
+inline void *&FreeList() { return ts2_rva_107cfd4; }
+} // namespace fx::particle_pool
+
 namespace nGZSceneGraph {
 class cICompositionTreeNode;
 class cTSParticlesRenderable;
@@ -34,7 +73,7 @@ class cTSParticlesRenderable;
 struct cTSParticle {
     uint8_t mAlive;           // +0x00 an integrator clears it when the life runs out
     uint8_t mFrameOffset;     // +0x01 added to the frame counter (a random start in the texture's strip)
-    uint8_t mPad02[2];
+    uint8_t mAlignmentPadding[2];
     float mAge;               // +0x04
     float mLife;              // +0x08
     fx::Vector3 mPosition;    // +0x0c
@@ -59,16 +98,24 @@ static_assert(offsetof(cTSParticle, mSize) == 0x48 && offsetof(cTSParticle, mAlp
               "cTSParticle layout");
 
 // What the owner's slot 21 hands out (the effects world's settings, not counted): the bytes before these two are not read here.
+// cTSEffectsManager::GetParams types its first 0x10 bytes as EffectsParameters; the rest are the manager's following
+// members (+0xb44 to +0xb57).
 struct cTSParticlesSettings {
     float mRateFactor;        // +0x00 the step: the effect's +0x17c is this times its scale
     float mSizeFactor;        // +0x04 the step: +0x180 likewise
-    uint8_t mWord8[4];
+    // UNKNOWN: +0x08..+0x0b in cTSParticlesSettings (world settings struct from owner slot 21); unread in cTSParticles*
+    uint8_t mUnidentified08[4];
     float mDetail;            // +0x0c the step's mix between the two ends of its three ranges (+0x148..)
-    uint8_t mBefore[0xe];
+    fx::Vector3 mGlobalWind;  // +0x10 global wind force vector
+    // UNKNOWN: +0x1c..+0x1d in cTSParticlesSettings (owner slot 21) before mSetsBlend; unread in cTSParticles* / cTSMetaParticles*
+    uint8_t mUnidentified1c[2];
     uint8_t mSetsBlend;       // +0x1e the geometry's blend word is written
-    uint8_t mPad1f;
+    uint8_t mBlendPadding;
     int32_t mRenderLayer;     // +0x20 a particle's child node's second flag, when positive
 };
+static_assert(sizeof(cTSParticlesSettings) == 0x24 && offsetof(cTSParticlesSettings, mGlobalWind) == 0x10 &&
+                  offsetof(cTSParticlesSettings, mSetsBlend) == 0x1e && offsetof(cTSParticlesSettings, mRenderLayer) == 0x20,
+              "cTSParticlesSettings layout");
 
 // An attractor's running state (0x14 bytes); the effect's vector has one per attractor of the description, and so has the
 // meta-particles effect's. The value-initialised element is all zero (0xbddce0).
@@ -148,11 +195,11 @@ public:
     // 5: 0xbb6830 (src/ts/cTSParticlesStep.cpp, row E6): `step` is a float's bits, `stats` the world's counters.
     void AddToScene(void *step, void *stats) override;
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override; // 0xbbd8f0
-    bool HandleEvent(uint32_t kind, void *a, void *b) override; // 0xbbd0e0: `a` the values
-    bool Query(void *a, void *b) override;      // 0xbbdc90: `a` 0 and `b` a string: the texture override
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override; // 0xbbd0e0
+    bool Query(uint32_t kind, cIGZUnknown *resource) override;      // 0xbbdc90: 0 (a string): the texture override
     void SetFlagged(bool value) override;       // 0xbbd380: shown or not
-    void Slot10(uint32_t follower) override;    // 0xbbd0a0: the effect dead particles go on to
-    void Slot11(uint32_t description) override; // 0xbc0c20: a new description, from an interface's slot 3
+    void SetFollower(cITSComponentEffect *follower) override;       // 0xbbd0a0: the effect dead particles go on to
+    void SetDescription(cITSComponentDescription *description) override; // 0xbc0c20: a new description, from an interface's slot 3
     uint32_t AddRef() override { return rz::cRZRefCount::AddRef(); }   // shared 0x1dab20
     uint32_t Release() override { return rz::cRZRefCount::Release(); } // shared 0x5b7980
 
@@ -219,7 +266,8 @@ public:
     fx::CountedRef<nGZSceneGraph::cICompositionTreeNode> mParent; // +0x28 owner's slot 42, once the step asks
     fx::CountedRef<cIGZUnknown> mScene;  // +0x2c owner's slot 43, likewise; InitParticle's flag 0x20 asks it
     const cTSParticlesSettings *mSettings; // +0x30 owner's slot 21, not counted
-    uint32_t mWord34;                    // +0x34 never set
+    // UNKNOWN: +0x34 in cTSParticlesEffect; never written by constructor (0xbb4a80) or any checked cTSParticles* method
+    uint32_t mUnidentified34;            // +0x34 never set
     double mTime;                        // +0x38
     bool mPrerollPending;                // +0x40 the next step also runs the description's preroll
     double mEmitClock;                   // +0x48
@@ -232,7 +280,7 @@ public:
     fx::Vector3 mWind;                   // +0x7c
     std::vector<cTSParticleAttractorState> mAttractors; // +0x88
     float mDelay;                        // +0x94 before the first emission
-    float mBound[6];                     // +0x98 the box of the particles, min then max (cTSParticleBox)
+    cTSParticleBox mBound;               // +0x98 the box of the particles, min then max
     float mMaxSize;                      // +0xb0 the size curve's largest, with its variance
     float mMaxAlpha;                     // +0xb4 likewise the +0x88 curve
     fx::Vector3 mEmitterPosition;        // +0xb8 in the world, from Update
@@ -240,7 +288,7 @@ public:
     fx::EffectsTransform mWorld;         // +0xfc
     fx::Vector3 mPreviousPosition;       // +0x134 the last step's mLocal translation
     uint16_t mFramesDrawn;               // +0x140
-    uint16_t mWord142;                   // +0x142
+    uint16_t mLastCountedFrame;          // +0x142
     float mSpeedScale;                   // +0x144 event 0
     float mRange[6];                     // +0x148 event 0x101: min/max of three scales
     float mRateScale;                    // +0x160 event 2
@@ -255,7 +303,8 @@ public:
     fx::Vector3 mColorScale;             // +0x18c
     fx::CountedRef<cIGZUnknown> mSurface; // +0x198 owner's slot 24, then its slot 7
     float mSurfaceRange[2];              // +0x19c the surface's slot 3, its first two numbers taken off
-    float mWord1a4;                      // +0x1a4
+    // UNKNOWN: +0x1a4 in cTSParticlesEffect; zero-initialised in constructor (0xbb4a80), never read or written in checked cTSParticles* methods
+    float mUnidentified1a4;              // +0x1a4
     cTSParticleBox mSource;              // +0x1a8 the description's source box
     fx::CountedRef<nGZSceneGraph::cTSParticlesRenderable> mRenderable; // +0x1c0
     Text mTextureOverride;               // +0x1c4
@@ -267,7 +316,7 @@ public:
     bool mFollowerSet;                   // +0x208 Slot10 was called; a follower's Update keeps the owner's placement
 
 private:
-    cTSParticleBox &Box() { return *reinterpret_cast<cTSParticleBox *>(mBound); }
+    cTSParticleBox &Box() { return mBound; }
     void FromTheParent();   // the renderable out of its parent, if it has one
     // The emitters differ in the order of a few operands (NaN payloads only): which one is in the shared tail below.
     enum class EmitStyle : uint8_t { kContinuous, kBursts, kOnce };

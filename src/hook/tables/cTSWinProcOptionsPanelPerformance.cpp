@@ -1,0 +1,76 @@
+#include "hook/hooks.h"
+#include "ui/cTSWinProcOptionsPanelPerformance.h"
+
+#pragma comment(linker, "/include:??0cTSWinProcOptionsPanelPerformance@@QAE@XZ")
+
+namespace {
+
+using Adapters = cTSWinProcOptionsPanelPerformanceAdapters;
+
+const HookSpec kHooks[] = {
+    {"cTSWinProcOptionsPanelPerformance_ctor", 0x64ab12, 32, 0x746a6ad4,
+     const_cast<uint8_t *>(&cTSWinProcOptionsPanelPerformance_Constructor)},
+    {"cTSWinProcOptionsPanelPerformance_dtor", 0x64ac80, 32, 0x36d477ed,
+     const_cast<uint8_t *>(&cTSWinProcOptionsPanelPerformance_Destructor)},
+    {"cTSWinProcOptionsPanelPerformance_DeletingDestructor", 0x64ad9c, 32, 0x48b94af5,
+     reinterpret_cast<void *>(&Adapters::DeletingDestructor)},
+    {"cTSWinProcOptionsPanelPerformance_Create", 0x64c256, 32, 0x430df099,
+     reinterpret_cast<void *>(&cTSWinProcOptionsPanelPerformance::Create)},
+    {"cTSWinProcOptionsPanelPerformance_QueryInterface", 0x64caec, 32, 0x5f066e70,
+     reinterpret_cast<void *>(&Adapters::QueryInterface)},
+    {"cTSWinProcOptionsPanelPerformance_DoWinProcMessage", 0x64b9a5, 32, 0x6b86decf,
+     reinterpret_cast<void *>(&Adapters::DoWinProcMessage)},
+    {"cTSWinProcOptionsPanelPerformance_OnGenMessage5", 0x64d92b, 32, 0xf6293fdb,
+     reinterpret_cast<void *>(&Adapters::OnGenMessage5)},
+    {"cTSWinProcOptionsPanelPerformance_OnGenMessage6", 0x64dd46, 32, 0xc7f79987,
+     reinterpret_cast<void *>(&Adapters::OnGenMessage6)},
+    {"cTSWinProcOptionsPanelPerformance_OnCommand", 0x64db5b, 32, 0x99c53253,
+     reinterpret_cast<void *>(&Adapters::OnCommand)},
+    {"cTSWinProcOptionsPanelPerformance_OnButtonClick", 0x64db2b, 32, 0xb6a6404b,
+     reinterpret_cast<void *>(&Adapters::OnButtonClick)},
+    {"cTSWinProcOptionsPanelPerformance_SelectRadioButton", 0x64d72b, 32, 0x8f8a2701,
+     reinterpret_cast<void *>(&Adapters::SelectRadioButton)},
+    {"cTSWinProcOptionsPanelPerformance_ResetDefaults", 0x64d186, 32, 0x0d246322,
+     reinterpret_cast<void *>(&Adapters::ResetDefaults)},
+    {"cTSWinProcOptionsPanelPerformance_ApplyOption", 0x64d4ad, 32, 0xb47ccbd0,
+     reinterpret_cast<void *>(&Adapters::ApplyOption)},
+    {"cTSWinProcOptionsPanelPerformance_SetupListBox", 0x64c29c, 32, 0xee2180c5,
+     reinterpret_cast<void *>(&Adapters::SetupListBox)},
+    {"cTSWinProcOptionsPanelPerformance_PopulateResolutions", 0x64bf29, 32, 0x0da41fe6,
+     reinterpret_cast<void *>(&Adapters::PopulateResolutions)},
+    {"cTSWinProcOptionsPanelPerformance_SetupResolutionList", 0x64b854, 32, 0x4d5ed067,
+     reinterpret_cast<void *>(&Adapters::SetupResolutionList)},
+    {"cTSWinProcOptionsPanelPerformance_SetupRefreshRateList", 0x64b780, 32, 0x31b1cf46,
+     reinterpret_cast<void *>(&Adapters::SetupRefreshRateList)},
+    {"cTSWinProcOptionsPanelPerformance_PopulateRefreshRates", 0x64bb6d, 32, 0x2d1d290b,
+     reinterpret_cast<void *>(&Adapters::PopulateRefreshRates)},
+    {"cTSWinProcOptionsPanelPerformance_InitAntialiasingSlider", 0x64d80d, 32, 0x0f9fffcc,
+     reinterpret_cast<void *>(&Adapters::InitAntialiasingSlider)},
+    {"cTSWinProcOptionsPanelPerformance_Update", 0x64cb41, 32, 0x8ccb4e61,
+     reinterpret_cast<void *>(&Adapters::Update)},
+    {"cTSWinProcOptionsPanelPerformance_DoMessage", 0x64b928, 32, 0xd6c66bd7,
+     reinterpret_cast<void *>(&Adapters::DoMessage)},
+    {"cTSWinProcOptionsPanelPerformance_SetAntialiasingQuality", 0x64d3f7, 32, 0xebb71331,
+     reinterpret_cast<void *>(&Adapters::SetAntialiasingQuality)},
+    {"cTSWinProcOptionsPanelPerformance_IsAntialiasingChanged", 0x64c3f4, 25, 0x41601487,
+     reinterpret_cast<void *>(&Adapters::IsAntialiasingChanged)},
+    {"cTSWinProcOptionsPanelPerformance_IsDisplayModeChanged", 0x64c40d, 29, 0xc0c8c624,
+     reinterpret_cast<void *>(&Adapters::IsDisplayModeChanged)},
+    {"cTSWinProcOptionsPanelPerformance_ApplyDisplayMode", 0x64d46f, 32, 0xb373c79a,
+     reinterpret_cast<void *>(&Adapters::ApplyDisplayMode)},
+    {"cTSWinProcOptionsPanelPerformance_SetShadowsEnabled", 0x64b9c7, 32, 0x76fc4a68,
+     reinterpret_cast<void *>(&Adapters::SetShadowsEnabled)},
+    {"cTSWinProcOptionsPanelPerformance_NotifyConfigChanged", 0x64c42a, 26, 0x1ea24dde,
+     reinterpret_cast<void *>(&cTSWinProcOptionsPanelPerformance::NotifyConfigChanged)},
+    {"cTSWinProcOptionsPanelPerformance_TickRevertTimer", 0x64dd9a, 32, 0x8d2b2ad7,
+     reinterpret_cast<void *>(&Adapters::TickRevertTimer)},
+    {"cTSWinProcOptionsPanelPerformance_IsSupportedDisplayMode", 0x64c8f8, 40, 0xc643f932,
+     reinterpret_cast<void *>(&Adapters::IsSupportedDisplayMode)},
+    {"cTSWinProcOptionsPanelPerformance_ApplyChanges", 0x64adc6, 32, 0x639abc95,
+     reinterpret_cast<void *>(&Adapters::ApplyChanges)},
+    {"AcquireCanvas", 0x5b7e68, 32, 0x4ae7c2b0,
+     reinterpret_cast<void *>(&Adapters::AcquireCanvas)},
+};
+REGISTER_HOOKS(kHooks);
+
+} // namespace

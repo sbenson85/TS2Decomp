@@ -8,6 +8,7 @@
 #include "gzlog_support.h"
 #include "rz/cRZThreadSignal.h"
 #include "rz/nGZLog.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -147,7 +148,9 @@ DIFF_TEST(GZLog_SignalStateCtor, kSignalState)
     for (int i = 0; i < 60; ++i) {
         Pair p(cRZThreadSignalState::kSize, rng);
         auto *ra = original(p.a);
-        auto *rb = reinterpret_cast<cRZThreadSignalState *>(p.b)->Construct();
+        // Ours as the game calls 0x9cca8b (its hook row's target, __thiscall, returning this).
+        auto *rb = reinterpret_cast<cRZThreadSignalState *(__thiscall *)(void *)>(
+            const_cast<uint8_t *>(&cRZThreadSignalState_Constructor))(p.b);
         ++ctx.cases;
         auto *a = reinterpret_cast<cRZThreadSignalState *>(p.a);
         auto *b = reinterpret_cast<cRZThreadSignalState *>(p.b);
@@ -179,13 +182,16 @@ DIFF_TEST(GZLog_SignalCtor, kSignalCtor)
         std::vector<std::string> logA = gLog;
         gHandleCounter = i;
         gLog.clear();
-        auto *rb = reinterpret_cast<cRZThreadSignal *>(p.b)->Construct(arg);
+        // Ours as the game calls 0x9ccaa9 (its hook row's target, __thiscall ret 4, returning this).
+        auto *rb = reinterpret_cast<cRZThreadSignal *(__thiscall *)(void *, uint32_t)>(
+            const_cast<uint8_t *>(&cRZThreadSignal_Constructor))(p.b, arg);
         ++ctx.cases;
         auto *a = reinterpret_cast<cRZThreadSignal *>(p.a);
         auto *b = reinterpret_cast<cRZThreadSignal *>(p.b);
         if (ra != a || rb != b) ctx.Fail("returns this");
         if (logA != gLog || logA.size() != 1) ctx.Fail("arg %08x: event calls differ: %s / %s", arg, logA.empty() ? "-" : logA[0].c_str(), gLog.empty() ? "-" : gLog[0].c_str());
-        if (a->mVTable != b->mVTable || a->mVTable != ctx.image.At(cRZThreadSignal::kVTable)) ctx.Fail("vtable");
+        if (!vtpair::IsTableOf(vtpair::WordAt(a), vtpair::Side::Original, cRZThreadSignal::kVTable)
+            || !vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cRZThreadSignal::kVTable)) ctx.Fail("vtable");
         if (!a->mState || !b->mState) {
             ctx.Fail("no state block");
             continue;

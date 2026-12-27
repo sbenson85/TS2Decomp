@@ -1,5 +1,6 @@
 #pragma once
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 
 #include <cstdint>
 
@@ -19,11 +20,11 @@ public:
     T *operator->() const { return mObject; }
     explicit operator bool() const { return mObject != nullptr; }
 
-    // Adds a reference to `object` (when non-null) and holds it; the previous object is not released: use only on an
+    // Adds a reference to `target` (when non-null) and holds it; the previous object is not released: use only on an
     // empty holder.
-    void Hold(T *object)
+    void Hold(T *target)
     {
-        mObject = object;
+        mObject = target;
         AddRefObject();
     }
     // Releases now (the holder is empty afterwards).
@@ -31,21 +32,21 @@ public:
     {
         T *old = mObject;
         mObject = nullptr;
-        if (old) Release(old);
+        if (old) As<cIGZUnknown>(old)->Release();
     }
     // The address for an out-parameter that stores a pointer which already carries its own reference (QueryInterface).
     T **Receive() { return &mObject; }
+    // Takes over the reference an untyped out-parameter's answer already carries: use only on an empty holder.
+    void Adopt(void *answered) { mObject = static_cast<T *>(answered); }
 
 private:
-    using RefFn = uint32_t(__thiscall *)(void *);
-    static void Release(T *object) { VirtualCall<RefFn, 2>(object); }
     void AddRefObject()
     {
-        if (mObject) VirtualCall<RefFn, 1>(mObject);
+        if (mObject) As<cIGZUnknown>(mObject)->AddRef();
     }
     void ReleaseObject()
     {
-        if (mObject) Release(mObject);
+        if (mObject) As<cIGZUnknown>(mObject)->Release();
     }
 
     T *mObject = nullptr;

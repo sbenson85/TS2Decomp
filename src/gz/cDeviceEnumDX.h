@@ -26,6 +26,7 @@
 #include "gz/cDeviceEnum.h"
 #include "gz/cGZPropertySet.h"
 #include "gz/cPixelFormatIterator.h" // cRZRefCountedT
+#include "rz/RZAutoRef.h"
 
 #include "game/owned.h"
 TS2_OWNED_STATIC(const char, d9f810)[]; // the source file of the class's reports (kSourceFileRva)
@@ -35,7 +36,6 @@ TS2_OWNED_STATIC(const uint32_t, d9f508)[5];      // the display formats Refresh
 TS2_OWNED_STATIC(const uint8_t, d9f964)[4][4][4]; // CanStretchRect's answers (see kStretchTable)
 TS2_OWNED_STATIC(nGZGraphic4::cDisplayMode, 10ca3a0); // this unit's copy of the default display mode (kDefaultModeRva)
 
-#include "game/owned.h"
 #include "rz/RZFastFixedAllocators.h"
 
 // The classes' fixed-size pools (operator new / delete).
@@ -161,23 +161,19 @@ private:
     D3DCAPS9 mSoftwareCaps;                   // +0x598
     uint8_t mHardwareCapsValid;               // +0x6c8
     uint8_t mSoftwareCapsValid;               // +0x6c9
-    uint8_t mPad6ca[2];                       // +0x6ca: never written
     cGZPropertySetString mProperties;         // +0x6cc
     cDisplayModeSet mModes;                   // +0x6f0
     // +0x6f8: HasProcessingCap's: 0 / 2 hardware fixed-function / shader vertex processing, 1 / 3 software ones, 4 UBYTE4
     // declarations, 5 either software one, 6-10 caps bits (DevCaps bit 20, TextureCaps bits 11, 7, !1, 8).
     uint8_t mProcessingCaps[0xb];
-    uint8_t mPad703;                          // +0x703: never written
     uint32_t mLimits[0x1b];                   // +0x704: video memory first, then the caps-derived limits
     uint8_t mFeatures[7];                     // +0x770: HasFeature's
-    uint8_t mPad777;                          // +0x777: never written
     uint32_t mMinTextureDimension;            // +0x778: GetSetting(0)
     uint8_t mForceSoftwareVertexProcessing;   // +0x77c
     uint8_t mStreamOffsetCap;                 // +0x77d: DevCaps2 bit 0 (no device only), the next two's default
     uint8_t mWindowedFormatConversion;        // +0x77e
     uint8_t mEnumerateMultisampleLevels;      // +0x77f
     uint8_t mDisableTextureProjection;        // +0x780
-    uint8_t mPad781[3];                       // +0x781
 };
 
 struct cDeviceEnumDXLayout {
@@ -201,10 +197,28 @@ struct cDeviceEnumDXAdapters {
     static cDeviceEnumDX *__fastcall Construct(void *memory, void *, uint32_t adapter, cIDeviceDX *owner);
 };
 
-// 0x1773b0 (thiscall, no arguments; `holder` is this; lane WI): the graphic service's holder. Clears *holder, then, when
-// there is a framework (GetServiceObject), asks its slot 5 for the service 0x85522803 with the interface 0xc55289ba
-// into *holder. Returns holder. The game's one caller is CanStretchRect 0x17a5d0 (its IDirect3D9 for a format
-// conversion); ours (Direct3DFor in cDeviceEnumDX.cpp) holds the service through it.
-void **__fastcall HoldGraphicService(void **holder, void *);
+class cIGraphicSystemDX; // gz/cGraphicSystemDX.h
+
+// The graphic service (0x85522803, interface 0xc55289ba: cIGraphicSystemDX) held for a scope. Its constructor is 0x1773b0
+// (thiscall, lane WI): the reference cleared, then, when there is a framework (RZFramework), filled through its
+// GetSystemService. The destructor lets it go through 0x1466e0's guarded release. The game's one caller is
+// CanStretchRect 0x17a5d0 (its IDirect3D9 for a format conversion); ours hold the service in cDeviceEnumDX.cpp.
+class cGraphicServiceHolder {
+public:
+    cGraphicServiceHolder(); // 0x1773b0
+    ~cGraphicServiceHolder() { mRef.ReleaseObject(); }
+    cGraphicServiceHolder(const cGraphicServiceHolder &) = delete;
+    cGraphicServiceHolder &operator=(const cGraphicServiceHolder &) = delete;
+    cIGraphicSystemDX *Get() const { return static_cast<cIGraphicSystemDX *>(mRef.mObject); }
+
+private:
+    RZAutoRef mRef;
+};
+static_assert(sizeof(cGraphicServiceHolder) == 4, "cGraphicServiceHolder: one word");
+
+// The hook's adapter: the constructor 0x1773b0 (ecx = the holder; returns it).
+struct cGraphicServiceHolderAdapters {
+    static cGraphicServiceHolder *__fastcall Construct(cGraphicServiceHolder *holder, void *);
+};
 
 } // namespace nGZGraphic4

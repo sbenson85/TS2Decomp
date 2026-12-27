@@ -74,7 +74,7 @@ bool cCompositionTreeNodeImpl::IsKindOf(uint32_t iid)
     return iid == cICompositionTreeNode::kIid || cObjectGraphNodeImpl::IsKindOf(iid);
 }
 
-void cCompositionTreeNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t, void *data, uint32_t)
+void cCompositionTreeNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t, void *data, cIGZUnknown *)
 {
     if (type == cGraphConnChanged::kEventId) OnGraphConnChanged(outer, static_cast<const cGraphConnChanged *>(data));
 }
@@ -109,7 +109,7 @@ void cCompositionTreeNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPe
 cPersistTypeInfo *cCompositionTreeNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cCompositionTreeNode");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }

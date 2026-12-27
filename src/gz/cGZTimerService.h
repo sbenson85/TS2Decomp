@@ -43,9 +43,6 @@ public:
     static constexpr uint32_t kTimerInterfaceId = cIGZTimerService::kIid;
     static constexpr uint32_t kDefaultMaxDelta = 0x7d0;
     static constexpr int32_t kStopwatchMode = 4;
-    // Framework (the global at 0x10c9378) vtable slots Init and Shutdown call.
-    static constexpr int kFrameworkAddToTick = 9;
-    static constexpr int kFrameworkRemoveFromTick = 10;
 
     // 0xc6d0da: the service part (id, priority), the time fields zero, the step limit 0x7d0, the stopwatch in mode 4.
     cGZTimerService();

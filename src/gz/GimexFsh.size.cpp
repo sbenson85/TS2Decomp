@@ -33,7 +33,6 @@ constexpr int32_t kQuality = 100;
 constexpr uint32_t kChannelBits = 8;
 
 // About's words (immediates in the original's code).
-constexpr uint32_t kAboutFlagsMask = 0xffffb7ff;
 constexpr uint32_t kAboutFlags = 0x400b7ff;
 constexpr uint32_t kAboutWord14 = 0x1f8;
 constexpr uint32_t kAboutQuality = 0x4b;
@@ -49,23 +48,26 @@ constexpr int32_t kWriteHeader = 1;
 constexpr uint32_t kWriteAlignMask = 0xf;
 constexpr int32_t kWriteOption = 0;
 
-// The shape header's attribute word (3 bytes little-endian at +1): its bits, and the entry flags each sets.
-constexpr uint32_t kAttribute8000 = 0x8000;
-constexpr uint32_t kAttribute4000 = 0x4000;
-constexpr uint32_t kAttribute2000 = 0x2000;
-constexpr uint32_t kAttribute1000 = 0x1000;
-constexpr uint32_t kAttribute0800 = 0x800;
-constexpr uint32_t kAttribute0400 = 0x400;
-constexpr uint32_t kAttribute0200 = 0x200;
-constexpr uint32_t kAttribute0100 = 0x100;
-constexpr uint32_t kFlag8000 = 0x1000;
-constexpr uint32_t kFlag4000 = 0x2000;
-constexpr uint32_t kFlag2000 = 0x1000000;
-constexpr uint32_t kFlag1000 = 0x2000000;
-constexpr uint32_t kFlag0800 = 0x4000000;
-constexpr uint32_t kFlag0400 = 0x20000;
-constexpr uint32_t kFlag0200 = 0x10000;
-constexpr uint32_t kFlag0100 = 0x40000;
+// The shape header's attribute word (3 bytes little-endian at +1) mapped to Gimex entry/info subtype flags.
+struct AttributeFlagMap {
+    uint32_t attributeBit;
+    uint32_t entryFlag;
+};
+constexpr uint32_t kEntryFlagPageOrder = 0x2000;        // tiled/swizzled page order (see GimexFshWriteShape.size.cpp)
+constexpr uint32_t kEntryFlagConsoleSurface = 0x20000;  // console surface flag (see GimexFshWriteShape.size.cpp)
+constexpr uint32_t kEntryFlagCubeMap = 0x40000;         // shape carries a cube map (see GimexFshWriteMip.size.cpp)
+// UNKNOWN: what the remaining five attribute bits are. They only pass between the shape header (+1, 3-byte LE) and
+// Entry::flags, here and back in GimexFshWriteShape.size.cpp; no code in the image tests them on their own.
+constexpr AttributeFlagMap kAttributeFlagMap[] = {
+    {0x8000, 0x1000},
+    {0x4000, kEntryFlagPageOrder},
+    {0x2000, 0x1000000},
+    {0x1000, 0x2000000},
+    {0x0800, 0x4000000},
+    {0x0400, kEntryFlagConsoleSurface},
+    {0x0200, 0x10000},
+    {0x0100, kEntryFlagCubeMap},
+};
 constexpr uint32_t kFlagIndexed = 1;          // cleared for a shape of more than 8 bits
 // The palette's attribute bit: entries 8..23 of each 32 swapped with 8 more (the PS2's CLUT order).
 constexpr uint32_t kPaletteSwizzled = 0x4000;
@@ -149,11 +151,6 @@ template <class T> T Load(const void *at)
     T value;
     std::memcpy(&value, at, sizeof(T));
     return value;
-}
-
-Directory *DirectoryOf(const Instance *instance)
-{
-    return reinterpret_cast<Directory *>(static_cast<uintptr_t>(instance->unknown14));
 }
 
 // A 12-bit signed origin (the low 12 bits of the header's 16-bit word).
@@ -398,12 +395,12 @@ About *__stdcall NewAbout()
     if (about != nullptr) {
         std::memset(about, 0, sizeof(About));
         about->size = sizeof(About);
-        about->flags = (about->flags & kAboutFlagsMask) | kAboutFlags;
+        about->flags = kAboutFlags;
         about->fourcc = kFourcc;
         about->version = kInfoVersion;
-        about->unknown14 = kAboutWord14;
+        about->reserved14 = kAboutWord14;
         about->defaultQuality = kAboutQuality;
-        about->unknown1c = kAboutTag;
+        about->tag = kAboutTag;
         std::strcpy(about->extensions[0], ".fsh");
         std::strcpy(about->extensions[1], ".newfsh");
         std::strcpy(about->author, "F Barchard");
@@ -443,9 +440,9 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *, i
         instance->fourcc = kFourcc;
         instance->size = kInstanceBytes;
         instance->frameCount = static_cast<uint32_t>(frames);
-        instance->unknownC = 0;
+        instance->frameIndex = 0;
         instance->stream = stream;
-        instance->unknown14 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(directory));
+        instance->codecData = directory;
     }
     *out = instance;
     return frames;
@@ -453,7 +450,7 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *, i
 
 Info *__stdcall GetInfo(Instance *instance, int32_t frame)
 {
-    Directory *directory = DirectoryOf(instance);
+    Directory *directory = instance->CodecData<Directory>();
     if (frame >= directory->count) return nullptr;
     Entry &entry = EntryAt(directory, frame);
     const uint8_t *shape = entry.shape;
@@ -463,14 +460,9 @@ Info *__stdcall GetInfo(Instance *instance, int32_t frame)
     const int32_t originX = Origin(shape + kShapeOriginX);
     const int32_t originY = Origin(shape + kShapeOriginY);
     const uint32_t attributes = ReadLittleEndian(shape + kShapeAttributes, 3);
-    if (attributes & kAttribute8000) entry.flags |= kFlag8000;
-    if (attributes & kAttribute4000) entry.flags |= kFlag4000;
-    if (attributes & kAttribute2000) entry.flags |= kFlag2000;
-    if (attributes & kAttribute1000) entry.flags |= kFlag1000;
-    if (attributes & kAttribute0800) entry.flags |= kFlag0800;
-    if (attributes & kAttribute0400) entry.flags |= kFlag0400;
-    if (attributes & kAttribute0200) entry.flags |= kFlag0200;
-    if (attributes & kAttribute0100) entry.flags |= kFlag0100;
+    for (const AttributeFlagMap &mapping : kAttributeFlagMap) {
+        if ((attributes & mapping.attributeBit) != 0) entry.flags |= mapping.entryFlag;
+    }
     int32_t bits = ShapeBits(shape, kPlatform);
     if (bits > kBitsIndexed) entry.flags &= ~kFlagIndexed;
     if (frame >= static_cast<int32_t>(instance->frameCount)) return nullptr;
@@ -480,7 +472,7 @@ Info *__stdcall GetInfo(Instance *instance, int32_t frame)
     info->signature = kFourcc;
     info->size = kInfoBytes;
     info->version = kInfoVersion;
-    info->unknownC = static_cast<uint32_t>(frame);
+    info->frame = static_cast<uint32_t>(frame);
     info->width = width;
     info->height = height;
     info->variant = entry.flags;
@@ -493,18 +485,19 @@ Info *__stdcall GetInfo(Instance *instance, int32_t frame)
     info->originY = originY;
     info->quality = kQuality;
     info->alphaBits = 1;
-    info->unknown458 = 0;
-    char *name = reinterpret_cast<char *>(info->unknown45c);
+    info->numHotspots = 0;
+    char *name = info->name;
     // ORIGINAL-BUG: the name is copied unbounded (one longer than the block's 0x2620 bytes left runs past it).
+    // Matching the original FSH 4-byte tag trim, only trailing spaces within name[0..3] are stripped.
     if (entry.name != nullptr) std::strcpy(name, entry.name);
     for (int32_t i = 3; i >= 0 && name[i] == ' '; --i) name[i] = 0;
-    if (ReadShapePairs(directory, frame, reinterpret_cast<uint8_t *>(info), kPlatform) == 0) {
+    if (ReadShapePairs(directory, frame, static_cast<FshInfo *>(info), kPlatform) == 0) {
         FreeMemory(info);
         return nullptr;
     }
-    ReadShapeText(directory, frame, reinterpret_cast<uint8_t *>(info));
-    ReadShapeMarker(directory, frame, reinterpret_cast<uint8_t *>(info));
-    ReadShapeExtra(directory, frame, reinterpret_cast<uint8_t *>(info), kPlatform);
+    ReadShapeText(directory, frame, static_cast<FshInfo *>(info));
+    ReadShapeMarker(directory, frame, static_cast<FshInfo *>(info));
+    ReadShapeExtra(directory, frame, static_cast<FshInfo *>(info), kPlatform);
     if (bits > kBitsIndexed) {
         DescribeDirect(info, shape, bits);
         return info;
@@ -512,6 +505,7 @@ Info *__stdcall GetInfo(Instance *instance, int32_t frame)
     info->bitsPerPixel = kBitsIndexed;
     if (bits == 0) bits = kBitsIndexed;
     info->sourceBits = bits;
+    // Mask shift count by 0x1f to match x86 shl semantics (valid indexed shapes have bits in 1..8).
     const int32_t count = static_cast<int32_t>(1u << (static_cast<uint32_t>(bits) & 0x1f));
     if (entry.palette == nullptr) {
         DescribeImplicitPalette(info, shape, count);
@@ -523,9 +517,9 @@ Info *__stdcall GetInfo(Instance *instance, int32_t frame)
 
 int32_t __stdcall ReadFrame(Instance *instance, Info *info, void *pixels, int32_t pitch)
 {
-    const int32_t frame = static_cast<int32_t>(info->unknownC);
+    const int32_t frame = static_cast<int32_t>(info->frame);
     if (frame == kNoFrame) return 0;
-    uint8_t *shape = EntryAt(DirectoryOf(instance), frame).shape;
+    uint8_t *shape = EntryAt(instance->CodecData<Directory>(), frame).shape;
     if (shape == nullptr) return 0;
     return DecodeShape(shape, static_cast<uint8_t *>(pixels), pitch, kPlatform);
 }
@@ -533,7 +527,7 @@ int32_t __stdcall ReadFrame(Instance *instance, Info *info, void *pixels, int32_
 int32_t __stdcall Close(Instance *instance)
 {
     if (instance != nullptr) {
-        FreeDirectory(DirectoryOf(instance));
+        FreeDirectory(instance->CodecData<Directory>());
         FreeMemory(instance);
     }
     return 1;
@@ -550,29 +544,29 @@ int32_t __stdcall OpenWriter(Instance **out, ifaces::cIGZFile *stream, const cha
     Instance *instance = static_cast<Instance *>(Allocate(kInstanceBytes));
     if (instance == nullptr) return 0;
     instance->stream = stream;
-    instance->unknownC = 0;
+    instance->frameIndex = 0;
     instance->frameCount = static_cast<uint32_t>(frames);
     instance->fourcc = kFourcc;
     instance->size = kInstanceBytes;
-    instance->unknown14 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(directory));
+    instance->codecData = directory;
     *out = instance;
     return 1;
 }
 
 int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *pixels, int32_t pitch)
 {
-    const int32_t index = static_cast<int32_t>(instance->unknownC);
+    const int32_t index = static_cast<int32_t>(instance->frameIndex);
     if (index >= static_cast<int32_t>(instance->frameCount)) return 0;
-    const int32_t result = EncodeShape(DirectoryOf(instance), info, static_cast<const uint8_t *>(pixels), pitch, index, kPlatform);
-    ++instance->unknownC;
+    const int32_t result = EncodeShape(instance->CodecData<Directory>(), info, static_cast<const uint8_t *>(pixels), pitch, index, kPlatform);
+    ++instance->frameIndex;
     return result;
 }
 
 int32_t __stdcall CloseWriter(Instance *instance)
 {
     if (instance == nullptr) return 0;
-    Directory *directory = DirectoryOf(instance);
-    directory->count = static_cast<int32_t>(instance->unknownC);
+    Directory *directory = instance->CodecData<Directory>();
+    directory->count = static_cast<int32_t>(instance->frameIndex);
     const int32_t result = static_cast<int32_t>(WriteDirectory(instance->stream, directory, kPlatform, kWriteLayout, kWriteHeader, kFourcc,
                                                                kWriteAlignMask, kWriteAlignMask, kWriteAlignMask, kWriteOption, kWriteAlignMask));
     FreeWrittenDirectory(directory);

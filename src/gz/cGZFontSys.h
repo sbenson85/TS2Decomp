@@ -113,7 +113,7 @@ public:
     bool AddFont(cIGZFont *font) override;
     bool AddFontFile(const cIGZString *path) override;
     uint32_t AddFontDirectory(const cIGZString *directory) override;
-    bool vf16(uint32_t) override { return false; }
+    bool UnidentifiedSlot16(uint32_t) override { return false; }
     bool RemoveFamily(const cIGZString *name) override;
     uint32_t ListFamilies(cGZFontFamilyInfo *out, uint32_t count) override;
     uint32_t ListFonts(cIGZFont **out, uint32_t capacity) override;

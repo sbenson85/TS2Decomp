@@ -1,15 +1,15 @@
-// Differential tests for src/gz/GimexPng.size.cpp: Gimex's PNG codec through the libpng 1.0.5 / zlib in the image (row 4 of
+// Differential tests for src/gz/GimexPng.size.cpp: Gimex's PNG codec with its libpng 1.0.5 / zlib 1.1.3 (row 4 of
 // the codec table): about, is, open, info, read, write and close, the read and write rows, the library's four callbacks
 // and the gray palette test.
 //
-// The library itself (png_create_read_struct_2, png_read_image, inflate, deflate, ...) is the image's code on both sides: it
-// needs no imports besides the CRT's setjmp / longjmp, so the tests run it for real. Valid files are made by a generator
+// The library itself (png_create_read_struct_2, png_read_image, inflate, deflate, ...) runs for real on both sides: the image's copy
+// under the original codec, our build of it (ts2libpng, ts2zlib) under ours; tests/gz_gimex_libraries.cpp compares the two on their own. Valid files are made by a generator
 // in this file (chunks with their CRCs, stored deflate blocks with their Adler checksum; every colour type and bit depth
 // PNG allows, palettes, transparency, pixel density, text, random filter bytes), then corrupted (truncated, bytes flipped,
 // chunks removed, header fields damaged with the CRC fixed, garbage). The codecs' allocator (0x87da65, 0x87da72) is
 // replaced on both sides by a recording fake that can fail a scripted call; the library's default error function
-// (0x8939f0, which prints through fprintf) is replaced by a fake that records the message and then jumps with the image's
-// own longjmp, as the original does. A fake cIGZFile (tests/gz_gimex_stream.h) is the stream, one per side with the same
+// (0x8939f0, which prints through fprintf; in ours png_error, which calls it) is replaced by a fake that records the message and then
+// jumps with its side's own longjmp, as the original does. A fake cIGZFile (tests/gz_gimex_stream.h) is the stream, one per side with the same
 // bytes. Compared: results, the allocator's and the library's message log, the info block (all 0x2a70 bytes but the text
 // pointer, which is only tested for null), the decoded pixels (the whole destination, sentinel-filled), the bytes
 // written, the stream's position and its stray calls.
@@ -45,6 +45,8 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#include <png.h>
 
 namespace {
 
@@ -144,6 +146,14 @@ void __cdecl FakeDefaultError(void *png, const char *message)
     gContext->Original<void(__cdecl *)(void *, int32_t)>(kLongjmp)(png, 1);
 }
 
+// The same for our build of the library, over png_error: its default error function is static.
+void __cdecl FakeOurError(png_structp png, png_const_charp message)
+{
+    gLog.push_back(0x3000000u);
+    LogBytes(message, std::strlen(message));
+    longjmp(png->jmpbuf, 1);
+}
+
 struct Fakes {
     shape::CodePatch allocate{kAllocate, reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch release{kFreeMemory, reinterpret_cast<const void *>(&FakeRelease)};
@@ -151,6 +161,7 @@ struct Fakes {
     shape::CodePatch ourAllocate{reinterpret_cast<void *>(&gimex::Allocate), reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch ourRelease{reinterpret_cast<void *>(&gimex::FreeMemory), reinterpret_cast<const void *>(&FakeRelease)};
     shape::CodePatch error{kDefaultError, reinterpret_cast<const void *>(&FakeDefaultError)};
+    shape::CodePatch ourError{reinterpret_cast<void *>(&png_error), reinterpret_cast<const void *>(&FakeOurError)};
 };
 
 // A failing call index among the glue's own allocations of a run without failures (0: none, no failure).
@@ -524,12 +535,12 @@ Record RunWrite(difftest::Context &ctx, bool ours, Image image, int failAt, int6
     stream.file.writeLimit = writeLimit;
     gimex::Instance instance{};
     instance.stream = stream.Get();
-    instance.unknownC = written ? 1 : 0;
+    instance.frameIndex = written ? 1 : 0;
     const int32_t result = ours ? gimex::png::WriteFrame(&instance, image.header(), image.pixels.data(), image.pitch)
                                 : ctx.Original<gimex::WriteFn>(kWrite)(&instance, image.header(), image.pixels.data(), image.pitch);
     gLog.push_back(0x5000000u);
     gLog.push_back(static_cast<uint32_t>(result));
-    gLog.push_back(instance.unknownC);
+    gLog.push_back(instance.frameIndex);
     gLog.push_back(static_cast<uint32_t>(stream.file.stray));
     gLog.push_back(static_cast<uint32_t>(stream.file.written.size()));
     LogBytes(image.info.data(), image.info.size()); // the info is untouched

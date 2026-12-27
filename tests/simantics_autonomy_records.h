@@ -12,27 +12,7 @@
 
 namespace {
 
-// The game's global allocator (the image's object at 0x10cb098, unconstructed in the harness) built for the length of a test,
-// so the original's RZMemory::Malloc / Free and ours (the recent-action vector's allocator) work on the same blocks.
-// If an earlier test left it live it is used as it is (its state changes with every allocation: it is not saved and put back).
-struct GameAllocatorFixture {
-    GeneralAllocator *allocator;
-    bool built = false;
-    GameAllocatorFixture() : allocator(GameAddress<GeneralAllocator>(0x10cb098))
-    {
-        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(allocator);
-        bool zero = true;
-        for (size_t i = 0; i < sizeof(GeneralAllocator); ++i) zero = zero && bytes[i] == 0;
-        if (zero) {
-            allocator->Construct(nullptr, 0, 0, 0, nullptr, nullptr);
-            built = true;
-        }
-    }
-    ~GameAllocatorFixture()
-    {
-        if (built) difftest_alloc::ShutdownAndRelease(allocator);
-    }
-};
+using difftest_alloc::GameAllocatorFixture;
 
 constexpr int kHeld = 12; // first of the fakes that stand for held interactions (kHeld .. kHeld + 3)
 constexpr int kHeldCount = 4;
@@ -78,13 +58,13 @@ ActionRecord RandomAction(std::mt19937 &r, WorldP &w, void *held, bool allowNull
     a.mParameterA = r();
     a.mParameterB = r();
     a.mParameterC = static_cast<int16_t>(r());
-    a.mFlag12 = (r() % 4 == 0) ? 1 : 0;
+    a.mForcesChoice = (r() % 4 == 0) ? 1 : 0;
     for (uint16_t &word : a.mArguments) word = static_cast<uint16_t>(r() % 5 == 0 ? 0xffff : r());
     a.mMotiveScore = RandomScore(r);
     a.mDistanceScale = RandomScore(r);
     a.mDistance = RandomScore(r);
     static const char *const names[] = {"", "Chat", "Watch TV", "A rather long interaction name that is certainly longer than sixteen", "x"};
-    a.mName.mText = names[r() % 5];
+    a.mName.Text() = names[r() % 5];
     a.mChecked = (r() % 3 == 0) ? 1 : 0;
     a.mInteraction.Hold(allowNull && r() % 7 == 0 ? nullptr : held);
     return a;
@@ -109,8 +89,9 @@ ScoreRecord RandomScoreRecord(std::mt19937 &r)
     const uint32_t ads = r() % 4;
     for (uint32_t i = 0; i < ads; ++i) {
         TreeTableAd ad;
-        ad.mFirst = r();
-        ad.mSecond = static_cast<uint16_t>(r());
+        ad.mFirst = static_cast<int16_t>(r());
+        ad.mSecond = static_cast<int16_t>(r());
+        ad.mThird = static_cast<int16_t>(r());
         s.mTableAds.push_back(ad);
     }
     const uint32_t groups = r() % 3;
@@ -119,8 +100,9 @@ ScoreRecord RandomScoreRecord(std::mt19937 &r)
         const uint32_t n = r() % 4;
         for (uint32_t k = 0; k < n; ++k) {
             TraitAdValue v;
-            v.mFirst = r();
-            v.mSecond = static_cast<uint16_t>(r());
+            v.mFirst = static_cast<int16_t>(r());
+            v.mSecond = static_cast<int16_t>(r());
+            v.mThird = static_cast<int16_t>(r());
             group.push_back(v);
         }
         s.mTraitAds.push_back(std::move(group));
@@ -134,12 +116,12 @@ void Describe(const ActionRecord &a, std::vector<uint32_t> &out)
     out.push_back(Bits(a.mScore));
     out.push_back(a.mParameterA);
     out.push_back(a.mParameterB);
-    out.push_back(static_cast<uint16_t>(a.mParameterC) | (static_cast<uint32_t>(a.mFlag12) << 16) | (static_cast<uint32_t>(a.mChecked) << 24));
+    out.push_back(static_cast<uint16_t>(a.mParameterC) | (static_cast<uint32_t>(a.mForcesChoice) << 16) | (static_cast<uint32_t>(a.mChecked) << 24));
     for (int i = 0; i < 8; i += 2) out.push_back(a.mArguments[i] | (static_cast<uint32_t>(a.mArguments[i + 1]) << 16));
     out.push_back(Bits(a.mMotiveScore));
     out.push_back(Bits(a.mDistanceScale));
     out.push_back(Bits(a.mDistance));
-    out.push_back(TextCode(a.mName.mText));
+    out.push_back(TextCode(a.mName.Text()));
     out.push_back(a.mInteraction.Get() ? Off(a.mInteraction.Get()) : 0u);
 }
 
@@ -155,15 +137,15 @@ void Describe(const ScoreRecord &s, std::vector<uint32_t> &out)
     for (uint32_t v : s.mSkillValues) out.push_back(v);
     out.push_back(static_cast<uint32_t>(s.mTableAds.size()));
     for (const TreeTableAd &ad : s.mTableAds) {
-        out.push_back(ad.mFirst);
-        out.push_back(ad.mSecond);
+        out.push_back(static_cast<uint16_t>(ad.mFirst) | (static_cast<uint32_t>(static_cast<uint16_t>(ad.mSecond)) << 16));
+        out.push_back(static_cast<uint16_t>(ad.mThird));
     }
     out.push_back(static_cast<uint32_t>(s.mTraitAds.size()));
     for (const std::vector<TraitAdValue> &group : s.mTraitAds) {
         out.push_back(static_cast<uint32_t>(group.size()));
         for (const TraitAdValue &v : group) {
-            out.push_back(v.mFirst);
-            out.push_back(v.mSecond);
+            out.push_back(static_cast<uint16_t>(v.mFirst) | (static_cast<uint32_t>(static_cast<uint16_t>(v.mSecond)) << 16));
+            out.push_back(static_cast<uint16_t>(v.mThird));
         }
     }
 }
@@ -172,7 +154,7 @@ void Describe(const RecentAction &a, std::vector<uint32_t> &out)
 {
     out.push_back(a.mStackObjectId | (static_cast<uint32_t>(a.mEntryIndex) << 16));
     out.push_back(static_cast<uint32_t>(a.mExpiryTick));
-    out.push_back(TextCode(a.mName.mText));
+    out.push_back(TextCode(a.mName.Text()));
 }
 
 template <typename V> void DescribeVector(const V &v, std::vector<uint32_t> &out)

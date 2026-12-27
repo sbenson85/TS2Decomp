@@ -8,31 +8,27 @@
 // game's own standard-library types, so the same operations leave the same nodes, buckets and capacities.
 
 EffectComponent::EffectComponent()
-    : mType(1), mWord1c(0), mWords50{0, 0}, mByte58(0), mByte59(0), mHalf7c(0), mHalf7e(0), mWord80(0x3f800000), mIndex(-1)
+    : mType(1), mComponentFlags(0), mMinDetail(0), mMaxDetail(0), mChoiceGroup(0), mChoiceWeight(0), mWeight(1.0f), mIndex(-1)
 {
-    mFlags20.mByte = 0;
-    mFlags20.mCounter = 0;
-    static constexpr uint32_t kOne = 0x3f800000;
-    const uint32_t placement[11] = {kOne, 0, 0, 0, kOne, 0, 0, 0, kOne, kOne, 0};
-    std::memcpy(mWords24, placement, sizeof(mWords24));
-    for (uint32_t i = 0; i < 6; ++i) mWords5c[i] = kOne;
-    mWords5c[6] = 0;
-    mWords5c[7] = 0;
+    for (float &value : mBlend) value = 1.0f;
+    mDebugValue = 0;
+    mDebugMask = 0;
 }
 
 namespace {
 
-// Lower-cases a string in place, as the original's loops (tolower on each sign-extended char).
+// Lower-cases a string in place, as the original's loops (they pass tolower each sign-extended char; the C locale leaves
+// bytes from 0x80 unchanged either way).
 void LowerInPlace(std::string &text)
 {
-    for (char &c : text) c = static_cast<char>(tolower(c));
+    for (char &c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 }
 
 } // namespace
 
 // 0xbd7210 (returns this): the effects map (8 buckets), the effects and both lists empty, 13 description tables, the flag at
 // +0x58 cleared, the scratch key empty.
-cTSEffectsCollection::cTSEffectsCollection() : mRefCount(0), mTables(kTypeCount), mFlag58(false) {}
+cTSEffectsCollection::cTSEffectsCollection() : mRefCount(0), mTables(kTypeCount), mMergeByName(false) {}
 
 // 0xbd7670: members destroyed in reverse order (scratch key, triggers, aliases, tables, effects, effects map).
 cTSEffectsCollection::~cTSEffectsCollection() = default;
@@ -229,7 +225,7 @@ void cTSEffectsCollection::MergeInto(cTSEffectsCollection *target)
         mMessageAliases.swap(target->mMessageAliases);
         return;
     }
-    if (mFlag58)
+    if (mMergeByName)
         AddAllTo(target);
     else
         AppendTo(target);
@@ -301,56 +297,9 @@ void __fastcall Adapters::Destruct(Self *self, void *)
     self->cTSEffectsCollection::~cTSEffectsCollection();
 }
 
-cTSEffectsCollection *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
-{
-    self->cTSEffectsCollection::~cTSEffectsCollection();
-    if (flags & 1) ::operator delete(self, sizeof(cTSEffectsCollection));
-    return self;
-}
-
-bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
-{
-    [[msvc::forceinline_calls]] return self->cTSEffectsCollection::QueryInterface(riid, out);
-}
-
 void __fastcall Adapters::Clear(Self *self, void *)
 {
     [[msvc::forceinline_calls]] self->cTSEffectsCollection::Clear();
-}
-
-void __fastcall Adapters::AddEffect(Self *self, void *, const char *name, const EffectEntry *effect)
-{
-    [[msvc::forceinline_calls]] self->cTSEffectsCollection::AddEffect(name, effect);
-}
-
-bool __fastcall Adapters::GetEffect(Self *self, void *, const char *name, EffectEntry *out)
-{
-    [[msvc::forceinline_calls]] return self->cTSEffectsCollection::GetEffect(name, out);
-}
-
-uint32_t __fastcall Adapters::AddDescription(Self *self, void *, const char *name, cITSComponentDescription *description)
-{
-    [[msvc::forceinline_calls]] return self->cTSEffectsCollection::AddDescription(name, description);
-}
-
-bool __fastcall Adapters::GetDescription(Self *self, void *, const char *name, int32_t type, cITSComponentDescription **out)
-{
-    [[msvc::forceinline_calls]] return self->cTSEffectsCollection::GetDescription(name, type, out);
-}
-
-void __fastcall Adapters::AddMessageAlias(Self *self, void *, const char *effect, uint32_t first, uint32_t second)
-{
-    [[msvc::forceinline_calls]] self->cTSEffectsCollection::AddMessageAlias(effect, first, second);
-}
-
-void __fastcall Adapters::AddMessageTrigger(Self *self, void *, const EffectMessageTrigger &trigger)
-{
-    [[msvc::forceinline_calls]] self->cTSEffectsCollection::AddMessageTrigger(trigger);
-}
-
-bool __fastcall Adapters::SetEffectVariant(Self *self, void *, const char *name, uint32_t variant, const char *newName)
-{
-    [[msvc::forceinline_calls]] return self->cTSEffectsCollection::SetEffectVariant(name, variant, newName);
 }
 
 int32_t __fastcall Adapters::FindEffectIndex(Self *self, void *, const std::string &name, uint32_t variant)

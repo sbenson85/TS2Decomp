@@ -210,7 +210,8 @@ void CheckCount(difftest::Context &ctx, const char *name, uint32_t rva, intptr_t
 {
     std::mt19937 rng(rva);
     auto orig = ctx.Original<int32_t(__thiscall *)(void *)>(rva);
-    static BodyPartEntryVector hdr;
+    static struct { uintptr_t first, last, end; } hdr;
+    static_assert(sizeof(hdr) == sizeof(BodyPartEntryVector));
     for (int i = 0; i < 3000; ++i) {
         Init init = RandomInit(rng);
         const uintptr_t first = (rng() & 0x7fffffc0u) | 0x10000u;
@@ -221,10 +222,8 @@ void CheckCount(difftest::Context &ctx, const char *name, uint32_t rva, intptr_t
         case 2: n = -static_cast<int64_t>(rng() % 8); break;
         default: n = static_cast<int64_t>(rng() % 0x40000) - 0x20000; break;
         }
-        hdr.mFirst = reinterpret_cast<BodyPartEntry *>(first);
-        hdr.mLast = reinterpret_cast<BodyPartEntry *>(first + static_cast<uintptr_t>(n * 0x40));
-        hdr.mEnd = hdr.mLast;
-        Put<BodyPartEntryVector *>(init, fieldOffset, &hdr);
+        hdr = {first, first + static_cast<uintptr_t>(n * 0x40), first + static_cast<uintptr_t>(n * 0x40)};
+        Put<const void *>(init, fieldOffset, &hdr);
         Compare(ctx, name, init, [&](Side &s, bool original) -> uint64_t {
             return static_cast<uint32_t>(original ? orig(s.body) : (Obj(s)->*ours)());
         });

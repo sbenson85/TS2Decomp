@@ -9,6 +9,7 @@ namespace {
 struct Single {
     int value = 7;
     __declspec(noinline) int Get(int add) { return value + add; }
+    virtual int Virt(int add) { return value + add; }
 };
 
 struct PrimaryBase {
@@ -95,4 +96,6 @@ DIFF_TEST(HookMemberAddress, 0)
             ctx.Fail("%s: adjustment %d, expected %d (%s)", p.what, got, p.expect, p.name);
     }
     static_assert(ThisAdjustment<static_cast<BothFn>(&Both::Own)>() == 0, "the constant evaluation MemberAddress uses");
+    static_assert(!IsVirtualMember<&Single::Get>(), "non-virtual single-inheritance member");
+    static_assert(IsVirtualMember<&Single::Virt>(), "virtual single-inheritance member must be rejected");
 }

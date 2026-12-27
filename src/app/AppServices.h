@@ -1,7 +1,7 @@
 #pragma once
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
-#include "rz/RZFrameworkHelpers.h" // not used here; files that include this header rely on it (RZUnknownLayout)
+#include "rz/RZFrameworkHelpers.h" // not used here; files that include this header rely on it
 #include "rz/RZSystemServiceBase.h"
 #include "rz/cRZString.h"
 
@@ -56,8 +56,8 @@ public:
     virtual bool SetAppDirectory(const cIGZString *path) = 0;     // slot 18, 0xc76611
     virtual bool SetDataDirectory(const cIGZString *path) = 0;    // slot 19, 0xc7664e
     virtual bool SetPlugInDirectory(const cIGZString *path) = 0;  // slot 20, 0xc766a7
-    // Slot 21 (ret 4): dest's slot 3 (FromChar(text, size)) with the plug-in directory name; its eax is returned.
-    virtual uint32_t GetPluginDirectoryName(cIGZString *dest) = 0; // slot 21, 0xc763cb
+    // Slot 21 (ret 4): dest's slot 3 (FromChar(text, size)) with the plug-in directory name (void; original tail-jumps).
+    virtual void GetPluginDirectoryName(cIGZString *dest) = 0; // slot 21, 0xc763cb
     virtual void *SetPluginDirectoryName(const cIGZString *text) = 0; // slot 22, 0xc766ea
 };
 
@@ -110,7 +110,7 @@ public:
     bool SetAppDirectory(const cIGZString *path) override;    // AppServices2.size.cpp
     bool SetDataDirectory(const cIGZString *path) override;   // AppServices2.size.cpp
     bool SetPlugInDirectory(const cIGZString *path) override; // AppServices2.size.cpp
-    uint32_t GetPluginDirectoryName(cIGZString *dest) override;
+    void GetPluginDirectoryName(cIGZString *dest) override;
     void *SetPluginDirectoryName(const cIGZString *text) override;
 
     // The strings are hook-shaped cRZString members (game vtable 0xd9b470), built and destroyed by their own
@@ -118,7 +118,7 @@ public:
     uint8_t mDataDirectorySet;    // 0x20
     uint8_t mPlugInDirectorySet;  // 0x21
     uint8_t mAppDirectorySet;     // 0x22
-    uint8_t pad23;                // never written
+    uint8_t padding23;                // never written
     union { cRZString mAppDrive; };          // 0x24
     union { cRZString mAppDirectory; };      // 0x44
     union { cRZString mAppName; };           // 0x64
@@ -127,7 +127,7 @@ public:
     union { cRZString mPlugInDirectory; };   // 0xc4
     union { cRZString mPluginDirectoryName; }; // 0xe4 starts as the text of the global
     uint8_t mCDResolved;          // 0x104
-    uint8_t pad105[3];
+    uint8_t padding105[3];
     union { cRZString mCDAppDrive; };        // 0x108
     union { cRZString mCDAppDirectory; };    // 0x128
     union { cRZString mCDDataDirectory; };   // 0x148
@@ -136,7 +136,7 @@ public:
     union { cRZString mExpectedCDAppPath; }; // 0x1a8 (a file CheckCDDrive looks for, relative to the drive)
     uint8_t mUseCDIniFile;           // 0x1c8
     uint8_t mAllowRecursiveCDSearch; // 0x1c9
-    uint8_t pad1ca[2];
+    uint8_t padding1ca[2];
 };
 static_assert(sizeof(cGZFileSystem) == cGZFileSystem::kSize, "cGZFileSystem layout");
 static_assert(offsetof(cGZFileSystem, mDataDirectorySet) == 0x20, "cGZFileSystem layout");

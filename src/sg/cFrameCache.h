@@ -5,15 +5,15 @@
 // each flip and grow to the display list's slot count (one per draw slot), and two lists of counted objects with a word,
 // this frame's and last frame's; a flip releases last frame's objects and makes this frame's last frame's.
 //
-// The objects are the game's (built by 0xa9d8b0 with the game's vtable), so this is the layout with the members as
-// plain functions: the deleting destructor (slot 3) is hooked; the destructor and Flip are in effect through their
-// callers (the hooked slot 3 and the display list's slots 23 / 24, ours), CopyLastFrame and StoreLights through the
-// display list's light selection (ours).
+// A real class: the factory (hooked) makes ours, so every cache carries our table; the game's slots 0 and 3 stay hooked
+// (cFrameCacheAdapters) for any object reached through its table. The constructor is in effect through the factory;
+// the destructor and Flip through their callers (slot 3 and the display list's slots 23 / 24, ours), CopyLastFrame and
+// StoreLights through the display list's light selection (ours).
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-class cIGZUnknown;
+#include "gz/cIGZUnknown.h"
 
 namespace nGZSceneGraph {
 
@@ -32,9 +32,10 @@ struct LightChoices {
     int32_t mCount;
 };
 
-struct cFrameCache {
+class cFrameCache : public cIGZUnknown {
+public:
     static constexpr uint32_t kIid = 0x4bcf4f66;
-    static constexpr uint32_t kVTable = 0xe75328;
+    static constexpr uint32_t kVTable = 0xe75328; // the game's table (tests pair ours with it)
 
     // A draw slot's blob (what is in it is the renderers'; the flip's new ones have words 0 and 5-7 zero, the rest are
     // whatever the original's stack held, so ours zeroes them all).
@@ -47,10 +48,18 @@ struct cFrameCache {
         uint32_t mWord;
     };
 
-    bool QueryInterface(uint32_t iid, void **out);   // slot 0, 0xaa21a0 (ret 8): 1 and kIid, null out refused
-    cFrameCache *DeletingDestructor(uint32_t flags); // slot 3, 0xa9e5b0
-    // 0xa9e3f0: the vtable stored, two flips (every held object released), the four lists freed (D, C, B, A).
-    void Destruct();
+    // 0xaa0e60 (__cdecl): the director's factory for the class (0x0bcf4e33): a new cache, built (null when the
+    // allocation fails).
+    static cFrameCache *__cdecl Create();
+    // 0xa9d8b0: the lists empty, the count, the frame and the list counts zero, the flip count 2.
+    cFrameCache() = default;
+    // 0xa9e3f0 (slot 3's deleting destructor 0xa9e5b0 frees 0x50): two flips (every held object released), the four
+    // lists freed (D, C, B, A).
+    virtual ~cFrameCache();
+
+    bool QueryInterface(uint32_t iid, void **out) override; // slot 0, 0xaa21a0 (ret 8): 1 and kIid, null out refused
+    uint32_t AddRef() override { return ++mRefCount; }      // slot 1 (shared 0x148fb0)
+    uint32_t Release() override;                            // slot 2 (shared 0x2386b0): deleted at zero
     // 0xaa2e10 (ret 8): the blob lists swapped and each grown to `slots` (never shrunk); last frame's objects released
     // and cleared, this frame's list becomes last frame's (its count too, this frame's count 0); the flip count up; the
     // frame stored.
@@ -66,21 +75,28 @@ struct cFrameCache {
     // The lights a blob holds (its nibble 12: the count through type 12).
     static uint32_t LightCount(const Blob &blob) { return blob.mWords[6] >> 16 & 0xf; }
 
-    const void *mVTable;
-    uint32_t mRefCount;           // +0x04
-    uint32_t mFrame;              // +0x08 the frame of the last flip
-    uint32_t mFlips;              // +0x0c (2 from the constructor)
-    std::vector<Blob> mBlobsA;    // +0x10
-    uint32_t mBlobCountA;         // +0x1c
-    std::vector<Blob> mBlobsB;    // +0x20
-    uint32_t mBlobCountB;         // +0x2c
-    uint32_t mHeldCount;          // +0x30 this frame's objects in use
-    std::vector<Held> mHeld;      // +0x34
-    uint32_t mHeldLastCount;      // +0x40 last frame's
-    std::vector<Held> mHeldLast;  // +0x44
+    // +0x00 the table
+    uint32_t mRefCount = 0;         // +0x04
+    uint32_t mFrame = 0;            // +0x08 the frame of the last flip
+    uint32_t mFlips = 2;            // +0x0c
+    std::vector<Blob> mBlobsA;      // +0x10
+    uint32_t mBlobCountA = 0;       // +0x1c
+    std::vector<Blob> mBlobsB;      // +0x20
+    uint32_t mBlobCountB = 0;       // +0x2c
+    uint32_t mHeldCount = 0;        // +0x30 this frame's objects in use
+    std::vector<Held> mHeld;        // +0x34
+    uint32_t mHeldLastCount = 0;    // +0x40 last frame's
+    std::vector<Held> mHeldLast;    // +0x44
+};
+
+// The game's slots 0 and 3 (hooked) on our objects.
+struct cFrameCacheAdapters {
+    static bool __fastcall QueryInterface(cFrameCache *self, void *, uint32_t iid, void **out);      // 0xaa21a0
+    static cFrameCache *__fastcall DeletingDestructor(cFrameCache *self, void *, uint32_t flags); // 0xa9e5b0
 };
 static_assert(sizeof(cFrameCache::Blob) == 0x20 && sizeof(cFrameCache::Held) == 8, "the original's elements");
-static_assert(offsetof(cFrameCache, mBlobsA) == 0x10 && offsetof(cFrameCache, mBlobsB) == 0x20 &&
+static_assert(offsetof(cFrameCache, mRefCount) == 4 && offsetof(cFrameCache, mFlips) == 0xc &&
+                  offsetof(cFrameCache, mBlobsA) == 0x10 && offsetof(cFrameCache, mBlobsB) == 0x20 &&
                   offsetof(cFrameCache, mHeld) == 0x34 && offsetof(cFrameCache, mHeldLast) == 0x44,
               "cFrameCache layout");
 static_assert(sizeof(cFrameCache) == 0x50, "layout: the size 0xa9e5b0 frees");

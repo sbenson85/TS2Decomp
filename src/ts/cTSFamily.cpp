@@ -4,15 +4,16 @@
 #include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/FamilyInStream.h"
+#include "ifaces/FamilyMemberObject.h"
 #include "ifaces/FamilyOutStream.h"
 #include "ifaces/FamilyStringReader.h"
-#include "ifaces/cITSFamily.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/StaticGetters.h"
 #include "simantics/ServiceRefVector.h"
 
 #include <cstring>
 #include <new>
+#include "ifaces/cGZCOM.h"
 
 namespace {
 constexpr uint32_t kUnknownInterface = 1;
@@ -22,10 +23,19 @@ constexpr uint32_t kPersistResourceInterface = 0x456b8f1d; // answered with the 
 constexpr uint32_t kStringReaderInterface = 0x3b2271c0;    // asked of an old-format stream for the family name
 constexpr uint32_t kMemberObjectInterface = 0x0c560f33;    // what the group accessors ask a member object for
 
-// A member object: a cIGZUnknown-style object whose slot 21 (0x54) gives its 16-byte resource key. Only the key getter is
-// named here; the other member slots stay raw until a lane understands them.
-using GetKeyFn = const FamilyKey *(__thiscall *)(void *);
-const FamilyKey *KeyOf(void *object) { return VirtualCall<GetKeyFn, 0x54 / 4>(object); }
+// Serialized household record version thresholds (cTSFamily::Read, 0x49fa30).
+constexpr uint32_t kVersionWithFunds = 2;
+constexpr uint32_t kVersionWithFlagBit0Byte = 3;
+constexpr uint32_t kVersionWithFlagBit1Byte = 4;
+constexpr uint32_t kVersionWithDirectName = 5;
+constexpr uint32_t kVersionWithSecondFlagBit1Byte = 6;
+constexpr uint32_t kVersionWithPackedFlags = 7;
+constexpr uint32_t kVersionWithUniqueId = 0x4b;
+constexpr uint32_t kVersionSkippingLegacyWord = 0x4d;
+constexpr uint32_t kVersionWithNeighborhoodType = 0x4f;
+constexpr uint32_t kVersionWithBusinessLot = 0x50;
+constexpr uint32_t kVersionWithLastSavedFunds = 0x51;
+constexpr uint32_t kVersionWithVacationLot = 0x55;
 
 // A counted pointer held by a local of the original: released when it goes out of scope.
 struct Held {
@@ -47,7 +57,7 @@ void ClearText(cRZString &text)
 cTSFamily::cTSFamily()
 {
     mRefCount = 0;
-    mField0C = 1;
+    mNeighborhoodType = 1;
     mIdCount = 0;
     mName.Construct();
     mDescription.Construct();
@@ -56,15 +66,15 @@ cTSFamily::cTSFamily()
     mVacationLot = 0;
     mBusinessLot = 0;
     mUniqueId = 0;
-    mField68 = 0xffffffff;
+    mCreationOrder = 0xffffffff;
     mFunds = 0;
-    mField70 = 0;
+    mLastSavedFunds = 0;
     mModified = 1;
     mGroup1Dirty = 0;
     mGroup1Loaded = 0;
     mGroup2Dirty = 0;
     mGroup2Loaded = 0;
-    mFlag79 = 1;
+    mFriendsStale = 1;
     new (&mMemberIds) std::vector<uint32_t>();
     mFlags = 0;
     mRecordKey[0] = mRecordKey[1] = mRecordKey[2] = mRecordKey[3] = 0;
@@ -139,8 +149,7 @@ bool cTSFamily::SetKey(const cGZPersistResourceKey &key)
 bool cTSFamily::Write(ifaces::cIGZOStream *stream)
 {
     auto *out = As<ifaces::FamilyOutStream>(stream);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata->Construct(kVersion);
+    auto *metadata = new cRZVariant(uint32_t(kVersion));
     out->SetMetadata(metadata);
     out->SetUint32(GetGZCLSID());
     out->SetUint32(kVersion);
@@ -148,7 +157,7 @@ bool cTSFamily::Write(ifaces::cIGZOStream *stream)
     out->SetSint32(mHomeLot);
     out->SetSint32(mBusinessLot);
     out->SetSint32(mVacationLot);
-    out->SetSint32(mField68);
+    out->SetSint32(mCreationOrder);
     out->SetSint32(uint32_t(GetFunds()));
     out->SetSint32(mIdCount);
     out->SetSint32(mFlags);
@@ -159,8 +168,8 @@ bool cTSFamily::Write(ifaces::cIGZOStream *stream)
         out->GetError();
     }
     out->SetUint32(mUniqueId);
-    out->SetUint32(mField0C);
-    out->SetSint32(mField70);
+    out->SetUint32(mNeighborhoodType);
+    out->SetSint32(mLastSavedFunds);
     return out->GetError() == 0;
 }
 
@@ -173,43 +182,42 @@ bool cTSFamily::Read(ifaces::cIGZIStream *stream)
     in->GetUint32(&classId);
     in->GetUint32(&version);
     in->GetUint32(&spare);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata->Construct(version);
+    auto *metadata = new cRZVariant(uint32_t(version));
     in->SetMetadata(metadata);
     in->GetSint32(&mHomeLot);
-    if (version < 0x50) mBusinessLot = mHomeLot;
+    if (version < kVersionWithBusinessLot) mBusinessLot = mHomeLot;
     else in->GetSint32(&mBusinessLot);
-    if (version < 0x55) mVacationLot = 0;
+    if (version < kVersionWithVacationLot) mVacationLot = 0;
     else in->GetSint32(&mVacationLot);
-    if (version < 5) {
+    if (version < kVersionWithDirectName) {
         Held reader;
         if (in->QueryInterface(kStringReaderInterface, &reader.object))
             As<ifaces::FamilyStringReader>(reader.object)->ReadStringInto(&mName);
     }
-    if (version != 0) in->GetSint32(&mField68);
-    if (version > 1) {
+    if (version != 0) in->GetSint32(&mCreationOrder);
+    if (version >= kVersionWithFunds) {
         in->GetSint32(&mFunds);
-        if (version < 0x4d) {
+        if (version < kVersionSkippingLegacyWord) {
             uint32_t discarded = 0;
             in->GetSint32(&discarded);
         }
         in->GetSint32(&mIdCount);
     }
-    if (version < 7) {
-        if (version < 3) {
+    if (version < kVersionWithPackedFlags) {
+        if (version < kVersionWithFlagBit0Byte) {
             SetFlagBit0(1);
         } else {
             uint8_t flag = 0;
             in->GetUint8(&flag);
             SetFlagBit0(flag != 0);
         }
-        if (version > 3) {
+        if (version >= kVersionWithFlagBit1Byte) {
             uint8_t flag = 0;
             in->GetUint8(&flag);
             SetFlagBit1(flag != 0);
         }
-        if (version > 5) {
-            // ORIGINAL-BUG: (probably) the version 6 byte goes to bit 1 again, replacing the version 4 byte.
+        if (version >= kVersionWithSecondFlagBit1Byte) {
+            // ORIGINAL-BUG (0x49fa30): the version 6 byte is stored into bit 1 again, overwriting the version 4 byte.
             uint8_t flag = 0;
             in->GetUint8(&flag);
             SetFlagBit1(flag != 0);
@@ -224,10 +232,10 @@ bool cTSFamily::Read(ifaces::cIGZIStream *stream)
         in->GetSint32(&mMemberIds[i]);
         in->GetError();
     }
-    if (version > 0x4a) in->GetUint32(&mUniqueId);
-    if (version > 0x4e) in->GetUint32(&mField0C);
-    if (version < 0x51) mField70 = uint32_t(mFunds);
-    else in->GetSint32(&mField70);
+    if (version >= kVersionWithUniqueId) in->GetUint32(&mUniqueId);
+    if (version >= kVersionWithNeighborhoodType) in->GetUint32(&mNeighborhoodType);
+    if (version < kVersionWithLastSavedFunds) mLastSavedFunds = uint32_t(mFunds);
+    else in->GetSint32(&mLastSavedFunds);
     return in->GetError() == 0;
 }
 
@@ -271,16 +279,16 @@ uint8_t cTSFamily::HasObjectInGroup2(const FamilyKey *key)
 
 namespace {
 // The body shared by AddObjectToGroup1/2 (they differ only in the group's fields).
-void AddObject(cTSFamily &family, FamilyObjectMap &first, FamilyObjectMap &second, uint8_t &dirty, void *object)
+void AddObject(FamilyObjectMap &first, FamilyObjectMap &second, uint8_t &dirty, void *object)
 {
-    (void)family;
     Held local;
     if (!object) return;
     if (As<cIGZUnknown>(object)->QueryInterface(kMemberObjectInterface, &local.object)) {
-        auto found = first.find(*KeyOf(local.object));
+        auto *member = As<ifaces::FamilyMemberObject>(local.object);
+        auto found = first.find(*static_cast<const FamilyKey *>(member->GetKey()));
         if (found != first.end()) first.erase(found);
         dirty = 1;
-        NeighborDataRef &slot = second[*KeyOf(local.object)];
+        NeighborDataRef &slot = second[*static_cast<const FamilyKey *>(member->GetKey())];
         slot.Assign(local.object);
     }
 }
@@ -289,13 +297,13 @@ void AddObject(cTSFamily &family, FamilyObjectMap &first, FamilyObjectMap &secon
 void cTSFamily::AddObjectToGroup1(void *object)
 {
     if (!mGroup1Loaded) LoadFirstGroup();
-    AddObject(*this, mGroup1First, mGroup1Second, mGroup1Dirty, object);
+    AddObject(mGroup1First, mGroup1Second, mGroup1Dirty, object);
 }
 
 void cTSFamily::AddObjectToGroup2(void *object)
 {
     if (!mGroup2Loaded) LoadSecondGroup();
-    AddObject(*this, mGroup2First, mGroup2Second, mGroup2Dirty, object);
+    AddObject(mGroup2First, mGroup2Second, mGroup2Dirty, object);
 }
 
 void cTSFamily::CollectObjectsOfGroup1(ServiceRefVector *out)
@@ -317,8 +325,8 @@ void cTSFamily::CollectObjectsOfGroup1(ServiceRefVector *out)
     }
 }
 
-uint8_t cTSFamily::GetFlag79() { return mFlag79; }
-void cTSFamily::SetFlag79(uint8_t value) { mFlag79 = value; }
+uint8_t cTSFamily::GetFlag79() { return mFriendsStale; }
+void cTSFamily::SetFlag79(uint8_t value) { mFriendsStale = value; }
 
 uint32_t *cTSFamily::GetMemberIdSlot(int32_t index)
 {
@@ -348,13 +356,13 @@ uint8_t cTSFamily::HasMemberId(uint32_t id)
 
 void cTSFamily::SetName(const void *text)
 {
-    VirtualCall<void(__thiscall *)(void *, const void *), 17>(&mName, text);
+    mName.AsInterface()->Copy(*static_cast<const cIGZString *>(text));
     mModified = 1;
 }
 
 void cTSFamily::SetDescription(const void *text)
 {
-    VirtualCall<void(__thiscall *)(void *, const void *), 17>(&mDescription, text);
+    mDescription.AsInterface()->Copy(*static_cast<const cIGZString *>(text));
     mModified = 1;
 }
 
@@ -378,8 +386,8 @@ uint8_t cTSFamily::IsFamilyLot(uint32_t lot)
 uint32_t cTSFamily::GetUniqueId(uint8_t create)
 {
     if (mUniqueId == 0 && create) {
-        void *framework = GetDirectorFrameworkObject();
-        VirtualCall<void(__thiscall *)(void *, uint32_t *), 7>(framework, &mUniqueId);
+        cIGZCOM *framework = GZCOM();
+        As<ifaces::cGZCOM>(framework)->CreateGuid(&mUniqueId);
     }
     return mUniqueId;
 }
@@ -406,12 +414,10 @@ void __fastcall Adapters::Destruct(Self *self, void *)
     [[msvc::forceinline_calls]] self->Self::~Self();
 }
 
-// 0x49ba50: the destructor and, with bit 0, the sized delete (the compiler's scalar deleting destructor, by hand). As the
-// original, it calls the destructor out of line: through the Destruct adapter (0x49b690's hook; a __fastcall (self, edx)
-// function called as __thiscall, the same ABI without loading the dummy edx), which keeps its byte match.
+// 0x49ba50: the destructor and, with bit 0, the sized delete (the compiler's scalar deleting destructor, by hand).
 Adapters::Self *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
-    reinterpret_cast<void(__thiscall *)(Self *)>(&Adapters::Destruct)(self);
+    self->Self::~Self();
     if (flags & 1) ::operator delete(self, sizeof(Self));
     return self;
 }

@@ -5,6 +5,7 @@
 // with its own constructor (the original's 0x9cfa5d, ours); the object is a registered range. The embedded thread is
 // reached through the game's vtable on both sides (the original thread slots, the same on both).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "impfx.h"
 #include "rz/cRZStopwatch.h"
@@ -77,8 +78,16 @@ Self *Build(difftest::Context &ctx, bool original)
     drawfx::AddRange(self, sizeof(Self), kTagObject); // first: the constructor's counter read points into it
     if (original)
         ctx.Original<U0>(kCtor)(self);
-    else
-        self->Construct();
+    else {
+        cRZCallbackThreadAdapters::Construct(self);
+        // Our constructor must leave our compiler's table on the embedded thread: checked first.
+        ++ctx.cases;
+        if (!vtpair::IsTableOf(vtpair::WordAt(&self->mThread), vtpair::Side::Ours, cRZThread::kVTable))
+            ctx.Fail("our constructor did not install cRZThread's table on the embedded thread");
+        // Then the test narrows the fixture: the game's table is installed so both sides reach the same thread slots (the
+        // ones this file's stand-ins patch). cRZThread's own slots are compared in tests/rz_thread.cpp.
+        *reinterpret_cast<void **>(&self->mThread) = GameAddress(cRZThread::kVTable);
+    }
     drawfx::AddRange(self->mThread.mState, sizeof(cRZThreadState), kTagState);
     return self;
 }
@@ -87,24 +96,24 @@ Self *Build(difftest::Context &ctx, bool original)
 // capacity, the thread's handle and remembered priority.
 void NoteObject(Self *self)
 {
-    drawfx::Note("object", {self->mRunning, self->mOwnedByCaller, self->mField0c, self->mField40,
-                            drawfx::Norm(self->mThread.mState->mField4), self->mThread.mState->mMagic});
-    auto *begin = reinterpret_cast<const Self::Entry *>(uintptr_t(self->mField10));
-    auto *end = reinterpret_cast<const Self::Entry *>(uintptr_t(self->mField14));
+    drawfx::Note("object", {self->mRunning, self->mOwnedByCaller, self->mRefCount, self->mNextId,
+                            drawfx::Norm(uint32_t(uintptr_t(self->mThread.mState->mHandle))), self->mThread.mState->mPriority});
+    auto *begin = self->mQueue.data();
+    auto *end = begin + self->mQueue.size();
     for (auto *e = begin; e != end; ++e)
         drawfx::Note("entry", {e->mId, uint32_t(uintptr_t(e->mCallback)), uint32_t(uintptr_t(e->mData)), e->mOnce,
                                e->mInterval, e->mDue, e->mFixedRate});
-    drawfx::Note("queue", {uint32_t(end - begin), uint32_t(self->mField18 - self->mField10) / uint32_t(sizeof(Self::Entry))});
+    drawfx::Note("queue", {uint32_t(end - begin), uint32_t(self->mQueue.capacity())});
 }
 
 // Frees a side's object: the fake thread handle dropped first (so the destructor neither waits nor closes it).
 void Free(difftest::Context &ctx, Self *self, bool original)
 {
-    self->mThread.mState->mField4 = 0;
+    self->mThread.mState->mHandle = 0;
     if (original)
         ctx.Original<U1>(kDeleting)(self, 1);
     else
-        self->DeletingDestruct(1);
+        cRZCallbackThreadAdapters::DeletingDestructor(self, nullptr, 1);
 }
 
 // The side under test, for the callbacks and the fakes that act on it.
@@ -203,7 +212,7 @@ DIFF_TEST(RZCallbackThread_Slots, 0x9cfb5d)
         auto setup = [&](Self *self) {
             self->mRunning = running;
             self->mOwnedByCaller = owned;
-            self->mField0c = count;
+            self->mRefCount = count;
         };
         auto body = [&](Self *self, bool original) {
             void *out = reinterpret_cast<void *>(0xa5a5a5a5);
@@ -231,7 +240,7 @@ DIFF_TEST(RZCallbackThread_Slots, 0x9cfb5d)
                 }
                 case 7: r = original ? ctx.Original<U0>(kAddRef)(self) : self->AddRef(); break;
                 default: // Release while the count stays above zero
-                    if (self->mField0c < 2) self->mField0c = 2;
+                    if (self->mRefCount < 2) self->mRefCount = 2;
                     r = original ? ctx.Original<U0>(kRelease)(self) : self->Release();
                     break;
                 }
@@ -248,7 +257,7 @@ DIFF_TEST(RZCallbackThread_Slots, 0x9cfb5d)
             const uint32_t first = SideAdd(&Callback, 0x10, seed * 3, seed % 2, false);
             drawfx::Note("first", first);
             drawfx::Note("removed", SideRemove(first));
-            if (seed >= 3) self->mThread.mState->mField4 = 0; // the thread gone: started again
+            if (seed >= 3) self->mThread.mState->mHandle = 0; // the thread gone: started again
             drawfx::Note("second", SideAdd(&Callback, 0x20, seed, false, seed % 2));
         };
         Case(ctx, imp, "refill", seed, setup, body);
@@ -264,8 +273,8 @@ DIFF_TEST(RZCallbackThread_Slots, 0x9cfb5d)
                     imp.BeginSide();
                     gSelf = Build(ctx, original);
                     gSelf->mOwnedByCaller = seed % 2;
-                    gSelf->mField0c = seed < 2 ? 1 : 0;
-                    gSelf->mThread.mState->mField4 = 0;
+                    gSelf->mRefCount = seed < 2 ? 1 : 0;
+                    gSelf->mThread.mState->mHandle = 0;
                 },
                 [&] {
                     difftest::FreeRecorder rec;
@@ -327,16 +336,16 @@ DIFF_TEST(RZCallbackThread_Run, 0x9cfd11)
         auto setup = [&](Self *self) {
             for (const Add &add : adds) SideAdd(&Callback, add.data, add.delay, add.once, add.fixedRate);
             // An empty queue has no thread yet: give it one, so the suspension is a call.
-            if (self->mThread.mState->mField4 == 0) {
+            if (self->mThread.mState->mHandle == 0) {
                 const uint32_t h = impfx::on::CreateThread(impfx::gFake, std::array<uint32_t, 6>{0, 0, 0, 0, CREATE_SUSPENDED, 0}.data());
-                self->mThread.mState->mField4 = h;
+                self->mThread.mState->mHandle = reinterpret_cast<void *>(static_cast<uintptr_t>(h));
             }
             impfx::on::Sleep(impfx::gFake, &advance); // time passes before the body runs
             if (startStopped) self->mRunning = 0;
         };
         auto body = [&](Self *self, bool original) {
-            const uint32_t r = original ? ctx.Original<RunFn>(kRun)(&self->mStartableVTable, &self->mThread)
-                                        : Self::Run(&self->mStartableVTable, nullptr, &self->mThread);
+            const uint32_t r = original ? ctx.Original<RunFn>(kRun)(static_cast<cIGZThreadStartable *>(self), &self->mThread)
+                                        : cRZCallbackThreadAdapters::Run(static_cast<cIGZThreadStartable *>(self), nullptr, &self->mThread);
             drawfx::Note("run", {r, gCalls, gSleeps});
         };
         Case(ctx, imp, "run", seed, setup, body);

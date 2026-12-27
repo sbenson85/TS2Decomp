@@ -13,18 +13,11 @@
 
 namespace {
 
-using Getter = bool (cRZIStream::*)(void *);
+using Getter = void *; // a hook row's entry (cRZIStreamAdapters): __fastcall (self, edx, value), the thiscall layout
+using A = cRZIStreamAdapters;
+constexpr int kRawReadSlot = 17;
 using OrigGetter = bool(__thiscall *)(void *, void *);
-using QueryMember = bool (cRZIStream::*)(uint32_t, void **);
 using OrigQuery = bool(__thiscall *)(void *, uint32_t, void **);
-
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
 
 struct Script {
     std::vector<uint8_t> data;
@@ -62,14 +55,24 @@ Slots MakeSlots(const difftest::Context &ctx)
 {
     Slots s{};
     std::memcpy(s.slots, ctx.image.At(cRZIStream::kVTable), sizeof(s.slots));
-    s.slots[cRZIStream::kRawReadSlot] = reinterpret_cast<void *>(&FakeRawRead);
+    s.slots[kRawReadSlot] = reinterpret_cast<void *>(&FakeRawRead);
     return s;
 }
+
+// cRZIStream's words at their offsets: each side stores its own copy of the table (slot 17 faked) over them.
+struct IStreamWords {
+    const void *mVTable;   // +0
+    uint32_t mRefCount;    // +4
+    uint8_t mSkipByteSwap; // +8
+    void *mOwner;          // +0xc
+    cRZIStream *Stream() { return reinterpret_cast<cRZIStream *>(this); }
+};
+static_assert(sizeof(IStreamWords) == sizeof(cRZIStream), "IStreamWords: cRZIStream's size");
 
 // Object with canaries before and after it, so writes outside the object show up.
 struct Guarded {
     uint8_t front[16];
-    cRZIStream obj;
+    IStreamWords obj;
     uint8_t back[16];
 
     Guarded(const void *vtable, uint32_t refs, uint8_t flag)
@@ -118,7 +121,7 @@ void CheckGetter(difftest::Context &ctx, const char *name, uint32_t rva, Getter 
     auto orig = ctx.Original<OrigGetter>(rva);
     Slots plain = MakeSlots(ctx);
     Slots routed = MakeSlots(ctx);
-    routed.slots[slot] = Addr(ours);
+    routed.slots[slot] = ours;
 
     for (int i = 0; i < trials; ++i) {
         std::vector<uint8_t> data = RandomData(rng);
@@ -134,7 +137,7 @@ void CheckGetter(difftest::Context &ctx, const char *name, uint32_t rva, Getter 
         Script sa = gScript;
 
         Reset(data, refuse);
-        bool rb = (b.obj.*ours)(db.value);
+        bool rb = reinterpret_cast<OrigGetter>(ours)(&b.obj, db.value);
         Script sb = gScript;
 
         Reset(data, refuse);
@@ -165,7 +168,7 @@ void CheckQuery(difftest::Context &ctx, std::mt19937 &rng)
     auto orig = ctx.Original<OrigQuery>(0x1b5f48);
     Slots plain = MakeSlots(ctx);
     Slots routed = MakeSlots(ctx);
-    routed.slots[0] = Addr(static_cast<QueryMember>(&cRZIStream::QueryInterface));
+    routed.slots[0] = reinterpret_cast<void *>(&A::QueryInterface);
 
     const uint32_t ids[] = {0, 1, 2, 0x051b11bb, 0x051b11bc, 0x051b11bd, 0x80000000u, 0xffffffffu};
     char none;
@@ -176,7 +179,7 @@ void CheckQuery(difftest::Context &ctx, std::mt19937 &rng)
         void *oa = &none, *ob = &none, *oc = &none;
 
         bool ra = orig(&a.obj, id, &oa);
-        bool rb = b.obj.QueryInterface(id, &ob);
+        bool rb = A::QueryInterface(b.obj.Stream(), nullptr, id, &ob);
         bool rc = VirtualSlot<OrigQuery>(&c.obj, 0)(&c.obj, id, &oc);
 
         ++ctx.cases;
@@ -200,14 +203,14 @@ DIFF_TEST(cRZIStream_Getters, 0x1b5c5b)
     std::mt19937 rng(0x5eed);
     const int trials = 20000;
     // Each getter at its slot and at the unsigned alias slot (the same code).
-    CheckGetter(ctx, "GetSint8", 0x1b5e0f, static_cast<Getter>(&cRZIStream::GetSint8), 4, rng, trials);
-    CheckGetter(ctx, "GetSint8 (alias)", 0x1b5e0f, static_cast<Getter>(&cRZIStream::GetSint8), 5, rng, trials / 4);
-    CheckGetter(ctx, "GetSint16", 0x1b5c5b, static_cast<Getter>(&cRZIStream::GetSint16), 6, rng, trials);
-    CheckGetter(ctx, "GetSint16 (alias)", 0x1b5c5b, static_cast<Getter>(&cRZIStream::GetSint16), 7, rng, trials / 4);
-    CheckGetter(ctx, "GetSint32", 0x1b5cca, static_cast<Getter>(&cRZIStream::GetSint32), 8, rng, trials);
-    CheckGetter(ctx, "GetSint32 (alias)", 0x1b5cca, static_cast<Getter>(&cRZIStream::GetSint32), 9, rng, trials / 4);
-    CheckGetter(ctx, "GetFloat32", 0x1b5982, static_cast<Getter>(&cRZIStream::GetFloat32), 12, rng, trials);
-    CheckGetter(ctx, "GetFloat64", 0x1b59c0, static_cast<Getter>(&cRZIStream::GetFloat64), 13, rng, trials);
+    CheckGetter(ctx, "GetSint8", 0x1b5e0f, reinterpret_cast<Getter>(&A::GetSint8), 4, rng, trials);
+    CheckGetter(ctx, "GetSint8 (alias)", 0x1b5e0f, reinterpret_cast<Getter>(&A::GetSint8), 5, rng, trials / 4);
+    CheckGetter(ctx, "GetSint16", 0x1b5c5b, reinterpret_cast<Getter>(&A::GetSint16), 6, rng, trials);
+    CheckGetter(ctx, "GetSint16 (alias)", 0x1b5c5b, reinterpret_cast<Getter>(&A::GetSint16), 7, rng, trials / 4);
+    CheckGetter(ctx, "GetSint32", 0x1b5cca, reinterpret_cast<Getter>(&A::GetSint32), 8, rng, trials);
+    CheckGetter(ctx, "GetSint32 (alias)", 0x1b5cca, reinterpret_cast<Getter>(&A::GetSint32), 9, rng, trials / 4);
+    CheckGetter(ctx, "GetFloat32", 0x1b5982, reinterpret_cast<Getter>(&A::GetFloat32), 12, rng, trials);
+    CheckGetter(ctx, "GetFloat64", 0x1b59c0, reinterpret_cast<Getter>(&A::GetFloat64), 13, rng, trials);
 }
 
 DIFF_TEST(cRZIStream_QueryInterface, 0x1b5f48)

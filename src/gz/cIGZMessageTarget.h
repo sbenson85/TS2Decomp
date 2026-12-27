@@ -9,9 +9,15 @@
 // copies all 16 bytes into its queue and its general posts.
 struct cGZMessage {
     uint32_t mId;     // +0x0
-    uint32_t mWord4;  // +0x4
-    void *mObject;    // +0x8
-    uint32_t mWordC;  // +0xc
+    union {
+        uint32_t mData1;   // +0x4
+        void *mData1Ptr;   // +0x4, pointer payload (e.g. tooltip request)
+    };
+    union {
+        void *mObject;    // +0x8, a pointer or a number by the message id
+        uint32_t mNumber; // +0x8
+    };
+    uint32_t mData3;  // +0xc
 };
 static_assert(sizeof(cGZMessage) == 0x10, "cGZMessage: an id and three data words");
 

@@ -68,19 +68,6 @@ int32_t SortKey(const cVertexElement &e)
     return band + static_cast<int32_t>(index);
 }
 
-// A cRZString local (built and destroyed by hand, as the original's inlined code does).
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    const cIGZString &Z() const { return *reinterpret_cast<const cIGZString *>(&s); }
-};
-
 } // namespace format_detail
 
 using namespace format_detail;
@@ -220,21 +207,21 @@ uint32_t cVertexFormat::GetOffsetAny(uint32_t usage, uint8_t index)
 void cVertexFormat::Describe(cIGZString *out)
 {
     static const char *const kTypeText[6] = {":1f", ":2f", ":3f", ":4f", ":ub4", ":argb"};
-    LocalString text;
+    cRZString text;
     out->Erase(0, 0xffffffffu);
-    text.s.Sprintf("id:%d", mId);
-    out->Append(text.Z());
+    text.Sprintf("id:%d", mId);
+    out->Append(text);
     for (uint32_t s = 0; s < GetStreamCount(); ++s) {
-        text.s.Sprintf("{%d", s);
-        out->Append(text.Z());
+        text.Sprintf("{%d", s);
+        out->Append(text);
         for (uint32_t i = 0; i < GetElementCount(s); ++i) {
             cVertexElement e;
             GetElement(&e, s, i);
-            text.s.Sprintf(" %s%d", VertexUsageName(e.usage), e.index);
-            out->Append(text.Z());
+            text.Sprintf(" %s%d", VertexUsageName(e.usage), e.index);
+            out->Append(text);
             if (e.type < 6) {
-                LocalString type(kTypeText[e.type]);
-                out->Append(type.Z());
+                cRZString type(kTypeText[e.type]);
+                out->Append(type);
             }
         }
         out->Append("}", 1);
@@ -365,9 +352,7 @@ namespace {
 void Check(HRESULT hr, uint32_t line)
 {
     if (FAILED(hr))
-        LogD3DError(static_cast<uint32_t>(hr),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9ea18)),
-                    line);
+        LogD3DError(hr, ts2_rva_d9ea18, line);
 }
 ifaces::cIDeviceResourceManager *Manager(cIDeviceDX *device)
 {
@@ -425,7 +410,7 @@ uint32_t cVertexDeclarationDX::GetMemorySize()
     UINT count = 0;
     if (mDeclaration) {
         D3DVERTEXELEMENT9 elements[65];
-        Check(mDeclaration->GetDeclaration(elements, &count), 0x9e);
+        Check(mDeclaration->GetDeclaration(elements, &count), 158); // source line
     }
     return count * sizeof(D3DVERTEXELEMENT9) + sizeof(cVertexDeclarationDX);
 }
@@ -566,7 +551,7 @@ bool cVertexDeclarationsManagerDX::GetDeclaration(cIDeviceDX *device, cIVertexFo
         // ORIGINAL-BUG: any other failure still makes the declaration, without a Direct3D object if none came back;
         // such a declaration is never unregistered (its release unregisters only created ones), so its entry in the
         // list outlives it and a later search reads the freed block.
-        Check(hr, 0x1b5);
+        Check(hr, 437); // source line
         auto *d = new cVertexDeclarationDX;
         d->AddRef();
         d->mId = slot;

@@ -29,7 +29,6 @@ DIFF_TEST(cGZDBSegmentPackedFile_Decompress, 0x9a9100)
         {
             // A damaged header can declare megabytes, which would make the allocator ask the OS for memory (addresses differ per run).
             cRZFastCompression3 sizer{};
-            sizer.mVTable = GameAddress(cRZFastCompression3::kVTable);
             if (sizer.GetLengthOfDecompressedData(packed.data()) > 40000u) continue;
         }
         uint32_t expected = rng() % 6 == 0 ? static_cast<uint32_t>(n + 1 + rng() % 3) : static_cast<uint32_t>(n);
@@ -70,7 +69,6 @@ namespace {
 uint32_t MaxCompressedLength(uint32_t n)
 {
     cRZFastCompression3 c{};
-    c.mVTable = GameAddress(cRZFastCompression3::kVTable);
     return c.GetMaxLengthRequiredForCompressedData(n);
 }
 
@@ -314,7 +312,6 @@ DIFF_TEST(cGZDBSegmentPackedFile_ReadAndDecompress, 0x9a9260)
         uint32_t stored = static_cast<uint32_t>(packed.size());
         {
             cRZFastCompression3 sizer{};
-            sizer.mVTable = GameAddress(cRZFastCompression3::kVTable);
             std::vector<uint8_t> tmp(packed);
             tmp.resize(tmp.size() + 64);
             if (sizer.GetLengthOfDecompressedData(tmp.data()) > 40000u) continue;
@@ -360,13 +357,12 @@ DIFF_TEST(cGZDBSegmentPackedFile_ReadRecord, 0x9aa0f0)
     gFileTab[12] = reinterpret_cast<void *>(&SeekRecording12);
     gFileTab[14] = reinterpret_cast<void *>(&Read14);
     using Fn = uint32_t(__thiscall *)(void *, const uint32_t *, void *, uint32_t *);
-    using Member = uint32_t (SegmentView::*)(const uint32_t *, void *, uint32_t *);
     auto orig = ctx.Original<Fn>(0x9aa0f0);
     Tables plain = MakeTables(ctx);
     plain.primary[56] = reinterpret_cast<void *>(&ReadAtFake);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     Tables routed = plain;
-    routed.sub[42] = Addr(static_cast<Member>(&SegmentView::DoReadRecord));
+    routed.sub[42] = reinterpret_cast<void *>(&A::DoReadRecord);
     std::mt19937 rng(0x9aa0f0);
     int unreadable = 0, pendingBusy = 0, missing = 0, sizeOnly = 0, compressedOk = 0, compressedFailed = 0, againMissing = 0, plainRead = 0, seekFailed = 0, readFailed = 0, shortCount = 0;
     for (int i = 0; i < 4000; ++i) {
@@ -405,7 +401,6 @@ DIFF_TEST(cGZDBSegmentPackedFile_ReadRecord, 0x9aa0f0)
         }
         {
             cRZFastCompression3 sizer{};
-            sizer.mVTable = GameAddress(cRZFastCompression3::kVTable);
             std::vector<uint8_t> tmp(bytes);
             tmp.resize(tmp.size() + 64);
             if (compressedRecord && sizer.GetLengthOfDecompressedData(tmp.data()) > 40000u) continue;
@@ -475,7 +470,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ReadRecord, 0x9aa0f0)
         auto a = run(plain, [&](uint8_t *self, const uint32_t *k, void *d, uint32_t *s) -> uint64_t { return orig(self + 4, k, d, s); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void *d, uint32_t *s) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoReadRecord(k, d, s); });
+        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void *d, uint32_t *s) -> uint64_t { return Hooked(&A::DoReadRecord, self + 4, k, d, s); });
         auto c = run(routed, [&](uint8_t *self, const uint32_t *k, void *d, uint32_t *s) -> uint64_t { return VirtualSlot<Fn>(self + 4, 42)(self + 4, k, d, s); });
         WorldCompare(ctx, "DoReadRecord", a, b, c);
         bool open = (img[0x24] & 3) != 0 && (img[0x24] & 1) != 0;
@@ -512,14 +507,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_WriteRecord, 0x9aa940)
     gStoreTab[13] = reinterpret_cast<void *>(&RecStore13);
     gStoreTab[14] = reinterpret_cast<void *>(&RecStore14);
     using Fn = uint8_t(__thiscall *)(void *, const uint32_t *, const void *, uint32_t);
-    using Member = bool (SegmentView::*)(const uint32_t *, const void *, uint32_t);
     auto orig = ctx.Original<Fn>(0x9aa940);
     Tables plain = MakeTables(ctx);
     plain.primary[44] = reinterpret_cast<void *>(&RecAlloc44);
     plain.primary[58] = reinterpret_cast<void *>(&WriteHashed58);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     Tables routed = plain;
-    routed.sub[43] = Addr(static_cast<Member>(&SegmentView::DoWriteRecord));
+    routed.sub[43] = reinterpret_cast<void *>(&A::DoWriteRecord);
     std::mt19937 rng(0x9aa940);
     int stored = 0, compressedStores = 0, plainStores = 0, writeFailed = 0, allocFailed = 0, filteredOut = 0, pendingKey = 0, notWritable = 0, removedOld = 0, tooSmall = 0;
     for (int i = 0; i < 3000; ++i) {
@@ -579,7 +573,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_WriteRecord, 0x9aa940)
         auto a = run(plain, [&](uint8_t *self) -> uint64_t { return orig(self + 4, reinterpret_cast<const uint32_t *>(self + kRecIn), self + 0x390, size); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoWriteRecord(reinterpret_cast<const uint32_t *>(self + kRecIn), self + 0x390, size); });
+        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return Hooked(&A::DoWriteRecord, self + 4, reinterpret_cast<const uint32_t *>(self + kRecIn), self + 0x390, size); });
         auto c = run(routed, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self + 4, 43)(self + 4, reinterpret_cast<const uint32_t *>(self + kRecIn), self + 0x390, size); });
         WorldCompare(ctx, "DoWriteRecord", a, b, c);
         bool writable = (img[0x24] & 3) != 0 && (img[0x24] & 2) != 0;
@@ -672,7 +666,7 @@ struct CtorFakes {
     std::optional<Redirect> base; // the base constructor 0x99b7c0 is ours now (OpenRecordForWrite calls it directly): its test runs the real one on both sides
     explicit CtorFakes(difftest::Context &ctx, bool fakeBase = true, bool fakeReads = true)
         : write(ctx, 0x9a70f0, reinterpret_cast<void *>(&FakeRecordCtor<kCtorWrite>)),
-          writeOurs(Addr(&cGZDBWriteRecordPackedFile::Construct), reinterpret_cast<void *>(&FakeRecordCtor<kCtorWrite>))
+          writeOurs(const_cast<uint8_t *>(&cGZDBWriteRecordPackedFile_Constructor), reinterpret_cast<void *>(&FakeRecordCtor<kCtorWrite>))
     {
         if (fakeReads) {
             memory.emplace(ctx, 0x9a6e60, reinterpret_cast<void *>(&FakeRecordCtor<kCtorMemory>));
@@ -761,12 +755,11 @@ DIFF_TEST(cGZDBSegmentPackedFile_CreateRecord, 0x9a9640)
     CtorFakes ctors(ctx);
     InitRecordFakes();
     using Fn = bool(__thiscall *)(void *, const uint32_t *, void **);
-    using Member = bool (SegmentView::*)(const uint32_t *, void **);
     auto orig = ctx.Original<Fn>(0x9a9640);
     Tables plain = MakeTables(ctx);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     Tables routed = plain;
-    routed.sub[38] = Addr(static_cast<Member>(&SegmentView::DoCreateNewRecord));
+    routed.sub[38] = reinterpret_cast<void *>(&A::DoCreateNewRecord);
     std::mt19937 rng(0x9a9640);
     int created = 0, notWritable = 0, existsInStore = 0, pending = 0;
     for (int i = 0; i < 2500; ++i) {
@@ -798,7 +791,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_CreateRecord, 0x9a9640)
             });
         };
         auto a = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return orig(self + 4, k, o); });
-        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoCreateNewRecord(k, o); });
+        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return Hooked(&A::DoCreateNewRecord, self + 4, k, o); });
         auto c = run(routed, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return VirtualSlot<Fn>(self + 4, 38)(self + 4, k, o); });
         WorldCompare(ctx, "DoCreateNewRecord", a, b, c);
         bool writable = (img[0x24] & 3) != 0 && (img[0x24] & 2) != 0;
@@ -876,14 +869,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_OpenRecord, 0x9a9a60)
     InitRecordFakes();
     gRecSub[5] = reinterpret_cast<void *>(&RecSub5);
     using Fn = bool(__thiscall *)(void *, const uint32_t *, void **, uint32_t);
-    using Member = bool (SegmentView::*)(const uint32_t *, void **, uint32_t);
     auto orig = ctx.Original<Fn>(0x9a9a60);
     Tables plain = MakeTables(ctx);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     plain.primary[53] = reinterpret_cast<void *>(&Slot53Fake);
     plain.primary[56] = reinterpret_cast<void *>(&ReadAtFake);
     Tables routed = plain;
-    routed.sub[37] = Addr(static_cast<Member>(&SegmentView::DoOpenRecord));
+    routed.sub[37] = reinterpret_cast<void *>(&A::DoOpenRecord);
     std::mt19937 rng(0x9a9a60);
     int writeMode = 0, closed = 0, readOpened = 0, pendingBusy = 0, pendingMemory = 0, pendingBig = 0, pendingOther = 0, compressed = 0, smallOnes = 0, big = 0, noRecord = 0, readFailed = 0,
         noReadBit = 0;
@@ -941,7 +933,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_OpenRecord, 0x9a9a60)
         auto a = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return orig(self + 4, k, o, mode); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoOpenRecord(k, o, mode); });
+        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return Hooked(&A::DoOpenRecord, self + 4, k, o, mode); });
         auto c = run(routed, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return VirtualSlot<Fn>(self + 4, 37)(self + 4, k, o, mode); });
         WorldCompare(ctx, "DoOpenRecord", a, b, c);
         bool open = (img[0x24] & 3) != 0;
@@ -1016,14 +1008,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_OpenRecordForWrite, 0x9a9d80)
     CtorFakes ctors(ctx, false);
     InitRecordFakes();
     using Fn = bool(__thiscall *)(void *, const uint32_t *, void **);
-    using Member = bool (cGZDBSegmentPackedFile::*)(const uint32_t *, void **);
     auto orig = ctx.Original<Fn>(0x9a9d80);
     Tables plain = MakeTables(ctx);
     plain.sub[5] = reinterpret_cast<void *>(&RecOpen5);
     plain.sub[38] = reinterpret_cast<void *>(&Slot38Fake);
     plain.primary[56] = reinterpret_cast<void *>(&ReadAtFake);
     Tables routed = plain;
-    routed.primary[53] = Addr(static_cast<Member>(&cGZDBSegmentPackedFile::OpenRecordForWrite));
+    routed.primary[53] = reinterpret_cast<void *>(&A::OpenRecordForWrite);
     std::mt19937 rng(0x9a9d80);
     int notWritable = 0, pendingKey = 0, created = 0, compressed = 0, compressedFailed = 0, plainRecord = 0;
     for (int i = 0; i < 3000; ++i) {
@@ -1064,7 +1055,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_OpenRecordForWrite, 0x9a9d80)
         auto a = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return orig(self, k, o); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return Obj(self)->OpenRecordForWrite(k, o); });
+        auto b = run(plain, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::OpenRecordForWrite(k, o); });
         auto c = run(routed, [&](uint8_t *self, const uint32_t *k, void **o) -> uint64_t { return VirtualSlot<Fn>(self, 53)(self, k, o); });
         WorldCompare(ctx, "OpenRecordForWrite", a, b, c);
         bool writable = (img[0x24] & 3) != 0 && (img[0x24] & 2) != 0;

@@ -21,6 +21,7 @@
 // ten copies only.
 #include "gz/cIGZSerializable.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -93,7 +94,13 @@ public:
     // x * y * z elements (new ones the element's default, from the vector's resize), then the sizes. The game's copies
     // inline it in Read (the float, object, deck, rotation and room copies) or call it (the others; RVAs in the hook table).
     void Resize(int32_t sizeX, int32_t sizeY, int32_t sizeZ);
+    // `delta` levels added (delta > 0) or dropped (delta < 0) at the top, or at the bottom (`top` false), where the
+    // remaining levels move with it. The world database's level change (cWorldDB::ShiftLevels) calls one copy per grid.
+    void ShiftLevels(int32_t delta, bool top);
     T &At(int32_t x, int32_t y, int32_t z) { return mData.data()[(mSizeX * z + x) * mSizeY + y]; }
+    // Every element set to `value`, the sizes kept (0xd0dd00 for the bytes, 0xd0dda0 for the rotations; the other copies
+    // inline it).
+    void Fill(const T &value) { std::fill(mData.begin(), mData.end(), value); }
 
     uint32_t mRefCount = 0; // +4
     int32_t mSizeX = 0;     // +8

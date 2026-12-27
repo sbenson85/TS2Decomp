@@ -552,9 +552,31 @@ class AddObjects(unittest.TestCase):
 
     SIZES = {0x1000: 40, 0x2000: 40, 0x3000: 100}
 
-    def merge(self, old, new, excluded=()):
-        lines, report = L.merge_added(old, new, self.SIZES, excluded)
+    def merge(self, old, new, excluded=(), extend_existing=True):
+        lines, report = L.merge_added(old, new, self.SIZES, excluded, extend_existing=extend_existing)
         return {m["rva"]: m for m in lines}, report
+
+    def test_default_append_only_preserves_existing_rows_verbatim(self):
+        exact = {"rva": "0x1000", "names": ["a"], "lib": ["l"], "objects": ["o"]}
+        gap = {"rva": "0x4010", "names": ["g"], "lib": ["b"], "objects": ["o"], "kind": "gap", "size": 16}
+        piece = {"rva": "0x1010", "names": [], "kind": "inside", "in": "0x1000", "offset": 16, "piece_of": ["a"], "lib": ["l"]}
+        new = [
+            {"rva": "0x1000", "names": ["b"], "lib": ["ts2core-stl"], "objects": ["x.obj"]},  # hits existing exact
+            {"rva": "0x1010", "names": ["p"], "lib": ["ts2core-stl"], "objects": ["x.obj"]},  # hits existing inside
+            {"rva": "0x2000", "names": ["brand_new"], "lib": ["ts2core-stl"], "objects": ["x.obj"]},  # new
+            {"rva": "0x4000", "names": ["wrap"], "lib": ["ts2core-stl"], "objects": ["x.obj"], "kind": "gap", "size": 64},  # wraps gap
+        ]
+        lines, report = L.merge_added([exact, piece, gap], new, self.SIZES)
+        out = {m["rva"]: m for m in lines}
+        self.assertEqual(out["0x1000"], exact)
+        self.assertEqual(out["0x1010"], piece)
+        self.assertEqual(out["0x4010"], gap)  # not removed!
+        self.assertEqual(out["0x2000"]["names"], ["brand_new"])
+        self.assertEqual(report["extended"], [])
+        self.assertEqual(report["replaced"], [])
+        self.assertIn("0x1000", report["skipped"])
+        self.assertIn("0x1010", report["skipped"])
+        self.assertEqual(list(out), ["0x1000", "0x1010", "0x2000", "0x4000", "0x4010"])
 
     def test_appends_and_leaves_the_rest_alone(self):
         keep = {"rva": "0x1000", "names": ["a"], "lib": ["l"], "objects": ["o"], "name": "a", "note": "by hand"}
@@ -649,6 +671,86 @@ class AddObjects(unittest.TestCase):
         out, report = self.merge([row, piece], [], {0x1000: "game code"})
         self.assertEqual(out, {})
         self.assertEqual(report["excluded"], ["0x1000"])
+
+
+class HarvestCore(unittest.TestCase):
+    def test_stl_only_library_filters_strictly(self):
+        fake_und = {
+            "?_Tidy@?$vector@HV?$allocator@H@std@@@std@@AAEXXZ": "std::vector<int,std::allocator<int>>::_Tidy",
+            "?Foo@cGame@@QAEXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z": "cGame::Foo",
+            "??_G?$vector@HV?$allocator@H@std@@@std@@QAEPAXI@Z": "std::vector<int>::`scalar deleting destructor'",
+            "?hash_value@stdext@@YAIH@Z": "stdext::hash_value",
+        }
+        lib = L.StlOnlyLibrary(undecorate=lambda s: fake_und.get(s, s))
+        obj = make_obj([(sym, BODY40, []) for sym in fake_und])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "GameFile.cpp.obj"
+            p.write_bytes(obj)
+            lib.add_path(p)
+        self.assertTrue(lib.is_probe(0))
+        self.assertEqual(lib.lib_label(0), "ts2core-stl")
+        self.assertEqual(lib.defined, {
+            "?_Tidy@?$vector@HV?$allocator@H@std@@@std@@AAEXXZ",
+            "?hash_value@stdext@@YAIH@Z",
+        })
+
+    def test_filter_harvest_safety_skips_status_and_orig_calls(self):
+        lines = [
+            {"rva": "0x1000", "names": ["a"], "lib": ["ts2core-stl"], "objects": ["a.obj"]},
+            {"rva": "0x1010", "names": [], "kind": "inside", "in": "0x1000", "offset": 16},
+            {"rva": "0x2000", "names": ["b"], "lib": ["ts2core-stl"], "objects": ["b.obj"]},
+            {"rva": "0x3000", "names": ["c"], "lib": ["ts2core-stl"], "objects": ["c.obj"]},
+        ]
+        safe, sk_st, sk_oc = L.filter_harvest_safety(lines, {0x1000}, {0x2000})
+        self.assertEqual([m["rva"] for m in safe], ["0x3000"])
+        self.assertEqual(sk_st, ["0x1000"])
+        self.assertEqual(sk_oc, ["0x2000"])
+
+    def test_preserve_harvested_and_drop_harvested(self):
+        old = {
+            "0x1000": {"rva": "0x1000", "names": ["?a@std@@YAXXZ"], "lib": ["ts2core-stl"], "objects": ["a.obj"]},
+            "0x1010": {"rva": "0x1010", "names": [], "kind": "inside", "in": "0x1000", "offset": 16,
+                       "piece_of": ["?a@std@@YAXXZ"], "lib": ["ts2core-stl"]},
+            "0x2000": {"rva": "0x2000", "names": ["?b@std@@YAXXZ"], "lib": ["ts2core-stl"], "objects": ["b.obj"]},
+            "0x3000": {"rva": "0x3000", "names": ["?c@std@@YAXXZ"], "lib": ["ts2core-stl"], "objects": ["c.obj"]},
+            "0x4000": {"rva": "0x4000", "names": ["?d@std@@YAXXZ"], "lib": ["libcpmt.lib"], "objects": ["d.obj"]},
+        }
+        rebuilt = [
+            {"rva": "0x2000", "names": ["?b@std@@YAXXZ"], "lib": ["probe0.obj"], "objects": ["probe0.obj"]},
+        ]
+        # Default full rebuild preserves ts2core-stl rows not matched by default libs and not excluded.
+        merged, preserved = L.preserve_harvested(rebuilt, old, excluded={0x3000}, drop_harvested=False)
+        self.assertEqual([m["rva"] for m in preserved], ["0x1000", "0x1010"])
+        self.assertEqual([m["rva"] for m in merged], ["0x1000", "0x1010", "0x2000"])
+        self.assertEqual(merged[2]["lib"], ["probe0.obj"])  # rebuilt match wins over old harvested row
+        # --drop-harvested drops all old ts2core-stl rows.
+        dropped, preserved_drop = L.preserve_harvested(rebuilt, old, excluded={0x3000}, drop_harvested=True)
+        self.assertEqual(preserved_drop, [])
+        self.assertEqual([m["rva"] for m in dropped], ["0x2000"])
+
+    def test_summarise_reports_annotation_conflicts(self):
+        import contextlib
+        import io
+        old = {
+            "0x1000": {"rva": "0x1000", "names": ["?old@std@@YAXXZ"], "lib": ["libcpmt.lib"], "objects": ["o.obj"]},
+        }
+        lines = [
+            old["0x1000"],
+            {"rva": "0x2000", "names": ["?f@std@@YAXXZ"], "lib": ["ts2core-stl"], "objects": ["a.obj"]},
+            {"rva": "0x3000", "names": ["?g@std@@YAXXZ"], "lib": ["ts2core-stl"], "objects": ["a.obj"]},
+        ]
+        annotations = {
+            "0x1000": "cExisting::OldAnn",     # pre-existing row, not new -> not reported
+            "0x2000": "WantMapI16::LowerBound",  # new non-std:: annotation -> reported
+            "0x3000": "std::vector<int>::_Tidy",  # std:: annotation -> not reported
+        }
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            L.summarise(lines, old, sizes={0x1000: 16, 0x2000: 32, 0x3000: 32}, annotations=annotations)
+        out = buf.getvalue()
+        self.assertIn("match on an annotated RVA: 0x2000 [WantMapI16::LowerBound] = ?f@std@@YAXXZ", out)
+        self.assertNotIn("0x1000 [cExisting::OldAnn]", out)
+        self.assertNotIn("0x3000 [std::vector", out)
 
 
 class Probes(unittest.TestCase):

@@ -27,11 +27,13 @@
 // to decide how to log the word.
 #include "difftest.h"
 #include "game/game.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <source_location>
 #include <string>
 #include <unordered_map>
@@ -78,7 +80,9 @@ inline std::vector<std::string> TakeErrors()
     return out;
 }
 inline void StopHeap();
-inline void Begin() { TakeErrors(), StopHeap(); }
+inline void ClearDrawn();
+inline unsigned gTestNumber;
+inline void Begin() { TakeErrors(), StopHeap(), ClearDrawn(), ++gTestNumber; }
 inline void Report(bool, std::vector<std::string> &) {}
 inline void Errors(std::vector<std::string> &out)
 {
@@ -130,7 +134,7 @@ struct HeapBlock {
     uint32_t ordinal; // allocation order since StartHeap (diagnostics)
     uint32_t number;  // 1 + the order in which records first reached it; 0 until then
 };
-constexpr size_t kMaxHeapBlocks = 1 << 15;
+constexpr size_t kMaxHeapBlocks = 1 << 17; // a whole saved lot keeps more than 32,768 alive
 inline HeapBlock gHeap[kMaxHeapBlocks]; // the live blocks, in no order
 inline size_t gHeapLive = 0;
 inline uint32_t gHeapNext = 0;
@@ -138,20 +142,25 @@ inline uint32_t gHeapNumbered = 0;
 inline bool gHeapOverflow = false;
 // The live blocks by start address: an open-addressing table (linear probing) of 1 + their index in gHeap, so that every
 // allocation and free costs a probe or two instead of a scan of the live blocks (a test that logs many calls keeps tens of
-// thousands alive). Twice the blocks' capacity keeps the probes short. An entry is gHeapGen << 16 | (1 + index): bumping
-// the generation empties the table (StartHeap runs at every side's start).
+// thousands alive). Twice the blocks' capacity keeps the probes short. An entry holds the generation it was made in:
+// bumping the generation empties the table (StartHeap runs at every side's start).
 constexpr size_t kHeapIndexSize = kMaxHeapBlocks * 2;
-inline uint32_t gHeapIndex[kHeapIndexSize];
+struct HeapIndexEntry {
+    uint32_t generation;
+    uint32_t entry; // 1 + the block's index in gHeap; 0 empty
+};
+inline HeapIndexEntry gHeapIndex[kHeapIndexSize];
 inline uint32_t gHeapGen = 1;
-inline size_t HeapHash(uintptr_t lo) { return size_t((uint32_t(lo) >> 3) * 0x9e3779b1u >> 16) & (kHeapIndexSize - 1); }
-inline size_t HeapEntry(size_t h) { return gHeapIndex[h] >> 16 == gHeapGen ? gHeapIndex[h] & 0xffff : 0; } // 0 empty
+inline size_t HeapHash(uintptr_t lo) { return size_t((uint32_t(lo) >> 3) * 0x9e3779b1u >> 14); } // kHeapIndexSize: 18 bits
+static_assert(kHeapIndexSize == size_t(1) << (32 - 14));
+inline size_t HeapEntry(size_t h) { return gHeapIndex[h].generation == gHeapGen ? gHeapIndex[h].entry : 0; } // 0 empty
 inline size_t HeapSlotOf(uintptr_t lo) // the index entry holding lo, or the empty entry where it would go
 {
     size_t h = HeapHash(lo);
     while (HeapEntry(h) && gHeap[HeapEntry(h) - 1].lo != lo) h = (h + 1) & (kHeapIndexSize - 1);
     return h;
 }
-inline void HeapSetEntry(size_t h, size_t entry) { gHeapIndex[h] = entry ? gHeapGen << 16 | uint32_t(entry) : 0; }
+inline void HeapSetEntry(size_t h, size_t entry) { gHeapIndex[h] = {gHeapGen, uint32_t(entry)}; }
 inline void HeapUnindex(size_t h) // backward-shift deletion: the entries after the hole that probed past it move up
 {
     HeapSetEntry(h, 0);
@@ -193,15 +202,111 @@ inline void HeapFreed(void *p)
 inline void HeapClear()
 {
     gHeapLive = 0, gHeapNext = 0, gHeapNumbered = 0, gHeapOverflow = false;
-    if (++gHeapGen == 0x10000) gHeapGen = 1, std::memset(gHeapIndex, 0, sizeof(gHeapIndex));
+    if (++gHeapGen == 0) gHeapGen = 1, std::memset(gHeapIndex, 0, sizeof(gHeapIndex));
 }
 inline const difftest::HeapWatcher gHeapWatcher{&HeapAllocated, &HeapResized, &HeapFreed};
+// ---- drawn words (lane 261119g): the filler a fixture lays from a drawn engine ----
+// A fixture that lays an object's words from a random engine (`Put(self + i, fill())`) and dumps them through a permissive
+// normaliser (evfx::Rec: a record when the word points into something registered, else the word) would turn a drawn word
+// that happens to equal a live address on ONE side (both sides' blocks sit at different addresses) into a record there
+// and leave it raw on the other: a one-word difference in one run of many (the flakes of 2026-11-19). So every drawn
+// word is registered as it is laid or drawn (Drawn(w): the same values on both sides, as both sides lay the same draws),
+// and the permissive normaliser (Permissive, below) logs a registered value as it is, on both sides, whatever it points
+// into at the time, and takes no heap block's number for it. Pointer() itself (the strict svcfx / drawfx 'p' words)
+// ignores the registry: there a drawn word in a pointer word stays an error.
+// What that costs: a word equal to a drawn value compares raw (exact equality), so a heap pointer whose address equals
+// a registered value exactly is raw on that side and a record on the other: the test fails (never passes). Each pair
+// (registered value, heap pointer dumped) has one chance in 2^32, so the risk grows with the values registered at once:
+// register drawn words only (never a value derived from a pointer: a heap address reused later collides for sure), and
+// keep them no longer than needed (below).
+// Lifetime: a test's draws are often made before its sides start (a Draw struct, then side A, then side B), so a value
+// stays registered through the side start it was drawn before and the next kDrawnSides - 1 ones (StartHeap: each side's
+// start moves on a generation): drawn before A (age 2 in B), laid in A (age 1 in B), laid in B. Three, no more: each
+// older generation adds a seed's draws to the collision risk (the full suite's sweep found no value dumped that was drawn
+// only three or more side starts before, other than recurring constants), and the whole registry is cleared at a test's
+// start (Begin). One table per generation (open addressing, at most half full); a full one is an error (the test
+// fails), never a silent fall back.
+constexpr unsigned kDrawnSides = 3;
+constexpr size_t kDrawnSize = 1 << 15;
+struct DrawnTable {
+    uint32_t value[kDrawnSize];
+    uint32_t stamp[kDrawnSize]; // an entry is live when it equals the table's `live`
+    std::source_location site[kDrawnSize]; // where it was registered (the sweep's REG lines)
+    uint32_t live = 1;
+    size_t count = 0;
+};
+inline DrawnTable gDrawn[kDrawnSides];
+inline unsigned gDrawnAt = 0; // the generation draws go into now
+inline bool gDrawnFull = false;
+inline size_t DrawnHash(uint32_t v) { return size_t(v * 0x9e3779b1u >> 16) & (kDrawnSize - 1); }
+inline void EmptyDrawn(DrawnTable &t)
+{
+    t.count = 0;
+    if (++t.live == 0) t.live = 1, std::memset(t.stamp, 0, sizeof(t.stamp));
+}
+inline void ClearDrawn() // a test's start
+{
+    for (DrawnTable &t : gDrawn) EmptyDrawn(t);
+    gDrawnFull = false;
+}
+inline void NextDrawnSide() // a side's start: the oldest generation goes
+{
+    gDrawnAt = (gDrawnAt + 1) % kDrawnSides;
+    EmptyDrawn(gDrawn[gDrawnAt]);
+}
+// Below 0x10000 and in the top 64 KB nothing is mapped (no pointer there): such words are never registered.
+inline bool CouldPoint(uint32_t v) { return v >= 0x10000 && v < 0xffff0000u; }
+inline bool InDrawn(const DrawnTable &t, uint32_t v)
+{
+    if (!t.count) return false;
+    for (size_t h = DrawnHash(v); t.stamp[h] == t.live; h = (h + 1) & (kDrawnSize - 1))
+        if (t.value[h] == v) return true;
+    return false;
+}
+inline bool IsDrawn(uint32_t v)
+{
+    if (!CouldPoint(v)) return false;
+    for (const DrawnTable &t : gDrawn)
+        if (InDrawn(t, v)) return true;
+    return false;
+}
+inline void SweepDrawn(uint32_t v, const std::source_location &where); // below (TS2_RAW_SWEEP)
+// Registers a drawn word and returns it: `Put(self + i, Drawn(fill()))`. Never allocates (it runs inside a side).
+inline uint32_t Drawn(uint32_t v, const std::source_location &where = std::source_location::current())
+{
+    if (!CouldPoint(v)) return v;
+    SweepDrawn(v, where);
+    DrawnTable &t = gDrawn[gDrawnAt];
+    size_t h = DrawnHash(v);
+    for (; t.stamp[h] == t.live; h = (h + 1) & (kDrawnSize - 1))
+        if (t.value[h] == v) return v;
+    if (t.count >= kDrawnSize / 2) {
+        if (!gDrawnFull) Error("more drawn words in one side than the drawn-word table holds (normwords::Drawn)", "drawn table");
+        gDrawnFull = true;
+        return v;
+    }
+    t.value[h] = v, t.stamp[h] = t.live, ++t.count;
+    t.site[h] = where;
+    return v;
+}
+// The `n` bytes at `p` (whole words) as drawn: for a buffer a fixture filled from an engine bytewise, or words whose
+// bytes are partly drawn.
+inline void DrawnBytes(const void *p, size_t n, const std::source_location &where = std::source_location::current())
+{
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t w;
+        std::memcpy(&w, static_cast<const uint8_t *>(p) + i, 4);
+        Drawn(w, where);
+    }
+}
+
 // From here on (a side's start) this thread's heap blocks are numbered from 0; the blocks allocated before are no longer
-// registered (a pointer into one is unregistered).
+// registered (a pointer into one is unregistered). The drawn words move on a generation (NextDrawnSide).
 inline void StartHeap()
 {
     difftest::WatchHeap(nullptr);
     HeapClear();
+    NextDrawnSide();
     difftest::WatchHeap(&gHeapWatcher);
 }
 inline void StopHeap()
@@ -241,9 +346,98 @@ inline bool Pointer(uint32_t value, const std::vector<Range> &ranges, uint32_t &
     }
     if (OnStack(value)) return record = kStack, true;
     if (value >= Original().lo && value < Original().hi) return record = value, true;
+    // A vtable pair's table of ours (tests/vt_pairs.h) is recorded as the game's table it stands for.
+    if (const uint32_t game = vtpair::ToGame(uint32_t(value)); game != value) return record = game, true;
     if (value >= Module().lo && value < Module().hi) return record = kModuleTag | uint32_t(value - Module().lo), true;
     record = kUnregistered;
     return false;
+}
+// The permissive normaliser of the laid-object fixtures (evfx::Rec, tmfx::Rec): a pointer's record, else the word as it
+// is. With TS2_RAW_SWEEP=<file>, each word it leaves raw that could be an address (CouldPoint) and is not a drawn word is
+// appended to the file with the test's number in the run (Begin counts; -Jobs 1 to map it to a name) and the dump site:
+// such a word becomes a record on a side where it happens to point into something live, so each one is a word to lay
+// with Drawn() (filler) or to dump as data (not through Rec). No heap use (a CRT FILE would allocate inside a side and
+// change what the side's heap records see): a Win32 handle and a stack buffer.
+inline HANDLE RawSweepFile()
+{
+    static const HANDLE file = [] {
+        char path[MAX_PATH];
+        const DWORD n = GetEnvironmentVariableA("TS2_RAW_SWEEP", path, MAX_PATH);
+        if (!n || n >= MAX_PATH) return HANDLE(nullptr);
+        const HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        return h == INVALID_HANDLE_VALUE ? HANDLE(nullptr) : h;
+    }();
+    return file;
+}
+inline void SweepLine(const char *kind, const std::source_location &where, uint32_t v)
+{
+    const HANDLE sweep = RawSweepFile();
+    static unsigned lines = 0;
+    if (!sweep || lines++ >= 200000) return;
+    char line[400];
+    const char *const file = where.file_name(), *const slash = std::strrchr(file, '\\');
+    const int n = std::snprintf(line, sizeof(line), "%s\t%u\t%s:%u\t%08x\n", kind, gTestNumber, slash ? slash + 1 : file,
+                                unsigned(where.line()), v);
+    DWORD written;
+    if (n > 0) WriteFile(sweep, line, DWORD(n < int(sizeof(line)) ? n : int(sizeof(line)) - 1), &written, nullptr);
+}
+// The sweep's check of a drawn word: whether it points into something whose record differs between the sides (a range,
+// a live heap block, the stack), without numbering a block.
+inline bool PointsIntoSideObject(uint32_t v, const std::vector<Range> *ranges)
+{
+    if (ranges)
+        for (const Range &r : *ranges)
+            if (v >= r.lo && v < r.hi) return true;
+    return HeapBlockOf(v) || OnStack(v);
+}
+// LAID: a drawn word that points into a live heap block or the stack as it is registered (a fixture registering a
+// pointer, or filler that happens to); HIT: a registered word that points into a range, block or the stack as it is
+// dumped (logged raw where its record would differ), followed by a REG line per generation holding it (its Drawn site and
+// age). A HIT into a heap block on one side only is a flake: the filler case the registry exists for (both sides HIT),
+// or a real pointer equal to a drawn value (one side only: find the REG site).
+inline void SweepDrawn(uint32_t v, const std::source_location &where)
+{
+    if (RawSweepFile() && PointsIntoSideObject(v, nullptr)) SweepLine("LAID", where, v);
+}
+inline uint32_t Permissive(uint32_t v, const std::vector<Range> &ranges, const std::source_location &where)
+{
+    if (IsDrawn(v)) { // a drawn word (above): as it is on both sides, and no heap block's number taken
+        if (RawSweepFile() && PointsIntoSideObject(v, &ranges)) {
+            SweepLine("HIT", where, v);
+            for (unsigned g = 0; g < kDrawnSides; ++g) { // where it was registered, and how many side starts ago
+                const DrawnTable &t = gDrawn[g];
+                if (t.count)
+                    for (size_t h = DrawnHash(v); t.stamp[h] == t.live; h = (h + 1) & (kDrawnSize - 1))
+                        if (t.value[h] == v) {
+                            char kind[] = "REG age 0";
+                            kind[8] = char('0' + (gDrawnAt + kDrawnSides - g) % kDrawnSides);
+                            SweepLine(kind, t.site[h], v);
+                        }
+            }
+        }
+        return v;
+    }
+    uint32_t record;
+    if (Pointer(v, ranges, record)) return record;
+    if (RawSweepFile() && CouldPoint(v)) SweepLine("RAW", where, v);
+    return v;
+}
+// A buffer's words as a fixture laid them (a snapshot taken just before the call), for the test-local normalisers that
+// turn a word the body STORED into a record (a block's index: `index >= 0 ? tag + index : w`). Such a normaliser must
+// never look at a word the body left alone: that word is filler (or data) and, whenever it happens to equal a live
+// block's address on one side only, it became a record there and stayed raw on the other (lane 261119j: AnimChannels_
+// UberQ_Construct seed 173, a filler word 0df9b7c0 that was ours' block 1). Keyed by the word's position, not its
+// value, so it also holds for a pointer the body stores that equals some other laid word (the registry of Drawn
+// would turn that one raw on one side).
+inline void SnapLaid(uint32_t *laid, const void *p, size_t bytes) { std::memcpy(laid, p, bytes / 4 * 4); }
+// `w` at a position that held `laid`: raw while unchanged, else the record `tag + index` of the block it points at
+// (`indexOf(w)` >= 0), else raw.
+template <class IndexOf> inline uint32_t StoredBlock(uint32_t w, uint32_t laid, uint32_t tag, IndexOf &&indexOf)
+{
+    if (w == laid) return w;
+    const int index = indexOf(w);
+    return index >= 0 ? tag + uint32_t(index) : w;
 }
 inline FILE *KindsFile(); // below: the sweep file
 // The sweep's note of a pointer that did point into a registered object (what kind of object), a few per site: a word

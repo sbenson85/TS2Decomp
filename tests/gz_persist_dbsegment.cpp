@@ -1,25 +1,27 @@
-// Differential tests for the cGZPersistDBSegment functions reimplemented so far (field map in
-// src/gz/cGZPersistDBSegment.h): QueryInterface, Release, Shutdown, Lock, Unlock, SetSegmentCache, the
-// locked forwarders (GetRecordCount, GetRecordSize, GetRecordChangeID, SetNamespace, GetNamespace), the
-// unlocked GetSegmentChangeID, vf34, vf47, vf49, and the record operations (GetResourceKeyList, TestForRecord,
-// AbortRecord, CloseRecord, CreateNewRecord, DeleteRecord, OpenRecord, ReadRecord, WriteRecord), which lock,
-// call one pure slot 35..45 with their arguments, and unlock.
+// Differential tests for the cGZPersistDBSegment functions (layout in src/gz/cGZPersistDBSegment.h): QueryInterface,
+// Release, Shutdown, Lock, Unlock, SetSegmentCache, the locked forwarders (GetRecordCount, GetRecordSize,
+// GetRecordChangeID, SetNamespace, GetNamespace), the unlocked GetSegmentChangeID, Destroy, DoGetRecordChangeID,
+// DoGetNamespace, and the record operations (GetResourceKeyList, TestForRecord, AbortRecord, CloseRecord,
+// CreateNewRecord, DeleteRecord, OpenRecord, ReadRecord, WriteRecord), which lock, call one pure slot 35..45 with their
+// arguments, and unlock.
 //
 // Each run gets a fresh object built from the same seed: a copy of the primary vtable whose slots that
 // the functions call are recorders (AddRef, the deleting slot 33, the pure slots 35..49), a lock whose
 // Lock and Unlock record calls, and two refcounted fakes for the cache and namespace objects (AddRef and
 // Release record). Three runs are compared on the return value, the recorded calls (kind, object, the
 // arguments), and the final bytes of the object, the out buffer and the fakes:
-//   original  : the original code, the vtable's vf34 is the original's
-//   direct    : our member function, the vtable's vf34 is ours
+//   original  : the original code, slot 34 (Destroy) is the original
+//   direct    : our member function, slot 34 (Destroy) is ours
 //   via slot  : our function is also written into the vtable slot it is reached through, and called
 //               through that slot, as the original's callers do
-// The original's vf34 is the only other code the object reaches; its own tests cover it separately.
+// The original's Destroy is the only other code the object reaches; its own tests cover it separately.
 #include "difftest.h"
 #include "free_recorder.h"
+#include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistDBSegment.h"
 #include "rz/cRZCriticalSection.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 
@@ -32,6 +34,7 @@
 #include <vector>
 
 namespace {
+using A = cGZPersistDBSegmentAdapters;
 
 using VoidFn = void(__thiscall *)(void *);
 using BoolFn = bool(__thiscall *)(void *);
@@ -267,7 +270,7 @@ uint32_t ArgVal(World &w, uint32_t k, uint32_t r)
     }
 }
 
-void Build(World &w, const difftest::Context &ctx, uint32_t seed, bool oursVf34, int slot, void *fn)
+void Build(World &w, const difftest::Context &ctx, uint32_t seed, bool oursDestroy, int slot, void *fn)
 {
     std::mt19937 rng(seed);
     auto fill = [&rng](void *p, size_t n) {
@@ -298,7 +301,7 @@ void Build(World &w, const difftest::Context &ctx, uint32_t seed, bool oursVf34,
     w.selfVT[42] = reinterpret_cast<void *>(&RecU32_3<42>);
     w.selfVT[43] = reinterpret_cast<void *>(&RecBool3<43>);
     w.selfVT[45] = reinterpret_cast<void *>(&RecU32_2<45>);
-    if (oursVf34) w.selfVT[34] = reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::vf34));
+    if (oursDestroy) w.selfVT[34] = reinterpret_cast<void *>(&A::Destroy);
     if (slot >= 0) w.selfVT[slot] = fn;
 
     w.lockVT[0] = nullptr;
@@ -402,9 +405,9 @@ DIFF_TEST(GZPersistDBSegment_QueryInterface, 0x99cf70)
         uint32_t riid = rng() % 3 ? kIds[rng() % 5] : rng();
         auto orig = ctx.Original<QiFn>(0x99cf70);
         Compare(
-            ctx, "QueryInterface", seed, 0, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::QueryInterface)),
+            ctx, "QueryInterface", seed, 0, reinterpret_cast<void *>(&A::QueryInterface),
             [&](World &w) { return uint32_t(orig(w.self, riid, reinterpret_cast<void **>(w.out))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->QueryInterface(riid, reinterpret_cast<void **>(w.out))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<QiFn>(&A::QueryInterface)(w.self, riid, reinterpret_cast<void **>(w.out))); },
             [&](World &w) {
                 return uint32_t(VirtualSlot<QiFn>(w.self, 0)(w.self, riid, reinterpret_cast<void **>(w.out)));
             });
@@ -418,9 +421,9 @@ DIFF_TEST(GZPersistDBSegment_Release, 0x99d070)
         gRet = seed;
         auto orig = ctx.Original<ReleaseOrigFn>(0x99d070);
         Compare(
-            ctx, "Release", seed, 2, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::Release)),
+            ctx, "Release", seed, 2, reinterpret_cast<void *>(&A::Release),
             [&](World &w) { return orig(w.self); },
-            [&](World &w) { return Self<cGZPersistDBSegment>(w)->Release(); },
+            [&](World &w) { return reinterpret_cast<ReleaseOrigFn>(&A::Release)(w.self); },
             [&](World &w) { return VirtualSlot<U32Fn>(w.self, 2)(w.self); });
     }
 }
@@ -431,9 +434,9 @@ DIFF_TEST(GZPersistDBSegment_Shutdown, 0x99de70)
         uint32_t seed = std::mt19937(i * 40503u + 7)();
         auto orig = ctx.Original<BoolFn>(0x99de70);
         Compare(
-            ctx, "Shutdown", seed, 4, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::Shutdown)),
+            ctx, "Shutdown", seed, 4, reinterpret_cast<void *>(&A::Shutdown),
             [&](World &w) { return uint32_t(orig(w.self)); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->Shutdown()); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolFn>(&A::Shutdown)(w.self)); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolFn>(w.self, 4)(w.self)); });
     }
 }
@@ -444,9 +447,9 @@ DIFF_TEST(GZPersistDBSegment_Lock, 0x99cef0)
         uint32_t seed = std::mt19937(i * 9973u + 1)();
         auto orig = ctx.Original<BoolFn>(0x99cef0);
         Compare(
-            ctx, "Lock", seed, 13, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::Lock)),
+            ctx, "Lock", seed, 13, reinterpret_cast<void *>(&A::Lock),
             [&](World &w) { return uint32_t(orig(w.self)); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->Lock()); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolFn>(&A::Lock)(w.self)); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolFn>(w.self, 13)(w.self)); });
     }
 }
@@ -457,9 +460,9 @@ DIFF_TEST(GZPersistDBSegment_Unlock, 0x99def0)
         uint32_t seed = std::mt19937(i * 7919u + 3)();
         auto orig = ctx.Original<BoolFn>(0x99def0);
         Compare(
-            ctx, "Unlock", seed, 14, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::Unlock)),
+            ctx, "Unlock", seed, 14, reinterpret_cast<void *>(&A::Unlock),
             [&](World &w) { return uint32_t(orig(w.self)); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->Unlock()); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolFn>(&A::Unlock)(w.self)); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolFn>(w.self, 14)(w.self)); });
     }
 }
@@ -472,9 +475,9 @@ DIFF_TEST(GZPersistDBSegment_SetSegmentCache, 0x1d4540)
         uint32_t k = rng();
         auto orig = ctx.Original<VoidPtrFn>(0x1d4540);
         Compare(
-            ctx, "SetSegmentCache", seed, 17, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::SetSegmentCache)),
+            ctx, "SetSegmentCache", seed, 17, reinterpret_cast<void *>(&A::SetSegmentCache),
             [&](World &w) { orig(w.self, Pick(w, k)); return 0u; },
-            [&](World &w) { Self<cGZPersistDBSegment>(w)->SetSegmentCache(Pick(w, k)); return 0u; },
+            [&](World &w) { reinterpret_cast<VoidPtrFn>(&A::SetSegmentCache)(w.self, Pick(w, k)); return 0u; },
             [&](World &w) { VirtualSlot<VoidPtrFn>(w.self, 17)(w.self, Pick(w, k)); return 0u; });
     }
 }
@@ -488,9 +491,9 @@ DIFF_TEST(GZPersistDBSegment_GetRecordCount, 0x99ce10)
         uint32_t a = rng();
         auto orig = ctx.Original<U32ArgFn>(0x99ce10);
         Compare(
-            ctx, "GetRecordCount", seed, 18, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetRecordCount)),
+            ctx, "GetRecordCount", seed, 18, reinterpret_cast<void *>(&A::GetRecordCount),
             [&](World &w) { return orig(w.self, a); },
-            [&](World &w) { return Self<cGZPersistDBSegment>(w)->GetRecordCount(a); },
+            [&](World &w) { return reinterpret_cast<U32ArgFn>(&A::GetRecordCount)(w.self, a); },
             [&](World &w) { return VirtualSlot<U32ArgFn>(w.self, 18)(w.self, a); });
     }
 }
@@ -504,9 +507,9 @@ DIFF_TEST(GZPersistDBSegment_GetRecordSize, 0x99ce40)
         uint32_t a = rng();
         auto orig = ctx.Original<U32ArgFn>(0x99ce40);
         Compare(
-            ctx, "GetRecordSize", seed, 21, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetRecordSize)),
+            ctx, "GetRecordSize", seed, 21, reinterpret_cast<void *>(&A::GetRecordSize),
             [&](World &w) { return orig(w.self, a); },
-            [&](World &w) { return Self<cGZPersistDBSegment>(w)->GetRecordSize(a); },
+            [&](World &w) { return reinterpret_cast<U32ArgFn>(&A::GetRecordSize)(w.self, a); },
             [&](World &w) { return VirtualSlot<U32ArgFn>(w.self, 21)(w.self, a); });
     }
 }
@@ -519,11 +522,22 @@ DIFF_TEST(GZPersistDBSegment_GetSegmentChangeID, 0x99ceb0)
         gRet = rng();
         auto orig = ctx.Original<U32Fn>(0x99ceb0);
         Compare(
-            ctx, "GetSegmentChangeID", seed, 29, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetSegmentChangeID)),
+            ctx, "GetSegmentChangeID", seed, 29, reinterpret_cast<void *>(&A::GetSegmentChangeID),
             [&](World &w) { return orig(w.self); },
-            [&](World &w) { return Self<cGZPersistDBSegment>(w)->GetSegmentChangeID(); },
+            [&](World &w) { return reinterpret_cast<U32Fn>(&A::GetSegmentChangeID)(w.self); },
             [&](World &w) { return VirtualSlot<U32Fn>(w.self, 29)(w.self); });
     }
+    // The default DoGetSegmentChangeID (slot 46, a body the game folds with other return-0 slots): our table's slot
+    // against the game table's, on a constructed segment.
+    auto gameSlot = reinterpret_cast<U32Fn>(GameAddress<void *>(cGZPersistDBSegment::kVTable)[46]);
+    auto ourSlot = reinterpret_cast<U32Fn>(
+        const_cast<void *>(static_cast<const void *const *>(cGZPersistDBSegment::OwnVTable())[46]));
+    auto *mem = ::operator new(0x18);
+    auto *segment = ConstructPersistDBSegment(mem);
+    ++ctx.cases;
+    uint32_t want = gameSlot(segment), got = ourSlot(segment);
+    if (want != got) ctx.Fail("DoGetSegmentChangeID (slot 46): %u, the game's %u", got, want);
+    A::DeletingDestructor(segment, nullptr, 1);
 }
 
 DIFF_TEST(GZPersistDBSegment_GetRecordChangeID, 0x99cdd0)
@@ -535,10 +549,10 @@ DIFF_TEST(GZPersistDBSegment_GetRecordChangeID, 0x99cdd0)
         uint32_t key = rng();
         auto orig = ctx.Original<BoolArg2Fn>(0x99cdd0);
         Compare(
-            ctx, "GetRecordChangeID", seed, 30, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetRecordChangeID)),
+            ctx, "GetRecordChangeID", seed, 30, reinterpret_cast<void *>(&A::GetRecordChangeID),
             [&](World &w) { return uint32_t(orig(w.self, key, reinterpret_cast<uint32_t *>(w.out))); },
             [&](World &w) {
-                return uint32_t(Self<cGZPersistDBSegment>(w)->GetRecordChangeID(key, reinterpret_cast<uint32_t *>(w.out)));
+                return uint32_t(reinterpret_cast<BoolArg2Fn>(&A::GetRecordChangeID)(w.self, key, reinterpret_cast<uint32_t *>(w.out)));
             },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolArg2Fn>(w.self, 30)(w.self, key, reinterpret_cast<uint32_t *>(w.out)));
@@ -554,9 +568,9 @@ DIFF_TEST(GZPersistDBSegment_SetNamespace, 0x99dd70)
         uint32_t k = rng();
         auto orig = ctx.Original<VoidPtrFn>(0x99dd70);
         Compare(
-            ctx, "SetNamespace", seed, 31, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::SetNamespace)),
+            ctx, "SetNamespace", seed, 31, reinterpret_cast<void *>(&A::SetNamespace),
             [&](World &w) { orig(w.self, Pick(w, k)); return 0u; },
-            [&](World &w) { Self<cGZPersistDBSegment>(w)->SetNamespace(Pick(w, k)); return 0u; },
+            [&](World &w) { reinterpret_cast<VoidPtrFn>(&A::SetNamespace)(w.self, Pick(w, k)); return 0u; },
             [&](World &w) { VirtualSlot<VoidPtrFn>(w.self, 31)(w.self, Pick(w, k)); return 0u; });
     }
 }
@@ -569,30 +583,30 @@ DIFF_TEST(GZPersistDBSegment_GetNamespace, 0x99cd90)
         gRet = rng();
         auto orig = ctx.Original<BoolPtrFn>(0x99cd90);
         Compare(
-            ctx, "GetNamespace", seed, 32, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetNamespace)),
+            ctx, "GetNamespace", seed, 32, reinterpret_cast<void *>(&A::GetNamespace),
             [&](World &w) { return uint32_t(orig(w.self, reinterpret_cast<void **>(w.out))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->GetNamespace(reinterpret_cast<void **>(w.out))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolPtrFn>(&A::GetNamespace)(w.self, reinterpret_cast<void **>(w.out))); },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolPtrFn>(w.self, 32)(w.self, reinterpret_cast<void **>(w.out)));
             });
     }
 }
 
-DIFF_TEST(GZPersistDBSegment_vf34, 0x99bba0)
+DIFF_TEST(GZPersistDBSegment_Destroy, 0x99bba0)
 {
     for (int i = 0; i < 2000; ++i) {
         uint32_t seed = std::mt19937(i * 1234567u + 5)();
         gRet = seed;
         auto orig = ctx.Original<VoidFn>(0x99bba0);
         Compare(
-            ctx, "vf34", seed, 34, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::vf34)),
+            ctx, "Destroy", seed, 34, reinterpret_cast<void *>(&A::Destroy),
             [&](World &w) { orig(w.self); return 0u; },
-            [&](World &w) { Self<cGZPersistDBSegment>(w)->vf34(); return 0u; },
+            [&](World &w) { reinterpret_cast<VoidFn>(&A::Destroy)(w.self); return 0u; },
             [&](World &w) { VirtualSlot<VoidFn>(w.self, 34)(w.self); return 0u; });
     }
 }
 
-DIFF_TEST(GZPersistDBSegment_vf47, 0x99bb70)
+DIFF_TEST(GZPersistDBSegment_DoGetRecordChangeID, 0x99bb70)
 {
     std::mt19937 rng(0x71);
     for (int i = 0; i < 2000; ++i) {
@@ -601,16 +615,16 @@ DIFF_TEST(GZPersistDBSegment_vf47, 0x99bb70)
         uint32_t key = rng();
         auto orig = ctx.Original<BoolArg2Fn>(0x99bb70);
         Compare(
-            ctx, "vf47", seed, 47, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::vf47)),
+            ctx, "DoGetRecordChangeID", seed, 47, reinterpret_cast<void *>(&A::DoGetRecordChangeID),
             [&](World &w) { return uint32_t(orig(w.self, key, reinterpret_cast<uint32_t *>(w.out))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->vf47(key, reinterpret_cast<uint32_t *>(w.out))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArg2Fn>(&A::DoGetRecordChangeID)(w.self, key, reinterpret_cast<uint32_t *>(w.out))); },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolArg2Fn>(w.self, 47)(w.self, key, reinterpret_cast<uint32_t *>(w.out)));
             });
     }
 }
 
-DIFF_TEST(GZPersistDBSegment_vf49, 0x99bb50)
+DIFF_TEST(GZPersistDBSegment_DoGetNamespace, 0x99bb50)
 {
     std::mt19937 rng(0x81);
     for (int i = 0; i < 2000; ++i) {
@@ -618,9 +632,9 @@ DIFF_TEST(GZPersistDBSegment_vf49, 0x99bb50)
         gRet = rng();
         auto orig = ctx.Original<BoolPtrFn>(0x99bb50);
         Compare(
-            ctx, "vf49", seed, 49, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::vf49)),
+            ctx, "DoGetNamespace", seed, 49, reinterpret_cast<void *>(&A::DoGetNamespace),
             [&](World &w) { return uint32_t(orig(w.self, reinterpret_cast<void **>(w.out))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->vf49(reinterpret_cast<void **>(w.out))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolPtrFn>(&A::DoGetNamespace)(w.self, reinterpret_cast<void **>(w.out))); },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolPtrFn>(w.self, 49)(w.self, reinterpret_cast<void **>(w.out)));
             });
@@ -636,9 +650,9 @@ DIFF_TEST(GZPersistDBSegment_GetResourceKeyList, 0x99ce70)
         uint32_t a = rng(), b = rng(), k1 = rng(), k2 = rng();
         auto orig = ctx.Original<U32Arg2Val>(0x99ce70);
         Compare(
-            ctx, "GetResourceKeyList", seed, 19, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::GetResourceKeyList)),
+            ctx, "GetResourceKeyList", seed, 19, reinterpret_cast<void *>(&A::GetResourceKeyList),
             [&](World &w) { return orig(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b)); },
-            [&](World &w) { return Self<cGZPersistDBSegment>(w)->GetResourceKeyList(ArgVal(w, k1, a), ArgVal(w, k2, b)); },
+            [&](World &w) { return reinterpret_cast<U32Arg2Val>(&A::GetResourceKeyList)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b)); },
             [&](World &w) { return VirtualSlot<U32Arg2Val>(w.self, 19)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b)); });
     }
 }
@@ -652,9 +666,9 @@ DIFF_TEST(GZPersistDBSegment_TestForRecord, 0x99deb0)
         uint32_t a = rng(), k1 = rng();
         auto orig = ctx.Original<BoolArgFn>(0x99deb0);
         Compare(
-            ctx, "TestForRecord", seed, 20, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::TestForRecord)),
+            ctx, "TestForRecord", seed, 20, reinterpret_cast<void *>(&A::TestForRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->TestForRecord(ArgVal(w, k1, a))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArgFn>(&A::TestForRecord)(w.self, ArgVal(w, k1, a))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolArgFn>(w.self, 20)(w.self, ArgVal(w, k1, a))); });
     }
 }
@@ -668,9 +682,9 @@ DIFF_TEST(GZPersistDBSegment_AbortRecord, 0x99ba10)
         uint32_t a = rng(), k1 = rng();
         auto orig = ctx.Original<BoolArgFn>(0x99ba10);
         Compare(
-            ctx, "AbortRecord", seed, 25, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::AbortRecord)),
+            ctx, "AbortRecord", seed, 25, reinterpret_cast<void *>(&A::AbortRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->AbortRecord(ArgVal(w, k1, a))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArgFn>(&A::AbortRecord)(w.self, ArgVal(w, k1, a))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolArgFn>(w.self, 25)(w.self, ArgVal(w, k1, a))); });
     }
 }
@@ -684,9 +698,9 @@ DIFF_TEST(GZPersistDBSegment_CloseRecord, 0x99ba90)
         uint32_t a = rng(), k1 = rng();
         auto orig = ctx.Original<BoolArgFn>(0x99ba90);
         Compare(
-            ctx, "CloseRecord", seed, 24, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::CloseRecord)),
+            ctx, "CloseRecord", seed, 24, reinterpret_cast<void *>(&A::CloseRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->CloseRecord(ArgVal(w, k1, a))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArgFn>(&A::CloseRecord)(w.self, ArgVal(w, k1, a))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolArgFn>(w.self, 24)(w.self, ArgVal(w, k1, a))); });
     }
 }
@@ -700,9 +714,9 @@ DIFF_TEST(GZPersistDBSegment_CreateNewRecord, 0x99bad0)
         uint32_t a = rng(), b = rng(), k1 = rng(), k2 = rng();
         auto orig = ctx.Original<BoolArg2Val>(0x99bad0);
         Compare(
-            ctx, "CreateNewRecord", seed, 23, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::CreateNewRecord)),
+            ctx, "CreateNewRecord", seed, 23, reinterpret_cast<void *>(&A::CreateNewRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->CreateNewRecord(ArgVal(w, k1, a), ArgVal(w, k2, b))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArg2Val>(&A::CreateNewRecord)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolArg2Val>(w.self, 23)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b))); });
     }
 }
@@ -716,9 +730,9 @@ DIFF_TEST(GZPersistDBSegment_DeleteRecord, 0x99bb10)
         uint32_t a = rng(), k1 = rng();
         auto orig = ctx.Original<BoolArgFn>(0x99bb10);
         Compare(
-            ctx, "DeleteRecord", seed, 26, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::DeleteRecord)),
+            ctx, "DeleteRecord", seed, 26, reinterpret_cast<void *>(&A::DeleteRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a))); },
-            [&](World &w) { return uint32_t(Self<cGZPersistDBSegment>(w)->DeleteRecord(ArgVal(w, k1, a))); },
+            [&](World &w) { return uint32_t(reinterpret_cast<BoolArgFn>(&A::DeleteRecord)(w.self, ArgVal(w, k1, a))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolArgFn>(w.self, 26)(w.self, ArgVal(w, k1, a))); });
     }
 }
@@ -732,10 +746,10 @@ DIFF_TEST(GZPersistDBSegment_OpenRecord, 0x99cf00)
         uint32_t a = rng(), b = rng(), c = rng(), k1 = rng(), k2 = rng(), k3 = rng();
         auto orig = ctx.Original<BoolArg3Val>(0x99cf00);
         Compare(
-            ctx, "OpenRecord", seed, 22, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::OpenRecord)),
+            ctx, "OpenRecord", seed, 22, reinterpret_cast<void *>(&A::OpenRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c))); },
             [&](World &w) {
-                return uint32_t(Self<cGZPersistDBSegment>(w)->OpenRecord(ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
+                return uint32_t(reinterpret_cast<BoolArg3Val>(&A::OpenRecord)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
             },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolArg3Val>(w.self, 22)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
@@ -752,10 +766,10 @@ DIFF_TEST(GZPersistDBSegment_ReadRecord, 0x99d010)
         uint32_t a = rng(), b = rng(), c = rng(), k1 = rng(), k2 = rng(), k3 = rng();
         auto orig = ctx.Original<U32Arg3Val>(0x99d010);
         Compare(
-            ctx, "ReadRecord", seed, 27, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::ReadRecord)),
+            ctx, "ReadRecord", seed, 27, reinterpret_cast<void *>(&A::ReadRecord),
             [&](World &w) { return orig(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)); },
             [&](World &w) {
-                return Self<cGZPersistDBSegment>(w)->ReadRecord(ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c));
+                return reinterpret_cast<U32Arg3Val>(&A::ReadRecord)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c));
             },
             [&](World &w) {
                 return VirtualSlot<U32Arg3Val>(w.self, 27)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c));
@@ -772,10 +786,10 @@ DIFF_TEST(GZPersistDBSegment_WriteRecord, 0x99df00)
         uint32_t a = rng(), b = rng(), c = rng(), k1 = rng(), k2 = rng(), k3 = rng();
         auto orig = ctx.Original<BoolArg3Val>(0x99df00);
         Compare(
-            ctx, "WriteRecord", seed, 28, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::WriteRecord)),
+            ctx, "WriteRecord", seed, 28, reinterpret_cast<void *>(&A::WriteRecord),
             [&](World &w) { return uint32_t(orig(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c))); },
             [&](World &w) {
-                return uint32_t(Self<cGZPersistDBSegment>(w)->WriteRecord(ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
+                return uint32_t(reinterpret_cast<BoolArg3Val>(&A::WriteRecord)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
             },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolArg3Val>(w.self, 28)(w.self, ArgVal(w, k1, a), ArgVal(w, k2, b), ArgVal(w, k3, c)));
@@ -808,7 +822,7 @@ void BuildDtorWorld(DtorWorld &w, const difftest::Context &ctx, uint32_t seed, b
     for (size_t i = 0; i < kFakeBytes; ++i) w.cache[i] = static_cast<uint8_t>(rng());
     for (size_t i = 0; i < kFakeBytes; ++i) w.ns[i] = static_cast<uint8_t>(rng());
     std::memcpy(w.selfVT, ctx.image.At(cGZPersistDBSegment::kVTable), sizeof(w.selfVT));
-    if (oursSlot33) w.selfVT[33] = reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::DeletingDestructor));
+    if (oursSlot33) w.selfVT[33] = reinterpret_cast<void *>(&A::DeletingDestructor);
     w.objVT[0] = nullptr;
     w.objVT[1] = reinterpret_cast<void *>(&ObjAddRef);
     w.objVT[2] = reinterpret_cast<void *>(&ObjRelease);
@@ -824,12 +838,14 @@ void BuildDtorWorld(DtorWorld &w, const difftest::Context &ctx, uint32_t seed, b
 }
 
 // The object's words with the lock's block pointer reduced to a constant (the destructor frees the block and
-// the address differs between runs) and the run's own addresses replaced by ids.
+// the address differs between runs) and the run's own addresses replaced by ids. The lock's table (+8) as the game's
+// table it stands for: our cRZCriticalSection stores its compiler table (a vtable pair, tests/vt_pairs.h).
 void DumpObject(const uint8_t *self, std::vector<uint32_t> &out)
 {
     for (size_t i = 0; i < 0x18; i += 4) {
         uint32_t v = Load32(self, i);
         if (i == 0xc) v = 0;
+        if (i == 0 || i == 8) v = vtpair::ToGame(v); // our table and our lock's stand for the game's
         out.push_back(Id(v));
     }
 }
@@ -871,7 +887,7 @@ DIFF_TEST(GZPersistDBSegment_Construct, 0x99b790)
         uint8_t *a = make();
         uint8_t *b = make();
         void *ra = orig(a);
-        void *rb = reinterpret_cast<cGZPersistDBSegment *>(b)->Construct();
+        void *rb = ConstructPersistDBSegment(b);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct seed %u: does not return this", seed);
         gIds.clear();
@@ -881,8 +897,8 @@ DIFF_TEST(GZPersistDBSegment_Construct, 0x99b790)
         if (da != db) ctx.Fail("Construct seed %u: object words differ", seed);
         if (Load32(a, 0xc) == 0 || Load32(b, 0xc) == 0) ctx.Fail("Construct seed %u: no lock block", seed);
         // Both are destroyed by our destructor (the original's is tested below) and freed.
-        reinterpret_cast<cGZPersistDBSegment *>(a)->DeletingDestructor(1);
-        reinterpret_cast<cGZPersistDBSegment *>(b)->DeletingDestructor(1);
+        A::DeletingDestructor(reinterpret_cast<cGZPersistDBSegment *>(a), nullptr, 1);
+        A::DeletingDestructor(reinterpret_cast<cGZPersistDBSegment *>(b), nullptr, 1);
     }
 }
 
@@ -901,7 +917,7 @@ DIFF_TEST(GZPersistDBSegment_Destruct, 0x99b8e0)
         std::vector<uint32_t> ta = gTrace;
         DumpObject(a.self, ta);
         StartRun();
-        reinterpret_cast<cGZPersistDBSegment *>(b.self)->Destruct();
+        reinterpret_cast<cGZPersistDBSegment *>(b.self)->cGZPersistDBSegment::~cGZPersistDBSegment();
         std::vector<uint32_t> tb = gTrace;
         DumpObject(b.self, tb);
         ++ctx.cases;
@@ -945,7 +961,7 @@ DIFF_TEST(GZPersistDBSegment_DeletingDestructor, 0x99b990)
         StartRun();
         {
             difftest::FreeRecorder rec;
-            void *ret = reinterpret_cast<cGZPersistDBSegment *>(b.self)->DeletingDestructor(flags);
+            void *ret = A::DeletingDestructor(reinterpret_cast<cGZPersistDBSegment *>(b.self), nullptr, flags);
             finish(rec, b, ret, tb, fb);
         }
         StartRun();
@@ -980,14 +996,14 @@ DIFF_TEST(GZPersistDBSegment_AddRef, 0x99ba50)
         Outcome oa = Run(w, [&](World &x) { return orig(x.self); });
         Build(w, ctx, seed, false, -1, nullptr);
         Put(w.self, 4, count);
-        Outcome ob = Run(w, [&](World &x) { return Self<cGZPersistDBSegment>(x)->AddRef(); });
+        Outcome ob = Run(w, [&](World &x) { return Self<cGZPersistDBSegment>(x)->cGZPersistDBSegment::AddRef(); });
         ++ctx.cases;
         if (oa.ret != ob.ret || oa.trace != ob.trace) ctx.Fail("AddRef seed %u: original %u, ours %u", seed, oa.ret, ob.ret);
         if (ob.ret != static_cast<uint32_t>(count) + 1u) ctx.Fail("AddRef seed %u: result is not count + 1", seed);
     }
 }
 
-DIFF_TEST(GZPersistDBSegment_SetNamespaceInner, 0x4b8e40)
+DIFF_TEST(GZPersistDBSegment_DoSetNamespace, 0x4b8e40)
 {
     std::mt19937 rng(0xa2);
     auto orig = ctx.Original<VoidPtrFn>(0x4b8e40);
@@ -996,9 +1012,9 @@ DIFF_TEST(GZPersistDBSegment_SetNamespaceInner, 0x4b8e40)
         uint32_t k = rng();
         gRet = rng();
         Compare(
-            ctx, "SetNamespaceInner", seed, 48, reinterpret_cast<void *>(MemberAddr(&cGZPersistDBSegment::SetNamespaceInner)),
+            ctx, "DoSetNamespace", seed, 48, reinterpret_cast<void *>(&A::DoSetNamespace),
             [&](World &w) { orig(w.self, Pick(w, k)); return 0u; },
-            [&](World &w) { Self<cGZPersistDBSegment>(w)->SetNamespaceInner(Pick(w, k)); return 0u; },
+            [&](World &w) { reinterpret_cast<VoidPtrFn>(&A::DoSetNamespace)(w.self, Pick(w, k)); return 0u; },
             [&](World &w) { VirtualSlot<VoidPtrFn>(w.self, 48)(w.self, Pick(w, k)); return 0u; });
     }
 }

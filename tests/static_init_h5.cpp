@@ -12,6 +12,8 @@
 //   Slot 193 runs for real on both sides: the 16-byte rotation with junk 8-byte margins, bit for bit, from the file's
 //   axes and half angles and from 399 random ones (axes in [-10, 10), half angles in [-4, 4)), written where the
 //   image's entry reads them.
+//   The memory hook is a real class (lane 261208c): its destructor stores the compiler's table where the image's stores
+//   0xe9e7ac, so after slot 755's thunk each side's first word is checked to be its own table of that pair, then equated.
 //   Slot 98 (lane II) is `jmp _tzset`: the image CRT's _tzset (0x84571e) and ours are stood in alike (tag 11).
 //   The entries (slot: image initialiser): 93: 0x1382ac, 94: 0x1382c2, 98: 0x138306, 102: 0x138396, 103: 0x1383a0,
 //   105: 0x1383aa, 134: 0x1388d0, 193: 0x1395b0, 754: 0x140871, 755: 0x140856, 769: 0x1409ae (each checked against the
@@ -30,6 +32,7 @@
 #include "rz/WinApiTables.h"
 #include "rz/cRZMemoryReport.h"
 #include "rz/cRZStopwatchCalibration.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 #include <time.h>
@@ -97,8 +100,8 @@ struct BindImport {
 // Every constructor stood in on both sides, the image's atexit and ours captured, FreeLibrary and the report's
 // destructor logged.
 struct Fixture {
-    shape::StandIn tryEnter, shell, timeZone, files, dirs, calibration, pool, report, hook, mmx;
-    shape::CodePatch reportDtor, atExit;
+    shape::StandIn tryEnter, shell, timeZone, files, dirs, calibration, pool, report, hook, mmx, reportDtor;
+    shape::CodePatch atExit;
     BindImport freeLibrary;
     staticinit::RegisterAtExit savedAtExit;
     explicit Fixture(difftest::Context &ctx)
@@ -109,10 +112,10 @@ struct Fixture {
           dirs(0x1c4830, &rz::WideDirectoryFunctions::Construct, &StandCtor<4>),
           calibration(0x1c8d8e, &cRZStopwatchCalibration::Construct, &StandCtor<5>),
           pool(0x26bbb0, &startupobj::RecordPoolReset::Construct, &StandCtor<6>),
-          report(0xc696d9, &cRZMemoryReport::Construct, &StandCtor<8>),
-          hook(0xc696ce, &cRZMemoryHook::Construct, &StandHookCtor),
+          report(0xc696d9, &cRZMemoryReportAdapters::ConstructReport, &StandCtor<8>),
+          hook(0xc696ce, &cRZMemoryReportAdapters::ConstructHook, &StandHookCtor),
           mmx(0xc94c78, &MmxResampleTables::Construct, &StandCtor<10>),
-          reportDtor(0xc69888, reinterpret_cast<const void *>(&StandReportDtor)),
+          reportDtor(0xc69888, &cRZMemoryReportAdapters::DestructReport, &StandReportDtor),
           atExit(kAtExit, reinterpret_cast<const void *>(&RecordAtExit)),
           freeLibrary(ctx, rz::winapi::kIatFreeLibrary, reinterpret_cast<const void *>(&FakeFreeLibrary)),
           savedAtExit(staticinit::BoundAtExit())
@@ -189,6 +192,16 @@ struct RotationInputs {
     ~RotationInputs() { Restore(); }
 };
 
+// The hook object's table word in a snapshot (the second area, past its margin), when it is `side`'s table of the pair:
+// replaced by the game's RVA so the two sides compare.
+void EquateHookTable(std::vector<uint8_t> &all, vtpair::Side side)
+{
+    uint8_t *p = all.data() + kAreas[0].size + kMargin;
+    uint32_t word;
+    std::memcpy(&word, p, 4);
+    if (vtpair::IsTableOf(word, side, cRZMemoryHook::kVTable)) std::memcpy(p, &cRZMemoryHook::kVTable, 4);
+}
+
 bool SlotHolds(difftest::Context &ctx, uint32_t slot, uint32_t rva)
 {
     uint32_t held = *ctx.image.At<uint32_t>(kXcFirst + 4 * slot) - static_cast<uint32_t>(ctx.image.Base());
@@ -239,6 +252,10 @@ DIFF_TEST(StaticInitH5_Entries, 0x1382ac)
                 for (Thunk t : gRegistered) t();
                 afterThunk[side] = Snapshot(ctx);
                 thunkLog[side] = gLog;
+            }
+            if (e.imageRva == 0x140856) { // the memory hook's entry: its thunk runs the destructor
+                EquateHookTable(afterThunk[0], vtpair::Side::Original);
+                EquateHookTable(afterThunk[1], vtpair::Side::Ours);
             }
             if (log[0] != log[1] || (e.kind != H5Kind::Rotation && log[0].size() != 3))
                 ctx.Fail("slot %u: constructor calls differ (%zu, %zu)", e.slot, log[0].size(), log[1].size());

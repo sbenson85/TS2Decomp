@@ -1,99 +1,129 @@
 // nTSSG::cTSSGSystem: the service's Init and the managers' release (lane IR). See src/sg/cTSSGSystem.h.
 #include "sg/cTSSGSystem.h"
+#include "sg/cTSConfigMaterialSettings.h"
+#include "sg/cTSSGSystemHelpers.h"
+#include "sg/cTSSGSystemRefs.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cGZEventReflector.h"
+#include "gz/cGZPropertyManager.h"
+#include "gz/cIBaseParser.h"
+#include "gz/cSurfaceDX.h"
+#include "ifaces/cITSConfigurationChangeManager.h"
+#include "ifaces/cITSObjectAssetCollector.h"
 #include "misc/UtilitiesC.h"
+#include "misc/UtilitiesE.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/RZAutoRef.h"
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
+#include "rz/StaticGetters2.h"
+#include "sg/cConfigParserState.h"
+#include "sg/cIAnimManager.h"
+#include "sg/cLightingManager.h"
+#include "sg/cSceneDBAnimSystem.h"
+#include "sg/cTerrain.h"
 #include "sg/cTextureManager.h"
-#include "misc/UtilitiesE.h"
+#include "sg/cVideoBroadcastManager.h"
+
+#include <type_traits>
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
+// Minimal uniform interface for scene-graph sub-managers whose slot 3 is Init and slot 4 is Shutdown.
+class cISubManager : public cIGZUnknown {
+public:
+    virtual bool Init() = 0;     // 3
+    virtual bool Shutdown() = 0; // 4
+};
 
-// The property notifier (GetServiceObject slot 5, class 0xac1887e as 0x6bb22f38); slot 6 forgets a message target.
+// The property notifier (RZFramework slot 5, class 0xac1887e as 0x6bb22f38); slot 6 forgets a message target.
 constexpr uint32_t kPropertyClass = 0x0ac1887e;
 constexpr uint32_t kPropertyNotifierIid = 0x6bb22f38;
-constexpr int kNotifierForget = 6;
-// The message-server holder Init registers with (service 0x85522803 as 0xa55227bb); slot 8 (id, system, id).
+// The graphic system event source Init registers with (service 0x85522803 as 0xa55227bb); slots 8 / 9 Connect / Disconnect.
 constexpr uint32_t kHolderClass = 0x85522803;
 constexpr uint32_t kHolderIid = 0xa55227bb;
-constexpr int kHolderRegister = 8;
-constexpr int kHolderUnregister = 9;
 
-// The expression-function / command registry (0xae8980): its virtual base (table at +4, entry 2) unregisters a name (the
-// game's name objects, read in place) through slot 5. The eight command names, in UnregisterCommands' order.
-constexpr uint32_t kCommandNames[] = {0xdae9f4, 0xdaed90, 0xdaea68, 0xdaebec, 0xdaec58, 0xdaeb30, 0xdaeb9c, 0xdaead4};
-// Slot 4 shuts a manager down (5 on the video-broadcast manager).
-constexpr int kShutdown = 4;
+// The expression-function / command registry (0xae8980): its virtual base (table at +4, entry 2) unregisters a name
+// through cIBaseParser::UnregisterCommand (slot 5). The eight command names, in UnregisterCommands' order.
+constexpr const char *kExpressionFunctionName = "tsNeighborhoodType"; // 0xdaedf4
+constexpr const char *kCommandNames[] = {
+    "tsIsInNeighborhood", // 0xdae9f4
+    "tsEdithShapeColor",  // 0xdaed90
+    "tsHasSnow",          // 0xdaea68
+    "tsHasHail",          // 0xdaebec
+    "tsHasRain",          // 0xdaec58
+    "tsFrozenPond",       // 0xdaeb30
+    "tsIsCloudy",         // 0xdaeb9c
+    "tsSeasonEnum",       // 0xdaead4
+};
 
-void ReleaseRef(void *object) { Call<2>(object); }
+using nTSSG::VirtualBase;
+using nTSSG::DropVirtual;
 
-// A virtual base of an object built with virtual inheritance: the virtual-base table pointer at +vbptr, entry `entry`.
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
-
-void Unregister(uint32_t nameRva)
+void Unregister(const char *name)
 {
     void *registry = GetMaterialParserCached();
-    Call<5>(VirtualBase(registry, 4, 2), GameAddress<const void>(nameRva));
+    As<nGZCommandParser::cIBaseParser>(VirtualBase(registry, 4, 2))->UnregisterCommand(name);
 }
 
-// Clears the reference, then releases the old object (directly, or through its virtual base at +vbptr entry 1).
-void Drop(void *&ref)
+// Clears the reference, then releases the old object.
+template <class T> void Drop(nTSSG::SGRefOf<T> &ref)
 {
-    if (void *old = ref) {
-        ref = nullptr;
-        ReleaseRef(old);
-    }
-}
-void Drop(nTSSG::SGRef &ref) { Drop(ref.mObject); }
-void DropVirtual(void *&ref, uint32_t vbptr)
-{
-    if (void *old = ref) {
-        ref = nullptr;
-        ReleaseRef(VirtualBase(old, vbptr, 1));
+    if (T *old = ref.Get()) {
+        ref.mObject = nullptr;
+        As<cIGZUnknown>(old)->Release();
     }
 }
 
-// Slot `slot` (shutdown), then the drop. `tested`: the original skips both for a null reference; untested, it calls the
+// Shutdown, then the drop. `tested`: the original skips both for a null reference; untested, it calls the
 // slot on whatever is there.
-void ShutDown(nTSSG::SGRef &ref, bool tested, int slot = kShutdown)
+// ORIGINAL-BUG: 0x24f4e0 (ReleaseManagers) shuts the untested references down with no null test, and CreateManagers
+// (0x24d260) does not test the framework's answers: a manager the framework could not give is called through null here.
+template <class Iface = cISubManager, class T> void ShutDown(nTSSG::SGRefOf<T> &ref, bool tested)
 {
     if (tested && !ref.mObject) return;
-    if (slot == kShutdown) Call<kShutdown>(ref.mObject);
-    else Call<5>(ref.mObject);
+    As<Iface>(ref.mObject)->Shutdown();
     Drop(ref);
 }
 
 // Assigns `object` to `ref` (AddRef on the new one, Release on the old, nothing when they are the same).
-void Assign(nTSSG::SGRef &ref, void *object)
+template <class T> void Assign(nTSSG::SGRefOf<T> &ref, std::type_identity_t<T> *object)
 {
-    void *old = ref.mObject;
+    T *old = ref.Get();
     if (object == old) return;
-    if (object) Call<1>(object);
+    if (object) As<cIGZUnknown>(object)->AddRef();
     ref.mObject = object;
-    if (old) ReleaseRef(old);
+    if (old) As<cIGZUnknown>(old)->Release();
 }
 
 } // namespace
 
 namespace nTSSG {
 
-// The texture handle destructor (0xae82b0, ours: sg/cTextureManager.h).
-cTSSGEntryHandle::~cTSSGEntryHandle() { reinterpret_cast<nGZSceneGraph::cTextureHandle *>(this)->Destroy(); }
+namespace {
+// The animation system service's ids.
+constexpr uint32_t kAnimSystemClass = 0xbafeed76;
+constexpr uint32_t kAnimSystemIid = 0xfafeed6c;
+} // namespace
+
+ScopedRef *__fastcall AcquireAnimSystemRef(ScopedRef *holder)
+{
+    holder->mObject = nullptr;
+    if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(kAnimSystemClass, kAnimSystemIid, &holder->mObject);
+    return holder;
+}
+
+void *__cdecl GetCachedAnimSystem()
+{
+    void *&cache = AnimSystemCache();
+    if (cache == nullptr) {
+        ScopedRef ref;
+        cache = AcquireAnimSystemRef(&ref)->mObject;
+        ref.ReleaseObject();
+    }
+    return cache;
+}
 
 void cTSSGSystem::ReleaseManagers()
 {
@@ -105,43 +135,46 @@ void cTSSGSystem::ReleaseManagers()
         ScopedRef ref{nullptr};
         ~HeldRef() { ref.ReleaseObject(); }
     } notifier;
-    if (void *framework = GetServiceObject())
-        Call<5>(framework, kPropertyClass, kPropertyNotifierIid, &notifier.ref.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kPropertyClass, kPropertyNotifierIid, &notifier.ref.mObject);
     // ORIGINAL-BUG: the notifier is used without a null test.
-    Call<kNotifierForget>(notifier.ref.mObject, static_cast<void *>(&mMessageVTable));
+    As<cIGZPropertyManagerString>(notifier.ref.mObject)->RemoveAllNotifications(static_cast<cIGZMessageTarget2 *>(this));
 
-    if (mRef3B0.mObject) {
-        OriginalFunction<void(__thiscall *)(void *), 0xb3a740>()(mRef3B0.mObject);
-        Drop(mRef3B0);
+    if (mMaterialSettings.mObject) {
+        static_cast<cTSConfigMaterialSettings *>(mMaterialSettings.mObject)->Shutdown();
+        Drop(mMaterialSettings);
     }
     for (void *object : mHeldObjects)
-        if (object) ReleaseRef(object);
+        if (object) As<cIGZUnknown>(object)->Release();
     mHeldObjects.clear();
     mEntryHandles.clear();
 
-    if (mRefAC.mObject) {
-        const int32_t index = Call<31, int32_t>(mAnimSystem.mObject, mRefAC.mObject);
-        if (index >= 0) Call<11>(mAnimSystem.mObject, index, 1u);
-        DropVirtual(mRefAC.mObject, 4);
+    if (mAnimManager.mObject) {
+        const int32_t index = mAnimSystem->IndexOfManager(As<nGZSceneDBAnim::cIAnimManager>(mAnimManager.mObject));
+        if (index >= 0) mAnimSystem->RemoveManagerAt(index, true);
+        DropVirtual(mAnimManager.mObject, 4);
     }
-    DropVirtual(mRefB0.mObject, 4);
-    Drop(mRef358);
-    Drop(mRef104);
-    DropVirtual(mRefC0.mObject, 4);
-    ShutDown(mAssetCollector, true);
+    DropVirtual(mAnimTimer.mObject, 4);
+    Drop(mPulseLight);
+    Drop(mScenePartition);
+    DropVirtual(mObjectModule.mObject, 4);
+    ShutDown<ifaces::cITSObjectAssetCollector>(mAssetCollector, true);
     ShutDown(mCommandParser, false);
-    DropVirtual(mParserTarget, 8);
-    Drop(mRefB4);
+    if (cConfigParserState *old = mParserTarget) {
+        mParserTarget = nullptr;
+        static_cast<cIGZUnknown *>(old)->Release();
+    }
+    Drop(mViewService);
     ShutDown(mLightingManager, false);
     ShutDown(mTerrain, true);
-    ShutDown(mRef84, true);
-    ShutDown(mVideoBroadcastManager, true, 5);
+    ShutDown(mNHoodTerrain, true);
+    ShutDown<cIVideoBroadcastManager>(mVideoBroadcastManager, true);
     ShutDown(mNHoodOccupants, true);
-    ShutDown(mRef90, true);
-    ShutDown(mRef94, true);
+    ShutDown(mLotImposterDisplay, true);
+    ShutDown(mNHoodAutomata, true);
 
-    OriginalFunction<uint8_t(__cdecl *)(), 0x298070>()();
-    Call<19>(Call<22, void *>(GetCachedSingleton()), 0u);
+    cTerrain::UnloadTunables();
+    As<ifaces::cITSConfigurationChangeManager>(TSGlobals()->GetConfigurationChangeManager())->SetViewer(nullptr);
 
     ShutDown(mSceneManager, false);
     ShutDown(mLightRigManager, false);
@@ -163,75 +196,65 @@ void cTSSGSystem::ReleaseManagers()
     ShutDown(mAwningManager, false);
     ShutDown(mSeasonManager, false);
     for (SGRef &overlay : mOverlays) ShutDown(overlay, true);
-    Drop(mRef64);
+    Drop(mUnidentified64);
 
-    mFlag16A = 0;
-    *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x3ac) = 0;
+    mLightsSetUp = 0;
+    mMaterialReloadDelay = 0;
 }
 
 bool cTSSGSystem::Init()
 {
     // The message server registers the message face for every id (the walker gets the server itself).
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&mMessageVTable)), nullptr);
-    Assign(mScene, OriginalFunction<void *(__cdecl *)(), 0x20df26>()());
-    Assign(mAnimSystem, OriginalFunction<void *(__cdecl *)(), 0x20dd94>()());
-    Assign(mPersistService, CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
+    Assign(mScene, static_cast<void *>(GetCachedSceneGraphSystem()));
+    Assign(mAnimSystem, static_cast<nGZSceneDBAnim::cISceneDBAnimSystem *>(GetCachedAnimSystem()));
+    Assign(mPersistService, CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 
     // The holder is released at the end (RZAutoRef::ReleaseObject), also when a call unwinds.
     struct Held {
         RZAutoRef ref{nullptr};
         ~Held() { ref.ReleaseObject(); }
     } holder;
-    if (void *framework = GetServiceObject()) Call<5>(framework, kHolderClass, kHolderIid, &holder.ref.mObject);
+    if (cIGZFrameWork *framework = RZFramework()) framework->GetSystemService(kHolderClass, kHolderIid, &holder.ref.mObject);
     // ORIGINAL-BUG: the holder is used without a null test.
-    Call<kHolderRegister>(holder.ref.mObject, 0xca7ccbbcu, static_cast<void *>(this), 0xca7ccbbcu);
-    Call<kHolderRegister>(holder.ref.mObject, 0x2b5745f8u, static_cast<void *>(this), 0x2b5745f8u);
-    OriginalFunction<void(__cdecl *)(), 0x3a5de0>()();
-    OriginalFunction<void(__cdecl *)(), 0x253f80>()();
-    OriginalFunction<void(__cdecl *)(), 0x253ec0>()();
+    auto *behavior = As<nGZEvent::cIAbstractBehavior>(holder.ref.mObject);
+    behavior->Connect(0xca7ccbbcu, static_cast<cITSSGSystem *>(this), 0xca7ccbbcu);
+    behavior->Connect(0x2b5745f8u, static_cast<cITSSGSystem *>(this), 0x2b5745f8u);
+    RegisterUserLightCommand();
+    RegisterMaterialParserExtensions();
+    RegisterEffectsExpressionFunctions();
     return true;
 }
 
-void cTSSGSystem::UnregisterExpressionFunction() { Unregister(0xdaedf4); }
+void cTSSGSystem::UnregisterExpressionFunction() { Unregister(kExpressionFunctionName); }
 
 void cTSSGSystem::UnregisterCommands()
 {
-    for (uint32_t name : kCommandNames) Unregister(name);
+    for (const char *name : kCommandNames) Unregister(name);
 }
 
 bool cTSSGSystem::Shutdown()
 {
     UnregisterExpressionFunction();
     UnregisterCommands();
-    OriginalFunction<void(__cdecl *)(), 0x3a65a0>()();
-    Drop(mRef2C8);
-    Drop(mRef2CC);
+    UnregisterUserLightCommand();
+    Drop(mCaptureSurface);
+    Drop(mCaptureTile);
     Drop(mScene);
     Drop(mAnimSystem);
     Drop(mPersistService);
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&mMessageVTable)), nullptr);
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
 
     struct Held {
         RZAutoRef ref{nullptr};
         ~Held() { ref.ReleaseObject(); }
     } holder;
-    if (void *framework = GetServiceObject()) Call<5>(framework, kHolderClass, kHolderIid, &holder.ref.mObject);
+    if (cIGZFrameWork *framework = RZFramework()) framework->GetSystemService(kHolderClass, kHolderIid, &holder.ref.mObject);
     // ORIGINAL-BUG: the holder is used without a null test.
-    Call<kHolderUnregister>(holder.ref.mObject, 0xca7ccbbcu, static_cast<void *>(this), 0xca7ccbbcu);
-    Call<kHolderUnregister>(holder.ref.mObject, 0x2b5745f8u, static_cast<void *>(this), 0x2b5745f8u);
+    auto *behavior = As<nGZEvent::cIAbstractBehavior>(holder.ref.mObject);
+    behavior->Disconnect(0xca7ccbbcu, static_cast<cITSSGSystem *>(this), 0xca7ccbbcu);
+    behavior->Disconnect(0x2b5745f8u, static_cast<cITSSGSystem *>(this), 0x2b5745f8u);
     return true;
-}
-
-bool cTSSGSystemServiceSub::Shutdown()
-{
-    return reinterpret_cast<cTSSGSystem *>(reinterpret_cast<uint8_t *>(this) - 0xc)->Shutdown();
-}
-
-bool cTSSGSystemServiceSub::Init()
-{
-    return reinterpret_cast<cTSSGSystem *>(reinterpret_cast<uint8_t *>(this) - 0xc)->Init();
 }
 
 } // namespace nTSSG

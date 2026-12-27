@@ -1,0 +1,1 @@
+{"iface": "cITSCatalogResource", "class": "cTSCatalogResource", "slot": 13, "name": "SetText", "ret": "bool", "params": [{"type": "cIGZString*", "name": "text"}], "source": "0x1f0630 (slot 13) copies the string into the text slot 10 answers; the biography popup 0x780554 stores the edited text with it", "tentative": true, "lane": "261223zl"}

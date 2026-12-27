@@ -1,5 +1,6 @@
 // nGZSceneGraph::cGeometryNode as a whole class (lane QU). Layout, faces and the switch: src/sg/cGeometryNode.h.
 // Not named cGeometryNode.cpp: one source name per target (the hook table is src/hook/tables/cGeometryNode.cpp).
+#include "gz/cGZPersistResourceManager.h"
 #include "sg/SGEventRecords.h"
 #include "sg/cGeometryNode.h"
 #include "sg/cObjectGraphNodeImpl.h" // cObjectGraphBehaviorTraits
@@ -10,17 +11,16 @@
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
 #include "gz/cIGZPersistResourceManager.h"
-#include "gz/cGZPropertySet.h"  // gzany:: the value vtables
+#include "gz/cGZAny.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString, cIGZPropertySetString
+#include "gz/cDeviceDX.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "misc/SmallVirtuals.h" // cNullEvent
-#include "gz/cEventFaces.h"    // nGZEvent::NullEventVTable (the owned word)
+#include "gz/cEventFaces.h"    // rzface::cNullEvent
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject (the framework), ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework (the framework), ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/StringKeyParser.h"
-#include "sg/SGShapeGeometry.h"  // the slot bodies hooked before this class (lane history: SGShapeGeometry)
 #include "sg/cGeometryBuilder.h"
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cGeometryNodeIterators.h" // the subset iterators (slots 42 / 44)
@@ -46,16 +46,16 @@ static_assert(offsetof(cGeometryNode, mRecords) == 0x84, "cGeometryNode records"
 static_assert(offsetof(cGeometryNode, mBoundsInfo) == 0x90, "cGeometryNode bounds info");
 static_assert(offsetof(cGeometryNode, mBoundsCount) == 0x98, "cGeometryNode bounds count");
 static_assert(offsetof(cGeometryNode, mBoundsData) == 0x9c, "cGeometryNode bounds data");
-static_assert(offsetof(cGeometryNode, mRecords24) == 0xa0, "cGeometryNode records 24");
+static_assert(offsetof(cGeometryNode, mBoundingBoxes) == 0xa0, "cGeometryNode records 24");
 static_assert(offsetof(cGeometryNode, mBounds) == 0xac, "cGeometryNode bounds");
-static_assert(offsetof(cGeometryNode, mRefB8) == 0xb8, "cGeometryNode +0xb8");
-static_assert(offsetof(cGeometryNode, mRefC4) == 0xc4, "cGeometryNode +0xc4");
+static_assert(offsetof(cGeometryNode, mIndexArray) == 0xb8, "cGeometryNode +0xb8");
+static_assert(offsetof(cGeometryNode, mDeviceSecondStreamArray) == 0xc4, "cGeometryNode +0xc4");
 static_assert(offsetof(cGeometryNode, mListeners) == 0xc8, "cGeometryNode listeners");
 static_assert(offsetof(cGeometryNode, mParts) == 0xd4, "cGeometryNode parts");
 static_assert(offsetof(cGeometryNode, mContainer) == 0xe0, "cGeometryNode container");
 static_assert(offsetof(cGeometryNode, mKey) == 0xe4, "cGeometryNode key");
-static_assert(offsetof(cGeometryNode, mRecordsF4) == 0xf4, "cGeometryNode +0xf4");
-static_assert(offsetof(cGeometryNode, mRecords100) == 0x100, "cGeometryNode +0x100");
+static_assert(offsetof(cGeometryNode, mTransforms) == 0xf4, "cGeometryNode +0xf4");
+static_assert(offsetof(cGeometryNode, mInverseTransforms) == 0x100, "cGeometryNode +0x100");
 static_assert(offsetof(cGeometryNode, mNamesA) == 0x10c, "cGeometryNode names A");
 static_assert(offsetof(cGeometryNode, mNamesB) == 0x118, "cGeometryNode names B");
 static_assert(offsetof(cGeometryNode, mFlags) == 0x124, "cGeometryNode flags");
@@ -80,31 +80,18 @@ constexpr uint32_t kIidPart = 0xbbb79c90;          // the parts an old record li
 constexpr uint32_t kOldPartClass = 0x5ce7e026;     // the part a version-3 record is given when it has none
 constexpr uint32_t kIidOldPart = 0x7ce7e022;
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-cIGZFrameWork *Framework() { return static_cast<cIGZFrameWork *>(GetServiceObject()); }
-
-// The settings service's boolean value object (built inline by the original): the destructor stores the base's vtable.
-struct AnyBooleanValue {
-    const void *mVTable;
-    bool mValue;
-    AnyBooleanValue() : mVTable(gzany::BooleanVTable()), mValue(false) {}
-    AnyBooleanValue(const AnyBooleanValue &) = delete;
-    AnyBooleanValue &operator=(const AnyBooleanValue &) = delete;
-    ~AnyBooleanValue() { *static_cast<const void *volatile *>(&mVTable) = gzany::AnyVTable(); }
-};
-
 // The resource manager (the framework's 0x056b906e), counted; released by the caller.
 cIGZPersistResourceManager *ResourceManager(RZAutoRef &holder)
 {
     holder.mObject = nullptr;
-    if (cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kResourceManagerService, kIidResourceManager, &holder.mObject);
     return static_cast<cIGZPersistResourceManager *>(holder.mObject);
 }
 
 // A range from its begin and end iterators: the cursor the begin's Clone (slot 3), then the begin and the end, counted.
-cGeometrySubsetRange *FillRange(cGeometrySubsetRange *out, cIGeometrySubsetIterator *begin, cIGeometrySubsetIterator *end)
+template <class T>
+cGeometrySubsetRange *FillRange(cGeometrySubsetRange *out, cIGeometryForwardIterator<T> *begin, cIGeometryForwardIterator<T> *end)
 {
     // ORIGINAL-BUG: the begin iterator is used without a null check (its pool allocation failing).
     cIGZUnknown *const cursor = begin->Clone();
@@ -121,7 +108,7 @@ cGeometrySubsetRange *FillRange(cGeometrySubsetRange *out, cIGeometrySubsetItera
 void OpenNameCell(ServiceCell &cell, const char *name)
 {
     if (name && *name)
-        cell.Open(Word(name), 0);
+        cell.Open(name, 0);
     else
         cell.mValue = 0xffffffff;
 }
@@ -147,7 +134,7 @@ nGZEvent::cEventAttribute GameAttribute(const nGZEvent::cEventAttribute &record)
 nGZEvent::cEventAttribute GameAttribute20(const nGZEvent::cEventAttribute &record)
 {
     nGZEvent::cEventAttribute attribute = GameAttribute(record);
-    attribute.mWord14 = 4;
+    attribute.mDataSize = 4;
     return attribute;
 }
 
@@ -191,7 +178,7 @@ cGeometryNode::cGeometryNode()
     cGeometryNode::Reset();
     cGeometryNode::ReleaseElementResources();
     RZAutoRef graphics{nullptr};
-    if (cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kGraphicSystemId, kGraphicSystemIid, &graphics.mObject);
     // ORIGINAL-BUG: the graphic system is used without a null check.
     static_cast<nGZEvent::cIAbstractBehavior *>(graphics.mObject)
@@ -211,27 +198,27 @@ cGeometryNode *__cdecl cGeometryNode::Create() { return new cGeometryNode; }
 void cGeometryNode::Reset()
 {
     mSubsets.clear();
-    std::fill(std::begin(mRenderInfo), std::end(mRenderInfo), 0u);
+    mRenderInfo = {};
     mElements.clear();
     mRecords.clear();
-    mRecordsF4.clear();
-    mRecords100.clear();
+    mTransforms.clear();
+    mInverseTransforms.clear();
     mNamesA.clear();
     mNamesB.clear();
     mBoundsInfo = 0;
     mBoundsCount = 0;
-    mWord94 = 0;
-    mBoundsData = 0;
-    mRecords24.clear();
+    mBoundsRecords = nullptr;
+    mBoundsData = nullptr;
+    mBoundingBoxes.clear();
     mBounds.clear();
-    mRefB8.Reset();
-    mRefBC.Reset();
-    mRefC0.Reset();
+    mIndexArray.Reset();
+    mVertexArray.Reset();
+    mSecondStreamArray.Reset();
 }
 
 void cGeometryNode::ReleaseElementResources()
 {
-    mRefC4.Reset();
+    mDeviceSecondStreamArray.Reset();
     mResourcesReady = 0;
     for (auto it = mElements.begin(); it != mElements.end(); ++it) {
         it->mPrepared = 0;
@@ -249,8 +236,8 @@ void cGeometryNode::OnDeviceEvent(void *data)
 {
     if (static_cast<const uint32_t *>(data)[1] != 1 || !nGZGraphic4::GetCurrentDeviceCached()) return;
     mDeviceReady = 0;
-    mRefBC.Reset();
-    mRefC4.Reset();
+    mVertexArray.Reset();
+    mDeviceSecondStreamArray.Reset();
     for (auto it = mElements.begin(); it != mElements.end(); ++it) {
         it->mRefs[2].Reset();
         it->mRefs[4].Reset();
@@ -293,7 +280,7 @@ uint32_t cGeometryNode::Release() { return Node::Release(); }
 
 // 0xa42760: the template's (0xa42720), then the rebuild event rebuilds (slot 34) and the device event goes to
 // OnDeviceEvent.
-void cGeometryNode::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void cGeometryNode::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     Behavior::OnEvent(type, arg1, data, arg3);
     if (type == kRebuildEvent)
@@ -307,7 +294,7 @@ void cGeometryNode::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t a
 void cGeometryNode::NotifyListeners(uint32_t type, uint32_t arg1, void *data)
 {
     for (auto it = mListeners.begin(); it != mListeners.end(); ++it)
-        (*it)->OnEvent(type, arg1, data, Word(static_cast<cIGeometryNode *>(this)));
+        (*it)->OnEvent(type, arg1, data, static_cast<cIGeometryNode *>(this));
     // ORIGINAL-BUG: the template's notify is passed 0, not arg1.
     Behavior::NotifyListeners(type, 0, data);
 }
@@ -337,7 +324,12 @@ bool cGeometryNode::IsKindOf(uint32_t iid) { return iid == cIGeometryNode::kIid 
 cIGeometryRender *cGeometryNode::GetRenderConst() { return this; }
 cIGeometryRender *cGeometryNode::GetRender() { return this; }
 
-void cGeometryNode::SetBuildFlags(uint32_t flags) { reinterpret_cast<cGeometryNodeObject *>(this)->SetField124(flags); }
+void cGeometryNode::SetBuildFlags(uint32_t flags)
+{
+    if (mFlags == flags) return;
+    mFlags = flags;
+    Rebuild();
+}
 
 // 0xa3e790: kept (counted), then told this node listens to it.
 void cGeometryNode::AddPart(cIGeometryBuilder *part)
@@ -367,15 +359,20 @@ void cGeometryNode::Rebuild()
     if (!mContainer.mPtr) return;
     cGeometryNode::BuildGeometry(mContainer.mPtr);
     cGeometryNode::ReleaseContainerIfKeyed();
-    nGZEvent::cNullEvent event{nGZEvent::NullEventVTable()};
-    NotifyListeners(kBuiltEvent, 0, &event);
-    *static_cast<const void *volatile *>(&event.mVTable) = nGZEvent::NullEventVTable();
-    AskListeners(kBuiltQuery, 0, &event);
+    {
+        rzface::cNullEvent built;
+        NotifyListeners(kBuiltEvent, 0, &built);
+    }
+    rzface::cNullEvent query;
+    AskListeners(kBuiltQuery, 0, &query);
 }
 
 uint8_t cGeometryNode::FindPart(uint32_t iid, void **out)
 {
-    return reinterpret_cast<cGeometryNodeObject *>(this)->AnyElementAccepts(iid, Word(out));
+    // The end is re-read after each part's call.
+    for (auto it = mParts.begin(); it != mParts.end(); ++it)
+        if (it->mPtr->QueryInterface(iid, out)) return 1;
+    return 0;
 }
 
 void cGeometryNode::AddListener(nGZEvent::cIAbstractBehavior *listener) { mListeners.push_back(listener); }
@@ -392,7 +389,13 @@ void cGeometryNode::RemoveListener(nGZEvent::cIAbstractBehavior *listener)
 
 void cGeometryNode::SetContainer(cIGeometryDataContainer *container)
 {
-    reinterpret_cast<cGeometryNodeObject *>(this)->ReplaceRefE0(container);
+    cIGeometryDataContainer *const old = mContainer.mPtr;
+    if (container != old) {
+        if (container) container->AddRef();
+        mContainer.mPtr = container;
+        if (old) old->Release();
+    }
+    mKey = {};
 }
 
 // 0xa42600: a null out answers false; otherwise the container (loaded or built), counted, then dropped from the node if it
@@ -422,7 +425,7 @@ void cGeometryNode::SetBounds(uint32_t count, cIGZUnknown *const *objects)
         // Slot 3 of what the caller hands (cIGeometryBoundsSource), not QueryInterface.
         static_cast<cIGeometryBoundsSource *>(objects[i])->Find(kIidBounds, reinterpret_cast<void **>(&mBounds[i].mPtr));
     }
-    mBoundsData = Word(mBounds.data());
+    PointBoundsDataAtList();
 }
 
 uint32_t cGeometryNode::GetBuildFlags() { return mFlags; }
@@ -430,8 +433,8 @@ uint32_t cGeometryNode::GetBuildFlags() { return mFlags; }
 // 0xa436a0: an iterator over the subset names (the map's end, then its first node).
 cGeometrySubsetRange *cGeometryNode::GetSubsetNames(cGeometrySubsetRange *out)
 {
-    cIGeometrySubsetIterator *const end = new cGeometrySubsetNameIterator(&mSubsets, mSubsets.end());
-    cIGeometrySubsetIterator *const begin = new cGeometrySubsetNameIterator(&mSubsets, mSubsets.begin());
+    cIGeometryNameIterator *const end = new cGeometrySubsetNameIterator(&mSubsets, mSubsets.end());
+    cIGeometryNameIterator *const begin = new cGeometrySubsetNameIterator(&mSubsets, mSubsets.begin());
     return FillRange(out, begin, end);
 }
 
@@ -459,21 +462,21 @@ cGeometrySubsetRange *cGeometryNode::GetSubsetParts(cGeometrySubsetRange *out, c
     return out;
 }
 
-uint32_t cGeometryNode::GetElementName(uint32_t index)
+const char *cGeometryNode::GetElementName(uint32_t index)
 {
-    return reinterpret_cast<cGeometryNodeObject *>(this)->Dispatch8OfElement(index);
+    return mElements[index].mName.mCell.GetText();
 }
 uint32_t cGeometryNode::GetElementNameHandle(uint32_t index)
 {
-    return reinterpret_cast<cGeometryNodeObject *>(this)->ElementWordAt38(index);
+    return mElements[index].mName.mCell.mValue;
 }
-uint32_t cGeometryNode::GetNameA(uint32_t index)
+const char *cGeometryNode::GetNameA(uint32_t index)
 {
-    return reinterpret_cast<cGeometryNodeObject *>(this)->Dispatch8OfWordAt10c(index);
+    return mNamesA[index].mCell.GetText();
 }
-uint32_t cGeometryNode::GetNameB(uint32_t index)
+const char *cGeometryNode::GetNameB(uint32_t index)
 {
-    return reinterpret_cast<cGeometryNodeObject *>(this)->Dispatch8OfWordAt118(index);
+    return mNamesB[index].mCell.GetText();
 }
 void *cGeometryNode::GetBoundsInfo() { return &mBoundsInfo; }
 
@@ -489,10 +492,11 @@ void cGeometryNode::EnsureContainer()
         cIGZPersistResourceManager *const manager = ResourceManager(holder);
         mContainer.Reset();
         // ORIGINAL-BUG: the resource manager is used without a null check.
-        manager->vf3(Word(&mKey), kIidContainer, Word(&mContainer.mPtr), 0, 0);
+        manager->GetResource(mKey, kIidContainer,
+                             reinterpret_cast<void **>(&mContainer.mPtr), 0, 0);
         holder.ReleaseObject();
     } else if (!mParts.empty()) {
-        cIGZCOM *const director = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+        cIGZCOM *const director = GZCOM();
         mContainer.Reset();
         director->GetClassObject(kContainerClass, kIidContainer, reinterpret_cast<void **>(&mContainer.mPtr));
         cGeometryNode::BuildParts(mContainer.mPtr);
@@ -512,15 +516,15 @@ bool cGeometryNode::CheckIntegritySetting() { return ReadBooleanSetting("geomChe
 bool cGeometryNode::ReadBooleanSetting(const char *name)
 {
     ScopedRef settings{nullptr};
-    if (cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsService, kIidSettings, &settings.mObject);
-    AnyBooleanValue value;
+    gz::AnyBoolean value{false};
     {
         GZServiceString key(name);
         // ORIGINAL-BUG: the settings service is used without a null check.
         static_cast<cIGZPropertySetString *>(settings.mObject)->GetPropertyValue(&key, &value);
     }
-    const bool check = value.mValue;
+    const bool check = value.mValue != 0;
     settings.ReleaseObject();
     return check;
 }
@@ -533,13 +537,13 @@ void cGeometryNode::BuildParts(cIGeometryDataContainer *container)
     for (auto it = mParts.begin(); it != mParts.end(); ++it) {
         // ORIGINAL-BUG: a null part is used without a check.
         it->mPtr->Build(container);
-        if (check) container->Slot55();
+        if (check) container->CheckDataIntegrity();
     }
 }
 
 // ---- cIGZPersistSerializableReferent --------------------------------------------------------------------------------
 
-// 0xa42bb0 (versions 1-12). The node, then the resource. From 7 a byte for the integrity flag; 11 skips 2 bytes, 6 three
+// 0xa42bb0 (versions 1-12). The node, then the resource. From 7 a byte for the visualize flag; 11 skips 2 bytes, 6 three
 // unused bools. Below 9 the parts are listed (each added, slot 32); below 4 a node without a kIidOldPart part gets a new
 // one. From 5 (8 always, 5-7 when the resource has a name and a segment) the container follows (counted reference, key
 // kept, checked when the setting says so), the node rebuilds and drops its parts; otherwise it just rebuilds.
@@ -550,8 +554,8 @@ void cGeometryNode::Read(ifaces::cIGZPersistReader *reader)
     const uint32_t version = info.mVersion;
     Node::Read(reader);
     cSGResource::Read(reader);
-    if (version > 6) mFlags |= reader->GetBool() ? kFlagCheckIntegrity : 0;
-    if (version == 11) RawSlot<23>(reader, 2u);
+    if (version > 6) mFlags |= reader->GetBool() ? kFlagVisualize : 0;
+    if (version == 11) reader->Skip(2);
     if (version == 6) {
         reader->GetBool();
         reader->GetBool();
@@ -560,7 +564,7 @@ void cGeometryNode::Read(ifaces::cIGZPersistReader *reader)
     if (version < 9) {
         for (uint32_t n = reader->GetUint32(); n != 0; --n) {
             cIGeometryBuilder *part = nullptr;
-            RawSlot<24>(reader, kIidPart, &part);
+            reader->ReadObject(kIidPart, reinterpret_cast<void **>(&part));
             AddPart(part);
             if (part) part->Release();
         }
@@ -568,7 +572,7 @@ void cGeometryNode::Read(ifaces::cIGZPersistReader *reader)
     if (version < 4) {
         cGeometryBuilderV *part = nullptr;
         if (!FindPart(kIidOldPart, reinterpret_cast<void **>(&part))) {
-            cIGZCOM *const director = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+            cIGZCOM *const director = GZCOM();
             if (cGeometryBuilderV *const old = part) {
                 part = nullptr;
                 static_cast<cIGeometryBuilder *>(old)->Release();
@@ -585,13 +589,13 @@ void cGeometryNode::Read(ifaces::cIGZPersistReader *reader)
         if (GetName() && *GetName() && GetSegment()) readContainer = true;
     }
     if (readContainer) {
-        if (version < 10) RawSlot<23>(reader, 0xcu);
+        if (version < 10) reader->Skip(0xc);
         mContainer.Reset();
         reader->GetObjectRef(kIidContainer, &mContainer.mPtr);
         cGZPersistResourceKey key;
         // ORIGINAL-BUG: the container is used without a null check.
         mKey = *mContainer.mPtr->GetResource()->CopyKeyTo(&key);
-        if (CheckIntegritySetting()) mContainer.mPtr->Slot55();
+        if (CheckIntegritySetting()) mContainer.mPtr->CheckDataIntegrity();
         Rebuild();
         ClearParts();
     } else {
@@ -604,7 +608,7 @@ cPersistTypeInfo cGeometryNode::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cGeometryNode");
-    info.mWord4 = kTypeId;
+    info.mTypeId = kTypeId;
     info.mVersion = kVersion;
     return info;
 }
@@ -627,7 +631,7 @@ void cGeometryNode::Write(ifaces::cIGZPersistWriter *writer)
 
     if (mKey.type == 0) {
         if (!mContainer.mPtr) {
-            cIGZCOM *const director = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+            cIGZCOM *const director = GZCOM();
             mContainer.Reset();
             director->GetClassObject(kContainerClass, kIidContainer, reinterpret_cast<void **>(&mContainer.mPtr));
             cGeometryNode::BuildParts(mContainer.mPtr);
@@ -645,11 +649,12 @@ void cGeometryNode::Write(ifaces::cIGZPersistWriter *writer)
         StringKeyParser::Result key{};
         {
             cPersistTypeInfo type = mContainer.mPtr->GetResource()->GetTypeInfo();
-            StringKeyParser::ParseKey(&key, name.c_str(), type.mWord4, nullptr);
+            StringKeyParser::ParseKey(&key, name.c_str(), type.mTypeId, nullptr);
             if (type.mName) type.mName->Release();
         }
         // ORIGINAL-BUG: the resource manager is used without a null check.
-        if (manager->vf11(Word(&key))) manager->vf10(Word(&key));
+        const auto &resourceKey = *reinterpret_cast<const cGZPersistResourceKey *>(&key);
+        if (manager->IsResourceCached(resourceKey)) manager->ForgetResource(resourceKey);
         cISGResource *const target = mContainer.mPtr->GetResource();
         cIGZUnknown *const segment = GetSegment();
         target->AssignAndSubmit(name.c_str(), segment);
@@ -659,7 +664,8 @@ void cGeometryNode::Write(ifaces::cIGZPersistWriter *writer)
         cIGZPersistResourceManager *const manager = ResourceManager(holder);
         mContainer.Reset();
         // ORIGINAL-BUG: the resource manager is used without a null check.
-        manager->vf3(Word(&mKey), kIidContainer, Word(&mContainer.mPtr), 0, 0);
+        manager->GetResource(mKey, kIidContainer,
+                             reinterpret_cast<void **>(&mContainer.mPtr), 0, 0);
         holder.ReleaseObject();
     }
 
@@ -669,7 +675,7 @@ void cGeometryNode::Write(ifaces::cIGZPersistWriter *writer)
     writer->WriteFlaggedObject(mContainer.mPtr);
 }
 
-uint32_t cGeometryNode::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cGeometryNode::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 uint32_t cGeometryNode::GetRefCount() { return this->Node::mRefCount & nGZEvent::behavior_mt::kCountMask; }
 
@@ -678,22 +684,20 @@ const void *cGeometryNode::GetRecord19() { return "5gn"; }
 
 // ---- cIGeometryRender -----------------------------------------------------------------------------------------------
 
-namespace {
-void *RenderFace(cGeometryNode *self) { return static_cast<cIGeometryRender *>(self); }
-} // namespace
-
 // IsSupported, Prepare and Render: cGeometryNodeRender.cpp.
 
-uint32_t *cGeometryNode::GetFlags() { return &mRenderInfo[0]; }
+uint32_t *cGeometryNode::GetFlags() { return &mRenderInfo.mElementCount; }
 
 uint32_t *cGeometryNode::GetDrawInfo(uint32_t index)
 {
-    return static_cast<uint32_t *>(reinterpret_cast<cGeometryNodeRenderSubobject *>(RenderFace(this))->ElementPointer(index));
+    return &mElements[index].mVertexCount;
 }
 
 void cGeometryNode::Begin(uint32_t index, cGeometryRenderContext *context, uint32_t first)
 {
-    reinterpret_cast<cGeometryNodeRenderSubobject *>(RenderFace(this))->ForwardElement(index, context, first);
+    const cGeometryNodeElement &element = mElements[index];
+    context->mDevice->DrawIndexedPrimitive(element.mPrimitiveType, element.mPrimitiveCount, static_cast<int32_t>(first), 0,
+                                           element.mVertexCount, element.mFirstIndex);
 }
 
 // ---- the adapters -------------------------------------------------------------------------------------------------
@@ -715,7 +719,7 @@ uint32_t __fastcall cGeometryNodeAdapters::Release(Self *self, void *)
 {
     [[msvc::forceinline_calls]] return self->cGeometryNode::Release();
 }
-void __fastcall cGeometryNodeAdapters::OnEvent(Self *self, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void __fastcall cGeometryNodeAdapters::OnEvent(Self *self, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     [[msvc::forceinline_calls]] self->cGeometryNode::OnEvent(type, arg1, data, arg3);
 }
@@ -810,6 +814,42 @@ void __fastcall cGeometryNodeAdapters::Write(void *face, void *, ifaces::cIGZPer
 uint32_t __fastcall cGeometryNodeAdapters::GetRefCount(void *face, void *)
 {
     [[msvc::forceinline_calls]] return FromFace(face, kResourceOffset)->cGeometryNode::GetRefCount();
+}
+void __fastcall cGeometryNodeAdapters::SetBuildFlags(Self *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cGeometryNode::SetBuildFlags(flags);
+}
+uint8_t __fastcall cGeometryNodeAdapters::FindPart(Self *self, void *, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cGeometryNode::FindPart(iid, out);
+}
+void __fastcall cGeometryNodeAdapters::SetContainer(Self *self, void *, cIGeometryDataContainer *container)
+{
+    [[msvc::forceinline_calls]] self->cGeometryNode::SetContainer(container);
+}
+const char *__fastcall cGeometryNodeAdapters::GetElementName(Self *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGeometryNode::GetElementName(index);
+}
+uint32_t __fastcall cGeometryNodeAdapters::GetElementNameHandle(Self *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGeometryNode::GetElementNameHandle(index);
+}
+const char *__fastcall cGeometryNodeAdapters::GetNameA(Self *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGeometryNode::GetNameA(index);
+}
+const char *__fastcall cGeometryNodeAdapters::GetNameB(Self *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGeometryNode::GetNameB(index);
+}
+uint32_t *__fastcall cGeometryNodeAdapters::GetDrawInfo(void *face, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return FromFace(face, kRenderOffset)->cGeometryNode::GetDrawInfo(index);
+}
+void __fastcall cGeometryNodeAdapters::Begin(void *face, void *, uint32_t index, cGeometryRenderContext *context, uint32_t first)
+{
+    [[msvc::forceinline_calls]] FromFace(face, kRenderOffset)->cGeometryNode::Begin(index, context, first);
 }
 
 } // namespace nGZSceneGraph

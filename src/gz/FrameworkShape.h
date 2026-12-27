@@ -17,6 +17,7 @@
 #include <list>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 
 // The framework in the standalone shape (docs/standalone-shape.md): gz::cGZFramework (lane ER, item F2,
@@ -106,7 +107,7 @@ public:
     virtual bool ShutdownLowPriorityServices();      // slot 44, 0x143133: ascending, stops at -2,999,999
     virtual bool ShutdownAppBandServices();          // slot 45, 0x142662
     virtual bool ShutdownHighPriorityServices();     // slot 46, 0x142ffb
-    virtual void Slot47();                           // slot 47, 0x140fe0 (a bare `ret`, folded)
+    virtual void ReservedVirtual();                  // slot 47, 0x140fe0: a bare `ret` (folded); its purpose is unknown
     virtual uint32_t MainLoop();                     // slot 48, 0x1435c2: the tick byte and the deferred quit, no app hook
 
     // Non-virtual members.
@@ -126,7 +127,7 @@ public:
     void SetCommandLine(const cRZCmdLine &commandLine);       // 0x143660 (ret 4): cRZCmdLine::operator= under the lock
     static void __cdecl CommitCommandLine(cIGZCmdLine *commandLine); // 0x1427a7: argument 0 = the program's path
 
-    // AbortiveQuit's exit (exit() by default; the tests record instead). Not hooked in game: see the status entry.
+    // AbortiveQuit's exit (exit() by default; the tests record instead).
     static void(__cdecl *sExit)(int code);
 
     // The game's globals the framework code reads and writes (g_Framework twice, g_App, g_ExitCode, g_AppForMsgHook).
@@ -143,35 +144,30 @@ public:
     std::list<FwRef> mTickList;                       // +0xbc
     std::list<FwRef> mTickRemoved;                    // +0xc4
     uint8_t mTickEnabled;                             // +0xcc
-    uint8_t padCD[3];
     uint32_t mIdleInterval;                           // +0xd0
     uint32_t mTickCounter;                            // +0xd4
     uint32_t mIdleCounter;                            // +0xd8
     uint8_t mInstall;                                 // +0xdc
-    uint8_t padDD[3];
     uint32_t mState;                                  // +0xe0 0..14
     uint8_t mServicesBusy, mLookupBusy, mIdleBusy, mTickBusy, mHooksBusy; // +0xe4..+0xe8
-    uint8_t padE9[3];
     int32_t mIdleNesting;                             // +0xec
     int32_t mTickNesting;                             // +0xf0
     cRZCriticalSection mLock;                         // +0xf4
     cRZCmdLine mCmdLine;                              // +0xfc
     uint8_t mDeferQuit;                               // +0x150
-    uint8_t pad151[3];
     void *mDebugStream;                               // +0x154
-    // The four references are released by the destructor's body, before the command line and the lock go (the
-    // original's order), so they sit in unions and are built and released by hand.
-    union { FwRef mStdOut; };                         // +0x158
-    union { FwRef mStdErr; };                         // +0x15c
-    union { FwRef mStdIn; };                          // +0x160
+    // The four references go before the command line and the lock (the original's order): members are destroyed in
+    // reverse, so they are released from +0x168 down to +0x158 first.
+    FwRef mStdOut;                                    // +0x158
+    FwRef mStdErr;                                    // +0x15c
+    FwRef mStdIn;                                     // +0x160
     int32_t mDebugLevel;                              // +0x164
-    union { FwRef mExceptionNotification; };          // +0x168
+    FwRef mExceptionNotification;                     // +0x168
     uint8_t mQuitPending;                             // +0x16c
-    uint8_t pad16D[3];
     uint32_t mQuitCode;                               // +0x170
     void *mHInstance;                                 // +0x174
     void *mMainHWND;                                  // +0x178
-    uint32_t pad17C;                                  // +0x17c
+    uint32_t mUnused;                                 // +0x17c
 };
 static_assert(sizeof(cGZFramework) == 0x180, "cGZFramework size");
 static_assert(offsetof(cGZFramework, mCOM) == 0x08, "cGZFramework layout");
@@ -217,7 +213,7 @@ struct cGZFrameworkAdapters {
     static uint8_t __fastcall IsTickEnabled(cIGZFrameWork *self, void *edx);                              // 0x142c23
     static void __fastcall ToggleTick(cIGZFrameWork *self, void *edx, uint32_t enabled);                  // 0x1438d7
     static void __fastcall Quit(cIGZFrameWork *self, void *edx, int32_t code);                            // 0x1431fc
-    static void __fastcall AbortiveQuit(cIGZFrameWork *self, void *edx, int32_t code);                    // 0x142270 (not hooked)
+    static void __fastcall AbortiveQuit(cIGZFrameWork *self, void *edx, int32_t code);                    // 0x142270
     static uint8_t __fastcall IsInstall(cIGZFrameWork *self, void *edx);                                  // 0x142c1c
     static void *__fastcall DefaultDebugStream(cIGZFrameWork *self, void *edx);                           // 0x142717
     static bool __fastcall SetDebugLevel(cIGZFrameWork *self, void *edx, int32_t level);                  // 0x143699
@@ -296,9 +292,9 @@ public:
     // or one without the cIGZMessage2 interface.
     bool DoMessage(void *message) override;
 
-    std::set<uint32_t> mMessageIds;                  // +0x184 0xcd, 0xce
+    MessageIdSet mMessageIds;                  // +0x184 0xcd, 0xce
     std::set<uint32_t> mManualServiceIds;            // +0x18c services the start/stop messages drive (not auto-started)
-    uint32_t pad194;                                 // +0x194
+    uint32_t mUnused;                                // +0x194
 };
 static_assert(sizeof(cCTGFramework) == 0x198, "cCTGFramework size");
 static_assert(offsetof(cCTGFramework, mMessageIds) == 0x184, "cCTGFramework layout: cIGZMessageTarget2 at +0x180");
@@ -321,3 +317,11 @@ struct cCTGFrameworkAdapters {
 };
 
 } // namespace gz
+
+// g_App and g_ExitCode (cGZFramework::kGlobalApp, kGlobalExitCode) as owned statics (game/owned.h).
+TS2_OWNED_STATIC(cIGZApp *, 10c9380);
+TS2_OWNED_STATIC(int32_t, 10c9384);
+// The application's cIGZApp face (held).
+inline cIGZApp *&GlobalApplication() { return ts2_rva_10c9380; }
+// The WM_QUIT code: what GZFrameWork_Run and GZFrameWork_Shutdown test.
+inline int32_t &GlobalExitCode() { return ts2_rva_10c9384; }

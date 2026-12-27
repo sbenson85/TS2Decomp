@@ -1,6 +1,6 @@
 #include "simantics/AutonomyHelpers.h"
 
-#include "game/game.h"
+#include "game/vtable.h"
 #include "app/AppInit.h"
 #include "ifaces/BconTable.h"
 #include "ifaces/KnownObjectSet.h"
@@ -15,28 +15,28 @@
 #include "rz/Singleton_20ddfb.h"
 #include "simantics/BconTable.h"
 #include "simantics/PrimPersonCommon.h"
+#include "world/WorldService.h"
 
 #include <map>
+
+// The factor table: 4 x 4 floats (row = first level, column = second level), and the byte that says it has been filled. The
+// cached service D is the world service's cell (world/WorldService.h).
+TS2_OWNED_STATIC(float, 10dac68)[4 * 4];
+TS2_OWNED_STATIC(uint8_t, 10dac5a);
+// Whether the action string has been shown.
+TS2_OWNED_STATIC(uint8_t, 10da96c);
 
 namespace {
 
 // Game option bit tested before anything else (0xb39490, __cdecl: the option mask has all the given bits).
 constexpr uint32_t kOptionDisableScoreFactor = 0x80;
 
-// The factor table: game global 0x10dac68, 4 x 4 floats (row = first level, column = second level), and the byte that says
-// it has been filled (0x10dac5a). The cached service D lives in 0x10cc45c.
-constexpr uint32_t kFactorTable = 0x10dac68;
-constexpr uint32_t kFactorTableReady = 0x10dac5a;
-constexpr uint32_t kCachedServiceD = 0x10cc45c;
 constexpr int kTableSide = 4;
 constexpr uint32_t kFactorBconInstance = 0x141;
 constexpr int32_t kFactorBconFirstEntry = 0x41;
 constexpr int kFactorBconEntriesPerRow = 3;
 constexpr int kFactorBconLastEntry = 0x4a;
 constexpr float kBconPercentDivisor = 100.0f;
-// The map the check-tree flags are remembered in (0x516e00): key as built there, value the tree's flags after preparation.
-constexpr uint32_t kTreeFlagCache = 0x10dac2c;
-constexpr uint32_t kActionStringShown = 0x10da96c;
 constexpr uint32_t kTreeFlagNoPreparation = 1; // header flag bit 0: the flags need no preparation for an owner
 constexpr uint32_t kServiceDIdFirst = 0x4a037ee3;
 constexpr uint32_t kServiceDIdSecond = 0x49ff7d6f;
@@ -45,12 +45,12 @@ constexpr uint32_t kServiceDIdSecond = 0x49ff7d6f;
 // the reference the acquiring local holds.
 ifaces::SimServiceD *GetCachedServiceD()
 {
-    void **const cached = GameAddress<void *>(kCachedServiceD);
+    void **const cached = &ts2_rva_10cc45c;
     if (*cached == nullptr) {
         ScopedRef ref{nullptr};
-        if (void *const service = GetServiceObject()) {
+        if (cIGZFrameWork *const service = RZFramework()) {
             using Acquire = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Acquire, 5>(service, kServiceDIdFirst, kServiceDIdSecond, &ref.mObject);
+            service->GetSystemService(kServiceDIdFirst, kServiceDIdSecond, &ref.mObject);
         }
         *cached = ref.mObject;
         ref.ReleaseObject();
@@ -61,9 +61,9 @@ ifaces::SimServiceD *GetCachedServiceD()
 // Fills the factor table: all ones, then rows 1..3 / columns 1..3 from the BCON table (entry / 100) when it exists.
 void InitialiseFactorTable()
 {
-    float *const table = GameAddress<float>(kFactorTable);
+    float *const table = ts2_rva_10dac68;
     for (int i = 0; i < kTableSide * kTableSide; ++i) table[i] = 1.0f;
-    *GameAddress<uint8_t>(kFactorTableReady) = 1;
+    ts2_rva_10dac5a = 1;
 
     PHeld constants;
     constants.mArmed = true;
@@ -86,12 +86,12 @@ void InitialiseFactorTable()
 
 void __cdecl SetActionStringShown(uint32_t shown)
 {
-    *GameAddress<uint8_t>(kActionStringShown) = static_cast<uint8_t>(shown);
+    ts2_rva_10da96c = static_cast<uint8_t>(shown);
 }
 
 uint8_t __cdecl WasActionStringShown()
 {
-    return *GameAddress<uint8_t>(kActionStringShown);
+    return ts2_rva_10da96c;
 }
 
 bool __stdcall InteractionTreeHasFlags(ifaces::cTSInteraction *interaction, uint32_t mask)
@@ -112,7 +112,7 @@ bool __stdcall InteractionTreeHasFlags(ifaces::cTSInteraction *interaction, uint
         if (static_cast<uint16_t>(treeId - 0x100) > 0xeff) upper |= identity;
         const uint64_t key = (static_cast<uint64_t>(upper) << 32) | static_cast<uint32_t>(signedId);
 
-        std::map<uint64_t, uint8_t> &known = *GameAddress<std::map<uint64_t, uint8_t>>(kTreeFlagCache);
+        TreeFlagCache &known = ts2_rva_10dac2c;
         auto found = known.find(key);
         if (found != known.end()) {
             flags = found->second;
@@ -131,16 +131,16 @@ float GetStackObjectScoreFactor(ifaces::cTSObject *stackObject)
 {
     if (static_cast<uint8_t>(appinit::HasOptionBits(kOptionDisableScoreFactor)) != 0) return 1.0f;
 
-    if (*GameAddress<uint8_t>(kFactorTableReady) == 0) InitialiseFactorTable();
+    if (ts2_rva_10dac5a == 0) InitialiseFactorTable();
 
     ifaces::KnownObjectSet *const known = GetCachedServiceD()->GetKnownObjects();
     uint8_t definitionKey[12];
     if (known->Contains(stackObject->GetDefinitionKey(definitionKey)) != 0) {
-        if (ifaces::SelectionLevels *const selection = As<ifaces::SimServiceA>(GetCachedSingleton())->GetSelection()) {
+        if (ifaces::SelectionLevels *const selection = As<ifaces::SimServiceA>(TSGlobals())->GetSelection()) {
             const int32_t first = selection->GetFirstLevel();
             const int32_t second = selection->GetSecondLevel();
             // (The levels index the table unchecked.)
-            return GameAddress<float>(kFactorTable)[second + first * kTableSide];
+            return ts2_rva_10dac68[second + first * kTableSide];
         }
     }
     return 1.0f;

@@ -5,12 +5,12 @@
 // per instantiation) and the record a missing event reads as. `Traits` supplies those:
 //
 //   struct Traits {
-//       static constexpr uint32_t kEventManagerCell = 0x...; // GetEventManager's cache
-//       static constexpr uint32_t kMissingAttribute = 0x...; // optional (else behavior_mt::gMissingRecord, owned)
+//       static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_<hex>; } // GetEventManager's cache
 //       static nGZEvent::cEventAttributeMap *Registry();     // the instantiation's registry (game code, by literal RVA)
 //   };
 //
-// A Traits whose missing record is an owned static (game/owned.h) names it instead of giving kMissingAttribute:
+// Both cells are owned statics (game/owned.h). A Traits whose instantiation has its own missing record names it too
+// (else behavior_mt::gMissingRecord, owned):
 //   static const nGZEvent::cEventAttribute &MissingAttributeRecord() { return ts2_rva_<hex>; }
 //
 // The behaviour: a count at +4 whose low 31 bits count references (atomically, RZAtomicAdd) and whose top bit says
@@ -99,13 +99,55 @@ struct ListenerRange {
     void Next() const { r.mCurrent->Next(); }
 };
 
+// The face an Iface's object answers with (QueryInterface outputs, the sender of a notification). For an Iface that only
+// derives virtually from its interface (nTSSG::cIObjectV: `public virtual cIObject`), `static_cast<Iface *>(this)` is
+// the Iface subobject's vbptr, not an interface: such an Iface names the interface as `VirtualFace`, and the game hands
+// that face out. Every other Iface is its own face.
+template <class I> struct FaceOf {
+    using type = I;
+};
+template <class I>
+    requires requires { typename I::VirtualFace; }
+struct FaceOf<I> {
+    using type = typename I::VirtualFace;
+};
+template <class I> using Face = typename FaceOf<I>::type;
+
 } // namespace behavior_mt
 
 template <class Iface, class Traits> class cAbstractBehaviorTypeMT : public Iface {
 public:
-    cAbstractBehaviorTypeMT() = default;
+    // User-provided, as the game's is (cIObjectV's 0x256da0): MSVC gives a virtual base whose functions a class with a
+    // user-provided constructor overrides a vtordisp, so on an Iface with virtual bases the complete object has them
+    // (cAbstractBehaviorTypeT<cIObjectV> 0x20, not 0x18). An Iface without virtual bases gets none either way. (A
+    // constructor constrained to such Ifaces does not count: MSVC decides on the template's declared constructor.)
+    cAbstractBehaviorTypeMT() {}
     cAbstractBehaviorTypeMT(const cAbstractBehaviorTypeMT &) = delete;
     cAbstractBehaviorTypeMT &operator=(const cAbstractBehaviorTypeMT &) = delete;
+
+    // The object as the connection manager knows it: the behaviour face. Named rather than an implicit `this` conversion
+    // because an Iface with a second cIGZUnknown base (the camera controllers' cGenericControllerV, which adds
+    // cIGZMessageTarget2) makes that conversion ambiguous; for every other Iface it is the same pointer.
+    cIGZUnknown *BehaviorFace() { return static_cast<cIAbstractBehavior *>(this); }
+
+    // shared_vf_148310: cIGZUnknown (1) and cIAbstractBehaviorType (0x3b253dc7) counted; 0xfb859324 uncounted.
+    // Layout note: the original body stores `this` (the behavior-face subobject at offset 0 of cAbstractBehaviorTypeMT
+    // when Iface inherits cIAbstractBehavior directly); BehaviorFace() returns that same subobject pointer while
+    // resolving the diamond-inheritance ambiguity for multi-interface Iface types.
+    bool QueryInterface(uint32_t riid, void **out) override
+    {
+        if (!out) return false;
+        if (riid == 1u || riid == 0x3b253dc7u) {
+            *out = BehaviorFace();
+            AddRef();
+            return true;
+        }
+        if (riid == 0xfb859324u) {
+            *out = BehaviorFace();
+            return true;
+        }
+        return false;
+    }
 
     // shared 0x146a20 (cRefMultiThreaded): the low 31 bits count, atomically.
     uint32_t AddRef() override
@@ -119,7 +161,10 @@ public:
     uint32_t Release() override
     {
         if ((mRefCount & behavior_mt::kCountMask) == 1) {
-            if (GetEventManager()) GetEventManager()->DisconnectAll(this);
+            if (GetEventManager()) GetEventManager()->DisconnectAll(BehaviorFace());
+            // An Iface without a virtual destructor (cIObjectV) is only used through cAbstractBehaviorTypeST, whose
+            // Release (and virtual destructor) replace this one; this body is instantiated but never reached there.
+#pragma warning(suppress : 5205)
             delete this;
             return 0;
         }
@@ -134,10 +179,10 @@ public:
     void NotifyListeners(uint32_t type, uint32_t arg1, void *data) override
     {
         if (static_cast<int32_t>(mRefCount) >= 0) return;
-        behavior_mt::ListenerRange range(GetEventManager(), this, type);
+        behavior_mt::ListenerRange range(GetEventManager(), BehaviorFace(), type);
         while (!range.AtEnd()) {
             cIAbstractBehavior *const listener = range.Listener();
-            listener->OnEvent(range.ListenerEvent(), arg1, data, reinterpret_cast<uintptr_t>(static_cast<cIGZUnknown *>(this)));
+            listener->OnEvent(range.ListenerEvent(), arg1, data, BehaviorFace());
             range.Next();
         }
     }
@@ -149,7 +194,7 @@ public:
         bool any = false;
         bool every = true;
         {
-            behavior_mt::ListenerRange range(GetEventManager(), this, type);
+            behavior_mt::ListenerRange range(GetEventManager(), BehaviorFace(), type);
             while (!range.AtEnd()) {
                 cIAbstractBehavior *const listener = range.Listener();
                 const bool yes = listener->OnQuery(range.ListenerEvent(), arg1, data);
@@ -161,25 +206,25 @@ public:
         return every && any;
     }
 
-    void SetAttribute(uint32_t, uint32_t, uint32_t) override {} // shared 0x377e0
+    void SetAttribute(uint32_t, uint32_t, const cAttributeValue *) override {} // shared 0x377e0
 
     void Connect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override
     {
-        GetEventManager()->Connect(this, event, target, targetEvent);
+        GetEventManager()->Connect(BehaviorFace(), event, target, targetEvent);
     }
 
     void Disconnect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override
     {
-        GetEventManager()->Disconnect(this, event, target, targetEvent);
+        GetEventManager()->Disconnect(BehaviorFace(), event, target, targetEvent);
     }
 
-    void GetAttribute(uint32_t, uint32_t, uint32_t) override {} // shared 0x377e0
+    void GetAttribute(cAttributeValue *, uint32_t, uint32_t) override {} // shared 0x377e0
 
     uint32_t IsActive() override { return mRefCount >> 31; } // shared 0x147cf0
 
     uint32_t GetEventCount() override { return static_cast<uint32_t>(Traits::Registry()->size()); }
 
-    // Every registered id, in order (the end iterator is made first).
+    // Every registered id, in order (the end iterator is made first). The main toolbar's copy: 0x61af58.
     cAttributeIDRange GetEventIds() override
     {
         behavior_mt::EventIdList *const ids = new behavior_mt::EventIdList;
@@ -199,21 +244,12 @@ public:
         if (found != Traits::Registry()->end()) return found->second;
         if constexpr (requires { Traits::MissingAttributeRecord(); })
             return Traits::MissingAttributeRecord();
-        else if constexpr (requires { Traits::kMissingAttribute; })
-            return *GameAddress<cEventAttribute>(Traits::kMissingAttribute);
         else
             return behavior_mt::gMissingRecord;
     }
 
-    // The instantiation's connection manager cell: the traits' owned static where they name one (EventManagerCell),
-    // else the game's cell at kEventManagerCell.
-    static cIConnectionManager *&CellOf()
-    {
-        if constexpr (requires { Traits::EventManagerCell(); })
-            return Traits::EventManagerCell();
-        else
-            return *GameAddress<cIConnectionManager *>(Traits::kEventManagerCell);
-    }
+    // The instantiation's connection manager cell: the traits' owned static.
+    static cIConnectionManager *&CellOf() { return Traits::EventManagerCell(); }
 
     // The connection manager, cached in the instantiation's cell once the event system service gave one.
     static cIConnectionManager *GetEventManager()
@@ -231,7 +267,7 @@ protected:
     // atomically when it differs).
     void SyncActive()
     {
-        const bool listened = GetEventManager()->HasConnectionsFrom(this);
+        const bool listened = GetEventManager()->HasConnectionsFrom(BehaviorFace());
         if (static_cast<uint8_t>(mRefCount >> 31) != static_cast<uint8_t>(listened))
             RZAtomicAdd(reinterpret_cast<volatile int32_t *>(&mRefCount), static_cast<int32_t>(behavior_mt::kActiveBit));
     }

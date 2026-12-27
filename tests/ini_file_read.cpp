@@ -4,12 +4,15 @@
 // (0x1ad83c is library code and is covered through GetString), DataDirectory 0xc75ff9 and PlugInDirectory
 // 0xc763f0.
 //
-// The object pairs: side A is built, read and destroyed by the original code, side B by ours; both carry the
-// original vtable, so the slots the read calls through it (Clear, load, ReadLine) are the game's on both sides.
-// Each side has its own sandboxed copy of the same ini text. File access goes through the harness sandbox.
+// The object pairs: side A is built, read and destroyed by the original code, side B by ours; each carries its own
+// side's table (the game's or ours, compared through tests/vt_pairs.cpp), so the slots the read calls through it
+// (Clear, load, ReadLine) are each side's own. Each side has its own sandboxed copy of the same ini text. File access
+// goes through the harness sandbox.
 #include "app/AppServices.h"
 #include "app/IniFile.h"
 #include "difftest.h"
+#include "wide_file_functions.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "rz/cRZFile.h"
@@ -60,16 +63,6 @@ bool WriteFileBytes(const std::wstring &path, const std::string &text)
     return ok;
 }
 
-// The game fills these globals with its wide file functions at start-up (as on NT); the sandbox provides the
-// same functions, so the original's file code runs against the sandbox.
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
-void InstallWideFunctions(difftest::Context &ctx)
-{
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = difftest::SandboxFunction(kWideNames[i]);
-}
-
 // A cRZString with a given text (original vtable), destroyed at the end of scope.
 struct Str {
     alignas(cRZString) unsigned char raw[sizeof(cRZString)];
@@ -87,7 +80,7 @@ struct Str {
 
 bool SameString(const cRZString &a, const cRZString &b)
 {
-    return a.mVTable == b.mVTable && a.mString == b.mString && a.mString.capacity() == b.mString.capacity() && a.mRefCount == b.mRefCount;
+    return vtpair::Same(a.mVTable, b.mVTable) && a.mString == b.mString && a.mString.capacity() == b.mString.capacity() && a.mRefCount == b.mRefCount;
 }
 
 std::string Describe(const cRZString &s)
@@ -207,24 +200,25 @@ bool SameFile(const cRZFile &a, const cRZFile &b)
            (a.mHandle == INVALID_HANDLE_VALUE) == (b.mHandle == INVALID_HANDLE_VALUE);
 }
 
-uint32_t TreeSize(const uint8_t *header)
+template <class Table> uint32_t TreeSize(const Table &table)
 {
-    uint32_t size;
-    std::memcpy(&size, header + 4, sizeof(size));
-    return size;
+    return static_cast<uint32_t>(table.size());
 }
 
 bool SameIni(const cRZIniFile &a, const cRZIniFile &b)
 {
-    return a.mVTable == b.mVTable && a.mPath.mString.size() == b.mPath.mString.size() && a.mPath.mString.capacity() == b.mPath.mString.capacity() && a.mPath.mRefCount == b.mPath.mRefCount &&
-           a.mPath.mVTable == b.mPath.mVTable && a.mEnabled == b.mEnabled && a.mLoaded == b.mLoaded && TreeSize(a.mEntries) == TreeSize(b.mEntries) &&
-           TreeSize(a.mSecondTable) == TreeSize(b.mSecondTable) && (a.mFile == nullptr) == (b.mFile == nullptr);
+    return vtpair::Same(vtpair::WordAt(&a), vtpair::WordAt(&b)) && a.mPath.mString.size() == b.mPath.mString.size() &&
+           a.mPath.mString.capacity() == b.mPath.mString.capacity() && a.mPath.mRefCount == b.mPath.mRefCount &&
+           vtpair::Same(a.mPath.mVTable, b.mPath.mVTable) && a.mEnabled == b.mEnabled && a.mLoaded == b.mLoaded &&
+           TreeSize(a.mSections) == TreeSize(b.mSections) && TreeSize(a.mNames) == TreeSize(b.mNames) &&
+           (a.mFile == nullptr) == (b.mFile == nullptr);
 }
 
 std::string Describe(const cRZIniFile &p)
 {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "path '%s' enabled %d loaded %d tables %u/%u", p.mPath.mString.c_str(), p.mEnabled, p.mLoaded, TreeSize(p.mEntries), TreeSize(p.mSecondTable));
+    std::snprintf(buf, sizeof(buf), "path '%s' enabled %d loaded %d tables %u/%u", p.mPath.mString.c_str(), p.mEnabled,
+                  p.mLoaded, TreeSize(p.mSections), TreeSize(p.mNames));
     return buf;
 }
 
@@ -233,7 +227,7 @@ std::string Describe(const cRZIniFile &p)
 // Constructor, GetString and the destructors, as random sequences on a pair of objects (A: original code, B: ours).
 DIFF_TEST(IniFile_IniFileRead, kGetString)
 {
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     auto construct = ctx.Original<ConstructFn>(kConstruct);
     auto destruct = ctx.Original<DestructFn>(kDestruct);
     auto deleting = ctx.Original<DeletingFn>(kDeleting);
@@ -259,7 +253,7 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
         void *ra = construct(a, pathA.I());
         void *rb = nullptr;
         try {
-            rb = b->Construct(*pathB.I());
+            rb = ::new (rawB) cRZIniFile(*pathB.I());
         } catch (const std::exception &e) {
             ctx.Fail("Construct threw: %s", e.what());
             return;
@@ -268,7 +262,7 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
         if (ra != a || rb != b) ctx.Fail("Construct returns %p/%p (this %p/%p)", ra, rb, static_cast<void *>(a), static_cast<void *>(b));
         if (!SameIni(*a, *b) || std::memcmp(rawA + 0x26, rawB + 0x26, 2) != 0 || std::memcmp(rawA + 0x3c, rawB + 0x3c, 4) != 0)
             ctx.Fail("Construct: state differs: %s | %s", Describe(*a).c_str(), Describe(*b).c_str());
-        if (!SameFile(*static_cast<cRZFile *>(a->mFile), *static_cast<cRZFile *>(b->mFile))) ctx.Fail("Construct: file differs");
+        if (!SameFile(*reinterpret_cast<cRZFile *>(a->mFile), *reinterpret_cast<cRZFile *>(b->mFile))) ctx.Fail("Construct: file differs");
 
         bool enabled = rng() & 1;
         if (!enabled) {
@@ -282,14 +276,14 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
             std::string previous = rng() % 2 ? "" : "previous value long enough to be on the heap for sure";
             Str sA(section), sB(section), kA(key), kB(key), outA(previous), outB(previous);
             bool resA = getString(a, sA.I(), kA.I(), outA.S().AsInterface());
-            bool resB = b->GetString(*sB.I(), *kB.I(), outB.S().AsInterface());
+            bool resB = b->cRZIniFile::GetString(*sB.I(), *kB.I(), outB.S().AsInterface());
             ++ctx.cases;
             if (resA) ++found;
             if (resA != resB) ctx.Fail("GetString(\"%s\", \"%s\"): returns %d vs %d", section.c_str(), key.c_str(), resA, resB);
             if (!SameString(outA.S(), outB.S())) ctx.Fail("GetString(\"%s\", \"%s\"): out %s | %s", section.c_str(), key.c_str(), Describe(outA.S()).c_str(), Describe(outB.S()).c_str());
             if (!SameString(sA.S(), sB.S()) || !SameString(kA.S(), kB.S())) ctx.Fail("GetString(\"%s\", \"%s\"): arguments changed", section.c_str(), key.c_str());
             if (!SameIni(*a, *b)) ctx.Fail("GetString(\"%s\", \"%s\"): state differs: %s | %s", section.c_str(), key.c_str(), Describe(*a).c_str(), Describe(*b).c_str());
-            if (!SameFile(*static_cast<cRZFile *>(a->mFile), *static_cast<cRZFile *>(b->mFile))) ctx.Fail("GetString(\"%s\", \"%s\"): file state differs", section.c_str(), key.c_str());
+            if (!SameFile(*reinterpret_cast<cRZFile *>(a->mFile), *reinterpret_cast<cRZFile *>(b->mFile))) ctx.Fail("GetString(\"%s\", \"%s\"): file state differs", section.c_str(), key.c_str());
             if (resA) ++hits;
         }
 
@@ -301,7 +295,7 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
         int how = static_cast<int>(rng() % 3);
         if (how == 0) {
             destruct(a);
-            b->Destruct();
+            b->cRZIniFile::~cRZIniFile();
         } else {
             // The deleting destructors free the 0x40 bytes: give them heap blocks.
             auto *ha = static_cast<unsigned char *>(::operator new(kObjectBytes));
@@ -315,7 +309,7 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
             recA.Stop();
             bool liveA = !recA.Freed(ha);
             difftest::FreeRecorder recB;
-            void *db = reinterpret_cast<cRZIniFile *>(hb)->DeletingDestructor(how == 1 ? 1u : 0u);
+            void *db = cRZIniFileAdapters::DeletingDestructor(reinterpret_cast<cRZIniFile *>(hb), nullptr, how == 1 ? 1u : 0u);
             recB.Stop();
             bool liveB = !recB.Freed(hb);
             if (liveA != liveB || liveA != (how != 1)) ctx.Fail("deleting destructor (flags %u): block live %d/%d", how == 1 ? 1u : 0u, liveA, liveB);
@@ -335,6 +329,73 @@ DIFF_TEST(IniFile_IniFileRead, kGetString)
     }
     if (found < 100) ctx.Fail("only %d successful lookups", found);
     (void)hits;
+    if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
+}
+
+// The other two constructors, 0x9c5df3 (no path: a new unnamed file) and 0x9c5d85 (on a given file, or a new one
+// when it is null), each followed by the destructor. Both sides start from the same filler; the given files are
+// built by each side's cRZFile constructor on the same sandbox path and may carry extra references. Compared after
+// construction: the object (table, path, flags, tables, the padding and the mode byte at 0x3c), whether the held file
+// is the given one, the file's state; after the destructor the file's count and open state.
+DIFF_TEST(IniFile_OtherConstructors, 0x9c5df3)
+{
+    using FileConstructFn = void *(__thiscall *)(void *, void *);
+    using FileFromPathFn = void *(__thiscall *)(void *, const cIGZString *);
+    const testhelp::ScopedWideFileFunctions wideFiles;
+    auto defaultConstruct = ctx.Original<DestructFn>(0x9c5df3);
+    auto fileConstruct = ctx.Original<FileConstructFn>(0x9c5d85);
+    auto destruct = ctx.Original<DestructFn>(kDestruct);
+    auto fileFromPath = ctx.Original<FileFromPathFn>(0x1c0c07);
+    std::mt19937 rng(0x9c5d85);
+    for (int i = 0; i < 900; ++i) {
+        const int mode = static_cast<int>(rng() % 3); // 0 default, 1 null file, 2 a given file
+        const unsigned extraRefs = rng() % 3;
+        unsigned char rawA[kObjectBytes], rawB[kObjectBytes];
+        for (size_t k = 0; k < kObjectBytes; ++k) rawA[k] = rawB[k] = static_cast<unsigned char>(rng());
+        auto *a = reinterpret_cast<cRZIniFile *>(rawA);
+        auto *b = reinterpret_cast<cRZIniFile *>(rawB);
+        void *givenA = nullptr, *givenB = nullptr;
+        if (mode == 2) {
+            Str pathA(SandboxFile('A', 1)), pathB(SandboxFile('B', 1));
+            givenA = fileFromPath(::operator new(sizeof(cRZFile)), pathA.I());
+            givenB = ::new (::operator new(sizeof(cRZFile))) cRZFile(*pathB.I());
+            for (unsigned r = 0; r < extraRefs; ++r) {
+                VirtualSlot<UintThiscall0>(givenA, 1)(givenA);
+                VirtualSlot<UintThiscall0>(givenB, 1)(givenB);
+            }
+        }
+        void *ra, *rb;
+        if (mode == 0) {
+            defaultConstruct(a);
+            ra = a;
+            rb = ::new (rawB) cRZIniFile();
+        } else {
+            ra = fileConstruct(a, givenA);
+            rb = ::new (rawB) cRZIniFile(reinterpret_cast<cIGZFile *>(givenB));
+        }
+        ++ctx.cases;
+        if ((mode != 0 && ra != a) || rb != b) ctx.Fail("mode %d: returns %p/%p (this %p/%p)", mode, ra, rb, static_cast<void *>(a), static_cast<void *>(b));
+        if (!SameIni(*a, *b) || std::memcmp(rawA + 0x26, rawB + 0x26, 2) != 0 || std::memcmp(rawA + 0x3c, rawB + 0x3c, 4) != 0)
+            ctx.Fail("mode %d: state differs: %s | %s", mode, Describe(*a).c_str(), Describe(*b).c_str());
+        void *fileA = a->mFile, *fileB = b->mFile;
+        if ((fileA == givenA) != (fileB == givenB) || (mode == 2 && fileB != givenB)) ctx.Fail("mode %d: held file differs", mode);
+        if (!SameFile(*static_cast<cRZFile *>(fileA), *static_cast<cRZFile *>(fileB))) ctx.Fail("mode %d: file differs", mode);
+
+        // The destructor releases the file: hold one more reference on each side to watch it.
+        VirtualSlot<UintThiscall0>(fileA, 1)(fileA);
+        VirtualSlot<UintThiscall0>(fileB, 1)(fileB);
+        destruct(a);
+        b->cRZIniFile::~cRZIniFile();
+        ++ctx.cases;
+        auto *fa = static_cast<cRZFile *>(fileA);
+        auto *fb = static_cast<cRZFile *>(fileB);
+        if (fa->mRefCount != fb->mRefCount || fa->mOpen != fb->mOpen) ctx.Fail("mode %d: destructor: file refs %u/%u open %d/%d", mode, fa->mRefCount, fb->mRefCount, fa->mOpen, fb->mOpen);
+        if (std::memcmp(rawA + 0x38, rawB + 0x38, 4) != 0) ctx.Fail("mode %d: destructor: file pointer left", mode);
+        for (unsigned r = 0; r < (mode == 2 ? extraRefs : 0u) + 1; ++r) {
+            VirtualSlot<UintThiscall0>(fileA, 2)(fileA);
+            VirtualSlot<UintThiscall0>(fileB, 2)(fileB);
+        }
+    }
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }
 
@@ -410,7 +471,7 @@ bool SameFs(FileSystemObject &a, FileSystemObject &b)
 
 void DirectoryTest(difftest::Context &ctx, uint32_t rva, bool plugIn)
 {
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     auto original = ctx.Original<DirectoryFn>(rva);
     for (int slot = 0; slot < 23; ++slot) gFaceVTable[slot] = nullptr;
     gFaceVTable[4] = reinterpret_cast<void *>(&FakeAppDirectory);

@@ -26,19 +26,22 @@ static_assert(offsetof(cMaterialDefinition, mTextures) == 0x44, "textures");
 
 namespace {
 
-// Its slot 24 (thiscall (out, id), ret 8): the texture's record, 8 bytes written to out; returns the record. The first
-// word is the texture's name text.
-__forceinline const uint32_t *TextureRecord(void *manager, uint32_t *out, uint32_t id)
+// The texture manager's record of a texture (8 bytes): the name's text first.
+struct TextureRecordOut {
+    const char *mName;
+    uint32_t mUnidentified04; // UNKNOWN: nothing in the repo reads or writes it
+};
+static_assert(sizeof(TextureRecordOut) == 8, "TextureRecordOut size");
+
+// Its slot 24 (thiscall (out, id), ret 8): the texture's record written to out; returns the record.
+__forceinline const TextureRecordOut *TextureRecord(void *manager, TextureRecordOut *out, uint32_t id)
 {
-    using Fn = const uint32_t *(__thiscall *)(void *, uint32_t *, uint32_t);
+    using Fn = const TextureRecordOut *(__thiscall *)(void *, TextureRecordOut *, uint32_t);
     return (*static_cast<Fn **>(manager))[24](manager, out, id);
 }
 
-// A cell's text (Dispatch8, 0xaeb800: the string pool's slot 8).
-__forceinline const char *TextOf(const OwnedCell &cell)
-{
-    return reinterpret_cast<const char *>(Dispatch8(const_cast<OwnedCell *>(&cell)));
-}
+// A cell's text (ServiceCell::GetText, 0xaeb800: the string pool's slot 8).
+__forceinline const char *TextOf(const OwnedCell &cell) { return cell.cell.GetText(); }
 
 __forceinline const OwnedCell &KeyOf(const OwnedCell &cell) { return cell; }
 __forceinline const OwnedCell &KeyOf(const MaterialProperty &entry) { return entry.mName; }
@@ -53,10 +56,10 @@ struct TextLess {
 };
 
 // `target` set to the cell of `name` opened with `open` (a temporary cell, closed after the assignment).
-template <ServiceCell *(*Open)(ServiceCell *, uint32_t)> __forceinline void AssignCell(OwnedCell &target, const char *name)
+template <ServiceCell *(*Open)(ServiceCell *, const char *)> __forceinline void AssignCell(OwnedCell &target, const char *name)
 {
     ServiceCell temp;
-    Open(&temp, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name)));
+    Open(&temp, name);
     target.cell.Assign(&temp.mValue);
     temp.Close();
 }
@@ -101,9 +104,9 @@ void NormaliseOldVectorText(std::string &value)
 
 // ---- 0xae88d0 ----
 
-ServiceCell *OpenNameCellCaseSensitive(ServiceCell *cell, uint32_t name)
+ServiceCell *OpenNameCellCaseSensitive(ServiceCell *cell, const char *name)
 {
-    if (name != 0)
+    if (name)
         cell->Open(name, 1);
     else
         cell->mValue = 0xffffffffu;
@@ -199,8 +202,8 @@ void cMaterialDefinition::Read(ifaces::cIGZPersistReader *reader)
         if (info.mVersion < 11) NormaliseOldVectorText(value.value.mString);
         OwnedCell valueCell;
         OwnedCell nameCell;
-        OpenNameCellCaseSensitive(&valueCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value.Text())));
-        OpenNameCellCaseSensitive(&nameCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name.Text())));
+        OpenNameCellCaseSensitive(&valueCell.cell, value.Text());
+        OpenNameCellCaseSensitive(&nameCell.cell, name.Text());
         mProperties[i].mName = nameCell;
         mProperties[i].mValue = valueCell;
     }
@@ -229,7 +232,7 @@ cPersistTypeInfo cMaterialDefinition::GetTypeInfo()
 cPersistTypeInfo *__fastcall cMaterialDefinition::GetTypeInfoAt(void *, void *, cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cMaterialDefinition");
-    out->mWord4 = kClassId;
+    out->mTypeId = kClassId;
     out->mVersion = kVersion;
     return out;
 }
@@ -243,20 +246,20 @@ void cMaterialDefinition::Write(ifaces::cIGZPersistWriter *writer)
     writer->WriteTypeInfo(&info);
     if (info.mName) info.mName->Release();
     cSGResource::WriteResource(writer);
-    writer->WriteRZCharStr(const_cast<char *>(TextOf(mName)));
-    writer->WriteRZCharStr(const_cast<char *>(TextOf(mType)));
+    writer->WriteRZCharStr(TextOf(mName));
+    writer->WriteRZCharStr(TextOf(mType));
     writer->SetUint32(static_cast<uint32_t>(mProperties.size()));
     for (const MaterialProperty &property : mProperties) {
-        writer->WriteRZCharStr(const_cast<char *>(TextOf(property.mName)));
+        writer->WriteRZCharStr(TextOf(property.mName));
         nTSSG::SGLocalString text;
         ResolveGroupText(&text.value, TextOf(property.mValue), 0);
-        writer->WriteRZCharStr(const_cast<char *>(text.Text()));
+        writer->WriteRZCharStr(text.Text());
     }
     writer->SetUint32(static_cast<uint32_t>(mTextures.size()));
-    for (const MaterialTexture &texture : mTextures) writer->WriteRZCharStr(const_cast<char *>(TextOf(texture.mName)));
+    for (const MaterialTexture &texture : mTextures) writer->WriteRZCharStr(TextOf(texture.mName));
 }
 
-uint32_t cMaterialDefinition::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cMaterialDefinition::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 const void *cMaterialDefinition::GetRecord18() { return "_txmt"; }
 const void *cMaterialDefinition::GetRecord19() { return "5tm"; }
@@ -295,8 +298,8 @@ void cMaterialDefinition::SetProperty(const char *name, const char *value)
     const MaterialProperty pair = [&] {
         OwnedCell valueCell;
         OwnedCell nameCell;
-        OpenNameCellCaseSensitive(&valueCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value)));
-        OpenNameCellCaseSensitive(&nameCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name)));
+        OpenNameCellCaseSensitive(&valueCell.cell, value);
+        OpenNameCellCaseSensitive(&nameCell.cell, name);
         return MaterialProperty{nameCell, valueCell};
     }();
     const auto range = std::equal_range(mProperties.begin(), mProperties.end(), pair.mName, TextLess{});
@@ -346,8 +349,8 @@ bool cMaterialDefinition::MergeVectorProperties()
                 if (!existing) {
                     OwnedCell valueCell;
                     OwnedCell nameCell;
-                    OpenNameCellCaseSensitive(&valueCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(merged.c_str())));
-                    OpenNameCellCaseSensitive(&nameCell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(base.c_str())));
+                    OpenNameCellCaseSensitive(&valueCell.cell, merged.c_str());
+                    OpenNameCellCaseSensitive(&nameCell.cell, base.c_str());
                     mProperties[index].mName = nameCell;
                     mProperties[index].mValue = valueCell;
                     mProperties.erase(mProperties.begin() + index + 1, mProperties.begin() + index + run);
@@ -368,10 +371,10 @@ void cMaterialDefinition::AddTextureById(uint32_t id)
     MaterialTexture entry;
     {
         void *const manager = TextureManager();
-        uint32_t record[2];
-        const uint32_t *const found = TextureRecord(manager, record, id);
+        TextureRecordOut record;
+        const TextureRecordOut *const found = TextureRecord(manager, &record, id);
         ServiceCell temp;
-        OpenNameCell(&temp, found[0]);
+        OpenNameCell(&temp, found->mName);
         entry.mName.cell.Assign(&temp.mValue);
         temp.Close();
     }
@@ -457,7 +460,7 @@ MaterialPropertyText *cMaterialDefinition::GetProperty(MaterialPropertyText *out
 const char *cMaterialDefinition::FindProperty(const char *name)
 {
     OwnedCell cell;
-    OpenNameCellCaseSensitive(&cell.cell, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(name)));
+    OpenNameCellCaseSensitive(&cell.cell, name);
     const auto range = std::equal_range(mProperties.begin(), mProperties.end(), cell, TextLess{});
     return range.first != range.second ? TextOf(range.first->mValue) : nullptr;
 }

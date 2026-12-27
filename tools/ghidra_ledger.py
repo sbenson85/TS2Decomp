@@ -9,9 +9,11 @@ Ghidra analysis), db/status, verification, original_calls and library matches (h
 Facts enter the ledger only through `annotate`: each fact is an entry (one JSON line, the format the file already has) plus
 `lane` (who recorded it) and `tentative` (true when it is a guess; absent when confirmed). An entry replaces the line with the
 same key, or is appended; field additions to an existing structure merge into its entry field by field. Every annotate is also
-kept as an operation in the pseudo-file "_ops.jsonl" ({"lane","file","entry"}); `export --lane L` replays lane L's operations
-on the checkout's own db/ files, so a branch carries exactly its own change, and a restart replays operations that db/ does not
-contain yet. Replaying an operation twice changes nothing.
+kept as an operation in the pseudo-file "_ops.jsonl" ({"lane","run","file","entry"}; run: the branch of the checkout that ran
+annotate, so one lane run's operations are told apart from an earlier lane's with the same name). `export --lane L` replays
+the operations lane L recorded in this checkout's run on the checkout's own db/ files, so a branch carries exactly its own
+change (export_ops), and a restart replays operations that db/ does not contain yet (pending). Neither replays an operation
+that a later one decides again (supersede). Replaying an operation twice changes nothing.
 """
 import json
 import re
@@ -20,12 +22,14 @@ from pathlib import Path
 OPS = "_ops.jsonl"
 HAND_FILES = ("annotations.jsonl", "methods/")
 # Overlay sections annotate can record, and the db/annotations.jsonl kinds that go with them.
-KINDS = ("struct", "fields", "union", "enum", "function", "name", "local", "global", "equate", "callsite", "flags")
+KINDS = ("struct", "fields", "union", "enum", "function", "name", "local", "global", "equate", "callsite", "flags",
+         "calltarget", "callnote")
 REJECTED = ("comments", "inline", "classes", "impls", "compiled", "members", "missed", "resized")
 REQUIRED = {"struct": ("name", "size", "fields"), "fields": ("name", "fields"), "union": ("name", "fields"),
             "enum": ("name", "values"), "function": ("rva", "name", "cc", "ret", "params"), "name": ("rva", "name"),
             "local": ("rva", "type", "name"), "global": ("rva",), "equate": ("rva", "value"),
-            "callsite": ("rva", "cc", "ret", "params"), "flags": ("rva",)}
+            "callsite": ("rva", "cc", "ret", "params"), "flags": ("rva",),
+            "calltarget": ("rva", "target"), "callnote": ("rva", "targets")}
 ONE_OF = {"local": ("offset", "at", "var"), "equate": ("name", "enum"), "flags": ("noreturn", "thunk_of", "call_fixup")}
 LAYOUT_KINDS = ("struct", "fields", "union", "enum")
 METHOD_REQUIRED = ("iface", "name", "slot", "ret", "params")
@@ -166,6 +170,19 @@ def upsert(files, file, rec):
     return changed
 
 
+def same_fact(old, new):
+    """Whether two entries say the same thing: only who recorded them and the source note differ (lane 261112f: an
+    annotate of the same names took them over from the lane that wrote them, with a different source)."""
+    def norm(r):
+        out = {k: v for k, v in r.items() if k not in ("lane", "source", "tentative")}
+        out["tentative"] = bool(r.get("tentative"))
+        if isinstance(r.get("fields"), list):
+            out["fields"] = [dict({k: v for k, v in f.items() if k not in ("lane", "tentative")}, tentative=bool(f.get("tentative")))
+                             if isinstance(f, dict) else f for f in r["fields"]]
+        return out
+    return norm(old) == norm(new)
+
+
 def find_existing(files, file, rec):
     """The entry rec would replace (same key, not merely the same structure), or None."""
     want = key(file, rec)
@@ -188,9 +205,85 @@ def safe_key(file, rec):
         return None
 
 
-def add_op(files, lane, file, rec):
-    """Appends an operation to _ops.jsonl."""
-    files[OPS] = files.get(OPS, "") + json.dumps({"lane": lane, "file": file, "entry": rec}) + "\n"
+def add_op(files, lane, file, rec, run=None):
+    """Appends an operation to _ops.jsonl (run: the lane run that recorded it, see export_ops)."""
+    op = {"lane": lane, "file": file, "entry": rec}
+    if run:
+        op["run"] = run
+    files[OPS] = files.get(OPS, "") + json.dumps(op) + "\n"
+
+
+class _Keyed:
+    """upsert without re-parsing: find_existing and upsert parse the whole file per entry, so thousands of entries
+    (tools/calltargets.py's) into the 12,000-line annotations.jsonl took over 15 minutes to record and as long to
+    export. Entries keyed by rva or name go through one index per file instead (the first line with the key, as
+    upsert does); layouts (struct/fields merge), deletes and renames flush first and take their own paths."""
+
+    def __init__(self, files):
+        self.files, self.tables, self.dirty = files, {}, set()
+
+    def table(self, file):
+        if file not in self.tables:
+            lines, index = lines_of(self.files.get(file, "")), {}
+            for i, line in enumerate(lines):
+                k = safe_key(file, json.loads(line)) if line.strip() else None
+                if k is not None and k[0] != "layout":
+                    index.setdefault(k, i)
+            self.tables[file] = (lines, index)
+        return self.tables[file]
+
+    def get(self, file, want):
+        lines, index = self.table(file)
+        return json.loads(lines[index[want]]) if want in index else None
+
+    def put(self, file, want, rec):
+        lines, index = self.table(file)
+        if want in index:
+            lines[index[want]] = dumps(rec)
+        else:
+            index[want] = len(lines)
+            lines.append(dumps(rec))
+        self.dirty.add(file)
+
+    def flush(self, file=None):
+        for f in ([file] if file is not None else list(self.tables)):
+            if f in self.tables:
+                lines = self.tables.pop(f)[0]
+                if f in self.dirty:
+                    self.files[f] = "\n".join(lines) + "\n"
+                    self.dirty.discard(f)
+
+
+def record(files, entries, lane, run=None):
+    """What `annotate --apply` records: each entry upserted, with its operation. (replaced, unchanged): {id(rec): the
+    entry it replaces, when the fact differs}, {id(rec)} of entries that say what the ledger already says (only lane or
+    source differ: not recorded, the line stays its lane's)."""
+    replaced, unchanged = {}, set()
+    keyed, op_lines = _Keyed(files), []
+    for file, rec in entries:
+        want = key(file, rec)
+        if want[0] == "layout":
+            keyed.flush(file)
+            old = find_existing(files, file, rec)
+        else:
+            old = keyed.get(file, want)
+        if old is not None and rec.get("kind") != "fields":
+            if same_fact(old, rec):
+                unchanged.add(id(rec))
+                continue
+            if {k: v for k, v in old.items() if k not in ("lane", "tentative", "source")} != \
+                    {k: v for k, v in rec.items() if k not in ("lane", "tentative", "source")}:
+                replaced[id(rec)] = old
+        if want[0] == "layout":
+            upsert(files, file, json.loads(json.dumps(rec)))
+        else:
+            keyed.put(file, want, rec)
+        op = {"lane": lane, "file": file, "entry": rec} | ({"run": run} if run else {})
+        op_lines.append(json.dumps(op) + "\n")
+    keyed.flush()
+    if op_lines:
+        files[OPS] = files.get(OPS, "") + "".join(op_lines)
+    return replaced, unchanged
 
 
 def ops(files):
@@ -201,7 +294,13 @@ def replay(files, operations):
     """Applies recorded operations to files, in order. Replaying the same operations on the result changes nothing.
     Operations: {"entry"} upserts it; {"delete": key} removes the entries with that key; {"delete_field": {"name", "off"}}
     removes one field of a structure; {"rename_type": [old, new]} renames a structure, union or enum and every use of it."""
+    keyed = _Keyed(files)
     for op in operations:
+        want = safe_key(op["file"], op["entry"]) if "entry" in op else None
+        if want is not None and want[0] != "layout":
+            keyed.put(op["file"], want, json.loads(json.dumps(op["entry"])))
+            continue
+        keyed.flush()
         if "entry" in op:
             upsert(files, op["file"], json.loads(json.dumps(op["entry"])))
         elif "delete" in op:
@@ -210,6 +309,7 @@ def replay(files, operations):
             delete_field(files, op["file"], op["delete_field"]["name"], op["delete_field"]["off"])
         elif "rename_type" in op:
             rename_type(files, *op["rename_type"])
+    keyed.flush()
 
 
 def _rewrite(files, file, fn):
@@ -252,6 +352,8 @@ def _safe(fn, rec):
 def migrate_ops(files, operations):
     """The operations with every old-style method delete (class+vtable+slot) rewritten as deletes by interface+slot of the
     entries it removed when it ran; `files` is the base the operations replay on (not changed). Other operations as they are."""
+    if not any("delete" in op and is_legacy_key(op["file"], op["delete"]) for op in operations):
+        return list(operations)
     state = json.loads(json.dumps(files))
     out = []
     for op in operations:
@@ -321,7 +423,7 @@ KEY_HELP = """keys: 0x5890c0 (the entries for that function or global: name, sig
   cTSString:40 or cTSString@8:3 (every interface's fact at that slot of the class's vtable: across files and lanes),
   cTSPerson/cITSPerson:8 (only the fact in db/methods/cTSPerson.jsonl; slot keys are otherwise cross-file),
   alias:NbrFramework, extends:cITSPerson (an interface's alias_of or extends line),
-  equate:0x5890d3, callsite:0x5890d3"""
+  equate:0x5890d3, callsite:0x5890d3, calltarget:0x5890d3, callnote:0x5890d3"""
 
 
 def _int(x):
@@ -472,8 +574,6 @@ def entry_key(file, rec):
         return rec["name"] if k != "enum" else f"enum:{rec['name']}"
     if k == "local":
         return f"{rec['rva']}@{rec['offset'] if 'offset' in rec else rec.get('at', rec.get('var'))}"
-    if k in ("equate", "callsite"):
-        return f"{k}:{rec['rva']}"
     return f"{k}:{rec['rva']}"
 
 
@@ -531,16 +631,102 @@ def rename_ops(files, match, new_name, lane):
     return [{"lane": lane, "file": file, "entry": new}]
 
 
+def run_of(op):
+    """Who recorded an operation: (lane, run). Operations from before runs were recorded have run None, so every lane
+    that used one letter is one group for them."""
+    return (op.get("lane"), op.get("run"))
+
+
 def pending(base, operations):
-    """The operations not in db/ yet (base: the files as db/ has them). A lane's operations are done when replaying them
-    on base changes nothing (they were exported and merged); the others are kept whole."""
+    """The operations not in db/ yet (base: the files as db/ has them). Operations a later one decides again are dropped
+    first (supersede): replaying them would put an older line back over a newer one that is merged (lane 261116d's export
+    and every server restart did, 2026-11). A lane run's remaining operations are done when replaying them on base changes
+    nothing (they were exported and merged); the others are kept, except operations a done run decided again later (an
+    operation that one still replayed decides again stays: replaying both keeps the ledger's line order)."""
+    live = supersede(operations)[0]
     done = set()
-    for lane in {op["lane"] for op in operations}:
+    for who in {run_of(op) for op in live}:
         probe = dict(base)
-        replay(probe, [op for op in operations if op["lane"] == lane])
+        replay(probe, [op for op in live if run_of(op) == who])
         if probe == base:
-            done.add(lane)
-    return [op for op in operations if op["lane"] not in done]
+            done.add(who)
+    kept = supersede(operations, counts=lambda op: run_of(op) in done, subject=lambda op: run_of(op) not in done)[0]
+    return [op for op in kept if run_of(op) not in done]
+
+
+def op_keys(op):
+    """What an operation decides, as a set: ("key", file, key) for an entry or delete, ("layout", name) for a whole
+    structure, ("field", name, off) for each field it sets or deletes; None for a type rename (it touches every use)."""
+    file = op.get("file")
+    if "entry" in op:
+        e = op["entry"]
+        if file == "annotations.jsonl" and e.get("kind") == "fields":
+            return {("field", e["name"], f["off"]) for f in e.get("fields", [])}
+        if file == "annotations.jsonl" and e.get("kind") == "struct":
+            return {("layout", e["name"])}
+        k = safe_key(file, e)
+        return {("key", file, tuple(k))} if k is not None else None
+    if "delete" in op:
+        k = tuple(op["delete"])
+        return {("layout", k[1])} if file == "annotations.jsonl" and k[0] == "layout" else {("key", file, k)}
+    if "delete_field" in op:
+        return {("field", op["delete_field"]["name"], op["delete_field"]["off"])}
+    return None
+
+
+def _covered(k, later):
+    return k in later or (k[0] == "field" and ("layout", k[1]) in later)
+
+
+def supersede(operations, counts=lambda op: True, subject=lambda op: True):
+    """(kept, dropped): the operations without those a later operation decides again. Only later operations for which
+    counts(op) holds count (export: other lane runs'), and only operations for which subject(op) holds are dropped. A fields
+    operation keeps the fields no later operation sets. dropped: [(op, the later operation)]."""
+    kept, dropped, seen = [], [], {}
+    for op in reversed(operations):
+        keys = op_keys(op) or set()
+        hit = {}
+        if subject(op):
+            for k in keys:
+                o = seen.get(k) or (seen.get(("layout", k[1])) if k[0] == "field" else None)
+                if o is not None:
+                    hit[k] = o
+        if not hit:
+            kept.append(op)
+        else:
+            dropped.append((op, next(iter(hit.values()))))
+            if len(hit) < len(keys):  # some fields of a fields operation: keep the others
+                e = op["entry"]
+                kept.append(dict(op, entry=dict(e, fields=[f for f in e["fields"] if ("field", e["name"], f["off"]) not in hit])))
+        if counts(op):
+            for k in keys:
+                seen.setdefault(k, op)  # the latest operation that decides k
+    kept.reverse()
+    dropped.reverse()
+    return kept, dropped
+
+
+def export_ops(operations, lane, run):
+    """What `export --lane LANE` replays: (mine, superseded, elsewhere). mine: the operations lane LANE recorded in this
+    lane run (run: the checkout's branch, recorded with each operation by annotate) that no other lane run decided again
+    later; superseded: [(op, later op)]: this run's operations another lane run changed afterwards (not replayed: the
+    other line is newer); elsewhere: the operations of the same lane name from other runs or from before runs were
+    recorded (never replayed: an earlier lane with the same letter wrote them, 2026-11-16)."""
+    me = (lane, run)
+    elsewhere = [op for op in operations if op.get("lane") == lane and run_of(op) != me]
+    kept, dropped = supersede(operations, counts=lambda op: run_of(op) != me, subject=lambda op: run_of(op) == me)
+    return [op for op in kept if run_of(op) == me], dropped, elsewhere
+
+
+def describe_op(op):
+    who = f"lane {op.get('lane')}" + (f" ({op['run']})" if op.get("run") else "")
+    if "entry" in op:
+        return f"{describe(op['file'], op['entry'])} [{who}]"
+    if "delete" in op:
+        return f"delete {op['file']} {op['delete']} [{who}]"
+    if "delete_field" in op:
+        return f"delete field {op['delete_field']['name']}+{op['delete_field']['off']} [{who}]"
+    return f"rename type {op.get('rename_type')} [{who}]"
 
 
 # Kinds whose name becomes a Ghidra symbol (function/label/variable). Data type, field and equate names follow other
@@ -661,6 +847,10 @@ def describe(file, rec):
         return f"equate {rec['rva']} {rec['value']} = {rec.get('name') or rec.get('enum')}"
     if k == "flags":
         return f"flags {rec['rva']} " + ", ".join(f for f in ("noreturn", "thunk_of", "call_fixup") if f in rec)
+    if k == "calltarget":
+        return f"calltarget {rec['rva']} -> {rec['target']}"
+    if k == "callnote":
+        return f"callnote {rec['rva']} ({len(rec['targets'])} target(s))"
     return f"{k} {rec['rva']}" + (f" {rec['name']}" if "name" in rec else "")
 
 
@@ -695,7 +885,7 @@ def facts_changes(old, new, renames=()):
     every new entry of a function, structure or global that revert resets); revert: what the server resets first, for
     entries that were removed or changed: {"functions": [rva] (back to the analysed program's name, signature, locals),
     "fields": [{"name", "off"}], "types": [name] (removed), "locals": [{"rva", "offset"|"at"}], "globals": [rva],
-    "equates": [{"rva", "value", "operand"?}], "callsites": [rva], "renames": [[old, new]]}. A type renamed in `renames` is
+    "equates": [{"rva", "value", "operand"?}], "callsites": [rva], "calltargets": [rva], "callnotes": [rva], "renames": [[old, new]]}. A type renamed in `renames` is
     renamed in the program first (its uses follow), so the old facts are compared as if it had always had the new name."""
     old = json.loads(json.dumps(old))
     for a, b in renames:
@@ -703,7 +893,7 @@ def facts_changes(old, new, renames=()):
     delta = facts_delta(old, new)
     k = lambda i: json.dumps(i, sort_keys=True)  # noqa: E731
     revert = {"functions": set(), "fields": [], "types": [], "locals": [], "globals": set(), "equates": [], "callsites": set(),
-              "renames": [list(r) for r in renames]}
+              "calltargets": set(), "callnotes": set(), "renames": [list(r) for r in renames]}
 
     def removed(section):
         have = {k(i) for i in new.get(section, [])}
@@ -735,8 +925,8 @@ def facts_changes(old, new, renames=()):
             revert["globals"].add(i["rva"])
         elif kd == "equate":
             revert["equates"].append({x: i[x] for x in ("rva", "value", "operand") if x in i})
-        elif kd == "callsite":
-            revert["callsites"].add(i["rva"])
+        elif kd in ("callsite", "calltarget", "callnote"):
+            revert[kd + "s"].add(i["rva"])
     # Structures: fields at offsets no new fact describes are cleared; a type no new fact defines is removed.
     for name in sorted(layouts_changed):
         olds = [i for i in old.get("annotations", []) if i.get("kind") in LAYOUT_KINDS and i.get("name") == name]

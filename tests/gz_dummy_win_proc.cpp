@@ -14,6 +14,7 @@
 #include "game/game.h"
 #include "gz/cGZLegacyHandlers.h"
 
+#include <bit>
 #include <random>
 #include <vector>
 
@@ -135,11 +136,11 @@ DIFF_TEST(GZDummyWinProc_HandlesMessage, 0x863b3e)
         std::vector<uint32_t> results[2];
         for (int side = 0; side < 2; ++side) {
             Probe *p = Make(side, 1);
-            const bool r = side ? p->HandlesMessage(a, message, c, d, e)
+            const bool r = side ? p->HandlesMessage(std::bit_cast<ifaces::cIGZWin *>(a), message, c, d, e)
                                 : (ctx.Original<Fn>(0x863b3e)(p, a, message, c, d, e) & 0xff) != 0;
             results[side].push_back(r);
             // The message in the first argument's place and the third's is not the type.
-            const bool other = side ? p->HandlesMessage(message, a, c, d, e)
+            const bool other = side ? p->HandlesMessage(std::bit_cast<ifaces::cIGZWin *>(message), a, c, d, e)
                                     : (ctx.Original<Fn>(0x863b3e)(p, message, a, c, d, e) & 0xff) != 0;
             results[side].push_back(other);
             EndSide(results[side]);
@@ -196,7 +197,10 @@ DIFF_TEST(GZDummyWinProc_Shared, 0x67546f)
             results[side].push_back(r);
             results[side].push_back(out == p);
             results[side].push_back(p->mRefCount);
-            const bool v = side ? p->vf3_cGZDummyWinProc(seed, 2) : (ctx.Original<Vf3Fn>(0x1474b0)(p, seed, 2) & 0xff) != 0;
+            auto *window = reinterpret_cast<ifaces::cIGZWin *>(uintptr_t(seed));
+            auto *message = reinterpret_cast<WindowMessage *>(uintptr_t(2));
+            const bool v = side ? p->DoWinProcMessage(window, message)
+                                : (ctx.Original<Vf3Fn>(0x1474b0)(p, seed, 2) & 0xff) != 0;
             results[side].push_back(v);
             EndSide(results[side]);
             ::operator delete(p);

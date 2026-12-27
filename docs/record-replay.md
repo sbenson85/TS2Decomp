@@ -1,14 +1,16 @@
 # Record and replay (design)
 
+> **Status:** Harness capture and replay were built 2026-10-11 and work offline; host-side capture, `REPLAY_TEST`, and status integration are **paused** (deferred unless needed ahead of `ui-game` / `objects`).
+
 Verifies functions the difftest harness can't isolate (UI, rendering, audio, the sim tick, anything
 whose inputs are a web of live game objects) by recording real calls in-game and replaying them
-offline against the original and our replacement. Status (2026-10-11): capture and replay work in
+offline against the original and our replacement. Harness prototype (2026-10-11): capture and replay work in
 the harness, boundary calls included. `difftest --trace n --capture-dir d` captures each test's
 original calls on a fixed capture stack; `difftest --replay d` replays every capture in a fresh
 child process and checks the original reproduces it; `--ours 1` runs the hook table's replacement
-for the RVA instead. Over the suite: 4309 of 4361 captures reproduce exactly, 37 fail and 15 skip
-(self-check faults); the failures are rdtsc reads, garbage eax from st0-returning functions, and a
-few heap counters that end 2 higher in replay, an input not yet captured. Not built yet: capture in the
+for the RVA instead. Over the suite then: 4309 of 4361 captures reproduced exactly, 37 failed and 15 skipped
+(self-check faults); the failures were rdtsc reads, garbage eax from st0-returning functions, and a
+few heap counters that ended 2 higher in replay, an input not yet captured. Not built: capture in the
 host, REPLAY_TEST and status rules.
 
 `--ours` on the same captures (first run, 2026-10-11): 2827 pass, 609 fail, 925 skipped. What a

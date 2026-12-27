@@ -4,7 +4,7 @@
 // Every object the bodies touch is a logging double: the buffers (cIGZBuffer: the slots the bodies call, answers drawn
 // from a behaviour stream reseeded alike for each side), the serial record (typed reads from a script, raw reads filled
 // from the stream, writes logged with a hash of their bytes), the graphics system (cached cell 0x10f51a4), the COM
-// director (GetDirectorFrameworkObject 0x1ae18d stood in on both sides), the resource the factory builds (cGZPersistBufferResource
+// director (GZCOM 0x1ae18d stood in on both sides), the resource the factory builds (cGZPersistBufferResource
 // is ours now, lane NU: its constructor 0x9b64a0 and file readers 0x9b6930 / 0x9b77b0 / 0x9b6c30 are patched over with
 // loggers here, the destructor body is ours inlined) and the pixel codec (0x9b6670 compress, 0x9b6860 decompress, 0x9cdec0 the format fix-up: patched with
 // loggers that write stream bytes, so the copies around them are checked byte for byte). The game's new / delete and
@@ -12,8 +12,10 @@
 // (FreeRecorder) and every surface byte afterwards.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
+#include "gz/cGZBufferResource.h"
 #include "gz/cGZPersistBufferResourceFactory.h"
 #include "gz/cIGZBuffer.h"
 #include "rz/StaticGetters.h"
@@ -33,7 +35,7 @@
 namespace {
 
 using Factory = cGZPersistBufferResourceFactory;
-using Face = cGZPersistBufferResourceFactory::Face;
+using Face = cIGZPersistBufferResourceFactory;
 
 constexpr uint32_t kType = Factory::kResourceType;
 constexpr uint32_t kGraphicSystemCell = 0x10f51a4;
@@ -143,6 +145,7 @@ cGZColorType *__fastcall BufNative(void *self, void *, cGZColorType *out)
     out->bits = B(self)->bits;
     return out;
 }
+uint32_t __fastcall BufBitsPerPixel(void *self, void *) { Log(kBpp, Id(self)); return B(self)->bits; }
 uint32_t __fastcall BufBpp(void *self, void *) { Log(kBpp, Id(self)); return B(self)->bpp; }
 void __fastcall BufSetPixel(void *self, void *, uint32_t x, uint32_t y, uint32_t v) { Log(kSetPixel, Id(self), x, y, v); }
 uint32_t __fastcall BufBlt(void *self, void *, void *src, const cGZRect *from, const cGZRect *to, const cGZRect *clip)
@@ -299,8 +302,11 @@ uint32_t __fastcall BufQi(void *self, void *, uint32_t riid, void **out)
     *out = &gBuf[0];
     return Answer(Next() % 2 != 0);
 }
-// The image's fopen, the CRT of the original side (ours runs the toolchain's): the real one, unlogged.
+// The image's CRT file calls, the CRT of the original side (ours runs the toolchain's): the real ones, unlogged.
 FILE *__cdecl StandFopen(const char *path, const char *mode) { return std::fopen(path, mode); }
+size_t __cdecl StandFread(void *buffer, size_t size, size_t count, FILE *file) { return std::fread(buffer, size, count, file); }
+int __cdecl StandFseek(FILE *file, long offset, int origin) { return std::fseek(file, offset, origin); }
+int __cdecl StandFclose(FILE *file) { return std::fclose(file); }
 
 uint32_t __fastcall WorldType(void *self, void *) { Log(kResType, Id(self)); return gWorldType; }
 void *__fastcall WorldGetBuffer(void *self, void *)
@@ -404,6 +410,7 @@ void InitTables()
     gBufTable[10] = Code(&BufHeight);
     gBufTable[12] = Code(&BufBounds);
     gBufTable[15] = Code(&BufNative);
+    gBufTable[16] = Code(&BufBitsPerPixel);
     gBufTable[17] = Code(&BufBpp);
     gBufTable[22] = Code(&BufSetPixel);
     gBufTable[29] = Code(&BufBlt);
@@ -513,7 +520,49 @@ void Compare(difftest::Context &ctx, const char *what, uint32_t seed, const Outc
 void FillFactory(std::mt19937 &rng)
 {
     for (auto &byte : gFactory) byte = static_cast<uint8_t>(rng());
-    *reinterpret_cast<void **>(gFactory + 0x10) = GameAddress(Factory::kFaceVTable);
+    void *primaryVt = GameAddress(Factory::kVTable);
+    void *faceVt = GameAddress(Factory::kFaceVTable);
+    std::memcpy(&gFactory[0], &primaryVt, sizeof(void *));
+    std::memcpy(&gFactory[0x10], &faceVt, sizeof(void *));
+}
+
+void FillOurFactory(std::mt19937 &rng)
+{
+    for (auto &byte : gFactory) byte = static_cast<uint8_t>(rng());
+    Factory tmp;
+    void *primaryVt = nullptr;
+    void *faceVt = nullptr;
+    std::memcpy(&primaryVt, &tmp, sizeof(void *));
+    std::memcpy(&faceVt, static_cast<const cIGZPersistBufferResourceFactory *>(&tmp), sizeof(void *));
+    std::memcpy(&gFactory[0], &primaryVt, sizeof(void *));
+    std::memcpy(&gFactory[0x10], &faceVt, sizeof(void *));
+}
+
+uint32_t FactoryVtCode(uint32_t word, uint32_t face)
+{
+    Factory tmp;
+    const void *ours = face == 0 ? static_cast<const void *>(&tmp)
+                                 : static_cast<const void *>(static_cast<const cIGZPersistBufferResourceFactory *>(&tmp));
+    uint32_t ourWord = 0;
+    std::memcpy(&ourWord, ours, sizeof(ourWord));
+    const uint32_t gameRva = face == 0 ? Factory::kVTable : Factory::kFaceVTable;
+    const uint32_t gameWord = reinterpret_cast<uint32_t>(GameAddress(gameRva));
+    if (word == ourWord || word == gameWord) return 0x80000000u + face;
+    return word;
+}
+
+// Replace the two vtable pointer words in a factory state snapshot with their paired codes (only when they match either
+// the game's or our class's real vtable pointer; any corruption stays visible and fails Compare).
+void NormalizeFactoryVTables(Outcome &o)
+{
+    const size_t base = sizeof(gSurface);
+    for (uint32_t face : {0u, 1u}) {
+        const size_t off = base + (face == 0 ? 0x00 : 0x10);
+        uint32_t word = 0;
+        std::memcpy(&word, &o.state[off], sizeof(word));
+        word = FactoryVtCode(word, face);
+        std::memcpy(&o.state[off], &word, sizeof(word));
+    }
 }
 
 struct Patches {
@@ -522,10 +571,13 @@ struct Patches {
     shape::CodePatch gameMalloc{0x8252b1, Code(&GameMalloc)};
     shape::CodePatch gameFree{0x6c4b50, Code(&GameFree)};
     shape::CodePatch fopenPatch{0x83aa0f, Code(&StandFopen)};
-    shape::CodePatch compress{0x9b6670, Code(&FakeCompress)};
-    shape::CodePatch decompress{0x9b6860, Code(&FakeDecompress)};
-    shape::CodePatch finish{0x9cdec0, Code(&FakeFinish)};
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::CodePatch freadPatch{0x8398bb, Code(&StandFread)};
+    shape::CodePatch fseekPatch{0x839cd3, Code(&StandFseek)};
+    shape::CodePatch fclosePatch{0x838ff4, Code(&StandFclose)};
+    shape::StandIn compress{0x9b6670, &CompressBuffer, &FakeCompress};
+    shape::StandIn decompress{0x9b6860, &DecompressBuffer, &FakeDecompress};
+    shape::StandIn finish{0x9cdec0, &ConvertBufferColorFormat, &FakeFinish};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
     void *savedGfx;
     Patches()
     {
@@ -542,7 +594,7 @@ struct Patches {
 };
 
 Factory *Ours() { return reinterpret_cast<Factory *>(gFactory); }
-Face *OurFace() { return reinterpret_cast<Face *>(gFactory + 0x10); }
+Face *OurFace() { return static_cast<Face *>(Ours()); }
 
 } // namespace
 
@@ -568,7 +620,7 @@ DIFF_TEST(BufferResourceFactory_QueryInterface, 0x9b7d00)
             return Side(seed, call);
         };
         auto a = run([&] { return static_cast<uint32_t>(orig(gFactory, iid, &outA)); });
-        auto b = run([&] { return static_cast<uint32_t>(Ours()->QueryInterface(iid, &outB)); });
+        auto b = run([&] { return static_cast<uint32_t>(Ours()->cGZPersistBufferResourceFactory::QueryInterface(iid, &outB)); });
         Compare(ctx, "QueryInterface", seed, a, b);
         if (Id(outA) != Id(outB)) ctx.Fail("QueryInterface seed %u: out differs", seed);
     }
@@ -601,7 +653,7 @@ DIFF_TEST(BufferResourceFactory_Create, 0x9b6710)
             return Side(seed, call);
         };
         auto a = run([&] { return orig(gFactory, type, riid, &out) & 0xff; });
-        auto b = run([&] { return static_cast<uint32_t>(Ours()->Create(type, riid, &out)); });
+        auto b = run([&] { return static_cast<uint32_t>(Ours()->cGZPersistBufferResourceFactory::CreateResource(type, riid, &out)); });
         Compare(ctx, "Create", seed, a, b);
     }
 }
@@ -626,7 +678,7 @@ DIFF_TEST(BufferResourceFactory_CreateInstanceByType, 0x9b6740)
             return o;
         };
         auto a = run([&] { return orig(gFactory, type, riid, &out, format, a5) & 0xff; });
-        auto b = run([&] { return static_cast<uint32_t>(Ours()->CreateInstanceByType(type, riid, &out, format, a5)); });
+        auto b = run([&] { return static_cast<uint32_t>(Ours()->cGZPersistBufferResourceFactory::CreateInstanceByType(type, riid, &out, format, a5)); });
         Compare(ctx, "CreateInstanceByType", seed, a, b);
     }
 }
@@ -659,9 +711,9 @@ DIFF_TEST(BufferResourceFactory_DeletingDestructor, 0x9b6650)
             return o;
         };
         auto a = run([&](void *o) { return orig(o, flags); }, afterA);
-        auto b = run([&](void *o) { return static_cast<void *>(reinterpret_cast<Factory *>(o)->DeletingDestructor(flags)); }, afterB);
+        auto b = run([&](void *o) { return static_cast<void *>(cGZPersistBufferResourceFactoryAdapters::DeletingDestructor(reinterpret_cast<Factory *>(o), nullptr, flags)); }, afterB);
         Compare(ctx, "DeletingDestructor", seed, a, b);
-        if (std::memcmp(afterA, afterB, sizeof(afterA)) != 0) ctx.Fail("DeletingDestructor seed %u: object differs", seed);
+        if (vtpair::FirstDiffBytes(afterA, afterB, sizeof(afterA)) != sizeof(afterA)) ctx.Fail("DeletingDestructor seed %u: object differs", seed);
     }
 }
 
@@ -721,7 +773,7 @@ DIFF_TEST(BufferResourceFactory_ReadRecord, 0x9b7fa0)
         };
         auto a = run([&] { return orig(gFactory, gWorldRes, &gRecord) & 0xff; });
         auto b = run([&] {
-            return static_cast<uint32_t>(Ours()->ReadRecord(reinterpret_cast<cIGZUnknown *>(gWorldRes),
+            return static_cast<uint32_t>(Ours()->cGZPersistBufferResourceFactory::ReadRecord(reinterpret_cast<cIGZUnknown *>(gWorldRes),
                                                             reinterpret_cast<ifaces::cIGZPersistDBSerialRecord *>(&gRecord)));
         });
         Compare(ctx, "ReadRecord", seed, a, b);
@@ -747,16 +799,55 @@ DIFF_TEST(BufferResourceFactory_SetColorType, 0x9b8120)
             });
         };
         auto a = run([&] { orig(gFactory + 0x10, format, bits); });
-        auto b = run([&] { OurFace()->SetColorType(format, bits); });
+        auto b = [&] {
+            rng.seed(seed);
+            FillOurFactory(rng);
+            return Side(seed, [&] {
+                OurFace()->SetColorType(format, bits);
+                return 0u;
+            });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
         Compare(ctx, "SetColorType", seed, a, b);
     }
 }
 
+struct TempBmpFile {
+    std::string path;
+    TempBmpFile()
+    {
+        char dir[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, dir);
+        path = std::string(dir) + "ts2_diff_factory_test_" + std::to_string(GetCurrentProcessId()) + ".bmp";
+        static constexpr uint8_t kBmp[70] = {
+            // BITMAPFILEHEADER (14 bytes)
+            'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+            // BITMAPINFOHEADER (40 bytes): 2x2, 24bpp, BI_RGB
+            40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0,
+            16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            // 2 rows of 2 BGR pixels + 2 bytes pad each
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0, 0,
+            0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0, 0,
+        };
+        if (FILE *fp = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(kBmp, 1, sizeof(kBmp), fp);
+            std::fclose(fp);
+        }
+    }
+    ~TempBmpFile()
+    {
+        if (!path.empty()) std::remove(path.c_str());
+    }
+};
+
 // 0x9b6f60: a resource in colour type {1, 0}, the path copied into a cRZString for the BMP file reader, the resource asked
-// for its buffer on success. Paths of 0..40 characters (short and heap strings).
+// for its buffer on success. Paths of 0..40 characters (short and heap strings) plus a real temporary 2x2 24-bit BMP file
+// so the success path is differentially exercised too.
 DIFF_TEST(BufferResourceFactory_NewBufferFromFile, 0x9b6f60)
 {
     Patches patches;
+    TempBmpFile bmp;
     struct PathDouble {
         void *const *vtable;
         std::string text;
@@ -776,25 +867,59 @@ DIFF_TEST(BufferResourceFactory_NewBufferFromFile, 0x9b6f60)
     table[6] = Code(&PathDouble::Data);
     table[7] = Code(&PathDouble::Strlen);
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *, void *, void **, uint32_t, uint32_t, uint32_t, uint32_t)>(0x9b6f60);
+    uint32_t okCount = 0;
     for (uint32_t seed = 0; seed < 1000; ++seed) {
         std::mt19937 rng(seed);
         PathDouble path{table, {}};
-        for (uint32_t n = rng() % 41; n > 0; --n) path.text.push_back(static_cast<char>('a' + rng() % 26));
-        const uint32_t a3 = rng(), a4 = rng(), a5 = rng(), a6 = rng();
-        void *out = &gRecord;
+        const bool isBmp = (seed % 10 == 0);
+        if (isBmp) {
+            path.text = bmp.path;
+        } else {
+            for (uint32_t n = rng() % 41; n > 0; --n) path.text.push_back(static_cast<char>('a' + rng() % 26));
+        }
+        uint32_t a3 = rng(), a4 = rng(), a5 = rng(), a6 = rng();
+        if (isBmp) {
+            a3 = 0;
+            a4 = 1;
+            a5 = 0;
+            a6 = 0;
+        }
+        void *outA = &gRecord, *outB = &gRecord;
         const auto run = [&](auto call) {
             rng.seed(seed);
             FillFactory(rng);
+            gDataMode = isBmp;
+            if (isBmp) {
+                BuildBuffers(rng, 2);
+                for (auto &buf : gBuf) { buf.bpp = 24; buf.stride = 16; buf.format = 1; buf.bits = 24; }
+            }
             auto o = Side(seed, call);
+            gDataMode = false;
             if (gNewResource) ::operator delete(gNewResource); // leaked by the body
             return o;
         };
-        auto a = run([&] { return orig(gFactory + 0x10, &path, &out, a3, a4, a5, a6) & 0xff; });
-        auto b = run([&] {
-            return static_cast<uint32_t>(OurFace()->NewBufferFromFile(reinterpret_cast<cIGZString *>(&path), &out, a3, a4, a5, a6));
-        });
+        auto a = run([&] { return orig(gFactory + 0x10, &path, &outA, a3, a4, a5, a6) & 0xff; });
+        auto b = [&] {
+            rng.seed(seed);
+            FillOurFactory(rng);
+            gDataMode = isBmp;
+            if (isBmp) {
+                BuildBuffers(rng, 2);
+                for (auto &buf : gBuf) { buf.bpp = 24; buf.stride = 16; buf.format = 1; buf.bits = 24; }
+            }
+            auto o = Side(seed, [&] {
+                return static_cast<uint32_t>(OurFace()->NewBufferFromFile(reinterpret_cast<cIGZString *>(&path), &outB, a3, a4, a5, a6));
+            });
+            gDataMode = false;
+            if (gNewResource) ::operator delete(gNewResource); // leaked by the body
+            return o;
+        }();
+        if (a.result != 0) ++okCount;
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
         Compare(ctx, "NewBufferFromFile", seed, a, b);
     }
+    if (okCount == 0) ctx.Fail("NewBufferFromFile never hit success path");
 }
 
 // 0x9b7060: an exe bitmap through LoadImageA / GetObjectA (24 bits, buffer bits 16 only), each pixel converted through
@@ -828,10 +953,24 @@ DIFF_TEST(BufferResourceFactory_NewBufferFromBitmap, 0x9b7060)
         };
         // The surface must hold the rows the body writes: (2 * height - 2) * (stride / 2) + 2 * width bytes.
         auto a = run([&] { return orig(gFactory + 0x10, id, &out, a3, format, bits, a6) & 0xff; });
-        auto b = run([&] {
-            return static_cast<uint32_t>(
-                OurFace()->NewBufferFromBitmap(id, reinterpret_cast<cIGZBuffer **>(&out), a3, format, bits, a6));
-        });
+        auto b = [&] {
+            rng.seed(seed + 1000000);
+            FillOurFactory(rng);
+            BuildBuffers(rng, 2);
+            for (auto &buf : gBuf)
+                buf.stride = 2 * (rng() % 9) + (rng() % 2) * 2 * (1 + rng() % 3);
+            gDibWidth = static_cast<int32_t>(rng() % 10) - 1;
+            gDibHeight = static_cast<int32_t>(rng() % 10) - 1;
+            gDibBits = rng() % 4 ? 24 : static_cast<uint16_t>(rng() % 33);
+            for (auto &byte : gDib) byte = static_cast<uint8_t>(rng());
+            out = &gRecord;
+            return Side(seed, [&] {
+                return static_cast<uint32_t>(
+                    OurFace()->NewBufferFromBitmap(id, reinterpret_cast<cIGZBuffer **>(&out), a3, format, bits, a6));
+            });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
         Compare(ctx, "NewBufferFromBitmap", seed, a, b);
     }
 }
@@ -874,10 +1013,34 @@ DIFF_TEST(BufferResourceFactory_ReadBuffer, 0x9b7280)
         void *const record = seed % 20 == 7 ? nullptr : &gRecord;
         auto a = run([&] { return orig(gFactory + 0x10, &out, record, 0x77) & 0xff; });
         const int64_t outA = Id(out);
-        auto b = run([&] {
-            return static_cast<uint32_t>(OurFace()->ReadBuffer(reinterpret_cast<cIGZBuffer **>(&out),
-                                                               reinterpret_cast<ifaces::cIGZPersistDBSerialRecord *>(record), 0x77));
-        });
+        auto b = [&] {
+            std::mt19937 rng(seed);
+            FillOurFactory(rng);
+            const uint32_t kind = rng() % 8 < 3 ? 1 : rng() % 5 < 3 ? 2 : rng() % 3 ? kType : rng() % 4;
+            const uint32_t format = rng() % 5 ? 2 + rng() % 8 : rng() % 12;
+            const uint32_t bpp = format == 2 ? 1 : format >= 3 && format <= 7 ? 2 : format == 8 || format == 9 ? 4 : 0;
+            BuildBuffers(rng, bpp);
+            const uint32_t width = rng() % 9, height = rng() % 9;
+            for (auto &buf : gBuf) {
+                buf.bpp = bpp;
+                buf.stride = bpp * width + (rng() % 2 ? 0 : 4 * (1 + rng() % 3));
+            }
+            uint32_t maxStride = 0;
+            for (auto &buf : gBuf) maxStride = buf.stride > maxStride ? buf.stride : maxStride;
+            const uint32_t dataSize = kind == 1 ? maxStride * height + rng() % 8 : rng() % 0x200;
+            gReads.clear();
+            if (kind == kType) gReads = {kind, width, height};
+            else gReads = {kind, dataSize, width, height, format};
+            gFailRead = rng() % 6 ? -1 : kind == kType ? static_cast<int>(rng() % 3) : 0;
+            gFailMod = rng() % 3 ? 0 : 4;
+            out = &gRecord;
+            return Side(seed, [&] {
+                return static_cast<uint32_t>(OurFace()->ReadBuffer(reinterpret_cast<cIGZBuffer **>(&out),
+                                                                   reinterpret_cast<ifaces::cIGZPersistDBSerialRecord *>(record), 0x77));
+            });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
         Compare(ctx, "ReadBuffer", seed, a, b);
         if (outA != Id(out)) ctx.Fail("ReadBuffer seed %u: out differs", seed);
     }
@@ -903,11 +1066,152 @@ DIFF_TEST(BufferResourceFactory_WriteBuffer, 0x9b7d40)
         void *buffer = which < kBuffers ? &gBuf[which] : nullptr;
         void *record = noRecord ? nullptr : &gRecord;
         auto a = run([&] { return orig(gFactory + 0x10, buffer, record, compress) & 0xff; });
-        auto b = run([&] {
-            return static_cast<uint32_t>(OurFace()->WriteBuffer(static_cast<cIGZBuffer *>(buffer),
-                                                                static_cast<ifaces::cIGZPersistDBSerialRecord *>(record),
-                                                                static_cast<uint8_t>(compress) != 0));
-        });
+        auto b = [&] {
+            std::mt19937 rng(seed);
+            FillOurFactory(rng);
+            BuildBuffers(rng, 1 + rng() % 4);
+            gFailMod = rng() % 3 ? 0 : 5;
+            return Side(seed, [&] {
+                return static_cast<uint32_t>(OurFace()->WriteBuffer(static_cast<cIGZBuffer *>(buffer),
+                                                                    static_cast<ifaces::cIGZPersistDBSerialRecord *>(record),
+                                                                    static_cast<uint8_t>(compress) != 0));
+            });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
         Compare(ctx, "WriteBuffer", seed, a, b);
+    }
+}
+
+// Differentially check the hooked face adapters against the original image's functions on original-layout objects
+// (matching docs/standalone-shape.md: trap vtables on face adapters so any stray virtual dispatch through the game table fails).
+DIFF_TEST(BufferResourceFactory_FaceAdapters, 0x9b7060)
+{
+    Patches patches;
+    TempBmpFile bmp;
+    using Adapters = cGZPersistBufferResourceFactoryAdapters;
+    auto origSetColor = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0x9b8120);
+    auto origFromFile = ctx.Original<uint32_t(__thiscall *)(void *, void *, void **, uint32_t, uint32_t, uint32_t, uint32_t)>(0x9b6f60);
+    auto origFromBmp = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **, uint32_t, uint32_t, uint32_t, uint32_t)>(0x9b7060);
+    auto origReadBuf = ctx.Original<uint32_t(__thiscall *)(void *, void **, void *, uint32_t)>(0x9b7280);
+    auto origWriteBuf = ctx.Original<uint32_t(__thiscall *)(void *, void *, void *, uint32_t)>(0x9b7d40);
+
+    // SetColorType adapter vs original
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        std::mt19937 rng(seed);
+        const uint32_t format = rng(), bits = rng();
+        auto a = [&] { rng.seed(seed); FillFactory(rng); return Side(seed, [&] { origSetColor(gFactory + 0x10, format, bits); return 0u; }); }();
+        auto b = [&] { rng.seed(seed); FillOurFactory(rng); return Side(seed, [&] { Adapters::SetColorType(OurFace(), nullptr, format, bits); return 0u; }); }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
+        Compare(ctx, "Adapters::SetColorType", seed, a, b);
+    }
+    // NewBufferFromFile adapter vs original (both failure and success BMP paths)
+    for (uint32_t seed = 0; seed < 4; ++seed) {
+        std::mt19937 rng(seed);
+        const bool isBmp = (seed % 2 == 0);
+        cRZString path(isBmp ? bmp.path.c_str() : "missing_file.bmp");
+        void *outA = &gRecord, *outB = &gRecord;
+        auto a = [&] {
+            rng.seed(seed);
+            FillFactory(rng);
+            gDataMode = isBmp;
+            if (isBmp) {
+                BuildBuffers(rng, 2);
+                for (auto &buf : gBuf) { buf.bpp = 24; buf.stride = 16; buf.format = 1; buf.bits = 24; }
+            }
+            auto o = Side(seed, [&] { return origFromFile(gFactory + 0x10, path.AsInterface(), &outA, 0, 1, 0, 0) & 0xff; });
+            gDataMode = false;
+            if (gNewResource) ::operator delete(gNewResource);
+            return o;
+        }();
+        auto b = [&] {
+            rng.seed(seed);
+            FillOurFactory(rng);
+            gDataMode = isBmp;
+            if (isBmp) {
+                BuildBuffers(rng, 2);
+                for (auto &buf : gBuf) { buf.bpp = 24; buf.stride = 16; buf.format = 1; buf.bits = 24; }
+            }
+            auto o = Side(seed, [&] { return static_cast<uint32_t>(Adapters::NewBufferFromFile(OurFace(), nullptr, path.AsInterface(), &outB, 0, 1, 0, 0)); });
+            gDataMode = false;
+            if (gNewResource) ::operator delete(gNewResource);
+            return o;
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
+        Compare(ctx, "Adapters::NewBufferFromFile", seed, a, b);
+    }
+    // NewBufferFromBitmap adapter vs original
+    {
+        ImportSlot module(ctx, kIatGetModuleHandleA, Code(&FakeGetModuleHandleA));
+        ImportSlot load(ctx, kIatLoadImageA, Code(&FakeLoadImageA));
+        ImportSlot object(ctx, kIatGetObjectA, Code(&FakeGetObjectA));
+        ImportSlot remove(ctx, kIatDeleteObject, Code(&FakeDeleteObject));
+        for (uint32_t seed = 0; seed < 8; ++seed) {
+            std::mt19937 rng(seed);
+            void *outA = nullptr;
+            cIGZBuffer *outB = nullptr;
+            auto a = [&] {
+                rng.seed(seed);
+                FillFactory(rng);
+                BuildBuffers(rng, 2);
+                return Side(seed, [&] { return origFromBmp(gFactory + 0x10, seed + 1, &outA, 0, 3, 16, 0) & 0xff; });
+            }();
+            auto b = [&] {
+                rng.seed(seed);
+                FillOurFactory(rng);
+                BuildBuffers(rng, 2);
+                return Side(seed, [&] { return static_cast<uint32_t>(Adapters::NewBufferFromBitmap(OurFace(), nullptr, seed + 1, &outB, 0, 3, 16, 0)); });
+            }();
+            NormalizeFactoryVTables(a);
+            NormalizeFactoryVTables(b);
+            Compare(ctx, "Adapters::NewBufferFromBitmap", seed, a, b);
+        }
+    }
+    // ReadBuffer adapter vs original (including raw and compressed records)
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        std::mt19937 rng(seed);
+        gReads = {seed % 2 == 0 ? 1u : 2u, 16u, 2u, 2u, 3u};
+        void *outA = nullptr;
+        cIGZBuffer *outB = nullptr;
+        void *record = seed == 0 ? nullptr : &gRecord;
+        auto a = [&] {
+            rng.seed(seed);
+            FillFactory(rng);
+            BuildBuffers(rng, 2);
+            return Side(seed, [&] { return origReadBuf(gFactory + 0x10, &outA, record, 0) & 0xff; });
+        }();
+        auto b = [&] {
+            rng.seed(seed);
+            FillOurFactory(rng);
+            BuildBuffers(rng, 2);
+            return Side(seed, [&] { return static_cast<uint32_t>(Adapters::ReadBuffer(OurFace(), nullptr, &outB, static_cast<ifaces::cIGZPersistDBSerialRecord *>(record), 0)); });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
+        Compare(ctx, "Adapters::ReadBuffer", seed, a, b);
+    }
+    // WriteBuffer adapter vs original (including null buffer, uncompressed and compressed)
+    for (uint32_t seed = 0; seed < 8; ++seed) {
+        std::mt19937 rng(seed);
+        void *buffer = seed == 0 ? nullptr : &gBuf[0];
+        void *record = seed == 1 ? nullptr : &gRecord;
+        const bool compress = (seed % 2) != 0;
+        auto a = [&] {
+            rng.seed(seed);
+            FillFactory(rng);
+            BuildBuffers(rng, 2);
+            return Side(seed, [&] { return origWriteBuf(gFactory + 0x10, buffer, record, compress ? 1u : 0u) & 0xff; });
+        }();
+        auto b = [&] {
+            rng.seed(seed);
+            FillOurFactory(rng);
+            BuildBuffers(rng, 2);
+            return Side(seed, [&] { return static_cast<uint32_t>(Adapters::WriteBuffer(OurFace(), nullptr, static_cast<cIGZBuffer *>(buffer), static_cast<ifaces::cIGZPersistDBSerialRecord *>(record), compress)); });
+        }();
+        NormalizeFactoryVTables(a);
+        NormalizeFactoryVTables(b);
+        Compare(ctx, "Adapters::WriteBuffer", seed, a, b);
     }
 }

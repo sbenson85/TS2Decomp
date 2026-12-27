@@ -20,6 +20,7 @@
 #include "gz/cGZAny.h"           // AnyBoolean
 #include "gz/cGZGraphicSystem.h" // cBackbufferAsGZBufferRaw
 #include "gz/cIGZPropertySet.h"  // GZServiceString, cIGZPropertySetString
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cImageManipDX.h"
 #include "gz/cMemBlock.h"
 #include "gz/cSurfaceCopy.h"
@@ -34,26 +35,16 @@
 #include "sg/TextureDescription.h" // AdjustTextureSize
 #include "rz/RZAutoRef.h"
 #include "rz/ServiceGetters.h"   // CachedServiceGetter
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
 
 namespace nGZGraphic4 {
 
 namespace {
 
-// The render state commands the renderer hands the state cache (ApplyStateCommand): built on the stack with the
-// state's game vtable, id and size; the bytes the original leaves unwritten are zero here (the state cache reads only
-// each state's fields). The vtable is named at each call (GameAddress of that class's constant), so tools/callers.py
-// sees which game vtables our code stores.
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
-
+// The render state commands the renderer hands the state cache (ApplyStateCommand) are built on the stack
+// (cStateHeader::Make: the state's vtable, id and size); the bytes the original leaves unwritten are zero here (the
+// state cache reads only each state's fields).
 constexpr uint8_t kViewportId = 1;
 constexpr uint8_t kDepthRangeId = 2;
 constexpr uint8_t kClippingId = 3;
@@ -68,62 +59,76 @@ constexpr uint8_t kTextureAddressingId = 0x1c;
 constexpr uint8_t kTextureFilterId = 0x1e;
 constexpr uint8_t kTextureMipFilterId = 0x1f;
 
-uint32_t Word(const void *object) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object)); }
-
-void Apply(cIDeviceState *state, const void *command) { state->ApplyStateCommand(Word(command)); }
-
-// The viewport as fractions of the target (the state's four words carry floats).
+// The viewport as fractions of the target: left, top, right and bottom go to the state's x, y, width and height.
 void ApplyViewport(cIDeviceState *state, float left, float top, float right, float bottom)
 {
-    cViewportState viewport = Command<cViewportState>(kViewportId, cViewportState::VTable());
-    std::memcpy(&viewport.mX, &left, 4);
-    std::memcpy(&viewport.mY, &top, 4);
-    std::memcpy(&viewport.mWidth, &right, 4);
-    std::memcpy(&viewport.mHeight, &bottom, 4);
-    Apply(state, &viewport);
+    cViewportState viewport = cStateHeader::Make<cViewportState>(kViewportId);
+    viewport.mX = left;
+    viewport.mY = top;
+    viewport.mWidth = right;
+    viewport.mHeight = bottom;
+    state->ApplyStateCommand(&viewport);
 }
 
 void ApplyClippingAndDepthRange(cIDeviceState *state)
 {
-    cClippingState clipping = Command<cClippingState>(kClippingId, cClippingState::VTable());
+    cClippingState clipping = cStateHeader::Make<cClippingState>(kClippingId);
     clipping.mEnabled = 1;
-    Apply(state, &clipping);
-    cDepthRangeState range = Command<cDepthRangeState>(kDepthRangeId, cDepthRangeState::VTable());
+    state->ApplyStateCommand(&clipping);
+    cDepthRangeState range = cStateHeader::Make<cDepthRangeState>(kDepthRangeId);
     range.mMin = 0.0f;
     range.mMax = 1.0f;
-    Apply(state, &range);
+    state->ApplyStateCommand(&range);
 }
 
 // The alpha blend state as ApplyState and ApplyDrawState set it: enabled, source factor, destination factor (the op 0).
 void ApplyAlphaBlend(cIDeviceState *state, uint8_t enabled, uint8_t source, uint8_t dest)
 {
-    cAlphaBlendState blend = Command<cAlphaBlendState>(kAlphaBlendId, GameAddress<void>(cAlphaBlendState::kVTable));
+    cAlphaBlendState blend = cStateHeader::Make<cAlphaBlendState>(kAlphaBlendId);
     blend.mEnabled = enabled;
     blend.mSource = source;
     blend.mDest = dest;
     blend.mOperation = 0;
-    Apply(state, &blend);
+    state->ApplyStateCommand(&blend);
 }
 
-// The alpha test: always on, against 0x80 (cut the transparent half) or 0.
+// The alpha test: always on, against kAlphaCutoff (cut the transparent half) or 0.
+constexpr uint8_t kAlphaCutoff = 128;
+// A batch vertex: two position floats, the colour and two uv floats, interleaved in the locked vertex array.
+constexpr uint32_t kVertexWords = 5;
 void ApplyAlphaTest(cIDeviceState *state, uint8_t reference)
 {
-    cAlphaTestState test = Command<cAlphaTestState>(kAlphaTestId, GameAddress<void>(cAlphaTestState::kVTable));
+    cAlphaTestState test = cStateHeader::Make<cAlphaTestState>(kAlphaTestId);
     test.mEnabled = 1;
     test.mReference = reference;
-    Apply(state, &test);
+    state->ApplyStateCommand(&test);
 }
 
-// Texture stage 0's colour and alpha operations (four bytes each, the same for both) and its result argument 0.
+// A blend word's four bytes, low first (the original stores each word whole over four consecutive byte fields of
+// cTextureBlendState, which don't line up with the colour and alpha halves): the first word covers the result register,
+// the colour operation and colour arguments 1 and 2; the second colour argument 0, the alpha operation and alpha
+// arguments 1 and 2.
+constexpr uint8_t BlendByte(uint32_t word, int index) { return static_cast<uint8_t>(word >> (8 * index)); }
+void SetBlendWords(cTextureBlendState &blend, uint32_t first, uint32_t second)
+{
+    blend.mResultArg = BlendByte(first, 0);
+    blend.mColorOp = BlendByte(first, 1);
+    blend.mColorArg1 = BlendByte(first, 2);
+    blend.mColorArg2 = BlendByte(first, 3);
+    blend.mColorArg0 = BlendByte(second, 0);
+    blend.mAlphaOp = BlendByte(second, 1);
+    blend.mAlphaArg1 = BlendByte(second, 2);
+    blend.mAlphaArg2 = BlendByte(second, 3);
+}
+
+// Texture stage 0's blend: one word written as both blend words, then the alpha argument 0 cleared.
 void ApplyTextureBlend(cIDeviceState *state, uint32_t operations)
 {
-    cTextureBlendState blend =
-        Command<cTextureBlendState>(kTextureBlendId, GameAddress<void>(cTextureBlendState::kVTable));
+    cTextureBlendState blend = cStateHeader::Make<cTextureBlendState>(kTextureBlendId);
     blend.mStage = 0;
-    std::memcpy(&blend.mColorOp, &operations, 4);
-    std::memcpy(&blend.mAlphaOp, &operations, 4);
-    blend.mResultArg = 0;
-    Apply(state, &blend);
+    SetBlendWords(blend, operations, operations);
+    blend.mAlphaArg0 = 0;
+    state->ApplyStateCommand(&blend);
 }
 
 // The material's shape drawn under a handler: a fault in it (no material set, say) is swallowed, as the original's
@@ -137,14 +142,6 @@ void DrawGuarded(cIDraw2DMaterial *material, cIDraw2D *draw2d, uint32_t kind, ui
     }
 }
 
-// The draw system, cached at 0x10c95dc (uncounted, as the original's getters leave it).
-cIGZDrawSystem *DrawSystem()
-{
-    return static_cast<cIGZDrawSystem *>(
-        CachedServiceGetter<cDraw2D::kDrawSystemCell, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>());
-}
-
-ifaces::cIGZFrameWork *Framework() { return static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()); }
 
 // ---- image records: the classes it makes and the game code it calls --------------------------------------------------
 
@@ -152,44 +149,59 @@ constexpr uint32_t kTextureClass = 0xbb892198; // a cTextureDX (asked for cIText
 constexpr uint32_t kBufferClass = 0xc470d325;  // a cGZBuffer (asked for cIGZBuffer)
 
 // The COM registry (the root director's cIGZCOM) the classes are asked of.
-ifaces::cIGZCOM *Com() { return As<ifaces::cIGZCOM>(GetDirectorFrameworkObject()); }
 
-void *PixelFormats() { return GetPixelFormatsManagerCached(); } // the manager, cached
+cIPixelFormatsManager *PixelFormats() { return static_cast<cIPixelFormatsManager *>(GetPixelFormatsManagerCached()); } // the manager, cached
 cIImageManip *ImageManip() { return static_cast<cIImageManip *>(GetImageManipCached()); }
 
 // Clamps a texture's size and level count to what the device allows for the format (ours, sg/TextureDescription.h).
-void AdjustTextureSize(cIDeviceDX *device, void *format, int32_t *width, int32_t *height, uint32_t *levels)
+void AdjustTextureSize(cIDeviceDX *device, cIPixelFormat *format, int32_t *width, int32_t *height, uint32_t *levels)
 {
-    nGZSceneGraph::AdjustTextureSize(device, static_cast<cIPixelFormat *>(format), width, height, levels, false);
+    nGZSceneGraph::AdjustTextureSize(device, format, width, height, levels, false);
 }
 
-// cSurfaceCopy.h's clip (0x18ce70) on cGZRects (four ints, left top right bottom, as RECT).
-static_assert(sizeof(cGZRect) == sizeof(RECT), "cGZRect is a RECT's four words");
+// A cGZRect as the RECT Direct3D and the surface copies take (the same four edges, left top right bottom), and back.
+RECT ToRECT(const cGZRect &rect) { return RECT{rect.left, rect.top, rect.right, rect.bottom}; }
+cGZRect FromRECT(const RECT &rect)
+{
+    return cGZRect{static_cast<int32_t>(rect.left), static_cast<int32_t>(rect.top), static_cast<int32_t>(rect.right),
+                   static_cast<int32_t>(rect.bottom)};
+}
+
+// cSurfaceCopy.h's clip (0x18ce70) on cGZRects: the source and target rectangles cut in place.
 bool ClipCopyRects(cGZRect *source, const cGZRect *sourceBounds, cGZRect *target, const cGZRect *targetBounds)
 {
-    return nGZGraphic4::ClipCopyRects(reinterpret_cast<RECT *>(source), reinterpret_cast<const RECT *>(sourceBounds),
-                                      reinterpret_cast<RECT *>(target), reinterpret_cast<const RECT *>(targetBounds));
+    RECT from = ToRECT(*source);
+    RECT to = ToRECT(*target);
+    const RECT fromBounds = ToRECT(*sourceBounds);
+    const RECT toBounds = ToRECT(*targetBounds);
+    const bool visible = nGZGraphic4::ClipCopyRects(&from, &fromBounds, &to, &toBounds);
+    *source = FromRECT(from);
+    *target = FromRECT(to);
+    return visible;
 }
 
 // A memory image as a surface (nRZGraphic4::cMemBlockAsSurface, ours: src/gz/cMemBlock.h) the image manipulator copies
-// from and to, built and torn down through its hooked entry points (the tests stand in for them). Counted once, as the
-// original does.
+// from and to, a local of the caller's. It is built and torn down through the class's hooked entry points rather than
+// its constructor and destructor, so the tests' stand-ins for those reach our side as they reach the original's.
+// Counted once, as the original does, with the class's own AddRef called directly.
 class MemorySurface {
 public:
-    MemorySurface(void *bits, void *format, uint32_t width, uint32_t height, uint32_t pitch)
+    using Surface = nRZGraphic4::cMemBlockAsSurface;
+    MemorySurface(void *bits, cIPixelFormat *format, uint32_t width, uint32_t height, uint32_t pitch)
+        : mSurface(Surface::Construct(mStorage, nullptr, bits, format, width, height, pitch))
     {
-        nRZGraphic4::cMemBlockAsSurface::Construct(mRaw, nullptr, bits, format, width, height, pitch);
-        ++mRaw[1]; // AddRef
+        mSurface->Surface::AddRef();
     }
-    ~MemorySurface() { nRZGraphic4::cMemBlockAsSurface::Destruct(reinterpret_cast<nRZGraphic4::cMemBlockAsSurface *>(mRaw), nullptr); }
+    ~MemorySurface() { Surface::Destruct(mSurface, nullptr); }
     MemorySurface(const MemorySurface &) = delete;
     MemorySurface &operator=(const MemorySurface &) = delete;
-    void *Get() { return mRaw; }
+    Surface *Get() { return mSurface; }
 
 private:
-    uint32_t mRaw[3];
+    alignas(Surface) unsigned char mStorage[sizeof(Surface)];
+    Surface *mSurface;
 };
-static_assert(sizeof(MemorySurface) == 12, "cMemBlockAsSurface: 12 bytes");
+static_assert(sizeof(nRZGraphic4::cMemBlockAsSurface) == 12, "cMemBlockAsSurface: 12 bytes, as the original's local");
 
 // A null appended to a vector of counted pointers (0x14aac0 when it must grow): the elements are copied into the new
 // storage (each counted again) and the old ones let go, as a vector of a counted-pointer type does when its element has no
@@ -220,11 +232,15 @@ int32_t Mul(int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint
 // An int as the original converts it to a float after a multiplication: as the unsigned value (via a double).
 float UnsignedFloat(int32_t value) { return static_cast<float>(static_cast<double>(static_cast<uint32_t>(value))); }
 
+} // namespace
+
 // One atlas cell's quad: the corners in target pixels and the texture coordinates.
-struct Quad {
+struct cDraw2D::Quad {
     float x0, y0, x1, y1;
     float u0, v0, u1, v1;
 };
+
+namespace {
 
 // A cell of an image record, as the draw code reads it: its texture, the area of its region that is image (the region
 // less the border texels) and the atlas texture's size.
@@ -249,18 +265,20 @@ CellView ViewCell(const cDraw2D::Pool &pool, const cDraw2D::CellRef &cell, const
             whole.bottom - whole.top};
 }
 
+} // namespace
+
 // The quad on the batch the renderer lends: the cell's texture set, four vertices (position, colour 0, texture
 // coordinates) and the indices of two triangles, drawn.
-// ORIGINAL-BUG: the original also stores a fifth colour (0) one vertex after the four it reserved; the next batch
-// overwrites it before anything reads it, so it is not reproduced.
-void DrawQuad(cDraw2D *self, cIGZUnknown *texture, const Quad &quad)
+// The original also stores a fifth colour (0) one vertex past the four it reserved; the next batch overwrites it
+// before anything reads it, and ours writes only the four.
+void cDraw2D::DrawQuad(cIGZUnknown *texture, const Quad &quad)
 {
-    self->mState.p->SetTexture(0, texture);
+    mState.p->SetTexture(0, texture);
     float *positions = nullptr;
     uint32_t *colours = nullptr;
     float *uvs = nullptr;
     uint16_t *indices = nullptr;
-    self->LockBatch(4, 6, &positions, &colours, &uvs, &indices);
+    LockBatch(4, 6, &positions, &colours, &uvs, &indices);
     const float xs[4] = {quad.x0, quad.x1, quad.x1, quad.x0};
     const float ys[4] = {quad.y0, quad.y0, quad.y1, quad.y1};
     const float us[4] = {quad.u0, quad.u1, quad.u1, quad.u0};
@@ -274,10 +292,8 @@ void DrawQuad(cDraw2D *self, cIGZUnknown *texture, const Quad &quad)
     }
     static const uint16_t kTriangles[6] = {0, 1, 2, 0, 2, 3};
     std::memcpy(indices, kTriangles, sizeof kTriangles);
-    self->DrawBatch();
+    DrawBatch();
 }
-
-} // namespace
 
 // ---- the behaviour template's registry --------------------------------------------------------------------------
 
@@ -315,7 +331,7 @@ cDraw2D::cDraw2D()
 {
     // Told when the device comes and goes (OnEvent), and given the device objects now when it is there already.
     RZAutoRef graphics{nullptr};
-    if (ifaces::cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kGraphicSystemId, kGraphicSystemIid, &graphics.mObject);
     static_cast<nGZEvent::cIAbstractBehavior *>(graphics.mObject)
         ->Connect(kDeviceStateEvent, static_cast<cIDraw2D *>(this), kDeviceStateEvent);
@@ -373,9 +389,11 @@ void EnsureArray(cDraw2D::Ref<cIDynamicVertexArray> &array, cIDeviceDX *device, 
                  uint32_t kind)
 {
     if (!array.p) {
-        ifaces::cIGZCOM *const com = Com();
+        cIGZCOM *const com = GZCOM();
         array.Reset();
-        com->GetClassObject(classId, iid, reinterpret_cast<void **>(&array.p));
+        void *made = nullptr;
+        com->GetClassObject(classId, iid, &made);
+        array.p = static_cast<cIDynamicVertexArray *>(made);
     }
     if (!array.p->IsCreated() || array.p->GetKind() != kind) {
         array.p->ReleaseResource();
@@ -395,23 +413,20 @@ struct BlendMode {
 void SendBlendMode(cIDeviceState *state, const BlendMode &mode)
 {
     ApplyAlphaBlend(state, mode.blendEnabled, mode.blendSource, mode.blendDest);
-    cAlphaTestState test = Command<cAlphaTestState>(kAlphaTestId, GameAddress<void>(cAlphaTestState::kVTable));
+    cAlphaTestState test = cStateHeader::Make<cAlphaTestState>(kAlphaTestId);
     test.mEnabled = mode.testEnabled;
     test.mReference = mode.testReference;
-    Apply(state, &test);
+    state->ApplyStateCommand(&test);
     if (mode.testFunction) {
-        cAlphaTestFunction function =
-            Command<cAlphaTestFunction>(kAlphaTestFunctionId, GameAddress<void>(cAlphaTestFunction::kVTable));
+        cAlphaTestFunction function = cStateHeader::Make<cAlphaTestFunction>(kAlphaTestFunctionId);
         function.mFunction = mode.testFunction;
-        Apply(state, &function);
+        state->ApplyStateCommand(&function);
     }
-    cTextureBlendState blend =
-        Command<cTextureBlendState>(kTextureBlendId, GameAddress<void>(cTextureBlendState::kVTable));
+    cTextureBlendState blend = cStateHeader::Make<cTextureBlendState>(kTextureBlendId);
     blend.mStage = 0;
-    std::memcpy(&blend.mColorOp, &mode.colourOps, 4);
-    std::memcpy(&blend.mAlphaOp, &mode.alphaOps, 4);
-    blend.mResultArg = 0;
-    Apply(state, &blend);
+    SetBlendWords(blend, mode.colourOps, mode.alphaOps);
+    blend.mAlphaArg0 = 0;
+    state->ApplyStateCommand(&blend);
 }
 
 // The four blend modes SetBlendMode selects between: opaque, cut out (alpha above half), and the two blended ones.
@@ -470,32 +485,29 @@ void cDraw2D::CreateDeviceObjects()
 
     // The state blocks: each recorded by sending its states to the state cache.
     const auto sendSampler = [this] {
-        cTextureAddressingState address =
-            Command<cTextureAddressingState>(kTextureAddressingId, GameAddress<void>(cTextureAddressingState::kVTable));
+        cTextureAddressingState address = cStateHeader::Make<cTextureAddressingState>(kTextureAddressingId);
         address.mSampler = 0;
         address.mAddressU = 2;
         address.mAddressV = 2;
         address.mAddressW = 0;
-        Apply(mState.p, &address);
-        cTextureFilterState filter =
-            Command<cTextureFilterState>(kTextureFilterId, GameAddress<void>(cTextureFilterState::kVTable));
+        mState.p->ApplyStateCommand(&address);
+        cTextureFilterState filter = cStateHeader::Make<cTextureFilterState>(kTextureFilterId);
         filter.mSampler = 0;
         filter.mMinFilter = 1;
         filter.mMagFilter = 1;
         filter.mMaxAnisotropy = 1;
-        Apply(mState.p, &filter);
-        cTextureMipFilterState mip =
-            Command<cTextureMipFilterState>(kTextureMipFilterId, GameAddress<void>(cTextureMipFilterState::kVTable));
+        mState.p->ApplyStateCommand(&filter);
+        cTextureMipFilterState mip = cStateHeader::Make<cTextureMipFilterState>(kTextureMipFilterId);
         mip.mSampler = 0;
         mip.mMipFilter = 0;
-        mip.mLodBias = 0;
-        Apply(mState.p, &mip);
+        mip.mLodBias = 0.0f;
+        mState.p->ApplyStateCommand(&mip);
     };
     if (!mDefaultBlock.p || !mDefaultBlock.p->IsCreated()) {
         ApplyDrawState();
         cIDeviceState *const state = mState.p;
         mDefaultBlock.Reset();
-        state->CreateStateBlock(kStateBlockKind, Word(&mDefaultBlock.p));
+        state->CreateStateBlock(kStateBlockKind, &mDefaultBlock.p);
     }
     for (uint32_t mode = 0; mode < 4; ++mode) {
         if (mBlendBlocks[mode].p && mBlendBlocks[mode].p->IsCreated()) continue;
@@ -504,27 +516,25 @@ void cDraw2D::CreateDeviceObjects()
         SendBlendMode(mState.p, kBlendModes[mode]);
         cIDeviceState *const state = mState.p;
         mBlendBlocks[mode].Reset();
-        state->CreateStateBlock(kStateBlockKind, Word(&mBlendBlocks[mode].p));
+        state->CreateStateBlock(kStateBlockKind, &mBlendBlocks[mode].p);
     }
     // The engine's block (always made again): no blending, the alpha test against 0 with function 4, linear filtering
     // of the texture's minification and magnification off.
     ApplyDrawState();
     ApplyAlphaBlend(mState.p, 0, 1, 0);
     ApplyAlphaTest(mState.p, 0);
-    cAlphaTestFunction function =
-        Command<cAlphaTestFunction>(kAlphaTestFunctionId, GameAddress<void>(cAlphaTestFunction::kVTable));
+    cAlphaTestFunction function = cStateHeader::Make<cAlphaTestFunction>(kAlphaTestFunctionId);
     function.mFunction = 4;
-    Apply(mState.p, &function);
-    cTextureFilterState filter =
-        Command<cTextureFilterState>(kTextureFilterId, GameAddress<void>(cTextureFilterState::kVTable));
+    mState.p->ApplyStateCommand(&function);
+    cTextureFilterState filter = cStateHeader::Make<cTextureFilterState>(kTextureFilterId);
     filter.mSampler = 0;
     filter.mMinFilter = 0;
     filter.mMagFilter = 0;
     filter.mMaxAnisotropy = 1;
-    Apply(mState.p, &filter);
+    mState.p->ApplyStateCommand(&filter);
     cIDeviceState *const state = mState.p;
     mEngineBlock.Reset();
-    state->CreateStateBlock(kStateBlockKind, Word(&mEngineBlock.p));
+    state->CreateStateBlock(kStateBlockKind, &mEngineBlock.p);
 
     // The clip stack starts again with the whole target.
     mClips.clear();
@@ -587,7 +597,7 @@ bool cDraw2D::QueryInterface(uint32_t riid, void **out)
     return false;
 }
 
-void cDraw2D::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
+void cDraw2D::OnEvent(uint32_t type, uint32_t, void *data, cIGZUnknown *)
 {
     if (type == nGZEvent::cConnectionChangedEvent::kType) {
         SyncActive();
@@ -607,8 +617,8 @@ void cDraw2D::SetMaterial(cIDraw2DMaterial *material)
 {
     mMaterial.Assign(material);
     if (!mMaterial.p) return;
-    uint32_t block = mMaterial.p->GetStateBlock(this, mDevice.p);
-    if (!block) block = mDefaultBlock.Word();
+    cIDeviceResource *block = mMaterial.p->GetStateBlock(this, mDevice.p);
+    if (!block) block = mDefaultBlock.p;
     mState.p->ApplyStateBlock(block);
     ApplyTopClip();
 }
@@ -634,7 +644,7 @@ void cDraw2D::PushClip(int32_t x, int32_t y, const cGZRect *rect, bool relative,
         area.top += clip.originY;
         area.right += clip.originX;
         area.bottom += clip.originY;
-        Intersect(&area, nullptr, &area, &top.rect);
+        Intersect(&area, &area, &top.rect);
     } else {
         const cDeviceTargetSize size = mDevice.p->GetTargetSize();
         const cGZRect target{0, 0, static_cast<int32_t>(size.mWidth), static_cast<int32_t>(size.mHeight)};
@@ -644,7 +654,7 @@ void cDraw2D::PushClip(int32_t x, int32_t y, const cGZRect *rect, bool relative,
         area.top += y;
         area.right += x;
         area.bottom += y;
-        Intersect(&area, nullptr, &area, &target);
+        Intersect(&area, &area, &target);
     }
     clip.rect = area;
     clip.depth = depth;
@@ -655,14 +665,15 @@ void cDraw2D::PushClip(int32_t x, int32_t y, const cGZRect *rect, bool relative,
 
 void cDraw2D::PopClip()
 {
-    // The stack is not checked: popping the last clip leaves the one below the vector's start as the top.
+    // ORIGINAL-BUG: the stack is not checked. Popping the last clip leaves the word before the vector's start as the
+    // top, read here and by every top-clip getter (back() on an empty vector). Callers keep the screen clip under theirs.
     mClips.pop_back();
-    const cGZRect &area = mClips.data()[mClips.size() - 1].rect;
+    const cGZRect &area = mClips.back().rect;
     mClipEmpty = !(area.right > area.left && area.bottom > area.top);
     ApplyTopClip();
 }
 
-bool __fastcall cDraw2D::Intersect(cGZRect *out, void *, const cGZRect *a, const cGZRect *b)
+bool cDraw2D::Intersect(cGZRect *out, const cGZRect *a, const cGZRect *b)
 {
     if (a->right >= b->left && a->left <= b->right && a->bottom >= b->top && a->top <= b->bottom) {
         out->left = a->left > b->left ? a->left : b->left;
@@ -787,7 +798,7 @@ void cDraw2D::FillQuad(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x
 void cDraw2D::SetBlendMode(uint32_t mode, float alpha)
 {
     mMaterial.Reset();
-    mState.p->ApplyStateBlock(mBlendBlocks[mode].Word());
+    mState.p->ApplyStateBlock(mBlendBlocks[mode].p);
     // The alpha as a byte (0..255, clamped) through the float's bits: alpha + 49152 puts alpha * 256 in the low
     // mantissa. The clamp is the original's branch-free one, its wrap included (a sum below -2^31 reads as 255).
     const float biased = alpha + 49152.0f;
@@ -796,29 +807,26 @@ void cDraw2D::SetBlendMode(uint32_t mode, float alpha)
     const int32_t value = static_cast<int32_t>(bits + 0xb8c00000u);
     const int32_t over = static_cast<int32_t>(0xffu - static_cast<uint32_t>(value)) >> 31;
     const uint8_t level = static_cast<uint8_t>((~(value >> 31) & value) | over);
-    cColorScalarState scalar =
-        Command<cColorScalarState>(kColorScalarId, GameAddress<void>(cColorScalarState::kVTable));
+    cColorScalarState scalar = cStateHeader::Make<cColorScalarState>(kColorScalarId);
     scalar.mColor = level * 0x01010101u;
-    Apply(mState.p, &scalar);
+    mState.p->ApplyStateCommand(&scalar);
     ApplyTopClip();
 }
 
 // ---- cIDraw2D: image records -------------------------------------------------------------------------------------
 
-namespace {
-
 // DrawImage's work, apart from the handler: the part `source` of the image drawn into `destination`. The rectangles
 // are copied, cut to the record's image and the first clip together, and each cell that meets the cut part is a quad.
-void DrawImageBody(cDraw2D *self, const cGZRect *destination, int32_t index, const cGZRect *source)
+void cDraw2D::DrawImageBody(const cGZRect *destination, int32_t index, const cGZRect *source)
 {
-    if (self->mClipEmpty || index == -1) return;
-    const cDraw2D::Record &record = self->mRecords[index];
+    if (mClipEmpty || index == -1) return;
+    const Record &record = mRecords[index];
     cGZRect src = *source;
     cGZRect dst = *destination;
     cGZRect visible = {0, 0, static_cast<int32_t>(record.width), static_cast<int32_t>(record.height)};
-    if (!ClipCopyRects(&src, &visible, &dst, &self->mClips.data()[0].rect)) return;
-    const cDraw2D::Pool &pool = self->mPools[record.pool];
-    const cDraw2D::CellRef *cell = record.cells.data();
+    if (!ClipCopyRects(&src, &visible, &dst, &mClips.data()[0].rect)) return;
+    const Pool &pool = mPools[record.pool];
+    const CellRef *cell = record.cells.data();
     int32_t y = 0;
     int32_t lastHeight = 0;
     for (uint32_t row = 0; row < record.rows; ++row) {
@@ -831,7 +839,7 @@ void DrawImageBody(cDraw2D *self, const cGZRect *destination, int32_t index, con
             const cGZRect cellRect = {x, y, width + x, lastHeight + y};
             const int32_t cellX = x;
             x += width;
-            if (!cDraw2D::Intersect(&visible, nullptr, &src, &cellRect)) continue;
+            if (!Intersect(&visible, &src, &cellRect)) continue;
             const int32_t destWidth = dst.right - dst.left;
             const int32_t destHeight = dst.bottom - dst.top;
             const float sourceWidth = static_cast<float>(src.right - src.left);
@@ -847,19 +855,19 @@ void DrawImageBody(cDraw2D *self, const cGZRect *destination, int32_t index, con
             quad.v0 = static_cast<float>(view.top - y + visible.top) / textureHeight;
             quad.u1 = static_cast<float>(view.right - (cellX + width) + visible.right) / textureWidth;
             quad.v1 = static_cast<float>(view.bottom - (y + lastHeight) + visible.bottom) / textureHeight;
-            DrawQuad(self, pool.textures.items[view.atlas], quad);
+            DrawQuad(pool.textures.items[view.atlas], quad);
         }
         y += lastHeight;
     }
 }
 
 // DrawRecord's work, apart from the handler: the whole image stretched to `destination`.
-void DrawRecordBody(cDraw2D *self, const cGZRect *destination, int32_t index)
+void cDraw2D::DrawRecordBody(const cGZRect *destination, int32_t index)
 {
-    if (self->mClipEmpty || index == -1) return;
-    const cDraw2D::Record &record = self->mRecords[index];
-    const cDraw2D::Pool &pool = self->mPools[record.pool];
-    const cDraw2D::CellRef *cell = record.cells.data();
+    if (mClipEmpty || index == -1) return;
+    const Record &record = mRecords[index];
+    const Pool &pool = mPools[record.pool];
+    const CellRef *cell = record.cells.data();
     const int32_t destWidth = destination->right - destination->left;
     const int32_t destHeight = destination->bottom - destination->top;
     const float imageWidth = UnsignedFloat(static_cast<int32_t>(record.width));
@@ -883,20 +891,19 @@ void DrawRecordBody(cDraw2D *self, const cGZRect *destination, int32_t index)
             quad.v0 = static_cast<float>(view.top) / textureHeight;
             quad.u1 = static_cast<float>(view.right) / textureWidth;
             quad.v1 = static_cast<float>(view.bottom) / textureHeight;
-            DrawQuad(self, pool.textures.items[view.atlas], quad);
+            DrawQuad(pool.textures.items[view.atlas], quad);
         }
         y += lastHeight;
     }
 }
 
-} // namespace
 
 // The drawing runs under the original's __try / __except(1): a fault in it (an unplaced record's pool, a missing device
 // object) is swallowed and the call ends.
 void cDraw2D::DrawImage(const cGZRect *destination, int32_t record, const cGZRect *source)
 {
     __try {
-        DrawImageBody(this, destination, record, source);
+        DrawImageBody(destination, record, source);
     } __except (1) {
     }
 }
@@ -904,7 +911,7 @@ void cDraw2D::DrawImage(const cGZRect *destination, int32_t record, const cGZRec
 void cDraw2D::DrawRecord(const cGZRect *destination, int32_t record)
 {
     __try {
-        DrawRecordBody(this, destination, record);
+        DrawRecordBody(destination, record);
     } __except (1) {
     }
 }
@@ -948,10 +955,10 @@ struct RectLock {
     ~RectLock()
     {
         if (!lock.surface) return;
-        As<cILockableSurface>(lock.surface)->Unlock(&lock);
-        if (void *const held = lock.surface) {
+        lock.surface->Unlock(&lock);
+        if (cILockableSurface *const held = lock.surface) {
             lock.surface = nullptr;
-            static_cast<cIGZUnknown *>(held)->Release();
+            held->Release();
         }
         lock.bits = nullptr;
         lock.rowBytes = 0;
@@ -963,13 +970,12 @@ struct RectLock {
 
 } // namespace
 
-void __cdecl cDraw2D::UploadKeyed32(const uint8_t *src, uint32_t width, uint32_t height, uint32_t stride, void *surface,
-                                    const cGZRect *rect, uint32_t key, uint32_t mask)
+void __cdecl cDraw2D::UploadKeyed32(const uint8_t *src, uint32_t width, uint32_t height, uint32_t stride,
+                                    cILockableSurface *surface, const cGZRect *rect, uint32_t key, uint32_t mask)
 {
     if (width == 0 || height == 0) return;
     RectLock locked;
-    As<cILockableSurface>(surface)->LockRect(&locked.lock, rect->left, rect->top, rect->right - rect->left,
-                                             rect->bottom - rect->top, false);
+    surface->LockRect(&locked.lock, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, false);
     uint8_t *destination = locked.Bits();
     for (uint32_t row = height; row != 0; --row) {
         for (uint32_t x = 0; x != width; ++x) {
@@ -1017,7 +1023,7 @@ void cDraw2D::UploadRecord(Record &record)
 
             const uint32_t surfaceFormat = As<cIPixelFormat>(lockable->GetPixelFormat())->GetFormatId();
             const uint32_t sourceFormat = As<cIPixelFormat>(targetFormat)->GetFormatId();
-            if (sourceFormat == surfaceFormat && record.word1c != 0 && (bytesPerPixel == 2 || bytesPerPixel == 4)) {
+            if (sourceFormat == surfaceFormat && record.colorKey != 0 && (bytesPerPixel == 2 || bytesPerPixel == 4)) {
                 void *argbFace = nullptr;
                 static_cast<cIGZUnknown *>(targetFormat)->QueryInterface(0x9ac38991, &argbFace);
                 if (argbFace) static_cast<cIGZUnknown *>(argbFace)->Release();
@@ -1029,9 +1035,9 @@ void cDraw2D::UploadRecord(Record &record)
                 if (colourBits != 0) {
                     argb->GetBitsPerPixel();
                     const uint32_t mask = 0xffffffffu >> ((32 - colourBits) & 31);
-                    const uint32_t key = buffer->ConvertRGBValueToNative(uint8_t(record.word1c >> 16),
-                                                                         uint8_t(record.word1c >> 8),
-                                                                         uint8_t(record.word1c)) &
+                    const uint32_t key = buffer->ConvertRGBValueToNative(uint8_t(record.colorKey >> 16),
+                                                                         uint8_t(record.colorKey >> 8),
+                                                                         uint8_t(record.colorKey)) &
                                          mask;
                     if (bytesPerPixel == 2) {
                         if (width != 0 && height != 0) {
@@ -1056,10 +1062,10 @@ void cDraw2D::UploadRecord(Record &record)
                     }
                 }
             } else {
+                const RECT targetRect = ToRECT(rect);
                 As<cIImageManip>(GetImageManipCached())
                     ->LoadSurfaceFromMemoryRect(source, targetFormat, uint32_t(width), uint32_t(height),
-                                                uint32_t(stride), lockable, reinterpret_cast<const RECT *>(&rect),
-                                                &record.word1c);
+                                                uint32_t(stride), lockable, &targetRect, &record.colorKey);
             }
 
             // The border texels: the first and last columns and rows of the region copy their neighbours.
@@ -1124,12 +1130,9 @@ bool cDraw2D::PlaceRecord(Record &record, bool create)
     cIDeviceEnum *const devices = As<cIDeviceEnum>(mDevice.p->GetDeviceEnumConst());
     // The formats a cell can be stored in: 16 bits (4444) and 32 bits (8888) when the display takes them for textures
     // (the 8-bit alpha format is asked too, and unused).
-    cIPixelFormat *const format8 =
-        static_cast<cIPixelFormat *>(As<ifaces::cIPixelFormatsManager>(PixelFormats())->GetARGB(8, 8, 0, 0, 0));
-    cIPixelFormat *const format16 =
-        static_cast<cIPixelFormat *>(As<ifaces::cIPixelFormatsManager>(PixelFormats())->GetARGB(16, 4, 4, 4, 4));
-    cIPixelFormat *const format32 =
-        static_cast<cIPixelFormat *>(As<ifaces::cIPixelFormatsManager>(PixelFormats())->GetARGB(32, 8, 8, 8, 8));
+    cIPixelFormat *const format8 = PixelFormats()->GetARGB(8, 8, 0, 0, 0);
+    cIPixelFormat *const format16 = PixelFormats()->GetARGB(16, 4, 4, 4, 4);
+    cIPixelFormat *const format32 = PixelFormats()->GetARGB(32, 8, 8, 8, 8);
     devices->IsColorFormatSupportedForDisplay(format8, 4);
     cIPixelFormat *const usable16 = devices->IsColorFormatSupportedForDisplay(format16, 4) ? format16 : nullptr;
     cIPixelFormat *const usable32 = devices->IsColorFormatSupportedForDisplay(format32, 4) ? format32 : nullptr;
@@ -1185,13 +1188,15 @@ bool cDraw2D::PlaceRecord(Record &record, bool create)
                             AppendCountedNull(pool.textures.items);
                             pool.atlases.emplace_back();
                         }
-                        ifaces::cIGZCOM *const com = Com();
+                        cIGZCOM *const com = GZCOM();
                         cIGZUnknown *&slot = pool.textures.items[firstFree];
                         if (cIGZUnknown *const old = slot) {
                             slot = nullptr;
                             old->Release();
                         }
-                        com->GetClassObject(kTextureClass, kIidTexture, reinterpret_cast<void **>(&slot));
+                        void *made = nullptr;
+                        com->GetClassObject(kTextureClass, kIidTexture, &made);
+                        slot = static_cast<cIGZUnknown *>(made);
                         if (static_cast<cITexture *>(slot)->Create(mDevice.p, static_cast<uint32_t>(textureWidth),
                                                                    static_cast<uint32_t>(textureHeight), format, levels,
                                                                    1.0f, 2)) {
@@ -1245,7 +1250,7 @@ int32_t cDraw2D::CreateRecord(uint32_t width, uint32_t height, uint32_t c, uint3
     record.d = d;
     record.bufferUncounted = 0;
     record.buffer = nullptr;
-    record.word1c = 0;
+    record.colorKey = 0;
     // The buffer's pixel format: alpha only, 16 bits or 32 bits (the same classes as the pools').
     uint32_t format = 9, bits = 0x20;
     if (c == 0) {
@@ -1255,8 +1260,9 @@ int32_t cDraw2D::CreateRecord(uint32_t width, uint32_t height, uint32_t c, uint3
         format = 7;
         bits = 0x10;
     }
-    cIGZBuffer *buffer = nullptr;
-    Com()->GetClassObject(kBufferClass, cIGZBuffer::kIid, reinterpret_cast<void **>(&buffer));
+    void *made = nullptr;
+    GZCOM()->GetClassObject(kBufferClass, cIGZBuffer::kIid, &made);
+    cIGZBuffer *const buffer = static_cast<cIGZBuffer *>(made);
     int32_t result = index;
     if (buffer->Init(record.width, record.height, format, bits)) {
         record.buffer = buffer;
@@ -1276,7 +1282,7 @@ int32_t cDraw2D::CreateRecord(uint32_t width, uint32_t height, uint32_t c, uint3
     return result;
 }
 
-void cDraw2D::SetRecordPixels(int32_t index, void *bits, void *format, uint32_t width, uint32_t height, uint32_t pitch,
+void cDraw2D::SetRecordPixels(int32_t index, void *bits, cIPixelFormat *format, uint32_t width, uint32_t height, uint32_t pitch,
                               const uint32_t *key)
 {
     if (index == -1) return;
@@ -1285,14 +1291,16 @@ void cDraw2D::SetRecordPixels(int32_t index, void *bits, void *format, uint32_t 
     MemorySurface from(bits, format, width, height, pitch);
     const cGZRect fromRect = {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
     void *const targetBits = record.buffer->GetColorSurfaceBits();
-    void *const targetFormat = GetPixelFormatForColorType(record.buffer->GetNativeColorType().format);
+    cIPixelFormat *const targetFormat =
+        static_cast<cIPixelFormat *>(GetPixelFormatForColorType(record.buffer->GetNativeColorType().format));
     const uint32_t targetPitch = record.buffer->GetColorSurfaceStride();
     MemorySurface to(targetBits, targetFormat, record.width, record.height, targetPitch);
     const cGZRect toRect = {0, 0, static_cast<int32_t>(record.width), static_cast<int32_t>(record.height)};
     const uint32_t noKey = 0;
-    ImageManip()->CopySurfaceRect(from.Get(), reinterpret_cast<const RECT *>(&fromRect), to.Get(),
-                                  reinterpret_cast<const RECT *>(&toRect), &noKey);
-    record.word1c = *key;
+    const RECT fromRECT = ToRECT(fromRect);
+    const RECT toRECT = ToRECT(toRect);
+    ImageManip()->CopySurfaceRect(from.Get(), &fromRECT, to.Get(), &toRECT, &noKey);
+    record.colorKey = *key;
     UploadRecord(record);
 }
 
@@ -1336,10 +1344,11 @@ void cDraw2D::RebuildAtlases()
             UploadRecord(record);
         } else if (cIGZUnknown *const cache = record.buffer->GetHardwareCache()) {
             // The buffer's cache copies the pixels again when it next loads.
-            cIGZUnknown *held = nullptr;
-            if (cache->QueryInterface(cDraw2DBufferHardwareCache::kIidHardwareCache, reinterpret_cast<void **>(&held)))
-                static_cast<cDraw2DBufferHardwareCache *>(cache)->Invalidate();
-            if (held) held->Release();
+            void *raw = nullptr;
+            const bool answered = cache->QueryInterface(cDraw2DBufferHardwareCache::kIidHardwareCache, &raw);
+            cDraw2DBufferHardwareCache *const hardware = static_cast<cDraw2DBufferHardwareCache *>(raw);
+            if (answered) hardware->Invalidate();
+            if (hardware) hardware->Release();
         }
     }
     // An atlas with nothing in it gives its texture back; the others are asked their size (and it is not used).
@@ -1390,7 +1399,7 @@ cDraw2DRecordInfo cDraw2D::GetRecordInfo(int32_t record)
     cDraw2DRecordInfo info;
     info.width = entry.width;
     info.height = entry.height;
-    info.pixelFormat = GetPixelFormatForColorType(entry.buffer->GetNativeColorType().format);
+    info.pixelFormat = static_cast<cIPixelFormat *>(GetPixelFormatForColorType(entry.buffer->GetNativeColorType().format));
     return info;
 }
 
@@ -1400,13 +1409,13 @@ void cDraw2D::ApplyDrawState()
 {
     cIDeviceState *const state = mState.p;
     state->Reset(3);
-    cDepthTestState depth = Command<cDepthTestState>(kDepthTestId, GameAddress<void>(cDepthTestState::kVTable));
+    cDepthTestState depth = cStateHeader::Make<cDepthTestState>(kDepthTestId);
     depth.mTestEnabled = 0;
     depth.mWriteEnabled = 0;
-    Apply(state, &depth);
-    cCullModeState cull = Command<cCullModeState>(kCullModeId, GameAddress<void>(cCullModeState::kVTable));
+    state->ApplyStateCommand(&depth);
+    cCullModeState cull = cStateHeader::Make<cCullModeState>(kCullModeId);
     cull.mMode = 0;
-    Apply(state, &cull);
+    state->ApplyStateCommand(&cull);
     ApplyAlphaBlend(state, 1, 4, 5);
     state->SetVertexShader(mVertexShader.p);
     state->SetVertexDeclaration(mDeclaration.p);
@@ -1420,6 +1429,10 @@ bool cDraw2D::LockBatch(uint32_t vertices, uint32_t indices, float **positions, 
     if (vertices > kBatchVertices || indices > kBatchIndices) return false;
     mVertexArray.p->Reserve(0x14, vertices);
     mIndexArray.p->Reserve(2, indices);
+    // The locked memory is the driver's untyped vertex buffer: interleaved 20-byte vertices whose position, colour and
+    // texture-coordinate offsets come from the vertex format (CreateDeviceObjects), so each stream is handed out as a
+    // pointer at its offset and the callers step kVertexWords words a vertex. Only floats and colours are ever stored
+    // there, each word through the one type its stream has, so nothing in it is read as another type.
     uint8_t *const base = static_cast<uint8_t *>(mVertexArray.p->Lock(1, 0, 0));
     *positions = reinterpret_cast<float *>(base + mPositionOffset);
     *colours = reinterpret_cast<uint32_t *>(base + mColourOffset);
@@ -1443,15 +1456,15 @@ int32_t cDraw2D::GetClipDepth() { return static_cast<int32_t>(mClips.end() - mCl
 
 cDraw2DPoint cDraw2D::GetClipOrigin()
 {
-    const cDraw2DClip &top = mClips.data()[mClips.size() - 1];
+    const cDraw2DClip &top = mClips.back();
     return {top.originX, top.originY};
 }
 
-cGZRect cDraw2D::GetClipRect() { return mClips.data()[mClips.size() - 1].rect; }
+cGZRect cDraw2D::GetClipRect() { return mClips.back().rect; }
 
 // ---- the engine (+8) --------------------------------------------------------------------------------------------
 
-void cDraw2D::vf19()
+void cDraw2D::EndBatch()
 {
     mDrawSystemFlag = DrawSystem()->GetFlag();
     mChangeCount = mState.p->GetChangeCount();
@@ -1467,30 +1480,29 @@ bool cDraw2D::OnTargetSet()
 void cDraw2D::ApplyState()
 {
     cIDeviceState *const state = mState.p;
-    state->ApplyStateBlock(mEngineBlock.Word());
+    state->ApplyStateBlock(mEngineBlock.p);
     ApplyClippingAndDepthRange(state);
     if (mTexture) {
         if (mScaled) {
-            cTextureFilterState filter =
-                Command<cTextureFilterState>(kTextureFilterId, GameAddress<void>(cTextureFilterState::kVTable));
+            cTextureFilterState filter = cStateHeader::Make<cTextureFilterState>(kTextureFilterId);
             filter.mSampler = 0;
             filter.mMinFilter = 1;
             filter.mMagFilter = 1;
             filter.mMaxAnisotropy = 1;
-            Apply(state, &filter);
+            state->ApplyStateCommand(&filter);
         }
         ApplyTextureBlend(state, mModulate ? 0x03020300u : 0x03020100u);
     } else {
         ApplyTextureBlend(state, 0x03030100u);
     }
-    // Blending by the engine's blend kind (vf8, vf9) and the draw system's flag: kind 2 and a plain blend alpha-test at
-    // 0x80 without blending; with mFlag49 the blend factors are (1, 5), above 2 or with the flag (4, 5); no blend
+    // Blending by the engine's blend kind (SetBlendMode, SetPremultipliedAlpha) and the draw system's flag: kind 2 and a plain blend alpha-test at
+    // 0x80 without blending; with mPremultiplied the blend factors are (1, 5), above 2 or with the flag (4, 5); no blend
     // neither blends nor cuts.
     if (mBlendIs2) {
         ApplyAlphaBlend(state, 0, 1, 0);
-        ApplyAlphaTest(state, 0x80);
+        ApplyAlphaTest(state, kAlphaCutoff);
     } else if (mBlend) {
-        if (mFlag49) {
+        if (mPremultiplied) {
             ApplyAlphaBlend(state, 1, 1, 5);
             ApplyAlphaTest(state, 0);
         } else if (mBlendAbove2 || mDrawSystemFlag) {
@@ -1498,7 +1510,7 @@ void cDraw2D::ApplyState()
             ApplyAlphaTest(state, 0);
         } else {
             ApplyAlphaBlend(state, 0, 1, 0);
-            ApplyAlphaTest(state, 0x80);
+            ApplyAlphaTest(state, kAlphaCutoff);
         }
     } else {
         ApplyAlphaBlend(state, 0, 1, 0);
@@ -1524,7 +1536,7 @@ void cDraw2D::SetProjection(const float *matrix)
     const float scaleY = matrix[5];
     const float offsetX = matrix[12] - scaleX * 0.5f;
     const float offsetY = matrix[13] - scaleY * 0.5f;
-    const float depth = mClips.data()[mClips.size() - 1].depth;
+    const float depth = mClips.back().depth;
     float *const constants = mState.p->LockVertexFloatConstants(0, 2);
     constants[0] = scaleX;
     constants[1] = scaleY;
@@ -1545,7 +1557,9 @@ bool cDraw2D::SetTextureSource(cIGZBuffer *texture)
     Ref<cDraw2DBufferHardwareCache> cache;
     bool found;
     if (cIGZUnknown *const held = texture->GetHardwareCache()) {
-        found = held->QueryInterface(cDraw2DBufferHardwareCache::kIidHardwareCache, reinterpret_cast<void **>(&cache.p));
+        void *raw = nullptr;
+        found = held->QueryInterface(cDraw2DBufferHardwareCache::kIidHardwareCache, &raw);
+        cache.p = static_cast<cDraw2DBufferHardwareCache *>(raw);
     } else {
         cache.Assign(new cDraw2DBufferHardwareCache(this));
         found = texture->SetHardwareCache(cache.p);
@@ -1606,41 +1620,41 @@ void cDraw2D::SelectTile(int32_t index, uint32_t, uint32_t)
     mChangeCount = mState.p->GetChangeCount();
 }
 
-namespace {
-
 // DrawTriangles / DrawQuads' loop, under the original's handler (a fault ends the drawing quietly). Batches of up to
 // kBatchVertices vertices; `quads` writes two triangles per four vertices, else one index per vertex.
-void DrawVertexBatches(cDraw2D *self, const cGZDrawContextRenderToHardware::Vertex *vertices, int32_t count,
-                       bool quads)
+void cDraw2D::DrawVertexBatches(const Vertex *vertices, int32_t count, bool quads)
 {
     __try {
         while (count > 0) {
-            const int32_t batch = count > static_cast<int32_t>(cDraw2D::kBatchVertices)
-                                      ? static_cast<int32_t>(cDraw2D::kBatchVertices)
+            const int32_t batch = count > static_cast<int32_t>(kBatchVertices)
+                                      ? static_cast<int32_t>(kBatchVertices)
                                       : count;
             count -= batch;
-            float *positions;
-            uint32_t *colours;
-            float *uvs;
-            uint16_t *indices;
+            float *positions = nullptr;
+            uint32_t *colours = nullptr;
+            float *uvs = nullptr;
+            uint16_t *indices = nullptr;
             const uint32_t indexCount = quads ? static_cast<uint32_t>((batch >> 2) * 6) : static_cast<uint32_t>(batch);
-            if (!static_cast<cIDraw2D *>(self)->LockBatch(static_cast<uint32_t>(batch), indexCount, &positions,
+            if (!LockBatch(static_cast<uint32_t>(batch), indexCount, &positions,
                                                           &colours, &uvs, &indices))
                 break;
             for (uint32_t i = 0; i < static_cast<uint32_t>(batch); ++i, ++vertices) {
+                // The locked streams interleave: one vertex is kVertexWords words (position, colour, uv).
                 *colours = vertices->colour;
-                colours = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(colours) + 0x14);
+                colours += kVertexWords;
                 uvs[0] = vertices->u;
                 uvs[1] = vertices->v;
-                uvs = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(uvs) + 0x14);
+                uvs += kVertexWords;
                 positions[0] = vertices->x;
                 positions[1] = vertices->y;
-                positions = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(positions) + 0x14);
+                positions += kVertexWords;
             }
             if (quads) {
-                // ORIGINAL-BUG: six indices per started quad, so a count that is not a multiple of 4 writes past the
-                // indices locked ((count >> 2) * 6). The base class only hands whole quads.
-                for (uint32_t k = 0; k < static_cast<uint32_t>(batch); k += 4) {
+                // Six indices per whole quad: exactly the (batch >> 2) * 6 locked. The original writes six for every
+                // quad started, so a count that is not a multiple of 4 runs past the locked indices; ours leaves the
+                // last vertices without indices instead. The callers hand whole quads.
+                const uint32_t wholeQuadVertices = static_cast<uint32_t>(batch) & ~3u;
+                for (uint32_t k = 0; k < wholeQuadVertices; k += 4) {
                     *indices++ = static_cast<uint16_t>(k);
                     *indices++ = static_cast<uint16_t>(k + 1);
                     *indices++ = static_cast<uint16_t>(k + 2);
@@ -1651,24 +1665,23 @@ void DrawVertexBatches(cDraw2D *self, const cGZDrawContextRenderToHardware::Vert
             } else {
                 for (uint32_t i = 0; i < static_cast<uint32_t>(batch); ++i) indices[i] = static_cast<uint16_t>(i);
             }
-            static_cast<cIDraw2D *>(self)->DrawBatch();
+            DrawBatch();
         }
     } __except (1) {
     }
 }
 
-} // namespace
 
 void cDraw2D::DrawTriangles(const Vertex *vertices, uint32_t count)
 {
     if (mChangeCount != mState.p->GetChangeCount()) ApplyStateAndClip();
-    DrawVertexBatches(this, vertices, static_cast<int32_t>(count), false);
+    DrawVertexBatches(vertices, static_cast<int32_t>(count), false);
 }
 
 void cDraw2D::DrawQuads(const Vertex *vertices, uint32_t count)
 {
     if (mChangeCount != mState.p->GetChangeCount()) ApplyStateAndClip();
-    DrawVertexBatches(this, vertices, static_cast<int32_t>(count), true);
+    DrawVertexBatches(vertices, static_cast<int32_t>(count), true);
 }
 
 // ---- the factory (+0x100) ---------------------------------------------------------------------------------------
@@ -1676,9 +1689,11 @@ void cDraw2D::DrawQuads(const Vertex *vertices, uint32_t count)
 bool cDraw2D::CreateEngine(cIGZBuffer *target, cIGZDrawContextEngine **engine)
 {
     // Only for the back buffer (its raw face answers true).
-    cBackbufferAsGZBufferRaw *raw = nullptr;
+    void *rawFace = nullptr;
+    const bool answered = target->QueryInterface(cBackbufferAsGZBufferRaw::kIid, &rawFace);
+    cBackbufferAsGZBufferRaw *const raw = static_cast<cBackbufferAsGZBufferRaw *>(rawFace);
     bool made = false;
-    if (target->QueryInterface(cBackbufferAsGZBufferRaw::kIid, reinterpret_cast<void **>(&raw)) && raw->Slot4()) {
+    if (answered && raw->IsHardwareTarget()) {
         cGZDrawContextRenderToHardware *const self = this;
         *engine = self;
         self->AddRef();
@@ -1727,16 +1742,16 @@ bool cDraw2DSystemService::Init()
         }
         // The renderer's factory goes to the draw system.
         RZAutoRef drawSystem{nullptr};
-        if (ifaces::cIGZFrameWork *const framework = Framework())
+        if (cIGZFrameWork *const framework = RZFramework())
             framework->GetSystemService(cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid, &drawSystem.mObject);
-        cIGZDrawContextEngineFactory *factory = nullptr;
-        static_cast<cIDraw2D *>(mDraw2D)->QueryInterface(cIGZDrawContextEngineFactory::kIid,
-                                                         reinterpret_cast<void **>(&factory));
+        void *raw = nullptr;
+        static_cast<cIDraw2D *>(mDraw2D)->QueryInterface(cIGZDrawContextEngineFactory::kIid, &raw);
+        cIGZDrawContextEngineFactory *const factory = static_cast<cIGZDrawContextEngineFactory *>(raw);
         static_cast<cIGZDrawSystem *>(drawSystem.mObject)->AddFactory(factory);
         if (factory) factory->Release();
         drawSystem.ReleaseObject();
     }
-    Framework()->AddToTick(reinterpret_cast<ifaces::cIGZSystemService *>(static_cast<cIGZSystemService *>(this)));
+    RZFramework()->AddToTick(static_cast<cIGZSystemService *>(this));
     return true;
 }
 

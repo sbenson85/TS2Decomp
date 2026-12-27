@@ -1,0 +1,1049 @@
+{"iid": "0x00000001", "candidates": ["cIGZUnknown"], "classes": 1077}
+{"iid": "0x0054b7d5", "interface": "cIGZLanguageManager", "classes": 1}
+{"iid": "0x0073283c", "interface": "cIGZGraphicSystem", "classes": 1}
+{"iid": "0x032f0b3c", "candidates": ["cGZWin", "cGZWinTextTicker", "cIGZWin", "cIGZWinTextTicker"], "classes": 1}
+{"iid": "0x03fa40bf", "interface": "cIGZFrameWorkHooks", "classes": 45}
+{"iid": "0x0516c708", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcISceneNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcISceneNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcISceneNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcISceneNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cPartitionNodeT@VcISceneNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcISceneNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2"], "classes": 1}
+{"iid": "0x051b11bd", "candidates": ["cGZPersistDBRecord", "cGZPersistDBSerialRecord", "cIGZIStream", "cIGZOStream", "cIGZPersistDBSerialRecord", "cRZIStream", "cRZOStream"], "classes": 7}
+{"iid": "0x053d200a", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcILightRefNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cLightRefNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cRenderableNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcILightRefNode@nGZSceneGraph@@VcLightRefNodeImpl@2@@nGZSceneGraph@@", "nGZSceneGraph::cIBoundedNode"], "classes": 1}
+{"iid": "0x0553b7cf", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDeviceDX@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cDeviceDX", "nGZGraphic4::cIDevice", "nGZGraphic4::cIDeviceDX"], "classes": 1}
+{"iid": "0x06ae4e83", "candidates": ["cITSUserTool", "cTSNHoodUserToolBase"], "classes": 11}
+{"iid": "0x06f1568e", "interface": "cIGZPersistBufferResource", "classes": 1}
+{"iid": "0x0797ea13", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cRZWinProc4"], "classes": 39}
+{"iid": "0x07d4922e", "interface": "cIGZCOMLibrary", "classes": 1}
+{"iid": "0x07ec0010", "interface": "cIGZClipboardManager", "classes": 1}
+{"iid": "0x08696779", "interface": "cIGZCursorResourceFactory", "classes": 1}
+{"iid": "0x0973e60f", "candidates": ["nGZGraphic4::cIVertexIndexArrayDX"], "classes": 2}
+{"iid": "0x0998d7e9", "interface": "nGZGraphic4::cIVertexComponentArrayDX", "classes": 2}
+{"iid": "0x0998dbd2", "candidates": ["nGZGraphic4::cITextureBase"], "classes": 3}
+{"iid": "0x099c7f5a", "candidates": ["cEdithObject", "cIEdithObject", "cITSObject", "cITSTreeSim", "cTSObject", "cTSTreeSim"], "classes": 3}
+{"iid": "0x099c7f5b", "candidates": ["cEdithObject", "cIEdithObject", "cITSObject", "cITSPerson", "cITSTreeSim", "cTSObject", "cTSPerson", "cTSTreeSim"], "classes": 1}
+{"iid": "0x09b1b574", "candidates": ["nGZGraphic4::cIShaderProgram", "nGZGraphic4::cIShaderProgramDX", "nGZGraphic4::cIVertexShaderDX", "nGZGraphic4::cVertexShaderDX"], "classes": 1}
+{"iid": "0x09b69c46", "interface": "nGZLog::cIService", "classes": 1}
+{"iid": "0x09d002d2", "candidates": ["cIGZSndDataSourceHolder", "cIGZSndGetElapsedTime", "cIGZSndStreamed"], "classes": 2}
+{"iid": "0x0a1d8284", "interface": "cITSConfigurationManager", "classes": 1}
+{"iid": "0x0a6f2e8d", "candidates": ["nGZSceneDBAnim::cChoreoRequest", "nGZSceneDBAnim::cChoreoRequestAnim", "nGZSceneDBAnim::cChoreoRequestLookAt", "nGZSceneDBAnim::cIChoreoRequest", "nGZSceneDBAnim::cIChoreoRequestAnim", "nGZSceneDBAnim::cIChoreoRequestLookAt"], "classes": 1}
+{"iid": "0x0a884d22", "interface": "nTSSG::cIObjectShadowQueryFilter", "classes": 1}
+{"iid": "0x0aba72b8", "interface": "cITSInventory", "classes": 1}
+{"iid": "0x0abaa824", "candidates": ["nTSWorld::cFloorVisibilityChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x0b620947", "candidates": ["nGZGraphic4::cIVertexDeclarationsManager", "nGZGraphic4::cIVertexDeclarationsManagerDX", "nGZGraphic4::cVertexDeclarationsManagerDX"], "classes": 1}
+{"iid": "0x0b8f0c73", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x0b90251f", "candidates": ["cGZLua5CommandGenerator", "cIGZCommandGenerator", "cIGZLua5CommandGenerator"], "classes": 1}
+{"iid": "0x0b902b18", "interface": "nTSSG::cILightSettings", "classes": 1}
+{"iid": "0x0b93f5cb", "candidates": ["cIGZWinProc", "cITSWinProcSimChooser", "cRZWinProc4"], "classes": 2}
+{"iid": "0x0ba655de", "candidates": [".?AV?$cShaderComponentT@VcIApplyColorScalarRadiance@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyColorScalarRadiance@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyColorScalarRadiance", "nGZSceneGraph::cIApplyColorScalarRadiance"], "classes": 1}
+{"iid": "0x0ba655df", "candidates": [".?AV?$cShaderComponentT@VcIApplyColorScalarRadiance@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyColorScalarRadiance@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyColorScalarRadiance", "nGZSceneGraph::cIApplyColorScalarRadiance"], "classes": 1}
+{"iid": "0x0ba6a8a5", "candidates": ["cIGZWinProc", "cITSWinProcModalSelectionDialog", "cRZWinProc4", "cTSWinProcModalSelectionDialog"], "classes": 1}
+{"iid": "0x0bb263d5", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cITSEffectsExtension", "cTSEffectsExtension", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0x0bb901db", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChannelUberOutlet", "nGZSceneDBAnim::cIChannelUberOutlet", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 4}
+{"iid": "0x0bc7957d", "interface": "cITSAudioEvent", "classes": 1}
+{"iid": "0x0bccb2cb", "candidates": ["cGZWin", "cIGZWin", "cITSWinNotification", "cTSWinNotification"], "classes": 1}
+{"iid": "0x0bcdecaa", "candidates": ["cITSUINotificationPresentationStrategy", "cITSUINotificationQueue", "cTSUINotificationPresentationStrategy", "cTSUINotificationQueue"], "classes": 1}
+{"iid": "0x0bcf1b58", "interface": "nTSCASCore::cITSSkinCatalog", "classes": 1}
+{"iid": "0x0bd09a11", "candidates": ["cITSUIService", "cTSUIService"], "classes": 2}
+{"iid": "0x0bd78a90", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcCatalogThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0x0bf077fd", "candidates": ["cITSDisplayListRenderStrategy", "nGZSceneGraph::cIDisplayListRenderStrategy"], "classes": 2}
+{"iid": "0x0bfc2ed0", "interface": "cITSWebService", "classes": 1}
+{"iid": "0x0c069ecb", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDrawStateLight@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cLightT@VcIDrawStateLight@nGZSceneGraph@@$0LLI@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIDrawStateLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcIDrawStateLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cDrawStateLight", "nGZSceneGraph::cIDrawStateLight"], "classes": 1}
+{"iid": "0x0c069ed0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcILinearFogLight@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cLightT@VcILinearFogLight@nGZSceneGraph@@$0HNA@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcILinearFogLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcILinearFogLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cILight", "nGZSceneGraph::cILinearFogLight"], "classes": 1}
+{"iid": "0x0c06b726", "interface": "cITSLotCatalog", "classes": 1}
+{"iid": "0x0c0c0c0b", "candidates": ["nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIRenderableNode", "nGZSceneGraph::cITransformNode", "nGZSceneGraph::cIViewerRefNodeBase"], "classes": 2}
+{"iid": "0x0c152b84", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cRenderableNodeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cViewerRefNodeBaseT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@", ".?AV?$cViewerRefNodeRecursiveT@VcIViewerRefNodeRecursive@nGZSceneGraph@@VcViewerRefNodeRecursiveImpl@2@@nGZSceneGraph@@"], "classes": 1}
+{"iid": "0x0c1e4682", "interface": "cITSFamilyManager", "classes": 1}
+{"iid": "0x0c1fe23e", "candidates": ["nTSCASCore::cITSMeshOverlayEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSMeshOverlayEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x0c33b775", "interface": "cITSUICommand", "classes": 1}
+{"iid": "0x0c362f5f", "candidates": ["cGZWin", "cIGZVideoDecoder", "cIGZWin"], "classes": 2}
+{"iid": "0x0c3a3060", "interface": "nTSSG::cFloorReflectionVisibilityQueryFilter", "classes": 1}
+{"iid": "0x0c60e969", "candidates": ["cIGZSndDataSourceHolder", "cIGZSndGetElapsedTime", "cIGZSndStreamed"], "classes": 2}
+{"iid": "0x0c6bf669", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentPersonality", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentPersonality"], "classes": 1}
+{"iid": "0x0c703ab5", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcPanelMemories", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcPanelMemories"], "classes": 1}
+{"iid": "0x0c7f8b3d", "interface": "cIGZNetSSLManager", "classes": 1}
+{"iid": "0x0c856a97", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcSnapshotBin", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcSnapshotBin"], "classes": 1}
+{"iid": "0x0c856aa6", "candidates": ["cIGZWinProc", "cITSWinProcSnapshotBinThumbnail", "cRZWinProc4", "cTSWinProcSnapshotThumbnail"], "classes": 1}
+{"iid": "0x0c8e6ac0", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid"], "classes": 2}
+{"iid": "0x0c8ffd4e", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodSubPanel", "cITSWinProcNeighborhoodUCPSubPanelTools", "cRZWinProc4", "cTSWinProcNeighborhoodSubPanel", "cTSWinProcNeighborhoodUCPSubPanelTools"], "classes": 1}
+{"iid": "0x0c93e3da", "candidates": ["nTSCASCore::cITSPartModifierEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartModifierEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x0c980b95", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelGameplay", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelGameplay", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x0c99579d", "candidates": ["cIGZBufferHardwareCache", "nGZGraphic4::cDraw2DBufferHardwareCache"], "classes": 1}
+{"iid": "0x0ca124fa", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cAbstractBehaviorTypeT@VcITSCameraSmoothFirstPersonController@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraGenericController", "cITSCameraSmoothFirstPersonController", "cTSCameraGenericController", "cTSCameraSmoothFirstPersonController"], "classes": 3}
+{"iid": "0x0caa12a8", "candidates": ["cIGZWinProc", "cRZWinProc4"], "classes": 2}
+{"iid": "0x0cc7335a", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcClothingDialog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcClothingDialog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x0ce45384", "interface": "cITSMemoryDefinition", "classes": 1}
+{"iid": "0x0cec2513", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcClothingTryOnDialog", "cRZWinProc4", "cTSWinProcClothingTryOnDialog"], "classes": 1}
+{"iid": "0x0ced66f0", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentHair", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentHair"], "classes": 1}
+{"iid": "0x0d123d4e", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentSkinTone", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentSkinTone"], "classes": 1}
+{"iid": "0x0d54228e", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cLevelInfo", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x0d7ee268", "interface": "cITSWantSimulator", "classes": 1}
+{"iid": "0x0d98cf28", "candidates": ["cIGZWinProc", "cITSWinProcPanelRewards", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelRewards", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x0d9a418a", "candidates": ["cIGZWinProc", "cRZWinProc4"], "classes": 2}
+{"iid": "0x0da73b7f", "candidates": ["cIGZWinProc", "cITSWinProcPanelSimology", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelSimology", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x0db5c0c2", "candidates": ["cITSNeighborDataImportExportContext", "cITSNeighborhoodDataImportExportContext", "cTSNeighborhoodDataImportExportContext"], "classes": 1}
+{"iid": "0x0dbf32ca", "candidates": ["cITSPersistGroupIDTranslation", "cITSPersistKeyTranslation", "cTSPersistGroupIDTranslation"], "classes": 1}
+{"iid": "0x0df8ec21", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0x0e9f557c", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcSetMajorDialog", "cRZWinProc4", "cTSWinProcSetMajorDialog"], "classes": 1}
+{"iid": "0x0ea5d78f", "interface": "cITSAudioSoundMultiPlaylist", "classes": 1}
+{"iid": "0x0f5d0a35", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcInventoryThumbnail"], "classes": 1}
+{"iid": "0x0f663a62", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPickNeighborhoodLocationDialog", "cRZWinProc4", "cTSWinProcPickNeighborhoodLocationDialog"], "classes": 1}
+{"iid": "0x0f737196", "interface": "cITSAudioSoundStitcherManager", "classes": 1}
+{"iid": "0x0f7f333d", "interface": "cITSSimulatorScriptParser", "classes": 1}
+{"iid": "0x0f99fa37", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcManageGroups", "cITSWinProcPhoneGroupDialog", "cRZWinProc4", "cTSWinProcManageGroups", "cTSWinProcPhoneGroupDialog"], "classes": 1}
+{"iid": "0x104f6a72", "interface": "cITSBusinessInfo", "classes": 1}
+{"iid": "0x105231cf", "interface": "cITSPersistContext", "classes": 1}
+{"iid": "0x1054b7d5", "interface": "cIGZLanguageUtility", "classes": 1}
+{"iid": "0x106077d2", "candidates": ["cGZSndSys", "cIGZSnd3DListener", "cIGZSnd3DListenerEx", "cIGZSndSys"], "classes": 1}
+{"iid": "0x10673960", "interface": "cIGZFont", "classes": 1}
+{"iid": "0x1069f498", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcHireEmployeesDialog", "cRZWinProc4", "cTSWinProcHireEmployeesDialog"], "classes": 1}
+{"iid": "0x107f4389", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcDressEmployeeDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcDressEmployeeDialog"], "classes": 1}
+{"iid": "0x10889cd9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcManageBusinessDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcManageBusinessDialog"], "classes": 1}
+{"iid": "0x10907051", "candidates": ["cIGZWinProc", "cITSWinProcCameraCtrl", "cRZWinProc4", "cTSWinProcCameraCtrl"], "classes": 1}
+{"iid": "0x11390e39", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentPetGenetics", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentPetGenetics"], "classes": 1}
+{"iid": "0x114a8768", "candidates": ["cIGZWinProc", "cITSWinProcPanelTraits", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelTraits", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x1155d4c8", "candidates": ["cIGZWinProc", "cITSWinProcPanelPetCareer", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelPetCareer", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x115b2117", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "nTSUICAS::cTSUICASComponentPetCoatLayerThumbnail"], "classes": 1}
+{"iid": "0x11658f0f", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcCollectionsGrid", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x11670ab9", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0x11807f8b", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelGameTips", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelGameTips", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x11a66bf9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcRegisterPetDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcRegisterPetDialog"], "classes": 1}
+{"iid": "0x11db585b", "interface": "nTSCASCore::cTSCASLockedObjectData", "classes": 1}
+{"iid": "0x12266b44", "candidates": ["cIGZWinProc", "cITSWinProcGiveGiftCatalog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGiveGiftCatalog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x124df774", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcInventoryThumbnailNew", "cTSWinProcObjectThumbnail2"], "classes": 1}
+{"iid": "0x124e335c", "interface": "nTSSG::cISeasonManager", "classes": 1}
+{"iid": "0x14ed19a7", "candidates": ["cGZWin", "cIGZWin", "cITSWinCalloutBox", "cITSWinMultiIconCalloutBox", "cTSWinCalloutBox", "cTSWinMultiIconCalloutBox"], "classes": 1}
+{"iid": "0x1509e101", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcReagentGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcReagentGrid"], "classes": 1}
+{"iid": "0x15555555", "interface": "cIEdithObjectRoomConnectivityGraph", "classes": 1}
+{"iid": "0x17d98e40", "candidates": ["cIGZWinProc", "cITSWinProcBuildPanel", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcBuildPanel", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x1a0c615f", "interface": "cIGZMouseMessage", "classes": 1}
+{"iid": "0x1a104742", "interface": "cIGZKeyMessage", "classes": 2}
+{"iid": "0x1a2bdeb8", "candidates": ["cGZUIScriptService", "cIGZScriptCompilingTarget", "cIGZScriptInterpretingTarget", "cIGZScriptTarget", "cIGZUILegacyScriptService", "cIGZUIScriptService", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x1a2bdeb9", "candidates": ["cGZUIScriptService", "cIGZScriptCompilingTarget", "cIGZScriptInterpretingTarget", "cIGZScriptTarget", "cIGZUILegacyScriptService", "cIGZUIScriptService", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x1a2bdeba", "candidates": ["cGZUIScriptService", "cIGZScriptCompilingTarget", "cIGZScriptInterpretingTarget", "cIGZScriptTarget", "cIGZUILegacyScriptService", "cIGZUIScriptService", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x1a34f3f4", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 1}
+{"iid": "0x1a356083", "candidates": ["cGZLegacyControl", "cIGZLegacyControl", "cIGZRenderControl", "cIGZScriptableControl"], "classes": 1}
+{"iid": "0x1a35608a", "candidates": [".?AV?$cGZArray@PAVcIGZScriptableControl@@@@", "cGZScriptableControlSet", "cIGZRenderControlSet", "cIGZScriptableControlSet"], "classes": 1}
+{"iid": "0x1aad4a4a", "candidates": ["cGZWin", "cGZWinPieMenu", "cIGZWin", "cIGZWinPieMenu"], "classes": 1}
+{"iid": "0x1aff3bd4", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChoreoQueue", "nGZSceneDBAnim::cIChoreoQueue", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 2}
+{"iid": "0x1b0aab0e", "interface": "cIGZPersistWriter", "classes": 2}
+{"iid": "0x1b115b28", "candidates": ["nGZSceneDBAnim::cChannelTypeF4", "nGZSceneDBAnim::cChannelTypeQ", "nGZSceneDBAnim::cIChannelType", "nGZSceneDBAnim::cIChannelTypeF4", "nGZSceneDBAnim::cIChannelTypeQ"], "classes": 1}
+{"iid": "0x1b1e895a", "interface": "nGZEvent::cIEventSystemService", "classes": 1}
+{"iid": "0x1b26949e", "candidates": ["cITSBehaviorFinder", "cITSObjectFolder", "cTSObjectFolder"], "classes": 1}
+{"iid": "0x1b3637c6", "interface": "cIGZSndCompletionFunctionObject", "classes": 2}
+{"iid": "0x1b36c827", "interface": "cITSTreeProperties", "classes": 1}
+{"iid": "0x1b75b70b", "interface": "nGZGraphic4::cIImageSurface", "classes": 2}
+{"iid": "0x1b891e38", "interface": "nGZGraphic4::cITextureBaseDX", "classes": 2}
+{"iid": "0x1c585e30", "candidates": ["nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIRenderableNode", "nGZSceneGraph::cITransformNode"], "classes": 7}
+{"iid": "0x1c8e36aa", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cPartitionNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 1}
+{"iid": "0x1cdda073", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cCompactorBuilder", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cICompactorBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV"], "classes": 1}
+{"iid": "0x1cf94583", "interface": "nGZCommandParser::cIFileParser", "classes": 1}
+{"iid": "0x1d517d52", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0x1dd9c9de", "interface": "cIFreshCell", "classes": 1}
+{"iid": "0x206077d2", "interface": "cIGZSnd", "classes": 4}
+{"iid": "0x212cdc1f", "candidates": ["cGZWin", "cGZWinText", "cIGZWin", "cIGZWinText"], "classes": 1}
+{"iid": "0x21325207", "candidates": ["cGZWin", "cGZWinSlider", "cIGZWin", "cIGZWinSlider"], "classes": 2}
+{"iid": "0x21335c59", "candidates": ["cGZWin", "cGZWinLineInput", "cIGZWin", "cIGZWinLineInput"], "classes": 1}
+{"iid": "0x223b8812", "candidates": ["cRZSystemService", "cRZUnknownMT"], "classes": 2}
+{"iid": "0x22b9da52", "interface": "cIGZBufferResource", "classes": 1}
+{"iid": "0x22ba0121", "candidates": ["cGZWin", "cIGZWin"], "classes": 78}
+{"iid": "0x22c010cf", "candidates": ["cGZWin", "cGZWinToolTip", "cIGZWin", "cIGZWinToolTip"], "classes": 1}
+{"iid": "0x22c2eb1f", "interface": "cIGZWinCtrlMgr", "classes": 1}
+{"iid": "0x22e85d8e", "candidates": ["cIGZWinProc", "cITSWinProcDatingScoreMeter", "cRZWinProc4", "cTSWinProcDatingScoreMeter"], "classes": 1}
+{"iid": "0x231a1c57", "candidates": ["cGZWin", "cGZWinTextEdit", "cIGZWin", "cIGZWinTextEdit"], "classes": 2}
+{"iid": "0x25074b4d", "candidates": ["cRZSystemService", "cRZUnknownMT", "nGZSceneGraph::cISceneGraphSystem", "nGZSceneGraph::cISceneGraphSystemPrivate", "nGZSceneGraph::cSceneGraphSystem"], "classes": 1}
+{"iid": "0x2786ddc5", "candidates": ["cIGZCtrlCreator", "cITSCtrlCreator", "cTSCtrlCreator"], "classes": 1}
+{"iid": "0x2797d85a", "candidates": ["cGZWin", "cIGZWin", "cIGZWinMsgBox", "cITSWinPictureDialog", "cTSWinPictureDialog"], "classes": 2}
+{"iid": "0x2797f007", "candidates": ["cGZWin", "cIGZWin", "cIGZWinMsgBox", "cITSWinObjectDialogWrapper", "cITSWinPictureDialog", "cTSWinObjectDialogWrapper", "cTSWinPictureDialog"], "classes": 1}
+{"iid": "0x27d04a0d", "candidates": ["cGZWin", "cIGZWin", "cITSWinPieMenu", "cTSWinPieMenu"], "classes": 1}
+{"iid": "0x27d98e37", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanel", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanel", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x27e17d0a", "candidates": ["cIGZWinProc", "cITSWinProcPanelJob", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelJob", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x286d4a6a", "candidates": ["cGZDBSegmentPackedFile", "cGZPersistDBSegment", "cIGZDBSegmentPackedFile", "cIGZPersistDBSegment"], "classes": 1}
+{"iid": "0x287fb697", "interface": "cIGZSystemService", "classes": 52}
+{"iid": "0x292db38c", "interface": "cITSMainToolbar", "classes": 1}
+{"iid": "0x2a284d16", "interface": "nTSWorld::cIWallGraph", "classes": 1}
+{"iid": "0x2a5fe3e2", "candidates": ["nGZSceneGraph::cIIntersectionQueryStrategy", "nGZSceneGraph::cIQueryAnyStrategy", "nGZSceneGraph::cQueryAnyStrategy"], "classes": 1}
+{"iid": "0x2a8b1e97", "candidates": [".?AV?$cShaderComponentT@VcIAttributeColorScalar@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeColorScalar@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeColorScalar", "nGZSceneGraph::cIAttributeColorScalar"], "classes": 1}
+{"iid": "0x2a8b1e98", "candidates": [".?AV?$cShaderComponentT@VcIAttributeColorScalar@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeColorScalar@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeColorScalar", "nGZSceneGraph::cIAttributeColorScalar"], "classes": 1}
+{"iid": "0x2ab8190c", "candidates": ["nTSWorld::cWallAddSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x2ac44a90", "candidates": ["cGZWin", "cGZWinIMEComposition", "cGZWinTextEdit", "cIGZWin", "cIGZWinIMEComposition", "cIGZWinTextEdit"], "classes": 1}
+{"iid": "0x2ac44a93", "candidates": ["cGZWin", "cGZWinGen", "cGZWinIMECandidateList", "cIGZWin", "cIGZWinGen", "cIGZWinIMECandidateList"], "classes": 1}
+{"iid": "0x2ac44ae9", "interface": "cIGZWinIMEProxy", "classes": 1}
+{"iid": "0x2ae78a07", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDraw2D@nGZGraphic4@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGZDrawContextRenderToHardware", "cIGZDrawContextEngine", "cIGZDrawContextEngineFactory", "nGZGraphic4::cDraw2D", "nGZGraphic4::cIDraw2D"], "classes": 1}
+{"iid": "0x2b3f3457", "interface": "nGZGraphic4::cIPixelFormatABGRFloat", "classes": 1}
+{"iid": "0x2ba6a6f2", "candidates": [".?AV?$cCompositionTreeReadOnlyTraversalT@VcICustomStatisticsTraversal@nTSCommon@@@nGZSceneGraph@@", "nGZSceneGraph::cICompositionTreeReadOnlyTraversal", "nTSCommon::cCustomStatisticsTraversal", "nTSCommon::cICustomStatisticsTraversal"], "classes": 1}
+{"iid": "0x2ba81065", "candidates": ["nTSWorld::cTerrainRectElevationChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x2bd144df", "candidates": ["cGZLua5CommandGenerator", "cIGZCommandGenerator", "cIGZLua5CommandGenerator"], "classes": 1}
+{"iid": "0x2c0c10c8", "candidates": ["cITSNHoodOccupant", "cITSNHoodPropOccupant", "cTSNHoodOccupant", "cTSNHoodPropOccupant"], "classes": 1}
+{"iid": "0x2c16c5b9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPhoneBookDialog", "cITSWinProcPhoneBookServices", "cRZWinProc4", "cTSWinProcPhoneBookDialog", "cTSWinProcPhoneBookServices"], "classes": 1}
+{"iid": "0x2c1fd89d", "candidates": ["nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cITSTextureOverlayEntry", "nTSCASCore::cTSSkinBase", "nTSCASCore::cTSTextureOverlayEntry"], "classes": 1}
+{"iid": "0x2c2a7106", "interface": "cITSEffectMap", "classes": 3}
+{"iid": "0x2c323be7", "interface": "cITSUIThumbnailFactoryContext", "classes": 1}
+{"iid": "0x2c3388b7", "candidates": ["cITSUICommandTarget", "cITSUICommandTargetWindow", "cTSUICommandTarget", "cTSUICommandTargetWindow"], "classes": 1}
+{"iid": "0x2c3b973e", "candidates": ["cGZWin", "cGZWinBtn", "cIGZWin", "cIGZWinBtn", "cITSWinBtn", "cTSWinBtn"], "classes": 1}
+{"iid": "0x2c4484bf", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcGrid"], "classes": 2}
+{"iid": "0x2c4cc946", "candidates": [".?AV?$cShaderComponentT@VcIShaderControllerNotify@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIShaderControllerNotify@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIShaderControllerNotify", "nGZSceneGraph::cShaderControllerNotify"], "classes": 1}
+{"iid": "0x2c4cc947", "candidates": [".?AV?$cShaderComponentT@VcIShaderControllerNotify@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIShaderControllerNotify@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIShaderControllerNotify", "nGZSceneGraph::cShaderControllerNotify"], "classes": 1}
+{"iid": "0x2c4f2954", "interface": "nTSCASCore::cITSBinCatalog", "classes": 1}
+{"iid": "0x2c58baaf", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcMaterialCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcMaterialCatalog"], "classes": 1}
+{"iid": "0x2c69749d", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid"], "classes": 10}
+{"iid": "0x2c7ea02c", "candidates": ["cGZXmlFileWriter", "cGZXmlWriter", "cIGZXmlFileWriter", "cIGZXmlWriter"], "classes": 1}
+{"iid": "0x2c900fe6", "interface": "nTSWorld::cIWorldPool", "classes": 1}
+{"iid": "0x2ca4c07d", "candidates": ["cITSDisplayListRenderStrategy", "nGZSceneGraph::cIDisplayListRenderStrategy"], "classes": 2}
+{"iid": "0x2ca92615", "candidates": ["nGZLog::cGZLogFilterGroupLevels", "nGZLog::cIGZLogFilter", "nGZLog::cIGZLogFilterGroupLevels"], "classes": 1}
+{"iid": "0x2caa06e1", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentBin", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentBin"], "classes": 3}
+{"iid": "0x2cad02c4", "candidates": ["cIGZWinProc", "cITSWinProcCollectionDialog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcCollectionDialog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x2cb0ca2b", "candidates": ["cIGZWinProc", "cITSWinProcSelectCollectionDialog", "cRZWinProc4", "cTSWinProcSelectCollectionDialog"], "classes": 1}
+{"iid": "0x2cb230aa", "candidates": ["cITSFenceEntry", "cITSPatternEntryBase", "cTSFenceEntry", "cTSPatternBase"], "classes": 1}
+{"iid": "0x2cb4c095", "interface": "nGZGraphic4::cIPixelFormatAlphaLuminance", "classes": 1}
+{"iid": "0x2cb5fae3", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcFillDialog", "cRZWinProc4", "cTSWinProcFillDialog"], "classes": 1}
+{"iid": "0x2cca6dbb", "candidates": ["cIGZWinProc", "cITSWinProcModalProgressDialog", "cRZWinProc4", "cTSWinProcModalProgressDialog"], "classes": 1}
+{"iid": "0x2cd9a0b0", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcTutorialEpisodeCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcTutorialEpisodeCatalog"], "classes": 1}
+{"iid": "0x2ce456a1", "interface": "cITSMemorySimulator", "classes": 1}
+{"iid": "0x2ced4fc6", "interface": "nGZSceneGraph::cIShaderPreRenderStrategy", "classes": 1}
+{"iid": "0x2cf22a9b", "interface": "nTSCASCore::cITSCASSystem", "classes": 1}
+{"iid": "0x2d07d7f1", "candidates": ["cIGZWinProc", "cITSWinProcFamilyDetails", "cRZWinProc4", "cTSWinProcFamilyDetails"], "classes": 1}
+{"iid": "0x2d2df503", "interface": "nGZSceneGraph::cIShaderController", "classes": 19}
+{"iid": "0x2d2f66a8", "candidates": [".?AV?$cShaderComponentT@VcIValidateRenderShaderContext@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIValidateRenderShaderContext@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIValidateRenderShaderContext", "nGZSceneGraph::cValidateRenderShaderContext"], "classes": 1}
+{"iid": "0x2d2f66a9", "candidates": [".?AV?$cShaderComponentT@VcIValidateRenderShaderContext@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIValidateRenderShaderContext@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIValidateRenderShaderContext", "nGZSceneGraph::cValidateRenderShaderContext"], "classes": 1}
+{"iid": "0x2d4f4421", "candidates": ["cIGZWinProc", "cITSWinProcThumbnail", "cRZWinProc4", "cTSWinProcThumbnail"], "classes": 1}
+{"iid": "0x2d51f03a", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneDBAnim::cCinematicScene", "nGZSceneDBAnim::cICinematicScene", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x2d910704", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcNameObjectDialog", "cRZWinProc4", "cTSWinProcNameObjectDialog"], "classes": 1}
+{"iid": "0x2d98ee27", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcRewardsCatalog", "cRZWinProc4", "cTSWinProcGrid"], "classes": 3}
+{"iid": "0x2d9b72d2", "candidates": ["cIGZWinProc", "cITSWinProcCareerRewardThumbnail", "cRZWinProc4", "cTSWinProcCareerRewardThumbnail"], "classes": 1}
+{"iid": "0x2debcbac", "candidates": ["cIGZWinProc", "cITSWinProcAlbumShotsThumbnail", "cRZWinProc4", "cTSWinProcAlbumShotsThumbnail"], "classes": 1}
+{"iid": "0x2e9d120f", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodCreateNeighborhood", "cRZWinProc4", "cTSWinProcNeighborhoodCreateNeighborhood"], "classes": 1}
+{"iid": "0x2ea0bd5e", "interface": "cITSUICollegeMajorInfo", "classes": 1}
+{"iid": "0x2efe1873", "candidates": ["cGZPersistResourceManager", "cIGZPersistResourceManager", "cITSPersistSystem", "cRZSystemService", "cRZUnknownMT", "cTSPersistSystem", "nRZSceneGraph::cGroupNameTranslationProvider"], "classes": 1}
+{"iid": "0x2f5e4edc", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x2fa18730", "candidates": ["nGZSceneDBAnim::cActiveAnim", "nGZSceneDBAnim::cActiveAnimIK", "nGZSceneDBAnim::cActiveAnimLookAt", "nGZSceneDBAnim::cActiveAnimLookAtDog", "nGZSceneDBAnim::cActiveAnimSkeletal", "nGZSceneDBAnim::cIActiveAnim", "nGZSceneDBAnim::cIActiveAnimIK", "nGZSceneDBAnim::cIActiveAnimLookAt"], "classes": 1}
+{"iid": "0x3053cf67", "interface": "cITSDataTables", "classes": 1}
+{"iid": "0x306077d2", "interface": "cIGZSnd3D", "classes": 3}
+{"iid": "0x307220f9", "candidates": ["cIGZWinProc", "cITSWinProcBadgeGrid", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcBadgeGrid", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x30aa5f4d", "candidates": ["cITSExpenseReport", "cTSExpenseReport", "nTSBusiness::cExpenseReport", "nTSBusiness::cIExpenseReport"], "classes": 1}
+{"iid": "0x319a9e23", "candidates": ["cIGZWinProc", "cITSKissingPointsCodesDialog", "cRZWinProc4", "cTSKissingPointsCodesDialog", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog"], "classes": 1}
+{"iid": "0x31c88c00", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPurchaseContainedPetDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcPurchaseContainedPetDialog"], "classes": 1}
+{"iid": "0x3224fab9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGiveGift", "cRZWinProc4", "cTSWinProcGiveGift"], "classes": 1}
+{"iid": "0x32264781", "candidates": ["cIGZWinProc", "cITSWinProcGiveGiftThumbnail", "cRZWinProc4", "cTSWinProcGiveGiftThumbnail"], "classes": 1}
+{"iid": "0x32375443", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcObjectGrid"], "classes": 1}
+{"iid": "0x32f0fea5", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcJewelryGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcJewelryGrid"], "classes": 1}
+{"iid": "0x340cc6fd", "candidates": ["cIGZWinProc", "cITSWinProcCustomPlaylistDialog", "cRZWinProc4", "cTSWinProcCustomPlaylistDialog"], "classes": 1}
+{"iid": "0x34161833", "candidates": ["cIGZWinProc", "cITSWinProcLTAScorePopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcLTAScorePopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x37c86704", "candidates": ["cGZWin", "cGZWinFlatRect", "cGZWinGenTitleBar", "cIGZWin", "cIGZWinFlatRect", "cIGZWinGenTitleBar"], "classes": 1}
+{"iid": "0x37d98e44", "candidates": ["cIGZWinProc", "cITSWinProcBuyPanel", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcBuyPanel", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x37e17d16", "candidates": ["cIGZWinProc", "cITSWinProcPanelMotives", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelMotives", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x3aa52e64", "candidates": ["cGZWin", "cGZWinFileBrowser", "cIGZWin", "cIGZWinFileBrowser"], "classes": 1}
+{"iid": "0x3ac12b12", "candidates": ["cITSTreeSim", "cTSTreeSim"], "classes": 5}
+{"iid": "0x3ac7a210", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIAbstractBehaviorType@nGZEvent@@VcRefMultiThreaded@2@@nGZEvent@@", "cIGZCanvas", "cIGZCanvasMessaging", "cIGZCanvasW32", "nGZGraphic4::cGZCanvas"], "classes": 1}
+{"iid": "0x3ae4beaa", "interface": "cIGZAllocator", "classes": 1}
+{"iid": "0x3ae4beab", "interface": "cIGZAllocatorService", "classes": 1}
+{"iid": "0x3ae8bad2", "candidates": ["cGZWin", "cGZWinTreeView", "cIGZWin", "cIGZWinTreeView"], "classes": 1}
+{"iid": "0x3af85bb7", "interface": "cIGZSndMgr", "classes": 1}
+{"iid": "0x3afd825f", "interface": "cIGZSndDataSource", "classes": 4}
+{"iid": "0x3afeef61", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cAnimManager", "nGZSceneDBAnim::cIAnimManager", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0x3b2271c0", "candidates": ["cIGZIStream", "cIGZOStream", "cIGZSerializableStream", "cITSPersistDBRecord", "cRZIStream", "cRZOStream", "cRZSerializableStream", "cTSPersistDBRecord"], "classes": 1}
+{"iid": "0x3b253dc7", "candidates": ["nGZEvent::cIAbstractBehaviorType"], "classes": 61}
+{"iid": "0x3b93c5e7", "interface": "cIHitResource", "classes": 2}
+{"iid": "0x3c0437f9", "interface": "nGZGraphic4::cIDynamicVertexIndexArray", "classes": 1}
+{"iid": "0x3c0ac4a4", "interface": "nGZGraphic4::cIPatternBrush", "classes": 1}
+{"iid": "0x3c6eb1f0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIShape@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIShape@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcIShape@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIReferentNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x3ca0e8ab", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nGZSceneGraph::cISkinExtension", "nGZSceneGraph::cSkinExtension"], "classes": 1}
+{"iid": "0x3ce553fa", "candidates": [".?AV?$cConvexT@VcITranslatedCuboidShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cConvexSolid@V?$cCuboid@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@V?$cTranslation@$02U?$cTypeTraits@M@nGZNumerics@@@2@@nGZCompGeom@@VcIConvex@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIShape", "nGZCompGeom::cITranslatedCuboidShape", "nGZCompGeom::cTranslatedCuboidShape"], "classes": 1}
+{"iid": "0x3ce57cc0", "candidates": [".?AV?$cIShapeT@V?$cLine@$02U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@VcILinear3@2@@nGZCompGeom@@", ".?AV?$cLinear3T@VcILine3@nGZCompGeom@@@nGZCompGeom@@", "nGZCompGeom::cILine3", "nGZCompGeom::cILinear3", "nGZCompGeom::cIShape", "nGZCompGeom::cLine3"], "classes": 1}
+{"iid": "0x3ce57f31", "candidates": [".?AV?$cIShapeT@V?$cSegment@$02U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@VcILinear3@2@@nGZCompGeom@@", ".?AV?$cLinear3T@VcISegment3@nGZCompGeom@@@nGZCompGeom@@", "nGZCompGeom::cILinear3", "nGZCompGeom::cISegment3", "nGZCompGeom::cIShape", "nGZCompGeom::cSegment3"], "classes": 1}
+{"iid": "0x3cfeceb2", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cBoundingVolumeBuilder", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIBoundingVolumeBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV"], "classes": 1}
+{"iid": "0x406077d2", "candidates": ["cIGZSnd3DListener", "cIGZSnd3DListenerEx"], "classes": 2}
+{"iid": "0x412ce496", "candidates": ["cGZWin", "cGZWinCombo", "cIGZWin", "cIGZWinCombo"], "classes": 1}
+{"iid": "0x4132242b", "candidates": ["cGZWin", "cGZWinListBox", "cIGZWin", "cIGZWinListBox"], "classes": 1}
+{"iid": "0x4241330d", "interface": "cIGZCOM", "classes": 1}
+{"iid": "0x42e3ea4b", "interface": "cIGZWinKeyAcceleratorRes", "classes": 1}
+{"iid": "0x4512dd13", "candidates": ["nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode"], "classes": 16}
+{"iid": "0x452294aa", "interface": "cIGZMessageTarget2", "classes": 65}
+{"iid": "0x456b8543", "interface": "cITSPersistResource", "classes": 3}
+{"iid": "0x456b8f1d", "interface": "cIGZPersistResource", "classes": 29}
+{"iid": "0x477803bc", "candidates": ["cIGZOStream", "cIGZWinProc", "cITSWinCheatConsole", "cRZOStream", "cRZSystemService", "cRZTextOStream", "cRZUnknownMT", "cTSWinCheatConsole"], "classes": 1}
+{"iid": "0x47aa34da", "interface": "cIGZWinProcMgr", "classes": 1}
+{"iid": "0x47e17d0f", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcPanelRelationships", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcPanelRelationships"], "classes": 1}
+{"iid": "0x489b753d", "candidates": ["cIGZFileNameToResKeyConverter", "nTSSG::cIVideoBroadcastManager", "nTSSG::cVideoBroadcastManager"], "classes": 1}
+{"iid": "0x48e9562e", "interface": "cIGZTimerService", "classes": 1}
+{"iid": "0x49596972", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIMaterialDefinition", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cMaterialDefinition", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x499743df", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneDBAnim::cAnimScene", "nGZSceneDBAnim::cIAnimScene", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x4998d917", "candidates": ["nGZGraphic4::cIVertexIndexArrayDX"], "classes": 2}
+{"iid": "0x49d02f0b", "interface": "nGZSceneGraph::cIDisplayList", "classes": 1}
+{"iid": "0x4a0b687a", "candidates": [".?AV?$cShaderComponentT@VcIApplyFFLightStates@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyFFLightStates@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyFFLightStates", "nGZSceneGraph::cIApplyFFLightStates"], "classes": 1}
+{"iid": "0x4a0b687b", "candidates": [".?AV?$cShaderComponentT@VcIApplyFFLightStates@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyFFLightStates@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyFFLightStates", "nGZSceneGraph::cIApplyFFLightStates"], "classes": 1}
+{"iid": "0x4a490e00", "candidates": ["cITSCheatSystem", "cRZSystemService", "cRZUnknownMT", "cTSCheatSystem", "nGZCommandParser::cBaseParser", "nGZCommandParser::cIBaseParser", "nGZCommandParser::cParserIsState", "nGZCommandParser::cState"], "classes": 1}
+{"iid": "0x4a5a7223", "candidates": ["nGZGraphic4::cISurface"], "classes": 6}
+{"iid": "0x4ab8192e", "candidates": ["nTSWorld::cWallRemoveSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x4ab81933", "candidates": ["nTSWorld::cWallPatternChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x4aba86dd", "interface": "cITSInventoryToken", "classes": 1}
+{"iid": "0x4af76d8c", "interface": "cITSCommonSystem", "classes": 1}
+{"iid": "0x4b05e995", "interface": "nGZSceneGraph::cITextureManager", "classes": 1}
+{"iid": "0x4b2ea3b3", "interface": "cIGZDrawSystem", "classes": 1}
+{"iid": "0x4b42da53", "candidates": ["cGZWin", "cGZWinScrollbar2", "cIGZWin", "cIGZWinScrollbar2"], "classes": 1}
+{"iid": "0x4b4bcfd9", "candidates": ["nTSWorld::cFencePostAddSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x4b536705", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDeviceDX@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cDeviceDX", "nGZGraphic4::cIDevice", "nGZGraphic4::cIDeviceDX"], "classes": 1}
+{"iid": "0x4b6b9c9b", "interface": "cIGZExpatContentHandler", "classes": 4}
+{"iid": "0x4b6b9c9f", "candidates": ["cIGZExpatCommentHandler", "cIGZExpatDefaultHandler", "cIGZExpatDtdHandler", "cIGZExpatExternalEntityReferenceHandler", "cIGZExpatProcessingInstructionHandler"], "classes": 3}
+{"iid": "0x4b6b9ca3", "candidates": ["cIGZExpatCommentHandler", "cIGZExpatDefaultHandler", "cIGZExpatDtdHandler", "cIGZExpatExternalEntityReferenceHandler", "cIGZExpatProcessingInstructionHandler"], "classes": 4}
+{"iid": "0x4b70433e", "candidates": ["nTSWorld::cWaterElevationChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x4b79c1a9", "candidates": ["cGZSndEa", "cIGZSndDataSourceHolder", "cIGZSndEaEffects", "cIGZSndGetElapsedTime", "cIGZSndStreamed"], "classes": 1}
+{"iid": "0x4b8c39e4", "candidates": ["cGZCommandParameterSet", "cIGZCommandParameterSet"], "classes": 1}
+{"iid": "0x4b8c39e5", "candidates": ["cGZCommandParameterSet", "cIGZCommandParameterSet"], "classes": 1}
+{"iid": "0x4ba8123a", "interface": "cITSAudioSoundManager", "classes": 1}
+{"iid": "0x4bb92320", "candidates": ["cITSUISimEditor", "cTSUISimEditorBase"], "classes": 2}
+{"iid": "0x4bb92321", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cTSUICASComponent"], "classes": 17}
+{"iid": "0x4bb92fef", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChannelUberOutlet", "nGZSceneDBAnim::cChannelUberOutletXYZ", "nGZSceneDBAnim::cIChannelUberOutlet", "nGZSceneDBAnim::cIChannelUberOutletXYZ", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0x4bc50829", "candidates": ["cITSUINotificationService", "cITSUIService", "cTSUINotificationService", "cTSUIService"], "classes": 1}
+{"iid": "0x4bd0e45b", "candidates": ["cITSNHoodFloraOccupant", "cITSNHoodOccupant", "cTSNHoodFloraOccupant", "cTSNHoodOccupant"], "classes": 1}
+{"iid": "0x4c0874d7", "candidates": ["cGZWin", "cGZWinDragAndDropManager", "cIGZWin", "cIGZWinDragAndDropManager", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x4c15807c", "candidates": ["nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cITSSkinToneEntry", "nTSCASCore::cTSSkinBase", "nTSCASCore::cTSSkinToneEntry"], "classes": 1}
+{"iid": "0x4c168bfe", "candidates": [".?AV?$cShaderComponentT@VcIApplyNonStandardLightState@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyNonStandardLightState@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyNonStandardLightState", "nGZSceneGraph::cIApplyNonStandardLightState"], "classes": 1}
+{"iid": "0x4c168bff", "candidates": [".?AV?$cShaderComponentT@VcIApplyNonStandardLightState@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyNonStandardLightState@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyNonStandardLightState", "nGZSceneGraph::cIApplyNonStandardLightState"], "classes": 1}
+{"iid": "0x4c279410", "interface": "cITSUIThumbnailFactory", "classes": 20}
+{"iid": "0x4c3388eb", "candidates": ["cITSUICommandTarget", "cTSUICommandTarget"], "classes": 1}
+{"iid": "0x4c4c96a0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x4c4f4a15", "candidates": ["cIGZFileNameToResKeyConverter", "nTSSG::cIVideoBroadcastManager", "nTSSG::cVideoBroadcastManager"], "classes": 1}
+{"iid": "0x4c697e55", "candidates": ["cITSModelMaterialEntry", "cITSModelMaterialEntryBase", "cTSMaterialBase", "cTSModelMaterialEntry"], "classes": 1}
+{"iid": "0x4c6c0893", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentAccessories", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentAccessories"], "classes": 1}
+{"iid": "0x4c6c9c85", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentBin", "nTSUICAS::cITSUICASComponentSimBin", "nTSUICAS::cTSUICASComponent"], "classes": 1}
+{"iid": "0x4c7ccd39", "candidates": ["cIGZNetSocket", "cIGZNetStreamSSLSocket", "cIGZNetStreamSocket", "cRZNetSocket", "cRZNetStreamSSLSocket", "cRZNetStreamSocket"], "classes": 1}
+{"iid": "0x4c8004f0", "candidates": ["cIGZWinProc", "cRZWinProc4", "nTSUI::cITSWinProcViewStoryAlbum", "nTSUI::cTSWinProcViewStoryAlbum"], "classes": 1}
+{"iid": "0x4c8cc5ab", "interface": "cITSPatternCatalog", "classes": 1}
+{"iid": "0x4c96818d", "interface": "nGZGraphic4::cIPixelFormatRGBColorSpace", "classes": 4}
+{"iid": "0x4c9d07be", "interface": "nTSSG::cINHoodAutomata", "classes": 1}
+{"iid": "0x4cad05dd", "candidates": ["cIGZWinProc", "cITSWinProcIconThumbnail", "cRZWinProc4", "cTSWinProcIconThumbnail"], "classes": 1}
+{"iid": "0x4cb25916", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGrid", "cITSWinProcSelectItemsDialog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcSelectItemsDialog"], "classes": 1}
+{"iid": "0x4cbf3459", "candidates": ["cIGZWinProc", "cITSWinProcWallChooser", "cRZWinProc4", "cTSWinProcWallChooser"], "classes": 1}
+{"iid": "0x4cc750ad", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelCamera", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelCamera", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x4cd9da98", "candidates": ["cITSTutorialManager", "cITSUIService", "cTSTutorialManager", "cTSUIService"], "classes": 1}
+{"iid": "0x4d0817c1", "candidates": [".?AV?$cShaderComponentT@VcIApplyForceDepthTestFailCondition@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyForceDepthTestFailCondition@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyForceDepthTestFailCondition", "nGZSceneGraph::cIApplyForceDepthTestFailCondition"], "classes": 1}
+{"iid": "0x4d0817c2", "candidates": [".?AV?$cShaderComponentT@VcIApplyForceDepthTestFailCondition@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyForceDepthTestFailCondition@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyForceDepthTestFailCondition", "nGZSceneGraph::cIApplyForceDepthTestFailCondition"], "classes": 1}
+{"iid": "0x4d0aa078", "candidates": ["cIGZWinProc", "cITSWinProcTutorialDialog", "cRZWinProc4", "cTSWinProcTutorialDialog"], "classes": 1}
+{"iid": "0x4d3c7a05", "candidates": ["cGZWin", "cIGZWin", "cITSWinActionQueueIcon", "cTSWinActionQueueIcon"], "classes": 1}
+{"iid": "0x4d7fd97e", "interface": "cITSAudioTSObjectUpdateDemon", "classes": 1}
+{"iid": "0x4d87defa", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV", "nGZSceneGraph::cIOptimizedGeometryBuilder", "nGZSceneGraph::cOptimizedGeometryBuilder"], "classes": 1}
+{"iid": "0x4d8fb504", "candidates": ["cIGZWinProc", "cITSWinProcPanelWantsAndFears", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelWantsAndFears", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x4d925c60", "candidates": ["cIGZWinProc", "cITSWinProcWantThumbnail", "cRZWinProc4", "cTSWinProcWantThumbnail"], "classes": 1}
+{"iid": "0x4d9ccdad", "candidates": ["cGZWin", "cGZWinBMP", "cIGZWin", "cIGZWinBMP", "cITSWinAnimatedBMP", "cTSWinAnimatedBMP"], "classes": 1}
+{"iid": "0x4db89b60", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIMaterialDefinition", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cMaterialDefinition", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x4dcadb79", "candidates": ["cITSPatternEntryBase", "cITSTerrainPaintEntry", "cTSPatternBase", "cTSTerrainPaintEntry"], "classes": 1}
+{"iid": "0x4dd53cc3", "candidates": ["cIGZWinProc", "cITSWinProcPackageChoiceDialog", "cRZWinProc4", "cTSWinProcPackageChoiceDialog"], "classes": 1}
+{"iid": "0x4dd5420e", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcWantInfoPopup", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcWantInfoPopup"], "classes": 1}
+{"iid": "0x4ddffa06", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraGenericController", "cITSCameraSmoothSims1Controller", "cTSCameraGenericController", "cTSCameraSmoothSims1Controller"], "classes": 4}
+{"iid": "0x4debd8b7", "candidates": ["cIGZWinProc", "cITSWinProcAlbumShotsBin", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcAlbumShotsBin", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x4dee64cf", "interface": "nGZGraphic4::cILockableRenderTarget", "classes": 1}
+{"iid": "0x4e9c59c7", "candidates": ["cITSNeighborDataImportExportContext", "cITSNeighborhoodDataImportExportContext", "cTSNeighborhoodDataImportExportContext"], "classes": 1}
+{"iid": "0x4ea0b488", "candidates": ["cITSUICollegeSupport", "cITSUIService", "cTSUICollegeSupport", "cTSUIService"], "classes": 1}
+{"iid": "0x4ef8f0b9", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x4f0491e7", "interface": "nTSCASCore::cITSSkinFilter", "classes": 2}
+{"iid": "0x4f46c330", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x4f5ea653", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcRewardsCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcInventory", "cTSWinProcInventoryPanelBase"], "classes": 1}
+{"iid": "0x4f8f6fa9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcManageGroups", "cRZWinProc4", "cTSWinProcManageGroups"], "classes": 1}
+{"iid": "0x4fa2cfe0", "candidates": ["cIGZWinProc", "cITSWinProcPanelChemistry", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelChemistry", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x507354de", "interface": "cITSBadge", "classes": 1}
+{"iid": "0x5089e376", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcRewardsCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcInventory", "cTSWinProcInventoryPanelBase"], "classes": 1}
+{"iid": "0x509bf559", "interface": "cITSUIMultiObjectSelectEntryObject", "classes": 1}
+{"iid": "0x50b4ee7f", "candidates": ["nTSUICAS::cITSFragmentFilter", "nTSUICAS::cTSFragmentFilterBase"], "classes": 2}
+{"iid": "0x50ede660", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcFileThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0x51509de7", "interface": "cITSPersistDBSegmentInfo", "classes": 1}
+{"iid": "0x5171c0e8", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSUISimCtrl", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcLearnedBehaviorsGrid"], "classes": 1}
+{"iid": "0x5171c6dc", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcLearnedBehaviorThumbnail"], "classes": 1}
+{"iid": "0x5181420f", "interface": "cITSGameTipService", "classes": 1}
+{"iid": "0x5181c4cc", "interface": "cITSTradeableRewardsService", "classes": 1}
+{"iid": "0x51f85085", "interface": "cIGZSelfDescribing", "classes": 15}
+{"iid": "0x523116c0", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcJuicerDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcJuicerDialog", "cTSWinProcTwoGridsDialogBase"], "classes": 1}
+{"iid": "0x533c4d45", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGoOnVacationDialog", "cRZWinProc4", "cTSWinProcGoOnVacationDialog"], "classes": 1}
+{"iid": "0x5386d516", "candidates": ["cGZWin", "cGZWinGen", "cIGZWin", "cIGZWinGen"], "classes": 4}
+{"iid": "0x53910e0e", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGoOnHoneymoonDialog", "cRZWinProc4", "cTSWinProcGoOnHoneymoonDialog"], "classes": 1}
+{"iid": "0x54092195", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcNameSongDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcNameSongDialog"], "classes": 1}
+{"iid": "0x54ed19d7", "candidates": ["cGZWin", "cIGZWin", "cITSWinCalloutBox", "cITSWinMultiIconCalloutBox", "cTSWinCalloutBox", "cTSWinMultiIconCalloutBox"], "classes": 1}
+{"iid": "0x54fdd9bc", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcWitchSpellbook", "cRZWinProc4", "cTSWinProcWitchSpellbook"], "classes": 1}
+{"iid": "0x5a355ad5", "candidates": [".?AV?$cCompositionTreeReadOnlyTraversalT@VcICustomStatisticsTraversal@nTSSG@@@nGZSceneGraph@@", ".?AV?$cCustomCGReadOnlyTraversalT@VcICustomStatisticsTraversal@nTSSG@@@nTSSG@@", "nGZSceneGraph::cICompositionTreeReadOnlyTraversal", "nTSSG::cCustomStatisticsTraversal", "nTSSG::cICustomCGReadOnlyTraversal", "nTSSG::cICustomStatisticsTraversal"], "classes": 1}
+{"iid": "0x5a356159", "candidates": ["cGZLegacyControl", "cIGZLegacyControl", "cIGZRenderControl", "cIGZScriptableControl"], "classes": 1}
+{"iid": "0x5a6216f6", "candidates": ["cEdithMTObject", "cEdithObject", "cIEdithMTObject", "cIEdithObject", "cITSObject", "cITSTreeSim", "cTSObject", "cTSTreeSim"], "classes": 1}
+{"iid": "0x5a69d3d5", "candidates": ["cEdithObject", "cIEdithObject", "cITSObject", "cITSPerson", "cITSTreeSim", "cTSObject", "cTSPerson", "cTSTreeSim"], "classes": 1}
+{"iid": "0x5a7716f5", "interface": "cIEdithObjectFunction", "classes": 1}
+{"iid": "0x5ac389b6", "interface": "nGZGraphic4::cIPixelFormatDepthStencil", "classes": 1}
+{"iid": "0x5aef607b", "candidates": ["nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode"], "classes": 16}
+{"iid": "0x5afeed72", "candidates": ["cRZSystemService", "cRZUnknownMT", "nGZSceneDBAnim::cISceneDBAnimSystem", "nGZSceneDBAnim::cSceneDBAnimSystem"], "classes": 1}
+{"iid": "0x5b0aaa74", "interface": "cIGZPersistSerializable2", "classes": 54}
+{"iid": "0x5b1aa57c", "interface": "nGZSceneDBAnim::cISharedChannelUniformFrames", "classes": 1}
+{"iid": "0x5b267c7c", "interface": "cITSBehaviorTree", "classes": 1}
+{"iid": "0x5b267c89", "interface": "cITSBehaviorConstants", "classes": 1}
+{"iid": "0x5b30e7b3", "candidates": ["cIGZSnd3DListener", "cIGZSnd3DListenerEx"], "classes": 2}
+{"iid": "0x5b34f0af", "interface": "cIGZSndUpdateTarget", "classes": 5}
+{"iid": "0x5b523ba4", "interface": "cIGZSndEventStd", "classes": 2}
+{"iid": "0x5b637209", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcICanvasW32@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cCanvasW32", "nGZGraphic4::cICanvas", "nGZGraphic4::cICanvasW32"], "classes": 1}
+{"iid": "0x5b672736", "interface": "nGZGraphic4::cIPixelFormatUnknown", "classes": 1}
+{"iid": "0x5b71b5ce", "interface": "nGZGraphic4::cISurfaceDX", "classes": 5}
+{"iid": "0x5b840091", "candidates": ["nGZGraphic4::cIShaderProgram", "nGZGraphic4::cIShaderProgramDX", "nGZGraphic4::cIVertexShaderDX", "nGZGraphic4::cVertexShaderDX"], "classes": 1}
+{"iid": "0x5b891e1e", "candidates": ["nGZGraphic4::cITexture"], "classes": 2}
+{"iid": "0x5ba38381", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 17}
+{"iid": "0x5bafb147", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryDataContainer", "nGZSceneGraph::cIGeometryDataContainer", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x5c15462c", "candidates": ["nGZSceneDBAnim::cActiveAnim", "nGZSceneDBAnim::cActiveAnimIK", "nGZSceneDBAnim::cActiveAnimSkeletal", "nGZSceneDBAnim::cIActiveAnim", "nGZSceneDBAnim::cIActiveAnimIK", "nGZSceneDBAnim::cIActiveAnimSkeletal"], "classes": 3}
+{"iid": "0x5ca10ca0", "interface": "nGZSceneGraph::cIFindBonesTraversal", "classes": 1}
+{"iid": "0x5ca76db6", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIViewerRefNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cRenderableNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cViewerRefNodeBaseT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cViewerRefNodeT@VcIViewerRefNode@nGZSceneGraph@@VcViewerRefNodeImpl@2@@nGZSceneGraph@@"], "classes": 1}
+{"iid": "0x5cd6bfe7", "interface": "nPathPlanner::cIQuadTree", "classes": 1}
+{"iid": "0x5ce57549", "candidates": ["nGZCompGeom::cIBound", "nGZCompGeom::cIShape"], "classes": 6}
+{"iid": "0x5d4c6b90", "interface": "cIGZSndPropertyCache", "classes": 1}
+{"iid": "0x5d4f2bc3", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 3}
+{"iid": "0x5d4f2ed2", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 2}
+{"iid": "0x5dd9d787", "interface": "cIFreshCellPlayer", "classes": 1}
+{"iid": "0x6054a2fb", "interface": "cIGZRealtimeDebugDisplay", "classes": 1}
+{"iid": "0x612ce0c3", "candidates": ["cGZWin", "cGZWinSpinner", "cIGZWin", "cIGZWinSpinner"], "classes": 1}
+{"iid": "0x61325a2d", "candidates": ["cGZWin", "cGZWinScrollbar", "cGZWinSlider", "cIGZWin", "cIGZWinScrollbar", "cIGZWinSlider"], "classes": 1}
+{"iid": "0x652294bc", "interface": "cIGZMessageQueueManager2", "classes": 1}
+{"iid": "0x652294c7", "interface": "cIGZMessageServer2", "classes": 1}
+{"iid": "0x65297976", "interface": "cIGZMessage2Standard", "classes": 4}
+{"iid": "0x656b8efc", "candidates": ["cGZPersistResourceManager", "cIGZPersistResourceManager", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x656b8f0c", "candidates": ["cGZPersistDBSegment", "cIGZPersistDBSegment"], "classes": 4}
+{"iid": "0x656ddc26", "interface": "cIGZPersistBufferResourceFactory", "classes": 1}
+{"iid": "0x66b217a1", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIAbstractBehaviorType@nGZEvent@@VcRefMultiThreaded@2@@nGZEvent@@", "cIGZCanvas", "cIGZCanvasMessaging", "cIGZCanvasW32", "nGZGraphic4::cGZCanvas"], "classes": 1}
+{"iid": "0x678d1e84", "candidates": ["cGZWin", "cGZWinCustom", "cIGZWin", "cIGZWinCustom"], "classes": 1}
+{"iid": "0x67e17d05", "candidates": ["cIGZWinProc", "cITSWinProcPanelPersonality", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelPersonality", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x6834ba24", "interface": "cITSUIPaintingService", "classes": 1}
+{"iid": "0x694312a3", "candidates": ["nGZGraphic4::cITextureBase"], "classes": 3}
+{"iid": "0x6956babc", "candidates": ["cITSEffectsParser", "cTSEffectsParser", "nGZCommandParser::cBaseParser", "nGZCommandParser::cIBaseParser", "nGZCommandParser::cParserIsState", "nGZCommandParser::cState"], "classes": 1}
+{"iid": "0x696d015c", "candidates": ["cRZUnknown"], "classes": 2}
+{"iid": "0x69ff7545", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFMaterial@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFMaterial@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFMaterial", "nGZSceneGraph::cIAttributeFFMaterial"], "classes": 1}
+{"iid": "0x69ff7546", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFMaterial@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFMaterial@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFMaterial", "nGZSceneGraph::cIAttributeFFMaterial"], "classes": 1}
+{"iid": "0x6a6fd04d", "candidates": ["nGZSceneDBAnim::cActiveAnim", "nGZSceneDBAnim::cActiveAnimIK", "nGZSceneDBAnim::cActiveAnimLookAt", "nGZSceneDBAnim::cActiveAnimSkeletal", "nGZSceneDBAnim::cIActiveAnim", "nGZSceneDBAnim::cIActiveAnimIK", "nGZSceneDBAnim::cIActiveAnimLookAt", "nGZSceneDBAnim::cIActiveAnimSkeletal"], "classes": 2}
+{"iid": "0x6a7b33bb", "candidates": ["nGZSceneGraph::cDataListItem", "nGZSceneGraph::cIDataListItem"], "classes": 1}
+{"iid": "0x6a7b33c3", "candidates": ["nGZSceneGraph::cDataListItem", "nGZSceneGraph::cIDataListItem"], "classes": 1}
+{"iid": "0x6a836d51", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cDataListExtension", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIDataListExtension", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0x6a970429", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcITextureLight@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cLightT@VcITextureLight@nGZSceneGraph@@$0DOI@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcITextureLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcITextureLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cEnvironmentCubeLight", "nGZSceneGraph::cILight"], "classes": 1}
+{"iid": "0x6ab81938", "candidates": ["nTSWorld::cFloorPatternChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x6ab8193d", "candidates": ["nTSWorld::cFloorElevationChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x6b0446eb", "candidates": ["cGZSndEa", "cGZSndEa3d", "cIGZSndDataSourceHolder", "cIGZSndEa3d", "cIGZSndEaEffects", "cIGZSndGetElapsedTime", "cIGZSndStreamed"], "classes": 1}
+{"iid": "0x6b2811a6", "candidates": ["cGZLua5", "cGZLua5Thread", "cIGZLua5", "cIGZLua5Thread"], "classes": 1}
+{"iid": "0x6b2ea76c", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDraw2D@nGZGraphic4@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGZDrawContextRenderToHardware", "cIGZDrawContextEngine", "cIGZDrawContextEngineFactory", "nGZGraphic4::cDraw2D", "nGZGraphic4::cIDraw2D"], "classes": 1}
+{"iid": "0x6b40d998", "interface": "nTSSG::cITerrain", "classes": 1}
+{"iid": "0x6b6afdd1", "candidates": ["nTSWorld::cTerrainElevationChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x6b6b01cd", "interface": "cIGZExpatXmlParser", "classes": 1}
+{"iid": "0x6b6b9ca6", "candidates": ["cIGZExpatCommentHandler", "cIGZExpatDefaultHandler", "cIGZExpatDtdHandler", "cIGZExpatExternalEntityReferenceHandler", "cIGZExpatProcessingInstructionHandler"], "classes": 3}
+{"iid": "0x6b6b9ca9", "candidates": ["cIGZExpatCommentHandler", "cIGZExpatDefaultHandler", "cIGZExpatDtdHandler", "cIGZExpatExternalEntityReferenceHandler", "cIGZExpatProcessingInstructionHandler"], "classes": 3}
+{"iid": "0x6b6b9cad", "candidates": ["cIGZExpatCommentHandler", "cIGZExpatDefaultHandler", "cIGZExpatDtdHandler", "cIGZExpatExternalEntityReferenceHandler", "cIGZExpatProcessingInstructionHandler"], "classes": 3}
+{"iid": "0x6b943be3", "candidates": ["cIGZWinProc", "cITSWinProcSimChooserThumbnail", "cRZWinProc4"], "classes": 2}
+{"iid": "0x6ba17dc8", "candidates": ["cIGZWinProc", "cITSWinProcRelationshipThumbnail", "cRZWinProc4", "cTSWinProcRelationshipThumbnail"], "classes": 1}
+{"iid": "0x6bc5f56d", "candidates": ["cGZWin", "cIGZWin", "cITSWinNotification", "cITSWinTextNotification", "cTSWinNotification", "cTSWinTextNotification"], "classes": 1}
+{"iid": "0x6bd0dc57", "interface": "cITSNHoodOccupantManager", "classes": 1}
+{"iid": "0x6bd4d6ce", "candidates": ["cITSNHoodOccupant", "cITSNHoodRoadOccupant", "cITSNHoodRoadOccupantWithModel", "cTSNHoodOccupant", "cTSNHoodRoadOccupant", "cTSNHoodRoadOccupantWithModel"], "classes": 1}
+{"iid": "0x6bdf04ba", "candidates": ["cIGZWinProc", "cITSWinProcFillBar", "cITSWinProcGradientFillBar", "cRZWinProc4", "cTSWinProcGradientFillBar"], "classes": 1}
+{"iid": "0x6bf97e03", "interface": "cITSLotInfo", "classes": 1}
+{"iid": "0x6c02c311", "candidates": ["nGZGraphic4::cDeviceEnumDX", "nGZGraphic4::cIDeviceEnum", "nGZGraphic4::cIDeviceEnumDX"], "classes": 1}
+{"iid": "0x6c04110f", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodMainMenu", "cRZWinProc4"], "classes": 2}
+{"iid": "0x6c360cec", "interface": "nTSSG::cILotImposterDisplay", "classes": 1}
+{"iid": "0x6c58971c", "interface": "cITSBaseLotInfo", "classes": 1}
+{"iid": "0x6c69658c", "interface": "cITSMaterialCatalog", "classes": 1}
+{"iid": "0x6c7065ac", "candidates": ["nTSWorld::cSupportChanged", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x6c870723", "interface": "cITSFamilyRelationship", "classes": 1}
+{"iid": "0x6c93b561", "candidates": ["nTSCASCore::cITSPartNeutralEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartNeutralEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x6c93bf64", "candidates": ["nTSCASCore::cITSPartRegionMaskEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartRegionMaskEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x6c9809ee", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelPerformance", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelPerformance", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x6c980af0", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelSound", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelSound", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x6c9a93a2", "candidates": ["cIGZWinProc", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x6ca51def", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentOverlays", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentOverlays"], "classes": 1}
+{"iid": "0x6cb38dfd", "candidates": ["cIGZWinProc", "cITSWinProcObjectThumbnail", "cRZWinProc4", "cTSWinProcObjectThumbnail"], "classes": 1}
+{"iid": "0x6cbf8d2e", "candidates": ["cIGZWinProc", "cITSWinProcPIP", "cRZWinProc4", "cTSWinProcPIP"], "classes": 1}
+{"iid": "0x6cc39f29", "candidates": ["cIGZWinProc", "cITSWinProcSongTrack", "cRZWinProc4", "cTSWinProcSongTrack"], "classes": 1}
+{"iid": "0x6ccdffb5", "candidates": ["cIGZWinProc", "cITSWinProcClothingThumbnail", "cRZWinProc4", "cTSWinProcClothingThumbnail"], "classes": 1}
+{"iid": "0x6ccdffb6", "candidates": ["cIGZWinProc", "cITSWinProcSewClothingThumbnail", "cRZWinProc4", "cTSWinProcSewClothingThumbnail"], "classes": 1}
+{"iid": "0x6ccee4e4", "candidates": ["cIGZWinProc", "cITSWinProcClothingGrid", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcClothingGrid", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x6ccee4e5", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcSewClothingGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcSewClothingGrid"], "classes": 1}
+{"iid": "0x6cd04176", "interface": "cITSPersistResKeyList", "classes": 1}
+{"iid": "0x6ce2e072", "interface": "nGZSceneDBAnim::cChannelUberAttribute", "classes": 1}
+{"iid": "0x6ce2f848", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChannelUberOutlet", "nGZSceneDBAnim::cChannelUberOutletAttribute", "nGZSceneDBAnim::cIChannelUberOutlet", "nGZSceneDBAnim::cIChannelUberOutletAttribute", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0x6d00efd4", "candidates": ["cIGZWinProc", "cITSWinProcCASSimChooser", "cITSWinProcSimChooser", "cRZWinProc4", "cTSWinProcCASSimChooser"], "classes": 1}
+{"iid": "0x6d00efe4", "candidates": ["cIGZWinProc", "cITSWinProcCASSimChooserHead", "cITSWinProcSimChooserThumbnail", "cRZWinProc4", "cTSWinProcCASSimChooserHead"], "classes": 1}
+{"iid": "0x6d3c7223", "candidates": ["cITSUIActionQueue", "cITSUIService", "cTSUIActionQueue", "cTSUIService"], "classes": 1}
+{"iid": "0x6d599599", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcRelationshipDescription", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcRelationshipDescription"], "classes": 1}
+{"iid": "0x6d59b799", "candidates": [".?AV?$cShaderComponentT@VcIApplyUserLightState@nTSSG@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyUserLightState@nTSSG@@@nGZSceneGraph@@", "nTSSG::cApplyUserLightState", "nTSSG::cIApplyUserLightState"], "classes": 1}
+{"iid": "0x6d59b79a", "candidates": [".?AV?$cShaderComponentT@VcIApplyUserLightState@nTSSG@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyUserLightState@nTSSG@@@nGZSceneGraph@@", "nTSSG::cApplyUserLightState", "nTSSG::cIApplyUserLightState"], "classes": 1}
+{"iid": "0x6d619371", "candidates": ["cITSCANHEntry", "cITSPatternEntryBase", "cTSCANHEntry", "cTSPatternBase"], "classes": 1}
+{"iid": "0x6d9ba4a8", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcSetAspirationDialog", "cRZWinProc4", "cTSWinProcSetAspirationDialog"], "classes": 1}
+{"iid": "0x6da279a3", "candidates": ["cGZWin", "cIGZWin", "cITSWinReiaPlayer", "cTSWinReiaPlayer"], "classes": 1}
+{"iid": "0x6db5bf2e", "interface": "cITSDataImportExportContext", "classes": 3}
+{"iid": "0x6db6f3ff", "interface": "cITSFamilyDataImportExportContext", "classes": 2}
+{"iid": "0x6dd54721", "candidates": ["cIGZWinProc", "cITSWinProcAspirationScorePopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcAspirationScorePopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x6dee469c", "candidates": ["cIGZWinProc", "cITSWinProcAlbumBlogBin", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcAlbumBlogBin", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x6df17b79", "candidates": [".?AV?$cShaderComponentT@VcIApplyStencilStateForOverlappingReflections@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyStencilStateForOverlappingReflections@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyStencilStateForOverlappingReflections", "nGZSceneGraph::cIApplyStencilStateForOverlappingReflections"], "classes": 1}
+{"iid": "0x6df17b7a", "candidates": [".?AV?$cShaderComponentT@VcIApplyStencilStateForOverlappingReflections@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyStencilStateForOverlappingReflections@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyStencilStateForOverlappingReflections", "nGZSceneGraph::cIApplyStencilStateForOverlappingReflections"], "classes": 1}
+{"iid": "0x6ea603ce", "interface": "cITSAudioResource", "classes": 2}
+{"iid": "0x6ea9d920", "candidates": ["cIGZWinProc", "cITSWinProcMajorDescriptionPopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcMajorDescriptionPopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x706b65d2", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcProductCustomizationDialog", "cRZWinProc4", "cTSWinProcProductCustomizationDialog"], "classes": 1}
+{"iid": "0x70889d32", "candidates": ["cIGZWinProc", "cITSWinProcManageBusiness", "cRZWinProc4", "cTSWinProcManageBusiness"], "classes": 1}
+{"iid": "0x70ecc699", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcFileThumbnailGrid", "cTSWinProcGrid", "cTSWinProcGrid2"], "classes": 1}
+{"iid": "0x713ba27b", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentPetCoatColors", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentPetCoatColors"], "classes": 1}
+{"iid": "0x71701e91", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcAdoptPetDialog", "cRZWinProc4", "cTSWinProcAdoptPetDialog", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog"], "classes": 1}
+{"iid": "0x7188304d", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x718aca58", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGameTipThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0x719a9d02", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentBodyOptions", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentBodyOptions"], "classes": 1}
+{"iid": "0x71a37d33", "interface": "cITSArchiveDesc", "classes": 1}
+{"iid": "0x71c8efd9", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcPurchaseContainedPetGrid"], "classes": 1}
+{"iid": "0x71c8efe7", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcPetThumbnail"], "classes": 1}
+{"iid": "0x7238806f", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcInventoryGrid"], "classes": 1}
+{"iid": "0x725dde00", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGrabLeftoverDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcGrabLeftoverDialog"], "classes": 1}
+{"iid": "0x72f101eb", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcJewelryPurchaseDialog", "cRZWinProc4", "cTSWinProcJewelryPurchaseDialog"], "classes": 1}
+{"iid": "0x7353ee03", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcViewPhotoAlbum", "cRZWinProc4", "cTSWinProcViewPhotoAlbum"], "classes": 1}
+{"iid": "0x73f28fd0", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcFoodJudgingTableDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcFoodJudgingTableDialog"], "classes": 1}
+{"iid": "0x74cee93b", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcReputationDialog", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcReputationDialog"], "classes": 1}
+{"iid": "0x77d98e47", "candidates": ["cIGZWinProc", "cITSWinProcLivePanel", "cITSWinProcLivePanelBase", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcLivePanel", "cTSWinProcLivePanelBase", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x7a2e6d6f", "candidates": [".?AV?$cCompositionTreeReadOnlyTraversalT@VcICustomStatisticsTraversal@nTSSG@@@nGZSceneGraph@@", ".?AV?$cCustomCGReadOnlyTraversalT@VcICustomStatisticsTraversal@nTSSG@@@nTSSG@@", "nGZSceneGraph::cICompositionTreeReadOnlyTraversal", "nTSSG::cCustomStatisticsTraversal", "nTSSG::cICustomCGReadOnlyTraversal", "nTSSG::cICustomStatisticsTraversal"], "classes": 1}
+{"iid": "0x7a365015", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0x7a3e555d", "interface": "cITSSimulator", "classes": 1}
+{"iid": "0x7a3e566d", "interface": "cITSGlobals", "classes": 1}
+{"iid": "0x7a4a48ed", "candidates": ["cGZUIScriptService", "cIGZScriptCompilingTarget", "cIGZScriptInterpretingTarget", "cIGZScriptTarget", "cIGZUILegacyScriptService", "cIGZUIScriptService", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0x7aa51c46", "interface": "cITSNeighborhood", "classes": 1}
+{"iid": "0x7ab5bcbb", "interface": "cITSFamily", "classes": 1}
+{"iid": "0x7ab5bcbc", "interface": "cITSFamilyHistory", "classes": 1}
+{"iid": "0x7b007916", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneDBAnim::cAnimResource", "nGZSceneDBAnim::cIAnimResource", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 1}
+{"iid": "0x7bcdf303", "candidates": ["cITSMotiveCurve", "cITSPiecewiseFunction", "cTSMotiveCurve", "cTSPiecewiseFunction"], "classes": 1}
+{"iid": "0x7c0503f9", "interface": "nGZGraphic4::cIDynamicVertexBuffer", "classes": 2}
+{"iid": "0x7c4db521", "candidates": ["cGZWin", "cIGZWin", "cITSWinPersonHead", "cITSWinSceneDBShape", "cTSWinPersonHead", "cTSWinSceneDBShape"], "classes": 1}
+{"iid": "0x7cb354d2", "interface": "nPathPlanner::cIPathPlanner", "classes": 1}
+{"iid": "0x7ce57a3c", "candidates": [".?AV?$cConvexT@VcITranslatedSphereShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cConvexSolid@V?$cSphere@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@V?$cTranslation@$02U?$cTypeTraits@M@nGZNumerics@@@2@@nGZCompGeom@@VcIConvex@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIShape", "nGZCompGeom::cITranslatedSphereShape", "nGZCompGeom::cTranslatedSphereShape"], "classes": 1}
+{"iid": "0x7ce57eff", "candidates": [".?AV?$cIShapeT@V?$cRay@$02U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@VcILinear3@2@@nGZCompGeom@@", ".?AV?$cLinear3T@VcIRay3@nGZCompGeom@@@nGZCompGeom@@", "nGZCompGeom::cILinear3", "nGZCompGeom::cIRay3", "nGZCompGeom::cIShape", "nGZCompGeom::cRay3"], "classes": 1}
+{"iid": "0x7ce6d2e1", "candidates": [".?AV?$cConvexT@VcIOrientedCuboidShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cConvexSolid@V?$cCuboid@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@V?$cOrthogonalTransform@U?$cTypeTraits@M@nGZNumerics@@@2@@nGZCompGeom@@VcIConvex@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIOrientedCuboidShape", "nGZCompGeom::cIShape", "nGZCompGeom::cOrientedCuboidShape"], "classes": 1}
+{"iid": "0x7ce7e022", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV", "nGZSceneGraph::cIProcessDeformationsBuilder", "nGZSceneGraph::cProcessDeformationsBuilder"], "classes": 1}
+{"iid": "0x7d14eb66", "candidates": ["nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cITransformNode"], "classes": 14}
+{"iid": "0x7d18b3eb", "candidates": [".?AV?$cConvexT@VcIOrientedConeShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cConvexSolid@V?$cCone@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@V?$cOrthogonalTransform@U?$cTypeTraits@M@nGZNumerics@@@2@@nGZCompGeom@@VcIConvex@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIOrientedConeShape", "nGZCompGeom::cIShape", "nGZCompGeom::cOrientedConeShape"], "classes": 1}
+{"iid": "0x7d35d70a", "interface": "nGZSceneDBAnim::cISharedChannelCubicKeys", "classes": 5}
+{"iid": "0x7d3a2385", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIExplicitBoundNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIExplicitBoundNode@nGZSceneGraph@@VcExplicitBoundNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIExplicitBoundNode@nGZSceneGraph@@VcExplicitBoundNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cExplicitBoundNodeT@VcIExplicitBoundNode@nGZSceneGraph@@VcExplicitBoundNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIExplicitBoundNode@nGZSceneGraph@@VcExplicitBoundNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIExplicitBoundNode@nGZSceneGraph@@VcExplicitBoundNodeImpl@2@@nGZSceneGraph@@", "nGZSceneGraph::cExplicitBoundNode", "nGZSceneGraph::cIBoundedNode"], "classes": 2}
+{"iid": "0x7d4f2bb8", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 3}
+{"iid": "0x834c471e", "interface": "cIGZCursor", "classes": 3}
+{"iid": "0x8359908e", "interface": "cIGZCompressor", "classes": 1}
+{"iid": "0x85259c23", "interface": "nGZSceneGraph::cISceneGraphFactory", "classes": 1}
+{"iid": "0x853d26de", "candidates": ["cIGZIStream", "cIGZOStream", "cIGZSerializableStream", "cRZIStream", "cRZOStream", "cRZSerializableStream"], "classes": 2}
+{"iid": "0x854450ee", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcITSWinSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGZWin", "cIGZWin", "cITSWinSceneGraph", "cTSWinSceneGraph"], "classes": 1}
+{"iid": "0x856c8cf7", "candidates": ["cGZDBSegmentDirectoryFiles", "cGZPersistDBSegment", "cIGZPersistDBSegment", "cIGZPersistDBSegmentDirectoryFiles"], "classes": 1}
+{"iid": "0x856c8d04", "candidates": ["cGZDBSDFRecord", "cGZPersistDBRecord", "cGZPersistDBSerialRecord", "cIGZIStream", "cIGZOStream", "cIGZPersistDBSDFRecord", "cIGZPersistDBSerialRecord", "cRZIStream"], "classes": 1}
+{"iid": "0x86d72b57", "candidates": ["cGZDrawContextAsBuffer", "cIGZBuffer", "cIGZBufferShader", "cIGZDrawContextAsBuffer", "cRZRefCount"], "classes": 1}
+{"iid": "0x87ec000b", "interface": "cIGZClipboard", "classes": 1}
+{"iid": "0x8865cd89", "interface": "cIGZPersistResourceKeyFilter", "classes": 14}
+{"iid": "0x88696706", "interface": "cIGZCursorResource", "classes": 1}
+{"iid": "0x894978cd", "candidates": ["cRZSystemService", "cRZUnknownMT", "nGZSceneGraph::cISceneGraphSystem", "nGZSceneGraph::cISceneGraphSystemPrivate", "nGZSceneGraph::cSceneGraphSystem"], "classes": 1}
+{"iid": "0x896d0177", "candidates": ["cRZUnknown"], "classes": 2}
+{"iid": "0x8980d835", "candidates": ["cGZWin", "cIGZWin", "cITSWinSceneGraphPIP", "cTSWinSceneGraphPIP"], "classes": 1}
+{"iid": "0x899b182d", "candidates": ["cGZSndEaRenderer", "cIGZSnd3DListener", "cIGZSnd3DListenerEx", "cIGZSndEaRenderer", "cIGZSndEaRendererEffects", "cIGZSndRenderer"], "classes": 1}
+{"iid": "0x89d39f12", "interface": "nGZSceneGraph::cIGeometryRender", "classes": 24}
+{"iid": "0x89e51472", "interface": "cIGZInitShutdown", "classes": 1}
+{"iid": "0x8a32c0ac", "interface": "cIGZDBSerialRecordAsIGZFile", "classes": 1}
+{"iid": "0x8a3930fd", "interface": "nPathPlanner::cAStarPortalNode", "classes": 1}
+{"iid": "0x8a561e23", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cDiffusionLightExtension", "nTSSG::cIDiffusionLightExtension"], "classes": 1}
+{"iid": "0x8a60ffeb", "candidates": [".?AV?$cShaderComponentT@VcIApplyShaderProgramConstants@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyShaderProgramConstants@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyShaderProgramConstants", "nGZSceneGraph::cIApplyShaderProgramConstants"], "classes": 1}
+{"iid": "0x8a60ffec", "candidates": [".?AV?$cShaderComponentT@VcIApplyShaderProgramConstants@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyShaderProgramConstants@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyShaderProgramConstants", "nGZSceneGraph::cIApplyShaderProgramConstants"], "classes": 1}
+{"iid": "0x8a67504e", "interface": "nGZSceneGraph::cIVisibilityQueryFilter", "classes": 5}
+{"iid": "0x8a84d7b0", "interface": "nTSWorld::cWallLayer", "classes": 1}
+{"iid": "0x8aa22237", "candidates": ["cIGZUIScriptServiceResourceFactory", "cITSUIService", "cTSUIBitmapManager", "cTSUIService"], "classes": 1}
+{"iid": "0x8aa6d940", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFTextureMatrix", "nGZSceneGraph::cIAttributeFFTextureMatrix"], "classes": 1}
+{"iid": "0x8aa6d941", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFTextureMatrix", "nGZSceneGraph::cIAttributeFFTextureMatrix"], "classes": 1}
+{"iid": "0x8afa11d4", "interface": "cITSCameraControllerManager", "classes": 1}
+{"iid": "0x8b131547", "interface": "cITSCameraParserState", "classes": 2}
+{"iid": "0x8b448b45", "candidates": ["nGZGraphic4::cIVertexDeclaration", "nGZGraphic4::cIVertexDeclarationDX", "nGZGraphic4::cVertexDeclarationDX"], "classes": 1}
+{"iid": "0x8b448b4c", "candidates": ["nGZGraphic4::cIVertexDeclaration", "nGZGraphic4::cIVertexDeclarationDX", "nGZGraphic4::cVertexDeclarationDX"], "classes": 1}
+{"iid": "0x8b54da90", "candidates": ["nGZGraphic4::cITexture"], "classes": 2}
+{"iid": "0x8b94423f", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFScaleModelToViewTransform@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFScaleModelToViewTransform@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFScaleModelToViewTransform", "nGZSceneGraph::cIAttributeFFScaleModelToViewTransform"], "classes": 1}
+{"iid": "0x8b944240", "candidates": [".?AV?$cShaderComponentT@VcIAttributeFFScaleModelToViewTransform@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAttributeFFScaleModelToViewTransform@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAttributeFFScaleModelToViewTransform", "nGZSceneGraph::cIAttributeFFScaleModelToViewTransform"], "classes": 1}
+{"iid": "0x8bb90bcc", "candidates": ["cIExternalSoundSystem", "cITSAudioAmbienceManager", "cTSAudioAmbienceManager"], "classes": 1}
+{"iid": "0x8bcc813e", "candidates": ["nTSSG::cINHoodTerrain", "nTSSG::cITerrainData", "nTSSG::cNHoodTerrain"], "classes": 1}
+{"iid": "0x8bcf832e", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x8bd4f230", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler"], "classes": 19}
+{"iid": "0x8bd6135c", "candidates": ["cIGZWinProc", "cITSWinProcCatalog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcCatalog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x8be70ba7", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodUCP", "cRZWinProc4", "cTSWinProcNeighborhoodUCP"], "classes": 1}
+{"iid": "0x8bf573c9", "candidates": ["cIGZWinProc", "cITSWinProcBulldozeDialog", "cRZWinProc4", "cTSWinProcBulldozeDialog"], "classes": 1}
+{"iid": "0x8c0450d8", "candidates": ["cIGZWinProc", "cITSWinProcFamilyCatalog", "cITSWinProcGrid", "cITSWinProcNeighborhoodSubPanel", "cRZWinProc4", "cTSWinProcFamilyCatalog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x8c0f3d0d", "candidates": ["cGZXmlWriter", "cIGZXmlWriter"], "classes": 3}
+{"iid": "0x8c1571d6", "candidates": ["nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSSkinBase"], "classes": 11}
+{"iid": "0x8c1580ae", "candidates": ["nTSCASCore::cITSHairToneEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSHairToneEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x8c16c50c", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPhoneBookDialog", "cRZWinProc4", "cTSWinProcPhoneBookDialog"], "classes": 1}
+{"iid": "0x8c16ca0f", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPhoneBookDialog", "cITSWinProcPhoneBookNeighbors", "cRZWinProc4", "cTSWinProcPhoneBookDialog", "cTSWinProcPhoneBookNeighbors"], "classes": 1}
+{"iid": "0x8c1a728f", "candidates": ["cITSUIDialogManager", "cITSUIService", "cTSUIDialogManager", "cTSUIService"], "classes": 1}
+{"iid": "0x8c1eb8e1", "candidates": ["nGZSceneDBAnim::cISharedChannelFunction", "nGZSceneDBAnim::cISharedChannelFunctionHair", "nGZSceneDBAnim::cSharedChannel", "nGZSceneDBAnim::cSharedChannelFunctionHair"], "classes": 1}
+{"iid": "0x8c33862f", "candidates": ["cITSUICommandManager", "cITSUIService", "cTSUICommandManager", "cTSUIService"], "classes": 1}
+{"iid": "0x8c48790e", "candidates": ["cITSPlaceNewLot", "cITSUserTool", "cTSNHoodUserToolBase", "cTSUserToolPlaceLotBase"], "classes": 2}
+{"iid": "0x8c6bd3ed", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentClothing", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentClothing"], "classes": 1}
+{"iid": "0x8c6c07d7", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentGenetics", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentGenetics"], "classes": 1}
+{"iid": "0x8c6c2fb4", "candidates": ["nTSWorld::cRoofVisibilityChange", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0x8c748697", "interface": "nTSSG::cIPoolManager", "classes": 1}
+{"iid": "0x8c759441", "candidates": ["cIGZWinProc", "cITSWinProcSellPanel", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcSellPanel", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x8c7aab89", "interface": "cITSScreenGrabber", "classes": 1}
+{"iid": "0x8c87073f", "interface": "cITSFamilyRelationshipArray", "classes": 1}
+{"iid": "0x8c8d456a", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodSubPanel", "cITSWinProcNeighborhoodUCPSubPanelFamilies", "cRZWinProc4", "cTSWinProcNeighborhoodSubPanel", "cTSWinProcNeighborhoodUCPSubPanelFamilies"], "classes": 1}
+{"iid": "0x8c93e358", "candidates": ["nTSCASCore::cITSPartArchetypeEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartArchetypeEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0x8cb60e2d", "candidates": ["cIGZWinProc", "cITSWinProcFillBar", "cRZWinProc4"], "classes": 2}
+{"iid": "0x8cc4766e", "candidates": ["cIGZWinProc", "cITSWinProcTrackItem", "cRZWinProc4", "cTSWinProcTrackItem"], "classes": 1}
+{"iid": "0x8cc9ecec", "candidates": ["cIGZWinProc", "cITSWinProcFamilyDescription", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcFamilyDescription", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x8ccde0f9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcClothingPurchaseDialog", "cRZWinProc4", "cTSWinProcClothingPurchaseDialog"], "classes": 1}
+{"iid": "0x8ce453ec", "interface": "cITSMemoryInstance", "classes": 1}
+{"iid": "0x8ce45d17", "interface": "nTSWorld::cIProxyManager", "classes": 1}
+{"iid": "0x8ce6d9a3", "candidates": ["cIGZWinProc", "cITSWinProcAspirationDescription", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcAspirationDescription", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x8cec3390", "candidates": ["cIGZWinProc", "cITSWinProcClothingTryOnThumbnail", "cRZWinProc4", "cTSWinProcClothingTryOnThumbnail"], "classes": 1}
+{"iid": "0x8cec3395", "candidates": ["cIGZWinProc", "cITSWinProcClothingTryOnGrid", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcClothingTryOnGrid", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x8cf55d46", "interface": "cIGZTransientBufferHook", "classes": 1}
+{"iid": "0x8d20b734", "interface": "cITSUIPhoneBookEntryNeighbor", "classes": 1}
+{"iid": "0x8d9a3516", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodLearn", "cRZWinProc4", "cTSWinProcNeighborhoodLearn"], "classes": 1}
+{"iid": "0x8d9e27b3", "interface": "cITSNewNeighborhoodSpecification", "classes": 1}
+{"iid": "0x8da223b2", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcWantsCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcWantsCatalog"], "classes": 1}
+{"iid": "0x8dae1299", "interface": "nPathPlanner::cAStarStartNode", "classes": 1}
+{"iid": "0x8dae12a0", "interface": "nPathPlanner::cAStarGoalNode", "classes": 1}
+{"iid": "0x8db5bf48", "interface": "cITSDataContainer", "classes": 8}
+{"iid": "0x8db77575", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelCredits", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelCredits", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0x8df00260", "candidates": ["cGZWin", "cIGZWin", "cTSWinZoomConePyramid"], "classes": 1}
+{"iid": "0x8dfd25f9", "candidates": ["cIGZWinProc", "cITSWinProcMoodPopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcMoodPopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x8fa08ab0", "interface": "cITSAttractionManager", "classes": 1}
+{"iid": "0x8fd79c0b", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x904d1b67", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x90770dd9", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcSetPriceDialog", "cRZWinProc4", "cTSWinProcSetPriceDialog"], "classes": 1}
+{"iid": "0x9098368d", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcOfferJobDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcOfferJobDialog"], "classes": 1}
+{"iid": "0x909c08be", "candidates": ["cIGZWinProc", "cITSWinProcCustomerPopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcCustomerPopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0x915335b8", "candidates": ["cIGZWinProc", "cITSWinProcLivePanelBase", "cITSWinProcLivePetPanel", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcLivePanelBase", "cTSWinProcLivePetPanel", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x9154a270", "candidates": ["cIGZWinProc", "cITSWinProcLivePanelBase", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcLivePanelBase", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0x916da151", "interface": "nTSWorld::cIWorldCurvedPool", "classes": 1}
+{"iid": "0x916df103", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0x91709039", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcSimGrid"], "classes": 1}
+{"iid": "0x9176c331", "interface": "cITSLearnedBehavior", "classes": 1}
+{"iid": "0x91802019", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentBin", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentBin"], "classes": 1}
+{"iid": "0x91a28c38", "interface": "cITSArchiver", "classes": 1}
+{"iid": "0x9201af78", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcFridgeStorageDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcFridgeStorageDialog", "cTSWinProcTwoGridsDialogBase"], "classes": 1}
+{"iid": "0x922669d3", "candidates": ["cIGZWinProc", "cITSWinProcGiveGiftCatalog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGiveGiftCatalog", "cTSWinProcGrid"], "classes": 1}
+{"iid": "0x92375989", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcObjectThumbnail2"], "classes": 1}
+{"iid": "0x923f86ed", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodMainMenu", "cITSWinProcSeasonSequenceUIDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog", "cTSWinProcSeasonSequenceUIDialog"], "classes": 1}
+{"iid": "0x925acbf5", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcStackableInventoryPopup"], "classes": 1}
+{"iid": "0x9356d15c", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcVacationBenefitsDialog", "cRZWinProc4", "cTSWinProcVacationBenefitsDialog"], "classes": 1}
+{"iid": "0x93f25999", "candidates": ["cIGZWinProc", "cITSWinProcSecondaryAspirationChooser", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog", "cTSWinProcSecondaryAspirationChooser"], "classes": 1}
+{"iid": "0x94038f23", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcBugCollection", "cRZWinProc4", "cTSWinProcBugCollection"], "classes": 1}
+{"iid": "0x940e3370", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcWriteNovelDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcWriteNovelDialog"], "classes": 1}
+{"iid": "0x94af390c", "interface": "cIGZNetManager", "classes": 1}
+{"iid": "0x9a4527cb", "candidates": ["cGZLegacyControl", "cIGZLegacyControl", "cIGZRenderControl", "cIGZScriptableControl"], "classes": 1}
+{"iid": "0x9a80964e", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nGZSceneGraph::cITagExtension", "nGZSceneGraph::cTagExtension"], "classes": 1}
+{"iid": "0x9ac38991", "interface": "nGZGraphic4::cIPixelFormatARGB", "classes": 1}
+{"iid": "0x9ac3899e", "interface": "nGZGraphic4::cIPixelFormatYUV", "classes": 1}
+{"iid": "0x9af5e924", "candidates": ["cGZPersistResourceManager", "cIGZPersistResourceManager", "cITSPersistSystem", "cRZSystemService", "cRZUnknownMT", "cTSPersistSystem", "nRZSceneGraph::cGroupNameTranslationProvider"], "classes": 1}
+{"iid": "0x9af89af3", "candidates": ["cGZApp", "cIGZApp", "cITSAppCommon", "cITSAppFW", "cRZSystemService", "cRZUnknownMT", "cTSAppCommonImpl", "cTSAppFW"], "classes": 1}
+{"iid": "0x9b11bf70", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 7}
+{"iid": "0x9b14358e", "candidates": ["cITSBehaviorFinder", "cITSObjectFolder", "cTSObjectFolder"], "classes": 1}
+{"iid": "0x9b194c66", "interface": "cIGZPersistSurveyorWriter", "classes": 1}
+{"iid": "0x9b25d760", "candidates": ["cEdithObject", "cIEdithObject", "cITSTreeSim", "cTSTreeSim"], "classes": 4}
+{"iid": "0x9b25d761", "candidates": ["cEdithObject", "cIEdithObject", "cITSObject", "cITSTreeSim", "cTSObject", "cTSTreeSim"], "classes": 3}
+{"iid": "0x9b3648f8", "interface": "cIEdithObjectModule", "classes": 1}
+{"iid": "0x9b4bbca3", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 7}
+{"iid": "0x9b522635", "interface": "cIGZMessage2NetStandard", "classes": 1}
+{"iid": "0x9b71bf9d", "candidates": ["nGZGraphic4::cISurface"], "classes": 6}
+{"iid": "0x9b75709e", "interface": "cIGZSndDataSourceCreator", "classes": 1}
+{"iid": "0x9b7ef291", "interface": "cITSObjectTypeList", "classes": 1}
+{"iid": "0x9b81aed2", "interface": "nGZGraphic4::cIDeviceState", "classes": 1}
+{"iid": "0x9b82eae7", "interface": "cIHitTrackDataBlock", "classes": 1}
+{"iid": "0x9ba38357", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 17}
+{"iid": "0x9bb38afb", "interface": "nGZGraphic4::cIVertexFormatsManager", "classes": 1}
+{"iid": "0x9bf16bf3", "candidates": [".?AV?$cTSMotiveCurveArray@$0BA@@@", "cITSMotiveCurveSet", "cITSMotiveEffects", "cTSMotiveCurveSet", "cTSMotiveEffects"], "classes": 1}
+{"iid": "0x9bfae65c", "interface": "cITSRoute", "classes": 1}
+{"iid": "0x9bffc101", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV", "nGZSceneGraph::cIIndexedMeshBuilder", "nGZSceneGraph::cIndexedMeshBuilder"], "classes": 1}
+{"iid": "0x9c012573", "interface": "nGZGraphic4::cIColorBrush", "classes": 1}
+{"iid": "0x9c168262", "interface": "nGZEvent::cIInputDeviceMap", "classes": 1}
+{"iid": "0x9c544810", "interface": "nGZSceneGraph::cIShaderComponent", "classes": 21}
+{"iid": "0x9c5ed164", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcILight@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcILight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcILight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cILight", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIReferentNode"], "classes": 4}
+{"iid": "0x9c6ab984", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIReferentNode", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource"], "classes": 5}
+{"iid": "0x9ca76dd7", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectGraphNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIObjectGraphNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cSGResource", "nGZSceneGraph::cViewer_LEGACY"], "classes": 1}
+{"iid": "0xa13351a3", "candidates": ["cGZWin", "cGZWinFolderRow", "cIGZWin", "cIGZWinFolderRow"], "classes": 1}
+{"iid": "0xa13351b8", "candidates": ["cGZWin", "cGZWinFolders", "cIGZWin", "cIGZWinFolders"], "classes": 1}
+{"iid": "0xa1336cc0", "candidates": ["cGZWin", "cGZWinOptGrp", "cIGZWin", "cIGZWinOptGrp"], "classes": 1}
+{"iid": "0xa21ee941", "interface": "cIGZCOMDirector", "classes": 44}
+{"iid": "0xa237613c", "interface": "cIGZRegistry", "classes": 1}
+{"iid": "0xa2ace662", "interface": "cIGZPersistTokenRecord", "classes": 1}
+{"iid": "0xa2c72982", "interface": "cIGZBufferResourceFactory", "classes": 1}
+{"iid": "0xa2ed067f", "candidates": ["cIGZCtrlCreator", "cITSCtrlCreator", "cTSCtrlCreator"], "classes": 1}
+{"iid": "0xa31e539c", "interface": "cIGZCmdLine", "classes": 1}
+{"iid": "0xa34c498a", "interface": "cIGZCursorManager", "classes": 1}
+{"iid": "0xa4b30150", "interface": "cIGZExceptionNotification", "classes": 1}
+{"iid": "0xa516cd10", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIShapeRefNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cRenderableNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cShapeRefNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIShapeRefNode@nGZSceneGraph@@VcShapeRefNodeImpl@2@@nGZSceneGraph@@", "nGZSceneGraph::cIBoundedNode"], "classes": 2}
+{"iid": "0xa52294b4", "interface": "cIGZMessage2", "classes": 8}
+{"iid": "0xa52294cd", "interface": "cIGZMessageQueue2", "classes": 1}
+{"iid": "0xa55227bb", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGraphicSystemDX@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cGraphicSystemDX", "nGZGraphic4::cIGraphicSystem", "nGZGraphic4::cIGraphicSystemDX"], "classes": 1}
+{"iid": "0xa56b8e23", "interface": "cITSPersistResourceFactory", "classes": 2}
+{"iid": "0xa56b8f17", "interface": "cIGZPersistResourceFactory", "classes": 28}
+{"iid": "0xa56c8cfd", "interface": "cIGZPersistRESIDtoExtensionMap", "classes": 1}
+{"iid": "0xa8bc2a75", "interface": "cIGZFontRenderer", "classes": 2}
+{"iid": "0xa8e291d3", "candidates": ["cGZWin", "cIGZWin", "cITSWinSceneDBShape", "cITSWinSimView", "cTSWinSceneDBShape", "cTSWinSimView"], "classes": 1}
+{"iid": "0xa9a7399b", "interface": "cITSUserToolUndoManager", "classes": 1}
+{"iid": "0xa9de45ae", "interface": "nGZSceneDBAnim::cIAnimTarget", "classes": 1}
+{"iid": "0xaa11a64f", "candidates": ["cIGZSndRegisterSet", "cIGZSndViewUpdateTarget"], "classes": 2}
+{"iid": "0xaada39c7", "interface": "nGZCommandParser::cICommand", "classes": 328}
+{"iid": "0xaae90adb", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0xaaecc0f1", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcCustomDraftDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcCustomDraftDialog"], "classes": 1}
+{"iid": "0xab300b2b", "candidates": ["cGZDrawContextAsBuffer", "cIGZBuffer", "cIGZBufferShader", "cIGZDrawContextAsBuffer", "cRZRefCount"], "classes": 1}
+{"iid": "0xab4ba572", "interface": "nTSWorld::cFencePostLayer", "classes": 1}
+{"iid": "0xab54dab1", "candidates": ["nGZGraphic4::cCubeTextureDX", "nGZGraphic4::cICubeTexture"], "classes": 1}
+{"iid": "0xab79e31c", "candidates": ["cGZSndEaRenderer", "cIGZSnd3DListener", "cIGZSnd3DListenerEx", "cIGZSndEaRenderer", "cIGZSndEaRendererEffects", "cIGZSndRenderer"], "classes": 1}
+{"iid": "0xab7cc174", "candidates": ["cTSLightingParserState", "nGZCommandParser::cBaseParser", "nGZCommandParser::cIBaseParser", "nGZCommandParser::cParserIsState", "nGZCommandParser::cState"], "classes": 2}
+{"iid": "0xab9406b1", "interface": "nTSWorld::cIWorldRoof", "classes": 1}
+{"iid": "0xabb90bdb", "interface": "cITSAudioMusicManager", "classes": 1}
+{"iid": "0xabbaa13a", "interface": "cITSAudioAmbiencePartitionPrimitive", "classes": 9}
+{"iid": "0xabcb5d7a", "interface": "cITSNHoodTerrain", "classes": 1}
+{"iid": "0xabcde447", "candidates": ["cITSUINotificationPresentationStrategy", "cTSUINotificationPresentationStrategy"], "classes": 1}
+{"iid": "0xabcf3eed", "interface": "nTSCASCore::cITSSkinMaterialOverride", "classes": 1}
+{"iid": "0xabd4c3f4", "candidates": ["cITSNHoodOccupant", "cITSNHoodRoadOccupant", "cTSNHoodOccupant", "cTSNHoodRoadOccupant"], "classes": 2}
+{"iid": "0xabea1c19", "interface": "cITSGameStateController", "classes": 1}
+{"iid": "0xabfb0f11", "interface": "nPathPlanner::cPortal", "classes": 1}
+{"iid": "0xac17ce2e", "candidates": ["cGZWin", "cIGZWin", "cITSWinListBox", "cTSWinListBox"], "classes": 1}
+{"iid": "0xac1eb603", "candidates": ["nGZSceneDBAnim::cISharedChannelFunction", "nGZSceneDBAnim::cISharedChannelFunctionHair", "nGZSceneDBAnim::cSharedChannel", "nGZSceneDBAnim::cSharedChannelFunctionHair"], "classes": 1}
+{"iid": "0xac22fa89", "interface": "cITSOverlayManager", "classes": 1}
+{"iid": "0xac28edfd", "interface": "cITSEffectsMaps", "classes": 1}
+{"iid": "0xac4761be", "interface": "nTSGenetics::cITSGeneticsManager", "classes": 1}
+{"iid": "0xac598ea8", "candidates": ["nTSCASCore::cITSSimOutfitData", "nTSCASCore::cTSSimOutfitData"], "classes": 1}
+{"iid": "0xac598eac", "candidates": ["nTSCASCore::cITSSimOutfitData", "nTSCASCore::cTSSimOutfitData"], "classes": 1}
+{"iid": "0xac689a34", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cAlphaSortBuilder", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIAlphaSortBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV"], "classes": 1}
+{"iid": "0xac704952", "interface": "nGZSceneDBAnim::cChannelUberQ", "classes": 1}
+{"iid": "0xac758b34", "candidates": ["cITSUIService", "cTSUIService", "nTSUI::cAlbumManager", "nTSUI::cIAlbumManager"], "classes": 1}
+{"iid": "0xac7ef1a3", "interface": "nTSSG::cICameraEffectsSupport", "classes": 1}
+{"iid": "0xac8a7a29", "interface": "cITSNeighborhoodInfo", "classes": 1}
+{"iid": "0xac8ce8f0", "candidates": ["cITSPatternEntryBase", "cTSPatternBase"], "classes": 6}
+{"iid": "0xac8d4d7c", "candidates": ["cIGZWinProc", "cRZWinProc4"], "classes": 3}
+{"iid": "0xac8d6351", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodName", "cRZWinProc4", "cTSWinProcNeighborhoodName"], "classes": 1}
+{"iid": "0xac98034e", "interface": "cITSObjectTypeAttributeManager", "classes": 1}
+{"iid": "0xac991e3b", "candidates": ["cIGZWinProc", "cITSWinProcOptionGroup", "cRZWinProc4", "cTSWinProcOptionGroup"], "classes": 1}
+{"iid": "0xaca3a85e", "candidates": ["cIGZWinProc", "cITSWinProcLotInfoDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcLotInfoDialog"], "classes": 1}
+{"iid": "0xaca8ea02", "candidates": ["cITSPatternEntryBase", "cITSRoofPatternEntry", "cTSPatternBase", "cTSRoofPatternEntry"], "classes": 1}
+{"iid": "0xaca8eaba", "candidates": ["cIGZWinProc", "cRZWinProc4", "nTSUI::cITSWinProcAlbumUpload", "nTSUI::cTSWinProcAlbumUpload"], "classes": 1}
+{"iid": "0xaca92697", "candidates": ["nGZLog::cGZLogFilterGroupLevels", "nGZLog::cIGZLogFilter", "nGZLog::cIGZLogFilterGroupLevels"], "classes": 1}
+{"iid": "0xacaba588", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodThumbnail", "cRZWinProc4", "cTSWinProcNeighborhoodThumbnail"], "classes": 1}
+{"iid": "0xacad101f", "candidates": ["cITSUICollectionsSupport", "cITSUIService", "cTSUICollectionsSupport", "cTSUIService"], "classes": 1}
+{"iid": "0xacb8f358", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cAbstractBehaviorTypeT@VcITSCameraSmoothFirstPersonController@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraGenericController", "cITSCameraSmoothFirstPersonController", "cTSCameraGenericController", "cTSCameraSmoothFirstPersonController", "nTSSG::cCameraCreateASimController"], "classes": 1}
+{"iid": "0xacc9d81c", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcPopup"], "classes": 6}
+{"iid": "0xaccef84c", "interface": "nTSCASCore::cITSBodyPartData", "classes": 1}
+{"iid": "0xaccf29a9", "candidates": ["cIGZWinProc", "cITSWinProcLotDescription", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcLotDescription", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0xad2111fd", "candidates": ["cIGZWinProc", "cITSWinProcNeighborsPhoneBookGridThumbnail", "cRZWinProc4", "cTSWinProcNeighborsPhoneBookGridThumbnail"], "classes": 1}
+{"iid": "0xad30a7b6", "candidates": [".?AV?$cShaderComponentT@VcIFFDepthOffset@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIFFDepthOffset@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cFFDepthOffset", "nGZSceneGraph::cIFFDepthOffset"], "classes": 1}
+{"iid": "0xad30a7b7", "candidates": [".?AV?$cShaderComponentT@VcIFFDepthOffset@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIFFDepthOffset@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cFFDepthOffset", "nGZSceneGraph::cIFFDepthOffset"], "classes": 1}
+{"iid": "0xad374e09", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraAnimatedController", "cITSCameraGenericController", "cTSCameraAnimatedController", "cTSCameraGenericController"], "classes": 1}
+{"iid": "0xad50ac22", "interface": "cITSArchiveWriter", "classes": 1}
+{"iid": "0xad51adc6", "candidates": ["cIGZWinProc", "cITSWinProcNeighborhoodSubPanel", "cITSWinProcNeighborhoodUCPSubPanelCANHObjects", "cRZWinProc4", "cTSWinProcNeighborhoodSubPanel", "cTSWinProcNeighborhoodUCPSubPanelCANHObjects"], "classes": 1}
+{"iid": "0xad6c43f1", "interface": "cIGZEventReflector", "classes": 1}
+{"iid": "0xad7dc916", "interface": "cITSWantTreeManager", "classes": 1}
+{"iid": "0xad892b02", "interface": "nTSSG::cILotImposter", "classes": 1}
+{"iid": "0xad98fa6a", "candidates": ["cIGZWinProc", "cRZWinProc4"], "classes": 2}
+{"iid": "0xaeb96203", "interface": "cITSUIStudentInfo", "classes": 1}
+{"iid": "0xaf85e20f", "candidates": ["cIGZWinProc", "cITSWinProcDatingScoreMeter", "cRZWinProc4", "cTSWinProcDatingScoreMeter"], "classes": 1}
+{"iid": "0xaf9d7c41", "interface": "nTSCASCore::cITSSkinBaseFilter", "classes": 2}
+{"iid": "0xb1096a8c", "interface": "nTSCASCore::cITSBinableResource", "classes": 12}
+{"iid": "0xb165c973", "candidates": ["cIGZWinProc", "cITSWinProcProductSortDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog", "cTSWinProcProductSortDialog", "cTSWinProcSortDialog"], "classes": 1}
+{"iid": "0xb1673d12", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPurchaseCollarDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcPurchaseCollarDialog"], "classes": 1}
+{"iid": "0xb1679ac0", "candidates": ["cIGZWinProc", "cITSWinProcCollectionsSortDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog", "cTSWinProcCollectionsSortDialog", "cTSWinProcSortDialog"], "classes": 1}
+{"iid": "0xb1911ba0", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSUISimEditor", "cITSWinProcMakePetDialog", "cRZWinProc4", "cTSUISimEditorBase", "cTSUISimEditorLite", "cTSWinProcBaseDialog"], "classes": 1}
+{"iid": "0xb19acd6d", "candidates": ["cIGZWinProc", "cITSKissingPointsEnterCodeDialog", "cRZWinProc4", "cTSKissingPointsEnterCodeDialog", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog"], "classes": 1}
+{"iid": "0xb19c0cb3", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcCollarGrid", "cTSWinProcGrid", "cTSWinProcGrid2"], "classes": 1}
+{"iid": "0xb19d0d60", "interface": "cITSTradeableRewardInfo", "classes": 1}
+{"iid": "0xb21f9b25", "interface": "nTSWorld::cIWorldOutsideSupport", "classes": 1}
+{"iid": "0xb224ec27", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0xb230f329", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0xb349c0bc", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcCreatePhotoAlbum", "cRZWinProc4", "cTSWinProcCreatePhotoAlbum"], "classes": 1}
+{"iid": "0xb3c6a7d7", "candidates": ["cIGZWinProc", "cITSWinProcEditCustomPlaylistDialog", "cRZWinProc4", "cTSWinProcEditCustomPlaylistDialog"], "classes": 1}
+{"iid": "0xb4050bc9", "interface": "cITSAudioCustomPlaylistManager", "classes": 1}
+{"iid": "0xb435d6ae", "candidates": ["cIGZWinProc", "cITSWinProcEnthusiasmPopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcEnthusiasmPopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0xb4dd1905", "candidates": ["cIGZWinProc", "cITSWinProcMergeMoveInChoiceDialog", "cRZWinProc4", "cTSWinProcMergeMoveInChoiceDialog"], "classes": 1}
+{"iid": "0xb50b0d8d", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWitchReagentThumbnail"], "classes": 1}
+{"iid": "0xb5342276", "candidates": ["cIGZWinProc", "cITSWinProcPanelSatisfaction", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelSatisfaction", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0xba25716f", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDraw2D@nGZGraphic4@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGZDrawContextRenderToHardware", "cIGZDrawContextEngine", "cIGZDrawContextEngineFactory", "nGZGraphic4::cDraw2D", "nGZGraphic4::cIDraw2D"], "classes": 1}
+{"iid": "0xba353ce1", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcITSSGSystem@nTSSG@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nTSSG::cITSSGSystem", "nTSSG::cTSSGSystem"], "classes": 1}
+{"iid": "0xba477a89", "candidates": ["cIEdithObjectModuleAggregate", "nTSSG::cIObjectModule", "nTSSG::cObjectModule"], "classes": 1}
+{"iid": "0xbac3896f", "interface": "nGZGraphic4::cIPixelFormat", "classes": 8}
+{"iid": "0xbac3f24f", "interface": "nGZGraphic4::cIPixelFormatDXT", "classes": 1}
+{"iid": "0xbae8fd06", "interface": "nGZGraphic4::cIDeviceResourceManager", "classes": 1}
+{"iid": "0xbb0aff2f", "candidates": ["nGZSceneDBAnim::cChannelTypeF3", "nGZSceneDBAnim::cChannelTypeXYZ", "nGZSceneDBAnim::cIChannelType", "nGZSceneDBAnim::cIChannelTypeF3", "nGZSceneDBAnim::cIChannelTypeXYZ"], "classes": 1}
+{"iid": "0xbb100367", "interface": "cGZPersistBinaryWriter", "classes": 1}
+{"iid": "0xbb11a53e", "interface": "cIGZPersistSerializableReferent", "classes": 51}
+{"iid": "0xbb1bd9a8", "interface": "cIHitMan", "classes": 1}
+{"iid": "0xbb1be367", "candidates": ["cHitTrackPlayer", "cIGZSndMultipleSources", "cIGZSndRegisterSet", "cIGZSndViewUpdateTarget", "cIHitTrackPlayer"], "classes": 1}
+{"iid": "0xbb254040", "interface": "nGZEvent::cIConnectionManager", "classes": 1}
+{"iid": "0xbb427bfe", "candidates": ["nGZSceneDBAnim::cIEventChannel", "nGZSceneDBAnim::cIEventKeyList"], "classes": 2}
+{"iid": "0xbb523bb2", "interface": "cIGZSndEventHandler", "classes": 7}
+{"iid": "0xbb5a2041", "interface": "cITSTreeTable", "classes": 1}
+{"iid": "0xbb6377fa", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcICanvasW32@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cCanvasW32", "nGZGraphic4::cICanvas", "nGZGraphic4::cICanvasW32"], "classes": 1}
+{"iid": "0xbb6523c7", "interface": "cIEdithObjectFunctionTable", "classes": 1}
+{"iid": "0xbb6729da", "candidates": ["cIGZWinProc", "cITSWinProcSceneGraph", "cRZWinProc4", "cTSWinProcSceneGraph"], "classes": 1}
+{"iid": "0xbb75b749", "interface": "nGZGraphic4::cIRenderTarget", "classes": 1}
+{"iid": "0xbb813fed", "candidates": ["nGZGraphic4::cIVertexIndexArrayDX"], "classes": 2}
+{"iid": "0xbbb79c90", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV"], "classes": 10}
+{"iid": "0xbbd60393", "candidates": ["nGZSceneDBAnim::cChannelStrategy", "nGZSceneDBAnim::cChannelStrategyXYZ", "nGZSceneDBAnim::cIChannelStrategy", "nGZSceneDBAnim::cIChannelStrategyXYZ"], "classes": 1}
+{"iid": "0xbc992c0a", "candidates": [".?AV?$cShaderComponentT@VcIAnimatedTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimatedTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimatedTextureMatrix", "nGZSceneGraph::cIAnimatedTextureMatrix"], "classes": 1}
+{"iid": "0xbc992c0b", "candidates": [".?AV?$cShaderComponentT@VcIAnimatedTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimatedTextureMatrix@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimatedTextureMatrix", "nGZSceneGraph::cIAnimatedTextureMatrix"], "classes": 1}
+{"iid": "0xbcd6bfec", "candidates": ["cIGZUnknown"], "classes": 2}
+{"iid": "0xbd166dd5", "candidates": ["nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIShape"], "classes": 5}
+{"iid": "0xbd18b3f9", "candidates": [".?AV?$cConvexT@VcITranslatedConeShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cConvexSolid@V?$cCone@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@V?$cTranslation@$02U?$cTypeTraits@M@nGZNumerics@@@2@@nGZCompGeom@@VcIConvex@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIConvex", "nGZCompGeom::cIShape", "nGZCompGeom::cITranslatedConeShape", "nGZCompGeom::cTranslatedConeShape"], "classes": 1}
+{"iid": "0xc1085722", "interface": "cIGZMessageServer", "classes": 1}
+{"iid": "0xc12cea13", "candidates": ["cGZWin", "cGZWinBMP", "cIGZWin", "cIGZWinBMP"], "classes": 2}
+{"iid": "0xc12e57e2", "candidates": ["cGZWin", "cGZWinDlg", "cIGZWin", "cIGZWinDlg"], "classes": 2}
+{"iid": "0xc2afa76f", "candidates": ["cGZWin", "cGZWinFlatRect", "cIGZWin", "cIGZWinFlatRect"], "classes": 3}
+{"iid": "0xc51851eb", "interface": "nGZSceneGraph::cICompositionTreeTraversal", "classes": 2}
+{"iid": "0xc51b11cb", "candidates": ["cIGZOStream", "cRZOStream"], "classes": 15}
+{"iid": "0xc55289ba", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGraphicSystemDX@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cGraphicSystemDX", "nGZGraphic4::cIGraphicSystem", "nGZGraphic4::cIGraphicSystemDX"], "classes": 1}
+{"iid": "0xc56b8f08", "candidates": ["cIGZIStream", "cRZIStream"], "classes": 8}
+{"iid": "0xc6ae7085", "interface": "cIGZWinMessageFilter", "classes": 7}
+{"iid": "0xc9714531", "interface": "nGZGraphic4::cIStateBlock", "classes": 1}
+{"iid": "0xc9737f2c", "interface": "nGZSceneGraph::cIRenderGroupManager", "classes": 1}
+{"iid": "0xc97cf5cd", "candidates": ["cITSEffectsCollection", "cITSEffectsManager", "cITSEffectsManagerBase", "cTSEffectsCollection", "cTSEffectsManager"], "classes": 1}
+{"iid": "0xc97cf5ce", "candidates": ["cITSEffectsCollection", "cTSEffectsCollection"], "classes": 3}
+{"iid": "0xc9b432cf", "candidates": ["cGZWin", "cIGZWin", "cITSWinCalloutBox", "cTSWinCalloutBox"], "classes": 2}
+{"iid": "0xc9d25f29", "candidates": ["cGZSndEaRenderer", "cIGZSnd3DListener", "cIGZSnd3DListenerEx", "cIGZSndEaRenderer", "cIGZSndEaRendererEffects", "cIGZSndRenderer"], "classes": 1}
+{"iid": "0xc9da7e9f", "candidates": ["nGZGraphic4::cDeviceEnumDX", "nGZGraphic4::cIDeviceEnum", "nGZGraphic4::cIDeviceEnumDX"], "classes": 1}
+{"iid": "0xc9de69ad", "candidates": ["nGZSceneDBAnim::cChoreoRequest", "nGZSceneDBAnim::cChoreoRequestAnim", "nGZSceneDBAnim::cIChoreoRequest", "nGZSceneDBAnim::cIChoreoRequestAnim"], "classes": 2}
+{"iid": "0xca0ca1d4", "candidates": [".?AV?$cShaderComponentT@VcIFFApplyTransforms@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIFFApplyTransforms@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cFFApplyTransforms", "nGZSceneGraph::cIFFApplyTransforms"], "classes": 1}
+{"iid": "0xca0ca1d5", "candidates": [".?AV?$cShaderComponentT@VcIFFApplyTransforms@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIFFApplyTransforms@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cFFApplyTransforms", "nGZSceneGraph::cIFFApplyTransforms"], "classes": 1}
+{"iid": "0xca316beb", "interface": "cIGZGimexReader", "classes": 1}
+{"iid": "0xca38442d", "interface": "nPathPlanner::cAStarGraphNode", "classes": 5}
+{"iid": "0xca51189b", "candidates": ["cGZPersistResource", "cITSEffectsCollection", "cITSEffectsResource", "cTSEffectsCollection", "cTSEffectsResource"], "classes": 1}
+{"iid": "0xca63d8e9", "interface": "cIGZPersistBinaryResource", "classes": 1}
+{"iid": "0xca674e91", "interface": "nGZSceneGraph::cINearerIntersectionQueryStrategy", "classes": 3}
+{"iid": "0xcad6cbf0", "candidates": ["cGZWinIMEServer", "cGZWinIMEServerW32", "cIGZWinIMEServer", "cIGZWinProcFilterW32", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0xcada39cd", "interface": "nGZCommandParser::cIBlockCommand", "classes": 13}
+{"iid": "0xcae872f1", "interface": "nGZCommandParser::cIMetaCommand", "classes": 4}
+{"iid": "0xcaf06982", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraGenericController", "cTSCameraGenericController"], "classes": 11}
+{"iid": "0xcb4387a1", "interface": "nTSWorld::cVertexLayer", "classes": 1}
+{"iid": "0xcb448989", "candidates": ["nGZGraphic4::cIVertexDeclaration", "nGZGraphic4::cIVertexDeclarationDX", "nGZGraphic4::cVertexDeclarationDX"], "classes": 1}
+{"iid": "0xcb60e61d", "interface": "nGZGraphic4::cIAllocDeviceResource", "classes": 13}
+{"iid": "0xcb7d64f8", "interface": "nTSCASCore::cITSCASBodyPartSystem", "classes": 1}
+{"iid": "0xcb8d837a", "candidates": ["nGZGraphic4::cIVertexDeclarationsManager", "nGZGraphic4::cIVertexDeclarationsManagerDX", "nGZGraphic4::cVertexDeclarationsManagerDX"], "classes": 1}
+{"iid": "0xcb98319f", "candidates": ["cIGZWinProc", "cITSWinProcMotiveBar", "cRZWinProc4", "cTSWinProcMotiveBar"], "classes": 1}
+{"iid": "0xcb994ee1", "candidates": ["nTSWorld::cRoofAddSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0xcb994ef3", "candidates": ["nTSWorld::cRoofRemoveSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0xcba0711a", "interface": "cIGZPropertySetUint32XmlReader", "classes": 1}
+{"iid": "0xcba41a4a", "interface": "nGZGraphic4::cIShaderProgramsManager", "classes": 1}
+{"iid": "0xcbb39432", "candidates": ["cIGZWinProc", "cITSWinProcUCPSubPanel", "cRZWinProc4"], "classes": 6}
+{"iid": "0xcbba8c73", "interface": "cITSAudioAmbiencePrimitive", "classes": 43}
+{"iid": "0xcbe06d21", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcProductDescriptionPopup", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcProductDescriptionPopup"], "classes": 1}
+{"iid": "0xcbe9b51f", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcSatisfactionPopUp", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcSatisfactionPopUp"], "classes": 1}
+{"iid": "0xcbf9c006", "interface": "nTSSG::cIShadowManager", "classes": 1}
+{"iid": "0xcc1d5da0", "interface": "nGZCommandParser::cIExpressionFunction", "classes": 27}
+{"iid": "0xcc1e8548", "candidates": ["nGZSceneDBAnim::cChannelFunction", "nGZSceneDBAnim::cChannelFunctionHair", "nGZSceneDBAnim::cIChannelFunction", "nGZSceneDBAnim::cIChannelFunctionHair"], "classes": 1}
+{"iid": "0xcc2a6a30", "interface": "cITSNeighborManager", "classes": 1}
+{"iid": "0xcc2a8ea0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cObjectGraphNodeT@VcIGeometryNode@nGZSceneGraph@@VcObjectGraphNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cGeometryNode", "nGZSceneGraph::cIGeometryNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cISGResource"], "classes": 1}
+{"iid": "0xcc30c503", "candidates": ["cIGZWinProc", "cITSWinProcFillBar", "cITSWinProcStepFillBar", "cRZWinProc4", "cTSWinProcStepFillBar"], "classes": 1}
+{"iid": "0xcc33787f", "candidates": ["cIGZWinProc", "cITSWinProcFamilyTree", "cRZWinProc4", "cTSWinProcFamilyTree"], "classes": 1}
+{"iid": "0xcc364c23", "interface": "cITSRelationshipTable", "classes": 1}
+{"iid": "0xcc365db5", "interface": "cITSUIPauseIndicator", "classes": 1}
+{"iid": "0xcc433302", "candidates": ["nGZGraphic4::cIPixelShaderDX", "nGZGraphic4::cIShaderProgram", "nGZGraphic4::cIShaderProgramDX", "nGZGraphic4::cPixelShaderDX"], "classes": 1}
+{"iid": "0xcc433307", "candidates": ["nGZGraphic4::cIPixelShaderDX", "nGZGraphic4::cIShaderProgram", "nGZGraphic4::cIShaderProgramDX", "nGZGraphic4::cPixelShaderDX"], "classes": 1}
+{"iid": "0xcc6db270", "candidates": ["cITSRouteManager", "cTSRouteManager"], "classes": 1}
+{"iid": "0xcc6db27c", "candidates": ["cITSRouteManager", "cTSRouteManager"], "classes": 1}
+{"iid": "0xcc6ef9a6", "candidates": ["nGZSceneGraph::cITextureUpdateStrategy", "nRZSceneGraph::cTextureUpdateStrategy", "nTSSG::cIVideoTextureUpdateStrategy", "nTSSG::cTextureUpdateStrategyVideo"], "classes": 1}
+{"iid": "0xcc70496e", "interface": "nGZSceneDBAnim::cChannelUberXYZ", "classes": 1}
+{"iid": "0xcc7ccc99", "candidates": ["cIGZNetSocket", "cRZNetSocket"], "classes": 4}
+{"iid": "0xcc8a6a62", "interface": "cITSNeighborhoodManager", "classes": 1}
+{"iid": "0xcca124a1", "interface": "nGZLog::cIGZLogRecord", "classes": 1}
+{"iid": "0xcca124b6", "interface": "nGZLog::cIGZLogFormatter", "classes": 1}
+{"iid": "0xcca4d188", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentModifiers", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentModifiers"], "classes": 1}
+{"iid": "0xcca8e918", "candidates": ["cITSPatternEntryBase", "cITSProductPatternEntry", "cTSPatternBase", "cTSProductPatternEntry"], "classes": 1}
+{"iid": "0xccacf467", "candidates": ["cIGZWinProc", "cITSWinProcCollectionsCatalog", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcCollectionsCatalog", "cTSWinProcGrid", "cTSWinProcGrid2"], "classes": 1}
+{"iid": "0xccc09644", "candidates": ["nGZGraphic4::cIShaderProgram", "nGZGraphic4::cIShaderProgramDX"], "classes": 2}
+{"iid": "0xccd9b4e0", "candidates": ["cIGZWinProc", "cITSWinProcPOVFamilyTree", "cRZWinProc4", "cTSWinProcPOVFamilyTree"], "classes": 1}
+{"iid": "0xccd9c619", "interface": "cITSTutorialEpisodeInfo", "classes": 1}
+{"iid": "0xcce5d62f", "interface": "cITSAudioResourceManager", "classes": 1}
+{"iid": "0xcce9b53f", "candidates": ["cIGZWinProc", "cITSWinProcPopup", "cITSWinProcSimBioPopup", "cRZWinProc4", "cTSWinProcPopup", "cTSWinProcSimBioPopup"], "classes": 1}
+{"iid": "0xcd0e71ac", "candidates": ["cIGZWinProc", "cITSWinProcNameLotDialog", "cRZWinProc4", "cTSWinProcNameLotDialog"], "classes": 1}
+{"iid": "0xcd210f10", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcNeighborsPhoneBookGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcNeighborsPhoneBookGrid"], "classes": 1}
+{"iid": "0xcd2e1086", "candidates": [".?AV?$cShaderComponentT@VcIShader@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIShader", "nGZSceneGraph::cShader"], "classes": 1}
+{"iid": "0xcd2e1781", "candidates": [".?AV?$cShaderComponentT@VcIShader@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIShader", "nGZSceneGraph::cShader"], "classes": 1}
+{"iid": "0xcd2e93ca", "candidates": ["cIGZWinProc", "cITSWinProcSims2IntroDialog", "cRZWinProc4", "cTSWinProcSims2IntroDialog"], "classes": 1}
+{"iid": "0xcd806eca", "interface": "cITSWantInstance", "classes": 1}
+{"iid": "0xcda224f3", "candidates": ["cIGZWinProc", "cITSWinProcWantsCatalogThumbnail", "cRZWinProc4", "cTSWinProcWantsCatalogThumbnail"], "classes": 1}
+{"iid": "0xcdb467ae", "interface": "cITSContentRegistry", "classes": 1}
+{"iid": "0xcdbf327c", "candidates": ["cITSPersistGroupIDTranslation", "cITSPersistKeyTranslation", "cTSPersistGroupIDTranslation"], "classes": 1}
+{"iid": "0xcdcbe0dd", "interface": "cITSSaveGameInfo", "classes": 1}
+{"iid": "0xcea5d76e", "interface": "cITSAudioSoundPlaylist", "classes": 3}
+{"iid": "0xcea64459", "candidates": ["cIGZWinProc", "cITSWinProcSendSimsToCollege", "cRZWinProc4", "cTSWinProcSendSimsToCollege"], "classes": 1}
+{"iid": "0xcec03a70", "candidates": ["cIGZUnknown"], "classes": 20}
+{"iid": "0xcf627f36", "candidates": ["cIGZWinProc", "cITSWinProcInventoryPopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcInventoryPopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0xcfa2d174", "candidates": ["cIGZWinProc", "cRZWinProc4"], "classes": 2}
+{"iid": "0xd0ae6831", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPhoneBookDialog", "cITSWinProcPhoneBookServices", "cITSWinProcPhoneServices", "cRZWinProc4", "cTSWinProcPhoneBookDialog", "cTSWinProcPhoneBookServices"], "classes": 1}
+{"iid": "0xd0b524cc", "candidates": ["nTSUICAS::cITSFragmentFilter", "nTSUICAS::cTSFragmentFilterBase", "nTSUICAS::cTSHairFilter"], "classes": 1}
+{"iid": "0xd0ecc0f1", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcCustomPaintingDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcCustomPaintingDialog"], "classes": 1}
+{"iid": "0xd16de93f", "interface": "nTSSG::cICurvedPoolManager", "classes": 1}
+{"iid": "0xd170d949", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcGridThumbnail", "cTSWinProcSimGridThumbnail"], "classes": 1}
+{"iid": "0xd181a9c0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cCurvedPoolDataExtension", "nTSSG::cICurvedPoolDataExtension"], "classes": 1}
+{"iid": "0xd1954459", "candidates": ["nTSCASCore::cITSPartBodyOptionEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartBodyOptionEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0xd1954460", "candidates": ["nTSCASCore::cITSPartBodyOptionEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSPartBodyOptionEntry", "nTSCASCore::cTSSkinBase"], "classes": 1}
+{"iid": "0xd19badc3", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSKissingPointsCodesGrid", "cTSWinProcGrid", "cTSWinProcGrid2"], "classes": 1}
+{"iid": "0xd19bb1a7", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSKissingPointsCodeThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0xd19c0dd2", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcCollarThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0xd19d2e6c", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSUISimEditor", "cITSWinProcPetVanityDialog", "cRZWinProc4", "cTSUISimEditorBase", "cTSUISimEditorLite", "cTSWinProcBaseDialog"], "classes": 1}
+{"iid": "0xd19ebcf2", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSUISimEditor", "cITSWinProcChooseBreedDialog", "cRZWinProc4", "cTSUISimEditorBase", "cTSUISimEditorLite", "cTSWinProcBaseDialog"], "classes": 1}
+{"iid": "0xd19edeee", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentTraits", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentTraits"], "classes": 1}
+{"iid": "0xd1ccc541", "candidates": ["cITSShoppingCart", "cTSShoppingCartBase"], "classes": 2}
+{"iid": "0xd21be2b7", "interface": "cITSWeatherInfo", "classes": 1}
+{"iid": "0xd25193b6", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcRewardsCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcInventoryNew", "cTSWinProcInventoryPanelBase"], "classes": 1}
+{"iid": "0xd317905f", "candidates": ["cIGZWinProc", "cITSWinProcJewelryThumbnail", "cRZWinProc4", "cTSWinProcJewelryThumbnail"], "classes": 1}
+{"iid": "0xda02e09f", "interface": "nGZGraphic4::cIDeviceResource", "classes": 17}
+{"iid": "0xda1062fa", "interface": "cIGZCanvasMessage", "classes": 1}
+{"iid": "0xdaa6b9be", "candidates": ["cGZWin", "cGZWinGrid", "cIGZWin", "cIGZWinGrid"], "classes": 1}
+{"iid": "0xdac38a6f", "interface": "nGZGraphic4::cIPixelFormatsManager", "classes": 1}
+{"iid": "0xdacfb8d5", "interface": "cITSInteractionContainer", "classes": 1}
+{"iid": "0xdadba5f9", "interface": "cITSCatalog", "classes": 1}
+{"iid": "0xdae3783e", "interface": "cITSSimSystem", "classes": 1}
+{"iid": "0xdb0170e7", "candidates": ["nGZSceneDBAnim::cChannelStrategy", "nGZSceneDBAnim::cChannelStrategyXYZ", "nGZSceneDBAnim::cIChannelStrategy", "nGZSceneDBAnim::cIChannelStrategyXYZ"], "classes": 1}
+{"iid": "0xdb01d4b2", "candidates": ["nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode"], "classes": 16}
+{"iid": "0xdb1acfb2", "interface": "cIHitList", "classes": 1}
+{"iid": "0xdb241994", "interface": "cIEdithLanguage", "classes": 1}
+{"iid": "0xdb6c6a05", "interface": "cIEdithObjectIterator", "classes": 1}
+{"iid": "0xdb75b6e9", "interface": "nGZGraphic4::cILockableSurface", "classes": 4}
+{"iid": "0xdbf9676a", "candidates": [".?AV?$cCompositionTreeReadOnlyTraversalT@VcIPrintCompositionTree@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cICompositionTreeReadOnlyTraversal", "nGZSceneGraph::cIPrintCompositionTree", "nGZSceneGraph::cPrintCompositionTree"], "classes": 1}
+{"iid": "0xdbf985f7", "interface": "nGZSceneGraph::cIMaterialManager", "classes": 1}
+{"iid": "0xdbfff0de", "interface": "nGZGraphic4::cIStaticVertexIndexArray", "classes": 1}
+{"iid": "0xdc004962", "interface": "nGZGraphic4::cIBrush", "classes": 4}
+{"iid": "0xdc130260", "interface": "cIEdithObjectTestSim", "classes": 1}
+{"iid": "0xdc1cf595", "interface": "cIFreshPlayer", "classes": 2}
+{"iid": "0xdc1d0085", "candidates": ["nGZSceneDBAnim::cChoreoRequest", "nGZSceneDBAnim::cChoreoRequestLoco", "nGZSceneDBAnim::cIChoreoRequest", "nGZSceneDBAnim::cIChoreoRequestLoco"], "classes": 1}
+{"iid": "0xdd054220", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIGeometryBuilderV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cGeometryBuilder", "nGZSceneGraph::cIGeometryBuilder", "nGZSceneGraph::cIGeometryBuilderV", "nGZSceneGraph::cITangentSpaceBuilder", "nGZSceneGraph::cTangentSpaceBuilder"], "classes": 1}
+{"iid": "0xdd583e2d", "candidates": ["cHitTrackPlayer", "cIGZSndMultipleSources", "cIGZSndRegisterSet", "cIGZSndViewUpdateTarget", "cIHitTrackPlayer"], "classes": 1}
+{"iid": "0xdd802d53", "interface": "cIHitIniFile", "classes": 1}
+{"iid": "0xddcf3bd7", "interface": "cIHitSem", "classes": 3}
+{"iid": "0xddda72f1", "interface": "cIFreshDimensionPlayer", "classes": 1}
+{"iid": "0xe0203645", "interface": "cIGZFile", "classes": 3}
+{"iid": "0xe0203660", "interface": "cIGZFileSystem", "classes": 1}
+{"iid": "0xe0eca23a", "interface": "cIHTMLDocument", "classes": 1}
+{"iid": "0xe2c1b3c4", "interface": "cIGZWinKeyAccelerator", "classes": 1}
+{"iid": "0xe303e5ae", "candidates": ["cGZWin", "cGZWinOutline", "cIGZWin", "cIGZWinOutline"], "classes": 1}
+{"iid": "0xe46397db", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIAbstractBehaviorType@nGZEvent@@VcRefMultiThreaded@2@@nGZEvent@@", "cIGZCanvas", "cIGZCanvasMessaging", "cIGZCanvasW32", "nGZGraphic4::cGZCanvas"], "classes": 1}
+{"iid": "0xe4fda3d4", "interface": "cIGZSerializable", "classes": 57}
+{"iid": "0xe519c92c", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIResourceNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cCompositionTreeNodeT@VcIResourceNode@nGZSceneGraph@@VcCompositionTreeNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIResourceNode@nGZSceneGraph@@VcCompositionTreeNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cIResourceNode"], "classes": 1}
+{"iid": "0xe51c10f5", "candidates": ["nGZSceneGraph::cICompositionTreeNode", "nGZSceneGraph::cIObjectGraphNode", "nGZSceneGraph::cITransformNode"], "classes": 15}
+{"iid": "0xe553b633", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIDeviceDX@nGZGraphic4@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nGZGraphic4::cDeviceDX", "nGZGraphic4::cIDevice", "nGZGraphic4::cIDeviceDX"], "classes": 1}
+{"iid": "0xe56b8f03", "interface": "cIGZPersistDBRecord", "classes": 9}
+{"iid": "0xe8c95947", "candidates": ["cIGZBuffer", "cIGZRawBuffer", "nGZGraphic4::cBackbufferAsGZBuffer", "nRZGraphic4::cGZBufferStub"], "classes": 1}
+{"iid": "0xe9075bbe", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cBoneDataExtension", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIBoneDataExtension", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0xe90f85f3", "candidates": ["cGZPersistDBSegment", "cGZPersistDBSegmentMultiPackedFiles", "cIGZDBSegmentMultiPackedFiles", "cIGZPersistDBSegment"], "classes": 1}
+{"iid": "0xe9443438", "candidates": ["nGZGraphic4::cCubeTextureDX", "nGZGraphic4::cICubeTexture"], "classes": 1}
+{"iid": "0xe953da64", "interface": "cIGZPersistDirectoryWatcher", "classes": 1}
+{"iid": "0xe989cefc", "interface": "nTSSG::cIWallManager", "classes": 1}
+{"iid": "0xe98b2f57", "interface": "cIGZMessageTarget", "classes": 93}
+{"iid": "0xe9945f87", "interface": "nTSSG::cIFloorManager", "classes": 1}
+{"iid": "0xe9d00a9a", "interface": "cIGZSndCompletionNotification", "classes": 2}
+{"iid": "0xea5f7522", "candidates": ["nGZSceneGraph::cIIntersectionQueryStrategy", "nGZSceneGraph::cIQueryAnyStrategy", "nGZSceneGraph::cQueryAnyStrategy"], "classes": 1}
+{"iid": "0xea932e72", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIStandardLight@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cLightT@VcIStandardLight@nGZSceneGraph@@$0A@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIStandardLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cReferentNodeT@VcIStandardLight@nGZSceneGraph@@VcReferentNodeImpl@2@@nGZSceneGraph@@", "cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cILight", "nGZSceneGraph::cIObjectGraphNode"], "classes": 9}
+{"iid": "0xeab6b591", "interface": "nTSSG::cIFenceManager", "classes": 1}
+{"iid": "0xeaf75329", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcGenericControllerV@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "cGenericControllerV", "cITSCameraGenericController", "cITSCameraSmoothSims1Controller", "cTSCameraGenericController", "cTSCameraSmoothSims1Controller"], "classes": 4}
+{"iid": "0xeb2810f1", "candidates": ["cGZLua5Thread", "cIGZLua5Thread"], "classes": 2}
+{"iid": "0xeb2a8dfb", "candidates": ["nGZSceneDBAnim::cIIKTarget", "nGZSceneDBAnim::cIKTargetConstProxy"], "classes": 1}
+{"iid": "0xeb54e473", "interface": "cITSObjectFileRef", "classes": 1}
+{"iid": "0xeb589762", "interface": "nTSWorld::cIWorldTerrain", "classes": 1}
+{"iid": "0xebabd35c", "candidates": ["cITSAppCommon", "cTSAppCommonImpl"], "classes": 1}
+{"iid": "0xebaffbc1", "candidates": ["cIGZWinProc", "cITSWinProcUITool", "cRZWinProc4", "cTSWinProcUITool"], "classes": 1}
+{"iid": "0xebb10cdd", "candidates": [".?AV?$cGZPropertySetT@U?$cKeyUint32TraitsT@K$0?BEEOPDCD@$0GLLCCPDM@@@@@", ".?AV?$cIGZPropertySetT@U?$cKeyUint32TraitsT@K$0?BEEOPDCD@$0GLLCCPDM@@@@@"], "classes": 4}
+{"iid": "0xebb6bf80", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChannelUberOutlet", "nGZSceneDBAnim::cChannelUberOutletQ", "nGZSceneDBAnim::cIChannelUberOutlet", "nGZSceneDBAnim::cIChannelUberOutletQ", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 1}
+{"iid": "0xebbaa07d", "interface": "cITSAudioAmbienceGlobalPrimitive", "classes": 34}
+{"iid": "0xebcf3e20", "candidates": ["nTSCASCore::cITSSkinEntry", "nTSCASCore::cITSSkinEntryBase", "nTSCASCore::cTSSkinBase", "nTSCASCore::cTSSkinEntry"], "classes": 1}
+{"iid": "0xebd09b07", "interface": "cITSUIServiceManager", "classes": 1}
+{"iid": "0xebd4927b", "interface": "nTSSG::cINHoodOccupantManager", "classes": 1}
+{"iid": "0xebf081cb", "candidates": ["cIGZWinProc", "cITSWinProcGraphicsOptionsDialog", "cRZWinProc4", "cTSWinProcGraphicsOptionsDialog"], "classes": 1}
+{"iid": "0xebfc0eff", "candidates": ["cIGZWinProc", "cITSWinProcPlaceLotDialog", "cRZWinProc4", "cTSWinProcPlaceLotDialog"], "classes": 1}
+{"iid": "0xebfda963", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cPartitionNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcILooseOctreePartitionNode@nGZSceneGraph@@VcPartitionNodeImpl@2@@nGZSceneGraph@@", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 1}
+{"iid": "0xec0d3755", "interface": "cITSAudioEventModManager", "classes": 1}
+{"iid": "0xec0da1c2", "interface": "cITSObjectGroup", "classes": 1}
+{"iid": "0xec16ca63", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcPhoneBookDialog", "cITSWinProcPhoneBookParty", "cRZWinProc4", "cTSWinProcPhoneBookDialog", "cTSWinProcPhoneBookParty"], "classes": 1}
+{"iid": "0xec181823", "candidates": [".?AV?$cShaderComponentT@VcIApplyRenderTarget@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyRenderTarget@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyRenderTarget", "nGZSceneGraph::cIApplyRenderTarget"], "classes": 1}
+{"iid": "0xec181824", "candidates": [".?AV?$cShaderComponentT@VcIApplyRenderTarget@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIApplyRenderTarget@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cApplyRenderTarget", "nGZSceneGraph::cIApplyRenderTarget"], "classes": 1}
+{"iid": "0xec2391bf", "interface": "cITSNeighborGeneticDataTable", "classes": 1}
+{"iid": "0xec278fb1", "candidates": ["cITSUIService", "cITSUIThumbnailService", "cTSUIService", "cTSUIThumbnailService"], "classes": 1}
+{"iid": "0xec3a1141", "candidates": ["cIGZSndDataSourceHolder", "cIGZSndGetElapsedTime"], "classes": 3}
+{"iid": "0xec439389", "interface": "nTSSG::cILotSkirt", "classes": 1}
+{"iid": "0xec58bb6b", "candidates": ["cIGZWinProc", "cITSWinProcMaterialThumbnail", "cRZWinProc4", "cTSWinProcMaterialThumbnail"], "classes": 1}
+{"iid": "0xec59ab01", "interface": "cITSCustomContentSupport", "classes": 1}
+{"iid": "0xec606348", "candidates": ["cIGZWinProc", "cITSWinProcObjectDesignDialog", "cRZWinProc4", "cTSWinProcObjectDesignDialog"], "classes": 1}
+{"iid": "0xec703b8f", "candidates": ["cIGZWinProc", "cITSWinProcMemoryThumbnail", "cRZWinProc4", "cTSWinProcMemoryThumbnail"], "classes": 1}
+{"iid": "0xec70498e", "interface": "nGZSceneDBAnim::cChannelUber", "classes": 4}
+{"iid": "0xec76abc6", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentBabyMaker", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentBabyMaker"], "classes": 1}
+{"iid": "0xec7ccc9c", "candidates": ["cIGZNetDatagramSocket", "cIGZNetSocket", "cRZNetDatagramSocket", "cRZNetSocket"], "classes": 1}
+{"iid": "0xec7cccb5", "candidates": ["cIGZNetSocket", "cIGZNetStreamSocket", "cRZNetSocket", "cRZNetStreamSocket"], "classes": 1}
+{"iid": "0xec9108d4", "candidates": ["nTSWorld::cPoolSpec", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0xeca00997", "candidates": ["cITSUIAcceleratorManager", "cITSUIService", "cTSUIAcceleratorManager", "cTSUIService"], "classes": 1}
+{"iid": "0xeca11119", "candidates": ["cIGZWinProc", "cITSWinProcMemoryDescription", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcMemoryDescription", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0xecacf578", "candidates": ["cIGZWinProc", "cRZWinProc4", "cTSWinProcCollectionThumbnail", "cTSWinProcGridThumbnail"], "classes": 1}
+{"iid": "0xecb8974a", "candidates": ["cGZWin", "cIGZWin", "cITSUIWinHandler", "cTSUIWinHandler", "nTSUICAS::cITSUICASComponent", "nTSUICAS::cITSUICASComponentArchetypes", "nTSUICAS::cTSUICASComponent", "nTSUICAS::cTSUICASComponentArchetypes"], "classes": 1}
+{"iid": "0xecc70aa2", "candidates": ["cIGZWinProc", "cITSWinProcOptionsPanelHouse", "cITSWinProcOptionsSubPanel", "cRZWinProc4", "cTSWinProcOptionsPanelHouse", "cTSWinProcOptionsSubPanel"], "classes": 1}
+{"iid": "0xecc9de0f", "candidates": ["cIGZWinProc", "cITSWinProcRequiredText", "cRZWinProc4", "cTSWinProcRequiredText"], "classes": 1}
+{"iid": "0xecd73aa3", "interface": "cITSLotCatalogEntry", "classes": 1}
+{"iid": "0xed0cf3f1", "candidates": ["cIGZWinProc", "cRZWinProc4", "nTSUI::cITSWinProcViewStoryNeighborhoodWelcome", "nTSUI::cTSWinProcViewStoryNeighborhoodWelcome"], "classes": 1}
+{"iid": "0xed0e458a", "interface": "cITSRenderTargetTextureManager", "classes": 1}
+{"iid": "0xed1a2513", "interface": "cITSConfigurationChangeManager", "classes": 1}
+{"iid": "0xed4a00a8", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cINHoodOccupantExtension", "nTSSG::cNHoodOccupantExtension"], "classes": 1}
+{"iid": "0xed50b6ac", "candidates": ["cGZXmlBufferWriter", "cGZXmlWriter", "cIGZXmlBufferWriter", "cIGZXmlWriter"], "classes": 1}
+{"iid": "0xed7d7b4e", "interface": "cITSWantDefinition", "classes": 1}
+{"iid": "0xed8b648b", "interface": "nTSSG::cILotImposterDesc", "classes": 1}
+{"iid": "0xed8fddab", "candidates": ["cITSEnvironmentScoreManager", "cTSEnvironmentScoreManager"], "classes": 1}
+{"iid": "0xed8fddb3", "candidates": ["cITSEnvironmentScoreManager", "cTSEnvironmentScoreManager"], "classes": 1}
+{"iid": "0xed90efeb", "candidates": ["cIGZWinProc", "cITSWinProcMakeABabyProgressDialog", "cRZWinProc4", "cTSWinProcMakeABabyProgressDialog"], "classes": 1}
+{"iid": "0xed98f1e5", "candidates": ["cIGZWinProc", "cITSWinProcAspirationRewardThumbnail", "cRZWinProc4", "cTSWinProcAspirationRewardThumbnail"], "classes": 1}
+{"iid": "0xedaf68b1", "interface": "cITSUCPState", "classes": 1}
+{"iid": "0xedee471b", "candidates": ["cIGZWinProc", "cITSWinProcAlbumBlogBinThumbnail", "cRZWinProc4", "cTSWinProcAlbumBlogBinThumbnail"], "classes": 1}
+{"iid": "0xee9b1f24", "candidates": ["cIGZWinProc", "cITSWinProcInfluenceScorePopup", "cITSWinProcPopup", "cRZWinProc4", "cTSWinProcInfluenceScorePopup", "cTSWinProcPopup"], "classes": 1}
+{"iid": "0xef273056", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cFenceDataExtension", "nTSSG::cIFenceDataExtension"], "classes": 1}
+{"iid": "0xef5e4e95", "interface": "nTSSG::cIRugManager", "classes": 1}
+{"iid": "0xf05242bc", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cAwningDataExtension", "nTSSG::cIAwningDataExtension"], "classes": 1}
+{"iid": "0xf057cc9e", "candidates": ["nTSWorld::cAwningUpdateData", "nTSWorld::cWorldDBMessageData"], "classes": 1}
+{"iid": "0xf05f6b5a", "interface": "cITSNeighborhoodGroupData", "classes": 1}
+{"iid": "0xf074e02a", "interface": "cITSStringPool", "classes": 1}
+{"iid": "0xf08d243b", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcSetPriceDialog", "cITSWinProcSetWageDialog", "cRZWinProc4", "cTSWinProcSetPriceDialog", "cTSWinProcSetWageDialog"], "classes": 1}
+{"iid": "0xf0985fbf", "interface": "cITSBusinessObject", "classes": 1}
+{"iid": "0xf09bf4fa", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcMultiObjectSelectDialog", "cRZWinProc4", "cTSWinProcMultiObjectSelectDialog"], "classes": 1}
+{"iid": "0xf14a8247", "candidates": ["cIGZWinProc", "cITSWinProcPanelPetology", "cITSWinProcUCPSubPanel", "cRZWinProc4", "cTSWinProcPanelPetology", "cTSWinProcUCPSubPanel"], "classes": 1}
+{"iid": "0xf15b2506", "interface": "nTSUICAS::cTSUICASComponentPetCoatLayerEntry", "classes": 1}
+{"iid": "0xf1678627", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcProductGrid"], "classes": 1}
+{"iid": "0xf16ee43f", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcGiveUpPetForAdoptionDialog", "cRZWinProc4", "cTSWinProcBaseDialog", "cTSWinProcBaseObjectDialog", "cTSWinProcGiveUpPetForAdoptionDialog", "cTSWinProcTwoListsBaseDialog"], "classes": 1}
+{"iid": "0xf1813fc3", "interface": "cITSGameTip", "classes": 1}
+{"iid": "0xf18ac7cd", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cRZWinProc4", "cTSWinProcGameTipsGrid", "cTSWinProcGrid", "cTSWinProcGrid2"], "classes": 1}
+{"iid": "0xf19ecefd", "candidates": ["cIGZWinProc", "cITSKissingPointsPersonalStringDialog", "cRZWinProc4", "cTSKissingPointsPersonalStringDialog", "cTSWinProcBaseDialog", "cTSWinProcBaseUIDialog"], "classes": 1}
+{"iid": "0xf1d1b6bf", "candidates": ["cITSOCLShoppingCart", "cITSShoppingCart", "cTSOCLShoppingCart", "cTSShoppingCartBase"], "classes": 1}
+{"iid": "0xf1e55e58", "candidates": ["cGZWin", "cIGZWin", "cITSScriptedProgressDialog", "cTSScriptedProgressDialog"], "classes": 1}
+{"iid": "0xf24dda6b", "candidates": ["cIGZWinProc", "cITSWinProcGrid", "cITSWinProcRewardsCatalog", "cRZWinProc4", "cTSWinProcGrid", "cTSWinProcGrid2", "cTSWinProcInventoryPanelBase"], "classes": 1}
+{"iid": "0xf35ec5ac", "candidates": ["cIGZWinProc", "cITSWinProcVacationCollection", "cRZWinProc4", "cTSWinProcVacationCollection"], "classes": 1}
+{"iid": "0xf3ea4f51", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcSewClothingDialog", "cRZWinProc4", "cTSWinProcSewClothingDialog"], "classes": 1}
+{"iid": "0xf3ea4f53", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcCustomClothingDialog", "cRZWinProc4", "cTSWinProcCustomClothingDialog"], "classes": 1}
+{"iid": "0xf4191028", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcProductCustomizationLiteDialog", "cRZWinProc4", "cTSWinProcProductCustomizationLiteDialog"], "classes": 1}
+{"iid": "0xf4fcbb4b", "candidates": ["cIGZWinProc", "cITSObjectDialog", "cITSWinProcFindRoommateDialog", "cRZWinProc4", "cTSWinProcFindRoommateDialog"], "classes": 1}
+{"iid": "0xfa12b663", "candidates": ["nGZGraphic4::cDisplayMonitorW32", "nGZGraphic4::cIDisplayMonitor", "nGZGraphic4::cIDisplayMonitorW32"], "classes": 1}
+{"iid": "0xfa1c39ed", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0xfa1c39f7", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 4}
+{"iid": "0xfa34f3eb", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 1}
+{"iid": "0xfa353cdb", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcITSSGSystem@nTSSG@@VcRefMultiThreaded@nGZEvent@@@nGZEvent@@", "nTSSG::cITSSGSystem", "nTSSG::cTSSGSystem"], "classes": 1}
+{"iid": "0xfa35615f", "candidates": [".?AV?$cGZArray@PAVcIGZScriptableControl@@@@", "cGZScriptableControlSet", "cIGZRenderControlSet", "cIGZScriptableControlSet"], "classes": 1}
+{"iid": "0xfa3562fa", "candidates": ["cGZUIScriptService", "cIGZScriptCompilingTarget", "cIGZScriptInterpretingTarget", "cIGZScriptTarget", "cIGZUILegacyScriptService", "cIGZUIScriptService", "cRZSystemService", "cRZUnknownMT"], "classes": 1}
+{"iid": "0xfa5896fa", "candidates": ["cIEdithObjectModuleAggregate", "nTSSG::cIObjectModule", "nTSSG::cObjectModule"], "classes": 1}
+{"iid": "0xfa59f7b9", "candidates": ["cIGZBufferHardwareCache", "nGZGraphic4::cDraw2DBufferHardwareCache"], "classes": 1}
+{"iid": "0xfa623054", "candidates": ["cEdithMTObject", "cEdithObject", "cIEdithMTObject", "cIEdithObject", "cITSObject", "cITSTreeSim", "cTSObject", "cTSTreeSim"], "classes": 1}
+{"iid": "0xfafeed6c", "candidates": ["cRZSystemService", "cRZUnknownMT", "nGZSceneDBAnim::cISceneDBAnimSystem", "nGZSceneDBAnim::cSceneDBAnimSystem"], "classes": 1}
+{"iid": "0xfb01a840", "interface": "nGZSceneDBAnim::cISharedChannel", "classes": 7}
+{"iid": "0xfb06dba0", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension"], "classes": 18}
+{"iid": "0xfb071a39", "candidates": ["nGZSceneDBAnim::cChannelTypeF3", "nGZSceneDBAnim::cChannelTypeXYZ", "nGZSceneDBAnim::cIChannelType", "nGZSceneDBAnim::cIChannelTypeF3", "nGZSceneDBAnim::cIChannelTypeXYZ"], "classes": 1}
+{"iid": "0xfb0c4344", "interface": "cIGZPersistReader", "classes": 1}
+{"iid": "0xfb115a99", "candidates": ["nGZSceneDBAnim::cChannelTypeF4", "nGZSceneDBAnim::cChannelTypeQ", "nGZSceneDBAnim::cIChannelType", "nGZSceneDBAnim::cIChannelTypeF4", "nGZSceneDBAnim::cIChannelTypeQ"], "classes": 1}
+{"iid": "0xfb1c0050", "interface": "cIHitControlGroup", "classes": 1}
+{"iid": "0xfb426c63", "candidates": ["nGZSceneDBAnim::cIEventChannel", "nGZSceneDBAnim::cIEventKeyList"], "classes": 2}
+{"iid": "0xfb4cb0de", "candidates": ["cITSStringSet", "cTSStringSet"], "classes": 1}
+{"iid": "0xfb4cbaab", "candidates": ["cITSStringSet", "cTSStringSet"], "classes": 1}
+{"iid": "0xfb5a203a", "interface": "cITSTreeTableEntry", "classes": 1}
+{"iid": "0xfb64c519", "candidates": ["nGZGraphic4::cDisplayMonitorW32", "nGZGraphic4::cIDisplayMonitor", "nGZGraphic4::cIDisplayMonitorW32"], "classes": 1}
+{"iid": "0xfb71a710", "interface": "cITSMotives", "classes": 1}
+{"iid": "0xfb75b72b", "interface": "nGZGraphic4::cIDepthStencilSurface", "classes": 1}
+{"iid": "0xfb7a964e", "interface": "nGZGraphic4::cIVertexBuffer", "classes": 4}
+{"iid": "0xfb7e1e6b", "interface": "cITSCatalogResource", "classes": 1}
+{"iid": "0xfb859324", "candidates": ["nGZEvent::cIAbstractBehaviorType"], "classes": 61}
+{"iid": "0xfb87c2b9", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcExtensionV@nGZSceneGraph@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", "nGZSceneDBAnim::cChoreoQueue", "nGZSceneDBAnim::cIChoreoQueue", "nGZSceneGraph::cExtension", "nGZSceneGraph::cExtensionV", "nGZSceneGraph::cIExtension", "nTSSG::cCustomChoreoQueue", "nTSSG::cICustomChoreoQueue"], "classes": 1}
+{"iid": "0xfba4da4c", "candidates": ["cITSSlot", "cTSSlot"], "classes": 3}
+{"iid": "0xfba4da4d", "candidates": ["cITSObjectSlot", "cITSSlot", "cTSObjectSlot", "cTSSlot"], "classes": 1}
+{"iid": "0xfba4da4f", "candidates": ["cITSRoutingSlot", "cITSSlot", "cTSRoutingSlot", "cTSSlot"], "classes": 1}
+{"iid": "0xfba4da50", "interface": "cITSSlotDescriptor", "classes": 1}
+{"iid": "0xfba4da51", "interface": "cITSSlotLoader", "classes": 1}
+{"iid": "0xfba4da57", "candidates": ["cITSSlot", "cITSTargetSlot", "cTSSlot", "cTSTargetSlot"], "classes": 1}
+{"iid": "0xfba4da59", "interface": "cITSParticleEffectDescriptor", "classes": 1}
+{"iid": "0xfbffec42", "interface": "nGZGraphic4::cIStaticVertexComponentArray", "classes": 1}
+{"iid": "0xfbfffcd7", "interface": "nGZGraphic4::cIDynamicVertexComponentArray", "classes": 1}
+{"iid": "0xfc17e651", "candidates": [".?AV?$cShaderComponentT@VcIShader@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cIShader", "nGZSceneGraph::cShader"], "classes": 1}
+{"iid": "0xfc1d3c6b", "interface": "nGZGraphic4::cIOutlineColorBrush", "classes": 1}
+{"iid": "0xfc49f6ee", "candidates": ["cGZPersistResource", "cIGZPersistResource2", "nGZSceneGraph::cIImageData", "nGZSceneGraph::cISGResource", "nGZSceneGraph::cImageData", "nGZSceneGraph::cSGResource"], "classes": 2}
+{"iid": "0xfc4f8bf7", "candidates": ["cGZWin", "cIGZWin", "cITSWinSceneDBShape", "cTSWinSceneDBShape"], "classes": 2}
+{"iid": "0xfc5ecc3d", "interface": "cITSInteraction", "classes": 1}
+{"iid": "0xfca91c0c", "candidates": [".?AV?$cShaderComponentT@VcIAnimatedTiledTexture@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimatedTiledTexture@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimatedTiledTexture", "nGZSceneGraph::cIAnimatedTiledTexture"], "classes": 1}
+{"iid": "0xfca91c0d", "candidates": [".?AV?$cShaderComponentT@VcIAnimatedTiledTexture@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimatedTiledTexture@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimatedTiledTexture", "nGZSceneGraph::cIAnimatedTiledTexture"], "classes": 1}
+{"iid": "0xfcb89ab2", "candidates": [".?AV?$cShaderComponentT@VcIAnimColorScalarAlpha@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimColorScalarAlpha@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimColorScalarAlpha", "nGZSceneGraph::cIAnimColorScalarAlpha"], "classes": 1}
+{"iid": "0xfcb89ab3", "candidates": [".?AV?$cShaderComponentT@VcIAnimColorScalarAlpha@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cShaderControllerT@VcIAnimColorScalarAlpha@nGZSceneGraph@@@nGZSceneGraph@@", "nGZSceneGraph::cAnimColorScalarAlpha", "nGZSceneGraph::cIAnimColorScalarAlpha"], "classes": 1}
+{"iid": "0xfce591cb", "candidates": ["nGZCompGeom::cILinear3", "nGZCompGeom::cIShape"], "classes": 3}
+{"iid": "0xfcfe5320", "candidates": [".?AV?$cBoundT@VcITriangleSetShape@nGZCompGeom@@@nGZCompGeom@@", ".?AV?$cIShapeT@V?$cTriangleSet@U?$cTypeTraits@M@nGZNumerics@@@nGZCompGeom@@VcIBound@2@@nGZCompGeom@@", "nGZCompGeom::cIBound", "nGZCompGeom::cIShape", "nGZCompGeom::cITriangleSetShape", "nGZCompGeom::cTriangleSetShape"], "classes": 1}
+{"iid": "0xfd054f4b", "interface": "nGZSceneGraph::cIFindAttributeNodesTraversal", "classes": 1}
+{"iid": "0xfd4f2ec7", "candidates": [".?AV?$cAbstractBehaviorTypeT@VcIObjectV@nTSSG@@VcRefSingleThreaded@nGZEvent@@@nGZEvent@@", ".?AV?$cBoundedNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cCompositionTreeNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cObjectGraphNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", ".?AV?$cTransformNodeT@VcIObjectV@nTSSG@@VcBoundedNodeImpl@nGZSceneGraph@@@nGZSceneGraph@@", "cIEdithObjectAggregate", "nGZSceneGraph::cIBoundedNode", "nGZSceneGraph::cICompositionTreeNode"], "classes": 2}
+{"iid": "0xfd558ff3", "candidates": ["nGZSceneDBAnim::cActiveAnim", "nGZSceneDBAnim::cActiveAnimIK", "nGZSceneDBAnim::cActiveAnimSkeletal", "nGZSceneDBAnim::cIActiveAnim", "nGZSceneDBAnim::cIActiveAnimIK", "nGZSceneDBAnim::cIActiveAnimSkeletal"], "classes": 3}
+{"iid": "0xfd584467", "candidates": ["cIGZSndRegisterSet", "cIGZSndViewUpdateTarget"], "classes": 2}

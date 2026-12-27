@@ -1,13 +1,13 @@
 // cDisplayList's light selection for slot 28's items (DLb in docs/subsystems/scenegraph.md): which of the scene's lights
 // (slot 30's records) light an item, strongest first, kept per draw slot in the view's frame cache and reused next frame
-// while the lights stay; the item's light block in mBytesA4.
+// while the lights stay; the item's light block in mLightBytes.
+#include "sg/ShaderFrame.h"
 #include "sg/cDisplayList.h"
 
 #include "compgeom/Frames.h" // AddInOrder
-#include "game/game.h"
-#include "gz/cVector4fEvent.h" // ts2_rva_db07d4
+#include "game/vtable.h"
+#include "gz/cVector4fEvent.h"
 #include "sg/SGLightInterfaces.h"
-#include "sg/SGShaderAttributes.h" // cIShaderEventSource
 #include "sg/cFrameCache.h"
 #include "sg/cLightRefNode.h"
 
@@ -85,8 +85,6 @@ struct ChoiceLists {
     LightChoices *For(const LightRecord *record) { return record->mType < kFirstOtherType ? &a : &b; }
 };
 
-cILightRefNode *AsLightNode(cIGZUnknown *object) { return static_cast<cILightRefNode *>(object); }
-
 } // namespace
 
 bool __cdecl cDisplayList::InsertLight(LightChoices *list, const LightChoice *choice)
@@ -122,13 +120,14 @@ bool __cdecl cDisplayList::InsertLight(LightChoices *list, const LightChoice *ch
 
 void cDisplayList::GrowLightBytes(uint32_t bytes)
 {
-    const uintptr_t old = mWordA0 ? reinterpret_cast<uintptr_t>(mBytesA4.data()) : 0;
-    mBytesA4.resize(bytes);
-    const uintptr_t now = reinterpret_cast<uintptr_t>(mBytesA4.data());
+    const uintptr_t old = mLightBytesUsed ? reinterpret_cast<uintptr_t>(mLightBytes.data()) : 0;
+    mLightBytes.resize(bytes);
+    const uintptr_t now = reinterpret_cast<uintptr_t>(mLightBytes.data());
     if (now == old) return;
+    const uintptr_t delta = now - old;
     for (int32_t i = 0; i < static_cast<int32_t>(mSortedCount); ++i) {
         DrawItem &item = mItems.data()[i];
-        if (item.mWord3c) item.mWord3c = static_cast<uint32_t>(item.mWord3c - old + now);
+        if (item.mLightBlock) item.mLightBlock = reinterpret_cast<char *>(reinterpret_cast<uintptr_t>(item.mLightBlock) + delta);
     }
 }
 
@@ -143,14 +142,13 @@ cFrameCache::Blob *cDisplayList::FindCachedLights(uint32_t slot, DrawItem *item,
 
     float ambient[3];
     std::memcpy(ambient, &last->mWords[2], sizeof ambient);
-    if (mWords84[0]) {
+    if (mCurrentAmbientCount) {
         ambient[0] = ambient[1] = ambient[2] = 0.0f;
-        for (int32_t i = 0; i < static_cast<int32_t>(mCount74); ++i) {
-            const AmbientRecord &record = mRecords78[i];
+        for (int32_t i = 0; i < static_cast<int32_t>(mAmbientCount); ++i) {
+            const AmbientRecord &record = mAmbientRecords[i];
             if (!Shows(layerState, record.mLayerState, record.mFlag)) continue;
             float params[8];
-            record.mLight->GetStandardLightConst()->GetParams(params, static_cast<uint32_t>(
-                                                                          reinterpret_cast<uintptr_t>(item)));
+            record.mLight->GetStandardLightConst()->GetParams(params, reinterpret_cast<const ShaderFrame *>(item));
             ambient[0] = AddInOrder(params[0], ambient[0]);
             ambient[1] = AddInOrder(params[1], ambient[1]);
             ambient[2] = AddInOrder(params[2], ambient[2]);
@@ -159,10 +157,10 @@ cFrameCache::Blob *cDisplayList::FindCachedLights(uint32_t slot, DrawItem *item,
 
     const uint32_t count = cFrameCache::LightCount(*last);
     cFrameCache::Held *const held = cache->mHeldLast.data() + last->mWords[1];
-    if (mCount64 == 0) {
+    if (mCurrentLightCount == 0) {
         // No light is current: last frame's choice holds while its lights are all still lights.
         uint32_t i = 0;
-        while (i < count && AsLightNode(held[i].mObject)->GetWord78() != -1) ++i;
+        while (i < count && static_cast<cILightRefNode *>(held[i].mObject)->GetListIndex() != -1) ++i;
         if (i == count) {
             mStats[2] += count;
             *stored = false;
@@ -173,13 +171,12 @@ cFrameCache::Blob *cDisplayList::FindCachedLights(uint32_t slot, DrawItem *item,
     ChoiceLists lists;
     bool reusable = true;
     for (uint32_t i = 0; i < count; ++i) {
-        const int32_t index = AsLightNode(held[i].mObject)->GetWord78();
+        const int32_t index = static_cast<cILightRefNode *>(held[i].mObject)->GetListIndex();
         if (index == -1) {
             reusable = false;
             continue;
         }
-        LightRecord *const record = reinterpret_cast<LightRecord *>(
-            reinterpret_cast<uintptr_t>(mRecords58.data()) + (static_cast<uint32_t>(index) << 7));
+        LightRecord *const record = &mLightRecords[static_cast<uint32_t>(index)];
         if (record->mCurrent) {
             reusable = false;
             continue;
@@ -189,8 +186,8 @@ cFrameCache::Blob *cDisplayList::FindCachedLights(uint32_t slot, DrawItem *item,
         InsertLight(lists.For(record), &choice);
     }
     bool changed = false;
-    for (int32_t i = 0; i < static_cast<int32_t>(mCount64); ++i) {
-        LightRecord *const record = mWords68[i];
+    for (int32_t i = 0; i < static_cast<int32_t>(mCurrentLightCount); ++i) {
+        LightRecord *const record = mCurrentLights[i];
         if (!Shows(layerState, record->mLayerState, record->mFlag)) continue;
         const LightChoice choice{record, StrengthOver(*record, box, placement)};
         changed |= InsertLight(lists.For(record), &choice);
@@ -216,19 +213,18 @@ bool cDisplayList::SelectLights(DrawItem *item, int32_t, const BoundBox *box, co
         blob = FindCachedLights(slot, item, box, placement, layerState, &stored);
     if (!blob) {
         float ambient[3] = {0.0f, 0.0f, 0.0f};
-        for (int32_t i = 0; i < static_cast<int32_t>(mCount74); ++i) {
-            const AmbientRecord &record = mRecords78[i];
+        for (int32_t i = 0; i < static_cast<int32_t>(mAmbientCount); ++i) {
+            const AmbientRecord &record = mAmbientRecords[i];
             if (!Shows(layerState, record.mLayerState, record.mFlag)) continue;
             float params[8];
-            record.mLight->GetStandardLightConst()->GetParams(params, static_cast<uint32_t>(
-                                                                          reinterpret_cast<uintptr_t>(item)));
+            record.mLight->GetStandardLightConst()->GetParams(params, reinterpret_cast<const ShaderFrame *>(item));
             ambient[0] = AddInOrder(ambient[0], params[0]);
             ambient[1] = AddInOrder(params[1], ambient[1]);
             ambient[2] = AddInOrder(params[2], ambient[2]);
         }
         ChoiceLists lists;
-        for (int32_t i = 0; i < static_cast<int32_t>(mCount54); ++i) {
-            LightRecord *const record = &mRecords58[i];
+        for (int32_t i = 0; i < static_cast<int32_t>(mLightCount); ++i) {
+            LightRecord *const record = &mLightRecords[i];
             if (!Shows(layerState, record->mLayerState, record->mFlag)) continue;
             const LightChoice choice{record, StrengthOver(*record, box, placement)};
             InsertLight(lists.For(record), &choice);
@@ -243,33 +239,31 @@ bool cDisplayList::SelectLights(DrawItem *item, int32_t, const BoundBox *box, co
     float ambient[3];
     std::memcpy(ambient, &blob->mWords[2], sizeof ambient);
     if (count == 0 && NearZero(ambient[0]) && NearZero(ambient[1]) && NearZero(ambient[2])) {
-        item->mWord3c = 0;
+        item->mLightBlock = nullptr;
         return stored;
     }
     const uint32_t bytes = count * 4 + kLightBlockHeader;
-    if (mBytesA4.size() < bytes + mWordA0) GrowLightBytes(bytes + mWordA0);
-    item->mWord3c = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mBytesA4.data())) + kLightBlockHeader + mWordA0;
-    mWordA0 += bytes;
-    std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(item->mWord3c - kLightBlockHeader)), ambient,
-                sizeof ambient);
+    if (mLightBytes.size() < bytes + mLightBytesUsed) GrowLightBytes(bytes + mLightBytesUsed);
+    char *const block = mLightBytes.data() + mLightBytesUsed;
+    mLightBytesUsed += bytes;
+    std::memcpy(block, ambient, sizeof ambient);
+    char *const records = block + kLightBlockHeader;
+    item->mLightBlock = records;
     if (count) {
         const cFrameCache::Held *const held = pass->mFrameCache->mHeld.data() + blob->mWords[1];
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t index = static_cast<uint32_t>(AsLightNode(held[i].mObject)->GetWord78());
-            reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(item->mWord3c))[i] =
-                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mRecords58.data())) + (index << 7);
+            const uint32_t index = static_cast<uint32_t>(static_cast<cILightRefNode *>(held[i].mObject)->GetListIndex());
+            const LightRecord *const record = &mLightRecords[index];
+            std::memcpy(records + i * sizeof record, &record, sizeof record);
         }
     }
 
     // Colour lights (type 7: nibble 7 above nibble 6): the record's node gives the colour event; its alpha away from 1
     // marks the item translucent.
     if (item->mState[0] >> 28 != (item->mState[0] >> 24 & 0xf)) {
-        struct {
-            const void *mVTable;
-            float mColor[4];
-        } event{&ts2_rva_db07d4, {1.0f, 1.0f, 1.0f, 1.0f}};
-        (*static_cast<cIShaderEventSource *const *>(item->mRecord))->GetEvent(&event, kColorEvent, 0);
-        if (AwayFromOne(event.mColor[0])) item->mState[2] |= kTranslucent;
+        nGZEvent::cVector4fEvent event(1.0f, 1.0f, 1.0f, 1.0f);
+        item->mRecord->mNode->GetAttribute(nGZEvent::AsAttributeValue(&event), kColorEvent, 0);
+        if (AwayFromOne(event.mValue[0])) item->mState[2] |= kTranslucent;
     }
     return stored;
 }

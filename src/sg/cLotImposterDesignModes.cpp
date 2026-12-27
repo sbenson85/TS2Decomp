@@ -1,24 +1,36 @@
 // Design modes (lane 261108j). Layouts and members: src/sg/cLotImposterDesignModes.h.
+#include "sg/RoofFaces.h"
 #include "sg/cLotImposterDesignModes.h"
 
 #include "app/AppDebugger.h"  // appdebugger::FreeStringBuffer
 #include "app/AppServices2.h" // as2::RawString
-#include "game/original.h"
+#include "cas/cTSModelMaterialEntry.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cTSObject.h"
 #include "rz/ServiceGetters.h"  // CachedServiceGetter
 #include "rz/StringKeyParser.h" // cRZStringHelpers::EndsWith, LowerCase
+#include "rz/cRZIniFile.h"      // rzini::SplitOff
 #include "rz/cRZString.h"
 #include "rz/cRZStringSub.h"
 #include "sg/DesignMode.h"        // FormatMaterialName, ListedSlaveSubsets, CollectSubsetNames
 #include "sg/SGLightInterfaces.h" // cIReferentNode::GetReferrerCount
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
+#include "sg/cDataListExtension.h"
+#include "sg/cMaterialNameParts.h" // the slave material's name parts (0x3ac300, 0x3ac840, 0x3ac3e0)
+#include "sg/cObject.h"
+#include "sg/cSeasonManager.h"
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
 #include "sg/cSkinExtension.h" // NextSkinExtension
+#include "sg/cTSSGSystem.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using nGZSceneGraph::cICompositionTreeNode;
@@ -38,10 +50,6 @@ constexpr uint32_t kLodTagLength = 5;
 const char kLod90[] = "lod90";
 const char kSeparator[] = "_";
 
-cIGZString *Face(cMapString &s) { return reinterpret_cast<cIGZString *>(&s); }
-const cIGZString &FaceRef(const cMapString &s) { return *reinterpret_cast<const cIGZString *>(&s); }
-const cRZString &AsRZ(const cMapString &s) { return reinterpret_cast<const cRZString &>(s); }
-
 // A cRZString built in place by a helper that constructs on raw memory (Mid, Left, Construct, BaseName); destroyed here.
 struct BuiltString {
     alignas(cRZString) unsigned char mBytes[sizeof(cRZString)];
@@ -53,10 +61,10 @@ struct BuiltString {
     ~BuiltString() { Raw()->Destruct(); }
 };
 
-void *SeasonManager()
+nTSSG::cISeasonManager *SeasonManager()
 {
-    void *system = CachedServiceGetter<0x10cc458, 0x9a353ce8, 0xfa353cdb>();
-    return RawSlot<66, void *>(system); // receiver: nTSSG::cITSSGSystem (0x254bc0, ret 0)
+    auto *const system = As<nTSSG::cITSSGSystem>(CachedServiceGetter<ts2_rva_10cc458, 0x9a353ce8, 0xfa353cdb>());
+    return static_cast<nTSSG::cISeasonManager *>(system->GetSeasonManager());
 }
 
 // `*slot` = `node`, counted (the new one held first, the old one released), unless it is already there.
@@ -71,42 +79,15 @@ void Assign(cIResourceNode **slot, cIResourceNode *node)
 
 // ---- lane 261111u ----
 
-// A game object's slots (cTSObject's model face): 120 the model, 124 its model name.
-enum : int { kObjectModelSlot = 120, kObjectModelNameSlot = 124 };
-// The model's: 291 the element count, 293 element i, 61 the owner whose slot 76 is the group word.
-enum : int { kModelCountSlot = 291, kModelElementSlot = 293, kModelOwnerSlot = 61, kOwnerGroupSlot = 76 };
-// An element's: 1 AddRef, 2 Release, 3 its material holder, 6 its subset name (a std::string out); the holder's 13 the
-// material's name.
-enum : int { kElementAddRef = 1, kElementRelease = 2, kElementHolderSlot = 3, kElementSubsetSlot = 6,
-             kHolderMaterialSlot = 13 };
-// The "DesignModes" data list's: 11 empties it, 6 sets an item (name, value).
-enum : int { kListClearSlot = 11, kListSetSlot = 6 };
-// The scene graph system's slot 23: a resource node by name.
-enum : int { kResourceByNameSlot = 23 };
+// cITSModelMaterialEntry::GetSubsetName (slot 6) as LoadFromObject calls it: the name is read through the returned
+// pointer, not from the result's own storage.
+class SubsetNameSlot : public padslots::PadAfter<cIGZUnknown, 3> {
+public:
+    virtual const as2::RawString *GetSubsetName(as2::RawString *out) = 0; // 6
+};
+
 constexpr int32_t kFallbackLod = 0x5a; // SetFromObject's level of detail
 const char kDesignModesList[] = "DesignModes";
-
-// The data list's AddRef / Release through its virtual base (vbptr at +4, entry 1).
-void *ListBase(void *list)
-{
-    auto *at = static_cast<uint8_t *>(list) + 4;
-    return at + (*reinterpret_cast<int32_t *const *>(at))[1];
-}
-
-// The slave material name 0x3ac300 builds (four cRZStrings, raw: the original's constructor fills them).
-struct MaterialNameParts {
-    alignas(cRZString) unsigned char mBytes[4 * sizeof(cRZString)];
-    explicit MaterialNameParts(const char *material)
-    {
-        OriginalFunction<void(__thiscall *)(void *, const char *), 0x3ac300>()(mBytes, material);
-    }
-    MaterialNameParts(const MaterialNameParts &) = delete;
-    MaterialNameParts &operator=(const MaterialNameParts &) = delete;
-    ~MaterialNameParts()
-    {
-        for (int i = 3; i >= 0; --i) reinterpret_cast<cRZString *>(mBytes + i * sizeof(cRZString))->Destruct();
-    }
-};
 
 } // namespace
 
@@ -128,13 +109,13 @@ bool cDesignModes::Load(cIResourceNode *node)
     Clear();
     if (!node) return false;
     SetName(node->GetTag(), false);
-    void *list = nGZSceneGraph::FindDataList(node, "DesignModes", nullptr);
+    nGZSceneGraph::cIDataListExtension *const list = nGZSceneGraph::FindDataList(node, "DesignModes", nullptr);
     if (list) {
-        const uint32_t count = RawSlot<26>(list);
+        const uint32_t count = list->GetCount();
         for (uint32_t i = 0; i < count; ++i) {
-            const char *key = RawSlot<22, const char *>(list, i);
+            const char *key = list->GetItemName(static_cast<int32_t>(i));
             cMapString value;
-            RawSlot<18>(list, key, Face(value));
+            list->GetString(key, value.AsInterface());
             AddDesignMode(key, value.mString.c_str());
         }
     }
@@ -151,42 +132,43 @@ void cDesignModes::AddDesignMode(const char *key, const char *value)
 
 void cDesignModes::SetName(const char *text, bool stripLod)
 {
-    Face(mName)->FromChar(text);
-    if (stripLod) StripLod(Face(mName));
+    mName.FromChar(text);
+    if (stripLod) StripLod(mName.AsInterface());
 }
 
 void cDesignModes::RewriteForLod()
 {
     if (mModes.empty()) return;
     cMapString lod;
-    FindLod(Face(mName), Face(lod));
+    FindLod(mName.AsInterface(), lod.AsInterface());
     cMapString first;
-    FindLod(Face(const_cast<cMapString &>(mModes.begin()->first)), Face(first));
-    if (AsRZ(lod).IsEqualForward(FaceRef(first), false)) return;
+    cMapString firstKey(mModes.begin()->first);
+    FindLod(firstKey.AsInterface(), first.AsInterface());
+    if (lod.IsEqual(*first.AsInterface(), false)) return;
 
     const cDesignModeMap modes(mModes);
     mModes.clear();
     for (const auto &entry : modes) {
         cMapString key(entry.first);
-        StripLod(Face(key));
+        StripLod(key.AsInterface());
         if (lod.mString.size() != 0) {
             if (reinterpret_cast<cRZStringHelpers *>(&key)->EndsWith(kLod90, 5, 0))
-                Face(key)->Insert(Face(key)->Strlen() - 5, FaceRef(lod));
+                key.Insert(key.Strlen() - 5, *lod.AsInterface());
             else
                 key.mString.append(lod.mString);
         }
         cMapString value(entry.second);
-        StripLod(Face(value));
-        const int32_t at = Face(value)->Find(kSeparator, 0, true);
+        StripLod(value.AsInterface());
+        const int32_t at = value.Find(kSeparator, 0, true);
         if (at != -1) {
-            Face(value)->Insert(static_cast<uint32_t>(at), FaceRef(lod));
+            value.Insert(static_cast<uint32_t>(at), *lod.AsInterface());
             const int32_t next =
-                Face(value)->Find(kSeparator, static_cast<uint32_t>(at) + Face(lod)->Strlen() + 1, true);
+                value.Find(kSeparator, static_cast<uint32_t>(at) + lod.Strlen() + 1, true);
             if (next != -1) {
                 // ORIGINAL-BUG: with "lod90" in the value and its second '_' fewer than five characters in, the position
                 // is before the start and the string's Insert throws out_of_range.
-                const int32_t lod90 = Face(value)->Find(kLod90, 0, false);
-                Face(value)->Insert(static_cast<uint32_t>(next - (lod90 != -1 ? 5 : 0)), FaceRef(lod));
+                const int32_t lod90 = value.Find(kLod90, 0, false);
+                value.Insert(static_cast<uint32_t>(next - (lod90 != -1 ? 5 : 0)), *lod.AsInterface());
             }
         }
         mModes[key].mString = value.mString;
@@ -197,31 +179,30 @@ bool cDesignModes::LoadFromObject(cIGZUnknown *object)
 {
     Clear();
     if (!object) return false;
-    void *const model = RawSlot<kObjectModelSlot, void *>(object);
-    if (!model) return false;
-    Face(mTag)->FromChar(nGZSceneGraph::GetNodeTag(reinterpret_cast<cICompositionTreeNode *>(object)));
-    SetName(RawSlot<kObjectModelNameSlot, const char *>(object), false);
+    ifaces::cTSObject *const owner = As<cIObject>(object)->GetOwner();
+    if (!owner) return false;
+    mTag.FromChar(nGZSceneGraph::GetNodeTag(reinterpret_cast<cICompositionTreeNode *>(object)));
+    SetName(As<cIObject>(object)->GetName(), false);
     cMapString lod;
-    FindLod(Face(mName), Face(lod));
+    FindLod(mName.AsInterface(), lod.AsInterface());
     reinterpret_cast<cRZStringHelpers *>(&lod)->LowerCase();
-    StripLod(Face(mName));
+    StripLod(mName.AsInterface());
     const bool noLod = lod.mString.empty();
 
-    const uint32_t count = RawSlot<kModelCountSlot>(model);
+    const uint32_t count = owner->GetMaterialOverrideCount();
     for (uint32_t i = 0; i < count; ++i) {
-        void *const element = RawSlot<kModelElementSlot, void *>(model, i);
-        if (element) RawSlot<kElementAddRef>(element);
-        if (element && RawSlot<kElementHolderSlot, void *>(element)) {
+        auto *const element = static_cast<cITSModelMaterialEntry *>(owner->GetMaterialOverrideAt(i));
+        if (element) element->AddRef();
+        if (element && element->GetMaterialBase()) {
             cMapString subset;
             {
                 as2::RawString name;
-                const auto *const got = RawSlot<kElementSubsetSlot, const as2::RawString *>(element, &name);
+                const auto *const got = As<SubsetNameSlot>(element)->GetSubsetName(&name);
                 subset.mString.assign(got->mCapacity > 15 ? got->mPtr : got->mBuf);
                 if (name.mCapacity > 15) appdebugger::FreeStringBuffer(&name, name.mPtr, name.mCapacity);
             }
             cMapString material;
-            material.mString.assign(
-                RawSlot<kHolderMaterialSlot, const char *>(RawSlot<kElementHolderSlot, void *>(element)));
+            material.mString.assign(element->GetMaterialBase()->GetName());
             mModes[subset].mString.assign(material.mString.data(), material.mString.size());
             if (!noLod) subset.mString.append(lod.mString);
 
@@ -234,19 +215,17 @@ bool cDesignModes::LoadFromObject(cIGZUnknown *object)
                 for (const cRZString &slave : slaves) {
                     cMapString copy;
                     copy.mString = slave.mString;
-                    if (!noLod) StripLod(Face(copy));
-                    MaterialNameParts parts(material.mString.c_str());
-                    OriginalFunction<bool(__thiscall *)(void *, int32_t, const char *), 0x3ac840>()(
-                        parts.mBytes, 1, copy.mString.c_str());
+                    if (!noLod) StripLod(copy.AsInterface());
+                    MaterialNameLocal parts(material.mString.c_str()); // 0x3ac300
+                    parts->SetPart(1, copy.mString.c_str());
                     BuiltString joined;
-                    OriginalFunction<cRZString *(__thiscall *)(void *, cRZString *), 0x3ac3e0>()(parts.mBytes,
-                                                                                                joined.Raw());
+                    parts->Join(joined.Raw());
                     mModes[copy].mString.assign(joined.Raw()->mString.data(), joined.Raw()->mString.size());
                 }
                 extension = nGZSceneGraph::NextSkinExtension(graph, extension);
             }
         }
-        if (element) RawSlot<kElementRelease>(element);
+        if (element) element->Release();
     }
     return true;
 }
@@ -270,25 +249,25 @@ void cDesignModeNode::Reset()
 bool cDesignModeNode::Set(cIGZUnknown *object)
 {
     Reset();
-    cIResourceNode *node = nullptr;
+    void *nodeRaw = nullptr;
     bool result = false;
-    if (object && object->QueryInterface(kResourceNodeIid, reinterpret_cast<void **>(&node))) {
+    if (object && object->QueryInterface(kResourceNodeIid, &nodeRaw)) {
+        auto *const node = static_cast<cIResourceNode *>(nodeRaw);
         Assign(&mNode.mNode, node);
         mModes.Load(mNode.mNode);
         result = true;
     }
-    if (node) node->Release();
+    if (nodeRaw) static_cast<cIResourceNode *>(nodeRaw)->Release();
     return result;
 }
 
 cMapString *cDesignModeNode::BaseName(cMapString *out)
 {
-    const int32_t at = Face(mModes.mName)->RFind("_cres", kNpos, true);
-    cRZString *raw = reinterpret_cast<cRZString *>(out);
+    const int32_t at = mModes.mName.RFind("_cres", kNpos, true);
     if (at == -1)
-        raw->Construct(AsRZ(mModes.mName), 0, kNpos);
+        out->Construct(mModes.mName, 0, kNpos);
     else
-        Sub(AsRZ(mModes.mName)).Left(raw, static_cast<uint32_t>(at));
+        Sub(mModes.mName).Left(out, static_cast<uint32_t>(at));
     return out;
 }
 
@@ -302,13 +281,15 @@ void cDesignModeNode::ApplySeason(void *seasons)
     BuiltString base;
     BaseName(base.Map());
     cMapString variant;
-    RawSlot<7>(seasons, base.Raw(), &variant, 0u, 1u); // receiver: nTSSG::cISeasonManager (0x336ad0, ret 16)
-    if (AsRZ(variant).IsEqualForward(*reinterpret_cast<const cIGZString *>(base.Raw()), false)) return;
+    static_cast<nTSSG::cISeasonManager *>(seasons)->SelectSeasonVariant(base.Raw()->AsInterface(), variant.AsInterface(),
+                                                                        nullptr, 1u);
+    if (variant.IsEqual(*base.Raw()->AsInterface(), false)) return;
 
     // the scene graph system again (service 0x9a353ce8): slot 23 0x24a650, ret 24
-    void *resources = OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); // receiver: nTSSG::cITSSGSystem
-    cIResourceNode *found = nullptr;
-    RawSlot<23>(resources, variant.mString.c_str(), 0u, 0u, kResourceNodeIid, reinterpret_cast<void **>(&found), 0u);
+    auto *const resources = static_cast<nTSSG::cITSSGSystem *>(nTSSG::GetCachedSgSystem());
+    void *foundRaw = nullptr;
+    resources->FindModel(variant.mString.c_str(), nullptr, nullptr, kResourceNodeIid, &foundRaw, nullptr);
+    auto *const found = static_cast<cIResourceNode *>(foundRaw);
     if (found) {
         if (cICompositionTreeNode *parent = mNode.mNode->GetParent()) {
             parent->RemoveChild(mNode.mNode);
@@ -335,16 +316,18 @@ bool cDesignModeNode::LoadByName(const char *name, const void *group)
 {
     Reset();
     cMapString model;
-    reinterpret_cast<cRZString *>(&model)->FromChar(name);
-    StripLod(Face(model));
-    void *const resources = OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); // receiver: nTSSG::cITSSGSystem
+    model.FromChar(name);
+    StripLod(model.AsInterface());
+    auto *const resources = static_cast<nTSSG::cITSSGSystem *>(nTSSG::GetCachedSgSystem());
     if (resources && !model.mString.empty()) {
         if (cIResourceNode *old = mNode.mNode) {
             mNode.mNode = nullptr;
             old->Release();
         }
-        RawSlot<kResourceByNameSlot>(resources, model.mString.c_str(), group, 0u, kResourceNodeIid,
-                                     reinterpret_cast<void **>(&mNode.mNode), 0u);
+        void *nodeRaw = nullptr;
+        resources->FindModel(model.mString.c_str(), static_cast<const uint32_t *>(group), nullptr, kResourceNodeIid,
+                             &nodeRaw, nullptr);
+        mNode.mNode = static_cast<cIResourceNode *>(nodeRaw);
     }
     if (mNode.mNode) mModes.SetName(model.mString.c_str(), false);
     return mNode.mNode != nullptr;
@@ -355,7 +338,7 @@ bool cDesignModeNode::LoadForObject(cIGZUnknown *object, int32_t lod, const void
     BuiltString name;
     DesignMode::FormatMaterialName(name.Raw(), object, lod, true);
     if (!LoadByName(name.Raw()->mString.c_str(), group))
-        LoadByName(RawSlot<kObjectModelNameSlot, const char *>(object), group);
+        LoadByName(As<cIObject>(object)->GetName(), group);
     return mNode.mNode != nullptr;
 }
 
@@ -367,17 +350,18 @@ bool cDesignModeNode::Take(cDesignModes *mapped)
         mModes.mName.mString.assign(mapped->mName.mString.data(), mapped->mName.mString.size());
     if (&mModes.mModes != &mapped->mModes) mModes.mModes = mapped->mModes;
     if (mapped->mModes.size() != 0) {
-        void *const list = nGZSceneGraph::GetOrAddDataList(mNode.mNode, kDesignModesList, true);
-        if (list) RawSlot<1>(ListBase(list));
+        nGZSceneGraph::cIDataListExtension *const list =
+            nGZSceneGraph::GetOrAddDataList(mNode.mNode, kDesignModesList, true);
+        if (list) list->AddRef();
         // ORIGINAL-BUG: the list is emptied and filled without a null check (only the hold and release have one).
-        RawSlot<kListClearSlot>(list);
+        list->RemoveAll();
         for (const auto &entry : mapped->mModes) {
             const char *const value = entry.second.ToChar();
             const char *const key = entry.first.ToChar();
-            RawSlot<kListSetSlot>(list, key, value);
+            list->SetString(key, value);
         }
         ApplyDesignModesToTree();
-        if (list) RawSlot<2>(ListBase(list));
+        if (list) list->Release();
     }
     return true;
 }
@@ -385,23 +369,24 @@ bool cDesignModeNode::Take(cDesignModes *mapped)
 bool cDesignModeNode::SetFromObject(cIGZUnknown *object)
 {
     Reset();
-    if (!object || !OriginalFunction<bool(__cdecl *)(cIGZUnknown *, int32_t), 0x3a97f0>()(object, kFallbackLod))
+    if (!object || !ObjectHasLod(reinterpret_cast<cICompositionTreeNode *>(object), kFallbackLod))
         return false;
     cDesignModes local;
     if (!local.LoadFromObject(object)) return false;
     uint32_t groupWord;
     const void *group = nullptr;
-    if (void *const model = RawSlot<kObjectModelSlot, void *>(object)) {
-        groupWord = RawSlot<kOwnerGroupSlot>(RawSlot<kModelOwnerSlot, void *>(model));
+    if (ifaces::cTSObject *const owner = As<cIObject>(object)->GetOwner()) {
+        groupWord = As<ifaces::cITSObjectSelector>(owner->GetObjectInfo())->GetModelGroup();
         group = &groupWord;
     }
     if (!LoadForObject(object, kFallbackLod, group)) return false;
     if (local.mModes.size() == 0) return true;
 
-    void *const list = nGZSceneGraph::GetOrAddDataList(mNode.mNode, kDesignModesList, true);
-    if (list) RawSlot<1>(ListBase(list));
+    nGZSceneGraph::cIDataListExtension *const list =
+        nGZSceneGraph::GetOrAddDataList(mNode.mNode, kDesignModesList, true);
+    if (list) list->AddRef();
     // ORIGINAL-BUG: as in Take, a null list is still emptied and filled.
-    RawSlot<kListClearSlot>(list);
+    list->RemoveAll();
     {
         DesignMode::SubsetNameSet names;
         DesignMode::CollectSubsetNames(mNode.mNode, &names);
@@ -410,11 +395,11 @@ bool cDesignModeNode::SetFromObject(cIGZUnknown *object)
             const cMapString value(entry.second);
             if (names.find(reinterpret_cast<const cRZString &>(key)) == names.end()) continue;
             mModes.AddDesignMode(key.mString.c_str(), value.mString.c_str());
-            RawSlot<kListSetSlot>(list, key.mString.c_str(), value.mString.c_str());
+            list->SetString(key.mString.c_str(), value.mString.c_str());
         }
         ApplyDesignModesToTree();
     }
-    if (list) RawSlot<2>(ListBase(list));
+    if (list) list->Release();
     return true;
 }
 
@@ -423,20 +408,20 @@ bool cDesignModeNode::SetFromObject(cIGZUnknown *object)
 void __cdecl MakeShapesUnique(cICompositionTreeNode *node)
 {
     if (!node) return;
-    cIShapeRefNode *ref = nullptr;
-    if (node->QueryInterface(kShapeRefNodeIid, reinterpret_cast<void **>(&ref))) MakeMaterialsUnique(ref);
+    void *refRaw = nullptr;
+    if (node->QueryInterface(kShapeRefNodeIid, &refRaw)) MakeMaterialsUnique(static_cast<cIShapeRefNode *>(refRaw));
     const nGZSceneGraph::cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
         MakeShapesUnique(child);
-    if (ref) ref->Release();
+    if (refRaw) static_cast<cIShapeRefNode *>(refRaw)->Release();
 }
 
 void __cdecl BindDesignModeInTree(cICompositionTreeNode *node, const cMapString *key, const cMapString *value)
 {
     if (!node) return;
-    cIShapeRefNode *ref = nullptr;
-    if (node->QueryInterface(kShapeRefNodeIid, reinterpret_cast<void **>(&ref))) {
-        const nGZSceneGraph::cShapeRange shapes = ref->GetShapes();
+    void *refRaw = nullptr;
+    if (node->QueryInterface(kShapeRefNodeIid, &refRaw)) {
+        const nGZSceneGraph::cShapeRange shapes = static_cast<cIShapeRefNode *>(refRaw)->GetShapes();
         for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
             const char *subset = key->ToChar();
             const char *material = value->ToChar();
@@ -446,7 +431,7 @@ void __cdecl BindDesignModeInTree(cICompositionTreeNode *node, const cMapString 
     const nGZSceneGraph::cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
         BindDesignModeInTree(child, key, value);
-    if (ref) ref->Release();
+    if (refRaw) static_cast<cIShapeRefNode *>(refRaw)->Release();
 }
 
 bool __cdecl FindLod(cIGZString *text, cIGZString *out)
@@ -458,8 +443,8 @@ bool __cdecl FindLod(cIGZString *text, cIGZString *out)
     cMapString copy;
     copy.mString.assign(data, length);
     BuiltString tag;
-    Sub(AsRZ(copy)).Mid(tag.Raw(), static_cast<uint32_t>(at), kLodTagLength);
-    *out = *reinterpret_cast<const cIGZString *>(tag.Raw());
+    Sub(copy).Mid(tag.Raw(), static_cast<uint32_t>(at), kLodTagLength);
+    *out = *tag.Raw()->AsInterface();
     return true;
 }
 
@@ -489,13 +474,71 @@ void __cdecl MakeMaterialsUnique(cIShapeRefNode *node)
     }
     for (cIShape *shape : shared) node->RemoveShape(shape);
     for (cIShape *shape : shared) {
-        cIShape *copy = nullptr;
-        shape->Clone(1, kShapeIid, reinterpret_cast<void **>(&copy), nullptr);
+        void *copyRaw = nullptr;
+        shape->Clone(1, kShapeIid, &copyRaw, nullptr);
+        auto *const copy = static_cast<cIShape *>(copyRaw);
         node->AddShape(copy);
         if (copy) copy->Release();
     }
     for (cIShape *shape : shared)
         if (shape) shape->Release();
+}
+
+void __cdecl GetResourceNodeLods(cIResourceNode *node, std::vector<int32_t, GZServiceAllocator<int32_t>> *out)
+{
+    if (!node) return;
+    nGZSceneGraph::cIDataListExtension *const list = nGZSceneGraph::FindDataList(node, "GameData", nullptr);
+    if (!list) return;
+    const uint32_t count = list->GetCount();
+    const char *lodKey = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *const key = list->GetItemName(static_cast<int32_t>(i));
+        if (key && _stricmp(key, "LODs") == 0) {
+            lodKey = key;
+            break;
+        }
+    }
+    if (!lodKey) return;
+
+    cRZString rest;
+    list->GetString(lodKey, rest.AsInterface());
+    cRZString token;
+    rzini::SplitOff(rest, ",", token);
+    while (!token.mString.empty()) {
+        out->push_back(std::atoi(token.ToChar()));
+        cRZString next;
+        rzini::SplitOff(rest, ",", next);
+        token.mString.assign(next.mString);
+    }
+    if (!rest.mString.empty()) {
+        out->push_back(std::atoi(rest.ToChar()));
+    }
+}
+
+bool __cdecl ResourceNodeHasLod(cIResourceNode *node, int32_t lod)
+{
+    std::vector<int32_t, GZServiceAllocator<int32_t>> lods;
+    GetResourceNodeLods(node, &lods);
+    for (int32_t value : lods) {
+        if (value == lod) return true;
+    }
+    return false;
+}
+
+bool __cdecl ObjectHasLod(cICompositionTreeNode *node, int32_t lod)
+{
+    if (!node) return false;
+    const nGZSceneGraph::cChildRange children = node->GetChildren();
+    for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling()) {
+        void *rawNode = nullptr;
+        if (child->QueryInterface(cIResourceNode::kIid, &rawNode) &&
+            ResourceNodeHasLod(static_cast<cIResourceNode *>(rawNode), lod)) {
+            if (rawNode) static_cast<cIResourceNode *>(rawNode)->Release();
+            return true;
+        }
+        if (rawNode) static_cast<cIResourceNode *>(rawNode)->Release();
+    }
+    return false;
 }
 
 } // namespace nTSSG

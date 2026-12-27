@@ -1,66 +1,148 @@
 // nTSCASCore::cTSCASSystem (lanes IU, JI): the whole class in the standalone shape (src/cas/cTSCASSystem.h).
 #include "cas/cTSCASSystem.h"
-#include "sg/SGUtilities.h"
+#include "cas/AgeBits.h"
+#include "cas/CASFragmentFilters.h"
+#include "cas/OutfitHelpers.h"     // SubsetNames, GetResource, IsSameId, the skins' flags
+#include "cas/SkinTextureLayers.h" // DefaultGeneGuid
+#include "cas/cITSCASBodyPartSystem.h"
+#include "cas/cTSBinCatalog.h"
+#include "cas/cTSBinInfo.h"
+#include "cas/cTSHairToneEntry.h"
+#include "cas/cTSMeshOverlayEntry.h"
+#include "cas/cTSSimFragment.h"
+#include "cas/cTSSimOutfitData.h"
+#include "cas/cTSSkinBase.h"
+#include "cas/cTSSkinEntry.h"
+#include "cas/cTSSkinFilters.h"
+#include "cas/cTSTextureOverlayEntry.h"
 
 #include "game/game.h"
 #include "game/original.h"
+#include "game/owned.h"
 #include "game/vtable.h"
-#include "gz/cGZAny.h"            // gz::AnyBoolean
-#include "gz/cIGZPropertySet.h"   // GZServiceString
-#include "ifaces/cIGZFrameWork.h"
-#include "ifaces/cIGZMessage2Standard.h"
-#include "ifaces/cIGZSystemService.h"
-#include "ifaces/cITSPersistSystem.h"
-#include "misc/HexParse.h"        // hexparse::ParseGuidText
-#include "rz/cRZIniFile.h"        // cRZIniStringHelpers::SplitOff
-#include "rz/Singleton_20ddfb.h"  // GetServiceObject, GetCachedSingleton, ScopedRef
-#include "misc/UtilitiesC.h"   // KeyMapSlot5Walker
-#include "rz/MiscHelpersB.h"   // KeyMapWalker
-#include "rz/RZCOMDllDirectorShape.h" // rz::cRZStringMember
+#include "gz/cGZAny.h" // gz::AnyBoolean
+#include "gz/cIGZBuffer.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistResourceKeyList.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZPropertySet.h" // GZServiceString
+#include "misc/HexParse.h"      // hexparse::ParseGuidText
+#include "misc/UtilitiesC.h"    // MessageIdSet
+#include "rz/MiscHelpersB.h"    // MessageIdSet
 #include "rz/RZSystemServiceBase.h"
 #include "rz/ServiceGetters.h"
-#include "rz/StaticGetters.h"   // GetDirectorFrameworkObject
-#include "ts/cTSSimDNA.h"      // nTSGenetics::DNAWeightedGene / DNAWeightedVector (StepChildJob's default gene)
-#include "ts/cTSString.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework, TSGlobals
+#include "rz/StaticGetters.h"    // GZCOM
+#include "rz/StaticGetters2.h"
+#include "rz/cRZIniFile.h" // cRZIniStringHelpers::SplitOff
+#include "rz/cRZString.h"
+#include "sg/SGNodeInterfaces.h"
+#include "sg/SGUtilities.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cIPerson.h"
+#include "sg/cMaterialDefinition.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cObject.h" // cIEdithObjectAggregate
+#include "sg/cSGResource.h"
+#include "sg/cSceneGraphSystem.h"
+#include "sg/cShape.h"
+#include "sg/cShapeRefNode.h"
+#include "sg/cSubsetBindingIterator.h"
+#include "simantics/GscObjectFlags.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cITSGlobals.h"
+#include "ts/cTSCatalogResource.h"
+#include "ts/cTSConfigurationManager.h"
+#include "ts/cTSContentRegistry.h"
+#include "ts/cTSFamily.h"
+#include "ts/cTSGeneticsManager.h"
+#include "ts/cTSNeighbor.h"
+#include "ts/cTSObjectFileRef.h"
+#include "ts/cTSObjectSelector.h"
+#include "ts/cTSPersistDBSegmentT.h"
+#include "ts/cTSPersistSystem.h" // CachedFrameworkService (ts2_rva_10f5194)
+#include "ts/cTSSimDNA.h"
+#include "ts/cTSString.h"
+#include "ts/cTSStringSet.h"
+#include "ts/cTSWantSimulator.h"
+#include "ui/MotiveSimKinds.h" // IsServoNeighbor
+#include "ui/NeighborLookup.h"
+#include "ui/NeighborOutfit.h"
+#include "ui/cTSUICASComponent.h"
+#include "ui/cTSUIServiceManager.h"
+#include "ui/cTSUIThumbnailService.h"
 
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/cIGZFrameWork.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZPersistDBSegment.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cIGZSystemService.h"
+#include "ifaces/cITSFamilyRelationshipArray.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSObjectDefinition.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSSaveGameInfo.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSSimulator.h"
+
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <new>
+
+TS2_OWNED_STATIC(void *, 10dac1c); // LoadResource's own cache of the persist system
 
 namespace nTSCASCore {
 
+using nGZSceneGraph::cIGeometryNode;
+using nGZSceneGraph::cIResourceNode;
+using nGZSceneGraph::cIShape;
+using nGZSceneGraph::cIShapeRefNode;
+
 namespace {
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-constexpr uint32_t kMessageIid = 0x65297976;   // the message's interface (slot 4: its id)
+constexpr uint32_t kMessageIid = 0x65297976; // the message's interface
 constexpr uint32_t kEnterCAS = 0xd9;
-constexpr uint32_t kLeaveCASKeep = 0xda;       // leaving CAS with the edited sim: its outfits re-run
+constexpr uint32_t kLeaveCASKeep = 0xda; // leaving CAS with the edited family: its members' outfits re-run
 constexpr uint32_t kLeaveCAS = 0xdb;
 constexpr uint32_t kRefreshUI = 0xb5;
 constexpr uint32_t kContentChanged = 0x91a4f0d0;
-constexpr uint32_t kUIRefreshKind = 0x1f;
-constexpr uint32_t kOutfitResourceType = 0xac598eac; // ReloadOutfits' resource key type
-constexpr uint32_t kOutfitResourceIid = 0x8ceec300;
-constexpr uint32_t kOutfitIid = 0xac598ea8;          // PickRandomOutfit: an outfit's interface
-constexpr uint32_t kPartIid = 0xebcf3e20;            // the part resource's interface (ApplyParts)
-constexpr uint32_t kAllParts = 13;                   // ApplyParts: every body-part bit 1 << 0 .. 1 << 12
-constexpr uint32_t kSkippedParts = 0xc80;            // ... but these
-constexpr uint32_t kSettingsId = 0x0ac1887e;         // the settings service (the framework's slot 5)
+constexpr uint32_t kAllFaceData = 0x1f;              // everything the body part system holds of the Sim it shows
+constexpr uint32_t kOutfitResourceType = 0xac598eac; // a stored outfit
+constexpr uint32_t kSkinResourceType = 0xebcf3e27;   // a skin (loaded as a cITSSkinEntry)
+// The categories no skin is looked up for.
+constexpr uint32_t kSkippedCategories = kCategorySkinTone | kCategoryTryOn | kCategoryNakedOverlay;
+constexpr uint32_t kEveryCategory = kOutfitCategoryCount; // as a category's index: each but the skipped ones
+constexpr uint32_t kSettingsId = 0x0ac1887e;              // the settings service (the framework's GetSystemService)
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr uint32_t kBinNamesIid = 0xfb4cb0de;        // a bin's string resource (FindBinByName)
-constexpr uint32_t kMeshIid = 0x0c1fe23e;            // a mesh overlay (FindMeshOverlay)
-// FillNames: the sim info's slot 3 ids, the name string set's resource type and class, the name tables' resource type and
-// group, the description's age id, the two name styles that format first names, and the count of names per kind.
-constexpr uint32_t kInfoLanguage = 0x29, kInfoNameStyle = 0xcb, kInfoNamesFixed = 0x30;
+constexpr uint32_t kResourceIid = 0x456b8f1d; // cIGZPersistResource
+constexpr uint32_t kCountedMembers = 3;       // the members of a family CountMembers is asked for
+// FillNames: the fields of the character's definition it reads, the name string set's resource type and class, the name
+// tables' resource type and group, the two name styles that format first names, and the count of languages with names.
+constexpr uint32_t kFieldNamesId = 0x29, kFieldNameStyle = 0xcb, kFieldNamesFixed = 0x30;
 constexpr uint32_t kNameSetType = 0x43545353, kNameSetClass = 0xdb4cb0f9;
 constexpr uint32_t kNameTableType = 0x53545223, kNameTablesGroup = 0x7f96c284;
-constexpr uint32_t kDescriptionAge = 0x41;
 constexpr uint32_t kStyleA = 0x8ea1056c, kStyleB = 0xcf99cb2e;
-constexpr uint32_t kNameCount = 44;
+constexpr uint32_t kFirstName = 1, kLastName = 3; // the name string set's entries
+constexpr uint32_t kLanguageCount = 44;
+
+// The attributes of a neighbour the job steppers read and write.
+constexpr int32_t kAgeAttribute = cTSNeighbor::kAgeAttribute;
+constexpr int32_t kGenderAttribute = cTSNeighbor::kGenderAttribute; // 0 male, 1 female
+constexpr int32_t kFitnessAttribute = 0x51;                         // 0 neither, 1 fat, 0x10 fit
+constexpr int32_t kBodyShapeAttribute = 0x52;                       // 0 fit, 500 neither, 1000 fat
+constexpr int32_t kYoungAdultAttribute = cTSNeighbor::kFlagAttribute;
+constexpr int32_t kSpeciesAttribute = cTSNeighbor::kSpeciesAttribute;
+constexpr uint32_t kFemale = 1; // the gender bits of outfits and skins
+constexpr uint32_t kMale = 2;
 
 // A format text from the string tables (cTSString, group 0x7f96c284), destroyed at the end of its scope as cRZString's.
 struct FormatText {
@@ -76,94 +158,139 @@ struct FormatText {
     FormatText &operator=(const FormatText &) = delete;
 };
 
-// The services CAS asks (each a cached getter of the image's shape).
-void *CASUIService() { return CachedServiceGetter<0x10faf70, 0xeb7d6513, 0xcb7d64f8>(); }
-void *ResourceService() { return CachedServiceGetter<0x10faf74, 0x4bcf1bb0, 0x0bcf1b58>(); }
-void *PersistSystem() { return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); }
-void *BinCatalog() { return CachedServiceGetter<0x10faf78, 0x0c4f252f, 0x2c4f2954>(); }
-void *SkinService() { return CachedServiceGetter<0x10faf80, 0x0dc7057a, 0xcdb467ae>(); }
+// The services CAS asks: cached getters of the image's shape with this class's own cells (OutfitHelpers.h's getters of the
+// same services cache them elsewhere).
+cITSCASBodyPartSystem *BodyParts()
+{
+    return CachedService<cITSCASBodyPartSystem, ts2_rva_10faf70, 0xeb7d6513, 0xcb7d64f8>();
+}
+cITSSkinCatalog *Skins() { return CachedService<cITSSkinCatalog, ts2_rva_10faf74, 0x4bcf1bb0, 0x0bcf1b58>(); }
+ifaces::cITSPersistSystem *Persist()
+{
+    return CachedService<ifaces::cITSPersistSystem, ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
+}
+cITSBinCatalog *Bins() { return CachedService<cITSBinCatalog, ts2_rva_10faf78, 0x0c4f252f, 0x2c4f2954>(); }
+cITSContentRegistry *ContentRegistry()
+{
+    return CachedService<cITSContentRegistry, ts2_rva_10faf80, 0x0dc7057a, 0xcdb467ae>();
+}
+cITSUIThumbnailService *ThumbnailService()
+{
+    return static_cast<cITSUIThumbnailService *>(GetUIServiceManager()->GetService3());
+}
+nTSGenetics::cITSGeneticsManager *Genetics(cITSGlobals *app)
+{
+    return static_cast<nTSGenetics::cITSGeneticsManager *>(app->GetGeneticsManager());
+}
+cIGZPersistResourceManager *ResourceManager(ifaces::cITSPersistSystem *persist)
+{
+    return As<cIGZPersistResourceManager>(persist->GetResourceManager());
+}
 
-// Game code nobody has replaced yet.
-// 0x267350 (__cdecl): an age index's bit (0..3: 1, 2, 4, 8; others 1).
-uint32_t AgeBit(int32_t age) { return OriginalFunction<uint32_t(__cdecl *)(int32_t), 0x267350>()(age); }
-// 0x20df9a (__cdecl, game code): the app's options object (cell 0x10cc2ac; its slots 15 / 16 get / set an option word).
-void *AppOptions() { return OriginalFunction<void *(__cdecl *)(), 0x20df9a>()(); }
-// 0x54d600 (__cdecl): whether the key names custom content.
-bool IsCustomKey(const SkinKey *key) { return OriginalFunction<bool(__cdecl *)(const SkinKey *), 0x54d600>()(key); }
+const cGZPersistResourceKey *ResourceKey(const SkinKey *key) { return reinterpret_cast<const cGZPersistResourceKey *>(key); }
+
+// 0x54d600 (__cdecl): whether the key matches an outfit saved with the lot being played.
+bool IsCustomKey(const SkinKey *key) { return nTSUICAS::IsLotOutfitKey(ResourceKey(key)); }
 // 0x4f8e50 (__cdecl): the static zero key.
-const SkinKey *ZeroKey() { return OriginalFunction<const SkinKey *(__cdecl *)(), 0x4f8e50>()(); }
+const SkinKey *ZeroKey() { return AsSkinKey(GetZeroResourceKey()); }
+bool KeysDiffer(const SkinKey *a, const SkinKey *b) { return !IsSameId(*ResourceKey(a), *ResourceKey(b)); }
 
-// 0x54a130 (__cdecl, game code): the sim object for an id (the app's object table, slot 26, its slot 43), uncounted.
-cIGZUnknown *SimObject(uint32_t simId)
+// The definition of the character a neighbour is (uncounted).
+cITSObjectSelector *CharacterOf(cITSNeighbor *neighbor)
 {
-    return OriginalFunction<cIGZUnknown *(__cdecl *)(uint32_t), 0x54a130>()(simId);
+    return static_cast<cITSObjectSelector *>(neighbor->GetPersonData());
 }
-// 0x54ac80 (__cdecl, game code): a sim object's outfit (resource {0xac598eac, its slot 7 / 61 / 67 / 11 group, 1, 0}, iid
-// 0xac598ea8) loaded by the persist system into `out`.
-bool SimOutfit(void *sim, void **out) { return OriginalFunction<bool(__cdecl *)(void *, void **), 0x54ac80>()(sim, out); }
+cITSNeighbor *NeighborWithId(ifaces::cITSNeighborManager *neighbors, int32_t id)
+{
+    return As<cITSNeighbor>(neighbors->GetNeighbor(id, true));
+}
 
-// ShowFace's (and FindNamedPart's) pieces.
-// 0x20df26 (__cdecl, game code): the cached app object whose slot 5 is the name-to-id tables (their slot 33(buffer, id)
-// answers a pointer to the id).
-void *NameIdTables() { return OriginalFunction<void *(__cdecl *)(), 0x20df26>()(); }
-// 0xaeba70 (__cdecl, game code): a mesh resource's model (uncounted; null for none).
-cIGZUnknown *ModelOf(void *mesh)
+// A neighbour's id as the results are filed by (a short, widened as the original does).
+uint32_t SimId(cITSNeighbor *neighbor)
 {
-    return nGZSceneGraph::ShapeRefOfNodeOrSubtree(static_cast<nGZSceneGraph::cICompositionTreeNode *>(mesh));
+    return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(neighbor->GetId())));
 }
-constexpr uint32_t kFaceMeshIid = 0xe519c92c;        // a part's mesh resource
-constexpr uint32_t kThumbnailType = 0xcccef852, kThumbnailIid = 0xaccef84c;
+
+// The key of the outfit stored with a character: in its file's group.
+SkinKey OutfitKey(cITSObjectSelector *character)
+{
+    return {kOutfitResourceType, character->GetSourceFileRef()->GetGroup(), 1, 0};
+}
+
+// "<first> - <last>", the name a character's definition gets.
+void NameCharacter(cITSObjectSelector *character)
+{
+    cRZString name;
+    character->GetDisplayName(&name);
+    name.mString.append(" - ", 3);
+    cRZString last;
+    character->CopyCatalogName(&last);
+    name.mString.append(last.mString);
+    character->SetNameText(name.ToChar());
+}
+
+// A pet's coat layers, a Sim's weighted genes and the body part system's items are one record under three names: two
+// strings and an amount.
+static_assert(sizeof(CoatLayer) == sizeof(BodyPartItem) && sizeof(CoatLayer) == sizeof(nTSGenetics::DNAWeightedGene));
+const BodyPartItemVector *AsBodyPartItems(const CoatLayerVector *layers)
+{
+    return reinterpret_cast<const BodyPartItemVector *>(layers);
+}
+const nTSGenetics::DNAWeightedVector *AsWeightedGenes(const CoatLayerVector *layers)
+{
+    return reinterpret_cast<const nTSGenetics::DNAWeightedVector *>(layers);
+}
+
+// ShowFace's (and FindFaceOverlay's) pieces.
+constexpr uint32_t kFaceDataType = 0xcccef852, kFaceDataIid = 0xaccef84c;
 constexpr const char *kFaceName = "face";
-// A sim's part keys (its slot 42(2, ...)): the vector's first two words.
-struct SkinKeyList {
-    const SkinKey *begin;
-    const SkinKey *end;
-};
-// A model's parts (its slot 93 writes the range; not owned): the parts from `begin` to `end`.
-struct PartRange {
-    void *const *begin;
-    void *unused;
-    void *const *end;
-};
-// A name cursor (a name list's slot 42, a face's slot 54): three counted words; the cursor's slot 4(end) tests the end,
-// slot 5 reads the entry, slot 6 steps. Released end first.
-struct NameCursor {
-    CASRef cursor;
-    CASRef owner;
-    CASRef end;
-};
-static_assert(sizeof(NameCursor) == 12, "NameCursor");
-// A face entry (the face cursor's slot 5 writes it): its name and id.
-struct NameEntry {
-    const char *name;
-    uint32_t id;
-};
+// The material bindings of a shape's subsets, from the first.
+class SubsetBindings {
+public:
+    explicit SubsetBindings(cIShape *shape) { shape->GetSubsetBindings(&mRange, nullptr); }
+    ~SubsetBindings()
+    {
+        if (mRange.mEnd) mRange.mEnd->Release();
+        if (mRange.mBegin) mRange.mBegin->Release();
+        if (mRange.mCursor) mRange.mCursor->Release();
+    }
+    SubsetBindings(const SubsetBindings &) = delete;
+    SubsetBindings &operator=(const SubsetBindings &) = delete;
 
-// FindFaceOverlay's (slot 38) pieces.
-constexpr uint32_t kFaceOverlayCheck = 2;                     // its flags' bit 1
-constexpr uint32_t kOverlayKinds[] = {1, 4, 0x10, 8, 0x20};   // the kinds its other flags walk, in order
-constexpr uint32_t kTextureOverlayIid = 0x2c1fd89d;           // an overlay's texture face (its mesh face: kMeshIid)
-constexpr uint32_t kOverlayAnyIndex = 0xffff;                 // the resource service's slot 20's last argument (0 before it)
+    bool AtEnd() const { return mRange.mCursor->IsEqual(mRange.mEnd); }
+    nGZSceneGraph::cSubsetBinding Get() const
+    {
+        nGZSceneGraph::cSubsetBinding binding;
+        mRange.mCursor->Get(&binding);
+        return binding;
+    }
+    void Next() { mRange.mCursor->Next(); }
+
+private:
+    nGZSceneGraph::SubsetBindingRange mRange{};
+};
+// The mesh of a skin: by its resource key, else by that key in the skin's own group.
+void LoadSkinMesh(ifaces::cITSPersistSystem *persist, cITSSkinEntry *skin, uint32_t group, cRZAutoRefCount<cIResourceNode> &mesh)
+{
+    const cGZPersistResourceKey meshKey = skin->GetResourceKey();
+    if (GetResource(persist, &meshKey, cIResourceNode::kIid, mesh)) return;
+    cGZPersistResourceKey grouped = meshKey;
+    grouped.group = group;
+    GetResource(persist, &grouped, cIResourceNode::kIid, mesh);
+}
+
+// 0xaeba70 (__cdecl): the node of the mesh that holds its shapes (uncounted; null for none).
+cIShapeRefNode *ShapesOf(cIResourceNode *mesh)
+{
+    return static_cast<cIShapeRefNode *>(nGZSceneGraph::ShapeRefOfNodeOrSubtree(mesh));
+}
+
+// FindFaceOverlay's pieces.
+constexpr uint32_t kFaceOverlayCheck = 2; // its flags' bit 1
+constexpr uint32_t kPreloadedParts[] = {kPartHair, kPartTop, kPartBottom, kPartBody, kPartAccessory}; // its other flags'
+constexpr uint32_t kAnyCategory = 0xffff;
 constexpr const char *kOverlayCountName = "cafNumOverlays";
-constexpr const char *kOverlayName = "cafOverlay";            // "%s%d" with the index
-// The name tables' slot 33 entry (0x14 bytes, written by the call): ShowFace reads the id the call answers, slot 38 the
-// properties at +4 (slot 24(name): a setting's text, or null).
-struct NameIdEntry {
-    uint32_t id;
-    void *properties;
-    uint32_t rest[3];
-};
-static_assert(sizeof(NameIdEntry) == 0x14, "NameIdEntry");
-// A cRZString made from a text (as the original's inlined construction: refcount 0), destroyed at the end of its scope.
-struct TextString {
-    union {
-        cRZString value;
-    };
-    explicit TextString(const char *text) { value.Construct(text); }
-    ~TextString() { value.Destruct(); }
-    TextString(const TextString &) = delete;
-    TextString &operator=(const TextString &) = delete;
-};
+constexpr const char *kOverlayName = "cafOverlay"; // "%s%d" with the index
 // A cRZString a callee constructs (SplitOff's out): raw memory until then.
 struct RawString {
     union {
@@ -175,100 +302,28 @@ struct RawString {
     RawString &operator=(const RawString &) = delete;
 };
 
-// ApplyMeshOverlay's (slot 35) pieces.
-constexpr uint32_t kOverlayKind = 0x20;      // the sim's key lists of mesh overlays (slots 42 / 72 / 82)
-constexpr uint32_t kMeshOverlayType = 8;     // a mesh's slot 4 for an overlay
-using OverlayKeys = std::vector<SkinKey, GZServiceAllocator<SkinKey>>;
-// The sim's overlay keys for a part bit (slot 42(0x20, bit)) whose mesh loads (persist slot 5, kMeshIid) and `differs`.
-template <class Differs> void KeepOverlays(void *sim, uint32_t bit, OverlayKeys &kept, Differs differs)
+// ApplyMeshOverlay's pieces.
+constexpr uint32_t kAccessorySubtype = 8; // a mesh overlay's GetSubtype
+// The outfit's accessories of a category whose mesh overlay loads and `keep` says to keep.
+template <class Keep> void KeepAccessories(cITSSimOutfitData *outfit, uint32_t category, ResourceKeyVector &kept, Keep keep)
 {
-    const SkinKeyList *const list = RawSlot<42, const SkinKeyList *>(sim, kOverlayKind, bit);
-    if (!list) return;
-    for (const SkinKey *k = list->begin; k != list->end; ++k) {
-        CASRef mesh;
-        As<ifaces::cITSPersistSystem>(PersistSystem())->GetResource(reinterpret_cast<const Key16 *>(k), kMeshIid, mesh.AsPPVoid(), 0u, 0u);
-        if (mesh && differs(mesh.Get())) kept.push_back(*k);
+    const ResourceKeyVector *const keys = outfit->FindPartKeys(kPartAccessory, category);
+    if (!keys) return;
+    for (const cGZPersistResourceKey &key : *keys) {
+        cRZAutoRefCount<cITSMeshOverlayEntry> overlay;
+        GetResource(Persist(), &key, cITSMeshOverlayEntry::kInterfaceId, overlay);
+        if (overlay && keep(overlay.Get())) kept.push_back(key);
     }
 }
-// The sim's overlay keys for a part bit replaced: slot 82(0x20, bit), then slot 72(0x20, bit, &keys).
-void StoreOverlays(void *sim, uint32_t bit, OverlayKeys *keys)
+void StoreAccessories(cITSSimOutfitData *outfit, uint32_t category, const ResourceKeyVector &keys)
 {
-    RawSlot<82, void>(sim, kOverlayKind, bit);
-    RawSlot<72, void>(sim, kOverlayKind, bit, keys);
+    outfit->ClearPartKeys(kPartAccessory, category);
+    outfit->AddPartKeys(kPartAccessory, category, &keys);
 }
 
-// ApplySpecialOutfit's options object:the class 0xfa1c39f7 a sim's factory makes (iid 0x1a34f3f4).
-constexpr uint32_t kOptionsClass = 0xfa1c39f7, kOptionsIid = 0x1a34f3f4;
-// A counted pointer to an object whose cIGZUnknown is a virtual base: released through the base (the vbtable pointer at +4,
-// the base's offset from it in the vbtable's second entry), as the original's inlined holder does.
-struct VirtualBaseRef {
-    void *object = nullptr;
-    static void Release(void *p)
-    {
-        uint8_t *const vbptr = static_cast<uint8_t *>(p) + 4;
-        RawSlot<2, void>(vbptr + (*reinterpret_cast<const int32_t *const *>(vbptr))[1]);
-    }
-    VirtualBaseRef() = default;
-    VirtualBaseRef(const VirtualBaseRef &) = delete;
-    VirtualBaseRef &operator=(const VirtualBaseRef &) = delete;
-    ~VirtualBaseRef()
-    {
-        if (object) Release(object);
-    }
-    void **AsPPVoid()
-    {
-        if (object) {
-            void *const old = object;
-            object = nullptr;
-            Release(old);
-        }
-        return &object;
-    }
-    void *Get() const { return object; }
-};
-
-bool KeysDiffer(const SkinKey *a, const SkinKey *b) { return std::memcmp(a, b, sizeof(SkinKey)) != 0; }
-
-// A sim description's id (its slot 8, a short, widened as the original does).
-uint32_t SimId(const CASRef &sim) { return static_cast<uint32_t>(static_cast<int32_t>(RawSlot<8, int16_t>(sim.Get()))); }
-
-// RefreshContent's (slot 14) pieces.
-constexpr uint32_t kContentIid = 0x3b2271bb;       // the content resource (the persist system's slot 34)
-constexpr uint32_t kPartType = 0xebcf3e27;         // a skin part's resource type (loaded with kPartIid)
-constexpr uint32_t kRegisteredIid = 0x8c1571d6;    // what the resource service's slot 8 takes
-constexpr uint32_t kOutfitRecordType = 0x0c560f39; // the persist system's slot 3's slot 19 lists these
-constexpr uint32_t kOutfitRecordIid = 0x0c560f33;  // ... loaded with this (their slot 21: the outfit's key)
-
-// FixOutfitParts' (slot 9) and FixOutfitPart's pieces: game code nobody has replaced yet.
-// 0x549f80 (__cdecl): the object a sim id names (the app singleton's slot 10's slot 17), uncounted; null for none.
-cIGZUnknown *ObjectForId(uint32_t simId)
-{
-    return OriginalFunction<cIGZUnknown *(__cdecl *)(uint32_t), 0x549f80>()(simId);
-}
-// 0x54b250 (__cdecl): the object's data 0xcb (its slot 10's slot 4's slot 3) is 0xd07b9ce9 and the app's option bit 3 is set.
-bool OutfitFixed(cIGZUnknown *object) { return OriginalFunction<bool(__cdecl *)(cIGZUnknown *), 0x54b250>()(object); }
-// 0x54a990 (__cdecl): the object's outfit resource ({0xac598eac, its slot 10's slot 67's slot 11, 1, 0}, iid 0xac598ea8)
-// loaded by the persist system into `out` (counted).
-bool ObjectOutfit(cIGZUnknown *object, void **out)
-{
-    return OriginalFunction<bool(__cdecl *)(cIGZUnknown *, void **), 0x54a990>()(object, out);
-}
-// 0x20e031 (__cdecl): the cached dialog service.
-void *DialogService() { return OriginalFunction<void *(__cdecl *)(), 0x20e031>()(); }
-// nTSCASCore::cTSOutfitMatchSkinFilter (0x80 bytes, game code; constructor 0xb64d90(outfit, kind, bit), thiscall): a skin
-// filter for an outfit's part; its cITSSkinFilter face at +0x54 (what the resource service's slots 12 / 38 take), a byte at
-// +0x7c its constructor clears.
-constexpr size_t kMatchFilterSize = 0x80, kMatchFilterFace = 0x54, kMatchFilterAnyByte = 0x7c;
-cIGZUnknown *NewOutfitMatchFilter(void *outfit, uint32_t kind, uint32_t bit)
-{
-    void *const memory = ::operator new(kMatchFilterSize); // the game's operator new (0x824632) is the library's
-    return OriginalFunction<cIGZUnknown *(__thiscall *)(void *, void *, uint32_t, uint32_t), 0xb64d90>()(memory, outfit, kind, bit);
-}
-constexpr const char *kGuidKind10 = "00000005-0000-0000-0000-000000000000"; // an outfit of kind 0x10 (its slot 22)
-constexpr const char *kGuidOther = "00000001-0000-0000-0000-000000000000";
-constexpr uint32_t kRandomPartBit = 0x100;              // its outfit drawn at random (slot 39) as well
-constexpr uint32_t kRandomPartDefinition = 0x6dd1d04b; // the object definition slot 39 draws it from
-constexpr uint32_t kOutfitDialogId = 0x20732180;       // the dialog service's slot 15 id after bit 1's part changed
+constexpr uint32_t kChildOutfitKind = kSaveFaceSkins | kEveryAge; // the outfit job a child gets
+constexpr uint32_t kFragmentResourceType = 0x0c560f39; // RefreshContent: the bins' stored fragments
+constexpr uint32_t kMaternityDefinition = 0x6dd1d04b;  // FixOutfitParts: the character whose file has maternity outfits
 
 } // namespace
 
@@ -323,31 +378,31 @@ uint32_t cTSCASSystem::Release() { return rz::cRZSystemService::Release(); }
 
 // ---- cIGZSystemService ----
 
-// 0x5049d0: the generator seeded from the clock, a listener for each message id, then the framework's slot 9 gets the
+// 0x5049d0: the generator seeded from the clock, a listener for each message id, then the framework's AddToTick gets the
 // system. The base's Init (shared 0x144910) answers true without side effects: the original's early return is dead.
 bool cTSCASSystem::Init()
 {
     mRandom.Seed(ClockSeedAt(0x5049ef)); // clock(), as the original (seed control keys it by that site)
     cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(target), nullptr);
+    mMessageIds.AddNotifications(target, nullptr);
     // The framework, cached in a global the first time (as the original does).
-    void *&framework = *GameAddress<void *>(0x10f5194);
-    if (!framework) framework = GetServiceObject();
+    void *&framework = CachedFrameworkService();
+    if (!framework) framework = RZFramework();
     As<ifaces::cIGZFrameWork>(framework)->AddToTick(As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
     return true;
 }
 
-// 0x50bb10: the job queues emptied, the listeners dropped, the edited sim released and its outfits forgotten, the caches
-// reset (slot 17).
+// 0x50bb10: the job queues emptied, the listeners dropped, the edited family released and its members forgotten, the
+// caches reset.
 bool cTSCASSystem::Shutdown()
 {
     mNewSims.clear();
     mChildren.clear();
     mOutfitJobs.clear();
     cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(target), nullptr);
-    mEditedSim.Assign(nullptr);
-    mEditedOutfits.clear();
+    mMessageIds.RemoveNotifications(target, nullptr);
+    mEditedFamily.Assign(nullptr);
+    mEditedMembers.clear();
     ResetCaches();
     return rz::cRZSystemService::Shutdown(); // the base's (shared): true
 }
@@ -360,13 +415,13 @@ bool cTSCASSystem::OnTick(uint32_t counter)
         ChildJob &job = mChildren.front();
         if (!StepChildJob(&job)) {
             if (job.done) {
-                OutfitJob next(RawSlot<28, uint32_t>(job.ref18.Get()), 3); // its slot 28 (no arguments): the source
-                next.sim = job.sim;
-                next.ref24 = job.ref1c;
-                next.ref20 = job.ref18;
+                OutfitJob next(job.character->GetGUID(), kChildOutfitKind);
+                next.neighbor = job.neighbor;
+                next.outfit = job.outfit;
+                next.character = job.character;
                 mOutfitJobs.push_back(next);
             } else {
-                mResults[SimId(job.sim)] = false;
+                mResults[SimId(job.neighbor.Get())] = false;
             }
             mChildren.pop_front();
         }
@@ -374,20 +429,20 @@ bool cTSCASSystem::OnTick(uint32_t counter)
         NewSimJob &job = mNewSims.front();
         if (!StepNewSimJob(&job)) {
             if (job.done) {
-                OutfitJob next(RawSlot<28, uint32_t>(job.ref20.Get()), job.outfitKind);
-                next.sim = job.sim;
-                next.ref24 = job.ref24;
-                next.ref20 = job.ref20;
+                OutfitJob next(job.character->GetGUID(), job.outfitKind);
+                next.neighbor = job.neighbor;
+                next.outfit = job.outfit;
+                next.character = job.character;
                 mOutfitJobs.push_back(next);
             } else {
-                mResults[SimId(job.sim)] = false;
+                mResults[SimId(job.neighbor.Get())] = false;
             }
             mNewSims.pop_front();
         }
     } else if (!mOutfitJobs.empty()) {
         OutfitJob &job = mOutfitJobs.front();
         if (!StepOutfitJob(&job)) {
-            mResults[SimId(job.sim)] = job.result;
+            mResults[SimId(job.neighbor.Get())] = job.result;
             mOutfitJobs.pop_front();
         }
     }
@@ -396,28 +451,29 @@ bool cTSCASSystem::OnTick(uint32_t counter)
 
 // ---- cIGZMessageTarget2 ----
 
-// 0x5015c0: entering CAS fills the type caches, refreshes the UI and enters CAS mode; leaving it (keeping the edited sim:
-// its outfits re-run first and it is released; or dropping its id) clears the query and name caches and leaves CAS mode.
+// 0x5015c0: entering CAS fills the type caches, drops the face data and enters CAS mode; leaving it (keeping the edited
+// family: its members' outfits re-run first and it is released; or dropping its id) clears the query and name caches and
+// leaves CAS mode.
 bool cTSCASSystem::DoMessage(void *message)
 {
     if (!message) return false;
-    CASRef m;
-    if (!As<ifaces::cIGZMessage2Standard>(message)->QueryInterface(kMessageIid, m.AsPPVoid())) return false;
-    switch (As<ifaces::cIGZMessage2Standard>(m.Get())->GetType()) {
+    cRZAutoRefCount<ifaces::cIGZMessage2Standard> m;
+    if (!static_cast<cIGZUnknown *>(message)->QueryInterface(kMessageIid, m.AsPPVoid())) return false;
+    switch (m->GetType()) {
     case kEnterCAS:
         FillTypeCaches();
-        RawSlot<3, void>(CASUIService(), kUIRefreshKind);
+        BodyParts()->ClearData(kAllFaceData);
         EnterCASMode();
         break;
     case kRefreshUI:
-        RawSlot<3, void>(CASUIService(), kUIRefreshKind);
+        BodyParts()->ClearData(kAllFaceData);
         break;
     case kContentChanged:
         ResetCaches();
         break;
     case kLeaveCASKeep:
-        for (void *outfit : mEditedOutfits) RunOutfitJob(Word(outfit), 3, nullptr, nullptr, 1);
-        mEditedSim.Assign(nullptr);
+        for (const uint32_t guid : mEditedMembers) RunOutfitJob(guid, kSaveFaceSkins | kEveryAge, nullptr, nullptr, 1);
+        mEditedFamily.Assign(nullptr);
         mQueries.clear();
         mNamedKeysA.clear();
         LeaveCASMode();
@@ -437,110 +493,117 @@ bool cTSCASSystem::DoMessage(void *message)
 // ---- CAS mode ----
 
 namespace {
-constexpr uint32_t kCASOption = 0x21;        // the app options' word CAS mode marks
+constexpr uint32_t kCASOption = 0x21; // the simulator's global CAS mode marks
 constexpr uint32_t kCASOptionBits = 6;
-constexpr int32_t kCASObjectDetail = 3;      // the display settings CAS mode wants
-constexpr int32_t kCASReflection = 1;
+constexpr uint32_t kCASObjectDetail = 3; // the display settings CAS mode wants
+constexpr uint32_t kCASReflection = 1;
 constexpr const char *kObjectDetail = "ObjectDetail";
 constexpr const char *kReflection = "Reflection";
 constexpr const char *kFreeWill = "freeWill";
-// The settings service (the framework's slot 5), uncounted holder; null without a framework.
-void QuerySettings(ScopedRef &settings)
+using SettingsRef = cRZAutoRefCount<cIGZPropertySetString>;
+// The settings service; none without a framework.
+void QuerySettings(SettingsRef &settings)
 {
-    if (void *const services = GetServiceObject()) RawSlot<5, void>(services, kSettingsId, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kSettingsId, kSettingsIid, settings.AsPPVoid());
 }
-// The settings' slot 3: `name` set to a boolean (its raw byte).
-void SetSetting(void *settings, const char *name, uint8_t value)
+void SetSetting(cIGZPropertySetString *settings, const char *name, uint8_t value)
 {
     GZServiceString text(name);
     gz::AnyBoolean any(value);
-    RawSlot<3, void>(settings, &text, static_cast<cIGZAny *>(&any));
+    settings->SetProperty(&text, static_cast<cIGZAny *>(&any));
 }
-// The app's slot 21: its display settings (slot 14: get(name, &value), 13: set(name, value)), or none.
-void *DisplaySettings()
+
+// Whether the settings have `name`; its value (as it was when they do not).
+bool GetSetting(cIGZPropertySetString *settings, const char *name, gz::AnyBoolean &value)
 {
-    void *const app = GetCachedSingleton();
-    return app ? RawSlot<21, void *>(app) : nullptr;
+    GZServiceString text(name);
+    return settings->GetPropertyValue(&text, static_cast<cIGZAny *>(&value));
+}
+ifaces::cTSSimulator *Simulator() { return static_cast<ifaces::cTSSimulator *>(GetCachedSimulator()); }
+// The display settings, or none without an app.
+cITSConfigurationManager *DisplaySettings()
+{
+    cITSGlobals *const app = TSGlobals();
+    return app ? static_cast<cITSConfigurationManager *>(app->GetConfigurationManager()) : nullptr;
 }
 } // namespace
 
 // 0x50b960 (424 B). The settings are used without a null test, as the original does.
 void cTSCASSystem::EnterCASMode()
 {
-    ScopedRef settings{nullptr};
+    SettingsRef settings;
     mInCASMode = true;
     QuerySettings(settings);
     {
         gz::AnyBoolean freeWill(0);
-        {
-            GZServiceString name(kFreeWill);
-            RawSlot<9, bool>(settings.mObject, &name, static_cast<cIGZAny *>(&freeWill)); // found or not: the byte as it is
-        }
+        GetSetting(settings.Get(), kFreeWill, freeWill); // found or not: the byte as it is
         mFreeWill = freeWill.mValue;
     }
-    if (mFreeWill) SetSetting(settings.mObject, kFreeWill, 0);
-    void *const options = AppOptions();
-    mSavedOption21 = RawSlot<15, uint16_t>(options, kCASOption);
-    RawSlot<16, void>(options, kCASOption, uint32_t(mSavedOption21) | kCASOptionBits);
-    if (void *const display = DisplaySettings()) {
-        RawSlot<14, void>(display, kObjectDetail, &mObjectDetail);
-        RawSlot<14, void>(display, kReflection, &mReflection);
-        if (mObjectDetail != kCASObjectDetail) RawSlot<13, void>(display, kObjectDetail, kCASObjectDetail);
-        if (mReflection != kCASReflection) RawSlot<13, void>(display, kReflection, kCASReflection);
+    if (mFreeWill) SetSetting(settings.Get(), kFreeWill, 0);
+    ifaces::cTSSimulator *const simulator = Simulator();
+    mSavedOption21 = static_cast<uint16_t>(simulator->GetGlobal(kCASOption));
+    simulator->SetGlobal(kCASOption, mSavedOption21 | kCASOptionBits);
+    if (cITSConfigurationManager *const display = DisplaySettings()) {
+        display->GetOptionValue(kObjectDetail, &mObjectDetail);
+        display->GetOptionValue(kReflection, &mReflection);
+        if (mObjectDetail != kCASObjectDetail) display->SetOptionValue(kObjectDetail, kCASObjectDetail);
+        if (mReflection != kCASReflection) display->SetOptionValue(kReflection, kCASReflection);
     }
-    settings.ReleaseObject();
 }
 
 // 0x50b830 (293 B).
 void cTSCASSystem::LeaveCASMode()
 {
-    ScopedRef settings{nullptr};
+    SettingsRef settings;
     mInCASMode = false;
     QuerySettings(settings);
-    if (mFreeWill) SetSetting(settings.mObject, kFreeWill, mFreeWill);
-    RawSlot<16, void>(AppOptions(), kCASOption, uint32_t(mSavedOption21));
-    if (void *const display = DisplaySettings()) {
-        if (mObjectDetail != kCASObjectDetail) RawSlot<13, void>(display, kObjectDetail, mObjectDetail);
-        if (mReflection != kCASReflection) RawSlot<13, void>(display, kReflection, mReflection);
+    if (mFreeWill) SetSetting(settings.Get(), kFreeWill, mFreeWill);
+    Simulator()->SetGlobal(kCASOption, mSavedOption21);
+    if (cITSConfigurationManager *const display = DisplaySettings()) {
+        if (mObjectDetail != kCASObjectDetail) display->SetOptionValue(kObjectDetail, mObjectDetail);
+        if (mReflection != kCASReflection) display->SetOptionValue(kReflection, mReflection);
     }
-    settings.ReleaseObject();
 }
 
 // ---- cITSCASSystem: implemented slots ----
 
-// 0x50b590 (442 B): holds the sim, forgets the outfits; with a sim: its id, each of its slot 14's objects handed to its slot 13,
-// then the outfits of kind 3 that its slot 29 accepts are listed.
-bool cTSCASSystem::SetEditedSim(void *sim)
+// 0x50b590 (442 B): holds the family, forgets the members; with a family: its id, each object of its group 1 handed back
+// to it, then the ids of its members it says it has are listed.
+bool cTSCASSystem::SetEditedSim(void *family)
 {
-    mEditedSim.Assign(static_cast<cIGZUnknown *>(sim));
-    mEditedOutfits.clear();
-    if (!mEditedSim) return false;
-    mEditedSimId = RawSlot<41, uint32_t>(mEditedSim.Get());
+    mEditedFamily.Assign(static_cast<cITSFamily *>(family));
+    mEditedMembers.clear();
+    if (!mEditedFamily) return false;
+    mEditedSimId = mEditedFamily->GetFamilyId();
     ServiceRefVector objects{};
-    RawSlot<14, void>(mEditedSim.Get(), &objects);
-    for (void **it = static_cast<void **>(objects.mFirst); it != static_cast<void **>(objects.mLast); ++it)
-        RawSlot<13, void>(mEditedSim.Get(), *it);
-    const uint32_t count = RawSlot<24, uint32_t>(mEditedSim.Get(), 3u);
+    mEditedFamily->CollectObjectsOfGroup1(&objects);
+    for (void **it = objects.mFirst; it != objects.mLast; ++it) mEditedFamily->AddObjectToGroup1(*it);
+    const uint32_t count = mEditedFamily->CountMembers(kCountedMembers);
     for (uint32_t i = 0; i < count; ++i) {
-        void *const outfit = RawSlot<27, void *>(mEditedSim.Get(), i);
-        if (RawSlot<29, bool>(mEditedSim.Get(), outfit)) mEditedOutfits.push_back(outfit);
+        const uint32_t guid = mEditedFamily->GetMemberId(static_cast<int32_t>(i));
+        if (mEditedFamily->HasMemberId(guid)) mEditedMembers.push_back(guid);
     }
     objects.ReleaseAndFree();
     return true;
 }
 
-// 0x50b750 (211 B): an outfit job worked to the end at once; its +0x24 object gets slot 112; the job's outcome.
-bool cTSCASSystem::RunOutfitJob(uint32_t source, uint32_t kind, const SkinKey *keyA, const SkinKey *keyB, uint32_t flag)
+OutfitJob::OutfitJob(uint32_t guid_, uint32_t kind_) : guid(guid_), kind(kind_) {}
+
+// 0x50b750 (211 B): an outfit job worked to the end at once, then what the outfit remembers of its parts forgotten; the
+// job's outcome.
+bool cTSCASSystem::RunOutfitJob(uint32_t guid, uint32_t kind, const SkinKey *hairTone, const SkinKey *skinTone,
+                                uint32_t reloadRecord)
 {
-    OutfitJob job(source, kind);
-    job.hasKeyA = keyA != nullptr;
-    if (keyA) job.keyA = *keyA;
-    job.hasKeyB = keyB != nullptr;
-    if (keyB) job.keyB = *keyB;
-    job.reloadRecord = static_cast<uint8_t>(flag);
+    OutfitJob job(guid, kind);
+    job.hasHairTone = hairTone != nullptr;
+    if (hairTone) job.hairTone = *hairTone;
+    job.hasSkinTone = skinTone != nullptr;
+    if (skinTone) job.skinTone = *skinTone;
+    job.reloadRecord = static_cast<uint8_t>(reloadRecord);
     while (StepOutfitJob(&job)) {
     }
-    if (job.ref24) RawSlot<112, void>(job.ref24.Get());
+    if (job.outfit) job.outfit->ClearVariantCache();
     return job.result;
 }
 
@@ -557,30 +620,26 @@ bool cTSCASSystem::GetResult(uint32_t simId, bool *out)
     return true;
 }
 
-// 0x504aa0 (522 B): cached by the key's group. The skin service answers first (its slot 13: a short, zero meaning "not the
-// default"); else the resource's 0x8c1571d6 face (its slot 16 key) or 0xac598ea8 face (its slot 17 key; both without
-// arguments) differs from the zero key (0x4f8e50, read before the slot is called).
+// 0x504aa0 (522 B): cached by the key's group. The content registry answers first (the resource's entry, zero meaning "not
+// the default"); else whether the resource, a skin's shared part or an outfit, has a creator.
 bool cTSCASSystem::IsNotDefault(const SkinKey *key)
 {
     const uint32_t group = key->group;
     const auto it = mNotDefault.find(group);
     if (it != mNotDefault.end()) return it->second;
     bool value = false;
-    int16_t answer;
-    if (RawSlot<13, bool>(SkinService(), key, &answer)) {
-        value = answer == 0;
+    int16_t entry;
+    if (ContentRegistry()->FindEntryForResource(ResourceKey(key), &entry)) {
+        value = entry == 0;
     } else {
         CASRef resource;
-        if (As<ifaces::cITSPersistSystem>(PersistSystem())->GetResource(reinterpret_cast<const Key16 *>(key), 0x456b8f1du, resource.AsPPVoid(), 0u, 0u)) {
-            CASRef keyed;
-            CASRef mapped;
-            if (RawSlot<0, bool>(resource.Get(), 0x8c1571d6u, keyed.AsPPVoid())) {
-                const SkinKey *const zero = ZeroKey();
-                value = KeysDiffer(RawSlot<16, const SkinKey *>(keyed.Get()), zero);
-            } else if (RawSlot<0, bool>(resource.Get(), 0xac598ea8u, mapped.AsPPVoid())) {
-                const SkinKey *const zero = ZeroKey();
-                value = KeysDiffer(RawSlot<17, const SkinKey *>(mapped.Get()), zero);
-            }
+        if (GetResource(Persist(), ResourceKey(key), kResourceIid, resource)) {
+            cRZAutoRefCount<cITSSkinEntryBase> skin;
+            cRZAutoRefCount<cITSSimOutfitData> outfit;
+            if (resource->QueryInterface(cITSSkinEntryBase::kInterfaceId, skin.AsPPVoid()))
+                value = KeysDiffer(AsSkinKey(skin->GetCreator()), ZeroKey());
+            else if (resource->QueryInterface(cITSSimOutfitData::kInterfaceId, outfit.AsPPVoid()))
+                value = KeysDiffer(AsSkinKey(outfit->GetCreator()), ZeroKey());
         }
     }
     mNotDefault.emplace(key->group, value);
@@ -590,13 +649,14 @@ bool cTSCASSystem::IsNotDefault(const SkinKey *key)
 // 0x500cd0: custom content, or not the default.
 bool cTSCASSystem::IsCustomOrNotDefault(const SkinKey *key) { return IsCustomKey(key) || IsNotDefault(key); }
 
-// 0x50a980: custom content the bin catalog's slot 46 accepts; else, when not the default, slot 14.
-bool cTSCASSystem::Slot16(const SkinKey *key)
+// 0x50a980: an outfit saved with the lot is taken out of the bin catalog; of other content, when it is not the default,
+// everything its package holds is dropped (RefreshContent).
+bool cTSCASSystem::DeleteContent(const SkinKey *key)
 {
     if (IsCustomKey(key)) {
         if (!IsCustomKey(key)) return false;
-        void *const catalog = BinCatalog();
-        return catalog && RawSlot<46, bool>(catalog, key);
+        cITSBinCatalog *const catalog = Bins();
+        return catalog && catalog->RemoveOutfit(key);
     }
     if (!IsNotDefault(key)) return false;
     return RefreshContent(key);
@@ -612,61 +672,58 @@ bool cTSCASSystem::ResetCaches()
     return true;
 }
 
-// 0x50a970 -> 0x502dc0 (128 B): the resource service's slot 37, else the persist system's slot 5 (cached in 0x10dac1c).
+// 0x50a970 -> 0x502dc0 (128 B): the skin catalog's entry, else the persist system's resource (cached in 0x10dac1c).
 bool cTSCASSystem::LoadResource(const SkinKey *key, uint32_t iid, void **out)
 {
-    if (RawSlot<37, bool>(ResourceService(), key, iid, out)) return true;
-    void *&persist = *GameAddress<void *>(0x10dac1c);
-    if (!persist) persist = PersistSystem();
-    return RawSlot<5, bool>(persist, key, iid, out, 0u, 0u);
+    if (Skins()->ApplyEntry(key, iid, out)) return true;
+    void *&persist = ts2_rva_10dac1c;
+    if (!persist) persist = Persist();
+    return static_cast<ifaces::cITSPersistSystem *>(persist)->GetResource(AsKey16(ResourceKey(key)), iid, out, 0u, 0u);
 }
 
-// 0x501d20 (164 B): the CAS UI's slot 84 gets the age (first matching bit: 1, 2, 4, 0x40, 8, 0x10) and gender (1, 2) modes
-// after slot 36 shows the sim, then a refresh.
-bool cTSCASSystem::Slot37(uint32_t a1, void *sim, uint32_t ages, uint32_t genders)
+// 0x501d20 (164 B): the outfit's face shown, then written to a file as the face of its age (the first matching bit) and
+// gender; then the face data is dropped.
+bool cTSCASSystem::ExportFace(const char *path, void *outfit, uint32_t ages, uint32_t genders)
 {
-    void *const ui = CASUIService();
+    cITSCASBodyPartSystem *const bodyParts = BodyParts();
     uint32_t age = 3;
-    if (ages & 1) age = 0;
-    else if (ages & 2) age = 1;
-    else if (ages & 4) age = 2;
-    else if (ages & 0x40) age = 7;
-    else if (ages & 8) age = 3;
-    else if (ages & 0x10) age = 4;
+    if (ages & kAgeToddler) age = 0;
+    else if (ages & kAgeChild) age = 1;
+    else if (ages & kAgeTeen) age = 2;
+    else if (ages & kAgeYoungAdult) age = 7;
+    else if (ages & kAgeAdult) age = 3;
+    else if (ages & kAgeElder) age = 4;
     uint32_t gender = 2;
-    if (genders & 1) gender = 1;
-    else if (genders & 2) gender = 0;
-    ShowFace(sim, 1);
-    RawSlot<84, void>(ui, a1, age, gender);
-    RawSlot<3, void>(ui, kUIRefreshKind);
+    if (genders & kFemale) gender = 1;
+    else if (genders & kMale) gender = 0;
+    ShowFace(outfit, 1);
+    bodyParts->ExportFaceObj(path, age, gender);
+    bodyParts->ClearData(kAllFaceData);
     return true;
 }
 
-// 0x500d30 (280 B): each of the sim's kind-3 outfits (its slot 24(3) count, slot 27(i) each: an id) looked up in the
-// app's neighbour manager (the app's slot 10, its slot 17); a found neighbour's part (slot 10, slot 67, slot 11: the
-// instance) names the resource {0xac598eac, instance, 1, 0}, which the persist system loads (its slot 34, iid 0x8ceec300)
-// and reloads (slot 7).
-void cTSCASSystem::ReloadOutfits(void *sim)
+// 0x500d30 (280 B): the record of the outfit stored with each member of the family (iid 0x8ceec300), its rollback ended.
+void cTSCASSystem::ReloadOutfits(void *family)
 {
-    void *const app = GetCachedSingleton();
-    void *const persist = PersistSystem();
-    void *const neighbors = // receiver: cTSNeighborManager
-        RawSlot<10, void *>(app);
+    auto *const members = static_cast<cITSFamily *>(family);
+    cITSGlobals *const app = TSGlobals();
+    ifaces::cITSPersistSystem *const persist = Persist();
+    ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
     if (!persist || !neighbors) return;
-    const int32_t count = RawSlot<24, int32_t>(sim, 3u);
+    const auto count = static_cast<int32_t>(members->CountMembers(kCountedMembers));
     for (int32_t i = 0; i < count; ++i) {
-        void *const neighbor = RawSlot<17, void *>(neighbors, RawSlot<27, uint32_t>(sim, i));
+        auto *const neighbor = As<cITSNeighbor>(neighbors->FindNeighborByKey(members->GetMemberId(i)));
         if (!neighbor) continue;
-        void *const part = RawSlot<10, void *>(neighbor); // receiver: cTSNeighbor (0x4b8170, ret 0)
-        if (!part) continue;
-        const SkinKey key{kOutfitResourceType, RawSlot<11, uint32_t>(RawSlot<67, void *>(part)), 1, 0};
-        CASRef resource;
-        As<ifaces::cITSPersistSystem>(persist)->FindSegment(reinterpret_cast<const cGZPersistResourceKey *>(&key), kOutfitResourceIid, resource.AsPPVoid());
-        if (resource) RawSlot<7, void>(resource.Get());
+        cITSObjectSelector *const character = CharacterOf(neighbor);
+        if (!character) continue;
+        const SkinKey key = OutfitKey(character);
+        cRZAutoRefCount<cITSPersistDBSegmentWithRollback> record;
+        persist->FindSegment(ResourceKey(&key), cITSPersistDBSegmentWithRollback::kIid, record.AsPPVoid());
+        if (record) record->EndRollback();
     }
 }
 
-// 0x504910 (190 B): slot 23 without a bin, into a vector of its own.
+// 0x504910 (190 B): QueryFragments without a bin, into a vector of its own.
 bool cTSCASSystem::HasFragments(uint32_t kind, int32_t a4, uint32_t a8, uint32_t a9, const SkinKey *keyA,
                                 const SkinKey *keyB, uint32_t a7)
 {
@@ -674,7 +731,7 @@ bool cTSCASSystem::HasFragments(uint32_t kind, int32_t a4, uint32_t a8, uint32_t
     return QueryFragments(nullptr, &items, kind, a4, keyA, keyB, a7, a8, a9, 0xfffffffe, 0) != 0;
 }
 
-// 0x5039b0 (1122 B): the fragments of a kind for these arguments (slot 31), remembered by kind when no bin is given: an
+// 0x5039b0 (1122 B): the fragments of a kind for these arguments (GetSkinFragments), remembered by kind when no bin is given: an
 // earlier query with the same arguments (the zero key third, the custom-content setting) answers from its copy. The
 // count of fragments.
 int32_t cTSCASSystem::QueryFragments(void *bin, CASItemVector *out, uint32_t kind, int32_t a4, const SkinKey *keyA,
@@ -711,37 +768,32 @@ int32_t cTSCASSystem::QueryFragments(void *bin, CASItemVector *out, uint32_t kin
     return query.count;
 }
 
-// 0x505de0 (449 B): the part resource (iid 0xebcf3e20) behind the key, and for the part's body-part bit (each of the
-// thirteen but 0x80, 0x400 and 0x800 for part 13): slot 32 for that bit, given the target's slots 22, 23, 28 and 29 (asked
-// in reverse), whose answer's key the target takes (its slot 73), or with no answer the target drops the bit (slot 82).
-bool cTSCASSystem::ApplyParts(void *target, const SkinKey *key, uint32_t part)
+// 0x505de0 (449 B): the hair the key names worn in one category (by its index) or, for 13, in every one but the skipped
+// ones: the skin FindSkinPart answers for the outfit's ages, genders and tones (asked in reverse), or none.
+bool cTSCASSystem::ApplyParts(void *target, const SkinKey *key, uint32_t categoryIndex)
 {
     if (!target) return false;
-    CASRef resource;
-    const bool loaded = LoadResource(key, kPartIid, resource.AsPPVoid());
+    auto *const outfit = static_cast<cITSSimOutfitData *>(target);
+    cRZAutoRefCount<cITSSkinEntry> hair;
+    const bool loaded = LoadResource(key, cITSSkinEntry::kInterfaceId, hair.AsPPVoid());
     if (!loaded) return false;
-    const auto apply = [&](uint32_t bit) {
-        const uint32_t a6 = RawSlot<29, uint32_t>(target);
-        const uint32_t a5 = RawSlot<28, uint32_t>(target);
-        const uint32_t a4 = RawSlot<23, uint32_t>(target);
-        const uint32_t a3 = RawSlot<22, uint32_t>(target);
-        void *const answer = FindSkinPart(bit,resource.Get(), a3, a4, reinterpret_cast<const SkinKey *>(uintptr_t(a5)),
-                                    reinterpret_cast<const SkinKey *>(uintptr_t(a6)), 1);
-        if (answer) {
-            uint8_t scratch[16];
-            void *const inner = RawSlot<3, void *>(answer);
-            RawSlot<73, void>(target, 1u, bit, RawSlot<3, void *>(inner, scratch));
-        } else {
-            RawSlot<82, void>(target, 1u, bit);
-        }
+    const auto apply = [&](uint32_t category) {
+        const SkinKey *const hairTone = AsSkinKey(outfit->GetHairTone());
+        const SkinKey *const skinTone = AsSkinKey(outfit->GetSkinTone());
+        const uint32_t genders = outfit->GetGenders();
+        const uint32_t ages = outfit->GetAges();
+        auto *const found =
+            static_cast<cITSSkinEntry *>(FindSkinPart(category, hair.Get(), ages, genders, skinTone, hairTone, 1));
+        if (found) outfit->SetPartKey(kPartHair, category, found->GetSkinEntryBase()->GetKey());
+        else outfit->ClearPartKeys(kPartHair, category);
     };
-    if (part == kAllParts) {
-        for (uint32_t i = 0; resource && i < kAllParts; ++i) {
-            const uint32_t bit = 1u << i;
-            if (!(bit & kSkippedParts)) apply(bit);
+    if (categoryIndex == kEveryCategory) {
+        for (uint32_t i = 0; hair && i < kOutfitCategoryCount; ++i) {
+            const uint32_t category = 1u << i;
+            if (!(category & kSkippedCategories)) apply(category);
         }
     } else {
-        apply(1u << (part & 31));
+        apply(1u << (categoryIndex & 31));
     }
     return loaded;
 }
@@ -749,20 +801,11 @@ bool cTSCASSystem::ApplyParts(void *target, const SkinKey *key, uint32_t part)
 // 0x5008e0 (197 B): the settings service's "allowCustomContent" (true when there is no service or no such setting).
 uint8_t __cdecl cTSCASSystem::AllowCustomContent()
 {
-    uint8_t allow = 1;
-    ScopedRef settings{nullptr};
-    if (void *const services = GetServiceObject()) RawSlot<5, void>(services, kSettingsId, kSettingsIid, &settings.mObject);
-    if (settings.mObject) {
-        gz::AnyBoolean value(0);
-        bool found;
-        {
-            GZServiceString name("allowCustomContent");
-            found = RawSlot<9, bool>(settings.mObject, &name, static_cast<cIGZAny *>(&value));
-        }
-        if (found) allow = value.mValue; // the raw byte
-    }
-    settings.ReleaseObject();
-    return allow;
+    SettingsRef settings;
+    QuerySettings(settings);
+    gz::AnyBoolean allow(0);
+    if (settings && GetSetting(settings.Get(), "allowCustomContent", allow)) return allow.mValue; // the raw byte
+    return 1;
 }
 
 // 0x506a10 (619 B): once (until ResetCaches), with the type cache on: every type CAS shows gathered (and cached) in the
@@ -772,9 +815,11 @@ bool cTSCASSystem::FillTypeCaches()
     if (mCachesFilled) return true;
     mCachesFilled = true;
     if (!mCacheTypes) return true;
-    BinCatalog();
+    Bins();
     std::set<uint32_t> types;
-    for (uint32_t type : {0x80u, 0x10u, 0x40u, 1u, 8u, 0x2000u, 0x4000u, 0x8000u, 0x20000u}) types.insert(type);
+    for (uint32_t type : {kBinClothing, kBinCosmetics, kBinModifier, kBinGameSim, kBinGenetics, kBinGamePetBreed,
+                          kBinGamePetCoat, kBinGameBodyOptions, kBinSpecialOutfit})
+        types.insert(type);
     for (uint32_t type : types) {
         CASItemVector items;
         GatherByType(&items, type, nullptr);
@@ -782,56 +827,36 @@ bool cTSCASSystem::FillTypeCaches()
     return true;
 }
 
-// 0x50a590 (511 B): the fragments of a bin (or of a type) whose property set (the item's +0x14) has a bit of each mask,
-// matches each key given (unless it has the zero key there: its slot 28 / 29), and is not custom content when that is not
-// allowed; each kept one's property set gets slot 14.
-bool cTSCASSystem::FilterFragments(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t flags,
-                                   const SkinKey *keyA, const SkinKey *keyB, uint32_t type)
+// 0x50a590 (511 B): the fragments of a bin (or of a type) whose outfit has a bit of each mask, has each tone given (unless
+// its own is the zero key), and is not custom content when that is not allowed; each kept outfit gets the hair it misses.
+bool cTSCASSystem::FilterFragments(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t species,
+                                   const SkinKey *skinTone, const SkinKey *hairTone, uint32_t type)
 {
     if (!out) return false;
     out->clear();
     CASItemVector items;
-    const bool gathered = bin ? GatherFromBin(&items, static_cast<cIGZUnknown *>(bin), nullptr)
+    const bool gathered = bin ? GatherFromBin(&items, static_cast<cITSBinInfo *>(bin), nullptr)
                               : GatherByType(&items, type, nullptr);
     if (!gathered) return false;
     const uint8_t allowCustom = AllowCustomContent();
     for (const CASItem &item : items) {
-        void *const properties = item.refs[5].Get();
-        if (!properties) continue;
-        if (!(ages & RawSlot<22, uint32_t>(properties)) || !(genders & RawSlot<23, uint32_t>(properties)) ||
-            !(flags & RawSlot<24, uint32_t>(properties)))
+        auto *const outfit = static_cast<cITSSimOutfitData *>(item.refs[CASItem::kRefOutfit].Get());
+        if (!outfit) continue;
+        if (!(ages & outfit->GetAges()) || !(genders & outfit->GetGenders()) || !(species & outfit->GetSpecies())) continue;
+        if (skinTone && KeysDiffer(AsSkinKey(outfit->GetSkinTone()), ZeroKey()) &&
+            KeysDiffer(skinTone, AsSkinKey(outfit->GetSkinTone())))
             continue;
-        if (keyA) {
-            const SkinKey *const zero = ZeroKey();
-            if (KeysDiffer(RawSlot<28, const SkinKey *>(properties), zero) && KeysDiffer(keyA, RawSlot<28, const SkinKey *>(properties)))
-                continue;
-        }
-        if (keyB) {
-            const SkinKey *const zero = ZeroKey();
-            if (KeysDiffer(RawSlot<29, const SkinKey *>(properties), zero) && KeysDiffer(keyB, RawSlot<29, const SkinKey *>(properties)))
-                continue;
-        }
+        if (hairTone && KeysDiffer(AsSkinKey(outfit->GetHairTone()), ZeroKey()) &&
+            KeysDiffer(hairTone, AsSkinKey(outfit->GetHairTone())))
+            continue;
         if (!allowCustom && item.flag) continue;
-        RawSlot<14, void>(properties);
+        outfit->FillMissingHair();
         out->push_back(item);
     }
     return !out->empty();
 }
 
 // ---- the gathers ----
-
-namespace {
-// The catalog's out-parameter: counted fragments in an allocator-service block (released and freed by 0x1f1f70).
-struct FragmentList : ServiceRefVector {
-    FragmentList() { mFirst = mLast = mEnd = nullptr; }
-    FragmentList(const FragmentList &) = delete;
-    FragmentList &operator=(const FragmentList &) = delete;
-    ~FragmentList() { ReleaseAndFree(); }
-    void **begin() const { return mFirst; }
-    void **end() const { return mLast; }
-};
-} // namespace
-
 bool cTSCASSystem::GatherByType(CASItemVector *out, uint32_t type, cITSFragEntryFilter *filter)
 {
     if (!out) return false;
@@ -853,35 +878,35 @@ bool cTSCASSystem::GatherByType(CASItemVector *out, uint32_t type, cITSFragEntry
             if (filter->AcceptItem(&item)) out->push_back(item);
         return !out->empty();
     }
-    PersistSystem();
-    void *const catalog = BinCatalog();
+    Persist(); // asked for, not used
+    cITSBinCatalog *const catalog = Bins();
     cTSCASBinFilter bins(type);
-    FragmentList fragments;
-    RawSlot<30, void>(catalog, &fragments, static_cast<cITSBinFilter *>(&bins), filter->GetFilter());
-    for (void *fragment : fragments) {
+    BinList fragments;
+    catalog->GetAllFragments(&fragments, &bins, filter->GetFilter());
+    for (const BinRef &fragment : fragments) {
         CASItem item{};
-        if (GatherItem(type, static_cast<cIGZUnknown *>(fragment), &item)) out->push_back(item);
+        if (GatherItem(type, static_cast<cITSSimFragment *>(fragment.Get()), &item)) out->push_back(item);
     }
     return !out->empty();
 }
 
-bool cTSCASSystem::GatherFromBin(CASItemVector *out, cIGZUnknown *bin, cITSFragEntryFilter *filter)
+bool cTSCASSystem::GatherFromBin(CASItemVector *out, cITSBinInfo *bin, cITSFragEntryFilter *filter)
 {
     if (!out || !bin) return false;
     out->clear();
-    PersistSystem();
-    void *const catalog = BinCatalog();
-    FragmentList fragments;
+    Persist(); // asked for, not used
+    cITSBinCatalog *const catalog = Bins();
+    BinList fragments;
     if (!filter) {
         cTSDuplicateObjectFragmentFilter once;
-        RawSlot<32, void>(catalog, bin, &fragments, static_cast<cITSSimFragmentFilter *>(&once));
+        catalog->GetBinFragments(bin, &fragments, &once);
     } else {
-        RawSlot<32, void>(catalog, bin, &fragments, filter->GetFilter());
+        catalog->GetBinFragments(bin, &fragments, filter->GetFilter());
     }
-    const uint32_t type = RawSlot<12, uint32_t>(bin);
-    for (void *fragment : fragments) {
+    const uint32_t type = bin->GetTypeMask();
+    for (const BinRef &fragment : fragments) {
         CASItem item{};
-        if (GatherItem(type, static_cast<cIGZUnknown *>(fragment), &item)) out->push_back(item);
+        if (GatherItem(type, static_cast<cITSSimFragment *>(fragment.Get()), &item)) out->push_back(item);
     }
     return !out->empty();
 }
@@ -889,88 +914,104 @@ bool cTSCASSystem::GatherFromBin(CASItemVector *out, cIGZUnknown *bin, cITSFragE
 void cTSCASSystem::FillTypeCache(uint32_t type)
 {
     if (!mCacheTypes) return;
-    PersistSystem();
-    void *const catalog = BinCatalog();
+    Persist(); // asked for, not used
+    cITSBinCatalog *const catalog = Bins();
     cTSCASBinFilter bins(type);
     cTSDuplicateObjectFragmentFilter once;
-    FragmentList fragments;
-    RawSlot<30, void>(catalog, &fragments, static_cast<cITSBinFilter *>(&bins), static_cast<cITSSimFragmentFilter *>(&once));
+    BinList fragments;
+    catalog->GetAllFragments(&fragments, &bins, &once);
     CASItemVector &items = mTypes[type];
     items.clear();
-    for (void *fragment : fragments) {
+    for (const BinRef &fragment : fragments) {
         CASItem item{};
-        if (GatherItem(type, static_cast<cIGZUnknown *>(fragment), &item)) items.push_back(item);
+        if (GatherItem(type, static_cast<cITSSimFragment *>(fragment.Get()), &item)) items.push_back(item);
     }
 }
 
-bool cTSCASSystem::GatherItem(uint32_t type, cIGZUnknown *fragment, CASItem *item)
+bool cTSCASSystem::GatherItem(uint32_t type, cITSSimFragment *fragment, CASItem *item)
 {
     if (!fragment) return false;
-    // The place is emptied first, then the fragment's key asked (its slot 21), then the resource loaded into the place.
-    const auto load = [&](CASRef &place, uint32_t iid) {
-        void **const out = place.AsPPVoid();
-        const SkinKey *const key = RawSlot<21, const SkinKey *>(fragment);
-        return cTSCASSystem::LoadResource(key, iid, out);
+    // The place is emptied first, then the fragment's key asked, then the resource loaded into the place.
+    const auto load = [&](CASItem::RefSlot place, uint32_t iid) {
+        void **const out = item->refs[place].AsPPVoid();
+        return cTSCASSystem::LoadResource(AsSkinKey(&fragment->GetObjectKey()), iid, out);
     };
     bool loaded;
     switch (type) {
-    case 1: case 0x200: case 0x2000: case 0x4000: case 0x10000: loaded = load(item->refs[5], 0xac598ea8); break;
-    case 0x10: loaded = load(item->refs[2], 0x8c1571d6); break;
-    case 0x20: loaded = load(item->refs[3], 0x8c93e358); break;
-    case 0x40: loaded = load(item->refs[4], 0x0c93e3da); break;
-    case 0x80: loaded = load(item->refs[1], 0xebcf3e20); break;
-    case 0x8000: loaded = load(item->refs[8], 0xd1954459); break;
-    case 8:
-        if (!load(item->refs[6], 0x4c15807c) && !load(item->refs[7], 0x8c1580ae)) return false;
+    case kBinGameSim: case kBinGameNpcSim: case kBinGamePetBreed: case kBinGamePetCoat: case kBinBreedCollection:
+        loaded = load(CASItem::kRefOutfit, cITSSimOutfitData::kInterfaceId);
+        break;
+    case kBinCosmetics: loaded = load(CASItem::kRefOverlay, cITSSkinEntryBase::kInterfaceId); break;
+    case kBinArchetype: loaded = load(CASItem::kRefArchetype, 0x8c93e358); break;
+    case kBinModifier: loaded = load(CASItem::kRefModifier, 0x0c93e3da); break;
+    case kBinClothing: loaded = load(CASItem::kRefBinSkin, cITSSkinEntry::kInterfaceId); break;
+    case kBinGameBodyOptions: loaded = load(CASItem::kRefBodyOptions, 0xd1954459); break;
+    case kBinGenetics:
+        if (!load(CASItem::kRefSkinTone, 0x4c15807c) && !load(CASItem::kRefSkinToneAlt, 0x8c1580ae)) return false;
         loaded = true;
         break;
-    case 0x20000: loaded = LoadByKeyType(RawSlot<21, const SkinKey *>(fragment), item); break;
+    case kBinSpecialOutfit: loaded = LoadByKeyType(AsSkinKey(&fragment->GetObjectKey()), item); break;
     default: return false;
     }
     if (!loaded) return false;
-    item->refs[0].Assign(fragment);
-    item->flag = RawSlot<27, int16_t>(fragment) == 0;
+    item->refs[CASItem::kRefFragment].Assign(fragment);
+    item->flag = fragment->GetProduct() == 0;
     return true;
 }
 
 bool cTSCASSystem::LoadByKeyType(const SkinKey *key, CASItem *item)
 {
-    const auto load = [&](CASRef &place, uint32_t iid) { return cTSCASSystem::LoadResource(key, iid, place.AsPPVoid()); };
+    const auto load = [&](CASItem::RefSlot place, uint32_t iid) {
+        return cTSCASSystem::LoadResource(key, iid, item->refs[place].AsPPVoid());
+    };
     switch (key->type) {
-    case 0x0c93e3de: return load(item->refs[4], 0x0c93e3da);
-    case 0x2c1fd8a1: case 0x0c1fe246: return load(item->refs[2], 0x8c1571d6);
-    case 0x4c158081: return load(item->refs[6], 0x4c15807c);
-    case 0x8c1580b5: return load(item->refs[7], 0x8c1580ae);
-    case 0x8c93e35c: return load(item->refs[3], 0x8c93e358);
-    case 0xac598eac: return load(item->refs[5], 0xac598ea8);
-    case 0xd1954460: return load(item->refs[8], 0xd1954459);
-    case 0xebcf3e27: return load(item->refs[1], 0xebcf3e20);
+    case 0x0c93e3de: return load(CASItem::kRefModifier, 0x0c93e3da);
+    case 0x2c1fd8a1: case 0x0c1fe246: return load(CASItem::kRefOverlay, cITSSkinEntryBase::kInterfaceId);
+    case 0x4c158081: return load(CASItem::kRefSkinTone, 0x4c15807c);
+    case 0x8c1580b5: return load(CASItem::kRefSkinToneAlt, 0x8c1580ae);
+    case 0x8c93e35c: return load(CASItem::kRefArchetype, 0x8c93e358);
+    case kOutfitResourceType: return load(CASItem::kRefOutfit, cITSSimOutfitData::kInterfaceId);
+    case 0xd1954460: return load(CASItem::kRefBodyOptions, 0xd1954459);
+    case kSkinResourceType: return load(CASItem::kRefBinSkin, cITSSkinEntry::kInterfaceId);
     default: return false;
     }
 }
 
-// 0x501dd0 (416 B): the bins the catalog lists (its slot 14) through a name filter, in order until one answers: each
-// bin's string resource (the persist system's slot 5 for the bin's key, iid 0xfb4cb0de; uncounted bins) has the bin's
-// name as its entry for the bin's id (its slot 29, a short; the resource's slot 7 into one string reused for every bin);
-// on a name equal to `name` without case, the bin's QueryInterface for `iid` is the answer.
+// 0x501dd0 (416 B): the bins the catalog lists through a name filter, in order until one answers: each bin's string set
+// has the bin's name (read into one string reused for every bin); on a name equal to `name` without case, the bin's
+// QueryInterface for `iid` is the answer.
 bool cTSCASSystem::FindBinByName(const char *name, uint32_t iid, void **out)
 {
-    void *const catalog = BinCatalog();
-    void *const persist = PersistSystem();
+    cITSBinCatalog *const catalog = Bins();
+    ifaces::cITSPersistSystem *const persist = Persist();
     cTSBinNameFilter filter;
-    rz::cRZStringMember binName; // freed after the list, as the original does
-    FragmentList bins;
-    RawSlot<14, void>(catalog, &bins, static_cast<cITSBinFilter *>(&filter));
+    cRZString binName; // freed after the list, as the original does
+    BinList bins;
+    catalog->GetBins(&bins, &filter);
     bool found = false;
-    for (void **at = bins.begin(); at != bins.end() && !found; ++at) {
-        cIGZUnknown *const bin = static_cast<cIGZUnknown *>(*at);
-        CASRef names;
-        if (As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(RawSlot<16, const SkinKey *>(bin)), kBinNamesIid, names.AsPPVoid(), 0u, 0u)) {
-            RawSlot<7, void>(names.Get(), &binName.value, uint32_t(RawSlot<29, uint16_t>(bin)), -1);
-            if (_stricmp(binName.value.ToChar(), name) == 0) found = bin->QueryInterface(iid, out);
+    for (auto at = bins.begin(); at != bins.end() && !found; ++at) {
+        auto *const bin = static_cast<cITSBinInfo *>(at->Get());
+        cRZAutoRefCount<cITSStringSet> names;
+        if (GetResource(persist, &bin->GetStringSetKey(), cITSStringSet::kIid, names)) {
+            names->GetStringInto(&binName, bin->GetStringIndex(), -1);
+            if (_stricmp(binName.ToChar(), name) == 0) found = bin->QueryInterface(iid, out);
         }
     }
     return found;
+}
+
+CASItem *__fastcall CASItemAdapters::GrowAndInsert(CASItemVector *self, void *, CASItem *where, const CASItem &item)
+{
+    return &*self->insert(self->begin() + (where - self->data()), item);
+}
+void __fastcall CASItemAdapters::CopyConstruct(void *, void *, CASItem *memory, const CASItem &item) { ::new (memory) CASItem(item); }
+CASItem *__fastcall CASItemAdapters::Construct(CASItem *memory, void *, const CASItem &item) { return ::new (memory) CASItem(item); }
+CASItem *__fastcall CASItemAdapters::Assign(CASItem *self, void *, const CASItem &item) { return &(*self = item); }
+void __fastcall CASItemAdapters::Destroy(CASItem *self, void *) { self->~CASItem(); }
+CASItem *__cdecl CASItemAdapters::Allocate(GZServiceAllocator<CASItem> &allocator, const uint32_t &count) { return allocator.allocate(count); }
+CASItem *__cdecl CASItemAdapters::UninitializedCopy(const CASItem *first, const CASItem *last, CASItem *memory, GZServiceAllocator<CASItem> &)
+{
+    return std::uninitialized_copy(first, last, memory);
 }
 
 bool __fastcall cTSCASSystemAdapters::GatherByType(cTSCASSystem *self, void *, CASItemVector *out, uint32_t type,
@@ -981,7 +1022,7 @@ bool __fastcall cTSCASSystemAdapters::GatherByType(cTSCASSystem *self, void *, C
 bool __fastcall cTSCASSystemAdapters::GatherFromBin(cTSCASSystem *self, void *, CASItemVector *out, cIGZUnknown *bin,
                                                     cITSFragEntryFilter *filter)
 {
-    return self->GatherFromBin(out, bin, filter);
+    return self->GatherFromBin(out, static_cast<cITSBinInfo *>(bin), filter);
 }
 void __fastcall cTSCASSystemAdapters::FillTypeCache(cTSCASSystem *self, void *, uint32_t type) { self->FillTypeCache(type); }
 bool __fastcall cTSCASSystemAdapters::LoadByKeyType(cTSCASSystem *self, void *, const SkinKey *key, CASItem *item)
@@ -992,254 +1033,233 @@ bool __fastcall cTSCASSystemAdapters::LoadByKeyType(cTSCASSystem *self, void *, 
 // ---- cITSCASSystem: creating sims (slots 5 and 6, lane JS) ----
 
 namespace {
-// The description kinds the factory builds for an age (CreateSim's 0..3) or a parent's kind bit (CreateChild's 1, 2, 4, 8).
-constexpr uint32_t kDescriptionKinds[4] = {0x7fd96b54, 0x0f83c946, 0x111d8fff, 0x911d900a};
-constexpr uint32_t kAnyKind = 0xffffffff;      // slots 5 / 6: the kind from the age, or from a parent drawn at random
-constexpr uint32_t kChildOutfitKind = 3;       // the outfit job a child gets
-constexpr uint32_t kWorldKindA = 0x0bea28c2;   // the app's world (slot 23) kinds the factory is told about (its slot 20's
-constexpr uint32_t kWorldKindB = 0x2c1805b0;   // third argument)
+// The templates the neighbour manager builds a Sim from, by species index (human, large dog, small dog, cat).
+constexpr uint32_t kSpeciesTemplates[4] = {0x7fd96b54, 0x0f83c946, 0x111d8fff, 0x911d900a};
+constexpr uint32_t kAnyKind = 0xffffffff;    // CreateSim / CreateChild: the template of the species
+constexpr uint32_t kWorldModeA = 0x0bea28c2; // the game state controller's modes in which a created Sim is marked
+constexpr uint32_t kWorldModeB = 0x2c1805b0;
 
-// The app's slot 23 (a world object, or none; asked again for each test) is of kind A or B (its slot 5).
-bool InMarkedWorld(void *app)
+// Whether the game is in one of those modes (the controller asked again for each test).
+bool InMarkedWorld(cITSGlobals *app)
 {
-    if (!RawSlot<23, void *>(app)) return false;
-    return RawSlot<5, uint32_t>(RawSlot<23, void *>(app)) == kWorldKindA || RawSlot<5, uint32_t>(RawSlot<23, void *>(app)) == kWorldKindB;
+    if (!app->GetGameStateController()) return false;
+    return app->GetGameStateController()->GetModeId() == kWorldModeA || app->GetGameStateController()->GetModeId() == kWorldModeB;
 }
 
-// An outfit job for a new description worked to the end at once (its source: the description's slot 10's slot 28);
-// `touchSim`: each step that leaves it running calls the job's sim's slot 10 (CreateSim only). Its outcome.
-bool RunOutfitNow(cTSCASSystem *self, cIGZUnknown *description, uint32_t kind, bool touchSim)
+// Whether two outfits are for the same ages and genders, and for the same species.
+bool IsForSameAgesAndGenders(cITSSimOutfitData *outfit, cITSSimOutfitData *other)
 {
-    OutfitJob job(RawSlot<28, uint32_t>(RawSlot<10, void *>(description)), kind);
-    while (self->StepOutfitJob(&job))
-        if (touchSim && job.sim) RawSlot<10, void>(job.sim.Get());
-    return job.result;
+    const uint32_t otherAges = other->GetAges();
+    if (outfit->GetAges() != otherAges) return false;
+    const uint32_t otherGenders = other->GetGenders();
+    return outfit->GetGenders() == otherGenders;
+}
+bool IsForSameSpecies(cITSSimOutfitData *outfit, cITSSimOutfitData *other)
+{
+    const uint32_t otherSpecies = other->GetSpecies();
+    return outfit->GetSpecies() == otherSpecies;
 }
 } // namespace
 
-// 0x5011d0 (984 B; ret 0x20). The app's factory (its slot 10) builds a description (slot 20: the kind, whether the world is
-// marked, 1, 0); none: -1. The job (age -1 as 0; `extra` in its list) is then either queued (an earlier outcome for the
-// sim's id dropped) or, with `now`'s low byte, stepped to the end with its outfit job: -1 when either fails. The sim's id.
-int32_t cTSCASSystem::CreateSim(int32_t age, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t kind, uint32_t outfitKind,
-                                void *extra, uint32_t now)
+// An outfit job for a new Sim worked to the end at once; `askCharacter`: after each step that leaves it running the job's
+// neighbour is asked for its character (CreateSim only). Its outcome.
+bool cTSCASSystem::RunOutfitNow(cITSNeighbor *neighbor, uint32_t kind, bool askCharacter)
 {
-    void *const app = GetCachedSingleton();
-    PersistSystem(); // asked for, not used
+    OutfitJob job(CharacterOf(neighbor)->GetGUID(), kind);
+    while (StepOutfitJob(&job))
+        if (askCharacter && job.neighbor) job.neighbor->GetPersonData();
+    return job.result;
+}
+
+// 0x5011d0 (984 B; ret 0x20). The neighbour manager makes a neighbour from a template; none: -1. The job (species -1 as 0;
+// `extra` in its list) is then either queued (an earlier outcome for the sim's id dropped) or, with `now`'s low byte,
+// stepped to the end with its outfit job: -1 when either fails. The sim's id.
+int32_t cTSCASSystem::CreateSim(int32_t species, uint32_t ages, uint32_t genders, uint32_t skinTone, uint32_t templateId,
+                                uint32_t outfitKind, void *extra, uint32_t now)
+{
+    cITSGlobals *const app = TSGlobals();
+    Persist(); // asked for, not used
     if (!app) return -1;
-    void *const factory = RawSlot<10, void *>(app);
-    RawSlot<26, void>(app); // asked, the answers not used
-    RawSlot<27, void>(app);
+    ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+    app->GetObjectTable(); // asked, the answers not used
+    app->GetGeneticsManager();
     const bool marked = InMarkedWorld(app);
-    if (kind == kAnyKind && static_cast<uint32_t>(age) < 4) kind = kDescriptionKinds[age];
-    CASRef description;
-    RawSlot<20, void>(factory, description.AsPPVoid(), kind, marked, 1u, 0u);
-    if (!description) return -1;
+    if (templateId == kAnyKind && static_cast<uint32_t>(species) < 4) templateId = kSpeciesTemplates[species];
+    cRZAutoRefCount<cITSNeighbor> neighbor;
+    neighbors->CreateUserNeighbor(neighbor.AsPPVoid(), templateId, marked, 1u, 0u);
+    if (!neighbor) return -1;
     NewSimJob job{};
-    job.age = age == -1 ? 0 : age;
-    job.arg2 = a2;
-    job.arg3 = a3;
-    job.arg4 = a4;
+    job.species = species == -1 ? 0 : species;
+    job.ages = ages;
+    job.genders = genders;
+    job.skinTone = skinTone;
     job.outfitKind = outfitKind;
-    job.sim = description;
-    if (extra) job.extras.push_back(CASRef(static_cast<cIGZUnknown *>(extra)));
+    job.neighbor = neighbor;
+    if (extra) job.extras.push_back(cRZAutoRefCount<cITSSimOutfitData>(static_cast<cITSSimOutfitData *>(extra)));
     if (static_cast<uint8_t>(now) == 0) {
-        if (mResults.find(SimId(description)) != mResults.end()) mResults.erase(SimId(description));
+        if (mResults.find(SimId(neighbor.Get())) != mResults.end()) mResults.erase(SimId(neighbor.Get()));
         mNewSims.push_back(job);
-        return static_cast<int32_t>(SimId(description));
+        return static_cast<int32_t>(SimId(neighbor.Get()));
     }
     while (StepNewSimJob(&job)) {
     }
-    if (!job.done || !RunOutfitNow(this, description.Get(), outfitKind, true)) return -1;
-    return static_cast<int32_t>(SimId(description));
+    if (!job.done || !RunOutfitNow(neighbor.Get(), outfitKind, true)) return -1;
+    return static_cast<int32_t>(SimId(neighbor.Get()));
 }
 
-// 0x5083b0 (2081 B). The app (none: false), the persist system and the CAS UI asked first; the app's slots 10 and 26,
-// and its genetics manager (slot 27, the "tables" below). Each call runs the job's state and moves it on:
-//   0: the description's outfit source (its slot 10) held in ref20; a new outfit object (the framework's class
-//      0xac598eac) in ref24, given its type, the source's object's (slot 67) slot 11 value twice, and cached;
-//   1: the outfit's age bit, the UI told; ages / genders the outfit picks when -1, both set and written into the
-//      description (data 0xba the age, 0x3a / 0xaf by the age kind, 0x41 whether arg3 is 1); filed with the tables;
-//      the app's world told;
-//   2: the outfit's flags set from the extras that match it, its key from arg4 (1..4), the matching extras added to
-//      it (each released), its data 0x51 / 0x52 by its slot 40, and the UI told when every face shown succeeded;
-//   3: for an adult (age 0) the outfit's parts applied (slot 33 with its first key); 4: filed in the tables again;
-//   5: data 0x41 for kind bit 4, the names (slot 20), the outfit named "<first> - <last>"; 6: the app's hook;
+// 0x5083b0 (2081 B). The app (none: false), the persist system, the body part system and the app's neighbours, objects and
+// genetics asked first. Each call runs the job's state and moves it on:
+//   0: the character held; a new outfit made, keyed into the character's file and cached;
+//   1: the outfit's species, the body part system told; ages / genders the outfit picks when -1, both set and written into
+//      the neighbour's attributes; its skeleton; a personality drawn; the wants' aspiration score reset;
+//   2: the outfit's look: the face taken from an extra outfit for the same Sims, a skin tone (1..4), what is missing at
+//      random, those extras merged in (each released), the fitness attributes, and the face data kept when every face shown
+//      succeeded;
+//   3: for a human the outfit's hair put on in every category; 4: its genes: a DNA record of the outfit's look;
+//   5: with kFillNames the names, then the character named "<first> - <last>"; 6: family ties of a Sim with that id dropped;
 //   7: done (false).
 bool cTSCASSystem::StepNewSimJob(NewSimJob *job)
 {
-    void *const app = GetCachedSingleton();
-    void *const persist = PersistSystem();
-    void *const ui = CASUIService();
+    cITSGlobals *const app = TSGlobals();
+    ifaces::cITSPersistSystem *const persist = Persist();
+    cITSCASBodyPartSystem *const bodyParts = BodyParts();
     if (!app) return false;
-    RawSlot<10, void>(app);
-    RawSlot<26, void>(app);
-    void *const genetics = // receiver: nTSGenetics::cTSGeneticsManager
-        RawSlot<27, void *>(app);
-    const auto simId = [job] { return uint32_t(RawSlot<8, uint16_t>(job->sim.Get())); };
-    const auto setData = [job](uint32_t id, uint32_t value) { RawSlot<17, void>(job->sim.Get(), id, value); };
+    app->GetNeighborManager();
+    app->GetObjectTable();
+    nTSGenetics::cITSGeneticsManager *const genetics = Genetics(app);
+    const auto simId = [job] { return static_cast<int16_t>(job->neighbor->GetId()); };
+    const auto setAttribute = [job](int32_t index, uint32_t value) {
+        job->neighbor->SetAttribute(index, static_cast<uint16_t>(value));
+    };
     switch (job->state) {
     case 0: {
         ++job->state;
-        job->ref20.Assign(RawSlot<10, cIGZUnknown *>(job->sim.Get()));
-        void *const source = RawSlot<67, void *>(job->ref20.Get());
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, void>(framework, kOutfitResourceType, kOutfitIid, job->ref24.AsPPVoid());
-        RawSlot<8, void>(job->ref24.Get(), kOutfitResourceType);
-        RawSlot<10, void>(job->ref24.Get(), 1u);
-        void *outfit = job->ref24.Get();
-        RawSlot<9, void>(outfit, RawSlot<11, uint32_t>(source));
-        outfit = job->ref24.Get();
-        RawSlot<109, void>(outfit, RawSlot<11, uint32_t>(source));
-        void *const manager = As<ifaces::cITSPersistSystem>(persist)->GetResourceManager();
-        RawSlot<8, void>(manager, job->ref24.Get());
+        job->character.Assign(CharacterOf(job->neighbor.Get()));
+        cITSObjectFileRef *const file = job->character->GetSourceFileRef();
+        GZCOM()->GetClassObject(kOutfitResourceType, cITSSimOutfitData::kInterfaceId, job->outfit.AsPPVoid());
+        job->outfit->SetType(kOutfitResourceType);
+        job->outfit->SetInstance(1u);
+        job->outfit->SetGroup(file->GetGroup());
+        job->outfit->SetContentGroup(file->GetGroup());
+        ResourceManager(persist)->CacheResource(job->outfit.Get());
         break;
     }
     case 1: {
         ++job->state;
-        void *const outfit = job->ref24.Get();
-        RawSlot<52, void>(outfit, AgeBit(job->age));
-        RawSlot<71, void>(ui, RawSlot<24, uint32_t>(job->ref24.Get()));
-        if (job->arg2 == UINT32_MAX) {
-            RawSlot<68, void>(job->ref24.Get(), 0xffffff7fu);
-            RawSlot<98, void>(job->ref24.Get(), UINT32_MAX, 9u);
-            job->arg2 = RawSlot<22, uint32_t>(job->ref24.Get());
+        job->outfit->SetSpecies(AgeIndexBit(static_cast<uint32_t>(job->species)));
+        bodyParts->SetAge(job->outfit->GetSpecies());
+        if (job->ages == UINT32_MAX) {
+            job->outfit->SetValidParts(~uint32_t{kAspectAges});
+            job->outfit->RandomizeMissing(kAnySkinFlags, kOneSimsOwn | kHidden);
+            job->ages = job->outfit->GetAges();
         }
-        if (job->arg3 == UINT32_MAX) {
-            RawSlot<68, void>(job->ref24.Get(), 0xfffffeffu);
-            RawSlot<98, void>(job->ref24.Get(), UINT32_MAX, 9u);
-            job->arg3 = RawSlot<23, uint32_t>(job->ref24.Get());
+        if (job->genders == UINT32_MAX) {
+            job->outfit->SetValidParts(~uint32_t{kAspectGenders});
+            job->outfit->RandomizeMissing(kAnySkinFlags, kOneSimsOwn | kHidden);
+            job->genders = job->outfit->GetGenders();
         }
-        RawSlot<50, void>(job->ref24.Get(), job->arg2);
-        RawSlot<51, void>(job->ref24.Get(), job->arg3);
-        setData(0xba, uint16_t(job->age));
-        uint32_t kindValue = 0x33;
-        switch (job->arg2) {
-        case 1: kindValue = 2; break;
-        case 2: kindValue = 3; break;
-        case 4: kindValue = 0x10; break;
-        case 8: kindValue = 0x13; break;
-        case 0x20: kindValue = 1; break;
-        case 0x40: kindValue = 0x13; break;
+        job->outfit->SetAges(job->ages);
+        job->outfit->SetGenders(job->genders);
+        setAttribute(kSpeciesAttribute, static_cast<uint32_t>(job->species));
+        uint32_t age = 0x33;
+        switch (job->ages) {
+        case kAgeToddler: age = 2; break;
+        case kAgeChild: age = 3; break;
+        case kAgeTeen: age = 0x10; break;
+        case kAgeAdult: age = 0x13; break;
+        case kAgeBaby: age = 1; break;
+        case kAgeYoungAdult: age = 0x13; break;
         }
-        setData(0x3a, kindValue);
-        if (job->arg2 == 0x40) setData(0xaf, 1);
-        setData(0x41, job->arg3 == 1 ? 1u : 0u);
-        RawSlot<89, void>(job->ref24.Get());
-        RawSlot<7, void>(genetics, simId());
-        if (RawSlot<4, void *>(app)) RawSlot<39, void>(RawSlot<4, void *>(app), job->sim.Get(), 0u, 1u);
+        setAttribute(kAgeAttribute, age);
+        if (job->ages == kAgeYoungAdult) setAttribute(kYoungAdultAttribute, 1);
+        setAttribute(kGenderAttribute, job->genders == kFemale ? 1u : 0u);
+        job->outfit->SelectDefaultSkeleton();
+        genetics->RandomizePersonality(simId());
+        if (app->GetWantFearService())
+            app->GetWantFearService()->SetNeighborAspirationScore(As<ifaces::cITSNeighbor>(job->neighbor.Get()), 0, 1u);
         break;
     }
     case 2: {
-        void *const outfit = job->ref24.Get();
-        RawSlot<68, void>(outfit, 0xffffffdfu);
-        RawSlot<98, void>(job->ref24.Get(), 4u, 0u);
-        RawSlot<68, void>(job->ref24.Get(), job->age == 0 ? 0xffffffc1u : 0xffffc7c7u);
-        // An extra like the outfit (ages, genders and slot 24 the same) with flag 8 gives it flag 8.
+        job->outfit->SetValidParts(~uint32_t{kAspectClothes});
+        job->outfit->RandomizeMissing(kUseByDefault, 0u);
+        job->outfit->SetValidParts(
+            job->species == 0
+                ? ~uint32_t{kAspectHairTone | kAspectHair | kAspectFace | kAspectAccessories | kAspectClothes}
+                : ~uint32_t{kAspectFace | kAspectAccessories | kAspectClothes | kAspectCoatShape | kAspectCoatLayers | kAspectCoatFlags});
+        // An extra for the same Sims that has a face: the outfit is taken to have one, so none is drawn.
         for (auto it = job->extras.begin(); it != job->extras.end(); ++it) {
             // ORIGINAL-BUG: every pass looks at the first extra, not the one the walk is at.
-            void *const extra = job->extras.front().Get();
-            if (!extra) continue;
-            const uint32_t extraAges = RawSlot<22, uint32_t>(extra);
-            if (RawSlot<22, uint32_t>(job->ref24.Get()) != extraAges) continue;
-            const uint32_t extraGenders = RawSlot<23, uint32_t>(extra);
-            if (RawSlot<23, uint32_t>(job->ref24.Get()) != extraGenders) continue;
-            const uint32_t extra24 = RawSlot<24, uint32_t>(extra);
-            if (RawSlot<24, uint32_t>(job->ref24.Get()) != extra24) continue;
-            if (!(RawSlot<21, uint32_t>(extra) & 8)) continue;
-            void *const target = job->ref24.Get();
-            RawSlot<68, void>(target, RawSlot<21, uint32_t>(target) | 8);
+            cITSSimOutfitData *const extra = job->extras.front().Get();
+            if (!extra || !IsForSameAgesAndGenders(job->outfit.Get(), extra)) continue;
+            if (!IsForSameSpecies(job->outfit.Get(), extra)) continue;
+            if (!(extra->GetValidParts() & kAspectFace)) continue;
+            job->outfit->SetValidParts(job->outfit->GetValidParts() | kAspectFace);
             break;
         }
-        RawSlot<98, void>(job->ref24.Get(), UINT32_MAX, 9u);
-        if (job->arg4 - 1 < 4) {
-            const uint32_t key[4] = {job->arg4, 0, 0, 0};
-            RawSlot<55, void>(job->ref24.Get(), key);
-            void *const target = job->ref24.Get();
-            RawSlot<68, void>(target, RawSlot<21, uint32_t>(target) | 1);
+        job->outfit->RandomizeMissing(kAnySkinFlags, kOneSimsOwn | kHidden);
+        if (job->skinTone - 1 < 4) {
+            job->outfit->SetSkinTone({job->skinTone, 0, 0, 0});
+            job->outfit->SetValidParts(job->outfit->GetValidParts() | kAspectSkinTone);
         } else {
-            RawSlot<68, void>(job->ref24.Get(), 0xfffffffeu);
-            RawSlot<98, void>(job->ref24.Get(), UINT32_MAX, 9u);
+            job->outfit->SetValidParts(~uint32_t{kAspectSkinTone});
+            job->outfit->RandomizeMissing(kAnySkinFlags, kOneSimsOwn | kHidden);
         }
-        // Each extra (first to last, released as it goes) like the outfit is added to it; one with flag 8 shows its face.
+        // Each extra for the same Sims (first to last, released as it goes) is merged in; one with a face shows it.
         bool shown = true;
         while (!job->extras.empty()) {
-            if (void *const extra = job->extras.front().Get()) {
-                const uint32_t ages = RawSlot<22, uint32_t>(job->ref24.Get());
-                if (ages == RawSlot<22, uint32_t>(extra)) {
-                    const uint32_t genders = RawSlot<23, uint32_t>(job->ref24.Get());
-                    if (genders == RawSlot<23, uint32_t>(extra)) {
-                        const uint32_t extra24 = RawSlot<24, uint32_t>(extra);
-                        if (RawSlot<24, uint32_t>(job->ref24.Get()) == extra24) {
-                            RawSlot<95, void>(job->ref24.Get(), extra);
-                            if (RawSlot<21, uint32_t>(extra) & 8) shown = Face()->ShowFace(extra, 1);
-                        }
-                    }
+            if (cITSSimOutfitData *const extra = job->extras.front().Get()) {
+                if (IsForSameAgesAndGenders(extra, job->outfit.Get()) && IsForSameSpecies(job->outfit.Get(), extra)) {
+                    job->outfit->MergeFrom(extra);
+                    if (extra->GetValidParts() & kAspectFace) shown = Face()->ShowFace(extra, 1);
                 }
             }
             job->extras.pop_front();
         }
-        if (RawSlot<40, uint32_t>(job->ref24.Get()) == 1) {
-            setData(0x52, 0);
-            setData(0x51, 0x10);
-        } else if (RawSlot<40, uint32_t>(job->ref24.Get()) == 0) {
-            setData(0x52, 500);
-            setData(0x51, 0);
-        } else if (RawSlot<40, uint32_t>(job->ref24.Get()) == 2) {
-            setData(0x52, 1000);
-            setData(0x51, 1);
+        if (job->outfit->GetFitness() == 1) {
+            setAttribute(kBodyShapeAttribute, 0);
+            setAttribute(kFitnessAttribute, 0x10);
+        } else if (job->outfit->GetFitness() == 0) {
+            setAttribute(kBodyShapeAttribute, 500);
+            setAttribute(kFitnessAttribute, 0);
+        } else if (job->outfit->GetFitness() == kFitnessFat) {
+            setAttribute(kBodyShapeAttribute, 1000);
+            setAttribute(kFitnessAttribute, 1);
         }
-        RawSlot<96, void>(job->ref24.Get());
-        if (shown) {
-            void *const casUI = CASUIService();
-            RawSlot<12, void>(casUI, RawSlot<28, uint32_t>(job->ref20.Get()));
-        }
+        job->outfit->SelectSkinToneParts();
+        if (shown) BodyParts()->SaveSnapshot(job->character->GetGUID());
         ++job->state;
         break;
     }
     case 3:
         ++job->state;
-        if (job->age == 0) {
-            void *const outfit = job->ref24.Get();
-            const auto *const keys =
-                RawSlot<42, const std::pair<const SkinKey *, const SkinKey *> *>(outfit, 1u, RawSlot<41, uint32_t>(outfit));
-            if (keys && keys->first != keys->second) Face()->ApplyParts(job->ref24.Get(), keys->first, 0xd);
+        if (job->species == 0) {
+            const ResourceKeyVector *const hair = job->outfit->FindPartKeys(kPartHair, job->outfit->GetActiveCategory());
+            if (hair && !hair->empty()) Face()->ApplyParts(job->outfit.Get(), AsSkinKey(hair->data()), kEveryCategory);
         }
         break;
     case 4: {
         ++job->state;
-        CASRef entry;
-        RawSlot<3, void>(genetics, entry.AsPPVoid());
-        RawSlot<6, void>(genetics, simId(), entry.Get());
-        RawSlot<15, void>(entry.Get(), job->ref24.Get(), UINT32_MAX);
-        if (job->age == 0) RawSlot<8, void>(genetics, simId());
-        RawSlot<6, void>(genetics, simId(), entry.Get());
+        cRZAutoRefCount<nTSGenetics::cITSSimDNA> dna;
+        genetics->CreateDNA(dna.AsOut());
+        genetics->SetDNA(simId(), dna.Get());
+        dna->CaptureAppearance(job->outfit.Get(), UINT32_MAX);
+        if (job->species == 0) genetics->RandomizeFacialFeatures(simId());
+        genetics->SetDNA(simId(), dna.Get());
         break;
     }
-    case 5: {
+    case 5:
         ++job->state;
-        if (job->outfitKind & 4) {
-            if (job->arg3 == 1) {
-                if (RawSlot<16, int16_t>(job->sim.Get(), 0x41u) != 1) setData(0x41, 1);
-            } else {
-                if (RawSlot<16, int16_t>(job->sim.Get(), 0x41u) != 0) setData(0x41, 0);
-            }
-            Face()->FillNames(job->ref20.Get(), job->sim.Get());
+        if (job->outfitKind & kFillNames) {
+            const uint16_t gender = job->genders == kFemale ? 1 : 0;
+            if (job->neighbor->GetAttribute(kGenderAttribute) != gender) setAttribute(kGenderAttribute, gender);
+            Face()->FillNames(job->character.Get(), job->neighbor.Get());
         }
-        rz::cRZStringMember name;
-        RawSlot<24, void>(job->ref20.Get(), &name.value);
-        name.value.mString.append(" - ", 3);
-        rz::cRZStringMember last;
-        RawSlot<49, void>(job->ref20.Get(), &last.value);
-        name.value.mString.append(last.value.mString);
-        RawSlot<9, void>(job->ref20.Get(), name.value.mString.c_str());
+        NameCharacter(job->character.Get());
         break;
-    }
     case 6:
         ++job->state;
-        if (RawSlot<29, void *>(app)) {
-            void *const hook = RawSlot<29, void *>(app);
-            RawSlot<4, void>(hook, simId());
-        }
+        if (app->GetUnidentified84())
+            static_cast<ifaces::cITSFamilyRelationshipArray *>(app->GetUnidentified84())->RemoveRelationship(simId());
         break;
     case 7:
         job->done = true;
@@ -1251,301 +1271,347 @@ bool cTSCASSystem::StepNewSimJob(NewSimJob *job)
     return true;
 }
 
-// 0x500e50 (857 B; ret 0x10). The two parents' descriptions (the factory's slot 16(parent, 1)); either missing: -1. With
-// kind -1 the kind comes from one parent drawn at random (its slot 19: 1, 2, 4 or 8, else -1), which the job also keeps
-// (1 otherwise). The description and the job as CreateSim's (the outfit job of kind 3).
-int32_t cTSCASSystem::CreateChild(void *parentA, void *parentB, uint32_t kind, uint32_t now)
+// 0x500e50 (857 B; ret 0x10). Either parent (a neighbour id) missing: -1. With template -1 it is the one of the species of a
+// parent drawn at random (none for a neighbour of no or several species: -1), which the job also keeps (human otherwise).
+// The neighbour and the job as CreateSim's.
+int32_t cTSCASSystem::CreateChild(int32_t parentA, int32_t parentB, uint32_t templateId, uint32_t now)
 {
-    void *const app = GetCachedSingleton();
+    cITSGlobals *const app = TSGlobals();
     if (!app) return -1;
-    void *const factory = RawSlot<10, void *>(app);
-    void *const descriptionA = RawSlot<16, void *>(factory, parentA, 1u);
-    void *const descriptionB = RawSlot<16, void *>(factory, parentB, 1u);
-    if (!descriptionA || !descriptionB) return -1;
-    uint32_t parentKind = 1;
-    if (kind == kAnyKind) {
-        parentKind = RawSlot<19, uint32_t>(mRandom.RandomUint32Uniform(100) > 50 ? descriptionA : descriptionB);
-        switch (parentKind) {
-        case 1: kind = kDescriptionKinds[0]; break;
-        case 2: kind = kDescriptionKinds[1]; break;
-        case 4: kind = kDescriptionKinds[2]; break;
-        case 8: kind = kDescriptionKinds[3]; break;
+    ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+    cITSNeighbor *const neighborA = NeighborWithId(neighbors, parentA);
+    cITSNeighbor *const neighborB = NeighborWithId(neighbors, parentB);
+    if (!neighborA || !neighborB) return -1;
+    uint32_t species = kSpeciesHuman;
+    if (templateId == kAnyKind) {
+        species = (mRandom.RandomUint32Uniform(100) > 50 ? neighborA : neighborB)->GetSpeciesMask();
+        switch (species) {
+        case kSpeciesHuman: templateId = kSpeciesTemplates[0]; break;
+        case kSpeciesLargeDog: templateId = kSpeciesTemplates[1]; break;
+        case kSpeciesSmallDog: templateId = kSpeciesTemplates[2]; break;
+        case kSpeciesCat: templateId = kSpeciesTemplates[3]; break;
         default: return -1;
         }
     }
     const bool marked = InMarkedWorld(app);
-    CASRef description;
-    RawSlot<20, void>(factory, description.AsPPVoid(), kind, marked, 1u, 0u);
-    if (!description) return -1;
+    cRZAutoRefCount<cITSNeighbor> neighbor;
+    neighbors->CreateUserNeighbor(neighbor.AsPPVoid(), templateId, marked, 1u, 0u);
+    if (!neighbor) return -1;
     ChildJob job{};
     job.parentA = parentA;
     job.parentB = parentB;
-    job.kind = parentKind;
-    job.sim = description;
+    job.species = species;
+    job.neighbor = neighbor;
     if (static_cast<uint8_t>(now) == 0) {
-        if (mResults.find(SimId(description)) != mResults.end()) mResults.erase(SimId(description));
+        if (mResults.find(SimId(neighbor.Get())) != mResults.end()) mResults.erase(SimId(neighbor.Get()));
         mChildren.push_back(job);
-        return static_cast<int32_t>(SimId(description));
+        return static_cast<int32_t>(SimId(neighbor.Get()));
     }
     while (StepChildJob(&job)) {
     }
-    if (!job.done || !RunOutfitNow(this, description.Get(), kChildOutfitKind, false)) return -1;
-    return static_cast<int32_t>(SimId(description));
+    if (!job.done || !RunOutfitNow(neighbor.Get(), kChildOutfitKind, false)) return -1;
+    return static_cast<int32_t>(SimId(neighbor.Get()));
 }
-// 0x502120 (880 B, __cdecl).
-bool __cdecl FixOutfitPart(void *outfit, uint32_t kind, uint32_t bit, uint32_t pickOne)
+
+namespace {
+// Whether every skin of the list loads and is for the outfit's ages and genders, the category and the part.
+bool AllSkinsFit(cITSSimOutfitData *outfit, const ResourceKeyVector &skins, uint32_t part, uint32_t category)
 {
-    const SkinKeyList *const list = RawSlot<42, const SkinKeyList *>(outfit, kind, bit);
-    if (list && list->begin != list->end && RawSlot<101, bool>(outfit, list)) {
-        void *const persist = PersistSystem();
-        CASRef part;
-        bool misfit = false;
-        for (const SkinKey *k = list->begin; k != list->end; ++k) {
-            misfit = true;
-            if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(k), kPartIid, part.AsPPVoid(), 0u, 0u)) break;
-            const uint32_t ages = RawSlot<19, uint32_t>(RawSlot<3, void *>(part.Get()));
-            if (!(ages & RawSlot<22, uint32_t>(outfit))) break;
-            const uint32_t genders = RawSlot<20, uint32_t>(RawSlot<3, void *>(part.Get()));
-            if (!(genders & RawSlot<23, uint32_t>(outfit))) break;
-            if (RawSlot<7, uint16_t>(part.Get()) != 0 && !(RawSlot<7, uint16_t>(part.Get()) & bit)) break;
-            if (!(RawSlot<22, uint32_t>(RawSlot<3, void *>(part.Get())) & kind)) break;
-            misfit = false;
-        }
-        if (!misfit) return false;
+    ifaces::cITSPersistSystem *const persist = Persist();
+    cRZAutoRefCount<cITSSkinEntry> skin;
+    for (const cGZPersistResourceKey &key : skins) {
+        if (!GetSkin(persist, &key, skin)) return false;
+        const uint32_t ages = skin->GetSkinEntryBase()->GetAge();
+        if (!(ages & outfit->GetAges())) return false;
+        const uint32_t genders = skin->GetSkinEntryBase()->GetGender();
+        if (!(genders & outfit->GetGenders())) return false;
+        if (skin->GetCategory() != 0 && !(skin->GetCategory() & category)) return false;
+        if (!(skin->GetSkinEntryBase()->GetParts() & part)) return false;
     }
-    const CASRef filter(NewOutfitMatchFilter(outfit, kind, bit));
+    return true;
+}
+} // namespace
+
+// 0x502120 (880 B, __cdecl).
+bool __cdecl FixOutfitPart(cITSSimOutfitData *outfit, uint32_t part, uint32_t category, uint32_t pickOne)
+{
+    const ResourceKeyVector *const worn = outfit->FindPartKeys(part, category);
+    if (worn && !worn->empty() && outfit->ArePartsAvailable(worn) && AllSkinsFit(outfit, *worn, part, category)) return false;
+    const cRZAutoRefCount<cTSOutfitMatchSkinFilter> filter(new cTSOutfitMatchSkinFilter(FilterView(outfit), part, category));
     const bool pick = (pickOne & 0xff) != 0;
-    reinterpret_cast<uint8_t *>(filter.Get())[kMatchFilterAnyByte] = uint8_t(pick ^ 1);
-    void *const resources = ResourceService();
-    void *const face = reinterpret_cast<uint8_t *>(filter.Get()) + kMatchFilterFace;
+    filter->mRequireFlag4 = !pick;
+    cITSSkinCatalog *const catalog = Skins();
+    cITSSkinFilter *const face = filter.Get();
     if (pick) {
         SkinKey chosen{};
-        if (!resources || !RawSlot<38, bool>(resources, &chosen, face)) return false;
-        RawSlot<73, void>(outfit, kind, bit, &chosen);
+        if (!catalog || !catalog->PickRandomType1(&chosen, face)) return false;
+        outfit->SetPartKey(part, category, *ResourceKey(&chosen));
         return true;
     }
-    std::vector<void *, GZServiceAllocator<void *>> found; // not counted
-    RawSlot<12, void>(resources, &found, face, 0u, 0xffffffffu);
+    SkinPtrVector found; // not counted
+    catalog->FindType1Matching(&found, face, false, -1);
     if (found.empty()) return false;
-    uint8_t scratch[16];
-    RawSlot<73, void>(outfit, kind, bit, RawSlot<3, const SkinKey *>(RawSlot<3, void *>(found.front()), scratch));
+    outfit->SetPartKey(part, category, static_cast<cITSSkinEntry *>(found.front())->GetSkinEntryBase()->GetKey());
     return true;
 }
 
 // 0x502490 (973 B; ret 8).
 bool cTSCASSystem::FixOutfitParts(uint32_t simId, uint32_t pickOne)
 {
-    cIGZUnknown *const object = ObjectForId(simId);
-    if (!object) return false;
-    if (RawSlot<23, bool>(object) || OutfitFixed(object)) return true;
-    CASRef outfit;
-    if (!ObjectOutfit(object, outfit.AsPPVoid())) return false;
-    void *const resources = ResourceService();
-    if (!RawSlot<19, bool>(resources, RawSlot<29, uint32_t>(outfit.Get()))) {
-        const uint32_t kind = RawSlot<22, uint32_t>(outfit.Get());
-        uint8_t guid[16];
-        RawSlot<56, void>(outfit.Get(), hexparse::ParseGuidText(guid, kind == 0x10 ? kGuidKind10 : kGuidOther));
+    cITSNeighbor *const neighbor = NeighborOfPersonData(simId);
+    if (!neighbor) return false;
+    if (neighbor->IsPet() || IsServoNeighbor(neighbor)) return true;
+    cRZAutoRefCount<cITSSimOutfitData> outfit;
+    if (!OutfitOfNeighbor(neighbor, outfit.AsPPVoid())) return false;
+    if (!Skins()->HasType3(AsSkinKey(outfit->GetHairTone()))) {
+        const cGZPersistResourceKey hairTone = outfit->GetAges() == kAgeElder ? kGreyHairTone : kBlackHairTone;
+        outfit->SetHairTone(hairTone);
     }
     bool changedAny = false;
-    bool changedFirst = false; // bit 1's part changed
-    uint32_t bit = 1;
-    for (uint32_t i = 0; i < kAllParts; ++i, bit <<= 1) {
-        if (bit & kSkippedParts) continue;
-        if (bit == 2 || bit == 4) {
-            RawSlot<82, void>(outfit.Get(), 0x3fffu, bit);
+    bool changedHair = false; // the everyday hair
+    uint32_t category = 1;
+    for (uint32_t i = 0; i < kOutfitCategoryCount; ++i, category <<= 1) {
+        if (category & kSkippedCategories) continue;
+        if (category == 2 || category == 4) { // no categories of the game's
+            outfit->ClearPartKeys(kAllParts, category);
             continue;
         }
         bool changed = false;
-        if (bit == 1) {
-            if (FixOutfitPart(outfit.Get(), 1, 1, pickOne)) {
-                SkinKey first = *RawSlot<42, const SkinKeyList *>(outfit.Get(), 1u, 1u)->begin;
-                ApplyParts(outfit.Get(), &first, kAllParts);
+        if (category == kCategoryCasual1) {
+            if (FixOutfitPart(outfit.Get(), kPartHair, kCategoryCasual1, pickOne)) {
+                const SkinKey hair = *AsSkinKey(outfit->FindPartKeys(kPartHair, kCategoryCasual1)->data());
+                ApplyParts(outfit.Get(), &hair, kEveryCategory);
                 changed = true;
             }
-        } else if (!RawSlot<44, bool>(outfit.Get(), 1u, bit, 0u)) {
-            RawSlot<76, void>(outfit.Get(), 1u, bit, 0u, 1u);
+        } else if (!outfit->HasPartKeys(kPartHair, category, false)) {
+            outfit->CopyCategory(kCategoryCasual1, category, false, kPartHair);
             changed = true;
         }
-        if (!RawSlot<44, bool>(outfit.Get(), 2u, bit, 0u) && bit != 1) RawSlot<76, void>(outfit.Get(), 1u, bit, 0u, 2u);
-        const bool four = RawSlot<44, bool>(outfit.Get(), 4u, bit, 0u);
-        const bool sixteen = RawSlot<44, bool>(outfit.Get(), 0x10u, bit, 0u);
-        if (four && sixteen) {
-            changed |= FixOutfitPart(outfit.Get(), 4, bit, pickOne);
-            changed |= FixOutfitPart(outfit.Get(), 0x10, bit, pickOne);
+        if (!outfit->HasPartKeys(kPartFace, category, false) && category != kCategoryCasual1)
+            outfit->CopyCategory(kCategoryCasual1, category, false, kPartFace);
+        const bool hasTop = outfit->HasPartKeys(kPartTop, category, false);
+        const bool hasBottom = outfit->HasPartKeys(kPartBottom, category, false);
+        if (hasTop && hasBottom) {
+            changed |= FixOutfitPart(outfit.Get(), kPartTop, category, pickOne);
+            changed |= FixOutfitPart(outfit.Get(), kPartBottom, category, pickOne);
         } else {
-            changed |= FixOutfitPart(outfit.Get(), 8, bit, pickOne);
+            changed |= FixOutfitPart(outfit.Get(), kPartBody, category, pickOne);
         }
-        if (bit == kRandomPartBit) {
-            const uint32_t genders = RawSlot<23, uint32_t>(outfit.Get());
-            const uint32_t ages = RawSlot<22, uint32_t>(outfit.Get());
-            const CASRef drawn(static_cast<cIGZUnknown *>(PickRandomOutfit(kRandomPartDefinition, simId, ages, genders)));
+        if (category == kCategoryMaternity) {
+            const uint32_t genders = outfit->GetGenders();
+            const uint32_t ages = outfit->GetAges();
+            const cRZAutoRefCount<cITSSimOutfitData> drawn(
+                static_cast<cITSSimOutfitData *>(PickRandomOutfit(kMaternityDefinition, simId, ages, genders)));
             if (drawn) {
-                RawSlot<77, void>(outfit.Get(), drawn.Get(), kRandomPartBit, kRandomPartBit, 8u, 0u);
+                outfit->CopyPartsFrom(drawn.Get(), kCategoryMaternity, kCategoryMaternity, kPartBody, false);
                 changed = true;
             }
         }
         changedAny |= changed;
-        if (changed && bit == 1) changedFirst = true;
+        if (changed && category == kCategoryCasual1) changedHair = true;
     }
     if (!changedAny) return false;
-    RawSlot<96, void>(outfit.Get());
-    As<ifaces::cITSPersistSystem>(PersistSystem())->SaveResource(As<ifaces::cIGZPersistResource>(outfit.Get()), nullptr);
-    if (changedFirst) {
-        void *const dialogs = RawSlot<4, void *>(DialogService());
-        RawSlot<20, void>(dialogs, simId);
-        CASRef answer;
-        RawSlot<15, void>(dialogs, simId, kOutfitDialogId, answer.AsPPVoid());
+    outfit->SelectSkinToneParts();
+    Persist()->SaveResource(As<ifaces::cIGZPersistResource>(outfit.Get()), nullptr);
+    if (changedHair) {
+        cITSUIThumbnailService *const thumbnails = ThumbnailService();
+        thumbnails->RemoveSimThumbnail(simId);
+        cRZAutoRefCount<cIGZBuffer> picture; // made anew and stored; not used here
+        thumbnails->GetSimThumbnail(simId, cIGZBuffer::kIid, picture.AsPPVoid());
     }
     return true;
 }
-// 0x5009b0 (753 B): the sim object (0x54a130(simId), counted here) and its outfit (0x54ac80); the special-outfit items for
-// the key (0x503e20). When any item has a texture overlay (+0x08), the sim's outfit is shown first (slot 36(outfit, 1)) and
-// the CAS UI gets each overlay's slot 17 (slot 37 with `flag`, or slot 39); an item without one hands its part (+0x04: its
-// slot 3's key and slot 22, its slot 7's short) to the outfit's slot 70 (flag) or 79. Then the UI's slot 12(simId), an
-// outfit job of kind 9 (slot 8), the bin catalog's slot 42(simId) and the sim's age options: its factory (slot 8) makes
-// a 0xfa1c39f7 object whose slot 8 gets the sim's data 8, and 0x77 / 0x78 combined (counted through its virtual base).
-bool cTSCASSystem::SpecialOutfitItems(const SkinKey *key, void *outfit, uint32_t flag, CASItemVector *out)
+
+// 0x503e20. The library's part of it: the vector grows by 0x4fe430 (the old items copied by 0x4ff0c0 into a block from
+// 0x31bf60), an item is copied by 0x50c7b0 and destroyed by 0x500050; CASItemAdapters has them for the game's callers.
+bool cTSCASSystem::SpecialOutfitItems(const SkinKey *binKey, cITSSimOutfitData *outfit, uint32_t matchSkinTone, CASItemVector *out)
 {
-    return OriginalFunction<bool(__thiscall *)(cTSCASSystem *, const SkinKey *, void *, uint32_t, CASItemVector *), 0x503e20>()(
-        this, key, outfit, flag, out);
+    cRZAutoRefCount<cITSBinInfo> bin;
+    if (!GetResource(Persist(), ResourceKey(binKey), cITSBinInfo::kInterfaceId, bin) || bin->GetTypeMask() != kBinSpecialOutfit)
+        return false;
+    cTSSpecialOutfitFragFilter filter(*binKey, outfit, (matchSkinTone & 0xff) != 0);
+    if (mCacheTypes) {
+        auto cached = mTypes.find(kBinSpecialOutfit);
+        if (cached == mTypes.end()) {
+            FillTypeCache(kBinSpecialOutfit);
+            cached = mTypes.find(kBinSpecialOutfit);
+        }
+        if (cached == mTypes.end()) return false;
+        for (const CASItem &item : cached->second)
+            if (filter.AcceptItem(&item)) out->push_back(item);
+        return true;
+    }
+    BinList fragments;
+    Bins()->GetBinFragments(bin.Get(), &fragments, &filter);
+    for (const BinRef &entry : fragments) {
+        auto *const fragment = static_cast<cITSSimFragment *>(entry.Get());
+        CASItem item{};
+        if (!fragment || !LoadByKeyType(AsSkinKey(&fragment->GetObjectKey()), &item)) continue;
+        item.refs[CASItem::kRefFragment].Assign(fragment);
+        item.flag = fragment->GetProduct() == 0;
+        out->push_back(item);
+    }
+    return true;
 }
-bool cTSCASSystem::ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t flag)
+
+namespace {
+constexpr uint32_t kPersonModelClass = 0xfa1c39f7;    // the person's model component (nTSSG::cIPerson)
+constexpr uint32_t kSpecialOutfitJob = kSaveFaceSkins | kArchetypeInstance0;
+constexpr uint32_t kOutfitIndexData = 8;              // person data: the outfit worn, and the special outfit's id in two
+constexpr uint32_t kSpecialIdLowData = 0x77, kSpecialIdHighData = 0x78; // halves
+
+// A Sim's model, counted. It is a cIGZUnknown in two ways: as a node, and as an object aggregate, which it is released by.
+class PersonModelRef {
+public:
+    PersonModelRef() = default;
+    ~PersonModelRef()
+    {
+        if (mModel) static_cast<cIEdithObjectAggregate *>(Get())->Release();
+    }
+    PersonModelRef(const PersonModelRef &) = delete;
+    PersonModelRef &operator=(const PersonModelRef &) = delete;
+
+    void **AsPPVoid() { return &mModel; } // once, while empty
+    nTSSG::cIPerson *Get() const { return static_cast<nTSSG::cIPerson *>(mModel); }
+
+private:
+    void *mModel = nullptr;
+};
+} // namespace
+
+// 0x5009b0 (753 B): the Sim on the lot (counted here) and its stored outfit; the special-outfit items for the key put on it
+// (`wear`'s low byte) or taken off. A skin goes in the outfit's lists; an overlay on the face, which the body part system
+// is shown first when any item has one, and whose data it keeps then. An outfit job saves the outfit, a pending picture of
+// the Sim is dropped from the bin catalog, and the model changes into the outfit it wears.
+bool cTSCASSystem::ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t wear)
 {
-    const CASRef sim(SimObject(simId));
+    const cRZAutoRefCount<ifaces::cITSPerson> sim(As<ifaces::cITSPerson>(SimObjectOfPersonData(simId)));
     if (!sim) return false;
-    CASRef outfit;
-    SimOutfit(sim.Get(), outfit.AsPPVoid());
+    cRZAutoRefCount<cITSSimOutfitData> outfit;
+    gscflags::LoadSimOutfit(As<gscflags::cIPersonOverlayView>(sim.Get()), outfit.AsPPVoid());
     if (!outfit) return false;
     CASItemVector items;
-    if (!SpecialOutfitItems(key, outfit.Get(), flag, &items) || items.empty()) return false;
+    if (!SpecialOutfitItems(key, outfit.Get(), wear, &items) || items.empty()) return false;
     bool anyOverlay = false;
     for (const CASItem &item : items) {
-        anyOverlay = item.refs[2].Get() != nullptr;
+        anyOverlay = static_cast<bool>(item.refs[CASItem::kRefOverlay]);
         if (anyOverlay) break;
     }
-    void *ui = nullptr;
+    cITSCASBodyPartSystem *bodyParts = nullptr;
     if (anyOverlay) {
-        ui = CASUIService();
+        bodyParts = BodyParts();
         ShowFace(outfit.Get(), 1);
     }
-    const bool byFlag = (flag & 0xff) != 0;
+    const bool putOn = (wear & 0xff) != 0;
     for (const CASItem &item : items) {
-        if (void *const overlay = item.refs[2].Get()) {
-            if (byFlag) RawSlot<37, void>(ui, RawSlot<17>(overlay), flag, 0u);
-            else RawSlot<39, void>(ui, RawSlot<17>(overlay));
-        } else if (void *const part = item.refs[1].Get()) {
-            SkinKey partKey;
-            RawSlot<3, void>(RawSlot<3, void *>(part), &partKey);
-            const uint32_t value = RawSlot<22>(RawSlot<3, void *>(part));
-            const uint32_t parts = RawSlot<7, uint16_t>(part);
-            if (byFlag) RawSlot<70, void>(outfit.Get(), value, parts, &partKey);
-            else RawSlot<79, void>(outfit.Get(), value, parts, &partKey);
+        if (auto *const overlay = static_cast<cITSSkinEntryBase *>(item.refs[CASItem::kRefOverlay].Get())) {
+            const uint32_t *const guid = &overlay->GetFamily()->type;
+            if (putOn) bodyParts->ApplyPartGuid(guid, static_cast<uint8_t>(wear), false);
+            else bodyParts->ClearGuidPartWeights(guid);
+        } else if (auto *const skin = static_cast<cITSSkinEntry *>(item.refs[CASItem::kRefBinSkin].Get())) {
+            const cGZPersistResourceKey skinKey = skin->GetSkinEntryBase()->GetKey();
+            const uint32_t parts = skin->GetSkinEntryBase()->GetParts();
+            const uint32_t categories = skin->GetCategory();
+            if (putOn) outfit->AddPartKey(parts, categories, skinKey);
+            else outfit->RemovePartKey(parts, categories, skinKey);
         }
     }
-    if (anyOverlay) RawSlot<12, void>(ui, simId);
-    RunOutfitJob(simId, 9, nullptr, nullptr, 0);
-    if (void *const catalog = BinCatalog()) {
-        CASRef answer;
-        RawSlot<42, void>(catalog, simId, answer.AsPPVoid(), 0u);
+    if (anyOverlay) bodyParts->SaveSnapshot(static_cast<int32_t>(simId));
+    RunOutfitJob(simId, kSpecialOutfitJob, nullptr, nullptr, 0);
+    if (cITSBinCatalog *const catalog = Bins()) {
+        CASRef pending;
+        catalog->TakePending(simId, pending.AsPPVoid(), false);
     }
-    VirtualBaseRef options;
-    void *const factory = RawSlot<8, void *>(sim.Get());
-    RawSlot<9, void>(factory, kOptionsClass, kOptionsIid, options.AsPPVoid());
-    if (void *const target = options.Get()) {
-        const int32_t data8 = RawSlot<10, int16_t>(sim.Get(), 8u, 1u);
-        const int16_t low = RawSlot<10, int16_t>(sim.Get(), 0x77u, 1u);
-        const int16_t high = RawSlot<10, int16_t>(sim.Get(), 0x78u, 1u);
-        const uint32_t both = static_cast<uint32_t>(static_cast<uint16_t>(low)) | static_cast<uint32_t>(high) << 16;
-        // Five arguments, as the original pushes them (0x500c3e). The target is probably nTSSG::cPerson's virtual-base
-        // face at +0x3b4 (slot 8 0x28b14c ret 0x14; slots 6 / 7 one argument each), which no RTTI base name reaches.
-        RawSlot<8, void>(target, data8, uint32_t(both != 0), both, 0u, 1u); // receiver: none
+    PersonModelRef model;
+    sim->GetSimObject()->FindModelInterface(kPersonModelClass, nTSSG::cIPerson::kIid, model.AsPPVoid());
+    if (model.Get()) {
+        const auto index = static_cast<int16_t>(sim->GetPersonData(kOutfitIndexData, 1u));
+        const uint16_t low = sim->GetPersonData(kSpecialIdLowData, 1u);
+        const uint16_t high = sim->GetPersonData(kSpecialIdHighData, 1u);
+        const uint32_t specialId = low | static_cast<uint32_t>(high) << 16;
+        model.Get()->ChangeOutfit(static_cast<uint32_t>(static_cast<int32_t>(index)), specialId != 0, specialId, 0, true);
     }
     return true;
 }
-// 0x50a9f0 (2523 B; ret 4). The persist system's slot 34(key, 0x3b2271bb) is the content's resource; its slot 3's slot
-// 19(&keys, 0) lists what it holds. Each listed key: the fragment types its resource type changes noted (a set: 8 for
-// 0x8c1580b5 / 0x4c158081, 0x10 for 0x2c1fd8a1 / 0x0c1fe246, 0x40 and 0x20 for the four mesh types, 1 / 0x2000 / 0x4000
-// for an outfit 0xac598eac, 0x8000 for 0xd1954460, and 0x80 for a part 0xebcf3e27 that loads (0xebcf3e20) with its set's
-// slot 22 lacking bit 1 and its slot 7 short not 0x80); outfits and parts kept by key; the not-default flag of the key's
-// group dropped; then a known type's resource (its 0x8c1571d6 face) handed to the resource service's slot 8, any other
-// key to the persist system's slot 17. Then the resource service's slots 42 / 41 and the bin catalog's slots 6 / 5 with
-// the content's slot 3; with outfits or parts kept, the persist system's slot 3's slot 19 lists the outfit records
-// (0x0c560f39): each whose key (0x0c560f33 face, slot 21) is a kept one is handed to the catalog's slot 26 once. The skin
-// service's slot 22, the query and first named-key caches emptied, and each noted type (ascending) dropped from the type
-// cache and gathered again when the cache is on.
+
+// 0x50a9f0 (2523 B; ret 4). The package the key's resource is in lists what it holds. Each listed key: the fragment types
+// its resource type changes noted, outfits and skins kept by key; the not-default flag of the key's group dropped; then a
+// skin resource taken out of the skin catalog, any other resource out of the persist system. Then the package itself is no
+// source of the skin and bin catalogs any more; with outfits or skins kept, the stored fragments of the bins for one of
+// them are removed (one for each key). The content registry forgets the package, the query and first named-key caches are
+// emptied, and each noted type (ascending) is dropped from the type cache and gathered again when the cache is on.
 bool cTSCASSystem::RefreshContent(const SkinKey *key)
 {
-    void *const persist = PersistSystem();
-    void *const catalog = BinCatalog();
-    void *const resources = ResourceService();
+    ifaces::cITSPersistSystem *const persist = Persist();
+    cITSBinCatalog *const catalog = Bins();
+    cITSSkinCatalog *const skins = Skins();
     if (!IsNotDefault(key)) return false;
-    CASRef content;
-    if (!As<ifaces::cITSPersistSystem>(persist)->FindSegment(reinterpret_cast<const cGZPersistResourceKey *>(key), kContentIid, content.AsPPVoid())) return false;
-    OverlayKeys keys;
-    RawSlot<19, void>(RawSlot<3, void *>(content.Get()), &keys, 0u);
-    std::set<SkinKey, SkinKeyLess> kept; // outfits and parts
+    cRZAutoRefCount<cITSPersistDBSegment> content;
+    if (!persist->FindSegment(ResourceKey(key), cITSPersistDBSegment::kIid, content.AsPPVoid())) return false;
+    const auto package = [&] { return static_cast<cIGZPersistDBSegment *>(content->GetPersistDBSegment()); };
+    cIGZPersistResourceKeyList keys;
+    package()->GetResourceKeyList(&keys, nullptr);
+    std::set<SkinKey, SkinKeyLess> kept; // outfits and skins
     std::set<uint32_t> types;            // the fragment types to gather again
-    for (const SkinKey &listed : keys) {
-        bool known = false;
+    for (cGZPersistResourceKey &listed : keys) {
+        bool inSkinCatalog = false;
         switch (listed.type) {
         case 0x8c1580b5: case 0x4c158081:
-            known = true;
-            types.insert(8);
+            inSkinCatalog = true;
+            types.insert(kBinGenetics);
             break;
         case 0x2c1fd8a1: case 0x0c1fe246:
-            known = true;
-            types.insert(0x10);
+            inSkinCatalog = true;
+            types.insert(kBinCosmetics);
             break;
         case 0x0c93e3de: case 0x6c93b566: case 0x8c93bf6c: case 0x8c93e35c:
-            types.insert(0x40);
-            types.insert(0x20);
-            known = true;
+            types.insert(kBinModifier);
+            types.insert(kBinArchetype);
+            inSkinCatalog = true;
             break;
-        case kOutfitResourceType: // not "known": dropped by the persist system
-            kept.insert(listed);
-            types.insert(1);
-            types.insert(0x2000);
-            types.insert(0x4000);
+        case kOutfitResourceType:
+            kept.insert(*AsSkinKey(&listed));
+            types.insert(kBinGameSim);
+            types.insert(kBinGamePetBreed);
+            types.insert(kBinGamePetCoat);
             break;
         case 0xd1954460:
-            types.insert(0x8000);
-            known = true;
+            types.insert(kBinGameBodyOptions);
+            inSkinCatalog = true;
             break;
-        case kPartType: {
-            kept.insert(listed);
-            CASRef part;
-            if (As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&listed), kPartIid, part.AsPPVoid(), 0u, 0u)) {
-                if (!(RawSlot<22, uint32_t>(RawSlot<3, void *>(part.Get())) & 2) && RawSlot<7, int16_t>(part.Get()) != 0x80) types.insert(0x80);
-            }
-            known = true;
+        case kSkinResourceType: {
+            kept.insert(*AsSkinKey(&listed));
+            cRZAutoRefCount<cITSSkinEntry> skin;
+            if (GetSkin(persist, &listed, skin) && !(skin->GetSkinEntryBase()->GetParts() & kPartFace) &&
+                skin->GetCategory() != kCategorySkinTone)
+                types.insert(kBinClothing);
+            inSkinCatalog = true;
             break;
         }
         default: break;
         }
         mNotDefault.erase(listed.group);
-        if (known) {
-            CASRef registered;
-            if (As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&listed), kRegisteredIid, registered.AsPPVoid(), 0u, 0u))
-                RawSlot<8, void>(resources, registered.Get());
+        if (inSkinCatalog) {
+            cRZAutoRefCount<cITSSkinEntryBase> entry;
+            if (GetResource(persist, &listed, cITSSkinEntryBase::kInterfaceId, entry)) skins->RemoveResource(entry.Get());
         } else {
-            As<ifaces::cITSPersistSystem>(persist)->DeleteResource(const_cast<SkinKey *>(&listed));
+            persist->DeleteResource(&listed);
         }
     }
-    if (RawSlot<42, bool>(resources, RawSlot<3, void *>(content.Get()))) RawSlot<41, void>(resources, RawSlot<3, void *>(content.Get()));
-    if (RawSlot<6, bool>(catalog, RawSlot<3, void *>(content.Get()))) RawSlot<5, void>(catalog, RawSlot<3, void *>(content.Get()));
+    if (skins->HasSource(package())) skins->RemoveSource(package());
+    if (catalog->HasSource(package())) catalog->RemoveSource(package());
     if (!kept.empty()) {
-        OverlayKeys records;
-        RawSlot<19, void>(As<ifaces::cITSPersistSystem>(persist)->GetResourceManager(), &records, kOutfitRecordType);
-        CASRef record;
-        for (const SkinKey &k : records) {
-            if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&k), kOutfitRecordIid, record.AsPPVoid(), 0u, 0u)) continue;
-            if (kept.find(*RawSlot<21, const SkinKey *>(record.Get())) == kept.end()) continue;
-            kept.erase(*RawSlot<21, const SkinKey *>(record.Get()));
-            RawSlot<26, void>(catalog, record.Get());
+        cIGZPersistResourceKeyList stored;
+        ResourceManager(persist)->GetResourceKeyListOfType(&stored, kFragmentResourceType);
+        cRZAutoRefCount<cITSSimFragment> fragment;
+        for (const cGZPersistResourceKey &k : stored) {
+            if (!GetResource(persist, &k, cITSSimFragment::kInterfaceId, fragment)) continue;
+            if (kept.find(*AsSkinKey(&fragment->GetObjectKey())) == kept.end()) continue;
+            kept.erase(*AsSkinKey(&fragment->GetObjectKey()));
+            catalog->RemoveFragment(fragment.Get());
         }
     }
-    void *const skins = SkinService();
-    RawSlot<22, void>(skins, RawSlot<3, void *>(content.Get()));
+    ContentRegistry()->RemoveSegment(package());
     mQueries.clear();
     mNamedKeysA.clear();
     while (!types.empty()) {
@@ -1559,570 +1625,553 @@ bool cTSCASSystem::RefreshContent(const SkinKey *key)
     }
     return true;
 }
-// 0x506ee0 (1822 B): the sim's name string set (resource 'CTSS' {group: its slot 67's slot 11, instance: its info's language
-// (slot 3(0x29), a short)}; made by the framework (class 0xdb4cb0f9) and keyed so when the persist system has none). Unless
-// its info's slot 3(0x30) says otherwise, entries 0..43 of kind 1 get a first name and of kind 3 a last name, each from one
-// row (drawn with the system's generator) of the string table 'STR#' 0x7f96c284 for the description's age (its slot 16(0x41)
-// is 1 or not) and slot 22; for the info's name styles 0x8ea1056c / 0xcf99cb2e a first name goes through a format text
-// (string tables 0xca / 0xcb). Otherwise the 44 kind-3 entries are emptied. Then the set's slot 21 and the sim's slot 55(0).
+
+// 0x506ee0 (1822 B): the character's name string set (resource 'CTSS' in its file's group, instance: its definition's field
+// 0x29; made by the framework and keyed so when the persist system has none). Unless the definition's field 0x30 says
+// otherwise, its first and last name get a text in each of the 44 languages, each name from one entry (drawn with the
+// system's generator) of a string table 'STR#' for the neighbour's gender and being human or not; for the definition's name
+// styles 0x8ea1056c / 0xcf99cb2e a first name goes through a format text (string tables 0xca / 0xcb). Otherwise the last
+// names are emptied. Then the set is stored and the character's catalog resource let go, to be read anew.
 bool cTSCASSystem::FillNames(void *sim, void *description)
 {
     if (!sim || !description) return false;
-    void *const info = RawSlot<4, void *>(sim);
-    if (!info) return false;
-    void *const persist = PersistSystem();
-    const uint32_t language = RawSlot<3, uint16_t>(info, kInfoLanguage);
-    const uint32_t group = RawSlot<11, uint32_t>(RawSlot<67, void *>(sim));
-    RawSlot<28, void>(sim);
-    const uint32_t style = RawSlot<3, uint32_t>(info, kInfoNameStyle);
-    const SkinKey namesKey{kNameSetType, group, language, 0};
-    CASRef names;
-    if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&namesKey), kBinNamesIid, names.AsPPVoid(), 0u, 0u)) {
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, void>(framework, kNameSetClass, kBinNamesIid, names.AsPPVoid());
-        RawSlot<4, void>(RawSlot<3, void *>(names.Get()), &namesKey);
+    auto *const character = static_cast<cITSObjectSelector *>(sim);
+    auto *const neighbor = static_cast<cITSNeighbor *>(description);
+    ifaces::cITSObjectDefinition *const definition = character->GetDefinition();
+    if (!definition) return false;
+    ifaces::cITSPersistSystem *const persist = Persist();
+    const auto namesId = static_cast<uint16_t>(definition->GetField(kFieldNamesId));
+    const uint32_t group = character->GetSourceFileRef()->GetGroup();
+    character->GetGUID(); // asked for, not used
+    const auto style = static_cast<uint32_t>(definition->GetField(kFieldNameStyle));
+    const cGZPersistResourceKey namesKey{kNameSetType, group, namesId, 0};
+    cRZAutoRefCount<cITSStringSet> names;
+    if (!GetResource(persist, &namesKey, cITSStringSet::kIid, names)) {
+        GZCOM()->GetClassObject(kNameSetClass, cITSStringSet::kIid, names.AsPPVoid());
+        names->GetPersistResource()->SetKey(namesKey);
     }
-    const bool child = RawSlot<16, int16_t>(description, kDescriptionAge) == 1;
-    if (RawSlot<3, uint32_t>(info, kInfoNamesFixed) == 0) {
-        CASRef table;
-        const auto load = [&](uint32_t row) {
-            const SkinKey key{kNameTableType, kNameTablesGroup, row, 0};
-            As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&key), kBinNamesIid, table.AsPPVoid(), 0u, 0u);
+    const bool female = neighbor->GetAttribute(kGenderAttribute) == 1;
+    if (definition->GetField(kFieldNamesFixed) == 0) {
+        cRZAutoRefCount<cITSStringSet> table;
+        const auto load = [&](uint32_t id) {
+            const cGZPersistResourceKey key{kNameTableType, kNameTablesGroup, id, 0};
+            GetResource(persist, &key, cITSStringSet::kIid, table);
         };
-        load(RawSlot<22, bool>(description) ? 0x96u + child : 0xeau + child);
+        load(neighbor->IsHuman() ? 0x96u + female : 0xeau + female);
         if (table) {
-            const uint32_t pick = mRandom.RandomUint32Uniform(RawSlot<5, uint32_t>(table.Get(), 0u)) + 1;
-            for (uint32_t i = 1; i != kNameCount + 1; ++i) {
-                rz::cRZStringMember text;
-                RawSlot<7, void>(table.Get(), &text.value, pick, i - 1);
+            const uint32_t pick = mRandom.RandomUint32Uniform(table->GetStringCount(0)) + 1;
+            for (uint32_t language = 0; language != kLanguageCount; ++language) {
+                cRZString text;
+                table->GetStringInto(&text, pick, static_cast<int32_t>(language));
                 if (style == kStyleA || style == kStyleB) {
-                    const std::string name(text.value.ToChar(), text.value.Strlen());
-                    uint16_t table2 = 0xca, entry = child ? 2 : 1;
-                    if (style == kStyleB) table2 = 0xcb, entry = child ? 0x14 : 0x13;
-                    FormatText format(table2, entry, uint8_t(i));
-                    text.value.Sprintf(format.value.mString.ToChar(), name.c_str());
+                    const std::string name(text.ToChar(), text.Strlen());
+                    uint16_t formats = 0xca, entry = female ? 2 : 1;
+                    if (style == kStyleB) formats = 0xcb, entry = female ? 0x14 : 0x13;
+                    FormatText format(formats, entry, static_cast<uint8_t>(language + 1));
+                    text.Sprintf(format.value.mString.ToChar(), name.c_str());
                 }
-                RawSlot<10, void>(names.Get(), &text.value, 1u, i - 1);
+                names->SetString(&text, kFirstName, static_cast<int32_t>(language));
             }
         }
-        load(RawSlot<22, bool>(description) ? (child ? 0xccu : 0x98u) : 0xecu + child);
+        load(neighbor->IsHuman() ? (female ? 0xccu : 0x98u) : 0xecu + female);
         if (table) {
-            const uint32_t pick = mRandom.RandomUint32Uniform(RawSlot<5, uint32_t>(table.Get(), 0u)) + 1;
-            for (uint32_t i = 1; i != kNameCount + 1; ++i) {
-                rz::cRZStringMember text;
-                RawSlot<7, void>(table.Get(), &text.value, pick, i - 1);
-                RawSlot<10, void>(names.Get(), &text.value, 3u, i - 1);
+            const uint32_t pick = mRandom.RandomUint32Uniform(table->GetStringCount(0)) + 1;
+            for (uint32_t language = 0; language != kLanguageCount; ++language) {
+                cRZString text;
+                table->GetStringInto(&text, pick, static_cast<int32_t>(language));
+                names->SetString(&text, kLastName, static_cast<int32_t>(language));
             }
         }
     } else {
-        for (uint32_t i = 1; i != kNameCount + 1; ++i) {
-            rz::cRZStringMember text;
-            RawSlot<10, void>(names.Get(), &text.value, 3u, uint32_t(uint8_t(i - 1)));
+        for (uint32_t language = 0; language != kLanguageCount; ++language) {
+            cRZString text;
+            names->SetString(&text, kLastName, static_cast<int32_t>(language));
         }
     }
-    RawSlot<21, void>(names.Get());
-    RawSlot<55, void>(sim, 0u);
+    names->Commit();
+    character->SetCatalogResource(nullptr);
     return true;
 }
+
 // ---- the filter slots (lane JM): a filter built on the stack, then the fragments of the bin, or of the slot's type ----
 
-namespace {
-template <class Filter> bool GatherWith(cTSCASSystem *self, void *bin, CASItemVector *out, uint32_t type, Filter &filter)
+bool cTSCASSystem::GatherWith(void *bin, CASItemVector *out, uint32_t type, cITSFragEntryFilter &filter)
 {
-    cITSFragEntryFilter *const face = &filter;
-    return bin ? self->GatherFromBin(out, static_cast<cIGZUnknown *>(bin), face) : self->GatherByType(out, type, face);
+    return bin ? GatherFromBin(out, static_cast<cITSBinInfo *>(bin), &filter) : GatherByType(out, type, &filter);
 }
-} // namespace
 
-// 0x50a0c0 (266 B): cosmetics (type 0x10), custom content as the settings allow.
+// 0x50a0c0 (266 B): custom content as the settings allow.
 bool cTSCASSystem::GetCosmetics(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t styles,
                                 const SkinKey *keyB, const SkinKey *keyA, const SkinKey *keyC, uint32_t parts,
                                 uint32_t flags)
 {
     cTSCosmeticsFragFilter filter(ages, genders, styles, keyB, keyA, keyC, parts, flags);
     filter.mAllowCustom = AllowCustomContent();
-    return GatherWith(this, bin, out, 0x10, filter);
+    return GatherWith(bin, out, kBinCosmetics, filter);
 }
-// 0x509f60 (160 B): archetypes (type 0x20).
+
+// 0x509f60 (160 B).
 bool cTSCASSystem::GetArchetypes(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t styles)
 {
     cTSArchetypesFragFilter filter(ages, genders, styles, 0, 1);
-    return GatherWith(this, bin, out, 0x20, filter);
+    return GatherWith(bin, out, kBinArchetype, filter);
 }
-// 0x50a4f0 (160 B): modifiers (type 0x40).
+
+// 0x50a4f0 (160 B).
 bool cTSCASSystem::GetModifiers(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t styles)
 {
     cTSModifierFragFilter filter(ages, genders, styles, 0, 1);
-    return GatherWith(this, bin, out, 0x40, filter);
+    return GatherWith(bin, out, kBinModifier, filter);
 }
-// 0x50a790 (174 B): skin tones (type 8), custom content as the settings allow.
+
+// 0x50a790 (174 B): custom content as the settings allow.
 bool cTSCASSystem::GetSkinTones(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t styles,
                                 uint32_t flags)
 {
     cTSSkinTonesFragFilter filter(ages, genders, styles, flags, 1);
     filter.mAllowCustom = AllowCustomContent();
-    return GatherWith(this, bin, out, 8, filter);
+    return GatherWith(bin, out, kBinGenetics, filter);
 }
-// 0x50a000 (177 B): body options (type 0x8000), custom content as the settings allow.
+
+// 0x50a000 (177 B): custom content as the settings allow.
 bool cTSCASSystem::GetBodyOptions(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, uint32_t styles,
                                   uint32_t flags)
 {
     cTSBodyOptionsFragFilter filter(ages, genders, styles, flags, 1);
     filter.mAllowCustom = AllowCustomContent();
-    return GatherWith(this, bin, out, 0x8000, filter);
+    return GatherWith(bin, out, kBinGameBodyOptions, filter);
 }
-// 0x50a840 (203 B): skin fragments (type 0x80), custom content as the settings allow.
+
+// 0x50a840 (203 B): custom content as the settings allow.
 bool cTSCASSystem::GetSkinFragments(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                     const SkinKey *keyB, uint32_t styles, uint32_t categories, uint32_t parts,
                                     uint32_t allowedFlags, const SkinKey *keyC)
 {
     cTSBinSkinFragFilter filter(ages, genders, keyA, keyB, styles, categories, parts, allowedFlags, keyC, 1);
     filter.mAllowCustom = AllowCustomContent();
-    return GatherWith(this, bin, out, 0x80, filter);
+    return GatherWith(bin, out, kBinClothing, filter);
 }
-// ---- slots 32 and 34 (lane JN): a stand-in for a part or overlay that does not fit a sim ----
+
 //
-// Both first take the object itself when it fits; else, by the text of its key (0x4fdd30), the keys of the stand-ins found
-// for that text before (slot 32: mNamedKeysA, 34: mNamedKeysB), loaded through the persist system, the first that fits
-// and has the same key; else the skin catalog's (the resource service's) candidates, the one taken remembered under the
+// Both first take the entry itself when it fits; else, by the text of its family (0x4fdd30), the keys of the stand-ins
+// found for that text before (mNamedKeysA for skins, mNamedKeysB for mesh overlays), loaded through the persist system,
+// the first that fits and is of the same family; else the skin catalog's candidates, the one taken remembered under the
 // text. The answer is not counted (a loaded one is released before it is handed back, as the original does).
 
 namespace {
-bool SameKey(const SkinKey *a, const SkinKey *b) { return !KeysDiffer(a, b); }
+constexpr uint8_t kAnySpecies = 0xff, kAnyGender = 0xff;
+
 // 0x4fdd30 (__thiscall on the key, ret 4): the key as text (game code shared by the CAS UI and the genetics).
-void KeyName(const SkinKey *key, GZServiceString *out)
+void KeyName(const cGZPersistResourceKey *key, GZServiceString *out) { SkinKeyToText(key, out); }
+
+// Skins (cITSSkinEntry) and mesh overlays (cITSMeshOverlayEntry) answer the same questions.
+template <class Entry> bool IsForAgesAndGenders(Entry *entry, uint32_t ages, uint32_t genders)
 {
-    OriginalFunction<void(__thiscall *)(const SkinKey *, GZServiceString *), 0x4fdd30>()(key, out);
+    return (ages & entry->GetSkinEntryBase()->GetAge()) && (genders & entry->GetSkinEntryBase()->GetGender());
 }
-// A candidate's own key, remembered: its property set's (slot 3) key (the set's slot 3 into a buffer).
-void Remember(std::set<SkinKey, SkinKeyLess> &known, void *candidate)
+
+// Whether the entry goes with every skin tone, or with `want` (none: any will do).
+template <class Entry> bool SkinToneFits(Entry *entry, const cGZPersistResourceKey *want)
 {
-    uint8_t buffer[16];
-    void *const properties = RawSlot<3, void *>(candidate);
-    known.insert(*RawSlot<3, const SkinKey *>(properties, static_cast<void *>(buffer)));
+    return !want || IsZero(*entry->GetSkinTone()) || IsSameId(*want, *entry->GetSkinTone());
 }
-// Whether a candidate (its property set, slot 3) is flagged 1 (the set's slot 25): taken only when nothing else is.
-bool Flagged(void *candidate) { return (RawSlot<25, uint8_t>(RawSlot<3, void *>(candidate)) & 1) != 0; }
-// A key that is the zero key or `want` (when given): the key asked twice, as the original does.
-template <int Slot> bool KeyFits(void *object, const SkinKey *want)
+template <class Entry> bool HairToneFits(Entry *entry, const cGZPersistResourceKey *want)
 {
-    const SkinKey *const key = RawSlot<Slot, const SkinKey *>(object);
-    const SkinKey *const zero = ZeroKey();
-    return SameKey(key, zero) || SameKey(want, RawSlot<Slot, const SkinKey *>(object));
+    return !want || IsZero(*entry->GetHairTone()) || IsSameId(*want, *entry->GetHairTone());
 }
-// A part bit mask (a short; none means every part) that has a bit of `parts`.
-template <int Slot> bool PartsFit(void *object, uint32_t parts)
+
+// Whether the entry is for every category, or for one of `categories`.
+template <class Entry> bool CategoryFits(Entry *entry, uint32_t categories)
 {
-    return RawSlot<Slot, uint16_t>(object) == 0 || (parts & RawSlot<Slot, uint16_t>(object)) != 0;
+    return entry->GetCategory() == 0 || (categories & entry->GetCategory()) != 0;
+}
+
+// An entry made for one Sim is taken only when nothing else is.
+template <class Entry> bool IsOneSimsOwn(Entry *entry)
+{
+    return (entry->GetSkinEntryBase()->GetFlags() & kOneSimsOwn) != 0;
+}
+
+// The entry's own key, remembered.
+template <class Entry> void Remember(std::set<SkinKey, SkinKeyLess> &known, Entry *entry)
+{
+    const cGZPersistResourceKey key = entry->GetSkinEntryBase()->GetKey();
+    known.insert(*AsSkinKey(&key));
+}
+
+// One of the five hair tones the game names (black to grey).
+bool IsNamedHairTone(const cGZPersistResourceKey &tone)
+{
+    return tone.group == 0 && tone.instance == 0 && tone.resource == 0 && tone.type - 1 <= 4;
 }
 } // namespace
 
-// 0x502e40 (1848 B): a skin part for the body-part bits `parts` (ApplyParts' slot 32), the ages / genders masks and the
-// keys (`keyA` may be none). The part itself fits when its property set has a bit of each mask, its slot 5 key is zero or
-// keyA, its parts (slot 7) are none or have a bit of `parts`, and its slot 6 key is zero or keyB (with `strict`, a slot 6
-// key other than {1..5, 0, 0, 0} also lets it through). Else a stand-in, by the part's own key (slot 4).
+// 0x502e40 (1848 B): a skin for the categories `parts` (ApplyParts asks), the ages / genders masks and the tones
+// (`keyA`, the skin tone, may be none; `keyB` is the hair tone). The skin itself when it fits (with `strict`, a hair tone
+// that is not one of the five the game names also lets it through). Else a stand-in of its family.
 void *cTSCASSystem::FindSkinPart(uint32_t parts, void *part, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                  const SkinKey *keyB, uint32_t strict)
 {
     if (!part || !keyB) return nullptr;
-    if ((ages & RawSlot<19, uint32_t>(RawSlot<3, void *>(part))) && (genders & RawSlot<20, uint32_t>(RawSlot<3, void *>(part))) &&
-        (!keyA || IsZeroKey(RawSlot<5, const SkinKey *>(part)) || SameKey(keyA, RawSlot<5, const SkinKey *>(part))) &&
-        PartsFit<7>(part, parts)) {
-        const SkinKey *const own = RawSlot<6, const SkinKey *>(part);
-        const SkinKey *const zero = ZeroKey();
-        if (SameKey(own, zero) || SameKey(keyB, RawSlot<6, const SkinKey *>(part))) return part;
-        if (uint8_t(strict)) {
-            const SkinKey *const k = RawSlot<6, const SkinKey *>(part);
-            if (k->group || k->instance || k->resource || k->type - 1 > 4) return part;
-        }
+    auto *const skin = static_cast<cITSSkinEntry *>(part);
+    const cGZPersistResourceKey *const skinTone = ResourceKey(keyA);
+    const cGZPersistResourceKey *const hairTone = ResourceKey(keyB);
+    if (IsForAgesAndGenders(skin, ages, genders) && SkinToneFits(skin, skinTone) && CategoryFits(skin, parts)) {
+        if (HairToneFits(skin, hairTone)) return skin;
+        if (static_cast<uint8_t>(strict) && !IsNamedHairTone(*skin->GetHairTone())) return skin;
     }
-    const SkinKey *const key = RawSlot<4, const SkinKey *>(part);
+    const cGZPersistResourceKey *const family = skin->GetFamily();
     GZServiceString name;
-    KeyName(key, &name);
+    KeyName(family, &name);
     std::set<SkinKey, SkinKeyLess> &known = mNamedKeysA[std::string(name.c_str())];
-    if (!known.empty()) { // a part found for this text before, loaded (iid 0xebcf3e20)
-        void *const persist = PersistSystem();
-        CASRef loaded;
-        for (const SkinKey &k : known) {
-            if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&k), kPartIid, loaded.AsPPVoid(), 0u, 0u)) continue;
-            void *const candidate = loaded.Get();
-            if (!(ages & RawSlot<19, uint32_t>(RawSlot<3, void *>(candidate)))) continue;
-            if (!(genders & RawSlot<20, uint32_t>(RawSlot<3, void *>(candidate)))) continue;
-            if (keyA && !KeyFits<5>(candidate, keyA)) continue;
-            if (!KeyFits<6>(candidate, keyB)) continue;
-            if (!PartsFit<7>(candidate, parts)) continue;
-            if (KeysDiffer(key, RawSlot<4, const SkinKey *>(candidate))) continue;
-            return candidate; // released (loaded's destructor) before the name is freed
+    if (!known.empty()) { // a skin found for this text before
+        ifaces::cITSPersistSystem *const persist = Persist();
+        cRZAutoRefCount<cITSSkinEntry> loaded;
+        for (const SkinKey &key : known) {
+            if (!GetSkin(persist, ResourceKey(&key), loaded)) continue;
+            cITSSkinEntry *const candidate = loaded.Get();
+            if (IsForAgesAndGenders(candidate, ages, genders) && SkinToneFits(candidate, skinTone) &&
+                HairToneFits(candidate, hairTone) && CategoryFits(candidate, parts) &&
+                IsSameId(*family, *candidate->GetFamily()))
+                return candidate; // released (loaded's destructor) before the name is freed
         }
     }
-    // The catalog's parts for the masks (as bytes), the keys and the part bits (FindType1).
-    void *const catalog = ResourceService();
-    const uint32_t mask = uint16_t(parts);
+    cITSSkinCatalog *const catalog = Skins();
+    const auto ageBits = static_cast<uint8_t>(ages);
+    const auto genderBits = static_cast<uint8_t>(genders);
+    const auto categories = static_cast<uint16_t>(parts);
     SkinPtrVector candidates;
-    RawSlot<11, void>(catalog, &candidates, uint32_t(uint8_t(ages)), uint32_t(uint8_t(genders)), keyA, keyB, 1u, 1u, mask, 0u);
+    catalog->FindType1(&candidates, ageBits, genderBits, keyA, keyB, kSpeciesHuman, kPartHair, categories, nullptr);
     if (!candidates.empty()) {
-        // One with the part's own key: the first not flagged, else the last; remembered.
-        void *same = nullptr;
-        for (void *candidate : candidates) {
-            if (KeysDiffer(RawSlot<4, const SkinKey *>(candidate), key)) continue;
+        // One of the skin's own family: the first not made for one Sim, else the last; remembered.
+        cITSSkinEntry *same = nullptr;
+        for (void *const found : candidates) {
+            auto *const candidate = static_cast<cITSSkinEntry *>(found);
+            if (!IsSameId(*candidate->GetFamily(), *family)) continue;
             same = candidate;
-            if (!Flagged(candidate)) break;
+            if (!IsOneSimsOwn(candidate)) break;
         }
         if (same) {
             Remember(known, same);
             return same;
         }
-        // Else one not flagged whose slot 6 key is keyB, or the last one not flagged.
-        void *loose = nullptr;
-        for (void *candidate : candidates) {
-            if (Flagged(candidate)) continue;
-            loose = candidate;
-            if (SameKey(RawSlot<6, const SkinKey *>(candidate), keyB)) return candidate;
+        // Else one not made for one Sim of the hair tone asked for, or the last such one of any.
+        cITSSkinEntry *other = nullptr;
+        for (void *const found : candidates) {
+            auto *const candidate = static_cast<cITSSkinEntry *>(found);
+            if (IsOneSimsOwn(candidate)) continue;
+            other = candidate;
+            if (IsSameId(*candidate->GetHairTone(), *hairTone)) return candidate;
         }
-        if (loose) return loose;
+        if (other) return other;
     }
-    // Else, for each type the catalog has for the masks (FindType3; genders as a byte), its parts by the type's key: one with
-    // the part's own key (remembered), or the last one not flagged.
-    SkinPtrVector types;
-    RawSlot<17, void>(catalog, &types, ages, uint32_t(uint8_t(genders)), 0xffu, 0xffffffffu, 0u);
-    void *loose = nullptr;
-    for (void *type : types) {
-        RawSlot<11, void>(catalog, &candidates, uint32_t(uint8_t(ages)), uint32_t(uint8_t(genders)), keyA,
-                    RawSlot<4, const SkinKey *>(type), 1u, 1u, mask, 0u);
-        for (void *candidate : candidates) {
-            if (SameKey(RawSlot<4, const SkinKey *>(candidate), key)) {
+    // Else, for each hair tone the catalog has for the masks, its skins of that tone: one of the skin's own family
+    // (remembered), or the last one not made for one Sim.
+    SkinPtrVector tones;
+    catalog->FindType3(&tones, ageBits, genderBits, kAnySpecies, kAnySkinFlags, nullptr);
+    cITSSkinEntry *other = nullptr;
+    for (void *const tone : tones) {
+        catalog->FindType1(&candidates, ageBits, genderBits, keyA,
+                           AsSkinKey(static_cast<cITSHairToneEntry *>(tone)->GetFamily()), kSpeciesHuman, kPartHair,
+                           categories, nullptr);
+        for (void *const found : candidates) {
+            auto *const candidate = static_cast<cITSSkinEntry *>(found);
+            if (IsSameId(*candidate->GetFamily(), *family)) {
                 Remember(known, candidate);
                 return candidate;
             }
-            if (!Flagged(candidate)) loose = candidate;
+            if (!IsOneSimsOwn(candidate)) other = candidate;
         }
     }
-    return loose;
+    return other;
 }
 
-// 0x503580 (1069 B): a mesh overlay for the part bits `parts`, the ages / genders masks and the keys (either may be none):
-// the overlay itself when its property set has a bit of each mask, its slot 7 / 8 keys are zero or the keys, and its parts
-// (slot 10) are none or have a bit of `parts`; else a stand-in by its own key (slot 5): one found before (iid 0x0c1fe23e),
-// or the catalog's first not flagged (else its last; FindType5), remembered.
+// 0x503580 (1069 B): a mesh overlay for the categories `parts`, the ages / genders masks and the tones (`keyA` skin,
+// `keyB` hair; either may be none): the overlay itself when it fits, else a stand-in of its family: one found before, or
+// the catalog's first not made for one Sim (else its last), remembered.
 void *cTSCASSystem::FindMeshOverlay(uint32_t parts, void *overlay, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                     const SkinKey *keyB)
 {
     if (!overlay) return nullptr;
-    if ((ages & RawSlot<19, uint32_t>(RawSlot<3, void *>(overlay))) && (genders & RawSlot<20, uint32_t>(RawSlot<3, void *>(overlay))) &&
-        (!keyA || IsZeroKey(RawSlot<7, const SkinKey *>(overlay)) || SameKey(keyA, RawSlot<7, const SkinKey *>(overlay))) &&
-        (!keyB || IsZeroKey(RawSlot<8, const SkinKey *>(overlay)) || SameKey(keyB, RawSlot<8, const SkinKey *>(overlay))) &&
-        PartsFit<10>(overlay, parts))
-        return overlay;
-    const SkinKey *const key = RawSlot<5, const SkinKey *>(overlay);
+    auto *const mesh = static_cast<cITSMeshOverlayEntry *>(overlay);
+    const auto fits = [&](cITSMeshOverlayEntry *entry) {
+        return IsForAgesAndGenders(entry, ages, genders) && SkinToneFits(entry, ResourceKey(keyA)) &&
+               HairToneFits(entry, ResourceKey(keyB)) && CategoryFits(entry, parts);
+    };
+    if (fits(mesh)) return mesh;
+    const cGZPersistResourceKey *const family = mesh->GetFamily();
     GZServiceString name;
-    KeyName(key, &name);
+    KeyName(family, &name);
     std::set<SkinKey, SkinKeyLess> &known = mNamedKeysB[std::string(name.c_str())];
     if (!known.empty()) {
-        void *const persist = PersistSystem();
-        CASRef loaded;
-        for (const SkinKey &k : known) {
-            if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&k), kMeshIid, loaded.AsPPVoid(), 0u, 0u)) continue;
-            void *const candidate = loaded.Get();
-            if (!(ages & RawSlot<19, uint32_t>(RawSlot<3, void *>(candidate)))) continue;
-            if (!(genders & RawSlot<20, uint32_t>(RawSlot<3, void *>(candidate)))) continue;
-            if (keyA && !KeyFits<7>(candidate, keyA)) continue;
-            if (keyB && !KeyFits<8>(candidate, keyB)) continue;
-            if (!PartsFit<10>(candidate, parts)) continue;
-            if (KeysDiffer(key, RawSlot<5, const SkinKey *>(candidate))) continue;
-            return candidate;
+        ifaces::cITSPersistSystem *const persist = Persist();
+        cRZAutoRefCount<cITSMeshOverlayEntry> loaded;
+        for (const SkinKey &key : known) {
+            if (!GetResource(persist, ResourceKey(&key), cITSMeshOverlayEntry::kInterfaceId, loaded)) continue;
+            if (fits(loaded.Get()) && IsSameId(*family, *loaded->GetFamily())) return loaded.Get();
         }
     }
-    void *const catalog = ResourceService();
     SkinPtrVector candidates;
-    RawSlot<22, void>(catalog, &candidates, ages, genders, 1u, keyA, keyB, key, 0x20u, parts);
+    Skins()->FindType5(&candidates, static_cast<uint8_t>(ages), static_cast<uint8_t>(genders), kSpeciesHuman, keyA, keyB,
+                       AsSkinKey(family), kPartAccessory, static_cast<uint16_t>(parts));
     if (candidates.empty()) return nullptr;
-    void *taken = nullptr;
-    for (void *candidate : candidates) {
-        taken = candidate;
-        if (!Flagged(candidate)) break;
+    cITSMeshOverlayEntry *taken = nullptr;
+    for (void *const candidate : candidates) {
+        taken = static_cast<cITSMeshOverlayEntry *>(candidate);
+        if (!IsOneSimsOwn(taken)) break;
     }
     Remember(known, taken);
     return taken;
 }
-// 0x505fb0 (1890 B). The sim's mesh-overlay keys (kind 0x20) for a body-part bit are rewritten (its slot 82(0x20, bit), then
-// slot 72(0x20, bit, &keys)) with those of its current keys (slot 42(0x20, bit)) whose mesh loads and whose slot 6 differs:
-// - a zero `key`: from `excludeId`; every part bit but 0xc80 when `parts` is 13, else the bit 1 << parts; false.
-// - another: from the mesh `key` names (iid 0x0c1fe23e), and only when that mesh is of type 8 (its slot 4; else, or not
-//   loaded, false). The overlay FindMeshOverlay (slot 34, through the vtable) finds for the bit, the mesh and the sim's
-//   ages / genders / keys (slots 22, 23, 28, 29) is added (its slot 3's slot 3 key) and the keys are stored only when it
-//   finds one. True.
+
+// 0x505fb0 (1890 B). The accessories the outfit has for a category (`parts`, its index; 13: each but the skipped ones) are
+// rewritten with those whose mesh overlay loads and is of another bin:
+// - a zero `key`: than `excludeId`; false.
+// - another: than the mesh overlay `key` names, and only when that is an accessory (else, or not loaded, false). The overlay
+//   FindMeshOverlay finds for the category and the outfit is added, and the accessories are stored only when it finds one.
+//   True.
 bool cTSCASSystem::ApplyMeshOverlay(void *sim, const SkinKey *key, uint32_t parts, uint32_t excludeId)
 {
     if (!sim) return false;
+    auto *const outfit = static_cast<cITSSimOutfitData *>(sim);
     if (key->type == 0 && key->group == 0 && key->instance == 0 && key->resource == 0) {
-        const auto rewrite = [&](uint32_t bit) {
-            OverlayKeys kept;
-            KeepOverlays(sim, bit, kept, [&](void *mesh) { return RawSlot<6>(mesh) != excludeId; });
-            StoreOverlays(sim, bit, &kept);
+        const auto rewrite = [&](uint32_t category) {
+            ResourceKeyVector kept;
+            KeepAccessories(outfit, category, kept, [&](cITSMeshOverlayEntry *worn) { return worn->GetBin() != excludeId; });
+            StoreAccessories(outfit, category, kept);
         };
-        if (parts == kAllParts) {
-            for (uint32_t i = 0; i < kAllParts; ++i)
-                if (!((1u << i) & kSkippedParts)) rewrite(1u << i);
+        if (parts == kEveryCategory) {
+            for (uint32_t i = 0; i < kOutfitCategoryCount; ++i)
+                if (!((1u << i) & kSkippedCategories)) rewrite(1u << i);
         } else {
             rewrite(1u << (parts & 31));
         }
         return false;
     }
-    CASRef mesh;
-    const uint8_t loaded = As<ifaces::cITSPersistSystem>(PersistSystem())->GetResource(reinterpret_cast<const Key16 *>(key), kMeshIid, mesh.AsPPVoid(), 0u, 0u);
-    if (!loaded) return false;
-    const uint8_t result = loaded & uint8_t(RawSlot<4>(mesh.Get()) == kMeshOverlayType);
-    if (!result) return false;
-    const auto rewrite = [&](uint32_t bit) {
-        OverlayKeys kept;
-        KeepOverlays(sim, bit, kept, [&](void *other) {
-            const uint32_t otherId = RawSlot<6>(other);
-            return otherId != RawSlot<6>(mesh.Get());
+    cRZAutoRefCount<cITSMeshOverlayEntry> overlay;
+    if (!GetResource(Persist(), ResourceKey(key), cITSMeshOverlayEntry::kInterfaceId, overlay)) return false;
+    if (overlay->GetSubtype() != kAccessorySubtype) return false;
+    const auto rewrite = [&](uint32_t category) {
+        ResourceKeyVector kept;
+        KeepAccessories(outfit, category, kept, [&](cITSMeshOverlayEntry *worn) {
+            const uint32_t bin = worn->GetBin();
+            return bin != overlay->GetBin();
         });
-        // The arguments in the original's order of evaluation (last first).
-        const SkinKey *const keyB = RawSlot<29, const SkinKey *>(sim);
-        const SkinKey *const keyA = RawSlot<28, const SkinKey *>(sim);
-        const uint32_t genders = RawSlot<23>(sim);
-        const uint32_t ages = RawSlot<22>(sim);
-        if (void *const found = FindMeshOverlay(bit, mesh.Get(), ages, genders, keyA, keyB)) {
-            SkinKey scratch;
-            kept.push_back(*RawSlot<3, const SkinKey *>(RawSlot<3, void *>(found), &scratch));
-            StoreOverlays(sim, bit, &kept);
-        }
+        const SkinKey *const hairTone = AsSkinKey(outfit->GetHairTone());
+        const SkinKey *const skinTone = AsSkinKey(outfit->GetSkinTone());
+        const uint32_t genders = outfit->GetGenders();
+        const uint32_t ages = outfit->GetAges();
+        auto *const found = static_cast<cITSMeshOverlayEntry *>(
+            FindMeshOverlay(category, overlay.Get(), ages, genders, skinTone, hairTone));
+        if (!found) return;
+        kept.push_back(found->GetSkinEntryBase()->GetKey());
+        StoreAccessories(outfit, category, kept);
     };
-    if (parts == kAllParts) {
-        for (uint32_t i = 0; mesh && i < kAllParts; ++i)
-            if (!((1u << i) & kSkippedParts)) rewrite(1u << i);
+    if (parts == kEveryCategory) {
+        for (uint32_t i = 0; overlay && i < kOutfitCategoryCount; ++i)
+            if (!((1u << i) & kSkippedCategories)) rewrite(1u << i);
     } else {
         rewrite(1u << (parts & 31));
     }
-    return result != 0;
+    return true;
 }
-// 0x501f80 (__cdecl, 404 B; slots 36 and 38): the first part of `model` (its slot 93's range) whose name list (the part's
-// slot 50, walked by its slot 42's cursor) holds `name` (without case): the part and the list handed out counted. Both
-// are nulled first; nothing is done without a model or a name.
-void __cdecl FindNamedPart(void *model, const char *name, void **part, void **names)
+
+// 0x501f80 (__cdecl, 404 B; ShowFace and FindFaceOverlay). Nothing is done without a model or a name.
+void __cdecl FindNamedPart(cIShapeRefNode *model, const char *name, cIShape **shape, cIGeometryNode **mesh)
 {
     if (!model || !name) return;
-    *part = nullptr;
-    *names = nullptr;
-    PartRange range;
-    RawSlot<93, void>(model, &range);
-    for (void *const *it = range.begin; it != range.end; ++it) {
-        void *const candidate = *it;
-        void *const list = RawSlot<50, void *>(candidate);
-        if (!list) continue;
-        NameCursor cursor;
-        RawSlot<42, void>(list, &cursor);
-        while (!RawSlot<4, bool>(cursor.cursor.Get(), cursor.end.Get())) {
-            if (_stricmp(RawSlot<5, const char *>(cursor.cursor.Get()), name) == 0) {
-                *part = candidate;
-                RawSlot<1, void>(candidate);
-                *names = list;
-                RawSlot<1, void>(list);
-                return;
-            }
-            RawSlot<6, void>(cursor.cursor.Get());
+    *shape = nullptr;
+    *mesh = nullptr;
+    const nGZSceneGraph::cShapeRange shapes = model->GetShapes();
+    for (cIShape **it = shapes.mFirst; it != shapes.mEnd; ++it) {
+        cIShape *const candidate = *it;
+        auto *const geometry = static_cast<cIGeometryNode *>(candidate->FirstPartObject2());
+        if (!geometry) continue;
+        for (SubsetNames subsets(geometry); !subsets.AtEnd(); subsets.Next()) {
+            if (_stricmp(subsets.Get(), name) != 0) continue;
+            *shape = candidate;
+            candidate->AddRef();
+            *mesh = geometry;
+            geometry->AddRef();
+            return;
         }
     }
 }
 
-// 0x501730 (1515 B): a sim's face shown in CAS. The UI gets the sim's kind (its slot 24, to the UI's slot 71). The sim's
-// part keys (its slot 42(2, slot 41)) are loaded in turn (persist slot 5, kPartIid) until one's mesh (the part's slot 10
-// key, iid 0xe519c92c; again with the part's group in the key when that fails) is ready (its slot 52) and its model
-// (0xaeba70) has a "face" part (FindNamedPart): the mesh's key (slot 62 / 8 / 3) as "%d:%d:%d:" text. The face's
-// entries (its slot 54 cursor) give the id of the first one named "face" (the name tables' slot 33). With `show`, a
-// kind-1 sim's thumbnail (key {0xcccef852, group, 2, then 1, 0}, iid 0xaccef84c) goes to the UI with the text (slot 5),
-// another sim to slot 29. With a face and an id: for a kind-1 sim its two keys (slots 28 / 29, unless zero) go to the UI's
-// slots 54 / 74, the id to slot 28(id, 1) and with `show` the text to slot 48; another sim to slot 29 (without `show`)
-// and slot 28(id, 0). Whether the id was shown.
+namespace {
+// The model of a face skin: its mesh and the node with its shapes (none when the skin or the mesh does not load).
+struct FaceModel {
+    cRZAutoRefCount<cITSSkinEntry> skin;
+    cRZAutoRefCount<cIResourceNode> mesh;
+    cRZAutoRefCount<cIShapeRefNode> shapes;
+
+    FaceModel(ifaces::cITSPersistSystem *persist, const cGZPersistResourceKey &key)
+    {
+        if (!GetSkin(persist, &key, skin)) return;
+        LoadSkinMesh(persist, skin.Get(), key.group, mesh);
+        if (mesh && mesh->HasChildren()) shapes.Assign(ShapesOf(mesh.Get()));
+    }
+};
+} // namespace
+
+// 0x501730 (1515 B): an outfit's face shown in CAS. The body part system gets the outfit's species. The first face skin of
+// the active category whose model has a "face" gives the name of the mesh (its key as "%d:%d:%d:" text) and the material of
+// the face. With `show`, the body part system gets a human's stored face data under that name, or all of a pet's look; it
+// then applies the material (a human's after the tones, and with `show` the mesh's name as a morph). Whether the face has a
+// material.
 bool cTSCASSystem::ShowFace(void *sim, uint32_t show)
 {
     if (!sim) return false;
-    void *const ids = RawSlot<5, void *>(NameIdTables());
-    void *const persist = PersistSystem();
-    void *const ui = CASUIService();
-    RawSlot<71, void>(ui, RawSlot<24>(sim));
-    const uint32_t listArg = RawSlot<41>(sim);
-    const SkinKeyList *const keys = RawSlot<42, const SkinKeyList *>(sim, 2u, listArg);
-    if (!keys || keys->begin == keys->end) return false;
+    auto *const outfit = static_cast<cITSSimOutfitData *>(sim);
+    nGZSceneGraph::cIMaterialManager *const materials = GetCachedSceneGraphSystem()->GetMaterialManager();
+    ifaces::cITSPersistSystem *const persist = Persist();
+    cITSCASBodyPartSystem *const bodyParts = BodyParts();
+    bodyParts->SetAge(outfit->GetSpecies());
+    const ResourceKeyVector *const skins = outfit->FindPartKeys(kPartFace, outfit->GetActiveCategory());
+    if (!skins || skins->empty()) return false;
     const bool showing = (show & 0xff) != 0;
-    bool found = false;
-    rz::cRZStringMember text;
-    CASRef face;
+    cRZString meshName;
+    cRZAutoRefCount<cIShape> face;
     uint32_t group = 0;
-    for (const SkinKey *key = keys->begin; key != keys->end && !found; ++key) {
-        CASRef part;
-        if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(key), kPartIid, part.AsPPVoid(), 0u, 0u)) continue;
-        group = key->group;
-        SkinKey meshKey;
-        RawSlot<10, void>(part.Get(), &meshKey);
-        CASRef mesh;
-        if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&meshKey), kFaceMeshIid, mesh.AsPPVoid(), 0u, 0u)) {
-            SkinKey grouped = meshKey;
-            grouped.group = group;
-            As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&grouped), kFaceMeshIid, mesh.AsPPVoid(), 0u, 0u);
-        }
-        if (!mesh || !RawSlot<52, bool>(mesh.Get())) continue;
-        const CASRef model(ModelOf(mesh.Get()));
-        if (!model) continue;
-        CASRef names;
-        FindNamedPart(model.Get(), kFaceName, face.AsPPVoid(), names.AsPPVoid());
-        if (names) {
-            found = true;
-            SkinKey meshId;
-            RawSlot<3, void>(RawSlot<8, void *>(RawSlot<62, void *>(mesh.Get())), &meshId);
-            text.value.Sprintf("%d:%d:%d:", meshId.type, meshId.group, meshId.instance);
-        }
+    for (const cGZPersistResourceKey &key : *skins) {
+        const FaceModel model(persist, key);
+        cRZAutoRefCount<cIGeometryNode> geometry;
+        FindNamedPart(model.shapes.Get(), kFaceName, face.AsOut(), geometry.AsOut());
+        if (!face) continue;
+        group = key.group;
+        const cGZPersistResourceKey mesh = model.mesh->GetResource()->GetPersistResource()->GetKey();
+        meshName.Sprintf("%d:%d:%d:", mesh.type, mesh.group, mesh.instance);
+        break;
     }
     if (!face) return false;
-    bool shown = false;
-    NameCursor cursor;
-    RawSlot<54, void>(face.Get(), &cursor, 0u);
-    uint32_t id = 0;
-    if (!RawSlot<4, bool>(cursor.cursor.Get(), cursor.end.Get()) && found) {
-        while (!id) {
-            NameEntry entry;
-            RawSlot<5, void>(cursor.cursor.Get(), &entry);
-            if (_stricmp(entry.name, kFaceName) == 0) {
-                uint8_t scratch[0x14];
-                id = *RawSlot<33, const uint32_t *>(ids, scratch, entry.id);
-            }
-            RawSlot<6, void>(cursor.cursor.Get());
-            if (RawSlot<4, bool>(cursor.cursor.Get(), cursor.end.Get())) break;
-        }
+    const char *material = nullptr;
+    SubsetBindings bindings(face.Get());
+    for (; !bindings.AtEnd() && !material; bindings.Next()) {
+        const nGZSceneGraph::cSubsetBinding binding = bindings.Get();
+        if (_stricmp(binding.mName, kFaceName) == 0)
+            material = materials->GetInfo(static_cast<int32_t>(binding.mMaterial)).name;
     }
+    const auto isHuman = [outfit] { return outfit->GetSpecies() == kSpeciesHuman; };
     if (showing) {
-        if (RawSlot<24>(sim) == 1) {
-            const SkinKey small{kThumbnailType, group, 1, 0};
-            const SkinKey large{kThumbnailType, group, 2, 0};
-            CASRef thumbnail;
-            bool loaded = As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&large), kThumbnailIid, thumbnail.AsPPVoid(), 0u, 0u);
-            if (!loaded) loaded = As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&small), kThumbnailIid, thumbnail.AsPPVoid(), 0u, 0u);
-            if (loaded) RawSlot<5, void>(ui, thumbnail.Get(), text.value.ToChar());
+        if (isHuman()) {
+            for (const uint32_t instance : {2u, 1u}) {
+                const cGZPersistResourceKey dataKey{kFaceDataType, group, instance, 0};
+                CASRef data;
+                if (!GetResource(persist, &dataKey, kFaceDataIid, data)) continue;
+                bodyParts->ImportPartData(data.Get(), meshName.ToChar());
+                break;
+            }
         } else {
-            RawSlot<29, void>(ui, sim, 1u, 1u, 1u, 1u, 1u, 1u);
+            bodyParts->CopyFrom(outfit, true, true, true, true, true, true);
         }
     }
-    if (found && id) {
-        if (RawSlot<24>(sim) == 1) {
-            const SkinKey first = *RawSlot<28, const SkinKey *>(sim);
-            const SkinKey second = *RawSlot<29, const SkinKey *>(sim);
-            if (KeysDiffer(&first, ZeroKey())) RawSlot<54, void>(ui, &first);
-            if (KeysDiffer(&second, ZeroKey())) RawSlot<74, void>(ui, &second);
-            RawSlot<28, void>(ui, id, 1u);
-            if (showing) RawSlot<48, void>(ui, text.value.ToChar(), 1.0f, 1u);
-        } else {
-            if (!showing) RawSlot<29, void>(ui, sim, 1u, 1u, 0u, 0u, 1u, 1u);
-            RawSlot<28, void>(ui, id, 0u);
-        }
-        shown = true;
+    if (!material) return false;
+    if (isHuman()) {
+        const cGZPersistResourceKey skinTone = *outfit->GetSkinTone();
+        const cGZPersistResourceKey hairTone = *outfit->GetHairTone();
+        if (!IsZero(skinTone)) bodyParts->StoreBlockB8(&skinTone);
+        if (!IsZero(hairTone)) bodyParts->StoreBlockC8(&hairTone);
+        bodyParts->ApplyOutfitProperties(material, true);
+        if (showing) bodyParts->AddMorph(meshName.ToChar(), 1.0f, true);
+    } else {
+        if (!showing) bodyParts->CopyFrom(outfit, true, true, false, false, true, true);
+        bodyParts->ApplyOutfitProperties(material, false);
     }
-    return shown;
+    return true;
 }
-// 0x504230 (1756 B; `this` unused). Flags without bit 1: when non-zero, the sim's slot 42 is asked for each kind (1, 4, 0x10,
-// 8, 0x20) and each of the 13 body-part bits, and the answer is false. With bit 1: the sim's part keys (slot 42(2, slot 41))
-// are loaded in turn as in ShowFace (part, mesh by the part's slot 10 key, again with the part key's group) until a ready
-// mesh's model has a "face" part whose slot 53("face") gives an id (none: false). The name tables' slot 33 entry for that
-// id (slot 19 first) holds the face's properties; the resource service's slot 20 lists the overlays (uncounted; the block
-// only is freed) for the sim's ages, genders, kind and keys (slots 22, 23, 24, 28, 29; asked last first), 0 and 0xffff. For each of the properties' "cafOverlay<i>",
-// i below atoi("cafNumOverlays") (no such entry: false): its text before the first comma read as a GUID, and the first
-// overlay whose texture face (iid 0x2c1fd89d, else its mesh face 0x0c1fe23e) has that GUID (slot 5) and whose slot 3
-// answers true to slot 18 makes the answer true.
+
+namespace {
+// Whether the overlay is of the family and custom content.
+template <class Overlay> bool IsCustomOverlay(Overlay *overlay, const cGZPersistResourceKey &family)
+{
+    return IsSameId(*overlay->GetFamily(), family) && overlay->GetSkinEntryBase()->IsCustomContent();
+}
+} // namespace
+
+// 0x504230 (1756 B; `this` unused). Flags without bit 1: when non-zero, the outfit's parts of every category are asked for,
+// and the answer is false. With bit 1: the material of the "face" of the outfit's first face skin that has one (none:
+// false) names the overlays the face wears ("cafOverlay<i>", i below "cafNumOverlays": a family's GUID before a comma).
+// Whether one of them is custom content among the overlays the skin catalog has for the outfit.
 bool cTSCASSystem::FindFaceOverlay(void *sim, uint32_t flags)
 {
     if (!sim) return false;
-    void *const persist = PersistSystem();
-    const bool checkFace = (flags & kFaceOverlayCheck) != 0;
-    if (!checkFace && flags) {
-        for (uint32_t kind : kOverlayKinds)
-            for (uint32_t bit = 0; bit < kAllParts; ++bit) RawSlot<42, void>(sim, kind, 1u << bit);
-    }
-    if (!checkFace) return false;
-    const uint32_t listArg = RawSlot<41>(sim);
-    const SkinKeyList *const keys = RawSlot<42, const SkinKeyList *>(sim, 2u, listArg);
-    if (!keys || keys->begin == keys->end) return false;
-    uint32_t faceId = 0;
-    for (const SkinKey *key = keys->begin; !faceId; ++key) {
-        if (key == keys->end) return false;
-        CASRef part;
-        if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(key), kPartIid, part.AsPPVoid(), 0u, 0u)) continue;
-        const uint32_t group = key->group;
-        SkinKey meshKey;
-        RawSlot<10, void>(part.Get(), &meshKey);
-        CASRef mesh;
-        if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&meshKey), kFaceMeshIid, mesh.AsPPVoid(), 0u, 0u)) {
-            SkinKey grouped = meshKey;
-            grouped.group = group;
-            As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&grouped), kFaceMeshIid, mesh.AsPPVoid(), 0u, 0u);
+    auto *const outfit = static_cast<cITSSimOutfitData *>(sim);
+    ifaces::cITSPersistSystem *const persist = Persist();
+    if (!(flags & kFaceOverlayCheck)) {
+        if (flags) {
+            for (const uint32_t part : kPreloadedParts)
+                for (uint32_t i = 0; i < kOutfitCategoryCount; ++i) outfit->FindPartKeys(part, 1u << i);
         }
-        if (!mesh || !RawSlot<52, bool>(mesh.Get())) continue;
-        const CASRef model(ModelOf(mesh.Get()));
-        if (!model) continue;
-        CASRef face;
-        CASRef names;
-        FindNamedPart(model.Get(), kFaceName, face.AsPPVoid(), names.AsPPVoid());
-        if (face) faceId = RawSlot<53>(face.Get(), kFaceName);
+        return false;
     }
-    void *const tables = RawSlot<5, void *>(NameIdTables());
-    NameIdEntry entry;
-    RawSlot<33, void>(tables, &entry, RawSlot<19>(tables, faceId));
-    void *const resources = ResourceService();
-    std::vector<cIGZUnknown *, GZServiceAllocator<cIGZUnknown *>> overlays; // not counted
-    // The arguments in the original's order of evaluation (last first).
-    const SkinKey *const keyB = RawSlot<29, const SkinKey *>(sim);
-    const SkinKey *const keyA = RawSlot<28, const SkinKey *>(sim);
-    const uint32_t kind = RawSlot<24>(sim);
-    const uint32_t genders = RawSlot<23>(sim);
-    const uint32_t ages = RawSlot<22>(sim);
-    RawSlot<20, void>(resources, &overlays, ages, genders, kind, keyA, keyB, 0u, kOverlayAnyIndex);
-    const char *const countText = RawSlot<24, const char *>(entry.properties, kOverlayCountName);
+    const ResourceKeyVector *const skins = outfit->FindPartKeys(kPartFace, outfit->GetActiveCategory());
+    if (!skins || skins->empty()) return false;
+    const char *materialName = nullptr;
+    for (const cGZPersistResourceKey &key : *skins) {
+        const FaceModel model(persist, key);
+        cRZAutoRefCount<cIShape> face;
+        cRZAutoRefCount<cIGeometryNode> geometry;
+        FindNamedPart(model.shapes.Get(), kFaceName, face.AsOut(), geometry.AsOut());
+        if (face) materialName = face->MaterialNameOf(kFaceName);
+        if (materialName) break;
+    }
+    if (!materialName) return false;
+    nGZSceneGraph::cIMaterialManager *const materials = GetCachedSceneGraphSystem()->GetMaterialManager();
+    const nGZSceneGraph::MaterialInfo info = materials->GetInfo(static_cast<int32_t>(materials->FindOrLoad(materialName)));
+    auto *const material = static_cast<nGZSceneGraph::cIMaterialDefinition *>(info.material);
+    cITSSkinCatalog *const catalog = Skins();
+    SkinPtrVector overlays; // not counted
+    const SkinKey *const hairTone = AsSkinKey(outfit->GetHairTone());
+    const SkinKey *const skinTone = AsSkinKey(outfit->GetSkinTone());
+    const uint32_t species = outfit->GetSpecies();
+    const uint32_t genders = outfit->GetGenders();
+    const uint32_t ages = outfit->GetAges();
+    catalog->FindOverlayProps(&overlays, static_cast<uint8_t>(ages), static_cast<uint8_t>(genders),
+                              static_cast<uint8_t>(species), skinTone, hairTone, nullptr, kAnyCategory);
+    const char *const countText = material->FindPropertyNoCase(kOverlayCountName);
     if (!countText) return false;
     const int32_t count = std::atoi(countText);
     for (int32_t i = 0; i < count; ++i) {
-        rz::cRZStringMember name;
-        name.value.Sprintf("%s%d", kOverlayName, i);
-        const char *const value = RawSlot<24, const char *>(entry.properties, name.value.ToChar());
+        cRZString name;
+        name.Sprintf("%s%d", kOverlayName, i);
+        const char *const value = material->FindPropertyNoCase(name.ToChar());
         if (!value) continue;
-        TextString text(value);
-        RawString guidText;
-        reinterpret_cast<cRZIniStringHelpers *>(&text.value)->SplitOff(&guidText.value, ",");
-        uint32_t guid[4];
-        hexparse::ParseGuidText(guid, guidText.value.ToChar());
-        for (cIGZUnknown *const overlay : overlays) {
-            CASRef texture;
-            CASRef meshFace;
-            void *matched = nullptr;
-            if (RawSlot<0, bool>(overlay, kTextureOverlayIid, texture.AsPPVoid())) {
-                if (std::memcmp(RawSlot<5, const void *>(texture.Get()), guid, sizeof(guid)) == 0) matched = texture.Get();
-            } else if (RawSlot<0, bool>(overlay, kMeshIid, meshFace.AsPPVoid())) {
-                if (std::memcmp(RawSlot<5, const void *>(meshFace.Get()), guid, sizeof(guid)) == 0) matched = meshFace.Get();
+        cRZString text(value);
+        RawString familyText;
+        reinterpret_cast<cRZIniStringHelpers *>(&text)->SplitOff(&familyText.value, ",");
+        cGZPersistResourceKey family;
+        hexparse::ParseGuidText(&family, familyText.value.ToChar());
+        for (void *const entry : overlays) {
+            auto *const overlay = static_cast<cITSSkinEntryBase *>(entry);
+            cRZAutoRefCount<cITSTextureOverlayEntry> texture;
+            cRZAutoRefCount<cITSMeshOverlayEntry> mesh;
+            if (overlay->QueryInterface(cITSTextureOverlayEntry::kInterfaceId, texture.AsPPVoid())) {
+                if (IsCustomOverlay(texture.Get(), family)) return true;
+            } else if (overlay->QueryInterface(cITSMeshOverlayEntry::kInterfaceId, mesh.AsPPVoid())) {
+                if (IsCustomOverlay(mesh.Get(), family)) return true;
             }
-            if (matched && RawSlot<18, bool>(RawSlot<3, void *>(matched))) return true;
         }
     }
     return false;
 }
-// 0x5028d0 (813 B): the object definition (the app's slot 24, its slot 14(id)) names a group (its slot 67's slot 11); the
-// persist system lists the outfit keys of that group (slot 36, type 0xac598eac) and loads each (slot 5, iid 0xac598ea8).
-// Those whose ages (slot 22) and genders (slot 23) are zero or meet the masks are kept; with two or more, a generator
-// seeded with `seed` picks one, else the only one (or none). The pointer comes back uncounted: the kept references are
-// all dropped before the return.
+
+// 0x5028d0 (813 B): the outfits stored in the file of an object definition that are for one of the ages and genders (or for
+// all); with two or more, a generator seeded with `seed` picks one, else the only one (or none). The pointer comes back
+// uncounted: the kept references are all dropped before the return.
 void *cTSCASSystem::PickRandomOutfit(uint32_t definitionId, uint32_t seed, uint32_t ages, uint32_t genders)
 {
-    void *const persist = PersistSystem();
-    void *const definitions = RawSlot<24, void *>(GetCachedSingleton());
-    std::vector<CASRef> kept;
-    CASRef outfit;
-    if (void *const definition = RawSlot<14, void *>(definitions, definitionId)) {
-        const uint32_t group = RawSlot<11>(RawSlot<67, void *>(definition));
-        std::vector<SkinKey, GZServiceAllocator<SkinKey>> keys;
-        As<ifaces::cITSPersistSystem>(persist)->ListKeys(&keys, group, kOutfitResourceType);
-        for (const SkinKey &key : keys) {
-            if (!As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(&key), kOutfitIid, outfit.AsPPVoid(), 0u, 0u)) continue;
-            void *const loaded = outfit.Get();
-            const bool agesMatch = RawSlot<22>(loaded) == 0 || (ages & RawSlot<22>(loaded)) != 0;
-            if (agesMatch && (RawSlot<23>(loaded) == 0 || (genders & RawSlot<23>(loaded)) != 0)) kept.push_back(outfit);
+    ifaces::cITSPersistSystem *const persist = Persist();
+    ifaces::GscObjectDefTable *const definitions = TSGlobals()->GetObjectDefTable();
+    std::vector<cRZAutoRefCount<cITSSimOutfitData>> kept;
+    cRZAutoRefCount<cITSSimOutfitData> outfit;
+    if (auto *const definition = static_cast<cITSObjectSelector *>(definitions->FindRecord(definitionId))) {
+        const uint32_t group = definition->GetSourceFileRef()->GetGroup();
+        ResourceKeyVector keys;
+        persist->ListKeys(&keys, group, kOutfitResourceType);
+        for (const cGZPersistResourceKey &key : keys) {
+            if (!GetResource(persist, &key, cITSSimOutfitData::kInterfaceId, outfit)) continue;
+            const bool agesFit = outfit->GetAges() == 0 || (ages & outfit->GetAges()) != 0;
+            if (agesFit && (outfit->GetGenders() == 0 || (genders & outfit->GetGenders()) != 0)) kept.push_back(outfit);
             else outfit.Assign(nullptr);
         }
         if (kept.size() >= 2) {
@@ -2132,7 +2181,7 @@ void *cTSCASSystem::PickRandomOutfit(uint32_t definitionId, uint32_t seed, uint3
         } else if (kept.empty()) {
             outfit.Assign(nullptr);
         } else {
-            const CASRef only = kept.front(); // counted once more while it is taken
+            const cRZAutoRefCount<cITSSimOutfitData> only = kept.front(); // counted once more while it is taken
             outfit = only;
         }
     }
@@ -2142,60 +2191,25 @@ void *cTSCASSystem::PickRandomOutfit(uint32_t definitionId, uint32_t seed, uint3
 // ---- StepChildJob 0x507600 (lane JU) ----
 
 namespace {
-constexpr uint32_t kParentLookType = 0xcccef852; // state 0: the type of the parents' resources queued for loading
 constexpr uint32_t kQueueWaitMs = 60000;
-constexpr uint32_t kBabyKind = 1;                // the job's age kind bit that gets a baby's hair, face and name
-constexpr uint32_t kAdultAges = 0x20;            // state 2: the ages the baby's hair colour and faces are looked up for
-constexpr uint32_t kAnyGenders = 0xff;
-constexpr uint32_t kDataSex = 0x41, kDataOther = 0xa5; // a description's data ids (its slot 16 reads, 17 writes)
-constexpr uint16_t kBabyNameTable = 0x95, kChildNameTable = 0xe6;
-constexpr uint32_t kFemale = 2;                  // the outfit's genders (slot 23) for a girl
+constexpr int32_t kRetiredAttribute = 0xa5; // set by the neighbour manager when it retires a neighbour
+constexpr uint16_t kBabyNameTable = 0x95, kPetNameTable = 0xe6;
+constexpr uint32_t kEyebrowSubtype = 1;     // a texture overlay's GetSubtype
+// What a newborn's outfit gets at random: everything but its hair and clothes.
+constexpr uint32_t kChildAspects = kAspectSkinTone | kAspectHairTone | kAspectFace | kAspectAccessories | kAspectFitness |
+                                   kAspectAges | kAspectGenders | kAspectSpecies;
 
-// 0x54b6e0 (38 B, __cdecl; called only by 0x507600, so in effect through it): an age kind bit's index (1, 2, 4, 8 ->
-// 0..3; any other 0).
-uint32_t AgeIndexOfBit(uint32_t bit)
+// 0x54b6e0 (38 B, __cdecl; called only by 0x507600, so in effect through it): a species' index (any other 0).
+uint32_t SpeciesIndex(uint32_t species)
 {
-    switch (bit) {
-    case 2: return 1;
-    case 4: return 2;
-    case 8: return 3;
+    switch (species) {
+    case kSpeciesLargeDog: return 1;
+    case kSpeciesSmallDog: return 2;
+    case kSpeciesCat: return 3;
     default: return 0;
     }
 }
-// 0xb5cce0 (__cdecl, game code shared with the CAS UI): the hair colour key for `key` (the resource service's slot 18
-// through a hair colour filter; `key` itself when none; a fixed GUID for ages 0x10). `genders` is not read.
-SkinKey *HairColorKey(SkinKey *out, uint32_t ages, uint32_t genders, const SkinKey *key)
-{
-    return OriginalFunction<SkinKey *(__cdecl *)(SkinKey *, uint32_t, uint32_t, const SkinKey *), 0xb5cce0>()(out, ages, genders, key);
-}
-// 0xb5e990 (__cdecl, game code shared with the genetics): a fixed GUID by age kind (2 / 4, 8, others) and index (0, 1, other).
-SkinKey *DefaultGeneGuid(SkinKey *out, uint32_t ageKind, uint32_t index)
-{
-    return OriginalFunction<SkinKey *(__cdecl *)(SkinKey *, uint32_t, uint32_t), 0xb5e990>()(out, ageKind, index);
-}
-// A weighted gene on the stack (the genetics' record: two empty strings, weight 0xff), destroyed by 0x257860.
-struct LocalGene {
-    alignas(nTSGenetics::DNAWeightedGene) uint8_t storage[sizeof(nTSGenetics::DNAWeightedGene)];
-    nTSGenetics::DNAWeightedGene *Get() { return reinterpret_cast<nTSGenetics::DNAWeightedGene *>(storage); }
-    LocalGene()
-    {
-        std::memset(storage, 0, sizeof(storage));
-        Get()->name.Construct();
-        Get()->value.Construct();
-        Get()->weight = 0xff;
-    }
-    ~LocalGene() { OriginalFunction<void(__thiscall *)(nTSGenetics::DNAWeightedGene *), 0x257860>()(Get()); }
-    LocalGene(const LocalGene &) = delete;
-    LocalGene &operator=(const LocalGene &) = delete;
-};
-// A vector of weighted genes (allocator service), destroyed by 0x4f5cc0.
-struct LocalGenes {
-    nTSGenetics::DNAWeightedVector values{};
-    LocalGenes() = default;
-    ~LocalGenes() { OriginalFunction<void(__thiscall *)(nTSGenetics::DNAWeightedVector *), 0x4f5cc0>()(&values); }
-    LocalGenes(const LocalGenes &) = delete;
-    LocalGenes &operator=(const LocalGenes &) = delete;
-};
+
 // A text of the name tables (cTSString's flagless loader 0x1d0e90, group 0x7f96c284) copied into a cRZString; the loader is
 // destroyed once copied, the copy at the end of the scope.
 struct TableText {
@@ -2213,58 +2227,106 @@ struct TableText {
     TableText(const TableText &) = delete;
     TableText &operator=(const TableText &) = delete;
 };
-int16_t Data(void *description, uint32_t id) { return RawSlot<16, int16_t>(description, id); }
-// The parent a child follows: the only one with a description, else the one whose data 0xa5 is 0 while the other's is
-// not (each asked again as the original does); 0 for neither, 1 for A, 2 for B.
-int PickParent(void *descriptionA, void *descriptionB)
+bool IsRetired(cITSNeighbor *neighbor) { return neighbor->GetAttribute(kRetiredAttribute) != 0; }
+// The parent a child follows: the only one there is, else the one still around while the other is retired (each asked again
+// as the original does); 0 for neither, 1 for A, 2 for B.
+int PickParent(cITSNeighbor *parentA, cITSNeighbor *parentB)
 {
-    if (!descriptionA) return descriptionB ? 2 : 0;
-    if (!descriptionB) return 1;
-    if (Data(descriptionA, kDataOther) == 0 && Data(descriptionB, kDataOther) != 0) return 1;
-    if (Data(descriptionB, kDataOther) == 0 && Data(descriptionA, kDataOther) != 0) return 2;
+    if (!parentA) return parentB ? 2 : 0;
+    if (!parentB) return 1;
+    if (!IsRetired(parentA) && IsRetired(parentB)) return 1;
+    if (!IsRetired(parentB) && IsRetired(parentA)) return 2;
     return 0;
+}
+
+// The face data stored with a parent, wanted soon.
+cGZPersistResourceKey FaceDataKey(cITSNeighbor *parent)
+{
+    return {kFaceDataType, CharacterOf(parent)->GetSourceFileRef()->GetGroup(), 1, 0};
+}
+
+// The families of the eye colours the catalog has for a baby of the outfit's species and tones, as texts.
+std::vector<std::string> EyeColorNames(cITSSimOutfitData *outfit, const SkinKey &hairTone)
+{
+    SkinPtrVector overlays; // not counted
+    cITSSkinCatalog *const catalog = Skins();
+    const SkinKey skinTone = *AsSkinKey(outfit->GetSkinTone());
+    const uint32_t species = outfit->GetSpecies();
+    catalog->FindType4(&overlays, kAgeBaby, kAnyGender, static_cast<uint8_t>(species), &skinTone, &hairTone, nullptr,
+                       kAnyCategory, kAnyCategory);
+    std::vector<std::string> names; // the original's vector of cRZString
+    for (void *const entry : overlays) {
+        auto *const overlay = static_cast<cITSTextureOverlayEntry *>(entry);
+        if (overlay->GetSubtype() != kEyebrowSubtype || IsOneSimsOwn(overlay)) continue;
+        GZServiceString text;
+        KeyName(overlay->GetFamily(), &text);
+        names.emplace_back(text.c_str());
+    }
+    return names;
 }
 } // namespace
 
+bool cHairColorFilter::Accept(cITSSkinEntryBase *entry)
+{
+    if (!entry) return false;
+    const cGZPersistResourceKey *const family = entry->GetFamily();
+    return std::memcmp(family, &mFamily, sizeof(mFamily)) == 0;
+}
+
+__declspec(noinline) SkinKey *__cdecl HairColorKey(SkinKey *out, uint32_t ages, uint32_t /*genders*/, const SkinKey *key)
+{
+    if (ages == kAgeElder) {
+        *out = *AsSkinKey(&kGreyHairTone);
+        return out;
+    }
+    cHairColorFilter filter(*key);
+    SkinPtrVector found;
+    Skins()->FindType3Matching(&found, &filter, false, 1);
+    if (found.empty()) *out = *key;
+    else *out = *AsSkinKey(static_cast<cITSHairToneEntry *>(found.front())->GetProxy());
+    return out;
+}
+
 // 0x507600 (3440 B). The persist system and the app (used unchecked) asked first. Each call runs the job's state and moves it
-// on (the parents' descriptions are the app's factory's slot 16(parent, 1)):
-//   0: the description's slot 10 held in ref18; for a baby with both parents, each parent's look resource (type 0xcccef852,
-//      group its slot 10's slot 67's slot 11) queued for loading;
-//   1: the child's sex: the opposite of the parent PickParent names (data 0x41), else a coin (but the one parent's when both
-//      are the same); the description's data (0x3a, 0xba the age index, 0x41, 0x52 / 0x51), the outfit object made (the
-//      framework's class 0xac598eac) and set up from the job (ages 0x20, genders, the kind), cached;
-//   2: the UI told; filed with the app's genetics manager (its slot 27) under "<ref18's slot 28>" (the parents' ids, the one PickParent names in
-//      both places); with the entry found: a baby's hair colour, face and a random face of the adult faces the resource
-//      service has (by key text), else, when the outfit has no genes, a default gene set on it and the entry;
-//   3: the outfit's tidy-up; 4: the child's name "<first> - <age / sex title>" (string tables 0x95 / 0xe6), the parents'
-//      last name, the app's hook; 5: a baby handed to the app's world; 6: done (false).
+// on:
+//   0: the character held; for a human with both parents, each parent's stored face data queued for loading;
+//   1: the child's gender: the opposite of the parent PickParent names, else a coin (but the one parent's when both are the
+//      same); the neighbour's attributes, the outfit object made and set up from the job (a baby's), cached;
+//   2: the body part system told; the genetics breed the child of its parents (the one PickParent names in both places)
+//      under the character's id; with its DNA found: a human's hair and skin tones, eye colour and then a random one of the
+//      eye colours for babies, else, when the outfit has no coat, the species' default coat set on it and on the DNA;
+//   3: the outfit's parts dropped, its skin tone's put on and what is missing drawn; 4: the child's name
+//      "<first> - <title>" (string tables 0x95 / 0xe6), the parents' last name, family ties of that id dropped;
+//   5: a human's aspiration score reset; 6: done (false).
 bool cTSCASSystem::StepChildJob(ChildJob *job)
 {
-    void *const persist = PersistSystem();
-    void *const app = GetCachedSingleton();
-    const auto simId = [job] { return uint32_t(RawSlot<8, uint16_t>(job->sim.Get())); };
-    const auto setData = [job](uint32_t id, uint32_t value) { RawSlot<17, void>(job->sim.Get(), id, value); };
+    ifaces::cITSPersistSystem *const persist = Persist();
+    cITSGlobals *const app = TSGlobals();
+    const auto simId = [job] { return static_cast<int16_t>(job->neighbor->GetId()); };
+    const auto setAttribute = [job](int32_t index, uint32_t value) {
+        job->neighbor->SetAttribute(index, static_cast<uint16_t>(value));
+    };
     switch (job->state) {
     case 0: {
         ++job->state;
-        job->ref18.Assign(RawSlot<10, cIGZUnknown *>(job->sim.Get()));
-        void *const factory = RawSlot<10, void *>(app);
-        void *const parentA = RawSlot<16, void *>(factory, job->parentA, 1u);
-        void *const parentB = RawSlot<16, void *>(factory, job->parentB, 1u);
-        if (parentA && parentB && job->kind == kBabyKind) {
-            const SkinKey lookA = {kParentLookType, RawSlot<11, uint32_t>(RawSlot<67, void *>(RawSlot<10, void *>(parentA))), 1, 0};
-            const SkinKey lookB = {kParentLookType, RawSlot<11, uint32_t>(RawSlot<67, void *>(RawSlot<10, void *>(parentB))), 1, 0};
-            As<ifaces::cITSPersistSystem>(persist)->QueueResourceLoad(reinterpret_cast<const Key16 *>(&lookA), 0u, kQueueWaitMs, 0u, 0u);
-            As<ifaces::cITSPersistSystem>(persist)->QueueResourceLoad(reinterpret_cast<const Key16 *>(&lookB), 0u, kQueueWaitMs, 0u, 0u);
+        job->character.Assign(CharacterOf(job->neighbor.Get()));
+        ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+        cITSNeighbor *const parentA = NeighborWithId(neighbors, job->parentA);
+        cITSNeighbor *const parentB = NeighborWithId(neighbors, job->parentB);
+        if (parentA && parentB && job->species == kSpeciesHuman) {
+            const cGZPersistResourceKey faceA = FaceDataKey(parentA);
+            const cGZPersistResourceKey faceB = FaceDataKey(parentB);
+            persist->QueueResourceLoad(AsKey16(&faceA), 0, kQueueWaitMs, 0, 0);
+            persist->QueueResourceLoad(AsKey16(&faceB), 0, kQueueWaitMs, 0, 0);
         }
         return true;
     }
     case 1: {
         ++job->state;
-        void *const factory = RawSlot<10, void *>(app);
-        void *const parentA = RawSlot<16, void *>(factory, job->parentA, 1u);
-        void *const parentB = RawSlot<16, void *>(factory, job->parentB, 1u);
-        void *follow = nullptr;
+        ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+        cITSNeighbor *const parentA = NeighborWithId(neighbors, job->parentA);
+        cITSNeighbor *const parentB = NeighborWithId(neighbors, job->parentB);
+        cITSNeighbor *follow = nullptr;
         uint32_t genders = 0;
         switch (PickParent(parentA, parentB)) {
         case 1:
@@ -2276,145 +2338,125 @@ bool cTSCASSystem::StepChildJob(ChildJob *job)
             mRandom.RandomDoubleUniform();
             break;
         default:
-            genders = mRandom.RandomDoubleUniform() > 0.5 ? 2 : 1;
+            genders = mRandom.RandomDoubleUniform() > 0.5 ? kMale : kFemale;
             if (job->parentA == job->parentB && parentA) follow = parentA;
             break;
         }
-        if (follow) genders = Data(follow, kDataSex) == 1 ? 2 : 1;
-        setData(0x3a, 1);
-        setData(0xba, AgeIndexOfBit(job->kind));
-        setData(kDataSex, genders == 1 ? 1u : 0u);
-        setData(0x52, 500);
-        setData(0x51, 0);
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, void>(framework, kOutfitResourceType, kOutfitIid, job->ref1c.AsPPVoid());
-        RawSlot<50, void>(job->ref1c.Get(), kAdultAges);
-        RawSlot<51, void>(job->ref1c.Get(), genders);
-        RawSlot<52, void>(job->ref1c.Get(), job->kind);
-        RawSlot<54, void>(job->ref1c.Get(), 1.0f);
-        RawSlot<67, void>(job->ref1c.Get(), 0u);
-        RawSlot<8, void>(job->ref1c.Get(), kOutfitResourceType);
-        RawSlot<10, void>(job->ref1c.Get(), 1u);
-        void *const source = RawSlot<67, void *>(job->ref18.Get());
-        void *const outfit = job->ref1c.Get();
-        RawSlot<9, void>(outfit, RawSlot<11, uint32_t>(source));
-        RawSlot<89, void>(job->ref1c.Get());
-        void *const manager = As<ifaces::cITSPersistSystem>(persist)->GetResourceManager();
-        RawSlot<8, void>(manager, job->ref1c.Get());
+        if (follow) genders = follow->GetAttribute(kGenderAttribute) == 1 ? kMale : kFemale;
+        setAttribute(kAgeAttribute, 1);
+        setAttribute(kSpeciesAttribute, SpeciesIndex(job->species));
+        setAttribute(kGenderAttribute, genders == kFemale ? 1u : 0u);
+        setAttribute(kBodyShapeAttribute, 500);
+        setAttribute(kFitnessAttribute, 0);
+        GZCOM()->GetClassObject(kOutfitResourceType, cITSSimOutfitData::kInterfaceId, job->outfit.AsPPVoid());
+        job->outfit->SetAges(kAgeBaby);
+        job->outfit->SetGenders(genders);
+        job->outfit->SetSpecies(job->species);
+        job->outfit->SetStretch(1.0f);
+        job->outfit->SetFitness(0);
+        job->outfit->SetType(kOutfitResourceType);
+        job->outfit->SetInstance(1);
+        job->outfit->SetGroup(job->character->GetSourceFileRef()->GetGroup());
+        job->outfit->SelectDefaultSkeleton();
+        ResourceManager(persist)->CacheResource(job->outfit.Get());
         return true;
     }
     case 2: {
         ++job->state;
-        void *const genetics = // receiver: nTSGenetics::cTSGeneticsManager
-            RawSlot<27, void *>(app);
-        void *const ui = CASUIService();
-        RawSlot<71, void>(ui, RawSlot<24, uint32_t>(job->ref1c.Get()));
-        RawSlot<23, uint32_t>(job->ref1c.Get()); // asked, not used
-        void *idA = job->parentA;
-        void *idB = job->parentB;
-        void *const factory = RawSlot<10, void *>(app);
-        void *const parentA = RawSlot<16, void *>(factory, idA, 1u);
-        void *const parentB = RawSlot<16, void *>(factory, idB, 1u);
+        nTSGenetics::cITSGeneticsManager *const genetics = Genetics(app);
+        cITSCASBodyPartSystem *const bodyParts = BodyParts();
+        bodyParts->SetAge(job->outfit->GetSpecies());
+        job->outfit->GetGenders(); // asked, not used
+        int32_t idA = job->parentA;
+        int32_t idB = job->parentB;
+        ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+        cITSNeighbor *const parentA = NeighborWithId(neighbors, idA);
+        cITSNeighbor *const parentB = NeighborWithId(neighbors, idB);
         switch (PickParent(parentA, parentB)) {
         case 1: idB = idA; break;
         case 2: idA = idB; break;
         }
-        rz::cRZStringMember name;
-        name.value.Sprintf("%d", RawSlot<28, uint32_t>(job->ref18.Get()));
-        RawSlot<10, void>(genetics, job->kind, idA, idB, simId(), name.value.mString.c_str(), 1u);
-        CASRef entry;
-        if (RawSlot<4, bool>(genetics, simId(), entry.AsPPVoid())) {
-            RawSlot<16, void>(entry.Get(), job->ref1c.Get());
-            RawSlot<16, void>(ui);
-            void *const outfit = job->ref1c.Get();
-            if (job->kind == kBabyKind) {
-                // The baby's hair colour (of the outfit's hair key) and face, then a random face of the adult ones of its
-                // age kind, by the text of their keys.
-                SkinKey hair;
-                const SkinKey *const hairKey = RawSlot<29, const SkinKey *>(outfit);
-                HairColorKey(&hair, kAdultAges, RawSlot<23, uint32_t>(outfit), hairKey);
-                RawSlot<54, void>(ui, RawSlot<28, const SkinKey *>(job->ref1c.Get()));
-                RawSlot<74, void>(ui, &hair);
-                GZServiceString text;
-                KeyName(RawSlot<30, const SkinKey *>(job->ref1c.Get()), &text);
-                RawSlot<38, void>(ui, text.c_str(), 1u, 0u);
-                SkinPtrVector faces; // not counted
-                void *const resources = ResourceService();
-                const SkinKey skin = *RawSlot<28, const SkinKey *>(job->ref1c.Get());
-                const uint32_t ageKind = RawSlot<24, uint32_t>(job->ref1c.Get());
-                RawSlot<25, void>(resources, &faces, kAdultAges, kAnyGenders, ageKind, &skin, &hair, 0u, 0xffffu, 0xffffu);
-                std::vector<std::string> names; // the original's vector of cRZString
-                for (void *const face : faces) {
-                    if (RawSlot<4, uint32_t>(face) != 1) continue;
-                    if (RawSlot<25, uint8_t>(RawSlot<3, void *>(face)) & 1) continue;
-                    KeyName(RawSlot<5, const SkinKey *>(face), &text);
-                    names.emplace_back(text.c_str());
-                }
+        cRZString name;
+        name.Sprintf("%d", job->character->GetGUID());
+        genetics->Breed(static_cast<int32_t>(job->species), static_cast<int16_t>(idA), static_cast<int16_t>(idB), simId(),
+                        name.ToChar(), true);
+        cRZAutoRefCount<nTSGenetics::cITSSimDNA> dna;
+        if (genetics->GetDNA(simId(), dna.AsOut())) {
+            dna->ApplyAppearance(job->outfit.Get());
+            bodyParts->ClearStacks();
+            if (job->species == kSpeciesHuman) {
+                SkinKey hairTone;
+                const SkinKey *const ownHairTone = AsSkinKey(job->outfit->GetHairTone());
+                HairColorKey(&hairTone, kAgeBaby, job->outfit->GetGenders(), ownHairTone);
+                bodyParts->StoreBlockB8(job->outfit->GetSkinTone());
+                bodyParts->StoreBlockC8(&hairTone);
+                GZServiceString eyeColor;
+                KeyName(job->outfit->GetEyeColor(), &eyeColor);
+                bodyParts->ApplyGuidText(eyeColor.c_str(), 1, 0);
+                const std::vector<std::string> names = EyeColorNames(job->outfit.Get(), hairTone);
                 if (!names.empty())
-                    RawSlot<38, void>(ui, names[mRandom.RandomUint32Uniform(uint32_t(names.size()))].c_str(), 1u, 0u);
+                    bodyParts->ApplyGuidText(
+                        names[mRandom.RandomUint32Uniform(static_cast<uint32_t>(names.size()))].c_str(), 1, 0);
             } else {
-                // An outfit without genes gets the default gene of its age kind, set on it and on the entry.
-                // (slot 34's vector: only its first two words, begin and end, are read)
-                const auto *const genes = RawSlot<34, const nTSGenetics::DNAWeightedVector *>(outfit);
-                if (genes->begin == genes->end) {
-                    LocalGene gene;
-                    SkinKey guid;
-                    DefaultGeneGuid(&guid, RawSlot<24, uint32_t>(job->ref1c.Get()), 0);
+                if (job->outfit->GetCoatLayers()->empty()) {
+                    const SkinKey guid = DefaultGeneGuid(job->outfit->GetSpecies(), 0);
                     GZServiceString text;
-                    KeyName(&guid, &text);
-                    gene.Get()->name.mString.assign(text.c_str(), std::strlen(text.c_str()));
-                    LocalGenes set;
-                    set.values.InsertReallocate(set.values.begin, gene.Get());
-                    RawSlot<61, void>(job->ref1c.Get(), &set.values);
-                    RawSlot<10, void>(entry.Get(), &set.values, 1u);
+                    KeyName(ResourceKey(&guid), &text);
+                    CoatLayer coat;
+                    coat.mTexture.mString.assign(text.c_str(), std::strlen(text.c_str()));
+                    coat.mMaskAmount = 0xff;
+                    CoatLayerVector coats;
+                    coats.push_back(coat);
+                    job->outfit->SetCoatLayers(coats);
+                    dna->SetWeightedGenes(AsWeightedGenes(&coats), true);
                 }
-                RawSlot<29, void>(ui, job->ref1c.Get(), 1u, 1u, 1u, 1u, 1u, 0u);
+                bodyParts->CopyFrom(job->outfit.Get(), true, true, true, true, true, false);
             }
         }
-        if (job->kind == kBabyKind) RawSlot<48, void>(ui, name.value.mString.c_str(), 1.0f, 1u);
-        RawSlot<12, void>(ui, RawSlot<28, uint32_t>(job->ref18.Get()));
+        if (job->species == kSpeciesHuman) bodyParts->AddMorph(name.ToChar(), 1.0f, true);
+        bodyParts->SaveSnapshot(job->character->GetGUID());
         return true;
     }
     case 3:
         ++job->state;
-        RawSlot<84, void>(job->ref1c.Get());
-        RawSlot<96, void>(job->ref1c.Get());
-        RawSlot<68, void>(job->ref1c.Get(), 0x3dbu);
-        RawSlot<98, void>(job->ref1c.Get(), UINT32_MAX, 8u);
+        job->outfit->ClearAllPartKeys();
+        job->outfit->SelectSkinToneParts();
+        job->outfit->SetValidParts(kChildAspects);
+        job->outfit->RandomizeMissing(kAnySkinFlags, kHidden);
         return true;
     case 4: {
         ++job->state;
-        void *const names = RawSlot<54, void *>(job->ref18.Get());
-        // The title: by the outfit's age kind (slot 24) and whether it is a girl (slot 23).
-        const uint32_t genders = RawSlot<23, uint32_t>(job->ref1c.Get());
-        uint16_t table = kChildNameTable, entry = 0;
-        switch (RawSlot<24, uint32_t>(job->ref1c.Get())) {
-        case 1: table = kBabyNameTable, entry = genders != kFemale ? 2 : 1; break;
-        case 2:
-        case 4: entry = genders == kFemale ? 0x38 : 0x37; break;
-        case 8: entry = genders != kFemale ? 0x44 : 0x43; break;
+        auto *const names = As<cITSCatalogResource>(job->character->GetCatalogResource());
+        const uint32_t genders = job->outfit->GetGenders();
+        uint16_t table = kPetNameTable, entry = 0;
+        switch (job->outfit->GetSpecies()) {
+        case kSpeciesHuman: table = kBabyNameTable, entry = genders != kMale ? 2 : 1; break;
+        case kSpeciesLargeDog:
+        case kSpeciesSmallDog: entry = genders == kMale ? 0x38 : 0x37; break;
+        case kSpeciesCat: entry = genders != kMale ? 0x44 : 0x43; break;
         }
         TableText title(table, entry);
-        rz::cRZStringMember last;
-        void *const factory = RawSlot<10, void *>(app);
-        void *const parentA = RawSlot<16, void *>(factory, job->parentA, 1u);
-        void *const parentB = RawSlot<16, void *>(factory, job->parentB, 1u);
-        if (parentA && parentB) RawSlot<7, void>(RawSlot<54, void *>(RawSlot<10, void *>(parentA)), &last.value);
-        RawSlot<11, void>(names, &title.value);
-        RawSlot<12, void>(names, &last.value);
-        rz::cRZStringMember full;
-        RawSlot<24, void>(job->ref18.Get(), &full.value);
-        full.value.mString.append(" - ", 3);
-        full.value.mString.append(title.value.mString.data(), title.value.mString.size());
-        RawSlot<9, void>(job->ref18.Get(), full.value.mString.c_str());
-        RawSlot<29, void *>(app); // asked, not used
-        void *const hook = RawSlot<29, void *>(app);
-        RawSlot<4, void>(hook, simId());
+        cRZString last;
+        ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+        cITSNeighbor *const parentA = NeighborWithId(neighbors, job->parentA);
+        cITSNeighbor *const parentB = NeighborWithId(neighbors, job->parentB);
+        if (parentA && parentB)
+            As<cITSCatalogResource>(CharacterOf(parentA)->GetCatalogResource())->CopyFamilyName(&last);
+        names->SetName(&title.value);
+        names->SetFamilyName(&last);
+        cRZString full;
+        job->character->GetDisplayName(&full);
+        full.mString.append(" - ", 3);
+        full.mString.append(title.value.mString.data(), title.value.mString.size());
+        job->character->SetNameText(full.ToChar());
+        app->GetUnidentified84(); // asked, not used
+        static_cast<ifaces::cITSFamilyRelationshipArray *>(app->GetUnidentified84())->RemoveRelationship(simId());
         return true;
     }
     case 5:
         ++job->state;
-        if (RawSlot<4, void *>(app) && job->kind == kBabyKind) RawSlot<39, void>(RawSlot<4, void *>(app), job->sim.Get(), 0u, 1u);
+        if (app->GetWantFearService() && job->species == kSpeciesHuman)
+            app->GetWantFearService()->SetNeighborAspirationScore(As<ifaces::cITSNeighbor>(job->neighbor.Get()), 0, 1u);
         return true;
     case 6:
         job->done = true;
@@ -2428,273 +2470,252 @@ bool cTSCASSystem::StepChildJob(ChildJob *job)
 // ---- StepOutfitJob 0x508c60 (lane JV) ----
 
 namespace {
-constexpr uint32_t kSegmentIid = 0x656b8f0c;     // the stored outfit (the persist system's FindSegment): a segment whose
-                                                 // slot 19(&keys, 0) lists its keys (a count), slot 10 the job's result
-constexpr uint32_t kOutfitHookClass = 0xcdcbe0e3, kOutfitHookIid = 0xcdcbe0dd; // state 6: the framework's object told
-constexpr uint32_t kUntidyParts = 0x1fff;        // state 0: the outfit's slot 115 for a kind-1 outfit
-constexpr uint32_t kHeadKind = 2;                // the part kind a kind-1 outfit gets every listed part as
-constexpr uint32_t kPartKinds[4] = {2, 8, 0x3d40, 0x280}; // the part kinds other outfits walk (0xdce880)
-constexpr uint32_t kInfoNameId = 0x29;           // state 0: the source's info word the names object gets
-// The resource types whose keys a stored outfit drops in state 0 (each deleted through the persist system).
-constexpr uint32_t kStaleTypes[11] = {0xebcf3e27, 0xac598eac, 0xe519c933, 0xfc700d40, 0x7ba3838c, 0xfc6eb1f7,
-                                      0x65245517, 0x49596978, 0x1c4a276c, 0xac506764, 0x856ddbac};
+constexpr uint32_t kSaveGameInfoClass = 0xcdcbe0e3, kSaveGameInfoIid = 0xcdcbe0dd; // state 6
+constexpr uint32_t kUnusedCategories = 2 | 4; // no categories of the game's
+// The groups of parts a pet's skins are put on by.
+constexpr uint32_t kPetPartGroups[] = {kPartFace, kPartBody, kTailParts, kEarParts};
+// The resource types a character's file is cleared of in state 0 (each deleted through the persist system).
+constexpr uint32_t kStaleTypes[] = {kSkinResourceType, kOutfitResourceType, 0xe519c933, 0xfc700d40, 0x7ba3838c, 0xfc6eb1f7,
+                                    0x65245517, 0x49596978, 0x1c4a276c, 0xac506764, 0x856ddbac};
 
-ifaces::cITSPersistSystem *Persist(void *persist) { return As<ifaces::cITSPersistSystem>(persist); }
-const cGZPersistResourceKey *PersistKey(const SkinKey *key) { return reinterpret_cast<const cGZPersistResourceKey *>(key); }
-
-// The outfit resources' key for a description's source: {0xac598eac, its slot 67's slot 11, 1, 0}.
-SkinKey OutfitKey(void *source)
-{
-    return {kOutfitResourceType, RawSlot<11, uint32_t>(RawSlot<67, void *>(source)), 1, 0};
-}
-
-// The UI's index of an outfit's ages (slot 22: 1, 2, 4, 8, 0x10, 0x20, 0x40 -> 0, 1, 2, 3, 4, 5, 7; others 3).
+// The body part system's index of an outfit's age.
 uint32_t AgeIndex(uint32_t ages)
 {
     switch (ages) {
-    case 1: return 0;
-    case 2: return 1;
-    case 4: return 2;
-    case 0x10: return 4;
-    case 0x20: return 5;
-    case 0x40: return 7;
+    case kAgeToddler: return 0;
+    case kAgeChild: return 1;
+    case kAgeTeen: return 2;
+    case kAgeElder: return 4;
+    case kAgeBaby: return 5;
+    case kAgeYoungAdult: return 7;
     default: return 3;
     }
 }
 
-// The face of the outfit's slot 30 key (its text) handed to the UI when the key is not the zero key: shown by text (slot
-// 38) when the UI has none for the ages / genders (slot 40).
-void ShowFaceKey(void *ui, void *outfit, uint32_t ageIndex, uint32_t genderIndex)
+// The persist database segment of a character's file (the one with its outfit).
+void FindCharacterFile(ifaces::cITSPersistSystem *persist, const cGZPersistResourceKey &outfitKey,
+                       cRZAutoRefCount<cIGZPersistDBSegment> &file)
+{
+    persist->FindSegment(&outfitKey, cIGZPersistDBSegment::kIID, file.AsPPVoid());
+}
+void RegisterFile(ifaces::cITSPersistSystem *persist, cIGZPersistDBSegment *file)
+{
+    persist->RegisterSegment(As<ifaces::cIGZPersistDBSegment>(file));
+}
+
+// The outfit's eye colour (when it has one) put on unless the body part system has it for the age and gender.
+void ApplyEyeColor(cITSCASBodyPartSystem *bodyParts, cITSSimOutfitData *outfit, uint32_t ageIndex, uint32_t genderIndex)
 {
     GZServiceString text;
-    KeyName(RawSlot<30, const SkinKey *>(outfit), &text);
-    const SkinKey *const zero = ZeroKey();
-    if (!KeysDiffer(RawSlot<30, const SkinKey *>(outfit), zero)) return;
-    if (RawSlot<40, int32_t>(ui, ageIndex, genderIndex, text.c_str()) == 0) RawSlot<38, void>(ui, text.c_str(), 1u, 0u);
+    KeyName(outfit->GetEyeColor(), &text);
+    if (!KeysDiffer(AsSkinKey(outfit->GetEyeColor()), ZeroKey())) return;
+    if (bodyParts->IsGuidApplied(ageIndex, genderIndex, text.c_str()) == 0) bodyParts->ApplyGuidText(text.c_str(), 1, 0);
 }
 
-// State 0 after the description: the outfit object (loaded when the job has none), the UI told its age kind, hair and
-// face keys; when the UI shows the sim (slot 13): its face key, thumbnail and name (kind-1 outfits) or the outfit's slot 34
-// (others), then slot 22. The source's name "<first> - <last>" set on it, its names told; the stored outfit's stale keys
-// deleted and, for kind bit 0, the outfit set from it (slot 99) and the segment registered.
-void SetUpOutfit(OutfitJob *job, void *ui, void *persist)
+// The body part system, which holds the Sim's snapshot, given the look of a human's outfit: eye colour, stored face data
+// (when it has the face as a morph only) and mesh overlays; or a pet's coat and eye colour. Then all of it applied.
+void ApplyOutfitLook(OutfitJob *job, cITSCASBodyPartSystem *bodyParts, ifaces::cITSPersistSystem *persist, uint32_t group)
 {
-    const uint32_t group = RawSlot<11, uint32_t>(RawSlot<67, void *>(job->ref20.Get()));
-    const SkinKey outfitKey{kOutfitResourceType, group, 1, 0};
-    if (!job->ref24) Persist(persist)->GetResource(reinterpret_cast<const Key16 *>(&outfitKey), kOutfitIid, job->ref24.AsPPVoid(), 0u, 0u);
-    const uint32_t ageIndex = AgeIndex(RawSlot<22, uint32_t>(job->ref24.Get()));
-    const uint32_t genderIndex = RawSlot<23, uint32_t>(job->ref24.Get()) == 2 ? 0u : 1u;
-    job->genderIndex = genderIndex;
-    job->ageIndex = ageIndex;
-    const SkinKey outfitHair = *RawSlot<29, const SkinKey *>(job->ref24.Get());
-    const SkinKey outfitFace = *RawSlot<28, const SkinKey *>(job->ref24.Get());
-    SkinKey hair = job->hasKeyA ? job->keyA : outfitHair;
-    if (RawSlot<24, uint32_t>(job->ref24.Get()) == 1) {
-        void *const outfit = job->ref24.Get();
-        const uint32_t genders = RawSlot<23, uint32_t>(outfit);
-        const uint32_t ages = RawSlot<22, uint32_t>(outfit);
-        SkinKey colour;
-        hair = *HairColorKey(&colour, ages, genders, &hair);
-    }
-    RawSlot<71, void>(ui, RawSlot<24, uint32_t>(job->ref24.Get()));
-    RawSlot<74, void>(ui, &hair);
-    SkinKey face = job->hasKeyB ? job->keyB : outfitFace;
-    RawSlot<54, void>(ui, &face);
-    const bool shown = RawSlot<13, bool>(ui, job->source);
-    if (shown) {
-        if (RawSlot<24, uint32_t>(job->ref24.Get()) == 1) {
-            ShowFaceKey(ui, job->ref24.Get(), ageIndex, genderIndex);
-            rz::cRZStringMember name;
-            name.value.Sprintf("%d", job->source);
-            if (RawSlot<8, bool>(ui, name.value.mString.c_str()) && !RawSlot<7, bool>(ui, name.value.mString.c_str())) {
-                const SkinKey thumbKey{kThumbnailType, group, 1, 0};
-                CASRef thumbnail;
-                Persist(persist)->GetResource(reinterpret_cast<const Key16 *>(&thumbKey), kThumbnailIid, thumbnail.AsPPVoid(), 0u, 0u);
-                if (thumbnail) RawSlot<5, void>(ui, thumbnail.Get(), name.value.mString.c_str());
-            }
-            RawSlot<115, void>(job->ref24.Get(), kUntidyParts);
-        } else {
-            void *const genes = RawSlot<34, void *>(job->ref24.Get());
-            if (!RawSlot<34, bool>(ui, genes)) RawSlot<33, void>(ui, genes);
-            ShowFaceKey(ui, job->ref24.Get(), ageIndex, genderIndex);
+    if (job->outfit->GetSpecies() == kSpeciesHuman) {
+        ApplyEyeColor(bodyParts, job->outfit.Get(), job->ageIndex, job->genderIndex);
+        cRZString name;
+        name.Sprintf("%d", job->guid);
+        if (bodyParts->HasActiveMorph(name.ToChar()) && !bodyParts->HasAgeName(name.ToChar())) {
+            const cGZPersistResourceKey faceKey{kFaceDataType, group, 1, 0};
+            CASRef face;
+            GetResource(persist, &faceKey, kFaceDataIid, face);
+            if (face) bodyParts->ImportPartData(face.Get(), name.ToChar());
         }
-        RawSlot<22, void>(ui, ageIndex, genderIndex, 1u, 0u, 0u, 0u);
-    }
-    rz::cRZStringMember name;
-    RawSlot<24, void>(job->ref20.Get(), &name.value);
-    name.value.mString.append(" - ", 3);
-    rz::cRZStringMember last;
-    RawSlot<49, void>(job->ref20.Get(), &last.value);
-    name.value.mString.append(last.value.mString);
-    RawSlot<9, void>(job->ref20.Get(), name.value.mString.c_str());
-    void *const names = RawSlot<54, void *>(job->ref20.Get());
-    void *const info = RawSlot<4, void *>(job->ref20.Get());
-    const uint32_t nameId = RawSlot<3, uint32_t>(info, kInfoNameId);
-    void *const source = RawSlot<67, void *>(job->ref20.Get());
-    RawSlot<4, void>(names, source, nameId);
-    RawSlot<3, void>(job->ref20.Get());
-    CASRef segment;
-    Persist(persist)->FindSegment(PersistKey(&outfitKey), kSegmentIid, segment.AsPPVoid());
-    OverlayKeys keys;
-    const uint32_t count = RawSlot<19, uint32_t>(segment.Get(), &keys, 0u);
-    for (uint32_t i = 0; i < count; ++i) {
-        const SkinKey *const key = keys.data() + i;
-        for (const uint32_t type : kStaleTypes) {
-            if (key->type != type) continue;
-            Persist(persist)->DeleteResource(const_cast<SkinKey *>(key));
-            break;
-        }
-    }
-    if (shown && (job->kind & 1)) {
-        const uint32_t kind = job->kind;
-        const bool fresh = !(kind & 2);
-        const uint32_t how = (kind & 8) ? 0u : (kind & 0x10) ? 2u : 1u;
-        RawSlot<99, void>(job->ref24.Get(), segment.Get(), group, 0u, fresh, &hair, &face, how);
-        Persist(persist)->RegisterSegment(As<ifaces::cIGZPersistDBSegment>(segment.Get()));
-    }
-}
-
-// State 1: the parts the stored outfit lists (type 0xebcf3e27) that load and fit the outfit's ages and genders, by body
-// part bit (kind-1 outfits: all as kind 2); then for each of the 13 body-part bits (0xc80 skipped but still cleared) and each
-// part kind, the outfit's parts of that bit and kind cleared (slot 82) and the listed ones set (slot 70).
-void SetListedParts(OutfitJob *job, void *persist)
-{
-    const SkinKey outfitKey = OutfitKey(job->ref20.Get());
-    CASRef segment;
-    Persist(persist)->FindSegment(PersistKey(&outfitKey), kSegmentIid, segment.AsPPVoid());
-    std::map<uint32_t, OverlayKeys> byBit;
-    OverlayKeys keys;
-    const uint32_t count = RawSlot<19, uint32_t>(segment.Get(), &keys, 0u);
-    for (uint32_t i = 0; i < count; ++i) {
-        const SkinKey *const key = keys.data() + i;
-        if (key->type != kPartType) continue;
-        CASRef part;
-        if (!Persist(persist)->GetResource(reinterpret_cast<const Key16 *>(key), kPartIid, part.AsPPVoid(), 0u, 0u)) continue;
-        void *properties = RawSlot<3, void *>(part.Get());
-        const uint32_t ages = RawSlot<22, uint32_t>(job->ref24.Get());
-        if (RawSlot<19, uint32_t>(properties) != ages) continue;
-        properties = RawSlot<3, void *>(part.Get());
-        const uint32_t genders = RawSlot<23, uint32_t>(job->ref24.Get());
-        if (RawSlot<20, uint32_t>(properties) != genders) continue;
-        if (RawSlot<24, uint32_t>(job->ref24.Get()) == 1) {
-            byBit[kHeadKind].push_back(*key);
-        } else {
-            uint32_t bits = RawSlot<22, uint32_t>(RawSlot<3, void *>(part.Get()));
-            for (uint32_t bit = bits & (0 - bits); bit; bit = bits & (0 - bits)) {
-                byBit[bit].push_back(*key);
-                bits &= ~bit;
-            }
-        }
-    }
-    uint32_t bit = 1;
-    if (RawSlot<24, uint32_t>(job->ref24.Get()) == 1) {
-        for (uint32_t n = 0; n < kAllParts; ++n, bit <<= 1) {
-            RawSlot<82, void>(job->ref24.Get(), kHeadKind, bit);
-            if (bit & kSkippedParts) continue;
-            const OverlayKeys &listed = byBit[kHeadKind];
-            for (const SkinKey *k = listed.data(); k != listed.data() + listed.size(); ++k)
-                RawSlot<70, void>(job->ref24.Get(), kHeadKind, bit, k);
-        }
+        job->outfit->ApplyMeshOverlays(kAllCategories);
     } else {
-        for (uint32_t n = 0; n < kAllParts; ++n, bit <<= 1) {
-            for (const uint32_t kind : kPartKinds) {
-                RawSlot<82, void>(job->ref24.Get(), kind, bit);
-                if (bit & kSkippedParts) continue;
-                const uint32_t kinds = RawSlot<25, uint32_t>(job->ref24.Get()) & kind;
-                if (!kinds) continue;
-                const OverlayKeys &listed = byBit[kinds];
-                for (const SkinKey *k = listed.data(); k != listed.data() + listed.size(); ++k)
-                    RawSlot<70, void>(job->ref24.Get(), kinds, bit, k);
-            }
+        const CoatLayerVector *const coat = job->outfit->GetCoatLayers();
+        if (!bodyParts->ItemsMatchNewestKind5(AsBodyPartItems(coat))) bodyParts->PushKind5(coat);
+        ApplyEyeColor(bodyParts, job->outfit.Get(), job->ageIndex, job->genderIndex);
+    }
+    bodyParts->ApplyAll(job->ageIndex, job->genderIndex, 1, 0, 0, 0);
+}
+
+// State 0 after the character: the outfit (loaded when the job has none), the body part system told its species and tones
+// and, when it has a snapshot of the Sim, its look. The character named and saved, its file cleared of skins and other
+// stale resources and, with kSaveFaceSkins, given the face skins made from the look.
+void SetUpOutfit(OutfitJob *job, cITSCASBodyPartSystem *bodyParts, ifaces::cITSPersistSystem *persist)
+{
+    const uint32_t group = job->character->GetSourceFileRef()->GetGroup();
+    const cGZPersistResourceKey outfitKey{kOutfitResourceType, group, 1, 0};
+    if (!job->outfit) GetResource(persist, &outfitKey, cITSSimOutfitData::kInterfaceId, job->outfit);
+    job->ageIndex = AgeIndex(job->outfit->GetAges());
+    job->genderIndex = job->outfit->GetGenders() == kMale ? 0u : 1u;
+    const SkinKey ownHairTone = *AsSkinKey(job->outfit->GetHairTone());
+    const SkinKey ownSkinTone = *AsSkinKey(job->outfit->GetSkinTone());
+    SkinKey hairTone = job->hasHairTone ? job->hairTone : ownHairTone;
+    if (job->outfit->GetSpecies() == kSpeciesHuman) {
+        const uint32_t genders = job->outfit->GetGenders();
+        const uint32_t ages = job->outfit->GetAges();
+        SkinKey color;
+        hairTone = *HairColorKey(&color, ages, genders, &hairTone);
+    }
+    bodyParts->SetAge(job->outfit->GetSpecies());
+    bodyParts->StoreBlockC8(&hairTone);
+    const SkinKey skinTone = job->hasSkinTone ? job->skinTone : ownSkinTone;
+    bodyParts->StoreBlockB8(&skinTone);
+    const bool hasLook = bodyParts->RestoreSnapshot(static_cast<int32_t>(job->guid));
+    if (hasLook) ApplyOutfitLook(job, bodyParts, persist, group);
+    NameCharacter(job->character.Get());
+    auto *const names = As<cITSCatalogResource>(job->character->GetCatalogResource());
+    ifaces::cITSObjectDefinition *const definition = job->character->GetDefinition();
+    const auto namesId = static_cast<uint32_t>(definition->GetField(kFieldNamesId));
+    names->Save(job->character->GetSourceFileRef(), namesId);
+    job->character->Save();
+    cRZAutoRefCount<cIGZPersistDBSegment> file;
+    FindCharacterFile(persist, outfitKey, file);
+    cIGZPersistResourceKeyList keys;
+    const uint32_t count = file->GetResourceKeyList(&keys, nullptr);
+    for (uint32_t i = 0; i < count; ++i)
+        if (std::find(std::begin(kStaleTypes), std::end(kStaleTypes), keys[i].type) != std::end(kStaleTypes))
+            persist->DeleteResource(&keys[i]);
+    if (hasLook && (job->kind & kSaveFaceSkins)) {
+        const uint32_t archetype = (job->kind & kArchetypeInstance0) ? 0u : (job->kind & kArchetypeInstance2) ? 2u : 1u;
+        job->outfit->SaveFaceSkins(file.Get(), group, false, !(job->kind & kEveryAge), ResourceKey(&hairTone),
+                                   ResourceKey(&skinTone), archetype);
+        RegisterFile(persist, file.Get());
+    }
+}
+
+// The skins added to the outfit's parts of the category.
+void WearSkins(cITSSimOutfitData *outfit, uint32_t parts, uint32_t category, const ResourceKeyVector &skins)
+{
+    for (const cGZPersistResourceKey &key : skins) outfit->AddPartKey(parts, category, key);
+}
+
+// State 1: the skins in the character's file for exactly the outfit's age and gender, by the part they are for (a human's are
+// all faces), put on in each category in place of what the outfit has there; the skipped categories are only cleared.
+void WearStoredSkins(OutfitJob *job, ifaces::cITSPersistSystem *persist)
+{
+    const SkinKey outfitKey = OutfitKey(job->character.Get());
+    cRZAutoRefCount<cIGZPersistDBSegment> file;
+    FindCharacterFile(persist, *ResourceKey(&outfitKey), file);
+    std::map<uint32_t, ResourceKeyVector> skinsOfPart;
+    cIGZPersistResourceKeyList keys;
+    const uint32_t count = file->GetResourceKeyList(&keys, nullptr);
+    cITSSimOutfitData *const outfit = job->outfit.Get();
+    for (uint32_t i = 0; i < count; ++i) {
+        const cGZPersistResourceKey &key = keys[i];
+        if (key.type != kSkinResourceType) continue;
+        cRZAutoRefCount<cITSSkinEntry> skin;
+        if (!GetSkin(persist, &key, skin)) continue;
+        cITSSkinEntryBase *base = skin->GetSkinEntryBase();
+        const uint32_t ages = outfit->GetAges();
+        if (base->GetAge() != ages) continue;
+        base = skin->GetSkinEntryBase();
+        const uint32_t genders = outfit->GetGenders();
+        if (base->GetGender() != genders) continue;
+        if (outfit->GetSpecies() == kSpeciesHuman) {
+            skinsOfPart[kPartFace].push_back(key);
+            continue;
+        }
+        const uint32_t parts = skin->GetSkinEntryBase()->GetParts();
+        for (uint32_t part = 1; part; part <<= 1)
+            if (parts & part) skinsOfPart[part].push_back(key);
+    }
+    const bool human = outfit->GetSpecies() == kSpeciesHuman;
+    for (uint32_t i = 0; i < kOutfitCategoryCount; ++i) {
+        const uint32_t category = 1u << i;
+        const bool skipped = (category & kSkippedCategories) != 0;
+        if (human) {
+            outfit->ClearPartKeys(kPartFace, category);
+            if (!skipped) WearSkins(outfit, kPartFace, category, skinsOfPart[kPartFace]);
+            continue;
+        }
+        for (const uint32_t group : kPetPartGroups) {
+            outfit->ClearPartKeys(group, category);
+            if (skipped) continue;
+            const uint32_t parts = outfit->GetAllowedParts() & group;
+            if (parts) WearSkins(outfit, parts, category, skinsOfPart[parts]);
         }
     }
 }
 } // namespace
 
-// 0x508c60 (3752 B). The app (used unchecked: its slot 10, the factory, and slots 26 / 27 asked), the CAS UI and the persist
-// system asked first. Each call runs the job's state and moves it on:
-//   0: without a description, the factory's slot 17(source) and its slot 10 (ref20; none, or its slot 65 false: the result
-//      false and done); then SetUpOutfit;
-//   1: SetListedParts; 2: the outfit's slot 82(0x3fff, 6);
-//   3: the outfit's slot 68(-1), saved into the stored outfit's segment, which is registered;
-//   4: the dialog service's slot 4 asked; for kind bits 0 / 1 the outfit handed to the resource manager and the dialogs'
-//      slots 20 / 15(source, 0x20732180) told;
-//   5: the outfit's record reloaded (when asked), the result from the stored outfit's slot 10; the edited sim's slot 9(source);
-//   6: the framework's object 0xcdcbe0e3 told the outfit's slot 6(1); 7: done (false).
+// 0x508c60 (3752 B). The app (used unchecked: its neighbours, objects and genetics asked), the body part system and the
+// persist system asked first. Each call runs the job's state and moves it on:
+//   0: without a neighbour, the one with the job's GUID and its character (none, or not placed: the result false and done);
+//      then SetUpOutfit;
+//   1: WearStoredSkins; 2: the parts of the two categories the game does not use dropped;
+//   3: the outfit saved, all of it valid, into the character's file, which is registered;
+//   4: when its look may have changed (kSaveFaceSkins, kEveryAge) the outfit cached and the Sim's thumbnail made anew;
+//   5: the file's rollback ended (when asked) and the file flushed (the job's result); the edited family told;
+//   6: the character's file marked saved in the save-game info; 7: done (false).
 bool cTSCASSystem::StepOutfitJob(OutfitJob *job)
 {
-    void *const app = GetCachedSingleton();
-    void *const ui = CASUIService();
-    void *const persist = PersistSystem();
-    void *const factory = RawSlot<10, void *>(app);
-    RawSlot<26, void>(app);
-    RawSlot<27, void>(app);
+    cITSGlobals *const app = TSGlobals();
+    cITSCASBodyPartSystem *const bodyParts = BodyParts();
+    ifaces::cITSPersistSystem *const persist = Persist();
+    ifaces::cITSNeighborManager *const neighbors = app->GetNeighborManager();
+    app->GetObjectTable();
+    app->GetGeneticsManager();
     switch (job->state) {
     case 0:
         ++job->state;
-        if (!job->sim) {
-            job->sim.Assign(RawSlot<17, cIGZUnknown *>(factory, job->source));
-            job->ref20.Assign(RawSlot<10, cIGZUnknown *>(job->sim.Get()));
-            if (!job->ref20 || !RawSlot<65, bool>(job->ref20.Get())) {
+        if (!job->neighbor) {
+            job->neighbor.Assign(As<cITSNeighbor>(neighbors->FindNeighborByKey(job->guid)));
+            job->character.Assign(CharacterOf(job->neighbor.Get()));
+            if (!job->character || !job->character->IsPlacementFlagSet()) {
                 job->result = false;
                 return false;
             }
         }
-        SetUpOutfit(job, ui, persist);
+        SetUpOutfit(job, bodyParts, persist);
         return true;
     case 1:
         ++job->state;
-        SetListedParts(job, persist);
+        WearStoredSkins(job, persist);
         return true;
     case 2:
         ++job->state;
-        RawSlot<82, void>(job->ref24.Get(), 0x3fffu, 6u);
+        job->outfit->ClearPartKeys(kAllParts, kUnusedCategories);
         return true;
     case 3: {
         ++job->state;
-        const SkinKey outfitKey = OutfitKey(job->ref20.Get());
-        CASRef segment;
-        Persist(persist)->FindSegment(PersistKey(&outfitKey), kSegmentIid, segment.AsPPVoid());
-        RawSlot<68, void>(job->ref24.Get(), UINT32_MAX);
-        Persist(persist)->SaveResource(As<ifaces::cIGZPersistResource>(job->ref24.Get()), segment.Get());
-        Persist(persist)->RegisterSegment(As<ifaces::cIGZPersistDBSegment>(segment.Get()));
+        const SkinKey outfitKey = OutfitKey(job->character.Get());
+        cRZAutoRefCount<cIGZPersistDBSegment> file;
+        FindCharacterFile(persist, *ResourceKey(&outfitKey), file);
+        job->outfit->SetValidParts(UINT32_MAX);
+        persist->SaveResource(As<ifaces::cIGZPersistResource>(job->outfit.Get()), file.Get());
+        RegisterFile(persist, file.Get());
         return true;
     }
     case 4: {
         ++job->state;
-        void *const dialogs = RawSlot<4, void *>(DialogService());
-        if (!(job->kind & 3)) return true;
-        RawSlot<8, void>(Persist(persist)->GetResourceManager(), job->ref24.Get());
-        RawSlot<20, void>(dialogs, job->source);
-        CASRef answer;
-        RawSlot<15, void>(dialogs, job->source, kOutfitDialogId, answer.AsPPVoid());
+        cITSUIThumbnailService *const thumbnails = ThumbnailService();
+        if (!(job->kind & (kSaveFaceSkins | kEveryAge))) return true;
+        ResourceManager(persist)->CacheResource(job->outfit.Get());
+        thumbnails->RemoveSimThumbnail(job->guid);
+        cRZAutoRefCount<cIGZBuffer> picture; // made anew and stored; not used here
+        thumbnails->GetSimThumbnail(job->guid, cIGZBuffer::kIid, picture.AsPPVoid());
         return true;
     }
     case 5: {
         ++job->state;
-        SkinKey key;
         if (job->reloadRecord) {
-            CASRef record;
-            void **const out = record.AsPPVoid();
-            Persist(persist)->FindSegment(PersistKey(RawSlot<3, const SkinKey *>(job->ref24.Get(), &key)), kOutfitResourceIid, out);
-            RawSlot<7, void>(record.Get());
+            cRZAutoRefCount<cITSPersistDBSegmentWithRollback> rollback;
+            const cGZPersistResourceKey key = job->outfit->GetKey();
+            persist->FindSegment(&key, cITSPersistDBSegmentWithRollback::kIid, rollback.AsPPVoid());
+            rollback->EndRollback();
         }
-        CASRef segment;
-        Persist(persist)->FindSegment(PersistKey(RawSlot<3, const SkinKey *>(job->ref24.Get(), &key)), kSegmentIid, segment.AsPPVoid());
-        const bool result = RawSlot<10, bool>(segment.Get());
-        if (mEditedSim) RawSlot<9, void>(mEditedSim.Get(), job->source);
-        job->result = result;
+        cRZAutoRefCount<cIGZPersistDBSegment> file;
+        FindCharacterFile(persist, job->outfit->GetKey(), file);
+        const bool saved = file->Flush();
+        if (mEditedFamily) mEditedFamily->ImportLotIntoGroup1(job->guid);
+        job->result = saved;
         return true;
     }
     case 6: {
         ++job->state;
-        CASRef hook;
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, void>(framework, kOutfitHookClass, kOutfitHookIid, hook.AsPPVoid());
-        if (hook) {
-            RawSlot<3, void>(hook.Get());
-            void *const target = hook.Get();
-            RawSlot<10, void>(target, RawSlot<6, uint32_t>(job->ref24.Get(), 1u));
+        cRZAutoRefCount<ifaces::cITSSaveGameInfo> info;
+        GZCOM()->GetClassObject(kSaveGameInfoClass, kSaveGameInfoIid, info.AsPPVoid());
+        if (info) {
+            info->Fill();
+            info->Save(job->outfit->GetGroup(), 1);
         }
         return true;
     }

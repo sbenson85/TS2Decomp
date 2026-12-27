@@ -7,8 +7,9 @@
 // 0x50f560, std::vector<ActionRecord>::_Reallocate_exactly
 // ---------------------------------------------------------------------------------------------------------------------
 
-void __fastcall ActionRecordsReallocateExactly(ActionRecordVector *self, void *, const uint32_t *newCapacity)
+void ActionRecordVector::ReallocateExactly(const uint32_t *newCapacity)
 {
+    ActionRecordVector *self = this;
     std::allocator<ActionRecord> allocator;
     const size_t capacity = *newCapacity;
     const size_t size = static_cast<size_t>(self->mLast - self->mFirst);

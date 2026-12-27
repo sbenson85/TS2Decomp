@@ -93,14 +93,12 @@ bool cGZCommandParameterSet::FindText(int32_t index, const char *text, uint32_t 
     cRZVariant *value = cGZCommandParameterSet::FindParameter(static_cast<uint32_t>(index));
     if (value == nullptr) return false;
     cRZString converted;
-    converted.Construct();
     const bool gotText = value->GetValString(*converted.AsInterface(), 0, ' ');
     bool found = false;
     if (gotText) {
         const int32_t at = converted.Find(text, 0, static_cast<uint8_t>(flags) != 0) /* bool: the callee reads the low byte */;
         found = at != -1 && converted.mString.size() == std::strlen(text);
     }
-    converted.Destruct();
     return found;
 }
 

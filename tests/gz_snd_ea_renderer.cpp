@@ -15,9 +15,9 @@
 // 0xb13b11, 0xb12e97, the folded slot 5); cIGZSnd3DListenerEx (0xb1327b, 0xb13c08, 0xb12fda, 0xb13506, 0xb130bc, 0xb13733,
 // 0xb13210, 0xb13bde, 0xb130a9, 0xb13720); cIGZSndEaRendererEffects (0xb13119, 0xb13a88, 0xb12f0b, 0xb12f68, 0xb136e3).
 //
-// Every object the renderer reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's
+// Every object the renderer reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's
 // cell 0x10c9378), the sound renderer service (slots 30 / 31 / 32 / 35 / 36; 32 runs the callback on three sounds) and
-// sounds that answer QueryInterface 0x6b0446eb by a mask. EA's library functions are stand-ins on both sides (they log
+// sounds that answer QueryInterface 0x6b0446eb by a mask. EA's library functions (src/audio/EaSoundMixer.h) are stand-ins on both sides (they log
 // their arguments, write every byte of their out arguments and answer from the op's random stream); the 3 x 3 inverse
 // 0x1a62e0 runs for real. The game's operator new / delete (0x824632 / 0x824624) are ours. Compared after every operation:
 // the result and out words, every field (the never-written bytes on the 0xc5 route, filled with 0xc5 after a factory),
@@ -27,6 +27,7 @@
 #include "shape.h"
 #include "ts_services_fixture.h"
 
+#include "audio/EaSoundMixer.h"
 #include "game/game.h"
 #include "gz/cGZSndEaRenderer.h"
 
@@ -511,15 +512,20 @@ DIFF_TEST(SndEaRenderer_Run, 0xb12ce3)
     globals.SetWord(0x10c9378, 0);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch p1(0xe7362, shape::CodeOf(&EaLock)), p2(0xe7370, shape::CodeOf(&EaUnlock)),
-        p3(0xe737d, shape::CodeOf(&EaSetLevel)), p4(0xe7442, shape::CodeOf(&Ea7442)), p5(0xe746e, shape::CodeOf(&Ea746e)),
-        p6(0xe74b2, shape::CodeOf(&Ea74b2)), p7(0xe74f7, shape::CodeOf(&Ea74f7)), p8(0xe7506, shape::CodeOf(&Ea7506)),
-        p9(0xe754c, shape::CodeOf(&Ea754c)), p10(0xe75ab, shape::CodeOf(&Ea75ab)), p11(0xe75e1, shape::CodeOf(&Ea75e1)),
-        p12(0xe7617, shape::CodeOf(&Ea7617)), p13(0xe7668, shape::CodeOf(&Ea7668)), p14(0xe7748, shape::CodeOf(&Ea7748)),
-        p15(0xe772c, shape::CodeOf(&Ea772c)), p16(0xe7699, shape::CodeOf(&Ea7699)), p17(0xe7739, shape::CodeOf(&Ea7739)),
-        p18(0xe7768, shape::CodeOf(&Ea7768)), p19(0xe7779, shape::CodeOf(&Ea7779)), p20(0xe7788, shape::CodeOf(&Ea7788)),
-        p21(0xe779d, shape::CodeOf(&Ea779d)), p22(0xe7895, shape::CodeOf(&Ea7895)), p23(0xe78bc, shape::CodeOf(&Ea78bc)),
-        p24(0xe7811, shape::CodeOf(&Ea7811));
+    // Our renderer calls our library: both bodies of each call go to the same stand-in.
+    using isnd::EffectBus;
+    shape::StandIn p1(0xe7362, &isnd::EnterCritical, &EaLock), p2(0xe7370, &isnd::LeaveCritical, &EaUnlock),
+        p3(0xe737d, &isnd::SetMasterVolume, &EaSetLevel), p4(0xe7442, &isnd::SetMaxStreams, &Ea7442),
+        p5(0xe746e, &isnd::QueryOutputMode, &Ea746e), p6(0xe74b2, &isnd::SetOutputMode, &Ea74b2),
+        p7(0xe74f7, &isnd::GetOutputMode, &Ea74f7), p8(0xe7506, &isnd::ClampSampleRate, &Ea7506),
+        p9(0xe754c, &isnd::SetSampleRate, &Ea754c), p10(0xe75ab, &isnd::GetSampleRate, &Ea75ab),
+        p11(0xe75e1, &isnd::GetDeviceMaxVoices, &Ea75e1), p12(0xe7617, &isnd::SetVoiceCount, &Ea7617),
+        p13(0xe7668, &isnd::GetVoiceCount, &Ea7668), p14(0xe7748, &isnd::SetWorkBuffer, &Ea7748),
+        p15(0xe772c, &isnd::IsInitialized, &Ea772c), p16(0xe7699, &isnd::Initialize, &Ea7699),
+        p17(0xe7739, &isnd::Terminate, &Ea7739), p18(0xe7768, &isnd::SetMixCallback, &Ea7768),
+        p19(0xe7779, &isnd::GetEffectBusCount, &Ea7779), p20(0xe7788, &isnd::SetEffectBusCount, &Ea7788),
+        p21(0xe779d, &isnd::OpenEffectBus, &Ea779d), p22(0xe7895, &EffectBus::SetPreset, &Ea7895),
+        p23(0xe78bc, &EffectBus::Close, &Ea78bc), p24(0xe7811, &EffectBus::SetLevel, &Ea7811);
 
     for (uint32_t seed = 1; seed <= 2500; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);

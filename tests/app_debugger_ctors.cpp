@@ -1,5 +1,5 @@
 // Differential tests for the constructors and small pieces of the log setup (src/app/AppDebugger.*):
-//   0x1bf8fb LogServiceHolder::Acquire, 0x1b4f60 / 0x1b4fab the stream bases, 0xc9c2e2 cRZStdAdapter,
+//   0x1bf8fb LogServiceHolder::Acquire, 0x1b4f60 / 0x1b4fab the stream bases, 0xc9c2e2 nGZLog::cRZStdAdapter,
 //   0x1b9cad StoreCurrentThreadId and
 //   0xca9bf0 cTSWinCheatConsole.
 //
@@ -8,8 +8,12 @@
 // pointers (a std::string's buffer when it outgrew the small buffer, the critical section's block, the id
 // set's head), which are blanked in copies and checked separately.
 #include "app/AppDebugger.h"
+#include "app/cTSWinCheatConsole.h"
+#include "rz/RZFileStreams.h"
+#include "rz/nGZLog.h"
 #include "app_debugger_fakes.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -85,9 +89,7 @@ void CompareBlocks(difftest::Context &ctx, const char *what, const Block &blk, s
         std::memset(ca.data() + off, 0, 4);
         std::memset(cb.data() + off, 0, 4);
     }
-    if (ca != cb) {
-        size_t first = 0;
-        while (ca[first] == cb[first]) ++first;
+    if (const size_t first = vtpair::FirstDiffBytes(ca.data(), cb.data(), ca.size()); first != ca.size()) {
         ctx.Fail("%s: blocks differ at +0x%zx (original %02x, ours %02x)", what, first, ca[first], cb[first]);
     }
 }
@@ -143,7 +145,7 @@ DIFF_TEST(AppDebugger_LogServiceHolder_Acquire, 0x1bf8fb)
             std::vector<std::string> logs[2];
             for (int side = 0; side < 2; ++side) {
                 LogServiceHolder holder;
-                holder.mService = reinterpret_cast<void *>(0xdeadbeef); // must be cleared whatever happens
+                holder.mService = reinterpret_cast<nGZLog::cIService *>(0xdeadbeef); // must be cleared whatever happens
                 adt::ResetSide();
                 returned[side] = side == 0 ? original(&holder) : holder.Acquire();
                 results[side] = holder.mService;
@@ -160,18 +162,24 @@ DIFF_TEST(AppDebugger_LogServiceHolder_Acquire, 0x1bf8fb)
     *frameworkGlobal = saved;
 }
 
+// The stream base constructors the adapter and the console run: 0x1b4f60 (cRZOStream's, through the console's stream part) and 0x1b4fab (cRZTextOStream's, under its C name). Our side stores our tables (vtable pairs).
 DIFF_TEST(AppDebugger_StreamBases, 0x1b4f60)
 {
-    auto origOStream = ctx.Original<OStreamBase *(__thiscall *)(void *)>(0x1b4f60);
-    auto origText = ctx.Original<OStreamBase *(__thiscall *)(void *)>(0x1b4fab);
+    using Ctor = void *(__thiscall *)(void *);
+    auto origOStream = ctx.Original<Ctor>(0x1b4f60);
+    auto origText = ctx.Original<Ctor>(0x1b4fab);
+    auto oursOStream = reinterpret_cast<Ctor>(const_cast<uint8_t *>(&cRZOStream_Constructor));
+    auto oursText = reinterpret_cast<Ctor>(const_cast<uint8_t *>(&cRZTextOStream_Constructor));
     for (uint32_t seed = 1; seed <= 6; ++seed) {
         for (int text = 0; text < 2; ++text) {
-            Block blk = MakeBlock(OStreamBase::kSize, seed);
-            auto *ra = text ? origText(blk.a) : origOStream(blk.a);
-            auto *rb = text ? reinterpret_cast<OStreamBase *>(blk.b)->ConstructTextOStream() : reinterpret_cast<OStreamBase *>(blk.b)->ConstructOStream();
+            Block blk = MakeBlock(sizeof(cRZOStream), seed);
+            void *ra = text ? origText(blk.a) : origOStream(blk.a);
+            void *rb = text ? oursText(blk.b) : oursOStream(blk.b);
             ++ctx.cases;
-            if (reinterpret_cast<uint8_t *>(ra) != blk.a || reinterpret_cast<uint8_t *>(rb) != blk.b || std::memcmp(blk.a, blk.b, blk.size + kTail) != 0)
+            if (ra != blk.a || rb != blk.b || !vtpair::SameBytes(blk.a, blk.b, blk.size + kTail))
                 ctx.Fail("seed %u text %d: constructor differs", seed, text);
+            if (!vtpair::IsTableOf(vtpair::WordAt(blk.b), vtpair::Side::Ours, text ? cRZTextOStream::kVTable : cRZOStream::kVTable))
+                ctx.Fail("seed %u text %d: our side stored another table", seed, text);
             FreeBlock(blk);
         }
     }
@@ -179,14 +187,15 @@ DIFF_TEST(AppDebugger_StreamBases, 0x1b4f60)
 
 DIFF_TEST(AppDebugger_StdAdapter_Construct, 0xc9c2e2)
 {
-    auto orig = ctx.Original<cRZStdAdapter *(__thiscall *)(void *, int32_t, const char *)>(0xc9c2e2);
+    auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t, const char *)>(0xc9c2e2);
     uint32_t seed = 1;
     for (const char *text : kTexts) {
-        for (int32_t target : {0, 1, -1, 0x12345678}) {
-            Block blk = MakeBlock(cRZStdAdapter::kSize, seed++);
-            auto *ra = orig(blk.a, target, text);
-            auto *rb = reinterpret_cast<cRZStdAdapter *>(blk.b)->Construct(target, text);
-            if (reinterpret_cast<uint8_t *>(ra) != blk.a || reinterpret_cast<uint8_t *>(rb) != blk.b) ctx.Fail("seed %u: wrong return", seed);
+        for (uint32_t target : {0u, 1u, 0xffffffffu, 0x12345678u}) {
+            Block blk = MakeBlock(sizeof(nGZLog::cRZStdAdapter), seed++);
+            void *ra = orig(blk.a, target, text);
+            auto *rb = ::new (blk.b) nGZLog::cRZStdAdapter(target, text);
+            if (ra != blk.a || rb != static_cast<void *>(blk.b)) ctx.Fail("seed %u: wrong return", seed);
+            if (!vtpair::IsTableOf(vtpair::WordAt(rb), vtpair::Side::Ours, nGZLog::cRZStdAdapter::kVTable)) ctx.Fail("seed %u: our table", seed);
             CompareBlocks(ctx, "cRZStdAdapter", blk, {0x14}, {});
             DestroyString(blk.a, 0x14);
             DestroyString(blk.b, 0x14);
@@ -220,7 +229,7 @@ DIFF_TEST(AppDebugger_CheatConsole_Construct, 0xca9bf0)
     for (uint32_t seed = 1; seed <= 8; ++seed) {
         Block blk = MakeBlock(cTSWinCheatConsole::kSize, seed);
         auto *ra = orig(blk.a);
-        auto *rb = reinterpret_cast<cTSWinCheatConsole *>(blk.b)->Construct();
+        auto *rb = ::new (blk.b) cTSWinCheatConsole();
         if (reinterpret_cast<uint8_t *>(ra) != blk.a || reinterpret_cast<uint8_t *>(rb) != blk.b) ctx.Fail("seed %u: wrong return", seed);
         auto *ca = reinterpret_cast<cTSWinCheatConsole *>(blk.a);
         auto *cb = reinterpret_cast<cTSWinCheatConsole *>(blk.b);
@@ -233,8 +242,8 @@ DIFF_TEST(AppDebugger_CheatConsole_Construct, 0xca9bf0)
         auto *ba = *reinterpret_cast<cRZCriticalSection::Block **>(blk.a + 0xb0);
         auto *bb = *reinterpret_cast<cRZCriticalSection::Block **>(blk.b + 0xb0);
         if (!ba || !bb || ba->lockCount != bb->lockCount) ctx.Fail("seed %u: critical section block missing or lock count differs", seed);
-        ca->mIds.~set();
-        cb->mIds.~set();
+        ca->mIds.~MessageIdSet();
+        cb->mIds.~MessageIdSet();
         FreeBlock(blk);
     }
 }

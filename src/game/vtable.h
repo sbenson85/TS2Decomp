@@ -3,22 +3,39 @@
 #include <bit>
 #include <type_traits>
 
+#if TS2_SLOTTRACE
+#include "hook/slottrace.h" // SlotObject carries the call's source location (the runtime receiver map, a diagnostic)
+#else
+// The object parameter of the slot-call helpers (and of file-local ones): a plain pointer. In a TS2_SLOTTRACE build
+// (CMakeLists.txt, src/hook/slottrace.h) it also carries each call's source location, for tools/slotrecv.py.
+using SlotObject = const void *;
+using MutableSlotObject = void *;
+#endif
+
 // Calls through an object's own vtable, as the original code does with `call [eax+N]`: slot N/4 of
 // the vtable at offset 0 of `object` (pass the subobject for secondary bases). Use this rather than
 // C++ virtual calls when the object may be a game object carrying a game vtable.
 //   VirtualSlot<uint32_t(__thiscall *)(void *)>(this, 1)(this);   // AddRef
-template <typename Fn> __forceinline Fn VirtualSlot(const void *object, int slot)
+template <typename Fn> __forceinline Fn VirtualSlot(SlotObject object, int slot)
 {
+#if TS2_SLOTTRACE
+    return reinterpret_cast<Fn>((*static_cast<void *const *const *>(slottrace::Note(object, slot)))[slot]);
+#else
     return reinterpret_cast<Fn>((*static_cast<void *const *const *>(object))[slot]);
+#endif
 }
 
 // Views a game object (or subobject: pass the address its vtable pointer sits at) as one of the
 // generated interfaces (`#include "ifaces/<Name>.h"`, tools/ifacegen.py), so calls through its vtable
 // are named virtual calls: As<ifaces::PersonInputHolder>(holder)->IsWaiting(). Prefer this to
 // VirtualSlot once the slot has a method fact in db/methods/.
-template <typename Iface> __forceinline Iface *As(const void *object)
+template <typename Iface> __forceinline Iface *As(SlotObject object)
 {
+#if TS2_SLOTTRACE
+    return static_cast<Iface *>(const_cast<void *>(slottrace::NoteView(object)));
+#else
     return static_cast<Iface *>(const_cast<void *>(object));
+#endif
 }
 
 // VirtualCall<Fn, kSlot>(object, args...): the same call as VirtualSlot<Fn>(object, kSlot)(object, args...)
@@ -59,22 +76,30 @@ template <int N, typename R, typename T, typename... A> struct Slot<N, R(__cdecl
 } // namespace vtable_detail
 
 template <typename Fn, auto kSlot, typename... Args>
-__forceinline typename vtable_detail::Slot<static_cast<int>(kSlot), Fn>::Result VirtualCall(const void *object, Args &&...args)
+__forceinline typename vtable_detail::Slot<static_cast<int>(kSlot), Fn>::Result VirtualCall(SlotObject object, Args &&...args)
 {
     using S = vtable_detail::Slot<static_cast<int>(kSlot), Fn>;
     using R = typename S::Result;
+#if TS2_SLOTTRACE
+    S *const receiver = static_cast<S *>(const_cast<void *>(slottrace::Note(object, static_cast<int>(kSlot))));
+    if constexpr (std::is_same_v<R, bool>)
+        return std::bit_cast<bool>(static_cast<uint8_t>(receiver->call(static_cast<Args &&>(args)...)));
+    else
+        return static_cast<R>(receiver->call(static_cast<Args &&>(args)...));
+#else
     if constexpr (std::is_same_v<R, bool>) // al as it is, like a bool-returning call: not normalised to 0/1
         return std::bit_cast<bool>(static_cast<uint8_t>(
             static_cast<S *>(const_cast<void *>(object))->call(static_cast<Args &&>(args)...)));
     else
         return static_cast<R>(static_cast<S *>(const_cast<void *>(object))->call(static_cast<Args &&>(args)...));
+#endif
 }
 
 // RawSlot<N, R>(object, args...): VirtualCall of slot N as a __thiscall returning R (default uint32_t) and taking the
 // arguments' own types, for slots nobody has named yet. Still a raw slot call (tools/slotcalls.py lists them,
 // tools/guard.py warns on new ones): once a slot's purpose is known, give it a method fact and call it by name
 // (docs/lane/write.md). Not __forceinline, like the file-local copies it replaced (their code must not change).
-template <int S, class R = uint32_t, class... A> R RawSlot(const void *object, A... a)
+template <int S, class R = uint32_t, class... A> R RawSlot(SlotObject object, A... a)
 {
     return VirtualCall<R(__thiscall *)(void *, A...), S>(object, a...);
 }

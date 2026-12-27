@@ -6,7 +6,7 @@
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "rz/StaticGetters.h"   // GetDirectorFrameworkObject: the COM
+#include "rz/StaticGetters.h"   // GZCOM: the COM
 #include "rz/StringKeyParser.h" // cRZStringHelpers::EndsWith
 #include "rz/cRZIniFile.h"      // cRZIniStringHelpers: TrimBoth, SplitOff
 #include "rz/cRZString.h"
@@ -157,7 +157,7 @@ void cDataListItem::Clear()
         return;
     case kString:
     case kByteArray:
-        std::free(reinterpret_cast<void *>(uintptr_t(mValue[0])));
+        std::free(mString); // either heap pointer: the same word
         break;
     case kList:
         // each item released as its node goes, first to last (the list's _Tidy, 0x46f7f0 / 0x46f6d0)
@@ -237,36 +237,36 @@ void cDataListItem::SetString(const char *text)
 {
     Clear(); // a string is always copied afresh, also over a string
     mType = kString;
-    mValue[0] = 0;
+    mString = nullptr;
     if (text == nullptr) return;
     const size_t size = std::strlen(text) + 1;
-    void *copy = std::malloc(size);
+    char *const copy = static_cast<char *>(std::malloc(size));
     std::memcpy(copy, text, size);
-    mValue[0] = uint32_t(uintptr_t(copy));
+    mString = copy;
 }
 
-const char *cDataListItem::GetString() { return reinterpret_cast<const char *>(uintptr_t(mValue[0])); }
+const char *cDataListItem::GetString() { return mString; }
 
 void cDataListItem::SetByteArray(const void *data, uint32_t size)
 {
     if (mType == kByteArray && mValue[1] == size) { // same size: copied over the old bytes
-        if (size != 0) std::memcpy(reinterpret_cast<void *>(uintptr_t(mValue[0])), data, size);
+        if (size != 0) std::memcpy(mBytes, data, size);
         return;
     }
     Clear();
     mType = kByteArray;
     mValue[1] = size;
-    mValue[0] = 0;
+    mBytes = nullptr;
     if (size == 0) return;
-    void *copy = std::malloc(size);
-    mValue[0] = uint32_t(uintptr_t(copy));
+    uint8_t *const copy = static_cast<uint8_t *>(std::malloc(size));
+    mBytes = copy;
     std::memcpy(copy, data, size);
 }
 
 const void *cDataListItem::GetByteArray(uint32_t *size)
 {
     *size = mValue[1];
-    return reinterpret_cast<const void *>(uintptr_t(mValue[0]));
+    return mBytes;
 }
 
 // ---- the list ----
@@ -355,7 +355,7 @@ uint32_t cDataListItem::GetCount() { return mValue[1]; }
 cIDataListItem *cDataListItem::NewItem()
 {
     void *item = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(kClassId, kIid, &item);
+    GZCOM()->GetClassObject(kClassId, kIid, &item);
     return static_cast<cIDataListItem *>(item);
 }
 
@@ -365,7 +365,7 @@ void cDataListItem::Write(ifaces::cIGZPersistWriter *writer)
 {
     if (GetType() == kNone) return;
     writer->SetByte(uint8_t(GetType()));
-    writer->WriteRZCharStr(const_cast<char *>(GetName()));
+    writer->WriteRZCharStr(GetName());
     switch (GetType()) {
     case kBool:
         writer->SetUint8(GetBool());

@@ -1,11 +1,9 @@
 // The meta-particles effect and the surface it lives over (lane XA, rendering row E8): the collision with the height field and
-// the placing of a new particle on it. The surface object is the owner's: slot 5 the height at (x, y) (on the x87 stack), slot
-// 6 the normal there. Scalar SSE single with the first-operand NaN rule of fx::Add / fx::Mul.
+// the placing of a new particle on it. The surface object is the owner's (cITSParticleSurface): its height and normal at
+// (x, y). Scalar SSE single with the first-operand NaN rule of fx::Add / fx::Mul.
 #include "ts/cTSMetaParticlesEffect.h"
 
 #include "compgeom/Rigid.h"
-#include "game/game.h"
-#include "game/vtable.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
 #include "ts/cTSParticlesDescription.h"
@@ -23,9 +21,6 @@ using fx::Vector3;
 
 namespace {
 
-using SurfaceHeight = float(__thiscall *)(void *, float, float);
-using SurfaceNormal = Vector3 *(__thiscall *)(void *, Vector3 *, float, float);
-
 constexpr uint32_t kLowTerrainFollow = 0x400, kLowTerrainRepel = 0x100, kLowKeepBelow = 0x80, kLowHeightRange = 0x10000,
                    kLowOnTerrain = 0x4000, kLowOnBase = 0x8000, kLowWalkHeading = 0x1000000;
 constexpr uint32_t kHighCeiling = 2;
@@ -35,7 +30,7 @@ constexpr uint32_t kHighCeiling = 2;
 // 0xbfe480.
 bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vector3 *where, float step)
 {
-    void *const surface = mSurface.Get();
+    cITSParticleSurface *const surface = Surface();
     if (!surface) return true;
     const cTSMetaParticlesDescription *const d = mDescription;
     const uint32_t low = static_cast<uint32_t>(d->mFlags);
@@ -68,7 +63,7 @@ bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vec
         }
     }
     if (low & kLowTerrainFollow) {
-        const float height = VirtualCall<SurfaceHeight, 5>(surface, point.x, point.y);
+        const float height = surface->GetHeight(point.x, point.y);
         *position = {point.x, point.y, height};
         mWorld.ToLocal(position);
         return true;
@@ -83,11 +78,11 @@ bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vec
         Vector3 p = {Add(Div(sx, divisor), position->x), Add(Div(sy, divisor), position->y), Add(Div(sz, divisor), position->z)};
         mWorld.Apply(&p);
         if (!(p.x > 0.0f) || !(p.y > 0.0f) || !(mSurfaceRange[0] > p.x) || !(mSurfaceRange[1] > p.y)) return true;
-        const float over = p.z - VirtualCall<SurfaceHeight, 5>(surface, p.x, p.y);
+        const float over = p.z - surface->GetHeight(p.x, p.y);
         if (d->mTerrainRepel[4] > over) return false;
         if (!(d->mTerrainRepel[0] > over)) return true;
         Vector3 buffer;
-        const Vector3 n = *VirtualCall<SurfaceNormal, 6>(surface, &buffer, p.x, p.y);
+        const Vector3 n = *surface->GetNormal(&buffer, p.x, p.y);
         const float t = Sub(d->mTerrainRepel[0], over);
         const float time = Mul(step, d->mTerrainRepel[1]);
         const float t2 = Mul(t, t);
@@ -117,12 +112,12 @@ bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vec
     }
     if (d->mBounce == 0.0f) {
         // No bounce: a particle under the surface is put on it and loses the speed into it.
-        const float height = VirtualCall<SurfaceHeight, 5>(surface, point.x, point.y);
+        const float height = surface->GetHeight(point.x, point.y);
         if (!(low & kLowKeepBelow) && !(height > point.z)) return true;
         *position = {point.x, point.y, height};
         mWorld.ToLocal(position);
         Vector3 buffer;
-        const Vector3 n = *VirtualCall<SurfaceNormal, 6>(surface, &buffer, point.x, point.y);
+        const Vector3 n = *surface->GetNormal(&buffer, point.x, point.y);
         const float into = -static_cast<float>(nGZCompGeom::Dot87(&velocity->x, &n.x));
         if (!(into > 0.0f)) return true;
         velocity->x = Add(Mul(n.x, into), velocity->x);
@@ -131,8 +126,8 @@ bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vec
         return true;
     }
     // A bounce: only a particle under the surface, and then the surface's height is asked again (twice in all).
-    if (!(VirtualCall<SurfaceHeight, 5>(surface, point.x, point.y) > point.z)) return true;
-    const float height = VirtualCall<SurfaceHeight, 5>(surface, point.x, point.y);
+    if (!(surface->GetHeight(point.x, point.y) > point.z)) return true;
+    const float height = surface->GetHeight(point.x, point.y);
     if (mHasSurfaceEffect[0]) {
         const Vector3 hit = {point.x, point.y, height};
         SpawnSurfaceEffect("_terrain", &hit);
@@ -145,7 +140,7 @@ bool cTSMetaParticlesEffect::CollideSurface(cTSMetaParticle *particle, const Vec
     *position = {point.x, point.y, height};
     mWorld.ToLocal(position);
     Vector3 buffer;
-    Vector3 n = *VirtualCall<SurfaceNormal, 6>(surface, &buffer, point.x, point.y);
+    Vector3 n = *surface->GetNormal(&buffer, point.x, point.y);
     fx::MetaRotateBack(&mWorld, nullptr, &n);
     const double dot = nGZCompGeom::Dot87(&n.x, &velocity->x);
     const float k = static_cast<float>(dot * static_cast<double>(Add(d->mBounce, 1.0f)));
@@ -165,12 +160,12 @@ bool cTSMetaParticlesEffect::SnapToSurface(cTSMetaParticle *particle)
     mWorld.Rotate(&p);
     const float sx = Add(Mul(p.x, mWorld.scale), mWorld.translation.x);
     const float sy = Add(Mul(p.y, mWorld.scale), mWorld.translation.y);
-    void *const surface = mSurface.Get();
+    cITSParticleSurface *const surface = Surface();
     if (!surface || !(sx >= 0.0f) || !(sy >= 0.0f) || !(mSurfaceRange[0] > sx) || !(mSurfaceRange[1] > sy)) {
         particle->mAlive = 0;
         return false;
     }
-    const float height = VirtualCall<SurfaceHeight, 5>(surface, sx, sy);
+    const float height = surface->GetHeight(sx, sy);
     if (low & kLowHeightRange) {
         const float rel = Sub(height, mSurfaceBase);
         if (d->mHeightRange.x > rel || rel > d->mHeightRange.y) {

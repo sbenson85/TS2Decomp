@@ -8,7 +8,7 @@
 // the +0x80 string) put in by test code on both sides; then random operations: Init (0x369140), Shutdown (0x36c630),
 // DoMessage (0x3668d0 on the +4 face: a null message, message 0xdc or others, the generate flag +0x173 on and off, a
 // holder or none), QueryInterface (0x369530: ids 1, 0xbc4a393, 0x452294aa, others; a null out), Release (0x3697e0:
-// counts 1, 2, 5), LoadDefinitions (0x369590: 0..3 files, some missing, short and long names; the parser's command
+// counts 1, 2, 5), each also through the +4 face's adjustor thunks 0x36957d / 0x3697f5 (lane 261112d), LoadDefinitions (0x369590: 0..3 files, some missing, short and long names; the parser's command
 // adding definitions or not), the definitions' Clear (0x3f7a20, through the map erase 0x362470), the initialised and
 // generate bytes set; then the destructor (0x362de0, the erase again) or the deleting destructor (0x3630f0, flags 0, 1,
 // 3, random) under a delete recorder.
@@ -19,14 +19,15 @@
 // parser (a two-word box: its own logging vtable, and a virtual-base table whose entry 1 reaches a fake that counts the
 // release), the message and its holder, the counted members. Stood in on both sides: the message-id walks 0x1c0458 /
 // 0x1c081e, cRZFile::PathExists 0x1c1242 (a name exists unless it starts with 'x'), cTSAppCommonImpl slot 5 0x1d0c60
-// (the seed's file list), cTSSliceImposterCreator's constructor 0xb51100 (fills its 0x88 bytes) and destructor 0xb51300,
-// Shutdown's generation helpers 0x369800 / 0x3698f0. Compared after the build and every operation: the result and out
+// (the seed's file list), Shutdown's generation helpers 0x369800 / 0x3698f0. The +0xb0 member cTSSliceImposterCreator
+// is real on both sides (the original's constructor 0xb51100 and destructor 0xb51300 against ours, lane 261129n). Compared after the build and every operation: the result and out
 // word, every field (the padding bytes too on the constructor route), the message ids, the definitions (names, values,
 // pairs), the +0x1bc map, the event log, every fake's count; at the end the deletes in order (block, size).
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "app/AppInit.h"
 #include "game/game.h"
@@ -36,6 +37,7 @@
 #include "rz/cRZString.h"
 #include "sg/cLotImposterManager.h"
 #include "ts/cTSCatalog.h"
+#include "rz/StaticGetters.h"
 
 #include <array>
 #include <bit>
@@ -61,9 +63,21 @@ using nTSSG::cImposterStringPair;
 using nTSSG::cLotImposterManager;
 using Mgr = cLotImposterManager;
 
+const void *OurCommandVT()
+{
+    static const nTSSG::cObjectImposterCommand sample;
+    const void *vt;
+    std::memcpy(&vt, &sample, sizeof(vt));
+    return vt;
+}
+const vtpair::Entry kCommandPairs[] = {
+    {"nTSSG::cObjectImposterCommand", nTSSG::cObjectImposterCommand::kVTable, &OurCommandVT},
+};
+REGISTER_VT_PAIRS(kCommandPairs);
+
 enum : unsigned { fFramework = 0, fPlacement, fPlacementOld, fParserBase, fVBase, fMessage, fHolder, fMaterials, fRef0 };
 enum : uint32_t {
-    evSelf = 0x5100, evWalk5, evWalk6, evPlacement, evSliceCtor, evSliceDtor, evGenA, evGenB, evExists, evList, evParser,
+    evSelf = 0x5100, evWalk5, evWalk6, evPlacement, evGenA, evGenB, evExists, evList, evParser,
     evCommand, evText,
 };
 
@@ -94,7 +108,6 @@ struct World {
     std::vector<std::string> files;
     bool placement, holder, commandAdds;
     uint32_t type;
-    uint8_t slicePattern;
 };
 World gWorld;
 void *gDefs; // what the parser's slot 3 was given
@@ -153,7 +166,10 @@ uint32_t __fastcall ParserSlot4(void *self, void *, void *command)
     Ev(evParser), Ev(4), Ev(Norm(P(self))), Ev(Norm(P(command)));
     if (command) {
         const auto *w = static_cast<const uint32_t *>(command);
-        Ev(Norm(w[0])), Ev(w[1]), Ev(w[2]); // (+0xc, the state, is the parser's to set: left as the heap had it)
+        const auto vt = reinterpret_cast<const void *>(uintptr_t(w[0]));
+        Ev(vtpair::IsTable(vt, nTSSG::cObjectImposterCommand::kVTable) ? nTSSG::cObjectImposterCommand::kVTable
+                                                                       : Norm(w[0])),
+            Ev(w[1]), Ev(w[2]); // (+0xc, the state, is the parser's to set: left as the heap had it)
         gCommands.push_back(command);
     }
     return 1;
@@ -219,14 +235,6 @@ void *__cdecl StandPlacement()
     Ev(evPlacement);
     return gWorld.placement ? &F(fPlacement) : nullptr;
 }
-void *__fastcall StandSliceCtor(void *self, void *)
-{
-    Ev(evSliceCtor), Ev(Norm(P(self)));
-    auto *bytes = static_cast<uint8_t *>(self);
-    for (uint32_t i = 0; i < 0x88; ++i) bytes[i] = uint8_t(i * 13 + gWorld.slicePattern);
-    return self;
-}
-void __fastcall StandSliceDtor(void *self, void *) { Ev(evSliceDtor), Ev(Norm(P(self))); }
 void __fastcall StandGenA(void *self, void *) { Ev(evGenA), Ev(Norm(P(self))); }
 void __fastcall StandGenB(void *self, void *) { Ev(evGenB), Ev(Norm(P(self))); }
 bool __cdecl StandPathExists(const cIGZString &path)
@@ -250,6 +258,17 @@ uint32_t W(const uint8_t *o, uint32_t off)
     uint32_t w;
     std::memcpy(&w, o + off, 4);
     return w;
+}
+// Our cTSSliceImposterCreator's vtable word (from one built on the stack).
+uint32_t OurSliceVTable()
+{
+    static const uint32_t vt = [] {
+        ::cTSSliceImposterCreator probe;
+        uint32_t w;
+        std::memcpy(&w, &probe, 4);
+        return w;
+    }();
+    return vt;
 }
 // masked: the constructor's padding bytes are the heap's (the factory route); destroyed: after the destructor.
 void DumpObject(Blob &b, const uint8_t *o, bool masked, bool destroyed)
@@ -275,7 +294,20 @@ void DumpObject(Blob &b, const uint8_t *o, bool masked, bool destroyed)
     for (uint32_t off = 0x3c; off < 0x5c; off += 4) ptr(off);
     vec(0x5c), vec(0x68), vec(0x74);
     ptr(0x80), str(0x84), d(0x9c);
-    for (uint32_t off = 0xa0; off < 0x140; off += 4) d(off); // +0xa0..+0xac, the slice creator, +0x138, +0x13c
+    for (uint32_t off = 0xa0; off < 0xb0; off += 4) d(off);
+    // The slice creator (+0xb0, cTSSliceImposterCreator, real on both sides since lane 261129n: the original's
+    // constructor 0xb51100 / destructor 0xb51300 against ours). Its vtable and its name's string vtable as which side's
+    // (the image's or ours), the name's text, the level size, the vectors, the set, the scalars; the origin and extent
+    // are left unset by both constructors (the heap's bytes on the factory route); after the destructor only the
+    // vtable (the members' own destroyed state differs between the two STLs; their frees are in the delete record).
+    const uint32_t creatorVT = W(o, 0xb0);
+    b.push_back(creatorVT == uint32_t(P(GameAddress<void>(0xe85fec))) || creatorVT == OurSliceVTable() ? 0x5ce : creatorVT);
+    if (!destroyed) {
+        d(0xb4), str(0xb8), d(0xd0), d(0xd4), vec(0xd8), vec(0xe4);
+        for (uint32_t off = 0xf0; off < 0x100; off += 4) b.push_back(masked ? 0 : W(o, off));
+        vec(0x100), head(0x10c), d(0x110), d(0x114), d(0x118), d(0x11c), byte(0x120), d(0x124), vec(0x128), d(0x134);
+    }
+    d(0x138), d(0x13c);
     vec(0x140), d(0x14c), d(0x150), vec(0x154);
     for (uint32_t off = 0x160; off < 0x174; off += 4) d(off);
     byte(0x174);
@@ -408,15 +440,14 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
     globals.Set(0x10f8fcc, &F(fMaterials)); // GetCachedQueriedObject: the material manager (the handles' slot 21)
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch placement(0x20e0b2, shape::CodeOf(&StandPlacement));
-    shape::CodePatch sliceCtor(0xb51100, shape::CodeOf(&StandSliceCtor));
-    shape::CodePatch sliceDtor(0xb51300, shape::CodeOf(&StandSliceDtor));
+    shape::StandIn placement{0x20e0b2u, &GetWorldDB, &StandPlacement};
+    OurSliceVTable(); // its probe built before any side
     shape::StandIn genA(0x369800, &cLotImposterManager::ReleaseGenerationState, &StandGenA);
     shape::StandIn genB(0x3698f0, &cLotImposterManager::ReleaseGenerationServices, &StandGenB);
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
-    shape::StandIn list(0x1d0c60, &appinit::CommonImplSlot5, &StandCommonImpl5);
+    shape::StandIn list(0x1d0c60, &appinit::GetAppOptionList, &StandCommonImpl5);
     shape::DeleteRecorder deletes; // after the delete patch: they unwind in reverse
 
     gSelfVT[1] = reinterpret_cast<void *>(&SelfAddRef);
@@ -438,6 +469,8 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
     auto deletingO = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x3630f0);
     auto queryO = ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(0x369530);
     auto releaseO = ctx.Original<uint32_t(__thiscall *)(void *)>(0x3697e0);
+    auto faceQueryO = ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(0x36957d);
+    auto faceReleaseO = ctx.Original<uint32_t(__thiscall *)(void *)>(0x3697f5);
     auto initO = ctx.Original<bool(__thiscall *)(void *)>(0x369140);
     auto shutdownO = ctx.Original<bool(__thiscall *)(void *)>(0x36c630);
     auto messageO = ctx.Original<bool(__thiscall *)(void *, void *)>(0x3668d0);
@@ -461,7 +494,7 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
         gWorld.holder = draw(2) != 0;
         gWorld.commandAdds = draw(2) != 0;
         gWorld.type = kTypes[draw(5)];
-        gWorld.slicePattern = uint8_t(gen());
+        gen(); // (was the slice creator stand-in's fill pattern; kept so the seeds draw as before)
         const bool create = draw(3) == 0;
         Population pop{};
         if (draw(4)) {
@@ -506,26 +539,35 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
                 uint32_t result = 0;
                 ctx.Mark(kMarks[side][s.op]);
                 switch (s.op) {
-                case opInit: result = (side == 0 ? initO(o) : reinterpret_cast<Mgr *>(o)->Init()) & 0xff; break;
-                case opShutdown: result = (side == 0 ? shutdownO(o) : reinterpret_cast<Mgr *>(o)->Shutdown()) & 0xff; break;
+                case opInit: result = (side == 0 ? initO(o) : reinterpret_cast<Mgr *>(o)->Mgr::Init()) & 0xff; break;
+                case opShutdown: result = (side == 0 ? shutdownO(o) : reinterpret_cast<Mgr *>(o)->Mgr::Shutdown()) & 0xff; break;
                 case opMessage: {
                     void *message = s.a % 6 ? &F(fMessage) : nullptr;
-                    auto *face = reinterpret_cast<Mgr::MessageFace *>(o + 4);
-                    result = (side == 0 ? messageO(face, message) : face->DoMessage(message)) & 0xff;
+                    result = (side == 0 ? messageO(o + 4, message) : reinterpret_cast<Mgr *>(o)->Mgr::DoMessage(message)) & 0xff;
                     break;
                 }
                 case opQuery: {
                     const uint32_t iid = kIids[s.a % 6];
                     void **out = s.b % 5 ? reinterpret_cast<void **>(gOut) : nullptr;
                     gOut[0] = 0x5e5e5e5e;
-                    result = (side == 0 ? queryO(o, iid, out) : reinterpret_cast<Mgr *>(o)->QueryInterface(iid, out)) & 0xff;
+                    // Ours through the +4 face: its word is still our cIGZMessageTarget2 table, whose slot 0 is the
+                    // compiler's this-adjusting thunk (the game's 0x36957d).
+                    auto *face = static_cast<cIGZMessageTarget2 *>(reinterpret_cast<Mgr *>(o));
+                    if ((s.b >> 8) & 1) // through the +4 face's thunk 0x36957d
+                        result = (side == 0 ? faceQueryO(o + 4, iid, out) : face->QueryInterface(iid, out)) & 0xff;
+                    else
+                        result = (side == 0 ? queryO(o, iid, out) : reinterpret_cast<Mgr *>(o)->Mgr::QueryInterface(iid, out)) & 0xff;
                     Ev(NormOut(gOut[0]));
                     break;
                 }
                 case opRelease: {
                     const uint32_t count = kCounts[s.a % 3];
                     std::memcpy(o + 0xc, &count, 4);
-                    result = side == 0 ? releaseO(o) : reinterpret_cast<Mgr *>(o)->Release();
+                    auto *face = static_cast<cIGZMessageTarget2 *>(reinterpret_cast<Mgr *>(o));
+                    if (s.b & 1) // through the +4 face's thunk 0x3697f5
+                        result = side == 0 ? faceReleaseO(o + 4) : face->Release();
+                    else
+                        result = side == 0 ? releaseO(o) : reinterpret_cast<Mgr *>(o)->Mgr::Release();
                     break;
                 }
                 case opLoad:
@@ -551,10 +593,13 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
             deletes.Begin();
             if (ending == 0) {
                 if (side == 0) dtorO(o);
-                else reinterpret_cast<Mgr *>(o)->~Mgr();
+                else reinterpret_cast<Mgr *>(o)->Mgr::~Mgr();
             } else {
                 const uint32_t flags = kFlags[ending - 1];
-                void *r = side == 0 ? deletingO(o, flags) : static_cast<void *>(reinterpret_cast<Mgr *>(o)->DeletingDestructor(flags));
+                // Ours: the deleting destructor our table holds (word 0 is the test's logging table by now).
+                using DeletingFn = void *(__thiscall *)(void *, uint32_t);
+                const auto deletingU = reinterpret_cast<DeletingFn>(vtpair::OurTable(Mgr::kVTable)[8]);
+                void *r = side == 0 ? deletingO(o, flags) : deletingU(o, flags);
                 Ev(Norm(P(r)));
             }
             deletes.End();
@@ -594,8 +639,8 @@ DIFF_TEST(LotImposterManager_Life, 0x362a10)
 // are what is compared), populated as in the life test, then random steps. Each release of a counted member (the eight
 // slots, the vectors' entries, the virtual-base box's base) logs, as it happens, the eight slots, +0x38 and the three
 // vectors' bounds and entries, so the order of the emptying shows (a slot nulled before or after its release, a vector's
-// end moved before or after its entries go). cTSSliceImposterCreator's release 0xb518a0 is stood in (logged with the same
-// dump); the material handles' destructor (0xae8870, ours) reaches the material manager fake's slot 21.
+// end moved before or after its entries go). cTSSliceImposterCreator's release 0xb518a0 (ours since lane 261129n) is stood in on
+// both sides (logged with the same dump); the material handles' destructor (0xae8870, ours) reaches the material manager fake's slot 21.
 namespace lotimpmgr_test {
 
 uint8_t *gLeafObject; // the manager whose state each release logs
@@ -638,9 +683,8 @@ DIFF_TEST(LotImposterManager_Leaves, 0x369800)
     globals.Set(0x10f8fcc, &F(fMaterials));
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch sliceCtor(0xb51100, shape::CodeOf(&StandSliceCtor));
-    shape::CodePatch sliceDtor(0xb51300, shape::CodeOf(&StandSliceDtor));
-    shape::CodePatch sliceRelease(0xb518a0, shape::CodeOf(&StandSliceRelease));
+    shape::StandIn sliceRelease(0xb518a0, &::cTSSliceImposterCreator::Release, &StandSliceRelease);
+    OurSliceVTable();
     gVBase.vt = nullptr;
     PointBox(gVBase, gVBaseTable, fVBase);
 
@@ -662,7 +706,7 @@ DIFF_TEST(LotImposterManager_Leaves, 0x369800)
         std::mt19937 gen(seed * 2246822519u + 0x369800u);
         auto draw = [&](uint32_t n) { return uint32_t(gen() % n); };
         gWorld = World{};
-        gWorld.slicePattern = uint8_t(gen());
+        gen(); // (was the slice creator stand-in's fill pattern; kept so the seeds draw as before)
         Population pop{};
         pop.vbase = draw(3) != 0;
         pop.counted = uint8_t(gen());
@@ -746,7 +790,7 @@ DIFF_TEST(LotImposterManager_Leaves, 0x369800)
                 outcome[side].push_back(b);
             }
             gLeafObject = nullptr;
-            m->~Mgr();
+            m->Mgr::~Mgr(); // qualified: word 0 is the test's logging table by now
             ::operator delete(o);
             gEv.clear();
         }

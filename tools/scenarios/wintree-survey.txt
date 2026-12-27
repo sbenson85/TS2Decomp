@@ -1,0 +1,24 @@
+# Window-id survey (docs/ui-testing.md, "Command entry"): the profile-load-states flow with a window-tree dump and a
+# frameshot at each state, so the ids that clickwin/whenwin name can be read from ts2wintree.txt (keep:survey).
+# Run with -Quiet -ResetUserData.
+start; wait:5
+ctl:whenstate menu aftertime 1500 wintree menu
+ctl:whenstate menu aftertime 1500 frameshot menu
+ctl:whenstate menu aftertime 2000 click 1004 660     # Belladonna Cove thumbnail
+ctl:whenstate menu aftertime 5000 wintree menu-hood-selected
+ctl:whenstate menu aftertime 8000 click 1216 1022   # Play
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 1500 wintree notice1
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 1500 frameshot notice1
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 2000 click 1272 858
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 6000 wintree notice2
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 6000 frameshot notice2
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 10000 click 1280 962
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 1500 wintree hood
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 1500 frameshot hood
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 3000 loadlot 10
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 3000 whenstate lot aftertime 1500 wintree lot
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 3000 whenstate lot aftertime 1500 frameshot lot
+until:control: wintree "lot",600
+wait:3
+keep:survey
+stop

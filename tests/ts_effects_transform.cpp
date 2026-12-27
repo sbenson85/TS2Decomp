@@ -57,3 +57,41 @@ DIFF_TEST(EffectsTransform_Reset, 0xbbc9b0)
         Same(ctx, Blob(std::begin(a), std::end(a)), Blob(std::begin(b), std::end(b)), "EffectsTransform_Reset", seed);
     }
 }
+
+// RotateX 0xbd1760 and RotateY 0xbd1870 (lane 261219ak): the turn about one axis by an angle in radians, the sine and cosine
+// taken inside. Original vs ours on random transforms (NaNs among the entries), bit for bit, the version and flags too.
+namespace {
+template <void (fx::EffectsTransform::*Turn)(float)>
+void TurnAboutAxis(difftest::Context &ctx, uint32_t rva, const char *name)
+{
+    using Fn = void(__thiscall *)(fx::EffectsTransform *, float);
+    const Fn original = ctx.Original<Fn>(rva);
+    static const float kAngles[] = {0.0f, -0.0f, 1.0f, -1.0f, 3.14159265f, 6.2831855f, 1e-8f, 1e8f, -1e30f, 1.5707964f,
+                                    std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                                    std::numeric_limits<float>::quiet_NaN()};
+    for (uint32_t seed = 0; seed < 4000; ++seed) {
+        std::mt19937 r(seed + 23);
+        fx::EffectsTransform a;
+        RandomTransform(a, r);
+        a.flags |= uint8_t(r() & 0xff);
+        fx::EffectsTransform b = a;
+        const float angle = seed % 3 == 0 ? kAngles[(seed / 3) % std::size(kAngles)] : testhelp::FewOrUniform(r, -7.0f, 7.0f);
+        original(&a, angle);
+        (b.*Turn)(angle);
+        Blob sa(sizeof a), sb(sizeof b);
+        std::memcpy(sa.data(), &a, sizeof a);
+        std::memcpy(sb.data(), &b, sizeof b);
+        Same(ctx, sa, sb, name, seed);
+    }
+}
+} // namespace
+
+DIFF_TEST(EffectsTransform_RotateX, 0xbd1760)
+{
+    TurnAboutAxis<&fx::EffectsTransform::RotateX>(ctx, 0xbd1760, "EffectsTransform_RotateX");
+}
+
+DIFF_TEST(EffectsTransform_RotateY, 0xbd1870)
+{
+    TurnAboutAxis<&fx::EffectsTransform::RotateY>(ctx, 0xbd1870, "EffectsTransform_RotateY");
+}

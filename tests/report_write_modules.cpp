@@ -16,6 +16,7 @@
 #define NOMINMAX
 #include "app/ReportWrite.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "rz/cRZTextFile.h"
@@ -324,7 +325,7 @@ std::vector<Mod> RandomMods(std::mt19937 &rng, size_t maxCount)
 std::string Describe(const cRZString &s)
 {
     char head[80];
-    std::snprintf(head, sizeof(head), "vt%d rc%u %zu/%zu", s.mVTable == GameAddress<const void>(cRZString::kVTable), s.mRefCount, s.mString.size(), s.mString.capacity());
+    std::snprintf(head, sizeof(head), "vt%d rc%u %zu/%zu", vtpair::IsTable(s.mVTable, cRZString::kVTable), s.mRefCount, s.mString.size(), s.mString.capacity());
     std::string out = std::string(head) + " [" + s.mString + "]";
     if (s.mString.capacity() <= 15) out += " buf " + Hex(reinterpret_cast<const uint8_t *>(&s) + 4, 16);
     return out;
@@ -333,7 +334,7 @@ std::string Describe(const cRZString &s)
 std::string Describe(const appbase::ModuleInfo &m)
 {
     char tail[40];
-    std::snprintf(tail, sizeof(tail), " %08x %u", m.base, m.size);
+    std::snprintf(tail, sizeof(tail), " %08x %u", static_cast<unsigned int>(reinterpret_cast<uintptr_t>(m.base)), m.size);
     return "{" + Describe(m.path) + " / " + Describe(m.name) + tail + "}";
 }
 
@@ -350,7 +351,7 @@ appbase::ModuleInfo RandomInfo(std::mt19937 &rng)
     m.path.mString.assign(RandomText(rng, 259));
     m.name.mString.assign(RandomText(rng, 255));
     if (rng() % 4 == 0) m.name.mString.reserve(rng() % 80);
-    m.base = static_cast<uint32_t>(rng());
+    m.base = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
     m.size = static_cast<uint32_t>(rng());
     return m;
 }
@@ -455,8 +456,8 @@ DIFF_TEST(ReportWrite_ModuleInfoDestruct, kDestruct)
             for (const void *p : blocks) freed += p ? (!rec.Freed(p) ? "live " : "freed ") : "none ";
             // What is left: vtable, an empty small string (only its first byte is written).
             char left[120];
-            std::snprintf(left, sizeof(left), "%d %zu/%zu b%d / %d %zu/%zu b%d", copy->path.mVTable == GameAddress<const void>(cRZString::kVTable), copy->path.mString.size(),
-                          copy->path.mString.capacity(), copy->path.mString.c_str()[0], copy->name.mVTable == GameAddress<const void>(cRZString::kVTable),
+            std::snprintf(left, sizeof(left), "%d %zu/%zu b%d / %d %zu/%zu b%d", vtpair::IsTable(copy->path.mVTable, cRZString::kVTable), copy->path.mString.size(),
+                          copy->path.mString.capacity(), copy->path.mString.c_str()[0], vtpair::IsTable(copy->name.mVTable, cRZString::kVTable),
                           copy->name.mString.size(), copy->name.mString.capacity(), copy->name.mString.c_str()[0]);
             results[side] = freed + left;
         }
@@ -560,7 +561,7 @@ DIFF_TEST(ReportWrite_WriteModules, kWriteModules)
             *reinterpret_cast<void **>(raw + 0xa0) = gFileVt;
             *reinterpret_cast<int32_t *>(raw + 0xa0 + 0x9c) = charSize;
             raw[0x197] = level3;
-            uint32_t r = side == 0 ? orig(raw) : appbase::WriteModules(reinterpret_cast<appbase::ExceptionReporterObject *>(raw), nullptr);
+            uint32_t r = side == 0 ? orig(raw) : reinterpret_cast<appbase::ExceptionReporterObject *>(raw)->WriteModules();
             return "al=" + std::to_string(r & 0xff);
         });
     }

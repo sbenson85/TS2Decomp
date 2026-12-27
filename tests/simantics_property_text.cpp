@@ -5,6 +5,7 @@
 // float formatters) and its output string, the allocator service (cache 0x10c95d4, guard 0x10c95d8: logs sizes and frees).
 // Both sides run the same fakes; the logs of all of them, the result byte and thrown errors are compared.
 #include "difftest.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "rz/cRZString.h"
@@ -113,7 +114,7 @@ uint32_t __fastcall FormatRealSlot(void *, void *, double value, void *out, cRZS
     L(static_cast<uint32_t>(bits >> 32));
     L(out == nullptr ? 0 : 1);
     // The format: an object of the game's string class holding "%f".
-    L(*reinterpret_cast<void *const *>(format) == GameAddress<void>(0xd9b470) ? 1 : 0);
+    L(vtpair::IsTable(vtpair::WordAt(format), 0xd9b470) ? 1 : 0);
     L(static_cast<uint32_t>(format->mString.size()));
     L(static_cast<uint32_t>(format->mString.capacity()));
     L(static_cast<uint32_t>(format->mRefCount));

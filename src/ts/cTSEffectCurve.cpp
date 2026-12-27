@@ -1,37 +1,23 @@
 #include "ts/cTSEffectCurve.h"
 
+// Our vtable under a C name (cTSCurveError::OwnVTable).
+#pragma comment(linker, "/alternatename:_ts2_cTSCurveError_vftable=??_7cTSCurveError@@6B@")
+extern "C" const unsigned char ts2_cTSCurveError_vftable;
+
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
 
 #include <cfloat>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <new>
 #include <utility>
 
 namespace {
 
 constexpr float kTwoPi = 6.28318548f; // 0x40c90fdb, also the constant at 0xda20f0
-
-// The stream's getters and setters (cIGZIStream / cIGZOStream slots 9 and 12).
-void GetUint32(void *stream, uint32_t *value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t *)>(stream, 9)(stream, value);
-}
-void GetFloat(void *stream, float *value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, float *)>(stream, 12)(stream, value);
-}
-void PutUint32(void *stream, uint32_t value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t)>(stream, 9)(stream, value);
-}
-void PutFloat(void *stream, float value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, float)>(stream, 12)(stream, value);
-}
 
 } // namespace
 
@@ -115,22 +101,24 @@ float cTSEffectCurve::GetMax() const
 
 // 0xbdcac0. The word is read over a temporary that starts as the stream pointer (the original reads into its own stream
 // argument's stack slot): a read that fails without writing leaves that.
-void cTSEffectCurve::Read(void *stream)
+void cTSEffectCurve::Read(cIGZIStream *stream)
 {
-    uint32_t word = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stream));
-    GetUint32(stream, &word);
+    // 0xbdcac0. Initialize word to 0 rather than mimicking the original's uninitialized stack-slot UB when GetUint32
+    // fails (CLAUDE.md).
+    uint32_t word = 0;
+    if (!stream->GetUint32(&word)) word = 0;
     uint32_t count = word & ~kKindMask;
     mKind = word & kKindMask;
     if (mKind == kWave) {
         mValues.resize(4, 0.0f);
         if (count > 4) count = 4;
-        for (uint32_t i = 0; i < count; ++i) GetFloat(stream, &mValues[i]);
+        for (uint32_t i = 0; i < count; ++i) stream->GetFloat32(&mValues[i]);
         return;
     }
     if (mKind == kList) {
         if (count != 0) {
             mValues.resize(count);
-            for (uint32_t i = 0; i < count; ++i) GetFloat(stream, &mValues[i]);
+            for (uint32_t i = 0; i < count; ++i) stream->GetFloat32(&mValues[i]);
             return;
         }
     } else {
@@ -140,11 +128,11 @@ void cTSEffectCurve::Read(void *stream)
 }
 
 // 0xbdce40
-void cTSEffectCurve::Write(void *stream) const
+void cTSEffectCurve::Write(cIGZOStream *stream) const
 {
     const uint32_t count = static_cast<uint32_t>(mValues.size());
-    PutUint32(stream, mKind | count);
-    for (uint32_t i = 0; i < count; ++i) PutFloat(stream, mValues[i]);
+    stream->SetUint32(mKind | count);
+    for (uint32_t i = 0; i < count; ++i) stream->SetFloat32(mValues[i]);
 }
 
 // ---- lane IX ----
@@ -153,9 +141,6 @@ void cTSEffectCurve::Write(void *stream) const
 // longer, so that a text that fills it (no terminator from the legacy formatter) ends as it does over the image's zeros.
 cTSCurveError::cTSCurveError(const char *format, ...)
 {
-    mVTable = GameAddress<void>(kVTable);
-    mMessage.mVTable = cRZString::VTable();
-    mMessage.mRefCount = 0;
     char buffer[kFormatBufferSize + 1];
     buffer[kFormatBufferSize] = 0;
     va_list args;
@@ -166,9 +151,16 @@ cTSCurveError::cTSCurveError(const char *format, ...)
 }
 
 // 0xbdc760: the handlers' copy; a new string with no references.
-cTSCurveError::cTSCurveError(const cTSCurveError &other) : mMessage{cRZString::VTable(), other.mMessage.mString, 0}
+cTSCurveError::cTSCurveError(const cTSCurveError &other) : mMessage(other.mMessage) {}
+
+const void *cTSCurveError::OwnVTable()
 {
-    mVTable = GameAddress<void>(kVTable);
+    return &ts2_cTSCurveError_vftable;
+}
+
+const char *cTSCurveError::GetText() const
+{
+    return mMessage.mString.c_str();
 }
 
 // 0xbdcdb0

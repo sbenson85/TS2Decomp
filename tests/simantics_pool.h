@@ -3,11 +3,16 @@
 // pages) for the tests of the code that takes frames from it and gives them back. The pages are real, page-aligned
 // memory (the free function finds a block's page by masking its address); the allocator's own vtable is a fake whose
 // NewPage slot hands out a prepared fresh page and whose FreePage slot records the page it is given.
+#include "fast_random.h"
 #include "simantics_treesim.h"
+#include "vt_pairs.h"
 
 #include "rz/RZFixedAllocator.h"
 
 #include <windows.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace tsw {
 
@@ -64,8 +69,8 @@ TSW_FN1(PoolFreePage, page)
 inline void BuildPool(uint32_t seed, bool exhausted = false)
 {
     if (!gPool.mem) gPool.mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, 4096u * kPoolPages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    std::mt19937 r(seed * 0x9e3779b1u + 11);
-    for (uint32_t i = 0; i < 4096u * kPoolPages; ++i) gPool.mem[i] = static_cast<uint8_t>(r());
+    fastrandom::FastMt19937 r(seed * 0x9e3779b1u + 11);
+    r.FillBytes(gPool.mem, 4096u * kPoolPages);
     gPool.freedPages.clear();
     gPool.vt[2] = reinterpret_cast<void *>(&PoolNewPage);
     gPool.vt[3] = reinterpret_cast<void *>(&PoolFreePage);
@@ -122,8 +127,24 @@ inline void CapturePool(std::vector<uint32_t> &s)
     s.push_back(static_cast<uint32_t>(gPool.freedPages.size()));
     for (uint32_t f : gPool.freedPages) s.push_back(f);
     // The bytes of all blocks (the code under test must leave the ones it does not write alone).
+    // Normalize our compiler-emitted cTSTreeStackElem vtable word to the game's via vt_pairs. Our tables of the class are
+    // looked up once: vtpair walks every registered pair, and this asks about each word of the pages.
+    static const std::vector<uint32_t> ourTables = [] {
+        std::vector<uint32_t> tables;
+        size_t n = 0;
+        const vtpair::Pair *pairs = vtpair::Pairs(n);
+        for (size_t i = 0; i < n; ++i)
+            if (pairs[i].gameRva == cTSTreeStackElem::kVTable) tables.push_back(pairs[i].ours);
+        return tables;
+    }();
     uint32_t h = 2166136261u;
-    for (uint32_t i = 0; i < 4096u * kPoolPages; ++i) h = (h ^ gPool.mem[i]) * 16777619u;
+    for (uint32_t i = 0; i < 4096u * kPoolPages; i += 4) {
+        uint32_t w = 0;
+        std::memcpy(&w, gPool.mem + i, 4);
+        if (std::find(ourTables.begin(), ourTables.end(), w) != ourTables.end()) w = vtpair::ToGame(w);
+        const uint8_t bytes[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        for (uint8_t b : bytes) h = (h ^ b) * 16777619u;
+    }
     s.push_back(h);
 }
 

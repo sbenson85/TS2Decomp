@@ -1,14 +1,16 @@
 #include "ts/cTSWaterEffect.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cGZMessageServer2.h"
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZMessage2Standard.h"
+#include "sg/cShapeRefNode.h"
+#include "sg/cTSCommonPoolWater.h"
 #include "ts/EffectsPosition.h"
 #include "ts/cTSCompDescription.h"
+#include "ts/cTSEffectsManager.h"
 
 #include <bit>
 #include <new>
@@ -17,14 +19,6 @@ using nGZSceneGraph::cICompositionTreeNode;
 using nGZSceneGraph::cITransformNode;
 
 namespace {
-
-// The water body's slots (named from their uses here; the object is the director's, class 0x4c181525).
-using BodyVoidFn = void(__thiscall *)(void *);
-using BodyAddressFn = void(__thiscall *)(void *, const void *);
-using BodyIntFn = void(__thiscall *)(void *, int32_t);
-using BodyTwoFn = void(__thiscall *)(void *, uint32_t, uint32_t);
-using BodyFloatFn = void(__thiscall *)(void *, float);
-using BodyNodeFn = cITransformNode *(__thiscall *)(void *);
 
 // A float in hundredths rounded to the nearest whole number the way the original does it: adding 1.5 * 2^23 in single
 // precision and taking the low bits.
@@ -71,54 +65,49 @@ void cTSWaterEffect::Stop(uint32_t)
 void cTSWaterEffect::MakeBody()
 {
     // ORIGINAL-BUG: an effect with the body flag started before Attach has no owner, and this call crashes on null.
-    auto *tree = VirtualCall<cICompositionTreeNode *(__thiscall *)(void *), 42>(mOwner.Get());
+    auto *tree = static_cast<cICompositionTreeNode *>(static_cast<cITSEffectsManager *>(mOwner.Get())->GetScene());
     if (!tree || mBody.Get()) return;
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *com = GZCOM();
     mBody.Reset();
     com->GetClassObject(kBodyClass, kBodyIid, reinterpret_cast<void **>(mBody.Address()));
-    void *body = mBody.Get();
+    auto *body = static_cast<cITSCommonPoolWater *>(mBody.Get());
     if (!body) return;
     const auto *d = static_cast<const cTSWaterDescription *>(mDescription);
-    VirtualCall<BodyVoidFn, 3>(body);
-    VirtualCall<BodyAddressFn, 7>(body, &d->mFloat14);
-    VirtualCall<BodyIntFn, 6>(body, d->mShortA);
-    VirtualCall<BodyTwoFn, 5>(body, d->mByte8, d->mByte9);
-    VirtualCall<BodyVoidFn, 8>(body);
-    VirtualCall<BodyNodeFn, 11>(body)->SetTranslation(mPosition);
-    tree->AddChild(VirtualCall<BodyNodeFn, 11>(body));
+    body->Init();
+    body->SetParams(d->mParams);
+    body->SetMode(d->mMode);
+    body->SetSize(d->mCols, d->mRows);
+    body->Build();
+    body->GetNode()->SetTranslation(mPosition);
+    tree->AddChild(body->GetNode());
 }
 
 void cTSWaterEffect::TakeBodyDown()
 {
-    void *body = mBody.Get();
+    auto *body = static_cast<cITSCommonPoolWater *>(mBody.Get());
     if (!body) return;
-    if (VirtualCall<BodyNodeFn, 11>(body)->GetParent()) {
-        void *again = mBody.Get();
-        cICompositionTreeNode *parent = VirtualCall<BodyNodeFn, 11>(again)->GetParent();
-        parent->RemoveChild(VirtualCall<BodyNodeFn, 11>(again));
+    if (body->GetNode()->GetParent()) {
+        auto *again = static_cast<cITSCommonPoolWater *>(mBody.Get());
+        cICompositionTreeNode *parent = again->GetNode()->GetParent();
+        parent->RemoveChild(again->GetNode());
     }
-    VirtualCall<BodyVoidFn, 4>(mBody.Get());
+    static_cast<cITSCommonPoolWater *>(mBody.Get())->Shutdown();
     mBody.Reset();
 }
 
 void cTSWaterEffect::Splash(float a, float b)
 {
-    auto *message = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
     // ORIGINAL-BUG: a failed allocation is not checked, so the calls below go through a null message and crash.
-    // cRZMessage2Standard's constructor (0x1c033d), inline: the game's vtable, a zero count and flags, zero fields.
-    *reinterpret_cast<const void **>(message) = GameAddress(cRZMessage2Standard::kVTable);
-    *reinterpret_cast<uint32_t *>(message + 4) = 0;
-    message[8] = 0;
-    for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(message + offset) = 0;
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(message); // AddRef
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 5>(message, kSplashMessage);
-    VirtualCall<BodyIntFn, 11>(message, Hundredths(mPosition[0]));
-    VirtualCall<BodyIntFn, 16>(message, Hundredths(mPosition[1]));
-    VirtualCall<BodyIntFn, 21>(message, Hundredths(a));
-    VirtualCall<BodyIntFn, 26>(message, Hundredths(b));
-    void *server = GetCachedMessageServer();
-    VirtualCall<void(__thiscall *)(void *, void *, uint32_t), 4>(server, message, 0);
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(message); // Release
+    auto *message = new cRZMessage2Standard;
+    message->AddRef();
+    message->SetType(kSplashMessage);
+    message->SetData1(static_cast<uint32_t>(Hundredths(mPosition[0])));
+    message->SetData2(static_cast<uint32_t>(Hundredths(mPosition[1])));
+    message->SetData3(static_cast<uint32_t>(Hundredths(a)));
+    message->SetData4(static_cast<uint32_t>(Hundredths(b)));
+    auto *server = static_cast<cIGZMessageServer2 *>(GetCachedMessageServer());
+    server->MessagePost(message, false);
+    message->Release();
 }
 
 void cTSWaterEffect::AddToScene(void *step, void *)
@@ -126,23 +115,23 @@ void cTSWaterEffect::AddToScene(void *step, void *)
     if (!mRunning) return;
     const auto *d = static_cast<const cTSWaterDescription *>(mDescription);
     if (d->mFlags & 1) {
-        if (mBody.Get()) VirtualCall<BodyFloatFn, 9>(mBody.Get(), std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(step))));
+        if (mBody.Get()) static_cast<cITSCommonPoolWater *>(mBody.Get())->Update(std::bit_cast<float>(step));
         return;
     }
-    if (d->mFloat10 == 0.0f) {
-        Splash(d->mFloatC, d->mFloat8);
+    if (d->mSplashInterval == 0.0f) {
+        Splash(d->mSplashStrength, d->mSplashSize);
         mRunning = false;
         return;
     }
-    const float dt = std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(step)));
+    const float dt = std::bit_cast<float>(step);
     mElapsed = fx::Add(dt, mElapsed);
     // ORIGINAL-BUG: a negative splash interval never brings mElapsed below it, so this loop splashes forever.
-    if (mElapsed >= d->mFloat10) {
+    if (mElapsed >= d->mSplashInterval) {
         do {
-            Splash(d->mFloatC, d->mFloat8);
+            Splash(d->mSplashStrength, d->mSplashSize);
             d = static_cast<const cTSWaterDescription *>(mDescription);
-            mElapsed = mElapsed - d->mFloat10;
-        } while (mElapsed >= d->mFloat10);
+            mElapsed = mElapsed - d->mSplashInterval;
+        } while (mElapsed >= d->mSplashInterval);
     }
 }
 

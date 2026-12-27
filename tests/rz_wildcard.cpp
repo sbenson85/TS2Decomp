@@ -3,13 +3,14 @@
 // and empty strings often.
 #include "difftest.h"
 #include "rz/RZWildcard.h"
+#include "rz/cRZString.h"
 
 #include <random>
 #include <string>
 
 namespace {
 
-constexpr uint32_t kMatch = 0x9ccc0d, kMatchCase = 0x9ccea3;
+constexpr uint32_t kMatch = 0x9ccc0d, kMatchCase = 0x9ccea3, kMatchCaseString = 0x9cce18;
 
 std::string Draw(std::mt19937 &rng, const char *alphabet, size_t letters, size_t maxLength)
 {
@@ -74,4 +75,44 @@ DIFF_TEST(RZWildcard_MatchCase, kMatchCase)
         if (ra && !flag && !original(text.c_str(), pattern.c_str(), 1)) ++onlyCaseless;
     }
     if (matched < 1000 || onlyCaseless < 200) ctx.Fail("coverage: %d matches, %d only without case", matched, onlyCaseless);
+}
+
+DIFF_TEST(RZWildcard_MatchCaseString, kMatchCaseString)
+{
+    auto original = ctx.Original<bool(__cdecl *)(const cIGZString *, const cIGZString *, uint8_t)>(kMatchCaseString);
+    std::mt19937 rng(kMatchCaseString);
+    int matched = 0, onlyCaseless = 0;
+    for (int i = 0; i < 6000; ++i) {
+        std::string text = Draw(rng, "aAbB", 4, 7);
+        if (i % 50 == 0) text += std::string(20, 'A');
+        std::string pattern = PatternFor(rng, text);
+        static const uint8_t kFlags[] = {0, 1, 2, 0x80, 0xff};
+        uint8_t flag = kFlags[rng() % 5];
+        cRZString t(text.c_str()), p(pattern.c_str());
+        ++ctx.cases;
+        bool ra = original(&t, &p, flag), rb = RZWildcard::MatchCaseString(&t, &p, flag);
+        if (ra != rb) ctx.Fail("'%s' ~ '%s' (%u): %d / %d", text.c_str(), pattern.c_str(), flag, ra, rb);
+        matched += ra;
+        if (ra && !flag && !original(&t, &p, 1)) ++onlyCaseless;
+    }
+    if (matched < 1000 || onlyCaseless < 200) ctx.Fail("coverage: %d matches, %d only without case", matched, onlyCaseless);
+    // Verify case-sensitive call order: pattern->ToChar() before text->ToChar().
+    struct OrderString : cRZString {
+        std::string *log;
+        const char *tag;
+        OrderString(const char *s, std::string *l, const char *t) : cRZString(s), log(l), tag(t) {}
+        const char *ToChar() const override
+        {
+            *log += tag;
+            return cRZString::ToChar();
+        }
+    };
+    std::string logOrig, logOurs;
+    OrderString origT("Abc", &logOrig, "T"), origP("A*", &logOrig, "P");
+    OrderString oursT("Abc", &logOurs, "T"), oursP("A*", &logOurs, "P");
+    ++ctx.cases;
+    bool ra = original(&origT, &origP, 1);
+    bool rb = RZWildcard::MatchCaseString(&oursT, &oursP, 1);
+    if (ra != rb || logOrig != logOurs)
+        ctx.Fail("order check: orig=(%d,%s) ours=(%d,%s)", ra, logOrig.c_str(), rb, logOurs.c_str());
 }

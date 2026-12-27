@@ -15,11 +15,6 @@ constexpr uint32_t kBounded = 1u << kBoundedFlag, kPartition = 1u << kPartitionF
                    kQueued = 1u << kQueuedFlag;
 constexpr uint32_t kNoLimit = 0x7fffffff;
 
-cISceneNode *SceneOf(cICompositionTreeNode *node)
-{
-    return reinterpret_cast<cISceneNode *>(static_cast<uintptr_t>(node->GetFromParent32()));
-}
-
 // The flag set or cleared, then the listeners told (a cNullEvent body).
 void SetQueued(cICompositionTreeNode *node, bool queued)
 {
@@ -104,26 +99,26 @@ cICompositionTreeNode *FindPropagationRoot(cICompositionTreeNode *node)
 void NodeConnected(cICompositionTreeNode *node)
 {
     cICompositionTreeNode *const root = FindPropagationRoot(node);
-    PropagateConnected(root, SceneOf(root));
+    PropagateConnected(root, root->GetScene());
 }
 
 void NodeDisconnecting(cICompositionTreeNode *node)
 {
     cICompositionTreeNode *const root = FindPropagationRoot(node);
-    PropagateDisconnecting(root, SceneOf(root));
+    PropagateDisconnecting(root, root->GetScene());
 }
 
 void NodeTransformChanged(cICompositionTreeNode *node)
 {
     if (node->TestFlag(kStaleFlag)) return;
     cICompositionTreeNode *const root = FindPropagationRoot(node);
-    PropagateTransform(root, SceneOf(root));
+    PropagateTransform(root, root->GetScene());
 }
 
 void NodeBoundFlagChanged(cICompositionTreeNode *node)
 {
     if (node->TestFlag(kQueuedFlag)) return;
-    cISceneNode *const scene = SceneOf(node);
+    cISceneNode *const scene = node->GetScene();
     if (!scene) return;
     scene->QueueNode(static_cast<cIBoundedNode *>(node));
     SetQueued(node, true);

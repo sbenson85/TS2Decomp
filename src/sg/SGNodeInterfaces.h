@@ -21,17 +21,20 @@ class cIGZPersistReader;
 class cIGZPersistWriter;
 } // namespace ifaces
 
+struct AffineTransform3; // misc/UtilitiesC.h
+
 namespace nGZCompGeom { // compgeom/CompGeom.h
+struct BoundBox;
 class cIShape;
 class cIBound;
 class cILinear3;
 } // namespace nGZCompGeom
 
 // The record a persisted object's type is written and read as (cIGZPersistWriter slot 28 / reader slot 26): the class
-// name (a counted cIGZString, a heap cRZString in what nodes hand out), a word nodes leave 0 and the class's version.
+// name (a counted cIGZString, a heap cRZString in what nodes hand out), the class's type id (0 in most nodes) and its version.
 struct cPersistTypeInfo {
     cIGZUnknown *mName; // +0 counted
-    uint32_t mWord4;    // +4
+    uint32_t mTypeId;   // +4 the class's type id (0 in most nodes)
     uint32_t mVersion;  // +8
 };
 static_assert(sizeof(cPersistTypeInfo) == 0xc, "cPersistTypeInfo size");
@@ -42,7 +45,7 @@ public:
     virtual void Read(ifaces::cIGZPersistReader *reader) = 0;                    // 3
     virtual cPersistTypeInfo GetTypeInfo() = 0;                                   // 4 (hidden pointer)
     virtual void Write(ifaces::cIGZPersistWriter *writer) = 0;                    // 5
-    virtual uint32_t GetOwnerInfo() = 0; // 6: nodes ask their parent's face (the root's class answers)
+    virtual void *GetOwnerInfo() = 0; // 6: nodes ask their parent's face (the root's class answers)
 };
 
 namespace nGZSceneGraph {
@@ -52,6 +55,7 @@ struct cRenderGroupNameRange; // cRenderGroupNameIterator.h
 class cIObjectGraphNode;
 class cICompositionTreeNode;
 class cINodeCloneContext;
+class cISceneNode;
 
 // A node's local transform as slots 53 / 54 hand it out (7 floats; the composition node's identity is six zeros, then
 // 1.0f: a translation and a rotation quaternion).
@@ -70,13 +74,16 @@ struct cTransform34 {
 };
 static_assert(sizeof(cTransform34) == 0x34, "cTransform34 size");
 
-// The record the transform nodes' attribute slots (7 and 10) read and write: a type word, then up to seven floats (the
-// limit's value is one word; a translation three floats, a rotation four, the whole transform seven).
-struct cAttributeValue {
-    uint32_t mType;      // +0 (never touched by the nodes)
-    float mValues[7];    // +4
+// One record of the limit list slot 60 hands a content node: a limit (a nonzero slot 55 met on the way down; a
+// shape-ref node reads it as the index of one of its block's placed transforms, 0 for the subtree root), then the world
+// transform of the node that carries it.
+struct cLimitTransform {
+    uint32_t mLimit;
+    cRigidTransform mTransform;
 };
-static_assert(sizeof(cAttributeValue) == 0x20, "cAttributeValue size");
+static_assert(sizeof(cLimitTransform) == 0x20, "cLimitTransform size");
+
+using nGZEvent::cAttributeValue; // gz/cGZEventReflector.h: the behaviour attribute slots' record
 
 // What slots 71 / 72 of a bounded node hand out: a box as its two corners (nGZCompGeom's bound queries fill the same
 // 0x18 bytes). A node without a shape answers its position twice.
@@ -85,6 +92,9 @@ struct cBoundBox {
     float mMax[3];
 };
 static_assert(sizeof(cBoundBox) == 0x18, "cBoundBox size");
+// The same 0x18 bytes as nGZCompGeom's BoundBox (min corner, then max): a shape's box queries (cIBound slots 37 / 38)
+// fill a node's box in place.
+inline nGZCompGeom::BoundBox *AsCompGeomBox(cBoundBox *box) { return reinterpret_cast<nGZCompGeom::BoundBox *>(box); }
 
 // Slots 41 / 42: the children as a cursor range {first, first, 0}.
 struct cChildRange {
@@ -121,9 +131,9 @@ public:
 class cITagExtension : public virtual cIExtension {
 public:
     static constexpr uint32_t kIid = 0x9a80964e;
-    virtual void TagSlot0() = 0;          // 0
-    virtual const char *GetTagText() = 0; // 1
-    virtual void TagSlot2() = 0;          // 2
+    virtual void SetTagText(const char *text) = 0; // 0
+    virtual const char *GetTagText() = 0;          // 1
+    virtual uint32_t GetTagHash() = 0;             // 2: the text's CRC (0 for an empty one)
 };
 
 // nGZSceneGraph::cINodeCloneContext: a clone in progress (cloning a node that was already cloned answers the copy).
@@ -138,15 +148,18 @@ class cICompositionTreeTraversal : public cIGZUnknown {
 public:
     virtual uint32_t Traverse(cICompositionTreeNode *node) = 0;  // 3: the template's `node->Accept(this)` (0xa95eb0; one argument, `ret 4`)
     virtual uint32_t Visit(cICompositionTreeNode *node) = 0;    // 4
-    // The visitor has a slot per node class (tentative names): the transform nodes' Accept calls 5, the partition nodes'
-    // 13 (shared 0xa4f700), the explicit-bound nodes' 15. Slots 6-11 and 14 are other classes' (nothing here calls them).
+    // The visitor has a slot per node class, which that class's Accept calls. The default bodies follow the interfaces:
+    // each visits the node as the kind it derives from (6 -> 5, 7 and 15 -> 6, 8 / 9 / 10 -> 7, 11 -> 10).
     virtual uint32_t VisitTransform(cICompositionTreeNode *node) = 0;   // 5
-    virtual uint32_t TraversalSlot6(cICompositionTreeNode *node) = 0;
-    virtual uint32_t TraversalSlot7(cICompositionTreeNode *node) = 0;
-    virtual uint32_t TraversalSlot8(cICompositionTreeNode *node) = 0;
-    virtual uint32_t TraversalSlot9(cICompositionTreeNode *node) = 0;
-    virtual uint32_t TraversalSlot10(cICompositionTreeNode *node) = 0;
-    virtual uint32_t TraversalSlot11(cICompositionTreeNode *node) = 0;
+    // 6: a cIBoundedNode; objects and persons call it when the traversal has no visitor for them (sg/cObjectSkins.cpp)
+    virtual uint32_t VisitBounded(cICompositionTreeNode *node) = 0;
+    // 7: a cIRenderableNode: the overlay and particles nodes' Accept (shared 0xa58940)
+    virtual uint32_t VisitRenderable(cICompositionTreeNode *node) = 0;
+    virtual uint32_t VisitShapeRef(cICompositionTreeNode *node) = 0;       // 8: cShapeRefNode's Accept (0xa58950)
+    virtual uint32_t VisitLightRef(cICompositionTreeNode *node) = 0;       // 9: cLightRefNode's Accept
+    // 10: a cIViewerRefNodeBase: cViewerRefNodeRecursive's Accept (0xa696e0)
+    virtual uint32_t VisitViewerRefBase(cICompositionTreeNode *node) = 0;
+    virtual uint32_t VisitViewerRef(cICompositionTreeNode *node) = 0;      // 11: cViewerRefNode's Accept (0xa696f0)
     virtual uint32_t VisitResource(cICompositionTreeNode *node) = 0; // 12: the resource nodes' Accept (0xa50b20)
     virtual uint32_t VisitPartition(cICompositionTreeNode *node) = 0; // 13: the partition nodes' Accept (0xa4f700)
     virtual uint32_t VisitScene(cICompositionTreeNode *node) = 0;     // 14: cSceneNode's Accept (0xa4f710)
@@ -184,8 +197,9 @@ public:
 
     virtual void SetFlag(uint32_t bit, bool value) = 0;                       // 29
     virtual uint32_t Accept(cICompositionTreeTraversal *traversal) = 0;       // 30
-    virtual uint32_t GetFromParent31() = 0;                                   // 31: the parent's slot 31, or 0
-    virtual uint32_t GetFromParent32() = 0;                                   // 32: the parent's slot 32, or 0
+    // 31 / 32: the scene the node is in (a scene node answers itself; any other node asks its parent; null outside one).
+    virtual cISceneNode *GetSceneConst() = 0;                                 // 31
+    virtual cISceneNode *GetScene() = 0;                                      // 32
     virtual cICompositionTreeNode *GetParentConst() = 0;                      // 33
     virtual cICompositionTreeNode *GetParent() = 0;                           // 34
     virtual cICompositionTreeNode *GetPrevSiblingConst() = 0;                 // 35
@@ -196,8 +210,8 @@ public:
     virtual cICompositionTreeNode *GetFirstChild() = 0;                       // 40
     virtual cChildRange GetChildrenConst() = 0;                               // 41
     virtual cChildRange GetChildren() = 0;                                    // 42
-    virtual void *MakeIterator43(void *out, uint32_t a, uint32_t b) = 0;      // 43: returns out
-    virtual void *MakeIterator44(void *out, uint32_t a, uint32_t b) = 0;      // 44: returns out
+    virtual void *MakeIterator43(void *out, uint32_t a, const void *filter) = 0;          // 43: returns out; the const-walk, filter as slot 44
+    virtual void *MakeIterator44(void *out, uint32_t a, const void *filter) = 0;          // 44: returns out; filter: a vtable-first cIBranchNodesStrategy-compatible object (or null)
     virtual void AddChild(cICompositionTreeNode *child) = 0;                  // 45: at the front
     virtual void RemoveChild(cICompositionTreeNode *child) = 0;               // 46
     virtual void SetLink(uint32_t kind, cICompositionTreeNode *node) = 0;     // 47: LinkKind
@@ -213,7 +227,9 @@ public:
     virtual void ToParent1c(cRigidTransform *out, const cRigidTransform *in) = 0; // 57
     virtual void FromParent34(cTransform34 *out, const cTransform34 *in) = 0; // 58
     virtual void FromParent1c(cRigidTransform *out, const cRigidTransform *in) = 0; // 59
-    virtual void OnContentChanged(uint32_t a, uint32_t b, uint32_t c) = 0;    // 60: clears kReadFlag
+    // 60: the world transform refresh (0xa39a10) hands a node its new world transform; a content node (flag 13) also
+    // gets the limit list gathered on the way down (clears kReadFlag).
+    virtual void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) = 0;
 };
 
 class cISGResource; // sg/cSGResource.h
@@ -228,8 +244,8 @@ public:
 
     virtual cISGResource *GetResourceConst() = 0; // 61: the resource face (null for a null node)
     virtual cISGResource *GetResource() = 0;      // 62
-    virtual void Slot63(uint32_t value) = 0;      // 63: the word
-    virtual uint32_t Slot64() = 0;                // 64
+    virtual void UnidentifiedSlot63(uint32_t value) = 0;      // 63: sets the skin kind (cResourceNode::mSkinKind)
+    virtual uint32_t UnidentifiedSlot64() = 0;                // 64: gets the skin kind
 };
 
 // nGZSceneGraph::cITransformNode (interface id 0xe51c10f5): a tree node with a rigid transform (a translation and a
@@ -265,7 +281,7 @@ public:
     virtual bool IsEverywhere() = 0;                                            // 70 (false here): the node reaches everywhere (a scene node; a light with no bound shape), so it is not re-placed by extent
     virtual cBoundBox GetBoundBoxIn(const cTransform34 *frame) = 0;             // 71: the node's box in `frame`
     virtual cBoundBox GetBoundBox() = 0;                                        // 72: the node's box
-    virtual bool IntersectsBound(uint32_t bound, uint32_t frame) = 0;                   // 73 (false here): a cIBound placed by an AffineTransform3
+    virtual bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame) = 0; // 73 (false here): `bound` placed by `boundFrame`
     virtual bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) = 0;          // 74 (false here)
     virtual bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) = 0;  // 75 (false here)
     virtual uint32_t GetHolderData() = 0;                                       // 76
@@ -295,10 +311,10 @@ public:
     // 82: the node is in view of `viewer` (a partition's cull found it); `planeMask` says which of the view's planes
     // the node's cell is already known to be inside of.
     virtual void Draw(void *viewer, uint32_t planeMask) = 0;
-    // 83: per class, so the name stays a placeholder (the shape reference queues its shapes' draws, the light reference culls;
-    // the viewer reference's takes two words; the light and shape references take their own arguments,
-    // so a class with another signature declares its own).
-    virtual void Slot83(void *a, void *b) = 0;
+    // 83: the display list's pass draws the node (cDisplayListDraw: `a` the pass, `b` the entry's flag or plane
+    // mask). What that means is per class: the shape reference queues its shapes' draws, the light and viewer
+    // references cull against the view, the overlay adds its geometry subsets.
+    virtual void DrawInPass(void *a, uint32_t b) = 0;
     virtual uint32_t CountLayers() = 0;                                            // 84
     virtual cRenderGroupNameRange *MakeLayerNames(cRenderGroupNameRange *out) = 0; // 85
     virtual uint32_t *GetLayerState(uint32_t *out) = 0; // 86: {mask, word} (Impl +0x60, +0x64) by hidden pointer; returns out
@@ -309,7 +325,7 @@ public:
 // meets the shape (its slot 73) or the line (74); 1 stops the query.
 class cIIntersectionQueryStrategy : public cIGZUnknown {
 public:
-    virtual uint32_t VisitShape(cIBoundedNode *node, nGZCompGeom::cIBound *shape, uint32_t arg) = 0; // 3
+    virtual uint32_t VisitShape(cIBoundedNode *node, nGZCompGeom::cIBound *shape, const AffineTransform3 *shapeFrame) = 0; // 3
     virtual uint32_t VisitLinear(cIBoundedNode *node, nGZCompGeom::cILinear3 *linear) = 0;          // 4
 };
 // nGZSceneGraph::cINearerIntersectionQueryStrategy (e.g. nTSSG::cRayQueryNearerStrategy 0x2c0dc0): a node the line may
@@ -339,9 +355,10 @@ public:
     virtual bool AddPartition(cIPartitionNode *partition) = 0;     // 81: false when its box is outside this one
     virtual bool UpdateNode(cIBoundedNode *node) = 0;            // 82: removed, then inserted again
     virtual bool InsertNode(cIBoundedNode *node) = 0;            // 83: false when its box is outside this one
-    // 84: the visitor's slot 3 (node, shape, arg) for each content node in a cell the shape meets (the bound's slot 19);
-    // 1 from the visitor stops the walk and is returned.
-    virtual uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg) = 0;
+    // 84: the visitor's slot 3 (node, shape, shapeFrame) for each content node in a cell the shape, placed by
+    // `shapeFrame`, meets (the bound's slot 19); 1 from the visitor stops the walk and is returned.
+    virtual uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                                const AffineTransform3 *shapeFrame) = 0;
     // 85: the same for a line, ray or segment (the visitor's slot 4 (node, linear)).
     virtual uint32_t QueryLinear(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) = 0;
     // 86: the visitor's slot 3 (context, t, node, linear) for each content node in the cells the line crosses, nearest
@@ -370,11 +387,12 @@ public:
     virtual cISGResource *GetResourceConst() = 0; // 88: the resource face (null for a null node)
     virtual cISGResource *GetResource() = 0;      // 89
     // 90-93: the queues flushed (94) when either holds a node, then 84-87 with the "in query" byte set around the call.
-    virtual uint32_t SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg) = 0;
+    virtual uint32_t SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                                     const AffineTransform3 *shapeFrame) = 0;
     virtual uint32_t SceneQueryLinear(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) = 0; // 91
     // 92: RayCast (86) with a context word of its own (zeroed first) the visitor keeps its nearest node in; returns it.
     virtual uint32_t SceneRayCast(float *t, cINearerIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) = 0;
-    virtual void SceneCull(void *viewer) = 0; // 93
+    virtual void SceneCull(void *viewer) = 0; // 93: a viewer's pass (the viewer-ref nodes' DrawViewer answer)
     // 94: each queued node placed again (a sub-partition: its holder's slot 80, else AddPartition here; a content node:
     // removed when its bound flag is clear, else its holder's UpdateNode or InsertNode here), the queues emptied, and
     // either list compacted once its free indices are more than 15% of it.

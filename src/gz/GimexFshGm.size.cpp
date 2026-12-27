@@ -2,7 +2,7 @@
 // macroblock reader, the inverse transform, the colour conversion and the stream driver. Everything is integer arithmetic.
 #include "gz/GimexFshGm.h"
 
-#include "game/game.h"
+#include "gz/GimexFshGmTables.h"
 
 namespace gimex {
 
@@ -12,34 +12,15 @@ GmState gGmState = {nullptr, 0, {0, 0, 0}, {}, 6, 0, {}, {}, 0};
 
 namespace {
 
-// ---- tables in the original image (RVAs) ----
-constexpr uint32_t kLumaDcShort = 0x105ddb0;       // 31 entries of (size, code length), indexed by the next 5 bits
-constexpr uint32_t kLumaDcLong = 0x105da10;        // 512 entries, indexed by the next 9 bits
-constexpr uint32_t kChromaDcShort = 0x105de10;
-constexpr uint32_t kChromaDcLong = 0x105d690;      // 1024 entries, indexed by the next 10 bits
-constexpr uint32_t kZigzag = 0x105dc40;
-constexpr uint32_t kQuantMatrix = 0x105dc80;
-// The run / level code tables: entries of (run, level, code length); run 0x40 ends the block, 0x41 is the escape. One table per
-// class of the next 16 bits (see LookUpCode); the predicted blocks use the alternates when their flag is set.
-constexpr uint32_t kCodesA = 0x105d74c;
-constexpr uint32_t kCodesB = 0x105d770;
-constexpr uint32_t kCodesBFlagged = 0x105d828;
-constexpr uint32_t kCodesC = 0x105db1c;
-constexpr uint32_t kCodesCFlagged = 0x105db34;
-constexpr uint32_t kCodesD = 0x105db4c;
-constexpr uint32_t kCodesE = 0x105db7c;
-constexpr uint32_t kCodesF = 0x105dbac;
-constexpr uint32_t kCodesG = 0x105dbdc;
-constexpr uint32_t kCodesH = 0x105dc0c;
-constexpr uint32_t kAddressShort = 0x105dcb0;      // (increment, code length) by the next 11 bits (24..127)
-constexpr uint32_t kAddressLong = 0x105dcc0;       // by the next 11 bits >> 6 (2..15)
-
-constexpr int32_t kCodeEntryBytes = 3;
-constexpr int8_t kEndOfBlock = 0x40;
-constexpr int8_t kEscape = 0x41;
+using gm::DecodedRunLevel;
+using gm::DecodedSymbol;
+using gm::kEndOfBlock;
+using gm::kEscape;
 
 // ---- bit patterns ----
 constexpr int32_t kCodeBits = 16;
+// The next 16 bits fall into classes by their leading zeros; a class's table is indexed by the bits its longest code has, less the
+// class's lowest value of them.
 constexpr uint32_t kClassA = 0x4000;
 constexpr uint32_t kClassB = 0x400;
 constexpr uint32_t kClassC = 0x200;
@@ -49,22 +30,44 @@ constexpr uint32_t kClassF = 0x40;
 constexpr uint32_t kClassG = 0x20;
 constexpr uint32_t kClassH = 0x10;
 constexpr int32_t kShiftA = 12;
-constexpr int32_t kBaseA = 4;
 constexpr int32_t kShiftB = 8;
-constexpr int32_t kBaseB = 4;
 constexpr int32_t kShiftC = 6;
-constexpr int32_t kBaseC = 8;
 constexpr int32_t kShiftD = 4;
 constexpr int32_t kShiftE = 3;
 constexpr int32_t kShiftF = 2;
 constexpr int32_t kShiftG = 1;
-constexpr int32_t kBaseSmall = 0x10;
+constexpr int32_t kShiftH = 0;
+
+// The table of the class from `Low` up to `End`.
+template <uint32_t Low, uint32_t End, int32_t Shift, size_t Pairs>
+consteval auto ClassTable(const gm::RunLevelCode (&codes)[Pairs])
+{
+    return gm::DecodeRunLevels<((End - Low) >> Shift)>(codes, Shift, Low >> Shift);
+}
+
+constexpr auto kTableA = ClassTable<kClassA, 0x10000, kShiftA>(gm::kRunLevelCodes);
+constexpr auto kTableB = ClassTable<kClassB, kClassA, kShiftB>(gm::kRunLevelCodes);
+constexpr auto kTableC = ClassTable<kClassC, kClassB, kShiftC>(gm::kRunLevelCodes);
+constexpr auto kTableD = ClassTable<kClassD, kClassC, kShiftD>(gm::kRunLevelCodes);
+constexpr auto kTableE = ClassTable<kClassE, kClassD, kShiftE>(gm::kRunLevelCodes);
+constexpr auto kTableF = ClassTable<kClassF, kClassE, kShiftF>(gm::kRunLevelCodes);
+constexpr auto kTableG = ClassTable<kClassG, kClassF, kShiftG>(gm::kRunLevelCodes);
+constexpr auto kTableH = ClassTable<kClassH, kClassG, kShiftH>(gm::kRunLevelCodes);
+// The alternative codes have no class A of their own, and share the classes from D on.
+constexpr auto kAlternateTableB = ClassTable<kClassB, 0x10000, kShiftB>(gm::kAlternateRunLevelCodes);
+constexpr auto kAlternateTableC = ClassTable<kClassC, kClassB, kShiftC>(gm::kAlternateRunLevelCodes);
 
 constexpr int32_t kDcPrefixBits = 5;
 constexpr uint32_t kDcPrefixLong = 0x1f;           // a prefix of all ones goes to the long table
 constexpr int32_t kLumaDcLongBits = 9;
 constexpr int32_t kChromaDcLongBits = 10;
-constexpr int32_t kDcEntryBytes = 2;
+// The DC sizes: by the next 5 bits, or by the longest code's bits when those are all ones.
+constexpr uint32_t kLumaDcLongFirst = kDcPrefixLong << (kLumaDcLongBits - kDcPrefixBits);
+constexpr uint32_t kChromaDcLongFirst = kDcPrefixLong << (kChromaDcLongBits - kDcPrefixBits);
+constexpr auto kLumaDcShort = gm::DecodeSymbols<kDcPrefixLong>(gm::kLumaDcCodes, kDcPrefixBits, 0);
+constexpr auto kLumaDcLong = gm::DecodeSymbols<16>(gm::kLumaDcCodes, kLumaDcLongBits, kLumaDcLongFirst);
+constexpr auto kChromaDcShort = gm::DecodeSymbols<kDcPrefixLong>(gm::kChromaDcCodes, kDcPrefixBits, 0);
+constexpr auto kChromaDcLong = gm::DecodeSymbols<32>(gm::kChromaDcCodes, kChromaDcLongBits, kChromaDcLongFirst);
 constexpr int32_t kLumaBlocks = 4;
 constexpr int32_t kChromaBlue = 4;
 constexpr int32_t kDcScaleShift = 3;               // the stored DC is the predictor times 8
@@ -91,6 +94,12 @@ constexpr uint32_t kAddressSingle = 0x18;           // below this, only the spec
 constexpr uint32_t kAddressOne = 0x400;             // from here the code is a single 1 bit: increment 1
 constexpr uint32_t kAddressMedium = 0x80;
 constexpr int32_t kAddressMediumShift = 6;
+// The increments from 2 up: by the next 11 bits below kAddressMedium, by the first 5 of them from there.
+constexpr uint32_t kAddressMediumFirst = kAddressMedium >> kAddressMediumShift;
+constexpr auto kAddressLong =
+    gm::DecodeSymbols<kAddressMedium - kAddressSingle>(gm::kAddressIncrementCodes, kAddressBits, kAddressSingle);
+constexpr auto kAddressShort = gm::DecodeSymbols<(kAddressOne >> kAddressMediumShift) - kAddressMediumFirst>(
+    gm::kAddressIncrementCodes, kAddressBits - kAddressMediumShift, kAddressMediumFirst);
 
 constexpr int32_t kQuantiserBits = 5;
 
@@ -148,54 +157,27 @@ constexpr uint32_t kHeaderFlagPresent = 0x8000000;
 constexpr uint32_t kHeaderFlagMask = 0x300000;
 constexpr int32_t kHeaderUnitShift = 4;
 
-template <typename T> const T *Table(uint32_t rva)
-{
-    return GameAddress<T>(rva);
-}
-
 // The code table entry for the next 16 bits, or null when they are below the shortest code (the end of the block's data).
-const int8_t *LookUpCode(uint32_t bits, bool flagged)
+const DecodedRunLevel *LookUpCode(uint32_t bits, bool flagged)
 {
-    uint32_t table;
-    int32_t index;
-    if (bits >= kClassA && !flagged) {
-        table = kCodesA;
-        index = static_cast<int32_t>(bits >> kShiftA) - kBaseA;
-    } else if (bits >= kClassB) {
-        table = flagged ? kCodesBFlagged : kCodesB;
-        index = static_cast<int32_t>(bits >> kShiftB) - kBaseB;
-    } else if (bits >= kClassC) {
-        table = flagged ? kCodesCFlagged : kCodesC;
-        index = static_cast<int32_t>(bits >> kShiftC) - kBaseC;
-    } else if (bits >= kClassD) {
-        table = kCodesD;
-        index = static_cast<int32_t>(bits >> kShiftD) - kBaseSmall;
-    } else if (bits >= kClassE) {
-        table = kCodesE;
-        index = static_cast<int32_t>(bits >> kShiftE) - kBaseSmall;
-    } else if (bits >= kClassF) {
-        table = kCodesF;
-        index = static_cast<int32_t>(bits >> kShiftF) - kBaseSmall;
-    } else if (bits >= kClassG) {
-        table = kCodesG;
-        index = static_cast<int32_t>(bits >> kShiftG) - kBaseSmall;
-    } else if (bits >= kClassH) {
-        table = kCodesH;
-        index = static_cast<int32_t>(bits) - kBaseSmall;
-    } else {
-        return nullptr;
-    }
-    return Table<int8_t>(table) + index * kCodeEntryBytes;
+    if (bits >= kClassA && !flagged) return &kTableA[(bits - kClassA) >> kShiftA];
+    if (bits >= kClassB) return flagged ? &kAlternateTableB[(bits - kClassB) >> kShiftB] : &kTableB[(bits - kClassB) >> kShiftB];
+    if (bits >= kClassC) return flagged ? &kAlternateTableC[(bits - kClassC) >> kShiftC] : &kTableC[(bits - kClassC) >> kShiftC];
+    if (bits >= kClassD) return &kTableD[(bits - kClassD) >> kShiftD];
+    if (bits >= kClassE) return &kTableE[(bits - kClassE) >> kShiftE];
+    if (bits >= kClassF) return &kTableF[(bits - kClassF) >> kShiftF];
+    if (bits >= kClassG) return &kTableG[(bits - kClassG) >> kShiftG];
+    if (bits >= kClassH) return &kTableH[(bits - kClassH) >> kShiftH];
+    return nullptr;
 }
 
 // One DC difference: a code (5 bits, or the long table when they are all ones) giving the size, then that many bits.
-int32_t ReadDc(uint32_t shortTable, uint32_t longTable, int32_t longBits)
+int32_t ReadDc(const DecodedSymbol *shortTable, const DecodedSymbol *longTable, int32_t longBits, uint32_t longFirst)
 {
     const uint32_t prefix = PeekBits(kDcPrefixBits);
-    const int8_t *entry = prefix < kDcPrefixLong ? Table<int8_t>(shortTable) + prefix * kDcEntryBytes
-                                                 : Table<int8_t>(longTable) + PeekBits(longBits) * kDcEntryBytes;
-    gGmState.bitPosition += entry[1];
-    const int32_t size = entry[0];
+    const DecodedSymbol &entry = prefix < kDcPrefixLong ? shortTable[prefix] : longTable[PeekBits(longBits) - longFirst];
+    gGmState.bitPosition += entry.bits;
+    const int32_t size = entry.symbol;
     if (size == 0) return 0;
     int32_t value = static_cast<int32_t>(GetBits(size));
     if ((static_cast<uint32_t>(value) & (1u << (size - 1))) == 0) value += 1 - (1 << size);
@@ -205,8 +187,8 @@ int32_t ReadDc(uint32_t shortTable, uint32_t longTable, int32_t longBits)
 // Dequantises one level into the block (the order of the coefficients is the zigzag table's).
 void StoreLevel(int16_t *block, int32_t position, int32_t level, bool negative)
 {
-    const int32_t slot = Table<uint8_t>(kZigzag)[position];
-    const int32_t value = (Table<uint8_t>(kQuantMatrix)[slot] * gGmState.quantiser * level) >> kLevelShift;
+    const int32_t slot = gm::kZigzag[position];
+    const int32_t value = (gm::kQuantiserMatrix[slot] * gGmState.quantiser * level) >> kLevelShift;
     uint16_t stored = static_cast<uint16_t>(value);
     if (!negative) {
         if (value > kPositiveLimit) stored = kPositiveLimit;
@@ -258,12 +240,12 @@ uint32_t __cdecl GetBits(int32_t count)
 
 int32_t __cdecl ReadLumaDc()
 {
-    return ReadDc(kLumaDcShort, kLumaDcLong, kLumaDcLongBits);
+    return ReadDc(kLumaDcShort.data(), kLumaDcLong.data(), kLumaDcLongBits, kLumaDcLongFirst);
 }
 
 int32_t __cdecl ReadChromaDc()
 {
-    return ReadDc(kChromaDcShort, kChromaDcLong, kChromaDcLongBits);
+    return ReadDc(kChromaDcShort.data(), kChromaDcLong.data(), kChromaDcLongBits, kChromaDcLongFirst);
 }
 
 void __cdecl DecodeIntraBlock(int32_t blockIndex)
@@ -274,14 +256,14 @@ void __cdecl DecodeIntraBlock(int32_t blockIndex)
     block[0] = static_cast<int16_t>(static_cast<uint16_t>(Left(predictor, kDcScaleShift)));
     int32_t position = 1;
     for (;;) {
-        const int8_t *entry = LookUpCode(PeekBits(kCodeBits), false);
+        const DecodedRunLevel *entry = LookUpCode(PeekBits(kCodeBits), false);
         if (entry == nullptr) return;
-        gGmState.bitPosition += entry[2];
-        if (entry[0] == kEndOfBlock) return;
+        gGmState.bitPosition += entry->bits;
+        if (entry->run == kEndOfBlock) return;
         int32_t run;
         int32_t magnitude;
         bool negative;
-        if (entry[0] == kEscape) {
+        if (entry->run == kEscape) {
             run = static_cast<int32_t>(GetBits(kRunBits));
             int32_t level = static_cast<int32_t>(GetBits(kIntraEscapeBits));
             if (level == 0) {
@@ -294,9 +276,9 @@ void __cdecl DecodeIntraBlock(int32_t blockIndex)
             negative = level < 0;
             magnitude = negative ? -level : level;
         } else {
-            magnitude = entry[1];
+            magnitude = entry->level;
             negative = GetBits(1) != 0;
-            run = entry[0];
+            run = entry->run;
         }
         position += run;
         if (position >= kBlockCoefficients) return;
@@ -313,21 +295,21 @@ void __cdecl DecodeInterBlock(int32_t blockIndex, int32_t flag)
     block[0] = static_cast<int16_t>(static_cast<uint16_t>(Left(predictor, kDcScaleShift)));
     int32_t position = 1;
     for (;;) {
-        const int8_t *entry = LookUpCode(PeekBits(kCodeBits), flag != 0);
+        const DecodedRunLevel *entry = LookUpCode(PeekBits(kCodeBits), flag != 0);
         if (entry == nullptr) return;
-        gGmState.bitPosition += entry[2];
-        if (entry[0] == kEndOfBlock) return;
+        gGmState.bitPosition += entry->bits;
+        if (entry->run == kEndOfBlock) return;
         int32_t magnitude;
         bool negative;
-        if (entry[0] == kEscape) {
+        if (entry->run == kEscape) {
             position += static_cast<int32_t>(GetBits(kRunBits));
             magnitude = static_cast<int32_t>(GetBits(kInterEscapeBits));
             if ((static_cast<uint32_t>(magnitude) & kInterEscapeLevelMask) == 0) return;
             negative = magnitude >= static_cast<int32_t>(kInterEscapeSign);
             if (negative) magnitude = kInterEscapeWrap - magnitude;
         } else {
-            magnitude = entry[1];
-            position += entry[0];
+            magnitude = entry->level;
+            position += entry->run;
             negative = GetBits(1) != 0;
         }
         if (position >= kBlockCoefficients) return;
@@ -356,11 +338,10 @@ int32_t __cdecl ReadAddressIncrement()
             ++gGmState.bitPosition;
             return steps + 1;
         }
-        const int8_t *entry;
-        if (bits >= kAddressMedium) entry = Table<int8_t>(kAddressLong) + (bits >> kAddressMediumShift) * 2;
-        else entry = Table<int8_t>(kAddressShort) + bits * 2;
-        gGmState.bitPosition += entry[1];
-        return entry[0] + steps;
+        const DecodedSymbol &entry = bits >= kAddressMedium ? kAddressShort[(bits >> kAddressMediumShift) - kAddressMediumFirst]
+                                                            : kAddressLong[bits - kAddressSingle];
+        gGmState.bitPosition += entry.bits;
+        return entry.symbol + steps;
     }
 }
 
@@ -477,7 +458,7 @@ int32_t __cdecl DecodeMacroblock(int32_t isLast, int32_t inter, int32_t flag)
 void __cdecl InitClipTables()
 {
     for (int32_t i = 0; i < kByteClipEntries; ++i) {
-        gGmState.byteClip[i] = i < kByteClipZero ? 0 : i > kByteClipFull ? 255 : static_cast<uint8_t>(i + 0x80);
+        gGmState.byteClip[i] = i < kByteClipZero ? 0 : i > kByteClipFull ? 255 : static_cast<uint8_t>(i - kByteClipZero);
     }
     for (int32_t i = -kClipCenter; i < kClipCenter; ++i) {
         gGmState.wordClip[i + kClipCenter] = static_cast<int16_t>(i < kClipLow ? kClipLow : i > kClipHigh ? kClipHigh : i);

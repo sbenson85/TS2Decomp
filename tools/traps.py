@@ -3,8 +3,9 @@ JSON-aware: only the trap value changes (every other byte of the line, the key o
 
   tools/py -I tools/traps.py --group cTSAudioEvent --add cTSAudioListener_Create [--where cTSAudioEvent_ConstructDefault]
   tools/py -I tools/traps.py --group cTSAudioEvent --remove cTSAudioListener_Create
-  tools/py -I tools/traps.py --sync [--group G ...]      # every Hooks. trap = exactly the hooks its check rests on
-  options: --rva 0x1,0x2 (only these entries)  --dry-run (print, don't write)  --write-traps (regenerate
+  tools/py -I tools/traps.py --sync [--group G ...] [--follow-deps]   # sync external groups too with --follow-deps
+  options: --rva 0x1,0x2 (only these entries)  --dry-run (print, don't write)  --check (--dry-run, and exit 1 when a
+           trap would change)  --write-traps (regenerate
            src/hook/trap_table.cpp afterwards, as callers.py --write-traps)  --force (--add a hook src/hook/tables
            doesn't have yet)
 
@@ -15,7 +16,8 @@ JSON-aware: only the trap value changes (every other byte of the line, the key o
 --sync: for every selected entry whose trap has Hooks. terms, sets them to the hooks status.py --check says the check
   rests on (callers.py Checker.trap_hooks, the function status.py --check uses, on the same Db: build ts2host
   first, --sync refuses a missing or stale build; other terms kept). Entries resting on no hook are reported and left
-  alone. Without --group: every status file.
+  alone. Without --group: every status file. With --group: report other groups needing sync; --follow-deps edits
+  them too. --where and --rva narrow both the selected and external entries.
 Afterwards: tools/py -I tools/callers.py --write-traps (or pass --write-traps) and tools/py -I tools/status.py --check.
 """
 import argparse
@@ -115,7 +117,7 @@ def edit_file(path, pick, change, dry_run=False):
     """Applies change(entry) -> new trap text (or the same / None: no change) to the lines pick(entry) selects.
     Returns [(rva, name, old trap, new trap)]; writes the file only if something changed and not dry_run."""
     path = Path(path)
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
     out, changes = [], []
     for line in lines:
         if not line.strip():
@@ -151,19 +153,25 @@ def main(argv=None):
     what.add_argument("--add", metavar="HOOK")
     what.add_argument("--remove", metavar="HOOK")
     what.add_argument("--sync", action="store_true")
+    ap.add_argument("--follow-deps", action="store_true", help="also sync stale traps outside --group")
     ap.add_argument("--rva", default="", help="comma-separated RVAs: only these entries")
     ap.add_argument("--where", action="append", default=[], metavar="HOOK", help="only entries whose trap names it")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--check", action="store_true", help="as --dry-run, and exit 1 when a trap would change")
     ap.add_argument("--write-traps", action="store_true", help="regenerate src/hook/trap_table.cpp afterwards")
     ap.add_argument("--force", action="store_true", help="--add a hook name src/hook/tables doesn't have")
     a = ap.parse_args(argv)
+    a.dry_run = a.dry_run or a.check
+    if a.follow_deps and not a.sync:
+        ap.error("--follow-deps needs --sync")
     if (a.add or a.remove) and not a.group:
         ap.error("--add / --remove need --group (the status files to edit)")
     files = [tsdb.ROOT / "db/status" / (g if g.endswith(".jsonl") else g + ".jsonl") for g in a.group]
     for f in files:
         if not f.exists():
             ap.error(f"no {f}")
-    if not files:
+    selected = set(files)
+    if a.sync:
         files = sorted((tsdb.ROOT / "db/status").glob("*.jsonl"))
     rvas = {int(r, 16) for r in a.rva.split(",") if r.strip()}
     where = [hook_term(w) for w in a.where]
@@ -203,14 +211,41 @@ def main(argv=None):
                 skipped.append(f"{e['rva']} {e.get('name', '')[:50]}: its check rests on no hook (trap {e['trap']} "
                                "left as is; callers.py " + e["rva"] + ")")
             return sync_trap(e.get("trap"), deps)
-    total = 0
+    counts, pending, no_hook = {}, {}, {}
     for f in files:
-        for rva, name, old, new in edit_file(f, pick, change, a.dry_run):
-            total += 1
+        external = a.sync and bool(selected) and f not in selected
+        report_only = external and not a.follow_deps
+        changes = edit_file(f, pick, change, a.dry_run or report_only)
+        if external and skipped:
+            no_hook[f.stem] = len(skipped)
+        for reason in skipped:
+            level = "WARNING" if report_only else "note"
+            print(f"{level}: {f.stem}: {reason}")
+        skipped.clear()
+        if report_only:
+            if changes:
+                pending[f.stem] = len(changes)
+            continue
+        if changes:
+            counts[f.stem] = len(changes)
+        for rva, name, old, new in changes:
             print(f"{f.stem}: {rva} {name[:50]}: {old} -> {new}")
-    for s in skipped:
-        print(f"note: {s}")
-    print(f"{total} trap(s) {'would change' if a.dry_run else 'changed'}")
+
+    def breakdown(groups):
+        return ", ".join(f"{group}={count}" for group, count in groups.items())
+
+    if pending:
+        print(f"WARNING: {sum(pending.values())} stale trap(s) outside --group: {breakdown(pending)}; "
+              "rerun with --follow-deps or without --group")
+    if no_hook:
+        print(f"WARNING: {sum(no_hook.values())} no-hook trap(s) outside --group: {breakdown(no_hook)}; "
+              "left unchanged; investigate with callers.py")
+    total = sum(counts.values())
+    summary = f"{total} trap(s) {'would change' if a.dry_run else 'changed'}"
+    if a.sync:
+        summary += f" across {len(counts)} group(s)"
+        if counts:
+            summary += ": " + breakdown(counts)
     if a.write_traps and total and not a.dry_run:
         db = callers.Db(binary=False)
         image = callers.Image()
@@ -221,7 +256,8 @@ def main(argv=None):
         print(f"{path}: regenerated; now tools/py -I tools/status.py --check")
     elif total and not a.dry_run:
         print("next: tools/py -I tools/callers.py --write-traps, then tools/py -I tools/status.py --check")
-    return 0
+    print(summary)
+    return 1 if a.check and total else 0
 
 
 if __name__ == "__main__":

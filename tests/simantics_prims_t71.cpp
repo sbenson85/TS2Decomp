@@ -3,17 +3,22 @@
 //
 // Everything is a recording fake except the framework message the handler posts (a real cRZMessage2Standard block
 // from the allocator, its AddRef/Release/SetId/slot-12 slots recording) and the cached message server (a fake the
-// global 0x10f519c points at). The original callees run as logging stand-ins on both sides (code redirected in the
-// mapped image): the snap-state constructor 0x7f02f0 and destructor 0x7f04e0, the snap check 0x7e8aa0, the report
-// builder 0x7f0ca0 and the string-table lookup 0x7f0c00. Their answers come from the world's script.
+// global 0x10f519c points at). The callees run as logging stand-ins on both sides: the snap-state constructor 0x7f02f0
+// and destructor 0x7f04e0, the snap check 0x7e8aa0 (shape::StandIn over ours and the original), the report builder
+// 0x7f0ca0, and the string-table lookup 0x7f0c00. Their answers come from the world's script.
 #include "game_allocator.h"
 #include "simantics_prims_t.h"
+#include "scoped_restore.h"
 
 #include "hook/hooks.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZMessage2Standard.h"
+#include "vt_pairs.h"
+#include "code_patch.h"
+#include "simantics/PrimSpatialHelpers.h"
 #include "simantics/SnapReport.h"
+#include "world/SnapState.h"
 
 #include <cstdlib>
 
@@ -248,9 +253,9 @@ void Build71(World &w, uint32_t seed)
 
 DIFF_TEST(PrimT_Prim71, 0x5a6e40)
 {
-    CodePatch p1(ctx, 0x7f02f0, reinterpret_cast<void *>(&StubStateCtor));
-    CodePatch p2(ctx, 0x7f04e0, reinterpret_cast<void *>(&StubStateDtor));
-    CodePatch p3(ctx, 0x7e8aa0, reinterpret_cast<void *>(&StubSnapCheck));
+    shape::StandIn p1{0x7f02f0, &ObjectPlacement::SnapStateAdapters::Construct, &StubStateCtor};
+    shape::StandIn p2{0x7f04e0, &ObjectPlacement::SnapStateAdapters::Destruct, &StubStateDtor};
+    shape::StandIn p3{0x7e8aa0, &primspatial::SpatialChecks::CanSnapIntoSlot, &StubSnapCheck};
     CodePatch p4(ctx, 0x7f0ca0, reinterpret_cast<void *>(&StubReport));
     CodePatch p5(ctx, 0x7f0c00, reinterpret_cast<void *>(&StubEntry));
     // The report builder and the message lookup are ours now (SnapStateReports::BuildReport, SnapErrorReport::LookupMessage) and
@@ -260,9 +265,13 @@ DIFF_TEST(PrimT_Prim71, 0x5a6e40)
     CodePatch p6(ctx, 0x1be3b0, reinterpret_cast<void *>(&TestMalloc));
     auto *allocator = static_cast<GeneralAllocator *>(::operator new(sizeof(GeneralAllocator)));
     allocator->Construct(nullptr, 0, 0, 0, nullptr, nullptr);
+    const ScopedRestore allocatorPointer(RZMemory::testGlobalAllocator);
     RZMemory::testGlobalAllocator = allocator;
     void **msgVtable = ctx.image.At<void *>(cRZMessage2Standard::kVTable);
-    void *savedSlots[4] = {msgVtable[1], msgVtable[2], msgVtable[5], msgVtable[12]};
+    const ScopedRestore slot1(msgVtable[1]);
+    const ScopedRestore slot2(msgVtable[2]);
+    const ScopedRestore slot5(msgVtable[5]);
+    const ScopedRestore slot12(msgVtable[12]);
     {
         DWORD old;
         VirtualProtect(msgVtable, 64, PAGE_READWRITE, &old);
@@ -271,23 +280,18 @@ DIFF_TEST(PrimT_Prim71, 0x5a6e40)
     msgVtable[2] = reinterpret_cast<void *>(&MsgRelease);
     msgVtable[5] = reinterpret_cast<void *>(&MsgSetId);
     msgVtable[12] = reinterpret_cast<void *>(&MsgSlot12);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, msgVtable, {1, 2, 5, 12}); // our messages reach the same stand-ins through our table
     void **server = ctx.image.At<void *>(0x10f519c);
-    void *const savedServer = *server;
+    const ScopedRestore restoreServer(*server);
 
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         ResetQueues();
         *server = &w.sub[0];
         gVbTable[0] = 0;
         gVbTable[1] = static_cast<int32_t>(reinterpret_cast<uint8_t *>(&w.fk[6]) - reinterpret_cast<uint8_t *>(&w.fk[5]) - 4);
-    };
+    });
     Stats st = RunHandler(ctx, "Prim71", 0x5a6e40, 80000, Build71,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return SelfT(o)->Prim71(f, p); });
-    gBeforeRun = nullptr;
-    *server = savedServer;
-    msgVtable[1] = savedSlots[0];
-    msgVtable[2] = savedSlots[1];
-    msgVtable[5] = savedSlots[2];
-    msgVtable[12] = savedSlots[3];
     RZMemory::testGlobalAllocator = nullptr;
     difftest_alloc::ShutdownAndRelease(allocator);
     ::operator delete(allocator);

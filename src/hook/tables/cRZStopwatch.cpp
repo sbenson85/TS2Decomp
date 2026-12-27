@@ -6,6 +6,8 @@ namespace {
 const HookSpec kHooks[] = {
     {"cRZStopwatch_Construct", 0x1c9030, 25, 0xe601ca38, MemberAddress(&cRZStopwatch::Construct)},
     {"cRZStopwatch_Start", 0x1c982b, 23, 0x0c83f50f, MemberAddress(&cRZStopwatch::Start)},
+    {"cRZStopwatch_Restart", 0x1c95ec, 32, 0xf569e90c, MemberAddress(&cRZStopwatch::Restart)},
+    {"cRZStopwatch_IsRunning", 0x1c95cf, 14, 0x7b5200b6, MemberAddress(&cRZStopwatch::IsRunning)},
     {"cRZStopwatch_Elapsed", 0x1c9256, 32, 0x46a02d23, MemberAddress(&cRZStopwatch::Elapsed)},
     {"cRZStopwatch_SetCount", 0x1c960f, 32, 0xbd2cfb4d, MemberAddress(&cRZStopwatch::SetCount)},
     {"cRZStopwatch_MeasureFrequency", 0x1c906a, 32, 0x5e15f2c4, reinterpret_cast<void *>(&cRZStopwatch::MeasureFrequency)},

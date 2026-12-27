@@ -17,7 +17,7 @@
 
 namespace {
 
-using Sub = nGZSceneDBAnim::cAnimResourceSubobject;
+using Sub = nGZSceneDBAnim::cAnimResourceAdapters;
 using Events = std::vector<std::pair<uint32_t, uint32_t>>; // (kind, value), in call order
 Events gEvents;
 
@@ -241,7 +241,7 @@ void Compare(difftest::Context &ctx, const char *name, const State &st, const Sl
 Slots PlainSlots(const difftest::Context &ctx)
 {
     Slots s{};
-    std::memcpy(s.slots, ctx.image.At(Sub::kVTable), sizeof(s.slots));
+    std::memcpy(s.slots, ctx.image.At(nGZSceneDBAnim::cAnimResource::kSecondaryVTable), sizeof(s.slots));
     return s;
 }
 
@@ -252,14 +252,6 @@ PrimarySlots PrimarySlotsOf(const difftest::Context &ctx)
     return p;
 }
 
-template <typename T> const void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 // VirtualBaseIfObject (slot 6, thunk 0xa10195): no arguments.
 void CheckVirtualBaseIfObject(difftest::Context &ctx, std::mt19937 &rng, int trials)
 {
@@ -267,14 +259,14 @@ void CheckVirtualBaseIfObject(difftest::Context &ctx, std::mt19937 &rng, int tri
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[6] = Addr(&Sub::VirtualBaseIfObject);
+    routed.slots[6] = reinterpret_cast<const void *>(&Sub::VirtualBaseIfObject);
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xa10195);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         Compare(ctx, "VirtualBaseIfObject", st, plain, routed, prim, [&](int which, Side &, void *sub) -> uint64_t {
             if (which == 0) return Norm(orig(sub));
-            if (which == 1) return Norm(reinterpret_cast<Sub *>(sub)->VirtualBaseIfObject());
+            if (which == 1) return Norm(Sub::VirtualBaseIfObject(sub, nullptr));
             return Norm(VirtualSlot<void *(__thiscall *)(void *)>(sub, 6)(sub));
         });
     }
@@ -287,14 +279,14 @@ void CheckOwner(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[7] = Addr(&Sub::GetOwner);
+    routed.slots[7] = reinterpret_cast<const void *>(&Sub::GetOwner);
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xa0f3ae);
 
     for (int i = 0; i < trials; ++i) {
         State st = RandomState(rng);
         Compare(ctx, "GetOwner", st, plain, routed, prim, [&](int which, Side &, void *sub) -> uint64_t {
             if (which == 0) return Norm(orig(sub));
-            if (which == 1) return Norm(reinterpret_cast<Sub *>(sub)->GetOwner());
+            if (which == 1) return Norm(Sub::GetOwner(sub, nullptr));
             return Norm(VirtualSlot<void *(__thiscall *)(void *)>(sub, 7)(sub));
         });
     }
@@ -307,7 +299,7 @@ void CheckFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[23] = Addr(&Sub::GetFlag);
+    routed.slots[23] = reinterpret_cast<const void *>(&Sub::GetFlag);
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *)>(0xa0f57b);
 
     for (int i = 0; i < trials; ++i) {
@@ -315,7 +307,7 @@ void CheckFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
         Compare(ctx, "GetFlag", st, plain, routed, prim, [&](int which, Side &, void *sub) -> uint64_t {
             // Only al is the result: the thunk and the body never write the rest of eax.
             if (which == 0) return orig(sub) & 0xffu;
-            if (which == 1) return reinterpret_cast<Sub *>(sub)->GetFlag() & 0xffu;
+            if (which == 1) return Sub::GetFlag(sub, nullptr) & 0xffu;
             return VirtualSlot<uint8_t(__thiscall *)(void *)>(sub, 23)(sub) & 0xffu;
         });
     }
@@ -328,7 +320,7 @@ void CheckVirtualBase(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[9] = Addr(&Sub::GetVirtualBase);
+    routed.slots[9] = reinterpret_cast<const void *>(&Sub::GetVirtualBase);
     auto orig = ctx.Original<void *(__thiscall *)(void *, void *)>(0xa10187);
 
     for (int i = 0; i < trials; ++i) {
@@ -336,7 +328,7 @@ void CheckVirtualBase(difftest::Context &ctx, std::mt19937 &rng, int trials)
         void *arg = rng() % 2 ? nullptr : reinterpret_cast<void *>(static_cast<uintptr_t>(rng() | 1));
         Compare(ctx, "GetVirtualBase", st, plain, routed, prim, [&](int which, Side &, void *sub) -> uint64_t {
             if (which == 0) return Norm(orig(sub, arg));
-            if (which == 1) return Norm(reinterpret_cast<Sub *>(sub)->GetVirtualBase(arg));
+            if (which == 1) return Norm(Sub::GetVirtualBase(sub, nullptr, arg));
             return Norm(VirtualSlot<void *(__thiscall *)(void *, void *)>(sub, 9)(sub, arg));
         });
     }
@@ -349,7 +341,7 @@ void CheckIdentity(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[11] = Addr(&Sub::CompareIdentity);
+    routed.slots[11] = reinterpret_cast<const void *>(&Sub::CompareIdentity);
     auto orig = ctx.Original<int32_t(__thiscall *)(void *, void *)>(0xa0f554);
 
     for (int i = 0; i < trials; ++i) {
@@ -363,7 +355,7 @@ void CheckIdentity(difftest::Context &ctx, std::mt19937 &rng, int trials)
         Compare(ctx, "CompareIdentity", st, plain, routed, prim, [&](int which, Side &s, void *sub) -> uint64_t {
             void *other = PeerFor(s, argKind);
             if (which == 0) return static_cast<uint32_t>(orig(sub, other));
-            if (which == 1) return static_cast<uint32_t>(reinterpret_cast<Sub *>(sub)->CompareIdentity(other));
+            if (which == 1) return static_cast<uint32_t>(Sub::CompareIdentity(sub, nullptr, other));
             return static_cast<uint32_t>(VirtualSlot<int32_t(__thiscall *)(void *, void *)>(sub, 11)(sub, other));
         });
     }
@@ -376,7 +368,7 @@ void CheckSetResource(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[15] = Addr(&Sub::SetResource);
+    routed.slots[15] = reinterpret_cast<const void *>(&Sub::SetResource);
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0xa103ce);
 
     for (int i = 0; i < trials; ++i) {
@@ -385,7 +377,7 @@ void CheckSetResource(difftest::Context &ctx, std::mt19937 &rng, int trials)
         Compare(ctx, "SetResource", st, plain, routed, prim, [&](int which, Side &s, void *sub) -> uint64_t {
             void *resource = PeerFor(s, newKind);
             if (which == 0) return orig(sub, resource) & 0xffu;
-            if (which == 1) return static_cast<uint8_t>(reinterpret_cast<Sub *>(sub)->SetResource(resource));
+            if (which == 1) return static_cast<uint8_t>(Sub::SetResource(sub, nullptr, resource));
             return VirtualSlot<uint8_t(__thiscall *)(void *, void *)>(sub, 15)(sub, resource) & 0xffu;
         });
     }
@@ -398,7 +390,7 @@ void CheckSetFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[16] = Addr(&Sub::SetFlag);
+    routed.slots[16] = reinterpret_cast<const void *>(&Sub::SetFlag);
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xa101e0);
 
     for (int i = 0; i < trials; ++i) {
@@ -408,7 +400,7 @@ void CheckSetFlag(difftest::Context &ctx, std::mt19937 &rng, int trials)
             if (which == 0) {
                 orig(sub, value);
             } else if (which == 1) {
-                reinterpret_cast<Sub *>(sub)->SetFlag(value);
+                Sub::SetFlag(sub, nullptr, value);
             } else {
                 VirtualSlot<void(__thiscall *)(void *, uint32_t)>(sub, 16)(sub, value);
             }
@@ -424,7 +416,7 @@ void CheckCopyKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[22] = Addr(&Sub::CopyKeyTo);
+    routed.slots[22] = reinterpret_cast<const void *>(&Sub::CopyKeyTo);
     auto orig = ctx.Original<void *(__thiscall *)(void *, void *)>(0xa101a3);
 
     for (int i = 0; i < trials; ++i) {
@@ -437,7 +429,7 @@ void CheckCopyKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
             if (which == 0) {
                 ret = orig(sub, out);
             } else if (which == 1) {
-                ret = reinterpret_cast<Sub *>(sub)->CopyKeyTo(out);
+                ret = Sub::CopyKeyTo(sub, nullptr, out);
             } else {
                 ret = VirtualSlot<void *(__thiscall *)(void *, void *)>(sub, 22)(sub, out);
             }
@@ -456,7 +448,7 @@ void CheckForwardKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
     Slots plain = PlainSlots(ctx);
     PrimarySlots prim = PrimarySlotsOf(ctx);
     Slots routed = plain;
-    routed.slots[24] = Addr(&Sub::ForwardKey);
+    routed.slots[24] = reinterpret_cast<const void *>(&Sub::ForwardKey);
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0xa0fb19);
 
     for (int i = 0; i < trials; ++i) {
@@ -464,7 +456,7 @@ void CheckForwardKey(difftest::Context &ctx, std::mt19937 &rng, int trials)
         gRet21 = static_cast<uint32_t>(rng());
         Compare(ctx, "ForwardKey", st, plain, routed, prim, [&](int which, Side &, void *sub) -> uint64_t {
             if (which == 0) return orig(sub);
-            if (which == 1) return reinterpret_cast<Sub *>(sub)->ForwardKey();
+            if (which == 1) return Sub::ForwardKey(sub, nullptr);
             return VirtualSlot<uint32_t(__thiscall *)(void *)>(sub, 24)(sub);
         });
     }

@@ -7,8 +7,8 @@
 //
 //   +0x00 the cSGResource part (vtable 0xe731ec, 13 slots: QI 0xa71150, the cGZPersistResource key slots, the deleting
 //         destructor 0xa6f7d0); vbptr +0x1c, name +0x20, segment +0x24, flags +0x28 / +0x29
-//   +0x2c the face cIGeometryDataContainer (vtable 0xe73224, 59 slots; the hook-shaped bodies of
-//         src/sg/cGeometryDataContainer.h take it as `this`)
+//   +0x2c the face cIGeometryDataContainer (vtable 0xe73224, 59 slots; some of its bodies are in
+//         src/sg/cGeometryDataContainer.cpp)
 //   +0x30 mElements       the vertex elements (48 bytes each: header words, the data bytes, an index list)
 //   +0x3c mLinkages       the linkages (60 bytes: which elements a group draws from, three alias lists)
 //   +0x48 mGroups         the primitive groups (76 bytes: name, vertex indices, bone indices)
@@ -29,6 +29,7 @@
 // The triangle sets are nGZCompGeom::cTriangleSetShape (class / interface 0xfcfe5320, the director's factory 0x196560),
 // the geometry library's (scenegraph G0b): this class makes them through the COM and fills them with that library's
 // functions, called as originals.
+#include "gz/PadSlots.h"
 #include "sg/cGeometryIterators.h"
 #include "sg/cSGResource.h"
 
@@ -60,49 +61,19 @@ struct cTriangleSetData {
     uint16_t *mIndexCap;              // +0x14
 };
 
-// nGZCompGeom::cITriangleSetShape (vtable 0xda1e0c, 43 slots); only what the container calls is named.
-class cITriangleSetShape : public cIGZUnknown {
+// nGZCompGeom::cITriangleSetShape (vtable 0xda1e0c, 43 slots; compgeom/TriangleSet.h declares it whole as
+// cITriangleSetBound): the slice the container calls, slots 4..39 left as padding.
+class cITriangleSetShapeClone : public cIGZUnknown {
+public:
+    // 3 (0x1963b0, ret 8): a new shape with a copy of this one's data, queried for `iid` into *out.
+    virtual bool CloneAs(uint32_t iid, void **out) = 0;
+    // CloneAs with a typed out pointer (the COM out-parameter convention). Not a slot: forwards to slot 3.
+    template <class T> bool CloneAs(uint32_t iid, T **out) { return CloneAs(iid, reinterpret_cast<void **>(out)); }
+};
+class cITriangleSetShape : public padslots::PurePadAfter<cITriangleSetShapeClone, 36> {
 public:
     static constexpr uint32_t kClassId = 0xfcfe5320; // the director's class id, also the interface id
 
-    // 3 (0x1963b0, ret 8): a new shape with a copy of this one's data, queried for `iid` into *out.
-    virtual bool CloneAs(uint32_t iid, void **out) = 0;
-    virtual void vf4() = 0;
-    virtual void vf5(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf6(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf7(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf8(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf9(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf10(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf11(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf12(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf13(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf14(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf15(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf16(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf17(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf18(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf19(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf20(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf21(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf22(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf23(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf24(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf25(uint32_t) = 0; // ret 4
-    virtual void vf26(uint32_t) = 0; // ret 4
-    virtual void vf27(uint32_t) = 0; // ret 4
-    virtual void vf28() = 0;
-    virtual void vf29(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf30(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf31(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf32(uint32_t, uint32_t, uint32_t) = 0; // ret 12
-    virtual void vf33(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf34(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf35(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf36() = 0;
-    virtual void vf37(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf38(uint32_t, uint32_t) = 0; // ret 8
-    virtual void vf39(uint32_t) = 0; // ret 4
     virtual cTriangleSetData *GetTriangleSetConst() = 0; // 40 (shared 0x18ea60: this + 4)
     virtual cTriangleSetData *GetTriangleSet() = 0;      // 41 (shared 0x18ea60)
 };
@@ -150,8 +121,8 @@ struct cGeometryGroup {
     uint32_t mPrimType;     // +4
     uint32_t mIndexCount;   // +8: the vertex index count (slot 21, Read)
     uint32_t mLinkIndex;    // +0xc
-    int32_t mWord10;        // +0x10: read and written as a signed 32-bit value (meaning unknown)
-    uint32_t mWord14;       // +0x14: zeroed by Read and AddGroup, never read
+    int32_t mDrawOrder;     // +0x10: cGeometryNode copies it into its element's draw order
+    uint32_t mUnidentified14; // +0x14 UNKNOWN: zeroed by Read and AddGroup, never read
     uint32_t mBoneCount;    // +0x18: Write writes the bones only when it is not zero
     std::string mName;                       // +0x1c
     std::vector<uint16_t> mVertexIndices;    // +0x34
@@ -161,7 +132,7 @@ struct cGeometryGroup {
 // Slot 45's copy: the group's words, with the name's text at +0x14.
 struct cGeometryGroupInfo {
     uint32_t mIndex, mPrimType, mIndexCount, mLinkIndex;
-    int32_t mWord10;
+    int32_t mDrawOrder;
     const char *mName;
     uint32_t mBoneCount;
 };
@@ -226,9 +197,9 @@ public:
     virtual void ClearLinkageAliases(uint32_t index, uint32_t which) = 0;                            // 18
     // ---- groups, transforms, names, meshes ----
     virtual void ReserveGroups(uint32_t count) = 0;                                                  // 19
-    virtual void AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t word10) = 0; // 20
+    virtual void AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t drawOrder) = 0; // 20
     virtual void SetGroupVertexIndices(uint32_t index, const uint16_t *data, uint32_t count) = 0;    // 21
-    virtual void SetGroupVertexIndicesAndWord(uint32_t index, const uint16_t *data, uint32_t count, int32_t word10) = 0; // 22
+    virtual void SetGroupVertexIndicesAndDrawOrder(uint32_t index, const uint16_t *data, uint32_t count, int32_t drawOrder) = 0; // 22
     virtual void SetGroupVertexIndicesAndBones(uint32_t index, const uint16_t *data, uint32_t count,
                                                const uint16_t *bones, uint32_t boneCount) = 0;    // 23
     virtual void AddTransform(const cGeometryTransform *transform) = 0;                             // 24
@@ -255,7 +226,7 @@ public:
     virtual cGeometryRange<uint16_t> *GetLinkageElements(cGeometryRange<uint16_t> *out, uint32_t index) = 0; // 41
     virtual cGeometryRange<uint16_t> *GetLinkageAliases(cGeometryRange<uint16_t> *out, uint32_t index,
                                                         uint32_t which) = 0;                          // 42
-    virtual uint8_t LinkageHas(uint32_t index, uint32_t which) = 0;                                  // 43
+    virtual bool LinkageHas(uint32_t index, uint32_t which) = 0;                                  // 43
     virtual uint32_t CountGroups() = 0;                                                              // 44
     virtual cGeometryGroupInfo *GetGroupInfo(cGeometryGroupInfo *out, uint32_t index) = 0;           // 45
     virtual cGeometryRange<uint16_t> *GetGroupVertexIndices(cGeometryRange<uint16_t> *out, uint32_t index) = 0; // 46
@@ -267,13 +238,14 @@ public:
     virtual const char *GetNameSecond(uint32_t index) = 0;                                           // 52
     virtual cITriangleSetShape *GetBoundingMesh() = 0;                                               // 53 (shared 0x169f60)
     virtual cITriangleSetShape *GetSubsetMesh(uint32_t index) = 0;                                   // 54
-    virtual void Slot55() = 0;                                                                       // 55 (shared 0x140fe0)
+    // 55 (shared 0x140fe0, empty in this build): called after each builder's Build (cGeometryNode, when the
+    // "geomCheckGeomDataIntegrity" setting is on; cProcessDeformationsBuilder always), after a node reads its container
+    // (same setting) and at the start of Write. Named from those callers; a debug check compiled out.
+    virtual void CheckDataIntegrity() = 0;
     virtual bool Clone(uint32_t iid, void **out) = 0;                                                // 56
     virtual void CopyLinkageTo(uint32_t index, cIGeometryDataContainer *other, uint32_t otherIndex) = 0; // 57
     virtual void CopyGroupTo(uint32_t index, cIGeometryDataContainer *other, uint32_t linkIndex) = 0;    // 58
 };
-
-class cIGeometryDataContainerSub;
 
 class cGeometryDataContainer : public cSGResource, public cIGeometryDataContainer {
 public:
@@ -299,7 +271,7 @@ public:
     void Read(ifaces::cIGZPersistReader *reader) override;   // 0xa711b0
     cPersistTypeInfo GetTypeInfo() override;                 // 0xa72fe0: {"cGeometryDataContainer", 0xac4f8687, 4}
     void Write(ifaces::cIGZPersistWriter *writer) override;  // 0xa73920
-    uint32_t GetOwnerInfo() override;                        // shared 0xa72c90: the cSGResource part's (0xa3c750)
+    void *GetOwnerInfo() override;                        // shared 0xa72c90: the cSGResource part's (0xa3c750)
 
     // ---- cISGResource (the virtual base) ----
     const void *GetRecord18() override; // 18 (0xa70de0): "_gmdc"
@@ -320,9 +292,9 @@ public:
     void SetLinkageAliases(uint32_t index, uint32_t which, const uint16_t *data, uint32_t count) override;          // 0xa72f00
     void ClearLinkageAliases(uint32_t index, uint32_t which) override;                                              // 0xa700b0
     void ReserveGroups(uint32_t count) override;                                                                    // 0xa72c30
-    void AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t word10) override;                // 0xa6fdc0
+    void AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t drawOrder) override;                // 0xa6fdc0
     void SetGroupVertexIndices(uint32_t index, const uint16_t *data, uint32_t count) override;                      // 0xa72e30
-    void SetGroupVertexIndicesAndWord(uint32_t index, const uint16_t *data, uint32_t count, int32_t word10) override; // 0xa72e70
+    void SetGroupVertexIndicesAndDrawOrder(uint32_t index, const uint16_t *data, uint32_t count, int32_t drawOrder) override; // 0xa72e70
     void SetGroupVertexIndicesAndBones(uint32_t index, const uint16_t *data, uint32_t count, const uint16_t *bones,
                                        uint32_t boneCount) override;                                                // 0xa72ea0
     void AddTransform(const cGeometryTransform *transform) override;                                                // 0xa6fd80
@@ -344,7 +316,7 @@ public:
     cGeometryLinkageHeader *GetLinkageHeader(cGeometryLinkageHeader *out, uint32_t index) override;                 // 0xa70d50
     cGeometryRange<uint16_t> *GetLinkageElements(cGeometryRange<uint16_t> *out, uint32_t index) override;           // 0xa73820
     cGeometryRange<uint16_t> *GetLinkageAliases(cGeometryRange<uint16_t> *out, uint32_t index, uint32_t which) override; // 0xa73540
-    uint8_t LinkageHas(uint32_t index, uint32_t which) override;                                                    // 0xa70b30
+    bool LinkageHas(uint32_t index, uint32_t which) override;                                                    // 0xa70b30
     uint32_t CountGroups() override;                                                                                // 0xa70e90
     cGeometryGroupInfo *GetGroupInfo(cGeometryGroupInfo *out, uint32_t index) override;                             // 0xa71000
     cGeometryRange<uint16_t> *GetGroupVertexIndices(cGeometryRange<uint16_t> *out, uint32_t index) override;        // 0xa71050
@@ -356,13 +328,10 @@ public:
     const char *GetNameSecond(uint32_t index) override;                                                             // 0xa70d80
     cITriangleSetShape *GetBoundingMesh() override;                                                                 // shared 0x169f60
     cITriangleSetShape *GetSubsetMesh(uint32_t index) override;                                                     // 0xa70000
-    void Slot55() override;                                                                                         // shared 0x140fe0
+    void CheckDataIntegrity() override;                                                                             // shared 0x140fe0
     bool Clone(uint32_t iid, void **out) override;                                                                  // 0xa702e0
     void CopyLinkageTo(uint32_t index, cIGeometryDataContainer *other, uint32_t otherIndex) override;               // 0xa70570
     void CopyGroupTo(uint32_t index, cIGeometryDataContainer *other, uint32_t linkIndex) override;                  // 0xa704c0
-
-    // The hook-shaped bodies (src/sg/cGeometryDataContainer.h) take the face as `this`.
-    cIGeometryDataContainerSub *Sub();
 
     std::vector<cGeometryElement> mElements;      // +0x30
     std::vector<cGeometryLinkage> mLinkages;      // +0x3c

@@ -8,12 +8,18 @@
 // GetModuleFileNameW installed where GetModulePath looks it up. Both sides run on the same script;
 // results, outputs and the log of every call with its arguments are compared.
 //
+// The processor getters (0x1c9951, 0x1c99ad, 0x1c9bf4) run on stand-ins of the functions they ask, on both sides
+// (tests/report_finish_processor.cpp tests those).
+//
 // Not tested: a failing GetFileVersionInfoA followed by a query (the original, and ours, then read
 // through the null translation pointer: ORIGINAL-BUG in cRZVersion::Load).
 #define _CRT_SECURE_NO_WARNINGS
 #define NOMINMAX
 #include "app/ReportFinish.h"
+#include "code_patch.h"
 #include "difftest.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "rz/cRZString.h"
@@ -30,10 +36,21 @@
 
 namespace {
 
-constexpr uint32_t kConstructPath = 0x1c98ab, kConstruct = 0x1c98d6, kDestruct = 0x1c9901, kDeleting = 0x1c992d, kLoad = 0x1c9da3, kGetPath = 0x1c9b58;
+const void *OwnRZVersionVTable()
+{
+    static const uint32_t kOffsets[] = {0};
+    return shape::Ours<appbase::cRZVersion>(kOffsets).face[0];
+}
+
+const vtpair::Entry kRZVersionPairs[] = {
+    {"cRZVersion", appbase::cRZVersion::kVTable, &OwnRZVersionVTable},
+};
+REGISTER_VT_PAIRS(kRZVersionPairs);
+
+constexpr uint32_t kConstructPath = 0x1c98ab, kConstruct = 0x1c98d6, kDestruct = 0x1c9901, kDeleting = 0x1c992d, kLoad = 0x1c9da3, kGetPath = 0x1c9b58, kGetHostName = 0x1c99d2;
 constexpr uint32_t kGetDescription = 0x1c9ad1, kGetFileVersion = 0x1c9b6d, kGetDebugVersion = 0x1c9a4a, kGetSystemVersion = 0x1c9c6b, kGetMemory = 0x1c9c01;
 constexpr uint32_t kVerify = 0x1c9d0b, kWriteSystemInfo = 0x1bb94c;
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114, kIatVerSetConditionMask = 0xd9a268, kIatGlobalMemoryStatusEx = 0xd9a26c, kIatVerifyVersionInfoW = 0xd9a274;
+constexpr uint32_t kIatGetModuleHandleA = 0xd9a114, kIatVerSetConditionMask = 0xd9a268, kIatGlobalMemoryStatusEx = 0xd9a26c, kIatGetComputerNameA = 0xd9a270, kIatVerifyVersionInfoW = 0xd9a274;
 constexpr uint32_t kIatWsprintfA = 0xd9a5bc, kIatGetFileVersionInfoA = 0xd9a5e8, kIatVerQueryValueA = 0xd9a5ec, kIatGetFileVersionInfoSizeA = 0xd9a5f0;
 constexpr uint32_t kModuleResolved = 0x10caeb5, kModulePointer = 0x10caeb8, kSystemCodePageCache = 0xff23a4;
 constexpr uint32_t kMemoryTotal = 0x10cb6a8, kMemoryAvailable = 0x10cb6ac;
@@ -79,6 +96,18 @@ void ExpectSame(difftest::Context &ctx, const char *what, const std::string &a, 
     }
 }
 
+// DEVIATION(ub-fix): 0x1c9c01 asks GlobalMemoryStatusEx with length 0x20, which the real call refuses; ours asks with
+// the structure's own size. The fake answers both, so that length is the one difference: each side must ask with its own,
+// and ours is then read as the original's.
+void AcceptMemoryLength(difftest::Context &ctx, const std::string &original, std::string &ours)
+{
+    const std::string theirs = "GlobalMemoryStatusEx(length 32)", mine = "GlobalMemoryStatusEx(length 64)";
+    static_assert(sizeof(MEMORYSTATUSEX) == 64);
+    if (original.find(theirs) == std::string::npos || ours.find(mine) == std::string::npos || ours.find(theirs) != std::string::npos)
+        ctx.Fail("memory: lengths asked: original %.200s, ours %.200s", original.c_str(), ours.c_str());
+    for (size_t at; (at = ours.find(mine)) != std::string::npos;) ours.replace(at, mine.size(), theirs);
+}
+
 class Slots {
 public:
     explicit Slots(difftest::Context &c) : ctx(c) {}
@@ -110,7 +139,19 @@ struct Script {
     bool versionOk = true;     // VerifyVersionInfoW's answer
     uint64_t totalBytes = 0x80000000ull, availableBytes = 0x30000000ull;
     std::wstring modulePath = L"C:\\Games\\The Sims 2\\EP9\\TSBin\\Sims2EP9.exe";
+    bool computerNameOk = true;
+    std::string computerName = "SIMSPC";
 } gS;
+
+BOOL WINAPI FakeGetComputerNameA(char *buf, DWORD *len)
+{
+    Log("computerName(%lu)", len ? static_cast<unsigned long>(*len) : 0ul);
+    if (!gS.computerNameOk) return FALSE;
+    const size_t n = gS.computerName.size();
+    std::memcpy(buf, gS.computerName.c_str(), n + 1);
+    *len = static_cast<DWORD>(n);
+    return TRUE;
+}
 
 uint16_t gTranslation[2]; // what the translation query hands out
 std::string gValueText;
@@ -280,8 +321,11 @@ struct Version {
 std::string Describe(difftest::Context &ctx, appbase::cRZVersion &v, bool stringLive = true)
 {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "vt %d pathvt %d u24 %08x data %d translation %s", v.mVTable == ctx.image.At(appbase::cRZVersion::kVTable),
-                  v.mPath.mVTable == ctx.image.At(cRZString::kVTable), v.mUnused24, v.mData != nullptr,
+    const void *vtable = nullptr;
+    std::memcpy(&vtable, &v, sizeof(vtable));
+    std::snprintf(buf, sizeof(buf), "vt %d pathvt %d u24 %08x data %d translation %s",
+                  vtpair::IsTable(vtable, appbase::cRZVersion::kVTable),
+                  vtpair::IsTable(v.mPath.mVTable, 0xd9b470), v.mUnused24, v.mData != nullptr,
                   v.mTranslation == reinterpret_cast<uint16_t *>(gTranslation) ? "block" : Hex(&v.mTranslation, 4).c_str());
     std::string out = buf;
     if (stringLive) out += " path [" + v.mPath.mString + "]";
@@ -518,8 +562,10 @@ DIFF_TEST(ReportFinish_VersionMemory, kGetMemory)
             Version v;
             uint32_t r = side == 0 ? original(v.raw, &a, &b) : v.V().GetMemory(&a, &b);
             results[side] = "al " + std::to_string(r & 0xff) + " total " + std::to_string(a) + " available " + std::to_string(b) + "|" + Joined();
-
+            if (side == 1 && !overrideValues && (a % 4 != 0 || b % 4 != 0)) ctx.Fail("memory: %u / %u not multiples of 4", a, b);
         }
+        // With the override globals set no call is made and the sides match outright.
+        if (!overrideValues) AcceptMemoryLength(ctx, results[0], results[1]);
         ExpectSame(ctx, "memory", results[0], results[1]);
     }
 }
@@ -617,6 +663,223 @@ DIFF_TEST(ReportFinish_WriteSystemInfo, kWriteSystemInfo)
             else appbase::WriteSystemInfo(&out.S());
             results[side] = "[" + out.S().mString + "]|" + Joined();
         }
+        if (results[0].find("GlobalMemoryStatusEx(") != std::string::npos) AcceptMemoryLength(ctx, results[0], results[1]);
         ExpectSame(ctx, ("system info run " + std::to_string(run)).c_str(), results[0], results[1]);
+    }
+}
+
+// ---- 0x1c99d2 ----
+
+DIFF_TEST(ReportFinish_VersionGetHostName, kGetHostName)
+{
+    Slots slots(ctx);
+    slots.Set(kIatGetComputerNameA, reinterpret_cast<void *>(&FakeGetComputerNameA));
+    auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, const void *)>(kGetHostName);
+    static const char *const kNames[] = {"", "A", "SIMSPC", "0123456789abcde", "0123456789abcdef",
+                                         "a-much-longer-computer-name-exceeding-small-string-buffer"};
+    static const char *const kInitial[] = {"", "init", "initial-heap-allocated-string-contents"};
+    for (bool ok : {true, false}) {
+        for (const char *name : kNames) {
+            for (const char *init : kInitial) {
+                for (int mode = 0; mode < 4; ++mode) { // 0: null fallback, 1: short, 2: heap, 3: out == fallback
+                    gS.computerNameOk = ok;
+                    gS.computerName = name;
+                    std::string results[2];
+                    for (int side = 0; side < 2; ++side) {
+                        gLog.clear();
+                        Version v;
+                        Str out(init);
+                        Str fb(mode == 1 ? "fb" : "fallback-string-long-enough-for-heap");
+                        const cRZString *fbPtr = mode == 0 ? nullptr : (mode == 3 ? &out.S() : &fb.S());
+                        const uint32_t r = side == 0 ? original(v.raw, &out.S(), fbPtr)
+                                                     : v.V().GetHostName(&out.S(), fbPtr);
+                        results[side] = "al " + std::to_string(r & 0xff) + "|[" + out.S().mString + "]|" + Joined();
+                    }
+                    ExpectSame(ctx, "host name", results[0], results[1]);
+                }
+            }
+        }
+    }
+}
+
+// ---- 0x1c9c93 ----
+
+namespace {
+
+struct {
+    bool ok = true;
+    std::string name;
+} gUser;
+
+BOOL WINAPI FakeGetUserNameA(char *buffer, DWORD *length)
+{
+    Log("userName(%lu)", static_cast<unsigned long>(*length));
+    if (!gUser.ok) return FALSE;
+    std::memcpy(buffer, gUser.name.c_str(), gUser.name.size() + 1);
+    *length = DWORD(gUser.name.size()) + 1;
+    return TRUE;
+}
+
+// Our import of `name` while it lives: cRZVersion::GetLoginName calls GetUserNameA through this program's own table.
+struct OwnImport {
+    const char *name;
+    void *saved;
+    OwnImport(const char *import, void *fake) : name(import), saved(difftest::SwapOwnImport(import, fake)) {}
+    ~OwnImport() { difftest::SwapOwnImport(name, saved); }
+    OwnImport(const OwnImport &) = delete;
+    OwnImport &operator=(const OwnImport &) = delete;
+};
+
+} // namespace
+
+DIFF_TEST(ReportFinish_VersionGetLoginName, 0x1c9c93)
+{
+    Slots slots(ctx);
+    const OwnImport ours("GetUserNameA", reinterpret_cast<void *>(&FakeGetUserNameA));
+    slots.Set(0xd9a000, reinterpret_cast<void *>(&FakeGetUserNameA));
+    const auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, const void *)>(0x1c9c93);
+    const std::string kNames[] = {"", "A", "0123456789abcde", "0123456789abcdef", std::string(0x1ff, 'n')};
+    static const char *const kInitial[] = {"", "init", "initial-heap-allocated-string-contents"};
+    for (const bool ok : {true, false}) {
+        for (const std::string &name : kNames) {
+            for (const char *init : kInitial) {
+                for (int mode = 0; mode < 4; ++mode) { // 0: null fallback, 1: short, 2: heap, 3: out == fallback
+                    gUser.ok = ok;
+                    gUser.name = name;
+                    std::string results[2];
+                    for (int side = 0; side < 2; ++side) {
+                        gLog.clear();
+                        Version v;
+                        Str out(init);
+                        Str fallback(mode == 1 ? "fb" : "fallback-string-long-enough-for-heap");
+                        const cRZString *const given = mode == 0 ? nullptr : mode == 3 ? &out.S() : &fallback.S();
+                        const uint32_t r = side == 0 ? original(v.raw, &out.S(), given) & 0xff : v.V().GetLoginName(&out.S(), given);
+                        results[side] = "al " + std::to_string(r) + "|[" + out.S().mString + "]|" + Joined();
+                    }
+                    ExpectSame(ctx, "login name", results[0], results[1]);
+                }
+            }
+        }
+    }
+}
+
+// ---- the processor getters: 0x1c9951, 0x1c99ad, 0x1c9bf4 ----
+
+namespace {
+
+struct {
+    bool known = true;
+    std::string vendor;
+    uint32_t speed = 0, signature = 0;
+} gProcessor;
+
+uint32_t __cdecl StandVendor(char *out, uint32_t size)
+{
+    Log("vendor(%u)", size);
+    std::memcpy(out, gProcessor.vendor.c_str(), gProcessor.vendor.size() + 1); // written even when not known
+    return 0xabcd0000u | (gProcessor.known ? 1 : 0);
+}
+uint32_t __cdecl StandSignature(uint32_t *registers)
+{
+    Log("signature");
+    for (uint32_t i = 0; i < 4; ++i) registers[i] = gProcessor.signature * (i + 2);
+    return gProcessor.signature;
+}
+appbase::processor::ClockSpeed *__cdecl StandMeasure(appbase::processor::ClockSpeed *out, int32_t cyclesPerBitScan)
+{
+    Log("measure(%d)", cyclesPerBitScan);
+    *out = {1, 2, 3, gProcessor.speed};
+    return out;
+}
+
+} // namespace
+
+DIFF_TEST(ReportFinish_VersionProcessorVendor, 0x1c9951)
+{
+    const shape::StandIn vendor(0x1ca210, &appbase::processor::ProcessorVendor, &StandVendor);
+    const auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *)>(0x1c9951);
+    for (const bool known : {true, false}) {
+        for (const std::string &text : {std::string(), std::string("GenuineIntel"), std::string(0xff, 'v')}) {
+            for (const char *init : {"", "initial-heap-allocated-string-contents"}) {
+                gProcessor.known = known;
+                gProcessor.vendor = text;
+                std::string results[2];
+                for (int side = 0; side < 2; ++side) {
+                    gLog.clear();
+                    Version v;
+                    Str out(init);
+                    const uint32_t r = side == 0 ? original(v.raw, &out.S()) & 0xff : v.V().GetProcessorVendor(&out.S());
+                    results[side] = "al " + std::to_string(r) + "|[" + out.S().mString + "]|" + Joined();
+                }
+                ExpectSame(ctx, "processor vendor", results[0], results[1]);
+            }
+        }
+    }
+}
+
+DIFF_TEST(ReportFinish_VersionProcessorSpeed, 0x1c99ad)
+{
+    const shape::StandIn measure(0x1cb640, &appbase::processor::MeasureClockSpeed, &StandMeasure);
+    const auto original = ctx.Original<uint32_t(__thiscall *)(void *)>(0x1c99ad);
+    for (const uint32_t speed : {0u, 7u, 3000u, 0x80000001u}) {
+        gProcessor.speed = speed;
+        std::string results[2];
+        for (int side = 0; side < 2; ++side) {
+            gLog.clear();
+            Version v;
+            const uint32_t r = side == 0 ? original(v.raw) : v.V().GetProcessorSpeed();
+            results[side] = std::to_string(r) + "|" + Joined();
+        }
+        ExpectSame(ctx, "processor speed", results[0], results[1]);
+    }
+}
+
+DIFF_TEST(ReportFinish_VersionProcessorSignature, 0x1c9bf4)
+{
+    const shape::StandIn signature(0x1ca130, &appbase::processor::ProcessorSignature, &StandSignature);
+    const auto original = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t *)>(0x1c9bf4);
+    for (const uint32_t value : {0u, 0x673u, 0xf0000f29u}) {
+        gProcessor.signature = value;
+        std::string results[2];
+        for (int side = 0; side < 2; ++side) {
+            gLog.clear();
+            Version v;
+            uint32_t registers[4] = {9, 9, 9, 9};
+            const uint32_t r = side == 0 ? original(v.raw, registers) : v.V().GetProcessorSignature(registers);
+            results[side] = std::to_string(r) + "|" + Hex(registers, sizeof(registers)) + "|" + Joined();
+        }
+        ExpectSame(ctx, "processor signature", results[0], results[1]);
+    }
+}
+
+// ---- 0x1c9e49 ----
+
+DIFF_TEST(ReportFinish_SetSystemMemoryOverride, 0x1c9e49)
+{
+    auto original = ctx.Original<void(__cdecl *)(uint32_t, uint32_t)>(0x1c9e49);
+    auto *const totalCell = ctx.image.At<uint32_t>(kMemoryTotal);
+    auto *const availCell = ctx.image.At<uint32_t>(kMemoryAvailable);
+    const uint32_t savedTotal = *totalCell, savedAvail = *availCell;
+    struct Restore {
+        uint32_t *t, *a, st, sa;
+        ~Restore() { *t = st; *a = sa; }
+    } restore{totalCell, availCell, savedTotal, savedAvail};
+    std::mt19937 rng(0x1c9e49);
+    const uint32_t kEdges[] = {0u, 1u, 256u, 2048u, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t initT = i < 7 ? kEdges[i] : rng();
+        const uint32_t initA = i < 7 ? kEdges[(i + 3) % 7] : rng();
+        const uint32_t inT = i < 7 ? kEdges[(i + 1) % 7] : rng();
+        const uint32_t inA = i < 7 ? kEdges[(i + 5) % 7] : rng();
+        *totalCell = initT;
+        *availCell = initA;
+        original(inT, inA);
+        const uint32_t origT = *totalCell, origA = *availCell;
+        *totalCell = initT;
+        *availCell = initA;
+        appbase::SetSystemMemoryOverride(inT, inA);
+        ++ctx.cases;
+        if (*totalCell != origT || *availCell != origA)
+            ctx.Fail("case %d (%u, %u): orig=(%u,%u) ours=(%u,%u)", i, inT, inA, origT, origA, *totalCell, *availCell);
     }
 }

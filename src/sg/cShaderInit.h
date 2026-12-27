@@ -8,7 +8,7 @@
 //   +4     reference count
 //   +8     the data (ShaderInitData, 0x9c bytes; its own constructor is 0xaa7bc0, called with this+8):
 //   +8     a dword (slot 4 stores it). Slot 21 returns the address of the whole data: it is what cShader::Build is given
-//          (cShader.h's ShaderInitView: the descriptor vector at its +0x28, the range pairs from its +0x3c).
+//          (cShader::Build reads the descriptor vector and range pairs 1..12 of ShaderInitData).
 //   +0xc   counted objects (slot 10 appends, slot 24 asks them)
 //   +0x18  a name pool (0x18 bytes: a character buffer and a vector of offsets; its functions are another class's)
 //   +0x30  the descriptors: a vector of 0xc8-byte ShaderDescriptor, grown on demand by Element (0xaa8460)
@@ -37,6 +37,11 @@ struct ObjectVec {
     cIShaderObject **mBegin;
     cIShaderObject **mEnd;
     cIShaderObject **mCap;
+
+    void PushBack(cIShaderObject *object);
+    void CopyConstruct(const ObjectVec &from);
+    void Assign(const ObjectVec &from);
+    void Destroy();
 };
 
 // An entry of a name pool: a polymorphic object the pool keeps inside its character buffer. Slot 0 destroys it in place
@@ -46,7 +51,7 @@ public:
     virtual void Destruct(uint32_t flags) = 0;
     virtual void CopyTo(void *dest) const = 0;
 
-    uint16_t m4;
+    uint16_t mUnidentified4; // UNKNOWN: +0x04 in cIShaderName; never read or written in cShaderInit or cShaderNamePool.
     uint16_t mSize; // +6
 };
 
@@ -54,12 +59,23 @@ public:
 // built in (begin, end, capacity: a std::vector<char>), w[3..5] a vector of dword offsets into it, one per entry. Its
 // functions are src/sg/cShaderNamePool.cpp.
 struct NamePool {
-    uint32_t w[6];
+    union {
+        uint32_t w[6];
+        struct {
+            char *mCharsBegin;
+            char *mCharsEnd;
+            char *mCharsCap;
+            uint32_t *mOffsetsBegin;
+            uint32_t *mOffsetsEnd;
+            uint32_t *mOffsetsCap;
+        };
+    };
 
     // How many entries (the image's body is the folded shared_vf_751740, not hooked).
     uint32_t Count() const { return static_cast<uint32_t>(static_cast<int32_t>(w[4] - w[3]) >> 2); }
     // 0xc631d0 (ret 4): entry i plus the base, unchecked (src/sg/cShaderInit.cpp).
     uint32_t At(uint32_t i) const;
+    const void *CommandAt(uint32_t i) const { return mCharsBegin + mOffsetsBegin[i]; }
 
     NamePool *Construct();                        // 0xc62f50: empty
     NamePool *CopyConstruct(const NamePool *src); // 0xc62ee0 (ret 4): empty, then Assign
@@ -80,19 +96,19 @@ struct ShaderTextureSlot {
 
 // One pass's description (0xc8 bytes).
 struct ShaderDescriptor {
-    cIShaderObject *mObject00;   // +0x00 (slot 5)
+    cIShaderObject *mPartMapper;   // +0x00 (slot 5)
     ObjectVec mPartsA;           // +0x04 (slot 8 appends, slot 22 asks)
     ObjectVec mPartsB;           // +0x10 (slot 9 appends, slot 23 asks)
-    cIShaderObject *mObject1c;   // +0x1c (slot 6)
-    cIShaderObject *mObject20;   // +0x20 (slot 7)
-    cIShaderObject *mObject24;   // +0x24 (slot 14)
-    cIShaderObject *mObject28;   // +0x28 (slot 15)
+    cIShaderObject *mPreprocessProgram;   // +0x1c (slot 6)
+    cIShaderObject *mOutputFormat;   // +0x20 (slot 7)
+    cIShaderObject *mVertexProgram;   // +0x24 (slot 14)
+    cIShaderObject *mPixelProgram;   // +0x28 (slot 15)
     NamePool mNames;             // +0x2c (slot 11)
     ShaderTextureSlot mTextures[16]; // +0x44 (slot 13 sets, slot 25 looks up)
-    uint8_t mByteC4;             // +0xc4 (slot 16)
-    uint8_t mByteC5;             // +0xc5 (slot 17)
-    uint8_t mByteC6;             // +0xc6 (slot 18)
-    uint8_t mByteC7;             // +0xc7 (slot 19)
+    uint8_t mUseGeomVertexData;             // +0xc4 (slot 16)
+    uint8_t mModifiedEachFrame;             // +0xc5 (slot 17)
+    uint8_t mRenderEachFrame;             // +0xc6 (slot 18)
+    uint8_t mClipAlways;             // +0xc7 (slot 19)
 
     // The copy constructor (inlined in 0xaa77c0 and 0xaa7930): the objects counted, the part vectors and the name pool
     // copied, the texture entries copied one by one, the bytes copied.
@@ -103,9 +119,9 @@ struct ShaderDescriptor {
 };
 static_assert(sizeof(ShaderDescriptor) == 0xc8, "descriptor size");
 static_assert(offsetof(ShaderDescriptor, mPartsA) == 4 && offsetof(ShaderDescriptor, mPartsB) == 0x10, "descriptor");
-static_assert(offsetof(ShaderDescriptor, mObject1c) == 0x1c && offsetof(ShaderDescriptor, mObject28) == 0x28, "descriptor");
+static_assert(offsetof(ShaderDescriptor, mPreprocessProgram) == 0x1c && offsetof(ShaderDescriptor, mPixelProgram) == 0x28, "descriptor");
 static_assert(offsetof(ShaderDescriptor, mNames) == 0x2c && offsetof(ShaderDescriptor, mTextures) == 0x44, "descriptor");
-static_assert(offsetof(ShaderDescriptor, mByteC4) == 0xc4, "descriptor");
+static_assert(offsetof(ShaderDescriptor, mUseGeomVertexData) == 0xc4, "descriptor");
 
 struct DescriptorVec {
     ShaderDescriptor *mBegin;
@@ -129,9 +145,9 @@ struct DescriptorVec {
     static ShaderDescriptor *__cdecl CopyCount(const ShaderDescriptor *first, uint32_t count, ShaderDescriptor *dest, DescriptorVec *vec);
     // 0xaa72f0 (cdecl): copy-assigns count descriptors from first onto dest; returns the end.
     static ShaderDescriptor *__cdecl AssignCount(const ShaderDescriptor *first, uint32_t count, ShaderDescriptor *dest);
-    // 0xaa75e0 (thiscall, ret 8; the second argument is unused): grows the storage to hold count (by half again, at least
-    // count), the new tail default-filled, the old descriptors copied over then destroyed and their block freed.
-    void Reallocate(uint32_t count, const void *unused);
+    // 0xaa75e0 (thiscall): grows the storage to hold count (by half again, at least count), the new tail
+    // default-filled, the old descriptors copied over then destroyed and their block freed.
+    void Reallocate(uint32_t count);
     // 0xaa7130 (thiscall, ret 8): the vector's assign from count descriptors at first.
     void Assign(const ShaderDescriptor *first, uint32_t count);
 };
@@ -153,33 +169,36 @@ class cShaderInit {
 public:
     static constexpr uint32_t kIidCounted = 0x5c17ff18;
 
-    virtual bool QueryInterface(uint32_t iid, void **out) = 0;                 // 0
-    virtual uint32_t AddRef() = 0;                                              // 1
-    virtual uint32_t Release() = 0;                                             // 2
-    virtual uint32_t Clone(uint32_t iid, void **out) = 0;                       // 3 (ret 8)
-    virtual uint32_t SetAttribute(uint32_t value) = 0;                          // 4
-    virtual void SetObject00(int32_t pass, cIShaderObject *object) = 0;        // 5
-    virtual void SetObject1c(int32_t pass, cIShaderObject *object) = 0;        // 6
-    virtual void SetObject20(int32_t pass, cIShaderObject *object) = 0;        // 7
-    virtual void AddPartA(int32_t pass, cIShaderObject *object) = 0;           // 8
-    virtual void AddPartB(int32_t pass, cIShaderObject *object) = 0;           // 9
-    virtual void AddObject(cIShaderObject *object) = 0;                         // 10
-    virtual void AddPassName(int32_t pass, const void *name) = 0;              // 11
-    virtual void AddName(const void *name) = 0;                                 // 12
-    virtual void SetTexture(int32_t pass, uint32_t index, uint32_t source, uint32_t value) = 0; // 13 (ret 0x10)
-    virtual void SetObject24(int32_t pass, cIShaderObject *object) = 0;        // 14
-    virtual void SetObject28(int32_t pass, cIShaderObject *object) = 0;        // 15
-    virtual void SetByteC4(int32_t pass, uint8_t value) = 0;                    // 16
-    virtual void SetByteC5(int32_t pass, uint8_t value) = 0;                    // 17
-    virtual void SetByteC6(int32_t pass, uint8_t value) = 0;                    // 18
-    virtual void SetByteC7(int32_t pass, uint8_t value) = 0;                    // 19
-    virtual void SetRange(uint32_t pair, uint32_t first, uint32_t second) = 0; // 20 (ret 0xc)
-    virtual ShaderInitData *GetData() = 0;                                      // 21 (what cShader::Build is given)
-    virtual bool PartAIs(int32_t pass, uint32_t iid, void **out) = 0;          // 22 (ret 0xc)
-    virtual bool PartBIs(int32_t pass, uint32_t iid, void **out) = 0;          // 23 (ret 0xc)
-    virtual bool ObjectIs(uint32_t iid, void **out) = 0;                        // 24 (ret 8)
-    virtual void *TextureOf(int32_t pass, uint32_t index) = 0;                  // 25 (ret 8)
-    virtual cShaderInit *Delete(uint32_t flags) = 0;                            // 26
+    cShaderInit();
+    ~cShaderInit();
+
+    virtual bool QueryInterface(uint32_t iid, void **out);                    // 0
+    virtual uint32_t AddRef();                                                 // 1
+    virtual uint32_t Release();                                                // 2
+    virtual uint32_t Clone(uint32_t iid, void **out);                          // 3 (ret 8)
+    virtual uint32_t SetAttribute(uint32_t value);                             // 4
+    virtual void SetObject00(int32_t pass, cIShaderObject *object);            // 5
+    virtual void SetObject1c(int32_t pass, cIShaderObject *object);            // 6
+    virtual void SetObject20(int32_t pass, cIShaderObject *object);            // 7
+    virtual void AddPartA(int32_t pass, cIShaderObject *object);               // 8
+    virtual void AddPartB(int32_t pass, cIShaderObject *object);               // 9
+    virtual void AddObject(cIShaderObject *object);                            // 10
+    virtual void AddPassName(int32_t pass, const void *name);                  // 11
+    virtual void AddName(const void *name);                                    // 12
+    virtual void SetTexture(int32_t pass, uint32_t index, const char *name, uint32_t value); // 13 (ret 0x10)
+    virtual void SetObject24(int32_t pass, cIShaderObject *object);            // 14
+    virtual void SetObject28(int32_t pass, cIShaderObject *object);            // 15
+    virtual void SetByteC4(int32_t pass, uint8_t value);                       // 16
+    virtual void SetByteC5(int32_t pass, uint8_t value);                       // 17
+    virtual void SetByteC6(int32_t pass, uint8_t value);                       // 18
+    virtual void SetByteC7(int32_t pass, uint8_t value);                       // 19
+    virtual void SetRange(uint32_t pair, uint32_t first, uint32_t second);     // 20 (ret 0xc)
+    virtual ShaderInitData *GetData();                                         // 21 (what cShader::Build is given)
+    virtual bool PartAIs(int32_t pass, uint32_t iid, void **out);              // 22 (ret 0xc)
+    virtual bool PartBIs(int32_t pass, uint32_t iid, void **out);              // 23 (ret 0xc)
+    virtual bool ObjectIs(uint32_t iid, void **out);                           // 24 (ret 8)
+    virtual void *TextureOf(int32_t pass, uint32_t index);                     // 25 (ret 8)
+    virtual cShaderInit *Delete(uint32_t flags);                               // 26
 
     uint32_t mRefCount;       // +4
     ShaderInitData mData;     // +8
@@ -215,7 +234,7 @@ public:
     void AddNameBody(const void *name);
     // Slot 13, 0xaa8690 (ret 0x10): the pass's texture entry `index` (not checked) takes a handle made from `source` and the
     // dword `value`.
-    void SetTextureBody(int32_t pass, uint32_t index, uint32_t source, uint32_t value);
+    void SetTextureBody(int32_t pass, uint32_t index, const char *name, uint32_t value);
     // Slots 16..19 (0xaa8700, 0xaa8550, 0xaa8670, 0xaa8530; ret 8): the pass's bytes +0xc4..+0xc7.
     void SetByteC4Body(int32_t pass, uint8_t value);
     void SetByteC5Body(int32_t pass, uint8_t value);
@@ -235,8 +254,7 @@ public:
     void DestructBody();                                     // 0xaa7d70
     cShaderInit *Construct();                                // 0xaa7b90 (thiscall, returns this)
     static cShaderInit *Create();                            // 0xaa82a0 (cdecl): a new one, or null
-
-    static const void *const kOwnVTable[27];
+    static uint32_t __cdecl GetClassId();                    // 0xaa8300: the COM director's class id, 0x7c17ff25
 };
 static_assert(offsetof(cShaderInit, mRefCount) == 4 && offsetof(cShaderInit, mData) == 8, "init");
 static_assert(sizeof(cShaderInit) == 0xa4, "init size");

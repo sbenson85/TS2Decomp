@@ -6,12 +6,21 @@
 // The 2D pixel buffer interfaces (1.18.0.187), as cGZBuffer and cGZTransientBuffer implement them (src/gz/cGZBuffer.h).
 // Slot order is ABI. Names are ours where the image has none (the vtable slots' RVAs are in cGZBuffer.h).
 
-// A rectangle in buffer coordinates, right and bottom exclusive (16 bytes, copied whole by the slots).
+// A point and a rectangle in buffer, draw-context or window coordinates; the rectangle's right and bottom are
+// exclusive (16 bytes, copied whole by the slots).
+struct cGZPoint {
+    int32_t x;
+    int32_t y;
+};
 struct cGZRect {
     int32_t left;
     int32_t top;
     int32_t right;
     int32_t bottom;
+    // 0x85c340 (thiscall, ret 4): the point is inside, the edges included (gz/cGZScriptableControlSet.size.cpp).
+    bool Contains(const cGZPoint &point) const;
+    // 0x2144da (thiscall, ret 4; gz/cGZRect.cpp): the four words compared in order.
+    bool operator==(const cGZRect &other) const;
 };
 static_assert(sizeof(cGZRect) == 16, "cGZRect: 16 bytes");
 
@@ -25,7 +34,7 @@ struct cGZColorType {
 
     cGZColorType() = default;
     cGZColorType(uint32_t format, uint32_t bits) : format(format), bits(bits) {}
-    explicit cGZColorType(uint32_t format); // as 0x18a220 (not hooked: other classes' code calls it too)
+    explicit cGZColorType(uint32_t format); // 0x18a220 (hooked: the buffer resource classes call it too)
 };
 static_assert(sizeof(cGZColorType) == 8, "cGZColorType: 8 bytes");
 

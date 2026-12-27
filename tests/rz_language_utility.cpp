@@ -17,12 +17,13 @@
 //     0xc733c2, GetDecimalSeparator 0xc7112f;
 //   cRZLanguageUtility_Case: ToUpper 0xc6f018;
 //   cRZLanguageUtility_CodePages: SupportsCodePage 0xc6f16a;
-//   cRZLanguageUtility_Rules: CountryIsNotDefault 0xc724ca, FamilyNameFirst 0xc6ee8c, vf29 0xc6f2d3, vf30 0xc6f2f0;
+//   cRZLanguageUtility_Rules: CountryIsNotDefault 0xc724ca, FamilyNameFirst 0xc6ee8c, IsEastAsianLanguage 0xc6f2d3, TextMayBeMultiByte 0xc6f2f0;
 //   cRZLanguageUtility_Destruct: the deleting destructor 0xc6ee49.
 #include "difftest.h"
 #include "free_scope.h"
 #include "impfx.h"
 #include "rz_recording_string.h"
+#include "vt_pairs.h"
 #include "gz/cIGZPropertySet.h"
 #include "rz/cRZLanguageUtility.h"
 #include "rz/cRZString.h"
@@ -201,13 +202,15 @@ const cRZString &GroupSpace(const void *object)
 cRZString &GroupSpace(void *object) { return *reinterpret_cast<cRZString *>(static_cast<uint8_t *>(object) + 0x14); }
 
 // The object's state apart from its vtable word: the count, language, country, flag byte (and the three bytes after
-// it), and the separator string's vtable word (the game's on both sides), text and count.
-std::string StateOf(const void *object)
+// it), and the separator string's vtable word (1 when it is the cRZString table of the object's side, tests/vt_pairs.h),
+// text and count.
+std::string StateOf(const void *object, vtpair::Side side)
 {
     char head[96];
+    const uint32_t svt = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GroupSpace(object).mVTable));
     std::snprintf(head, sizeof(head), "refs %u lang 0x%x country 0x%x flag 0x%08x svt %d [", Word(object, 4),
                   Word(object, 8), Word(object, 0xc), Word(object, 0x10),
-                  GroupSpace(object).mVTable == GameAddress(cRZString::kVTable) ? 1 : 2);
+                  vtpair::IsTableOf(svt, side, cRZString::kVTable) ? 1 : 2);
     return head + TextOf(GroupSpace(object)) + "] srefs " + std::to_string(GroupSpace(object).mRefCount);
 }
 
@@ -244,7 +247,7 @@ void Compare(difftest::Context &ctx, impfx::Imports &imp, const Setup &setup, co
         gLog.clear();
         sides[side].result = body(object);
         sides[side].log = gLog;
-        sides[side].state = StateOf(object);
+        sides[side].state = StateOf(object, side == 0 ? vtpair::Side::Original : vtpair::Side::Ours);
         if (side == 0)
             FreeOriginal(ctx, object);
         else
@@ -704,7 +707,7 @@ DIFF_TEST(cRZLanguageUtility_Slots, 0xc7347d)
             results[side] = SlotOf<WordFn>(object, 2)(object);
             freed[side] = difftest::FreedSinceBegin(object);
             if (!freed[side]) {
-                states[side] = StateOf(object);
+                states[side] = StateOf(object, side == 0 ? vtpair::Side::Original : vtpair::Side::Ours);
                 if (side == 0)
                     FreeOriginal(ctx, object);
                 else
@@ -790,7 +793,8 @@ DIFF_TEST(cRZLanguageUtility_Adapters, 0xc6ed94)
     if (Word(a, 0) != static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(cRZLanguageUtility::kVTable))))
         ctx.Fail("original constructor: vtable word not the game's");
     if (*static_cast<void **>(b) == GameAddress(cRZLanguageUtility::kVTable)) ctx.Fail("ours: the game's vtable");
-    if (StateOf(a) != StateOf(b)) ctx.Fail("constructor state [%s] / [%s]", StateOf(a).c_str(), StateOf(b).c_str());
+    const std::string stateA = StateOf(a, vtpair::Side::Original), stateB = StateOf(b, vtpair::Side::Ours);
+    if (stateA != stateB) ctx.Fail("constructor state [%s] / [%s]", stateA.c_str(), stateB.c_str());
     FreeOriginal(ctx, a);
     FreeOurs(b);
 }

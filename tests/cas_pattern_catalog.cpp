@@ -7,7 +7,7 @@
 // (cRZUnknownMT's Release through the +4 face's slot 3: the thunk 0xca051a, the deleting destructor 0xca05e0, the
 // destructor 0xca0010). Operations (every slot of every face the class defines): QueryInterface (0xca3060; through the +4
 // and +0x1c faces the thunks 0xca3091 / 0xca3099) / AddRef / Release, Init (0xca2880; the factory's last Release seen at
-// the game's operator delete), Shutdown (0xca4970), and the cITSPatternCatalog slots 3..11: AddPattern 0xca07b0,
+// each side's operator delete), Shutdown (0xca4970), and the cITSPatternCatalog slots 3..11: AddPattern 0xca07b0,
 // RemovePattern 0xca1280, Load 0xca2a40 (its key loader 0xca2ca0, the insert helpers 0xca0a60 / 0xca0b00 / 0xca0940 /
 // 0xca0690 / 0xca0c20, and cPatternFilter: IsKeyIncluded 0xca29f0, the deleting destructor 0xca0530, the folded
 // QueryInterface 0xb7b970 / Release 0x72c480), ClearAll 0xca4630, GetPatterns 0xca3170, GetKind3 0xca3240, GetKind4
@@ -27,6 +27,7 @@
 #include "rz/PathFileOps.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "cas/cTSPatternCatalog.h"
 #include "game/game.h"
@@ -212,8 +213,8 @@ uint32_t __fastcall RegisterFactory(Obj *self, void *, uint32_t kind, uint32_t t
     Ev(factory == gLastFactory);
     gLastFactory = factory;
     gFactory = factory;
-    Ev(factory[0] - P(GameAddress<void>(0)));
-    Ev(factory[1] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(factory[0]) - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(factory[1]) - P(GameAddress<void>(0)));
     Ev(factory[2]);
     return Draw(6) == 0 ? 0x300u : 1u;
 }
@@ -468,10 +469,13 @@ DIFF_TEST(PatternCatalog_Run, 0xc9f9e0)
     using namespace patcat_test;
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
-    globals.Set(0x10c9378, &F(kFw)); // the framework (GetServiceObject, src/rz/Singleton_20ddfb.h)
+    globals.Set(0x10c9378, &F(kFw)); // the framework (RZFramework, src/rz/Singleton_20ddfb.h)
     shape::CodePatch gameNew(0x824632, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch gameDelete(0x824624, reinterpret_cast<const void *>(&GameDelete));
-    shape::CodePatch canWrite(0x1c2182, reinterpret_cast<const void *>(&StandFile<0x1c2182>));
+    // Our factory goes through our own sized operator delete.
+    shape::CodePatch ourDelete(reinterpret_cast<void *>(static_cast<void (*)(void *, size_t)>(&::operator delete)),
+                               reinterpret_cast<const void *>(&GameDelete));
+    shape::StandIn canWrite(0x1c2182, &PathIsWritable, &StandFile<0x1c2182>);
     shape::StandIn deleteFile(0x1c2e25, &PathDelete, &StandFile<0x1c2e25>);
     char traceFlag[4];
     svcfx::gTrace = GetEnvironmentVariableA("TS2_TEST_TRACE", traceFlag, sizeof(traceFlag)) != 0;

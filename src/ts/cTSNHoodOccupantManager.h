@@ -4,13 +4,15 @@
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZSerializable.h"
+#include "gz/cRZAutoRefCount.h"
+#include "rz/MessageIdSet.h"
 #include "rz/RZUnknownBase.h"
 #include "rz/cRZRandom.h"
+#include "simantics/ServiceRefVector.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector
 
 #include <cstddef>
 #include <cstdint>
-#include <set>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -40,9 +42,20 @@ class cIGZOStream;
 // type faces cITSNHoodFloraOccupant / RoadOccupant / RoadOccupantWithModel / PropOccupant (+0x28, +0x28, +0x98, +0x28:
 // Read, Write, AsOccupant; the model road's AsRoadOccupant). GetOccupantLayerMask takes a road face (GetRoadType).
 
+class cITSNHoodOccupant;
+class cITSNHoodRoadOccupant;
 class cTSNHoodOccupantManager;
 
-// One tile of a road group: a road's position (x, z) times 0.1, truncated (the tracer 0x4a8930 pushes them).
+// Occupants already handled, hashed by address; the set holds no reference on them.
+struct cTSNHoodOccupantAddressHash {
+    size_t operator()(const cITSNHoodOccupant *occupant) const { return reinterpret_cast<size_t>(occupant); }
+};
+using cTSNHoodOccupantSet = std::unordered_set<const cITSNHoodOccupant *, cTSNHoodOccupantAddressHash>;
+
+// Counted roads (over operator new), as the snapping code collects them.
+using cTSNHoodRoadVector = std::vector<cRZAutoRefCount<cITSNHoodRoadOccupant>>;
+
+// One tile of a road group: a road's position (x, y) times 0.1, truncated (TraceRoadGroup pushes them).
 struct cTSNHoodRoadTile {
     int32_t x;
     int32_t y;
@@ -78,17 +91,17 @@ public:
     // slot 10, 0x4a9450 (ret 0xc, EH): the grid occupants of the cells under `rect` (x0, y0, x1, y1 terrain units) whose slot 3
     // type byte meets `typeMask` and whose tile bounds overlap the rect (open bounds), each once, counted, into `out` (emptied
     // first); a null `out` answers at the first one.
-    virtual bool FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, RefPtrVector *out) = 0;
-    virtual void GetFloraOccupants(RefPtrVector *out) = 0;     // slot 11, 0x4a92c0 (ret 4, EH)
+    virtual bool FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, ServiceRefVector *out) = 0;
+    virtual void GetFloraOccupants(ServiceRefVector *out) = 0;     // slot 11, 0x4a92c0 (ret 4, EH)
     virtual void *CreateFloraOccupant() = 0;                   // slot 12, 0x4a8ef0 (EH): new 0x34, 0x558890, returns +0x28
-    virtual void GetRoadOccupants(RefPtrVector *out) = 0;      // slot 13, 0x4a96f0
+    virtual void GetRoadOccupants(ServiceRefVector *out) = 0;      // slot 13, 0x4a96f0
     virtual void *CreateRoadOccupant() = 0;                    // slot 14, 0x4a8fb0: new 0x98, 0x558990, +0x28
-    virtual void GetModelRoadOccupants(RefPtrVector *out) = 0; // slot 15, 0x4a97a0
+    virtual void GetModelRoadOccupants(ServiceRefVector *out) = 0; // slot 15, 0x4a97a0
     virtual void *CreateModelRoadOccupant() = 0;               // slot 16, 0x4a9010: new 0xc4, 0x558a10, +0x98
-    virtual void GetPropOccupants(RefPtrVector *out) = 0;      // slot 17, 0x4a9630
+    virtual void GetPropOccupants(ServiceRefVector *out) = 0;      // slot 17, 0x4a9630
     virtual void *CreatePropOccupant() = 0;                    // slot 18, 0x4a8f50: new 0x34, 0x558910, +0x28
     // slot 19, 0x4aadb0 (ret 0, EH): inside a begin / end vertex-deferral message pair, every road is marked (slot 23) with
-    // its slot 19, those whose slot 25 answers 0 are snapped to the terrain (0x4aaf80), then every mark is cleared.
+    // its slot 19, those whose slot 25 answers 0 are snapped to the terrain (SnapRoad), then every mark is cleared.
     virtual void SnapAllRoads() = 0;
     // slot 20, 0x4ab400 (ret 4, EH): the same for the roads in `rect` grown by one and clamped to the terrain: the roads
     // in the rect itself are marked first.
@@ -153,14 +166,14 @@ public:
     void RemoveOccupant(void *occupant) override;
     void FindLinkedOccupants(void *road) override;
     void UpdateOccupantPosition(void *occupant) override;
-    bool FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, RefPtrVector *out) override;
-    void GetFloraOccupants(RefPtrVector *out) override;
+    bool FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, ServiceRefVector *out) override;
+    void GetFloraOccupants(ServiceRefVector *out) override;
     void *CreateFloraOccupant() override;
-    void GetRoadOccupants(RefPtrVector *out) override;
+    void GetRoadOccupants(ServiceRefVector *out) override;
     void *CreateRoadOccupant() override;
-    void GetModelRoadOccupants(RefPtrVector *out) override;
+    void GetModelRoadOccupants(ServiceRefVector *out) override;
     void *CreateModelRoadOccupant() override;
-    void GetPropOccupants(RefPtrVector *out) override;
+    void GetPropOccupants(ServiceRefVector *out) override;
     void *CreatePropOccupant() override;
     void SnapAllRoads() override;
     void SnapRoadsInRect(const int32_t *rect) override;
@@ -197,7 +210,30 @@ public:
     // 0x4a9370 (ret 8): the occupant's bounds (4 ints: x0, y0, x1, y1 in world units) divided by 4 (truncating) and clamped
     // to the grid; the result is {x0, y0, x1, y1} cells.
     void BoundsToCellRect(const int32_t *bounds, int32_t *cellRect);
-    // (0x4a9850, the occupants around a terrain vertex re-heighted, stays original: DoMessage calls it at its RVA.)
+    // Posts a message of `type` carrying the occupant, its data zero (inlined in AddOccupant and SnapOccupantsAtVertex).
+    static void PostOccupantMessage(uint32_t type, void *occupant);
+    // A terrain rectangle's corners held inside the terrain (inlined in SnapRoadsInRect and SnapOccupantsAtVertex).
+    void ClampToTerrain(int32_t rect[4]) const
+    {
+        const uint32_t limits[4] = {mTerrainWidth, mTerrainHeight, mTerrainWidth, mTerrainHeight};
+        for (int k = 0; k < 4; ++k) {
+            if (rect[k] < 0) rect[k] = 0;
+            else if (static_cast<uint32_t>(rect[k]) > limits[k]) rect[k] = static_cast<int32_t>(limits[k]);
+        }
+    }
+
+    // Roads (cTSNHoodOccupantManagerRoads.cpp).
+    // 0x4a8930 (ret 8, EH): `group` is emptied and receives the tiles of a random walk along the roads from `road`.
+    void TraceRoadGroup(cITSNHoodRoadOccupant *road, cTSNHoodRoadTileVector *group);
+    // 0x4aaf80 (ret 4, EH): the terrain under the straight run of road through `road` made level across the road and no
+    // steeper along it than a road may be.
+    void SnapRoad(cITSNHoodRoadOccupant *road);
+    // 0x4a8640 (ret 0xc, EH): the straight run through `road`, up to the intersections at its ends, and its tile bounds.
+    void CollectStraightRoadRun(cITSNHoodRoadOccupant *road, cTSNHoodRoadVector *run, int32_t *rect);
+    bool HasMarkedRoadInRect(const int32_t *rect); // 0x4a8e10 (ret 4, EH): a road there whose group mark is not zero
+    // 0x4a9850 (ret 0xc, EH): the occupants on the four tiles around a terrain vertex put back on the terrain and announced,
+    // except those in `done`, which receives them.
+    void SnapOccupantsAtVertex(uint32_t x, uint32_t y, cTSNHoodOccupantSet *done);
 
     // +0x00 cRZUnknown (vtable, mRefCount at +4); +0x08, +0x0c, +0x10, +0x14 the four interface vtables.
     uint8_t mInitialized;                         // +0x18 Initialize / Read set it; Shutdown and the destructor test it
@@ -213,22 +249,24 @@ public:
     // The four containers sit in anonymous unions: the destructor destroys them itself, in the original's order (road groups,
     // id set, pending vertices, cells), before the four lists.
     union {
-        std::vector<RefPtrVector> mGrid;          // +0x60 cells, row-major (cellsX * y + x), counted occupants
+        std::vector<ServiceRefVector> mGrid;      // +0x60 cells, row-major (cellsX * y + x), counted occupants
     };
     union {
         std::unordered_set<uint32_t> mPendingVertices; // +0x6c y << 16 | x, filled while deferring
     };
     uint8_t mDeferVertexUpdates;                  // +0x8c
     union {
-        std::set<uint32_t> mMessageIds;           // +0x90 {0x6c09445c, 0x0c2bd5b7, 0x8c2bd74c}
+        MessageIdSet mMessageIds;           // +0x90 {0x6c09445c, 0x0c2bd5b7, 0x8c2bd74c}
     };
     uint32_t mKey[4];                             // +0x98 type, group, instance, high
     union {
         std::vector<cTSNHoodRoadGroup> mRoadGroups; // +0xa8 built by slot 22, read by slot 23
     };
-    uint32_t mUnknownB4;                          // +0xb4 never touched
+    // UNKNOWN: +0xb4, 4 bytes; never read or written in cTSNHoodOccupantManager (0x4a82a0..0x4a9b60).
+    uint32_t mUnidentifiedB4;
     cRZRandom mRandom;                            // +0xb8 seeded 0xffffffff
-    uint8_t mUnknownC4[0xc];                      // +0xc4 never touched
+    // UNKNOWN: +0xc4..+0xcf, 12 bytes; never read or written in cTSNHoodOccupantManager (0x4a82a0..0x4a9b60).
+    uint8_t mUnidentifiedC4[0xc];
 };
 
 static_assert(sizeof(cTSNHoodOccupantManager) == 0xd0, "new 0xd0 in 0x4a91f0, delete 0xd0 in 0x4a84a0");
@@ -268,6 +306,11 @@ struct cTSNHoodOccupantManagerAdapters {
     static void __fastcall RemoveFromGrid(Self *self, void *, void *occupant);
     static bool __fastcall AddOccupantInternal(Self *self, void *, void *occupant);
     static void __fastcall BoundsToCellRect(Self *self, void *, const int32_t *bounds, int32_t *cellRect);
+    static void __fastcall TraceRoadGroup(Self *self, void *, cITSNHoodRoadOccupant *road, cTSNHoodRoadTileVector *group);
+    static void __fastcall SnapRoad(Self *self, void *, cITSNHoodRoadOccupant *road);
+    static void __fastcall CollectStraightRoadRun(Self *self, void *, cITSNHoodRoadOccupant *road, cTSNHoodRoadVector *run, int32_t *rect);
+    static bool __fastcall HasMarkedRoadInRect(Self *self, void *, const int32_t *rect);
+    static void __fastcall SnapOccupantsAtVertex(Self *self, void *, uint32_t x, uint32_t y, cTSNHoodOccupantSet *done);
     // the face thunks (src/ts/cTSNHoodOccupantManager.size.cpp)
     static bool __fastcall ManagerQueryInterface(cITSNHoodOccupantManager *face, void *, uint32_t riid, void **out);
     static bool __fastcall SerialQueryInterface(cIGZSerializable *face, void *, uint32_t riid, void **out);
@@ -281,14 +324,14 @@ struct cTSNHoodOccupantManagerAdapters {
     static void __fastcall RemoveOccupant(cITSNHoodOccupantManager *face, void *, void *occupant);
     static void __fastcall FindLinkedOccupants(cITSNHoodOccupantManager *face, void *, void *road);
     static void __fastcall UpdateOccupantPosition(cITSNHoodOccupantManager *face, void *, void *occupant);
-    static bool __fastcall FindOccupantsInRect(cITSNHoodOccupantManager *face, void *, const int32_t *rect, uint8_t typeMask, RefPtrVector *out);
-    static void __fastcall GetFloraOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out);
+    static bool __fastcall FindOccupantsInRect(cITSNHoodOccupantManager *face, void *, const int32_t *rect, uint8_t typeMask, ServiceRefVector *out);
+    static void __fastcall GetFloraOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out);
     static void *__fastcall CreateFloraOccupant(cITSNHoodOccupantManager *face, void *);
-    static void __fastcall GetRoadOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out);
+    static void __fastcall GetRoadOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out);
     static void *__fastcall CreateRoadOccupant(cITSNHoodOccupantManager *face, void *);
-    static void __fastcall GetModelRoadOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out);
+    static void __fastcall GetModelRoadOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out);
     static void *__fastcall CreateModelRoadOccupant(cITSNHoodOccupantManager *face, void *);
-    static void __fastcall GetPropOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out);
+    static void __fastcall GetPropOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out);
     static void *__fastcall CreatePropOccupant(cITSNHoodOccupantManager *face, void *);
     static void __fastcall SnapAllRoads(cITSNHoodOccupantManager *face, void *);
     static void __fastcall SnapRoadsInRect(cITSNHoodOccupantManager *face, void *, const int32_t *rect);

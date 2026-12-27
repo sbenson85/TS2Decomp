@@ -96,7 +96,7 @@ namespace {
 // EditCompressedTypes and EditCompressedGroups differ only in the set: the pointer lives at +0x1ac or +0x1b0.
 void EditSet(cRZCriticalSection *lock, IdSet *&set, uint32_t value, bool add)
 {
-    As<ifaces::cIGZCriticalSection>(lock)->Lock();
+    lock->Lock();
     if (add) {
         if (set == nullptr) set = new IdSet();
         set->insert(value);
@@ -108,20 +108,20 @@ void EditSet(cRZCriticalSection *lock, IdSet *&set, uint32_t value, bool add)
             set = nullptr;
         }
     }
-    As<ifaces::cIGZCriticalSection>(lock)->Unlock();
+    lock->Unlock();
 }
 
 } // namespace
 
 bool cGZDBSegmentPackedFile::EditCompressedTypes(uint32_t value, bool add)
 {
-    EditSet(&mSegment.mLock, mCompressedTypes, value, add);
+    EditSet(&mLock, mCompressedTypes, value, add);
     return false;
 }
 
 bool cGZDBSegmentPackedFile::EditCompressedGroups(uint32_t value, bool add)
 {
-    EditSet(&mSegment.mLock, mCompressedGroups, value, add);
+    EditSet(&mLock, mCompressedGroups, value, add);
     return false;
 }
 
@@ -212,8 +212,7 @@ void cGZDBSegmentPackedFile::RebuildRefs()
 
 uint32_t cGZDBSegmentPackedFile::SetRefTracking(uint8_t enable)
 {
-    auto *lock = As<ifaces::cIGZCriticalSection>(&mSegment.mLock);
-    lock->Lock();
+    mLock.Lock();
     if (mTrackRefs != enable) {
         mTrackRefs = enable;
         delete mTypeRefs;
@@ -227,7 +226,7 @@ uint32_t cGZDBSegmentPackedFile::SetRefTracking(uint8_t enable)
         }
     }
     // The original ends with this call and leaves its result in eax.
-    return static_cast<uint32_t>(lock->Unlock());
+    return static_cast<uint32_t>(mLock.Unlock());
 }
 
 // ---- The pending-record tree at +0x110 --------------------------------------------------------------------
@@ -238,39 +237,37 @@ bool cGZDBSegmentPackedFile::FlushOpenRecords()
     if (mOpenRecords.size == 0) return true;
     // A list that holds one reference to every record: each is AddRef'd to make a temporary, AddRef'd again for the
     // list, and the temporary is released. (The original's list is a circular std::list with 0xc-byte nodes.)
-    std::vector<ifaces::cIGZPersistDBRecord *> held;
+    std::vector<cIGZPersistDBRecord *> held;
     for (const auto &entry : *reinterpret_cast<const PendingMap *>(&mOpenRecords)) {
-        ifaces::cIGZPersistDBRecord *handle = SubOf(entry.second);
+        cIGZPersistDBRecord *handle = SubOf(entry.second);
         if (handle != nullptr) handle->AddRef();
         if (handle != nullptr) handle->AddRef();
         held.push_back(handle);
         if (handle != nullptr) handle->Release();
     }
-    auto *segment = As<ifaces::cIGZPersistDBSegment>(&mSegment);
-    for (ifaces::cIGZPersistDBRecord *handle : held) segment->CloseRecord(handle);
-    for (ifaces::cIGZPersistDBRecord *handle : held) {
+    for (cIGZPersistDBRecord *handle : held) CloseRecord(handle);
+    for (cIGZPersistDBRecord *handle : held) {
         if (handle != nullptr) handle->Release();
     }
     return true;
 }
 
-bool SegmentView::DoAbortRecord(void *handle)
+bool cGZDBSegmentPackedFile::DoAbortRecord(cIGZPersistDBRecord *handle)
 {
-    cGZDBSegmentPackedFile *primary = Primary(this);
-    if ((primary->mOpenMode & 3) == 0) return false;
+    if ((mOpenMode & 3) == 0) return false;
     // The record's key: the 16 bytes the handle's GetKey points at, copied before the lookup.
     uint32_t key[4];
-    std::memcpy(key, As<ifaces::cIGZPersistDBRecord>(handle)->GetKey(), sizeof(key));
-    KeyTree *tree = &primary->mOpenRecords;
+    std::memcpy(key, &handle->GetKey(), sizeof(key));
+    KeyTree *tree = &mOpenRecords;
     KeyTreeNode *found;
     tree->Find(&found, key);
     PendingMap &map = *reinterpret_cast<PendingMap *>(tree);
     // From the node the lookup found, while the key stays the same: the record whose sub-object is the handle.
     for (auto it = MapIterator<PendingMap>(found); it != map.end(); ++it) {
         if (std::memcmp(&it->first, key, sizeof(key)) != 0) return false;
-        void *record = it->second;
+        cGZDBRecordPackedFile *record = it->second;
         if (SubOf(record) != handle) continue;
-        As<ifaces::cGZDBRecordPackedFile>(record)->Invalidate();
+        record->Invalidate();
         As<ifaces::cIGZPersistDBSerialRecord>(record)->Release();
         map.erase(it);
         return true;
@@ -278,59 +275,54 @@ bool SegmentView::DoAbortRecord(void *handle)
     return false;
 }
 
-namespace {
-
 // CountTypes and CountGroups: the number of different values of one key word (type or group). The reference-count
 // map answers when there is one; otherwise the index and the open records are merged.
-template <bool Groups> uint32_t CountDistinct(cGZDBSegmentPackedFile *file, const RefMap *refs)
+template <bool Groups> uint32_t cGZDBSegmentPackedFile::CountDistinct(const RefMap *refs)
 {
-    As<ifaces::cIGZCriticalSection>(&file->mSegment.mLock)->Lock();
+    mLock.Lock();
     uint32_t count;
     if (refs != nullptr) {
         count = static_cast<uint32_t>(refs->size());
     } else {
         std::set<uint32_t> values;
-        if constexpr (Groups) file->mIndex->CollectGroups(&values); else file->mIndex->CollectTypes(&values);
-        for (const auto &entry : *reinterpret_cast<const PendingMap *>(&file->mOpenRecords))
+        if constexpr (Groups) mIndex->CollectGroups(&values); else mIndex->CollectTypes(&values);
+        for (const auto &entry : *reinterpret_cast<const PendingMap *>(&mOpenRecords))
             values.insert(entry.first.w[Groups ? 1 : 0]);
         count = static_cast<uint32_t>(values.size());
     }
-    As<ifaces::cIGZCriticalSection>(&file->mSegment.mLock)->Unlock();
+    mLock.Unlock();
     return count;
 }
 
-} // namespace
-
 uint32_t cGZDBSegmentPackedFile::CountTypes()
 {
-    return CountDistinct<false>(this, mTypeRefs);
+    return CountDistinct<false>(mTypeRefs);
 }
 
 uint32_t cGZDBSegmentPackedFile::CountGroups()
 {
-    return CountDistinct<true>(this, mGroupRefs);
+    return CountDistinct<true>(mGroupRefs);
 }
 
-uint32_t SegmentView::DoGetRecordSize(const uint32_t *record)
+uint32_t cGZDBSegmentPackedFile::DoGetRecordSize(const cGZPersistResourceKey &resourceKey)
 {
-    cGZDBSegmentPackedFile *primary = Primary(this);
-    primary->EnsureLoaded();
+    const uint32_t *record = Words(resourceKey);
+    EnsureLoaded();
     uint32_t pending = 0xffffffffu;
-    uint8_t state = primary->mOpenMode;
+    uint8_t state = mOpenMode;
     if ((state & 3) == 0) return pending;
     if ((state & 2) != 0) {
-        KeyTree *tree = &primary->mOpenRecords;
+        KeyTree *tree = &mOpenRecords;
         KeyTreeNode *found;
         tree->Find(&found, record);
         if (found != tree->head) {
-            auto *held = As<ifaces::cIGZPersistDBSerialRecord>(reinterpret_cast<void *>(static_cast<uintptr_t>(found->value)));
-            pending = held->GetSize();
+            pending = found->record->GetSize();
             if (pending != 0xffffffffu) return pending;
         }
     }
-    if (As<ifaces::cIGZDBSegmentPackedFile>(primary)->IsRecordCompressed(AsKey(record))) return primary->LookupRecordEnd(record);
+    if (IsRecordCompressed(record)) return LookupRecordEnd(record);
     KeyCopy keyCopy(record);
-    const uint32_t *hit = primary->mIndex->FindRecord(keyCopy.Get(), primary->mMatchFlagA, primary->mMatchFlagB);
+    const uint32_t *hit = mIndex->FindRecord(keyCopy.Get(), mMatchFlagA, mMatchFlagB);
     return hit != nullptr ? hit[1] : pending;
 }
 
@@ -411,7 +403,7 @@ bool cGZDBSegmentPackedFile::AllocateSpace(uint32_t *outOffset, uint32_t length)
 {
     if ((mOptions & 0xa) == 0xa) {
         if (mHeaderDirty == 0) {
-            As<ifaces::cIGZDBSegmentPackedFile>(this)->WriteAt(const_cast<uint32_t *>(&ts2_rva_e5f440), 0, 4);
+            WriteAt(const_cast<uint32_t *>(&ts2_rva_e5f440), 0, 4);
             mHeaderDirty = 1;
         }
         if (mHeader.holeSize != 0) {
@@ -436,64 +428,61 @@ bool cGZDBSegmentPackedFile::AllocateSpace(uint32_t *outOffset, uint32_t length)
 
 bool cGZDBSegmentPackedFile::VisitAllRecords()
 {
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Lock();
+    mLock.Lock();
     EnsureLoaded();
     bool result = (mOpenMode & 3) != 0;
     uint32_t *keys[3] = {nullptr, nullptr, nullptr};
     mIndex->GetResourceKeyList(keys, nullptr);
-    auto *segment = As<ifaces::cIGZPersistDBSegment>(&mSegment);
     for (uint32_t *entry = keys[0]; entry != keys[1]; entry += 4) {
         // ORIGINAL-BUG: a store entry without a record (a null lookup) is dereferenced.
         KeyCopy keyCopy(entry);
         const uint32_t *hit = mIndex->FindRecord(keyCopy.Get(), mMatchFlagA, mMatchFlagB);
         if ((hit[2] & 0x7fffffffu) <= hit[1]) continue;
-        void *object = nullptr;
-        if (!segment->DoOpenRecord(AsKey(entry), &object, 1)) {
-            if (object != nullptr) As<ifaces::cIGZPersistDBRecord>(object)->Release();
+        cIGZPersistDBRecord *object = nullptr;
+        if (!DoOpenRecord(*AsKey(entry), &object, 1)) {
+            if (object != nullptr) object->Release();
             result = false;
             break;
         }
         // ORIGINAL-BUG: the object is not checked for null before its Close is called.
-        As<ifaces::cIGZPersistDBRecord>(object)->Close();
-        if (object != nullptr) As<ifaces::cIGZPersistDBRecord>(object)->Release();
+        object->Close();
+        if (object != nullptr) object->Release();
     }
     if (keys[0] != nullptr) {
         uint32_t count = static_cast<uint32_t>(reinterpret_cast<uint8_t *>(keys[2]) - reinterpret_cast<uint8_t *>(keys[0])) >> 4;
         FreeThroughAllocatorService(keys[0], count);
     }
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Unlock();
+    mLock.Unlock();
     return result;
 }
 
-uint32_t cGZDBSegmentPackedFile::CopyToFile(void *path, uint32_t a2, uint32_t a3, uint32_t a4)
+uint32_t cGZDBSegmentPackedFile::CopyToFile(void *path, cIGZPersistResourceKeyFilter *filter, uint32_t useOtherList, uint32_t keep)
 {
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Lock();
+    mLock.Lock();
     uint32_t result = 0xffffffffu;
-    auto *scratch = static_cast<cGZDBSegmentPackedFile *>(::operator new(sizeof(cGZDBSegmentPackedFile)));
-    scratch->Construct();
-    auto *file = As<ifaces::cIGZDBSegmentPackedFile>(scratch);
+    auto *scratch = new cGZDBSegmentPackedFile;
+    cIGZDBSegmentPackedFile *file = scratch;
     file->AddRef();
     if (file->Init()) {
-        if (file->SetPath(path)) {
-            // Open (1, flag): flag is 0 only when both a3 and a4 have a nonzero low byte.
-            uint8_t flag = ((a3 & 0xff) == 0 || (a4 & 0xff) == 0) ? 1 : 0;
-            auto *segment = As<ifaces::cIGZPersistDBSegment>(&scratch->mSegment);
-            if (segment->Open(1, flag)) {
-                result = As<ifaces::cIGZDBSegmentPackedFile>(this)->CopyRecordsTo(
-                    segment, reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(static_cast<uintptr_t>(a2)), a3, a4);
+        if (file->SetPath(*static_cast<const cIGZString *>(path))) {
+            // Open (true, write): write is false only when both useOtherList and keep have a nonzero low byte.
+            bool write = (useOtherList & 0xff) == 0 || (keep & 0xff) == 0;
+            cGZPersistDBSegment *segment = scratch;
+            if (segment->Open(true, write)) {
+                result = CopyRecordsTo(segment, filter, useOtherList, keep);
                 segment->Close();
             }
         }
         file->Shutdown();
     }
     file->Release();
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Unlock();
+    mLock.Unlock();
     return result;
 }
 
-bool cGZDBSegmentPackedFile::WriteRecordData(const uint32_t *key, const void *data, uint32_t size)
+uint32_t cGZDBSegmentPackedFile::WriteRecordData(const uint32_t *key, const void *data, uint32_t size)
 {
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Lock();
+    mLock.Lock();
     EnsureLoaded();
     bool result = false;
     if ((mOpenMode & 3) != 0 && (mOpenMode & 2) != 0) {
@@ -512,10 +501,9 @@ bool cGZDBSegmentPackedFile::WriteRecordData(const uint32_t *key, const void *da
                 mIndexDirty = 1;
             }
             uint32_t offset = 0;
-            auto *self = As<ifaces::cIGZDBSegmentPackedFile>(this);
-            if (self->AllocateSpace(&offset, size)) {
+            if (AllocateSpace(&offset, size)) {
                 uint32_t record[3] = {offset, size, size & 0x7fffffffu};
-                if (self->WriteAt(const_cast<void *>(data), offset, size) != 0) {
+                if (WriteAt(const_cast<void *>(data), offset, size) != 0) {
                     mIndex->AddRecord(AsKey(keyCopy), record);
                     AdjustRefs(key[0], key[1], true);
                     mIndexDirty = 1;
@@ -527,7 +515,7 @@ bool cGZDBSegmentPackedFile::WriteRecordData(const uint32_t *key, const void *da
             }
         }
     }
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Unlock();
+    mLock.Unlock();
     return result;
 }
 
@@ -543,8 +531,7 @@ void GZServiceFree(void *memory)
 
 void cGZDBSegmentPackedFile::GetInfo(PackedFileInfo *out)
 {
-    auto *sub = As<ifaces::cIGZPersistDBSegment>(&mSegment);
-    sub->Lock();
+    Lock();
     const uint32_t dirKey[4] = {0xe86b1eefu, 0xe86b1eefu, 0x286b1f03u, 0};
     out->zero0C = 0;
     out->headerBytes = 0x60;
@@ -556,9 +543,9 @@ void cGZDBSegmentPackedFile::GetInfo(PackedFileInfo *out)
     std::memcpy(keyCopy, dirKey, sizeof(keyCopy));
     uint32_t indexOffset;
     uint32_t indexSize;
-    if (sub->DoTestForRecord(AsKey(keyCopy))) {
-        indexOffset = As<ifaces::cIGZDBSegmentPackedFile>(this)->GetRecordOffset(AsKey(keyCopy));
-        indexSize = sub->DoGetRecordSize(AsKey(keyCopy));
+    if (DoTestForRecord(*AsKey(keyCopy))) {
+        indexOffset = GetRecordOffset(keyCopy);
+        indexSize = DoGetRecordSize(*AsKey(keyCopy));
     } else {
         indexOffset = 0;
         indexSize = 0;
@@ -582,27 +569,27 @@ void cGZDBSegmentPackedFile::GetInfo(PackedFileInfo *out)
         out->storeBegin = store->GetTotalSize() - out->indexSize;
         out->storeEnd = store->GetTotalMemSize() - out->indexSize;
     }
-    sub->Unlock();
+    Unlock();
 }
 
-bool SegmentView::DoDeleteRecord(const uint32_t *key)
+bool cGZDBSegmentPackedFile::DoDeleteRecord(const cGZPersistResourceKey &resourceKey)
 {
-    cGZDBSegmentPackedFile *primary = Primary(this);
-    primary->EnsureLoaded();
-    uint8_t state = primary->mOpenMode;
+    const uint32_t *key = Words(resourceKey);
+    EnsureLoaded();
+    uint8_t state = mOpenMode;
     if ((state & 3) == 0 || (state & 2) == 0) return false;
-    KeyTree *tree = &primary->mOpenRecords;
+    KeyTree *tree = &mOpenRecords;
     KeyTreeNode *found;
     tree->Find(&found, key);
     if (found != tree->head) return false;
     uint32_t keyCopy[4];
     std::memcpy(keyCopy, key, sizeof(keyCopy));
-    primary->EnsureStore();
+    EnsureStore();
     uint32_t removed[3];
-    if (!primary->mIndex->RemoveRecord(AsKey(keyCopy), removed, primary->mMatchFlagA, primary->mMatchFlagB)) return false;
-    primary->AdjustRefs(key[0], key[1], false);
-    primary->AddFreeRangeTo(removed[0], removed[1], (removed[2] >> 31) ^ 1u);
-    primary->mIndexDirty = 1;
+    if (!mIndex->RemoveRecord(AsKey(keyCopy), removed, mMatchFlagA, mMatchFlagB)) return false;
+    AdjustRefs(key[0], key[1], false);
+    AddFreeRangeTo(removed[0], removed[1], (removed[2] >> 31) ^ 1u);
+    mIndexDirty = 1;
     return true;
 }
 
@@ -618,9 +605,9 @@ void cGZDBSegmentPackedFile::EnsureStore()
         uint32_t count = old->GetCount();
         std::vector<Entry28> entries(count);
         if (!entries.empty()) {
-            old->CopyEntries(entries.data(), mSegment.mNamespace);
+            old->CopyEntries(entries.data(), mNamespace);
             uint32_t filled = static_cast<uint32_t>(entries.size());
-            fresh->SetEntries(entries.data(), filled, mSegment.mNamespace);
+            fresh->SetEntries(entries.data(), filled, mNamespace);
         }
         mIndex->DeletingDestructor(1);
     }
@@ -629,7 +616,7 @@ void cGZDBSegmentPackedFile::EnsureStore()
 
 uint32_t cGZDBSegmentPackedFile::ReadRecordData(const uint32_t *key, void *destination, uint32_t *size)
 {
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Lock();
+    mLock.Lock();
     uint32_t result = 0xffffffffu;
     uint32_t bytesRead = 0;
     EnsureLoaded();
@@ -642,7 +629,7 @@ uint32_t cGZDBSegmentPackedFile::ReadRecordData(const uint32_t *key, void *desti
             tree->Find(&found, key);
             if (found != tree->head) {
                 // The record being written answers with flags through the slot 5 of its secondary vtable.
-                ifaces::cIGZPersistDBRecord *sub = SubOf(reinterpret_cast<void *>(static_cast<uintptr_t>(found->value)));
+                cIGZPersistDBRecord *sub = SubOf(found->record);
                 pending = (sub->GetAccessFlags() & 2) != 0;
             }
         }
@@ -669,7 +656,7 @@ uint32_t cGZDBSegmentPackedFile::ReadRecordData(const uint32_t *key, void *desti
             }
         }
     }
-    As<ifaces::cIGZCriticalSection>(&mSegment.mLock)->Unlock();
+    mLock.Unlock();
     return result;
 }
 

@@ -81,22 +81,22 @@ public:
     }
     uint32_t Traverse(cICompositionTreeNode *node) override { return node->Accept(this); } // 3: 0xa95eb0
     // 6-15: each forwards to another slot (the shared bodies 0x2b5b00, 0x1a9f00, 0x2b5b10, 0x1ae2f0, 0x2b5d40, 0x2b5d50)
-    uint32_t TraversalSlot6(cICompositionTreeNode *node) override { return this->VisitTransform(node); }
-    uint32_t TraversalSlot7(cICompositionTreeNode *node) override { return this->TraversalSlot6(node); }
-    uint32_t TraversalSlot8(cICompositionTreeNode *node) override { return this->TraversalSlot7(node); }
-    uint32_t TraversalSlot9(cICompositionTreeNode *node) override { return this->TraversalSlot7(node); }
-    uint32_t TraversalSlot10(cICompositionTreeNode *node) override { return this->TraversalSlot7(node); }
-    uint32_t TraversalSlot11(cICompositionTreeNode *node) override { return this->TraversalSlot10(node); }
+    uint32_t VisitBounded(cICompositionTreeNode *node) override { return this->VisitTransform(node); }
+    uint32_t VisitRenderable(cICompositionTreeNode *node) override { return this->VisitBounded(node); }
+    uint32_t VisitShapeRef(cICompositionTreeNode *node) override { return this->VisitRenderable(node); }
+    uint32_t VisitLightRef(cICompositionTreeNode *node) override { return this->VisitRenderable(node); }
+    uint32_t VisitViewerRefBase(cICompositionTreeNode *node) override { return this->VisitRenderable(node); }
+    uint32_t VisitViewerRef(cICompositionTreeNode *node) override { return this->VisitViewerRefBase(node); }
     uint32_t VisitResource(cICompositionTreeNode *node) override { return this->Visit(node); }
     uint32_t VisitPartition(cICompositionTreeNode *node) override { return this->VisitTransform(node); }
     uint32_t VisitScene(cICompositionTreeNode *node) override { return this->VisitPartition(node); }
-    uint32_t VisitExplicitBound(cICompositionTreeNode *node) override { return this->TraversalSlot6(node); }
+    uint32_t VisitExplicitBound(cICompositionTreeNode *node) override { return this->VisitBounded(node); }
 
 protected:
     uint32_t mCount = 0; // +4
 };
 
-class cFindBonesTraversal final : public cCompositionTreeTraversalT<cIFindBonesTraversal> {
+class cFindBonesTraversal : public cCompositionTreeTraversalT<cIFindBonesTraversal> {
 public:
     static constexpr uint32_t kClassId = 0x5ca10ca7;
 

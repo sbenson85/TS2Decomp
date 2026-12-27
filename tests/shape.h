@@ -123,11 +123,15 @@ template <class... Lists> uint32_t VtCode(uint32_t word, unsigned faces, const L
 // Caveat: a non-virtual member whose whole body compiles to `mov eax, [ecx]; jmp [eax + n]` (a virtual tail call) looks
 // like a thunk and is refused too; none is known. Our builds don't link incrementally, so there is no jump stub in front.
 
-// The vtable byte offset a vcall thunk at `code` jumps through; false when the bytes are not a vcall thunk.
+// The vtable byte offset a vcall thunk at `code` jumps through; false when the bytes are not a vcall thunk. A __cdecl
+// virtual (a varargs member) has `this` on the stack: its thunk is `mov eax, [esp + 4]; mov eax, [eax]; jmp ...`.
 inline bool VcallThunkOffset(const void *code, uint32_t *offset)
 {
     const auto *b = static_cast<const uint8_t *>(code);
-    if (b[0] != 0x8b || b[1] != 0x01 || b[2] != 0xff) return false; // mov eax, [ecx]; jmp ...
+    static const uint8_t cdeclLoad[] = {0x8b, 0x44, 0x24, 0x04, 0x8b, 0x00}; // mov eax, [esp + 4]; mov eax, [eax]
+    if (std::memcmp(b, cdeclLoad, sizeof cdeclLoad) == 0) b += sizeof cdeclLoad - 2; // then as below, from the jmp
+    else if (b[0] != 0x8b || b[1] != 0x01) return false;                                // mov eax, [ecx]
+    if (b[2] != 0xff) return false;                                                      // jmp ...
     switch (b[3]) {
     case 0x20: *offset = 0; return true;                                            // jmp [eax]
     case 0x60: *offset = uint32_t(int32_t(int8_t(b[4]))); return true;              // jmp [eax + disp8]
@@ -169,6 +173,13 @@ template <class M> void *VirtualMemberCode(M member, void *const *vtable)
         std::abort();
     }
     return vtable[offset / 4];
+}
+
+// The body our class C's own vtable (C::OwnVTable(), a single-face class) holds for its virtual `member`: what a
+// StandIn passes for a member that became virtual when its class became a real class (e.g. cRZString::Sprintf).
+template <class C, class M> void *OurVirtualBody(M member)
+{
+    return VirtualMemberCode(member, static_cast<void *const *>(const_cast<void *>(C::OwnVTable())));
 }
 
 // A code address of a function pointer or (via MemberCode) a non-virtual member pointer.

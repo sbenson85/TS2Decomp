@@ -1,43 +1,34 @@
-// nGZLog's output back ends (lane LY, F4): the base's destructor, deleting destructor and configuration text
-// (slot 19), the default (stream) back end, the log file back end and the window caption back end. The base's
-// small slots are in nGZLogBackEndSlots.size.cpp; the constructors of the base
-// and the caption back end are in nGZLog.size.cpp.
+// nGZLog's output back ends (lane LY, F4; real classes since lane 261209h): the base's constructor, destructor and
+// configuration text (slot 19), the default (stream) back end, the log file back end and the window caption back end,
+// and the service's two slots that make back ends. The base's small slots are in nGZLogBackEndSlots.size.cpp.
 #include "rz/nGZLog.h"
 
-#include "game/game.h"
-#include "game/import.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
+#include "gz/cIGZFrameWork.h"
 #include "rz/RZFileStreams.h"
-#include "rz/RZFrameworkHelpers.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <new>
 
 #include <windows.h>
 
+// The compiler's tables, constructors and destructors under the C names the hook rows, the vt_pairs registry and the
+// owned-statics check use.
+#pragma comment(linker, "/alternatename:_ts2_nGZLog_cOutputBackEnd_vftable=??_7cOutputBackEnd@nGZLog@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_nGZLog_cDefaultOutputBackEnd_vftable=??_7cDefaultOutputBackEnd@nGZLog@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_nGZLog_cGZLogFileOutputBackEnd_vftable=??_7cGZLogFileOutputBackEnd@nGZLog@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_nGZLog_cW32CaptionOutputBackEnd_vftable=??_7cW32CaptionOutputBackEnd@nGZLog@@6B@")
+#pragma comment(linker, "/alternatename:_nGZLog_cOutputBackEnd_Constructor=??0cOutputBackEnd@nGZLog@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_nGZLog_cOutputBackEnd_Destructor=??1cOutputBackEnd@nGZLog@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_nGZLog_cDefaultOutputBackEnd_Constructor=??0cDefaultOutputBackEnd@nGZLog@@QAE@PBDPAVcIGZOStream@@@Z")
+#pragma comment(linker, "/alternatename:_nGZLog_cDefaultOutputBackEnd_Destructor=??1cDefaultOutputBackEnd@nGZLog@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_nGZLog_cGZLogFileOutputBackEnd_Constructor=??0cGZLogFileOutputBackEnd@nGZLog@@QAE@PBD0EE@Z")
+#pragma comment(linker, "/alternatename:_nGZLog_cGZLogFileOutputBackEnd_Destructor=??1cGZLogFileOutputBackEnd@nGZLog@@UAE@XZ")
+#pragma comment(linker, "/alternatename:_nGZLog_cW32CaptionOutputBackEnd_Constructor=??0cW32CaptionOutputBackEnd@nGZLog@@QAE@PBD@Z")
+#pragma comment(linker, "/alternatename:_nGZLog_cW32CaptionOutputBackEnd_Destructor=??1cW32CaptionOutputBackEnd@nGZLog@@UAE@XZ")
+
 namespace nGZLog {
 namespace {
-
-// Slots of the objects a back end holds.
-constexpr int kSlotRelease = 2;            // cIGZUnknown::Release
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-constexpr int kNamedSlotName = 7;         // a filter's or formatter's name (c_str)
-constexpr int kFormatterSlotFormat = 4;    // a formatter's text for a record (cRZString *)
-constexpr int kStreamSlotFlush = 3;        // the stream (cRZOStream) flushes
-constexpr int kStreamSlotInteger = 8;      // writes a decimal number
-constexpr int kStreamSlotText = 14;        // writes a C string
-constexpr int kStreamSlotString = 15;      // writes a cIGZString; false on failure
-using NameFn = const char *(__thiscall *)(void *);
-using FormatFn = const cIGZString *(__thiscall *)(void *, void *);
-using FlushFn = void(__thiscall *)(void *);
-using IntegerFn = void(__thiscall *)(void *, int32_t);
-using TextFn = void(__thiscall *)(void *, const char *);
-using StringFn = bool(__thiscall *)(void *, const cIGZString *);
-
-// Slots of the back end's own vtable called through it.
-constexpr int kSlotSetEnabled = 12;
-constexpr int kSlotTickEveryN = 18;
-using SetEnabledFn = void(__thiscall *)(void *, uint8_t);
-using TickFn = bool(__thiscall *)(void *);
 
 // The configuration text's words.
 constexpr char kReporterWord[] = "logReporterProp ";
@@ -51,178 +42,100 @@ constexpr char kFalse[] = "false";
 constexpr char kNewline[] = "\n";
 constexpr char kNoName[] = "\"\""; // a missing filter or formatter is written as a pair of quotes
 
-// The caption back end: the window's interface and its slot that gives the window handle.
+// The caption back end: the framework's Win32 face (cIGZFrameWorkW32), which gives the main window.
 constexpr uint32_t kWindowInterface = 0x23ea70a1;
-constexpr int kWindowSlotHandle = 5;
-constexpr int kFrameworkSlotQuery = 0;
 constexpr uint32_t kCaptionLimit = 0x50;
-constexpr uint32_t kIatIsWindow = 0xd9a5c4;
-constexpr uint32_t kIatSetWindowTextA = 0xd9a598;
-using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
-using HandleFn = HWND(__thiscall *)(void *);
+constexpr IatSlot kIatIsWindow = &ts2_rva_d9a5c4;
+constexpr IatSlot kIatSetWindowTextA = &ts2_rva_d9a598;
 using IsWindowFn = BOOL(WINAPI *)(HWND);
 using SetWindowTextAFn = BOOL(WINAPI *)(HWND, const char *);
-
-const char *NameOf(void *named)
-{
-    return named ? VirtualCall<NameFn, kNamedSlotName>(named) : kNoName;
-}
-
-void ReleaseIfAny(void *object)
-{
-    if (object) VirtualCall<ReleaseFn, kSlotRelease>(object);
-}
 
 } // namespace
 
 // ---- the base ----------------------------------------------------------------------------------------
 
-void cLogOutputBackEnd::Destruct()
-{
-    mVTable = GameAddress(kVTable);
-    mText.Destruct();
-    ReleaseIfAny(mFormatter);
-    ReleaseIfAny(mFilter);
-    ReleaseIfAny(mStream.mObject);
-}
+cOutputBackEnd::cOutputBackEnd() = default;
+cOutputBackEnd::~cOutputBackEnd() noexcept(false) = default; // the members release in the original's order
 
-cLogOutputBackEnd *cLogOutputBackEnd::DeletingDestructor(uint32_t flags)
+void cOutputBackEnd::WriteConfig(cIGZOStream *stream)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
-
-void cLogOutputBackEnd::WriteConfig(void *stream)
-{
-    const char *filter = NameOf(mFilter);
-    const char *formatter = NameOf(mFormatter);
-    auto text = [stream](const char *s) { VirtualCall<TextFn, kStreamSlotText>(stream, s); };
-    text(kReporterWord);
-    VirtualCall<StringFn, kStreamSlotString>(stream, mText.AsInterface());
-    text(kFormatterOption);
-    text(formatter);
-    text(kFilterOption);
-    text(filter);
-    text(kFlushOption);
-    VirtualCall<IntegerFn, kStreamSlotInteger>(stream, mInterval);
-    text(kSynchOption);
-    text(mFlag ? kTrue : kFalse);
-    text(kEnabledOption);
-    text(mEnabled ? kTrue : kFalse);
-    text(kNewline);
+    const char *filter = mFilter ? mFilter->Name() : kNoName;
+    const char *formatter = mFormatter ? mFormatter->Name() : kNoName;
+    stream->SetRZCharStr(kReporterWord);
+    stream->SetGZStr(mText.AsInterface());
+    stream->SetRZCharStr(kFormatterOption);
+    stream->SetRZCharStr(formatter);
+    stream->SetRZCharStr(kFilterOption);
+    stream->SetRZCharStr(filter);
+    stream->SetRZCharStr(kFlushOption);
+    stream->SetSint32(mInterval);
+    stream->SetRZCharStr(kSynchOption);
+    stream->SetRZCharStr(mSynchronous ? kTrue : kFalse);
+    stream->SetRZCharStr(kEnabledOption);
+    stream->SetRZCharStr(mEnabled ? kTrue : kFalse);
+    stream->SetRZCharStr(kNewline);
 }
 
 // ---- the default back end: a stream ---------------------------------------------------------------------
 
-cLogDefaultOutputBackEnd *cLogDefaultOutputBackEnd::Construct(const char *text, void *stream)
+cDefaultOutputBackEnd::cDefaultOutputBackEnd(const char *name, cIGZOStream *stream)
 {
-    mBase.Construct();
-    mBase.mVTable = GameAddress(kVTable);
-    mBase.mText.mString.assign(text); // the original calls the base's SetText (slot 10) directly
-    mBase.mStream.Assign(stream);
-    return this;
+    cOutputBackEnd::SetName(name); // the original calls the base's slot 10 directly
+    mStream = stream;
 }
 
-void cLogDefaultOutputBackEnd::Destruct()
-{
-    mBase.mVTable = GameAddress(kVTable);
-    mBase.Destruct();
-}
+cDefaultOutputBackEnd::~cDefaultOutputBackEnd() noexcept(false) = default;
 
-cLogDefaultOutputBackEnd *cLogDefaultOutputBackEnd::DeletingDestructor(uint32_t flags)
+void cDefaultOutputBackEnd::Output(cIGZLogRecord *record)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
-
-void cLogDefaultOutputBackEnd::Output(void *record)
-{
-    void *stream = mBase.mStream.mObject;
-    if (!stream) return;
-    const cIGZString *text = VirtualCall<FormatFn, kFormatterSlotFormat>(mBase.mFormatter, record);
-    if (!VirtualCall<StringFn, kStreamSlotString>(stream, text)) {
+    if (!mStream) return;
+    cRZString *text = mFormatter->Format(record);
+    if (static_cast<uint8_t>(mStream->SetGZStr(text)) == 0) { // the original tests only al
         // The stream failed: drop it and turn this back end off.
-        mBase.mStream.Assign(nullptr);
-        VirtualCall<SetEnabledFn, kSlotSetEnabled>(this, uint8_t{0});
+        mStream = nullptr;
+        SetEnabled(0);
         return;
     }
-    if (VirtualCall<TickFn, kSlotTickEveryN>(this)) VirtualCall<FlushFn, kStreamSlotFlush>(mBase.mStream.mObject);
+    if (FlushDue()) mStream->Flush();
 }
 
 // ---- the log file back end ----------------------------------------------------------------------------
 
-cLogFileOutputBackEnd *cLogFileOutputBackEnd::Construct(const char *text, const char *path, uint8_t append, uint8_t deferOpen)
+cGZLogFileOutputBackEnd::cGZLogFileOutputBackEnd(const char *name, const char *path, uint8_t append, uint8_t deferOpen)
+    : cDefaultOutputBackEnd(name, deferOpen ? nullptr : new cRZOFStream(path, 0, 0, 0, append)), mDeferOpen(deferOpen)
 {
-    // Opened now unless deferred; a deferred open (slot 5 or 25) uses mPath and mAppend, which nothing here sets.
-    cRZOFStream *stream = nullptr;
-    if (!deferOpen) {
-        void *memory = ::operator new(sizeof(cRZOFStream));
-        if (memory) stream = static_cast<cRZOFStream *>(memory)->Construct(path, 0, 0, 0, append);
-    }
-    mDefault.Construct(text, stream);
-    mDefault.mBase.mVTable = GameAddress(kVTable);
-    mPath.Construct();
-    mDeferOpen = deferOpen;
-    return this;
 }
 
-void cLogFileOutputBackEnd::Destruct()
+cGZLogFileOutputBackEnd::~cGZLogFileOutputBackEnd() noexcept(false) = default;
+
+cRZOFStream *cGZLogFileOutputBackEnd::OpenStream() { return new cRZOFStream(*mPath.AsInterface(), 0, 0, 0, mAppend); }
+
+void cGZLogFileOutputBackEnd::Output(cIGZLogRecord *record)
 {
-    mPath.Destruct();
-    mDefault.Destruct();
+    if (mDeferOpen && !mStream) mStream = OpenStream();
+    cDefaultOutputBackEnd::Output(record);
 }
 
-cLogFileOutputBackEnd *cLogFileOutputBackEnd::DeletingDestructor(uint32_t flags)
+void cGZLogFileOutputBackEnd::Reopen()
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
-
-cRZOFStream *cLogFileOutputBackEnd::OpenStream()
-{
-    void *memory = ::operator new(sizeof(cRZOFStream));
-    if (!memory) return nullptr;
-    return static_cast<cRZOFStream *>(memory)->Construct(*mPath.AsInterface(), 0, 0, 0, mAppend);
-}
-
-void cLogFileOutputBackEnd::Output(void *record)
-{
-    if (mDeferOpen && !mDefault.mBase.mStream.mObject) mDefault.mBase.mStream.Assign(OpenStream());
-    mDefault.Output(record);
-}
-
-void cLogFileOutputBackEnd::Reopen()
-{
-    if (mAppend && mDefault.mBase.mStream.mObject) return;
-    mDefault.mBase.mStream.Assign(nullptr);
-    mDefault.mBase.mStream.Assign(OpenStream());
+    if (mAppend && mStream) return;
+    mStream = nullptr;
+    mStream = OpenStream();
 }
 
 // ---- the window caption back end ---------------------------------------------------------------------
 
-void cLogCaptionOutputBackEnd::Destruct()
+cW32CaptionOutputBackEnd::cW32CaptionOutputBackEnd(const char *name)
 {
-    mBase.mVTable = GameAddress(kVTable);
-    mLock.Destruct();
-    mCaption.Destruct();
-    mBase.Destruct();
+    cOutputBackEnd::SetName(name); // the original calls the base's slot 10 directly
 }
 
-cLogCaptionOutputBackEnd *cLogCaptionOutputBackEnd::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
+cW32CaptionOutputBackEnd::~cW32CaptionOutputBackEnd() noexcept(false) = default;
 
-void cLogCaptionOutputBackEnd::Output(void *record)
+void cW32CaptionOutputBackEnd::Output(cIGZLogRecord *record)
 {
     mLock.Lock();
-    const cIGZString *text = VirtualCall<FormatFn, kFormatterSlotFormat>(mBase.mFormatter, record);
-    mCaption.Assign(*text);
+    mCaption = *mFormatter->Format(record)->AsInterface();
     if (mCaption.Strlen() > kCaptionLimit) mCaption.mString.resize(kCaptionLimit, 0);
     for (uint32_t i = 0; i < mCaption.Strlen(); ++i) {
         if (mCaption.mString[i] == '\n') mCaption.mString[i] = ' ';
@@ -230,45 +143,91 @@ void cLogCaptionOutputBackEnd::Output(void *record)
     mLock.Unlock();
 }
 
-void cLogCaptionOutputBackEnd::Flush()
+void cW32CaptionOutputBackEnd::Flush()
 {
     mLock.Lock();
     if (!mCaption.mString.empty()) {
-        void *window = nullptr;
-        void *framework = reinterpret_cast<void *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
-        if (VirtualCall<QueryFn, kFrameworkSlotQuery>(framework, kWindowInterface, &window)) {
-            HWND handle = VirtualCall<HandleFn, kWindowSlotHandle>(window);
-            if (handle && ImportFunction<IsWindowFn, kIatIsWindow>()(handle)) {
-                ImportFunction<SetWindowTextAFn, kIatSetWindowTextA>()(handle, mCaption.ToChar());
+        cRZAutoRefCount<cIGZFrameWorkW32> window;
+        if (RZFramework()->QueryInterface(kWindowInterface, window.AsPPVoid())) {
+            HWND handle = static_cast<HWND>(window->GetMainHWND());
+            if (handle && ImportSlot<IsWindowFn, kIatIsWindow>()(handle)) {
+                ImportSlot<SetWindowTextAFn, kIatSetWindowTextA>()(handle, mCaption.ToChar());
                 mCaption.mString.clear();
             }
         }
-        ReleaseIfAny(window);
     }
     mLock.Unlock();
 }
 
 // ---- the service's slots that make back ends -------------------------------------------------------------
 
-namespace {
-constexpr int kServiceSlotAddOutput = 11;
-using AddOutputFn = uint32_t(__thiscall *)(void *, const char *, void *);
-} // namespace
-
-uint32_t __fastcall ServiceAddStreamOutput(void *sub, void *, const char *name, void *stream)
+// ORIGINAL-BUG: both leak the new back end when `name` is already taken: AddOutput returns 0 before taking a
+// reference, so the object (count 0) is never deleted (0xc9ce52, 0xc9caba).
+uint8_t cService::AddStreamOutput(const char *name, cIGZOStream *stream)
 {
-    void *memory = ::operator new(cLogDefaultOutputBackEnd::kSize);
-    cLogDefaultOutputBackEnd *output = nullptr;
-    if (memory) output = static_cast<cLogDefaultOutputBackEnd *>(memory)->Construct(name, stream);
-    return VirtualCall<AddOutputFn, kServiceSlotAddOutput>(sub, name, output);
+    return AddOutput(name, new cDefaultOutputBackEnd(name, stream));
 }
 
-uint32_t __fastcall ServiceAddFileOutput(void *sub, void *, const char *name, const char *path, uint8_t append, uint8_t deferOpen)
+uint8_t cService::AddFileOutput(const char *name, const char *path, uint8_t append, uint8_t deferOpen)
 {
-    void *memory = ::operator new(cLogFileOutputBackEnd::kSize);
-    cLogFileOutputBackEnd *output = nullptr;
-    if (memory) output = static_cast<cLogFileOutputBackEnd *>(memory)->Construct(name, path, append, deferOpen);
-    return VirtualCall<AddOutputFn, kServiceSlotAddOutput>(sub, name, output);
+    return AddOutput(name, new cGZLogFileOutputBackEnd(name, path, append, deferOpen));
+}
+
+// ---- the hook rows' entry points ---------------------------------------------------------------------------
+
+template <class T> static T *DeleteBackEnd(T *backEnd, uint32_t flags)
+{
+    backEnd->T::~T();
+    if (flags & 1) ::operator delete(backEnd, T::kSize);
+    return backEnd;
+}
+
+cOutputBackEnd *__fastcall cOutputBackEndAdapters::DeletingDestructor(cOutputBackEnd *self, void *, uint32_t flags)
+{
+    return DeleteBackEnd(self, flags);
+}
+void __fastcall cOutputBackEndAdapters::WriteConfig(cOutputBackEnd *self, void *, cIGZOStream *stream)
+{
+    self->cOutputBackEnd::WriteConfig(stream);
+}
+
+cDefaultOutputBackEnd *__fastcall cDefaultOutputBackEndAdapters::DeletingDestructor(cDefaultOutputBackEnd *self, void *, uint32_t flags)
+{
+    return DeleteBackEnd(self, flags);
+}
+void __fastcall cDefaultOutputBackEndAdapters::Output(cDefaultOutputBackEnd *self, void *, cIGZLogRecord *record)
+{
+    self->cDefaultOutputBackEnd::Output(record);
+}
+
+cGZLogFileOutputBackEnd *__fastcall cGZLogFileOutputBackEndAdapters::DeletingDestructor(cGZLogFileOutputBackEnd *self, void *, uint32_t flags)
+{
+    return DeleteBackEnd(self, flags);
+}
+void __fastcall cGZLogFileOutputBackEndAdapters::Output(cGZLogFileOutputBackEnd *self, void *, cIGZLogRecord *record)
+{
+    self->cGZLogFileOutputBackEnd::Output(record);
+}
+void __fastcall cGZLogFileOutputBackEndAdapters::Reopen(cGZLogFileOutputBackEnd *self) { self->cGZLogFileOutputBackEnd::Reopen(); }
+
+cW32CaptionOutputBackEnd *__fastcall cW32CaptionOutputBackEndAdapters::DeletingDestructor(cW32CaptionOutputBackEnd *self, void *, uint32_t flags)
+{
+    return DeleteBackEnd(self, flags);
+}
+void __fastcall cW32CaptionOutputBackEndAdapters::Output(cW32CaptionOutputBackEnd *self, void *, cIGZLogRecord *record)
+{
+    self->cW32CaptionOutputBackEnd::Output(record);
+}
+void __fastcall cW32CaptionOutputBackEndAdapters::Flush(cW32CaptionOutputBackEnd *self) { self->cW32CaptionOutputBackEnd::Flush(); }
+
+uint8_t __fastcall cServiceAdapters::AddStreamOutput(cIService *face, void *, const char *name, cIGZOStream *stream)
+{
+    return static_cast<cService *>(face)->cService::AddStreamOutput(name, stream);
+}
+uint8_t __fastcall cServiceAdapters::AddFileOutput(cIService *face, void *, const char *name, const char *path, uint8_t append,
+                                                      uint8_t deferOpen)
+{
+    return static_cast<cService *>(face)->cService::AddFileOutput(name, path, append, deferOpen);
 }
 
 } // namespace nGZLog

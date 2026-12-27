@@ -1,11 +1,16 @@
 // nTSSG::cLightMapManager (lanes 261108q and 261108t, scenegraph LG6 / LG6b; src/sg/cLightMapManager.h).
 //
-// Still the original's, called through OriginalFunction: the wall catalog's height test 0x7f2340, the placement services
-// 0x20e0b2 and 0x20de97, the scene graph system's getter 0x20defb,
-// the app options 0x20df9a, the wall test 0x7e2050 and the MMX blend 0xb3c6c0.
+// Still the original's, called through OriginalFunction: the placement services 0x20e0b2 and 0x20de97 and the scene
+// graph system's getter 0x20defb.
+#include "sg/RoofFaces.h"
 #include "sg/cLightMapManager.h"
+#include "sg/SGLightingReceivers.h" // cITSConfigurationChangeTarget, cITSSimulatorDetail
+#include "sg/cILightingManager.h"    // cILightingManager
+#include "world/cPartitionManager.h" // cIPartitionManager
+#include "ifaces/cITSGameStateController.h"
 
 #include "compgeom/ConvexMath.h" // X87Pick
+#include "world/WorldStructureQueries.h"
 #include "game/original.h"
 #include "game/owned.h"
 #include "game/vtable.h"
@@ -16,14 +21,15 @@
 #include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
 #include "ifaces/cIGZFrameWork.h"
-#include "misc/UtilitiesC.h" // KeyMapSlot5Walker
+#include "ifaces/cITSSGSystem.h"
+#include "misc/UtilitiesC.h" // MessageIdSet
 #include "misc/X87.h"
-#include "rz/MiscHelpersB.h" // KeyMapWalker
+#include "rz/MiscHelpersB.h" // MessageIdSet
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, GetCachedSingleton, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
-#include "rz/StaticGetters2.h"   // GetCachedSlot23
+#include "rz/Singleton_20ddfb.h" // RZFramework, TSGlobals, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
+#include "rz/StaticGetters2.h"   // GetGameStateController
 #include "rz/cRZMessage2Standard.h"
 #include "sg/SGUtilities.h" // the settings readers 0xaf7110 / 0xaf7190 / 0xaf7210
 #include "sg/cTextureImage.h"
@@ -31,6 +37,7 @@
 #include "world/WorldCatalog.h"
 #include "world/WorldHeights.h"
 #include "world/WorldService.h"
+#include "world/cWorldRoof.h"
 #include "world/WorldTileMath.h"
 #include "world/cWorldDB.h"
 
@@ -41,10 +48,12 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include "ifaces/cITSDisplayListRenderStrategy.h"
+#include "ifaces/cIPartitionManager.h"
 
 // lmReserveBorderTiles' value (cAnyBoolean, built by the image's initialiser with true): the default the settings
 // service is given, and the value DoMessage keeps.
-TS2_OWNED_STATIC(AnyBoolean, ffd8e4);
+TS2_OWNED_STATIC(gz::AnyBoolean, ffd8e4);
 
 namespace nTSSG {
 
@@ -59,13 +68,11 @@ constexpr float kFloorTileUV = 0.015625f;   // a level-0 tile's share of the gro
 constexpr FloorTile kNoTile{0xff, 0xff, -1, 0};      // 0xffd8c8
 constexpr WallRegion kNoRegion{-1, -1, 0, 1};        // 0xffd8cc / 0xffd8d0
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
 // The settings service (the framework's 0x0ac1887e / 0x6bb22f38), a counted local.
 ScopedRef Settings()
 {
     ScopedRef settings{nullptr};
-    if (auto *const framework = static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     return settings;
 }
@@ -106,7 +113,7 @@ bool Near(uint32_t a, uint32_t b)
 
 constexpr uint32_t kImageClass = 0x1c4a276c;   // cImageData, made through the COM director as cIImageData
 constexpr uint32_t kTextureClass = 0x2a956dad; // cTextureImage, made as cITextureImage
-constexpr uint32_t kTransitionClock = 0x0bea28c2; // the clock id Update runs under (GetCachedSlot23's slot 5)
+constexpr uint32_t kTransitionClock = 0x0bea28c2; // the clock id Update runs under (GetGameStateController's slot 5)
 constexpr float kIncidenceFill[4] = {1.0f, 0.5f, 0.5f, 1.0f}; // 0xffd8d4: an incidence image's first colour
 constexpr float kRoundBias = 12582912.0f;      // 1.5 * 2^23: a float's low bits are then the integer nearest it
 constexpr float kPixelBias = 49152.0f;         // 1.5 * 2^15: the low bits are then 256 times the value, rounded
@@ -115,14 +122,14 @@ constexpr float kPixelBias = 49152.0f;         // 1.5 * 2^15: the low bits are t
 void *NewObject(uint32_t classId, uint32_t iid)
 {
     void *object = nullptr;
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     com->GetClassObject(classId, iid, &object); // receiver: cIGZCOM (0x145702, ret 12)
     return object;
 }
 
-void ReleaseObject(void *object)
+void ReleaseObject(void *counted)
 {
-    if (object) static_cast<cIGZUnknown *>(object)->Release(); // receiver: cIGZUnknown (slot 2)
+    if (counted) static_cast<cIGZUnknown *>(counted)->Release(); // receiver: cIGZUnknown (slot 2)
 }
 
 // push_back of a counted pointer: counted in place, or through the growth path (which counts its copy).
@@ -140,9 +147,12 @@ void PushCounted(LightMapImages &images, void *object)
 // The light's colour: the scene graph system's lighting manager's current colour.
 void LightColour(float *rgb)
 {
-    void *const system = OriginalFunction<void *(__cdecl *)(), 0x20defb>()();
-    void *const lighting = RawSlot<49, void *>(system); // receiver: nTSSG::cTSSGSystem (slot 49, the lighting manager)
-    RawSlot<28, float *>(lighting, rgb); // receiver: nTSSG::cLightingManager (vf28 0x2d8310, ret 4, by value)
+    void *const system = nTSSG::GetCachedSgSystem();
+    auto *const lighting = static_cast<nTSSG::cILightingManager *>(As<ifaces::cITSSGSystem>(system)->GetLightingManager());
+    const nTSSG::cLightVector flat = lighting->FlatShade(); // 0x2d8310
+    rgb[0] = flat.x;
+    rgb[1] = flat.y;
+    rgb[2] = flat.z;
 }
 
 // A colour channel as a byte: 256 times the value rounded (through the bias), clamped to 0..255.
@@ -227,7 +237,7 @@ cLightMapManager::cLightMapManager() { mMessageIds.insert(kWorldLoaded); }
 
 cLightMapManager::~cLightMapManager()
 {
-    if (mRef18c) mRef18c->Release(); // receiver: cIGZUnknown (slot 2; nothing in the image sets it)
+    if (mUnidentified18c) mUnidentified18c->Release(); // receiver: cIGZUnknown (slot 2; nothing in the image sets it)
 }
 
 cLightMapManager *__cdecl cLightMapManager::Create() { return new (std::nothrow) cLightMapManager; }
@@ -260,7 +270,7 @@ bool cLightMapManager::Init()
     if (!mInitialized) {
         mInitialized = 1;
         cIGZMessageTarget2 *const target = this;
-        reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(target), nullptr);
+        mMessageIds.AddNotifications(target, nullptr);
         mStarted = 0;
         ScopedRef settings = Settings();
         if (auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject)) {
@@ -282,9 +292,9 @@ bool cLightMapManager::Shutdown()
             GZServiceString key("lmReserveBorderTiles");
             manager->RemoveNotification(target, kBorderSetting, &key);
         }
-        reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(target), nullptr);
-        if (cIGZUnknown *const ref = mRef18c) {
-            mRef18c = nullptr;
+        mMessageIds.RemoveNotifications(target, nullptr);
+        if (cIGZUnknown *const ref = mUnidentified18c) {
+            mUnidentified18c = nullptr;
             ref->Release(); // receiver: cIGZUnknown (slot 2; nothing in the image sets it)
         }
         ClearImages(mImages);
@@ -322,27 +332,27 @@ void cLightMapManager::Stop()
 
 namespace {
 
-// After a transition step or its end: GetCachedSingleton's field +0x58 (cITSGlobals slot 22), its slot 20, then slot 6
+// After a transition step or its end: the configuration change manager (cITSGlobals slot 22), its slot 20, then slot 6
 // of what that returns.
 void NotifyLightsChanged()
 {
-    void *const field58 = static_cast<cITSGlobals *>(GetCachedSingleton())->GetField58(); // receiver: cITSGlobals (slot 22)
-    // receiver: cTSConfigurationChangeManager (the field's service, ids 0x2d1a2550 / 0xed1a2513; vf20 0xcd6310, ret 0,
-    // returns its +0xc's +0x2c)
-    void *const target = RawSlot<20, void *>(field58);
+    void *const changes = TSGlobals()->GetConfigurationChangeManager(); // cITSGlobals slot 22
+    // cTSConfigurationChangeManager (the field's service, ids 0x2d1a2550 / 0xed1a2513; vf20 0xcd6310, ret 0, returns its
+    // +0xc's +0x2c)
+    void *const target = As<nTSSG::cITSConfigurationChangeTarget>(changes)->GetRenderStrategy();
     // receiver: not identified (cTSConfigTargets's +0x2c, set outside that class; vf20 returns it); slot 6
     // is reached by a tail jump with nothing pushed, so it takes no arguments and pops nothing
-    RawSlot<6, void>(target);
+    As<ifaces::cITSDisplayListRenderStrategy>(target)->Invalidate();
 }
 
 } // namespace
 
 void cLightMapManager::Update()
 {
-    // receiver: cTSGameStateController (cITSGlobals slot 23's object); vf5 0x149d00, ret 0, no arguments
-    if (RawSlot<5, uint32_t>(GetCachedSlot23()) != kTransitionClock) return;
-    if (mWord190 > 0) {
-        const int32_t left = --mWord190;
+    // cTSGameStateController (cITSGlobals slot 23's object): its mode id, vf5 0x149d00
+    if (As<ifaces::cITSGameStateController>(GetGameStateController())->GetModeId() != kTransitionClock) return;
+    if (mTransitionStepsLeft > 0) {
+        const int32_t left = --mTransitionStepsLeft;
         const float t =
             1.0f - (static_cast<float>(left) / static_cast<float>(mTransitionSteps)) * (1.0f - mTransitionStepSize);
         Blend(mImages2, mImages, t);
@@ -379,9 +389,9 @@ void cLightMapManager::SetTransition(bool on)
 {
     // receiver: cITSGlobals slot 3's object (0x20df9a, cell 0x10cc2ac; class not identified); slot 21 called with nothing
     // pushed and the stack not adjusted after (ret 0): the detail level
-    const int32_t detail = RawSlot<21, int32_t>(OriginalFunction<void *(__cdecl *)(), 0x20df9a>()());
+    const int32_t detail = As<nTSSG::cITSSimulatorDetail>(GetCachedSimulator())->GetDetailLevel();
     if (on && mTransitionSteps != 0 && detail < 4) {
-        mWord190 = detail >= 3 ? mTransitionSteps / 4 : mTransitionSteps;
+        mTransitionStepsLeft = detail >= 3 ? mTransitionSteps / 4 : mTransitionSteps;
         return;
     }
     Upload(mImages);
@@ -442,16 +452,16 @@ int32_t cLightMapManager::AcquireWall(const WallKey *key)
         if (held->atlas >= 0) return held->atlas;
     }
     int32_t kind = kWallKindDefault;
-    void *const partitions = OriginalFunction<void *(__cdecl *)(), 0x20de97>()();
+    void *const partitions = GetWallPartitions();
     // The face's partition type (vf50 0x81a670, ret 4).
-    uint32_t type = RawSlot<50, uint32_t>(partitions, key); // receiver: nTSWorld::cPartitionManager
-    if (worldcatalog::Slot80Is2(&type) || type == kTallKind || worldcatalog::IsKind3(&type)) {
+    uint32_t type = static_cast<nTSWorld::cIPartitionManager *>(partitions)->GetWallId(reinterpret_cast<const nTSWorld::WallSegment *>(key));
+    if (worldcatalog::HasGraphRole2(&type) || type == kTallKind || worldcatalog::IsKind3(&type)) {
         const float height = static_cast<float>(WallFaceHeight(key));
         kind = RoundUp(height);
         if (kind > 4) kind = 4;
         if (kind < 1) kind = 1;
     }
-    const bool border = OriginalFunction<uint16_t(__cdecl *)(const WallKey *, int32_t), 0x7f2340>()(key, 0) != 0;
+    const bool border = worldstructure::RoomBehindWall(&key->x0, 0) != 0;
     const WallRegion region = AllocateRegion(kind, border);
     // ORIGINAL-BUG: when the face is held already with no atlas (an earlier allocation failed), the new region is not
     // stored (the key is there) and stays allocated in its atlas.
@@ -738,7 +748,7 @@ void cLightMapManager::ClearImages(LightMapImages *group)
 
 void cLightMapManager::ReadWorldSize()
 {
-    auto *const world = static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()());
+    auto *const world = static_cast<nTSWorld::cIWorldDB *>(GetWorldDB());
     mWorldWidth = world->GetWidth();   // receiver: nTSWorld::cIWorldDB
     mWorldHeight = world->GetHeight(); // receiver: nTSWorld::cIWorldDB
     const int32_t perRow = mFloorTextureSize / mFloorTileSize;
@@ -784,9 +794,7 @@ void cLightMapManager::ReadSettings(void *properties)
     nGZSceneGraph::ReadIntProperty(properties, "floorTileSize", &mFloorTileSize, &changed);
     if (changed == 0 && !any) return;
     if (!mStarted) return;
-    void *const memory = RZMemory::Malloc(cRZMessage2Standard::kSize);
-    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(
-        memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr);
+    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(new cRZMessage2Standard);
     if (message) message->AddRef();
     // ORIGINAL-BUG: a failed allocation is used anyway.
     cIGZMessage2Standard *volatile posted = message;
@@ -850,7 +858,7 @@ nGZSceneGraph::cIImageData *NewImage(int32_t size, const float *colour)
 void NewTexture(void *&texture, nGZSceneGraph::cIImageData *image, const char *name,
                 std::vector<nGZSceneGraph::cTextureHandle> &textures)
 {
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (void *const old = texture) {
         texture = nullptr;
         ReleaseObject(old);
@@ -1022,9 +1030,30 @@ void __cdecl cLightMapManager::BlendImage(nGZSceneGraph::cIImageData *src, nGZSc
     if (dst->LevelPitch(0) != width * 4) return;                    // receiver: nGZSceneGraph::cIImageData
     const uint8_t *const from = src->LevelDataConst(0);             // receiver: nGZSceneGraph::cIImageData
     uint8_t *const to = dst->LevelData(0);                          // receiver: nGZSceneGraph::cIImageData
-    // The image library's MMX blend (dst, dst pitch, src, src pitch, width, height, alpha 0..255): still the original's.
-    OriginalFunction<void(__stdcall *)(uint8_t *, int32_t, const uint8_t *, int32_t, int32_t, int32_t, int32_t),
-                     0xb3c6c0>()(to, width * 4, from, width * 4, width, height, NearInt(t * 255.0f));
+    BlendPixels(to, width * 4, from, width * 4, width, height, NearInt(t * 255.0f));
+}
+
+// Each byte of dst moved toward src's by alpha / 255, as the original's MMX words: the alpha byte widened to
+// k = a * 257 / 2 rounded up from 128 (so 255 gives 32768), then dst - ((src - dst) * 2 * -k >> 16), saturated to a byte.
+void __stdcall cLightMapManager::BlendPixels(uint8_t *dst, int32_t dstPitch, const uint8_t *src, int32_t srcPitch,
+                                             int32_t width, int32_t height, int32_t alpha)
+{
+    // ORIGINAL-BUG (not reproduced): a width or height of 0 (or below) runs the original's loops about 2^30 / 2^32 times;
+    // ours writes nothing. BlendImage only calls with a source that has pixels.
+    if (width <= 0 || height <= 0) return;
+    const int32_t wide = (alpha & 0xff) * 257;
+    // -k fits the original's signed word (k is at most 32768), and the result, dst + ceil((src - dst) * k / 32768),
+    // lies between the two bytes, so its saturation to a byte never acts.
+    const int32_t factor = -((wide >> 1) + (wide >> 15));
+    for (int32_t y = height; y != 0; --y) {
+        for (int32_t i = 0; i != width * 4; ++i) {
+            const int32_t from = dst[i];
+            const int32_t delta = (src[i] - from) * 2;
+            dst[i] = static_cast<uint8_t>(from - ((delta * factor) >> 16));
+        }
+        src += srcPitch;
+        dst += dstPitch;
+    }
 }
 
 // ---- a wall face's height (row LG6b) ------------------------------------------------------------------------------------
@@ -1037,14 +1066,13 @@ double __cdecl cLightMapManager::WallFaceHeight(const WallKey *key)
     const float ground1 = static_cast<float>(worldheights::GroundHeightAt(&second));
     void *const partitions = worldsvc::CachedWorldDB()->GetPartitions(); // receiver: nTSWorld::cIWorldDB (slot 39)
     // receiver: nTSWorld::cIWorldDB (0x20e0b2's object; slot 36): cWorldRoof
-    void *const roofs = static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()())->GetRoofs();
-    uint32_t type = RawSlot<50, uint32_t>(partitions, key); // receiver: nTSWorld::cPartitionManager (vf50, the key by pointer)
-    const float base = OriginalFunction<bool(__cdecl *)(const WallKey *), 0x7e2050>()(key) ? 0.75f : 0.0f;
+    auto *const roofs = static_cast<nTSWorld::cIWorldRoof *>(static_cast<nTSWorld::cIWorldDB *>(GetWorldDB())->GetRoofs());
+    uint32_t type = static_cast<nTSWorld::cIPartitionManager *>(partitions)->GetWallId(reinterpret_cast<const nTSWorld::WallSegment *>(key));
+    const float base = worldheights::SegmentOnDeckFoundation(&key->x0) ? 0.75f : 0.0f;
     float top0;
-    // receiver: nTSWorld::cIWorldRoof (cWorldRoof's +8 face: vf37 0x80ea50 ret 4, the point under a roof; vf22
-    // 0x80fc30 ret 8, the roof's height there in st0)
-    if (roofs && RawSlot<37, bool>(roofs, &first)) {
-        top0 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &first, 1) - 0.25));
+    // Under a gable end: the highest gable-end roof height there, less a quarter.
+    if (roofs && roofs->IsOnAnyGableEnd(&first)) {
+        top0 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&first, true) - 0.25));
     } else if (worldcatalog::IsKind3(&type)) {
         top0 = static_cast<float>(AddMem87(AddMem87(worldheights::GroundHeightAt(&first), 1.025f), base));
     } else {
@@ -1052,9 +1080,9 @@ double __cdecl cLightMapManager::WallFaceHeight(const WallKey *key)
         top0 = static_cast<float>(worldheights::GroundHeightAt(&first));
     }
     float top1;
-    // receiver: nTSWorld::cIWorldRoof (vf37 0x80ea50 ret 4, vf22 0x80fc30 ret 8, as above)
-    if (roofs && RawSlot<37, bool>(roofs, &second)) {
-        top1 = static_cast<float>(x87::Rounded(RawSlot<22, double>(roofs, &second, 1) - 0.25));
+    // The same for the second point.
+    if (roofs && roofs->IsOnAnyGableEnd(&second)) {
+        top1 = static_cast<float>(x87::Rounded(roofs->CeilingHeightAt(&second, true) - 0.25));
     } else if (worldcatalog::IsKind3(&type)) {
         top1 = top0;
     } else {
@@ -1073,8 +1101,10 @@ double __cdecl cLightMapManager::WallFaceHeight(const WallKey *key)
 uint8_t *__cdecl cLightMapManager::MakeIncidenceTable(float inverse, float clamp)
 {
     auto *const memory = static_cast<uint8_t *>(std::malloc(0x2002b)); // ORIGINAL-BUG: a failed allocation is not checked
-    auto *const table =
-        reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(memory) + 0xb) & ~static_cast<uintptr_t>(7));
+    // 8-aligned, with room before it for the allocation's own address
+    constexpr uintptr_t kHeadRoom = 0xb;
+    const uintptr_t aligned = (reinterpret_cast<uintptr_t>(memory) + kHeadRoom) & ~static_cast<uintptr_t>(7);
+    auto *const table = reinterpret_cast<uint8_t *>(aligned);
     reinterpret_cast<void **>(table)[-1] = memory;
     const uint32_t header[6] = {0x260007u, 0x13u, 0xffff0000u, 0xffffu, 0x4000u, 0u};
     std::memcpy(table, header, sizeof header);

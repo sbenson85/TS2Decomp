@@ -1,6 +1,6 @@
 #include "simantics/ServiceRefVector.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/RZMemory.h"
 
 #include <cstddef>
@@ -8,26 +8,17 @@
 
 namespace {
 
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
 // The most elements a vector of 4-byte pointers can hold (std::vector::max_size here).
 constexpr size_t kMaxElements = 0x3fffffff;
 
-void AddRef(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kAddRefSlot>(object);
-}
-
-void Release(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kReleaseSlot>(object);
-}
+// The elements are cIGZUnknown faces (the vector keeps them as untyped words, as RefPtrVector does).
+cIGZUnknown *Counted(void *element) { return static_cast<cIGZUnknown *>(element); }
 
 // Releases the elements [first, last) (null ones are skipped).
 void ReleaseRange(void *const *first, void *const *last)
 {
     for (void *const *element = first; element != last; ++element) {
-        if (*element) Release(*element);
+        if (*element) Counted(*element)->Release();
     }
 }
 
@@ -39,7 +30,7 @@ void **CopyCounted(void *const *first, void *const *last, void **destination)
     try {
         for (void *const *source = first; source != last; ++source) {
             *copied = *source;
-            if (*copied) AddRef(*copied);
+            if (*copied) Counted(*copied)->AddRef();
             ++copied;
         }
     } catch (...) {
@@ -49,13 +40,26 @@ void **CopyCounted(void *const *first, void *const *last, void **destination)
     return copied;
 }
 
+// 0x1e5f90 (std::vector::_Change_array): `newBlock` takes the place of the old block, whose elements are released and
+// which is freed.
+void ReplaceBlock(ServiceRefVector &vector, void **newBlock, size_t size, size_t capacity)
+{
+    if (vector.mFirst) {
+        ReleaseRange(vector.mFirst, vector.mLast);
+        RZMemory::Free(vector.mFirst);
+    }
+    vector.mFirst = newBlock;
+    vector.mLast = newBlock + size;
+    vector.mEnd = newBlock + capacity;
+}
+
 } // namespace
 
 void ServiceRefVector::PushBack(void *object)
 {
     if (mLast != mEnd) {
         *mLast = object;
-        if (object) AddRef(object);
+        if (object) Counted(object)->AddRef();
         ++mLast;
         return;
     }
@@ -87,7 +91,7 @@ void **ServiceRefVector::InsertGrown(void **where, void *const *value)
     void **const heldEnd = newElement + 1;
     try {
         *newElement = *value;
-        if (*newElement) AddRef(*newElement);
+        if (*newElement) Counted(*newElement)->AddRef();
         heldBegin = newElement;
         if (where == mLast) {
             CopyCounted(mFirst, mLast, newBlock);
@@ -102,15 +106,28 @@ void **ServiceRefVector::InsertGrown(void **where, void *const *value)
         throw;
     }
 
-    // The new block replaces the old one (std::vector::_Change_array): the old elements are released and their block freed.
-    if (mFirst) {
-        ReleaseRange(mFirst, mLast);
-        RZMemory::Free(mFirst);
-    }
-    mFirst = newBlock;
-    mLast = newBlock + newSize;
-    mEnd = newBlock + newCapacity;
+    ReplaceBlock(*this, newBlock, newSize, newCapacity);
     return newElement;
+}
+
+void ServiceRefVector::Reserve(uint32_t count)
+{
+    if (count <= static_cast<uint32_t>(mEnd - mFirst)) return;
+    if (count > kMaxElements) std::_Xlength_error("vector too long");
+    ReallocateExactly(&count);
+}
+
+void ServiceRefVector::ReallocateExactly(const uint32_t *count)
+{
+    const size_t size = static_cast<size_t>(mLast - mFirst);
+    void **const newBlock = static_cast<void **>(RZMemory::Malloc(*count * static_cast<uint32_t>(sizeof(void *))));
+    try {
+        CopyCounted(mFirst, mLast, newBlock);
+    } catch (...) {
+        RZMemory::Free(newBlock);
+        throw;
+    }
+    ReplaceBlock(*this, newBlock, size, *count);
 }
 
 void ServiceRefVector::ReleaseAndFree() noexcept

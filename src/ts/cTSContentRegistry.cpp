@@ -2,11 +2,11 @@
 #include "rz/PathFileOps.h"
 #include "ts/cTSContentRegistry.h"
 
-#include "app/AppInit.h" // CommonImplSlot4, HighestOptionBit, HasOptionBits
-#include "game/game.h"
+#include "app/AppInit.h" // GetAppOptionText, HighestOptionBit, HasOptionBits
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cIGZPersistResourceManager.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZCOM.h"
 #include "ifaces/cIGZFrameWork.h"
@@ -14,9 +14,9 @@
 #include "ifaces/cIGZPersistDBSegment.h"
 #include "ifaces/cIGZPersistDBSerialRecord.h"
 #include "ifaces/cIGZPersistResourceManager.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
-#include "rz/StaticGetters2.h"   // Dispatch8
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
+#include "rz/StaticGetters2.h"   // ServiceCell
 #include "rz/cRZFile.h"
 #include "rz/cRZFileName.h"
 
@@ -27,8 +27,6 @@
 #include <new>
 
 namespace {
-
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 
 constexpr uint32_t kRegistryDirPath = 0x2bcfce83; // the app path of the user data directory
 constexpr uint32_t kDataDirPath = 0x4bcfce5e;     // the app path of a game data directory (one option bit)
@@ -41,10 +39,8 @@ constexpr uint32_t kPrimeIid = 0x4a490e00;
 constexpr uint32_t kSegmentClass = 0x086d4a89; // a packed-file segment (the director's class)
 constexpr uint32_t kSegmentIid = 0x656b8f0c;
 constexpr uint32_t kSerialRecordIid = 0xc56b8f08;
-constexpr uint32_t kUserDataDir = 0x107b620; // the image's pointer to "%UserDataDir%"
-constexpr uint32_t kGameDataDirFormat = 0x107b6e4; // the image's pointer to "%%GameDataDir%03d%%"
-constexpr uint32_t kUserDataDirLength = 0x10fc484; // strlen of the above (13; the game's static initialiser 0x13fff0)
-constexpr uint32_t kFileName = 0x10fc488;   // the cRZFileName Normalize and Rebuild share (static initialiser 0x13ffd0)
+constexpr char kUserDataDir[] = "%UserDataDir%";
+constexpr char kGameDataDirFormat[] = "%%GameDataDir%03d%%";
 constexpr uint32_t kDataDirCount = 32;
 
 // The registry's records (type 0xcdb467b8, group 1): the header, the keys and (in any package) the properties.
@@ -65,17 +61,13 @@ constexpr uint8_t kCrcPolynomial[16] = {0xa0, 0x00, 0x00, 0x28, 0, 0, 0, 0, 0, 0
 
 // Original callees nobody has replaced (cRZFile group): the file's attributes set (0x1c3505 with 2, 1) and the file
 // deleted (0x1c2e25).
-void SetFileAttributes(cRZString *path) { OriginalFunction<uint8_t(__cdecl *)(cRZString *, uint32_t, uint32_t), 0x1c3505>()(path, 2, 1); }
+void SetFileAttributes(cRZString *path) { PathSetAttributes(path->AsInterface(), 2, true); }
 void RemoveFile(cRZString *path) { PathDelete(path->AsInterface()); }
 
-cRZFileName *SharedFileName() { return GameAddress<cRZFileName>(kFileName); }
-const char *UserDataDirToken() { return *GameAddress<const char *>(kUserDataDir); }
-const char *GameDataDirFormat() { return *GameAddress<const char *>(kGameDataDirFormat); }
-
-// The app's path `id` (option `mask`) into `out`: CommonImplSlot4(id, out, 1, 0, mask); al is the answer.
+// The app's path `id` (option `mask`) into `out`: GetAppOptionText(id, out, 1, 0, mask); al is the answer.
 bool AppPath(uint32_t id, ContentString &out, uint32_t mask)
 {
-    return static_cast<uint8_t>(appinit::CommonImplSlot4(id, Word(&out.s), 1, 0, mask)) != 0;
+    return static_cast<uint8_t>(appinit::GetAppOptionText(id, &out.s, 1, 0, mask)) != 0;
 }
 
 // _Traits_compare(text, min(size, cap), prefix, prefixLength) == 0: `text` starts with the prefix (cap at least as long).
@@ -168,7 +160,7 @@ void WriteKeys(const ContentKeyMap &keys, void *segment)
 void PrimeService()
 {
     ScopedRef service{nullptr};
-    if (void *const framework = GetServiceObject()) As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kPrimeClass, kPrimeIid, &service.mObject);
+    if (cIGZFrameWork *const framework = RZFramework()) framework->GetSystemService(kPrimeClass, kPrimeIid, &service.mObject);
     service.ReleaseObject();
 }
 
@@ -176,17 +168,19 @@ void PrimeService()
 bool NewSegment(ContentRef &segment)
 {
     // The answer is al (the slot is declared with a dword result).
-    return static_cast<uint8_t>(As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(kSegmentClass, kSegmentIid, segment.AsPPVoid())) != 0;
+    return static_cast<uint8_t>(GZCOM()->GetClassObject(kSegmentClass, kSegmentIid, segment.AsPPVoid())) != 0;
 }
 
 // The resource manager's segments (slot 35 the count, slot 38 copies that many pointers into the array and sets the
-// count; nothing is counted), in an operator new[] array of `count` words (all ones when that overflows).
-uint32_t *SegmentList(void *manager, uint32_t &count)
+// count; nothing is counted), in an operator new[] array of `count` pointers (all ones when that overflows).
+cIGZPersistDBSegment **SegmentList(void *manager, uint32_t &count)
 {
-    count = As<ifaces::cIGZPersistResourceManager>(manager)->GetSegmentCount();
-    const uint64_t bytes = static_cast<uint64_t>(count) * 4;
-    auto *const list = static_cast<uint32_t *>(::operator new[](bytes >> 32 ? 0xffffffffu : static_cast<size_t>(bytes)));
-    RawSlot<38>(manager, list, &count);
+    auto *const resMgr = As<cIGZPersistResourceManager>(manager);
+    count = resMgr->GetSegmentCount();
+    const uint64_t bytes = static_cast<uint64_t>(count) * sizeof(cIGZPersistDBSegment *);
+    auto *const list = static_cast<cIGZPersistDBSegment **>(
+        ::operator new[](bytes >> 32 ? 0xffffffffu : static_cast<size_t>(bytes)));
+    resMgr->GetSegments(list, &count);
     return list;
 }
 
@@ -216,25 +210,26 @@ void BuildCrcTable()
     gCrcTableBuilt = true;
 }
 
-// 0xb57ac0 (203 B): the path through the shared cRZFileName (its drive and directory), separators made '/'.
+// 0xb57ac0 (203 B): the path through a cRZFileName (its drive and directory), separators made '/'.
 void Normalize(cRZString *path)
 {
-    cRZFileName *const name = SharedFileName();
-    name->Init(path);
+    cRZFileName name;
+    name.Init(path);
     ContentString drivePath;
     drivePath.s.Destruct(); // GetDrivePath builds into raw memory
-    name->GetDrivePath(&drivePath.s);
+    name.GetDrivePath(&drivePath.s);
     path->mString.assign(drivePath.s.mString);
     cRZFileName::NormaliseSeparators(path, '/');
 }
 
-// 0xb57b90 (121 B): each character lower-cased (tolower on the signed char), '\\' made '/', one trailing '/' dropped.
+// 0xb57b90 (121 B): each character lower-cased, '\\' made '/', one trailing '/' dropped. The original passes tolower the
+// signed char; the C locale leaves bytes from 0x80 unchanged either way.
 void LowerCase(cRZString *path)
 {
     std::string &text = path->mString;
     const size_t length = text.size();
     for (size_t i = 0; i < length; ++i) {
-        const char c = static_cast<char>(std::tolower(static_cast<signed char>(text[i])));
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
         text[i] = c == '\\' ? '/' : c;
     }
     if (!text.empty() && text.back() == '/') text.pop_back();
@@ -251,8 +246,7 @@ void MakePortable(const cRZString *path, cRZString *out)
     LowerCase(&userDir.s);
     const std::string &user = userDir.s.mString;
     if (StartsWith(out->mString, static_cast<uint32_t>(user.size()), user.data(), static_cast<uint32_t>(user.size()))) {
-        const char *const token = UserDataDirToken();
-        out->mString.replace(0, user.size(), token, std::strlen(token));
+        out->mString.replace(0, user.size(), kUserDataDir, sizeof(kUserDataDir) - 1);
         return;
     }
     ContentString dataDir; // reused: a bit the app lacks leaves the last one's text
@@ -262,21 +256,20 @@ void MakePortable(const cRZString *path, cRZString *out)
         const std::string &dir = dataDir.s.mString;
         if (!StartsWith(out->mString, static_cast<uint32_t>(dir.size()), dir.data(), static_cast<uint32_t>(dir.size()))) continue;
         ContentString token;
-        token.s.Sprintf(GameDataDirFormat(), bit);
+        token.s.Sprintf(kGameDataDirFormat, bit);
         const char *const chars = token.s.mString.c_str();
         out->mString.replace(0, dir.size(), chars, std::strlen(chars));
         return;
     }
 }
 
-// 0xb57e50 (797 B): the reverse: "%UserDataDir%" (its first [0x10fc484] characters) replaced by the lower-cased user
-// data directory; else the first "%GameDataDir<bit>%" the path starts with by that bit's directory when the app has it.
+// 0xb57e50 (797 B): the reverse: "%UserDataDir%" replaced by the lower-cased user data directory; else the first
+// "%GameDataDir<bit>%" the path starts with by that bit's directory when the app has it.
 void ExpandPortable(const cRZString *path, cRZString *out)
 {
     if (out != path) out->mString.assign(path->mString);
-    const char *const token = UserDataDirToken();
-    const uint32_t tokenCap = *GameAddress<uint32_t>(kUserDataDirLength);
-    if (StartsWith(out->mString, tokenCap, token, static_cast<uint32_t>(std::strlen(token)))) {
+    constexpr uint32_t tokenCap = sizeof(kUserDataDir) - 1;
+    if (StartsWith(out->mString, tokenCap, kUserDataDir, tokenCap)) {
         ContentString userDir;
         AppPath(kRegistryDirPath, userDir, 0xffffffffu);
         LowerCase(&userDir.s);
@@ -286,7 +279,7 @@ void ExpandPortable(const cRZString *path, cRZString *out)
     }
     for (uint32_t bit = 0; bit < kDataDirCount; ++bit) {
         ContentString prefix;
-        prefix.s.Sprintf(GameDataDirFormat(), bit);
+        prefix.s.Sprintf(kGameDataDirFormat, bit);
         const std::string &text = prefix.s.mString;
         if (!StartsWith(out->mString, static_cast<uint32_t>(text.size()), text.data(), static_cast<uint32_t>(text.size()))) continue;
         ContentString dataDir;
@@ -346,15 +339,15 @@ bool cTSContentRegistry::Init()
     if (mInitialized) return true;
     BuildCrcTable();
     ScopedRef manager{nullptr};
-    if (void *const framework = GetServiceObject()) As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kPersistClass, kResourceManagerIid, &manager.mObject);
+    if (cIGZFrameWork *const framework = RZFramework()) framework->GetSystemService(kPersistClass, kResourceManagerIid, &manager.mObject);
     mManager.Assign(static_cast<cIGZUnknown *>(manager.mObject));
-    appinit::CommonImplSlot4(kRegistryDirPath, Word(&mRegistryDir.s), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionText(kRegistryDirPath, &mRegistryDir.s, 1, 0, 0xffffffffu);
     Normalize(&mRegistryDir.s);
     const uint32_t count = appinit::HighestOptionBit() + 1;
     mDataDirs.resize(count);
     uint32_t mask = 1;
     for (uint32_t i = 0; i < count; ++i) {
-        appinit::CommonImplSlot4(kDataDirPath, Word(&mDataDirs[i].s), 0, 0, mask);
+        appinit::GetAppOptionText(kDataDirPath, &mDataDirs[i].s, 0, 0, mask);
         if (mDataDirs[i].s.mString.size()) Normalize(&mDataDirs[i].s);
         mask = (mask << 1) | (mask >> 31);
     }
@@ -400,7 +393,7 @@ void cTSContentRegistry::Load()
     const uint32_t highest = appinit::HighestOptionBit();
     mEntries.resize(highest + 2);
     ContentEntry &registry = mEntries[0];
-    appinit::CommonImplSlot4(kRegistryFilePath, Word(&registry.mPath.s), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionText(kRegistryFilePath, &registry.mPath.s, 1, 0, 0xffffffffu);
     if (registry.mPath.s.mString.size() && cRZFile::PathExists(*registry.mPath.Interface())) {
         ContentRef segment;
         if (NewSegment(segment)) {
@@ -698,17 +691,17 @@ bool cTSContentRegistry::Rebuild(const ContentVersion *version)
     AppPath(kRebuildFilePath, file, 0xffffffffu);
     const uint16_t index = AddEntry(version, &file.s);
     uint32_t count;
-    uint32_t *const list = SegmentList(mManager.Get(), count);
+    cIGZPersistDBSegment **const list = SegmentList(mManager.Get(), count);
+    cRZFileName name;
     for (uint32_t i = 0; i < count; ++i) {
-        void *const segment = reinterpret_cast<void *>(static_cast<uintptr_t>(list[i]));
+        cIGZPersistDBSegment *const segment = list[i];
         if (!segment) continue;
         ContentString path;
         As<ifaces::cIGZPersistDBSegment>(segment)->GetPath(&path.s);
-        cRZFileName *const name = SharedFileName();
-        name->Init(&path.s);
+        name.Init(&path.s);
         ContentString drivePath;
         drivePath.s.Destruct(); // GetDrivePath builds into raw memory
-        name->GetDrivePath(&drivePath.s);
+        name.GetDrivePath(&drivePath.s);
         cRZFileName::NormaliseSeparators(&drivePath.s, '/');
         if (mRegistryDir.s.IsEqual(drivePath.s.mString.c_str(), static_cast<uint32_t>(mRegistryDir.s.mString.size()), false)) continue;
         ContentKey key{};
@@ -729,9 +722,9 @@ bool cTSContentRegistry::RebuildEntry(uint16_t index, const ContentVersion *vers
     entry.mVersion = *version;
     entry.mKeys.clear();
     uint32_t count;
-    uint32_t *const list = SegmentList(mManager.Get(), count);
+    cIGZPersistDBSegment **const list = SegmentList(mManager.Get(), count);
     for (uint32_t i = 0; i < count; ++i) {
-        void *const segment = reinterpret_cast<void *>(static_cast<uintptr_t>(list[i]));
+        cIGZPersistDBSegment *const segment = list[i];
         if (!segment) continue;
         ContentString path;
         As<ifaces::cIGZPersistDBSegment>(segment)->GetPath(&path.s);
@@ -834,13 +827,13 @@ bool cTSContentRegistry::WriteProperties(void *segment, const ContentPropertyIds
     ifaces::cIGZPersistDBSerialRecord *const serial = record.Serial();
     serial->SetFieldUint32(static_cast<uint32_t>(ids->size()));
     for (const auto &pair : *ids) {
-        auto *const first = const_cast<uint32_t *>(&pair.first);
-        auto *const second = const_cast<uint32_t *>(&pair.second);
-        if (!*reinterpret_cast<const char *>(Dispatch8(first))) continue;
-        if (!*reinterpret_cast<const char *>(Dispatch8(second))) continue;
-        ContentString name(reinterpret_cast<const char *>(Dispatch8(first)));
+        const auto &firstCell = *reinterpret_cast<const ServiceCell *>(&pair.first);
+        const auto &secondCell = *reinterpret_cast<const ServiceCell *>(&pair.second);
+        if (!*firstCell.GetText()) continue;
+        if (!*secondCell.GetText()) continue;
+        ContentString name(firstCell.GetText());
         serial->SetFieldString(&name.s);
-        ContentString value(reinterpret_cast<const char *>(Dispatch8(second)));
+        ContentString value(secondCell.GetText());
         serial->SetFieldString(&value.s);
     }
     record.Close();

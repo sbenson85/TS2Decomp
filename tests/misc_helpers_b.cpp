@@ -5,13 +5,12 @@
 // it at a fake whose slot 5 hands out a fake held object, or at null. Every fake vtable slot records
 // its call (object, arguments), so the call sequences are compared along with the results.
 //
-// The walk's map is an std::map<uint32_t, uint32_t> built with random keys (the MSVC node layout
+// The walk's set is an std::set<uint32_t> built with random keys (the MSVC node layout
 // the original reads: key at +0x10). Slot 6 of the object it calls records (object, arg, key).
 #include "difftest.h"
 #include "rz/MiscHelpersB.h"
 
 #include <cstring>
-#include <map>
 #include <random>
 #include <vector>
 
@@ -101,10 +100,10 @@ void *GetCache(difftest::Context &ctx)
     return *ctx.image.At<void *>(0x10f51b0);
 }
 
-// Builds a map of `count` random distinct keys. The same generator state gives the same map.
-void FillMap(std::map<uint32_t, uint32_t> &map, std::mt19937 &gen, int count)
+// Builds a set of `count` random distinct ids. The same generator state gives the same set.
+void FillIds(MessageIdSet &ids, std::mt19937 &gen, int count)
 {
-    while (static_cast<int>(map.size()) < count) map.emplace(gen() % 100000u, gen());
+    while (static_cast<int>(ids.size()) < count) ids.insert(gen() % 100000u), (void)gen(); // the second draw keeps the random sequence the tests used when this was a map
 }
 
 } // namespace
@@ -144,9 +143,9 @@ DIFF_TEST(KeyMapWalker_CallSlot6ForEachKey, 0x1c081e)
     auto orig = ctx.Original<WalkFn>(0x1c081e);
     std::mt19937 gen(9001);
     for (int i = 0; i < 400; ++i) {
-        KeyMapWalker walker;
+        MessageIdSet walker;
         int count = i % 7 == 0 ? 0 : static_cast<int>(gen() % 40u);
-        FillMap(walker.mMap, gen, count);
+        FillIds(walker, gen, count);
         uint32_t arg = i % 11 == 0 ? 0 : gen();
 
         // Object cases: an object given; none with a service that hands out gHeld; none with no service.
@@ -160,7 +159,7 @@ DIFF_TEST(KeyMapWalker_CallSlot6ForEachKey, 0x1c081e)
 
         SetService(ctx, mode == 1 ? &gService : nullptr);
         gCalls.clear();
-        walker.CallSlot6ForEachKey(arg, obj);
+        walker.RemoveNotifications(reinterpret_cast<cIGZMessageTarget2 *>(static_cast<uintptr_t>(arg)), static_cast<cIGZMessageServer2 *>(obj));
         ++ctx.cases;
         if (!SameCalls(callsA, gCalls))
             ctx.Fail("CallSlot6ForEachKey (case %d, %d keys, arg 0x%08x, mode %d): original %zu calls, ours %zu", i,

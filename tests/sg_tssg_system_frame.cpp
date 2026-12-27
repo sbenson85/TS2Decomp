@@ -5,9 +5,11 @@
 // sgwide::Wide where a slot returns a float or the slot is 80 or more), or null where the code tests for null. Its own
 // slots 29, 51, 52 and 99 go to a table of logging stand-ins (slot 52's clock reaches its timer through its virtual base).
 // Cached cells: the live household 0x10cc2ac, the detail object 0x10f9028, the material object 0x10f8fcc,
-// GetCachedSlot23's 0x10cc2a8 and the app 0x10cc288, so the original getters return the fakes on both sides. The
-// stopwatch's Elapsed (ours and 0x1c9256) and ReloadMaterials (ours and 0x2556a0) are stood in on both sides; the restart
-// 0x1c95ec, 0x24ab50, 0x24b870, the day/night test 0x7e2180 and the car manager getter 0xb39000 over the image.
+// GetGameStateController's 0x10cc2a8 and the app 0x10cc288, so the original getters return the fakes on both sides. The
+// stopwatch's Elapsed (ours and 0x1c9256), ReloadMaterials (ours and 0x2556a0), ReparseChangedFiles (ours and 0x24ab50),
+// RefreshNhoodShaders (ours and 0x24b870; its own test is sg_tssg_system_refresh_nhood_shaders) and the car manager
+// getter (ours and 0xb39000) and the stopwatch's Restart (ours and 0x1c95ec) are stood in on both sides; the day/night
+// test 0x7e2180 over the image.
 //
 // Compared after each run: the event log, the object's 0x3b8 bytes (normalised), every fake's reference count and
 // value words, the cells and the detail-level global 0xff81d8.
@@ -21,6 +23,8 @@
 #include "gz/cIGZPropertySet.h"
 #include "rz/cRZStopwatch.h"
 #include "sg/cTSSGSystem.h"
+#include "world/WorldHeights.h"
+#include "rz/ServiceGetters.h"
 
 #include <cmath>
 #include <cstdint>
@@ -44,7 +48,7 @@ enum : unsigned {
     fScene,       // mScene (+0x58)
     fSceneLoader, // its slot 12 object
     fDetail,
-    fWorld,       // GetCachedSlot23
+    fWorld,       // GetGameStateController
     fHousehold,   // the live household (0x20df9a)
     fLightRig,
     fOccupants,
@@ -74,7 +78,7 @@ enum : unsigned {
     wProps,      // its slot 37
     wTime,       // the properties' slot 14
     wCars,
-    wApp,        // GetCachedSingleton
+    wApp,        // TSGlobals
     wAppObject,  // its slot 33
     wHolder,     // its slot 22
     wView,       // the holder's slot 20
@@ -102,16 +106,17 @@ struct Draw {
     uint32_t paused;           // the household's slot 26 (al)
     bool settings;             // the settings service there
     uint32_t reparse;          // its byte
-    uint32_t lot;              // GetCachedSlot23's slot 5
+    uint32_t lot;              // GetGameStateController's slot 5
     int32_t tick, simTick;
     bool props;
     uint32_t has[4], writes[4]; // the four fade properties: slot 17's answer, whether it writes
     float values[4];
     uint32_t night;
     bool appObject, view, cars;
-    bool present[14];          // occupants, mRef84, terrain, rug, curved, cutout, snow, awning, mRef90, mRef358, pool,
-                               // mRef94, asset collector, (unused)
-    float current;             // mRef358's slot 52
+    bool present
+        [14]; // occupants, mNHoodTerrain, terrain, rug, curved, cutout, snow, awning, mLotImposterDisplay, mPulseLight, pool,
+              // mNHoodAutomata, asset collector, (unused)
+    float current;             // mPulseLight's slot 52
 };
 Draw gD;
 
@@ -134,7 +139,7 @@ uint32_t SettingsSet(Obj *, uint32_t *args) // slot 3 (key, any)
     Ev(any[4]);
     return 1;
 }
-uint32_t ServiceQuery(Obj *, uint32_t *args) // GetServiceObject slot 5 (class, iid, &out)
+uint32_t ServiceQuery(Obj *, uint32_t *args) // RZFramework slot 5 (class, iid, &out)
 {
     const uint32_t object = args[0] == 0x0ac1887e && gD.settings ? P(&F(fSettings)) : 0u;
     sgwide::Out(args, 2, object);
@@ -147,7 +152,10 @@ uint32_t PropertyGet(sgwide::Wide *, uint32_t *args)
     const char *name = reinterpret_cast<const char *>(uintptr_t(args[0]));
     for (unsigned i = 0; i < 4; ++i) {
         if (std::strcmp(name, GameAddress<const char>(kFadeNames[i])) != 0) continue;
-        if (gD.writes[i]) {
+        // Honest fake (docs/verification.md): for i >= 2 (objectFadeAllObjects / objectFadeCineCam), real
+        // cTSCameraGenericController::GetParam always writes *out when it returns true; leaving *out unwritten on true
+        // only exercises the original's reused stack-slot clock pointer.
+        if (gD.writes[i] || (gD.has[i] && i >= 2)) {
             std::memcpy(reinterpret_cast<void *>(uintptr_t(args[1])), &gD.values[i], 4);
             difftest::FillOut(reinterpret_cast<void *>(uintptr_t(args[1])), 4);
         }
@@ -185,7 +193,7 @@ uint32_t __fastcall StandElapsed(const cRZStopwatch *watch, void *)
     return P(watch) == P(gObject + 0x20) ? gD.frame : gD.startup;
 }
 void __fastcall StandRestart(cRZStopwatch *watch, void *) { Ev(evStand), Ev(0x1c95ec), Ev(Norm(P(watch))); }
-void __fastcall StandPrepare(void *self, void *) { Ev(evStand), Ev(0x24ab50), Ev(Norm(P(self))); }
+void __fastcall StandPrepare(cTSSGSystem *self, void *) { Ev(evStand), Ev(0x24ab50), Ev(Norm(P(self))); }
 void __cdecl StandNhoodShaders() { Ev(evStand), Ev(0x24b870); }
 uint32_t __cdecl StandIsNight(void *time)
 {
@@ -204,11 +212,11 @@ struct Fixture {
     Globals globals;
     shape::StandIn elapsed{0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed};
     shape::StandIn reload{0x2556a0, &cTSSGSystem::ReloadMaterials, &StandReload};
-    shape::CodePatch restart{GameAddress<void>(0x1c95ec), shape::CodeOf(&StandRestart)};
-    shape::CodePatch prepare{GameAddress<void>(0x24ab50), shape::CodeOf(&StandPrepare)};
-    shape::CodePatch shaders{GameAddress<void>(0x24b870), shape::CodeOf(&StandNhoodShaders)};
-    shape::CodePatch night{GameAddress<void>(0x7e2180), shape::CodeOf(&StandIsNight)};
-    shape::CodePatch cars{GameAddress<void>(0xb39000), shape::CodeOf(&StandCars)};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &StandRestart};
+    shape::StandIn prepare{0x24ab50, &cTSSGSystem::ReparseChangedFiles, &StandPrepare}; // ours: both sides
+    shape::StandIn shaders{0x24b870, &nTSSG::RefreshNhoodShaders, &StandNhoodShaders}; // ours: both sides
+    shape::StandIn night{0x7e2180, &worldheights::IsPointOutside, &StandIsNight};
+    shape::StandIn cars{0xb39000, &GetCachedEffectsManager, &StandCars}; // ours since lane 261126e: both sides
     Fixture()
     {
         globals.Set(0x10c9378, &F(fService));
@@ -256,7 +264,9 @@ void Wire()
     W(wProps).Set(17, "-p", 0u, &PropertyGet);
     W(wProps).text[17] = 1;
     W(wProps).Set(14, "p", 0u, &PropertyTime);
-    W(wCars).Set(31, "dd");
+    // cITSEffectsManager::SetDebugBit(uint32_t bit, bool on): compare the bool argument by low byte, not register residue.
+    W(wCars).Set(31, "d-");
+    W(wCars).low[31] = 2;
     W(wCars).Set(40, "p");
     W(wCars).Set(20, "dd");
     W(wApp).Set(33, 0, gD.appObject ? P(&W(wAppObject)) : 0u);
@@ -374,7 +384,7 @@ void DrawCase(std::mt19937 &gen)
     gD.current = 0.0f;
 }
 
-// mRef358's current value: the pulse the frame computes (so slot 42 is skipped), or another.
+// mPulseLight's current value: the pulse the frame computes (so slot 42 is skipped), or another.
 float Pulse(const uint8_t *start)
 {
     float depth, rate;
@@ -427,7 +437,7 @@ DIFF_TEST(sg_tssg_system_update, 0x24fb30)
             AddRange(gObject, kObjectSize, kObjectTag);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) original(gObject);
-            else Ours()->Update();
+            else Ours()->cTSSGSystem::Update();
             outcome[side] = Outcome();
         }
         Same(ctx, outcome[0], outcome[1], "update", seed);

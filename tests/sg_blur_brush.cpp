@@ -18,6 +18,7 @@
 // one seed in four, the destructor 0x3c9f40 itself (route 1: the Destruct adapter) and then game delete.
 // The device getter 0x18ae40 is a stand-in on both sides; the texture manager is a fake planted in the cache 0x10f8f94
 // that both sides' texture handles read.
+#include "vt_pairs.h"
 #include "code_patch.h"
 #include "difftest.h"
 
@@ -27,6 +28,7 @@
 #include "gz/RenderStates.h"
 #include "sg/cBlurBrush.h"
 
+#include <bit>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -224,7 +226,7 @@ void *__fastcall FakeGetTexture(FakeBase *, void *, uint32_t id)
 void __fastcall FakeApplyStateCommand(void *, void *, uint32_t word)
 {
     const auto *const header = reinterpret_cast<const cStateHeader *>(uintptr_t(word));
-    const uint32_t vtable = Word(header, 0) - uint32_t(uintptr_t(GameAddress<void>(0)));
+    const uint32_t vtable = vtpair::ToGame(Word(header, 0)) - uint32_t(uintptr_t(GameAddress<void>(0)));
     if (header->mId == 0x14) {
         const auto *const c = reinterpret_cast<const cDepthTestState *>(header);
         Note("command depth vtable %08x size %u test %u write %u", vtable, c->mSize, c->mTestEnabled, c->mWriteEnabled);
@@ -234,12 +236,12 @@ void __fastcall FakeApplyStateCommand(void *, void *, uint32_t word)
     } else if (header->mId == 0x1f) {
         const auto *const c = reinterpret_cast<const cTextureMipFilterState *>(header);
         Note("command mip vtable %08x size %u sampler %u filter %u bias %u", vtable, c->mSize, Word(c, 8), c->mMipFilter,
-             c->mLodBias);
+             std::bit_cast<uint32_t>(c->mLodBias));
     } else if (header->mId == 0x19) {
         const auto *const c = reinterpret_cast<const cTextureBlendState *>(header);
-        Note("command blend vtable %08x size %u stage %u colour %u %u %u %u alpha %u %u %u %u result %u", vtable, c->mSize,
-             Word(c, 8), c->mColorOp, c->mColorArg1, c->mColorArg2, c->mColorArg0, c->mAlphaOp, c->mAlphaArg1, c->mAlphaArg2,
-             c->mAlphaArg0, c->mResultArg);
+        Note("command blend vtable %08x size %u stage %u result %u colour %u %u %u %u alpha %u %u %u %u", vtable, c->mSize,
+             Word(c, 8), c->mResultArg, c->mColorOp, c->mColorArg1, c->mColorArg2, c->mColorArg0, c->mAlphaOp, c->mAlphaArg1,
+             c->mAlphaArg2, c->mAlphaArg0);
     } else if (header->mId == 0x11) {
         const auto *const c = reinterpret_cast<const cAlphaBlendState *>(header);
         Note("command alpha vtable %08x size %u enabled %u source %u dest %u operation %u", vtable, c->mSize, c->mEnabled,

@@ -26,6 +26,13 @@
 #include <unordered_map>
 #include <vector>
 
+namespace fontfusion {
+struct InputStream;
+struct Memhandler;
+struct Sfnt;
+struct T2K;
+} // namespace fontfusion
+
 // ---- the font file ----
 
 // The file under the font engine (0xa8 bytes): a cRZFile, opened read-only with a 4 KB read buffer, and the header of
@@ -37,8 +44,7 @@ struct cGZFontFileStream {
 
     // 0x90a6f7 (inline in the original's reader): the file at `path`, opened, its header read.
     explicit cGZFontFileStream(const cIGZString &path);
-    // The reader's Close 0x90ea52: the cRZFile's destructor (the three fields are plain).
-    ~cGZFontFileStream() { file.Destruct(); }
+    // The reader's Close 0x90ea52 runs the cRZFile's destructor (the three fields are plain).
     cGZFontFileStream(const cGZFontFileStream &) = delete;
     cGZFontFileStream &operator=(const cGZFontFileStream &) = delete;
 
@@ -53,12 +59,10 @@ struct cGZFontFileStream {
     // 0x90e340 (cdecl): the font engine's read callback (the stream given to New_NonRamInputStream).
     static uint8_t __cdecl ReadCallback(cGZFontFileStream *stream, uint8_t *dst, uint32_t offset, uint32_t count);
 
-    union {
-        cRZFile file;            // +0 (vtable 0xda42a0; built and destroyed by hand, as the original does)
-    };
-    uint32_t headerLength;       // +0x9c 0, or 9 for an obfuscated file
-    uint32_t obfuscatedLength;   // +0xa0 the leading data bytes xor-ed with the key
-    uint8_t key;                 // +0xa4 (the three bytes after it are never written)
+    cRZFile file;                  // +0
+    uint32_t headerLength = 0;     // +0x9c 0, or 9 for an obfuscated file
+    uint32_t obfuscatedLength = 0; // +0xa0 the leading data bytes xor-ed with the key
+    uint8_t key = 0;               // +0xa4 (the three bytes after it are never written)
 };
 static_assert(sizeof(cGZFontFileStream) == cGZFontFileStream::kSize, "cGZFontFileStream: 0xa8 bytes");
 static_assert(offsetof(cGZFontFileStream, headerLength) == 0x9c && offsetof(cGZFontFileStream, obfuscatedLength) == 0xa0 &&
@@ -68,8 +72,9 @@ static_assert(offsetof(cGZFontFileStream, headerLength) == 0x9c && offsetof(cGZF
 // The font file reader (0x30 bytes): the font engine's objects for one opened file.
 struct cGZFontFile {
     static constexpr uint32_t kSize = 0x30;
-    // The face's kind (+0x24), from the engine's font type: 1 TrueType, 2 Type 1 (PFB), 3 and 4 two other types.
-    enum Kind : uint32_t { kUnknown = 0, kTrueType = 1, kType1 = 2, kKind3 = 3, kKind4 = 4 };
+    // The face's kind (+0x24), from the engine's font type: 1 TrueType, 2 Type 1 (PFB), 3 a bare CFF font (the
+    // engine's type 0x16), 4 OpenType (its type 7).
+    enum Kind : uint32_t { kUnknown = 0, kTrueType = 1, kType1 = 2, kCff = 3, kOpenType = 4 };
 
     cGZFontFile() = default;          // 0x90a6c5
     ~cGZFontFile() { Close(); }       // 0x90a934 (then the map and the vector)
@@ -87,9 +92,9 @@ struct cGZFontFile {
     bool Name(cIGZString *out, uint32_t which);
     // 0x90d27e: bit 0 bold, bit 1 italic, from the face's style bits and its subfamily name.
     uint32_t Style();
-    // The face's charmap (the T2K object's +0x5c).
-    bool HasCharmap() const;
-    uint8_t *T2K() const { return t2k; }
+    // Whether the face is fixed pitch (the T2K object's isFixedPitch).
+    bool IsFixedPitch() const;
+    fontfusion::T2K *T2K() const { return t2k; }
     // 0x90cf86 (the stack argument is a 16-bit character): the face's glyph index for a character of a Type 1 face,
     // through the glyph's PostScript name (the Adobe name table, or "uniXXXX"); 0 when it has none. A hit is kept in
     // `glyphIndices`. ORIGINAL-BUG: a hit through the "uniXXXX" name is kept under the engine's character code for that
@@ -100,11 +105,11 @@ struct cGZFontFile {
     // table, so that map stays empty.
     static const char *GlyphName(uint16_t code);
 
-    void *memory = nullptr;              // +0 the engine's memory handler (tsi_NewMemhandler)
-    void *sfnt = nullptr;                // +4 the engine's font object (New_sfntClass)
-    uint8_t *t2k = nullptr;              // +8 the engine's T2K scaler (NewT2K): metrics and the rendered glyph
+    fontfusion::Memhandler *memory = nullptr; // +0 the engine's memory handler (tsi_NewMemhandler)
+    fontfusion::Sfnt *sfnt = nullptr;         // +4 the engine's font object (New_sfntClass)
+    fontfusion::T2K *t2k = nullptr;           // +8 the engine's T2K scaler (NewT2K): metrics and the rendered glyph
     cGZFontFileStream *stream = nullptr; // +0xc (new 0xa8)
-    void *input = nullptr;               // +0x10 the engine's input stream over the file, or over `type1` for PFB files
+    fontfusion::InputStream *input = nullptr; // +0x10 the engine's input stream over the file, or over `type1` for PFB files
     std::vector<char> type1;             // +0x14 a PFB file's pure Type 1 copy
     uint16_t flags = 10;                 // +0x20 | 0x80 for engine types 2 and 7, | 1 for the others, once open
     uint32_t kind = kUnknown;            // +0x24
@@ -237,6 +242,8 @@ public:
     bool WrapText(cIGZString *text, const cIGZString *suffix, const cGZRect *rect) override;
     cGZFontGlyphCache *GetGlyphCache() override;
     cGZFontCachedGlyph *FindGlyph(uint32_t code) override;
+    // The glyph of the text's first character (null for no glyph).
+    const cGZFontCachedGlyph *FirstGlyph(const void *text, uint32_t length);
     cGZFontCachedGlyph *MakeGlyph(uint32_t code, cGZFontGlyphCache *cache) override;
     bool PlaceBitmap(cGZFontGlyphCache *cache, cGZFontCachedGlyph *glyph, uint32_t x, uint32_t y, const uint8_t *source,
                      uint32_t width, uint32_t height, uint32_t sourcePitch, uint32_t mode) override;
@@ -303,7 +310,8 @@ public:
     uint32_t mColour = 0;              // +0x5c
     uint32_t mShadowColour = 0;        // +0x60
     uint32_t mQuality = 1;             // +0x64 1: the 1-bit cache (A), else the anti-aliased one (B)
-    uint32_t mUnknown68 = 2;           // +0x68 the draw mode of the anti-aliased draw when its second colour is 0x8000000 (DrawText)
+    // Nothing writes +0x68 after construction, so the draw mode stays 2.
+    uint32_t mPlainDrawMode = 2;      // +0x68 the draw mode of the anti-aliased draw when its second colour is 0x8000000 (DrawText)
     float mGamma = 1.0f;               // +0x6c
     float mContrast = 0.0f;            // +0x70
     std::vector<uint8_t> mGammaTable;  // +0x74 256 entries, or empty
@@ -323,7 +331,7 @@ public:
     uint32_t mDefaultGlyph = 0;        // +0x100 its glyph index
     cGZFontFile *mFile = nullptr;      // +0x104 (new 0x30)
     std::vector<cGZFontGlyph> mGlyphRun; // +0x108 the glyphs of a draw (game code)
-    uint32_t mColourTable = 0;       // +0x114 the colour ramp the draw uses (a 0x200-byte table, one of mBlocks), or none
+    uint32_t *mColourTable = nullptr;// +0x114 the colour ramp the draw uses (a 0x200-byte table, one of mBlocks), or none
     std::list<uint8_t *> mBlocks;      // +0x118 blocks the drawing code keeps (freed with delete[] on Unload)
     cGZFontGlyphCache mCacheMono;      // +0x120 (A)
     cGZFontGlyphCache mCacheSmooth;    // +0x158 (B)

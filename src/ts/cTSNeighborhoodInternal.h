@@ -17,7 +17,6 @@ namespace nbhood {
 
 constexpr uint32_t kPersistContextBusiness = 0xd0590041;
 constexpr uint32_t kBusinessRecordType = 0x104f6a6e;
-constexpr uint32_t kPersistSystemCache = 0x10faf6c;
 constexpr uint32_t kPersistSystemIdA = 0x056b906e;
 constexpr uint32_t kPersistSystemIdB = 0x9af5e924;
 
@@ -40,10 +39,10 @@ struct BusinessKey {
 
 inline ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<kPersistSystemCache, kPersistSystemIdA, kPersistSystemIdB>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, kPersistSystemIdA, kPersistSystemIdB>());
 }
 
-inline ifaces::cITSGameStateController *StateController() { return As<ifaces::cITSGameStateController>(GetCachedSlot23()); }
+inline ifaces::cITSGameStateController *StateController() { return As<ifaces::cITSGameStateController>(GetGameStateController()); }
 
 inline uint32_t GroupOf(void *persistFace) { return As<ifaces::cIGZPersistResource>(persistFace)->GetGroup(); }
 

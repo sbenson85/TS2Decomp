@@ -1,12 +1,12 @@
 #include "simantics/SimTraceLog.h"
 
-#include "game/game.h"
 #include "ifaces/TraceDebugService.h"
 #include "ifaces/TraceSink.h"
 #include "ifaces/TreeOwner.h"
 #include "ifaces/cTSBehaviorTree.h"
 #include "ifaces/cTSTreeStackElem.h"
 #include "simantics/TreeHeld.h"
+#include "simantics/TreeSimGlobals.h"
 
 #include <cstdio>
 
@@ -27,8 +27,6 @@ constexpr const char *kTreeName = "tree Name";
 constexpr const char *kWithStackObject = "with stack obj";
 constexpr const char *kErrored = "Tree Errored Out.";
 
-constexpr uint32_t kDebugServiceGlobal = 0x10cc294;
-
 ifaces::TraceSink *Sink(void *sink)
 {
     return As<ifaces::TraceSink>(sink);
@@ -38,7 +36,7 @@ ifaces::TraceSink *Sink(void *sink)
 
 SimTraceLog *SimTraceLog::Get()
 {
-    return GameAddress<SimTraceLog>(kGlobal);
+    return &ts2_rva_10149e8;
 }
 
 bool SimTraceLog::IsActive() const
@@ -113,16 +111,17 @@ void SimTraceLog::WriteNode(void *framePtr, uint32_t isTrue)
     if (mShowNodeText && frame->GetOwner()) {
         // The owner and the tree are held while the node's text is looked up.
         TreeHeld<ifaces::TreeOwner> owner(frame->GetOwner());
-        owner->PrepareTree(static_cast<uint16_t>(frame->GetTreeId()));
+        owner->GetSourceForId(static_cast<uint16_t>(frame->GetTreeId()));
         TreeHeld<ifaces::cTSBehaviorTree> tree(owner->GetTree(static_cast<uint16_t>(frame->GetTreeId())));
         if (tree) {
-            void *service = *GameAddress<void *>(kDebugServiceGlobal);
+            cIGZUnknown *const service = treesim::DebugService();
             if (service) {
                 const uint32_t nodeIndex = frame->GetNodeIndex();
                 const int32_t treeId = static_cast<int16_t>(static_cast<uint16_t>(frame->GetTreeId()));
                 const char *text = As<ifaces::TraceDebugService>(service)->GetNodeText(owner.get(), treeId, nodeIndex);
                 char line[0x100];
-                // _snprintf into the 256-byte buffer: the original passes the size and the text as-is.
+                // ORIGINAL-BUG: _snprintf writes no terminator when the text is 240 characters or longer (0x527245), and the
+                // sink then reads past the buffer.
                 _snprintf(line, sizeof(line), kNodeTextFormat, text);
                 WriteIndent();
                 ifaces::TraceSink *sink = Sink(mSink);

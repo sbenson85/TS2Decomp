@@ -1,8 +1,7 @@
 #include "app/ReportFinish.h"
 
 #include "app/ReportBlockers.h"
-#include "game/game.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
 #include "gz/GZCOM.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/RZTextConvert.h"
@@ -14,55 +13,42 @@
 namespace appbase {
 namespace {
 
-constexpr uint32_t kIatGetCurrentThread = 0xd9a190, kIatGetCurrentProcess = 0xd9a1b8;
+constexpr IatSlot kIatGetCurrentThread = &ts2_rva_d9a190;
+constexpr IatSlot kIatGetCurrentProcess = &ts2_rva_d9a1b8;
+constexpr IatSlot kIatVerSetConditionMask = &ts2_rva_d9a268;
+constexpr IatSlot kIatGlobalMemoryStatusEx = &ts2_rva_d9a26c;
+constexpr IatSlot kIatGetComputerNameA = &ts2_rva_d9a270;
+constexpr IatSlot kIatVerifyVersionInfoW = &ts2_rva_d9a274;
+constexpr IatSlot kIatWsprintfA = &ts2_rva_d9a5bc;
+constexpr IatSlot kIatGetFileVersionInfoA = &ts2_rva_d9a5e8;
+constexpr IatSlot kIatVerQueryValueA = &ts2_rva_d9a5ec;
+constexpr IatSlot kIatGetFileVersionInfoSizeA = &ts2_rva_d9a5f0;
 
-// Texts in the image.
-constexpr uint32_t kTextCallStack = 0xda39c8;     // "\r\nCall stack:"
-constexpr uint32_t kTextMinimalInfo = 0xda39d8;   // "(Minimal info present due to outdated or absent DbgHelp.dll)."
-constexpr uint32_t kTextFrame = 0xda3a18;         // "0x%04x:0x%08x %s %hs() + %d"
-constexpr uint32_t kTextSourceLine = 0xda3a34;    // " \"%hs\", line %d"
-constexpr uint32_t kTextUnknownCode = 0xda3a44;   // ": <unknown code>"
-constexpr uint32_t kTextPdbAbsent = 0xda3a58;     // "(Debug information (.pdb files) appears to be absent)."
-constexpr uint32_t kTextModuleOnly = 0xda3a90;    // "0x%04x:0x%08x %s."
-constexpr uint32_t kTextColon = 0xda2cd8;         // ": "
-constexpr uint32_t kUnknownCodeLength = 0x10;
-
-constexpr int kSlotLength = 7; // cIGZFile::Length
 constexpr uint32_t kMaxReportLength = 200000; // 0x30d40: the walk stops once the report file is this long
 constexpr int kMaxFrames = 500;               // 0x1f4
 constexpr uint32_t kMachineI386 = 0x14c;
-
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-
-void WriteText(ExceptionReporterObject *self, const cRZString &text)
-{
-    WriteLine(&self->mLog, nullptr, text.mString.c_str(), static_cast<uint32_t>(text.mString.size()));
-}
 
 } // namespace
 
 // ---- 0x1bc29e ----
 
-void __fastcall WriteCallStack(ExceptionReporterObject *self, void *, const CONTEXT *context)
+void ExceptionReporterObject::WriteCallStack(const CONTEXT *context)
 {
-    DbgHelpTable *const table = GameAddress<DbgHelpTable>(DbgHelpTable::kGlobal);
+    DbgHelpTable *const table = &GlobalDbgHelpTable();
     cRZString text;
     text.Construct();
-    void *const process = reinterpret_cast<void *>(static_cast<uintptr_t>(Import<DWORD_PTR(WINAPI *)()>(kIatGetCurrentProcess)()));
-    void *const thread = reinterpret_cast<void *>(static_cast<uintptr_t>(Import<DWORD_PTR(WINAPI *)()>(kIatGetCurrentThread)()));
+    void *const process = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentProcess>()();
+    void *const thread = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentThread>()();
 
     CONTEXT ctx;
     static_assert(sizeof(CONTEXT) == 0x2cc, "x86 CONTEXT");
     std::memcpy(&ctx, context, sizeof(ctx));
 
-    text.Sprintf(GameAddress<const char>(kTextCallStack));
-    WriteText(self, text);
+    text.Sprintf("\r\nCall stack:");
+    WriteReportLine(text);
     if (!table->symGetSymFromAddr || !table->versionAtLeast51) {
-        text.Sprintf(GameAddress<const char>(kTextMinimalInfo));
-        WriteText(self, text);
+        text.Sprintf("(Minimal info present due to outdated or absent DbgHelp.dll).");
+        WriteReportLine(text);
     }
 
     StackFrame32 frame;
@@ -79,9 +65,10 @@ void __fastcall WriteCallStack(ExceptionReporterObject *self, void *, const CONT
     using LineFromAddrFn = BOOL(WINAPI *)(void *, DWORD, DWORD *, ImageHelpLine *);
     using UndecorateFn = DWORD(WINAPI *)(const char *, char *, DWORD, DWORD);
 
+    cIGZFile *const log = &mLog;
     for (int frameIndex = 0; frameIndex < kMaxFrames; ++frameIndex) {
         // The report file is a text file: slot 7 is its length.
-        if (VirtualSlot<uint32_t(__thiscall *)(void *)>(&self->mLog, kSlotLength)(&self->mLog) >= kMaxReportLength) break;
+        if (log->Length() >= kMaxReportLength) break;
         if (!table->stackWalk) break;
         if (!reinterpret_cast<StackWalkFn>(table->stackWalk)(kMachineI386, process, thread, &frame, &ctx, nullptr, table->symFunctionTableAccess,
                                                               table->symGetModuleBase, nullptr))
@@ -96,18 +83,18 @@ void __fastcall WriteCallStack(ExceptionReporterObject *self, void *, const CONT
         if (table->symGetSymFromAddr)
             haveSymbol = reinterpret_cast<SymFromAddrFn>(table->symGetSymFromAddr)(process, frame.pc.offset, &displacement, &symbol) != 0;
 
+        const uintptr_t pc = frame.pc.offset;
         if (haveSymbol) {
             cRZString module;
-            module.Construct();
             uint32_t section = 0, offset = 0;
-            FindModuleOfAddress(reinterpret_cast<const void *>(static_cast<uintptr_t>(frame.pc.offset)), module.AsInterface(), &section, &offset);
+            FindModuleOfAddress(reinterpret_cast<const void *>(pc), module.AsInterface(), &section, &offset);
             const char *name = symbol.name;
             char undecorated[0x200];
             if (table->unDecorateSymbolName &&
                 reinterpret_cast<UndecorateFn>(table->unDecorateSymbolName)(symbol.name, undecorated, 0x200, 0))
                 name = undecorated;
-            text.Sprintf(GameAddress<const char>(kTextFrame), section, offset, module.mString.c_str(), name, displacement);
-            WriteText(self, text);
+            text.Sprintf("0x%04x:0x%08x %s %hs() + %d", section, offset, module.mString.c_str(), name, displacement);
+            WriteReportLine(text);
             if (table->symGetLineFromAddr) {
                 ImageHelpLine line;
                 line.sizeOfStruct = 0x14;
@@ -115,130 +102,123 @@ void __fastcall WriteCallStack(ExceptionReporterObject *self, void *, const CONT
                 DWORD lineAddress = frameIndex == 0 ? frame.pc.offset : frame.pc.offset - 1;
                 if (reinterpret_cast<LineFromAddrFn>(table->symGetLineFromAddr)(process, lineAddress, &displacement, &line)) {
                     cRZString source;
-                    source.Construct();
                     if (ReadFileLine(line.fileName, static_cast<int32_t>(line.lineNumber) - 1, &source) & 0xff) { // the original tests al only
                         reinterpret_cast<cRZIniStringHelpers *>(&source)->TrimBoth();
                         // ORIGINAL-BUG: prints the number one too high here (the other path prints it as it is).
-                        text.Sprintf(GameAddress<const char>(kTextSourceLine), line.fileName, line.lineNumber + 1);
-                        WriteText(self, text);
-                        text.mString.assign(GameAddress<const char>(kTextColon), 2);
+                        text.Sprintf(" \"%hs\", line %d", line.fileName, line.lineNumber + 1);
+                        WriteReportLine(text);
+                        text.mString.assign(": ", 2);
                         text.mString.append(source.mString);
-                        WriteText(self, text);
+                        WriteReportLine(text);
                     } else {
-                        text.Sprintf(GameAddress<const char>(kTextSourceLine), line.fileName, line.lineNumber);
-                        WriteText(self, text);
-                        text.mString.assign(GameAddress<const char>(kTextUnknownCode), kUnknownCodeLength);
-                        WriteText(self, text);
+                        text.Sprintf(" \"%hs\", line %d", line.fileName, line.lineNumber);
+                        WriteReportLine(text);
+                        text.mString.assign(": <unknown code>", 16);
+                        WriteReportLine(text);
                     }
                     text.mString.clear();
-                    WriteText(self, text);
-                    source.Destruct();
+                    WriteReportLine(text);
                 }
             }
-            module.Destruct();
         } else {
             // No symbol (or no lookup): the module and section only.
             if (frameIndex == 0 && table->symGetSymFromAddr && table->versionAtLeast51) {
-                text.Sprintf(GameAddress<const char>(kTextPdbAbsent));
-                WriteText(self, text);
+                text.Sprintf("(Debug information (.pdb files) appears to be absent).");
+                WriteReportLine(text);
             }
             cRZString module;
-            module.Construct();
             uint32_t section = 0, offset = 0;
-            FindModuleOfAddress(reinterpret_cast<const void *>(static_cast<uintptr_t>(frame.pc.offset)), module.AsInterface(), &section, &offset);
-            text.Sprintf(GameAddress<const char>(kTextModuleOnly), section, offset, module.mString.c_str());
-            WriteText(self, text);
-            module.Destruct();
+            FindModuleOfAddress(reinterpret_cast<const void *>(pc), module.AsInterface(), &section, &offset);
+            text.Sprintf("0x%04x:0x%08x %s.", section, offset, module.mString.c_str());
+            WriteReportLine(text);
         }
     }
     text.Destruct();
 }
 
-
 // ---- cRZVersion ----
 
-namespace {
-
-constexpr uint32_t kIatVerSetConditionMask = 0xd9a268, kIatGlobalMemoryStatusEx = 0xd9a26c, kIatVerifyVersionInfoW = 0xd9a274;
-constexpr uint32_t kIatWsprintfA = 0xd9a5bc, kIatGetFileVersionInfoA = 0xd9a5e8, kIatVerQueryValueA = 0xd9a5ec, kIatGetFileVersionInfoSizeA = 0xd9a5f0;
-constexpr uint32_t kMemoryOverrideTotal = 0x10cb6a8, kMemoryOverrideAvailable = 0x10cb6ac; // game globals: when set, used instead of the OS
-
-// Texts in the image.
-constexpr uint32_t kTextTranslationBlock = 0xda4584; // "\\VarFileInfo\\Translation"
-constexpr uint32_t kTextStringBlock = 0xda45b0;      // "\\StringFileInfo\\%04lx%04lx\\%s"
-constexpr uint32_t kTextFileDescription = 0xda45a0, kTextFileVersion = 0xda45d0, kTextDebugVersion = 0xda45dc;
-constexpr uint32_t kTextWindowsNt = 0xda45ec;        // "Windows NT %u.%u"
-constexpr uint32_t kTextCrLf = 0xda31d8;
-constexpr int kSlotSprintf = 31;
-
-constexpr uint32_t kHeadingPath = 0xda38c8, kHeadingPathLength = 0x19;
-constexpr uint32_t kHeadingDescription = 0xda38e4, kHeadingDescriptionLength = 0x21;
-constexpr uint32_t kHeadingVersion = 0xda3908, kHeadingVersionLength = 0x1c;
-constexpr uint32_t kHeadingDebug = 0xda3928, kHeadingDebugLength = 0x22;
-constexpr uint32_t kHeadingSystem = 0xda394c, kHeadingSystemLength = 0x10;
-constexpr uint32_t kHeadingMemory = 0xda3960, kHeadingMemoryLength = 0xf, kTextMemory = 0xda3970;
-constexpr uint32_t kHeadingConfiguration = 0xda3998, kHeadingConfigurationLength = 0x22, kTextConfiguration = 0xda39bc, kTextConfigurationLength = 0xa;
-
-} // namespace
-
-cRZVersion *cRZVersion::ConstructFromPath(const cRZString *path)
+cRZVersion::cRZVersion(const cRZString *path)
+    : mPath(*path, 0, static_cast<uint32_t>(-1)), mUnused24(0), mData(nullptr), mTranslation(nullptr)
 {
-    mVTable = GameAddress<const void>(kVTable);
-    mPath.Construct(*path, 0, static_cast<uint32_t>(-1));
-    mUnused24 = 0;
-    mData = nullptr;
-    mTranslation = nullptr;
-    return this;
 }
 
-cRZVersion *cRZVersion::Construct()
+cRZVersion::cRZVersion() : mPath(), mUnused24(0), mData(nullptr), mTranslation(nullptr)
 {
-    mVTable = GameAddress<const void>(kVTable);
-    mPath.Construct();
-    mUnused24 = 0;
-    mData = nullptr;
-    mTranslation = nullptr;
     GetModulePath(mPath.AsInterface());
-    return this;
 }
 
-void cRZVersion::Destruct()
+cRZVersion::~cRZVersion()
 {
-    mVTable = GameAddress<const void>(kVTable);
     if (mData) {
         delete[] mData;
         mData = nullptr;
     }
-    mPath.Destruct();
+}
+
+cRZVersion *cRZVersion::ConstructFromPath(const cRZString *path)
+{
+    return ::new (this) cRZVersion(path);
+}
+
+cRZVersion *cRZVersion::Construct()
+{
+    return ::new (this) cRZVersion();
+}
+
+void cRZVersion::Destruct()
+{
+    this->cRZVersion::~cRZVersion();
 }
 
 cRZVersion *cRZVersion::DeletingDestructor(uint32_t flags)
 {
-    Destruct();
+    this->cRZVersion::~cRZVersion();
     if (flags & 1) operator delete(this, kSize);
     return this;
+}
+
+cRZVersion *__fastcall cRZVersionAdapters::ConstructFromPath(void *memory, void *, const cRZString *path)
+{
+    return ::new (memory) cRZVersion(path);
+}
+
+cRZVersion *__fastcall cRZVersionAdapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cRZVersion();
+}
+
+void __fastcall cRZVersionAdapters::Destruct(cRZVersion *self, void *)
+{
+    self->cRZVersion::~cRZVersion();
+}
+
+cRZVersion *__fastcall cRZVersionAdapters::DeletingDestructor(cRZVersion *self, void *, uint32_t flags)
+{
+    return self->DeletingDestructor(flags);
 }
 
 void cRZVersion::Load()
 {
     if (mData) return;
     cRZString narrow;
-    narrow.Construct();
     RZText::ConvertStringToString(*mPath.AsInterface(), *narrow.AsInterface(), RZText::kSystemCodePage);
     DWORD handle;
-    const DWORD size = Import<DWORD(WINAPI *)(const char *, DWORD *)>(kIatGetFileVersionInfoSizeA)(narrow.mString.c_str(), &handle);
+    const DWORD size = ImportSlot<DWORD(WINAPI *)(const char *, DWORD *), kIatGetFileVersionInfoSizeA>()(narrow.mString.c_str(), &handle);
     if (size) {
         mData = new char[size];
-        if (Import<BOOL(WINAPI *)(const char *, DWORD, DWORD, void *)>(kIatGetFileVersionInfoA)(narrow.mString.c_str(), handle, size, mData)) {
+        if (ImportSlot<BOOL(WINAPI *)(const char *, DWORD, DWORD, void *), kIatGetFileVersionInfoA>()(narrow.mString.c_str(), handle, size, mData)) {
             UINT length;
-            if (!Import<BOOL(WINAPI *)(const void *, const char *, void **, UINT *)>(kIatVerQueryValueA)(
-                    mData, GameAddress<const char>(kTextTranslationBlock), reinterpret_cast<void **>(&mTranslation), &length)) {
+            void *translation = nullptr;
+            if (ImportSlot<BOOL(WINAPI *)(const void *, const char *, void **, UINT *), kIatVerQueryValueA>()(
+                    mData, "\\VarFileInfo\\Translation", &translation, &length)) {
+                mTranslation = static_cast<uint16_t *>(translation);
+            } else {
                 delete[] mData;
                 mData = nullptr;
             }
         }
     }
-    narrow.Destruct();
 }
 
 uint8_t cRZVersion::GetPath(cRZString *out) const
@@ -247,21 +227,34 @@ uint8_t cRZVersion::GetPath(cRZString *out) const
     return 1;
 }
 
-namespace {
-
-// The three string queries are the same call with a different value name.
-uint8_t QueryValue(cRZVersion *self, cRZString *out, uint32_t nameRva)
+uint8_t cRZVersion::GetHostName(cRZString *out, const cRZString *fallback) const
 {
-    if (!self->mData) {
-        self->Load();
-        if (!self->mData) return 0;
+    char buffer[0x200];
+    DWORD length = sizeof(buffer);
+    if (ImportSlot<decltype(&GetComputerNameA), kIatGetComputerNameA>()(buffer, &length)) {
+        out->mString.assign(buffer, std::strlen(buffer));
+        return 1;
+    }
+    if (fallback) {
+        out->mString.assign(fallback->mString);
+    } else {
+        out->mString.assign("localhost", 9);
+    }
+    return 0;
+}
+
+uint8_t cRZVersion::QueryValue(cRZString *out, const char *name)
+{
+    if (!mData) {
+        Load();
+        if (!mData) return 0;
     }
     char block[0x100];
-    Import<int(__cdecl *)(char *, const char *, ...)>(kIatWsprintfA)(block, GameAddress<const char>(kTextStringBlock), self->mTranslation[0],
-                                                                     self->mTranslation[1], GameAddress<const char>(nameRva));
+    ImportSlot<int(__cdecl *)(char *, const char *, ...), kIatWsprintfA>()(block, "\\StringFileInfo\\%04lx%04lx\\%s", mTranslation[0], mTranslation[1], name);
     void *value = nullptr; // only read when the query succeeds
     UINT length;
-    const bool found = Import<BOOL(WINAPI *)(const void *, const char *, void **, UINT *)>(kIatVerQueryValueA)(self->mData, block, &value, &length) != 0;
+    const bool found =
+        ImportSlot<BOOL(WINAPI *)(const void *, const char *, void **, UINT *), kIatVerQueryValueA>()(mData, block, &value, &length) != 0;
     if (found)
         out->mString.assign(static_cast<const char *>(value));
     else
@@ -269,21 +262,19 @@ uint8_t QueryValue(cRZVersion *self, cRZString *out, uint32_t nameRva)
     return found;
 }
 
-} // namespace
-
 uint8_t cRZVersion::GetDescription(cRZString *out)
 {
-    return QueryValue(this, out, kTextFileDescription);
+    return QueryValue(out, "FileDescription");
 }
 
 uint8_t cRZVersion::GetFileVersion(cRZString *out)
 {
-    return QueryValue(this, out, kTextFileVersion);
+    return QueryValue(out, "FileVersion");
 }
 
 uint8_t cRZVersion::GetDebugVersion(cRZString *out)
 {
-    return QueryValue(this, out, kTextDebugVersion);
+    return QueryValue(out, "Debug Version");
 }
 
 uint8_t __cdecl VerifyWindowsVersion(uint32_t major, uint32_t minor, uint32_t servicePackMajor)
@@ -294,36 +285,36 @@ uint8_t __cdecl VerifyWindowsVersion(uint32_t major, uint32_t minor, uint32_t se
     info.dwMajorVersion = major & 0xffff; // the original reads each argument as a 16-bit word
     info.dwMinorVersion = minor & 0xffff;
     info.wServicePackMajor = static_cast<WORD>(servicePackMajor);
-    auto setCondition = Import<ULONGLONG(WINAPI *)(ULONGLONG, DWORD, BYTE)>(kIatVerSetConditionMask);
+    auto setCondition = ImportSlot<ULONGLONG(WINAPI *)(ULONGLONG, DWORD, BYTE), kIatVerSetConditionMask>();
     ULONGLONG mask = setCondition(0, VER_MAJORVERSION, VER_GREATER_EQUAL);
     mask = setCondition(mask, VER_MINORVERSION, VER_GREATER_EQUAL);
     mask = setCondition(mask, VER_SERVICEPACKMAJOR, VER_GREATER_EQUAL);
-    return Import<BOOL(WINAPI *)(OSVERSIONINFOEXW *, DWORD, ULONGLONG)>(kIatVerifyVersionInfoW)(&info, VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR,
-                                                                                                   mask) != 0;
+    return ImportSlot<BOOL(WINAPI *)(OSVERSIONINFOEXW *, DWORD, ULONGLONG), kIatVerifyVersionInfoW>()(
+               &info, VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR, mask) != 0;
 }
 
 uint8_t cRZVersion::GetSystemVersion(cIGZString *out) const
 {
     const uint8_t atLeast10 = VerifyWindowsVersion(10, 0, 0);
     // ORIGINAL-BUG: formats the test's result where the major version belongs.
-    VirtualSlot<void(__cdecl *)(cIGZString *, const char *, ...)>(out, kSlotSprintf)(out, GameAddress<const char>(kTextWindowsNt), static_cast<uint32_t>(atLeast10), 0);
+    out->Sprintf("Windows NT %u.%u", static_cast<uint32_t>(atLeast10), 0);
     return 1;
 }
 
 uint8_t cRZVersion::GetMemory(uint32_t *totalMegabytes, uint32_t *availableMegabytes) const
 {
-    if (const uint32_t total = *GameAddress<uint32_t>(kMemoryOverrideTotal)) {
+    if (const uint32_t total = ts2_rva_10cb6a8) {
         *totalMegabytes = total;
-        *availableMegabytes = *GameAddress<uint32_t>(kMemoryOverrideAvailable);
+        *availableMegabytes = ts2_rva_10cb6ac;
         return 1;
     }
     MEMORYSTATUSEX status;
     std::memset(&status, 0, sizeof(status)); // the original leaves it unset when the call fails; a working call fills it all
-    // ORIGINAL-BUG: the length is 0x20, the size of the old MEMORYSTATUS; GlobalMemoryStatusEx wants
-    // sizeof(MEMORYSTATUSEX) (0x40) and fails, leaving the fields as they were (stack garbage in the
-    // original), so the reported memory is meaningless unless the game global is set.
-    status.dwLength = 0x20;
-    Import<BOOL(WINAPI *)(MEMORYSTATUSEX *)>(kIatGlobalMemoryStatusEx)(&status);
+    // DEVIATION(ub-fix): 0x1c9c01 passes 0x20 (sizeof(MEMORYSTATUS)), so GlobalMemoryStatusEx fails and retail reports
+    // uninitialized stack garbage (usually over 384 MB). Zeroed, that length made ours report 0 MB, which turns off the
+    // audio preload (>= 384 MB) and takes cTSObjectFolder's low-memory branch.
+    status.dwLength = sizeof(MEMORYSTATUSEX);
+    ImportSlot<BOOL(WINAPI *)(MEMORYSTATUSEX *), kIatGlobalMemoryStatusEx>()(&status);
     *totalMegabytes = static_cast<uint32_t>(status.ullTotalPhys >> 20);
     *availableMegabytes = static_cast<uint32_t>(status.ullAvailPhys >> 20);
     // Rounded up to a multiple of 4 (0 stays 0).
@@ -332,39 +323,74 @@ uint8_t cRZVersion::GetMemory(uint32_t *totalMegabytes, uint32_t *availableMegab
     return 1;
 }
 
+bool cRZVersion::GetProcessorVendor(cRZString *out) const
+{
+    char vendor[0x100];
+    if (!processor::ProcessorVendor(vendor, sizeof(vendor))) {
+        out->mString.erase(0);
+        return false;
+    }
+    out->mString.assign(vendor, std::strlen(vendor));
+    return true;
+}
+
+uint32_t cRZVersion::GetProcessorSpeed() const { return processor::MeasureClockSpeed(0).normalizedMegahertz; }
+
+uint32_t cRZVersion::GetProcessorSignature(uint32_t registers[4]) const { return processor::ProcessorSignature(registers); }
+
+bool cRZVersion::GetLoginName(cRZString *out, const cRZString *fallback) const
+{
+    char name[0x200];
+    DWORD length = sizeof(name);
+    if (::GetUserNameA(name, &length)) {
+        out->mString.assign(name, std::strlen(name));
+        return true;
+    }
+    if (fallback) {
+        out->mString.assign(fallback->mString);
+    } else {
+        out->mString.assign("?", 1);
+    }
+    return false;
+}
+
+void __cdecl SetSystemMemoryOverride(uint32_t totalMegabytes, uint32_t availableMegabytes)
+{
+    ts2_rva_10cb6a8 = totalMegabytes;
+    ts2_rva_10cb6ac = availableMegabytes;
+}
+
 // ---- 0x1bb94c ----
 
 void __stdcall WriteSystemInfo(cRZString *out)
 {
     cRZVersion version;
-    version.Construct();
     cRZString text;
     text.Construct();
     std::string &s = out->mString;
-    const char *const crlf = GameAddress<const char>(kTextCrLf);
-    auto addLine = [&](uint32_t heading, uint32_t headingLength) {
-        s.append(GameAddress<const char>(heading), headingLength);
+    constexpr char kCrLf[] = "\r\n";
+    auto addLine = [&](const char *heading, size_t headingLength) {
+        s.append(heading, headingLength);
         s.append(text.mString);
-        s.append(crlf, 2);
+        s.append(kCrLf, 2);
     };
 
-    if (version.GetPath(&text)) addLine(kHeadingPath, kHeadingPathLength);
-    if (version.GetDescription(&text)) addLine(kHeadingDescription, kHeadingDescriptionLength);
-    if (version.GetFileVersion(&text)) addLine(kHeadingVersion, kHeadingVersionLength);
-    if (version.GetDebugVersion(&text) && !text.mString.empty()) addLine(kHeadingDebug, kHeadingDebugLength);
-    if (version.GetSystemVersion(text.AsInterface()) && !text.mString.empty()) addLine(kHeadingSystem, kHeadingSystemLength);
+    if (version.GetPath(&text)) addLine("Application/module path: ", 25);
+    if (version.GetDescription(&text)) addLine("Application/module version name: ", 33);
+    if (version.GetFileVersion(&text)) addLine("Application/module version: ", 28);
+    if (version.GetDebugVersion(&text) && !text.mString.empty()) addLine("Application/module debug version: ", 34);
+    if (version.GetSystemVersion(text.AsInterface()) && !text.mString.empty()) addLine("System version: ", 16);
     uint32_t total, available;
     if (version.GetMemory(&total, &available)) {
-        s.append(GameAddress<const char>(kHeadingMemory), kHeadingMemoryLength);
-        text.Sprintf(GameAddress<const char>(kTextMemory), total, available);
+        s.append("System memory: ", 15);
+        text.Sprintf("%u Megabytes total, %u Megabytes free.", total, available);
         s.append(text.mString);
-        s.append(crlf, 2);
+        s.append(kCrLf, 2);
     }
-    s.append(GameAddress<const char>(kHeadingConfiguration), kHeadingConfigurationLength);
-    s.append(GameAddress<const char>(kTextConfiguration), kTextConfigurationLength);
-    s.append(crlf, 2);
+    s.append("Application/module configuration: ", 34);
+    s.append("ReleaseSRT", 10);
+    s.append(kCrLf, 2);
     text.Destruct();
-    version.Destruct();
 }
 
 } // namespace appbase

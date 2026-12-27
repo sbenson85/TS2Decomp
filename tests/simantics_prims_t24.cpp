@@ -12,6 +12,7 @@
 // Text arguments are logged by content (the strings are stack objects).
 #include "simantics/PrimT.h"
 #include "simantics_prims_s_text.h"
+#include "scoped_restore.h"
 
 
 #include "rz/cRZString.h"
@@ -120,7 +121,7 @@ void Build24(World &w, uint32_t seed)
 
     BuildStrings(w, r, 3);
     gNullUi = false;
-    gManagerOn = false;
+    gCheckRunning = false;
     Fake &ctx = w.fk[0], &frame = w.fk[1], &list = w.fk[2], &table = w.fk[3], &owner = w.fk[4], &locale = w.fk[5], &person = w.fk[6],
          &stackObj = w.fk[7], &stateSvc = w.fk[8], &registry = w.fk[9], &dialogSvc = w.fk[12], &dlgList = w.fk[13];
     Fake &ui = w.sub[0], &file = w.sub[1], &group = w.sub[2], &ctx10 = w.sub[3];
@@ -262,21 +263,19 @@ DIFF_TEST(PrimT_Prim24, 0x5879a0)
 {
     TextFixture fixture(ctx);
     gCopySource.Construct("copy source text");
-    void *const savedRegistry = *ctx.image.At<void *>(0x10faf8c);
+    const ScopedRestore registry(*ctx.image.At<void *>(0x10faf8c));
     void *const savedFramework = *ctx.image.At<void *>(0x10c9378);
-    gBeforeRun = [&](World &w) {
+    const ScopedRestore framework(*ctx.image.At<void *>(0x10c9378));
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         SetTextGlobals(w);
 
         *ctx.image.At<void *>(0x10cc458) = &w.fk[8];
         *ctx.image.At<void *>(0x10cc2a0) = &w.fk[12];
         *ctx.image.At<void *>(0x10faf8c) = gNoTipService ? nullptr : &w.fk[9];
         *ctx.image.At<void *>(0x10c9378) = gNoTipService ? nullptr : savedFramework;
-    };
+    });
     Stats st = RunHandler(ctx, "Prim24", 0x5879a0, 80000, Build24,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return SelfT(o)->Prim24(f, p); });
-    gBeforeRun = nullptr;
-    *ctx.image.At<void *>(0x10faf8c) = savedRegistry;
-    *ctx.image.At<void *>(0x10c9378) = savedFramework;
     gCopySource.Destruct();
     if (st.throws < 1000 || st.byRet[0] < 1000 || st.byRet[1] < 5000 || st.byRet[2] < 3000)
         ctx.Fail("coverage: %u throws, returns 0/1/2: %u/%u/%u", st.throws, st.byRet[0], st.byRet[1], st.byRet[2]);

@@ -5,9 +5,8 @@ namespace {
 
 // gz::cGZApp in the standalone shape (lane EV): every entry is an adapter (docs/standalone-shape.md). Moved here from
 // WinMain (the constructor), AppCtor (the destructor body) and TSApp (QueryInterface, AddApplicationService); new: the
-// deleting destructor. The game's one creation site is cTSAppFW's constructor 0xc26147 (ours, hook-shaped: it builds
-// the base with appbase::cGZApp::Construct and stores the game's vtables), so in game these entries serve the
-// application object's game vtables. Framework 0xc59ff2 (a 5-byte jmp) and AsIGZSystemService 0xa28af0 (4 bytes) are
+// deleting destructor. The game's one creation site is cTSAppFW's constructor 0xc26147 (ours: its real constructor runs the
+// cGZApp base constructor), so these entries serve the game's own table words. Framework 0xc59ff2 (a 5-byte jmp) and AsIGZSystemService 0xa28af0 (4 bytes) are
 // not hooked; the thunks 0xc59fbf, 0xc5a01e, 0xc5a026, 0xc5a02e, 0xc5a036 are the compiler's in our vtables.
 using A = gz::cGZAppAdapters;
 const HookSpec kHooks[] = {

@@ -10,7 +10,7 @@
 //
 // Standalone shape (docs/standalone-shape.md): our class with the game's layout. The getter is hooked and builds our
 // object, so every slot, the constructor and the destructor are in effect through it. Slots 22 and 34-36 (lane RF, "M1a
-// part 3 result" in scenegraph.md) are ours too; only 0xae8980 remains the image's (0xae8750 and 0xae7340: lane SA, sg/cTextureManager.h). The layout is
+// part 3 result" in scenegraph.md) are ours too (0xae8750 and 0xae7340: lane SA, sg/cTextureManager.h). The layout is
 // the game's to the byte (the members are the game's own STL types: MSVC 14.40, as ours).
 //
 // Layout (0x110 bytes, vtable 0xe78514, 39 slots):
@@ -24,7 +24,9 @@
 //   +0x84 16 vertex arrays (kind 1), +0xc4 16 vertex arrays (kind 2), +0x104 / +0x108 the two index arrays
 //   +0x10c the device buffers are made, +0x10d started (slot 15 sets it; Shutdown clears it)
 #include "game/owned.h"
+#include "sg/cShader.h" // ShaderKey
 #include "gz/cAbstractBehaviorTypeST.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/StaticGetters2.h" // ServiceCell
 
@@ -37,19 +39,17 @@
 #include <unordered_set>
 #include <vector>
 
+class cIGZString;
+
 namespace nGZGraphic4 {
 class cIStaticVertexArray;
 }
 
 namespace nGZSceneGraph {
 
-// 0x98bf70 (__cdecl): lookup2's mix of three words (a, b, c), the result its c. The variant keys' hash (cMaterialManager
-// and cApplyColorScalarRadiance's slot 16 use it).
-uint32_t __cdecl MixHash3(uint32_t a, uint32_t b, uint32_t c);
-
 // What slot 33 answers for an entry index (all zero when the manager is not started or the index is -1).
 struct MaterialInfo {
-    uint32_t nameHash;  // the material's slot 19
+    const char *name;   // the material's name text (cIMaterialDefinition 19)
     void *material;     // not counted
     void *parsed;
     int32_t references;
@@ -67,7 +67,17 @@ struct MaterialRange {
 static_assert(sizeof(MaterialRange) == 12, "MaterialRange: 12 bytes");
 
 // nGZSceneGraph::cIMaterialManager (interface id 0xdbf985f7; slots 15-37 after the behaviour's; the template's deleting
-// destructor is 38). The slots of part 2 are named by slot until their work is known; their arguments are words.
+// destructor is 38). 
+// The Esper service (class 0x8d127822, iid 0xad127830) as BuildEntry tells it of a new entry's name. Only these two of
+// its slots are called here.
+// UNKNOWN: what the service does with the name; the one caller (0xacbaf0) calls slot 10 for an entry added stale
+// (flags bit 2) and slot 11 for any other, each with the name as a string.
+class cIEsperMaterialListener : public padslots::PurePadAfter<cIGZUnknown, 7> {
+public:
+    virtual void OnStaleMaterialAdded(const cIGZString *name) = 0; // 10
+    virtual void OnMaterialAdded(const cIGZString *name) = 0;      // 11
+};
+
 class cIMaterialManager : public nGZEvent::cIAbstractBehavior {
 public:
     static constexpr uint32_t kIid = 0xdbf985f7;
@@ -84,7 +94,7 @@ public:
     // 22 (0xacd2d0, __thiscall, ret 0x14): the variant of the entry at `index` for the key (made, by BuildVariant with
     // refine set, when the entry has none). With `queue` (read as a byte) the variants of the keys it implies are
     // queued as jobs for OnTick: the key with its related-format field set to each of the entry's words, and the
-    // blob-derived keys of those, plus (when the entry's byte5c is set) the flag variants made from `refA` / `refB`;
+    // light-run keys of those, plus (when the entry's deformations flag is set) the flag variants made from `refA` / `refB`;
     // only keys without a variant are queued. Returns the variant (null when none could be made; the original reads
     // an uninitialised word then).
     virtual cIGZUnknown *GetVariant(uint32_t index, const uint32_t *key, uint32_t queue, uint32_t refA, uint32_t refB) = 0;
@@ -102,7 +112,9 @@ public:
     virtual void Unregister(cIGZUnknown *object) = 0;                   // 27: out of A or B, as 26 put it
     virtual void MarkAllStale() = 0;                                    // 28: flag 4 on every entry with flag 1, Reset
     virtual void LoadStale() = 0;                                       // 29: every stale entry loaded again
-    virtual uint32_t Slot30(uint32_t a) = 0;                            // 30
+    // 30: every material of the named type (compared without case) made again (slot 24 with its name). The image's
+    // return register holds nothing a caller could use.
+    virtual void ReloadMaterialType(const char *type) = 0;
     virtual bool IsLoaded(const char *name) = 0;                        // 31: an entry and not stale
     virtual bool IsAvailable(const char *name) = 0;                     // 32: loaded, or its "_txmt" resource is there
     virtual MaterialInfo GetInfo(int32_t index) = 0;                    // 33
@@ -169,12 +181,12 @@ public:
             Assign(other.p);
             return *this;
         }
-        void Assign(T *object)
+        void Assign(T *next)
         {
             T *const old = p;
-            if (object == old) return;
-            if (object) object->AddRef();
-            p = object;
+            if (next == old) return;
+            if (next) next->AddRef();
+            p = next;
             if (old) old->Release();
         }
         // Cleared first, then released.
@@ -207,15 +219,17 @@ public:
         bool operator()(const ServiceCell &a, const ServiceCell &b) const { return a.mValue < b.mValue; }
     };
 
-    // A variant's key: three words of a vertex format.
-    struct VariantKey {
-        uint32_t w[3];
-        bool operator==(const VariantKey &o) const { return w[1] == o.w[1] && w[2] == o.w[2] && w[0] == o.w[0]; }
-    };
+    // A variant's key: the shader key, three words of a vertex format.
+    using VariantKey = ShaderKey;
     struct VariantHash {
-        size_t operator()(const VariantKey &k) const { return MixHash3(k.w[0], k.w[1], k.w[2]); }
+        // 0x98bf70 (__cdecl): lookup2's mix of three words (a, b, c), the result its c.
+        static uint32_t __cdecl Mix(uint32_t a, uint32_t b, uint32_t c);
+        size_t operator()(const VariantKey &k) const { return Mix(k.w[0], k.w[1], k.w[2]); }
     };
-    struct Blob52 {
+    // One of the parser's light records (cMaterialParser's Record34): words 1-12 are light counts per run, which
+    // AddLightRunKeys sums into the nibbles of a key's first two words (as ShaderFrame::mModulatorRange).
+    // UNKNOWN: word 0 (copied here with the rest; 0xaca6f0, the only reader, starts at word 1).
+    struct LightRunCounts {
         uint32_t w[13];
     };
     // An object an entry holds in its set at +0x3c (counted while there; the set's erase 0x16f520 releases each). Only
@@ -236,11 +250,11 @@ public:
 
     // A material entry (0x60 bytes, the value of a map node at +0x14).
     struct Entry {
-        Entry() : index(0xffffffff), flags(5), references(0), countdown(0), byte5c(0) {} // 0xac9650
-        Entry(uint32_t i, const NameCell &n) : index(i), name(n), flags(0), references(0), countdown(0), byte5c(0) {}
+        Entry() : index(0xffffffff), flags(5), references(0), countdown(0), mDeformations(0) {} // 0xac9650
+        Entry(uint32_t i, const NameCell &n) : index(i), name(n), flags(0), references(0), countdown(0), mDeformations(0) {}
         uint32_t index;                   // +0 its slot in mByIndex
         NameCell name;                     // +4
-        Ref<cIGZUnknown> material;         // +8 the definition (slot 19: its name's hash)
+        Ref<cIGZUnknown> material;         // +8 the definition (a cIMaterialDefinition)
         Ref<cIGZUnknown> parsed;           // +0xc
         uint32_t flags;                    // +0x10 bit 0 loaded, bit 1 deleted when unused, bit 2 stale
         int32_t references;                // +0x14 AddRefIndex / ReleaseIndex
@@ -248,8 +262,8 @@ public:
         std::unordered_map<VariantKey, Ref<cIGZUnknown>, VariantHash> variants; // +0x1c
         std::set<Held> keys;               // +0x3c objects held (released when dropped)
         std::vector<uint32_t> words;       // +0x44
-        std::vector<Blob52> blobs;         // +0x50
-        uint8_t byte5c;                    // +0x5c
+        std::vector<LightRunCounts> lightRuns;     // +0x50
+        uint8_t mDeformations;             // +0x5c the parser's deformations flag
     };
 
     // A variant job (0x14 bytes): the entry's name and the key to make a variant for, and a format object.
@@ -282,7 +296,7 @@ public:
     // cIGZUnknown
     bool QueryInterface(uint32_t riid, void **out) override; // 0xacc510
     // cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t a, void *data, uint32_t b) override; // 0xacba20
+    void OnEvent(uint32_t type, uint32_t a, void *data, cIGZUnknown *b) override; // 0xacba20
 
     // cIMaterialManager
     void Start() override;                                                     // 0xacbae0
@@ -300,7 +314,7 @@ public:
     void Unregister(cIGZUnknown *object) override;                             // 0xacdbc0
     void MarkAllStale() override;                                              // 0xacac60
     void LoadStale() override;                                                 // 0xacb470
-    uint32_t Slot30(uint32_t a) override;                                      // 0xaccce0 (image)
+    void ReloadMaterialType(const char *type) override;                        // 0xaccce0
     bool IsLoaded(const char *name) override;                                  // 0xacba60
     bool IsAvailable(const char *name) override;                               // 0xacc0d0
     MaterialInfo GetInfo(int32_t index) override;                              // 0xacc410
@@ -351,8 +365,8 @@ public:
 
 static_assert(sizeof(cMaterialManager::Entry) == 0x60, "Entry: 0x60 bytes");
 static_assert(offsetof(cMaterialManager::Entry, variants) == 0x1c && offsetof(cMaterialManager::Entry, keys) == 0x3c &&
-                  offsetof(cMaterialManager::Entry, words) == 0x44 && offsetof(cMaterialManager::Entry, blobs) == 0x50 &&
-                  offsetof(cMaterialManager::Entry, byte5c) == 0x5c,
+                  offsetof(cMaterialManager::Entry, words) == 0x44 && offsetof(cMaterialManager::Entry, lightRuns) == 0x50 &&
+                  offsetof(cMaterialManager::Entry, mDeformations) == 0x5c,
               "Entry layout");
 static_assert(sizeof(cMaterialManager::Job) == 0x14, "Job: 0x14 bytes");
 static_assert(sizeof(cMaterialManager) == cMaterialManager::kSize, "cMaterialManager: 0x110 bytes");

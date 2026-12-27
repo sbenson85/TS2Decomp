@@ -1,708 +1,658 @@
 #include "gz/EffectCommands.h"
 
-#include "gz/MaterialCommands.h" // ParserFace
-#include "gz/cArguments.h"
-#include "misc/UtilitiesC.h"
-#include "ts/cTSCompDescription.h"
-
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "game/owned.h"
+#include "gz/CommandParser.h"
+#include "gz/cIBaseParser.h"
+#include "ts/CountedRef.h"
+#include "ts/cTSEffectCurve.h"
+#include "ts/cTSEffectsParser.h"
 
 #include <cstring>
 #include <iterator>
-#include <new>
-#include <string.h> // _stricmp
 
 namespace cp = nGZCommandParser;
-using nGZSceneGraph::ParserFace;
+
+// The names that commands take for a value.
+TS2_OWNED_STATIC(cp::EnumTable, 10fd1e8); // decal's `texture -draw`
+TS2_OWNED_STATIC(cp::EnumTable, 10fd268); // shake's `table`
+TS2_OWNED_STATIC(cp::EnumTable, 10fd284); // water's `surface -style`
+TS2_OWNED_STATIC(cp::EnumTable, 10fd2a0); // screen's `mode`
 
 namespace {
 
-const char *Text(uint32_t rva) { return GameAddress<char>(rva); }
-// A name the game keeps in a global pointer (its value is read when the command is built).
-const char *NameAt(uint32_t rva) { return *GameAddress<const char *const>(rva); }
-
-ParserFace FaceOf(const void *face) { return ParserFace(ParserFace::Direct{}, const_cast<void *>(face)); }
-
-// ---- the children ------------------------------------------------------------------------------------------------------
-
-// A cTSEffectsCommandT child: the command base, an empty name, the game's vtable, then the name.
-cEffectsCommand *NewEffectsCommand(uint32_t vtable, uint32_t nameRva)
+cITSEffectsCollection *EffectsOf(const cTSEffectsParser *parser)
 {
-    cEffectsCommand *command = nullptr;
-    if (void *memory = ::operator new(sizeof(cEffectsCommand))) {
-        auto *base = static_cast<cp::cCommand *>(memory)->Construct();
-        command = static_cast<cEffectsCommand *>(base);
-        new (&command->mName) std::string();
-        command->mVTable = GameAddress(vtable);
-    }
-    const char *name = NameAt(nameRva);
-    command->mName.assign(name, std::strlen(name));
-    return command;
+    return static_cast<cITSEffectsCollection *>(parser->mDescriptions.Get());
 }
 
-struct NamedChild {
-    uint32_t vtable;
-    uint32_t name; // the global holding the name
-};
+// The command's one word as a number.
+float OneFloat(cp::cIBaseParser *parser, cp::cIArguments *args) { return parser->EvalFloat(args->PositionalExactly(1)[0]); }
 
-void AddChildren(cp::cBlockCommandBase *block, const NamedChild *children, size_t count)
+// color255, colour255 and alpha255 (the command as the script wrote it) take values from 0 to 255.
+bool TakesBytes(cp::cIArguments *args)
 {
-    for (size_t i = 0; i < count; ++i)
-        VirtualCall<void(__thiscall *)(void *, void *), 10>(block, NewEffectsCommand(children[i].vtable, children[i].name));
+    const std::string command(args->Argument(0));
+    return command.substr(command.size() - 3) == "255";
 }
 
-// ---- the camera description (cTSCameraDescription: ours through the hooks' adapters, lane IW) ------------------------------
-
-using CameraAdapters = cTSCompDescriptionAdapters<cTSCameraComponentDescription>;
-void ConstructDescription(void *at) { CameraAdapters::ConstructDescription(at, nullptr); }
-void DestroyDescription(void *at) { CameraAdapters::DestroyDescription(static_cast<cTSCameraDescription *>(at), nullptr); }
-void CopyDescription(void *to, const void *from)
-{
-    CameraAdapters::CopyDescription(static_cast<cTSCameraDescription *>(to), nullptr, static_cast<const cTSCameraDescription *>(from));
-}
-// The move assignment (0xbf4a50).
-void MoveDescription(void *to, void *from)
-{
-    CameraAdapters::MoveDescription(static_cast<cTSCameraDescription *>(to), nullptr, static_cast<cTSCameraDescription *>(from));
-}
-
-struct LocalDescription {
-    alignas(8) uint8_t mBytes[sizeof(CameraDescription)];
-    LocalDescription() { ConstructDescription(mBytes); }
-    ~LocalDescription() { DestroyDescription(mBytes); }
-    LocalDescription(const LocalDescription &) = delete;
-    LocalDescription &operator=(const LocalDescription &) = delete;
-};
-
-// cTSCompDescriptionBaseT<cTSCameraDescription, 8> (0xd4 bytes): its cITSComponentDescription face at +0 (slot 7 AddRef,
-// slot 8 Release), cRZRefCount at +4, the description at +0xc.
-struct CameraComponent {
-    static constexpr uint32_t kInterfaceVTable = 0xe8ecb8; // cITSComponentDescription's (set first)
-    static constexpr uint32_t kVTable = 0xe904fc;
-    static constexpr uint32_t kRefCountVTable = 0xe90524;
-
-    const void *mVTable;            // +0
-    UtilObjectA mRefCount;          // +4
-    CameraDescription mDescription; // +0xc
-};
-static_assert(offsetof(CameraComponent, mDescription) == 0xc && sizeof(CameraComponent) == 0xd4, "CameraComponent layout");
-
-// A new component: the interface's vtable, the count, the component's vtables, a description of defaults.
-CameraComponent *NewComponent()
-{
-    CameraComponent *component = nullptr;
-    if (void *memory = ::operator new(sizeof(CameraComponent))) {
-        component = static_cast<CameraComponent *>(memory);
-        component->mVTable = GameAddress(CameraComponent::kInterfaceVTable);
-        component->mRefCount.Construct();
-        component->mVTable = GameAddress(CameraComponent::kVTable);
-        component->mRefCount.mVTable = GameAddress(CameraComponent::kRefCountVTable);
-        ConstructDescription(&component->mDescription);
-    }
-    return component;
-}
-
-void Release(void *component) { VirtualCall<uint32_t(__thiscall *)(void *), 8>(component); }
-
-// A component held, released when it goes (as the original's unwinding does when what follows throws).
-template <class Component = CameraComponent> struct HeldComponent {
-    Component *mPointer = nullptr;
-    ~HeldComponent()
-    {
-        if (mPointer) Release(mPointer);
-    }
-};
-
-} // namespace
-
-// ---- the blocks ----------------------------------------------------------------------------------------------------------
-
-void cCameraEffectBlock::Begin(cp::cIArguments *args, uint32_t flags)
+// `color first ...`: the colours replaced by the command's words.
+void ParseColors(std::vector<fxdesc::Color> &colors, cp::cIBaseParser *parser, cp::cIArguments *args)
 {
     uint32_t count;
-    const char *const *argv = args->Positional(&count, 1, 3);
-    mName.assign(argv[0], std::strlen(argv[0]));
-    {
-        // The defaults: a description built and moved in (the description's move assignment, 0xbf4a50).
-        LocalDescription defaults;
-        MoveDescription(&mDescription, defaults.mBytes);
+    const char *const *const words = args->Positional(&count, 1, 0x7fffffff);
+    colors.clear();
+    for (uint32_t i = 0; i < count; ++i) {
+        float buffer[3];
+        const float *const color = parser->EvalColorRGB(buffer, words[i]);
+        colors.emplace_back(color[0], color[1], color[2]);
     }
-    mDescription.mFlags |= flags;
-    if (static_cast<int32_t>(count) > 1) {
-        if (_stricmp(argv[1], Text(0xda9e7c)) != 0) cp::ThrowFormatted(Text(0xe8f6f4), Text(0xda9e7c)); // "Expecting '%s'", ":"
-        if (static_cast<int32_t>(count) < 3) cp::ThrowFormatted(Text(0xe8f704)); // "Expecting description name"
-        if (void *manager = Parser()->mDescriptions) {
-            HeldComponent<> found;
-            const bool ok = VirtualCall<bool(__thiscall *)(void *, const char *, uint32_t, CameraComponent **), 8>(
-                manager, argv[2], CameraDescription::kComponentKind, &found.mPointer);
-            if (!ok) cp::ThrowFormatted(Text(0xe8f720), argv[2]); // "Unknown description: %s"
-            CopyDescription(&mDescription, &found.mPointer->mDescription);
+    if (TakesBytes(args)) {
+        constexpr float kScale = 1.0f / 255.0f;
+        for (fxdesc::Color &color : colors) {
+            color.r *= kScale;
+            color.g *= kScale;
+            color.b *= kScale;
         }
     }
-    FaceOf(mParser).PushOpenBlock(this);
 }
 
-void cCameraEffectCommand::Execute(cp::cIArguments *args) { Begin(args, CameraDescription::kSlave); }
-
-void cShakeEffectCommand::Execute(cp::cIArguments *args) { Begin(args, 0); }
-
-void cCameraEffectBlock::EndBlock()
+// -vary: how much a curve's value varies, 0 to 1.
+void ParseVary(float &vary, cp::cIBaseParser *parser, cp::cIArguments *args)
 {
-    if (!Parser()->mDescriptions) return;
-    CameraComponent *component = NewComponent();
-    CopyDescription(&component->mDescription, &mDescription);
-    VirtualCall<void(__thiscall *)(void *, const char *, CameraComponent *), 7>(Parser()->mDescriptions, mName.c_str(), component);
+    if (const char *const *value = args->TakeSwitchArgumentsExactly("vary", 1)) vary = cp::EvalFloatInRange(parser, value[0], 0.0f, 1.0f);
 }
 
-cCameraEffectBlock *cCameraEffectBlock::DeletingDestructor(uint32_t flags)
-{
-    mName.~basic_string();
-    DestroyDescription(&mDescription);
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cCameraEffectBlock));
-    return this;
-}
-
-void cCameraEffectCommand::SetContext(void *parser, void *stateInterface)
-{
-    SetContextAdjusted(parser, stateInterface);
-    mValue = reinterpret_cast<uint32_t>(&mDescription);
-    static constexpr NamedChild kChildren[] = {
-        {cCameraControlCommand::kVTable, 0x107e59c},  // control
-        {cCameraLifeCommand::kVTable, 0x107e5a0},     // life
-        {cCameraHeadingCommand::kVTable, 0x107e5a4},  // heading
-        {cCameraPitchCommand::kVTable, 0x107e5a8},    // pitch
-        {cCameraRollCommand::kVTable, 0x107e5ac},     // roll
-        {cCameraFOVCommand::kVTable, 0x107e5b0},      // fov
-        {cCameraNearClipCommand::kVTable, 0x107e5b4}, // nearClip
-        {cCameraFarClipCommand::kVTable, 0x107e5b8},  // farClip
-        {cCameraOrbitCommand::kVTable, 0x107e5bc},    // orbit
-    };
-    AddChildren(this, kChildren, std::size(kChildren));
-}
-
-void cShakeEffectCommand::SetContext(void *parser, void *stateInterface)
-{
-    SetContextAdjusted(parser, stateInterface);
-    mValue = reinterpret_cast<uint32_t>(&mDescription);
-    static constexpr NamedChild kChildren[] = {
-        {cShakeLengthCommand::kVTable, 0x107e5c4},    // length
-        {cShakeAmplitudeCommand::kVTable, 0x107e5c8}, // amplitude
-        {cShakeFrequencyCommand::kVTable, 0x107e5cc}, // frequency
-        {cShakeAspectCommand::kVTable, 0x107e5d0},    // shakeAspect
-        {cShakeBaseTableCommand::kVTable, 0x107e5d4}, // table
-    };
-    AddChildren(this, kChildren, std::size(kChildren));
-}
-
-namespace {
-// A block as the registration builds it: the block base, the block's vtable, a description of defaults, an empty name,
-// then (outside the construction) its command name.
-cCameraEffectBlock *NewBlock(uint32_t vtable, uint32_t nameRva)
-{
-    cCameraEffectBlock *block = nullptr;
-    if (void *memory = ::operator new(sizeof(cCameraEffectBlock))) {
-        block = static_cast<cCameraEffectBlock *>(static_cast<cp::cBlockCommandBase *>(memory)->Construct());
-        block->mVTable = GameAddress(vtable);
-        ConstructDescription(&block->mDescription);
-        new (&block->mName) std::string();
-    }
-    block->mCommandName = NameAt(nameRva);
-    return block;
-}
 } // namespace
 
-void RegisterCameraEffectBlocks(void *parser)
+// ==== the bases =============================================================================================================
+
+bool FindBaseDescription(const cTSEffectsParser *parser, const char *const *words, uint32_t count, int32_t componentType,
+                         fx::CountedRef<cITSComponentDescription> &base)
 {
-    VirtualCall<void(__thiscall *)(void *, void *), 4>(parser, NewBlock(cShakeEffectCommand::kVTable, 0x107e5c0));  // "shake"
-    VirtualCall<void(__thiscall *)(void *, void *), 4>(parser, NewBlock(cCameraEffectCommand::kVTable, 0x107e598)); // "camera"
+    if (static_cast<int32_t>(count) < 2) return false;
+
+    if (std::strcmp(words[1], ":") != 0) throw cp::cError("Expecting '%s'", ":");
+    if (count < 3) throw cp::cError("Expecting description name");
+    cITSEffectsCollection *const effects = EffectsOf(parser);
+    if (!effects) return false;
+    if (!effects->GetDescription(words[2], componentType, base.Address())) throw cp::cError("Unknown description: %s", words[2]);
+    return true;
 }
 
-// ---- the blocks' commands -------------------------------------------------------------------------------------------------
-
-namespace {
-using CurveParseFn = void(__cdecl *)(void *, cp::cIArguments *, void *, uint32_t);
-// A curve from the command's arguments (the game's curve parse: curve, arguments, face, 0).
-void ParseCurve(const cCameraCommand *command, EffectCurve &curve, cp::cIArguments *args)
+template <class Component> cTSEffectsParser *cTSEffectsBlockCommandT<Component>::Parser() const
 {
-    OriginalFunction<CurveParseFn, 0xbd1a50>()(&curve, args, command->mParser, 0);
+    return static_cast<cTSEffectsParser *>(mState);
 }
-// The one positional argument as a float (the face's slot 31).
-float OneFloat(const cCameraCommand *command, cp::cIArguments *args)
-{
-    const char *const *argv = args->PositionalExactly(1);
-    return FaceOf(command->mParser).EvalFloat(argv[0]);
-}
-} // namespace
 
-void ParseCameraControl(cp::cIArguments *args, void *face, CameraDescription *d)
+template <class Component> void cTSEffectsBlockCommandT<Component>::SetContext(cp::cIBaseParser *parser, void *state)
 {
-    using D = CameraDescription;
-    if (args->TakeSwitch(Text(0xe90680))) d->mFlags |= D::kSlave;               // "slave"
-    if (args->TakeSwitch(Text(0xe90688))) d->mFlags |= D::kSuspendController;  // "suspendController"
-    if (args->TakeSwitch(Text(0xe9069c))) d->mFlags |= D::kNoRestoreController; // "noRestoreController"
-    if (args->TakeSwitch(Text(0xe906b0))) d->mFlags |= D::kMoveCamera;         // "moveCamera"
-    if (args->TakeSwitch(Text(0xe906bc))) d->mFlags |= D::kOrientCamera;       // "orientCamera"
-    if (args->TakeSwitch(Text(0xe906cc))) d->mFlags |= D::kOrientCameraZPole;  // "orientCameraZPole"
-    if (args->TakeSwitch(Text(0xe906e0))) d->mFlags |= D::kMoveController;     // "moveController"
-    if (args->TakeSwitch(Text(0xe906f0))) d->mFlags |= D::kOrientController;   // "orientController"
-    ParserFace f = FaceOf(face);
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe90704), 1)) // "attachRadius"
-        d->mAttachRadius = f.EvalFloat(a[0]);
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe853e4), 1)) { // "zoom"
-        d->mZoom = static_cast<uint8_t>(f.EvalInt(a[0]));
-        d->mFlags |= D::kZoom;
+    cBlockCommandT::SetContext(parser, state);
+    mValue = &mDescription;
+}
+
+template <class Component>
+const char *const *cTSEffectsBlockCommandT<Component>::TakeName(cp::cIArguments *args, uint32_t *count)
+{
+    const char *const *const words = args->Positional(count, 1, 3);
+    mName = words[0];
+    return words;
+}
+
+template <class Component> void cTSEffectsBlockCommandT<Component>::TakeBase(const char *const *words, uint32_t count)
+{
+    fx::CountedRef<cITSComponentDescription> base;
+    if (FindBaseDescription(Parser(), words, count, Component::kComponentType, base))
+        mDescription = static_cast<const Component *>(base.Get())->mDescription;
+}
+
+template <class Component> void cTSEffectsBlockCommandT<Component>::Begin(cp::cIArguments *args, uint32_t flags)
+{
+    uint32_t count;
+    const char *const *const words = TakeName(args, &count);
+    mDescription = Description();
+    mDescription.mFlags |= flags;
+    TakeBase(words, count);
+}
+
+template <class Component> void cTSEffectsBlockCommandT<Component>::BeginKeepingValues(cp::cIArguments *args)
+{
+    uint32_t count;
+    const char *const *const words = TakeName(args, &count);
+    TakeBase(words, count);
+}
+
+template <class Component> void cTSEffectsBlockCommandT<Component>::EndBlock()
+{
+    if (!Parser()->mDescriptions.Get()) return;
+    auto *const component = new Component;
+    component->mDescription = mDescription;
+    EffectsOf(Parser())->AddDescription(mName.c_str(), component);
+}
+
+cTSEffectsParser *cTSEffectsGroupCommand::Parser() const { return static_cast<cTSEffectsParser *>(mState); }
+
+void cTSEffectsGroupCommand::AddNamedEffect(cp::cIArguments *args, int32_t componentType)
+{
+    Parser()->AddGroupEffect(args, args->PositionalExactly(1)[0], componentType, false);
+}
+
+// ==== camera and shake ======================================================================================================
+
+void __cdecl RegisterCameraEffectBlocks(cp::cIBaseParser *parser)
+{
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cShakeEffectCommand));
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cCameraEffectCommand));
+}
+
+void __cdecl RegisterCameraGroupCommands(cp::cIBlockCommand *block)
+{
+    block->AddCommand(new cGroupShakeCommand("shakeEffect"));
+    block->AddCommand(new cGroupCameraCommand("cameraEffect"));
+}
+
+void cCameraEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
+{
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cCameraControlCommand("control"));
+    AddCommand(new cCameraLifeCommand("life"));
+    AddCommand(new cCameraHeadingCommand("heading"));
+    AddCommand(new cCameraPitchCommand("pitch"));
+    AddCommand(new cCameraRollCommand("roll"));
+    AddCommand(new cCameraFOVCommand("fov"));
+    AddCommand(new cCameraNearClipCommand("nearClip"));
+    AddCommand(new cCameraFarClipCommand("farClip"));
+    AddCommand(new cCameraOrbitCommand("orbit"));
+}
+
+void cCameraEffectCommand::Execute(cp::cIArguments *args)
+{
+    Begin(args, CameraFlags::kSlave);
+    mParser->PushOpenBlock(this);
+}
+
+void cShakeEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
+{
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cShakeLengthCommand("length"));
+    AddCommand(new cShakeAmplitudeCommand("amplitude"));
+    AddCommand(new cShakeFrequencyCommand("frequency"));
+    AddCommand(new cShakeAspectCommand("shakeAspect"));
+    AddCommand(new cShakeBaseTableCommand("table"));
+}
+
+void cShakeEffectCommand::Execute(cp::cIArguments *args)
+{
+    Begin(args);
+    mParser->PushOpenBlock(this);
+}
+
+void __cdecl ParseCameraControl(cp::cIArguments *args, cp::cIBaseParser *parser, cTSCameraDescription *description)
+{
+    uint32_t &flags = description->mFlags;
+    if (args->TakeSwitch("slave")) flags |= CameraFlags::kSlave;
+    if (args->TakeSwitch("suspendController")) flags |= CameraFlags::kSuspendController;
+    if (args->TakeSwitch("noRestoreController")) flags |= CameraFlags::kNoRestoreController;
+    if (args->TakeSwitch("moveCamera")) flags |= CameraFlags::kMoveCamera;
+    if (args->TakeSwitch("orientCamera")) flags |= CameraFlags::kOrientCamera;
+    if (args->TakeSwitch("orientCameraZPole")) flags |= CameraFlags::kOrientCameraZPole;
+    if (args->TakeSwitch("moveController")) flags |= CameraFlags::kMoveController;
+    if (args->TakeSwitch("orientController")) flags |= CameraFlags::kOrientController;
+    if (const char *const *radius = args->TakeSwitchArgumentsExactly("attachRadius", 1))
+        description->mAttachRadius = parser->EvalFloat(radius[0]);
+    if (const char *const *zoom = args->TakeSwitchArgumentsExactly("zoom", 1)) {
+        description->mZoom = static_cast<uint8_t>(parser->EvalInt(zoom[0]));
+        flags |= CameraFlags::kZoom;
     }
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe8eabc), 1)) { // "rotate"
-        d->mRotate = static_cast<uint8_t>(f.EvalInt(a[0]));
-        d->mFlags |= D::kRotate;
+    if (const char *const *rotate = args->TakeSwitchArgumentsExactly("rotate", 1)) {
+        description->mRotate = static_cast<uint8_t>(parser->EvalInt(rotate[0]));
+        flags |= CameraFlags::kRotate;
     }
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe79440), 1)) { // "select"
-        d->mFlags |= D::kSelect;
-        d->mSelect.assign(a[0], std::strlen(a[0]));
+    if (const char *const *select = args->TakeSwitchArgumentsExactly("select", 1)) {
+        flags |= CameraFlags::kSelect;
+        description->mSelect = select[0];
     }
-    if (args->TakeSwitch(Text(0xde1064))) d->mFlags |= D::kSnapshot;     // "snapshot"
-    if (args->TakeSwitch(Text(0xe90714))) d->mFlags |= D::kPostSnapshot; // "postSnapshot"
-    if (args->TakeSwitch(Text(0xe90438))) d->mFlags |= D::kNoStop;       // "noStop"
+    if (args->TakeSwitch("snapshot")) flags |= CameraFlags::kSnapshot;
+    if (args->TakeSwitch("postSnapshot")) flags |= CameraFlags::kPostSnapshot;
+    if (args->TakeSwitch("noStop")) flags |= CameraFlags::kNoStop;
 }
 
 void cCameraControlCommand::Execute(cp::cIArguments *args)
 {
     args->PositionalExactly(0);
-    // The slave bits cleared first (control's switches set them again).
-    Description().mFlags &= ~CameraDescription::kMoveCamera;
-    Description().mFlags &= ~CameraDescription::kOrientCamera;
-    ParseCameraControl(args, mParser, &Description());
+    mDescription->mFlags &= ~CameraFlags::kSlave; // the block's default; the switches may set it again
+    ParseCameraControl(args, mParser, mDescription);
 }
 
-void cCameraLifeCommand::Execute(cp::cIArguments *args) { Description().mLife = OneFloat(this, args); }
+void cCameraLifeCommand::Execute(cp::cIArguments *args) { mDescription->mLife = OneFloat(mParser, args); }
 
 void cCameraHeadingCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mHeading, args);
-    Description().mFlags |= CameraDescription::kRotation;
+    ParseEffectCurve(&mDescription->mHeading, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kRotation;
 }
 
 void cCameraPitchCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mPitch, args);
-    Description().mFlags |= CameraDescription::kRotation;
+    ParseEffectCurve(&mDescription->mPitch, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kRotation;
 }
 
 void cCameraRollCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mRoll, args);
-    Description().mFlags |= CameraDescription::kRotation;
+    ParseEffectCurve(&mDescription->mRoll, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kRotation;
 }
 
 void cCameraFOVCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mFov, args);
-    Description().mFlags |= CameraDescription::kLens;
+    ParseEffectCurve(&mDescription->mFov, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kLens;
 }
 
 void cCameraNearClipCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mNearClip, args);
-    Description().mFlags |= CameraDescription::kLens;
+    ParseEffectCurve(&mDescription->mNearClip, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kLens;
 }
 
 void cCameraFarClipCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mFarClip, args);
-    Description().mFlags |= CameraDescription::kLens;
+    ParseEffectCurve(&mDescription->mFarClip, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kLens;
 }
 
 void cCameraOrbitCommand::Execute(cp::cIArguments *args)
 {
-    ParseCurve(this, Description().mOrbit, args);
-    Description().mFlags |= CameraDescription::kOrbit;
+    ParseEffectCurve(&mDescription->mOrbit, args, mParser, 0);
+    mDescription->mFlags |= CameraFlags::kOrbit;
 }
 
 void cShakeLengthCommand::Execute(cp::cIArguments *args)
 {
-    CameraDescription &d = Description();
-    d.mLife = OneFloat(this, args);
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe90564), 1)) // "fade"
-        d.mFade = FaceOf(mParser).EvalFloat(a[0]);
-    if (d.mFade > d.mLife) d.mFade = d.mLife; // the fade is at most the length
+    cTSCameraDescription &shake = *mDescription;
+    shake.mLife = OneFloat(mParser, args);
+    if (const char *const *fade = args->TakeSwitchArgumentsExactly("fade", 1)) shake.mFade = mParser->EvalFloat(fade[0]);
+    if (shake.mFade > shake.mLife) shake.mFade = shake.mLife; // the fade is at most the length
 }
 
-void cShakeAmplitudeCommand::Execute(cp::cIArguments *args) { ParseCurve(this, Description().mAmplitude, args); }
+void cShakeAmplitudeCommand::Execute(cp::cIArguments *args) { ParseEffectCurve(&mDescription->mAmplitude, args, mParser, 0); }
 
-void cShakeFrequencyCommand::Execute(cp::cIArguments *args) { ParseCurve(this, Description().mFrequency, args); }
+void cShakeFrequencyCommand::Execute(cp::cIArguments *args) { ParseEffectCurve(&mDescription->mFrequency, args, mParser, 0); }
 
-void cShakeAspectCommand::Execute(cp::cIArguments *args) { Description().mShakeAspect = OneFloat(this, args); }
+void cShakeAspectCommand::Execute(cp::cIArguments *args) { mDescription->mShakeAspect = OneFloat(mParser, args); }
 
 void cShakeBaseTableCommand::Execute(cp::cIArguments *args)
 {
-    const char *const *argv = args->PositionalExactly(1);
-    Description().mTable = GameAddress<const cp::EnumTable>(0x10fd268)->Lookup(argv[0]);
+    mDescription->mTable = ts2_rva_10fd268.Lookup(args->PositionalExactly(1)[0]);
 }
 
-// ---- the group commands ---------------------------------------------------------------------------------------------------
-
-namespace {
-// The parser's group handling (thiscall on the parser state: args, name, kind, 0).
-void AddGroupEffect(void *parser, cp::cIArguments *args, const char *name, uint32_t kind)
-{
-    OriginalFunction<void(__thiscall *)(void *, cp::cIArguments *, const char *, uint32_t, uint32_t), 0xbcd940>()(
-        parser, args, name, kind, 0);
-}
-} // namespace
-
-void cGroupShakeCommand::Execute(cp::cIArguments *args)
-{
-    const char *const *argv = args->PositionalExactly(1);
-    AddGroupEffect(mState, args, argv[0], CameraDescription::kComponentKind);
-}
+void cGroupShakeCommand::Execute(cp::cIArguments *args) { AddNamedEffect(args, cTSCameraComponentDescription::kComponentType); }
 
 void cGroupCameraCommand::Execute(cp::cIArguments *args)
 {
     uint32_t count;
-    const char *const *argv = args->Positional(&count, 0, 1);
+    const char *const *const words = args->Positional(&count, 0, 1);
     if (static_cast<int32_t>(count) > 0) {
-        AddGroupEffect(mState, args, argv[0], CameraDescription::kComponentKind);
+        Parser()->AddGroupEffect(args, words[0], cTSCameraComponentDescription::kComponentType, false);
         return;
     }
-    // No name: a description of its own (held while it is filled and handed on).
-    HeldComponent<> held;
-    held.mPointer = NewComponent();
-    if (held.mPointer) VirtualCall<uint32_t(__thiscall *)(void *), 7>(held.mPointer); // AddRef
-    ParseCameraControl(args, mParser, &held.mPointer->mDescription);
-    held.mPointer->mDescription.mFlags |= CameraDescription::kNoStop;
-    OriginalFunction<void(__thiscall *)(void *, cp::cIArguments *, void *, uint32_t), 0xbcd810>()(mState, args, held.mPointer, 1);
+    const fx::CountedRef<cTSCameraComponentDescription> component(new cTSCameraComponentDescription);
+    ParseCameraControl(args, mParser, &component->mDescription);
+    component->mDescription.mFlags |= CameraFlags::kNoStop;
+    Parser()->AddGroupObject(args, component.Get(), true);
 }
 
-void RegisterCameraGroupCommands(cp::cBlockCommandBase *block)
+// ==== water =================================================================================================================
+
+void __cdecl RegisterWaterEffectBlock(cp::cIBaseParser *parser)
 {
-    static constexpr NamedChild kChildren[] = {
-        {cGroupShakeCommand::kVTable, 0x107e594},  // shakeEffect
-        {cGroupCameraCommand::kVTable, 0x107e50c}, // cameraEffect
-    };
-    AddChildren(block, kChildren, std::size(kChildren));
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cWaterEffectCommand));
 }
 
-// ==== water ===================================================================================================================
+void __cdecl RegisterWaterGroupCommand(cp::cIBlockCommand *block) { block->AddCommand(new cGroupWaterCommand("waterEffect")); }
 
-namespace {
-// cTSCompDescriptionBaseT<cTSWaterDescription, 0xc> (0x34 bytes), built by the game's constructor 0xbf66f0 (it returns
-// the object): the description at +0xc.
-struct WaterComponent {
-    const void *mVTable;           // +0
-    UtilObjectA mRefCount;         // +4
-    WaterDescription mDescription; // +0xc
-};
-static_assert(offsetof(WaterComponent, mDescription) == 0xc && sizeof(WaterComponent) == 0x34, "WaterComponent layout");
-} // namespace
-
-void cWaterEffectCommand::SetContext(void *parser, void *stateInterface)
+void cWaterEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
 {
-    SetContextAdjusted(parser, stateInterface);
-    mValue = reinterpret_cast<uint32_t>(&mDescription);
-    static constexpr NamedChild kChildren[] = {
-        {cWaterDropCommand::kVTable, 0x107e6a0},    // drop
-        {cWaterDropCommand::kVTable, 0x107e69c},    // control
-        {cWaterSurfaceCommand::kVTable, 0x107e6a4}, // surface
-    };
-    AddChildren(this, kChildren, std::size(kChildren));
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cWaterDropCommand("drop"));
+    AddCommand(new cWaterDropCommand("control"));
+    AddCommand(new cWaterSurfaceCommand("surface"));
 }
 
 void cWaterEffectCommand::Execute(cp::cIArguments *args)
 {
-    uint32_t count;
-    const char *const *argv = args->Positional(&count, 1, 3);
-    mName.assign(argv[0], std::strlen(argv[0]));
-    mDescription.SetDefaults();
-    if (static_cast<int32_t>(count) > 1) {
-        if (_stricmp(argv[1], Text(0xda9e7c)) != 0) cp::ThrowFormatted(Text(0xe8f6f4), Text(0xda9e7c)); // "Expecting '%s'", ":"
-        if (static_cast<int32_t>(count) < 3) cp::ThrowFormatted(Text(0xe8f704)); // "Expecting description name"
-        if (void *manager = Parser()->mDescriptions) {
-            HeldComponent<WaterComponent> found;
-            const bool ok = VirtualCall<bool(__thiscall *)(void *, const char *, uint32_t, WaterComponent **), 8>(
-                manager, argv[2], WaterDescription::kComponentKind, &found.mPointer);
-            if (!ok) cp::ThrowFormatted(Text(0xe8f720), argv[2]); // "Unknown description: %s"
-            mDescription = found.mPointer->mDescription;
-        }
-    }
-    FaceOf(mParser).PushOpenBlock(this);
-}
-
-void cWaterEffectCommand::EndBlock()
-{
-    if (!Parser()->mDescriptions) return;
-    WaterComponent *component = nullptr;
-    if (void *memory = ::operator new(sizeof(WaterComponent)))
-        component = reinterpret_cast<WaterComponent *>(
-            cTSCompDescriptionAdapters<cTSWaterComponentDescription>::Construct(memory, nullptr)); // 0xbf66f0, ours (lane IT)
-    component->mDescription = mDescription;
-    VirtualCall<void(__thiscall *)(void *, const char *, WaterComponent *), 7>(Parser()->mDescriptions, mName.c_str(), component);
-}
-
-cWaterEffectCommand *cWaterEffectCommand::DeletingDestructor(uint32_t flags)
-{
-    mName.~basic_string();
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cWaterEffectCommand));
-    return this;
-}
-
-void RegisterWaterEffectBlock(void *parser)
-{
-    cWaterEffectCommand *block = nullptr;
-    if (void *memory = ::operator new(sizeof(cWaterEffectCommand))) {
-        block = static_cast<cWaterEffectCommand *>(static_cast<cp::cBlockCommandBase *>(memory)->Construct());
-        block->mVTable = GameAddress(cWaterEffectCommand::kVTable);
-        block->mDescription.SetDefaults();
-        new (&block->mName) std::string();
-    }
-    block->mCommandName = NameAt(0x107e6a8); // "water"
-    VirtualCall<void(__thiscall *)(void *, void *), 4>(parser, block);
+    Begin(args);
+    mParser->PushOpenBlock(this);
 }
 
 void cWaterDropCommand::Execute(cp::cIArguments *args)
 {
     args->PositionalExactly(0);
-    WaterDescription &d = Description();
-    ParserFace face = FaceOf(mParser);
     // ORIGINAL-BUG: both switches are read without testing that they were given; without one, the original reads
     // through null.
-    d.mDropSize = face.EvalFloat(args->TakeSwitchArgumentsExactly(Text(0xdbbf88), 1)[0]);  // "size"
-    d.mDropDepth = face.EvalFloat(args->TakeSwitchArgumentsExactly(Text(0xe909b8), 1)[0]); // "depth"
+    mDescription->mSplashSize = mParser->EvalFloat(args->TakeSwitchArgumentsExactly("size", 1)[0]);
+    mDescription->mSplashStrength = mParser->EvalFloat(args->TakeSwitchArgumentsExactly("depth", 1)[0]);
 }
 
 void cWaterSurfaceCommand::Execute(cp::cIArguments *args)
 {
-    const char *const *argv = args->PositionalExactly(2);
-    WaterDescription &d = Description();
-    d.mFlags |= WaterDescription::kSurface;
-    ParserFace face = FaceOf(mParser);
-    d.mSurface.mValues[0] = static_cast<uint8_t>(face.EvalUint(argv[0]));
-    d.mSurface.mValues[1] = static_cast<uint8_t>(face.EvalUint(argv[1]));
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe483b8), 1)) // "style"
-        d.mSurface.mStyle = static_cast<uint16_t>(GameAddress<const cp::EnumTable>(0x10fd284)->Lookup(a[0]));
-    else
-        d.mSurface.mStyle = 2;
-    struct Switch {
-        uint32_t name;
-        float WaterDescription::*field;
-    };
-    static constexpr Switch kFloats[] = {
-        {0xe49160, &WaterDescription::mSpeed},        // "speed"
-        {0xe8fff8, &WaterDescription::mDamp},         // "damp"
-        {0xe909ec, &WaterDescription::mLargeWave},    // "largeWave"
-        {0xe909f8, &WaterDescription::mStopResidual}, // "stopResidual"
-        {0xe90a08, &WaterDescription::mDropScale},    // "dropScale"
-    };
-    for (const Switch &s : kFloats)
-        if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(s.name), 1)) d.*s.field = face.EvalFloat(a[0]);
+    constexpr int16_t kNormalStyle = 2;
+    // The switches of cTSWaterDescription::mParams.
+    static constexpr const char *kParams[] = {"speed", "damp", "largeWave", "stopResidual", "dropScale"};
+
+    const char *const *const words = args->PositionalExactly(2);
+    mDescription->mFlags |= WaterFlags::kSurface;
+    mDescription->mCols = static_cast<uint8_t>(mParser->EvalUint(words[0]));
+    mDescription->mRows = static_cast<uint8_t>(mParser->EvalUint(words[1]));
+    const char *const *const style = args->TakeSwitchArgumentsExactly("style", 1);
+    mDescription->mMode = style ? static_cast<int16_t>(ts2_rva_10fd284.Lookup(style[0])) : kNormalStyle;
+    for (size_t i = 0; i < std::size(kParams); ++i)
+        if (const char *const *value = args->TakeSwitchArgumentsExactly(kParams[i], 1))
+            mDescription->mParams[i] = mParser->EvalFloat(value[0]);
 }
 
-void cGroupWaterCommand::Execute(cp::cIArguments *args)
+void cGroupWaterCommand::Execute(cp::cIArguments *args) { AddNamedEffect(args, cTSWaterComponentDescription::kComponentType); }
+
+// ==== screen ================================================================================================================
+
+void __cdecl RegisterScreenEffectBlock(cp::cIBaseParser *parser)
 {
-    const char *const *argv = args->PositionalExactly(1);
-    AddGroupEffect(mState, args, argv[0], WaterDescription::kComponentKind);
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cScreenEffectCommand));
 }
 
-void RegisterWaterGroupCommand(cp::cBlockCommandBase *block)
+void __cdecl RegisterScreenGroupCommand(cp::cIBlockCommand *block) { block->AddCommand(new cGroupScreenCommand("screenEffect")); }
+
+void cScreenEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
 {
-    static constexpr NamedChild kChildren[] = {{cGroupWaterCommand::kVTable, 0x107e614}}; // waterEffect
-    AddChildren(block, kChildren, std::size(kChildren));
-}
-
-// ==== screen ==================================================================================================================
-
-namespace {
-// cTSScreenDescription's constructor, destructor and copy assignment (0xbf7280 / 0xbf7320 / 0xbf73c0): ours, through
-// the hooks' adapters (lane IW).
-using ScreenAdapters = cTSCompDescriptionAdapters<cTSScreenComponentDescription>;
-void ConstructScreenDescription(void *at) { ScreenAdapters::ConstructDescription(at, nullptr); }
-void DestroyScreenDescription(void *at) { ScreenAdapters::DestroyDescription(static_cast<cTSScreenDescription *>(at), nullptr); }
-void CopyScreenDescription(void *to, const void *from)
-{
-    ScreenAdapters::CopyDescription(static_cast<cTSScreenDescription *>(to), nullptr, static_cast<const cTSScreenDescription *>(from));
-}
-
-struct LocalScreenDescription {
-    alignas(8) uint8_t mBytes[sizeof(ScreenDescription)];
-    LocalScreenDescription() { ConstructScreenDescription(mBytes); }
-    ~LocalScreenDescription() { DestroyScreenDescription(mBytes); }
-    ScreenDescription &Get() { return *reinterpret_cast<ScreenDescription *>(mBytes); }
-    LocalScreenDescription(const LocalScreenDescription &) = delete;
-    LocalScreenDescription &operator=(const LocalScreenDescription &) = delete;
-};
-
-// cTSCompDescriptionBaseT<cTSScreenDescription, 0xb> (0x54 bytes): the description at +0xc.
-struct ScreenComponent {
-    static constexpr uint32_t kInterfaceVTable = 0xe8ecb8;
-    static constexpr uint32_t kVTable = 0xe90b14;
-    static constexpr uint32_t kRefCountVTable = 0xe90b3c;
-
-    const void *mVTable;            // +0
-    UtilObjectA mRefCount;          // +4
-    ScreenDescription mDescription; // +0xc
-};
-static_assert(offsetof(ScreenComponent, mDescription) == 0xc && sizeof(ScreenComponent) == 0x54, "ScreenComponent layout");
-} // namespace
-
-void cScreenEffectCommand::SetContext(void *parser, void *stateInterface)
-{
-    SetContextAdjusted(parser, stateInterface);
-    mValue = reinterpret_cast<uint32_t>(&mDescription);
-    static constexpr NamedChild kChildren[] = {
-        {cScreenModeCommand::kVTable, 0x107e740},     // mode
-        {cScreenStrengthCommand::kVTable, 0x107e748}, // strength
-        {cScreenLengthCommand::kVTable, 0x107e744},   // length
-        {cScreenColorCommand::kVTable, 0x107e74c},    // color
-        {cScreenColorCommand::kVTable, 0x107e754},    // color255
-        {cScreenColorCommand::kVTable, 0x107e750},    // colour
-        {cScreenColorCommand::kVTable, 0x107e758},    // colour255
-        {cScreenTextureCommand::kVTable, 0x107e75c},  // texture
-    };
-    AddChildren(this, kChildren, std::size(kChildren));
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cScreenModeCommand("mode"));
+    AddCommand(new cScreenStrengthCommand("strength"));
+    AddCommand(new cScreenLengthCommand("length"));
+    AddCommand(new cScreenColorCommand("color"));
+    AddCommand(new cScreenColorCommand("color255"));
+    AddCommand(new cScreenColorCommand("colour"));
+    AddCommand(new cScreenColorCommand("colour255"));
+    AddCommand(new cScreenTextureCommand("texture"));
 }
 
 void cScreenEffectCommand::Execute(cp::cIArguments *args)
 {
-    uint32_t count;
-    const char *const *argv = args->Positional(&count, 1, 3);
-    mName.assign(argv[0], std::strlen(argv[0]));
-    {
-        // The defaults: a description built and moved in member by member (the containers taken), then destroyed.
-        LocalScreenDescription defaults;
-        ScreenDescription &from = defaults.Get();
-        ScreenDescription &d = mDescription;
-        d.mTypeId = from.mTypeId;
-        d.mMode = from.mMode;
-        d.mFlags = from.mFlags;
-        d.mColors = std::move(from.mColors);
-        d.mStrength.mHead = from.mStrength.mHead;
-        d.mStrength.mValues = std::move(from.mStrength.mValues);
-        d.mLength = from.mLength;
-        d.mDelay = from.mDelay;
-        d.mTexture = std::move(from.mTexture);
-    }
-    if (static_cast<int32_t>(count) > 1) {
-        // Case-sensitive here (the other blocks compare without case).
-        if (std::strcmp(argv[1], Text(0xda9e7c)) != 0) cp::ThrowFormatted(Text(0xe8f6f4), Text(0xda9e7c)); // "Expecting '%s'", ":"
-        if (static_cast<int32_t>(count) < 3) cp::ThrowFormatted(Text(0xe8f704)); // "Expecting description name"
-        if (void *manager = Parser()->mDescriptions) {
-            HeldComponent<ScreenComponent> found;
-            const bool ok = VirtualCall<bool(__thiscall *)(void *, const char *, uint32_t, ScreenComponent **), 8>(
-                manager, argv[2], ScreenDescription::kComponentKind, &found.mPointer);
-            if (!ok) cp::ThrowFormatted(Text(0xe8f720), argv[2]); // "Unknown description: %s"
-            CopyScreenDescription(&mDescription, &found.mPointer->mDescription);
-        }
-    }
-    ParserFace(mState).PushOpenBlock(this);
+    Begin(args);
+    Parser()->PushOpenBlock(this);
 }
 
 void cScreenEffectCommand::EndBlock()
 {
-    // A screen without colours is white.
-    if (mDescription.mColors.empty()) mDescription.mColors.push_back({1.0f, 1.0f, 1.0f});
-    if (Parser()->mDescriptions) {
-        ScreenComponent *component = nullptr;
-        if (void *memory = ::operator new(sizeof(ScreenComponent))) {
-            component = static_cast<ScreenComponent *>(memory);
-            component->mVTable = GameAddress(ScreenComponent::kInterfaceVTable);
-            component->mRefCount.Construct();
-            component->mVTable = GameAddress(ScreenComponent::kVTable);
-            component->mRefCount.mVTable = GameAddress(ScreenComponent::kRefCountVTable);
-            ConstructScreenDescription(&component->mDescription);
-        }
-        CopyScreenDescription(&component->mDescription, &mDescription);
-        VirtualCall<void(__thiscall *)(void *, const char *, ScreenComponent *), 7>(Parser()->mDescriptions, mName.c_str(),
-                                                                                      component);
-    }
-    mName.assign(Text(0xd9b9d0), 0);
-}
-
-cScreenEffectCommand *cScreenEffectCommand::DeletingDestructor(uint32_t flags)
-{
-    mName.~basic_string();
-    DestroyScreenDescription(&mDescription);
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cScreenEffectCommand));
-    return this;
-}
-
-void RegisterScreenEffectBlock(void *parser)
-{
-    cScreenEffectCommand *block = nullptr;
-    if (void *memory = ::operator new(sizeof(cScreenEffectCommand))) {
-        block = static_cast<cScreenEffectCommand *>(static_cast<cp::cBlockCommandBase *>(memory)->Construct());
-        block->mVTable = GameAddress(cScreenEffectCommand::kVTable);
-        ConstructScreenDescription(&block->mDescription);
-        new (&block->mName) std::string();
-    }
-    block->mCommandName = NameAt(0x107e73c); // "screen"
-    VirtualCall<void(__thiscall *)(void *, void *), 4>(parser, block);
+    if (mDescription.mColors.empty()) mDescription.mColors.emplace_back(1.0f, 1.0f, 1.0f);
+    cTSEffectsBlockCommandT::EndBlock();
+    mName.clear();
 }
 
 void cScreenModeCommand::Execute(cp::cIArguments *args)
 {
-    const char *const *argv = args->PositionalExactly(1);
-    Description().mMode = GameAddress<const cp::EnumTable>(0x10fd2a0)->Lookup(argv[0]);
+    mDescription->mMode = ts2_rva_10fd2a0.Lookup(args->PositionalExactly(1)[0]);
 }
 
-void cScreenStrengthCommand::Execute(cp::cIArguments *args)
-{
-    OriginalFunction<CurveParseFn, 0xbd1a50>()(&Description().mStrength, args, mParser, 0);
-}
+void cScreenStrengthCommand::Execute(cp::cIArguments *args) { ParseEffectCurve(&mDescription->mStrength, args, mParser, 0); }
 
 void cScreenLengthCommand::Execute(cp::cIArguments *args)
 {
-    const char *const *argv = args->PositionalExactly(1);
-    ParserFace face = FaceOf(mParser);
-    ScreenDescription &d = Description();
-    d.mLength = face.EvalFloat(argv[0]);
-    if (const char *const *a = args->TakeSwitchArgumentsExactly(Text(0xe8ed58), 1)) d.mDelay = face.EvalFloat(a[0]); // "delay"
-    if (args->TakeSwitch(Text(0xe8ed1c))) d.mFlags |= ScreenDescription::kLoop;    // "loop"
-    if (args->TakeSwitch(Text(0xe8ed2c))) d.mFlags |= ScreenDescription::kSustain; // "sustain"
+    mDescription->mLength = OneFloat(mParser, args);
+    if (const char *const *delay = args->TakeSwitchArgumentsExactly("delay", 1)) mDescription->mDelay = mParser->EvalFloat(delay[0]);
+    if (args->TakeSwitch("loop")) mDescription->mFlags |= ScreenFlags::kLoop;
+    if (args->TakeSwitch("sustain")) mDescription->mFlags |= ScreenFlags::kSustain;
 }
 
-void cScreenColorCommand::Execute(cp::cIArguments *args)
+void cScreenColorCommand::Execute(cp::cIArguments *args) { ParseColors(mDescription->mColors, mParser, args); }
+
+void cScreenTextureCommand::Execute(cp::cIArguments *args) { mDescription->mTexture = args->PositionalExactly(1)[0]; }
+
+void cGroupScreenCommand::Execute(cp::cIArguments *args) { AddNamedEffect(args, cTSScreenComponentDescription::kComponentType); }
+
+// ==== model =================================================================================================================
+
+void __cdecl RegisterModelEffectBlock(cp::cIBaseParser *parser)
+{
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cModelEffectCommand));
+}
+
+void __cdecl RegisterModelGroupCommand(cp::cIBlockCommand *block) { block->AddCommand(new cGroupModelCommand("modelEffect")); }
+
+void cModelEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
+{
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cModelNameCommand("name"));
+}
+
+void cModelEffectCommand::Execute(cp::cIArguments *args)
+{
+    // ORIGINAL-BUG: a block without a base starts from what the `model` block before it left, not from the defaults
+    // (0xbf2ba0; nor does its end, 0xbf2d60, put them back): the size, colour and alpha of that block's base stay.
+    BeginKeepingValues(args);
+    mParser->PushOpenBlock(this);
+}
+
+void cModelEffectCommand::EndBlock()
+{
+    cTSEffectsBlockCommandT::EndBlock();
+    mName.clear();
+}
+
+void cModelNameCommand::Execute(cp::cIArguments *args) { mDescription->mName = args->PositionalExactly(1)[0]; }
+
+void cGroupModelCommand::Execute(cp::cIArguments *args)
 {
     uint32_t count;
-    const char *const *argv = args->Positional(&count, 1, 0x7fffffff);
-    std::vector<Vec3> &colors = Description().mColors;
-    colors.clear();
-    ParserFace face = FaceOf(mParser);
-    for (uint32_t i = 0; i < count; ++i) {
-        Vec3 color;
-        const float *c = face.EvalColorRGB(&color.x, argv[i]);
-        colors.push_back({c[0], c[1], c[2]});
+    const char *const *const words = args->Positional(&count, 0, 1);
+    if (count != 0) {
+        Parser()->AddGroupEffect(args, words[0], cTSModelComponentDescription::kComponentType, false);
+        return;
     }
-    // color255 / colour255: the command's name (its first word) ends in "255". As the original, a name shorter than three
-    // characters throws out_of_range (never one the block makes).
-    const std::string name(args->Argument(0));
-    if (name.substr(name.size() - 3) == "255") {
-        constexpr float scale = 1.0f / 255.0f;
-        for (Vec3 &c : colors) {
-            c.x *= scale;
-            c.y *= scale;
-            c.z *= scale;
-        }
+    const fx::CountedRef<cTSModelComponentDescription> component(new cTSModelComponentDescription);
+    cTSModelDescription &model = component->mDescription;
+    const char *const *const name = args->TakeSwitchArgumentsExactly("name", 1);
+    if (!name) throw cp::cError("Need at least -name for anonymous modelEffect");
+    model.mName = name[0];
+    if (const char *const *size = args->TakeSwitchArgumentsExactly("size", 1)) model.mSize = mParser->EvalFloat(size[0]);
+    if (const char *const *text = args->TakeSwitchArgumentsExactly("color", 1)) {
+        float buffer[3];
+        const float *const color = mParser->EvalColorRGB(buffer, text[0]);
+        model.mColor = {color[0], color[1], color[2]};
+    }
+    if (const char *const *alpha = args->TakeSwitchArgumentsExactly("alpha", 1)) model.mAlpha = mParser->EvalFloat(alpha[0]);
+    Parser()->AddGroupObject(args, component.Get(), false);
+}
+
+// ==== sequence ==============================================================================================================
+
+void __cdecl RegisterSequenceEffectBlock(cp::cIBaseParser *parser)
+{
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cSequenceEffectCommand));
+}
+
+void __cdecl RegisterSequenceGroupCommand(cp::cIBlockCommand *block)
+{
+    block->AddCommand(new cGroupSequenceCommand("sequenceEffect"));
+}
+
+void cSequenceEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
+{
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cSequenceWaitCommand("wait"));
+    AddCommand(new cSequencePlayCommand("play"));
+}
+
+void cSequenceEffectCommand::Execute(cp::cIArguments *args)
+{
+    BeginKeepingValues(args); // the defaults: EndBlock puts them back
+    uint32_t &flags = mDescription.mFlags;
+    if (args->TakeSwitch("loop")) flags |= SequenceFlags::kLoop;
+    if (args->TakeSwitch("noOverlap")) flags |= SequenceFlags::kNoOverlap;
+    if (args->TakeSwitch("hardStop")) flags |= SequenceFlags::kNoOverlap;
+    if (args->TakeSwitch("hardStart")) flags |= SequenceFlags::kHardStart;
+    if (args->TakeSwitch("noStop")) flags |= SequenceFlags::kNoStop;
+    if (args->TakeSwitch("overlap")) flags |= SequenceFlags::kNoStop;
+    Parser()->PushOpenBlock(this);
+}
+
+void cSequenceEffectCommand::EndBlock()
+{
+    cTSEffectsBlockCommandT::EndBlock();
+    mName.clear();
+    mDescription = cTSSequenceDescription();
+}
+
+void cSequencePlayCommand::Execute(cp::cIArguments *args)
+{
+    uint32_t count;
+    const char *const *const words = args->Positional(&count, 1, 3);
+    cTSSequenceEntry entry;
+    entry.mName = words[0];
+    if (static_cast<int32_t>(count) > 1) {
+        const float shortest = mParser->EvalFloat(words[1]);
+        entry.mPosition = {shortest, count > 2 ? mParser->EvalFloat(words[2]) : shortest};
+    } else {
+        entry.mPosition = {-1.0f, -1.0f}; // no time given
+    }
+    mDescription->mEntries.push_back(entry);
+}
+
+void cSequenceWaitCommand::Execute(cp::cIArguments *args)
+{
+    uint32_t count;
+    const char *const *const words = args->Positional(&count, 1, 2);
+    cTSSequenceEntry entry; // without an effect
+    const float shortest = mParser->EvalFloat(words[0]);
+    entry.mPosition = {shortest, static_cast<int32_t>(count) > 1 ? mParser->EvalFloat(words[1]) : shortest};
+    mDescription->mEntries.push_back(entry);
+}
+
+void cGroupSequenceCommand::Execute(cp::cIArguments *args) { AddNamedEffect(args, cTSSequenceComponentDescription::kComponentType); }
+
+// ==== light =================================================================================================================
+
+void __cdecl RegisterLightEffectBlock(cp::cIBaseParser *parser)
+{
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cLightEffectCommand));
+}
+
+void __cdecl RegisterLightGroupCommand(cp::cIBlockCommand *block) { block->AddCommand(new cGroupLightCommand("lightEffect")); }
+
+void cLightEffectCommand::Execute(cp::cIArguments *args)
+{
+    // ORIGINAL-BUG: as `model`, a block without a base starts from what the `light` block before it left (0xbf8fe0, 0xbf9160),
+    // which is that block's base, if it had one.
+    BeginKeepingValues(args);
+    mParser->PushOpenBlock(this);
+}
+
+void cLightEffectCommand::EndBlock()
+{
+    cTSEffectsBlockCommandT::EndBlock();
+    mName.clear();
+}
+
+void cGroupLightCommand::Execute(cp::cIArguments *args)
+{
+    uint32_t count;
+    const char *const *const words = args->Positional(&count, 0, 1);
+    if (count != 0) {
+        Parser()->AddGroupEffect(args, words[0], cTSLightComponentDescription::kComponentType, false);
+        return;
+    }
+    const fx::CountedRef<cTSLightComponentDescription> component(new cTSLightComponentDescription);
+    Parser()->AddGroupObject(args, component.Get(), false);
+}
+
+// ==== decal =================================================================================================================
+
+void __cdecl RegisterDecalEffectBlock(cp::cIBaseParser *parser)
+{
+    parser->RegisterCommand(static_cast<cp::cICommand *>(new cDecalEffectCommand));
+}
+
+void __cdecl RegisterDecalGroupCommand(cp::cIBlockCommand *block) { block->AddCommand(new cGroupDecalCommand("decalEffect")); }
+
+void cDecalEffectCommand::SetContext(cp::cIBaseParser *parser, void *state)
+{
+    cTSEffectsBlockCommandT::SetContext(parser, state);
+    AddCommand(new cDecalColorCommand("color"));
+    AddCommand(new cDecalColorCommand("color255"));
+    AddCommand(new cDecalColorCommand("colour"));
+    AddCommand(new cDecalColorCommand("colour255"));
+    AddCommand(new cDecalAlphaCommand("alpha"));
+    AddCommand(new cDecalAlphaCommand("alpha255"));
+    AddCommand(new cDecalSizeCommand("size"));
+    AddCommand(new cDecalAspectCommand("aspect"));
+    AddCommand(new cDecalRotateCommand("rotate"));
+    AddCommand(new cDecalLifeCommand("life"));
+    AddCommand(new cDecalTextureCommand("texture"));
+}
+
+void cDecalEffectCommand::Execute(cp::cIArguments *args)
+{
+    Begin(args);
+    mParser->PushOpenBlock(this);
+}
+
+void cDecalColorCommand::Execute(cp::cIArguments *args) { ParseColors(mDescription->mColors, mParser, args); }
+
+void cDecalAlphaCommand::Execute(cp::cIArguments *args)
+{
+    ParseEffectCurve(&mDescription->mAlpha, args, mParser, 0);
+    ParseVary(mDescription->mAlphaVary, mParser, args);
+    if (TakesBytes(args)) mDescription->mAlpha.Divide(255.0f);
+}
+
+void cDecalSizeCommand::Execute(cp::cIArguments *args)
+{
+    ParseEffectCurve(&mDescription->mSize, args, mParser, 0);
+    ParseVary(mDescription->mSizeVary, mParser, args);
+    if (args->TakeSwitch("terrainScale")) mDescription->mFlags |= DecalFlags::kTerrainScale;
+}
+
+void cDecalAspectCommand::Execute(cp::cIArguments *args) { ParseEffectCurve(&mDescription->mAspect, args, mParser, 0); }
+
+void cDecalRotateCommand::Execute(cp::cIArguments *args)
+{
+    ParseEffectCurve(&mDescription->mRotate, args, mParser, 0);
+    ParseVary(mDescription->mRotateVary, mParser, args);
+}
+
+void cDecalLifeCommand::Execute(cp::cIArguments *args)
+{
+    uint32_t count;
+    const char *const *const words = args->Positional(&count, 0, 0x7fffffff);
+    cTSDecalDescription &decal = *mDescription;
+    if (static_cast<int32_t>(count) > 0) decal.mLife = mParser->EvalFloat(words[0]);
+    if (args->TakeSwitch("static")) {
+        decal.mFlags |= DecalFlags::kStatic;
+        decal.mLifeMode = DecalLife::kLoop;
+    }
+    if (args->TakeSwitch("loop")) decal.mLifeMode = DecalLife::kLoop;
+    if (args->TakeSwitch("single")) decal.mLifeMode = DecalLife::kSingle;
+    if (args->TakeSwitch("sustain")) decal.mLifeMode = DecalLife::kSustain;
+}
+
+void cDecalTextureCommand::Execute(cp::cIArguments *args)
+{
+    cTSDecalDescription &decal = *mDescription;
+    if (decal.mTexture.empty()) decal.mTexture = args->PositionalExactly(1)[0];
+    else args->PositionalExactly(0); // the base's stays
+    if (const char *const *draw = args->TakeSwitchArgumentsExactly("draw", 1))
+        decal.mDraw = static_cast<uint8_t>(ts2_rva_10fd1e8.Lookup(draw[0]));
+    if (args->TakeSwitch("light")) decal.mFlags |= DecalFlags::kLight;
+    if (args->TakeSwitch("water")) decal.mFlags |= DecalFlags::kWater;
+    if (args->TakeSwitch("ring")) decal.mFlags |= DecalFlags::kRing;
+    if (const char *const *repeat = args->TakeSwitchArgumentsExactly("repeat", 1)) {
+        decal.mFlags |= DecalFlags::kRepeat;
+        decal.mRepeat = mParser->EvalFloat(repeat[0]);
+    }
+    if (const char *const *text = args->TakeSwitchArgumentsExactly("offset", 1)) {
+        float buffer[2];
+        const float *const offset = mParser->EvalVector2(buffer, text[0], 1);
+        decal.mOffset = {offset[0], offset[1]};
     }
 }
 
-void cScreenTextureCommand::Execute(cp::cIArguments *args)
-{
-    const char *const *argv = args->PositionalExactly(1);
-    Description().mTexture.assign(argv[0], std::strlen(argv[0]));
-}
-
-void cGroupScreenCommand::Execute(cp::cIArguments *args)
-{
-    const char *const *argv = args->PositionalExactly(1);
-    AddGroupEffect(mState, args, argv[0], ScreenDescription::kComponentKind);
-}
-
-void RegisterScreenGroupCommand(cp::cBlockCommandBase *block)
-{
-    static constexpr NamedChild kChildren[] = {{cGroupScreenCommand::kVTable, 0x107e6b4}}; // screenEffect
-    AddChildren(block, kChildren, std::size(kChildren));
-}
+void cGroupDecalCommand::Execute(cp::cIArguments *args) { AddNamedEffect(args, cTSDecalComponentDescription::kComponentType); }

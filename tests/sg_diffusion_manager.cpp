@@ -26,16 +26,18 @@
 // floor fakes, 48 the light map manager, whose 23 gives the scales), RZMemory's Malloc / Free and the game's operator
 // new / delete / free. Cells: the framework 0x10c9378, the message server cache 0x10f519c, the allocator 0x10c95d4 /
 // 0x10c95d8.
+#include "sg/RoofFaces.h"
 #include "sgfx.h"
 
 #include "code_patch.h"
 
 #include "rz/RZMemory.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZStopwatch.h"
 #include "sg/SGUtilities.h"
 #include "sg/cDiffusionManager.h"
 #include "sg/cWallDiffusionManager.h"
+#include "rz/StaticGetters.h"
 
 #include <array>
 #include <bit>
@@ -186,7 +188,7 @@ struct World {
     std::vector<DiffusionTile> tilesOut;
     std::vector<DiffusionWall> wallsOut;
     uint32_t queryMode;
-    uint32_t gridsMade, gridsCopied, gridsDestroyed, wallsMade, wallsFreed, watchTag;
+    uint32_t wallsMade, wallsFreed, watchTag;
     uint32_t lcg;
     uint32_t Next() { return lcg = lcg * 1664525u + 1013904223u, lcg >> 8; }
 };
@@ -238,7 +240,7 @@ void __fastcall GridSize(void *self, void *, uint32_t a, uint32_t b, uint32_t c)
 {
     Engine(0x4098d0, self, {a, b, c});
     uint32_t *const body = Body(self);
-    body[20] = a, body[21] = b, body[22] = c;
+    body[16] = a, body[17] = b, body[18] = c; // mLevel, mWidth, mHeight
 }
 // The light maps read (the manager and a scale).
 template <uint32_t kRva> void __fastcall Lights(void *self, void *, void *lights, uint32_t scale)
@@ -292,26 +294,18 @@ uint32_t *__fastcall WallColor(void *self, void *, uint32_t *out, uint32_t wall)
     return out;
 }
 
-// The grids: a test vtable whose slot 0 (the scalar deleting destructor, never freeing here) counts.
-void *__fastcall GridDestroy(uint32_t *self, void *, uint32_t flags)
+// The grids are the real class on both sides (the image's constructors and destructor on the original's, ours on ours),
+// so they are not stood in; a vector's copies and its destructor run as they are.
+// 0x4099f0 is shared by a grid's outside ambient (+0x14) and the walls' threshold: stood in for the walls' call, which
+// ours makes through its own stand-in, and run as it is for a grid (ours writes the field).
+void __fastcall SharedSetter(void *self, void *, uint32_t a)
 {
-    ++gw.gridsDestroyed;
-    if (flags) drawfx::Note("grid destroyed with flags", flags);
-    return self;
-}
-void *const kGridVt[1] = {reinterpret_cast<void *>(&GridDestroy)};
-void *__fastcall GridConstruct(uint32_t *self, void *)
-{
-    self[0] = drawfx::P(kGridVt);
-    std::memset(self + 1, 0, 0x80);
-    self[1] = 0x6000 + ++gw.gridsMade;
-    return self;
-}
-void *__fastcall GridCopy(uint32_t *self, void *, const uint32_t *other)
-{
-    ++gw.gridsCopied;
-    std::memcpy(self, other, 0x84);
-    return self;
+    if (self && drawfx::P(self) == W(gObject, 0x68)) {
+        Engine(0x4099f0, self, {a});
+        Body(self)[3] = a;
+    } else {
+        *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(self) + 0x14) = a;
+    }
 }
 
 // The wall diffusion manager.
@@ -484,23 +478,18 @@ struct Stands {
     shape::StandIn readFloat{0xaf7190u, &nGZSceneGraph::ReadFloatProperty, &StandReadFloat};
     shape::StandIn readInt{0xaf7210u, &nGZSceneGraph::ReadIntProperty, &StandReadInt};
     shape::StandIn readVector{0xaf7290u, &nGZSceneGraph::ReadVector3Property, &StandReadVector};
-    CodePatch world{0x20e0b2u, CodeOf(&StandWorld)};
-    CodePatch system{0x20defbu, CodeOf(&StandSystem)};
+    shape::StandIn world{0x20e0b2u, &GetWorldDB, &StandWorld};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, CodeOf(&StandSystem)};
     shape::StandIn rzMalloc{0x1be3b0u, &RZMemory::Malloc, &TestRzMalloc};
     shape::StandIn rzFree{0x1be3a1u, &RZMemory::Free, &TestRzFree};
     CodePatch gameNew{0x824632u, CodeOf(&GameNew)};
     CodePatch gameDelete{0x824624u, CodeOf(&GameDelete)};
     CodePatch gameFree{0x82540fu, CodeOf(&GameFree)};
-    CodePatch restart{0x1c95ecu, CodeOf(&StandRestart)};
-    shape::StandIn stop{0x1c9842u, &stopwatch_more::Stop, &StandStop};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &StandRestart};
+    shape::StandIn stop{0x1c9842u, &cRZStopwatch::Stop, &StandStop};
     // The grids.
-    shape::StandIn gridConstruct{0x4056d0u, &cFloorColorGrid::Construct, &GridConstruct};
-    shape::StandIn gridCopy{0x3c42c0u, &cFloorColorGrid::CopyConstruct, &GridCopy};
     shape::StandIn gridSize{0x4098d0u, &cFloorColorGrid::SetSize, &GridSize};
-    CodePatch gridSteps{0x239840u, CodeOf(&SetWord<0x239840, 1>)};
-    CodePatch gridInside{0x4098a0u, CodeOf(&SetWord<0x4098a0, 2>)};
-    CodePatch shared4099f0{0x4099f0u, CodeOf(&SetWord<0x4099f0, 3>)};
-    CodePatch gridThreshold{0x409890u, CodeOf(&SetWord<0x409890, 4>)};
+    CodePatch shared4099f0{0x4099f0u, CodeOf(&SharedSetter)};
     shape::StandIn gridInsideColor{0x4098b0u, &cFloorColorGrid::SetInsideAmbientColor, &SetColor<0x4098b0, 5>};
     shape::StandIn gridOutsideColor{0x409a00u, &cFloorColorGrid::SetOutsideAmbientColor, &SetColor<0x409a00, 8>};
     shape::StandIn gridRebuild{0x40ac20u, &cFloorColorGrid::Rebuild, &Pass<0x40ac20>};
@@ -521,7 +510,7 @@ struct Stands {
     shape::StandIn wallSteps{0x20c6f0u, &cWallDiffusionManager::SetPropagationSteps, &SetWord<0x20c6f0, 11>};
     shape::StandIn wallInside{0x229f60u, &cWallDiffusionManager::SetInsideWallAmbient, &SetWord<0x229f60, 12>};
     shape::StandIn wallOutside{0x411b60u, &cWallDiffusionManager::SetOutsideWallAmbient, &SetWord<0x411b60, 13>};
-    CodePatch wallThreshold{CodeOf(&cWallDiffusionManager::SetThreshold), CodeOf(&SetWord<0x4099f0, 3>)};
+    CodePatch wallThreshold{CodeOf(&cWallDiffusionManager::SetThreshold), CodeOf(&SharedSetter)};
     shape::StandIn wallInsideColor{0x411b30u, &cWallDiffusionManager::SetInsideAmbientColor, &SetColor<0x411b30, 14>};
     shape::StandIn wallOutsideColor{0x411b70u, &cWallDiffusionManager::SetOutsideAmbientColor, &SetColor<0x411b70, 17>};
     // (Rebuild is ours, lane 261110h: stood in on both sides.)
@@ -603,7 +592,7 @@ void Build(uint32_t seed, drawfx::Cells &cells)
     gw.system.Returns(38, static_cast<const void *>(&gw.floors));
     gw.system.Returns(48, static_cast<const void *>(&gw.lights));
     for (unsigned i = 0; i < kFloorFakes; ++i) gw.floor[i].Reset<kFloor>(480 + i);
-    gw.gridsMade = gw.gridsCopied = gw.gridsDestroyed = gw.wallsMade = gw.wallsFreed = gw.watchTag = 0;
+    gw.wallsMade = gw.wallsFreed = gw.watchTag = 0;
     std::vector<DiffusionTile>().swap(gw.tilesOut);
     std::vector<DiffusionWall>().swap(gw.wallsOut);
     std::mt19937 rng(seed ^ 0x5bd1e995u);
@@ -629,7 +618,7 @@ void NoteFakes()
                     &gw.holder.unknown, &gw.system, &gw.floors, &gw.wallManager, &gw.lights})
         c.words.push_back(uint32_t(f->refs));
     for (const Fake &f : gw.floor) c.words.push_back(uint32_t(f.refs));
-    c.words.insert(c.words.end(), {gw.gridsMade, gw.gridsCopied, gw.gridsDestroyed, gw.wallsMade, gw.wallsFreed});
+    c.words.insert(c.words.end(), {gw.wallsMade, gw.wallsFreed});
     drawfx::gLog.push_back(std::move(c));
 }
 
@@ -659,14 +648,20 @@ void NoteObject(void *o)
         for (uint32_t id : *reinterpret_cast<const std::set<uint32_t> *>(Bytes(o) + 0x14)) c.words.push_back(id);
         drawfx::gLog.push_back(std::move(c));
     }
-    {
-        drawfx::Call c;
-        c.note = "grids";
-        for (const DiffusionGrid &g : *reinterpret_cast<const std::vector<DiffusionGrid> *>(Bytes(o) + 0x6c)) {
-            c.words.push_back(uint32_t(g.mVTable == kGridVt));
-            drawfx::Words(c.words, g.mBody, 0x80 / 4, "u");
+    for (const cFloorColorGrid &g : *reinterpret_cast<const std::vector<cFloorColorGrid> *>(Bytes(o) + 0x6c)) {
+        // Each grid's scalar settings and size (+0x04..+0x4c and +0x80); the vtable, the vectors' pointers and the
+        // never-set +0x68 are not compared; +0x40 is a byte (its padding is the block's).
+        uint32_t words[sizeof(cFloorColorGrid) / 4];
+        std::memcpy(words, &g, sizeof words);
+        for (uint32_t from = 1; from < 20; from += 6) {
+            drawfx::Call c;
+            c.note = "grid";
+            c.words.push_back(from == 1 ? uint32_t(words[0] != 0) : from);
+            for (uint32_t i = from; i < from + 6 && i < 20; ++i)
+                c.words.push_back(i == 16 ? words[i] & 0xff : words[i]); // +0x40 is a byte: the rest is padding
+            if (from == 13) c.words.push_back(words[0x80 / 4]);
+            drawfx::gLog.push_back(std::move(c));
         }
-        drawfx::gLog.push_back(std::move(c));
     }
     NoteList("tiles", reinterpret_cast<const std::vector<DiffusionTile> *>(Bytes(o) + 0x7c));
     NoteList("wall list", reinterpret_cast<const std::vector<DiffusionWall> *>(Bytes(o) + 0x88));
@@ -677,7 +672,7 @@ void NoteObject(void *o)
         c.words.push_back(uint32_t(walls->refs));
         drawfx::gLog.push_back(std::move(c));
     }
-    drawfx::Note("counts", {gw.gridsMade, gw.gridsCopied, gw.gridsDestroyed, gw.wallsMade, gw.wallsFreed});
+    drawfx::Note("counts", {gw.wallsMade, gw.wallsFreed});
 }
 
 struct Run {

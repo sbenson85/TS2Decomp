@@ -499,6 +499,12 @@ Outcome RunExpansion(const Call5 &call, bool ours, Result &result, const void *o
     digest = (digest ^ NormWord(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(result.person)))) * 16777619u;
     if (!o.crashed && !o.thrown) o.ret = digest;
     o.trace = gTrace;
+    // Equal compares only the logs when both sides crash, so a crash's code and the address it accessed go on the end
+    // of the log as two separate words (where it happened differs between the sides).
+    if (o.crashed) {
+        o.trace.push_back(static_cast<uint32_t>(gCrashCode));
+        o.trace.push_back(static_cast<uint32_t>(gCrashAccess));
+    }
     for (int i = 0; i < kMaxFakes; ++i) o.refs.push_back(gWorld->fk[i].refs);
     text.Destruct();
     return o;

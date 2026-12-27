@@ -24,28 +24,11 @@
 // and carry them in our vtables.
 #include "gz/cIGZUnknown.h"
 #include "sg/cShader.h" // ShaderHashMix, ShaderHashCombine
+#include "sg/cShaderComponent.h"
 
 #include <cstdint>
 
 namespace nGZSceneGraph {
-
-// The part interface (iid 0x9c544810): slots 3-13, which every shader part has.
-class cIShaderComponent : public cIGZUnknown {
-public:
-    static constexpr uint32_t kIid = 0x9c544810;
-
-    virtual void Reset() = 0;                       // 3
-    virtual void SetRegistered(bool on) = 0;        // 4: the byte Release checks (cShader calls its own SetEnabled)
-    virtual bool IsRegistered() = 0;                // 5
-    virtual uint32_t GetHash() = 0;                 // 6
-    virtual bool IsEquivalent(cIShaderComponent *other) = 0;       // 7
-    virtual bool Init(void *ctx, void *init, void *table, void *key) = 0; // 8 (ret 0x10): computes the hash
-    virtual void Slot9(void *out, const void *key) = 0; // 9
-    virtual uint32_t Slot10() = 0;                  // 10: the part's kind
-    virtual void Apply(void *ctx, void *frame) = 0; // 11
-    virtual void Slot12(void *device, const void *key) = 0; // 12
-    virtual void EndState(void *ctx) = 0;           // 13
-};
 
 // The attributes' parameters: read from the drawn item's values block at mIndex (a byte offset) when mIndex >= 0 and
 // the item has a block, else mValue.
@@ -93,16 +76,18 @@ SHADER_IFACE_BEGIN(cIAnimatedTiledTexture, 0xfca91c0c, 17)
     virtual void SetRate(float rate) = 0;                       // 16
 SHADER_IFACE_END(cIAnimatedTiledTexture)
 SHADER_IFACE_BEGIN(cIApplyColorScalarRadiance, 0x0ba655de, 15)
-    virtual void Slot14() = 0;
+    // 14 (0xac62d0, ret 0xc): the standard light type and index whose radiance is applied, and its colour scale (three
+    // floats, copied); stored at +0x10, +0x14 and +0x18.
+    virtual void SetLightRadiance(int32_t lightType, uint32_t index, const float *scale) = 0;
 SHADER_IFACE_END(cIApplyColorScalarRadiance)
 SHADER_IFACE_BEGIN(cIApplyFFLightStates, 0x4a0b687a, 14)
 SHADER_IFACE_END(cIApplyFFLightStates)
 SHADER_IFACE_BEGIN(cIApplyForceDepthTestFailCondition, 0x4d0817c1, 16)
-    virtual void Slot14() = 0;
-    virtual void Slot15() = 0;
+    virtual void SetCondition(int32_t condition) = 0; // 14: stored at +0x10
+    virtual void SetElse(int32_t function) = 0;       // 15: the depth function otherwise, stored at +0x14
 SHADER_IFACE_END(cIApplyForceDepthTestFailCondition)
 SHADER_IFACE_BEGIN(cIApplyNonStandardLightState, 0x4c168bfe, 15)
-    virtual void Slot14() = 0;
+    virtual void SetLightState(int32_t lightType, uint32_t value) = 0; // 14: MaterialPassCommands' light type and value
 SHADER_IFACE_END(cIApplyNonStandardLightState)
 SHADER_IFACE_BEGIN(cIApplyRenderTarget, 0xec181823, 20)
     virtual void SetTexture(const char *name, uint32_t index) = 0;     // 14: a render target texture's surface
@@ -126,10 +111,10 @@ SHADER_IFACE_BEGIN(cIAttributeColorScalar, 0x2a8b1e97, 18)
     virtual void SetModulator(uint32_t position, int32_t index) = 0;
 SHADER_IFACE_END(cIAttributeColorScalar)
 SHADER_IFACE_BEGIN(cIAttributeFFMaterial, 0x69ff7545, 24)
-    virtual void SetDiffuse(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0;  // 14
-    virtual void SetDiffuseAlpha(const cIndexedFloat *alpha) = 0;                          // 15
-    virtual void SetAmbient(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0;  // 16
-    virtual void SetAmbientAlpha(const cIndexedFloat *alpha) = 0;                          // 17
+    virtual void SetAmbient(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0;  // 14
+    virtual void SetAmbientAlpha(const cIndexedFloat *alpha) = 0;                          // 15
+    virtual void SetDiffuse(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0;  // 16
+    virtual void SetDiffuseAlpha(const cIndexedFloat *alpha) = 0;                          // 17
     virtual void SetSpecular(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0; // 18
     virtual void SetSpecularAlpha(const cIndexedFloat *alpha) = 0;                         // 19
     virtual void SetEmissive(const cIndexedFloat3 *color, const cIndexedFloat *alpha) = 0; // 20
@@ -159,7 +144,7 @@ SHADER_IFACE_BEGIN(cIFFDepthOffset, 0xad30a7b6, 15)
     virtual void SetOffset(int32_t offset) = 0; // 14
 SHADER_IFACE_END(cIFFDepthOffset)
 SHADER_IFACE_BEGIN(cIShaderControllerNotify, 0x2c4cc946, 15)
-    virtual void Slot14() = 0;
+    virtual void SetNotifyString(const char *text) = 0; // 14
 SHADER_IFACE_END(cIShaderControllerNotify)
 SHADER_IFACE_BEGIN(cIValidateRenderShaderContext, 0x2d2f66a8, 20)
     virtual void AddVertexElement(uint32_t usage, uint8_t index, uint8_t mode) = 0; // 14: 0 forbidden, 1 required
@@ -173,49 +158,16 @@ SHADER_IFACE_END(cIValidateRenderShaderContext)
 #undef SHADER_IFACE_BEGIN
 #undef SHADER_IFACE_END
 
-// The material manager's unregister (slot 27 of what GetCachedQueriedObject answers), Release's call.
-void UnregisterShaderPart(cIGZUnknown *part);
-
-template <class I> class cShaderComponentT : public I {
-public:
-    cShaderComponentT() : mRefCount(0), mRegistered(false) {}
-    virtual ~cShaderComponentT() {} // slot I::kSlots
-
-    // 0 (one copy per I): 1, cIShaderComponent's iid and I's give this, counted.
-    bool QueryInterface(uint32_t iid, void **out) override
-    {
-        if (out == nullptr) return false;
-        if (iid != 1 && iid != cIShaderComponent::kIid && iid != I::kIid) return false;
-        *out = this;
-        this->AddRef();
-        return true;
-    }
-    uint32_t AddRef() override { return ++mRefCount; }
-    // 2 (one body per I::kSlots): the count; at zero a registered part leaves the material manager, then the deleting
-    // destructor (slot I::kSlots) with 1, and 0.
-    uint32_t Release() override
-    {
-        if (--mRefCount != 0) return mRefCount;
-        if (mRegistered) UnregisterShaderPart(this);
-        delete this;
-        return 0;
-    }
-    void Reset() override {}
-    void SetRegistered(bool on) override { mRegistered = on; }
-    bool IsRegistered() override { return mRegistered; }
-
-    uint32_t mRefCount; // +4
-    bool mRegistered;   // +8
-};
-
 template <class I> class cShaderControllerT : public cShaderComponentT<I> {
 public:
-    static constexpr uint32_t kControllerIid = 0x2d2df503;
-
+    // One copy per I of each body here: cIAttributeEdithShapeColor's are 0x2460d0 (this), 0x246cb0 (the destructor) and
+    // 0x253d20 (QueryInterface).
     cShaderControllerT() : mHash(0) {}
     ~cShaderControllerT() override {}
 
-    // 0 (one copy per I): the controller iid gives this, counted; I's controller iid (I::kIid + 1) gives this uncounted
+    static constexpr uint32_t kControllerIid = 0x2d2df503;
+
+    // 0 (0x253d20): the controller iid gives this, counted; I's controller iid (I::kIid + 1) gives this uncounted
     // (the image's; its callers do not release it); the rest is the component's.
     bool QueryInterface(uint32_t iid, void **out) override
     {
@@ -242,17 +194,17 @@ public:
         return other->GetHash() == mHash && EqualParams(static_cast<I *>(same));
     }
     // 8 (one copy per I; the arguments unused): the hash of the parameters and I's iid.
-    bool Init(void *, void *, void *, void *) override
+    bool Init(nGZGraphic4::cIDeviceEnum *, const ShaderKey *, bool, bool) override
     {
         const uint32_t params = HashParams();
         mHash = ShaderHashCombine(ShaderHashMix(params), ShaderHashMix(I::kIid));
         return true;
     }
-    void Slot9(void *, const void *) override {}
-    uint32_t Slot10() override { return 0; }
-    void Apply(void *, void *) override {}
-    void Slot12(void *, const void *) override {}
-    void EndState(void *) override {}
+    void RecordState(nGZGraphic4::cIDeviceState *, const ShaderKey *) override {}
+    uint32_t GetDynamicStateFlags() override { return 0; }
+    void Apply(cGeometryRenderContext *, ShaderFrame *) override {}
+    void PrepareDevice(nGZGraphic4::cIDeviceState *, const ShaderKey *) override {}
+    void EndState(cGeometryRenderContext *) override {}
 
     virtual uint32_t HashParams() = 0;            // I::kSlots + 1
     virtual bool EqualParams(I *other) = 0;       // I::kSlots + 2: the parameters equal other's
@@ -274,9 +226,9 @@ public:
     }
     bool HookQueryInterface(uint32_t iid, void **out) { [[msvc::forceinline_calls]] return Controller::QueryInterface(iid, out); }
     bool HookIsEquivalent(cIShaderComponent *other) { [[msvc::forceinline_calls]] return Controller::IsEquivalent(other); }
-    bool HookInit(void *ctx, void *init, void *table, void *key)
+    bool HookInit(nGZGraphic4::cIDeviceEnum *caps, const ShaderKey *key, bool hardware, bool report)
     {
-        [[msvc::forceinline_calls]] return Controller::Init(ctx, init, table, key);
+        [[msvc::forceinline_calls]] return Controller::Init(caps, key, hardware, report);
     }
     uint32_t HookRelease() { [[msvc::forceinline_calls]] return Component::Release(); }
     // The two levels' deleting destructors (ret 4, returns this): the level's destructor, then the block (0xc / 0x10).

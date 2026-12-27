@@ -2,13 +2,15 @@
 //
 // All fakes: the app singleton, the object table (whose list is a real circular list of nodes that DeleteObject unlinks), the
 // definition table, the objects and their infos, one definition record and the report. Compared: the event log (every call and its
-// arguments, the report text by content, capacity and size), the list that is left and the fakes' words.
+// arguments, the report text by capacity, size and content), the list that is left and the fakes' words. The words before the
+// definition's name are each side's own (ours are our wording, of the original's length).
 #include "ts_services_fixture.h"
 
 #include "rz/cRZString.h"
 #include "ts/cTSNeighborhood.h"
 #include "ts_neighborhood_shape.h"
 
+#include <cstring>
 #include <random>
 #include <string>
 
@@ -83,10 +85,13 @@ uint32_t Find(Obj *self, uint32_t *a)
         if (a[0] == guids[i] && ((self->value[0] >> i) & 1)) return P(&F(3));
     return 0;
 }
+const char *gWording; // what the running side's text begins with
 uint32_t ReportText(Obj *, uint32_t *a)
 {
     const auto *text = reinterpret_cast<const cRZString *>(a[0]);
-    Ev(Hash(text->Data()));
+    const bool begins = text->mString.starts_with(gWording);
+    Ev(begins);
+    Ev(Hash(text->Data() + (begins ? std::strlen(gWording) : 0)));
     Ev(uint32_t(text->mString.size()));
     Ev(uint32_t(text->mString.capacity()));
     Ev(text->mRefCount);
@@ -109,12 +114,13 @@ DIFF_TEST(NeighborhoodLotsC_RemoveListedObjects, 0x476f90)
                 alignas(8) uint8_t bytes[sizeof(Nb)] = {};
                 Nb *nb = reinterpret_cast<Nb *>(bytes);
                 nbshape::Build(ctx, side == 0, bytes);
+                gWording = side == 0 ? GameAddress<const char>(0xdca208) : "This lot has no instance of the ";
                 // 0 app, 1 definition table, 2 object table, 3 definition record, 4.. objects, 10.. infos, 11 report (index 16)
                 g.Set(kAppCell, &F(0));
                 F(0).Set(24, 0, P(&F(1)));
                 F(0).Set(26, 0, P(&F(2)));
                 F(1).value[0] = rng() & 0x3f;                 // the selected infos (bit per object) / the definitions with a record
-                F(1).Set(16, "p", 0, SelectName);
+                F(1).Set(16, "x", 0, SelectName); // by its text: ours is a literal of our own
                 F(1).Set(43, "p", 0, Select);
                 F(1).Set(14, "d", 0, Find);
                 F(2).Set(31, 0, P(&gList));

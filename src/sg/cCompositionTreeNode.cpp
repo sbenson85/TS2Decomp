@@ -8,6 +8,7 @@
 #include "sg/cNodeCloneContext.h"
 #include "sg/cNullArrayAttributeEntryIterator.h"
 #include "sg/cObjectGraphNodeImpl.h"
+#include "sg/cTransformNode.h" // node_family::BuildIterator43 / 44
 
 #include <new>
 #include <optional>
@@ -29,8 +30,7 @@ nGZEvent::cEventAttributeMap *__cdecl cCompositionTreeNodeBehaviorTraits::Regist
 {
     if (!gNodeRegistry) {
         cObjectGraphBehaviorTraits::RegisterEvents();
-        const nGZEvent::cEventAttribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
-        gNodeRegistry.emplace(*cObjectGraphBehaviorTraits::RegistryFor(0, &defaults));
+        gNodeRegistry.emplace(*cObjectGraphBehaviorTraits::Registry());
         (*gNodeRegistry)[0x0a884a15] = sgevents::kPartitioningUpdateReqStateChanged;
         (*gNodeRegistry)[0xcc6c9992] = sgevents::kIncludeInPartitionStateChanged;
     }
@@ -62,16 +62,14 @@ nGZEvent::cEventAttributeMap *NodeEventRegistry()
 // (The original's operator new throws on failure, so its null branch is dead.)
 cCompositionTreeNode *__cdecl cCompositionTreeNode::Create() { return new cCompositionTreeNode; }
 
-void *cCompositionTreeNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cCompositionTreeNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return MakeConstTreeIterators(&mImpl, nullptr, static_cast<cCompositionTreeNodeRange *>(out), this, a,
-                                  reinterpret_cast<cIBranchNodesStrategy *>(uintptr_t(b)));
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
 
-void *cCompositionTreeNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cCompositionTreeNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return MakeTreeIterators(&mImpl, nullptr, static_cast<cCompositionTreeNodeRange *>(out), this, a,
-                             reinterpret_cast<cIBranchNodesStrategy *>(uintptr_t(b)));
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 
 void *cCompositionTreeNode::MakeIterator51(void *out, uint32_t a)
@@ -89,9 +87,8 @@ void cCompositionTreeNode::Clone(uint32_t mode, uint32_t iid, void **out, cINode
         clone->AddRef();
     }
     if (mode != 2) {
-        // The clone is a composition node like this one: its Impl sits at +0xc.
-        auto *const cloneImpl = reinterpret_cast<cCompositionTreeNodeImpl *>(reinterpret_cast<uint8_t *>(clone) + 0xc);
-        CloneCompositionInto(&mImpl, nullptr, this, clone, cloneImpl, mode, context);
+        // The clone is a composition node like this one (the context's FindClone clones this node).
+        mImpl.CloneInto(this, clone, &static_cast<cCompositionTreeNode *>(clone)->mImpl, mode, context);
     }
     clone->QueryInterface(iid, out);
     if (clone) clone->Release();

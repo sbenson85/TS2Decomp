@@ -44,6 +44,7 @@
 #include "sg/cStandardLight.h"
 #include "sg/cTSSGSystem.h"
 #include "sg/cTransformNode.h"
+#include "ts/TSBehaviorCopies.h" // CameraControllerManagerRegistryFor
 
 #include <climits>
 #include <cstdint>
@@ -113,8 +114,8 @@ std::string Snapshot(const cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;
@@ -156,7 +157,7 @@ std::string All(const cEventAttributeMap *map, const cEventAttributeMap *other, 
 }
 
 constexpr uint32_t kIds[] = {0,          0,          0x10,       0x11,       kConnection, kSubordinates, kParentEvent,
-                             0x9bb24282, 0x1234,     0x77,       0xfffffff0u};
+                             0x9bb24282, 0x1234,     0x77,       0xfffffff0u, 1};
 
 struct Call {
     uint32_t id;
@@ -209,13 +210,15 @@ std::vector<std::string> Run(difftest::Context &ctx, uint32_t seed, bool ours, b
         const cEventAttributeMap *const base = ours ? cAbstractBehaviorType::Registry() : side.baseMap;
         out.push_back(All(map, simpleTest ? objectGraphMap() : map, base));
     }
-    // The plain forms: id 0 through the registry, and the original's own id-0 wrappers (0x25f030 / 0xa480c0), which must
-    // return the same map.
+    // The plain forms: id 0 through the registry, and the id-0 wrappers (0x25f030 / 0xa480c0: the original's on its side,
+    // ours on ours), which must return the same map without changing it.
     const cEventAttribute defaults{0, "", 0, 0, 0, 0};
     cEventAttributeMap *const plain = call(0, &defaults);
     stable = stable && plain == first;
-    if (!ours) {
-        cEventAttributeMap *const wrapper = simpleTest ? ctx.Original<Fn0>(0xa480c0)() : ctx.Original<Fn0>(0x25f030)();
+    {
+        cEventAttributeMap *const wrapper =
+            ours ? (simpleTest ? nGZSceneGraph::SimpleLightEventRegistry() : cObjectGraphBehaviorTraits::Registry())
+                 : (simpleTest ? ctx.Original<Fn0>(0xa480c0)() : ctx.Original<Fn0>(0x25f030)());
         stable = stable && wrapper == first;
     }
     out.push_back(All(plain, simpleTest ? objectGraphMap() : plain, ours ? cAbstractBehaviorType::Registry() : side.baseMap));
@@ -259,6 +262,7 @@ DIFF_TEST(SG_SimpleLight_Registry, 0x3a5d00) { Compare(ctx, true); }
 //   SG_GeometryBuilder_Registry   0xa453a0 (cGeometryBuilderBehaviorTraits::RegistryFor), holder 0xa44a20 folded in
 //   SG_TSSGSystem_Registry        0x253de0 (nTSSG::cTSSGSystemBehaviorTraits::RegistryFor), holder 0x2455e0 folded in
 //   SG_DisplayList_Registry       0xaa2210 (behavior_copies::DisplayListRegistryFor), holder 0xa9a020 folded in
+//   SG_CameraEffects_Registry     0x361720 (behavior_copies::CameraEffectsRegistryFor), holder 0x3602a0 folded in (lane 261123g)
 // Each is the same function-local static: built on first use as a copy of its parent's map after the holder's registrations,
 // returned from every call, `attribute` stored under `id` first when id is not 0. Parents: the node registry's is the
 // object-graph map (0x25f030 is its id-0 form), the transform registry's the node map (0x25efe0), the standard light's the
@@ -271,6 +275,8 @@ DIFF_TEST(SG_SimpleLight_Registry, 0x3a5d00) { Compare(ctx, true); }
 //   builder    0xbbb112f6 (0x106ab4c), after the base events
 //   TSSG       0xca7ccbbc (0xff7890), 0x2b5745f8 (0xff78a8), each with its last word 4, after the base events
 //   display    0xca7ccbbc (0x106df00), its last word 4, after the base events
+//   camera fx  0x1b637482 (0x10080b0), 0x5b63748b (0x10080c8), 0x2b5745f8 (0x1008140), each with its last word 4, after the
+//              base events
 // The original side is planted as above (the maps placed at the statics, the guards and once bytes done, the holder's own
 // registrations then run through the real registry); ours starts from nothing (ResetRegistryForTest). 0x257030 / 0x257110 /
 // 0x2570a0 are not replaced (other holders call them): the node and transform tests cover our copies of their work.
@@ -280,8 +286,13 @@ constexpr sgfx::RegistryStatics kStandard{0x10f6138, 0x10f6140, 0x10f6150, 0x10f
 constexpr sgfx::RegistryStatics kBuilder{0x10f60e8, 0x10f60f0, 0x10f60f8, 0x10f6100};
 constexpr sgfx::RegistryStatics kTssg{0x10cc89c, 0x10cc8a4, 0x10cc8ac, 0x10cc8b4};
 constexpr sgfx::RegistryStatics kDisplayList{0x10f661c, 0x10f6624, 0x10f662c, 0x10f6634};
+constexpr sgfx::RegistryStatics kCameraEffects{0x10d9c70, 0x10d9c78, 0x10d9c80, 0x10d9c88};
+constexpr sgfx::RegistryStatics kCameraManager{0x110784c, 0x1107854, 0x110785c, 0x1107864};
 
-enum class Reg { Node, Transform, Standard, Builder, Tssg, DisplayList };
+constexpr sgfx::RegistryStatics kMainToolbar{0x10dc59c, 0x10dc5a4, 0x10dc5ac, 0x10dc5b4};
+constexpr sgfx::RegistryStatics kScreenGrabber{0x10dc424, 0x10dc42c, 0x10dc434, 0x10dc43c};
+
+enum class Reg { Node, Transform, Standard, Builder, Tssg, DisplayList, CameraEffects, CameraManager };
 
 // The shape's holder (and SL's own build) store a different record under 0xdd041f30 in the shared simple-light map before the
 // standard light's first use, and the standard light's first use then overwrites it with 0x106abb0's. (The two image records
@@ -298,9 +309,11 @@ struct Maps {
 // Everything one side holds: the planted statics (restored at the end) and, for the original, the maps placed.
 struct Side2 {
     Statics base{kBase}, objectGraph{kObjectGraph}, node{sgfx::kNodeRegistry}, transform{sgfx::kTransformRegistry},
-        simple{kSimple}, standard{kStandard}, builder{kBuilder}, tssg{kTssg}, displayList{kDisplayList};
+        simple{kSimple}, standard{kStandard}, builder{kBuilder}, tssg{kTssg}, displayList{kDisplayList},
+        cameraEffects{kCameraEffects}, cameraManager{kCameraManager};
     cEventAttributeMap *baseMap = nullptr, *ogMap = nullptr, *nodeMap = nullptr, *transformMap = nullptr, *simpleMap = nullptr,
-                       *standardMap = nullptr, *builderMap = nullptr, *tssgMap = nullptr, *displayListMap = nullptr;
+                       *standardMap = nullptr, *builderMap = nullptr, *tssgMap = nullptr, *displayListMap = nullptr,
+                       *cameraEffectsMap = nullptr, *cameraManagerMap = nullptr;
     shape::StandIn baseStand{0x1485f0, &cAbstractBehaviorType::RegistryFor, &pdfx::StandRegistry<kBaseMap>};
 
     Side2()
@@ -355,10 +368,10 @@ struct Side2 {
             ctx.Original<Thiscall>(0x1464f0)(nullptr);
             tssgMap = tssg.Place(baseMap);
             cEventAttribute record = *GameAddress<const cEventAttribute>(0xff7890);
-            record.mWord14 = 4;
+            record.mDataSize = 4;
             ctx.Original<Fn>(0x253de0)(0xca7ccbbc, &record);
             record = *GameAddress<const cEventAttribute>(0xff78a8);
-            record.mWord14 = 4;
+            record.mDataSize = 4;
             ctx.Original<Fn>(0x253de0)(0x2b5745f8, &record);
             break;
         }
@@ -366,8 +379,28 @@ struct Side2 {
             ctx.Original<Thiscall>(0x1464f0)(nullptr);
             displayListMap = displayList.Place(baseMap);
             cEventAttribute record = *GameAddress<const cEventAttribute>(0x106df00);
-            record.mWord14 = 4;
+            record.mDataSize = 4;
             ctx.Original<Fn>(0xaa2210)(0xca7ccbbc, &record);
+            break;
+        }
+        case Reg::CameraEffects: { // the holder 0x3602a0: the base events, then the mouse, key and render scene events
+            ctx.Original<Thiscall>(0x1464f0)(nullptr);
+            cameraEffectsMap = cameraEffects.Place(baseMap);
+            for (uint32_t at : {0x10080b0u, 0x10080c8u, 0x1008140u}) {
+                cEventAttribute record = *GameAddress<const cEventAttribute>(at);
+                record.mDataSize = 4;
+                ctx.Original<Fn>(0x361720)(record.mId, &record);
+            }
+            break;
+        }
+        case Reg::CameraManager: { // the holder 0xcc2390: the base events, ViewerUpdated (0x1088d9c, its last word 0xc as it
+                                   // is) and CanvasEvent (0x1088db4, its last word made 4)
+            ctx.Original<Thiscall>(0x1464f0)(nullptr);
+            cameraManagerMap = cameraManager.Place(baseMap);
+            ctx.Original<Fn>(0xcc3550)(0xeb0ec49a, GameAddress<const cEventAttribute>(0x1088d9c));
+            cEventAttribute record = *GameAddress<const cEventAttribute>(0x1088db4);
+            record.mDataSize = 4;
+            ctx.Original<Fn>(0xcc3550)(record.mId, &record);
             break;
         }
         }
@@ -382,6 +415,8 @@ struct Side2 {
         case Reg::Builder: maps.Add(builderMap); break;
         case Reg::Tssg: maps.Add(tssgMap); break;
         case Reg::DisplayList: maps.Add(displayListMap); break;
+        case Reg::CameraEffects: maps.Add(cameraEffectsMap); break;
+        case Reg::CameraManager: maps.Add(cameraManagerMap); break;
         }
         return maps;
     }
@@ -397,6 +432,8 @@ void ResetAll()
     nGZSceneGraph::cGeometryBuilderBehaviorTraits::ResetRegistryForTest();
     nTSSG::cTSSGSystemBehaviorTraits::ResetRegistryForTest();
     nGZSceneGraph::behavior_copies::ResetDisplayListRegistryForTest();
+    nGZSceneGraph::behavior_copies::ResetCameraEffectsRegistryForTest();
+    nTS::behavior_copies::ResetCameraControllerManagerRegistryForTest();
 }
 
 uint32_t RvaOf(Reg which)
@@ -408,6 +445,8 @@ uint32_t RvaOf(Reg which)
     case Reg::Builder: return 0xa453a0;
     case Reg::Tssg: return 0x253de0;
     case Reg::DisplayList: return 0xaa2210;
+    case Reg::CameraEffects: return 0x361720;
+    case Reg::CameraManager: return 0xcc3550;
     }
     return 0;
 }
@@ -421,6 +460,8 @@ cEventAttributeMap *OursCall(Reg which, uint32_t id, const cEventAttribute *attr
     case Reg::Builder: return nGZSceneGraph::cGeometryBuilderBehaviorTraits::RegistryFor(id, attribute);
     case Reg::Tssg: return nTSSG::cTSSGSystemBehaviorTraits::RegistryFor(id, attribute);
     case Reg::DisplayList: return nGZSceneGraph::behavior_copies::DisplayListRegistryFor(id, attribute);
+    case Reg::CameraEffects: return nGZSceneGraph::behavior_copies::CameraEffectsRegistryFor(id, attribute);
+    case Reg::CameraManager: return nTS::behavior_copies::CameraControllerManagerRegistryFor(id, attribute);
     }
     return nullptr;
 }
@@ -519,6 +560,67 @@ DIFF_TEST(SG_TSSGSystem_Registry, 0x253de0) { sm::CompareSm(ctx, sm::Reg::Tssg);
 
 DIFF_TEST(SG_DisplayList_Registry, 0xaa2210) { sm::CompareSm(ctx, sm::Reg::DisplayList); }
 
+DIFF_TEST(SG_CameraEffects_Registry, 0x361720) { sm::CompareSm(ctx, sm::Reg::CameraEffects); }
+
+DIFF_TEST(TS_CameraControllerManager_Registry, 0xcc3550) { sm::CompareSm(ctx, sm::Reg::CameraManager); }
+
+// ---- the sinks' registry getters: 0x61fea4 (main toolbar sink) and 0x60e453 (screen grabber) ----
+// Each is a no-argument getter over the function-local map of a sink (0x62039d / 0x60e617 with id 0). The first-use build is
+// planted on the original side as above (base events, the map a copy of the base registry with its guards and once byte done,
+// the holder's registering body 0x618e47 / 0x60da52 run for real over it); ours starts from nothing and builds on first use.
+// Compared: the returned map (stable, and the same on a second call) and every record of it, and the base registry.
+// The original side runs, for real, the registering body of the once-only holder behind each getter. Toolbar: holder 0x6183d4 -> 0x618e47 and its nine
+// record helpers 0x618ea3 0x618ed2 0x618f1f 0x618f4e 0x618f7d 0x618fac 0x618fdb 0x61900a 0x619039 -> map builder 0x62039d.
+// Screen grabber: holder 0x60d9ac -> 0x60da52 / 0x60da6e -> map builder 0x60e617. Our getters fold all of it.
+namespace getters {
+
+void Compare(difftest::Context &ctx, bool toolbar)
+{
+    const sgfx::RegistryStatics &at = toolbar ? sm::kMainToolbar : sm::kScreenGrabber;
+    const uint32_t rva = toolbar ? 0x61fea4 : 0x60e453;
+    for (uint32_t seed = 1; seed <= 40; ++seed) {
+        std::string snapshots[2];
+        for (int side = 0; side < 2; ++side) {
+            const bool ours = side == 1;
+            sm::Side2 s;
+            Statics sink(at);
+            if (ours) {
+                nTS::behavior_copies::ResetMainToolbarRegistryForTest();
+                nTS::behavior_copies::ResetScreenGrabberRegistryForTest();
+            } else {
+                ctx.Original<Thiscall>(0x1464f0)(nullptr);
+                sink.Place(s.baseMap);
+                alignas(4) uint8_t holder[16] = {};
+                ctx.Original<Thiscall>(toolbar ? 0x618e47 : 0x60da52)(holder); // the holder's own registrations
+            }
+            const auto get = [&]() -> cEventAttributeMap * {
+                if (ours)
+                    return toolbar ? nTS::behavior_copies::MainToolbarRegistry() : nTS::behavior_copies::ScreenGrabberRegistry();
+                return ctx.Original<Fn0>(rva)();
+            };
+            cEventAttributeMap *const first = get();
+            const bool stable = get() == first;
+            const cEventAttributeMap *const base = ours ? cAbstractBehaviorType::Registry() : s.baseMap;
+            snapshots[side] = std::string(stable ? "stable " : "MOVED ") + Snapshot(first) + " | base " + Snapshot(base);
+            if (ours) {
+                nTS::behavior_copies::ResetMainToolbarRegistryForTest();
+                nTS::behavior_copies::ResetScreenGrabberRegistryForTest();
+            }
+        }
+        ++ctx.cases;
+        if (snapshots[0] != snapshots[1]) {
+            ctx.Fail("seed %u:\n  original %s\n  ours     %s", seed, snapshots[0].c_str(), snapshots[1].c_str());
+            return;
+        }
+    }
+}
+
+} // namespace getters
+
+DIFF_TEST(TS_MainToolbar_Registry, 0x61fea4) { getters::Compare(ctx, true); }
+
+DIFF_TEST(TS_ScreenGrabber_Registry, 0x60e453) { getters::Compare(ctx, false); }
+
 // ---- the event-registering bodies the holders run: 0x2570a0, 0x257030 and 0x257110 ----
 // Each is a thiscall whose `this` is unused and returned: it runs the one below it (0x1464f0 / 0x2570a0 / 0x257030) and then
 // stores its own events through its registry's RegistryFor (0x264010 / 0x263f30 / 0x2640f0). The callees are stood in on both
@@ -549,10 +651,10 @@ __declspec(noinline) cEventAttributeMap *__cdecl StandRegistry(uint32_t id, cons
     gLog.push_back(id);
     gLog.push_back(attribute->mId);
     gLog.push_back(TextHash(attribute->mName));
-    gLog.push_back(attribute->mWord08);
-    gLog.push_back(attribute->mWord0C);
-    gLog.push_back(attribute->mWord10);
-    gLog.push_back(attribute->mWord14);
+    gLog.push_back(attribute->mCount);
+    gLog.push_back(attribute->mTypeId);
+    gLog.push_back(attribute->mKind);
+    gLog.push_back(attribute->mDataSize);
     return reinterpret_cast<cEventAttributeMap *>(uintptr_t(0x1000 + Tag));
 }
 

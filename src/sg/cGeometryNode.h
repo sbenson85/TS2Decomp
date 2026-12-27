@@ -28,6 +28,7 @@
 // the device-object helper 0xa419e0, the event registry 0xa42f30 and the subset iterators (cGeometryNodeIterators.h)
 // are ours (lane QZ, part 6). The render slots are this class's own bodies: every vtable holding them is a class
 // derived from this one (the nTSSG geometry nodes), so they are hooked like the node's slots.
+#include "compgeom/CompGeom.h"
 #include "game/owned.h"
 #include "sg/SGNodeTemplates.h"
 #include "sg/cIGeometryRender.h"
@@ -36,10 +37,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace nGZGraphic4 {
+class cIVertexFormat;
+} // namespace nGZGraphic4
 
 namespace nGZSceneGraph {
 
@@ -116,6 +122,18 @@ struct cGeometryNodeCell {
 };
 static_assert(sizeof(cGeometryNodeCell) == 4, "cGeometryNodeCell size");
 
+// A subset key made in place in the map's new node: the cell copied through the pool (ServiceCell::ConstructCopy) once
+// the node is allocated, as the original's insert does.
+struct CellCopy {
+    const decltype(cGeometryNodeCell::mCell) *src;
+    operator cGeometryNodeCell() const
+    {
+        cGeometryNodeCell cell;
+        cell.mCell.ConstructCopy(src);
+        return cell;
+    }
+};
+
 // What SetBounds (slot 40) is handed: objects asked through their slot 3 (an interface lookup: id, out) for 0x5ce57549.
 // Only that slot is known.
 class cIGeometryBoundsSource : public cIGZUnknown {
@@ -141,32 +159,82 @@ struct cGeometryNodeElement {
     cGeometryNodeElement(const cGeometryNodeElement &other);
     cGeometryNodeElement &operator=(const cGeometryNodeElement &) = delete;
 
-    uint32_t mWords[13] = {};       // +0x00 (+0x00 / +0x04 / +0x4c / +0x50 are what slot 7 forwards)
+    // +0x00 .. +0x33: what slot 5 (GetDrawInfo) hands out.
+    uint32_t mVertexCount = 0;      // +0x00
+    uint32_t mPrimitiveCount = 0;   // +0x04
+    uint32_t mDrawOrder = 0;        // +0x08 the group's draw order, -1 for a node's own elements
+    nGZGraphic4::cIVertexFormat *mVertexFormat = nullptr; // +0x0c not counted
+    uint32_t mBoneCount = 0;        // +0x10
+    const uint32_t *mBoneIndices = nullptr; // +0x14 mIndices' data, or null
+    uint32_t mNamePairCount = 0;    // +0x18
+    nGZCompGeom::BoundBox mBox{};   // +0x1c
     uint16_t mPrepared = 0;         // +0x34 cleared by ReleaseElementResources
-    uint16_t mPad36 = 0;
+    // UNKNOWN: +0x36: the copy constructor carries it with +0x30 .. +0x37 as one 8-byte move (0xa3db40); beside it,
+    // ReleaseElementResources clears only the 16-bit word at +0x34 (0xa3eda0). No reader is known.
+    uint16_t mUnidentified36 = 0;
     cGeometryNodeCell mName;        // +0x38 the element's name (slot 45's text, slot 46's handle)
-    uint32_t mWord3c = 0;           // +0x3c
+    uint32_t mGroup = 0;            // +0x3c the container's primitive group, -1 (negative) when none
     std::vector<uint32_t> mIndices; // +0x40
-    uint32_t mWord4c = 0;           // +0x4c
-    uint32_t mWord50 = 0;           // +0x50
+    uint32_t mPrimitiveType = 0;    // +0x4c as DrawIndexedPrimitive takes it (1 lines, 3 triangles)
+    uint32_t mFirstIndex = 0;       // +0x50
+    uint32_t FirstIndex() const { return mFirstIndex; } // where the element starts in the shared index buffer
+    uint32_t FirstVertex() const { return mBaseVertex; } // and in the shared vertex buffer
+    void SetDrawOrder(uint32_t order) { mDrawOrder = order; }
+    // What a node that builds its own elements fills as well (cTerrainGeometryNode, 0x3b9dd0 / 0x3ba520).
+    void SetCounts(uint32_t vertices, uint32_t primitives)
+    {
+        mVertexCount = vertices;
+        mPrimitiveCount = primitives;
+    }
+    void SetVertexFormat(nGZGraphic4::cIVertexFormat *format) { mVertexFormat = format; } // not counted
+    template <class Box> void SetBounds(const Box &box)
+    {
+        static_assert(sizeof(Box) == sizeof(nGZCompGeom::BoundBox), "a box");
+        std::memcpy(&mBox, &box, sizeof box);
+    }
+    void SetGroup(uint32_t group, uint32_t primitiveType, uint32_t firstIndex)
+    {
+        mGroup = group;
+        mPrimitiveType = primitiveType;
+        mFirstIndex = firstIndex;
+    }
+    void SetVertexRange(uint32_t firstVertex, uint32_t stride)
+    {
+        mBaseVertex = firstVertex;
+        mStateBlockBaseVertex = firstVertex;
+        mStride0 = stride;
+    }
     cGeometryNodeRef<cIGZUnknown> mRefs[6]; // +0x54 .. +0x68: [2] .. [5] the device objects (+0x5c .. +0x68)
-    uint32_t mTail[4] = {};         // +0x6c .. +0x78
+    uint32_t mBaseVertex = 0;           // +0x6c the first vertex in the shared vertex buffer (ProcessVertices, software draws)
+    uint32_t mStateBlockBaseVertex = 0; // +0x70 the base the state-block draw takes
+    uint32_t mStride0 = 0;              // +0x74 stream 0's vertex size
+    uint32_t mStride1 = 0;              // +0x78 stream 1's (0: no second stream)
 };
 static_assert(sizeof(cGeometryNodeElement) == 0x7c, "cGeometryNodeElement size");
 
-// The 16-byte records at +0x84 (a counted reference, then three words).
+// The 16-byte records at +0x84 (a counted vertex format, then where its vertices are).
 struct cGeometryNodeRefRecord {
     cGeometryNodeCopiedRef<cIGZUnknown> mRef; // copied on growth (0x2eb430), as the part list
-    uint32_t mWords[3] = {};
+    uint32_t mVertexCount = 0;  // +4
+    uint32_t mBaseVertex = 0;   // +8 the first vertex in the shared stream-0 buffer
+    uint32_t mStream1Start = 0; // +0xc the first vertex in the device-format stream
 };
 static_assert(sizeof(cGeometryNodeRefRecord) == 0x10, "cGeometryNodeRefRecord size");
 
-struct cGeometryNodeRecord24 {
-    uint32_t mWords[6];
+// The bounds records (one per transform) and the transforms with their inverses.
+using cGeometryNodeRecord24 = nGZCompGeom::BoundBox;
+using cGeometryNodeRecord28 = nGZCompGeom::RigidTransform3;
+
+// The 44 bytes the render face hands out: the counts, the transforms and their inverses (null when none), the box.
+struct cGeometryRenderInfo {
+    uint32_t mElementCount;
+    uint32_t mNameCount;
+    uint32_t mTransformCount;
+    const cGeometryNodeRecord28 *mTransforms;
+    const cGeometryNodeRecord28 *mInverseTransforms;
+    nGZCompGeom::BoundBox mBox;
 };
-struct cGeometryNodeRecord28 {
-    uint32_t mWords[7];
-};
+static_assert(sizeof(cGeometryRenderInfo) == 0x2c, "cGeometryRenderInfo layout");
 
 // What slots 42 / 44 hand out: three counted iterators (the cursor, the begin, the end).
 struct cGeometrySubsetRange {
@@ -196,10 +264,10 @@ public:
     virtual cGeometrySubsetRange *GetSubsetNames(cGeometrySubsetRange *out) = 0;     // 42 (0xa436a0)
     virtual uint32_t CountSubset(const char *name) = 0;                              // 43 (0xa428d0)
     virtual cGeometrySubsetRange *GetSubsetParts(cGeometrySubsetRange *out, const char *name) = 0; // 44 (0xa43770)
-    virtual uint32_t GetElementName(uint32_t index) = 0;                             // 45 (0xa42980): the text
+    virtual const char *GetElementName(uint32_t index) = 0;                             // 45 (0xa42980): the text
     virtual uint32_t GetElementNameHandle(uint32_t index) = 0;                       // 46 (0xa429a0)
-    virtual uint32_t GetNameA(uint32_t index) = 0;                                   // 47 (0xa42800): +0x10c's text
-    virtual uint32_t GetNameB(uint32_t index) = 0;                                   // 48 (0xa427e0): +0x118's text
+    virtual const char *GetNameA(uint32_t index) = 0;                                   // 47 (0xa42800): +0x10c's text
+    virtual const char *GetNameB(uint32_t index) = 0;                                   // 48 (0xa427e0): +0x118's text
     virtual void *GetBoundsInfo() = 0;                                               // 49 (0xa430b0: this + 0x90)
 };
 
@@ -233,12 +301,12 @@ public:
     static constexpr uint32_t kDeviceEvent = 0xca7ccbbc;  // the graphic system's device event (connected in the constructor)
     static constexpr uint32_t kBuiltEvent = 0x9bb24282;   // Rebuild tells the listeners
     static constexpr uint32_t kBuiltQuery = 0x2a7e3a48;   // and asks them
-    static constexpr uint32_t kFlagCheckIntegrity = 2;    // flags bit 1: read and written as a byte
+    static constexpr uint32_t kFlagVisualize = 2; // flags bit 1 (serialised as a byte): add the normal/tangent elements
 
     // 0xa3dd80: the node and the cSGResource part, every member empty, Reset and ReleaseElementResources, then connected
     // to the graphic system's device event.
     cGeometryNode();
-    // 0xa3e320: the parts cleared (ClearParts), then the members, the cSGResource part and the node.
+    // 0xa3e320 (deleting 0xa3e6e0): the parts cleared (ClearParts), then the members, the cSGResource part and the node.
     ~cGeometryNode() override;
     cGeometryNode(const cGeometryNode &) = delete;
     cGeometryNode &operator=(const cGeometryNode &) = delete;
@@ -252,7 +320,7 @@ public:
     uint32_t Release() override;                            // 0xa43040
 
     // ---- the behaviour ----
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0xa42760
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0xa42760
     void NotifyListeners(uint32_t type, uint32_t arg1, void *data) override;        // 0xa43410
     bool AskListeners(uint32_t type, uint32_t arg1, void *data) override;           // 0xa42510
 
@@ -277,17 +345,17 @@ public:
     cGeometrySubsetRange *GetSubsetNames(cGeometrySubsetRange *out) override;
     uint32_t CountSubset(const char *name) override;
     cGeometrySubsetRange *GetSubsetParts(cGeometrySubsetRange *out, const char *name) override;
-    uint32_t GetElementName(uint32_t index) override;
+    const char *GetElementName(uint32_t index) override;
     uint32_t GetElementNameHandle(uint32_t index) override;
-    uint32_t GetNameA(uint32_t index) override;
-    uint32_t GetNameB(uint32_t index) override;
+    const char *GetNameA(uint32_t index) override;
+    const char *GetNameB(uint32_t index) override;
     void *GetBoundsInfo() override;
 
     // ---- cIGZPersistSerializableReferent (+8, and the virtual base's 3-6) ----
     void Read(ifaces::cIGZPersistReader *reader) override;  // 0xa42bb0
     cPersistTypeInfo GetTypeInfo() override;                 // 0xa43890: {"cGeometryNode", 0x7ba3838c, 12}
     void Write(ifaces::cIGZPersistWriter *writer) override; // 0xa43950
-    uint32_t GetOwnerInfo() override;                        // 0xa431c0: the cSGResource part's
+    void *GetOwnerInfo() override;                        // 0xa431c0: the cSGResource part's
 
     // ---- cIGZPersistResource (+0x14) ----
     uint32_t GetRefCount() override; // 0xa42640: the node's count
@@ -304,10 +372,30 @@ public:
     // 6 (0xa429b0): element `index`'s vertices processed (software vertex processing) into the context's dynamic array
     // (`flag` low byte: mVertices, else mVerticesB) with `declaration` (a cIVertexDeclarationDX); the first vertex, or
     // 0xffffffff when the array is too small.
-    uint32_t Prepare(uint32_t index, uint32_t context, uint32_t declaration, uint32_t flag) override;
+    uint32_t Prepare(uint32_t index, cGeometryRenderContext *context, nGZGraphic4::cIVertexDeclarationDX *declaration,
+                     uint32_t flag) override;
     void Begin(uint32_t index, cGeometryRenderContext *context, uint32_t first) override; // 7 (0xa423c0)
     // 8 (0xa435d0): element `index` drawn, by its state block (`hardware`) or its declarations; the base vertex.
     uint32_t Render(uint32_t index, cGeometryRenderContext *context, uint8_t hardware, uint32_t flag) override;
+
+    // ---- what a node that builds its own geometry fills ----
+    void SetElementCount(uint32_t count) { mRenderInfo.mElementCount = count; } // what GetFlags hands the renderer first
+    // The node's box.
+    template <class Box> void SetRenderBounds(const Box &box)
+    {
+        static_assert(sizeof(Box) == 6 * sizeof(uint32_t), "a box");
+        std::memcpy(&mRenderInfo.mBox, &box, sizeof box);
+    }
+    template <class Box> Box RenderBounds() const
+    {
+        static_assert(sizeof(Box) == 6 * sizeof(uint32_t), "a box");
+        Box box;
+        std::memcpy(&box, &mRenderInfo.mBox, sizeof box);
+        return box;
+    }
+
+    // The word beside the bounds list's count: the list's first entry.
+    void PointBoundsDataAtList() { mBoundsData = mBounds.data(); }
 
     // ---- the helpers (no slots) ----
     void Reset();                   // 0xa3ee00: every built thing emptied
@@ -330,25 +418,25 @@ public:
 
     // +0x44 the subset names (string-pool cells, closed with their nodes: 0x2eb770) to their parts
     std::multimap<cGeometryNodeCell, uint32_t, cGeometryNodeCellLess> mSubsets;
-    uint32_t mRenderInfo[11] = {};                   // +0x4c slot 4's flags, then what part 6 keeps
+    cGeometryRenderInfo mRenderInfo{};                // +0x4c slot 3 (cIGeometryRender) hands out its address
     std::vector<cGeometryNodeElement> mElements;     // +0x78
     std::vector<cGeometryNodeRefRecord> mRecords;    // +0x84
     uint32_t mBoundsInfo = 0;                        // +0x90 slot 49 hands out its address
-    uint32_t mWord94 = 0;                            // +0x94
+    cGeometryNodeRecord24 *mBoundsRecords = nullptr; // +0x94 the records slot 49 hands out after the count
     uint32_t mBoundsCount = 0;                       // +0x98 SetBounds: the count
-    uint32_t mBoundsData = 0;                        // +0x9c SetBounds: the array
-    std::vector<cGeometryNodeRecord24> mRecords24;   // +0xa0
+    const cGeometryNodeCopiedRef<cIGZUnknown> *mBoundsData = nullptr; // +0x9c SetBounds: the array
+    std::vector<cGeometryNodeRecord24> mBoundingBoxes;   // +0xa0
     std::vector<cGeometryNodeCopiedRef<cIGZUnknown>> mBounds; // +0xac SetBounds' objects (each asked for 0x5ce57549)
-    cGeometryNodeRef<cIGZUnknown> mRefB8;            // +0xb8
-    cGeometryNodeRef<cIGZUnknown> mRefBC;            // +0xbc a device object (the device event drops it)
-    cGeometryNodeRef<cIGZUnknown> mRefC0;            // +0xc0
-    cGeometryNodeRef<cIGZUnknown> mRefC4;            // +0xc4 a device object
+    cGeometryNodeRef<cIGZUnknown> mIndexArray;            // +0xb8
+    cGeometryNodeRef<cIGZUnknown> mVertexArray;            // +0xbc the stream 0 vertex array (the device event drops it)
+    cGeometryNodeRef<cIGZUnknown> mSecondStreamArray;            // +0xc0 the second stream for software processing
+    cGeometryNodeRef<cIGZUnknown> mDeviceSecondStreamArray;            // +0xc4 the second stream on the device
     std::vector<nGZEvent::cIAbstractBehavior *> mListeners; // +0xc8 uncounted
     std::vector<cGeometryNodeCopiedRef<cIGeometryBuilder>> mParts; // +0xd4
     cGeometryNodeRef<cIGeometryDataContainer> mContainer;    // +0xe0
     cGZPersistResourceKey mKey = {};                 // +0xe4 the container's key (type 0: built from the parts)
-    std::vector<cGeometryNodeRecord28> mRecordsF4;   // +0xf4
-    std::vector<cGeometryNodeRecord28> mRecords100;  // +0x100
+    std::vector<cGeometryNodeRecord28> mTransforms;   // +0xf4
+    std::vector<cGeometryNodeRecord28> mInverseTransforms;  // +0x100
     std::vector<cGeometryNodeCell> mNamesA;          // +0x10c slot 47's
     std::vector<cGeometryNodeCell> mNamesB;          // +0x118 slot 48's
     uint32_t mFlags = 0;                             // +0x124 slots 31 / 41
@@ -370,7 +458,7 @@ struct cGeometryNodeAdapters {
     static void __fastcall ReleaseElementResources(Self *self, void *);                        // 0xa3ed70
     static bool __fastcall QueryInterface(Self *self, void *, uint32_t iid, void **out);       // 0xa42b20
     static uint32_t __fastcall Release(Self *self, void *);                                    // 0xa43040
-    static void __fastcall OnEvent(Self *self, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3); // 0xa42760
+    static void __fastcall OnEvent(Self *self, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3); // 0xa42760
     static void __fastcall NotifyListeners(Self *self, void *, uint32_t type, uint32_t arg1, void *data);       // 0xa43410
     static bool __fastcall AskListeners(Self *self, void *, uint32_t type, uint32_t arg1, void *data);          // 0xa42510
     static void __fastcall Connect(Self *self, void *, uint32_t event, cIGZUnknown *target, uint32_t targetEvent);    // 0xa3f0e0
@@ -401,10 +489,21 @@ struct cGeometryNodeAdapters {
     static constexpr int kRenderOffset = 0x40;
     static bool __fastcall ResetDeviceState(Self *self, void *, uint32_t declarations, uint32_t stateBlocks); // 0xa419e0
     static bool __fastcall IsSupported(void *face, void *, uint32_t what);                                     // 0xa41ee0
-    static uint32_t __fastcall Prepare(void *face, void *, uint32_t index, uint32_t context, uint32_t declaration,
+    static uint32_t __fastcall Prepare(void *face, void *, uint32_t index, cGeometryRenderContext *context,
+                                       nGZGraphic4::cIVertexDeclarationDX *declaration,
                                        uint32_t flag);                                                         // 0xa429b0
     static uint32_t __fastcall Render(void *face, void *, uint32_t index, cGeometryRenderContext *context,
                                       uint32_t hardware, uint32_t flag);                                       // 0xa435d0
+    static void __fastcall SetBuildFlags(Self *self, void *, uint32_t flags); // 0xa43510
+    static uint8_t __fastcall FindPart(Self *self, void *, uint32_t iid, void **out); // 0xa42ac0
+    static void __fastcall SetContainer(Self *self, void *, cIGeometryDataContainer *container); // 0xa43530
+    static const char *__fastcall GetElementName(Self *self, void *, uint32_t index); // 0xa42980
+    static uint32_t __fastcall GetElementNameHandle(Self *self, void *, uint32_t index); // 0xa429a0
+    static const char *__fastcall GetNameA(Self *self, void *, uint32_t index); // 0xa42800
+    static const char *__fastcall GetNameB(Self *self, void *, uint32_t index); // 0xa427e0
+    static uint32_t *__fastcall GetDrawInfo(void *face, void *, uint32_t index); // 0xa42970
+    static void __fastcall Begin(void *face, void *, uint32_t index, cGeometryRenderContext *context, uint32_t first); // 0xa423c0
+    static void __fastcall DestructElement(cGeometryNodeElement *self, void *) { self->~cGeometryNodeElement(); } // 0x2ecb00
 };
 
 } // namespace nGZSceneGraph

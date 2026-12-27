@@ -26,7 +26,9 @@ constexpr uint32_t kSunMap = 0x248;
 constexpr int kGridMax = 12;
 
 alignas(16) uint8_t gObject[kObjectSize];
-alignas(16) cLightSet gSets[3];
+// The sets as raw bytes (the tests fill every word, the name's too): storage, not constructed light sets.
+alignas(16) uint8_t gSetBytes[3][sizeof(cLightSet)];
+cLightSet *const gSets = reinterpret_cast<cLightSet *>(gSetBytes);
 alignas(16) float gSky[4][0x8c / 4];
 alignas(16) float gGrid[(kGridMax + 3) * (kGridMax + 3)];
 const void *gMaps[3];
@@ -126,7 +128,7 @@ void Build(uint32_t seed)
 {
     std::mt19937 gen(seed);
     for (auto &b : gObject) b = uint8_t(gen());
-    for (auto &s : gSets) FillSet(gen, reinterpret_cast<uint8_t *>(&s));
+    for (auto &bytes : gSetBytes) FillSet(gen, bytes);
     FillSet(gen, gObject + 0x2d0);
     const unsigned sets = gen() % 4;
     Put(0x98, P(gSets)), Put(0x9c, P(gSets + sets)), Put(0xa0, P(gSets + 3));
@@ -194,7 +196,7 @@ Blob End(const uint32_t *values, unsigned count)
         o.push_back(w);
     }
     const auto *s = reinterpret_cast<const uint32_t *>(gSets);
-    for (size_t i = 0; i < sizeof(gSets) / 4; ++i) o.push_back(s[i]);
+    for (size_t i = 0; i < sizeof(gSetBytes) / 4; ++i) o.push_back(s[i]);
     return o;
 }
 

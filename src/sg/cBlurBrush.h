@@ -24,13 +24,15 @@
 #include <cstddef>
 #include <cstdint>
 
+TS2_OWNED_STATIC(float, 10da49c)[4]; // the colour Draw clears the target to (zero; nothing in the image writes it)
+
 namespace nGZGraphic4 {
 class cIDeviceResource;
 }
 
 namespace nTSSG {
 
-class cBlurBrush final : public nGZGraphic4::cIDraw2DMaterial {
+class cBlurBrush : public nGZGraphic4::cIDraw2DMaterial {
 public:
     static constexpr uint32_t kSize = 0x2c;
     static constexpr uint32_t kIidBrush = 0xdc004962; // nGZGraphic4::cIBrush
@@ -40,8 +42,9 @@ public:
     bool QueryInterface(uint32_t riid, void **out) override; // 0x3cab10: ids 1 and 0xdc004962
     uint32_t AddRef() override;                              // shared 0x148fb0
     uint32_t Release() override;                             // shared 0x2c1170: at zero the deleting destructor (slot 5)
-    // 0x3ca920: the kept block while it is created; else a new one (0 when the texture cannot be restored).
-    uint32_t GetStateBlock(nGZGraphic4::cIDraw2D *draw2d, nGZGraphic4::cIDeviceDX *device) override;
+    // 0x3ca920: the kept block while it is created; else a new one (nullptr when the texture cannot be restored).
+    nGZGraphic4::cIDeviceResource *GetStateBlock(nGZGraphic4::cIDraw2D *draw2d,
+                                                 nGZGraphic4::cIDeviceDX *device) override;
     // 0x3ca2a0: the clear, then the (2r + 1)^2 passes (nothing without a ready device or a state block).
     void Draw(nGZGraphic4::cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *values) override;
     virtual ~cBlurBrush();                         // 5: 0x3c9ff0 (deleting), 0x3c9f40: the state block, then the texture

@@ -19,17 +19,6 @@ using legacy_script::FlagAttribute;
 using legacy_script::Of;
 using legacy_script::Text;
 
-// A UI defaults font entry (the defaults' FindFontEntry answer): slot 5 gives its name.
-class cIGZUIFontEntry {
-public:
-    virtual void vf0() = 0;
-    virtual void vf1() = 0;
-    virtual void vf2() = 0;
-    virtual void vf3() = 0;
-    virtual void vf4() = 0;
-    virtual const char *GetName() = 0; // 5
-};
-
 constexpr uint32_t kFlagDisplayRoot = 2;
 constexpr uint32_t kFlagDisplayNodeIcons = 4;
 constexpr uint32_t kFlagDisplayTreeLines = 8;
@@ -103,7 +92,7 @@ void __cdecl WriteTreeViewAttributes(cIGZWinTreeView *face, cRZString *out)
     // The root.
     {
         LegacyText text;
-        text.mText.Assign(*face->GetNodeText(0));
+        text.mText = *face->GetNodeText(0);
         AppendQuotedAttribute(out, Of(Text("roottext")), &text.mText);
     }
     static const char *const kRootIcons[kSlotCount] = {"rooticon", "rooticonselected", "rooticonexpanded",
@@ -141,7 +130,7 @@ void __cdecl WriteTreeViewAttributes(cIGZWinTreeView *face, cRZString *out)
     for (const auto &entry : *nodeNumbers) {
         const uint32_t node = entry.second;
         LegacyText text;
-        text.mText.Assign(*face->GetNodeText(node));
+        text.mText = *face->GetNodeText(node);
 
         const char *parent = "Root";
         const uint32_t parentNumber = face->GetNodeParent(node);
@@ -166,9 +155,9 @@ void __cdecl WriteTreeViewAttributes(cIGZWinTreeView *face, cRZString *out)
         if (nodeFonts) {
             const auto found = nodeFonts->find(entry.first);
             if (found != nodeFonts->end()) {
-                if (auto *fontEntry = static_cast<cIGZUIFontEntry *>(UIDefaults()->FindFontEntry(found->second))) {
+                if (cIGZString *fontName = UIDefaults()->GetFontName(found->second)) {
                     font.mText.FromChar("");
-                    font.mText.Sprintf("%s", fontEntry->GetName());
+                    font.mText.Sprintf("%s", fontName->ToChar());
                 }
             }
         }

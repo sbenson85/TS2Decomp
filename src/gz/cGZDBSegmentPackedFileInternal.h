@@ -45,6 +45,44 @@
 
 namespace gz_dbsegment_detail {
 
+// Layout of a 3-dword DBPF index entry returned by cIGZDBPFIndex::FindRecord / FindRecordForWrite.
+struct DBPFRecordEntry {
+    static constexpr uint32_t kFullSizeMask = 0x7fffffffu;
+    static constexpr uint32_t kFlagBit = 0x80000000u;
+
+    uint32_t offset;          // +0x00: byte offset from package base
+    uint32_t storedSize;      // +0x04: bytes stored in the file
+    uint32_t fullSizeAndFlag; // +0x08: uncompressed size in bits 0..30, flag in bit 31
+
+    uint32_t FullSize() const { return fullSizeAndFlag & kFullSizeMask; }
+    bool Flag() const { return (fullSizeAndFlag & kFlagBit) != 0; }
+    bool IsCompressed() const { return FullSize() > storedSize; }
+    void SetFullSize(uint32_t size) { fullSizeAndFlag = (fullSizeAndFlag & kFlagBit) | (size & kFullSizeMask); }
+};
+static_assert(offsetof(DBPFRecordEntry, offset) == 0, "DBPFRecordEntry::offset at +0x00");
+static_assert(offsetof(DBPFRecordEntry, storedSize) == 4, "DBPFRecordEntry::storedSize at +0x04");
+static_assert(offsetof(DBPFRecordEntry, fullSizeAndFlag) == 8, "DBPFRecordEntry::fullSizeAndFlag at +0x08");
+static_assert(sizeof(DBPFRecordEntry) == 12, "DBPFRecordEntry layout");
+
+inline const DBPFRecordEntry *AsRecordEntry(const uint32_t *entry)
+{
+    return reinterpret_cast<const DBPFRecordEntry *>(entry);
+}
+
+inline DBPFRecordEntry *AsRecordEntry(uint32_t *entry)
+{
+    return reinterpret_cast<DBPFRecordEntry *>(entry);
+}
+
+// Scoped lock guard for a segment's cRZCriticalSection.
+struct LockGuard {
+    cRZCriticalSection &lock;
+    explicit LockGuard(cRZCriticalSection &l) : lock(l) { lock.Lock(); }
+    ~LockGuard() { lock.Unlock(); }
+    LockGuard(const LockGuard &) = delete;
+    LockGuard &operator=(const LockGuard &) = delete;
+};
+
 // A resource key as the interfaces take it: the four dwords the file code passes around.
 inline const cGZPersistResourceKey *AsKey(const uint32_t *key)
 {
@@ -59,15 +97,10 @@ struct KeyCopy {
     const cGZPersistResourceKey *Get() const { return reinterpret_cast<const cGZPersistResourceKey *>(this); }
 };
 
-// The packed file a SegmentView (its +4 face) belongs to.
-inline cGZDBSegmentPackedFile *Primary(SegmentView *view)
+// The four dwords of a key, as the file code passes them around.
+inline const uint32_t *Words(const cGZPersistResourceKey &key)
 {
-    return reinterpret_cast<cGZDBSegmentPackedFile *>(reinterpret_cast<uint8_t *>(view) - 4);
-}
-
-inline const cGZDBSegmentPackedFile *Primary(const SegmentView *view)
-{
-    return reinterpret_cast<const cGZDBSegmentPackedFile *>(reinterpret_cast<const uint8_t *>(view) - 4);
+    return reinterpret_cast<const uint32_t *>(&key);
 }
 
 // The key order of the tree: (key[0], key[1], key[3], key[2]), each compared unsigned.
@@ -117,7 +150,7 @@ struct StoreKey {
 struct PendingOrder {
     bool operator()(const StoreKey &a, const StoreKey &b) const { return KeyLess(a.w, b.w); }
 };
-using PendingMap = std::map<StoreKey, void *, PendingOrder, GameAllocator<std::pair<const StoreKey, void *>>>;
+using PendingMap = std::map<StoreKey, cGZDBRecordPackedFile *, PendingOrder, GameAllocator<std::pair<const StoreKey, cGZDBRecordPackedFile *>>>;
 static_assert(sizeof(PendingMap) == 8, "PendingMap: head pointer and size");
 
 template <typename Map> inline typename Map::iterator MapIterator(void *node)
@@ -129,15 +162,13 @@ template <typename Map> inline typename Map::iterator MapIterator(void *node)
 }
 
 // The handle of a pending record: its sub-object (the record's address plus 4), or null.
-inline ifaces::cIGZPersistDBRecord *SubOf(void *record)
+inline cIGZPersistDBRecord *SubOf(void *record)
 {
-    return record != nullptr ? reinterpret_cast<ifaces::cIGZPersistDBRecord *>(static_cast<uint8_t *>(record) + 4) : nullptr;
+    return record != nullptr ? reinterpret_cast<cIGZPersistDBRecord *>(static_cast<uint8_t *>(record) + 4) : nullptr;
 }
-
-// 0x9ae5c0 (ours: LoadCachedIndex): the index from the segment cache. Answers nonzero in al when it did the work.
-inline uint8_t LoadIndex(void *primary)
+inline cIGZPersistDBRecord *SubOf(cGZDBRecordPackedFile *record)
 {
-    return static_cast<cGZDBSegmentPackedFile *>(primary)->LoadCachedIndex();
+    return record;
 }
 
 // What the slots that need the record store do first: when none exists, load the index, and when that answers 0, let
@@ -145,7 +176,7 @@ inline uint8_t LoadIndex(void *primary)
 inline void LoadStoreIfAbsent(cGZDBSegmentPackedFile *file)
 {
     if (file->mIndex != nullptr) return;
-    if (LoadIndex(file) == 0) file->EnsureLoaded();
+    if (file->LoadCachedIndex() == 0) file->EnsureLoaded();
 }
 
 // Empties one of the free-range trees (+0x184, +0x18c, +0x194): the library map's clear, which the game's code runs at

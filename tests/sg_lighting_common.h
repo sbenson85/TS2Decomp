@@ -161,4 +161,20 @@ struct SavedGlobals {
     }
 };
 
+// A node answering only its flag query (slot 48): flagged for 0xf when `hidden`. The scene walk's filter is asked about
+// one of each (its slot 0), so the filter is the objects filter on both sides whichever table it has.
+struct FlagNode {
+    void **vt;
+    uint32_t hidden;
+};
+bool __fastcall FlagNodeTest(FlagNode *self, void *, uint32_t bit) { return self->hidden && bit == 0xf; }
+void *gFlagNodeVt[49];
+uint32_t AskFilter(const void *filter, uint32_t hidden)
+{
+    gFlagNodeVt[48] = reinterpret_cast<void *>(&FlagNodeTest);
+    FlagNode node{gFlagNodeVt, hidden};
+    using Classify = uint32_t(__thiscall *)(const void *, const void *);
+    return reinterpret_cast<Classify>((*static_cast<void *const *const *>(filter))[0])(filter, &node);
+}
+
 } // namespace

@@ -12,6 +12,7 @@
 // sizes each side freed (difftest::FreeRecorder).
 #include "gzlog_support.h" // first: it defines NOMINMAX before windows.h
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "game/vtable.h"
@@ -38,7 +39,7 @@ namespace {
 
 constexpr uint32_t kThreadLoop = 0xc9e159, kThreadEntry = 0xc9e8ab, kReturnRecord = 0xc9d020;
 constexpr uint32_t kDestruct = 0xc9c843, kDeleting = 0xc9ca98, kDeletingThunk = 0xc9c9e7;
-constexpr uint32_t kAdapterDestruct = 0xc9c829, kAdapterDeleting = 0xc9ca79, kAdapterWrite = 0xc9e523;
+constexpr uint32_t kAdapterCtor = 0xc9c2e2, kAdapterDestruct = 0xc9c829, kAdapterDeleting = 0xc9ca79, kAdapterWrite = 0xc9e523;
 constexpr uint32_t kMid = 0x1ad18d, kLeft = 0x1ad13b, kRight = 0x1ad3ed;
 constexpr uint32_t kIatGetCurrentThreadId = 0xd9a194;
 constexpr uint32_t kFrameworkGlobal = 0x10c9378;
@@ -92,7 +93,7 @@ DWORD WINAPI FakeThreadId() { return gThreadId; }
 uint32_t __fastcall LockFake(void *self, void *) { Log("lock(%+d)", Rel(self)); return 1; }
 uint32_t __fastcall UnlockFake(void *self, void *) { Log("unlock(%+d)", Rel(self)); return 0; }
 
-std::string Ids(const std::vector<void *> &list)
+template <class List> std::string Ids(const List &list)
 {
     std::string s;
     for (void *p : list) s += p ? std::to_string(static_cast<Counted *>(p)->id) + "," : "null,";
@@ -114,7 +115,7 @@ struct ThreadScript {
     size_t waitCalls = 0;
     bool produced = false;
 } gThread;
-cLogService *gService = nullptr;
+cService *gService = nullptr;
 std::deque<Counted> *gExtra = nullptr;
 
 uint32_t __fastcall SignalWait(void *self, void *, uint32_t us)
@@ -150,7 +151,7 @@ void __fastcall OutOutput(Counted *self, void *, Counted *record)
         gThread.produced = true;
         gExtra->push_back(gExtra->front());
         gExtra->back().id = 900;
-        gService->mQueue.push_back(&gExtra->back());
+        gService->mQueue.push_back(AsRecord(&gExtra->back()));
         ++gService->mQueueCount;
     }
 }
@@ -177,17 +178,17 @@ struct ThreadSide {
     std::vector<uint8_t> store;
     uint8_t *block;
     std::deque<Counted> records, outs, extra;
-    cLogService *S() { return reinterpret_cast<cLogService *>(block); }
+    cService *S() { return reinterpret_cast<cService *>(block); }
     ThreadSide(const std::vector<uint8_t> &bytes) : store(bytes.size() + 16)
     {
         block = store.data() + 8 - reinterpret_cast<uintptr_t>(store.data()) % 8;
         std::memcpy(block, bytes.data(), bytes.size());
-        for (size_t off : {offsetof(cLogService, mLockA0), offsetof(cLogService, mLock90), offsetof(cLogService, mLockE0)})
+        for (size_t off : {offsetof(cService, mQueueLock), offsetof(cService, mOutputsLock), offsetof(cService, mPoolLock)})
             *reinterpret_cast<void **>(block + off) = gLockVTable;
-        *reinterpret_cast<void **>(block + offsetof(cLogService, mSignal)) = gSignalVTable;
+        *reinterpret_cast<void **>(block + offsetof(cService, mSignal)) = gSignalVTable;
         new (&S()->mQueue) std::vector<void *>();
         new (&S()->mRecords) std::vector<void *>();
-        new (&S()->mOutputs) std::vector<RefHolder>();
+        new (&S()->mOutputs) cService::OutputList();
     }
     ~ThreadSide()
     {
@@ -208,7 +209,7 @@ DIFF_TEST(GZLog_ServiceOutputThread, kThreadLoop)
     std::mt19937 rng(kThreadLoop);
     int delivered = 0, produced = 0, thrown = 0, partial = 0;
     for (int i = 0; i < 1500; ++i) {
-        std::vector<uint8_t> bytes(cLogService::kSize);
+        std::vector<uint8_t> bytes(cService::kSize);
         for (uint8_t &x : bytes) x = static_cast<uint8_t>(rng());
         ThreadSide a(bytes), b(bytes);
         const int queued = static_cast<int>(rng() % 6), pooled = static_cast<int>(rng() % 3), outputs = static_cast<int>(rng() % 4);
@@ -219,12 +220,12 @@ DIFF_TEST(GZLog_ServiceOutputThread, kThreadLoop)
         const uint8_t running = static_cast<uint8_t>(rng() % 4 ? 1 + rng() % 255 : 0);
         for (ThreadSide *s : {&a, &b}) {
             for (int k = 0; k < queued + pooled + 1; ++k) s->records.push_back({gRecordVTable, k < queued ? queueIds[k] : 200 + k});
-            for (int k = 0; k < queued; ++k) s->S()->mQueue.push_back(queueIds[k] < 0 ? nullptr : &s->records[k]);
-            for (int k = 0; k < pooled; ++k) s->S()->mRecords.push_back(&s->records[queued + k]);
+            for (int k = 0; k < queued; ++k) s->S()->mQueue.push_back(AsRecord(queueIds[k] < 0 ? nullptr : &s->records[k]));
+            for (int k = 0; k < pooled; ++k) s->S()->mRecords.push_back(AsRecord(&s->records[queued + k]));
             for (int k = 0; k < outputs; ++k) s->outs.push_back({gOutVTable, k});
             for (Counted &o : s->outs) {
                 void *object = &o;
-                s->S()->mOutputs.push_back(reinterpret_cast<const RefHolder &>(object));
+                PushRaw(s->S()->mOutputs, object);
             }
             s->extra.push_back({gRecordVTable, 900});
             s->S()->mQueueCount = count;
@@ -255,7 +256,7 @@ DIFF_TEST(GZLog_ServiceOutputThread, kThreadLoop)
             if (side == 0)
                 viaEntry ? (void)(results[0] = entry(s.block)) : loop(s.block);
             else
-                viaEntry ? (void)(results[1] = cLogService::ThreadEntry(s.block)) : s.S()->OutputThread();
+                viaEntry ? (void)(results[1] = cService::ThreadEntry(s.block)) : s.S()->OutputThread();
             logs[side] = Joined();
         }
         ++ctx.cases;
@@ -269,7 +270,7 @@ DIFF_TEST(GZLog_ServiceOutputThread, kThreadLoop)
         if (Ids(a.S()->mQueue) != Ids(b.S()->mQueue)) ctx.Fail("case %d: queue %s / %s", i, Ids(a.S()->mQueue).c_str(), Ids(b.S()->mQueue).c_str());
         if (Ids(a.S()->mRecords) != Ids(b.S()->mRecords)) ctx.Fail("case %d: pool %s / %s", i, Ids(a.S()->mRecords).c_str(), Ids(b.S()->mRecords).c_str());
         const std::vector<std::pair<size_t, size_t>> skip = {{0x54, 0xc}, {0x60, 0xc}, {0xe8, 0xc}};
-        int at = FirstDifference(a.block, b.block, cLogService::kSize, skip);
+        int at = FirstDifference(a.block, b.block, cService::kSize, skip);
         if (at >= 0) ctx.Fail("case %d: service bytes differ at 0x%x", i, at);
         if (b.S()->mOutputThreadId != gThreadId) ctx.Fail("case %d: thread id not stored", i);
         if (logs[0].find(".output(") != std::string::npos) ++delivered;
@@ -285,7 +286,7 @@ DIFF_TEST(GZLog_ServiceReturnRecord, kReturnRecord)
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(kReturnRecord);
     std::mt19937 rng(kReturnRecord);
     for (int i = 0; i < 1000; ++i) {
-        std::vector<uint8_t> bytes(cLogService::kSize);
+        std::vector<uint8_t> bytes(cService::kSize);
         for (uint8_t &x : bytes) x = static_cast<uint8_t>(rng());
         ThreadSide a(bytes), b(bytes);
         const int pooled = static_cast<int>(rng() % 9);
@@ -293,7 +294,7 @@ DIFF_TEST(GZLog_ServiceReturnRecord, kReturnRecord)
         for (ThreadSide *s : {&a, &b}) {
             for (int k = 0; k <= pooled; ++k) s->records.push_back({gRecordVTable, k});
             s->S()->mRecords.reserve(reserve);
-            for (int k = 0; k < pooled; ++k) s->S()->mRecords.push_back(&s->records[k]);
+            for (int k = 0; k < pooled; ++k) s->S()->mRecords.push_back(AsRecord(&s->records[k]));
         }
         const bool null = rng() % 6 == 0;
         gBase = a.block;
@@ -302,14 +303,14 @@ DIFF_TEST(GZLog_ServiceReturnRecord, kReturnRecord)
         std::string logA = Joined();
         gBase = b.block;
         gLog.clear();
-        b.S()->ReturnRecord(null ? nullptr : &b.records[pooled]);
+        b.S()->ReturnRecord(null ? nullptr : AsRecord(&b.records[pooled]));
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB || gLog.size() != 2) ctx.Fail("calls %s / %s", logA.c_str(), logB.c_str());
         if (Ids(a.S()->mRecords) != Ids(b.S()->mRecords) || a.S()->mRecords.capacity() != b.S()->mRecords.capacity())
             ctx.Fail("pool %s (%zu) / %s (%zu)", Ids(a.S()->mRecords).c_str(), a.S()->mRecords.capacity(), Ids(b.S()->mRecords).c_str(),
                      b.S()->mRecords.capacity());
-        if (FirstDifference(a.block, b.block, cLogService::kSize, {{0x54, 0xc}, {0x60, 0xc}, {0xe8, 0xc}}) >= 0) ctx.Fail("service bytes differ");
+        if (FirstDifference(a.block, b.block, cService::kSize, {{0x54, 0xc}, {0x60, 0xc}, {0xe8, 0xc}}) >= 0) ctx.Fail("service bytes differ");
     }
 }
 
@@ -345,7 +346,7 @@ struct DestroyPlan {
 struct DestroySide {
     uint8_t *block;
     std::deque<Counted> objects;
-    cLogService *S() { return reinterpret_cast<cLogService *>(block); }
+    cService *S() { return reinterpret_cast<cService *>(block); }
     void *NewObject(int id)
     {
         objects.push_back({gCountedVTable, id});
@@ -353,51 +354,53 @@ struct DestroySide {
     }
     DestroySide(const DestroyPlan &plan, std::mt19937 &rng, uint32_t seed)
     {
-        block = static_cast<uint8_t *>(::operator new(cLogService::kSize));
+        block = static_cast<uint8_t *>(::operator new(cService::kSize));
         std::mt19937 fill(seed);
-        for (size_t k = 0; k < cLogService::kSize; ++k) block[k] = static_cast<uint8_t>(fill());
+        for (size_t k = 0; k < cService::kSize; ++k) block[k] = static_cast<uint8_t>(fill());
         (void)rng;
-        cLogService *s = S();
+        cService *s = S();
         // The rz::cRZSystemService part as its constructor leaves it (ours, on both sides: each destructor writes its own
         // vtables over it).
-        ::new (static_cast<rz::cRZSystemService *>(s)) rz::cRZSystemService(cLogService::kServiceId, cLogService::kPriority);
-        s->mLock28.Construct();
+        ::new (static_cast<rz::cRZSystemService *>(s)) rz::cRZSystemService(cService::kServiceId, cService::kPriority);
+        s->mNamesLock.Construct();
         new (&s->mNames) NameSet();
         for (const std::string &n : plan.names) s->mNames.insert(LogString(n.c_str()));
         new (&s->mQueue) std::vector<void *>();
-        for (int k = 0; k < plan.queued; ++k) s->mQueue.push_back(NewObject(100 + k));
-        for (std::vector<RefHolder> *list : {&s->mOutputs, &s->mFilters, &s->mFormatters}) new (list) std::vector<RefHolder>();
-        auto fill3 = [&](std::vector<RefHolder> &list, int n, int base) {
+        for (int k = 0; k < plan.queued; ++k) s->mQueue.push_back(AsRecord(NewObject(100 + k)));
+        new (&s->mOutputs) cService::OutputList();
+        new (&s->mFilters) cService::FilterList();
+        new (&s->mFormatters) cService::FormatterList();
+        auto fill3 = [&](auto &list, int n, int base) {
             for (int k = 0; k < n; ++k) {
                 void *o = NewObject(base + k);
-                list.push_back(reinterpret_cast<const RefHolder &>(o));
+                PushRaw(list, o);
             }
         };
         fill3(s->mOutputs, plan.outputs, 300);
         fill3(s->mFilters, plan.filters, 400);
         fill3(s->mFormatters, plan.formatters, 500);
         gLog.clear(); // the AddRefs of filling the lists
-        s->mField84 = plan.field84 ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(NewObject(84))) : 0;
-        s->mFormatter.mObject = plan.defaultFormatter ? NewObject(88) : nullptr;
-        s->mFilter.mObject = plan.defaultFilter ? NewObject(89) : nullptr;
-        s->mLock90.Construct();
-        s->mLockA0.Construct();
-        s->mSignal.mVTable = GameAddress(cRZThreadSignal::kVTable);
-        s->mSignal.mState = static_cast<cRZThreadSignalState *>(::operator new(cRZThreadSignalState::kSize))->Construct();
+        StoreRaw(s->mUnidentified84, plan.field84 ? NewObject(84) : nullptr);
+        StoreRaw(s->mFormatter, plan.defaultFormatter ? NewObject(88) : nullptr);
+        StoreRaw(s->mFilter, plan.defaultFilter ? NewObject(89) : nullptr);
+        s->mOutputsLock.Construct();
+        s->mQueueLock.Construct();
+        *reinterpret_cast<const void **>(&s->mSignal) = GameAddress(cRZThreadSignal::kVTable);
+        s->mSignal.mState = new cRZThreadSignalState;
         s->mSignal.mState->mEvent = reinterpret_cast<void *>(static_cast<uintptr_t>(plan.event));
-        s->mThread.Construct();
+        ::new (&s->mThread) cRZThread;
         new (&s->mNesting) std::map<uint32_t, uint32_t>();
         for (auto &e : plan.nesting) s->mNesting[e.first] = e.second;
-        s->mLockCC.Construct();
+        s->mNestingLock.Construct();
         s->mTimestamp = plan.withTimestamp ? static_cast<cLogTimestamp *>(::operator new(cLogTimestamp::kSize)) : nullptr;
         s->mProcessInfo = plan.withProcessInfo ? static_cast<cLogProcessInfo *>(::operator new(cLogProcessInfo::kSize)) : nullptr;
-        s->mLockE0.Construct();
+        s->mPoolLock.Construct();
         new (&s->mRecords) std::vector<void *>();
-        for (int k = 0; k < plan.pooled; ++k) s->mRecords.push_back(NewObject(200 + k));
+        for (int k = 0; k < plan.pooled; ++k) s->mRecords.push_back(AsRecord(NewObject(200 + k)));
         s->mAliases = nullptr;
         if (plan.withAliases) {
             s->mAliases = new AliasMap();
-            for (auto &e : plan.aliases) AddAliasText(s->mAliases, nullptr, e.first.c_str(), e.second.c_str());
+            for (auto &e : plan.aliases) s->mAliases->Add(e.first.c_str(), e.second.c_str());
         }
     }
 };
@@ -436,7 +439,6 @@ DIFF_TEST(GZLog_ServiceDestruct, kDestruct)
     int freedBlocks = 0;
     svc::CodeMap baseCodes[2];
     svc::AddServiceBaseCodes(baseCodes[0], baseCodes[1], 1);
-    uint32_t ourFaceVTable = 0;
     for (int i = 0; i < 600; ++i) {
         const DestroyPlan plan = MakePlan(rng);
         const uint32_t seed = rng();
@@ -455,9 +457,9 @@ DIFF_TEST(GZLog_ServiceDestruct, kDestruct)
                 else if (route == 1) results[0] = deleting(s.block, flags);
                 else results[0] = thunk(s.block + 4, flags);
             } else {
-                if (route == 0) cLogServiceAdapters::Destruct(s.S(), nullptr);
-                else if (route == 1) results[1] = cLogServiceAdapters::DeletingDestructor(s.S(), nullptr, flags);
-                else results[1] = thunks::ServiceDeletingFromUnknown(s.block + 4, nullptr, flags);
+                if (route == 0) cServiceAdapters::Destruct(s.S(), nullptr);
+                else if (route == 1) results[1] = cServiceAdapters::DeletingDestructor(s.S(), nullptr, flags);
+                else results[1] = cServiceAdapters::DeletingDestructorFromUnknown(reinterpret_cast<rz::cRZUnknownMT *>(s.block + 4), nullptr, flags);
             }
             recorder.Stop();
             logs[side] = Joined();
@@ -469,14 +471,10 @@ DIFF_TEST(GZLog_ServiceDestruct, kDestruct)
                 char buf[96];
                 // The vtables the destroyed bases leave, as codes (the game's on side 0, ours on side 1).
                 const svc::CodeMap &map = side == 0 ? baseCodes[0] : baseCodes[1];
-                // The cIService face keeps its class's vtable (the game's 0xeb4674; ours, the same word in every case and
-                // outside the image).
+                // The cIService face keeps its class's vtable (the game's 0xeb4674; ours, cService::OwnServiceVTable).
                 uint32_t face = w[7];
-                if (side == 0 && face == svc::P(ctx.image.At(cLogService::kServiceVTable))) face = 0xc0de0010;
-                if (side == 1) {
-                    if (!ourFaceVTable) ourFaceVTable = face;
-                    if (face == ourFaceVTable && (face < ctx.image.Base() || face >= ctx.image.Base() + ctx.image.Size())) face = 0xc0de0010;
-                }
+                if (side == 0 && face == svc::P(ctx.image.At(cService::kServiceVTable))) face = 0xc0de0010;
+                if (side == 1 && face == svc::P(cService::OwnServiceVTable())) face = 0xc0de0010;
                 std::snprintf(buf, sizeof(buf), "%x %x %x formatter %x", map.Code(w[0]), map.Code(w[1]), face, w[0x88 / 4]);
                 words[side] = buf;
                 ::operator delete(s.block);
@@ -541,9 +539,14 @@ private:
 
 } // namespace
 
+// Each side builds its own adapter (the original's constructor, ours) and destroys it through its entry point: the
+// original's destructor or deleting destructor, ours the hook rows' (the destructor under its C name, the adapter).
 DIFF_TEST(GZLog_StdAdapterDestruct, kAdapterDestruct)
 {
-    auto destruct = ctx.Original<void(__thiscall *)(void *)>(kAdapterDestruct);
+    using Ctor = void *(__thiscall *)(void *, uint32_t, const char *);
+    const Ctor construct[2] = {ctx.Original<Ctor>(kAdapterCtor), reinterpret_cast<Ctor>(const_cast<uint8_t *>(&nGZLog_cRZStdAdapter_Constructor))};
+    using Dtor = void(__thiscall *)(void *);
+    const Dtor destruct[2] = {ctx.Original<Dtor>(kAdapterDestruct), reinterpret_cast<Dtor>(const_cast<uint8_t *>(&nGZLog_cRZStdAdapter_Destructor))};
     auto deleting = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(kAdapterDeleting);
     std::mt19937 rng(kAdapterDestruct);
     for (int i = 0; i < 1000; ++i) {
@@ -554,59 +557,65 @@ DIFF_TEST(GZLog_StdAdapterDestruct, kAdapterDestruct)
         std::vector<uint8_t> after[2];
         std::string frees[2];
         bool freed[2] = {};
+        void *returned[2] = {};
         for (int side = 0; side < 2; ++side) {
-            auto *a = static_cast<cLogStdAdapter *>(::operator new(cLogStdAdapter::kSize));
-            std::memset(a, 0x5c, cLogStdAdapter::kSize); // the same padding on both sides
-            a->Construct(target, name.c_str());
+            void *a = ::operator new(sizeof(cRZStdAdapter));
+            std::memset(a, 0x5c, sizeof(cRZStdAdapter)); // the same padding on both sides
+            construct[side](a, target, name.c_str());
             difftest::FreeRecorder recorder;
-            if (side == 0) {
-                if (viaDeleting) deleting(a, flags);
-                else destruct(a);
+            if (viaDeleting) {
+                returned[side] = side == 0 ? deleting(a, flags) : cRZStdAdapterAdapters::DeletingDestructor(static_cast<cRZStdAdapter *>(a), nullptr, flags);
+                returned[side] = returned[side] == a ? nullptr : returned[side]; // compared as "returned this"
             } else {
-                if (viaDeleting) a->DeletingDestructor(flags);
-                else a->Destruct();
+                destruct[side](a);
             }
             recorder.Stop();
             frees[side] = Sizes(recorder);
             freed[side] = recorder.Freed(a);
             if (!freed[side]) {
-                after[side].assign(reinterpret_cast<uint8_t *>(a), reinterpret_cast<uint8_t *>(a) + cLogStdAdapter::kSize);
+                after[side].assign(static_cast<uint8_t *>(a), static_cast<uint8_t *>(a) + sizeof(cRZStdAdapter));
                 ::operator delete(a);
             }
         }
         ++ctx.cases;
+        if (returned[0] || returned[1]) ctx.Fail("'%s': the deleting destructor did not return this", name.c_str());
         if (frees[0] != frees[1]) ctx.Fail("'%s': frees %s / %s", name.c_str(), frees[0].c_str(), frees[1].c_str());
         if (freed[0] != freed[1] || freed[0] != (viaDeleting && flags)) ctx.Fail("'%s': block freed %d / %d", name.c_str(), freed[0], freed[1]);
         // A long name's buffer pointer stays in the string's bytes after the tidy (+0x18, beyond the cleared first byte).
-        const int differs = after[0].size() ? FirstDifference(after[0].data(), after[1].data(), cLogStdAdapter::kSize, name.size() > 15 ? std::vector<std::pair<size_t, size_t>>{{0x19, 3}} : std::vector<std::pair<size_t, size_t>>{}) : -1;
+        // The vtable words left are the bases' (vtable pairs).
+        const int differs = after[0].size() ? FirstDifference(after[0].data(), after[1].data(), sizeof(cRZStdAdapter), name.size() > 15 ? std::vector<std::pair<size_t, size_t>>{{0x19, 3}} : std::vector<std::pair<size_t, size_t>>{}) : -1;
         if (differs >= 0) ctx.Fail("'%s' via %d: bytes after differ at 0x%x: %08x / %08x", name.c_str(), viaDeleting, differs, *reinterpret_cast<uint32_t *>(&after[0][differs & ~3]), *reinterpret_cast<uint32_t *>(&after[1][differs & ~3]));
     }
 }
 
+// Each side writes through its own adapter: the original's slot body, ours alternately through the hook row's entry
+// point and through our object's table (slot 14).
 DIFF_TEST(GZLog_StdAdapterWriteText, kAdapterWrite)
 {
     PointerGlobal framework(ctx, kFrameworkGlobal, &gFramework);
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, const char *)>(kAdapterWrite);
+    auto construct = ctx.Original<void *(__thiscall *)(void *, uint32_t, const char *)>(kAdapterCtor);
+    auto destruct = ctx.Original<void(__thiscall *)(void *)>(kAdapterDestruct);
     std::mt19937 rng(kAdapterWrite);
     for (int i = 0; i < 400; ++i) {
         const std::string name(rng() % 30, static_cast<char>('a' + rng() % 26));
         const uint32_t target = rng() % 3 == 0 ? 0 : rng();
         gServiceAnswer = rng() % 4 != 0;
         const std::string text = "line " + std::to_string(i);
-        alignas(4) uint8_t sa[cLogStdAdapter::kSize], sb[cLogStdAdapter::kSize];
-        auto *a = reinterpret_cast<cLogStdAdapter *>(sa)->Construct(target, name.c_str());
-        auto *b = reinterpret_cast<cLogStdAdapter *>(sb)->Construct(target, name.c_str());
+        alignas(4) uint8_t sa[sizeof(cRZStdAdapter)];
+        void *a = construct(sa, target, name.c_str());
+        cRZStdAdapter b(target, name.c_str());
         gLog.clear();
         uint8_t ra = original(a, text.c_str());
         std::string logA = Joined();
         gLog.clear();
-        uint8_t rb = b->WriteText(text.c_str());
+        cRZTextOStream *face = &b;
+        uint8_t rb = i % 2 ? cRZStdAdapterAdapters::SetRZCharStr(&b, nullptr, text.c_str()) : face->SetRZCharStr(text.c_str());
         std::string logB = Joined();
         ++ctx.cases;
         if (ra != rb || ra != (gServiceAnswer ? 1 : 0)) ctx.Fail("result %u / %u", ra, rb);
         if (logA != logB) ctx.Fail("calls %s / %s", logA.c_str(), logB.c_str());
-        a->Destruct();
-        b->Destruct();
+        destruct(a);
     }
 }
 
@@ -653,7 +662,7 @@ DIFF_TEST(cRZString_Substrings, kMid)
         }
         ++ctx.cases;
         if (ra != oa || rb != ob) ctx.Fail("result is not the out argument");
-        if (oa->mString != ob->mString || oa->mString.capacity() != ob->mString.capacity() || oa->mVTable != ob->mVTable || oa->mRefCount != ob->mRefCount)
+        if (oa->mString != ob->mString || oa->mString.capacity() != ob->mString.capacity() || !vtpair::Same(oa->mVTable, ob->mVTable) || oa->mRefCount != ob->mRefCount)
             ctx.Fail("op %d on '%s' (%u, %u): '%s' / '%s'", which, text.c_str(), x, y, oa->mString.c_str(), ob->mString.c_str());
         if (source.mString != text) ctx.Fail("source changed");
         oa->Destruct();

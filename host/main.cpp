@@ -16,6 +16,13 @@
 #include "game/game.h"
 #include "game/espcheck.h"
 #include "hook/analytics.h"
+#include "hook/argclass.h"
+#if TS2_SLOTTRACE
+#include "hook/slottrace.h"
+#endif
+#if TS2_ENTRYTRACE
+#include "hook/entrytrace.h"
+#endif
 #include "hook/coverage.h"
 #include "hook/faultlog.h"
 #include "hook/hooks.h"
@@ -140,6 +147,7 @@ void *ResolveImport(const char *dll, const char *fn)
     if (void *o = InstanceImport(dll, fn)) return o; // instance mode, the Steam stub (host/instance.h)
     if (void *o = Override(dll, fn)) return o;
     if (void *o = DeviceLogImport(dll, fn)) return o; // TS2HOST_DEVLOG: the logging Direct3DCreate9 (host/control_devlog.cpp)
+    if (void *o = ProfileImport(dll, fn)) return o;   // TS2HOST_PROFILE: ExitProcess writes the profile first (host/control_profile.cpp)
     std::wstring name(dll, dll + std::strlen(dll));
     HMODULE m = nullptr;
     // TS2HOST_D3D9_DLL=<path>: d3d9.dll from that path instead of System32, for a call tracer such as apitrace's wrapper
@@ -465,6 +473,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     Log("image mapped at %p (%u bytes)", reinterpret_cast<void *>(image.Base()), image.Size());
     if (!GetEnvironmentVariableW(L"TS2HOST_NOTLS", env, MAX_PATH) && !SetUpTls(image)) return 1;
 
+#if TS2_ENTRYTRACE
+    // Our functions entered (src/hook/entrytrace.h, a TS2_ENTRYTRACE build only): recording since the process started, and
+    // written at ExitProcess by itself; the writer is for a game ended from outside.
+    Log("%s", StartEntryTraceWriter());
+#endif
+
     // Our replacements, installed before any game code runs. TS2HOST_NOHOOKS=1 runs the image as is.
     auto *base = reinterpret_cast<uint8_t *>(image.Base());
     SetGameBase(image.Base());
@@ -507,9 +521,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     // TS2HOST_COVERAGE (src/hook/coverage.h): first-call breakpoints on the original functions, a diagnostic. Last, so
     // every hook, trap and control patch is in and is left alone.
     StartCoverage(base, image.Size(), gDir.c_str());
+    // TS2HOST_ARGCLASS (src/hook/argclass.h): classes of receivers and arguments at listed function starts, a diagnostic.
+    StartArgClass(base, image.Size(), gDir.c_str());
+#if TS2_SLOTTRACE
+    // TS2HOST_SLOTTRACE (src/hook/slottrace.h, a TS2_SLOTTRACE build only): receiver classes of our slot calls by place.
+    if (const char *line = StartSlotTrace(base, image.Size(), gDir.c_str())) Log("%s", line);
+#endif
     // TS2HOST_X87PROBE (host/control_x87probe.cpp): the x87 control word of the game's threads, a diagnostic. After the
     // hooks (it probes hooked sites only, in front of their jumps).
     StartX87Probe(image.Base(), image.Size());
+    // TS2HOST_PROFILE (host/control_profile.cpp): the sampling profiler, a diagnostic; last, just before the game starts.
+    StartProfiler(image.Base(), image.Size(), gDir);
     if (ownStart == 1 || ownStart == 2) return ownstart::Run(image.Base(), ownStart);
     Log("calling the image's entry point");
     return entry(); // the game's CRT runs WinMain and exits the process itself

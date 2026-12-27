@@ -1,81 +1,92 @@
 // cTSAudioTSObjectUpdateDemon, tMonitorEntry and tPlayingSound (lane LD) in the standalone shape
 // (src/audio/cTSAudioTSObjectUpdateDemon.h).
 #include "audio/cTSAudioTSObjectUpdateDemon.h"
+#include "rz/ServiceGetters.h"
 
 #include "audio/cTSAudioEvent.h" // cITSAudioEvent
+#include "audio/cTSAudioSoundManager.h"
 #include "compgeom/Linear3.h"
 #include "compgeom/Rigid.h"
 #include "game/game.h"
 #include "game/original.h"
+#include "game/owned.h"
 #include "game/vtable.h"
+#include "ts/cTSPersistSystem.h" // ts2_rva_10f5194, the cached framework
 #include "gz/cGZAny.h" // gz::AnyFloat32
 #include "gz/cIGZFrameWork.h"
+#include "gz/cIGZMessage2Standard.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZSystemService.h"
-#include "misc/UtilitiesC.h"     // KeyMapSlot5Walker, GetCachedServiceObjectC
-#include "rz/MiscHelpersB.h"     // KeyMapWalker
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, GetCachedSingleton
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "misc/UtilitiesC.h"     // MessageIdSet, GetCachedServiceObjectC
+#include "rz/MiscHelpersB.h"     // MessageIdSet
+#include "rz/Singleton_20ddfb.h" // RZFramework, TSGlobals
+#include "rz/StaticGetters.h"    // GZCOM
 #include "sg/SGUtilities.h"      // FindNodeByName
+#include "sg/cIViewerRefNode.h"
+#include "sg/cQueryStrategyManager.h"
+#include "sg/cSceneManager.h"
+#include "sg/SgSystemService.h"  // GetCachedStateService
 #include "simantics/SimGeometry.h" // simgeom::RotateByQuaternion
 
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <new>
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSSGSystem.h"
+#include "ifaces/GscObjectTable.h"
+
+// windows.h (through the scene headers) makes AddMonitor its print-spooler macro.
+#undef AddMonitor
+
 
 namespace {
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cRigidTransform;
 
-// The framework service cached at 0x10f5194 (0x211051: filled from GetServiceObject the first time).
+// The framework service cached at 0x10f5194 (0x211051: filled from RZFramework the first time).
 void *CachedFramework()
 {
-    void *&framework = *GameAddress<void *>(0x10f5194);
-    if (!framework) framework = GetServiceObject();
+    void *&framework = ts2_rva_10f5194;
+    if (!framework) framework = RZFramework();
     return framework;
 }
 
-// Original callees nobody has replaced: the state service and the sound renderer probe (cached getters), the stopwatch's
-// restart.
-cIGZUnknown *StateService() { return OriginalFunction<cIGZUnknown *(__cdecl *)(), 0x211da3>()(); }
-void *SoundProbe() { return OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()(); }
-void Restart(cRZStopwatch *watch) { OriginalFunction<void(__thiscall *)(cRZStopwatch *), 0x1c95ec>()(watch); }
+// The state service (0x211da3, ours). Original callees nobody has replaced: the sound renderer probe (a cached getter).
+ifaces::cITSSGSystem *StateService() { return As<ifaces::cITSSGSystem>(nTSSG::GetCachedStateService()); }
+nTSSG::cISceneManager *SceneManager()
+{
+    return static_cast<nTSSG::cISceneManager *>(StateService()->GetSceneManager());
+}
+void *SoundProbe() { return GetCachedSoundProbe(); }
+cITSAudioSoundManager *SoundManager() { return static_cast<cITSAudioSoundManager *>(GetCachedServiceObjectC()); }
+
+AudioPoint InitialPoint() { return {ts2_rva_10cc5a0[0], ts2_rva_10cc5a0[1], ts2_rva_10cc5a0[2]}; }
 
 // The scene graph's: the named node under a node (0xae7490, ours; 0xf the search flags), a node's bounding box (0xae7d00,
 // ours: min then max, grown; no skip flag and the node as its own frame, as the original passes them), a point through
 // a transform (0x19c900, __thiscall, ret 4: rotated by the quaternion, then moved), and the ray's constructor /
 // assignment / destructor.
-void *FindNode(const char *name, void *node)
+cICompositionTreeNode *FindNode(const char *name, cICompositionTreeNode *node)
 {
-    return nGZSceneGraph::FindNodeByName(name, static_cast<nGZSceneGraph::cICompositionTreeNode *>(node), 0xf);
+    return static_cast<cICompositionTreeNode *>(nGZSceneGraph::FindNodeByName(name, node, 0xf));
 }
-void GrowBounds(float *box, void *node)
-{
-    auto *tree = static_cast<nGZSceneGraph::cICompositionTreeNode *>(node);
-    nGZSceneGraph::GrowByShapeBounds(box, -1, tree, tree);
-}
+void GrowBounds(float *box, cICompositionTreeNode *node) { nGZSceneGraph::GrowByShapeBounds(box, -1, node, node); }
 void TransformPoint(const AudioTransform *transform, AudioPoint *point)
 {
     reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(transform)->TransformPoint(reinterpret_cast<nGZCompGeom::Vec3 *>(point));
 }
-void ConstructRay(AudioRay *ray, const AudioPoint *origin, const AudioPoint *direction)
-{
-    new (ray) nGZCompGeom::cRay3(*reinterpret_cast<const nGZCompGeom::Vec3 *>(origin),
-                                 *reinterpret_cast<const nGZCompGeom::Vec3 *>(direction));
-}
-void AssignRay(AudioRay *ray, const AudioRay *source)
-{
-    reinterpret_cast<nGZCompGeom::cRay3 *>(ray)->Assign(*reinterpret_cast<const nGZCompGeom::cRay3 *>(source));
-}
-void DestroyRay(AudioRay *ray) { reinterpret_cast<nGZCompGeom::cRay3 *>(ray)->nGZCompGeom::cRay3::~cRay3(); }
+const nGZCompGeom::Vec3 &AsVec3(const AudioPoint &point) { return *reinterpret_cast<const nGZCompGeom::Vec3 *>(&point); }
 
 // A ray held for a scope. The original builds Step's ray inline (the vtable and +0x1c only: the origin and direction are
 // whatever the frame held until AimRay fills them); ours is built by the constructor from zero points, the same object
 // once AimRay has run.
 struct ScopedRay {
-    ScopedRay(const AudioPoint &origin, const AudioPoint &direction) { ConstructRay(&ray, &origin, &direction); }
-    ~ScopedRay() { DestroyRay(&ray); }
+    ScopedRay(const AudioPoint &origin, const AudioPoint &direction) : ray(AsVec3(origin), AsVec3(direction)) {}
     ScopedRay(const ScopedRay &) = delete;
     ScopedRay &operator=(const ScopedRay &) = delete;
     AudioRay ray;
@@ -128,9 +139,9 @@ enum : uint32_t {
     kMsgUnused = 0x2e04ed78,     // registered, not handled
     kMsgClearB2 = 0xb2,
     kMsgClearB5 = 0xb5,
-    kMsgMode = 0xece20be8,
+    kMsgLevelChanged = 0xece20be8,
 };
-constexpr uint32_t kModeIid = 0x65297976;
+constexpr uint32_t kStandardMessageIid = 0x65297976; // the level message's cIGZMessage2Standard face
 constexpr uint32_t kObjectIdKey = 0xac5b5b4f, kSoundIdKey = 0x6bd63081, kVolumeKey = 0xec488a56, kStartKey = 0x8bd63096;
 
 } // namespace
@@ -160,8 +171,9 @@ tMonitorEntry::~tMonitorEntry() noexcept = default;
 // 0x229dc8 (109 B).
 bool tMonitorEntry::Init()
 {
-    if (!RawSlot<46, cIGZUnknown *>(StateService())) return false;
-    mLot.Assign(RawSlot<4, cIGZUnknown *>(RawSlot<46, cIGZUnknown *>(StateService())));
+    if (!StateService()->GetQueryStrategyManager()) return false;
+    auto *const strategies = static_cast<nTSSG::cIQueryStrategyManager *>(StateService()->GetQueryStrategyManager());
+    mLot.Assign(strategies->GetWallOrRoofOrVisibleFloor());
     if (!mLot || !SoundProbe()) return false;
     mStepAt = mDemon->Seconds();
     mUpdatedAt = mDemon->Seconds();
@@ -180,8 +192,8 @@ bool tMonitorEntry::Detach()
     return true;
 }
 
-void *tMonitorEntry::View() { return RawSlot<18, void *>(RawSlot<33, void *>(StateService())); }
-void *tMonitorEntry::LotScene() { return RawSlot<17, void *>(RawSlot<33, void *>(StateService())); }
+nGZSceneGraph::cIViewerRefNode *tMonitorEntry::View() { return SceneManager()->GetViewer(); }
+nGZSceneGraph::cISceneNode *tMonitorEntry::LotScene() { return SceneManager()->GetScene(); }
 
 // 0x22a5ad (1420 B). Without the app's world nothing changes. The world's object of this id, when it has one with a room
 // (slot 131) not negative, is taken (a new one drops the model), and its model fetched (slot 12) when none is held. Enabled
@@ -193,15 +205,15 @@ void *tMonitorEntry::LotScene() { return RawSlot<17, void *>(RawSlot<33, void *>
 // the view's eye (slot 53) and the hidden flag (slot 13 of 0x22, bit 1).
 void tMonitorEntry::UpdatePlacement()
 {
-    if (!RawSlot<26, void *>(GetCachedSingleton())) return;
-    cIGZUnknown *const object =
-        RawSlot<29, cIGZUnknown *>(RawSlot<26, void *>(GetCachedSingleton()), static_cast<uint32_t>(mObjectId));
-    if (object && RawSlot<131, int16_t>(object) >= 0) {
+    if (!TSGlobals()->GetObjectTable()) return;
+    auto *const object = static_cast<cIGZUnknown *>(TSGlobals()->GetObjectTable()->FindObject(mObjectId));
+    if (object && static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetOwnerId()) >= 0) {
         if (mObject.Get() != object) {
             mObject.Assign(object);
             mModel.Assign(nullptr);
         }
-        if (!mModel.Get()) RawSlot<12>(mObject.Get(), 0xfa1c39f7u, 0xfa1c39edu, mModel.Reset());
+        if (!mModel.Get())
+            As<ifaces::cTSObject>(mObject.Get())->QueryModelInterface(0xfa1c39f7u, 0xfa1c39edu, mModel.Reset());
     }
     mEnabled = mObject && mModel.Get();
     if (!mEnabled) {
@@ -209,30 +221,31 @@ void tMonitorEntry::UpdatePlacement()
         mObject.Assign(nullptr);
         mModel.Assign(nullptr);
         mHidden = 0;
-        RawSlot<29>(GetCachedServiceObjectC(), static_cast<uint32_t>(mObjectId), 0u);
+        SoundManager()->Request29(mObjectId, 0);
         return;
     }
 
     AudioPoint facing = kNodeFacing;
-    void *node = FindNode("root_rot", mModel.Get());
+    auto *const model = reinterpret_cast<cICompositionTreeNode *>(mModel.Get());
+    cICompositionTreeNode *node = FindNode("root_rot", model);
     if (!node) {
-        node = mModel.Get();
+        node = model;
         facing = kModelFacing;
     }
-    AudioTransform placed;
-    RawSlot<54>(node, &placed);
-    simgeom::RotateByQuaternion(&facing.x, placed.rotation);
+    const cRigidTransform world = node->GetWorldTransform();
+    const auto placed = std::bit_cast<AudioTransform>(world);
+    simgeom::RotateByQuaternion(&facing.x, world.Rotation());
     if (!NearlyEqual(placed.position, mPosition) || !NearlyEqual(facing, mFacing)) {
         mCentre = mPosition;
         AudioRef bounds;
         ModelBase(mModel.Get())->QueryInterface(0x7d14eb66, bounds.AsPPVoid());
         if (bounds) {
             float box[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX}; // min, max
-            GrowBounds(box, mModel.Get());
+            GrowBounds(box, model);
             AudioPoint centre = {(box[3] - box[0]) * 0.5f + box[0], (box[4] - box[1]) * 0.5f + box[1],
                                  (box[5] - box[2]) * 0.5f + box[2]};
-            AudioTransform model;
-            TransformPoint(RawSlot<54, const AudioTransform *>(mModel.Get(), &model), &centre);
+            const auto frame = std::bit_cast<AudioTransform>(model->GetWorldTransform());
+            TransformPoint(&frame, &centre);
             mCentre = centre;
         }
     }
@@ -241,18 +254,18 @@ void tMonitorEntry::UpdatePlacement()
 
     AudioRef face;
     if (!mObject->QueryInterface(0x5a69d3d5, face.AsPPVoid())) {
-        const float angle = static_cast<float>(RawSlot<43, int32_t>(mObject.Get())) * kPi * 0.25f;
+        const float angle = static_cast<float>(As<ifaces::cTSObject>(mObject.Get())->GetFacingNotch()) * kPi * 0.25f;
         mFacing.x = -static_cast<float>(std::sin(static_cast<double>(angle)));
         mFacing.y = static_cast<float>(std::cos(static_cast<double>(angle)));
         mFacing.z = 0.0f;
     }
-    mFloor = RawSlot<36, int16_t>(mObject.Get()) - 1;
-    mRoom = RawSlot<131, int16_t>(mObject.Get());
-    AudioTransform view;
-    const AudioPoint eye = RawSlot<53, const AudioTransform *>(View(), &view)->position;
+    mFloor = As<ifaces::cTSObject>(mObject.Get())->GetCategory() - 1;
+    mRoom = static_cast<int16_t>(As<ifaces::cTSObject>(mObject.Get())->GetOwnerId());
+    const auto view = std::bit_cast<AudioTransform>(View()->GetLocalTransform());
+    const AudioPoint eye = view.position;
     const float dx = eye.x - mPosition.x, dy = eye.y - mPosition.y, dz = eye.z - mPosition.z;
     mDistance = static_cast<float>(std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz)));
-    mHidden = (RawSlot<13, uint16_t>(mObject.Get(), 0x22u) >> 1) & 1;
+    mHidden = (As<ifaces::cTSObject>(mObject.Get())->GetAttribute(0x22u) >> 1) & 1;
 }
 
 // 0x2296d2 (221 B, ret 4): false without a model. Else the ray from the view's eye (slot 140 with 0; plus zero, so a
@@ -260,13 +273,13 @@ void tMonitorEntry::UpdatePlacement()
 bool tMonitorEntry::AimRay(AudioRay *ray)
 {
     if (!mModel.Get()) return false;
-    AudioTransform view;
-    const AudioPoint eye = RawSlot<140, const AudioTransform *>(View(), &view, 0u)->position;
+    cRigidTransform view;
+    const AudioPoint eye = std::bit_cast<AudioTransform>(*View()->GetView(&view, 0)).position;
     const AudioPoint centre = mCentre;
     const AudioPoint direction = {centre.x - eye.x, centre.y - eye.y, centre.z - eye.z};
     const AudioPoint origin = {eye.x + 0.0f, eye.y + 0.0f, eye.z + 0.0f};
     ScopedRay aimed(origin, direction);
-    AssignRay(ray, &aimed.ray);
+    ray->Assign(aimed.ray);
     return true;
 }
 
@@ -281,12 +294,15 @@ void tMonitorEntry::Step()
     ScopedRay ray(zero, zero);
     AimRay(&ray.ray);
     float audibility;
-    if (mFloor == mDemon->mModeWord5c || static_cast<int16_t>(mRoom) == 0) {
+    if (mFloor == mDemon->mViewFloor || static_cast<int16_t>(mRoom) == 0) {
         audibility = 1.0f;
-    } else if (mFloor < mDemon->mModeWord5c) {
+    } else if (mFloor < mDemon->mViewFloor) {
         float range = 1.0f;
         AudioRef hit;
-        hit.Assign(RawSlot<92, cIGZUnknown *>(LotScene(), &range, mLot.Get(), &ray.ray));
+        // The answer is the nearest node's address (0 for a miss).
+        hit.Assign(std::bit_cast<cIGZUnknown *>(LotScene()->SceneRayCast(
+            &range, static_cast<nGZSceneGraph::cINearerIntersectionQueryStrategy *>(mLot.Get()),
+            reinterpret_cast<nGZCompGeom::cRay3 *>(&ray.ray))));
         audibility = static_cast<float>(hit.Get() == nullptr);
     } else {
         audibility = 0.0f;
@@ -294,7 +310,7 @@ void tMonitorEntry::Step()
     if (audibility != mAudibility) {
         mAudibility = audibility;
         gz::AnyFloat32 value(mAudibility);
-        RawSlot<54>(GetCachedServiceObjectC(), static_cast<uint32_t>(mObjectId), kAudibleKey, static_cast<cIGZAny *>(&value));
+        SoundManager()->Request54(mObjectId, kAudibleKey, static_cast<cIGZAny *>(&value));
     }
     mUpdatedAt = mDemon->Seconds();
 }
@@ -327,8 +343,8 @@ tPlayingSound::tPlayingSound(cTSAudioTSObjectUpdateDemon *demon) : mDemon(demon)
     mObjectId = 0;
     mSoundId = 0;
     mVolume = 0;
-    mPosition = *GameAddress<AudioPoint>(0x10cc5a0);
-    mFacing = *GameAddress<AudioPoint>(0x10cc5a0);
+    mPosition = InitialPoint();
+    mFacing = InitialPoint();
     mAudibility = 0;
     mRoom = 0;
     mFloor = 0;
@@ -378,8 +394,8 @@ void tPlayingSound::Update()
         mFloor = mMonitor->mFloor;
         mAudibility = mMonitor->mAudibility;
         cRZAutoRefCount<cITSAudioEvent> event;
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, bool>(framework, kEventClass, cITSAudioEvent::kIid, event.AsPPVoid());
+        cIGZCOM *const framework = GZCOM();
+        framework->GetClassObject(kEventClass, cITSAudioEvent::kIid, event.AsPPVoid());
         if (event) {
             event->SetEventId(kPlaceEvent);
             event->SetUint32(kSoundIdKey, mSoundId);
@@ -388,20 +404,20 @@ void tPlayingSound::Update()
             event->SetUint32(kRoomKey, static_cast<uint32_t>(mRoom));
             event->SetSint32(kFloorKey, mFloor);
             event->SetUint32(kAudibleKey, mAudibility != 0.0f);
-            RawSlot<17>(GetCachedServiceObjectC(), event.Get());
+            SoundManager()->PostEvent(event.Get());
         }
     }
     if (mHidden ? !mMonitor->Hidden() : mMonitor->Hidden()) {
         mHidden = mMonitor->Hidden();
         cRZAutoRefCount<cITSAudioEvent> event;
-        void *const framework = GetDirectorFrameworkObject();
-        RawSlot<3, bool>(framework, kEventClass, cITSAudioEvent::kIid, event.AsPPVoid());
+        cIGZCOM *const framework = GZCOM();
+        framework->GetClassObject(kEventClass, cITSAudioEvent::kIid, event.AsPPVoid());
         if (event) {
             event->SetEventId(kVisibilityEvent);
             event->SetUint32(kSoundIdKey, mSoundId);
             event->SetFloat(kGainKey, mHidden ? 0.0f : 1.0f);
             event->SetFloat(kFadeKey, 0.0f);
-            RawSlot<17>(GetCachedServiceObjectC(), event.Get());
+            SoundManager()->PostEvent(event.Get());
         }
     }
 }
@@ -452,10 +468,10 @@ bool cTSAudioTSObjectUpdateDemon::Init()
     void *const framework = CachedFramework();
     if (!framework) return false;
     for (uint32_t id : {uint32_t(kMsgSoundEvent), uint32_t(kMsgSoundStart), uint32_t(kMsgUnused), uint32_t(kMsgClearB2),
-                        uint32_t(kMsgClearB5), uint32_t(kMsgMode)})
+                        uint32_t(kMsgClearB5), uint32_t(kMsgLevelChanged)})
         mMessageIds.insert(id);
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(MessageTarget()), nullptr);
-    Restart(&mWatch);
+    mMessageIds.AddNotifications(MessageTarget(), nullptr);
+    mWatch.Restart();
     cIGZSystemService *const service = Service();
     As<ifaces::cIGZFrameWork>(framework)->AddToTick(As<ifaces::cIGZSystemService>(service));
     service->SetServiceRunning(true);
@@ -466,7 +482,7 @@ bool cTSAudioTSObjectUpdateDemon::Init()
 // list. The monitors and sounds stay.
 bool cTSAudioTSObjectUpdateDemon::Shutdown()
 {
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(MessageTarget()), nullptr);
+    mMessageIds.RemoveNotifications(MessageTarget(), nullptr);
     void *const framework = CachedFramework();
     if (!framework) return false;
     cIGZSystemService *const service = Service();
@@ -495,7 +511,7 @@ bool cTSAudioTSObjectUpdateDemon::DoMessage(void *message)
 {
     auto *const m = static_cast<cIGZUnknown *>(message);
     if (!m) return false;
-    switch (RawSlot<4>(m)) {
+    switch (As<ifaces::cIGZMessage2Standard>(m)->GetType()) {
     case kMsgClearB2:
     case kMsgClearB5: return ClearAll();
     case kMsgSoundStart: {
@@ -514,12 +530,13 @@ bool cTSAudioTSObjectUpdateDemon::DoMessage(void *message)
         if (!m->QueryInterface(cITSAudioEvent::kIid, event.AsPPVoid())) return false;
         return OnSoundEvent(event.Get());
     }
-    case kMsgMode: {
+    case kMsgLevelChanged: {
         // ORIGINAL-BUG: the face is used without checking the QueryInterface (a null call when the message lacks it).
         AudioRef mode;
-        m->QueryInterface(kModeIid, mode.AsPPVoid());
-        mModeWord5c = RawSlot<9, int32_t>(mode.Get());
-        mModeWord60 = RawSlot<19, int32_t>(mode.Get());
+        m->QueryInterface(kStandardMessageIid, mode.AsPPVoid());
+        auto *const face = static_cast<cIGZMessage2Standard *>(mode.Get());
+        mViewFloor = static_cast<int32_t>(face->GetData1());
+        mLastLevel = static_cast<int32_t>(face->GetData3());
         return false;
     }
     default: return false;
@@ -533,8 +550,8 @@ bool cTSAudioTSObjectUpdateDemon::DoMessage(void *message)
 bool cTSAudioTSObjectUpdateDemon::AddMonitor(uint32_t objectId)
 {
     const uint16_t id = static_cast<uint16_t>(objectId);
-    if (!id || !RawSlot<26, void *>(GetCachedSingleton())) return false;
-    AudioRef object(RawSlot<29, cIGZUnknown *>(RawSlot<26, void *>(GetCachedSingleton()), uint32_t(id)));
+    if (!id || !TSGlobals()->GetObjectTable()) return false;
+    AudioRef object(static_cast<cIGZUnknown *>(TSGlobals()->GetObjectTable()->FindObject(id)));
     if (!object || FindMonitor(objectId)) return false;
     // ORIGINAL-BUG: a failed new is used unchecked (Init on null).
     cRZAutoRefCount<tMonitorEntry> monitor(new tMonitorEntry(this, id));
@@ -551,9 +568,9 @@ bool cTSAudioTSObjectUpdateDemon::AddMonitor(uint32_t objectId)
 // new sound (id, volume) updated once (before it has its monitor: the update returns at once), then tied to the monitor.
 bool cTSAudioTSObjectUpdateDemon::AddSound(uint32_t objectId, uint32_t soundId, float volume)
 {
-    if (!RawSlot<26, void *>(GetCachedSingleton())) return false;
+    if (!TSGlobals()->GetObjectTable()) return false;
     AudioRef object(
-        RawSlot<29, cIGZUnknown *>(RawSlot<26, void *>(GetCachedSingleton()), uint32_t(static_cast<uint16_t>(objectId))));
+        static_cast<cIGZUnknown *>(TSGlobals()->GetObjectTable()->FindObject(static_cast<uint16_t>(objectId))));
     if (!object || FindSound(soundId)) return false;
     tMonitorEntry *const monitor = FindMonitor(objectId);
     if (!monitor) return false;

@@ -6,7 +6,9 @@
 #include "game/vtable.h"
 #include "rz/cRZRandom.h"
 #include "ts/ParticleCurve.h"
+#include "ts/ParticleMath.h"
 #include "ts/cTSCompDescription.h"
+#include "ts/cTSEffectsManager.h"
 
 #include <bit>
 #include <cmath>
@@ -20,7 +22,7 @@ using namespace fx;
 
 namespace {
 
-enum : uint32_t { // the description's flags (src/gz/ParticleCommands.h names them)
+enum : uint32_t { // the description's flags (DecalFlags in src/gz/EffectCommands.h names them)
     kWater = 4,
     kRepeat = 8,
     kTerrainScale = 0x10,
@@ -34,7 +36,12 @@ enum : uint8_t { // the description's life mode
 
 constexpr float kOneOverTwoPi = 0.15915494f;
 
-cRZRandom &Random() { return *GameAddress<cRZRandom>(0x10fd138); }
+// The scene-render context passed to AddToScene (cTSParticlesEffect increments [3]/[5]; decals increment mDecalCount at +0x1c).
+struct SceneRenderContext {
+    uint32_t mOtherCounts[7];
+    uint32_t mDecalCount; // +0x1c
+};
+static_assert(offsetof(SceneRenderContext, mDecalCount) == 0x1c);
 
 // The default placement; the second byte stays what it was.
 void ResetPlacement(EffectsTransform &t)
@@ -59,8 +66,8 @@ double Mul87Memory(double held, float memory)
 // 1 +- the variance, a random number between.
 float Varied(float variance)
 {
-    return static_cast<float>(Random().RandomDoubleRangeUniform(static_cast<double>(Sub(1.0f, variance)),
-                                                                static_cast<double>(Add(variance, 1.0f))));
+    return static_cast<float>(fx::GameRandom().RandomDoubleRangeUniform(static_cast<double>(Sub(1.0f, variance)),
+                                                                          static_cast<double>(Add(variance, 1.0f))));
 }
 
 // The colour list at t.
@@ -103,15 +110,14 @@ cTSDecalEffect::cTSDecalEffect(const cTSDecalDescription *description)
 {
     ResetPlacement(mPlacement);
     ResetPlacement(mPlacement2);
-    mTexture.Construct();
     // maxss: a NaN life is the floor.
     const float life = description->mLife > 0.0001f ? description->mLife : 0.0001f;
     mRate = Div(1.0f, life);
     mAlphaScale = Varied(description->mAlphaVary);
     mSizeScale = Varied(description->mSizeVary);
     const float rotateVary = description->mRotateVary;
-    mRotateScale = rotateVary > 0.0f ? static_cast<float>(Random().RandomDoubleRangeUniform(-static_cast<double>(rotateVary),
-                                                                                           static_cast<double>(rotateVary)))
+    mRotateScale = rotateVary > 0.0f ? static_cast<float>(fx::GameRandom().RandomDoubleRangeUniform(-static_cast<double>(rotateVary),
+                                                                                                      static_cast<double>(rotateVary)))
                                      : 1.0f;
     mSize = mSizeScale;
 }
@@ -119,7 +125,6 @@ cTSDecalEffect::cTSDecalEffect(const cTSDecalDescription *description)
 cTSDecalEffect::~cTSDecalEffect()
 {
     if (mRunning) cTSDecalEffect::Stop(1);
-    mTexture.Destruct();
 }
 
 cITSComponentEffect *__cdecl cTSDecalEffect::Create(const cTSDecalDescription *description)
@@ -135,8 +140,7 @@ void cTSDecalEffect::Attach(cIGZUnknown *owner)
     ResetPlacement(mPlacement);
     mTexture.mString.clear();
     const auto *d = static_cast<const cTSDecalDescription *>(mDescription);
-    using OverlayManagerFn = cITSOverlayManager *(__thiscall *)(void *, uint32_t);
-    mManager.Assign(VirtualCall<OverlayManagerFn, 26>(owner, (d->mFlags >> 2) & 1));
+    mManager.Assign(static_cast<cITSOverlayManager *>(static_cast<cITSEffectsManager *>(owner)->GetSlotObject((d->mFlags >> 2) & 1)));
 }
 
 void cTSDecalEffect::Start(uint32_t a)
@@ -196,9 +200,9 @@ void cTSDecalEffect::Stop(uint32_t)
 void cTSDecalEffect::AddToScene(void *step, void *context)
 {
     if (!mDecal.Get()) return;
-    ++*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(context) + 0x1c);
+    ++static_cast<SceneRenderContext *>(context)->mDecalCount;
     const auto *d = static_cast<const cTSDecalDescription *>(mDescription);
-    mTime = Add(std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(step))), mTime);
+    mTime = Add(std::bit_cast<float>(step), mTime);
     float t = Mul(mTime, mRate);
     if (d->mLifeMode == kLifeLoop) {
         // The fraction of t past its floor: FindKey's nearest integer, through a signed conversion.
@@ -221,8 +225,7 @@ void cTSDecalEffect::AddToScene(void *step, void *context)
     }
 
     cTSDecalParams params;
-    // ORIGINAL-BUG: the original never sets +0x28 here, so SetParams stores a stale stack word in the decal.
-    params.mSpare = 0;
+    params.mSpare = 0; // uninitialized in 0xbfc830; unobservable (ignored by SetParams)
     params.mPosition = mPosition;
     params.mSize = SizeAt(t);
     params.mRotation = RotationAt(t);
@@ -273,9 +276,9 @@ void cTSDecalEffect::Update(const EffectsTransform *local, const EffectsTransfor
     }
 }
 
-bool cTSDecalEffect::HandleEvent(uint32_t kind, void *a, void *)
+bool cTSDecalEffect::HandleEvent(uint32_t kind, const void *values, uint32_t)
 {
-    const auto *v = static_cast<const float *>(a);
+    const auto *v = static_cast<const float *>(values);
     switch (kind) {
     case 3:
         mAlphaFactor = v[0];

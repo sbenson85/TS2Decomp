@@ -1,8 +1,11 @@
 #include "compgeom/Matrix4.h"
 
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 
+#include "compgeom/ConvexMath.h"
 #include "compgeom/Frames.h"
 #include "compgeom/Rigid.h"
 #include "compgeom/SeparatingAxes.h"
@@ -232,6 +235,75 @@ float *__cdecl EulerAnglesToMatrix3(float *out, float x, float y, float z)
     return out;
 }
 
+namespace {
+
+// Matrix3ToEulerAngles' gimbal threshold, the .rdata float at 0xda2108 (0x37480000, about 1.19e-5).
+constexpr uint32_t kGimbalThresholdBits = 0x37480000u;
+
+// The CRT's atan2 (0x831270, on the x87: atan2(st1, st0)) of two floats widened to double, the double narrowed by SSE.
+// A NaN operand comes back as itself (quieted); of two, the x87's choice (the larger significand, equal ones the
+// positive), as lane 261111j found for SGUtilitiesIK's copy of the same call.
+float Atan2(float y, float x)
+{
+    const double dy = y, dx = x;
+    if (dy != dy && dx != dx) return static_cast<float>(convex::X87Pick(dy, dx));
+    if (dy != dy) return static_cast<float>(dy);
+    if (dx != dx) return static_cast<float>(dx);
+    return static_cast<float>(std::atan2(dy, dx));
+}
+
+using convex::Negated; // xorps with the sign mask
+
+} // namespace
+
+float *__cdecl Matrix3ToEulerAngles(float *out, const float *m)
+{
+    // cvtps2pd; sqrtsd; cvtsd2ss (the CRT's sqrt is called only below zero, which a sum of squares never is).
+    const float sum = Add(Mul(m[0], m[0]), Mul(m[3], m[3]));
+    const float cy = static_cast<float>(_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(sum))));
+    // The stores in the original's order: an `out` that is `m` sees them (out[0] is written before m[0] is read).
+    out[1] = Atan2(Negated(m[6]), cy);
+    if (cy > std::bit_cast<float>(kGimbalThresholdBits)) {
+        out[0] = Atan2(m[7], m[8]);
+        out[2] = Atan2(m[3], m[0]);
+    } else {
+        // Gimbal lock (or NaN): the whole turn about x, none about z.
+        out[0] = Atan2(Negated(m[5]), m[4]);
+        out[2] = 0.0f;
+    }
+    return out;
+}
+
+float *__cdecl QuaternionToEulerAngles(float *out, const float *q)
+{
+    float m[9];
+    QuaternionToMatrix(m, q);
+    return Matrix3ToEulerAngles(out, m);
+}
+
+float *__cdecl EulerAnglesToQuaternion(float *out, const float *angles)
+{
+    // Each half angle widened once; its cosine, then its sine (the .rdata 0.5f at 0xd9c694).
+    const double hx = Mul(angles[0], 0.5f);
+    const float cx = static_cast<float>(std::cos(hx));
+    const float sx = static_cast<float>(std::sin(hx));
+    const double hy = Mul(angles[1], 0.5f);
+    const float cy = static_cast<float>(std::cos(hy));
+    const float sy = static_cast<float>(std::sin(hy));
+    const double hz = Mul(angles[2], 0.5f);
+    const float cz = static_cast<float>(std::cos(hz));
+    const float sz = static_cast<float>(std::sin(hz));
+    const float syCx = Mul(sy, cx);
+    const float cySx = Mul(cy, sx);
+    const float sySx = Mul(sy, sx);
+    const float cyCx = Mul(cy, cx);
+    out[1] = Add(Mul(syCx, cz), Mul(cySx, sz));
+    out[0] = Sub(Mul(cySx, cz), Mul(syCx, sz));
+    out[2] = Sub(Mul(cyCx, sz), Mul(sySx, cz));
+    out[3] = Add(Mul(sySx, sz), Mul(cyCx, cz));
+    return out;
+}
+
 float *RigidTransform3::RotateVector(float *v) const
 {
     RotateByQuaternionOrdered(v, rotation);
@@ -240,7 +312,7 @@ float *RigidTransform3::RotateVector(float *v) const
 
 FramePlacement *FramePlacement::ComposeRigid(const RigidTransform3 *rigid)
 {
-    mUnknown0 |= 3;
+    mFlags |= 3;
     float t[9];
     rigid->ToMatrix(t);
     const float *m = mMatrix;

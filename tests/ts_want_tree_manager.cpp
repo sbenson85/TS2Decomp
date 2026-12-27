@@ -6,7 +6,7 @@
 // message, a watcher's change message and others, GetDefinition (0x5525a0), QueryInterface / AddRef / Release on each face,
 // and finally the last Release (0x556160, the destructor inline). The original side runs the original helpers AddPackage
 // (0x496ef0), AddDirectory (0x496c00), WatchDirectories (0x497230) and LoadDefinition (0x555280); ours runs ours (the
-// statics the hooks point at). Fakes (tests/ts_services_fixture.h): the resource manager (0x20deb5 patched), the COM
+// statics the hooks point at). Fakes (tests/ts_services_fixture.h): the resource manager (0x20deb5 stood in on both sides), the COM
 // framework (packed file segments, directory segments with their type table, directory watchers), the message server
 // (0x9c5a89 patched; posted messages logged by content), the app singleton (want simulator, object table, persons), the
 // definitions. Stood in on both sides: cTSAppCommonImpl slots 4 and 5 (0x1d0c00 / 0x1d0c60: folders and directory lists
@@ -22,8 +22,11 @@
 // vtable copy, Read (0x555f30) and Write (0x557240) with the temporary property set stood in (the original's constructor
 // 0x5519c0 and our NewPropertySet) by a fake set whose serializer and the record, stream and definition are fakes.
 //
-// WantTreeManager_Forward: slot 8 (LoadTreesFromFile 0x554a50, still the game's body) is forwarded: a recording stub over
-// the original's entry is reached once from our vtable with `this` and the argument, and its result returned.
+// WantTreeManager_LoadTrees: slot 8 (LoadTreesFromFile 0x554a50) against ours, with trees in the map beforehand (each
+// detached, then the map cleared), the option list, PathExists, the text file's Open / Length / Read / Close, Sprintf,
+// operator new / delete and the COM framework's expat parser stood in (the parser fake logs the buffer and fills the
+// map through the loader's manager pointer). Compared: the result, the event log, the manager's fields and every fake's
+// reference count.
 #include "rz/RZMessageServer.h"
 #include "code_patch.h"
 #include "difftest.h"
@@ -35,12 +38,16 @@
 #include "app/AppServices2.h"
 #include "game/game.h"
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocate
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
+#include "rz/cRZTextFile.h"
 #include "ts/cTSWantDefinition.h"
 #include "ts/cTSWantTreeLoader.h"
 #include "ts/cTSWantTreeManager.h"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <new>
@@ -64,6 +71,7 @@ constexpr uint32_t kPattern = 0xc5c5c5c5;
 
 // Fake indices.
 enum : unsigned {
+    kParser = 18, // the last watcher fake, re-purposed by the LoadTrees test (the fixture has 24 fakes)
     kRes = 0, kFw = 1, kServer = 2, kGlobals = 3, kSim = 4, kObjects = 5, kPerson0 = 6, kPerson1 = 7,
     kPackage0 = 8, kDirSeg0 = 10, kTypes = 12, kOpened0 = 13, kWatcher0 = 15, kDef0 = 19, kNode = 22, kMessage = 23,
 };
@@ -118,6 +126,7 @@ struct DirectoryNode {
     DirectoryNode *mPrev;
     std::string mText;
 };
+bool gListNonEmpty = false; // LoadTreesFromFile reads the last entry unchecked
 uint32_t __cdecl StandSlot5(uint32_t option, uint32_t list, uint32_t c, uint32_t d, uint32_t e)
 {
     Ev(0x1d0c60);
@@ -127,7 +136,7 @@ uint32_t __cdecl StandSlot5(uint32_t option, uint32_t list, uint32_t c, uint32_t
     Ev(e);
     auto *header = reinterpret_cast<appdebugger::ListHeader *>(uintptr_t(list));
     auto *sentinel = static_cast<DirectoryNode *>(header->mHead);
-    const uint32_t count = Draw(4);
+    const uint32_t count = gListNonEmpty ? 1 + Draw(3) : Draw(4);
     for (uint32_t i = 0; i < count; ++i) {
         auto *node = static_cast<DirectoryNode *>(appdebugger::AllocateListNodes(1, 0));
         char text[16];
@@ -187,6 +196,7 @@ uint32_t GetClassObject(Obj *, uint32_t *a)
     if (a[0] == 0x086d4a89) first = kPackage0, count = 2;
     else if (a[0] == 0xa079ce1b) first = kDirSeg0, count = 2;
     else if (a[0] == 0xe953da68) first = kWatcher0, count = 4;
+    else if (a[0] == 0x6b6b01d1) return Draw(5) == 0 ? 0 : HandOut(a[2], kParser);
     if (!count) return 0;
     // A watcher always comes in WantTreeManager_Run: a null one goes into the list too (0x497230), and Shutdown then calls it
     // (0x5564d6, no test). WantTreeManager_Helpers calls WatchDirectories alone and lets it fail.
@@ -565,16 +575,77 @@ void RunFactory(Blob &b, void *object, unsigned kind, uint32_t riid, uint32_t ty
     }
 }
 
-// A recording stub over the original LoadTreesFromFile.
-void *gStubSelf;
-uint32_t gStubArg;
-unsigned gStubHits;
-uint32_t __fastcall StubLoadTrees(void *self, void *, uint32_t arg)
+// ---- LoadTreesFromFile ----
+
+uint32_t gFileSize;
+uint32_t __fastcall StandTextOpen(cRZTextFile *self, void *, uint32_t access, uint32_t creation, uint32_t sharing)
 {
-    gStubSelf = self;
-    gStubArg = arg;
-    ++gStubHits;
-    return 0xc0de0001u;
+    Ev(0x1c401a);
+    PushText(self->GetPathCStr());
+    Ev(access);
+    Ev(creation);
+    Ev(sharing);
+    return 1;
+}
+uint32_t __fastcall StandFileLength(cRZFile *, void *)
+{
+    Ev(0x1c230b);
+    return gFileSize;
+}
+uint32_t __fastcall StandFileRead(cRZFile *, void *, void *destination, uint32_t length)
+{
+    Ev(0x1c2c6e);
+    Ev(length);
+    for (uint32_t i = 0; i < length; ++i) static_cast<uint8_t *>(destination)[i] = uint8_t(i * 7 + gFileSize);
+    return 1;
+}
+uint32_t __fastcall StandFileClose(cRZFile *, void *)
+{
+    Ev(0x1c0faa);
+    return 1;
+}
+cRZString *__cdecl StandSprintf(cRZString *self, const char *format, ...)
+{
+    char text[256];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    Ev(0x1ad6f7);
+    PushText(format);
+    PushText(text);
+    self->mString = text;
+    return self;
+}
+void __cdecl GameDeleteUnsized(void *p) { ::operator delete(p); }
+
+// Expat parser fake (class 0x6b6b01d1): slot 8 keeps the handler, slot 3 logs the buffer and the handler's owner and
+// parser, then files a tree for the manager the handler names.
+uint32_t gParserHandler;
+uint32_t ParserSetHandler(Obj *, uint32_t *a)
+{
+    Ev(0x6b6b01d1);
+    gParserHandler = a[0];
+    reinterpret_cast<cIGZUnknown *>(uintptr_t(a[0]))->AddRef(); // a real parser keeps its handler; the loader then outlives the call
+    return 1;
+}
+uint32_t ParserParse(Obj *, uint32_t *a)
+{
+    const auto *buffer = reinterpret_cast<const uint8_t *>(uintptr_t(a[0]));
+    Ev(a[1]);
+    Ev(a[2]);
+    for (uint32_t i = 0; i < a[1]; ++i) Ev(buffer[i]);
+    const auto *handler = reinterpret_cast<const uint32_t *>(uintptr_t(gParserHandler));
+    Ev(svcfx::Norm(handler[2])); // the loader's parser
+    void *const manager = reinterpret_cast<void *>(uintptr_t(handler[1]));
+    Ev(svcfx::Norm(P(manager)));
+    auto &trees = *reinterpret_cast<std::map<uint32_t, void *> *>(static_cast<uint8_t *>(manager) + 0x34);
+    const uint32_t count = Draw(3);
+    for (uint32_t i = 0; i < count; ++i) {
+        ++F(kNode).refs;
+        trees[100 + Draw(4)] = &F(kNode);
+    }
+    return 1;
 }
 
 } // namespace wanttreemgr_test
@@ -592,10 +663,10 @@ DIFF_TEST(WantTreeManager_Run, 0x5545f0)
     svcfx::Globals globals;
     svcfx::gFrameworkIndex = kFw;
     globals.Set(svcfx::kAppCell, &F(kGlobals));
-    shape::CodePatch resources(0x20deb5, reinterpret_cast<const void *>(&StandResources));
+    shape::StandIn resources(0x20deb5, &GetCachedPersistResourceManager, &StandResources);
     shape::StandIn server(0x9c5a89, &GetCachedMessageServer, &StandServer);
-    shape::StandIn slot4(0x1d0c00, &appinit::CommonImplSlot4, &StandSlot4);
-    shape::StandIn slot5(0x1d0c60, &appinit::CommonImplSlot5, &StandSlot5);
+    shape::StandIn slot4(0x1d0c00, &appinit::GetAppOptionText, &StandSlot4);
+    shape::StandIn slot5(0x1d0c60, &appinit::GetAppOptionList, &StandSlot5);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
     shape::StandIn dirExists(0x1c4f94, &as2::DirectoryExists, &StandDirectoryExists);
     shape::StandIn loadTree(0x5550c0, &cTSWantTreeLoader::LoadTree, &StandLoadTree);
@@ -669,23 +740,52 @@ DIFF_TEST(WantTreeManager_Factory, 0x552370)
     }
 }
 
-DIFF_TEST(WantTreeManager_Forward, 0x554a50)
+DIFF_TEST(WantTreeManager_LoadTrees, 0x554a50)
 {
-    // Slot 8 (LoadTreesFromFile) is still the game's body: our slot must reach the original's entry once, with the manager
-    // as `this` and the argument, and return its result.
-    shape::CodePatch stub(0x554a50, shape::CodeOf(&StubLoadTrees));
-    void *object = Build(ctx, true);
-    Slot<uint32_t>(object, 1);
-    for (uint32_t arg : {0u, 1u, 0x12345678u}) {
+    svcfx::AllocatorScope allocator;
+    svcfx::Globals globals;
+    svcfx::gFrameworkIndex = kFw;
+    shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
+    shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
+    shape::CodePatch gameDeleteUnsized(0x82540f, shape::CodeOf(&GameDeleteUnsized));
+    shape::StandIn slot5(0x1d0c60, &appinit::GetAppOptionList, &StandSlot5);
+    shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
+    shape::StandIn open(0x1c401a, shape::OurVirtualBody<cRZTextFile>(&cRZTextFile::Open), &StandTextOpen);
+    shape::StandIn length(0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), &StandFileLength);
+    shape::StandIn read(0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), &StandFileRead);
+    shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandFileClose);
+    shape::StandIn sprintf(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
+    gListNonEmpty = true;
+    for (uint32_t seed = 1; seed <= 1500; ++seed) {
         ++ctx.cases;
-        gStubHits = 0;
-        gStubSelf = nullptr;
-        const uint32_t r = Slot<uint32_t>(object, 8, arg);
-        if (gStubHits != 1 || gStubSelf != object || gStubArg != arg || (r & 0xff) != 1)
-            ctx.Fail("slot 8: %u hits, this %p (manager %p), argument %x (%x), result %x", gStubHits, gStubSelf, object, gStubArg,
-                     arg, r);
+        Blob results[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 rng(seed);
+            BuildFakes(seed);
+            F(kParser).Set(3, "pdd", 1, &ParserParse);
+            F(kParser).Set(8, "p", 1, &ParserSetHandler);
+            gFileSize = rng() % 3 == 0 ? 0 : rng() % 40;
+            const uint32_t number = rng() % 4 == 0 ? rng() : rng() % 5;
+            void *object = Build(ctx, side == 1);
+            svcfx::AddRange(object, Mgr::kSize, kTag);
+            Slot<uint32_t>(object, 1);
+            auto &trees = *reinterpret_cast<std::map<uint32_t, void *> *>(static_cast<uint8_t *>(object) + 0x34);
+            for (uint32_t i = rng() % 3; i > 0; --i) {
+                ++F(kNode).refs;
+                trees[i] = &F(kNode);
+            }
+            gRng.seed(seed * 7919u + 13);
+            Blob &b = results[side];
+            b.push_back(Slot<uint32_t>(object, 8, number) & 0xff);
+            Dump(b, object, side == 1);
+            b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+            svcfx::gEv.clear();
+            b.push_back(Slot<uint32_t>(object, 2));
+            svcfx::CaptureFakes(b);
+        }
+        if (!svcfx::Same(ctx, results[0], results[1], "WantTreeManager_LoadTrees", seed)) break;
     }
-    Slot<uint32_t>(object, 2);
+    gListNonEmpty = false;
 }
 
 DIFF_TEST(WantTreeManager_Helpers, 0x497230)
@@ -698,9 +798,9 @@ DIFF_TEST(WantTreeManager_Helpers, 0x497230)
     svcfx::gFrameworkIndex = kFw;
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch resources(0x20deb5, reinterpret_cast<const void *>(&StandResources));
-    shape::StandIn slot4(0x1d0c00, &appinit::CommonImplSlot4, &StandSlot4);
-    shape::StandIn slot5(0x1d0c60, &appinit::CommonImplSlot5, &StandSlot5);
+    shape::StandIn resources(0x20deb5, &GetCachedPersistResourceManager, &StandResources);
+    shape::StandIn slot4(0x1d0c00, &appinit::GetAppOptionText, &StandSlot4);
+    shape::StandIn slot5(0x1d0c60, &appinit::GetAppOptionList, &StandSlot5);
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
     gWatchersFail = true;
     static const uint32_t kFolders[] = {Mgr::kPackageFolder, Mgr::kWantsXmlFolder, Mgr::kTreesXmlFolder};

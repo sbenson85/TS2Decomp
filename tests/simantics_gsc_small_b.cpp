@@ -13,7 +13,8 @@ uint32_t __cdecl StubMessageServer()
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InstancePtr("MsgServer")));
 }
 
-const char kGuidText[] = "{12345678-1234-1234-1234-123456789abc}";
+// Unbraced, as the game's own cell text is (ParseGuidText would also skip braces).
+const char kGuidText[] = "12345678-1234-1234-1234-123456789abc";
 
 std::vector<TypeSpec> Types()
 {
@@ -88,7 +89,7 @@ std::vector<TypeSpec> Types()
     {
         TypeSpec x;
         x.name = "Holder23";
-        x.slots = {S(6, "", "i{0,1,0,2}"), S(9, "", "i{0,1}"), S(5, "", "i{0x0bea28c2,0x2c1805b0,5}"), S(10, "", "o:Thing48!")};
+        x.slots = {S(6, "", "i", "", [](Call &c) -> uint32_t { return c.Rand(gWorld->user[0]++) % 3; }), S(9, "", "i{0,1}"), S(5, "", "i{0x0bea28c2,0x2c1805b0,5}"), S(10, "", "o:Thing48!")};
         t.push_back(x);
     }
     {

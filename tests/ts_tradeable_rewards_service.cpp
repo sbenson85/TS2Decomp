@@ -20,7 +20,7 @@
 // The reward XML parse ParseRewards 0xcb81c0 runs for real on both sides (the image's with the game's loader, ours with
 // ours: lane LI, tests/ts_tradeable_rewards_loader.cpp): the framework hands out a fake expat parser (or refuses) whose
 // Parse replays the world's rewards and key pairs as XML elements onto the handler; the world's flags the XML can't express
-// and the rewards' codes are set after the replay. Stand-ins on both sides: the directory list 0x1d0c60 and the directory test 0x1c4f94 (and ours: CommonImplSlot5, as2::DirectoryExists),
+// and the rewards' codes are set after the replay. Stand-ins on both sides: the directory list 0x1d0c60 and the directory test 0x1c4f94 (and ours: GetAppOptionList, as2::DirectoryExists),
 // cTSString's constructor 0x1d0e90 (a text per table / entry) and cRZRandom::Seed 0x1b8ecb (a seed per case). The
 // message constructor 0x1c033d and the message server getter 0x9c5a89 run as the image's on both sides; the code coder
 // (0xd09870 / 0xd09af0 / 0xd09cd0), AddDirectorySegments 0xcb8730 and the bin unlocking 0xcb84c0 (with MoveFragments
@@ -44,10 +44,11 @@
 // for codes made from characters outside the alphabet; the test asks the original chain first (CodeDecodes) and skips those.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
-#include "app/AppInit.h"      // CommonImplSlot5
+#include "app/AppInit.h"      // GetAppOptionList
 #include "app/AppServices2.h" // DirectoryExists
 #include "game/game.h"
 #include "game/vtable.h"
@@ -945,7 +946,7 @@ void DumpInfo(Blob &b, const void *info)
     const auto *m = static_cast<const uint8_t *>(info);
     for (uint32_t off : {0x14u, 0x34u}) {
         const auto *s = reinterpret_cast<const cRZString *>(m + off);
-        b.push_back(Word(m, off) == P(GameAddress<void>(cRZString::kVTable)));
+        b.push_back(vtpair::IsTable(Word(m, off), cRZString::kVTable));
         b.push_back(s->mRefCount);
         b.push_back(uint32_t(s->mString.size()));
         for (char c : s->mString) b.push_back(uint8_t(c));
@@ -1048,14 +1049,14 @@ void DumpService(Blob &b, void *object)
     b.push_back(uint32_t(entries->size()));
     b.push_back(uint32_t(entries->capacity()));
     for (const TradeableRewardEntry &e : *entries) {
-        b.push_back(e.mWord0);
+        b.push_back(e.mUnidentified00);
         b.push_back(uint32_t(e.mId));
         b.push_back(e.mTextTable);
         b.push_back(e.mTextEntry);
         b.push_back(e.mTextGroup);
         b.push_back(e.mValue);
         b.push_back(e.mFlags);
-        b.push_back(Word(&e.mCode, 0) == P(GameAddress<void>(cRZString::kVTable)));
+        b.push_back(vtpair::IsTable(Word(&e.mCode, 0), cRZString::kVTable));
         b.push_back(e.mCode.s.mRefCount);
         b.push_back(uint32_t(e.mCode.s.mString.size()));
         for (char ch : e.mCode.s.mString) b.push_back(uint8_t(ch));
@@ -1250,7 +1251,7 @@ struct Scope {
     svcfx::Globals globals;
     shape::CodePatch gameNew{0x824632, shape::CodeOf(&GameNew)};
     shape::CodePatch gameFree{0x82540f, shape::CodeOf(&GameFree)};
-    shape::StandIn dirs{0x1d0c60, &appinit::CommonImplSlot5, &StandDirectories};
+    shape::StandIn dirs{0x1d0c60, &appinit::GetAppOptionList, &StandDirectories};
     shape::StandIn dirExists{0x1c4f94, &as2::DirectoryExists, &StandDirectoryExists};
     // The image's CRT atoi / strtol and ParseHex32 (their copies use the CRT's locale through imports): the library's and
     // our verified ParseHex32, for the original loader.

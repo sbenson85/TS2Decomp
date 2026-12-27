@@ -255,6 +255,9 @@ void AddOverlay(Blob &out, const uint8_t *o)
     for (uint32_t at = 0xc; at < 0xd0; at += 4) {
         std::memcpy(&word, o + at, 4);
         if (at == 0x14) word &= 0xffff00ffu; // the +0x15 pad
+        // Narrowing (docs/verification.md): original cTSOverlay ctor leaves mLayer (+0xb8) uninitialized (0xcdcd); ours
+        // initializes it to 0.
+        if (at == 0xb8 && (word & 0xffffu) == 0xcdcdu) word &= 0xffff0000u;
         out.push_back(word);
     }
     std::memcpy(&word, o + 8, 4); // the count
@@ -280,7 +283,8 @@ void AddTable(Blob &out, const cTSOverlayTable &table)
         out.push_back(rec.mTexture);
         out.push_back(rec.mDraw);
         out.push_back(rec.mFlags);
-        out.push_back(rec.mLayer);
+        // Narrowing (docs/verification.md): original leaves mLayer uninitialized (0xcdcd) when SetLayer was not called.
+        out.push_back(rec.mLayer == 0xcdcd ? 0u : uint32_t(rec.mLayer));
     }
 }
 
@@ -476,7 +480,9 @@ Blob Run(difftest::Context &ctx, bool ours, uint32_t seed)
                 out.push_back(std::bit_cast<uint32_t>(color[1]));
                 out.push_back(std::bit_cast<uint32_t>(color[2]));
                 out.push_back(Slot<uint8_t(__thiscall *)(void *)>(o, 14)(o));
-                out.push_back(Slot<uint16_t(__thiscall *)(void *)>(o, 15)(o));
+                const uint16_t layer = Slot<uint16_t(__thiscall *)(void *)>(o, 15)(o);
+                // Narrowing (docs/verification.md): original leaves mLayer uninitialized (0xcdcd) when SetLayer was not called.
+                out.push_back(layer == 0xcdcd ? 0u : uint32_t(layer));
             }
             break;
         case 21:

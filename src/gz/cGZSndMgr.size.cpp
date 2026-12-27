@@ -1,11 +1,13 @@
 // cGZSndMgr (lane KJ): the whole class in the standalone shape (src/gz/cGZSndMgr.h).
 #include "gz/cGZSndMgr.h"
+#include "rz/ServiceGetters.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZSndSys.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZSnd.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/StringKeyParser.h"
 
 #include <new>
@@ -15,14 +17,14 @@
 namespace {
 
 // The sound renderer probe (cached at 0x10f51b4): an original callee nobody has replaced.
-cIGZUnknown *SoundProbe() { return OriginalFunction<cIGZUnknown *(__cdecl *)(), 0x9c5b7e>()(); }
+cIGZUnknown *SoundProbe() { return static_cast<cIGZUnknown *>(GetCachedSoundProbe()); }
 
 // The framework's slot 5 into a reference released at scope end (0x20db69: the persist resource manager).
 struct ServiceRef {
     void *p = nullptr;
     ServiceRef(uint32_t id, uint32_t iid)
     {
-        if (void *const service = GetServiceObject()) As<ifaces::cIGZFrameWork>(service)->GetSystemService(id, iid, &p);
+        if (cIGZFrameWork *const service = RZFramework()) service->GetSystemService(id, iid, &p);
     }
     ServiceRef(const ServiceRef &) = delete;
     ServiceRef &operator=(const ServiceRef &) = delete;
@@ -33,8 +35,8 @@ struct ServiceRef {
 };
 constexpr uint32_t kResourceManagerId = 0x056b906e, kResourceManagerIid = 0x656b8efc;
 
-constexpr uint32_t kCreatorIid = 0x3af9866f;  // slot 15's creators
-constexpr uint32_t kCreator2Iid = 0x9b75709e; // slot 25's creators
+constexpr uint32_t kCreatorIid = 0x3af9866f;                       // slot 15's creators
+constexpr uint32_t kCreator2Iid = cIGZSndDataSourceCreator::kIid;  // slot 25's creators (0x9b75709e)
 constexpr uint32_t kSoundIid = 0x206077d2;    // what Play asks for
 constexpr uint32_t kUpdatePeriod = 0xfa;      // the renderer's update period for the target (ms)
 
@@ -56,19 +58,19 @@ struct Busy {
     ~Busy() { --count; }
 };
 
-// The renderer's slot 30 (add an update target with its period) and the sound's slots 6 (start) and 7 (still busy).
+// The sound system's update target registration / renderer count, and the sound's Play / IsPlaying.
 void AddUpdateTarget(cIGZUnknown *renderer, cIGZSndUpdateTarget *target, uint32_t period)
 {
-    RawSlot<30, void>(renderer, target, period);
+    static_cast<cIGZSndSys *>(renderer)->AddUpdateTarget(target, period);
 }
-bool IsRendererReady(cIGZUnknown *renderer) { return RawSlot<38>(renderer) != 0; }
-bool Start(cIGZUnknown *sound, uint32_t flags) { return RawSlot<6, bool>(sound, flags, 0u, 1u); }
-bool IsStillPlaying(cIGZUnknown *sound) { return RawSlot<7, bool>(sound); }
+bool IsRendererReady(cIGZUnknown *renderer) { return static_cast<cIGZSndSys *>(renderer)->GetRendererCount() != 0; }
+bool Start(cIGZUnknown *sound, uint32_t flags) { return static_cast<cIGZSnd *>(sound)->Play(flags, 0u, 1u); }
+bool IsStillPlaying(cIGZUnknown *sound) { return static_cast<cIGZSnd *>(sound)->IsPlaying(); }
 
-// A creator's slot 3: asked for an id nobody registered (the six arguments of Create / Create2).
+// A creator's CreateObject: asked for an id nobody registered (the six arguments of Create / Create2).
 bool AskCreator(cIGZUnknown *creator, uint64_t id, uint32_t a, uint32_t b, uint32_t iid, void **out)
 {
-    return RawSlot<3, bool>(creator, id, a, b, iid, out);
+    return static_cast<cIGZSndDataSourceCreator *>(creator)->CreateObject(id, a, b, iid, out);
 }
 
 } // namespace
@@ -78,15 +80,14 @@ bool AskCreator(cIGZUnknown *creator, uint64_t id, uint32_t a, uint32_t b, uint3
 // 0xb256f5: the members in order, the lock last.
 cGZSndMgr::cGZSndMgr() : rz::cRZSystemService(kServiceId, kPriority)
 {
-    auto *const lock = static_cast<cRZCriticalSection *>(::operator new(sizeof(cRZCriticalSection)));
-    mLock = lock ? lock->Construct() : nullptr;
+    mLock = new cRZCriticalSection;
 }
 
-// 0xb2582c: Shutdown, the lock freed (its deleting destructor), then the members in reverse order.
+// 0xb2582c: Shutdown, the lock freed (its virtual deleting destructor), then the members in reverse order.
 cGZSndMgr::~cGZSndMgr() noexcept
 {
     cGZSndMgr::Shutdown();
-    if (mLock) mLock->DeletingDestructor(1);
+    delete mLock;
     mLock = nullptr;
 }
 
@@ -152,10 +153,10 @@ bool cGZSndMgr::Shutdown()
         Busy busy(mCreators2Busy);
         mCreators2.clear();
     }
-    if (!mMapAC.empty()) {
-        for (auto it = mMapAC.begin(); it != mMapAC.end(); ++it) {
+    if (!mUnusedAC.empty()) {
+        for (auto it = mUnusedAC.begin(); it != mUnusedAC.end(); ++it) {
         }
-        mMapAC.clear();
+        mUnusedAC.clear();
     }
     mInitialized = 0;
     return true;
@@ -163,11 +164,12 @@ bool cGZSndMgr::Shutdown()
 
 // ---- cIGZSndMgr ----
 
-// 0xb25980: the resource manager's slot 3 (the arguments, two zero words); false without one.
-bool cGZSndMgr::OpenThroughResources(uint32_t a, uint32_t b, uint32_t c)
+// 0xb25980: the resource manager's GetResource (the arguments, two zero words); false without one.
+bool cGZSndMgr::OpenThroughResources(const cGZPersistResourceKey &key, uint32_t iid, void **out)
 {
     if (!mResources) return false;
-    return RawSlot<3, bool>(mResources.Get(), a, b, c, 0u, 0u);
+    return static_cast<uint8_t>(
+               static_cast<cIGZPersistResourceManager *>(mResources.Get())->GetResource(key, iid, out, 0u, 0u)) != 0;
 }
 
 // 0xb262e2.
@@ -187,24 +189,24 @@ void cGZSndMgr::SetAlias(uint32_t name, uint64_t id)
     mAliases[name] = id;
 }
 
-bool cGZSndMgr::SetWordB4(uint32_t value) // 0xb2604f
+bool cGZSndMgr::SetDefault2DPlayerClassId(uint32_t value) // 0xb2604f
 {
-    mWordB4 = value;
+    mDefault2DPlayerClassId = value;
     return true;
 }
-bool cGZSndMgr::GetWordB4(uint32_t *out) // 0xb2595e
+bool cGZSndMgr::GetDefault2DPlayerClassId(uint32_t *out) // 0xb2595e
 {
-    *out = mWordB4;
+    *out = mDefault2DPlayerClassId;
     return true;
 }
-bool cGZSndMgr::SetWordB8(uint32_t value) // 0xb2605e
+bool cGZSndMgr::SetDefault3DPlayerClassId(uint32_t value) // 0xb2605e
 {
-    mWordB8 = value;
+    mDefault3DPlayerClassId = value;
     return true;
 }
-bool cGZSndMgr::GetWordB8(uint32_t *out) // 0xb2596f
+bool cGZSndMgr::GetDefault3DPlayerClassId(uint32_t *out) // 0xb2596f
 {
-    *out = mWordB8;
+    *out = mDefault3DPlayerClassId;
     return true;
 }
 

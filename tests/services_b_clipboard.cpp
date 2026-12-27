@@ -10,6 +10,9 @@
 // QueryInterface 0xc6dcda (thunks 0xc6dd25 +4, 0xc6dd2d +8), AddRef 0xc6d4da (0xc6d4fd, 0xc6d505), Release 0xc6e150
 // (0xc6e190, 0xc6e198), Init 0xc6db04 (+4 thunk 0xc6db78), Shutdown 0xc6e654 (+4 thunk 0xc6e681), slots 5..20 (below);
 // the clipboard object's own tests are in tests/gz_clipboard.cpp.
+// Narrowing (slots 15 and 20, 0xc6e329 / 0xc6e4ac): `clear` is a bool, passed on to a clipboard's slot 14 / 19, which
+// reads its low byte. The inputs are 0 or 1 and the fakes record that byte; the rest of the argument word, which the
+// original happens to forward, is not compared.
 #include "difftest.h"
 #include "free_scope.h"
 #include "service_shape.h"
@@ -82,12 +85,12 @@ uint32_t __fastcall F11(FakeClip *c, void *, uint32_t *array, uint32_t *count)
     return n;
 }
 bool __fastcall F12(FakeClip *c, void *, uint32_t a, uint32_t b, uint32_t d) { Log(c, 12, a, b, d); return c->ret[12] != 0; }
-bool __fastcall F14(FakeClip *c, void *, uint32_t a, uint32_t b) { Log(c, 14, a, b); return c->ret[14] != 0; }
+bool __fastcall F14(FakeClip *c, void *, uint32_t a, uint32_t b) { Log(c, 14, a, b & 0xff); return c->ret[14] != 0; }
 void __fastcall F15(FakeClip *c, void *, uint32_t a) { Log(c, 15, a); }
 bool __fastcall F16(FakeClip *c, void *, uint32_t a, uint32_t b, uint32_t d) { Log(c, 16, a, b, d); return c->ret[16] != 0; }
 bool __fastcall F17(FakeClip *c, void *, uint32_t a) { Log(c, 17, a); return c->ret[17] != 0; }
 bool __fastcall F18(FakeClip *c, void *, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { Log(c, 18, a, b, d, e); return c->ret[18] != 0; }
-bool __fastcall F19(FakeClip *c, void *, uint32_t a, uint32_t b) { Log(c, 19, a, b); return c->ret[19] != 0; }
+bool __fastcall F19(FakeClip *c, void *, uint32_t a, uint32_t b) { Log(c, 19, a, b & 0xff); return c->ret[19] != 0; }
 
 void *gClipVTable[24];
 
@@ -797,7 +800,7 @@ DIFF_TEST(cGZClipboardManager_Slot15, 0xc6e329)
     InitClipVTable();
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(kS15);
     ForEachManager(ctx, 0xC25, 40, [&](Pair &p, const std::vector<uint32_t> &ids, std::mt19937 &rng) {
-        uint32_t a1 = rng(), a2 = rng(), id = RandomId(rng, ids, true, false);
+        uint32_t a1 = rng(), a2 = rng() % 2, id = RandomId(rng, ids, true, false);
         Compare(ctx, p, "Slot15", [&](Manager *m) -> uint64_t { return orig(m, a1, a2, id); }, [&](Manager *m) -> uint64_t { return Ours<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(m, 0, 15)(m, a1, a2, id); });
     });
 }
@@ -847,7 +850,7 @@ DIFF_TEST(cGZClipboardManager_Slot20, 0xc6e4ac)
     InitClipVTable();
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(kS20);
     ForEachManager(ctx, 0xC2A, 40, [&](Pair &p, const std::vector<uint32_t> &ids, std::mt19937 &rng) {
-        uint32_t a1 = rng(), a2 = rng(), id = RandomId(rng, ids, true, false);
+        uint32_t a1 = rng(), a2 = rng() % 2, id = RandomId(rng, ids, true, false);
         Compare(ctx, p, "Slot20", [&](Manager *m) -> uint64_t { return orig(m, a1, a2, id); }, [&](Manager *m) -> uint64_t { return Ours<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(m, 0, 20)(m, a1, a2, id); });
     });
 }

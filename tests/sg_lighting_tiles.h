@@ -84,6 +84,8 @@ float *__fastcall NormalAt(FakeNormals *self, void *, float *out, int32_t x, int
     return out;
 }
 void *gNormalsVT[23];
+// The fake as the lighters take it.
+nTSSG::cITerrainNormals *NormalsOf() { return reinterpret_cast<nTSSG::cITerrainNormals *>(&gNormals); }
 
 Blob TextureEnd()
 {
@@ -106,7 +108,7 @@ double gTileHeight;
 bool __fastcall PerVertexSlot(FakeTerrain *, void *, const int32_t *tile, uint32_t kind)
 {
     gLog.push_back(0x61), gLog.push_back(uint32_t(tile[0])), gLog.push_back(uint32_t(tile[1])), gLog.push_back(uint32_t(tile[2]));
-    gLog.push_back(kind);
+    gLog.push_back(kind & 0xffu); // the kind is a byte (int8_t): the caller leaves the upper bytes undefined
     return gPerVertex;
 }
 double __fastcall TileHeightSlot(FakeTerrain *, void *, const int32_t *vertex)

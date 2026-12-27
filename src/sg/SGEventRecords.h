@@ -35,6 +35,9 @@ inline constexpr cEventAttribute kMaterialBindingsUpdated{0x3d44b140, "MaterialB
 inline constexpr cEventAttribute kPartCountUpdated{0xedf79966, "PartCountUpdated", 1, 0x7b256782, 2, 8};                    // 0x106ba38
 // device events (also cTextureManager's and cMaterialManager's own kDeviceEventRecord)
 inline constexpr cEventAttribute kCurrentDeviceEvent{0xca7ccbbc, "CurrentDeviceEvent", 1, 0x3b6c3e0a, 2, 8};                // 0xff7890, 0x106a5a0
-inline constexpr cEventAttribute kCurrentDeviceRenderSceneEvent{0x2b5745f8, "CurrentDeviceRenderSceneEvent", 1, 0xcb573da1, 2, 8}; // 0xff78a8
+inline constexpr cEventAttribute kCurrentDeviceRenderSceneEvent{0x2b5745f8, "CurrentDeviceRenderSceneEvent", 1, 0xcb573da1, 2, 8}; // 0xff78a8, 0x1008140
+// the view's input events (nTSSG::cCameraEffectsSupport's registry)
+inline constexpr cEventAttribute kMouseEvent{0x1b637482, "MouseEvent", 1, 0xfb637610, 2, 8};                                 // 0x10080b0
+inline constexpr cEventAttribute kKeyEvent{0x5b63748b, "KeyEvent", 1, 0x1b6377b0, 2, 8};                                     // 0x10080c8
 
 } // namespace sgevents

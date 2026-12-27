@@ -1,117 +1,55 @@
 // The SSL manager service, cRZNetSSLManager (lane PW). The original is speed-built (/O2) code: a .cpp.
 #include "rz/cRZNetSSLManager.h"
 
-#include "game/import.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZCriticalSection.h"
 #include "rz/RZTextConvert.h"
 #include "rz/StringKeyParser.h" // cRZStringHelpers::LowerCase
 #include "rz/cRZFile.h"
+#include "rz/cRZNetStreamSSLSocket.h"
 #include "rz/cRZRefCount.h"
+#include "rz/cRZStd.h"
+
+#include <windows.h> // first: wincrypt.h has a macro X509_NAME, which OpenSSL's x509.h removes
+
+#include <openssl/bio.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <new>
 
-#include <windows.h>
+struct CRYPTO_dynlock_value {
+    HANDLE mMutex;
+};
 
 namespace {
 
-// ---- OpenSSL 0.9.7d, statically linked into the image (third-party library code: called, never reimplemented) ----------
-
-struct ssl_method_st;
-using Method = ssl_method_st *(__cdecl *)();
-using VerifyCallback = int(__cdecl *)(int, void *);
-using DhCallback = void *(__cdecl *)(void *, int, int);
-
-int SslLibraryInit() { return OriginalFunction<int(__cdecl *)(), 0xfa570>()(); }
-void RandSeed(const void *data, int length) { OriginalFunction<void(__cdecl *)(const void *, int), 0xf2ee0>()(data, length); }
-int CryptoNumLocks() { return OriginalFunction<int(__cdecl *)(), 0xf2010>()(); }
-int CryptoAddLock(int *count, int amount, int type, const char *file, int line)
-{
-    return OriginalFunction<int(__cdecl *)(int *, int, int, const char *, int), 0xf22a0>()(count, amount, type, file, line);
-}
-void SetIdCallback(unsigned long(__cdecl *cb)()) { OriginalFunction<void(__cdecl *)(unsigned long(__cdecl *)()), 0xf21c0>()(cb); }
-void SetLockingCallback(void(__cdecl *cb)(int, int, const char *, int))
-{
-    OriginalFunction<void(__cdecl *)(void(__cdecl *)(int, int, const char *, int)), 0xf21b0>()(cb);
-}
-void SetDynlockCreateCallback(void *(__cdecl *cb)(const char *, int))
-{
-    OriginalFunction<void(__cdecl *)(void *(__cdecl *)(const char *, int)), 0xf2180>()(cb);
-}
-void SetDynlockLockCallback(void(__cdecl *cb)(int, void *, const char *, int))
-{
-    OriginalFunction<void(__cdecl *)(void(__cdecl *)(int, void *, const char *, int)), 0xf2190>()(cb);
-}
-void SetDynlockDestroyCallback(void(__cdecl *cb)(void *, const char *, int))
-{
-    OriginalFunction<void(__cdecl *)(void(__cdecl *)(void *, const char *, int)), 0xf21a0>()(cb);
-}
-ssl_method_st *ClientMethod() { return OriginalFunction<Method, 0xfa4f0>()(); } // mode 1
-ssl_method_st *ServerMethod() { return OriginalFunction<Method, 0xf9ca0>()(); } // mode 2 (SSLv23_server_method)
-ssl_method_st *AnyMethod() { return OriginalFunction<Method, 0xf9480>()(); }    // otherwise (SSLv23_method)
-ssl_ctx_st *CtxNew(ssl_method_st *method) { return OriginalFunction<ssl_ctx_st *(__cdecl *)(ssl_method_st *), 0xf8500>()(method); }
-void CtxFree(ssl_ctx_st *ctx) { OriginalFunction<void(__cdecl *)(ssl_ctx_st *), 0xf7840>()(ctx); }
-int CtxLoadVerifyLocations(ssl_ctx_st *ctx, const char *file, const char *path)
-{
-    return OriginalFunction<int(__cdecl *)(ssl_ctx_st *, const char *, const char *), 0xf7fb0>()(ctx, file, path);
-}
-int CtxSetDefaultVerifyPaths(ssl_ctx_st *ctx) { return OriginalFunction<int(__cdecl *)(ssl_ctx_st *), 0xf7fa0>()(ctx); }
-void CtxSetVerify(ssl_ctx_st *ctx, int mode, VerifyCallback cb)
-{
-    OriginalFunction<void(__cdecl *)(ssl_ctx_st *, int, VerifyCallback), 0xf7930>()(ctx, mode, cb);
-}
-void CtxSetTmpDhCallback(ssl_ctx_st *ctx, DhCallback cb)
-{
-    OriginalFunction<void(__cdecl *)(ssl_ctx_st *, DhCallback), 0xf7ff0>()(ctx, cb);
-}
-void CtxSetVerifyDepth(ssl_ctx_st *ctx, int depth) { OriginalFunction<void(__cdecl *)(ssl_ctx_st *, int), 0xf7950>()(ctx, depth); }
-long CtxCtrl(ssl_ctx_st *ctx, int cmd, long larg, void *parg)
-{
-    return OriginalFunction<long(__cdecl *)(ssl_ctx_st *, int, long, void *), 0xf73e0>()(ctx, cmd, larg, parg);
-}
-int CtxSetCipherList(ssl_ctx_st *ctx, const char *list)
-{
-    return OriginalFunction<int(__cdecl *)(ssl_ctx_st *, const char *), 0xf7650>()(ctx, list);
-}
-void SessionFree(ssl_session_st *session) { OriginalFunction<void(__cdecl *)(ssl_session_st *), 0xf8940>()(session); }
-
-constexpr int kCryptoLockSslSession = 14; // CRYPTO_LOCK_SSL_SESSION
-constexpr int kCtrlSetOptions = 32;       // SSL_CTRL_OPTIONS
-constexpr int kCtrlSetMode = 33;          // SSL_CTRL_MODE
-constexpr long kOptions = 0x1100fff;      // SSL_OP_ALL | SSL_OP_NO_SSLv2 | SSL_OP_SINGLE_DH_USE
-constexpr long kModeAutoRetry = 4;        // SSL_MODE_AUTO_RETRY
-constexpr int kVerifyPeer = 1;            // SSL_VERIFY_PEER
-constexpr int kVerifyPeerRequired = 3;    // SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+// What the context is told.
+constexpr long kOptions = SSL_OP_ALL | SSL_OP_NO_SSLv2 | SSL_OP_SINGLE_DH_USE;
+static_assert(kOptions == 0x1100fff);
 constexpr int kVerifyDepth = 4;
 constexpr const char kCipherList[] = "ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH";
 // The source file the original names to CRYPTO_add_lock (only a lock callback would read it; ours ignores it).
 constexpr const char kSourceFile[] = "C:\\dev\\sims2remaster\\DL\\GZFrame\\Net\\RZNetSSL\\source\\RZNetSSLManager.cpp";
 
-int *SessionReferences(ssl_session_st *session) { return reinterpret_cast<int *>(reinterpret_cast<char *>(session) + 0x9c); }
-
-// The game's callbacks handed to OpenSSL (not ours yet: reached only from OpenSSL during handshakes). Addresses handed on
-// as data, not called here.
-VerifyCallback GameVerifyCallback() { return reinterpret_cast<VerifyCallback>(GameAddress<void>(0xc64f6f)); } // logs a failed certificate
-DhCallback GameDhCallback() { return reinterpret_cast<DhCallback>(GameAddress<void>(0xc64ee9)); }             // the PEM DH parameters
-
-// The cRZNetStreamSSLSocket constructor (0xc6524c, thiscall; not ours yet).
-void *ConstructSslSocket(void *memory) { return OriginalFunction<void *(__thiscall *)(void *), 0xc6524c>()(memory); }
-
 // The import slots the original calls through.
-constexpr uint32_t kIatCreateMutexA = 0xd9a3ec;
-constexpr uint32_t kIatReleaseMutex = 0xd9a3f0;
-constexpr uint32_t kIatWaitForSingleObject = 0xd9a184;
-constexpr uint32_t kIatCloseHandle = 0xd9a17c;
-constexpr uint32_t kIatGetCurrentThreadId = 0xd9a194;
-constexpr uint32_t kIatGetCurrentProcessId = 0xd9a1bc;
+constexpr IatSlot kIatCreateMutexA = &ts2_rva_d9a3ec;
+constexpr IatSlot kIatReleaseMutex = &ts2_rva_d9a3f0;
+constexpr IatSlot kIatWaitForSingleObject = &ts2_rva_d9a184;
+constexpr IatSlot kIatCloseHandle = &ts2_rva_d9a17c;
+constexpr IatSlot kIatGetCurrentThreadId = &ts2_rva_d9a194;
+constexpr IatSlot kIatGetCurrentProcessId = &ts2_rva_d9a1bc;
 
-HANDLE NewMutex() { return ImportFunction<decltype(&CreateMutexA), kIatCreateMutexA>()(nullptr, FALSE, nullptr); }
-void Acquire(HANDLE mutex) { ImportFunction<decltype(&WaitForSingleObject), kIatWaitForSingleObject>()(mutex, INFINITE); }
-void Free(HANDLE mutex) { ImportFunction<decltype(&ReleaseMutex), kIatReleaseMutex>()(mutex); }
-void Close(HANDLE handle) { ImportFunction<decltype(&CloseHandle), kIatCloseHandle>()(handle); }
+HANDLE NewMutex() { return ImportSlot<decltype(&CreateMutexA), kIatCreateMutexA>()(nullptr, FALSE, nullptr); }
+void Acquire(HANDLE mutex) { ImportSlot<decltype(&WaitForSingleObject), kIatWaitForSingleObject>()(mutex, INFINITE); }
+void Free(HANDLE mutex) { ImportSlot<decltype(&ReleaseMutex), kIatReleaseMutex>()(mutex); }
+void Close(HANDLE handle) { ImportSlot<decltype(&CloseHandle), kIatCloseHandle>()(handle); }
 
 // The cache's lock, held for a scope (through the lock's vtable, slots 1 and 2, as the original).
 struct Locked {
@@ -135,27 +73,27 @@ void **netssl::Locks::sMutexes = nullptr;
 
 bool netssl::Locks::Setup()
 {
-    sMutexes = static_cast<void **>(std::malloc(CryptoNumLocks() * sizeof(void *)));
+    sMutexes = static_cast<void **>(std::malloc(CRYPTO_num_locks() * sizeof(void *)));
     if (!sMutexes) return false;
-    const int count = CryptoNumLocks();
+    const int count = CRYPTO_num_locks();
     for (int i = 0; i < count; ++i) sMutexes[i] = NewMutex();
-    SetIdCallback(&ThreadId);
-    SetLockingCallback(&Lock);
-    SetDynlockCreateCallback(&CreateDynamic);
-    SetDynlockLockCallback(&LockDynamic);
-    SetDynlockDestroyCallback(&DestroyDynamic);
+    CRYPTO_set_id_callback(&ThreadId);
+    CRYPTO_set_locking_callback(&Lock);
+    CRYPTO_set_dynlock_create_callback(&CreateDynamic);
+    CRYPTO_set_dynlock_lock_callback(&LockDynamic);
+    CRYPTO_set_dynlock_destroy_callback(&DestroyDynamic);
     return true;
 }
 
 bool netssl::Locks::Teardown()
 {
     if (sMutexes) {
-        SetIdCallback(nullptr);
-        SetLockingCallback(nullptr);
-        SetDynlockCreateCallback(nullptr);
-        SetDynlockLockCallback(nullptr);
-        SetDynlockDestroyCallback(nullptr);
-        const int count = CryptoNumLocks();
+        CRYPTO_set_id_callback(nullptr);
+        CRYPTO_set_locking_callback(nullptr);
+        CRYPTO_set_dynlock_create_callback(nullptr);
+        CRYPTO_set_dynlock_lock_callback(nullptr);
+        CRYPTO_set_dynlock_destroy_callback(nullptr);
+        const int count = CRYPTO_num_locks();
         for (int i = 0; i < count; ++i) Close(sMutexes[i]);
         std::free(sMutexes);
         sMutexes = nullptr;
@@ -165,7 +103,7 @@ bool netssl::Locks::Teardown()
 
 unsigned long __cdecl netssl::Locks::ThreadId()
 {
-    return ImportFunction<decltype(&GetCurrentThreadId), kIatGetCurrentThreadId>()();
+    return ImportSlot<decltype(&GetCurrentThreadId), kIatGetCurrentThreadId>()();
 }
 
 void __cdecl netssl::Locks::Lock(int mode, int index, const char *, int)
@@ -174,23 +112,111 @@ void __cdecl netssl::Locks::Lock(int mode, int index, const char *, int)
     else Free(sMutexes[index]);
 }
 
-void *__cdecl netssl::Locks::CreateDynamic(const char *, int)
+CRYPTO_dynlock_value *__cdecl netssl::Locks::CreateDynamic(const char *, int)
 {
-    auto *cell = static_cast<HANDLE *>(std::malloc(sizeof(HANDLE)));
-    if (cell) *cell = NewMutex();
-    return cell;
+    auto *const lock = static_cast<CRYPTO_dynlock_value *>(std::malloc(sizeof(CRYPTO_dynlock_value)));
+    if (lock != nullptr) lock->mMutex = NewMutex();
+    return lock;
 }
 
-void __cdecl netssl::Locks::LockDynamic(int mode, void *lock, const char *, int)
+void __cdecl netssl::Locks::LockDynamic(int mode, CRYPTO_dynlock_value *lock, const char *, int)
 {
-    if (mode & 1) Acquire(*static_cast<HANDLE *>(lock));
-    else Free(*static_cast<HANDLE *>(lock));
+    if (mode & 1) Acquire(lock->mMutex);
+    else Free(lock->mMutex);
 }
 
-void __cdecl netssl::Locks::DestroyDynamic(void *lock, const char *, int)
+void __cdecl netssl::Locks::DestroyDynamic(CRYPTO_dynlock_value *lock, const char *, int)
 {
-    Close(*static_cast<HANDLE *>(lock));
+    Close(lock->mMutex);
     std::free(lock);
+}
+
+// ---- OpenSSL's callbacks, and the peer's name ---------------------------------------------------------------------------
+
+int __cdecl netssl::VerifyCertificate(int ok, x509_store_ctx_st *store)
+{
+    if (ok) return ok;
+    X509 *const certificate = X509_STORE_CTX_get_current_cert(store);
+    const int depth = X509_STORE_CTX_get_error_depth(store);
+    const int error = X509_STORE_CTX_get_error(store);
+    char name[0x100];
+    cRZStd(8, kSourceFile, 0xeb).Report("RZNetSSL", 2, "SSL: Error with certificate at depth: %i.\n", depth);
+    X509_NAME_oneline(X509_get_issuer_name(certificate), name, sizeof name);
+    cRZStd(8, kSourceFile, 0xed).Report("RZNetSSL", 2, "  Issuer  = %s.\n", name);
+    X509_NAME_oneline(X509_get_subject_name(certificate), name, sizeof name);
+    cRZStd(8, kSourceFile, 0xef).Report("RZNetSSL", 2, "  Subject = %s.\n", name);
+    cRZStd(8, kSourceFile, 0xf0).Report("RZNetSSL", 2, "  Error %d: %s.\n", error, X509_verify_cert_error_string(error));
+    return ok;
+}
+
+dh_st *netssl::ServerParameters::s512 = nullptr;
+dh_st *netssl::ServerParameters::s1024 = nullptr;
+
+dh_st *__cdecl netssl::ServerParameters::Get(ssl_st *, int, int keyLength)
+{
+    const auto load = [](DH *&parameters, const char *path) {
+        if (parameters != nullptr) return;
+        if (BIO *const file = BIO_new_file(path, "r")) {
+            parameters = PEM_read_bio_DHparams(file, nullptr, nullptr, nullptr);
+            BIO_free(file);
+        }
+    };
+    load(s512, "dh512.pem");
+    load(s1024, "dh1024.pem");
+    return keyLength == 512 ? s512 : s1024;
+}
+
+namespace {
+
+// Whether an extension of a certificate, its alternative names, has the DNS name `host`.
+bool HasDnsName(X509_EXTENSION *extension, X509V3_EXT_METHOD *method, const char *host)
+{
+    unsigned char *data = extension->value->data;
+    const long length = extension->value->length;
+    // DEVIATION(ub-fix): 0xc64812 takes method->it for the ASN1_ITEM; in OpenSSL's Windows build it is a function that returns it. The
+    // original decodes by the bytes of that function.
+    void *const decoded = method->it != nullptr ? ASN1_item_d2i(nullptr, &data, length, ASN1_ITEM_ptr(method->it))
+                                                : method->d2i(nullptr, &data, length);
+    STACK_OF(CONF_VALUE) *const values = method->i2v(method, decoded, nullptr);
+    bool found = false;
+    for (int i = 0; i < sk_CONF_VALUE_num(values) && !found; ++i) {
+        const CONF_VALUE *const value = sk_CONF_VALUE_value(values, i);
+        found = std::strcmp(value->name, "DNS") == 0 && std::strcmp(value->value, host) == 0;
+    }
+    // DEVIATION(leak-fix): 0xc64812 keeps both.
+    sk_CONF_VALUE_pop_free(values, &X509V3_conf_free);
+    if (method->it != nullptr) ASN1_item_free(static_cast<ASN1_VALUE *>(decoded), ASN1_ITEM_ptr(method->it));
+    else method->ext_free(decoded);
+    return found;
+}
+
+// Whether the certificate is `host`'s.
+bool IsCertificateOf(X509 *certificate, const char *host)
+{
+    const int count = X509_get_ext_count(certificate);
+    for (int i = 0; i < count; ++i) {
+        X509_EXTENSION *const extension = X509_get_ext(certificate, i);
+        if (std::strcmp(OBJ_nid2sn(OBJ_obj2nid(X509_EXTENSION_get_object(extension))), "subjectAltName") != 0) continue;
+        X509V3_EXT_METHOD *const method = X509V3_EXT_get(extension);
+        if (method == nullptr) break;
+        if (HasDnsName(extension, method, host)) return true;
+    }
+    // ORIGINAL-BUG: a certificate with no common name is anybody's (0xc64812).
+    char name[0x100];
+    X509_NAME *const subject = X509_get_subject_name(certificate);
+    if (subject == nullptr || X509_NAME_get_text_by_NID(subject, NID_commonName, name, sizeof name) <= 0) return true;
+    return _stricmp(name, host) == 0;
+}
+
+} // namespace
+
+long __cdecl netssl::CheckPeerName(ssl_st *ssl, const char *host)
+{
+    X509 *const certificate = SSL_get_peer_certificate(ssl);
+    if (certificate == nullptr) return X509_V_ERR_APPLICATION_VERIFICATION;
+    const bool matches = host != nullptr && IsCertificateOf(certificate, host);
+    X509_free(certificate);
+    return matches ? SSL_get_verify_result(ssl) : X509_V_ERR_APPLICATION_VERIFICATION;
 }
 
 // ---- construction ---------------------------------------------------------------------------------------------------
@@ -229,13 +255,13 @@ bool cRZNetSSLManager::Init()
     // ORIGINAL-BUG: a failed SSL_library_init leaves the lock callbacks registered, and an Init after a failed certificate
     // load sets them up again over the first array (its mutexes leak).
     if (!netssl::Locks::Setup()) return true;
-    if (!SslLibraryInit()) return true;
+    if (!SSL_library_init()) return true;
     SeedRandom(nullptr, 0);
     if (mMode != 1 && mMode != 2) mMode = 3;
     ssl_ctx_st *ctx = mContext;
     if (!ctx) {
-        ssl_method_st *method = mMode == 1 ? ClientMethod() : mMode == 2 ? ServerMethod() : AnyMethod();
-        ctx = CtxNew(method);
+        SSL_METHOD *const method = mMode == 1 ? SSLv23_client_method() : mMode == 2 ? SSLv23_server_method() : SSLv23_method();
+        ctx = SSL_CTX_new(method);
         if (!ctx) {
             // ORIGINAL-BUG: marked done without a context.
             mInitialized = true;
@@ -246,17 +272,17 @@ bool cRZNetSSLManager::Init()
     {
         OwnedString file;
         RZText::ConvertStringToString(*mCertificateFile.AsInterface(), *file.AsInterface(), -1);
-        if (CtxLoadVerifyLocations(ctx, file.ToChar(), nullptr) != 1 || CtxSetDefaultVerifyPaths(ctx) != 1) return false;
+        if (SSL_CTX_load_verify_locations(ctx, file.ToChar(), nullptr) != 1 || SSL_CTX_set_default_verify_paths(ctx) != 1) return false;
         if (mMode == 2 || mMode == 3) {
-            CtxSetVerify(ctx, kVerifyPeer, GameVerifyCallback());
-            CtxSetTmpDhCallback(ctx, GameDhCallback());
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, &netssl::VerifyCertificate);
+            SSL_CTX_set_tmp_dh_callback(ctx, &netssl::ServerParameters::Get);
         } else {
-            CtxSetVerify(ctx, kVerifyPeerRequired, GameVerifyCallback());
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, &netssl::VerifyCertificate);
         }
-        CtxSetVerifyDepth(ctx, kVerifyDepth);
-        CtxCtrl(ctx, kCtrlSetOptions, kOptions, nullptr);
-        CtxSetCipherList(ctx, kCipherList);
-        CtxCtrl(ctx, kCtrlSetMode, kModeAutoRetry, nullptr);
+        SSL_CTX_set_verify_depth(ctx, kVerifyDepth);
+        SSL_CTX_set_options(ctx, kOptions);
+        SSL_CTX_set_cipher_list(ctx, kCipherList);
+        SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
     }
     mInitialized = true;
     return true;
@@ -268,7 +294,7 @@ bool cRZNetSSLManager::Shutdown()
         mInitialized = false;
         ClearSessions();
         if (mContext) {
-            CtxFree(mContext);
+            SSL_CTX_free(mContext);
             mContext = nullptr;
         }
         netssl::Locks::Teardown();
@@ -284,13 +310,11 @@ bool cRZNetSSLManager::SetContext(ssl_ctx_st *context)
     return true;
 }
 
-void *cRZNetSSLManager::CreateSocket()
+cIGZNetStreamSSLSocket *cRZNetSSLManager::CreateSocket()
 {
-    void *memory = ::operator new(0xa4);
-    // ORIGINAL-BUG: no test of the constructed socket: a failed allocation crashes on the calls below.
-    void *socket = memory ? ConstructSslSocket(memory) : nullptr;
-    RawSlot<1>(socket);       // AddRef
-    RawSlot<13>(socket, static_cast<cIGZNetSSLManager *>(this)); // the socket's manager
+    cIGZNetStreamSSLSocket *const socket = new cRZNetStreamSSLSocket;
+    socket->AddRef();
+    socket->SetManager(this);
     return socket;
 }
 
@@ -301,7 +325,7 @@ void cRZNetSSLManager::SetMode(uint32_t mode) { mMode = mode <= 4 ? mode : 3; }
 void cRZNetSSLManager::SeedRandom(const void *data, int32_t length)
 {
     if (data && length) {
-        RandSeed(data, length);
+        RAND_seed(data, length);
         return;
     }
     // 16 bytes: the time, the process id, and the seed's own address.
@@ -311,9 +335,9 @@ void cRZNetSSLManager::SeedRandom(const void *data, int32_t length)
         const void *self;
     } seed;
     seed.time = _time64(nullptr);
-    seed.process = ImportFunction<decltype(&GetCurrentProcessId), kIatGetCurrentProcessId>()();
+    seed.process = ImportSlot<decltype(&GetCurrentProcessId), kIatGetCurrentProcessId>()();
     seed.self = &seed;
-    RandSeed(&seed, sizeof(seed));
+    RAND_seed(&seed, sizeof(seed));
 }
 
 bool cRZNetSSLManager::SetCertificateFile(const char *path)
@@ -335,7 +359,7 @@ ssl_session_st *cRZNetSSLManager::GetSession(const char *name, bool take)
     ssl_session_st *const session = found->second;
     if (!session) return nullptr;
     if (take) mSessions.erase(found);
-    else CryptoAddLock(SessionReferences(session), 1, kCryptoLockSslSession, kSourceFile, 0x2e5);
+    else CRYPTO_add_lock(&session->references, 1, CRYPTO_LOCK_SSL_SESSION, kSourceFile, 0x2e5);
     return session;
 }
 
@@ -343,7 +367,7 @@ bool cRZNetSSLManager::AddSession(ssl_session_st *session, const char *name)
 {
     const Locked locked(&mLock);
     RemoveSession(name);
-    CryptoAddLock(SessionReferences(session), 1, kCryptoLockSslSession, kSourceFile, 0x2ff);
+    CRYPTO_add_lock(&session->references, 1, CRYPTO_LOCK_SSL_SESSION, kSourceFile, 0x2ff);
     // ORIGINAL-BUG: the name is stored as given but looked up lowercased, so an entry under a name with capitals is
     // never found, nor removed here; inserting the same name again then keeps the old entry and the reference just added
     // leaks.
@@ -365,7 +389,7 @@ bool cRZNetSSLManager::FreeSession(ssl_session_st *session)
     const Locked locked(&mLock);
     for (auto it = mSessions.begin(); it != mSessions.end(); ++it) {
         if (it->second == session) {
-            SessionFree(session);
+            SSL_SESSION_free(session);
             mSessions.erase(it);
             return true;
         }
@@ -376,7 +400,7 @@ bool cRZNetSSLManager::FreeSession(ssl_session_st *session)
 void cRZNetSSLManager::ClearSessions()
 {
     const Locked locked(&mLock);
-    for (auto &entry : mSessions) SessionFree(entry.second);
+    for (auto &entry : mSessions) SSL_SESSION_free(entry.second);
     mSessions.clear();
 }
 

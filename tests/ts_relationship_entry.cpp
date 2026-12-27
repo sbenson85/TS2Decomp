@@ -84,6 +84,7 @@ uint64_t thrown;
 std::vector<uint32_t> script;
 size_t cursor;
 bool queryWorks;
+bool silent; // a failed read writes nothing at all (RelationshipEntry_ReadNothingWritten)
 Entry *current; // the entry under test (Run sets it)
 void *recordVT[3]{}, *inVT[10]{}, *outVT[10]{};
 Stub record{recordVT, 1, 0}, inStream{inVT, 2, 0}, outStream{outVT, 3, 0};
@@ -111,6 +112,7 @@ template <class T> uint8_t __fastcall Get(Stub *self, void *, T *out)
     if (current && reinterpret_cast<const void *>(out) >= current->mValues.data() &&
         reinterpret_cast<const void *>(out) < current->mValues.data() + current->mValues.capacity())
         return 0;
+    if (silent) return 0;
     *out = 0; // a short stream reads zeros
     return 0;
 }
@@ -479,6 +481,44 @@ DIFF_TEST(RelationshipEntry_Adapters, 0x55bd20)
             b.insert(b.end(), {last, uint32_t(rec.Freed(entry)), uint32_t(callLog.size())});
         }
         if (blobs[0] != blobs[1]) ctx.Fail("Adapters seed %u: differs", seed);
+        ++ctx.cases;
+    }
+}
+
+// Ours only (narrowed, lane 261204v): a stream whose failed reads write nothing. The original then reads its
+// uninitialised locals (version and count in ReadFromRecord 0x55bd20, count in Read 0x55b370); ours start at 0, so a
+// silent stream gives false at the version, an empty entry after a version-2 header, and an empty entry from Read.
+namespace {
+// Fills the stack below the caller with `word`: with 2 (the record version, and a count) a stale read of version or
+// count would take the reading path and push values; with 0xa5a5a5a5 a stale count would be a huge resize.
+__declspec(noinline) void PoisonStack(uint32_t word)
+{
+    volatile uint32_t pad[512];
+    for (auto &x : pad) x = word;
+}
+} // namespace
+DIFF_TEST(RelationshipEntry_ReadNothingWritten, 0x55bd20)
+{
+    using namespace Lane;
+    struct Case { std::vector<uint32_t> stream; bool fromRecord; uint8_t result; uint32_t reads; };
+    const Case cases[] = {{{}, true, 0, 1}, {{2}, true, 1, 2}, {{}, false, 1, 1}};
+    for (const uint32_t poison : {2u, 0xa5a5a5a5u})
+    for (const Case &c : cases) {
+        SetupFakes();
+        auto *entry = Make(ctx, 1, 5, 4, 2);
+        script = c.stream; cursor = 0; callLog.clear(); tick = 0; failAt = -1; queryWorks = true; silent = true;
+        current = entry;
+        PoisonStack(poison);
+        const uint8_t r = c.fromRecord ? CallSlot<uint8_t>(entry, 4, static_cast<void *>(&record))
+                                       : CallSlot<uint8_t>(Face(entry, kSerialFace), 4, static_cast<void *>(&inStream));
+        silent = false;
+        current = nullptr;
+        const uint32_t reads = uint32_t(tick) - (c.fromRecord ? 1 : 0); // the record's QueryInterface is a step too
+        if ((r != 0) != (c.result != 0) || reads != c.reads || !entry->mValues.empty())
+            ctx.Fail("poison %08x, %s, %zu words: returned %u after %u reads with %zu values (expected %u after %u, none)",
+                poison, c.fromRecord ? "ReadFromRecord" : "Read", c.stream.size(), r, reads, entry->mValues.size(), c.result,
+                c.reads);
+        Destroy(entry);
         ++ctx.cases;
     }
 }

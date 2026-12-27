@@ -11,8 +11,9 @@
 // its vtables, and every slot body and template-level copy only those vtables and the constructor chain reach is in
 // effect through its callers (db/status/cLightRefNode.jsonl, db/status/SGNodeCopies.jsonl).
 //
-// Slot 51's builder 0xa61d90 is hooked (lane TN; its name iterators in sg/cLightRefAttributeNameIterator.h). What stays the game's: the light-ref registry 0xa633d0
-// (behavior_copies::LightRefRegistryFor). The display list the draw slots hand the light to is reached by its slots.
+// Slot 51's builder 0xa61d90 is hooked (lane TN; its name iterators in sg/cLightRefAttributeNameIterator.h), as is the
+// light-ref registry 0xa633d0 (lane 261126ad, cLightRefNodeBehaviorTraits::RegistryFor). The display list the draw slots
+// hand the light to is reached by its slots.
 #include "sg/SGRenderableTemplates.h"
 #include "sg/cLightRefNodeImpl.h"
 
@@ -29,23 +30,29 @@ public:
 
     virtual uint8_t GetLightFlag() = 0;            // 87 (shared 0x4c9600: the Impl's +0x7c byte)
     virtual uint32_t GetDetailLimit() = 0;         // 88 (shared 0x251bf0: the Impl's +0x68)
-    virtual uint32_t GetWord6c() = 0;              // 89 (shared 0x24bdc0: the Impl's +0x6c)
-    virtual void SetWord6c(uint32_t value) = 0;    // 90 (shared 0x4daa20)
+    virtual uint32_t GetDrawFrame() = 0;              // 89 (shared 0x24bdc0: the Impl's +0x6c)
+    virtual void SetDrawFrame(uint32_t value) = 0;    // 90 (shared 0x4daa20)
     virtual void SetLightFlag(uint8_t value) = 0;  // 91 (shared 0x625390)
     virtual void DropLightCopy() = 0;              // 92 (0xa63520): the copy released, the transform propagated
     virtual void SetLight(cILight *light) = 0;     // 93 (0xa636c0 -> 0xa62d80)
     virtual cILight *GetLightConst() = 0;          // 94 (shared 0x24a310: the Impl's +0x70)
     virtual cILight *GetLight() = 0;               // 95 (shared 0x24a310)
-    virtual void SetWord78(int32_t value) = 0;     // 96 (shared 0x239740: the Impl's +0x78)
-    virtual int32_t GetWord78() = 0;               // 97 (shared 0x238f10)
+    virtual void SetListIndex(int32_t value) = 0;     // 96 (shared 0x239740: the Impl's +0x78)
+    virtual int32_t GetListIndex() = 0;               // 97 (shared 0x238f10)
 };
 
 // The behaviour cells of cAbstractBehaviorTypeT<cILightRefNode, cRefSingleThreaded>.
 struct cLightRefNodeBehaviorTraits {
     // 0xa63550's cache (an owned static, sg/SGBehaviorCopies.h: the game's copies use the same cell).
     static nGZEvent::cIConnectionManager *&EventManagerCell();
-    // 0xa633d0 (game code: a function-local static map built on first use), asked with id 0.
+    // 0xa633d0 (cdecl; lane 261126ad): the registry itself, built on first use (its holder 0xa606d0 folded in: the
+    // transform family's events, then BoundsUpdated and LightDependentAttributesChanged with their last word 4 and the
+    // seven light attribute records; the map a copy of the transform family's); a non-zero id stores `attribute`.
+    __declspec(noinline) static nGZEvent::cEventAttributeMap *__cdecl RegistryFor(uint32_t id,
+                                                                                const nGZEvent::cEventAttribute *attribute);
+    // RegistryFor asked with id 0.
     static nGZEvent::cEventAttributeMap *Registry();
+    static void ResetRegistryForTest(); // tests only
 };
 
 class cLightRefNode : public cRenderableNodeT<cILightRefNode, cLightRefNodeImpl, cLightRefNodeBehaviorTraits> {
@@ -74,7 +81,7 @@ public:
 
     // ---- the behaviour ----
     // 3 (0xa61b70): the behaviour's (the active bit), then the Impl's.
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender) override;
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender) override;
     // 14 (0xa61620 -> 0xa62230): the registry's record, or the missing one; a light attribute's record found there
     // says (word +8) whether the node has a light.
     nGZEvent::cEventAttribute GetEventAttribute(uint32_t event) override;
@@ -85,48 +92,47 @@ public:
     // (0xa631f0) does the copying.
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
     // 30 / 50 (0xa636e0): the traversal's slot 9.
-    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot9(this); }
-    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot9(this); }
+    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitLightRef(this); }
+    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->VisitLightRef(this); }
     // 43 / 44 (shared 0xa37380 / 0xa37360) and 51 (0xa611d0).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override { return mImpl.MakeIterator51(out, a); }
 
     // 60 (shared 0xa59320 -> 0xae04b0): the renderable Impl's SetWorldTransform.
-    void OnContentChanged(uint32_t transform, uint32_t b, uint32_t c) override
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) override
     {
-        mImpl.SetWorldTransform(reinterpret_cast<const cRigidTransform *>(uintptr_t(transform)), b, c);
+        mImpl.SetWorldTransform(transform, limits, count);
     }
     // 70 (0xa631d0): a light without a bound shape.
     bool IsEverywhere() override { return mImpl.mLight != nullptr && mImpl.mLight->GetBoundShape() == nullptr; }
     // 71 / 72 go to the Impl through the bounded template; 73-75 (0xa63260 / 0xa63280 / 0xa63290).
-    bool IntersectsBound(uint32_t bound, uint32_t frame) override
+    bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame) override
     {
-        return mImpl.IntersectsBound(this, reinterpret_cast<nGZCompGeom::cIBound *>(uintptr_t(bound)),
-                                     reinterpret_cast<const AffineTransform3 *>(uintptr_t(frame)));
+        return mImpl.IntersectsBound(this, bound, boundFrame);
     }
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) override { return mImpl.IntersectsLinear(this, linear); }
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) override { return mImpl.FirstHitLinear(this, t, linear); }
 
     // 82 / 83 (0xa611a0 / 0xa61180): the view (the viewer's cViewerView) and the plane mask (83: a byte).
     void Draw(void *viewer, uint32_t planeMask) override { mImpl.Draw(this, static_cast<cViewerView *>(viewer), planeMask); }
-    void Slot83(void *a, void *b) override
+    void DrawInPass(void *a, uint32_t b) override
     {
-        mImpl.Cull(this, static_cast<cViewerView *>(a), static_cast<uint8_t>(reinterpret_cast<uintptr_t>(b)));
+        mImpl.Cull(this, static_cast<cViewerView *>(a), static_cast<uint8_t>(b));
     }
 
     // ---- cILightRefNode ----
-    uint8_t GetLightFlag() override { return mImpl.mFlag7c; }
+    uint8_t GetLightFlag() override { return mImpl.mLightFlag; }
     uint32_t GetDetailLimit() override { return mImpl.mDetailLimit; }
-    uint32_t GetWord6c() override { return mImpl.mZero6c; }
-    void SetWord6c(uint32_t value) override { mImpl.mZero6c = value; }
-    void SetLightFlag(uint8_t value) override { mImpl.mFlag7c = value; }
+    uint32_t GetDrawFrame() override { return mImpl.mDrawFrame; }
+    void SetDrawFrame(uint32_t value) override { mImpl.mDrawFrame = value; }
+    void SetLightFlag(uint8_t value) override { mImpl.mLightFlag = value; }
     void DropLightCopy() override;
     void SetLight(cILight *light) override { mImpl.SetLight(this, light); }
     cILight *GetLightConst() override { return mImpl.mLight; }
     cILight *GetLight() override { return mImpl.mLight; }
-    void SetWord78(int32_t value) override { mImpl.mWord78 = value; }
-    int32_t GetWord78() override { return mImpl.mWord78; }
+    void SetListIndex(int32_t value) override { mImpl.mListIndex = value; }
+    int32_t GetListIndex() override { return mImpl.mListIndex; }
 };
 
 } // namespace nGZSceneGraph

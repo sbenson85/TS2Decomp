@@ -18,6 +18,7 @@ const HookSpec kHooks[] = {
     {"nTSWorld::cWallLayer::Has", 0x820300, 32, 0x9ef48ae6, reinterpret_cast<void *>(&cWallLayerAdapters::Has)},
     {"nTSWorld::cWallLayer::Half", 0x820340, 32, 0xcd7d1fa0, reinterpret_cast<void *>(&cWallLayerAdapters::Half)},
     {"nTSWorld::cWallLayer::First", 0x8203a0, 32, 0x785032e9, reinterpret_cast<void *>(&cWallLayerAdapters::First)},
+    {"nTSWorld::cWallLayer::Set", 0x820080, 32, 0x6c36e85c, reinterpret_cast<void *>(&cWallLayerAdapters::Set)},
     {"nTSWorld::cWallLayer::Write", 0x8203f0, 32, 0x6421612f, reinterpret_cast<void *>(&cWallLayerAdapters::Write)},
 };
 REGISTER_HOOKS(kHooks);

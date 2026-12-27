@@ -1,5 +1,5 @@
 // Differential test of the composition Impl's CloneInto 0xa384f0 and the clone context it builds (lane OR, scenegraph N0
-// part 3 step 4; src/sg/cNodeCloneContext.h): the game's function against CloneCompositionInto on a raw Impl block whose
+// part 3 step 4; src/sg/cNodeCloneContext.h): the game's function against cCompositionTreeNodeImpl::CloneInto on a raw Impl block whose
 // children, outer nodes and extensions are fakes.
 //
 //   SG_CloneContext  CloneInto 0xa384f0 in every mode, with no context (it builds its own cNodeCloneContext) or a caller's
@@ -250,7 +250,7 @@ DIFF_TEST(SG_CloneContext, 0xa384f0)
                          if (isOriginal)
                              original(w.impl, &w.source, &w.clone, w.cloneImpl, mode, context);
                          else
-                             CloneCompositionInto(reinterpret_cast<cCompositionTreeNodeImpl *>(w.impl), nullptr,
+                             reinterpret_cast<cCompositionTreeNodeImpl *>(w.impl)->CloneInto(
                                                   reinterpret_cast<cICompositionTreeNode *>(&w.source),
                                                   reinterpret_cast<cICompositionTreeNode *>(&w.clone),
                                                   reinterpret_cast<cCompositionTreeNodeImpl *>(w.cloneImpl), mode,

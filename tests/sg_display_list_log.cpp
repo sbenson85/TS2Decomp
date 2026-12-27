@@ -118,7 +118,7 @@ nGZSceneGraph::MaterialInfo *__fastcall MaterialInfo(FakeObject *, void *, nGZSc
 {
     Ev(evInfo);
     Ev(static_cast<uint32_t>(index));
-    out->nameHash = svcfx::P(kNames[static_cast<uint32_t>(index) % kNameCount]);
+    out->name = kNames[static_cast<uint32_t>(index) % kNameCount];
     out->material = nullptr;
     out->parsed = nullptr;
     out->references = index;
@@ -302,7 +302,7 @@ void World(std::mt19937 &gen)
         for (unsigned k = 3; k < 3 + 16; ++k) block[k] = 0xdeadbeef;
         // The block's records: indexes from the first nibble's count (what the selection writes after it).
         for (uint32_t k = 0; k < total; ++k) block[3 + first + k] = svcfx::P(&gLightRecords[gen() % kLights]);
-        item.mWord3c = total || gen() % 2 ? svcfx::P(block + 3) : 0;
+        item.mLightBlock = total || gen() % 2 ? reinterpret_cast<char *>(block + 3) : nullptr;
     }
 }
 

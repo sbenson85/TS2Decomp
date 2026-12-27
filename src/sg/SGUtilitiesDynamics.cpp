@@ -9,17 +9,25 @@
 #include "sg/SGUtilities.h"
 
 #include "compgeom/ConvexMath.h" // Mul87: the x87's NaN choice
-#include "game/game.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "misc/SmallVirtuals.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject: the COM
+#include "rz/StaticGetters.h" // GZCOM: the COM
 #include "rz/cRZString.h"
+#include "sg/SGNodeInterfaces.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cIAnimTarget.h"
+#include "sg/cSceneGraphSystem.h"
 
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+
+// The image's skeleton table (0x1071460): four entries (a cRZString, a scale; 0x24 bytes each), filled by XC slot 624
+// (0x13f3a0): "auskel" 1.0, "tuskel" 1.0, "cuskel" 0.6, "puskel" 0.4.
+TS2_OWNED_STATIC(uint8_t, 1071460)[4 * 0x24];
 
 namespace nGZSceneGraph {
 
@@ -41,13 +49,12 @@ struct SkeletonKind {
     float scale;    // +0x20
 };
 static_assert(sizeof(SkeletonKind) == 0x24);
-constexpr uint32_t kSkeletonKinds = 0x1071460;
 constexpr int kSkeletonKindCount = 4;
 
 constexpr float F(uint32_t bits) { return std::bit_cast<float>(bits); }
 constexpr float kDegree = F(0x3c8efa35); // pi / 180
 
-template <class R, int Slot, class... A> R Call(void *object, A... a)
+template <class R, int Slot, class... A> R Call(MutableSlotObject object, A... a)
 {
     return VirtualCall<R(__thiscall *)(void *, A...), Slot>(object, a...);
 }
@@ -69,7 +76,7 @@ void Release(void *face) { Call<uint32_t, 2>(face); }
 
 void Create(uint32_t classId, uint32_t iid, void **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, iid, out);
+    GZCOM()->GetClassObject(classId, iid, out);
 }
 
 // What a transform node's slot 53 hands back: the translation, then the rotation (a quaternion).
@@ -138,14 +145,12 @@ void AddBehavior(void *behaviors, void *cursor, void *node, const char *tag, uin
     // DynamicsBehaviorLimit0..5: lower x, upper x, lower y, ... in degrees (value 1's as they are).
     for (int i = 0; i < 6; ++i) {
         cRZString key;
-        key.Construct();
         key.Sprintf("%s%1d", "DynamicsBehaviorLimit", i);
         float limit;
         if (Call<uint8_t, 15>(list, key.ToChar(), &limit)) {
             if (value != 1) limit *= kDegree;
             (i % 2 == 0 ? lower : upper)[i / 2] = limit;
         }
-        key.Destruct();
     }
 
     void *behavior = nullptr;
@@ -196,12 +201,12 @@ bool MakeDynamicsBehaviors(void *skeleton, uint32_t enable, uint32_t freeze, voi
     Create(kBehaviorSetClass, kBehaviorSetIid, &behaviors);
     // ORIGINAL-BUG: both new objects are used unchecked.
     Call<void, 18>(*out, behaviors);
-    Call<void, 9>(behaviors, 1u);
+    static_cast<nGZSceneDBAnim::cIAnimTarget *>(behaviors)->SetKind(1u);
     Call<void, 3>(*out, (freeze & 0xff) != 0 ? 0.0f : 2147483392.0f);
-    Call<void, 14>(*out, 2u);
+    static_cast<nGZSceneDBAnim::cIAnimResource *>(*out)->SetRecordField8Bits8To11(2u);
 
     float scale = 0.0f;
-    auto *const kinds = GameAddress<SkeletonKind>(kSkeletonKinds);
+    auto *const kinds = reinterpret_cast<const SkeletonKind *>(ts2_rva_1071460);
     for (int i = 0; i < kSkeletonKindCount; ++i) {
         const char *const name = kinds[i].name.ToChar();
         if (Call<uint32_t, 52>(skeleton, NameCrc(name))) {
@@ -217,15 +222,13 @@ bool MakeDynamicsBehaviors(void *skeleton, uint32_t enable, uint32_t freeze, voi
     void *tree = nullptr;
     if (scale != 0.0f && Call<void *, 18>(VirtualBaseAt(skeleton, 1))) {
         void *const owner = Call<void *, 18>(VirtualBaseAt(skeleton, 1));
-        if (Call<uint8_t, 0>(owner, kTreeIid, &tree)) {
-            nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter{
-                GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable),
-                Call<uint32_t, 66>(skeleton), kTransformIid};
+        if (static_cast<cIGZUnknown *>(owner)->QueryInterface(kTreeIid, &tree)) {
+            nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter(Call<uint32_t, 66>(skeleton), kTransformIid);
             void *range[3] = {}; // the cursor, the begin, the end
             Call<void, 44>(tree, range, 0u, &filter);
             while (!Call<uint8_t, 4>(range[0], range[2])) {
                 void *node = nullptr;
-                if (Call<uint8_t, 0>(Call<void *, 5>(range[0]), kTransformIid, &node)) {
+                if (static_cast<cISceneNodeIterator *>(range[0])->Get()->QueryInterface(kTransformIid, &node)) {
                     const char *const tag = GetNodeTag(Call<cICompositionTreeNode *, 5>(range[0]));
                     if (tag && *tag) AddBehavior(behaviors, range[0], node, tag, enable, freeze, scale);
                 }

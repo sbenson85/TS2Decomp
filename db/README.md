@@ -9,6 +9,7 @@ Regenerate rather than hand-edit:
 | `classes.jsonl` | `tools/rtti.py` | one MSVC RTTI class per line: demangled `name`, `mangled`, type descriptor `td`, `bases` (from the class hierarchy descriptor), `vftables` (`rva`, `offset` of the subobject, `entries`) |
 | `functions.jsonl` | `tools/ghidra-export.ps1` (`ExportDb.java`) | one function per line: `rva`, `size`, Ghidra `name`/`namespace`, `source` of the name, calling convention, `thunk`, `callees` (RVAs, or `DLL!name` for imports) |
 | `names.jsonl` | `tools/names.py` | best-known name per function with `source`: `community:<mod>`, `vtable+interface` (Class::Method via `interface-slots.jsonl`), `vtable` (Class::vf<slot>) |
+| `interface-ids.jsonl` | `tools/iidmap.py` | which interface a QueryInterface id asks for: the ids each COM class's QueryInterface compares with, against the RTTI bases those classes share (`interface`: one candidate left; `candidates`: several; `classes`: QueryInterfaces that agree). Suggestions for typing out-pointers, not checked facts |
 | `interface-slots.jsonl` | `tools/interface_slots.py` | method names in vtable slot order for 36 cIGZ* interfaces (from Las Marionetas headers via MSVC's layout report; overloads numbered #n in slot order) |
 | `community-hooks.jsonl` | `tools/community_hooks.py` | where TS2-Extender hooks/patches (from its published patterns): `matches`, containing `function`, `at_start` |
 | `library-matches.jsonl` | `tools/libmatch.py` | statically linked CRT/vcruntime/STL functions identified byte-for-byte (relocations masked) against MSVC 14.40 / SDK 10.0.26100 libs and `tools/stlprobe` STL instantiations, plus the third-party builds (`tools/thirdparty.ps1`, `tools/thirdparty_build.py`) and the DirectX SDK's `d3dx9.lib`/`DxErr9.lib`; `names` are decorated. `kind`: `exact`, `prefix`, `unlisted`, `inside`, or `gap` (a whole library body in code no db function covers: a function to create, listed by `--boundaries`) |
@@ -27,7 +28,8 @@ into `local/thirdparty/obj/`; which version and flags match is in `third-party.j
 - zlib 1.1.3 / 1.1.4: https://zlib.net/fossils/
 - libpng 1.0.5: https://sourceforge.net/projects/libpng/files/ (old releases)
 - IJG libjpeg 6a / 6b: https://www.ijg.org/files/jpegsrc.v6a.tar.gz, `jpegsrc.v6b.tar.gz`
-- Expat 1.2: ftp://ftp.jclark.com/pub/xml/expat1_2.zip (James Clark; mirrored on archive.org)
+- Expat 1.2: https://web.archive.org/web/20240625150103id_/ftp://ftp.jclark.com/pub/xml/expat.zip (James Clark; the
+  Internet Archive's capture of expat.zip, the same bytes as expat1_2.zip)
 - Speex 1.0.x: https://downloads.xiph.org/releases/speex/
 - OpenSSL 0.9.7d: https://www.openssl.org/source/old/0.9.x/openssl-0.9.7d.tar.gz
 - cl 13.10.4035 (the compiler of Expat, OpenSSL and D3DX): the Windows Server 2003 SP1 DDK,
@@ -78,6 +80,16 @@ Notable facts:
 - The game's `std::string`/STL types match ours exactly because we build with the same MSVC 14.40 toolset.
 
 `third-party.jsonl` (by hand, from `tools/thirdparty.ps1` builds and string/call-graph analysis): one line per third-party component statically linked into the exe: `name`, `version`, `license`, `kind` (`matched` = identified byte-for-byte via libmatch, `unmatched` = identified but built with a toolchain we do not have, `drop` = not needed in the standalone build), `rvas` (ranges), `bytes` (matched library bytes), `build` (compiler, flags and configuration that match), `evidence`, `notes` (approximate or unfinished parts are marked). EA's own builds use 14.40 (`/O1 /Oi /GS-` for the Gimex libpng/libjpeg 6a/zlib 1.1.3 and Speex 1.0.3; `/O2 /GS-` for Lua 5.0). Expat 1.2 and OpenSSL 0.9.7d were prebuilt with cl 13.10. The second libjpeg/libpng/zlib set (6b, 1.0.5, 1.1.4) is D3DX's private copy, inside the statically linked D3DX9 of the Summer 2004 DirectX SDK. `tools/subsystems.py` puts every db function inside these ranges in the `third-party` subsystem.
+
+`indirect-calls.jsonl` (`tools/drfacts.py <every trace> --write-edges`): the original image's indirect calls seen in
+the DynamoRIO traces (local/drtrace/), one line per site: `site`, `function` (absent outside any function), `op`
+(call/jump), `shape` (mem/reg/memx/abs), `slot` (for `call [reg+4N]`), `targets` {image rva: calls}, `host` (calls into
+our classes, unnamed), `other` (other modules), `runs` (traces that saw the site), and where drfacts settles them
+`receiver`, `declares`, `method`, `certain`. Evidence from the traced sessions only: a site or function absent here is
+unknown, not "no indirect callee". `tools/tsdb.py functions()` merges per-function `indirect_callees`; readers:
+tools/vcallees.py, lanepack's `vcall` lines, tools/calltargets.py (the sites as `calltarget`/`callnote` entries of
+annotations.jsonl, which put them into Ghidra's pseudo-code). Regenerate after new traces (docs/coverage.md, DynamoRIO
+section).
 
 `missed-functions.jsonl` (tools/missedfuncs.py): code Ghidra didn't record. `kind: "missed"`: a direct
 call target that isn't a function start (rva, size to the next start, callers, callees).

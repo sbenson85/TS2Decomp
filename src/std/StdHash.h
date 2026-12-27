@@ -1,5 +1,9 @@
 #pragma once
+#include "rz/cRZString.h"
+
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 // Lookups in hash tables of the game's MSVC 14.40 STL (stdext::hash_map style: a std::list of
 // nodes plus a bucket vector). Each function is a separate instantiation for one key type in the
@@ -32,13 +36,20 @@ struct StdHashFindResult {
     StdHashNode *node;
 };
 
+// A node of the string tables' instantiation: the key is a cRZString.
+struct StdHashStringNode : StdHashNode {
+    cRZString mKey; // +8
+};
+static_assert(offsetof(cRZString, mString) == 4, "the lookups compare the string behind the cRZString's vtable");
+
 struct StdHashTable {
-    uint32_t mUnknown00;
-    StdHashNode *mHead;       // +0x04
-    uint32_t mUnknown08;
-    StdHashBucket *mBuckets;  // +0x0c
-    uint32_t mUnknown10[2];
-    uint32_t mMask;           // +0x18
+    float mMaxLoadFactor;         // +0x00 (1.0f in the tables we build)
+    StdHashNode *mHead;           // +0x04
+    uint32_t mSize;               // +0x08 the list's element count
+    StdHashBucket *mBuckets;      // +0x0c the bucket vector: begin,
+    StdHashBucket *mBucketsEnd;   // +0x10 end
+    StdHashBucket *mBucketsCapEnd; // +0x14 and end of storage
+    uint32_t mMask;               // +0x18
 
     // 0x15ac20: key is 4 bytes.
     StdHashFindResult *Find32(StdHashFindResult *out, const void *key, uint32_t hash);
@@ -48,8 +59,8 @@ struct StdHashTable {
     StdHashFindResult *Find96(StdHashFindResult *out, const void *key, uint32_t hash);
     // 0x1f5570: key is 16 bytes.
     StdHashFindResult *Find128(StdHashFindResult *out, const void *key, uint32_t hash);
-    // 0x1d5c20 and 0x4ebb00 (same code): key is a std::string at key+4, node string at node+0xc.
-    StdHashFindResult *FindStringAt12(StdHashFindResult *out, const void *key, uint32_t hash);
+    // 0x1d5c20 and 0x4ebb00 (same code): the key is a cRZString; only its characters are compared.
+    StdHashFindResult *FindString(StdHashFindResult *out, const cRZString *key, uint32_t hash);
     // 0xcd8b30: key is a `const char *` (key points at it), compared with node's char pointer at +8
     // as strcmp equality.
     StdHashFindResult *FindCString(StdHashFindResult *out, const void *key, uint32_t hash);

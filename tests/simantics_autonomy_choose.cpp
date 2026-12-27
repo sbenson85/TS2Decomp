@@ -26,7 +26,7 @@ void BuildChoose(WorldP &w, uint32_t seed)
     RetObject(&Fk(w, kHolder), 55, w.scratch + kRandomOffset, w);
     Use(w.vtPerson, 30, 0);
     // (The person's cITSPerson subobject answers as the object at its vtable pointer.)
-    RetValue(&self->mPersonVTable, 30, NoiseAl(r, r() % 3 == 0), w);
+    RetValue(self->mPersonFace, 30, NoiseAl(r, r() % 3 == 0), w);
 
     uint32_t *generator = reinterpret_cast<uint32_t *>(w.scratch + kRandomOffset);
     generator[0] = r();
@@ -134,8 +134,6 @@ DIFF_TEST(Autonomy_ChooseAction, 0x5150d0)
             return 0u;
         },
         [&](WorldP &, const Trial &) {});
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (cover.chosen == 0 || cover.none == 0 || cover.notFirst == 0 || cover.closed == 0 || cover.empty == 0 || cover.rejected == 0)
         ctx.Fail("coverage: chosen %u none %u not-first %u closed %u empty %u rejected %u", cover.chosen, cover.none, cover.notFirst, cover.closed,
                  cover.empty, cover.rejected);

@@ -10,6 +10,7 @@
 #include "rz/cRZString.h"
 #include "rz/cRZVariant.h"
 
+#include <bit>
 #include <cstdio>
 #include <list>
 #include <map>
@@ -66,29 +67,18 @@ constexpr FlagAttribute kFlagAttributes[] = {
     {kMultiSelectAttribute, cIGZWinTreeView::kFlagMultiSelect},
 };
 
-// SplitOff's out: raw memory until the callee constructs it.
-struct SplitPiece {
-    union {
-        cRZString mText;
-    };
-    SplitPiece() {}
-    SplitPiece(const SplitPiece &) = delete;
-    SplitPiece &operator=(const SplitPiece &) = delete;
-    ~SplitPiece() { mText.Destruct(); }
-};
-
 // The text of `rest` up to the first separator, which leaves `rest`.
 std::string TakePiece(LegacyText &rest)
 {
-    SplitPiece split;
-    reinterpret_cast<cRZIniStringHelpers *>(&rest.mText)->SplitOff(&split.mText, kSeparator);
-    return split.mText.mString;
+    cRZString piece;
+    rzini::SplitOff(rest.mText, kSeparator, piece);
+    return piece.mString;
 }
 
 // A table kept on the window as a number.
 void KeepTable(ifaces::cIGZWin *window, uint32_t property, const void *table)
 {
-    window->SetProperty(property, new cRZVariant(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(table))));
+    window->SetProperty(property, new cRZVariant(std::bit_cast<uint32_t>(table)));
 }
 
 // The image number a name has in the table; `fallback` for a name that has none.
@@ -107,7 +97,7 @@ struct TreeRecord {
     int32_t mPosition = 0;
     uint32_t mImages[kSlotCount] = {};
     uint32_t mColors[kSlotCount] = {};
-    uint32_t mFont = 0;
+    cIGZFont *mFont = nullptr;
     bool mExpanded = false;
     bool mSelected = false;
 };
@@ -289,13 +279,14 @@ void BuildTree(ifaces::cIGZWin *window, const cGZScriptAttributes *attributes, c
 
 bool __cdecl ApplyTreeViewProperties(ifaces::cIGZWin *window, cGZScriptAttributes *attributes, bool apply)
 {
-    cIGZWinTreeView *face = nullptr;
-    if (window->QueryInterface(cIGZWinTreeView::kIID, reinterpret_cast<void **>(&face))) {
+    void *raw = nullptr;
+    if (window->QueryInterface(cIGZWinTreeView::kIID, &raw)) {
+        auto *face = static_cast<cIGZWinTreeView *>(raw);
         if (apply)
             ApplyTreeFlags(attributes, face);
         else
             BuildTree(window, attributes, face);
+        face->Release();
     }
-    if (face) face->Release();
     return true;
 }

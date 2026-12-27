@@ -9,12 +9,19 @@
 #include "misc/Quaternion.h"
 #include "misc/UtilitiesC.h"
 #include "sg/SGLightShapes.h" // LightColorLength
+#include "sg/SGNodeInterfaces.h" // cICompositionTreeNode, cRigidTransform
+#include "sg/ShaderFrame.h"
+#include "sg/cILightingManager.h" // cILightingManager
+#include "sg/cIGeometryRender.h"
 #include "sg/cRenderGroupNameIterator.h"
 #include "world/WorldService.h"
 #include "world/cWorldDB.h"
+#include "rz/StaticGetters.h"
 
 #include <bit>
 #include <cstring>
+#include "ifaces/cILightingManager.h"
+#include "sg/cLightMapManager.h" // cILightMapManager
 
 // The decorated names of the constructors (`??0<class>@QAE@<arguments>@Z`, the most-derived flag hidden): the linker
 // fails if one is wrong.
@@ -66,18 +73,27 @@ int32_t FloorOf(float v)
 // The lighting manager's sun visibility at a world point.
 float SunVisibility(cIGZUnknown *manager, const float *point)
 {
-    return RawSlot<32, float>(manager, point); // receiver: nTSSG::cLightingManager vf32 0x2e31d0
+    return static_cast<cILightingManager *>(manager)->SunVisibility(point); // 0x2e31d0
 }
 
 // The item's draw record (+0x2c): the object at +0, its render groups at +4, its box at +0x44.
-const uint8_t *RecordOf(uint32_t item) { return *reinterpret_cast<const uint8_t *const *>(item + 0x2c); }
-void *ObjectOf(const uint8_t *record) { return *reinterpret_cast<void *const *>(record); }
+const uint8_t *RecordOf(const nGZSceneGraph::ShaderFrame *item)
+{
+    return reinterpret_cast<const uint8_t *>(item->mNodeRecord);
+}
+nGZSceneGraph::cICompositionTreeNode *ObjectOf(const uint8_t *record)
+{
+    return *reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *const *>(record);
+}
 uint32_t GroupsOf(const uint8_t *record) { return *reinterpret_cast<const uint32_t *>(record + 4); }
 
-// The object's placement (slot 54, into `scratch`).
-const RigidTransform3 *PlacementOf(void *object, void *scratch)
+// The node's placement: its world transform (seven floats: a translation, then the rotation quaternion).
+RigidTransform3 RigidOf(const nGZSceneGraph::cRigidTransform &placement)
 {
-    return RawSlot<54, const RigidTransform3 *>(object, scratch); // receiver: nGZSceneGraph::cICompositionTreeNode (the draw record's renderable node; GetWorldTransform into scratch, ret 4: 0xa4bca0 / 0xa37b80 / 0xa3a730 / 0xa6ace0 / 0xa6ad20 / 0xa6ad80)
+    RigidTransform3 rigid;
+    rigid.translation = {placement.Translation()[0], placement.Translation()[1], placement.Translation()[2]};
+    for (int i = 0; i < 4; ++i) rigid.rotation[i] = placement.Rotation()[i];
+    return rigid;
 }
 
 // The centre of a box carried by a rigid transform (each axis (max - min) * 0.5 + min).
@@ -102,7 +118,7 @@ nTSWorld::WorldTile *__cdecl TileUnder(nTSWorld::WorldTile *out, const float *po
     if (fx > fy) out->segments = rest > fy ? 8 : 4;
     else out->segments = rest > fy ? 1 : 2;
 
-    auto *const db = static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()());
+    auto *const db = static_cast<nTSWorld::cIWorldDB *>(GetWorldDB());
     out->level = db->GetMaxLevel();
     while (out->level > 0) {
         bool found = false;
@@ -136,14 +152,12 @@ cAmbientFromLightMapLight::~cAmbientFromLightMapLight()
     if (mLightMap) mLightMap->Release();
 }
 
-void cAmbientFromLightMapLight::GetParams(float *out, uint32_t item)
+void cAmbientFromLightMapLight::GetParams(float *out, const nGZSceneGraph::ShaderFrame *item)
 {
-    uint8_t scratch[0x40];
-    const float *const placement =
-        reinterpret_cast<const float *>(PlacementOf(ObjectOf(RecordOf(item)), scratch));
-    float x = placement[0];
-    float y = placement[1];
-    const float z = placement[2];
+    const nGZSceneGraph::cRigidTransform placement = ObjectOf(RecordOf(item))->GetWorldTransform();
+    float x = placement.mValues[0];
+    float y = placement.mValues[1];
+    const float z = placement.mValues[2];
 
     nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
     if (db && !db->IsInWorld(x, y)) {
@@ -165,7 +179,7 @@ void cAmbientFromLightMapLight::GetParams(float *out, uint32_t item)
     std::memcpy(&query[1], &y, 4);
     query[2] = static_cast<uint32_t>(tile.level);
     float colour[3];
-    const float *const lit = RawSlot<16, const float *>(mLightMap, colour, query); // receiver: nTSSG::cLightMapManager vf16 0x2c76a0
+    const float *const lit = static_cast<cILightMapManager *>(mLightMap)->GetFloorLight(colour, reinterpret_cast<const float *>(query)); // 0x2c76a0
 
     const float mapWeight = mWeight * mScale;
     const float ownWeight = 1.0f - mWeight;
@@ -205,30 +219,31 @@ float cHeightMapShadowLight::StrengthAt(const float *)
     return nGZSceneGraph::LightColorLength(mColor) * mIntensity * kStrengthScale;
 }
 
-void cHeightMapShadowLight::GetParams(float *out, uint32_t item)
+void cHeightMapShadowLight::GetParams(float *out, const nGZSceneGraph::ShaderFrame *item)
 {
     float visibility = 1.0f;
     const uint8_t *const record = RecordOf(item);
-    void *const object = ObjectOf(record);
-    uint8_t scratch[0x40];
+    nGZSceneGraph::cICompositionTreeNode *const node = ObjectOf(record);
     if (GroupsOf(record) & mPortalGroups) {
-        visibility = SunVisibility(mManager, reinterpret_cast<const float *>(PlacementOf(object, scratch)));
-    } else if (RawSlot<48, bool>(object, 0x17u)) { // receiver: nGZSceneGraph::cICompositionTreeNode (TestFlag(0x17), ret 4: 0xa38fd0 / 0xa6cc60)
-        const RigidTransform3 *const placement = PlacementOf(object, scratch);
-        void *const bones = *reinterpret_cast<void *const *>(item + 0xc);
-        const uint32_t boneSet = *reinterpret_cast<const uint16_t *>(item + 0x14);
-        const uint8_t *const set = RawSlot<5, const uint8_t *>(bones, boneSet); // receiver: nGZSceneGraph::cIGeometryRender (the item's +0xc; GetDrawInfo(subset), a GeometrySubset, ret 4: 0xa42970 / 0xa441a0 / 0x3af590 / 0x3af4a0)
+        visibility = SunVisibility(mManager, node->GetWorldTransform().mValues);
+    } else if (node->TestFlag(0x17u)) { // 0xa38fd0 / 0xa6cc60
+        const nGZSceneGraph::cRigidTransform placement = node->GetWorldTransform();
+        const RigidTransform3 rigid = RigidOf(placement);
+        nGZSceneGraph::cIGeometryRender *const bones = item->mGeometry;
+        const uint16_t boneSet = item->mSubset;
+        const uint8_t *const set = reinterpret_cast<const uint8_t *>(bones->GetDrawInfo(boneSet));
         nGZCompGeom::ConvexBox box;
         std::memcpy(&box, set + 0x1c, sizeof(box));
-        const nGZCompGeom::BoundBox *const r = Carried(&box, placement);
+        const nGZCompGeom::BoundBox *const r = Carried(&box, &rigid);
         const float top[3] = {(r->max.x - r->min.x) * 0.5f + r->min.x, (r->max.y - r->min.y) * 0.5f + r->min.y,
                               r->max.z + 0.1f};
         visibility = SunVisibility(mManager, top);
     } else if (!(GroupsOf(record) & mNoShadowGroups)) {
-        const RigidTransform3 *const placement = PlacementOf(object, scratch);
+        const nGZSceneGraph::cRigidTransform placement = node->GetWorldTransform();
+        const RigidTransform3 rigid = RigidOf(placement);
         nGZCompGeom::ConvexBox box;
         std::memcpy(&box, record + 0x44, sizeof(box));
-        const nGZCompGeom::BoundBox *const r = Carried(&box, placement);
+        const nGZCompGeom::BoundBox *const r = Carried(&box, &rigid);
         const float centre[3] = {(r->max.x - r->min.x) * 0.5f + r->min.x, (r->max.y - r->min.y) * 0.5f + r->min.y,
                                  (r->max.z - r->min.z) * 0.5f + r->min.z};
         visibility = SunVisibility(mManager, centre);
@@ -256,12 +271,11 @@ cHeightMapBinaryShadowLight::cHeightMapBinaryShadowLight(cIGZUnknown *manager, c
     const float from[3] = {-kUp[0], -kUp[1], -kUp[2]};
     math::Quaternion rotation;
     const math::Quaternion *const q = rotation.SetRotationBetween(from, direction);
-    mFrame.mUnknown0 = 1;
+    mFrame.mFlags = 1;
     mFrame.mOffset[0] = 0.0f;
     mFrame.mOffset[1] = 0.0f;
     mFrame.mOffset[2] = 0.0f;
-    OriginalFunction<void(__thiscall *)(AffineTransform3 *, const math::Quaternion *, float), 0x19d130>()(&mFrame, q,
-                                                                                                         1.0f);
+    mFrame.SetRotationAndScale(q, 1.0f);
     mMargin = margin;
     mThreshold = threshold;
 }

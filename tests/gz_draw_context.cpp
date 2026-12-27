@@ -54,18 +54,18 @@ inline constexpr drawfx::Slot kEngineSlots[] = {
     {1, Ret::Int, true, "GetBounds", "i"},
     {1, Ret::Int, true, "SetClip", "r"},
     {3, Ret::Int, true, "SetColors", "uuW4"},
-    {1, Ret::Int, true, "vf8", "u"},
-    {1, Ret::Int, true, "vf9", "b"},
-    {1, Ret::Int, true, "vf10", "b"},
-    {1, Ret::Int, true, "vf11", "b"},
+    {1, Ret::Int, true, "SetBlendMode", "u"},
+    {1, Ret::Int, true, "SetPremultipliedAlpha", "b"},
+    {1, Ret::Int, true, "SetTextureModulate", "b"},
+    {1, Ret::Int, true, "SetAntialias", "b"},
     {1, Ret::Int, true, "SetLineWidth", "f"},
     {3, Ret::Int, true, "SetGradient", "F12ff"},
     {6, Ret::Int, true, "SetTexture", "iffffi"},
     {0, Ret::Int, true, "ClearTextureClip", ""},
     {1, Ret::Int, true, "SetTextureClip", "r"},
-    {0, Ret::Int, true, "vf17", ""},
-    {0, Ret::Int, true, "vf18", ""},
-    {0, Ret::Int, true, "vf19", ""},
+    {0, Ret::Int, true, "Flush", ""},
+    {0, Ret::Int, true, "BeginBatch", ""},
+    {0, Ret::Int, true, "EndBatch", ""},
     {2, Ret::Int, true, "vf20", "uu"},
     {0, Ret::Int, true, "vf21", ""},
     {3, Ret::Int, true, "ChooseRoute", "u@2x2u"},
@@ -382,7 +382,10 @@ void RunSide(void *(*create)(), uint32_t seed)
                 if (p != p && !nanOk) p = 7.25f;
                 if (std::fabs(p) == std::numeric_limits<float>::infinity() && !infOk) p = 7.25f;
             }
-            CallSlot<void>(object, slot, kind, static_cast<const float *>(points), kind == 8 && count < 2 ? 2 : count);
+            // Points (kind 0) by route 1 go one at most: 0x8bc290 overruns its quad vector from the second point on (NewCase).
+            int32_t n = kind == 8 && count < 2 ? 2 : count;
+            if (kind == 0 && (gCase.routes & 3) == 1 && n > 1) n = 1;
+            CallSlot<void>(object, slot, kind, static_cast<const float *>(points), n);
             break;
         }
         case 47: drawfx::Note("bool", CallSlot<uint32_t>(object, slot, word, rng()) & 0xff); break;
@@ -419,12 +422,13 @@ void NewCase(uint32_t seed)
     gCase.textured = answers[rng() % 4];
     gCase.routes = rng();
     // Two route combinations are left out, for faults in the game's builders (called alike on both sides):
-    // - points (kind 0) by route 1: 0x8bc290 sizes the quad vector (+0xb4) for 8 floats a point but steps 12 a point, so
-    //   from two points on it writes past the block (a heap overrun);
+    // - points (kind 0) by route 1 in half the cases (the other half keep it, called with one point at most): 0x8bc290
+    //   sizes the quad vector (+0xb4) for 8 floats a point but steps 12 a point, so from two points on it writes past the
+    //   block (a heap overrun);
     // - ellipses (kind 5) by route 1 with polygons (kind 8) by route 1: 0x8bea10 builds each ellipse in the quad vector
     //   and dispatches it as a polygon; 0x8bf480 then resizes that same vector (6 floats a point, minus 12) and goes on
     //   reading its input from the old buffer, freed when the resize moved it (each side's heap words, not comparable).
-    if ((gCase.routes & 3) == 1) gCase.routes ^= 3;                                   // kind 0: 1 -> 2
+    if ((gCase.routes & 3) == 1 && rng() % 2) gCase.routes ^= 3;                       // kind 0: 1 -> 2
     if ((gCase.routes >> 10 & 3) == 1 && (gCase.routes >> 16 & 3) == 1) gCase.routes ^= 3u << 16; // kind 8: 1 -> 2
     gCase.vf20 = rng();
 }

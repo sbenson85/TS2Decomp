@@ -19,6 +19,13 @@ struct ServiceRefVector : RefPtrVector {
     // freed before the error goes on.
     void **InsertGrown(void **where, void *const *value);
 
+    // reserve: room for `count` elements in all.
+    void Reserve(uint32_t count);
+
+    // 0x41f7f0 (__thiscall, ret 4): std::vector<counted pointer>::_Reallocate_exactly for the allocator service: the elements
+    // move (as InsertGrown moves them) to a block of exactly *count, at least the size. The count is passed by address.
+    void ReallocateExactly(const uint32_t *count);
+
     // 0x38f140 (__thiscall, noexcept): releases every element and frees the block (the allocator service), all pointers zero.
     // Nothing happens to a vector that has no block.
     void ReleaseAndFree() noexcept;

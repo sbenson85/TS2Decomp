@@ -47,6 +47,11 @@ const HookSpec kHooks[] = {
     {"cTSNHoodOccupantManager_vf8_21", 0x4a85f0, 32, 0x3fa25ae1, OCC_ADAPTER(ResetGridOccupants)},
     {"cTSNHoodOccupantManager_vf8_22", 0x4a8b70, 32, 0x9d8aec3c, OCC_ADAPTER(BuildRoadGroups)},
     {"cTSNHoodOccupantManager_vf8_23", 0x4a9260, 32, 0x18418a52, OCC_ADAPTER(GetRoadGroup)},
+    {"cTSNHoodOccupantManager_TraceRoadGroup", 0x4a8930, 32, 0x32ec8621, OCC_ADAPTER(TraceRoadGroup)},
+    {"cTSNHoodOccupantManager_SnapRoad", 0x4aaf80, 32, 0x8a7e85c8, OCC_ADAPTER(SnapRoad)},
+    {"cTSNHoodOccupantManager_CollectStraightRoadRun", 0x4a8640, 32, 0x9f9d6ec1, OCC_ADAPTER(CollectStraightRoadRun)},
+    {"cTSNHoodOccupantManager_HasMarkedRoadInRect", 0x4a8e10, 32, 0xcde97f00, OCC_ADAPTER(HasMarkedRoadInRect)},
+    {"cTSNHoodOccupantManager_SnapOccupantsAtVertex", 0x4a9850, 32, 0x74befbe4, OCC_ADAPTER(SnapOccupantsAtVertex)},
 };
 REGISTER_HOOKS(kHooks);
 

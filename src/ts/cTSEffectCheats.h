@@ -2,12 +2,13 @@
 // The effects cheats: `effect` (cTSEffectCheat), `effectsManager` (cTSEffectsManagerCheat) and `overlay` (cOverlayCheat, in
 // an anonymous namespace of the overlay translation unit in the game, `.?AUcOverlayCheat@?A0xfa94be60@@`; global here),
 // cheat commands (ts/cCheatCommand.h) that the effects manager's constructor makes through two functions, 0xbc5aa0 and
-// 0xbdb700. Each parses its arguments with an option parser (CheatOptionSpec, the game's, not ours) into its fields and acts on
+// 0xbdb700. Each parses its arguments with an option parser (CheatOptionSpec, ts/CheatOptionSpec.h) into its fields and acts on
 // the bits the parser sets. RVAs are 1.18.0.187.
 //
 // ORIGINAL-BUG: the two make functions never register what they make (their vector argument is unused) and keep no
 // pointer, so the three cheats leak and no parser ever runs them in game. Our constructors are hooked, so the objects are
 // ours; their slots are reached only through our vtables (tests drive them directly).
+#include "ts/CheatOptionSpec.h"
 #include "ts/cCheatCommand.h"
 #include "ts/CountedRef.h"
 
@@ -22,28 +23,6 @@ class cTSEffectsManager;
 namespace nGZCommandParser {
 class cIArguments;
 }
-
-// The cheats' option parser (0x8c bytes; the class at 0xaf81e0-0xafc200, not ours: every member is the original's). Define
-// takes the description and the option tuples (a pattern, the bit the option sets when present (absent for plain
-// arguments), the fields its values go to, its help text; an optional value's bit after its fields; 0 ends the list), Parse
-// fills the fields and the bit word (+0x70) from the arguments, Help gives an option's help text.
-class CheatOptionSpec {
-public:
-    explicit CheatOptionSpec(uint32_t mode); // 0xaf88a0 (ret 4)
-    ~CheatOptionSpec();                      // 0x2b3ef0
-    CheatOptionSpec(const CheatOptionSpec &) = delete;
-    CheatOptionSpec &operator=(const CheatOptionSpec &) = delete;
-
-    void Parse(nGZCommandParser::cIArguments *args, void *parser); // 0xafb500 (ret 8)
-    const char *Help(const char *name, uint32_t index);          // 0xafa670 (ret 8)
-    uint32_t Bits() const { return mBits; }
-    bool Has(uint32_t bit) const { return (mBits >> bit) & 1; }
-
-    uint8_t mHead[0x70];
-    uint32_t mBits; // +0x70 the options seen by the last Parse
-    uint8_t mTail[0x18];
-};
-static_assert(sizeof(CheatOptionSpec) == 0x8c && offsetof(CheatOptionSpec, mBits) == 0x70, "CheatOptionSpec layout");
 
 // `effect` (0xdc bytes, vtable 0xe8cf38): starts, moves and controls visual effects held in slots (`-id`).
 struct cTSEffectCheat : public cCheatCommand {
@@ -127,10 +106,11 @@ struct cOverlayCheat : public cCheatCommand {
     float mDecalLocation[3];      // +0xa4
     float mDecalSize;             // +0xb0 32
     float mDecalTurns;            // +0xb4 0
-    uint32_t mWordB8;             // +0xb8 0x20 (nothing reads it)
+    // UNKNOWN: initialized to 0x20 in cOverlayCheat::Execute (0xbdade0); nothing in cOverlayCheat reads it.
+    uint32_t mUnidentifiedB8;     // +0xb8 0x20
 };
 static_assert(sizeof(cOverlayCheat) == 0xbc && offsetof(cOverlayCheat, mManager) == 0x98 &&
-                  offsetof(cOverlayCheat, mDecalLocation) == 0xa4 && offsetof(cOverlayCheat, mWordB8) == 0xb8,
+                  offsetof(cOverlayCheat, mDecalLocation) == 0xa4 && offsetof(cOverlayCheat, mUnidentifiedB8) == 0xb8,
               "cOverlayCheat layout");
 
 // 0xbc5aa0 (cdecl): a new effect cheat and a new effects-manager cheat for `manager`. ORIGINAL-BUG: `cheats` is unused, so

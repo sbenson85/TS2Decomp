@@ -4,6 +4,7 @@
 #pragma once
 
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 
 #include "sg/cFloorColorGrid.h"
@@ -97,7 +98,7 @@ struct Shape {
     int16_t key = 0; // the level Mark is asked about: about half the samples and set entries carry it
     bool nans = false; // half the samples' colours NaNs (Mark's sums: which operand's payload survives)
     // LD2b: a grid the light passes can walk: 1..5 tiles a side, exactly four cells a tile (the 2w x 2h sub-cell grid),
-    // a link a tile with its cells in range and kinds 0, 1, 2 or others, no m18 bit pointing out of the sub-cell grid,
+    // a link a tile with its cells in range and kinds 0, 1, 2 or others, no mLinkDirs bit pointing out of the sub-cell grid,
     // and every light cell's tile inside the grid.
     bool lightable = false;
 };
@@ -136,10 +137,10 @@ inline void Fill(cFloorColorGrid &g, uint32_t seed, const Shape &shape)
         for (int32_t cy = 0; cy < h2; ++cy)
             for (int32_t cx = 0; cx < w2; ++cx)
                 for (auto &s : g.mCells[uint32_t(cx + cy * w2)].mSamples) {
-                    s.m1a = gen() % 2 ? 0 : Flag(gen);
+                    s.mOutside = gen() % 2 ? 0 : Flag(gen);
                     for (uint32_t d = 0; d < 8; ++d)
                         if (cx + kDirX[d] < 0 || cx + kDirX[d] >= w2 || cy + kDirY[d] < 0 || cy + kDirY[d] >= h2)
-                            s.m18 &= uint8_t(~(1u << d));
+                            s.mLinkDirs &= uint8_t(~(1u << d));
                 }
     }
 
@@ -156,7 +157,7 @@ inline void Fill(cFloorColorGrid &g, uint32_t seed, const Shape &shape)
         }
     }
 
-    g.m68 = int32_t(gen());
+    g.mUnidentified68 = int32_t(gen());
     g.mLights.resize(gen() % 7);
     Reserve(g.mLights, gen);
     for (FloorLightCell &l : g.mLights) {
@@ -219,7 +220,8 @@ inline Blob Dump(const cFloorColorGrid &g)
 {
     Blob b;
     const auto *w = reinterpret_cast<const uint32_t *>(&g);
-    b.insert(b.end(), w, w + 0x50 / 4);
+    b.push_back(vtpair::ToGame(w[0])); // the vtable word: ours on our side is the image's table (vt_pairs)
+    b.insert(b.end(), w + 1, w + 0x50 / 4);
     Vector(b, g.mCells);
     // The links' padding (+2, +5..+7): the constructor 0x4058b0 writes the fields alone, so a new link's padding is
     // whatever the block held.
@@ -227,10 +229,10 @@ inline Blob Dump(const cFloorColorGrid &g)
     b.push_back(uint32_t(g.mLinks.capacity()));
     for (const FloorColorLink &l : g.mLinks) {
         b.push_back(uint16_t(l.m0));
-        b.push_back(l.m4);
+        b.push_back(l.mWallSides);
         b.insert(b.end(), l.mCells, l.mCells + 4);
     }
-    b.push_back(uint32_t(g.m68));
+    b.push_back(uint32_t(g.mUnidentified68));
     Vector(b, g.mLights);
     const Node *head = *reinterpret_cast<const Node *const *>(&g.mLevels);
     b.push_back(uint32_t(g.mLevels.size()));
@@ -265,13 +267,13 @@ struct Pair {
     Pair(uint32_t seed, const Shape &shape)
     {
         for (auto &st : s) {
-            cFloorColorGrid::Construct(st.bytes, nullptr);
+            new (st.bytes) cFloorColorGrid;
             Fill(*st.Get(), seed, shape);
         }
     }
     ~Pair()
     {
-        for (auto &st : s) cFloorColorGrid::Destroy(st.Get(), nullptr);
+        for (auto &st : s) st.Get()->cFloorColorGrid::~cFloorColorGrid();
     }
     cFloorColorGrid *operator[](int i) { return s[i].Get(); }
 };
@@ -303,11 +305,11 @@ inline float Scale(std::mt19937 &gen)
     }
 }
 
-// The grid's m40 (whether the outside ambient is taken off; Fill leaves it mostly non-zero) and, with `nans`, some of
+// The grid's mTakesOutside (whether the outside ambient is taken off; Fill leaves it mostly non-zero) and, with `nans`, some of
 // its ambient colours and factors NaNs of their own payloads, alike on both sides.
 inline void Ambients(cFloorColorGrid *a, cFloorColorGrid *b, std::mt19937 &gen, bool nans)
 {
-    a->m40 = b->m40 = gen() % 2 ? 0 : Flag(gen);
+    a->mTakesOutside = b->mTakesOutside = gen() % 2 ? 0 : Flag(gen);
     if (!nans) return;
     float *const fa[] = {a->mInsideAmbientColor, a->mInsideAmbientColor + 1, a->mInsideAmbientColor + 2,
                          a->mOutsideAmbientColor, a->mOutsideAmbientColor + 1, a->mOutsideAmbientColor + 2,

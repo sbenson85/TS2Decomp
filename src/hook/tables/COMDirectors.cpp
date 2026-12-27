@@ -177,23 +177,23 @@ const HookSpec kHooks[] = {
     {"COMDirectors_TSSim_OnStart", 0x416370, 32, 0x420a0343, reinterpret_cast<void *>(&rz::cCOMDirectorAdapters<comdir::kDir_TSSim>::OnStart)},
     {"COMDirectors_TSAppFW_OnStart", 0xc2beec, 32, 0x1b9ffc48, reinterpret_cast<void *>(&rz::cCOMDirectorAdapters<comdir::kDir_TSAppFW>::OnStart)},
     {"COMDirectors_TSCommon_OnStart", 0xcb5110, 32, 0x24f384c2, reinterpret_cast<void *>(&rz::cCOMDirectorAdapters<comdir::kDir_TSCommon>::OnStart)},
-    // The audio director (cTSAudioCOMDirector, 0xa8 bytes; a class of its own). The jump thunks 0x20f5e4, 0x20f5f9 and
-    // 0x20e7b2 are not hooked (thunks); DoMessage 0x20e7c7 is not reimplemented.
-    {"COMDirectors_Audio_Construct", 0x20e164, 32, 0xa35ed250, MemberAddress(&AudioDirector::Construct)},
+    // The audio director (cTSAudioCOMDirector, 0xa8 bytes; a real class, comdir::AudioDirector). The jumps 0x20f5e4,
+    // 0x20f5f9 and 0x20e7b2 (5 bytes) are not hooked.
+    {"COMDirectors_Audio_Construct", 0x20e164, 32, 0xa35ed250, reinterpret_cast<void *>(&AudioDirectorAdapters::Construct)},
     {"COMDirectors_Audio_Get", 0x20efaf, 32, 0xbc507931, reinterpret_cast<void *>(&GetAudioDirector)},
-    {"COMDirectors_Audio_DestructorBody", 0x20e676, 32, 0xcfb1fb93, MemberAddress(&AudioDirector::Destruct)},
-    {"COMDirectors_Audio_DeletingDestructor", 0x20e790, 32, 0xeeff386b, MemberAddress(&AudioDirector::DeletingDestructor)},
-    {"COMDirectors_Audio_GetDirectorID", 0x20f022, 6, 0xe9e26916, MemberAddress(&FixedId<AudioDirector::kId>::Get)},
-    {"COMDirectors_Audio_OnStart", 0x20f454, 32, 0x7f01dfd8, MemberAddress(&AudioDirector::OnStart)},
-    {"COMDirectors_Audio_PostAppShutdown", 0x20f555, 28, 0x79fe8118, MemberAddress(&AudioDirectorHooks::PostAppShutdown)},
-    {"COMDirectors_Audio_PreAppInit", 0x20f571, 32, 0xe1846d60, MemberAddress(&AudioDirectorHooks::PreAppInit)},
+    {"COMDirectors_Audio_DestructorBody", 0x20e676, 32, 0xcfb1fb93, reinterpret_cast<void *>(&AudioDirectorAdapters::Destruct)},
+    {"COMDirectors_Audio_DeletingDestructor", 0x20e790, 32, 0xeeff386b, reinterpret_cast<void *>(&AudioDirectorAdapters::DeletingDestructor)},
+    {"COMDirectors_Audio_GetDirectorID", 0x20f022, 6, 0xe9e26916, reinterpret_cast<void *>(&AudioDirectorAdapters::GetDirectorID)},
+    {"COMDirectors_Audio_OnStart", 0x20f454, 32, 0x7f01dfd8, reinterpret_cast<void *>(&AudioDirectorAdapters::OnStart)},
+    {"COMDirectors_Audio_PostAppShutdown", 0x20f555, 28, 0x79fe8118, reinterpret_cast<void *>(&AudioDirectorAdapters::PostAppShutdown)},
+    {"COMDirectors_Audio_PreAppInit", 0x20f571, 32, 0xe1846d60, reinterpret_cast<void *>(&AudioDirectorAdapters::PreAppInit)},
     {"COMDirectors_Audio_HooksQueryInterface", 0x20f5e9, 8, 0x0496c677, reinterpret_cast<void *>(&rz::cRZCOMDllDirectorAdapters::HooksQueryInterface)},
     {"COMDirectors_Audio_HooksAddRef", 0x20e7b7, 8, 0x0496c677, reinterpret_cast<void *>(&rz::cRZCOMDllDirectorAdapters::HooksAddRef)},
     {"COMDirectors_Audio_HooksRelease", 0x20f5fe, 8, 0x0496c677, reinterpret_cast<void *>(&rz::cRZCOMDllDirectorAdapters::HooksRelease)},
-    {"COMDirectors_Audio_MessageTargetQueryInterface", 0x20f5f1, 8, 0x99cfb65d, MemberAddress(&AudioMessageTarget::QueryInterface)},
-    {"COMDirectors_Audio_MessageTargetAddRef", 0x20e7bf, 8, 0x99cfb65d, MemberAddress(&AudioMessageTarget::AddRef)},
-    {"COMDirectors_Audio_MessageTargetRelease", 0x20f606, 8, 0x99cfb65d, MemberAddress(&AudioMessageTarget::Release)},
-    {"COMDirectors_Audio_DoMessage", 0x20e7c7, 32, 0x30769ac1, MemberAddress(&AudioMessageTarget::DoMessage)},
+    {"COMDirectors_Audio_MessageTargetQueryInterface", 0x20f5f1, 8, 0x99cfb65d, reinterpret_cast<void *>(&AudioDirectorAdapters::TargetQueryInterface)},
+    {"COMDirectors_Audio_MessageTargetAddRef", 0x20e7bf, 8, 0x99cfb65d, reinterpret_cast<void *>(&AudioDirectorAdapters::TargetAddRef)},
+    {"COMDirectors_Audio_MessageTargetRelease", 0x20f606, 8, 0x99cfb65d, reinterpret_cast<void *>(&AudioDirectorAdapters::TargetRelease)},
+    {"COMDirectors_Audio_DoMessage", 0x20e7c7, 32, 0x30769ac1, reinterpret_cast<void *>(&AudioDirectorAdapters::DoMessage)},
 };
 REGISTER_HOOKS(kHooks);
 

@@ -17,7 +17,7 @@
 #include "gz/cSurfaceDX.h"
 #include "gz/cVertexArrayDX.h"
 #include "gz/cVertexFormat.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 
 #include <cstdint>
 
@@ -45,9 +45,6 @@ constexpr uint32_t kCapHardware = 0, kCapSoftware = 1, kCapHardwareMixed = 2, kC
 
 using FormatRef = cGeometryNodeRef<cIVertexFormat>; // a counted format, released at the end of its scope
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-template <class T> T *At(uint32_t word) { return reinterpret_cast<T *>(static_cast<uintptr_t>(word)); }
 
 // Wrapping 32-bit products (the original's imul).
 int32_t Mul(int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b)); }
@@ -116,7 +113,7 @@ bool cGeometryNode::ResetDeviceState(bool declarations, bool stateBlocks)
 
     for (auto it = mElements.begin(); it != mElements.end(); ++it) {
         cGeometryNodeElement &element = *it;
-        cIVertexFormat *const format = At<cIVertexFormat>(element.mWords[3]);
+        cIVertexFormat *const format = element.mVertexFormat;
         if (software) {
             if (!IsCreated(element.mRefs[0]) && !Declare(element.mRefs[0], device, format)) return false;
             if (!IsCreated(element.mRefs[1])) {
@@ -155,21 +152,21 @@ bool cGeometryNode::ResetDeviceState(bool declarations, bool stateBlocks)
                 cIVertexDeclarationDX *const declaration = static_cast<cIVertexDeclarationDX *>(element.mRefs[2].mPtr);
                 state->Reset(kStateBlockGroups);
                 state->SetVertexDeclaration(declaration);
-                state->SetStreamSource(0, mRefBC.mPtr, StreamSize(declaration, 0), 0);
-                if (mRefC4.mPtr && static_cast<int32_t>(declaration->GetFormat()->GetStreamCount()) > 1)
-                    state->SetStreamSource(1, mRefC4.mPtr, StreamSize(declaration, 1), 0);
-                state->SetIndices(mRefB8.mPtr);
+                state->SetStreamSource(0, mVertexArray.mPtr, StreamSize(declaration, 0), 0);
+                if (mDeviceSecondStreamArray.mPtr && static_cast<int32_t>(declaration->GetFormat()->GetStreamCount()) > 1)
+                    state->SetStreamSource(1, mDeviceSecondStreamArray.mPtr, StreamSize(declaration, 1), 0);
+                state->SetIndices(mIndexArray.mPtr);
                 element.mRefs[4].Reset();
-                state->CreateStateBlock(kStateBlockGroups, Word(&element.mRefs[4].mPtr));
+                state->CreateStateBlock(kStateBlockGroups, &element.mRefs[4].mPtr);
             }
             if (!IsCreated(element.mRefs[5])) {
                 cIVertexDeclarationDX *const declaration = static_cast<cIVertexDeclarationDX *>(element.mRefs[3].mPtr);
                 state->Reset(kStateBlockGroups);
                 state->SetVertexDeclaration(declaration);
-                state->SetStreamSource(0, mRefBC.mPtr, StreamSize(declaration, 0), 0);
-                state->SetIndices(mRefB8.mPtr);
+                state->SetStreamSource(0, mVertexArray.mPtr, StreamSize(declaration, 0), 0);
+                state->SetIndices(mIndexArray.mPtr);
                 element.mRefs[5].Reset();
-                state->CreateStateBlock(kStateBlockGroups, Word(&element.mRefs[5].mPtr));
+                state->CreateStateBlock(kStateBlockGroups, &element.mRefs[5].mPtr);
             }
         }
     }
@@ -206,29 +203,29 @@ bool cGeometryNode::IsSupported(uint32_t what)
             const int32_t size1 = static_cast<int32_t>(StreamSize(format.mPtr, 1));
             if (size0 != 0 && offset0 % size0 != 0) offset0 = Mul(offset0 / size0 + 1, size0);
             if (size1 != 0 && offset1 % size1 != 0) offset1 = Mul(offset1 / size1 + 1, size1);
-            // ORIGINAL-BUG: the original divides by the first stream's size unchecked (a format without a first stream
-            // faults); ours takes index 0.
-            const int32_t index0 = size0 != 0 ? offset0 / size0 : 0;
+            // ORIGINAL-BUG: 0xa41ee0 divides by the first stream's size unchecked (a format without a first stream would
+            // fault).
+            const int32_t index0 = offset0 / size0;
             const int32_t index1 = size1 > 0 ? offset1 / size1 : 0;
             if (index0 < index1) {
-                it->mWords[2] = static_cast<uint32_t>(index1);
+                it->mStream1Start = static_cast<uint32_t>(index1);
                 offset0 = Mul(size0, index1);
             } else {
-                it->mWords[2] = static_cast<uint32_t>(index0);
+                it->mStream1Start = static_cast<uint32_t>(index0);
                 if (size1 > 0) offset1 = Mul(size1, index0);
             }
-            const int32_t count = static_cast<int32_t>(it->mWords[0]);
+            const int32_t count = static_cast<int32_t>(it->mVertexCount);
             offset0 += Mul(count, size0);
             offset1 += Mul(count, size1);
         }
-        for (auto it = mElements.begin(); it != mElements.end(); ++it) it->mTail[1] = it->mTail[0];
-        mRefC4.Reset();
+        for (auto it = mElements.begin(); it != mElements.end(); ++it) it->mStateBlockBaseVertex = it->mBaseVertex;
+        mDeviceSecondStreamArray.Reset();
         if (!mDeviceReady && offset1 > 0) {
-            cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-            mRefC4.Reset();
+            cIGZCOM *const com = GZCOM();
+            mDeviceSecondStreamArray.Reset();
             // ORIGINAL-BUG: the director and the new array are used without a null check.
-            com->GetClassObject(kStaticVertexArrayClass, kIidStaticVertexArray, reinterpret_cast<void **>(&mRefC4.mPtr));
-            if (!static_cast<cIStaticVertexArray *>(mRefC4.mPtr)->Create(device, static_cast<uint32_t>(offset1), 1))
+            com->GetClassObject(kStaticVertexArrayClass, kIidStaticVertexArray, reinterpret_cast<void **>(&mDeviceSecondStreamArray.mPtr));
+            if (!static_cast<cIStaticVertexArray *>(mDeviceSecondStreamArray.mPtr)->Create(device, static_cast<uint32_t>(offset1), 1))
                 mDeviceReady = 1;
         }
     }
@@ -239,10 +236,10 @@ bool cGeometryNode::IsSupported(uint32_t what)
     if (laidOut && !mDeviceReady) {
         void *stream0 = nullptr;
         void *stream1 = nullptr;
-        if (mRefC0.mPtr) {
-            stream0 = Array(mRefC0)->Lock(0, 0, 0);
+        if (mSecondStreamArray.mPtr) {
+            stream0 = Array(mSecondStreamArray)->Lock(0, 0, 0);
             // ORIGINAL-BUG: the second array is locked without a null check.
-            stream1 = Array(mRefC4)->Lock(1, 0, 0);
+            stream1 = Array(mDeviceSecondStreamArray)->Lock(1, 0, 0);
         }
         for (auto it = mRecords.begin(); it != mRecords.end(); ++it) {
             cIVertexFormat *const source = static_cast<cIVertexFormat *>(it->mRef.mPtr);
@@ -253,16 +250,16 @@ bool cGeometryNode::IsSupported(uint32_t what)
                 break;
             }
             if (source->GetStreamCount() == 2)
-                CopyVertices(stream0, it->mWords[1], source, 1, stream1, it->mWords[2], format.mPtr, 1, it->mWords[0]);
+                CopyVertices(stream0, it->mBaseVertex, source, 1, stream1, it->mStream1Start, format.mPtr, 1, it->mVertexCount);
         }
-        if (mRefC0.mPtr) {
-            Array(mRefC0)->Unlock();
-            Array(mRefC4)->Unlock();
+        if (mSecondStreamArray.mPtr) {
+            Array(mSecondStreamArray)->Unlock();
+            Array(mDeviceSecondStreamArray)->Unlock();
         }
     }
 
     if (mDeviceReady) {
-        mRefC4.Reset();
+        mDeviceSecondStreamArray.Reset();
         for (auto it = mElements.begin(); it != mElements.end(); ++it) {
             it->mRefs[2].Reset();
             it->mRefs[3].Reset();
@@ -274,27 +271,26 @@ bool cGeometryNode::IsSupported(uint32_t what)
     return mResourcesReady != 0;
 }
 
-uint32_t cGeometryNode::Prepare(uint32_t index, uint32_t contextWord, uint32_t declarationWord, uint32_t flag)
+uint32_t cGeometryNode::Prepare(uint32_t index, cGeometryRenderContext *context, cIVertexDeclarationDX *declaration,
+                                uint32_t flag)
 {
-    cGeometryRenderContext *const context = At<cGeometryRenderContext>(contextWord);
-    cIVertexDeclarationDX *const declaration = At<cIVertexDeclarationDX>(declarationWord);
     const cGeometryNodeElement &element = mElements.data()[index];
     const uint32_t stride = declaration->GetStreamSize(0);
     cIDynamicVertexArray *const vertices = (flag & 0xff) ? context->mVertices : context->mVerticesB;
-    if (element.mWords[0] * stride > vertices->GetCapacity()) return 0xffffffff;
+    if (element.mVertexCount * stride > vertices->GetCapacity()) return 0xffffffff;
 
     context->mState->SetVertexDeclaration(element.mRefs[0].mPtr);
-    context->mState->SetStreamSource(0, mRefBC.mPtr, element.mTail[2], 0);
-    if (mRefC0.mPtr && element.mTail[3]) context->mState->SetStreamSource(1, mRefC0.mPtr, element.mTail[3], 0);
-    const uint32_t first = vertices->Reserve(stride, element.mWords[0]);
-    context->mDevice->ProcessVertices(element.mTail[0], first, element.mWords[0], vertices, declaration);
+    context->mState->SetStreamSource(0, mVertexArray.mPtr, element.mStride0, 0);
+    if (mSecondStreamArray.mPtr && element.mStride1) context->mState->SetStreamSource(1, mSecondStreamArray.mPtr, element.mStride1, 0);
+    const uint32_t first = vertices->Reserve(stride, element.mVertexCount);
+    context->mDevice->ProcessVertices(element.mBaseVertex, first, element.mVertexCount, vertices, declaration);
     context->mState->SetVertexDeclaration(declaration);
     context->mState->SetStreamSource(0, vertices, stride, 0);
-    context->mState->SetIndices(mRefB8.mPtr);
+    context->mState->SetIndices(mIndexArray.mPtr);
     return first;
 }
 
-// `flag` low byte: the element drawn with the second stream (state block mRefs[4], or declaration mRefs[0] with mRefC0)
+// `flag` low byte: the element drawn with the second stream (state block mRefs[4], or declaration mRefs[0] with mSecondStreamArray)
 // rather than without it (mRefs[5], or mRefs[1]).
 uint32_t cGeometryNode::Render(uint32_t index, cGeometryRenderContext *context, uint8_t hardware, uint32_t flag)
 {
@@ -302,21 +298,21 @@ uint32_t cGeometryNode::Render(uint32_t index, cGeometryRenderContext *context, 
     const bool second = (flag & 0xff) != 0;
     uint32_t base;
     if (hardware) {
-        context->mState->ApplyStateBlock(Word(second ? element.mRefs[4].mPtr : element.mRefs[5].mPtr));
-        base = element.mTail[1];
+        context->mState->ApplyStateBlock(second ? element.mRefs[4].mPtr : element.mRefs[5].mPtr);
+        base = element.mStateBlockBaseVertex;
     } else {
         if (second) {
             context->mState->SetVertexDeclaration(element.mRefs[0].mPtr);
-            if (mRefC0.mPtr && element.mTail[3]) context->mState->SetStreamSource(1, mRefC0.mPtr, element.mTail[3], 0);
+            if (mSecondStreamArray.mPtr && element.mStride1) context->mState->SetStreamSource(1, mSecondStreamArray.mPtr, element.mStride1, 0);
         } else {
             context->mState->SetVertexDeclaration(element.mRefs[1].mPtr);
         }
-        context->mState->SetStreamSource(0, mRefBC.mPtr, element.mTail[2], 0);
-        context->mState->SetIndices(mRefB8.mPtr);
-        base = element.mTail[0];
+        context->mState->SetStreamSource(0, mVertexArray.mPtr, element.mStride0, 0);
+        context->mState->SetIndices(mIndexArray.mPtr);
+        base = element.mBaseVertex;
     }
-    context->mDevice->DrawIndexedPrimitive(element.mWord4c, element.mWords[1], static_cast<int32_t>(base), 0, element.mWords[0],
-                                           element.mWord50);
+    context->mDevice->DrawIndexedPrimitive(element.mPrimitiveType, element.mPrimitiveCount, static_cast<int32_t>(base), 0, element.mVertexCount,
+                                           element.mFirstIndex);
     return base;
 }
 
@@ -331,8 +327,8 @@ bool __fastcall cGeometryNodeAdapters::IsSupported(void *face, void *, uint32_t 
 {
     [[msvc::forceinline_calls]] return FromFace(face, kRenderOffset)->cGeometryNode::IsSupported(what);
 }
-uint32_t __fastcall cGeometryNodeAdapters::Prepare(void *face, void *, uint32_t index, uint32_t context, uint32_t declaration,
-                                                   uint32_t flag)
+uint32_t __fastcall cGeometryNodeAdapters::Prepare(void *face, void *, uint32_t index, cGeometryRenderContext *context,
+                                                   cIVertexDeclarationDX *declaration, uint32_t flag)
 {
     [[msvc::forceinline_calls]] return FromFace(face, kRenderOffset)->cGeometryNode::Prepare(index, context, declaration, flag);
 }

@@ -15,6 +15,7 @@
 // game's operator new / sized delete stand in for ours (the original's strings and list nodes, freed by either side).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "sg_lighting_common.h"
 
 #include "rz/cRZString.h"
@@ -810,7 +811,7 @@ const char *const kContNames[] = {"", "container", "Container_name_longer_than_f
 
 uint32_t VtTag(const void *vt)
 {
-    if (vt == GameAddress<void>(cRZString::kVTable)) return 1;
+    if (vtpair::IsTable(vt, 0xd9b470)) return 1;
     if (vt == gLogStrVT) return 2;
     if (vt == cRZString::VTable()) return 3;
     return 4;

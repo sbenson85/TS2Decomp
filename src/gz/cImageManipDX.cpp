@@ -7,8 +7,8 @@
 #include <cstring>
 #include <vector>
 
+#include "game/d3dx9.h"
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "ifaces/cICubeTexture.h"
 #include "ifaces/cIGZFrameWork.h"
@@ -20,7 +20,7 @@
 #include "rz/MiscHelpersA.h"      // LogD3DError
 #include "rz/RZAutoRef.h"
 #include "rz/RZTextConvert.h"
-#include "rz/Singleton_20ddfb.h"  // GetServiceObject
+#include "rz/Singleton_20ddfb.h"  // RZFramework
 #include "rz/cRZString.h"
 
 namespace nGZGraphic4 {
@@ -43,38 +43,25 @@ constexpr DWORD kMipFilter = 4;        // D3DX_FILTER_TRIANGLE, for GenerateMipm
 constexpr DWORD kNormalMapChannel = 0x10;           // D3DX_CHANNEL_LUMINANCE
 constexpr DWORD kNormalMapOcclusionFlag = 0x100000; // D3DX_NORMALMAP_COMPUTE_OCCLUSION
 constexpr uint32_t kAccessLockable = 1;             // cISurface slot 19: the surface can be locked
+constexpr uint32_t kNotAFileFormat = 0x7fffffff;    // D3DXIFF_FORCE_DWORD: refused by D3DXSaveSurfaceToFileA
 
 // LogD3DError lines (the original's source lines).
 constexpr uint32_t kLineCopySource = 0x6a, kLineCopyTarget = 0x6e, kLineLoadMemory = 0xa2, kLineLoadFile = 0x1b2,
                    kLineSave = 0x1f2;
 
-// D3DX (statically linked, third-party code: called where it lies).
-using LoadSurfaceFromSurfaceFn = HRESULT(__stdcall *)(IDirect3DSurface9 *, const PALETTEENTRY *, const RECT *,
-                                                      IDirect3DSurface9 *, const PALETTEENTRY *, const RECT *, DWORD,
-                                                      D3DCOLOR);
-using LoadSurfaceFromMemoryFn = HRESULT(__stdcall *)(IDirect3DSurface9 *, const PALETTEENTRY *, const RECT *,
-                                                     const void *, D3DFORMAT, UINT, const PALETTEENTRY *, const RECT *,
-                                                     DWORD, D3DCOLOR);
-using LoadSurfaceFromFileInMemoryFn = HRESULT(__stdcall *)(IDirect3DSurface9 *, const PALETTEENTRY *, const RECT *,
-                                                           const void *, UINT, const RECT *, DWORD, D3DCOLOR, void *);
-using SaveSurfaceToFileFn = HRESULT(__stdcall *)(const char *, uint32_t, IDirect3DSurface9 *, const PALETTEENTRY *,
-                                                 const RECT *);
-using FilterTextureFn = HRESULT(__stdcall *)(IDirect3DBaseTexture9 *, const PALETTEENTRY *, UINT, DWORD);
-using ComputeNormalMapFn = HRESULT(__stdcall *)(IDirect3DTexture9 *, IDirect3DTexture9 *, const PALETTEENTRY *, DWORD,
-                                                DWORD, float);
-
+// D3DX (statically linked third-party SDK: external-imports seam in game/d3dx9.h).
 HRESULT D3DXLoadFromSurface(IDirect3DSurface9 *target, const PALETTEENTRY *targetPalette, const RECT *targetRect,
                                IDirect3DSurface9 *source, const PALETTEENTRY *sourcePalette, const RECT *sourceRect,
                                D3DCOLOR colorKey)
 {
-    return OriginalFunction<LoadSurfaceFromSurfaceFn, 0x1e310>()(target, targetPalette, targetRect, source,
-                                                                  sourcePalette, sourceRect, kLoadFilter, colorKey);
+    return d3dx9::LoadSurfaceFromSurface(target, targetPalette, targetRect, source, sourcePalette, sourceRect,
+                                         kLoadFilter, colorKey);
 }
 HRESULT D3DXLoadFromMemory(IDirect3DSurface9 *target, const PALETTEENTRY *palette, const RECT *targetRect,
                               const void *bits, D3DFORMAT format, UINT pitch, const RECT *sourceRect, D3DCOLOR colorKey)
 {
-    return OriginalFunction<LoadSurfaceFromMemoryFn, 0x1d57c>()(target, palette, targetRect, bits, format, pitch,
-                                                                 nullptr, sourceRect, kLoadFilter, colorKey);
+    return d3dx9::LoadSurfaceFromMemory(target, palette, targetRect, bits, static_cast<uint32_t>(format), pitch,
+                                        nullptr, sourceRect, kLoadFilter, colorKey);
 }
 
 // The memory-texture copy (0x184710) and normal map (0x183500): lane OW, src/gz/cImageManipDXMemory.h.
@@ -93,59 +80,24 @@ struct MemoryTexture {
     nRZGraphic4::cMemBlockAsTexture *Get() { return reinterpret_cast<nRZGraphic4::cMemBlockAsTexture *>(storage); }
 };
 
-// A locked surface (0x24 bytes, the engine's lock record): cILockableSurface::Lock fills it and keeps the surface
-// counted in it until Unlock.
-struct SurfaceLock {
-    void *surface = nullptr; // +0x00 (counted)
-    RECT rect{};             // +0x04
-    uint8_t *bits = nullptr; // +0x14
-    int32_t pitch = 0;       // +0x18
-    uint32_t rowBytes = 0;   // +0x1c
-    uint32_t rows = 0;       // +0x20
-
-    SurfaceLock() = default;
-    SurfaceLock(const SurfaceLock &) = delete;
-    SurfaceLock &operator=(const SurfaceLock &) = delete;
-    ~SurfaceLock()
-    {
-        Unlock();
-        if (surface) static_cast<cIGZUnknown *>(surface)->Release();
-    }
-    void LockOn(void *lockable) { As<ifaces::cILockableSurface>(lockable)->Lock(this, 0); }
-    // The surface's Unlock, then the lock lets the surface go (Unlock may already have).
-    void Unlock()
-    {
-        if (!surface) return;
-        As<ifaces::cILockableSurface>(surface)->Unlock(this);
-        if (void *const held = surface) {
-            surface = nullptr;
-            static_cast<cIGZUnknown *>(held)->Release();
-        }
-        bits = nullptr;
-        rowBytes = 0;
-        pitch = 0;
-        rows = 0;
-    }
-};
-static_assert(sizeof(SurfaceLock) == 0x24, "lock record layout");
-
 // Row by row, the target's row length (the formats are the same).
-void CopyRows(const SurfaceLock &to, const SurfaceLock &from)
+void CopyRows(const cScopedSurfaceLock &to, const cScopedSurfaceLock &from)
 {
     for (uint32_t row = 0; row < to.rows; ++row)
-        std::memcpy(to.bits + uint32_t(to.pitch) * row, from.bits + uint32_t(from.pitch) * row, to.rowBytes);
+        std::memcpy(to.Bits() + uint32_t(to.pitch) * row, from.Bits() + uint32_t(from.pitch) * row, to.rowBytes);
 }
 
-uint32_t SourceFile() { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9e880)); }
-void Report(HRESULT hr, uint32_t line) { LogD3DError(static_cast<uint32_t>(hr), SourceFile(), line); }
+inline const char *SourceFile() { return ts2_rva_d9e880; }
+void Report(HRESULT hr, uint32_t line) { LogD3DError(hr, SourceFile(), line); }
 
 bool Succeeded(HRESULT hr) { return hr >= 0; }
 
-// An engine object's Direct3D object (QueryInterface into `slot`, which keeps what it held when the answer is no).
-template <class T> T *AskInto(void *object, uint32_t iid, void *&slot)
+// An engine surface's or texture's Direct3D object (engine surfaces and textures always answer for theirs).
+template <class T> T *Direct3DOf(void *engineObject, uint32_t iid)
 {
-    static_cast<cIGZUnknown *>(object)->QueryInterface(iid, &slot);
-    return static_cast<T *>(slot);
+    void *d3d = nullptr;
+    static_cast<cIGZUnknown *>(engineObject)->QueryInterface(iid, &d3d);
+    return static_cast<T *>(d3d);
 }
 
 // The surface's description (32 bytes; reported when it fails), and the palette to pass for it: the cache's for P8.
@@ -189,8 +141,8 @@ const PALETTEENTRY *cImageManipDX::PaletteCache::Get()
 {
     if (!ready) {
         RZAutoRef graphics{nullptr};
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
         palette = static_cast<const PALETTEENTRY *>(As<ifaces::cIGraphicSystemDX>(graphics.mObject)->GetPalette());
         graphics.ReleaseObject();
         ready = true;
@@ -223,10 +175,8 @@ bool cImageManipDX::CopySurfaceRect(void *source, const RECT *sourceRect, void *
     const RECT targetBounds = Bounds(target);
     RECT from = *sourceRect, to = *targetRect;
     if (!ClipCopyRects(&from, &sourceBounds, &to, &targetBounds)) return true; // nothing to copy
-    // The original asks into its argument slots (source's and sourceRect's): a "no" leaves the argument there.
-    void *sourceSlot = source, *targetSlot = const_cast<RECT *>(sourceRect);
-    IDirect3DSurface9 *const d3dSource = AskInto<IDirect3DSurface9>(source, kD3DSurfaceIid, sourceSlot);
-    IDirect3DSurface9 *const d3dTarget = AskInto<IDirect3DSurface9>(target, kD3DSurfaceIid, targetSlot);
+    IDirect3DSurface9 *const d3dSource = Direct3DOf<IDirect3DSurface9>(source, kD3DSurfaceIid);
+    IDirect3DSurface9 *const d3dTarget = Direct3DOf<IDirect3DSurface9>(target, kD3DSurfaceIid);
     const PALETTEENTRY *const sourcePalette = PaletteFor(d3dSource, cache, kLineCopySource);
     const PALETTEENTRY *const targetPalette = PaletteFor(d3dTarget, cache, kLineCopyTarget);
     return Succeeded(D3DXLoadFromSurface(d3dTarget, targetPalette, &to, d3dSource, sourcePalette, &from, *colorKey));
@@ -251,8 +201,7 @@ bool cImageManipDX::LoadSurfaceFromMemoryRect(const void *bits, void *format, ui
     const RECT targetBounds = Bounds(target);
     RECT to = *targetRect;
     if (!ClipCopyRects(&from, &sourceBounds, &to, &targetBounds)) return true;
-    void *targetSlot = reinterpret_cast<void *>(uintptr_t(width)); // asked into `width`'s slot
-    IDirect3DSurface9 *const d3dTarget = AskInto<IDirect3DSurface9>(target, kD3DSurfaceIid, targetSlot);
+    IDirect3DSurface9 *const d3dTarget = Direct3DOf<IDirect3DSurface9>(target, kD3DSurfaceIid);
     const PALETTEENTRY *const palette = PaletteFor(d3dTarget, cache, kLineLoadMemory);
     const D3DFORMAT d3dFormat = D3DFORMAT(As<ifaces::cIPixelFormat>(format)->GetFormatId());
     return Succeeded(D3DXLoadFromMemory(d3dTarget, palette, &to, bits, d3dFormat, pitch, &from, *colorKey));
@@ -294,9 +243,9 @@ bool cImageManipDX::CopyCubeFaces(void *face0, void *face1, void *face2, void *f
         }
         if (faceFormat == cubeFormat) {
             for (uint32_t level = 0; level < cubeLevels; ++level) {
-                SurfaceLock from, to;
-                from.LockOn(source->GetLockableSurface(level + first));
-                to.LockOn(target->GetTargetLockableSurface(face, level));
+                cScopedSurfaceLock from, to;
+                from.Lock(source->GetLockableSurface(level + first), false);
+                to.Lock(target->GetTargetLockableSurface(face, level), false);
                 CopyRows(to, from);
                 to.Unlock();
                 from.Unlock();
@@ -337,9 +286,9 @@ bool cImageManipDX::CopyTexture(void *source, void *target)
     const bool needMips = remaining < int32_t(targetLevels);
     if (sourceFormat == targetFormat) {
         for (uint32_t level = 0; level < targetLevels; ++level) {
-            SurfaceLock read, write;
-            read.LockOn(from->GetLockableSurface(first + level));
-            write.LockOn(to->GetTargetLockableSurface(level));
+            cScopedSurfaceLock read, write;
+            read.Lock(from->GetLockableSurface(first + level), false);
+            write.Lock(to->GetTargetLockableSurface(level), false);
             CopyRows(write, read);
             write.Unlock();
             read.Unlock();
@@ -359,11 +308,10 @@ bool cImageManipDX::LoadSurfaceFromFileInMemory(const void *data, uint32_t size,
 {
     PaletteCache &cache = sPalettes[kLoadFromFile];
     cache.Get();
-    void *targetSlot = nullptr; // the original's is an uninitialised local (a "no" would leave garbage)
-    IDirect3DSurface9 *const d3dTarget = AskInto<IDirect3DSurface9>(target, kD3DSurfaceIid, targetSlot);
+    IDirect3DSurface9 *const d3dTarget = Direct3DOf<IDirect3DSurface9>(target, kD3DSurfaceIid);
     const PALETTEENTRY *const palette = PaletteFor(d3dTarget, cache, kLineLoadFile);
-    return Succeeded(OriginalFunction<LoadSurfaceFromFileInMemoryFn, 0x1e256>()(d3dTarget, palette, nullptr, data, size,
-                                                                                 nullptr, kLoadFilter, *colorKey, nullptr));
+    return Succeeded(
+        d3dx9::LoadSurfaceFromFileInMemory(d3dTarget, palette, nullptr, data, size, nullptr, kLoadFilter, *colorKey, nullptr));
 }
 
 bool cImageManipDX::SaveSurfaceRectToFile(const char *path, void *surface, const RECT *rect, uint32_t format)
@@ -372,31 +320,27 @@ bool cImageManipDX::SaveSurfaceRectToFile(const char *path, void *surface, const
     text.Construct(path);
     RZText::ConvertStringToString(*text.AsInterface(), *text.AsInterface(), RZText::kSystemCodePage);
     const char *const file = text.ToChar();
-    // ORIGINAL-BUG: an unknown format passes the word in the original's `path` argument slot as the D3DX file format:
-    // the path pointer, or, when this call filled the palette cache (which holds the graphic service there), the
-    // service's pointer. Either way D3DX refuses it.
-    uint32_t pathSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(path));
     PaletteCache &cache = sPalettes[kSaveToFile];
     if (!cache.ready) {
         void *service = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &service);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &service);
         cache.palette = static_cast<const PALETTEENTRY *>(As<ifaces::cIGraphicSystemDX>(service)->GetPalette());
         RZAutoRef{service}.ReleaseObject();
         cache.ready = true;
-        pathSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(service));
     }
-    uint32_t fileFormat;
+    // ORIGINAL-BUG: 0x16ac20 leaves the D3DX file format uninitialised for any other format (its stack word holds
+    // the path pointer, or the graphic service's when this call filled the palette cache); D3DX refuses it. Ours
+    // passes a word that is no D3DX file format either.
+    uint32_t fileFormat = kNotAFileFormat;
     switch (format) {
     case 0: fileFormat = 0; break; // D3DXIFF_BMP
     case 1: fileFormat = 1; break; // D3DXIFF_JPG
     case 2: fileFormat = 3; break; // D3DXIFF_PNG
-    default: fileFormat = pathSlot; break;
     }
-    void *surfaceSlot = nullptr; // an uninitialised local in the original
-    IDirect3DSurface9 *const d3dSurface = AskInto<IDirect3DSurface9>(surface, kD3DSurfaceIid, surfaceSlot);
+    IDirect3DSurface9 *const d3dSurface = Direct3DOf<IDirect3DSurface9>(surface, kD3DSurfaceIid);
     const PALETTEENTRY *const palette = PaletteFor(d3dSurface, cache, kLineSave);
-    return Succeeded(OriginalFunction<SaveSurfaceToFileFn, 0x1d73e>()(file, fileFormat, d3dSurface, palette, rect));
+    return Succeeded(d3dx9::SaveSurfaceToFileA(file, fileFormat, d3dSurface, palette, rect));
 }
 
 bool cImageManipDX::SaveSurfaceToFile(const char *path, void *surface, uint32_t format)
@@ -414,9 +358,8 @@ bool cImageManipDX::GenerateMipmaps(void *texture)
         result = true;
     } else {
         const PALETTEENTRY *const palette = sPalettes[kGenerateMipmaps].Get();
-        void *baseSlot = nullptr; // an uninitialised local in the original
-        IDirect3DBaseTexture9 *const d3dTexture = AskInto<IDirect3DBaseTexture9>(texture, kD3DBaseTextureIid, baseSlot);
-        result = Succeeded(OriginalFunction<FilterTextureFn, 0x1e5ac>()(d3dTexture, palette, 0, kMipFilter));
+        IDirect3DBaseTexture9 *const d3dTexture = Direct3DOf<IDirect3DBaseTexture9>(texture, kD3DBaseTextureIid);
+        result = Succeeded(d3dx9::FilterTexture(d3dTexture, palette, 0, kMipFilter));
     }
     if (memoryTexture) static_cast<cIGZUnknown *>(memoryTexture)->Release();
     return result;
@@ -463,12 +406,10 @@ bool cImageManipDX::ComputeNormalMap(void *source, void *target, float amplitude
         heights = resampled;
     }
     if (!occlusion && ComputeMemoryNormalMap(heights, target, amplitude)) return true;
-    void *heightSlot = nullptr, *targetSlot = nullptr; // the second is an uninitialised local in the original
-    IDirect3DTexture9 *const d3dHeights = AskInto<IDirect3DTexture9>(heights, kD3DTextureIid, heightSlot);
-    IDirect3DTexture9 *const d3dTarget = AskInto<IDirect3DTexture9>(target, kD3DTextureIid, targetSlot);
+    IDirect3DTexture9 *const d3dHeights = Direct3DOf<IDirect3DTexture9>(heights, kD3DTextureIid);
+    IDirect3DTexture9 *const d3dTarget = Direct3DOf<IDirect3DTexture9>(target, kD3DTextureIid);
     const DWORD flags = occlusion ? kNormalMapOcclusionFlag : 0;
-    return Succeeded(OriginalFunction<ComputeNormalMapFn, 0x1d884>()(d3dTarget, d3dHeights, nullptr, flags,
-                                                                      kNormalMapChannel, amplitude));
+    return Succeeded(d3dx9::ComputeNormalMap(d3dTarget, d3dHeights, nullptr, flags, kNormalMapChannel, amplitude));
 }
 
 } // namespace nGZGraphic4

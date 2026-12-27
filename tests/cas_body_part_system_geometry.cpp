@@ -51,10 +51,10 @@ struct Case {
 
 // The entry 0xcf04b0 hands out: its group vectors.
 struct EntryBlock {
-    nTSCASCore::PartMeshGroup *first, *last;
+    MeshGroupView *first, *last;
     uint8_t rest[0x60];
 } gEntry;
-std::vector<nTSCASCore::PartMeshGroup> gEntryGroups;
+std::vector<MeshGroupView> gEntryGroups;
 
 FObj *gPart, *gGeometry;
 
@@ -288,7 +288,7 @@ DIFF_TEST(cTSCASBodyPartSystem_RefreshGeometry, 0xce7ee0)
     VTable vt = CopyVTable(ctx);
     vt.slots[52] = reinterpret_cast<const void *>(&Slot52);
     Env env(ctx);
-    Redirect r1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
+    EntryLookup r1(&F_cf04b0);
     shape::StandIn r2(0xaeda40, &nGZSceneGraph::FindLinkedElement, &F_aeda40); // the image's and ours
     for (Vt *v : {&gPartVt, &gGeoVt, &gMeshVt, &gIndexVt, &gPointVt, &gMapVt, &gAuxVt}) {
         *v = {};

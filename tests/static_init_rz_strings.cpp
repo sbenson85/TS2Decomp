@@ -14,10 +14,18 @@
 //     compared by its size + 1 characters instead;
 //   * bytes 1-3 of that pointer after destruction: the destructor writes only the union's first byte (the
 //     terminator: the image's thunks inline _Tidy_deallocate, e.g. 0xd90f98 `mov byte ptr [0xffa3e0], 0`, or call
-//     0x141455 / 0x141193), so the rest of the freed block's address stays, and it differs between the sides.
+//     0x141455 / 0x141193), so the rest of the freed block's address stays, and it differs between the sides;
+//   * bytes 4-15 of the inline buffer of a Heap-form string, built and destroyed: padding behind the pointer that
+//     nothing reads while the capacity is above 15. The image's initialisers do not write it (e.g. 0x1388f0 stores only
+//     the pointer 0x10d8ddc, the size 0x10d8dec and the capacity 0x10d8df0); ours constructs an empty std::string
+//     first, which may.
+//   * slots 654-673 (the launch prompt) and 757-761 (the fatal graphics errors), whose text is ours (DEVIATION(prose)):
+//     the size and capacity words, the characters and the freed blocks' sizes. There ours must build its own table's text,
+//     other than the image's, and free the same elements' blocks, each its capacity + 1.
 // The image's atexit (0x824cbe) is redirected to a recorder for the test; ours goes through staticinit::BindAtExit,
 // bound to the same recorder (as tests/static_init_objects.cpp).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "app/StaticInit.h"
 
@@ -101,6 +109,8 @@ constexpr Expected kExpected[] = {
     {791, 0x140b10}, {792, 0x140db0}, {800, 0x140f00},
 };
 
+bool OurProse(uint32_t slot) { return (slot >= 654 && slot <= 673) || (slot >= 757 && slot <= 761); }
+
 uint32_t Dword(const std::vector<uint8_t> &w, size_t at)
 {
     uint32_t v;
@@ -164,7 +174,15 @@ DIFF_TEST(StaticInit_RZStrings, 0x138479)
                 gRegistered.clear();
                 init();
                 r.built.assign(window, window + size);
+                vtpair::ToGameWords(r.built.data(), r.built.size()); // a vtable pair's table of ours as the game's
                 r.alias = alias ? *alias : 0;
+                // The unread rest of a Heap-form string's inline buffer (the header comment).
+                auto dropInlineRest = [&](std::vector<uint8_t> &w) {
+                    for (uint32_t k = 0; k < e.count; ++k)
+                        if (elements[e.first + k].form == staticinit::RZStringForm::Heap)
+                            std::memset(&w[kMargin + k * e.stride + 8], 0, 12);
+                };
+                dropInlineRest(r.built);
                 std::vector<bool> heap(e.count);
                 std::vector<uintptr_t> buffers(e.count, 0);
                 for (uint32_t k = 0; k < e.count; ++k) {
@@ -190,6 +208,8 @@ DIFF_TEST(StaticInit_RZStrings, 0x138479)
                         r.freed.push_back(rec.Size(k));
                     }
                     r.destroyed.assign(window, window + size);
+                    vtpair::ToGameWords(r.destroyed.data(), r.destroyed.size());
+                    dropInlineRest(r.destroyed);
                     for (uint32_t k = 0; k < e.count; ++k)
                         if (heap[k]) std::memset(&r.destroyed[kMargin + k * e.stride + 5], 0, 3);
                 }
@@ -202,6 +222,23 @@ DIFF_TEST(StaticInit_RZStrings, 0x138479)
                 ctx.Fail("slot %u: %u registrations by the image's entry, %u by ours", e.slot,
                          static_cast<unsigned>(a.registrations), static_cast<unsigned>(b.registrations));
                 continue;
+            }
+            if (OurProse(e.slot)) {
+                const staticinit::RZStringElement &el = elements[e.first];
+                const std::string want(el.text, std::strlen(el.text) + 1);
+                if (e.count != 1 || std::strlen(el.text) != el.size || b.texts.size() != 1 || b.texts[0] != want || a.texts.size() != 1 || a.texts[0] == want)
+                    ctx.Fail("slot %u round %d: our prose text is not built", e.slot, round);
+                else if (Dword(b.built, kMargin + 0x14) != el.size || a.freed.size() != 2 || b.freed.size() != 2 || a.freed[0] != b.freed[0] ||
+                         b.freed[1] != Dword(b.built, kMargin + 0x18) + 1)
+                    ctx.Fail("slot %u round %d: size or freed block wrong", e.slot, round);
+                if (e.slot == 757 && (want.find('%') != want.find("%s") || want.find('%') != want.rfind('%') || want.find("%s") == std::string::npos))
+                    ctx.Fail("slot 757: the error format needs exactly one %%s");
+                std::memset(&a.built[kMargin + 0x14], 0, 8);
+                std::memset(&b.built[kMargin + 0x14], 0, 8);
+                a.texts.clear();
+                b.texts.clear();
+                a.freed.clear();
+                b.freed.clear();
             }
             if (a.built != b.built || a.texts != b.texts) ctx.Fail("slot %u round %d: built object differs", e.slot, round);
             if (a.alias != b.alias) ctx.Fail("slot %u round %d: alias %08x, ours %08x", e.slot, round, a.alias, b.alias);

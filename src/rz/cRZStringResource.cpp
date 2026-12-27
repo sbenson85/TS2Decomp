@@ -2,48 +2,62 @@
 
 #include <new>
 
+// Our two tables under C names (the header's OwnVTable / OwnResourceVTable).
+#pragma comment(linker, "/alternatename:_ts2_cRZStringResource_vftable=??_7cRZStringResource@@6BcRZString@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRZStringResource_resource_vftable=??_7cRZStringResource@@6BcGZPersistResource@@@")
+
+// Out of line: the TU that emits our two tables (the header's OwnVTable / OwnResourceVTable resolve to them).
+cRZStringResource::cRZStringResource() = default;
+
 bool cRZStringResource::QueryInterface(uint32_t riid, void **out)
 {
     if (riid == cGZPersistResource::kIid) {
         // The resource face (the original's null test of this, a static_cast's, never fires: a slot call needs an
-        // object); the reference through the string face.
-        *out = &mResource;
-        mString.AsInterface()->AddRef();
+        // object); the reference taken through the string face's slot.
+        *out = static_cast<cGZPersistResource *>(this);
+        static_cast<cRZString *>(this)->AddRef();
         return true;
     }
-    return mString.QueryInterface(riid, out);
+    return cRZString::QueryInterface(riid, out);
 }
 
-uint32_t cRZStringResource::AddRef() { return mResource.cGZPersistResource::AddRef(); }
+uint32_t cRZStringResource::AddRef() { return cGZPersistResource::AddRef(); }
 
-uint32_t cRZStringResource::Release() { return mResource.cGZPersistResource::Release(); }
+uint32_t cRZStringResource::Release() { return cGZPersistResource::Release(); }
 
-cRZStringResource *cRZStringResource::DeletingDestructor(uint32_t flags)
+bool __fastcall cRZStringResourceAdapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
 {
-    // The resource part first (it stores cGZPersistResource's vtable), then the string (cRZString's vtable, the text
-    // freed and left empty).
-    cGZPersistResourceAdapters::Destruct(&mResource, nullptr);
-    mString.Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    return self->cRZStringResource::QueryInterface(riid, out);
 }
 
-bool __fastcall cRZStringResourceThunks::QueryInterface(void *face, void *, uint32_t riid, void **out)
+uint32_t __fastcall cRZStringResourceAdapters::AddRef(Self *self, void *) { return self->cRZStringResource::AddRef(); }
+
+uint32_t __fastcall cRZStringResourceAdapters::Release(Self *self, void *) { return self->cRZStringResource::Release(); }
+
+cRZStringResource *__fastcall cRZStringResourceAdapters::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
-    return cRZStringResource::FromResource(face)->QueryInterface(riid, out);
+    // The resource part first (it stores cGZPersistResource's vtable), then the string (cRZString's, the text freed).
+    self->cRZStringResource::~cRZStringResource();
+    if (flags & 1) ::operator delete(self, cRZStringResource::kSize);
+    return self;
 }
 
-uint32_t __fastcall cRZStringResourceThunks::AddRef(void *face, void *)
+bool __fastcall cRZStringResourceAdapters::FaceQueryInterface(void *face, void *, uint32_t riid, void **out)
 {
-    return cRZStringResource::FromResource(face)->AddRef();
+    return QueryInterface(cRZStringResource::FromResource(face), nullptr, riid, out);
 }
 
-uint32_t __fastcall cRZStringResourceThunks::Release(void *face, void *)
+uint32_t __fastcall cRZStringResourceAdapters::FaceAddRef(void *face, void *)
 {
-    return cRZStringResource::FromResource(face)->Release();
+    return AddRef(cRZStringResource::FromResource(face), nullptr);
 }
 
-cRZStringResource *__fastcall cRZStringResourceThunks::DeletingDestructor(void *face, void *, uint32_t flags)
+uint32_t __fastcall cRZStringResourceAdapters::FaceRelease(void *face, void *)
 {
-    return cRZStringResource::FromResource(face)->DeletingDestructor(flags);
+    return Release(cRZStringResource::FromResource(face), nullptr);
+}
+
+cRZStringResource *__fastcall cRZStringResourceAdapters::FaceDeletingDestructor(void *face, void *, uint32_t flags)
+{
+    return DeletingDestructor(cRZStringResource::FromResource(face), nullptr, flags);
 }

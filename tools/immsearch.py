@@ -7,7 +7,7 @@ and status. Typical use: who uses a resource type id, a class id, a message id o
 Values are matched as 32-bit numbers (negative ones too: -8 is 0xfffffff8). Addresses in the code are VAs (the
 unpacked exe's image base 0xa0000000 + RVA); --rva adds the image base to every value, so `--rva 0x10cc328` finds the
 code using the global at RVA 0x10cc328 (tools/xrefs.py lists data references too).
---class PREFIX keeps hits whose function name starts with PREFIX (as tools/candidates.py: cRZ, cTSPerson::).
+--class PREFIX keeps hits whose function name starts with PREFIX (as tools/archive/candidates.py: cRZ, cTSPerson::).
 Branch and call targets are not reported. A value that fits in a byte or a word is found by decoding every function,
 which takes a minute or two; a wider value is found by a byte search first and decodes only the functions holding it.
 Hits in code outside every known function (db/functions.jsonl and the merges of tools/tsdb.py) are listed as such,

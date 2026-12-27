@@ -3,6 +3,8 @@
 // 0x10faf74, slots 34 / 32) and its items, the part entry lookups (0xcf07a0, 0xcec500, 0xcf04b0), the id names
 // (0xb5fd70) and id categories (0xb5fd30) are recording fakes; the lines appended are compared by text.
 #include "cas_body_part_system.h"
+#include "cas/BodyPartIds.h"
+#include "cas/cTSSkinFilters.h"
 #include "code_patch.h"
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
@@ -19,7 +21,6 @@ namespace bpt_bonereport {
 using namespace bpt;
 using Vt = std::array<const void *, 40>;
 using nTSCASCore::CasGuid;
-using nTSCASCore::LocalRZString;
 
 uint32_t TextHash(const char *s)
 {
@@ -67,7 +68,7 @@ struct Item {
 
 // A bone record as the part entries hold them (0x3c bytes: a cRZString, a position, the rest unread).
 struct Bone {
-    LocalRZString name;
+    cRZString name;
     float pos[3];
     uint8_t rest[0x10];
     explicit Bone(const char *n) : name(n), pos{}, rest{} {}
@@ -154,7 +155,7 @@ uint8_t *__fastcall F_cf07a0(void *self, void *, const char *name, uint32_t a, u
     gEvents.push_back({0xcf07a0, Rel(self), TextHash(name), a, b, id, c, d});
     return gCase.entries[Pick() % 4];
 }
-uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t a, uint32_t b, uint32_t id, uint32_t c, uint32_t d, uint32_t e)
+uint8_t *__fastcall F_cec500(void *self, void *, const char *name, uint32_t a, uint32_t b, uint32_t id, uint32_t c, uint8_t d, uint8_t e) // reads their bytes
 {
     gEvents.push_back({0xcec500, Rel(self), TextHash(name), a, b, id, c, d, e});
     return gCase.entries[Pick() % 4];
@@ -304,17 +305,17 @@ DIFF_TEST(cTSCASBodyPartSystem_ReportBones, 0xced540)
     void **const catalogCache = ctx.image.At<void *>(0x10faf74);
     void *const savedCatalog = *catalogCache;
     *catalogCache = &gCatalog;
-    Redirect r1(ctx, 0xb65750, reinterpret_cast<const void *>(&F_b65750));
-    Redirect r2(ctx, 0xb654f0, reinterpret_cast<const void *>(&F_b654f0));
-    Redirect r3(ctx, 0xb655f0, reinterpret_cast<const void *>(&F_b655f0));
-    Redirect r4(ctx, 0xb5fd70, reinterpret_cast<const void *>(&F_b5fd70));
-    Redirect r5(ctx, 0xb5fd30, reinterpret_cast<const void *>(&F_b5fd30));
-    Redirect r6(ctx, 0xcf07a0, reinterpret_cast<const void *>(&F_cf07a0));
-    Redirect r7(ctx, 0xcec500, reinterpret_cast<const void *>(&F_cec500));
-    Redirect r8(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
+    shape::StandIn r1(0xb65750, &nTSCASCore::cTSCommonSkinFilterBase::SetSpecies, &F_b65750);
+    shape::StandIn r2(0xb654f0, &nTSCASCore::cTSCommonSkinFilterBase::SetAges, &F_b654f0);
+    shape::StandIn r3(0xb655f0, &nTSCASCore::cTSCommonSkinFilterBase::SetGenders, &F_b655f0);
+    shape::StandIn r4(0xb5fd70, &nTSCASCore::SkinNameOf, &F_b5fd70);
+    shape::StandIn r5(0xb5fd30, &nTSCASCore::PartIdCategoryMask, &F_b5fd30);
+    shape::StandIn r6(0xcf07a0, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadPartModifier, &F_cf07a0);
+    shape::StandIn r7(0xcec500, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadArchetype, &F_cec500);
+    EntryLookup r8(&F_cf04b0);
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     gOutVt = {};
     gOutVt[26] = reinterpret_cast<const void *>(&OutClear);
     gOutVt[19] = reinterpret_cast<const void *>(&OutAppend);

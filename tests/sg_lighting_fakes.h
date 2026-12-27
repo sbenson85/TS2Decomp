@@ -16,6 +16,7 @@
 // EvaluateAmbientShaded (Ambients), the option lists 0x1d0c60 and cRZFile::PathExists (PathServices).
 #pragma once
 
+#include "sg/RoofFaces.h"
 #include "sg_lighting_common.h"
 
 #include "code_patch.h"
@@ -224,7 +225,10 @@ void __fastcall LerpAddDirectional(cLerpLightSet *self, void *, uint32_t group, 
 void __fastcall LerpAddExisting(cLerpLightSet *self, void *, uint32_t group, const char *name, void *node,
                                 uint32_t unused, const float *color, float scale, float value)
 {
-    L(0x3c1a), L(IdOf(self)), L(group), L(Hash(name)), L(IdOf(node)), L(IdOf(reinterpret_cast<void *>(uintptr_t(unused))));
+    // The unused word (the original passes the light's standard face, which the callee never reads; ours passes 0) is not
+    // logged: a documented narrowing, notes/feedback/261209j.md.
+    (void)unused;
+    L(0x3c1a), L(IdOf(self)), L(group), L(Hash(name)), L(IdOf(node));
     LF(color, 3), L(U(scale)), L(U(value));
 }
 void __fastcall LerpAddPoint(cLerpLightSet *self, void *, uint32_t group, const char *name, const float *transform,
@@ -442,8 +446,8 @@ struct Builders {
     shape::StandIn shadow{0x2d2a70, &cLightingManager::BuildSunShadowTexture, &BuildSunShadowTextureStand};
 };
 
-// The stopwatches (cRZStopwatch: Construct 0x1c9030, Start 0x1c982b, Elapsed 0x1c9256 on both sides; Restart 0x1c95ec,
-// not ours yet, on the image's). Construct numbers each watch in its +4 word (which the original leaves alone) in
+// The stopwatches (cRZStopwatch: Construct 0x1c9030, Start 0x1c982b, Elapsed 0x1c9256 and Restart 0x1c95ec on both
+// sides). Construct numbers each watch in its +4 word (which the original leaves alone) in
 // construction order; a watch inside gWatchHome's object logs as its offset there instead. Elapsed answers the test's
 // readings in turn (0 once they run out).
 uint32_t gWatchCount;
@@ -479,7 +483,7 @@ struct Stopwatches {
     shape::StandIn construct{0x1c9030, &cRZStopwatch::Construct, &WatchConstruct};
     shape::StandIn start{0x1c982b, &cRZStopwatch::Start, &WatchStart};
     shape::StandIn elapsed{0x1c9256, &cRZStopwatch::Elapsed, &WatchElapsed};
-    shape::CodePatch restart{0x1c95ecu, shape::CodeOf(&WatchRestart)};
+    shape::StandIn restart{0x1c95ec, &cRZStopwatch::Restart, &WatchRestart};
 };
 
 // The scene flag setter 0xaeeea0 (cdecl (scene, flags); ours, nGZSceneGraph::RebuildLightBounds: stood in on both sides) and the scene manager's slot 17 (the
@@ -491,7 +495,7 @@ void *__fastcall SceneManagerScene(Plain *, void *) { return L(0x317), L(IdOf(gS
 // The shadow texture's services: the system getter (the image's; not ours yet), the handle's Get and the cached object
 // (both sides).
 struct ShadowServices {
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
     shape::StandIn handle{0xae8730u, &nGZSceneGraph::cTextureHandle::Get, &StandHandleGet};
     shape::StandIn cached{0xae8900u, &GetCachedQueriedObject, &StandCached};
 };
@@ -522,7 +526,7 @@ void *gParserVT[24];
 void __fastcall ParserSetDirty(Plain *p, void *, uint32_t dirty) { L(0x9a08), L(IdOf(p)), L(dirty & 0xff); }
 
 // The manager's lit object (+0x18, class not identified): slot 6 logs; slot 7 logs its pointer and the 0x30 bytes
-// there (a light set's mLitParams1D0, cLightSet +0x1d0..+0x200).
+// there (a light set's mDiffusion, cLightSet +0x1d0..+0x200).
 Plain gLit;
 void *gLitVT[30];
 void __fastcall LitSlot6(Plain *p, void *) { L(0x1106), L(IdOf(p)); }
@@ -606,7 +610,7 @@ struct Ambients {
     shape::StandIn shaded{0x2d74b0u, &cLightingManager::EvaluateAmbientShaded, &AmbientShadedStand};
 };
 
-// The app's option lists (cTSAppCommonImpl slot 5, appinit::CommonImplSlot5 0x1d0c60, both sides): the option and the
+// The app's option lists (cTSAppCommonImpl slot 5, appinit::GetAppOptionList 0x1d0c60, both sides): the option and the
 // other words logged, gPaths pushed onto the list (GZStrings: the allocator service's). cRZFile::PathExists 0x1c1242
 // (both sides): the path hashed and logged; call n answers bit n of gExists.
 const char *gPaths[6];
@@ -626,7 +630,7 @@ bool __cdecl StandExists(const cIGZString &path)
     return yes;
 }
 struct PathServices {
-    shape::StandIn paths{0x1d0c60u, &appinit::CommonImplSlot5, &StandPaths};
+    shape::StandIn paths{0x1d0c60u, &appinit::GetAppOptionList, &StandPaths};
     shape::StandIn exists{0x1c1242u, &cRZFile::PathExists, &StandExists};
 };
 

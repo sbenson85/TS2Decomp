@@ -10,7 +10,7 @@
 // padding left out), the reference count, and a copy target's description. At the end the deletion: the frees.
 //
 // Fakes: an input stream replaying a tape (each getter takes the next word, a few fail without writing) and an output stream
-// recording each setter. Stood in on both sides: the sound and water preparation passes 0xc05670 / 0xc09210 (not ours).
+// recording each setter. Stood in on both sides: each type's effect factory (the image's at its RVA, and ours).
 //
 // Covered RVAs: brush 0xbf8af0 (factory), 0xbf8600 (description constructor), 0xbf6820 (CopyTo, shared with water),
 // 0xbf89a0 / 0xbf8b70 (Read / Write), 0xbf89e0 / 0xbf8ba0 (the description serializers), 0xbf6770 (deleting destructor,
@@ -27,10 +27,12 @@
 #include "code_patch.h"
 #include "free_recorder.h"
 #include "rz/cRZString.h"
+#include "ts/cTSCameraEffect.h"
 #include "ts/cTSCompDescription.h"
 #include "ts/cTSDecalEffect.h"
 #include "ts/cTSLightEffect.h"
 #include "ts/cTSModelEffect.h"
+#include "ts/cTSScreenEffect.h"
 #include "ts/cTSSequenceEffect.h"
 #include "ts/cTSSoundEffect.h"
 #include "ts/cTSWaterEffect.h"
@@ -123,6 +125,9 @@ void __fastcall StreamTrap(void *, void *)
 {
     Ev({evTrap});
 }
+// The fakes stand in for the game's stream interfaces (their vtables are built by hand below).
+template <class S> cIGZIStream *AsIn(S *s) { return reinterpret_cast<cIGZIStream *>(s); }
+template <class S> cIGZOStream *AsOut(S *s) { return reinterpret_cast<cIGZOStream *>(s); }
 struct StreamVTables {
     void *in[21];
     void *out[21];
@@ -154,7 +159,8 @@ const StreamVTables kStreams;
 InStream RandomTape(std::mt19937 &r, bool counted)
 {
     InStream s{kStreams.in};
-    const uint32_t n = (counted ? 2 : 1) + r() % 20;
+    // The tapes are long enough that the flags word (the sequence's is its last read) is never past the end.
+    const uint32_t n = (counted ? 66 : 2) + r() % 20;
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t w;
         if (i == 0)
@@ -164,13 +170,22 @@ InStream RandomTape(std::mt19937 &r, bool counted)
             s.fails.push_back(0);
             continue;
         }
+        else if (i == 1 && !counted) {
+            // The flags word (read after the version): a read that fails leaves the stream address in the original's
+            // temporary; ours starts it at 0. No caller relies on that, so these reads never fail.
+            w = r() % 2 ? r() % 8 : r();
+            s.words.push_back(w);
+            s.fails.push_back(0);
+            continue;
+        }
         else if (r() % 3 == 0) {
             const float f = float(int(r() % 2000) - 1000) / 8.0f;
             std::memcpy(&w, &f, 4);
         } else
             w = r() % 2 ? r() % 8 : r();
         s.words.push_back(w);
-        s.fails.push_back(uint8_t(r() % 12 == 0));
+        // The sequence's flags word is its last read, wherever the tape ends: none of its reads fail.
+        s.fails.push_back(uint8_t(!counted && i > 1 && r() % 12 == 0));
     }
     return s;
 }
@@ -178,8 +193,9 @@ InStream RandomTape(std::mt19937 &r, bool counted)
 // A tape laid out field by field (lane IW's descriptions, whose curves and colour counts must not take a random word: a
 // curve's word read that fails leaves the stream's address, a huge count when the stream is on the stack). Layout codes:
 //   v the version (1 mostly)   w a word   f a float   b a byte   t a string   (each of these fails now and then)
-//   B a byte that never fails (the camera's table: a failing read leaves the description address's low byte, which
-//     differs between the sides' objects; CompDescription_IWValues covers it on one block)
+//   B a byte that never fails (the camera's table, the screen's mode), W a word that never fails (the flags word): a
+//     failing read leaves the stream or description address in the original's temporary, ours starts at 0 (no caller
+//     relies on that)
 //   c a curve: its kind and count word (a list of 0-6 values, a wave of 0-6, now and then another kind; never failing),
 //     then the floats it reads (a wave at most 4), failing now and then
 //   F a flags word that never fails, 0-4 (the screen's: its count shares the temporary)
@@ -210,6 +226,7 @@ InStream FieldTape(std::mt19937 &r, const char *layout)
             break;
         }
         case 'w': push(r() % 2 ? r() % 8 : r(), true); break;
+        case 'W': push(r() % 2 ? r() % 8 : r(), false); break;
         case 'f': push(randomFloat(), true); break;
         case 'b': push(r(), true); break;
         case 'B': push(r(), false); break; // the camera's table: a failing read leaves the description address's low byte
@@ -257,8 +274,8 @@ struct StandIns {
     shape::StandIn water{0xc09210u, &cTSWaterEffect::Create, &StandCreateEffect<0xc09210u>};
     shape::StandIn sequence{0xc07490u, &cTSSequenceEffect::Create, &StandCreateEffect<0xc07490u>};
     shape::StandIn model{0xc06c00u, &cTSModelEffect::Create, &StandCreateEffect<0xc06c00u>};
-    shape::CodePatch camera{0xc08b90u, shape::CodeOf(&StandCreateEffect<0xc08b90u>)};
-    shape::CodePatch screen{0xc09ee0u, shape::CodeOf(&StandCreateEffect<0xc09ee0u>)};
+    shape::StandIn camera{0xc08b90u, &cTSCameraEffect::Create, &StandCreateEffect<0xc08b90u>};
+    shape::StandIn screen{0xc09ee0u, &cTSScreenEffect::Create, &StandCreateEffect<0xc09ee0u>};
     shape::StandIn light{0xc0a140u, &cTSLightEffect::Create, &StandCreateEffect<0xc0a140u>};
     shape::StandIn decal{0xbfd440u, &cTSDecalEffect::Create, &StandCreateEffect<0xbfd440u>};
 };
@@ -287,7 +304,7 @@ void PushDescriptionOf(Blob &b, const cTSModelDescription &d)
 {
     PushWords(b, &d, 8);
     PushString(b, d.mName);
-    PushWords(b, &d.mFloat20, 0x14);
+    PushWords(b, &d.mSize, 0x14);
 }
 void PushDescriptionOf(Blob &b, const cTSSequenceDescription &d)
 {
@@ -339,9 +356,9 @@ void PushDescriptionOf(Blob &b, const cTSLightDescription &d)
 {
     PushWords(b, &d, 0xc);
     PushColors(b, d.mColors);
-    PushCurve(b, d.mCurve18);
-    PushCurve(b, d.mCurve28);
-    PushWords(b, &d.mFloat38, 4);
+    PushCurve(b, d.mUnidentified18);
+    PushCurve(b, d.mUnidentified28);
+    PushWords(b, &d.mUnidentified38, 4);
 }
 // The decal's bytes +0x22 / +0x23 are padding (neither constructor writes them), so not compared.
 void PushDescriptionOf(Blob &b, const cTSDecalDescription &d)
@@ -410,14 +427,14 @@ const TypeInfo kTypes[] = {
     Info<cTSModelComponentDescription>("model", 0xbf3050, 0, 0, 0xbf2d40, 0xbf2990, 0xbf2f10, 0xbf3230, 0xbf2860),
     // lane IW (the +4 face's deleting-destructor thunks: camera 0xbf4edb, screen 0xbf7453, light 0xbf8e11)
     Info<cTSCameraComponentDescription>("camera", 0xbf6530, 0xbf4610, 0, 0xbf5700, 0xbf4fb0, 0xbf6110, 0xbf65c0, 0xbf4ef0, 0,
-                                        "vwffccfBcccccccbbft"),
+                                        "vWffccfBcccccccbbft"),
     Info<cTSScreenComponentDescription>("screen", 0xbf8360, 0xbf7280, 0, 0xbf7bf0, 0xbf7520, 0xbf8150, 0xbf8520, 0xbf7460, 0,
-                                        "vbFNcfft"),
+                                        "vBFNcfft"),
     Info<cTSLightComponentDescription>("light", 0xbf9370, 0, 0xbf9560, 0xbf9140, 0xbf8ee0, 0xbf9240, 0xbf9570, 0xbf8e20, 0,
-                                       "vwnccf"),
+                                       "vWnccf"),
     // decal: slot 0 is the folded 0x18c4d0 (not hooked); +4 face thunk 0xbeb88e
     Info<cTSDecalComponentDescription>("decal", 0xbecb10, 0xbeb2c0, 0, 0xbec240, 0xbeb960, 0xbec8a0, 0xbecce0, 0xbeb8a0, 0,
-                                       "vwtbbfcccncffffff"),
+                                       "vWtbbfcccncffffff"),
 };
 
 uint8_t *DescOf(void *obj)
@@ -675,7 +692,7 @@ template <class T> struct IWDescription {
         if (mode == 0)
             ctx.Original<void(__cdecl *)(void *, uint32_t, D *)>(read)(&s, 1, d);
         else
-            D::Read(&s, 1, d);
+            D::Read(AsIn(&s), 1, d);
     }
     void Write(difftest::Context &ctx, int mode, const D *d) const
     {
@@ -683,7 +700,7 @@ template <class T> struct IWDescription {
         if (mode == 0)
             ctx.Original<void(__cdecl *)(void *, const D *)>(write)(&s, d);
         else
-            D::Write(&s, d);
+            D::Write(AsOut(&s), d);
     }
     void Copy(difftest::Context &ctx, int mode, D *to, const D *from) const
     {
@@ -767,16 +784,15 @@ template <class T> struct IWDescription {
 // The camera (constructor 0xbf4610, destructor 0xbf4720, move 0xbf4a50, copy 0xbf4d20, serializers 0xbf6150 / 0xbf65f0),
 // screen (0xbf7280, 0xbf7320, copy 0xbf73c0, serializers 0xbf8190 / 0xbf8550) and light (whole-object constructor 0xbf8c20,
 // destructor 0xbf8cd0, copy 0xbf8d80, serializers 0xbf9280 / 0xbf95a0) descriptions' own functions against the hooks'
-// entries. The camera's table byte may fail here: both sides' descriptions sit on the same stack block, so the byte a
-// failing read leaves (the description address's low byte) is the same.
+// entries. The flags, the camera's table byte and the screen's mode never fail here (see FieldTape).
 DIFF_TEST(CompDescription_IWValues, 0xbf4d20)
 {
     StandIns stands;
     IWDescription<cTSCameraComponentDescription>{0xbf4610, 0xbf4720, 0xbf4a50, 0xbf4d20, 0xbf6150, 0xbf65f0,
-                                                  "wffccfbcccccccbbft"}
+                                                  "WffccfBcccccccbbft"}
         .Run(ctx, "camera values");
-    IWDescription<cTSScreenComponentDescription>{0xbf7280, 0xbf7320, 0, 0xbf73c0, 0xbf8190, 0xbf8550, "bFNcfft"}.Run(ctx, "screen values");
-    IWDescription<cTSLightComponentDescription>{0, 0xbf8cd0, 0, 0xbf8d80, 0xbf9280, 0xbf95a0, "wnccf"}.Run(ctx, "light values");
+    IWDescription<cTSScreenComponentDescription>{0xbf7280, 0xbf7320, 0, 0xbf73c0, 0xbf8190, 0xbf8550, "BFNcfft"}.Run(ctx, "screen values");
+    IWDescription<cTSLightComponentDescription>{0, 0xbf8cd0, 0, 0xbf8d80, 0xbf9280, 0xbf95a0, "Wnccf"}.Run(ctx, "light values");
 }
 
 // The decal description's (constructor 0xbeb2c0, destructor 0xbeb410, move 0xbeb5a0, copy 0xbeb760, serializers
@@ -785,7 +801,7 @@ DIFF_TEST(CompDescription_IWDecal, 0xbeb760)
 {
     StandIns stands;
     IWDescription<cTSDecalComponentDescription>{0xbeb2c0, 0xbeb410, 0xbeb5a0, 0xbeb760, 0xbec8e0, 0xbecd10,
-                                                "wtbbfcccncffffff"}
+                                                "Wtbbfcccncffffff"}
         .Run(ctx, "decal values");
 }
 

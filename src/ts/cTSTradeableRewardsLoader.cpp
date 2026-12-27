@@ -1,10 +1,10 @@
 // cTSTradeableRewardsLoader and the service's ParseRewards (lane LI). See the header.
 #include "ts/cTSTradeableRewardsLoader.h"
 
-#include "game/vtable.h"
+#include "gz/cGZExpatXmlParser.h" // the framework parser class (kClassId)
 #include "gz/cIGZCOM.h"
 #include "misc/HexParse.h"    // ParseHex32
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZIniFile.h"    // cRZIniStringHelpers::SplitOff
 #include "rz/cRZString.h"
 
@@ -12,12 +12,6 @@
 #include <cstring>
 
 namespace {
-
-// The framework's expat parser object (class 0x6b6b01d1, iid 0x6b6b01cd) and the slots ParseRewards calls on it.
-constexpr uint32_t kParserClass = 0x6b6b01d1;
-constexpr uint32_t kParserIid = 0x6b6b01cd;
-constexpr unsigned kSlotParse = 3;      // (bytes, size, 1: the last chunk)
-constexpr unsigned kSlotSetHandler = 8; // (cIGZExpatContentHandler *)
 
 // The element and attribute names (the original reads them through pointer cells 0x108a6fc..0x108a730).
 constexpr const char kTradeableRewards[] = "TradeableRewards";
@@ -68,14 +62,16 @@ void ParseFourParts(const char *text, uint32_t (&parts)[4])
 bool cTSTradeableRewardsService::ParseRewards(const char *bytes, uint32_t size)
 {
     if (!bytes || !size) return false;
-    cRZAutoRefCount<cIGZUnknown> parser;
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-    if (!static_cast<uint8_t>(com->GetClassObject(kParserClass, kParserIid, parser.AsPPVoid()))) return false;
+    cRZAutoRefCount<cIGZExpatXmlParser> parser;
+    cIGZCOM *const com = GZCOM();
+    if (!static_cast<uint8_t>(com->GetClassObject(cGZExpatXmlParser::kClassId, cIGZExpatXmlParser::kIid,
+                                                  parser.AsPPVoid())))
+        return false;
     auto *const loader = new cTSTradeableRewardsLoader;
     loader->AddRef();
     loader->mService = this;
-    VirtualCall<void(__thiscall *)(void *, cIGZExpatContentHandler *), kSlotSetHandler>(parser.Get(), loader);
-    VirtualCall<bool(__thiscall *)(void *, const char *, uint32_t, uint32_t), kSlotParse>(parser.Get(), bytes, size, 1);
+    parser->SetContentHandler(loader);
+    parser->Parse(bytes, size, true);
     loader->Release();
     return true;
 }

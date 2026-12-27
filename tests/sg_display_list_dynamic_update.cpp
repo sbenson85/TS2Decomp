@@ -17,11 +17,11 @@
 //       a third of the seeds on a small grid with repeated start elements, so that scores tie (the first best wins).
 //       Noted after each call: the list and the sentinel's value storage; at the end the heap.
 //   SG_DynamicHelperCollect  the helper's Collect 0x372480 (CollectWindows 0x3702c0, Add 0x370430, Window 0x370cd0,
-//       Record 0x375a20, the callback 0x370e40, WindowScreenRect 0x372600, WindowId 0x3726f0, WindowOpaque 0x3738b0 and
+//       Record 0x375a20, the callback 0x370e40, WindowScreenRect 0x372600, WindowStyle 0x3726f0, WindowOpaque 0x3738b0 and
 //       the window property read 0x372670, ours and verified, inside it) on a tree of fake windows over several frames
 //       (the helper's FrameStep / Reset, ours, between): rectangles, parent offsets, ids (some shared), flags (any
 //       byte answered for a set one), fill colours, the property 0x300d422 (present, absent, failed with a variant
-//       left), walks that refuse now and then; mFlagC (renderOpaqueUI) and mDebug any byte. Noted after each call: the
+//       left), walks that refuse now and then; mRenderOpaqueUI (renderOpaqueUI) and mDebug any byte. Noted after each call: the
 //       answer, the helper's words, its rectangles, both maps (entries in order; the value's pad bytes masked: the game
 //       stores stack bytes there), the fakes' calls; at the end the fakes' counts and the heap.
 //   SG_DynamicUpdateDirtyRects  UpdateDirtyRects 0x3706a0 (hooked; through its adapter) on a strategy-shaped block
@@ -283,7 +283,7 @@ float MatrixValue(std::mt19937 &rng) { return static_cast<float>(static_cast<int
 
 void RandomPlacement(std::mt19937 &rng, AffineTransform3 &p)
 {
-    p.mUnknown0 = rng() % 4 == 0 ? rng() : rng() & 0x1f;
+    p.mFlags = rng() % 4 == 0 ? rng() : rng() & 0x1f;
     for (float &m : p.mMatrix) m = MatrixValue(rng);
     for (float &o : p.mOffset) o = static_cast<float>(rng() % 100) - 20.0f;
 }
@@ -333,7 +333,7 @@ void MakeItems(std::mt19937 &rng, uint32_t pool)
         if (rng() % 5 == 0) flags |= rng() & 0xfa;      // other bits
         item->mSubKey = (rng() % 3 == 0 ? rng() & 0xffff : rng() % kSubsets) | (flags << 16) | (rng() & 0xff000000u);
         item->mGeometry = &gs.geoms[rng() % kGeoms];
-        item->mRecord = gs.records[rng() % kNodeRecords];
+        item->mRecord = reinterpret_cast<nGZSceneGraph::NodeRecord *>(gs.records[rng() % kNodeRecords]);
         item->mPlacement = &gs.placements[rng() % kPlacements];
         const uint32_t s = rng() % 4;
         item->mState[2] = s == 0 ? rng() : s == 1 ? (rng() % 2 ? 2u : 4u) : rng() & ~6u;
@@ -731,8 +731,9 @@ void NoteMap(Log &log, const DynamicStrategyHelper::Map &map)
     log.push_back(static_cast<uint32_t>(map.bucket_count()));
     for (const auto &e : map) {
         log.push_back(e.first);
-        log.insert(log.end(), e.second.w, e.second.w + 5);
-        log.push_back(e.second.w[5] & 0xffffu); // the pad bytes: the game's stack
+        const auto raw = std::bit_cast<std::array<uint32_t, 6>>(e.second);
+        log.insert(log.end(), raw.begin(), raw.begin() + 5);
+        log.push_back(raw[5] & 0xffffu); // the pad bytes: the game's stack
     }
 }
 
@@ -741,8 +742,8 @@ void NoteHelper(Log &log, const DynamicStrategyHelper &h)
     log.push_back(0x4e1);
     NoteWords16(log, h.mItems);
     for (uint32_t at : {0xcu, 0x18u, 0x1cu, 0x20u, 0x24u}) log.push_back(W(&h, at));
-    NoteMap(log, *h.mMap10);
-    NoteMap(log, *h.mMap14);
+    NoteMap(log, *h.mLastWindows);
+    NoteMap(log, *h.mWindows);
 }
 
 void NoteWindowCounts(Log &log)
@@ -790,7 +791,7 @@ Log HelperSide(difftest::Context &ctx, uint32_t seed, bool original)
     helper->FrameStep(frame);
     const uint32_t calls = 1 + rng() % 6;
     for (uint32_t c = 0; c < calls; ++c) {
-        helper->mFlagC = FlagByte(rng);
+        helper->mRenderOpaqueUI = FlagByte(rng);
         helper->mDebug = FlagByte(rng);
         void *answer;
         if (original) answer = ctx.Original<CollectFn>(0x372480)(helper);
@@ -1027,7 +1028,7 @@ DIFF_TEST(SG_DynamicAddRect, 0x370470)
 }
 
 // Verifies: the helper's Collect 0x372480, CollectWindows 0x3702c0, Add 0x370430, Window 0x370cd0, Record 0x375a20,
-// WindowCallback 0x370e40, WindowScreenRect 0x372600, WindowId 0x3726f0, WindowOpaque 0x3738b0.
+// WindowCallback 0x370e40, WindowScreenRect 0x372600, WindowStyle 0x3726f0, WindowOpaque 0x3738b0.
 DIFF_TEST(SG_DynamicHelperCollect, 0x372480)
 {
     heappoison::Scope poison(ctx, kPoison);

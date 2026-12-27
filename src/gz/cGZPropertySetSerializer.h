@@ -15,7 +15,7 @@ using cGZPropertySetUint32 = cGZPropertySetT<cKeyUint32Traits>;
 // this instantiation is /O2 code in the 0x551000-0x557400 module (cTSWantTreeManager's translation unit); the
 // uint32 instantiation (0x236be6-0x2429xx, /O1) has the same shapes and is listed in the handoff.
 // cIGZPropertySetSerializer: 0 QI, 1 AddRef, 2 Release, 3 bool Read(cIGZIStream*, set*), 4 bool Write(cIGZOStream*,
-// set*, bool binary) (ret 0xc everywhere; the delegates ignore the flag), 5 DeletingDestructor(flags).
+// set*, uint8_t binary) (ret 0xc everywhere; the delegates ignore the flag), 5 DeletingDestructor(flags).
 //
 // Record formats (string keys; checked against N001_Neighborhood.package: 269 XML 0xebfee33f records, one binary
 // 0xebfee342 record, 1851 binary BINX records):
@@ -32,8 +32,6 @@ constexpr uint32_t kBinaryMagic = 0xcbe750e0;
 constexpr uint32_t kOtherMagic = 0x2bea4862;          // accepted by the dispatcher; the string BinaryT rejects it
 constexpr uint16_t kBinaryVersionWritten = 2;
 constexpr uint32_t kSeekableStreamIid = 0xe56b8f03;   // stream QI in the dispatcher and after writing
-constexpr uint32_t kXmlParserClass = 0x6b6b01d1;      // framework class / iid of the expat parser object
-constexpr uint32_t kXmlParserIid = 0x6b6b01cd;
 constexpr uint32_t kXmlWriterClass = 0xed50b6ac;      // framework class of the XML writer; QI 0x8c0f3d0d
 constexpr uint32_t kXmlWriterIid = 0x8c0f3d0d;
 } // namespace gzpropser
@@ -68,8 +66,8 @@ public:
     bool ReadWith(void *stream, cGZPropertySetString *set, uint8_t binary);
 
     // +0x00 the vtable pointer
-    void *mXml = nullptr;    // +0x04 cGZPropertySetSerializerXmlString*, counted, created on first XML use
-    void *mBinary = nullptr; // +0x08 cGZPropertySetSerializerBinaryString*, counted
+    cIGZPropertySetSerializerString *mXml = nullptr;    // +0x04 a cGZPropertySetSerializerXmlString, counted, made on first use
+    cIGZPropertySetSerializerString *mBinary = nullptr; // +0x08 a cGZPropertySetSerializerBinaryString, counted
     uint32_t mRefCount = 0;  // +0x0c
 };
 static_assert(sizeof(cGZPropertySetSerializerString) == 0x10);
@@ -142,10 +140,10 @@ template <> struct cGZPropertySetSerializerTraits<cKeyStringTraits> {
     static constexpr uint32_t kBinaryVTable = 0xdd4418;
     static constexpr uint32_t kXmlVTable = 0xdd4320;
     static constexpr uint32_t kXmlHandlerVTable = 0xdd433c;
-    static constexpr uint32_t kRootNameCell = 0x1015de0;    // const char * "cGZPropertySetString"
-    static constexpr uint32_t kKeyAttributeCell = 0x1015dd4; // "key"
-    static constexpr uint32_t kTypeAttributeCell = 0x1015dd8; // "type"
-    static constexpr uint32_t kElementNameCell = 0x1015ddc;  // "Element"
+    static constexpr const char *kRootName = "cGZPropertySetString";
+    static constexpr const char *kKeyAttribute = "key";
+    static constexpr const char *kTypeAttribute = "type";
+    static constexpr const char *kElementName = "Element";
 };
 
 template <> struct cGZPropertySetSerializerTraits<cKeyUint32Traits> {
@@ -155,10 +153,10 @@ template <> struct cGZPropertySetSerializerTraits<cKeyUint32Traits> {
     static constexpr uint32_t kBinaryVTable = 0xdac8f0;
     static constexpr uint32_t kXmlVTable = 0xdadc40;
     static constexpr uint32_t kXmlHandlerVTable = 0xdadc5c;
-    static constexpr uint32_t kRootNameCell = 0xff6cc0;
-    static constexpr uint32_t kKeyAttributeCell = 0xff6cb4;
-    static constexpr uint32_t kTypeAttributeCell = 0xff6cb8;
-    static constexpr uint32_t kElementNameCell = 0xff6cbc;
+    static constexpr const char *kRootName = "cGZPropertySetUint32";
+    static constexpr const char *kKeyAttribute = "key";
+    static constexpr const char *kTypeAttribute = "type";
+    static constexpr const char *kElementName = "Element";
 };
 
 // cGZPropertySetSerializerBinaryT<Traits>, 0xc bytes: vtable, refcount, last version read.
@@ -236,12 +234,6 @@ using cGZPropertySetSerializerBinaryUint32Adapters = cGZPropertySetSerializerBin
 // 3 inside a StringSet <Element>); EndElement converts mText by mValueType and sets it under mKey on mTarget.
 // Implementation: src/gz/cGZPropertySetSerializerXml.cpp (lane DV; Write 0x556a30 lane DY).
 namespace gzxml {
-constexpr uint32_t kRootNameCell = 0x1015de0;   // const char * "cGZPropertySetString"
-constexpr uint32_t kKeyAttributeCell = 0x1015dd4; // const char * "key"
-constexpr uint32_t kTypeAttributeCell = 0x1015dd8; // const char * "type"
-constexpr uint32_t kElementNameCell = 0x1015ddc;  // const char * "Element" (a StringSet's member)
-constexpr uint32_t kTrueText = 0xda2d44;           // "true"
-constexpr uint32_t kSint32Format = 0xd9b648;       // sscanf format of an AnySint32's text
 constexpr uint32_t kHandlerIid = 0x4b6b9c9b;       // cIGZExpatContentHandler: QI answers the +4 face
 } // namespace gzxml
 
@@ -265,8 +257,8 @@ enum class XmlReadState : uint32_t {
 // dispatchers' ReadWith / Write (ours: `new`), the constructors 0x551a60 (called by the game's 0xcb1cf0 and 0xcb28b0) and
 // 0x241ea6 (hooked to our construction), and the want-tree loader's derived class (cTSWantTreeLoader::vf3 0x553210, 0x64 bytes,
 // vtables 0xdd4370 / 0xdd438c, string keys), whose base part the game builds inline: those objects keep the game's vtables
-// and reach our code through the slot adapters only. The cRZStrings are still hook-shaped (Construct / Destruct), so they sit
-// in anonymous unions, built and destroyed by hand as the original's inlined code does.
+// vtables and reach our code through the slot adapters only. mKey and mText are plain cRZString members constructed and
+// destroyed in declaration order (matching the original's inlined code).
 template <class Traits>
 class cGZPropertySetSerializerXmlT : public cIGZPropertySetSerializerT<typename cGZPropertySetSerializerTraits<Traits>::Set>,
                                      public cIGZExpatContentHandler {
@@ -302,19 +294,18 @@ public:
 
     // string 0x556540 / uint32 0x24287e (ret 8): a key from a cIGZString's text (string: its characters; uint32: its number);
     // returns 1.
-    bool KeyFromString(void *text, void *key);
+    bool KeyFromString(cIGZString *text, Key *key);
     // uint32 0x24204a (ret 8; inline in the string one): the root element's name assigned to text (0x1adad0,
-    // assign(const char *)); the second argument is
-    // not read.
-    void AssignRootName(cRZString *text, const void *unused);
+    // assign(const char *)).
+    void AssignRootName(cRZString *text);
     // uint32 0x242482 (ret 8; inline in the string one): the key as the key attribute's text; returns 1.
     bool KeyToText(const Key *key, cRZString *text);
 
     // +0x00 the serializer vtable, +0x04 the handler vtable
     uint32_t mRefCount = 0;                         // +0x08
     XmlReadState mState = XmlReadState::kOutside;   // +0x0c
-    union { cRZString mKey; };                      // +0x10 current property's key attribute
-    union { cRZString mText; };                     // +0x30 accumulated character data
+    cRZString mKey;                                 // +0x10 current property's key attribute
+    cRZString mText;                                // +0x30 accumulated character data
     uint32_t mValueType = 0;                        // +0x50 current property's type attribute (a cIGZAny type id)
     void *mStringSet = nullptr;                     // +0x54 the AnyStringSet (the set's stored clone) being filled
     Set *mTarget = nullptr;                         // +0x58 set being read (stored by Read)
@@ -323,7 +314,7 @@ using cGZPropertySetSerializerXmlString = cGZPropertySetSerializerXmlT<cKeyStrin
 using cGZPropertySetSerializerXmlUint32 = cGZPropertySetSerializerXmlT<cKeyUint32Traits>;
 extern template class cGZPropertySetSerializerXmlT<cKeyStringTraits>;
 extern template class cGZPropertySetSerializerXmlT<cKeyUint32Traits>;
-static_assert(sizeof(cGZPropertySetSerializerXmlString) == 0x5c);
+static_assert(sizeof(cGZPropertySetSerializerXmlString) == cGZPropertySetSerializerXmlString::kSize);
 static_assert(offsetof(cGZPropertySetSerializerXmlString, mRefCount) == 8);
 static_assert(offsetof(cGZPropertySetSerializerXmlString, mKey) == 0x10);
 static_assert(offsetof(cGZPropertySetSerializerXmlString, mText) == 0x30);

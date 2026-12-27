@@ -26,7 +26,8 @@ const HookSpec kHooks[] = {
     {"WorldUtils_QuadrantOffset", 0x7dd5b0, 32, 0xf767feda, reinterpret_cast<void *>(&worldmath::QuadrantOffset)},
     {"FUN_a07dd660", 0x7dd660, 32, 0x7417db6c, reinterpret_cast<void *>(&worldmath::TileCentreOnGround)},
     {"FUN_a07dd690", 0x7dd690, 32, 0x88953c83, reinterpret_cast<void *>(&worldmath::PositionToTileCentre)},
-    {"WorldUtils_PositionToTileQuadrant", 0x7dd6c0, 32, 0x05c8cbc1, reinterpret_cast<void *>(&worldmath::PositionToTileQuadrant)},
+    {"WorldUtils_PositionToTileQuadrant", 0x7dd6c0, 32, 0x05c8cbc1,
+     reinterpret_cast<void *>(&worldmath::PositionToTileQuadrant)},
     {"FUN_a07dd800", 0x7dd800, 32, 0xc7ee210a, reinterpret_cast<void *>(&worldmath::IsCornerQuadrant)},
     {"FUN_a07dd840", 0x7dd840, 31, 0xef168180, reinterpret_cast<void *>(&worldmath::IsSideQuadrant)},
     {"FUN_a07dd870", 0x7dd870, 32, 0x8baa1ddd, reinterpret_cast<void *>(&worldmath::RoundPositionDown)},
@@ -43,6 +44,13 @@ const HookSpec kHooks[] = {
     {"FUN_a07dddf0", 0x7dddf0, 32, 0x167b6cf8, reinterpret_cast<void *>(&worldmath::RoundPositionToTileB)},
     {"FUN_a07dde50", 0x7dde50, 32, 0x5a6f79cb, reinterpret_cast<void *>(&worldmath::TileToFloats)},
     {"FUN_a07dde80", 0x7dde80, 32, 0x85944d4a, MemberAddress(&worldmath::KindedTile::Set)},
+    {"FUN_a07dede0", 0x7dede0, 32, 0x5d8fa21b, MemberAddress(&worldmath::KindedTile::Edge)},
+    {"FUN_a07de310", 0x7de310, 7, 0xe349c8ea, MemberAddress(&worldmath::KindedTile::AtEnd)},
+    {"FUN_a07ddea0", 0x7ddea0, 5, 0x8916d690, MemberAddress(&worldmath::KindedTile::Advance)},
+    {"WorldMath_HeightAtPosition", 0x7e0fd0, 32, 0x12b84466, reinterpret_cast<void *>(&worldmath::HeightAtPosition)},
+    {"WorldMath_Cross2D", 0x7f1ec0, 21, 0x3783353a, reinterpret_cast<void *>(&worldmath::Cross2D)},
+    {"WorldMath_SegmentCrossesPath", 0x7f2510, 32, 0xfe7939ab,
+     reinterpret_cast<void *>(&worldmath::SegmentCrossesPath)},
 };
 REGISTER_HOOKS(kHooks);
 

@@ -56,12 +56,12 @@ uint8_t __fastcall FamSetFamilyId(Family *f, void *, uint32_t id)
 uint8_t __fastcall FamGetFlag79(Family *f, void *)
 {
     Ev({evFamSlot, 22});
-    return f->mFlag79;
+    return f->mFriendsStale;
 }
 void __fastcall FamSetFlag79(Family *f, void *, uint32_t value)
 {
     Ev({evFamSlot, 23, value});
-    f->mFlag79 = uint8_t(value);
+    f->mFriendsStale = uint8_t(value);
 }
 uint32_t *__fastcall FamGetMemberIdSlot(Family *f, void *, int32_t index)
 {

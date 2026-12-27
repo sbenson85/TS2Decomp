@@ -91,9 +91,10 @@ const nTSWorld::WorldPoint *__fastcall VertexPosition(FakeVertex *self, void *)
     L(0x5005), L(self->id);
     return &self->p;
 }
+const cImposterSliceRecord *gRecord; // the record under test: its column count when a wall is marked
 void __fastcall WallSetMarked(FakeWall *self, void *, bool marked)
 {
-    L(0x5), L(self->id), L(marked);
+    L(0x5), L(self->id), L(marked), L(gRecord ? uint32_t(gRecord->mColumns) : 0xdeadu);
     self->marked = marked;
 }
 FakeWall *__fastcall WallPrevious(FakeWall *self, void *)
@@ -218,6 +219,10 @@ template <class Run> void BothPrecisions(uint32_t cases, Run &&run)
 }
 
 template <class Fn, class M> Fn Ours(M member) { return reinterpret_cast<Fn>(MemberAddress(member)); }
+
+// The normal (0x3f69e0) takes the double sine of the widened angle and rounds it. A search of every 7th float in
+// [2^-31, 2^31) (lane 261111v, about 75 million angles) found none where this toolchain's float sine (sinf) differs from
+// that, so a float-sine variant cannot be told apart here.
 
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
@@ -386,6 +391,7 @@ DIFF_TEST(ImposterRecords_Walls, 0x3f6730)
             void *gate = r() % 12 ? &g.gate : nullptr;
             cImposterSliceRecord rec;
             FillRecord(r, rec, r() % 3 == 0);
+            gRecord = &rec;
             switch (op) {
             case 0: {
                 alignas(4) uint8_t raw[0x18];
@@ -408,6 +414,7 @@ DIFF_TEST(ImposterRecords_Walls, 0x3f6730)
                 break;
             }
             }
+            gRecord = nullptr;
             L(0xe0d), L(uint8_t(result)), LogRecord(rec), LogGraph(g);
             logs[side] = gLog;
             if (side == 0) {

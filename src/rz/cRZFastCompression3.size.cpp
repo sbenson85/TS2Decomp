@@ -1,12 +1,14 @@
 #include "rz/cRZFastCompression3.h"
 
-#include "game/game.h"
 #include "rz/RefPack.h"
 #include "rz/cRZString.h"
 
 #include <windows.h>
 
 #include <new>
+
+// Our vtable under a C name (cRZFastCompression3::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZFastCompression3_vftable=??_7cRZFastCompression3@@6B@")
 
 namespace {
 
@@ -53,18 +55,15 @@ bool ReadPrefix(const void *src, uint32_t &result)
     }
 }
 
-template <typename Fn> Fn Slot(const void *object, int slot)
-{
-    return (*reinterpret_cast<Fn *const *>(object))[slot];
-}
-
 } // namespace
+
+cIGZCompressor *__cdecl cRZFastCompression3::Create() { return new cRZFastCompression3; }
 
 bool cRZFastCompression3::QueryInterface(uint32_t riid, void **ppvObj)
 {
     if (riid != kGZIID_cIGZUnknown && riid != kGZIID_cIGZCompressor) return false;
     *ppvObj = this;
-    Slot<uint32_t(__thiscall *)(void *)>(this, 1)(this); // AddRef
+    AddRef();
     return true;
 }
 
@@ -77,7 +76,7 @@ uint32_t cRZFastCompression3::AddRef()
 uint32_t cRZFastCompression3::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    Slot<void *(__thiscall *)(void *, uint32_t)>(this, 9)(this, 1); // deleting destructor
+    delete this;
     return 0;
 }
 
@@ -106,8 +105,8 @@ bool cRZFastCompression3::DecompressData(const void *src, uint32_t srcLength, vo
     if (result < 0) return false;
     *dstLength = static_cast<uint32_t>(result);
     if (result != 0) return true;
-    // Empty output: fine only if the header says the data really is empty (slot 7, through the vtable).
-    return Slot<uint32_t(__thiscall *)(void *, const void *)>(this, 7)(this, src) == 0;
+    // Empty output: fine only if the header says the data really is empty (a virtual call, as the game's).
+    return GetLengthOfDecompressedData(src) == 0;
 }
 
 uint32_t cRZFastCompression3::GetMaxLengthRequiredForCompressedData(uint32_t length)
@@ -129,72 +128,60 @@ uint32_t cRZFastCompression3::GetLengthOfDecompressedData(const void *src)
 
 void cRZFastCompression3::GetCompressionVersionString(cIGZString &out)
 {
-    cRZString version{};
-    version.mVTable = cRZString::VTable();
-    version.mString = "0.90";
-    out.Copy(*version.AsInterface());
+    cRZString version("0.90");
+    out.Copy(version);
 }
 
 // 0x9cc320 (thiscall, 2 stack arguments): whether a buffer plausibly holds a compressed block. At least 7 bytes, a
-// RefPack header after the 4-byte length prefix, and both lengths (slots 6 and 7, asked of the buffer in that order)
-// at most 16 MB.
+// RefPack header after the 4-byte length prefix, and both lengths (slots 6 and 7, virtual calls asked of the buffer in
+// that order) at most 16 MB.
 bool cRZFastCompression3::HasValidHeader(const void *src, uint32_t size)
 {
     constexpr uint32_t kMaxLength = 0x1000000;
     if (size < 7) return false;
     if (RefPack::RecognizeHeader(static_cast<const uint8_t *>(src) + 4) == 0) return false;
-    uint32_t compressed = Slot<uint32_t(__thiscall *)(void *, const void *)>(this, 6)(this, src);
-    uint32_t decompressed = Slot<uint32_t(__thiscall *)(void *, const void *)>(this, 7)(this, src);
+    uint32_t compressed = GetLengthOfCompressedData(src);
+    uint32_t decompressed = GetLengthOfDecompressedData(src);
     return compressed <= kMaxLength && decompressed <= kMaxLength;
 }
 
-void cRZFastCompression3::Destruct()
-{
-    mVTable = VTable();
-}
+// The game's RVAs (the header): each runs the member qualified.
+using A = cRZFastCompression3Adapters;
 
-cRZFastCompression3 *cRZFastCompression3::DeletingDestructor(uint32_t flags)
+bool __fastcall A::QueryInterface(Self *self, void *, uint32_t riid, void **ppvObj)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
+    [[msvc::forceinline_calls]] return self->Self::QueryInterface(riid, ppvObj);
 }
-
-// Our vtable's slots (rzface::cRZFastCompression3, the header): each runs the member of the same name.
-namespace rzface {
-
-namespace {
-::cRZFastCompression3 *Self(cRZFastCompression3 *face) { return reinterpret_cast<::cRZFastCompression3 *>(face); }
-} // namespace
-
-bool cRZFastCompression3::QueryInterface(uint32_t riid, void **ppvObj)
+uint32_t __fastcall A::Release(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Release(); }
+bool __fastcall A::CompressData(Self *self, void *, const void *src, uint32_t srcLength, void *dst, uint32_t *dstLength)
 {
-    [[msvc::forceinline_calls]] return Self(this)->QueryInterface(riid, ppvObj);
+    [[msvc::forceinline_calls]] return self->Self::CompressData(src, srcLength, dst, dstLength);
 }
-uint32_t cRZFastCompression3::AddRef() { return Self(this)->AddRef(); }
-uint32_t cRZFastCompression3::Release() { [[msvc::forceinline_calls]] return Self(this)->Release(); }
-bool cRZFastCompression3::CompressData(const void *src, uint32_t srcLength, void *dst, uint32_t *dstLength)
+bool __fastcall A::DecompressData(Self *self, void *, const void *src, uint32_t srcLength, void *dst, uint32_t dstCapacity,
+                                  uint32_t *dstLength)
 {
-    [[msvc::forceinline_calls]] return Self(this)->CompressData(src, srcLength, dst, dstLength);
+    [[msvc::forceinline_calls]] return self->Self::DecompressData(src, srcLength, dst, dstCapacity, dstLength);
 }
-bool cRZFastCompression3::DecompressData(const void *src, uint32_t srcLength, void *dst, uint32_t dstCapacity,
-                                         uint32_t *dstLength)
+uint32_t __fastcall A::GetMaxLengthRequiredForCompressedData(Self *self, void *, uint32_t length)
 {
-    [[msvc::forceinline_calls]] return Self(this)->DecompressData(src, srcLength, dst, dstCapacity, dstLength);
+    [[msvc::forceinline_calls]] return self->Self::GetMaxLengthRequiredForCompressedData(length);
 }
-uint32_t cRZFastCompression3::GetMaxLengthRequiredForCompressedData(uint32_t length)
+uint32_t __fastcall A::GetLengthOfCompressedData(Self *self, void *, const void *src)
 {
-    return Self(this)->GetMaxLengthRequiredForCompressedData(length);
+    [[msvc::forceinline_calls]] return self->Self::GetLengthOfCompressedData(src);
 }
-uint32_t cRZFastCompression3::GetLengthOfCompressedData(const void *src) { return Self(this)->GetLengthOfCompressedData(src); }
-uint32_t cRZFastCompression3::GetLengthOfDecompressedData(const void *src)
+uint32_t __fastcall A::GetLengthOfDecompressedData(Self *self, void *, const void *src)
 {
-    return Self(this)->GetLengthOfDecompressedData(src);
+    [[msvc::forceinline_calls]] return self->Self::GetLengthOfDecompressedData(src);
 }
-void cRZFastCompression3::GetCompressionVersionString(cIGZString &out)
+void __fastcall A::GetCompressionVersionString(Self *self, void *, cIGZString &out)
 {
-    [[msvc::forceinline_calls]] Self(this)->GetCompressionVersionString(out);
+    [[msvc::forceinline_calls]] self->Self::GetCompressionVersionString(out);
 }
-void *cRZFastCompression3::DeletingDestructor(uint32_t flags) { [[msvc::forceinline_calls]] return Self(this)->DeletingDestructor(flags); }
-
-} // namespace rzface
+void __fastcall A::Destructor(Self *self) { self->Self::~Self(); }
+A::Self *__fastcall A::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->Self::~Self();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}

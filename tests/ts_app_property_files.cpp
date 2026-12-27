@@ -8,7 +8,7 @@
 //
 // Each side builds its own object with its own constructor (the original's 0xcb0890 or ours). Real on both sides: the
 // property sets (ours: the service's set, the targets; the original's inline-built locals run the game's set code), the
-// saved-key text files (sandbox files read through cRZTextFile: InstallWideFunctions), the string helpers, the
+// saved-key text files (sandbox files read through cRZTextFile: ScopedWideFileFunctions), the string helpers, the
 // allocator service (svcfx::AllocatorScope). Recording fakes, the same on both sides: the framework (0x10c9378: slot 5
 // GetSystemService, slot 21 CommandLine) and its command line (slots 8 / 9), the application's option store (the
 // forwarders' cache 0x10cc040: slots 4 / 5), and stand-ins over both sides' PathExists (0x1c1242), DirectoryExists
@@ -17,7 +17,7 @@
 // the XML files are scripts of (key, uint32) properties a fake Read sets on the set it is given, and Write logs the set.
 // Compared: the call log, results (al), the object's flags, saved-key names, service, refcount and paths, and the sets.
 #include "difftest.h"
-#include "app_debugger_fakes.h" // adt::InstallWideFunctions
+#include "app_debugger_fakes.h"
 #include "code_patch.h"
 #include "free_recorder.h"
 #include "ts_services_fixture.h"
@@ -299,6 +299,7 @@ struct World {
     difftest::Context &ctx;
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
+    testhelp::ScopedWideFileFunctions wideFiles;
     shape::StandIn pathExists, directoryExists, inConstruct, inDestruct, outConstruct, outDestruct;
     shape::CodePatch readImage, readOurs, writeImage, writeOurs;
     std::unique_ptr<shape::StandIn> attributes;
@@ -307,11 +308,10 @@ struct World {
         : ctx(c),
           pathExists(0x1c1242, &cRZFile::PathExists, &FakePathExists),
           directoryExists(0x1c4f94, &as2::DirectoryExists, &FakeDirectoryExists),
-          inConstruct(0x1b4cdc, static_cast<cRZIFStream *(cRZIFStream::*)(const cIGZString &, uint8_t, uint32_t)>(&cRZIFStream::Construct),
-                      &FakeInConstruct),
-          inDestruct(0x1b528c, &cRZIFStream::Destruct, &FakeInDestruct),
-          outConstruct(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &FakeOutConstruct),
-          outDestruct(0x1b52d8, &cRZOFStream::Destruct, &FakeOutDestruct),
+          inConstruct(0x1b4cdc, const_cast<uint8_t *>(&cRZIFStream_Constructor), &FakeInConstruct),
+          inDestruct(0x1b528c, const_cast<uint8_t *>(&cRZIFStream_Destructor), &FakeInDestruct),
+          outConstruct(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &FakeOutConstruct),
+          outDestruct(0x1b52d8, const_cast<uint8_t *>(&cRZOFStream_Destructor), &FakeOutDestruct),
           readImage(kOriginalXmlRead, reinterpret_cast<const void *>(&FakeRead)),
           readOurs(shape::VirtualMemberCode(&cGZPropertySetSerializerXmlString::Read, OurSerializerVTable()),
                    reinterpret_cast<const void *>(&FakeRead)),
@@ -320,7 +320,6 @@ struct World {
                     reinterpret_cast<const void *>(&FakeWrite))
     {
         if (standInAttributes) attributes = std::make_unique<shape::StandIn>(kAttributes, &PathAttributesMatch, &FakeAttributes);
-        adt::InstallWideFunctions(c);
         gFrameworkVt[5] = reinterpret_cast<void *>(&FwGetSystemService);
         gFrameworkVt[21] = reinterpret_cast<void *>(&FwCommandLine);
         gCommandLineVt[8] = reinterpret_cast<void *>(&CmdSwitchValue);

@@ -2,6 +2,7 @@
 // Initialize (see gz_com_support.h). Initialize runs against scripted import fakes. Side 0 is built by the original
 // constructors (the game's vtable), side 1 by ours (our vtable); slots go through each side's vtable.
 #include "free_recorder.h"
+#include "vt_pairs.h"
 #include "gz_com_support.h"
 
 namespace {
@@ -27,7 +28,7 @@ std::string DescribeLib(const cGZCOMLibrary *lib, int side)
     char buf[200];
     std::snprintf(buf, sizeof(buf), "lib[%s init=%d ref=%d dir=%s mod=%p vt=%s pathvt=%s] ", lib->mPath.mString.c_str(), Word<uint8_t>(lib, 4), lib->mRefCount,
                   static_cast<void *>(lib->mDirector) == &gDirA ? "A" : lib->mDirector ? "other" : "null", lib->mModule,
-                  Word<void **>(lib, 0) == gVt[side].lib ? "own" : "fake", lib->mPath.mVTable == GameAddress(cRZString::kVTable) ? "game" : "fake");
+                  Word<void **>(lib, 0) == gVt[side].lib ? "own" : "fake", vtpair::IsTable(lib->mPath.mVTable, 0xd9b470) ? "game" : "fake");
     return buf;
 }
 

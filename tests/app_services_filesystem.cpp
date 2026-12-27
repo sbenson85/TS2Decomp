@@ -13,6 +13,7 @@
 #include "free_recorder.h"
 #include "game/game.h"
 #include "service_shape.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -184,6 +185,10 @@ bool SameFs(const unsigned char *a, const unsigned char *b, std::string *why)
         }
     }
     for (size_t i = 0; i < kSize + kTail; ++i) {
+        if (i % 4 == 0 && !skip[i] && vtpair::Same(vtpair::WordAt(a, i), vtpair::WordAt(b, i))) {
+            i += 3;   // a string's table word (tests/vt_pairs.h)
+            continue;
+        }
         if (!skip[i] && a[i] != b[i]) {
             if (why) *why = "byte at 0x" + std::to_string(i);
             return false;
@@ -495,13 +500,14 @@ DIFF_TEST(AppServices_FileSystem_GetPluginDirectoryName, 0xc763cb)
         Pair p = MakePair(ctx, rng, true);
         gLog.clear();
         gBase = p.a;
-        void *ra = orig(p.a + 0x1c, &dest);
+        orig(p.a + 0x1c, &dest);
         std::string logA = Joined();
         gLog.clear();
         gBase = p.b;
-        void *rb = reinterpret_cast<void *>(static_cast<uintptr_t>(reinterpret_cast<cGZFileSystem *>(p.b)->cGZFileSystem::GetPluginDirectoryName(reinterpret_cast<cIGZString *>(&dest))));
+        reinterpret_cast<cGZFileSystem *>(p.b)->cGZFileSystem::GetPluginDirectoryName(reinterpret_cast<cIGZString *>(&dest));
         ++ctx.cases;
-        if (ra != rb || logA != Joined() || logA.empty() || !SameFs(p.a, p.b, nullptr)) ctx.Fail("run %d: result %p/%p, log %s / %s", run, ra, rb, logA.c_str(), Joined().c_str());
+        // cIGZString::FromChar is void; the original's tail-jump only leaves FromChar's leftover eax.
+        if (logA != Joined() || logA.empty() || !SameFs(p.a, p.b, nullptr)) ctx.Fail("run %d: log %s / %s", run, logA.c_str(), Joined().c_str());
         Free(ctx, p);
     }
 }

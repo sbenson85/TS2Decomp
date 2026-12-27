@@ -88,10 +88,25 @@ DIFF_TEST(CommandParser_ThrowUnless, 0xace7d0)
             for (int b = 0; b < 0x800; ++b) b1[b] = static_cast<uint8_t>(0x41 + gen() % 26), b2[b] = static_cast<uint8_t>(0x41 + gen() % 26);
             char what[100];
             std::snprintf(what, sizeof(what), "ThrowUnless case %d.%d flag %x", round, k, ok);
+            // Narrowed (docs/verification.md): where the message formatted once holds a '%' (cases 11 and 13 on), the
+            // original formats it again as the error's format and throws text read from its own stack words (an
+            // ORIGINAL-BUG, src/gz/CommandParser.cpp ThrowFormatted). Ours keeps the message: its outcome is compared
+            // with the original's carrying the message as text, and the error's buffer (b1, where the second
+            // formatting lands) is not compared. The throw buffer, b2, still is. Also narrowed: a message of 2048
+            // characters or more fills the original's buffers with no terminator, and its error's text runs on past
+            // them; ours cuts the text to 2047 characters (ThrowFormatted), so there the original's outcome carries
+            // the message cut the same way, and the error's buffer is compared short of its last byte (ours: the NUL).
+            char once[0x800];
+            const int full = std::snprintf(once, sizeof(once), c.fmt, c.words[0], c.words[1], c.words[2], c.words[3]);
+            const bool reformatted = std::strchr(once, '%') != nullptr;
+            const bool cut = full >= 0x800;
+            std::vector<Region> regions = {{b2, 0x800}};
+            if (!reformatted) regions.push_back({b1, cut ? 0x7ffu : 0x800u});
             Differential(
-                ctx, what, {{b1, 0x800}, {b2, 0x800}},
+                ctx, what, regions,
                 [&] {
-                    return RunGuarded([&] { orig(ok, c.fmt, c.words[0], c.words[1], c.words[2], c.words[3]); });
+                    Outcome o = RunGuarded([&] { orig(ok, c.fmt, c.words[0], c.words[1], c.words[2], c.words[3]); });
+                    return reformatted || cut ? WithText(o, once) : o;
                 },
                 [&] {
                     // Called through the original's signature, so that the word on the stack is the

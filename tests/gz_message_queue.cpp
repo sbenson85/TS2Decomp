@@ -7,6 +7,7 @@
 // handler that pushes the next message of a per-side supply (through slot 3) and answers WAIT_OBJECT_0.
 #include "difftest.h"
 #include "free_recorder.h"
+#include "fuzz_helpers.h"
 #include "impfx.h"
 
 #include "gz/cGZMessageQueue.h"
@@ -84,9 +85,9 @@ void NoteQueue(void *q)
     for (RawNode *node = head->next; node != head && n < 200; node = node->next, ++n) {
         if (node->next->prev != node) words.push_back(0xbadbad);
         words.push_back(node->message.mId);
-        words.push_back(node->message.mWord4);
+        words.push_back(node->message.mData1);
         words.push_back(uint32_t(uintptr_t(node->message.mObject)));
-        words.push_back(node->message.mWordC);
+        words.push_back(node->message.mData3);
     }
     drawfx::Note("queue size", {SizeWord(q), n});
     for (size_t i = 0; i < words.size(); i += 4)
@@ -130,50 +131,65 @@ void *BuildOurs()
     return cGZMessageQueueAdapters::Construct(memory, nullptr);
 }
 
+// One slot call and what it is given.
+struct Call {
+    SlotInfo info;
+    cGZMessage message;
+    uint32_t id, riid;
+};
+Call DrawCall(std::mt19937 &rng)
+{
+    const bool push = rng() % 3 == 0;
+    const SlotInfo info = push ? kSlots[rng() % 2] : kSlots[rng() % std::size(kSlots)];
+    const cGZMessage message = RandomMessage(rng);
+    const uint32_t id = std::array<uint32_t, 5>{0, 1, 2, 3, 0x101}[rng() % 5];
+    return {info, message, id, std::array<uint32_t, 3>{1, cIGZMessageQueue::kIid, 0x298b2f5f}[rng() % 3]};
+}
+
+// Makes the call on a side's queue and notes what it gave and what it left. `refs`: the AddRefs made.
+void Make(const Call &call, void *q, uint32_t &refs)
+{
+    const SlotInfo &info = call.info;
+    if (info.slot == 2 && refs < 2) return; // Release only while it can't delete
+    uint32_t out[4] = {0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5};
+    uint32_t result = 0;
+    if (info.slot == 0) { // QueryInterface(riid, out)
+        result = Slot2(q, 0, call.riid, uint32_t(uintptr_t(out)));
+        drawfx::Note("qi out", out[0] == uint32_t(uintptr_t(q)) ? 1u : out[0]);
+        if (result & 0xff) ++refs;
+    } else {
+        switch (info.arg) {
+        case Arg::None: result = Slot0(q, info.slot); break;
+        case Arg::Id: result = Slot1(q, info.slot, call.id); break;
+        case Arg::Message: result = Slot1(q, info.slot, uint32_t(uintptr_t(&call.message))); break;
+        case Arg::Out: result = Slot1(q, info.slot, uint32_t(uintptr_t(out))); break;
+        }
+        if (info.slot == 1) ++refs;
+        if (info.slot == 2) --refs;
+    }
+    if (info.slot == 15 || info.slot == 16) {
+        drawfx::Note("pointer", PointerCode(q, result));
+        if (result) {
+            const auto *m = reinterpret_cast<const uint32_t *>(uintptr_t(result));
+            drawfx::Note("pointed", {m[0], m[1], m[2], m[3]});
+        }
+    } else if (info.slot == 3 || info.slot == 4) {
+        drawfx::Note("push", info.slot); // void: eax is whatever was left
+    } else {
+        drawfx::Note("slot, result", {info.slot, info.boolResult ? (result & 0xff) : result});
+    }
+    if (info.arg == Arg::Out) drawfx::Note("out", {out[0], out[1], out[2], out[3]});
+    NoteQueue(q);
+}
+
 // One script on one side's queue.
 void RunScript(void *q, uint32_t seed)
 {
     std::mt19937 rng(seed);
     gQueue = q;
     gSupplied = 0;
-    uint32_t refs = 0; // AddRefs made (Release is called only while the count stays above 1)
-    for (int step = 0; step < 60; ++step) {
-        const bool push = rng() % 3 == 0;
-        const SlotInfo &info = push ? kSlots[rng() % 2] : kSlots[rng() % std::size(kSlots)];
-        if (info.slot == 2 && refs < 2) continue; // Release only while it can't delete
-        const cGZMessage message = RandomMessage(rng);
-        const uint32_t id = std::array<uint32_t, 5>{0, 1, 2, 3, 0x101}[rng() % 5];
-        uint32_t out[4] = {0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5};
-        uint32_t result = 0;
-        if (info.slot == 0) { // QueryInterface(riid, out)
-            const uint32_t riid = std::array<uint32_t, 3>{1, cIGZMessageQueue::kIid, 0x298b2f5f}[rng() % 3];
-            result = Slot2(q, 0, riid, uint32_t(uintptr_t(out)));
-            drawfx::Note("qi out", out[0] == uint32_t(uintptr_t(q)) ? 1u : out[0]);
-            if (result & 0xff) ++refs;
-        } else {
-            switch (info.arg) {
-            case Arg::None: result = Slot0(q, info.slot); break;
-            case Arg::Id: result = Slot1(q, info.slot, id); break;
-            case Arg::Message: result = Slot1(q, info.slot, uint32_t(uintptr_t(&message))); break;
-            case Arg::Out: result = Slot1(q, info.slot, uint32_t(uintptr_t(out))); break;
-            }
-            if (info.slot == 1) ++refs;
-            if (info.slot == 2) --refs;
-        }
-        if (info.slot == 15 || info.slot == 16) {
-            drawfx::Note("pointer", PointerCode(q, result));
-            if (result) {
-                const auto *m = reinterpret_cast<const uint32_t *>(uintptr_t(result));
-                drawfx::Note("pointed", {m[0], m[1], m[2], m[3]});
-            }
-        } else if (info.slot == 3 || info.slot == 4) {
-            drawfx::Note("push", info.slot); // void: eax is whatever was left
-        } else {
-            drawfx::Note("slot, result", {info.slot, info.boolResult ? (result & 0xff) : result});
-        }
-        if (info.arg == Arg::Out) drawfx::Note("out", {out[0], out[1], out[2], out[3]});
-        NoteQueue(q);
-    }
+    uint32_t refs = 0;
+    for (int step = 0; step < 60; ++step) Make(DrawCall(rng), q, refs);
 }
 
 // Destroys a queue through its deleting destructor (slot 29) with flags 1, or 0 and a free of our own, recording the
@@ -202,13 +218,15 @@ DIFF_TEST(GZMessageQueue_Script, 0xc75792)
     impfx::Imports imp(ctx);
     imp.Sync();
     imp.Get("WaitForSingleObject").On(&WaitPushes);
-    for (uint32_t seed = 1; seed <= 400; ++seed) {
+    uint64_t waits = 0; // an empty queue waited for, on the original's side
+    for (const uint32_t seed : fuzz::Seeds(400, 1)) {
         const bool viaFlags = seed % 2 == 0;
         void *qo = nullptr, *qu = nullptr;
         std::vector<size_t> freedO, freedU;
         auto a = drawfx::Side([&] { imp.BeginSide(); qo = BuildOriginal(ctx); },
                               [&] {
                                   RunScript(qo, seed);
+                                  waits += gSupplied;
                                   Destroy(qo, viaFlags, freedO);
                               });
         auto b = drawfx::Side([&] { imp.BeginSide(); qu = BuildOurs(); },
@@ -224,6 +242,51 @@ DIFF_TEST(GZMessageQueue_Script, 0xc75792)
             return;
         }
     }
+    fuzz::RequireOccurred(ctx, "a wait on an empty queue", waits);
+}
+
+// The same calls as a sequence compared step by step (fuzz::RunSequence): a difference comes with the few calls that lead to
+// it. The script above finds the same bugs; this is the one to read a failure from.
+DIFF_TEST(GZMessageQueue_Sequence, 0xc75792)
+{
+    impfx::Imports imp(ctx);
+    imp.Sync();
+    imp.Get("WaitForSingleObject").On(&WaitPushes);
+    uint64_t taken[2] = {}; // messages that left a queue holding several, per side
+
+    struct World {
+        void *queue;
+        fuzz::Side side;
+        uint32_t refs = 0;
+        World(void *built, fuzz::Side which) : queue(built), side(which) { gQueue = queue, gSupplied = 0; }
+        World(const World &) = delete;
+        ~World() { Slot1(queue, 29, 1); }
+    };
+    fuzz::RunSequence(
+        ctx, "queue", {.seeds = 150, .steps = 60, .firstSeed = 1000},
+        [&](fuzz::Side side, uint32_t) {
+            drawfx::ResetAll();
+            imp.BeginSide();
+            return World(side == fuzz::Side::Original ? BuildOriginal(ctx) : BuildOurs(), side);
+        },
+        [](std::mt19937 &rng, uint32_t) { return DrawCall(rng); },
+        [&](World &world, const Call &call) {
+            const uint32_t before = SizeWord(world.queue);
+            drawfx::gLog.clear();
+            Make(call, world.queue, world.refs);
+            taken[world.side == fuzz::Side::Ours] += before > 1 && SizeWord(world.queue) == before - 1;
+            std::string seen;
+            for (const drawfx::Call &each : drawfx::gLog) seen += drawfx::Describe(each) + "; ";
+            return seen;
+        },
+        [](const Call &call) {
+            char text[80];
+            std::snprintf(text, sizeof text, "slot %u (message %u/%u, id %u)", call.info.slot, call.message.mId,
+                          call.message.mData1, call.id);
+            return std::string(text);
+        });
+    drawfx::ResetAll();
+    fuzz::RequireBothRan(ctx, "a message taken from several", taken[0], taken[1]);
 }
 
 // Release at a count of 1 or less deletes the queue through slot 29 (the original's vf29, ours the compiler's deleting

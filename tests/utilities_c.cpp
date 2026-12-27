@@ -1,25 +1,29 @@
 // Differential tests for the helpers in src/misc/UtilitiesC.h.
 //
-// The service queries (0x20dbd8, 0x2365e3) and the cached getters (0x2366b8, 0x9c5bd6) use the service
+// The service queries (0x20dbb3, 0x20dbd8, 0x2365e3) and the cached getters (0x2366b8, 0x9c5bd6) use the service
 // object in game global 0x10c9378. The tests point it at a fake whose slot 5 hands out a fake held
 // object, or at null. Each fake vtable slot records its call (slot, object, arguments), so the call
 // sequences are compared along with the results and the holders.
 //
-// The walk (0x1c0458) walks an std::map<uint32_t, uint32_t> built with random keys (the MSVC node
+// The walk (0x1c0458) walks an std::set<uint32_t> built with random keys (the MSVC node
 // layout the original reads: key at +0x10). Slot 5 of the object it calls records (object, arg, key).
 #include "difftest.h"
+#include "compgeom/SeparatingAxes.h"
 #include "misc/UtilitiesC.h"
+#include "misc/Quaternion.h"
+#include "rz/RZFrameworkHelpers.h"
+#include "rz/RZRefCountedLayout.h"
+#include "rz/cRZRefCount.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <limits>
-#include <map>
 #include <random>
 #include <vector>
 
 namespace {
 
 using PtrFn = void *(__thiscall *)(void *);
-using PtrArgFn = void *(__thiscall *)(void *, uint32_t);
 using WalkFn = void(__thiscall *)(void *, uint32_t, void *);
 using CachedFn = void *(__cdecl *)();
 using TransformFn = void(__thiscall *)(void *, float *, const float *);
@@ -103,10 +107,10 @@ void *GetGlobal(difftest::Context &ctx, uint32_t rva)
     return *ctx.image.At<void *>(rva);
 }
 
-// Builds a map of `count` random distinct keys. The same generator state gives the same map.
-void FillMap(std::map<uint32_t, uint32_t> &map, std::mt19937 &gen, int count)
+// Builds a set of `count` random distinct ids. The same generator state gives the same set.
+void FillIds(MessageIdSet &ids, std::mt19937 &gen, int count)
 {
-    while (static_cast<int>(map.size()) < count) map.emplace(gen() % 100000u, gen());
+    while (static_cast<int>(ids.size()) < count) ids.insert(gen() % 100000u), (void)gen(); // the second draw keeps the random sequence the tests used when this was a map
 }
 
 } // namespace
@@ -119,41 +123,17 @@ DIFF_TEST(UtilObjectA_Construct, 0x1b9035)
     for (int i = 0; i < 64; ++i) {
         // Same garbage in both objects: the function writes only the vtable and the dword.
         uint32_t garbage[2] = {gen(), gen()};
-        UtilObjectA a{nullptr, 0}, b{nullptr, 0};
+        RZRefCountLayout a, b;
         std::memcpy(&a, garbage, sizeof(a));
         std::memcpy(&b, garbage, sizeof(b));
         void *retA = orig(&a);
-        void *retB = b.Construct();
+        void *retB = cRZRefCountAdapters::Construct(&b);
         ++ctx.cases;
         if (retA != &a || retB != &b)
-            ctx.Fail("UtilObjectA::Construct (case %d) returned %p / %p, expected this", i, retA, retB);
-        if (std::memcmp(&a, &b, sizeof(a)) != 0)
-            ctx.Fail("UtilObjectA::Construct (case %d): vtable %p / %p, value %u / %u", i, a.mVTable, b.mVTable,
-                     a.mValue, b.mValue);
-    }
-}
-
-DIFF_TEST(UtilObjectB_Construct, 0x9c7b3d)
-{
-    SetupFakes();
-    auto orig = ctx.Original<PtrArgFn>(0x9c7b3d);
-    std::mt19937 gen(12);
-    for (int i = 0; i < 64; ++i) {
-        // The 0x14 bytes are filled with the same garbage in both (the function leaves no padding
-        // untouched, but the garbage shows any field it does not write).
-        uint8_t garbage[0x14];
-        for (auto &byte : garbage) byte = static_cast<uint8_t>(gen());
-        UtilObjectB a{}, b{};
-        std::memcpy(&a, garbage, sizeof(a));
-        std::memcpy(&b, garbage, sizeof(b));
-        uint32_t arg = i % 5 == 0 ? 0 : gen();
-        void *retA = orig(&a, arg);
-        void *retB = b.Construct(arg);
-        ++ctx.cases;
-        if (retA != &a || retB != &b)
-            ctx.Fail("UtilObjectB::Construct (case %d) returned %p / %p, expected this", i, retA, retB);
-        if (std::memcmp(&a, &b, sizeof(a)) != 0)
-            ctx.Fail("UtilObjectB::Construct (case %d, arg 0x%08x): fields differ", i, arg);
+            ctx.Fail("cRZRefCount::cRZRefCount (case %d) returned %p / %p, expected this", i, retA, retB);
+        if (!vtpair::SameBytes(&a, &b, sizeof(a)))
+            ctx.Fail("cRZRefCount::cRZRefCount (case %d): vtable %p / %p, count %u / %u", i, a.mVTable, b.mVTable,
+                     a.mRefCount, b.mRefCount);
     }
 }
 
@@ -208,6 +188,34 @@ DIFF_TEST(ServiceQueryHolder_QueryWithIdsB, 0x2365e3)
             ctx.Fail("QueryWithIdsB (case %d) returned %p / %p, expected this", i, retA, retB);
         if (holderA.mObject != holderB.mObject || !SameCalls(callsA, gCalls))
             ctx.Fail("QueryWithIdsB (case %d): holder %p / %p, %zu / %zu calls", i, holderA.mObject, holderB.mObject,
+                     callsA.size(), gCalls.size());
+    }
+    SetService(ctx, nullptr);
+}
+
+DIFF_TEST(ServiceQueryHolder_QueryWithIdsC, 0x20dbb3)
+{
+    SetupFakes();
+    auto orig = ctx.Original<PtrFn>(0x20dbb3);
+    std::mt19937 gen(15);
+    for (int i = 0; i < 100; ++i) {
+        void *stale = i % 3 == 0 ? nullptr : reinterpret_cast<void *>(static_cast<uintptr_t>(gen()));
+        bool withService = i % 2 == 0;
+
+        ServiceQueryHolder holderA{stale}, holderB{stale};
+        SetService(ctx, withService ? &gService : nullptr);
+        gCalls.clear();
+        void *retA = orig(&holderA);
+        std::vector<Call> callsA = gCalls;
+
+        SetService(ctx, withService ? &gService : nullptr);
+        gCalls.clear();
+        void *retB = holderB.QueryWithIdsC();
+        ++ctx.cases;
+        if (retA != &holderA || retB != &holderB)
+            ctx.Fail("QueryWithIdsC (case %d) returned %p / %p, expected this", i, retA, retB);
+        if (holderA.mObject != holderB.mObject || !SameCalls(callsA, gCalls))
+            ctx.Fail("QueryWithIdsC (case %d): holder %p / %p, %zu / %zu calls", i, holderA.mObject, holderB.mObject,
                      callsA.size(), gCalls.size());
     }
     SetService(ctx, nullptr);
@@ -289,7 +297,7 @@ DIFF_TEST(KeyMapSlot5Walker_CallSlot5ForEachKey, 0x1c0458)
     std::mt19937 gen(15);
     for (int i = 0; i < 400; ++i) {
         // Object cases: an object given; none with a service that hands out gHeld; none with no service.
-        // The last one walks an empty map only: with a non-empty map the original calls through null
+        // The last one walks an empty set only: with a non-empty set the original calls through null
         // (ORIGINAL-BUG, see the replacement).
         int mode = i % 3;
         int count = mode == 2 || i % 7 == 0 ? 0 : static_cast<int>(gen() % 40u);
@@ -297,10 +305,10 @@ DIFF_TEST(KeyMapSlot5Walker_CallSlot5ForEachKey, 0x1c0458)
         void *obj = mode == 0 ? static_cast<void *>(&gTarget) : nullptr;
 
         // The original and ours walk separate maps built from the same keys.
-        KeyMapSlot5Walker walker, walkerB;
+        MessageIdSet walker, walkerB;
         std::mt19937 keys = gen;
-        FillMap(walker.mMap, gen, count);
-        FillMap(walkerB.mMap, keys, count);
+        FillIds(walker, gen, count);
+        FillIds(walkerB, keys, count);
 
         SetService(ctx, mode == 1 ? &gService : nullptr);
         gCalls.clear();
@@ -309,7 +317,7 @@ DIFF_TEST(KeyMapSlot5Walker_CallSlot5ForEachKey, 0x1c0458)
 
         SetService(ctx, mode == 1 ? &gService : nullptr);
         gCalls.clear();
-        walkerB.CallSlot5ForEachKey(arg, obj);
+        walkerB.AddNotifications(reinterpret_cast<cIGZMessageTarget2 *>(static_cast<uintptr_t>(arg)), static_cast<cIGZMessageServer2 *>(obj));
         ++ctx.cases;
         if (!SameCalls(callsA, gCalls))
             ctx.Fail("CallSlot5ForEachKey (case %d, %d keys, arg 0x%08x, mode %d): original %zu calls, ours %zu", i,
@@ -326,7 +334,7 @@ DIFF_TEST(AffineTransform3_TransformPoint, 0x19c820)
     std::uniform_real_distribution<float> dist(-1000.0f, 1000.0f);
     for (int i = 0; i < 2000; ++i) {
         AffineTransform3 t{};
-        t.mUnknown0 = gen();
+        t.mFlags = gen();
         for (float &m : t.mMatrix) m = dist(gen);
         for (float &o : t.mOffset) o = dist(gen);
         // A few cases with raw bit patterns (infinities, NaNs, denormals, signed zeros).
@@ -360,5 +368,93 @@ DIFF_TEST(AffineTransform3_TransformPoint, 0x19c820)
         if (std::memcmp(outA, outB, sizeof(outA)) != 0)
             ctx.Fail("TransformPoint (case %d%s): (%a %a %a) / (%a %a %a)", i, alias ? ", aliased" : "", outA[0],
                      outA[1], outA[2], outB[0], outB[1], outB[2]);
+    }
+}
+
+DIFF_TEST(AffineTransform3_SetRotationAndScale, 0x19d130)
+{
+    using SetFn = void(__thiscall *)(void *, const math::Quaternion *, float);
+    auto orig = ctx.Original<SetFn>(0x19d130);
+    std::mt19937 gen(19);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    auto bitsToFloat = [](uint32_t b) {
+        float f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    const uint32_t one = 0x3f800000;
+    for (int i = 0; i < 3000; ++i) {
+        math::Quaternion q{dist(gen), dist(gen), dist(gen), dist(gen)};
+        float scale = dist(gen) * 3.0f;
+        switch (i % 12) {
+        case 1: scale = 1.0f; break;
+        case 2: scale = bitsToFloat(one + 31); break;
+        case 3: scale = bitsToFloat(one + 32); break;
+        case 4: scale = bitsToFloat(one - 31); break;
+        case 5: scale = bitsToFloat(one - 32); break;
+        case 6: scale = bitsToFloat(one - 33); break;
+        case 7: scale = std::numeric_limits<float>::quiet_NaN(); break;
+        case 8: scale = -1.0f; break;
+        case 9: scale = 0.0f; break;
+        case 10: scale = std::numeric_limits<float>::infinity(); break;
+        case 11: scale = bitsToFloat(gen()); break;
+        default: break;
+        }
+        if (i % 50 == 0) q = {0, 0, 0, 1};
+        AffineTransform3 a{};
+        a.mFlags = gen();
+        for (float &m : a.mMatrix) m = dist(gen);
+        for (float &o : a.mOffset) o = dist(gen);
+        AffineTransform3 b = a;
+        orig(&a, &q, scale);
+        b.SetRotationAndScale(&q, scale);
+        ++ctx.cases;
+        if (std::memcmp(&a, &b, sizeof(a)) != 0)
+            ctx.Fail("SetRotationAndScale (case %d, scale %a): flags %x / %x, m0 %a / %a", i, scale, a.mFlags, b.mFlags,
+                     a.mMatrix[0], b.mMatrix[0]);
+    }
+}
+
+DIFF_TEST(Matrix3x3_MakeScale, 0x1a5810)
+{
+    using nGZCompGeom::Matrix3x3;
+    using MakeFn = Matrix3x3 *(__cdecl *)(Matrix3x3 *, float, float, float);
+    auto orig = ctx.Original<MakeFn>(0x1a5810);
+    std::mt19937 gen(23);
+    std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+    for (int i = 0; i < 2000; ++i) {
+        float s[3] = {dist(gen), dist(gen), dist(gen)};
+        if (i % 7 == 0) s[0] = std::numeric_limits<float>::quiet_NaN();
+        if (i % 11 == 0) s[1] = -0.0f;
+        if (i % 13 == 0) s[2] = std::numeric_limits<float>::infinity();
+        Matrix3x3 a, b;
+        std::memset(&a, 0xab, sizeof(a));
+        std::memset(&b, 0xab, sizeof(b));
+        Matrix3x3 *ra = orig(&a, s[0], s[1], s[2]);
+        Matrix3x3 *rb = Matrix3x3::MakeScale(&b, s[0], s[1], s[2]);
+        ++ctx.cases;
+        if (ra != &a || rb != &b) ctx.Fail("MakeScale (case %d): result is not the out pointer", i);
+        if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("MakeScale (case %d): matrices differ", i);
+    }
+}
+
+DIFF_TEST(AffineTransform3_SetScale, 0x19d1f0)
+{
+    using SetFn = void(__thiscall *)(void *, float, float, float);
+    auto orig = ctx.Original<SetFn>(0x19d1f0);
+    std::mt19937 gen(29);
+    std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+    for (int i = 0; i < 2000; ++i) {
+        float s[3] = {dist(gen), dist(gen), dist(gen)};
+        if (i % 7 == 0) s[0] = std::numeric_limits<float>::quiet_NaN();
+        AffineTransform3 a{};
+        a.mFlags = gen();
+        for (float &m : a.mMatrix) m = dist(gen);
+        for (float &o : a.mOffset) o = dist(gen);
+        AffineTransform3 b = a;
+        orig(&a, s[0], s[1], s[2]);
+        b.SetScale(s[0], s[1], s[2]);
+        ++ctx.cases;
+        if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("SetScale (case %d): flags %x / %x", i, a.mFlags, b.mFlags);
     }
 }

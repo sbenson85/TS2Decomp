@@ -12,6 +12,7 @@
 #include "rz/QueryInterfaces.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "world/TSWorld.h"
+#include "world/cWorldTerrain.h"
 
 #include <cstdint>
 #include <cstring>
@@ -195,59 +196,12 @@ void RunGetCLSID(difftest::Context &ctx, uint32_t rva, OurGetCLSID ours)
 // cRZUnknown::QueryInterface on this.
 DIFF_TEST(TSWorld_WorldTerrainQueryInterface, 0x8032e0)
 {
-    RunQI(ctx, 0x8032e0, &tsworld::WorldTerrainQueryInterface);
-}
-
-DIFF_TEST(TSWorld_WorldRoofQueryInterface, 0x80f370)
-{
-    RunQI(ctx, 0x80f370, &tsworld::WorldRoofQueryInterface);
-}
-
-DIFF_TEST(TSWorld_WorldPoolQueryInterface, 0x811e00)
-{
-    RunQI(ctx, 0x811e00, &tsworld::WorldPoolQueryInterface);
-}
-
-DIFF_TEST(TSWorld_WorldCurvedPoolQueryInterface, 0x812f60)
-{
-    RunQI(ctx, 0x812f60, &tsworld::WorldCurvedPoolQueryInterface);
-}
-
-// cWallGraph::QueryInterface: no fall-through, so an unknown id returns false.
-DIFF_TEST(TSWorld_WallGraphQueryInterface, 0x806c70)
-{
-    RunQI(ctx, 0x806c70, &tsworld::WallGraphQueryInterface);
-}
-
-DIFF_TEST(TSWorld_WorldOutsideSupportQueryInterface, 0x81df10)
-{
-    RunQI(ctx, 0x81df10, &tsworld::WorldOutsideSupportQueryInterface);
-}
-
-// cPartitionManager::QueryInterface: the base is called on this + 4.
-DIFF_TEST(TSWorld_PartitionManagerQueryInterface, 0x816c40)
-{
-    RunQI(ctx, 0x816c40, &tsworld::PartitionManagerQueryInterface);
-}
-
-DIFF_TEST(TSWorld_ProxyManagerQueryInterface, 0x81bbe0)
-{
-    RunQI(ctx, 0x81bbe0, &tsworld::ProxyManagerQueryInterface);
-}
-
-DIFF_TEST(TSWorld_WallGraphRelease, 0x807240)
-{
-    RunRelease(ctx, 0x807240, &tsworld::WallGraphRelease);
+    RunQI(ctx, 0x8032e0, &nTSWorld::cWorldTerrain::QueryInterfaceEntry);
 }
 
 DIFF_TEST(TSWorld_WorldTerrainGetGZCLSID, 0x801ff0)
 {
     RunGetCLSID(ctx, 0x801ff0, &tsworld::WorldTerrainGetGZCLSID);
-}
-
-DIFF_TEST(TSWorld_WallGraphGetGZCLSID, 0x806a90)
-{
-    RunGetCLSID(ctx, 0x806a90, &tsworld::WallGraphGetGZCLSID);
 }
 
 // ---- Bodies that are not QueryInterface: wall vertex/section/edge accessors, partition manager setters
@@ -299,70 +253,5 @@ std::vector<uint32_t> Words(std::mt19937 &rng)
     return words;
 }
 
-using OriginalSetPair = void(__thiscall *)(void *, uint32_t, uint32_t);
-using OriginalSetFour = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
-
-// cPartitionManager::vf6 and vf5: setters that store their arguments at fixed offsets.
-template <typename Ours> void RunPairSetter(difftest::Context &ctx, uint32_t rva, Ours ours)
-{
-    auto orig = ctx.Original<OriginalSetPair>(rva);
-    std::mt19937 rng(0x8188e0);
-    for (uint32_t value : Words(rng)) {
-        RandomBlock(rng);
-        void *self = gBlock + rng() % (kSize - 0x30);
-        uint32_t second = static_cast<uint32_t>(rng());
-        Snapshot();
-        orig(self, value, second);
-        std::vector<uint8_t> afterA = Block();
-        Restore();
-        ours(self, nullptr, value, second);
-        ++ctx.cases;
-        if (afterA != Block()) ctx.Fail("value %08x: block differs", value);
-    }
-}
-
-template <typename Ours> void RunFourSetter(difftest::Context &ctx, uint32_t rva, Ours ours)
-{
-    auto orig = ctx.Original<OriginalSetFour>(rva);
-    std::mt19937 rng(0x818900);
-    std::vector<uint32_t> words = Words(rng);
-    for (size_t i = 0; i + 3 < words.size(); i += 4) {
-        RandomBlock(rng);
-        void *self = gBlock + rng() % (kSize - 0x30);
-        uint32_t a = words[i], b = words[i + 1], c = words[i + 2], d = words[i + 3];
-        Snapshot();
-        orig(self, a, b, c, d);
-        std::vector<uint8_t> afterA = Block();
-        Restore();
-        ours(self, nullptr, a, b, c, d);
-        ++ctx.cases;
-        if (afterA != Block()) ctx.Fail("args %08x %08x %08x %08x: block differs", a, b, c, d);
-    }
-}
-
 } // namespace
 
-DIFF_TEST(TSWorld_PartitionManagerSetPair, 0x8188e0)
-{
-    RunPairSetter(ctx, 0x8188e0, &tsworld::PartitionManagerSetPair);
-}
-
-DIFF_TEST(TSWorld_PartitionManagerSetFour, 0x818900)
-{
-    RunFourSetter(ctx, 0x818900, &tsworld::PartitionManagerSetFour);
-}
-
-DIFF_TEST(TSWorld_WorldRoofGetGZCLSID, 0x80e640)
-{
-    RunGetCLSID(ctx, 0x80e640, &tsworld::WorldRoofGetGZCLSID);
-}
-
-DIFF_TEST(TSWorld_WorldPoolGetGZCLSID, 0x811280)
-{
-    RunGetCLSID(ctx, 0x811280, &tsworld::WorldPoolGetGZCLSID);
-}
-
-DIFF_TEST(TSWorld_WorldCurvedPoolGetGZCLSID, 0x812f30)
-{
-    RunGetCLSID(ctx, 0x812f30, &tsworld::WorldCurvedPoolGetGZCLSID);
-}

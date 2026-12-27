@@ -6,6 +6,7 @@
 #include "compgeom/Frames.h"  // AsFrame(...).ToMatrix4, FrameMath::SetRotation
 #include "compgeom/Matrix4.h" // Matrix4Multiply
 #include "game/game.h"
+#include "gz/cVertexFormat.h"
 #include "sg/DisplayListSort.h"
 #include "sg/cIGeometryRender.h"
 #include "sg/cMaterialManager.h"
@@ -57,7 +58,7 @@ float ProjectDepth(const Vec3 &p, const float *m)
 void cDisplayList::GrowBoneFrames(uint32_t count)
 {
     // The frames the items may point into (none while none is in use).
-    const uint32_t inUse = mWords84[3];
+    const uint32_t inUse = mBoneFrameCount;
     const uintptr_t oldData = inUse ? reinterpret_cast<uintptr_t>(mBoneFrames.data()) : 0;
     const uintptr_t oldEnd = oldData + inUse * sizeof(FramePlacement);
     mBoneFrames.resize(count, reinterpret_cast<const FramePlacement &>(ts2_rva_106e3d8));
@@ -96,41 +97,41 @@ void __cdecl cDisplayList::NearestCornerDepth(float *out, const BoundBox *box, c
 // ---- slot 28 ------------------------------------------------------------------------------------------------------------
 
 void cDisplayList::AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags, const int32_t *materials,
-                                      const uint32_t *const *subsetWords, const uint32_t *word24,
+                                      const uint32_t *const *subsetWords, const float *const *blendWeights,
                                       const uint32_t (*layerStates)[2], const RigidTransform3 *bonePoses,
                                       uint32_t userDataBase)
 {
     const auto *const info = reinterpret_cast<const GeometryInfo *>(geometry->GetFlags());
     if (mItems.size() < mSortedCount + info->mSubsets) mItems.resize(mSortedCount + info->mSubsets);
     Pass *const pass = mPassStack.back();
-    NodeRecord *const record = pass->mNodes.data() + mWords84[2];
+    NodeRecord *const record = pass->mNodes.data() + mNodeIndex;
     const bool bones = (flags & kBones) && bonePoses && mSwitches[3];
-    const bool blend = (flags & kBlend) && *word24 && mSwitches[4];
+    const bool blend = (flags & kBlend) && *blendWeights && mSwitches[4];
 
     // The bone frames: each bind frame with its pose, in view space, after the frames in use.
     const FramePlacement *boneFrames = nullptr;
     if (bones) {
-        if (mBoneFrames.size() < mWords84[3] + info->mBones) GrowBoneFrames(mWords84[3] + info->mBones);
-        FramePlacement *const block = mBoneFrames.data() + mWords84[3];
+        if (mBoneFrames.size() < mBoneFrameCount + info->mBones) GrowBoneFrames(mBoneFrameCount + info->mBones);
+        FramePlacement *const block = mBoneFrames.data() + mBoneFrameCount;
         boneFrames = block;
         nGZCompGeom::FrameMath frame;
         for (uint32_t k = 0; k < info->mBones; ++k) {
             const RigidTransform3 &bind = info->mBoneFrames[k];
-            frame.mUnknown0 = kFrameFlags;
+            frame.mFlags = kFrameFlags;
             std::memcpy(frame.mOffset, &bind.translation, sizeof frame.mOffset);
             frame.SetRotation(bind.rotation);
             static_cast<AffineTransform3 &>(block[k]) = frame;
             block[k].ComposeRigid(&bonePoses[k]);
             block[k].Compose(&pass->mViewInverse);
         }
-        mWords84[3] += info->mBones;
+        mBoneFrameCount += info->mBones;
     }
 
     // One item, written field by field per subset (the light selection sees the previous subset's material, sort key
     // and depth).
     DrawItem item{};
     item.mGeometry = geometry;
-    item.mWords20[1] = *word24;
+    item.mBlendWeights = *blendWeights;
     item.mRecord = record;
     bool anyDepthSorted = false;
     bool lit = false; // kept from the subset before when the light state is copied
@@ -153,17 +154,17 @@ void cDisplayList::AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags
             pass->mFrustum.ClassifyBox(&planeMask, &subset->mBounds, &record->mPlacement) > 0)
             continue;
 
-        item.mWord00 = mMaterialManager->GetInfo(material).nameHash;
+        item.mMaterialName = mMaterialManager->GetInfo(material).name;
         item.mUserData = userDataBase + i;
         uint32_t keyHigh = planeMask != kAllPlanes ? 2u : 0u;
         keyHigh |= (subset->mSubKeyFlag != 0 ? 1u : 0u) | ((flags & kOwnLights) << 2) | current;
         item.mLayer = subset->mLayer;
-        item.mWords20[0] = *subsetWords ? (*subsetWords)[i] : 0;
+        item.mSubsetWord = *subsetWords ? (*subsetWords)[i] : 0;
         item.mPlacement = &record->mPlacement;
         item.mState[0] = item.mState[1] = item.mState[2] = 0;
-        item.mWord3c = 0;
+        item.mLightBlock = nullptr;
         item.mMaterialIndex = material;
-        uint32_t state = (subset->mFormat->GetFormatBits() << 4) & kFormatMask;
+        uint32_t state = (subset->mFormat->GetId() << 4) & kFormatMask;
         state |= (pass->mRenderType << 11) & kRenderTypeMask;
         state |= subset->mFlag != 0 ? 1u : 0u;
         bool boneFramed = false;
@@ -181,12 +182,12 @@ void cDisplayList::AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags
             lit = false;
         } else if (flags & kOwnLights) {
             lit = SelectLights(&item, material, &subset->mBounds, &record->mPlacement, layerState);
-        } else if (mWordE4 != mSortedCount) {
+        } else if (mNodeFirstSorted != mSortedCount) {
             // The light state of the item the node's draw began at.
-            const DrawItem &first = mItems.data()[mWordE4];
+            const DrawItem &first = mItems.data()[mNodeFirstSorted];
             item.mState[0] = first.mState[0];
             item.mState[1] = first.mState[1];
-            item.mWord3c = first.mWord3c;
+            item.mLightBlock = first.mLightBlock;
             item.mState[2] |= first.mState[2] & kStateLight;
         } else {
             lit = SelectLights(&item, material, &record->mBounds, &record->mPlacement, layerState);
@@ -198,9 +199,9 @@ void cDisplayList::AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags
         const ShaderInfo *const shader = reinterpret_cast<cShader *>(variant)->GetInfo();
         if (!shader->mFirstPass || !geometry->IsSupported(shader->mFlags[0])) continue;
         item.mMaterial = variant;
-        item.mSortKey = static_cast<int32_t>(shader->m84);
+        item.mSortKey = static_cast<int32_t>(shader->mLayer);
         item.mDepth = 0.0f;
-        if (shader->m84 & 1) {
+        if (shader->mLayer & 1) {
             anyDepthSorted = true;
             const int32_t frameIndex = boneFramed ? subset->mBoneIndices[0] : 0;
             const auto *const frame = static_cast<const AffineTransform3 *>(item.mPlacement) + frameIndex;

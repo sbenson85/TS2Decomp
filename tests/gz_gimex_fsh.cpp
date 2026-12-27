@@ -91,11 +91,40 @@ std::vector<uint32_t> gLog;
 // ---- the recording allocator (both sides' allocator and free) ----
 
 struct Heap {
-    std::vector<void *> blocks; // every block handed out, in order (null once freed)
-    int failAt = -1;            // the allocation (0-based) that fails; -1 none
+    std::vector<void *> blocks;  // every block handed out, in order (null once freed)
+    std::vector<uint32_t> sizes; // as asked for
+    int failAt = -1;             // the allocation (0-based) that fails; -1 none
     int calls = 0;
 };
 Heap gHeap;
+
+// The codec copies sizes rounded up to its alignment, so it reads past the end of some blocks (both sides alike). The slack behind
+// each block keeps that inside mapped memory: at the end of the heap's segment the original crashed in memcpy, in some runs. Reading
+// it is all right; its bytes must be as they were when the block is given back, so nothing writes past the size it asked for.
+constexpr size_t kSlack = 0x100;
+uint8_t SlackByte(size_t offset) { return static_cast<uint8_t>(0xa5 ^ (offset * 0x1d)); }
+
+struct Overwrite {
+    uint32_t size; // of the block
+    size_t offset; // past its end
+};
+std::vector<Overwrite> gOverwrites;
+
+void FillSlack(void *block, uint32_t size)
+{
+    auto *const slack = static_cast<uint8_t *>(block) + size;
+    for (size_t i = 0; i < kSlack; ++i) slack[i] = SlackByte(i);
+}
+
+void CheckSlack(const void *block, uint32_t size)
+{
+    const auto *const slack = static_cast<const uint8_t *>(block) + size;
+    for (size_t i = 0; i < kSlack; ++i) {
+        if (slack[i] == SlackByte(i)) continue;
+        gOverwrites.push_back({size, i});
+        return;
+    }
+}
 
 void *__stdcall FakeAllocate(uint32_t size)
 {
@@ -103,10 +132,11 @@ void *__stdcall FakeAllocate(uint32_t size)
     gLog.push_back(0x1000000u);
     gLog.push_back(size);
     if (index == gHeap.failAt || size > 0x4000000) return nullptr;
-    const size_t bytes = size != 0 ? size : 1;
-    void *const block = std::malloc(bytes);
-    std::memset(block, 0xa5, bytes);
+    void *const block = std::malloc(size + kSlack);
+    std::memset(block, 0xa5, size);
+    FillSlack(block, size);
     gHeap.blocks.push_back(block);
+    gHeap.sizes.push_back(size);
     return block;
 }
 
@@ -119,6 +149,7 @@ uint8_t __stdcall FakeRelease(void *block)
     gLog.push_back(0x2000000u);
     gLog.push_back(block == nullptr ? 0xffffffffu : ordinal);
     if (ordinal != 0) {
+        CheckSlack(block, gHeap.sizes[ordinal - 1]);
         std::free(block);
         gHeap.blocks[ordinal - 1] = nullptr;
     }
@@ -134,18 +165,33 @@ uint32_t Ordinal(const void *block)
 
 void ResetHeap(int failAt)
 {
-    for (void *block : gHeap.blocks) std::free(block);
+    for (size_t i = 0; i < gHeap.blocks.size(); ++i) { // what the case left allocated
+        if (gHeap.blocks[i] == nullptr) continue;
+        CheckSlack(gHeap.blocks[i], gHeap.sizes[i]);
+        std::free(gHeap.blocks[i]);
+    }
     gHeap = Heap{};
     gHeap.failAt = failAt;
     gLog.clear();
 }
 
 struct HeapFakes {
+    explicit HeapFakes(difftest::Context &context) : ctx(context) {}
+    HeapFakes(const HeapFakes &) = delete;
+    HeapFakes &operator=(const HeapFakes &) = delete;
+    ~HeapFakes()
+    {
+        ResetHeap(-1);
+        for (const Overwrite &overwrite : gOverwrites)
+            ctx.Fail("a block of %u bytes was written %zu bytes past its end", overwrite.size, overwrite.offset);
+        gOverwrites.clear();
+    }
+
+    difftest::Context &ctx;
     shape::CodePatch allocate{kAllocate, reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch release{kFreeMemory, reinterpret_cast<const void *>(&FakeRelease)};
     shape::CodePatch ourAllocate{reinterpret_cast<void *>(&gimex::Allocate), reinterpret_cast<const void *>(&FakeAllocate)};
     shape::CodePatch ourRelease{reinterpret_cast<void *>(&gimex::FreeMemory), reinterpret_cast<const void *>(&FakeRelease)};
-    ~HeapFakes() { ResetHeap(-1); }
 };
 
 void CompareLogs(difftest::Context &ctx, const char *what, int index, const std::vector<uint32_t> &a,
@@ -353,7 +399,7 @@ gimex::Instance MakeInstance(const Directory &dir, uint32_t frameCount)
     instance.size = 0x18;
     instance.frameCount = frameCount;
     instance.stream = reinterpret_cast<ifaces::cIGZFile *>(static_cast<uintptr_t>(0x5eed0000));
-    instance.unknown14 = Word(dir.bytes.data());
+    instance.codecData = const_cast<uint8_t *>(dir.bytes.data());
     return instance;
 }
 
@@ -362,7 +408,7 @@ gimex::Instance MakeInstance(const Directory &dir, uint32_t frameCount)
 // 0x87dbad: the description (all 0x100 bytes).
 DIFF_TEST(Gimex_FshAbout, 0x87dbad)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     for (int failAt = -1; failAt < 1; ++failAt) {
         ResetHeap(failAt);
         gimex::About *a = ctx.Original<AboutFn>(kAbout)();
@@ -410,7 +456,7 @@ DIFF_TEST(Gimex_FshIs, 0x87ea4e)
 // 0x87ea9f: the directory reader (fake) and the instance block (allocator fake, failing too).
 DIFF_TEST(Gimex_FshOpen, 0x87ea9f)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     shape::CodePatch reader{kReadDirectory, reinterpret_cast<const void *>(&FakeReadDirectory)};
     shape::CodePatch ourReader{reinterpret_cast<void *>(&gimex::fsh::ReadDirectoryStream),
                                reinterpret_cast<const void *>(&FakeReadDirectory)};
@@ -453,7 +499,7 @@ DIFF_TEST(Gimex_FshOpen, 0x87ea9f)
 // 0x87dc98: synthetic directories through the real back-end helpers.
 DIFF_TEST(Gimex_FshInfo, 0x87dc98)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     std::mt19937 rng(0x87dc98);
     for (int round = 0; round < 3000; ++round) {
         Arena arena;
@@ -517,7 +563,7 @@ DIFF_TEST(Gimex_FshRead, 0x87eb11)
         MakeDirectory(dir, arena, rng, 1000);
         gimex::Instance instance = MakeInstance(dir, static_cast<uint32_t>(dir.count));
         gimex::Info info{};
-        info.unknownC = rng() % 5 == 0 ? 0xffffffffu : static_cast<uint32_t>(rng() % dir.count);
+        info.frame = rng() % 5 == 0 ? 0xffffffffu : static_cast<uint32_t>(rng() % dir.count);
         gScript.answer = static_cast<int32_t>(Pick(rng, {0, 1, 2, 0xffffffff, 0x12345}));
         uint8_t pixels[16];
         const int32_t pitch = static_cast<int32_t>(rng() % 3 ? rng() % 0x400 : rng());
@@ -530,7 +576,7 @@ DIFF_TEST(Gimex_FshRead, 0x87eb11)
             logs[side] = gLog;
         }
         ++ctx.cases;
-        if (result[0] != result[1]) ctx.Fail("case %d frame %d: original %d, ours %d", i, info.unknownC, result[0], result[1]);
+        if (result[0] != result[1]) ctx.Fail("case %d frame %d: original %d, ours %d", i, info.frame, result[0], result[1]);
         CompareLogs(ctx, "Read", i, logs[0], logs[1]);
     }
 }
@@ -538,7 +584,7 @@ DIFF_TEST(Gimex_FshRead, 0x87eb11)
 // 0x87dc79: the directory to its free (fake), the instance to the codecs' free; 1 also for null.
 DIFF_TEST(Gimex_FshClose, 0x87dc79)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     shape::CodePatch freer{kFreeDirectory, reinterpret_cast<const void *>(&FakeFreeDirectory)};
     shape::CodePatch ourFreer{reinterpret_cast<void *>(&gimex::fsh::FreeDirectory),
                               reinterpret_cast<const void *>(&FakeFreeDirectory)};
@@ -551,7 +597,7 @@ DIFF_TEST(Gimex_FshClose, 0x87dc79)
         for (int side = 0; side < 2; ++side) {
             ResetHeap(-1);
             gimex::Instance *instance = null ? nullptr : static_cast<gimex::Instance *>(FakeAllocate(0x18));
-            if (instance != nullptr) instance->unknown14 = directory;
+            if (instance != nullptr) instance->codecData = reinterpret_cast<void *>(static_cast<uintptr_t>(directory));
             gLog.clear();
             result[side] = side == 0 ? ctx.Original<CloseFn>(kClose)(instance) : gimex::fsh::Close(instance);
             logs[side] = gLog;
@@ -565,7 +611,7 @@ DIFF_TEST(Gimex_FshClose, 0x87dc79)
 // 0x87eb94: the zeroed directory of `frames` entries and the instance (allocator fake, failing too).
 DIFF_TEST(Gimex_FshOpenWriter, 0x87eb94)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     std::mt19937 rng(0x87eb94);
     for (int i = 0; i < 300; ++i) {
         const int32_t frames = static_cast<int32_t>(
@@ -586,8 +632,8 @@ DIFF_TEST(Gimex_FshOpenWriter, 0x87eb94)
             if (out[side] != 0xdddd0000) {
                 copy[side] = *instance;
                 out[side] = 0x100 + Ordinal(instance);
-                const uint8_t *d = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(instance->unknown14));
-                copy[side].unknown14 = Ordinal(d);
+                const uint8_t *d = instance->CodecData<const uint8_t>();
+                copy[side].codecData = reinterpret_cast<void *>(static_cast<uintptr_t>(Ordinal(d)));
                 directory[side].assign(d, d + 4 + kEntryBytes * static_cast<uint32_t>(frames));
             }
             logs[side] = gLog;
@@ -611,8 +657,8 @@ DIFF_TEST(Gimex_FshWrite, 0x87ebf5)
     for (int i = 0; i < 300; ++i) {
         gimex::Instance instance{};
         instance.frameCount = Pick(rng, {0, 1, 2, 5, 0xffffffff, 0x80000000, 0x7fffffff});
-        instance.unknownC = rng() % 4 ? rng() % 6 : Pick(rng, {0xffffffff, 0x80000000, 0x7fffffff});
-        instance.unknown14 = rng();
+        instance.frameIndex = rng() % 4 ? rng() % 6 : Pick(rng, {0xffffffff, 0x80000000, 0x7fffffff});
+        instance.codecData = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
         gScript.answer = static_cast<int32_t>(Pick(rng, {0, 1, 2, 0xffffffff}));
         gimex::Info info{};
         uint8_t pixels[4];
@@ -626,12 +672,12 @@ DIFF_TEST(Gimex_FshWrite, 0x87ebf5)
             gLog.clear();
             result[side] = side == 0 ? ctx.Original<WriteFn>(kWrite)(&instance, &info, pixels, pitch)
                                      : gimex::fsh::WriteFrame(&instance, &info, pixels, pitch);
-            index[side] = instance.unknownC;
+            index[side] = instance.frameIndex;
             logs[side] = gLog;
         }
         ++ctx.cases;
         if (result[0] != result[1] || index[0] != index[1])
-            ctx.Fail("case %d (%u of %u): original %d next %u, ours %d next %u", i, start.unknownC, start.frameCount,
+            ctx.Fail("case %d (%u of %u): original %d next %u, ours %d next %u", i, start.frameIndex, start.frameCount,
                      result[0], index[0], result[1], index[1]);
         CompareLogs(ctx, "Write", i, logs[0], logs[1]);
     }
@@ -640,7 +686,7 @@ DIFF_TEST(Gimex_FshWrite, 0x87ebf5)
 // 0x87eb4b: the frames written become the directory's count; the directory writer and free (fakes), the instance freed.
 DIFF_TEST(Gimex_FshCloseWriter, 0x87eb4b)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     shape::CodePatch writer{kWriteDirectory, reinterpret_cast<const void *>(&FakeWriteDirectory)};
     shape::CodePatch freer{kFreeWritten, reinterpret_cast<const void *>(&FakeFreeWritten)};
     // Ours: the same fakes at our functions' entries (the glue calls ours now; the original's addresses serve the original side).
@@ -661,10 +707,10 @@ DIFF_TEST(Gimex_FshCloseWriter, 0x87eb4b)
             gimex::Instance *instance = null ? nullptr : static_cast<gimex::Instance *>(FakeAllocate(0x18));
             if (instance != nullptr) {
                 std::memset(instance, 0, sizeof(*instance));
-                instance->unknownC = written;
+                instance->frameIndex = written;
                 instance->frameCount = 9;
                 instance->stream = stream;
-                instance->unknown14 = Word(directory);
+                instance->codecData = directory;
             }
             gLog.clear();
             result[side] = side == 0 ? ctx.Original<CloseFn>(kWClose)(instance) : gimex::fsh::CloseWriter(instance);
@@ -757,7 +803,7 @@ Frame MakeFrame(std::mt19937 &rng, uint32_t kind)
     info.greenBits = Pick(rng, {5, 6, 8});
     info.blueBits = Pick(rng, {5, 8});
     for (int i = 0; i < 8; ++i)
-        info.unknown45c[i] = rng() % 3 ? static_cast<uint8_t>('a' + rng() % 26) : static_cast<uint8_t>(rng() % 2 ? 0 : ' ');
+        info.name[i] = rng() % 3 ? static_cast<char>('a' + rng() % 26) : (rng() % 2 ? '\0' : ' ');
     std::memcpy(f.info.data(), &info, sizeof(info));
     f.pitch = info.width * 4 + static_cast<int32_t>(4 * (rng() % 3));
     f.pixels.resize(static_cast<size_t>(f.pitch) * static_cast<size_t>(info.height));
@@ -863,7 +909,7 @@ void CompareReads(difftest::Context &ctx, int round, const char *what, const Rea
 // and damaged. The writer's back end (shape encoder, directory writer, compressor) and the reader's are ours on our side, the original on the other.
 DIFF_TEST(Gimex_FshRoundTrip, 0x87eb94)
 {
-    HeapFakes heap;
+    HeapFakes heap(ctx);
     // Reaches wopen 0x87eb94, write 0x87ebf5, wclose 0x87eb4b, open 0x87ea9f, info 0x87dc98, read 0x87eb11 and
     // close 0x87dc79 on each side.
     std::mt19937 rng(0x87ebf5eb);

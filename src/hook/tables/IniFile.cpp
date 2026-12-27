@@ -1,5 +1,6 @@
 #include "app/IniFile.h"
 #include "hook/hooks.h"
+#include "rz/cRZIniFile.h"
 
 namespace {
 
@@ -12,10 +13,12 @@ const HookSpec kHooks[] = {
     {"IniFile_AbsolutePathString", 0x1c1760, 32, 0x2d73041a, reinterpret_cast<void *>(&inifile::AbsolutePathString)},
     {"IniFile_CombinePathString", 0x1c17bd, 32, 0xe49a9f36, reinterpret_cast<void *>(&inifile::CombinePathString)},
     {"IniFile_ResolvePathString", 0x1c33df, 32, 0x79547735, reinterpret_cast<void *>(&inifile::ResolvePathString)},
-    {"cRZIniFile_Construct", 0x9c5d11, 32, 0x20c06431, MemberAddress(&cRZIniFile::Construct)},
-    {"cRZIniFile_Destruct", 0x9c5e5d, 32, 0xbf8b01a3, MemberAddress(&cRZIniFile::Destruct)},
-    {"cRZIniFile_DeletingDestructor", 0x9c5eac, 31, 0x11b1b34e, MemberAddress(&cRZIniFile::DeletingDestructor)},
-    {"cRZIniFile_GetString", 0x9c679f, 32, 0x0cbf02a1, MemberAddress(&cRZIniFile::GetString)},
+    {"cRZIniFile_Construct", 0x9c5d11, 32, 0x20c06431, const_cast<uint8_t *>(&cRZIniFile_Constructor)},
+    {"cRZIniFile_DefaultConstruct", 0x9c5df3, 32, 0x32b70fa5, const_cast<uint8_t *>(&cRZIniFile_DefaultConstructor)},
+    {"cRZIniFile_FileConstruct", 0x9c5d85, 32, 0x3b693832, const_cast<uint8_t *>(&cRZIniFile_FileConstructor)},
+    {"cRZIniFile_Destruct", 0x9c5e5d, 32, 0xbf8b01a3, const_cast<uint8_t *>(&cRZIniFile_Destructor)},
+    {"cRZIniFile_DeletingDestructor", 0x9c5eac, 31, 0x11b1b34e, reinterpret_cast<void *>(&cRZIniFileAdapters::DeletingDestructor)},
+    {"cRZIniFile_GetString", 0x9c679f, 32, 0x0cbf02a1, reinterpret_cast<void *>(&cRZIniFileAdapters::GetString)},
     {"cRZIniFile_TrimLeading", 0x1ad11d, 30, 0xc76b6077, MemberAddress(&cRZIniStringHelpers::TrimLeading)},
     {"cRZIniFile_TrimTrailing", 0x1ad307, 29, 0xea935b76, MemberAddress(&cRZIniStringHelpers::TrimTrailing)},
     {"cRZIniFile_SplitOff", 0x1ad555, 32, 0xa764690e, MemberAddress(&cRZIniStringHelpers::SplitOff)},

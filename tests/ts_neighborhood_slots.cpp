@@ -7,6 +7,7 @@
 // every byte of the object (vtable words normalised, the map head pointers set aside) and the guard bytes around it.
 #include "difftest.h"
 #include "ts_neighborhood_shape.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <random>
@@ -58,7 +59,7 @@ Nb *Make(difftest::Context &ctx, bool original, Guarded &g, uint32_t seed)
     n->mFlags = r();
     n->mFlagByte = uint8_t(r());
     n->mInitialized = uint8_t(r());
-    n->mField6C = r();
+    n->mNextLotNumber = r();
     n->mRefCount = 2 + r() % 6; // Release through a thunk never reaches the destructor
     // Raw values: no slot under test touches them (cleared again before destruction).
     n->mDelegate = reinterpret_cast<void *>(uintptr_t(0x5100 + r() % 16));
@@ -127,9 +128,9 @@ DIFF_TEST(Neighborhood_Slots, 0x47721e)
             }
             ++ctx.cases;
             ++compared;
-            if (blobs[0] != blobs[1]) {
-                size_t at = 0;
-                while (at < blobs[0].size() && at < blobs[1].size() && blobs[0][at] == blobs[1][at]) ++at;
+            // The name's vtable word is a pair: the game's cRZString table there, ours here.
+            if (!vtpair::SameWords(blobs[0], blobs[1])) {
+                const size_t at = vtpair::FirstDiff(blobs[0], blobs[1]);
                 ctx.Fail("face %u slot %u seed %u: word %zu differs (original %x, ours %x)", c.face, c.slot, seed, at,
                          at < blobs[0].size() ? blobs[0][at] : 0, at < blobs[1].size() ? blobs[1][at] : 0);
             }

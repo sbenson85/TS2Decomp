@@ -35,6 +35,7 @@ namespace nGZGraphic4 {
 struct cRenderTargetsState;
 class cIDepthStencilSurface;
 class cIImageSurface;
+class cILockableSurface;
 class cITexture;
 } // namespace nGZGraphic4
 
@@ -60,18 +61,22 @@ public:
     virtual void ClearColour(const int32_t *rect, const float *colour) = 0;                          // 14: colour, depth 1
     virtual void ClearOwn(const int32_t *rect, float depth, uint32_t stencil) = 0;                    // 15: own colour
     virtual float GetAspect() = 0;                                                                   // 16
-    virtual nGZGraphic4::cIImageSurface *GetTargetSurface(uint32_t index) = 0;                       // 17
+    virtual nGZGraphic4::cILockableSurface *GetTargetSurface(uint32_t index) = 0;                       // 17
     virtual nGZGraphic4::cIDepthStencilSurface *GetDepthSurface() = 0;                               // 18
     virtual ~cIRenderTargetTexture() = default;                                                       // 19
 };
 
-class cRenderTargetTexture final : public cIRenderTargetTexture {
+class cRenderTargetTexture : public cIRenderTargetTexture {
 public:
     static constexpr uint32_t kSize = 0x58;
     static constexpr uint32_t kIidTexture = 0x4a95f211; // the cITexture id QueryInterface also answers
     static constexpr uint32_t kFlagDepth = 1, kFlagAspect = 2, kFlagFloat = 4, kFlagRelative = 0x80000000;
 
     static cRenderTargetTexture *__cdecl New(); // 0xab4df0: the director's factory (cdecl, no arguments; hooked)
+    // 0xab4ed0 (cdecl, no arguments): the factory's class id; its one caller is the director's constructor 0xa33bf0
+    // (ours, whose table src/rz/COMDirectorData.cpp holds the id).
+    static constexpr uint32_t kDirectorClassId = 0x2b96cc2b;
+    static uint32_t __cdecl GetClassId();
 
     cRenderTargetTexture();  // 0xab42b0
     ~cRenderTargetTexture() override; // 0xab4560; the deleting destructor 0xab4660 (slot 19)
@@ -97,7 +102,7 @@ public:
     void ClearColour(const int32_t *rect, const float *colour) override;                              // 14: 0xab4730
     void ClearOwn(const int32_t *rect, float depth, uint32_t stencil) override;                       // 15: 0xab4750
     float GetAspect() override { return mAspect; }                                                    // 16: 0xab5a30
-    nGZGraphic4::cIImageSurface *GetTargetSurface(uint32_t index) override;                           // 17: 0xab5ad0
+    nGZGraphic4::cILockableSurface *GetTargetSurface(uint32_t index) override;                           // 17: 0xab5ad0
     nGZGraphic4::cIDepthStencilSurface *GetDepthSurface() override;                                   // 18: 0xab4a90
 
     uint32_t mRefs = 0;                              // +4

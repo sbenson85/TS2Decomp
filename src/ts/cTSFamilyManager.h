@@ -1,6 +1,9 @@
 #pragma once
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
+#include "rz/GameAllocator.h"
+#include "rz/MessageIdSet.h"
+#include "rz/cRZString.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector: the vectors of counted family pointers
 #include "ts/cITSDataContainer.h"
 
@@ -8,6 +11,9 @@
 #include <cstdint>
 #include <list>
 #include <set>
+#include <vector>
+
+class cITSFamily;
 
 // cTSFamilyManager: the neighbourhood's households (cTSFamily objects). RTTI cTSFamilyManager, bases cITSFamilyManager at
 // +0, cITSDataContainer at +4 and cIGZMessageTarget2 at +8. 0x40 bytes; 0x4b5440 allocates and builds one. Vtables 0xdcc3d4
@@ -18,16 +24,19 @@
 // message 0xcded7b51 while recording is on (messages 0xb2 / 0xb5 start / stop it).
 
 // One log entry: a cRZString (vtable, std::string, count) destroyed through its virtual destructor (slot 33, flags 0) as
-// the game's list does. Only built in place by FamilyLogEntry(text).
+// the game's list does.
 struct FamilyLogEntry {
-    alignas(4) uint8_t mString[0x20];
-    explicit FamilyLogEntry(const char *text);
+    cRZString mText;
+    explicit FamilyLogEntry(const char *text) : mText(text) {}
     FamilyLogEntry(const FamilyLogEntry &) = delete;
     FamilyLogEntry &operator=(const FamilyLogEntry &) = delete;
-    ~FamilyLogEntry();
 };
 using FamilyLog = std::list<FamilyLogEntry>; // node 0x28 bytes, as the game's
 static_assert(sizeof(FamilyLog) == 8);
+
+struct OwnedRefPtrVector : RefPtrVector {
+    ~OwnedRefPtrVector() { Destroy(); }
+};
 
 // cITSFamilyManager (the primary face, 27 slots): the original's name and slot order, for the class to implement. Callers of
 // other objects keep using the generated ifaces:: view (same ABI). The virtual destructor is slot 26 (the deleting destructor).
@@ -38,17 +47,17 @@ public:
     virtual uint8_t Load(uint32_t group) = 0;                                                 // slot 5
     virtual void Unload() = 0;                                                                // slot 6
     virtual uint8_t Save() = 0;                                                               // slot 7
-    virtual int32_t GetFamilyWorth(void *family) = 0;                                         // slot 8
+    virtual int32_t GetFamilyWorth(cITSFamily *family) = 0;                                   // slot 8
     virtual void ReportStatistics() = 0;                                                      // slot 9
-    virtual void *FindFamilyByLot(int32_t lot) = 0;                                           // slot 10
-    virtual void *GetFamily(int32_t id) = 0;                                                  // slot 11
-    virtual void *FindFamilyBySlot44(int32_t value) = 0;                                      // slot 12
+    virtual cITSFamily *FindFamilyByLot(int32_t lot) = 0;                                     // slot 10
+    virtual cITSFamily *GetFamily(int32_t id) = 0;                                            // slot 11
+    virtual cITSFamily *FindFamilyByBusinessLot(int32_t value) = 0;                           // slot 12
     virtual uint8_t CreateFamily(void **out, int32_t id) = 0;                                 // slot 13
-    virtual int32_t RemoveFamily(void *family) = 0;                                           // slot 14
+    virtual int32_t RemoveFamily(cITSFamily *family) = 0;                                     // slot 14
     virtual void RemoveEmptyFamilies() = 0;                                                   // slot 15
     virtual int32_t GetFamilyCount() = 0;                                                     // slot 16
-    virtual int32_t AddNeighborToFamily(void *neighbor, void *family, void *previousFamily) = 0; // slot 17
-    virtual int32_t RemoveNeighborFromFamily(void *neighbor, void *family) = 0;               // slot 18
+    virtual int32_t AddNeighborToFamily(void *neighbor, cITSFamily *family, cITSFamily *previousFamily) = 0; // slot 17
+    virtual int32_t RemoveNeighborFromFamily(void *neighbor, cITSFamily *family) = 0;         // slot 18
     virtual void GetFamilyIds(void *ids) = 0;                                                 // slot 19
     virtual void GetHomelessFamilyIds(void *ids) = 0;                                         // slot 20
     virtual uint8_t MoveFamilyIntoLot(int32_t id, int32_t lot) = 0;                           // slot 21
@@ -107,30 +116,30 @@ public:
     // 0x4b6c80 (slot 7): deletes the removed families' records, then saves the families. AL = 1.
     uint8_t Save() override;
     // 0x4b5680 (slot 8, ret 4): the family's funds (slot 53) plus its home lot's worth (slot 59).
-    int32_t GetFamilyWorth(void *family) override;
+    int32_t GetFamilyWorth(cITSFamily *family) override;
     // 0x4b45b0 (slot 9): gathers neighbourhood statistics for a report (see the .cpp).
     void ReportStatistics() override;
     // 0x4b5640 (slot 10, ret 4): the first family whose home lot (slot 42) is the lot, or null.
-    void *FindFamilyByLot(int32_t lot) override;
+    cITSFamily *FindFamilyByLot(int32_t lot) override;
     // 0x4b5540 (slot 11, ret 4): the family with the id (slot 41), or null; id -2 gives the family with the lowest id in
     // 1..31999.
-    void *GetFamily(int32_t id) override;
-    // 0x4b56b0 (slot 12, ret 4): the first family whose slot 44 value matches, or null.
-    void *FindFamilyBySlot44(int32_t value) override;
+    cITSFamily *GetFamily(int32_t id) override;
+    // 0x4b56b0 (slot 12, ret 4): the first family whose business lot (slot 44) matches, or null.
+    cITSFamily *FindFamilyByBusinessLot(int32_t value) override;
     // 0x4b5c00 (slot 13, ret 8): creates a family (see the .cpp). AL = 1, or 0 when no id below 32000 is free.
     uint8_t CreateFamily(void **out, int32_t id) override;
     // 0x4b6920 (slot 14, ret 4): moves a family without a home lot from the families to the removed families. 0 when it was
     // removed, -1 otherwise.
-    int32_t RemoveFamily(void *family) override;
+    int32_t RemoveFamily(cITSFamily *family) override;
     // 0x4b68b0 (slot 15): removes (slot 14) every family with an id that has no members of either kind (slot 24 with 3),
     // moving it out of its lot first (slot 43 with 0).
     void RemoveEmptyFamilies() override;
     // slot 16 (folded 0x3a5a20): the number of families.
     int32_t GetFamilyCount() override { return int32_t(mFamilies.mLast - mFamilies.mFirst); }
     // 0x4b4a40 (slot 17, ret 12): moves a neighbour into a family (see the .cpp). 0, or -1 when it did nothing.
-    int32_t AddNeighborToFamily(void *neighbor, void *family, void *previousFamily) override;
+    int32_t AddNeighborToFamily(void *neighbor, cITSFamily *family, cITSFamily *previousFamily) override;
     // 0x4b6b10 (slot 18, ret 8): removes a neighbour from its family (see the .cpp). 0.
-    int32_t RemoveNeighborFromFamily(void *neighbor, void *family) override;
+    int32_t RemoveNeighborFromFamily(void *neighbor, cITSFamily *family) override;
     // 0x4b55e0 / 0x4b56f0 (slots 19 / 20, ret 4): append the family ids (as 16 bits) to the vector; slot 20 only those of
     // families without a home lot (slot 42 below 1) and with an id in 1..31999.
     void GetFamilyIds(void *ids) override;
@@ -158,16 +167,14 @@ public:
     // 0x4b5180 (slot 3, ret 4): the message handler (see the .cpp).
     bool DoMessage(void *message) override;
 
-    uint32_t mRefCount;              // +0x0c
-    uint32_t mGroup;                 // +0x10 the neighbourhood group the families were loaded for (Load)
-    RefPtrVector mFamilies;          // +0x14 sorted by slot 51, then id (descending)
-    RefPtrVector mRemovedFamilies;   // +0x20 removed since the last save
-    uint8_t mRecording;              // +0x2c messages 0xb2 / 0xb5
-    uint8_t mPad2D[3];               // +0x2d
-    // Built in the constructor's body and destroyed in the destructor's, in the original's order (members with destructors
-    // would be destroyed after the vectors).
-    union { std::set<uint32_t> mMessageIds; }; // +0x30
-    union { FamilyLog mLog; };                 // +0x38
+    uint32_t mRefCount;                 // +0x0c
+    uint32_t mGroup;                    // +0x10 the neighbourhood group the families were loaded for (Load)
+    OwnedRefPtrVector mFamilies;        // +0x14 sorted by slot 51, then id (descending)
+    OwnedRefPtrVector mRemovedFamilies; // +0x20 removed since the last save
+    uint8_t mRecording;                 // +0x2c messages 0xb2 / 0xb5
+    uint8_t mAlignmentPad[3];           // +0x2d
+    MessageIdSet mMessageIds;           // +0x30
+    FamilyLog mLog;                     // +0x38
 };
 static_assert(offsetof(cTSFamilyManager, mRefCount) == 0x0c);
 static_assert(offsetof(cTSFamilyManager, mFamilies) == 0x14);
@@ -186,6 +193,4 @@ struct cTSFamilyManagerAdapters {
     static bool __fastcall QueryInterface(Self *self, void *, uint32_t id, void **out);
     static uint32_t __fastcall Release(Self *self, void *);
     static uint8_t __fastcall UnregisterMessages(Self *self, void *);
-    // the +4 face
-    // the +8 face
 };

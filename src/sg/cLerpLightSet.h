@@ -12,8 +12,8 @@
 // vector of entries is std::vector (the game's instances 0x3c08b0-0x3c0f30 and 0x3c3700 are library code, as is the bitset
 // bound check 0x232e30 in BuildRenderGroupLights).
 //
-// Game code still called (original_calls): the service getter 0x20defb (slots 48 / 49 give the shade lights' source), the
-// light-node registry getter 0x20df51 (slot 7 adds a node, slot 9 removes it). The node's name setter 0xae78f0 and
+// The getters are ours (sg/RoofFaces.h): 0x20defb, the SG system (slot 48 the light map manager, slot 49 the lighting
+// manager: the lights' sources), and 0x20df51, its scene manager (slot 7 adds a node, slot 9 removes one). The node's name setter 0xae78f0 and
 // direction setter 0xaeee30 are ours (sg/SGUtilities.h). The nTSSG lights it makes (cAmbientFromLightMapLight, cShadeLight,
 // cTerrainShadeLight, the two directional shadow lights and cHalfspacePointLight) are ours (sg/nTSSGLights.h, lane
 // 261108n): the creators call our constructors at their C names, as the game calls its own (thiscall, flag 1, each
@@ -39,8 +39,6 @@ struct cLightSet; // sg/cLightingManager.h
 
 class cLerpLightSet : public rz::cRZRefCount {
 public:
-    static constexpr uint32_t kVTable = 0xdbea94;
-
     // What an entry holds (the creators' kind argument). Names follow the light each one makes.
     enum Kind : uint32_t {
         kAmbient = 0,             // the director's ambient light (class 0xc9c81b9b)
@@ -65,13 +63,11 @@ public:
         uint8_t mLerpColor;                        // +0x14 the colour fades (1 at first)
         uint8_t mLerpDirection;                    // +0x15 the direction fades
         uint8_t mLerpValue;                        // +0x16 the value (the falloff, or attribute 0x49e37821) fades
-        uint8_t mPad17;
         float mColor[3];                           // +0x18 the target colour (black at first)
         float mDirection[3];                       // +0x24 the target direction ((0, 0, 1) at first)
         float mValue;                              // +0x30 the target value
         uint8_t mActive;                           // +0x34 kept by Evaluate (1 at first)
         uint8_t mReusable;                         // +0x35 a creator may take it over (1 at first)
-        uint8_t mPad36[2];
 
         // 0x3c0e30.
         Entry();

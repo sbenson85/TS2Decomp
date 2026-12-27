@@ -42,6 +42,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tsdb  # noqa: E402
+import typeflow  # noqa: E402
 
 DEFAULT_CLASSES = ("cTSObject,cTSPerson,cTSTreeSim,cEdithObject,cTSBehaviorNode,cTSBehaviorTree,cTSTreeStackElem,"
                    "cTSTreeStack,cTSPersistSystem")
@@ -176,11 +177,24 @@ def hook_targets():
     return out
 
 
-def compiled_facts(original_classes, vftable_offsets):
+def scoped_tails(names):
+    """{tail: [name, ...]}: each name under every scope-qualified tail it ends with ("a::b::f" under "b::f" and "f"),
+    the names k with k.endswith("::" + tail). A hook target is then matched by one lookup rather than a scan of every
+    compiled name (a scan per hook was most of a derive's time, and so of `ghidra.py annotate`'s)."""
+    by_tail = {}
+    for k in names:
+        i = k.find("::")
+        while i >= 0:
+            by_tail.setdefault(k[i + 2:], []).append(k)
+            i = k.find("::", i + 1)
+    return by_tail
+
+
+def compiled_facts(original_classes, vftable_offsets, interfaces=frozenset()):
     """(structs, impls) from local/pdbfacts.jsonl: our classes' layouts and our hooked functions' signatures."""
     path = tsdb.main_root() / "local" / "pdbfacts.jsonl"
     if not path.exists():
-        return [], []
+        return [], [], []
     udts, fns = {}, {}
     for line in open(path, encoding="utf-8-sig"):
         if not line.strip():
@@ -194,6 +208,9 @@ def compiled_facts(original_classes, vftable_offsets):
 
     def usable(name):  # an empty class of ours (an opaque handle, size 1) has no layout to give: void* behind a pointer
         return name in udts and (udts[name]["size"] > 1 or udts[name]["fields"]) and "<" not in name and "`" not in name and not name.startswith("std::")
+
+    def usable_layout(name):  # a class of ours with members of its own (not a bare interface)
+        return name in udts and bool(udts[name]["fields"])
 
     wanted, queue = set(), []
 
@@ -212,6 +229,11 @@ def compiled_facts(original_classes, vftable_offsets):
             inner = t[:-1]
             if inner in SCALAR_SIZES:
                 return t
+            # Our generated interface (ifaces::X, tools/ifacegen.py) is the image's X: the structure with its vtable.
+            if inner.startswith("ifaces::") and inner[8:] in interfaces:
+                return inner[8:] + "*"
+            if inner in interfaces and not usable_layout(inner):
+                return inner + "*"
             if usable(inner) or inner.endswith(("*", "]")):
                 e = conv(inner)
                 if e and not e.startswith("u8["):
@@ -227,14 +249,19 @@ def compiled_facts(original_classes, vftable_offsets):
         if usable(t):
             want(t)
             return t
+        # A counted or scoped pointer of ours (one pointer member, nothing else): the pointer it holds.
+        u = udts.get(t)
+        if u and u["size"] == 4 and len(u["fields"]) == 1 and u["fields"][0]["off"] == 0 and u["fields"][0]["type"].endswith("*"):
+            return conv(u["fields"][0]["type"])
         return f"u8[{udts[t]['size']}]" if t in udts and udts[t]["size"] else None
 
     # Signatures of hooked functions: the compiled function of that name (skipped when overloads disagree).
+    by_tail = scoped_tails(fns)
     impls = []
     for rva, target in hook_targets().items():
         cands = fns.get(target)
         if not cands:
-            matches = [k for k in fns if k.endswith("::" + target)]
+            matches = by_tail.get(target, [])
             cands = fns[matches[0]] if len(matches) == 1 else []
         if len({(c["cc"], c["this"], c["ret"], tuple(c["params"])) for c in cands}) != 1:
             continue
@@ -252,6 +279,37 @@ def compiled_facts(original_classes, vftable_offsets):
         if best["this"]:
             impl["this"] = conv(best["this"]) or "void*"
         impls.append(impl)
+    # Our hand-written interface classes (a vfptr and nothing else): a structure with one vtable, its slots named and
+    # typed as our declaration has them (tools/pdbfacts: the slot each virtual method sits at), bases' slots included.
+    def virtual_slots(n, depth=0):
+        out = {}
+        for base in udts[n].get("bases", []):
+            if base["off"] == 0 and not base.get("virtual") and base["name"] in udts and depth < 8:
+                out.update(virtual_slots(base["name"], depth + 1))
+        for v in udts[n].get("virtuals", []):
+            out[v["slot"]] = v
+        return out
+
+    iface_classes = []
+    for n, u in udts.items():
+        if u["size"] != 4 or not u.get("vfptr") or u["fields"] or "<" in n or "`" in n or \
+                n.startswith(("std::", "ifaces::")) or n in interfaces:
+            continue
+        vs = virtual_slots(n)
+        if not vs:
+            continue
+        slots, sigs = [], []
+        for i in range(max(vs) + 1):
+            v = vs.get(i)
+            named = bool(v) and not PLACEHOLDER.match(v["name"]) and not re.match(r"vf\d|~|__|slot_?\d", v["name"], re.I)
+            slots.append(f"s{i}_" + (clean(v["name"]) if named else f"vf{i}")[:56])
+            sig = None
+            if named and v["cc"] == "thiscall":
+                ret, ps = conv(v["ret"]), [conv(t) for t in v["params"]]
+                if ret is not None and None not in ps and type_size(ret, udt_sizes) in (0, 1, 2, 4):
+                    sig = {"ret": ret, "params": [{"type": t, "name": f"arg{k + 1}"} for k, t in enumerate(ps)]}
+            sigs.append(sig)
+        iface_classes.append({"name": n, "vftables": [{"offset": 0, "rva": None, "slots": slots, "sigs": sigs}]})
     # Our classes named like original classes are wanted too, with what they reach.
     for name in original_classes:
         want(name)
@@ -260,15 +318,28 @@ def compiled_facts(original_classes, vftable_offsets):
         name = queue.pop()
         u = udts[name]
         skip = set(vftable_offsets.get(name, ())) | ({0} if u.get("vfptr") else set())
-        fields = []
-        for f in u["fields"]:
+        fields, spans = [], []
+
+        def with_bases(n, shift, depth=0):
+            for f in udts[n]["fields"]:
+                yield dict(f, off=f["off"] + shift)
+            for base in udts[n].get("bases", []) if depth < 8 else []:
+                if base["name"] in udts and not base.get("virtual"):
+                    yield from with_bases(base["name"], shift + base["off"], depth + 1)
+
+        for f in with_bases(name, 0):
             if "bits" in f or PLACEHOLDER.match(f["name"]) or "vtable" in f["name"].lower() or f["off"] in skip:
                 continue
             t = conv(f["type"])
-            if t:
+            size = type_size(t, udt_sizes) if t else None
+            # A union of ours (or an anonymous one inside a class) gives several members one offset: the first is kept.
+            if t and size and all(f["off"] >= e or f["off"] + size <= o for o, e in spans):
+                spans.append((f["off"], f["off"] + size))
+                fields.append({"off": f["off"], "type": t, "name": f["name"]})
+            elif t and not size:
                 fields.append({"off": f["off"], "type": t, "name": f["name"]})
         structs.append({"kind": "struct", "name": name, "size": u["size"], "fields": fields, "source": "compiled"})
-    return structs, impls
+    return structs, impls, iface_classes
 
 
 def merge_compiled(layouts, structs):
@@ -286,13 +357,23 @@ def merge_compiled(layouts, structs):
             continue  # an empty marker class of ours (an opaque handle): no layout to give
         mine = {(int(f["off"], 0) if isinstance(f["off"], str) else f["off"]): f for f in hand.get(s["name"], [])}
         fields = []
+        taken = [(o, o + (type_size(h["type"], sizes) or 0)) for o, h in mine.items()]
         for f in s["fields"]:
             h = mine.get(f["off"])
             if h is not None:
-                if type_size(h["type"], sizes) != type_size(f["type"], sizes):
+                # A smaller hand field at the start of an aggregate of ours (a container's first pointer) is a finer view.
+                if (type_size(h["type"], sizes) or 0) >= (type_size(f["type"], sizes) or 0) and                         type_size(h["type"], sizes) != type_size(f["type"], sizes):
                     problems.append(f"{s['name']}+0x{f['off']:x}: db/annotations.jsonl has {h['name']}: {h['type']}, "
                                     f"our code {f['name']}: {f['type']}")
                 continue
+            # A hand field inside this one (the hand layout names a part of an aggregate of ours): the hand layout wins.
+            size = type_size(f["type"], sizes) or 0
+            if any(f["off"] < o < f["off"] + size for o in mine):
+                continue
+            # Sizes as the hand layouts give them (a stand-in of ours may be smaller than the structure it names).
+            if any(f["off"] < e and o < f["off"] + size for o, e in taken):
+                continue
+            taken.append((f["off"], f["off"] + size))
             fields.append(f)
         if s["name"] in hand and s["name"] not in hand_sizes:
             out.append({"kind": "fields", "name": s["name"], "fields": fields, "source": "compiled"})
@@ -323,6 +404,8 @@ def global_facts(pe, funcs):
         for m in CONSTANT.finditer(text):
             constants.setdefault("k" + m.group(1), (m.group(1), m.group(2)))
     for text in texts:
+        if "GameAddress<" not in text:  # READ tries its optional "var =" at every word; most files have no read
+            continue
         for m in READ.finditer(text):
             var, cpp, addr = m.group(1), m.group(2).replace("const ", "").strip(), m.group(3)
             name = None
@@ -375,6 +458,27 @@ def hand_records(prefix):
                 yield f"{name}:{n}", json.loads(line)
 
 
+def fact_vtables(classes, all_classes, interfaces, interface_slots, known):
+    """classes (the typed vtables of the image's classes) plus one structure with one vtable, its slots from the facts,
+    for each interface with no vtable of its own in the image: an abstract base, a working name for an object whose
+    class is not known, or one RTTI knows only as a base (cIGZOStream, cIGZFile, ...: an empty entry in classes, which
+    this replaces). Without it, a pointer typed so had no vtable to call through, and every slot call on it stayed
+    (**(code **)(*p + 0x24))(...) although its slots had facts (lane 261130l)."""
+    image_classes = {c["name"] for c in all_classes if c["vftables"]}
+    out = [k for k in classes if k["vftables"] or k["name"] not in interfaces]
+    for iface in sorted(interfaces - image_classes):
+        facts_by_slot = interface_slots[iface]
+        slots, sigs = [], []
+        for i in range(max(facts_by_slot) + 1):
+            m = facts_by_slot.get(i)
+            slots.append(f"s{i}_" + (("t_" if m.get("tentative") else "") + clean(m["name"]) if m else f"vf{i}")[:56])
+            sigs.append({"ret": fact_type(m["ret"], known),
+                         "params": [{"type": fact_type(q["type"], known), "name": q["name"]} for q in m["params"]]}
+                        if m and not m.get("tentative") else None)
+        out.append({"name": iface, "vftables": [{"offset": 0, "rva": None, "slots": slots, "sigs": sigs}]})
+    return out
+
+
 def load_method_facts():
     facts = []
     for where, m in hand_records("methods"):
@@ -401,7 +505,34 @@ def main():
     all_classes = list(tsdb.jsonl("classes.jsonl"))
     problems = check(layouts, load_method_facts(), all_classes, shared_implementations())
     vft = {c["name"]: [t["offset"] for t in c["vftables"]] for c in all_classes}
-    compiled_structs, compiled_impls = compiled_facts([c["name"] for c in all_classes], vft)
+    # Interfaces with a named slot: each has a structure in the program (the image's class of that name, or one built
+    # from the facts below), so a pointer to it can be typed.
+    interface_slots = {}
+    for m in load_method_facts():
+        if "slot" in m and m.get("iface"):
+            interface_slots.setdefault(m["iface"], {})[m["slot"]] = m
+    extending = {x for _, m in hand_records("methods") if "extends" in m for x in (m["iface"], m["extends"])}
+    interfaces = set(interface_slots) - extending
+    compiled_structs, compiled_impls, compiled_ifaces = compiled_facts([c["name"] for c in all_classes], vft, interfaces)
+    # A hand signature that says only void* where our compiled function names the class takes the class: older
+    # annotations had scalars only, and a getter typed void* leaves every receiver made from its result untyped.
+    by_impl = {c["rva"]: c for c in compiled_impls}
+    refined = 0
+
+    def finer(hand, ours):
+        return ours if hand == "void*" and ours.endswith("*") and ours not in ("void*", "u8*") else hand
+
+    for n, a in enumerate(layouts):
+        c = by_impl.get(a.get("rva")) if a["kind"] == "function" else None
+        if c is None or len(a.get("params", [])) != len(c["params"]):
+            continue
+        new = dict(a, ret=finer(a.get("ret", ""), c["ret"]),
+                   params=[dict(p, type=finer(p["type"], q["type"])) for p, q in zip(a.get("params", []), c["params"])])
+        if new != a:
+            layouts[n] = new
+            refined += 1
+    if refined:
+        print(f"{refined} hand signatures take a class pointer from our compiled function where they said void*")
     compiled_layouts, merge_problems = merge_compiled(layouts, compiled_structs)
     problems += merge_problems
     problems += [p for p in check(layouts + compiled_layouts, [], []) if p not in problems]
@@ -435,13 +566,85 @@ def main():
     for _, m in hand_records("methods"):
         if m.get("class") and "slot" in m:
             methods[(m["class"], m.get("vtable", 0), m["slot"])] = ("t_" if m.get("tentative") else "") + m["name"]
+    # Inherited facts: a slot without a fact of its own takes the fact of the nearest RTTI base whose vtable sits at
+    # the same face (a derived class's slot i overrides, or is, the base's slot i), keyed by the base's name: the
+    # fact's interface, or the class whose primary vtable it was recorded on.
+    base_names, base_sigs = {}, {}
+    for m in load_method_facts():
+        if "slot" not in m or not m.get("iface"):
+            continue
+        keys = [(m["iface"], m["slot"])] + ([(m["class"], m["slot"])] if m.get("class") and not m.get("vtable", 0) else [])
+        for k in keys:
+            base_names.setdefault(k, ("t_" if m.get("tentative") else "") + m["name"])
+            if not m.get("tentative"):
+                base_sigs.setdefault(k, m)
+
+    # Every COM face starts with cIGZUnknown's three slots (no interface fact names it: nothing is called through it alone).
+    for slot, (name, ret, params) in enumerate((("QueryInterface", "bool", [{"type": "u32", "name": "riid"}, {"type": "void*", "name": "out"}]),
+                                                ("AddRef", "u32", []), ("Release", "u32", []))):
+        base_names.setdefault(("cIGZUnknown", slot), name)
+        base_sigs.setdefault(("cIGZUnknown", slot), {"ret": ret, "params": params})
+
+    # Our hand-written interface classes name slots the same way (after the facts: a fact is the checked record).
+    for ic in compiled_ifaces:
+        t = ic["vftables"][0]
+        for i, (slot_name, sig) in enumerate(zip(t["slots"], t["sigs"])):
+            leaf = slot_name.split("_", 1)[1]
+            if leaf != f"vf{i}":
+                base_names.setdefault((ic["name"], i), leaf)
+            if sig:
+                base_sigs.setdefault((ic["name"], i), sig)
+
+    def inherited(table, c, offset, slot):
+        if offset == 0 and (c["name"], slot) in table:
+            return table[(c["name"], slot)]  # the class is itself an interface we declare
+        for base, off in zip(c.get("bases", []), c.get("base_offsets", [])):
+            if off == offset and (base, slot) in table:
+                return table[(base, slot)]
+        return None
 
     wanted = set(args.classes.split(","))
     if not args.no_method_classes:
         # A class with a method fact is typed too, so the fact shows in the pseudo-code (annotating a method of a class
         # outside the default list would otherwise change nothing the decompiler shows).
         wanted |= {c for c, _, _ in methods} & {c["name"] for c in all_classes}
-    known = wanted | {a["name"] for a in layouts + compiled_layouts if a["kind"] in ("struct", "fields")}
+        wanted |= (interfaces | {ic["name"] for ic in compiled_ifaces}) & {c["name"] for c in all_classes}
+        wanted |= {c["name"] for c in all_classes for t in c["vftables"]
+                   if any(inherited(base_names, c, t["offset"], i) for i in range(len(t["entries"])))}
+        wanted |= typeflow.named_classes() & {c["name"] for c in all_classes}  # db/derived-types.jsonl names them
+    # A class takes the fields of its RTTI bases (at the base's offset) where it has none of its own there: a derived
+    # class we have not written yet then shows our base's members by name. Tentative fields stay tentative.
+    have, sizes = {}, {}
+    for a in layouts + compiled_layouts:
+        if a["kind"] in ("struct", "fields"):
+            have.setdefault(a["name"], []).extend(a.get("fields", []))
+        if a["kind"] in ("struct", "enum") and "size" in a:
+            sizes[a["name"]] = a["size"]
+
+    def span(f, shift=0):
+        o = (int(f["off"], 0) if isinstance(f["off"], str) else f["off"]) + shift
+        size = type_size(f["type"], sizes)
+        return (o, o + size) if size else None
+
+    inherited_layouts = []
+    for c in all_classes:
+        if c["name"] not in wanted and c["name"] not in have:
+            continue
+        own = [span(f) for f in have.get(c["name"], [])]
+        if None in own:
+            continue  # a field of its own whose size is not known here: nothing can be placed safely around it
+        spans = own + [(o, o + 4) for o in vft[c["name"]]]
+        new = []
+        for base, shift in zip(c.get("bases", []), c.get("base_offsets", [])):
+            for f in have.get(base, []) if base != c["name"] and shift is not None else []:  # None: a virtual base
+                sp = span(f, shift)
+                if sp and all(sp[0] >= e or sp[1] <= o for o, e in spans):
+                    spans.append(sp)
+                    new.append(dict(f, off=sp[0]))
+        if new:
+            inherited_layouts.append({"kind": "fields", "name": c["name"], "fields": new, "source": "inherited from RTTI bases"})
+    compiled_layouts = compiled_layouts + inherited_layouts
+    known = wanted | interfaces | {a["name"] for a in layouts + compiled_layouts if a["kind"] in ("struct", "fields")}
     shared = shared_implementations()
     typed_by_annotation = {a["rva"] for a in layouts if a["kind"] == "function"}
     # Confirmed signatures per (class, vtable offset, slot); tentative facts only name their slot.
@@ -461,17 +664,45 @@ def main():
             slots, sigs = [], []
             for i, e in enumerate(t["entries"]):
                 sig = signatures.get((c["name"], t["offset"], i))
+                if sig is None and (c["name"], t["offset"], i) not in methods:
+                    m = inherited(base_sigs, c, t["offset"], i)
+                    if m:
+                        sig = {"ret": fact_type(m["ret"], known),
+                               "params": [{"type": fact_type(p["type"], known), "name": p["name"]} for p in m["params"]]}
                 sigs.append(sig)
                 if sig and e not in shared and e not in typed_by_annotation:
                     impl = dict(sig, rva=e, cls=c["name"], offset=t["offset"])
                     prev = impls.setdefault(e, impl)
                     if prev is not impl and (prev["cls"], prev["offset"]) != (c["name"], t["offset"]):
                         prev["conflict"] = True  # one body behind slots of two classes: leave it untyped
-                n = methods.get((c["name"], t["offset"], i)) or named.get(e) or                     (status[e]["name"] if e in status else names.get(e, f"vf{i}"))
+                n = methods.get((c["name"], t["offset"], i)) or inherited(base_names, c, t["offset"], i) or named.get(e) or                     (status[e]["name"] if e in status else names.get(e, f"vf{i}"))
                 n = clean(n).split("::")[-1] if not n.startswith("shared_vf_") else f"vf{i}"
                 slots.append(f"s{i}_{n}"[:60])
             tables.append({"offset": t["offset"], "rva": t["rva"], "slots": slots, "sigs": sigs})
         classes.append({"name": c["name"], "vftables": tables})
+    # Interfaces with no vtable of their own in the image: one from their slot facts.
+    classes = fact_vtables(classes, all_classes, interfaces, interface_slots, known)
+    # Ours: as declared, for an interface the image has no vtable of (most: only RTTI names it as a base).
+    by_name = {k["name"]: k for k in classes}
+    for ic in compiled_ifaces:
+        if ic["name"] not in by_name:
+            classes.append(ic)
+        elif not by_name[ic["name"]]["vftables"]:
+            by_name[ic["name"]]["vftables"] = ic["vftables"]
+
+    # A hand structure's bare `void*` at one of its class's vftable offsets (`vtable: void*`) would replace the typed
+    # vtable pointer (vt, Class_vtbl*) ApplyDb gives the class, and every slot call through it would go untyped (lane
+    # 261116d, cBaseSGRoof). The typed pointer wins, as for our compiled layouts (compiled_facts skips those offsets).
+    vt_offsets = {c["name"]: {t["offset"] for t in c["vftables"]} for c in classes}
+    vt_dropped = 0
+    for n, a in enumerate(layouts):
+        if a["kind"] in ("struct", "fields") and a["name"] in vt_offsets:
+            keep = [f for f in a["fields"] if not (f["off"] in vt_offsets[a["name"]] and f["type"] == "void*")]
+            if len(keep) != len(a["fields"]):
+                vt_dropped += len(a["fields"]) - len(keep)
+                layouts[n] = dict(a, fields=keep)
+    if vt_dropped:
+        print(f"{vt_dropped} hand void* fields at a vftable offset left to the class's typed vtable pointer")
 
     # db/annotations.jsonl "name" entries (facts lanes worked out) override; tentative ones get t_.
     byrva = {f["rva"]: f for f in out_funcs}
@@ -500,7 +731,11 @@ def main():
             renamed += 1
     # Methods of the listed classes and of the structures in db/annotations.jsonl are __thiscall members.
     owners = wanted | {a["name"] for a in layouts if a["kind"] in ("struct", "fields")}
-    members = [f for f in out_funcs if "::" in f["name"] and f["name"].split("::")[0] in owners]
+    # The owner is everything before the last :: (nTSSG::cFloor::Render is cFloor's, in namespace nTSSG). A function in a
+    # secondary vtable receives that face, not the object: never a member here (a typed slot's impl gets the shifted this).
+    secondary = {e for c in all_classes for t in c["vftables"] if t["offset"] for e in t["entries"]}
+    members = [f for f in out_funcs if "::" in f["name"] and f["rva"] not in secondary and
+               (f["name"].split("::")[0] in owners or f["name"].rsplit("::", 1)[0] in owners)]
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     impl_list = [i for i in impls.values() if not i.get("conflict")]
     # Compiled signatures for the hooked functions nothing else types; where a method fact also types one, compare.
@@ -508,7 +743,9 @@ def main():
     for c in compiled_impls:
         other = impls.get(c["rva"])
         if other is not None:
-            if len(other["params"]) != len(c["params"]):
+            # A hook body written as __fastcall(self, edx, ...) is the same method: its two register parameters are no conflict.
+            if len(other["params"]) != len(c["params"]) and not (
+                    c["cc"] == "fastcall" and len(c["params"]) == len(other["params"]) + 2):
                 print(f"problem: {c['rva']}: db/methods gives {len(other['params'])} parameters, our {c['fn']} {len(c['params'])}")
             continue
         if c["rva"] in shared or c["rva"] in typed_by_annotation:
@@ -521,6 +758,10 @@ def main():
     globals_list = global_facts(pe, funcs)
     # Hand-made globals and locals (db/annotations.jsonl kinds "global" and "local"): a global wins over one derived from our code.
     by_global = {g["rva"]: g for g in globals_list}
+    # Pointer cells whose class a game run showed (db/derived-globals.jsonl, tools/argclass.py): only where our code and
+    # the annotations say nothing; tentative, so no name.
+    for g in tsdb.jsonl("derived-globals.jsonl") if (tsdb.ROOT / "db" / "derived-globals.jsonl").exists() else []:
+        by_global.setdefault(g["rva"], {"rva": g["rva"], "type": g["type"]})
     for a in layouts:
         if a["kind"] == "global":
             g = {"rva": a["rva"]}
@@ -558,12 +799,12 @@ def main():
     Path(args.out).write_text(json.dumps({"functions": out_funcs, "globals": globals_list, "comments": comments, "inline": inline, "classes": classes,
                                           "impls": impl_list, "compiled": compiled_list, "missed": missed, "resized": resized,
                                           "members": [m["rva"] for m in members], "annotations": layouts + compiled_layouts,
-                                          "locals": locals_list}),
+                                          "locals": locals_list, "shapes": typeflow.facts_shapes(), "rets": typeflow.facts_rets()}),
                               encoding="utf-8")
     print(f"{len(out_funcs)} names, {len(inline)} inline accessors, {len(classes)} classes, "
           f"{len(members)} member functions, {len(layouts)} annotations, "
           f"{sum(1 for c in classes for t in c['vftables'] for x in t['sigs'] if x)} typed slots, {len(impl_list)} typed implementations, "
-          f"{len(compiled_layouts)} compiled layouts, {len(compiled_list)} compiled signatures, "
+          f"{len(compiled_layouts) - len(inherited_layouts)} compiled layouts, {len(inherited_layouts)} inherited layouts, {len(compiled_list)} compiled signatures, "
           f"{renamed} generic names replaced by ours, "
           f"{len(globals_list)} globals -> {args.out}")
 

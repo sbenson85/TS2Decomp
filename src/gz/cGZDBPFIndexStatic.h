@@ -39,7 +39,7 @@ public:
     uint32_t GetSerializedSize() override;                      // slot 7, 0x9ac730
     void CollectTypes(std::set<uint32_t> *types) override;      // slot 8, 0x9ace20
     void CollectGroups(std::set<uint32_t> *groups) override;    // slot 9, 0x9abfa0
-    uint32_t GetResourceKeyList(cGZDBPFResourceKeyList *list, void *filter) override; // slot 10, 0x9ac4e0
+    uint32_t GetResourceKeyList(cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter) override; // slot 10, 0x9ac4e0
     // Slot 11, folded 0x1ad030: FindRecordForWrite through the vtable (a tail jump).
     cGZDBPFIndexRecord *FindRecord(const cGZPersistResourceKey *key, uint32_t anyResource,
                                    uint32_t resourceZero) override;
@@ -57,12 +57,12 @@ public:
     void SetRecordMemSize(const cGZPersistResourceKey *key, uint32_t memSize) override;
     bool AllEntriesWithin(uint32_t start, uint32_t end) override;                     // slot 16, 0x9b0b10
     bool IsRangeFree(uint32_t start, uint32_t length) override;                       // slot 17, 0x9b0c20
-    bool SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap) override; // slot 18, 0x9ae410
-    void CopyEntries(cGZDBPFIndexEntry *out, void *keyMap) override;                  // slot 19, 0x9b10c0
-    bool SetEntriesFromIndex(const uint32_t *words, uint32_t count, void *keyMap,
+    bool SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap) override; // slot 18, 0x9ae410
+    void CopyEntries(cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap) override;                  // slot 19, 0x9b10c0
+    bool SetEntriesFromIndex(const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                              uint32_t minorVersion) override;                         // slot 20, 0x9aef50
-    void WriteIndexEntries(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion) override; // slot 21, 0x9b16f0
-    void WriteCompressionDirectory(std::vector<uint32_t> *out, void *keyMap,
+    void WriteIndexEntries(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion) override; // slot 21, 0x9b16f0
+    void WriteCompressionDirectory(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                    uint32_t minorVersion) override;                   // slot 22, 0x9b1430
     void SetFlagOnAll() override;                                                     // slot 23, folded 0x140fe0: nothing
 
@@ -98,17 +98,20 @@ struct cGZDBPFIndexStaticAdapters {
     static uint32_t __fastcall GetSerializedSize(Self *self, void *);
     static void __fastcall CollectTypes(Self *self, void *, std::set<uint32_t> *types);
     static void __fastcall CollectGroups(Self *self, void *, std::set<uint32_t> *groups);
-    static uint32_t __fastcall GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, void *filter);
+    static uint32_t __fastcall GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter);
     static cGZDBPFIndexRecord *__fastcall FindRecordForWrite(Self *self, void *, const Key *key, uint32_t anyResource,
                                                              uint32_t resourceZero);
+    // 0x9afdb0 (slot 15, shared only by cGZDBPFIndexStatic and cGZDBPFIndexModifiable): virtual FindRecordForWrite(key, 0, 0)
+    // and replace the low 31 bits of memSize.
+    static void __fastcall SetRecordMemSize(cIGZDBPFIndex *self, void *, const Key *key, uint32_t memSize);
     static bool __fastcall AllEntriesWithin(Self *self, void *, uint32_t start, uint32_t end);
     static bool __fastcall IsRangeFree(Self *self, void *, uint32_t start, uint32_t length);
-    static bool __fastcall SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap);
-    static void __fastcall CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, void *keyMap);
-    static bool __fastcall SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, void *keyMap,
+    static bool __fastcall SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap);
+    static void __fastcall CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap);
+    static bool __fastcall SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                                                uint32_t minorVersion);
-    static void __fastcall WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+    static void __fastcall WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                              uint32_t minorVersion);
-    static void __fastcall WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+    static void __fastcall WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                                      uint32_t minorVersion);
 };

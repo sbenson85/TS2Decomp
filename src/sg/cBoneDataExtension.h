@@ -41,7 +41,7 @@ public:
 // C4250 ("inherits ... via dominance"): intended, as cDataListExtension's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cBoneDataExtension final : public cExtension, public virtual cIBoneDataExtension {
+class cBoneDataExtension : public cExtension, public virtual cIBoneDataExtension {
 public:
     static constexpr uint32_t kClassId = 0xe9075bc5;
     static constexpr uint32_t kVersion = 5; // the type-info record's version (0xa98670)

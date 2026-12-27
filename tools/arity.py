@@ -21,8 +21,8 @@ conditional and direct jumps followed, tail jumps pop what their target pops, ju
                     for the standalone shape's interface slots and forwarded members (JI's mistake was here too).
   hook              every hook-table entry {"name", 0xRVA, ..., &Class::Method} whose replacement resolves to one
                     declaration in src/ (or overloads that agree): its pops against the hooked RVA's ret.
-  interface slot    every virtual a src/ class declares first (not an override; slot numbered after its first base's
-                    slots, a virtual destructor taking one) against what that slot holds in the image: the vtable of
+  interface slot    every virtual a src/ class declares first (not an override; slot numbered after its first
+                    non-virtual base's slots, from 0 when every base is virtual, a virtual destructor taking one) against what that slot holds in the image: the vtable of
                     the subobject where each db/classes.jsonl class has it as an RTTI base (lane KF: the cheat face's
                     slot 6 declared without the argument its `ret 4` pops). All implementations' rets must agree;
                     classes with overloaded virtuals, or a base chain not all in src/, are skipped; a declaration whose
@@ -462,18 +462,36 @@ def declarations(path, raw, dtors=False):
 CLASS_HEAD = re.compile(r"\b(?:class|struct)\s+(?:__declspec\s*\([^)]*\)\s*)?(\w+)\s*(?:final\s*)?(:(?!:)[^{;]*)?\{")
 
 
+def _bare_base(b):
+    b = re.sub(r"\b(public|protected|private|virtual)\b", " ", b)
+    return strip_template_args(b).strip().split("::")[-1].strip()
+
+
 def class_bases(raw):
-    """{class name: its first base's bare name or None} for the class definitions in raw (a name defined twice with
-    different bases maps to "?")."""
+    """{class name: its first non-virtual base's bare name or None} for the class definitions in raw (a name defined
+    twice with different bases maps to "?"). The first non-virtual base is the one whose vtable MSVC extends with the
+    class's new virtuals; a class whose bases are all virtual (`: public virtual cIGZUnknown`) starts a vtable of its own
+    at +0, its new virtuals from slot 0 (lane 261122g: cActiveAnim::EventKeysPushBack is slot 1 of 0xe67e74)."""
     out = {}
     for m in CLASS_HEAD.finditer(blank(raw)):
         base = None
-        if m.group(2):
-            first = S.split_top(m.group(2)[1:])[0] if S.split_top(m.group(2)[1:]) else ""
-            first = re.sub(r"\b(public|protected|private|virtual)\b", " ", first)
-            first = strip_template_args(first).strip().split("::")[-1].strip()
-            base = first or None
+        for b in S.split_top(m.group(2)[1:]) if m.group(2) else []:
+            if not re.search(r"\bvirtual\b", b):
+                base = _bare_base(b) or None
+                break
         out[m.group(1)] = base if out.get(m.group(1), base) == base else "?"
+    return out
+
+
+def class_virtual_bases(raw):
+    """{class name: [its direct virtual bases' bare names]} for the class definitions in raw (only classes that have
+    one). Their virtuals are not in the class's primary vtable, but an override of one is not a new slot either."""
+    out = {}
+    for m in CLASS_HEAD.finditer(blank(raw)):
+        vb = [_bare_base(b) for b in (S.split_top(m.group(2)[1:]) if m.group(2) else [])
+              if re.search(r"\bvirtual\b", b)]
+        if vb:
+            out[m.group(1)] = [b for b in vb if b]
     return out
 
 
@@ -493,18 +511,43 @@ def class_all_bases(raw):
     return out
 
 
-def vtable_slots(decls, bases):
+_TYPE_KEYWORDS = frozenset({"int", "char", "short", "long", "float", "double", "bool", "void",
+                            "signed", "unsigned", "const", "volatile"})
+
+
+def _virtual_key(d):
+    """(name, normalized parameter types) for a virtual declaration: distinguishes a derived class's overload of an
+    inherited virtual (a new slot at the end of the derived vtable in MSVC, e.g. cTSProduct32BitGUID::CopyTo) from an
+    unmarked override of a base virtual."""
+    if d.fn is None:
+        return (d.name, None)
+    sig = []
+    for p in d.fn[2][1:]:
+        p = re.sub(r"=.*$", "", p).strip()
+        m = re.match(r"^(.*?[*&\s])([A-Za-z_]\w*)$", p)
+        if m and m.group(2) not in _TYPE_KEYWORDS:
+            p = m.group(1)
+        sig.append(re.sub(r"\s+", " ", p).replace(" *", "*").replace(" &", "&").strip())
+    return (d.name, tuple(sig))
+
+
+def vtable_slots(decls, bases, vbases=None):
     """{(class, slot): Decl} for the virtual functions src/ classes declare first (not overriding a base's): slots
-    numbered after the base chain's (the first base's, as MSVC lays out the primary vtable; a virtual destructor takes
-    one). A class whose base chain isn't all in src/ or defined twice differently, or that declares an overloaded virtual
-    (MSVC's order for overloads isn't the declaration order), gets no slots."""
+    numbered after the base chain's (the first non-virtual base's, as MSVC lays out the primary vtable; a virtual
+    destructor takes one; with only virtual bases from 0). vbases: {class: [virtual bases]} (class_virtual_bases), whose
+    virtuals a class overrides without starting new slots. A class whose base chain (virtual bases included) isn't all
+    in src/ or defined twice differently, or that declares an overloaded virtual (MSVC's order for overloads isn't the
+    declaration order), gets no slots."""
+    vbases = vbases or {}
     by_class = defaultdict(list)
     defined_in = defaultdict(set)
     for d in decls:
         if d.cls and d.virtual:
             by_class[d.cls].append(d)
             defined_in[d.cls].add(d.path)
-    layout = {}  # class -> [names by slot] or None
+    keys = {id(d): _virtual_key(d) for own in by_class.values() for d in own}  # each is compared many times below
+    layout = {}  # class -> [_virtual_key by slot] or None
+    every = {}  # class -> every virtual's key in its hierarchy (virtual bases included) or None
 
     def names(cls, depth=0):
         if cls in layout:
@@ -520,10 +563,16 @@ def vtable_slots(decls, bases):
             inherited = names(base, depth + 1)
             if inherited is None:
                 return None
-        new = [d for d in own if not d.overrides and d.name not in inherited]
+        known = set(inherited) | set(every.get(base) or ())  # the primary base's virtual bases' too
+        for vb in vbases.get(cls, ()):
+            if names(vb, depth + 1) is None:
+                return None
+            known |= every[vb]
+        new = [d for d in own if not d.overrides and keys[id(d)] not in known]
         if len({d.name for d in new}) != len(new):
-            return None  # overloaded virtuals: MSVC groups them in an order this doesn't model
-        layout[cls] = list(inherited) + [d.name for d in new]
+            return None  # overloaded virtuals in the same class: MSVC groups them in an order this doesn't model
+        layout[cls] = list(inherited) + [keys[id(d)] for d in new]
+        every[cls] = known | set(layout[cls])
         return layout[cls]
 
     out = {}
@@ -532,8 +581,8 @@ def vtable_slots(decls, bases):
         if slots is None:
             continue
         first = len(names(bases[cls]) or []) if bases.get(cls) else 0
-        for n, name in enumerate(slots[first:], first):
-            d = next(d for d in own if d.name == name and not d.overrides)
+        for n, key in enumerate(slots[first:], first):
+            d = next(d for d in own if keys[id(d)] == key and not d.overrides)
             if d.fn is not None:  # a virtual destructor ("~") takes the slot; the deleting form isn't declared
                 out[(cls, n)] = d
     return out
@@ -1550,6 +1599,25 @@ def check(files, rets, funcs=None, report=None, classes=None, facts=None, eax=No
     Returns [dict(kind, verdict, where, rva, detail)]."""
     files = [(str(p).replace("\\", "/"), t) for p, t in files]
     paths = [Path(p) for p, _ in files]
+    aliases, per_file_alias = prepare_types(files)
+    want_file = (lambda p: True) if report is None else (lambda p, r=set(x.replace("\\", "/") for x in report): p in r)
+    findings = []
+    cache = {}
+
+    def ret_of(rva):
+        if rva not in cache:
+            cache[rva] = set(rets(rva))
+        return cache[rva]
+    return _check(files, paths, aliases, per_file_alias, want_file, findings, ret_of, funcs, classes, facts, eax, ecx,
+                  report, width)
+
+
+def prepare_types(files):
+    """Sets up stackcheck's type tables (TYPE_ALIASES, TYPE_SIZES) and ENUMS from all of our source files [(path, text)],
+    and returns (the function-pointer aliases unambiguous across files, {Path: that file's own}). What check() does
+    first; tools/factgen.py uses it to size and type the declarations it reads."""
+    files = [(str(p).replace("\\", "/"), t) for p, t in files]
+    paths = [Path(p) for p, _ in files]
     S.TYPE_ALIASES.clear()
     S.TYPE_SIZES.clear()
     ENUMS.clear()
@@ -1570,16 +1638,12 @@ def check(files, rets, funcs=None, report=None, classes=None, facts=None, eax=No
         for name, ty in per_file_alias[Path(p)].items():
             if aliases.get(name) != ty:
                 aliases[name] = None
-    aliases = {k: v for k, v in aliases.items() if v is not None}
-    want_file = (lambda p: True) if report is None else (lambda p, r=set(x.replace("\\", "/") for x in report): p in r)
-    findings = []
-    cache = {}
+    return {k: v for k, v in aliases.items() if v is not None}, per_file_alias
 
-    def ret_of(rva):
-        if rva not in cache:
-            cache[rva] = set(rets(rva))
-        return cache[rva]
 
+def _check(files, paths, aliases, per_file_alias, want_file, findings, ret_of, funcs, classes, facts, eax, ecx, report,
+           width):
+    """check()'s body, after prepare_types()."""
     def add(kind, v, where, rva, detail):
         findings.append(dict(kind=kind, verdict=v, where=where, rva=f"0x{rva:x}" if rva is not None else None,
                              detail=detail))
@@ -1703,11 +1767,12 @@ def check(files, rets, funcs=None, report=None, classes=None, facts=None, eax=No
 
     # 4. interface slots: a virtual a src/ class declares first, against what that slot holds in the image's vtables
     if classes is not None:
-        bases = {}
+        bases, vbases = {}, {}
         for p, t in files:
             for k, v in class_bases(t).items():
                 bases[k] = v if bases.get(k, v) == v else "?"
-        for (cls, slot), d in sorted(vtable_slots(decls, bases).items(), key=lambda x: (x[1].path, x[1].line)):
+            vbases.update(class_virtual_bases(t))
+        for (cls, slot), d in sorted(vtable_slots(decls, bases, vbases).items(), key=lambda x: (x[1].path, x[1].line)):
             if not want_file(d.path) or d.template:
                 continue
             impls = implementations(classes, cls, slot)
@@ -1882,11 +1947,12 @@ def _eax_findings(kind, files, decls, resolve, called, want_file, funcs, classes
 
     # interface slots: every implementation in the image's vtables
     if classes is not None:
-        bases = {}
+        bases, vbases = {}, {}
         for p, t in files:
             for k, b in class_bases(t).items():
                 bases[k] = b if bases.get(k, b) == b else "?"
-        slots = [(cls, slot, d, cls) for (cls, slot), d in vtable_slots(decls, bases).items()]
+            vbases.update(class_virtual_bases(t))
+        slots = [(cls, slot, d, cls) for (cls, slot), d in vtable_slots(decls, bases, vbases).items()]
         if slot_comments:
             known = {c["name"] for c in classes}  # a bare name may stand for classes of several namespaces
             slots = [(c, s, d, f"{d.ns}::{c}" if d.ns and f"{d.ns}::{c}" in known else i) for c, s, d, i in slots]

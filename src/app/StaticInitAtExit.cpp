@@ -153,6 +153,12 @@ struct PoolChunk {
 // vbtable pointer). Never constructed; the conversion to cIGZUnknown * is the compiler's vbtable adjustment.
 struct VirtualUnknown : virtual cIGZUnknown {};
 
+// What a Delete reference points at: an owning pointer whose deleting destructor sits in slot 0 (slot 762,
+// StartCrashReporter's CrashReportDatabase * at 0x10fdb3c, null under the approved contract).
+struct VirtualDeletable {
+    virtual ~VirtualDeletable() = default;
+};
+
 // What the image's thunk does: the object's destructor, here ours.
 void DestroyAtExit(const AtExitStatic &e)
 {
@@ -176,7 +182,7 @@ void DestroyAtExit(const AtExitStatic &e)
         if (VirtualUnknown *object = *GameAddress<VirtualUnknown *>(e.storage)) static_cast<cIGZUnknown *>(object)->Release();
         break;
     case AtExitKind::Delete:
-        if (void *object = *GameAddress<void *>(e.storage)) VirtualCall<void *(__thiscall *)(void *, uint32_t), 0>(object, 1u);
+        if (VirtualDeletable *object = *GameAddress<VirtualDeletable *>(e.storage)) delete object;
         break;
     case AtExitKind::Variant: VariantClear(GameAddress<VARIANT>(e.storage)); break;
     }

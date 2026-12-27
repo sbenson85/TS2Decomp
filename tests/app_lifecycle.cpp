@@ -5,18 +5,22 @@
 //
 // The world is fakes on both sides: the framework service (g_Framework 0x10c9378: GetSystemService slot 5,
 // RemoveSystemService slot 10, CommandLine slot 21), the services it answers, the cached getters (0x20dde0, 0x20de51 and
-// ours; 0x20df9a, 0x211da3), Sleep, RZMalloc (0x1be3b0 and ours) with the standard message's game vtable patched to log,
+// ours; 0x20df9a; 0x211da3 and ours), Sleep, RZMalloc (0x1be3b0 and ours) with the standard message's game vtable patched to log,
 // the message server (0x9c5a89), the memory snapshot sampler 0x1bbf19, the message-id walk 0x1c081e (and ours), the
 // configuration's save / destructor (0xcb28b0 / 0xcb0ad0) and the exception uploader 0xc28b7d. Every call is logged with
 // its receiver and arguments; the outcome is al, the log, and the application digest (tests/app_fixture.h).
+#include "rz/cRZProcessMemoryInfo.h"
 #include "rz/RZMessageServer.h"
 #include "app_fixture.h"
+#include "vt_pairs.h"
 
 #include "gz/cIGZPropertySet.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/StaticGetters2.h"
+#include "sg/SgSystemService.h"
 #include "ts/cTSAppPropertyFiles.h"
 
+#include <memory>
 #include <utility>
 
 namespace {
@@ -98,12 +102,13 @@ void *__fastcall FwCommandLine(void *, void *)
     return &gCmd;
 }
 
-// The settings service's slot 9: (const service string *name, cIGZAny *value) -> found; the value's game vtable checked.
+// The settings service's slot 9: (const service string *name, cIGZAny *value) -> found; the value's AnyUint32 vtable
+// checked (the game's, or ours on our side: vt_pairs.h).
 uint32_t gSleepValue;
 uint32_t __fastcall SettingsGet(void *self, void *, const GZServiceString *name, uint32_t *any)
 {
     auto *f = static_cast<Fake *>(self);
-    const bool uintVt = any[0] == P(GameAddress<void>(0xd9f534));
+    const bool uintVt = vtpair::IsTable(any[0], 0xd9f534);
     Log("settings.s9(%s, %s %u)", name->c_str(), uintVt ? "AnyUint32" : "?", any[1]);
     if (f->answer[9] & 1) any[1] = gSleepValue;
     return f->answer[9];
@@ -114,7 +119,7 @@ void WINAPI FakeSleep(DWORD ms) { Log("Sleep(%u)", ms); }
 bool gHolderPresent;
 void *__cdecl FakeGetSlot23()
 {
-    Log("GetCachedSlot23");
+    Log("GetGameStateController");
     return &gFakes[kState];
 }
 void *__cdecl FakeGetHolder()
@@ -135,11 +140,16 @@ void *__cdecl FakeGetPainting()
 
 // ---- Shutdown's pieces
 
+// Ours is a real class, so its side stores the compiler's vtable where the original stores 0xda31e0.
+extern "C" const uint8_t ts2_cRZProcessMemoryInfo_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cRZProcessMemoryInfo_vftable=??_7cRZProcessMemoryInfo@rz@@6B@")
+
 uint32_t __fastcall FakeSnapshot(void *self, void *, void *out)
 {
     const auto *w = static_cast<const uint32_t *>(self);
     bool zero = w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0;
-    Log("snapshot(%s %s, %p)", w[0] == P(GameAddress<void>(0xda31e0)) ? "vt" : "?", zero ? "zero" : "data", out);
+    const bool vt = w[0] == P(GameAddress<void>(0xda31e0)) || w[0] == P(&ts2_cRZProcessMemoryInfo_vftable);
+    Log("snapshot(%s %s, %p)", vt ? "vt" : "?", zero ? "zero" : "data", out);
     return 0x3300;
 }
 void *__cdecl FakeMalloc2(uint32_t bytes)
@@ -211,18 +221,21 @@ struct World {
         gFakeVts[kFw][21] = reinterpret_cast<void *>(&FwCommandLine);
         gFakeVts[kSettings][9] = reinterpret_cast<void *>(&SettingsGet);
         Add(c.image.At(0x20dde0), &FakeGetSlot23);
-        Add(reinterpret_cast<void *>(&GetCachedSlot23), &FakeGetSlot23);
+        Add(reinterpret_cast<void *>(&GetGameStateController), &FakeGetSlot23);
         Add(c.image.At(0x20de51), &FakeGetHolder);
         Add(reinterpret_cast<void *>(&GetCachedSingletonB), &FakeGetHolder);
         Add(c.image.At(0x20df9a), &FakeGetHousehold);
+        Add(reinterpret_cast<void *>(&GetCachedSimulator), &FakeGetHousehold);
         Add(c.image.At(0x211da3), &FakeGetPainting);
+        Add(reinterpret_cast<void *>(&nTSSG::GetCachedStateService), &FakeGetPainting);
         Add(c.image.At(0x1bbf19), &FakeSnapshot);
+        Add(MemberAddress(&rz::cRZProcessMemoryInfo::Snapshot), &FakeSnapshot); // ours
         Add(c.image.At(0x1be3b0), &FakeMalloc2);
         Add(reinterpret_cast<void *>(&RZMemory::Malloc), &FakeMalloc2);
         Add(c.image.At(0x9c5a89), &FakeGetServer2);
         Add(reinterpret_cast<void *>(&GetCachedMessageServer), &FakeGetServer2); // ours
         Add(c.image.At(0x1c081e), &FakeWalk6);
-        Add(MemberAddress(&KeyMapWalker::CallSlot6ForEachKey), &FakeWalk6);
+        Add(MemberAddress(&MessageIdSet::RemoveNotifications), &FakeWalk6);
         Add(c.image.At(0xcb28b0), &FakeConfigSave);
         Add(c.image.At(0xcb0ad0), &FakeConfigDestruct);
         Add(MemberAddress(&ts::cTSAppPropertyFiles::Save), &FakeConfigSave); // ours (lane MA)
@@ -237,6 +250,7 @@ struct World {
         messageVt[1] = reinterpret_cast<void *>(&FakeMessageAddRef2);
         messageVt[2] = reinterpret_cast<void *>(&FakeMessageRelease2);
         messageVt[5] = reinterpret_cast<void *>(&FakeMessageSetId);
+        ourMessageSlots.reset(new vtpair::MirrorSlots(0xda4064, messageVt, {1, 2, 5})); // our messages reach the same stand-ins through our table
         gMoreSwitches.clear();
         gMoreSwitches.push_back({"EsperSession", Switch{}});
     }
@@ -249,6 +263,7 @@ struct World {
     }
     template <class F> void Add(void *at, F *fake) { redirects.push_back(std::make_unique<Redirect>(at, reinterpret_cast<void *>(fake))); }
     void *savedMessageVt[12];
+    std::unique_ptr<vtpair::MirrorSlots> ourMessageSlots;
 };
 
 std::string RouteName(Route route) { return route == Route::Adapter ? "adapter" : "own vtable"; }
@@ -329,7 +344,8 @@ DIFF_TEST(cTSAppFW_Shutdown, 0xc2a1e3)
                     result = CallSlot<uint32_t>(app.Face(0), 9);
                 uint8_t block[0x2c];
                 std::memcpy(block, gMessageBlock, sizeof(block));
-                const bool gameVt = *reinterpret_cast<void **>(block) == ctx.image.At<void>(0xda4064);
+                const bool gameVt = vtpair::IsTableOf(*reinterpret_cast<void **>(block),
+                                                       original ? vtpair::Side::Original : vtpair::Side::Ours, 0xda4064);
                 std::memset(block, 0, 4);
                 results[side] = Outcome(result, app.Digest()) + (gameVt ? "msgvt " : "other ") + Hex(block, sizeof(block));
             }

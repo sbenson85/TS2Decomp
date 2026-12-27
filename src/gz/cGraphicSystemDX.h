@@ -55,7 +55,9 @@ public:
     virtual cDeviceDX *GetDevice(uint32_t index) = 0;            // 24 (unchecked)
     virtual IDirect3D9 *GetDirect3D(uint32_t kind) = 0;          // 25
     virtual bool HasDirect3D(uint32_t kind) = 0;                 // 26
-    virtual void *GetVertexDeclarationsManager27() = 0;          // 27 (the same as 18)
+    // A second getter of the vertex declarations manager (0x15a8e0, the same body as slot 18); the shader programs'
+    // ServiceDefines is its only caller.
+    virtual void *UnidentifiedDeclarationsManagerGetter() = 0;   // 27
     virtual cPaletteEntry *GetPalette() = 0;                     // 28
     virtual IDirect3DDevice9 *GetNullDevice() = 0;               // 29
     virtual const char *GetErrorString(long hr) = 0;             // 30: DXGetErrorString9A
@@ -118,7 +120,7 @@ public:
     uint32_t Release() override;                             // 0x15a530; +8 thunk 0x15a586
 
     // ---- the behaviour ----
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x159d90
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x159d90
 
     // ---- cIGraphicSystemDX ----
     void SetCurrentDevice(int32_t index) override;  // 0x15a7e0
@@ -133,7 +135,7 @@ public:
     cDeviceDX *GetDevice(uint32_t index) override;  // 0x159670
     IDirect3D9 *GetDirect3D(uint32_t kind) override; // 0x159750
     bool HasDirect3D(uint32_t kind) override;       // 0x15a090
-    void *GetVertexDeclarationsManager27() override; // 0x15a8e0
+    void *UnidentifiedDeclarationsManagerGetter() override; // 0x15a8e0
     cPaletteEntry *GetPalette() override;           // shared 0x158f90
     IDirect3DDevice9 *GetNullDevice() override;     // 0x15a0d0
     const char *GetErrorString(long hr) override;   // 0x15a8d0
@@ -204,13 +206,11 @@ public:
     uint32_t mServiceId;                  // +0x0c
     bool mRunning;                        // +0x10
     bool mHasReferenceDevice;             // +0x11: adapter 0 has reference-rasterizer caps (HasDirect3D(2))
-    uint8_t mPad12[2];                    // +0x12: never written
-    Direct3DRef mDirect3D;                // +0x14
+    Direct3DRef mDirect3D;                // +0x14 (+0x12..0x13: alignment padding, never written)
     cPaletteEntry mPalette[256];          // +0x18: all black, flags = the index
     std::vector<DeviceRef> mDevices;      // +0x418
     bool mRestorePending;                 // +0x424: mSavedSettings waits to go back on the current device
-    uint8_t mPad425[3];                   // +0x425: never written
-    cDeviceSettings mSavedSettings;       // +0x428 (the constructor clears only its display mode)
+    cDeviceSettings mSavedSettings;       // +0x428 (after padding; the constructor clears only its display mode)
     int32_t mCurrentDevice;               // +0x454 (-1: none)
 };
 

@@ -6,22 +6,19 @@
 #include <cstdint>
 
 // cRZStd (RTTI name): the framework's assertion and report object. Code builds one on the stack (or as a static, at
-// 0x10cb5bc) for a source file and line, then calls one of its three slots (vtable 0xda3e6c):
-//   slot 0 (cdecl, this first): printf-style text, handed to slot 1;
-//   slot 1 (thiscall): an assertion with that text: logged, reported and (per the flags) asked about in a message box;
-//   slot 2 (cdecl, this first): a report line to the log service's group and level, else to the debugger output.
-// Built by Construct (0x1bf920, src/rz/MiscHelpersA.cpp); the slots and their helpers are in src/rz/cRZStd.cpp
-// (lane LZ, F4c).
+// 0x10cb5bc) for a source file and line, then calls one of its three virtual members (the image's vtable 0xda3e6c):
+//   slot 0, Printf (varargs, so cdecl with this first): printf-style text, handed to slot 1;
+//   slot 1, Assert: an assertion with that text: logged, reported and (per the flags) asked about in a message box;
+//   slot 2, Report (varargs): a report line to the log service's group and level, else to the debugger output.
+// The constructor (0x1bf920) is in src/rz/MiscHelpersA.cpp; the slots and their helpers are in src/rz/cRZStd.cpp
+// (lane LZ, F4c). A real class since lane 261204w: our objects carry our compiler's table (OwnVTable(); a vtable pair
+// with 0xda3e6c, tests/vt_pairs.cpp). The class has no destructor: the image's table has no slot for one.
 //
-// The flags (mFlags, set by Construct from the mode): bit 0 asks (the message box), bit 1 reports (to the output
+// The flags (mFlags, set by the constructor from the mode): bit 0 asks (the message box), bit 1 reports (to the output
 // streams and the debugger), bit 2 picks the framework's StdOut stream (its slot 31) over its StdErr (slot 32), bit 3
-// says the assertion prints mFirst as the file; bits 4-7 are the mode.
-struct cRZStd {
-    void *mVTable;
-    uint32_t mFirst;  // +4: the source file's name (a char pointer stored as a word), as given to Construct
-    uint32_t mSecond; // +8: the source line, as given to Construct
-    uint32_t mFlags;  // +0xc: a byte (the upper bits are cleared), see Construct
-
+// says the assertion prints mFile as the file; bits 4-7 are the mode.
+class cRZStd {
+public:
     static constexpr uint32_t kVTable = 0xda3e6c;
     static constexpr uint32_t kDebugLevelRva = 0x10cb5d4; // the framework's debug level, read by every assertion
     static constexpr uint32_t kAskLockRva = 0x10cb5cc;    // the lock object held around the message box
@@ -30,35 +27,35 @@ struct cRZStd {
     static constexpr uint32_t kFlagReport = 2;
     static constexpr uint32_t kFlagStdOut = 4;
     static constexpr uint32_t kFlagWithFile = 8;
-    static constexpr int kSlotAssert = 1;
 
-    // 0x1bf920 (__thiscall, ret 0xc): stores the vtable and the two arguments, then sets mFlags.
-    // Let v = (old mFlags with bits 0 and 2 cleared, bits 1 and 3 set) and mode = the first argument.
-    // mFlags = (v & 0x0f) | ((mode & 0x0f) << 4): the upper bits of the old value are dropped and
-    // the mode nibble takes bits 4-7. A mode nibble of 8 stops there. Otherwise, when the global
-    // byte at RVA 0xff246c is non-zero and the nibble is 4 or 5, bit 3 is cleared; then bit 2 is
-    // set when the high nibble is 4, 5 or 7; then bit 0 is set when the value is below 0x10 or its
-    // high nibble is 1, 2 or 6. Returns this.
-    cRZStd *Construct(uint32_t mode, uint32_t first, uint32_t second);
+    // 0x1bf920 (ret 0xc): keeps the file and line and sets mFlags from the mode: bits 1 and 3 set, bits 0 and 2 clear,
+    // the mode's low nibble in bits 4-7 (the original keeps none of the old bits). A mode nibble of 8 stops there.
+    // Otherwise, when the global byte at RVA 0xff246c is non-zero and the nibble is 4 or 5, bit 3 is cleared; then bit
+    // 2 is set when the nibble is 4, 5 or 7; then bit 0 is set when it is 0, 1, 2 or 6.
+    cRZStd(uint32_t mode, const char *file, uint32_t line);
 
-    // Slot 0, 0x1bfca9 (__cdecl, this first): with a format, the text (1 KB, _vsnprintf_l) goes to slot 1 through the
-    // vtable and its answer is returned; without one, 0.
-    static int32_t __cdecl Printf(cRZStd *self, const char *format, ...);
+    // Slot 0, 0x1bfca9: with a format, the text (1 KB, _vsnprintf_l) goes to Assert through the vtable and its answer
+    // is returned; without one, 0.
+    virtual int32_t __cdecl Printf(const char *format, ...);
     // Slot 1, 0x1bf9c4 (ret 4): the assertion. Returns 0 (go on), 1 (break: the box's Abort or any other answer) or 2
     // (ignore from now on: bits 0 and 1 cleared).
-    int32_t Assert(const char *text);
-    // Slot 2, 0x1bfb92 (__cdecl, this first): a report line in `group` at `level`; returns 0.
-    static int32_t __cdecl Report(cRZStd *self, const char *group, int32_t level, const char *format, ...);
+    virtual int32_t Assert(const char *text);
+    // Slot 2, 0x1bfb92: a report line in `group` at `level`; returns 0.
+    virtual int32_t __cdecl Report(const char *group, int32_t level, const char *format, ...);
 
     uint32_t Mode() const { return (mFlags >> 4) & 0xf; }
-    const char *File() const { return reinterpret_cast<const char *>(static_cast<uintptr_t>(mFirst)); }
+
+    // Our compiler's table, the one our objects carry (src/rz/cRZStd.cpp names it).
+    static const void *OwnVTable();
+
+    const char *mFile; // +4: the source file's name, as given to the constructor
+    uint32_t mLine;    // +8: the source line, as given to the constructor
+    uint32_t mFlags;   // +0xc: a byte (the upper bits are cleared), see the constructor
 };
 static_assert(sizeof(cRZStd) == 0x10, "cRZStd layout");
 
-// The word Construct stores (lane FA): the image's table in a hooked build; an image-free program's is ours
-// (rz/cRZStdTable.cpp; standalone/owned_statics.cpp aliases it).
-TS2_OWNED_STATIC(const OwnedVTable, da3e6c);
-extern "C" const void *ts2_own_vt_da3e6c[3];
+extern "C" const OwnedVTable ts2_cRZStd_vftable;
+inline const void *cRZStd::OwnVTable() { return &ts2_cRZStd_vftable; }
 // The slots' cells (lane FA): the debug level every assertion reads (0 at load: .bss), the lock held around the message
 // box (a cRZCriticalSection built by XC slot 9, 0x13836f, and destroyed by its atexit entry 0xd90741) and the
 // assertions' log group, "ASSERT".

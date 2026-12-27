@@ -6,10 +6,17 @@
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZUnknown.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cITSDataImportExportContext.h"
+#include "ifaces/cITSGameStateController.h"
 #include "ifaces/cITSGlobals.h"
 #include "ifaces/cITSWantInstance.h"
 #include "ifaces/cITSWantSimulator.h"
+#include "ifaces/cTSObject.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cGZAllocatorService.h"
 #include "simantics/ServiceRefVector.h"
@@ -29,7 +36,7 @@ constexpr uint32_t kMsgLotUnloaded = 0xb5;   // everything per sim is dropped
 constexpr uint32_t kSimMessageIid = 0x65297976;   // the message's typed face (QueryInterface on the message)
 constexpr uint32_t kSimMappingIid = 0xdb5c0c2;    // the import context's sim-id mapping (QueryInterface on the context)
 constexpr uint32_t kWantObjectGuid = 0x6d9e58f0;  // FindWantObject: the object kept at +0x94
-constexpr uint32_t kRecord90Guid = 0x8d92dd2e;    // message 0xb3: the definition record whose object is kept at +0x90
+constexpr uint32_t kWantDefRecordGuid = 0x8d92dd2e; // message 0xb3: the definition record whose object is kept in mWantDefRecordObject
 
 // A counted interface pointer released on scope exit (Release is slot 2 of every counted interface).
 class Held {
@@ -47,8 +54,6 @@ public:
 private:
     void *mObject = nullptr;
 };
-
-bool QueryFace(void *object, uint32_t iid, void **out) { return As<::cIGZUnknown>(object)->QueryInterface(iid, out); }
 
 // A counted member assigned as the original's smart pointer does: the new one counted, then the old one released.
 void AssignCounted(void *&slot, void *value)
@@ -69,41 +74,70 @@ void DropCounted(void *&slot)
     }
 }
 
-ifaces::cITSGlobals *Globals() { return As<ifaces::cITSGlobals>(GetCachedSingleton()); }
+// cITSNeighborDataImportExportContext (kSimMappingIid): slots 30 (CopyAll) and 32 (MapId).
+class cISimIdMapping : public padslots::PadAfter<::cIGZUnknown, 27> {
+public:
+    virtual void CopyIds(ServiceBlockVector *ids) = 0;                 // slot 30
+    virtual void UnidentifiedSlot31() = 0;                             // slot 31
+    virtual bool MapId(uint32_t id, uint32_t *out) = 0;                // slot 32
+};
 
-// ---- the typed message (kSimMessageIid) ----
-uint32_t MessageType(void *message) { return VirtualCall<uint32_t(__thiscall *)(void *), 4>(message); }
-bool MessageHasSim(void *message) { return VirtualCall<bool(__thiscall *)(void *), 8>(message); }
-uint16_t MessageSimId(void *message) { return VirtualCall<uint16_t(__thiscall *)(void *), 9>(message); }
+// Slots 30/31 of cITSWantInstance take a full 32-bit dword in the original callers here (tested by ts_want_simulator_gg).
+class cIWantInstanceWordSim : public padslots::PadAfter<::cIGZUnknown, 27> {
+public:
+    virtual void SetParamSimIdWord(uint32_t simId) = 0; // slot 30
+    virtual void SetSimIdWord(uint32_t simId) = 0;      // slot 31
+};
 
-// ---- the import context (cITSDataImportExportContext) and its sim-id mapping ----
-bool ContextGetSegment(void *context, uint32_t iid, void **out)
-{
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 12>(context, iid, out);
-}
-uint32_t ContextGroup(void *context) { return VirtualCall<uint32_t(__thiscall *)(void *), 14>(context); }
-void MappingCopyIds(void *mapping, ServiceBlockVector *ids)
-{
-    VirtualCall<void(__thiscall *)(void *, ServiceBlockVector *), 30>(mapping, ids);
-}
-bool MappingMapId(void *mapping, uint32_t id, uint32_t *out)
-{
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t *), 32>(mapping, id, out);
-}
+// cITSObjectSelector of the object that holds the want check trees (kWantDefRecordGuid; DoMessage 0x487dd0): slots 18
+// (GetBehavior) and 27 (GetMaster).
+class cIWantDefRecord : public padslots::PadAfter<::cIGZUnknown, 15> {
+public:
+    virtual void *GetObject() = 0;         // slot 18
+    virtual void UnidentifiedSlot19() = 0; // slot 19
+    virtual void UnidentifiedSlot20() = 0; // slot 20
+    virtual void UnidentifiedSlot21() = 0; // slot 21
+    virtual void UnidentifiedSlot22() = 0; // slot 22
+    virtual void UnidentifiedSlot23() = 0; // slot 23
+    virtual void UnidentifiedSlot24() = 0; // slot 24
+    virtual void UnidentifiedSlot25() = 0; // slot 25
+    virtual void UnidentifiedSlot26() = 0; // slot 26
+    virtual void *GetMaster() = 0;    // slot 27
+};
+
+// cITSSimulator slots 14 (GetTickFlags) and 26 (IsPaused).
+class cISimulatorClock : public padslots::PadAfter<::cIGZUnknown, 11> {
+public:
+    virtual uint8_t GetTickFlags() = 0; // slot 14
+    virtual void UnidentifiedSlot15() = 0;
+    virtual void UnidentifiedSlot16() = 0;
+    virtual void UnidentifiedSlot17() = 0;
+    virtual void UnidentifiedSlot18() = 0;
+    virtual void UnidentifiedSlot19() = 0;
+    virtual void UnidentifiedSlot20() = 0;
+    virtual void UnidentifiedSlot21() = 0;
+    virtual void UnidentifiedSlot22() = 0;
+    virtual void UnidentifiedSlot23() = 0;
+    virtual void UnidentifiedSlot24() = 0;
+    virtual void UnidentifiedSlot25() = 0;
+    virtual bool IsPaused() = 0; // slot 26
+};
 
 // A want's two sim references (its parameter's sim, slot 15 / 30, and its own sim, slot 11 / 31) moved through the
 // import mapping; an id of 0 or one the mapping does not know stays. The new ids are passed on as whole dwords.
-void RemapSims(void *want, void *mapping)
+void RemapSims(void *want, cISimIdMapping *mapping)
 {
     if (!want || !mapping) return;
-    const int16_t paramSim = VirtualCall<int16_t(__thiscall *)(void *), 15>(want); // GetParamSimId
+    auto *const wantFace = As<ifaces::cITSWantInstance>(want);
+    auto *const wantWord = As<cIWantInstanceWordSim>(want);
+    const int16_t paramSim = wantFace->GetParamSimId();
     uint32_t mapped = 0;
-    if (paramSim != 0 && MappingMapId(mapping, uint32_t(int32_t(paramSim)), &mapped))
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 30>(want, mapped); // SetParamSimId
-    const int16_t ownSim = VirtualCall<int16_t(__thiscall *)(void *), 11>(want); // GetSimId
+    if (paramSim != 0 && mapping->MapId(uint32_t(int32_t(paramSim)), &mapped))
+        wantWord->SetParamSimIdWord(mapped);
+    const int16_t ownSim = wantFace->GetSimId();
     mapped = 0;
-    if (ownSim != 0 && MappingMapId(mapping, uint32_t(int32_t(ownSim)), &mapped))
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 31>(want, mapped); // SetSimId
+    if (ownSim != 0 && mapping->MapId(uint32_t(int32_t(ownSim)), &mapped))
+        wantWord->SetSimIdWord(mapped);
 }
 
 } // namespace wantsim_gg
@@ -115,7 +149,7 @@ using namespace wantsim_gg;
 // 0x551320: the id counter moves on by the ticks since the last call (never back), and the tick is recorded.
 int32_t WantMemoryStore::AdvanceToTick()
 {
-    const uint32_t now = Globals()->GetWantFearService()->GetTick();
+    const uint32_t now = TSGlobals()->GetWantFearService()->GetTick();
     const int32_t elapsed = int32_t(now - lastTick);
     lastTick = now;
     nextId += elapsed > 0 ? elapsed : 0;
@@ -147,14 +181,14 @@ void WantMemoryStore::CollectMemories(MemoryList *out, bool all)
 // the game state controller's slot 19 is called.
 void *cTSWantSimulator::FindWantObject()
 {
-    ifaces::cITSGlobals *globals = Globals();
-    if (!mRef94.object) {
-        void *table = globals->GetObjectTable();
-        void *found = VirtualCall<void *(__thiscall *)(void *, uint32_t), 42>(table, kWantObjectGuid); // FindObjectWithGuid
-        AssignCounted(mRef94.object, found);
-        if (!mRef94.object) VirtualCall<void(__thiscall *)(void *), 19>(globals->GetGameStateController());
+    cITSGlobals *globals = TSGlobals();
+    if (!mWantObject.object) {
+        ifaces::GscObjectTable *table = globals->GetObjectTable();
+        void *found = table->FindObjectWithGuid(kWantObjectGuid);
+        AssignCounted(mWantObject.object, found);
+        if (!mWantObject.object) globals->GetGameStateController()->IsBuildModeOnly();
     }
-    return mRef94.object;
+    return mWantObject.object;
 }
 
 // 0x487dd0 (cIGZMessageTarget2 slot 3): the sim and lot messages. True for every message with the typed face.
@@ -162,27 +196,27 @@ bool cTSWantSimulator::DoMessage(void *message)
 {
     if (!message) return false;
     Held typed;
-    if (!QueryFace(message, kSimMessageIid, typed.Out())) return false;
-    void *const m = typed.Get();
-    switch (MessageType(m)) {
+    if (!As<::cIGZUnknown>(message)->QueryInterface(kSimMessageIid, typed.Out())) return false;
+    auto *const m = static_cast<ifaces::cIGZMessage2Standard *>(typed.Get());
+    switch (m->GetType()) {
     case kMsgObjectDeleted:
-        if (MessageHasSim(m)) {
-            const uint16_t id = MessageSimId(m);
-            if (mRef94.object && VirtualCall<uint16_t(__thiscall *)(void *), 47>(mRef94.object) == id) DropCounted(mRef94.object);
+        if (m->HasData1()) {
+            const uint16_t id = static_cast<uint16_t>(m->GetData1());
+            if (mWantObject.object && As<ifaces::cTSObject>(mWantObject.object)->GetObjectId() == id)
+                DropCounted(mWantObject.object);
         }
         break;
     case kMsgSimDeleted:
     case kMsgSimRemoved:
-        if (MessageHasSim(m)) DeleteSim(int16_t(MessageSimId(m)));
+        if (m->HasData1()) DeleteSim(static_cast<int16_t>(m->GetData1()));
         break;
     case kMsgLotLoaded: {
         mTick = 0;
         for (auto &entry : mMemoryStores) entry.second->AdvanceToTick();
-        void *defs = Globals()->GetObjectDefTable();
-        void *record = VirtualCall<void *(__thiscall *)(void *, uint32_t), 14>(defs, kRecord90Guid); // FindRecord
-        if (record) {
-            if (VirtualCall<void *(__thiscall *)(void *), 27>(record)) record = VirtualCall<void *(__thiscall *)(void *), 27>(record);
-            AssignCounted(mRef90.object, VirtualCall<void *(__thiscall *)(void *), 18>(record));
+        ifaces::GscObjectDefTable *defs = TSGlobals()->GetObjectDefTable();
+        if (auto *record = static_cast<cIWantDefRecord *>(defs->FindRecord(kWantDefRecordGuid))) {
+            if (record->GetMaster()) record = static_cast<cIWantDefRecord *>(record->GetMaster());
+            AssignCounted(mWantDefRecordObject.object, record->GetObject());
         }
         FindWantObject();
         break;
@@ -191,8 +225,8 @@ bool cTSWantSimulator::DoMessage(void *message)
         FlushUpdates();
         break;
     case kMsgLotUnloaded:
-        DropCounted(mRef90.object);
-        DropCounted(mRef94.object);
+        DropCounted(mWantDefRecordObject.object);
+        DropCounted(mWantObject.object);
         mLifetimeWants.clear();
         mMap48.clear();
         mWants.clear();
@@ -223,31 +257,32 @@ bool cTSWantSimulator::DoMessage(void *message)
 bool cTSWantSimulator::Import(ifaces::cITSDataImportExportContext *context)
 {
     bool result = false;
-    Held mapping;
-    if (context && QueryFace(context, kSimMappingIid, mapping.Out())) {
+    Held mappingHeld;
+    if (context && context->QueryInterface(kSimMappingIid, mappingHeld.Out())) {
         Held segment;
-        if (ContextGetSegment(context, kSegmentIid, segment.Out())) {
+        if (context->QueryHeld(kSegmentIid, segment.Out())) {
             result = true;
+            auto *const mapping = static_cast<cISimIdMapping *>(mappingHeld.Get());
             ServiceBlockVector ids{};
-            MappingCopyIds(mapping.Get(), &ids);
+            mapping->CopyIds(&ids);
             for (const uint32_t *it = static_cast<const uint32_t *>(ids.mFirst); it != ids.mLast; ++it) {
                 const uint32_t oldId = *it;
                 uint32_t simWord = 0;
-                if (!MappingMapId(mapping.Get(), oldId, &simWord)) continue;
-                WantResourceKey key{kMemoriesRecordType, ContextGroup(context), oldId, 0};
+                if (!mapping->MapId(oldId, &simWord)) continue;
+                WantResourceKey key{kMemoriesRecordType, context->GetGroup(), oldId, 0};
                 const int16_t simId = int16_t(simWord);
                 if (!ReadSimRecord(simId, &key)) continue;
                 if (WantMemoryStore *store = GetMemoryStore(simId)) {
                     MemoryList memories;
                     store->CollectMemories(&memories, true);
                     for (MemoryNode *node = memories.head->next; node != memories.head; node = node->next)
-                        RemapSims(node->memory, mapping.Get());
+                        RemapSims(node->memory, mapping);
                 }
                 const WantRefList &wants = mWants[simId];
-                for (void **want = wants.mFirst; want != wants.mLast; ++want) RemapSims(*want, mapping.Get());
+                for (void **want = wants.mFirst; want != wants.mLast; ++want) RemapSims(*want, mapping);
                 const WantRefList &fears = mFears[simId];
-                for (void **fear = fears.mFirst; fear != fears.mLast; ++fear) RemapSims(*fear, mapping.Get());
-                RemapSims(mLifetimeWants[simId].object, mapping.Get());
+                for (void **fear = fears.mFirst; fear != fears.mLast; ++fear) RemapSims(*fear, mapping);
+                RemapSims(mLifetimeWants[simId].object, mapping);
             }
             ids.FreeBlock();
         }
@@ -260,7 +295,7 @@ bool cTSWantSimulator::Import(ifaces::cITSDataImportExportContext *context)
 // 0x5516a0: the ids restart at `id`, counted from the current tick.
 void WantMemoryStore::RestartIds(int32_t id)
 {
-    const uint32_t now = Globals()->GetWantFearService()->GetTick();
+    const uint32_t now = TSGlobals()->GetWantFearService()->GetTick();
     nextId = id;
     lastTick = now;
 }
@@ -280,50 +315,45 @@ void cTSWantSimulator::RestartTick(bool advanceFirst)
 namespace wantsim_gg {
 constexpr int32_t kMaxTick = 0x3fffffff; // past it the tick restarts (RestartTick)
 constexpr int32_t kTicksPerUpdate = 2;
-constexpr int32_t kUpdateSteps = 5;      // RunUpdate steps per Update
+constexpr uint32_t kUpdateBudgetMs = 5;  // RunUpdate's time per Update
 constexpr uint8_t kClockRunning = 2;     // the clock's slot 14 flag that lets the tick move
 } // namespace wantsim_gg
 
-// 0x491e00 (slot 38): moves the tick on while the game clock runs, then lets RunUpdate take 5 steps. Byte 0x111 guards
+// 0x491e00 (slot 38): moves the tick on while the game clock runs, then gives RunUpdate 5 ms. Byte 0x111 guards
 // against re-entry.
 void cTSWantSimulator::Update()
 {
-    uint8_t &updating = reinterpret_cast<uint8_t *>(&m110)[1];
-    if (updating) return;
-    updating = 1;
-    void *app = GetCachedSingleton();
-    // ORIGINAL-BUG (unreachable: GetCachedSingleton makes the object when there is none): no app leaves the guard set.
+    if (mUpdating) return;
+    mUpdating = 1;
+    cITSGlobals *app = TSGlobals();
+    // ORIGINAL-BUG (unreachable: TSGlobals makes the object when there is none): no app leaves the guard set.
     if (!app) return;
-    if (void *clock = VirtualCall<void *(__thiscall *)(void *), 3>(app)) {
-        if (!VirtualCall<bool(__thiscall *)(void *), 26>(clock) && (VirtualCall<uint8_t(__thiscall *)(void *), 14>(clock) & kClockRunning)) {
+    if (auto *clock = static_cast<cISimulatorClock *>(app->GetSimulator())) {
+        if (!clock->IsPaused() && (clock->GetTickFlags() & kClockRunning)) {
             mTick += kTicksPerUpdate;
             if (int32_t(mTick) > kMaxTick) RestartTick(true);
         }
     }
-    RunUpdate(kUpdateSteps, 0);
-    updating = 0;
+    RunUpdate(kUpdateBudgetMs, 0);
+    mUpdating = 0;
 }
 
 // 0x496660 (slot 47): the sim's memory ids restart at `nextId`. A sim with no live person and no store is restored first.
 void cTSWantSimulator::SetMemoryIds(uint32_t simWord, int32_t nextId)
 {
     const int16_t simId = int16_t(simWord);
-    WantSimContext context;
-    context.Construct(simId);
+    const WantSimContext context(simId);
     if (!context.person && mMemoryStores.find(simId) == mMemoryStores.end()) RestoreSimWants(simWord);
     GetMemoryStore(simId)->RestartIds(nextId);
-    context.Destruct();
 }
 
 // 0x490520 (slot 48): the same, adding `amount` to the sim's next memory id.
 void cTSWantSimulator::AddMemoryIds(uint32_t simWord, int32_t amount)
 {
     const int16_t simId = int16_t(simWord);
-    WantSimContext context;
-    context.Construct(simId);
+    const WantSimContext context(simId);
     if (!context.person && mMemoryStores.find(simId) == mMemoryStores.end()) RestoreSimWants(simWord);
     GetMemoryStore(simId)->AddToIds(amount);
-    context.Destruct();
 }
 
 // ---- adapters (lane GG) ----

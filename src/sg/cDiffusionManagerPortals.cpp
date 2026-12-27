@@ -1,6 +1,7 @@
 // nTSSG::cDiffusionManager's portal lights (lane 261110l, scenegraph LD1b; src/sg/cDiffusionManager.h): the helpers
 // 0x3c5a60 and 0x3c5c30 and slots 8-11 (0x3c4f20, 0x3c5050, 0x3c48a0, 0x3c4b30; lane 261110m slot 11). The light
 // itself is src/sg/cLightingManagerPortalLight.cpp.
+#include "sg/RoofFaces.h"
 #include "sg/cDiffusionManager.h"
 #include "sg/cLightingManagerDetail.h"
 
@@ -26,29 +27,31 @@ namespace nTSSG {
 namespace {
 
 constexpr uint32_t kPortalIid = 0xfa1c39ed; // the portal face of a node's object
-constexpr uint32_t kPresetColor = 0x10da3d0; // .data, zero at load (slot 11's only): the colour a light starts with
-constexpr uint32_t kYAxis = 0x100e7cc;       // .data (0, 1, 0)
-constexpr uint32_t kZAxis = 0x100e7d8;       // .data (0, 0, 1)
+// The game's three .data vectors: nothing writes any of them, so they are the values the file loads with.
+constexpr float kPresetColor[3] = {0.0f, 0.0f, 0.0f}; // 0x10da3d0 (slot 11's only): the colour a light starts with
+constexpr float kYAxis[3] = {0.0f, 1.0f, 0.0f};       // 0x100e7cc
+constexpr float kZAxis[3] = {0.0f, 0.0f, 1.0f};       // 0x100e7d8
 constexpr double kTwoPi = 6.2831854820251465; // 0xdbed40: the float 2 pi widened
 
 using nGZCompGeom::convex::AddS;
 using nGZCompGeom::convex::DivS;
 using nGZCompGeom::convex::MulS;
 
-uint32_t WordOf(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-void *SceneGraphSystem() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
+void *SceneGraphSystem() { return nTSSG::GetCachedSgSystem(); }
 
 cITSSGSystemManagers *SystemManagers() { return static_cast<cITSSGSystemManagers *>(SceneGraphSystem()); }
 
 // The scene the scene manager (the system's slot 33) holds (its slot 17), not counted.
 nGZSceneGraph::cICompositionTreeNode *TheScene()
 {
-    return SceneOf(SystemManagers()->GetSceneManager());
+    return As<cISceneManagerScene>(SystemManagers()->GetSceneManager())->GetScene();
 }
 
 // The portal node's owner (slot 120), the portal kind object: an nTSSG::cTSObject.
-__forceinline void *OwnerOf(nGZSceneGraph::cICompositionTreeNode *node) { return static_cast<cIPortalNode *>(node)->GetOwner(); }
+__forceinline ifaces::cTSObject *OwnerOf(nGZSceneGraph::cICompositionTreeNode *node)
+{
+    return static_cast<cIPortalNode *>(node)->GetOwner();
+}
 
 // The partition manager the placement reference holds (a counted cIGZUnknown, nTSWorld::cPartitionManager).
 cIPartitionManager *Partitions(const DiffusionRef &ref) { return reinterpret_cast<cIPartitionManager *>(ref.mObject); }
@@ -57,17 +60,20 @@ cIPartitionManager *Partitions(const DiffusionRef &ref) { return reinterpret_cas
 
 void *__cdecl cDiffusionManager::PortalOf(nGZSceneGraph::cICompositionTreeNode *start)
 {
-    void *held = nullptr;
+    cIObject *held = nullptr;
     void *found = nullptr;
     for (nGZSceneGraph::cICompositionTreeNode *node = start; node;) {
-        DropHeld(held); // a failed QueryInterface that wrote a reference leaves it for the next ask to release
-        if (node->QueryInterface(kPortalIid, &held)) {
+        DropObject(held); // a failed QueryInterface that wrote a reference leaves it for the next ask to release
+        void *raw = nullptr;
+        const bool answered = node->QueryInterface(kPortalIid, &raw);
+        held = static_cast<cIObject *>(raw);
+        if (answered) {
             found = held;
             break;
         }
         node = node->GetParent();
     }
-    if (held) ReleaseThroughBase(held);
+    if (held) ReleaseObject(held);
     return found;
 }
 
@@ -78,9 +84,10 @@ bool cDiffusionManager::LotValueBelow100(void *object)
     // call's last two arguments (1, 0) before it.
     float position[3];
     void *const where = As<ifaces::cTSObject>(object)->GetDefinitionKey(position); // slot 42 (0x546a80): the position
-    const uint32_t level = static_cast<uint16_t>(Partitions(mPartitions)->GetLevelAt(where, 0u, 1u));
-    const cLightingManager *const manager = SystemManagers()->GetLightingManager();
-    return static_cast<int16_t>(Call<36>(manager, level)) < 100; // receiver: nTSSG::cLightingManager (slot 36: LotValue)
+    const nTSWorld::WorldPoint *const at = PointAt(where);
+    const uint32_t level = static_cast<uint16_t>(Partitions(mPartitions)->GetLevelAt(at, 0u, 1u));
+    cLightingManager *const manager = SystemManagers()->GetLightingManager();
+    return static_cast<int16_t>(manager->LotValue(level)) < 100;
 }
 
 // Slots 8 and 9: the portal lights of every node of the scene that has a portal kind object (slot 9: only the lots whose
@@ -91,17 +98,16 @@ void cDiffusionManager::PortalLightsOfScene(std::vector<cPortalLight> *out)
     // The scene (counted while it is used)
     nGZSceneGraph::cICompositionTreeNode *const scene = TheScene();
     if (scene) scene->AddRef();
-    nRZSceneGraph::cBranchNodesIIDFilter filter{GameAddress<const void>(nRZSceneGraph::cBranchNodesIIDFilter::kVTable), kPortalIid};
+    nRZSceneGraph::cBranchNodesIIDFilter filter(kPortalIid);
     {
         NodeRange range;
-        scene->MakeIterator44(&range, 0, WordOf(&filter)); // receiver: the scene (a cICompositionTreeNode face)
+        scene->MakeIterator44(&range, 0, &filter); // receiver: the scene (a cICompositionTreeNode face)
         while (!range.AtEnd()) {
             auto *const node = reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(range.mCursor->Get()); // receiver: cISceneNodeIterator
             if (node && OwnerOf(node)) PortalLightsOfNode(node, out); // receiver: the node (slot 120: the portal kind object)
             range.mCursor->Next(); // receiver: cISceneNodeIterator
         }
     }
-    filter.Destruct();
     if (scene) scene->Release();
 }
 
@@ -111,23 +117,22 @@ void cDiffusionManager::PortalLightsOfScenePublicLots(std::vector<cPortalLight> 
     // The scene (counted while it is used)
     nGZSceneGraph::cICompositionTreeNode *const scene = TheScene();
     if (scene) scene->AddRef();
-    nRZSceneGraph::cBranchNodesIIDFilter filter{GameAddress<const void>(nRZSceneGraph::cBranchNodesIIDFilter::kVTable), kPortalIid};
+    nRZSceneGraph::cBranchNodesIIDFilter filter(kPortalIid);
     {
         NodeRange range;
-        scene->MakeIterator44(&range, 0, WordOf(&filter)); // receiver: the scene (a cICompositionTreeNode face)
+        scene->MakeIterator44(&range, 0, &filter); // receiver: the scene (a cICompositionTreeNode face)
         while (!range.AtEnd()) {
             auto *const node = reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(range.mCursor->Get()); // receiver: cISceneNodeIterator
             // The kind object is asked for three times (as the original does): non-null, its slot 99, the lot test.
             if (node && OwnerOf(node)) { // receiver: the node (slot 120: the portal kind object)
-                void *const second = OwnerOf(node); // receiver: the node
-                if (!RawSlot<99, bool>(second)) { // receiver: the portal kind object (class not identified)
+                ifaces::cTSObject *const second = OwnerOf(node); // receiver: the node
+                if (!As<ifaces::cTSObject>(second)->IsKind8Or9()) { // receiver: the portal kind object (class not identified)
                     if (!LotValueBelow100(OwnerOf(node))) PortalLightsOfNode(node, out); // receiver: the node
                 }
             }
             range.mCursor->Next(); // receiver: cISceneNodeIterator
         }
     }
-    filter.Destruct();
     if (scene) scene->Release();
 }
 
@@ -137,14 +142,14 @@ uint32_t cDiffusionManager::PortalLightsOfNode(nGZSceneGraph::cICompositionTreeN
 {
     // The node's object (slot 120, a cTSObject): slot 42 its position (ret 4, a vector through its one argument; the third
     // element is the level as integer bits), slot 101 its tile as three signed bytes (ret 4, through its one argument).
-    void *const object = OwnerOf(node); // receiver: the node (slot 120: its owner)
+    ifaces::cTSObject *const object = OwnerOf(node); // receiver: the node (slot 120: its owner)
     float position[3];
-    const float *const at = static_cast<const float *>(As<ifaces::cTSObject>(object)->GetDefinitionKey(position)); // slot 42: position
+    const float *const at = static_cast<const float *>(object->GetDefinitionKey(position)); // slot 42: position
     nTSWorld::WorldPoint point;
     std::memcpy(&point.level, at + 2, 4);
     int8_t tile[3];
     float ground[3];
-    worldmath::TileBytesToPosition(ground, reinterpret_cast<const int8_t *>(As<ifaces::cTSObject>(object)->GetTileBytes(reinterpret_cast<uint8_t *>(tile)))); // slot 101: the tile
+    worldmath::TileBytesToPosition(ground, reinterpret_cast<const int8_t *>(object->GetTileBytes(reinterpret_cast<uint8_t *>(tile)))); // slot 101: the tile
     point.x = ground[0];
     point.y = ground[1];
     // receiver: nTWorld::cPartitionManager (slot 80 0x818640, ret 0xc). The key it answers is not used (the original
@@ -153,31 +158,30 @@ uint32_t cDiffusionManager::PortalLightsOfNode(nGZSceneGraph::cICompositionTreeN
     if (!static_cast<nTSWorld::cIWorldDB *>(mWorld.mObject)->IsInWorldPoint(&point)) return 0;
 
     uint32_t count = 0;
-    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter{
-        GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable), 0xf, nGZSceneGraph::cILightRefNode::kIid};
+    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter(0xf, nGZSceneGraph::cILightRefNode::kIid);
     {
         NodeRange range;
-        node->MakeIterator44(&range, 0, WordOf(&filter)); // receiver: the node (slot 44)
+        node->MakeIterator44(&range, 0, &filter); // receiver: the node (slot 44)
         while (!range.AtEnd()) {
             // receiver: cISceneNodeIterator
             auto *child = reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(range.mCursor->Get());
             if (PortalOf(child) == static_cast<void *>(node)) {
                 // 0x1d4ab0: the child as interface nGZSceneGraph::cILightRefNode::kIid, into an empty reference (the child asked a second time)
                 child = reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(range.mCursor->Get());
-                void *ref = nullptr;
-                child->QueryInterface(nGZSceneGraph::cILightRefNode::kIid, &ref);
+                void *raw = nullptr;
+                child->QueryInterface(nGZSceneGraph::cILightRefNode::kIid, &raw);
+                nGZSceneGraph::cILightRefNode *const ref = static_cast<nGZSceneGraph::cILightRefNode *>(raw);
                 cPortalLight light;
                 light.Construct();
-                if (MakePortalLight(node, static_cast<nGZSceneGraph::cILightRefNode *>(ref), &light)) {
+                if (MakePortalLight(node, ref, &light)) {
                     out->push_back(light);
                     ++count;
                 }
-                if (ref) RawSlot<2, void>(ref); // receiver: the queried object (Release)
+                if (ref) ref->Release();
             }
             range.mCursor->Next(); // receiver: cISceneNodeIterator
         }
     }
-    filter.Destruct();
     return count;
 }
 
@@ -188,7 +192,7 @@ bool cDiffusionManager::MakePortalLight(nGZSceneGraph::cICompositionTreeNode *no
                                cPortalLight *light)
 {
     OwnerOf(node); // receiver: the node's portal face (slot 120: its owner; not used)
-    const float *const preset = GameAddress<const float>(kPresetColor);
+    const float *const preset = kPresetColor;
     std::memcpy(light->mColor, preset, 12);
     light->FillFromExtension(ref);
     if (nGZCompGeom::NearlyEqual(light->mColor[0], preset[0]) && nGZCompGeom::NearlyEqual(light->mColor[1], preset[1]) &&
@@ -199,8 +203,8 @@ bool cDiffusionManager::MakePortalLight(nGZSceneGraph::cICompositionTreeNode *no
     const nGZSceneGraph::cRigidTransform placed = ref->GetWorldTransform();
     float at[3];
     std::memcpy(at, placed.Translation(), 12);
-    int32_t ground[3];
-    const int32_t level = worldheights::WithLevelOfGround(ground, at)[2];
+    nTSWorld::WorldPoint ground{};
+    const int32_t level = worldheights::WithLevelOfGround(&ground, at)->level;
     light->mPosition[0] = at[0];
     light->mPosition[1] = at[1];
     light->mCell[0] = static_cast<int32_t>(at[0]);
@@ -213,7 +217,7 @@ bool cDiffusionManager::MakePortalLight(nGZSceneGraph::cICompositionTreeNode *no
 
     // The facing: the game's down vector turned by the light's rotation (negated by sign flips, no quieting); when it
     // stands within 0.99 of vertical (in double; a NaN does not), the game's y axis turned by the node's rotation.
-    const float *const down = GameAddress<const float>(kZAxis);
+    const float *const down = kZAxis;
     float facing[3] = {-down[0], -down[1], -down[2]};
     reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&placed)->RotateVector(facing);
     const double z = static_cast<double>(facing[2]);
@@ -221,7 +225,7 @@ bool cDiffusionManager::MakePortalLight(nGZSceneGraph::cICompositionTreeNode *no
         // receiver: the node's portal face (slot 54 0x25cce5 -> 0x25cd00: its world transform, 0x1c bytes)
         const nGZSceneGraph::cRigidTransform own = node->GetWorldTransform();
         float axis[3];
-        std::memcpy(axis, GameAddress<const float>(kYAxis), 12);
+        std::memcpy(axis, kYAxis, 12);
         reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&own)->RotateVector(axis);
         std::memcpy(facing, axis, 12);
     }
@@ -238,10 +242,10 @@ bool cDiffusionManager::MakePortalLight(nGZSceneGraph::cICompositionTreeNode *no
     const float reach = light->mSourceMin[1] > 0.0f ? light->mSourceMin[1] : 0.0f; // maxss (minY, 0): NaN and -0 give 0
     const float s = DivS(reach, AddS(MulS(y, y), MulS(x, x)));
     const float point[3] = {AddS(MulS(x, s), at[0]), AddS(MulS(y, s), at[1]), AddS(MulS(s, 0.0f), at[2])};
-    int32_t reached[3];
-    worldheights::WithLevelOfGround(reached, point);
+    nTSWorld::WorldPoint reached{};
+    worldheights::WithLevelOfGround(&reached, point);
     // receiver: nTSWorld::cPartitionManager (slot 80 0x818640, ret 0xc: the level at a position)
-    light->mReachedLevel = static_cast<int16_t>(Partitions(mPartitions)->GetLevelAt(reached, 0u, 0u));
+    light->mReachedLevel = static_cast<int16_t>(Partitions(mPartitions)->GetLevelAt(&reached, 0u, 0u));
     light->PlaceCorners();
     return true;
 }

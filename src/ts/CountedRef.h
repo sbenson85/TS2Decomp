@@ -40,6 +40,9 @@ public:
             old->Release();
         }
     }
+    // Takes over a reference the caller already owns (one an out-parameter call handed back): the slot must be empty and
+    // no AddRef is made.
+    void Adopt(T *object) { mObject = object; }
     T *Get() const { return mObject; }
     // The slot itself, for a callee that fills it with a counted pointer (empty it first).
     T **Address() { return &mObject; }

@@ -14,17 +14,26 @@
 // capacity). Route 1 also checks AdaptersRoute (a third route) for the hooks kept as adapters.
 #include "code_patch.h"
 #include "difftest.h"
+#include "game_allocator.h"
+#include "kept_file.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cIGZString.h"
+#include "rz/RZMemory.h"
 #include "shape.h"
+#include "simantics/ServiceRefVector.h"
 #include "simantics/cTSBehavior.h"
 
+#include <algorithm>
 #include <climits>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,7 +45,7 @@ using shape::P;
 
 constexpr uint32_t kFactory = 0x469e70;
 constexpr uint32_t kCacheC = 0x10cc290;      // GetCachedSingletonC's cache
-constexpr uint32_t kServiceCache = 0x10faf6c; // CachedServiceGetter<0x10faf6c, ...>'s cache
+constexpr uint32_t kServiceCache = 0x10faf6c; // CachedServiceGetter<ts2_rva_10faf6c, ...>'s cache
 constexpr uint32_t kDirector = 0x10c9390, kDirectorGuard = 0x10c93f4; // the COM director singleton (vtable word) and its guard
 constexpr uint32_t kSizeGuardA = 0x10daa0c, kSizeGuardB = 0x10daa1c;  // slot 30's thread-safe static guards
 constexpr uint32_t kSizeVecA = 0x10daa00, kSizeVecB = 0x10daa10;      // slot 30's static vectors (begin, end, capacity)
@@ -52,10 +61,11 @@ struct SlotSpec {
 const std::vector<SlotSpec> kSpecs[kKinds] = {
     /* kSource */ {{1, 0, -1}, {2, 0, -1}, {11, 0, -1}, {14, 1, -1}, {16, 0, -1}, {19, 3, -1}, {22, 3, -1}, {23, 2, -1}},
     /* kPrims */ {{1, 0, -1}, {2, 0, -1}, {5, 4, -1}, {6, 4, -1}, {7, 2, -1}},
-    /* kTree */ {{0, 2, -1}, {1, 0, -1}, {2, 0, -1}, {8, 0, -1}, {20, 0, -1}, {22, 1, -1}, {30, 1, -1}, {32, 0, -1}, {33, 1, -1}},
-    /* kNode */ {{1, 0, -1}, {2, 0, -1}, {3, 0, -1}, {15, 1, -1}, {19, 1, -1}},
+    /* kTree */ {{0, 2, -1}, {1, 0, -1}, {2, 0, -1}, {8, 0, -1}, {20, 0, -1}, {22, 1, -1}, {28, 1, -1}, {30, 1, -1}, {32, 0, -1},
+                 {33, 1, -1}},
+    /* kNode */ {{1, 0, -1}, {2, 0, -1}, {3, 0, -1}, {6, 0, -1}, {8, 0, -1}, {15, 1, -1}, {19, 1, -1}},
     /* kCache */ {{72, 3, 0}},
-    /* kService */ {{3, 0, -1}, {5, 5, 0}, {16, 2, -1}, {28, 1, -1}, {34, 3, 0}},
+    /* kService */ {{3, 0, -1}, {5, 5, 0}, {16, 2, -1}, {28, 1, -1}, {34, 3, 0}, {36, 3, -1}},
     /* kDb */ {{7, 5, 0}, {10, 1, 0}, {34, 2, 0}},
     /* kRecord */ {{1, 0, -1}, {2, 0, -1}, {26, 1, 0}},
     /* kPersist */ {{1, 0, -1}, {2, 0, -1}, {4, 1, 0}},
@@ -63,7 +73,7 @@ const std::vector<SlotSpec> kSpecs[kKinds] = {
     /* kConstants */ {{1, 0, -1}, {2, 0, -1}, {13, 1, -1}},
     /* kChecker */ {{1, 0, -1}, {2, 0, -1}, {5, 2, -1}, {9, 2, -1}},
     /* kFramework */ {{3, 3, -1}},
-    /* kTarget */ {{3, 0, -1}},
+    /* kTarget */ {{3, 0, -1}, {5, 0, -1}, {7, 0, -1}, {9, 0, -1}, {11, 0, -1}, {14, 0, -1}},
 };
 constexpr unsigned kSlots = 80;
 
@@ -93,6 +103,16 @@ uintptr_t gStackTop;
 const void *gThis;           // the behaviour object under test
 cRZString *gStrings[4];      // strings the case hands in
 bool gFailedSlot;
+
+// The dump cases: the source names are long (a name under 16 characters is the original's formatting bug, see
+// DumpSourceTrees), the trees' nodes may be missing, ListKeys answers the ids in gKeyIds, the dump target's list of
+// sources already dumped and its base path are these.
+bool gDumpWorld;
+std::vector<uint32_t> gKeyIds;
+struct DumpedList {
+    void *first, *last, *end;
+} gDumped;
+std::string gBasePath;
 
 Fake *AllFakes(unsigned &count)
 {
@@ -149,7 +169,13 @@ uint32_t Handle(Fake *self, unsigned slot, const uint32_t *a, unsigned n)
     if (slot == 2 && self->kind != kCache && self->kind != kService && self->kind != kDb) return --self->refs;
     switch (self->kind) {
     case kSource:
-        if (slot == 14) Text(self, reinterpret_cast<void *>(a[0]), 0);
+        if (slot == 14 && gDumpWorld) {
+            char text[32];
+            std::snprintf(text, sizeof text, "dumped-source-%s", self->name);
+            static_cast<cIGZString *>(reinterpret_cast<void *>(a[0]))->FromChar(text);
+        } else if (slot == 14) {
+            Text(self, reinterpret_cast<void *>(a[0]), 0);
+        }
         if (slot == 19 && w) *reinterpret_cast<Fake **>(a[2]) = AddRefd(r & 0x10 ? &gW.record : nullptr);
         // FindTree (0x46c0c5) tests only the low word of the answer: 0x10000 ("not found" with upper bits) comes up too.
         if (slot == 22 && w) *reinterpret_cast<uint32_t *>(a[2]) = (r & 0x10001) ^ 1;
@@ -164,7 +190,10 @@ uint32_t Handle(Fake *self, unsigned slot, const uint32_t *a, unsigned n)
         const unsigned t = unsigned(self - gW.trees);
         if (slot == 0) *reinterpret_cast<Fake **>(a[1]) = AddRefd(&gW.persist);
         if (slot == 20) return (r & 0xffff0000u) | gW.treeNodes[t];
-        if (slot == 22) return P(&gW.nodes[(t * 3 + a[0]) % kNodes]);
+        if (slot == 22) {
+            if (gDumpWorld && (self->ret[22] & 0x20) && a[0] % 3 == 2) return 0; // no such node
+            return P(&gW.nodes[(t * 3 + a[0]) % kNodes]);
+        }
         if (slot == 32) return P(&gTreeNames[t].s);
         return r;
     }
@@ -190,6 +219,19 @@ uint32_t Handle(Fake *self, unsigned slot, const uint32_t *a, unsigned n)
         if (slot == 3) return P(&gW.db);
         if (slot == 5 && (r & 0xff)) *reinterpret_cast<Fake **>(a[2]) = AddRefd(&gW.strings); // GetStringCount (0x469e3e) uses it untested
         if (slot == 34 && (r & 0xff)) *reinterpret_cast<Fake **>(a[2]) = AddRefd(&gW.record); // found: always a record
+        if (slot == 36) { // ListKeys(keys, group, type): the block of 16-byte keys {type, group, id, 0}
+            uint32_t *keys = reinterpret_cast<uint32_t *>(a[0]);
+            const uint32_t count = uint32_t(gKeyIds.size());
+            uint32_t *block = count ? static_cast<uint32_t *>(RZMemory::Malloc(count * 16)) : nullptr;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t key[4] = {a[2], a[1], gKeyIds[i], 0};
+                std::memcpy(block + i * 4, key, 16);
+            }
+            keys[0] = P(block);
+            keys[1] = P(block + count * 4);
+            keys[2] = keys[1];
+            return count;
+        }
         return r;
     case kDb:
         if (slot == 7) *reinterpret_cast<Fake **>(a[2]) = AddRefd(&gW.trees[a[1] % kTrees]); // always (CreateTree uses it)
@@ -197,6 +239,13 @@ uint32_t Handle(Fake *self, unsigned slot, const uint32_t *a, unsigned n)
         return r;
     case kConstants:
         if (slot == 13) Text(self, reinterpret_cast<void *>(a[0]), 13);
+        return r;
+    case kTarget:
+        if (slot == 11) return P(&gDumped);
+        if (slot == 14) return P(gBasePath.c_str());
+        // The target's flags are bools: al is 0 or 1 (the original keeps the byte and prints the numeric id too for any other
+        // value, which no caller makes), the rest of eax is whatever.
+        if (slot == 3 || slot == 5 || slot == 7 || slot == 9) return (r & ~0xffu) | (r & 1);
         return r;
     case kFramework:
         if (slot == 3) *reinterpret_cast<Fake **>(a[2]) = AddRefd(&gW.checker); // always (CheckFramework uses it)
@@ -294,10 +343,18 @@ void BuildWorld(uint32_t seed)
         const uint32_t pick = r() % 4;
         gW.nodes[i].ret[3] = pick == 0 ? r() % 0x100 : pick == 1 ? 0x100 + r() % 8 : pick == 2 ? 0x1000 + r() % 8 : r();
     }
+    // Branch targets (node slots 6 and 8): the three named values, small numbers and any word of 16 bits.
+    std::mt19937 targets(seed ^ 0x7a11u);
+    const auto target = [&]() -> uint32_t {
+        const uint32_t pick = targets() % 6;
+        return pick < 3 ? 0xfffcu + pick : pick == 3 ? targets() % 10 : targets() & 0xffff;
+    };
+    for (Fake &node : gW.nodes) node.ret[6] = target(), node.ret[8] = target();
     for (unsigned t = 0; t < kTrees; ++t) {
         char text[16];
         std::snprintf(text, sizeof text, "tree%u", t);
-        gTreeNames[t].s.Construct(text);
+        // An empty name (the dump falls back to the id) and a one-character one, besides the longer ones.
+        gTreeNames[t].s.Construct(t % 4 == 3 ? "" : t % 4 == 2 ? "x" : text);
     }
 }
 
@@ -354,7 +411,7 @@ void CaptureBreakpoints(Blob &out)
     cTSBehaviorBreakpoints &list = B::Breakpoints();
     out.insert(out.end(), {0xB9B9u, uint32_t(list.size()), uint32_t(list.capacity())});
     for (const cTSBehaviorBreakpoint &bp : list) {
-        out.insert(out.end(), {P(bp.mName.mVTable) == P(GameAddress<void>(cRZString::kVTable)) ? 1u : 0u, bp.mName.mRefCount,
+        out.insert(out.end(), {vtpair::IsTable(P(bp.mName.mVTable), 0xd9b470) ? 1u : 0u, bp.mName.mRefCount,
                                uint32_t(bp.mTreeId), uint32_t(bp.mNode), uint32_t(bp.mName.mString.size())});
         for (char c : bp.mName.mString) out.push_back(uint8_t(c));
     }
@@ -623,9 +680,11 @@ DIFF_TEST(Behavior_Trees, 0x46a1a0)
              return result;
          }}},
         {0x46dc40, {0xff, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46dc40, TreeId(r)); }}},
-        {0x46dd10, {0xff, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46dd10, TreeId(r)); }}},
+        // SaveTree is a bool: its callers test the byte, the original passes the callee's al on, ours the truth value.
+        {0x46dd10, {0xff, [&](int route, B *b, std::mt19937 &r) { return uint32_t((CallRoute(ctx, route, b, 0x46dd10, TreeId(r)) & 0xff) != 0); }}},
         {0x46dbe0, {0xff, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46dbe0, TreeId(r)); }}},
-        {0x46a2a0, {~0u, [&](int route, B *b, std::mt19937 &r) {
+        // GetConstants: its callers read al only (the upper bits of the callee's answer are not part of the result).
+        {0x46a2a0, {0xff, [&](int route, B *b, std::mt19937 &r) {
              out = nullptr;
              const uint32_t result = CallRoute(ctx, route, b, 0x46a2a0, TreeId(r), Word(r), P(&out));
              gLog.push_back(Map(P(out)));
@@ -640,7 +699,8 @@ DIFF_TEST(Behavior_Trees, 0x46a1a0)
         {0x46c010, {~0u, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46c010, TreeId(r), Flag(r), Flag(r)); }}},
         {0x46a3b0, {~0u, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46a3b0, TreeId(r)); }}},
     };
-    for (const auto &c : cases) Run(ctx, "tree", 150, c.second.first, c.second.second);
+    unsigned n = 0;
+    for (const auto &c : cases) Run(ctx, ("tree case " + std::to_string(n++)).c_str(), 150, c.second.first, c.second.second);
 }
 
 // Names and text: GetTreeName, DescribeNode.
@@ -708,24 +768,293 @@ DIFF_TEST(Behavior_Kinds, 0x46f230)
     });
 }
 
-// The two slots that hand file work to original code (LoadBreakpoints 0x46c3e0 -> 0x46f290, DumpTrees 0x46c5a0 -> 0x46c610):
-// the file functions stood in on both routes (one patch of the image function: ours calls it at that address), logging their
-// arguments.
-uint32_t __cdecl StandLoad(void *file)
+// ---- the file functions: LoadBreakpointFile 0x46f290, DumpSourceTrees 0x46c610, DumpNode 0x46ca20, FormatTarget 0x46bf50 ----
+//
+// Both routes work on real files in the sandbox directory (the same name for both): the text a case writes (or the dump a case
+// reads back, byte for byte) goes into the compared log. The original route opens its files with the original's C runtime
+// (fopen 0x83aa0f, fclose 0x838ff4: DumpNode takes the FILE it writes to), ours with ours.
+std::string Scratch(const char *tag, int route)
 {
-    gLog.insert(gLog.end(), {0x10ADu, Map(P(file))});
-    return 0;
+    const std::wstring &wide = difftest::SandboxDir();
+    std::string dir;
+    for (const wchar_t c : wide) dir += static_cast<char>(c);
+    (void)route; // the routes run one after the other, so one name serves all and the logged paths agree
+    return dir + "ts2_zt_" + tag + ".txt";
 }
-void __cdecl StandDump(void *self, void *source, void *target)
+
+void WriteText(const std::string &path, const std::string &text)
 {
-    gLog.insert(gLog.end(), {0xD0D0u, Map(P(self)), Map(P(source)), Map(P(target))});
+    if (FILE *f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+    }
 }
-DIFF_TEST(Behavior_FileSlots, 0x46c5a0)
+
+// A text file the code only reads: the three routes of a seed get the same text, so it is written once for them.
+class InputFile {
+public:
+    explicit InputFile(std::string path) : mPath(std::move(path)) {}
+    ~InputFile() { std::remove(mPath.c_str()); }
+    void Hold(const std::optional<std::string> &text) // none: no such file
+    {
+        const bool held = mSet && text == mText;
+        if (!held && text) WriteText(mPath, *text);
+        if (!held && !text) std::remove(mPath.c_str());
+        mText = text;
+        mSet = true;
+    }
+
+private:
+    std::string mPath;
+    std::optional<std::string> mText;
+    bool mSet = false;
+};
+
+void LogBytes(const std::vector<uint8_t> &bytes)
 {
-    shape::CodePatch load(0x46f290, reinterpret_cast<const void *>(&StandLoad));
-    shape::CodePatch dump(0x46c610, reinterpret_cast<const void *>(&StandDump));
-    Run(ctx, "load", 20, 0, [&](int route, B *b, std::mt19937 &r) { return CallRoute(ctx, route, b, 0x46c3e0, Word(r)); });
-    Run(ctx, "dump", 60, 0, [&](int route, B *b, std::mt19937 &) { return CallRoute(ctx, route, b, 0x46c5a0, P(&gW.target)); });
+    gLog.insert(gLog.end(), {0xF11Eu, uint32_t(bytes.size())});
+    gLog.insert(gLog.end(), bytes.begin(), bytes.end());
+}
+
+// The file's bytes into the log (a missing file as its own marker), the file removed.
+void TakeFile(const std::string &path, bool skipHeader = false)
+{
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        gLog.insert(gLog.end(), {0xF11Eu, 0xFFFFFFFFu});
+        return;
+    }
+    std::vector<uint8_t> bytes;
+    for (int c; (c = std::fgetc(f)) != EOF;) bytes.push_back(uint8_t(c));
+    std::fclose(f);
+    std::remove(path.c_str());
+    if (skipHeader) {
+        // ORIGINAL-BUG (DumpSourceTrees): the header line is the source name's std::string passed to fprintf by value, so %s
+        // prints the bytes of the cRZString's vtable (code addresses) up to the first zero byte; ours prints the name. Only
+        // that each such line is there and ended is compared. A header is the first line of the file or the one after the blank
+        // line that closes the previous source's trees.
+        std::vector<uint8_t> body;
+        size_t pos = 0;
+        bool header = true;
+        while (pos < bytes.size()) {
+            const auto eol = std::find(bytes.begin() + pos, bytes.end(), uint8_t('\n'));
+            const size_t next = eol == bytes.end() ? bytes.size() : size_t(eol - bytes.begin()) + 1;
+            if (header) {
+                gLog.push_back(eol == bytes.end() ? 0u : 1u);
+            } else {
+                body.insert(body.end(), bytes.begin() + pos, bytes.begin() + next);
+            }
+            const size_t length = next - pos;
+            header = !header && (length == 1 || (length == 2 && bytes[pos] == '\r'));
+            pos = next;
+        }
+        bytes = body;
+    }
+    LogBytes(bytes);
+}
+
+std::string BreakpointFileText(std::mt19937 &r)
+{
+    const char *eol = r() % 3 == 0 ? "\r\n" : "\n";
+    const int count = r() % 6 == 0 ? int(r() % 3) - 1 : int(r() % 5);
+    std::string text = std::string(r() % 7 == 0 ? " " : "") + std::to_string(count) + eol;
+    const unsigned entries = r() % 6; // the file may hold fewer or more than it says
+    for (unsigned i = 0; i < entries; ++i) {
+        const uint32_t pick = r() % 5;
+        text += pick == 0 ? "" : pick == 1 ? "name with spaces" : "f" + std::to_string(r() % 3) + "-0";
+        text += eol;
+        const uint32_t id = r() % 6;
+        text += id == 0 ? "abc" : id == 1 ? "-" + std::to_string(r() % 50) : id == 2 ? std::to_string(r() % 70000) + "x" : std::to_string(0x100 + r() % 0x3000);
+        text += eol;
+        text += r() % 6 == 0 ? "" : std::to_string(int(r() % 20) - 3);
+        if (i + 1 < entries || r() % 2) text += eol;
+    }
+    return text;
+}
+
+// A tree id the fake cache answers (its instance is not one that misses), with upper bits now and then.
+uint32_t DumpTreeId(std::mt19937 &r)
+{
+    uint32_t id = TreeId(r) & 0xffff;
+    while (uint32_t(int32_t(int16_t(id))) % 7 == 6) ++id;
+    return id & 0xffff;
+}
+
+// The world of a dump: long source names, trees that are always found, the keys the service lists, the target's list of
+// sources already dumped (a few of the fake sources) and its base path.
+void PrepareDump(int route, B *b, std::mt19937 &r)
+{
+    gDumpWorld = true;
+    gW.cache.ret[72] |= 1;
+    for (Fake &node : gW.nodes) node.ret[3] &= 0xffff;
+    if (!b->mPrimitives) b->mPrimitives = reinterpret_cast<cIGZUnknown *>(AddRefd(&gW.prims));
+    if (!b->mPrivateSource) b->mPrivateSource = reinterpret_cast<cTSBehaviorSource *>(AddRefd(&gW.sources[0]));
+    gKeyIds.clear();
+    for (unsigned n = r() % 5; n; --n) gKeyIds.push_back(DumpTreeId(r) | (r() % 6 == 0 ? r() & 0xffff0000u : 0u));
+    static std::vector<void *> dumped;
+    dumped.clear();
+    for (unsigned n = r() % 4; n; --n) dumped.push_back(&gW.sources[r() % kSources]);
+    gDumped = {dumped.data(), dumped.data() + dumped.size(), dumped.data() + dumped.size()};
+    gBasePath = Scratch("dump", route);
+}
+
+void RemoveDump()
+{
+    for (const char *name : {"", "dumped-source-f0.txt", "dumped-source-f1.txt", "dumped-source-f2.txt"})
+        std::remove((gBasePath + name).c_str());
+}
+
+void TakeDump()
+{
+    for (const char *name : {"", "dumped-source-f0.txt", "dumped-source-f1.txt", "dumped-source-f2.txt"})
+        TakeFile(gBasePath + name, true);
+    gDumpWorld = false;
+}
+
+// The image's C runtime is not initialised under the harness (its stream table is empty), so the original's fopen 0x83aa0f,
+// fprintf 0x46f6a0, fclose 0x838ff4, _snprintf 0x176ff0 and atoi 0x830972 stand in with the toolchain's: library code, not
+// what is tested.
+FILE *__cdecl StandFopen(const char *path, const char *mode) { return std::fopen(path, mode); }
+int __cdecl StandFclose(FILE *file) { return std::fclose(file); }
+int __cdecl StandAtoi(const char *text) { return std::atoi(text); }
+int __cdecl StandFprintf(FILE *file, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    const int n = std::vfprintf(file, format, args);
+    va_end(args);
+    return n;
+}
+int __cdecl StandSnprintf(char *buffer, size_t size, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    const int n = _vsnprintf(buffer, size, format, args);
+    va_end(args);
+    return n;
+}
+
+// The original's operator new 0x824632 and sized delete 0x824624 (the dump's strings) stand in with the toolchain's, so what
+// either side allocates the other may free.
+void *__cdecl GameNew(size_t n) { return ::operator new(n); }
+void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
+
+// While alive, the image's allocator service cache (0x10c95d4, guard 0x10c95d8) holds an object with the game's own allocator
+// service vtable (0xda3cd4): the original copies the dumped-sources list with it and frees the key block (0x195720) through
+// it, and the blocks are the game allocator's (RZMemory::Malloc) like ours.
+struct AllocatorScope {
+    void **cache;
+    int *guard;
+    void *savedCache;
+    int savedGuard;
+    alignas(8) uint8_t object[16] = {};
+    explicit AllocatorScope(difftest::Context &ctx)
+        : cache(ctx.image.At<void *>(0x10c95d4)), guard(ctx.image.At<int>(0x10c95d8)), savedCache(*cache), savedGuard(*guard)
+    {
+        const void *vtable = ctx.image.At<void>(0xda3cd4);
+        std::memcpy(object, &vtable, sizeof(vtable));
+        *cache = object;
+        *guard = INT32_MIN;
+    }
+    AllocatorScope(const AllocatorScope &) = delete;
+    ~AllocatorScope()
+    {
+        *cache = savedCache;
+        *guard = savedGuard;
+    }
+};
+
+// 0x46f290 (original LoadBreakpointFile) assigns the path into the image's static cRZString at 0x1012914 (XC slot 221).
+// Leaving a heap buffer there makes StaticInit_ObjectsOnImageTable snapshot and double-free it when both run in one shard.
+struct BreakpointFilePathScope {
+    uint8_t *slot;
+    uint8_t saved[sizeof(cRZString)];
+    explicit BreakpointFilePathScope(difftest::Context &ctx) : slot(ctx.image.At<uint8_t>(0x1012914))
+    {
+        std::memcpy(saved, slot, sizeof saved);
+        reinterpret_cast<cRZString *>(slot)->Construct();
+    }
+    BreakpointFilePathScope(const BreakpointFilePathScope &) = delete;
+    ~BreakpointFilePathScope()
+    {
+        reinterpret_cast<cRZString *>(slot)->Destruct();
+        std::memcpy(slot, saved, sizeof saved);
+    }
+};
+
+DIFF_TEST(Behavior_Files, 0x46f290)
+{
+    difftest_alloc::GameAllocatorFixture gameAllocator;
+    AllocatorScope allocator(ctx);
+    shape::CodePatch newPatch{0x824632, shape::CodeOf(&GameNew)}, deletePatch{0x824624, shape::CodeOf(&GameDelete)};
+    BreakpointFilePathScope breakpointFilePath(ctx);
+    shape::CodePatch fopenPatch{0x83aa0f, shape::CodeOf(&StandFopen)}, fclosePatch{0x838ff4, shape::CodeOf(&StandFclose)},
+        atoiPatch{0x830972, shape::CodeOf(&StandAtoi)}, printPatch{0x46f6a0, shape::CodeOf(&StandFprintf)},
+        snprintfPatch{0x176ff0, shape::CodeOf(&StandSnprintf)};
+    // The breakpoint file: the slot (the hook's adapter on its third route) and the function by its address.
+    const std::string loadPath = Scratch("load", 0);
+    InputFile loadFile(loadPath);
+    Run(ctx, "load breakpoints", 200, 0, [&](int route, B *b, std::mt19937 &r) {
+        if (r() % 8) loadFile.Hold(BreakpointFileText(r));
+        else loadFile.Hold(std::nullopt);
+        gStrings[0]->mString = loadPath;
+        CallRoute(ctx, route, b, 0x46c3e0, P(gStrings[0]));
+        return 0u;
+    });
+    Run(ctx, "load breakpoint file", 200, 0, [&](int route, B *, std::mt19937 &r) {
+        loadFile.Hold(BreakpointFileText(r));
+        gStrings[0]->mString = loadPath;
+        if (route == 1) B::LoadBreakpointFile(gStrings[0]->AsInterface());
+        else ctx.Original<void(__cdecl *)(void *)>(0x46f290)(gStrings[0]);
+        return 0u;
+    });
+    // FormatTarget: the three named values, numbers, a buffer from one byte up; the whole buffer is compared.
+    Run(ctx, "format target", 300, 0, [&](int route, B *, std::mt19937 &r) {
+        const int specials[] = {0xfffc, 0xfffd, 0xfffe, 0, -1, 0xffff, 0x10000, INT_MIN, INT_MAX, 7};
+        const int value = r() % 3 == 0 ? specials[r() % 10] : int(r() % 100) - 20;
+        const size_t size = 1 + r() % 0x50;
+        char buffer[0x100];
+        std::memset(buffer, 0xAA, sizeof buffer);
+        if (route == 1) B::FormatTarget(value, buffer, size);
+        else ctx.Original<void(__cdecl *)(int, char *, size_t)>(0x46bf50)(value, buffer, size);
+        for (char c : buffer) gLog.push_back(uint8_t(c));
+        return 0u;
+    });
+    // DumpNode: one node of one tree to a file, by name or by number.
+    const std::string nodePath = Scratch("node", 0);
+    std::optional<KeptFile> nodeFile(std::in_place, std::wstring(nodePath.begin(), nodePath.end()));
+    Run(ctx, "dump node", 400, 0, [&](int route, B *b, std::mt19937 &r) {
+        PrepareDump(route, b, r);
+        const uint32_t tree = DumpTreeId(r), node = r() % 6;
+        const bool byName = r() % 2;
+        FILE *out = std::fopen(nodePath.c_str(), "w");
+        if (route == 1) B::DumpNode(out, b, uint16_t(tree), int(node), byName);
+        else ctx.Original<void(__cdecl *)(FILE *, void *, uint32_t, int, uint32_t)>(0x46ca20)(out, b, tree, int(node), byName);
+        std::fclose(out);
+        LogBytes(nodeFile->Bytes<uint8_t>());
+        gDumpWorld = false;
+        return 0u;
+    });
+    nodeFile.reset();
+    std::remove(nodePath.c_str());
+    // DumpSourceTrees: one source to the target's file(s), and DumpTrees (the slot) walking the three sources.
+    Run(ctx, "dump source", 300, 0, [&](int route, B *b, std::mt19937 &r) {
+        PrepareDump(route, b, r);
+        RemoveDump();
+        void *source = &gW.sources[r() % kSources];
+        if (route == 1) B::DumpSourceTrees(b, reinterpret_cast<cTSBehaviorSource *>(source), reinterpret_cast<cIGZUnknown *>(&gW.target));
+        else ctx.Original<void(__cdecl *)(void *, void *, void *)>(0x46c610)(b, source, &gW.target);
+        TakeDump();
+        return 0u;
+    });
+    Run(ctx, "dump trees", 200, 0, [&](int route, B *b, std::mt19937 &r) {
+        PrepareDump(route, b, r);
+        RemoveDump();
+        if (!b->mSemiGlobalSource && r() % 2) b->mSemiGlobalSource = reinterpret_cast<cTSBehaviorSource *>(AddRefd(&gW.sources[1]));
+        const uint32_t result = CallRoute(ctx, route, b, 0x46c5a0, P(&gW.target));
+        TakeDump();
+        return result;
+    });
 }
 
 // The factory 0x469e70 and the end of life: the new object's words (+0x0c and +0x20 left out: the factory never writes them,

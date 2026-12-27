@@ -9,7 +9,6 @@
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
 
 #include <cmath>
-#include <cstring>
 
 namespace nGZSceneGraph {
 
@@ -42,7 +41,7 @@ void cSpotLight::OnLightChanged()
     mCosOuter = static_cast<float>(std::cos(static_cast<double>((falloffAngle + coneAngle) * 0.5f)));
     mCosInner = static_cast<float>(std::cos(static_cast<double>(coneAngle * 0.5f)));
     mStrength = LightColorLength(mColor) * mIntensity * kStrengthScale;
-    mShape.Fit(mRange, mConeFalloffAngle, mConeAngle);
+    FitSpotCone(mShape.mData, mRange, mConeFalloffAngle, mConeAngle);
     const void *nullEvent = nGZEvent::NullEventVTable();
     NotifyListeners(kBoundChangedEvent, 0, &nullEvent);
     cStandardLightBase::OnLightChanged();
@@ -102,7 +101,7 @@ void cSpotLight::SetRange(float value)
 {
     if (mRange == value) return;
     mRange = value;
-    mShape.Fit(mRange, mConeFalloffAngle, mConeAngle);
+    FitSpotCone(mShape.mData, mRange, mConeFalloffAngle, mConeAngle);
     const void *nullEvent = nGZEvent::NullEventVTable();
     NotifyListeners(kBoundChangedEvent, 0, &nullEvent);
     NotifyListeners(kChangedEvent, 0, &nullEvent);
@@ -122,7 +121,7 @@ void cSpotLight::SetConeFalloffAngle(float value)
     OnLightChanged();
 }
 
-void cSpotLight::GetParams(float *out, uint32_t)
+void cSpotLight::GetParams(float *out, const ShaderFrame *)
 {
     out[0] = mColor[0] * mIntensity;
     out[1] = mColor[1] * mIntensity;
@@ -151,7 +150,7 @@ cPersistTypeInfo cSpotLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cSpotLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 5;
     return info;
 }
@@ -178,7 +177,7 @@ void cSpotLight::CopyContentTo(cSpotLight *target, uint32_t mode)
     target->mStrength = mStrength;
     target->mCosInner = mCosInner;
     target->mCosOuter = mCosOuter;
-    std::memcpy(target->mShape.mData, mShape.mData, sizeof(mShape.mData)); // 0x193560: 20 bytes from +4
+    target->mShape.mData = mShape.mData; // 0x193560: the 20 data bytes from +4
 }
 
 } // namespace nGZSceneGraph

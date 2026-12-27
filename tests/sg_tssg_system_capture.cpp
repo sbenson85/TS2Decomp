@@ -1,7 +1,7 @@
 // Differential test for nTSSG::cTSSGSystem::CapturePostEffects (src/sg/cTSSGSystemCapture.cpp).
 // Hook shape: the original runs on the same object image as ours.
 //
-// The world (tests/ts_services_fixture.h): the object starts as random bytes with mCaptureSuspended, mRef2C8 and mRef2CC
+// The world (tests/ts_services_fixture.h): the object starts as random bytes with mCaptureSuspended, mCaptureSurface and mCaptureTile
 // drawn. The texture manager is a fake in 0xae8750's cache 0x10f8f94 (slots 17-19 / 23 / 25 logged), so the texture
 // handle's functions (0xae8280, 0xae8730, 0xae82b0) run for real on both sides (the image's and ours); the image service
 // (0x18d120) is stood in on both. The handle's object, the render target, its description object and level surface, the existing and the newly
@@ -16,6 +16,11 @@
 #include "game/game.h"
 #include "gz/GraphicServices.h"
 #include "sg/cTSSGSystem.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <cstdint>
 #include <cstring>
@@ -57,7 +62,7 @@ struct Draw {
 };
 Draw gD;
 unsigned gCopies;
-alignas(16) int32_t gRect[4];
+alignas(16) RECT gRect;
 alignas(16) uint8_t gObject[kObjectSize];
 // gObject's words as the outcome logs them (svcfx::DumpWords): 'p' pointer, 'd' data, 'x' not compared.
 constexpr char kObjectKinds[] =
@@ -73,6 +78,21 @@ void *__cdecl StandImageService()
     return &F(fImage);
 }
 // ---- customs ----
+// The render target's name, logged by its characters (the original passes the image's string, ours a literal).
+void LogName(uint32_t address)
+{
+    for (const char *c = reinterpret_cast<const char *>(uintptr_t(address)); *c; ++c) Ev(uint8_t(*c));
+}
+uint32_t HasName(Obj *, uint32_t *args) // the texture manager's slot 25 (name)
+{
+    LogName(args[0]);
+    return gD.has;
+}
+uint32_t FindName(Obj *, uint32_t *args) // slot 17 FindOrLoad (name): the texture's id
+{
+    LogName(args[0]);
+    return 0x4d2u;
+}
 uint32_t TextureOf(Obj *, uint32_t *args) // the texture manager's slot 23 (id): the handle's object
 {
     return args[0] != 0xffffffffu && gD.sourceGiven ? P(&F(fSource)) : 0u;
@@ -95,11 +115,9 @@ uint32_t Copy(Obj *, uint32_t *args) // slot 15 (const point *, surface, const r
     for (int i = 0; i < 4; ++i) Ev(uint32_t(rect[i]));
     return ++gCopies == gD.failAt ? 0x100u : 1u;
 }
-uint32_t ImageSave(Obj *, uint32_t *args) // slot 3 (surface, rect, a, b, &out)
+uint32_t ImageCopy(Obj *, uint32_t *args) // slot 3 CopySurfaceRect (surface, rect, target, target rect, &colour key)
 {
-    auto *out = reinterpret_cast<uint32_t *>(uintptr_t(args[4]));
-    Ev(evImage), Ev(*out);
-    *out = P(&F(fDesc));
+    Ev(evImage), Ev(*reinterpret_cast<const uint32_t *>(uintptr_t(args[4])));
     return gD.imageOk;
 }
 
@@ -131,8 +149,8 @@ void Surface(unsigned index, uint32_t valid, const bool *same, bool tile)
 void Wire()
 {
     F(fFramework).Set(3, "ddp", 0u, &FrameworkMake);
-    F(fTexService).Set(25, "p", gD.has);
-    F(fTexService).Set(17, "d", 0x4d2u); // FindOrLoad (the name's address is logged as data: both sides pass the image's)
+    F(fTexService).Set(25, "x", 0u, &HasName); // the name: logged by its characters
+    F(fTexService).Set(17, "x", 0u, &FindName);
     F(fTexService).Set(18, "d");         // AddRefId
     F(fTexService).Set(19, "d");         // ReleaseId
     F(fTexService).Set(23, "d", 0u, &TextureOf);
@@ -149,7 +167,7 @@ void Wire()
     Surface(fTile, gD.tileValid, gD.tileSame, true);
     Surface(fNewFull, gD.newFullValid, all, false);
     Surface(fNewTile, gD.newTileValid, all, true);
-    F(fImage).Set(3, "ppddp", 0u, &ImageSave);
+    F(fImage).Set(3, "ppddx", 0u, &ImageCopy); // the colour key: logged by its value
 }
 
 int32_t Extent(std::mt19937 &gen)
@@ -173,7 +191,7 @@ uint32_t Flag(std::mt19937 &gen, unsigned falseOneIn)
 DIFF_TEST(sg_tssg_system_capture_post_effects, 0x248810)
 {
     Fixture fixture;
-    auto original = ctx.Original<uint8_t(__thiscall *)(void *, const int32_t *, uint32_t, uint32_t)>(0x248810);
+    auto original = ctx.Original<uint8_t(__thiscall *)(void *, const RECT *, uint32_t, uint32_t)>(0x248810);
     for (uint32_t seed = 0; seed < 1500; ++seed) {
         std::mt19937 gen(seed * 7919u + 0x248810u);
         gD = Draw{};
@@ -203,20 +221,22 @@ DIFF_TEST(sg_tssg_system_capture_post_effects, 0x248810)
             void *full = gD.fullThere ? &F(fFull) : nullptr, *tile = gD.tileThere ? &F(fTile) : nullptr;
             std::memcpy(gObject + 0x2c8, &full, 4);
             std::memcpy(gObject + 0x2cc, &tile, 4);
-            std::memcpy(gRect, gD.rect, sizeof(gRect));
+            std::memcpy(&gRect, gD.rect, sizeof(gRect));
             AddRange(gObject, kObjectSize, kObjectTag);
-            AddRange(gRect, sizeof(gRect), kRectTag);
+            AddRange(&gRect, sizeof(gRect), kRectTag);
             ctx.Mark(side ? "ours" : "original");
             uint8_t result;
-            if (side == 0) result = original(gObject, gRect, a, b);
-            else result = reinterpret_cast<cTSSGSystem *>(gObject)->CapturePostEffects(gRect, a, b);
+            if (side == 0) result = original(gObject, &gRect, a, b);
+            else
+                result = reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::CapturePostEffects(
+                    &gRect, reinterpret_cast<void *>(uintptr_t(a)), reinterpret_cast<const RECT *>(uintptr_t(b)));
             Blob &o = outcome[side];
             o = gEv;
             o.push_back(0xeeee);
             o.push_back(result);
             svcfx::DumpWords(o, gObject, sizeof(gObject), kObjectKinds);
             CaptureFakes(o);
-            for (int32_t v : gRect) o.push_back(uint32_t(v));
+            for (LONG v : {gRect.left, gRect.top, gRect.right, gRect.bottom}) o.push_back(uint32_t(v));
         }
         Same(ctx, outcome[0], outcome[1], "capture_post_effects", seed);
     }

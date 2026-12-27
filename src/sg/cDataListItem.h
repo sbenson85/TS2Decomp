@@ -76,7 +76,7 @@ public:
     virtual uint32_t GetCount() = 0;                                  // 36
 };
 
-class cDataListItem final : public cIDataListItem {
+class cDataListItem : public cIDataListItem {
 public:
     static constexpr uint32_t kClassId = 0x6a7b33c3;
 
@@ -149,7 +149,11 @@ private:
     Name mName;                   // +4
     uint32_t mType = kNone;       // +0xc
     uint32_t mRefCount = 0;       // +0x10
-    alignas(4) uint32_t mValue[4] = {}; // +0x14: bool / Sint32 / float / floats / char * / {data, size} / std::list
+    union {                       // +0x14: bool / Sint32 / float / floats / char * / {data, size} / std::list
+        uint32_t mValue[4] = {};
+        char *mString;            // type kString: the first word
+        uint8_t *mBytes;          // type kByteArray: the first word (the size is the second)
+    };
 };
 static_assert(sizeof(std::list<cIDataListItem *>) == 8, "cDataListItem: the list is two words (head, size)");
 static_assert(sizeof(char *) == 4, "cDataListItem: the heap name's pointer is bytes 4-7 of the name");

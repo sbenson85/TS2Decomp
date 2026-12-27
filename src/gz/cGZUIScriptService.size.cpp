@@ -1,18 +1,16 @@
 // cGZUIScriptService in the standalone shape (lane KS). Built for size, as the game's (0x85b2df..0x85bf91 are packed).
-//
-// The objects the slots talk to are other classes' (the script node, the interpreter, the compilers, the resource
-// manager); their slots are called by number where nothing names them yet.
 #include "gz/cGZUIScriptService.h"
 #include "gz/cGZScriptTerp.h"
-
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZScriptableControlSet.h"
+#include "gz/cGZWinMgrW32.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZWin.h"
 #include "misc/HexParse.h"
 #include "misc/UtilitiesC.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/StaticGetters.h"
+#include "rz/cIGZVariant.h"
 #include "rz/cRZString.h"
 
 #include <cstdio>
@@ -21,44 +19,43 @@
 
 namespace {
 
-constexpr uint32_t kScriptObjectIid = 0x9a4527cb; // what a compiled script's objects are asked for
-constexpr uint32_t kCompilerIid = 0x1a356083;     // the compilers' (and the new script objects') interface
+constexpr uint32_t kScriptObjectIid = cIGZLegacyControlWindow::kIID; // 0x9a4527cb
+constexpr uint32_t kCompilerIid = cIGZScriptableControl::kIID;       // 0x1a356083
 constexpr uint32_t kScriptObjectClass = 0xfa450242;
-constexpr uint32_t kInterpreterClass = 0xba2e7954, kInterpreterIid = 0x1a2bdebb;
-constexpr uint32_t kResultClass = 0x5a354595, kResultIid = 0x1a35608a;
+constexpr uint32_t kInterpreterClass = cGZScriptVocab::kClassId, kInterpreterIid = cIGZScriptVocab::kIID;
+constexpr uint32_t kResultClass = cGZScriptableControlSet::kClassId, kResultIid = cIGZScriptableControlSet::kIID;
 constexpr uint32_t kResourceManagerId = 0x056b906e, kResourceManagerIid = 0x656b8efc;
-constexpr uint32_t kInstanceFormat = 0xe48144; // the resource instance as text from the two words (sprintf)
-constexpr uint32_t kTextSourceType = 0x800e;   // a compile argument whose slot 56 writes the source text
+constexpr const char *kInstanceFormat = "0x%.4u%.4u"; // 0xe48144: resolution-specific resource group id from width/height
+constexpr uint32_t kTextSourceType = 0x800e;          // cIGZVariant RZChar array
 
 // A result tested in al (the original's `test al, al` on a slot it declares as a byte).
 bool Byte(uint32_t value) { return static_cast<uint8_t>(value) != 0; }
 
-cIGZCOM *GZCOM() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
-// The names ReadScriptNode gives the script node's first vocabulary (lane MC), in the original's order: each id as
-// the text at its address (the game's), before and after the target is set.
+// The names ReadScriptNode gives the script node's first vocabulary (lane MC), in the original's order:
+// internal script markup and tag tokens before and after the target is set.
 struct ScriptName {
-    uint32_t text; // RVA of the name
+    const char *text;
     uint32_t id;
 };
 constexpr ScriptName kMarkupNames[] = {
-    {0xe480dc, 0}, // _null
-    {0xe480e4, 1}, // _children
-    {0xe480f0, 2}, // _/children
-    {0xe480fc, 3}, // _define
-    {0xe48104, 4}, // _name
-    {0xe4810c, 5}, // _val
+    {"_null", 0},       // 0xe480dc
+    {"_children", 1},   // 0xe480e4
+    {"_/children", 2},  // 0xe480f0
+    {"_define", 3},     // 0xe480fc
+    {"_name", 4},       // 0xe48104
+    {"_val", 5},        // 0xe4810c
 };
 constexpr ScriptName kTagNames[] = {
-    {0xdad360, 0},          // none
-    {0xdd4168, 1},          // children
-    {0xe48114, 2},          // /children
-    {0xe48120, 3},          // define
-    {0xdcac08, 4},          // name
-    {0xe48128, 5},          // val
-    {0xe4812c, 0xfa450242}, // LEGACY: the legacy control's class
-    {0xe48134, 0x12},       // comic9
-    {0xe4813c, 0x13},       // comic10
+    {"none", 0},              // 0xdad360
+    {"children", 1},          // 0xdd4168
+    {"/children", 2},         // 0xe48114
+    {"define", 3},            // 0xe48120
+    {"name", 4},              // 0xdcac08
+    {"val", 5},               // 0xe48128
+    {"LEGACY", 0xfa450242},   // 0xe4812c: the legacy control's class
+    {"comic9", 0x12},         // 0xe48134
+    {"comic10", 0x13},        // 0xe4813c
 };
 
 void ReleaseAndClear(cIGZUnknown *&p)
@@ -75,7 +72,7 @@ struct ResourceManagerRef {
     void *p = nullptr;
     ResourceManagerRef()
     {
-        if (void *const service = GetServiceObject()) RawSlot<5>(service, kResourceManagerId, kResourceManagerIid, &p);
+        if (cIGZFrameWork *const service = RZFramework()) service->GetSystemService(kResourceManagerId, kResourceManagerIid, &p);
     }
     ResourceManagerRef(const ResourceManagerRef &) = delete;
     ResourceManagerRef &operator=(const ResourceManagerRef &) = delete;
@@ -83,22 +80,6 @@ struct ResourceManagerRef {
     {
         if (p) static_cast<cIGZUnknown *>(p)->Release();
     }
-};
-
-// A cRZString on the stack as the original builds it (the game's vtable, refcount 0), destroyed with cRZString's
-// destructor body.
-struct LocalString {
-    union {
-        cRZString mText;
-    };
-    LocalString()
-    {
-        ::new (&mText.mString) std::string();
-        mText.mVTable = GameAddress<void>(cRZString::kVTable);
-        mText.mRefCount = 0;
-    }
-    LocalString(const LocalString &) = delete;
-    ~LocalString() { mText.Destruct(); }
 };
 
 } // namespace
@@ -163,7 +144,7 @@ cIGZUnknown *cGZUIScriptService::PeekPending() const { return mPending.empty() ?
 
 // ---- cIGZUIScriptService ---------------------------------------------------------------------------------------------
 
-bool cGZUIScriptService::QueryScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg,
+bool cGZUIScriptService::QueryScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg,
                                            uint32_t iid, void **out)
 {
     cIGZUnknown *const object = GetScriptObject(key, loadArg, objectArg);
@@ -173,9 +154,9 @@ bool cGZUIScriptService::QueryScriptObject(const cGZUIScriptKey *key, uint32_t l
     return found;
 }
 
-// 0x85b581. The instance is the resource manager's for the entry the text "<word49><word50>" (the slot 3 object of the
-// QueryWithIdsA service) names, when the manager's slot 15 accepts the key with it; else the caller's.
-cIGZUnknown *cGZUIScriptService::GetScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg)
+// 0x85b581. The group (+0x04) is replaced with the resolution-formatted id "<width><height>" when the resource
+// manager's TestForKey (slot 15) accepts the key with it; otherwise the caller's group is kept.
+cIGZUnknown *cGZUIScriptService::GetScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg)
 {
     cIGZUnknown *result = nullptr;
     cGZUIScriptKey local = *key;
@@ -184,31 +165,31 @@ cIGZUnknown *cGZUIScriptService::GetScriptObject(const cGZUIScriptKey *key, uint
         ServiceQueryHolder query;
         query.QueryWithIdsA();
         if (query.mObject) {
-            void *const source = RawSlot<3, void *>(query.mObject);
-            if (source) {
-                const uint32_t high = RawSlot<49>(source);
-                const uint32_t low = RawSlot<50>(source);
+            auto *const winMgr = static_cast<cIGZWinMgr *>(query.mObject);
+            if (auto *const mainWin = static_cast<cIGZWin *>(winMgr->GetMainWindow())) {
+                const uint32_t width = static_cast<uint32_t>(mainWin->GetWidth());
+                const uint32_t height = static_cast<uint32_t>(mainWin->GetHeight());
                 char text[40];
-                std::snprintf(text, sizeof(text), GameAddress<const char>(kInstanceFormat), high, low); // at most 22 characters
-                local.mInstance = hexparse::ParseHex32(text);
-                if (!RawSlot<15, bool>(manager.p, &local)) local.mInstance = key->mInstance;
+                std::snprintf(text, sizeof(text), kInstanceFormat, width, height); // at most 22 characters
+                local.group = hexparse::ParseHex32(text);
+                if (!static_cast<cIGZPersistResourceManager *>(manager.p)->TestForKey(local))
+                    local.group = key->group;
             }
-            static_cast<cIGZUnknown *>(query.mObject)->Release();
+            winMgr->Release();
         }
     }
     static_cast<cIGZUILegacyScriptService *>(this)->PushNewScript(loadArg);
-    cIGZUnknown *const script = CompileNode(&local);
+    auto *const script = static_cast<cIGZScriptableControlSet *>(CompileNode(&local));
     if (script) {
-        auto *const object = RawSlot<5, cIGZUnknown *>(script, objectArg);
-        if (object) {
-            cIGZUnknown *scriptObject = nullptr;
+        if (cIGZScriptableControl *const object = script->FindById(objectArg)) {
+            cIGZLegacyControlWindow *scriptObject = nullptr;
             if (object->QueryInterface(kScriptObjectIid, reinterpret_cast<void **>(&scriptObject))) {
-                result = RawSlot<3, cIGZUnknown *>(scriptObject);
+                result = scriptObject->GetWindow();
                 if (result) result->AddRef();
                 scriptObject->Release();
             }
         }
-        RawSlot<9>(script, 0u);
+        script->SetOwnsWindows(false);
         script->Release();
     }
     return result;
@@ -277,16 +258,16 @@ bool cGZUIScriptService::ReadScriptNode()
         Byte(GZCOM()->GetClassObject(cGZScriptTerp::kClassId, cIGZScriptTerp::kIID, reinterpret_cast<void **>(&mScriptNode)))) {
         auto *const node = static_cast<cIGZScriptTerp *>(mScriptNode);
         for (const ScriptName &name : kMarkupNames) {
-            LocalString text;
-            text.mText.FromChar(GameAddress<const char>(name.text));
-            node->AddId(*text.mText.AsInterface(), name.id);
+            cRZString text;
+            text.FromChar(name.text);
+            node->AddId(*text.AsInterface(), name.id);
         }
         mSharedInterpreter = true;
         node->SetTarget(static_cast<cIGZScriptTarget *>(this));
         for (const ScriptName &name : kTagNames) {
-            LocalString text;
-            text.mText.FromChar(GameAddress<const char>(name.text));
-            node->AddId(*text.mText.AsInterface(), name.id);
+            cRZString text;
+            text.FromChar(name.text);
+            node->AddId(*text.AsInterface(), name.id);
         }
         mSharedInterpreter = false;
     }
@@ -296,13 +277,13 @@ bool cGZUIScriptService::ReadScriptNode()
 // ---- cIGZUILegacyScriptService ---------------------------------------------------------------------------------------
 
 // 0x85bb0c
-bool cGZUIScriptService::PushNewScript(uint32_t arg)
+bool cGZUIScriptService::PushNewScript(cIGZUnknown *window)
 {
     cIGZUnknown *script = nullptr;
     if (Byte(GZCOM()->GetClassObject(kScriptObjectClass, kCompilerIid, reinterpret_cast<void **>(&script)))) {
-        cIGZUnknown *object = nullptr;
+        cIGZLegacyControlWindow *object = nullptr;
         if (script->QueryInterface(kScriptObjectIid, reinterpret_cast<void **>(&object))) {
-            RawSlot<5>(object, arg);
+            object->SetWindow(window);
             object->Release();
         }
         mCurrent = script;
@@ -332,7 +313,7 @@ bool cGZUIScriptService::Attach(void *host)
 {
     if (!mSharedInterpreter) {
         if (Byte(GZCOM()->GetClassObject(kInterpreterClass, kInterpreterIid, reinterpret_cast<void **>(&mInterpreter))))
-            RawSlot<13>(host, mInterpreter);
+            static_cast<cIGZScriptTerp *>(host)->PushVocab(static_cast<cIGZScriptVocab *>(mInterpreter));
     }
     return Byte(GZCOM()->GetClassObject(kResultClass, kResultIid, reinterpret_cast<void **>(&mResult)));
 }
@@ -345,12 +326,12 @@ bool cGZUIScriptService::Detach(void *host, bool keep)
         ReleaseAndClear(mResult);
         ReleaseAndClear(mCompiler);
         if (mCompiling) {
-            RawSlot<14>(host);
+            static_cast<cIGZScriptTerp *>(host)->PopVocab();
             mCompiling = false;
         }
     }
     if (mSharedInterpreter) return true;
-    RawSlot<14>(host);
+    static_cast<cIGZScriptTerp *>(host)->PopVocab();
     mInterpreter->Release(); // ORIGINAL-BUG: unchecked (a Detach without an Attach that made the interpreter)
     mInterpreter = nullptr;
     while (PopPending()) {
@@ -370,14 +351,15 @@ bool cGZUIScriptService::BeginCompile(void *target, uint32_t classId)
     mCompilerClass = classId;
     ReleaseAndClear(mCompiler);
     if (!Byte(GZCOM()->GetClassObject(classId, kCompilerIid, reinterpret_cast<void **>(&mCompiler)))) return false;
-    cIGZUnknown *object = nullptr;
+    cIGZLegacyControlWindow *object = nullptr;
     if (mCompiler->QueryInterface(kScriptObjectIid, reinterpret_cast<void **>(&object))) {
-        RawSlot<6>(object, mCompilerArgument);
+        object->SetWinProc(mCompilerArgument);
         object->Release();
     }
-    RawSlot<9>(mCompiler, PeekPending());
+    auto *const control = static_cast<cIGZScriptableControl *>(mCompiler);
+    control->SetParent(PeekPending());
     mCurrent = mCompiler;
-    RawSlot<13>(target, RawSlot<4>(mCompiler));
+    static_cast<cIGZScriptTerp *>(target)->PushVocab(static_cast<cIGZScriptVocab *>(control->GetVocab()));
     mCompiling = true;
     return true;
 }
@@ -386,7 +368,7 @@ bool cGZUIScriptService::BeginCompile(void *target, uint32_t classId)
 bool cGZUIScriptService::EndCompile(void *target, uint32_t)
 {
     if (mCompiling) {
-        RawSlot<14>(target);
+        static_cast<cIGZScriptTerp *>(target)->PopVocab();
         mCompiling = false;
     }
     return true;
@@ -403,8 +385,9 @@ bool cGZUIScriptService::OnAttribute(void *, uint32_t, cIGZUnknown *) { return t
 bool cGZUIScriptService::OnCompile(void *compiler, int32_t event, void *data)
 {
     if (mCompiler && mResult) {
-        RawSlot<3>(mCompiler, data);
-        RawSlot<4>(mResult, mCompiler);
+        auto *const control = static_cast<cIGZScriptableControl *>(mCompiler);
+        control->Create(static_cast<cGZScriptAttributes *>(data));
+        static_cast<cIGZScriptableControlSet *>(mResult)->Add(control);
         ReleaseAndClear(mCompiler);
         return true;
     }
@@ -429,11 +412,13 @@ bool cGZUIScriptService::OnCompile(void *compiler, int32_t event, void *data)
             else if (arg.first == 5)
                 value = arg.second;
         }
-        if (source && RawSlot<3>(source) == kTextSourceType) {
-            LocalString text;
-            RawSlot<56>(source, &text.mText, 0u, 0x20u);
-            RawSlot<11>(compiler, &text.mText);
-            if (value) RawSlot<10>(compiler, &text.mText, value);
+        auto *const variant = static_cast<cIGZVariant *>(source);
+        if (variant && variant->GetType() == kTextSourceType) {
+            cRZString text;
+            variant->GetValString(*text.AsInterface(), 0u, ' ');
+            auto *const terp = static_cast<cIGZScriptTerp *>(compiler);
+            terp->Remove(*text.AsInterface());
+            if (value) terp->AddObject(*text.AsInterface(), value);
         }
         break;
     }

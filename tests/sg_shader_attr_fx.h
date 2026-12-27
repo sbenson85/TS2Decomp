@@ -10,6 +10,7 @@
 // and a material manager fake in GetCachedQueriedObject's cache (0x10f8fcc) noting Unregister (slot 27) for registered
 // parts the last Release drops. The image's default colour word 0x10f67a0 (cAnimColorScalarAlpha's starting colour)
 // is a random word per seed. A test file may set gWorldExtra to draw more of the world after that.
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "free_recorder.h"
 
@@ -97,6 +98,7 @@ void __fastcall StateApplyCommand(State *, void *, uint32_t command)
     uint32_t vt;
     uint16_t size;
     std::memcpy(&vt, p, 4);
+    vt = vtpair::ToGame(vt); // the state's table: ours or the game's
     std::memcpy(&size, p + 6, 2);
     std::vector<uint32_t> w{12, vt - static_cast<uint32_t>(gImageBase), p[4], size};
     for (uint32_t off = 8; off + 4 <= size && off < 0x100; off += 4) {
@@ -139,7 +141,7 @@ Source gSource{gSourceVTable};
 Source *gSourceHolder = &gSource;
 void __fastcall SourceGetEvent(Source *, void *, uint32_t *event, uint32_t type, int32_t index)
 {
-    Note({0x70, event[0] - static_cast<uint32_t>(gImageBase), event[1], event[2], event[3], event[4], type,
+    Note({0x70, vtpair::ToGame(event[0]) - static_cast<uint32_t>(gImageBase), event[1], event[2], event[3], event[4], type,
           static_cast<uint32_t>(index)});
     std::memcpy(event + 1, gEventScale, 16);
 }

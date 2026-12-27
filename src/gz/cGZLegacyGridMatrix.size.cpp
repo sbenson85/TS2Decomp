@@ -23,6 +23,13 @@ template <class Value> bool GridMatrix<Value>::Set(int32_t entry, int32_t line, 
 template bool CellMatrix::Set(int32_t, int32_t, const GridCell *, GridCell *);
 template bool LineMatrix::Set(int32_t, int32_t, const GridLineData *, GridLineData *);
 
+template <class Value> void *__fastcall GridMatrix<Value>::Construct(GridMatrix *memory, void *)
+{
+    return ::new (memory) GridMatrix;
+}
+
+template void *__fastcall CellMatrix::Construct(CellMatrix *, void *);
+
 template <class Value> void *__fastcall GridMatrix<Value>::Destroy(GridMatrix *self, void *, uint32_t flags)
 {
     self->~GridMatrix();
@@ -40,7 +47,5 @@ GridCell *__fastcall GridCell::Assign(GridCell *self, void *, const GridCell *ot
     *self = *other;
     return self;
 }
-
-void *__fastcall ConstructGridMatrix(void *memory, void *) { return ::new (memory) CellMatrix; }
 
 } // namespace legacygrid

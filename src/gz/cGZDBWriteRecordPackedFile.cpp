@@ -1,8 +1,7 @@
 #include "gz/cGZDBWriteRecordPackedFile.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/cIGZString.h"
+#include "game/vtable.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/PathFileOps.h"
 #include "rz/RZMemory.h"
@@ -10,143 +9,111 @@
 #include "rz/cRZString.h"
 
 #include <cstring>
-#include <new>
+#include "ifaces/cIGZDBSegmentPackedFile.h"
+#include "ifaces/cGZDBSegmentPackedFile.h"
+#include "ifaces/cIGZFile.h"
+
+#pragma comment(linker, "/alternatename:_ts2_cGZDBWriteRecordPackedFile_vftable=??_7cGZDBWriteRecordPackedFile@@6BcIGZPersistDBSerialRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZDBWriteRecordPackedFile_record_vftable=??_7cGZDBWriteRecordPackedFile@@6BcGZPersistDBRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZDBWriteRecordPackedFile_ostream_vftable=??_7cGZDBWriteRecordPackedFile@@6BcRZOStream@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZDBWriteRecordPackedFile_istream_vftable=??_7cGZDBWriteRecordPackedFile@@6BcRZIStream@@@")
+#pragma comment(linker, "/alternatename:_cGZDBWriteRecordPackedFile_Constructor=??0cGZDBWriteRecordPackedFile@@QAE@IIPBUcGZPersistResourceKey@@PAXI@Z")
 
 namespace {
 
-using U32Fn = uint32_t(__thiscall *)(void *);
-using U32U32Fn = uint32_t(__thiscall *)(void *, uint32_t);
-using BoolFn = bool(__thiscall *)(void *);
-using BoolU32Fn = bool(__thiscall *)(void *, uint32_t);
-using BoolVoidU32Fn = bool(__thiscall *)(void *, const void *, uint32_t);
-using BoolU32U32U32Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using BoolU32PtrFn = bool(__thiscall *)(void *, uint32_t, void **);
-using BoolPtrU32U32Fn = bool(__thiscall *)(void *, void *, uint32_t, uint32_t);
-using BoolConstPtrU32U32Fn = bool(__thiscall *)(void *, const void *, uint32_t, uint32_t);
-using VoidU32Fn = void(__thiscall *)(void *, uint32_t);
-using VoidPtrFn = void(__thiscall *)(void *, void *);
-using PtrFn = void *(__thiscall *)(void *);
-using PathFn = const cIGZString *(__thiscall *)(void *);
+// The temporary file a big record spills into (a cRZFile, still hook-shaped), called through its file interface.
 
-// The +4 face of the record, the `this` of its slots.
-void *FaceOf(cGZDBWriteRecordPackedFile *record) { return reinterpret_cast<uint8_t *>(record) + 4; }
-
-// GetAccessFlags (+4 slot 5): nonzero while the record is open.
-uint32_t Access(cGZDBWriteRecordPackedFile *record)
-{
-    return VirtualCall<U32Fn, cGZDBWriteRecordPackedFile::kAccessFlagsSlot>(FaceOf(record));
-}
-
-// The segment behind a +4 face (QueryChild or QueryInterface hand out the face; the segment's primary is 4 below it).
+// The segment behind its record-owner face (the face QueryChild and QueryInterface hand out is 4 bytes into it).
 void *SegmentOf(void *face) { return face != nullptr ? static_cast<uint8_t *>(face) - 4 : nullptr; }
 
 void ReleaseFace(void *face)
 {
-    if (face != nullptr) VirtualCall<U32Fn, 2>(face);
+    if (face != nullptr) static_cast<cIGZUnknown *>(face)->Release();
 }
 
 } // namespace
 
 // ---- Construction and destruction -----------------------------------------------------------------------------------------
 
-cGZDBWriteRecordPackedFile *cGZDBWriteRecordPackedFile::Construct(uint32_t offset, uint32_t size, const cGZPersistResourceKey *key,
-                                                                  void *file, uint32_t flag)
+cGZDBWriteRecordPackedFile::cGZDBWriteRecordPackedFile(uint32_t offset, uint32_t size, const cGZPersistResourceKey *key,
+                                                       void *file, uint32_t flag)
+    : cGZDBRecordPackedFile(key, file, flag, kKindMemory), mPosition(0), mSink(nullptr), mTriedFile(false)
 {
-    cGZPersistDBSerialRecord::Construct(key, file != nullptr ? static_cast<uint8_t *>(file) + 4 : nullptr, flag);
-    mKind = kKind;
-    new (&mBuffer) std::vector<char>();
-    mPosition = 0;
-    mSink = nullptr;
-    mTriedFile = 0;
-    mError = 0;
-    mVTable = VTable();
-    mRecordVTable = RecordVTable();
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x20) = OStreamVTable();
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x30) = IStreamVTable();
-    *reinterpret_cast<uint8_t *>(&mRecordFlags) = 3;
+    mFlags = static_cast<uint16_t>((mFlags & 0xff00) | 3); // open for reading and writing
     mBuffer.reserve(kInitialCapacity);
-    if (size == 0) return this;
+    if (size == 0) return;
 
     // A big record goes to a temporary file, copied over in chunks.
-    if (size > kMemoryLimit && mTriedFile == 0) {
-        mTriedFile = 1;
+    if (size > kMemoryLimit && !mTriedFile) {
+        mTriedFile = true;
         bool done = false;
-        if (CreateSink(mKey[0]) && mChild != nullptr) {
-            void *face = nullptr;
-            if (VirtualCall<BoolU32PtrFn, 0>(mChild, kIdSegment, &face)) {
-                void *segment = SegmentOf(face);
-                void *buffer = RZMemory::GlobalAllocator()->Malloc(kCopyChunk, 0);
-                VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, 0);
-                bool ok = true;
-                uint32_t cursor = offset; // the fall-back read below starts from the caller's offset again
-                while (cursor < size && ok) {
-                    uint32_t chunk = cursor + kCopyChunk <= size ? kCopyChunk : size - cursor;
-                    ok = VirtualCall<BoolPtrU32U32Fn, kSegmentReadAtSlot>(segment, buffer, cursor, chunk);
-                    if (ok) {
-                        ok = VirtualCall<BoolVoidU32Fn, kSinkWriteSlot>(mSink, buffer, chunk);
-                        cursor += chunk;
-                    }
+        void *face = nullptr;
+        if (CreateSink(mKey.type) && mChild != nullptr && mChild->QueryInterface(kIdSegment, &face)) {
+            void *segment = SegmentOf(face);
+            void *buffer = RZMemory::GlobalAllocator()->Malloc(kCopyChunk, 0);
+            mSink->SeekToPosition(0);
+            bool ok = buffer != nullptr; // the original goes on with a null chunk
+            // ORIGINAL-BUG: the cursor starts at the record's offset but runs to its size, not to offset + size, so the
+            // file gets the segment bytes [offset, size): a record at a nonzero offset loses its tail (all of it when
+            // the offset is at least the size, which still counts as done). The buffer read below covers the record.
+            uint32_t cursor = offset;
+            while (cursor < size && ok) {
+                uint32_t chunk = cursor + kCopyChunk <= size ? kCopyChunk : size - cursor;
+                ok = As<ifaces::cIGZDBSegmentPackedFile>(segment)->ReadAt(buffer, cursor, chunk);
+                if (ok) {
+                    ok = mSink->Write(buffer, chunk);
+                    cursor += chunk;
                 }
-                if (ok) VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, mPosition);
-                if (buffer != nullptr) RZMemory::GlobalAllocator()->Free(buffer);
-                ReleaseFace(face);
-                done = ok;
             }
+            if (ok) mSink->SeekToPosition(mPosition);
+            if (buffer != nullptr) RZMemory::GlobalAllocator()->Free(buffer);
+            ReleaseFace(face);
+            done = ok;
         }
         if (!done) DropSink();
     }
 
-    if (mSink == nullptr && mChild != nullptr) {
-        void *face = nullptr;
-        if (VirtualCall<BoolU32PtrFn, 0>(mChild, kIdSegment, &face)) {
-            void *segment = SegmentOf(face);
-            mBuffer.resize(size);
-            VirtualCall<BoolPtrU32U32Fn, kSegmentReadAtSlot>(segment, mBuffer.data(), offset, size);
-            ReleaseFace(face);
-        }
+    void *face = nullptr;
+    if (mSink == nullptr && mChild != nullptr && mChild->QueryInterface(kIdSegment, &face)) {
+        mBuffer.resize(size);
+        As<ifaces::cGZDBSegmentPackedFile>(SegmentOf(face))->ReadAt(mBuffer.data(), offset, size);
+        ReleaseFace(face);
     }
-    return this;
 }
 
-cGZDBWriteRecordPackedFile *cGZDBWriteRecordPackedFile::DeletingDestructor(uint32_t flags)
+cGZDBWriteRecordPackedFile::cGZDBWriteRecordPackedFile(const void *bytes, uint32_t length, const cGZPersistResourceKey *key,
+                                                       void *file, uint32_t flag)
+    : cGZDBRecordPackedFile(key, file, flag, kKindMemory), mPosition(0), mSink(nullptr), mTriedFile(false)
 {
-    mVTable = VTable();
-    mRecordVTable = RecordVTable();
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x20) = OStreamVTable();
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x30) = IStreamVTable();
-    DropSink();
-    mBuffer.~vector();
-    DestructMembers();
-    if ((flags & 1) != 0 && (flags & 4) == 0) RZMemory::Free(this);
-    return this;
+    mFlags = static_cast<uint16_t>((mFlags & 0xff00) | 3);
+    if (length != 0) mBuffer.resize(length);
+    std::memcpy(mBuffer.data(), bytes, length);
 }
+
+cGZDBWriteRecordPackedFile::~cGZDBWriteRecordPackedFile() noexcept(false) { DropSink(); }
 
 // ---- The temporary file ---------------------------------------------------------------------------------------------------
 
 bool cGZDBWriteRecordPackedFile::CreateSink(uint32_t keyType)
 {
     cRZString name;
-    name.Construct();
     name.Sprintf("Record_%08x_", keyType);
     bool opened = false;
     if (MakeTempFile(name.AsInterface(), nullptr)) {
-        auto *file = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-        file->Construct(*name.AsInterface());
-        mSink = file;
-        opened = VirtualCall<BoolU32U32U32Fn, kSinkOpenSlot>(mSink, 3, 3, 1);
+        mSink = new cRZFile(*name.AsInterface());
+        opened = mSink->Open(3, 3, 1);
     }
-    name.Destruct();
     return opened;
 }
 
 void cGZDBWriteRecordPackedFile::DropSink()
 {
     if (mSink == nullptr) return;
-    if (VirtualCall<BoolFn, kSinkIsOpenSlot>(mSink)) {
-        VirtualCall<BoolFn, kSinkCloseSlot>(mSink);
-        PathDelete(VirtualCall<PathFn, kSinkGetPathSlot>(mSink));
+    if (mSink->IsOpen()) {
+        mSink->Close();
+        PathDelete(mSink->GetPath());
     }
-    VirtualCall<VoidU32Fn, kSinkDeleteSlot>(mSink, 1);
+    delete mSink;
     mSink = nullptr;
 }
 
@@ -154,12 +121,12 @@ void cGZDBWriteRecordPackedFile::DropSink()
 
 bool cGZDBWriteRecordPackedFile::GetFieldVoid(void *out, uint32_t size)
 {
-    if (Access(this) == 0) return false;
-    if (mSink != nullptr) return VirtualCall<BoolVoidU32Fn, kSinkReadSlot>(mSink, out, size);
-    // The original computes position + size and end - start in 32 bits: the sum wraps, and the comparison is
-    // unsigned (lea, cmp, ja).
-    uint32_t available = static_cast<uint32_t>(mBuffer.size());
-    if (mPosition + size > available) return false;
+    if (GetAccessFlags() == 0) return false;
+    if (mSink != nullptr) return mSink->Read(out, size);
+    // The original compares position + size with the buffer size in 32 bits, so a position just below 4 GB wraps the sum
+    // and passes, reading before the buffer. Ours compares without the wrap.
+    const uint32_t available = static_cast<uint32_t>(mBuffer.size());
+    if (size > available || mPosition > available - size) return false;
     std::memcpy(out, mBuffer.data() + mPosition, size);
     mPosition += size;
     return true;
@@ -167,19 +134,24 @@ bool cGZDBWriteRecordPackedFile::GetFieldVoid(void *out, uint32_t size)
 
 bool cGZDBWriteRecordPackedFile::SetFieldVoid(const void *src, uint32_t n)
 {
-    if (Access(this) == 0) return false;
-    if (mSink != nullptr) return VirtualCall<BoolVoidU32Fn, kSinkWriteSlot>(mSink, src, n);
+    if (GetAccessFlags() == 0) return false;
+    if (mSink != nullptr) return mSink->Write(const_cast<void *>(src), n);
+
+    // The original's end of the write wraps past 4 GB (and the buffer then grows short of it); ours refuses such a write.
+    if (n > UINT32_MAX - mPosition) return false;
 
     bool result = false;
     // A signed comparison here (the constructor's is unsigned).
-    if (static_cast<int32_t>(mPosition + n) >= static_cast<int32_t>(kMemoryLimit) && mTriedFile == 0) {
-        mTriedFile = 1;
-        const uint32_t *key = static_cast<const uint32_t *>(VirtualCall<PtrFn, kGetKeySlot>(FaceOf(this)));
-        if (CreateSink(key[0])) {
-            VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, 0);
-            VirtualCall<BoolU32Fn, kSinkSetLengthSlot>(mSink, 0);
-            if (VirtualCall<BoolVoidU32Fn, kSinkWriteSlot>(mSink, mBuffer.data(), static_cast<uint32_t>(mBuffer.size()))) {
-                VirtualCall<BoolVoidU32Fn, kSinkWriteSlot>(mSink, src, n);
+    if (static_cast<int32_t>(mPosition + n) >= static_cast<int32_t>(kMemoryLimit) && !mTriedFile) {
+        mTriedFile = true;
+        if (CreateSink(GetKey().type)) {
+            mSink->SeekToPosition(0);
+            mSink->SetLength(0);
+            if (mSink->Write(mBuffer.data(), static_cast<uint32_t>(mBuffer.size()))) {
+                // ORIGINAL-BUG: these bytes go after the whole buffer, not at the position (a write after a seek back
+                // appends instead of overwriting), and the answer is true even when this write fails. The position is
+                // the sink's from here on, so the zeroed mPosition is never read while the sink lives.
+                mSink->Write(const_cast<void *>(src), n);
                 mBuffer.resize(0);
                 mPosition = 0;
                 result = true;
@@ -187,9 +159,9 @@ bool cGZDBWriteRecordPackedFile::SetFieldVoid(const void *src, uint32_t n)
         }
         if (!result && mSink != nullptr) {
             // Unlike the destructor's, this clean-up deletes the file whether or not the sink reports itself open.
-            if (VirtualCall<BoolFn, kSinkIsOpenSlot>(mSink)) VirtualCall<BoolFn, kSinkCloseSlot>(mSink);
-            PathDelete(VirtualCall<PathFn, kSinkGetPathSlot>(mSink));
-            VirtualCall<VoidU32Fn, kSinkDeleteSlot>(mSink, 1);
+            if (mSink->IsOpen()) mSink->Close();
+            PathDelete(mSink->GetPath());
+            delete mSink;
             mSink = nullptr;
         }
     }
@@ -210,32 +182,32 @@ bool cGZDBWriteRecordPackedFile::SetFieldVoid(const void *src, uint32_t n)
 
 uint32_t cGZDBWriteRecordPackedFile::GetSize()
 {
-    if (Access(this) == 0) return 0;
-    if (mSink != nullptr) return VirtualCall<U32Fn, kSinkSizeSlot>(mSink);
+    if (GetAccessFlags() == 0) return 0;
+    if (mSink != nullptr) return mSink->Length();
     return static_cast<uint32_t>(mBuffer.size());
 }
 
 bool cGZDBWriteRecordPackedFile::SetSize(uint32_t size)
 {
-    if (Access(this) == 0) return false;
-    if (mSink != nullptr) return VirtualCall<BoolU32Fn, kSinkSetLengthSlot>(mSink, size);
+    if (GetAccessFlags() == 0) return false;
+    if (mSink != nullptr) return mSink->SetLength(size);
     mBuffer.resize(size);
     return true;
 }
 
 uint32_t cGZDBWriteRecordPackedFile::GetPosition()
 {
-    if (Access(this) == 0) return 0;
-    if (mSink != nullptr) return VirtualCall<U32Fn, kSinkPositionSlot>(mSink);
+    if (GetAccessFlags() == 0) return 0;
+    if (mSink != nullptr) return static_cast<uint32_t>(mSink->Position());
     return mPosition;
 }
 
 bool cGZDBWriteRecordPackedFile::SeekAbsolute(uint32_t position)
 {
-    if (Access(this) == 0) return false;
+    if (GetAccessFlags() == 0) return false;
     if (mSink != nullptr) {
         // The sink answers with the position it now holds; the original compares the whole eax with the argument.
-        return VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, position) == position;
+        return static_cast<uint32_t>(mSink->SeekToPosition(static_cast<int32_t>(position))) == position;
     }
     mPosition = position;
     return true;
@@ -243,53 +215,109 @@ bool cGZDBWriteRecordPackedFile::SeekAbsolute(uint32_t position)
 
 bool cGZDBWriteRecordPackedFile::SeekRelative(int32_t offset)
 {
-    // The original takes the position through this's vtable (slot 54) and sums in 64 bits: a negative sum fails;
-    // otherwise the low 32 bits go to this's SeekAbsolute (slot 55) through the vtable.
-    int64_t target = static_cast<int64_t>(VirtualCall<U32Fn, kGetPositionSlot>(this)) + offset;
+    // Both calls go through the vtable, and the sum is 64-bit: a negative one fails.
+    int64_t target = static_cast<int64_t>(GetPosition()) + offset;
     if (target < 0) return false;
-    return VirtualCall<BoolU32Fn, kSeekAbsoluteSlot>(this, static_cast<uint32_t>(target));
+    return SeekAbsolute(static_cast<uint32_t>(target));
 }
 
-void cGZDBWriteRecordPackedFile::Close()
+void cGZDBWriteRecordPackedFile::Invalidate()
 {
-    void *face = FaceOf(this);
-    VirtualCall<U32U32Fn, kSetAccessFlagsSlot>(face, 0);
-    VirtualCall<VoidPtrFn, kSetChildSlot>(face, nullptr);
+    SetAccessFlags(0);
+    SetChild(nullptr);
     DropSink();
     mBuffer.clear();
-    mTriedFile = 0;
+    mTriedFile = false;
     mPosition = 0;
 }
 
 bool cGZDBWriteRecordPackedFile::FlushToSegment(uint32_t offset, uint32_t size)
 {
-    if (Access(this) == 0) return false;
+    if (GetAccessFlags() == 0) return false;
     void *face = nullptr;
-    if (!VirtualCall<BoolU32PtrFn, kQueryChildSlot>(FaceOf(this), kIdSegment, &face)) return false;
+    if (!QueryChild(kIdSegment, &face)) return false;
     void *segment = SegmentOf(face);
     bool ok;
     if (mSink != nullptr) {
-        uint32_t saved = VirtualCall<U32Fn, kSinkPositionSlot>(mSink);
+        uint32_t saved = static_cast<uint32_t>(mSink->Position());
         void *buffer = RZMemory::GlobalAllocator()->Malloc(kCopyChunk, 0);
-        VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, 0);
-        ok = true;
+        mSink->SeekToPosition(0);
+        ok = buffer != nullptr; // the original goes on with a null chunk
         uint32_t done = 0;
         while (done < size && ok) {
             uint32_t chunk = done + kCopyChunk <= size ? kCopyChunk : size - done;
-            ok = VirtualCall<BoolVoidU32Fn, kSinkReadSlot>(mSink, buffer, chunk);
+            ok = mSink->Read(buffer, chunk);
             if (ok) {
-                ok = VirtualCall<BoolConstPtrU32U32Fn, kSegmentWriteAtSlot>(segment, buffer, offset, chunk);
+                ok = As<ifaces::cIGZDBSegmentPackedFile>(segment)->WriteAt(buffer, offset, chunk);
                 done += chunk;
                 offset += chunk;
             }
         }
         if (buffer != nullptr) RZMemory::GlobalAllocator()->Free(buffer);
-        VirtualCall<U32U32Fn, kSinkSeekSlot>(mSink, saved);
+        mSink->SeekToPosition(saved);
     } else {
         uint32_t count = static_cast<uint32_t>(mBuffer.size());
         if (size < count) count = size;
-        ok = VirtualCall<BoolConstPtrU32U32Fn, kSegmentWriteAtSlot>(segment, mBuffer.data(), offset, count);
+        ok = As<ifaces::cGZDBSegmentPackedFile>(segment)->WriteAt(mBuffer.data(), offset, count);
     }
     ReleaseFace(face);
     return ok;
+}
+
+// ---- Hook-row adapters ----------------------------------------------------------------------------------------------------
+
+using A = cGZDBWriteRecordPackedFileAdapters;
+using W = cGZDBWriteRecordPackedFile;
+
+// flags & 1: free the object, unless bit 2 says the global allocator did not make it.
+W *__fastcall A::DeletingDestructor(W *self, void *, uint32_t flags)
+{
+    self->W::~W();
+    if ((flags & 1) != 0 && (flags & 4) == 0) RZMemory::Free(self);
+    return self;
+}
+
+bool __fastcall A::GetFieldVoid(W *self, void *, void *out, uint32_t size)
+{
+    [[msvc::forceinline_calls]] return self->W::GetFieldVoid(out, size);
+}
+
+bool __fastcall A::SetFieldVoid(W *self, void *, const void *src, uint32_t n)
+{
+    [[msvc::forceinline_calls]] return self->W::SetFieldVoid(src, n);
+}
+
+uint32_t __fastcall A::GetSize(W *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->W::GetSize();
+}
+
+bool __fastcall A::SetSize(W *self, void *, uint32_t size)
+{
+    [[msvc::forceinline_calls]] return self->W::SetSize(size);
+}
+
+uint32_t __fastcall A::GetPosition(W *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->W::GetPosition();
+}
+
+bool __fastcall A::SeekAbsolute(W *self, void *, uint32_t position)
+{
+    [[msvc::forceinline_calls]] return self->W::SeekAbsolute(position);
+}
+
+bool __fastcall A::SeekRelative(W *self, void *, int32_t offset)
+{
+    [[msvc::forceinline_calls]] return self->W::SeekRelative(offset);
+}
+
+void __fastcall A::Invalidate(W *self, void *)
+{
+    [[msvc::forceinline_calls]] self->W::Invalidate();
+}
+
+bool __fastcall A::FlushToSegment(W *self, void *, uint32_t offset, uint32_t size)
+{
+    [[msvc::forceinline_calls]] return self->W::FlushToSegment(offset, size);
 }

@@ -4,6 +4,7 @@
 // slots point at recording fakes, ours reads the same script (cRZStopwatch::sPerformanceCounterOverride)
 // or raises the real exception, which a vectored handler records and continues.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "rz/cRZCallbackSystemService.h"
 #include "rz/cRZThread.h"
 
@@ -94,8 +95,8 @@ struct RaiseScript {
 
 bool SameState(const cRZThreadState &a, const cRZThreadState &b)
 {
-    return a.mField0 == b.mField0 && a.mField4 == b.mField4 && a.mThreadId == b.mThreadId && a.mMagic == b.mMagic && a.mName.mVTable == b.mName.mVTable
-        && a.mName.mString == b.mName.mString && a.mName.mRefCount == b.mName.mRefCount && a.mRefCount == b.mRefCount && a.mLock.mVTable == b.mLock.mVTable
+    return a.mExitCode == b.mExitCode && a.mHandle == b.mHandle && a.mThreadId == b.mThreadId && a.mPriority == b.mPriority && vtpair::Same(a.mName.mVTable, b.mName.mVTable)
+        && a.mName.mString == b.mName.mString && a.mName.mRefCount == b.mName.mRefCount && a.mRefCount == b.mRefCount && vtpair::Same(vtpair::WordAt(&a.mLock), vtpair::WordAt(&b.mLock))
         && a.mLock.mBlock->lockCount == b.mLock.mBlock->lockCount;
 }
 
@@ -110,10 +111,10 @@ void FreeState(cRZThreadState *s)
 // (both sides start from the same fill).
 bool SameCallbackThread(const cRZCallbackThread &a, const cRZCallbackThread &b)
 {
-    if (a.mVTable != b.mVTable || a.mStartableVTable != b.mStartableVTable || a.mRunning != b.mRunning || a.mOwnedByCaller != b.mOwnedByCaller) return false;
-    if (a.mField0c != b.mField0c || a.mField10 != b.mField10 || a.mField14 != b.mField14 || a.mField18 != b.mField18) return false;
+    if (!vtpair::Same(vtpair::WordAt(&a), vtpair::WordAt(&b)) || !vtpair::Same(vtpair::WordAt(reinterpret_cast<const char *>(&a) + 4), vtpair::WordAt(reinterpret_cast<const char *>(&b) + 4)) || a.mRunning != b.mRunning || a.mOwnedByCaller != b.mOwnedByCaller) return false;
+    if (a.mRefCount != b.mRefCount || std::memcmp(&a.mQueue, &b.mQueue, sizeof(a.mQueue)) != 0) return false;
     if (a.mStopwatch.mMode != b.mStopwatch.mMode || a.mStopwatch.mStart != b.mStopwatch.mStart || a.mStopwatch.mAccumulated != b.mStopwatch.mAccumulated) return false;
-    if (a.mThread.mVTable != b.mThread.mVTable || a.mField40 != b.mField40 || a.mLock.mVTable != b.mLock.mVTable) return false;
+    if (!vtpair::Same(vtpair::WordAt(&a.mThread), vtpair::WordAt(&b.mThread)) || a.mNextId != b.mNextId || !vtpair::Same(vtpair::WordAt(&a.mLock), vtpair::WordAt(&b.mLock))) return false;
     if (a.mLock.mBlock->lockCount != b.mLock.mBlock->lockCount) return false;
     return SameState(*a.mThread.mState, *b.mThread.mState);
 }
@@ -135,10 +136,10 @@ DIFF_TEST(cRZThreadState_Construct, 0x1b9aec)
         auto *b = static_cast<cRZThreadState *>(::operator new(sizeof(cRZThreadState)));
         std::memset(a, fill, sizeof(*a));
         std::memset(b, fill, sizeof(*b));
-        cRZThreadState *ra = orig(a), *rb = b->Construct();
+        cRZThreadState *ra = orig(a), *rb = cRZThreadAdapters::ConstructState(b);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("fill %02x: return value is not this", fill);
-        if (!SameState(*a, *b) || a->mMagic != 0x12345678 || a->mRefCount != 0) ctx.Fail("fill %02x: state differs", fill);
+        if (!SameState(*a, *b) || a->mPriority != 0x12345678 || a->mRefCount != 0) ctx.Fail("fill %02x: state differs", fill);
         FreeState(a);
         FreeState(b);
     }
@@ -166,12 +167,14 @@ DIFF_TEST(cRZThread_Construct, 0x1b9b19)
 {
     auto orig = ctx.Original<cRZThread *(__thiscall *)(void *)>(kThreadCtor);
     for (int fill : {0xCD, 0x00}) {
-        cRZThread a, b;
-        std::memset(&a, fill, sizeof(a));
-        std::memset(&b, fill, sizeof(b));
-        cRZThread *ra = orig(&a), *rb = b.Construct();
+        alignas(cRZThread) uint8_t storage[2][sizeof(cRZThread)];
+        std::memset(storage, fill, sizeof(storage));
+        cRZThread &a = *reinterpret_cast<cRZThread *>(storage[0]), &b = *reinterpret_cast<cRZThread *>(storage[1]);
+        cRZThread *ra = orig(&a), *rb = cRZThreadAdapters::Construct(&b);
         ++ctx.cases;
-        if (ra != &a || rb != &b || a.mVTable != b.mVTable || a.mVTable != ctx.image.At(cRZThread::kVTable)) ctx.Fail("fill %02x: return or vtable", fill);
+        if (ra != &a || rb != &b || !vtpair::IsTableOf(vtpair::WordAt(&a), vtpair::Side::Original, cRZThread::kVTable) ||
+            !vtpair::IsTableOf(vtpair::WordAt(&b), vtpair::Side::Ours, cRZThread::kVTable))
+            ctx.Fail("fill %02x: return or vtable", fill);
         if (!SameState(*a.mState, *b.mState) || a.mState->mRefCount != 1) ctx.Fail("fill %02x: state differs (count %u/%u)", fill, a.mState->mRefCount, b.mState->mRefCount);
         FreeState(a.mState);
         FreeState(b.mState);
@@ -208,7 +211,8 @@ DIFF_TEST(cRZThread_SetName, 0x1b9f30)
     std::mt19937 rng(0x7AD);
     const char *names[] = {"", "a", "CallbackThread", "a name longer than the small string buffer holds", nullptr};
     for (int run = 0; run < 40; ++run) {
-        cRZThread a, b;
+        alignas(cRZThread) uint8_t storage[2][sizeof(cRZThread)];
+        cRZThread &a = *reinterpret_cast<cRZThread *>(storage[0]), &b = *reinterpret_cast<cRZThread *>(storage[1]);
         ctor(&a);
         ctor(&b);
         // Start from a previous name (short or long) so clearing and reassigning both show.
@@ -222,7 +226,7 @@ DIFF_TEST(cRZThread_SetName, 0x1b9f30)
         uint8_t ra = orig(&a, name);
         std::vector<Raised> raisedA = gRaised;
         gRaised.clear();
-        bool rb = b.SetName(name);
+        bool rb = b.cRZThread::SetName(name);
         ++ctx.cases;
         if (ra != static_cast<uint8_t>(rb) || ra != (id != 0)) ctx.Fail("run %d: result %u/%u for id %u", run, ra, rb, id);
         if (raisedA != gRaised || raisedA.size() != (id != 0 ? 1u : 0u)) ctx.Fail("run %d: announced %zu/%zu times or with different arguments", run, raisedA.size(), gRaised.size());
@@ -245,7 +249,7 @@ DIFF_TEST(cRZCallbackThread_Construct, 0x9cfa5d)
         auto *b = static_cast<cRZCallbackThread *>(::operator new(sizeof(cRZCallbackThread)));
         std::memset(a, fill, sizeof(*a));
         std::memset(b, fill, sizeof(*b));
-        cRZCallbackThread *ra = orig(a), *rb = b->Construct();
+        cRZCallbackThread *ra = orig(a), *rb = cRZCallbackThreadAdapters::Construct(b);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("run %d: return value is not this", run);
         if (!SameCallbackThread(*a, *b)) ctx.Fail("run %d: object differs", run);
@@ -253,7 +257,7 @@ DIFF_TEST(cRZCallbackThread_Construct, 0x9cfa5d)
         for (size_t offset : {size_t(0xa), size_t(0xb), size_t(0x1c), size_t(0x1d), size_t(0x1e), size_t(0x1f), size_t(0x24), size_t(0x4c), size_t(0x4d), size_t(0x4e), size_t(0x4f)}) {
             if (reinterpret_cast<unsigned char *>(a)[offset] != fill || reinterpret_cast<unsigned char *>(b)[offset] != fill) ctx.Fail("run %d: byte %zx was written", run, offset);
         }
-        if (a->mStopwatch.mMode != 4 || a->mStopwatch.mStart != gNow || a->mRunning != 1 || a->mField40 != 1 || a->mThread.mState->mRefCount != 1) ctx.Fail("run %d: original's fields unexpected", run);
+        if (a->mStopwatch.mMode != 4 || a->mStopwatch.mStart != gNow || a->mRunning != 1 || a->mNextId != 1 || a->mThread.mState->mRefCount != 1) ctx.Fail("run %d: original's fields unexpected", run);
         if (b->mThread.mState->mName.mString.empty()) ctx.Fail("run %d: the thread was not named", run);
         FreeCallbackThread(a);
         FreeCallbackThread(b);
@@ -285,6 +289,7 @@ DIFF_TEST(cRZCallbackSystemService_Construct, 0xc68264)
     VirtualProtect(vtable, 0x24, PAGE_READWRITE, &oldProtect);
     void *savedSlot = vtable[1];
     vtable[1] = reinterpret_cast<void *>(&RecAddRef);
+    vtpair::MirrorSlots mirror(cRZCallbackThread::kVTable, vtable, {1});
     std::mt19937 rng(0xC5E);
     for (int run = 0; run < 8; ++run) {
         gNow = (static_cast<uint64_t>(rng()) << 20) ^ rng();

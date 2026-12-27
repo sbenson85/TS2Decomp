@@ -1,4 +1,5 @@
 // nTSSG::cLightRigManager (lane 261109b). See cLightRigManager.h.
+#include "sg/RoofFaces.h"
 #include "sg/cLightRigManager.h"
 
 #include "game/game.h"
@@ -6,15 +7,24 @@
 #include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZString.h"
+#include "ifaces/cIGZPersistResourceManager.h"
+#include "ifaces/cITSSGSystem.h"
 #include "misc/SmallVirtuals.h" // cBranchNodesIIDFilter's vtable 0xe7cf54
-#include "rz/StaticGetters.h"   // GetDirectorFrameworkObject
+#include "rz/ServiceGetters.h"  // GetCachedPersistResourceManager
+#include "rz/StaticGetters.h"   // GZCOM
 #include "rz/StringKeyParser.h" // cRZStringHelpers::LowerCase
+#include "sg/SGLightInterfaces.h"
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
+#include "sg/cIAnimManager.h"
+#include "sg/cIChoreoQueue.h"
+#include "sg/cLightRefNode.h"
 #include "sg/cLightRigAndCameraParserState.h"
 #include "sg/cSceneGraphSystem.h" // cISceneNodeIterator, cSceneNodeRange
+#include "sg/cSceneManager.h"     // cISceneManager
 #include "sg/cShapeRefNode.h"     // cIShapeRefNode
 
+#include <cstring>
 #include <new>
 
 // The decorated name of the record constructor: the linker fails if it is wrong.
@@ -24,9 +34,15 @@ extern "C" const int LightRig_Anchor = 1;
 
 namespace nTSSG {
 
+using nGZSceneDBAnim::cIAnimManager;
+using nGZSceneDBAnim::cIChoreoHandler;
+using nGZSceneDBAnim::cIChoreoQueue;
 using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cILightRefNode;
+using nGZSceneGraph::cISceneNode;
 using nGZSceneGraph::cISceneNodeIterator;
 using nGZSceneGraph::cIShapeRefNode;
+using nGZSceneGraph::cIStandardLight;
 
 bool AnimationKeyLess::operator()(const std::string &a, const std::string &b) const
 {
@@ -45,30 +61,24 @@ constexpr uint32_t kLightClass = 0x253d2018;   // the default light of a rig wit
 constexpr uint32_t kLightIid = 0x053d200a;
 constexpr uint32_t kLightExtClass = 0xc9c81b9b; // the default light's extension
 constexpr uint32_t kLightExtIid = 0xea932e72;
+constexpr float kDefaultLightColor[4] = {1.0f, 1.0f, 1.0f, 1.0f}; // the default light's colour, white (image 0xffd29c)
 constexpr uint32_t kSceneExtensionIid = 0x3afeef61; // the scene's extension a rig's animated face is added to
 constexpr uint32_t kTreeNodeIid = 0x4512dd13;  // cICompositionTreeNode (the resource and the rig's node)
 constexpr uint32_t kSearchDepth = 0xf;         // the node finders' depth argument (and the animated face's slot 30)
-constexpr uint32_t kParserStateSize = 0x248;
-
-// The object's virtual base face: the vbtable at obj + vbptr, its `entry`th offset.
-uint8_t *VirtualBase(void *object, unsigned vbptr, unsigned entry)
-{
-    uint8_t *const at = static_cast<uint8_t *>(object) + vbptr;
-    return at + (*reinterpret_cast<int32_t **>(at))[entry];
-}
-
-void VirtualAddRef(void *object, unsigned vbptr) { RawSlot<1>(VirtualBase(object, vbptr, 1)); } // cIGZUnknown AddRef
-void VirtualRelease(void *object, unsigned vbptr) { RawSlot<2>(VirtualBase(object, vbptr, 1)); } // cIGZUnknown Release
-
-cIGZCOM *Com() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // The node finders (ours, sg/SGUtilities.h) and services (unreplaced; __cdecl) the rig code calls.
-void *AnimatedFace(cICompositionTreeNode *root) // 0xae1ed0 (AnimatedFaceOf): the root's animated face, or null
+cIChoreoQueue *AnimatedFace(cICompositionTreeNode *root) // 0xae1ed0 (AnimatedFaceOf): the root's animated face, or null
 {
-    return nGZSceneGraph::AnimatedFaceOf(root);
+    return static_cast<cIChoreoQueue *>(nGZSceneGraph::AnimatedFaceOf(root));
 }
-void *SceneGraphSystem() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); } // slot 23 / 26: resource lookups
-void *Service20deb5() { return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()(); }
+ifaces::cITSSGSystem *SceneGraphSystem()
+{
+    return static_cast<ifaces::cITSSGSystem *>(nTSSG::GetCachedSgSystem());
+}
+ifaces::cIGZPersistResourceManager *PersistResourceManager()
+{
+    return static_cast<ifaces::cIGZPersistResourceManager *>(GetCachedPersistResourceManager());
+}
 
 // A node range filtered by interface id (slot 44 fills it): the cursor, begin and end iterators, each counted.
 struct NodeRange {
@@ -88,30 +98,37 @@ struct NodeRange {
 };
 static_assert(sizeof(NodeRange) == sizeof(nGZSceneGraph::cSceneNodeRange), "NodeRange: a cSceneNodeRange");
 
-// The filter by interface id a node's child range takes: an nRZSceneGraph::cBranchNodesIIDFilter (vtable 0xe7cf54,
-// built inline: 0xaea7a0 / 0xaea7e0).
-struct TypeFilter {
-    const void *mVTable;
-    uint32_t mIid;
-    explicit TypeFilter(uint32_t iid) : mVTable(&ts2_rva_e7cf54), mIid(iid) {}
-    TypeFilter(const TypeFilter &) = delete;
-    TypeFilter &operator=(const TypeFilter &) = delete;
-    ~TypeFilter() { *static_cast<const void *volatile *>(&mVTable) = &ts2_rva_e7cf54; }
-};
-
 // The scene's extension 0x3afeef61 (slots 10 and 11 add a rig's animated face to it or take it out).
 // ORIGINAL-BUG: the callers use it without a null check (a scene without one crashes).
-void FindSceneExtension(void *sceneManager, VirtualBaseRef<4> &extension)
+void FindSceneExtension(cISceneManager *sceneManager, VirtualBaseRef<4> &extension)
 {
-    void *const scene = RawSlot<17, void *>(sceneManager);    // sceneManager: its scene (a cIObjectGraphNode)
-    RawSlot<24>(scene, kSceneExtensionIid, &extension.p, 0u); // scene: cIObjectGraphNode::FindExtension
+    cISceneNode *const scene = sceneManager->GetScene();
+    scene->FindExtension(kSceneExtensionIid, &extension.p, nullptr);
 }
 
 } // namespace
 
+template <unsigned kVbPtr> uint8_t *VirtualBaseRef<kVbPtr>::Base(void *object, unsigned entry)
+{
+    uint8_t *const at = static_cast<uint8_t *>(object) + kVbPtr;
+    int32_t *vbtable = nullptr;
+    std::memcpy(&vbtable, at, sizeof(vbtable));
+    return at + vbtable[entry];
+}
+
+template <unsigned kVbPtr> void VirtualBaseRef<kVbPtr>::AddRef(void *object)
+{
+    reinterpret_cast<cIGZUnknown *>(Base(object, 1))->AddRef();
+}
+
+template <unsigned kVbPtr> void VirtualBaseRef<kVbPtr>::Release(void *object)
+{
+    reinterpret_cast<cIGZUnknown *>(Base(object, 1))->Release();
+}
+
 template <unsigned kVbPtr> VirtualBaseRef<kVbPtr>::~VirtualBaseRef()
 {
-    if (p) VirtualRelease(p, kVbPtr);
+    if (p) Release(p);
 }
 
 NodeRef::~NodeRef()
@@ -160,19 +177,18 @@ uint32_t cLightRigManager::Release()
 
 bool cLightRigManager::Init()
 {
-    void *const memory = ::operator new(kParserStateSize);
-    void *const state = static_cast<cLightRigAndCameraParserState *>(memory)->Construct(this, 1);
+    void *const state = ::new cLightRigAndCameraParserState(this);
     if (void *const old = mParserState.p; state != old) {
-        if (state) VirtualAddRef(state, 8);
+        if (state) VirtualBaseRef<8>::AddRef(state);
         mParserState.p = state;
-        if (old) VirtualRelease(old, 8);
+        if (old) VirtualBaseRef<8>::Release(old);
     }
-    cIGZCOM *const com = Com();
+    cIGZCOM *const com = GZCOM();
     if (nGZCommandParser::cIFileParser *const old = mParser.p) {
         mParser.p = nullptr;
         old->Release();
     }
-    com->GetClassObject(kParserClass, kParserIid, reinterpret_cast<void **>(&mParser.p));
+    com->GetClassObject(kParserClass, kParserIid, &mParser.p);
     mParser.p->Init(); // ORIGINAL-BUG: no null check (a director without the parser class crashes)
     return true;
 }
@@ -187,7 +203,7 @@ bool cLightRigManager::Shutdown()
     }
     if (void *const old = mParserState.p) {
         mParserState.p = nullptr;
-        VirtualRelease(old, 8);
+        VirtualBaseRef<8>::Release(old);
     }
     return true;
 }
@@ -195,7 +211,8 @@ bool cLightRigManager::Shutdown()
 bool cLightRigManager::AddRigFile(const char *path)
 {
     void *const state = mParserState.p;
-    auto *const face = static_cast<nGZCommandParser::cIBaseParser *>(state ? static_cast<void *>(VirtualBase(state, 8, 2)) : nullptr);
+    auto *const face = static_cast<nGZCommandParser::cIBaseParser *>(
+        state ? static_cast<void *>(VirtualBaseRef<8>::Base(state, 2)) : nullptr);
     mParser.p->SetParser(face, 1);
     mParser.p->AddFile(path, 5);
     return mParser.p->RunFiles();
@@ -224,11 +241,11 @@ void cLightRigManager::Update()
         rig.mRootMissing = false;
         rig.mAutoRig = false;
     }
-    RawSlot<45>(Service20deb5()); // the service 0x20deb5 answers: its slot 45
+    PersistResourceManager()->AdvanceCacheGenerations();
     mParser.p->RunFiles();
     for (auto &[name, rig] : mRigs) {
         Load(name.c_str());
-        for (auto &named : rig.mNamedNodes) GetNamedNode(name.c_str(), named.first.c_str()); // this: slot 14
+        for (auto &named : rig.mNamedNodes) GetNamedNode(name.c_str(), named.first.c_str());
     }
 }
 
@@ -246,23 +263,25 @@ LightRig *cLightRigManager::SetCurrentRig(const char *name)
 
 void cLightRigManager::AddRigToScene(const char *name, void *sceneManager)
 {
-    RawSlot<7>(sceneManager, GetRigRoot(name)); // sceneManager: add the node; this: slot 13
+    auto *const manager = static_cast<cISceneManager *>(sceneManager);
+    manager->AddNode(GetRigRoot(name));
     LightRig &rig = FindOrHead(name);
     if (!AnimatedFace(rig.mRoot.p)) return;
     VirtualBaseRef<4> extension;
-    FindSceneExtension(sceneManager, extension);
-    RawSlot<6>(extension.p, AnimatedFace(rig.mRoot.p)); // extension (receiver: none; class not in the RTTI found): add (the face asked for again)
+    FindSceneExtension(manager, extension);
+    static_cast<cIAnimManager *>(extension.p)->AddQueue(AnimatedFace(rig.mRoot.p));
 }
 
 void cLightRigManager::RemoveRigFromScene(const char *name, void *sceneManager)
 {
-    RawSlot<9>(sceneManager, GetRigRoot(name)); // sceneManager: remove the node; this: slot 13
+    auto *const manager = static_cast<cISceneManager *>(sceneManager);
+    manager->RemoveNode(GetRigRoot(name));
     LightRig &rig = FindOrHead(name);
-    void *const animated = AnimatedFace(rig.mRoot.p);
+    cIChoreoQueue *const animated = AnimatedFace(rig.mRoot.p);
     if (!animated) return;
     VirtualBaseRef<4> extension;
-    FindSceneExtension(sceneManager, extension);
-    RawSlot<7>(extension.p, animated); // extension (receiver: none): remove
+    FindSceneExtension(manager, extension);
+    static_cast<cIAnimManager *>(extension.p)->RemoveQueue(animated);
 }
 
 const char *cLightRigManager::GetCurrentRigName()
@@ -279,7 +298,7 @@ void **cLightRigManager::GetNamedNode(const char *rigName, const char *node)
 {
     LightRig &rig = FindOrHead(rigName);
     nGZCommandParser::FileString key{std::string(node)};
-    reinterpret_cast<cRZStringHelpers *>(key.RZ())->LowerCase();
+    rzstring::LowerCase(*key.RZ());
     const std::string &lower = key.value.mString;
     auto found = rig.mNamedNodes.find(lower);
     if (found != rig.mNamedNodes.end() && found->second) return &found->second;
@@ -312,59 +331,57 @@ bool cLightRigManager::GetAutoRig(const char *name, cIGZString *autoRigName)
     return rig.mAutoRig;
 }
 
-// ORIGINAL-BUG: a name with no rig answers the map's head node's value: memory the map allocated for the head and never
-// initialised (the slots that take a rig name read its root, flags or names from it).
+// ORIGINAL-BUG: a name with no rig dereferences end() (the MSVC std::map sentinel node, whose storage is uninitialised
+// memory in the original; the slots that take a rig name read its root, flags or names from it).
 LightRig &cLightRigManager::FindOrHead(const char *name)
 {
-    static_assert(sizeof(RigMap) == 8, "the map is its head pointer and size");
-    auto found = mRigs.find(std::string(name));
-    if (found != mRigs.end()) return found->second;
-    uint8_t *const head = *reinterpret_cast<uint8_t **>(&mRigs);
-    return *reinterpret_cast<LightRig *>(head + 0x28); // the head node's value (after the links and the key)
+    return mRigs.find(std::string(name))->second;
 }
 
 LightRig *cLightRigManager::Load(const char *name)
 {
     LightRig &rig = mRigs[std::string(name)];
     if (!rig.mRoot.p) {
-        cIGZCOM *const com = Com();
+        cIGZCOM *const com = GZCOM();
         if (cICompositionTreeNode *const old = rig.mRoot.p) {
             rig.mRoot.p = nullptr;
             old->Release();
         }
-        com->GetClassObject(kRootClass, kRootIid, reinterpret_cast<void **>(&rig.mRoot.p));
+        com->GetClassObject(kRootClass, kRootIid, &rig.mRoot.p);
     }
-    void *const animated = AnimatedFace(rig.mRoot.p);
+    cIChoreoQueue *const animated = AnimatedFace(rig.mRoot.p);
     if (!rig.mAnimations.empty() && animated) {
-        RawSlot<30>(animated, kSearchDepth); // animated: its mode
+        animated->SetSkipFlag(static_cast<int32_t>(kSearchDepth));
         VirtualBaseRef<4> clock;
-        Com()->GetClassObject(kAnimClockClass, kAnimClockIid, &clock.p);
-        RawSlot<17>(animated, clock.p); // animated: its clock
+        GZCOM()->GetClassObject(kAnimClockClass, kAnimClockIid, &clock.p);
+        animated->AddHandler(static_cast<cIChoreoHandler *>(clock.p));
     }
     if (rig.mLoaded) return &rig;
     rig.mLoaded = true;
     rig.mRootMissing = true;
 
-    cICompositionTreeNode *resource = nullptr;
-    void *const resources = SceneGraphSystem();
-    RawSlot<23>(resources, rig.mResourceName.value.mString.c_str(), 0u, 0u, kTreeNodeIid, reinterpret_cast<void **>(&resource), 0u); // resources: find
+    void *resourcePtr = nullptr;
+    SceneGraphSystem()->FindModel(const_cast<char *>(rig.mResourceName.value.mString.c_str()), nullptr, nullptr, kTreeNodeIid,
+                                  &resourcePtr, 0);
+    cICompositionTreeNode *resource = static_cast<cICompositionTreeNode *>(resourcePtr);
     if (resource) {
-        if (animated) RawSlot<41>(animated); // animated: begin
-        reinterpret_cast<cRZStringHelpers *>(rig.mRootTag.RZ())->LowerCase();
-        cICompositionTreeNode *node = nullptr;
-        nGZSceneGraph::FindNodeOfKindByName(rig.mRootTag.value.mString.c_str(), resource, kSearchDepth, kTreeNodeIid,
-                                            reinterpret_cast<void **>(&node));
+        if (animated) animated->ClearIKTargets();
+        rzstring::LowerCase(*rig.mRootTag.RZ());
+        void *nodePtr = nullptr;
+        nGZSceneGraph::FindNodeOfKindByName(rig.mRootTag.value.mString.c_str(), resource, kSearchDepth, kTreeNodeIid, &nodePtr);
+        cICompositionTreeNode *node = static_cast<cICompositionTreeNode *>(nodePtr);
         if (node) {
             rig.mRootMissing = false;
             if (node->GetParent()) node->GetParent()->RemoveChild(node);
             rig.mRoot.p->AddChild(node);
             {
-                TypeFilter filter(cIShapeRefNode::kIid);
+                nRZSceneGraph::cBranchNodesIIDFilter filter(cIShapeRefNode::kIid);
                 NodeRange range;
-                rig.mRoot.p->MakeIterator44(&range, 0, reinterpret_cast<uintptr_t>(&filter));
+                rig.mRoot.p->MakeIterator44(&range, 0, &filter);
                 while (!range.AtEnd()) {
-                    cIShapeRefNode *shapes = nullptr;
-                    range.mCursor->Get()->QueryInterface(cIShapeRefNode::kIid, reinterpret_cast<void **>(&shapes));
+                    void *shapesPtr = nullptr;
+                    range.mCursor->Get()->QueryInterface(cIShapeRefNode::kIid, &shapesPtr);
+                    cIShapeRefNode *shapes = static_cast<cIShapeRefNode *>(shapesPtr);
                     // ORIGINAL-BUG: the face is used without a null check.
                     while (shapes->ShapeCount()) shapes->RemoveShape(*shapes->GetShapes().mFirst);
                     if (shapes) shapes->Release();
@@ -374,37 +391,39 @@ LightRig *cLightRigManager::Load(const char *name)
                     nGZCommandParser::FileString animation{value};
                     animation.value.mString.append("_anim");
                     void *found = nullptr;
-                    if (RawSlot<26, bool>(SceneGraphSystem(), animation.value.mString.c_str(), &found, 0u)) { // resources: find by name
+                    if (SceneGraphSystem()->FindAnimation(const_cast<char *>(animation.value.mString.c_str()), &found, 0)) {
                         VirtualBaseRef<4> &slot = rig.mAnimRefs[key];
                         if (found != slot.p) {
-                            if (found) VirtualAddRef(found, 4);
+                            if (found) VirtualBaseRef<4>::AddRef(found);
                             void *const old = slot.p;
                             slot.p = found;
-                            if (old) VirtualRelease(old, 4);
+                            if (old) VirtualBaseRef<4>::Release(old);
                         }
                     }
-                    if (found) VirtualRelease(found, 4);
+                    if (found) VirtualBaseRef<4>::Release(found);
                 }
             }
         }
-        if (animated) RawSlot<40>(animated, 0u); // animated: end
+        if (animated) animated->CollectIKTargets(false);
         if (node) node->Release();
     }
     // ORIGINAL-BUG: mAutoRig is read uninitialised for a rig Load made (the record constructor leaves it, and only the
     // parser and Update set it).
     if (rig.mRootMissing && !rig.mAutoRig) {
-        void *light = nullptr;
-        Com()->GetClassObject(kLightClass, kLightIid, &light);
-        RawSlot<78>(light, -1);  // light: its layer bits
-        RawSlot<91>(light, 2u);  // light: its kind
-        void *extension = nullptr;
-        Com()->GetClassObject(kLightExtClass, kLightExtIid, &extension);
-        RawSlot<93>(light, extension);                            // light: its extension
-        RawSlot<41>(extension, GameAddress<const float>(0xffd29c)); // extension: its colour (white)
-        RawSlot<42>(extension, 0u);                                // extension: the word after
-        rig.mRoot.p->AddChild(static_cast<cICompositionTreeNode *>(light));
-        if (extension) static_cast<cIGZUnknown *>(extension)->Release();
-        if (light) static_cast<cIGZUnknown *>(light)->Release();
+        void *lightPtr = nullptr;
+        GZCOM()->GetClassObject(kLightClass, kLightIid, &lightPtr);
+        cILightRefNode *light = static_cast<cILightRefNode *>(lightPtr);
+        light->AddLayerBits(0xffffffffu);
+        light->SetLightFlag(2);
+        void *extensionPtr = nullptr;
+        GZCOM()->GetClassObject(kLightExtClass, kLightExtIid, &extensionPtr);
+        cIStandardLight *extension = static_cast<cIStandardLight *>(extensionPtr);
+        light->SetLight(extension);
+        extension->SetColor(kDefaultLightColor);
+        extension->SetIntensity(0.0f);
+        rig.mRoot.p->AddChild(light);
+        if (extension) extension->Release();
+        if (light) light->Release();
     }
     if (resource) resource->Release();
     return &rig;

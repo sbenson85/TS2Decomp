@@ -1,6 +1,5 @@
 #include "simantics/EdithObjectTestSim.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 #include "ifaces/ComFramework.h"
 #include "ifaces/InteractionTable.h"
@@ -17,11 +16,12 @@
 #include "simantics/PrimPerson.h"
 #include "simantics/PrimPersonCommon.h"
 #include "simantics/ServiceRefVector.h"
+#include "world/GlobalMenuSim.h"
 
 #include <cstring>
 
 // The gather side of the interaction test sim: the interactions a Sim may start on a stack object, collected for the autonomy
-// search (PrimPersonObject::GatherInteractions) and for the pie menu. Lane AH.
+// search (PrimPersonObject::GatherInteractions) and for the pie menu.
 
 namespace {
 
@@ -51,20 +51,17 @@ constexpr uint32_t kFunctionCount = 16;
 constexpr uint32_t kTextDumpHappyLogPlain = 0x209d;
 constexpr uint32_t kTextDumpHappyLogTracked = 0x2089;
 constexpr uint32_t kTextForceError = 0x2da;
-// The globals the menu gather publishes itself and its list in while it runs (0x4526a0 reads them), and the UI manager global.
-constexpr uint32_t kGlobalMenuSim = 0x10da960;
-constexpr uint32_t kGlobalMenuList = 0x10da964;
 
 ifaces::cTSObject *StackObjectOf(const cEdithObjectTestSim *sim)
 {
-    return reinterpret_cast<ifaces::cTSObject *>(static_cast<uintptr_t>(sim->mObjectKey));
+    return As<ifaces::cTSObject>(sim->mObjectKey);
 }
 
 // Makes a new interaction (counted once, the holder releases it). The holder is empty.
 void CreateInteraction(PHeld &holder)
 {
     holder.mArmed = true;
-    ifaces::ComFramework *const framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+    cIGZCOM *const framework = GZCOM();
     framework->GetClassObject(kInteractionClassId, kInteractionInterfaceId, &holder.mObject);
 }
 
@@ -118,6 +115,7 @@ void cEdithObjectTestSim::AppendAutonomousInteractions(ServiceRefVector *list, u
     otherPerson.mArmed = true;
     stackObject->QueryInterface(kPersonInterfaceId, &otherPerson.mObject); // (the answer is not looked at)
     ifaces::cITSPerson *const other = As<ifaces::cITSPerson>(otherPerson.mObject);
+    // ORIGINAL-BUG: a Sim without a current interaction is dereferenced without a null check (0x44fbc0).
     ifaces::InteractionTableEntry *const otherEntry = other->GetCurrentInteraction()->GetTableEntry();
     if (otherEntry) {
         bool provided = functionMask == 0;
@@ -143,8 +141,8 @@ void cEdithObjectTestSim::AppendInteractionsForMenu(ServiceRefVector *list, uint
     ifaces::cTSObject *const stackObject = StackObjectOf(this);
     ifaces::InteractionTable *const table = stackObject->GetInteractionTable(1);
     ifaces::InteractionTableEntry *const recorder = As<ifaces::SimServiceC>(GetCachedSingletonC())->GetCheckRecorder();
-    *GameAddress<void *>(kGlobalMenuSim) = this;
-    *GameAddress<void *>(kGlobalMenuList) = list;
+    GlobalMenuSim() = this;
+    GlobalMenuList() = list;
     ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(mPerson);
 
     // (The original keeps an empty reference vector in its frame here and destroys it with 0x38f140 on the way out; nothing
@@ -179,7 +177,7 @@ void cEdithObjectTestSim::AppendInteractionsForMenu(ServiceRefVector *list, uint
                 if (person->GetActionQueueCount() < kActionQueueLimit) AppendIfPasses(list, created.mObject, recorder, 0);
             }
             if ((stopAtFirst & 0xffu) != 0 && list->mFirst != list->mLast) {
-                *GameAddress<void *>(kGlobalMenuSim) = nullptr;
+                GlobalMenuSim() = nullptr;
                 created.ReleaseNow();
                 return;
             }
@@ -188,14 +186,14 @@ void cEdithObjectTestSim::AppendInteractionsForMenu(ServiceRefVector *list, uint
     }
 
     // The debug cheat interactions.
-    if (As<ifaces::SimServiceA>(GetCachedSingleton())->AreDebugInteractionsEnabled() != 0 && stackObject->TestFlags(kObjectFlagDebugMenu) != 0 &&
+    if (As<ifaces::SimServiceA>(TSGlobals())->AreDebugInteractionsEnabled() != 0 && stackObject->TestFlags(kObjectFlagDebugMenu) != 0 &&
         mFlagA == 0) {
         if (stackObject->ObjectKind() == kObjectKindPerson) {
             PHeld personInterface;
             personInterface.mArmed = true;
             stackObject->QueryInterface(kPersonInterfaceId, &personInterface.mObject);
             uint32_t text = kTextDumpHappyLogPlain;
-            if (personInterface.mObject && As<ifaces::cITSPerson>(personInterface.mObject)->UsesTableAds() != 0) text = kTextDumpHappyLogTracked;
+            if (personInterface.mObject && As<ifaces::cITSPerson>(personInterface.mObject)->IsHuman() != 0) text = kTextDumpHappyLogTracked;
             AddCheatInteraction(list, mPerson, stackObject, kNoEntry, kSourceKindMenu, "Dump Happy Log", text);
             personInterface.ReleaseNow();
         }
@@ -229,6 +227,7 @@ void cEdithObjectTestSim::AppendInteractionsForMenu(ServiceRefVector *list, uint
             otherPerson.mArmed = true;
             if (stackObject != nullptr && stackObject->QueryInterface(kPersonInterfaceId, &otherPerson.mObject) != 0 &&
                 otherPerson.mObject != mPerson) {
+                // ORIGINAL-BUG: a Sim without a current interaction is dereferenced without a null check (0x44ff80).
                 ifaces::InteractionTableEntry *const otherEntry =
                     As<ifaces::cITSPerson>(otherPerson.mObject)->GetCurrentInteraction()->GetTableEntry();
                 if (otherEntry != nullptr && otherEntry->IsSimOnly() != 0) {
@@ -245,7 +244,7 @@ void cEdithObjectTestSim::AppendInteractionsForMenu(ServiceRefVector *list, uint
             otherPerson.ReleaseNow();
         }
     }
-    *GameAddress<void *>(kGlobalMenuSim) = nullptr;
+    GlobalMenuSim() = nullptr;
 }
 
 void cEdithObjectTestSim::AppendIfPasses(ServiceRefVector *list, void *interactionPtr, void *recorder, uint32_t extraArgument)
@@ -271,7 +270,7 @@ void __cdecl AddCheatInteraction(ServiceRefVector *list, void *person, void *sta
     interaction->SetUp(person, stackObject, entryIndex, sourceKind, 0);
     {
         EmbeddedString text;
-        text.mText.assign(name, std::strlen(name));
+        text.Text().assign(name, std::strlen(name));
         interaction->SetName(&text);
     }
     interaction->SetMenuStringId(menuStringId);

@@ -415,6 +415,7 @@ DIFF_TEST(NeighborManagerContainer_CollectReferenced, 0x4bc700)
 // ---- CreateUserNeighbor (slot 20, 0x4bb840) ----
 
 #include "rz/cRZString.h"
+#include "vt_pairs.h"
 #include <set>
 
 namespace {
@@ -427,7 +428,9 @@ char gDirText[32];
 void LogString(uint32_t pointer)
 {
     const auto *s = reinterpret_cast<const cRZString *>(uintptr_t(pointer));
-    Ev(P(s->mVTable) == P(GameAddress<void>(cRZString::kVTable)));
+    // the string's table on the side that ran (the original's strings carry the game's, ours our constructor's)
+    Ev(vtpair::IsTableOf(s->mVTable, gRoute == 0 || gNoAdapter ? vtpair::Side::Original : vtpair::Side::Ours,
+                         cRZString::kVTable));
     Ev(uint32_t(s->mString.size()));
     uint32_t h = 2166136261u;
     for (char c : s->mString) h = (h ^ uint8_t(c)) * 16777619u;
@@ -472,10 +475,10 @@ uint32_t __fastcall CharactersCreate(Obj *self, void *, uint32_t a0, uint32_t a1
     *reinterpret_cast<void **>(a1) = &F(uCharacter);
     return (r & 0xffffff00u) | 1;
 }
-// the character's slot 4 (set, 1): enters some of the data fakes
+// the character table's slot 25 (the character's slot 4 value, set, 1): enters some of the data fakes
 uint32_t CollectData(Obj *o, uint32_t *a)
 {
-    auto *set = reinterpret_cast<DataSet *>(uintptr_t(a[0]));
+    auto *set = reinterpret_cast<DataSet *>(uintptr_t(a[1]));
     const uint32_t r = Next(o);
     if (r % 4 == 1) set->insert(&F(uData0));
     if (r % 4 == 2) set->insert(&F(uData1)), set->insert(&F(uData0));
@@ -511,7 +514,7 @@ DIFF_TEST(NeighborManagerContainer_CreateUserNeighbor, 0x4bb840)
             F(cApp).Set(23, 0, &F(uUserFiles));
             F(uChars).value[0] = rng();
             F(uChars).Set(14, "d", rng() % 6 ? &F(uTemplate) : nullptr);
-            F(uChars).Set(25, "d");
+            F(uChars).Set(25, "dpd", 0u, &CollectData);
             F(uChars).table[52] = reinterpret_cast<void *>(&CharactersCreate);
             F(uUserFiles).Set(6, 0, &F(uDirHolder));
             F(uDirHolder).Set(8, 0, &F(uDir));
@@ -520,7 +523,7 @@ DIFF_TEST(NeighborManagerContainer_CreateUserNeighbor, 0x4bb840)
             F(uDir).Set(7, 0, uint32_t(strlen(gDirText)));
             F(uCharacter).value[0] = rng();
             F(uCharacter).value[1] = rng();
-            F(uCharacter).Set(4, "pd", 0u, &CollectData);
+            F(uCharacter).Set(4, 0, F(uCharacter).value[1]);
             F(cMgr).Set(29, "p", rng() % 4 ? &F(uNeighbor) : nullptr);
             const uint32_t personPick = rng() % 4;
             F(uNeighbor).Set(10, 0, personPick == 0 ? nullptr : personPick == 1 ? &F(uPerson) : &F(uData0));

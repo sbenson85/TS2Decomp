@@ -1,5 +1,6 @@
 #include "ts/cTSPersistResourceFactoryFamilyRelationshipArray.h"
 
+#include "game/vtable.h"
 #include "ifaces/cIGZPersistDBRecord.h"
 #include "ts/cTSFamilyRelationshipArray.h" // the resource, cRZAutoRefCount
 
@@ -48,8 +49,10 @@ bool cTSPersistResourceFactoryFamilyRelationshipArray::CreateInstance(ifaces::cI
     const uint32_t type = *static_cast<const uint32_t *>(record->GetKey()); // the key's type word
     cRZAutoRefCount<cIGZUnknown> resource;
     bool result = false;
+    // ORIGINAL-BUG: 0x431e60 when Read fails after QueryInterface has filled *out, false goes out with *out still set and
+    // its reference taken: a caller that takes false as "nothing handed out" leaks the resource.
     if (CreateInstanceByType(type, kResourceId, resource.AsPPVoid(), 0, 0) && resource->QueryInterface(riid, out) &&
-        Read(resource.Get(), reinterpret_cast<cIGZUnknown *>(record)))
+        Read(resource.Get(), As<cIGZUnknown>(record)))
         result = true;
     return result;
 }
@@ -59,7 +62,8 @@ bool cTSPersistResourceFactoryFamilyRelationshipArray::CreateInstanceByType(uint
                                                                             uint32_t)
 {
     if (type != cTSFamilyRelationshipArray::kClassId) return false;
-    // ORIGINAL-BUG: when the allocation fails the AddRef is skipped but QueryInterface is still called on the null object.
+    // The original's allocation is null-tested (the AddRef skipped on failure) but QueryInterface is then called on the
+    // null object; ours throws std::bad_alloc from new instead, so no null object is reached.
     const cRZAutoRefCount<cTSFamilyRelationshipArray> array(new cTSFamilyRelationshipArray);
     return array->QueryInterface(riid, out);
 }
@@ -68,7 +72,7 @@ bool cTSPersistResourceFactoryFamilyRelationshipArray::CreateInstanceByType(uint
 bool cTSPersistResourceFactoryFamilyRelationshipArray::Read(cIGZUnknown *resource, cIGZUnknown *record)
 {
     cRZAutoRefCount<cITSFamilyRelationshipArray> array;
-    bool result = false; // ReadFrom's byte goes out as it is (not normalised to 0 / 1), as the original's `mov bl, al`
+    bool result = false;
     if (resource->QueryInterface(cTSFamilyRelationshipArray::kInterfaceId, array.AsPPVoid())) result = array->ReadFrom(record);
     return result;
 }

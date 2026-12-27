@@ -1,8 +1,10 @@
 #include "rz/cRZLanguageUtility.h"
 
+#include "rz/cRZLanguageManager.h" // the "Untranslated" marker (ts2_rva_e9f4a4)
+
 #include "app/AppServices2.h"
 #include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
 #include "gz/cIGZPropertySet.h"
@@ -19,39 +21,33 @@
 
 namespace {
 
-// Game texts (RVAs of C strings in the image).
-constexpr uint32_t kNoBreakSpaceText = 0xe9f7f4; // U+00A0 in UTF-8 (2 bytes)
-constexpr uint32_t kUntranslatedText = 0xe9f4a4;
-constexpr uint32_t kCommaText = 0xdaa6c0;
-constexpr uint32_t kPeriodText = 0xd9f880;
-constexpr uint32_t kMinusText = 0xd9f8f8;
-constexpr uint32_t kSpaceText = 0xda4ca4;
-constexpr uint32_t kMiddleDotText = 0xe9f7f8;     // U+00B7, between Simplified Chinese names
-constexpr uint32_t kInt64Format = 0xda298c;       // "%lld"
-constexpr uint32_t kPercentText = 0xe06864;       // "%"
-constexpr uint32_t kDoublePercentText = 0xea01ec; // "%%"
-constexpr uint32_t kConversionChars = 0xea01cc;   // every printf conversion and size letter
-constexpr uint32_t kFloatConversions = 0xea01e4;  // "fegEG"
-constexpr uint32_t kDigitsAndSpace = 0xea01f0;    // "0123456789 "
-constexpr uint32_t kOneText = 0xda4fac;           // "1"
-constexpr uint32_t kAmText = 0xea020c;
-constexpr uint32_t kPmText = 0xea0210;
-constexpr uint32_t kForce12HourSetting = 0xea01fc; // "force12HrTime"
+constexpr char kNoBreakSpaceText[] = "\xc2\xa0";
+constexpr char kCommaText[] = ",";
+constexpr char kPeriodText[] = ".";
+constexpr char kMinusText[] = "-";
+constexpr char kSpaceText[] = " ";
+constexpr char kMiddleDotText[] = "\xc2\xb7";
+constexpr char kInt64Format[] = "%lld";
+constexpr char kPercentText[] = "%";
+constexpr char kDoublePercentText[] = "%%";
+constexpr char kConversionChars[] = "fegEGcCdiouxXnpsSlLIh"; // every printf conversion and size letter
+constexpr char kFloatConversions[] = "fegEG";
+constexpr char kDigitsAndSpace[] = "0123456789 ";
+constexpr char kOneText[] = "1";
+constexpr char kForce12HourSetting[] = "force12HrTime";
 
 // The settings service: the framework's slot 5 with these ids gives the string-keyed property set.
 constexpr uint32_t kSettingsId = 0x0ac1887e;
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
 
 // Import address table slots.
-constexpr uint32_t kIatCharLowerBuffA = 0xd9a508;
-constexpr uint32_t kIatCharUpperBuffA = 0xd9a504;
-constexpr uint32_t kIatCompareStringA = 0xd9a3c8;
+constexpr IatSlot kIatCharLowerBuffA = &ts2_rva_d9a508;
+constexpr IatSlot kIatCharUpperBuffA = &ts2_rva_d9a504;
+constexpr IatSlot kIatCompareStringA = &ts2_rva_d9a3c8;
 using CharBuffFn = uint32_t(__stdcall *)(char *text, uint32_t length);
 using CompareStringFn = int32_t(__stdcall *)(uint32_t locale, uint32_t flags, const char *a, int32_t aLength, const char *b,
                                              int32_t bLength);
 constexpr uint32_t kLocaleUserDefault = 0x400;
-
-const char *Text(uint32_t rva) { return GameAddress<const char>(rva); }
 
 // A cRZString in the frame (the original's locals carry the game's string vtable, as these do).
 struct LocalText {
@@ -67,94 +63,120 @@ struct LocalText {
 };
 
 // ---- the name tables (slots 5 to 8) --------------------------------------------------------------------------------
-// Rows of text RVAs (entry i is index i + 1; 0: no text) and, per language id, the row it uses (-1: none). Read from the
+// Rows of names (entry i is index i + 1; nullptr: no text; owned statics, cRZLanguageUtility.h) and, per language id,
+// the row it uses (-1: none). Read from the
 // original's jump tables.
 
-constexpr uint32_t kDayNames[][7] = {
-    {0xe095d0, 0xe095d8, 0xe095e0, 0xe095ec, 0xe095f8, 0xe09600, 0xe095c8},
-    {0xe9f7fc, 0xe9f804, 0xe9f80c, 0xe9f818, 0xe9f820, 0xe9f82c, 0xe9f834},
-    {0xe9f840, 0xe9f848, 0xe9f854, 0xe9f860, 0xe9f86c, 0xe9f874, 0xe9f87c},
-    {0xe9f954, 0xe9f95c, 0xe9f968, 0xe9f974, 0xe9f980, 0xe9f98c, 0xe9f994},
-    {0xe9f884, 0xe9f88c, 0xe9f894, 0xe9f8a0, 0xe9f8a8, 0xe9f8b0, 0xe9f8b8},
-    {0xe9f910, 0xe9f918, 0xe9f920, 0xe9f92c, 0xe9f938, 0xe9f940, 0xe9f94c},
-    {0xe9f9ec, 0xe9f9f4, 0xe9f9fc, 0xe9fa04, 0xe9fa0c, 0xe9fa14, 0xe9fa1c},
-    {0xe9f9a0, 0xe9f9ac, 0xe9f9b4, 0xe9f9c0, 0xe9f9c8, 0xe9f9d4, 0xe9f9e0},
-    {0xe9f8c0, 0xe9f8d0, 0xe9f8dc, 0xe9f8ec, 0xe9f8fc, 0xe9f908, 0xe9f8b8},
-    {0xe9fa24, 0xe9fa30, 0xe9fa3c, 0xe9fa48, 0xe9fa54, 0xe9fa60, 0xe9fa6c},
-    {0xe9fa78, 0xe9fa84, 0xe9fa90, 0xe9fa9c, 0xe9faa8, 0xe9fab4, 0xe9fac0},
-    {0xe9facc, 0xe9fad8, 0xe9fae4, 0xe9faf0, 0xe9fafc, 0xe9fb08, 0xe9fb14},
+constexpr const char *kDayNames[][7] = {
+    {ts2_rva_e095d0, ts2_rva_e095d8, ts2_rva_e095e0, ts2_rva_e095ec, ts2_rva_e095f8, ts2_rva_e09600, ts2_rva_e095c8},
+    {ts2_rva_e9f7fc, ts2_rva_e9f804, ts2_rva_e9f80c, ts2_rva_e9f818, ts2_rva_e9f820, ts2_rva_e9f82c, ts2_rva_e9f834},
+    {ts2_rva_e9f840, ts2_rva_e9f848, ts2_rva_e9f854, ts2_rva_e9f860, ts2_rva_e9f86c, ts2_rva_e9f874, ts2_rva_e9f87c},
+    {ts2_rva_e9f954, ts2_rva_e9f95c, ts2_rva_e9f968, ts2_rva_e9f974, ts2_rva_e9f980, ts2_rva_e9f98c, ts2_rva_e9f994},
+    {ts2_rva_e9f884, ts2_rva_e9f88c, ts2_rva_e9f894, ts2_rva_e9f8a0, ts2_rva_e9f8a8, ts2_rva_e9f8b0, ts2_rva_e9f8b8},
+    {ts2_rva_e9f910, ts2_rva_e9f918, ts2_rva_e9f920, ts2_rva_e9f92c, ts2_rva_e9f938, ts2_rva_e9f940, ts2_rva_e9f94c},
+    {ts2_rva_e9f9ec, ts2_rva_e9f9f4, ts2_rva_e9f9fc, ts2_rva_e9fa04, ts2_rva_e9fa0c, ts2_rva_e9fa14, ts2_rva_e9fa1c},
+    {ts2_rva_e9f9a0, ts2_rva_e9f9ac, ts2_rva_e9f9b4, ts2_rva_e9f9c0, ts2_rva_e9f9c8, ts2_rva_e9f9d4, ts2_rva_e9f9e0},
+    {ts2_rva_e9f8c0, ts2_rva_e9f8d0, ts2_rva_e9f8dc, ts2_rva_e9f8ec, ts2_rva_e9f8fc, ts2_rva_e9f908, ts2_rva_e9f8b8},
+    {ts2_rva_e9fa24, ts2_rva_e9fa30, ts2_rva_e9fa3c, ts2_rva_e9fa48, ts2_rva_e9fa54, ts2_rva_e9fa60, ts2_rva_e9fa6c},
+    {ts2_rva_e9fa78, ts2_rva_e9fa84, ts2_rva_e9fa90, ts2_rva_e9fa9c, ts2_rva_e9faa8, ts2_rva_e9fab4, ts2_rva_e9fac0},
+    {ts2_rva_e9facc, ts2_rva_e9fad8, ts2_rva_e9fae4, ts2_rva_e9faf0, ts2_rva_e9fafc, ts2_rva_e9fb08, ts2_rva_e9fb14},
 };
 constexpr int8_t kDayNamesRow[0x24] = {-1, 0,  0,  1,  2,  3,  4,  5,  6,  0,  6,  7,  0,  0,  8,  9,  0,  10,
                                        10, 0,  11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8};
 
-constexpr uint32_t kShortDayNames[][7] = {
-    {0xe095b0, 0xe095b4, 0xe095b8, 0xe9fb20, 0xe095c0, 0xe095c4, 0xe095ac},
-    {0xe9fb28, 0xe9fb2c, 0xe9fb30, 0xe9fb34, 0xe9fb38, 0xe9fb3c, 0xe9fb40},
-    {0xe9fb44, 0xe9fb48, 0xe9fb4c, 0xe9fb50, 0xe9fb54, 0xe9fb58, 0xe9fb5c},
-    {0xe9fbb8, 0xda30f0, 0xe9fbbc, 0xe9fbc0, 0xe9fbc4, 0xe9fb74, 0xe9fb78},
-    {0xd9d538, 0xdf3b38, 0xd9d54c, 0xe51e74, 0xe51e90, 0xd9d548, 0xd9d544},
-    {0xe9fba4, 0xe9fb48, 0xe9fba8, 0xe9fb50, 0xe9fbac, 0xe9fbb0, 0xe9fbb4},
-    {0xe9fc48, 0xe9fc4c, 0xe9fb88, 0xe9fb8c, 0xe9fb90, 0xe9fc50, 0xe9fc58},
-    {0xe9fb7c, 0xe9fb84, 0xe9fb88, 0xe9fb8c, 0xe9fb90, 0xe9fb94, 0xe9fb9c},
-    {0xe9fbf8, 0xe9fbfc, 0xe9fc00, 0xe9fc04, 0xe9fc08, 0xe9f538, 0xe9fc0c},
-    {0xe9fbc8, 0xe9fbcc, 0xe9fbd0, 0xe9fbd4, 0xe9fbd8, 0xe9fbdc, 0xe9fbe0},
-    {0xe9fb60, 0xe9fb64, 0xe9fb68, 0xe9fb6c, 0xe9fb70, 0xe9fb74, 0xe9fb78},
-    {0xe9fa24, 0xe9fa30, 0xe9fa3c, 0xe9fa48, 0xe9fa54, 0xe9fa60, 0xe9fa6c},
-    {0xe9fbe4, 0xe9fbe8, 0xe9fbec, 0xe9fbf0, 0xe9fbf4, 0xe9fb5c, 0xdb0888},
-    {0xe9fa78, 0xe9fa84, 0xe9fa90, 0xe9fa9c, 0xe9faa8, 0xe9fab4, 0xe9fac0},
-    {0xe9fc10, 0xe9fc18, 0xe9fc1c, 0xe9fc20, 0xe9fc24, 0xe9fc2c, 0xe9fc30},
-    {0xe9facc, 0xe9fad8, 0xe9fae4, 0xe9faf0, 0xe9fafc, 0xe9fb08, 0xe9fb14},
-    {0xe9fbe4, 0xe9fc34, 0xe9fc38, 0xe9fc3c, 0xe9fc40, 0xe9fb5c, 0xe9fc44},
+constexpr const char *kShortDayNames[][7] = {
+    {ts2_rva_e095b0, ts2_rva_e095b4, ts2_rva_e095b8, ts2_rva_e9fb20, ts2_rva_e095c0, ts2_rva_e095c4, ts2_rva_e095ac},
+    {ts2_rva_e9fb28, ts2_rva_e9fb2c, ts2_rva_e9fb30, ts2_rva_e9fb34, ts2_rva_e9fb38, ts2_rva_e9fb3c, ts2_rva_e9fb40},
+    {ts2_rva_e9fb44, ts2_rva_e9fb48, ts2_rva_e9fb4c, ts2_rva_e9fb50, ts2_rva_e9fb54, ts2_rva_e9fb58, ts2_rva_e9fb5c},
+    {ts2_rva_e9fbb8, ts2_rva_da30f0, ts2_rva_e9fbbc, ts2_rva_e9fbc0, ts2_rva_e9fbc4, ts2_rva_e9fb74, ts2_rva_e9fb78},
+    {ts2_rva_d9d538, ts2_rva_df3b38, ts2_rva_d9d54c, ts2_rva_e51e74, ts2_rva_e51e90, ts2_rva_d9d548, ts2_rva_d9d544},
+    {ts2_rva_e9fba4, ts2_rva_e9fb48, ts2_rva_e9fba8, ts2_rva_e9fb50, ts2_rva_e9fbac, ts2_rva_e9fbb0, ts2_rva_e9fbb4},
+    {ts2_rva_e9fc48, ts2_rva_e9fc4c, ts2_rva_e9fb88, ts2_rva_e9fb8c, ts2_rva_e9fb90, ts2_rva_e9fc50, ts2_rva_e9fc58},
+    {ts2_rva_e9fb7c, ts2_rva_e9fb84, ts2_rva_e9fb88, ts2_rva_e9fb8c, ts2_rva_e9fb90, ts2_rva_e9fb94, ts2_rva_e9fb9c},
+    {ts2_rva_e9fbf8, ts2_rva_e9fbfc, ts2_rva_e9fc00, ts2_rva_e9fc04, ts2_rva_e9fc08, ts2_rva_e9f538, ts2_rva_e9fc0c},
+    {ts2_rva_e9fbc8, ts2_rva_e9fbcc, ts2_rva_e9fbd0, ts2_rva_e9fbd4, ts2_rva_e9fbd8, ts2_rva_e9fbdc, ts2_rva_e9fbe0},
+    {ts2_rva_e9fb60, ts2_rva_e9fb64, ts2_rva_e9fb68, ts2_rva_e9fb6c, ts2_rva_e9fb70, ts2_rva_e9fb74, ts2_rva_e9fb78},
+    {ts2_rva_e9fa24, ts2_rva_e9fa30, ts2_rva_e9fa3c, ts2_rva_e9fa48, ts2_rva_e9fa54, ts2_rva_e9fa60, ts2_rva_e9fa6c},
+    {ts2_rva_e9fbe4, ts2_rva_e9fbe8, ts2_rva_e9fbec, ts2_rva_e9fbf0, ts2_rva_e9fbf4, ts2_rva_e9fb5c, ts2_rva_db0888},
+    {ts2_rva_e9fa78, ts2_rva_e9fa84, ts2_rva_e9fa90, ts2_rva_e9fa9c, ts2_rva_e9faa8, ts2_rva_e9fab4, ts2_rva_e9fac0},
+    {ts2_rva_e9fc10, ts2_rva_e9fc18, ts2_rva_e9fc1c, ts2_rva_e9fc20, ts2_rva_e9fc24, ts2_rva_e9fc2c, ts2_rva_e9fc30},
+    {ts2_rva_e9facc, ts2_rva_e9fad8, ts2_rva_e9fae4, ts2_rva_e9faf0, ts2_rva_e9fafc, ts2_rva_e9fb08, ts2_rva_e9fb14},
+    {ts2_rva_e9fbe4, ts2_rva_e9fc34, ts2_rva_e9fc38, ts2_rva_e9fc3c, ts2_rva_e9fc40, ts2_rva_e9fb5c, ts2_rva_e9fc44},
 };
 constexpr int8_t kShortDayNamesRow[0x24] = {-1, 0,  0,  1,  2,  3,  4,  5,  6,  7,  -1, 8,  -1, 9,  10, 11, 12, 13,
                                             13, 14, 15, -1, -1, -1, -1, -1, 16, -1, -1, -1, -1, -1, -1, -1, -1, 10};
 
-constexpr uint32_t kMonthNames[][12] = {
-    {0xe0960c, 0xe09614, 0xe09620, 0xe09628, 0xda30f8, 0xe09630, 0xe09638, 0xe09640, 0xe09648, 0xe09654, 0xe0965c, 0xe09668},
-    {0xe9fc60, 0xe9fc68, 0xe9fc70, 0xe9fc78, 0xe9fc80, 0xe9fc84, 0xe9fc8c, 0xe9fc94, 0xe9fc9c, 0xe9fca8, 0xe9fcb0, 0xe9fcbc},
-    {0xe9fcc8, 0xe9fcd0, 0xe9fcd8, 0xe09628, 0xe9fce0, 0xe9fce4, 0xe9fcec, 0xe09640, 0xe09648, 0xe9fcf4, 0xe0965c, 0xe9fcfc},
-    {0xe9fe14, 0xe9fe1c, 0xe9fd18, 0xe9fe28, 0xe9fe30, 0xe9fe38, 0xe9fe40, 0xe9fd40, 0xe9fe48, 0xe9fe54, 0xe9fe5c, 0xe9fe68},
-    {0xe9fd08, 0xe9fd10, 0xe9fd18, 0xe9fd20, 0xe9fd28, 0xe9fd30, 0xe9fd38, 0xe9fd40, 0xe9fd48, 0xe9fd54, 0xe9fd5c, 0xe9fd68},
-    {0xe9fdd4, 0xe9fddc, 0xe9fdfc, 0xe09628, 0xe9fe04, 0xe9fce4, 0xe9fcec, 0xe9fe08, 0xe09648, 0xe9fcf4, 0xe0965c, 0xe09668},
-    {0xe9fef0, 0xe9fef8, 0xe9ff00, 0xe9ff08, 0xe9ff10, 0xe9ff14, 0xe9ff1c, 0xe9ff24, 0xe9ff2c, 0xe9ff38, 0xe9ff40, 0xe9ff4c},
-    {0xe9fdd4, 0xe9fddc, 0xe9fde8, 0xe09628, 0xe9fdf0, 0xe9fce4, 0xe9fcec, 0xe9fdf4, 0xe09648, 0xe9fcf4, 0xe0965c, 0xe09668},
-    {0xe9fe74, 0xe9fe7c, 0xe9fe88, 0xe9fe94, 0xe9fea0, 0xe9feac, 0xe9feb4, 0xe9fec0, 0xe9fec8, 0xe9fed0, 0xe9fed8, 0xe9fee4},
-    {0xe9fd74, 0xe9fd7c, 0xe9fd88, 0xe9fd20, 0xe9fd90, 0xe9fd98, 0xe9fda0, 0xe9fd40, 0xe9fda8, 0xe9fdb4, 0xe9fdbc, 0xe9fdc8},
+constexpr const char *kMonthNames[][12] = {
+    {ts2_rva_e0960c, ts2_rva_e09614, ts2_rva_e09620, ts2_rva_e09628, ts2_rva_da30f8, ts2_rva_e09630, ts2_rva_e09638,
+     ts2_rva_e09640, ts2_rva_e09648, ts2_rva_e09654, ts2_rva_e0965c, ts2_rva_e09668},
+    {ts2_rva_e9fc60, ts2_rva_e9fc68, ts2_rva_e9fc70, ts2_rva_e9fc78, ts2_rva_e9fc80, ts2_rva_e9fc84, ts2_rva_e9fc8c,
+     ts2_rva_e9fc94, ts2_rva_e9fc9c, ts2_rva_e9fca8, ts2_rva_e9fcb0, ts2_rva_e9fcbc},
+    {ts2_rva_e9fcc8, ts2_rva_e9fcd0, ts2_rva_e9fcd8, ts2_rva_e09628, ts2_rva_e9fce0, ts2_rva_e9fce4, ts2_rva_e9fcec,
+     ts2_rva_e09640, ts2_rva_e09648, ts2_rva_e9fcf4, ts2_rva_e0965c, ts2_rva_e9fcfc},
+    {ts2_rva_e9fe14, ts2_rva_e9fe1c, ts2_rva_e9fd18, ts2_rva_e9fe28, ts2_rva_e9fe30, ts2_rva_e9fe38, ts2_rva_e9fe40,
+     ts2_rva_e9fd40, ts2_rva_e9fe48, ts2_rva_e9fe54, ts2_rva_e9fe5c, ts2_rva_e9fe68},
+    {ts2_rva_e9fd08, ts2_rva_e9fd10, ts2_rva_e9fd18, ts2_rva_e9fd20, ts2_rva_e9fd28, ts2_rva_e9fd30, ts2_rva_e9fd38,
+     ts2_rva_e9fd40, ts2_rva_e9fd48, ts2_rva_e9fd54, ts2_rva_e9fd5c, ts2_rva_e9fd68},
+    {ts2_rva_e9fdd4, ts2_rva_e9fddc, ts2_rva_e9fdfc, ts2_rva_e09628, ts2_rva_e9fe04, ts2_rva_e9fce4, ts2_rva_e9fcec,
+     ts2_rva_e9fe08, ts2_rva_e09648, ts2_rva_e9fcf4, ts2_rva_e0965c, ts2_rva_e09668},
+    {ts2_rva_e9fef0, ts2_rva_e9fef8, ts2_rva_e9ff00, ts2_rva_e9ff08, ts2_rva_e9ff10, ts2_rva_e9ff14, ts2_rva_e9ff1c,
+     ts2_rva_e9ff24, ts2_rva_e9ff2c, ts2_rva_e9ff38, ts2_rva_e9ff40, ts2_rva_e9ff4c},
+    {ts2_rva_e9fdd4, ts2_rva_e9fddc, ts2_rva_e9fde8, ts2_rva_e09628, ts2_rva_e9fdf0, ts2_rva_e9fce4, ts2_rva_e9fcec,
+     ts2_rva_e9fdf4, ts2_rva_e09648, ts2_rva_e9fcf4, ts2_rva_e0965c, ts2_rva_e09668},
+    {ts2_rva_e9fe74, ts2_rva_e9fe7c, ts2_rva_e9fe88, ts2_rva_e9fe94, ts2_rva_e9fea0, ts2_rva_e9feac, ts2_rva_e9feb4,
+     ts2_rva_e9fec0, ts2_rva_e9fec8, ts2_rva_e9fed0, ts2_rva_e9fed8, ts2_rva_e9fee4},
+    {ts2_rva_e9fd74, ts2_rva_e9fd7c, ts2_rva_e9fd88, ts2_rva_e9fd20, ts2_rva_e9fd90, ts2_rva_e9fd98, ts2_rva_e9fda0,
+     ts2_rva_e9fd40, ts2_rva_e9fda8, ts2_rva_e9fdb4, ts2_rva_e9fdbc, ts2_rva_e9fdc8},
     // Japanese: no text for February (the original's table has no case for it).
-    {0xe9ffd0, 0x0, 0xe9ffd8, 0xe9ffe0, 0xe9ffe8, 0xe9fff0, 0xe9fff8, 0xea0000, 0xea0008, 0xea0010, 0xea0018, 0xea0020},
-    {0xe9ff58, 0xe9ff60, 0xe9ff68, 0xe9ff70, 0xe9fdf0, 0xe9ff7c, 0xe9ff88, 0xe9ff90, 0xe9ff9c, 0xe9ffa8, 0xe9ffb8, 0xe9ffc4},
-    {0xea0028, 0xea0030, 0xea0038, 0xea0040, 0xea0048, 0xea0050, 0xea0058, 0xea0060, 0xea0068, 0xea0070, 0xea0078, 0xea0080},
-    {0xea0088, 0xea0090, 0xea0098, 0xea00a0, 0xea00a8, 0xea00b0, 0xea00b8, 0xea00c0, 0xea00c8, 0xea00d0, 0xea00d8, 0xea00e0},
+    {ts2_rva_e9ffd0, nullptr, ts2_rva_e9ffd8, ts2_rva_e9ffe0, ts2_rva_e9ffe8, ts2_rva_e9fff0, ts2_rva_e9fff8,
+     ts2_rva_ea0000, ts2_rva_ea0008, ts2_rva_ea0010, ts2_rva_ea0018, ts2_rva_ea0020},
+    {ts2_rva_e9ff58, ts2_rva_e9ff60, ts2_rva_e9ff68, ts2_rva_e9ff70, ts2_rva_e9fdf0, ts2_rva_e9ff7c, ts2_rva_e9ff88,
+     ts2_rva_e9ff90, ts2_rva_e9ff9c, ts2_rva_e9ffa8, ts2_rva_e9ffb8, ts2_rva_e9ffc4},
+    {ts2_rva_ea0028, ts2_rva_ea0030, ts2_rva_ea0038, ts2_rva_ea0040, ts2_rva_ea0048, ts2_rva_ea0050, ts2_rva_ea0058,
+     ts2_rva_ea0060, ts2_rva_ea0068, ts2_rva_ea0070, ts2_rva_ea0078, ts2_rva_ea0080},
+    {ts2_rva_ea0088, ts2_rva_ea0090, ts2_rva_ea0098, ts2_rva_ea00a0, ts2_rva_ea00a8, ts2_rva_ea00b0, ts2_rva_ea00b8,
+     ts2_rva_ea00c0, ts2_rva_ea00c8, ts2_rva_ea00d0, ts2_rva_ea00d8, ts2_rva_ea00e0},
 };
 constexpr int8_t kMonthNamesRow[0x24] = {-1, 0,  0,  1,  2,  3,  4,  5,  6,  7,  -1, 8,  0,  0,  9,  10, 11, 12,
                                          12, 0,  13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 9};
 
-constexpr uint32_t kShortMonthNames[][12] = {
-    {0xda30e8, 0xda30ec, 0xda30f0, 0xda30f4, 0xda30f8, 0xda30fc, 0xda3100, 0xda3104, 0xda3108, 0xda310c, 0xda3110, 0xda3114},
-    {0xea00ec, 0xea00f0, 0xe9fb2c, 0xea00f4, 0xe9fc80, 0xe9fc84, 0xea00f8, 0xe9fc94, 0xea0100, 0xea0108, 0xea010c, 0xea0110},
-    {0xda30e8, 0xda30ec, 0xea0114, 0xda30f4, 0xe9fce0, 0xda30fc, 0xda3100, 0xda3104, 0xda3108, 0xea0118, 0xda3110, 0xea011c},
-    {0xea0144, 0xda30ec, 0xda30f0, 0xda30f4, 0xea0148, 0xea014c, 0xea0150, 0xea0134, 0xea0138, 0xea0154, 0xda3110, 0xea012c},
-    {0xea0120, 0xda30ec, 0xda30f0, 0xea0124, 0xe9fd28, 0xda30fc, 0xda3100, 0xea0128, 0xda3108, 0xda310c, 0xda3110, 0xea012c},
-    {0xda30e8, 0xda30ec, 0xea0140, 0xda30f4, 0xe9fe04, 0xda30fc, 0xda3100, 0xda3104, 0xda3108, 0xea0118, 0xda3110, 0xda3114},
-    {0xda30e8, 0xda30ec, 0xda30f0, 0xda30f4, 0xe9fdf0, 0xda30fc, 0xda3100, 0xda3104, 0xda3108, 0xea0118, 0xda3110, 0xda3114},
-    {0xda30e8, 0xea0130, 0xda30f0, 0xea0124, 0xe9fce0, 0xda30fc, 0xda3100, 0xea0134, 0xea0138, 0xea013c, 0xda3110, 0xea011c},
-    {0xe9ffd0, 0xea0180, 0xe9ffd8, 0xe9ffe0, 0xe9ffe8, 0xe9fff0, 0xe9fff8, 0xea0000, 0xea0008, 0xea0010, 0xea0018, 0xea0020},
-    {0xea0158, 0xea015c, 0xda30f0, 0xea0160, 0xe9fdf0, 0xea0164, 0xea0168, 0xea016c, 0xea0170, 0xea0174, 0xea0178, 0xea017c},
-    {0xea0028, 0xea0030, 0xea0038, 0xea0040, 0xea0048, 0xea0050, 0xea0058, 0xea0060, 0xea0068, 0xea0070, 0xea0078, 0xea0080},
-    {0xea0088, 0xea0090, 0xea0098, 0xea00a0, 0xea00a8, 0xea00b0, 0xea00b8, 0xea00c0, 0xea00c8, 0xea00d0, 0xea00d8, 0xea00e0},
+constexpr const char *kShortMonthNames[][12] = {
+    {ts2_rva_da30e8, ts2_rva_da30ec, ts2_rva_da30f0, ts2_rva_da30f4, ts2_rva_da30f8, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_da3104, ts2_rva_da3108, ts2_rva_da310c, ts2_rva_da3110, ts2_rva_da3114},
+    {ts2_rva_ea00ec, ts2_rva_ea00f0, ts2_rva_e9fb2c, ts2_rva_ea00f4, ts2_rva_e9fc80, ts2_rva_e9fc84, ts2_rva_ea00f8,
+     ts2_rva_e9fc94, ts2_rva_ea0100, ts2_rva_ea0108, ts2_rva_ea010c, ts2_rva_ea0110},
+    {ts2_rva_da30e8, ts2_rva_da30ec, ts2_rva_ea0114, ts2_rva_da30f4, ts2_rva_e9fce0, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_da3104, ts2_rva_da3108, ts2_rva_ea0118, ts2_rva_da3110, ts2_rva_ea011c},
+    {ts2_rva_ea0144, ts2_rva_da30ec, ts2_rva_da30f0, ts2_rva_da30f4, ts2_rva_ea0148, ts2_rva_ea014c, ts2_rva_ea0150,
+     ts2_rva_ea0134, ts2_rva_ea0138, ts2_rva_ea0154, ts2_rva_da3110, ts2_rva_ea012c},
+    {ts2_rva_ea0120, ts2_rva_da30ec, ts2_rva_da30f0, ts2_rva_ea0124, ts2_rva_e9fd28, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_ea0128, ts2_rva_da3108, ts2_rva_da310c, ts2_rva_da3110, ts2_rva_ea012c},
+    {ts2_rva_da30e8, ts2_rva_da30ec, ts2_rva_ea0140, ts2_rva_da30f4, ts2_rva_e9fe04, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_da3104, ts2_rva_da3108, ts2_rva_ea0118, ts2_rva_da3110, ts2_rva_da3114},
+    {ts2_rva_da30e8, ts2_rva_da30ec, ts2_rva_da30f0, ts2_rva_da30f4, ts2_rva_e9fdf0, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_da3104, ts2_rva_da3108, ts2_rva_ea0118, ts2_rva_da3110, ts2_rva_da3114},
+    {ts2_rva_da30e8, ts2_rva_ea0130, ts2_rva_da30f0, ts2_rva_ea0124, ts2_rva_e9fce0, ts2_rva_da30fc, ts2_rva_da3100,
+     ts2_rva_ea0134, ts2_rva_ea0138, ts2_rva_ea013c, ts2_rva_da3110, ts2_rva_ea011c},
+    {ts2_rva_e9ffd0, ts2_rva_ea0180, ts2_rva_e9ffd8, ts2_rva_e9ffe0, ts2_rva_e9ffe8, ts2_rva_e9fff0, ts2_rva_e9fff8,
+     ts2_rva_ea0000, ts2_rva_ea0008, ts2_rva_ea0010, ts2_rva_ea0018, ts2_rva_ea0020},
+    {ts2_rva_ea0158, ts2_rva_ea015c, ts2_rva_da30f0, ts2_rva_ea0160, ts2_rva_e9fdf0, ts2_rva_ea0164, ts2_rva_ea0168,
+     ts2_rva_ea016c, ts2_rva_ea0170, ts2_rva_ea0174, ts2_rva_ea0178, ts2_rva_ea017c},
+    {ts2_rva_ea0028, ts2_rva_ea0030, ts2_rva_ea0038, ts2_rva_ea0040, ts2_rva_ea0048, ts2_rva_ea0050, ts2_rva_ea0058,
+     ts2_rva_ea0060, ts2_rva_ea0068, ts2_rva_ea0070, ts2_rva_ea0078, ts2_rva_ea0080},
+    {ts2_rva_ea0088, ts2_rva_ea0090, ts2_rva_ea0098, ts2_rva_ea00a0, ts2_rva_ea00a8, ts2_rva_ea00b0, ts2_rva_ea00b8,
+     ts2_rva_ea00c0, ts2_rva_ea00c8, ts2_rva_ea00d0, ts2_rva_ea00d8, ts2_rva_ea00e0},
 };
 constexpr int8_t kShortMonthNamesRow[0x24] = {-1, 0,  0,  1,  2,  3,  4,  5,  0,  6,  -1, 0,  0,  0,  7,  8,  9,  10,
                                               10, 0,  11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 7};
 
-// The currency symbols (slot 11) by language id - 1 (0: none).
-constexpr uint32_t kCurrencySymbols[0x26] = {
-    0xea0188, 0xea018c, 0xea01c4, 0xea01c4, 0xea01c4, 0xea01c4, 0xea01c4, 0xea01c4, // 1..8
-    0xe9f59c, 0xea01c4, 0xea01c4, 0xea0194, 0xea0190, 0xea01c4, 0xea01a4, 0xea01a0, // 9..0x10
-    0xea0188, 0xea0188, 0xea01a8, 0xda31d4, 0,        0,        0,        0,        // 0x11..0x18
-    0,        0xea01bc, 0xea01c4, 0xea01ac, 0xe9f59c, 0xea01b0, 0,        0,        // 0x19..0x20
-    0xea01b4, 0xea01b8, 0xea0198, 0,        0,        0xea01c4,                     // 0x21..0x26
+// The currency symbols (slot 11) by language id - 1 (nullptr: none).
+constexpr const char *kCurrencySymbols[0x26] = {
+    ts2_rva_ea0188, ts2_rva_ea018c, ts2_rva_ea01c4, ts2_rva_ea01c4, ts2_rva_ea01c4, ts2_rva_ea01c4, ts2_rva_ea01c4, ts2_rva_ea01c4, // 1..8
+    ts2_rva_e9f59c, ts2_rva_ea01c4, ts2_rva_ea01c4, ts2_rva_ea0194, ts2_rva_ea0190, ts2_rva_ea01c4, ts2_rva_ea01a4, ts2_rva_ea01a0, // 9..0x10
+    ts2_rva_ea0188, ts2_rva_ea0188, ts2_rva_ea01a8, ts2_rva_da31d4, nullptr,        nullptr,        nullptr,        nullptr, // 0x11..0x18
+    nullptr,        ts2_rva_ea01bc, ts2_rva_ea01c4, ts2_rva_ea01ac, ts2_rva_e9f59c, ts2_rva_ea01b0, nullptr,        nullptr, // 0x19..0x20
+    ts2_rva_ea01b4, ts2_rva_ea01b8, ts2_rva_ea0198, nullptr,        nullptr,        ts2_rva_ea01c4, // 0x21..0x26
 };
-constexpr uint32_t kDollarSymbol = 0xea0188;
 
 // After a table text was written (or not): an empty result becomes "Untranslated" and the call fails; then the text is
 // brought to the default encoding.
@@ -162,7 +184,7 @@ bool FinishName(cIGZString *out)
 {
     bool found = true;
     if (out->Strlen() == 0) {
-        out->FromChar(Text(kUntranslatedText));
+        out->FromChar(ts2_rva_e9f4a4);
         found = false;
     }
     cRZLanguageUtility::ToDefaultEncoding(out);
@@ -170,12 +192,12 @@ bool FinishName(cIGZString *out)
 }
 
 template <size_t Width, size_t Rows, size_t Languages>
-bool TableName(const uint32_t (&rows)[Rows][Width], const int8_t (&rowOf)[Languages], uint32_t language, uint8_t index,
+bool TableName(const char *const (&rows)[Rows][Width], const int8_t (&rowOf)[Languages], uint32_t language, uint8_t index,
                cIGZString *out)
 {
     if (language < Languages && rowOf[language] >= 0 && index >= 1 && index <= Width) {
-        const uint32_t rva = rows[rowOf[language]][index - 1];
-        if (rva != 0) out->FromChar(Text(rva));
+        const char *name = rows[rowOf[language]][index - 1];
+        if (name) out->FromChar(name);
     }
     return FinishName(out);
 }
@@ -184,16 +206,16 @@ bool TableName(const uint32_t (&rows)[Rows][Width], const int8_t (&rowOf)[Langua
 
 // The 24-hour formats of a language group: with seconds, with minutes, the hour alone.
 struct TimeFormats {
-    uint32_t seconds;
-    uint32_t minutes;
-    uint32_t hours;
+    const char *seconds;
+    const char *minutes;
+    const char *hours;
 };
-constexpr TimeFormats k12HourTime = {0xea0214, 0xea0224, 0xea0230}; // "%u:%.2u:%.2u %s" ... (with am / pm)
-constexpr TimeFormats kTimeP = {0xea025c, 0xde4850, 0xea026c};      // 2, 3, 4, 5, 0x10, 0x1d
-constexpr TimeFormats kTimeQ = {0xea0238, 0xea0248, 0xea0254};      // 8, 0x24, 0x27, 0x28
-constexpr TimeFormats kTimeR = {0xea0274, 0xea0284, 0xea028c};      // 0xb, 0x1c
-constexpr TimeFormats kTimeS = {0xea0294, 0xea0284, 0xea028c};      // 0x1a (its own with seconds, R's otherwise)
-constexpr TimeFormats kTimeOther = {0xea02a4, 0xea02b4, 0xea02bc};
+constexpr TimeFormats k12HourTime = {"%u:%.2u:%.2u %s", "%u:%.2u %s", "%u %s"}; // "%u:%.2u:%.2u %s" ... (with am / pm)
+constexpr TimeFormats kTimeP = {"%.2u:%.2u:%.2u", "%.2u:%.2u", "%.2u:00"};      // 2, 3, 4, 5, 0x10, 0x1d
+constexpr TimeFormats kTimeQ = {"%.2u.%.2u.%.2u", "%.2u.%.2u", "%.2u.00"};      // 8, 0x24, 0x27, 0x28
+constexpr TimeFormats kTimeR = {"%u.%.2u.%.2u", "%u.%.2u", "%u.00"};      // 0xb, 0x1c
+constexpr TimeFormats kTimeS = {"%u.%.2u:%.2u", "%u.%.2u", "%u.00"};      // 0x1a (its own with seconds, R's otherwise)
+constexpr TimeFormats kTimeOther = {"%u:%.2u:%.2u", "%u:%.2u", "%u:00"};
 
 
 const TimeFormats &TimeFormatsOf(uint32_t language)
@@ -224,39 +246,39 @@ const TimeFormats &TimeFormatsOf(uint32_t language)
 // A date format: the text and its arguments (the month and day numbers, the year text, the long or short month name).
 enum DateArg : uint8_t { kMonth, kDay, kYear, kLong, kShort };
 struct DateFormat {
-    uint32_t format;
+    const char *format;
     DateArg args[3]; // the third unused by the two-argument formats
 };
 using DateStyles = DateFormat[6];
 
 // By style: 0 numeric, 1 numeric month and year, 2 long name with day, 3 long name, 4 short name with day, 5 short name.
 constexpr DateStyles kDatesOther = {
-    {0xea02e4, {kMonth, kDay, kYear}}, {0xea02f0, {kMonth, kYear, kYear}}, {0xea02f8, {kLong, kDay, kYear}},
-    {0xdd4128, {kLong, kYear, kYear}}, {0xea0304, {kShort, kDay, kYear}},  {0xea0310, {kShort, kYear, kYear}},
+    {"%u/%u/%s", {kMonth, kDay, kYear}}, {"%u/%s", {kMonth, kYear, kYear}}, {"%s %u, %s", {kLong, kDay, kYear}},
+    {"%s %s", {kLong, kYear, kYear}}, {"%s. %u, %s", {kShort, kDay, kYear}},  {"%s. %s", {kShort, kYear, kYear}},
 };
 constexpr DateStyles kDatesC = { // 2, 3, 5, 6, 0xd, 0x13, 0x23
-    {0xea02e4, {kDay, kMonth, kYear}}, {0xea02f0, {kMonth, kYear, kYear}}, {0xea0318, {kDay, kLong, kYear}},
-    {0xdd4128, {kLong, kYear, kYear}}, {0xea0324, {kDay, kShort, kYear}},  {0xea0310, {kShort, kYear, kYear}},
+    {"%u/%u/%s", {kDay, kMonth, kYear}}, {"%u/%s", {kMonth, kYear, kYear}}, {"%u %s, %s", {kDay, kLong, kYear}},
+    {"%s %s", {kLong, kYear, kYear}}, {"%u %s., %s", {kDay, kShort, kYear}},  {"%s. %s", {kShort, kYear, kYear}},
 };
 constexpr DateStyles kDatesB = { // 4, 0xa, 0xb, 0x10: C's names
-    {0xea0374, {kDay, kMonth, kYear}}, {0xea0380, {kMonth, kYear, kYear}}, {0xea0318, {kDay, kLong, kYear}},
-    {0xdd4128, {kLong, kYear, kYear}}, {0xea0324, {kDay, kShort, kYear}},  {0xea0310, {kShort, kYear, kYear}},
+    {"%u.%u.%s", {kDay, kMonth, kYear}}, {"%u.%s", {kMonth, kYear, kYear}}, {"%u %s, %s", {kDay, kLong, kYear}},
+    {"%s %s", {kLong, kYear, kYear}}, {"%u %s., %s", {kDay, kShort, kYear}},  {"%s. %s", {kShort, kYear, kYear}},
 };
 constexpr DateStyles kDatesD = { // 7, 8, 0xe: C's names
-    {0xea0330, {kDay, kMonth, kYear}}, {0xea033c, {kMonth, kYear, kYear}}, {0xea0318, {kDay, kLong, kYear}},
-    {0xdd4128, {kLong, kYear, kYear}}, {0xea0324, {kDay, kShort, kYear}},  {0xea0310, {kShort, kYear, kYear}},
+    {"%u-%u-%s", {kDay, kMonth, kYear}}, {"%u-%s", {kMonth, kYear, kYear}}, {"%u %s, %s", {kDay, kLong, kYear}},
+    {"%s %s", {kLong, kYear, kYear}}, {"%u %s., %s", {kDay, kShort, kYear}},  {"%s. %s", {kShort, kYear, kYear}},
 };
 constexpr DateStyles kDatesE = { // 9
-    {0xea0344, {kYear, kMonth, kDay}}, {0xea0354, {kYear, kMonth, kMonth}}, {0xea035c, {kDay, kLong, kYear}},
-    {0xdd4128, {kLong, kYear, kYear}}, {0xea0368, {kDay, kShort, kYear}},   {0xea0310, {kShort, kYear, kYear}},
+    {"%s-%02u-%02u", {kYear, kMonth, kDay}}, {"%s-%02u", {kYear, kMonth, kMonth}}, {"%u %s %s", {kDay, kLong, kYear}},
+    {"%s %s", {kLong, kYear, kYear}}, {"%u %s. %s", {kDay, kShort, kYear}},   {"%s. %s", {kShort, kYear, kYear}},
 };
 constexpr DateStyles kDatesF = { // 0xf
-    {0xea0388, {kYear, kMonth, kDay}}, {0xea0394, {kYear, kMonth, kMonth}}, {0xea039c, {kYear, kLong, kDay}},
-    {0xea03a8, {kYear, kLong, kLong}}, {0xea039c, {kYear, kShort, kDay}},   {0xea03a8, {kYear, kShort, kShort}},
+    {"%s/%u/%u", {kYear, kMonth, kDay}}, {"%s/%u", {kYear, kMonth, kMonth}}, {"%s.%s.%u", {kYear, kLong, kDay}},
+    {"%s.%s", {kYear, kLong, kLong}}, {"%s.%s.%u", {kYear, kShort, kDay}},   {"%s.%s", {kYear, kShort, kShort}},
 };
 constexpr DateStyles kDatesG = { // 0x11, 0x12, 0x14
-    {0xea03b0, {kYear, kMonth, kDay}}, {0xea03bc, {kYear, kMonth, kMonth}}, {0xea03c4, {kYear, kLong, kDay}},
-    {0xdd4128, {kYear, kLong, kLong}}, {0xea03c4, {kYear, kShort, kDay}},   {0xdd4128, {kYear, kShort, kShort}},
+    {"%s-%u-%u", {kYear, kMonth, kDay}}, {"%s-%u", {kYear, kMonth, kMonth}}, {"%s %s %u", {kYear, kLong, kDay}},
+    {"%s %s", {kYear, kLong, kLong}}, {"%s %s %u", {kYear, kShort, kDay}},   {"%s %s", {kYear, kShort, kShort}},
 };
 
 const DateStyles &DateStylesOf(uint32_t language)
@@ -295,10 +317,10 @@ const DateStyles &DateStylesOf(uint32_t language)
 // The year as text: two to five digits, zero-padded.
 const char *YearFormat(uint32_t year)
 {
-    if (year < 100) return Text(0xea02c4);
-    if (year < 1000) return Text(0xea02cc);
-    if (year < 10000) return Text(0xea02d4);
-    return Text(0xea02dc);
+    if (year < 100) return "%02u";
+    if (year < 1000) return "%03u";
+    if (year < 10000) return "%04u";
+    return "%05u";
 }
 
 // ---- numbers (slots 16 to 18) --------------------------------------------------------------------------------------
@@ -328,8 +350,8 @@ int64_t Magnitude(int64_t value, bool &negative)
 // Every "%%" from position 1 on becomes "%" (a doubled percent at the very start is kept).
 void UndoublePercents(cRZString &text)
 {
-    for (int32_t at = text.Find(Text(kDoublePercentText), 1, true); at != -1;
-         at = text.Find(Text(kDoublePercentText), static_cast<uint32_t>(at) + 1, true))
+    for (int32_t at = text.Find(kDoublePercentText, 1, true); at != -1;
+         at = text.Find(kDoublePercentText, static_cast<uint32_t>(at) + 1, true))
         text.Erase(static_cast<uint32_t>(at), 1);
 }
 
@@ -340,7 +362,7 @@ void UndoublePercents(cRZString &text)
 cRZLanguageUtility::cRZLanguageUtility()
     : mRefCount(0), mLanguage(kDefaultLanguage), mCountry(kDefaultCountry), mLocalCurrency(false)
 {
-    mGroupSpace.Construct(Text(kNoBreakSpaceText));
+    mGroupSpace.Construct(kNoBreakSpaceText);
 }
 
 cRZLanguageUtility::~cRZLanguageUtility()
@@ -381,7 +403,7 @@ uint32_t cRZLanguageUtility::Release()
 
 bool cRZLanguageUtility::Init()
 {
-    mGroupSpace.mString.assign(Text(kNoBreakSpaceText), 2);
+    mGroupSpace.mString.assign(kNoBreakSpaceText, 2);
     ToDefaultEncoding(mGroupSpace.AsInterface());
     return true;
 }
@@ -424,34 +446,34 @@ bool cRZLanguageUtility::FormatTime(int32_t hour, int32_t minute, int32_t second
     // The "force12HrTime" setting. ORIGINAL-BUG: the settings service is used without a null test (no framework, or no
     // settings service: an access violation).
     ScopedRef settings{nullptr};
-    if (void *framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     gz::AnyBoolean force12Hour(0);
     {
-        GZServiceString name(Text(kForce12HourSetting));
+        GZServiceString name(kForce12HourSetting);
         As<ifaces::cIGZPropertySetString>(settings.mObject)->GetPropertyValue(&name, static_cast<cIGZAny *>(&force12Hour));
     }
 
     if (mLanguage == 1 || mLanguage == 0x2a || force12Hour.mValue != 0) {
-        const char *half = Text(hour >= 12 ? kPmText : kAmText);
+        const char *half = hour >= 12 ? ts2_rva_ea0210 : ts2_rva_ea020c;
         if (hour == 0)
             hour = 12;
         else if (hour > 12)
             hour -= 12;
         if (second >= 0)
-            text.s.Sprintf(Text(k12HourTime.seconds), hour, minute, second, half);
+            text.s.Sprintf(k12HourTime.seconds, hour, minute, second, half);
         else if (minute >= 0)
-            text.s.Sprintf(Text(k12HourTime.minutes), hour, minute, half);
+            text.s.Sprintf(k12HourTime.minutes, hour, minute, half);
         else
-            text.s.Sprintf(Text(k12HourTime.hours), hour, half);
+            text.s.Sprintf(k12HourTime.hours, hour, half);
     } else {
         const TimeFormats &formats = TimeFormatsOf(mLanguage);
         if (second >= 0)
-            text.s.Sprintf(Text(formats.seconds), hour, minute, second);
+            text.s.Sprintf(formats.seconds, hour, minute, second);
         else if (minute >= 0)
-            text.s.Sprintf(Text(formats.minutes), hour, minute);
+            text.s.Sprintf(formats.minutes, hour, minute);
         else
-            text.s.Sprintf(Text(formats.hours), hour);
+            text.s.Sprintf(formats.hours, hour);
     }
     out->FromChar(text.s.ToChar());
     settings.ReleaseObject();
@@ -480,7 +502,7 @@ bool cRZLanguageUtility::FormatDate(uint32_t month, uint32_t day, uint32_t year,
         reinterpret_cast<uintptr_t>(shortName.s.mString.c_str()),
     };
     // Every argument is one stack word; a two-argument format ignores the third.
-    result.s.Sprintf(Text(format.format), values[format.args[0]], values[format.args[1]], values[format.args[2]]);
+    result.s.Sprintf(format.format, values[format.args[0]], values[format.args[1]], values[format.args[2]]);
     out->FromChar(result.s.ToChar());
     return true;
 }
@@ -490,11 +512,11 @@ bool cRZLanguageUtility::FormatDate(uint32_t month, uint32_t day, uint32_t year,
 bool cRZLanguageUtility::GetCurrencySymbol(cIGZString *out)
 {
     if (!mLocalCurrency) {
-        out->FromChar(Text(kDollarSymbol));
+        out->FromChar(ts2_rva_ea0188);
     } else {
         const uint32_t index = mLanguage - 1;
-        if (index < sizeof(kCurrencySymbols) / sizeof(kCurrencySymbols[0]) && kCurrencySymbols[index] != 0)
-            out->FromChar(Text(kCurrencySymbols[index]));
+        if (index < sizeof(kCurrencySymbols) / sizeof(kCurrencySymbols[0]) && kCurrencySymbols[index])
+            out->FromChar(kCurrencySymbols[index]);
     }
     return FinishName(out);
 }
@@ -529,7 +551,7 @@ bool cRZLanguageUtility::GetThousandsSeparator(cIGZString *out)
     case 0x13:
     case 0x14:
     case 0x1c:
-        out->FromChar(Text(kCommaText));
+        out->FromChar(kCommaText);
         return true;
     case 4:
     case 5:
@@ -538,7 +560,7 @@ bool cRZLanguageUtility::GetThousandsSeparator(cIGZString *out)
     case 8:
     case 0xe:
     case 0x23:
-        out->FromChar(Text(kPeriodText));
+        out->FromChar(kPeriodText);
         return true;
     case 3:
     case 9:
@@ -550,7 +572,7 @@ bool cRZLanguageUtility::GetThousandsSeparator(cIGZString *out)
         out->FromChar(mGroupSpace.mString.c_str(), static_cast<uint32_t>(mGroupSpace.mString.size()));
         return true;
     default:
-        out->FromChar(Text(kCommaText));
+        out->FromChar(kCommaText);
         return false;
     }
 }
@@ -566,7 +588,7 @@ bool cRZLanguageUtility::GetDecimalSeparator(cIGZString *out)
     case 0x12:
     case 0x13:
     case 0x14:
-        out->FromChar(Text(kPeriodText));
+        out->FromChar(kPeriodText);
         return true;
     case 3:
     case 4:
@@ -582,10 +604,10 @@ bool cRZLanguageUtility::GetDecimalSeparator(cIGZString *out)
     case 0x10:
     case 0x1c:
     case 0x23:
-        out->FromChar(Text(kCommaText));
+        out->FromChar(kCommaText);
         return true;
     default:
-        out->FromChar(Text(kPeriodText));
+        out->FromChar(kPeriodText);
         return false;
     }
 }
@@ -593,21 +615,21 @@ bool cRZLanguageUtility::GetDecimalSeparator(cIGZString *out)
 bool cRZLanguageUtility::FormatMoney(int64_t value, cIGZString *out, const cIGZString *symbol)
 {
     LocalText digits;
-    LocalText separator(Text(kCommaText));
+    LocalText separator(kCommaText);
     LocalText grouped;
     LocalText amount;   // the symbol and the digits in the language's order
     LocalText trailing; // a symbol that goes after the digits
-    LocalText minus(Text(kMinusText));
+    LocalText minus(kMinusText);
     LocalText result;
 
     bool negative;
-    digits.s.Sprintf(Text(kInt64Format), Magnitude(value, negative));
+    digits.s.Sprintf(kInt64Format, Magnitude(value, negative));
     GetThousandsSeparator(separator.I());
     GroupDigits(digits.s.mString, separator.s.mString, grouped.s.mString);
 
     if (CurrencySymbolFirst()) {
         if (symbol)
-            amount.s.Assign(*symbol);
+            amount.s = *symbol;
         else
             GetCurrencySymbol(amount.I());
         if (CurrencySymbolSpaced()) amount.s.mString += mGroupSpace.mString;
@@ -616,7 +638,7 @@ bool cRZLanguageUtility::FormatMoney(int64_t value, cIGZString *out, const cIGZS
         amount.s.mString = grouped.s.mString;
         if (CurrencySymbolSpaced()) amount.s.mString += mGroupSpace.mString;
         if (symbol)
-            trailing.s.Assign(*symbol);
+            trailing.s = *symbol;
         else
             GetCurrencySymbol(trailing.I());
         amount.s.mString += trailing.s.mString;
@@ -627,7 +649,7 @@ bool cRZLanguageUtility::FormatMoney(int64_t value, cIGZString *out, const cIGZS
     } else if (mLanguage == 8 || mLanguage == 0xc) {
         // Danish and Hebrew: the symbol, the space, the minus, the digits.
         if (symbol)
-            result.s.Assign(*symbol);
+            result.s = *symbol;
         else
             GetCurrencySymbol(result.I());
         result.s.mString += mGroupSpace.mString;
@@ -638,7 +660,7 @@ bool cRZLanguageUtility::FormatMoney(int64_t value, cIGZString *out, const cIGZS
         result.s.mString = minus.s.mString;
         result.s.mString += grouped.s.mString;
         if (symbol)
-            trailing.s.Assign(*symbol);
+            trailing.s = *symbol;
         else
             GetCurrencySymbol(trailing.I());
         result.s.mString += trailing.s.mString;
@@ -658,20 +680,20 @@ bool cRZLanguageUtility::FormatMoneyFloat(double value, cIGZString *out, const c
 
     // The first '%' that is not a doubled one (a '%' among the last two characters is taken as it is).
     const uint32_t lastPair = format->Strlen() - 2;
-    int32_t at = format->Find(Text(kPercentText), 0, true);
+    int32_t at = format->Find(kPercentText, 0, true);
     if (at == -1) return false;
     while (static_cast<uint32_t>(at) < lastPair) {
         if (format->ToChar()[at + 1] != '%') break;
-        at = format->Find(Text(kPercentText), static_cast<uint32_t>(at) + 2, true);
+        at = format->Find(kPercentText, static_cast<uint32_t>(at) + 2, true);
         if (at == -1) return false;
     }
 
     // prefix: the text before it; body: the conversion, which must be a floating-point one; suffix: the rest.
     if (at != 0) prefix.s.FromChar(format->ToChar(), static_cast<uint32_t>(at));
     body.s.FromChar(format->ToChar() + at);
-    const size_t conversion = body.s.mString.find_first_of(Text(kConversionChars), 0);
+    const size_t conversion = body.s.mString.find_first_of(kConversionChars, 0);
     if (conversion == std::string::npos) return false;
-    if (!std::strchr(Text(kFloatConversions), body.s.ToChar()[conversion])) return false;
+    if (!std::strchr(kFloatConversions, body.s.ToChar()[conversion])) return false;
     const uint32_t end = static_cast<uint32_t>(conversion) + 1;
     suffix.s.FromChar(body.s.ToChar() + end);
     body.s.Erase(end, 0xffffffffu);
@@ -684,7 +706,7 @@ bool cRZLanguageUtility::FormatMoneyFloat(double value, cIGZString *out, const c
     LocalText separator;
     GetThousandsSeparator(separator.I());
     if (separator.s.mString.size() != 0) {
-        size_t point = number.s.mString.find_first_not_of(Text(kDigitsAndSpace), 0);
+        size_t point = number.s.mString.find_first_not_of(kDigitsAndSpace, 0);
         if (point == std::string::npos) point = number.s.Strlen();
         for (int32_t i = static_cast<int32_t>(point) - 3; i > 0 && number.s.ToChar()[i - 1] != ' '; i -= 3)
             number.s.Insert(static_cast<uint32_t>(i), *separator.I());
@@ -694,7 +716,7 @@ bool cRZLanguageUtility::FormatMoneyFloat(double value, cIGZString *out, const c
     LocalText money;
     if (!FormatMoney(value < 0.0 ? -1 : 1, money.I(), symbol)) return false;
     out->Append(*prefix.I());
-    const int32_t one = money.s.Find(Text(kOneText), 0, true);
+    const int32_t one = money.s.Find(kOneText, 0, true);
     money.s.Replace(static_cast<uint32_t>(one), number.s.ToChar(), 1);
     out->Append(*money.I());
     out->Append(*suffix.I());
@@ -712,7 +734,7 @@ bool cRZLanguageUtility::FormatInteger(int64_t value, cIGZString *out)
     LocalText result;
 
     bool negative;
-    digits.s.Sprintf(Text(kInt64Format), Magnitude(value, negative));
+    digits.s.Sprintf(kInt64Format, Magnitude(value, negative));
     GetThousandsSeparator(separator.I());
     GroupDigits(digits.s.mString, separator.s.mString, grouped.s.mString);
     if (negative)
@@ -736,7 +758,7 @@ void cRZLanguageUtility::ToLower(const cIGZString *src, cIGZString *dst)
     LocalText text;
     RZText::ConvertStringToString(*src, *text.I(), RZText::kSystemCodePage);
     // ORIGINAL-BUG: the length is dst's, not the converted text's (a longer dst runs past the text).
-    ImportFunction<CharBuffFn, kIatCharLowerBuffA>()(text.s.mString.data(), dst->Strlen());
+    ImportSlot<CharBuffFn, kIatCharLowerBuffA>()(text.s.mString.data(), dst->Strlen());
     as2::ConvertStringFrom(text.I(), RZText::kSystemCodePage, dst);
 }
 
@@ -745,7 +767,7 @@ void cRZLanguageUtility::ToUpper(const cIGZString *src, cIGZString *dst)
     LocalText text;
     RZText::ConvertStringToString(*src, *text.I(), RZText::kSystemCodePage);
     // ORIGINAL-BUG: the length is dst's, as ToLower's.
-    ImportFunction<CharBuffFn, kIatCharUpperBuffA>()(text.s.mString.data(), dst->Strlen());
+    ImportSlot<CharBuffFn, kIatCharUpperBuffA>()(text.s.mString.data(), dst->Strlen());
     as2::ConvertStringFrom(text.I(), RZText::kSystemCodePage, dst);
 }
 
@@ -756,7 +778,7 @@ int32_t cRZLanguageUtility::Compare(const cIGZString *a, const cIGZString *b, bo
     RZText::ConvertStringToString(*a, *first.I(), RZText::kSystemCodePage);
     RZText::ConvertStringToString(*b, *second.I(), RZText::kSystemCodePage);
     // NORM_IGNORECASE (1) unless case-sensitive; CSTR_LESS_THAN / EQUAL / GREATER_THAN (1, 2, 3) become -1, 0, 1.
-    const int32_t order = ImportFunction<CompareStringFn, kIatCompareStringA>()(
+    const int32_t order = ImportSlot<CompareStringFn, kIatCompareStringA>()(
         kLocaleUserDefault, static_cast<uint32_t>(caseSensitive) ^ 1u, first.s.mString.c_str(),
         static_cast<int32_t>(first.s.mString.size()), second.s.mString.c_str(), static_cast<int32_t>(second.s.mString.size()));
     return order == 0 ? 0 : order - 2;
@@ -836,7 +858,7 @@ bool cRZLanguageUtility::SupportsCodePage(uint32_t codePage)
 
 // ---- language rules ------------------------------------------------------------------------------------------------
 
-bool cRZLanguageUtility::vf25()
+bool cRZLanguageUtility::UnidentifiedLanguageRule()
 {
     return mLanguage != 2 && mLanguage != 0xf;
 }
@@ -855,9 +877,9 @@ void cRZLanguageUtility::FormatFullName(const cIGZString *given, const cIGZStrin
 {
     out->Erase(0, 0xffffffffu);
     if (family->Strlen() != 0 && given->Strlen() != 0) {
-        LocalText separator(Text(kSpaceText));
+        LocalText separator(kSpaceText);
         if (mLanguage == 0x11) {
-            LocalText dot(Text(kMiddleDotText));
+            LocalText dot(kMiddleDotText);
             separator.s.mString = dot.s.mString;
         } else if (mLanguage == 0x12) {
             LocalText none;
@@ -872,12 +894,12 @@ void cRZLanguageUtility::FormatFullName(const cIGZString *given, const cIGZStrin
     }
 }
 
-bool cRZLanguageUtility::vf29()
+bool cRZLanguageUtility::IsEastAsianLanguage()
 {
     return mLanguage == 0xf || mLanguage == 0x11 || mLanguage == 0x12 || mLanguage == 0x14;
 }
 
-bool cRZLanguageUtility::vf30()
+bool cRZLanguageUtility::TextMayBeMultiByte()
 {
     switch (RZText::DefaultEncoding()) {
     case RZText::kAscii:

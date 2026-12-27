@@ -8,6 +8,7 @@
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
+#include "vt_pairs.h"
 #include "gz/cGZPersistDBRecord.h"
 
 #include <windows.h>
@@ -28,16 +29,11 @@ using SetHighFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
 using U32ArgFn = uint32_t(__thiscall *)(void *, uint32_t);
 using DeletingFn = void *(__thiscall *)(void *, uint32_t);
 
-constexpr size_t kSize = cGZPersistDBRecord::kSize;
+constexpr size_t kSize = sizeof(cGZPersistDBRecord);
+constexpr size_t kDeleteSlot = 19;     // the deleting destructor
+constexpr size_t kCloseChildSlot = 24; // the child's CloseRecord
+constexpr size_t kAbortChildSlot = 25; // the child's AbortRecord
 constexpr uintptr_t kUnchanged = 0xFACE0000u; // initial *ppvObj; never dereferenced
-
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
 
 enum Kind : int64_t {
     kRecAddRefEvent = 1,
@@ -149,8 +145,8 @@ void SetupChildren()
     gChildVTable[0] = reinterpret_cast<void *>(&ChildQuery);
     gChildVTable[1] = reinterpret_cast<void *>(&ChildAddRef);
     gChildVTable[2] = reinterpret_cast<void *>(&ChildRelease);
-    gChildVTable[cGZPersistDBRecord::kCloseChildSlot] = reinterpret_cast<void *>(&ChildClose);
-    gChildVTable[cGZPersistDBRecord::kAbortChildSlot] = reinterpret_cast<void *>(&ChildAbort);
+    gChildVTable[kCloseChildSlot] = reinterpret_cast<void *>(&ChildClose);
+    gChildVTable[kAbortChildSlot] = reinterpret_cast<void *>(&ChildAbort);
     gChildA.vtable = gChildVTable;
     gChildB.vtable = gChildVTable;
 }
@@ -167,7 +163,7 @@ Table MakeTable(const difftest::Context &ctx)
     Table t{};
     std::memcpy(t.slots, ctx.image.At(cGZPersistDBRecord::kVTable), sizeof(t.slots));
     t.slots[1] = reinterpret_cast<void *>(&RecAddRef);
-    t.slots[cGZPersistDBRecord::kDeleteSlot] = reinterpret_cast<void *>(&RecDelete);
+    t.slots[kDeleteSlot] = reinterpret_cast<void *>(&RecDelete);
     return t;
 }
 
@@ -247,7 +243,7 @@ DIFF_TEST(cGZPersistDBRecord_AddRef, 0x469a20)
         std::memcpy(a + 4, &count, sizeof(count));
         std::memcpy(b, a, kSize);
         uint32_t ra = orig(a);
-        uint32_t rb = reinterpret_cast<cGZPersistDBRecord *>(b)->AddRef();
+        uint32_t rb = reinterpret_cast<cGZPersistDBRecord *>(b)->cGZPersistDBRecord::AddRef();
         ++ctx.cases;
         if (ra != rb || std::memcmp(a, b, kSize) != 0) ctx.Fail("AddRef from %u: %u vs %u", count, ra, rb);
     }
@@ -258,7 +254,7 @@ DIFF_TEST(cGZPersistDBRecord_QueryInterface, 0x99cf40)
     auto orig = ctx.Original<QueryFn>(0x99cf40);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[0] = Addr(&cGZPersistDBRecord::QueryInterface);
+    routed.slots[0] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::QueryInterface);
 
     const uint32_t ids[] = {0, 1, 2, 0xe56b8f03, 0xe56b8f04, 0xc56b8f08, 0x051b11bd, 0x051b11bc, 0xffffffffu, 0x80000001u};
     std::mt19937 rng(0x99c);
@@ -272,7 +268,7 @@ DIFF_TEST(cGZPersistDBRecord_QueryInterface, 0x99cf40)
         });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
             void *out = reinterpret_cast<void *>(kUnchanged);
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->QueryInterface(riid, &out);
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::QueryInterface(riid, &out);
             o.extra = MapPointer(out);
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) {
@@ -289,7 +285,7 @@ DIFF_TEST(cGZPersistDBRecord_Release, 0x99d050)
     auto orig = ctx.Original<RefFn>(0x99d050);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[2] = Addr(&cGZPersistDBRecord::Release);
+    routed.slots[2] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::Release);
 
     const uint16_t edges[] = {0, 1, 2, 3, 0xfffe, 0xffff};
     std::mt19937 rng(0x9d0);
@@ -299,7 +295,7 @@ DIFF_TEST(cGZPersistDBRecord_Release, 0x99d050)
         std::memcpy(s.image.data() + 4, &count, sizeof(count));
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->Release();
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::Release();
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<RefFn>(self, 2)(self); });
         Compare(ctx, "Release", a, b, c);
@@ -311,7 +307,7 @@ DIFF_TEST(cGZPersistDBRecord_SetKey, 0x1e4dd0)
     auto orig = ctx.Original<KeyFn>(0x1e4dd0);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[4] = Addr(&cGZPersistDBRecord::SetKey);
+    routed.slots[4] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::SetKey);
 
     std::mt19937 rng(0x4e1);
     for (int i = 0; i < 2000; ++i) {
@@ -319,7 +315,7 @@ DIFF_TEST(cGZPersistDBRecord_SetKey, 0x1e4dd0)
         for (auto &b : key) b = static_cast<uint8_t>(rng());
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &) { orig(self, key); });
-        auto b = Run(plain, s, [&](uint8_t *self, Outcome &) { reinterpret_cast<cGZPersistDBRecord *>(self)->SetKey(key); });
+        auto b = Run(plain, s, [&](uint8_t *self, Outcome &) { reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::SetKey(*reinterpret_cast<const cGZPersistResourceKey *>(key)); });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &) { VirtualSlot<KeyFn>(self, 4)(self, key); });
         Compare(ctx, "SetKey", a, b, c);
     }
@@ -330,14 +326,14 @@ DIFF_TEST(cGZPersistDBRecord_GetAccessFlags, 0x1df630)
     auto orig = ctx.Original<RefFn>(0x1df630);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[5] = Addr(&cGZPersistDBRecord::GetAccessFlags);
+    routed.slots[5] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::GetAccessFlags);
 
     std::mt19937 rng(0x1df);
     for (int i = 0; i < 2000; ++i) {
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->GetAccessFlags();
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::GetAccessFlags();
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<RefFn>(self, 5)(self); });
         Compare(ctx, "GetAccessFlags", a, b, c);
@@ -349,14 +345,14 @@ DIFF_TEST(cGZPersistDBRecord_Close, 0x99ba60)
     auto orig = ctx.Original<BoolFn>(0x99ba60);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[6] = Addr(&cGZPersistDBRecord::Close);
+    routed.slots[6] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::Close);
 
     std::mt19937 rng(0xc10);
     for (int i = 0; i < 4000; ++i) {
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->Close();
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::Close();
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<BoolFn>(self, 6)(self); });
         Compare(ctx, "Close", a, b, c);
@@ -368,14 +364,14 @@ DIFF_TEST(cGZPersistDBRecord_Abort, 0x99b9e0)
     auto orig = ctx.Original<BoolFn>(0x99b9e0);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[7] = Addr(&cGZPersistDBRecord::Abort);
+    routed.slots[7] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::Abort);
 
     std::mt19937 rng(0xab0);
     for (int i = 0; i < 4000; ++i) {
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->Abort();
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::Abort();
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<BoolFn>(self, 7)(self); });
         Compare(ctx, "Abort", a, b, c);
@@ -387,7 +383,7 @@ DIFF_TEST(cGZPersistDBRecord_QueryChild, 0x1e03f0)
     auto orig = ctx.Original<QueryFn>(0x1e03f0);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[15] = Addr(&cGZPersistDBRecord::QueryChild);
+    routed.slots[15] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::QueryChild);
 
     std::mt19937 rng(0x1e0);
     for (int i = 0; i < 4000; ++i) {
@@ -400,7 +396,7 @@ DIFF_TEST(cGZPersistDBRecord_QueryChild, 0x1e03f0)
         });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
             void *out = reinterpret_cast<void *>(kUnchanged);
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->QueryChild(riid, &out);
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::QueryChild(riid, &out);
             o.extra = MapPointer(out);
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) {
@@ -417,7 +413,7 @@ DIFF_TEST(cGZPersistDBRecord_SetChild, 0x1e5060)
     auto orig = ctx.Original<ChildSetFn>(0x1e5060);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[16] = Addr(&cGZPersistDBRecord::SetChild);
+    routed.slots[16] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::SetChild);
 
     std::mt19937 rng(0x5e7);
     static void *const kArgs[] = {nullptr, &gChildA, &gChildB};
@@ -425,7 +421,7 @@ DIFF_TEST(cGZPersistDBRecord_SetChild, 0x1e5060)
         void *arg = kArgs[rng() % 3];
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &) { orig(self, arg); });
-        auto b = Run(plain, s, [&](uint8_t *self, Outcome &) { reinterpret_cast<cGZPersistDBRecord *>(self)->SetChild(arg); });
+        auto b = Run(plain, s, [&](uint8_t *self, Outcome &) { reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::SetChild(static_cast<cIGZUnknown *>(arg)); });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &) { VirtualSlot<ChildSetFn>(self, 16)(self, arg); });
         Compare(ctx, "SetChild", a, b, c);
     }
@@ -436,7 +432,7 @@ DIFF_TEST(cGZPersistDBRecord_TestHighFlags, 0x1e0960)
     auto orig = ctx.Original<MaskFn>(0x1e0960);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[17] = Addr(&cGZPersistDBRecord::TestHighFlags);
+    routed.slots[17] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::TestHighFlags);
 
     std::mt19937 rng(0x1e09);
     for (int i = 0; i < 4000; ++i) {
@@ -445,7 +441,7 @@ DIFF_TEST(cGZPersistDBRecord_TestHighFlags, 0x1e0960)
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self, mask); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->TestHighFlags(static_cast<uint8_t>(mask));
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::TestHighFlags(static_cast<uint8_t>(mask));
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<MaskFn>(self, 17)(self, mask); });
         Compare(ctx, "TestHighFlags", a, b, c);
@@ -457,7 +453,7 @@ DIFF_TEST(cGZPersistDBRecord_SetHighFlags, 0x1e5380)
     auto orig = ctx.Original<SetHighFn>(0x1e5380);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[18] = Addr(&cGZPersistDBRecord::SetHighFlags);
+    routed.slots[18] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::SetHighFlags);
 
     std::mt19937 rng(0x1e53);
     for (int i = 0; i < 6000; ++i) {
@@ -466,14 +462,14 @@ DIFF_TEST(cGZPersistDBRecord_SetHighFlags, 0x1e5380)
         uint32_t set = i % 2 ? static_cast<uint32_t>(rng() & 0xff00) : static_cast<uint32_t>(rng() & 0x1);
         if (i % 5 == 0) set = 0x100;
         Scene s = MakeScene(rng);
-        auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self, value, set); });
-        auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->SetHighFlags(static_cast<uint8_t>(value),
-                                                                                  static_cast<uint8_t>(set));
+        // Slot 18 is void in cIGZPersistDBRecord (the original leaves the flags word in eax, which the interface does
+        // not return; tests/ts_persist_db_record.cpp's slot 18 makes the same choice): the state and calls are compared.
+        auto a = Run(plain, s, [&](uint8_t *self, Outcome &) { orig(self, value, set); });
+        auto b = Run(plain, s, [&](uint8_t *self, Outcome &) {
+            reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::SetHighFlags(static_cast<uint8_t>(value),
+                                                                                         static_cast<uint8_t>(set) != 0);
         });
-        auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) {
-            o.result = VirtualSlot<SetHighFn>(self, 18)(self, value, set);
-        });
+        auto c = Run(routed, s, [&](uint8_t *self, Outcome &) { VirtualSlot<SetHighFn>(self, 18)(self, value, set); });
         Compare(ctx, "SetHighFlags", a, b, c);
     }
 }
@@ -483,7 +479,7 @@ DIFF_TEST(cGZPersistDBRecord_SetAccessFlags, 0x1e4b20)
     auto orig = ctx.Original<U32ArgFn>(0x1e4b20);
     Table plain = MakeTable(ctx);
     Table routed = MakeTable(ctx);
-    routed.slots[20] = Addr(&cGZPersistDBRecord::SetAccessFlags);
+    routed.slots[20] = reinterpret_cast<void *>(&cGZPersistDBRecordAdapters::SetAccessFlags);
 
     std::mt19937 rng(0x1e4b);
     for (int i = 0; i < 4000; ++i) {
@@ -491,7 +487,7 @@ DIFF_TEST(cGZPersistDBRecord_SetAccessFlags, 0x1e4b20)
         Scene s = MakeScene(rng);
         auto a = Run(plain, s, [&](uint8_t *self, Outcome &o) { o.result = orig(self, value); });
         auto b = Run(plain, s, [&](uint8_t *self, Outcome &o) {
-            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->SetAccessFlags(static_cast<uint8_t>(value));
+            o.result = reinterpret_cast<cGZPersistDBRecord *>(self)->cGZPersistDBRecord::SetAccessFlags(static_cast<uint8_t>(value));
         });
         auto c = Run(routed, s, [&](uint8_t *self, Outcome &o) { o.result = VirtualSlot<U32ArgFn>(self, 20)(self, value); });
         Compare(ctx, "SetAccessFlags", a, b, c);
@@ -534,7 +530,7 @@ DIFF_TEST(cGZPersistDBRecord_DeletingDestructor, 0x99b960)
         gLog.clear();
         gChildAnswer = s.answer;
         difftest::FreeRecorder recB;
-        void *rb = reinterpret_cast<cGZPersistDBRecord *>(b)->DeletingDestructor(flags);
+        void *rb = cGZPersistDBRecordAdapters::DeletingDestructor(reinterpret_cast<cGZPersistDBRecord *>(b), nullptr, flags);
         recB.Stop();
         bool freedB = recB.Freed(b);
         std::vector<int64_t> logB = gLog;
@@ -548,9 +544,44 @@ DIFF_TEST(cGZPersistDBRecord_DeletingDestructor, 0x99b960)
             ctx.Fail("DeletingDestructor (flags %u): freed original %d, ours %d", flags, freedA, freedB);
         }
         if (logA != logB) ctx.Fail("DeletingDestructor (flags %u): calls made differ", flags);
-        if (bytesA != bytesB) ctx.Fail("DeletingDestructor (flags %u): object state differs", flags);
+        // The destructor stores its class's table: the game's on the original side, ours on ours (the vtable pairs).
+        if (!vtpair::SameByteVectors(bytesA, bytesB)) ctx.Fail("DeletingDestructor (flags %u): object state differs", flags);
 
         if (!freedA) ::operator delete(a);
         if (!freedB) ::operator delete(b);
+    }
+}
+
+// The destructor (0x99b8c0) on its own: the record's table stored and the child released (when there is one); the
+// child pointer and the rest of the bytes are left as they were. Nothing is freed.
+DIFF_TEST(cGZPersistDBRecord_Destructor, 0x99b8c0)
+{
+    using DestructFn = void(__thiscall *)(void *);
+    auto orig = ctx.Original<DestructFn>(0x99b8c0);
+    Table t = MakeTable(ctx);
+    const void *vtable = t.slots;
+
+    std::mt19937 rng(0x99b8c0);
+    for (int i = 0; i < 500; ++i) {
+        Scene s = MakeScene(rng);
+        std::vector<uint8_t> bytes[2];
+        std::vector<int64_t> logs[2];
+        for (int side = 0; side < 2; ++side) {
+            alignas(8) uint8_t block[kSize];
+            std::memcpy(block, s.image.data(), kSize);
+            std::memcpy(block, &vtable, sizeof(vtable));
+            std::memcpy(block + 0x18, &s.child, sizeof(s.child));
+            gRec = block;
+            gLog.clear();
+            gChildAnswer = s.answer;
+            if (side == 0) orig(block);
+            else reinterpret_cast<cGZPersistDBRecord *>(block)->cGZPersistDBRecord::~cGZPersistDBRecord();
+            gRec = nullptr;
+            logs[side] = gLog;
+            bytes[side].assign(block, block + kSize);
+        }
+        ++ctx.cases;
+        if (logs[0] != logs[1]) ctx.Fail("Destructor (case %d): calls made differ", i);
+        if (!vtpair::SameByteVectors(bytes[0], bytes[1])) ctx.Fail("Destructor (case %d): object state differs", i);
     }
 }

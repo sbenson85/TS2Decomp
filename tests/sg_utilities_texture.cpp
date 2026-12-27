@@ -290,7 +290,7 @@ void *__cdecl StandCom()
 }
 
 struct Stands {
-    shape::StandIn com{0x1ae18du, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18du, &GZCOM, &StandCom};
     shape::StandIn manager{0xae8750u, &nGZSceneGraph::TextureManager, &StandManager};
 };
 

@@ -11,6 +11,7 @@
 // cycle that includes values with only a high byte set. After every step: the result, the object's words +0x14..+0x2c
 // and both maps walked. The last Release's frees are compared by size.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "drawfx_core.h"
 #include "free_recorder.h"
 #include "code_patch.h"
@@ -42,13 +43,13 @@ uint32_t gQueries = 0; // OnQuery calls on this side
 uint32_t gSalt = 0;    // the seed's answer offset
 
 // An event body: its id and size, and the number of the clone it is (0 for the script's own).
-class FakeEvent : public cIEventBody {
+class FakeEvent : public cIEventHeader {
 public:
     FakeEvent(uint32_t id, uint32_t size) : mId(id), mSize(size), mGen(0) {}
     FakeEvent(const FakeEvent &o) : mId(o.mId), mSize(o.mSize), mGen(0) {}
     ~FakeEvent() override { drawfx::Note("destroy", {mId, mGen}); }
-    cIEventBody *Assign(const cIEventBody *) override { return Unexpected(1); }
-    cIEventBody *Slot2(const cIEventBody *) override { return Unexpected(2); }
+    cIEventHeader *Assign(const cIEventHeader *) override { return Unexpected(1); }
+    cIEventHeader *CopyFrom(const cIEventHeader *) override { return Unexpected(2); }
     uint32_t GetEventType() const override { return Unexpected(3), 0; }
     uint32_t GetSize() const override
     {
@@ -56,7 +57,7 @@ public:
         return mSize;
     }
     uint32_t GetBodySize() const override { return Unexpected(5), 0; }
-    cIEventBody *CloneInto(void *memory) const override
+    cIEventHeader *CloneInto(void *memory) const override
     {
         auto *copy = ::new (memory) FakeEvent(*this);
         copy->mGen = ++gClones;
@@ -67,7 +68,7 @@ public:
     uint32_t mId, mSize, mGen;
 
 private:
-    cIEventBody *Unexpected(uint32_t slot) const
+    cIEventHeader *Unexpected(uint32_t slot) const
     {
         drawfx::Note("unexpected event slot", slot);
         return nullptr;
@@ -77,11 +78,11 @@ static_assert(sizeof(FakeEvent) == 16, "FakeEvent fits the smallest size");
 
 // The smallest body there can be: a vtable only (4 bytes, id kTinyId; its clones are not numbered).
 constexpr uint32_t kTinyId = 9;
-class TinyEvent : public cIEventBody {
+class TinyEvent : public cIEventHeader {
 public:
     ~TinyEvent() override { drawfx::Note("destroy", {kTinyId, 0}); }
-    cIEventBody *Assign(const cIEventBody *) override { return Unexpected(1); }
-    cIEventBody *Slot2(const cIEventBody *) override { return Unexpected(2); }
+    cIEventHeader *Assign(const cIEventHeader *) override { return Unexpected(1); }
+    cIEventHeader *CopyFrom(const cIEventHeader *) override { return Unexpected(2); }
     uint32_t GetEventType() const override { return Unexpected(3), 0; }
     uint32_t GetSize() const override
     {
@@ -89,14 +90,14 @@ public:
         return 4;
     }
     uint32_t GetBodySize() const override { return Unexpected(5), 0; }
-    cIEventBody *CloneInto(void *memory) const override
+    cIEventHeader *CloneInto(void *memory) const override
     {
         drawfx::Note("clone", {kTinyId, 0, 0});
         return ::new (memory) TinyEvent;
     }
 
 private:
-    cIEventBody *Unexpected(uint32_t slot) const
+    cIEventHeader *Unexpected(uint32_t slot) const
     {
         drawfx::Note("unexpected event slot", slot);
         return nullptr;
@@ -143,7 +144,7 @@ void NoteData(uint32_t type, uint32_t arg1, const void *data)
         uint32_t id, gen;
         Identify(data, id, gen);
         drawfx::Note("query event", {type, arg1, id, gen});
-    } else if (vt == GameAddress<const void>(cVectorEvent::kVTable)) {
+    } else if (vtpair::IsTable(vt, cVectorEvent::kGameVTable)) { // the game's table or ours (a registered pair)
         const auto *v = static_cast<const cVectorEvent *>(data);
         drawfx::Note("query vector", {type, arg1, uint32_t(v->mX), uint32_t(v->mY)});
     } else {
@@ -205,7 +206,7 @@ void RunScript(cIInputDeviceMap *map, std::mt19937 &rng, bool filled)
 {
     FakeEvent events[4] = {{1, 16}, {2, 20}, {3, 24}, {4, 32}};
     TinyEvent tiny;
-    const cIEventBody *bodies[5] = {&events[0], &events[1], &events[2], &events[3], &tiny};
+    const cIEventHeader *bodies[5] = {&events[0], &events[1], &events[2], &events[3], &tiny};
     FakeTarget target{kTargetTable};
     auto *behaviour = reinterpret_cast<cIAbstractBehavior *>(&target);
     auto pick = [&](uint32_t n) { return uint32_t(rng() % n); };

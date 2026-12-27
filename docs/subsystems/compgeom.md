@@ -4,7 +4,7 @@ The geometry and numerics library the scenegraph calls: linear forwarders, frame
 (spheres, cones, cuboids), cBoundT<cITriangleSetShape> with its AABB tree, cFrustumShape, the 4x4 matrix helpers and
 nGZNumerics::cPerlinNoise. Split out of `docs/subsystems/scenegraph.md` by lane VL (2026-11-03); the scenegraph
 campaign planned it as G0 and G0b (lanes NY, PC-PV, TR, TS). Source in `src/compgeom/`, tests `tests/compgeom_*.cpp`.
-Float pitfalls that apply here (NaN payloads, x87 precision) are in scenegraph.md's "Pitfalls and risks". Superseded
+Float pitfalls that apply here (NaN payloads, x87 precision) are in scenegraph/testing.md's "Pitfalls and risks". Superseded
 plans are in `docs/archive/scenegraph-lane-history.md`.
 
 Note on the status below: 0x19be70, listed as left in the G0b sections, was done by lane TR ("Lane TR" below).
@@ -171,7 +171,8 @@ Note on the status below: 0x19be70, listed as left in the G0b sections, was done
    **Done (lane PR, 2026-10-29): translated cone** (id 0xbd18b3f9, factory 0x193a80, bound vtable 0xda1a44, concrete 0xda1b00,
    0x1c bytes: data {radius, half height, Vec3 position} at +4, count +0x18): src/compgeom/ConvexCone.cpp (the slots and
    Create), ConvexHelpers.cpp (Cone::BoxInFrame 0x193630, BoxInRigid 0x1936b0, BoxAt 0x193730, SupportAlong 0x194450,
-   ConvexBox::TransformRigid 0x19da20), 45 verified entries (29 slots with Create, 5 helpers, 12 dead wrappers),
+   ConvexBox::TransformRigid 0x19da20; Cone::Height 0x193ad0, twice the half height as a double, added by lane 261201p
+   with the ShapePairs cone spans taking the Cone, Helpers test, mutants x1.5 and float narrowing killed), 45 verified entries (29 slots with Create, 5 helpers, 12 dead wrappers),
    tests/compgeom_convex_cone.cpp (three-sided Slots test, Helpers test with apex-flip and kTiny probes, 53 and 24 bit,
    same-axis NaN pairs with different payloads). 49 mutants: all killed but seven equivalent (v.z >= 0 at zz = 0 never
    taken; operand order inside q, which only feeds a comparison; x*x versus y*y in s, its payload hidden by the NaN
@@ -201,7 +202,7 @@ Note on the status below: 0x19be70, listed as left in the G0b sections, was done
      the lengths at and 3 ulp either side of 1.1920929e-10 on each axis and sign; the mutant is killed.
    - Pattern from the sphere: a `Do<Slot>` member per shape-specific slot, hooked at its RVA too (SGLightShapes.h
      embeds game-vtable shapes no factory creates); `Placed(frame,p) = FrameAt(frame, FramePoint(frame,p))`; SSE ops keep
-     the first operand's NaN, x87 ones the larger significand (test at 53 and 24 bit, run x87scan.py).
+     the first operand's NaN, x87 ones the larger significand (test at 53 and 24 bit, run tools/archive/x87scan.py).
    - 0x19be70 (frame composition with a rigid transform) is not needed by the sphere; still a loose end.
 5. *cFrustumShape*: **done (lane PV, 2026-10-29).** Not a pair-test shape: a cIShape only (id 0x0a6e6298, factory 0x197740,
    bound vtable 0xda1ef4, concrete 0xda1f18, 0x68 bytes: six planes of {a, b, c, d} at +4, count at +0x64). Its eight slots

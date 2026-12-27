@@ -1,20 +1,25 @@
 // nTSSG::cLerpLightSet (lane 261108l). See src/sg/cLerpLightSet.h.
+#include "sg/RoofFaces.h"
 #include "sg/cLerpLightSet.h"
 
 #include "compgeom/CompGeom.h"
 #include "compgeom/ConvexMath.h"
 #include "game/game.h"
 #include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cFloatEvents.h"
+#include "gz/cGZEventReflector.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZString.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "sg/SGLightInterfaces.h"
+#include "sg/SGLightingReceivers.h"
 #include "sg/SGUtilities.h"
+#include "sg/cLightMapManager.h"
 #include "sg/cLightRefNode.h"
 #include "sg/cLightingManager.h"
 #include "sg/cRenderGroupNameIterator.h"
+#include "sg/cSceneManager.h"
 #include "sg/nTSSGLights.h"
 
 #include <cmath>
@@ -45,64 +50,33 @@ constexpr uint32_t kAmbientLightClass = 0xc9c81b9b;
 constexpr uint32_t kDirectionalLightClass = 0xc9c81ba3;
 constexpr uint32_t kTextureLightClass = 0x6a97042f;
 
-// The attributes a kExisting node's light answers (cScalarEvent<float> / cVectorEvent<cVector<3>> records).
+// The attributes a kExisting node's light answers (float and 3-vector events).
 constexpr uint32_t kAttrOne = 0xe9d24d51;
 constexpr uint32_t kAttrColor = 0x29de3049;
 constexpr uint32_t kAttrValue = 0x49e37821;
-constexpr uint32_t kScalarEventVTable = 0xdb07f4; // the game's cScalarEvent<float>
-constexpr uint32_t kVectorEventVTable = 0xdb5e70; // the game's cVectorEvent<cVector<3>>
 
-struct ScalarEvent {
-    const void *mVTable;
-    float mValue;
-};
-struct VectorEvent {
-    const void *mVTable;
-    float mValue[3];
-};
-
-const void *EventVTable(uint32_t rva) { return GameAddress<const void>(rva); }
-
-void SetAttribute(cILightRefNode *node, uint32_t id, const void *event)
+template <class Event> void SetAttribute(cILightRefNode *node, uint32_t id, const Event &event)
 {
-    node->SetAttribute(id, 0, reinterpret_cast<uint32_t>(event));
+    node->SetAttribute(id, 0, nGZEvent::AsAttributeValue(&event));
 }
-void GetAttribute(cILightRefNode *node, uint32_t id, void *event)
+template <class Event> void GetAttribute(cILightRefNode *node, uint32_t id, Event &event)
 {
-    node->GetAttribute(reinterpret_cast<uint32_t>(event), id, 0);
+    node->GetAttribute(nGZEvent::AsAttributeValue(&event), id, 0);
 }
 
 // The step towards a target: (target - current) * t + current.
 float Step(float target, float current, float t) { return AddS(MulS(SubS(target, current), t), current); }
 
-// Game code still called.
-void *Service() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
-void *NodeRegistry() { return OriginalFunction<void *(__cdecl *)(), 0x20df51>()(); }
-void RegistryAdd(void *registry, cILightRefNode *node) { RawSlot<7, void>(registry, node); } // receiver: nTSSG::cSceneManager vf7 0x2bde50 (one argument, tail call)
-void RegistryRemove(void *registry, cILightRefNode *node) { RawSlot<9, void>(registry, node); } // receiver: nTSSG::cSceneManager vf9 0x2bfae0 (tail call, as vf7)
-void *ShadeSource(void *service, bool terrain) // the service's slot 48 (ambient) or 49 (the others), no arguments
-{
-    // 0x20defb gets service 0x9a353ce8: vf48 0x24b3f0 and vf49 0x155e40, both ret 0.
-    return terrain ? RawSlot<49, void *>(service) : RawSlot<48, void *>(service); // receiver: nTSSG::cTSSGSystem
-}
-void SetNodeName(cILightRefNode *node, const char *name)
-{
-    // The node's pointer as the helpers take it (the game passes it unadjusted).
-    nGZSceneGraph::SetNodeTag(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node), name);
-}
-void SetNodeDirection(cILightRefNode *node, const float *direction)
-{
-    nGZSceneGraph::AimNode(reinterpret_cast<nGZSceneGraph::cITransformNode *>(node), direction);
-}
+cITSSGSystemManagers *System() { return static_cast<cITSSGSystemManagers *>(nTSSG::GetCachedSgSystem()); }
+cISceneManager *NodeRegistry() { return static_cast<cISceneManager *>(nTSSG::GetCachedLevelService()); }
 
 // One of our nTSSG light constructors (sg/nTSSGLights.h) at its C name, as the game calls them: thiscall, the
 // most-derived flag 1 last, returning the object. Not inlined, so tests can stand in for it.
-template <class... A> uint8_t *NewLight(const uint8_t &constructor, void *memory, A... args)
+template <class Light, class... A> Light *NewLight(const uint8_t &constructor, void *memory, A... args)
 {
-    using Fn = uint8_t *(__thiscall *)(void *, A..., uint32_t);
+    using Fn = Light *(__thiscall *)(void *, A..., uint32_t);
     return reinterpret_cast<Fn>(const_cast<uint8_t *>(&constructor))(memory, args..., 1u);
 }
-cIGZUnknown *Counted(void *source) { return static_cast<cIGZUnknown *>(source); }
 
 // A counted field takes a new value: a different one is counted first, then the old one let go of.
 template <class T> void Assign(T *&field, T *value)
@@ -122,21 +96,13 @@ template <class T> void Reset(T *&field)
     old->Release();
 }
 
-cIGZCOM *Framework() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // Every creator starts with a new light-reference node.
 void MakeNode(Entry &entry)
 {
-    cIGZCOM *const com = Framework();
+    cIGZCOM *const com = GZCOM();
     Reset(entry.mNode);
     com->GetClassObject(kLightRefNodeClass, cILightRefNode::kIid, reinterpret_cast<void **>(&entry.mNode));
-}
-
-// The node face of a light the game's constructor built (the constructor returns the object).
-cILight *NodeFace(uint8_t *object) { return object ? reinterpret_cast<cILight *>(object + 0x2c) : nullptr; }
-cIStandardLight *StandardFace(uint8_t *object)
-{
-    return object ? reinterpret_cast<cIStandardLight *>(object + 0x2c) : nullptr;
 }
 
 // What every creator does to a new node before the entry joins the set.
@@ -229,7 +195,7 @@ void Entry::Evaluate(float t)
             const float rgba[4] = {1.0f, mColor[0], mColor[1], mColor[2]};
             mTexture->SetColor(0, rgba);
         }
-        if (mNode && mLerpDirection) SetNodeDirection(mNode, mDirection);
+        if (mNode && mLerpDirection) nGZSceneGraph::AimNode(mNode, mDirection);
         if (mLerpColor) {
             const bool black = NearlyEqual(mColor[0], 0.0f) && NearlyEqual(mColor[1], 0.0f) && NearlyEqual(mColor[2], 0.0f);
             if (black && !mTexture) mActive = 0;
@@ -268,9 +234,9 @@ void Entry::Evaluate(float t)
         const float length = static_cast<float>(std::sqrt(static_cast<double>(LengthSquared(l))));
         if (static_cast<double>(length) > 1e-6) {
             const float unit[3] = {DivS(l.x, length), DivS(l.y, length), DivS(l.z, length)};
-            SetNodeDirection(mNode, unit);
+            nGZSceneGraph::AimNode(mNode, unit);
         } else {
-            SetNodeDirection(mNode, mDirection);
+            nGZSceneGraph::AimNode(mNode, mDirection);
         }
     }
 }
@@ -337,10 +303,10 @@ int32_t cLerpLightSet::FindPoint(uint32_t group, uint32_t kind, const RigidTrans
 
 void cLerpLightSet::Clear()
 {
-    void *const registry = NodeRegistry();
+    cISceneManager *const registry = NodeRegistry();
     for (uint32_t i = 0; i < mEntries.size(); ++i) {
         const Entry &e = mEntries[i];
-        if (e.mKind != kExisting && e.mNode && e.mNode->GetParent()) RegistryRemove(registry, mEntries[i].mNode);
+        if (e.mKind != kExisting && e.mNode && e.mNode->GetParent()) registry->RemoveNode(mEntries[i].mNode);
     }
     mEntries.clear();
 }
@@ -363,7 +329,7 @@ void cLerpLightSet::Evaluate(float t)
             if (static_cast<int32_t>(kept) < static_cast<int32_t>(i)) mEntries[kept] = mEntries[i];
             ++kept;
         } else if (e.mKind != kExisting && e.mNode && e.mNode->GetParent()) {
-            RegistryRemove(NodeRegistry(), mEntries[i].mNode);
+            NodeRegistry()->RemoveNode(mEntries[i].mNode);
         }
     }
     mEntries.resize(kept);
@@ -371,32 +337,30 @@ void cLerpLightSet::Evaluate(float t)
 
 void __cdecl cLerpLightSet::SetLightEvents(cILightRefNode *node, const float *color, float value)
 {
-    const ScalarEvent one = {EventVTable(kScalarEventVTable), 1.0f};
-    const VectorEvent rgb = {EventVTable(kVectorEventVTable), {color[0], color[1], color[2]}};
-    const ScalarEvent v = {EventVTable(kScalarEventVTable), value};
-    SetAttribute(node, kAttrOne, &one);
-    SetAttribute(node, kAttrColor, &rgb);
-    SetAttribute(node, kAttrValue, &v);
+    const nGZEvent::cFloatEvent one(1.0f);
+    const nGZEvent::cVector3fEvent rgb(color[0], color[1], color[2]);
+    const nGZEvent::cFloatEvent v(value);
+    SetAttribute(node, kAttrOne, one);
+    SetAttribute(node, kAttrColor, rgb);
+    SetAttribute(node, kAttrValue, v);
 }
 
 void __cdecl cLerpLightSet::LerpLightEvents(cILightRefNode *node, float t, const float *color, float value)
 {
-    ScalarEvent one;
-    one.mVTable = EventVTable(kScalarEventVTable);
-    VectorEvent rgb = {EventVTable(kVectorEventVTable), {0.0f, 0.0f, 0.0f}};
-    // ORIGINAL-BUG: the value's event is not cleared (the colour's is), so a node without attribute 49e37821 steps from
-    // whatever the stack held.
-    ScalarEvent v;
-    v.mVTable = EventVTable(kScalarEventVTable);
-    GetAttribute(node, kAttrOne, &one);
-    GetAttribute(node, kAttrColor, &rgb);
-    GetAttribute(node, kAttrValue, &v);
+    nGZEvent::cFloatEvent one;
+    nGZEvent::cVector3fEvent rgb(0.0f, 0.0f, 0.0f);
+    // ORIGINAL-BUG: the original does not clear the value's event (it clears the colour's), so there a node without
+    // attribute 49e37821 steps from whatever the stack held. Ours steps from 0.
+    nGZEvent::cFloatEvent v{};
+    GetAttribute(node, kAttrOne, one);
+    GetAttribute(node, kAttrColor, rgb);
+    GetAttribute(node, kAttrValue, v);
     for (int k = 0; k < 3; ++k) rgb.mValue[k] = Step(color[k], rgb.mValue[k], t);
     one.mValue = 1.0f;
     v.mValue = Step(value, v.mValue, t);
-    SetAttribute(node, kAttrOne, &one);
-    SetAttribute(node, kAttrColor, &rgb);
-    SetAttribute(node, kAttrValue, &v);
+    SetAttribute(node, kAttrOne, one);
+    SetAttribute(node, kAttrColor, rgb);
+    SetAttribute(node, kAttrValue, v);
 }
 
 void cLerpLightSet::AddLight(uint32_t group, const char *name, uint32_t kind, const float *color, float scale, float a6,
@@ -413,7 +377,7 @@ void cLerpLightSet::AddLight(uint32_t group, const char *name, uint32_t kind, co
     switch (kind) {
     case kAmbient: {
         MakeNode(entry);
-        cIGZCOM *const com = Framework();
+        cIGZCOM *const com = GZCOM();
         Reset(entry.mLight);
         com->GetClassObject(kAmbientLightClass, cIStandardLight::kIid, reinterpret_cast<void **>(&entry.mLight));
         // ORIGINAL-BUG: here and in each case below, the new node is used without a null test (a director that fails
@@ -423,43 +387,43 @@ void cLerpLightSet::AddLight(uint32_t group, const char *name, uint32_t kind, co
     }
     case kLightMapAmbient: {
         MakeNode(entry);
-        void *const memory = ::operator new(0x7c);
-        uint8_t *made = nullptr;
+        void *const memory = ::operator new(cAmbientFromLightMapLight::kSize);
+        cAmbientFromLightMapLight *made = nullptr;
         if (memory) {
-            made = NewLight(cAmbientFromLightMapLight_Constructor, memory, Counted(ShadeSource(Service(), false)), a6,
+            made = NewLight<cAmbientFromLightMapLight>(cAmbientFromLightMapLight_Constructor, memory, System()->GetLightMapManager(), a6,
                              a7);
         }
-        Assign(entry.mLight, StandardFace(made));
+        Assign<cIStandardLight>(entry.mLight, made);
         entry.mNode->SetLight(entry.mLight);
         break;
     }
     case kShade: {
         MakeNode(entry);
-        void *const memory = ::operator new(100);
-        uint8_t *made = nullptr;
+        void *const memory = ::operator new(cShadeLight::kSize);
+        cShadeLight *made = nullptr;
         if (memory) {
             // The shade light takes the colour unscaled.
             const float rgba[4] = {1.0f, color[0], color[1], color[2]};
-            made = NewLight(cShadeLight_Constructor, memory, static_cast<const float *>(rgba));
+            made = NewLight<cShadeLight>(cShadeLight_Constructor, memory, static_cast<const float *>(rgba));
         }
-        entry.mNode->SetLight(NodeFace(made));
+        entry.mNode->SetLight(made);
         entry.mReusable = 0;
         break;
     }
     case kTerrainShade: {
         MakeNode(entry);
-        void *const memory = ::operator new(0x58);
-        uint8_t *made = nullptr;
+        void *const memory = ::operator new(cTerrainShadeLight::kSize);
+        cTerrainShadeLight *made = nullptr;
         if (memory) {
-            made = NewLight(cTerrainShadeLight_Constructor, memory, Counted(ShadeSource(Service(), true)));
+            made = NewLight<cTerrainShadeLight>(cTerrainShadeLight_Constructor, memory, System()->GetLightingManager());
         }
-        entry.mNode->SetLight(NodeFace(made));
+        entry.mNode->SetLight(made);
         entry.mReusable = 0;
         break;
     }
     case kEnvironment: {
         MakeNode(entry);
-        cIGZCOM *const com = Framework();
+        cIGZCOM *const com = GZCOM();
         Reset(entry.mTexture);
         com->GetClassObject(kTextureLightClass, cITextureLight::kIid, reinterpret_cast<void **>(&entry.mTexture));
         entry.mNode->SetLight(entry.mTexture);
@@ -478,8 +442,8 @@ void cLerpLightSet::AddLight(uint32_t group, const char *name, uint32_t kind, co
     ScaleInto(entry.mColor, color, scale);
     if (entry.mLight) StartLight(entry.mLight);
     TagNode(entry.mNode, this, group);
-    SetNodeName(entry.mNode, name);
-    RegistryAdd(NodeRegistry(), entry.mNode);
+    nGZSceneGraph::SetNodeTag(entry.mNode, name);
+    NodeRegistry()->AddNode(entry.mNode);
     mEntries.push_back(entry);
 }
 
@@ -499,7 +463,7 @@ void cLerpLightSet::AddDirectional(uint32_t group, const char *name, uint32_t ki
     switch (kind) {
     case kDirectional: {
         MakeNode(entry);
-        cIGZCOM *const com = Framework();
+        cIGZCOM *const com = GZCOM();
         Reset(entry.mLight);
         com->GetClassObject(kDirectionalLightClass, cIStandardLight::kIid, reinterpret_cast<void **>(&entry.mLight));
         entry.mNode->SetLight(entry.mLight);
@@ -507,24 +471,24 @@ void cLerpLightSet::AddDirectional(uint32_t group, const char *name, uint32_t ki
     }
     case kShadowDirectional: {
         MakeNode(entry);
-        void *const memory = ::operator new(0x80);
-        uint8_t *made = nullptr;
+        void *const memory = ::operator new(cHeightMapShadowLight::kSize);
+        cHeightMapShadowLight *made = nullptr;
         if (memory) {
-            made = NewLight(cHeightMapShadowLight_Constructor, memory, Counted(ShadeSource(Service(), true)), a7);
+            made = NewLight<cHeightMapShadowLight>(cHeightMapShadowLight_Constructor, memory, System()->GetLightingManager(), a7);
         }
-        Assign(entry.mLight, StandardFace(made));
+        Assign<cIStandardLight>(entry.mLight, made);
         entry.mNode->SetLight(entry.mLight);
         break;
     }
     case kShadowDirectionalB: {
         MakeNode(entry);
-        void *const memory = ::operator new(0xb0);
-        uint8_t *made = nullptr;
+        void *const memory = ::operator new(cHeightMapBinaryShadowLight::kSize);
+        cHeightMapBinaryShadowLight *made = nullptr;
         if (memory) {
-            made = NewLight(cHeightMapBinaryShadowLight_Constructor, memory, Counted(ShadeSource(Service(), true)),
+            made = NewLight<cHeightMapBinaryShadowLight>(cHeightMapBinaryShadowLight_Constructor, memory, System()->GetLightingManager(),
                              direction, a7, a8);
         }
-        entry.mNode->SetLight(NodeFace(made));
+        entry.mNode->SetLight(made);
         entry.mReusable = 0;
         break;
     }
@@ -539,9 +503,9 @@ void cLerpLightSet::AddDirectional(uint32_t group, const char *name, uint32_t ki
     for (int k = 0; k < 3; ++k) entry.mDirection[k] = direction[k];
     if (entry.mLight) StartLight(entry.mLight);
     TagNode(entry.mNode, this, group);
-    SetNodeDirection(entry.mNode, direction);
-    SetNodeName(entry.mNode, name);
-    RegistryAdd(NodeRegistry(), entry.mNode);
+    nGZSceneGraph::AimNode(entry.mNode, direction);
+    nGZSceneGraph::SetNodeTag(entry.mNode, name);
+    NodeRegistry()->AddNode(entry.mNode);
     mEntries.push_back(entry);
 }
 
@@ -573,7 +537,7 @@ void cLerpLightSet::AddExisting(uint32_t group, const char *name, cILightRefNode
         entry.mLight->SetFalloff(value);
     }
     TagNode(entry.mNode, this, group);
-    SetNodeName(entry.mNode, name);
+    nGZSceneGraph::SetNodeTag(entry.mNode, name);
     mEntries.push_back(entry);
 }
 
@@ -594,18 +558,18 @@ void cLerpLightSet::AddPoint(uint32_t group, const char *name, const RigidTransf
     RigidTransform3 inverse = *transform;
     inverse.Invert();
     MakeNode(entry);
-    void *const memory = ::operator new(0xa0);
-    uint8_t *made = nullptr;
+    void *const memory = ::operator new(cHalfspacePointLight::kSize);
+    cHalfspacePointLight *made = nullptr;
     if (memory) {
         // The plane's direction and point carried into the node's frame.
         Vec3 p = {position[0], position[1], position[2]};
         inverse.TransformPoint(&p);
         float d[3] = {direction[0], direction[1], direction[2]};
         inverse.RotateVector(d);
-        made = NewLight(cHalfspacePointLight_Constructor, memory, static_cast<const float *>(d),
+        made = NewLight<cHalfspacePointLight>(cHalfspacePointLight_Constructor, memory, static_cast<const float *>(d),
                          reinterpret_cast<const float *>(&p));
     }
-    Assign(entry.mLight, StandardFace(made));
+    Assign<cIStandardLight>(entry.mLight, made);
     // ORIGINAL-BUG: as in every creator, the new node is used without a null test (a director that fails to make one
     // faults here); AddLight's and AddDirectional's test after their switch only catches a kind they don't make.
     entry.mNode->SetLight(entry.mLight);
@@ -620,8 +584,8 @@ void cLerpLightSet::AddPoint(uint32_t group, const char *name, const RigidTransf
     }
     entry.mNode->SetTransform(reinterpret_cast<const nGZSceneGraph::cRigidTransform *>(transform));
     TagNode(entry.mNode, this, group);
-    SetNodeName(entry.mNode, name);
-    RegistryAdd(NodeRegistry(), entry.mNode);
+    nGZSceneGraph::SetNodeTag(entry.mNode, name);
+    NodeRegistry()->AddNode(entry.mNode);
     mEntries.push_back(entry);
 }
 
@@ -653,17 +617,14 @@ void __cdecl cLerpLightSet::BuildRenderGroupLights(const cLightSet *set, cLerpLi
         for (int k = 0; k < 3; ++k) ambient[k] = zero[k];
     }
 
-    // Seven directional lights (the header's mLights names the first four).
-    const auto *const lights = reinterpret_cast<const cSetLight *>(reinterpret_cast<const uint8_t *>(set) +
-                                                                   offsetof(cLightSet, mLights));
+    // Seven directional lights: the outdoor ones (0-3), then the indoor ones (4-6).
     cRZString name;
-    name.Construct();
     for (uint32_t i = 0; i < 7; ++i) {
         if (!((enabled >> i) & 1)) continue;
         cRZString *const printed = name.Sprintf("LM_Outdoor_Dir_%i", i);
-        reinterpret_cast<cIGZString *>(printed)->ToChar(); // the original's call, its result unused
+        printed->ToChar(); // the original's call, its result unused
         const uint32_t mask = indoor ? (i - 4 <= 2 ? sims : objects) : all;
-        const cSetLight &light = lights[i];
+        const cSetLight &light = set->mLights[i];
         const float direction[3] = {Negated(light.mDirection.x), Negated(light.mDirection.y), Negated(light.mDirection.z)};
         const float color[3] = {SubS(light.mColour.x, ambient[0]), SubS(light.mColour.y, ambient[1]),
                                 SubS(light.mColour.z, ambient[2])};
@@ -673,8 +634,7 @@ void __cdecl cLerpLightSet::BuildRenderGroupLights(const cLightSet *set, cLerpLi
             lerp->AddDirectional(mask, name.ToChar(), kDirectional, color, light.mIntensity, direction, 0.0f, 0.0f);
     }
     if ((enabled >> 9) & 1)
-        lerp->AddLight(all | surfaces, "LM_Environment", kEnvironment, &set->mVector174.x, 1.0f, 0.0f, 0.0f);
-    name.Destruct();
+        lerp->AddLight(all | surfaces, "LM_Environment", kEnvironment, &set->mEnvironment.x, 1.0f, 0.0f, 0.0f);
 }
 
 } // namespace nTSSG

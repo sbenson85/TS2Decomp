@@ -4,25 +4,25 @@
 #include "rz/cRZThread.h"
 
 #include <new>
+#include "ifaces/cIGZCallbackThread.h"
 
 cRZCallbackSystemService::cRZCallbackSystemService() : rz::cRZSystemService(kServiceId, kPriority), mCallbackThread(nullptr)
 {
-    auto *memory = static_cast<cRZCallbackThread *>(::operator new(cRZCallbackThread::kSize));
-    cRZCallbackThread *thread = memory ? memory->Construct() : nullptr;
+    cRZCallbackThread *thread = new cRZCallbackThread;
     mCallbackThread = thread;
-    thread->mOwnedByCaller = 1; // the service owns the thread's reference (the original's 0x4ea470, no null test)
-    VirtualCall<uint32_t(__thiscall *)(void *), kThreadSlotAddRef>(thread);
+    thread->SetOwnedByCaller(1); // the service owns the thread's reference (no null test)
+    As<ifaces::cIGZCallbackThread>(thread)->AddRef();
 }
 
 cRZCallbackSystemService::~cRZCallbackSystemService()
 {
     cRZCallbackThread *thread = mCallbackThread;
-    // The ownership byte (read as 0x4e9cc0 does, before any null test) says how the thread goes: set, it is released (slot
+    // The ownership byte (read before any null test) says how the thread goes: set, it is released (slot
     // 2); clear, a non-null thread is deleted through slot 8 with flags 1.
-    if (thread->mOwnedByCaller) {
-        VirtualCall<uint32_t(__thiscall *)(void *), kThreadSlotRelease>(thread);
+    if (thread->IsOwnedByCaller()) {
+        As<ifaces::cIGZCallbackThread>(thread)->Release();
     } else if (thread) {
-        VirtualCall<void *(__thiscall *)(void *, uint32_t), kThreadSlotDelete>(thread, 1);
+        As<ifaces::cIGZCallbackThread>(thread)->DeletingDestruct(1);
     }
     mCallbackThread = nullptr;
 }

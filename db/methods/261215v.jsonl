@@ -1,0 +1,19 @@
+{"iface": "cITSPatternEntryBase", "slot": 12, "name": "GetStringSetKey", "ret": "void*", "params": [{"type": "void*", "name": "out"}], "source": "lane 261215v: 0xb7a6f0: key +0x68 by value", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 13, "name": "GetPatternKind", "ret": "u32", "params": [], "source": "lane 261215v: +0x08: 1 floor, 2 wall, 3 roof, 4 fence, 5 canh, 6 terrain paint", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 14, "name": "GetName", "ret": "char*", "params": [], "source": "lane 261215v: +0x0c", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 15, "name": "GetDescription", "ret": "char*", "params": [], "source": "lane 261215v: +0x24", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 16, "name": "GetNicenessMultiplier", "ret": "f32", "params": [], "source": "lane 261215v: 0xca2a30: +0x50", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 17, "name": "GetCrapScore", "ret": "f32", "params": [], "source": "lane 261215v: +0x54", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 18, "name": "GetGuid", "ret": "u32", "params": [], "source": "lane 261215v: +0x3c", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 19, "name": "GetVersion", "ret": "u32", "params": [], "source": "lane 261215v: +0x40", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 20, "name": "GetDeprecated", "ret": "u32", "params": [], "source": "lane 261215v: +0x48", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 21, "name": "GetShowInCatalog", "ret": "u32", "params": [], "source": "lane 261215v: +0x4c", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 22, "name": "GetCost", "ret": "u32", "params": [], "source": "lane 261215v: +0x44", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 23, "name": "SaveToPropertySet", "ret": "void", "params": [{"type": "void*", "name": "set"}], "source": "lane 261215v: 0xca1bc0", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 24, "name": "LoadFromPropertySet", "ret": "void", "params": [{"type": "void*", "name": "set"}, {"type": "void*", "name": "segment"}], "source": "lane 261215v: 0xca3a60", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 26, "name": "CopyFrom", "ret": "void", "params": [{"type": "void*", "name": "other"}], "source": "lane 261215v: 0xca0f60", "lane": "261215v"}
+{"iface": "cITSPatternEntryBase", "slot": 27, "name": "SetStringSetKey", "ret": "bool", "params": [{"type": "void*", "name": "key"}], "source": "lane 261215v: 0xb81a20", "lane": "261215v"}
+{"iface": "cITSTerrainPaintEntry", "slot": 3, "name": "GetPatternEntry", "ret": "void*", "params": [], "source": "lane 261215v: 0x2b6ed0: the +0 face", "lane": "261215v"}
+{"iface": "cITSTerrainPaintEntry", "slot": 4, "name": "GetTextureName", "ret": "char*", "params": [], "source": "lane 261215v: +0x7c", "lane": "261215v"}
+{"iface": "cITSTerrainPaintEntry", "slot": 5, "name": "GetSoundSuffix", "ret": "char*", "params": [], "source": "lane 261215v: +0x94", "lane": "261215v"}
+{"iface": "cITSTerrainPaintEntry", "slot": 6, "name": "GetBrushWidth", "ret": "u32", "params": [], "source": "lane 261215v: +0xac", "lane": "261215v"}

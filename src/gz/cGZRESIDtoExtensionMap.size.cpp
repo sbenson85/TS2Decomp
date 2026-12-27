@@ -67,8 +67,8 @@ bool cGZRESIDtoExtensionMap::GetTypeForExtension(const cIGZString &extension, ui
 
 bool cGZRESIDtoExtensionMap::GetExtensionForType(const uint32_t &type, cIGZString *extension)
 {
-    const auto found = mMap.find(type); // the first entry of that type
-    if (found == mMap.end()) return false;
+    const auto found = mMap.lower_bound(type); // the first entry of that type (multimap::find may return any of them)
+    if (found == mMap.end() || found->first != type) return false;
     extension->FromChar(found->second.s.mString.c_str());
     return true;
 }
@@ -82,6 +82,10 @@ void cGZRESIDtoExtensionMap::CopyFrom(const cIGZPersistRESIDtoExtensionMap &othe
 {
     // The original reads the other map's tree directly: `other` must be a cGZRESIDtoExtensionMap.
     const auto &source = static_cast<const cGZRESIDtoExtensionMap &>(other);
+    // Copying a map into itself leaves it as it is. The original (0x99faa0) clears first and then copies the now empty
+    // map, so a self-copy empties it; its only caller (cGZDBSegmentDirectoryFiles::CopyExtensionMap) copies into a new
+    // map, so that case never arises in game.
+    if (&source == this) return;
     Clear();
     for (const auto &entry : source.mMap) AddExtension(entry.first, *entry.second.s.AsInterface());
 }

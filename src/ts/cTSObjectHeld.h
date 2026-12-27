@@ -3,6 +3,7 @@
 // call shapes, and holders for the counted references a slot's frame owns.
 #include "game/game.h"
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/cGZAllocatorService.h"
 #include "rz/cRZString.h"
 #include "ts/cTSString.h"
@@ -25,12 +26,6 @@ using OneArgRet32 = uint32_t(__thiscall *)(void *, uint32_t);
 using OneArgVoid = void(__thiscall *)(void *, uint32_t);
 using PairsFn = void(__thiscall *)(void *, int16_t *, uint32_t, uint32_t);
 
-// Drops one counted reference (slot 2).
-inline void ReleaseRef(void *object)
-{
-    VirtualCall<NoArgRet32, 2>(object);
-}
-
 // A reference the frame holds (the original's local holder): released when the frame ends, normally or by an exception.
 class HeldRef {
 public:
@@ -39,7 +34,7 @@ public:
     HeldRef &operator=(const HeldRef &) = delete;
     ~HeldRef()
     {
-        if (mObject) ReleaseRef(mObject);
+        if (mObject) As<cIGZUnknown>(mObject)->Release();
     }
     void *Get() const { return mObject; }
     // Takes over a reference the caller already holds (no AddRef, and the previous object is not released).
@@ -49,7 +44,7 @@ public:
     {
         if (void *const old = mObject) {
             mObject = nullptr;
-            ReleaseRef(old);
+            As<cIGZUnknown>(old)->Release();
         }
         return &mObject;
     }
@@ -75,14 +70,9 @@ public:
     {
         if (void *const object = mObject) {
             mObject = nullptr;
-            ReleaseBase(object);
+            const int32_t *const vbtable = At<int32_t *>(object, 4);
+            As<cIGZUnknown>(reinterpret_cast<uint8_t *>(object) + 4 + vbtable[1])->Release();
         }
-    }
-
-    static void ReleaseBase(void *object)
-    {
-        const int32_t *const vbtable = At<int32_t *>(object, 4);
-        ReleaseRef(reinterpret_cast<uint8_t *>(object) + 4 + vbtable[1]);
     }
 
 private:
@@ -147,7 +137,7 @@ struct HeldRefList {
     {
         if (!mFirst) return;
         for (void **p = mFirst; p != mLast; ++p)
-            if (*p) ReleaseRef(*p);
+            if (*p) As<cIGZUnknown>(*p)->Release();
         FreeThroughAllocatorService(mFirst, 0);
         mFirst = mLast = mEnd = nullptr;
     }

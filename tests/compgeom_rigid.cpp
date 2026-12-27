@@ -94,8 +94,8 @@ void TwoNaNs(float *f, unsigned n, std::mt19937 &rng)
 
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
-    f.mUnknown0 = rng() % 8 ? (rng() & 0x1f) : rng();
-    if (rng() % 2) f.mUnknown0 &= ~0x18u; // half the frames keep the axes
+    f.mFlags = rng() % 8 ? (rng() & 0x1f) : rng();
+    if (rng() % 2) f.mFlags &= ~0x18u; // half the frames keep the axes
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     if (rng() % 3 == 0) {
         const float c = Num(rng), s = Num(rng), k = rng() % 2 ? 1.0f : Num(rng);
@@ -432,6 +432,30 @@ DIFF_TEST(CompGeomRigid_PlaneAndExtend, 0x19ca50)
                       fn(reinterpret_cast<BoundBox *>(b.f), reinterpret_cast<const Vec3 *>(&b.f[at]));
                       return uint64_t(1);
                   });
+}
+
+// Lane 261223zzf: BoundBox::SetAround 0x19d5f0 (the box at +0 made from a centre at +8 and the half extents at +12, or, in an
+// eighth of the cases, from its own min or max side as the centre: that side is re-read after the min side is stored).
+// Narrowing: at most one NaN a case. Which of two meeting NaNs' payloads a sum keeps is the compiler's operand order; the
+// boxes are built from a skeleton's extents and no caller reads a payload.
+DIFF_TEST(CompGeomRigid_SetAround, 0x19d5f0)
+{
+    std::mt19937 rng(0x19d5);
+    using Fn = void(__thiscall *)(BoundBox *, const Vec3 *, const Vec3 *);
+    Run<Fn>(ctx, "BoundBoxSetAround", 0x19d5f0, rng,
+            [](Buf &b, std::mt19937 &rng) {
+                Fill(b, rng);
+                gNaNBudget = int(rng() % 2);
+                for (unsigned i = 0; i < 6; ++i) b.f[i] = Num(rng);
+                for (unsigned i = 8; i < 11; ++i) b.f[i] = Num(rng);
+                for (unsigned i = 12; i < 15; ++i) b.f[i] = Num(rng);
+                b.f[47] = rng() % 8 == 0 ? float(3 * (rng() % 2)) : 8.0f; // where the centre is
+            },
+            [](Fn fn, Buf &b) {
+                const auto *const centre = reinterpret_cast<const Vec3 *>(&b.f[unsigned(b.f[47])]);
+                fn(reinterpret_cast<BoundBox *>(b.f), centre, reinterpret_cast<const Vec3 *>(&b.f[12]));
+                return uint64_t(1);
+            });
 }
 
 // Lane VS: RigidNearlyEqual 0xae79e0 (the transforms at +0 and +8). Most cases put the second transform near the first:

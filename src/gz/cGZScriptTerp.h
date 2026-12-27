@@ -92,6 +92,7 @@ template <class T> inline void cGZArray<T>::PushBack(const T &value)
     mCapacity = block + count;
 }
 
+// The range is dropped as plain values: nothing in it is released (ClearAttributes releases the values first).
 template <class T> inline void cGZArray<T>::Erase(T *first, T *last)
 {
     T *out = first;
@@ -262,10 +263,10 @@ public:
     int32_t mState = kIdle;                                  // +0x24
     const char *mText = nullptr;                             // +0x28 the text of the run
     const char *mCursor = nullptr;                           // +0x2c
-    // +0x30 and +0x34: left as the memory had them by the constructor (as the original's, 0x85a202), set by BeginRun
-    // and BeginTag before any read.
-    bool mTagOpen;                                           // +0x30
-    uint32_t mTagId;                                         // +0x34
+    // +0x30 and +0x34: set by BeginRun and BeginTag before any read. The original's constructor (0x85a202) leaves them
+    // as the memory had them; ours starts them empty.
+    bool mTagOpen = false;                                   // +0x30
+    uint32_t mTagId = 0;                                     // +0x34
     bool mAttrPending = false;                               // +0x38
     uint32_t mAttrId = 0;                                    // +0x3c
     cIGZUnknown *mAttrValue = nullptr;                       // +0x40 counted

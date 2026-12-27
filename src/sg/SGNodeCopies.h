@@ -16,11 +16,13 @@
 #include "sg/cCompositionTreeNode.h"
 #include "sg/cTransformNode.h"
 
-namespace nGZSceneGraph::node_copies {
+namespace nGZSceneGraph {
 
 // Hook adapters: thiscall-compatible (the memory in ecx), each returns the memory with our class built in it
 // (default-initialised: every member our constructors set, as the game's).
-cCompositionTreeNode *__fastcall ConstructCompositionTreeNode(void *memory, void *);
-cTransformNode *__fastcall ConstructTransformNode(void *memory, void *);
+struct SGNodeCopiesAdapters {
+    static cCompositionTreeNode *__fastcall ConstructCompositionTreeNode(void *memory, void *);
+    static cTransformNode *__fastcall ConstructTransformNode(void *memory, void *);
+};
 
-} // namespace nGZSceneGraph::node_copies
+} // namespace nGZSceneGraph

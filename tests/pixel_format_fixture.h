@@ -52,13 +52,13 @@ inline void EnsureStatics(const difftest::Context &ctx)
 }
 
 // The original's table, read from the mapped image (relocated pointers).
-inline std::vector<nGZGraphic4::cPixelFormat *> OriginalTable(const difftest::Context &ctx)
+inline std::vector<nGZGraphic4::cIPixelFormat *> OriginalTable(const difftest::Context &ctx)
 {
-    std::vector<nGZGraphic4::cPixelFormat *> v(nGZGraphic4::kFormatCount);
+    std::vector<nGZGraphic4::cIPixelFormat *> v(nGZGraphic4::kFormatCount);
     std::memcpy(v.data(), ctx.image.At(kOriginalTable), sizeof(void *) * nGZGraphic4::kFormatCount);
     return v;
 }
 
-inline nGZGraphic4::cPixelFormat *OriginalUnknown(const difftest::Context &ctx) { return ctx.image.At<nGZGraphic4::cPixelFormat>(kOriginalUnknown); }
+inline nGZGraphic4::cIPixelFormat *OriginalUnknown(const difftest::Context &ctx) { return ctx.image.At<nGZGraphic4::cIPixelFormat>(kOriginalUnknown); }
 
 } // namespace pftest

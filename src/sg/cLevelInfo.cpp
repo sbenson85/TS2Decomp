@@ -144,7 +144,7 @@ cPersistTypeInfo cLevelInfo::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cLevelInfo");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -165,7 +165,7 @@ void cLevelInfo::Write(ifaces::cIGZPersistWriter *writer)
     writer->SetVoid(mPixels.mData, mPixels.mSize);
 }
 
-uint32_t cLevelInfo::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cLevelInfo::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 const void *cLevelInfo::GetRecord18() { return "_lifo"; }
 const void *cLevelInfo::GetRecord19() { return "6li"; }

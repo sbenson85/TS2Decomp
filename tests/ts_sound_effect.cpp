@@ -13,6 +13,7 @@
 // (its +4 thunk), 0xc05410 (slot 2), 0xc05580 (slot 3), 0xc051a0 (slot 5), 0xc052d0 (slot 6); the shared slots through each
 // side's vtable.
 #include "ts_effects_collection.h"
+#include "rz/ServiceGetters.h"
 
 #include "free_recorder.h"
 #include "shape.h"
@@ -140,9 +141,9 @@ void RandomDescription(cTSSoundDescription &d, std::mt19937 &r)
         default: return std::bit_cast<float>(0x7fc00000u | (r() & 0x3fffffu));
         }
     };
-    d.mFloat8 = value(true);
-    d.mFloatC = value(true);
-    d.mFloat10 = value(false);
+    d.mRepeatPeriod = value(true);
+    d.mDuration = value(true);
+    d.mVolume = value(false);
 }
 
 } // namespace
@@ -176,7 +177,7 @@ DIFF_TEST(SoundEffect_Slots, 0xc05670)
         for (int mode = 0; mode < 2; ++mode) {
             EffectsWorld w;
             Overrides overrides;
-            shape::CodePatch probe(0x9c5b7e, reinterpret_cast<const void *>(&StandProbe));
+            shape::StandIn probe(0x9c5b7e, &GetCachedSoundProbe, &StandProbe);
             gService = &w.owners[1];
             gEv.clear();
             Blob &b = blobs[mode];

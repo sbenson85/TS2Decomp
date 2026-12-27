@@ -11,10 +11,24 @@
 #include <cstddef>
 #include <optional>
 
+// 0xa44b50's hook target: our constructor's code (declared in cGeometryBuilder.h).
+#pragma comment(linker, "/alternatename:_cGeometryBuilder_BasePartConstructor=??0cGeometryBuilder@nGZSceneGraph@@QAE@XZ")
+
 namespace nGZSceneGraph {
 
 static_assert(offsetof(cGeometryBuilder, mRefCount) == 0x08, "cGeometryBuilder count");
 static_assert(offsetof(cGeometryBuilder, mListener) == 0x10, "cGeometryBuilder listener");
+
+// 0xa44b50: the behaviour template's part (0xa44b10: its vtables, the count 0), then cGeometryBuilder's vtables (the
+// virtual base's through the vbptr the derived class set) and the vtordisp, both the compiler's; no listener. The
+// most-derived flag (ret 4) only says whether the vbptr is set here: every game caller sets it and passes 0 (the original
+// has no flag test left; nothing builds a cGeometryBuilder alone).
+cGeometryBuilder::cGeometryBuilder() = default;
+
+// 0xa44bd0: the vtables back to cGeometryBuilder's, then the template's part (0xa44ba0: its vtables). Nothing to release
+// (the listener is uncounted); every store is dead to the callers (derived destructors' tail jumps, the deleting
+// destructor 0xa44c20).
+cGeometryBuilder::~cGeometryBuilder() = default;
 
 namespace {
 std::optional<nGZEvent::cEventAttributeMap> gBuilderRegistry;
@@ -95,7 +109,7 @@ cPersistTypeInfo cGeometryBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cGeometryBuilder");
-    info.mWord4 = 0;
+    info.mTypeId = 0;
     info.mVersion = kVersion;
     return info;
 }
@@ -116,7 +130,7 @@ void cGeometryBuilder::NotifyListeners(uint32_t type, uint32_t arg1, void *data)
 {
     if (mListener) {
         cIGeometryBuilder *const source = this;
-        mListener->OnEvent(type, arg1, data, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(source)));
+        mListener->OnEvent(type, arg1, data, source);
     }
     cGeometryBuilderBehavior::NotifyListeners(type, arg1, data);
 }
@@ -129,6 +143,11 @@ nGZEvent::cIAbstractBehaviorType *cGeometryBuilder::SetListener(nGZEvent::cIAbst
 }
 
 // ---- the hook adapters ----
+
+void __fastcall cGeometryBuilderAdapters::Destruct(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGeometryBuilder::~cGeometryBuilder();
+}
 
 bool __fastcall cGeometryBuilderAdapters::QueryInterface(void *face, void *, uint32_t iid, void **out)
 {
@@ -145,7 +164,7 @@ void __fastcall cGeometryBuilderAdapters::Write(void *face, void *, ifaces::cIGZ
     [[msvc::forceinline_calls]] FromFace(face, kPersistOffset)->cGeometryBuilder::Write(writer);
 }
 
-void __fastcall cGeometryBuilderAdapters::OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void __fastcall cGeometryBuilderAdapters::OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     [[msvc::forceinline_calls]] FromFace(face, kBehaviorOffset)->cGeometryBuilderBehavior::OnEvent(type, arg1, data, arg3);
 }

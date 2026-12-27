@@ -5,6 +5,7 @@
 // the calls, their arguments and the bytes that changed must match. Return values are compared in full (eax)
 // where the original's eax is defined, and only in the low byte or word where the original returns a byte or word.
 #include "difftest.h"
+#include "ts_person_ours.h"
 #include "ts/cTSPerson.h"
 
 #include <cstring>
@@ -18,6 +19,7 @@ using NoArgRet16 = uint16_t(__thiscall *)(void *);
 using NoArgRet32 = uint32_t(__thiscall *)(void *);
 using NoArgPtr = void *(__thiscall *)(void *);
 using NoArgVoid = void(__thiscall *)(void *);
+using OneArgRet8 = uint8_t(__thiscall *)(void *, uint32_t);
 using OneArgRet32 = uint32_t(__thiscall *)(void *, uint32_t);
 using OneArgVoid = void(__thiscall *)(void *, uint32_t);
 using TwoArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
@@ -201,7 +203,7 @@ DIFF_TEST(TSPerson_vf10, 0x51aa40)
         uint32_t unused = r();
         Compare(ctx, "vf10", seed, true,
                 [&](World &w) { return orig(w.data + kSub, index, unused); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf10(index, unused); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetPersonData(index, unused); });
     }
 }
 
@@ -211,7 +213,7 @@ DIFF_TEST(TSPerson_vf30, 0x51c210)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf30", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf30(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->PicksBestOnly(); });
     }
 }
 
@@ -221,7 +223,7 @@ DIFF_TEST(TSPerson_vf32, 0x51c160)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf32", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf32(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetUnidentified492Bit1(); });
     }
 }
 
@@ -231,7 +233,7 @@ DIFF_TEST(TSPerson_vf33, 0x51c0a0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf33", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf33(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetUnidentified3EABit0(); });
     }
 }
 
@@ -241,7 +243,7 @@ DIFF_TEST(TSPerson_vf34, 0x51c080)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf34", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf34(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetUnidentified3EABit1(); });
     }
 }
 
@@ -251,7 +253,7 @@ DIFF_TEST(TSPerson_vf50, 0x5196e0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf50", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf50(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->RequiresMinimumScore(); });
     }
 }
 
@@ -261,7 +263,7 @@ DIFF_TEST(TSPerson_vf126, 0x512e40)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf126", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf126(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetPendingCount(); });
     }
 }
 
@@ -271,7 +273,7 @@ DIFF_TEST(TSPerson_vf139, 0x519790)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf139", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf139(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetUnidentified2EC(); });
     }
 }
 
@@ -283,30 +285,38 @@ DIFF_TEST(TSPerson_vf148, 0x519c30)
         Compare(ctx, "vf148", seed, true,
                 [&](World &w) { return Addr(orig(w.data + kSub)) - Addr(w.data); },
                 [&](World &w) {
-                    return Addr(reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf148()) - Addr(w.data);
+                    return Addr(reinterpret_cast<OurFace *>(w.data + kSub)->GetUnidentified5F4()) - Addr(w.data);
                 });
     }
 }
 
 DIFF_TEST(TSPerson_vf57, 0x519d80)
 {
-    auto orig = ctx.Original<NoArgRet32>(0x519d80);
+    // Narrowing: slot 10 (GetPersonData, 0x51aa40) only defines ax (uint16_t); compare uint16_t, not undefined upper eax.
+    auto orig = ctx.Original<NoArgRet16>(0x519d80);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf57", seed, true,
                 [&](World &w) { return orig(w.data + kSub); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf57(); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->GetSimRow(); });
     }
 }
 
 DIFF_TEST(TSPerson_vf58, 0x520a50)
 {
-    auto orig = ctx.Original<OneArgRet32>(0x520a50);
+    // Narrowing: slot 11 (SetPersonData, 0x520a70) returns void; 0x520a50 tail-jumps to it, so eax is undefined.
+    auto orig = ctx.Original<OneArgVoid>(0x520a50);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         std::mt19937 r(seed * 2654435761u + 2);
         uint32_t a = PickWord(r);
-        Compare(ctx, "vf58", seed, true,
-                [&](World &w) { return orig(w.data + kSub, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf58(a); });
+        Compare(ctx, "vf58", seed, false,
+                [&](World &w) {
+                    orig(w.data + kSub, a);
+                    return uint64_t(0);
+                },
+                [&](World &w) {
+                    reinterpret_cast<OurFace *>(w.data + kSub)->SetNeighborId(a);
+                    return uint64_t(0);
+                });
     }
 }
 
@@ -322,7 +332,7 @@ DIFF_TEST(TSPerson_vf121, 0x520a60)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf121(w16);
+                    reinterpret_cast<OurFace *>(w.data + kSub)->SetUnidentified5B6(w16);
                     return uint64_t(0);
                 });
     }
@@ -330,13 +340,15 @@ DIFF_TEST(TSPerson_vf121, 0x520a60)
 
 DIFF_TEST(TSPerson_vf124, 0x512c00)
 {
-    auto orig = ctx.Original<OneArgRet32>(0x512c00);
+    // Narrowing: slots 123 (CancelInteraction, 0x51fa30) and 125 (CanCancelInteraction, 0x512a30) return uint8_t (al only);
+    // compare al, not undefined upper 24 bits of eax.
+    auto orig = ctx.Original<OneArgRet8>(0x512c00);
     for (uint32_t seed = 0; seed < 300; ++seed) {
         std::mt19937 r(seed * 2654435761u + 4);
         uint32_t a = PickWord(r);
         Compare(ctx, "vf124", seed, true,
                 [&](World &w) { return orig(w.data + kSub, a); },
-                [&](World &w) { return reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf124(a); });
+                [&](World &w) { return reinterpret_cast<OurFace *>(w.data + kSub)->TryCancelInteraction(a); });
     }
 }
 
@@ -350,7 +362,7 @@ DIFF_TEST(TSPerson_vf159, 0x51e840)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf159();
+                    reinterpret_cast<OurFace *>(w.data + kSub)->DecrementCooldownCounter();
                     return uint64_t(0);
                 });
     }
@@ -368,7 +380,7 @@ DIFF_TEST(TSPerson_vf169, 0x512d50)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSPersonITS *>(w.data + kSub)->vf169(unused);
+                    reinterpret_cast<OurFace *>(w.data + kSub)->ClearExtraWords(unused);
                     return uint64_t(0);
                 });
     }

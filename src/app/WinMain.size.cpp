@@ -1,75 +1,80 @@
 #include "app/WinMain.h"
 
 #include "app/ReportWrite.h"
-#include "game/game.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
 #include "gz/Framework.h"
+#include "gz/FrameworkShape.h"
 #include "gz/FrameworkStartup.h"
+#include "gz/cCanvasW32.h"
+#include "rz/RZFrameworkHelpers.h"
 #include "rz/RZTextConvert.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cRZString.h"
 
 #define NOMINMAX
 #include <windows.h>
+#include "ifaces/cGZFramework.h"
+#include "ifaces/cIGZSystemService.h"
 
 namespace winmain {
 namespace {
 
 // The game's import table: the original calls these through its IAT slots, so does this code.
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-constexpr uint32_t kIatGetModuleFileNameW = 0xd9a328;
-constexpr uint32_t kIatSteamInit = 0xd9a70c;
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114;
-constexpr uint32_t kIatLoadLibraryA = 0xd9a128;
-constexpr uint32_t kIatGetProcAddress = 0xd9a124;
-constexpr uint32_t kIatMessageBoxA = 0xd9a568;
-constexpr uint32_t kIatGetCurrentProcess = 0xd9a1b8;
-constexpr uint32_t kIatTerminateProcess = 0xd9a1c0;
+constexpr IatSlot kIatGetModuleFileNameW = &ts2_rva_d9a328;
+constexpr IatSlot kIatSteamInit = &ts2_rva_d9a70c;
+constexpr IatSlot kIatGetModuleHandleA = &ts2_rva_d9a114;
+constexpr IatSlot kIatLoadLibraryA = &ts2_rva_d9a128;
+constexpr IatSlot kIatGetProcAddress = &ts2_rva_d9a124;
+constexpr IatSlot kIatMessageBoxA = &ts2_rva_d9a568;
+constexpr IatSlot kIatGetCurrentProcess = &ts2_rva_d9a1b8;
+constexpr IatSlot kIatTerminateProcess = &ts2_rva_d9a1c0;
 
-constexpr uint32_t kSteamInterfaces = 0xe985a8; // "SteamUtils010\0STEAMAPPS_INTERFACE_VERSION008\0..."
-constexpr uint32_t kImmName = 0xe98904;         // "imm32"
-constexpr uint32_t kImmFunction = 0xe9890c;     // "ImmDisableTextFrameService"
-constexpr uint32_t kZeroWidthSpace = 0xda51b4;  // U+200B in UTF-8
+constexpr char kSteamInterfaces[] =
+    "SteamUtils010\0"
+    "SteamNetworkingUtils004\0"
+    "STEAMAPPS_INTERFACE_VERSION008\0"
+    "SteamController008\0"
+    "SteamFriends017\0"
+    "SteamMatchGameSearch001\0"
+    "STEAMHTMLSURFACE_INTERFACE_VERSION_005\0"
+    "STEAMHTTP_INTERFACE_VERSION003\0"
+    "SteamInput006\0"
+    "STEAMINVENTORY_INTERFACE_V003\0"
+    "SteamMatchMakingServers002\0"
+    "SteamMatchMaking009\0"
+    "STEAMMUSICREMOTE_INTERFACE_VERSION001\0"
+    "STEAMMUSIC_INTERFACE_VERSION001\0"
+    "SteamNetworkingMessages002\0"
+    "SteamNetworkingSockets012\0"
+    "SteamNetworking006\0"
+    "STEAMPARENTALSETTINGS_INTERFACE_VERSION001\0"
+    "SteamParties002\0"
+    "STEAMREMOTEPLAY_INTERFACE_VERSION002\0"
+    "STEAMREMOTESTORAGE_INTERFACE_VERSION016\0"
+    "STEAMSCREENSHOTS_INTERFACE_VERSION003\0"
+    "STEAMUGC_INTERFACE_VERSION020\0"
+    "STEAMUSERSTATS_INTERFACE_VERSION012\0"
+    "SteamUser023\0"
+    "STEAMVIDEO_INTERFACE_V007\0";
+constexpr char kImmName[] = "imm32";
+constexpr char kImmFunction[] = "ImmDisableTextFrameService";
+constexpr char kZeroWidthSpace[] = "\xe2\x80\x8b"; // U+200B in UTF-8
 
-// Game strings (cRZString statics built before WinMain runs).
-constexpr uint32_t kMessageCaption = 0x10fda54;
-constexpr uint32_t kErrorFormat = 0x10fda74;
-constexpr uint32_t kMessageCode1 = 0x10fda94;
-constexpr uint32_t kMessageCode2 = 0x10fdab4;
-constexpr uint32_t kMessageCode0 = 0x10fdad4;
-constexpr uint32_t kMessageOther = 0x10fdaf4;
-constexpr uint32_t kGlobalAppForMessageHook = 0x10fdfe8;
+inline const cRZString &MessageCaption() { return ts2_rva_10fda54; }
+inline const cRZString &ErrorFormat() { return ts2_rva_10fda74; }
+inline const cRZString &MessageCode1() { return ts2_rva_10fda94; }
+inline const cRZString &MessageCode2() { return ts2_rva_10fdab4; }
+inline const cRZString &MessageCode0() { return ts2_rva_10fdad4; }
+inline const cRZString &MessageOther() { return ts2_rva_10fdaf4; }
 
-using Unknown = uint32_t(__thiscall *)(void *);
-
-const char *ToChar(uint32_t stringRva)
-{
-    return GameAddress<cRZString>(stringRva)->ToChar();
-}
-
-// A cRZString local, built and torn down as the original's stack objects are.
-class Str {
-public:
-    explicit Str(const char *text) { S().Construct(text); }
-    Str() { S().Construct(); }
-    ~Str() { S().Destruct(); }
-    Str(const Str &) = delete;
-    Str &operator=(const Str &) = delete;
-    cRZString &S() { return *reinterpret_cast<cRZString *>(mRaw); }
-
-private:
-    alignas(cRZString) unsigned char mRaw[sizeof(cRZString)];
-};
 
 // Releases the cIGZApp face RunFramework holds, on every way out.
 struct FaceRelease {
     void *mFace = nullptr;
     ~FaceRelease()
     {
-        if (mFace) VirtualCall<Unknown, 2>(mFace);
+        if (mFace) As<ifaces::cIGZSystemService>(mFace)->Release();
     }
 };
 
@@ -89,7 +94,7 @@ void CutAll(cRZString &text, const cRZString &separator)
 
 uint32_t __cdecl GetModuleDirectoryW(wchar_t *buffer, uint32_t size)
 {
-    uint32_t length = Import<DWORD(__stdcall *)(HMODULE, wchar_t *, DWORD)>(kIatGetModuleFileNameW)(nullptr, buffer, size);
+    uint32_t length = ImportSlot<DWORD(__stdcall *)(HMODULE, wchar_t *, DWORD), kIatGetModuleFileNameW>()(nullptr, buffer, size);
     if (length == 0 || length >= size) {
         buffer[0] = 0;
         return 0;
@@ -107,7 +112,7 @@ uint32_t __cdecl GetModuleDirectoryW(wchar_t *buffer, uint32_t size)
 
 uint32_t __cdecl SteamInit()
 {
-    int32_t result = Import<int32_t(__cdecl *)(const char *, void *)>(kIatSteamInit)(GameAddress<const char>(kSteamInterfaces), nullptr);
+    int32_t result = ImportSlot<int32_t(__cdecl *)(const char *, void *), kIatSteamInit>()(kSteamInterfaces, nullptr);
     // neg eax; sbb al, al; inc al: only al is rewritten, the rest of eax is the negated result.
     return (0u - static_cast<uint32_t>(result) & ~0xFFu) | (result == 0 ? 1u : 0u);
 }
@@ -116,13 +121,12 @@ uint32_t __cdecl SteamInit()
 
 uint32_t __cdecl DisableImeTextFrameService()
 {
-    const char *name = GameAddress<const char>(kImmName);
-    HMODULE module = Import<HMODULE(__stdcall *)(const char *)>(kIatGetModuleHandleA)(name);
+    HMODULE module = ImportSlot<HMODULE(__stdcall *)(const char *), kIatGetModuleHandleA>()(kImmName);
     if (!module) {
-        module = Import<HMODULE(__stdcall *)(const char *)>(kIatLoadLibraryA)(name);
+        module = ImportSlot<HMODULE(__stdcall *)(const char *), kIatLoadLibraryA>()(kImmName);
         if (!module) return 0;
     }
-    auto function = Import<void *(__stdcall *)(HMODULE, const char *)>(kIatGetProcAddress)(module, GameAddress<const char>(kImmFunction));
+    auto function = ImportSlot<void *(__stdcall *)(HMODULE, const char *), kIatGetProcAddress>()(module, kImmFunction);
     if (!function) return 0;
     return reinterpret_cast<uint32_t(__stdcall *)(int32_t)>(function)(-1);
 }
@@ -131,35 +135,34 @@ uint32_t __cdecl DisableImeTextFrameService()
 
 uint32_t __cdecl SetGlobalApp(void *app)
 {
-    *GameAddress<void *>(cGZFramework::kGlobalApp) = app;
-    return VirtualCall<Unknown, 1>(app);
+    GlobalApplication() = static_cast<cIGZApp *>(app);
+    return As<ifaces::cIGZSystemService>(app)->AddRef();
 }
 
 uint32_t __cdecl SetGlobalFramework(void *framework)
 {
-    ts2_rva_10c937c = framework;
-    ts2_rva_10c9378 = framework;
-    VirtualCall<Unknown, 1>(framework);
-    void *again = ts2_rva_10c937c;
-    return VirtualCall<Unknown, 1>(again);
+    GlobalFrameworkFace() = framework;
+    GlobalFrameworkSecondRef() = framework;
+    As<ifaces::cGZFramework>(framework)->AddRef();
+    void *again = GlobalFrameworkSecondRef();
+    return As<ifaces::cGZFramework>(again)->AddRef();
 }
 
 // ---- 0x1bbb09 ----
 
-uint8_t __fastcall ExceptionHandlingEnabled(const void *self, void *)
+uint8_t __fastcall WinMainAdapters::ExceptionHandlingEnabled(const appbase::ExceptionReporterObject *self, void *)
 {
-    return *(static_cast<const uint8_t *>(self) + 0x19b);
+    return self->mEnabled;
 }
 
 // ---- 0xc2ccb6 ----
 
-RZAutoRef *__fastcall AcquireWindowOwner(RZAutoRef *holder, void *)
+RZAutoRef *__fastcall WinMainAdapters::AcquireWindowOwner(RZAutoRef *holder, void *)
 {
     holder->mObject = nullptr;
-    void *service = GetServiceObject();
+    cIGZFrameWork *service = RZFramework();
     if (service) {
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<Query, 5>(service, 0xfb6372ee, 0xbb6377fa, &holder->mObject);
+        service->GetSystemService(0xfb6372ee, 0xbb6377fa, &holder->mObject);
     }
     return holder;
 }
@@ -173,28 +176,28 @@ namespace {
 // answer.
 int ShowMessageBox(const char *text, const char *caption, UINT flags)
 {
-    Str message(text);
-    Str title(caption);
+    cRZString message(text);
+    cRZString title(caption);
 
     // The separator is a function-local static in each original (ShowFatalMessage: guard 0x10fe01c, cRZString at
     // 0x10fdffc; AskYesNo: guard 0x10fe040, cRZString at 0x10fe020; both destroyed at exit, both the same text); here
     // one is built on first use and left alone.
     static cRZString *const separator = [] {
         auto *s = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-        s->Construct(GameAddress<const char>(kZeroWidthSpace));
+        s->Construct(kZeroWidthSpace);
         return s;
     }();
 
-    CutAll(message.S(), *separator);
-    CutAll(title.S(), *separator);
-    RZText::ConvertStringToString(*message.S().AsInterface(), *message.S().AsInterface(), -1);
-    RZText::ConvertStringToString(*title.S().AsInterface(), *title.S().AsInterface(), -1);
+    CutAll(message, *separator);
+    CutAll(title, *separator);
+    RZText::ConvertStringToString(*message.AsInterface(), *message.AsInterface(), -1);
+    RZText::ConvertStringToString(*title.AsInterface(), *title.AsInterface(), -1);
 
     RZAutoRef owner;
     AcquireWindowOwner(&owner, nullptr);
-    void *hwnd = reinterpret_cast<void *>(static_cast<uintptr_t>(VirtualCall<Unknown, 40>(owner.mObject)));
-    const int answer = Import<int(__stdcall *)(HWND, const char *, const char *, UINT)>(kIatMessageBoxA)(
-        static_cast<HWND>(hwnd), message.S().mString.c_str(), title.S().mString.c_str(), flags);
+    HWND hwnd = owner.mObject ? static_cast<nGZGraphic4::cICanvasW32Behavior *>(owner.mObject)->GetHwnd() : nullptr;
+    const int answer = ImportSlot<int(__stdcall *)(HWND, const char *, const char *, UINT), kIatMessageBoxA>()(
+        hwnd, message.mString.c_str(), title.mString.c_str(), flags);
     owner.ReleaseObject();
     return answer;
 }
@@ -219,9 +222,8 @@ void __cdecl RunFramework(void *framework, void *app, cRZCmdLine *commandLine)
 {
     SetGlobalFramework(framework);
     FaceRelease face;
-    using Query = uint8_t(__thiscall *)(void *, uint32_t, void **);
-    if (VirtualCall<Query, 0>(app, 0x66, &face.mFace)) SetGlobalApp(face.mFace);
-    *GameAddress<void *>(kGlobalAppForMessageHook) = app;
+    if (static_cast<cIGZUnknown *>(app)->QueryInterface(0x66, &face.mFace)) SetGlobalApp(face.mFace);
+    GlobalAppForMessageHook() = app;
     if (fw_startup::GZFrameWork_Startup(commandLine, 0)) GZFrameWork_Run();
     GZFrameWork_Shutdown();
 }
@@ -232,9 +234,9 @@ namespace {
 // What both handlers end with: g_ExitCode = -1, then TerminateProcess(GetCurrentProcess(), -1).
 void EndProcess()
 {
-    *GameAddress<int32_t>(cGZFramework::kGlobalExitCode) = -1;
-    HANDLE self = Import<HANDLE(__stdcall *)()>(kIatGetCurrentProcess)();
-    Import<BOOL(__stdcall *)(HANDLE, UINT)>(kIatTerminateProcess)(self, static_cast<UINT>(-1));
+    GlobalExitCode() = -1;
+    HANDLE self = ImportSlot<HANDLE(__stdcall *)(), kIatGetCurrentProcess>()();
+    ImportSlot<BOOL(__stdcall *)(HANDLE, UINT), kIatTerminateProcess>()(self, static_cast<UINT>(-1));
 }
 } // namespace
 
@@ -243,21 +245,21 @@ void __cdecl RunFrameworkGuarded(void *framework, void *app, cRZCmdLine *command
     try {
         RunFramework(framework, app, commandLine);
     } catch (const nGZGraphic4::cError &error) {
-        const char *caption = ToChar(kMessageCaption);
-        uint32_t message;
+        const char *caption = MessageCaption().ToChar();
+        const cRZString *message = nullptr;
         switch (error.mCode) {
-        case 0: message = kMessageCode0; break;
-        case 1: message = kMessageCode1; break;
-        case 2: message = kMessageCode2; break;
-        default: message = kMessageOther; break;
+        case 0: message = &MessageCode0(); break;
+        case 1: message = &MessageCode1(); break;
+        case 2: message = &MessageCode2(); break;
+        default: message = &MessageOther(); break;
         }
-        ShowFatalMessage(ToChar(message), caption);
+        ShowFatalMessage(message->ToChar(), caption);
         EndProcess();
     } catch (const nRZGraphic4::cD3DException &error) {
-        Str text;
-        uint32_t value = VirtualCall<uint32_t(__thiscall *)(const void *), 0>(&error);
-        text.S().Sprintf(ToChar(kErrorFormat), value);
-        ShowFatalMessage(text.S().ToChar(), ToChar(kMessageCaption));
+        cRZString text;
+        uint32_t value = error.GetError();
+        text.Sprintf(ErrorFormat().ToChar(), value);
+        ShowFatalMessage(text.ToChar(), MessageCaption().ToChar());
         EndProcess();
     }
 }
@@ -267,7 +269,7 @@ void __cdecl RunFrameworkGuarded(void *framework, void *app, cRZCmdLine *command
 RunAppReportFn sRunAppReportOverride = nullptr;
 
 namespace {
-constexpr uint32_t kIatExitProcess = 0xd9a2d8;
+constexpr IatSlot kIatExitProcess = &ts2_rva_d9a2d8;
 constexpr uint32_t kReporterInApp = 0x98; // 0x418be0 returns app + 0x98
 
 // The __except filter (0xc2d29e). Only the first exception reports; one raised while the reporter
@@ -278,7 +280,7 @@ int RunAppFilter(int *seen, void *app, EXCEPTION_POINTERS *info)
     if (previous == 0) {
         void *reporter = static_cast<uint8_t *>(app) + kReporterInApp;
         if (sRunAppReportOverride) sRunAppReportOverride(reporter, nullptr, info);
-        else appbase::Report(static_cast<appbase::ExceptionReporterObject *>(reporter), nullptr, info);
+        else static_cast<appbase::ExceptionReporterObject *>(reporter)->Report(info);
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -290,18 +292,19 @@ int RunAppFilter(int *seen, void *app, EXCEPTION_POINTERS *info)
 // (tests/winmain_run_app.cpp tells the two apart).
 int32_t __cdecl RunApp(void *framework, void *app, cRZCmdLine *commandLine)
 {
-    if (!ExceptionHandlingEnabled(static_cast<uint8_t *>(app) + kReporterInApp, nullptr)) {
+    const auto *reporter = reinterpret_cast<const appbase::ExceptionReporterObject *>(static_cast<const uint8_t *>(app) + kReporterInApp);
+    if (!ExceptionHandlingEnabled(reporter, nullptr)) {
         RunFramework(framework, app, commandLine);
     } else {
         int seen = 0;
         __try {
             RunFrameworkGuarded(framework, app, commandLine);
         } __except (RunAppFilter(&seen, app, GetExceptionInformation())) {
-            Import<void(__stdcall *)(UINT)>(kIatExitProcess)(0);
+            ImportSlot<void(__stdcall *)(UINT), kIatExitProcess>()(0);
             __debugbreak();
         }
     }
-    return *GameAddress<int32_t>(cGZFramework::kGlobalExitCode);
+    return GlobalExitCode();
 }
 
 } // namespace winmain

@@ -10,6 +10,7 @@
 #include "ifaces/FamilyLotEntries.h"
 #include "ifaces/FamilyLotEntry.h"
 #include "ifaces/FamilyLotManager.h"
+#include "gz/cGZAny.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/FamilyMemberObject.h"
 #include "ifaces/FamilyNeighborManager.h"
@@ -26,8 +27,6 @@
 namespace {
 constexpr uint32_t kPropertyServiceFirstId = 0x0ac1887e; // asked of the service object for the tuning values
 constexpr uint32_t kPropertyServiceSecondId = 0x4bb0d269;
-constexpr uint32_t kAnyUint32VTable = 0xd9f534; // cGZAny<uint32> value objects the property service fills
-constexpr uint32_t kAnyVTable = 0xd9c654;       // cIGZAny: what their destructor leaves
 
 // CountMembers kinds (tentative: 1 humans, 2 pets, 4 / 8 their extra members).
 constexpr uint32_t kKindHumans = 1, kKindHumanExtras = 4, kKindPets = 2, kKindPetExtras = 8;
@@ -43,16 +42,6 @@ enum MoveInResult : uint32_t {
     kLotsDiffer = 7,
     kNoFamily = 8,
     kNoHumans = 9,
-};
-
-// A tuning value object: a cGZAny<uint32> on the stack (vtable and value), filled by the property service.
-struct AnyUint32 {
-    const void *mVTable = GameAddress(kAnyUint32VTable);
-    uint32_t mValue = 0;
-    AnyUint32() = default;
-    AnyUint32(const AnyUint32 &) = delete;
-    AnyUint32 &operator=(const AnyUint32 &) = delete;
-    ~AnyUint32() { mVTable = GameAddress(kAnyVTable); }
 };
 
 // The property key: a std::string built by the game's constructor (0x1773e0), its heap buffer (above 15 characters)
@@ -76,9 +65,9 @@ struct PropertyService {
     ScopedRef mRef{nullptr};
     PropertyService()
     {
-        if (void *services = GetServiceObject()) {
+        if (cIGZFrameWork *services = RZFramework()) {
             using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Query, 5>(services, kPropertyServiceFirstId, kPropertyServiceSecondId, &mRef.mObject);
+            services->GetSystemService(kPropertyServiceFirstId, kPropertyServiceSecondId, &mRef.mObject);
         }
     }
     PropertyService(const PropertyService &) = delete;
@@ -92,7 +81,7 @@ uint32_t cTSFamily::CheckMoveIn(cITSFamily *other)
 {
     if (!other) return kNoFamily;
     PropertyService properties;
-    AnyUint32 maxSims, maxHumans, maxPets;
+    gz::AnyUint32 maxSims(0), maxHumans(0), maxPets(0);
     {
         PropertyKey key("maxTotalSims");
         properties->GetPropertyValue(&key.mText, &maxSims);
@@ -136,7 +125,7 @@ void cTSFamily::CopyIdSet(FamilyServiceIdSet *out)
     out->clear();
     cITSFamily *self = this;
     if (self->GetFlag79()) {
-        if (auto *app = As<ifaces::FamilyAppSingleton>(GetCachedSingleton())) {
+        if (auto *app = As<ifaces::FamilyAppSingleton>(TSGlobals())) {
             if (ifaces::FamilyNeighborManager *neighbors = app->GetNeighborManager()) neighbors->OnFamilyChanged(this);
         }
         self->SetFlag79(0);
@@ -146,17 +135,10 @@ void cTSFamily::CopyIdSet(FamilyServiceIdSet *out)
 }
 
 namespace {
-constexpr uint32_t kAnyBooleanVTable = 0xd9c670;     // cGZAny<bool> value objects
 constexpr uint32_t kMemberObjectInterface = 0x0c560f33;
 constexpr uint32_t kPartInterface = 0xebcf3e20;      // the part resource (and the interface asked of it)
 constexpr uint32_t kPartUsable = 1;                  // FamilyPartProperties::GetFlags bit a counted part needs
 constexpr uint32_t kKindTop = 4, kKindBottom = 0x10, kKindFullBody = 8; // GetKindFlags (tentative names)
-
-// A boolean tuning value object (vtable and a byte), filled by the property service.
-struct AnyBoolean {
-    const void *mVTable = GameAddress(kAnyBooleanVTable);
-    uint8_t mValue = 0;
-};
 
 // A counted pointer held by a local of the original: released when it goes out of scope.
 struct Held {
@@ -196,7 +178,7 @@ uint32_t cTSFamily::CountOutfitCombinations(uint32_t categoryMask, uint32_t seco
     uint8_t allowCustomContent = 1;
     PropertyService properties;
     if (properties.mRef.mObject) {
-        AnyBoolean allowed;
+        gz::AnyBoolean allowed(0);
         uint8_t answered;
         {
             PropertyKey key("allowCustomContent");
@@ -204,7 +186,7 @@ uint32_t cTSFamily::CountOutfitCombinations(uint32_t categoryMask, uint32_t seco
         }
         if (answered) allowCustomContent = allowed.mValue;
     }
-    auto *persist = As<ifaces::NeighborPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    auto *persist = As<ifaces::NeighborPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 
     uint32_t tops = 0, bottoms = 0, fullBodies = 0;
     Held member, part; // released part first, as the original
@@ -248,7 +230,7 @@ int32_t cTSFamily::ScaleByLotModifiers(int32_t amount)
 {
     float percent = kFullPercent;
     bool applied = false;
-    auto *lots = As<ifaces::FamilyAppSingleton>(GetCachedSingleton())->GetLotManager();
+    auto *lots = As<ifaces::FamilyAppSingleton>(TSGlobals())->GetLotManager();
     if (lots) {
         if (auto *lot = lots->GetFamilyLot(GetFamilyId())) {
             // The discounts first, then the markups; in each, the first entry with a value counts.

@@ -93,7 +93,7 @@ inline Declared &Decl(const Wide *w) { return gDeclared[w - gWide]; }
 inline char Kind(char k)
 {
     if (k == '-') return 0;
-    if (k != 'p' && k != 'd') std::abort(); // a kind string has only 'p', 'd' and '-'
+    if (k != 'p' && k != 'd' && k != 'x') std::abort(); // a kind string has only 'p', 'd', 'x' and '-'
     return k;
 }
 inline void Wide::Declare(unsigned slot, const char *kinds)
@@ -132,6 +132,8 @@ inline uint32_t Dispatch(Wide *self, unsigned slot, uint32_t *args, unsigned cou
             Ev(0x7e57);
         } else if (self->low[slot] & (1u << i)) { // a bool the caller pushes in a word it only partly wrote
             Ev(args[i] & 0xff);
+        } else if (Decl(self).args[slot][i] == 'x') {
+            Ev(0x5c1d0000); // not compared here: the slot's custom logs it its own way (as svcfx::Arg)
         } else {
             Ev(svcfx::Word(Decl(self).args[slot][i], args[i],
                            [&] { return SlotName(self, slot) + " argument " + std::to_string(i); },

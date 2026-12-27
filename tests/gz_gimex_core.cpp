@@ -37,6 +37,8 @@ constexpr uint32_t kWrite = 0x87d9ad;
 constexpr uint32_t kWClose = 0x87d987;
 constexpr uint32_t kCompareNoCase = 0x87d78d;
 constexpr uint32_t kFindFormat = 0x87d80f;
+constexpr uint32_t kNullAbout = 0x87d9d2;
+constexpr uint32_t kAllocate = 0x87da65;
 constexpr uint32_t kFreeMemory = 0x87da72;
 constexpr uint32_t kCurrentCell = 0x10e693c;
 
@@ -58,6 +60,14 @@ struct KeepCurrent {
         gimex::SetFormat(ours);
     }
 };
+
+uint32_t sAllocations; // bytes asked of NoMemory
+
+void *__stdcall NoMemory(uint32_t size)
+{
+    sAllocations += size;
+    return nullptr;
+}
 
 using SetFormatFn = void(__stdcall *)(int32_t);
 using GetFormatFn = int32_t(__cdecl *)();
@@ -141,6 +151,33 @@ DIFF_TEST(Gimex_CurrentAbout, 0x87d7d0)
         if (a) ctx.Original<FreeFn>(kFreeMemory)(a);
         if (b) gimex::FreeMemory(b);
     }
+}
+
+// The null codec's description: the whole block, and null when the codecs' allocator has none to give.
+DIFF_TEST(Gimex_NullAbout, 0x87d9d2)
+{
+    using FreeFn = int32_t(__stdcall *)(void *);
+    const auto compare = [&](const char *when) {
+        gimex::About *a = ctx.Original<gimex::AboutFn>(kNullAbout)();
+        gimex::About *b = gimex::NullAbout();
+        ++ctx.cases;
+        if ((a == nullptr) != (b == nullptr)) {
+            ctx.Fail("%s: original %s, ours %s", when, a ? "a block" : "null", b ? "a block" : "null");
+        } else if (a != nullptr && std::memcmp(a, b, sizeof(gimex::About)) != 0) {
+            ctx.Fail("%s: the descriptions differ", when);
+        }
+        if (a) ctx.Original<FreeFn>(kFreeMemory)(a);
+        if (b) gimex::FreeMemory(b);
+        return a != nullptr;
+    };
+    if (!compare("a description")) ctx.Fail("the original gave no description");
+    sAllocations = 0;
+    {
+        shape::CodePatch original{kAllocate, gimexfx::Fn(&NoMemory)};
+        shape::CodePatch ours{gimexfx::Addr(&gimex::Allocate), gimexfx::Fn(&NoMemory)};
+        if (compare("no memory")) ctx.Fail("the original gave a description without memory");
+    }
+    if (sAllocations != 2 * sizeof(gimex::About)) ctx.Fail("no memory: %u bytes asked for on the two sides", sAllocations);
 }
 
 DIFF_TEST(Gimex_FindFormatByExtension, 0x87d80f)
@@ -228,6 +265,7 @@ DIFF_TEST(Gimex_FindFormatScripted, 0x87d80f)
     shape::CodePatch oursJpeg{gimexfx::Addr(&gimex::jpeg::NewAbout), gimexfx::Fn(&FakeAbout<2>)};
     shape::CodePatch oursPng{gimexfx::Addr(&gimex::png::NewAbout), gimexfx::Fn(&FakeAbout<4>)};
     shape::CodePatch oursFsh{gimexfx::Addr(&gimex::fsh::NewAbout), gimexfx::Fn(&FakeAbout<1>)};
+    shape::CodePatch oursNull{gimexfx::Addr(&gimex::NullAbout), gimexfx::Fn(&FakeAbout<0>)};
     shape::CodePatch freeFake{kFreeMemory, gimexfx::Fn(&FakeFree)};
     shape::CodePatch oursFree{gimexfx::Addr(&gimex::FreeMemory), gimexfx::Fn(&FakeFree)}; // ours (lane MP)
     static const char *const kExtensions[] = {".bmp", ".BMP", ".jpg", ".x", ".", ".bm", ".png", ".JPG"};
@@ -298,20 +336,20 @@ uint32_t Dispatch(difftest::Context &ctx, bool ours, Kind kind, const uint32_t (
         return static_cast<uint32_t>(ours ? gimex::Open(out, stream, path, n)
                                           : ctx.Original<gimex::OpenFn>(kOpen)(out, stream, path, n));
     case kKindInfo:
-        return shape::P(ours ? gimex::GetInfo(instance, n) : ctx.Original<gimex::InfoFn>(kGetInfo)(instance, n));
+        return shape::P(ours ? instance->GetInfo(n) : ctx.Original<gimex::InfoFn>(kGetInfo)(instance, n));
     case kKindRead:
-        return ours ? gimex::Read(instance, info, pixels, n)
+        return ours ? instance->Read(info, pixels, n)
                     : static_cast<uint8_t>(ctx.Original<gimex::ReadFn>(kRead)(instance, info, pixels, n));
     case kKindClose:
-        return ours ? gimex::Close(instance) : static_cast<uint8_t>(ctx.Original<gimex::CloseFn>(kClose)(instance));
+        return ours ? instance->Close() : static_cast<uint8_t>(ctx.Original<gimex::CloseFn>(kClose)(instance));
     case kKindWOpen:
         return static_cast<uint32_t>(ours ? gimex::WOpen(out, stream, path, n)
                                           : ctx.Original<gimex::WOpenFn>(kWOpen)(out, stream, path, n));
     case kKindWrite:
-        return ours ? gimex::Write(instance, info, pixels, n)
+        return ours ? instance->Write(info, pixels, n)
                     : static_cast<uint8_t>(ctx.Original<gimex::WriteFn>(kWrite)(instance, info, pixels, n));
     default:
-        return ours ? gimex::WClose(instance) : static_cast<uint8_t>(ctx.Original<gimex::WCloseFn>(kWClose)(instance));
+        return ours ? instance->WClose() : static_cast<uint8_t>(ctx.Original<gimex::WCloseFn>(kWClose)(instance));
     }
 }
 

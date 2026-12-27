@@ -1,5 +1,6 @@
 #pragma once
 #include "game/owned.h"
+#include "gz/cIGZCOM.h"
 #include "rz/cRZString.h"
 
 #include <cstddef>
@@ -7,12 +8,12 @@
 
 // The director singleton chain behind 0x1ae18d (RVAs are 1.18.0.187).
 //
-//   0x1ae18d  GetDirectorFrameworkObject: GetCOMDirector(), then vtable slot 12 of the director
+//   0x1ae18d  GZCOM: GetCOMDirector(), then the director's GZCOM (cIGZCOMDirector slot 12)
 //   0x14491b  GetCOMDirector: the function-local static at 0x10c9390, constructed once under the
 //             thread-safe statics protocol (guard 0x10c93f4, TLS index 0x10df814)
-//   0x144897  cGZCOMDirector::ConstructDirector: base constructor, vtables, framework pointer
-//   0x1adffa  cRZCOMDllDirector::Construct: base constructor (its string at +0x10, the id set at +0x44)
-//   0x1aa5b3  HashNodeList::Construct: the list sentinel of that member
+//   0x144897  rz::cGZCOMDirector's constructor (rz/RZCOMDllDirectorShape.h, as the director class itself)
+//   0x1adffa  rz::cRZCOMDllDirector's constructor (its string at +0x10, the class map at +0x44)
+//   0x1aa5b3  HashNodeList::Construct: the list sentinel of that class map
 //
 // Not reimplemented: 0x1457d0 (4 bytes, folded into 85 classes, so it cannot be hooked). It is
 // the framework-pointer getter, slot 12 of cGZCOMDirector (returns the field at +0x30). The
@@ -53,44 +54,6 @@ struct HashIdSet {
 
 static_assert(sizeof(HashIdSet) == 0x20, "HashIdSet layout");
 
-// cRZCOMDllDirector: the base of the director. The vtables are 0xda265c (primary) and 0xda26a4
-// (the base subobject at +4).
-struct cRZCOMDllDirector {
-    void *mVTable;     // +0
-    void *mVTableAt4;  // +4
-    uint32_t mField08; // +8: 0 after construction
-    uint32_t mField0C; // +0xc: 0 after construction
-    cRZString mString; // +0x10 (constructed by cRZString::Construct, 0x144f5b)
-    void *mFramework;  // +0x30: cached framework object (0 after the base constructor)
-    uint32_t mField34; // +0x34: 0 after construction
-    void **mVec38First; // +0x38..+0x44: a vector of 4-byte entries (empty after construction)
-    void **mVec38Last;
-    void **mVec38End;
-    HashIdSet mIds;    // +0x44
-
-    // 0x1adffa (__thiscall, no arguments). Returns this.
-    cRZCOMDllDirector *Construct();
-
-    // 0x1ae048 (__thiscall, no arguments): the director's destructor body. Restores the base
-    // vtables, then destroys the members in order: the id set's buckets, its list (0x1ae301), the
-    // vector at +0x38, and the string (the vptr at +0x10 is set, then the string is freed).
-    void Destruct();
-};
-
-static_assert(offsetof(cRZCOMDllDirector, mString) == 0x10, "cRZCOMDllDirector layout");
-static_assert(offsetof(cRZCOMDllDirector, mFramework) == 0x30, "cRZCOMDllDirector layout");
-static_assert(offsetof(cRZCOMDllDirector, mVec38First) == 0x38, "cRZCOMDllDirector layout");
-static_assert(offsetof(cRZCOMDllDirector, mIds) == 0x44, "cRZCOMDllDirector layout");
-static_assert(sizeof(cRZCOMDllDirector) == 0x64, "cRZCOMDllDirector layout");
-
-// cGZCOMDirector: the static object at 0x10c9390, the 0x64 bytes just before the guard.
-struct cGZCOMDirector : cRZCOMDllDirector {
-    // The director itself is rz::cGZCOMDirector (rz/RZCOMDllDirectorShape.h, constructor 0x144897); this struct only
-    // names the static's type for the hook-shaped callers of GetCOMDirector.
-};
-
-static_assert(sizeof(cGZCOMDirector) == 0x64, "cGZCOMDirector layout");
-
 // The static and its init guard as owned statics (game/owned.h): the image's objects in the hooked game, owned_statics.cpp's
 // otherwise (the storage is the 0x64 bytes of rz::cGZCOMDirector, built in place by GetCOMDirector).
 struct alignas(4) COMDirectorStorage {
@@ -99,13 +62,17 @@ struct alignas(4) COMDirectorStorage {
 TS2_OWNED_STATIC(COMDirectorStorage, 10c9390);
 TS2_OWNED_STATIC(int, 10c93f4);
 
-// 0x14491b (__cdecl, no arguments): returns the director at 0x10c9390, constructing it on first use
-// under the thread-safe statics protocol.
-cGZCOMDirector *GetCOMDirector();
+namespace rz {
+class cGZCOMDirector;
+}
 
-// 0x1ae18d (__cdecl, no arguments): returns GetCOMDirector()'s vtable slot 12 (the framework
-// pointer, through the vtable as the original's tail jump does).
-void *GetDirectorFrameworkObject();
+// 0x14491b (__cdecl, no arguments): returns the director at 0x10c9390 (rz::cGZCOMDirector, rz/RZCOMDllDirectorShape.h),
+// constructing it on first use under the thread-safe statics protocol.
+rz::cGZCOMDirector *GetCOMDirector();
+
+// 0x1ae18d (__cdecl, no arguments): the COM registry (cIGZCOM, the cGZCOM embedded in the framework): GetCOMDirector()'s
+// GZCOM (cIGZCOMDirector slot 12, through the vtable as the original's tail jump does; the director's +0x30).
+cIGZCOM *GZCOM();
 
 // The exit handler of the static: destroys the director at 0x10c9390 (the original registers
 // 0xd8e6e0, which loads the address and jumps to the destructor body 0x1ae048).
@@ -114,3 +81,19 @@ void DestroyCOMDirector();
 // How GetCOMDirector registers DestroyCOMDirector. atexit by default; the tests replace it to record
 // the registration instead of running it at exit.
 extern int (*gRegisterExitHandler)(void (*)());
+
+// The world's cached getters (lane 261113b). Plain caches in game globals, filled on first use from the service object
+// (RZFramework 0x1427b5, slot 5) the way rz/StaticGetters2.h's are.
+struct ScopedRef;
+
+// 0x20dd6f (__thiscall, no arguments, ret 0): the holder cleared, then the service's slot 5 asked for the world database
+// (ids 0x4a037ee3, 0x49ff7d6f, out the holder); nothing asked without a service. Returns the holder.
+ScopedRef *__fastcall AcquireWorldDBRef(ScopedRef *holder);
+
+// 0x20e0b2 (__cdecl): the world database (nTSWorld::cIWorldDB) cached at 0x10cc298; when the cache is null, acquired
+// through 0x20dd6f, stored, and the holder released (ScopedRef::ReleaseObject 0x1cbd79: the cache keeps no count).
+void *GetWorldDB();
+
+// 0x20de97 (__cdecl): the wall partitions (cPartitionManager's service) cached at 0x10cc2b0; when null, the world
+// database's slot 39 (no arguments), stored (null too). The world database is not checked for null.
+void *GetWallPartitions();

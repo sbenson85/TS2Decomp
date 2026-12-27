@@ -35,11 +35,11 @@ RegisterFactory(factoryClass, type, 0)):
 |---|---|---|---|---|
 | SREL 0xcc364c2a | 2597 | cTSRelationshipTable (Read 0x55b420 1.6 KB / Write 0x55c170) | built by cTSNeighbor | table done (lane CX); its cTSRelationshipEntry records not |
 | 3IDR 0xac506764 | 1876 | cTSPersistResKeyList | generic | structure pass CE |
-| BINX 0x0c560f39 | 1851 | nTSCASCore::cTSSimFragment, loaded by cTSBinInfoFactory (Read 0xb8ddb0 / Write 0xb90e10) as a binary property set | own (CAS) | structure (DM) |
+| BINX 0x0c560f39 | 1851 | nTSCASCore::cTSSimFragment, loaded by cTSBinInfoFactory (Read 0xb8ddb0 / Write 0xb90e10) as a binary property set | own (`cas/cTSSimFragment.h`) | structure (DM) |
 | memories 0xcd95548e | 280 (1.87 MB, 2/3 of the file) | cTSWantSimulator slot 6 StoreSimWants 0x4985e0 / slot 7 RestoreSimWants 0x493510 / ReadSimRecord 0x492ea0 (per sim id): wants block (WriteSimWants 0x4983a0, v6) + memories block (WantMemoryStore::Write 0x551700, v2), entries are cTSWantInstance (Write 0x550830, v10) | none (own record I/O) | structure pass CY (format in notes/feedback/CY.md) |
 | property set 0xebfee33f | 269 | cGZPropertySetFactory (0xc2c173 / 0xc2c2be), XML cGZPropertySetString; the genetic data table stores them | own | structure (DM) |
 | SDSC 0xaace2efb | 175 | cTSNeighbor | generic | done |
-| STR# 0x53545223, CTSS 0x43545353 | 62 + 1 | cTSStringSet (WriteStrings 0x1ef4e0; Commit = slot 21; format 0xFFFD in saves, DA.md) | 0xdb4cb1e8 cTSResourceFactoryStringSet | structure done (lane DA) |
+| STR# 0x53545223, CTSS 0x43545353 | 62 + 1 | cTSStringSet (WriteStrings 0x1ef4e0; Commit = slot 21; format 0xFFFD in saves, DA.md) | 0xdb4cb1e8 cTSResourceFactoryStringSet | done (lane 261215l) |
 | LOT_INFO 0x0bf999e7 | 26 | cTSLotInfo | generic | done |
 | collection 0x6c4f359d | 25 | (UI collections, cTSUICollectionsSupport) | ? | not persistence |
 | FAMI 0x46414d49 | 11 | cTSFamily | generic | done |
@@ -67,17 +67,21 @@ framework class id, creates it (iid 0x456b8f1d), QIs riid, then slot 5 Read(reso
 (cIGZSerializable) -> Read(record QI 0x51b11bd cIGZIStream). Slot 6 Write is the same with 0xc51b11cb (cIGZOStream) and
 Write. So every generic type is "framework class id = resource type id" plus the class's cIGZSerializable Read/Write.
 
-**Load** (cTSLoadNeighborhoodController::Step 0xc471da, state at +0x10; the controller holds the info +0x1c, group
-+0x20, globals setter face +0x2c, persist system +0x3c, neighbour manager +0x44, neighbourhood manager +0x38):
-0 make the info current (manager slot 32); 2 open every `*.package` of the hood's directory (persist ITS slot 22, the
-`_Neighborhood` name, "noStupidIFFUnlocking"); 3 post message 0xc5; 4 0xc49442(info); 5 create the group data
-(class 0xf05f6b60) and Refresh(info) -> cTSNeighborhoodGroupData::LoadNeighborhoods 0x476a40 (NGBH {group, 1} for the
-main hood and each sub-hood: generic factory -> cTSNeighborhood::Read, then its slot 6 Initialize); 7 terrain, 8
-occupants (decorations), 9 TATT (when flag bit 0 is clear); 10 state service "neighborhood"; 11 neighbour manager
-(0xcc2a6a34, then its slots 6 and 8(group, 1) load the neighbours); 12 a pass over the object list (OBJD keys); 13
-genetic table (created when missing); 14 0x28a630 and a segment lookup; 15 family manager (class 0x2c1e46ae: slot 3, slot
-5 Load(group)); 16 family relationship array (created when missing); 17 neighbour manager slot 25; 18 group-data slot 35;
-19 store "lastLoadedNeighborhood". Every load is persist primary slot 5 GetResource(key, iid, out, 0, 0).
+**Load** (cTSLoadNeighborhoodController::StepStateMachine 0xc471da, ours since lane 261216zh; state at +0x10, load flags
++0x18 (bit 0 terrain, bit 1 sims), info +0x1c, group of `<prefix>_Neighborhood` +0x20, group of the info's own resource
++0x24, globals +0x2c, game state controller +0x38, persist system +0x3c, neighbour manager +0x44): 0 make the info
+current (game state controller slot 32); 1 the neighbourhood constants, unless loaded; 2 open every `*.package` of the
+hood's directory (persist ITS slot 22, the `_Neighborhood` name, "noStupidIFFUnlocking"); 3 post message 0xc5; 4
+0xc49442(info); 5 create the group data (class 0xf05f6b60) and Refresh(info) ->
+cTSNeighborhoodGroupData::LoadNeighborhoods 0x476a40 (NGBH {group, 1} for the main hood and each sub-hood: generic
+factory -> cTSNeighborhood::Read, then its slot 6 Initialize); 6 the neighbourhood's lots; with flag bit 0 set only: 7
+terrain, 8 occupants (decorations), 9 TATT, 10 state service "neighborhood"; with flag bit 1 set only, 11 to 17: 11
+neighbour manager (0xcc2a6a34, then its slots 6 and 8(group, 1) load the neighbours); 12 a pass over the object list
+(OBJD keys); 13 genetic table (created when missing); 14 0x28a630 and a segment lookup; 15 family manager (class
+0x2c1e46ae: slot 3, slot 5 Load(group)); 16 family relationship array (created when missing); 17 neighbour manager slot
+25; 18 the neighbourhood's ValidateInventories; 19 store "lastLoadedNeighborhood", then undo what expansions that aren't
+installed put into the neighbourhood (0xc46d5a and one helper per expansion) and rebuild the terrain's derived maps.
+Every load is persist primary slot 5 GetResource(key, iid, out, 0, 0).
 
 **Save** (cTSSaveNeighborhoodController::Step 0xc489e8, states 1..6): 1 collect the groups' resources (persist ITS
 slot 48 GetSegmentsForGroup twice into the list at +0x28, then slot 49); 2-5 calls into the systems through the
@@ -179,7 +183,13 @@ errors: a short stream reads whatever the stream leaves in the locals.
    (layout 0x7c with static_asserts, every function as a member with RVA/ret), record formats and per-function handoff in
    notes/feedback/DA.md. 0x1ecf60 is GetStrings(language) and 0x1ec7e0 GetComments(language): the lazy per-language
    loaders (parse every format version; nothing is loaded at CreateInstance). Implementation split in three lanes
-   (DA.md): factories + shell and readers; loaders and save; editing.
+   (DA.md): factories + shell and readers; loaders and save; editing. **Completed (lane 261215l, 2026-12-15)**:
+   converted `cTSStringSet` to a real polymorphic class (`cITSStringSet` +0, `cIGZPersistResource` +4, both vtables
+   registered in `tests/vt_pairs.cpp`, 0 `shape.py` findings, 0 `original_calls`) and verified all 17 remaining open
+   slots (16 newly verified `db/status` rows: 7 hooked edit/sort/source slots in `src/ts/cTSStringSetEdit.cpp`, 7
+   cross-family unhooked `shared_vf_*`, and +4 adjustor thunks `0x1ee2d2`/`0x1ee34a`; plus `0x1ebb10` `GetShowSource`,
+   4 B leaf — no `db/status` row per `docs/verification.md`, overridden in our vtable and tested/mutated) plus 3
+   callees (`MarkNeedsText` 0x1eb250, `cTSStringSetStringList::Resize` 0x1ef460, `ConstructEmpty` 0x1eaca0).
 4. **Generic factory cTSResourceFactoryForIGZSerializable** (9 functions, ~0.7 KB). Every generic record passes through it.
    Structure done (lane DA): src/ts/cTSResourceFactoryForIGZSerializable.h, handoff in DA.md (CU's checked). Goes with
    implementation lane 1 of the string set.
@@ -251,7 +261,7 @@ cTSPersistCacheStrategyGenerational 16, cTSPersistContext 16, cTSNeighborhoodInf
 cTSFamily Read 49 / Write 92, cTSNeighborhood Read 6 / Write 2, cTSNeighborManager Read/Write/Save 1,
 cTSPersistSystem OnTick ~7k, its factory lookups ~13M per run.
 
-## Left (largest first; `tools/candidates.py --class <group> --originals --by-size`)
+## Left (largest first; `tools/archive/candidates.py --class <group> --originals --by-size`)
 
 | group | functions | bytes | note |
 |---|---|---|---|
@@ -261,7 +271,7 @@ cTSPersistSystem OnTick ~7k, its factory lookups ~13M per run.
 | cTSFamilyManager | 0 | 0 | lane BP finished it: Import (0x4b5fb0), Export (0x4b6f90), ReportStatistics (0x4b45b0), all verified by difftest (the originals have EH frames and /GS-less prologues of their own, so no byte match). Left: the 8-byte QI/Release thunks per face (not hookable). Facts: the container face (+4) is a cITSDataContainer: slot 0 QI (0x6db6f3ff family context, 0x4e9c59c7 neighbourhood context), slot 12 gives the persist segment (0x656b8f0c), slot 14 the group. Fake-world helpers for these live in tests/ts_family_manager.cpp (BuildIo). ORIGINAL-BUGs: Import uses the destination object map unchecked; a lot entry id count above 0x7fff (as 16 bits) loops about 4e9 times |
 | cGZDBSegmentDirectoryFiles | 0 | 0 | finished: lane BA did 25, lane NP the file-system bodies (vf6 Open, vf13, vf19, vf20, vf27 Refresh, vf32 OpenRecordFile, vf33 BuildKeyList, vf34 FileChanged, vf4_36/41/42/47), the Open thunk, the constructor 0x99e4c0, the deleting destructor 0x99ebf0 and its thunk 0x99eaeb (all verified, see "cGZDBSegmentDirectoryFiles (lane NP)"). Left: only shared_vf_ slots (not hookable). Original callees still used: the serial record base constructor 0x99b840 (OpenRecordFile), file-system helpers 0x1c2732 (vf19), 0x1c1ea9 / 0x1c1e0e (vf20, vf34), 0x1c2e25 (DeleteRecord), 0x1c2068 (GetRecordStamp), the instance stamp 0x9a11c0 (vf33) |
 | cGZPersistResourceManager | 0 | 0 | finished: lane NP did Shutdown 0x9b57e0 (the last body; cTSPersistSystem's 0x1e53c0 and 0x9b3f30 now call ours). Left: only 8-byte thunks (not hookable) |
-| cGZPersistBufferResourceFactory | 0 | 0 | finished by lane NP (10 verified, see "cGZPersistBufferResourceFactory (lane NP)"). Left: the 8-byte QI thunk 0x9b7d2f (not hookable) and shared_vf_ slots. Original callees still used: the codec 0x9b6670 / 0x9b6860, 0x9cdec0 (the resource class is ours since lane NU) |
+| cGZPersistBufferResourceFactory | 0 | 0 | finished by lane NP (10 verified, see "cGZPersistBufferResourceFactory (lane NP)"). Lane 261226e: the COM factory 0x9b3430 and the constructor 0x9b6560 (its write format starts as 1). Left: the 8-byte QI thunk 0x9b7d2f (not hookable) and shared_vf_ slots. Original callees still used: the codec 0x9b6670 / 0x9b6860, 0x9cdec0 (the resource class is ours since lane NU) |
 | cGZPersistBufferResource | 17 | | lane NU did the whole class (see "cGZPersistBufferResource and cTSFloatConstants (lane NU)"). Left: the 8-byte adjustor thunks (not hookable) and the original callees 0x9cd6a0 / 0x9cea90 / 0x9cd890 of ReadTgaRecord |
 | cTSNeighborhoodManager | 0 | 0 | finished: lane FN did Load vf3 (0x4a4160), lane FU DeleteFiles 0x4a2950 and AddTutorial 0x4a27a0, lane GJ dropped the slot adapters (in effect through callers); left only the folded persist-key `shared_vf_*` accessors of the +4 face (checked by lane NN, 2026-10-26). Earlier: lanes AY + BF did 26 (BF: Save vf5, NextFreeName vf17, Add vf18, Remove vf19, the 4 face thunks). Left: vf3 (0x4a4160, Load: enumerates neighbourhood records through the persist system, probes `_Neighborhood.package` with cRZFile::PathExists and scans the neighbourhood directories with the directory finder 0x1c48da/0x1c63d4/0x1c5047/0x1c509f/0x1c49eb; a real file-system walk, skipped). Original callees still: 0x4a2950 (4.7 KB, deletes a neighbourhood's files), 0x4a27a0 (vf3 only) |
 | cTSLotInfo | 0 | 0 | finished: lane ED did vf8_56 SetMappedValue (0x4cb630) with the standalone shape (63 verified); left only `shared_vf_*` bodies and adjustor thunks (checked by lane NN, 2026-10-26). Earlier: lanes AZ + BE did 53 (BE: vf8_41 CreateNewLotInfo, vf8_35 GetOrCreateExtraInfo, vf8_29 StoreNamesInResource, via tests/ts_services_fixture.h). Left: vf8_56 (0x4cb630, builds and posts a message), the four 8-byte QI adjustor thunks |
@@ -269,12 +279,14 @@ cTSPersistSystem OnTick ~7k, its factory lookups ~13M per run.
 | cTSFamilyRelationshipArray | 0 | 0 | finished (28 entries, all verified): lane CK did Relate vf9 (0x4f2280), Unrelate vf8 (0x4f3950) and the container face (CollectReferenced 0x4f27a0, Export 0x4f3ff0, Import 0x4f3300), lane DK the standalone shape, lane GJ dropped the adapters (in effect through callers); left only folded `shared_vf_*` accessors (checked by lane NN, 2026-10-26). Earlier: lane BC did 14 (ctor, QI, Release, Read/Write, set/remove/get, ReadFrom/WriteTo, Save, Clear). Left: vf9 (0x4f2280, relation state machine, recursive through slots 7/3/8/9, framework create 0x8c870733), vf8 (0x4f3950, links two families), container face vf4_3/4_4/4_5 (import/export through a data store), adjustor thunks |
 | cTSFamilyHistory | 0 | 0 | lane BC did 10; lane FI took it to the standalone shape and did vf8 (0x49d9c0, text dump: fopen (0x83aa0f, folded with _wfopen; mode "w") on the argument's ToChar, fprintf per field, fclose (0x838ff4, folded with _close); difftested with recording CRT fakes through cTSFamilyHistory::sOpen / sPrint / sClose), the creator 0x49e1e0 (hooked, hand CRC) and the 2 thunks. No slot is game code |
 | cTSNeighborhoodInfo | 0 | | lane BD did all 33 (ctor, factory, dtor, QI and the four QI thunks, Read/Write, accessors, the four persist-system members, describe face); layout below |
+| cTSLoadNeighborhoodController | 0 | 0 | finished (lane 261216zh, 20 verified, tests/ts_load_neighborhood_controller.cpp): standalone shape, the constructor 0xc46be5 and ApplyNeighborhoodWeather 0xc49442 (also called by the original 0xc3671c) hooked, the rest in effect through callers; folded slots 0, 1, 2, 5, 6 exist only in our vtable |
 | cTSNeighborhoodGroupData | 0 | | lane BD did 22 (factory, deleting destructor, QI, the table members, vf10/vf11 rebuilds); lane DN did LoadNeighborhoods 0x476a40, so Add and Refresh have no original callee left |
 | import/export contexts | ~20 | ~1 KB | lane BG did cTSFamilyDataImportExportContext (22) and cTSNeighborDataImportExportContext (31); lane BJ did cTSNeighborhoodDataImportExportContext (45, see below). Left: any other import/export context classes, and the shared_vf_ slots of these three (key get/set 3/4 of the family and neighbour contexts, setters 8/9/10, 14, 15: folded with other classes, not hooked) and the pure `sub ecx, N; jmp` adjustor thunks of the faces (not hookable) |
 | cTSNeighbor | 0 | 0 | lanes BB + BE did 49 (BE: vf40 BuildDisplayName). Left only the two 8-byte QI/Release thunks of the persist face (0x4b87c2, 0x4b8d0a, not hookable) and the shared bodies (0x4b8d20, 0x4b8e40; slots 8/9/12/15/36/37/42/49 are tiny getters shared with other classes) |
 | cTSRelationshipTable | 0 | | lane CX finished it (24/24): Read 0x55b420, slots 5-10 (value accessors, RemovePerson, Clear), LoadEntry 0x55b090, SetEntry 0x55ac60, the +4 face's QI/Release thunks; all difftested (tests/ts_relationship_table.cpp), no byte matches (EH frames, inlined unordered_map). Original callee left: 0x20deb5 (cached resource manager getter). Next on this record: cTSRelationshipEntry (22 of 28 left: Read 0x55b370, ReadFromRecord vf4 0x55bd20, WriteToRecord vf5 0x55be00, resize 0x55c450, QI/Release) |
-| cGZPersistBinaryReader / cGZPersistBinaryWriter | 0 | 0 | lane NN finished both (2026-10-26): reader ReadRoot vf3 0x9bfd10, GetUint16 0x9c0840, the three array reads 0x9c0860 / 0x9c08c0 / 0x9c05f0, GetGZStr 0x9c0830, Skip 0x9c0920, ReadObject 0x9c0630, ReadStringRecord 0x9c0490, deleting destructor 0x9bfc20; writer WriteRoot vf3 0x9c0d50, deleting destructor 0x9bfc50 (tests/gz_persist_binary_reader*.cpp, gz_persist_binary_writer_root.cpp; 18 mutants, 17 killed, the survivor an equivalent redundant context test, since removed). Facts: the entry stack at +4 is a MSVC 14.40 std::deque (0x14 bytes) and used as one; the constructors 0x9bf9a0 / 0x9bfa10 have no references (dead); the deque destructors 0x9bfa70 / 0x9bfb50 are library code reached only from our deleting destructors. Left: slot 2 Release and the writer's WriteSerializableObject (shared_vf_9bf780), folded, not hookable |
-| cTSPersistCacheStrategyGenerational | 0 | 0 | lane NN finished it (2026-10-26): Get vf7 0x1fbf00, Add vf8 0x1fb580, Remove vf9 0x1fc160, Contains vf10 0x1fbff0, GetKeys vf12 0x1fbde0, GetKeysOfType vf13 0x1fbe70, Clear vf18 0x1fb7b0, Evict vf23 0x1fb870 (1.3 KB) and the deleting destructor 0x1fb4f0 (tests/ts_persist_cache_strategy_generational_cache.cpp; 26 mutants, 25 killed, the survivor an equivalent re-index after a splice, removed). Facts: four generations are MSVC 14.40 std::list<Entry> at +0x0c + 8g (12-byte entries: resource, generation, age, recent, pad, stamp) and the index a std::unordered_map<PersistKey, list iterator> at +0x2c (src/ts/PersistKey.h: hash = sum of the four words, not noexcept); tick +0x50, count +0x54, limit +0x58, table +0x5c ([0] minimum age, [6+g] promotion thresholds, low byte). Key lists (slot 12/13) are vectors on the allocator service (GZServiceAllocator; the game's growth 0x1d1370 goes through it, so a plain std::vector crashes the original). Get/Add/Remove return al only. Left: the folded `shared_vf_*` accessors (QI 0x1fc060, +0x4c setter 0x1fc100, +0x70/+0x74/+0x58 getters and setters) |
+| cGZPersistBinaryReader / cGZPersistBinaryWriter | 0 | 0 | lane NN finished both (2026-10-26): reader ReadRoot vf3 0x9bfd10, GetUint16 0x9c0840, the three array reads 0x9c0860 / 0x9c08c0 / 0x9c05f0, GetGZStr 0x9c0830, Skip 0x9c0920, ReadObject 0x9c0630, ReadTypeInfo 0x9c0490, deleting destructor 0x9bfc20, COM factory 0x9b3030 (lane 261225zw); writer WriteRoot vf3 0x9c0d50, deleting destructor 0x9bfc50, COM factory 0x9b3070 with the constructor 0x9bfa10 (lane 261226e) (tests/gz_persist_binary_reader*.cpp, gz_persist_binary_writer_root.cpp; 18 mutants, 17 killed, the survivor an equivalent redundant context test, since removed). Facts: the entry stack at +4 is a MSVC 14.40 std::deque (0x14 bytes) and used as one; the constructors 0x9bf9a0 / 0x9bfa10 have no references (dead); the deque destructors 0x9bfa70 / 0x9bfb50 are library code reached only from our deleting destructors. Left: slot 2 Release and the writer's WriteSerializableObject (shared_vf_9bf780), folded, not hookable |
+| cTSPersistCacheStrategyGenerational | 0 | 0 | lane NN finished it (2026-10-26): Get vf7 0x1fbf00, Add vf8 0x1fb580, Remove vf9 0x1fc160, Contains vf10 0x1fbff0, GetKeys vf12 0x1fbde0, GetKeysOfType vf13 0x1fbe70, Clear vf18 0x1fb7b0, Evict vf23 0x1fb870 (1.3 KB) and the deleting destructor 0x1fb4f0 (tests/ts_persist_cache_strategy_generational_cache.cpp; 26 mutants, 25 killed, the survivor an equivalent re-index after a splice, removed). Facts: four generations are MSVC 14.40 std::list<Entry> at +0x0c + 8g (12-byte entries: resource, generation, age, recent, pad, stamp) and the index a std::unordered_map<PersistKey, list iterator> at +0x2c (src/ts/PersistKey.h: hash = sum of the four words, not noexcept); tick +0x50, count +0x54, limit +0x58, table +0x5c ([0] minimum age, [6+g] promotion thresholds, low byte). Key lists (slot 12/13) are vectors on the allocator service (GZServiceAllocator; the game's growth 0x1d1370 goes through it, so a plain std::vector crashes the original). Get/Add/Remove return al only. Left: the folded `shared_vf_*` accessors (QI 0x1fc060, +0x4c setter 0x1fc100, +0x70/+0x74/+0x58 getters and setters) are unhooked; lane 261207o made it a real class (24 virtuals over cIGZUnknown + cRZRefCountMT, constructor 0x1fb300 hooked, every slot including the folded ones in the _Slots test; the three profiles are our own constants, only this class referring to the game's) |
+| cGZPersistDBSegmentMultiPackedFiles | 0 | 0 | lane 261207o made it a real class (cGZPersistDBSegment plus the cIGZDBSegmentMultiPackedFiles face at +0x18) and did Open 0x9b9670, AddPackedFile 0x9b9230 and AddItem 0x9b9020 (tests/gz_persist_db_segment_multi_packed_files_open.cpp, which also walks every slot of both vtables). Facts: packages at +0x68 are a std::vector, the index at +0x74 a std::unordered_map keyed by the whole key and hashed by its instance |
 | cTSPersistContext | 0 | 0 | lane NN finished it (2026-10-26): QueryInterface 0x1fabb0, GetResource vf3 0x1faaa0, AddResource vf4 0x1fa720, RemoveResource vf5 0x1fabf0, DeleteResource vf6 0x1fab80, FindIndexedResource vf7 0x1faa00 (windows.h defines FindResource), HasResource vf8, SetDirty vf10, GetDirty vf11, SetMask vf12, GetMask vf13, Save vf14 0x1fad60, Clear vf15, ReleaseResources vf16 0x1fafb0 and the deleting destructor 0x1fa6e0; vf9 rewritten over the same map (tests/ts_persist_context_index.cpp; 26 mutants, 24 killed, 2 equivalent survivors removed: AddResource only ever fills a new entry). Facts: the index at +0x0c is a std::unordered_map<PersistKey, Entry> (entry: dirty byte, priority, mask, state face 0x456b8543, resource); Save sorts by signed priority with std::sort (the game's 0x1fa0b0 is that library code) and passes the state face's flag from a setz (upper bits undefined). Left: the folded `shared_vf_*` AddRef/Release and the 8-byte +4 face thunks |
 | cTSNeighborhoodConstants | 1 | 0.6 KB | lane NN did GetFloat vf5 0x474100, GetValue vf6 0x4740a0, the deleting destructor vf4 0x417060 and the base cTSConstantsClient destructor body 0x4df1b0 (tests/ts_neighborhood_constants.cpp; 11 mutants, all killed). Lane NU did vf3 Load 0x47a630 and the float-constants table below it; left only vf2 0x4df450 (4 bytes, not hookable) |
 
@@ -287,7 +299,7 @@ cTSPersistSystem OnTick ~7k, its factory lookups ~13M per run.
   args, pointers normalised) and `Globals` in tests/ts_neighbor_genetic_data_table_world.cpp.
 - Original callees too big to fake: stand-in by patching the image (`CodePatch`, or `bpt::Redirect` in
   tests/cas_body_part_system.h) on both sides, and record the calls.
-- Frees: `difftest::FreeRecorder` (docs/lane/test.md "Observing frees"); game-allocator (RZMemory)
+- Frees: `difftest::FreeRecorder` (docs/lane/test/pitfalls.md "Observing frees"); game-allocator (RZMemory)
   blocks are not recorded yet.
 - Containers in these objects are MSVC 14.40 std::map/set/vector/unordered_map; ours can be the same
   types (the game's operator new and our CRT share the process heap).
@@ -377,7 +389,7 @@ Slots 8/12/15 of the primary vtable are shared getters (id, relationship table, 
 sim definition whose slot 29 gives the tuning table vf45 (0x4b74e0) thresholds come from. vf45 reads its tuning values with indexes 0..5,
 3 and 0x2d. SetKey (0x4b8d90) compares after copying, so a changed key never sets the modified byte (ORIGINAL-BUG marker in src).
 Tests: `tests/ts_neighbor.cpp` has a world with the neighbour's own vtable as recording fakes (so `this->slot(...)` calls are logged), the
-app singleton 0x10cc288, persist 0x10faf6c, the director 0x10c9390 (+ guard 0x10c93f4) and scripted streams; vf50 stands in for 0x55cce0 with
+app singleton 0x10cc288, persist 0x10faf6c, the director 0x10c9390 (+ guard 0x10c93f4) and scripted streams; vf50 stands in for 0x55cce0 (cTSLearnedBehaviors::Collect) with
 a patch on both sides. 16-bit fake answers carry junk in the upper half of eax.
 
 ## cTSLotInfo (lane AZ)
@@ -413,6 +425,13 @@ Test world: tests/gz_dbsegment_directory_files_tables.cpp (fakes for every embed
   pushes it at the FRONT of the file's open list (the game's push 0x9a3080 links at the front and AddRefs) and asks it for
   0xe56b8f03. ORIGINAL-BUG: when that query fails, the record is removed from the entry at the exact key, inserted when
   missing (the files map's operator[] 0x99e9c0 default-inserts a name with the game's cRZString vtable and refcount 0).
+- cGZDBSDFRecord (lane 261203m) is a real class, `cIGZPersistDBSDFRecord, cGZPersistDBSerialRecord`, built by its own
+  constructor in OpenRecordFile (no stored vtable words); all 23 hookable slots are ours and verified, including the
+  file slots 10-16 (Flush, GetPath, GetFileName, GetExtension, OpenFile, CloseFile, AbortFile) and the deleting
+  destructor 0x99eb00 (an open file is aborted first). Mode 2 copies the existing file to a temporary backup (0x1c255e)
+  before writing; CloseFile removes the backup, AbortFile copies it back. The serial-face adapters take
+  `cIGZPersistDBSerialRecord *` (the face our +4 vtable is named for), which gives matchcheck its vtable tie.
+  Tests: tests/gz_dbsdf_record_file.cpp (fake cRZFile slots, three ways per case: original, adapter, virtual call).
 - GetRecordSize / DeleteRecord / ReadRecord / GetRecordStamp (sub slots 36/41/42/47) work on the file `path + name`
   through a local cRZFile; a file whose only open record is writing answers from that record instead.
 - Constructor 0x99e4c0: the persist segment base (ours), our two hash tables, path, extension map (game vtable 0xe5ed38,
@@ -469,7 +488,7 @@ Saved list of persist resource keys (record class id 0xac506764, interface 0x6cd
 `std::vector<16-byte key, GZServiceAllocator>` at +0x10 (the serializable face's Read/Write run with `this` at +8, so the vector is at
 `this+8` there; the header's `cTSPersistResKeyListSerialFace` covers +8..+0x2c). Factory 0x1f4dc0 (new 0x2c, constructor inline; called by
 the cTSPersistCOMDirector getter; not a known function start, so not hookable until db/missed-functions.jsonl has it), deleting
-destructor = slot 8 0x1f4d20. 0x1f4b70 / 0x1f4ce0 are STL (the vector's `_Resize_reallocate` / zero-fill; 0x9b2fb0 is a second user):
+destructor = slot 8 0x1f4d20. 0x1f4b70 / 0x1f4ce0 are STL (the vector's `_Resize_reallocate` / zero-fill; 0x9b2fb0, its resize, matches 14.40, lane 261205h):
 `vector::resize` reproduces them. Stream format: marker 0xdeadbeef, version (2), count, then per key 4 words (type, group, instance,
 instance high; version < 2 has only 3 and the high word stays as it was); a stream without the marker starts with the count itself.
 A stream that is a persist record (QueryInterface 0xe56b8f03 gives the cIGZPersistDBRecord face) hands out, through the face's slot 15
@@ -525,7 +544,7 @@ contexts in one object. cRZUnknown at +0 (count at +4), then FOUR faces with the
 slots 31..36), 16-byte key +0xf0 (+8 slots 3 / 4 / 8 / 10), `std::list` of counted objects +0x100, counted held object +0x108, -1 at +0x10c. Slot 22 of the
 +0x10 face forwards to the +0xc face's slot 22 through its vtable. Serialized: version 2; the first two tables write their counts through stream
 slot 8 (read back as signed counts) and the +0x38 table is neither written nor cleared by Read.
-Byte matching (tools/matchcheck.py): with the shipped /Oy- flags the matcher fails every function that has a frame (`push ebp; mov ebp, esp`), so only the
+Byte matching (tools/archive/matchcheck.py): with the shipped /Oy- flags the matcher fails every function that has a frame (`push ebp; mov ebp, esp`), so only the
 frameless 6-byte GetClassId matched. `#pragma optimize("y", on)` at the top of the .cpp omits frame pointers for that file (as /Oy would for the
 build; `"y", off` does nothing useful) and 12 more functions then match (key accessors, held object, pair, tail calls through a vtable slot). To match a
 tail call through a slot use `VirtualSlot<Fn>(obj, slot)(obj, ...)` (the original loads the slot into a register; `VirtualCall` emits `jmp [eax]`) and
@@ -692,6 +711,13 @@ hands over should start at refcount 2 so that a missing Release stays visible.
 Left: vf39 0x1e2850 (needs the inline serial-record subclass), 0x1e3c70 (3.6 KB) and 0x1e7230 (6.4 KB segment set-up),
 the 8-byte thunks.
 
+## cRAMWriteRecord and cGZDBSDFRecord's faces (lane 261217k)
+
+- cRAMWriteRecord (`src/gz/cRAMWriteRecord.{h,cpp}`, anonymous namespace, 0x58 bytes) is a cGZPersistDBSerialRecord that collects
+  writes in a std::vector<char>. Its one builder, the thumbnail writer 0xb71120, is still the game's and has the constructor
+  inlined, so our bodies are reached by five slot hooks; they can go once 0xb71120 is ours.
+- cGZDBSDFRecord's 26 adjustor thunks come from the compiler's vtables; `cGZDBSDFRecord_FaceSlots` runs each against the game's.
+
 ## cTSPersistSystem (lane FK)
 
 Done: primary slot 39 OpenRecord 0x1e2850 and its debug compare 0x1dacb0 (CompareRecordContents) by difftest + mutants
@@ -771,9 +797,10 @@ Left: 0x1e3c70 (3.6 KB; lane FL did 0x1e7230), the 8-byte thunks.
 
 - The live object is now our class (`cTSPersistSystem` at the end of src/ts/cTSPersistSystem.h; constructor, destructor and
   forwarding overrides in src/ts/cTSPersistSystemShape.cpp): our six vtables, our constructor (0x1d8b90) and destructors
-  (0x1d9cb0, 0x1da310), and the base as a twin class `gz::cGZPersistResourceManager` (src/gz/cGZPersistResourceManagerShape.*,
-  constructor 0x9b3f30, destructors 0x9b4120 / 0x9b41d0) over the hook-shaped struct's bodies. The bodies are unchanged:
-  every slot forwards to the hook-shaped member. Bisect switch: the hook 0x1d8b90.
+  (0x1d9cb0, 0x1da310), and the base class `cGZPersistResourceManager` (src/gz/cGZPersistResourceManager.{h,cpp}, constructor
+  0x9b3f30, destructors 0x9b4120 / 0x9b41d0; one real class with named slots since lane 261207q: hooks reach virtuals
+  through `cGZPersistResourceManagerAdapters`, never a member address, and tests take inherited bodies from
+  tests/gz_persist_resource_manager_ours.h). Bisect switch: the hook 0x1d8b90.
 - The four unmapped thunks are now verified without a hook (our vtable's compiler code): 0x1dab30 / 0x1e3980 (primary
   AddRef / Release), 0x1da053 (+8 deleting destructor), 0x1e012a (provider slot 0 -> ITS 10).
 - Facts: the base is built only inside 0x1d8b90; 0x1d9cb0 is called only by 0x1da310, which is reached only through the +8
@@ -898,6 +925,162 @@ adapters dropped as "in effect through callers").
   `db/missed-functions.jsonl`. The five original STL instantiations (0x4ded40, 0x4dedc0, 0x4def60, 0x4df000, 0x4dfc90)
   stay `reimplemented`, in effect through callers only.
 
+## cTSObjectSelector (lane 261201e): the object catalogue's per-object handle, clean-core class
+
+What it is: one selector per object resource the object folder (cTSObjectFolder) finds in a package. It holds the
+object's definition (cITSObjectDefinition), its source and private file refs, its behaviour (cITSBehavior), its names,
+and the resources loaded on first use: the function table (0x4f424a66), the tree table (0x54544142, from the sim
+service, announced with message 0xa3), the catalogue resource (0xfb7e1e6c, named "*" + the selector's name when it has
+no name) and the slot loaders (0xfba4da52, one per slot id in an unordered map at +0xa8). Load references (slots 60-63,
+the keep-loaded flag) decide when Unload (slot 74) drops them again. The +4 face is the cIGZPersistResource key
+{0x5b12bf90, group, instance, resource}; the save table uses the save index and mismatch flag (slots 44, 57-59).
+
+- Source `src/ts/cTSObjectSelector.{h,cpp}`: real class with bases cITSObjectSelector (+0, 81 slots) and
+  cIGZPersistResource (+4, 12 slots), named members, virtuals in slot order; names and signatures recorded tentative
+  in Ghidra. Standalone shape: the factory 0x4d9870 is hooked (every selector gets our tables), slot 65 keeps an RVA
+  adapter for the build-mode tools' direct calls, every other row is `"in_effect": "callers"`.
+- Tests `tests/ts_object_selector.cpp` with the shape header `tests/ts_object_selector_shape.h`: every slot of both
+  faces through each side's own vtable (original factory vs Create), 60 seeds per slot, members planted, recording fakes
+  for every collaborator (svcfx), members, strings, the slot-loader map, fakes' calls and counts compared;
+  ObjectSelector_Construct (members as built), ObjectSelector_IsPlacementFlagSetAdapter.
+- Still raw (receivers not established): ClassifyObject's argument slot 10 (two calls); the globals' slot 25, its
+  slot 7 and the found object's slots 4 / 7 (GetGlobalObjectValue / 2). mExtra is held as cIGZUnknown.
+- Pitfalls: GetTreeCheckA / B read the function table without a null check (the game always has one there); the
+  tree-table message is dereferenced even when the allocation fails (unreachable in practice); slot 24 leaves eax
+  undefined (void here).
+
+### Lane 261201n: the selector's neighbours
+
+- cEdithObjectTypeAttribute (`src/ts/cEdithObjectTypeAttribute.*`): real class, Create hooked, slots trapped, verified.
+- The two persist resource manager getters 0x20deb5 / 0x20db69 (`src/rz/ServiceGetters.h`): hooked, verified.
+- cEdithObjectDefinition (`src/ts/cEdithObjectDefinition.*`), the OBJD resource: a real class since lane 261225a, and so is
+  cTSPersistResourceT<cEdithObjectDefinition, 'OBJD'> (`cTSPersistObjectDefinition`, 0x140 bytes, faces at +0x128 and
+  +0x12c). Only its factory 0x416180 is hooked; every definition comes from it.
+  The record: the name in 0x40 bytes, the version (0x8d written; 0x88 has 0x9c bytes of fields, up to 0x8d 0xd4, any other
+  none), the fields after the version's two, and the name again as a counted string that `Read` leaves alone.
+  Layout: 0x6c 16-bit fields at +4, ten pointers at +0xdc that make indices 0xc9..0xd2 32-bit views of the word pairs
+  0, 0xe, 0x46, 0x48, 0x5c, 0x15, 0x17, 0x1d, 0x34, 0x40, the name (cRZString) at +0x104, the count at +0x124.
+  GetFieldAddress answers a pair's high word (0x1, 0xf, ...) with the pair's address (a jump table in the original).
+- cTSObjectSelector and cTSObjectFolder call the definition through `ifaces::cITSObjectDefinition` (named slots).
+- Still open (large classes; the selector's calls into them are named where the slot facts are settled):
+  cEdithObjectFunctionTable, cTSCatalogResource, cTSObjectFileRef.
+- Generator limit: `tools/ifacegen.py` maps unknown pointer types to `void *`, so cIGZString parameters of the
+  definition's GetName / SetName are `void *` in the interface.
+
+### Lane 261219c: cTSObjectFolder loaders (0 original calls; class not finished)
+
+- Loaders in `src/ts/cTSObjectFolderLoad.cpp`: LoadObject 0x4d76a0, LoadCustom 0x4cfc20, ImportPackages 0x4d5d00,
+  ReadGlobalName 0x4d8850, SkipInterval 0x4d3980 (86 bytes, not 3). All `verified`, `in_effect: "callers"` + traps.
+  STL helpers they call (vector/tree/string instantiations) keep no rows.
+- Shared helpers in `src/ts/cTSObjectFolderParts.h`; test world shared by both tests in `tests/ts_object_folder_world.h`.
+- Calls go through typed interfaces (persist system incl. OpenSegmentFromValues slot 21, resource manager, DB segments,
+  messages, streams, sim system, property set, command line, object file ref, behaviour incl. slot 15
+  GetSemiGlobalSource). The "lot scripts" list holds the save table's missing objects: cITSMissingObject (class
+  0x5b7ebdb1), slot 6 GetObjectType (+0x2c), slot 7 GetSaveIndex (16-bit, +0x30).
+- Still raw, pending interface facts from other classes: the behaviour primitives' slot 10 (`cTSBehavior::mPrimitives`,
+  class unknown), the 0xeda4decd tree face slot 3, and NewGuidTranslation's stored vtable word (belongs to
+  GUIDTranslation, `src/ts/ObjectSaveTypeTable.h`).
+
+## cRZSerializableStream and cTSPersistDBRecord (lane 261202f): real classes
+
+- **Shape.** `cRZSerializableStream : cRZOStream, cRZIStream, cIGZSerializableStream` (src/rz/cRZSerializableStream.h)
+  and `cTSPersistDBRecord : cRZSerializableStream, cITSPersistDBRecord, cIGZPersistDBRecord`
+  (src/ts/cTSPersistDBRecord.h), bases in the game's RTTI order, so the five subobjects sit at +0, +0x10, +0x20, +0x38
+  and +0x3c. The two record interfaces (src/ts/cITSPersistDBRecord.h, src/gz/cIGZPersistDBRecord.h) take the stream
+  interfaces' signatures where their slots share bodies, so one override serves every face. cTSPersistSystem's
+  CreateRecord holds the new record in a `cRZAutoRefCount<cTSPersistDBRecord>`.
+- **Adapters.** Every hooked face slot is the one-statement form
+  `static_cast<C *>(face)->C::f(args)`, so matchcheck v7 ties the row to our vtable's member (the `__assume` +
+  reference-cast form matched by the adapter itself but lost Write, ReadBytes and SetHighFlags: the members are what
+  match). 12 of the 13 match rows still match; SetVoid (0x9cbeed) does not, since the override returns cIGZOStream's
+  `uint32_t` and the original sets only al.
+- **Tests.** Face slots go through the adapters, shared and `jmp` slots through qualified members on the whole object;
+  table words are mapped with `vtpair::ToGame` (docs/lane/test/shape-classes.md). Narrowings, written in the tests and
+  the status rows: the null-this probes of the face getters are gone (no caller passes null), the bool setters and seeks
+  compare al, Close compares the truth of al.
+- **Naming conflict.** The generated ifaces (build/generated/ifaces) name cITSPersistDBRecord slot 9 `GetCurrentData`
+  and slot 12 `GetPosition`; the hand-written interface uses GetData and GetHeaderSize (slot 12 is the header size, and
+  cIGZPersistDBRecord already has a GetPosition at its slot 12).
+
+## Saved-data segment `cTSPersistDBSegmentT<cTSPersistDBSegmentWithRollbackT<cGZDBSegmentPackedFile>>` (lanes 261205h, 261214m)
+
+`cTSPersistDBSegmentT<cTSPersistDBSegmentWithRollbackT<cGZDBSegmentPackedFile>>` (0x208 bytes, 5 vtables: `0xda582c` +0,
+`0xda5920` +4, `0xda59ec` +440, `0xda5a18` +448, `0xda5a54` +452) is now a real polymorphic C++ hierarchy in
+`src/ts/cTSPersistDBSegmentT.{h,cpp}` inheriting `cGZDBSegmentPackedFile`, `cITSPersistDBSegmentWithRollback` (+0x1b8,
+IID `0x8ceec300`), `cITSPersistDBSegment` (+0x1c0, IID `0x3b2271bb`), and `cIGZPersistDBSegmentNamespace` (+0x1c4, IID
+`0xad095a01`), with all 5 vtable pairs registered in `tests/vt_pairs.cpp`. Verified (`tests/ts_persist_db_segment_keys.cpp`,
+46/46 mutants killed, 0 survived, 0 invalid, including `cTSPersistDBSegmentPackedFileAdapters` via routed vtables and
+`cGZDBSegmentPackedFile::~cGZDBSegmentPackedFile` `0x9a7500`):
+- Factory `0x1d2b60`, deleting destructor `0x1d22b0` (+4 thunk `0x1d2233`), and base non-deleting destructor `0x9a7500`
+  (`cGZDBSegmentPackedFile::~cGZDBSegmentPackedFile`, hooked in `cGZDBSegmentPackedFile.cpp`).
+- Core & rollback overrides: `QueryInterface` `0x1d4000` (+4/+440/+448/+452 thunks), `Shutdown` `0x1d4570` (+4 thunk
+  `0x1d4591`), `Compact` `0x1d29f0`, `Open` `0x1d3ee0` (sets `mUntranslated` when `{0x50544250,0,0,0}` `'PBTP'` exists),
+  `Close` `0x1d26f0`, `Flush` `0x1d3b10`, `CloseRecord` `0x1d2700` (notifies `cITSPersistSystem::RegisterSegmentForKey`
+  when access bit 1 is set), `BeginRollback` `0x1d44d0`, `IsUnchanged` `0x1d26a0`, `EndRollback` `0x1d29c0`, and
+  `Rollback` `0x1d2f30` (reopens and optionally deletes empty segments via `cGZPersistResourceKeyFilter`).
+- Key translation & key status: `AddOnLoadKeyTranslation` `0x1d24b0`, `AddForSaveKeyTranslation` `0x1d2440`, `SetKeyStatus`
+  `0x1d2600`, `GetKeyStatus` `0x1d4170`, plus existing `Translate` `0x1d45e0`, `MapKeyOnLoad` `0x1d4680` (+452 thunk
+  `0x1d46b3`), and `MapKeyForSave` `0x1d46c0` (+452 thunk `0x1d46f3`).
+- Folded bodies shared with unrelated unreplaced classes (`0x1d3da0` +0 slot 59, `0x1d4530` +440 slot 9) are implemented
+  in our vtables and tested through them, never hooked, and kept `mapped` per `docs/verification.md`.
+
+## Directory-files segment `cTSPersistDBSegmentDirectoryFilesT<cTSPersistDBSegmentWithRollbackT<cGZDBSegmentDirectoryFiles>>` (lane 261214zb)
+
+`cTSPersistDBSegmentWithRollbackT<cGZDBSegmentDirectoryFiles>` (`0x110` bytes, 3 vtables: `0xda54d0` +0, `0xda5568` +4,
+`0xda5634` +248) and `cTSPersistDBSegmentDirectoryFilesT<cTSPersistDBSegmentWithRollbackT<cGZDBSegmentDirectoryFiles>>`
+(`0x120` bytes, 4 vtables: `0xda5660` +0, `0xda56f8` +4, `0xda57c4` +248, `0xda57f0` +272) are now real polymorphic C++
+classes in `src/ts/cTSPersistDBSegmentDirectoryFilesT.{h,cpp}` inheriting `cGZDBSegmentDirectoryFiles`,
+`cITSPersistDBSegmentWithRollback` (+248, IID `0x8ceec300`), and `cITSPersistDBSegment` (+272, IID `0x3b2271bb`), with
+all 7 vtable pairs registered in `tests/vt_pairs.cpp` (and `cITSPersistDBSegmentWithRollback`/`cITSPersistDBSegment` slot
+3 renamed to `GetPersistDBSegment` to avoid a return-type clash with `cGZDBSegmentDirectoryFiles::AsPersistDBSegment`).
+Verified (`tests/ts_persist_db_segment_dirfiles.cpp`, **42 verified / 5,383 B**, **6 mapped / 42 B**; 33/33 mutants
+killed, 0 survived, 0 invalid, covering all methods and `cTSPersistDBSegmentDirectoryFilesAdapters` via routed vtables
+and direct adapter calls):
+- Factory `0x1d2a10`, deleting destructors `0x1d2250` (+4 thunk `0x1d222b`) and `0x1d2370` (+4 thunk `0x1d223b`), and
+  base non-deleting destructor `0x1d2010`.
+- Rollback lifecycle & record routing: `QueryInterface` `0x1d3f90` / `0x1d4080` (+4/+248/+272 thunks), `AddRef`/`Release`
+  +248/+272 adjustor thunks (`0x1d2538`, `0x1d41d8`, `0x1d252d`, `0x1d41cd`, `in_effect: "callers"`, trapped), `Log`
+  `0x1d3f50`, `Shutdown` `0x1d45a0` (+4 thunk `0x1d45ba`), `Flush` `0x1d3af0`, `GetPersistDBSegment` `0x1d26c0` (+272
+  thunk `0x1d26d2`), `BeginRollback` `0x1d4220` (creates shadow `cGZDBSegmentDirectoryFiles` at `<path>.0/` or
+  `<path>.0`), `IsUnchanged` `0x1d2680`, `EndRollback` `0x1d27c0`, `Rollback` `0x1d2d50` (directory/file cleanup via
+  `PathAttributesMatch`/`RemoveDirectoryPath`/`PathDelete`), and all 10 `Do*` record methods (`0x1d39c0`, `0x1d33d0`,
+  `0x1d36c0`, `0x1d3170`, `0x1d3100`, `0x1d3090`, `0x1d3240`, `0x1d38f0`, `0x1d3a70`, `0x1d3430`).
+- `ORIGINAL-BUG` in `DoGetResourceKeyList` (`0x1d3430`): at `0x1d34a3` the original calls
+  `cGZPersistDBSegment::GetResourceKeyList` (`0x99ce70`) on `this`, which re-acquires `mLock` and dispatches virtually
+  back into slot 45 (`0x1d3430`, infinite recursion whenever rollback is active). Our implementation calls the base
+  class's non-virtual `cGZDBSegmentDirectoryFiles::DoGetResourceKeyList` directly; the active difftest dispatches our
+  side through our unmodified compiler-emitted vtable and redirects slot 45 only on the original side's vtable copy.
+- Segment metadata & key status: `GetSegmentGroup` `0x1d3b40`, `SetSegmentGroup` +272 thunk `0x1d44fa`,
+  `MapKeyForSave`/`MapKeyOnLoad` `0x1d4660`, `SetKeyStatus` `0x1d2580`, `GetKeyStatus` `0x1d4120`.
+- `slotaudit.py` `.?AV?$` template-short-name limitation (named exception, matching `261214m`): `slotaudit.py` cannot
+  strip `.?AV?$` prefixes and therefore flags the 5 verified overrides on `cTSPersistDBSegmentDirectoryFilesT`:
+  `QueryInterface` +0/+4/+248 over `0x1d4080` (`0x1d3f90`, `0x1d3fd3`, `0x1d3fe6`), `Log` +0 slot 30 over `0x300a0`
+  (`0x1d3f50`), and deleting destructor +4 slot 33 over `0x1d2370` (`0x1d222b` -> `0x1d2250`). All 5 are overridden in
+  `src/ts/cTSPersistDBSegmentDirectoryFilesT.{h,cpp}` and verified.
+- Folded `shared_vf_*` bodies shared with unrelated unreplaced classes (`0x1d3f80`, `0x1d44f0`, `0x1d3db0`, `0x1d3ae0`,
+  `0x67ef90`, `0x1d3aa0`, 6 rows / 42 B) are implemented in our vtables and exercised through them, never hooked, and
+  kept `mapped` per `docs/verification.md`. Pure STL helpers (`0x1d1ca0`, `0x1d1ed0`, `0x1d1f80`, `0x1d14c0`)
+  remain the toolchain's. (`0x99e8f0` is not one: it is `~cGZDBSegmentDirectoryFiles`, which `0x1d2010` ends in.)
+
+STL checked against MSVC 14.40 (`tools/stlprobe/probe_cleancore.cpp`, families 17-22; rows in db/library-matches.jsonl):
+0x9b2fb0 (vector<key, ServiceAlloc>::resize) and 0x20fadb (list `_Tidy`, six more siblings) match whole (both flagged
+`family_likely`: the probe builds them over stand-in element types, so their callees' relocations do not confirm
+the exact instantiation and the row's name is the family's); 0x9a3c90 (495 of its
+500 B) and 0x1be8b6 (291 of 346 B) are prefix matches of the vector insert helpers, built `/EHa` (they keep the
+catch(...) that /EHsc drops). 0x1f4b70 (the resize's reallocation:
+/O1's EH prolog with /O2 inlining), 0xa7b0f0 (a vector constructor with `_Buy_nonzero` out of line) and 0xb0bb50 (equal_range
+with lower/upper_bound inlined) are STL that no flag set reproduces; they stay the game's and are not reimplemented.
+
+## Resource key filters' IsKeyIncluded (lane 261206h)
+
+Verified and hooked (tests/persist_key_filters.cpp, `src/hook/tables/PersistKeyFilters.cpp`): the type filter's slot 3
+0x1e1fc0 (`gz/cGZPersistResourceKeyFilterByType.h`: the key's type equals the filter's) and the duplicate-skipping
+filter's slot 3 0x1e1ff0 (`ts/cTSPersistResourceKeyFilterIgnoreDuplicates.{h,cpp}`, a class of its own from cTSPersistSystem's
+anonymous namespace): a key already in its seen set (+0x18, a `std::set` of keys in the game's MSVC layout) is excluded,
+otherwise matched on type (with group when asked) or group alone, and included keys are added. The test compares the
+set node by node (key, colour, parent and children). Left: cTSPersistSystem.cpp still fills these filters' fields by
+hand where it builds them; converting those call sites to the class's constructor belongs with that class.
+
 ## Pitfalls seen
 
 - (lane NU) The original dither fills its error rows with `rep stosd`; fill the same words, not just the used ones.
@@ -935,7 +1118,310 @@ adapters dropped as "in effect through callers").
 ## Left (from the backlog, 2026-11-03)
 
 - cTSWantSimulator: 28 vtable slots still game code (slot 52 11.7 KB, 53/58/59 ~2.3 KB each, Import 1.3 KB, DoMessage 648 B; GA's list in the class status notes); P16 rest (IV): 22 remaining functions. The loaders' remaining entries are expat handler default bodies folded across classes (not class code).
-- cGZPersistResourceManager vf17 0x9b4df0, vf19 0x9b49f0, vf20 0x9b5380: verified by byte match until QN made the key filter class ours; need a differential test (a manager object with fake locks and slots) to return to verified. It must also exercise our key-filter class (IsKeyIncluded, QueryInterface iid 1, Release): coordinator mutants on all three survived (2026-10-30), nothing reaches it yet.
-- cTSPersistSystem row of the Left table says 13 left, candidates.py shows 0: correct it. 0x1e5200 SetKeyedObject and 0x1e3b10 vf168_56 dropped to reimplemented (byte match drifted, HI `--drift`; 5 more slots lost the match but keep their difftest).
+- cGZPersistResourceManager vf17 0x9b4df0, vf19 0x9b49f0: verified again (lane 261226zzf, GZPersistResourceManager_KeyListsOfType, which also exercises our key-filter class: IsKeyIncluded, QueryInterface, the counts).
+- cTSPersistSystem row of the Left table says 13 left, tools/archive/candidates.py shows 0: correct it. 0x1e5200 SetKeyedObject and 0x1e3b10 vf168_56 dropped to reimplemented (byte match drifted, HI `--drift`; 5 more slots lost the match but keep their difftest).
 - cTSPersistResKeyList_Create 0x1f4dc0 hook is skipped in every game run ("site doesn't match"; hand CRC by lane DW): fix the CRC (relocations?) or the function-start fact; its 4 dropped slots' traps rest on it.
 - cTSFloatConstants (20 functions, ~2.2 KB) as a class, then cTSNeighborhoodConstants vf3 Load 0x47a630, cTSConstantsClient vf0/vf2, cTSAutonomyConstantsClient vf4 0x417030 (NN).
+
+## Strict-core persist classes (lane 261208a)
+`cTSPersistContext` (interfaces in `src/ts/cITSPersistContext.h`, resources' state face `cITSPersistResource.h`),
+`cTSResourceFactoryForIGZSerializable`, `cTSPersistResKeyList`, `cGZPersistResourceFactory` (and the buffer factory) and
+`cGZPersistCacheStrategyBasic` are real classes; their RVA hooks are adapters calling the member qualified. Left to do:
+the factories that hold a `cGZPersistResourceFactory` as raw storage (game tip, effects, gimex, scene graph) still
+`reinterpret_cast` to it instead of inheriting.
+`tests/vt_pairs.cpp` pairs the persist factory (0xe603e4), the IGZSerializable factory (0xda6e90) and the context
+(0xda7228) since this lane.
+
+## Sims2Pack archive writer & XML manifest handler (lane 261214zd)
+Verified and hooked (`src/ts/cTSArchiveWriter.{h,cpp}`, `src/ts/cTSArchiveXMLHandler.{h,cpp}`,
+`src/hook/tables/cTSArchiveWriter.cpp`, `tests/ts_archive_writer.cpp`, 40 functions / 12,989 bytes verified, 46/46
+mutants killed; includes 4 cross-family folded `shared_vf_*` bodies / 55 bytes implemented natively in our vtables
+without hooking):
+- `cTSArchiveFileInfo`, `cTSArchiveWriterFileEntry`, `FormatArchiveGuid` (`0xcca1f0`), `ParseArchiveGuid` (`0xccc2e0`).
+- `cTSArchiveWriter` (`cITSArchiveWriter` interface, COM factory `Create` `0xcca760`, `SetFileName`, `SetType`,
+  `AddFile`, `AddFileInfo`, `AddLocaleDescription`, `AddRequiredPack`, `SetGameVersion`, `WriteHeader` `0xccc430`,
+  `Write` `0xccbb20` preserving ORIGINAL-BUG `0xccbb82..0xccbb98` returning `true` when `WriteHeader` fails).
+  `WriteHeader` stores `cTSProductInfo::RunningProduct` (`0xb39350`) as the code version.
+- `cTSArchiveXMLHandler` (6-face MI Expat handler; `XmlElement`, `StartElement`, `EndElement`, `CharacterData`,
+  `ResetCurrentFile`, `LookupTag`, `GetAncestorTag`; the 5 MI `QueryInterface` adjustor thunks are `in_effect: "callers"`
+  and trapped). Vtable pairs registered in `tests/vt_pairs.cpp`.
+
+## Sims2Pack archive reader (lane 261214zm)
+Verified and hooked (`src/ts/cTSArchiveReader.{h,cpp}`, `src/hook/tables/cTSArchiveReader.cpp`,
+`tests/ts_archive_reader.cpp`, 27 functions / 5,445 bytes verified, 0 `original_calls`, 32/32 mutants killed across 6
+batches):
+- `cTSArchiveReader` (`cITSArchiveReader` abstract interface iid `0x2d524d58`, vtable `0xeb9084` +0 registered in
+  `tests/vt_pairs.cpp`, 21 slots including folded `AddRef` `0x148fb0`, `GetFileName` `0x142840`, and `GetType`
+  `0x23eec0` implemented natively without hooking cross-family bodies).
+- COM factory `Create` (`0xcca700`), constructor (`0xcc8920`), destructor (`0xcc98a0`), deleting destructor
+  (`0xcc9d20`), `ReadHeader` (`0xccb300`, reuses `cTSArchiveXMLHandler` and `cIGZExpatXmlParser`), metadata query
+  slots 7–15, `SetDestinationDirectory` (`0xccb6e0`), `ExtractAllFiles` (`0xcca330`), `ExtractFile` (`0xcca590`),
+  `WriteHeaderToFile` (`0xccbe00`), `ExtractFileToPath` (`0xcca220`), plus helpers `GetArchiveFileBaseName`
+  (`0xcca800`), `ArchiveFileHasGuid` (`0xccb2b0`), `AttachArchiveXmlHandler` (`0xccb930`), and
+  `SetArchiveXmlHandlerLanguage` (`0xccc2a0`).
+
+## Buffer codec callees, cursor resource/factory, string resource factory (lane 261215a)
+Verified and hooked (18 functions verified, 0 `original_calls`, 32/32 mutants killed across 6 batches; 5 vtable pairs
+registered in `tests/vt_pairs.cpp`):
+- **`cGZBufferResource` codec callees (`src/gz/cGZBufferResource.{h,cpp}`, `db/status/cGZBufferResource.jsonl`):**
+  `cGZBufferResource::DecodeBmpPixels` (`0x9c44d0`, preserving `ORIGINAL-BUG`s on 24->24 solid white fill and 24->32
+  stride/4 byte-stepped dword copy), `CompressBuffer` (`0x9b6670`), and `DecompressBuffer` (`0x9b6860`, guarded via
+  `RefPack::Decompress` against output overflow). Both `cGZBufferResource` and `cGZPersistBufferResourceFactory`
+  switched to our implementations with 0 `original_calls`.
+- **`cRZCursorResource` & `cRZCursorResourceFactory` (`src/rz/cRZCursorResource*.{h,cpp}`,
+  `src/hook/tables/cRZCursorResource.cpp`, `db/status/cRZCursorResource.jsonl`):** Real MI classes (`0xe6153c`+0 /
+  `0xe61574`+28 and `0xe614f4`+0 / `0xe61528`+16); cross-family folded slots `0x9c3d60` (`SetCursor`) and `0x9c1f70`
+  (`QueryCursor`) implemented natively without hooking.
+- **`cRZStringResourceFactory` (`src/rz/cRZStringResourceFactory.{h,cpp}`,
+  `src/hook/tables/cRZStringResourceFactory.cpp`, `db/status/cRZStringResourceFactory.jsonl`):** Real class
+  (`0xe5ffdc`+0); cross-family folded deleting destructor `0x9b3010` (`shared_vf_9b3010`) overridden natively and
+  recorded unhooked `verified`.
+
+## Token records (lane 261215d)
+A token record is a resource stored as named, typed arrays ("tokens"), in text (`TKT1`) or binary (`TKB1`) form. The
+resource implements `cIGZPersistTokenResource` (no implementer is known in the game) and reads or sets values by token
+definition `{id, type, count}` (`cGZPersistTokenDef`). 145 functions / 13,298 bytes, no `original_calls`.
+- **`cSLTokenResourceFactory` (`0xe606b4`, `src/gz/cSLTokenResourceFactory.*`):** `Read`/`Write` a resource by opening a
+  `cSLTokenRecord` on the serial record and handing it to the resource. Created by `Create` (`0x9b31e0`).
+- **`cSLTokenRecord` (`0xe6061c`, `src/gz/cSLTokenRecord.*`):** fields in a `std::map` by token id. Opening for read loads
+  every token up to the end definition `{1, 3, 1}`; a record open for write stores them when closed or destroyed.
+- **`cSLTokenFieldBase` (`0xe60824`) and `cSLTokenField<T>` (`src/gz/cSLTokenField.*`):** one template for the 12 tables.
+  `GetValue`/`SetValue` exist for nine types; a field refuses every accessor but its own type's.
+- **`cSLTokenSerialRecordIO` (`0xe606ec`, binary) and `cSLTokenSerialRecordIO_Text` (`0xe6075c`),
+  `src/gz/cSLTokenSerialRecordIO.*`:** token codecs on a `cIGZPersistDBSerialRecord`.
+- **Not hooked:** `0x9ba6c0` and `0x9bbc80` are folded across the int32/uint32/float field tables, and `0x1474b0`,
+  `0x148fb0`, `0x4576f0`, `0x1f62f0` across classes. Our own tables carry native overrides for all of them.
+- **Original bugs kept** (marked in the source): double fields refuse the double accessor (`0xe60c50`); int8, int16 and
+  uint64 fields have no accessor; uint64 has no text reader (`0xe6075c`); a failed write is not reported (`0x9bc0a0`);
+  a replaced field leaks (`0x9b9fd0`); the text resource-key reader leaves the fourth field (`0x9bb470`);
+  text floats and doubles lose precision (`%f`, `%g`: `0x9bc840`, `0x9bc910`).
+- **Guarded instead of copied:** new numeric arrays are zeroed; the original leaves them uninitialised (`0x9b9a80`). When
+  a text uint8 or uint16 token cannot be read, 0 is stored; the original (`0x9bb1a0`, `0x9bb1c0`) stores the low byte or
+  word of the reader's own `this`, which its uninitialised local's stack slot holds. The tests do not compare those bytes.
+
+## Strict-core persist unblocker: `cTSPersistDBSegmentInfo`, `cTSPersistSpeculativeLoader`, and `cTSPersistSystem` helpers (lane 261215e)
+Verified and hooked (11 newly verified functions + `cTSPersistSpeculativeLoaderPhysicalLayer::DeletingDestructor` `0x1f7690` cleaned of its last `OriginalFunction` call; 0 `original_calls` across `cTSPersistDBSegmentInfo.cpp` and `cTSPersistSpeculativeLoader.cpp`):
+- **`cTSPersistDBSegmentInfo` (`src/ts/cTSPersistDBSegmentInfo.{h,cpp}`, `src/hook/tables/cTSPersistDBSegmentInfo.cpp`, `db/status/cTSPersistDBSegmentInfo.jsonl`, `tests/ts_persist_db_segment_info.cpp`):**
+  Completed the final 4 `mapped` vtable slots (`0x1e0a60` `SetFromFilePath`, `0x1e0bd0` `SetInfo`, `0x1e4f40` `SetPath`,
+  `0x1e5090` `SetFolderAndName`), their helper `0x1e52f0` (`UpdateGroupFromFolder`), and its two private expansion/base-path
+  classifiers (`0xb391b0` `FindExpansionPathIndex`, `0xb394d0` `IsBaseOrUserDataPath`). All 29/29 verified rows now have 0
+  `original_calls`.
+- **`cTSPersistSpeculativeLoader` (`src/ts/cTSPersistSpeculativeLoader.{h,cpp}`, `src/hook/tables/cTSPersistSpeculativeLoader.cpp`, `db/status/cTSPersistSpeculativeLoader.jsonl`, `tests/ts_persist_speculative_loader.cpp`):**
+  Verified `cTSPersistSpeculativeLoaderLogicalLayer::Update` (`0x1f8d90`, 1,473 B) including the RefPack compressed
+  `cPreloadedRecord` decompression, size-mismatch, corrupt-data, uncompressed, and `mOwner->mExpired` paths. Replaced
+  `OriginalFunction<0x1f7370>` in `cTSPersistSpeculativeLoaderPhysicalLayer::DeletingDestructor` (`0x1f7690`) with the real
+  destructor and hooked/verified `cTSPersistSpeculativeLoaderPhysicalLayer::Destruct` (`0x1f7370`, 207 B), reaching 0
+  `original_calls` across `cTSPersistSpeculativeLoader.cpp`.
+- **`cTSPersistSystem` open helpers (`src/ts/cTSPersistSystem.h`, `src/ts/cTSPersistResourceKeyFilterIgnoreDuplicates.h`, `src/ts/cTSWantSimulatorDump.cpp`):**
+  Hooked and verified the 2 EA helpers: `cTSPersistResourceKeyFilterIgnoreDuplicates` constructor (`0x1d8b10`, 123 B, in
+  `PersistKeyFilters`) and `ts::PersistPathGroupHash::Hash` (`0x1d4a70`, 63 B, `__stdcall`, preserving its `ORIGINAL-BUG`
+  that hashes the first character 7 times). The other 6 helpers (`0x1e6a40`, `0x1e8ce0`, `0x1d7390`, `0x1d84b0`, `0x1d89b0`,
+  `0x1d5b50`) are MSVC 14.40 STL container instantiations already replaced by standard containers in `cTSPersistSystem.cpp`
+  (no status rows recorded for STL); switched the remaining `0x1d89b0` caller in `src/ts/cTSWantSimulatorDump.cpp` to
+  `CountedServiceVector` copy construction.
+
+## `persist-dbpf` tail closure: `CompactBody`, `cGZPersistSurveyorWriter`, `cGZPersistDirectoryWatcher`, `cTSArchiver` (lane 261215f)
+Verified and hooked (35 functions verified across 4 status groups, 41/41 mutants killed across 7 batches; 4 vtable pairs
+registered in `tests/vt_pairs.cpp`):
+- **`cGZDBSegmentPackedFile::CompactBody` (`0x9a83d0`, `1,580 B`, `db/status/cGZDBSegmentPackedFile.jsonl`):** Last
+  unverified function in `cGZDBSegmentPackedFile` promoted to `verified` (128/128 verified, `original_calls: []`).
+  Differential test `cGZDBSegmentPackedFile_CompactBody` in `tests/gz_dbsegment_packed_file_io_info.cpp` exercises
+  1,500 deterministic worlds covering all early exits, hole-extent recovery, empty-index fast path, temp-file rewrite,
+  cache invalidation, `MovePath` rollback, and option/buffering save-restore (5/5 mutants killed).
+- **`cGZPersistSurveyorWriter` (`src/gz/cGZPersistSurveyorWriter.{h,cpp}`, `src/hook/tables/cGZPersistSurveyorWriter.cpp`,
+  `db/status/cGZPersistSurveyorWriter.jsonl`, `tests/gz_persist_surveyor_writer.cpp`):** Real class (`0xe60e84`+0, 40
+  slots; `cIGZPersistSurveyorWriter` in `src/gz/cIGZPersistWriter.h`, 0 `original_calls`, 15 functions verified).
+  Includes COM factory `Create` (`0x9b3170`), ctor (`0x9bf180`), deleting dtor (`0x9bf310`), `WriteRoot` (`0x9bf7c0`,
+  narrowed vs `ORIGINAL-BUG` `0x9bf80d` null-root deref: guards `if (obj != nullptr)` instead of dereferencing null),
+  `AddObject` (`0x9bf370`), `WriteFlaggedObject`, `GetCurrent`, `Clear`, index lookups, and cross-family folded
+  `shared_vf_44c3b0` (`GetResourceCount`) implemented natively without hooking (18/18 mutants killed).
+- **`cGZPersistDirectoryWatcher` (`src/gz/cIGZPersistDirectoryWatcher.h`, `src/gz/cGZPersistDirectoryWatcher.{h,cpp}`,
+  `src/hook/tables/cGZPersistDirectoryWatcher.cpp`, `db/status/cGZPersistDirectoryWatcher.jsonl`,
+  `tests/gz_persist_directory_watcher.cpp`):** Real class (`0xe61184`+0, 15 slots; 14 functions verified, no
+  `original_calls`) on the complete `cIGZPersistDirectoryWatcher` interface. Cross-family folded `shared_vf_151920`
+  (`Release`) and `shared_vf_3bdc80` (`SetUserData`) implemented natively without hooking. `Start` (`0x9c1970`)
+  runs `WatchThreadProc` (`0x9c1a90`) on a thread object; it waits on the stop event and on a
+  `FindFirstChangeNotification` handle (the game does not use `ReadDirectoryChangesW`) and calls
+  `PostChangeNotification` (`0x9c16d0`, game code: it allocates the change message and posts it) for each change.
+  `Stop` (`0x9c19f0`) calls `SetEvent` via `ImportFunction` and polls `cRZStopwatch(4)`. The tests stand in for every
+  Win32 call, so no thread, event or host directory is used.
+- **`cTSArchiver` (`src/ts/cTSArchiver.{h,cpp}`, `src/hook/tables/cTSArchiver.cpp`, `db/status/cTSArchiver.jsonl`,
+  `tests/ts_archiver.cpp`):** Real MI class (`0xdcdf24`+0 `cRZUnknown`, `0xdcdf40`+8 `cITSArchiver`; 9 functions
+  verified including compiler-emitted +8 `QueryInterface` adjustor thunk `0x4f08df`, COM factory `0x4f0320`, `Archive`
+  `0x4f00e0`, `ArchiveLot` `0x4efd50`, and `AddOwnedBusinessLotValuesToFamily` `0x54d850`). No `original_calls`.
+  `ArchiveSim` (`0x4efee0`) names the Sim from the archive description (default `"Sim"`) and has the content support
+  service's `InstallSim` (slot 4, `0x39eb80`) write the pack; `BuildArchivePath` (`0x4f03c0`) makes a
+  unique `.Sims2Pack` path in the packaged lots or Sims directory through `cRZFileName::MakeUniqueName` (`0x1c1853`).
+  Also identified `cITSGlobals::GetUnidentified34()` (+0x34) as `cITSNeighborhoodGroupData`.
+- **Key filters (`src/gz/cGZPersistResourceKeyFilter.*`, `src/ts/cTSPersistKeyFilters.*`,
+  `src/hook/tables/PersistKeyFilters.cpp`, `tests/persist_key_filters.cpp`):** `cGZPersistResourceKeyFilter`
+  (`0xda52a0`) is the base of the 15 key filter tables and owns `QueryInterface` (`0x99b760`) and the deleting
+  destructor (`0x1d23e0`); its `Release` is the cross-family `shared_vf_723ae0`, written natively and not hooked. The
+  Sim (`0xda5d50`), long-term object (`0xda5d38`) and small object (`0xda5d20`) filters each override only
+  `IsKeyIncluded`, which tests the key's resource type.
+- **`cTSProductInfo` (`src/ts/cTSProductInfo.*`):** `RunningProduct` (`0xb39350`, 17) and `RunningProductMask`
+  (`0xb39360`, `1 << 17`): which product this executable is.
+- **`as2::DriveRoot` (`0x1c1d74`) and `as2::VolumeName` (`0x1c20d8`) (`src/app/AppServices2.*`):** a path's drive root
+  and that volume's label; the CD check compares the label.
+
+## `persist-dbpf` standalone-shape cluster (lane 261217h)
+Seven classes with compiler-made vtables; each keeps only its factory or constructor hook (the genetic table also
+`GetGZCLSID`), every other slot is in effect through our vtables with the original trapped. The vtable pairs are in `tests/vt_pairs.cpp`.
+- **`cTSArchiveDesc` (`src/ts/cTSArchiveDesc.*`):** `cITSArchiveDesc`, a `uint32_t` to string map that tells
+  `cTSArchiver` what it packs. `GetString` leaves its output untouched when the key is not set.
+- **`cTSPersistGroupIDTranslation` (`src/ts/cTSPersistGroupIDTranslation.*`):** renames the group of a resource key:
+  listed groups through the map, the others to the default group, or unchanged when that is 0. Its key-translation face
+  is at +0xc.
+- **`cGZPersistBinaryResource` / `cGZPersistBinaryResourceFactory` (`src/gz/`):** a resource that is a plain block of
+  bytes, and the factory that fills it from a database record and writes it back. The factory creates one for any type.
+- **`cTSNeighborGeneticDataTable` (`src/ts/cTSNeighborGeneticDataTable.*`, `src/ts/NeighborDataRef.*`):** the Sims'
+  genetic data objects by neighbor id, with the container face (+4: `Export` / `Import` between neighborhoods) and the
+  persist resource face (+8).
+- **`cTSPersistResourceFactoryNeighborGeneticDataTable`:** creates, reads and writes that table (resource type
+  `0x2c310f46`).
+- **`cTSStartupController` (`src/ts/cTSStartupController.*`, `/O1`):** the application start-up as a message-driven state
+  machine: `Start` (message `0x0cb097e6`) sets the first state, and `Step` (`0xccb098ac`) runs one state and posts itself
+  again until the last one, then posts the finished message. The whole class is ours (lane 261222zs); only its constructor
+  is hooked.
+  **The states** (`StepStateMachine`, `0xc3fd0a`; `cTSStartupControllerSteps.size.cpp`, named in `State`): the window and
+  its device, the interface, a request whose answer it waits for (`0x6ca3d06e` / `0x4ce93d2d`), the cheats
+  (`RegisterGameCheats`, `RunStartupCheats`: `globalStartup.cheat`, `userStartup.cheat`), the shipped data, the content
+  packages, and then one global service per step, each created, handed to `cITSGlobals` and initialised, up to the
+  neighbourhoods and the memories. The command line's `installUserData` (flag `0x8000`) stops after the content is open.
+  Nothing enters state 7, which installs what the Sims Club downloader staged.
+  **The shipped data** (inline in state 8; `CopyShippedDataToUserData`, `cTSStartupControllerShippedData.size.cpp`): what
+  each installed product ships for the user's folder is copied there once. The setting
+  `copiedShippedDataToUserDataFolder` holds the products done, a bit each; a `force...ReInstall` switch per part copies it
+  again, and `templatedev` / `nhdev` keep the neighbourhoods and lots alone. Thumbnail packages are merged record by
+  record, lots go through the lot catalogue's `ImportLotPackages`. A new product also turns downloaded content off
+  (`disableCustomObjects`).
+  **Its steps for downloaded content** (lane 261222ze, `cTSStartupControllerContent.size.cpp`): `ReadContentLog` (`0xc3fa67`) reads the installed packages' versions from the last `uContent.xml`
+  through `cManifestXMLHandler` (`cTSStartupControllerManifest.*`), `OpenContentLog` (`0xc3f885`) starts a new one, and
+  `InstallStagedObjects` / `Skins` / `Patterns` (`0xc3e374`, `0xc3ea24`, `0xc3f189`) copy the records of every staged
+  package that is new or has a higher version into one installed package and delete the staged file. The three share one
+  body; `ContentKind` holds what differs (a pattern update's version is not remembered: ORIGINAL-BUG). Versions compare as
+  text, without case. `AddStagingDirectoryOption` (`0xc3faaf`), `CopyOptionDirectories` (`0xc3d9df`) and
+  `CopyUSToUKEnglishNames` (`0xc3d49a`) are static. The tests' world is `tests/startup_content_world.h`.
+
+## cTSSlot hierarchy, cTSSlotDescriptor and cTSSlotLoader (lane 261219q): real classes
+
+- **Shape.** `cTSSlot` (0x20, `src/ts/cTSSlot.h`) with `cTSObjectSlot` (0x30), `cTSRoutingSlot` (0x50) and
+  `cTSTargetSlot` (0x24), each a two-face class (the slot interface at +0, a second table at +0x20). `cTSSlotDescriptor`
+  (0x58) is a `cIGZSerializable`; `cTSSlotLoader` (0x34) has the loader table at +0 and a `cIGZPersistResource` table at +4,
+  its slot 8 (0x4db980) being BuildSlots. All six construct through their own constructors; the creators (and the loader's
+  class object) are the only hooks, every other method is in effect through their callers.
+- **Names.** Routing slot slot 4 is named `GetRoutingFlags` (the interface table's placeholder `GetOccupantId` is wrong:
+  the word at +0x30 is the routing flag set). The descriptor's fields keep their `mUnidentifiedNN` names where the
+  meaning is not settled; Read/Write are the OBJD-style version ladder (versions 0-10, 0x40-0x47).
+- **Tests.** `ts_slot_descriptor*.cpp`, `ts_slots_shape.cpp`, `ts_slot_loader.cpp` and `ts_slot_loader_services.cpp`.
+  The original BuildSlots grows its list through the game allocator service and registers a function-local static with the
+  image's atexit, so the BuildSlots test builds `GameAllocatorFixture`, patches 0x824cbe to a no-op and saves/restores the
+  allocator service cache/guard cells (0x10c95d4/0x10c95d8).
+
+## cTSCustomContentSupport: import, removal and lot pictures (lane 261222zg)
+
+`src/ts/cTSCustomContentSupportSlice1.cpp`: seven slots of the service's `cITSCustomContentSupport` face (+0x20) and what is
+below them; slots 4 and 12, 14, and 13 are in the next three sections, the rest of the class in
+`src/ts/cTSCustomContentSupport.cpp`. Every function of the class is ours.
+
+- **Importing (slot 11, `ImportFiles`).** Each file is opened as a package (`OpenSources`), installed, closed, and then
+  announced. Category 3 is a lot with its family and people (`InstallLot`): the family is copied into the lot's package,
+  each person into one named after the lot's and the person's id (field 0xca of the package's first `OBJD`), all under the
+  lot catalogue's directory (app option 0x8c5aedd5). Everything else keeps its name in the downloads directory (0x2c900c4c).
+  `CopySources` copies the resources with every group changed to the target package's.
+- **Announcing (`AnnounceImport`)** goes by content type: lots rescan the lot catalogue (message 0xec06fdd1); clothes, Sims
+  and breeds are added to the bin and skin catalogues; objects to the object catalogue (message 0x2df90c05); patterns, paints
+  and fences are parsed by the catalogue; design mode resources go to the material catalogue.
+- **Removing (slots 22 and 24).** The product is asked for its interfaces in a fixed order. The product faces are declared in
+  `cTSCustomContentSupportProducts.h`; the test builds them by hand with virtual base tables, which checks the declarations.
+  An object takes every definition of its resource group with it (`RemoveObject`).
+- **Original bugs kept:** `InstallLot` does not report a package that will not open; `IsInstalled` compares the last open
+  package's version when none is the registered file; `KeepRecords` uses the package of a record that may have none.
+- **Library code, not hooked:** 0x38cf70 (vector resize), 0x38c670 (push_back growth), 0x38ce60 (vector erase), 0x38da20 and
+  0x38ccf0 (set insert and erase), 0x38cc60, 0x38f600 (the element's compiler-made destructor), 0x38d1c0,
+  0x3a00e0 and 0x194c80.
+- **Tests:** `tests/ts_custom_content_support_slice1.cpp` with its fixture `ts_custom_content_support_slice1_fx.h`.
+
+## cTSCustomContentSupport: packing a Sim and importing downloads (lane 261222zo)
+
+`src/ts/cTSCustomContentSupportSlice2.cpp`: slots 4 (0x39eb80, `InstallSim`) and 12 (0x39d400, `ImportDownloads`).
+
+- **Packing a Sim (`InstallSim`)** makes an archive (`cTSArchiveWriter`, type `Sim`) with the outfit's own package (file type
+  `sim`) and one file per record (type `part`), and names the game versions it needs. The packages are closed while the
+  archive copies them.
+  - `CollectParts` (0x391350) reads the outfit's fragment list (key list 0xac506764 in the outfit's group, instance
+    0x43464b4b). Each fragment names a part and its catalogue text. Of the overlays of one family only the first counts; a
+    clothing part whose node is custom content is recorded a second time with the node's package.
+  - `CollectRequirements` (0x39bf30) lists the other packages the outfit is made of (`CollectOutfitPackages` 0x39c580: parts,
+    shapes, nodes, materials and overrides), except `skins.package`, and every product's version as `id.minor.major`.
+  - `ProductOfResource` (0xb61290): the content registry's entry (0 custom content, 1 the base game, 0xffff none); a resource
+    it does not know is custom when it names a creator.
+- **Importing (`ImportDownloads`, message 0xc5).** For each `*.Sims2Import` archive of the downloads directory: its files were
+  downloaded next to it as `<content key><suffix>.Sims2Tmp`, the suffix being the archive name's `_0001`-like ending. Those
+  not installed yet go to `ImportFiles`; they and the archive are deleted afterwards, whatever came of it.
+- **Original bug kept:** the loop that checks the suffix's digits tests the first one every time (0x39d630-0x39d667).
+- **The elements.** `ContentRecord` (0xac bytes) and `ContentImportFile` (0x78 bytes): their compiler-made constructor
+  0x38ec20, copies 0x38ea40 and 0x38df40 and destructors 0x38f6f0 and 0x38f2e0 are hooked, as slots 13 and 14 call them.
+- **Library code, not hooked:** 0x38c250 and 0x38c4b0 (vector growth of the two), 0x38d420, 0x38d150, 0x38c190, 0x3a0040,
+  0x3a04c0 and 0x3a0490 (ranges of them copied, destroyed, freed and cleared), 0x38f020 and 0x38f0b0 (the vectors' destructors),
+  0x38de10 (hash set constructor), 0x38d560 and 0x38d770 (its insert, by path and by key; rehash 0x3a0310), 0x38d940
+  (`std::set<uint16_t>` insert), 0x3a0540 (`push_back` of a record).
+- **Tests:** `tests/ts_custom_content_support_slice2.cpp` with its fixture `ts_custom_content_support_slice2_fx.h`, on top of
+  the one above.
+
+## cTSCustomContentSupport: preparing a Sim for upload, and a lot's family and people (lane 261222zzf)
+
+`src/ts/cTSCustomContentSupportSlice3.cpp`: slot 14 (0x3923f0, `PrepareSim`) and what is below it, and three helpers of slot 13
+(0x391c20, next section): `CollectUpload`, `PackFamily` and `PackPeople`.
+
+- **Preparing a Sim (`PrepareSim`)** makes files in the downloads directory for the web service to send. `CollectParts` and
+  `CollectRequirements` are those of `InstallSim`. A pet's own package is copied there and recorded as a breed.
+  - `ExportSimPictures` (0x39a730): `PetFace.jpg` and `PetBody.jpg` (for people too), made by the thumbnail service
+    (slot 54) from a picture context (class 0x4c7eada6) and framed by slot 28.
+  - `WriteSimMetadata` (0x394dd0): an XML file (root `sacas` for a person, `PetCreator` for a pet) with the names, the
+    pictures, the package, who the outfit is for, the custom parts and every package needed. The web service (0x8bfc2f67,
+    slot 23) writes its own element first. When the file cannot be made, everything is cleaned up (slot 10).
+  - `CollectUpload` (0x39bad0): the records' content keys as counted strings, and the size of all the files together.
+- **Packing a lot's family (`PackFamily`, 0x3963a0)** has the lot catalogue copy it to `familySegmentForUpload.sims`; its
+  unique id is zero meanwhile. **Packing its people (`PackPeople`, 0x3966b0)** copies the packages of each neighbour's group to
+  `characterSegmentForUpload_<guid>.sims` with the group changed, after recording the custom content the neighbour wears.
+  When the framework refuses the group translation, the neighbours after that one are left out too.
+- **Custom packages (`CollectCustomOutfitPackages`, 0x39b480)** walks an outfit as `CollectOutfitPackages` does, but keeps only
+  custom content (`AddCustomPackageOf`, 0x398720) and adds the overlays of the face (`AddOverlayPackages`, 0x38ff60): the
+  face's material names their families in `cafOverlay0` and on, `cafNumOverlays` of them.
+- **A breed's name (`GetBreedName`, 0xb5ce90)** is string 1 of the package's string table 600 (`BreedNamesKey`, 0xb5e0c0).
+- **Original bug kept:** `CollectUpload` uses a record's package without a check (0x39bc62), and `CollectParts` gives its
+  records none: preparing a Sim that wears a listed part ends the game. `InstallSim` does not go that way.
+- **Library code, not hooked:** 0x3a0570 (`push_back` of a string, CRT vector), 0x3a05e0 (the same for the allocator service's
+  vector; growth 0x38c670 with 0x194c80, 0x38d1c0 and 0x3a00e0 below it), 0x38c9a0 (growth of a vector of counted references,
+  allocator service), 0x38c800 (growth of a vector of pointers, allocator service), 0x18c0c0 (growth of a vector of counted
+  references, CRT), 0x1a96a0 (growth of a vector of pointers, CRT), 0x1f1f70 (a vector's destructor), 0x2fe5b0 (a set's
+  destructor), 0x1d8430 (`std::find`), 0x38be30 (`vector<ContentRecord>` assignment), and 0x38c4b0, 0x38f0b0, 0x3a0490 and 0x3a0540 above.
+- **Tests:** `tests/ts_custom_content_support_slice3.cpp` with its fixture `ts_custom_content_support_slice3_fx.h`, on top of
+  the two above.
+
+## cTSCustomContentSupport: preparing a lot for upload (lane 261223l)
+
+`src/ts/cTSCustomContentSupportSlice4.cpp`: slot 13 (0x391c20, `PrepareLot`) and what is below it. What it shares with
+preparing a Sim is in the private header `cTSCustomContentSupportUpload.h`.
+
+- **Preparing a lot (`PrepareLot`)** finds the lot by name in the current neighbourhood and records, in this order: a copy of
+  the lot (`lotSegmentForUpload.sims`, made by the lot catalogue), the custom content it is built of, its family and its
+  people. Records with the same type and content key count once. Then come the pictures (slot 16, and the family's snapshot),
+  the XML file `lot_<content key>.xml`, and the keys and sizes (`CollectUpload`).
+- **What a lot is built of (`CollectLotContents`, 0x398a30)** is learnt by loading the lot into the running world: wall, floor
+  and roof patterns, terrain paints, fences, the fences of half walls, fence arches, then the objects (`AddLotObjects`,
+  0x399f20), which are loaded, looked at and removed again. People and global Sim objects (definition field 0x2a) don't count.
+  An object's materials are asked for only when its own package is custom content (`AddObjectMaterials`, 0x39a100).
+  A package counts when the content registry knows its path.
+- **The XML file (`WriteLotMetadata`, 0x3931c0)**: root `LotCreator`, the web service's element, then `ExchangeMetadata` with
+  the lot (size, zone, value, pictures), its business (owner, rewards, rank, customers), the family with its members (age,
+  young-adult flag, friend count, person data array, aspiration, moniker) and the parts list. `GetAspirationTexts` (0x39ac00) finds the aspiration's name and what
+  somebody of that age, score and gender is called.
+- **Calls the original makes for nothing** are kept where another class's state could change: the family looked up before the
+  file is opened, and each object's name.
+- **Library code, not hooked:** 0x38db80 (`std::map` insert of a package and its record; 0x38cc10 erases the nodes),
+  0x38ede0 (a set's destructor), 0x148bb0 (tree insertion), and 0x38be30, 0x38c4b0, 0x38f0b0, 0x3a0490, 0x3a0540 and
+  0x1f1f70 above.
+- **Tests:** `tests/ts_custom_content_support_slice4.cpp` with its fixture `ts_custom_content_support_slice4_fx.h`, on top of
+  the three above.

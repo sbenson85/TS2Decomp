@@ -33,18 +33,22 @@ using nGZCompGeom::convex::SubS;
 using nGZSceneGraph::cILightRefNode;
 using nGZSceneGraph::cIStandardLight;
 
-constexpr uint32_t kBounceX = 0xffd900;       // the "PosX" / "NegX" bounce axis
-constexpr uint32_t kBounceY = 0xffd90c;       // the "PosY" / "NegY" bounce axis
-constexpr uint32_t kDirections = 0x10d93a8;   // a direction per sample vector (12 bytes each)
-constexpr uint32_t kAdjustFirst = 0xdb5d70;   // int32 per vector: the vector CreateAmbientLight's adjustment weighs
-constexpr uint32_t kAdjustSecond = 0xdb5d88;  // int32 per vector: the one it is weighed against
-constexpr uint32_t kMinSideOne = 0xd9c698;    // the min-side direction's numerator (1)
-// The bounce lights' fixed colours, light 0 to 4 (mFixedBounce).
-constexpr uint32_t kFixedColors[5] = {0xffd9a0, 0xffd9ac, 0xffd9b8, 0xffd9dc, 0xffd9d0};
+// The game's tables, read from the image: the bounce lights' axes, the six sample directions (+X, -X, +Y, -Y, +Z, -Z;
+// 0x10d93a8, made at start-up from the axes 0xffd900 / 0xffd90c / the up normal, each followed by its negation, so the
+// zeros of the negated ones are -0), the pair tables CreateAmbientLight's adjustment weighs, the fixed bounce colours
+// and the min-side direction's numerator.
+constexpr float kBounceX[3] = {1.0f, 0.0f, 0.0f}; // the "PosX" / "NegX" bounce axis (0xffd900)
+constexpr float kBounceY[3] = {0.0f, 1.0f, 0.0f}; // the "PosY" / "NegY" bounce axis (0xffd90c)
+constexpr float kDirections[6][3] = {{1.0f, 0.0f, 0.0f},  {-1.0f, -0.0f, -0.0f}, {0.0f, 1.0f, 0.0f},
+                                     {-0.0f, -1.0f, -0.0f}, {0.0f, 0.0f, 1.0f},  {-0.0f, -0.0f, -1.0f}};
+constexpr int32_t kAdjustFirst[6] = {2, 3, 1, 0, 0, 1};  // 0xdb5d70: the vector CreateAmbientLight's adjustment weighs
+constexpr int32_t kAdjustSecond[6] = {1, 0, 3, 2, 5, 4}; // 0xdb5d88: the one it is weighed against
+constexpr float kMinSideOne = 1.0f;                      // 0xd9c698
+// The bounce lights' fixed colours, light 0 to 4 (mFixedBounce; 0xffd9a0, 0xffd9ac, 0xffd9b8, 0xffd9dc, 0xffd9d0).
+constexpr float kFixedColors[5][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
+                                      {1.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 1.0f}};
 
 constexpr uint32_t kDirectionalLightClass = 0xc9c81ba3; // a director's class (with sg/cLightingManagerDetail.h's)
-
-const float *GameVector(uint32_t rva) { return GameAddress<const float>(rva); }
 
 void SetNodeName(void *node, const char *name)
 {
@@ -100,7 +104,7 @@ template <class Use> void WithNumberedName(const cRZString *prefix, const char *
 static void Join(cLightingManager *manager, cSkySample *sample, const cBuiltRef &node)
 {
     sample->mLights.push_back(node);
-    RawSlot<7, void>(manager->mSceneManager, node.mObject); // receiver: nTSSG::cSceneManager vf7 0x2bde50
+    AddToScene(manager, AsNode(node));
 }
 
 void cLightingManager::CreateConfigLight(cSkySample *sample, const cLightConfig *config, uint32_t tag, uint32_t bits,
@@ -149,7 +153,7 @@ void cLightingManager::CreateAmbientLight(cSkySample *sample, const cLightConfig
 
     const float quarterScale = MulS(config->mLightMapScale, 0.25f);
     if (config->mLightMapWeight == 0.0f) {
-        if (!Switch(kRefreshSwitch)) {
+        if (!RefreshSwitch()) {
             cBuiltRef node;
             MakeNode(node);
             cBuiltRef light;
@@ -160,44 +164,38 @@ void cLightingManager::CreateAmbientLight(cSkySample *sample, const cLightConfig
             Tag(AsNode(node), tag, bits);
             Join(this, sample, node);
             NameNode(node, prefix, "Ambient");
-        } else if (sample->mLerp78) {
+        } else if (sample->mLightLerp) {
             const std::string name = prefix->mString + "Ambient";
-            sample->mLerp78->AddLight(bits, name.c_str(), 0, average, 1.0f, 0.0f, 0.0f);
+            sample->mLightLerp->AddLight(bits, name.c_str(), 0, average, 1.0f, 0.0f, 0.0f);
         }
-    } else if (!Switch(kRefreshSwitch)) {
+    } else if (!RefreshSwitch()) {
         cBuiltRef node;
         MakeNode(node);
-        void *const memory = ::operator new(0x7c);
-        using Constructor = uint8_t *(__thiscall *)(void *, void *, float, float, uint32_t);
-        uint8_t *const made = memory ? reinterpret_cast<Constructor>(const_cast<uint8_t *>(
-                                           &cAmbientFromLightMapLight_Constructor))(memory, mRef24,
-                                                                                    config->mLightMapWeight,
-                                                                                    MulS(config->mLightMapScale, 0.25f),
-                                                                                    1u)
-                                     : nullptr;
-        // The light's standard-light face, used whether or not the light was made; the node is given null without it.
-        auto *const face = reinterpret_cast<cIStandardLight *>(reinterpret_cast<uintptr_t>(made) + 0x2c);
+        cAmbientFromLightMapLight *const made = NewLight<cAmbientFromLightMapLight>(
+            cAmbientFromLightMapLight_Constructor, mLightMaps, config->mLightMapWeight, quarterScale);
+        // ORIGINAL-BUG: the light's standard-light face (made by 0x3c7d30) is used whether or not the light was made (the node is given
+        // null without it).
+        cIStandardLight *const face = made;
         face->SetColor(average);
         face->SetIntensity(1.0f);
         AsNode(node)->SetLight(made ? face : nullptr);
         Tag(AsNode(node), tag, bits);
         Join(this, sample, node);
         NameNode(node, prefix, "AmbientFromLightMap");
-    } else if (sample->mLerp78) {
+    } else if (sample->mLightLerp) {
         const std::string name = prefix->mString + "AmbientFromLightMap";
-        sample->mLerp78->AddLight(bits, name.c_str(), 1, average, 1.0f, config->mLightMapWeight, quarterScale);
+        sample->mLightLerp->AddLight(bits, name.c_str(), 1, average, 1.0f, config->mLightMapWeight, quarterScale);
     }
 
-    const float *const directions = GameVector(kDirections);
-    const float *const upNormal = GameVector(kUpNormal);
+    const float *const upNormal = UpNormal();
     for (int32_t i = 0; i < deltas; ++i) {
         const int32_t index = deltas > 2 ? LargestOfSix(&out[0][0]) : LargestOfFour(&out[0][0]);
-        float direction[3] = {directions[3 * index], directions[3 * index + 1], directions[3 * index + 2]};
+        float direction[3] = {kDirections[index][0], kDirections[index][1], kDirections[index][2]};
         if (static_cast<uint32_t>(index) <= 3) {
             const float h = config->mTilt;
             for (int k = 0; k < 3; ++k) direction[k] = SubS(direction[k], MulS(h, upNormal[k]));
         }
-        if (!Switch(kRefreshSwitch)) {
+        if (!RefreshSwitch()) {
             cBuiltRef node;
             MakeNode(node);
             cBuiltRef light;
@@ -208,9 +206,9 @@ void cLightingManager::CreateAmbientLight(cSkySample *sample, const cLightConfig
             AsLight(light)->SetColor(out[index]);
             AsLight(light)->SetIntensity(config->mDeltaIntensity);
             AsLight(light)->SetFactor(config->mFactor);
-        } else if (sample->mLerp78) {
+        } else if (sample->mLightLerp) {
             WithNumberedName(prefix, "Delta%d", i, [&](const char *name) {
-                sample->mLerp78->AddDirectional(bits, name, 2, out[index], config->mDeltaIntensity, direction,
+                sample->mLightLerp->AddDirectional(bits, name, 2, out[index], config->mDeltaIntensity, direction,
                                                 config->mLightMapWeight, MulS(config->mLightMapScale, 0.25f));
             });
         }
@@ -220,8 +218,8 @@ void cLightingManager::CreateAmbientLight(cSkySample *sample, const cLightConfig
         // mAdjust; else the larger is scaled to mAdjust over its size.
         if (i != 0 || !(config->mAdjust > 0.0f)) continue;
         const float adjust = config->mAdjust;
-        const int32_t first = GameAddress<const int32_t>(kAdjustFirst)[index];
-        const int32_t second = GameAddress<const int32_t>(kAdjustSecond)[first];
+        const int32_t first = kAdjustFirst[index];
+        const int32_t second = kAdjustSecond[first];
         const float firstSize = SizeOf(out[first]);
         const float secondSize = SizeOf(out[second]);
         if (static_cast<double>(std::fabs(SubS(firstSize, secondSize))) < 0.01) {
@@ -240,7 +238,7 @@ void cLightingManager::CreateBounceLight(cSkySample *sample, const cLightConfig 
                                          const cRZString *prefix)
 {
     static const char *const kNames[5] = {"Bounce", "PosX", "NegX", "PosY", "NegY"};
-    const float *const upNormal = GameVector(kUpNormal);
+    const float *const upNormal = UpNormal();
     // Each light is made before its node; they are let go of in reverse (node 4, light 4, ... light 0).
     struct Pair {
         cBuiltRef light;
@@ -255,7 +253,7 @@ void cLightingManager::CreateBounceLight(cSkySample *sample, const cLightConfig 
         float direction[3];
         const float *towards = upNormal;
         if (i != 0) {
-            const float *const axis = GameVector(i < 3 ? kBounceX : kBounceY);
+            const float *const axis = i < 3 ? kBounceX : kBounceY;
             const float h = config->mTilt;
             for (int k = 0; k < 3; ++k) {
                 const float along = (i & 1) ? axis[k] : Negated(axis[k]);
@@ -285,7 +283,7 @@ void cLightingManager::CreateBounceLight(cSkySample *sample, const cLightConfig 
             AsLight(pairs[i]->light)->SetIntensity(MulS(config->mBrightness, config->mSideScale));
         for (int32_t i = 0; i < 5; ++i) AsLight(pairs[i]->light)->SetFactor(config->mFactor);
     } else {
-        for (int32_t i = 0; i < 5; ++i) AsLight(pairs[i]->light)->SetColor(GameVector(kFixedColors[i]));
+        for (int32_t i = 0; i < 5; ++i) AsLight(pairs[i]->light)->SetColor(kFixedColors[i]);
         for (int32_t i = 0; i < 5; ++i) AsLight(pairs[i]->light)->SetIntensity(1.0f);
     }
 }
@@ -311,8 +309,7 @@ void cLightingManager::CreateMinSideLight(cSkySample *sample, const cLightConfig
         out[4][k] = MulS(MulS(d, AddS(sum[k], v[4][k])), a);
         out[5][k] = MulS(MulS(AddS(sum[k], v[5][k]), d), a);
     }
-    const float *const upNormal = GameVector(kUpNormal);
-    const float *const directions = GameVector(kDirections);
+    const float *const upNormal = UpNormal();
 
     {
         cBuiltRef node;
@@ -332,7 +329,7 @@ void cLightingManager::CreateMinSideLight(cSkySample *sample, const cLightConfig
     for (int32_t i = 0; i < 2; ++i) {
         const int32_t index = LargestOfSix(&out[0][0]);
         const float h = config->mTilt;
-        const float *const t = directions + 3 * index;
+        const float *const t = kDirections[index];
         const float direction[3] = {SubS(t[0], MulS(h, upNormal[0])), SubS(t[1], MulS(upNormal[1], h)),
                                     SubS(t[2], MulS(upNormal[2], h))};
         cBuiltRef node;
@@ -358,13 +355,13 @@ void cLightingManager::CreateMinSideLight(cSkySample *sample, const cLightConfig
     const float z1 = SizeOf(m1);
     const float z2 = SizeOf(m2);
     if (!(z1 > 0.0f) && !(z2 > 0.0f)) return;
-    const float *const t1 = directions + 3 * first;
-    const float *const t2 = directions + 3 * second;
+    const float *const t1 = kDirections[first];
+    const float *const t2 = kDirections[second];
     float w[3];
     for (int k = 0; k < 3; ++k) w[k] = AddS(MulS(t1[k], z1), MulS(t2[k], z2));
     const float lengthSquared = AddS(AddS(MulS(w[0], w[0]), MulS(w[1], w[1])), MulS(w[2], w[2]));
     const float length = static_cast<float>(std::sqrt(static_cast<double>(lengthSquared)));
-    const float inverse = DivS(*GameVector(kMinSideOne), length);
+    const float inverse = DivS(kMinSideOne, length);
     const float h = config->mTilt;
     const float direction[3] = {SubS(MulS(w[0], inverse), MulS(h, upNormal[0])),
                                 SubS(MulS(inverse, w[1]), MulS(h, upNormal[1])),

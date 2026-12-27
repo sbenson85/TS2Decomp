@@ -16,7 +16,11 @@
 #include "gz/cGZDrawContext.h"
 #include "gz/cIGZBuffer.h"
 #include "gz/cIGZDrawContextEngine.h"
+#include "game/owned.h"
+#include "rz/RZFastFixedAllocators.h"
 #include "rz/RZRefCountBase.h"
+
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x58>, 105f820); // cGZDrawContextAsBuffer's pool (operator new / delete)
 
 // cIGZDrawContextAsBuffer (iid 0xab300b2b, 10 slots): the buffer's view of its draw context.
 class cIGZDrawContextAsBuffer : public cIGZUnknown {
@@ -40,7 +44,7 @@ class cGZDrawContextAsBuffer : public cIGZBuffer,
                                public cIGZDrawContextAsBuffer {
 public:
     static constexpr uint32_t kSize = 0x58;
-    static constexpr uint32_t kPool = 0x105f820; // cRZFastFixedAllocator2<0x58>
+    static constexpr uint32_t kPool = 0x105f820; // the pool's RVA (ts2_rva_105f820), for tests
     static constexpr uint32_t kLockWrite = 0x8000;
 
     cGZDrawContextAsBuffer(); // 0x8c13a0
@@ -129,8 +133,8 @@ public:
     uint32_t mColor;            // +0x50 the shader colour, r in the low byte (0xffffffff: none)
     bool mTransparent;          // +0x54
     bool mRebatch;              // +0x55 Lock ended the context's batch (or it had no target): Unlock begins one
-    uint8_t mPad56[2];
 };
+static_assert(sizeof(cGZDrawContextAsBuffer) == cGZDrawContextAsBuffer::kSize, "layout: 0x58 bytes");
 
 // The hooks' adapters: the constructor 0x8c13a0 (ecx = the pool block) and DrawEllipse 0x8c1e50 (ecx = the object).
 struct cGZDrawContextAsBufferAdapters {

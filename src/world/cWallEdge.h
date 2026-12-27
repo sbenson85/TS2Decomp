@@ -18,9 +18,11 @@
 
 namespace nTSWorld {
 
+class cIWallSection; // the section that owns an edge (world/cWallSection.h)
+
 class cIWallEdge {
 public:
-    virtual void *SetOwner(void *owner) = 0;                  // 0 (+0x14); answers the value
+    virtual cIWallSection *SetOwner(cIWallSection *owner) = 0; // 0 (+0x14); answers the value
     virtual int32_t SetIndex(int32_t index) = 0;              // 1 (+8)
     virtual cIWallVertex *SetVertex(cIWallVertex *v) = 0;     // 2 (+0x10)
     virtual cIWallVertex *SetDestVertex(cIWallVertex *v) = 0; // 3 0x821070: Sym()->SetVertex(v)
@@ -48,7 +50,7 @@ public:
     virtual cIWallEdge *RotOnextInvRotC() const = 0;          // 25 0x820ff0
     virtual cIWallEdge *SymOnext() = 0;                       // 26 0x821040
     virtual cIWallEdge *SymOnextC() const = 0;                // 27 0x821030
-    virtual void *Owner() = 0;                                // 28 (+0x14)
+    virtual cIWallSection *Owner() = 0;                       // 28 (+0x14)
     virtual int32_t Index() = 0;                              // 29 (+8)
     virtual float Angle() = 0;                                // 30 0x820db0: radians from the origin to the far vertex
     virtual float ReverseAngle() = 0;                         // 31 0x820cd0: Sym()->Angle()
@@ -69,7 +71,7 @@ public:
     cWallEdge &operator=(const cWallEdge &) = delete;
     ~cWallEdge() override; // slot 37 0x820c20 (deleting); the body 0x820c10 clears the owner
 
-    void *SetOwner(void *owner) override { return mOwner = owner; }
+    cIWallSection *SetOwner(cIWallSection *owner) override { return mOwner = owner; }
     int32_t SetIndex(int32_t index) override { return mIndex = index; }
     cIWallVertex *SetVertex(cIWallVertex *v) override { return mVertex = v; }
     cIWallVertex *SetDestVertex(cIWallVertex *v) override;
@@ -97,7 +99,7 @@ public:
     cIWallEdge *RotOnextInvRotC() const override;
     cIWallEdge *SymOnext() override;
     cIWallEdge *SymOnextC() const override;
-    void *Owner() override { return mOwner; }
+    cIWallSection *Owner() override { return mOwner; }
     int32_t Index() override { return mIndex; }
     float Angle() override;
     float ReverseAngle() override;
@@ -111,7 +113,7 @@ public:
     int32_t mIndex = -1;                // +8: 0-3 in its section
     cIWallEdge *mOnext = nullptr;       // +0xc
     cIWallVertex *mVertex = nullptr;    // +0x10
-    void *mOwner = nullptr;             // +0x14
+    cIWallSection *mOwner = nullptr;    // +0x14
 };
 static_assert(sizeof(cWallEdge) == 0x18 && offsetof(cWallEdge, mFlag) == 4 && offsetof(cWallEdge, mIndex) == 8 &&
               offsetof(cWallEdge, mOnext) == 0xc && offsetof(cWallEdge, mVertex) == 0x10 && offsetof(cWallEdge, mOwner) == 0x14);

@@ -12,6 +12,7 @@ uint32_t __cdecl IsThaiBlock(uint32_t ch) { return RZText::IsThaiBlock(ch); }
 const HookSpec kHooks[] = {
     {"RZText_IsLeadByte", 0x1b0de2, 32, 0xe16ccf47, reinterpret_cast<void *>(&IsLeadByte)},
     {"RZText_CharLength", 0x1b0545, 32, 0xcdd87cbf, reinterpret_cast<void *>(&RZText::CharLength)},
+    {"RZText_PrevCharLength", 0x1b0759, 32, 0x97b01cce, reinterpret_cast<void *>(&RZText::PrevCharLength)},
     {"RZText_CharsLength", 0x1b0d66, 32, 0x7e34f598, reinterpret_cast<void *>(&RZText::CharsLength)},
     {"RZText_IsIdeograph", 0x1b2518, 32, 0x8ce33f71, reinterpret_cast<void *>(&IsIdeograph)},
     {"RZText_IsHangul", 0x1b2558, 32, 0x7a3d202b, reinterpret_cast<void *>(&IsHangul)},

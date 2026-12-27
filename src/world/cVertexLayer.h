@@ -96,6 +96,12 @@ public:
     void Add(const LayerVertex &vertex, int32_t id);
     // 0xd14b70: if the vertex holds this id, both entries go.
     void Remove(const LayerVertex &vertex, int32_t id);
+    // 0xd149d0: both maps emptied (vertex -> id, then id -> vertex).
+    void Clear()
+    {
+        mMap.clear();
+        mIds.clear();
+    }
 
     std::map<int32_t, LayerVertex> mIds; // +0x10
 };

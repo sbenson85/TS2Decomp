@@ -1,14 +1,10 @@
 #include "gz/cGZClipboardManagerClipboard.h"
 
 #include "game/game.h"
-#include "game/import.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
 #include "gz/cGZMessageServer.h"
 #include "gz/cIGZMessageTarget.h"
-#include "ifaces/cIGZClipboardData.h"
-#include "ifaces/cIGZCriticalSection.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "misc/ClassesRound4.h"
 #include "rz/RZTextConvert.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cRZString.h"
@@ -54,42 +50,58 @@ using GetModuleHandleFn = void *(__stdcall *)(const char *);
 using RegisterClassFn = uint16_t(__stdcall *)(const WindowClass *);
 using CreateWindowExFn = void *(__stdcall *)(uint32_t, const char *, const char *, uint32_t, int32_t, int32_t, int32_t,
                                              int32_t, void *, void *, void *, void *);
-using SetWindowLongFn = int32_t(__stdcall *)(void *, int32_t, int32_t);
-using GetWindowLongFn = int32_t(__stdcall *)(void *, int32_t);
+// LONG_PTR (SetWindowLongPtrA is SetWindowLongA on Win32).
+using SetWindowLongFn = intptr_t(__stdcall *)(void *, int32_t, intptr_t);
+using GetWindowLongFn = intptr_t(__stdcall *)(void *, int32_t);
 using SendMessageFn = intptr_t(__stdcall *)(void *, uint32_t, uintptr_t, intptr_t);
 using DefWindowProcFn = intptr_t(__stdcall *)(void *, uint32_t, uintptr_t, intptr_t);
 
-bool OpenClipboard() { return ImportFunction<OpenClipboardFn, 0xd9a494>()(nullptr) != 0; }
-void CloseClipboard() { ImportFunction<CloseClipboardFn, 0xd9a490>()(); }
-bool IsClipboardFormatAvailable(uint32_t format) { return ImportFunction<IsClipboardFormatAvailableFn, 0xd9a500>()(format) != 0; }
-void *GetClipboardData(uint32_t format) { return ImportFunction<GetClipboardDataFn, 0xd9a4f8>()(format); }
-void *SetClipboardData(uint32_t format, void *memory) { return ImportFunction<SetClipboardDataFn, 0xd9a4f4>()(format, memory); }
-void EmptyClipboard() { ImportFunction<EmptyClipboardFn, 0xd9a4fc>()(); }
-void *GlobalAlloc(uint32_t flags, uint32_t size) { return ImportFunction<GlobalAllocFn, 0xd9a0f8>()(flags, size); }
-uint32_t GlobalSize(void *memory) { return ImportFunction<GlobalSizeFn, 0xd9a424>()(memory); }
-void *GlobalLock(void *memory) { return ImportFunction<GlobalLockFn, 0xd9a0f0>()(memory); }
-void GlobalUnlock(void *memory) { ImportFunction<GlobalUnlockFn, 0xd9a428>()(memory); }
-void GlobalFree(void *memory) { ImportFunction<GlobalFreeFn, 0xd9a0f4>()(memory); }
-void ChangeClipboardChain(void *window, void *next) { ImportFunction<ChangeClipboardChainFn, 0xd9a4d8>()(window, next); }
-void *SetClipboardViewer(void *window) { return ImportFunction<SetClipboardViewerFn, 0xd9a4f0>()(window); }
-void DestroyWindow(void *window) { ImportFunction<DestroyWindowFn, 0xd9a534>()(window); }
-void GetVersion() { ImportFunction<GetVersionFn, 0xd9a11c>()(); }
-void *GetModuleHandle() { return ImportFunction<GetModuleHandleFn, 0xd9a114>()(nullptr); }
-void RegisterClass(const WindowClass *windowClass) { ImportFunction<RegisterClassFn, 0xd9a4b8>()(windowClass); }
+bool OpenClipboard() { return ImportSlot<OpenClipboardFn, &ts2_rva_d9a494>()(nullptr) != 0; }
+void CloseClipboard() { ImportSlot<CloseClipboardFn, &ts2_rva_d9a490>()(); }
+bool IsClipboardFormatAvailable(uint32_t format)
+{
+    return ImportSlot<IsClipboardFormatAvailableFn, &ts2_rva_d9a500>()(format) != 0;
+}
+void *GetClipboardData(uint32_t format) { return ImportSlot<GetClipboardDataFn, &ts2_rva_d9a4f8>()(format); }
+void *SetClipboardData(uint32_t format, void *memory)
+{
+    return ImportSlot<SetClipboardDataFn, &ts2_rva_d9a4f4>()(format, memory);
+}
+void EmptyClipboard() { ImportSlot<EmptyClipboardFn, &ts2_rva_d9a4fc>()(); }
+void *GlobalAlloc(uint32_t flags, uint32_t size) { return ImportSlot<GlobalAllocFn, &ts2_rva_d9a0f8>()(flags, size); }
+uint32_t GlobalSize(void *memory) { return ImportSlot<GlobalSizeFn, &ts2_rva_d9a424>()(memory); }
+void *GlobalLock(void *memory) { return ImportSlot<GlobalLockFn, &ts2_rva_d9a0f0>()(memory); }
+void GlobalUnlock(void *memory) { ImportSlot<GlobalUnlockFn, &ts2_rva_d9a428>()(memory); }
+void GlobalFree(void *memory) { ImportSlot<GlobalFreeFn, &ts2_rva_d9a0f4>()(memory); }
+void ChangeClipboardChain(void *window, void *next)
+{
+    ImportSlot<ChangeClipboardChainFn, &ts2_rva_d9a4d8>()(window, next);
+}
+void *SetClipboardViewer(void *window) { return ImportSlot<SetClipboardViewerFn, &ts2_rva_d9a4f0>()(window); }
+void DestroyWindow(void *window) { ImportSlot<DestroyWindowFn, &ts2_rva_d9a534>()(window); }
+void GetVersion() { ImportSlot<GetVersionFn, &ts2_rva_d9a11c>()(); }
+void *GetModuleHandle() { return ImportSlot<GetModuleHandleFn, &ts2_rva_d9a114>()(nullptr); }
+void RegisterClass(const WindowClass *windowClass) { ImportSlot<RegisterClassFn, &ts2_rva_d9a4b8>()(windowClass); }
 void *CreateWindowEx(const char *className, const char *windowName, int32_t position, void *instance)
 {
-    return ImportFunction<CreateWindowExFn, 0xd9a530>()(0, className, windowName, 0, position, position, position, position,
-                                                         nullptr, nullptr, instance, nullptr);
+    return ImportSlot<CreateWindowExFn, &ts2_rva_d9a530>()(0, className, windowName, 0, position, position, position,
+                                                           position, nullptr, nullptr, instance, nullptr);
 }
-void SetWindowLong(void *window, int32_t index, int32_t value) { ImportFunction<SetWindowLongFn, 0xd9a5d4>()(window, index, value); }
-int32_t GetWindowLong(void *window, int32_t index) { return ImportFunction<GetWindowLongFn, 0xd9a5d8>()(window, index); }
+void SetWindowLong(void *window, int32_t index, intptr_t value)
+{
+    ImportSlot<SetWindowLongFn, &ts2_rva_d9a5d4>()(window, index, value);
+}
+intptr_t GetWindowLong(void *window, int32_t index)
+{
+    return ImportSlot<GetWindowLongFn, &ts2_rva_d9a5d8>()(window, index);
+}
 void SendMessage(void *window, uint32_t message, uintptr_t wParam, intptr_t lParam)
 {
-    ImportFunction<SendMessageFn, 0xd9a498>()(window, message, wParam, lParam);
+    ImportSlot<SendMessageFn, &ts2_rva_d9a498>()(window, message, wParam, lParam);
 }
 intptr_t DefWindowProc(void *window, uint32_t message, uintptr_t wParam, intptr_t lParam)
 {
-    return ImportFunction<DefWindowProcFn, 0xd9a524>()(window, message, wParam, lParam);
+    return ImportSlot<DefWindowProcFn, &ts2_rva_d9a524>()(window, message, wParam, lParam);
 }
 
 // The SDK's clipboard formats, messages and flags.
@@ -101,9 +113,9 @@ constexpr uint32_t kMoveable = 2;           // GMEM_MOVEABLE
 constexpr int32_t kUserData = -21;          // GWL_USERDATA
 constexpr int32_t kDefaultPosition = static_cast<int32_t>(0x80000000); // CW_USEDEFAULT
 
-// The window class and window names (the game's strings).
-constexpr uint32_t kViewerClassName = 0xe9eea4;
-constexpr uint32_t kViewerWindowName = 0xe9eec0;
+// The window class and window names (the game's 0xe9eea4 and 0xe9eec0).
+constexpr char kViewerClassName[] = "Win32ClipboardSupportClass";
+constexpr char kViewerWindowName[] = "Win32ClipboardSupport";
 // The viewer's language word (MAKELANGID English, US).
 constexpr uint32_t kLanguageEnglishUs = 0x409;
 
@@ -117,56 +129,29 @@ constexpr uint32_t kSystemClipboardId = 0;
 constexpr uint32_t kBytesPerUnit = 7;
 constexpr uint32_t kBytesPerAnsiByte = 4;
 
-// Holds a lock through its cIGZCriticalSection vtable, as the original does.
-void Lock(cRZCriticalSection &lock) { As<ifaces::cIGZCriticalSection>(&lock)->Lock(); }
-void Unlock(cRZCriticalSection &lock) { As<ifaces::cIGZCriticalSection>(&lock)->Unlock(); }
-
-cIGZUnknown *Unknown(ifaces::cIGZClipboardData *data) { return As<cIGZUnknown>(data); }
-
 // The text a data object holds, through its object's cIGZString (counted), or null.
-cIGZString *TextOf(ifaces::cIGZClipboardData *data)
+cIGZString *TextOf(cIGZClipboardData *data)
 {
     cIGZUnknown *const object = data->GetObject();
     if (!object) return nullptr;
-    cIGZString *text = nullptr;
-    if (!object->QueryInterface(kStringIid, reinterpret_cast<void **>(&text))) return nullptr;
-    return text;
+    void *raw = nullptr;
+    if (!object->QueryInterface(kStringIid, &raw)) return nullptr;
+    return static_cast<cIGZString *>(raw);
 }
-
-// 0xc6d2a5 (__thiscall, ret 8): a cGZClipboardManagerClipboardData (game vtable 0xe9ed84) holding `object` (counted)
-// under `format`, its own count 0.
-ifaces::cIGZClipboardData *ConstructClipboardData(void *memory, uint32_t format, cIGZUnknown *object)
-{
-    auto *const data = static_cast<cGZClipboardManagerClipboardData *>(memory);
-    data->mUnknown4 = 0;
-    data->mVTable = GameAddress<void>(cGZClipboardManagerClipboardData::kVTable);
-    data->mUnknown8 = format;
-    data->mData = object;
-    if (object) object->AddRef();
-    return reinterpret_cast<ifaces::cIGZClipboardData *>(data);
-}
-
-// A cRZString on the stack.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
 
 // The clipboard's change message: the id, the clipboard, its id and the format (or Init's / Shutdown's flag).
 cGZMessage ChangedMessage(cGZClipboardManagerClipboard *clipboard, uint32_t value)
 {
     cGZMessage message;
     message.mId = cGZClipboardManagerClipboard::kChangedMessage;
-    message.mWord4 = reinterpret_cast<uintptr_t>(clipboard);
-    message.mObject = reinterpret_cast<void *>(static_cast<uintptr_t>(clipboard->mId));
-    message.mWordC = value;
+    message.mData1 = reinterpret_cast<uintptr_t>(clipboard);
+    message.mNumber = clipboard->mId;
+    message.mData3 = value;
     return message;
 }
+
+// The message server cell 0x10f5198.
+cIGZMessageServer *&CachedMessageServer() { return ts2_rva_10f5198; }
 
 } // namespace
 
@@ -175,101 +160,142 @@ cGZMessage ChangedMessage(cGZClipboardManagerClipboard *clipboard, uint32_t valu
 ScopedRef *AcquireMessageServer(ScopedRef *ref)
 {
     ref->mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kMessageServerServiceId, cIGZMessageServer::kIid, &ref->mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kMessageServerServiceId, cIGZMessageServer::kIid, &ref->mObject);
     return ref;
 }
 
 cIGZMessageServer *GetMessageServer()
 {
-    auto *const cell = GameAddress<cIGZMessageServer *>(kMessageServerCell);
-    if (!*cell) {
+    if (!CachedMessageServer()) {
         ScopedRef ref;
         AcquireMessageServer(&ref);
-        *cell = static_cast<cIGZMessageServer *>(ref.mObject);
+        CachedMessageServer() = static_cast<cIGZMessageServer *>(ref.mObject);
         ref.ReleaseObject();
     }
-    return *cell;
+    return CachedMessageServer();
 }
+
+// ---- cGZClipboardManagerClipboardData ----
+
+cGZClipboardManagerClipboardData::cGZClipboardManagerClipboardData(uint32_t format, cIGZUnknown *object)
+    : mRefCount(0), mFormat(format), mObject(object)
+{
+    if (object) object->AddRef();
+}
+
+cGZClipboardManagerClipboardData::~cGZClipboardManagerClipboardData()
+{
+    if (mObject) mObject->Release();
+}
+
+bool cGZClipboardManagerClipboardData::QueryInterface(uint32_t riid, void **out)
+{
+    switch (riid) {
+    case kUnknownIid:
+    case kIid:
+        *out = this;
+        AddRef();
+        return true;
+    }
+    return false;
+}
+
+uint32_t cGZClipboardManagerClipboardData::AddRef() { return ++mRefCount; }
+
+// A count of 0 or 1 deletes the object (the count is left as it was).
+uint32_t cGZClipboardManagerClipboardData::Release()
+{
+    if (mRefCount > 1) return --mRefCount;
+    delete this;
+    return 0;
+}
+
+uint32_t cGZClipboardManagerClipboardData::GetFormat() { return mFormat; }
+
+bool cGZClipboardManagerClipboardData::QueryData(uint32_t riid, void **out)
+{
+    if (mObject) return mObject->QueryInterface(riid, out);
+    return false;
+}
+
+cIGZUnknown *cGZClipboardManagerClipboardData::GetObject() { return mObject; }
 
 // ---- cGZClipboardManagerClipboard ----
 
 cGZClipboardManagerClipboard::cGZClipboardManagerClipboard()
     : mInitialised(false), mNotify(false), mRefCount(0), mId(kNoId), mNotifySuppressed(0), mChangeCount(0), mViewer(nullptr)
 {
-    mLock.Construct();
 }
 
-// The lock first, then the map (the member's destructor): the data still in it is not released.
-cGZClipboardManagerClipboard::~cGZClipboardManagerClipboard()
-{
-    mLock.Destruct();
-}
+// The members in reverse order (the lock, then the map).
+// ORIGINAL-BUG: 0xc6d3c1 does not release the data still in the map (Shutdown, which Release runs first, empties it).
+cGZClipboardManagerClipboard::~cGZClipboardManagerClipboard() = default;
 
 bool cGZClipboardManagerClipboard::QueryInterface(uint32_t riid, void **ppv)
 {
     bool found = false;
-    Lock(mLock);
+    mLock.Lock();
     if (riid == kUnknownIid || riid == kIid) {
         *ppv = static_cast<cIGZClipboard *>(this);
         AddRef();
         found = true;
     }
-    Unlock(mLock);
+    mLock.Unlock();
     return found;
 }
 
 uint32_t cGZClipboardManagerClipboard::AddRef()
 {
-    Lock(mLock);
+    mLock.Lock();
     const uint32_t count = ++mRefCount;
-    Unlock(mLock);
+    mLock.Unlock();
     return count;
 }
 
 // At a count below 2 (the count itself is left alone): Shutdown, then the deleting destructor.
 uint32_t cGZClipboardManagerClipboard::Release()
 {
-    Lock(mLock);
+    mLock.Lock();
     if (mRefCount < 2) {
-        Unlock(mLock);
+        mLock.Unlock();
         Shutdown();
         delete this;
         return 0;
     }
     const uint32_t count = --mRefCount;
-    Unlock(mLock);
+    mLock.Unlock();
     return count;
 }
 
 // Once: the viewer (clipboard 0), then the Init notice outside the lock.
 bool cGZClipboardManagerClipboard::Init()
 {
-    Lock(mLock);
+    mLock.Lock();
     if (!mInitialised) {
         mInitialised = true;
         CreateViewer();
-        Unlock(mLock);
+        mLock.Unlock();
         NotifyState(true);
-        Lock(mLock);
+        mLock.Lock();
     }
-    Unlock(mLock);
+    mLock.Unlock();
     return true;
 }
 
 // The Shutdown notice outside the lock, then every format removed and the viewer destroyed.
 bool cGZClipboardManagerClipboard::Shutdown()
 {
-    Lock(mLock);
+    mLock.Lock();
     if (mInitialised) {
-        Unlock(mLock);
+        mLock.Unlock();
         NotifyState(false);
-        Lock(mLock);
+        mLock.Lock();
         RemoveData(kAllFormats);
         DestroyViewer();
         mInitialised = false;
     }
-    Unlock(mLock);
+    mLock.Unlock();
     return true;
 }
 
@@ -295,15 +321,15 @@ uint32_t cGZClipboardManagerClipboard::GetChangeCount() { return mChangeCount; }
 
 bool cGZClipboardManagerClipboard::HasFormat(uint32_t format)
 {
-    Lock(mLock);
+    mLock.Lock();
     const bool found = mData.find(format) != mData.end();
-    Unlock(mLock);
+    mLock.Unlock();
     return found;
 }
 
 uint32_t cGZClipboardManagerClipboard::GetFormats(uint32_t *formats, uint32_t *count)
 {
-    Lock(mLock);
+    mLock.Lock();
     uint32_t result = static_cast<uint32_t>(mData.size());
     if (!formats) {
         *count = result;
@@ -313,36 +339,36 @@ uint32_t cGZClipboardManagerClipboard::GetFormats(uint32_t *formats, uint32_t *c
         for (uint32_t i = 0; i < *count; ++i, ++it) formats[i] = it->first;
         result = *count;
     }
-    Unlock(mLock);
+    mLock.Unlock();
     return result;
 }
 
 bool cGZClipboardManagerClipboard::QueryData(uint32_t format, uint32_t iid, void **out)
 {
-    Lock(mLock);
+    mLock.Lock();
     const auto found = mData.find(format);
-    const bool answered = found != mData.end() && Unknown(found->second)->QueryInterface(iid, out);
-    Unlock(mLock);
+    const bool answered = found != mData.end() && found->second->QueryInterface(iid, out);
+    mLock.Unlock();
     return answered;
 }
 
-ifaces::cIGZClipboardData *cGZClipboardManagerClipboard::GetData(uint32_t format)
+cIGZClipboardData *cGZClipboardManagerClipboard::GetData(uint32_t format)
 {
-    Lock(mLock);
+    mLock.Lock();
     const auto found = mData.find(format);
-    ifaces::cIGZClipboardData *const data = found != mData.end() ? found->second : nullptr;
-    Unlock(mLock);
+    cIGZClipboardData *const data = found != mData.end() ? found->second : nullptr;
+    mLock.Unlock();
     return data;
 }
 
 // `clear` first empties the clipboard (format -1 for the notice); the data then replaces its format's entry, and text
 // set on clipboard 0 goes to the system clipboard. One change and one notice for the whole call (none when there was
 // nothing to clear and no data).
-bool cGZClipboardManagerClipboard::SetData(ifaces::cIGZClipboardData *data, bool clear)
+bool cGZClipboardManagerClipboard::SetData(cIGZClipboardData *data, bool clear)
 {
     uint32_t format = 0;
     bool cleared = false;
-    Lock(mLock);
+    mLock.Lock();
     if (clear && !mData.empty()) {
         format = kAllFormats;
         ++mNotifySuppressed;
@@ -351,7 +377,7 @@ bool cGZClipboardManagerClipboard::SetData(ifaces::cIGZClipboardData *data, bool
         cleared = true;
     }
     if (!data && !cleared) {
-        Unlock(mLock);
+        mLock.Unlock();
         return true;
     }
     if (data) {
@@ -361,22 +387,22 @@ bool cGZClipboardManagerClipboard::SetData(ifaces::cIGZClipboardData *data, bool
             RemoveData(format);
             --mNotifySuppressed;
         }
-        Unknown(data)->AddRef();
+        data->AddRef();
         mData.insert({format, data});
         if (mId == kSystemClipboardId && format == kTextFormat && mViewer) {
             if (cIGZString *const text = TextOf(data)) {
-                Unlock(mLock);
+                mLock.Unlock();
                 mViewer->WriteText(text);
-                Lock(mLock);
+                mLock.Lock();
                 text->Release();
             }
         }
     }
     ++mChangeCount;
-    Unlock(mLock);
+    mLock.Unlock();
     NotifyChanged(format);
-    Lock(mLock);
-    Unlock(mLock);
+    mLock.Lock(); // an empty locked region, as the original has
+    mLock.Unlock();
     return true;
 }
 
@@ -384,30 +410,31 @@ bool cGZClipboardManagerClipboard::SetData(ifaces::cIGZClipboardData *data, bool
 // clipboard is empty or the format absent.
 void cGZClipboardManagerClipboard::RemoveData(uint32_t format)
 {
-    Lock(mLock);
+    mLock.Lock();
     if (!mData.empty()) {
         if (format == kAllFormats) {
-            for (auto &entry : mData) Unknown(entry.second)->Release();
+            for (auto &entry : mData) entry.second->Release();
             mData.clear();
         } else {
             const auto found = mData.find(format);
             if (found == mData.end()) {
-                Unlock(mLock);
+                mLock.Unlock();
                 return;
             }
-            Unknown(found->second)->Release();
+            found->second->Release();
             mData.erase(found);
         }
         ++mChangeCount;
         NotifyChanged(format);
     }
-    Unlock(mLock);
+    mLock.Unlock();
 }
 
-bool cGZClipboardManagerClipboard::Slot16(uint32_t, uint32_t, uint32_t)
+// Slots 16 and 18 take and drop the lock around nothing.
+bool cGZClipboardManagerClipboard::UnidentifiedSlot16(uint32_t, uint32_t, uint32_t)
 {
-    Lock(mLock);
-    Unlock(mLock);
+    mLock.Lock();
+    mLock.Unlock();
     return false;
 }
 
@@ -415,39 +442,39 @@ bool cGZClipboardManagerClipboard::Slot16(uint32_t, uint32_t, uint32_t)
 bool cGZClipboardManagerClipboard::GetText(cIGZString *out)
 {
     bool copied = false;
-    Lock(mLock);
-    if (ifaces::cIGZClipboardData *const data = GetData(kTextFormat)) {
+    mLock.Lock();
+    if (cIGZClipboardData *const data = GetData(kTextFormat)) {
         if (cIGZString *const text = TextOf(data)) {
             out->Copy(*text);
             text->Release();
             copied = true;
         }
     }
-    Unlock(mLock);
+    mLock.Unlock();
     return copied;
 }
 
-bool cGZClipboardManagerClipboard::Slot18(uint32_t, uint32_t, uint32_t, uint32_t)
+bool cGZClipboardManagerClipboard::UnidentifiedSlot18(uint32_t, uint32_t, uint32_t, uint32_t)
 {
-    Lock(mLock);
-    Unlock(mLock);
+    mLock.Lock();
+    mLock.Unlock();
     return false;
 }
 
 // A copy of `text` (a new cRZString) as the text format's data, through SetData.
 bool cGZClipboardManagerClipboard::SetText(const cIGZString &text, bool clear)
 {
-    Lock(mLock);
-    auto *const copy = static_cast<cRZString *>(::operator new(sizeof(cRZString)))->Construct(text);
-    cIGZUnknown *const object = As<cIGZUnknown>(copy);
+    mLock.Lock();
+    cRZString *const copy = new cRZString(text);
+    cIGZUnknown *const object = copy->AsInterface();
     object->AddRef();
-    ifaces::cIGZClipboardData *const data =
-        ConstructClipboardData(::operator new(sizeof(cGZClipboardManagerClipboardData)), kTextFormat, object);
-    Unknown(data)->AddRef();
+    cIGZClipboardData *const data =
+        new cGZClipboardManagerClipboardData(kTextFormat, object);
+    data->AddRef();
     const bool set = SetData(data, clear);
-    Unknown(data)->Release();
+    data->Release();
     object->Release();
-    Unlock(mLock);
+    mLock.Unlock();
     return set;
 }
 
@@ -488,7 +515,7 @@ void cGZClipboardManagerClipboard::NotifyState(bool up)
 cGZClipboardViewer::cGZClipboardViewer(cGZClipboardManagerClipboard *owner)
     : mEnabled(true), mReading(0), mWriting(0), mOwner(owner), mWindow(nullptr), mNextViewer(nullptr), mLanguage(kLanguageEnglishUs)
 {
-    GetVersion(); // the answer is not used
+    GetVersion(); // the original asks and drops the answer; kept so both sides make the same Win32 calls
     WindowClass windowClass;
     windowClass.style = 0;
     windowClass.procedure = &WindowProc;
@@ -499,12 +526,12 @@ cGZClipboardViewer::cGZClipboardViewer(cGZClipboardManagerClipboard *owner)
     windowClass.cursor = nullptr;
     windowClass.background = nullptr;
     windowClass.menuName = nullptr;
-    windowClass.className = GameAddress<const char>(kViewerClassName);
+    windowClass.className = kViewerClassName;
     RegisterClass(&windowClass);
-    mWindow = CreateWindowEx(GameAddress<const char>(kViewerClassName), GameAddress<const char>(kViewerWindowName),
+    mWindow = CreateWindowEx(kViewerClassName, kViewerWindowName,
                              kDefaultPosition, GetModuleHandle());
     if (mWindow) {
-        SetWindowLong(mWindow, kUserData, static_cast<int32_t>(reinterpret_cast<uintptr_t>(this)));
+        SetWindowLong(mWindow, kUserData, reinterpret_cast<intptr_t>(this));
         mNextViewer = SetClipboardViewer(mWindow);
     }
 }
@@ -553,25 +580,20 @@ bool cGZClipboardViewer::ReadText(cIGZString *out)
             if (void *const memory = GetClipboardData(kCfText)) {
                 std::string text;
                 const uint32_t bytes = GlobalSize(memory);
-                uint32_t length = bytes;
-                const char *source = nullptr;
+                // A failed lock reads nothing. (The original converts `bytes` bytes from its empty copy's inline buffer
+                // and whatever follows it.)
                 if (const char *byte = static_cast<const char *>(GlobalLock(memory))) {
                     // ORIGINAL-BUG: as above, only a terminator stops the copy.
                     if (bytes != 0) {
                         for (; *byte; ++byte) text.push_back(*byte);
                     }
-                    length = static_cast<uint32_t>(text.size());
-                    source = text.data();
                 }
                 GlobalUnlock(memory);
-                // ORIGINAL-BUG: when the lock fails, the block's size is converted from the empty copy (the original's
-                // zeroed 16-byte inline buffer, then whatever follows it); ours converts that many zero bytes.
-                const std::string zeros(source ? 0 : length, '\0');
-                if (!source) source = zeros.data();
+                const uint32_t length = static_cast<uint32_t>(text.size());
                 if (length != 0) {
                     uint32_t size = length * kBytesPerAnsiByte;
                     std::string converted(size, '\0');
-                    RZText::Convert(source, length, codePage, converted.data(), &size, encoding);
+                    RZText::Convert(text.data(), length, codePage, converted.data(), &size, encoding);
                     converted.resize(size);
                     out->FromChar(converted.data(), static_cast<uint32_t>(converted.size()));
                     read = true;
@@ -631,7 +653,7 @@ bool cGZClipboardViewer::WriteText(cIGZString *text)
 // enabled viewer, goes to DefWindowProcA.
 intptr_t __stdcall cGZClipboardViewer::WindowProc(void *window, uint32_t message, uintptr_t wParam, intptr_t lParam)
 {
-    auto *const viewer = reinterpret_cast<cGZClipboardViewer *>(static_cast<uintptr_t>(GetWindowLong(window, kUserData)));
+    auto *const viewer = reinterpret_cast<cGZClipboardViewer *>(GetWindowLong(window, kUserData));
     if (!viewer || !viewer->mEnabled) return DefWindowProc(window, message, wParam, lParam);
     if (message == kChangeChain) {
         if (reinterpret_cast<void *>(wParam) == viewer->mNextViewer) {
@@ -642,10 +664,10 @@ intptr_t __stdcall cGZClipboardViewer::WindowProc(void *window, uint32_t message
         return 0;
     }
     if (message != kDrawClipboard) return DefWindowProc(window, message, wParam, lParam);
-    LocalString text;
-    if (viewer->mOwner && viewer->ReadText(text.s.AsInterface())) {
+    cRZString text;
+    if (viewer->mOwner && viewer->ReadText(text.AsInterface())) {
         ++viewer->mReading;
-        viewer->mOwner->SetText(*text.s.AsInterface(), true);
+        viewer->mOwner->SetText(*text.AsInterface(), true);
         --viewer->mReading;
     }
     if (viewer->mNextViewer) SendMessage(viewer->mNextViewer, kDrawClipboard, wParam, lParam);
@@ -664,8 +686,33 @@ ScopedRef *__fastcall cGZClipboardManagerClipboardAdapters::AcquireMessageServer
     return ::AcquireMessageServer(ref);
 }
 
-ifaces::cIGZClipboardData *__fastcall cGZClipboardManagerClipboardAdapters::ConstructData(void *memory, void *, uint32_t format,
+cIGZClipboardData *__fastcall cGZClipboardManagerClipboardAdapters::ConstructData(void *memory, void *, uint32_t format,
                                                                                          cIGZUnknown *object)
 {
-    return ConstructClipboardData(memory, format, object);
+    return ::new (memory) cGZClipboardManagerClipboardData(format, object);
+}
+
+bool __fastcall cGZClipboardManagerClipboardAdapters::DataQueryInterface(cGZClipboardManagerClipboardData *self, void *,
+                                                                         uint32_t riid, void **out)
+{
+    return self->cGZClipboardManagerClipboardData::QueryInterface(riid, out);
+}
+
+bool __fastcall cGZClipboardManagerClipboardAdapters::DataQueryData(cGZClipboardManagerClipboardData *self, void *,
+                                                                    uint32_t riid, void **out)
+{
+    return self->cGZClipboardManagerClipboardData::QueryData(riid, out);
+}
+
+void __fastcall cGZClipboardManagerClipboardAdapters::DataDestructor(cGZClipboardManagerClipboardData *self)
+{
+    self->cGZClipboardManagerClipboardData::~cGZClipboardManagerClipboardData();
+}
+
+cGZClipboardManagerClipboardData *__fastcall cGZClipboardManagerClipboardAdapters::DataDeletingDestructor(
+    cGZClipboardManagerClipboardData *self, void *, uint32_t flags)
+{
+    self->cGZClipboardManagerClipboardData::~cGZClipboardManagerClipboardData();
+    if (flags & 1) ::operator delete(self, sizeof(cGZClipboardManagerClipboardData));
+    return self;
 }

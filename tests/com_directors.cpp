@@ -19,6 +19,8 @@
 // index instead of address. Calls the code makes through vtables go to fakes that log their
 // arguments; the logs are compared. Factories are never called by the constructor tests (they are
 // only stored); the GetClassObject tests use fakes of our own.
+// Where our director registers a factory of ours in place of the game's, the comparison expects exactly that function for
+// exactly that game factory (OurFactory); COMDirectors_WiredFactories checks the pairs against the hook tables.
 //
 // Standalone shape (lane EO): the base, the root and the 41 directors are our classes (rz/RZCOMDllDirectorShape.h).
 // Our side is built by our constructor (the constructor hooks' adapters, or a director class built without its steps,
@@ -33,17 +35,24 @@
 // a constructor adds; ours then finds them built). The image's atexit (0x824cbe) is patched to
 // record instead of run while the original runs: its CRT is not initialised in the harness. Ours
 // registers through gRegisterExitHandler, which is recorded as well.
+#include "../standalone/static_init.h"
 #include "ts/cTSAppFW.h"
 #include "app/AppCOMDirectors.h"
+#include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
-#include "hook/hooks.h" // MemberAddress only
+#include "audio/cTSAudioSoundPlaylist.h"
+#include "gz/cGZLua5CommandGenerator.h"
+#include "gz/cHitList.h"
+#include "hook/hooks.h"
 #include "rz/COMDirectors.h"
 #include "rz/RZCOMDllDirectorShape.h"
 #include "rz/MiscHelpersA.h"
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZString.h"
+#include "sg/cTSCameraParserState.h"
+#include "vt_pairs.h"
 
 #include <intrin.h>
 #include <windows.h>
@@ -54,10 +63,12 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <optional>
 
 // The directors, as the original has them (generated from the binary; RVAs are 1.18.0.187):
 // X(index, short name, constructor, getter, object, guard, id, id thunk, deleting destructor, destructor body)
@@ -385,6 +396,12 @@ void LearnVTables()
     rz::cGZCOMDirectorAdapters::Construct(buf, nullptr);
     *global = saved;
     learn(kRootCode);
+    // The audio director (a real class): the game's tables and ours, faces +0 and +4.
+    constexpr uint32_t kAudioCode = 0xc0de0020;
+    gVCode[W(GameAddress<void>(AudioDirector::kVTable))] = kAudioCode;
+    gVCode[W(GameAddress<void>(AudioDirector::kVTableAt4))] = kAudioCode + 1;
+    gVCode[W(AudioDirector::OwnVTable())] = kAudioCode;
+    gVCode[W(AudioDirector::OwnHooksVTable())] = kAudioCode + 1;
     // Distinct game vtables may hold the same code twice only if ours were the game's: they never are.
 }
 
@@ -407,6 +424,7 @@ Base *AsBase(uint8_t *p) { return reinterpret_cast<Base *>(p); }
 std::vector<Base *> &Subs(uint8_t *p) { return AsBase(p)->mChildren; }
 ClassMap &ClassesOf(uint8_t *p) { return AsBase(p)->mClasses; }
 cIGZCOMDirector *Face0(uint8_t *p) { return reinterpret_cast<cIGZCOMDirector *>(p); }
+cIGZMessageTarget2 *Face64(uint8_t *p) { return reinterpret_cast<cIGZMessageTarget2 *>(p + 0x64); }
 cIGZFrameWorkHooks *Face4(uint8_t *p) { return reinterpret_cast<cIGZFrameWorkHooks *>(p + 4); }
 
 // Slot `slot` of the face at `face`, called through the face's own vtable.
@@ -469,16 +487,57 @@ Canon Take(const uint8_t *d)
     return c;
 }
 
+// The factories of our tables: every AddCls row of the 41 directors and the audio director (index kDirectorCount).
+struct FactoryRow {
+    unsigned director;
+    bool direct;     // AddClsDirect: a creating function (iid, out)
+    uint32_t clsid;
+    uint32_t rva;    // the game's
+    void *ours;      // null: still the game's
+};
+
+const std::vector<FactoryRow> &FactoryRows()
+{
+    static const std::vector<FactoryRow> rows = [] {
+        std::vector<FactoryRow> all;
+        for (unsigned d = 0; d < kDirectorCount; ++d)
+            for (unsigned i = 0; i < kDirectorSpecs[d].stepCount; ++i) {
+                const Step &s = kSteps[kDirectorSpecs[d].firstStep + i];
+                if (s.op == kAddCls || s.op == kAddClsDirect || s.op == kAddClsIfSimProbe)
+                    all.push_back({d, s.op == kAddClsDirect, s.a, s.b, s.Factory()});
+            }
+        for (unsigned i = 0; i < kAudioClassCount; ++i)
+            all.push_back({kDirectorCount, false, kAudioClasses[i].clsid, kAudioClasses[i].factoryRva, kAudioClasses[i].Factory()});
+        return all;
+    }();
+    return rows;
+}
+
+// What our director registers where the original registers `word`: our function for the game's factory it is wired to,
+// the same word for anything else. (One to one: COMDirectors_WiredFactories.)
+uint32_t OurFactory(uint32_t word)
+{
+    static const std::unordered_map<uint32_t, uint32_t> wired = [] {
+        std::unordered_map<uint32_t, uint32_t> pairs;
+        for (const FactoryRow &row : FactoryRows())
+            if (row.ours) pairs[W(GameAddress<void>(row.rva))] = W(row.ours);
+        return pairs;
+    }();
+    const auto it = wired.find(word);
+    return it == wired.end() ? word : it->second;
+}
+
+// Whose the two directors of a Diff are: the first the original's and the second ours, or both one side's.
+enum class Sides { kOriginalAndOurs, kSame };
+
 // Describes the first difference, or returns an empty string.
-std::string Diff(const Canon &a, const Canon &b)
+std::string Diff(const Canon &a, const Canon &b, Sides sides = Sides::kOriginalAndOurs)
 {
     char buf[200];
-    if (std::memcmp(a.fixed, b.fixed, sizeof(a.fixed)) != 0) {
-        for (size_t i = 0; i < sizeof(a.fixed); ++i)
-            if (a.fixed[i] != b.fixed[i]) {
-                std::snprintf(buf, sizeof(buf), "byte +0x%zx: original %02x, ours %02x", i, a.fixed[i], b.fixed[i]);
-                return buf;
-            }
+    // The path string's vtable word may be a vtable pair (tests/vt_pairs.h); a is the original's.
+    if (const size_t i = vtpair::FirstDiffBytes(a.fixed, b.fixed, sizeof(a.fixed)); i != sizeof(a.fixed)) {
+        std::snprintf(buf, sizeof(buf), "byte +0x%zx: original %02x, ours %02x", i, a.fixed[i], b.fixed[i]);
+        return buf;
     }
     if (a.text != b.text) return "path string differs";
     if (a.subs != b.subs) {
@@ -489,12 +548,14 @@ std::string Diff(const Canon &a, const Canon &b)
         std::snprintf(buf, sizeof(buf), "class count: original %u (%zu nodes), ours %u (%zu nodes)", a.size, a.nodes.size(), b.size, b.nodes.size());
         return buf;
     }
-    for (size_t i = 0; i < a.nodes.size(); ++i)
-        if (a.nodes[i] != b.nodes[i]) {
-            std::snprintf(buf, sizeof(buf), "node %zu: original (%08x, %08x, %u), ours (%08x, %08x, %u)", i, a.nodes[i][0], a.nodes[i][1],
-                          a.nodes[i][2], b.nodes[i][0], b.nodes[i][1], b.nodes[i][2]);
+    for (size_t i = 0; i < a.nodes.size(); ++i) {
+        const uint32_t factory = sides == Sides::kSame ? a.nodes[i][1] : OurFactory(a.nodes[i][1]);
+        if (b.nodes[i] != std::array<uint32_t, 3>{a.nodes[i][0], factory, a.nodes[i][2]}) {
+            std::snprintf(buf, sizeof(buf), "node %zu: original (%08x, %08x, %u), ours (%08x, %08x, %u), expected factory %08x", i, a.nodes[i][0],
+                          a.nodes[i][1], a.nodes[i][2], b.nodes[i][0], b.nodes[i][1], b.nodes[i][2], factory);
             return buf;
         }
+    }
     if (a.nextIdx != b.nextIdx || a.prevIdx != b.prevIdx) return "list links differ";
     if (a.buckets != b.buckets) return "bucket vector differs";
     if (a.maxLoad != b.maxLoad || a.mask != b.mask || a.maxIdx != b.maxIdx || a.bucketBytes != b.bucketBytes || a.headLinked != b.headLinked ||
@@ -523,7 +584,7 @@ Snap SnapDestroyed(const uint8_t *object)
 
 bool SameSnap(const Snap &a, const Snap &b)
 {
-    return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0;
+    return vtpair::SameBytes(a.bytes, b.bytes, sizeof(a.bytes)); // a is the original's
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1376,7 +1437,7 @@ DIFF_TEST(COMDirectors_GetLibraryPath, 0x1ae22c)
     for (const char *text : {"", "x", "C:\\Games\\a short one", "a library path that is certainly longer than fifteen characters"}) {
         uint8_t *a = MakeDirector(ctx, 91);
         uint8_t *b = route == 0 ? MakeOurs(91) : MakeTrapped(ctx, 91, 0, 14, 1);
-        for (uint8_t *p : {a, b}) AsBase(p)->mLibraryPath.value.mString.assign(text);
+        for (uint8_t *p : {a, b}) AsBase(p)->mLibraryPath.mString.assign(text);
         gLog.clear();
         gReceivedText = "unset";
         bool ra = orig(a, &fake);
@@ -1405,7 +1466,7 @@ namespace {
 uint8_t *Load(uint8_t *p)
 {
     auto *d = AsBase(p);
-    d->mLibraryPath.value.mString.assign(40, 'x');
+    d->mLibraryPath.mString.assign(40, 'x');
     for (int k = 0; k < 3; ++k) d->mChildren.push_back(reinterpret_cast<Base *>(0x1000 + k));
     for (uint32_t k = 0; k < 12; ++k) d->AddCls(0x300 + k, reinterpret_cast<void *>(0x40 + k));
     return p;
@@ -1675,7 +1736,7 @@ void TestGetter(difftest::Context &ctx, unsigned i)
     StaticsState after = SnapshotStatics(ctx);
     if (a2 != b2 || a2 != StaticOf(ctx, i)) ctx.Fail("%s getter fast path returned %p/%p", t.name, a2, b2);
     for (unsigned j = 0; j < kTestCount; ++j)
-        if (before.built[j] != after.built[j] || (before.built[j] && !Diff(before.canon[j], after.canon[j]).empty())) {
+        if (before.built[j] != after.built[j] || (before.built[j] && !Diff(before.canon[j], after.canon[j], Sides::kSame).empty())) {
             ctx.Fail("%s getter: the fast path changed %s", t.name, kTest[j].name);
             break;
         }
@@ -2116,7 +2177,7 @@ AudioDirector *AsAudio(uint8_t *p) { return reinterpret_cast<AudioDirector *>(p)
 
 void FreeAudio(uint8_t *p)
 {
-    AsAudio(p)->Destruct();
+    AudioDirectorAdapters::Destruct(AsAudio(p), nullptr);
     ::operator delete(p);
 }
 
@@ -2150,12 +2211,20 @@ AudioCanon TakeAudio(const uint8_t *d)
     return c;
 }
 
-std::string AudioDiff(const AudioCanon &a, const AudioCanon &b)
+std::string AudioDiff(const AudioCanon &a, const AudioCanon &b, Sides sides = Sides::kOriginalAndOurs)
 {
-    std::string d = Diff(a.base, b.base);
+    std::string d = Diff(a.base, b.base, sides);
     if (!d.empty()) return d;
     char buf[200];
-    for (size_t i = 0; i < sizeof(a.tail); ++i)
+    // +0x64: the message target's table (the game's and ours are a pair).
+    const void *ta, *tb;
+    std::memcpy(&ta, a.tail, 4);
+    std::memcpy(&tb, b.tail, 4);
+    if (!vtpair::Same(ta, tb)) {
+        std::snprintf(buf, sizeof(buf), "message target table +0x64: original %p, ours %p", ta, tb);
+        return buf;
+    }
+    for (size_t i = 4; i < sizeof(a.tail); ++i)
         if (a.tail[i] != b.tail[i]) {
             std::snprintf(buf, sizeof(buf), "byte +0x%zx: original %02x, ours %02x", 0x64 + i, a.tail[i], b.tail[i]);
             return buf;
@@ -2181,7 +2250,7 @@ AudioSnap SnapAudio(const uint8_t *object)
     return s;
 }
 
-bool SameAudioSnap(const AudioSnap &a, const AudioSnap &b) { return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0; }
+bool SameAudioSnap(const AudioSnap &a, const AudioSnap &b) { return vtpair::SameBytes(a.bytes, b.bytes, sizeof(a.bytes)); }
 
 // An exception escaping a call: its code, or 0 (no C++ objects in this function: __try).
 unsigned long AudioEscaped(void (*fn)(void *), void *arg)
@@ -2201,7 +2270,7 @@ void *(__thiscall *gAudioOrigCtor)(void *) = nullptr;
 void AudioCallOriginalCtor(void *p) { gAudioOrigCtor(p); }
 void *(__cdecl *gAudioOrigGetter)() = nullptr;
 void *ctxOriginalGetter() { return gAudioOrigGetter(); }
-void AudioCallOurCtor(void *p) { AsAudio(static_cast<uint8_t *>(p))->Construct(); }
+void AudioCallOurCtor(void *p) { AudioDirectorAdapters::Construct(p, nullptr); }
 
 void *gAudioThrowVtable[17];
 void __fastcall AudioThrowInit(void *, void *, void *, void *) { throw 5; }
@@ -2224,7 +2293,7 @@ DIFF_TEST(COMDirectors_Construct_Audio, 0x20e164)
         epoch.Reset();
         {
             OursRedirect redirect;
-            rb = AsAudio(b)->Construct();
+            rb = AudioDirectorAdapters::Construct(b, nullptr);
             if (!gOursHandlers.empty()) ctx.Fail("audio constructor registered %zu exit handlers", gOursHandlers.size());
         }
         ++ctx.cases;
@@ -2276,6 +2345,237 @@ DIFF_TEST(COMDirectors_Construct_Audio, 0x20e164)
         if (!SameAudioSnap(SnapAudio(a), SnapAudio(b))) ctx.Fail("audio constructor with sub-director %u throwing: the unwound objects differ", k);
         ::operator delete(a);
         ::operator delete(b);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The factories that are ours (tools/gen_com_factories.py)
+
+namespace {
+
+bool InImage(const difftest::Context &ctx, const void *p)
+{
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    return at >= ctx.image.Base() && at - ctx.image.Base() < ctx.image.Size();
+}
+
+// Our director `index` (kDirectorCount: the audio director) as its constructor leaves it, in `block`.
+Base *BuildOurs(unsigned index, uint8_t *block)
+{
+    return static_cast<Base *>(index < kDirectorCount ? kOursCtor[index](block) : AudioDirectorAdapters::Construct(block, nullptr));
+}
+
+// The vtable of the object `director` answers for class `row` (asked for cIGZUnknown), and of one its factory makes when
+// called without the director.
+void CheckCreates(difftest::Context &ctx, Base *director, const FactoryRow &row, uint32_t iid)
+{
+    void *got = nullptr, *made = nullptr;
+    const bool answered = director->GetClassObject(row.clsid, iid, &got);
+    const bool created = row.direct ? reinterpret_cast<bool(__cdecl *)(uint32_t, void **)>(row.ours)(iid, &made)
+                                    : reinterpret_cast<cIGZUnknown *(__cdecl *)()>(row.ours)()->QueryInterface(iid, &made);
+    ++ctx.cases;
+    if (!answered || !created || !got || !made) {
+        ctx.Fail("class %08x: GetClassObject %d (%p), its factory %d (%p)", row.clsid, answered, got, created, made);
+        return;
+    }
+    const void *const table = *static_cast<const void *const *>(got);
+    if (InImage(ctx, table) || table != *static_cast<const void *const *>(made))
+        ctx.Fail("class %08x: GetClassObject made an object with table %p, its factory %p", row.clsid, table, *static_cast<const void *const *>(made));
+    static_cast<cIGZUnknown *>(got)->Release();
+    static_cast<cIGZUnknown *>(made)->Release();
+}
+
+} // namespace
+
+DIFF_TEST(COMDirectors_WiredFactories, 0x1ae199)
+{
+    // Each wired factory is the function its game factory is hooked to; no two rows share one.
+    std::unordered_map<uint32_t, const HookSpec *> hooks;
+    for (const HookSpec *hook : RegisteredHooks()) hooks[hook->rva] = hook;
+    std::set<const void *> seen;
+    unsigned wired = 0;
+    for (const FactoryRow &row : FactoryRows()) {
+        if (!row.ours) continue;
+        ++wired;
+        ++ctx.cases;
+        const auto hook = hooks.find(row.rva);
+        if (hook == hooks.end() || hook->second->replacement != row.ours)
+            ctx.Fail("class %08x: factory %p, but 0x%x is hooked to %p", row.clsid, row.ours, row.rva, hook == hooks.end() ? nullptr : hook->second->replacement);
+        if (InImage(ctx, row.ours)) ctx.Fail("class %08x: factory %p is in the game's image", row.clsid, row.ours);
+        if (!seen.insert(row.ours).second) ctx.Fail("class %08x: factory %p is another class's too", row.clsid, row.ours);
+    }
+    if (wired < 541) ctx.Fail("only %u factories are ours", wired);
+
+    // Each director registers its rows' factories: ours as it is, the game's by its address.
+    EpochScope epoch(ctx);
+    ResetStatics(ctx);
+    EnsureMadCow(ctx);
+    epoch.Reset();
+    OursRedirect redirect;
+    for (unsigned d = 0; d <= kDirectorCount; ++d) {
+        uint8_t *block = d < kDirectorCount ? NewBlock(400 + d) : NewAudioBlock(400 + d);
+        Base *director = BuildOurs(d, block);
+        for (const FactoryRow &row : FactoryRows()) {
+            if (row.director != d) continue;
+            const auto entry = director->mClasses.find(row.clsid);
+            if (entry == director->mClasses.end()) continue; // (what a director registers is the constructor tests' matter)
+            ++ctx.cases;
+            const void *expected = row.ours ? row.ours : GameAddress<void>(row.rva);
+            if (entry->second.factory != expected) ctx.Fail("class %08x: registered %p, not %p", row.clsid, entry->second.factory, expected);
+        }
+        // Classes that need nothing around them: the geometry shapes (object factories), a creating function.
+        for (const FactoryRow &row : FactoryRows()) {
+            if (row.director != d || !row.ours) continue;
+            if (d == kDir_CompGeom) CheckCreates(ctx, director, row, 1);
+            if (d == kDir_Lua5 && row.clsid == cGZLua5CommandGenerator::kClsid) CheckCreates(ctx, director, row, cIGZLua5CommandGenerator::kIid);
+        }
+        if (d < kDirectorCount) FreeDirector(block);
+        else FreeAudio(block);
+    }
+    RunHandlers(ctx, gOursHandlers);
+    ResetStatics(ctx);
+}
+
+// The two class ids with two factories of ours:
+//  1. 0xcb12bac8: the engine's camera parser state (TSCommon) and the Sims' (TSSG), which derives from it and adds camera
+//     types. TSAppFW adds TSSG before TSCommon, so TSSG is tried first.
+//  2. 0x7b1acfcd: cHitList (HitMan) and cTSAudioSoundPlaylist (TSAudio). TSAudio adds HitMan as a sub-director, and a
+//     director asks its sub-directors before its own classes, so HitMan is tried first.
+// In both cases an object that lacks the requested interface is destroyed and the search goes on.
+namespace {
+
+constexpr uint32_t kCameraParserState = 0xcb12bac8;
+constexpr uint32_t kHitListOrPlaylist = 0x7b1acfcd;
+
+struct MadeState {
+    void **vtable;
+    uint32_t maker; // the factory's RVA
+};
+std::set<uint32_t> gAnsweringMakers; // whose objects have the interface
+
+bool __fastcall StateQueryInterface(MadeState *self, void *, uint32_t iid, void **out)
+{
+    const bool has = gAnsweringMakers.contains(self->maker);
+    Log({40, self->maker, iid, has});
+    if (has) *out = self;
+    return has;
+}
+uint32_t __fastcall StateAddRef(MadeState *self, void *) { return Log({41, self->maker}), 1; }
+uint32_t __fastcall StateRelease(MadeState *self, void *) { return Log({42, self->maker}), 0; }
+
+template <uint32_t Rva> cIGZUnknown *__cdecl MakeState()
+{
+    static void *vtable[] = {reinterpret_cast<void *>(&StateQueryInterface), reinterpret_cast<void *>(&StateAddRef),
+                             reinterpret_cast<void *>(&StateRelease)};
+    static MadeState state{vtable, Rva};
+    Log({43, Rva});
+    return reinterpret_cast<cIGZUnknown *>(&state);
+}
+
+template <uint32_t FirstRva, uint32_t SecondRva, typename FirstFn, typename SecondFn, typename RootFn>
+void CheckDuplicateClass(difftest::Context &ctx, uint32_t clsid, uint32_t rootGetterRva, RootFn ourRoot,
+                         unsigned firstDir, FirstFn firstOurs, unsigned secondDir, SecondFn secondOurs)
+{
+    std::vector<const FactoryRow *> rows;
+    for (const FactoryRow &row : FactoryRows())
+        if (row.clsid == clsid) rows.push_back(&row);
+    if (rows.size() != 2) {
+        ctx.Fail("class %08x: expected 2 factory rows, got %zu", clsid, rows.size());
+        return;
+    }
+    if (rows[0]->director != firstDir || rows[0]->rva != FirstRva || rows[0]->ours != reinterpret_cast<const void *>(firstOurs))
+        ctx.Fail("class %08x: first row mismatch (dir %u rva 0x%x)", clsid, rows[0]->director, rows[0]->rva);
+    if (rows[1]->director != secondDir || rows[1]->rva != SecondRva || rows[1]->ours != reinterpret_cast<const void *>(secondOurs))
+        ctx.Fail("class %08x: second row mismatch (dir %u rva 0x%x)", clsid, rows[1]->director, rows[1]->rva);
+
+    shape::StandIn first(FirstRva, reinterpret_cast<cIGZUnknown *(__cdecl *)()>(firstOurs), &MakeState<FirstRva>);
+    shape::StandIn second(SecondRva, reinterpret_cast<cIGZUnknown *(__cdecl *)()>(secondOurs), &MakeState<SecondRva>);
+    EpochScope epoch(ctx);
+    struct Answer {
+        bool found;
+        uint32_t maker;
+        std::vector<uint32_t> log;
+    };
+    const std::set<uint32_t> kAnswering[] = {{FirstRva, SecondRva}, {FirstRva}, {SecondRva}, {}};
+    constexpr uint32_t kSome = 0xab12cd34; // an interface id, handed through
+    const auto search = [&](Base *root) {
+        std::vector<Answer> answers;
+        for (const auto &answering : kAnswering) {
+            gAnsweringMakers = answering;
+            gLog.clear();
+            void *out = nullptr;
+            const bool found = CallSlot<bool>(root, 6, clsid, kSome, &out);
+            answers.push_back({found, out ? static_cast<MadeState *>(out)->maker : 0, gLog});
+        }
+        return answers;
+    };
+    const auto resetAll = [&]() {
+        ResetStatics(ctx);
+        std::memset(ctx.image.At<uint8_t>(kAudioStatic), 0xCD, kAudioSize);
+        *ctx.image.At<int>(kAudioGuard) = 0;
+    };
+
+    std::vector<Answer> original, ours;
+    resetAll();
+    EnsureMadCow(ctx);
+    epoch.Reset();
+    {
+        AtexitRedirect redirect(ctx);
+        original = search(ctx.Original<Base *(__cdecl *)()>(rootGetterRva)());
+        const auto handlers = gImageHandlers;
+        RunHandlers(ctx, handlers);
+    }
+    resetAll();
+    EnsureMadCow(ctx);
+    epoch.Reset();
+    {
+        OursRedirect redirect;
+        ours = search(static_cast<Base *>(ourRoot()));
+        RunHandlers(ctx, gOursHandlers);
+    }
+    resetAll();
+
+    const uint32_t kMakers[] = {FirstRva, FirstRva, SecondRva, 0};
+    for (size_t i = 0; i < std::size(kAnswering); ++i) {
+        ++ctx.cases;
+        if (original[i].found != (kMakers[i] != 0) || original[i].maker != kMakers[i])
+            ctx.Fail("class %08x case %zu: the original gives 0x%x's object, not 0x%x's", clsid, i, original[i].maker, kMakers[i]);
+        if (ours[i].found != original[i].found || ours[i].maker != original[i].maker)
+            ctx.Fail("class %08x case %zu: original %d (0x%x), ours %d (0x%x)", clsid, i, original[i].found, original[i].maker, ours[i].found, ours[i].maker);
+        if (ours[i].log != original[i].log)
+            ctx.Fail("class %08x case %zu: the calls differ (%zu / %zu words)", clsid, i, original[i].log.size(), ours[i].log.size());
+    }
+}
+
+} // namespace
+
+DIFF_TEST(COMDirectors_ClassWithTwoFactories, 0x1ae199)
+{
+    std::map<uint32_t, unsigned> rowsOf;
+    for (const FactoryRow &row : FactoryRows()) rowsOf[row.clsid] += row.ours != nullptr;
+    for (const auto &[clsid, count] : rowsOf)
+        if (count > 1 && clsid != kCameraParserState && clsid != kHitListOrPlaylist)
+            ctx.Fail("class %08x has %u factories of ours: which one wins?", clsid, count);
+
+    CheckDuplicateClass<0x357fd0, 0xb44df0>(ctx, kCameraParserState, kTest[kDir_TSAppFW].getter,
+                                            []() -> void * { return GetDirector(kDir_TSAppFW); }, kDir_TSSG,
+                                            &nTSSG::cCameraParserState::Create, kDir_TSCommon, &cTSCameraParserState::Create);
+    CheckDuplicateClass<0xb2a32d, 0x23421a>(ctx, kHitListOrPlaylist, 0x20efaf, []() -> void * { return GetAudioDirector(); },
+                                            kDir_HitMan, &cHitList::Create, kDirectorCount, &cTSAudioSoundPlaylist::Create);
+}
+
+// The host runs lane HT's 25 static initialisers in the image's storage; an exe of ours has to do without or run them
+// itself, and standalone/static_init.h says which for each. A new entry has to be judged there too.
+DIFF_TEST(COMDirectors_StandaloneStaticInitAudit, 0x1408d0)
+{
+    size_t count = 0;
+    const staticinit::HTStatic *const entries = staticinit::HTStatics(&count);
+    if (count != std::size(standalone::kStaticInitAudit)) ctx.Fail("%zu entries, %zu judged", count, std::size(standalone::kStaticInitAudit));
+    for (size_t i = 0; i < std::min(count, std::size(standalone::kStaticInitAudit)); ++i) {
+        ++ctx.cases;
+        const standalone::StaticAudit &judged = standalone::kStaticInitAudit[i];
+        if (judged.slot != entries[i].slot || judged.storage != entries[i].storage)
+            ctx.Fail("entry %zu: slot %u at 0x%x, judged as slot %u at 0x%x", i, entries[i].slot, entries[i].storage, judged.slot, judged.storage);
     }
 }
 
@@ -2417,7 +2717,7 @@ DIFF_TEST(COMDirectors_Getter_Audio, 0x20efaf)
     }
     AudioStaticsState after = SnapshotAudioStatics(ctx);
     if (a2 != b2 || a2 != object) ctx.Fail("audio getter fast path returned %p/%p", a2, b2);
-    if (!AudioDiff(before.audio, after.audio).empty()) ctx.Fail("audio getter: the fast path changed the audio static");
+    if (!AudioDiff(before.audio, after.audio, Sides::kSame).empty()) ctx.Fail("audio getter: the fast path changed the audio static");
     ResetAudioStatics(ctx);
 }
 
@@ -2515,7 +2815,7 @@ struct LoadedAudio {
     uint8_t *p;
 };
 
-AudioDirectorHooks *AsAudioHooks(uint8_t *p) { return reinterpret_cast<AudioDirectorHooks *>(p); }
+cIGZFrameWorkHooks *AsAudioHooks(uint8_t *p) { return reinterpret_cast<cIGZFrameWorkHooks *>(p); }
 
 // An audio director with everything the destructor frees: a long path, sub-directors, classes, the
 // references of `refMask` (bit k: field k), and an id set with three nodes.
@@ -2528,10 +2828,10 @@ LoadedAudio MakeLoadedAudio(difftest::Context &ctx, uint32_t seed, uint32_t refM
     l.p = NewAudioBlock(seed);
     ctx.Original<OrigBase>(0x1adffa)(l.p);
     auto *d = AsAudio(l.p);
-    AsBase(l.p)->mLibraryPath.value.mString.assign(40, 'x');
+    AsBase(l.p)->mLibraryPath.mString.assign(40, 'x');
     for (int k = 0; k < 3; ++k) AsBase(l.p)->mChildren.push_back(reinterpret_cast<Base *>(0x1000 + k));
-    for (uint32_t k = 0; k < 12; ++k) d->AddCls(0x300 + k, reinterpret_cast<void *>(0x40 + k));
-    for (int k = 0; k < 10; ++k) d->mRefs[k] = (refMask >> k) & 1 ? &gAudioRefs[k] : nullptr;
+    for (uint32_t k = 0; k < 12; ++k) AsBase(l.p)->AddCls(0x300 + k, reinterpret_cast<void *>(0x40 + k));
+    for (int k = 0; k < 10; ++k) d->mRefs[k] = (refMask >> k) & 1 ? reinterpret_cast<cIGZUnknown *>(&gAudioRefs[k]) : nullptr;
     new (&d->mMessageIds) std::set<uint32_t>();
     for (uint32_t id : ids) d->mMessageIds.insert(id);
     return l;
@@ -2586,9 +2886,9 @@ void TestAudioDestructors(difftest::Context &ctx, bool deleting)
                 gLog.clear();
                 difftest::FreeRecorder recB;
                 if (deleting)
-                    rb = AsAudio(b.p)->DeletingDestructor(flags);
+                    rb = AudioDirectorAdapters::DeletingDestructor(AsAudio(b.p), nullptr, flags);
                 else
-                    AsAudio(b.p)->Destruct();
+                    AudioDirectorAdapters::Destruct(AsAudio(b.p), nullptr);
                 recB.Stop();
                 bool setLeakB = AnyAllocated(recB, nodesB);
                 bool objectFreedB = deleting && recB.Freed(b.p);
@@ -2629,7 +2929,7 @@ DIFF_TEST(COMDirectors_IdThunk_Audio, 0x20f022)
 {
     uint8_t *p = MakeDirector(ctx, 321);
     uint32_t a = ctx.Original<uint32_t(__thiscall *)(void *)>(0x20f022)(p);
-    uint32_t b = reinterpret_cast<const FixedId<AudioDirector::kId> *>(p)->Get();
+    uint32_t b = AudioDirectorAdapters::GetDirectorID(reinterpret_cast<cIGZCOMDirector *>(p), nullptr);
     ++ctx.cases;
     if (a != b || a != AudioDirector::kId) ctx.Fail("audio id thunk 0x20f022: original %08x, ours %08x", a, b);
     FreeDirector(p);
@@ -2662,11 +2962,11 @@ DIFF_TEST(COMDirectors_Audio_Thunks, 0x20f5f1)
                 uint32_t ra = 0, rb = 0;
                 switch (which) {
                 case 0: ra = origQi4(a + 4, iid, &outA); rb = BaseAdapters::HooksQueryInterface(Face4(b), nullptr, iid, &outB); break;
-                case 1: ra = origQi64(a + 0x64, iid, &outA); rb = reinterpret_cast<AudioMessageTarget *>(b + 0x64)->QueryInterface(iid, &outB); break;
+                case 1: ra = origQi64(a + 0x64, iid, &outA); rb = AudioDirectorAdapters::TargetQueryInterface(Face64(b), nullptr, iid, &outB); break;
                 case 2: ra = origAdd4(a + 4); rb = BaseAdapters::HooksAddRef(Face4(b), nullptr); break;
-                case 3: ra = origAdd64(a + 0x64); rb = reinterpret_cast<AudioMessageTarget *>(b + 0x64)->AddRef(); break;
+                case 3: ra = origAdd64(a + 0x64); rb = AudioDirectorAdapters::TargetAddRef(Face64(b), nullptr); break;
                 case 4: ra = origRel4(a + 4); rb = BaseAdapters::HooksRelease(Face4(b), nullptr); break;
-                case 5: ra = origRel64(a + 0x64); rb = reinterpret_cast<AudioMessageTarget *>(b + 0x64)->Release(); break;
+                case 5: ra = origRel64(a + 0x64); rb = AudioDirectorAdapters::TargetRelease(Face64(b), nullptr); break;
                 case 6: ra = origQi0(a, iid, &outA); rb = AsBase(b)->Base::QueryInterface(iid, &outB); break;
                 case 7: ra = origAdd0(a); rb = AsBase(b)->Base::AddRef(); break;
                 case 8: ra = origRel0(a); rb = AsBase(b)->Base::Release(); break;
@@ -2751,10 +3051,21 @@ bool __fastcall AuSubStart(void *self, void *, void *argument)
     if (static_cast<int>(which) == gAuThrowSub) throw 8;
     return true;
 }
+// Hash a C string's bytes for log comparison (keeps pointer sentinels like 0x5a5a0001 verbatim).
+uint32_t AuLogTextKey(const void *ptr)
+{
+    const uint32_t addr = U(ptr);
+    if (!ptr || addr == 0x5a5a0001u) return addr;
+    const auto *s = static_cast<const unsigned char *>(ptr);
+    uint32_t h = 2166136261u;
+    while (*s) h = (h ^ *s++) * 16777619u;
+    return h;
+}
 // The log object's slot 2 (cdecl, this first): the object as the constructor left it.
 void __cdecl AuLogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *text)
 {
-    Log({77, self->mVTable == gAuImage + 0xda3e6c ? 1u : 0u, self->mFirst - U(gAuImage), self->mSecond, self->mFlags, channel, level, U(text) - U(gAuImage)});
+    Log({77, vtpair::IsTable(vtpair::WordAt(self), cRZStd::kVTable) ? 1u : 0u, AuLogTextKey(self->mFile), self->mLine, self->mFlags,
+         AuLogTextKey(reinterpret_cast<const void *>(static_cast<uintptr_t>(channel))), level, AuLogTextKey(text)});
 }
 // The message service: slot 5 hands out the message object.
 uint32_t __fastcall AuQuery(void *self, void *, uint32_t first, uint32_t second, void **out)
@@ -2814,8 +3125,10 @@ struct LogVtablePatch {
         VirtualProtect(slot, 4, PAGE_READWRITE, &old);
         saved = *slot;
         *slot = reinterpret_cast<void *>(&AuLogLine);
+        ourSlot.emplace(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), std::initializer_list<unsigned>{2});
     }
     ~LogVtablePatch() { *slot = saved; }
+    std::optional<vtpair::MirrorSlots> ourSlot; // our cRZStd objects reach the same slot 2 through our table
 };
 
 struct AuStart {
@@ -2830,7 +3143,7 @@ void AuRunStart(void *p)
     c->result = reinterpret_cast<bool(__thiscall *)(void *, void *)>(c->fn)(c->director, c->argument);
 }
 
-void *AuOursOnStartFn() { return MemberAddress(&AudioDirector::OnStart); }
+void *AuOursOnStartFn() { return reinterpret_cast<void *>(&AudioDirectorAdapters::OnStart); }
 
 } // namespace
 
@@ -2934,7 +3247,7 @@ void TestWalk(difftest::Context &ctx, uint32_t rva, bool preAppInit)
     const std::vector<std::vector<uint32_t>> idSets = {{}, {0xca}, {0xca, 0xcb, 0xeded3807}, {5, 3, 8, 1, 9, 2, 7, 100, 50, 0xffffffff}};
     // Service modes: a message object; a service that gives none; no service at all. The first walk of
     // PreAppInit with no object and ids calls through a null pointer in the original (ORIGINAL-BUG in
-    // KeyMapSlot5Walker): only the empty set is run in those modes.
+    // MessageIdSet): only the empty set is run in those modes.
     for (int mode = 0; mode < 3; ++mode)
         for (const auto &ids : idSets) {
             if (preAppInit && mode > 0 && !ids.empty()) continue;
@@ -2948,7 +3261,7 @@ void TestWalk(difftest::Context &ctx, uint32_t rva, bool preAppInit)
             std::vector<uint32_t> logA = gLog;
             gAuDirector = b;
             gLog.clear();
-            bool rb = preAppInit ? AsAudioHooks(b + 4)->PreAppInit() : AsAudioHooks(b + 4)->PostAppShutdown();
+            bool rb = preAppInit ? AudioDirectorAdapters::PreAppInit(AsAudioHooks(b + 4), nullptr) : AudioDirectorAdapters::PostAppShutdown(AsAudioHooks(b + 4), nullptr);
             std::vector<uint32_t> logB = gLog;
             ++ctx.cases;
             if (ra != rb || !rb) ctx.Fail("audio %s (mode %d, %zu ids): result %d / %d", preAppInit ? "PreAppInit" : "PostAppShutdown", mode, ids.size(), ra, rb);
@@ -3076,6 +3389,7 @@ struct AppResult {
     unsigned long escaped = 0;
     bool rootBuilt = false;
     Canon root;
+    std::vector<bool> prepared; // the directors built before `body` runs: by the original's getters, on both sides
     AudioStaticsState statics;
     size_t handlers = 0;
 };
@@ -3099,6 +3413,7 @@ AppResult RunApp(difftest::Context &ctx, EpochScope &epoch, bool withApp, bool o
     }
     epoch.Reset();
     AppResult r;
+    for (unsigned j = 0; j < kTestCount; ++j) r.prepared.push_back(IsBuilt(ctx, j));
     gLog.clear();
     gApBody = body;
     if (original) {
@@ -3139,11 +3454,11 @@ std::string CompareApp(const AppResult &a, const AppResult &b, bool withApp)
     for (unsigned j = 0; j < kTestCount; ++j) {
         if (a.statics.dirs.built[j] != b.statics.dirs.built[j]) return std::string("built state of ") + kTest[j].name;
         if (a.statics.dirs.built[j]) {
-            d = Diff(a.statics.dirs.canon[j], b.statics.dirs.canon[j]);
+            d = Diff(a.statics.dirs.canon[j], b.statics.dirs.canon[j], b.prepared[j] ? Sides::kSame : Sides::kOriginalAndOurs);
             if (!d.empty()) return std::string(kTest[j].name) + ": " + d;
         }
     }
-    d = AudioDiff(a.statics.audio, b.statics.audio);
+    d = AudioDiff(a.statics.audio, b.statics.audio, Sides::kSame); // (RunApp's, the original's on both sides)
     if (!d.empty()) return "audio static: " + d;
     (void)withApp;
     return std::string();

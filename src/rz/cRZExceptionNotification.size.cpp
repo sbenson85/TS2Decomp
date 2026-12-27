@@ -2,7 +2,7 @@
 // game's RZ module.
 #include "rz/cRZExceptionNotification.h"
 
-#include "game/game.h"
+#include "game/import_slots.h"
 
 #include <windows.h>
 
@@ -14,7 +14,7 @@
 namespace {
 
 // MessageBoxA through the game's import address table (a test substitutes it).
-constexpr uint32_t kIatMessageBoxA = 0xd9a568;
+constexpr IatSlot kIatMessageBoxA = &ts2_rva_d9a568;
 
 } // namespace
 
@@ -60,8 +60,9 @@ bool cRZExceptionNotification::Notify(const char *module, int32_t line)
         char text[200];
         _snprintf(text, sizeof(text), "Module: %s\nLine: %d", module ? module : "not specified", line);
         text[sizeof(text) - 1] = 0;
-        auto messageBox = *GameAddress<int(WINAPI *)(HWND, const char *, const char *, UINT)>(kIatMessageBoxA);
-        return messageBox(nullptr, text, "Exception about to be thrown, accept?", MB_YESNO | MB_ICONEXCLAMATION) == IDYES;
+        using MessageBoxAFn = int(WINAPI *)(HWND, const char *, const char *, UINT);
+        return ImportSlot<MessageBoxAFn, kIatMessageBoxA>()(nullptr, text, "Exception about to be thrown, accept?",
+                                                             MB_YESNO | MB_ICONEXCLAMATION) == IDYES;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return true;
     }

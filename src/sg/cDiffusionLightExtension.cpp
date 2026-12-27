@@ -123,7 +123,7 @@ cPersistTypeInfo cDiffusionLightExtension::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = nGZSceneGraph::NewTypeName("cDiffusionLightExtension");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }

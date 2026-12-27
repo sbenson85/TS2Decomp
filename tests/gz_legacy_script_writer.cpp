@@ -12,6 +12,7 @@
 // (slot 5 its name) or null. Compared: the result (al), the outputs, the stored value's count afterwards and the fakes' log.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "legacy_win_faces.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
@@ -209,7 +210,7 @@ DIFF_TEST(LegacyScriptWriter_Format, 0x86f25b)
                 cRZString *returned = side ? EscapeScriptText(copy, &value.mText)
                                            : ctx.Original<EscapeFn>(0x86ebb8)(copy, &value.mText);
                 results[side].push_back(returned == copy);
-                results[side].push_back(copy->mVTable == GameAddress<void>(cRZString::kVTable));
+                results[side].push_back(vtpair::IsTable(copy->mVTable, 0xd9b470));
                 results[side].push_back(copy->mRefCount);
                 PushText(results[side], copy->mString);
                 copy->Destruct();

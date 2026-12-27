@@ -10,6 +10,7 @@
 //     the inlined _Tidy_deallocate in 0x1cbefc..0x1cbf05 calls 0x141455, which stores size 0, capacity 15 and
 //     `mov byte ptr [esi], 0`), so the rest of the freed buffer's pointer stays, and each side has its own buffer.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "rz/cRZString.h"
 
@@ -63,11 +64,11 @@ DIFF_TEST(cRZString_IsEqualForward, 0x1ad030)
     const void *fake[kSlots];
     std::memcpy(fake, gameTable, sizeof(fake));
     fake[12] = reinterpret_cast<const void *>(&RecordingSlot12);
+    const void *const fakeWord = fake;
+    const void *const ownWord = cRZString::OwnVTable();
     for (int i = 0; i < 2000; ++i) {
-        cRZString s{}, o{};
-        s.Construct(Text(rng).c_str());
-        o.Construct(Text(rng).c_str());
-        s.mVTable = fake;
+        cRZString s(Text(rng).c_str()), o(Text(rng).c_str());
+        std::memcpy(static_cast<void *>(&s), &fakeWord, sizeof fakeWord);
         const bool cs = rng() % 2 != 0;
         static const uint32_t answers[] = {0, 1, 0x80, 0xffffff00, 0x12345601};
         gSlot12Answer = answers[rng() % 5];
@@ -76,7 +77,8 @@ DIFF_TEST(cRZString_IsEqualForward, 0x1ad030)
         uint8_t want = original(&s, &o, cs);
         std::vector<Slot12Call> wantCalls = gSlot12Calls;
         gSlot12Calls.clear();
-        bool got = s.IsEqualForward(*o.AsInterface(), cs);
+        // Our slot 11, called qualified (its forward to slot 12 goes through s's own table, the fake).
+        bool got = s.cRZString::IsEqual(*o.AsInterface(), cs);
         uint8_t gotByte;
         std::memcpy(&gotByte, &got, 1);
         if (want != gotByte) ctx.Fail("answer %08x: original al %02x, ours %02x", gSlot12Answer, want, gotByte);
@@ -88,24 +90,21 @@ DIFF_TEST(cRZString_IsEqualForward, 0x1ad030)
                    wantCalls[0].other != &o) {
             ctx.Fail("slot 12 arguments differ (cs %d)", cs);
         }
-        s.mVTable = gameTable;
-        s.Destruct();
-        o.Destruct();
+        std::memcpy(static_cast<void *>(&s), &ownWord, sizeof ownWord);
     }
     for (int i = 0; i < 20000; ++i) {
         std::string a = Text(rng), b = rng() % 2 ? a : Text(rng);
         if (rng() % 3 == 0)
             for (char &c : b) c = static_cast<char>(c >= 'a' && c <= 'z' && rng() % 2 ? c - 0x20 : c);
-        cRZString s{}, o{};
-        s.Construct(a.c_str());
-        o.Construct(b.c_str());
+        cRZString s(a.c_str()), o(b.c_str());
         const bool cs = rng() % 2 != 0;
         ++ctx.cases;
         uint8_t want = original(&s, &o, cs);
-        bool got = s.IsEqualForward(*o.AsInterface(), cs);
-        if ((want != 0) != got) ctx.Fail("'%s' vs '%s' cs %d: original %d, ours %d", a.c_str(), b.c_str(), cs, want, got);
-        s.Destruct();
-        o.Destruct();
+        // Slot 11 through our own table.
+        using Slot11 = uint8_t(__thiscall *)(const void *, const void *, bool);
+        const Slot11 ours = reinterpret_cast<Slot11>(static_cast<const void *const *>(ownWord)[11]);
+        const uint8_t got = ours(&s, o.AsInterface(), cs);
+        if ((want != 0) != (got != 0)) ctx.Fail("'%s' vs '%s' cs %d: original %d, ours %d", a.c_str(), b.c_str(), cs, want, got);
     }
 }
 
@@ -168,7 +167,8 @@ DtorRun RunDtor(const std::vector<std::string> &texts, int count, uint32_t flags
 
 // Single strings (short and long) and `new[]` blocks of 0-5 strings, with every combination of the two flag bits
 // and junk in the others: the return value, the frees (which blocks, in which order, their sizes) and, when nothing
-// is freed, every byte of the block left behind (vtable words included: both sides store the game's vtable).
+// is freed, every byte of the block left behind (vtable words included: the game's table on the original side, ours on
+// ours, tests/vt_pairs.h).
 DIFF_TEST(cRZString_DeletingDestruct, 0x1cbea8)
 {
     using Ctor = void *(__thiscall *)(void *, const char *);
@@ -186,15 +186,23 @@ DIFF_TEST(cRZString_DeletingDestruct, 0x1cbea8)
         for (int k = 0; k < (count < 0 ? 1 : count); ++k) texts.push_back(Text(rng));
         DtorRun a = RunDtor(texts, count, flags, [&](cRZString *s, const char *t) { originalCtor(s, t); },
                             [&](cRZString *s, uint32_t f) { return original(s, f); });
-        DtorRun b = RunDtor(texts, count, flags, [](cRZString *s, const char *t) { s->Construct(t); },
-                            [](cRZString *s, uint32_t f) { return s->DeletingDestruct(f); });
+        // Ours twice: slot 33 of our own table (the compiler's vector deleting destructor) and the hooked adapter.
+        const bool viaTable = i % 4 < 2;
+        DtorRun b = RunDtor(texts, count, flags, [](cRZString *s, const char *t) { ::new (s) cRZString(t); },
+                            [viaTable](cRZString *s, uint32_t f) -> void * {
+                                if (!viaTable) return cRZStringAdapters::DeletingDestructor(s, nullptr, f);
+                                const void *const *table = static_cast<const void *const *>(cRZString::OwnVTable());
+                                return reinterpret_cast<Dtor>(table[33])(s, f);
+                            });
+        const char *which = viaTable ? "our slot 33" : "the adapter";
         ++ctx.cases;
         if (a.returned != b.returned)
-            ctx.Fail("count %d flags %08x: returned block%+d, ours block%+d", count, flags, static_cast<int>(a.returned),
-                     static_cast<int>(b.returned));
+            ctx.Fail("count %d flags %08x: returned block%+d, %s block%+d", count, flags, static_cast<int>(a.returned),
+                     which, static_cast<int>(b.returned));
         if (a.frees != b.frees || a.freedSizes != b.freedSizes)
-            ctx.Fail("count %d flags %08x: %u frees by the original, %u by ours, or different blocks/order", count, flags,
-                     static_cast<unsigned>(a.frees.size()), static_cast<unsigned>(b.frees.size()));
-        if (a.bytes != b.bytes) ctx.Fail("count %d flags %08x: the block left behind differs", count, flags);
+            ctx.Fail("count %d flags %08x: %u frees by the original, %u by %s, or different blocks/order", count, flags,
+                     static_cast<unsigned>(a.frees.size()), static_cast<unsigned>(b.frees.size()), which);
+        if (a.bytes.size() != b.bytes.size() || !vtpair::SameBytes(a.bytes.data(), b.bytes.data(), a.bytes.size()))
+            ctx.Fail("count %d flags %08x: the block left behind differs (%s)", count, flags, which);
     }
 }

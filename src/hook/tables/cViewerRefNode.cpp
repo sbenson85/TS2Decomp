@@ -3,10 +3,19 @@
 
 namespace {
 
+// The composition level's OnEvent 0xa66110 (slot 3 of the template-level vtables 0xe70c70 / 0xe70ee0 / 0xe71150 /
+// 0xe713c0, which the node's construction stores on the way to its own): our template's body, called qualified.
+struct ViewerRefNodeTree : nGZSceneGraph::cViewerRefNode {
+    using Tree = nGZSceneGraph::cCompositionTreeNodeT<nGZSceneGraph::cIViewerRefNode, nGZSceneGraph::cViewerRefNodeImpl,
+                                                      nGZSceneGraph::cViewerRefNodeBehaviorTraits>;
+    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender) { Tree::OnEvent(type, arg1, data, sender); }
+};
+
 const HookSpec kHooks[] = {
     {"FUN_a0a65fb0", 0xa65fb0, 32, 0x3d44b484, reinterpret_cast<void *>(&nGZSceneGraph::cViewerRefNode::Create)},
     {"FUN_a0a644a0", 0xa644a0, 31, 0xff80f652, MemberAddress<&nGZSceneGraph::cViewerRefNode::Construct>()},
     {"FUN_a0a64820", 0xa64820, 18, 0xc1e40330, MemberAddress<&nGZSceneGraph::cViewerRefNode::Destruct>()},
+    {"nGZSceneGraph_cViewerRefNode_TreeOnEvent", 0xa66110, 32, 0x4a6a271f, MemberAddress<&ViewerRefNodeTree::HookOnEvent>()},
     {"FUN_a0a66440", 0xa66440, 32, 0x9c052aca, MemberAddress<&nGZSceneGraph::cViewerRefNodeImpl::MakeIterator51>()},
     {"FUN_a0a67950", 0xa67950, 32, 0xabd74a0d, MemberAddress<&nGZSceneGraph::cViewerRefNodeImpl::ResizeEntries>()},
     {"FUN_a0a67b60", 0xa67b60, 32, 0x8b9b2193, MemberAddress<&nGZSceneGraph::cViewerRefNodeImpl::SetEntryPlacement>()},

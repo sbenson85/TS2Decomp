@@ -1,118 +1,133 @@
 #include "ts/cTSFamilyDataImportExportContext.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 
-#include <algorithm>
 #include <new>
 
 namespace {
 
-template <typename R, typename... A> R Call(const void *object, int slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(const void *, A...)>(object, slot)(object, args...);
-}
-
-// Stream slots this class uses (reading and writing share the numbers): 9 a 32-bit word (the version), 8 a 32-bit word
-// (counts and ids), 18 the error state.
-constexpr int kStreamWordSlot = 9;
-constexpr int kStreamIdSlot = 8;
-constexpr int kStreamErrorSlot = 18;
 constexpr uint32_t kWriteVersion = 2;
-constexpr uint32_t kDestinationInterface = 0xdb5c0c2;
-
-constexpr int kQueryInterfaceSlot = 0;
-constexpr int kAddRefSlot = 1;
-constexpr int kDeletingDestructorSlot = 28;
 
 } // namespace
 
 // ---- construction and destruction ----
 
-cTSFamilyDataImportExportContext *cTSFamilyDataImportExportContext::Create()
+cTSFamilyDataImportExportContext::cTSFamilyDataImportExportContext() = default;
+
+cTSFamilyDataImportExportContext::~cTSFamilyDataImportExportContext()
 {
-    void *memory = ::operator new(kSize, std::nothrow);
-    if (!memory) return nullptr;
-    auto *self = static_cast<cTSFamilyDataImportExportContext *>(memory);
-    self->mVTable = GameAddress(kVTable);
-    self->mSerialVTable = GameAddress(kSerialVTable);
-    self->mRefCount = 0;
-    new (&self->mIdMap) FamilyIdMap();
-    for (auto &word : self->mKey) word = 0;
-    new (&self->mObjects) FamilyContextList();
-    new (&self->mSource) NeighborDataRef();
-    new (&self->mDestination) NeighborDataRef();
-    self->mField4C = kNoMapping;
-    return self;
+    if (mDestination) mDestination->Release();
 }
 
-cTSFamilyDataImportExportContext *cTSFamilyDataImportExportContext::DeletingDestructor(uint32_t flags)
+cTSFamilyDataImportExportContext *__cdecl cTSFamilyDataImportExportContext::Create()
 {
-    mVTable = GameAddress(kVTable);
-    mSerialVTable = GameAddress(kSerialVTable);
-    mDestination.~NeighborDataRef();
-    mSource.~NeighborDataRef();
-    mObjects.~FamilyContextList();
-    mIdMap.~FamilyIdMap();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    return new (std::nothrow) cTSFamilyDataImportExportContext();
 }
 
-uint8_t cTSFamilyDataImportExportContext::QueryInterface(uint32_t id, void **out)
+// ---- cIGZUnknown ----
+
+bool cTSFamilyDataImportExportContext::QueryInterface(uint32_t id, void **out)
 {
-    if (!out) return 0;
-    if (id == 0x6db5bf2e || id == 1 || id == 0x456b8f1d || id == 0x6db6f3ff) {
-        *out = this;
-    } else if (id == 0xe4fda3d4) {
-        *out = SerialFace();
+    if (!out) return false;
+    if (id == cITSDataImportExportContext::kIid || id == 1 || id == kPersistResourceId ||
+        id == cITSFamilyDataImportExportContext::kIid) {
+        *out = static_cast<cITSFamilyDataImportExportContext *>(this);
+    } else if (id == kSerializableId) {
+        *out = static_cast<cIGZSerializable *>(this);
     } else {
-        return 0;
+        return false;
     }
-    Call<uint32_t>(this, kAddRefSlot);
-    return 1;
+    AddRef();
+    return true;
+}
+
+uint32_t cTSFamilyDataImportExportContext::AddRef()
+{
+    return ++mRefCount;
 }
 
 uint32_t cTSFamilyDataImportExportContext::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    Call<void *>(this, kDeletingDestructorSlot, uint32_t(1));
+    delete this;
     return 0;
 }
 
-// ---- forwarding to the held objects ----
+// ---- cIGZPersistResource ----
 
-uint8_t cTSFamilyDataImportExportContext::QuerySource(uint32_t id, void **out)
+cGZPersistResourceKey cTSFamilyDataImportExportContext::GetKey()
 {
-    void *source = mSource.Get();
-    if (!source) return 0;
-    return Call<uint8_t>(source, kQueryInterfaceSlot, id, out);
+    return mKey;
 }
 
-uint8_t cTSFamilyDataImportExportContext::QueryDestination(uint32_t id, void **out)
+bool cTSFamilyDataImportExportContext::SetKey(const cGZPersistResourceKey &key)
 {
-    void *destination = mDestination.Get();
-    if (!destination) return 0;
-    return Call<uint8_t>(destination, kQueryInterfaceSlot, id, out);
+    mKey = key;
+    return true;
 }
 
-void cTSFamilyDataImportExportContext::SetSource(void *object)
+uint32_t cTSFamilyDataImportExportContext::GetType()
+{
+    return mKey.type;
+}
+
+uint32_t cTSFamilyDataImportExportContext::GetGroup()
+{
+    return mKey.group;
+}
+
+uint32_t cTSFamilyDataImportExportContext::GetInstance()
+{
+    return mKey.instance;
+}
+
+bool cTSFamilyDataImportExportContext::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSFamilyDataImportExportContext::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSFamilyDataImportExportContext::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+uint32_t cTSFamilyDataImportExportContext::GetRefCount()
+{
+    return mRefCount;
+}
+
+// ---- cITSDataImportExportContext ----
+
+bool cTSFamilyDataImportExportContext::QueryHeld(uint32_t id, void **out)
+{
+    auto *source = static_cast<cIGZUnknown *>(mSource.Get());
+    if (!source) return false;
+    return source->QueryInterface(id, out);
+}
+
+void cTSFamilyDataImportExportContext::SetHeld(void *object)
 {
     mSource.Assign(object);
 }
 
-void cTSFamilyDataImportExportContext::SetDestinationFrom(void *object)
+uint32_t cTSFamilyDataImportExportContext::GetContextGroup()
 {
-    if (!object) return;
-    mDestination.Assign(nullptr);
-    Call<uint8_t>(object, kQueryInterfaceSlot, kDestinationInterface, reinterpret_cast<void **>(&mDestination));
+    return mContextGroup;
 }
 
-uint32_t cTSFamilyDataImportExportContext::GetClassId()
+void cTSFamilyDataImportExportContext::SetContextGroup(uint32_t group)
 {
-    return kClassId;
+    mContextGroup = group;
 }
-
-// ---- the object list ----
 
 void cTSFamilyDataImportExportContext::AddObject(void *object)
 {
@@ -135,92 +150,111 @@ void cTSFamilyDataImportExportContext::ClearObjects()
     mObjects.clear();
 }
 
-void cTSFamilyDataImportExportContext::CopyObjects(ServiceWordVector *out)
+void cTSFamilyDataImportExportContext::CopyObjects(ServicePointerVector *out)
 {
-    for (const auto &entry : mObjects) out->push_back(uint32_t(reinterpret_cast<uintptr_t>(entry.Get())));
+    for (const auto &entry : mObjects) out->push_back(entry.Get());
 }
 
-// ---- the id table ----
+uint32_t cTSFamilyDataImportExportContext::GetClassId()
+{
+    return kClassId;
+}
 
-void cTSFamilyDataImportExportContext::AddId(uint32_t id)
+cIGZPersistResource *cTSFamilyDataImportExportContext::AsPersistResource()
+{
+    return static_cast<cIGZPersistResource *>(this);
+}
+
+// ---- cITSFamilyDataImportExportContext ----
+
+void cTSFamilyDataImportExportContext::AddFamilyId(uint32_t id)
 {
     if (mIdMap.find(id) == mIdMap.end()) mIdMap[id] = kNoMapping;
 }
 
-void cTSFamilyDataImportExportContext::CopyIds(ServiceWordVector *out)
+void cTSFamilyDataImportExportContext::CopyFamilyIds(ServiceWordVector *out)
 {
     for (const auto &entry : mIdMap) out->push_back(entry.first);
 }
 
-uint8_t cTSFamilyDataImportExportContext::SetMappedId(uint32_t id, uint32_t mapped)
+bool cTSFamilyDataImportExportContext::SetMappedFamilyId(uint32_t id, uint32_t mapped)
 {
     auto found = mIdMap.find(id);
-    if (found == mIdMap.end()) return 0;
+    if (found == mIdMap.end()) return false;
     found->second = mapped;
-    return 1;
+    return true;
 }
 
-uint8_t cTSFamilyDataImportExportContext::GetMappedId(uint32_t id, uint32_t *mapped)
+bool cTSFamilyDataImportExportContext::GetMappedFamilyId(uint32_t id, uint32_t *mapped)
 {
     auto found = mIdMap.find(id);
-    if (found == mIdMap.end()) return 0;
+    if (found == mIdMap.end()) return false;
     *mapped = found->second;
     return found->second != kNoMapping;
 }
 
-// ---- the serialize face ----
-
-cTSFamilyDataImportExportContext *FamilyContextSerialFace::Owner()
+void cTSFamilyDataImportExportContext::SetDestinationFrom(void *object)
 {
-    return reinterpret_cast<cTSFamilyDataImportExportContext *>(reinterpret_cast<uint8_t *>(this) - 4);
-}
-
-uint8_t FamilyContextSerialFace::QueryInterface(uint32_t id, void **out)
-{
-    return Owner()->QueryInterface(id, out);
-}
-
-uint32_t FamilyContextSerialFace::Release()
-{
-    return Owner()->Release();
-}
-
-uint32_t FamilyContextSerialFace::GetGZCLSID()
-{
-    return Owner()->GetClassId();
-}
-
-uint8_t FamilyContextSerialFace::Write(void *stream)
-{
-    auto *owner = Owner();
-    Call<uint8_t>(stream, kStreamWordSlot, kWriteVersion);
-    Call<uint8_t>(stream, kStreamIdSlot, uint32_t(owner->mIdMap.size()));
-    for (const auto &entry : owner->mIdMap) {
-        Call<uint8_t>(stream, kStreamIdSlot, entry.first);
-        Call<uint8_t>(stream, kStreamIdSlot, entry.second);
+    if (!object) return;
+    if (cIGZUnknown *old = mDestination) {
+        mDestination = nullptr;
+        old->Release();
     }
-    return Call<uint8_t>(stream, kStreamErrorSlot) == 0;
+    void *destination = nullptr;
+    static_cast<cIGZUnknown *>(object)->QueryInterface(kDestinationInterface, &destination);
+    mDestination = static_cast<cIGZUnknown *>(destination);
 }
 
-uint8_t FamilyContextSerialFace::Read(void *stream)
+bool cTSFamilyDataImportExportContext::QueryDestination(uint32_t id, void **out)
 {
-    auto *owner = Owner();
-    // Failed reads leave the locals as they were (stack words in the original): they start at zero.
+    if (!mDestination) return false;
+    return mDestination->QueryInterface(id, out);
+}
+
+// ---- cIGZSerializable (+4) ----
+
+bool cTSFamilyDataImportExportContext::Write(ifaces::cIGZOStream *stream)
+{
+    stream->SetUint32(kWriteVersion);
+    stream->SetSint32(static_cast<int32_t>(mIdMap.size()));
+    for (const auto &entry : mIdMap) {
+        stream->SetSint32(static_cast<int32_t>(entry.first));
+        stream->SetSint32(static_cast<int32_t>(entry.second));
+    }
+    return stream->GetError() == 0;
+}
+
+bool cTSFamilyDataImportExportContext::Read(ifaces::cIGZIStream *stream)
+{
+    // Locals start at zero so failed reads stay deterministic.
     uint32_t version = 0;
-    Call<uint8_t>(stream, kStreamWordSlot, &version);
+    stream->GetUint32(&version);
     if (version >= 2) {
         int32_t count = 0;
-        Call<uint8_t>(stream, kStreamIdSlot, &count);
-        uint32_t id = 0, mapped = 0;
+        stream->GetSint32(&count);
+        int32_t id = 0;
+        int32_t mapped = 0;
         for (int32_t i = 0; i < count; ++i) {
-            Call<uint8_t>(stream, kStreamIdSlot, &id);
-            Call<uint8_t>(stream, kStreamIdSlot, &mapped);
-            owner->mIdMap[id] = mapped;
+            stream->GetSint32(&id);
+            stream->GetSint32(&mapped);
+            mIdMap[static_cast<uint32_t>(id)] = static_cast<uint32_t>(mapped);
         }
     } else if (version >= 1) {
-        uint32_t id = 0;
-        Call<uint8_t>(stream, kStreamIdSlot, &id);
-        owner->mIdMap[id] = cTSFamilyDataImportExportContext::kNoMapping;
+        int32_t id = 0;
+        stream->GetSint32(&id);
+        mIdMap[static_cast<uint32_t>(id)] = kNoMapping;
     }
-    return Call<uint8_t>(stream, kStreamErrorSlot) == 0;
+    return stream->GetError() == 0;
+}
+
+uint32_t cTSFamilyDataImportExportContext::GetGZCLSID()
+{
+    return kClassId;
+}
+
+// ---- hook adapters (non-virtual dispatch for remaining RVA hooks) ----
+
+uint32_t __fastcall cTSFamilyDataImportExportContextAdapters::GetClassId(Self *self, void *)
+{
+    return self->cTSFamilyDataImportExportContext::GetClassId();
 }

@@ -1,7 +1,8 @@
 // nTSSG::cLightingManager, the lifecycle's leaves (lane 261110o, scenegraph LG3b part 1): slots 7, 8, 9 and 22 and
 // ApplyLightSet 0x2d0730. See sg/cLightingManager.h.
 //
-// Still the game's, called through OriginalFunction: the scene graph system's getter 0x20defb.
+// The scene graph system's getter 0x20defb is ours (sg/RoofFaces.h).
+#include "sg/RoofFaces.h"
 #include "sg/cLightingManager.h"
 #include "sg/cLightingManagerDetail.h"
 
@@ -20,7 +21,12 @@
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
 #include "rz/cRZStringSub.h"
+#include "sg/cDiffusionManager.h"
 #include "sg/cLerpLightSet.h"
+#include "sg/cLightMapManager.h"
+#include "sg/cSceneManager.h"
+#include "world/cPartitionManager.h"
+#include "world/cWorldDB.h"
 
 #include <cmath>
 #include <cstring>
@@ -31,10 +37,8 @@ namespace nTSSG {
 
 namespace {
 
-constexpr uint32_t kFadeSwitch = 0xffde34;      // slot 7 calls mLitObject's slot 6 when it is set
 constexpr uint32_t kLightingPaths = 0x6c9f7a1f; // the app option slot 22 lists the lighting directories of
-constexpr uint32_t kPathSeparator = 0xda52b4;   // "/" (slot 22 cuts each path after its last one)
-constexpr uint32_t kEpsilon = 0xdaaa28;         // a double: ApplyLightSet's "above zero"
+constexpr double kEpsilon = 1e-6;               // ApplyLightSet's "above zero" (a double)
 constexpr uint32_t kLightSetChanged = 0xcbc20880; // ApplyLightSet's first message
 constexpr uint32_t kLightSetIndoor = 0x8a;        // and its second (data 1: the current set is set 1)
 
@@ -46,26 +50,6 @@ struct PathNode {
     GZString mText;
 };
 static_assert(sizeof(PathNode) == 0x20, "PathNode: a std::list<std::string> node");
-
-// A reference member set to `value`: the new one counted (its slot `kAddRef`) when not null, stored, the old one
-// released (`kRelease`) when not null; nothing when they are the same.
-template <int kAddRef, int kRelease, class T> void Assign(T *&member, T *value)
-{
-    T *const old = member;
-    if (value == old) return;
-    if (value) RawSlot<kAddRef, void>(value);
-    member = value;
-    if (old) RawSlot<kRelease, void>(old);
-}
-
-// A member nulled, then released through slot `kRelease`, when it is set.
-template <int kRelease, class T> void Drop(T *&member)
-{
-    T *const old = member;
-    if (!old) return;
-    member = nullptr;
-    RawSlot<kRelease, void>(old);
-}
 
 // The x87's fistp qword (under a truncating control word) of `v`, the low word kept: the integer part, or the
 // indefinite 0x8000000000000000 (low word 0) for NaNs and values out of the int64 range.
@@ -97,16 +81,16 @@ float AbsPlus(float v) { return std::isnan(v) ? FromBits((Bits(v) & 0x7fffffffu)
 // ApplyLightSet's f(v) = 1 - g(0.5 - g(v) * 0.25) (the constants 0xda03e0 0.25, 0xd9c694 0.5, 0xd9c698 1.0).
 float Shape(float v) { return 1.0f - AbsPlus(0.5f - AbsPlus(v) * 0.25f); }
 
-double Epsilon() { return *GameAddress<const double>(kEpsilon); }
-
-void *SceneGraphSystem() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
+// The scene graph system's lightmaps (its slot 48).
+cILightMapManager *SystemLightMaps()
+{
+    return static_cast<cITSSGSystemLightMapSlot *>(GetCachedSgSystem())->GetLightMapManager();
+}
 
 // A new cRZMessage2Standard counted once (null when the allocation failed).
 cIGZMessage2Standard *NewMessage()
 {
-    void *const memory = RZMemory::Malloc(cRZMessage2Standard::kSize);
-    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(
-        memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr);
+    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(new cRZMessage2Standard);
     if (message) message->AddRef(); // receiver: cRZMessage2Standard
     return message;
 }
@@ -119,97 +103,88 @@ void Post(cIGZMessage2Standard *message)
 
 } // namespace
 
-void cLightingManager::ReleaseWorld(uint32_t /*unused*/)
+void cLightingManager::ReleaseWorld(cISceneManager *)
 {
-    if (Switch(kFadeSwitch)) Call<6, void>(mLitObject); // receiver: the lit object (class not identified)
+    if (DiffusionLighting()) mLitObject->Stop();
     mSunShadows = 0;
     mDirty = 0;
     mSamples.clear();
-    Drop<2>(mWorld);  // receiver: the world (class not identified; Release)
-    Drop<2>(mRef24);  // receiver: the lightmaps (class not identified; Release)
-    mLightingPath.clear();
+    Drop(mWorld);
+    Drop(mLightMaps);
+    mLightingPath.mString.clear();
     if (mFileParser) mFileParser->SetDirty(true); // receiver: nGZCommandParser::cIFileParser
     if (mSceneManager) {
         RemoveSampleLights();
         RemoveBuiltLights();
         mSkySamples.clear();
-        Drop<2>(mSceneManager); // receiver: nTSSG::cSceneManager (Release)
+        Drop(mSceneManager);
     }
-    Drop<1>(mLerp228); // receiver: nTSSG::cLerpLightSet (cRZRefCount Release)
+    Drop(mSunLerp);
     mSunMode = 0;
 }
 
-void cLightingManager::ReleaseLot(uint32_t /*unused*/)
+void cLightingManager::ReleaseLot(cISceneManager *)
 {
     mSunShadows = 0;
     mDirty = 0;
-    Drop<2>(mShadeImage);   // receiver: cImageData (class 0x1c4a276c; Release)
-    Drop<2>(mAmbientImage); // receiver: cImageData (Release)
+    Drop(mShadeImage);
+    Drop(mAmbientImage);
     mSamples.clear();
-    Drop<2>(mWorld); // receiver: the world (Release)
-    Drop<2>(mRef24); // receiver: the lightmaps (Release)
+    Drop(mWorld);
+    Drop(mLightMaps);
     if (mSceneManager) {
         RemoveBuiltLights();
         mSkySamples.clear();
-        Drop<2>(mSceneManager); // receiver: nTSSG::cSceneManager (Release)
+        Drop(mSceneManager);
     }
-    Drop<1>(mLerp228); // receiver: nTSSG::cLerpLightSet (cRZRefCount Release)
+    Drop(mSunLerp);
     mSunMode = 0;
 }
 
-void cLightingManager::SetupNeighborhood(void *sceneManager)
+void cLightingManager::SetupNeighborhood(cISceneManager *sceneManager)
 {
-    // receiver (all five): the terrain (class not identified); slots 87, 77 and 78 answer on the x87 stack.
-    mTerrainScale = static_cast<float>(x87::Rounded(1.0 / static_cast<double>(Call<87, float>(mTerrain))));
-    mGridWidth = TruncatedLow(Call<77, float>(mTerrain));
-    mGridHeight = TruncatedLow(Call<78, float>(mTerrain));
-    mTerrainWidth = Call<83, int32_t>(mTerrain);
-    mTerrainHeight = Call<84, int32_t>(mTerrain);
-    // receiver: the scene graph system (0x20defb; slot 48 its lightmaps); the lightmaps AddRef 1, Release 2.
-    Assign<1, 2>(mRef24, Call<48, void *>(SceneGraphSystem()));
+    mTerrainScale = x87::ReciprocalStored(mTerrain->GetTileSize()); // fld1, fdivrp, fstp dword (lane 261121c)
+    mGridWidth = TruncatedLow(mTerrain->GetMaxXF());
+    mGridHeight = TruncatedLow(mTerrain->GetMaxYF());
+    mTerrainWidth = mTerrain->GetMaxX();
+    mTerrainHeight = mTerrain->GetMaxY();
+    Assign(mLightMaps, SystemLightMaps());
     mSunMode = 2;
     mSunShadows = 0;
-    Assign<1, 2>(mSceneManager, sceneManager); // receiver: nTSSG::cSceneManager
-    void *const memory = ::operator new(0x1c);
-    cLerpLightSet *const made = memory ? static_cast<cLerpLightSet *>(memory)->Construct() : nullptr;
-    Assign<2, 1>(mLerp228, made); // receiver: nTSSG::cLerpLightSet (cRZRefCount: slot 2 AddRef, slot 1 Release)
-    mLerp228->SetKeys(SampleKey(0), 2);
+    Assign(mSceneManager, sceneManager);
+    Assign(mSunLerp, NewLerpSet());
+    mSunLerp->SetKeys(SampleKey(0), 2);
     BuildSunHeightMapLights();
-    mFlag81 = 0;
+    mBuilt = 0;
     BuildSunShadowTexture();
 }
 
-void cLightingManager::SetupLot(void *sceneManager)
+void cLightingManager::SetupLot(cISceneManager *sceneManager)
 {
-    // receiver (all the terrain's): the terrain (class not identified), re-read before each call; slot 87 answers on
-    // the x87 stack.
-    mTerrainScale = static_cast<float>(x87::Rounded(1.0 / static_cast<double>(Call<87, float>(mTerrain))));
-    mTerrainWidth = Call<83, int32_t>(mTerrain);
-    mTerrainHeight = Call<84, int32_t>(mTerrain);
+    // The terrain re-read before each call.
+    mTerrainScale = x87::ReciprocalStored(mTerrain->GetTileSize()); // fld1, fdivrp, fstp dword (lane 261121c)
+    mTerrainWidth = mTerrain->GetMaxX();
+    mTerrainHeight = mTerrain->GetMaxY();
     mGridWidth = static_cast<uint32_t>(mTerrainWidth) + 1;
     mGridHeight = static_cast<uint32_t>(mTerrainHeight) + 1;
-    Assign<1, 2>(mWorld, Call<39, void *>(mTerrain)); // the world: AddRef 1, Release 2
-    // receiver: the scene graph system (0x20defb; slot 48 its lightmaps).
-    Assign<1, 2>(mRef24, Call<48, void *>(SceneGraphSystem()));
-    if (Switch(kFadeSwitch)) Call<5, void>(mLitObject); // receiver: the lit object (class not identified)
+    Assign(mWorld, static_cast<nTSWorld::cIPartitionManager *>(mTerrain->GetPartitions()));
+    Assign(mLightMaps, SystemLightMaps());
+    if (DiffusionLighting()) mLitObject->Start();
     mSunMode = 1;
     mSunShadows = 0;
     mSunMapDirty = 1;
-    Assign<1, 2>(mSceneManager, sceneManager); // receiver: nTSSG::cSceneManager
-    void *const memory = ::operator new(0x1c);
-    cLerpLightSet *const made = memory ? static_cast<cLerpLightSet *>(memory)->Construct() : nullptr;
-    Assign<2, 1>(mLerp228, made); // receiver: nTSSG::cLerpLightSet (cRZRefCount: slot 2 AddRef, slot 1 Release)
-    mLerp228->SetKeys(SampleKey(0), 0);
+    Assign(mSceneManager, sceneManager);
+    Assign(mSunLerp, NewLerpSet());
+    mSunLerp->SetKeys(SampleKey(0), 0);
     BuildSunHeightMapLights();
     mDirty = 1;
-    mFlag81 = 0;
-    mFlag83 = 1;
+    mBuilt = 0;
+    mLightingChanged = 1;
     SelectTimeOfDayLightSet();
     cRZString text;
-    text.Construct();
-    // receiver: the terrain; slot 99 fills the text and answers whether there is one
-    if (Call<99, uint8_t>(mTerrain, text.AsInterface())) Call<22, uint32_t>(this, text.mString.c_str()); // slot 22: FindLightingFile
-    text.Destruct();
+    // The world's name, if it has one.
+    if (mTerrain->GetName(text.AsInterface()))
+        FindLightingFile(text.mString.c_str());
 }
 
 bool cLightingManager::FindLightingFile(const char *name)
@@ -220,35 +195,33 @@ bool cLightingManager::FindLightingFile(const char *name)
     sentinel->mNext = sentinel;
     sentinel->mPrev = sentinel;
     list.mHead = sentinel;
-    appinit::CommonImplSlot5(kLightingPaths, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)), 1, 0,
-                             0xffffffffu);
+    appinit::GetAppOptionList(kLightingPaths, &list, 1, 0, 0xffffffffu);
     if (sentinel->mNext != sentinel) {
         // From the last path to the first (the loop stops once the first node has been read).
         PathNode *cursor = sentinel;
         do {
             PathNode *const node = cursor->mPrev;
-            cRZString path;
-            path.Construct(node->mText.c_str());
-            const int32_t cut =
-                path.RFind(GameAddress<const char>(kPathSeparator), path.Strlen() - 1, true);
+            cRZString path(node->mText.c_str());
+            const int32_t cut = path.RFind("/", path.Strlen() - 1, true);
             if (cut != -1) {
-                cRZString directory;
-                Sub(path).Mid(&directory, 0, static_cast<uint32_t>(cut + 1));
-                path.mString.assign(directory.mString.c_str(), directory.mString.size());
-                directory.Destruct();
+                {
+                    // The path cut after its last separator (the cut copy destroyed before the name is appended).
+                    cRZString directory;
+                    Sub(path).Mid(&directory, 0, static_cast<uint32_t>(cut + 1));
+                    path.mString.assign(directory.mString.c_str(), directory.mString.size());
+                }
                 path.mString.append(name, std::strlen(name));
                 if (cRZFile::PathExists(*path.AsInterface())) {
-                    mLightingPath.assign(path.mString.c_str(), path.mString.size());
+                    mLightingPath.mString.assign(path.mString.c_str(), path.mString.size());
                     mFileParser->SetDirty(true); // receiver: nGZCommandParser::cIFileParser
                     found = true;
                 }
             }
-            path.Destruct();
             cursor = node;
         } while (cursor != sentinel->mNext);
     }
     if (!found) {
-        mLightingPath.clear();
+        mLightingPath.mString.clear();
         mFileParser->SetDirty(true); // receiver: nGZCommandParser::cIFileParser
     }
     appdebugger::DestroyStringListNodes(&list, list.mHead);
@@ -259,28 +232,27 @@ bool cLightingManager::FindLightingFile(const char *name)
 void cLightingManager::ApplyLightSet()
 {
     const cLightSet &set = CurrentSet();
-    if (mFlag44 && mLitObject) {
-        // receiver: the lit object (class not identified)
-        Call<7, void>(mLitObject, static_cast<const void *>(set.mLitParams1D0));
+    if (mSkyLightEnabled && mLitObject) {
+        mLitObject->SetSettings(set.mDiffusion);
     }
-    const float shade = MulFirst(set.mShade198, mShadeFactor7C);
+    const float shade = MulFirst(set.mProjectiveShadowStrength, mShadowStrengthScale);
     float plain[3] = {0, 0, 0};
     float shaded[3] = {0, 0, 0};
-    const float *const up = GameAddress<const float>(kUpNormal);
+    const float *const up = UpNormal();
     EvaluateAmbient(up, plain);
-    if (static_cast<double>(mSunFalloff) > Epsilon()) {
+    if (static_cast<double>(mSunFalloff) > kEpsilon) {
         EvaluateAmbientShaded(up, shade, shaded);
     } else {
         std::memcpy(shaded, plain, sizeof shaded);
     }
-    mVector2C4 = {1.0f, 1.0f, 1.0f};
-    float *const out = &mVector2C4.x;
+    mShadowTint = {1.0f, 1.0f, 1.0f};
+    float *const out = &mShadowTint.x;
     for (int c = 0; c < 3; ++c) {
         const float below = Shape(plain[c]);
         const float above = Shape(shaded[c]);
-        if (static_cast<double>(below) > Epsilon()) out[c] = above / below;
+        if (static_cast<double>(below) > kEpsilon) out[c] = above / below;
     }
-    mFlag82 = 1;
+    mLightSetChanged = 1;
 
     // ORIGINAL-BUG: a failed allocation is used anyway (SetType, SetData1 and the post are not null-checked).
     cIGZMessage2Standard *const first = NewMessage();

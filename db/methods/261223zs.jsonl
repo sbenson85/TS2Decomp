@@ -1,0 +1,34 @@
+{"iface": "cITSCANHEntry", "slot": 3, "name": "GetPatternEntry", "ret": "void*", "params": [], "source": "lane 261223zs: 0x2b6ed0: the +0 face", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 4, "name": "GetModelName", "ret": "char*", "params": [], "source": "lane 261223zs: cTSCANHEntry +0x7c", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 5, "name": "IsAllowedInLot", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xb0", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 6, "name": "GetRemoveOnLotPlop", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xb8", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 7, "name": "GetPlacementSurface", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xac", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 8, "name": "IsAllowedOnRoad", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xb4", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 9, "name": "GetSort", "ret": "char*", "params": [], "source": "lane 261223zs: cTSCANHEntry +0x94", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 10, "name": "GetThumbnailGroup", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xbc", "lane": "261223zs"}
+{"iface": "cITSCANHEntry", "slot": 11, "name": "GetThumbnailInstance", "ret": "u32", "params": [], "source": "lane 261223zs: cTSCANHEntry +0xc0", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 3, "name": "GetPatternEntry", "ret": "void*", "params": [], "source": "lane 261223zs: 0x2b6ed0: the +0 face", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 4, "name": "GetRailModel", "ret": "char*", "params": [], "source": "lane 261223zs: cTSFenceEntry +0x7c", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 5, "name": "GetDiagonalRailModel", "ret": "char*", "params": [], "source": "lane 261223zs: cTSFenceEntry +0x94", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 6, "name": "GetPostModel", "ret": "char*", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xac", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 7, "name": "GetHeight", "ret": "f32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xdc", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 8, "name": "MayWalkOver", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xc4", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 9, "name": "GetPostSpacing", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xcc", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 10, "name": "IsHalfWall", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xc8", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 11, "name": "BearsLoad", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xd0", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 12, "name": "HasNoShadow", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xd4", "lane": "261223zs"}
+{"iface": "cITSFenceEntry", "slot": 13, "name": "IsGreenhouse", "ret": "u32", "params": [], "source": "lane 261223zs: cTSFenceEntry +0xd8", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 3, "name": "GetPatternEntry", "ret": "void*", "params": [], "source": "lane 261223zs: 0x2b6ed0: the +0 face", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 4, "name": "MayUseBump", "ret": "u32", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0xf4", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 5, "name": "GetTopTexture", "ret": "char*", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0x7c", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 6, "name": "GetTopBumpTexture", "ret": "char*", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0x94", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 7, "name": "GetUnderTexture", "ret": "char*", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0xac", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 8, "name": "GetEdgeTexture", "ret": "char*", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0xc4", "lane": "261223zs"}
+{"iface": "cITSRoofPatternEntry", "slot": 9, "name": "GetTrimTexture", "ret": "char*", "params": [], "source": "lane 261223zs: cTSRoofPatternEntry +0xdc", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 3, "name": "GetPatternEntry", "ret": "void*", "params": [], "source": "lane 261223zs: 0x2b6ed0: the +0 face", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 4, "name": "GetMaterial", "ret": "char*", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0x7c", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 5, "name": "GetFileName", "ret": "char*", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0xc4", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 6, "name": "GetSubsort", "ret": "char*", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0xac", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 7, "name": "GetSurfaceType", "ret": "char*", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0x94", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 8, "name": "GetBrightness", "ret": "u32", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0xdc", "lane": "261223zs"}
+{"iface": "cITSProductPatternEntry", "slot": 9, "name": "GetRoutingCost", "ret": "f32", "params": [], "source": "lane 261223zs: cTSProductPatternEntry +0xe0", "lane": "261223zs"}

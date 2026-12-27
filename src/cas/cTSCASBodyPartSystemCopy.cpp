@@ -1,12 +1,19 @@
 // nTSCASCore::cTSCASBodyPartSystem: slots of the cITSCASBodyPartSystem face that copy state in from another object or
 // add part records (lane JA). The face's `this` is the subobject at +0x1c; see cTSCASBodyPartSystem.h.
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/AgeBits.h"
+#include "cas/cTSMeshOverlayEntry.h"
+#include "cas/cTSSimOutfitData.h"
+#include "cas/cTSSkinBase.h"
+#include "cas/cTSSkinCatalog.h"
+#include "cas/cTSSkinFilters.h"
+#include "cas/cTSTextureOverlayEntry.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cRZAutoRefCount.h"
 #include "rz/ServiceGetters.h"
-#include "simantics/ServiceRefVector.h"
+#include "ts/cTSSimDNA.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -14,129 +21,108 @@ namespace nTSCASCore {
 
 namespace {
 
-using ServiceString = std::basic_string<char, std::char_traits<char>, CasAlloc<char>>;
-
-const uint32_t *ZeroGuid()
-{
-    return OriginalFunction<const uint32_t *(__cdecl *)(), 0x4f8e50>()();
-}
-
-bool SameGuid(const uint32_t *a, const uint32_t *b)
-{
-    for (int i = 0; i < 4; ++i)
-        if (a[i] != b[i]) return false;
-    return true;
-}
-
-// Getters of the source object CopyFrom reads (its own interface; slot numbers there).
-using GetWord = uint32_t(__thiscall *)(void *);
-using GetPointer = void *(__thiscall *)(void *);
-using GetGuid = const uint32_t *(__thiscall *)(void *);
+bool SameKey(const cGZPersistResourceKey *a, const cGZPersistResourceKey *b) { return std::memcmp(a, b, sizeof(*a)) == 0; }
 
 } // namespace
 
 void BodyPartSystemIface::CopyFrom(void *source, uint8_t resetBlocks, uint8_t copyWord, uint8_t copyKeys, uint8_t copyNamed,
                                    uint8_t copyItems, uint8_t copyNames5)
 {
-    if (VirtualCall<int32_t(__thiscall *)(void *), 24>(source) == 1) return;
+    auto *const outfit = static_cast<cITSSimOutfitData *>(source);
+    cITSCASBodyPartSystem *const face = Face();
+    if (outfit->GetSpecies() == 1) return;
     if (resetBlocks) {
-        VirtualCall<void(__thiscall *)(void *), 16>(this);
-        VirtualCall<void(__thiscall *)(void *, const void *), 54>(this, ZeroGuid());
-        VirtualCall<void(__thiscall *)(void *, const void *), 74>(this, ZeroGuid());
-        VirtualCall<void(__thiscall *)(void *, const void *), 56>(this, ZeroGuid());
+        face->ClearStacks();
+        face->StoreBlockB8(GetZeroResourceKey());
+        face->StoreBlockC8(GetZeroResourceKey());
+        face->StoreBlockD8(GetZeroResourceKey());
     }
-    if (copyWord) VirtualCall<void(__thiscall *)(void *, uint32_t), 60>(this, VirtualCall<GetWord, 33>(source));
+    if (copyWord) face->StoreDword108(outfit->GetCoatFlags());
     if (copyKeys) {
-        for (uint32_t index = 0; index < 2; ++index) {
-            const void *const key = VirtualCall<const void *(__thiscall *)(void *, uint32_t), 32>(source, index);
-            VirtualCall<void(__thiscall *)(void *, uint32_t, const void *), 58>(this, index, key);
-        }
+        for (uint32_t index = 0; index < 2; ++index) face->StoreKey(index, outfit->GetPetBodyOption(index));
     }
     if (copyNamed) {
-        VirtualCall<void(__thiscall *)(void *, void *), 35>(this, VirtualCall<GetPointer, 38>(source));
-        VirtualCall<void(__thiscall *)(void *, void *), 41>(this, VirtualCall<GetPointer, 35>(source));
-        VirtualCall<void(__thiscall *)(void *, void *), 43>(this, VirtualCall<GetPointer, 36>(source));
+        face->PushKind6(reinterpret_cast<const NamedWeight *>(outfit->GetCoatShapeMod())); // the same name and float
+        face->ApplyModifierTexts(outfit->GetPsdNames());
+        face->ApplyNamesValue0B(outfit->GetPbdNames());
     }
-    if (copyNames5) VirtualCall<void(__thiscall *)(void *, void *), 45>(this, VirtualCall<GetPointer, 37>(source));
+    if (copyNames5) face->ApplyNamesValue5(outfit->GetPaccNames());
     if (!copyItems) return;
-    VirtualCall<void(__thiscall *)(void *, void *), 33>(this, VirtualCall<GetPointer, 34>(source));
-    // The source's first GUID as text (0x4fdd30), applied through slot 38.
-    ServiceString text;
-    OriginalFunction<void(__thiscall *)(const uint32_t *, ServiceString *), 0x4fdd30>()(VirtualCall<GetGuid, 30>(source), &text);
-    VirtualCall<void(__thiscall *)(void *, const char *, uint32_t, uint32_t), 38>(this, text.c_str(), 1, 0);
-    // Block D8 gets the second GUID unless it is zero or the same as the first.
-    const uint32_t *block;
-    if (SameGuid(VirtualCall<GetGuid, 31>(source), ZeroGuid())) {
-        block = ZeroGuid();
+    face->PushKind5(outfit->GetCoatLayers());
+    // The eye colour as text, applied as a part.
+    GZServiceString text;
+    SkinKeyToText(outfit->GetEyeColor(), &text);
+    face->ApplyGuidText(text.c_str(), 1, 0);
+    // Block D8 gets the other eye's colour, unless it is zero or the same as the first.
+    const cGZPersistResourceKey *otherEye;
+    if (SameKey(outfit->GetAltEyeColor(), GetZeroResourceKey())) {
+        otherEye = GetZeroResourceKey();
     } else {
-        const uint32_t *const second = VirtualCall<GetGuid, 31>(source);
-        const uint32_t *const first = VirtualCall<GetGuid, 30>(source);
-        block = SameGuid(first, second) ? ZeroGuid() : VirtualCall<GetGuid, 31>(source);
+        const cGZPersistResourceKey *const second = outfit->GetAltEyeColor();
+        const cGZPersistResourceKey *const first = outfit->GetEyeColor();
+        otherEye = SameKey(first, second) ? GetZeroResourceKey() : outfit->GetAltEyeColor();
     }
-    VirtualCall<void(__thiscall *)(void *, const void *), 56>(this, block);
+    face->StoreBlockD8(otherEye);
 }
 
 namespace {
 
-constexpr uint32_t kRvaCRZStringVTable = 0xd9b470;
-
-void AppendEntry(BodyPartEntryVector *stack, const BodyPartEntry &entry)
+// The bin, subtype and priority of the face `Overlay` of an entry.
+template <typename Overlay> bool PlacementOf(cITSSkinEntryBase *entry, uint32_t *bin, uint32_t *subtype, uint16_t *priority)
 {
-    BodyPartEntry *const last = stack->mLast;
-    if (last == stack->mEnd) {
-        OriginalFunction<void(__thiscall *)(BodyPartEntryVector *, BodyPartEntry *, const BodyPartEntry *), 0xcda310>()(stack, last, &entry);
-    } else {
-        OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xcddbc0>()(last, &entry);
-        stack->mLast = stack->mLast + 1;
-    }
+    cRZAutoRefCount<Overlay> overlay;
+    entry->QueryInterface(Overlay::kInterfaceId, overlay.AsPPVoid());
+    if (overlay.Get() == nullptr) return false;
+    *bin = overlay->GetBin();
+    *subtype = overlay->GetSubtype();
+    *priority = static_cast<uint16_t>(overlay->GetSkinEntryBase()->GetPriority());
+    return true;
 }
 
 } // namespace
 
+bool __cdecl GetOverlayPlacement(cITSSkinEntryBase *entry, uint32_t *bin, uint32_t *subtype, uint16_t *priority)
+{
+    if (entry == nullptr) return false;
+    switch (entry->GetSkinType()) {
+    case cTSTextureOverlayEntry::kSkinTypeTextureOverlay: return PlacementOf<cITSTextureOverlayEntry>(entry, bin, subtype, priority);
+    case cTSMeshOverlayEntry::kSkinTypeMeshOverlay: return PlacementOf<cITSMeshOverlayEntry>(entry, bin, subtype, priority);
+    default: return false;
+    }
+}
+
 void BodyPartSystemIface::ApplyPartGuid(const uint32_t *guid, uint8_t on, uint8_t asNew)
 {
-    // The skin base filter (system +0x15c) narrowed to this age and GUID, then the skin catalog's matches for it.
-    void *const filter = mSkinBaseFilter;
-    VirtualCall<void(__thiscall *)(void *), 7>(filter);
-    const uint32_t mask = OriginalFunction<uint32_t(__cdecl *)(uint32_t), 0x267350>()(mAge);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t), 0xb65750>()(mSkinBaseFilter, mask);
-    OriginalFunction<void(__thiscall *)(void *, const uint32_t *), 0xb65550>()(mSkinBaseFilter, guid);
-    void *const catalog = CachedServiceGetter<0x10faf74, 0x4bcf1bb0, 0x0bcf1b58>();
-    ServiceBlockVector matches{};
-    uint8_t *const filterFace = mSkinBaseFilter == nullptr ? nullptr : static_cast<uint8_t *>(mSkinBaseFilter) + 0x54;
-    VirtualCall<void(__thiscall *)(void *, ServiceBlockVector *, void *, uint32_t, uint32_t), 21>(catalog, &matches, filterFace, 1, 1);
-    if (matches.mFirst != matches.mLast) {
-        uint32_t category = 0, value = 5, layer = 0;
-        if (OriginalFunction<bool(__cdecl *)(uint32_t, uint32_t *, uint32_t *, uint32_t *), 0xcf1c20>()(
-                *static_cast<const uint32_t *>(matches.mFirst), &category, &value, &layer)) {
-            BodyPartEntry e;
-            std::memset(&e, 0, sizeof(e));
-            e.mKind = 3;
-            e.mShortA = static_cast<int16_t>(category);
-            e.mShortB = static_cast<int16_t>(layer);
-            e.mValue = static_cast<int32_t>(value);
-            e.mWeight = on ? 1.0f : 0.0f;
-            auto *const name = reinterpret_cast<cRZString *>(&e.mNameVTable);
-            name->Construct();
-            name->Sprintf(GameAddress<const char>(0xdce3cc), guid[0], guid[1] >> 16, guid[1] & 0xffff, guid[2] >> 16,
-                          guid[2] & 0xffff, guid[3]);
-            BodyPartEntry *match = nullptr;
-            for (BodyPartEntry *at = mStack->mFirst; at != mStack->mLast; ++at) {
-                if (at->mKind == 3 && (mAge == 0 || at->mValue == e.mValue) && !asNew && at->mShortA == e.mShortA &&
-                    at->mShortB <= e.mShortB) {
-                    match = at;
-                    break;
-                }
-            }
-            if (match != nullptr) {
-                OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xce01a0>()(match, &e); // assignment
-            } else {
-                AppendEntry(mStack, e);
-            }
-            OriginalFunction<void(__thiscall *)(BodyPartEntry *), 0xcdf820>()(&e);
-        }
+    // The skin catalog's first entry of this family for the current age.
+    mSkinBaseFilter->Reset();
+    mSkinBaseFilter->SetSpecies(AgeIndexBit(mAge));
+    mSkinBaseFilter->SetFamily(*reinterpret_cast<const cGZPersistResourceKey *>(guid));
+    auto *const catalog = CachedService<cITSSkinCatalog, ts2_rva_10faf74, 0x4bcf1bb0, 0x0bcf1b58>();
+    SkinPtrVector matches;
+    catalog->FindOverlayPropsMatching(&matches, static_cast<cITSSkinBaseFilter *>(mSkinBaseFilter), true, 1);
+    if (matches.empty()) return;
+    uint32_t bin = 0, subtype = 5;
+    uint16_t priority = 0;
+    if (!GetOverlayPlacement(static_cast<cITSSkinEntryBase *>(matches.front()), &bin, &subtype, &priority)) return;
+
+    BodyPartEntry entry;
+    entry.mKind = 3;
+    entry.mShortA = static_cast<int16_t>(bin);
+    entry.mShortB = static_cast<int16_t>(priority);
+    entry.mValue = static_cast<int32_t>(subtype);
+    entry.mWeight = on ? 1.0f : 0.0f;
+    entry.mName.Sprintf("%08x-%04x-%04x-%04x-%04x%08x", guid[0], guid[1] >> 16, guid[1] & 0xffff, guid[2] >> 16, guid[2] & 0xffff,
+                        guid[3]);
+    // It takes the place of the first overlay in the same bin and subtype (at age 0, in the same bin) that is not above it.
+    const auto replaced = std::find_if(mStack->begin(), mStack->end(), [&](const BodyPartEntry &at) {
+        return at.mKind == 3 && (mAge == 0 || at.mValue == entry.mValue) && !asNew && at.mShortA == entry.mShortA &&
+               at.mShortB <= entry.mShortB;
+    });
+    if (replaced != mStack->end()) {
+        *replaced = entry;
+    } else {
+        mStack->push_back(entry);
     }
-    matches.FreeBlock();
 }
 
 } // namespace nTSCASCore

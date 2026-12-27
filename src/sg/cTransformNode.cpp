@@ -63,16 +63,18 @@ nGZEvent::cEventAttributeMap *TransformNodeEventRegistry()
 }
 
 namespace node_family {
-void *BuildIterator43(void *impl, void *out, cICompositionTreeNode *node, uint32_t a, uint32_t b)
+void *BuildIterator43(cCompositionTreeNodeImpl *impl, void *out, cICompositionTreeNode *node, uint32_t order,
+                      const void *filter)
 {
-    return MakeConstTreeIterators(impl, nullptr, static_cast<cCompositionTreeNodeRange *>(out), node, a,
-                                  reinterpret_cast<cIBranchNodesStrategy *>(uintptr_t(b)));
+    auto *strategy = const_cast<cIBranchNodesStrategy *>(static_cast<const cIBranchNodesStrategy *>(filter));
+    return impl->MakeConstTreeIterators(static_cast<cCompositionTreeNodeRange *>(out), node, order, strategy);
 }
 
-void *BuildIterator44(void *impl, void *out, cICompositionTreeNode *node, uint32_t a, uint32_t b)
+void *BuildIterator44(cCompositionTreeNodeImpl *impl, void *out, cICompositionTreeNode *node, uint32_t order,
+                      const void *filter)
 {
-    return MakeTreeIterators(impl, nullptr, static_cast<cCompositionTreeNodeRange *>(out), node, a,
-                             reinterpret_cast<cIBranchNodesStrategy *>(uintptr_t(b)));
+    auto *strategy = const_cast<cIBranchNodesStrategy *>(static_cast<const cIBranchNodesStrategy *>(filter));
+    return impl->MakeTreeIterators(static_cast<cCompositionTreeNodeRange *>(out), node, order, strategy);
 }
 
 void *BuildIterator51(void *impl, void *out, uint32_t a)
@@ -84,13 +86,13 @@ void *BuildIterator51(void *impl, void *out, uint32_t a)
 // (The original's operator new throws on failure, so its null branch is dead.)
 cTransformNode *__cdecl cTransformNode::Create() { return new cTransformNode; }
 
-void *cTransformNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cTransformNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cTransformNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cTransformNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cTransformNode::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
@@ -104,9 +106,9 @@ void cTransformNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneC
         clone->AddRef();
     }
     if (mode != 2) {
-        // This node's Impl copies into the clone's (the clone's Impl is the 0xc bytes after its start).
-        auto *const cloneImpl = reinterpret_cast<cTransformNodeImpl *>(reinterpret_cast<uint8_t *>(clone) + 0xc);
-        mImpl.CloneInto(this, clone, cloneImpl, mode, context);
+        // This node's Impl copies into the clone's: the clone is a transform node too (the context's FindClone
+        // clones this node, so it answers one of this class).
+        mImpl.CloneInto(this, clone, &static_cast<cTransformNode *>(clone)->mImpl, mode, context);
     }
     clone->QueryInterface(iid, out);
     if (clone) clone->Release();

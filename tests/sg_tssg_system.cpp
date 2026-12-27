@@ -14,8 +14,7 @@
 
 namespace {
 
-using nTSSG::cTSSGSystemPrimary;
-using nTSSG::cTSSGSystemServiceSub;
+using nTSSG::cTSSGSystem;
 
 constexpr uint32_t kObjSize = 0x400;
 constexpr uint32_t kCases = 2000;
@@ -26,6 +25,9 @@ struct State {
 
 alignas(16) uint8_t gObj[kObjSize];
 State gA, gB;
+
+// The object under test: raw random bytes, so every member is called qualified (no vtable word is read).
+cTSSGSystem *Ours() { return reinterpret_cast<cTSSGSystem *>(gObj); }
 
 void Load(const State &s)
 {
@@ -69,7 +71,7 @@ void Check(difftest::Context &ctx, const char *name, const State &start, const R
 
 // Dword getter at `off` (eax compared in full).
 void TestGetDword(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t off,
-                  uint32_t (cTSSGSystemPrimary::*ours)())
+                  uint32_t (*ours)())
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
@@ -79,7 +81,7 @@ void TestGetDword(difftest::Context &ctx, const char *name, uint32_t rva, uint32
         if (i % 4 == 0) Put32(s.obj + off, gen() % 2 ? 0u : 0xffffffffu);
         Check(ctx, name, s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return orig(gObj);
-            return (reinterpret_cast<cTSSGSystemPrimary *>(gObj)->*ours)();
+            return ours();
         });
     }
 }
@@ -87,7 +89,7 @@ void TestGetDword(difftest::Context &ctx, const char *name, uint32_t rva, uint32
 // Byte getter at `off`: only al is compared, as the caller tests al. The upper bits of eax are left as the caller had
 // them, so the full eax is not defined.
 void TestGetByte(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t off,
-                 uint8_t (cTSSGSystemPrimary::*ours)())
+                 uint8_t (*ours)())
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
@@ -97,13 +99,13 @@ void TestGetByte(difftest::Context &ctx, const char *name, uint32_t rva, uint32_
         if (i % 4 == 0) s.obj[off] = gen() % 2 ? 0u : 1u;
         Check(ctx, name, s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return static_cast<uint8_t>(orig(gObj));
-            return static_cast<uint8_t>((reinterpret_cast<cTSSGSystemPrimary *>(gObj)->*ours)());
+            return static_cast<uint8_t>(ours());
         });
     }
 }
 
 // Address getter (lea): the result is the address of the field, the same in both runs since they share gObj.
-void TestAddress(difftest::Context &ctx, const char *name, uint32_t rva, void *(cTSSGSystemPrimary::*ours)())
+void TestAddress(difftest::Context &ctx, const char *name, uint32_t rva, void *(*ours)())
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
@@ -111,14 +113,14 @@ void TestAddress(difftest::Context &ctx, const char *name, uint32_t rva, void *(
         State s;
         Randomize(gen, s);
         Check(ctx, name, s, [&](bool useOrig) -> uint64_t {
-            void *p = useOrig ? orig(gObj) : (reinterpret_cast<cTSSGSystemPrimary *>(gObj)->*ours)();
+            void *p = useOrig ? orig(gObj) : ours();
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
 }
 
 // Setter of a dword at `off` with one argument (ret 4).
-void TestSetDword(difftest::Context &ctx, const char *name, uint32_t rva, void (cTSSGSystemPrimary::*ours)(uint32_t))
+void TestSetDword(difftest::Context &ctx, const char *name, uint32_t rva, void (*ours)(uint32_t))
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(rva);
     std::mt19937 gen(rva);
@@ -131,7 +133,7 @@ void TestSetDword(difftest::Context &ctx, const char *name, uint32_t rva, void (
             if (useOrig) {
                 orig(gObj, value);
             } else {
-                (reinterpret_cast<cTSSGSystemPrimary *>(gObj)->*ours)(value);
+                ours(value);
             }
             return 0;
         });
@@ -139,7 +141,7 @@ void TestSetDword(difftest::Context &ctx, const char *name, uint32_t rva, void (
 }
 
 // Constant getter: the full eax.
-void TestConst(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t (cTSSGSystemServiceSub::*ours)())
+void TestConst(difftest::Context &ctx, const char *name, uint32_t rva, uint64_t (*ours)())
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
@@ -148,7 +150,7 @@ void TestConst(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t 
         Randomize(gen, s);
         Check(ctx, name, s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return orig(gObj);
-            return (reinterpret_cast<cTSSGSystemServiceSub *>(gObj)->*ours)();
+            return ours();
         });
     }
 }
@@ -158,13 +160,15 @@ void TestConst(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t 
 // 0x24ad20 (7 bytes): dword +0x2c4.
 DIFF_TEST(sg_tssg_system_get_dword_2c4, 0x24ad20)
 {
-    TestGetDword(ctx, "sg_tssg_system_get_dword_2c4", 0x24ad20, 0x2c4, &cTSSGSystemPrimary::GetFieldDword2C4);
+    TestGetDword(
+        ctx, "sg_tssg_system_get_dword_2c4", 0x24ad20, 0x2c4, [] { return Ours()->cTSSGSystem::GetPrerenderFramesLeft(); });
 }
 
 // 0x254db0 (13 bytes, ret 4): stores the argument at dword +0x2c4.
 DIFF_TEST(sg_tssg_system_set_dword_2c4, 0x254db0)
 {
-    TestSetDword(ctx, "sg_tssg_system_set_dword_2c4", 0x254db0, &cTSSGSystemPrimary::SetFieldDword2C4);
+    TestSetDword(
+        ctx, "sg_tssg_system_set_dword_2c4", 0x254db0, [](uint32_t v) { Ours()->cTSSGSystem::SetPrerenderFramesLeft(v); });
 }
 
 // 0x255690 (8 bytes): byte +0x3a8 = 1.
@@ -180,7 +184,7 @@ DIFF_TEST(sg_tssg_system_set_flag_3a8, 0x255690)
             if (useOrig) {
                 orig(gObj);
             } else {
-                reinterpret_cast<cTSSGSystemPrimary *>(gObj)->SetFlag3A8();
+                Ours()->cTSSGSystem::RequestNhoodRefresh();
             }
             return 0;
         });
@@ -190,53 +194,62 @@ DIFF_TEST(sg_tssg_system_set_flag_3a8, 0x255690)
 // 0x254670 (7 bytes): dword +0x3a4.
 DIFF_TEST(sg_tssg_system_get_dword_3a4, 0x254670)
 {
-    TestGetDword(ctx, "sg_tssg_system_get_dword_3a4", 0x254670, 0x3a4, &cTSSGSystemPrimary::GetFieldDword3A4);
+    TestGetDword(ctx, "sg_tssg_system_get_dword_3a4", 0x254670, 0x3a4,
+        [] { return Ours()->cTSSGSystem::GetRenderInsideVisibleObjects(); });
 }
 
 // 0x24b260 (7 bytes): byte +0x162 in al.
 DIFF_TEST(sg_tssg_system_get_byte_162, 0x24b260)
 {
-    TestGetByte(ctx, "sg_tssg_system_get_byte_162", 0x24b260, 0x162, &cTSSGSystemPrimary::GetFieldByte162);
+    TestGetByte(
+        ctx, "sg_tssg_system_get_byte_162", 0x24b260, 0x162, [] { return Ours()->cTSSGSystem::IsCinematicHeld(); });
 }
 
 // 0x24b200 (7 bytes): byte +0x18e in al.
 DIFF_TEST(sg_tssg_system_get_byte_18e, 0x24b200)
 {
-    TestGetByte(ctx, "sg_tssg_system_get_byte_18e", 0x24b200, 0x18e, &cTSSGSystemPrimary::GetFieldByte18E);
+    TestGetByte(
+        ctx, "sg_tssg_system_get_byte_18e", 0x24b200, 0x18e, [] { return Ours()->cTSSGSystem::AnimationPrediction(); });
 }
 
 // 0x255000 (7 bytes): byte +0x18a in al.
 DIFF_TEST(sg_tssg_system_get_byte_18a, 0x255000)
 {
-    TestGetByte(ctx, "sg_tssg_system_get_byte_18a", 0x255000, 0x18a, &cTSSGSystemPrimary::GetFieldByte18A);
+    TestGetByte(
+        ctx, "sg_tssg_system_get_byte_18a", 0x255000, 0x18a, [] { return Ours()->cTSSGSystem::DisplayPaths(); });
 }
 
 // 0x254fe0 (7 bytes): byte +0x18b in al.
 DIFF_TEST(sg_tssg_system_get_byte_18b, 0x254fe0)
 {
-    TestGetByte(ctx, "sg_tssg_system_get_byte_18b", 0x254fe0, 0x18b, &cTSSGSystemPrimary::GetFieldByte18B);
+    TestGetByte(
+        ctx, "sg_tssg_system_get_byte_18b", 0x254fe0, 0x18b, [] { return Ours()->cTSSGSystem::DisplayLookAtBoxes(); });
 }
 
 // 0x254ff0 (7 bytes): byte +0x18c in al.
 DIFF_TEST(sg_tssg_system_get_byte_18c, 0x254ff0)
 {
-    TestGetByte(ctx, "sg_tssg_system_get_byte_18c", 0x254ff0, 0x18c, &cTSSGSystemPrimary::GetFieldByte18C);
+    TestGetByte(ctx, "sg_tssg_system_get_byte_18c", 0x254ff0, 0x18c,
+        [] { return Ours()->cTSSGSystem::DisplayMissingAnimations(); });
 }
 
 // 0x247fb0 / 0x247fa0 / 0x247fc0 (7 bytes each): addresses object + 0x374 / 0x380 / 0x38c.
 DIFF_TEST(sg_tssg_system_address_374, 0x247fb0)
 {
-    TestAddress(ctx, "sg_tssg_system_address_374", 0x247fb0, &cTSSGSystemPrimary::AddressOf374);
+    TestAddress(ctx, "sg_tssg_system_address_374", 0x247fb0,
+        []() -> void * { return Ours()->cTSSGSystem::GetCameraPosition(); });
 }
 
 DIFF_TEST(sg_tssg_system_address_380, 0x247fa0)
 {
-    TestAddress(ctx, "sg_tssg_system_address_380", 0x247fa0, &cTSSGSystemPrimary::AddressOf380);
+    TestAddress(ctx, "sg_tssg_system_address_380", 0x247fa0,
+        []() -> void * { return Ours()->cTSSGSystem::GetCameraDirection(); });
 }
 
 DIFF_TEST(sg_tssg_system_address_38c, 0x247fc0)
 {
-    TestAddress(ctx, "sg_tssg_system_address_38c", 0x247fc0, &cTSSGSystemPrimary::AddressOf38C);
+    TestAddress(
+        ctx, "sg_tssg_system_address_38c", 0x247fc0, []() -> void * { return Ours()->cTSSGSystem::GetActorBounds(); });
 }
 
 // 0x250510 (24 bytes, ret 4): dword array at +0xc4 (nine entries), zero from index 9 up. Indices are signed: every
@@ -263,7 +276,7 @@ DIFF_TEST(sg_tssg_system_get_dword_array_c4, 0x250510)
         }
         Check(ctx, "sg_tssg_system_get_dword_array_c4", s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return orig(gObj, static_cast<uint32_t>(index));
-            return reinterpret_cast<cTSSGSystemPrimary *>(gObj)->GetDwordArrayC4(index);
+            return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Ours()->cTSSGSystem::GetOverlayManager(index)));
         });
     }
 }
@@ -271,10 +284,12 @@ DIFF_TEST(sg_tssg_system_get_dword_array_c4, 0x250510)
 // 0x24a950 / 0x24a960 (6 bytes each): constants, on cIGZSystemService (this = object + 0xc).
 DIFF_TEST(sg_tssg_system_service_id, 0x24a950)
 {
-    TestConst(ctx, "sg_tssg_system_service_id", 0x24a950, &cTSSGSystemServiceSub::GetServiceID);
+    TestConst(
+        ctx, "sg_tssg_system_service_id", 0x24a950, []() -> uint64_t { return Ours()->cTSSGSystem::GetServiceID(); });
 }
 
 DIFF_TEST(sg_tssg_system_service_priority, 0x24a960)
 {
-    TestConst(ctx, "sg_tssg_system_service_priority", 0x24a960, &cTSSGSystemServiceSub::GetServicePriority);
+    TestConst(ctx, "sg_tssg_system_service_priority", 0x24a960,
+        []() -> uint64_t { return static_cast<uint32_t>(Ours()->cTSSGSystem::GetServicePriority()); });
 }

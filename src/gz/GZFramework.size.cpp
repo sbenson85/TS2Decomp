@@ -5,10 +5,12 @@
 #include "gz/FrameworkShape.h"
 
 #include "game/game.h"
+#include "game/import_slots.h"
 #include "game/original.h"
-#include "game/vtable.h"
 #include "gz/FrameworkStartup.h"
+#include "gz/cIGZApp.h"
 #include "rz/cRZExceptionNotification.h"
+#include "rz/cRZNullStreams.h"
 
 #include <windows.h>
 
@@ -19,31 +21,18 @@
 #include <new>
 #include <vector>
 
-#pragma warning(disable : 4996) // sprintf, as the game calls it
-
 namespace gz {
 namespace {
 
-// Calls slot `slot` of `obj`'s own vtable, __thiscall (objects the framework only knows as cIGZUnknown-shaped
-// pointers: services, hooks, streams; the results are moved through as the original moves them).
-template <typename R, typename... Args> R CallSlot(void *obj, int slot, Args... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, Args...)>(obj, slot)(obj, args...);
-}
-
-// Imports the framework calls through the game's import address table (so a test can substitute the Windows calls
-// that would block, leave the process or that our binary doesn't link).
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-constexpr uint32_t kIatSteamRunCallbacks = 0xd9a6f8;
-constexpr uint32_t kIatMessageBoxA = 0xd9a568;
-constexpr uint32_t kIatSetEnvironmentVariableA = 0xd9a168;
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114;
-constexpr uint32_t kIatOutputDebugStringA = 0xd9a110;
-constexpr uint32_t kIatWaitMessage = 0xd9a574, kIatPeekMessageA = 0xd9a578, kIatDispatchMessageA = 0xd9a57c,
-                   kIatTranslateMessage = 0xd9a580;
+// Imports the framework calls through the game's import address table (game/import_slots.h; so a test can substitute
+// the Windows calls that would block, leave the process or that our binary doesn't link).
+constexpr IatSlot kIatSteamRunCallbacks = &ts2_rva_d9a6f8;
+constexpr IatSlot kIatMessageBoxA = &ts2_rva_d9a568;
+constexpr IatSlot kIatSetEnvironmentVariableA = &ts2_rva_d9a168;
+constexpr IatSlot kIatGetModuleHandleA = &ts2_rva_d9a114;
+constexpr IatSlot kIatOutputDebugStringA = &ts2_rva_d9a110;
+constexpr IatSlot kIatWaitMessage = &ts2_rva_d9a574, kIatPeekMessageA = &ts2_rva_d9a578,
+                  kIatDispatchMessageA = &ts2_rva_d9a57c, kIatTranslateMessage = &ts2_rva_d9a580;
 
 // Service priorities that bound the three bands (slots 41..46).
 constexpr int32_t kAppBandTop = -2000000;
@@ -56,34 +45,39 @@ constexpr uint32_t kIidFrameworkW32 = 0x23ea70a1;
 constexpr uint32_t kIidStdOutErr = 0xc51b11cb;
 constexpr uint32_t kIidStdIn = 0x051b11bd;
 
-// The game's texts (compared by the tests as the original's).
-constexpr uint32_t kTextDebugLevelFormat = 0xd9b648; // "%d"
-constexpr uint32_t kTextDebugLevelName = 0xd9b64c;   // GZFRAMEWORK_DEBUG_LEVEL
-constexpr uint32_t kTextAbortiveQuitStart = 0xd9b664;
-constexpr uint32_t kTextAbortiveQuitEnd = 0xd9b684;
-constexpr uint32_t kTextNoExceptionMessage = 0xd9b6b4;
-constexpr uint32_t kTextExceptionCaption = 0xd9b6d0;
+} // namespace
+} // namespace gz
 
-// The stream objects StdOut/StdErr (0x10 bytes, 0x1b4dbe) and StdIn (0x14 bytes, 0x1b4da6) build: their classes are not
-// reimplemented (startup open question 5), so their constructors stay original calls.
-constexpr uint32_t kStdOutSize = 0x10, kStdInSize = 0x14;
+// The game's texts (owned statics; compared by the tests as the original's).
+TS2_OWNED_STATIC(const char, d9b648)[]; // "%d"
+TS2_OWNED_STATIC(const char, d9b64c)[]; // GZFRAMEWORK_DEBUG_LEVEL
+TS2_OWNED_STATIC(const char, d9b664)[]; // AbortiveQuit's first debug line
+TS2_OWNED_STATIC(const char, d9b684)[]; // AbortiveQuit's last debug line
+TS2_OWNED_STATIC(const char, d9b6b4)[]; // ReportException's message when none is given
+TS2_OWNED_STATIC(const char, d9b6d0)[]; // ReportException's caption
 
-// cIGZSystemService slots.
-enum : int { kSvcQueryInterface = 0, kSvcAddRef = 1, kSvcRelease = 2, kSvcGetServiceID = 3, kSvcGetServicePriority = 5,
-             kSvcSetServiceRunning = 7, kSvcInit = 8, kSvcShutdown = 9, kSvcOnTick = 10, kSvcOnIdle = 11,
-             kSvcGetServiceTickPriority = 12 };
-// cIGZFrameWorkHooks slots.
-enum : int { kHookPreFrameWorkInit = 3, kHookPreAppInit = 4, kHookPostAppInit = 5, kHookPreAppShutdown = 6,
-             kHookPostAppShutdown = 7, kHookPostSystemServiceShutdown = 8, kHookAbortiveQuit = 9 };
+namespace gz {
+namespace {
 
-// The lock is the cIGZCriticalSection at +0xf4 (hook-shaped, the game's vtable): slot 1 locks, slot 2 unlocks.
-void Lock(cRZCriticalSection &lock)
+constexpr const char *kDebugLevelFormat = ts2_rva_d9b648;     // "%d"
+constexpr const char *kDebugLevelVariable = ts2_rva_d9b64c;   // GZFRAMEWORK_DEBUG_LEVEL
+constexpr const char *kAbortiveQuitFirst = ts2_rva_d9b664;    // AbortiveQuit's first debug line
+constexpr const char *kAbortiveQuitLast = ts2_rva_d9b684;     // ... and its last
+constexpr const char *kDefaultExceptionText = ts2_rva_d9b6b4; // ReportException's message when none is given
+constexpr const char *kExceptionCaption = ts2_rva_d9b6d0;     // ReportException's caption
+
+// The stream objects StdOut/StdErr and StdIn build are the null streams (src/rz/cRZNullStreams.h): cRZNullOStream (0x10
+// bytes, constructor 0x1b4dbe) and cRZNullIStream (0x14 bytes, 0x1b4da6).
+
+
+// The lock is the cIGZCriticalSection at +0xf4, called through its interface as the original does.
+void Lock(cIGZCriticalSection &lock)
 {
-    CallSlot<int32_t>(&lock, 1);
+    lock.Lock();
 }
-void Unlock(cRZCriticalSection &lock)
+void Unlock(cIGZCriticalSection &lock)
 {
-    CallSlot<int32_t>(&lock, 2);
+    lock.Unlock();
 }
 
 // The list node whose value equals `value` (std::find over the raw pointers), or end().
@@ -98,24 +92,23 @@ void PushRef(std::list<FwRef> &list, void *object)
     list.back().Assign(object);
 }
 
-bool RunHooks(cGZFramework *fw, int slot)
+// Calls one notification on every hook, on a copy of the list (the hooks' answers are not looked at).
+bool RunHooks(cGZFramework *fw, bool (cIGZFrameWorkHooks::*notify)())
 {
     if (fw->mHooksBusy) return false;
     std::list<FwRef> hooks;
     fw->CopyHooks(hooks);
-    for (FwRef &hook : hooks) CallSlot<void>(hook.mObject, slot);
+    for (FwRef &hook : hooks) (hook.Get<cIGZFrameWorkHooks>()->*notify)();
     return true;
 }
 
 // StdOut / StdErr / StdIn: under the lock, an empty slot gets a new stream object (the slot holds the reference), and
 // the slot's object is returned without a reference of the caller's.
-template <uint32_t Size, typename Construct> void *StreamOf(cGZFramework *fw, FwRef &slot, Construct construct)
+template <typename Stream> void *StreamOf(cGZFramework *fw, FwRef &slot)
 {
     Lock(fw->mLock);
     if (!slot.mObject) {
-        void *memory = ::operator new(Size);
-        void *stream = memory ? construct(memory) : nullptr;
-        slot.Assign(stream);
+        slot.Assign(new (std::nothrow) Stream()); // the original tests the allocation before it constructs
     }
     void *result = slot.mObject;
     Unlock(fw->mLock);
@@ -133,18 +126,12 @@ cGZFramework::cGZFramework()
     : mRefCount(0), mTickEnabled(0), mIdleInterval(4), mTickCounter(0), mIdleCounter(0), mInstall(0), mState(0),
       mServicesBusy(0), mLookupBusy(0), mIdleBusy(0), mTickBusy(0), mHooksBusy(0), mIdleNesting(0), mTickNesting(0)
 {
-    mLock.Construct();
-    mCmdLine.Construct();
     mDebugStream = nullptr;
-    mStdOut.mObject = nullptr;
-    mStdErr.mObject = nullptr;
-    mStdIn.mObject = nullptr;
     mDebugLevel = 2;
-    mExceptionNotification.mObject = nullptr;
     mQuitPending = 0;
     mHInstance = nullptr;
     mMainHWND = nullptr;
-    mHInstance = Import<HMODULE(WINAPI *)(const char *)>(kIatGetModuleHandleA)(nullptr);
+    mHInstance = ImportSlot<HMODULE(WINAPI *)(const char *), kIatGetModuleHandleA>()(nullptr);
     // A cRZExceptionNotification (the original calls its constructor 0x1c8c84 on 8 new bytes), referenced once by the
     // slot. Ours, in the standalone shape (src/rz/cRZExceptionNotification.h): this is its only creation site.
     cIGZExceptionNotification *notification = new cRZExceptionNotification;
@@ -154,14 +141,9 @@ cGZFramework::cGZFramework()
 
 cGZFramework::~cGZFramework()
 {
-    // The four references are released (the slots are not cleared), then the command line and the lock go; the
-    // containers and the COM object follow as members, in the original's order.
-    if (mExceptionNotification.mObject) CallSlot<uint32_t>(mExceptionNotification.mObject, kSvcRelease);
-    if (mStdIn.mObject) CallSlot<uint32_t>(mStdIn.mObject, kSvcRelease);
-    if (mStdErr.mObject) CallSlot<uint32_t>(mStdErr.mObject, kSvcRelease);
-    if (mStdOut.mObject) CallSlot<uint32_t>(mStdOut.mObject, kSvcRelease);
-    mCmdLine.Destruct();
-    mLock.Destruct();
+    // Everything goes as members, in reverse order: the four references (exception notification, StdIn, StdErr,
+    // StdOut; released, the slots not cleared), then the command line, the lock, the containers and the COM object (the
+    // original frees the lock's block before the sets above it: separate memory, the same end state).
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,14 +198,14 @@ bool cGZFramework::AddSystemService(cIGZSystemService *service)
         Unlock(mLock);
         return false;
     }
-    int32_t priority = CallSlot<int32_t>(service, kSvcGetServicePriority);
-    uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+    int32_t priority = service->GetServicePriority();
+    uint32_t id = service->GetServiceID();
     if (mServiceById.find(id) != mServiceById.end()) {
         Unlock(mLock);
         return false;
     }
     // The id is asked for a second time for the priority container's entry; the hash map is keyed by the first answer.
-    uint32_t entryId = CallSlot<uint32_t>(service, kSvcGetServiceID);
+    uint32_t entryId = service->GetServiceID();
     auto inserted = mServices.emplace(priority, FwServiceEntry{entryId, FwRef()});
     inserted->second.mService.Assign(service);
     mServiceById[id].Assign(service);
@@ -284,7 +266,7 @@ bool cGZFramework::GetSystemService(uint32_t serviceId, uint32_t iid, void **ppv
     uint8_t result = 0;
     auto it = mServiceById.find(serviceId);
     mLookupBusy = 1;
-    if (it != mServiceById.end()) result = CallSlot<uint8_t>(it->second.mObject, kSvcQueryInterface, iid, ppv);
+    if (it != mServiceById.end()) result = it->second.Get()->QueryInterface(iid, ppv);
     mLookupBusy = 0;
     Unlock(mLock);
     return result != 0;
@@ -312,9 +294,9 @@ bool cGZFramework::EnumSystemServices(cIGZUnknownEnumerator *enumerator, uint32_
     BuildServiceList(services, FwWalk::Descending);
     for (FwRef &service : services) {
         void *unknown = nullptr;
-        if (CallSlot<uint8_t>(service.mObject, kSvcQueryInterface, 1u, &unknown)) {
-            CallSlot<void>(enumerator, 3, unknown, context, flags);
-            CallSlot<uint32_t>(unknown, kSvcRelease);
+        if (service.Get()->QueryInterface(1u, &unknown)) {
+            enumerator->Enumerate(static_cast<cIGZUnknown *>(unknown), context, flags);
+            static_cast<cIGZUnknown *>(unknown)->Release();
         }
     }
     return true;
@@ -359,13 +341,13 @@ void cGZFramework::CopyHooks(std::list<FwRef> &out)
     Unlock(mLock);
 }
 
-bool cGZFramework::RunPreFrameWorkInitHooks() { return RunHooks(this, kHookPreFrameWorkInit); }
-bool cGZFramework::RunPreAppInitHooks() { return RunHooks(this, kHookPreAppInit); }
-bool cGZFramework::RunPostAppInitHooks() { return RunHooks(this, kHookPostAppInit); }
-bool cGZFramework::RunPreAppShutdownHooks() { return RunHooks(this, kHookPreAppShutdown); }
-bool cGZFramework::RunPostAppShutdownHooks() { return RunHooks(this, kHookPostAppShutdown); }
-bool cGZFramework::RunPostSystemServiceShutdownHooks() { return RunHooks(this, kHookPostSystemServiceShutdown); }
-bool cGZFramework::RunAbortiveQuitHooks() { return RunHooks(this, kHookAbortiveQuit); }
+bool cGZFramework::RunPreFrameWorkInitHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PreFrameWorkInit); }
+bool cGZFramework::RunPreAppInitHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PreAppInit); }
+bool cGZFramework::RunPostAppInitHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PostAppInit); }
+bool cGZFramework::RunPreAppShutdownHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PreAppShutdown); }
+bool cGZFramework::RunPostAppShutdownHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PostAppShutdown); }
+bool cGZFramework::RunPostSystemServiceShutdownHooks() { return RunHooks(this, &cIGZFrameWorkHooks::PostSystemServiceShutdown); }
+bool cGZFramework::RunAbortiveQuitHooks() { return RunHooks(this, &cIGZFrameWorkHooks::AbortiveQuit); }
 
 // ---------------------------------------------------------------------------------------------
 // Tick and idle lists
@@ -377,18 +359,18 @@ bool cGZFramework::AddToTick(cIGZSystemService *service)
     if (!mTickBusy) {
         // The list is kept in descending tick-priority order; a service already in it (by id) is accepted without a
         // second entry.
-        int32_t tickPriority = CallSlot<int32_t>(service, kSvcGetServiceTickPriority);
-        uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+        int32_t tickPriority = service->GetServiceTickPriority();
+        uint32_t id = service->GetServiceID();
         auto position = mTickList.begin();
         bool duplicate = false;
         while (position != mTickList.end()) {
-            void *current = position->mObject;
+            cIGZSystemService *current = position->Get<cIGZSystemService>();
             auto next = std::next(position);
-            if (CallSlot<uint32_t>(current, kSvcGetServiceID) == id) {
+            if (current->GetServiceID() == id) {
                 duplicate = true;
                 break;
             }
-            if (tickPriority > CallSlot<int32_t>(current, kSvcGetServiceTickPriority)) break;
+            if (tickPriority > current->GetServiceTickPriority()) break;
             position = next;
         }
         if (!duplicate) {
@@ -461,19 +443,19 @@ void cGZFramework::OnTick(uint32_t counter)
 {
     Lock(mLock);
     ++mTickNesting;
-    std::vector<void *> services;
+    std::vector<cIGZSystemService *> services;
     mTickBusy = 1;
-    for (FwRef &service : mTickList) services.push_back(service.mObject);
+    for (FwRef &service : mTickList) services.push_back(service.Get<cIGZSystemService>());
     mTickBusy = 0;
     Unlock(mLock);
-    for (void *service : services) CallSlot<void>(service, kSvcOnTick, counter);
+    for (cIGZSystemService *service : services) service->OnTick(counter);
     if (mTickNesting == 1) mTickRemoved.clear();
     --mTickNesting;
 }
 
 void cGZFramework::OnIdle()
 {
-    Import<void(__cdecl *)()>(kIatSteamRunCallbacks)();
+    ImportSlot<void(__cdecl *)(), kIatSteamRunCallbacks>()();
     uint32_t tick = mTickCounter;
     mTickCounter = tick + 1;
     OnTick(tick);
@@ -483,12 +465,12 @@ void cGZFramework::OnIdle()
     if (remainder == 0) {
         ++mIdleCounter;
         uint32_t idleCounter = mIdleCounter;
-        std::vector<void *> services;
+        std::vector<cIGZSystemService *> services;
         mIdleBusy = 1;
-        for (FwRef &service : mIdleList) services.push_back(service.mObject);
+        for (FwRef &service : mIdleList) services.push_back(service.Get<cIGZSystemService>());
         mIdleBusy = 0;
         Unlock(mLock);
-        for (void *service : services) CallSlot<void>(service, kSvcOnIdle, idleCounter);
+        for (cIGZSystemService *service : services) service->OnIdle(idleCounter);
     } else {
         Unlock(mLock);
     }
@@ -520,7 +502,7 @@ bool cGZFramework::ClearHooks()
 void cGZFramework::ShutdownCOMObject()
 {
     Lock(mLock);
-    CallSlot<void>(&mCOM, 10); // the embedded COM object's RealShutdown, through its vtable
+    static_cast<cIGZCOM &>(mCOM).RealShutdown(); // through its interface, as the original calls it
     Unlock(mLock);
 }
 
@@ -549,7 +531,7 @@ uint8_t cGZFramework::IsInstall()
 
 cIGZCmdLine *cGZFramework::CommandLine()
 {
-    return reinterpret_cast<cIGZCmdLine *>(&mCmdLine);
+    return &mCmdLine;
 }
 
 cIGZCOM *cGZFramework::GetCOMObject()
@@ -592,8 +574,8 @@ bool cGZFramework::SetDebugLevel(int32_t level)
 {
     mDebugLevel = level;
     char text[0x40];
-    sprintf(text, GameAddress<const char>(kTextDebugLevelFormat), level);
-    return Import<BOOL(__stdcall *)(const char *, const char *)>(kIatSetEnvironmentVariableA)(GameAddress<const char>(kTextDebugLevelName), text) != 0;
+    std::snprintf(text, sizeof(text), kDebugLevelFormat, level); // a number: it always fits
+    return ImportSlot<BOOL(__stdcall *)(const char *, const char *), kIatSetEnvironmentVariableA>()(kDebugLevelVariable, text) != 0;
 }
 
 void *cGZFramework::ExceptionNotificationObj()
@@ -604,13 +586,13 @@ void *cGZFramework::ExceptionNotificationObj()
 void cGZFramework::SetApplication(cIGZApp *app)
 {
     Lock(mLock);
-    *GameAddress<cIGZApp *>(kGlobalApp) = app;
+    GlobalApplication() = app;
     Unlock(mLock);
 }
 
 cIGZApp *cGZFramework::Application()
 {
-    return *GameAddress<cIGZApp *>(kGlobalApp);
+    return GlobalApplication();
 }
 
 void cGZFramework::Quit(int32_t code)
@@ -627,33 +609,33 @@ void cGZFramework::Quit(int32_t code)
 
 void cGZFramework::AbortiveQuit(int32_t code)
 {
-    Import<void(WINAPI *)(const char *)>(kIatOutputDebugStringA)(GameAddress<const char>(kTextAbortiveQuitStart));
+    ImportSlot<void(WINAPI *)(const char *), kIatOutputDebugStringA>()(kAbortiveQuitFirst);
     RunAbortiveQuitHooks();
-    Import<void(WINAPI *)(const char *)>(kIatOutputDebugStringA)(GameAddress<const char>(kTextAbortiveQuitEnd));
+    ImportSlot<void(WINAPI *)(const char *), kIatOutputDebugStringA>()(kAbortiveQuitLast);
     sExit(code);
 }
 
 void cGZFramework::ReportException(const char *message)
 {
     ToggleTick(0);
-    const char *text = message ? message : GameAddress<const char>(kTextNoExceptionMessage);
-    Import<int(__stdcall *)(HWND, const char *, const char *, UINT)>(kIatMessageBoxA)(nullptr, text, GameAddress<const char>(kTextExceptionCaption), MB_ICONEXCLAMATION);
+    const char *text = message ? message : kDefaultExceptionText;
+    ImportSlot<int(__stdcall *)(HWND, const char *, const char *, UINT), kIatMessageBoxA>()(nullptr, text, kExceptionCaption, MB_ICONEXCLAMATION);
     ToggleTick(1);
 }
 
 void *cGZFramework::StdOut()
 {
-    return StreamOf<kStdOutSize>(this, mStdOut, [](void *memory) { return OriginalFunction<void *(__thiscall *)(void *), 0x1b4dbe>()(memory); });
+    return StreamOf<cRZNullOStream>(this, mStdOut);
 }
 
 void *cGZFramework::StdErr()
 {
-    return StreamOf<kStdOutSize>(this, mStdErr, [](void *memory) { return OriginalFunction<void *(__thiscall *)(void *), 0x1b4dbe>()(memory); });
+    return StreamOf<cRZNullOStream>(this, mStdErr);
 }
 
 void *cGZFramework::StdIn()
 {
-    return StreamOf<kStdInSize>(this, mStdIn, [](void *memory) { return OriginalFunction<void *(__thiscall *)(void *), 0x1b4da6>()(memory); });
+    return StreamOf<cRZNullIStream>(this, mStdIn);
 }
 
 bool cGZFramework::GetStream(uint32_t kind, uint32_t iid, void **ppv)
@@ -669,7 +651,7 @@ bool cGZFramework::GetStream(uint32_t kind, uint32_t iid, void **ppv)
         case 2: stream = StdIn(); break;
         default: known = false; break;
         }
-        if (known) result = CallSlot<uint8_t>(stream, kSvcQueryInterface, iid, ppv);
+        if (known) result = static_cast<cIGZUnknown *>(stream)->QueryInterface(iid, ppv);
     }
     Unlock(mLock);
     return result != 0;
@@ -690,7 +672,7 @@ bool cGZFramework::SetStream(uint32_t kind, void *stream)
     if (slot) {
         slot->Assign(nullptr);
         // The stream puts its own reference into the slot through its QueryInterface.
-        result = stream ? CallSlot<uint8_t>(stream, kSvcQueryInterface, iid, reinterpret_cast<void **>(slot)) : 1;
+        result = stream ? static_cast<cIGZUnknown *>(stream)->QueryInterface(iid, &slot->mObject) : 1;
     }
     Unlock(mLock);
     return result != 0;
@@ -745,18 +727,18 @@ bool cGZFramework::InitHighPriorityServices()
     // the service list.
     void *appService = nullptr;
     cIGZApp *app = Application();
-    CallSlot<uint8_t>(app, kSvcQueryInterface, kIidSystemService, &appService);
+    app->QueryInterface(kIidSystemService, &appService);
     AddSystemService(static_cast<cIGZSystemService *>(appService));
     {
         std::list<FwRef> services;
         BuildServiceList(services, FwWalk::Descending);
         for (FwRef &holder : services) {
-            void *service = holder.mObject;
-            if (CallSlot<int32_t>(service, kSvcGetServicePriority) <= kAppBandTop) break;
-            if (CallSlot<uint8_t>(service, kSvcInit)) CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+            cIGZSystemService *service = holder.Get<cIGZSystemService>();
+            if (service->GetServicePriority() <= kAppBandTop) break;
+            if (service->Init()) service->SetServiceRunning(true);
         }
     }
-    if (appService) CallSlot<uint32_t>(appService, kSvcRelease);
+    if (appService) static_cast<cIGZSystemService *>(appService)->Release();
     return true;
 }
 
@@ -765,17 +747,17 @@ bool cGZFramework::InitAppBandServices()
     std::list<FwRef> services;
     BuildServiceList(services, FwWalk::Descending);
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        int32_t priority = CallSlot<int32_t>(service, kSvcGetServicePriority);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        int32_t priority = service->GetServicePriority();
         if (priority > kAppBandTop) continue;
         if (priority < kAppBandBottom) break;
-        if (CallSlot<uint8_t>(service, kSvcInit)) {
-            CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+        if (service->Init()) {
+            service->SetServiceRunning(true);
         } else {
             // A failed Init only aborts startup when the service is the application itself.
             void *app = nullptr;
-            if (CallSlot<uint8_t>(service, kSvcQueryInterface, kIidApp, &app)) {
-                CallSlot<uint32_t>(app, kSvcRelease);
+            if (service->QueryInterface(kIidApp, &app)) {
+                static_cast<cIGZApp *>(app)->Release();
                 return false;
             }
         }
@@ -788,9 +770,9 @@ bool cGZFramework::InitLowPriorityServices()
     std::list<FwRef> services;
     BuildServiceList(services, FwWalk::Descending);
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        if (CallSlot<int32_t>(service, kSvcGetServicePriority) < kAppBandBottom && CallSlot<uint8_t>(service, kSvcInit)) {
-            CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        if (service->GetServicePriority() < kAppBandBottom && service->Init()) {
+            service->SetServiceRunning(true);
         }
     }
     return true;
@@ -802,9 +784,9 @@ bool cGZFramework::ShutdownLowPriorityServices()
     BuildServiceList(services, FwWalk::Ascending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        if (CallSlot<int32_t>(service, kSvcGetServicePriority) >= kAppBandBottom) break; // ascending: the rest are higher
-        if (CallSlot<uint8_t>(service, kSvcShutdown)) CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        if (service->GetServicePriority() >= kAppBandBottom) break; // ascending: the rest are higher
+        if (service->Shutdown()) service->SetServiceRunning(false);
         else result = false;
     }
     return result;
@@ -816,11 +798,11 @@ bool cGZFramework::ShutdownAppBandServices()
     BuildServiceList(services, FwWalk::Ascending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        int32_t priority = CallSlot<int32_t>(service, kSvcGetServicePriority);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        int32_t priority = service->GetServicePriority();
         if (priority < kAppBandBottom) continue;
         if (priority > kAppBandTop) break;
-        if (CallSlot<uint8_t>(service, kSvcShutdown)) CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+        if (service->Shutdown()) service->SetServiceRunning(false);
         else result = false;
     }
     return result;
@@ -832,15 +814,15 @@ bool cGZFramework::ShutdownHighPriorityServices()
     BuildServiceList(services, FwWalk::Ascending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        if (CallSlot<int32_t>(service, kSvcGetServicePriority) <= kAppBandTop) continue;
-        if (CallSlot<uint8_t>(service, kSvcShutdown)) CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        if (service->GetServicePriority() <= kAppBandTop) continue;
+        if (service->Shutdown()) service->SetServiceRunning(false);
         else result = false;
     }
     return result;
 }
 
-void cGZFramework::Slot47() {}
+void cGZFramework::ReservedVirtual() {}
 
 // The tick byte read directly (cCTGFramework's asks IsTickEnabled), no application message hook, and the loop also
 // ends when a deferred Quit (mDeferQuit) has been requested: g_ExitCode is then the code Quit recorded.
@@ -848,18 +830,18 @@ uint32_t cGZFramework::MainLoop()
 {
     MSG msg;
     do {
-        if (!mTickEnabled) Import<BOOL(WINAPI *)()>(kIatWaitMessage)();
-        while (Import<BOOL(WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>(kIatPeekMessageA)(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (!mTickEnabled) ImportSlot<BOOL(WINAPI *)(), kIatWaitMessage>()();
+        while (ImportSlot<BOOL(WINAPI *)(MSG *, HWND, UINT, UINT, UINT), kIatPeekMessageA>()(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
-                *GameAddress<uint32_t>(kGlobalExitCode) = static_cast<uint32_t>(msg.wParam);
+                GlobalExitCode() = static_cast<int32_t>(msg.wParam);
                 return static_cast<uint32_t>(msg.wParam);
             }
-            Import<BOOL(WINAPI *)(const MSG *)>(kIatTranslateMessage)(&msg);
-            Import<LRESULT(WINAPI *)(const MSG *)>(kIatDispatchMessageA)(&msg);
+            ImportSlot<BOOL(WINAPI *)(const MSG *), kIatTranslateMessage>()(&msg);
+            ImportSlot<LRESULT(WINAPI *)(const MSG *), kIatDispatchMessageA>()(&msg);
         }
         if (mTickEnabled) OnIdle();
     } while (!mDeferQuit || !mQuitPending);
-    *GameAddress<uint32_t>(kGlobalExitCode) = mQuitCode;
+    GlobalExitCode() = static_cast<int32_t>(mQuitCode);
     return mQuitCode;
 }
 

@@ -12,6 +12,7 @@
 // bins, separately allocated large blocks), options, explicit cores, trimming, consolidation,
 // growth failures with and without the out-of-memory callback, and shutdown/re-init.
 #include "difftest.h"
+#include "impfx.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cGZAllocatorService.h"
@@ -40,7 +41,7 @@ struct Arena {
 };
 Arena gArena[2];
 
-template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t type, uint32_t protect)
+template <int S> void *__stdcall ArenaAlloc(void *address, SIZE_T size, DWORD type, DWORD protect)
 {
     Arena &a = gArena[S];
     if (!address) {
@@ -59,7 +60,7 @@ template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t
     return VirtualAlloc(address, size, MEM_COMMIT, protect);
 }
 
-template <int S> int __stdcall ArenaFree(void *address, size_t size, uint32_t type)
+template <int S> BOOL __stdcall ArenaFree(void *address, SIZE_T size, DWORD type)
 {
     Arena &a = gArena[S];
     if (type == MEM_RELEASE) {
@@ -79,9 +80,9 @@ template <int S> int __stdcall ArenaFree(void *address, size_t size, uint32_t ty
     return VirtualFree(address, size, type);
 }
 
-size_t __stdcall RealQuery(const void *address, void *info, size_t length)
+SIZE_T __stdcall RealQuery(const void *address, MEMORY_BASIC_INFORMATION *info, SIZE_T length)
 {
-    return VirtualQuery(address, static_cast<MEMORY_BASIC_INFORMATION *>(info), length);
+    return VirtualQuery(address, info, length);
 }
 
 void ResetArenas()
@@ -116,9 +117,9 @@ struct OsRedirect {
     ~OsRedirect()
     {
         for (int i = 0; i < 3; ++i) *ctx.image.At<void *>(kSlots[i]) = saved[i];
-        GeneralAllocatorOs::virtualAlloc = reinterpret_cast<GeneralAllocatorOs::VirtualAllocFn>(&::VirtualAlloc);
-        GeneralAllocatorOs::virtualFree = reinterpret_cast<GeneralAllocatorOs::VirtualFreeFn>(&::VirtualFree);
-        GeneralAllocatorOs::virtualQuery = reinterpret_cast<GeneralAllocatorOs::VirtualQueryFn>(&::VirtualQuery);
+        GeneralAllocatorOs::virtualAlloc = &::VirtualAlloc;
+        GeneralAllocatorOs::virtualFree = &::VirtualFree;
+        GeneralAllocatorOs::virtualQuery = &::VirtualQuery;
     }
 };
 
@@ -138,11 +139,24 @@ uint32_t Expected(uint32_t valueA)
     return valueA;
 }
 
-bool Committed(const uint8_t *p)
-{
-    MEMORY_BASIC_INFORMATION info;
-    return VirtualQuery(p, &info, sizeof(info)) && info.State == MEM_COMMIT;
-}
+// Whether the pages of an arena are committed, asked page by page upwards: one VirtualQuery answers for a whole run.
+struct CommittedPages {
+    const uint8_t *base;
+    size_t end = 0; // the arena offset the last answer holds up to
+    bool committed = false;
+    bool At(size_t page)
+    {
+        if (page >= end) {
+            MEMORY_BASIC_INFORMATION info;
+            const bool known = VirtualQuery(base + page, &info, sizeof(info)) != 0;
+            committed = known && info.State == MEM_COMMIT;
+            const auto baseAddr = reinterpret_cast<uintptr_t>(base);
+            const auto regionEnd = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+            end = (known && regionEnd > baseAddr + page) ? static_cast<size_t>(regionEnd - baseAddr) : page + 0x1000;
+        }
+        return committed;
+    }
+};
 
 // Compares the allocator objects and (when `memory`) every committed page; returns a description of
 // the first difference, or empty.
@@ -162,13 +176,14 @@ std::string Compare(bool memory)
         }
     }
     if (!memory) return {};
+    CommittedPages pagesA{a}, pagesB{b};
     for (size_t page = kStateArea; page < gArena[0].next || page < gArena[1].next; page += 0x1000) {
-        bool ca = page < kArenaSize && Committed(a + page), cb = page < kArenaSize && Committed(b + page);
+        bool ca = page < kArenaSize && pagesA.At(page), cb = page < kArenaSize && pagesB.At(page);
         if (ca != cb) {
             std::snprintf(buf, sizeof(buf), "arena +0x%zx: committed %d vs %d", page, ca, cb);
             return buf;
         }
-        if (!ca) continue;
+        if (!ca || std::memcmp(a + page, b + page, 0x1000) == 0) continue; // equal words need no translation
         for (uint32_t off = 0; off < 0x1000; off += 4) {
             uint32_t va, vb;
             std::memcpy(&va, a + page + off, 4);
@@ -213,17 +228,18 @@ struct Orig {
 // (through the same side's allocator) and asks for a retry.
 struct OomState {
     int calls[2] = {0, 0};
+    uint32_t args[2] = {0, 0}; // a running hash of each side's (bytes, padded bytes) arguments
     bool freeOnOom = false;
     void *victim[2] = {nullptr, nullptr};
     void *freed = nullptr; // side A's victim once the callback has freed it (the test drops the block)
     const Orig *orig = nullptr;
 } gOom;
 
-bool __cdecl OnOutOfMemory(GeneralAllocator *allocator, uint32_t bytes, uint32_t, void *)
+bool __cdecl OnOutOfMemory(GeneralAllocator *allocator, uint32_t bytes, uint32_t paddedBytes, void *)
 {
     int side = reinterpret_cast<uint8_t *>(allocator) == gArena[0].base ? 0 : 1;
     ++gOom.calls[side];
-    (void)bytes;
+    gOom.args[side] = gOom.args[side] * 31 + bytes * 7 + paddedBytes;
     if (!gOom.freeOnOom || !gOom.victim[side]) return false;
     void *v = gOom.victim[side];
     gOom.victim[side] = nullptr;
@@ -235,10 +251,15 @@ bool __cdecl OnOutOfMemory(GeneralAllocator *allocator, uint32_t bytes, uint32_t
     return true;
 }
 
+// Each side's core-free calls: their count and a running hash of the (size, context) arguments. AddCore passes the
+// core's size as its context, so a call that hands over another core's context differs too.
 int gCoreFrees[2];
-bool __cdecl OnFreeCore(GeneralAllocator *allocator, void *, uint32_t, void *)
+uint32_t gCoreFreeArgs[2];
+bool __cdecl OnFreeCore(GeneralAllocator *allocator, GeneralAllocatorCore *, uint32_t size, void *context)
 {
-    ++gCoreFrees[reinterpret_cast<uint8_t *>(allocator) == gArena[0].base ? 0 : 1];
+    const int side = reinterpret_cast<uint8_t *>(allocator) == gArena[0].base ? 0 : 1;
+    ++gCoreFrees[side];
+    gCoreFreeArgs[side] = gCoreFreeArgs[side] * 31 + size * 7 + uint32_t(reinterpret_cast<uintptr_t>(context));
     return true;
 }
 
@@ -366,11 +387,15 @@ DIFF_TEST(GeneralAllocator_Operations, 0x1c7104)
         b->SetOption(8, threshold);
         bool withOom = run % 3 == 1;
         if (withOom) {
-            a->mOutOfMemory = b->mOutOfMemory = reinterpret_cast<void *>(&OnOutOfMemory);
+            a->mOutOfMemory = b->mOutOfMemory = &OnOutOfMemory;
             a->mOutOfMemoryRetries = b->mOutOfMemoryRetries = 1 + rng() % 4;
             gOom.freeOnOom = rng() % 2;
         }
         gOom.calls[0] = gOom.calls[1] = 0;
+        gOom.args[0] = gOom.args[1] = 0;
+        // Core frees counted from the run's start (trims free cores too), compared after the shutdown.
+        gCoreFrees[0] = gCoreFrees[1] = 0;
+        gCoreFreeArgs[0] = gCoreFreeArgs[1] = 0;
         gOom.victim[0] = gOom.victim[1] = nullptr;
         gOom.freed = nullptr;
         std::vector<Block> live;
@@ -486,11 +511,12 @@ DIFF_TEST(GeneralAllocator_Operations, 0x1c7104)
                 void *ma = ArenaAlloc<0>(nullptr, size, type, PAGE_READWRITE);
                 void *mb = ArenaAlloc<1>(nullptr, size, type, PAGE_READWRITE);
                 uint32_t canFree = rng() % 2, canTrim = rng() % 2;
-                void *fn = rng() % 2 ? reinterpret_cast<void *>(&OnFreeCore) : nullptr;
+                GeneralAllocatorCoreFree fn = rng() % 2 ? &OnFreeCore : nullptr;
                 if (reserveOnly) fn = nullptr;
                 TraceStep(run, step, "addcore", size, reserveOnly);
-                bool ra = orig.addCore(a, ma, size, canFree, canTrim, fn, nullptr);
-                bool rb = b->AddCore(mb, size, canFree, canTrim, fn, nullptr);
+                void *const context = reinterpret_cast<void *>(uintptr_t(size));
+                bool ra = orig.addCore(a, ma, size, canFree, canTrim, reinterpret_cast<void *>(fn), context);
+                bool rb = b->AddCore(mb, size, canFree, canTrim, fn, context);
                 std::snprintf(line, sizeof(line), "AddCore(%u, %s) -> %d / %d", size, reserveOnly ? "reserved" : "committed", ra, rb);
                 if (ra != rb) diff = "AddCore result";
             }
@@ -510,17 +536,17 @@ DIFF_TEST(GeneralAllocator_Operations, 0x1c7104)
             TraceStep(run, step, "compare", 0, 0);
             if (diff.empty()) diff = Compare(step % 8 == 7);
             if (diff.empty() && gOom.calls[0] != gOom.calls[1]) diff = "out-of-memory callback calls differ";
+            if (diff.empty() && gOom.args[0] != gOom.args[1]) diff = "out-of-memory callback arguments differ";
         }
         for (Arena &ar : gArena) ar.reservesLeft = ar.commitsLeft = -1;
         if (diff.empty()) {
-            gCoreFrees[0] = gCoreFrees[1] = 0;
             TraceStep(run, -1, "shutdown A", 0, 0);
             bool ra = orig.shutdown(a);
             TraceStep(run, -1, "shutdown B", 0, 0);
             bool rb = b->Shutdown();
             TraceStep(run, -1, "shutdown done", 0, 0);
             ++ctx.cases;
-            if (ra != rb || gCoreFrees[0] != gCoreFrees[1]) diff = "Shutdown";
+            if (ra != rb || gCoreFrees[0] != gCoreFrees[1] || gCoreFreeArgs[0] != gCoreFreeArgs[1]) diff = "Shutdown";
             else diff = Compare(true);
             TraceStep(run, -1, "compared", 0, 0);
             if (diff.empty()) { // re-initialise after shutdown, and allocate once more
@@ -706,4 +732,75 @@ DIFF_TEST(RZMemory_Wrappers, 0x1be3b0)
     }
     ourService->~cGZAllocatorService();
     std::memcpy(global, saved, sizeof(saved));
+}
+
+// The default callbacks a new allocator gets. 0x1c7cac (trace) hands its text to OutputDebugStringA; 0x1c6970 (assert) does the
+// same with its first argument, then stops at an int3 (0x1c697f). The breakpoint is caught here and stepped over, as a debugger's
+// "continue" does, so that what each side did before and after it is compared.
+namespace {
+
+unsigned gBreakpoints;
+size_t gTextsAtBreakpoint;
+
+int StepOverBreakpoint(EXCEPTION_POINTERS *fault)
+{
+    if (fault->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    ++gBreakpoints;
+    gTextsAtBreakpoint = drawfx::gLog.size();
+    ++fault->ContextRecord->Eip; // the int3 is one byte
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void RunAssert(GeneralAllocatorAssert callback, const char *text, void *context)
+{
+    __try {
+        callback(text, context);
+    } __except (StepOverBreakpoint(GetExceptionInformation())) {
+    }
+}
+
+} // namespace
+
+DIFF_TEST(GeneralAllocator_DefaultCallbacks, 0x1c7cac)
+{
+    const auto trace = ctx.Original<GeneralAllocatorTrace>(0x1c7cac);
+    const auto assertion = ctx.Original<GeneralAllocatorAssert>(0x1c6970);
+    impfx::Imports imp(ctx);
+    IMPFX_ADD(imp, OutputDebugStringA, "s");
+    const char *const texts[] = {"", "a", "heap corrupted\n", "100% %s %n"};
+    for (const char *text : texts) {
+        for (const bool asserts : {false, true}) {
+            // Under a debugger (OpenCppCoverage is one) the breakpoint goes to it first, and that one never comes back.
+            if (asserts && IsDebuggerPresent()) continue;
+            unsigned breakpoints[2] = {};
+            size_t before[2] = {}, calls[2] = {};
+            drawfx::Log logs[2];
+            std::vector<std::string> errors;
+            for (unsigned side = 0; side < 2; ++side) {
+                auto [log, sideErrors] = drawfx::Side(
+                    [&] {
+                        imp.BeginSide();
+                        gBreakpoints = 0;
+                        gTextsAtBreakpoint = 0;
+                    },
+                    [&] {
+                        if (asserts)
+                            RunAssert(side ? &GeneralAllocator::DefaultAssert : assertion, text, &gBreakpoints);
+                        else
+                            (side ? &GeneralAllocator::DebugString : trace)(text);
+                        breakpoints[side] = gBreakpoints;
+                        before[side] = gTextsAtBreakpoint;
+                        calls[side] = drawfx::gLog.size();
+                    });
+                logs[side] = std::move(log);
+                errors.insert(errors.end(), sideErrors.begin(), sideErrors.end());
+            }
+            drawfx::Same(ctx, logs[0], logs[1], asserts ? "DefaultAssert" : "DebugString", asserts, errors);
+            for (unsigned side = 0; side < 2; ++side) {
+                if (calls[side] != 1) ctx.Fail("side %u: %zu debug strings for one call", side, calls[side]);
+                if (breakpoints[side] != (asserts ? 1u : 0u) || before[side] != (asserts ? 1u : 0u))
+                    ctx.Fail("side %u: %u breakpoints, the last after %zu debug strings", side, breakpoints[side], before[side]);
+            }
+        }
+    }
 }

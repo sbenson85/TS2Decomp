@@ -4,8 +4,8 @@
 //   SG_Utilities_ApplyViewerTextures        0xaf23f0
 //
 // A viewer fake answers slot 113 (the whole answer word scripted, so a set high byte with a clear low byte is seen),
-// Slot108's id (-1 or a texture id), the texture count (0-5: five writes the fifth texture over mRef94, as the
-// original does), each texture (one of five counted texture fakes, or null), the ref94 texture and the target size
+// Slot108's id (-1 or a texture id), the texture count (0-5: five writes the fifth texture over mTextureDepthSurface, as the
+// original does), each texture (one of five counted texture fakes, or null), the textureDepth texture and the target size
 // (written into the caller's buffer or answered from the viewer's own, the scale's bits random, NaNs among them).
 // Slots 92-94 log what they are given. The texture manager is a fake planted in the cache 0x10f8f94 (slots 18 / 19 log
 // the ids counted and released). The state starts as a random leftover (counted cells holding fakes or null, a random
@@ -36,7 +36,7 @@ constexpr std::array<Slot, kViewerSlotCount> ViewerSlots()
     r[94] = {1, Ret::Int, true, "SetHandle", "u"};
     r[105] = {0, Ret::Int, true, "GetTextureCount", ""};
     r[106] = {1, Ret::Int, true, "GetTexture", "u"};
-    r[107] = {0, Ret::Int, true, "GetTextureRef94", ""};
+    r[107] = {0, Ret::Int, true, "GetTextureDepthSurface", ""};
     r[108] = {0, Ret::Int, true, "Slot108", ""};
     r[110] = {1, Ret::Int, true, "GetTargetSize", "i"};
     r[113] = {0, Ret::Int, true, "IsDeviceView", ""};
@@ -88,7 +88,7 @@ void NoteCellsNow(const char *label)
     std::memcpy(&scale, &s.mScale, 4);
     drawfx::Note(label, {s.mCount, scale, drawfx::Norm(drawfx::P(s.mTextures[0])), drawfx::Norm(drawfx::P(s.mTextures[1])),
                          drawfx::Norm(drawfx::P(s.mTextures[2])), drawfx::Norm(drawfx::P(s.mTextures[3])),
-                         drawfx::Norm(drawfx::P(s.mRef94))});
+                         drawfx::Norm(drawfx::P(s.mTextureDepthSurface))});
 }
 uint32_t DeviceAnswer(Fake &f, const uint32_t *)
 {
@@ -168,7 +168,7 @@ void Setup(uint32_t seed, drawfx::Cells &cells)
     }
     Fake *ref = TextureOrNull(rng() % (kTextures + 2));
     if (ref) ++ref->refs;
-    s.mRef94 = reinterpret_cast<cIGZUnknown *>(ref);
+    s.mTextureDepthSurface = reinterpret_cast<cIGZUnknown *>(ref);
     s.mHandle = kIds[rng() % 6];
     s.mDeviceView = uint8_t(rng() % 3 == 0 ? 1 + rng() % 255 : 0);
     gv.ownSize[0] = gv.ownSize[1] = gv.ownSize[2] = 0;
@@ -181,7 +181,7 @@ void NoteState()
     std::memcpy(&scale, &s.mScale, 4);
     drawfx::Note("state", {s.mCount, scale, drawfx::Norm(drawfx::P(s.mTextures[0])), drawfx::Norm(drawfx::P(s.mTextures[1])),
                            drawfx::Norm(drawfx::P(s.mTextures[2])), drawfx::Norm(drawfx::P(s.mTextures[3])),
-                           drawfx::Norm(drawfx::P(s.mRef94)), s.mHandle, s.mDeviceView});
+                           drawfx::Norm(drawfx::P(s.mTextureDepthSurface)), s.mHandle, s.mDeviceView});
     for (const Fake &t : gv.textures) drawfx::Note("texture", {t.id, uint32_t(t.refs)});
     drawfx::Note("own size", {gv.ownSize[0], gv.ownSize[1], gv.ownSize[2]});
 }

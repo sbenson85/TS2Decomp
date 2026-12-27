@@ -6,8 +6,11 @@
 #include "drawfx.h"
 #include "winfx.h"
 
+#include "gz/cGZDrawContext.h"
+#include "gz/cIGZBuffer.h"
 #include "ui/GZWinHelpers.h"
 
+#include <cstring>
 #include <random>
 
 namespace {
@@ -202,5 +205,170 @@ DIFF_TEST(GZWinHelpers_EnableOnlyInRange, 0x9350d2)
         const auto a = WinSide(seed, windows, true, [&] { orig(&gWorld[0].f, first, count, selected); });
         const auto b = WinSide(seed, windows, true, [&] { GZWinEnableOnlyInRange(&gWorld[0].f, first, count, selected); });
         if (!SameWin(ctx, a, b, "EnableOnlyInRange", seed)) break;
+    }
+}
+
+namespace {
+
+using TooltipCtorFn = GZWinTooltipRequest *(__thiscall *)(GZWinTooltipRequest *);
+using NineSliceFn = void(__cdecl *)(cIGZDrawContext *, cIGZUnknown *, const cGZRect *, const cGZRect *, uint32_t);
+
+struct FakeNineSliceShader : public cIGZBufferShader {
+    bool hasColor = false;
+    uint8_t rgba[4] = {};
+    uint32_t refs = 0;
+    std::vector<uint32_t> *log = nullptr;
+
+    FakeNineSliceShader(bool hc, const uint8_t c[4], std::vector<uint32_t> *l)
+        : hasColor(hc), rgba{c[0], c[1], c[2], c[3]}, log(l)
+    {
+    }
+
+    bool QueryInterface(uint32_t, void **) override { return false; }
+    uint32_t AddRef() override
+    {
+        if (log) log->push_back(0x101);
+        return ++refs;
+    }
+    uint32_t Release() override
+    {
+        if (log) log->push_back(0x102);
+        return --refs;
+    }
+    bool SetColor(uint8_t, uint8_t, uint8_t, uint8_t) override { return false; }
+    bool GetColor(uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a) override
+    {
+        if (log) log->push_back(0x104);
+        if (!hasColor) return false;
+        *r = rgba[0];
+        *g = rgba[1];
+        *b = rgba[2];
+        *a = rgba[3];
+        return true;
+    }
+};
+
+struct FakeNineSliceImage : public cIGZUnknown {
+    bool hasShader = false;
+    FakeNineSliceShader *shader = nullptr;
+    std::vector<uint32_t> *log = nullptr;
+
+    FakeNineSliceImage(bool hs, FakeNineSliceShader *s, std::vector<uint32_t> *l)
+        : hasShader(hs), shader(s), log(l)
+    {
+    }
+
+    bool QueryInterface(uint32_t riid, void **out) override
+    {
+        if (log) {
+            log->push_back(0x200);
+            log->push_back(riid);
+        }
+        if (hasShader && riid == cIGZBufferShader::kIid) {
+            *out = shader;
+            shader->AddRef();
+            return true;
+        }
+        return false;
+    }
+    uint32_t AddRef() override { return 1; }
+    uint32_t Release() override { return 1; }
+};
+
+} // namespace
+
+DIFF_TEST(GZWinHelpers_TooltipRequest, 0x741869)
+{
+    const auto orig = ctx.Original<TooltipCtorFn>(0x741869);
+    for (uint32_t seed = 0; seed < 500; ++seed) {
+        std::mt19937 rng(seed);
+        alignas(GZWinTooltipRequest) uint8_t bufA[sizeof(GZWinTooltipRequest)];
+        alignas(GZWinTooltipRequest) uint8_t bufB[sizeof(GZWinTooltipRequest)];
+        for (size_t i = 0; i < sizeof(bufA); ++i) bufA[i] = bufB[i] = static_cast<uint8_t>(rng());
+        auto *pA = reinterpret_cast<GZWinTooltipRequest *>(bufA);
+        auto *pB = reinterpret_cast<GZWinTooltipRequest *>(bufB);
+        ++ctx.cases;
+        GZWinTooltipRequest *retA = orig(pA);
+        GZWinTooltipRequest *retB = GZWinHelpersAdapters::ConstructTooltipRequest(pB, nullptr);
+        if (retA != pA || retB != pB) {
+            ctx.Fail("TooltipRequest seed %u: return pointer mismatch", seed);
+            break;
+        }
+        if (std::memcmp(bufA, bufB, sizeof(bufA)) != 0) {
+            ctx.Fail("TooltipRequest seed %u: buffer mismatch", seed);
+            break;
+        }
+    }
+}
+
+DIFF_TEST(GZWinHelpers_Draw9SliceImage, 0x92bd70)
+{
+    const auto orig = ctx.Original<NineSliceFn>(0x92bd70);
+    for (uint32_t seed = 0; seed < 3000; ++seed) {
+        std::mt19937 rng(seed);
+        const int32_t cx = int32_t(rng() % 200) - 50;
+        const int32_t cy = int32_t(rng() % 200) - 50;
+        const int32_t cw = (seed % 15 == 0) ? 0 : int32_t(rng() % 32) + 1;
+        const int32_t ch = (seed % 17 == 0) ? 0 : int32_t(rng() % 32) + 1;
+        const cGZRect corner = {cx, cy, cx + cw, cy + ch};
+
+        // Cover all 9-slice regimes: full 9 cells, narrow (no center cols), short (no middle row), degenerate/small.
+        const int32_t dx = int32_t(rng() % 400) - 100;
+        const int32_t dy = int32_t(rng() % 400) - 100;
+        int32_t dw = 0, dh = 0;
+        switch (seed % 5) {
+        case 0: dw = 2 * cw + int32_t(rng() % 80) + 1; dh = 2 * ch + int32_t(rng() % 80) + 1; break; // all 9 cells
+        case 1: dw = 2 * cw - int32_t(rng() % (cw + 1)); dh = 2 * ch + int32_t(rng() % 50) + 1; break; // narrow
+        case 2: dw = 2 * cw + int32_t(rng() % 50) + 1; dh = 2 * ch - int32_t(rng() % (ch + 1)); break; // short
+        case 3: dw = int32_t(rng() % (2 * cw + 2)); dh = int32_t(rng() % (2 * ch + 2)); break; // tiny / exact 2*c
+        default: dw = int32_t(rng() % 120) - 10; dh = int32_t(rng() % 120) - 10; break; // arbitrary incl. inverted
+        }
+        const cGZRect dest = {dx, dy, dx + dw, dy + dh};
+
+        const bool hasShader = (rng() % 3) != 0;
+        const bool hasColor = (rng() % 2) != 0;
+        const uint8_t rgba[4] = {uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), uint8_t(rng())};
+        const bool fillCenter = (rng() % 2) != 0;
+        const uint32_t fillCenterRaw = (rng() & 0xffffff00u) | (fillCenter ? (1u + (rng() % 255)) : 0u);
+
+        std::vector<uint32_t> objLogA, objLogB;
+        FakeNineSliceShader shaderA(hasColor, rgba, &objLogA);
+        FakeNineSliceImage imageA(hasShader, &shaderA, &objLogA);
+        FakeNineSliceShader shaderB(hasColor, rgba, &objLogB);
+        FakeNineSliceImage imageB(hasShader, &shaderB, &objLogB);
+
+        const auto a = DrawSide([&] {
+            orig(reinterpret_cast<cIGZDrawContext *>(&gContext), &imageA, &corner, &dest, fillCenterRaw);
+        });
+        const auto b = DrawSide([&] {
+            GZWinDraw9SliceImage(reinterpret_cast<cIGZDrawContext *>(&gContext), &imageB, &corner, &dest, fillCenter);
+        });
+        if (!drawfx::Same(ctx, a.first, b.first, "Draw9SliceImage", seed, a.second)) break;
+        if (objLogA != objLogB || shaderA.refs != shaderB.refs || shaderA.refs != 0) {
+            ctx.Fail("Draw9SliceImage seed %u: shader/image log or refcount mismatch (refs %u vs %u)", seed,
+                     shaderA.refs, shaderB.refs);
+            break;
+        }
+    }
+}
+
+DIFF_TEST(GZWinHelpers_DrawBevelRect, 0x92bc90)
+{
+    using BevelRectFn = void(__cdecl *)(cIGZDrawContext *, const cGZRect *, uint32_t, uint32_t);
+    const auto orig = ctx.Original<BevelRectFn>(0x92bc90);
+    for (uint32_t seed = 0; seed < 3000; ++seed) {
+        std::mt19937 rng(seed);
+        int32_t raw[4];
+        RandomRect(rng, raw);
+        const cGZRect rect = {raw[0], raw[1], raw[2], raw[3]};
+        const uint32_t topLeftColor = rng();
+        const uint32_t bottomRightColor = rng();
+        const auto a = DrawSide([&] {
+            orig(reinterpret_cast<cIGZDrawContext *>(&gContext), &rect, topLeftColor, bottomRightColor);
+        });
+        const auto b = DrawSide([&] {
+            GZWinDrawBevelRect(reinterpret_cast<cIGZDrawContext *>(&gContext), &rect, topLeftColor, bottomRightColor);
+        });
+        if (!drawfx::Same(ctx, a.first, b.first, "DrawBevelRect", seed, a.second)) break;
     }
 }

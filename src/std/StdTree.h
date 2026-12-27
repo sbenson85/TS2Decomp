@@ -20,12 +20,16 @@ struct StdTreeNode {
 };
 static_assert(sizeof(StdTreeNode) == 0x2c, "std::map<uint32_t, 0x18-byte value> node size");
 
+// Which child of a node a step or an insertion takes: a dword in the original (MSVC's _Tree_child,
+// _Right 0 and _Left 1); InsertAt treats any nonzero value as left.
+enum StdTreeChild : uint32_t { kStdTreeRight = 0, kStdTreeLeft = 1 };
+
 // Result of the lower-bound search (returned through a caller's buffer): the last node visited
-// (+0), whether the last step went left (+4), and the last node whose key was not less than the
+// (+0), which way the last step went (+4), and the last node whose key was not less than the
 // search key (+8, the head when there is none).
 struct StdTreeBound {
     StdTreeNode *node;
-    uint32_t wentLeft;
+    StdTreeChild wentLeft;
     StdTreeNode *bound;
 };
 static_assert(sizeof(StdTreeBound) == 12, "lower-bound result");
@@ -40,9 +44,9 @@ struct StdTreeHead {
     // std::map<uint32_t, uint32_t>; it is not reimplemented.)
     StdTreeBound *FindLowerBound(StdTreeBound *out, const uint32_t *key);
 
-    // 0x144c35 (__thiscall, ret 4): std::map<uint32_t, uint32_t>::find, through the library's own
-    // find (the original calls the library's _Find_lower_bound and _Lower_bound_duplicate). Returns
-    // the node whose key equals *key, otherwise the head (end()).
+    // 0x144c35 (__thiscall, ret 4): std::map<uint32_t, uint32_t>::find (the original calls the
+    // library's _Find_lower_bound and _Lower_bound_duplicate): the lower bound, kept when its key
+    // equals *key. Returns that node, otherwise the head (end()).
     StdTreeNode *Find(const uint32_t *key);
 
     // 0x1d5d80 (__thiscall, ret 8): the same walk as FindLowerBound, but the key compares as signed
@@ -54,10 +58,10 @@ struct StdTreeHead {
     // unsigned, as the original's compare chain does. Same result layout as FindLowerBound.
     StdTreeBound *FindLowerBoundKey4(StdTreeBound *out, const uint32_t *key);
 
-    // 0x148bb0 (__thiscall, ret 0xc): inserts an already-initialised node as the left (addLeft != 0)
-    // or right child of where (where is the head for an empty tree), updates leftmost and rightmost,
+    // 0x148bb0 (__thiscall, ret 0xc): inserts an already-initialised node as the left (addLeft
+    // nonzero) or right child of where (where is the head for an empty tree), updates leftmost and rightmost,
     // rebalances, and returns the node. Increments the count. Does not write node->left/right.
-    StdTreeNode *InsertAt(StdTreeNode *where, uint32_t addLeft, StdTreeNode *node);
+    StdTreeNode *InsertAt(StdTreeNode *where, StdTreeChild addLeft, StdTreeNode *node);
 
     // 0x146370 (__thiscall, ret 8): deallocates the subtree at node in order (right subtree, then
     // the node, then left). The first argument is passed through unused by the original.

@@ -1,0 +1,40 @@
+# Command-entry survey (docs/ui-testing.md, "Command entry"): the menu → hood → lot flow by window ids and state waits
+# instead of pixels, with window-tree dumps of the panels the buttons open, so their ids can be read (keep:cmdsurvey).
+# Run with -Quiet -ResetUserData.
+start; wait:5
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview camera
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood camera
+ctl:whenstate hood aftertime 1000 camera
+ctl:whenstate hood aftertime 1000 press c9615a3f/4be6ed7d/2be6f563
+ctl:whenstate hood aftertime 3000 wintree hood-family
+ctl:whenstate hood aftertime 3000 frameshot hood-family
+ctl:whenstate hood aftertime 3500 press c9615a3f/4be6ed7d/2be6f563
+ctl:whenstate hood aftertime 3500 press c9615a3f/4be6ed7d/4be6f571
+ctl:whenstate hood aftertime 5500 wintree hood-lots
+ctl:whenstate hood aftertime 5500 frameshot hood-lots
+ctl:whenstate hood aftertime 6000 press c9615a3f/4be6ed7d/4be6f571
+ctl:whenstate hood aftertime 6000 press c9615a3f/4be6ed7d/2d51756d
+ctl:whenstate hood aftertime 8000 wintree hood-deco
+ctl:whenstate hood aftertime 8000 frameshot hood-deco
+ctl:whenstate hood aftertime 8500 press c9615a3f/4be6ed7d/2d51756d
+ctl:whenstate hood aftertime 8500 camera
+ctl:whenstate hood aftertime 9000 loadlot 10
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 1000 press 480e8304/f15c6b85/67d97b2a
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 4000 wintree lot-buy
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 4000 frameshot lot-buy
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 4500 press 480e8304/f15c6b85/77d97b28
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 7500 wintree lot-build
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 7500 frameshot lot-build
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 8000 press 480e8304/f15c6b85/37d97b25
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 10000 press 480e8304/f15c6b85/67d97b2f
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 12000 wintree lot-options
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 12000 frameshot lot-options
+ctl:whenstate hood aftertime 9000 whenstate lot aftertime 12500 modal
+until:control: wintree "lot-options",420
+wait:2
+keep:cmdsurvey
+stop

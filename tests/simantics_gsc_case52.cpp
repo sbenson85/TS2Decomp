@@ -1,8 +1,11 @@
 // Differential test for GenericSimCall (opcode 0x01, 0x58bc50) case 52 (src/simantics/PrimGenericSimCallL.cpp, Case52): the nearer
 // of the two tiles in front of an object. Recording-fake world (tests/simantics_gsc_world.h): the tile service, its grid and level,
 // the owner (position), the object found on a tile and the cached singleton are fakes; the box maths (0x7dccd0, 0x1a6c40, 0x7eed90,
-// 0x7eec00) runs as original code on both sides, the world-dependent 0x7deff0 (object on a tile) is a logging stand-in.
+// 0x7eec00) runs as original code on both sides, the world-dependent 0x7deff0 (object on a tile) is a logging stand-in on both sides.
 #include "simantics_gsc_world.h"
+
+#include "code_patch.h"
+#include "world/WorldObjectQueries.h"
 
 using namespace gscw;
 
@@ -95,7 +98,7 @@ std::vector<TypeSpec> Types()
 DIFF_TEST(simantics_gsc_case52, 0x58bc50)
 {
     Setup(ctx, Types());
-    CodePatch patchTile(ctx, 0x7deff0, reinterpret_cast<void *>(&StubObjectOnTile));
+    shape::StandIn patchTile(0x7deff0, &worldobjects::FirstObjectOnTile, &StubObjectOnTile);
     uint32_t *const tileCache = ctx.image.At<uint32_t>(0x10cc45c);
     uint32_t *const singleton = ctx.image.At<uint32_t>(0x10cc288);
     const uint32_t saved[2] = {*tileCache, *singleton};

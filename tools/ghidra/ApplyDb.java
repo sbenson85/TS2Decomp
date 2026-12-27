@@ -1,7 +1,7 @@
 // Applies tools/annotate.py's facts (from db/) to the annotated copy of the project (pilot; run by
 // tools/ghidra-annotate.ps1, never on local/ghidra itself): class and vtable structures, the structures
 // and signatures in db/annotations.jsonl, function names and class membership, inline accessors; and the other
-// db/annotations.jsonl kinds: enums, unions, equates, call-site signatures, noreturn/thunk flags, locals (stack offset,
+// db/annotations.jsonl kinds: enums, unions, equates, call-site signatures, traced call targets and notes, noreturn/thunk flags, locals (stack offset,
 // or a decompiler variable by first use / name, renamed through the decompiler's symbol).
 // Tentative fields and names get a t_ prefix, so a guess never reads as a fact.
 // Usage: analyzeHeadless <proj> <name> -process -noanalysis -postScript ApplyDb.java <facts.json>
@@ -52,6 +52,17 @@ public class ApplyDb extends GhidraScript {
     // the end as "ApplyDb: unapplied ..." lines, so nothing in db/ is dropped silently.
     private final List<String> unapplied = new ArrayList<>();
 
+    // A derived (tentative) type: where the program has no such type, the fallback rather than no signature at all.
+    private int softMisses = 0;
+    private DataType soft(String t, DataType fallback) {
+        try {
+            return type(t);
+        } catch (Exception e) {
+            softMisses++;
+            return fallback;
+        }
+    }
+
     private DataType type(String t) {
         if (t.endsWith("]")) {
             int open = t.lastIndexOf('[');
@@ -84,6 +95,17 @@ public class ApplyDb extends GhidraScript {
                 DataType existing = dtm.getDataType(CategoryPath.ROOT, t); // a structure, union or enum the program has
                 if (existing instanceof Structure || existing instanceof Union || existing instanceof ghidra.program.model.data.Enum)
                     return existing;
+                // A structure of our build lives in its namespace's category: by its qualified name, or by its bare name
+                // where only one structure has it (db/derived-types.jsonl records what the decompiler showed).
+                int ns = t.lastIndexOf("::");
+                if (ns > 0) {
+                    DataType inCat = dtm.getDataType(new CategoryPath("/" + t.substring(0, ns).replace("::", "/")), t.substring(ns + 2));
+                    if (inCat instanceof Structure) return inCat;
+                }
+                List<DataType> found = new ArrayList<>();
+                dtm.findDataTypes(t, found);
+                found.removeIf(d -> !(d instanceof Structure));
+                if (found.size() == 1) return found.get(0);
                 throw new IllegalArgumentException("unknown type " + t);
         }
     }
@@ -195,7 +217,74 @@ public class ApplyDb extends GhidraScript {
         }
     }
 
-    private int equates, callsites, flagged, namedLocals;
+    // A traced indirect call with one target (annotations kind "calltarget": {"rva" of the call, "target", "calls"?,
+    // "runs"?}, from db/indirect-calls.jsonl): a primary CALL_OVERRIDE_UNCONDITIONAL reference from the call to the
+    // target, so the decompiler turns the CALLIND into a direct call and shows the target's name and signature.
+    static final String TRACED = "traced: "; // the pre-comments callnote writes start so (revert clears only those)
+
+    private void applyCallTarget(JsonObject a, Address base) {
+        String rva = a.get("rva").getAsString();
+        Address at = base.add(Long.decode(rva));
+        Instruction ins = currentProgram.getListing().getInstructionAt(at);
+        if (ins == null || !ins.getFlowType().isCall() || !ins.getFlowType().isComputed()) {
+            unapplied.add("calltarget " + rva + ": no indirect call there");
+            return;
+        }
+        Address to = base.add(Long.decode(a.get("target").getAsString()));
+        if (getFunctionAt(to) == null) { unapplied.add("calltarget " + rva + ": no function at " + a.get("target").getAsString()); return; }
+        ghidra.program.model.symbol.ReferenceManager rm = currentProgram.getReferenceManager();
+        for (Reference r : rm.getReferencesFrom(at)) {
+            if (r.getReferenceType() == ghidra.program.model.symbol.RefType.CALL_OVERRIDE_UNCONDITIONAL) rm.delete(r);
+        }
+        Reference r = rm.addMemoryReference(at, to, ghidra.program.model.symbol.RefType.CALL_OVERRIDE_UNCONDITIONAL,
+                                            SourceType.USER_DEFINED, 0);
+        rm.setPrimary(r, true);
+        callTargets++;
+    }
+
+    // A traced indirect call's targets as a pre-comment (annotations kind "callnote": {"rva", "targets": {rva: calls},
+    // "runs"?, "slot"?, "receiver"?, "method"?, "host"?, "other"?}): for sites with several targets, a folded body
+    // (shared_vf_*), a tail call or an unsettled receiver. Names come from the program, so a later rename shows:
+    // "traced: cTSObject::GetGUID -> cTSObject::GetGUID x3, cTSPerson::GetGUID x2 (2 runs)"; one target that is the
+    // method itself: "traced: cRZOStream::SetSint32 x650 (1 run)".
+    private void applyCallNote(JsonObject a, Address base) {
+        String rva = a.get("rva").getAsString();
+        Address at = base.add(Long.decode(rva));
+        if (currentProgram.getListing().getInstructionAt(at) == null) { unapplied.add("callnote " + rva + ": no instruction there"); return; }
+        String head = null;
+        if (a.has("receiver")) {
+            head = a.get("receiver").getAsString() + "::"
+                 + (a.has("method") ? a.get("method").getAsString() : "vf" + (a.has("slot") ? a.get("slot").getAsString() : "?"));
+        }
+        List<String> parts = new ArrayList<>();
+        List<Map.Entry<String, JsonElement>> ts = new ArrayList<>(a.getAsJsonObject("targets").entrySet());
+        ts.sort((x, y) -> Long.compare(y.getValue().getAsLong(), x.getValue().getAsLong()));
+        for (Map.Entry<String, JsonElement> t : ts) {
+            Address ta = base.add(Long.decode(t.getKey()));
+            Function f = getFunctionAt(ta);
+            ghidra.program.model.symbol.Symbol s = f == null ? currentProgram.getSymbolTable().getPrimarySymbol(ta) : null;
+            String n = f != null ? f.getName(true) : s != null ? s.getName(true) : "FUN_" + t.getKey(); // a label: no function there
+            parts.add(n + " x" + t.getValue().getAsLong());
+        }
+        if (a.has("other")) parts.add("other modules x" + a.get("other").getAsLong());
+        if (a.has("host")) parts.add("our code x" + a.get("host").getAsLong());
+        StringBuilder sb = new StringBuilder(TRACED);
+        if (head != null && parts.size() == 1 && parts.get(0).startsWith(head + " x")) sb.append(parts.get(0));
+        else {
+            if (head != null) sb.append(head).append(" -> ");
+            sb.append(String.join(", ", parts));
+        }
+        if (a.has("runs")) sb.append(" (").append(a.get("runs").getAsInt()).append(a.get("runs").getAsInt() == 1 ? " run)" : " runs)");
+        String old = currentProgram.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, at);
+        if (old != null && !old.isEmpty() && !old.startsWith(TRACED)) {
+            unapplied.add("callnote " + rva + ": a pre-comment of another kind is there");
+            return;
+        }
+        currentProgram.getListing().setComment(at, ghidra.program.model.listing.CommentType.PRE, sb.toString());
+        callNotes++;
+    }
+
+    private int equates, callsites, flagged, namedLocals, callTargets, callNotes;
     private ghidra.app.decompiler.DecompInterface localsDecomp;
 
     // A local the decompiler made (a register or temporary), by its first-use address ("at") or its current name ("var"):
@@ -482,6 +571,11 @@ public class ApplyDb extends GhidraScript {
 
         // Every class structure exists before any vtable is typed (a slot's parameter may name another class).
         for (JsonElement ce : arr(facts, "classes")) struct(ce.getAsJsonObject().get("name").getAsString(), 4);
+        // So does every sized structure of db/annotations.jsonl and of our build (a slot may take one by value or pointer).
+        for (JsonElement ae : arr(facts, "annotations")) {
+            JsonObject a = ae.getAsJsonObject();
+            if (a.get("kind").getAsString().equals("struct") && a.has("size")) struct(a.get("name").getAsString(), a.get("size").getAsInt());
+        }
 
         // Classes: a structure per class with a typed vtable pointer at each vftable offset.
         for (JsonElement ce : arr(facts, "classes")) {
@@ -592,6 +686,49 @@ public class ApplyDb extends GhidraScript {
             }
         }
 
+        // Shapes (tools/typeflow.py): what the image itself says of a function nobody has given a signature: the
+        // stack words its rets pop and whether it reads ecx before writing it, and the parameter types every typed
+        // caller agrees on. Applied first, so every signature below replaces it. Unknown parameters stay undefined4
+        // and the return stays undefined: the decompiler goes on inferring those.
+        int shaped = 0;
+        for (JsonElement se : arr(facts, "shapes")) {
+            JsonObject sh = se.getAsJsonObject();
+            Function fn = getFunctionAt(base.add(Long.decode(sh.get("rva").getAsString())));
+            if (fn == null || fn.getSignatureSource() == SourceType.USER_DEFINED || fn.isThunk()) continue;
+            try {
+                String cc = sh.get("cc").getAsString();
+                int words = sh.get("words").getAsInt();
+                JsonObject types = sh.has("types") ? sh.getAsJsonObject("types") : new JsonObject();
+                DataType ret = types.has("ret") ? soft(types.get("ret").getAsString(), DataType.DEFAULT) : DataType.DEFAULT;
+                if (cc.equals("__thiscall") && types.has("this")) {
+                    List<Parameter> params = new ArrayList<>();
+                    params.add(new ParameterImpl("this", soft(types.get("this").getAsString(), new PointerDataType(VoidDataType.dataType, dtm)),
+                                                 new VariableStorage(currentProgram, currentProgram.getRegister("ECX")), currentProgram));
+                    for (int k = 0; k < words; k++) {
+                        String key = Integer.toString(k + 1);
+                        DataType dt = types.has(key) ? soft(types.get(key).getAsString(), Undefined4DataType.dataType) : Undefined4DataType.dataType;
+                        params.add(new ParameterImpl("a" + (k + 1), dt, new VariableStorage(currentProgram, 4 + 4 * k, 4), currentProgram));
+                    }
+                    fn.setCustomVariableStorage(true);
+                    fn.updateFunction("__thiscall", new ReturnParameterImpl(ret, currentProgram), params,
+                                      FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED);
+                } else {
+                    List<Parameter> params = new ArrayList<>();
+                    for (int k = 0; k < words; k++) {
+                        String key = Integer.toString(k + 1);
+                        DataType dt = types.has(key) ? soft(types.get(key).getAsString(), Undefined4DataType.dataType) : Undefined4DataType.dataType;
+                        params.add(new ParameterImpl("a" + (k + 1), dt, currentProgram));
+                    }
+                    fn.updateFunction(cc, new ReturnParameterImpl(ret, currentProgram), params,
+                                      FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.USER_DEFINED);
+                }
+                shaped++;
+            } catch (Exception e) {
+                unapplied.add("shape " + sh.get("rva").getAsString() + ": " + e.getMessage());
+            }
+        }
+        if (shaped > 0) println("ApplyDb: " + shaped + " shapes (" + softMisses + " derived types the program has no structure for)");
+
         // Signatures from db/annotations.jsonl.
         int typed = 0;
         for (JsonElement ae : ann) {
@@ -663,6 +800,10 @@ public class ApplyDb extends GhidraScript {
                     }
                     ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(fn, at, signature("callsite_" + rva, a));
                     callsites++;
+                } else if (kind.equals("calltarget")) {
+                    applyCallTarget(a, base);
+                } else if (kind.equals("callnote")) {
+                    applyCallNote(a, base);
                 } else if (kind.equals("equate")) {
                     applyEquate(a, base);
                 }
@@ -731,6 +872,26 @@ public class ApplyDb extends GhidraScript {
             }
         }
 
+        // Derived return types (tools/typeflow.py) for functions whose signature says nothing of what they return:
+        // an undefined return, or the void* our own source gives a getter of a service or a cached object.
+        int rets = 0;
+        for (JsonElement re : arr(facts, "rets")) {
+            JsonObject r = re.getAsJsonObject();
+            Function fn = getFunctionAt(base.add(Long.decode(r.get("rva").getAsString())));
+            if (fn == null) continue;
+            DataType cur = fn.getReturnType();
+            boolean open = cur == null || Undefined.isUndefined(cur) || cur == DataType.DEFAULT
+                || (cur instanceof Pointer && (((Pointer) cur).getDataType() == null || ((Pointer) cur).getDataType() instanceof VoidDataType));
+            if (!open) continue;
+            try {
+                fn.setReturnType(type(r.get("type").getAsString()), SourceType.USER_DEFINED);
+                rets++;
+            } catch (Exception e) {
+                unapplied.add("return type " + r.get("rva").getAsString() + ": " + e.getMessage());
+            }
+        }
+        if (rets > 0) println("ApplyDb: " + rets + " derived return types");
+
         int inlined = 0;
         for (JsonElement ie : arr(facts, "inline")) {
             Function fn = getFunctionAt(base.add(Long.decode(ie.getAsString())));
@@ -786,7 +947,29 @@ public class ApplyDb extends GhidraScript {
         }
         if (localsDecomp != null) localsDecomp.dispose();
         if (locals > 0 || namedLocals > 0) println("ApplyDb: " + locals + " stack locals, " + namedLocals + " decompiler locals");
-        if (equates + callsites + flagged > 0) println("ApplyDb: " + equates + " equates, " + callsites + " call-site signatures, " + flagged + " flagged functions");
+        if (equates + callsites + flagged + callTargets + callNotes > 0)
+            println("ApplyDb: " + equates + " equates, " + callsites + " call-site signatures, " + callTargets + " call targets, "
+                    + callNotes + " call notes, " + flagged + " flagged functions");
+
+        // A class in a namespace: Ghidra types `this` from a structure named after the class in the namespace's category
+        // (/nTSSG/cFloor), not from ours at the root (nTSSG::cFloor). Keep a copy of ours there, rebuilt on every run
+        // that touched the structure (the root one stays the one every fact and lookup names).
+        int mirrored = 0;
+        for (Map.Entry<String, Structure> e : structs.entrySet()) {
+            String name = e.getKey();
+            int cut = name.lastIndexOf("::");
+            if (cut < 0 || name.indexOf('<') >= 0) continue;
+            try {
+                StructureDataType copy = new StructureDataType(new CategoryPath("/" + name.substring(0, cut).replace("::", "/")),
+                                                               name.substring(cut + 2), 0, dtm);
+                copy.replaceWith(e.getValue());
+                dtm.addDataType(copy, DataTypeConflictHandler.REPLACE_HANDLER);
+                mirrored++;
+            } catch (Exception ex) {
+                unapplied.add("class structure " + name + ": " + ex.getMessage());
+            }
+        }
+        if (mirrored > 0) println("ApplyDb: " + mirrored + " namespaced class structures mirrored");
 
         for (String u : unapplied) println("ApplyDb: unapplied " + u);
         println("ApplyDb: elapsed " + (System.currentTimeMillis() - t0) / 100 / 10.0 + " s");

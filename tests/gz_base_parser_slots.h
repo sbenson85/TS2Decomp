@@ -13,6 +13,7 @@
 #include "free_recorder.h"
 #include "gz/cBaseParser.h"
 #include "gz_file_source.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -185,7 +186,7 @@ struct alignas(16) ParserBlock {
     uint8_t bytes[sizeof(cBaseParser)];
     cBaseParser *P() { return reinterpret_cast<cBaseParser *>(bytes); }
     void *Face() { return bytes + 0x1b8; }
-    void *UnknownFace() { return bytes + 0x1b0; }
+    void *GZUnknownFace() { return bytes + 0x1b0; }
 };
 
 inline ParserBlock *NewParser(difftest::Context &ctx, bool reset = true)
@@ -318,12 +319,13 @@ inline std::string Form(const uint8_t *p)
     FormWriter f{{}, p};
     f.Raw("head", 0, 0x14);
     // The output: an object the test gave (same on both sides) or one the parser made (its fields: vtable, count, the
-    // byte at +8 and +0xc; +9..+0xb are padding no constructor writes, see appdebugger::OStreamBase, so they hold
-    // whatever the heap block held before).
+    // byte at +8 and +0xc; +9..+0xb are padding no constructor writes, see cRZOStream, so they hold
+    // whatever the heap block held before). A made cRZTextODSStream is a real class: ours stores our compiler's table,
+    // shown as the game's (a vtable pair, tests/vt_pairs.cpp).
     const uint32_t output = W(p, 0x14);
     f.Add("output", output == 0 || FakeId(output) >= 0
                         ? Word(output)
-                        : "made " + f.Words(output, output + 8) + Word(*Ptr(output + 8)) + ";" + f.Words(output + 12, output + 16));
+                        : "made " + Word(vtpair::ToGame(W(Ptr(output), 0))) + ";" + f.Words(output + 4, output + 8) + Word(*Ptr(output + 8)) + ";" + f.Words(output + 12, output + 16));
     f.Raw("handler", 0x18, 0x1c);
     const uint32_t source = W(p, 0x1c);
     // A made source's vtable words as the game's (ours is in the standalone shape: tests/gz_file_source.h).
@@ -510,5 +512,18 @@ template <class R, class... Args> R CallFace(const void *fn, void *face, Args...
 {
     return reinterpret_cast<R(__fastcall *)(void *, void *, Args...)>(const_cast<void *>(fn))(face, nullptr, args...);
 }
+
+// A vector's three words (first, last, end of storage: the toolchain's std::vector), for fixtures that hand the game's
+// code storage they built themselves.
+struct VectorWords {
+    void *first, *last, *end;
+};
+template <typename Vector> VectorWords &WordsOf(Vector &vector)
+{
+    static_assert(sizeof(Vector) == sizeof(VectorWords));
+    return *reinterpret_cast<VectorWords *>(&vector);
+}
+// A held definition's word set without a reference taken (the fixture's fakes count nothing).
+inline void SetHeldWord(nGZCommandParser::DefinitionRef &ref, uintptr_t definition) { std::memcpy(static_cast<void *>(&ref), &definition, 4); }
 
 } // namespace hu

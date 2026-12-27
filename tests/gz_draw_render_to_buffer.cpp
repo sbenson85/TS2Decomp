@@ -428,7 +428,7 @@ void RunSide(bool ours, uint32_t seed)
         }
         case 15: Call<void>(object, 17); break;
         case 16: case 17:
-            if (t) Call<void>(object, pick + 2); // vf18 / vf19: the batch lock
+            if (t) Call<void>(object, pick + 2); // BeginBatch / EndBatch: the batch lock
             break;
         case 18: {
             if (!t) break;

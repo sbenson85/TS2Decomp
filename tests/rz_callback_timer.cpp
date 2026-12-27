@@ -2,14 +2,20 @@
 // (two framework ones and the static default, a fake embedded at 0x10f59e8), the framework at 0x10c9378 and the
 // object it hands the service through, and the holders the timer keeps alive are recording fakes. The live-timer set
 // (0x10f59d8) is a fresh std::set for the test and its lock (0x10f59e0) a constructed cRZCriticalSection; both are
-// restored afterwards. Each side builds its timer with its own constructor; ours gets a copy of the game's vtable with
-// our slots in it, so its self-calls (the restart in slots 1 and 3) reach ours, as the hooks make them in the game.
+// restored afterwards. Each side builds its timer with its own constructor (ours stores our vtable, so its self-calls,
+// the restart in slots 1 and 3, reach ours) and the table words are compared as a vtable pair (tests/vt_pairs.h). Our
+// side calls its slots through our table in even cases and through the hook adapters (cRZCallbackTimerAdapters) in
+// odd ones.
+// Narrowed: the original constructor (0x9ccf32) leaves the callback data (+0x0c) unset and ours clears it, so the
+// allocator's 0xcdcdcdcd fill there is compared as 0 (data set by a case is at most 0xff). Nothing reads the word
+// before SetCallback writes it together with the callback.
 #include "difftest.h"
 #include "drawfx.h"
 #include "free_recorder.h"
 #include "hook/hooks.h"
 #include "rz/cRZCallbackTimer.h"
 #include "rz/cRZCriticalSection.h"
+#include "vt_pairs.h"
 
 #include <array>
 #include <cstdint>
@@ -22,7 +28,7 @@
 namespace {
 
 using Self = cRZCallbackTimer;
-constexpr uint32_t kCtor = 0x9ccf32, kDtor = 0x9ccfa9, kDeleting = 0x9cd02c, kSetField10 = 0x9cd1f3,
+constexpr uint32_t kCtor = 0x9ccf32, kDtor = 0x9ccfa9, kDeleting = 0x9cd02c, kSetUnidentified10 = 0x9cd1f3,
                    kSetPeriod = 0x9cd19d, kStartRepeating = 0x9cd2b7, kStartOnce = 0x9cd249, kStop = 0x9cd32b,
                    kSetCallback = 0x9cd18a, kSetUseService = 0x9cd04b, kOnTimer = 0x9cd0ec;
 constexpr uint32_t kFrameworkRva = 0x10c9378;
@@ -69,6 +75,7 @@ drawfx::Fake gServiceA, gServiceB, gDefault, gHolderA, gHolderB, gFramework, gSo
 // The side under test.
 difftest::Context *gCtx = nullptr;
 bool gOriginal = false;
+bool gAdapters = false; // our side calls the hook adapters, not our table
 Self *gSelf = nullptr;
 uint32_t gNextId = 0, gFailEvery = 0, gAdds = 0;
 OnTimerFn gFired = nullptr; // the callback the last AddCallback was handed
@@ -90,21 +97,6 @@ uint32_t FrameworkGet(drawfx::Fake &self, const uint32_t *a)
     return 1;
 }
 
-// Our side's vtable: the game's, with our slots.
-void *gOurVTable[13];
-void BuildOurVTable()
-{
-    std::memcpy(gOurVTable, GameAddress<void *>(Self::kVTable), sizeof gOurVTable);
-    gOurVTable[0] = MemberAddress(&Self::DeletingDestructor);
-    gOurVTable[1] = MemberAddress(&Self::SetField10);
-    gOurVTable[3] = MemberAddress(&Self::SetPeriod);
-    gOurVTable[5] = MemberAddress(&Self::StartRepeating);
-    gOurVTable[6] = MemberAddress(&Self::StartOnce);
-    gOurVTable[7] = MemberAddress(&Self::Stop);
-    gOurVTable[9] = gOurVTable[10] = MemberAddress(&Self::SetCallback);
-    gOurVTable[11] = MemberAddress(&Self::SetUseService);
-}
-
 // The game globals the timer uses, for the test's duration: a fresh live set and lock, the default service's vtable
 // word, the framework pointer.
 struct World {
@@ -113,19 +105,18 @@ struct World {
     World()
     {
         std::memcpy(saved, GameAddress<unsigned char>(Self::kLiveSetRva), sizeof saved);
-        new (GameAddress<void>(Self::kLiveSetRva)) std::set<uint32_t>();
+        new (GameAddress<void>(Self::kLiveSetRva)) std::set<const Self *>();
         GameAddress<cRZCriticalSection>(Self::kLiveLockRva)->Construct();
         cells.Set(kFrameworkRva, uint32_t(0));
-        BuildOurVTable();
     }
     ~World()
     {
         GameAddress<cRZCriticalSection>(Self::kLiveLockRva)->Destruct();
-        std::destroy_at(GameAddress<std::set<uint32_t>>(Self::kLiveSetRva));
+        std::destroy_at(GameAddress<std::set<const Self *>>(Self::kLiveSetRva));
         std::memcpy(GameAddress<unsigned char>(Self::kLiveSetRva), saved, sizeof saved);
     }
 };
-std::set<uint32_t> &Live() { return *GameAddress<std::set<uint32_t>>(Self::kLiveSetRva); }
+std::set<const Self *> &Live() { return *GameAddress<std::set<const Self *>>(Self::kLiveSetRva); }
 
 // The fakes, programmed for a case: whether the framework answers, which service its source hands out.
 struct Script {
@@ -171,8 +162,7 @@ Self *Build(bool original)
     if (original) {
         gCtx->Original<U0>(kCtor)(self);
     } else {
-        self->Construct();
-        self->mVTable = gOurVTable;
+        new (self) Self();
     }
     return self;
 }
@@ -180,24 +170,68 @@ Self *Build(bool original)
 uint32_t Word(const void *p) { return drawfx::Norm(uint32_t(uintptr_t(p))); }
 void NoteTimer(Self *t)
 {
-    drawfx::Note("timer", {t->mUseService, Word(reinterpret_cast<const void *>(t->mCallback)), Word(t->mData),
-                           t->mField10, t->mPeriod, t->mActive, t->mOnce, t->mId, Word(t->mService), Word(t->mHolder),
-                           uint32_t(Live().count(uint32_t(uintptr_t(t)))), uint32_t(Live().size())});
+    const uint32_t data = Word(t->mData) == 0xcdcdcdcdu ? 0 : Word(t->mData);
+    drawfx::Note("timer", {t->mUseService, Word(reinterpret_cast<const void *>(t->mCallback)), data,
+                           t->mUnidentified10, t->mPeriod, t->mActive, t->mOnce, t->mId, Word(t->mService), Word(t->mHolder),
+                           uint32_t(Live().count(t)), uint32_t(Live().size())});
     drawfx::Note("refs", {uint32_t(gServiceA.refs), uint32_t(gServiceB.refs), uint32_t(gDefault.refs),
                           uint32_t(gHolderA.refs), uint32_t(gHolderB.refs), uint32_t(gSource.refs)});
 }
 
+// A fake as the holder interface.
+cIGZUnknown *Holder(drawfx::Fake *fake) { return reinterpret_cast<cIGZUnknown *>(fake); }
+
 // The side's slots.
-uint32_t SideStop() { return gOriginal ? gCtx->Original<U0>(kStop)(gSelf) & 0xff : gSelf->Stop(); }
-uint32_t SideStartOnce(uint32_t delay, void *holder)
+using Adapters = cRZCallbackTimerAdapters;
+uint32_t SideStop()
 {
-    return gOriginal ? gCtx->Original<U2>(kStartOnce)(gSelf, delay, uint32_t(uintptr_t(holder))) & 0xff
-                     : gSelf->StartOnce(delay, holder);
+    if (gOriginal) return gCtx->Original<U0>(kStop)(gSelf) & 0xff;
+    return gAdapters ? Adapters::Stop(gSelf) : gSelf->Stop();
 }
-uint32_t SideStartRepeating(uint32_t period, void *holder)
+uint32_t SideStartOnce(uint32_t delay, drawfx::Fake *fake)
 {
-    return gOriginal ? gCtx->Original<U2>(kStartRepeating)(gSelf, period, uint32_t(uintptr_t(holder))) & 0xff
-                     : gSelf->StartRepeating(period, holder);
+    if (gOriginal) return gCtx->Original<U2>(kStartOnce)(gSelf, delay, uint32_t(uintptr_t(fake))) & 0xff;
+    return gAdapters ? Adapters::StartOnce(gSelf, nullptr, delay, Holder(fake)) : gSelf->StartOnce(delay, Holder(fake));
+}
+uint32_t SideStartRepeating(uint32_t period, drawfx::Fake *fake)
+{
+    if (gOriginal) return gCtx->Original<U2>(kStartRepeating)(gSelf, period, uint32_t(uintptr_t(fake))) & 0xff;
+    if (gAdapters) return Adapters::StartRepeating(gSelf, nullptr, period, Holder(fake));
+    return gSelf->StartRepeating(period, Holder(fake));
+}
+uint32_t SideSetCallback(Self::Callback cb, void *data)
+{
+    if (gOriginal)
+        return gCtx->Original<U2>(kSetCallback)(gSelf, uint32_t(uintptr_t(cb)), uint32_t(uintptr_t(data))) & 0xff;
+    return gAdapters ? Adapters::SetCallback(gSelf, nullptr, cb, data) : gSelf->SetCallback(cb, data);
+}
+uint32_t SideSetUnidentified10(uint32_t value)
+{
+    if (gOriginal) return gCtx->Original<U1>(kSetUnidentified10)(gSelf, value) & 0xff;
+    return gAdapters ? Adapters::SetUnidentified10(gSelf, nullptr, value) : gSelf->SetUnidentified10(value);
+}
+uint32_t SideSetPeriod(uint32_t period)
+{
+    if (gOriginal) return gCtx->Original<U1>(kSetPeriod)(gSelf, period) & 0xff;
+    return gAdapters ? Adapters::SetPeriod(gSelf, nullptr, period) : gSelf->SetPeriod(period);
+}
+uint32_t SideSetUseService(bool use)
+{
+    if (gOriginal) return gCtx->Original<U1>(kSetUseService)(gSelf, use) & 0xff;
+    return gAdapters ? Adapters::SetUseService(gSelf, nullptr, use) : gSelf->SetUseService(use);
+}
+// A slot through the timer's own table (the game's on the original side, ours on ours): the folded getters (2, 4, 8,
+// 12) and slot 10 are reached only this way.
+template <class R, class... A> R TableCall(Self *t, unsigned slot, A... a)
+{
+    void *const *table = *reinterpret_cast<void *const *const *>(t);
+    return reinterpret_cast<R(__thiscall *)(Self *, A...)>(table[slot])(t, a...);
+}
+// The timer's table word: the game's on the original side, ours on ours.
+uint32_t TableOk(const Self *t)
+{
+    const vtpair::Side side = gOriginal ? vtpair::Side::Original : vtpair::Side::Ours;
+    return vtpair::IsTableOf(vtpair::WordAt(t), side, Self::kVTable);
 }
 void SideOnTimer(void *timer)
 {
@@ -216,8 +250,10 @@ void __cdecl UserCallback(void *data)
     if ((d & 3) == 2) drawfx::Note("start in callback", SideStartOnce(7, nullptr));
 }
 
-// A buffer shaped as a timer whose callback is set but that is not in the live set: OnTimer must drop it.
-Self gStranger;
+// A buffer shaped as a timer whose callback is set but that is not in the live set: OnTimer must drop it (raw
+// storage: never constructed, so never in the set).
+alignas(Self) unsigned char gStrangerBytes[sizeof(Self)];
+Self &gStranger = *reinterpret_cast<Self *>(gStrangerBytes);
 
 } // namespace
 
@@ -242,7 +278,7 @@ DIFF_TEST(RZCallbackTimer_All, 0x9ccf32)
         };
         std::vector<Op> ops;
         const int n = 1 + int(rng() % 16);
-        for (int i = 0; i < n; ++i) ops.push_back({int(rng() % 11), rng(), rng(), rng()});
+        for (int i = 0; i < n; ++i) ops.push_back({int(rng() % 12), rng(), rng(), rng()});
         const uint32_t ending = rng() % 3;
         auto side = [&](bool original) {
             difftest::FreeRecorder *rec = nullptr;
@@ -252,7 +288,8 @@ DIFF_TEST(RZCallbackTimer_All, 0x9ccf32)
                 [&] {
                     ResetFakes(script);
                     gOriginal = original;
-                    std::memset(&gStranger, 0, sizeof gStranger);
+                    gAdapters = seed % 2 != 0;
+                    std::memset(gStrangerBytes, 0, sizeof gStrangerBytes);
                     gStranger.mCallback = &UserCallback;
                     gStranger.mData = reinterpret_cast<void *>(uintptr_t(0x50));
                     drawfx::AddRange(&gStranger, sizeof gStranger, kTagStranger);
@@ -266,29 +303,28 @@ DIFF_TEST(RZCallbackTimer_All, 0x9ccf32)
                     }
                 },
                 [&] {
+                    drawfx::Note("table", TableOk(self));
                     NoteTimer(self);
-                    void *holders[] = {nullptr, &gHolderA, &gHolderB};
+                    drawfx::Fake *holders[] = {nullptr, &gHolderA, &gHolderB};
                     for (const Op &op : ops) {
                         uint32_t r = 0;
-                        void *holder = holders[op.b % 3];
+                        drawfx::Fake *holder = holders[op.b % 3];
                         const uint32_t time = std::array<uint32_t, 4>{0, 1, 250, op.c}[op.a % 4];
                         switch (op.kind) {
                         case 0: { // set or clear the callback
                             Self::Callback cb = op.a % 4 ? &UserCallback : nullptr;
                             void *data = reinterpret_cast<void *>(uintptr_t(op.c & 0xff));
-                            r = original ? gCtx->Original<U2>(kSetCallback)(self, uint32_t(uintptr_t(cb)), uint32_t(uintptr_t(data))) & 0xff
-                                         : self->SetCallback(cb, data);
+                            r = SideSetCallback(cb, data);
                             break;
                         }
-                        case 1: r = original ? gCtx->Original<U1>(kSetField10)(self, time) & 0xff : self->SetField10(time); break;
-                        case 2: r = original ? gCtx->Original<U1>(kSetPeriod)(self, time) & 0xff : self->SetPeriod(time); break;
+                        case 1: r = SideSetUnidentified10(time); break;
+                        case 2: r = SideSetPeriod(time); break;
                         case 3: r = SideStartRepeating(time, holder); break;
                         case 4: r = SideStartOnce(time, holder); break;
                         case 5: r = SideStop(); break;
                         case 6: { // switch the service use; the framework's answer may change first
                             if (op.c % 2) gFramework.value[0] = op.c % 4 == 1;
-                            r = original ? gCtx->Original<U1>(kSetUseService)(self, op.a % 2) & 0xff
-                                         : self->SetUseService(op.a % 2 != 0);
+                            r = SideSetUseService(op.a % 2 != 0);
                             break;
                         }
                         case 7:
@@ -299,6 +335,20 @@ DIFF_TEST(RZCallbackTimer_All, 0x9ccf32)
                                 SideOnTimer(self);
                             break;
                         case 9: SideOnTimer(&gStranger); break;
+                        case 10: { // the table-only slots: the getters, or slot 10 (the callback again)
+                            if (op.a % 3 == 0) {
+                                Self::Callback cb = op.c % 4 ? &UserCallback : nullptr;
+                                void *data = reinterpret_cast<void *>(uintptr_t(op.b & 0xff));
+                                r = TableCall<uint32_t>(self, 10, cb, data) & 0xff;
+                                break;
+                            }
+                            uint32_t field = 0x5a5a5a5a, period = 0x5a5a5a5a;
+                            r = (TableCall<uint32_t>(self, 2, &field) & 0xff)
+                                | (TableCall<uint32_t>(self, 4, &period) & 0xff) << 8
+                                | (TableCall<uint32_t>(self, 8) & 0xff) << 16;
+                            drawfx::Note("got", {field, period, Word(TableCall<void *>(self, 12))});
+                            break;
+                        }
                         default: // a holder's references, as the code under test left them
                             r = uint32_t(gHolderA.refs * 7 + gHolderB.refs);
                             break;
@@ -308,14 +358,26 @@ DIFF_TEST(RZCallbackTimer_All, 0x9ccf32)
                     }
                     difftest::FreeRecorder recorder;
                     if (ending == 0) {
-                        if (original) gCtx->Original<U0>(kDtor)(self); else self->Destruct();
+                        if (original)
+                            gCtx->Original<U0>(kDtor)(self);
+                        else if (gAdapters)
+                            reinterpret_cast<void(__thiscall *)(void *)>(
+                                reinterpret_cast<void *>(&cRZCallbackTimer_Destructor))(self);
+                        else
+                            self->Self::~Self();
                     } else if (original) {
                         gCtx->Original<U1>(kDeleting)(self, ending - 1);
+                    } else if (gAdapters || ending == 1) {
+                        Adapters::DeletingDestructor(self, nullptr, ending - 1);
                     } else {
-                        self->DeletingDestructor(ending - 1);
+                        delete self; // our table's deleting destructor
                     }
                     recorder.Stop();
                     freed = recorder.Freed(self);
+                    if (!freed) {
+                        drawfx::Note("table after", TableOk(self));
+                        NoteTimer(self); // the members the destructor clears
+                    }
                     drawfx::Note("end", {freed ? 1u : 0u, uint32_t(Live().size())});
                     drawfx::Note("refs", {uint32_t(gServiceA.refs), uint32_t(gServiceB.refs), uint32_t(gDefault.refs),
                                           uint32_t(gHolderA.refs), uint32_t(gHolderB.refs), uint32_t(gSource.refs)});

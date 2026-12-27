@@ -9,6 +9,7 @@
 //
 // Standalone shape (lane FI): every class test runs three routes (Routes / Call below): the original, our vtable, the adapters.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "ts/cTSFamilyHistory.h"
@@ -234,25 +235,27 @@ void ResetStream(uint32_t seed, uint32_t version, bool reading)
 // ---- entries ----
 cRZString MakeText(const std::string &s)
 {
-    return cRZString{GameAddress<void>(cRZString::kVTable), s, 0};
+    cRZString r;
+    r.mString = s;
+    return r;
 }
 
 void RandomEntry(FamilyHistoryEntry &e, std::mt19937 &rng, unsigned maxTexts)
 {
     for (auto &w : e.words) w = int16_t(Pick(rng));
-    e.value10 = int32_t(Pick(rng));
-    e.value14 = int32_t(Pick(rng));
-    e.word18 = int16_t(Pick(rng));
-    e.word1A = int16_t(Pick(rng));
-    for (auto &v : e.values1C) v = int32_t(Pick(rng));
-    e.value34 = int32_t(Pick(rng));
-    e.value38 = int32_t(Pick(rng));
-    e.word3C = int16_t(Pick(rng));
-    e.word3E = int16_t(Pick(rng));
-    e.flag40 = uint8_t(rng() & 1);
-    e.flag41 = uint8_t(rng() & 1);
-    e.flag42 = uint8_t(rng() & 1);
-    e.word50 = int16_t(Pick(rng));
+    e.objectsValue = int32_t(Pick(rng));
+    e.architectureValue = int32_t(Pick(rng));
+    e.houseSquareFeet = int16_t(Pick(rng));
+    e.houseSize = int16_t(Pick(rng));
+    for (auto &v : e.budgetValues) v = int32_t(Pick(rng));
+    e.archSpend = int32_t(Pick(rng));
+    e.funds = int32_t(Pick(rng));
+    e.maxAspirationScore = int16_t(Pick(rng));
+    e.minAspirationScore = int16_t(Pick(rng));
+    e.agingTurnedOn = uint8_t(rng() & 1);
+    e.freeWillTurnedOn = uint8_t(rng() & 1);
+    e.onCommunityLot = uint8_t(rng() & 1);
+    e.friendCount = int16_t(Pick(rng));
     const unsigned texts = maxTexts ? rng() % (maxTexts + 1) : 0;
     for (unsigned i = 0; i < texts; ++i) {
         e.texts.push_back(FamilyHistoryText(MakeText(RandomText(rng))));
@@ -264,15 +267,15 @@ void RandomEntry(FamilyHistoryEntry &e, std::mt19937 &rng, unsigned maxTexts)
 void Capture(Blob &b, const FamilyHistoryEntry &e)
 {
     for (auto w : e.words) b.push_back(uint16_t(w));
-    b.insert(b.end(), {uint32_t(e.value10), uint32_t(e.value14), uint16_t(e.word18), uint16_t(e.word1A)});
-    for (auto v : e.values1C) b.push_back(uint32_t(v));
-    b.insert(b.end(), {uint32_t(e.value34), uint32_t(e.value38), uint16_t(e.word3C), uint16_t(e.word3E)});
+    b.insert(b.end(), {uint32_t(e.objectsValue), uint32_t(e.architectureValue), uint16_t(e.houseSquareFeet), uint16_t(e.houseSize)});
+    for (auto v : e.budgetValues) b.push_back(uint32_t(v));
+    b.insert(b.end(), {uint32_t(e.archSpend), uint32_t(e.funds), uint16_t(e.maxAspirationScore), uint16_t(e.minAspirationScore)});
     uint8_t flags[3];
-    std::memcpy(flags, &e.flag40, 3); // raw bytes: the original stores 0/1
-    b.insert(b.end(), {flags[0], flags[1], flags[2], uint16_t(e.word50)});
+    std::memcpy(flags, &e.agingTurnedOn, 3); // raw bytes: the original stores 0/1
+    b.insert(b.end(), {flags[0], flags[1], flags[2], uint16_t(e.friendCount)});
     b.insert(b.end(), {uint32_t(e.texts.size()), uint32_t(e.texts.capacity())});
     for (const auto &t : e.texts) {
-        b.push_back(t.value.mVTable == GameAddress<void>(cRZString::kVTable) ? 1u : 0u);
+        b.push_back(vtpair::IsTable(t.value.mVTable, cRZString::kVTable) ? 1u : 0u);
         b.push_back(t.value.mRefCount);
         b.push_back(TextCode(t.value.mString));
     }
@@ -466,7 +469,8 @@ DIFF_TEST(FamilyHistory_EntryRead, 0x49f650)
                 ResetStream(seed, version, true);
                 gStream.headerReads = 3;
                 gEv.clear();
-                const uint8_t r = side == 0 ? ctx.Original<ReadFn>(0x49f650)(&e, &gStream) : e.Read(&gStream);
+                const uint8_t r = side == 0 ? ctx.Original<ReadFn>(0x49f650)(&e, &gStream)
+                                            : e.Read(reinterpret_cast<ifaces::cIGZIStream *>(&gStream));
                 blobs[side] = gEv;
                 blobs[side].push_back(r);
                 Capture(blobs[side], e);
@@ -506,13 +510,14 @@ DIFF_TEST(FamilyHistory_EntryWrite, 0x4a0f50)
             FamilyHistoryEntry e;
             RandomEntry(e, rng, 4);
             // Flags with stored values other than 0/1 (written as != 0).
-            if (seed % 4 == 0) std::memset(&e.flag40, int(seed % 251 + 2), 3);
+            if (seed % 4 == 0) std::memset(&e.agingTurnedOn, int(seed % 251 + 2), 3);
             ResetStream(seed, 0, false);
             gEv.clear();
-            const uint8_t r = side == 0 ? ctx.Original<ReadFn>(0x4a0f50)(&e, &gStream) : e.Write(&gStream);
+            const uint8_t r = side == 0 ? ctx.Original<ReadFn>(0x4a0f50)(&e, &gStream)
+                                        : e.Write(reinterpret_cast<ifaces::cIGZOStream *>(&gStream));
             blobs[side] = gEv;
             blobs[side].push_back(r);
-            if (seed % 4 == 0) std::memset(&e.flag40, 0, 3);
+            if (seed % 4 == 0) std::memset(&e.agingTurnedOn, 0, 3);
             Capture(blobs[side], e);
         }
         Same(ctx, blobs[0], blobs[1], "EntryWrite", seed);
@@ -791,9 +796,9 @@ DIFF_TEST(FamilyHistory_WriteText, 0x49d9c0)
                 const unsigned texts = rng() % (longTexts ? 8 : 4);
                 for (unsigned i = 0; i < texts; ++i) e.texts.push_back(FamilyHistoryText(MakeText(DumpText(rng, longTexts))));
                 // Raw flag bytes (printed unsigned: the original zero-extends them).
-                if (rng() % 3 == 0) std::memset(&e.flag40, int(rng() % 256), 1);
-                if (rng() % 3 == 0) std::memset(&e.flag41, int(rng() % 256), 1);
-                if (rng() % 3 == 0) std::memset(&e.flag42, int(rng() % 256), 1);
+                if (rng() % 3 == 0) std::memset(&e.agingTurnedOn, int(rng() % 256), 1);
+                if (rng() % 3 == 0) std::memset(&e.freeWillTurnedOn, int(rng() % 256), 1);
+                if (rng() % 3 == 0) std::memset(&e.onCommunityLot, int(rng() % 256), 1);
             }
             const std::string pathText = "C:\\history\\" + std::to_string(seed) + ".txt";
             PathString path{gPathVT, pathText.c_str()};

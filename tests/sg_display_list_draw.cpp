@@ -4,8 +4,8 @@
 // 0xa9e5b0, DrawPass (slot 24 0xaa0920) and DrawViewer (slot 23 0xa9fb40).
 //
 // The world (tests/sg_display_list_world.h) plus: a viewer on a hand-made vtable (its slots reach 122, past the svcfx
-// fakes' 80) that logs every call; nodes on another (slot 83 the draw, slot 96 the light records' SetWord78); the frame
-// cache a real cFrameCache layout with the game's vtable (the objects are the game's) whose holder (a fake) answers the
+// fakes' 80) that logs every call; nodes on another (slot 83 the draw, slot 96 the light records' SetListIndex); the frame
+// cache a real cFrameCache (the original's side writes the game's table over ours) whose holder (a fake) answers the
 // query; the material manager, shaders, geometries, the format object and the strategies as svcfx fakes. The item log
 // (0xaa1640, ours: tests/sg_display_list_log.cpp) runs for real: the log fake records slots 7, 8, 9, 12 and 14 (texts
 // by their characters), the material manager is also GetCachedQueriedObject's (cell 0x10f8fcc; GetInfo 33 a name),
@@ -24,6 +24,7 @@
 
 #include "gz/cIGZString.h"
 #include "sg/cFrameCache.h"
+#include "vt_pairs.h"
 
 #include <limits>
 #include <type_traits>
@@ -102,7 +103,7 @@ uint32_t StrategyRender(svcfx::Obj *, uint32_t *args)
 }
 
 // The holder's query (slot 0): the frame cache, counted.
-cFrameCache gCache;
+cFrameCache &gCache = *new cFrameCache; // never destroyed (its lists hold fakes between tests)
 uint32_t HolderQuery(svcfx::Obj *, uint32_t *args)
 {
     svcfx::Ev(args[0]);
@@ -191,7 +192,7 @@ void DrawWorld(std::mt19937 &gen)
 // ---- the viewer and the nodes (hand-made vtables) -------------------------------------------------------------------
 struct FakeViewer {
     void **vt;
-    uint32_t renderType, layer[2], byte87, textureMode, textureCount, textureRef94, handleTexture, color, depth;
+    uint32_t renderType, layer[2], byte87, textureMode, textureCount, textureDepthSurface, handleTexture, color, depth;
     uint32_t width, height;
     float scale;
     uint32_t box[6];
@@ -229,7 +230,7 @@ uint32_t __fastcall ViewerTexture(FakeViewer *self, void *, int32_t index)
     svcfx::Ev(static_cast<uint32_t>(index));
     return index == 1 ? svcfx::P(&svcfx::F(kTexture)) : 0x7e700000u + static_cast<uint32_t>(index) * 16;
 }
-uint32_t __fastcall ViewerTextureRef94(FakeViewer *self, void *) { return ViewerEv(self, 107), self->textureRef94; }
+uint32_t __fastcall ViewerTextureDepthSurface(FakeViewer *self, void *) { return ViewerEv(self, 107), self->textureDepthSurface; }
 uint32_t __fastcall ViewerHandleTexture(FakeViewer *self, void *) { return ViewerEv(self, 109), self->handleTexture; }
 uint32_t *__fastcall ViewerTargetSize(FakeViewer *self, void *, uint32_t *out)
 {
@@ -272,7 +273,7 @@ uint32_t __fastcall NodeDetail(FakeNode *self, void *)
     svcfx::Ev(NodeIndex(self));
     return static_cast<uint32_t>(self->word78) * 3;
 }
-void __fastcall NodeSetWord78(FakeNode *self, void *, int32_t value)
+void __fastcall NodeSetListIndex(FakeNode *self, void *, int32_t value)
 {
     svcfx::Ev(evNode + 96);
     svcfx::Ev(NodeIndex(self));
@@ -288,7 +289,7 @@ void FillVTables()
     gViewerVTable[87] = reinterpret_cast<void *>(&ViewerByte87);
     gViewerVTable[105] = reinterpret_cast<void *>(&ViewerTextureCount);
     gViewerVTable[106] = reinterpret_cast<void *>(&ViewerTexture);
-    gViewerVTable[107] = reinterpret_cast<void *>(&ViewerTextureRef94);
+    gViewerVTable[107] = reinterpret_cast<void *>(&ViewerTextureDepthSurface);
     gViewerVTable[109] = reinterpret_cast<void *>(&ViewerHandleTexture);
     gViewerVTable[110] = reinterpret_cast<void *>(&ViewerTargetSize);
     gViewerVTable[111] = reinterpret_cast<void *>(&ViewerColor);
@@ -299,7 +300,7 @@ void FillVTables()
     gViewerVTable[122] = reinterpret_cast<void *>(&ViewerTextureMode);
     gNodeVTable[83] = reinterpret_cast<void *>(&NodeDraw);
     gNodeVTable[88] = reinterpret_cast<void *>(&NodeDetail);
-    gNodeVTable[96] = reinterpret_cast<void *>(&NodeSetWord78);
+    gNodeVTable[96] = reinterpret_cast<void *>(&NodeSetListIndex);
 }
 
 // A viewport fraction for `dimension`: plain ones, ties (an odd number of halves when the dimension is a power of two),
@@ -330,7 +331,7 @@ void DrawViewerData(std::mt19937 &gen, FakeViewer &v)
     v.byte87 = gen() % 256;
     v.textureMode = gen() % 5;
     v.textureCount = gen() % 4 == 0 ? gen() % 10 : gen() % 5; // past four: the original's overrun
-    v.textureRef94 = 0x7e940000u + gen() % 16;
+    v.textureDepthSurface = 0x7e940000u + gen() % 16;
     v.handleTexture = 0x7eb00000u + gen() % 16;
     v.color = gen() % 3 ? 0x7ec00000u + gen() % 16 : 0;
     v.depth = gen() % 3 ? 0x7ed00000u + gen() % 16 : 0;
@@ -343,10 +344,21 @@ void DrawViewerData(std::mt19937 &gen, FakeViewer &v)
 
 // ---- the frame cache --------------------------------------------------------------------------------------------------
 
-// The cache with its lists filled: blob word 0 marks the test's blobs (never 0), held objects are fakes.
-void FillCache(std::mt19937 &gen, cFrameCache &cache)
+// Our table (the word our constructor stores).
+void **OurCacheTable()
 {
-    cache.mVTable = shape::GameVTable(cFrameCache::kVTable);
+    static void **const table = [] {
+        cFrameCache probe;
+        return shape::VTableAt(&probe, 0);
+    }();
+    return table;
+}
+
+// The cache with its lists filled: blob word 0 marks the test's blobs (never 0), held objects are fakes. Its table is
+// the side's (the game's on the original's side).
+void FillCache(std::mt19937 &gen, cFrameCache &cache, int side)
+{
+    shape::VTableAt(&cache, 0) = side == 0 ? shape::GameVTable(cFrameCache::kVTable) : OurCacheTable();
     cache.mRefCount = 5 + gen() % 3;
     cache.mFrame = gen() % 6;
     cache.mFlips = gen() % 9;
@@ -373,9 +385,12 @@ void FillCache(std::mt19937 &gen, cFrameCache &cache)
     cache.mHeldLastCount = static_cast<uint32_t>(gen() % (cache.mHeldLast.size() + 1));
 }
 
-void CaptureCache(Blob &o, const cFrameCache &cache)
+void CaptureCache(Blob &o, const cFrameCache &cache, int side)
 {
-    o.push_back(cache.mVTable == shape::GameVTable(cFrameCache::kVTable) ? 1u : svcfx::P(cache.mVTable));
+    const void *const table = shape::VTableAt(const_cast<cFrameCache *>(&cache), 0);
+    o.push_back(vtpair::IsTableOf(table, side ? vtpair::Side::Ours : vtpair::Side::Original, cFrameCache::kVTable)
+                    ? 1u
+                    : svcfx::P(table));
     o.push_back(cache.mRefCount);
     o.push_back(cache.mFrame);
     o.push_back(cache.mFlips);
@@ -425,10 +440,10 @@ void CaptureDraw(Blob &o)
     std::vector<DrawItem> items;
     std::vector<LightRecord> records;
     items.swap(self->mItems);
-    records.swap(self->mRecords58);
+    records.swap(self->mLightRecords);
     Capture(o);
     items.swap(self->mItems);
-    records.swap(self->mRecords58);
+    records.swap(self->mLightRecords);
     VectorShape(o, self->mItems);
     for (const DrawItem &item : self->mItems) {
         uint32_t words[sizeof(DrawItem) / 4];
@@ -437,8 +452,8 @@ void CaptureDraw(Blob &o)
         words[offsetof(DrawItem, mRecord) / 4] = NormPassPointer(words[offsetof(DrawItem, mRecord) / 4]);
         o.insert(o.end(), std::begin(words), std::end(words));
     }
-    VectorShape(o, self->mRecords58);
-    for (const LightRecord &record : self->mRecords58) {
+    VectorShape(o, self->mLightRecords);
+    for (const LightRecord &record : self->mLightRecords) {
         o.push_back(svcfx::P(record.mLight));
         o.push_back(svcfx::P(record.mNode) -
                     svcfx::P(gNodes));
@@ -455,22 +470,23 @@ void DrawObject(std::mt19937 &gen, int side, uint32_t passes)
     if (gen() % 3) Slot<int32_t(__thiscall *)(void *, uint32_t)>(18)(gObject, gen() % 12);
     cDisplayList *const self = Self();
     self->mMaterialManager = reinterpret_cast<nGZSceneGraph::cIMaterialManager *>(&svcfx::F(kMaterials));
-    self->mScreenRect.p = reinterpret_cast<nGZSceneGraph::cIGeometryRender *>(&svcfx::F(kGeometry0 + gen() % 3));
-    self->mStrategy.p = reinterpret_cast<nGZSceneGraph::cIDisplayListRenderStrategy *>(&svcfx::F(kStrategy));
+    self->mScreenRect.Adopt(reinterpret_cast<nGZSceneGraph::cIGeometryRender *>(&svcfx::F(kGeometry0 + gen() % 3)));
+    self->mStrategy.Adopt(reinterpret_cast<nGZSceneGraph::cIDisplayListRenderStrategy *>(&svcfx::F(kStrategy)));
     using Array = nGZGraphic4::cIDynamicVertexArray;
-    self->mVertices1.p = static_cast<Array *>(World::Array(0));
-    self->mVertices2.p = static_cast<Array *>(World::Array(1));
-    self->mIndices1.p = static_cast<Array *>(World::Array(2));
-    self->mIndices2.p = static_cast<Array *>(World::Array(3));
+    self->mVertices1.Adopt(static_cast<Array *>(World::Array(0)));
+    self->mVertices2.Adopt(static_cast<Array *>(World::Array(1)));
+    self->mIndices1.Adopt(static_cast<Array *>(World::Array(2)));
+    self->mIndices2.Adopt(static_cast<Array *>(World::Array(3)));
     self->mFrame = gen() % 8;
     self->mTime = Real(gen, 100.0f);
     for (uint32_t &w : self->mStats) w = gen() % 1000;
-    for (uint32_t &w : self->mWords84) w = gen();
-    self->mCount54 = gen();
-    self->mCount64 = gen();
-    self->mCount74 = gen();
-    self->mWordA0 = gen();
-    self->mWordE4 = gen();
+    for (uint32_t *w : {&self->mCurrentAmbientCount, &self->mLightEntryIndex, &self->mNodeIndex, &self->mBoneFrameCount})
+        *w = gen();
+    self->mLightCount = gen();
+    self->mCurrentLightCount = gen();
+    self->mAmbientCount = gen();
+    self->mLightBytesUsed = gen();
+    self->mNodeFirstSorted = gen();
 }
 
 // The test's own sorted items (word 0 tagged), the sorted count at most their number.
@@ -486,7 +502,7 @@ void SeedItems(std::mt19937 &gen)
     const uint32_t n = gen() % 6;
     for (uint32_t i = 0; i < n; ++i) {
         DrawItem item{};
-        item.mWord00 = 0xa0a00000u | i;
+        item.mMaterialName = reinterpret_cast<const char *>(uintptr_t(0xa0a00000u | i));
         item.mMaterial = &svcfx::F(kShader0 + gen() % kShaders);
         item.mSortKey = static_cast<int32_t>(gen() % 4);
         item.mGeometry = &svcfx::F(kGeometry0 + gen() % kGeometries);
@@ -504,11 +520,14 @@ void SeedItems(std::mt19937 &gen)
 void FreeDraw()
 {
     cDisplayList *const self = Self();
-    self->mLog.p = nullptr;
-    self->mStrategy.p = nullptr;
-    self->mScreenRect.p = nullptr;
-    self->mVertices1.p = self->mVertices2.p = self->mIndices1.p = self->mIndices2.p = nullptr;
-    Free(self->mRecords58);
+    self->mLog.Adopt(nullptr);
+    self->mStrategy.Adopt(nullptr);
+    self->mScreenRect.Adopt(nullptr);
+    self->mVertices1.Adopt(nullptr);
+    self->mVertices2.Adopt(nullptr);
+    self->mIndices1.Adopt(nullptr);
+    self->mIndices2.Adopt(nullptr);
+    Free(self->mLightRecords);
     FreeAll();
 }
 
@@ -609,7 +628,7 @@ DIFF_TEST(sg_display_list_pass_helpers, 0xaa2540)
                     self->mPassStack.back()->mEntryCountA = gen();
                     self->mPassStack.back()->mEntryCountB = gen();
                     self->mPassStack.back()->mNodeCount = gen();
-                    self->mCount54 = gen();
+                    self->mLightCount = gen();
                     self->mSortedCount = gen();
                     o.push_back(0x5e7);
                     if (side == 0) reinterpret_cast<SetupFn>(GameAddress<void>(0xaa2540))(gObject);
@@ -692,7 +711,7 @@ DIFF_TEST(sg_frame_cache, 0xaa2e10)
             ctx.Mark(side ? "ours" : "original");
             void *const memory = ::operator new(sizeof(cFrameCache));
             cFrameCache *const cache = new (memory) cFrameCache{};
-            FillCache(gen, *cache);
+            FillCache(gen, *cache, side);
             Blob &o = outcome[side];
             const unsigned flips = gen() % 4;
             for (unsigned i = 0; i < flips; ++i) {
@@ -700,7 +719,7 @@ DIFF_TEST(sg_frame_cache, 0xaa2e10)
                 const uint32_t frame = gen();
                 if (side == 0) reinterpret_cast<FlipFn>(GameAddress<void>(0xaa2e10))(cache, slots, frame);
                 else cache->Flip(slots, frame);
-                CaptureCache(o, *cache);
+                CaptureCache(o, *cache, side);
                 // New objects held this frame, as a renderer would add them.
                 if (gen() % 2 && cache->mHeldCount < cache->mHeld.size())
                     cache->mHeld[cache->mHeldCount++] = {reinterpret_cast<cIGZUnknown *>(&svcfx::F(16 + gen() % 8)), gen()};
@@ -709,12 +728,12 @@ DIFF_TEST(sg_frame_cache, 0xaa2e10)
             bool freed = false;
             if (end == 0) {
                 if (side == 0) reinterpret_cast<DestructFn>(GameAddress<void>(0xa9e3f0))(cache);
-                else cache->Destruct();
+                else cache->cFrameCache::~cFrameCache();
             } else {
                 const uint32_t flags = end - 1;
                 difftest::FreeRecorder frees;
                 void *const result = side == 0 ? reinterpret_cast<DeletingFn>(GameAddress<void>(0xa9e5b0))(cache, flags)
-                                               : cache->DeletingDestructor(flags);
+                                               : nGZSceneGraph::cFrameCacheAdapters::DeletingDestructor(cache, nullptr, flags);
                 frees.Stop();
                 o.push_back(result == cache);
                 // Whether the object's block went back to the heap (the vectors' blocks are compared by the releases).
@@ -722,7 +741,7 @@ DIFF_TEST(sg_frame_cache, 0xaa2e10)
                 freed = frees.Freed(memory);
             }
             if (!freed) {
-                CaptureCache(o, *cache);
+                CaptureCache(o, *cache, side);
                 FreeCache(*cache);
                 ::operator delete(memory);
             }
@@ -757,11 +776,11 @@ DIFF_TEST(sg_display_list_draw, 0xa9fb40)
             for (FakeNode &node : gNodes) node = {gNodeVTable, static_cast<int32_t>(gen() % 7)};
             const uint32_t passes = 1 + gen() % 3;
             DrawObject(gen, side, passes);
-            FillCache(gen, gCache);
+            FillCache(gen, gCache, side);
             cDisplayList *const self = Self();
             self->mBuffersReady = gen() % 5 != 0;
             self->mSwitches[1] = gen() % 4 != 0;
-            self->mLog.p = gen() % 3 == 0 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr;
+            self->mLog.Adopt(gen() % 3 == 0 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr);
             SeedItems(gen);
             ctx.Mark(side ? "ours" : "original");
             Blob &o = outcome[side];
@@ -835,15 +854,15 @@ DIFF_TEST(sg_display_list_draw, 0xa9fb40)
                         LightRecord record{};
                         record.mLight = reinterpret_cast<nGZSceneGraph::cILight *>(static_cast<uintptr_t>(gen()));
                         record.mNode = reinterpret_cast<nGZSceneGraph::cILightRefNode *>(&gNodes[gen() % 4]);
-                        self->mRecords58.push_back(record);
+                        self->mLightRecords.push_back(record);
                     }
-                    self->mCount54 = static_cast<uint32_t>(gen() % (self->mRecords58.size() + 1));
+                    self->mLightCount = static_cast<uint32_t>(gen() % (self->mLightRecords.size() + 1));
                     break;
                 }
                 case 6:
                 case 7:
                     if (stacked) {
-                        if (self->mLog.p)
+                        if (self->mLog.Get())
                             for (Pass &p : self->mPasses)
                                 if (!p.mViewerRecord.mNode)
                                     p.mViewerRecord.mNode =
@@ -857,12 +876,12 @@ DIFF_TEST(sg_display_list_draw, 0xa9fb40)
                 case 8:
                     self->mBuffersReady = gen() % 5 != 0;
                     self->mSwitches[1] = gen() % 4 != 0;
-                    self->mLog.p = gen() % 3 == 0 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr;
+                    self->mLog.Adopt(gen() % 3 == 0 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr);
                     break;
                 default: self->mFrame += gen() % 3; break;
                 }
                 CaptureDraw(o);
-                CaptureCache(o, gCache);
+                CaptureCache(o, gCache, side);
             }
             o.insert(o.end(), svcfx::gEv.begin(), svcfx::gEv.end());
             FreeDraw();

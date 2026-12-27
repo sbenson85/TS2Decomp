@@ -1,5 +1,6 @@
 // nGZSceneGraph::cFindBonesTraversal (lane QR). Layout and the hook decision: src/sg/cFindBonesTraversal.h.
 #include "sg/cFindBonesTraversal.h"
+#include <bit>
 
 namespace nGZSceneGraph {
 
@@ -28,12 +29,12 @@ uint32_t cFindBonesTraversal::Visit(cICompositionTreeNode *node)
 {
     const cChildRange range = node->GetChildren();
     cICompositionTreeNode *child = range.mCurrent;
-    if (child == range.mEnd) return reinterpret_cast<uintptr_t>(child);
+    if (child == range.mEnd) return std::bit_cast<uint32_t>(child);
     do {
         if (GetFilter() < 0 || !child->TestFlag(uint32_t(GetFilter()))) Traverse(child);
         child = child->GetNextSibling();
     } while (child != range.mEnd);
-    return reinterpret_cast<uintptr_t>(child);
+    return std::bit_cast<uint32_t>(child);
 }
 
 // 0xa95ec0 (ret 4): a node with a tag (or with the flag on) is added to the list, counted (the original makes a counted

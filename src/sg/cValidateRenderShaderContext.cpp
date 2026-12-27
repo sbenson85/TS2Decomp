@@ -14,23 +14,19 @@
 namespace nGZSceneGraph {
 
 namespace {
-// cRZStd's report slot (vtable 0xda3e6c slot 2), as cShader.cpp views it.
-struct ReportView {
-    virtual void __cdecl Slot0(const char *, ...) = 0;
-    virtual void Slot1() = 0;
-    virtual void __cdecl Report(const char *group, uint32_t level, const char *format, ...) = 0;
-};
-
 constexpr const char kControllersFile[] =
     "C:\\dev\\sims2remaster\\DL\\GZFrame\\SceneDB\\GZSceneGraph\\source\\GZSceneGraphShaderControllers.cpp";
 
-ReportView *Reporter(cRZStd &raw, uint32_t line)
-{
-    return reinterpret_cast<ReportView *>(
-        raw.Construct(8, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(kControllersFile)), line));
-}
-
 constexpr const char kGroup[] = "Shader validation";
+
+// A report line in the "Shader validation" group at level 4: a cRZStd for (mode 8, kControllersFile, line), then its Report
+// through the table (as the original calls it).
+template <class... A> void Say(uint32_t line, const char *format, A... args)
+{
+    cRZStd log(8, kControllersFile, line);
+    cRZStd *const report = &log;
+    report->Report(kGroup, 4, format, args...);
+}
 
 constexpr uint32_t kNoElement = 6; // the type FindElementAny answers for an element the format lacks
 
@@ -62,17 +58,14 @@ cIGZUnknown *__cdecl cValidateRenderShaderContext::Create() { return new cValida
 
 cValidateRenderShaderContext::~cValidateRenderShaderContext() = default;
 
-bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *table, void *reportArg)
+bool cValidateRenderShaderContext::Init(nGZGraphic4::cIDeviceEnum *caps, const nGZSceneGraph::ShaderKey *shaderKey, bool hardware, bool report)
 {
-    const bool report = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(reportArg)) != 0;
-    const auto *const key = static_cast<const uint32_t *>(contextArg);
+    const uint32_t *const key = shaderKey->w;
     auto *const formats = static_cast<nGZGraphic4::cIVertexFormatsManager *>(nGZGraphic4::GetVertexFormatsManagerCached());
     nGZGraphic4::cIVertexFormat *const format = formats->GetFormat(key[2] >> 4 & 0x7f); // not counted
     cRZString name;
-    name.Construct();
     if (report) format->Describe(reinterpret_cast<cIGZString *>(&name));
     bool ok = false;
-    cRZStd raw;
     [&] {
         for (const Element &e : mElements) {
             nGZGraphic4::cVertexElement found;
@@ -80,15 +73,13 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             if (e.mode == kForbidden) {
                 if (type == kNoElement) continue;
                 if (report)
-                    Reporter(raw, 0xc5)->Report(kGroup, 4u,
-                                                "...failed -- vertex format %s has unsupported vertex format element %s:%d\n",
+                    Say(0xc5, "...failed -- vertex format %s has unsupported vertex format element %s:%d\n",
                                                 name.Data(), nGZGraphic4::VertexUsageName(e.usage), uint32_t(e.index));
                 return;
             }
             if (e.mode == kRequired && type == kNoElement) {
                 if (report)
-                    Reporter(raw, 0xbc)->Report(
-                        kGroup, 4u, "...failed -- vertex format %s does not have required vertex format element %s:%d\n",
+                    Say(0xbc, "...failed -- vertex format %s does not have required vertex format element %s:%d\n",
                         name.Data(), nGZGraphic4::VertexUsageName(e.usage), uint32_t(e.index));
                 return;
             }
@@ -98,13 +89,12 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             const bool set = ((bits & 0xf) >> i & 1) != 0;
             if (mFlags[i] == kForbidden && set) {
                 if (report)
-                    Reporter(raw, 0xdf)->Report(kGroup, 4u, "...failed -- render shader context has unsupported flag %d set\n", i);
+                    Say(0xdf, "...failed -- render shader context has unsupported flag %d set\n", i);
                 return;
             }
             if (mFlags[i] == kRequired && !set) {
                 if (report)
-                    Reporter(raw, 0xd6)->Report(kGroup, 4u,
-                                                "...failed -- render shader context does not have required flag %d set\n", i);
+                    Say(0xd6, "...failed -- render shader context does not have required flag %d set\n", i);
                 return;
             }
         }
@@ -115,7 +105,7 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             const int32_t have = int32_t(LightTotal(key, i) - LightTotal(key, i - 1));
             if (have == mLights[i]) continue;
             if (report)
-                Reporter(raw, 0xf4)->Report(kGroup, 4u, "...failed -- require %d lights of type %s, have %d\n", mLights[i],
+                Say(0xf4, "...failed -- require %d lights of type %s, have %d\n", mLights[i],
                                             LightTypeName(i), have);
             return;
         }
@@ -123,7 +113,7 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             const uint32_t have = bits >> 15 & 0x7f;
             if (uint32_t(mTransforms) != have) {
                 if (report)
-                    Reporter(raw, 0x101)->Report(kGroup, 4u, "...failed -- require %d transforms, have %d\n", mTransforms, have);
+                    Say(0x101, "...failed -- require %d transforms, have %d\n", mTransforms, have);
                 return;
             }
         }
@@ -131,7 +121,7 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             const uint32_t have = bits >> 22 & 0x3f;
             if (uint32_t(mMorphChannels) != have) {
                 if (report)
-                    Reporter(raw, 0x10d)->Report(kGroup, 4u, "...failed -- require %d morph target channels, have %d\n",
+                    Say(0x10d, "...failed -- require %d morph target channels, have %d\n",
                                                  mMorphChannels, have);
                 return;
             }
@@ -140,14 +130,13 @@ bool cValidateRenderShaderContext::Init(void *caps, void *contextArg, void *tabl
             const uint32_t have = bits >> 11 & 0xf;
             if (uint32_t(mViewerRenderType) != have) {
                 if (report)
-                    Reporter(raw, 0x119)->Report(kGroup, 4u, "...failed -- require viewer render type %d, have %d\n",
+                    Say(0x119, "...failed -- require viewer render type %d, have %d\n",
                                                  mViewerRenderType, have);
                 return;
             }
         }
-        ok = cShaderControllerT<cIValidateRenderShaderContext>::Init(caps, contextArg, table, reportArg);
+        ok = cShaderControllerT<cIValidateRenderShaderContext>::Init(caps, shaderKey, hardware, report);
     }();
-    name.Destruct();
     return ok;
 }
 

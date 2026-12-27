@@ -15,8 +15,8 @@
 //
 // Stand-ins on both sides (ours too): the products' registry key 0xcb4690 and the app's product 0xcb4950 (seeded answers, every length
 // around the subkey bound), the scenegraph walker 0xae8090 (fills the cell vector), the expression-function registry getter
-// 0xae8980 (a registry fake behind a virtual base), the renderer hand-on 0xb3bbd0, the file system getter 0x9c59d9 and
-// cRZFile::PathExists 0x1c1242 (ours too). The registry functions and CoCreateGuid are import fakes (a registry the writes
+// 0xae8980 (a registry fake behind a virtual base), the renderer hand-on 0xb3bbd0, the file system face (the cached global 0x10f51c4) and
+// cRZFile::PathExists 0x1c1242 (ours too). The file-system getter 0x9c59d9 is ours now (src/app/FileSystemService.cpp, tested by ConfigManager_FileSystem); its cache is seeded, so a call to it is a read of the cell and the old per-call event record is gone (a narrowing: the getter has no effect of its own to compare). The registry functions and CoCreateGuid are import fakes (a registry the writes
 // change). Every object the code reaches is a recording fake (tests/ts_services_fixture.h): the framework (its services:
 // the settings property set, the notifier, Init's holder, the content registry), the COM director (the four objects), the
 // effects manager, the camera controllers, the render targets, the string pool, the app's common implementation (the
@@ -30,6 +30,7 @@
 // size - 1 = 0xffffffff characters: the string throws length_error on both sides; WriteProductString of an empty text makes
 // one, as it writes the text without its terminator, so the test writes only non-empty texts).
 #include "app/ProductInfo.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
@@ -612,12 +613,6 @@ void __cdecl StandRenderer(uint32_t renderer)
     Ev(svcfx::Norm(renderer));
 }
 
-void *__cdecl StandFileSystem()
-{
-    Ev(0x9c59d9);
-    return &F(kFs);
-}
-
 // cRZFile::PathExists (0x1c1242, ours too): whether the directory exists (gWorld.exists by directory).
 uint32_t __cdecl StandExists(const cRZString *path)
 {
@@ -1006,8 +1001,7 @@ struct Scope {
     shape::StandIn appProduct{0xcb4950, &product::NewestProductExecutable, &StandAppProduct};
     shape::StandIn walk{0xae8090, &nGZSceneGraph::CollectTextureNames, &StandWalk};
     shape::StandIn exprRegistry{0xae8980, &GetMaterialParserCached, &StandExprRegistry};
-    shape::CodePatch renderer{0xb3bbd0, shape::CodeOf(&StandRenderer)};
-    shape::CodePatch fileSystem{0x9c59d9, shape::CodeOf(&StandFileSystem)};
+    shape::StandIn renderer{0xb3bbd0, &nTSSG::RegisterMaterialSettingsProperties, &StandRenderer};
     shape::StandIn exists{0x1c1242, &cRZFile::PathExists, &StandExists};
     Iat open{0xd9a028, reinterpret_cast<const void *>(&FakeOpen)};
     Iat query{0xd9a054, reinterpret_cast<const void *>(&FakeQuery)};
@@ -1023,6 +1017,7 @@ struct Scope {
         globals.SetWord(kCommonImplCell, 0);
         globals.SetWord(kCellsCache, 0);
         globals.SetWord(kContentCache, 0);
+        globals.SetWord(0x10f51c4, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&F(kFs)))); // the cached file-system face
         for (uint32_t off = 0; off < 0x14; off += 4) globals.SetWord(kStatics + off, *GameAddress<uint32_t>(kStatics + off));
         gCtx = &ctx;
         CollectOurVTables();

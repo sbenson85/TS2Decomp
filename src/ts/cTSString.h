@@ -4,6 +4,8 @@
 
 #include <cstdint>
 
+struct cGZPersistResourceKey;
+
 // cTSString: a cRZString that fills itself from the string tables when it is constructed; the object the string-token
 // expansion and the text primitives load their texts through. RVAs are 1.18.0.187; vtable 0xda5128 (34 slots: cRZString's,
 // except slot 16, which forwards to cRZString's assignment, and slot 33, the deleting destructor).
@@ -13,6 +15,7 @@
 // bullet (U+2022) replaced by a zero width space (U+200B). When the resource is missing the text stays empty.
 struct cTSString {
     static constexpr uint32_t kVTable = 0xda5128;
+    static const void *OwnVTable(); // ours: the compiler-emitted vtable stored by ConstructEmpty/Construct
     static constexpr uint32_t kStringTableType = 0x2026960b; // the resource type of every string table the game loads texts from
 
     cRZString mString;      // +0x00 vtable, the text, reference count
@@ -24,6 +27,9 @@ struct cTSString {
     uint8_t mLoaded;        // +0x30 1 once the resource was found
     int8_t mLoadFlags;      // +0x31 the flags the resource manager is asked with (sign-extended)
 
+    // The loaded text as the string interface.
+    const cIGZString *AsInterface() const { return mString.AsInterface(); }
+
     // 0x1d0fb0 (__thiscall, no arguments): an empty string with all the key fields cleared. Returns this.
     cTSString *ConstructEmpty();
     // 0x1d0df0 (__thiscall, ret 0x14): builds the loader for the key (resourceType, group, table << 16 | entry, 0) and loads it
@@ -31,6 +37,8 @@ struct cTSString {
     cTSString *Construct(uint16_t table, uint16_t entry, uint32_t group, uint8_t loadFlags, uint32_t resourceType);
     // 0x1d0e90 (__thiscall, ret 0x10): the same with flags 0.
     cTSString *Construct(uint16_t table, uint16_t entry, uint32_t group, uint32_t resourceType);
+    // 0x1d0d70 (__thiscall, ret 4): the same with the whole key given.
+    cTSString *Construct(const cGZPersistResourceKey &key);
     // 0x1d10d0 (__thiscall, no arguments, result in al): asks the resource manager for the resource of the key as a cIGZString.
     // When found, mLoaded becomes 1 and the text is copied from it (bullets replaced); when not (or when there is no resource
     // manager) the text is cleared. The resource is released either way. Returns whether it was found.
@@ -66,7 +74,7 @@ constexpr uint32_t kResourceManagerSecondId = 0x656b8efc;
 
 inline void *GetResourceManager()
 {
-    return CachedServiceGetter<kResourceManagerCacheRva, kResourceManagerFirstId, kResourceManagerSecondId>();
+    return CachedServiceGetter<ts2_rva_10f51a8, kResourceManagerFirstId, kResourceManagerSecondId>();
 }
 
 } // namespace tsstring

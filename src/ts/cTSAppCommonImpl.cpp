@@ -1,12 +1,12 @@
 // cTSAppCommonImpl in the standalone shape (lane EP): the option store. The game built these functions for speed.
 #include "ts/cTSAppCommonImpl.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZRegistry.h"
 #include "gz/cIGZFrameWork.h"
 #include "gz/cIGZString.h"
+#include "rz/PathFileOps.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/Singleton_20ddfb.h"
 #include "rz/cRZFileName.h"
 
 #include <algorithm>
@@ -19,24 +19,11 @@ namespace {
 
 constexpr uint32_t kIidCommonImpl = 0xebabd35c;
 
-// A cRZString on the stack, built and torn down by its own (hook-shaped) members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    cIGZString *Face() { return s.AsInterface(); }
-};
-
 // 0x1c2269 (__cdecl, not ours yet): whether `prefix` is a leading path of `path` (case-insensitive, '\\' and '/' alike,
 // a whole component). Only al is defined.
 bool IsPathPrefix(const char *prefix, const char *path)
 {
-    return OriginalFunction<bool(__cdecl *)(const char *, const char *), 0x1c2269>()(prefix, path);
+    return PathIsSubpath(prefix, path);
 }
 
 } // namespace
@@ -113,8 +100,8 @@ bool cTSAppCommonImpl::AddOption(uint32_t key, uint32_t alias, const char *text,
         return false;
     }
     OptionEntry entry = [&] {
-        LocalString temporary(text);
-        return OptionEntry(temporary.s, static_cast<uint32_t>(mask));
+        cRZString temporary(text);
+        return OptionEntry(temporary, static_cast<uint32_t>(mask));
     }();
     auto it = map.find(key);
     if (it != map.end()) {
@@ -156,12 +143,12 @@ bool cTSAppCommonImpl::IsNameUnused(cIGZString *name)
 {
     uint32_t length = name->Strlen();
     const char *data = name->Data();
-    LocalString path;
-    path.s.mString.assign(data, length);
-    cRZFileName::NormaliseSeparators(&path.s, '/');
+    cRZString path;
+    path.mString.assign(data, length);
+    cRZFileName::NormaliseSeparators(&path, '/');
     for (auto it = mOverrides.begin(); it != mOverrides.end(); ++it) {
-        LocalString text;
-        if (GetOptionText(it->first, text.Face(), 1, 0, -1) && IsPathPrefix(path.s.ToChar(), text.s.ToChar())) return false;
+        cRZString text;
+        if (GetOptionText(it->first, text.AsInterface(), 1, 0, -1) && IsPathPrefix(path.ToChar(), text.ToChar())) return false;
     }
     return true;
 }
@@ -169,8 +156,8 @@ bool cTSAppCommonImpl::IsNameUnused(cIGZString *name)
 // 0xca6920
 bool cTSAppCommonImpl::IsOptionNameUnused(uint32_t id)
 {
-    LocalString text;
-    if (GetOptionText(id, text.Face(), 1, 1, -1)) return IsNameUnused(text.Face());
+    cRZString text;
+    if (GetOptionText(id, text.AsInterface(), 1, 1, -1)) return IsNameUnused(text.AsInterface());
     return true;
 }
 
@@ -234,25 +221,27 @@ bool cTSAppCommonImpl::ReadOptionList(uint32_t id, void *list, uint32_t a, uint3
 
 // ---- 0xca5d20 ----
 
-// The registry service (0x25076b9e, interface 0xa237613c) gets two handlers: OnResourceFactoryEntry (0xca5db0) for the
-// table named by the game word 0x1085efc ("CN_PRF") and OnPathRegistryEntry (0xca5170) for 0x1085ef8 ("CN_PDBS"), the
-// second only when the first registration succeeds.
+// The registry service (0x25076b9e, interface 0xa237613c) gets two handlers: OnResourceFactoryEntry (0xca5db0) for
+// "CN_PRF" (game .data pointer 0x1085efc -> .rdata 0xeca924) and OnPathRegistryEntry (0xca5170) for "CN_PDBS"
+// (0x1085ef8 -> .rdata 0xeca91c), the second only when the first registration succeeds.
 void cTSAppCommonImpl::RegisterRegistryHandlers()
 {
-    constexpr uint32_t kWordA = 0x1085efc;
-    constexpr uint32_t kWordB = 0x1085ef8;
-    void *service = nullptr;
-    auto *framework = reinterpret_cast<cIGZFrameWork *>(RZGetGlobal10C9378());
-    if (framework) framework->GetSystemService(0x25076b9e, 0xa237613c, &service);
-    using Register = uint32_t(__thiscall *)(void *, uint32_t, void *, void *);
-    void *const factories = reinterpret_cast<void *>(&cTSAppCommonImplAdapters::OnResourceFactoryEntry);
-    void *const segments = reinterpret_cast<void *>(&cTSAppCommonImplAdapters::OnPathRegistryEntry);
+    void *rawService = nullptr;
+    cIGZFrameWork *framework = RZFramework();
+    if (framework) {
+        framework->GetSystemService(cGZRegistry::kServiceId, cIGZRegistry::kIid, &rawService);
+    }
+    auto *service = static_cast<cIGZRegistry *>(rawService);
+    auto const factories =
+        reinterpret_cast<cIGZRegistry::EnumerateCallback>(&cTSAppCommonImplAdapters::OnResourceFactoryEntry);
+    auto const segments =
+        reinterpret_cast<cIGZRegistry::EnumerateCallback>(&cTSAppCommonImplAdapters::OnPathRegistryEntry);
     // No null test on the service: the original faults when it is missing.
-    if (VirtualCall<Register, 7>(service, *GameAddress<uint32_t>(kWordA), factories, this) & 0xff) {
-        VirtualCall<Register, 7>(service, *GameAddress<uint32_t>(kWordB), segments, this);
+    if (service->Enumerate("CN_PRF", factories, this)) {
+        service->Enumerate("CN_PDBS", segments, this);
     }
     // The holder's destructor (0x99e700): Release through slot 2, no handler.
-    if (service) VirtualCall<uint32_t(__thiscall *)(void *), 2>(service);
+    if (service) service->Release();
 }
 
 // ---- adapters ----

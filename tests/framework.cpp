@@ -31,6 +31,8 @@
 #define NOMINMAX
 #include "game_allocator.h"
 #include "difftest.h"
+#include "vt_pairs.h"
+#include "shape.h"
 #include "game/game.h"
 #include "gz/Framework.h"
 #include "gz/FrameworkShape.h"
@@ -211,7 +213,9 @@ uint8_t __fastcall SvcIsRunning(Fake *f, void *)
     Log(f->index, 6);
     return f->running;
 }
-void __fastcall SvcSetRunning(Fake *f, void *, uint32_t v)
+// Narrowed: the argument is the interface's bool, so only its low byte is logged. The original pushes a whole 0/1 word,
+// ours a bool whose upper stack bytes are stale; no service reads past the byte (lane 261206p).
+void __fastcall SvcSetRunning(Fake *f, void *, bool v)
 {
     Log(f->index, 7, v);
     f->running = static_cast<uint8_t>(v);
@@ -956,17 +960,17 @@ void BuildFw(difftest::Context &ctx, Side &s, uint32_t seed)
         gOurW32Vt = *reinterpret_cast<void *const *const *>(static_cast<cIGZFrameWorkW32 *>(ours));
     }
     s.fw = reinterpret_cast<Fw *>(mem);
-    std::memcpy(s.fwVt, s.fw->mVTable, sizeof(s.fwVt));
-    s.fw->mVTable = s.fwVt;
+    std::memcpy(s.fwVt, s.fw->mVptr, sizeof(s.fwVt));
+    s.fw->mVptr = s.fwVt;
     if (s.route != Route::Vtable) {
-        std::memcpy(s.targetVt, s.fw->mTarget.mVTable, sizeof(s.targetVt));
-        s.fw->mTarget.mVTable = s.targetVt;
+        std::memcpy(s.targetVt, s.fw->mTarget.mVptr, sizeof(s.targetVt));
+        s.fw->mTarget.mVptr = s.targetVt;
     }
     if (gTraps && s.route == Route::Adapters) {
         FillTraps(s.fwVt, std::make_index_sequence<49>());
         FillW32Traps(s.w32Vt, std::make_index_sequence<7>());
         FillTargetTraps(s.targetVt, std::make_index_sequence<4>());
-        s.fw->mW32VTable = s.w32Vt;
+        s.fw->mW32Vptr = s.w32Vt;
     } else if (gCtgTraps && s.route == Route::Adapters) {
         void *traps[49], *targetTraps[4];
         FillTraps(traps, std::make_index_sequence<49>());
@@ -979,7 +983,7 @@ void BuildFw(difftest::Context &ctx, Side &s, uint32_t seed)
     std::memcpy(s.lockVt, ctx.image.At(cRZCriticalSection::kVTable), sizeof(void *) * 7);
     s.lockVt[1] = reinterpret_cast<void *>(&LockRec);
     s.lockVt[2] = reinterpret_cast<void *>(&UnlockRec);
-    s.fw->mLock.mVTable = s.lockVt;
+    shape::VTableAt(&s.fw->mLock, 0) = s.lockVt;
     // The embedded COM object (its own class; ours carries our cGZCOM vtable): its RealShutdown (slot 10) records.
     std::memcpy(s.comVt, *reinterpret_cast<void **>(s.fw->mCOM), sizeof(void *) * 14);
     s.comVt[10] = reinterpret_cast<void *>(&ComRealShutdownRec);
@@ -1467,7 +1471,7 @@ DIFF_TEST(FW_Basics, 0x1431b6)
     auto origGetHwnd = ctx.Original<void *(__thiscall *)(void *)>(0x142857);
     auto origSetHwnd = ctx.Original<void(__thiscall *)(void *, void *)>(0x1436d9);
     auto origAsFw = ctx.Original<void *(__thiscall *)(void *)>(0x142700);
-    auto origSlot47 = ctx.Original<void(__thiscall *)(void *)>(0x140fe0);
+    auto origReserved = ctx.Original<void(__thiscall *)(void *)>(0x140fe0);
     // The +4 face's cIGZUnknown thunks (ours are the compiler's, in our vtable): 0x1431f4 QI, 0x142347 AddRef, 0x143273 Release.
     auto origW32Qi = ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(0x1431f4);
     auto origW32AddRef = ctx.Original<uint32_t(__thiscall *)(void *)>(0x142347);
@@ -1530,7 +1534,7 @@ DIFF_TEST(FW_Basics, 0x1431b6)
                     case 9: return o.GetOnIdleInterval(fw);
                     case 10: return Offset(fw, o.CommandLine(fw)) * 1000003u + Offset(fw, o.GetCOMObject(fw));
                     case 11: return Offset(fw, o.GetDebugStream(fw)) + Offset(fw, o.DefaultDebugStream(fw)) * 1000003u + Offset(fw, o.DebugStream(fw)) * 998244353u;
-                    case 12: o.SetDebugStream(fw, reinterpret_cast<void *>(static_cast<uintptr_t>(value))); return Offset(fw, fw->mDebugStream);
+                    case 12: o.SetDebugStream(fw, reinterpret_cast<void *>(static_cast<uintptr_t>(value))); return reinterpret_cast<uintptr_t>(fw->mDebugStream);
                     case 13: o.SetOnIdleInterval(fw, static_cast<int32_t>(value)); return fw->mIdleInterval;
                     case 14: o.ToggleTick(fw, value); return fw->mTickEnabled;
                     case 15: o.SetInstallFlag(fw, value); return fw->mDeferQuit;
@@ -1549,16 +1553,18 @@ DIFF_TEST(FW_Basics, 0x1431b6)
                         return reinterpret_cast<uintptr_t>(our->Shape::GetWindowsInstance());
                     }
                     case 20: {
-                        if (s.original) return Offset(fw, origGetHwnd(w32));
-                        if (vt) return Offset(fw, reinterpret_cast<void *(__thiscall *)(void *)>(w32Slot(5))(w32));
-                        return Offset(fw, A::GetMainHWND(reinterpret_cast<cIGZFrameWorkW32 *>(w32), nullptr));
+                        // mMainHWND is an opaque HWND (Perturb writes random uint32_t values); compare raw addresses
+                        // directly so a random value cannot ASLR-collide with [fw, fw + kFwSize) under Offset().
+                        if (s.original) return reinterpret_cast<uintptr_t>(origGetHwnd(w32));
+                        if (vt) return reinterpret_cast<uintptr_t>(reinterpret_cast<void *(__thiscall *)(void *)>(w32Slot(5))(w32));
+                        return reinterpret_cast<uintptr_t>(A::GetMainHWND(reinterpret_cast<cIGZFrameWorkW32 *>(w32), nullptr));
                     }
                     case 21: {
                         void *hwnd = reinterpret_cast<void *>(static_cast<uintptr_t>(value));
                         if (s.original) origSetHwnd(w32, hwnd);
                         else if (vt) reinterpret_cast<void(__thiscall *)(void *, void *)>(w32Slot(6))(w32, hwnd);
                         else A::SetMainHWND(reinterpret_cast<cIGZFrameWorkW32 *>(w32), nullptr, hwnd);
-                        return Offset(fw, fw->mMainHWND);
+                        return reinterpret_cast<uintptr_t>(fw->mMainHWND);
                     }
                     case 22: {
                         if (s.original) return Offset(fw, origAsFw(w32));
@@ -1568,9 +1574,9 @@ DIFF_TEST(FW_Basics, 0x1431b6)
                     case 23: {
                         // the empty slot 47: nothing changes
                         Snap before = Take(s);
-                        if (s.original) origSlot47(fw);
+                        if (s.original) origReserved(fw);
                         else if (vt) reinterpret_cast<void(__thiscall *)(void *)>((ctg ? gOurCtgVt : gOurVt)[47])(fw);
-                        else our->Shape::Slot47();
+                        else our->Shape::ReservedVirtual();
                         return before == Take(s);
                     }
                     case 24: {
@@ -1636,9 +1642,14 @@ Fake *NewStream(Side &s, std::mt19937 &rng)
 
 void DrainMessages()
 {
+    // PeekMessageA synchronously dispatches OS-sent messages (e.g. WM_DWMCOMPOSITIONCHANGED) to FwTestWndProc;
+    // suppress test logging while draining so pre/post-test OS messages do not pollute only one side's log.
+    Side *saved = gSide;
+    gSide = nullptr;
     MSG m;
     while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) {
     }
+    gSide = saved;
 }
 
 } // namespace
@@ -1713,10 +1724,12 @@ DIFF_TEST(FW_Streams, 0x142877)
                         int idx = s.IndexOf(first);
                         uint64_t r = (first == second ? 1u : 0u) | (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 1);
                         if (first && idx == -100) {
-                            // Every field of the new object (its vtable is the game's stream class on both sides; +4 the
-                            // count: 1; +8 and +0x10 are bytes, the rest of their words is the allocator's garbage).
+                            // Every field of the new object (its vtable the stream class's: the game's on the original
+                            // side, ours paired with it on ours, tests/vt_pairs.cpp; +4 the count: 1; +8 and +0x10 are
+                            // bytes, the rest of their words is the allocator's garbage).
                             const uint32_t *words = static_cast<const uint32_t *>(first);
-                            for (int i = 0; i < (which == 10 ? 5 : 4); ++i) r = r * 1000003u + (i == 2 || i == 4 ? words[i] & 0xff : words[i]);
+                            for (int i = 0; i < (which == 10 ? 5 : 4); ++i)
+                                r = r * 1000003u + (i == 0 ? vtpair::ToGame(words[0]) : i == 2 || i == 4 ? words[i] & 0xff : words[i]);
                             r = r * 1000003u + _msize(first); // the allocation's size (0x10 / 0x14)
                         }
                         Log(kWhoFw, 96, Idx(fw->mStdOut.mObject), Idx(fw->mStdErr.mObject), Idx(fw->mStdIn.mObject));
@@ -2002,6 +2015,7 @@ DIFF_TEST(FW_InitHighPersist, 0xc2d6e6)
     vtable[1] = reinterpret_cast<void *>(&MsgAddRefRec);
     vtable[2] = reinterpret_cast<void *>(&MsgReleaseRec);
     vtable[5] = reinterpret_cast<void *>(&MsgSetIdRec);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, vtable, {1, 2, 5}); // our messages reach the same stand-ins through our table
     for (uint32_t seed = 1; seed <= 2 * 150; ++seed) {
         Route route = seed > 150 ? Route::Ctg : Route::Adapters;
         Ops &mine = route == Route::Ctg ? mineC : mineA;
@@ -2072,6 +2086,10 @@ DIFF_TEST(FW_MainLoop, 0xc2d9c5)
     windowClass.lpszClassName = "FwTestWindow";
     RegisterClassA(&windowClass);
     HWND window = CreateWindowExA(0, "FwTestWindow", "", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, windowClass.hInstance, nullptr);
+    // Let any initial desktop/DWM broadcast messages (e.g. WM_DWMCOMPOSITIONCHANGED) settle and drain once
+    // before seed 1 so they cannot race between side 0 and side 1.
+    Sleep(50);
+    DrainMessages();
     for (uint32_t seed = 1; seed <= 2 * 300; ++seed) {
         Route route = seed > 300 ? Route::Ctg : Route::Adapters;
         Ops &mine = route == Route::Ctg ? mineC : mineA;

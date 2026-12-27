@@ -24,6 +24,8 @@
 // 0xa49510 (the draw state's share 0x3a5f40 / 0x3a5f50); the light template's, the referent node's and the object-graph
 // node's bodies listed in tests/sg_lights_standard.cpp; the behaviour's 0xa47530 / 0xa474b0 (event manager cells), 0xa47e00
 // / 0xa47dc0, 0xa47470 / 0xa47450, 0xa47650 / 0xa47630, 0xa46ec0 and the registry 0x3a5d00 (ours, stood over the planted map on both sides).
+// The referent node's Write 0x3a6680 (the Impl's Write, the node as outer) runs under the shared Write 0xa4ad50 that
+// SG_LightTemplate_SharedBodies calls on the original side.
 //
 // Lane TC added the environment cube light cEnvironmentCubeLight (src/sg/cEnvironmentCubeLight.h) as a third kind, with a
 // texture manager fake in 0xae8750's cache 0x10f8f94 (its handles' ids counted there) and its own connection manager cell
@@ -331,7 +333,7 @@ AffineTransform3 RandomTransform(std::mt19937 &rng)
     const float values[] = {0.0f, 1.0f, -1.0f, 0.5f, 0.866f, -0.866f, 2.0f};
     for (unsigned i = 0; i < 9; ++i) t.mMatrix[i] = values[rng() % 7];
     for (float &o : t.mOffset) o = Coord(rng);
-    t.mUnknown0 = rng();
+    t.mFlags = rng();
     return t;
 }
 
@@ -668,7 +670,7 @@ DIFF_TEST(SG_FogDrawStateLights_Events, kFogFactory)
             default: {
                 drawfx::Note("event count", n->GetEventCount());
                 const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 3 ? event : 0x5678u);
-                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
                 break;
             }
             }
@@ -678,6 +680,180 @@ DIFF_TEST(SG_FogDrawStateLights_Events, kFogFactory)
         for (unsigned i = 0; i < 3; ++i)
             drawfx::Note("connected", {uint8_t(w.manager[i]->HasConnectionsFrom(reinterpret_cast<cIGZUnknown *>(&listeners[0]))),
                                        uint8_t(w.manager[i]->HasConnectionsFrom(reinterpret_cast<cIGZUnknown *>(&listeners[1])))});
+    });
+    DropManagers();
+}
+
+// ---- the light template's folded bodies (lane 261204w) ----
+// Each of these game bodies is folded across several cLightT instantiations. Five (QueryInterface, IsKindOf, Read,
+// Write, GetRecord18) stay within the light family and are in effect through their callers (trapped, not hooked);
+// the three thunks also serve cShape, cViewer and other node families, so they are not hooked and run as the
+// original there. None is hooked: SG_LightTemplate_SharedBodies calls the game's body
+// directly on the game's lights and our cLightT level's member, by qualified name, on ours. RVAs and the face each takes:
+//   0x3a5a60 QueryInterface (+0)      0x3a46c0 AddRef (+0, add ecx,0x2c; jmp)   0x3a6460 IsKindOf (node face)
+//   0x3a5c30 Read (persist face)      0xa4ad50 Write (persist face)             0x3a5fb0 GetOwnerInfo (persist face)
+//   0x3a59c0 GetRecord18 ("_lght")    0x3a5f20 RemoveExtension (node face, add ecx,0xc; jmp)
+namespace {
+
+constexpr uint32_t kSharedQuery = 0x3a5a60, kSharedAddRef = 0x3a46c0, kSharedIsKindOf = 0x3a6460, kSharedRead = 0x3a5c30,
+                   kSharedWrite = 0xa4ad50, kSharedOwnerInfo = 0x3a5fb0, kSharedRecord18 = 0x3a59c0,
+                   kSharedRemoveExtension = 0x3a5f20;
+
+using ReaderPtr = ifaces::cIGZPersistReader *;
+using WriterPtr = ifaces::cIGZPersistWriter *;
+
+// Our cLightT level of one leaf, called by qualified name (the leaf's own overrides skipped, as the game's leaves call
+// these bodies directly).
+struct LevelBodies {
+    bool (*query)(cILight *, uint32_t, void **);
+    uint32_t (*addRef)(cILight *);
+    bool (*isKindOf)(cILight *, uint32_t);
+    void (*read)(cILight *, ReaderPtr);
+    void (*write)(cILight *, WriterPtr);
+    void *(*ownerInfo)(cILight *);
+    const void *(*record18)(cILight *);
+    void (*removeExtension)(cILight *, cIExtension *);
+};
+template <class Leaf, class Iface, class Traits>
+struct Level {
+    using L = cLightT<Iface, Traits>;
+    static Leaf *Of(cILight *n) { return static_cast<Leaf *>(static_cast<Iface *>(n)); }
+    static constexpr LevelBodies kBodies = {
+        [](cILight *n, uint32_t iid, void **out) { return Of(n)->L::QueryInterface(iid, out); },
+        [](cILight *n) { return Of(n)->L::AddRef(); },
+        [](cILight *n, uint32_t iid) { return Of(n)->L::IsKindOf(iid); },
+        [](cILight *n, ReaderPtr r) { Of(n)->L::Read(r); },
+        [](cILight *n, WriterPtr wr) { Of(n)->L::Write(wr); },
+        [](cILight *n) { return Of(n)->L::GetOwnerInfo(); },
+        [](cILight *n) { return Of(n)->L::GetRecord18(); },
+        [](cILight *n, cIExtension *e) { Of(n)->L::RemoveExtension(e); },
+    };
+};
+const LevelBodies &OursFor(Kind k)
+{
+    if (k == kFog) return Level<cLinearFogLight, cILinearFogLight, cLinearFogBehaviorTraits>::kBodies;
+    if (k == kDraw) return Level<cDrawStateLight, cIDrawStateLight, cDrawStateBehaviorTraits>::kBodies;
+    return Level<cEnvironmentCubeLight, cITextureLight, cTextureLightBehaviorTraits>::kBodies;
+}
+
+void SharedOp(difftest::Context &ctx, bool original, int k, std::mt19937 &rng)
+{
+    const unsigned index = rng() % w.count;
+    cILight *n = w.lights[index];
+    const LevelBodies &ours = OursFor(w.kinds[index]);
+    void *persist = PersistFace(n);
+    const unsigned op = rng() % 8;
+    drawfx::Note("shared op", {index, op});
+    char step[32];
+    std::snprintf(step, sizeof(step), "step %d, op %u", k, op);
+    sgfx::MarkStep(ctx, step);
+    switch (op) {
+    case 0: { // QueryInterface, a null out among them
+        const uint32_t iids[] = {cILight::kIid, cIReferentNode::kIid, sgfx::kIidGraph, 1, cISGResource::kIid,
+                                 cGZPersistResource::kIid, cILinearFogLight::kIid, cIDrawStateLight::kIid,
+                                 cITextureLight::kIid, cIStandardLight::kIid, 0x3b253dc7, 0x12345678};
+        const uint32_t iid = iids[rng() % 12];
+        void *out = reinterpret_cast<void *>(uintptr_t(0x5ec0));
+        void **at = rng() % 6 ? &out : nullptr;
+        const uint32_t before = CountOf(n);
+        const bool r = original ? ctx.Original<bool(__thiscall *)(void *, uint32_t, void **)>(kSharedQuery)(Object(n), iid, at)
+                                : ours.query(n, iid, at);
+        drawfx::Note("query", {iid, uint8_t(r), at != nullptr, drawfx::Norm(P(out)), CountOf(n) - before});
+        if (at && r && CountOf(n) != before) static_cast<cIGZUnknown *>(out)->Release();
+        break;
+    }
+    case 1: { // AddRef
+        const uint32_t r = original ? ctx.Original<uint32_t(__thiscall *)(void *)>(kSharedAddRef)(Object(n)) : ours.addRef(n);
+        drawfx::Note("add ref", {r, CountOf(n)});
+        n->Release();
+        break;
+    }
+    case 2: { // IsKindOf
+        const uint32_t iids[] = {cILight::kIid, cIReferentNode::kIid, sgfx::kIidGraph, cILinearFogLight::kIid,
+                                 cIDrawStateLight::kIid, cITextureLight::kIid, cIStandardLight::kIid, 0x12345678};
+        const uint32_t iid = iids[rng() % 8];
+        const bool r = original ? ctx.Original<bool(__thiscall *)(void *, uint32_t)>(kSharedIsKindOf)(n, iid)
+                                : ours.isKindOf(n, iid);
+        drawfx::Note("kind", {iid, uint8_t(r)});
+        break;
+    }
+    case 3: { // Read: cLightT's record, the cSGResource part, the referent Impl, the object-graph Impl
+        sgfx::Reader &r = sgfx::gReader;
+        r.Reset();
+        r.Version(rng() % 3);
+        r.Version(rng() % 3);
+        r.Text(rng() % 2 ? "sun_lght" : "beta");
+        r.Version(1);
+        r.Version(4);
+        // (An extension read in joins this node's list: only one no node holds, so no list shares it.)
+        const uint32_t extensions = rng() % 2 && !w.ext[1].value[sgfx::kExtOwnerWord];
+        r.Word(extensions);
+        if (extensions) r.Ref(&w.ext[1]);
+        r.Text(rng() % 2 ? "alpha" : "");
+        auto *reader = reinterpret_cast<ReaderPtr>(&r.fake);
+        if (original)
+            ctx.Original<void(__thiscall *)(void *, ReaderPtr)>(kSharedRead)(persist, reader);
+        else
+            ours.read(n, reader);
+        drawfx::Note("read", {r.wordAt, r.refAt, r.textAt, r.versionAt});
+        r.NoteNames();
+        break;
+    }
+    case 4: { // Write
+        if (rng() % 2) n->SetTag("alpha");
+        if (rng() % 3 == 0) n->GetResource()->AssignAndSubmit("sun_lght", nullptr);
+        auto *writer = reinterpret_cast<WriterPtr>(&sgfx::gWriter.fake);
+        difftest::FreeRecorder freed;
+        if (original)
+            ctx.Original<void(__thiscall *)(void *, WriterPtr)>(kSharedWrite)(persist, writer);
+        else
+            ours.write(n, writer);
+        freed.Stop();
+        drawfx::Note("write frees", uint32_t(freed.Count()));
+        break;
+    }
+    case 5: { // GetOwnerInfo
+        void *r = original ? ctx.Original<void *(__thiscall *)(void *)>(kSharedOwnerInfo)(persist) : ours.ownerInfo(n);
+        drawfx::Note("owner info", drawfx::Norm(r));
+        break;
+    }
+    case 6: { // GetRecord18 (the game's body ignores this)
+        const void *r = original ? ctx.Original<const void *(__thiscall *)(void *)>(kSharedRecord18)(Object(n))
+                                 : ours.record18(n);
+        sgfx::NoteText("record 18", static_cast<const char *>(r));
+        break;
+    }
+    default: { // RemoveExtension of a held extension (the game's walks off the list's end for one the node does not
+               // hold), first or later in the list
+        for (Fake &e : w.ext) {
+            auto *ext = reinterpret_cast<cIExtension *>(&e);
+            if (rng() % 2 && !n->HasExtension(ext) && !e.value[sgfx::kExtOwnerWord]) n->AddExtension(ext);
+        }
+        auto *ext = reinterpret_cast<cIExtension *>(&w.ext[rng() % 3]);
+        drawfx::Note("held", uint8_t(n->HasExtension(ext)));
+        if (!n->HasExtension(ext)) break;
+        if (original)
+            ctx.Original<void(__thiscall *)(void *, cIExtension *)>(kSharedRemoveExtension)(n, ext);
+        else
+            ours.removeExtension(n, ext);
+        drawfx::Note("extensions", {drawfx::Norm(P(n->GetFirstExtension())), uint8_t(n->HasExtension(ext))});
+        break;
+    }
+    }
+}
+
+} // namespace
+
+DIFF_TEST(SG_LightTemplate_SharedBodies, kSharedQuery)
+{
+    sgfx::RegistryScope registry(kSimpleRegistry);
+    SimpleStand simpleStand;
+    sgfx::CheckSides(ctx, "shared bodies", kSeeds, Build, [&](bool original, std::mt19937 &rng) {
+        MakeLights(MakersFor(ctx, original), rng);
+        NoteLights("built");
+        for (int k = 0; k < 24; ++k) SharedOp(ctx, original, k, rng);
+        NoteLights("after");
+        ReleaseAll();
     });
     DropManagers();
 }

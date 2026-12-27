@@ -96,7 +96,17 @@ void ExecuteTest(difftest::Context &ctx, uint32_t rva, const char *name, Fn ours
         Differential(
             ctx, what, e.Regions(),
             [&] { return RunGuarded([&] { orig(e.cmd, e.args); }); },
-            [&] { return RunGuarded([&] { (reinterpret_cast<C *>(e.cmd)->*ours)(reinterpret_cast<cp::cIArguments *>(e.args)); }); },
+            [&] {
+                return RunGuarded([&] {
+                    auto *args = reinterpret_cast<cp::cIArguments *>(e.args);
+                    // A real command class's Execute is virtual and the object's table word is the fixture's: called by
+                    // name (`ours` is its Execute). A layout-only class's member is called through the pointer.
+                    if constexpr (std::is_polymorphic_v<C>)
+                        reinterpret_cast<C *>(e.cmd)->C::Execute(args);
+                    else
+                        (reinterpret_cast<C *>(e.cmd)->*ours)(args);
+                });
+            },
             [&] {
                 if (hooks.after) hooks.after();
             },

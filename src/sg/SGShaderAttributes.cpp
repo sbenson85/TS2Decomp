@@ -4,9 +4,12 @@
 #include "compgeom/SeparatingAxes.h" // FramePlacement::Compose
 #include "game/game.h"
 #include "game/original.h"
+#include "game/vtable.h"
 #include "gz/RenderStates.h"
-#include "gz/cVector4fEvent.h" // ts2_rva_db07d4
+#include "gz/cVector4fEvent.h"
 #include "gz/cDeviceStateDX.h"
+#include "misc/UtilitiesC.h" // AffineTransform3
+#include "sg/SGLightInterfaces.h" // cITextureLight
 #include "sg/cStringPool.h" // JenkinsHash
 
 #include <bit>
@@ -16,27 +19,22 @@
 namespace nGZSceneGraph {
 
 namespace {
-cShaderApplyContext *Context(void *ctx) { return static_cast<cShaderApplyContext *>(ctx); }
-cShaderApplyItem *Item(void *item) { return static_cast<cShaderApplyItem *>(item); }
-
-// A render state command built on the stack: the state's game vtable (named at each call, so tools/callers.py sees
-// it), its id and its size; the rest zero.
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
 
 constexpr uint8_t kColorScalarId = 0x1a;
 constexpr uint8_t kTextureMatrixId = 0xf;
 constexpr uint8_t kTextureTransformTypeId = 0x10;
 
+// What HashParams hashes and EqualParams compares: a controller's parameters, from the first to the end of the object.
+constexpr size_t kAnimColorScalarAlphaParamBytes = sizeof(cAnimColorScalarAlpha) - offsetof(cAnimColorScalarAlpha, mColor);
+constexpr size_t kAttributeFFMaterialParamBytes = sizeof(cAttributeFFMaterial) - offsetof(cAttributeFFMaterial, mAmbient);
+constexpr size_t kAttributeColorScalarParamBytes = sizeof(cAttributeColorScalar) - offsetof(cAttributeColorScalar, mColor);
+constexpr size_t kAnimatedTiledTextureParamBytes = sizeof(cAnimatedTiledTexture) - offsetof(cAnimatedTiledTexture, mTarget);
+constexpr size_t kAnimatedTextureMatrixParamBytes =
+    sizeof(cAnimatedTextureMatrix) - offsetof(cAnimatedTextureMatrix, mTarget);
+
 void Apply(nGZGraphic4::cIDeviceState *state, const void *command)
 {
-    state->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(command)));
+    state->ApplyStateCommand(command);
 }
 
 // floor(x) (for |x| under 2^22): 1.5 * 2^23 added to x - 0.5 rounds it to the nearest even integer in the low mantissa
@@ -87,19 +85,19 @@ cIGZUnknown *__cdecl cFFDepthOffset::Create() { return new cFFDepthOffset; }
 
 cFFDepthOffset::~cFFDepthOffset() = default;
 
-void cFFDepthOffset::Apply(void *ctx, void *)
+void cFFDepthOffset::Apply(cGeometryRenderContext *ctx, ShaderFrame *)
 {
-    cShaderApplyContext *const c = Context(ctx);
-    D3DMATRIX m = c->mProjection;
+    cGeometryRenderContext *const c = ctx;
+    D3DMATRIX m = *As<D3DMATRIX>(c->mProjection);
     constexpr float kScale = 1.0f / 32768.0f;
     m._32 = -static_cast<float>(mOffset) * kScale * m._42 + m._32;
     c->mState->SetProjection(&m);
 }
 
-void cFFDepthOffset::EndState(void *ctx)
+void cFFDepthOffset::EndState(cGeometryRenderContext *ctx)
 {
-    cShaderApplyContext *const c = Context(ctx);
-    c->mState->SetProjection(&c->mProjection);
+    cGeometryRenderContext *const c = ctx;
+    c->mState->SetProjection(As<D3DMATRIX>(c->mProjection));
 }
 
 uint32_t cFFDepthOffset::HashParams() { return ShaderHashMix(static_cast<uint32_t>(mOffset)); }
@@ -115,17 +113,17 @@ cIGZUnknown *__cdecl cFFApplyTransforms::Create() { return new cFFApplyTransform
 
 cFFApplyTransforms::~cFFApplyTransforms() = default;
 
-void cFFApplyTransforms::Apply(void *ctx, void *item)
+void cFFApplyTransforms::Apply(cGeometryRenderContext *ctx, ShaderFrame *item)
 {
-    nGZGraphic4::cIDeviceState *const state = Context(ctx)->mState;
+    nGZGraphic4::cIDeviceState *const state = ctx->mState;
     if (mUseItemTransform) {
-        state->SetWorld(static_cast<cShaderApplyItem *>(item)->mTransform);
+        state->SetWorld(static_cast<const AffineTransform3 *>(item->mTransform));
         return;
     }
-    // The identity: the rotation's diagonal (words 1, 5 and 9) one, the rest and the translation zero.
-    float identity[13] = {};
-    identity[1] = identity[5] = identity[9] = 1.0f;
-    state->SetWorld(identity);
+    // The identity: the matrix's diagonal one, the rest, the offset and the flags zero.
+    AffineTransform3 identity{};
+    identity.mMatrix[0] = identity.mMatrix[4] = identity.mMatrix[8] = 1.0f;
+    state->SetWorld(&identity);
 }
 
 uint32_t cFFApplyTransforms::HashParams() { return mUseItemTransform; }
@@ -139,21 +137,23 @@ bool cFFApplyTransforms::EqualParams(cIFFApplyTransforms *other)
 
 cIGZUnknown *__cdecl cAnimColorScalarAlpha::Create() { return new cAnimColorScalarAlpha; }
 
-// The colour starts as the image's default colour word (0x10f67a0, only this constructor reads it).
+// The image's default colour word (only this constructor reads it).
+TS2_OWNED_STATIC(const uint32_t, 10f67a0);
+
+// The colour starts as the default colour word.
 cAnimColorScalarAlpha::cAnimColorScalarAlpha()
-    : mColor(*GameAddress<uint32_t>(0x10f67a0)), mRate(0.0f), mPhase(0.0f), mFrom(0.0f), mTo(1.0f), mWave(1)
+    : mColor(ts2_rva_10f67a0), mRate(0.0f), mPhase(0.0f), mFrom(0.0f), mTo(1.0f), mWave(1)
 {
 }
 
 cAnimColorScalarAlpha::~cAnimColorScalarAlpha() = default;
 
-void cAnimColorScalarAlpha::Apply(void *ctx, void *)
+void cAnimColorScalarAlpha::Apply(cGeometryRenderContext *ctx, ShaderFrame *)
 {
-    cShaderApplyContext *const c = Context(ctx);
+    cGeometryRenderContext *const c = ctx;
     const float t = AnimationWave(mWave, mRate, mPhase, c->mTime);
     const float alpha = (1.0f - t) * mFrom + t * mTo;
-    nGZGraphic4::cColorScalarState state = Command<nGZGraphic4::cColorScalarState>(
-        kColorScalarId, GameAddress<void>(nGZGraphic4::cColorScalarState::kVTable));
+    nGZGraphic4::cColorScalarState state = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cColorScalarState>(kColorScalarId);
     state.mColor = (mColor & 0xffffffu) | AlphaByte(alpha) << 24;
     nGZSceneGraph::Apply(c->mState, &state);
 }
@@ -167,11 +167,11 @@ void cAnimColorScalarAlpha::SetAnimation(float rate, float phase, float from, fl
     mWave = wave;
 }
 
-uint32_t cAnimColorScalarAlpha::HashParams() { return JenkinsHash(&mColor, 0x18, 0); }
+uint32_t cAnimColorScalarAlpha::HashParams() { return JenkinsHash(&mColor, kAnimColorScalarAlphaParamBytes, 0); }
 
 bool cAnimColorScalarAlpha::EqualParams(cIAnimColorScalarAlpha *other)
 {
-    return std::memcmp(&mColor, &static_cast<cAnimColorScalarAlpha *>(other)->mColor, 0x18) == 0;
+    return std::memcmp(&mColor, &static_cast<cAnimColorScalarAlpha *>(other)->mColor, kAnimColorScalarAlphaParamBytes) == 0;
 }
 
 // ---- cAttributeFFMaterial ----
@@ -185,50 +185,46 @@ template <class T> const T &ValueAt(const uint8_t *values, int32_t index, const 
     return index >= 0 && values ? *reinterpret_cast<const T *>(values + index) : fallback;
 }
 
-// A material colour into the state's four words: the alpha in word 0, the three values in words 1-3.
-void PutColor(nGZGraphic4::Float4 &out, const cMaterialColor &c, const uint8_t *values)
+// A material colour into the state's colour: the alpha first, then the three values.
+void PutColor(nGZGraphic4::ArgbColor &out, const cMaterialColor &c, const uint8_t *values)
 {
-    float *const w = &out.r;
-    w[0] = ValueAt(values, c.mAlpha.mIndex, c.mAlpha.mValue);
+    out.a = ValueAt(values, c.mAlpha.mIndex, c.mAlpha.mValue);
     using Three = float[3];
     const Three &v = ValueAt<Three>(values, c.mColor.mIndex, c.mColor.mValue);
-    w[1] = v[0];
-    w[2] = v[1];
-    w[3] = v[2];
+    out.r = v[0];
+    out.g = v[1];
+    out.b = v[2];
 }
 
 nGZGraphic4::cFFMaterial MaterialState(const cAttributeFFMaterial &m, const uint8_t *values)
 {
     nGZGraphic4::cFFMaterial state =
-        Command<nGZGraphic4::cFFMaterial>(kFFMaterialId, GameAddress<void>(nGZGraphic4::cFFMaterial::kVTable));
-    PutColor(state.mDiffuse, m.mDiffuse, values);
+        nGZGraphic4::cStateHeader::Make<nGZGraphic4::cFFMaterial>(kFFMaterialId);
     PutColor(state.mAmbient, m.mAmbient, values);
+    PutColor(state.mDiffuse, m.mDiffuse, values);
     PutColor(state.mSpecular, m.mSpecular, values);
     PutColor(state.mEmissive, m.mEmissive, values);
     state.mPower = ValueAt(values, m.mPower.mIndex, m.mPower.mValue);
     return state;
 }
 
-// The colour event the item's source fills (cVectorEvent<cVector<4, float>> with the game's vtable 0xdb07d4, 0x14
-// bytes): four scales, 1 until filled.
-struct cColorEvent {
-    static constexpr uint32_t kVTable = 0xdb07d4;
-    const void *mVTable;
-    float mScale[4];
-};
-static_assert(sizeof(cColorEvent) == 0x14);
+// The colour event the item's source fills (cVectorEvent<cVector<4, float>>, 0x14 bytes): four scales, 1 until filled.
+using cColorEvent = nGZEvent::cVector4fEvent;
 
-void Scale(nGZGraphic4::Float4 &c, const float (&s)[4])
+// The event's four scales over the colour in its stored order (alpha first).
+void Scale(nGZGraphic4::ArgbColor &c, const float (&s)[4])
 {
-    float *const w = &c.r;
-    for (int i = 0; i < 4; ++i) w[i] *= s[i];
+    c.a *= s[0];
+    c.r *= s[1];
+    c.g *= s[2];
+    c.b *= s[3];
 }
 } // namespace
 
 cIGZUnknown *__cdecl cAttributeFFMaterial::Create() { return new cAttributeFFMaterial; }
 
 cAttributeFFMaterial::cAttributeFFMaterial()
-    : mDiffuse{{-1, {1.0f, 1.0f, 1.0f}}, {-1, 1.0f}}, mAmbient{{-1, {1.0f, 1.0f, 1.0f}}, {-1, 1.0f}},
+    : mAmbient{{-1, {1.0f, 1.0f, 1.0f}}, {-1, 1.0f}}, mDiffuse{{-1, {1.0f, 1.0f, 1.0f}}, {-1, 1.0f}},
       mSpecular{{-1, {0.0f, 0.0f, 0.0f}}, {-1, 1.0f}}, mEmissive{{-1, {0.0f, 0.0f, 0.0f}}, {-1, 1.0f}},
       mPower{-1, 0.0f}, mColorEvent(-1)
 {
@@ -238,44 +234,44 @@ cAttributeFFMaterial::~cAttributeFFMaterial() = default;
 
 bool cAttributeFFMaterial::IsDynamic() const
 {
-    return mColorEvent >= 0 || mDiffuse.mColor.mIndex >= 0 || mDiffuse.mAlpha.mIndex >= 0 ||
-           mAmbient.mColor.mIndex >= 0 || mAmbient.mAlpha.mIndex >= 0 || mSpecular.mColor.mIndex >= 0 ||
+    return mColorEvent >= 0 || mAmbient.mColor.mIndex >= 0 || mAmbient.mAlpha.mIndex >= 0 ||
+           mDiffuse.mColor.mIndex >= 0 || mDiffuse.mAlpha.mIndex >= 0 || mSpecular.mColor.mIndex >= 0 ||
            mSpecular.mAlpha.mIndex >= 0 || mEmissive.mColor.mIndex >= 0 || mEmissive.mAlpha.mIndex >= 0 ||
            mPower.mIndex >= 0;
 }
 
-void cAttributeFFMaterial::Slot9(void *device, const void *)
+void cAttributeFFMaterial::RecordState(nGZGraphic4::cIDeviceState *device, const ShaderKey *)
 {
     if (IsDynamic()) return;
     nGZGraphic4::cFFMaterial state = MaterialState(*this, nullptr);
-    nGZSceneGraph::Apply(static_cast<nGZGraphic4::cIDeviceState *>(device), &state);
+    nGZSceneGraph::Apply(device, &state);
 }
 
-void cAttributeFFMaterial::Apply(void *ctx, void *item)
+void cAttributeFFMaterial::Apply(cGeometryRenderContext *ctx, ShaderFrame *item)
 {
-    const cShaderApplyItem *const it = Item(item);
+    const ShaderFrame *const it = item;
     nGZGraphic4::cFFMaterial state = MaterialState(*this, it->mValues);
     if (mColorEvent >= 0) {
-        cColorEvent event{&ts2_rva_db07d4, {1.0f, 1.0f, 1.0f, 1.0f}};
-        (*it->mEventSource)->GetEvent(&event, kColorEventType, mColorEvent);
-        Scale(state.mDiffuse, event.mScale);
-        Scale(state.mAmbient, event.mScale);
+        cColorEvent event(1.0f, 1.0f, 1.0f, 1.0f);
+        (*it->mNodeRecord)->GetAttribute(nGZEvent::AsAttributeValue(&event), kColorEventType, mColorEvent);
+        Scale(state.mAmbient, event.mValue);
+        Scale(state.mDiffuse, event.mValue);
     }
-    nGZSceneGraph::Apply(Context(ctx)->mState, &state);
+    nGZSceneGraph::Apply(ctx->mState, &state);
 }
 
-void cAttributeFFMaterial::SetDiffuse(const cIndexedFloat3 *color, const cIndexedFloat *alpha)
-{
-    mDiffuse.mColor = *color;
-    mDiffuse.mAlpha = *alpha;
-}
-void cAttributeFFMaterial::SetDiffuseAlpha(const cIndexedFloat *alpha) { mDiffuse.mAlpha = *alpha; }
 void cAttributeFFMaterial::SetAmbient(const cIndexedFloat3 *color, const cIndexedFloat *alpha)
 {
     mAmbient.mColor = *color;
     mAmbient.mAlpha = *alpha;
 }
 void cAttributeFFMaterial::SetAmbientAlpha(const cIndexedFloat *alpha) { mAmbient.mAlpha = *alpha; }
+void cAttributeFFMaterial::SetDiffuse(const cIndexedFloat3 *color, const cIndexedFloat *alpha)
+{
+    mDiffuse.mColor = *color;
+    mDiffuse.mAlpha = *alpha;
+}
+void cAttributeFFMaterial::SetDiffuseAlpha(const cIndexedFloat *alpha) { mDiffuse.mAlpha = *alpha; }
 void cAttributeFFMaterial::SetSpecular(const cIndexedFloat3 *color, const cIndexedFloat *alpha)
 {
     mSpecular.mColor = *color;
@@ -289,11 +285,11 @@ void cAttributeFFMaterial::SetEmissive(const cIndexedFloat3 *color, const cIndex
 }
 void cAttributeFFMaterial::SetEmissiveAlpha(const cIndexedFloat *alpha) { mEmissive.mAlpha = *alpha; }
 
-uint32_t cAttributeFFMaterial::HashParams() { return JenkinsHash(&mDiffuse, 0x6c, 0); }
+uint32_t cAttributeFFMaterial::HashParams() { return JenkinsHash(&mAmbient, kAttributeFFMaterialParamBytes, 0); }
 
 bool cAttributeFFMaterial::EqualParams(cIAttributeFFMaterial *other)
 {
-    return std::memcmp(&mDiffuse, &static_cast<cAttributeFFMaterial *>(other)->mDiffuse, 0x6c) == 0;
+    return std::memcmp(&mAmbient, &static_cast<cAttributeFFMaterial *>(other)->mAmbient, kAttributeFFMaterialParamBytes) == 0;
 }
 
 // ---- cAttributeColorScalar ----
@@ -307,8 +303,7 @@ uint32_t ColorScalarWord(const float (&v)[4])
 
 void ApplyColorScalar(nGZGraphic4::cIDeviceState *state, const float (&v)[4])
 {
-    nGZGraphic4::cColorScalarState command = Command<nGZGraphic4::cColorScalarState>(
-        kColorScalarId, GameAddress<void>(nGZGraphic4::cColorScalarState::kVTable));
+    nGZGraphic4::cColorScalarState command = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cColorScalarState>(kColorScalarId);
     command.mColor = ColorScalarWord(v);
     nGZSceneGraph::Apply(state, &command);
 }
@@ -323,33 +318,33 @@ cAttributeColorScalar::cAttributeColorScalar()
 
 cAttributeColorScalar::~cAttributeColorScalar() = default;
 
-void cAttributeColorScalar::Slot9(void *device, const void *)
+void cAttributeColorScalar::RecordState(nGZGraphic4::cIDeviceState *device, const ShaderKey *)
 {
     if (mColor.mIndex >= 0 || mAlpha.mIndex >= 0) return;
     const float v[4] = {mAlpha.mValue, mColor.mValue[0], mColor.mValue[1], mColor.mValue[2]};
-    ApplyColorScalar(static_cast<nGZGraphic4::cIDeviceState *>(device), v);
+    ApplyColorScalar(device, v);
 }
 
-uint32_t cAttributeColorScalar::Slot10()
+uint32_t cAttributeColorScalar::GetDynamicStateFlags()
 {
     return mColorEvent >= 0 || mModulatorIndex >= 0 || mColor.mIndex >= 0 || mAlpha.mIndex >= 0;
 }
 
-void cAttributeColorScalar::Apply(void *ctx, void *item)
+void cAttributeColorScalar::Apply(cGeometryRenderContext *ctx, ShaderFrame *item)
 {
-    const cShaderApplyItem *const it = Item(item);
-    const float *const rgb = it->Value<float[3]>(mColor.mIndex, mColor.mValue);
+    const ShaderFrame *const it = item;
+    const auto rgb = it->Values(mColor.mIndex, mColor.mValue);
     float v[4] = {it->Value<float>(mAlpha.mIndex, mAlpha.mValue), rgb[0], rgb[1], rgb[2]};
     if (mColorEvent >= 0) {
-        cColorEvent event{&ts2_rva_db07d4, {1.0f, 1.0f, 1.0f, 1.0f}};
-        (*it->mEventSource)->GetEvent(&event, kColorEventType, mColorEvent);
-        for (int i = 0; i < 4; ++i) v[i] *= event.mScale[i];
+        cColorEvent event(1.0f, 1.0f, 1.0f, 1.0f);
+        (*it->mNodeRecord)->GetAttribute(nGZEvent::AsAttributeValue(&event), kColorEventType, mColorEvent);
+        for (int i = 0; i < 4; ++i) v[i] *= event.mValue[i];
     }
     if (mModulatorIndex >= 0) {
         const uint32_t first = it->mModulatorRange >> 12 & 0xf;
         const uint32_t count = (it->mModulatorRange >> 16 & 0xf) - first;
         if (mModulatorPosition < count) {
-            cIColorModulator *const *const holder = it->mModulators[first + mModulatorPosition];
+            cITextureLight *const *const holder = it->mModulators[first + mModulatorPosition];
             if (holder) {
                 const float so_far[4] = {v[0], v[1], v[2], v[3]};
                 const float *const scale = (*holder)->GetColor(v, mModulatorIndex);
@@ -357,7 +352,7 @@ void cAttributeColorScalar::Apply(void *ctx, void *item)
             }
         }
     }
-    ApplyColorScalar(Context(ctx)->mState, v);
+    ApplyColorScalar(ctx->mState, v);
 }
 
 void cAttributeColorScalar::SetColor(const cIndexedFloat3 *color, const cIndexedFloat *alpha)
@@ -372,11 +367,11 @@ void cAttributeColorScalar::SetModulator(uint32_t position, int32_t index)
     mModulatorIndex = index;
 }
 
-uint32_t cAttributeColorScalar::HashParams() { return JenkinsHash(&mColor, 0x24, 0); }
+uint32_t cAttributeColorScalar::HashParams() { return JenkinsHash(&mColor, kAttributeColorScalarParamBytes, 0); }
 
 bool cAttributeColorScalar::EqualParams(cIAttributeColorScalar *other)
 {
-    return std::memcmp(&mColor, &static_cast<cAttributeColorScalar *>(other)->mColor, 0x24) == 0;
+    return std::memcmp(&mColor, &static_cast<cAttributeColorScalar *>(other)->mColor, kAttributeColorScalarParamBytes) == 0;
 }
 
 // ---- cAnimatedTiledTexture ----
@@ -397,13 +392,11 @@ void cAnimatedTiledTexture::ApplyFrame(nGZGraphic4::cIDeviceState *state, float 
     float *constants = nullptr;
     switch (mTarget) {
     case kStage: {
-        auto type = Command<nGZGraphic4::cFFTextureTransformTypeState>(
-            kTextureTransformTypeId, GameAddress<void>(nGZGraphic4::cFFTextureTransformTypeState::kVTable));
+        auto type = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cFFTextureTransformTypeState>(kTextureTransformTypeId);
         type.mStage = mIndex;
         type.mCount = 2;
         nGZSceneGraph::Apply(state, &type);
-        auto matrix = Command<nGZGraphic4::cFFTextureMatrixState>(
-            kTextureMatrixId, GameAddress<void>(nGZGraphic4::cFFTextureMatrixState::kVTable));
+        auto matrix = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cFFTextureMatrixState>(kTextureMatrixId);
         matrix.mStage = mIndex;
         matrix.mRows[0] = rowU;
         matrix.mRows[1] = rowV;
@@ -419,15 +412,15 @@ void cAnimatedTiledTexture::ApplyFrame(nGZGraphic4::cIDeviceState *state, float 
     std::memcpy(constants + 4, &rowV, sizeof rowV);
 }
 
-void cAnimatedTiledTexture::Apply(void *ctx, void *)
+void cAnimatedTiledTexture::Apply(cGeometryRenderContext *ctx, ShaderFrame *)
 {
-    const cShaderApplyContext *const c = Context(ctx);
+    const cGeometryRenderContext *const c = ctx;
     ApplyFrame(c->mState, c->mTime);
 }
 
-void cAnimatedTiledTexture::Slot12(void *device, const void *)
+void cAnimatedTiledTexture::PrepareDevice(nGZGraphic4::cIDeviceState *device, const ShaderKey *)
 {
-    ApplyFrame(static_cast<nGZGraphic4::cIDeviceState *>(device), 10.0f);
+    ApplyFrame(device, 10.0f);
 }
 
 void cAnimatedTiledTexture::SetTiles(int32_t columns, int32_t rows)
@@ -436,11 +429,11 @@ void cAnimatedTiledTexture::SetTiles(int32_t columns, int32_t rows)
     mRows = rows;
 }
 
-uint32_t cAnimatedTiledTexture::HashParams() { return JenkinsHash(&mTarget, 0x14, 0); }
+uint32_t cAnimatedTiledTexture::HashParams() { return JenkinsHash(&mTarget, kAnimatedTiledTextureParamBytes, 0); }
 
 bool cAnimatedTiledTexture::EqualParams(cIAnimatedTiledTexture *other)
 {
-    return std::memcmp(&mTarget, &static_cast<cAnimatedTiledTexture *>(other)->mTarget, 0x14) == 0;
+    return std::memcmp(&mTarget, &static_cast<cAnimatedTiledTexture *>(other)->mTarget, kAnimatedTiledTextureParamBytes) == 0;
 }
 
 // ---- cAnimatedTextureMatrix ----
@@ -485,13 +478,11 @@ void cAnimatedTextureMatrix::ApplyFrame(nGZGraphic4::cIDeviceState *state, float
     float *constants = nullptr;
     switch (mTarget) {
     case kStage: {
-        auto type = Command<nGZGraphic4::cFFTextureTransformTypeState>(
-            kTextureTransformTypeId, GameAddress<void>(nGZGraphic4::cFFTextureTransformTypeState::kVTable));
+        auto type = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cFFTextureTransformTypeState>(kTextureTransformTypeId);
         type.mStage = mIndex;
         type.mCount = 2;
         nGZSceneGraph::Apply(state, &type);
-        auto command = Command<nGZGraphic4::cFFTextureMatrixState>(
-            kTextureMatrixId, GameAddress<void>(nGZGraphic4::cFFTextureMatrixState::kVTable));
+        auto command = nGZGraphic4::cStateHeader::Make<nGZGraphic4::cFFTextureMatrixState>(kTextureMatrixId);
         command.mStage = mIndex;
         command.mRows[0] = rowU;
         command.mRows[1] = rowV;
@@ -508,15 +499,15 @@ void cAnimatedTextureMatrix::ApplyFrame(nGZGraphic4::cIDeviceState *state, float
     std::memcpy(constants + 4, &rowV, sizeof rowV);
 }
 
-void cAnimatedTextureMatrix::Apply(void *ctx, void *)
+void cAnimatedTextureMatrix::Apply(cGeometryRenderContext *ctx, ShaderFrame *)
 {
-    const cShaderApplyContext *const c = Context(ctx);
+    const cGeometryRenderContext *const c = ctx;
     ApplyFrame(c->mState, c->mTime);
 }
 
-void cAnimatedTextureMatrix::Slot12(void *device, const void *)
+void cAnimatedTextureMatrix::PrepareDevice(nGZGraphic4::cIDeviceState *device, const ShaderKey *)
 {
-    ApplyFrame(static_cast<nGZGraphic4::cIDeviceState *>(device), 10.0f);
+    ApplyFrame(device, 10.0f);
 }
 
 void cAnimatedTextureMatrix::SetRotation(float rate, float phase, float from, float to, int32_t wave)
@@ -556,11 +547,11 @@ void cAnimatedTextureMatrix::SetCenter(const float *center)
     mCenter[1] = center[1];
 }
 
-uint32_t cAnimatedTextureMatrix::HashParams() { return JenkinsHash(&mTarget, 0x5c, 0); }
+uint32_t cAnimatedTextureMatrix::HashParams() { return JenkinsHash(&mTarget, kAnimatedTextureMatrixParamBytes, 0); }
 
 bool cAnimatedTextureMatrix::EqualParams(cIAnimatedTextureMatrix *other)
 {
-    return std::memcmp(&mTarget, &static_cast<cAnimatedTextureMatrix *>(other)->mTarget, 0x5c) == 0;
+    return std::memcmp(&mTarget, &static_cast<cAnimatedTextureMatrix *>(other)->mTarget, kAnimatedTextureMatrixParamBytes) == 0;
 }
 
 // ---- cAttributeFFScaleModelToViewTransform ----
@@ -572,16 +563,14 @@ cIGZUnknown *__cdecl cAttributeFFScaleModelToViewTransform::Create()
 
 cAttributeFFScaleModelToViewTransform::~cAttributeFFScaleModelToViewTransform() = default;
 
-void cAttributeFFScaleModelToViewTransform::Apply(void *ctx, void *item)
+void cAttributeFFScaleModelToViewTransform::Apply(cGeometryRenderContext *ctx, ShaderFrame *item)
 {
-    cShaderApplyItem *const it = Item(item);
+    ShaderFrame *const it = item;
     const float s = it->Value<float>(mScale.mIndex, mScale.mValue);
     nGZCompGeom::FramePlacement frame{};
-    frame.mMatrix[0] = frame.mMatrix[4] = frame.mMatrix[8] = 1.0f;
-    using SetScale = void(__thiscall *)(nGZCompGeom::FramePlacement *, float, float, float);
-    OriginalFunction<SetScale, 0x19d1f0>()(&frame, s, s, s);
+    frame.SetScale(s, s, s);
     frame.Compose(static_cast<const nGZCompGeom::FramePlacement *>(it->mTransform));
-    Context(ctx)->mState->SetWorld(&frame);
+    ctx->mState->SetWorld(&frame);
 }
 
 uint32_t cAttributeFFScaleModelToViewTransform::HashParams() { return JenkinsHash(&mScale, 8, 0); }

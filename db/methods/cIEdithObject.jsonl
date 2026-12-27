@@ -1,0 +1,3 @@
+{"iface": "cIEdithObject", "class": "cIEdithObject", "vtable": 0, "slot": 10, "name": "CollectHelpers", "ret": "void", "params": [{"name": "list", "type": "void*"}], "source": "lane 261213zc: fills HeldRefList of subobject helpers in GetFootprint/GetNodePosition", "lane": "261213zc"}
+{"iface": "cIEdithObject", "class": "cIEdithObject", "vtable": 0, "slot": 12, "name": "OnResetMain", "ret": "void", "params": [], "source": "lane 261213zc: called in cTSObject::ResetObjectData (0x53ccb0)", "lane": "261213zc"}
+{"iface": "cIEdithObject", "class": "cIEdithObject", "vtable": 0, "slot": 13, "name": "OnResetComplete", "ret": "void", "params": [], "source": "lane 261213zc: called at end of cTSObject::ResetObjectData (0x53ccb0)", "lane": "261213zc"}

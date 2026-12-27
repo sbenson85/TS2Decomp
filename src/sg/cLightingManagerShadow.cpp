@@ -1,10 +1,15 @@
 // nTSSG::cLightingManager::BuildSunShadowTexture (lane 261110a, scenegraph LG4h). See src/sg/cLightingManager.h.
-// Still the game's (original_calls): the scene graph system's getter 0x20defb.
+// The scene graph system's getter 0x20defb is ours (sg/RoofFaces.h).
+#include "sg/RoofFaces.h"
 #include "compgeom/ConvexMath.h"
 #include "misc/UtilitiesE.h"
 #include "rz/RZAutoRef.h"
+#include "sg/cImageData.h"
 #include "sg/cLightingManagerDetail.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cTextureImage.h"
 #include "sg/cTextureManager.h"
+#include "rz/StaticGetters.h"
 
 #include <cstring>
 
@@ -22,7 +27,12 @@ using nGZCompGeom::convex::SubS;
 constexpr uint32_t kImageClass = 0x1c4a276c;     // cImageData
 constexpr uint32_t kImageIid = 0xfc49f6ee;       // cIImageData
 constexpr uint32_t kTextureImageIid = 0x2a956da8; // cITextureImage
-constexpr uint32_t kImageFill = 0xffd964;        // the game's colour the two images start from
+// The colour the two images start from (the game's 0xffd964, read by nothing else): red, no other channel.
+} // namespace
+// Named so a test can tell it from the game's.
+extern const float kShadowImageFill[4];
+const float kShadowImageFill[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+namespace {
 constexpr float kRoundBias = 12582912.0f;        // 1.5 * 2^23: a float's low bits are then the integer nearest it
 constexpr float kPixelBias = 49152.0f;           // 1.5 * 2^15: the low bits are then 256 times the value, rounded
 
@@ -95,7 +105,7 @@ void Bent(const float *normal, const float *sun, float shadow, float base, float
 }
 
 struct AmbientMap {
-    const void *mImage; // a cIImageData
+    nGZSceneGraph::cIImageData *mImage;
     double mWidth, mHeight; // its level 0 size as unsigned, in doubles
     uint32_t mWidthMask, mHeightMask; // the size less one
 };
@@ -108,8 +118,8 @@ uint32_t Pixel(const AmbientMap &map, const float *uv, const cLightVector &tint)
     const float v = static_cast<float>((static_cast<double>(uv[1]) + 1.0) * 0.5 * map.mHeight);
     const uint32_t y = static_cast<uint32_t>(FloorToInt(v));
     float buffer[3];
-    // receiver: the ambient map, cIImageData::GetPixelRGB (slot 38: out, x, y, level)
-    const float *texel = Call<38, const float *>(map.mImage, buffer, x & map.mWidthMask, y & map.mHeightMask, 0u);
+    const float *texel = map.mImage->GetPixelRGB(buffer, static_cast<int32_t>(x & map.mWidthMask),
+                                                 static_cast<int32_t>(y & map.mHeightMask), 0);
     float colour[3];
     std::memcpy(colour, texel, sizeof colour);
     return 0xff000000u | ChannelByte(MulS(tint.x, colour[0])) << 16 | ChannelByte(MulS(tint.y, colour[1])) << 8 |
@@ -117,24 +127,25 @@ uint32_t Pixel(const AmbientMap &map, const float *uv, const cLightVector &tint)
 }
 
 // A new cImageData in `field` (the old one released first) of the size, one level, format 1, scale 1, one entry.
-void MakeImage(void *&field, int32_t width, int32_t height)
+void MakeImage(nGZSceneGraph::cIImageData *&field, int32_t width, int32_t height)
 {
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-    RZAutoRef *const ref = reinterpret_cast<RZAutoRef *>(&field)->Reset();
-    com->GetClassObject(kImageClass, kImageIid, &ref->mObject); // receiver: cIGZCOM (slot 3)
-    Call<6, void>(field, width, height, 1u, 1, 1.0f, 1u); // receiver: cIImageData::Init (slot 6)
+    cIGZCOM *const com = GZCOM();
+    Drop(field);
+    void *raw = nullptr;
+    com->GetClassObject(kImageClass, kImageIid, &raw);
+    field = static_cast<nGZSceneGraph::cIImageData *>(raw);
+    field->Init(width, height, 1u, 1, 1.0f, 1u);
 }
 
 } // namespace
 
 void cLightingManager::BuildSunShadowTexture()
 {
-    void *const system = OriginalFunction<void *(__cdecl *)(), 0x20defb>()();
-    void *const terrain = Call<40, void *>(system); // receiver: nTSSG::cTSSGSystem (slot 40, the terrain)
+    cINHoodTerrainGrid *const terrain = As<cITSSGSystemNHoodTerrain>(nTSSG::GetCachedSgSystem())->GetNHoodTerrain();
     if (!terrain) return;
     const uint32_t current = mCurrentSet;
     if (current >= static_cast<uint32_t>(mAmbientMaps.size()) || !mAmbientMaps.data()[current]) return;
-    Call<7, void>(terrain, &mGridWidth, &mGridHeight); // receiver: the terrain (slot 7, its grid size)
+    terrain->GetGridSize(&mGridWidth, &mGridHeight);
     mTerrainWidth = static_cast<int32_t>(mGridWidth - 1);
     mTerrainHeight = static_cast<int32_t>(mGridHeight - 1);
     mTerrainScale = 0.1f;
@@ -143,11 +154,10 @@ void cLightingManager::BuildSunShadowTexture()
     if (width <= 0 || height <= 0) return;
     if (!mShadeImage) {
         MakeImage(mShadeImage, width, height);
-        MakeImage(*const_cast<void **>(&mAmbientImage), width, height);
+        MakeImage(mAmbientImage, width, height);
     }
-    const float *const fill = GameAddress<const float>(kImageFill);
-    Call<18, void>(mShadeImage, fill, -1);   // receiver: cIImageData::Fill (slot 18: colour, level -1)
-    Call<18, void>(mAmbientImage, fill, -1); // receiver: cIImageData::Fill
+    mShadeImage->Fill(kShadowImageFill, -1);
+    mAmbientImage->Fill(kShadowImageFill, -1);
 
     const cLightSet &set = CurrentSet();
     const cLightVector direction = set.mLights[0].mDirection;
@@ -157,7 +167,7 @@ void cLightingManager::BuildSunShadowTexture()
     for (uint32_t row = 0; row < mGridHeight; ++row) {
         for (uint32_t column = 0; column < mGridWidth; ++column) {
             float point[3];
-            Call<8, void>(terrain, column, row, point); // receiver: the terrain (slot 8, a grid point; [2] its height)
+            terrain->GetPoint(column, row, point); // [2] its height
             mSunHeights.mGround.data()[mGridWidth * row + column] = point[2];
         }
     }
@@ -189,14 +199,14 @@ void cLightingManager::BuildSunShadowTexture()
     }
     mSunHeights.BuildShadow(&direction.x);
 
-    uint8_t *shade = Call<9, uint8_t *>(mShadeImage, 0u);     // receiver: cIImageData::LevelData (slot 9)
-    uint8_t *ambient = Call<9, uint8_t *>(mAmbientImage, 0u); // receiver: cIImageData::LevelData
-    const uint32_t pitch = Call<28>(mShadeImage, 0u);         // receiver: cIImageData::LevelPitch (slot 28)
+    uint8_t *shade = mShadeImage->LevelData(0);
+    uint8_t *ambient = mAmbientImage->LevelData(0);
+    const uint32_t pitch = static_cast<uint32_t>(mShadeImage->LevelPitch(0));
     const uint32_t stride = (pitch >> 2) * 4;
     AmbientMap map;
     map.mImage = mAmbientMaps.data()[mCurrentSet];
-    const uint32_t mapWidth = Call<26>(map.mImage, 0u);  // receiver: the ambient map, cIImageData::LevelWidth
-    const uint32_t mapHeight = Call<27>(map.mImage, 0u); // receiver: the ambient map, cIImageData::LevelHeight
+    const uint32_t mapWidth = static_cast<uint32_t>(map.mImage->LevelWidth(0));
+    const uint32_t mapHeight = static_cast<uint32_t>(map.mImage->LevelHeight(0));
     map.mWidth = static_cast<double>(mapWidth);
     map.mHeight = static_cast<double>(mapHeight);
     map.mWidthMask = mapWidth - 1;
@@ -206,7 +216,7 @@ void cLightingManager::BuildSunShadowTexture()
         uint32_t *const ambientRow = reinterpret_cast<uint32_t *>(ambient);
         for (uint32_t column = 0; column < static_cast<uint32_t>(mTerrainWidth); ++column) {
             float normal[3];
-            Call<9, void>(terrain, column, row, normal); // receiver: the terrain (slot 9, a grid point's normal)
+            terrain->GetNormal(column, row, normal);
             const uint32_t index = static_cast<uint32_t>(mSunHeights.mWidth) * row + column;
             const float ground = mSunHeights.mGround.data()[index];
             const float value = mSunHeights.mValues.data()[index];
@@ -221,21 +231,22 @@ void cLightingManager::BuildSunShadowTexture()
         ambient += stride;
     }
 
-    cIGZUnknown *const texture = nGZSceneGraph::cTextureHandle::At(&mShadeTexture)->Get();
+    cIGZUnknown *const texture = mShadeTexture.Get();
     if (!texture) return;
-    void *image = nullptr;
-    // receiver: the texture, cIGZUnknown::QueryInterface (slot 0) for its cITextureImage
-    if (Call<0, uint8_t>(texture, kTextureImageIid, &image)) {
-        // receiver: cITextureImage::GetImage (slot 11), twice
-        if (Call<11, void *>(image) && Call<11, void *>(image) == mShadeImage) {
-            Call<10, void>(image, mShadeImage); // receiver: cITextureImage::SetImage (slot 10)
+    void *raw = nullptr;
+    // The answer is tested, the out value released whenever it was written (a failed answer may still write it).
+    const bool answered = texture->QueryInterface(kTextureImageIid, &raw);
+    auto *const image = static_cast<nGZSceneGraph::cITextureImage *>(raw);
+    if (answered) {
+        if (image->GetImage() && image->GetImage() == mShadeImage) {
+            image->SetImage(mShadeImage);
         } else {
-            Call<9, void>(image, mShadeImage, 0u); // receiver: cITextureImage::Load (slot 9: image, levels)
-            // receiver: the material manager (0xae8900), slot 24 (0, 0); cTSSGSystem's frame passes (0, 1)
-            Call<24, void>(GetCachedQueriedObject(), 0u, 0u);
+            image->Load(mShadeImage, 0u);
+            // The material manager (0xae8900), slot 24 (0, 0); cTSSGSystem's frame passes (0, 1).
+            GetCachedQueriedObject()->ReloadAll(nullptr, 0u);
         }
     }
-    if (image) Call<2, void>(image); // receiver: cITextureImage, cIGZUnknown::Release (slot 2)
+    if (image) image->Release();
 }
 
 } // namespace nTSSG

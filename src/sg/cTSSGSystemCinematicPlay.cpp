@@ -1,41 +1,62 @@
 // nTSSG::cTSSGSystem: playing the cinematic (slot 28, lane JD). See src/sg/cTSSGSystem.h.
 #include "sg/cTSSGSystem.h"
+#include "rz/ServiceGetters.h"
+#include "sg/cTSSGSystemRefs.h"
 
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "audio/cTSAudioEvent.h"
+#include "gz/cGZSndSys.h"
+#include "ts/cTSConfigurationManager.h"
+#include "ui/cTSMainToolbar.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cITSPerson.h"
+#include "sg/cIViewerRefNode.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cCinematicScene.h"
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cTSCameraGenericController.h"
+#include "sg/cObject.h"
+#include "sg/cSceneManager.h"
+#include "sg/cWallManager.h"
+#include "world/cWorldDB.h"
+#include "sg/cIAnimRequest.h"
+#include "sg/cActiveAnimLookAt.h"
+#include "sg/cIChoreoRequestLookAt.h"
+#include "sg/cIChoreoQueue.h"
+#include "sg/cEventKeyList.h"
+#include "sg/cIChoreoRequest.h"
+#include "sg/cICustomAnimTimer2.h"
 #include "gz/cFileParser.h"
+#include "gz/cIGZCOM.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
 #include "rz/cRZIniFile.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
+#include "sg/AnimTrackRecords.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGUtilities.h"
+#include "world/WorldService.h"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <utility>
 
 namespace {
 
+using nGZSceneDBAnim::cICinematicScene;
+using nGZSceneDBAnim::cIAnimResource;
 using nTSSG::cTSSGCinematicActor;
 using nTSSG::cTSSGSystem;
 using nTSSG::SGLocalString;
 using nTSSG::SGVirtualRef;
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
 
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
+using nTSSG::VirtualBase;
 
 // A reference released through its virtual base (table at +kVbptr, entry 1, slot 2) when it goes.
 template <uint32_t kVbptr> struct BaseRef {
@@ -45,7 +66,7 @@ template <uint32_t kVbptr> struct BaseRef {
     BaseRef &operator=(const BaseRef &) = delete;
     ~BaseRef()
     {
-        if (object) Call<2>(VirtualBase(object, kVbptr, 1));
+        if (object) static_cast<cIGZUnknown *>(VirtualBase(object, kVbptr, 1))->Release();
     }
 };
 
@@ -57,21 +78,21 @@ struct Held {
     Held &operator=(const Held &) = delete;
     ~Held()
     {
-        if (object) Call<2>(object);
+        if (object) static_cast<cIGZUnknown *>(object)->Release();
     }
 };
 
-// Game text: mRefB4's animated entry, the delimiter of an actor's animation list, the empty text, the camera track's
+// Game text: mViewService's animated entry, the delimiter of an actor's animation list, the empty text, the camera track's
 // name, the tag both kinds of track are recorded with, the hiding property and the three cleanup names.
-constexpr uint32_t kAnimatedEntry = 0xdadff8;
-constexpr uint32_t kListDelimiter = 0xdaa6c0;
-constexpr uint32_t kEmptyText = 0xd9b9d0;
-constexpr uint32_t kCameraTrack = 0xdae010;
-constexpr uint32_t kTrackTag = 0xdae798;
-constexpr uint32_t kHidingProperty = 0xdaf004;
-constexpr uint32_t kCleanUpNames[] = {0xdae494, 0xdae4a0, 0xdae4ac};
+constexpr char kAnimatedEntry[] = "Animated";
+constexpr char kListDelimiter[] = ",";
+constexpr char kEmptyText[] = "";
+constexpr char kCameraTrack[] = "cinecam";
+constexpr char kTrackTag[] = "cin";
+constexpr char kHidingProperty[] = "ObjectHiding";
+constexpr const char *kCleanUpNames[] = {"Cinematic1", "Cinematic2", "Cinematic3"};
 constexpr uint32_t kCleanUpKind = 4;
-constexpr uint32_t kCleanUpFlags = 0xf;
+constexpr uint32_t kLayerSkipFlag = 0xf;
 // Interfaces and framework classes.
 constexpr uint32_t kAnimatedIid = 0xad374e09;
 constexpr uint32_t kChannelsIid = 0x5a69d3d5;
@@ -93,32 +114,12 @@ constexpr uint32_t kChannelValue = 0x26ac;
 constexpr uint32_t kOne = 0x3f800000;
 constexpr uint32_t kBlendRate = 0x43695555;
 constexpr uint32_t kBlendEpsilon = 0x3a83126f;
-constexpr uint32_t kCinematicWatch = 0x10cc848;
-constexpr uint32_t kWallLevels = 10;
+constexpr uint32_t kCinematicPanelMode = 10;
 constexpr uint32_t kHidingMode = 3;
 constexpr uint32_t kNormalMode = 1;
 // The error codes written to *error.
 enum : int32_t { kActorGone = 0x89, kNoCamera = 0x99 };
-// The object's own slots: find an animation, end the cinematic.
-constexpr int kSelfFindAnimation = 26;
-constexpr int kSelfEnd = 29;
-
-// The scene-graph helpers (ours, sg/SGUtilities.h) and the game functions not replaced yet.
-nGZSceneGraph::cICompositionTreeNode *TreeNode(void *object)
-{
-    return static_cast<nGZSceneGraph::cICompositionTreeNode *>(object);
-}
-void *AnimatedOf(void *object) { return nGZSceneGraph::AnimatedFaceOf(TreeNode(object)); }
-void *ChannelOwner(void *animated) { return nGZSceneGraph::ChannelOwnerOf(animated); }
-const char *ObjectName(void *object) { return nGZSceneGraph::GetNodeTag(TreeNode(object)); }
-void *SoundProbe() { return OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()(); }
-void *TileService() { return OriginalFunction<void *(__cdecl *)(), 0x212e61>()(); }
-void CleanUpNamed(void *object, uint32_t name)
-{
-    // Here render layer `name` is added (slot 29's call, 0x255250, removes it instead).
-    nGZSceneGraph::SetLayersByFlag(TreeNode(object), kCleanUpKind, GameAddress<const char>(name), nullptr,
-                                   kCleanUpFlags);
-}
+void *SoundProbe() { return GetCachedSoundProbe(); }
 // 0xae4ef0: the blend of `animation` into *out.
 float FloatBits(uint32_t bits) { return std::bit_cast<float>(bits); }
 void MakeBlend(void **out, void *animation)
@@ -132,24 +133,15 @@ void Attach(void **out, void *target, void *scene, const void *placement, void *
             void *blend, uint8_t tag, void *events)
 {
     nGZSceneGraph::AttachAnimation(out, target, scene, placement, animation, int32_t(now), int32_t(start), 0.0f,
-                                   FloatBits(kOne), 5, 2, 0.0f, blend, tag, 1, FloatBits(kOne), 0.0f, 0, 0, events, 0,
-                                   1);
+                                   FloatBits(kOne), 5, 2, 0.0f, blend, tag, 1, FloatBits(kOne), 0.0f, nullptr, nullptr,
+                                   events, 0, 1);
 }
-// 0x26cbe0 (30 words, __cdecl): records a track.
-constexpr size_t kRecordWords = 30;
-template <size_t> using Word = uint32_t;
-template <size_t... I> void RecordWith(std::index_sequence<I...>, const uint32_t *words)
-{
-    OriginalFunction<void(__cdecl *)(Word<I>...), 0x26cbe0>()(words[I]...);
-}
-void Record(const uint32_t (&words)[kRecordWords]) { RecordWith(std::make_index_sequence<kRecordWords>(), words); }
-uint32_t Bits(const void *p) { return uint32_t(reinterpret_cast<uintptr_t>(p)); }
-
 // The flag bits of an actor entry name the cleanups its object gets.
-void CleanUp(void *object, uint32_t flags)
+void CleanUp(nGZSceneGraph::cICompositionTreeNode &node, uint32_t flags)
 {
     for (uint32_t i = 0; i < 3; ++i)
-        if (flags & (1u << i)) CleanUpNamed(object, kCleanUpNames[i]);
+        if (flags & (1u << i))
+            nGZSceneGraph::SetLayersByFlag(&node, kCleanUpKind, kCleanUpNames[i], nullptr, kLayerSkipFlag);
 }
 
 // Floats within 32 units in the last place (the original's integer compare of their ordered bits).
@@ -164,8 +156,10 @@ bool Close(uint32_t a, uint32_t b)
     return (d >> 5) == (d >> 31);
 }
 // A placement (position, then rotation, or the same rotation negated) that already matches the target.
-bool SamePlacement(const uint32_t *current, const uint32_t *target)
+bool SamePlacement(const float (&actual)[7], const float (&expected)[7])
 {
+    const auto current = std::bit_cast<std::array<uint32_t, 7>>(actual);
+    const auto target = std::bit_cast<std::array<uint32_t, 7>>(expected);
     for (int i = 0; i < 3; ++i)
         if (!Close(current[i], target[i])) return false;
     bool same = true;
@@ -184,128 +178,124 @@ int32_t Level(int16_t level) { return level > 0 ? level - 1 : level; }
 // The events object of the framework (a reference at +0 of its virtual-base table) and its face (entry 2).
 void *EventsFace(void *events) { return events ? VirtualBase(events, 0, 2) : nullptr; }
 
+} // namespace
+
+namespace nTSSG {
+
 // One actor with an animated face: its channels set (unless already of the kept kind), its placement matched to the
 // camera holder's when the cinematic asks, then each animation of its list attached and recorded one after another.
-void PlayActor(cTSSGSystem *self, void *object, void *animated, uint32_t index, uint32_t now)
+void cTSSGSystem::PlayActor(void *object, void *animated, uint32_t index, uint32_t now)
 {
-    if (void *owner = ChannelOwner(animated)) {
-        void *channel = Call<8, void *>(owner);
-        if (channel && Call<14, uint32_t>(channel) != kKeptKind) {
-            Call<2>(owner, channel, kSetKind, now, 0u, 0u);
+    if (auto *owner = As<nGZSceneDBAnim::cIActiveAnimLookAt>(nGZSceneGraph::ChannelOwnerOf(animated))) {
+        auto *channel = owner->Target();
+        if (channel && channel->LookState() != kKeptKind) {
+            owner->SetState(channel, kSetKind, now, 0, 0);
             Held channels;
-            if (Call<0, uint8_t>(Call<120, void *>(object), kChannelsIid, &channels.object)) {
-                for (uint32_t c : kChannels) Call<11>(channels.object, c, c == 0x2b ? kChannelValue : 0u, 1u);
+            if (As<nTSSG::cIObject>(object)->GetOwner()->QueryInterface(kChannelsIid, &channels.object)) {
+                for (uint32_t field : kChannels)
+                    As<ifaces::cITSPerson>(channels.object)->SetPersonData(field, field == 0x2b ? kChannelValue : 0u, 1u);
             }
         }
     }
-    if (!*Call<15, const char *>(self->mCinematic, index)) return;
-    if (Call<13, uint8_t>(self->mCinematic, index)) {
-        void *holder = Call<120, void *>(self->mCinematicRef128);
-        Call<92>(holder);
-        uint32_t pose[3];
-        Call<42>(holder, pose);
-        Call<171>(Call<120, void *>(object), pose, 0u, 1u);
-        uint32_t level = Call<43, uint32_t>(holder);
-        Call<170>(Call<120, void *>(object), &level, 1u);
-        uint32_t target[7], current[7];
-        Call<54>(self->mCinematicRef128, target);
-        Call<54>(object, current);
-        if (!SamePlacement(current, target)) {
-            Call<63>(object, target);
-            Call<54>(object, current);
+    if (!*As<cICinematicScene>(mCinematic)->GetAutoAnimList(index)) return;
+    if (As<cICinematicScene>(mCinematic)->IsAutoOrigin(index)) {
+        auto *holder = As<nTSSG::cIObject>(mCinematicSelection)->GetOwner();
+        holder->GetName();
+        float pose[3];
+        holder->GetDefinitionKey(pose);
+        As<nTSSG::cIObject>(object)->GetOwner()->SetPosition(pose, 0, 1);
+        int32_t level = holder->GetFacingNotch();
+        As<nTSSG::cIObject>(object)->GetOwner()->SetFacing(&level, 1);
+        const auto target = As<nTSSG::cIObject>(mCinematicSelection)->GetWorldTransform();
+        auto current = As<nTSSG::cIObject>(object)->GetWorldTransform();
+        if (!SamePlacement(current.mValues, target.mValues)) {
+            As<nTSSG::cIObject>(object)->SetTransform(&target);
+            As<nTSSG::cIObject>(object)->GetWorldTransform();
         }
-        Call<35>(animated);
+        As<nGZSceneDBAnim::cIChoreoQueue>(animated)->RefreshNodes();
     }
 
     int32_t offset = 0;
-    SGLocalString list(Call<15, const char *>(self->mCinematic, index));
-    const char *delimiter = GameAddress<const char>(kListDelimiter);
+    SGLocalString list(As<cICinematicScene>(mCinematic)->GetAutoAnimList(index));
+    const char *delimiter = kListDelimiter;
     while (!list.value.mString.empty()) {
         SGLocalString token;
         if (list.value.Find(delimiter, 0, true) != -1) {
             cRZString piece;
             reinterpret_cast<cRZIniStringHelpers *>(&list.value)->SplitOff(&piece, delimiter);
             token.value.mString.assign(piece.mString.data(), piece.mString.size());
-            piece.Destruct();
         } else {
             token.value.mString.assign(list.value.mString.data(), list.value.mString.size());
-            list.value.mString.assign(GameAddress<const char>(kEmptyText));
+            list.value.mString.assign(kEmptyText);
         }
         reinterpret_cast<cRZIniStringHelpers *>(&token.value)->TrimBoth();
         if (token.value.mString.empty()) continue;
         BaseRef<4> animation;
-        if (!Call<kSelfFindAnimation, uint8_t>(self, token.Text(), &animation.object, 0u)) continue;
+        if (!FindAnimation(token.Text(), &animation.object, 0u)) continue;
         BaseRef<4> blend;
         MakeBlend(&blend.object, animation.object);
         BaseRef<0> events;
-        Call<3>(GetDirectorFrameworkObject(), kEventsClass, kEventsIid, &events.object);
+        GZCOM()->GetClassObject(kEventsClass, kEventsIid, &events.object);
         BaseRef<4> attached;
         const uint32_t from = uint32_t(offset) + now;
         Attach(&attached.object, animated, nullptr, nullptr, animation.object, now, from, blend.object,
-               self->mField163, EventsFace(events.object));
-        Call<1>(animated, now, 0u, 1u, 0u, 0u);
-        void *nameObject = Call<17, void *>(animation.object);
-        const uint32_t nameId = nameObject ? Call<13, uint32_t>(Call<17, void *>(animation.object)) : 0;
+               mCinematicMirrored, EventsFace(events.object));
+        As<nGZSceneDBAnim::cIChoreoQueue>(animated)->Update(now, 0, true, false, 0);
+        void *nameObject = As<cIAnimResource>(animation.object)->EventChannelConst();
+        const uint32_t nameId = nameObject ? As<nGZSceneDBAnim::cIEventKeyList>(As<cIAnimResource>(animation.object)->EventChannelConst())->Count() : 0;
         SGLocalString name;
-        if (ObjectName(object)) name.value.mString.assign(ObjectName(object));
-        const int32_t kind = Call<47, int16_t>(Call<120, void *>(object));
-        const uint8_t b2 = Call<55, uint8_t>(animation.object, 2u);
-        const uint8_t b1 = Call<55, uint8_t>(animation.object, 1u);
-        const uint8_t b0 = Call<55, uint8_t>(animation.object, 0u);
-        const uint8_t b53 = Call<53, uint8_t>(animation.object);
-        const uint32_t d9 = Call<50, uint32_t>(animation.object, 9u);
-        const uint32_t d7 = Call<50, uint32_t>(animation.object, 7u);
-        const uint32_t d8 = Call<50, uint32_t>(animation.object, 8u);
-        const uint32_t d52 = Call<52, uint32_t>(animation.object);
-        void *model = Call<120, void *>(object);
-        const char *label = Call<17, const char *>(VirtualBase(animation.object, 4, 1));
-        const uint32_t words[kRecordWords] = {Bits(label), Bits(name.Text()), 0, Bits(model), from, 0,
-                                              attached.object != nullptr, 1, self->mField163, Bits(GameAddress<const char>(kTrackTag)),
-                                              2, 0, 0, 0, 1, d52, d8, d7, d9, b53, b0, b1, b2, nameId, 0, 0, 0xffffffffu, 0,
-                                              0, uint32_t(kind)};
-        Record(words);
-        offset = Advance(offset, Call<36, double>(animation.object));
+        if (nGZSceneGraph::GetNodeTag(As<cIObject>(object))) name.value.mString.assign(nGZSceneGraph::GetNodeTag(As<cIObject>(object)));
+        const int32_t kind = int16_t(As<nTSSG::cIObject>(object)->GetOwner()->GetObjectId());
+        const uint8_t b2 = As<cIAnimResource>(animation.object)->AnyTargetChainMatches(2u);
+        const uint8_t b1 = As<cIAnimResource>(animation.object)->AnyTargetChainMatches(1u);
+        const uint8_t b0 = As<cIAnimResource>(animation.object)->AnyTargetChainMatches(0u);
+        const uint8_t b53 = As<cIAnimResource>(animation.object)->HeaderFlagBit0();
+        const uint32_t d9 = As<cIAnimResource>(animation.object)->CountTargetsOfKind(9u);
+        const uint32_t d7 = As<cIAnimResource>(animation.object)->CountTargetsOfKind(7u);
+        const uint32_t d8 = As<cIAnimResource>(animation.object)->CountTargetsOfKind(8u);
+        const uint32_t d52 = As<cIAnimResource>(animation.object)->CountValidTargets();
+        auto *model = As<nTSSG::cIObject>(object)->GetOwner();
+        const char *label = As<cIAnimResource>(animation.object)->GetName();
+        nTSSG::RecordAnimationTrack(label, name.Text(), 0, model, from, 0,
+                                    attached.object != nullptr, 1, mCinematicMirrored, kTrackTag,
+                                    2, 0, 0, 0, 1, d52, d8, d7, d9, b53, b0, b1, b2, nameId, 0, 0, -1, 0, 0, uint32_t(kind));
+        offset = Advance(offset, As<cIAnimResource>(animation.object)->Word0AsFloat());
     }
 }
-
-} // namespace
-
-namespace nTSSG {
 
 uint8_t cTSSGSystem::PlayCinematic(int32_t start, int32_t *error)
 {
     *error = -1;
     for (cTSSGCinematicActor *it = mCinematicActors.data(), *end = it + mCinematicActors.size(); it != end; ++it) {
-        if (it->mObject.mObject && !Call<120, void *>(it->mObject.mObject)) {
-            Call<kSelfEnd>(this, 1u);
+        if (it->mObject.mObject && !As<cIObject>(it->mObject.mObject)->GetOwner()) {
+            EndCinematic(1);
             *error = kActorGone;
             return 0;
         }
     }
 
-    // The camera: the scene manager's animated face, when the cinematic is held and mRefB4's animated entry answers.
+    // The camera: the scene manager's animated face, when the cinematic is held and mViewService's animated entry answers.
     BaseRef<4> camera;
-    const uint32_t now = Call<11, uint32_t>(VirtualBase(mRefB0.mObject, 4, 2));
-    uint32_t placement[7];
-    Call<54>(mCinematicRef128, placement);
-    if (mCinematicHeld && mRefB4.mObject) {
-        const int32_t index = Call<35, int32_t>(mRefB4.mObject, GameAddress<const char>(kAnimatedEntry));
+    const uint32_t now = As<cICustomAnimTimer2>(mAnimTimer.mObject)->GetTicks();
+    const auto placement = As<cIObject>(mCinematicSelection)->GetWorldTransform();
+    if (mCinematicHeld && mViewService.mObject) {
+        const int32_t index = As<cITSCameraControllerManager>(mViewService.mObject)->FindController(kAnimatedEntry);
         if (index != -1) {
-            void *entry = Call<36, void *>(mRefB4.mObject, index);
+            auto *entry = As<cITSCameraControllerManager>(mViewService.mObject)->GetController(index);
             void *animated = nullptr;
-            if (Call<0, uint8_t>(VirtualBase(entry, 4, 1), kAnimatedIid, &animated) &&
-                Call<18, void *>(mSceneManager.mObject)) {
-                if (void *face = AnimatedOf(Call<18, void *>(mSceneManager.mObject))) {
-                    Call<1>(VirtualBase(face, 4, 1));
+            if (entry->QueryInterface(kAnimatedIid, &animated) &&
+                As<cISceneManager>(mSceneManager.mObject)->GetViewer()) {
+                if (void *face = nGZSceneGraph::AnimatedFaceOf(As<cISceneManager>(mSceneManager.mObject)->GetViewer())) {
+                    As<cIGZUnknown>(VirtualBase(face, 4, 1))->AddRef();
                     camera.object = face;
                 }
             }
-            if (animated) Call<2>(VirtualBase(animated, 0, 1));
+            if (animated) As<cIGZUnknown>(VirtualBase(animated, 0, 1))->Release();
         }
     }
     mCinematicHeld = 0;
     if (!camera.object) {
-        Call<kSelfEnd>(this, 1u);
+        EndCinematic(1);
         if (*error == -1) *error = kNoCamera;
         return 0;
     }
@@ -316,109 +306,108 @@ uint8_t cTSSGSystem::PlayCinematic(int32_t start, int32_t *error)
          ++it, ++index) {
         void *object = it->mObject.mObject;
         if (!object) continue;
-        if (*Call<14, const char *>(mCinematic, index)) Call<78>(object, Call<14, const char *>(mCinematic, index), 1u);
-        if (void *animated = AnimatedOf(object)) PlayActor(this, object, animated, index, now);
-        CleanUp(object, it->mValue);
+        if (*As<cICinematicScene>(mCinematic)->GetAutoModel(index)) As<nTSSG::cIObject>(object)->LoadModel(As<cICinematicScene>(mCinematic)->GetAutoModel(index), 1u);
+        if (void *animated = nGZSceneGraph::AnimatedFaceOf(As<cIObject>(object))) PlayActor(object, animated, index, now);
+        CleanUp(*As<cIObject>(object), it->mValue);
     }
     for (cTSSGCinematicActor *it = mCinematicExtras.data(), *end = it + mCinematicExtras.size(); it != end; ++it) {
         void *object = it->mObject.mObject;
-        Call<97>(object, 1u);
-        CleanUp(object, it->mValue);
+        As<nTSSG::cIObject>(object)->ResetState(true);
+        CleanUp(*As<cIObject>(object), it->mValue);
     }
 
-    mCinematicRestore = Call<7, uint32_t>(mRefB0.mObject);
-    Call<1>(mRefB0.mObject, 1u);
-    auto *watch = GameAddress<cRZStopwatch>(kCinematicWatch);
+    mCinematicRestore = As<cICustomAnimTimer2>(mAnimTimer.mObject)->GetMaxDelta();
+    As<cICustomAnimTimer2>(mAnimTimer.mObject)->SetMaxDelta(1);
+    auto *watch = &ts2_rva_10cc848;
     nGZCommandParser::ResetStopwatch(watch);
     watch->Start();
     if (void *probe = SoundProbe()) {
         Held message;
-        Call<3>(GetDirectorFrameworkObject(), kMessageClass, kMessageIid, &message.object);
+        GZCOM()->GetClassObject(kMessageClass, kMessageIid, &message.object);
         if (message.object) {
-            Call<5>(message.object, kMessageId);
-            Call<12>(message.object, kMessageKey, 1u);
-            Call<12>(probe, message.object);
+            As<cITSAudioEvent>(message.object)->SetEventId(kMessageId);
+            As<cITSAudioEvent>(message.object)->SetUint32(kMessageKey, 1u);
+            As<cIGZSndSys>(probe)->QueueEvent(As<cITSAudioEvent>(message.object));
         }
     }
-    mField2C4 = 0;
+    mPrerenderFramesLeft = 0;
 
     // The view settings saved and set for the cinematic (render option 8 keeps them), the hiding property, the walls.
-    if (void *settings = GetCachedSingletonB()) {
-        mCinematicSaved[0] = Call<26, uint32_t>(settings);
-        uint32_t level = uint32_t(Level(Call<36, int16_t>(Call<120, void *>(mCinematicRef128))));
-        if (mObjectHiding) level = Call<89, uint32_t>(TileService());
-        if (!mRenderOptions[8]) Call<27>(settings, level);
-        mCinematicSaved[1] = Call<28, uint32_t>(settings);
-        if (!mRenderOptions[8]) Call<29>(settings, mObjectHiding ? kHidingMode : kNormalMode);
+    if (auto *settings = As<cITSMainToolbar>(GetCachedSingletonB())) {
+        mCinematicSaved[0] = settings->Level();
+        uint32_t level = uint32_t(Level(As<cIObject>(mCinematicSelection)->GetOwner()->GetCategory()));
+        if (mObjectHiding) level = worldsvc::GetWorldDB()->GetMaxLevel();
+        if (!mRenderOptions[8]) settings->SetLevel(level);
+        mCinematicSaved[1] = settings->View();
+        if (!mRenderOptions[8]) settings->SetView(mObjectHiding ? kHidingMode : kNormalMode);
         if (mObjectHiding) {
-            if (void *properties = Call<21, void *>(GetCachedSingleton())) {
-                Call<14>(properties, GameAddress<const char>(kHidingProperty), &mObjectHidingValue);
-                Call<13>(properties, GameAddress<const char>(kHidingProperty), 1u);
+            if (auto *properties = As<cITSConfigurationManager>(TSGlobals()->GetConfigurationManager())) {
+                properties->GetOptionValue(kHidingProperty, &mObjectHidingValue);
+                properties->SetOptionValue(kHidingProperty, 1u);
             }
         }
-        mCinematicSaved[2] = Call<23, uint32_t>(settings);
+        mCinematicSaved[2] = settings->PanelMode();
         if (!mRenderOptions[8]) {
-            Call<25>(settings, kWallLevels, 1u);
+            settings->SetPanelMode(kCinematicPanelMode, 1u);
             if (mWallManager.mObject) {
-                Call<16>(mWallManager.mObject);
+                As<cIWallManager>(mWallManager.mObject)->ClearCutawayPoints();
                 for (cTSSGCinematicActor *it = mCinematicActors.data(), *end = it + mCinematicActors.size(); it != end;
                      ++it) {
                     void *object = it->mObject.mObject;
                     if (!object) continue;
-                    uint32_t where[7];
-                    Call<54>(object, where);
-                    const int32_t floor = Level(Call<36, int16_t>(Call<120, void *>(object)));
-                    uint32_t spot[3] = {where[0], where[1], uint32_t(floor)};
-                    Call<15>(mWallManager.mObject, spot);
+                    const auto where = As<cIObject>(object)->GetWorldTransform();
+                    const int32_t floor = Level(As<nTSSG::cIObject>(object)->GetOwner()->GetCategory());
+                    const nTSWorld::WorldPoint spot{where.mValues[0], where.mValues[1], floor};
+                    As<cIWallManager>(mWallManager.mObject)->AddCutawayPoint(&spot);
                 }
-                Call<21>(mWallManager.mObject, 1u);
+                As<cIWallManager>(mWallManager.mObject)->SetUseCutawayPoints(true);
             }
         }
     }
 
     // The camera tracks: each part in turn from `start` (the original does not bound the parts by the vector); the
     // last one's track gets the new controller.
-    const uint32_t parts = Call<6, uint32_t>(mCinematic);
+    const uint32_t parts = As<cICinematicScene>(mCinematic)->GetUnidentified2c();
     const SGVirtualRef *part = mCinematicRefs.data();
     int32_t cue = start;
     for (uint32_t k = 1; k <= parts; ++k, ++part) {
         BaseRef<4> blend;
         MakeBlend(&blend.object, part->mObject);
         BaseRef<0> events;
-        Call<3>(GetDirectorFrameworkObject(), kEventsClass, kEventsIid, &events.object);
+        GZCOM()->GetClassObject(kEventsClass, kEventsIid, &events.object);
         BaseRef<4> attached;
         void *eventsFace = EventsFace(events.object);
         const uint32_t from = uint32_t(cue) + now;
-        Attach(&attached.object, camera.object, Call<17, void *>(mSceneManager.mObject), placement, part->mObject, now,
-               from, blend.object, mField163, eventsFace);
-        void *nameObject = Call<17, void *>(part->mObject);
-        const uint32_t nameId = nameObject ? Call<13, uint32_t>(Call<17, void *>(part->mObject)) : 0;
-        const uint8_t b53 = Call<53, uint8_t>(part->mObject);
-        const uint32_t d52 = Call<52, uint32_t>(part->mObject);
-        const char *label = Call<17, const char *>(VirtualBase(part->mObject, 4, 1));
-        const uint32_t words[kRecordWords] = {Bits(label), Bits(GameAddress<const char>(kCameraTrack)), 0, 0, from, 0,
-                                              attached.object != nullptr, 1, mField163, Bits(GameAddress<const char>(kTrackTag)),
-                                              2, 0, 0, 0, 1, d52, 0, 0, 0, b53, 0, 0, 0, nameId, 0, 0, 0xffffffffu, 0, 0, 0};
-        Record(words);
-        cue = Advance(cue, Call<36, double>(part->mObject));
+        Attach(&attached.object, camera.object, As<cISceneManager>(mSceneManager.mObject)->GetScene(), &placement, part->mObject, now,
+               from, blend.object, mCinematicMirrored, eventsFace);
+        void *nameObject = As<cIAnimResource>(part->mObject)->EventChannelConst();
+        const uint32_t nameId = nameObject ? As<nGZSceneDBAnim::cIEventKeyList>(As<cIAnimResource>(part->mObject)->EventChannelConst())->Count() : 0;
+        const uint8_t b53 = As<cIAnimResource>(part->mObject)->HeaderFlagBit0();
+        const uint32_t d52 = As<cIAnimResource>(part->mObject)->CountValidTargets();
+        const char *label = As<cIAnimResource>(part->mObject)->GetName();
+        RecordAnimationTrack(label, kCameraTrack, 0, nullptr, from, 0,
+                             attached.object != nullptr, 1, mCinematicMirrored, kTrackTag,
+                             2, 0, 0, 0, 1, d52, 0, 0, 0, b53, 0, 0, 0, nameId, 0, 0, -1, 0, 0, 0);
+        cue = Advance(cue, As<cIAnimResource>(part->mObject)->Word0AsFloat());
         if (k == parts) {
-            void *framework = GetDirectorFrameworkObject();
-            if (void *old = mRef124.mObject) {
-                mRef124.mObject = nullptr;
-                Call<2>(VirtualBase(old, 4, 1));
+            cIGZCOM *framework = GZCOM();
+            if (void *old = mCinematicController.mObject) {
+                mCinematicController.mObject = nullptr;
+                As<cIGZUnknown>(VirtualBase(old, 4, 1))->Release();
             }
-            Call<3>(framework, kControllerClass, kControllerIid, &mRef124.mObject);
-            void *controller = mRef124.mObject;
-            Call<3>(controller, Call<17, const char *>(VirtualBase(part->mObject, 4, 1)));
-            Call<4>(mRef124.mObject, GameAddress<const char>(kTrackTag));
-            Call<7>(mRef124.mObject, attached.object ? VirtualBase(attached.object, 4, 2) : nullptr);
-            Call<8>(mRef124.mObject, 0u);
-            Call<9>(mRef124.mObject, 0u);
-            Call<10>(mRef124.mObject, 0u);
-            Call<12>(mRef124.mObject, 0u);
+            framework->GetClassObject(kControllerClass, kControllerIid, &mCinematicController.mObject);
+            auto *controller = As<cIAnimRequest>(mCinematicController.mObject);
+            controller->SetAnimName(As<cIAnimResource>(part->mObject)->GetName());
+            As<cIAnimRequest>(mCinematicController.mObject)->SetTag(kTrackTag);
+            As<cIAnimRequest>(mCinematicController.mObject)->SetChoreoRequest(
+                attached.object ? As<nGZSceneDBAnim::cIChoreoRequest>(VirtualBase(attached.object, 4, 2)) : nullptr);
+            As<cIAnimRequest>(mCinematicController.mObject)->SetStackObjectId(0);
+            As<cIAnimRequest>(mCinematicController.mObject)->SetBehaviorGuid(0);
+            As<cIAnimRequest>(mCinematicController.mObject)->SetEventTree(0);
+            As<cIAnimRequest>(mCinematicController.mObject)->SetInterruptible(false);
         }
     }
-    Call<1>(camera.object, now, 0u, 1u, 0u, 0u);
+    As<nGZSceneDBAnim::cIChoreoQueue>(camera.object)->Update(now, 0, true, false, 0);
     return 1;
 }
 

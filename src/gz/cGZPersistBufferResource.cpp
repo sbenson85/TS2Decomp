@@ -1,17 +1,17 @@
-// cGZPersistBufferResource: the persist resource of an image (module 0x9b5fd0-0x9b8e00, /O2). Lane NU. The class's header
+// cGZPersistBufferResource: the persist resource of an image (module 0x9b5fd0-0x9b8e00, /O2). The class's header
 // holds the layout and the faces; this file the slots, the three readers (BMP record 0x9b6930, TGA record 0x9b77b0, BMP file
 // 0x9b6c30) and what they share: the bitmap converter 0x9b8140, its support check 0x9b8db0 and the two dithers 0x9b88e0 /
-// 0x9b8b40. The TGA reader's pixel converter (0x9cd6a0 / 0x9cd830 -> 0x9cea90 / 0x9cd890) is another class's code: original
-// calls.
+// 0x9b8b40. The TGA reader's pixel converter is ours throughout (gzpixel::PixelFormatDesc::Assign 0x9cd6a0,
+// PixelFormatConverter::Build 0x9cea90, ::Convert 0x9cd890).
 #include "gz/cGZPersistBufferResource.h"
 
-#include "game/game.h"
-#include "game/original.h"
+#include "gz/PixelFormatConverter.h"
 #include "gz/cIGZCOM.h"
 #include "ifaces/cIGZPersistDBSerialRecord.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZString.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -27,48 +27,17 @@ using Record = ifaces::cIGZPersistDBSerialRecord;
 
 constexpr uint16_t kBmpMagic = 0x4d42; // "BM"
 
-// The pixel converter the TGA reader drives (another class's functions, not yet ours). A pixel format record is five words:
-// bits per pixel, then the alpha, red, green and blue masks.
-struct PixelFormatWords {
-    uint32_t bits;
-    uint32_t alpha;
-    uint32_t red;
-    uint32_t green;
-    uint32_t blue;
-};
-static_assert(sizeof(PixelFormatWords) == 0x14);
-constexpr size_t kConverterSize = 0x1010; // four 256-entry tables, then the two byte counts (+0x1000 / +0x1004)
-
-// 0x9cd6a0 (ret 4): `out` the pixel format record of a buffer colour type.
-void MakePixelFormat(PixelFormatWords *out, const cGZColorType *type)
+// 0x9cd830 is a 22-byte forwarder (this, a, b) to 0x9cea90; db/library-matches.jsonl misidentifies the forwarder 0x9cd830
+// as a std::map constructor (matching bytes), whereas its target 0x9cea90 is our gzpixel::PixelFormatConverter::Build.
+void BuildConverter(gzpixel::PixelFormatConverter *converter, const gzpixel::PixelFormatDesc &first,
+                    const gzpixel::PixelFormatDesc &second)
 {
-    OriginalFunction<void *(__thiscall *)(void *, const void *), 0x9cd6a0>()(out, type);
+    converter->Build(&first, &second);
 }
-// 0x9cd830 is a 22-byte forwarder (this, a, b) to 0x9cea90 that db/library-matches.jsonl takes for a std::map constructor
-// (the same bytes); its target is what this calls: the tables of `converter` that map pixel format `first` to `second`.
-void BuildConverter(void *converter, const PixelFormatWords *first, const PixelFormatWords *second)
-{
-    OriginalFunction<void(__thiscall *)(void *, const void *, const void *), 0x9cea90>()(converter, first, second);
-}
-// 0x9cd890 (ret 0x18): `rows` rows of `width` pixels from `pixels` (`step` bytes apart) through the tables into `bits`.
-void ConvertRows(void *converter, void *bits, uint32_t stride, const uint8_t *pixels, int32_t step, uint32_t width, uint32_t rows)
-{
-    OriginalFunction<void(__thiscall *)(void *, void *, uint32_t, const void *, int32_t, uint32_t, uint32_t), 0x9cd890>()(
-        converter, bits, stride, pixels, step, width, rows);
-}
-
 // A cRZString on the stack around a copy of some text, as slot 14 hands its label to the caller's string.
 struct LabelString {
-    union {
-        cRZString s;
-    };
-    LabelString(const char *text, uint32_t len)
-    {
-        new (&s.mString) std::string(text, len);
-        s.mVTable = GameAddress(cRZString::kVTable);
-        s.mRefCount = 0;
-    }
-    ~LabelString() { s.mString.~basic_string(); }
+    cRZString s;
+    LabelString(const char *text, uint32_t len) : s(text, len) {}
     LabelString(const LabelString &) = delete;
     LabelString &operator=(const LabelString &) = delete;
 };
@@ -188,14 +157,14 @@ void DiffuseRows(std::vector<uint32_t> &errorRows, int32_t width, int32_t rows, 
 // plain buffer class 0xc470d325 is asked for (not aggregated).
 cGZPersistBufferResource::cGZPersistBufferResource(uint32_t format, uint32_t bits) : mFormat(format), mBits(bits)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kBufferClsidAggregated, kBufferIid, reinterpret_cast<void **>(&mBuffer));
     if (mBuffer != nullptr) {
         mBuffer->QueryInterface(cIGZAggregate::kIid, reinterpret_cast<void **>(&mAggregate));
         mAggregate->SetOuter(static_cast<cIGZPersistBufferResource *>(this));
         return;
     }
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kBufferClsid, kBufferIid, reinterpret_cast<void **>(&mBuffer));
 }
 
@@ -244,19 +213,21 @@ uint32_t cGZPersistBufferResource::Release()
 }
 
 // slots 13 and 15 (folded 0x6ea850 -> 0x18a7a0)
-bool cGZPersistBufferResource::Slot13(void *)
+bool cGZPersistBufferResource::UnidentifiedSlot13(void *)
 {
     return false;
 }
-bool cGZPersistBufferResource::Slot15(void *)
+bool cGZPersistBufferResource::UnidentifiedSlot15(void *)
 {
     return false;
 }
 
-// 0x9b67b0: the 13 character label stored in the image, put into the caller's string through its slot 17 (Copy).
+// 0x9b67b0: the 13 character label, put into the caller's string through its slot 17 (Copy).
 bool cGZPersistBufferResource::GetDescription(cIGZString *out)
 {
-    LabelString label(GameAddress<const char>(kLabelRva), kLabelLength);
+    static constexpr char kLabel[] = "cSC3Buffer : ";
+    static_assert(sizeof(kLabel) - 1 == kLabelLength);
+    LabelString label(kLabel, kLabelLength);
     out->Copy(*label.s.AsInterface());
     return true;
 }
@@ -513,7 +484,7 @@ bool cGZPersistBufferResource::ReadBmpRecord(Record *record, uint32_t)
     std::memcpy(&magic, header, 2);
     if (magic != kBmpMagic) return false;
     BmpInfo info;
-    if (!record->GetFieldVoid(&info, 0x28)) return false;
+    if (!record->GetFieldVoid(&info, offsetof(BmpInfo, palette))) return false;
     if (!IsSupportedBitmap(&info)) return false;
 
     // ORIGINAL-BUG: a 4 bit bitmap's row size comes out 0 here ((bits >> 3) * width = 0), so no pixels are read for it and
@@ -589,10 +560,10 @@ bool cGZPersistBufferResource::ReadBmpFile(cIGZString *path, uint32_t, uint32_t 
                     haveRows = false;
                 } else {
                     if (std::fread(packed, 1, size * 2, file) != 0) {
-                        // ORIGINAL-BUG: with nothing read the rows stay as malloc left them.
                         if (size != 0) std::memset(pixels, 0, size);
                         DecodeRle8(packed, pixels, size, pitch);
                     }
+                    // When fread returns 0, pixels stays uninitialized as malloc left it (matching the original).
                     std::free(packed);
                 }
             } else if (std::fseek(file, offBits, SEEK_SET) != 0 || std::fread(pixels, 1, size, file) != size) {
@@ -678,29 +649,29 @@ bool cGZPersistBufferResource::ReadTgaRecord(Record *record, uint32_t)
         step = -step;
     }
 
-    PixelFormatWords from = {};
+    gzpixel::PixelFormatDesc from = {};
     bool convert = true;
     if (depth == 0x10) {
-        from = {0x10, alphaBits != 0 ? 0x8000u : 0u, 0x7c00, 0x3e0, 0x1f};
+        from = {0x10, {alphaBits != 0 ? 0x8000u : 0u, 0x7c00, 0x3e0, 0x1f}};
     } else if (depth == 0x18) {
-        from = {0x18, 0, 0xff0000, 0xff00, 0xff};
+        from = {0x18, {0, 0xff0000, 0xff00, 0xff}};
     } else if (depth == 0x20) {
         if (mFormat == 1 && mBuffer->GetNativeColorType().format == 7) {
             DitherArgb32(width, height, source, step);
             mBuffer->Unlock(kLockTga);
             return true;
         }
-        from = {0x20, ~(0xffffffffu >> (alphaBits & 0x1f)), 0xff0000, 0xff00, 0xff};
+        from = {0x20, {~(0xffffffffu >> (alphaBits & 0x1f)), 0xff0000, 0xff00, 0xff}};
     } else {
         convert = false; // other depths leave the buffer as Init made it
     }
     if (convert) {
         const cGZColorType native = mBuffer->GetNativeColorType();
-        PixelFormatWords to;
-        MakePixelFormat(&to, &native);
-        alignas(4) uint8_t converter[kConverterSize];
-        BuildConverter(converter, &to, &from);
-        ConvertRows(converter, bits, stride, source, step, width, height);
+        gzpixel::PixelFormatDesc to;
+        to.Assign(&native);
+        gzpixel::PixelFormatConverter converter;
+        BuildConverter(&converter, to, from);
+        converter.Convert(static_cast<uint8_t *>(bits), static_cast<int32_t>(stride), source, step, width, height);
     }
     mBuffer->Unlock(kLockTga);
     return true;

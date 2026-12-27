@@ -47,8 +47,8 @@ public:
     cViewerRefNodeRecursive *Construct();                        // 0xa69f50 (returns this)
     void Destruct();                                             // 0xa6a130
     cViewerRefNodeRecursive *DeletingDestructor(uint32_t flags); // 0xa6a330 (slot 125: sized delete of 0x10c on bit 0)
-    // 0xa6ca60 (slot 97; hooked: cTSFenceEntry's slots 24 / 26 call it directly): the viewer base's +0xc4 word set.
-    void SetWordC4(uint32_t value) { Base::Slot97(value); }
+    // 0xa6ca60 (slot 97; hooked: cTSFenceEntry's slots 24 / 26 call it directly): the viewer base's render type (+0xc4) set.
+    void SetWordC4(uint32_t value) { Base::SetRenderType(value); }
 
     // 0 (0xa6c160, then shared 0xa688a0): the recursive interface counted, then the viewer base's, else the renderable
     // node's.
@@ -56,17 +56,17 @@ public:
     // 15 (0xa6a930): as cViewerRefNode's, asking the context for the recursive interface; the Impl's CloneInto (0xa6bde0).
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
     // 30 / 50 (shared_vf_a696e0): the traversal's slot 10.
-    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot10(this); }
-    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot10(this); }
+    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitViewerRefBase(this); }
+    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->VisitViewerRefBase(this); }
     // 51 (0xa6a3e0 -> 0xa37d80): the composition family's empty attribute range, on the viewer base's composition part.
     void *MakeIterator51(void *out, uint32_t a) override
     {
         return node_family::BuildIterator51(static_cast<cCompositionTreeNodeImpl *>(static_cast<cViewerRefNodeBaseImpl *>(&mImpl)), out, a);
     }
     // 83 (0xa6a370 -> 0xa6aec0): the reflected view drawn.
-    void Slot83(void *a, void *b) override
+    void DrawInPass(void *a, uint32_t b) override
     {
-        mImpl.Cull(this, static_cast<cViewerView *>(a), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b)));
+        mImpl.Cull(this, static_cast<cViewerView *>(a), b);
     }
 
     // ---- the recursive level (123 / 124) ----

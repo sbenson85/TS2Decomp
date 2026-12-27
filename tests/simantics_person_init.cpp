@@ -3,6 +3,8 @@
 // 0x50f4d0, which have their own tests) are logging stand-ins on both sides; the vectors' pointers are made-up addresses
 // (never dereferenced by the stand-ins) with the top bit set, equal in both worlds.
 #include "simantics_prims_person.h"
+#include "vt_pairs.h"
+#include "shape.h"
 #include "simantics/PersonVectors.h"
 #include "hook/hooks.h"
 #include "ts/cTSObject.h"
@@ -53,9 +55,9 @@ void BuildInit(WorldP &w, uint32_t seed)
     candidates->mEnd = candidates->mFirst + capacity;
     candidates->mLast = candidates->mFirst + (capacity ? r() % (capacity + 1) : 0);
     const int motiveCapacity = static_cast<int>(r() % 5) - 1; // -1..3
-    self->mMotiveBegin = reinterpret_cast<uint8_t *>(0xa0000000u + (r() % 0x1000) * 16);
-    self->mMotiveLimit = self->mMotiveBegin + motiveCapacity * 16;
-    self->mMotiveEnd = self->mMotiveBegin;
+    self->mMotives.mFirst = reinterpret_cast<MotiveInc *>(0xa0000000u + (r() % 0x1000) * 16);
+    self->mMotives.mEnd = self->mMotives.mFirst + motiveCapacity;
+    self->mMotives.mLast = self->mMotives.mFirst;
 
     // +0x48 gives the helper (kF1), +0x40 the person list (kF3).
     self->mHolder48 = &w.fk[kF0];
@@ -82,11 +84,11 @@ bool Always(const Outcome &)
 DIFF_TEST(PersonInit_Initialise198, 0x51da50)
 {
     CodePatch base(ctx, 0x5342d0, reinterpret_cast<void *>(&BaseInitialise));
-    CodePatch baseOurs(MemberAddress(&cTSObject::vf198), reinterpret_cast<void *>(&BaseInitialise));
+    CodePatch baseOurs(shape::VirtualMemberCode(&cTSObject::InitializeObject, vtpair::OurTable(cTSObject::kVTablePrimary)), reinterpret_cast<void *>(&BaseInitialise));
     CodePatch candidates(ctx, 0x50f560, reinterpret_cast<void *>(&ReserveCandidates));
-    CodePatch candidatesOurs(reinterpret_cast<void *>(&ActionRecordsReallocateExactly), reinterpret_cast<void *>(&ReserveCandidates));
+    CodePatch candidatesOurs(MemberAddress(&ActionRecordVector::ReallocateExactly), reinterpret_cast<void *>(&ReserveCandidates));
     CodePatch motives(ctx, 0x50f4d0, reinterpret_cast<void *>(&ReserveMotives));
-    CodePatch motivesOurs(reinterpret_cast<void *>(&MotiveReallocateExactly), reinterpret_cast<void *>(&ReserveMotives));
+    CodePatch motivesOurs(MemberAddress(&MotiveIncVector::ReallocateExactly), reinterpret_cast<void *>(&ReserveMotives));
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x51da50);
     uint32_t reservedCandidates = 0, reservedMotives = 0, prepared = 0, injected = 0, completed = 0;
     RunSeeds(
@@ -96,7 +98,7 @@ DIFF_TEST(PersonInit_Initialise198, 0x51da50)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *p) {
-            reinterpret_cast<PrimPersonObject *>(o)->Initialise198(*static_cast<const uint32_t *>(p));
+            reinterpret_cast<PrimPersonObject *>(o)->InitializePerson(*static_cast<const uint32_t *>(p));
             return 0u;
         },
         [&](WorldP &, const Trial &t) {

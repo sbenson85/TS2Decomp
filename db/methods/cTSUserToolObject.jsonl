@@ -1,0 +1,1 @@
+{"iface": "ObjectTrackerHost", "slot": 10, "name": "GetAltLevel", "ret": "i32", "params": [], "source": "lane 261225zm: cIEdithMTObject::GetAltLevel (src/ts/cEdithMTObject.h), the level of GetAltTilePosition; 0x6815d7 adds it to the object's level", "lane": "261225zm"}

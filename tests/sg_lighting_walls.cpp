@@ -6,20 +6,21 @@
 // normals service), plus the world object at +0x20 (slots 55 / 56 / 50: its walls, one, a wall's kind; 76: a room's
 // floor tiles, appended to a list the allocator service holds; 79: a tile's room), the terrain's slots 53 and 55 (is a
 // tile shown), the lightmaps' slot 21 (a wall side's texel rectangle), a texture's slot 26, a listing object at +0x18
-// (slots 17 and 19: walls; 18: tiles) and stand-ins both sides call: 0x7f2340 (the image's room behind a wall side:
+// (slots 17 and 19: walls; 18: tiles) and stand-ins both sides call: 0x7f2340 (the room behind a wall side, ours and the image's:
 // 0 half the time, the upper half of eax noise) and 0x2d8120 (WallCorners, ours and the image's: a wall side's
 // corners, x and y in [1, 3] so every texel's sun-grid cell lies in the grid, z anywhere).
 // Walls lie on a small integer grid, now and then repeated, reversed, or moved by 1, 31, 32, 33 ulps (SegmentLess's
 // 32-ulp test), zero length, at other levels.
 //
 // Compared: the fakes' and stand-ins' event log, the whole texture buffer, the object's and light sets' bytes, and per
-// test the up normal or the sky samples. NaNs planted one or two at a time (scales, mAmbientScale1F0, light-set words,
+// test the up normal or the sky samples. NaNs planted one or two at a time (scales, mTileAmbientScale, light-set words,
 // corner z, grid cells, the falloff), never in what picks a grid cell (x, y, mScale: the original reads unchecked).
 #include "sg_lighting_tiles.h"
 
 #include "app/AppServices2.h"
 #include "code_patch.h"
 #include "simantics/ServiceRefVector.h"
+#include "world/WorldStructureQueries.h"
 
 #include <algorithm>
 #include <vector>
@@ -195,13 +196,15 @@ uint32_t gShownSalt;
 bool __fastcall Shown53Slot(FakeTerrain *, void *, const int32_t *tile, uint32_t kind, uint32_t flag)
 {
     gLog.push_back(0x53), gLog.push_back(uint32_t(tile[0])), gLog.push_back(uint32_t(tile[1])), gLog.push_back(uint32_t(tile[2]));
-    gLog.push_back(kind), gLog.push_back(flag);
+    // the callee takes a char mask and a bool: only their low bytes are arguments (ours pushes the register as is)
+    gLog.push_back(kind & 0xffu), gLog.push_back(flag & 0xffu);
     return Mix(Mix(gShownSalt, uint32_t(tile[0])), uint32_t(tile[1]) + 0x53) % 3 != 0;
 }
 bool __fastcall Shown55Slot(FakeTerrain *, void *, const int32_t *tile, uint32_t kind, uint32_t flag)
 {
     gLog.push_back(0x155), gLog.push_back(uint32_t(tile[0])), gLog.push_back(uint32_t(tile[1])), gLog.push_back(uint32_t(tile[2]));
-    gLog.push_back(kind), gLog.push_back(flag);
+    // the callee takes a char mask and a bool: only their low bytes are arguments (ours pushes the register as is)
+    gLog.push_back(kind & 0xffu), gLog.push_back(flag & 0xffu);
     return Mix(Mix(gShownSalt, uint32_t(tile[0])), uint32_t(tile[1]) + 0x55) % 2 != 0;
 }
 
@@ -539,7 +542,7 @@ DIFF_TEST(sg_lighting_wall_shaded, 0x2de610)
 
 namespace {
 
-// The NaN plantings the slot tests share: scales, mAmbientScale1F0, light-set words (the sun direction among them),
+// The NaN plantings the slot tests share: scales, mTileAmbientScale, light-set words (the sun direction among them),
 // corner z, grid cells, the falloff; for the sky tests the sky colour and reach too.
 void PlantWallNaNs(const WallCase &c, bool sky)
 {
@@ -586,7 +589,7 @@ DIFF_TEST(sg_lighting_walls_outdoor, 0x2cbd90)
             PlantWallNaNs(c, false);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) outdoor(gObject);
-            else Ours()->LightOutdoorTiles();
+            else Ours()->cLightingManager::LightOutdoorTiles();
             outcome[side] = TextureEnd();
             const float *up = GameAddress<float>(0xffd918);
             outcome[side].insert(outcome[side].end(), {U(up[0]), U(up[1]), U(up[2])});
@@ -602,7 +605,7 @@ DIFF_TEST(sg_lighting_walls_all, 0x2cc660)
     svcfx::AllocatorScope allocator;
     FillAllFakes();
     Globals globals;
-    shape::CodePatch rooms(0x7f2340, reinterpret_cast<const void *>(&RoomStand));
+    shape::StandIn rooms{0x7f2340u, &worldstructure::RoomBehindWall, &RoomStand};
     shape::StandIn corners{0x2d8120u, &cLightingManager::WallCorners, &CornersStand};
     using SlotFn = void(__thiscall *)(void *);
     auto walls = ctx.Original<SlotFn>(0x2cc660);
@@ -616,7 +619,7 @@ DIFF_TEST(sg_lighting_walls_all, 0x2cc660)
             PlantWallNaNs(c, false);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) walls(gObject);
-            else Ours()->LightWalls();
+            else Ours()->cLightingManager::LightWalls();
             outcome[side] = TextureEnd();
         }
         svcfx::Same(ctx, outcome[0], outcome[1], label, seed);
@@ -628,7 +631,7 @@ DIFF_TEST(sg_lighting_walls_listed, 0x2ccb80)
 {
     FillAllFakes();
     Globals globals;
-    shape::CodePatch rooms(0x7f2340, reinterpret_cast<const void *>(&RoomStand));
+    shape::StandIn rooms{0x7f2340u, &worldstructure::RoomBehindWall, &RoomStand};
     shape::StandIn corners{0x2d8120u, &cLightingManager::WallCorners, &CornersStand};
     using SlotFn = void(__thiscall *)(void *);
     auto listed = ctx.Original<SlotFn>(0x2ccb80);
@@ -643,7 +646,7 @@ DIFF_TEST(sg_lighting_walls_listed, 0x2ccb80)
             PlantWallNaNs(c, false);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) listed(gObject);
-            else Ours()->LightListedWalls();
+            else Ours()->cLightingManager::LightListedWalls();
             outcome[side] = TextureEnd();
         }
         svcfx::Same(ctx, outcome[0], outcome[1], label, seed);
@@ -658,7 +661,7 @@ DIFF_TEST(sg_lighting_walls_rooms_sky, 0x2d1720)
     svcfx::AllocatorScope allocator;
     FillAllFakes();
     Globals globals;
-    shape::CodePatch rooms(0x7f2340, reinterpret_cast<const void *>(&RoomStand));
+    shape::StandIn rooms{0x7f2340u, &worldstructure::RoomBehindWall, &RoomStand};
     using SkyFn = void(__thiscall *)(void *, const uint8_t *, int32_t);
     auto sky = ctx.Original<SkyFn>(0x2d1720);
     AtBothPrecisions(ctx, "rooms by sky", 2000, [&](uint32_t seed, const char *label) {
@@ -671,7 +674,7 @@ DIFF_TEST(sg_lighting_walls_rooms_sky, 0x2d1720)
             PlantWallNaNs(c, true);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) sky(gObject, gLights, c.lightCount);
-            else Ours()->LightRoomsBySky(gLights, c.lightCount);
+            else Ours()->cLightingManager::LightRoomsBySky(gLights, c.lightCount);
             outcome[side] = SamplesEnd();
         }
         svcfx::Same(ctx, outcome[0], outcome[1], label, seed);
@@ -684,7 +687,7 @@ DIFF_TEST(sg_lighting_walls_listed_sky, 0x2d1ec0)
 {
     FillAllFakes();
     Globals globals;
-    shape::CodePatch rooms(0x7f2340, reinterpret_cast<const void *>(&RoomStand));
+    shape::StandIn rooms{0x7f2340u, &worldstructure::RoomBehindWall, &RoomStand};
     using SkyFn = void(__thiscall *)(void *, const uint8_t *, int32_t);
     auto sky = ctx.Original<SkyFn>(0x2d1ec0);
     AtBothPrecisions(ctx, "listed by sky", 2000, [&](uint32_t seed, const char *label) {
@@ -697,7 +700,7 @@ DIFF_TEST(sg_lighting_walls_listed_sky, 0x2d1ec0)
             PlantWallNaNs(c, true);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) sky(gObject, gLights, c.lightCount);
-            else Ours()->LightListedBySky(gLights, c.lightCount);
+            else Ours()->cLightingManager::LightListedBySky(gLights, c.lightCount);
             outcome[side] = SamplesEnd();
         }
         svcfx::Same(ctx, outcome[0], outcome[1], label, seed);

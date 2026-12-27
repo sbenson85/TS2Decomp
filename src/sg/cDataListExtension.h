@@ -63,7 +63,7 @@ public:
 // that cIDataListExtension reaches through the shared virtual base.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cDataListExtension final : public cExtension, public virtual cIDataListExtension {
+class cDataListExtension : public cExtension, public virtual cIDataListExtension {
 public:
     static constexpr uint32_t kClassId = 0x6a836d56;
     static constexpr uint32_t kVersion = 1; // the type-info record's version (0xa99dd0)

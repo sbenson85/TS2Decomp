@@ -28,14 +28,21 @@
 // 0xa3c160, Write 0xa3c210, GetOwnerInfo 0xa3bf60; the behaviour bodies OnEvent 0xa3bd10, NotifyListeners 0xa3bfb0,
 // AskListeners 0xa3bbc0, Connect 0xa3ba80, Disconnect 0xa3bb50, GetEventAttribute 0xa3b990 (the event manager getter
 // 0xa3bac0 behind them); cIExtension's GetPersistReferent 0xa3b950, SetOwner 0xa3c0d0, SetNext 0xa3c0f0, IsKindOf
-// 0xa3c130, GetDescription 0xa3bb90; and the game vtable 0xe6951c's own thunks (kGameThunks).
+// 0xa3c130, GetDescription 0xa3bb90; and the game vtable 0xe6951c's own thunks (kGameThunks). The folded bodies no hook
+// replaces (ours in effect through our vtables only): the behaviour template's QueryInterface 0xa3bde0 (the QueryInterface
+// op's iids 1, 0x3b253dc7 and 0xfb859324), GetEventCount 0x1481c0 and GetEventIds 0x146a70 (op 6), OnQuery 0xa3bd80 (slot 4 via 0xa3bd68; the default op), and Read 0x9dc310
+// (op 18; folded with cGeometryBuilder's and the IK strategies' Read; the game's direct callers 0x3b7bd0 / 0xa965a0
+// and the adjustor 0x9dc2fd still run the original body), and the referent face's AddRef 0x2582b0 (op 17: add ecx, 4 and
+// the behaviour template's AddRef; folded across the builders', queues' and other extensions' referent vtables).
 #include "code_patch.h"
 #include "difftest.h"
 #include "gz_registry_fx.h"
+#include "sg_deleting_destructor.h"
 #include "sgfx.h"
 #include "shape.h"
 
 #include "sg/cExtension.h"
+#include "word_ptr.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -311,6 +318,18 @@ const uint32_t kEvents[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[1], sgfx::
 
 cIGZUnknown *Listener(std::mt19937 &rng) { return reinterpret_cast<cIGZUnknown *>(&w.listener[rng() % 2]); }
 
+// Slot 13's range walked (at most 20 ids), then its three iterators released, each answer noted.
+void NoteEventIds(nGZEvent::cAttributeIDRange ids)
+{
+    unsigned steps = 0;
+    while (steps < 20 && !ids.mCurrent->IsEqual(ids.mEnd)) {
+        drawfx::Note("event id", ids.mCurrent->Get());
+        ids.mCurrent->Next();
+        ++steps;
+    }
+    drawfx::Note("event ids", {steps, ids.mCurrent->Release(), ids.mBegin->Release(), ids.mEnd->Release()});
+}
+
 // The behaviour slots and cIExtension's own, through `face` (the virtual base of whatever object): ops 0-15.
 void OperateFace(cIExtension *face, unsigned op, std::mt19937 &rng)
 {
@@ -332,14 +351,15 @@ void OperateFace(cIExtension *face, unsigned op, std::mt19937 &rng)
     case 3: face->Disconnect(kEvents[rng() % 4], Listener(rng), 0x500 + rng() % 2); break;
     case 4: face->NotifyListeners(kEvents[rng() % 4], rng(), nullptr); break;
     case 5: drawfx::Note("asked", uint8_t(face->AskListeners(kEvents[rng() % 4], rng(), nullptr))); break;
-    case 6: { // OnEvent: the connection change syncs the active bit; anything else does nothing
-        face->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+    case 6: { // OnEvent: the connection change syncs the active bit; anything else does nothing. Then slots 12 / 13.
+        face->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {face->IsActive(), face->GetEventCount()});
+        NoteEventIds(face->GetEventIds());
         break;
     }
     case 7: {
         const nGZEvent::cEventAttribute a = face->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         break;
     }
     case 8: drawfx::Note("persist referent", drawfx::Norm(P(face->GetPersistReferent()))); break;
@@ -369,7 +389,7 @@ void OperateFace(cIExtension *face, unsigned op, std::mt19937 &rng)
     }
     case 13: drawfx::Note("persistent", uint8_t(face->IsPersistent())); break;
     case 14: face->GetDescription(reinterpret_cast<cIGZString *>(&w.text)); break;
-    default: drawfx::Note("asked query", uint8_t(face->OnQuery(kEvents[rng() % 4], rng(), nullptr))); break;
+    default: drawfx::Note("asked query", uint8_t(face->OnQuery(kEvents[rng() % 4], rng(), rng() % 2 ? &w.text : nullptr))); break;
     }
 }
 
@@ -653,4 +673,36 @@ DIFF_TEST(Extension_GameDerived, 0xa3b7d0)
         for (auto &p : patches) p.reset();
     });
     w.manager.Drop();
+}
+
+// The behaviour template with cExtension's interface and nothing of cExtension's: its deleting destructor is the
+// compiler's for the template's destructor alone. (The game's table with it, 0xe6947c, is only ever a base part's.)
+namespace {
+struct BareExtensionBehavior : cExtensionBehavior {
+    cIExtension *Clone() override { return nullptr; }
+    cIGZPersistSerializableReferent *GetPersistReferent() override { return nullptr; }
+    cIObjectGraphNode *GetOwnerConst() override { return nullptr; }
+    cIObjectGraphNode *GetOwner() override { return nullptr; }
+    cIExtension *GetNextConst() override { return nullptr; }
+    cIExtension *GetNext() override { return nullptr; }
+    cIObjectGraphNode *SetOwner(cIObjectGraphNode *) override { return nullptr; }
+    uint32_t SetNext(cIExtension *) override { return 0; }
+    bool IsKindOf(uint32_t) override { return false; }
+    bool IsPersistent() override { return false; }
+    const char *GetTypeName() override { return nullptr; }
+    void GetDescription(cIGZString *) override {}
+};
+static_assert(sizeof(BareExtensionBehavior) == 0x14);
+} // namespace
+
+DIFF_TEST(Extension_BehaviorDeleting, 0xa3b8f0)
+{
+    static const int32_t kVirtualBases[2] = {-4, 0xc}; // the virtual base at +0x10, from the pointer to this at +4
+    sgdelete::Compare(
+        ctx, {0xa3b8f0, 0x14, 0, {8}},
+        [&](void *block) {
+            static_cast<const int32_t **>(block)[1] = kVirtualBases;
+            ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xa3b710)(block, 0);
+        },
+        [] { return static_cast<void *>(new BareExtensionBehavior); });
 }

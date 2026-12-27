@@ -1,57 +1,49 @@
+#include "game/vtable.h"
 #include "ts/cTSPersistResKeyList.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
+#include "gz/cIGZFrameWork.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSegment.h"
 #include "rz/RZAutoRef.h"
 #include "rz/Singleton_20ddfb.h"
 
 #include <new>
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cITSPersistDBSegment.h"
+#include "ifaces/cITSPersistSystem.h"
 
 namespace {
 
-// Virtual functions declared with their real narrow (bool) result: MSVC then loads the slot into a register for the call, as
-// the original does.
-template <int N, class R, class... A> struct NarrowSlot : vtable_detail::Pad<N> {
-    virtual R __thiscall call(A...) = 0;
-};
-
-template <class R, class... A> R Call(void *object, unsigned slot, A... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(object, slot)(object, args...);
-}
-
 // The stream's record and that record's key mapper, both counted references released when the call ends (record first).
-// A stream that is a persist record answers kRecordId with its cIGZPersistDBRecord face, whose slot 15 forwards a query to the
-// segment-side object (the key mapper): its slot 10 maps a key for writing, slot 11 for reading.
+// A stream that is a persist record answers kRecordId with its cIGZPersistDBRecord face, whose QueryChild forwards a query to
+// the segment-side object (the key mapper).
 struct StreamKeyMapper {
-    void *mapper = nullptr;
-    void *record = nullptr;
+    ifaces::cITSPersistDBSegment *mapper = nullptr;
+    cIGZPersistDBRecord *record = nullptr;
 
-    explicit StreamKeyMapper(void *stream)
+    template <class Stream> explicit StreamKeyMapper(Stream *stream)
     {
-        if (static_cast<NarrowSlot<0, bool, uint32_t, void **> *>(stream)->call(cTSPersistResKeyList::kRecordId, &record)) {
-            void *face = record;
-            if (mapper) {
-                void *old = mapper;
-                mapper = nullptr;
-                Call<uint32_t>(old, 2);
-            }
-            Call<uint32_t>(face, 15, cTSPersistResKeyList::kKeyMapperId, &mapper);
+        if (stream->QueryInterface(cTSPersistResKeyList::kRecordId, &record)) {
+            void *found = nullptr;
+            record->QueryChild(cTSPersistResKeyList::kKeyMapperId, &found);
+            mapper = static_cast<ifaces::cITSPersistDBSegment *>(found);
         }
     }
     ~StreamKeyMapper()
     {
-        if (record) Call<uint32_t>(record, 2);
-        if (mapper) Call<uint32_t>(mapper, 2);
+        if (record) record->Release();
+        if (mapper) mapper->Release();
     }
 };
 
-// A reference held in a local: released through slot 2 when it goes out of scope.
+// A reference held in a local: released when it goes out of scope.
 struct HeldSegment {
-    void *object = nullptr;
+    cIGZPersistDBSegment *object = nullptr;
     ~HeldSegment()
     {
-        if (object) Call<uint32_t>(object, 2);
+        if (object) object->Release();
     }
 };
 
@@ -129,23 +121,27 @@ void cTSPersistResKeyList::Clear()
     mKeys.clear();
 }
 
-// 0x1f5130: saves the list as a persist resource (persist system slot 16, with the segment as given), then flushes the
-// segment (its slot 10): the given one, or else the one the persist system finds for the list's key.
-bool cTSPersistResKeyList::Commit(void *segment)
+// 0x1f5130: saves the list as a persist resource (the persist system's SaveResource, with the segment as given), then
+// flushes the segment: the given one, or else the one the persist system finds for the list's key.
+uint8_t cTSPersistResKeyList::Commit(cIGZPersistDBSegment *segment)
 {
     HeldPersistSystem persist;
-    if (void *service = GetServiceObject())
-        Call<uint8_t>(service, 5, kPersistServiceId, kPersistServiceInterfaceId, &persist.ref.mObject);
-    void *const system = persist.ref.mObject;
-    cIGZPersistResource *const face = this; // the null test of a base-class conversion (neg/sbb/and)
-    if (!static_cast<NarrowSlot<16, bool, void *, void *> *>(system)->call(face, segment)) return false;
-    if (segment) return static_cast<NarrowSlot<10, bool> *>(segment)->call();
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kPersistServiceId, kPersistServiceInterfaceId, &persist.ref.mObject);
+    auto *const system = static_cast<ifaces::cITSPersistSystem *>(persist.ref.mObject);
+    cIGZPersistResource *const face = this;
+    // ORIGINAL-BUG: 0x1f5130 with no framework or no persist service, the null persist system is dereferenced.
+    if (!system->SaveResource(As<ifaces::cIGZPersistResource>(face), segment)) return 0;
+    if (segment) return segment->Flush();
     HeldSegment found;
     // GetKey through the +4 face's vtable (the unmasked this + 4), into a local.
     const cGZPersistResourceKey key = GetKey();
-    if (!static_cast<NarrowSlot<34, bool, const void *, uint32_t, void **> *>(system)->call(&key, kSegmentInterfaceId, &found.object))
-        return false;
-    return static_cast<NarrowSlot<10, bool> *>(found.object)->call();
+    void *opened = nullptr;
+    const bool located = system->FindSegment(&key, kSegmentInterfaceId, &opened);
+    found.object = static_cast<cIGZPersistDBSegment *>(opened);
+    if (!located) return 0;
+    // ORIGINAL-BUG: 0x1f5130 a FindSegment that answers true without a segment leads to a null dereference.
+    return found.object->Flush();
 }
 
 // slot 5 (folded 0x1c04e0): `this ? this + 4 : 0`
@@ -160,7 +156,7 @@ PersistResKeyVector *cTSPersistResKeyList::GetKeys()
     return &mKeys;
 }
 
-PersistResKeyVector *cTSPersistResKeyList::GetKeys2()
+PersistResKeyVector *cTSPersistResKeyList::GetKeyVector()
 {
     return &mKeys;
 }
@@ -227,27 +223,26 @@ uint32_t cTSPersistResKeyList::GetRefCount()
 // True when the stream reports no error.
 bool cTSPersistResKeyList::Write(ifaces::cIGZOStream *out)
 {
-    void *const stream = out;
-    const StreamKeyMapper held(stream);
-    Call<uint8_t>(stream, 9, kMarker);
-    Call<uint8_t>(stream, 9, kWriteVersion);
-    Call<uint8_t>(stream, 9, uint32_t(mKeys.size()));
+    const StreamKeyMapper held(out);
+    out->SetUint32(kMarker);
+    out->SetUint32(kWriteVersion);
+    out->SetUint32(uint32_t(mKeys.size()));
     for (uint32_t i = 0; i < mKeys.size(); ++i) {
         if (held.mapper) {
             PersistResKey mapped = {0, 0, 0, 0};
-            Call<uint8_t>(held.mapper, 10, &mKeys.data()[i], &mapped);
-            Call<uint8_t>(stream, 9, mapped.type);
-            Call<uint8_t>(stream, 9, mapped.group);
-            Call<uint8_t>(stream, 9, mapped.instance);
-            Call<uint8_t>(stream, 9, mapped.instanceHigh);
+            held.mapper->MapKeyForSave(&mKeys.data()[i], &mapped);
+            out->SetUint32(mapped.type);
+            out->SetUint32(mapped.group);
+            out->SetUint32(mapped.instance);
+            out->SetUint32(mapped.instanceHigh);
         } else {
-            Call<uint8_t>(stream, 9, mKeys.data()[i].type);
-            Call<uint8_t>(stream, 9, mKeys.data()[i].group);
-            Call<uint8_t>(stream, 9, mKeys.data()[i].instance);
-            Call<uint8_t>(stream, 9, mKeys.data()[i].instanceHigh);
+            out->SetUint32(mKeys.data()[i].type);
+            out->SetUint32(mKeys.data()[i].group);
+            out->SetUint32(mKeys.data()[i].instance);
+            out->SetUint32(mKeys.data()[i].instanceHigh);
         }
     }
-    return static_cast<NarrowSlot<18, uint8_t> *>(stream)->call() == 0;
+    return out->GetError() == 0;
 }
 
 // 0x1f4ed0: the list is resized to the stored count (new keys zero, extra ones dropped) and the keys are read over it: three
@@ -256,39 +251,38 @@ bool cTSPersistResKeyList::Write(ifaces::cIGZOStream *out)
 // reports no error.
 bool cTSPersistResKeyList::Read(ifaces::cIGZIStream *in)
 {
-    void *const stream = in;
-    const StreamKeyMapper held(stream);
+    const StreamKeyMapper held(in);
     // Failed reads leave these as they were (uninitialised stack words in the original): they start at zero.
     uint32_t first = 0;
     uint32_t count = 0;
     int32_t version = 0;
-    Call<uint8_t>(stream, 9, &first);
+    in->GetUint32(&first);
     if (first == kMarker) {
-        Call<uint8_t>(stream, 8, &version);
-        Call<uint8_t>(stream, 9, &count);
+        in->GetSint32(&version);
+        in->GetUint32(&count);
     } else {
         count = first;
     }
     mKeys.resize(count);
     uint32_t word = 0; // one local reused for every word read, as in the original
     for (uint32_t i = 0; i < count; ++i) {
-        Call<uint8_t>(stream, 9, &word);
+        in->GetUint32(&word);
         mKeys.data()[i].type = word;
-        Call<uint8_t>(stream, 9, &word);
+        in->GetUint32(&word);
         mKeys.data()[i].group = word;
-        Call<uint8_t>(stream, 9, &word);
+        in->GetUint32(&word);
         mKeys.data()[i].instance = word;
         if (version >= 2) {
-            Call<uint8_t>(stream, 9, &word);
+            in->GetUint32(&word);
             mKeys.data()[i].instanceHigh = word;
         }
         if (held.mapper) {
             PersistResKey mapped = {0, 0, 0, 0};
-            if (static_cast<NarrowSlot<11, bool, void *, void *> *>(held.mapper)->call(&mKeys.data()[i], &mapped))
+            if (held.mapper->MapKeyOnLoad(&mKeys.data()[i], &mapped))
                 mKeys.data()[i] = mapped;
         }
     }
-    return static_cast<NarrowSlot<18, uint8_t> *>(stream)->call() == 0;
+    return in->GetError() == 0;
 }
 
 // 0x1f4e40: the record class id of the list.

@@ -1,6 +1,8 @@
 // Differential tests for the command parser's own expression functions (src/gz/ParserFunctions.h, lane NV): the slot-0
 // bodies (Evaluate) of minVersion, maxVersion, varExists, commandExists, definitionExists, match and propExists, and
-// ReadName (0xb0a600). The name and help getters are byte matches (tools/matchcheck.py).
+// ReadName (0xb0a600), each through its hook's adapter (ParserFunctionAdapters). The name and help getters are byte
+// matches (tools/matchcheck.py). ParserFunctions_Slots: the six classes Initialise makes, every slot through the game's
+// vtables and through ours (the base's folded bodies included: 0x148fb0, 0x24c860, 0x142700, 0x247a80).
 //
 // Every Evaluate case runs both sides from the same state on a function object (the parser function's 0x10 bytes or
 // propExists' 0x14) and compares: the result buffer (all 0x14 bytes, pre-filled with the same random bytes, so a partial
@@ -18,11 +20,14 @@
 // must end each side with nothing live).
 #define NOMINMAX
 #include "code_patch.h"
+#include "slot_call.h"
 #include "command_parser.h"
 #include "gz/ExpressionEvaluator.h"
 #include "gz/ParserFunctions.h"
 
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <random>
 #include <string>
 
@@ -208,7 +213,7 @@ void SetUpWorld(World &w, std::mt19937 &g, bool propertySet)
 
 
 template <class C>
-void EvaluateTest(difftest::Context &ctx, uint32_t rva, const char *name, cp::Value *(C::*ours)(cp::Value *, const char **, cp::ExpressionEvaluator *),
+void EvaluateTest(difftest::Context &ctx, uint32_t rva, const char *name,
                   std::string (*text)(std::mt19937 &), bool propertySet, int cases)
 {
     Allocators allocators;
@@ -234,8 +239,8 @@ void EvaluateTest(difftest::Context &ctx, uint32_t rva, const char *name, cp::Va
             gServiceLive = 0;
             Outcome o = RunGuarded([&] {
                 cp::Value *r = original ? orig(w.object, reinterpret_cast<cp::Value *>(out), &cursor, w.evaluator)
-                                    : (reinterpret_cast<C *>(w.object)->*ours)(reinterpret_cast<cp::Value *>(out), &cursor,
-                                                                               reinterpret_cast<cp::ExpressionEvaluator *>(w.evaluator));
+                                    : cp::ParserFunctionAdapters::Evaluate<C>(reinterpret_cast<C *>(w.object), nullptr,
+                                                                              reinterpret_cast<cp::Value *>(out), &cursor, w.evaluator);
                 return reinterpret_cast<uint32_t>(r) - reinterpret_cast<uint32_t>(out);
             });
             PushWord(static_cast<uint32_t>(cursor - input.c_str()));
@@ -254,37 +259,37 @@ void EvaluateTest(difftest::Context &ctx, uint32_t rva, const char *name, cp::Va
 
 DIFF_TEST(cMinVersionFunction_Evaluate, 0xafeeb0)
 {
-    EvaluateTest(ctx, 0xafeeb0, "minVersion", &cp::cMinVersionFunction::Evaluate, &EmptyCall, false, 600);
+    EvaluateTest<cp::cMinVersionFunction>(ctx, 0xafeeb0, "minVersion", &EmptyCall, false, 600);
 }
 
 DIFF_TEST(cMaxVersionFunction_Evaluate, 0xafee50)
 {
-    EvaluateTest(ctx, 0xafee50, "maxVersion", &cp::cMaxVersionFunction::Evaluate, &EmptyCall, false, 600);
+    EvaluateTest<cp::cMaxVersionFunction>(ctx, 0xafee50, "maxVersion", &EmptyCall, false, 600);
 }
 
 DIFF_TEST(cVarExistsFunction_Evaluate, 0xafef10)
 {
-    EvaluateTest(ctx, 0xafef10, "varExists", &cp::cVarExistsFunction::Evaluate, &NameCall, false, 1000);
+    EvaluateTest<cp::cVarExistsFunction>(ctx, 0xafef10, "varExists", &NameCall, false, 1000);
 }
 
 DIFF_TEST(cCommandExistsFunction_Evaluate, 0xafe850)
 {
-    EvaluateTest(ctx, 0xafe850, "commandExists", &cp::cCommandExistsFunction::Evaluate, &NameCall, false, 1000);
+    EvaluateTest<cp::cCommandExistsFunction>(ctx, 0xafe850, "commandExists", &NameCall, false, 1000);
 }
 
 DIFF_TEST(cDefinitionExistsFunction_Evaluate, 0xafe970)
 {
-    EvaluateTest(ctx, 0xafe970, "definitionExists", &cp::cDefinitionExistsFunction::Evaluate, &NameCall, false, 1000);
+    EvaluateTest<cp::cDefinitionExistsFunction>(ctx, 0xafe970, "definitionExists", &NameCall, false, 1000);
 }
 
 DIFF_TEST(cMatchFunction_Evaluate, 0xafeb90)
 {
-    EvaluateTest(ctx, 0xafeb90, "match", &cp::cMatchFunction::Evaluate, &MatchCall, false, 3000);
+    EvaluateTest<cp::cMatchFunction>(ctx, 0xafeb90, "match", &MatchCall, false, 3000);
 }
 
 DIFF_TEST(cPropExistsFunction_Evaluate, 0xb3b1e0)
 {
-    EvaluateTest(ctx, 0xb3b1e0, "propExists", &cp::cPropExistsFunction::Evaluate, &NameCall, true, 1000);
+    EvaluateTest<cp::cPropExistsFunction>(ctx, 0xb3b1e0, "propExists", &NameCall, true, 1000);
 }
 
 DIFF_TEST(ParserFunctions_ReadName, 0xb0a600)
@@ -299,11 +304,140 @@ DIFF_TEST(ParserFunctions_ReadName, 0xb0a600)
         const char *ca = s.c_str(), *cb = s.c_str();
         uint8_t evaluator[8] = {};
         cp::NameToken *ra = orig(evaluator, &a, &ca);
-        cp::NameToken *rb = cp::ReadName(reinterpret_cast<cp::ExpressionEvaluator *>(evaluator), nullptr, &b, &cb);
+        cp::NameToken *rb = cp::ParserFunctionsAdapters::ReadName(reinterpret_cast<cp::ExpressionEvaluator *>(evaluator), nullptr, &b, &cb);
         ++ctx.cases;
         if (ra != &a || rb != &b || a.text != b.text || a.length != b.length || ca != cb)
             ctx.Fail("ReadName '%s': returned %d/%d, text +%d/+%d, length %u/%u, cursor +%d/+%d", Printable(s).c_str(), ra == &a, rb == &b,
                      static_cast<int>(a.text - s.c_str()), static_cast<int>(b.text - s.c_str()), a.length, b.length,
                      static_cast<int>(ca - s.c_str()), static_cast<int>(cb - s.c_str()));
+    }
+}
+
+namespace {
+
+struct SlotsCase {
+    const char *name;
+    uint32_t gameVt;     // the cFunction table
+    uint32_t gameFaceVt; // the cIExpressionFunction face's
+    void *(*make)();
+};
+
+template <class C> void *MakeOurs() { return new C; }
+
+const SlotsCase kSlotsCases[] = {
+    {"varExists", 0xe7ef1c, 0xe7ef28, &MakeOurs<cp::cVarExistsFunction>},
+    {"definitionExists", 0xe7ef90, 0xe7ef9c, &MakeOurs<cp::cDefinitionExistsFunction>},
+    {"commandExists", 0xe7f000, 0xe7f00c, &MakeOurs<cp::cCommandExistsFunction>},
+    {"minVersion", 0xe7f068, 0xe7f074, &MakeOurs<cp::cMinVersionFunction>},
+    {"maxVersion", 0xe7f0dc, 0xe7f0e8, &MakeOurs<cp::cMaxVersionFunction>},
+    {"match", 0xe7f150, 0xe7f15c, &MakeOurs<cp::cMatchFunction>},
+};
+
+// The object as the original Initialise's new left it: the class's two tables, the base constructor's zero count, the
+// parser word not yet written.
+void *MakeGameFunction(difftest::Context &ctx, const SlotsCase &f, uint32_t junk)
+{
+    auto *p = static_cast<uint32_t *>(::operator new(0x10));
+    p[0] = reinterpret_cast<uint32_t>(ctx.image.At<uint8_t>(f.gameVt));
+    p[1] = reinterpret_cast<uint32_t>(ctx.image.At<uint8_t>(f.gameFaceVt));
+    p[2] = 0;
+    p[3] = junk;
+    return p;
+}
+
+void PushText(std::vector<uint32_t> &b, const char *s)
+{
+    if (!s) {
+        b.push_back(0xdead0000u);
+        return;
+    }
+    const size_t n = std::strlen(s);
+    b.push_back(0x7e470000u | uint32_t(n));
+    for (size_t i = 0; i < n; ++i) b.push_back(static_cast<uint8_t>(s[i]));
+}
+
+// One side: every slot in a fixed order, what each answers and what the object holds after, into `b`. Words that are
+// the side's own object, its two tables or the parser block read as codes.
+void RunFunctionSlots(std::vector<uint32_t> &b, void *object, uint8_t *parser, bool nullState, std::mt19937 &gen,
+                      shape::DeleteRecorder &deletes)
+{
+    using slotcall::Slot;
+    auto word = [&](uint32_t offset) { return *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(object) + offset); };
+    const uint32_t self = reinterpret_cast<uint32_t>(object), vt = word(0), faceVt = word(4);
+    const uint32_t parserAt = reinterpret_cast<uint32_t>(parser);
+    auto norm = [&](uint32_t v) -> uint32_t {
+        if (v == vt) return 0x7ab10000u;
+        if (v == faceVt) return 0x7ab10004u;
+        if (v - self < 0x10) return 0x0b1e0000u + (v - self);
+        if (v - parserAt < 0x10) return 0x9a500000u + (v - parserAt);
+        return v;
+    };
+    void *const face = static_cast<uint8_t *>(object) + 4;
+    slotcall::gStackSkew = 0;
+    b.push_back(word(8));
+    // Face 0 QueryInterface: the face's id, the unknown id 1, others; the out-parameter preset, or null.
+    static const uint32_t kIids[] = {1, gzexpr::cIExpressionFunction::kIid, 0, 0x12345678u, 0xcc1d5da1u, 0x4c1d5da0u};
+    for (uint32_t iid : kIids) {
+        uint32_t out = 0x5e5e5e5eu;
+        const bool none = gen() % 5 == 0;
+        b.push_back(Slot(face, 0, iid, none ? nullptr : &out) & 0xff);
+        b.push_back(norm(out));
+        b.push_back(word(8));
+    }
+    // Face 1 AddRef, 2 Release (not the last reference).
+    b.push_back(Slot(face, 1));
+    b.push_back(Slot(face, 1));
+    b.push_back(Slot(face, 2));
+    // Face 3 SetContext: the parser and its state (the parser's cState face, 4 bytes in), or no state.
+    Slot(face, 3, parser, nullState ? nullptr : parser + 4);
+    for (uint32_t offset = 0; offset < 0x10; offset += 4) b.push_back(norm(word(offset)));
+    // Face 4 GetFunction, 5 GetName, 6 GetHelp.
+    b.push_back(norm(Slot(face, 4)));
+    PushText(b, reinterpret_cast<const char *>(Slot(face, 5)));
+    for (uint32_t i = 0; i < 3; ++i) PushText(b, reinterpret_cast<const char *>(Slot(face, 6, i * 0x40000001u)));
+    b.push_back(uint32_t(slotcall::gStackSkew));
+    // The last references released: the deleting destructor (the function's slot 1).
+    uint32_t counts[16] = {};
+    int n = 0;
+    deletes.Begin();
+    for (; n < 16; ++n)
+        if ((counts[n] = Slot(face, 2)) == 0) break;
+    deletes.End();
+    for (int i = 0; i <= n && i < 16; ++i) b.push_back(counts[i]);
+    b.push_back(uint32_t(deletes.Count()));
+    for (int i = 0; i < deletes.Count(); ++i) {
+        const auto &d = deletes.At(i);
+        // The image's unsized delete or ours sized (the image's sized delete ignores the size).
+        b.push_back(d.block == object ? 0x5e1f0000u | (d.size == 0 || d.size == 0x10 ? 1u : d.size) : 0u);
+    }
+    deletes.Release();
+}
+
+} // namespace
+
+DIFF_TEST(ParserFunctions_Slots, 0x24c860)
+{
+    shape::DeleteRecorder deletes;
+    alignas(8) static uint8_t parser[0x10];
+    for (const SlotsCase &f : kSlotsCases) {
+        for (uint32_t seed = 1; seed <= 24; ++seed) {
+            std::mt19937 gen(seed * 131 + f.gameVt);
+            const uint32_t junk = gen();
+            const bool nullState = seed % 4 == 0;
+            std::vector<uint32_t> r[2];
+            for (int side = 0; side < 2; ++side) {
+                std::mt19937 sideGen(seed);
+                void *object = side == 0 ? MakeGameFunction(ctx, f, junk) : f.make();
+                RunFunctionSlots(r[side], object, parser, nullState, sideGen, deletes);
+            }
+            ++ctx.cases;
+            if (r[0] != r[1]) {
+                size_t i = 0;
+                while (i < r[0].size() && i < r[1].size() && r[0][i] == r[1][i]) ++i;
+                ctx.Fail("%s seed %u: word %u differs (original %08x, ours %08x; sizes %u / %u)", f.name, seed, unsigned(i),
+                         i < r[0].size() ? r[0][i] : 0u, i < r[1].size() ? r[1][i] : 0u, unsigned(r[0].size()), unsigned(r[1].size()));
+                break;
+            }
+        }
     }
 }

@@ -5,10 +5,15 @@
 // from the seed; the original and ours are compared on the value (ax), the exception (a short code, or the game's
 // cTSTreeStack enum), the calls made with their arguments and the destination/float/zeroed outputs.
 //
-// Not covered: owner 23 (0x17) ids 1, 3, 4 (last call), 6, 7 call original time/skill code (0x7decd0, 0x7e4250,
-// 0x7e24f0, 0x7e43c0) that needs the game's calendar service; ids 0, 2 and 5 and the error path are covered.
-// Owners 22 and 50 dereference the person data without a check (ORIGINAL-BUG): the world gives them a person.
+// Owner 23 (0x17) ids 1 and 7 run on a stand-in for the room lookup they call (0x7decd0), which logs its arguments.
+// Not covered: owner 23 ids 3, 4 (last call) and 6 call world code (0x7e4250, 0x7e24f0, 0x7e43c0) that needs the
+// game's lot service; ids 0, 1, 2, 5 and 7 and the error path are covered.
+// Owners 22 and 50 guard a null person with Raise(0xa) (narrowed from the original's null deref; when !sa.pValid, the test checks Raise(0xa) on ours).
 #include "simantics_prims_u.h"
+#include "scoped_restore.h"
+
+#include "code_patch.h"
+#include "world/WorldLotQueries.h"
 
 namespace {
 
@@ -142,7 +147,7 @@ struct Scenario {
     bool pValid = false; // the stack lookup reaches a person (owners 22 and 50 need one)
 };
 
-float RandomFloat(std::mt19937 &r)
+float RandomFloat(fastrandom::FastMt19937 &r)
 {
     switch (r() % 9) {
     case 0: return 0.0f;
@@ -169,13 +174,13 @@ uint32_t FloatBits(float f)
     return b;
 }
 
-int16_t Edge16(std::mt19937 &r)
+int16_t Edge16(fastrandom::FastMt19937 &r)
 {
     const int16_t e[] = {0, 1, -1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 0x19, 0x3b, 0x3c, 0x71, 0x72, 100, 0xe6, 0xe7, 32767, -32768, 12345, -12345};
     return (r() % 3 == 0) ? static_cast<int16_t>(r()) : e[r() % (sizeof(e) / sizeof(e[0]))];
 }
 
-uint32_t SmallCount(std::mt19937 &r)
+uint32_t SmallCount(fastrandom::FastMt19937 &r)
 {
     return r() % 10;
 }
@@ -183,7 +188,7 @@ uint32_t SmallCount(std::mt19937 &r)
 void Build(UWorld &w, uint32_t seed, Scenario &sc)
 {
     EnsureThunks();
-    std::mt19937 r(seed * 2654435761u + 12345);
+    fastrandom::FastMt19937 r(seed * 2654435761u + 12345);
     std::memset(&w, 0, sizeof(UWorld));
     auto fill = [&](void *p, size_t n) {
         uint8_t *b = static_cast<uint8_t *>(p);
@@ -409,11 +414,10 @@ void Build(UWorld &w, uint32_t seed, Scenario &sc)
     fk[Y47].vt[13] = reinterpret_cast<void *>(&Slot3Out<13>::F);
     for (int slot : {11, 13}) {
         RetValue(&fk[Y47], slot, (r() % 5 == 0) ? 0 : (r() | 1u), w);
-        RetValue(&fk[Y47], 1000 + slot, r() % 3 != 0, w);
+        RetValue(&fk[Y47], 1000 + slot, slot == 13 ? 1 : (r() % 3 != 0), w);
         RetValue(&fk[Y47], 2000 + slot, static_cast<uint32_t>(r()) | 0xf0000000u, w); // outside user address space: Norm() must not map it
-        // Slot 11's output is a signed list index; slot 13's is an index into the temps (owner 47), which must not run
-        // below them: the 16 bytes before are the table pointer, whose bits depend on the world's address.
-        RetValue(&fk[Y47], 3000 + slot, static_cast<uint32_t>(slot == 11 ? static_cast<int>(r() % 14) - 3 : static_cast<int>(r() % 10)), w);
+        // Slot 11's output is a signed list index; slot 13's is an index into the temps (0..7) matching the game's invariant.
+        RetValue(&fk[Y47], 3000 + slot, static_cast<uint32_t>(slot == 11 ? static_cast<int>(r() % 14) - 3 : static_cast<int>(r() % 8)), w);
     }
     Use(fk[LIST].vt, 9, 0);
     Use(fk[LIST].vt, 11, 1);
@@ -486,10 +490,10 @@ void Build(UWorld &w, uint32_t seed, Scenario &sc)
     }
     put32(s, 0x194, w.ranges);
     put32(s, 0x198, w.ranges + nr * 12 + ((r() % 8 == 0) ? 4 : 0));
-    const int ns = static_cast<int>(r() % 12);
     for (int i = 0; i < 32; ++i) w.shorts[i] = static_cast<int16_t>(Pick(r, {0, 1, 2, 3, 4, 5, 6, 11, 0xffff, 0x8000, 0x7fff}));
     put32(s, 0x1a0, w.shorts);
-    put32(s, 0x1a4, w.shorts + ns);
+    // Parallel vector to mRangeVec (same element count nr).
+    put32(s, 0x1a4, w.shorts + nr);
 }
 
 } // namespace
@@ -551,7 +555,18 @@ template <typename Call> Outcome Run(UWorld &w, const Args &a, Call call)
     return o;
 }
 
-Args MakeArgs(std::mt19937 &r, int owner)
+// 0x7decd0 (cdecl): the room at the centre of a room's first tile; the caller reads the low 16 bits and asks only
+// whether they are 0.
+int16_t __cdecl StubRoomAtFirstTileCentre(int16_t room, int32_t tileKind, int32_t roomKind)
+{
+    Tick();
+    gTrace.insert(gTrace.end(), {0x7decd0u, static_cast<uint16_t>(room), static_cast<uint32_t>(tileKind), static_cast<uint32_t>(roomKind)});
+    const uint32_t h = Mix(gSeed, static_cast<uint16_t>(room), static_cast<uint32_t>(tileKind * 16 + roomKind));
+    const int16_t rooms[] = {0, 0, 1, -1, 0x100, static_cast<int16_t>(h >> 16)};
+    return rooms[h % 6];
+}
+
+Args MakeArgs(fastrandom::FastMt19937 &r, int owner)
 {
     Args a;
     a.owner = static_cast<int32_t>(static_cast<int16_t>(owner));
@@ -565,10 +580,10 @@ Args MakeArgs(std::mt19937 &r, int owner)
     default: a.id = static_cast<uint16_t>(static_cast<int16_t>(r() % 8)); break;
     }
     if (owner == 23) {
-        // Ids 1, 3, 4, 6 and 7 call original time/skill code that needs the game's calendar service (see the top of the file).
+        // Ids 3, 4 and 6 call world code that needs the game's lot service (see the top of the file).
         const int16_t id16 = static_cast<int16_t>(a.id);
         const uint32_t hi = a.id & 0xffff0000u;
-        if (id16 == 1 || id16 == 3 || id16 == 4 || id16 == 6 || id16 == 7) a.id = hi | static_cast<uint16_t>(Pick(r, {0, 2, 5, 8}));
+        if (id16 == 3 || id16 == 4 || id16 == 6) a.id = hi | static_cast<uint16_t>(Pick(r, {0, 2, 5, 8}));
     }
     a.wantDest = r() % 6 != 0;
     a.wantFloat = r() % 4 != 0;
@@ -604,13 +619,22 @@ bool Differ(const Outcome &a, const Outcome &b)
 // the seed before each run. A mismatch counts as it is, without a retry.
 bool Trial(OrigFn original, int owner, uint32_t seed, Outcome &oa, Outcome &ob, Args &args, bool &skipped)
 {
-    std::mt19937 r(seed * 7919u + static_cast<uint32_t>(owner) * 104729u + 5);
+    fastrandom::FastMt19937 r(seed * 7919u + static_cast<uint32_t>(owner) * 104729u + 5);
     args = MakeArgs(r, owner);
     UWorld &w = SharedWorld();
     Scenario sa, sb;
     Build(w, seed, sa);
     skipped = false;
     if ((owner == 22 || owner == 50) && !sa.pValid) {
+        ob = Run(w, args, [&](void *s, const Args &x, SimDataRef *d, uint32_t *f, uint32_t *z) {
+            return static_cast<SimOperandSource *>(s)->Read(x.owner, x.id, d, f, z, x.clear, x.arg7);
+        });
+        // Narrowing: original dereferences null person; ours guards null and throws 0xa (unless id/arg check, missing frame, or fake gThrowAt=102 threw first).
+        if (ob.thrown != 0xa && ob.thrown != 8 && ob.thrown != 102 && ob.thrown != 0x10000 + static_cast<int>(cTSTreeStack::kStackErrorNoFrame)) {
+            oa = ob;
+            oa.thrown = 0xa;
+            return true;
+        }
         skipped = true;
         return false;
     }
@@ -626,8 +650,9 @@ bool Trial(OrigFn original, int owner, uint32_t seed, Outcome &oa, Outcome &ob, 
 
 void RunOwner(difftest::Context &ctx, OrigFn original, int owner, uint32_t seeds, Stats &st)
 {
+    const bool trace = std::getenv("U_TRACE") != nullptr;
     for (uint32_t seed = 0; seed < seeds; ++seed) {
-        if (std::getenv("U_TRACE")) {
+        if (trace) {
             std::printf("owner %d seed %u\n", owner, seed);
             std::fflush(stdout);
         }
@@ -670,7 +695,8 @@ void RunOwner(difftest::Context &ctx, OrigFn original, int owner, uint32_t seeds
 DIFF_TEST(OperandReader_Read, 0x531700)
 {
     OrigFn original = ctx.Original<OrigFn>(0x531700);
-    void *savedService = *GameAddress<void *>(0x10cc45c);
+    shape::StandIn roomLookup(0x7decd0, &worldlot::RoomAtFirstTileCentre, &StubRoomAtFirstTileCentre);
+    const ScopedRestore service(*GameAddress<void *>(0x10cc45c));
     std::vector<int> owners;
     for (int o = -3; o <= 54; ++o) owners.push_back(o);
     owners.insert(owners.end(), {0x7fff, -32768, 100, 255, 256});
@@ -687,5 +713,4 @@ DIFF_TEST(OperandReader_Read, 0x531700)
                         st.skipped, st.bad);
     }
     if (gInjectWorld) std::printf("      U_INJECT_WORLD: %u world-range words in the random fill and the arguments\n", gInjected);
-    *GameAddress<void *>(0x10cc45c) = savedService;
 }

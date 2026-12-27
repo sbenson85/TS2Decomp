@@ -72,6 +72,8 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override;
 
     // ---- cIObjectGraphNode ----
+    // The node face's event getters come from the behaviour template (gz/cAbstractBehaviorTypeMT.h, cStandardLightBehaviorTraits): slot 12
+    // GetEventCount (0xa481e0), 13 GetEventIds (0xa46c50), 14 GetEventAttribute (0xa46fa0, SGBehaviorCopies.h).
     bool IsKindOf(uint32_t iid) override; // 0xa4a5d0: cIStandardLight, else the light's (0x3a6460)
 
     // ---- cILight ----
@@ -138,7 +140,7 @@ public:
     float StrengthOverBox(const float *, AffineTransform3 *) override { return mStrength; } // 38 (shared 0xa49520)
     float StrengthAt(const float *) override { return mStrength; }                    // 39 (shared 0xa49530)
     // 50 (0xa48ac0, ret 8): colour * intensity, then five zeros.
-    void GetParams(float *out, uint32_t unused) override;
+    void GetParams(float *out, const ShaderFrame *item) override;
 
     // shared 0xa48ce0 (with the directional light): the record (dropped last), then the base's Read.
     void Read(ifaces::cIGZPersistReader *reader) override;
@@ -170,7 +172,7 @@ public:
     float StrengthOverBox(const float *, AffineTransform3 *) override { return mStrength; } // 38 (shared 0xa49520)
     float StrengthAt(const float *) override { return mStrength; }                    // 39 (shared 0xa49530)
     // 50 (0xa48b40, ret 8): colour * intensity, the factor, then four zeros.
-    void GetParams(float *out, uint32_t unused) override;
+    void GetParams(float *out, const ShaderFrame *item) override;
 
     void Read(ifaces::cIGZPersistReader *reader) override;  // shared 0xa48ce0
     cPersistTypeInfo GetTypeInfo() override;                 // 0xa4a790: {"cDirectionalLight", 0xc9c81ba3, 1}
@@ -191,8 +193,8 @@ struct cStandardLightAdapters {
     static Self *FromPart(void *face) { return static_cast<Self *>(face); }
     static Self *FromNode(void *face) { return reinterpret_cast<Self *>(static_cast<uint8_t *>(face) - 0x2c); }
     static Self *FromPersist(void *face) { return reinterpret_cast<Self *>(static_cast<uint8_t *>(face) - 0x34); }
-    static cAmbientLight *AmbientFrom(Self *self) { return static_cast<cAmbientLight *>(self); }
-    static cDirectionalLight *DirectionalFrom(Self *self) { return static_cast<cDirectionalLight *>(self); }
+    static cAmbientLight *AmbientFrom(Self *base) { return static_cast<cAmbientLight *>(base); }
+    static cDirectionalLight *DirectionalFrom(Self *base) { return static_cast<cDirectionalLight *>(base); }
 
     // The part (+0).
     static bool __fastcall QueryInterface(void *face, void *, uint32_t iid, void **out);        // 0xa48a70
@@ -220,7 +222,7 @@ struct cStandardLightAdapters {
                                         cINodeCloneContext *context);                           // 0xa47080
     static void __fastcall DirectionalClone(void *face, void *, uint32_t mode, uint32_t iid, void **out,
                                             cINodeCloneContext *context);                       // 0xa47100
-    static void __fastcall DirectionalGetParams(void *face, void *, float *out, uint32_t unused); // 0xa48b40
+    static void __fastcall DirectionalGetParams(void *face, void *, float *out, const ShaderFrame *item); // 0xa48b40
     // The persist face (+0x34).
     static bool __fastcall PersistQueryInterface(void *face, void *, uint32_t iid, void **out); // 0x3c89eb
     static uint32_t __fastcall PersistRelease(void *face, void *);                              // 0x3c9040

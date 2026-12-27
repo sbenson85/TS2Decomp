@@ -3,8 +3,9 @@
 //
 // The handler builds a cEdithObjectTestSim (ours now: constructor, destructor, Begin and the check-tree runner run for
 // real on both sides, over fakes that play the check tree's world: see SetupCheckWorld) and asks the director's framework
-// object (GetDirectorFrameworkObject, set up as in the Prim30 test) for a service; every other object is a recording fake.
+// object (GZCOM, set up as in the Prim30 test) for a service; every other object is a recording fake.
 #include "simantics_prims_r.h"
+#include "scoped_restore.h"
 
 #include "simantics/SimTraceLog.h"
 
@@ -108,7 +109,9 @@ uint32_t __fastcall WriteTextFake(void *self, void *, const char *text)
     return Scripted(self, 14);
 }
 
-// The interaction's SetCheckPassed (slot 40): the low byte, and whether the upper three bytes are the interaction's own address.
+// The interaction's SetCheckPassed (slot 40, verified 0x451ab0 `void SetCheckPassed(bool on)`): compare the low byte
+// only (the setter reads only `bool on`; the original's upper 3 bytes were an unused stack-slot artifact from reusing
+// the interaction-pointer slot in 0x451f00, matching tests/simantics_edith_testsim.cpp per docs/verification.md).
 uint32_t __fastcall SetCheckPassedFake(void *self, void *, uint32_t arg)
 {
     Tick();
@@ -116,7 +119,6 @@ uint32_t __fastcall SetCheckPassedFake(void *self, void *, uint32_t arg)
     ++gCheckRuns;
     gTrace.push_back(40u << 8 | 1u);
     gTrace.push_back(arg & 0xffu);
-    gTrace.push_back((arg >> 8) == (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)) >> 8) ? 1u : 0u);
     return Scripted(self, 40);
 }
 
@@ -389,18 +391,16 @@ void Build0D(World &w, uint32_t seed)
 DIFF_TEST(PrimR_Prim0D, 0x5a0560)
 {
     // The settings singleton (0x10cc288) and the trace log (0x10149e8) the check-tree runner reads.
-    void *const savedSettings = *ctx.image.At<void *>(0x10cc288);
-    uint8_t savedLog[0x30];
-    std::memcpy(savedLog, ctx.image.At<uint8_t>(0x10149e8), sizeof(savedLog));
+    const ScopedRestore settings(*ctx.image.At<void *>(0x10cc288));
+    const ScopedRestore traceLog(ctx.image.At<uint8_t>(0x10149e8), 0x30);
 
     // The director singleton in the image (as in the Prim30 test): its framework field points to the world's director.
     uint8_t *director = ctx.image.At<uint8_t>(0x10c9390);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
-    const int savedGuard = *ctx.image.At<int>(0x10c93f4);
-    uint8_t savedBytes[0x64];
-    std::memcpy(savedBytes, director, sizeof(savedBytes));
+    const ScopedRestore epoch(tls[1]);
+    const ScopedRestore guard(*ctx.image.At<int>(0x10c93f4));
+    const ScopedRestore directorBytes(director, 0x64);
     static void *fakeVTable[32];
     static struct {
         void *vtable;
@@ -408,14 +408,14 @@ DIFF_TEST(PrimR_Prim0D, 0x5a0560)
     } fakeService;
     fakeVTable[23] = reinterpret_cast<void *>(+[](void *, void *) -> void * { return nullptr; });
     fakeService.vtable = fakeVTable;
-    void *const savedService = *ctx.image.At<void *>(0x10c9378);
+    const ScopedRestore service(*ctx.image.At<void *>(0x10c9378));
     *ctx.image.At<void *>(0x10c9378) = &fakeService;
     std::memset(director, 0xCD, 0x64);
     ctx.Original<void *(__thiscall *)(void *)>(0x144897)(director);
     *ctx.image.At<int>(0x10c93f4) = 5;
     tls[1] = 0x7fffffff;
 
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         ResetQueues();
         *reinterpret_cast<void **>(director + 0x30) = &w.fk[12];
         *ctx.image.At<void *>(0x10cc288) = &w.fk[0];
@@ -424,18 +424,11 @@ DIFF_TEST(PrimR_Prim0D, 0x5a0560)
         log[1] = gLogMode != 0;
         *reinterpret_cast<int32_t *>(log + 4) = 3;
         *reinterpret_cast<void **>(log + 0x2c) = gLogMode == 2 ? static_cast<void *>(&w.fk[2]) : nullptr;
-    };
+    });
     Stats st = RunHandler(ctx, "Prim0D", 0x5a0560, 60000, Build0D,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim0D(f, p);
                           });
-    gBeforeRun = nullptr;
-    *ctx.image.At<void *>(0x10cc288) = savedSettings;
-    std::memcpy(ctx.image.At<uint8_t>(0x10149e8), savedLog, sizeof(savedLog));
-    tls[1] = savedEpoch;
-    *ctx.image.At<int>(0x10c93f4) = savedGuard;
-    std::memcpy(director, savedBytes, sizeof(savedBytes));
-    *ctx.image.At<void *>(0x10c9378) = savedService;
     if (st.throws < 500 || st.byRet[0] < 1000 || st.byRet[1] < 300)
         ctx.Fail("coverage: %u throws, returns 0/1: %u/%u", st.throws, st.byRet[0], st.byRet[1]);
     if (gCheckRuns < 4000 || gTreeRuns < 200) ctx.Fail("coverage: check-tree runner reached its verdict %u times and ran the tree %u times", gCheckRuns, gTreeRuns);

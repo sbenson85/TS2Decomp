@@ -1,15 +1,15 @@
 // nGZSceneGraph::cProceduralTexture (lane TH): see cProceduralTexture.h.
 #include "sg/cProceduralTexture.h"
 
-#include "game/vtable.h"
 #include "gz/GraphicModeSearch.h" // FindClosestColorFormat
 #include "gz/GraphicServices.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cDeviceEnum.h" // cPixelFormatRange
 #include "gz/cIGZCOM.h"
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cImageManipDX.h"
 #include "gz/cTextureDX.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/TextureDescription.h"
 #include "sg/cTextureUpdateStrategy.h"
 
@@ -29,20 +29,17 @@ constexpr uint32_t kCubeFaces = 6;
 // FindClosestColorFormat, which releases it.
 cIPixelFormat *ClosestArgbFormat(int32_t minBits, int32_t minAlphaBits)
 {
-    void *const formats = nGZGraphic4::GetPixelFormatsManagerCached();
+    auto *const formats = static_cast<nGZGraphic4::cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached());
     cPixelFormatRange range;
-    VirtualCall<cPixelFormatRange *(__thiscall *)(void *, cPixelFormatRange *, uint32_t), 3>(formats, &range, kArgbIid);
+    formats->CreateIterator(&range, kArgbIid);
     return nGZGraphic4::FindClosestColorFormat(range, minBits, minAlphaBits);
-}
-
-nGZGraphic4::cILockableSurface *Lockable(nGZGraphic4::cIImageSurface *surface)
-{
-    return reinterpret_cast<nGZGraphic4::cILockableSurface *>(surface);
 }
 
 } // namespace
 
 cProceduralTexture *__cdecl cProceduralTexture::New() { return new cProceduralTexture(); }
+
+uint32_t __cdecl cProceduralTexture::GetClassId() { return kDirectorClassId; }
 
 cProceduralTexture::~cProceduralTexture()
 {
@@ -75,7 +72,7 @@ void cProceduralTexture::Restore()
     mStrategy->GetDescription(&mWidth, &mHeight, &mLevels, &mQuality); // its result unused
     TextureDescription desc;
     if (ChooseTextureDescription(&desc, int32_t(mWidth), int32_t(mHeight), mLevels, mFormat, false, mKind)) {
-        cTextureImage::CreateDeviceTexture(mTexture, reinterpret_cast<const uint32_t *>(&desc), mQuality, mKind);
+        cTextureImage::CreateDeviceTexture(mTexture, &desc, mQuality, mKind);
         if (mTexture->IsCreated()) DrawLevels(true);
     }
     mStrategy->Finish();
@@ -100,7 +97,7 @@ void cProceduralTexture::SetStrategy(nRZSceneGraph::cITextureUpdateStrategy *str
 // is asked for before the old texture goes, as in the original.
 void cProceduralTexture::NewDeviceTexture(uint32_t classId)
 {
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (nGZGraphic4::cITextureBase *const old = mTexture) {
         mTexture = nullptr;
         old->Release();
@@ -154,13 +151,13 @@ void cProceduralTexture::DrawLevels(bool first)
     if (mKind == kKindTexture) {
         nGZGraphic4::cITexture *target = nullptr;
         mTexture->QueryInterface(nGZGraphic4::kIidTexture, reinterpret_cast<void **>(&target));
-        mStrategy->Update(Lockable(target->GetTargetLockableSurface(0)), 0, first);
+        mStrategy->Update(target->GetTargetLockableSurface(0), 0, first);
         if (target) target->Release();
     } else if (mKind == kKindCube) {
         nGZGraphic4::cICubeTexture *target = nullptr;
         mTexture->QueryInterface(nGZGraphic4::kIidCubeTexture, reinterpret_cast<void **>(&target));
         for (uint32_t face = 0; face < kCubeFaces; ++face)
-            mStrategy->Update(Lockable(target->GetTargetLockableSurface(face, 0)), face, first);
+            mStrategy->Update(target->GetTargetLockableSurface(face, 0), face, first);
         if (target) target->Release();
     }
     if (mTexture->GetLevelCount() != 1) {

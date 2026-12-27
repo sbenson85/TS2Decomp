@@ -1,8 +1,8 @@
 // Differential tests for the log-settings cheat files and the allocator helpers behind them
 // (src/app/AppDebugger.*):
 //   0x1e7190 AllocateListNodes, 0x152b80 FreeStringBuffer, 0x1d5ea0 DestroyStringListNodes,
-//   0xcb0640 / 0xcb0650 / 0xcb0660 the cheat global's setters, 0xcb0760 LoadCheatServices,
-//   0xcb0690 PrepareCheatGlobal, 0xcaf560 OpenCheatFile, 0xcaf060 LoadCheatFile, 0xcaf090 LoadLogSettingsCheats.
+//   0xcb0640 / 0xcb0650 / 0xcb0660 the cheat global's setters, 0xcb0760 LoadServices,
+//   0xcb0690 PrepareCheatGlobal, 0xcaf560 RunFile, 0xcaf060 LoadCheatFile, 0xcaf090 LoadLogSettingsCheats.
 //
 // Each side (original, then ours) runs against the same fakes (tests/app_debugger_fakes.h): the framework
 // (game global 0x10c9378), the cTSAppCommonImpl object (cache 0x10cc040), the allocator service (cache
@@ -33,7 +33,7 @@ using adt::kFramework;
 using adt::kLogService;
 using adt::kStreamBase;
 
-constexpr uint32_t kFrameworkGlobal = 0x10c9378, kCommonCache = 0x10cc040;
+constexpr uint32_t kLogCheatGlobal = 0x1107510, kFrameworkGlobal = 0x10c9378, kCommonCache = 0x10cc040;
 
 std::string Utf8(const std::wstring &w)
 {
@@ -94,24 +94,37 @@ BuiltList BuildList(const std::vector<std::string> &texts, uint32_t seed, adt::A
 
 // ---- the cheat global ------------------------------------------------------------------------------------------
 
+// Two log parser objects as the setters and runners see them: only the two words, not a constructed parser (whose
+// constructor builds a command parser).
+struct ParserPair {
+    ParserPair(nGZCommandParser::cBaseParser *parser, nGZCommandParser::cGZLogParserState *a, nGZCommandParser::cGZLogParserState *b)
+    {
+        (*this)[0].mParser = (*this)[1].mParser = parser;
+        (*this)[0].mState = a;
+        (*this)[1].mState = b;
+    }
+    nGZCommandParser::cGZLogParser &operator[](int side) { return reinterpret_cast<nGZCommandParser::cGZLogParser *>(mWords)[side]; }
+    alignas(nGZCommandParser::cGZLogParser) unsigned char mWords[2 * sizeof(nGZCommandParser::cGZLogParser)];
+};
+
 struct CheatSide {
-    LogCheatImpl *impl;
+    nGZCommandParser::cGZLogParserState *impl;
     explicit CheatSide(uint32_t seed, const std::string &name)
     {
-        impl = new LogCheatImpl{};
+        impl = new nGZCommandParser::cGZLogParserState{};
         std::mt19937 rng(seed);
-        impl->mField0 = rng();
-        impl->mServiceA = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
-        impl->mServiceB = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
+        impl->mTypeId = rng();
+        impl->mLogService = reinterpret_cast<nGZLog::cIService *>(static_cast<uintptr_t>(rng()));
+        impl->mWindowService = reinterpret_cast<cILogWindowService *>(static_cast<uintptr_t>(rng()));
         impl->mName = name;
     }
     ~CheatSide() { delete impl; }
 };
 
-std::string DescribeImpl(const LogCheatImpl *impl)
+std::string DescribeImpl(const nGZCommandParser::cGZLogParserState *impl)
 {
     char buf[120];
-    std::snprintf(buf, sizeof(buf), "f0=%x a=%p b=%p cap=%zu size=%zu text=", impl->mField0, impl->mServiceA, impl->mServiceB, impl->mName.capacity(), impl->mName.size());
+    std::snprintf(buf, sizeof(buf), "f0=%x a=%p b=%p cap=%zu size=%zu text=", impl->mTypeId, static_cast<void *>(impl->mLogService), static_cast<void *>(impl->mWindowService), impl->mName.capacity(), impl->mName.size());
     return std::string(buf) + impl->mName.c_str();
 }
 
@@ -370,17 +383,17 @@ DIFF_TEST(AppDebugger_CheatSetters, 0xcb0660)
             for (int which = 0; which < 3; ++which) {
                 CheatSide sides[2] = {CheatSide(seed, start), CheatSide(seed, start)};
                 ++seed;
-                LogCheatGlobal globals[2] = {{nullptr, sides[0].impl}, {nullptr, sides[1].impl}};
+                ParserPair globals(nullptr, sides[0].impl, sides[1].impl);
                 void *service = reinterpret_cast<void *>(static_cast<uintptr_t>(0x5000 + seed));
                 if (which == 0) {
                     origA(&globals[0], service);
-                    SetCheatServiceA(&globals[1], nullptr, service);
+                    globals[1].SetLogService(static_cast<nGZLog::cIService *>(service));
                 } else if (which == 1) {
                     origB(&globals[0], service);
-                    SetCheatServiceB(&globals[1], nullptr, service);
+                    globals[1].SetWindowService(static_cast<cILogWindowService *>(service));
                 } else {
                     origName(&globals[0], text.c_str());
-                    SetCheatName(&globals[1], nullptr, text.c_str());
+                    globals[1].SetName(text.c_str());
                 }
                 ++ctx.cases;
                 std::string a = DescribeImpl(sides[0].impl), b = DescribeImpl(sides[1].impl);
@@ -410,12 +423,12 @@ DIFF_TEST(AppDebugger_LoadCheatServices, 0xcb0760)
                     gReleaseModeOther = modeOther;
                     gReleaseModeLog = modeLog;
                     CheatSide sides[2] = {CheatSide(5, "before"), CheatSide(5, "before")};
-                    LogCheatGlobal globals[2] = {{nullptr, sides[0].impl}, {nullptr, sides[1].impl}};
+                    ParserPair globals(nullptr, sides[0].impl, sides[1].impl);
                     int side = 0;
                     char what[96];
                     std::snprintf(what, sizeof(what), "framework %d answers %d modes %d/%d", present, answers, modeOther, modeLog);
                     RunBoth(
-                        ctx, what, [&] { side = 0; orig(&globals[0]); }, [&] { side = 1; LoadCheatServices(&globals[1], nullptr); },
+                        ctx, what, [&] { side = 0; orig(&globals[0]); }, [&] { side = 1; globals[1].LoadServices(); },
                         [&] { return DescribeImpl(sides[side].impl); });
                 }
             }
@@ -430,7 +443,7 @@ DIFF_TEST(AppDebugger_PrepareCheatGlobal, 0xcb0690)
     auto orig = ctx.Original<void(__cdecl *)()>(0xcb0690);
     adt::GlobalOverride<void *> framework(ctx, kFrameworkGlobal);
     adt::GlobalOverride<void *> commonCache(ctx, kCommonCache);
-    adt::GlobalOverride<LogCheatImpl *> impl(ctx, LogCheatGlobal::kRva + 4);
+    adt::GlobalOverride<nGZCommandParser::cGZLogParserState *> impl(ctx, kLogCheatGlobal + 4);
     DefineFramework();
     DefineReleasable();
     DefineCommonImpl();
@@ -460,11 +473,11 @@ DIFF_TEST(AppDebugger_OpenCheatFile, 0xcaf560)
     auto orig = ctx.Original<void(__thiscall *)(void *, const char *)>(0xcaf560);
     DefineStream();
     StreamFake stream;
-    LogCheatGlobal globals[2] = {{stream.object(), nullptr}, {stream.object(), nullptr}};
+    ParserPair globals(static_cast<nGZCommandParser::cBaseParser *>(stream.object()), nullptr, nullptr);
     for (const std::string &name : kNames) {
         int side = 0;
         RunBoth(
-            ctx, "OpenCheatFile", [&] { side = 0; orig(&globals[0], name.c_str()); }, [&] { side = 1; OpenCheatFile(&globals[1], nullptr, name.c_str()); }, [&] { return std::string(); });
+            ctx, "OpenCheatFile", [&] { side = 0; orig(&globals[0], name.c_str()); }, [&] { side = 1; globals[1].RunFile(name.c_str()); }, [&] { return std::string(); });
         (void)side;
     }
     // A different distance to the base (the table's dword at +8) must be followed too.
@@ -472,7 +485,7 @@ DIFF_TEST(AppDebugger_OpenCheatFile, 0xcaf560)
     stream.vbtable[2] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(other.get()) - (reinterpret_cast<uintptr_t>(stream.memory) + 8));
     int side = 0;
     RunBoth(
-        ctx, "OpenCheatFile (another base)", [&] { side = 0; orig(&globals[0], "again"); }, [&] { side = 1; OpenCheatFile(&globals[1], nullptr, "again"); }, [&] { return std::string(); });
+        ctx, "OpenCheatFile (another base)", [&] { side = 0; orig(&globals[0], "again"); }, [&] { side = 1; globals[1].RunFile("again"); }, [&] { return std::string(); });
     (void)side;
 }
 
@@ -484,11 +497,11 @@ struct CheatWorld {
     adt::GlobalOverride<void *> framework;
     adt::GlobalOverride<void *> commonCache;
     adt::GlobalOverride<void *> object;
-    adt::GlobalOverride<LogCheatImpl *> impl;
+    adt::GlobalOverride<nGZCommandParser::cGZLogParserState *> impl;
     adt::Fake fw{kFramework}, other{kConsoleService}, log{kLogService}, common{kCommonImpl};
     StreamFake stream;
     explicit CheatWorld(difftest::Context &ctx)
-        : framework(ctx, kFrameworkGlobal), commonCache(ctx, kCommonCache), object(ctx, LogCheatGlobal::kRva), impl(ctx, LogCheatGlobal::kRva + 4)
+        : framework(ctx, kFrameworkGlobal), commonCache(ctx, kCommonCache), object(ctx, kLogCheatGlobal), impl(ctx, kLogCheatGlobal + 4)
     {
     }
     void Setup()
@@ -514,7 +527,7 @@ void DefineAll()
 DIFF_TEST(AppDebugger_LoadCheatFile, 0xcaf060)
 {
     auto orig = ctx.Original<void(__cdecl *)(const cRZString *)>(0xcaf060);
-    adt::InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     DefineAll();
     CheatWorld world(ctx);
     world.Setup();
@@ -540,7 +553,7 @@ DIFF_TEST(AppDebugger_LoadCheatFile, 0xcaf060)
 DIFF_TEST(AppDebugger_LoadLogSettingsCheats, 0xcaf090)
 {
     auto orig = ctx.Original<void(__cdecl *)()>(0xcaf090);
-    adt::InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     DefineAll();
     adt::AllocatorFake alloc(ctx);
     gAllocator = &alloc;

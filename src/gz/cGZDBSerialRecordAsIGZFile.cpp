@@ -1,218 +1,224 @@
 #include "gz/cGZDBSerialRecordAsIGZFile.h"
+#include "hook/tables/cGZDBSerialRecordAsIGZFileAdapters.h"
 #include "game/vtable.h"
 #include "rz/cRZString.h"
 
 #include <cstdlib>
 #include <new>
+#include "gz/cIGZPersistDBRecord.h"
+
+#pragma comment(linker, "/alternatename:_ts2_cGZDBSerialRecordAsIGZFile_vftable=??_7cGZDBSerialRecordAsIGZFile@@6BcIGZDBSerialRecordAsIGZFile@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZDBSerialRecordAsIGZFile_file_vftable=??_7cGZDBSerialRecordAsIGZFile@@6BcIGZFile@@@")
 
 extern "C" __declspec(thread) int _Init_thread_epoch;
 
-namespace {
-constexpr int kPersistAccessFlags = 5; // cIGZPersistDBRecord::GetAccessFlags
+cGZDBSerialRecordAsIGZFile::cGZDBSerialRecordAsIGZFile(cIGZPersistDBSerialRecord *record) : mRecord(record)
+{
+    if (record) record->AddRef();
 }
 
-namespace {
-
-using RefFn = uint32_t(__thiscall *)(void *);          // AddRef, Release
-using VoidFn = void(__thiscall *)(void *);             // persist Close (no arguments)
-using VoidDwordFn = void(__thiscall *)(void *, uint32_t); // deleting destructor
-using PersistFn = void *(__thiscall *)(void *);        // AsIGZPersistDBRecord
-using GetIntFn = int32_t(__thiscall *)(void *);        // GetSize, GetPosition
-using SetSizeFn = bool(__thiscall *)(void *, uint32_t);
-using SeekFn = bool(__thiscall *)(void *, int32_t);     // SeekAbsolute, SeekRelative
-using GetVoidFn = bool(__thiscall *)(void *, void *, uint32_t);
-using SetVoidFn = bool(__thiscall *)(void *, const void *, uint32_t);
-using SetRecordFn = bool(__thiscall *)(void *, void *); // primary slot 3
-using FileSeekFn = int32_t(__thiscall *)(void *, int32_t);
-using FileSeekOriginFn = int32_t(__thiscall *)(void *, int32_t, uint32_t);
-
-} // namespace
-
-cGZDBSerialRecordAsIGZFile &cGZDBSerialRecordAsIGZFile::File::Owner()
+cGZDBSerialRecordAsIGZFile::~cGZDBSerialRecordAsIGZFile()
 {
-    return *reinterpret_cast<cGZDBSerialRecordAsIGZFile *>(reinterpret_cast<uint8_t *>(this) - kFileOffset);
+    if (mRecord) {
+        mRecord->AsPersistDBRecord()->Close();
+        mRecord->Release();
+        mRecord = nullptr;
+    }
 }
 
 bool cGZDBSerialRecordAsIGZFile::QueryInterface(uint32_t riid, void **ppvObj)
 {
     if (riid == kGZIID_cIGZFile) {
-        *ppvObj = reinterpret_cast<uint8_t *>(this) + kFileOffset;
+        *ppvObj = static_cast<cIGZFile *>(this);
     } else if (riid == kGZIID_Self) {
-        *ppvObj = this;
+        *ppvObj = static_cast<cIGZDBSerialRecordAsIGZFile *>(this);
     } else if (riid == kGZIID_cIGZUnknown) {
-        *ppvObj = this;
+        *ppvObj = static_cast<cIGZDBSerialRecordAsIGZFile *>(this);
     } else {
         return false;
     }
-    VirtualCall<RefFn, 1>(this); // AddRef through this object's vtable
+    AddRef();
     return true;
+}
+
+uint32_t cGZDBSerialRecordAsIGZFile::AddRef()
+{
+    return ++mRefCount;
 }
 
 uint32_t cGZDBSerialRecordAsIGZFile::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    // Last reference: drop the record through this object's vtable, then delete through it.
-    VirtualCall<SetRecordFn, kSetRecordSlot>(this, nullptr);
-    VirtualCall<VoidDwordFn, kDeleteSlot>(this, 1);
+    // Last reference: drop the record, then delete.
+    SetRecord(nullptr);
+    delete this;
     return 0;
 }
 
-bool cGZDBSerialRecordAsIGZFile::SetRecord(void *record)
+bool cGZDBSerialRecordAsIGZFile::SetRecord(cIGZPersistDBSerialRecord *record)
 {
-    if (record) VirtualCall<RefFn, kRecAddRef>(record);
-    void *old = mRecord;
-    if (old) VirtualCall<RefFn, kRecRelease>(old);
+    if (record) record->AddRef();
+    if (mRecord) mRecord->Release();
     mRecord = record;
     return true;
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::Close()
+cIGZPersistDBSerialRecord *cGZDBSerialRecordAsIGZFile::GetRecord()
 {
-    cGZDBSerialRecordAsIGZFile &o = Owner();
-    if (!o.mRecord) return false;
-    void *persist = VirtualCall<PersistFn, kRecAsPersistRecord>(o.mRecord);
-    VirtualCall<VoidFn, kPersistClose>(persist);
-    void *record = o.mRecord; // reloaded: the persist Close may have run arbitrary code
-    VirtualCall<RefFn, kRecRelease>(record);
-    o.mRecord = nullptr;
+    return mRecord;
+}
+
+cIGZFile *cGZDBSerialRecordAsIGZFile::AsFile()
+{
+    return this;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Open(uint32_t, uint32_t, uint32_t)
+{
+    return false;
+}
+
+bool cGZDBSerialRecordAsIGZFile::IsOpen() const
+{
+    return mRecord != nullptr;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Close()
+{
+    if (!mRecord) return false;
+    mRecord->AsPersistDBRecord()->Close();
+    mRecord->Release(); // reloaded: the persist Close may have run arbitrary code
+    mRecord = nullptr;
     return true;
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::Position()
+int32_t cGZDBSerialRecordAsIGZFile::Position() const
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
-    return VirtualCall<GetIntFn, kRecGetPosition>(record);
+    if (!mRecord) return -1;
+    return static_cast<int32_t>(mRecord->GetPosition());
 }
 
-uint32_t cGZDBSerialRecordAsIGZFile::File::Length()
+uint32_t cGZDBSerialRecordAsIGZFile::Length()
 {
-    void *record = Owner().mRecord;
-    if (!record) return 0;
-    return static_cast<uint32_t>(VirtualCall<GetIntFn, kRecGetSize>(record));
+    if (!mRecord) return 0;
+    return mRecord->GetSize();
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::SetLength(uint32_t length)
+bool cGZDBSerialRecordAsIGZFile::SetLength(uint32_t length)
 {
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    return VirtualCall<SetSizeFn, kRecSetSize>(record, length);
+    if (!mRecord) return false;
+    return mRecord->SetSize(length);
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::SeekToBegin()
+int32_t cGZDBSerialRecordAsIGZFile::SeekToBegin()
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
-    return VirtualCall<SeekFn, kRecSeekAbsolute>(record, 0) ? 0 : -1;
+    if (!mRecord) return -1;
+    return mRecord->SeekAbsolute(0) ? 0 : -1;
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::SeekToEnd()
+int32_t cGZDBSerialRecordAsIGZFile::SeekToEnd()
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
-    int32_t size = VirtualCall<GetIntFn, kRecGetSize>(record);
+    if (!mRecord) return -1;
+    int32_t size = static_cast<int32_t>(mRecord->GetSize());
     if (size == 0) return -1; // an empty record is not sought at all
-    record = Owner().mRecord;
-    return VirtualCall<SeekFn, kRecSeekAbsolute>(record, size) ? size : -1;
+    return mRecord->SeekAbsolute(static_cast<uint32_t>(size)) ? size : -1;
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::SeekToRelativePosition(int32_t offset)
+int32_t cGZDBSerialRecordAsIGZFile::SeekToRelativePosition(int32_t offset)
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
-    if (!VirtualCall<SeekFn, kRecSeekRelative>(record, offset)) return -1;
-    record = Owner().mRecord;
-    return VirtualCall<GetIntFn, kRecGetPosition>(record);
+    if (!mRecord) return -1;
+    if (!mRecord->SeekRelative(offset)) return -1;
+    return static_cast<int32_t>(mRecord->GetPosition());
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::SeekToPosition(int32_t position)
+int32_t cGZDBSerialRecordAsIGZFile::SeekToPosition(int32_t position)
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
-    return VirtualCall<SeekFn, kRecSeekAbsolute>(record, position) ? position : -1;
+    if (!mRecord) return -1;
+    return mRecord->SeekAbsolute(position) ? position : -1;
 }
 
-int32_t cGZDBSerialRecordAsIGZFile::File::Seek(int32_t offset, uint32_t origin)
+int32_t cGZDBSerialRecordAsIGZFile::Seek(int32_t offset, uint32_t origin)
 {
-    void *record = Owner().mRecord;
-    if (!record) return -1;
+    if (!mRecord) return -1;
     switch (origin) {
     case 0:
-        return VirtualCall<FileSeekFn, 12>(this, offset); // SeekToPosition through this vtable
+        return SeekToPosition(offset);
     case 1:
-        return VirtualCall<FileSeekFn, 11>(this, offset); // SeekToRelativePosition
+        return SeekToRelativePosition(offset);
     case 2: {
-        int32_t size = VirtualCall<GetIntFn, kRecGetSize>(record);
+        int32_t size = static_cast<int32_t>(mRecord->GetSize());
         if (size == 0) return -1;
-        uint32_t target = static_cast<uint32_t>(size) + static_cast<uint32_t>(offset);
-        return VirtualCall<FileSeekFn, 12>(this, static_cast<int32_t>(target));
+        return SeekToPosition(static_cast<int32_t>(static_cast<uint32_t>(size) + static_cast<uint32_t>(offset)));
     }
     default:
         return -1;
     }
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::Read(void *dst, uint32_t length)
+bool cGZDBSerialRecordAsIGZFile::Read(void *dst, uint32_t length)
 {
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    return VirtualCall<GetVoidFn, kRecGetFieldVoid>(record, dst, length);
+    if (!mRecord) return false;
+    return mRecord->GetFieldVoid(dst, length);
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::ReadWithCount(void *dst, uint32_t &length)
+bool cGZDBSerialRecordAsIGZFile::ReadWithCount(void *dst, uint32_t &length)
 {
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    uint32_t position = static_cast<uint32_t>(VirtualCall<GetIntFn, kRecGetPosition>(record));
-    record = Owner().mRecord;
-    uint32_t size = static_cast<uint32_t>(VirtualCall<GetIntFn, kRecGetSize>(record));
+    if (!mRecord) return false;
+    uint32_t position = mRecord->GetPosition();
+    uint32_t size = mRecord->GetSize();
     if (length + position > size) length = size - position; // clamps even when the read later fails
-    record = Owner().mRecord;
-    return VirtualCall<GetVoidFn, kRecGetFieldVoid>(record, dst, length);
+    return mRecord->GetFieldVoid(dst, length);
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::Write(const void *src, uint32_t length)
+bool cGZDBSerialRecordAsIGZFile::Write(const void *src, uint32_t length)
 {
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    return VirtualCall<SetVoidFn, kRecSetFieldVoid>(record, src, length);
+    if (!mRecord) return false;
+    return mRecord->SetFieldVoid(src, length);
 }
 
-cGZDBSerialRecordAsIGZFile *cGZDBSerialRecordAsIGZFile::DeletingDestructor(uint32_t flags)
+bool cGZDBSerialRecordAsIGZFile::WriteWithCount(const void *src, uint32_t &length)
 {
-    mVTable = const_cast<void *>(VTable());
-    mFileVTable = const_cast<void *>(FileVTable());
-    if (mRecord) {
-        void *persist = VirtualCall<PersistFn, kRecAsPersistRecord>(mRecord);
-        VirtualCall<VoidFn, kPersistClose>(persist);
-        VirtualCall<RefFn, kRecRelease>(mRecord);
-        mRecord = nullptr;
-    }
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
-bool cGZDBSerialRecordAsIGZFile::File::WriteWithCount(const void *src, uint32_t &length)
-{
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    if (!VirtualCall<SetVoidFn, kRecSetFieldVoid>(record, src, length)) length = 0;
+    if (!mRecord) return false;
+    if (!mRecord->SetFieldVoid(src, length)) length = 0;
     return true;
 }
 
-bool cGZDBSerialRecordAsIGZFile::File::GetOpenModes(uint32_t *access, uint32_t *creation, uint32_t *sharing)
+bool cGZDBSerialRecordAsIGZFile::Flush()
 {
-    *access = 0;
-    *creation = 3;
-    *sharing = 1;
-    void *record = Owner().mRecord;
-    if (!record) return false;
-    void *persist = VirtualCall<PersistFn, kRecAsPersistRecord>(record);
-    uint32_t flags = VirtualCall<RefFn, kPersistAccessFlags>(persist);
-    if (flags & 1) *access |= 1;
-    if (flags & 2) *access |= 2;
     return true;
 }
+
+bool cGZDBSerialRecordAsIGZFile::SysFlush()
+{
+    return true;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Remove()
+{
+    return false;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Rename(const cIGZString &)
+{
+    return false;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Exists()
+{
+    return mRecord != nullptr;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Copy(const cIGZString &, uint8_t)
+{
+    return false;
+}
+
+bool cGZDBSerialRecordAsIGZFile::Copy(const cIGZFile *, uint8_t)
+{
+    return false;
+}
+
+void cGZDBSerialRecordAsIGZFile::GetPath(cIGZString &) const {}
 
 namespace {
 
@@ -224,7 +230,7 @@ void __cdecl DestroyPath()
 
 } // namespace
 
-void *cGZDBSerialRecordAsIGZFile::File::GetPath()
+const cIGZString *cGZDBSerialRecordAsIGZFile::GetPath() const
 {
     if (ts2_rva_10f502c > _Init_thread_epoch) {
         _Init_thread_header(&ts2_rva_10f502c);
@@ -234,5 +240,48 @@ void *cGZDBSerialRecordAsIGZFile::File::GetPath()
             _Init_thread_footer(&ts2_rva_10f502c);
         }
     }
-    return &ts2_rva_10f500c;
+    return reinterpret_cast<const cRZString *>(&ts2_rva_10f500c);
+}
+
+const char *cGZDBSerialRecordAsIGZFile::GetPathCStr() const
+{
+    return nullptr;
+}
+
+void cGZDBSerialRecordAsIGZFile::SetPath(const cIGZString &) {}
+
+void cGZDBSerialRecordAsIGZFile::SetPath(const char *) {}
+
+bool cGZDBSerialRecordAsIGZFile::GetOpenModes(uint32_t *access, uint32_t *creation, uint32_t *sharing) const
+{
+    *access = 0;
+    *creation = 3;
+    *sharing = 1;
+    if (!mRecord) return false;
+    uint32_t flags = mRecord->AsPersistDBRecord()->GetAccessFlags();
+    if (flags & 1) *access |= 1;
+    if (flags & 2) *access |= 2;
+    return true;
+}
+
+uintptr_t cGZDBSerialRecordAsIGZFile::GetBuffering(int32_t *, int32_t *) const
+{
+    return 0;
+}
+
+bool cGZDBSerialRecordAsIGZFile::SetBuffering(int32_t, int32_t)
+{
+    return true;
+}
+
+// The hook table's forwarders of the two members whose bodies are here: the optimiser folds each member into its
+// forwarder, as the original's slot bodies were.
+uint32_t __fastcall cGZDBSerialRecordAsIGZFileAdapters::Release(C *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->C::Release();
+}
+
+bool __fastcall cGZDBSerialRecordAsIGZFileAdapters::SetRecord(C *self, void *, cIGZPersistDBSerialRecord *record)
+{
+    [[msvc::forceinline_calls]] return self->C::SetRecord(record);
 }

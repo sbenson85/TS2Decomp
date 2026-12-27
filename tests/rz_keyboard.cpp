@@ -157,6 +157,47 @@ DIFF_TEST(Keyboard_Run, 0x9cff2f)
     }
 }
 
+// Ours only: keys of 0x100 and above, which the original indexes past its flags with (no caller passes one; see
+// cRZKeyboard::IsKeyDown). They read as up, KeyDown and KeyUp ignore them, and nothing else of the keyboard changes.
+DIFF_TEST(Keyboard_OutOfRangeKeys, 0x9cffcc)
+{
+    // Also: KeyDown 0x9d0048 and KeyUp 0x9d006a.
+    // The keyboard at the start of a block whose bytes after it are a pattern: a write past mDown (the last field) for
+    // a key up to 0x1ff lands in them.
+    alignas(cRZKeyboard) static uint8_t block[cRZKeyboard::kSize + 0x200];
+    std::memset(block, 0xcd, sizeof(block));
+    block[cRZKeyboard::kSize] = 0; // key 0x100's byte reads as up, so a KeyDown that writes it is seen
+    cRZKeyboard &k = *::new (block) cRZKeyboard;
+    struct Destroy {
+        cRZKeyboard &k;
+        ~Destroy() { k.~cRZKeyboard(); }
+    } destroy{k};
+    auto tailIntact = [&] {
+        for (size_t i = cRZKeyboard::kSize; i < sizeof(block); ++i)
+            if (block[i] != (i == cRZKeyboard::kSize ? 0 : 0xcd)) return false;
+        return true;
+    };
+    // 0x141 and 0x1ff alias the held keys 0x41 and 0xff in their low byte.
+    const uint32_t keys[] = {0x100, 0x101, 0x141, 0x1ff, 0x10000, 0x80000000u, 0xffffffffu};
+    k.KeyDown(0x41);
+    k.KeyDown(0xff); // the last key in range
+    ++ctx.cases;
+    if (!k.IsKeyDown(0x41) || !k.IsKeyDown(0xff) || k.mDownOrder.size() != 2) ctx.Fail("KeyDown(0x41 / 0xff) not recorded");
+    for (uint32_t key : keys) {
+        ctx.cases += 3;
+        bool before[cRZKeyboard::kKeyCount];
+        std::memcpy(before, k.mDown, sizeof(before));
+        if (k.IsKeyDown(key)) ctx.Fail("IsKeyDown(0x%x) is true", key);
+        k.KeyDown(key);
+        if (k.IsKeyDown(key) || k.mDownOrder.size() != 2 || std::memcmp(before, k.mDown, sizeof(before)) != 0 ||
+            !tailIntact())
+            ctx.Fail("KeyDown(0x%x) changed the keyboard or wrote past it", key);
+        k.KeyUp(key);
+        if (k.mDownOrder.size() != 2 || std::memcmp(before, k.mDown, sizeof(before)) != 0 || !tailIntact())
+            ctx.Fail("KeyUp(0x%x) changed the keyboard or wrote past it", key);
+    }
+}
+
 DIFF_TEST(ImportFunction_Slot, 0x9d0006)
 {
     svcfx::gEv.clear(); // events an earlier test left behind are not this test's

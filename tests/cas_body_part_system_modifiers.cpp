@@ -3,12 +3,21 @@
 // the face's slots 47 / 48 and the +0 face's slot 13 recording fakes. The image's operator new / sized delete (0x824632 /
 // 0x824624) stand in for ours: the original frees the parsed names and its group copy with them.
 #include "cas_body_part_system.h"
+#include "cas/ModifierText.h"
 #include "rz/cRZString.h"
 
 namespace bpt_modifiers {
 
 using namespace bpt;
-using nTSCASCore::StringVector;
+
+using nTSCASCore::NameVector;
+
+// A vector of strings over the fakes' own memory: the header alone, as both sides read it.
+struct NamesView {
+    cRZString *mFirst, *mLast, *mEnd;
+    const NameVector *Vector() const { return reinterpret_cast<const NameVector *>(this); }
+};
+static_assert(sizeof(NamesView) == sizeof(NameVector));
 
 uint32_t TextHash(const char *s)
 {
@@ -74,15 +83,15 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyModifierTexts, 0xcf81d0)
 {
     using namespace bpt_modifiers;
     std::mt19937 rng(0xcf81d0);
-    auto orig = ctx.Original<void(__thiscall *)(void *, const StringVector *)>(0xcf81d0);
+    auto orig = ctx.Original<void(__thiscall *)(void *, const NameVector *)>(0xcf81d0);
     VTable vt = CopyVTable(ctx);
     vt.slots[47] = reinterpret_cast<const void *>(&Slot47);
     vt.slots[48] = reinterpret_cast<const void *>(&Slot48);
     gFace0Vt = {};
     gFace0Vt[13] = reinterpret_cast<const void *>(&Face0Slot13);
     Env env(ctx);
-    Redirect r1(ctx, 0xb5ebe0, reinterpret_cast<const void *>(&F_b5ebe0));
-    Redirect r2(ctx, 0xcf5930, reinterpret_cast<const void *>(&F_cf5930));
+    shape::StandIn r1(0xb5ebe0, &nTSCASCore::ParseModifierText, &F_b5ebe0);
+    shape::StandIn r2(0xcf5930, &nTSCASCore::cTSCASBodyPartSystem::PushNamedWeight, &F_cf5930);
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
     gEvents.reserve(256);
@@ -100,11 +109,11 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyModifierTexts, 0xcf81d0)
             s.weight = weights[rng() % 7];
             s.name = kNames[rng() % 10];
         }
-        StringVector texts = {reinterpret_cast<cRZString *>(gTexts[0]), reinterpret_cast<cRZString *>(gTexts[n]),
-                              reinterpret_cast<cRZString *>(gTexts[n])};
+        const NamesView texts = {reinterpret_cast<cRZString *>(gTexts[0]), reinterpret_cast<cRZString *>(gTexts[n]),
+                                 reinterpret_cast<cRZString *>(gTexts[n])};
         Compare(ctx, "ApplyModifierTexts", sc, vt, [&](World &w, bool original) -> uint64_t {
-            if (original) orig(w.S(), &texts);
-            else w.S()->ApplyModifierTexts(&texts);
+            if (original) orig(w.S(), texts.Vector());
+            else w.S()->ApplyModifierTexts(texts.Vector());
             return 0;
         });
     }

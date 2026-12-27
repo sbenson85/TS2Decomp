@@ -21,6 +21,10 @@ says so), `_purecall` bodies are skipped, and a body whose last instruction befo
 (fld/fild/fldz/fld1) returns a float. Kinds: `int` (eax or nothing), `float` (ST0). A slot whose bodies disagree is
 printed with every variant and its count: read them before trusting the slot (a folded `ret` from an unrelated body,
 or a body that never returns).
+
+--header writes Ret::Byte (the fake answers with busy bytes above al) for a slot whose fact returns bool, u8 or i8 and
+whose bodies bear that out (answer_width): at least one leaves only al set at a return, and none only ever a whole
+constant in eax. A fact the bodies don't bear out stays Ret::Int and is reported.
 """
 import argparse
 import json
@@ -126,6 +130,50 @@ def body_sig(rva, funcs, pe, md, depth=0):
         res = (rets.pop(), "float" if floats else "int", note, None)
     _cache[rva] = res
     return res
+
+
+NARROW = ("bool", "u8", "i8")  # fact types that only define al
+WRITES_NO_REGISTER = ("cmp", "test", "push", "call", "jmp", "ret", "nop", "leave", "fstp", "fst", "fld", "fild", "pop")
+
+
+def answer_width(rva, funcs, pe, md, depth=0):
+    """What a body's returns leave in eax: a set of 'al' (the last write before a ret is to al alone: a bool or a byte),
+    'eax' (a constant or a value in all of eax) and '?' (a call's answer, or a jump target between: not known). Linear,
+    each ret judged by the instructions right above it."""
+    start = int(rva, 16)
+    size = funcs.get(rva, {}).get("size", 0) or 64
+    out, last = set(), "?"
+    for ins in md.disasm(pe.get_data(start, size), start):
+        first = ins.op_str.split(",")[0].strip()
+        if ins.mnemonic == "jmp" and ins.op_str.startswith("0x"):
+            target = int(ins.op_str, 16)
+            if not start <= target < start + size and depth < 4:
+                out |= answer_width(hex(target), funcs, pe, md, depth + 1)
+            last = "?"
+        elif ins.mnemonic == "ret":
+            out.add(last)
+            last = "?"
+        elif ins.mnemonic == "call":
+            last = "?"
+        elif first == "al" and ins.mnemonic not in WRITES_NO_REGISTER:
+            last = "al"
+        elif first == "eax" and ins.mnemonic not in WRITES_NO_REGISTER:
+            last = "eax"
+    return out
+
+
+def narrow_answer(name, slot, fact, bodies, funcs, pe, md, problems):
+    """Whether the fakes may answer this slot in al alone: the fact says so and the bodies bear it out."""
+    if fact is None or fact.get("ret") not in NARROW:
+        return False
+    widths = {rva: answer_width(rva, funcs, pe, md) for rva in bodies}
+    whole = [rva for rva, w in widths.items() if w == {"eax"}]
+    if any("al" in w for w in widths.values()) and not whole:
+        return True
+    problems.append(f"{name} slot {slot}: the fact {fact['name']} returns {fact['ret']}, but "
+                    + (f"{', '.join(whole[:3])} only set all of eax" if whole else "no body sets al alone")
+                    + ": left Ret::Int")
+    return False
 
 
 def resolve(entries, slot, funcs, pe, md, fields, seen=()):
@@ -329,7 +377,8 @@ def header(ifaces, path, classes, funcs, pe, md):
             comment = f"{s} {top} {names_db.get(top, '')[:40]}".rstrip()
             if not settled:
                 comment += " UNSETTLED " + (", ".join(f"{w}w/{k} x{c}" for (w, k), c in variants.items()) or "no body")
-            out.append(f'    {{{words or 0}, Ret::{"Float" if kind == "float" else "Int"}, {str(settled).lower()}, '
+            ret = "Float" if kind == "float" else "Byte" if narrow_answer(name, s, fact, bodies, funcs, pe, md, problems) else "Int"
+            out.append(f'    {{{words or 0}, Ret::{ret}, {str(settled).lower()}, '
                        f'"{mname}", "{fx}"}}, // {comment}')
         out.append("};")
         out.append(f'inline constexpr drawfx::Iface {ident}{{"{name}", {n}, k{ident}Slots, false, {declare}}};')

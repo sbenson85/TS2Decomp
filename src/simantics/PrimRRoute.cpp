@@ -1,13 +1,26 @@
-#include "rz/RZMessageServer.h"
-#include "simantics/PrimR.h"
-
-#include "game/game.h"
-#include "game/original.h"
+#include "game/vtable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/ObjectModule.h"
+#include "ifaces/ObjectRegistry.h"
+#include "ifaces/PersonServices.h"
+#include "ifaces/cEdithMTObjectFace.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cIObject.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectDefinition.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeStackElem.h"
 #include "rz/RZMemory.h"
+#include "rz/RZMessageServer.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZRandom.h"
+#include "simantics/PrimR.h"
 #include "simantics/PrimRCommon.h"
+#include "ts/cTSRoute.h"
+#include "world/ObjectPlacement.h"
 
 #include <cstring>
 
@@ -19,56 +32,55 @@ using namespace primr;
 
 namespace {
 
+#pragma pack(push, 1)
+struct Prim10Params {
+    const void *mHeader;
+    uint8_t mKind;
+    uint8_t mDestLocalIndex;
+    uint8_t mFlags;
+    uint8_t mAllowedDirBlockMask;
+    uint8_t mWalkerScope;
+    uint16_t mWalkerId;
+    uint8_t mDestScope;
+    uint16_t mDestId;
+    int16_t mSlotOrIndex;
+};
+#pragma pack(pop)
+static_assert(offsetof(Prim10Params, mSlotOrIndex) == 0x0e, "Prim10Params layout");
+
 // The routing request the walker is asked to plan (0x57c890 builds it, 0x24 bytes): where to, which way to face and
 // a few flags.
 struct RouteRequest {
-    uint8_t mActive;      // +0x00
-    uint8_t mPad1[3];
-    int32_t mX;           // +0x04 (16.16 position)
-    int32_t mY;           // +0x08
-    int32_t mLevel;       // +0x0c
-    int32_t mDirection;   // +0x10 (-1: any)
-    uint8_t mFlag14;      // +0x14
-    uint8_t mFlag15;      // +0x15
-    uint8_t mFlag16;      // +0x16
-    uint8_t mFlag17;      // +0x17
-    uint8_t mFlag18;      // +0x18
-    uint8_t mFlag19;      // +0x19
-    int16_t mWord1a;      // +0x1a
-    uint16_t mWord1c;     // +0x1c (the constructor clears the dword)
-    uint16_t mWord1e;     // +0x1e
-    uint8_t mByte20;      // +0x20
-    uint8_t mPad21[3];
-
-    void Construct() // 0x57c890: only the fields it writes are set
-    {
-        mActive = 0;
-        mWord1a = -1;
-        mWord1c = 0;
-        mWord1e = 0;
-        mX = 0;
-        mY = 0;
-        mDirection = -1;
-        mFlag14 = 1;
-        mFlag15 = 1;
-        mFlag16 = 0;
-        mFlag17 = 0;
-        mFlag18 = 0;
-        mFlag19 = 0;
-        mByte20 = 0xff;
-    }
+    uint8_t mActive = 0;                 // +0x00
+    uint8_t mPadAfterActive[3]{};
+    int32_t mX = 0;                      // +0x04 (16.16 position)
+    int32_t mY = 0;                      // +0x08
+    int32_t mLevel = 0;                  // +0x0c
+    int32_t mDirection = -1;             // +0x10 (-1: any)
+    uint8_t mAllowFallback = 1;          // +0x14 cleared on retry when PlanRoute fails
+    // The rest of the switches are TSObjectRouteRequest's (ts/cTSObject.h), read by cTSObject::PlanRoute (0x541890).
+    uint8_t mAvoidOccupied = 1;          // +0x15
+    uint8_t mAvoidWalls = 0;             // +0x16
+    uint8_t mRespectByteTiles = 0;       // +0x17
+    uint8_t mClearAttr2aBit8 = 0;        // +0x18
+    uint8_t mUseMargin = 0;              // +0x19
+    int16_t mApproachRotation = -1;      // +0x1a
+    uint16_t mDestObjectId = 0;          // +0x1c (the constructor clears the dword)
+    uint16_t mDestFacingNotch = 0;       // +0x1e
+    uint8_t mAllowedDirectionsMask = 0xff; // +0x20
+    uint8_t mPadAfterMask[3]{};
 };
 static_assert(sizeof(RouteRequest) == 0x24, "RouteRequest layout");
-static_assert(offsetof(RouteRequest, mWord1c) == 0x1c, "RouteRequest layout");
+static_assert(offsetof(RouteRequest, mDestObjectId) == 0x1c, "RouteRequest layout");
+
+struct RoutingSlotVec {
+    void *const *begin;
+    void *const *end;
+};
 
 constexpr uint32_t kIdRouteStart = 0xaf6129c0;
 constexpr uint32_t kIdRouteDone = 0xaf6129b0;
-
-// The signed remainder by 8 the compiler writes out by hand.
-inline int32_t Mod8(int32_t value)
-{
-    return value % 8;
-}
+constexpr float kFixedToFloat = 1.52587890625e-05f; // 0xdc87b8 (2^-16)
 
 // A virtual-base reference (the `57c290` holder), released through the virtual base.
 struct HeldVirtualBase {
@@ -79,115 +91,112 @@ struct HeldVirtualBase {
 };
 
 // Posts a framework message (cRZMessage2Standard, 0x2c bytes) with `id` and `walker` as its value.
-void PostMessageTo(void *walker, uint32_t id)
+void PostMessageTo(ifaces::cTSObject *walker, uint32_t id)
 {
-    auto *message = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (message) {
-        // The message constructor (0x1c033d): vtable, a zero count, a clear flag byte and the rest zero.
-        *reinterpret_cast<const void **>(message) = &ts2_rva_da4064;
-        *reinterpret_cast<uint32_t *>(message + 4) = 0;
-        message[8] = 0;
-        for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(message + offset) = 0;
-    }
+    auto *message = new cRZMessage2Standard; // RZMemory; null when the allocation failed
+    if (!message) return;
     Held holder;
     holder.mRef.mObject = message;
-    if (message) Call<uint32_t>(message, 1); // AddRef (the 0x57c2f0 holder constructor)
-    Call<void>(holder.Get(), 5, id);
-    Call<void>(holder.Get(), 12, walker);
+    message->AddRef(); // AddRef (the 0x57c2f0 holder constructor)
+    auto *msg = static_cast<cIGZMessage2Standard *>(holder.Get());
+    msg->SetType(id);
+    msg->SetVoid1(walker);
     void *server = GetCachedMessageServer();
-    Call<void>(server, 3, holder.Get());
+    As<ifaces::cIGZMessageServer2>(server)->MessageSend(holder.Get());
 }
 
-// The walker's route check (0x7e8c60, __cdecl, seven stack arguments).
-inline bool RouteAllowed(void *walker, uint32_t *position, uint32_t *flags)
+// The walker's route check (ObjectPlacement::Validate 0x7e8c60: the position, then the facing).
+inline bool RouteAllowed(ifaces::cTSObject *walker, const float *position, int32_t facing)
 {
-    using Fn = uint8_t(__cdecl *)(void *, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t);
-    return OriginalFunction<Fn, 0x7e8c60>()(walker, position, flags, 0, 0, 0, 0) != 0;
+    return ObjectPlacement::Validate(walker, position, &facing, 0.0f, 0.0f, 0, 0);
 }
 
 // The commit sequence after an accepted route.
-void CommitRoute(void *walker, uint32_t *position, uint32_t *flags)
+void CommitRoute(ifaces::cTSObject *walker, float *position, int32_t facing)
 {
-    Call<void>(walker, 215);
-    Call<void>(walker, 171, position, 0u, 1u);
-    Call<void>(walker, 170, flags, 1u);
-    Call<void>(walker, 216);
+    walker->BeginPlacementChange();
+    walker->SetPosition(position, 0u, 1u);
+    walker->SetFacing(&facing, 1u);
+    walker->EndPlacementChange();
 }
 
 } // namespace
 
 uint32_t PrimRObject::Prim10(void *frame, const PrimParamView *param)
 {
+    const auto *p = reinterpret_cast<const Prim10Params *>(param);
     // The goal: a 16.16 position and a floor; the default is (1.0, 1.0) on floor 1.
     uint32_t goalX = 0x10000, goalY = 0x10000;
     int32_t goalLevel = 1;
 
-    void *table = Call<void *>(mContext, 26);
-    const uint8_t f6 = Byte(param, 6);
-    void *walker; // the object that walks (ebx)
+    auto *table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    const uint8_t paramFlags = p->mFlags;
+    void *walker; // the object that walks
     void *dest;   // the object walked to, or this
-    if (!(f6 & 8)) {
-        walker = Call<void *>(table, 29, static_cast<int32_t>(Call<int16_t>(frame, 12)));
+    if (!(paramFlags & 8)) {
+        walker = table->FindObject(static_cast<int32_t>(static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId())));
         if (!walker) Raise(0x15);
-        if (f6 & 1) {
-            const uint32_t index = Byte(param, 5);
-            if (index >= Call<uint8_t>(frame, 27)) Raise(0x33);
-            const int16_t id = Call<int16_t>(frame, 31, index);
-            dest = Call<void *>(table, 29, static_cast<int32_t>(id));
+        if (paramFlags & 1) {
+            const uint32_t index = p->mDestLocalIndex;
+            if (index >= As<ifaces::cTSTreeStackElem>(frame)->GetLocalCount()) Raise(0x33);
+            const int16_t id = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetLocal(index));
+            dest = table->FindObject(static_cast<int32_t>(id));
             if (!dest) Raise(0x17);
-            const uint32_t *position = Call<const uint32_t *>(dest, 33);
+            const uint32_t *position = reinterpret_cast<const uint32_t *>(As<ifaces::cTSObject>(dest)->GetFixedPosition());
             goalX = position[0];
             goalY = position[1];
-            goalLevel = Call<int16_t>(dest, 36);
+            goalLevel = As<ifaces::cTSObject>(dest)->GetCategory();
         } else {
             dest = this;
         }
     } else {
-        const int16_t first = Read(this, Byte(param, 8), Word(param, 9), nullptr, nullptr);
-        walker = Call<void *>(table, 29, static_cast<int32_t>(first));
+        const int16_t first = Read(p->mWalkerScope, p->mWalkerId, nullptr, nullptr);
+        walker = table->FindObject(static_cast<int32_t>(first));
         if (!walker) Raise(0x17);
-        const int16_t second = Read(this, Byte(param, 0xb), Word(param, 0xc), nullptr, nullptr);
-        dest = Call<void *>(table, 29, static_cast<int32_t>(second));
+        const int16_t second = Read(p->mDestScope, p->mDestId, nullptr, nullptr);
+        dest = table->FindObject(static_cast<int32_t>(second));
         if (!dest) Raise(0x17);
-        const uint32_t *position = Call<const uint32_t *>(dest, 33);
+        const uint32_t *position = reinterpret_cast<const uint32_t *>(As<ifaces::cTSObject>(dest)->GetFixedPosition());
         goalX = position[0];
         goalY = position[1];
-        goalLevel = Call<int16_t>(dest, 36);
+        goalLevel = As<ifaces::cTSObject>(dest)->GetCategory();
     }
 
-    if (Call<uint8_t>(walker, 25, 0x10000u)) return 0;
-    if (Call<uint8_t>(walker, 25, 0x20000u)) return 0;
-    if (Call<int32_t>(Call<void *>(walker, 64), 3, 9u) == 0x13) PostMessageTo(walker, kIdRouteStart);
+    auto *walkerObj = As<ifaces::cTSObject>(walker);
+    if (walkerObj->TestFlags(0x10000u)) return 0;
+    if (walkerObj->TestFlags(0x20000u)) return 0;
+    if (As<ifaces::cITSObjectDefinition>(walkerObj->GetAttributeTable())->GetField(9u) == 0x13) PostMessageTo(walkerObj, kIdRouteStart);
 
     {
         HeldVirtualBase tracer;
-        if (Call<uint8_t>(walker, 12, 0xfa1c39f7u, 0x5d4f2bc3u, &tracer.mRef.mObject)) {
+        if (walkerObj->QueryModelInterface(0xfa1c39f7u, 0x5d4f2bc3u, &tracer.mRef.mObject)) {
             // The object's virtual-base subobject (the second entry of its virtual-base table).
             uint8_t *object = static_cast<uint8_t *>(tracer.mRef.mObject);
             const uint8_t *vbTable = *reinterpret_cast<uint8_t *const *>(object + 4);
             const int32_t offset = *reinterpret_cast<const int32_t *>(vbTable + 8);
             void *sub = object + offset + 4;
-            Call<void>(sub, 86, 1u, GameAddress<const char>(0xdb0924));
+            As<ifaces::cIObject>(sub)->OnEvent(1u, const_cast<char *>("OnTryElement"));
         }
     }
 
-    const uint8_t kind = Byte(param, 4);
+    const uint8_t kind = p->mKind;
 
     if (kind == 1) {
-        const uint8_t wasTurning = Call<uint8_t>(walker, 188);
-        const uint8_t busy = Call<uint8_t>(walker, 104);
-        if (busy) {
+        const uint8_t wasAvailable = walkerObj->IsAvailable();
+        const uint8_t forwards = walkerObj->ForwardsPrimitives();
+        if (forwards) {
             Held trace;
-            if (Call<uint8_t>(walker, 0, 0x5a6216f6u, &trace.mRef.mObject)) {
-                if (Call<uint8_t>(trace.Get(), 15)) Call<void>(trace.Get(), 17);
+            if (As<ifaces::cEdithMTObjectFace>(walker)->QueryInterface(0x5a6216f6u, &trace.mRef.mObject)) {
+                auto *mt = As<ifaces::cEdithMTObjectFace>(trace.Get());
+                if (mt->HasAdjacencyTree()) mt->LeaveGroupAndRefreshAdjacency();
             }
         }
-        Call<void>(walker, 175, 1u, 0u);
-        if (wasTurning && !busy) {
+        walkerObj->RemoveFromContainerSlot(1u, 0u);
+        if (wasAvailable && !forwards) {
             Held own;
-            if (Call<uint8_t>(walker, 0, 0x5a69d3d5u, &own.mRef.mObject)) {
-                void *registry = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(this) + 0x1c4);
-                Call<void>(registry, 106, own.Get());
+            if (walkerObj->QueryInterface(0x5a69d3d5u, &own.mRef.mObject)) {
+                // 0x4284e0: tells the game when no Sim is left that could be played.
+                As<ifaces::ObjectRegistry>(mObjectRegistry)->NotifyIfNoSelectablePersons(own.Get());
             }
         }
         return 1;
@@ -197,97 +206,93 @@ uint32_t PrimRObject::Prim10(void *frame, const PrimParamView *param)
     if (kind == 5 || kind == 6 || kind == 7 || kind == 8) {
         int32_t number;
         if (kind == 8) {
-            number = static_cast<int16_t>(Word(param, 0xe));
+            number = p->mSlotOrIndex;
             if (number < 0) Raise(0x1b);
-            void *holder = Call<void *>(dest, 63);
-            void *vector = Call<void *>(holder, 52);
-            const uint32_t count = static_cast<uint32_t>((*reinterpret_cast<int32_t *>(static_cast<uint8_t *>(vector) + 4) -
-                                                          *reinterpret_cast<int32_t *>(vector)) >> 2);
+            auto *holder = As<ifaces::ObjectModule>(As<ifaces::cTSObject>(dest)->GetObjectModule());
+            const auto *slots = static_cast<const RoutingSlotVec *>(holder->GetRoutingSlots());
+            const uint32_t count = static_cast<uint32_t>(slots->end - slots->begin);
             if (static_cast<uint32_t>(number) >= count) Raise(0x1b);
         } else {
             if (kind == 5 || kind == 6) {
-                const int32_t slot = static_cast<int16_t>(Word(param, 0xe));
+                const int32_t slot = p->mSlotOrIndex;
                 if (slot < 0) Raise(8);
+                auto *elem = As<ifaces::cTSTreeStackElem>(frame);
                 if (kind == 5) {
-                    if (slot >= Call<uint8_t>(frame, 26)) Raise(8);
-                    number = Call<int16_t>(frame, 30, static_cast<uint32_t>(slot));
+                    if (slot >= elem->GetArgCount()) Raise(8);
+                    number = static_cast<int16_t>(elem->GetArg(slot));
                 } else {
-                    if (slot >= Call<uint8_t>(frame, 27)) Raise(8);
-                    number = Call<int16_t>(frame, 31, static_cast<uint32_t>(slot));
+                    if (slot >= elem->GetLocalCount()) Raise(8);
+                    number = static_cast<int16_t>(elem->GetLocal(slot));
                 }
             } else {
-                number = static_cast<int16_t>(Word(param, 0xe));
+                number = p->mSlotOrIndex;
             }
-            if (number < 0 || number >= Call<int32_t>(dest, 250)) Raise(0x1b);
+            if (number < 0 || number >= static_cast<int32_t>(As<ifaces::cTSObject>(dest)->GetRoutingSlotCount())) Raise(0x1b);
         }
         void *waypoints;
         if (kind == 8) {
-            void *holder = Call<void *>(dest, 63);
-            void *vector = Call<void *>(holder, 52);
-            waypoints = *(reinterpret_cast<void **>(*reinterpret_cast<uint8_t **>(vector)) + number);
+            auto *holder = As<ifaces::ObjectModule>(As<ifaces::cTSObject>(dest)->GetObjectModule());
+            const auto *slots = static_cast<const RoutingSlotVec *>(holder->GetRoutingSlots());
+            waypoints = slots->begin[number];
         } else {
-            waypoints = Call<void *>(dest, 251, static_cast<uint32_t>(number));
+            waypoints = As<ifaces::cTSObject>(dest)->GetRoutingSlot(static_cast<uint32_t>(number));
         }
         if (!waypoints) return 0;
 
         Held steps;
-        {
-            void *director = GetDirectorFrameworkObject();
-            steps.mRef.Reset();
-            Call<uint8_t>(director, 3, 0x9bfae65du, 0x9bfae65cu, &steps.mRef.mObject);
-        }
-        Call<void>(steps.Get(), 3, walker, dest, dest, waypoints, 0u, 0u, 1u);
-        Call<void>(steps.Get(), 4);
-        Call<void>(steps.Get(), 8);
+        As<ifaces::cIGZCOM>(GZCOM())->GetClassObject(cTSRoute::kClassId, cITSRoute::kIid, &steps.mRef.mObject);
+        auto *route = static_cast<cITSRoute *>(steps.Get());
+        route->InitRoute(static_cast<cIGZUnknown *>(walker), static_cast<cIGZUnknown *>(dest),
+                         static_cast<cIGZUnknown *>(dest), static_cast<cIGZUnknown *>(waypoints), 0u, 0u, 1u);
+        route->BuildGoals();
+        route->SortGoals();
         int32_t index = 0;
-        if (Call<int32_t>(steps.Get(), 61) > 0) {
+        if (route->GetGoalCount() > 0) {
             do {
-                uint8_t *item = static_cast<uint8_t *>(Call<void *>(steps.Get(), 62, static_cast<uint32_t>(index)));
-                uint32_t heading = static_cast<uint16_t>(Call<int16_t>(steps.Get(), 9, item));
+                cTSRouteGoal *item = route->GetGoal(index);
+                uint32_t heading = static_cast<uint16_t>(route->ComputeGoalHeading(item));
                 // The waypoint's position in floats (0x7dcc50): two 16.16 values and the floor minus one.
-                uint32_t position[3];
-                const float scale = *GameAddress<float>(0xdc87b8);
-                const float px = static_cast<float>(*reinterpret_cast<int32_t *>(item)) * scale;
-                const float py = static_cast<float>(*reinterpret_cast<int32_t *>(item + 4)) * scale;
-                std::memcpy(&position[0], &px, 4);
-                std::memcpy(&position[1], &py, 4);
-                position[2] = static_cast<uint32_t>(static_cast<int32_t>(*reinterpret_cast<int16_t *>(item + 8)) - 1);
+                float position[3];
+                position[0] = static_cast<float>(item->mPosition.mX) * kFixedToFloat;
+                position[1] = static_cast<float>(item->mPosition.mY) * kFixedToFloat;
+                const int32_t level = static_cast<int32_t>(item->mLevel) - 1;
+                std::memcpy(&position[2], &level, sizeof(level));
                 if (static_cast<uint16_t>(heading) == 0xffff) {
                     // No heading given: try the eight, starting from a random one.
-                    void *generator = Call<void *>(mOwner, 55);
+                    void *generator = As<ifaces::PersonServices>(mOwner)->GetRandom();
                     const uint32_t drawn = static_cast<cRZRandom *>(generator)->RandomUint32Uniform(8);
                     const int32_t start = static_cast<int16_t>(static_cast<uint16_t>(drawn));
-                    const int32_t destFacing = Call<int32_t>(dest, 43);
-                    Call<int32_t>(walker, 43);
-                    const uint32_t allowedMask = static_cast<uint8_t>(~Byte(param, 7));
+                    const int32_t destFacing = As<ifaces::cTSObject>(dest)->GetFacingNotch();
+                    (void)walkerObj->GetFacingNotch(); // queried by original, result unused
+                    const uint32_t allowedMask = static_cast<uint8_t>(~p->mAllowedDirBlockMask);
                     for (int16_t i = 0; i < 8; ++i) {
-                        int32_t a = Mod8(static_cast<int32_t>(i) + start);
-                        int32_t b = Mod8(a + destFacing);
-                        const int32_t bit = Mod8(8 - a);
-                        if (allowedMask & (1u << (bit & 31))) {
-                            if (Call<uint8_t>(walker, 104) || Call<int16_t>(walker, 13, 0x17u) > 1) {
-                                if (b & 1) continue;
+                        const int32_t offset = (static_cast<int32_t>(i) + start) % 8;
+                        const int32_t dir = (offset + destFacing) % 8;
+                        const int32_t maskBit = (8 - offset) % 8;
+                        if (allowedMask & (1u << (maskBit & 31))) {
+                            if (walkerObj->ForwardsPrimitives() || static_cast<int16_t>(walkerObj->GetAttribute(0x17u)) > 1) {
+                                if (dir & 1) continue;
                             }
-                            uint32_t facing = static_cast<uint32_t>(b);
-                            if (RouteAllowed(walker, position, &facing)) {
-                                CommitRoute(walker, position, &facing);
+                            const int32_t facing = dir;
+                            if (RouteAllowed(walkerObj, position, facing)) {
+                                CommitRoute(walkerObj, position, facing);
                                 return 1;
                             }
                         }
                     }
                 } else {
-                    uint32_t facing = static_cast<uint32_t>(Mod8(10 - static_cast<int16_t>(heading)));
+                    const int32_t facing = (10 - static_cast<int16_t>(heading)) % 8;
                     bool skip = false;
-                    if (Call<uint8_t>(walker, 104) || Call<int16_t>(walker, 13, 0x17u) > 1) {
+                    if (walkerObj->ForwardsPrimitives() || static_cast<int16_t>(walkerObj->GetAttribute(0x17u)) > 1) {
                         if (facing & 1) skip = true;
                     }
-                    if (!skip && RouteAllowed(walker, position, &facing)) {
-                        CommitRoute(walker, position, &facing);
+                    if (!skip && RouteAllowed(walkerObj, position, facing)) {
+                        CommitRoute(walkerObj, position, facing);
                         return 1;
                     }
                 }
                 ++index;
-            } while (index < Call<int32_t>(steps.Get(), 61));
+            } while (index < route->GetGoalCount());
         }
         return 0;
     }
@@ -295,64 +300,62 @@ uint32_t PrimRObject::Prim10(void *frame, const PrimParamView *param)
     // The remaining kinds plan a single route to the goal. Kinds 3 and 4 face the destination's heading (kind 4
     // the opposite way) and fail at once if the route is refused; the others try again with the first flag cleared.
     RouteRequest request;
-    request.Construct();
     request.mActive = 1;
     request.mX = static_cast<int32_t>(goalX);
     request.mY = static_cast<int32_t>(goalY);
     request.mLevel = goalLevel;
-    request.mFlag15 = ((f6 >> 1) & 1) ^ 1;
-    request.mFlag17 = (f6 >> 2) & 1;
-    request.mFlag18 = (f6 >> 4) & 1;
-    request.mFlag19 = (f6 >> 5) & 1;
-    request.mFlag16 = f6 >> 7;
-    request.mByte20 = static_cast<uint8_t>(~Byte(param, 7));
-    uint32_t outPosition[3] = {0xbf800000u, 0xbf800000u, 0u};
+    request.mAvoidOccupied = ((paramFlags >> 1) & 1) ^ 1;
+    request.mRespectByteTiles = (paramFlags >> 2) & 1;
+    request.mClearAttr2aBit8 = (paramFlags >> 4) & 1;
+    request.mUseMargin = (paramFlags >> 5) & 1;
+    request.mAvoidWalls = paramFlags >> 7;
+    request.mAllowedDirectionsMask = static_cast<uint8_t>(~p->mAllowedDirBlockMask);
+    float outPosition[3] = {-1.0f, -1.0f, 0.0f};
 
     if (kind == 3 || kind == 4) {
         if (!dest) Raise(0x3d);
-        int32_t facing = Call<int16_t>(dest, 13, 1u);
-        if (kind == 4) facing = Mod8(facing + 2);
+        int32_t facing = static_cast<int16_t>(As<ifaces::cTSObject>(dest)->GetAttribute(1u));
+        if (kind == 4) facing = (facing + 2) % 8;
         request.mDirection = facing;
-        request.mWord1c = static_cast<uint16_t>(Call<int16_t>(dest, 47));
-        request.mWord1e = static_cast<uint16_t>(Call<int16_t>(dest, 43));
-        request.mWord1a = -1;
-        // The flags word the route fills in: the original's slot is the frame argument's (stale until written).
-        uint32_t flags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(frame));
-        if (!Call<uint8_t>(walker, 186, &request, outPosition, &flags)) return 0;
-        if (Call<uint8_t>(walker, 104) || Call<int16_t>(walker, 13, 0x17u) > 1) {
+        request.mDestObjectId = static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(dest)->GetObjectId()));
+        request.mDestFacingNotch = static_cast<uint16_t>(As<ifaces::cTSObject>(dest)->GetFacingNotch());
+        request.mApproachRotation = -1;
+        uint32_t flags = 0;
+        if (!walkerObj->PlanRoute(&request, outPosition, &flags)) return 0;
+        if (walkerObj->ForwardsPrimitives() || static_cast<int16_t>(walkerObj->GetAttribute(0x17u)) > 1) {
             if (flags & 1) return 0;
         }
-        if (!RouteAllowed(walker, outPosition, &flags)) return 0;
-        CommitRoute(walker, outPosition, &flags);
+        if (!RouteAllowed(walkerObj, outPosition, static_cast<int32_t>(flags))) return 0;
+        CommitRoute(walkerObj, outPosition, static_cast<int32_t>(flags));
         return 1;
     }
 
-    request.mWord1c = dest ? static_cast<uint16_t>(Call<int16_t>(dest, 47)) : 0;
-    request.mWord1e = dest ? static_cast<uint16_t>(Call<int16_t>(dest, 43)) : 0;
-    if (f6 & 0x40) request.mWord1a = static_cast<int16_t>(Mod8(Call<int16_t>(dest, 13, 1u)) + 8);
-    else request.mWord1a = -1;
+    request.mDestObjectId = dest ? static_cast<uint16_t>(static_cast<int16_t>(As<ifaces::cTSObject>(dest)->GetObjectId())) : 0;
+    request.mDestFacingNotch = dest ? static_cast<uint16_t>(As<ifaces::cTSObject>(dest)->GetFacingNotch()) : 0;
+    if (paramFlags & 0x40) request.mApproachRotation = static_cast<int16_t>((static_cast<int16_t>(As<ifaces::cTSObject>(dest)->GetAttribute(1u)) % 8) + 8);
+    else request.mApproachRotation = -1;
 
-    uint32_t flags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));
-    uint8_t ok = Call<uint8_t>(walker, 186, &request, outPosition, &flags);
+    uint32_t flags = 0;
+    bool ok = walkerObj->PlanRoute(&request, outPosition, &flags);
     if (!ok) {
         if (kind == 2) return 0;
-        request.mFlag14 = ok;
-        ok = Call<uint8_t>(walker, 186, &request, outPosition, &flags);
+        request.mAllowFallback = 0;
+        ok = walkerObj->PlanRoute(&request, outPosition, &flags);
         if (!ok) return 0;
     }
-    if (Call<uint8_t>(walker, 104) || Call<int16_t>(walker, 13, 0x17u) > 1) {
+    if (walkerObj->ForwardsPrimitives() || static_cast<int16_t>(walkerObj->GetAttribute(0x17u)) > 1) {
         if (flags & 1) return 0;
     }
-    if (!RouteAllowed(walker, outPosition, &flags)) return 0;
-    CommitRoute(walker, outPosition, &flags);
+    if (!RouteAllowed(walkerObj, outPosition, static_cast<int32_t>(flags))) return 0;
+    CommitRoute(walkerObj, outPosition, static_cast<int32_t>(flags));
 
-    if (Call<int32_t>(walker, 98) == 2) {
-        void *tableAgain = Call<void *>(mContext, 26);
-        if (Call<int32_t>(tableAgain, 39) == 0) {
+    if (walkerObj->ObjectKind() == 2) {
+        auto *tableAgain = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+        if (tableAgain->GetSelectedPerson() == nullptr) {
             Held own;
-            if (Call<uint8_t>(walker, 0, 0x5a69d3d5u, &own.mRef.mObject)) Call<void>(tableAgain, 40, own.Get());
+            if (walkerObj->QueryInterface(0x5a69d3d5u, &own.mRef.mObject)) tableAgain->SetSelectedPerson(own.Get());
         }
     }
-    if (Call<int32_t>(Call<void *>(walker, 64), 3, 9u) == 0x13) PostMessageTo(walker, kIdRouteDone);
+    if (As<ifaces::cITSObjectDefinition>(walkerObj->GetAttributeTable())->GetField(9u) == 0x13) PostMessageTo(walkerObj, kIdRouteDone);
     return 1;
 }

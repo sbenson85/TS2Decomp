@@ -46,7 +46,7 @@ struct cBoundingVolumeNameLess {
 // C4250 ("inherits ... via dominance"): intended, as cCompactorBuilder's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cBoundingVolumeBuilder final : public cGeometryBuilder, public virtual cIBoundingVolumeBuilder {
+class cBoundingVolumeBuilder : public cGeometryBuilder, public virtual cIBoundingVolumeBuilder {
 public:
     static constexpr uint32_t kClassId = 0x1cfeceb8;
     static constexpr uint32_t kVersion = 2; // the type-info record's version (0xa861f0); Read reads the names from 2

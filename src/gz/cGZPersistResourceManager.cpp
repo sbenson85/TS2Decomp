@@ -1,270 +1,302 @@
 #include "gz/cGZPersistResourceManager.h"
-#include "gz/cGZPersistResourceKeyFilterByType.h"
-#include "game/vtable.h"
-#include "rz/QueryInterfaces.h"
 #include "game/game.h"
-#include "game/original.h"
+#include "game/vtable.h"
+#include "gz/cGZPersistCacheStrategyBasic.h"
+#include "gz/cGZPersistResourceKeyFilterByType.h"
+#include "gz/cIGZPersistCacheStrategy.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZPersistResourceFactory.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZPersistDBRecord.h"
+#include "rz/QueryInterfaces.h"
 #include "rz/StaticGetters.h"
-#include "ifaces/PersistDBRecord.h"
-#include "ifaces/PersistDBSegment.h"
-#include "ifaces/PersistResource.h"
-#include "ifaces/PersistResourceFactory.h"
-#include "ifaces/PersistResourceManager.h"
 
-#include <deque>
+#include <algorithm>
+#include <iterator>
+#include <memory>
 #include <new>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace {
 
-// Element `i` of the deque at +0x70 (the same blocks the original indexes with shr 2 and and 3).
-uint32_t DequeAt(const cGZPersistDeque &deque, uint32_t i)
+// The locks are called through their vtables, as the game does.
+int32_t Enter(cIGZCriticalSection &lock) { return lock.Lock(); }
+int32_t Leave(cIGZCriticalSection &lock) { return lock.Unlock(); }
+
+// The maps are std::unordered_map<uint32_t, uint32_t>-shaped (the game's destructor 0x15d6a0 is the library's).
+using U32Map = std::unordered_map<uint32_t, uint32_t>;
+static_assert(sizeof(U32Map) == sizeof(cGZPersistHashMap), "unordered_map layout");
+
+cGZPersistValueNode *NewStrategySentinel()
 {
-    uint32_t pos = deque.offset + i;
-    return deque.map[(pos >> 2) & (deque.mapSize - 1)][pos & 3];
+    auto *head = static_cast<cGZPersistValueNode *>(::operator new(sizeof(cGZPersistValueNode)));
+    head->next = head;
+    head->prev = head;
+    return head;
 }
 
-using NoArgU32 = uint32_t(__thiscall *)(void *);
+// The interface id a loaded or created resource is asked for (cIGZPersistResource).
+constexpr uint32_t kResourceInterfaceId = 0x456b8f1d;
 
-// Lock objects (cRZCriticalSection-style): slot 1 Enter, slot 2 Leave, both with `this` in ecx.
-using LockCall = uint32_t(__thiscall *)(void *);
-
-void Enter(void *lock)
-{
-    VirtualCall<LockCall, 1>(lock);
-}
-
-uint32_t Leave(void *lock)
-{
-    return VirtualCall<LockCall, 2>(lock);
-}
-
-// Reference counting on the value objects (cIGZUnknown slots 1 and 2).
-void AddRefObj(void *obj)
-{
-    VirtualCall<LockCall, 1>(obj);
-}
-
-void ReleaseObj(void *obj)
-{
-    VirtualCall<LockCall, 2>(obj);
-}
-
-void *ToPtr(uint32_t value)
-{
-    return reinterpret_cast<void *>(static_cast<uintptr_t>(value));
-}
-
-// An address passed as a stack argument (the original pushes pointers to its locals).
-uint32_t Word(const void *p)
-{
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
-}
-
-// The interface id passed to the GetInterface-style slots (52 and 3) by vf4, vf5, vf52 and vf53.
-constexpr uint32_t kInterfaceId = 0x456b8f1d;
-
-// The interface id vf20 asks the framework for when it creates a factory (resource factory).
+// The interface id the framework is asked for when it creates a factory (resource factory).
 constexpr uint32_t kFactoryInterfaceId = 0xa56b8f17;
 
 } // namespace
 
-uint32_t cGZPersistResourceManager::vf3(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+void cGZPersistHashMap::Construct(uint32_t nodeSize)
 {
-    // The original pushes the five arguments and a zero, so the zero is the last parameter.
-    using Slot4 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return VirtualCall<Slot4, 4>(this, a1, a2, a3, a4, a5, 0);
+    maxLoadFactor = 0.0f;
+    head = nullptr;
+    size = 0;
+    auto *sentinel = static_cast<cGZPersistListNode *>(::operator new(nodeSize));
+    sentinel->next = sentinel;
+    sentinel->prev = sentinel;
+    head = sentinel;
+    buckets = nullptr;
+    bucketsEnd = nullptr;
+    bucketsCap = nullptr;
+    mask = 7;
+    maxIndex = 8;
+    maxLoadFactor = 1.0f;
+    buckets = std::allocator<cGZPersistBucket>().allocate(maxIndex);
+    bucketsEnd = bucketsCap = buckets + maxIndex;
+    std::fill(buckets, bucketsEnd, cGZPersistBucket{sentinel, sentinel});
 }
 
-uint32_t cGZPersistResourceManager::vf9(uint32_t a1, void *obj)
+void cGZPersistHashMap::Destroy()
 {
-    using ObjSlot4 = void(__thiscall *)(void *, uint32_t);
-    VirtualCall<ObjSlot4, 4>(obj, a1);
-    using SelfSlot8 = uint32_t(__thiscall *)(void *, void *);
-    return VirtualCall<SelfSlot8, 8>(this, obj);
+    reinterpret_cast<U32Map *>(this)->~U32Map();
 }
 
-uint32_t cGZPersistResourceManager::vf23(const uint32_t *key, uint32_t b)
+// The cache list's clear (the game's 0x99df40: the last node's link cut, then each strategy released and its node freed
+// from the first on; the sentinel stays, its links stale).
+void cGZPersistResourceManager::ClearStrategyList()
 {
-    using SelfSlot22 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-    return VirtualCall<SelfSlot22, 22>(this, *key, b);
+    mStrategies->prev->next = nullptr;
+    cGZPersistValueNode *node = mStrategies->next;
+    while (node) {
+        cGZPersistValueNode *next = node->next;
+        if (node->value) node->value->Release();
+        ::operator delete(node, sizeof(cGZPersistValueNode));
+        node = next;
+    }
 }
 
-uint32_t cGZPersistResourceManager::vf25()
+// 0x9b3f30: the system service (id 0x56b906e, priority 1000000), the four locks, the two factory maps (node 0x10), the
+// segment deque, the cache list (node 0xc), next instance 0xffff; then a basic cache strategy (0x34 bytes, the game's
+// constructor 0x9b35f0) held by a local reference is appended to the cache list (0x8c1350, the list's push_back: AddRef,
+// count, link at the back).
+cGZPersistResourceManager::cGZPersistResourceManager()
+    : rz::cRZSystemService(kServiceId, kPriority), mDefaultSegment(nullptr), mStrategies(NewStrategySentinel()),
+      mStrategyCount(0), mNextInstance(0xffff), mNewKeyGroup(0)
+{
+    void *memory = ::operator new(cGZPersistCacheStrategyBasic::kObjectSize);
+    cIGZPersistCacheStrategy *cache = cGZPersistCacheStrategyBasic::Construct(memory);
+    cache->AddRef();
+    auto *node = static_cast<cGZPersistValueNode *>(::operator new(sizeof(cGZPersistValueNode)));
+    node->value = cache;
+    cache->AddRef();
+    ++mStrategyCount;
+    cGZPersistValueNode *last = mStrategies->prev;
+    node->next = mStrategies;
+    node->prev = last;
+    mStrategies->prev = node;
+    last->next = node;
+    cache->Release();
+}
+
+cIGZUnknown *__cdecl cGZPersistResourceManager::Create()
+{
+    return static_cast<cIGZPersistResourceManager *>(new cGZPersistResourceManager);
+}
+
+// 0x9b4120: the cache list (each strategy released, every node freed, then the sentinel) and the default segment
+// released; the members and the system service then destroy themselves.
+cGZPersistResourceManager::~cGZPersistResourceManager()
+{
+    ClearStrategyList();
+    ::operator delete(mStrategies, sizeof(cGZPersistValueNode));
+    if (mDefaultSegment) mDefaultSegment->Release();
+}
+
+bool cGZPersistResourceManager::QueryInterface(uint32_t riid, void **out)
+{
+    // `out` is not checked: kIID stores through it, so a null one faults in the original too.
+    if (riid == kIID) {
+        *out = this;
+        AddRef(); // through this's own vtable
+        return true;
+    }
+    // Everything else is the cRZSystemService QueryInterface of the face at +4 (a tail jump in the original).
+    return qi::SystemServiceQueryInterface(static_cast<cIGZSystemService *>(this), nullptr, riid, out);
+}
+
+uint32_t cGZPersistResourceManager::AddRef() { return rz::cRZSystemService::AddRef(); }
+uint32_t cGZPersistResourceManager::Release() { return rz::cRZSystemService::Release(); }
+
+cGZRawBool cGZPersistResourceManager::GetResource(const cGZPersistResourceKey &key, uint32_t riid, void **out,
+                                                  uint32_t loadFlags, uint32_t reserved)
+{
+    return GetResourceFromSegment(key, riid, out, loadFlags, reserved, nullptr);
+}
+
+cGZRawBool cGZPersistResourceManager::CacheResourceWithKey(const cGZPersistResourceKey &key, cIGZPersistResource *resource)
+{
+    resource->SetKey(key);
+    return CacheResource(resource);
+}
+
+cGZRawBool cGZPersistResourceManager::FindFactoryForKey(const cGZPersistResourceKey &key, cIGZPersistResourceFactory **out)
+{
+    return FindFactoryByType(key.type, out);
+}
+
+uint32_t cGZPersistResourceManager::GetFactoryCount()
 {
     Enter(mLockA);
-    uint32_t size = mFactories.size;
+    const uint32_t size = static_cast<uint32_t>(mFactories.size());
     Leave(mLockA);
     return size;
 }
 
-uint32_t cGZPersistResourceManager::vf26(uint32_t index)
+cIGZPersistResourceFactory *cGZPersistResourceManager::GetFactoryAt(uint32_t index)
 {
     Enter(mLockA);
-    uint32_t value = 0;
-    if (index < mFactories.size) {
-        cGZPersistListNode *node = mFactories.head->next;
-        for (uint32_t i = 0; i < index; ++i) node = node->next;
-        value = node->value;
-    }
+    cIGZPersistResourceFactory *factory = nullptr;
+    if (index < mFactories.size()) factory = std::next(mFactories.begin(), index)->second;
     Leave(mLockA);
-    return value;
+    return factory;
 }
 
-uint32_t cGZPersistResourceManager::vf35()
+uint32_t cGZPersistResourceManager::GetSegmentCount()
 {
     Enter(mLockB);
-    uint32_t value = mDeque.size;
+    const uint32_t count = static_cast<uint32_t>(mSegments.size());
     Leave(mLockB);
-    return value;
+    return count;
 }
 
-uint32_t cGZPersistResourceManager::vf47()
+cIGZPersistDBSegment *cGZPersistResourceManager::GetDefaultSegment()
 {
     Enter(mLockB);
-    uint32_t value = mField84;
+    cIGZPersistDBSegment *segment = mDefaultSegment;
     Leave(mLockB);
-    return value;
+    return segment;
 }
 
-uint32_t cGZPersistResourceManager::vf48()
+uint32_t cGZPersistResourceManager::FlushDefaultSegment()
 {
     Enter(mLockB);
-    void *obj = reinterpret_cast<void *>(static_cast<uintptr_t>(mField84));
-    if (obj) {
-        using ObjSlot10 = void(__thiscall *)(void *);
-        VirtualCall<ObjSlot10, 10>(obj);
-    }
+    if (mDefaultSegment) mDefaultSegment->Flush();
     return Leave(mLockB);
 }
 
-uint8_t cGZPersistResourceManager::vf11(uint32_t a1)
+uint8_t cGZPersistResourceManager::IsResourceCached(const cGZPersistResourceKey &key)
 {
     Enter(mLockC);
-    using Slot10 = uint8_t(__thiscall *)(void *, uint32_t);
     uint8_t result = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead && result == 0; node = node->next) {
-        void *value = node->value;
-        if (VirtualCall<Slot10, 10>(value, a1)) result = 1;
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies && result == 0; node = node->next) {
+        if (node->value->Contains(key)) result = 1;
     }
     Leave(mLockC);
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf39(uint32_t a1, uint32_t a2, uint32_t a3)
+uint8_t cGZPersistResourceManager::OpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **record,
+                                              uint32_t write)
 {
-    // Slot 34 of this, with (a1, &obj). The original clears obj first; the callee fills it in.
-    using FindSlot = uint8_t(__thiscall *)(void *, uint32_t, uint32_t *);
-    uint32_t obj = 0;
-    if (!VirtualCall<FindSlot, 34>(this, a1, &obj)) return 0;
-    void *found = ToPtr(obj);
-    // The flag is 3 when a3's low byte is non-zero, otherwise 1.
-    uint32_t flag = static_cast<uint8_t>(a3) != 0 ? 3 : 1;
-    using Slot22 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    uint8_t result = VirtualCall<Slot22, 22>(found, a1, a2, flag);
-    ReleaseObj(found);
+    cIGZPersistDBSegment *segment = nullptr; // cleared first; slot 34 fills it in
+    if (!FindSegmentWithKey(key, &segment)) return 0;
+    const uint32_t mode = static_cast<uint8_t>(write) != 0 ? 3 : 1;
+    const uint8_t result = segment->OpenRecord(key, record, mode);
+    segment->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf40(uint32_t a1, void *const *holder)
+uint8_t cGZPersistResourceManager::CloseRecord(const cGZPersistResourceKey &, cIGZPersistDBRecord *const *record)
 {
-    // Neither `this` nor the first argument is used.
-    (void)a1;
-    using Slot6 = uint8_t(__thiscall *)(void *);
-    void *obj = *holder;
-    uint8_t result = VirtualCall<Slot6, 6>(obj);
-    // The original reads the holder again for the Release.
-    ReleaseObj(*holder);
+    const uint8_t result = (*record)->Close();
+    (*record)->Release(); // the original reads the holder again
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf41(void *value)
+uint8_t cGZPersistResourceManager::AddCacheStrategy(cIGZPersistCacheStrategy *cache)
 {
     Enter(mLockC);
-    cGZPersistValueNode *sentinel = mValueHead;
+    cGZPersistValueNode *sentinel = mStrategies;
     for (cGZPersistValueNode *node = sentinel->next; node != sentinel; node = node->next) {
-        if (node->value == value) {
+        if (node->value == cache) {
             Leave(mLockC);
             return 0;
         }
     }
-    if (value) AddRefObj(value);
-    if (mValueSize == 0x15555555u) std::_Xlength_error("list too long"); // ORIGINAL-BUG: the lock stays held on this throw
-    cGZPersistValueNode *before = mValueHead->next;
+    if (cache) cache->AddRef();
+    if (mStrategyCount == 0x15555555u) throw std::length_error("list too long"); // ORIGINAL-BUG: the lock stays held on this throw
+    cGZPersistValueNode *before = mStrategies->next;
     auto *node = static_cast<cGZPersistValueNode *>(::operator new(sizeof(cGZPersistValueNode)));
-    node->value = value;
-    if (value) AddRefObj(value);
-    ++mValueSize;
+    node->value = cache;
+    if (cache) cache->AddRef();
+    ++mStrategyCount;
     cGZPersistValueNode *prev = before->prev;
     node->next = before;
     node->prev = prev;
     before->prev = node;
     prev->next = node;
-    if (value) ReleaseObj(value);
+    if (cache) cache->Release();
     Leave(mLockC);
     return 1;
 }
 
-uint8_t cGZPersistResourceManager::vf43()
+uint8_t cGZPersistResourceManager::GetAutoPurge()
 {
     Enter(mLockC);
-    using Slot15 = uint8_t(__thiscall *)(void *);
     uint8_t result = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead; node = node->next) {
-        void *value = node->value;
-        result |= VirtualCall<Slot15, 15>(value);
-    }
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next)
+        result |= node->value->GetAutoPurge();
     Leave(mLockC);
     return result;
 }
 
-void cGZPersistResourceManager::vf44(uint32_t a1)
+void cGZPersistResourceManager::SetAutoPurge(uint32_t on)
 {
     Enter(mLockC);
-    using Slot16 = void(__thiscall *)(void *, uint32_t);
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead; node = node->next) {
-        void *value = node->value;
-        VirtualCall<Slot16, 16>(value, a1);
-    }
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next)
+        node->value->SetAutoPurge(on);
     Leave(mLockC);
 }
 
-uint8_t cGZPersistResourceManager::vf45()
+uint8_t cGZPersistResourceManager::AdvanceCacheGenerations()
 {
     Enter(mLockC);
-    using Slot17 = uint8_t(__thiscall *)(void *);
     uint8_t result = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead; node = node->next) {
-        void *value = node->value;
-        result |= VirtualCall<Slot17, 17>(value);
-    }
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next)
+        result |= node->value->AdvanceGeneration();
     Leave(mLockC);
     return result;
 }
 
-void cGZPersistResourceManager::vf46(void *obj)
+void cGZPersistResourceManager::SetDefaultSegment(cIGZPersistDBSegment *segment)
 {
     Enter(mLockB);
-    void *old = ToPtr(mField84);
-    if (obj != old) {
-        if (obj) AddRefObj(obj);
-        mField84 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj));
-        if (old) ReleaseObj(old);
+    cIGZPersistDBSegment *old = mDefaultSegment;
+    if (segment != old) {
+        if (segment) segment->AddRef();
+        mDefaultSegment = segment;
+        if (old) old->Release();
     }
     Leave(mLockB);
 }
 
-uint8_t cGZPersistResourceManager::vf50(uint32_t a1, uint32_t a2)
+uint8_t cGZPersistResourceManager::AddToCache(const cGZPersistResourceKey &key, cIGZPersistResource *resource)
 {
     Enter(mLockC);
-    using Slot11 = uint8_t(__thiscall *)(void *, uint32_t);
-    using Slot8 = void(__thiscall *)(void *, uint32_t, uint32_t);
     uint8_t result = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead && result == 0; node = node->next) {
-        void *value = node->value;
-        if (VirtualCall<Slot11, 11>(value, a1)) {
-            VirtualCall<Slot8, 8>(value, a1, a2);
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies && result == 0; node = node->next) {
+        cIGZPersistCacheStrategy *cache = node->value;
+        if (cache->IsKeyAccepted(key)) {
+            cache->Add(key, resource);
             result = 1;
         }
     }
@@ -272,225 +304,166 @@ uint8_t cGZPersistResourceManager::vf50(uint32_t a1, uint32_t a2)
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf51(const uint32_t *key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+uint8_t cGZPersistResourceManager::CreateResource(const cGZPersistResourceKey &key, uint32_t riid, void **out,
+                                                  uint32_t loadFlags, uint32_t reserved)
 {
-    // Slot 23 of this, with (key, &obj): the factory for the key's type (slot 22). The original clears obj first.
-    using FindSlot = uint8_t(__thiscall *)(void *, const uint32_t *, uint32_t *);
-    uint32_t obj = 0;
-    if (!VirtualCall<FindSlot, 23>(this, key, &obj)) return 0;
-    void *found = ToPtr(obj); // receiver: cIGZPersistResourceFactory
-    using Slot4 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    uint8_t result = VirtualCall<Slot4, 4>(found, *key, a2, a3, a4, a5); // the factory's slot 4 (0x9b61b0, ret 0x14)
-    ReleaseObj(found);
+    cIGZPersistResourceFactory *factory = nullptr;
+    if (!static_cast<uint8_t>(FindFactoryForKey(key, &factory))) return 0;
+    const uint8_t result = factory->CreateInstanceByType(key.type, riid, out, loadFlags, reserved); // 0x9b61b0, ret 0x14
+    factory->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::OnIdle(uint32_t a1)
+uint8_t cGZPersistResourceManager::IdleCacheStrategies(uint32_t counter)
 {
-    // `this` is the cRZSystemService subobject at +4 of the full object.
-    auto *self = reinterpret_cast<cGZPersistResourceManager *>(reinterpret_cast<uint8_t *>(this) - 4);
-    Enter(self->mLockC);
-    using Slot14 = uint8_t(__thiscall *)(void *, uint32_t);
+    Enter(mLockC);
     // The original starts from the low byte of its argument and ORs in every result.
-    uint8_t result = static_cast<uint8_t>(a1);
-    for (cGZPersistValueNode *node = self->mValueHead->next; node != self->mValueHead; node = node->next) {
-        void *value = node->value;
-        result |= VirtualCall<Slot14, 14>(value, a1);
-    }
-    Leave(self->mLockC);
+    uint8_t result = static_cast<uint8_t>(counter);
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next)
+        result |= node->value->OnAccess(counter);
+    Leave(mLockC);
     return result;
 }
 
-uint8_t cGZPersistResourceManager::Shutdown()
+bool cGZPersistResourceManager::OnIdle(uint32_t counter)
 {
-    // `this` is the cRZSystemService subobject at +4 of the full object.
-    auto *self = reinterpret_cast<cGZPersistResourceManager *>(reinterpret_cast<uint8_t *>(this) - 4);
-    using VoidCall = void(__thiscall *)(void *);
+    return IdleCacheStrategies(counter) != 0;
+}
 
-    // The cache strategies: each one's slot 4, then the list emptied, each strategy released with its node.
-    Enter(self->mLockC);
-    for (cGZPersistValueNode *node = self->mValueHead->next; node != self->mValueHead; node = node->next)
-        VirtualCall<VoidCall, 4>(node->value);
-    cGZPersistValueNode *head = self->mValueHead;
-    head->prev->next = nullptr;
-    for (cGZPersistValueNode *node = head->next; node != nullptr;) {
-        cGZPersistValueNode *next = node->next;
-        if (node->value) ReleaseObj(node->value);
-        ::operator delete(node, sizeof(cGZPersistValueNode));
-        node = next;
-    }
-    head->next = head;
-    head->prev = head;
-    self->mValueSize = 0;
-    Leave(self->mLockC);
+bool cGZPersistResourceManager::Shutdown()
+{
+    // The cache strategies: each one's Shutdown, then the list emptied, each strategy released with its node.
+    Enter(mLockC);
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next) node->value->Shutdown();
+    ClearStrategyList();
+    mStrategies->next = mStrategies;
+    mStrategies->prev = mStrategies;
+    mStrategyCount = 0;
+    Leave(mLockC);
 
     // The factories: each released, then the factory map emptied (the type map keeps its entries).
-    Enter(self->mLockA);
-    for (cGZPersistListNode *node = self->mFactories.head->next; node != self->mFactories.head; node = node->next)
-        if (void *factory = ToPtr(node->value)) ReleaseObj(factory);
-    self->FactoryMap().clear();
-    Leave(self->mLockA);
+    Enter(mLockA);
+    for (const auto &entry : mFactories)
+        if (entry.second) entry.second->Release();
+    mFactories.clear();
+    Leave(mLockA);
 
-    // The segments: each one's slots 9 and 4, then released; the deque emptied; then the default segment.
-    Enter(self->mLockB);
-    const uint32_t count = self->mDeque.size;
-    for (uint32_t i = 0; i < count; ++i) {
-        void *segment = ToPtr(DequeAt(self->mDeque, i));
+    // The segments: each closed, shut down and released; the deque emptied; then the default segment.
+    Enter(mLockB);
+    for (cIGZPersistDBSegment *segment : mSegments) {
         if (segment == nullptr) continue;
-        VirtualCall<VoidCall, 9>(segment);
-        VirtualCall<VoidCall, 4>(segment);
-        ReleaseObj(segment);
+        segment->Close();
+        segment->Shutdown();
+        segment->Release();
     }
-    self->Segments().clear();
-    if (self->mField84 != 0) {
+    mSegments.clear();
+    if (mDefaultSegment) {
         // The original reads +0x84 again for every call.
-        VirtualCall<VoidCall, 10>(ToPtr(self->mField84));
-        VirtualCall<VoidCall, 9>(ToPtr(self->mField84));
-        VirtualCall<VoidCall, 4>(ToPtr(self->mField84));
-        if (void *segment = ToPtr(self->mField84)) {
-            self->mField84 = 0;
-            ReleaseObj(segment);
+        mDefaultSegment->Flush();
+        mDefaultSegment->Close();
+        mDefaultSegment->Shutdown();
+        if (cIGZPersistDBSegment *segment = mDefaultSegment) {
+            mDefaultSegment = nullptr;
+            segment->Release();
         }
     }
-    Leave(self->mLockB);
-    return 1;
+    Leave(mLockB);
+    return true;
 }
 
-uint8_t cGZPersistResourceManager::QueryInterface(uint32_t riid, void **ppv)
-{
-    // Like the other QueryInterface functions here, ppv is not checked: riid 0x656b8efc stores
-    // through it, so a null ppv faults in the original too. Callers must pass one.
-    if (riid == 0x656b8efc) {
-        *ppv = this;
-        VirtualCall<NoArgU32, 1>(this); // AddRef through this's own vtable
-        return 1;
-    }
-    // Everything else is the cRZSystemService QueryInterface of the subobject at +4 (a tail jump in
-    // the original; the verified replacement for it is called here).
-    auto *service = reinterpret_cast<uint8_t *>(this) + 4;
-    return qi::SystemServiceQueryInterface(service, nullptr, riid, ppv) ? 1 : 0;
-}
-
-uint8_t cGZPersistResourceManager::vf10(uint32_t a1)
+uint8_t cGZPersistResourceManager::ForgetResource(const cGZPersistResourceKey &key)
 {
     Enter(mLockC);
-    using Slot10 = uint8_t(__thiscall *)(void *, uint32_t);
-    using Slot9 = uint8_t(__thiscall *)(void *, uint32_t);
     uint8_t result = 0;
-    // The loop only goes on while the result is 0, so a value whose slot 9 returns 0 leaves it to
-    // the next value.
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead && result == 0; node = node->next) {
-        void *value = node->value;
-        if (VirtualCall<Slot10, 10>(value, a1)) result = VirtualCall<Slot9, 9>(value, a1);
+    // The loop only goes on while the result is 0, so a strategy whose removal answers 0 leaves it to the next.
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies && result == 0; node = node->next) {
+        cIGZPersistCacheStrategy *cache = node->value;
+        if (cache->Contains(key)) result = cache->Remove(key);
     }
     Leave(mLockC);
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf12(void *const *range, uint32_t a2)
+uint8_t cGZPersistResourceManager::SaveResources(const cGZPersistResourceKeyRange &keys, cIGZPersistDBSegment *segment)
 {
-    // `range` is {begin, end} of 16-byte items. The original takes (end - begin) >> 4 with an
-    // arithmetic shift, so end must not be below begin.
-    uint32_t begin = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(range[0]));
-    uint32_t end = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(range[1]));
-    using Slot13 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-    // The original counts (end - begin) >> 4 items, and calls slot 13 for every one of them.
-    uint32_t count = (end - begin) >> 4;
+    // end must not be below begin. Slot 13 is called for every one of them.
+    const uint32_t count = static_cast<uint32_t>(keys.end - keys.begin);
     uint8_t all = 1;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t item = begin + 16 * i;
-        uint8_t r = VirtualCall<Slot13, 13>(this, item, a2);
-        if (r == 0) all = 0;
+        if (SaveResource(keys.begin[i], segment) == 0) all = 0;
     }
     return all;
 }
 
-uint8_t cGZPersistResourceManager::vf15(uint32_t a1)
+uint8_t cGZPersistResourceManager::TestForKey(const cGZPersistResourceKey &key)
 {
     Enter(mLockB);
-    // The original reaches the deque through the proxy at +0x70 (its first dword is the deque);
-    // this reads the deque's fields directly, which is the same memory.
-    using Slot20 = uint8_t(__thiscall *)(void *, uint32_t);
     uint8_t result = 0;
-    for (uint32_t i = 0; i < mDeque.size && result == 0; ++i) {
-        void *element = ToPtr(DequeAt(mDeque, i));
-        if (VirtualCall<Slot20, 20>(element, a1)) result = 1;
+    for (uint32_t i = 0; i < mSegments.size() && result == 0; ++i) {
+        if (mSegments[i]->TestForRecord(key)) result = 1;
     }
     Leave(mLockB);
     return result;
 }
 
-uint32_t cGZPersistResourceManager::vf16(uint32_t a1, uint32_t a2)
+uint32_t cGZPersistResourceManager::GetCachedKeyList(cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     Enter(mLockC);
-    using Slot12 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
     uint32_t sum = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead; node = node->next) {
-        void *value = node->value;
-        sum += VirtualCall<Slot12, 12>(value, a1, a2);
-    }
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies; node = node->next)
+        sum += node->value->GetKeys(list, filter);
     Leave(mLockC);
     return sum;
 }
 
-uint32_t cGZPersistResourceManager::vf18(uint32_t a1, uint32_t a2)
+uint32_t cGZPersistResourceManager::GetResourceKeyList(cIGZPersistResourceKeyList *list,
+                                                       cIGZPersistResourceKeyFilter *filter)
 {
     Enter(mLockB);
-    using Slot19 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
     uint32_t sum = 0;
-    for (uint32_t i = 0; i < mDeque.size; ++i) {
-        void *element = ToPtr(DequeAt(mDeque, i));
-        sum += VirtualCall<Slot19, 19>(element, a1, a2);
-    }
+    for (uint32_t i = 0; i < mSegments.size(); ++i) sum += mSegments[i]->GetResourceKeyList(list, filter);
     Leave(mLockB);
     return sum;
 }
 
-uint32_t cGZPersistResourceManager::vf24(void *obj, uint32_t a2)
+cGZRawBool cGZPersistResourceManager::FindFactory(cIGZPersistResource *resource, cIGZPersistResourceFactory **out)
 {
-    // obj->slot5(), then this's slot 22 with that result and a2.
-    using Slot5 = uint32_t(__thiscall *)(void *);
-    uint32_t r = VirtualCall<Slot5, 5>(obj);
-    using Slot22 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-    return VirtualCall<Slot22, 22>(this, r, a2);
+    return FindFactoryByType(resource->GetType(), out);
 }
 
-uint8_t cGZPersistResourceManager::vf31(uint32_t a1)
+uint8_t cGZPersistResourceManager::IsSegmentRegistered(cIGZPersistDBSegment *segment)
 {
     Enter(mLockB);
     uint8_t found = 0;
-    for (uint32_t i = 0; i < mDeque.size && found == 0; ++i) {
-        if (DequeAt(mDeque, i) == a1) found = 1;
+    for (uint32_t i = 0; i < mSegments.size() && found == 0; ++i) {
+        if (mSegments[i] == segment) found = 1;
     }
     Leave(mLockB);
     return found;
 }
 
-uint8_t cGZPersistResourceManager::vf32()
+uint8_t cGZPersistResourceManager::FlushSegments()
 {
     Enter(mLockB);
-    using Slot10 = uint8_t(__thiscall *)(void *);
-    // Every element is called (no early stop); the flag only accumulates.
+    // Every segment is flushed (no early stop); the flag only accumulates.
     uint8_t all = 1;
-    for (uint32_t i = 0; i < mDeque.size; ++i) {
-        void *element = ToPtr(DequeAt(mDeque, i));
-        if (VirtualCall<Slot10, 10>(element) == 0) all = 0;
+    for (uint32_t i = 0; i < mSegments.size(); ++i) {
+        if (mSegments[i]->Flush() == 0) all = 0;
     }
     Leave(mLockB);
     return all;
 }
 
-uint8_t cGZPersistResourceManager::vf33(uint32_t key, void **out)
+uint8_t cGZPersistResourceManager::FindSegmentWithID(uint32_t segmentId, cIGZPersistDBSegment **out)
 {
     Enter(mLockB);
-    using Slot15 = uint32_t(__thiscall *)(void *);
     *out = nullptr;
     uint8_t found = 0;
-    for (uint32_t i = 0; i < mDeque.size; ++i) {
-        void *element = ToPtr(DequeAt(mDeque, i));
-        if (VirtualCall<Slot15, 15>(element) == key) {
-            *out = element;
-            AddRefObj(element);
+    for (uint32_t i = 0; i < mSegments.size(); ++i) {
+        cIGZPersistDBSegment *segment = mSegments[i];
+        if (segment->GetSegmentID() == segmentId) {
+            *out = segment;
+            segment->AddRef();
             found = 1;
             break;
         }
@@ -499,58 +472,54 @@ uint8_t cGZPersistResourceManager::vf33(uint32_t key, void **out)
     return found;
 }
 
-uint32_t cGZPersistResourceManager::vf36(uint32_t index)
+cIGZPersistDBSegment *cGZPersistResourceManager::GetSegmentAt(uint32_t index)
 {
     Enter(mLockB);
-    uint32_t value = 0;
-    if (index < mDeque.size) value = DequeAt(mDeque, index);
+    cIGZPersistDBSegment *segment = nullptr;
+    if (index < mSegments.size()) segment = mSegments[index];
     Leave(mLockB);
-    return value;
+    return segment;
 }
 
-uint8_t cGZPersistResourceManager::vf4(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+cGZRawBool cGZPersistResourceManager::GetResourceFromSegment(const cGZPersistResourceKey &key, uint32_t riid, void **out,
+                                                             uint32_t loadFlags, uint32_t reserved, cIGZPersistDBSegment *segment)
 {
-    using Slot49 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    if (VirtualCall<Slot49, 49>(this, a1, a2, a3)) return 1;
+    if (FindCachedResource(key, riid, out)) return 1;
 
-    using Slot52 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t *, uint32_t, uint32_t, uint32_t);
-    uint32_t obj = 0;
+    void *raw = nullptr;
+    const uint8_t loaded = LoadResource(key, kResourceInterfaceId, &raw, loadFlags, reserved, segment);
+    auto *resource = static_cast<cIGZPersistResource *>(raw);
     uint8_t result = 0;
-    if (VirtualCall<Slot52, 52>(this, a1, kInterfaceId, &obj, a4, a5, a6)) {
-        using Slot50 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-        VirtualCall<Slot50, 50>(this, a1, obj);
-        using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-        void *found = ToPtr(obj);
-        result = VirtualCall<QueryFn, 0>(found, a2, a3);
+    if (loaded) {
+        AddToCache(key, resource);
+        result = resource->QueryInterface(riid, out);
     }
-    // The original releases the object on both paths, but only when it is non-null.
-    if (obj) ReleaseObj(ToPtr(obj));
+    // Released on both paths, but only when it is non-null.
+    if (resource) resource->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf5(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+uint8_t cGZPersistResourceManager::GetPrivateResource(const cGZPersistResourceKey &key, uint32_t riid, void **out,
+                                                      uint32_t loadFlags, uint32_t reserved)
 {
-    using Slot52 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t *, uint32_t, uint32_t, uint32_t);
-    uint32_t obj = 0;
-    if (!VirtualCall<Slot52, 52>(this, a1, kInterfaceId, &obj, a4, a5, 0)) return 0;
-    using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-    void *found = ToPtr(obj);
-    uint8_t result = VirtualCall<QueryFn, 0>(found, a2, a3);
-    ReleaseObj(found);
+    void *raw = nullptr;
+    if (!LoadResource(key, kResourceInterfaceId, &raw, loadFlags, reserved, nullptr)) return 0;
+    auto *resource = static_cast<cIGZPersistResource *>(raw);
+    const uint8_t result = resource->QueryInterface(riid, out);
+    resource->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf34(uint32_t a1, void **out)
+uint8_t cGZPersistResourceManager::FindSegmentWithKey(const cGZPersistResourceKey &key, cIGZPersistDBSegment **out)
 {
     Enter(mLockB);
     *out = nullptr;
-    using Slot20 = uint8_t(__thiscall *)(void *, uint32_t);
     uint8_t found = 0;
-    for (uint32_t i = 0; i < mDeque.size; ++i) {
-        void *element = ToPtr(DequeAt(mDeque, i));
-        if (VirtualCall<Slot20, 20>(element, a1)) {
-            *out = element;
-            AddRefObj(element);
+    for (uint32_t i = 0; i < mSegments.size(); ++i) {
+        cIGZPersistDBSegment *segment = mSegments[i];
+        if (segment->TestForRecord(key)) {
+            *out = segment;
+            segment->AddRef();
             found = 1;
             break;
         }
@@ -559,202 +528,180 @@ uint8_t cGZPersistResourceManager::vf34(uint32_t a1, void **out)
     return found;
 }
 
-uint32_t cGZPersistResourceManager::vf38(void **arr, uint32_t *count)
+uint32_t cGZPersistResourceManager::GetSegments(cIGZPersistDBSegment **out, uint32_t *count)
 {
     // No lock here. The original returns the deque size in every case.
-    uint32_t size = mDeque.size;
-    if (!arr) return size;
-    uint32_t wanted = *count;
+    const uint32_t size = static_cast<uint32_t>(mSegments.size());
+    if (!out) return size;
+    const uint32_t wanted = *count;
     if (wanted == 0) return size;
     *count = 0;
     // Unsigned minimum of the deque size and the wanted count.
-    uint32_t limit = size < wanted ? size : wanted;
+    const uint32_t limit = size < wanted ? size : wanted;
     uint32_t copied = 0;
     while (copied < limit) {
-        void *element = ToPtr(DequeAt(mDeque, copied));
-        arr[copied] = element;
-        AddRefObj(element);
+        cIGZPersistDBSegment *segment = mSegments[copied];
+        out[copied] = segment;
+        segment->AddRef();
         ++copied;
         *count = copied;
     }
     return size;
 }
 
-uint8_t cGZPersistResourceManager::vf49(uint32_t a1, uint32_t a2, uint32_t a3)
+uint8_t cGZPersistResourceManager::FindCachedResource(const cGZPersistResourceKey &key, uint32_t riid, void **out)
 {
     Enter(mLockC);
-    using Slot7 = uint8_t(__thiscall *)(void *, uint32_t, void **);
-    using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-    void *out = nullptr;
+    cIGZUnknown *resource = nullptr;
     uint8_t result = 0;
-    for (cGZPersistValueNode *node = mValueHead->next; node != mValueHead;) {
-        void *value = node->value;
-        if (value) AddRefObj(value);
-        if (out) {
-            void *previous = out;
-            out = nullptr;
-            ReleaseObj(previous);
+    for (cGZPersistValueNode *node = mStrategies->next; node != mStrategies;) {
+        cIGZPersistCacheStrategy *cache = node->value;
+        cache->AddRef();
+        if (resource) {
+            cIGZUnknown *previous = resource;
+            resource = nullptr;
+            previous->Release();
         }
-        if (VirtualCall<Slot7, 7>(value, a1, &out)) {
-            result = VirtualCall<QueryFn, 0>(out, a2, a3);
-            if (value) ReleaseObj(value);
+        void *raw = nullptr;
+        const bool found = cache->Get(key, &raw) != 0;
+        resource = static_cast<cIGZUnknown *>(raw);
+        if (found) {
+            result = resource->QueryInterface(riid, out);
+            cache->Release();
             break;
         }
-        // The original reads the next node before releasing the value.
+        // The original reads the next node before releasing the strategy.
         cGZPersistValueNode *next = node->next;
-        if (value) ReleaseObj(value);
+        cache->Release();
         node = next;
     }
     Leave(mLockC);
-    if (out) ReleaseObj(out);
+    if (resource) resource->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf52(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+uint8_t cGZPersistResourceManager::LoadResource(const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags,
+                                                uint32_t reserved, cIGZPersistDBSegment *segment)
 {
-    using Slot23 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t *);
-    uint32_t obj1 = 0;
-    if (!VirtualCall<Slot23, 23>(this, a1, &obj1)) return 0;
+    cIGZPersistResourceFactory *factory = nullptr;
+    if (!static_cast<uint8_t>(FindFactoryForKey(key, &factory))) return 0;
 
-    uint32_t obj = a6;
+    cIGZPersistDBSegment *source = segment;
     bool owned = false;
     bool ok = true;
-    if (a6 == 0) {
-        using Slot34 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t *);
-        obj = 0;
-        ok = VirtualCall<Slot34, 34>(this, a1, &obj) != 0;
+    if (segment == nullptr) {
+        ok = FindSegmentWithKey(key, &source) != 0;
         owned = ok;
     }
     uint8_t result = 0;
     if (ok) {
-        using Slot53 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-        result = VirtualCall<Slot53, 53>(this, a1, obj1, obj, a2, a3, a4, a5) != 0;
-        if (owned) ReleaseObj(ToPtr(obj));
+        result = LoadResourceFromSegment(key, factory, source, riid, out, loadFlags, reserved) != 0;
+        if (owned) source->Release();
     }
-    ReleaseObj(ToPtr(obj1));
+    factory->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf53(uint32_t a1, void *a2, void *a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7)
+uint8_t cGZPersistResourceManager::LoadResourceFromSegment(const cGZPersistResourceKey &key,
+                                                           cIGZPersistResourceFactory *factory,
+                                                           cIGZPersistDBSegment *segment, uint32_t riid, void **out,
+                                                           uint32_t loadFlags, uint32_t reserved)
 {
     // `this` is not used: the original works on its arguments only.
-    using Slot22 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t *, uint32_t);
-    using Slot25 = uint8_t(__thiscall *)(void *, uint32_t);
-    uint32_t key = 0;
-    if (!VirtualCall<Slot22, 22>(a3, a1, &key, 1)) {
-        if (key) {
-            VirtualCall<Slot25, 25>(a3, key);
-            ReleaseObj(ToPtr(key));
+    cIGZPersistDBRecord *record = nullptr;
+    if (!segment->OpenRecord(key, &record, 1)) {
+        if (record) {
+            segment->AbortRecord(record);
+            record->Release();
         }
         return 0;
     }
 
-    using Slot3 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t *, uint32_t, uint32_t);
-    uint32_t out = 0;
-    if (!VirtualCall<Slot3, 3>(a2, key, kInterfaceId, &out, a6, a7)) {
-        VirtualCall<Slot25, 25>(a3, key);
-        if (key) ReleaseObj(ToPtr(key));
+    void *raw = nullptr;
+    // The factory takes the generated view of the record.
+    if (!factory->CreateInstance(As<ifaces::cIGZPersistDBRecord>(record), kResourceInterfaceId, &raw, loadFlags, reserved)) {
+        segment->AbortRecord(record);
+        record->Release();
         return 0;
     }
 
-    using Slot4 = void(__thiscall *)(void *, uint32_t);
-    using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-    using Slot24 = uint8_t(__thiscall *)(void *, uint32_t);
-    void *found = ToPtr(out);
-    VirtualCall<Slot4, 4>(found, a1);
-    uint8_t result = VirtualCall<QueryFn, 0>(found, a4, a5);
-    VirtualCall<Slot24, 24>(a3, key);
-    ReleaseObj(found);
-    if (key) ReleaseObj(ToPtr(key));
+    auto *resource = static_cast<cIGZPersistResource *>(raw);
+    resource->SetKey(key);
+    const uint8_t result = resource->QueryInterface(riid, out);
+    segment->CloseRecord(record);
+    resource->Release();
+    record->Release();
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf6(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+uint8_t cGZPersistResourceManager::CreateResourceWithNewKey(uint32_t type, uint32_t riid, void **out, uint32_t loadFlags,
+                                                            uint32_t reserved)
 {
     Enter(mLockC);
-    // Lock D is entered twice: the serial is taken and bumped under the first hold, the field is
-    // read under the second (the original keeps it in a local that this path never passes on).
+    // Lock D is entered twice: the instance is taken and bumped under the first hold, the group is read under the second.
     Enter(mLockD);
-    uint32_t serial = mSerial;
-    mSerial = serial + 1;
+    const uint32_t instance = mNextInstance;
+    mNextInstance = instance + 1;
     Leave(mLockD);
     Enter(mLockD);
-    uint32_t field = mField;
+    const uint32_t group = mNewKeyGroup;
     Leave(mLockD);
 
-    // A 16-byte resource key {a1, field, old serial, 0}; its address goes to slot 51 (which fills obj),
-    // to the found object's slot 4 (which writes the key back) and to slot 50.
-    uint32_t key[4] = {a1, field, serial, 0};
-    uint32_t obj = 0;
+    const cGZPersistResourceKey key = {type, group, instance, 0};
+    void *raw = nullptr;
     uint8_t result = 0;
-    using Slot51 = uint8_t(__thiscall *)(void *, const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t);
-    if (VirtualCall<Slot51, 51>(this, key, kInterfaceId, Word(&obj), a4, a5)) {
-        void *found = ToPtr(obj);
-        using Slot4 = void(__thiscall *)(void *, uint32_t);
-        VirtualCall<Slot4, 4>(found, Word(key));
-        using Slot0 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-        if (VirtualCall<Slot0, 0>(found, a2, a3)) {
-            using Slot50 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-            VirtualCall<Slot50, 50>(this, Word(key), obj);
+    if (CreateResource(key, kResourceInterfaceId, &raw, loadFlags, reserved)) {
+        auto *resource = static_cast<cIGZPersistResource *>(raw);
+        resource->SetKey(key);
+        if (resource->QueryInterface(riid, out)) {
+            AddToCache(key, resource);
             result = 1;
         }
-        ReleaseObj(found);
+        resource->Release();
     }
     Leave(mLockC);
     return result;
 }
 
-uint8_t cGZPersistResourceManager::vf8(void *obj)
+cGZRawBool cGZPersistResourceManager::CacheResource(cIGZPersistResource *resource)
 {
-    if (!obj) return 0;
+    if (!resource) return 0;
     Enter(mLockC);
-    // A 16-byte resource key local, filled by obj's slot 3 (the key getter); its address goes to
-    // slots 11 and 50.
-    uint32_t key[4] = {};
-    using Slot3 = void(__thiscall *)(void *, uint32_t);
-    VirtualCall<Slot3, 3>(obj, Word(key));
-    using Slot11 = uint8_t(__thiscall *)(void *, uint32_t);
-    uint8_t result = VirtualCall<Slot11, 11>(this, Word(key));
-    if (!result) {
-        using Slot50 = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-        result = VirtualCall<Slot50, 50>(this, Word(key), Word(obj));
-    }
+    const cGZPersistResourceKey key = resource->GetKey();
+    uint8_t result = IsResourceCached(key);
+    if (!result) result = AddToCache(key, resource);
     Leave(mLockC);
     return result;
 }
 
-uint32_t cGZPersistResourceManager::vf27(uint32_t a1)
+cGZRawBool cGZPersistResourceManager::AddSegment(cIGZPersistDBSegment *segment)
 {
-    // A tail jump in the original: slot 28 gets the same argument and its result is ours.
-    using Slot28 = uint32_t(__thiscall *)(void *, uint32_t);
-    return VirtualCall<Slot28, 28>(this, a1);
+    return AddSegmentToFront(segment); // a tail jump in the original
 }
 
-uint8_t cGZPersistResourceManager::vf37(uint32_t pred, uint32_t a2)
+uint8_t cGZPersistResourceManager::ForEachSegment(cGZPersistSegmentPredicate predicate, uint32_t context)
 {
     // A null predicate or an empty deque leaves eax as the caller had it (undefined): 0 here.
-    if (pred == 0 || mDeque.size == 0) return 0;
-    using Pred = uint8_t(__cdecl *)(uint32_t, uint32_t);
-    auto fn = reinterpret_cast<Pred>(static_cast<uintptr_t>(pred));
-    uint8_t r = 0;
-    for (uint32_t i = 0; i < mDeque.size; ++i) {
-        r = fn(DequeAt(mDeque, i), a2);
-        if (r == 0) break;
+    if (predicate == nullptr || mSegments.empty()) return 0;
+    uint8_t answer = 0;
+    for (uint32_t i = 0; i < mSegments.size(); ++i) {
+        answer = predicate(mSegments[i], context);
+        if (answer == 0) break;
     }
-    return r;
+    return answer;
 }
 
-uint8_t cGZPersistResourceManager::vf42(void *value)
+uint8_t cGZPersistResourceManager::RemoveCacheStrategy(cIGZPersistCacheStrategy *cache)
 {
     Enter(mLockC);
     uint8_t result = 0;
-    cGZPersistValueNode *sentinel = mValueHead;
+    cGZPersistValueNode *sentinel = mStrategies;
     for (cGZPersistValueNode *node = sentinel->next; node != sentinel; node = node->next) {
-        if (node->value == value) {
+        if (node->value == cache) {
             node->prev->next = node->next;
             node->next->prev = node->prev;
-            --mValueSize;
-            if (node->value) ReleaseObj(node->value);
+            --mStrategyCount;
+            if (node->value) node->value->Release();
             ::operator delete(node, sizeof(cGZPersistValueNode));
             result = 1;
             break;
@@ -764,116 +711,102 @@ uint8_t cGZPersistResourceManager::vf42(void *value)
     return result;
 }
 
-// The key filter vf17 and vf19 hand to slots 16 and 18: gz/cGZPersistResourceKeyFilterByType.h.
-
-uint32_t cGZPersistResourceManager::vf17(uint32_t list, uint32_t type)
+uint32_t cGZPersistResourceManager::GetCachedKeyListOfType(cIGZPersistResourceKeyList *list, uint32_t type)
 {
     auto *filter = new cGZPersistResourceKeyFilterByType(type);
-    AddRefObj(filter);
-    uint32_t count = As<ifaces::PersistResourceManager>(this)->GetResourceKeyList(list, filter);
-    ReleaseObj(filter);
+    filter->AddRef();
+    const uint32_t count = GetCachedKeyList(list, filter);
+    filter->Release();
     return count;
 }
 
-uint32_t cGZPersistResourceManager::vf19(uint32_t list, uint32_t type)
+uint32_t cGZPersistResourceManager::GetResourceKeyListOfType(cIGZPersistResourceKeyList *list, uint32_t type)
 {
     auto *filter = new cGZPersistResourceKeyFilterByType(type);
-    AddRefObj(filter);
-    uint32_t count = As<ifaces::PersistResourceManager>(this)->GetResourceKeyList2(list, filter);
-    ReleaseObj(filter);
+    filter->AddRef();
+    const uint32_t count = GetResourceKeyList(list, filter);
+    filter->Release();
     return count;
 }
 
-bool cGZPersistResourceManager::vf13(const void *key, uint32_t a2)
+uint8_t cGZPersistResourceManager::SaveResource(const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment)
 {
-    void *resource = nullptr;
-    bool result = false;
-    auto *self = As<ifaces::PersistResourceManager>(this);
-    if (self->GetResource(key, kInterfaceId, &resource, 0, 0)) {
-        result = self->SaveResourceTo(resource, Word(key), ToPtr(a2));
-        ReleaseObj(resource);
+    void *raw = nullptr;
+    uint8_t result = 0;
+    if (static_cast<uint8_t>(GetResource(key, kResourceInterfaceId, &raw, 0, 0))) {
+        auto *resource = static_cast<cIGZPersistResource *>(raw);
+        result = SaveResourceTo(resource, key, segment);
+        resource->Release();
     }
     return result;
 }
 
-bool cGZPersistResourceManager::vf7(const void *key, uint32_t iid, void **out, uint32_t a4, uint32_t a5)
+uint8_t cGZPersistResourceManager::GetNewResource(const cGZPersistResourceKey &key, uint32_t riid, void **out,
+                                                  uint32_t loadFlags, uint32_t reserved)
 {
     Enter(mLockC);
-    void *created = nullptr;
-    bool result = false;
-    auto *self = As<ifaces::PersistResourceManager>(this);
-    if (self->CreateResource(key, kInterfaceId, &created, a4, a5)) {
-        As<ifaces::PersistResource>(created)->SetKey(key);
-        if (As<ifaces::PersistResource>(created)->QueryInterface(iid, out)) {
-            result = true;
-            self->RegisterResource(key, created);
+    void *raw = nullptr;
+    uint8_t result = 0;
+    if (CreateResource(key, kResourceInterfaceId, &raw, loadFlags, reserved)) {
+        auto *resource = static_cast<cIGZPersistResource *>(raw);
+        resource->SetKey(key);
+        if (resource->QueryInterface(riid, out)) {
+            result = 1;
+            AddToCache(key, resource);
         }
-        As<ifaces::PersistResource>(created)->Release();
-        created = nullptr;
+        resource->Release();
     }
     Leave(mLockC);
     return result;
 }
 
-cGZPersistHashMap::Iterator cGZPersistHashMap::Find(const uint32_t &key) const
-{
-    return FindInline(key);
-}
-
-bool cGZPersistResourceManager::vf22(uint32_t type, void **out)
+cGZRawBool cGZPersistResourceManager::FindFactoryByType(uint32_t type, cIGZPersistResourceFactory **out)
 {
     Enter(mLockA);
-    bool found = false;
-    cGZPersistHashMap::Iterator typeEntry = mTypes.FindInline(type);
-    if (typeEntry.node != mTypes.head) {
-        uint32_t id = typeEntry.node->value;
-        cGZPersistHashMap::Iterator factory = mFactories.Find(id);
-        if (factory.node != mFactories.head) {
-            *out = ToPtr(factory.node->value);
-            AddRefObj(*out);
-            found = true;
+    uint8_t found = 0;
+    const auto typeEntry = mTypes.find(type);
+    if (typeEntry != mTypes.end()) {
+        const auto factory = mFactories.find(typeEntry->second);
+        if (factory != mFactories.end()) {
+            *out = factory->second;
+            (*out)->AddRef();
+            found = 1;
         }
     }
     Leave(mLockA);
     return found;
 }
 
-// The deque at +0x70 is the toolchain's std::deque<uint32_t> (the same layout: proxy, map, map size,
-// offset, size); the members that push to it use the library's push_front/push_back.
-static_assert(sizeof(std::deque<void *>) == sizeof(cGZPersistDeque), "deque layout");
-
-bool cGZPersistResourceManager::vf28(void *segment)
-{
-    void *lock = mLockB;
-    Enter(lock);
-    AddRefObj(segment);
-    As<ifaces::PersistResourceManager>(this)->RemoveSegment(segment);
-    Segments().push_front(segment);
-    Leave(lock);
-    return true;
-}
-
-bool cGZPersistResourceManager::vf29(void *segment)
+cGZRawBool cGZPersistResourceManager::AddSegmentToFront(cIGZPersistDBSegment *segment)
 {
     Enter(mLockB);
-    AddRefObj(segment);
-    As<ifaces::PersistResourceManager>(this)->RemoveSegment(segment);
-    Segments().push_back(segment);
+    segment->AddRef();
+    RemoveSegment(segment);
+    mSegments.push_front(segment);
     Leave(mLockB);
-    return true;
+    return 1;
 }
 
-bool cGZPersistResourceManager::vf30(void *segment)
+uint8_t cGZPersistResourceManager::AddSegmentToBack(cIGZPersistDBSegment *segment)
 {
     Enter(mLockB);
-    bool removed = false;
-    std::deque<void *> &segments = Segments();
-    for (auto it = segments.begin(); it != segments.end(); ++it) {
-        void *element = *it;
+    segment->AddRef();
+    RemoveSegment(segment);
+    mSegments.push_back(segment);
+    Leave(mLockB);
+    return 1;
+}
+
+uint8_t cGZPersistResourceManager::RemoveSegment(cIGZPersistDBSegment *segment)
+{
+    Enter(mLockB);
+    uint8_t removed = 0;
+    for (auto it = mSegments.begin(); it != mSegments.end(); ++it) {
+        cIGZPersistDBSegment *element = *it;
         if (element == segment) {
-            ReleaseObj(element);
-            segments.erase(it, it + 1);
-            removed = true;
+            element->Release();
+            mSegments.erase(it, it + 1);
+            removed = 1;
             break;
         }
     }
@@ -881,87 +814,357 @@ bool cGZPersistResourceManager::vf30(void *segment)
     return removed;
 }
 
-bool cGZPersistResourceManager::vf14(void *resource, const void *key, void *segment)
+uint8_t cGZPersistResourceManager::SaveResourceTo(cIGZPersistResource *resource, const cGZPersistResourceKey &key,
+                                                  cIGZPersistDBSegment *segment)
 {
-    void *record = nullptr;
-    void *factory = nullptr;
-    auto *res = As<ifaces::PersistResource>(resource);
-    auto *seg = As<ifaces::PersistDBSegment>(segment);
+    cIGZPersistDBRecord *record = nullptr;
+    cIGZPersistResourceFactory *factory = nullptr;
     bool ok;
-    if (seg->TestForRecord(res->GetKey())) {
+    if (segment->TestForRecord(resource->GetKey())) {
         // An existing record is reopened for writing and emptied.
-        if (record) ReleaseObj(record);
-        ok = seg->OpenRecord(res->GetKey(), &record, 3);
-        if (ok) As<ifaces::PersistDBRecord>(record)->SetSize(0);
+        ok = segment->OpenRecord(resource->GetKey(), &record, 3);
+        if (ok) record->SetSize(0);
     } else {
-        if (record) ReleaseObj(record);
-        ok = seg->CreateNewRecord(key, &record);
+        ok = segment->CreateNewRecord(key, &record);
     }
     if (ok) {
         ok = false;
-        if (As<ifaces::PersistResourceManager>(this)->FindFactory(resource, &factory)) {
-            if (As<ifaces::PersistResourceFactory>(factory)->Write(resource, record) && seg->CloseRecord(record)) {
-                if (record) {
-                    void *closed = record;
-                    record = nullptr;
-                    ReleaseObj(closed);
-                }
+        if (static_cast<uint8_t>(FindFactory(resource, &factory))) {
+            if (factory->Write(resource, record) && segment->CloseRecord(record)) {
+                record->Release();
+                record = nullptr;
                 ok = true;
             }
-            ReleaseObj(factory);
+            factory->Release();
         }
     }
     // A record still held here was not written: abort it.
     if (record) {
-        seg->AbortRecord(record);
-        if (record) ReleaseObj(record);
+        segment->AbortRecord(record);
+        record->Release();
     }
     return ok;
 }
 
-bool cGZPersistResourceManager::vf20(uint32_t factoryId, uint32_t type, void *factory)
+uint8_t cGZPersistResourceManager::RegisterFactory(uint32_t factoryId, uint32_t type, cIGZPersistResourceFactory *factory)
 {
-    bool registered = false;
+    uint8_t registered = 0;
     if (factory) {
-        AddRefObj(factory);
-    } else if (void *framework = GetDirectorFrameworkObject()) {
-        using CreateInstanceFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<CreateInstanceFn, 3>(framework, factoryId, kFactoryInterfaceId, &factory);
+        factory->AddRef();
+    } else if (cIGZCOM *framework = GZCOM()) {
+        void *raw = nullptr;
+        framework->GetClassObject(factoryId, kFactoryInterfaceId, &raw);
+        factory = static_cast<cIGZPersistResourceFactory *>(raw);
     }
     if (factory) {
-        void *lock = mLockA;
-        Enter(lock);
-        // Both inserts (the game's instantiations 0x9b3cf0 and 0x314ec0) are unordered_multimap<uint32_t, uint32_t>::insert:
-        // the library's code on the same layout.
-        using Multimap = std::unordered_multimap<uint32_t, uint32_t>;
-        static_assert(sizeof(Multimap) == sizeof(cGZPersistHashMap), "multimap layout");
-        reinterpret_cast<Multimap *>(&mFactories)->insert({factoryId, Word(factory)});
-        reinterpret_cast<Multimap *>(&mTypes)->insert({type, factoryId});
-        registered = true;
-        Leave(lock);
+        Enter(mLockA);
+        // Both inserts (the game's instantiations 0x9b3cf0 and 0x314ec0) are the library's multimap insert.
+        mFactories.insert({factoryId, factory});
+        mTypes.insert({type, factoryId});
+        registered = 1;
+        Leave(mLockA);
     }
     return registered;
 }
 
-bool cGZPersistResourceManager::vf21(uint32_t factoryId)
+uint8_t cGZPersistResourceManager::UnregisterFactory(uint32_t factoryId)
 {
-    void *lock = mLockA;
-    Enter(lock);
-    bool removed = false;
-    cGZPersistHashMap::Iterator it = mFactories.Find(factoryId);
-    while (it.node != mFactories.head) {
-        removed = true;
-        ReleaseObj(ToPtr(it.node->value));
-        mFactories.Erase(it.node);
-        it = mFactories.FindInline(factoryId);
+    Enter(mLockA);
+    uint8_t removed = 0;
+    for (auto it = mFactories.find(factoryId); it != mFactories.end(); it = mFactories.find(factoryId)) {
+        removed = 1;
+        it->second->Release();
+        mFactories.erase(it);
     }
     // Every type that maps to this factory goes too.
-    cGZPersistListNode *end = mTypes.head;
-    for (cGZPersistListNode *node = end->next; node != end;) {
-        cGZPersistListNode *next = node->next;
-        if (node->value == factoryId) mTypes.Erase(node);
-        node = next;
+    for (auto it = mTypes.begin(); it != mTypes.end();) {
+        if (it->second == factoryId) it = mTypes.erase(it);
+        else ++it;
     }
-    Leave(lock);
+    Leave(mLockA);
     return removed;
+}
+
+// The hook entry points.
+
+cGZPersistResourceManager *__fastcall cGZPersistResourceManagerAdapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cGZPersistResourceManager;
+}
+
+void __fastcall cGZPersistResourceManagerAdapters::Destruct(cGZPersistResourceManager *self, void *)
+{
+    self->cGZPersistResourceManager::~cGZPersistResourceManager();
+}
+
+[[msvc::forceinline_calls]] bool __fastcall cGZPersistResourceManagerAdapters::QueryInterface(cGZPersistResourceManager *self,
+                                                                                              void *, uint32_t riid,
+                                                                                              void **out)
+{
+    return self->cGZPersistResourceManager::QueryInterface(riid, out);
+}
+
+uint8_t __fastcall cGZPersistResourceManagerAdapters::Shutdown(cIGZSystemService *face, void *)
+{
+    return static_cast<cGZPersistResourceManager *>(face)->cGZPersistResourceManager::Shutdown();
+}
+
+uint8_t __fastcall cGZPersistResourceManagerAdapters::OnIdle(cIGZSystemService *face, void *, uint32_t counter)
+{
+    return static_cast<cGZPersistResourceManager *>(face)->IdleCacheStrategies(counter);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::GetResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::GetResource(key, riid, out, loadFlags, reserved);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::GetResourceFromSegment(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::GetResourceFromSegment(key, riid, out, loadFlags, reserved, segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::GetPrivateResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::GetPrivateResource(key, riid, out, loadFlags, reserved);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::CreateResourceWithNewKey(cGZPersistResourceManager *self, void *, uint32_t type, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::CreateResourceWithNewKey(type, riid, out, loadFlags, reserved);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::GetNewResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::GetNewResource(key, riid, out, loadFlags, reserved);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::CacheResource(cGZPersistResourceManager *self, void *, cIGZPersistResource *resource)
+{
+    return self->cGZPersistResourceManager::CacheResource(resource);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::CacheResourceWithKey(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistResource *resource)
+{
+    return self->cGZPersistResourceManager::CacheResourceWithKey(key, resource);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::ForgetResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key)
+{
+    return self->cGZPersistResourceManager::ForgetResource(key);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::IsResourceCached(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key)
+{
+    return self->cGZPersistResourceManager::IsResourceCached(key);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::SaveResources(cGZPersistResourceManager *self, void *, const cGZPersistResourceKeyRange &keys, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::SaveResources(keys, segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::SaveResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::SaveResource(key, segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::SaveResourceTo(cGZPersistResourceManager *self, void *, cIGZPersistResource *resource, const cGZPersistResourceKey &key, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::SaveResourceTo(resource, key, segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::TestForKey(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key)
+{
+    return self->cGZPersistResourceManager::TestForKey(key);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetCachedKeyList(cGZPersistResourceManager *self, void *, cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
+{
+    return self->cGZPersistResourceManager::GetCachedKeyList(list, filter);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetCachedKeyListOfType(cGZPersistResourceManager *self, void *, cIGZPersistResourceKeyList *list, uint32_t type)
+{
+    return self->cGZPersistResourceManager::GetCachedKeyListOfType(list, type);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetResourceKeyList(cGZPersistResourceManager *self, void *, cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
+{
+    return self->cGZPersistResourceManager::GetResourceKeyList(list, filter);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetResourceKeyListOfType(cGZPersistResourceManager *self, void *, cIGZPersistResourceKeyList *list, uint32_t type)
+{
+    return self->cGZPersistResourceManager::GetResourceKeyListOfType(list, type);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::RegisterFactory(cGZPersistResourceManager *self, void *, uint32_t factoryId, uint32_t type, cIGZPersistResourceFactory *factory)
+{
+    return self->cGZPersistResourceManager::RegisterFactory(factoryId, type, factory);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::UnregisterFactory(cGZPersistResourceManager *self, void *, uint32_t factoryId)
+{
+    return self->cGZPersistResourceManager::UnregisterFactory(factoryId);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::FindFactoryByType(cGZPersistResourceManager *self, void *, uint32_t type, cIGZPersistResourceFactory **out)
+{
+    return self->cGZPersistResourceManager::FindFactoryByType(type, out);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::FindFactoryForKey(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistResourceFactory **out)
+{
+    return self->cGZPersistResourceManager::FindFactoryForKey(key, out);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::FindFactory(cGZPersistResourceManager *self, void *, cIGZPersistResource *resource, cIGZPersistResourceFactory **out)
+{
+    return self->cGZPersistResourceManager::FindFactory(resource, out);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetFactoryCount(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::GetFactoryCount();
+}
+
+[[msvc::forceinline_calls]] cIGZPersistResourceFactory *__fastcall cGZPersistResourceManagerAdapters::GetFactoryAt(cGZPersistResourceManager *self, void *, uint32_t index)
+{
+    return self->cGZPersistResourceManager::GetFactoryAt(index);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::AddSegment(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::AddSegment(segment);
+}
+
+[[msvc::forceinline_calls]] cGZRawBool __fastcall cGZPersistResourceManagerAdapters::AddSegmentToFront(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::AddSegmentToFront(segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::AddSegmentToBack(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::AddSegmentToBack(segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::RemoveSegment(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::RemoveSegment(segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::IsSegmentRegistered(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::IsSegmentRegistered(segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::FlushSegments(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::FlushSegments();
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::FindSegmentWithID(cGZPersistResourceManager *self, void *, uint32_t segmentId, cIGZPersistDBSegment **out)
+{
+    return self->cGZPersistResourceManager::FindSegmentWithID(segmentId, out);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::FindSegmentWithKey(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistDBSegment **out)
+{
+    return self->cGZPersistResourceManager::FindSegmentWithKey(key, out);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetSegmentCount(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::GetSegmentCount();
+}
+
+[[msvc::forceinline_calls]] cIGZPersistDBSegment *__fastcall cGZPersistResourceManagerAdapters::GetSegmentAt(cGZPersistResourceManager *self, void *, uint32_t index)
+{
+    return self->cGZPersistResourceManager::GetSegmentAt(index);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::ForEachSegment(cGZPersistResourceManager *self, void *, cGZPersistSegmentPredicate predicate, uint32_t context)
+{
+    return self->cGZPersistResourceManager::ForEachSegment(predicate, context);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::GetSegments(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment **out, uint32_t *count)
+{
+    return self->cGZPersistResourceManager::GetSegments(out, count);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::OpenRecord(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistDBRecord **record, uint32_t write)
+{
+    return self->cGZPersistResourceManager::OpenRecord(key, record, write);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::CloseRecord(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistDBRecord *const *record)
+{
+    return self->cGZPersistResourceManager::CloseRecord(key, record);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::AddCacheStrategy(cGZPersistResourceManager *self, void *, cIGZPersistCacheStrategy *cache)
+{
+    return self->cGZPersistResourceManager::AddCacheStrategy(cache);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::RemoveCacheStrategy(cGZPersistResourceManager *self, void *, cIGZPersistCacheStrategy *cache)
+{
+    return self->cGZPersistResourceManager::RemoveCacheStrategy(cache);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::GetAutoPurge(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::GetAutoPurge();
+}
+
+[[msvc::forceinline_calls]] void __fastcall cGZPersistResourceManagerAdapters::SetAutoPurge(cGZPersistResourceManager *self, void *, uint32_t on)
+{
+    self->cGZPersistResourceManager::SetAutoPurge(on);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::AdvanceCacheGenerations(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::AdvanceCacheGenerations();
+}
+
+[[msvc::forceinline_calls]] void __fastcall cGZPersistResourceManagerAdapters::SetDefaultSegment(cGZPersistResourceManager *self, void *, cIGZPersistDBSegment *segment)
+{
+    self->cGZPersistResourceManager::SetDefaultSegment(segment);
+}
+
+[[msvc::forceinline_calls]] cIGZPersistDBSegment *__fastcall cGZPersistResourceManagerAdapters::GetDefaultSegment(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::GetDefaultSegment();
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall cGZPersistResourceManagerAdapters::FlushDefaultSegment(cGZPersistResourceManager *self, void *)
+{
+    return self->cGZPersistResourceManager::FlushDefaultSegment();
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::FindCachedResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out)
+{
+    return self->cGZPersistResourceManager::FindCachedResource(key, riid, out);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::AddToCache(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistResource *resource)
+{
+    return self->cGZPersistResourceManager::AddToCache(key, resource);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::CreateResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::CreateResource(key, riid, out, loadFlags, reserved);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::LoadResource(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved, cIGZPersistDBSegment *segment)
+{
+    return self->cGZPersistResourceManager::LoadResource(key, riid, out, loadFlags, reserved, segment);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall cGZPersistResourceManagerAdapters::LoadResourceFromSegment(cGZPersistResourceManager *self, void *, const cGZPersistResourceKey &key, cIGZPersistResourceFactory *factory, cIGZPersistDBSegment *segment, uint32_t riid, void **out, uint32_t loadFlags, uint32_t reserved)
+{
+    return self->cGZPersistResourceManager::LoadResourceFromSegment(key, factory, segment, riid, out, loadFlags, reserved);
 }

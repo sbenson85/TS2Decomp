@@ -208,10 +208,11 @@ void DrawWorld(std::mt19937 &gen, uint8_t *start, uint32_t *data)
 {
     for (uint32_t i = 0; i < kObjectSize; ++i) start[i] = uint8_t(gen());
     auto *sys = reinterpret_cast<cTSSGSystem *>(start);
-    sys->mVTable = gSelfVTable;
+    const void *const table = gSelfVTable; // the object's vtable word: the logging table
+    std::memcpy(sys, &table, sizeof table);
     sys->mAnimSystem.mObject = &F(fAnim);
     sys->mLightingManager.mObject = &F(fLighting);
-    sys->mParserTarget = gen() % 6 ? gTarget : nullptr;
+    sys->mParserTarget = gen() % 6 ? reinterpret_cast<nTSSG::cConfigParserState *>(gTarget) : nullptr;
     sys->mRenderOptions[0] = uint8_t(gen() % 4 ? 1 + gen() % 255 : 0);
     for (unsigned i = 0; i < 16; ++i) data[i] = gen();
     for (uint32_t &a : gManagerAnswers) a = gen() % 4;
@@ -253,7 +254,7 @@ DIFF_TEST(sg_tssg_system_preload_animations, 0x24bba0)
         BuildNames(gen);
         Compare(ctx, "preload_animations", seed, start, data, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else Ours()->PreloadAnimations();
+            else Ours()->cTSSGSystem::PreloadAnimations();
             return 0;
         });
         DropNames();
@@ -275,7 +276,7 @@ DIFF_TEST(sg_tssg_system_has_model, 0x249fd0)
         Compare(ctx, "has_model", seed, start, data, [&](bool useOriginal) -> uint32_t {
             const uint32_t *group = grouped ? &gData[2] : nullptr;
             if (useOriginal) return original(gObject, name, group);
-            return Ours()->HasModel(name, group);
+            return Ours()->cTSSGSystem::HasModel(name, group);
         });
     }
 }
@@ -301,7 +302,8 @@ DIFF_TEST(sg_tssg_system_find_model, 0x24a650)
             const uint32_t *group = grouped ? &gData[2] : nullptr;
             void **out = reinterpret_cast<void **>(&gData[5]);
             if (useOriginal) original(gObject, name, group, fallback, iid, out, sixth);
-            else Ours()->FindModel(name, group, fallback, iid, out, sixth);
+            else Ours()->cTSSGSystem::FindModel(name, group, fallback, iid, out,
+                                                reinterpret_cast<const char *>(uintptr_t(sixth)));
             return 0;
         });
     }
@@ -321,7 +323,7 @@ DIFF_TEST(sg_tssg_system_find_shape, 0x24a970)
         Compare(ctx, "find_shape", seed, start, data, [&](bool useOriginal) -> uint32_t {
             void **out = reinterpret_cast<void **>(&gData[5]);
             if (useOriginal) return original(gObject, name, out);
-            return Ours()->FindShape(name, out);
+            return Ours()->cTSSGSystem::FindShape(name, out);
         });
     }
 }
@@ -341,7 +343,7 @@ DIFF_TEST(sg_tssg_system_find_animation, 0x24a510)
         Compare(ctx, "find_animation", seed, start, data, [&](bool useOriginal) -> uint32_t {
             void **out = reinterpret_cast<void **>(&gData[5]);
             if (useOriginal) return original(gObject, name, out, force);
-            return Ours()->FindAnimation(name, out, force);
+            return Ours()->cTSSGSystem::FindAnimation(name, out, force);
         });
     }
 }

@@ -52,7 +52,7 @@ static_assert(sizeof(BmpInfo) == 0x428);
 // The readers (non-virtual; all `this` in ecx): ReadBmpRecord 0x9b6930 and ReadTgaRecord 0x9b77b0 parse an image record
 // (the factory's ReadRecord tries the BMP, rewinds, then the TGA); ReadBmpFile 0x9b6c30 a BMP file. Each makes the buffer
 // (Init) in the colour type, locks it, fills it and unlocks: the BMP readers through ConvertBitmap 0x9b8140, the TGA
-// reader through the pixel converter (0x9cd6a0 / 0x9cd830 -> 0x9cea90 / 0x9cd890, another class's code: original calls).
+// reader through the pixel converter (0x9cd6a0 / 0x9cd830 -> 0x9cea90 / 0x9cd890).
 // The 24 bit BMP and the 32 bit TGA into the 16 bit format 7 (ARGB4444) buffer of a colour type 1 resource are dithered
 // (0x9b88e0 / 0x9b8b40: Floyd-Steinberg with a serpentine scan over the +0x30 rows).
 class cGZPersistBufferResource : public cGZPersistResource, public cIGZPersistBufferResource {
@@ -60,7 +60,6 @@ public:
     static constexpr uint32_t kBufferClsidAggregated = 0xc470d326; // tried first
     static constexpr uint32_t kBufferClsid = 0xc470d325;           // the fallback: not aggregated
     static constexpr uint32_t kBufferIid = 0x20732180;             // cIGZBuffer
-    static constexpr uint32_t kLabelRva = 0xe604ec;                // the 13 characters slot 14 hands out (read at run time)
     static constexpr uint32_t kLabelLength = 13;
     static constexpr uint32_t kLockBmp = 0x8040;                   // the cIGZBuffer lock flags the readers pass
     static constexpr uint32_t kLockTga = 0x8080;
@@ -79,9 +78,10 @@ public:
     uint32_t Release() override; // slot 2 (folded 0x556090; the face's thunk 0x556095 folded): cGZPersistResource's
 
     // slots 13 to 15 (the class's own virtuals; the base has 13 slots).
-    virtual bool Slot13(void *);                  // 0x6ea850 (folded, a jump to 0x18a7a0 `xor al, al; ret 4`): false
+    // Slots 13 and 15 are the folded stub 0x6ea850 (false, argument unread); nothing calls them.
+    virtual bool UnidentifiedSlot13(void *);                  // 0x6ea850 (folded, a jump to 0x18a7a0 `xor al, al; ret 4`): false
     virtual bool GetDescription(cIGZString *out); // 0x9b67b0 (ret 4): out->Copy of the 13 character label; true
-    virtual bool Slot15(void *);                  // 0x6ea850 (folded): false
+    virtual bool UnidentifiedSlot15(void *);                  // 0x6ea850 (folded): false
 
     // The face's slots (the compiler's thunks put `this` back).
     cIGZBuffer *GetBuffer() override;                    // 0x9b6910: AddRef'd (the buffer's, through the outer), or null

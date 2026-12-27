@@ -37,6 +37,7 @@
 // GetType without a null test (0x865e16..0x865e1c), as ours, so the lists never hold one.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
@@ -208,7 +209,7 @@ uint32_t ElementSize(uint16_t type)
 // A string element of a list by content: its vtable (the game's cRZString's?), text, count.
 void DescribeString(drawfx::Call &c, const cRZString &s)
 {
-    c.words.push_back(s.mVTable == GameAddress<void>(cRZString::kVTable));
+    c.words.push_back(vtpair::IsTable(s.mVTable, 0xd9b470));
     c.words.push_back(s.mRefCount);
     c.text += s.mString;
     c.text += '\x1f';

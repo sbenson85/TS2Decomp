@@ -4,13 +4,21 @@ a time on local/game-1..N (tools/instances.ps1), collecting each run under local
 
     tools/py -I tools/smoke.py --scenario hood-belladonna --scenario lot-townie-trace --repeats 3 --instances 3
     tools/py -I tools/smoke.py --scenario lot-townie-trace --repeats 3 --seeds 1,2,3 --reset-userdata --batch townieXY
+    tools/py -I tools/smoke.py --suite extended --repeats 2 --no-build --reset-userdata --seed 0x5eed0001
     tools/py -I tools/smoke.py ... --dry-run            # what would be built, created, launched; nothing runs
 
 Per run <scenario>-<rep> in local/traces/<batch>/: .log (scenario.ps1 output), .host.log (the
 instance's ts2host.log), .txt (simtrace.txt, when the scenario traced) and the snapshot folder
 (snap: steps). One line per run as it ends, then a summary; summary.json has the same. A run passes
-when scenario.ps1 exits 0 (every until: matched, the game started and stopped). Exceptions are the
+when scenario.ps1 exits 0 (every until: matched, the game started and stopped) and the game, if it
+ended by itself, ended with exit code 0 (a crash while quitting comes after every until:). Exceptions are the
 host's first-chance fault log ("exception 0x..."): listed, not judged (the game handles some itself).
+
+--unmapped runs our own standalone exe instead of the host, with nothing of Sims2EP9.exe mapped (scenario.ps1 -Unmapped;
+docs/subsystems/startup/boot-gate.md): it builds boot_window_unmapped and deploys nothing, and a run also fails when its
+log shows a class we haven't built, a crash or a use of the original's image:
+
+    tools/py -I tools/smoke.py --unmapped --scenario tour-belladonna --reset-userdata
 
 Instances run quiet (window off-screen, muted) unless --visible. Never run this while another game is
 running from local/game; one batch at a time. Snapshot folders of all but the newest --keep-batches
@@ -38,6 +46,9 @@ ROOT = tsdb.ROOT
 LOCAL = tsdb.main_root() / "local"
 PS = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 LARGE_BATCH_FILE = 2**20  # bytes; prune_files deletes files from this size up
+# --suite NAME: scenarios run together. "extended" is the UI coverage tours (docs/ui-testing.md), not part of validate.sh.
+SUITES = {"extended": ["tour-nhood-ui", "tour-lot-ui", "tour-cas-editor"]}
+UNMAPPED_EXE = ROOT / "build" / "Release" / "boot_window_unmapped.exe"
 BENIGN = {"e06d7363", "40010006", "4001000a", "406d1388"}
 
 
@@ -59,6 +70,23 @@ def read_deployed(n):
 def commit_of(deployed):
     """The build part of a ts2deploy.txt line (commit, dirty flag, build time), without the deploy time."""
     return deployed.split(", deployed ")[0] if deployed else None
+
+
+def build_unmapped():
+    """Builds the standalone exe of --unmapped. (exit code, output)"""
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                        r". .\tools\common.ps1; Invoke-Build boot_window_unmapped; exit $LASTEXITCODE"],
+                       cwd=ROOT, capture_output=True, text=True, errors="replace")
+    return r.returncode, r.stdout + r.stderr
+
+
+def describe_unmapped():
+    """What an --unmapped batch tests: there is no ts2deploy.txt, so the checkout and the exe's time."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True).stdout.strip()
+    dirty = " dirty" if git("status", "--porcelain", "--untracked-files=no") else ""
+    built = datetime.fromtimestamp(UNMAPPED_EXE.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    return f"boot_window_unmapped, checkout {git('rev-parse', '--short', 'HEAD')}{dirty}, built {built}"
 
 
 def set_hooks(n, disabled):
@@ -86,7 +114,8 @@ def analyse(host_log, run_log):
     """What a run's logs say: hooks installed, skipped and disabled, exceptions (code, where), deploy line, failure
     text."""
     info = {"hooks": None, "installed": None, "registered": None, "skipped": [], "disabled": [], "exceptions": [],
-            "deployed": None, "failed": None, "instance_lines": 0}
+            "deployed": None, "failed": None, "instance_lines": 0, "game_exit": None, "exit_line": None,
+            "standalone": False, "unbuilt": [], "crash": None, "documents": None}
     if host_log.exists():
         for line in host_log.read_text(encoding="latin-1", errors="replace").splitlines():
             m = re.search(r"(\d+) of (\d+) hooks installed", line)
@@ -109,11 +138,80 @@ def analyse(host_log, run_log):
                 info["deployed"] = line.split("deployed: ", 1)[1].strip()
             if re.search(r"\binstance \d+: ", line):
                 info["instance_lines"] += 1
+            # the standalone exe (--unmapped): its first line (standalone/boot_control.h), a class its factories don't have
+            # (unbuilt_factories.cpp) and a crash, whose next line says when it was a use of the image (crash_report.cpp)
+            if "control: boot_window, instance " in line:
+                info["standalone"] = True
+            m = re.match(r"class not built: (\S+) \(class (0x[0-9a-fA-F]+)", line)
+            if m:
+                info["unbuilt"].append(f"{m.group(1)} ({m.group(2)})")
+            m = re.match(r"unbuilt_factories: no row for the factory (0x[0-9a-fA-F]+)", line)
+            if m:
+                info["unbuilt"].append(f"factory {m.group(1)}")
+            if line.startswith("crash: ") and not info["crash"]:
+                info["crash"] = line[len("crash: "):].strip()
+            m = re.match(r"\s+(the game's image, which isn't here: .*)", line)
+            if m and info["crash"]:
+                info["crash"] += " " + m.group(1).strip()
     if run_log.exists():
         for line in run_log.read_text(encoding="utf-8", errors="replace").splitlines():
             if (line.startswith("failed:") or "Exception" in line) and not info["failed"]:
                 info["failed"] = line.strip()[:200]
+            # scenario.ps1 Write-ExitLine: "exit code -1073741819 (0xC0000005)"; "killed: ..." for a game stopped by force
+            # game.ps1 stop's finding, which a scenario that failed for another reason prints after that one
+            if line.startswith("failed:") and "changed during the unmapped run" in line and not info["documents"]:
+                info["documents"] = line[len("failed:"):].strip()[:400]
+            if line.startswith(("exit code ", "killed: ")):
+                info["exit_line"] = line.strip()
+            m = re.match(r"exit code -?\d+ \(0x([0-9a-fA-F]{8})\)", line)
+            if m:
+                info["game_exit"] = int(m.group(1), 16)
     return info
+
+
+def exit_problem(info):
+    """Why the game's own exit code fails a run (None: it was 0, or the game was stopped by force or left no code).
+    scenario.ps1 prints the code and still exits 0, so a crash while quitting used to read PASS (lane 261224q)."""
+    if info["game_exit"]:
+        return f"the game ended with exit code 0x{info['game_exit']:08x}"
+    return None
+
+
+def stop_instance(n, run_log):
+    """game.ps1 stop. None, or what it said when it failed (also added to the run's log): for an --unmapped run it compares
+    Documents\\EA Games with the listing from the start."""
+    code, text = ps("game.ps1", "stop", "-Instance", n)
+    if not code:
+        return None
+    with open(run_log, "a", encoding="utf-8") as log:
+        log.write(f"smoke: game.ps1 stop failed ({code}):\n{text}")
+    return f"game.ps1 stop failed ({code}): " + " ".join(text.split())[:400]
+
+
+def unmapped_problem(info, stop_error=None):
+    """Why an --unmapped run fails by what its logs and game.ps1 stop (stop_instance) say; None: nothing found. A change in
+    the player's folder is said whatever else is wrong."""
+    return "; ".join(filter(None, (info["documents"], stop_error, unmapped_end_problem(info)))) or None
+
+
+def unmapped_end_problem(info):
+    """How an --unmapped run's program ended badly (None: it did not). Its hooks are not asked about: there are none. The
+    exit code comes last, since a class not built (3) or a crash (4) explains it better."""
+    if not info["standalone"]:
+        return "ts2host.log is not the standalone exe's, or it did not start"
+    if info["crash"]:
+        return "crash: " + info["crash"]
+    if info["unbuilt"]:
+        return "class not built: " + ", ".join(dict.fromkeys(info["unbuilt"]))
+    if info["exit_line"] and info["exit_line"].startswith("exit code unknown"):
+        return info["exit_line"]
+    return exit_problem(info)
+
+
+def game_running():
+    """Whether a game runs that a batch would disturb (not a game lane's, instance 19 and up)."""
+    return bool(subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process Sims2EP9,ts2host,boot_window,boot_window_unmapped -ErrorAction SilentlyContinue | Where-Object { -not ($_.Path -match '[/\\\\]game-(\\d+)[/\\\\]' -and [int]$Matches[1] -ge 19) }"],
+                               capture_output=True, text=True).stdout.strip())
 
 
 def hook_problem(info):
@@ -244,9 +342,15 @@ def free_space_problem(min_gb, path=LOCAL):
             f"free space first (tools/diskuse.py shows what uses it; tools/snapstore.py gc, old trace batches)")
 
 
+def with_suite(scenarios, suite):
+    """The --scenario names plus the suite's, each once."""
+    return list(dict.fromkeys((scenarios or []) + SUITES.get(suite, [])))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--scenario", action="append", help="tools/scenarios/<name>.txt (repeatable)")
+    ap.add_argument("--suite", choices=sorted(SUITES), help="a named set of scenarios, added to any --scenario")
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--instances", type=int, default=0,
                     help="parallel instances (local/game-1..N); 0 (default): one per run")
@@ -259,6 +363,8 @@ def main():
     ap.add_argument("--baseline", help="scenario.ps1 -Baseline DIR")
     ap.add_argument("--reference", action="store_true", help="no replacements (TS2HOST_NOHOOKS)")
     ap.add_argument("--draws", action="store_true")
+    ap.add_argument("--unmapped", action="store_true",
+                    help="run the standalone exe (boot_window_unmapped) without the original's image, not the host")
     ap.add_argument("--visible", action="store_true", help="not quiet (windows on screen)")
     ap.add_argument("--no-build", action="store_true", help="use what is deployed (all instances must agree)")
     ap.add_argument("--disable-hooks", default="", help="comma list (or @file, one per line) of hook names set to 0 "
@@ -279,8 +385,13 @@ def main():
     if a.prune_only:
         prune_files(a.keep_trace_batches, a.dry_run)
         return
+    if a.unmapped:
+        given = [f"--{o.replace('_', '-')}" for o in ("reference", "draws", "seed", "seeds", "disable_hooks") if getattr(a, o)]
+        if given:
+            ap.error(f"--unmapped has no {', '.join(given)}: the host does these")
+    a.scenario = with_suite(a.scenario, a.suite)
     if not a.scenario:
-        ap.error("the following arguments are required: --scenario")
+        ap.error("one of the arguments --scenario --suite is required")
 
     low = free_space_problem(a.min_free_gb)
     if low and not a.dry_run:
@@ -305,13 +416,18 @@ def main():
     else:
         disabled = [h for h in a.disable_hooks.split(",") if h]
 
+    a.instances = min(a.instances, 18)  # 19 and up are a game lane's (tools/common.ps1, $reservedInstanceFrom)
     missing = [n for n in range(1, a.instances + 1) if not instance_bin(n).exists()]
     if a.dry_run:
         print(f"batch {batch}: {len(runs)} runs on {a.instances} instances, output {out}")
         if missing:
             print(f"would create instances {missing}: instances.ps1 create -Count {a.instances}")
             print(ps("instances.ps1", "create", "-Count", a.instances, "-DryRun")[1].strip()[:3000])
-        print(ps("deploy.ps1", "-DryRun")[1].strip() if not a.no_build else "no build: deployed hosts as they are")
+        if a.unmapped:
+            print("no build: " + (describe_unmapped() if UNMAPPED_EXE.exists() else f"{UNMAPPED_EXE} (missing: a real run would refuse)")
+                  if a.no_build else "would build boot_window_unmapped; nothing is deployed")
+        else:
+            print(ps("deploy.ps1", "-DryRun")[1].strip() if not a.no_build else "no build: deployed hosts as they are")
         for i, (s, r) in enumerate(runs):
             n = i % a.instances + 1
             seed = seeds[(r - 1) % len(seeds)] if seeds else a.seed
@@ -322,27 +438,37 @@ def main():
         print(ps("scenario.ps1", *(args + ["-DryRun"]))[1].strip())
         return
 
-    if subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process Sims2EP9,ts2host -ErrorAction SilentlyContinue"],
-                      capture_output=True, text=True).stdout.strip():
+    if game_running():
         sys.exit("a game is already running: stop it first (smoke batches need every instance free)")
     if missing:
         code, text = ps("instances.ps1", "create", "-Count", a.instances)
         print(text.strip())
         if code:
             sys.exit("creating instances failed")
-    if not a.no_build:
-        code, text = ps("deploy.ps1")  # refuses in a worktree: the game runs what's merged
-        print(text.strip().splitlines()[-1] if text.strip() else "")
-        if code:
-            sys.exit("build/deploy failed")
-    deployed = {n: commit_of(read_deployed(n)) for n in range(1, a.instances + 1)}
-    if None in deployed.values() or len(set(deployed.values())) != 1:
-        sys.exit(f"instances disagree on what is deployed: {deployed} (deploy.ps1 copies one build to all)")
-    tested = next(iter(deployed.values()))
+    if a.unmapped:  # game.ps1 copies the exe into the instance for each run: nothing to deploy
+        if not a.no_build:
+            code, text = build_unmapped()
+            print("\n".join(text.strip().splitlines()[-10 if code else -1:]))
+            if code:
+                sys.exit("building boot_window_unmapped failed")
+        if not UNMAPPED_EXE.exists():
+            sys.exit(f"{UNMAPPED_EXE} is not built (Invoke-Build boot_window_unmapped)")
+        tested = describe_unmapped()
+    else:
+        if not a.no_build:
+            code, text = ps("deploy.ps1")  # refuses in a worktree: the game runs what's merged
+            print(text.strip().splitlines()[-1] if text.strip() else "")
+            if code:
+                sys.exit("build/deploy failed")
+        deployed = {n: commit_of(read_deployed(n)) for n in range(1, a.instances + 1)}
+        if None in deployed.values() or len(set(deployed.values())) != 1:
+            sys.exit(f"instances disagree on what is deployed: {deployed} (deploy.ps1 copies one build to all)")
+        tested = next(iter(deployed.values()))
     print(f"batch {batch}: {len(runs)} runs on {a.instances} instances; {tested}")
     out.mkdir(parents=True, exist_ok=True)
-    for n in range(1, a.instances + 1):
-        set_hooks(n, disabled)
+    if not a.unmapped:
+        for n in range(1, a.instances + 1):
+            set_hooks(n, disabled)
 
     queue = list(runs)
     active = {}  # instance -> (name, process, log file, start time)
@@ -378,7 +504,7 @@ def main():
                     subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
                     code = "timeout"
                 log.close()
-                ps("game.ps1", "stop", "-Instance", n)
+                stop_error = stop_instance(n, out / f"{name}.log")
                 bin_ = instance_bin(n)
                 if (bin_ / "ts2host.log").exists():
                     shutil.copy2(bin_ / "ts2host.log", out / f"{name}.host.log")
@@ -390,22 +516,33 @@ def main():
                         a.fail_regex, (out / f"{name}.host.log").read_text(encoding="latin-1", errors="replace")):
                     ok = False
                     info["failed"] = f"host log matches {a.fail_regex!r}"
-                hooks_bad = hook_problem(info)
-                if ok and hooks_bad:
-                    ok = False
-                    info["failed"] = hooks_bad
-                result = {"run": name, "instance": n, "pass": ok, "exit": code, "seconds": int(time.time() - started),
+                if a.unmapped:
+                    # said even when the scenario failed already: why the game ended explains its "not seen"
+                    problem = unmapped_problem(info, stop_error)
+                    if problem:
+                        ok = False
+                        info["failed"] = problem
+                else:
+                    problem = hook_problem(info) or exit_problem(info)
+                    if ok and problem:
+                        ok = False
+                        info["failed"] = problem
+                result = {"run": name, "instance": n, "pass": ok, "exit": code, "game_exit": info["game_exit"], "seconds": int(time.time() - started),
                           "hooks": info["hooks"], "skipped_hooks": [h for h, _ in info["skipped"]],
                           "exceptions": info["exceptions"], "deployed": info["deployed"], "failed": info["failed"]}
+                if a.unmapped:
+                    result["unbuilt"] = info["unbuilt"]
                 results.append(result)
                 del active[n]
-                print(f"{'PASS' if ok else 'FAIL'} {name:28} i{n} {result['seconds']:5}s hooks {info['hooks'] or '?'}  "
+                print(f"{'PASS' if ok else 'FAIL'} {name:28} i{n} {result['seconds']:5}s {'unmapped' if a.unmapped else 'hooks ' + (info['hooks'] or '?')}  "
                       f"{describe(info['exceptions'])}" + (f"  [{info['failed']}]" if info["failed"] and not ok else ""), flush=True)
     finally:
         for n, (name, proc, log, _) in active.items():
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
             log.close()
-            ps("game.ps1", "stop", "-Instance", n)
+            stop_error = stop_instance(n, out / f"{name}.log")
+            if stop_error:
+                print(f"{name} (interrupted): {stop_error}")
         if disabled:
             for n in range(1, a.instances + 1):
                 set_hooks(n, [])
@@ -437,6 +574,8 @@ def scenario_args(a, s, r, n, out, seeds):
         args.append("-Reference")
     if a.draws:
         args.append("-Draws")
+    if a.unmapped:
+        args.append("-Unmapped")
     return args
 
 

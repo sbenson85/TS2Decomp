@@ -4,6 +4,7 @@
 #include "ifaces/cIGZOStream.h"
 #include "rz/cRZString.h"
 
+#include <bit>
 #include <new>
 
 namespace nTSWorld {
@@ -19,7 +20,7 @@ struct RecordName {
 
 constexpr const char *kRecordName = "c3DArray";
 
-uint32_t Bits(const void *pointer) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer)); }
+uint32_t Bits(const void *pointer) { return std::bit_cast<uint32_t>(pointer); }
 int32_t Count(size_t size) { return static_cast<int32_t>(size); }
 } // namespace
 
@@ -57,6 +58,32 @@ template <class T> void c3DArray<T>::Resize(int32_t sizeX, int32_t sizeY, int32_
     mSizeX = sizeX;
     mSizeY = sizeY;
     mSizeZ = sizeZ;
+}
+
+// 0xd0cc40 (patterns), 0xd0ca70 (rotations), 0xd0c250 (floats), 0xd0ce50 (visibility), 0xd0c060 (bytes), 0xd0c420
+// (objects), 0xd0c890 (deck markers), 0xd0c680 (awnings). Levels dropped at the bottom first move the rest down; the
+// vector is resized to the new level count (new elements the default); levels added at the bottom move the old ones up
+// and fill the new bottom levels with the default.
+template <class T> void c3DArray<T>::ShiftLevels(int32_t delta, bool top)
+{
+    const int32_t oldLevels = mSizeZ;
+    auto copyLevel = [this](int32_t to, int32_t from) {
+        for (int32_t x = 0; x < mSizeX; ++x)
+            for (int32_t y = 0; y < mSizeY; ++y) At(x, y, to) = At(x, y, from);
+    };
+    if (!top && delta < 0 && oldLevels > 0)
+        for (int32_t z = 0; z < oldLevels + delta; ++z) copyLevel(z, z - delta);
+    mSizeZ += delta;
+    mData.resize(static_cast<uint32_t>(mSizeY) * static_cast<uint32_t>(mSizeX) * static_cast<uint32_t>(mSizeZ),
+                 Element::Default());
+    if (top || delta <= 0 || oldLevels <= 0) return;
+    for (int32_t z = mSizeZ - 1; z >= delta; --z) copyLevel(z, z - delta);
+    // The float and byte copies fill with a local the original never sets (its stack slot holds the level counter);
+    // ours fill with the default. cWorldDB::ShiftLevels overwrites those levels of its own grids straight after.
+    const T fill = Element::Default();
+    for (int32_t z = delta - 1; z >= 0; --z)
+        for (int32_t x = 0; x < mSizeX; ++x)
+            for (int32_t y = 0; y < mSizeY; ++y) At(x, y, z) = fill;
 }
 
 // The class id through the object's own slot 5, version 1, the name, the sizes, the elements. Always true.

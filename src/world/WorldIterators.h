@@ -13,9 +13,7 @@
 
 namespace worlditer {
 
-struct TileCoord {
-    int32_t x, y, level;
-};
+using TileCoord = nTSWorld::WorldCell;
 
 struct TileCoordQuadrant {
     int32_t x, y, level;
@@ -95,9 +93,9 @@ struct QuadDiamondIterator {
     int32_t startX, startY, lowTurnX, highTurnX; // 0x00
     int32_t low, high;                           // 0x10
     int32_t firstLevel, lastLevel;               // 0x18
-    uint8_t mask, pad21[3];                      // 0x20
+    uint8_t mask;                                // 0x20
     int32_t x, y, level;                         // 0x24
-    int8_t bit, pad31[3];                        // 0x30
+    int8_t bit;                                  // 0x30
 
     // 0x7f0e40: the diamond of the box from a to b (DiamondBounds), levels a.level to b.level, then Start.
     QuadDiamondIterator *__thiscall Construct(const TileCoord *a, const TileCoord *b);

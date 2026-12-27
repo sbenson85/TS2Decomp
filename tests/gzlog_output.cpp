@@ -11,9 +11,16 @@
 // sharing one vtable whose slots log their calls; each side starts from the same fake state. The log file stream's
 // two constructors (cRZOFStream 0x1b4e80 / 0x1b4dd2, ours too) are stood in on both sides by a fake that logs its
 // arguments, so no file is opened; IsWindow and SetWindowTextA are faked through the image's import slots.
+//
+// Narrowing (documented, docs/verification.md): the log file back end's constructor (0xc9f60a) never writes +0x64
+// (mAppend), so the original's object holds whatever the allocation had there; ours zeroes it rather than leave a
+// byte a later deferred open would read uninitialised. The constructor test masks that byte on both sides and checks
+// ours is 0; objects the service makes (slot 21) leave it out of the canon. Nothing writes mAppend later, so the game
+// cannot rely on a particular value there.
 #include "gzlog_support.h" // first: it defines NOMINMAX before windows.h
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "rz/RZFileStreams.h"
@@ -156,8 +163,6 @@ cRZOFStream *__fastcall StandStreamFromString(void *self, void *, const cIGZStri
     *f = Fake{gVTable, gScript.nextStream++, nullptr, nullptr, 0};
     return static_cast<cRZOFStream *>(self);
 }
-using FromCharsFn = cRZOFStream *(cRZOFStream::*)(const char *, uint8_t, uint32_t, uint8_t, uint8_t);
-using FromStringFn = cRZOFStream *(cRZOFStream::*)(const cIGZString &, uint8_t, uint32_t, uint8_t, uint8_t);
 
 struct Setup {
     Setup()
@@ -204,28 +209,50 @@ std::string RandomText(std::mt19937 &rng, bool lineBreaks = false)
     return s;
 }
 
-uint32_t Rva(difftest::Context &ctx, const void *p)
+// An image address as an RVA (a vtable pair's table of ours as the game's it stands for: tests/vt_pairs.h).
+uint32_t Rva(difftest::Context &ctx, uint32_t word)
 {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(ctx.image.At(0)));
+    return static_cast<uint32_t>(vtpair::ToGame(word) - reinterpret_cast<uintptr_t>(ctx.image.At(0)));
+}
+uint32_t Rva(difftest::Context &ctx, const void *p) { return Rva(ctx, uint32_t(reinterpret_cast<uintptr_t>(p))); }
+
+// Puts a fake in a counted member without AddRef, or (with nullptr) takes it out without Release: the fixture holds
+// the fakes, so neither side's counted calls are the fixture's.
+template <class T> void Place(cRZAutoRefCount<T> &member, void *object) { std::memcpy(&member, &object, sizeof object); }
+template <class T> void *Held(const cRZAutoRefCount<T> &member) { return member.Get(); }
+
+// Our constructors and destructors through the hook rows' entry points (their C names).
+using BaseCtorFn = cOutputBackEnd *(__thiscall *)(void *);
+using DefaultCtorFn = cDefaultOutputBackEnd *(__thiscall *)(void *, const char *, cIGZOStream *);
+using FileCtorFn = cGZLogFileOutputBackEnd *(__thiscall *)(void *, const char *, const char *, uint8_t, uint8_t);
+using CaptionCtorFn = cW32CaptionOutputBackEnd *(__thiscall *)(void *, const char *);
+using DtorFn = void(__thiscall *)(void *);
+
+void ReleaseNone(cOutputBackEnd *o)
+{
+    Place(o->mStream, nullptr);
+    Place(o->mFilter, nullptr);
+    Place(o->mFormatter, nullptr);
 }
 
-std::string Canon(difftest::Context &ctx, const cLogOutputBackEnd *o)
+std::string Canon(difftest::Context &ctx, const cOutputBackEnd *o)
 {
     char buf[600];
     std::snprintf(buf, sizeof(buf), "vt=%x ref=%u stream=%s filter=%s formatter=%s textvt=%x text='%s' en=%u synch=%u flush=%d count=%u w40=%u",
-                  Rva(ctx, o->mVTable), o->mRefCount, Id(o->mStream.mObject).c_str(), Id(o->mFilter).c_str(), Id(o->mFormatter).c_str(),
-                  Rva(ctx, o->mText.mVTable), o->mText.mString.c_str(), o->mEnabled, o->mFlag, o->mInterval, o->mCounter, o->mField40);
+                  Rva(ctx, vtpair::WordAt(o)), o->mRefCount, Id(Held(o->mStream)).c_str(), Id(Held(o->mFilter)).c_str(), Id(Held(o->mFormatter)).c_str(),
+                  Rva(ctx, vtpair::WordAt(&o->mText)), o->mText.mString.c_str(), o->mEnabled, o->mSynchronous, o->mInterval, o->mCounter, o->mLastTime);
     return buf;
 }
-// withAppend false for objects from operator new: the constructor leaves the byte at +0x64 as allocated.
-std::string Canon(difftest::Context &ctx, const cLogFileOutputBackEnd *o, bool withAppend = true)
+// withAppend false for objects the constructor just made: the original's leaves the byte at +0x64 as allocated
+// (indeterminate) and ours zeroes it, so that byte is not compared (narrowing documented in the file header).
+std::string Canon(difftest::Context &ctx, const cGZLogFileOutputBackEnd *o, bool withAppend = true)
 {
-    return Canon(ctx, &o->mDefault.mBase) + " pathvt=" + std::to_string(Rva(ctx, o->mPath.mVTable)) + " path='" + o->mPath.mString +
+    return Canon(ctx, static_cast<const cOutputBackEnd *>(o)) + " pathvt=" + std::to_string(Rva(ctx, vtpair::WordAt(&o->mPath))) + " path='" + o->mPath.mString +
            "' append=" + (withAppend ? std::to_string(o->mAppend) : std::string("?")) + " defer=" + std::to_string(o->mDeferOpen);
 }
-std::string Canon(difftest::Context &ctx, const cLogCaptionOutputBackEnd *o)
+std::string Canon(difftest::Context &ctx, const cW32CaptionOutputBackEnd *o)
 {
-    return Canon(ctx, &o->mBase) + " caption='" + o->mCaption.mString + "' lockvt=" + std::to_string(Rva(ctx, o->mLock.mVTable));
+    return Canon(ctx, static_cast<const cOutputBackEnd *>(o)) + " caption='" + o->mCaption.mString + "' lockvt=" + std::to_string(Rva(ctx, vtpair::WordAt(&o->mLock)));
 }
 
 // A filled block from operator new (the same bytes on both sides for the same seed).
@@ -258,17 +285,17 @@ struct BaseFields {
         counter = rng() % 12;
         w40 = rng();
     }
-    void Apply(cLogOutputBackEnd *o, Fakes &f) const
+    void Apply(cOutputBackEnd *o, Fakes &f) const
     {
-        o->mStream.mObject = stream ? &f.stream : nullptr;
-        o->mFilter = filter ? &f.filter : nullptr;
-        o->mFormatter = formatter ? &f.formatter : nullptr;
+        Place(o->mStream, stream ? &f.stream : nullptr);
+        Place(o->mFilter, filter ? &f.filter : nullptr);
+        Place(o->mFormatter, formatter ? &f.formatter : nullptr);
         o->mText.mString = text;
         o->mEnabled = enabled;
-        o->mFlag = synch;
+        o->mSynchronous = synch;
         o->mInterval = interval;
         o->mCounter = counter;
-        o->mField40 = w40;
+        o->mLastTime = w40;
     }
 };
 
@@ -286,10 +313,10 @@ DIFF_TEST(GZLogOutput_WriteConfig, kWriteConfig)
         static const char *const names[] = {"", "Name", "a much longer formatter name"};
         f.filter.name = names[rng() % 3];
         f.formatter.name = names[rng() % 3];
-        uint8_t *a = NewFilled(cLogOutputBackEnd::kSize, i);
-        uint8_t *b = NewFilled(cLogOutputBackEnd::kSize, i);
-        auto *oa = reinterpret_cast<cLogOutputBackEnd *>(a)->Construct();
-        auto *ob = reinterpret_cast<cLogOutputBackEnd *>(b)->Construct();
+        uint8_t *a = NewFilled(cOutputBackEnd::kSize, i);
+        uint8_t *b = NewFilled(cOutputBackEnd::kSize, i);
+        auto *oa = EntryPoint<BaseCtorFn>(nGZLog_cOutputBackEnd_Constructor)(a);
+        auto *ob = EntryPoint<BaseCtorFn>(nGZLog_cOutputBackEnd_Constructor)(b);
         fields.Apply(oa, f);
         fields.Apply(ob, f);
         Fake out{gVTable, 9, nullptr, nullptr, 0};
@@ -297,14 +324,14 @@ DIFF_TEST(GZLogOutput_WriteConfig, kWriteConfig)
         original(oa, &out);
         std::string logA = gLog;
         f.Reset(Script{});
-        ob->WriteConfig(&out);
+        ob->cOutputBackEnd::WriteConfig(reinterpret_cast<cIGZOStream *>(&out));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: writes differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
         if (Canon(ctx, oa) != Canon(ctx, ob)) ctx.Fail("case %d: object differs", i);
-        oa->mStream.mObject = oa->mFilter = oa->mFormatter = nullptr;
-        ob->mStream.mObject = ob->mFilter = ob->mFormatter = nullptr;
-        oa->DeletingDestructor(1);
-        ob->DeletingDestructor(1);
+        ReleaseNone(oa);
+        ReleaseNone(ob);
+        cOutputBackEndAdapters::DeletingDestructor(oa, nullptr, 1);
+        cOutputBackEndAdapters::DeletingDestructor(ob, nullptr, 1);
     }
 }
 
@@ -317,30 +344,30 @@ enum class Kind { Base, Default, File, Caption };
 size_t SizeOf(Kind k)
 {
     switch (k) {
-    case Kind::Base: return cLogOutputBackEnd::kSize;
-    case Kind::Default: return cLogDefaultOutputBackEnd::kSize;
-    case Kind::File: return cLogFileOutputBackEnd::kSize;
-    default: return cLogCaptionOutputBackEnd::kSize;
+    case Kind::Base: return cOutputBackEnd::kSize;
+    case Kind::Default: return cDefaultOutputBackEnd::kSize;
+    case Kind::File: return cGZLogFileOutputBackEnd::kSize;
+    default: return cW32CaptionOutputBackEnd::kSize;
     }
 }
 
 // Builds a back end of the kind in a filled heap block with our (verified) constructors, then the case's fields.
-cLogOutputBackEnd *Build(Kind k, uint32_t seed, const BaseFields &fields, const std::string &extra, Fakes &f)
+cOutputBackEnd *Build(Kind k, uint32_t seed, const BaseFields &fields, const std::string &extra, Fakes &f)
 {
     uint8_t *m = NewFilled(SizeOf(k), seed);
-    cLogOutputBackEnd *base = reinterpret_cast<cLogOutputBackEnd *>(m);
+    cOutputBackEnd *base = reinterpret_cast<cOutputBackEnd *>(m);
     switch (k) {
-    case Kind::Base: base->Construct(); break;
-    case Kind::Default: reinterpret_cast<cLogDefaultOutputBackEnd *>(m)->Construct("x", nullptr); break;
+    case Kind::Base: EntryPoint<BaseCtorFn>(nGZLog_cOutputBackEnd_Constructor)(m); break;
+    case Kind::Default: EntryPoint<DefaultCtorFn>(nGZLog_cDefaultOutputBackEnd_Constructor)(m, "x", nullptr); break;
     case Kind::File: {
-        auto *file = reinterpret_cast<cLogFileOutputBackEnd *>(m);
-        file->Construct("x", "unused", 0, 1);
+        auto *file = reinterpret_cast<cGZLogFileOutputBackEnd *>(m);
+        EntryPoint<FileCtorFn>(nGZLog_cGZLogFileOutputBackEnd_Constructor)(m, "x", "unused", 0, 1);
         file->mPath.mString = extra;
         break;
     }
     case Kind::Caption: {
-        auto *caption = reinterpret_cast<cLogCaptionOutputBackEnd *>(m);
-        caption->Construct("x");
+        auto *caption = reinterpret_cast<cW32CaptionOutputBackEnd *>(m);
+        EntryPoint<CaptionCtorFn>(nGZLog_cW32CaptionOutputBackEnd_Constructor)(m, "x");
         caption->mCaption.mString = extra;
         break;
     }
@@ -350,15 +377,15 @@ cLogOutputBackEnd *Build(Kind k, uint32_t seed, const BaseFields &fields, const 
 }
 
 // The heap buffers a back end's strings own (freed by its destructor).
-std::vector<const void *> OwnedBuffers(Kind k, const cLogOutputBackEnd *o)
+std::vector<const void *> OwnedBuffers(Kind k, const cOutputBackEnd *o)
 {
     std::vector<const void *> v;
     auto add = [&v](const std::string &s) {
         if (s.capacity() > 15) v.push_back(s.data());
     };
     add(o->mText.mString);
-    if (k == Kind::File) add(reinterpret_cast<const cLogFileOutputBackEnd *>(o)->mPath.mString);
-    if (k == Kind::Caption) add(reinterpret_cast<const cLogCaptionOutputBackEnd *>(o)->mCaption.mString);
+    if (k == Kind::File) add(reinterpret_cast<const cGZLogFileOutputBackEnd *>(o)->mPath.mString);
+    if (k == Kind::Caption) add(reinterpret_cast<const cW32CaptionOutputBackEnd *>(o)->mCaption.mString);
     return v;
 }
 
@@ -372,27 +399,26 @@ std::vector<std::pair<size_t, size_t>> DestroyedMasks(Kind k)
     return skip;
 }
 
-void CallOurs(Kind k, cLogOutputBackEnd *o, std::optional<uint32_t> flags)
+void CallOurs(Kind k, cOutputBackEnd *o, std::optional<uint32_t> flags)
 {
+    // The hook rows' entry points: the destructors under their C names, the deleting destructors' adapters.
     switch (k) {
     case Kind::Base:
-        if (flags) o->DeletingDestructor(*flags); else o->Destruct();
+        if (flags) cOutputBackEndAdapters::DeletingDestructor(o, nullptr, *flags);
+        else EntryPoint<DtorFn>(nGZLog_cOutputBackEnd_Destructor)(o);
         break;
-    case Kind::Default: {
-        auto *d = reinterpret_cast<cLogDefaultOutputBackEnd *>(o);
-        if (flags) d->DeletingDestructor(*flags); else d->Destruct();
+    case Kind::Default:
+        if (flags) cDefaultOutputBackEndAdapters::DeletingDestructor(static_cast<cDefaultOutputBackEnd *>(o), nullptr, *flags);
+        else EntryPoint<DtorFn>(nGZLog_cDefaultOutputBackEnd_Destructor)(o);
         break;
-    }
-    case Kind::File: {
-        auto *d = reinterpret_cast<cLogFileOutputBackEnd *>(o);
-        if (flags) d->DeletingDestructor(*flags); else d->Destruct();
+    case Kind::File:
+        if (flags) cGZLogFileOutputBackEndAdapters::DeletingDestructor(static_cast<cGZLogFileOutputBackEnd *>(o), nullptr, *flags);
+        else EntryPoint<DtorFn>(nGZLog_cGZLogFileOutputBackEnd_Destructor)(o);
         break;
-    }
-    case Kind::Caption: {
-        auto *d = reinterpret_cast<cLogCaptionOutputBackEnd *>(o);
-        if (flags) d->DeletingDestructor(*flags); else d->Destruct();
+    case Kind::Caption:
+        if (flags) cW32CaptionOutputBackEndAdapters::DeletingDestructor(static_cast<cW32CaptionOutputBackEnd *>(o), nullptr, *flags);
+        else EntryPoint<DtorFn>(nGZLog_cW32CaptionOutputBackEnd_Destructor)(o);
         break;
-    }
     }
 }
 
@@ -409,8 +435,8 @@ void DestructorCases(difftest::Context &ctx, Kind k, uint32_t dtorRva, uint32_t 
         BaseFields fields(rng);
         const std::string extra = RandomText(rng);
         const uint32_t seed = rng();
-        cLogOutputBackEnd *a = Build(k, seed, fields, extra, f);
-        cLogOutputBackEnd *b = Build(k, seed, fields, extra, f);
+        cOutputBackEnd *a = Build(k, seed, fields, extra, f);
+        cOutputBackEnd *b = Build(k, seed, fields, extra, f);
         std::vector<const void *> ownedA = OwnedBuffers(k, a), ownedB = OwnedBuffers(k, b);
         bool freedA, freedB;
         size_t liveA = 0, liveB = 0;
@@ -473,30 +499,31 @@ DIFF_TEST(GZLogOutput_CaptionDestructors, kCaptionDtor) // and kCaptionDeleting 
 
 DIFF_TEST(GZLogOutput_DefaultConstruct, kDefaultCtor)
 {
-    auto original = ctx.Original<cLogDefaultOutputBackEnd *(__thiscall *)(void *, const char *, void *)>(kDefaultCtor);
+    auto original = ctx.Original<cDefaultOutputBackEnd *(__thiscall *)(void *, const char *, void *)>(kDefaultCtor);
     std::mt19937 rng(kDefaultCtor);
     Fakes f;
     for (int i = 0; i < 400; ++i) {
         const std::string text = RandomText(rng);
         void *stream = rng() % 4 ? &f.stream : nullptr;
-        Pair p(cLogDefaultOutputBackEnd::kSize, rng);
+        Pair p(cDefaultOutputBackEnd::kSize, rng);
         f.Reset(Script{});
         auto *ra = original(p.a, text.c_str(), stream);
         std::string logA = gLog;
         f.Reset(Script{});
-        auto *rb = reinterpret_cast<cLogDefaultOutputBackEnd *>(p.b)->Construct(text.c_str(), stream);
+        auto *rb = EntryPoint<DefaultCtorFn>(nGZLog_cDefaultOutputBackEnd_Constructor)(p.b, text.c_str(), static_cast<cIGZOStream *>(stream));
         ++ctx.cases;
         if (reinterpret_cast<uint8_t *>(ra) != p.a || reinterpret_cast<uint8_t *>(rb) != p.b) ctx.Fail("case %d: returns this", i);
         if (logA != gLog) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
-        auto *a = reinterpret_cast<cLogDefaultOutputBackEnd *>(p.a);
-        auto *b = reinterpret_cast<cLogDefaultOutputBackEnd *>(p.b);
-        if (Canon(ctx, &a->mBase) != Canon(ctx, &b->mBase)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, Canon(ctx, &a->mBase).c_str(), Canon(ctx, &b->mBase).c_str());
-        int at = FirstDifference(p.a, p.b, cLogDefaultOutputBackEnd::kSize, {{0x18, a->mBase.mText.mString.capacity() > 15 ? 4u : 0u}});
+        auto *a = reinterpret_cast<cDefaultOutputBackEnd *>(p.a);
+        auto *b = reinterpret_cast<cDefaultOutputBackEnd *>(p.b);
+        if (Canon(ctx, a) != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, Canon(ctx, a).c_str(), Canon(ctx, b).c_str());
+        int at = FirstDifference(p.a, p.b, cDefaultOutputBackEnd::kSize, {{0x18, a->mText.mString.capacity() > 15 ? 4u : 0u}});
         if (at >= 0) ctx.Fail("case %d: bytes differ at 0x%x", i, at);
         if (!p.CanariesIntact()) ctx.Fail("case %d: wrote past the object", i);
-        a->mBase.mStream.mObject = b->mBase.mStream.mObject = nullptr;
-        a->mBase.mText.Destruct();
-        b->mBase.mText.Destruct();
+        Place(a->mStream, nullptr);
+        Place(b->mStream, nullptr);
+        a->mText.Destruct();
+        b->mText.Destruct();
     }
 }
 
@@ -513,19 +540,19 @@ DIFF_TEST(GZLogOutput_DefaultOutput, kDefaultOutput)
         script.writeOk = rng() % 4 != 0;
         void *record = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000 + rng() % 0x1000));
         const uint32_t seed = rng();
-        cLogOutputBackEnd *a = Build(Kind::Default, seed, fields, "", f);
-        cLogOutputBackEnd *b = Build(Kind::Default, seed, fields, "", f);
+        cOutputBackEnd *a = Build(Kind::Default, seed, fields, "", f);
+        cOutputBackEnd *b = Build(Kind::Default, seed, fields, "", f);
         f.Reset(script);
         original(a, record);
         std::string logA = gLog, canonA = Canon(ctx, a);
         f.Reset(script);
-        reinterpret_cast<cLogDefaultOutputBackEnd *>(b)->Output(record);
+        static_cast<cDefaultOutputBackEnd *>(b)->cDefaultOutputBackEnd::Output(static_cast<cIGZLogRecord *>(record));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
         if (canonA != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, canonA.c_str(), Canon(ctx, b).c_str());
-        for (cLogOutputBackEnd *o : {a, b}) {
-            o->mStream.mObject = o->mFilter = o->mFormatter = nullptr;
-            reinterpret_cast<cLogDefaultOutputBackEnd *>(o)->DeletingDestructor(1);
+        for (cOutputBackEnd *o : {a, b}) {
+            ReleaseNone(o);
+            cDefaultOutputBackEndAdapters::DeletingDestructor(static_cast<cDefaultOutputBackEnd *>(o), nullptr, 1);
         }
     }
 }
@@ -534,35 +561,37 @@ DIFF_TEST(GZLogOutput_DefaultOutput, kDefaultOutput)
 
 DIFF_TEST(GZLogOutput_FileConstruct, kFileCtor)
 {
-    auto original = ctx.Original<cLogFileOutputBackEnd *(__thiscall *)(void *, const char *, const char *, uint8_t, uint8_t)>(kFileCtor);
-    shape::StandIn fromChars(kOFStreamFromChars, static_cast<FromCharsFn>(&cRZOFStream::Construct), &StandStreamFromChars);
-    shape::StandIn fromString(kOFStreamFromString, static_cast<FromStringFn>(&cRZOFStream::Construct), &StandStreamFromString);
+    auto original = ctx.Original<cGZLogFileOutputBackEnd *(__thiscall *)(void *, const char *, const char *, uint8_t, uint8_t)>(kFileCtor);
+    shape::StandIn fromChars(kOFStreamFromChars, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromChars), &StandStreamFromChars);
+    shape::StandIn fromString(kOFStreamFromString, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &StandStreamFromString);
     std::mt19937 rng(kFileCtor);
     Fakes f;
     for (int i = 0; i < 400; ++i) {
         const std::string text = RandomText(rng), path = RandomText(rng);
         static const uint8_t bytes[] = {0, 1, 2, 0x80};
         const uint8_t append = bytes[rng() % 4], defer = bytes[rng() % 4];
-        Pair p(cLogFileOutputBackEnd::kSize, rng);
+        Pair p(cGZLogFileOutputBackEnd::kSize, rng);
         f.Reset(Script{});
         auto *ra = original(p.a, text.c_str(), path.c_str(), append, defer);
         std::string logA = gLog;
         f.Reset(Script{});
-        auto *rb = reinterpret_cast<cLogFileOutputBackEnd *>(p.b)->Construct(text.c_str(), path.c_str(), append, defer);
+        auto *rb = EntryPoint<FileCtorFn>(nGZLog_cGZLogFileOutputBackEnd_Constructor)(p.b, text.c_str(), path.c_str(), append, defer);
         ++ctx.cases;
         if (reinterpret_cast<uint8_t *>(ra) != p.a || reinterpret_cast<uint8_t *>(rb) != p.b) ctx.Fail("case %d: returns this", i);
         if (logA != gLog) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
-        auto *a = reinterpret_cast<cLogFileOutputBackEnd *>(p.a);
-        auto *b = reinterpret_cast<cLogFileOutputBackEnd *>(p.b);
-        if (Canon(ctx, a) != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, Canon(ctx, a).c_str(), Canon(ctx, b).c_str());
-        int at = FirstDifference(p.a, p.b, cLogFileOutputBackEnd::kSize, {{0x08, 4}, {0x18, a->mDefault.mBase.mText.mString.capacity() > 15 ? 4u : 0u}});
+        auto *a = reinterpret_cast<cGZLogFileOutputBackEnd *>(p.a);
+        auto *b = reinterpret_cast<cGZLogFileOutputBackEnd *>(p.b);
+        if (Canon(ctx, a, false) != Canon(ctx, b, false)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, Canon(ctx, a, false).c_str(), Canon(ctx, b, false).c_str());
+        // +0x64 (mAppend) masked: indeterminate in the original, zero in ours.
+        int at = FirstDifference(p.a, p.b, cGZLogFileOutputBackEnd::kSize, {{0x08, 4}, {0x18, a->mText.mString.capacity() > 15 ? 4u : 0u}, {0x64, 1}});
+        if (b->mAppend != 0) ctx.Fail("case %d: mAppend not zeroed", i);
         if (at >= 0) ctx.Fail("case %d: bytes differ at 0x%x", i, at);
         if (!p.CanariesIntact()) ctx.Fail("case %d: wrote past the object", i);
-        for (cLogFileOutputBackEnd *o : {a, b}) {
-            ::operator delete(o->mDefault.mBase.mStream.mObject);
-            o->mDefault.mBase.mStream.mObject = nullptr;
+        for (cGZLogFileOutputBackEnd *o : {a, b}) {
+            ::operator delete(Held(o->mStream));
+            Place(o->mStream, nullptr);
             o->mPath.Destruct();
-            o->mDefault.mBase.mText.Destruct();
+            o->mText.Destruct();
         }
     }
 }
@@ -571,8 +600,8 @@ DIFF_TEST(GZLogOutput_FileOutput, kFileOutput) // and kFileReopen (0xc9f763)
 {
     auto output = ctx.Original<void(__thiscall *)(void *, void *)>(kFileOutput);
     auto reopen = ctx.Original<void(__thiscall *)(void *)>(kFileReopen);
-    shape::StandIn fromChars(kOFStreamFromChars, static_cast<FromCharsFn>(&cRZOFStream::Construct), &StandStreamFromChars);
-    shape::StandIn fromString(kOFStreamFromString, static_cast<FromStringFn>(&cRZOFStream::Construct), &StandStreamFromString);
+    shape::StandIn fromChars(kOFStreamFromChars, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromChars), &StandStreamFromChars);
+    shape::StandIn fromString(kOFStreamFromString, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &StandStreamFromString);
     std::mt19937 rng(kFileOutput);
     Fakes f;
     for (int i = 0; i < 1500; ++i) {
@@ -587,9 +616,9 @@ DIFF_TEST(GZLogOutput_FileOutput, kFileOutput) // and kFileReopen (0xc9f763)
         script.writeOk = rng() % 4 != 0;
         void *record = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000 + rng() % 0x1000));
         const uint32_t seed = rng();
-        auto *a = reinterpret_cast<cLogFileOutputBackEnd *>(Build(Kind::File, seed, fields, path, f));
-        auto *b = reinterpret_cast<cLogFileOutputBackEnd *>(Build(Kind::File, seed, fields, path, f));
-        for (cLogFileOutputBackEnd *o : {a, b}) {
+        auto *a = static_cast<cGZLogFileOutputBackEnd *>(Build(Kind::File, seed, fields, path, f));
+        auto *b = static_cast<cGZLogFileOutputBackEnd *>(Build(Kind::File, seed, fields, path, f));
+        for (cGZLogFileOutputBackEnd *o : {a, b}) {
             o->mAppend = append;
             o->mDeferOpen = defer;
         }
@@ -597,15 +626,15 @@ DIFF_TEST(GZLogOutput_FileOutput, kFileOutput) // and kFileReopen (0xc9f763)
         if (viaReopen) reopen(a); else output(a, record);
         std::string logA = gLog, canonA = Canon(ctx, a);
         f.Reset(script);
-        if (viaReopen) b->Reopen(); else b->Output(record);
+        if (viaReopen) b->cGZLogFileOutputBackEnd::Reopen(); else b->cGZLogFileOutputBackEnd::Output(static_cast<cIGZLogRecord *>(record));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d (%s): calls differ\n  A: %s\n  B: %s", i, viaReopen ? "reopen" : "output", logA.c_str(), gLog.c_str());
         if (canonA != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, canonA.c_str(), Canon(ctx, b).c_str());
-        for (cLogFileOutputBackEnd *o : {a, b}) {
-            void *s = o->mDefault.mBase.mStream.mObject;
+        for (cGZLogFileOutputBackEnd *o : {a, b}) {
+            void *s = Held(o->mStream);
             if (s && s != &f.stream) ::operator delete(s);
-            o->mDefault.mBase.mStream.mObject = o->mDefault.mBase.mFilter = o->mDefault.mBase.mFormatter = nullptr;
-            o->DeletingDestructor(1);
+            ReleaseNone(o);
+            cGZLogFileOutputBackEndAdapters::DeletingDestructor(o, nullptr, 1);
         }
     }
 }
@@ -624,20 +653,20 @@ DIFF_TEST(GZLogOutput_CaptionOutput, kCaptionOutput)
         const std::string before = RandomText(rng, true);
         void *record = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000 + rng() % 0x1000));
         const uint32_t seed = rng();
-        auto *a = reinterpret_cast<cLogCaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, before, f));
-        auto *b = reinterpret_cast<cLogCaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, before, f));
+        auto *a = static_cast<cW32CaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, before, f));
+        auto *b = static_cast<cW32CaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, before, f));
         f.Reset(Script{});
         original(a, record);
         std::string logA = gLog, canonA = Canon(ctx, a);
         f.Reset(Script{});
-        b->Output(record);
+        b->cW32CaptionOutputBackEnd::Output(static_cast<cIGZLogRecord *>(record));
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
         if (canonA != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, canonA.c_str(), Canon(ctx, b).c_str());
         if (a->mLock.mBlock->lockCount != 0 || b->mLock.mBlock->lockCount != 0) ctx.Fail("case %d: lock left held", i);
-        for (cLogCaptionOutputBackEnd *o : {a, b}) {
-            o->mBase.mStream.mObject = o->mBase.mFilter = o->mBase.mFormatter = nullptr;
-            o->DeletingDestructor(1);
+        for (cW32CaptionOutputBackEnd *o : {a, b}) {
+            ReleaseNone(o);
+            cW32CaptionOutputBackEndAdapters::DeletingDestructor(o, nullptr, 1);
         }
     }
 }
@@ -659,22 +688,22 @@ DIFF_TEST(GZLogOutput_CaptionFlush, kCaptionFlush)
         script.handle = rng() % 4 ? 0x10000 + rng() % 0x1000 : 0;
         script.isWindow = rng() % 4 != 0;
         const uint32_t seed = rng();
-        auto *a = reinterpret_cast<cLogCaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, caption, f));
-        auto *b = reinterpret_cast<cLogCaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, caption, f));
+        auto *a = static_cast<cW32CaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, caption, f));
+        auto *b = static_cast<cW32CaptionOutputBackEnd *>(Build(Kind::Caption, seed, fields, caption, f));
         f.Reset(script);
         original(a);
         std::string logA = gLog, canonA = Canon(ctx, a);
         const int32_t windowRefsA = f.window.refs;
         f.Reset(script);
-        b->Flush();
+        b->cW32CaptionOutputBackEnd::Flush();
         ++ctx.cases;
         if (logA != gLog) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logA.c_str(), gLog.c_str());
         if (canonA != Canon(ctx, b)) ctx.Fail("case %d: objects differ\n  A: %s\n  B: %s", i, canonA.c_str(), Canon(ctx, b).c_str());
         if (windowRefsA != f.window.refs) ctx.Fail("case %d: window references %d/%d", i, windowRefsA, f.window.refs);
         if (a->mLock.mBlock->lockCount != 0 || b->mLock.mBlock->lockCount != 0) ctx.Fail("case %d: lock left held", i);
-        for (cLogCaptionOutputBackEnd *o : {a, b}) {
-            o->mBase.mStream.mObject = o->mBase.mFilter = o->mBase.mFormatter = nullptr;
-            o->DeletingDestructor(1);
+        for (cW32CaptionOutputBackEnd *o : {a, b}) {
+            ReleaseNone(o);
+            cW32CaptionOutputBackEndAdapters::DeletingDestructor(o, nullptr, 1);
         }
     }
 }
@@ -684,14 +713,14 @@ DIFF_TEST(GZLogOutput_CaptionFlush, kCaptionFlush)
 namespace {
 difftest::Context *gCtx = nullptr;
 enum class Made { Default, File } gMade;
-cLogOutputBackEnd *gLastOutput = nullptr;
+cOutputBackEnd *gLastOutput = nullptr;
 
 uint32_t __fastcall SlotAddOutput(Fake *self, void *, const char *name, void *output)
 {
-    gLastOutput = static_cast<cLogOutputBackEnd *>(output);
+    gLastOutput = static_cast<cOutputBackEnd *>(output);
     std::string canon = !output ? "null"
-                        : gMade == Made::File ? Canon(*gCtx, static_cast<cLogFileOutputBackEnd *>(output), false)
-                                              : Canon(*gCtx, static_cast<cLogOutputBackEnd *>(output));
+                        : gMade == Made::File ? Canon(*gCtx, static_cast<cGZLogFileOutputBackEnd *>(output), false)
+                                              : Canon(*gCtx, static_cast<cOutputBackEnd *>(output));
     Log("#%d.add('%s', %s)", self->id, name, canon.c_str());
     return gScript.addResult;
 }
@@ -702,8 +731,8 @@ DIFF_TEST(GZLogOutput_ServiceAddOutputs, kAddStreamOutput) // and kAddFileOutput
 {
     auto addStream = ctx.Original<uint32_t(__thiscall *)(void *, const char *, void *)>(kAddStreamOutput);
     auto addFile = ctx.Original<uint32_t(__thiscall *)(void *, const char *, const char *, uint8_t, uint8_t)>(kAddFileOutput);
-    shape::StandIn fromChars(kOFStreamFromChars, static_cast<FromCharsFn>(&cRZOFStream::Construct), &StandStreamFromChars);
-    shape::StandIn fromString(kOFStreamFromString, static_cast<FromStringFn>(&cRZOFStream::Construct), &StandStreamFromString);
+    shape::StandIn fromChars(kOFStreamFromChars, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromChars), &StandStreamFromChars);
+    shape::StandIn fromString(kOFStreamFromString, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &StandStreamFromString);
     gCtx = &ctx;
     std::mt19937 rng(kAddStreamOutput);
     Fakes f;
@@ -716,7 +745,7 @@ DIFF_TEST(GZLogOutput_ServiceAddOutputs, kAddStreamOutput) // and kAddFileOutput
         const uint8_t defer = static_cast<uint8_t>(rng() % 3);
         Script script;
         script.addResult = rng();
-        cLogOutputBackEnd *made[2];
+        cOutputBackEnd *made[2];
         uint32_t results[2];
         std::string logs[2];
         for (int side = 0; side < 2; ++side) {
@@ -725,23 +754,25 @@ DIFF_TEST(GZLogOutput_ServiceAddOutputs, kAddStreamOutput) // and kAddFileOutput
             if (file) {
                 // The slot logs the new back end's canon (the file one without the byte at +0x64, left as allocated).
                 results[side] = side == 0 ? addFile(&f.service, name.c_str(), path.c_str(), append, defer)
-                                          : ServiceAddFileOutput(&f.service, nullptr, name.c_str(), path.c_str(), append, defer);
+                                          : cServiceAdapters::AddFileOutput(reinterpret_cast<cIService *>(&f.service), nullptr, name.c_str(), path.c_str(), append, defer);
             } else {
-                results[side] = side == 0 ? addStream(&f.service, name.c_str(), stream) : ServiceAddStreamOutput(&f.service, nullptr, name.c_str(), stream);
+                results[side] = side == 0 ? addStream(&f.service, name.c_str(), stream) : cServiceAdapters::AddStreamOutput(reinterpret_cast<cIService *>(&f.service), nullptr, name.c_str(), static_cast<cIGZOStream *>(stream));
             }
             logs[side] = gLog;
             made[side] = gLastOutput;
         }
         ++ctx.cases;
-        if (results[0] != results[1]) ctx.Fail("case %d: returns %x/%x", i, results[0], results[1]);
+        // Narrowed to the low byte: the original passes slot 11's whole eax through, ours its bool (slot 11 answers a
+        // bool, and the callers, AppDebugger's log setup among them, read only al).
+        if (uint8_t(results[0]) != uint8_t(results[1])) ctx.Fail("case %d: returns %x/%x", i, results[0], results[1]);
         if (logs[0] != logs[1]) ctx.Fail("case %d: calls differ\n  A: %s\n  B: %s", i, logs[0].c_str(), logs[1].c_str());
-        for (cLogOutputBackEnd *o : made) {
+        for (cOutputBackEnd *o : made) {
             if (!o) continue;
-            void *s = o->mStream.mObject;
+            void *s = Held(o->mStream);
             if (s && s != &f.stream) ::operator delete(s);
-            o->mStream.mObject = nullptr;
-            if (file) reinterpret_cast<cLogFileOutputBackEnd *>(o)->DeletingDestructor(1);
-            else reinterpret_cast<cLogDefaultOutputBackEnd *>(o)->DeletingDestructor(1);
+            Place(o->mStream, nullptr);
+            if (file) cGZLogFileOutputBackEndAdapters::DeletingDestructor(static_cast<cGZLogFileOutputBackEnd *>(o), nullptr, 1);
+            else cDefaultOutputBackEndAdapters::DeletingDestructor(static_cast<cDefaultOutputBackEnd *>(o), nullptr, 1);
         }
     }
     gCtx = nullptr;

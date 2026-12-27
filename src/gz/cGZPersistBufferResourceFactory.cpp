@@ -1,9 +1,9 @@
 #include "gz/cGZPersistBufferResourceFactory.h"
 
 #include "game/game.h"
-#include "game/import.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
+#include "gz/cGZBufferResource.h"
 #include "gz/cGZPersistBufferResource.h"
 #include "gz/cGZPersistResource.h"
 #include "gz/cIGZBuffer.h"
@@ -15,7 +15,7 @@
 #include "ifaces/cIGZGraphicSystem.h"
 #include "ifaces/cIGZPersistBufferResource.h"
 #include "ifaces/cIGZPersistDBSerialRecord.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZString.h"
 
 #include <windows.h>
@@ -39,20 +39,19 @@ constexpr uint32_t kLockSetPixel = 0x8080; // the old kind's pixel-by-pixel fill
 constexpr uint32_t kKindRaw = 1;
 constexpr uint32_t kKindCompressed = 2;
 
-// The pixel codec (try/catch wrappers; a caught exception gives false and a zero size).
+// The pixel codec (0x9b6670 / 0x9b6860, ours in cGZBufferResource.cpp).
 bool Compress(const void *src, uint32_t size, void *dst, uint32_t *outSize)
 {
-    return OriginalFunction<bool(__stdcall *)(const void *, uint32_t, void *, uint32_t *), 0x9b6670>()(src, size, dst, outSize);
+    return CompressBuffer(src, size, dst, outSize);
 }
 bool Decompress(const void *src, uint32_t size, void *dst, uint32_t dstSize, uint32_t *outSize)
 {
-    return OriginalFunction<bool(__stdcall *)(const void *, uint32_t, void *, uint32_t, uint32_t *), 0x9b6860>()(
-        src, size, dst, dstSize, outSize);
+    return DecompressBuffer(src, size, dst, dstSize, outSize);
 }
-// 0x9cdec0: the buffer's pixels brought to its colour format after a raw fill.
+// 0x9cdec0: the buffer's pixels brought to its colour format after a raw fill (ours, cGZBufferResource.cpp).
 bool FinishPixels(cIGZBuffer *buffer, uint32_t format)
 {
-    return OriginalFunction<bool(__cdecl *)(cIGZBuffer *, uint32_t), 0x9cdec0>()(buffer, format);
+    return ConvertBufferColorFormat(buffer, format);
 }
 
 // Bytes and bits per pixel of a buffer colour format as ReadBuffer sizes them.
@@ -75,45 +74,24 @@ uint32_t BitsPerPixel(uint32_t format)
     }
 }
 
-uint32_t Word(const void *object, size_t offset)
-{
-    uint32_t value;
-    std::memcpy(&value, static_cast<const uint8_t *>(object) + offset, 4);
-    return value;
-}
-
-
-// A cRZString on the stack around a copy of the path, as NewBufferFromFile hands it to the BMP reader.
-struct PathString {
-    union {
-        cRZString s;
-    };
-    PathString(const char *text, uint32_t len)
-    {
-        new (&s.mString) std::string(text, len);
-        s.mVTable = GameAddress(cRZString::kVTable);
-        s.mRefCount = 0;
-    }
-    ~PathString() { s.mString.~basic_string(); }
-    PathString(const PathString &) = delete;
-    PathString &operator=(const PathString &) = delete;
-};
-
 using LoadImageFn = HANDLE(WINAPI *)(HINSTANCE, LPCSTR, UINT, int, int, UINT);
 using GetModuleHandleFn = HMODULE(WINAPI *)(LPCSTR);
 using GetObjectFn = int(WINAPI *)(HANDLE, int, LPVOID);
 using DeleteObjectFn = BOOL(WINAPI *)(HGDIOBJ);
-void DeleteGdiObject(HANDLE object) { ImportFunction<DeleteObjectFn, 0xd9a0a8>()(object); }
+void DeleteGdiObject(HANDLE object) { ImportSlot<DeleteObjectFn, &ts2_rva_d9a0a8>()(object); }
 
 } // namespace
 
 // ---- primary face ----
 
+// 0x9b3430, running the constructor 0x9b6560.
+cIGZPersistBufferResourceFactory *__cdecl cGZPersistBufferResourceFactory::Create() { return new cGZPersistBufferResourceFactory; }
+
 bool Self::QueryInterface(uint32_t riid, void **out)
 {
     if (riid == kIid) {
-        *out = &mFace; // null-safe in the original (`this` is never null here)
-        As<cIGZUnknown>(this)->AddRef();
+        *out = static_cast<cIGZPersistBufferResourceFactory *>(this);
+        AddRef();
         return true;
     }
     return cGZPersistResourceFactory::QueryInterface(riid, out);
@@ -130,46 +108,38 @@ bool Self::CreateInstanceByType(uint32_t type, uint32_t riid, void **out, uint32
     return resource->QueryInterface(riid, out);
 }
 
-Self *Self::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
-bool Self::Create(uint32_t type, uint32_t riid, void **out)
+bool Self::CreateResource(uint32_t type, uint32_t riid, void **out)
 {
     if (type != kResourceType) return false;
-    return As<cIGZPersistResourceFactory>(this)->CreateInstanceByType(kResourceType, riid, out, mFace.mFormat, 0);
+    return CreateInstanceByType(kResourceType, riid, out, mFormat, 0);
 }
 
 bool Self::ReadRecord(cIGZUnknown *resource, Record *record)
 {
-    if (As<cIGZPersistResource>(resource)->GetType() != kResourceType) return false;
-    auto *const bytes = reinterpret_cast<uint8_t *>(resource);
-    auto *const target = static_cast<cIGZBuffer *>(As<ifaces::cIGZPersistBufferResource>(bytes + 0x1c)->GetBuffer());
+    auto *const persistResource = static_cast<cGZPersistResource *>(resource);
+    if (persistResource->GetType() != kResourceType) return false;
+    auto *const imageResource = static_cast<cGZPersistBufferResource *>(persistResource);
+    cIGZBuffer *const target = static_cast<cIGZPersistBufferResource *>(imageResource)->GetBuffer();
     if (target == nullptr) return false;
 
     // A resource of the same colour type, on the stack, reads the file; its buffer is copied into the target's.
-    cGZPersistBufferResource temp(Word(bytes, 0x28), Word(bytes, 0x2c));
+    cGZPersistBufferResource temp(imageResource->mFormat, imageResource->mBits);
     temp.cGZPersistResource::AddRef();
     bool ok = false;
     if (temp.ReadBmpRecord(record, 0) || (record->SeekAbsolute(0) && temp.ReadTgaRecord(record, 0))) {
-        if (temp.mBuffer != nullptr) {
-            temp.mBuffer->AddRef();
-            if (cIGZBuffer *const source = temp.mBuffer) {
-                const cGZColorType color = source->GetNativeColorType();
-                const uint32_t height = source->GetHeight();
-                const uint32_t width = source->GetWidth();
-                if (target->Init(width, height, color.format, color.bits) && target->Lock(kLockCopy)) {
-                    const cGZRect *const to = target->GetBoundsPtr();
-                    const cGZRect *const from = source->GetBoundsPtr();
-                    target->Blt(source, from, to, nullptr);
-                    target->Unlock(kLockCopy);
-                }
-                ok = true; // whether or not the copy happened
-                source->Release();
+        if (cIGZBuffer *const source = temp.mBuffer) {
+            source->AddRef();
+            const cGZColorType color = source->GetNativeColorType();
+            const uint32_t height = source->GetHeight();
+            const uint32_t width = source->GetWidth();
+            if (target->Init(width, height, color.format, color.bits) && target->Lock(kLockCopy)) {
+                const cGZRect *const to = target->GetBoundsPtr();
+                const cGZRect *const from = source->GetBoundsPtr();
+                target->Blt(source, from, to, nullptr);
+                target->Unlock(kLockCopy);
             }
+            ok = true; // whether or not the copy happened
+            source->Release();
         }
     }
     target->Release();
@@ -178,7 +148,7 @@ bool Self::ReadRecord(cIGZUnknown *resource, Record *record)
 
 // ---- cIGZPersistBufferResourceFactory face ----
 
-bool Self::Face::NewBufferFromFile(cIGZString *path, void **out, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+bool Self::NewBufferFromFile(cIGZString *path, void **out, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
 {
     void *const memory = ::operator new(kResourceSize, std::nothrow);
     auto *const resource = memory ? ::new (memory) cGZPersistBufferResource(1, 0) : nullptr;
@@ -186,32 +156,33 @@ bool Self::Face::NewBufferFromFile(cIGZString *path, void **out, uint32_t a3, ui
     {
         const uint32_t len = path->Strlen();
         const char *const text = path->Data();
-        PathString name(text, len);
-        ok = resource->ReadBmpFile(name.s.AsInterface(),a3, a4, a5, a6); // ORIGINAL-BUG: a failed allocation is used anyway
+        cRZString name(text, len);
+        ok = resource->ReadBmpFile(name.AsInterface(), a3, a4, a5, a6); // ORIGINAL-BUG: a failed allocation is used anyway
     }
     if (!ok) return false; // ORIGINAL-BUG: the resource is never released (leaked, either way)
     return resource->QueryInterface(kBufferIid, out);
 }
 
-bool Self::Face::NewBufferFromBitmap(uint32_t id, cIGZBuffer **out, uint32_t, uint32_t format, uint32_t bits, uint32_t)
+bool Self::NewBufferFromBitmap(uint32_t id, cIGZBuffer **out, uint32_t, uint32_t format, uint32_t bits, uint32_t)
 {
-    HMODULE const module = ImportFunction<GetModuleHandleFn, 0xd9a114>()(nullptr);
-    HANDLE const bitmap = ImportFunction<LoadImageFn, 0xd9a4c4>()(module, MAKEINTRESOURCEA(id & 0xffff), IMAGE_BITMAP, 0, 0,
-                                                                    LR_CREATEDIBSECTION | LR_DEFAULTSIZE);
+    HMODULE const module = ImportSlot<GetModuleHandleFn, &ts2_rva_d9a114>()(nullptr);
+    HANDLE const bitmap = ImportSlot<LoadImageFn, &ts2_rva_d9a4c4>()(
+        module, MAKEINTRESOURCEA(id & 0xffff), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION | LR_DEFAULTSIZE);
     if (bitmap == nullptr) return false;
     DIBSECTION section;
-    if (ImportFunction<GetObjectFn, 0xd9a098>()(bitmap, sizeof(section), &section) == 0) {
+    if (ImportSlot<GetObjectFn, &ts2_rva_d9a098>()(bitmap, sizeof(section), &section) == 0) {
         DeleteGdiObject(bitmap);
         return true; // ORIGINAL-BUG: a bitmap it cannot describe counts as loaded (no buffer made)
     }
     const int32_t width = section.dsBm.bmWidth;
     const int32_t height = section.dsBm.bmHeight;
+    void *created = nullptr;
     if (section.dsBm.bmBitsPixel != 24 || bits != 16 ||
-        static_cast<uint8_t>(static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
-                                 ->GetClassObject(kBufferClsid, kBufferIid, reinterpret_cast<void **>(out))) == 0) {
+        static_cast<uint8_t>(GZCOM()->GetClassObject(kBufferClsid, kBufferIid, &created)) == 0) {
         DeleteGdiObject(bitmap);
         return false;
     }
+    *out = static_cast<cIGZBuffer *>(created);
     (*out)->AddRef(); // the caller gets two references
     if (!(*out)->Init(width, height, format, bits)) {
         (*out)->Release();
@@ -249,7 +220,7 @@ bool Self::Face::NewBufferFromBitmap(uint32_t id, cIGZBuffer **out, uint32_t, ui
     return true;
 }
 
-bool Self::Face::ReadBuffer(cIGZBuffer **out, Record *record, uint32_t)
+bool Self::ReadBuffer(cIGZBuffer **out, Record *record, uint32_t)
 {
     if (out == nullptr || record == nullptr) return false;
     uint32_t kind = 0, dataSize = 0, width = 0, height = 0, format = 0;
@@ -354,7 +325,7 @@ bool Self::Face::ReadBuffer(cIGZBuffer **out, Record *record, uint32_t)
     return false;
 }
 
-bool Self::Face::WriteBuffer(cIGZBuffer *buffer, Record *record, bool compress)
+bool Self::WriteBuffer(cIGZBuffer *buffer, Record *record, bool compress)
 {
     if (buffer == nullptr || record == nullptr || !buffer->Lock(kLockPixels)) return false;
     const uint32_t width = buffer->GetWidth();
@@ -399,8 +370,67 @@ bool Self::Face::WriteBuffer(cIGZBuffer *buffer, Record *record, bool compress)
     return ok;
 }
 
-void Self::Face::SetColorType(uint32_t format, uint32_t bits)
+void Self::SetColorType(uint32_t format, uint32_t bits)
 {
     mFormat = format;
     mBits = bits;
+}
+
+// ---- the RVA hooks' entry points ----
+
+using Adapters = cGZPersistBufferResourceFactoryAdapters;
+
+bool __fastcall Adapters::QueryInterface(Self *self, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistBufferResourceFactory::QueryInterface(riid, out);
+}
+
+bool __fastcall Adapters::CreateInstanceByType(Self *self, void *, uint32_t type, uint32_t riid, void **out, uint32_t format,
+                                               uint32_t a5)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistBufferResourceFactory::CreateInstanceByType(type, riid, out, format, a5);
+}
+
+Adapters::Self *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->cGZPersistBufferResourceFactory::~cGZPersistBufferResourceFactory();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}
+
+bool __fastcall Adapters::CreateResource(Self *self, void *, uint32_t type, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistBufferResourceFactory::CreateResource(type, riid, out);
+}
+
+bool __fastcall Adapters::ReadRecord(Self *self, void *, cIGZUnknown *resource, Record *record)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistBufferResourceFactory::ReadRecord(resource, record);
+}
+
+bool __fastcall Adapters::NewBufferFromFile(Face *face, void *, cIGZString *path, void **out, uint32_t a3, uint32_t a4,
+                                            uint32_t a5, uint32_t a6)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self &>(*face).Self::NewBufferFromFile(path, out, a3, a4, a5, a6);
+}
+
+bool __fastcall Adapters::NewBufferFromBitmap(Face *face, void *, uint32_t id, cIGZBuffer **out, uint32_t a3, uint32_t format,
+                                              uint32_t bits, uint32_t a6)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self &>(*face).Self::NewBufferFromBitmap(id, out, a3, format, bits, a6);
+}
+
+bool __fastcall Adapters::ReadBuffer(Face *face, void *, cIGZBuffer **out, Record *record, uint32_t a3)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self &>(*face).Self::ReadBuffer(out, record, a3);
+}
+
+bool __fastcall Adapters::WriteBuffer(Face *face, void *, cIGZBuffer *buffer, Record *record, bool compress)
+{
+    [[msvc::forceinline_calls]] return static_cast<Self &>(*face).Self::WriteBuffer(buffer, record, compress);
+}
+
+void __fastcall Adapters::SetColorType(Face *face, void *, uint32_t format, uint32_t bits)
+{
+    [[msvc::forceinline_calls]] static_cast<Self &>(*face).Self::SetColorType(format, bits);
 }

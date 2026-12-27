@@ -6,6 +6,9 @@
 
 namespace RefPack {
 
+// The stream's two-byte header: RefPack with a 3-byte decompressed size.
+constexpr uint32_t kMagic = 0x10FB;
+
 namespace {
 
 // Copies literals then a back-reference, byte by byte: references may overlap their own output,
@@ -101,6 +104,8 @@ int32_t __cdecl Encode(const uint8_t *src, int32_t length, uint8_t *dst, int32_t
 {
     constexpr int32_t kWindowMask = 0x1FFFF;
     constexpr uint32_t kMaxLength = 0x404;
+    // ORIGINAL-BUG: an access violation while encoding (unreadable source, caught by cRZFastCompression3's handler)
+    // leaks both tables, 768 KB (reproduced).
     auto *heads = static_cast<int32_t *>(std::malloc(0x10000 * sizeof(int32_t)));
     if (!heads) return 0;
     auto *links = static_cast<int32_t *>(std::malloc(0x20000 * sizeof(int32_t)));
@@ -150,7 +155,7 @@ int32_t __cdecl Encode(const uint8_t *src, int32_t length, uint8_t *dst, int32_t
             *out++ = static_cast<uint8_t>(((bestOffset >> 3) & 0xE0) + (bestLength << 2) - 0x0C + literals);
             *out++ = static_cast<uint8_t>(bestOffset);
         } else if (bestSize == 3) {
-            *out++ = static_cast<uint8_t>(bestLength + 0x7C);
+            *out++ = static_cast<uint8_t>(0x80 + (bestLength - 4));
             *out++ = static_cast<uint8_t>((literals << 6) + (bestOffset >> 8));
             *out++ = static_cast<uint8_t>(bestOffset);
         } else {
@@ -194,7 +199,7 @@ int32_t __cdecl Encode(const uint8_t *src, int32_t length, uint8_t *dst, int32_t
 int32_t __cdecl Compress(const uint8_t *src, int32_t length, uint8_t *dst, const int32_t *flags)
 {
     int32_t quick = *flags & 1;
-    WriteBigEndian(dst, 0x10FB, 2);
+    WriteBigEndian(dst, kMagic, 2);
     WriteBigEndian(dst + 2, static_cast<uint32_t>(length), 3);
     return Encode(src, length, dst + 5, 0x20000, quick) + 5;
 }
@@ -202,7 +207,7 @@ int32_t __cdecl Compress(const uint8_t *src, int32_t length, uint8_t *dst, const
 uint32_t __cdecl GetDecompressedSize(const uint8_t *src)
 {
     uint32_t magic = (src[0] << 8) | src[1];
-    const uint8_t *size = src + (magic == 0x10FB ? 2 : 5);
+    const uint8_t *size = src + (magic == kMagic ? 2 : 5);
     return (size[0] << 16) | (size[1] << 8) | size[2];
 }
 

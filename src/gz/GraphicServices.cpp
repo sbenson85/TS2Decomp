@@ -4,9 +4,12 @@
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cDeviceDX.h" // cIDeviceDX
+#include "gz/cDraw2D.h"   // cIDraw2DSystemService
+#include "gz/cIGZFrameWork.h"
 #include "ifaces/cIGraphicSystemDX.h"
 #include "ifaces/cIPixelFormatsManager.h"
 #include "rz/ServiceGetters.h"
+#include "rz/Singleton_20ddfb.h"
 
 namespace nGZGraphic4 {
 
@@ -16,16 +19,13 @@ using ifaces::cIGraphicSystemDX;
 using ifaces::cIPixelFormatsManager;
 
 constexpr uint32_t kGraphicSystemFirstId = 0x85522803, kGraphicSystemSecondId = 0xa55227bb;
-constexpr uint32_t kDraw2DServiceId = 0x89027355, kDraw2DServiceIid = 0x4c9282f2, kDraw2DSlot = 13;
 
 // The service's answer for the graphic system (a held reference; null when the service gave none).
 void *QueryGraphicSystem()
 {
     void *graphicSystem = nullptr;
-    if (void *const service = GetServiceObject()) {
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<Query, 5>(service, kGraphicSystemFirstId, kGraphicSystemSecondId, &graphicSystem);
-    }
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kGraphicSystemFirstId, kGraphicSystemSecondId, &graphicSystem);
     return graphicSystem;
 }
 
@@ -48,12 +48,10 @@ void *__cdecl GetDraw2DCached()
     void **const cache = &ts2_rva_10ca8fc;
     if (*cache == nullptr) {
         void *service = nullptr;
-        if (void *const framework = GetServiceObject()) {
-            using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-            VirtualCall<Query, 5>(framework, kDraw2DServiceId, kDraw2DServiceIid, &service);
-        }
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(cDraw2DSystemService::kServiceId, cIDraw2DSystemService::kIid, &service);
         // ORIGINAL-BUG: the answer is used unchecked, so a service that gave none crashes here.
-        *cache = VirtualCall<void *(__thiscall *)(void *), kDraw2DSlot>(service);
+        *cache = static_cast<cIDraw2DSystemService *>(service)->GetDraw2D();
         ReleaseHeldObject(service);
     }
     return *cache;
@@ -77,6 +75,32 @@ void *__cdecl GetCurrentDeviceEnum()
 {
     cIDeviceDX *const device = GetCurrentDeviceCached();
     return device ? device->GetDeviceEnumConst() : nullptr;
+}
+
+bool __cdecl SetCurrentDeviceFlag(uint32_t mask, uint32_t on)
+{
+    cIDeviceDX *const device = GetCurrentDeviceCached();
+    if (device == nullptr) return false;
+    const bool hadDevice = device->HasDeviceOrLost();
+    const cDeviceSettings settings = device->GetSettings();
+    const uint32_t flags = uint8_t(on) != 0 ? settings.mFlags | mask : settings.mFlags & ~mask;
+    const bool applied = device->SetFlags(flags);
+    if (!applied && !device->SetFlags(settings.mFlags) && hadDevice) device->OnDeviceLost();
+    return applied;
+}
+
+bool __cdecl SetAntialiasMode(uint32_t multisampleType, uint32_t multisampleQuality)
+{
+    cIDeviceDX *const device = GetCurrentDeviceCached();
+    if (device == nullptr || !device->IsDeviceReady()) return false;
+    const cDeviceSettings current = device->GetSettings();
+    if (current.mMultisampleType == multisampleType && current.mMultisampleQuality == multisampleQuality) return true;
+    cDeviceSettings wanted = current;
+    wanted.mMultisampleType = multisampleType;
+    wanted.mMultisampleQuality = multisampleQuality;
+    const bool applied = device->ApplySettings(&wanted);
+    if (!applied && !device->ApplySettings(&current)) device->OnDeviceLost();
+    return applied;
 }
 
 void *__cdecl GetPixelFormatForColorType(uint32_t colorType)

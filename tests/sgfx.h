@@ -73,6 +73,7 @@
 #include "sg/SGNodeTemplates.h"
 #include "sg/cGeometryBuilder.h"
 #include "sg/cShapeRefNode.h"
+#include "sg/cLightRefNode.h"
 #include "sg/cStandardLight.h"
 #include "sg/cViewerRefNode.h"
 
@@ -258,7 +259,9 @@ inline constexpr Slot kReaderSlots[] = {
     SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
     {0, Ret::Int, true, "GetUint32", ""}, // 10
     {0, Ret::Float, true, "GetFloat32", ""}, // 11
-    SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
+    SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
+    {2, Ret::Int, true, "GetVoid", "au"}, // 15 (data, size; lane 261129g: the texture recipe's level bytes)
+    SGFX_UNSETTLED, SGFX_UNSETTLED,
     SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
     {1, Ret::Int, true, "GetGZStr", "i"},        // 22
     SGFX_UNSETTLED, SGFX_UNSETTLED,
@@ -273,7 +276,9 @@ inline constexpr Slot kWriterSlots[] = {
     SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
     {1, Ret::Int, true, "SetUint32", "u"}, // 10
     {1, Ret::Int, true, "SetFloat32", "f"}, // 11
-    SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
+    SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
+    {2, Ret::Int, true, "SetVoid", "au"}, // 15 (data, size; lane 261129g: the texture recipe's level bytes)
+    SGFX_UNSETTLED, SGFX_UNSETTLED,
     SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED, SGFX_UNSETTLED,
     {1, Ret::Int, true, "WriteRZCharStr", "s"}, // 23
     SGFX_UNSETTLED, SGFX_UNSETTLED,
@@ -696,7 +701,7 @@ inline uint32_t ReaderTypeInfo(Fake &, const uint32_t *a)
     Fake *name = i < 4 ? &r.typeNames[i] : nullptr;
     if (name) ++name->refs;
     record->mName = reinterpret_cast<cIGZUnknown *>(name);
-    record->mWord4 = 0;
+    record->mTypeId = 0;
     record->mVersion = i < r.versionCount ? r.versions[i] : 0;
     return a[0];
 }
@@ -718,12 +723,13 @@ inline void Reader::Reset()
 // Notes a type-info record: its name's text (cIGZString slots 6 / 7), word 4 and version.
 inline void NoteTypeInfo(const char *label, const ::cPersistTypeInfo *info)
 {
+    difftest::NotCounted bookkeeping; // the test's noting, never the code's allocations
     drawfx::Call c;
     c.note = label;
     if (!info) {
         c.words.push_back(0);
     } else {
-        c.words = {1, info->mWord4, info->mVersion, info->mName != nullptr};
+        c.words = {1, info->mTypeId, info->mVersion, info->mName != nullptr};
         if (void *s = info->mName) {
             using DataFn = const char *(__thiscall *)(void *);
             using LenFn = uint32_t(__thiscall *)(void *);
@@ -932,7 +938,7 @@ inline constexpr Slot kTraversalSlots[] = {
     {0, Ret::Int, false, "", ""},   // 3
     {1, Ret::Int, true, "Visit", "i"}, // 4
     {1, Ret::Int, true, "VisitTransform", "i"}, // 5
-    {0, Ret::Int, false, "", ""}, // 6
+    {1, Ret::Int, true, "VisitObject", "i"}, // 6 (lane 261125h: the cIObjectV bounded level's Accept 0x267770, a tail jump)
     {1, Ret::Int, true, "VisitParticles", "i"}, // 7 (lane WQ: cTSParticlesRenderable's Accept)
     {1, Ret::Int, true, "VisitShapeRef", "i"}, // 8 (lane SN: the shape-reference node's Accept 0xa58950)
     {0, Ret::Int, false, "", ""}, // 9
@@ -957,6 +963,7 @@ inline void MakeTraversal(Fake &f, uint32_t id, uint32_t result)
     f.Returns(8, result + 6);
     f.Returns(10, result + 7);
     f.Returns(7, result + 8);
+    f.Returns(6, result + 9);
 }
 
 // ---- events through a real connection manager ----
@@ -1055,6 +1062,9 @@ public:
         else if (at.map == 0x10f63d0) // the viewer-reference nodes' (0xa68db0)
             stand_ = std::make_unique<shape::StandIn>(0xa68db0, &nGZSceneGraph::cViewerRefNodeBehaviorTraits::RegistryFor,
                                                       &pdfx::StandRegistry<0x10f63d0>);
+        else if (at.map == 0x10f6374) // the light-reference nodes' (0xa633d0, lane 261126ad)
+            stand_ = std::make_unique<shape::StandIn>(0xa633d0, &nGZSceneGraph::cLightRefNodeBehaviorTraits::RegistryFor,
+                                                      &pdfx::StandRegistry<0x10f6374>);
     }
     ~RegistryScope()
     {
@@ -1178,6 +1188,7 @@ void CheckSides(difftest::Context &ctx, const char *what, unsigned seeds, Build 
 // A string (or null) as a note.
 inline void NoteText(const char *label, const char *text)
 {
+    difftest::NotCounted bookkeeping;
     drawfx::Call c;
     c.note = label;
     c.words.push_back(text != nullptr);

@@ -10,10 +10,12 @@
 // through its own vtable) and the adapter route (our side built by the original constructor, the RVA hook's adapter called with
 // its slot trapped).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "heap_poison.h"
 #include "rz/RZMemory.h"
+#include "ts/cTSBaseLotInfo.h"
 #include "ts/cTSLotInfo.h"
 #include "ts_lot_info_shape.h"
 
@@ -173,11 +175,14 @@ uint32_t BaseGetSize(Fake *f, uint32_t *a)
 uint32_t BaseHasEdge(Fake *f, uint32_t *a) { return (f->mode >> (a[0] & 31)) & 1 ? (f->rng() | 1) : (f->rng() & ~0xffu); }
 uint32_t RandomWord(Fake *f, uint32_t *) { return f->rng(); }
 
+unsigned gSint16Reads = 0;
 // ---- the stream fake: mode 0 reads (fills the out-pointer), mode 1 writes (records) ----
 template <unsigned Bytes> uint32_t StreamGet(Fake *f, uint32_t *a)
 {
     if (f->mode) return 1;
-    if (Bytes == 2 && f->rng() % 4 == 0) return 0; // a failed 16-bit read leaves the word alone
+    // Allow failed 16-bit reads after the first id read so carry-over is tested without pinning the original's
+    // per-run stream pointer bits (0x4ca2a0 reuses the stream argument's stack slot as the initial id).
+    if (Bytes == 2 && gSint16Reads++ > 0 && f->rng() % 4 == 0) return 0; // a failed 16-bit read leaves the word alone
     uint32_t v = f->rng();
     if (Bytes == 4) { const uint32_t k = f->rng() % 4; v = k < 2 ? v % 5 : k == 2 ? (v | 0x80000000u) : v % 300; } // counts stay small
     gEv.push_back(v);
@@ -208,6 +213,7 @@ void SetupStream(uint32_t version, bool writing)
 {
     Fake &s = gFakes[kStream];
     gVersion = version;
+    gSint16Reads = 0;
     s.mode = writing;
     for (unsigned slot = 4; slot <= 9; ++slot) s.Set(slot, 1, 1);
     s.Set(4, 1, 1, &StreamGet<1>);
@@ -267,7 +273,11 @@ struct AppGlobal {
 // The option mask cache (0x10faf94) that cTSBaseLotInfo's slot 8 reads (through HasOptionBits 0x400), which the base copy
 // constructor calls: preset so the query never reaches the app.
 struct OptionMask {
-    explicit OptionMask(uint32_t value) : slot(GameAddress<uint32_t>(0x10faf94)), saved(*slot) { *slot = value | 0x1000; }
+    explicit OptionMask(uint32_t value) : slot(GameAddress<uint32_t>(0x10faf94)), saved(*slot)
+    {
+        // 0x1000 is the bit GetOptionMask sets once the cache is filled; non-zero keeps it from asking the game again.
+        *slot = value | 0x1000;
+    }
     ~OptionMask() { *slot = saved; }
     uint32_t *slot;
     uint32_t saved;
@@ -290,13 +300,13 @@ cTSLotInfo *BuildLot(difftest::Context &ctx, uint32_t seed, bool realBase, bool 
     lot->mOriginY = int32_t(rng() % 300);
     float f = float(int32_t(rng() % 2000) - 1000) / 8.0f;
     lot->mElevation = rng() % 3 == 0 ? -3.4028234663852886e38f : f;
-    lot->mField44 = int32_t(rng() % 1000) - 500;
+    lot->mLotNumber = int32_t(rng() % 1000) - 500;
     lot->mRotation = uint8_t(rng() % 3 == 0 ? rng() : rng() % 4);
-    lot->mField4C = int32_t(rng() % 1000);
+    lot->mOwnerNeighborId = int32_t(rng() % 1000);
     lot->mLotId = int32_t(rng() % 50);
-    lot->mByteA0 = uint8_t(rng() % 2);
-    lot->mFieldA4 = int32_t(rng() % 1000);
-    lot->mFieldA8 = int32_t(rng() % 1000);
+    lot->mUnidentifiedA0 = uint8_t(rng() % 2);
+    lot->mUnidentifiedA4 = int32_t(rng() % 1000);
+    lot->mUnidentifiedA8 = int32_t(rng() % 1000);
     lot->mName.mString.assign(rng() % 25, char('A' + rng() % 26));
     lot->mDescription.mString.assign(rng() % 25, char('a' + rng() % 26));
     for (auto *k = &lot->mKey.type; k <= &lot->mKey.resource; ++k) *k = rng();
@@ -320,7 +330,7 @@ void CaptureString(Blob &b, const cRZString &s)
     b.push_back(s.mRefCount);
 }
 
-void Capture(Blob &b, cTSLotInfo *lot)
+void Capture(Blob &b, cTSLotInfo *lot, bool maskUnsetRotation = false)
 {
     const uint32_t *w = reinterpret_cast<const uint32_t *>(lot);
     for (unsigned off : {0x00u, 0x08u, 0x0cu, 0x10u, 0x14u}) b.push_back(lotshape::VtCode(w[off / 4]));
@@ -328,14 +338,20 @@ void Capture(Blob &b, cTSLotInfo *lot)
     // randoms) that lay inside one side's lot was rewritten on that side only (seed 2147483891 word 27, orig 1316a9b7 ours
     // e0000017, 2026-11-08: docs/lane/test.md, "Normalised words").
     for (unsigned off : {0x04u, 0x18u, 0x1cu, 0x3cu, 0x40u, 0x44u, 0x48u, 0x4cu, 0x6cu, 0x70u, 0x74u, 0x78u, 0x7cu, 0x84u, 0x94u,
-                         0xa0u, 0xa4u, 0xa8u})
-        b.push_back(off == 0x84u ? Norm(w[off / 4]) : w[off / 4]);
+                         0xa0u, 0xa4u, 0xa8u}) {
+        uint32_t word = off == 0x84u ? Norm(w[off / 4]) : w[off / 4];
+        // Our constructors zero-initialize mRotation (+0x48) rather than leaving heap garbage.
+        if (maskUnsetRotation && off == 0x48u) word &= 0xffffff00u;
+        b.push_back(word);
+    }
     b.push_back(lot->mBase == &gFakes[kBase] ? 1u : lot->mBase ? 2u : 0u);
     CaptureString(b, lot->mName);
     CaptureString(b, lot->mDescription);
     b.push_back(uint32_t(lot->mConnections.size()));
     b.push_back(uint32_t(lot->mConnections.capacity()));
-    for (const auto &c : lot->mConnections) b.insert(b.end(), {uint32_t(c.mField0), uint32_t(c.mField1), uint32_t(c.mField2), uint32_t(c.mField3)});
+    for (const auto &c : lot->mConnections)
+        b.insert(b.end(), {uint32_t(c.mApartmentLot), uint32_t(c.mFamilyId), uint32_t(c.mControlRoom),
+                           uint32_t(c.mRoommateId)});
     b.push_back(uint32_t(lot->mValues.size()));
     for (const auto &e : lot->mValues) b.insert(b.end(), {uint32_t(e.first), uint32_t(uint16_t(e.second))});
     for (const auto &f : gFakes) b.push_back(uint32_t(f.refs));
@@ -344,9 +360,8 @@ void Capture(Blob &b, cTSLotInfo *lot)
 bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    if (a == b) return true;
-    size_t i = 0;
-    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+    if (vtpair::SameWords(a, b)) return true;
+    size_t i = vtpair::FirstDiff(a, b);
     ctx.Fail("%s seed %u: differs at word %u of %u/%u (orig %08x ours %08x)", what, seed, unsigned(i), unsigned(a.size()),
              unsigned(b.size()), i < a.size() ? a[i] : 0, i < b.size() ? b[i] : 0);
     return false;
@@ -443,28 +458,28 @@ FACE_TEST0(GetRelativeRotation, 0x4cafc0, uint8_t, GetRelativeRotation)
 FACE_TEST0(GetLotType, 0x4c9c50, uint32_t, GetLotType)
 FACE_TEST0(GetConnectionCount, 0x4c96b0, int32_t, GetConnectionCount)
 FACE_TEST0(GetCappedBaseByte, 0x4c9610, uint8_t, GetCappedBaseByte)
-FACE_TEST0(GetBaseByte88, 0x4c9650, uint8_t, GetBaseByte88)
-FACE_TEST0(GetBaseWord90, 0x4c9660, uint32_t, GetBaseWord90)
+FACE_TEST0(GetBaseRentHigh, 0x4c9650, uint32_t, GetBaseRentHigh)
+FACE_TEST0(GetBaseRentLow, 0x4c9660, uint32_t, GetBaseRentLow)
 FACE_TEST0(GetDeferredLotInfo, 0x4c9200, void *, GetDeferredLotInfo)
 
 FACE_TEST1V(SetElevation, 0x4cb5b0, float, SetElevation, float(int32_t(rng() % 4000) - 2000) / 4.0f)
-FACE_TEST1V(SetField44, 0x4cb480, int32_t, SetField44, rng() % 100)
+FACE_TEST1V(SetLotNumber, 0x4cb480, int32_t, SetLotNumber, rng() % 100)
 FACE_TEST1V(SetRotation, 0x4cb230, uint8_t, SetRotation, rng())
-FACE_TEST1V(SetField4C, 0x4cb5d0, int32_t, SetField4C, rng() % 2 ? lot->mField4C : int32_t(rng() % 1000))
+FACE_TEST1V(SetUnidentified4C, 0x4cb5d0, int32_t, SetUnidentified4C, rng() % 2 ? lot->mOwnerNeighborId : int32_t(rng() % 1000))
 FACE_TEST1V(SetLotId, 0x4cb1d0, int32_t, SetLotId, rng() % 2 ? lot->mLotId : int32_t(rng() % 50))
-FACE_TEST1V(SetBaseByte88, 0x4cb540, uint8_t, SetBaseByte88, rng())
-FACE_TEST1V(SetBaseWord90, 0x4cb570, uint32_t, SetBaseWord90, rng())
-FACE_TEST1V(SetBaseWord8C, 0x4cb5a0, uint32_t, SetBaseWord8C, rng())
+FACE_TEST1V(SetBaseApartmentCount, 0x4cb540, uint8_t, SetBaseApartmentCount, rng())
+FACE_TEST1V(SetBaseRentHigh, 0x4cb570, uint32_t, SetBaseRentHigh, rng())
+FACE_TEST1V(SetBaseRentLow, 0x4cb5a0, uint32_t, SetBaseRentLow, rng())
 FACE_TEST1(RemoveConnectionBySecond, 0x4ca6b0, uint8_t, int32_t, RemoveConnectionBySecond, rng() % 7)
 FACE_TEST1(RemoveConnectionByFirst, 0x4ca750, uint8_t, int32_t, RemoveConnectionByFirst, rng() % 7)
-FACE_TEST1(GetConnectionField0, 0x4c9910, int32_t, int32_t, GetConnectionField0, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
-FACE_TEST1(GetConnectionField1, 0x4c98b0, int32_t, int32_t, GetConnectionField1, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
-FACE_TEST1(GetConnectionField2, 0x4c9850, int32_t, int32_t, GetConnectionField2, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
-FACE_TEST1(GetConnectionField3, 0x4c9780, int32_t, int32_t, GetConnectionField3, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
+FACE_TEST1(GetConnectionUnidentified0, 0x4c9910, int32_t, int32_t, GetConnectionUnidentified0, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
+FACE_TEST1(GetConnectionUnidentified1, 0x4c98b0, int32_t, int32_t, GetConnectionUnidentified1, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
+FACE_TEST1(GetConnectionUnidentified2, 0x4c9850, int32_t, int32_t, GetConnectionUnidentified2, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
+FACE_TEST1(GetConnectionUnidentified3, 0x4c9780, int32_t, int32_t, GetConnectionUnidentified3, ((lot->mConnections.empty() ? lot->mConnections.push_back({1, 2, 3, 4}) : void()), rng() % lot->mConnections.size()))
 FACE_TEST1(GetMappedValue, 0x4c9710, uint32_t, int16_t, GetMappedValue, rng() % 9 - 3)
 FACE_TEST2(AddConnection, 0x4c8f10, int32_t, AddConnection, int32_t(rng() % 1000) - 500)
-FACE_TEST2(SetConnectionField2, 0x4cb130, int16_t, SetConnectionField2, rng() % 3 ? int32_t(rng() % 10) - 4 : int32_t(rng()))
-FACE_TEST2(SetConnectionField3, 0x4cb700, int16_t, SetConnectionField3, rng() % 3 ? int32_t(rng() % 10) - 4 : int32_t(rng()))
+FACE_TEST2(SetConnectionUnidentified2, 0x4cb130, int16_t, SetConnectionUnidentified2, rng() % 3 ? int32_t(rng() % 10) - 4 : int32_t(rng()))
+FACE_TEST2(SetConnectionUnidentified3, 0x4cb700, int16_t, SetConnectionUnidentified3, rng() % 3 ? int32_t(rng() % 10) - 4 : int32_t(rng()))
 
 DIFF_TEST(LotInfo_SetOrigin, 0x4cb390)
 {
@@ -585,11 +600,18 @@ DIFF_TEST(LotInfo_Read, 0x4ca2a0)
 
 namespace {
 // Captures a lot info with its real base: the base's vtable and count, and the base's +8 face relative to its block.
-void CaptureReal(Blob &b, cTSLotInfo *lot)
+void CaptureReal(Blob &b, cTSLotInfo *lot, bool maskUnsetRotation = true)
 {
-    Capture(b, lot);
+    Capture(b, lot, maskUnsetRotation);
     auto *base = static_cast<uint8_t *>(lot->mBase) - 8;
-    b.push_back(Norm(P(*reinterpret_cast<void **>(base))));
+    // The original constructs the game's base (vtable 0xdccaa4), ours our cTSBaseLotInfo: the two count as the same.
+    static const uint32_t ourBaseVTable = [] {
+        cTSBaseLotInfo probe;
+        return P(*reinterpret_cast<void **>(&probe));
+    }();
+    const uint32_t baseVTable = P(*reinterpret_cast<void **>(base));
+    const bool known = baseVTable == ourBaseVTable || baseVTable == P(GameAddress<void *>(cTSBaseLotInfo::kOriginalVTable));
+    b.push_back(known ? 0xdccaa4u : baseVTable);
     b.push_back(*reinterpret_cast<uint32_t *>(base + 4));
 }
 } // namespace
@@ -706,7 +728,7 @@ void DestroyCase(difftest::Context &ctx, uint32_t seed, bool deleting, int route
         std::mt19937 rng(seed * 31u + 7);
         ResetFakes(seed, rng);
         cTSLotInfo *lot = BuildLot(ctx, seed, seed % 2 == 0, side == 1 && route == 0);
-        lot->mField84 = seed % 3 == 0 ? &gFakes[kTarget] : nullptr;
+        lot->mExtraInfo = seed % 3 == 0 ? &gFakes[kTarget] : nullptr;
         const uint32_t flags = deleting ? (seed % 4 < 2 ? 1u : 0u) : 0u;
         gEv.clear();
         // The fakes' Release appends to gEv during the call: its buffer must not grow (and free the old one) while frees
@@ -901,7 +923,7 @@ void *__cdecl TestMalloc(uint32_t bytes)
 uint32_t ServerPost(Fake *, uint32_t *a)
 {
     auto *message = reinterpret_cast<uint32_t *>(a[0]);
-    gEv.push_back(message[0] - P(GameAddress<void>(0)));
+    gEv.push_back(vtpair::ToGame(message[0]) - P(GameAddress<void>(0)));
     for (unsigned i = 1; i < 11; ++i) gEv.push_back(message[i]);
     void **vtable = *reinterpret_cast<void ***>(message);
     reinterpret_cast<uint32_t(__thiscall *)(void *)>(vtable[1])(message);

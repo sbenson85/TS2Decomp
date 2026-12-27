@@ -1,81 +1,75 @@
 // nTSSG::cFloorColorGrid, rows LD2a (lane 261109i: the grid's storage and its leaves), LD2b (lane 261109l: the light
 // cells), LD2c (lane 261109q: the step and the rebuild's leaves) and LD2g (lane 261110b: the rebuild). See the header.
 //
-// Still the original's, called through OriginalFunction: the stopwatch's Restart 0x1c95ec, the placement service
-// 0x20e0b2 (the world DB) and the wall answer 0x7defd0.
+// The world DB comes from the placement service 0x20e0b2 (GetWorldDB); the wall answer 0x7defd0 is
+// worldstructure::FirstWallSideObjectAtSide (lane 261209p).
 #include "sg/cFloorColorGrid.h"
 
 #include "game/original.h"
-#include "rz/StopwatchMore.h"
+#include "game/owned.h"
 #include "sg/cImageData.h"
 #include "sg/cLightMapManager.h" // cILightMapManager, FloorUse, LightMapStopwatch
 #include "world/WorldCatalog.h"
 #include "world/WorldHeights.h"
 #include "world/WorldIterators.h"
+#include "world/WorldStructureQueries.h"
 #include "world/WorldTileMath.h"
 #include "world/WorldTileRects.h"
 #include "world/cWorldDB.h"
 #include "game/vtable.h"
+#include "rz/StaticGetters.h"
 
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <new>
+#include "ifaces/cIPartitionManager.h"
+#include "world/cPartitionManager.h"
 
-TS2_OWNED_STATIC(const OwnedVTable, dbeb74); // nTSSG::cFloorColorGrid (slot 0: the deleting destructor 0x3c4870)
+// The constructor's and the copy constructor's code for the hooks on 0x4056d0 and 0x3c42c0 (cFloorColorGrid.h).
+#pragma comment(linker, "/alternatename:_AN_cFloorColorGrid_Constructor=??0cFloorColorGrid@nTSSG@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_AN_cFloorColorGrid_CopyConstructor=??0cFloorColorGrid@nTSSG@@QAE@ABV01@@Z")
 TS2_OWNED_STATIC(const float, 10da6fc)[3]; // GetColor's colour off the lit floor (.bss, zero; only read)
 
 namespace nTSSG {
 
-FloorColorSample::FloorColorSample() : mColor{}, mOther{}, m18(0xff), m19(0), m1a(1), mLit(0), m1c(0), m1e(0) {}
+FloorColorSample::FloorColorSample() : mColor{}, mOther{}, mLinkDirs(0xff), mPartnerSecond(0), mOutside(1), mLit(0), mChanged(0), mTag(0) {}
 
-FloorColorLink::FloorColorLink() : m0(0), m4(0), mCells{} {}
+FloorColorLink::FloorColorLink() : m0(0), mWallSides(0), mCells{} {}
 
 cFloorColorGrid::cFloorColorGrid()
-    : mVTable(&ts2_rva_dbeb74), m04(std::bit_cast<float>(0x3f7f7ceeu)), m0c(std::bit_cast<float>(0x3f4ed917u)),
+    : m04(std::bit_cast<float>(0x3f7f7ceeu)), mUnidentified0c(std::bit_cast<float>(0x3f4ed917u)),
       mThreshold(std::bit_cast<float>(0x3e0c49bau))
 {
 }
 
 cFloorColorGrid::cFloorColorGrid(const cFloorColorGrid &other)
-    : mVTable(&ts2_rva_dbeb74), m04(other.m04), m08(other.m08), m0c(other.m0c), mInsideAmbient(other.mInsideAmbient),
-      mOutsideAmbient(other.mOutsideAmbient), m18{other.m18[0], other.m18[1], other.m18[2]},
+    : m04(other.m04), mUnidentified08(other.mUnidentified08), mUnidentified0c(other.mUnidentified0c), mInsideAmbient(other.mInsideAmbient),
+      mOutsideAmbient(other.mOutsideAmbient), mUnidentified18{other.mUnidentified18[0], other.mUnidentified18[1], other.mUnidentified18[2]},
       mInsideAmbientColor{other.mInsideAmbientColor[0], other.mInsideAmbientColor[1], other.mInsideAmbientColor[2]},
       mOutsideAmbientColor{other.mOutsideAmbientColor[0], other.mOutsideAmbientColor[1], other.mOutsideAmbientColor[2]},
-      mThreshold(other.mThreshold), m40(other.m40), mLevel(other.mLevel), mWidth(other.mWidth), mHeight(other.mHeight),
-      mCells(other.mCells), mLinks(other.mLinks), m68(other.m68), mLights(other.mLights), mLevels(other.mLevels),
+      mThreshold(other.mThreshold), mTakesOutside(other.mTakesOutside), mLevel(other.mLevel), mWidth(other.mWidth), mHeight(other.mHeight),
+      mCells(other.mCells), mLinks(other.mLinks), mUnidentified68(other.mUnidentified68), mLights(other.mLights), mLevels(other.mLevels),
       mSteps(other.mSteps)
 {
 }
 
-__declspec(noinline) cFloorColorGrid::~cFloorColorGrid()
+// Kept out of line, as the original's 0x4058e0 is: the members go in reverse order.
+__declspec(noinline) cFloorColorGrid::~cFloorColorGrid() {}
+
+// 0x4058e0.
+void __fastcall cFloorColorGridAdapters::Destroy(cFloorColorGrid *self, void *)
 {
-    // The vtable is stored again (the original's destructor does), then the members go in reverse order.
-    *static_cast<const OwnedVTable *volatile *>(static_cast<void *>(&mVTable)) = &ts2_rva_dbeb74;
+    self->cFloorColorGrid::~cFloorColorGrid();
 }
 
-// The scalar deleting destructor: the destructor (kept out of line, as the original calls it), then the block.
-cFloorColorGrid *cFloorColorGrid::DeletingDestructor(uint32_t flags)
+// 0x3c4870: the destructor, then the flag 1 frees the block.
+cFloorColorGrid *__fastcall cFloorColorGridAdapters::DeletingDestructor(cFloorColorGrid *self, void *, uint32_t flags)
 {
-    this->~cFloorColorGrid();
-    if (flags & 1) ::operator delete(this, sizeof(cFloorColorGrid));
-    return this;
-}
-
-__declspec(noinline) cFloorColorGrid *__fastcall cFloorColorGrid::Construct(void *memory, void *)
-{
-    return new (memory) cFloorColorGrid;
-}
-
-__declspec(noinline) cFloorColorGrid *__fastcall cFloorColorGrid::CopyConstruct(void *memory, void *,
-                                                                                const cFloorColorGrid *other)
-{
-    return new (memory) cFloorColorGrid(*other);
-}
-
-__declspec(noinline) void __fastcall cFloorColorGrid::Destroy(cFloorColorGrid *self, void *)
-{
-    self->~cFloorColorGrid();
+    self->cFloorColorGrid::~cFloorColorGrid();
+    if (flags & 1) ::operator delete(self, sizeof(cFloorColorGrid));
+    return self;
 }
 
 __declspec(noinline) void cFloorColorGrid::SetSize(int32_t level, uint32_t width, uint32_t height)
@@ -369,10 +363,10 @@ __declspec(noinline) FloorColorSample *cFloorColorGrid::NeighbourSample(int32_t 
     const FloorColorSample &self =
         cells[static_cast<uint32_t>(x) + static_cast<uint32_t>(y) * stride].mSamples[first ? 0 : 1];
     const uint8_t bit = static_cast<uint8_t>(1u << (dir & 31));
-    if (!(self.m18 & bit)) return nullptr;
+    if (!(self.mLinkDirs & bit)) return nullptr;
     FloorColorCell &next = cells[static_cast<uint32_t>(kDirX[dir]) +
                                  static_cast<uint32_t>(kDirY[dir] + y) * stride + static_cast<uint32_t>(x)];
-    return (self.m19 & bit) ? &next.mSamples[1] : &next.mSamples[0];
+    return (self.mPartnerSecond & bit) ? &next.mSamples[1] : &next.mSamples[0];
 }
 
 namespace {
@@ -396,7 +390,7 @@ void SubColor(FloorColorVec *entry, const float *minus)
 // A lit neighbour's colour as an entry: less the outside ambient when the grid subtracts it and the sample is outside.
 void NeighbourColor(FloorColorVec *out, const FloorColorSample &sample, bool subtract, const float *outside)
 {
-    if (subtract && sample.m1a)
+    if (subtract && sample.mOutside)
         SubColor(out, sample.mColor, outside);
     else
         CopyColor(out, sample.mColor);
@@ -443,15 +437,15 @@ __declspec(noinline) void cFloorColorGrid::PrepareLight(int32_t x, int32_t y, Fl
             if (sample.mLit)
                 CopyColor(entry, sample.mColor);
             else
-                CopyColor(entry, sample.m1a ? outside : inside);
+                CopyColor(entry, sample.mOutside ? outside : inside);
         }
-        if (m40) {
+        if (mTakesOutside) {
             for (uint32_t j = 0; j < 4; ++j)
-                if (corners[j]->mSamples[h].m1a) SubColor(&half.mCurrent[kCentre[j]], outside);
+                if (corners[j]->mSamples[h].mOutside) SubColor(&half.mCurrent[kCentre[j]], outside);
         }
     }
 
-    const bool subtract = m40 != 0;
+    const bool subtract = mTakesOutside != 0;
     for (uint32_t i = 0; i < 4; ++i) {
         for (uint32_t j = 0; j < 4; ++j) {
             if ((i == 1 || i == 2) && (j == 1 || j == 2)) continue;
@@ -492,12 +486,10 @@ __declspec(noinline) void cFloorColorGrid::PrepareLight(int32_t x, int32_t y, Fl
             }
         }
     }
-    cell->m308 = kind != 0;
+    cell->mSplit = kind != 0;
 }
 
 namespace {
-
-void Restart(cRZStopwatch *watch) { OriginalFunction<void(__thiscall *)(cRZStopwatch *), 0x1c95ec>()(watch); }
 
 bool HalfChanged(const FloorLightHalf &half)
 {
@@ -547,26 +539,26 @@ template <bool kActiveOnly> void ShadeCells(cFloorColorGrid *grid, cILightMapMan
 __declspec(noinline) void cFloorColorGrid::ShadeLights(cILightMapManager *lights, float scale)
 {
     LightMapStopwatch watch;
-    Restart(&watch.value);
+    watch.value.Restart();
     for (uint32_t i = 0; i < mLights.size(); ++i) {
         FloorLightCell *const cell = &mLights[i];
         PrepareLight(cell->mX, cell->mY, cell);
     }
-    Restart(&watch.value);
+    watch.value.Restart();
     ShadeCells<false>(this, lights, scale);
 }
 
 __declspec(noinline) void cFloorColorGrid::ShadeChangedLights(cILightMapManager *lights, float scale)
 {
     LightMapStopwatch watch;
-    Restart(&watch.value);
+    watch.value.Restart();
     for (uint32_t i = 0; i < mLights.size(); ++i) {
         FloorLightCell *cell = &mLights[i];
         PrepareLight(cell->mX, cell->mY, cell);
         cell = &mLights[i];
         cell->mActive = HalfChanged(cell->mHalves[0]) || HalfChanged(cell->mHalves[1]);
     }
-    Restart(&watch.value);
+    watch.value.Restart();
     ShadeCells<true>(this, lights, scale);
 }
 
@@ -580,12 +572,12 @@ __declspec(noinline) FloorKey *FloorBlob::Key(FloorKey *out) const
 
 namespace {
 
-// The sample blended toward its ambient colour (outside or inside by its m1a) by `weight`.
+// The sample blended toward its ambient colour (outside or inside by its mOutside) by `weight`.
 void Blend(FloorColorSample &sample, float weight, const cFloorColorGrid &grid)
 {
     float ambient[3];
     for (int k = 0; k < 3; ++k)
-        ambient[k] = sample.m1a ? Mul(grid.mOutsideAmbientColor[k], grid.mOutsideAmbient)
+        ambient[k] = sample.mOutside ? Mul(grid.mOutsideAmbientColor[k], grid.mOutsideAmbient)
                                 : Mul(grid.mInsideAmbientColor[k], grid.mInsideAmbient);
     const float keep = 1.0f - weight;
     for (int k = 0; k < 3; ++k) sample.mColor[k] = Add(Mul(weight, ambient[k]), Mul(sample.mColor[k], keep));
@@ -641,7 +633,7 @@ __declspec(noinline) void cFloorColorGrid::TakeBlobs(const std::vector<FloorBlob
                 }
             }
             // ORIGINAL-BUG: the original walks each of the first seven cells four steps along a direction table,
-            // meaning to stop the falloff at walls (the m18 bits), but every step looks at the same cell and the flag
+            // meaning to stop the falloff at walls (the mLinkDirs bits), but every step looks at the same cell and the flag
             // it sets is never read. What survives: those seven cells are skipped when unlit; the last nine are
             // blended lit or not.
             for (uint32_t s = 0; s < 7; ++s)
@@ -659,7 +651,7 @@ namespace {
 
 nTSWorld::cIWorldDB *World()
 {
-    return static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()());
+    return static_cast<nTSWorld::cIWorldDB *>(GetWorldDB());
 }
 
 // A direction's bit as the original's shifts make it: the count taken mod 32 (shl, bts and btr on a register), then
@@ -716,7 +708,7 @@ bool FloorAt(nTSWorld::cIWorldDB *world, const float *position)
                                    static_cast<int8_t>(quadrant.quadrant), true);
 }
 
-// The light's colour times the share into a sample it lights, each channel only raised; m1c set when one was.
+// The light's colour times the share into a sample it lights, each channel only raised; mChanged set when one was.
 bool Raise(FloorColorSample &sample, const FloorLight &light, float share)
 {
     if (!LightsSample(sample, light.mLevelId)) return false;
@@ -728,7 +720,7 @@ bool Raise(FloorColorSample &sample, const FloorLight &light, float share)
             changed = true;
         }
     }
-    if (changed) sample.m1c = 1;
+    if (changed) sample.mChanged = 1;
     return changed;
 }
 
@@ -742,17 +734,17 @@ FloorColorCell &Toward(cFloorColorGrid &grid, int32_t x, int32_t y, uint32_t dir
 }
 
 // One side of a corner: true unless the sample links along `side` to a lit partner that links on around the corner
-// (`around`) to the sample's corner partner's other choice (e: the sample's m19 bit for the corner direction).
-bool OpenSide(cFloorColorGrid &grid, int32_t x, int32_t y, uint8_t m18, uint8_t m19, uint32_t side, uint32_t around,
+// (`around`) to the sample's corner partner's other choice (e: the sample's mPartnerSecond bit for the corner direction).
+bool OpenSide(cFloorColorGrid &grid, int32_t x, int32_t y, uint8_t linkDirs, uint8_t partnerSecond, uint32_t side, uint32_t around,
               uint32_t e)
 {
     const uint32_t bit = 1u << (side & 31);
-    if (!(m18 & bit)) return true;
+    if (!(linkDirs & bit)) return true;
     FloorColorCell &next = Toward(grid, x, y, side);
-    const FloorColorSample &partner = (m19 & bit) ? next.mSamples[1] : next.mSamples[0];
+    const FloorColorSample &partner = (partnerSecond & bit) ? next.mSamples[1] : next.mSamples[0];
     const uint8_t back = Bit(around);
-    if (!partner.mLit || !(partner.m18 & back)) return true;
-    return (partner.m19 & back) ? e == 0 : e != 0;
+    if (!partner.mLit || !(partner.mLinkDirs & back)) return true;
+    return (partner.mPartnerSecond & back) ? e == 0 : e != 0;
 }
 
 } // namespace
@@ -763,8 +755,11 @@ __declspec(noinline) int32_t __stdcall cFloorColorGrid::Spread(FloorColorSample 
     if (!to || !to->mLit || !from || !from->mLit) return 0;
     double scaled = rate;
     if (dir & 1) scaled = Mul(scaled, 1.4);
-    const float r = static_cast<float>(scaled);
-    const float inverse = 1.0f / Add(r, 1.0f);
+    // The rate narrowed (cvtsd2ss) and the inverse divided (divss) on SSE under MXCSR, as the original: a cast of a
+    // double and a `/` of a float returned in st0 by a call compile to the x87's store and fdivr under the x87 control
+    // word (lane 261121c, tools/x87diff.py).
+    const float r = _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_set_sd(scaled)));
+    const float inverse = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(1.0f), _mm_set_ss(Add(r, 1.0f))));
     int32_t count = 0;
     for (int k = 0; k < 3; ++k) {
         const float f = from->mColor[k];
@@ -782,7 +777,7 @@ __declspec(noinline) uint32_t __cdecl cFloorColorGrid::LevelAt(void *world, floa
     float position[3] = {x, y, std::bit_cast<float>(level)};
     void *const partitions = static_cast<nTSWorld::cIWorldDB *>(world)->GetPartitions();
     // receiver: nTSWorld::cPartitionManager
-    return RawSlot<80, uint32_t>(partitions, static_cast<float *>(position), 0, 0);
+    return As<ifaces::cIPartitionManager>(partitions)->GetRoomAtPosition(static_cast<float *>(position), 0, 0);
 }
 
 __declspec(noinline) void cFloorColorGrid::ResetColors()
@@ -797,8 +792,8 @@ __declspec(noinline) void cFloorColorGrid::ResetColors()
             FloorColorCell &cell = mCells.data()[x + mWidth * y * 2];
             for (FloorColorSample &sample : cell.mSamples) {
                 if (!sample.mLit) continue;
-                std::memcpy(sample.mColor, sample.m1a ? outside : inside, sizeof sample.mColor);
-                sample.m1c = 0;
+                std::memcpy(sample.mColor, sample.mOutside ? outside : inside, sizeof sample.mColor);
+                sample.mChanged = 0;
             }
         }
     }
@@ -895,13 +890,13 @@ __declspec(noinline) void cFloorColorGrid::Propagate(int32_t minX, int32_t minY,
     for (uint32_t y = 0; y < mHeight * 2; ++y) {
         for (uint32_t x = 0; x < mWidth * 2; ++x) {
             FloorColorCell &cell = mCells.data()[x + mWidth * y * 2];
-            cell.mSamples[0].m1d = 0;
-            cell.mSamples[1].m1d = 0;
+            cell.mSamples[0].mChangedNext = 0;
+            cell.mSamples[1].mChangedNext = 0;
         }
     }
     int32_t count = 0;
     // A sub-cell's lit samples pulled toward their lit neighbours in directions first..last (taken mod 8), only
-    // neighbours changed last pass (m1c) when `changedOnly`; true when the count grew.
+    // neighbours changed last pass (mChanged) when `changedOnly`; true when the count grew.
     const auto pull = [&](int32_t x, int32_t y, uint32_t first, uint32_t last, bool changedOnly) {
         FloorColorCell &cell = mCells.data()[static_cast<uint32_t>(x) + mWidth * static_cast<uint32_t>(y) * 2];
         const int32_t before = count;
@@ -910,12 +905,12 @@ __declspec(noinline) void cFloorColorGrid::Propagate(int32_t minX, int32_t minY,
             if (!sample->mLit) continue;
             for (uint32_t d = first; d <= last; ++d) {
                 const FloorColorSample *const next = NeighbourSample(x, y, d & 7, s == 0);
-                if (!next || !next->mLit || (changedOnly && !next->m1c)) continue;
+                if (!next || !next->mLit || (changedOnly && !next->mChanged)) continue;
                 const int32_t r = Spread(sample, next, static_cast<uint8_t>(d & 7), rate);
                 if (r > 0) {
                     count += r;
-                    sample->m1c = 1;
-                    sample->m1d = 1;
+                    sample->mChanged = 1;
+                    sample->mChangedNext = 1;
                 }
             }
         }
@@ -971,14 +966,14 @@ __declspec(noinline) void cFloorColorGrid::Propagate(int32_t minX, int32_t minY,
         }
         // This pass's changes become the next pass's sources.
         // ORIGINAL-BUG: the box's last row and column are left out (0x4097e7-0x409840 loop while y < maxY and x < maxX),
-        // so their samples keep m1d set and m1c as it was.
+        // so their samples keep mChangedNext set and mChanged as it was.
         for (int32_t y = minY; y < maxY; ++y) {
             for (int32_t x = minX; x < maxX; ++x) {
                 FloorColorCell &cell = mCells.data()[static_cast<uint32_t>(x) + mWidth * static_cast<uint32_t>(y) * 2];
-                cell.mSamples[0].m1c = cell.mSamples[0].m1d;
-                cell.mSamples[1].m1c = cell.mSamples[1].m1d;
-                cell.mSamples[0].m1d = 0;
-                cell.mSamples[1].m1d = 0;
+                cell.mSamples[0].mChanged = cell.mSamples[0].mChangedNext;
+                cell.mSamples[1].mChanged = cell.mSamples[1].mChangedNext;
+                cell.mSamples[0].mChangedNext = 0;
+                cell.mSamples[1].mChangedNext = 0;
             }
         }
         minX = seenMinX;
@@ -992,7 +987,7 @@ __declspec(noinline) void cFloorColorGrid::Propagate(int32_t minX, int32_t minY,
 __declspec(noinline) void cFloorColorGrid::Step(const std::vector<FloorLight> *lights)
 {
     LightMapStopwatch watch;
-    Restart(&watch.value);
+    watch.value.Restart();
     ResetColors();
     std::vector<uint16_t> order;
     for (uint32_t i = 0; i < lights->size(); ++i) {
@@ -1049,7 +1044,7 @@ __declspec(noinline) float *cFloorColorGrid::GetColor(float *out, const float *p
         const FloorColorSample &sample = Cell(link->mCells[corner])->mSamples[first ? 0 : 1];
         if (sample.mLit) {
             float c[3] = {sample.mColor[0], sample.mColor[1], sample.mColor[2]};
-            if (m40 && sample.m1a) {
+            if (mTakesOutside && sample.mOutside) {
                 for (int k = 0; k < 3; ++k) c[k] = Sub(c[k], Mul(mOutsideAmbientColor[k], mOutsideAmbient));
             }
             for (int k = 0; k < 3; ++k) out[k] = c[k] + c[k];
@@ -1071,8 +1066,9 @@ __declspec(noinline) void cFloorColorGrid::MarkFloorTiles()
             tile.x = static_cast<int32_t>(x);
             tile.y = static_cast<int32_t>(y);
             tile.level = mLevel;
-            if (world->IsInside(&tile) &&
-                (world->HasAnyFloorOrGround(&tile, 0xf, true) || world->HasAnyFloorAbove(&tile, 0xf, true))) {
+            constexpr int8_t kWholeTile = 0xf; // all four quadrants
+            if (world->IsInside(&tile) && (world->HasAnyFloorOrGround(&tile, kWholeTile, true) ||
+                                           world->HasAnyFloorAbove(&tile, kWholeTile, true))) {
                 LinkLit(*link) = 1;
                 const uint32_t c = x + mWidth * y * 2;
                 link->mCells[0] = c * 2;
@@ -1080,8 +1076,8 @@ __declspec(noinline) void cFloorColorGrid::MarkFloorTiles()
                 link->mCells[2] = (mWidth + c) * 2;
                 link->mCells[3] = (mWidth + c) * 2 + 1;
                 const int16_t tag = static_cast<int16_t>(index);
-                for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[0].m1e = tag;
-                for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[1].m1e = tag;
+                for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[0].mTag = tag;
+                for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[1].mTag = tag;
                 for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[0].mLit = LinkLit(*link);
                 for (uint32_t k = 0; k < 4; ++k) mCells.data()[link->mCells[k]].mSamples[1].mLit = 0;
             } else {
@@ -1098,15 +1094,15 @@ __declspec(noinline) void __stdcall cFloorColorGrid::LinkSamples(FloorColorCell 
     FloorColorSample &a0 = a->mSamples[0], &a1 = a->mSamples[1];
     FloorColorSample &b0 = b->mSamples[0], &b1 = b->mSamples[1];
     // Which samples link across: a's toward dir, b's back.
-    const bool fromA0 = a0.mLit && (a0.m18 & bit);
-    const bool fromA1 = a1.mLit && (a1.m18 & bit);
-    const bool fromB0 = b0.mLit && (b0.m18 & back);
-    const bool fromB1 = b1.mLit && (b1.m18 & back);
+    const bool fromA0 = a0.mLit && (a0.mLinkDirs & bit);
+    const bool fromA1 = a1.mLit && (a1.mLinkDirs & bit);
+    const bool fromB0 = b0.mLit && (b0.mLinkDirs & back);
+    const bool fromB1 = b1.mLit && (b1.mLinkDirs & back);
     if (fromA0 && !fromA1 && !fromB0 && fromB1) {
         // a's first sample to b's second; a's second keeps no link.
-        a0.m19 |= bit;
-        b1.m19 &= static_cast<uint8_t>(~back);
-        a1.m18 &= static_cast<uint8_t>(~bit);
+        a0.mPartnerSecond |= bit;
+        b1.mPartnerSecond &= static_cast<uint8_t>(~back);
+        a1.mLinkDirs &= static_cast<uint8_t>(~bit);
         return;
     }
     bool firsts = false;   // a's first sample to b's first
@@ -1122,21 +1118,21 @@ __declspec(noinline) void __stdcall cFloorColorGrid::LinkSamples(FloorColorCell 
             seconds = fromB1;
     }
     if (firsts) {
-        a0.m19 &= static_cast<uint8_t>(~bit);
-        b0.m19 &= static_cast<uint8_t>(~back);
+        a0.mPartnerSecond &= static_cast<uint8_t>(~bit);
+        b0.mPartnerSecond &= static_cast<uint8_t>(~back);
     } else {
-        a0.m18 &= static_cast<uint8_t>(~bit);
+        a0.mLinkDirs &= static_cast<uint8_t>(~bit);
         if (crossed) {
-            a1.m19 &= static_cast<uint8_t>(~bit);
-            b0.m19 |= back;
+            a1.mPartnerSecond &= static_cast<uint8_t>(~bit);
+            b0.mPartnerSecond |= back;
             return;
         }
     }
     if (seconds) {
-        a1.m19 |= bit;
-        b1.m19 |= back;
+        a1.mPartnerSecond |= bit;
+        b1.mPartnerSecond |= back;
     } else {
-        a1.m18 &= static_cast<uint8_t>(~bit);
+        a1.mLinkDirs &= static_cast<uint8_t>(~bit);
     }
 }
 
@@ -1149,20 +1145,20 @@ __declspec(noinline) void cFloorColorGrid::PruneCorner(int32_t x, int32_t y, uin
     for (uint32_t s = 0; s < 2; ++s) {
         FloorColorSample &sample = cell->mSamples[s];
         if (!sample.mLit) continue;
-        const uint8_t links = sample.m18;
+        const uint8_t links = sample.mLinkDirs;
         if (!(bit & links)) continue;
-        const uint8_t partners = sample.m19;
+        const uint8_t partners = sample.mPartnerSecond;
         const uint32_t e = partners & bit;
         if (!OpenSide(*this, x, y, links, partners, before, after, e) ||
             !OpenSide(*this, x, y, links, partners, after, before, e))
             continue;
-        sample.m18 &= static_cast<uint8_t>(~Bit(dir));
+        sample.mLinkDirs &= static_cast<uint8_t>(~Bit(dir));
         FloorColorCell &next = Toward(*this, x, y, dir);
         const uint8_t back = Bit((dir - 4) & 7);
-        if (sample.m19 & Bit(dir))
-            next.mSamples[1].m18 &= static_cast<uint8_t>(~back);
+        if (sample.mPartnerSecond & Bit(dir))
+            next.mSamples[1].mLinkDirs &= static_cast<uint8_t>(~back);
         else
-            next.mSamples[0].m18 &= static_cast<uint8_t>(~back);
+            next.mSamples[0].mLinkDirs &= static_cast<uint8_t>(~back);
     }
 }
 
@@ -1170,12 +1166,8 @@ __declspec(noinline) void cFloorColorGrid::PruneCorner(int32_t x, int32_t y, uin
 
 namespace {
 
-// 0x7defd0 (cdecl, still the original's): the world's answer 8 for a tile side (0x7e37e0(key, 8)); BuildCells tests the
-// whole word for null.
-void *WallAnswer(const worlditer::TileCoordBit *side)
-{
-    return OriginalFunction<void *(__cdecl *)(const worlditer::TileCoordBit *), 0x7defd0>()(side);
-}
+// The world's answer 8 for a tile side (0x7defd0); BuildCells tests the whole word for null.
+void *WallAnswer(const worlditer::TileCoordBit *side) { return worldstructure::FirstWallSideObjectAtSide(side); }
 
 // A tile's four corner cells (sub-cells (2x, 2y), (2x + 1, 2y), (2x, 2y + 1), (2x + 1, 2y + 1)) as BuildCells names
 // them: a and a + 1 the upper row, b and b + 1 the lower.
@@ -1187,13 +1179,13 @@ struct TileCells {
         for (FloorColorCell *row : {a, b})
             for (uint32_t k = 0; k < 2; ++k) row[k].mSamples[1] = row[k].mSamples[0];
     }
-    // A half's level id into the corners' sample `sample`: mLevel and m1a (the id is 0).
+    // A half's level id into the corners' sample `sample`: mLevel and mOutside (the id is 0).
     void SetLevel(uint32_t sample, uint16_t id) const
     {
         for (FloorColorCell *row : {a, b})
             for (uint32_t k = 0; k < 2; ++k) {
                 row[k].mSamples[sample].mLevel = static_cast<int16_t>(id);
-                row[k].mSamples[sample].m1a = id == 0;
+                row[k].mSamples[sample].mOutside = id == 0;
             }
     }
 };
@@ -1236,62 +1228,61 @@ __declspec(noinline) void cFloorColorGrid::BuildCells()
                 worlditer::TileCoord at;
                 it.Get(&at);
                 const worlditer::TileCoordBit side{at.x, at.y, at.level, bit};
-                // receiver: nTSWorld::cPartitionManager (slot 43 0x819f90, ret 4: a partition on the side)
-                if (!RawSlot<43, bool>(world->GetPartitions(), &side)) continue;
+                if (!static_cast<nTSWorld::cIPartitionManager *>(world->GetPartitions())->WallOnCellEdge(&side)) continue;
                 const int32_t cut[5] = {side.x, side.y, side.level, static_cast<int32_t>(side.bit), 0};
                 void *const partitions = world->GetPartitions();
                 float segment[6];
                 // receiver: nTSWorld::cPartitionManager (slot 50 0x81a670, ret 4: the segment's catalog id)
-                const uint32_t id = RawSlot<50, uint32_t>(partitions, worldrect::CellToSegment(segment, cut));
-                if (!worldcatalog::FlagSlot98OrTrue(&id) && id != 0x1d) continue;
+                const uint32_t id = As<ifaces::cIPartitionManager>(partitions)->GetWallId(worldrect::CellToSegment(segment, cut));
+                if (!worldcatalog::DividesRoomKind0(&id) && !worldcatalog::IsUnidentifiedWallId(&id)) continue;
                 const bool open = WallAnswer(&side) == nullptr;
-                worldheights::Lookup9(reinterpret_cast<uint32_t>(&side)); // asked, the answer not used
+                worldheights::Lookup9(&side); // asked, the answer not used
                 uint8_t wall = 0;
                 switch (bit) {
                 case 2:
-                    a[0].mSamples[0].m18 &= 0xf1;
-                    b[0].mSamples[0].m18 &= 0xf1;
+                    a[0].mSamples[0].mLinkDirs &= 0xf1;
+                    b[0].mSamples[0].mLinkDirs &= 0xf1;
                     wall = 1;
                     break;
                 case 4:
-                    b[0].mSamples[0].m18 &= 0xc7;
-                    b[1].mSamples[0].m18 &= 0xc7;
+                    b[0].mSamples[0].mLinkDirs &= 0xc7;
+                    b[1].mSamples[0].mLinkDirs &= 0xc7;
                     wall = 8;
                     break;
                 case 1:
-                    a[0].mSamples[0].m18 &= 0x7c;
-                    a[1].mSamples[0].m18 &= 0x7c;
+                    a[0].mSamples[0].mLinkDirs &= 0x7c;
+                    a[1].mSamples[0].mLinkDirs &= 0x7c;
                     wall = 4;
                     break;
                 case 8:
-                    a[1].mSamples[0].m18 &= 0x1f;
-                    b[1].mSamples[0].m18 &= 0x1f;
+                    a[1].mSamples[0].mLinkDirs &= 0x1f;
+                    b[1].mSamples[0].mLinkDirs &= 0x1f;
                     wall = 2;
                     break;
                 case 0x20: // the diagonal from (x, y) to (x + 1, y + 1): kind 2
                     cells.Split();
-                    a[0].mSamples[0].m18 &= 0xf3;
-                    b[0].mSamples[0].m18 &= 0xc1;
-                    b[1].mSamples[0].m18 &= 0xe7;
-                    a[0].mSamples[1].m18 &= 0x7e;
-                    a[1].mSamples[1].m18 &= 0x1c;
-                    b[1].mSamples[1].m18 &= 0x3f;
+                    a[0].mSamples[0].mLinkDirs &= 0xf3;
+                    b[0].mSamples[0].mLinkDirs &= 0xc1;
+                    b[1].mSamples[0].mLinkDirs &= 0xe7;
+                    a[0].mSamples[1].mLinkDirs &= 0x7e;
+                    a[1].mSamples[1].mLinkDirs &= 0x1c;
+                    b[1].mSamples[1].mLinkDirs &= 0x3f;
                     wall = 0x10;
                     reinterpret_cast<uint8_t *>(link)[1] = 2;
                     break;
                 default: // 0x10, the other diagonal: kind 1
                     cells.Split();
-                    b[0].mSamples[0].m18 &= 0xcf;
-                    b[1].mSamples[0].m18 &= 0x07;
-                    a[1].mSamples[0].m18 &= 0x9f;
-                    b[0].mSamples[1].m18 &= 0xf9;
-                    a[0].mSamples[1].m18 &= 0x70;
-                    a[1].mSamples[1].m18 &= 0xfc;
+                    b[0].mSamples[0].mLinkDirs &= 0xcf;
+                    b[1].mSamples[0].mLinkDirs &= 0x07;
+                    a[1].mSamples[0].mLinkDirs &= 0x9f;
+                    b[0].mSamples[1].mLinkDirs &= 0xf9;
+                    a[0].mSamples[1].mLinkDirs &= 0x70;
+                    a[1].mSamples[1].mLinkDirs &= 0xfc;
                     wall = 0x20;
                     reinterpret_cast<uint8_t *>(link)[1] = 1;
                     break;
                 }
-                if (open) link->m4 |= wall;
+                if (open) link->mWallSides |= wall;
             }
             link->mGroundQuads = 0;
             link->mUpperQuads = 0;
@@ -1326,8 +1317,8 @@ __declspec(noinline) void cFloorColorGrid::BuildCells()
                 const int32_t ny = static_cast<int32_t>(y) + kDirY[dir];
                 if (nx < 0 || ny < 0 || static_cast<uint32_t>(nx) >= mWidth * 2 ||
                     static_cast<uint32_t>(ny) >= mHeight * 2) {
-                    cell->mSamples[0].m18 &= static_cast<uint8_t>(~Bit(dir));
-                    cell->mSamples[1].m18 &= static_cast<uint8_t>(~Bit(dir));
+                    cell->mSamples[0].mLinkDirs &= static_cast<uint8_t>(~Bit(dir));
+                    cell->mSamples[1].mLinkDirs &= static_cast<uint8_t>(~Bit(dir));
                 } else {
                     LinkSamples(cell, mCells.data() + (static_cast<uint32_t>(nx) + static_cast<uint32_t>(ny) * mWidth * 2),
                                 static_cast<uint8_t>(dir));
@@ -1344,7 +1335,7 @@ __declspec(noinline) void cFloorColorGrid::BuildCells()
 __declspec(noinline) void cFloorColorGrid::Rebuild()
 {
     LightMapStopwatch watch; // restarted, never read
-    Restart(&watch.value);
+    watch.value.Restart();
     // Value-initialised (zeroed, then the samples' constructor); FloorColorCell{} would skip the zeroing.
     const FloorColorCell blank = FloorColorCell();
     for (FloorColorCell &cell : mCells) cell = blank;

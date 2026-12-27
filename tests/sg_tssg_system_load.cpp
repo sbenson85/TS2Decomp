@@ -4,10 +4,10 @@
 // The world: the object starts as random bytes; its manager references hold recording fakes (svcfx::Obj for slots under
 // 80, sgwide::Wide for the placement service's slots 85 / 86 and the camera service's slot 100, and for float getters),
 // or null where the code tests for null. Cached cells: the placement service 0x10cc298, the cheat holder 0x10faf68, the
-// camera service 0x10cc45c (or empty: then filled through GetServiceObject's slot 5), GetCachedSlot23's 0x10cc2a8, the
-// app 0x10cc288. The car manager getter 0xb39000 and the callees nobody has replaced (0x254eb0, 0x252490, 0x248cd0,
-// 0x254bd0, 0xae39c0, CheatParserExecuteCommand 0x24a1e0) are stood in over the image, so both sides reach the same
-// logging stand-ins. The settings service's property set answers slot 9 by the key's text.
+// camera service 0x10cc45c (or empty: then filled through RZFramework's slot 5), GetGameStateController's 0x10cc2a8, the
+// app 0x10cc288. The callees (the car manager getter 0xb39000, RefreshWorldSize 0x254eb0, 0x252490, ResetScenePartition
+// 0x248cd0, SendStandardMessage 0x254bd0, 0xae39c0, ExecuteCheatCommand 0x24a1e0; tested in their own files) are
+// stood in over the image and ours, so both sides reach the same logging stand-ins. The settings service's property set answers slot 9 by the key's text.
 //
 // Compared after each run: the event log, the object's 0x3b8 bytes (normalised), every fake's reference count and
 // value words, the cells.
@@ -20,6 +20,7 @@
 #include "gz/cIGZPropertySet.h"
 #include "sg/SGUtilities.h"
 #include "sg/cTSSGSystem.h"
+#include "rz/ServiceGetters.h"
 
 #include <cstdint>
 #include <cstring>
@@ -67,7 +68,7 @@ enum : unsigned {
     wPlacement = 0,
     wCamera,      // the camera service (slot 100)
     wView,        // its slot 100 object
-    wApp,         // GetCachedSingleton
+    wApp,         // TSGlobals
     wAppObject,   // the app's slot 33 / slot 6 object
     wCheatHolder,
     wCheats,
@@ -77,8 +78,8 @@ enum : unsigned {
     wRef118,
     wRef84,
     wRef94,
-    wTerrainFace, // what the terrain / mRef84 give for 0x2c2a7106
-    wNhood,       // GetCachedSlot23's slot 6
+    wTerrainFace, // what the terrain / mNHoodTerrain give for 0x2c2a7106
+    wNhood,       // GetGameStateController's slot 6
     wNhoodName,   // its slot 4 object (slot 5: the name)
     wOverlay5,
     wOverlay7,
@@ -87,7 +88,7 @@ enum : unsigned {
     wNewOcc,
     wNew84,
     wNew94,
-    wItems,       // mRefAC
+    wItems,       // mAnimManager
     wCars,
     wCarsObject,
 };
@@ -103,7 +104,8 @@ constexpr char kCellKinds[] = "ppppp"; // the cells' words as the outcome logs t
 // ---- the seed ----
 struct Draw {
     uint32_t lotId;
-    bool present[8];      // terrain, floor, rug, awning, curved, cutout, skirt (null only without a lot), mRef90
+    bool
+        present[8]; // terrain, floor, rug, awning, curved, cutout, skirt (null only without a lot), mLotImposterDisplay
     bool occupantsThere;  // mNHoodOccupants
     bool firstLoadDone;
     uint32_t imposters, occupants; // the settings' bytes
@@ -137,7 +139,7 @@ uint32_t FrameworkMake(Obj *, uint32_t *args) // framework slot 3 (class, iid, &
     sgwide::Out(args, 2, object);
     return object != 0;
 }
-uint32_t ServiceQuery(Obj *, uint32_t *args) // GetServiceObject slot 5 (class, iid, &out)
+uint32_t ServiceQuery(Obj *, uint32_t *args) // RZFramework slot 5 (class, iid, &out)
 {
     uint32_t object = 0;
     if (args[0] == 0x0ac1887e) object = P(&F(fSettings));
@@ -178,6 +180,13 @@ uint32_t EffectGive(sgwide::Wide *, uint32_t *args) // car manager slot 14 (name
     if (gD.effectGiven) sgwide::Out(args, 1, object);
     return gD.effectGiven;
 }
+// Compare string-literal arguments by contents rather than image address (ours uses C++ literals, not GameAddress).
+uint32_t LogTextArg(Obj *, uint32_t *args)
+{
+    for (const char *c = reinterpret_cast<const char *>(uintptr_t(args[0])); *c; ++c) Ev(uint8_t(*c));
+    return 0;
+}
+uint32_t LogTextArgW(sgwide::Wide *, uint32_t *args) { return LogTextArg(nullptr, args); }
 uint32_t CheatName(sgwide::Wide *, uint32_t *args) // slot 48 (name)
 {
     for (const char *c = reinterpret_cast<const char *>(uintptr_t(args[0])); *c; ++c) Ev(uint8_t(*c));
@@ -191,10 +200,11 @@ void *__cdecl StandCars()
     Ev(evStand), Ev(0xb39000);
     return gCarsResult;
 }
-void __fastcall StandLevels(void *self, void *, uint32_t a, uint32_t b) { Ev(evStand), Ev(0x254eb0), Ev(Norm(P(self))), Ev(a), Ev(b); }
+void __fastcall StandWorldSize(void *self, void *, uint32_t a, uint32_t b) { Ev(evStand), Ev(0x254eb0), Ev(Norm(P(self))), Ev(a), Ev(b); }
 void __fastcall StandFirstLoad(void *self, void *) { Ev(evStand), Ev(0x252490), Ev(Norm(P(self))); }
-void __fastcall StandOverlays(void *self, void *, uint32_t a) { Ev(evStand), Ev(0x248cd0), Ev(Norm(P(self))), Ev(a); }
-void __cdecl StandLotSetting(uint32_t id, uint32_t value) { Ev(evStand), Ev(0x254bd0), Ev(id), Ev(value); } // the setting's value: data
+// The argument is a bool: only its low byte is the callee's (the pushed word's upper bytes are not determined).
+void __fastcall StandPartition(void *self, void *, uint32_t a) { Ev(evStand), Ev(0x248cd0), Ev(Norm(P(self))), Ev(a & 0xff); }
+void __cdecl StandMessage(uint32_t type, uint32_t data) { Ev(evStand), Ev(0x254bd0), Ev(type), Ev(data); }
 void __cdecl StandSceneObject(void *object, void *items) { Ev(evStand), Ev(0xae39c0), Ev(Norm(P(object))), Ev(Norm(P(items))); }
 void __cdecl StandCheat(void *parser, const char *format, uint32_t a)
 {
@@ -206,13 +216,13 @@ void __cdecl StandCheat(void *parser, const char *format, uint32_t a)
 struct Fixture {
     AllocatorScope allocator;
     Globals globals;
-    shape::CodePatch cars{GameAddress<void>(0xb39000), shape::CodeOf(&StandCars)};
-    shape::CodePatch levels{GameAddress<void>(0x254eb0), shape::CodeOf(&StandLevels)};
-    shape::CodePatch firstLoad{GameAddress<void>(0x252490), shape::CodeOf(&StandFirstLoad)};
-    shape::CodePatch overlays{GameAddress<void>(0x248cd0), shape::CodeOf(&StandOverlays)};
-    shape::CodePatch lotSetting{GameAddress<void>(0x254bd0), shape::CodeOf(&StandLotSetting)};
+    shape::StandIn cars{0xb39000, &GetCachedEffectsManager, &StandCars}; // ours since lane 261126e: both sides
+    shape::StandIn worldSize{0x254eb0, &cTSSGSystem::RefreshWorldSize, &StandWorldSize}; // ours: both sides
+    shape::StandIn firstLoad{0x252490, &cTSSGSystem::PreloadConfigAssets, &StandFirstLoad};
+    shape::StandIn partition{0x248cd0, &cTSSGSystem::ResetScenePartition, &StandPartition};
+    shape::StandIn message{0x254bd0, &nTSSG::SendStandardMessage, &StandMessage};
     shape::StandIn sceneObject{0xae39c0, &nGZSceneGraph::AttachChoreoQueue, &StandSceneObject};
-    shape::CodePatch cheat{GameAddress<void>(0x24a1e0), shape::CodeOf(&StandCheat)};
+    shape::StandIn cheat{0x24a1e0, &nTSSG::ExecuteCheatCommand, &StandCheat};
     Fixture()
     {
         globals.Set(0x10c9378, &F(fService));
@@ -246,7 +256,7 @@ void Wire()
     F(fWorld).Set(19, 0, gD.cas);
     F(fWorld).Set(6, 0, &W(wNhood));
     F(fLighting).Set(18, "d");
-    F(fLighting).Set(19, "p");
+    F(fLighting).Set(19, "x", 0u, &LogTextArg); // text compared by contents in LogTextArg (not image address)
     F(fLighting).Set(6, "p");
     F(fLighting).Set(8, "p");
     F(fLighting).Set(25, 0, &F(fSets));
@@ -286,9 +296,11 @@ void Wire()
     W(wAppObject).Set(52, 0, 0x5252u);
     W(wAppObject).Set(53, 0, 0x5353u);
     W(wCheatHolder).Set(3, 0, &W(wCheats));
-    W(wCheats).Set(48, "p", 0u, &CheatName);
+    W(wCheats).Set(48, "-", 0u, &CheatName);
+    W(wCheats).text[48] = 1;
     W(wRefB4).Set(24, "p");
-    W(wRefB4).Set(20, "p");
+    W(wRefB4).Set(20, "-", 0u, &LogTextArgW);
+    W(wRefB4).text[20] = 1;
     for (unsigned w : {wRef110, wRef114, wRef118}) W(w).Set(3, 1);
     for (unsigned w : {wNew90, wNewOcc, wNew84, wNew94, wRef84, wRef94}) {
         W(w).Set(3, 0);
@@ -299,6 +311,10 @@ void Wire()
     W(wNew90).Set(5, "dd");
     W(wNewOcc).Set(5, "d");
     W(wNew90).Set(6, "d");
+    W(wRef94).Set(7, "-", 0u, &LogTextArgW);
+    W(wRef94).text[7] = 1;
+    W(wNew94).Set(7, "-", 0u, &LogTextArgW);
+    W(wNew94).text[7] = 1;
     W(wRef84).Set(0, "dp", 0u, &TerrainQueryW);
     W(wNew84).Set(0, "dp", 0u, &TerrainQueryW);
     W(wNhood).Set(20, 0, gD.night);
@@ -430,13 +446,13 @@ DIFF_TEST(sg_tssg_system_post_load_lot, 0x251c00)
         Start(gen, start, false);
         Compare(ctx, "post_load_lot", seed, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject, gD.lotId);
-            else Ours()->PostLoadLot(gD.lotId);
+            else Ours()->cTSSGSystem::PostLoadLot(gD.lotId);
         });
     }
 }
 
-// 0x24c030 NhoodEntered: the car manager there or not (the camera's float, overlays 5 / 7), mRef84 / mNHoodOccupants /
-// mRef90 / mRef94 there or made, night or day, the effects, the neighbourhood's name and kind (every road path), the
+// 0x24c030 NhoodEntered: the car manager there or not (the camera's float, overlays 5 / 7), mNHoodTerrain / mNHoodOccupants /
+// mLotImposterDisplay / mNHoodAutomata there or made, night or day, the effects, the neighbourhood's name and kind (every road path), the
 // cheat hook, the name and flag handed on.
 DIFF_TEST(sg_tssg_system_nhood_entered, 0x24c030)
 {
@@ -450,7 +466,7 @@ DIFF_TEST(sg_tssg_system_nhood_entered, 0x24c030)
         void *name = reinterpret_cast<void *>(uintptr_t(0x3a3e0000u + seed));
         Compare(ctx, "nhood_entered", seed, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject, name, gD.flag);
-            else Ours()->NhoodEntered(name, gD.flag);
+            else Ours()->cTSSGSystem::NhoodEntered(name, gD.flag);
         });
     }
 }

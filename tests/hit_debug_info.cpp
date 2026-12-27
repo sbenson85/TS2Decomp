@@ -8,7 +8,7 @@
 // thunks 0xb31c3e (+4), 0xb31c46 (+8)) / AddRef / Release (thunks 0xb31c68 (+4), 0xb31c70 (+8)) on every face, a Release
 // from count 0, the base service's accessors with GetServicePriority 0xb31865 and Shutdown on both faces (+4 thunk
 // 0xb31c78), and every cIHitDebugInfo slot: AddModule 0xb31681 (the module constructor 0xb31577), FindLineAddress 0xb3176a
-// (0xb316f2, 0xb31bc4), FindLine 0xb317d5 (0xb3186b, 0xb3188e), HitManAddress 0xb31711, HitManSet 0xb31817, LoadLineInfo
+// (0xb316f2, 0xb31bc4), FindLine 0xb317d5 (0xb3186b, 0xb3188e), GetTrackAddress 0xb31711, GetTrackFileName 0xb31817, LoadLineInfo
 // 0xb318de, ReadSymbolFile 0xb31b28, AddLine 0xb316ea (0xb3165e).
 //
 // Every string argument is a recording fake cIGZString (Data / Strlen, and Copy for FindLine's output, logged), so the
@@ -33,6 +33,7 @@
 // - relative paths for LoadLineInfo: cRZFileName resolves them with the OS (an import the harness traps).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -331,7 +332,7 @@ void DumpService(Blob &b, void *object)
     for (const HitDebugModule *module : *modules) {
         if (module == current) currentAt = index;
         ++index;
-        b.push_back(Word(&module->mName, 0) == P(GameAddress<void>(cRZString::kVTable)));
+        b.push_back(vtpair::IsTable(Word(&module->mName, 0), cRZString::kVTable));
         b.push_back(module->mName.s.mRefCount);
         LogText(module->mName.s.mString);
         b.push_back(module->mBase);
@@ -344,7 +345,7 @@ void DumpService(Blob &b, void *object)
     }
     b.push_back(currentAt);
     const auto *text = reinterpret_cast<const ContentString *>(m + 0x30);
-    b.push_back(Word(text, 0) == P(GameAddress<void>(cRZString::kVTable)));
+    b.push_back(vtpair::IsTable(Word(text, 0), cRZString::kVTable));
     b.push_back(text->s.mRefCount);
     b.push_back(uint32_t(text->s.mString.size()));
     b.push_back(Word(m, 0x50));
@@ -437,13 +438,13 @@ void ServiceOp(Blob &b, void *object, const Op &op)
         LogText(gOutText);
         break;
     }
-    case 7: { // HitManAddress
+    case 7: { // GetTrackAddress
         uint32_t out = 0x5e5e5e5e;
         b.push_back(Slot<uint32_t>(primary, 7, a, &out) & 0xff);
         b.push_back(out);
         break;
     }
-    case 8: b.push_back(Slot<uint32_t>(primary, 8, a, c) & 0xff); break; // HitManSet
+    case 8: b.push_back(Slot<uint32_t>(primary, 8, a, c) & 0xff); break; // GetTrackFileName
     case 9:
     case 10: // LoadLineInfo
         b.push_back(Slot<uint32_t>(primary, 9, Str(a % 6), kBases[(c >> 4) % 5] + c % 3, kSizes[(c >> 8) % 7]) & 0xff);

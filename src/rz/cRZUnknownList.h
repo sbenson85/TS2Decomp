@@ -5,18 +5,16 @@
 #include <cstdint>
 #include <list>
 
-// Lane FC. cIGZUnknownList (interface id 0x12e): an ordered list of reference-counted objects. Slots 3 to 17; the
+// cIGZUnknownList (interface id 0x12e): an ordered list of reference-counted objects. Slots 3 to 17; the
 // element accessors hand an element out through its own QueryInterface (the id and out pointer are the caller's), so a
 // list of cIGZUnknown answers any interface its elements do.
 class cIGZUnknownList : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x12e;
 
-    // Slot 5 / 17: the visitor's slot 3 is called as (element, a, b) for each element, in order.
-    struct Visitor {
-        virtual void vf0() = 0;
-        virtual void vf1() = 0;
-        virtual void vf2() = 0;
+    // Slot 5 / 17: the visitor's slot 3 is called as (element, a, b) for each element, in order. Like every GZ
+    // interface it opens with the cIGZUnknown slots 0 to 2 (never called by the list).
+    struct Visitor : cIGZUnknown {
         virtual void Visit(cIGZUnknown *element, uint32_t a, uint32_t b) = 0; // slot 3
     };
 
@@ -50,12 +48,12 @@ public:
     // A held reference: AddRef on copy, Release on destruction (the game's cRZAutoRefCount; one pointer).
     struct Ref {
         cIGZUnknown *p;
-        explicit Ref(cIGZUnknown *object) : p(object) {}
-        // A new reference to the object (AddRef when non-null).
-        static Ref Acquire(cIGZUnknown *object)
+        explicit Ref(cIGZUnknown *element) : p(element) {}
+        // A new reference to the element (AddRef when non-null).
+        static Ref Acquire(cIGZUnknown *element)
         {
-            if (object) object->AddRef();
-            return Ref(object);
+            if (element) element->AddRef();
+            return Ref(element);
         }
         Ref(const Ref &other) : p(other.p)
         {

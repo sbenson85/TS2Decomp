@@ -1,18 +1,17 @@
 #include "gz/cGZBufferFontBlit.h"
 
-#include "game/game.h"
 #include "gz/cIGZBuffer.h"
+
+#include <new>
 
 namespace {
 
 constexpr uint32_t kSize = 32; // the table's three dimensions (5-bit components, alpha / 8)
 
-uint8_t *Table() { return GameAddress<uint8_t>(cGZBufferFontRendererCode::kBlendTable); }
-
 // Entry [colour][destination][alpha].
 uint32_t Mix(uint32_t colour, uint32_t destination, uint32_t alpha)
 {
-    return Table()[(colour * kSize + destination) * kSize + alpha];
+    return BlendTable()[(colour * kSize + destination) * kSize + alpha];
 }
 
 // The 1555 blend of formats 4 and 6 (the top bit left 0).
@@ -73,21 +72,22 @@ void Row32(uint32_t *out, uint32_t *end, const uint8_t *src, uint32_t mode, uint
 
 } // namespace
 
+cGZBufferFontRenderer::cGZBufferFontRenderer() : mRefCount(0)
+{
+    if (BlendTableBuilt() == 0) {
+        cGZBufferFontRendererCode::BuildBlendTable();
+        BlendTableBuilt() = 1;
+    }
+}
+
 cGZBufferFontRenderer *__fastcall cGZBufferFontRendererCode::Construct(cGZBufferFontRenderer *self, void *)
 {
-    self->mRefCount = 0;
-    self->mVTable = GameAddress<void>(kVTable);
-    uint8_t *built = GameAddress<uint8_t>(kTableBuilt);
-    if (*built == 0) {
-        BuildBlendTable();
-        *built = 1;
-    }
-    return self;
+    return ::new (static_cast<void *>(self)) cGZBufferFontRenderer();
 }
 
 bool __cdecl cGZBufferFontRendererCode::BuildBlendTable()
 {
-    uint8_t *entry = Table();
+    uint8_t *entry = BlendTable();
     for (uint32_t colour = 0; colour < kSize; ++colour)
         for (uint32_t destination = 0; destination < kSize; ++destination)
             for (uint32_t alpha = 0; alpha < kSize; ++alpha) {
@@ -99,7 +99,7 @@ bool __cdecl cGZBufferFontRendererCode::BuildBlendTable()
     return true;
 }
 
-bool cGZBufferFontRendererCode::Blit(uint32_t, cIGZBuffer *buffer, const int32_t *dest, uint32_t, const uint8_t *pixels,
+bool cGZBufferFontRendererCode::Blit(cIGZFont *, cIGZBuffer *buffer, const int32_t *dest, uint32_t, const uint8_t *pixels,
                                      const int32_t *srcRect, int32_t pitch, uint32_t mode, const uint32_t *colours,
                                      const int32_t *clip)
 {

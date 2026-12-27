@@ -223,7 +223,7 @@ RigidTransform3 *RigidTransform3::Invert()
 
 void FrameMath::SetRotation(const float *quaternion)
 {
-    mUnknown0 = (mUnknown0 & 1) | 2;
+    mFlags = (mFlags & 1) | 2;
     float m[9];
     QuaternionToMatrix(m, quaternion);
     std::memcpy(mMatrix, m, sizeof(m));
@@ -241,8 +241,8 @@ Vec3 *BoundBox::Corner(Vec3 *out, uint32_t index) const
 
 BoundBox *BoundBox::Transform(const AffineTransform3 *frameIn)
 {
-    AffineTransform3 &frame = const_cast<AffineTransform3 &>(*frameIn);
-    if (!(frame.mUnknown0 & 0x18)) {
+    const AffineTransform3 &frame = *frameIn;
+    if (!(frame.mFlags & 0x18)) {
         const float hx = Sub(max.x, min.x) * 0.5f;
         const float hy = Sub(max.y, min.y) * 0.5f;
         const float hz = Sub(max.z, min.z) * 0.5f;
@@ -281,7 +281,7 @@ BoundBox *BoundBox::Transform(const AffineTransform3 *frameIn)
 
 BoundBox Cuboid::BoxInFrame(const AffineTransform3 &frame) const
 {
-    if (!(frame.mUnknown0 & 0x18)) return BoxByMatrix(half, frame.mMatrix, frame.mOffset);
+    if (!(frame.mFlags & 0x18)) return BoxByMatrix(half, frame.mMatrix, frame.mOffset);
     BoundBox box;
     box.min = {Negated(half.x), Negated(half.y), Negated(half.z)};
     box.max = half;

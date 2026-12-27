@@ -11,6 +11,7 @@
 // other ours, and the results, the manager's bytes, the containers' contents, the fakes' counts and words and the event logs
 // are compared.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "ts_dir_scan_stand.h"
 #include "ts_services_fixture.h"
 
@@ -126,12 +127,12 @@ uint32_t __fastcall ServerPost(Obj *self, void *, cRZMessage2Standard *m)
     Ev(evMessage);
     Ev(self->id);
     if (!m) return Ev(0), 0;
-    Ev(m->mRefCount), Ev(m->mFlags), Ev(m->mId);
+    Ev(m->mRefCount), Ev(m->mFlags), Ev(m->mType);
     svcfx::LogMessageValues(reinterpret_cast<const uint32_t *>(m)); // by the id's kinds (DeclareMessage)
-    for (void *p : {m->mPtr20, m->mPtr24, m->mPtr28}) {
+    for (void *p : {static_cast<void *>(m->mString), static_cast<void *>(m->mObject), static_cast<void *>(m->mExtra)}) {
         if (!p) {
             Ev(0);
-        } else if (*static_cast<const void *const *>(p) == GameAddress<void>(cRZString::kVTable)) {
+        } else if (vtpair::IsTable(vtpair::WordAt(p), cRZString::kVTable)) {
             Ev(0x5717), Ev(static_cast<NeighborhoodName *>(p)->mRefCount), EvString(p);
         } else {
             Ev(Norm(P(p)));
@@ -166,7 +167,7 @@ NameArg gNameArg;
 void *gNameVT[40];
 void __cdecl NameFormat(NameArg *self, const char *format, int number)
 {
-    Ev(evFormat), Ev(format == GameAddress<const char>(0xdcbc6c)), Ev(uint32_t(number));
+    Ev(evFormat), Ev(std::strcmp(format, GameAddress<const char>(0xdcbc6c)) == 0), Ev(uint32_t(number));
     std::snprintf(self->text, sizeof(self->text), format, number);
 }
 const char *__fastcall NameText(NameArg *self, void *) { return self->text; }
@@ -206,7 +207,7 @@ void Build(uint32_t seed)
         n.Set(5, 0, text);
         n.Set(6, 0, text);
         n.Set(7, 0, uint32_t(std::strlen(text)));
-        n.Set(9, "pdd", 0, NameEquals);
+        n.Set(9, "xdd", 0, NameEquals); // not the address of the text (ours is a literal): NameEquals logs its characters
         n.value[1] = r() % 2 ? (r() | 1) : (r() & 0xffffff00);
         Obj &res = F(kRes0 + i);
         res.Set(6, 0, r() % 4 == 0 ? 0 : r());
@@ -303,7 +304,7 @@ void Capture(Blob &b)
     }
     b.push_back(0xc0e0);
     CaptureList(b, m->mHoods);
-    b.push_back(m->mCursor == nullptr ? 0xc001 : m->mCursor->mIsNil ? 0xc002 : 0xc003);
+    b.push_back(!m->mCursor._Ptr ? 0xc001 : m->mCursor == m->mHoodsById.end() ? 0xc002 : 0xc003);
     for (char c : gNameArg.text) b.push_back(uint8_t(c));
     CaptureFakes(b, kValueKinds);
     b.push_back(0xe7e7);

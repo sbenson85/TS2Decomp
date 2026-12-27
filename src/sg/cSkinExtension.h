@@ -88,7 +88,7 @@ static_assert(sizeof(cSkinRef) == 4, "a counted pointer is one word");
 // C4250 ("inherits ... via dominance"): intended, as cDataListExtension's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cSkinExtension final : public cExtension, public virtual cISkinExtension {
+class cSkinExtension : public cExtension, public virtual cISkinExtension {
 public:
     static constexpr uint32_t kClassId = 0xfca0e8b3;
     static constexpr uint32_t kVersion = 1; // the type-info record's version (0xa97e50)
@@ -136,7 +136,7 @@ public:
     uint32_t GetRefCount() override;
 
 private:
-    union { cRZString mName; };                             // +0x18: built and destroyed by hand (Construct)
+    cRZString mName;                                        // +0x18
     uint32_t mWord = 0;                                     // +0x38
     std::vector<std::pair<cSkinRef, cSkinRef>> mPairs;      // +0x3c
     std::vector<std::pair<std::string, std::string>> mNameMap; // +0x48 (the game's: pairs of cRZStrings)
@@ -146,7 +146,8 @@ private:
 
 // 0xaea060 (__cdecl, lane VS): `node`'s skin extension after `previous` (its first when null), searched from the
 // extension after `previous` (null when there is none: then no search). Not counted: the search's count is released
-// before the answer is returned (the node keeps the extension).
+// before the answer is returned (the node keeps the extension). `node` must not be null: the original calls it
+// unchecked, and every caller passes a node it holds.
 cISkinExtension *__cdecl NextSkinExtension(cIObjectGraphNode *node, cISkinExtension *previous);
 
 } // namespace nGZSceneGraph

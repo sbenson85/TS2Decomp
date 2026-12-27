@@ -5,6 +5,7 @@
 #include "gz/cIGZPropertySet.h" // cIGZPropertySetString, GZServiceString
 #include "rz/RZAutoRef.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <new>
 
@@ -18,7 +19,7 @@ namespace {
 float ReadBoundsInflate()
 {
     RZAutoRef settings{nullptr};
-    auto *const framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+    cIGZFrameWork *const framework = RZFramework();
     if (framework != nullptr)
         framework->GetSystemService(cLightRefNodeImpl::kSettingsService, cLightRefNodeImpl::kSettingsIid,
                                     &settings.mObject);

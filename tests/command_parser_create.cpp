@@ -24,6 +24,7 @@
 #define NOMINMAX
 #include "code_patch.h"
 #include "command_parser_env.h"
+#include "gz/cBaseParser.h"
 #include "gz/MacroDefinition.h"
 #include "rz/RZMemory.h"
 
@@ -134,7 +135,7 @@ uint32_t __fastcall ParserRun(void *self, void *, uint32_t text)
         break;
     }
     case 5: *reinterpret_cast<uint32_t *>(gState + 0xfc) += 4; break;
-    case 6: cp::ThrowFormatted("line failed (%d)", gCalls); break;
+    case 6: throw cp::cError("line failed (%d)", gCalls); break;
     default: break;
     }
     return 0;
@@ -168,7 +169,7 @@ DIFF_TEST(cCreateCommand_Execute, 0xaffe10)
     // Ours too: cArguments (ours, standalone shape) allocates through RZMemory::Malloc / Free.
     shape::StandIn rzMalloc(0x1be3b0, &RZMemory::Malloc, &TestRzMalloc);
     shape::StandIn rzFree(0x1be3a1, &RZMemory::Free, &TestRzFree);
-    shape::StandIn expand(0xb06920, &cp::cMacroParser::ExpandParameters, &StandExpand);
+    shape::StandIn expand(0xb06920, &cp::cBaseParser::ExpandParameters, &StandExpand);
     static FakeVTable paramsVt{7};
     paramsVt.Set<7>(0);
     ExecuteTest<cp::cCreateCommand>(

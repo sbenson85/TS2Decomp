@@ -73,13 +73,14 @@ namespace recursive_view {
 // frame's space: normal' = transpose(inverse(matrix)) * normal (the inverse 0x19cb30), d' = d - normal' . offset. `out`
 // is written as it goes (an `out` that is `in` sees the new values).
 void PlaneToFrame(const AffineTransform3 *frame, float *out, const float *in);
-// 0x1a6760 (__thiscall on a 3x3, ret 4; returns this): this -= other, element by element.
-float *Subtract3(float *self, const float *other);
+// 0x1a6760 (__thiscall on a 3x3, ret 4; returns this, here lhs): lhs -= rhs, element by element.
+float *Subtract3(float *lhs, const float *rhs);
 // 0x1a65e0 (__cdecl; returns out): the transpose of a 4x4, read in order (an `out` that is `m` gets the partly
 // transposed result the original gives).
 float *__cdecl Transpose4(float *out, const float *m);
-// 0x1a6690 (__thiscall on a 4x4, ret 4; returns this): this = this x b (Matrix4Multiply into a temporary, copied back).
-float *MultiplyBy4(float *self, const float *b);
+// 0x1a6690 (__thiscall on a 4x4, ret 4; returns this, here lhs): lhs = lhs x rhs (Matrix4Multiply into a temporary,
+// copied back).
+float *MultiplyBy4(float *lhs, const float *rhs);
 // 0xa6c430 (__cdecl; returns out): `frame` followed by the reflection about `plane` (carried into the frame first), with
 // its x axis turned back (the matrix's first row negated) so the mirrored eye keeps its handedness; flags 3.
 AffineTransform3 *__cdecl Reflect(AffineTransform3 *out, const AffineTransform3 *frame, const float *plane);

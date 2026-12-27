@@ -4,7 +4,6 @@
 #include "sg/cLightingManagerDetail.h"
 
 #include "compgeom/ConvexMath.h"
-#include "game/game.h"
 #include "sg/cIDiffusionLightExtension.h"
 #include "sg/SGNodeInterfaces.h"
 
@@ -19,13 +18,13 @@ using nGZCompGeom::convex::AddS;
 using nGZCompGeom::convex::MulS;
 using nGZCompGeom::convex::SubS;
 
-constexpr uint32_t kAngleOffset = 0xda20ec; // the float taken from the angle first
+constexpr float kQuarterTurn = 1.5707964f; // 0xda20ec: the float taken from the angle first
 
 } // namespace
 
 void cPortalLight::PlaceCorners()
 {
-    const double angle = static_cast<double>(SubS(mAngle, *GameAddress<const float>(kAngleOffset)));
+    const double angle = static_cast<double>(SubS(mAngle, kQuarterTurn));
     const float s = static_cast<float>(std::sin(angle));
     const float c = static_cast<float>(std::cos(angle));
     // The box's two points turned by the angle (comiss / cmova below: the first of a pair unless the other is smaller,
@@ -48,7 +47,7 @@ void cPortalLight::FillFromExtension(nGZSceneGraph::cICompositionTreeNode *start
     for (;;) {
         for (nGZSceneGraph::cIExtension *extension = node->GetFirstExtension(); extension;
              extension = extension->GetNext()) {
-            DropHeld(reinterpret_cast<void *&>(held));
+            Drop(held);
             if (extension->QueryInterface(cIDiffusionLightExtension::kIid, reinterpret_cast<void **>(&held))) break;
         }
         nGZSceneGraph::cICompositionTreeNode *const parent = node->GetParent(); // also asked after a find
@@ -58,8 +57,8 @@ void cPortalLight::FillFromExtension(nGZSceneGraph::cICompositionTreeNode *start
     if (!held) return;
     // The original passes its reference on to a second one: the first released, then the second counted (the same
     // object; the node keeps its extension alive meanwhile).
-    ReleaseThroughBase(held);
-    AddRefThroughBase(held);
+    held->Release();
+    held->AddRef();
     std::memcpy(mSourceMin, held->GetSourceMin(), 8);
     std::memcpy(mSourceMax, held->GetSourceMax(), 8);
     const float intensity = held->GetSourceIntensity();
@@ -73,7 +72,7 @@ void cPortalLight::FillFromExtension(nGZSceneGraph::cICompositionTreeNode *start
     mWallIntensityScale = held->GetSourceWallIntensityScale();
     mFloorIntensityScale = held->GetSourceFloorIntensityScale();
     mInterFloorFalloff = held->GetSourceInterFloorFalloff();
-    ReleaseThroughBase(held);
+    held->Release();
 }
 
 } // namespace nTSSG

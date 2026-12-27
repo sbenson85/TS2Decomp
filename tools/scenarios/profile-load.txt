@@ -1,0 +1,20 @@
+# Where loading's time goes (TS2HOST_PROFILE=1; docs/coverage.md "Where the time goes"). Phases: start, window, menu,
+# hood-load, hood-notices, hood-idle, lot-load, lot-live, lot-running. Run with -ResetUserData.
+start; wait:5
+ctl:atframe 900 mark menu
+ctl:atframe 950 click 1004 660     # Belladonna Cove thumbnail
+ctl:atframe 1100 mark hood-load
+ctl:atframe 1100 click 1216 1022   # Play
+ctl:atframe 3300 mark hood-notices
+ctl:atframe 3300 click 1272 858    # OK on the "expansion packs have no neighbourhood" notice
+ctl:atframe 3500 click 1280 962    # close the welcome album
+ctl:atframe 4100 mark hood-idle
+ctl:atframe 4200 mark lot-load
+ctl:atframe 4200 loadlot 6
+ctl:atframe 4200 aftersimframes 300 mark lot-live
+ctl:atframe 4200 aftersimframes 600 mark lot-running
+until:control: mark menu,300
+until:control: mark hood-idle,420
+until:control: mark lot-running,600
+wait:12                            # one more 10 s write of the profile after the last mark
+stop

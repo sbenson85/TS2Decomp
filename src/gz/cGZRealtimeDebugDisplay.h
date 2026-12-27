@@ -40,7 +40,7 @@ class cGZRTDEntry {
 public:
     static constexpr uint32_t kSize = 0x2c;
 
-    explicit cGZRTDEntry(uint32_t key); // 0x970399 (ret 4): kind and count 0, an empty name
+    explicit cGZRTDEntry(const void *key); // 0x970399 (ret 4): kind and count 0, an empty name
     cGZRTDEntry(const cGZRTDEntry &) = delete;
     cGZRTDEntry &operator=(const cGZRTDEntry &) = delete;
 
@@ -51,7 +51,7 @@ public:
     uint8_t mKind;  // +4: 0, 1 or 2 (which add slot made it)
     uint8_t mRefs;  // +5
                     // +6, +7: never written (the constructor stores the word at +4 and the dword at +8)
-    uint32_t mKey;  // +8: the kind 0 key (AddEntry0's argument; 0 for value entries)
+    const void *mKey; // +8: the kind 0 key (AddEntry0's argument; 0 for value entries)
     union {
         cRZString mName; // +0xc: built empty (0x144f5b), never set by the display
     };
@@ -61,29 +61,34 @@ static_assert(offsetof(cGZRTDEntry, mKind) == 4 && offsetof(cGZRTDEntry, mRefs) 
                   offsetof(cGZRTDEntry, mKey) == 8 && offsetof(cGZRTDEntry, mName) == 0xc,
               "cGZRTDEntry layout");
 
-// cGZRTDValueEntry (vtable 0xe5b0e4, 3 slots: AddRef / Release the base's through jump stubs; 0x54 bytes): an entry with
-// a second key and a value, and private copies of a list of texts.
+// cGZRTDValueEntry (vtable 0xe5b0e4, 3 slots: AddRef / Release the base's through jump stubs; 0x54 bytes): an entry over
+// an array of numbers that its owner keeps up to date (the array's address is the key), and private copies of a list of
+// texts. The debug display's window draws the numbers as a bar of coloured lengths (gz/cGZWinDebugDisplay.h).
 class cGZRTDValueEntry : public cGZRTDEntry {
 public:
     static constexpr uint32_t kSize = 0x54;
 
-    cGZRTDValueEntry(uint32_t key, uint32_t value); // 0x9703bd (ret 8)
-    // 0x9703fc (ret 0x10): each of the `count` texts AddRef'd (never released: ORIGINAL-BUG) and copied into a new
+    cGZRTDValueEntry(const float *values, uint32_t count); // 0x9703bd (ret 8)
+    // 0x9703fc (ret 0x10): each of the `textCount` texts AddRef'd (never released: ORIGINAL-BUG) and copied into a new
     // cRZString (counted once), in order.
-    cGZRTDValueEntry(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count);
+    cGZRTDValueEntry(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount);
     ~cGZRTDValueEntry() override; // 0x97050e (deleting 0x97059e): the first mTextCount copies released
 
-    uint32_t mValueKey;                 // +0x2c: the kind 1 / 2 key
-    uint32_t mValue;                    // +0x30
+    // 0x970924: whether a value is more than 1 away from the one last kept (always, the first time there are any); if
+    // so, all are kept.
+    bool KeepChangedValues();
+
+    const float *mValues;               // +0x2c: the owner's array, read as it is at the time; the kind 1 / 2 key
+    uint32_t mValueCount;               // +0x30
     cIGZString *const *mTexts;          // +0x34: the caller's array, kept as given (0 from the two-argument constructor)
     uint32_t mTextCount;                // +0x38
-    std::vector<uint32_t> mUnused;      // +0x3c: always empty (built empty, freed by the destructor, nothing else)
+    std::vector<float> mKeptValues;     // +0x3c: by KeepChangedValues; empty until its first call
     std::vector<cRZString *> mCopies;   // +0x48: the copies (each counted)
 };
 static_assert(sizeof(cGZRTDValueEntry) == cGZRTDValueEntry::kSize, "cGZRTDValueEntry size (the add slots' new; the deleting destructor's delete)");
-static_assert(offsetof(cGZRTDValueEntry, mValueKey) == 0x2c && offsetof(cGZRTDValueEntry, mValue) == 0x30 &&
+static_assert(offsetof(cGZRTDValueEntry, mValues) == 0x2c && offsetof(cGZRTDValueEntry, mValueCount) == 0x30 &&
                   offsetof(cGZRTDValueEntry, mTexts) == 0x34 && offsetof(cGZRTDValueEntry, mTextCount) == 0x38 &&
-                  offsetof(cGZRTDValueEntry, mUnused) == 0x3c && offsetof(cGZRTDValueEntry, mCopies) == 0x48,
+                  offsetof(cGZRTDValueEntry, mKeptValues) == 0x3c && offsetof(cGZRTDValueEntry, mCopies) == 0x48,
               "cGZRTDValueEntry layout");
 
 } // namespace gz
@@ -96,14 +101,14 @@ public:
     virtual uint8_t Show() = 0;                                  // 3 (0x970c12): the post's result byte is left in al
     virtual uint8_t Hide() = 0;                                  // 4 (0x9708a7): likewise
     virtual bool IsVisible() = 0;                                // 5 (folded 0x1458b0)
-    virtual bool AddEntry0(uint32_t key) = 0;                    // 6 (0x9706fc, ret 4)
-    virtual bool RemoveEntry0(uint32_t key) = 0;                 // 7 (0x970aae, ret 4)
-    virtual bool AddTextEntry1(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count) = 0; // 8 (0x970669, ret 0x10)
-    virtual bool AddEntry1(uint32_t key, uint32_t value) = 0;    // 9 (0x9705dc, ret 8)
-    virtual bool RemoveEntry1(uint32_t key) = 0;                 // 10 (0x9709fc, ret 4)
-    virtual bool AddTextEntry0(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count) = 0; // 11 (0x970818, ret 0x10)
-    virtual bool AddEntry2(uint32_t key, uint32_t value) = 0;    // 12 (0x97078b, ret 8)
-    virtual bool RemoveEntry2(uint32_t key) = 0;                 // 13 (0x970b60, ret 4)
+    virtual bool AddEntry0(const void *key) = 0;                    // 6 (0x9706fc, ret 4)
+    virtual bool RemoveEntry0(const void *key) = 0;                 // 7 (0x970aae, ret 4)
+    virtual bool AddTextEntry1(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount) = 0; // 8 (0x970669, ret 0x10)
+    virtual bool AddEntry1(const float *values, uint32_t count) = 0;    // 9 (0x9705dc, ret 8)
+    virtual bool RemoveEntry1(const float *values) = 0;                 // 10 (0x9709fc, ret 4)
+    virtual bool AddTextEntry0(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount) = 0; // 11 (0x970818, ret 0x10)
+    virtual bool AddEntry2(const float *values, uint32_t count) = 0;    // 12 (0x97078b, ret 8)
+    virtual bool RemoveEntry2(const float *values) = 0;                 // 13 (0x970b60, ret 4)
 };
 
 class cGZRealtimeDebugDisplay : public rz::cRZSystemService, public cIGZRealtimeDebugDisplay {
@@ -141,14 +146,14 @@ public:
     uint8_t Show() override;
     uint8_t Hide() override;
     bool IsVisible() override;
-    bool AddEntry0(uint32_t key) override;
-    bool RemoveEntry0(uint32_t key) override;
-    bool AddTextEntry1(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count) override;
-    bool AddEntry1(uint32_t key, uint32_t value) override;
-    bool RemoveEntry1(uint32_t key) override;
-    bool AddTextEntry0(uint32_t key, uint32_t value, cIGZString *const *texts, uint32_t count) override;
-    bool AddEntry2(uint32_t key, uint32_t value) override;
-    bool RemoveEntry2(uint32_t key) override;
+    bool AddEntry0(const void *key) override;
+    bool RemoveEntry0(const void *key) override;
+    bool AddTextEntry1(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount) override;
+    bool AddEntry1(const float *values, uint32_t count) override;
+    bool RemoveEntry1(const float *values) override;
+    bool AddTextEntry0(const float *values, uint32_t count, cIGZString *const *texts, uint32_t textCount) override;
+    bool AddEntry2(const float *values, uint32_t count) override;
+    bool RemoveEntry2(const float *values) override;
 
     // +0x00 .. +0x1b: cRZSystemService; +0x1c: the cIGZRealtimeDebugDisplay face's vtable
     bool mVisible;                            // +0x20 Show / Hide

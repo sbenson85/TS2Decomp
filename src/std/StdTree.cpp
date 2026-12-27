@@ -1,6 +1,7 @@
 #include "std/StdTree.h"
 
-#include <map>
+#include <cstddef>
+#include <cstring>
 #include <new>
 
 // Each function follows the disassembly step by step (see the RVAs in StdTree.h). Stores happen in
@@ -35,17 +36,17 @@ StdTreeBound *StdTreeHead::FindLowerBound(StdTreeBound *out, const uint32_t *key
     StdTreeNode *head = this->head;
     StdTreeNode *node = head->parent;
     out->node = node;
-    out->wentLeft = 0;
+    out->wentLeft = kStdTreeRight;
     out->bound = head;
     if (node->isNil) return out;
 
     uint32_t wanted = *key;
     while (!node->isNil) {
         out->node = node;
-        out->wentLeft = 0;
+        out->wentLeft = kStdTreeRight;
         if (node->key >= wanted) { // unsigned, as the original's jae
             out->bound = node;
-            out->wentLeft = 1;
+            out->wentLeft = kStdTreeLeft;
             node = node->left;
         } else {
             node = node->right;
@@ -59,17 +60,17 @@ StdTreeBound *StdTreeHead::FindLowerBoundSigned(StdTreeBound *out, const int32_t
     StdTreeNode *head = this->head;
     StdTreeNode *node = head->parent;
     out->node = node;
-    out->wentLeft = 0;
+    out->wentLeft = kStdTreeRight;
     out->bound = head;
     if (node->isNil) return out;
 
     int32_t wanted = *key;
     while (!node->isNil) {
         out->node = node;
-        out->wentLeft = 0;
+        out->wentLeft = kStdTreeRight;
         if (static_cast<int32_t>(node->key) >= wanted) { // signed, as the original's jge
             out->bound = node;
-            out->wentLeft = 1;
+            out->wentLeft = kStdTreeLeft;
             node = node->left;
         } else {
             node = node->right;
@@ -83,14 +84,15 @@ StdTreeBound *StdTreeHead::FindLowerBoundKey4(StdTreeBound *out, const uint32_t 
     StdTreeNode *head = this->head;
     StdTreeNode *node = head->parent;
     out->node = node;
-    out->wentLeft = 0;
+    out->wentLeft = kStdTreeRight;
     out->bound = head;
     if (node->isNil) return out;
 
     while (!node->isNil) {
         out->node = node;
-        // The node's key words are at +0x10..+0x1f, so the key words start at word 4 of the node.
-        const uint32_t *w = reinterpret_cast<const uint32_t *>(node) + 4;
+        // The node's four key words are at +0x10..+0x1f: the key field and the first words of mapped.
+        uint32_t w[4];
+        std::memcpy(w, reinterpret_cast<const unsigned char *>(node) + offsetof(StdTreeNode, key), sizeof(w));
         bool nodeLess;
         if (w[0] != key[0]) nodeLess = w[0] < key[0];
         else if (w[1] != key[1]) nodeLess = w[1] < key[1];
@@ -98,10 +100,10 @@ StdTreeBound *StdTreeHead::FindLowerBoundKey4(StdTreeBound *out, const uint32_t 
         else nodeLess = w[2] < key[2];
         if (!nodeLess) {
             out->bound = node;
-            out->wentLeft = 1;
+            out->wentLeft = kStdTreeLeft;
             node = node->left;
         } else {
-            out->wentLeft = 0;
+            out->wentLeft = kStdTreeRight;
             node = node->right;
         }
     }
@@ -110,14 +112,21 @@ StdTreeBound *StdTreeHead::FindLowerBoundKey4(StdTreeBound *out, const uint32_t 
 
 StdTreeNode *StdTreeHead::Find(const uint32_t *key)
 {
-    // The map object is laid out as std::map (head pointer, then size), so the library's find runs
-    // on it directly. Its iterator is the node pointer; end() is the head.
-    static_assert(sizeof(std::map<uint32_t, uint32_t>) == 8, "std::map layout");
-    auto *map = reinterpret_cast<std::map<uint32_t, uint32_t> *>(this);
-    return reinterpret_cast<StdTreeNode *>(map->find(*key)._Ptr);
+    // The library's find: the lower bound (the last node whose key is not less than *key), then end()
+    // unless its key is *key.
+    StdTreeNode *bound = head;
+    for (StdTreeNode *node = head->parent; !node->isNil;) {
+        if (node->key < *key) {
+            node = node->right;
+        } else {
+            bound = node;
+            node = node->left;
+        }
+    }
+    return bound != head && !(*key < bound->key) ? bound : head;
 }
 
-StdTreeNode *StdTreeHead::InsertAt(StdTreeNode *where, uint32_t addLeft, StdTreeNode *node)
+StdTreeNode *StdTreeHead::InsertAt(StdTreeNode *where, StdTreeChild addLeft, StdTreeNode *node)
 {
     StdTreeNode *head = this->head;
     ++size;
@@ -131,7 +140,7 @@ StdTreeNode *StdTreeHead::InsertAt(StdTreeNode *where, uint32_t addLeft, StdTree
         return node;
     }
 
-    if (addLeft != 0) {
+    if (addLeft != kStdTreeRight) {
         where->left = node;
         if (where == head->left) head->left = node;
     } else {

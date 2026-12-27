@@ -34,10 +34,10 @@ public:
     virtual cGZRect *GetBounds(cGZRect *bounds) = 0;            // slot 5: the target's drawable area, written and returned
     virtual void SetClip(const cGZRect *clip) = 0;              // slot 6
     virtual void SetColors(uint32_t first, uint32_t count, const uint32_t *argb) = 0; // slot 7: the context's four
-    virtual void vf8(uint32_t value) = 0;                       // slot 8: the state word (context +0x48)
-    virtual void vf9(uint8_t value) = 0;                        // slot 9: the state byte +0x46
-    virtual void vf10(uint8_t value) = 0;                       // slot 10: the state byte +0x45
-    virtual void vf11(uint8_t value) = 0;                       // slot 11: the state byte +0x44
+    virtual void SetBlendMode(uint32_t mode) = 0;               // slot 8: the context's BlendMode
+    virtual void SetPremultipliedAlpha(uint8_t on) = 0;         // slot 9
+    virtual void SetTextureModulate(uint8_t on) = 0;            // slot 10
+    virtual void SetAntialias(uint8_t on) = 0;                  // slot 11
     virtual void SetLineWidth(float width) = 0;                 // slot 12
     virtual void SetGradient(const float *coefficients, float x, float y) = 0; // slot 13: null clears it
     // slot 14: a texture drawn at (x, y) scaled by (sx, sy); null clears it. Writes the area it covers to `area` and
@@ -45,9 +45,9 @@ public:
     virtual bool SetTexture(cIGZUnknown *texture, float x, float y, float sx, float sy, cGZRect *area) = 0;
     virtual void ClearTextureClip() = 0;                        // slot 15
     virtual void SetTextureClip(const cGZRect *clip) = 0;       // slot 16
-    virtual void vf17() = 0;                                    // slot 17
-    virtual void vf18() = 0;                                    // slot 18
-    virtual void vf19() = 0;                                    // slot 19
+    virtual void Flush() = 0;                                   // slot 17: what is batched drawn now
+    virtual void BeginBatch() = 0;                              // slot 18: the context's outermost BeginBatch
+    virtual void EndBatch() = 0;                                // slot 19: its outermost EndBatch
     // slot 20: the target's pixels for direct access (cGZDrawContextAsBuffer's Lock and GetPixel ask through the
     // context's slot 47); false when the engine cannot give them.
     virtual bool LockSurface(cGZDrawSurface *surface, uint32_t readOnly) = 0;
@@ -69,19 +69,19 @@ public:
 };
 
 // cIGZBufferHardwareCache (nGZGraphic4::cDraw2DBufferHardwareCache, vtable 0xd9c558): a 2D texture made from a buffer.
-// The draw system's view: the slots its Trim, FlushAll and statistics call.
+// The view of the draw system (Trim, FlushAll, statistics) and of the buffer it caches (cGZBuffer: Attach, Invalidate).
 class cIGZBufferHardwareCache : public cIGZUnknown {
 public:
-    virtual void vf3(uint32_t) = 0;        // 0x1501b0 (ret 4)
-    virtual void vf4() = 0;
-    virtual void vf5() = 0;
-    virtual void Unload() = 0;             // slot 6: the texture let go
-    virtual cIGZBuffer *GetBuffer() = 0;   // slot 7: the buffer it was made from
-    virtual void vf8() = 0;
-    virtual void vf9() = 0;
-    virtual bool IsLoaded() = 0;           // slot 10: a texture is held
-    virtual void vf11(uint32_t) = 0;       // 0x151480 (ret 4)
-    virtual uint32_t GetLastUseTick() = 0; // slot 12: the draw system tick it was last drawn at
+    virtual bool Attach(cIGZBuffer *buffer) = 0; // slot 3 (0x1501b0, ret 4): made from `buffer`; false when refused
+    virtual void Detach() = 0;                   // slot 4: unloaded, nothing kept
+    virtual bool LoadForTick(uint32_t tick) = 0; // slot 5 (ret 4): Load(tick) for the draw system's tick
+    virtual void Unload() = 0;                   // slot 6: the texture let go
+    virtual cIGZBuffer *GetBuffer() = 0;         // slot 7: the buffer it was made from
+    virtual bool IsStale() = 0;                  // slot 8: the pixels need copying again
+    virtual void Invalidate() = 0;               // slot 9: the buffer's pixels or transparency changed
+    virtual bool IsLoaded() = 0;                 // slot 10: a texture is held
+    virtual bool Load(uint32_t tick) = 0;        // slot 11 (0x151480, ret 4)
+    virtual uint32_t GetLastUseTick() = 0;       // slot 12: the draw system tick it was last drawn at
 };
 
 // cIGZDrawSystem (cGZDrawSystem's primary face, 21 slots; src/gz/cGZDrawSystem.h).
@@ -110,7 +110,9 @@ public:
     virtual uint32_t GetTick() = 0;                                                     // slot 15
     virtual void GetHardwareCacheUsage(uint32_t *count, uint32_t *bytes) = 0;           // slot 16: the loaded ones
     virtual void GetTransientBufferUsage(uint32_t *count, uint32_t *ready, uint32_t *bytes) = 0; // slot 17
-    virtual bool vf18(uint32_t, uint32_t) = 0;          // slot 18: false (its two stack words unread)
+    // slot 18: total buffer count and bytes out-parameters (cTSWinProcUITool 0x676f10); this build's cGZDrawSystem
+    // implementation (0x8c08c0) answers false without writing them.
+    virtual bool UnidentifiedSlot18(uint32_t *total, uint32_t *totalBytes) = 0;         // slot 18: false
     virtual void SetFlag(bool value) = 0;                                               // slot 19
     virtual bool GetFlag() = 0;                                                         // slot 20
 };

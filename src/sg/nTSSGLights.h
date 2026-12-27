@@ -21,7 +21,7 @@
 // game's vtables of the six classes are stored by nothing that runs: their destructors, deleting destructors, own slot
 // bodies and class-specific thunks are in effect through those callers.
 //
-// GetParams' second argument (slot 50, `unused` in cIStandardLight) is the cShaderApplyItem being lit: the light-map
+// GetParams' second argument (slot 50) is the ShaderFrame being lit: the light-map
 // ambient and the height-map shadow read its draw record (+0x2c) and bones (+0xc, +0x14); the other lights ignore it.
 #include "sg/cLightLevels.h"
 #include "sg/cPointLight.h"
@@ -61,7 +61,7 @@ public:
     // 50 (0x3c8a00, ret 8): the item's position (its draw record's object, slot 54), clamped into the world (the world
     // service's cached DB, when it has one and the point is outside), its tile (TileUnder), the light map's colour at
     // {x, y, the tile's level as an integer word} (its slot 16), mixed with the colour; then five zeros.
-    void GetParams(float *out, uint32_t item) override;
+    void GetParams(float *out, const nGZSceneGraph::ShaderFrame *item) override;
 
     cIGZUnknown *mLightMap; // +0x68 (nTSSG::cLightMapManager)
     float mWeight;          // +0x6c
@@ -84,7 +84,7 @@ public:
     // 50 (0x3c8cc0, ret 8): colour * intensity * the visibility, the factor, then four zeros. The visibility (1 at first)
     // is the manager's slot 32 at: the object's placement (a portal); else, for an object answering its slot 48 (0x17), the
     // top centre of its bone set's box (0.1 above); else (unless it is in NoHMShadow) the centre of its record's box.
-    void GetParams(float *out, uint32_t item) override;
+    void GetParams(float *out, const nGZSceneGraph::ShaderFrame *item) override;
 
     cIGZUnknown *mManager;     // +0x68 (nTSSG::cLightingManager)
     float mValue;              // +0x6c (no body of the class reads it)

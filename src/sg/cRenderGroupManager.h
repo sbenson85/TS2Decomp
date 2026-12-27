@@ -25,7 +25,7 @@ struct RenderGroupNameLess {
     bool operator()(const std::string &a, const std::string &b) const;
 };
 
-class cRenderGroupManager final : public cIRenderGroupRegistry {
+class cRenderGroupManager : public cIRenderGroupRegistry {
 public:
     static constexpr uint32_t kIid = 0xc9737f2c;
     static constexpr uint32_t kMaxGroups = 32;

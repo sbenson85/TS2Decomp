@@ -21,6 +21,7 @@
 #include "sg/cMaterialManager.h"
 #include "sg/cShader.h"
 
+#include <bit>
 #include <cmath>
 #include <utility>
 
@@ -152,7 +153,7 @@ uint32_t GetVariant(svcfx::Obj *, uint32_t *args)
 uint32_t GetInfo(svcfx::Obj *, uint32_t *args)
 {
     auto *const out = reinterpret_cast<MaterialInfo *>(static_cast<uintptr_t>(args[0]));
-    out->nameHash = Mix(args[1], 0x33);
+    out->name = std::bit_cast<const char *>(Mix(args[1], 0x33));
     out->material = nullptr;
     out->parsed = nullptr;
     out->references = 1;
@@ -174,7 +175,7 @@ void SubsetsWorld(std::mt19937 &gen)
         ShaderInfo &info = gShaderInfo[i];
         std::memset(&info, 0, sizeof info);
         info.mFirstPass = gen() % 5 == 0 ? nullptr : reinterpret_cast<nGZSceneGraph::ShaderPass *>(0x1000u + i);
-        info.m84 = gen() % 3 == 0 ? gen() : gen() % 6;
+        info.mLayer = gen() % 3 == 0 ? gen() : gen() % 6;
         for (uint8_t &b : info.mFlags) b = static_cast<uint8_t>(gen() % 3 == 0 ? 0 : gen());
         svcfx::F(kShader0 + i).Set(9, "", &info);
     }
@@ -183,7 +184,7 @@ void SubsetsWorld(std::mt19937 &gen)
     for (unsigned g = 0; g < kGeometries; ++g) {
         GeometryInfo &info = gInfo[g];
         info.mSubsets = gen() % (kMaxSubsets + 1);
-        info.mWord04 = gen();
+        info.mUnidentified04 = gen();
         const bool boned = gen() % 4 != 0;
         info.mBones = boned ? 1 + gen() % kMaxBones : 0;
         info.mBoneFrames = gBind[g];
@@ -197,7 +198,7 @@ void SubsetsWorld(std::mt19937 &gen)
             subset.mWords[0] = gen();
             subset.mWords[1] = gen();
             subset.mLayer = static_cast<int32_t>(gen() % 7) - 3;
-            subset.mFormat = reinterpret_cast<nGZSceneGraph::cIGeometryFormat *>(&svcfx::F(kFormat0 + gen() % 2));
+            subset.mFormat = reinterpret_cast<nGZGraphic4::cIVertexFormat *>(&svcfx::F(kFormat0 + gen() % 2));
             subset.mBoneCount = !boned || gen() % 3 == 0 ? 0 : gen() % 6 == 0 ? gen() : 1 + gen() % 4;
             gBoneIndex[g][s] = boned ? static_cast<int32_t>(gen() % info.mBones) : 0;
             subset.mBoneIndices = &gBoneIndex[g][s];
@@ -263,9 +264,10 @@ void SubsetsObject(std::mt19937 &gen, int side)
         self->mPassStack.push_back(&pass);
     }
     for (uint8_t &s : self->mSwitches) s = gen() % 4 != 0;
-    for (uint32_t &w : self->mWords84) w = gen();
-    self->mWords84[2] = gen() % self->mPassStack.back()->mNodes.size();
-    self->mWords84[3] = 0;
+    for (uint32_t *w : {&self->mCurrentAmbientCount, &self->mLightEntryIndex, &self->mNodeIndex, &self->mBoneFrameCount})
+        *w = gen();
+    self->mNodeIndex = gen() % self->mPassStack.back()->mNodes.size();
+    self->mBoneFrameCount = 0;
     self->mFrame = gen() % 8;
     const uint32_t n = gen() % 5;
     for (uint32_t i = 0; i < n; ++i) {
@@ -281,7 +283,7 @@ void SubsetsObject(std::mt19937 &gen, int side)
     }
     if (gen() % 3 == 0) self->mItems.reserve(n + gen() % 8);
     self->mSortedCount = n ? gen() % (n + 1) : 0;
-    self->mWordE4 = self->mSortedCount && gen() % 2 ? gen() % self->mSortedCount : self->mSortedCount;
+    self->mNodeFirstSorted = self->mSortedCount && gen() % 2 ? gen() % self->mSortedCount : self->mSortedCount;
     LightRecords(gen, self, 6);
     LightBytes(gen, self);
     LightCache(gen, 6);
@@ -298,7 +300,7 @@ void CaptureSubsets(Blob &o, const LightPointers &pointers)
         std::memcpy(words, &item, sizeof item);
         words[offsetof(DrawItem, mPlacement) / 4] = NormPtr(item.mPlacement);
         words[offsetof(DrawItem, mRecord) / 4] = NormPtr(item.mRecord);
-        words[offsetof(DrawItem, mWord3c) / 4] = pointers.Item(self, item);
+        words[offsetof(DrawItem, mLightBlock) / 4] = pointers.Item(self, item);
         o.insert(o.end(), std::begin(words), std::end(words));
     }
     VectorShape(o, self->mBoneFrames);
@@ -373,19 +375,19 @@ DIFF_TEST(sg_display_list_subsets, 0xa9e700)
             for (unsigned call = 0; call < calls; ++call) {
                 if (call) {
                     const uint32_t change = gen() % 7;
-                    if (change == 0) self->mWords84[3] = 0;
+                    if (change == 0) self->mBoneFrameCount = 0;
                     if (change == 1) self->mSortedCount = gen() % (self->mSortedCount + 1);
-                    if (change == 2) self->mWords84[2] = gen() % self->mPassStack.back()->mNodes.size();
-                    if (change == 3) self->mWordE4 = self->mSortedCount ? gen() % self->mSortedCount : 0;
+                    if (change == 2) self->mNodeIndex = gen() % self->mPassStack.back()->mNodes.size();
+                    if (change == 3) self->mNodeFirstSorted = self->mSortedCount ? gen() % self->mSortedCount : 0;
                     if (change == 4) self->mSwitches[3 + gen() % 2] ^= 1;
                     if (change == 5 && self->mPassStack.size() > 1) self->mPassStack.pop_back();
-                    if (change == 6 && self->mCount54) {
-                        self->mRecords58[gen() % self->mCount54].mCurrent ^= 1;
+                    if (change == 6 && self->mLightCount) {
+                        self->mLightRecords[gen() % self->mLightCount].mCurrent ^= 1;
                         CurrentLights(self);
                     }
-                    if (self->mWordE4 > self->mSortedCount) self->mWordE4 = self->mSortedCount;
+                    if (self->mNodeFirstSorted > self->mSortedCount) self->mNodeFirstSorted = self->mSortedCount;
                     // The current record is always one of the top pass's (the game's +0x8c is DrawNode's index).
-                    self->mWords84[2] %= self->mPassStack.back()->mNodes.size();
+                    self->mNodeIndex %= self->mPassStack.back()->mNodes.size();
                 }
                 const unsigned g = gen() % kGeometries;
                 int32_t materials[kMaxSubsets];
@@ -393,7 +395,7 @@ DIFF_TEST(sg_display_list_subsets, 0xa9e700)
                 uint32_t words[kMaxSubsets];
                 for (uint32_t &w : words) w = gen();
                 const uint32_t *const subsetWords = gen() % 4 == 0 ? nullptr : words;
-                const uint32_t word24 = gen() % 3 == 0 ? 0 : gen();
+                const uint32_t blendEnable = gen() % 3 == 0 ? 0 : gen();
                 uint32_t layerStates[kMaxSubsets][2];
                 for (auto &state : layerStates) {
                     state[0] = gen() % 4 == 0 ? 0 : 1u << (gen() % 4);
@@ -409,7 +411,7 @@ DIFF_TEST(sg_display_list_subsets, 0xa9e700)
                 // The user data base: the items' draw slots, so their frame cache blobs (small ones meet last frame's).
                 const uint32_t base = gen() % 2 ? gen() % 1000 : gen() % 4;
                 pointers.Note(self);
-                Slot<SubsetsFn>(28)(gObject, &svcfx::F(kGeometry0 + g), flags, materials, &subsetWords, &word24,
+                Slot<SubsetsFn>(28)(gObject, &svcfx::F(kGeometry0 + g), flags, materials, &subsetWords, &blendEnable,
                                     gen() % 3 == 0 ? nullptr : layerStates, gen() % 4 == 0 ? nullptr : poses, base);
                 o.push_back(0x2800 + call);
                 CaptureSubsets(o, pointers);
@@ -440,14 +442,14 @@ DIFF_TEST(sg_display_list_grow_bone_frames, 0xaa2920)
             self->mBoneFrames.resize(size);
             for (FramePlacement &frame : self->mBoneFrames) MakeFrame(gen, frame);
             if (gen() % 3 == 0) self->mBoneFrames.reserve(size + gen() % 6);
-            self->mWords84[3] = size ? gen() % (size + 1) : 0;
+            self->mBoneFrameCount = size ? gen() % (size + 1) : 0;
             const uint32_t data = svcfx::P(self->mBoneFrames.data());
             const uint32_t bytes = static_cast<uint32_t>(self->mBoneFrames.capacity() * sizeof(FramePlacement));
             const uint32_t n = gen() % 7;
             uint32_t before[7];
             for (uint32_t i = 0; i < n; ++i) {
                 DrawItem item{};
-                item.mWord00 = 0xa0a00000u | i;
+                item.mMaterialName = reinterpret_cast<const char *>(uintptr_t(0xa0a00000u | i));
                 uint32_t p = 0x3000u + gen() % 64;
                 if (bytes && gen() % 4 != 0) p = data + gen() % (bytes + 0x40);
                 if (bytes && gen() % 8 == 0) p = data - 1 - gen() % 0x40;

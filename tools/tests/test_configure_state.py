@@ -26,6 +26,23 @@ if(NOT EXISTS "${TS2_PYTHON}")
 endif()
 execute_process(COMMAND git rev-parse --path-format=absolute --git-common-dir)
 include(FetchContent)
+if(EXISTS "${TS2_MAIN_CHECKOUT}/local/thirdparty/dl-lua/lua.tar.gz")
+endif()
+file(SHA256 cmake/lua-patch.cmake ts2_lua_patch) # in the command (so an edited script runs again)
+FetchContent_Declare(lua50 URL x)
+macro(ts2_fetch_library name archive url sha256)
+    if(EXISTS "${TS2_MAIN_CHECKOUT}/local/thirdparty/${archive}")
+    endif()
+    FetchContent_Declare(${name} URL "${url}")
+endmacro()
+file(SHA256 "${CMAKE_SOURCE_DIR}/cmake/ssl-patch.cmake" ts2_ssl_patch)
+ts2_fetch_library(openSSL dl-ssl/ssl.tar.gz
+                  https://example.org/ssl.tar.gz 05fd)
+file(STRINGS ${openSSL_SOURCE_DIR}/ts2/sources.txt ts2_ssl_sources)
+set(ts2_rsp CMakeFiles/mut.$<CONFIG>.rsp)
+file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/${ts2_rsp} CONTENT "\"$<JOIN:${x},\"\n\">\"\n")
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/mut/empty.c CONTENT "/* own source. */\n")
+file(WRITE ${CMAKE_BINARY_DIR}/gates.txt "${gates}")
 set(TS2_PCH_CONFIG_MACROS
     "^[ \t]*#[ \t]*define[ \t]+(_CRT_[A-Z_]+|_USE_MATH_DEFINES)")
 foreach(f ${TESTS} harness/main.cpp)
@@ -42,8 +59,21 @@ class Unsure(unittest.TestCase):
         for extra in ("find_package(Foo)\n", "find_program(X y)\n", "configure_file(a b)\n", "add_subdirectory(x)\n",
                       "set(A $ENV{PATH})\n", "file(READ x y)\n", "file(GLOB Z src/*.h)\n", "include(extra.cmake)\n",
                       "execute_process(COMMAND python x.py)\n", "if(EXISTS \"${OTHER}\")\nendif()\n",
-                      "if(a IS_NEWER_THAN b)\nendif()\n", "file(STRINGS ${g} v)\n"):
+                      "if(a IS_NEWER_THAN b)\nendif()\n", "file(STRINGS ${g} v)\n",
+                      "file(MD5 cmake/lua-patch.cmake v)\n", "file(SHA256 ${f} v)\n",
+                      "file(SHA256 C:/x.cmake v)\n", "file(STRINGS ${other_SOURCE_DIR}/list.txt v)\n",
+                      'file(STRINGS ${f} v REGEX "${TS2_PCH_CONFIG_MACROS}")\n', "file(sha256 cmake/lua-patch.cmake v)\n",
+                      "file(WRITE src/x.cpp y)\n", "file(WRITE ${CMAKE_BINARY_DIR}/${unset}.txt y)\n",
+                      "file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/x INPUT y)\n", "file(CONFIGURE OUTPUT x CONTENT y)\n",
+                      "ts2_fetch_library(png ${where} u s)\n", 'if(EXISTS "${TS2_MAIN_CHECKOUT}/local/${x}")\nendif()\n'):
             self.assertTrue(C.unsure(CMAKELISTS + extra), extra)
+
+    def test_the_repository_s_own_file_is_understood(self):
+        """Else every build of every checkout configures (lane 261224zr: 60 of the 87 s of a build with nothing to do)."""
+        text = (Path(C.__file__).parent.parent / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIsNone(C.unsure(text))
+        self.assertEqual(len(C.hashed(text)), len(C.file_calls(C.code_of(text), "SHA256")))
+        self.assertTrue(all(C.hashed(text).values()))
 
     def test_a_scan_it_cannot_read_is_refused(self):
         self.assertTrue(C.unsure(CMAKELISTS.replace('"^[ \\t]*#', '"#')))
@@ -86,7 +116,9 @@ class Check(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         root = self.root = Path(self.tmp.name).resolve() / "root"
         build = self.build = root / "build"
-        for d in ("src/sub", "tests", "harness", "build/CMakeFiles", "build/generated", "build/_deps/zydis-src"):
+        self.other = root.parent / "elsewhere/freetype-src"
+        for d in ("src/sub", "tests", "harness", "cmake", "build/CMakeFiles", "build/mut", "build/generated",
+                  "build/_deps/zydis-src", "build/_deps/openssl-src/ts2", "local/thirdparty/dl-ssl", self.other):
             (root / d).mkdir(parents=True)
         (root / "CMakeLists.txt").write_text(CMAKELISTS, encoding="utf-8")
         self.src = root / "src/sub/a.cpp"
@@ -99,7 +131,15 @@ class Check(unittest.TestCase):
         self.cmake.write_text("", encoding="utf-8")
         self.input = root / "module.cmake"
         self.input.write_text("", encoding="utf-8")
-        (build / "CMakeCache.txt").write_text("", encoding="utf-8")
+        self.lua_patch, self.ssl_patch = root / "cmake/lua-patch.cmake", root / "cmake/ssl-patch.cmake"
+        self.ssl_list = build / "_deps/openssl-src/ts2/sources.txt"
+        self.archive = root / "local/thirdparty/dl-ssl/ssl.tar.gz"
+        self.written = [build / "CMakeFiles/mut.Debug.rsp", build / "CMakeFiles/mut.Release.rsp", build / "mut/empty.c",
+                        build / "gates.txt"]
+        for f in (self.lua_patch, self.ssl_patch, self.ssl_list, self.archive, *self.written, self.other / "x"):
+            f.write_text("1", encoding="utf-8")
+        (build / "CMakeCache.txt").write_text(f"FETCHCONTENT_SOURCE_DIR_FREETYPE:PATH={self.other.as_posix()}\n"
+                                              "FETCHCONTENT_SOURCE_DIR_OPENSSL:PATH=\n", encoding="utf-8")
         (build / "T.sln").write_text("", encoding="utf-8")
         (build / "d.vcxproj").write_text("", encoding="utf-8")
         (build / "CMakeFiles/generate.stamp.depend").write_text(f"# CMake\n{self.input.as_posix()}\n", encoding="utf-8")
@@ -170,11 +210,56 @@ class Check(unittest.TestCase):
         for f in (self.build / "CMakeCache.txt", self.build / "T.sln", self.build / "d.vcxproj", self.input, self.cmake):
             with self.subTest(f=f.name):
                 s = f.stat()
+                saved = f.read_bytes()
                 f.write_text("changed", encoding="utf-8")
                 self.assertTrue(self.why())
-                f.write_text("", encoding="utf-8")
+                f.write_bytes(saved)
                 os.utime(f, ns=(s.st_atime_ns, s.st_mtime_ns))
                 self.assertIsNone(self.why())
+
+    def test_a_file_whose_hash_configure_takes(self):
+        for f in (self.lua_patch, self.ssl_patch, self.ssl_list):
+            with self.subTest(f=f.name):
+                f.write_text("2", encoding="utf-8")  # the same size
+                self.assertIn("changed", self.why())
+                f.unlink()
+                self.assertIn("changed", self.why())
+                f.write_text("1", encoding="utf-8")  # by content: a new time alone changes nothing
+                self.assertIsNone(self.why())
+
+    def test_an_archive_that_comes_goes_or_changes(self):
+        lua = self.root / "local/thirdparty/dl-lua/lua.tar.gz"
+        lua.parent.mkdir()
+        lua.write_text("", encoding="utf-8")
+        self.assertEqual(self.why(), "archives changed")
+        lua.unlink()
+        self.assertIsNone(self.why())
+        self.archive.write_text("12", encoding="utf-8")
+        self.assertEqual(self.why(), "archives changed")
+        self.archive.unlink()
+        self.assertEqual(self.why(), "archives changed")
+
+    def test_what_only_configure_writes(self):
+        for f in self.written:
+            with self.subTest(f=f.name):
+                moved = f.with_suffix(".hidden")
+                f.rename(moved)
+                self.assertEqual(self.why(), "written changed")
+                moved.rename(f)
+                self.assertIsNone(self.why())
+
+    def test_a_library_from_another_checkout(self):
+        (self.other / "x").unlink()
+        self.assertEqual(self.why(), "fetched changed")
+        self.other.rmdir()
+        self.assertEqual(self.why(), "fetched changed")
+
+    def test_no_state_for_a_hashed_file_edited_during_configure(self):
+        C.begin(self.args)
+        self.lua_patch.write_text("2", encoding="utf-8")
+        self.assertFalse(C.commit(self.args))
+        C.begin(self.args)  # recent, but the same before and after: what configure read
+        self.assertTrue(C.commit(self.args))
 
     def test_gone_means_configure_never_a_crash(self):
         for f in (self.build / "CMakeCache.txt", self.build / "CMakeFiles/VerifyGlobs.cmake",

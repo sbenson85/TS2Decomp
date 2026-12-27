@@ -16,15 +16,17 @@
 // Every object the system reaches is a recording fake (tests/ts_services_fixture.h, plus a few here); the callees that are
 // other classes' code are stood in for on both sides: the message-id walks (0x1c0458 / 0x1c081e, verified), cRZRandom::Seed
 // (0x1b8ecb: the clock), the stopwatch's Start / Elapsed (0x1c982b / 0x1c9256: the clock; Elapsed counts up from a value per
-// operation), and on the image (the game's code on both sides): the cheat helper 0xb39640, the constants clients' base
-// constructor / destructor (0x4df0a0 / 0x4df1b0), the resource manager and debugger getters (0x20deb5 / 0x20ddda), the world
-// getter 0x20e087 and the message server 0x9c5a89. Compared after every operation: its result (the low byte where the
+// operation), the cheat helper 0xb39640, the resource manager and debugger getters (0x20deb5 / 0x20ddda), the world
+// getter 0x20e087 and the message server 0x9c5a89. The constants clients' base constructor 0x4df0a0 is now ours (not
+// stood in); base destructor 0x4df1b0 is covered directly in tests/ts_neighborhood_constants.cpp. Compared after every operation: its result (the low byte where the
 // original returns a bool in al), the event log (every fake call with its arguments normalised, keys and texts by content),
 // every field of the system (the never-written bytes too: both blocks start as 0xc5), the cache (list order, buckets as
 // list indices, mask, size), both key lists and every fake's count.
 #include "rz/RZMessageServer.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -32,9 +34,11 @@
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocate
 #include "misc/UtilitiesC.h"
 #include "rz/MiscHelpersB.h"
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/cRZRandom.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
+#include "ts/cTSNeighborhoodConstants.h"
 #include "ts/cTSSimSystem.h"
 
 #include <cstring>
@@ -45,6 +49,24 @@
 #include <vector>
 
 namespace simsys_test {
+const vtpair::Entry kSimSystemVtPairs[] = {
+    {"cTSConstantsClient", cTSConstantsClient::kVTable,
+     []() -> const void * {
+         cTSConstantsClient c;
+         const void *vt = nullptr;
+         std::memcpy(&vt, &c, sizeof(vt));
+         return vt;
+     }},
+    {"cTSNeighborhoodConstants", cTSNeighborhoodConstants::kVTable,
+     []() -> const void * {
+         cTSNeighborhoodConstants c;
+         const void *vt = nullptr;
+         std::memcpy(&vt, &c, sizeof(vt));
+         return vt;
+     }},
+};
+REGISTER_VT_PAIRS(kSimSystemVtPairs);
+
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
 constexpr svcfx::ValueKinds kValueKinds[] = {{4, "d"}, {12, "d"}, {17, "d"}, {23, "d"}};
 
@@ -167,13 +189,13 @@ uint32_t __fastcall StandElapsed(const cRZStopwatch *, void *)
 void TakeCheat(uint32_t cheat)
 {
     const auto *words = reinterpret_cast<const uint32_t *>(uintptr_t(cheat));
-    const uint32_t vt = words[0] - P(GameAddress<void>(0));
+    const uint32_t vt = vtpair::ToGame(words[0]) - P(GameAddress<void>(0));
     Ev(vt);
     Ev(words[1]);
     Ev(words[2]);
     if (vt == 0xdc31ac) {
         Ev(words[3]);
-        Ev(words[4] - P(GameAddress<void>(0)));
+        Ev(vtpair::ToGame(words[4]) - P(GameAddress<void>(0)));
     }
     ::operator delete(reinterpret_cast<void *>(uintptr_t(cheat)));
 }
@@ -221,31 +243,21 @@ uint32_t __fastcall SettingsRemove(Obj *self, void *, uint32_t target, uint32_t 
     return 0x78;
 }
 
-// The scripts' slot 54 (name, value): the name a cRZString.
-uint32_t __fastcall ScriptEvent(Obj *self, void *, const cRZString *name, uint32_t value)
+// The scripts' slot 54 (name, value, value 2, 0, 0): the name a cRZString.
+uint32_t __fastcall ScriptEvent(Obj *self, void *, const cRZString *name, uint32_t value, uint32_t value2, uint32_t zero1,
+                                uint32_t zero2)
 {
     Ev(svcfx::evCall);
     Ev(self->id);
     Ev(54);
     LogText(&name->mString);
     Ev(value);
+    Ev(value2);
+    Ev(zero1);
+    Ev(zero2);
     return 0;
 }
 
-// The constants clients' base constructor (0x4df0a0, thiscall, the table id) and destructor (0x4df1b0).
-void *__fastcall StandConstantsConstruct(uint32_t *self, void *, uint32_t id)
-{
-    Ev(0x4df0a0);
-    Ev(id);
-    self[1] = 0x1000 + id;
-    self[2] = 0x2000;
-    return self;
-}
-void __fastcall StandConstantsDestruct(uint32_t *self, void *)
-{
-    Ev(0x4df1b0);
-    Ev(self[1]);
-}
 
 void *__cdecl StandResources() { return &F(kResources); }
 void *__cdecl StandDebugger() { return gWorld.debugger ? &F(kDebugger) : nullptr; }
@@ -304,7 +316,7 @@ uint32_t __fastcall KeysOfType(Obj *self, void *, uint32_t keysOut, uint32_t fil
     Ev(svcfx::Norm(keysOut));
     const uint32_t a[2] = {keysOut, filterAt};
     const auto *filter = reinterpret_cast<const uint32_t *>(uintptr_t(a[1]));
-    Ev(filter[0] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(filter[0]) - P(GameAddress<void>(0)));
     Ev(filter[1]);
     Ev(filter[2]);
     // Held (its own AddRef, the image's code on both sides) so its count after the call shows the caller's Release.
@@ -485,7 +497,7 @@ void BuildFakes(uint32_t seed)
     objects.Set(16, "p---", (rng() & 0xffff0000u) | (rng() % 3 ? 0x8001u : 0x0042u));
     objects.Set(17, "d", 0x1700);
     objects.Set(29, "d", rng() % 5 ? &gPlaced : nullptr);
-    objects.Set(54, 2);
+    objects.Set(54, 5);
     objects.table[54] = reinterpret_cast<void *>(&ScriptEvent);
     for (unsigned c : {kController0, kController1}) {
         F(c).Set(4, 0, 0x400);
@@ -564,11 +576,13 @@ template <class R, class... A> R Slot(void *face, unsigned slot, A... a)
 }
 uint8_t *Face(void *object, uint32_t offset) { return static_cast<uint8_t *>(object) + offset; }
 
-// DoMessage through the +0x20 face, keeping the registers the caller owns. ORIGINAL-BUG (0x417280: 0x4173e2..0x4173e8,
-// 0x41742e..0x417438, 0x417490..0x4174a0): the original pushes three / two zeros to the message's slots 9 and 14, which take
-// none (0x149cf0 / 0x149d00 end in a plain ret), and its epilogue (0x41750d) pops the leftovers into edi / ebx / esi before
-// `mov esp, ebp`; this harness depends on them, so they are saved around the call (on both sides).
-__declspec(naked) uint32_t __cdecl CallDoMessage(void *target, void *message)
+// DoMessage through the +0x20 face. ORIGINAL-BUG (0x417280: 0x4173e2..0x4173e8, 0x41742e..0x417438, 0x417490..0x4174a0):
+// the original pushes three / two zeros to the message's slots 9 and 14, which take none (0x149cf0 / 0x149d00 end in a
+// plain ret), and its epilogue (0x41750d) pops the leftovers into edi / ebx / esi before `mov esp, ebp`. On our side we
+// verify callee-saved registers esi / edi / ebx are actually preserved (gDoMessageRegsClobbered).
+uint32_t gDoMessageRegsClobbered = 0;
+
+__declspec(naked) uint32_t __cdecl CallDoMessageRaw(void *target, void *message)
 {
     __asm {
         push esi
@@ -585,6 +599,43 @@ __declspec(naked) uint32_t __cdecl CallDoMessage(void *target, void *message)
     }
 }
 
+__declspec(naked) uint32_t __cdecl CallDoMessageChecked(void *target, void *message)
+{
+    __asm {
+        push esi
+        push edi
+        push ebx
+        mov esi, 0x11223344
+        mov edi, 0x55667788
+        mov ebx, 0x99aabbcc
+        mov ecx, [esp + 16]
+        push dword ptr [esp + 20]
+        mov eax, [ecx]
+        call dword ptr [eax + 12]
+        cmp esi, 0x11223344
+        jne clobbered
+        cmp edi, 0x55667788
+        jne clobbered
+        cmp ebx, 0x99aabbcc
+        jne clobbered
+        pop ebx
+        pop edi
+        pop esi
+        ret
+    clobbered:
+        mov gDoMessageRegsClobbered, 1
+        pop ebx
+        pop edi
+        pop esi
+        ret
+    }
+}
+
+uint32_t CallDoMessage(void *target, void *message, bool ours)
+{
+    return ours ? CallDoMessageChecked(target, message) : CallDoMessageRaw(target, message);
+}
+
 void *Build(difftest::Context &ctx, bool ours)
 {
     void *memory = ::operator new(Sys::kSize);
@@ -598,7 +649,7 @@ uint32_t Word(const uint8_t *m, uint32_t off) { return *reinterpret_cast<const u
 
 void DumpString(Blob &b, const uint8_t *at)
 {
-    b.push_back(Word(at, 0) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(at, 0)) - P(GameAddress<void>(0)));
     const auto *s = reinterpret_cast<const std::string *>(at + 4);
     b.push_back(uint32_t(s->size()));
     b.push_back(uint32_t(s->capacity()));
@@ -664,14 +715,21 @@ void Dump(Blob &b, void *object, bool ours)
     } else if (gConstants == 1) {
         const auto *n = reinterpret_cast<const uint8_t *>(uintptr_t(Word(m, 0x38)));
         const auto *a = reinterpret_cast<const uint8_t *>(uintptr_t(Word(m, 0x3c)));
-        b.push_back(Word(n, 0) - P(GameAddress<void>(0)));
-        // +0xd..+0xf and +0x1c are never written (Init 0x419100 stores the byte at +0xc only): heap leftovers.
-        for (uint32_t off = 4; off < 0x1c; off += 4) b.push_back(off == 0xc ? n[0xc] : Word(n, off));
+        b.push_back(vtpair::ToGame(Word(n, 0)) - P(GameAddress<void>(0)));
+        // Narrowing: +0xb (mPadB, default-initialized to 0 by our cTSConstantsClient::cTSConstantsClient() = default,
+        // left untouched by original 0x4df0a0), +0xd..+0xf (mPadD) and +0x1c (mFloats[0]) are not compared here;
+        // SimSystem_ConstructConstantsClient checks both sides' +0xb byte explicitly.
+        b.push_back(Word(n, 4));
+        b.push_back(*reinterpret_cast<const uint16_t *>(n + 8));
+        b.push_back(n[0xa]);
+        b.push_back(n[0xc]);
+        for (uint32_t off = 0x10; off < 0x1c; off += 4) b.push_back(Word(n, off));
         b.push_back(Word(n, 0x20));
         b.push_back(Word(n, 0x24));
-        b.push_back(Word(a, 0) - P(GameAddress<void>(0)));
+        b.push_back(vtpair::ToGame(Word(a, 0)) - P(GameAddress<void>(0)));
         b.push_back(Word(a, 4));
-        b.push_back(Word(a, 8));
+        b.push_back(*reinterpret_cast<const uint16_t *>(a + 8));
+        b.push_back(a[0xa]);
     } else {
         // Deleted by Shutdown (0x41a950), the pointers kept: whether they are still set.
         b.push_back(Word(m, 0x38) != 0);
@@ -762,7 +820,7 @@ void RunOp(Blob &b, void *object, const Op &op, bool ours)
     case 4: { // DoMessage
         F(kMessage).ret[4] = kMessageTypes[a % 11];
         void *message = a % 13 == 0 ? nullptr : &F(kMessage);
-        b.push_back(CallDoMessage(target, message) & 0xff);
+        b.push_back(CallDoMessage(target, message, ours) & 0xff);
         break;
     }
     case 5: { // QueryInterface on a face, AddRef / Release through others
@@ -790,7 +848,7 @@ void RunOp(Blob &b, void *object, const Op &op, bool ours)
                 const bool byte = s == 8 || s == 10 || s == 12 || s == 14 || s == 16 || s == 18 || s == 22 || s == 39 ||
                                   s == 41 || s == 43 || s == 53 || s == 68 || s == 76;
                 b.push_back(s);
-                if (s == 75) b.push_back(v - P(GameAddress<void>(0)));
+                if (s == 75) b.push_back(vtpair::ToGame(v) - P(GameAddress<void>(0)));
                 else if (s == 64 || s == 65) b.push_back(v == Word(static_cast<uint8_t *>(object), s == 64 ? 0x38 : 0x3c));
                 else if (byte) b.push_back(v & 0xff);
                 else svcfx::Field(b, v, kGetterKinds, s * 4); // by the getter's slot
@@ -905,7 +963,7 @@ void RunOp(Blob &b, void *object, const Op &op, bool ours)
     case 16: case 17: case 18: { // more ticks and messages (the loader's states)
         if (op.kind == 18) {
             F(kMessage).ret[4] = kMessageTypes[a % 3];
-            b.push_back(CallDoMessage(target, &F(kMessage)) & 0xff);
+            b.push_back(CallDoMessage(target, &F(kMessage), ours) & 0xff);
         } else {
             b.push_back(Slot<uint32_t>(primary, 11, c) & 0xff);
             b.push_back(Slot<uint32_t>(sim, 76) & 0xff);
@@ -947,20 +1005,21 @@ DIFF_TEST(SimSystem_Run, 0x416810)
         globals.SetWord(cell, 0);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch resources(0x20deb5, shape::CodeOf(&StandResources));
-    shape::CodePatch debugger(0x20ddda, shape::CodeOf(&StandDebugger));
-    shape::CodePatch worldSource(0x20e087, shape::CodeOf(&StandWorldSource));
+    shape::StandIn resources(0x20deb5, &GetCachedPersistResourceManager, &StandResources);
+    shape::StandIn debugger(0x20ddda, &GetDebuggerService, &StandDebugger);
+    shape::StandIn worldSource(0x20e087, &GetCachedWinMgr, &StandWorldSource);
     shape::StandIn server(0x9c5a89, &GetCachedMessageServer, &StandServer);
-    shape::CodePatch cheats(0xb39640, shape::CodeOf(&StandCheatIfEnabled));
-    shape::CodePatch constantsCtor(0x4df0a0, shape::CodeOf(&StandConstantsConstruct));
-    shape::CodePatch constantsDtor(0x4df1b0, shape::CodeOf(&StandConstantsDestruct));
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn cheats(0xb39640, &nTSSG::RegisterCheatIfTestingEnabled, &StandCheatIfEnabled);
+    // 0x4df0a0 (cTSConstantsClient::Construct) is now ours; 0x4df1b0 (base Destruct) is only an unobservable
+    // base-vtable store inside the deleting destructors (covered directly in tests/ts_neighborhood_constants.cpp).
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     shape::StandIn seed(0x1b8ecb, &cRZRandom::Seed, &StandSeed);
     shape::StandIn start(0x1c982b, &cRZStopwatch::Start, &StandStart);
     shape::StandIn elapsed(0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed);
     auto *const savedClock = gRZRandomClockSeedOverride;
     gRZRandomClockSeedOverride = &ClockSeed;
+    gDoMessageRegsClobbered = 0;
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);
@@ -998,9 +1057,146 @@ DIFF_TEST(SimSystem_Run, 0x416810)
                                 w < results[1][i].size() ? results[1][i][w] : 0);
                 ctx.Fail("  at op %u of %u (kind %u)", unsigned(i), unsigned(ops.size()), i < ops.size() ? ops[i].kind : 99u);
                 gRZRandomClockSeedOverride = savedClock;
+    if (gDoMessageRegsClobbered) {
+        ctx.Fail("SimSystem_Run: our DoMessage clobbered callee-saved esi/edi/ebx");
+        return;
+    }
                 return;
             }
         }
     }
     gRZRandomClockSeedOverride = savedClock;
+    if (gDoMessageRegsClobbered) {
+        ctx.Fail("SimSystem_Run: our DoMessage clobbered callee-saved esi/edi/ebx");
+        return;
+    }
+}
+
+DIFF_TEST(SimSystem_GetDebuggerService, 0x20ddda)
+{
+    svcfx::Globals globals;
+    globals.SetWord(0x10cc294, 0);
+    auto orig = ctx.Original<cIGZUnknown *(__cdecl *)()>(0x20ddda);
+    const uintptr_t cases[] = {0, 0x12345678u, 0xdeadbeefu, 0x00401000u};
+    for (uintptr_t value : cases) {
+        *GameAddress<uintptr_t>(0x10cc294) = value;
+        cIGZUnknown *const a = orig();
+        cIGZUnknown *const b = GetDebuggerService();
+        if (a != b) {
+            ctx.Fail("SimSystem_GetDebuggerService value=%08x orig=%p ours=%p", uint32_t(value), a, b);
+            return;
+        }
+    }
+}
+
+namespace {
+struct WinMgrFakeState {
+    uint32_t calls = 0;
+    uint32_t releases = 0;
+    uint32_t returnObj = 0;
+    bool mutateCellOnRelease = false;
+    uint32_t mutatedCellValue = 0;
+    uint32_t releaseTarget = 0;
+} gWinMgrFake;
+
+struct FakeWinMgrObj {
+    void **vt;
+};
+uint32_t __fastcall FakeWinMgrRelease(void *self, void *)
+{
+    ++gWinMgrFake.releases;
+    gWinMgrFake.releaseTarget = P(self);
+    if (gWinMgrFake.mutateCellOnRelease) *GameAddress<uint32_t>(0x10cc2e4) = gWinMgrFake.mutatedCellValue;
+    return 0;
+}
+void *gFakeWinMgrVt[3] = {nullptr, nullptr, reinterpret_cast<void *>(&FakeWinMgrRelease)};
+FakeWinMgrObj gFakeWinMgrObj{gFakeWinMgrVt};
+
+ServiceQueryHolder *__fastcall StandQueryWithIdsA(ServiceQueryHolder *self, void *)
+{
+    ++gWinMgrFake.calls;
+    self->mObject = gWinMgrFake.returnObj ? reinterpret_cast<void *>(uintptr_t(gWinMgrFake.returnObj)) : nullptr;
+    return self;
+}
+void __fastcall StandReleaseObject(ScopedRef *self, void *)
+{
+    if (self->mObject) FakeWinMgrRelease(self->mObject, nullptr);
+}
+} // namespace
+
+DIFF_TEST(SimSystem_GetCachedWinMgr, 0x20e087)
+{
+    svcfx::Globals globals;
+    globals.SetWord(0x10cc2e4, 0);
+    shape::StandIn query(0x20dbd8, &ServiceQueryHolder::QueryWithIdsA, &StandQueryWithIdsA);
+    shape::StandIn release(0x1cbd79, &ScopedRef::ReleaseObject, &StandReleaseObject);
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20e087);
+
+    struct Case {
+        uint32_t initialCell;
+        uint32_t queryResult;
+        bool mutateOnRelease;
+        uint32_t mutatedCell;
+    };
+    const Case cases[] = {
+        {0x11223344u, P(&gFakeWinMgrObj), false, 0},
+        {0, 0, false, 0},
+        {0, P(&gFakeWinMgrObj), false, 0},
+        {0, P(&gFakeWinMgrObj), true, 0x55667788u},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const Case &c = cases[i];
+        void *res[2]{};
+        uint32_t calls[2]{}, releases[2]{}, cellAfter[2]{}, relTarget[2]{};
+        for (int side = 0; side < 2; ++side) {
+            gWinMgrFake = {};
+            gWinMgrFake.returnObj = c.queryResult;
+            gWinMgrFake.mutateCellOnRelease = c.mutateOnRelease;
+            gWinMgrFake.mutatedCellValue = c.mutatedCell;
+            *GameAddress<uint32_t>(0x10cc2e4) = c.initialCell;
+            res[side] = side == 0 ? orig() : GetCachedWinMgr();
+            calls[side] = gWinMgrFake.calls;
+            releases[side] = gWinMgrFake.releases;
+            relTarget[side] = gWinMgrFake.releaseTarget;
+            cellAfter[side] = *GameAddress<uint32_t>(0x10cc2e4);
+        }
+        if (res[0] != res[1] || calls[0] != calls[1] || releases[0] != releases[1] ||
+            relTarget[0] != relTarget[1] || cellAfter[0] != cellAfter[1]) {
+            ctx.Fail("SimSystem_GetCachedWinMgr case %u mismatch: res=%p/%p calls=%u/%u rel=%u/%u cell=%08x/%08x",
+                     i, res[0], res[1], calls[0], calls[1], releases[0], releases[1], cellAfter[0], cellAfter[1]);
+            return;
+        }
+    }
+}
+
+DIFF_TEST(SimSystem_ConstructConstantsClient, 0x4df0a0)
+{
+    auto orig = ctx.Original<cTSConstantsClient *(__thiscall *)(cTSConstantsClient *, uint32_t)>(0x4df0a0);
+    const uint32_t ids[] = {0, 1, 2, 4, 0xffffu, 0x12340005u, 0xfffffffau};
+    for (uint32_t id : ids) {
+        alignas(4) uint8_t buf[2][sizeof(cTSConstantsClient)];
+        std::memset(buf, 0xc5, sizeof(buf));
+        auto *const a = orig(reinterpret_cast<cTSConstantsClient *>(buf[0]), id);
+        auto *const b = cTSSimSystemAdapters::ConstructConstantsClient(reinterpret_cast<cTSConstantsClient *>(buf[1]), nullptr, id);
+        if (reinterpret_cast<uint8_t *>(a) != buf[0] || reinterpret_cast<uint8_t *>(b) != buf[1]) {
+            ctx.Fail("SimSystem_ConstructConstantsClient id=%08x return mismatch", id);
+            return;
+        }
+        const uint32_t vtA = *reinterpret_cast<const uint32_t *>(buf[0]);
+        const uint32_t vtB = vtpair::ToGame(*reinterpret_cast<const uint32_t *>(buf[1]));
+        if (vtA != vtB) {
+            ctx.Fail("SimSystem_ConstructConstantsClient id=%08x vtable %08x != %08x", id, vtA, vtB);
+            return;
+        }
+        // 0x4df0a0 writes +0 (vtable), +4 (mTable=0), +8 (uint16_t mTableId), +0xa (mFlag=0).
+        // Narrowing: original leaves +0xb (mPadB) untouched (0xc5); ours default-initializes mPadB = 0.
+        if (std::memcmp(buf[0] + 4, buf[1] + 4, 7) != 0) {
+            ctx.Fail("SimSystem_ConstructConstantsClient id=%08x field mismatch", id);
+            return;
+        }
+        if (buf[0][0xb] != 0xc5 || buf[1][0xb] != 0x00) {
+            ctx.Fail("SimSystem_ConstructConstantsClient id=%08x padB orig=%02x ours=%02x", id, buf[0][0xb], buf[1][0xb]);
+            return;
+        }
+    }
 }

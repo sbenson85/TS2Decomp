@@ -196,7 +196,7 @@ uint32_t RecordStore(SObj *self, uint32_t *args)
 int gRoute = 0;
 unsigned gTrapHits = 0;
 constexpr unsigned kFaces = 2;
-constexpr uint32_t kFaceOffset[kFaces] = {0, nbgroup::kUnknownFace};
+constexpr uint32_t kFaceOffset[kFaces] = {0, nbgroup::kRZUnknownOffset};
 constexpr uint32_t kGameVt[kFaces] = {Grp::kVTable, Grp::kUnknownVTable};
 constexpr unsigned kFaceSlots[kFaces] = {22, 6};
 constexpr uint32_t kGameRZUnknownVTable = 0xda2fd0; // what cRZUnknown's destructor 0x1b9096 leaves at +4
@@ -217,7 +217,7 @@ void LearnOurs()
     alignas(8) static uint8_t scratch[sizeof(Grp)];
     Grp *g = ::new (scratch) Grp;
     g->Grp::~Grp();
-    gOurRZUnknown = shape::VTableAt(scratch, nbgroup::kUnknownFace);
+    gOurRZUnknown = shape::VTableAt(scratch, nbgroup::kRZUnknownOffset);
 }
 
 // Each face's word points at a copy of the route's own vtable of that face, the fakes patched over the primary one.
@@ -594,7 +594,7 @@ DIFF_TEST(NeighborhoodGroup_Create, 0x473c40)
         using DeleteFn = Grp *(__thiscall *)(void *, uint32_t);
         for (int side = 0; side < 2; ++side) {
             Grp *g = made[side];
-            void *face = reinterpret_cast<uint8_t *>(g) + nbgroup::kUnknownFace;
+            void *face = reinterpret_cast<uint8_t *>(g) + nbgroup::kRZUnknownOffset;
             difftest::FreeRecorder rec;
             Grp *r = side == 0 ? cTSNeighborhoodGroupDataAdapters::DeletingDestructor(g, nullptr, 1)
                                : reinterpret_cast<DeleteFn>(gOurs[1][3])(face, 1);
@@ -620,7 +620,7 @@ DIFF_TEST(NeighborhoodGroup_DeletingDestructor, 0x4729f0)
             // point at the installed copies).
             Grp *h = static_cast<Grp *>(::operator new(sizeof(Grp)));
             std::memcpy(static_cast<void *>(h), G(), sizeof(Grp));
-            void *face = reinterpret_cast<uint8_t *>(h) + nbgroup::kUnknownFace;
+            void *face = reinterpret_cast<uint8_t *>(h) + nbgroup::kRZUnknownOffset;
             // Odd seeds through the +4 face's slot 3 (the thunk 0x4728af), even ones at 0x4729f0 itself (no slot: the adapter on
             // the adapter route, our deleting destructor through the +4 slot on the vtable route).
             const bool viaThunk = seed % 2;

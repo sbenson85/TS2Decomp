@@ -181,8 +181,8 @@ cStringMap *Make(uint32_t seed, uint32_t entries, bool alt = false, uint32_t nam
     auto *m = new (block) cStringMap();
     *reinterpret_cast<void *const **>(m) = alt ? AltTable() : shape::GameVTable(cStringMap::kVTable);
     m->mRefCount = 1 + seed % 3;
-    m->mWord8 = rng() % 3 ? rng() % 2 : uint32_t(rng());
-    m->mByteC = uint8_t(rng() % 4 ? rng() % 2 : rng());
+    m->mTableKey = rng() % 3 ? rng() % 2 : uint32_t(rng());
+    m->mAllowZeroId = uint8_t(rng() % 4 ? rng() % 2 : rng());
     for (uint32_t i = 0; i < entries; ++i) m->mUses[PoolName(rng)] = {NewId(rng), rng() % 3 ? rng() % 9 : uint32_t(rng())};
     for (uint32_t i = 0; i < (names == ~0u ? entries : names); ++i) m->mNames[NewId(rng)] = PoolNameOrNull(rng);
     return m;
@@ -249,7 +249,7 @@ uint32_t VTableCode(const void *vt)
 
 void Capture(Blob &out, const cStringMap *m)
 {
-    out.insert(out.end(), {VTableCode(*reinterpret_cast<void *const *>(m)), m->mRefCount, m->mWord8, m->mByteC});
+    out.insert(out.end(), {VTableCode(*reinterpret_cast<void *const *>(m)), m->mRefCount, m->mTableKey, m->mAllowZeroId});
     DumpTree(out, &m->mUses, &DumpUse);
     DumpTree(out, &m->mNames, &DumpId);
 }
@@ -290,7 +290,7 @@ void DtorCases(difftest::Context &ctx)
             for (size_t i = 0; i < freedCount && i < 256; ++i) blobs[side].push_back(uint32_t(sizes[i]));
             if (!rec.Freed(m)) {
                 // The maps are gone: only the plain fields are looked at, then the block goes back.
-                blobs[side].insert(blobs[side].end(), {m->mRefCount, m->mWord8, m->mByteC});
+                blobs[side].insert(blobs[side].end(), {m->mRefCount, m->mTableKey, m->mAllowZeroId});
                 ::operator delete(m, sizeof(cStringMap));
             }
         }
@@ -375,7 +375,7 @@ void NextIdCases(difftest::Context &ctx)
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
             cStringMap *m = Make(uint32_t(k), 0, false, 0);
-            m->mByteC = byte;
+            m->mAllowZeroId = byte;
             for (uint16_t id : sets[k]) m->mNames[id] = kPool[id % kPoolCount];
             const uint16_t r = side ? cStringMapAdapters::NextId(m, nullptr) : ctx.Original<uint16_t(__thiscall *)(void *)>(kNextId)(m);
             blobs[side] = {r};

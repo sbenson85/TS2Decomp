@@ -1,46 +1,55 @@
 // nTSSG::cTSSGSystem: the start-up members (lane IR). See src/sg/cTSSGSystem.h for the layout and what each does.
 #include "sg/cTSSGSystem.h"
+#include "sg/cTSSGSystemHelpers.h"
+#include "sg/cTSSGSystemRefs.h"
 
 #include "app/AppInit.h"
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cFileParser.h"
 #include "gz/cGZAny.h"
+#include "gz/cGZPropertyManager.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZFrameWork.h"
 #include "gz/cIGZPropertySet.h"
+#include "ifaces/cITSObjectAssetCollector.h"
+#include "rz/ServiceGetters.h" // GetCachedEffectsManager (0xb39000)
 #include "rz/Singleton_20ddfb.h"
-#include "rz/StringKeyParser.h"
 #include "rz/StaticGetters.h"
+#include "rz/StringKeyParser.h"
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
 #include "sg/SGUtilities.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cConfigParserState.h"
+#include "sg/cIAnimTarget.h"
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cLODLevels.h"
+#include "sg/cLightRigManager.h"
+#include "sg/cLightingManager.h"
+#include "sg/cSGResource.h"
+#include "sg/cSceneDBAnimSystem.h"
+#include "sg/cSceneGraphSystem.h"
+#include "sg/cSharedChannel.h"
+#include "sg/nTSSGChannelFunction.h"
 #include "ts/cTSCatalog.h" // GZStringList
+#include "ts/cTSEffectsManager.h" // cITSEffectsManager
 #include "world/WorldColliders.h"
 
+#include <bit>
 #include <new>
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
+// Minimal uniform interface for scene-graph sub-managers whose slot 3 is Init.
+class cISubManager : public cIGZUnknown {
+public:
+    virtual bool Init() = 0; // 3
+};
 
-// The framework's slot 3 (class id, interface id, out): the object of that class, as that interface, in `out`.
-constexpr int kFrameworkGetClassObject = 3;
-// cIGZFrameWork slots on GetServiceObject's object.
-constexpr int kFrameworkAddSystemService = 9; // the system service face
-constexpr int kFrameworkGetSystemService = 5; // (class id, interface id, out)
-constexpr int kFrameworkCommandLine = 21;     // the cIGZCmdLine
-// Slots every sub-manager answers.
-constexpr int kManagerInit = 3;
-// The property notifier (class 0xac1887e as 0x6bb22f38): slot 4 watches a property (target, message id, name, default
-// or null), slot 3 gives the property set (slot 3 sets a property: name, value).
+// The property notifier (class 0xac1887e as 0x6bb22f38): AddNotification (slot 4), GetPropertySet (slot 3).
 constexpr uint32_t kPropertyClass = 0x0ac1887e;
 constexpr uint32_t kPropertyNotifierIid = 0x6bb22f38;
-constexpr int kNotifierWatch = 4;
-constexpr int kNotifierPropertySet = 3;
-constexpr int kPropertySetSet = 3;
 
 // The option lists (cTSAppCommonImpl slot 5: the files of a search-path option).
 constexpr uint32_t kLightRigFiles = 0x4c9f79fd;
@@ -49,92 +58,74 @@ constexpr uint32_t kListB4MoreFiles = 0x2ea751e4;
 constexpr uint32_t kSceneFiles = 0xac9f7a5a;
 constexpr uint32_t kParserFiles = 0xcc9f7985;
 
-// The names of the render options (the image's text) and the command-line switch.
-constexpr uint32_t kAssetServerSwitchText = 0xdaee9c; // 19 characters
-constexpr uint32_t kAssetServerSwitchLength = 19;
-constexpr uint32_t kLightBoundsInflateName = 0xdae784;
+// The names of the render options and the command-line switch (byte-verified against unpacked image).
+constexpr char kAssetServerSwitchText[] = "DownloadAssetServer"; // 0xdaee9c, 19 characters
+constexpr size_t kAssetServerSwitchLength = 19;
+constexpr char kLightBoundsInflateName[] = "lightBoundsInflate"; // 0xdae784
 
 // The boolean (and two uint32) options CreateManagers watches, in its order, with their defaults.
 constexpr uint32_t kUint32Option = 0x100; // value field: an AnyUint32 with the low byte
 struct Option {
-    uint32_t name;
+    const char *name;
     uint32_t message;
     uint32_t value; // the boolean's byte, or kUint32Option | the uint32
 };
 constexpr Option kOptions[] = {
-    {0xdae524, 0x0be33684, 1},
-    {0xdae52c, 0x8be6f77b, 1},                  // simShadows
-    {0xdae538, 0x8be6f77c, 1},                  // objectShadows
-    {0xdae548, 0x2beb0d4c, 0},                  // renderInsideObjectOnlyOnSelectedSimLevel
-    {0xdae574, 0x8dc9d24a, kUint32Option | 0},  // renderInsideVisibleObjects
-    {0xdae590, 0xabfc20da, 0},                  // animationLOD
-    {0xdae5a0, 0x0c7bfea6, 0},                  // animationFrameSampling
-    {0xdae5b8, 0x0cdc6794, kUint32Option | 6},  // animationCacheSize
-    {0xdae5cc, 0x0cdc679b, 1},                  // animationPermanentCache
-    {0xdae5e4, 0xccdc9639, 1},                  // animationPrediction
-    {0xdae50c, 0x4ef8bd75, 1},                  // animationBackgroundLoad
-    {0xdae5f8, 0x2d8812c4, 0},                  // debugCinematics
-    {0xdae608, 0x8c1827f2, 0},                  // displayPaths
-    {0xdae618, 0xac1827fc, 0},                  // displayLookAtBoxes
-    {0xdae62c, 0x8d9a22c3, 0},                  // displayMissingAnimations
-    {0xdae648, 0x2cea9fb2, 1},                  // animationTimerIsMaster
-    {0xdae660, 0xcc471cc8, 1},                  // carsEnabled
-    {0xdae66c, 0xec3f494d, 0},                  // carsCompact
-    {0xdae678, 0xac730900, 1},                  // lotTerrainCanvas
-    {0xdae68c, 0xac730901, 1},                  // lotTerrainPaints
-    {0xdae6a0, 0xac730902, 1},                  // lotWater
-    {0xdae6ac, 0x4c7ab209, 1},                  // lotTerrainLighting
-    {0xdae6c0, 0x4c60901a, 1},                  // displayLotImposters
-    {0xdae6d4, 0x2cae6756, 1},                  // displayNeighborhoodWater
-    {0xdae6f0, 0x6c618b86, 1},                  // displayNeighborhoodFlora
-    {0xdae70c, 0x4c618b90, 1},                  // displayNeighborhoodRoads
-    {0xdae728, 0xac618b98, 1},                  // displayNeighborhoodRoadsWithModel
-    {0xdae74c, 0x0c618ba0, 1},                  // displayNeighborhoodProps
+    {"guob", 0x0be33684, 1},                                                    // 0xdae524
+    {"simShadows", 0x8be6f77b, 1},                                              // 0xdae52c
+    {"objectShadows", 0x8be6f77c, 1},                                           // 0xdae538
+    {"renderInsideObjectOnlyOnSelectedSimLevel", 0x2beb0d4c, 0},                // 0xdae548
+    {"renderInsideVisibleObjects", 0x8dc9d24a, kUint32Option | 0},              // 0xdae574
+    {"animationLOD", 0xabfc20da, 0},                                            // 0xdae590
+    {"animationFrameSampling", 0x0c7bfea6, 0},                                  // 0xdae5a0
+    {"animationCacheSize", 0x0cdc6794, kUint32Option | 6},                      // 0xdae5b8
+    {"animationPermanentCache", 0x0cdc679b, 1},                                 // 0xdae5cc
+    {"animationPrediction", 0xccdc9639, 1},                                     // 0xdae5e4
+    {"animationBackgroundLoad", 0x4ef8bd75, 1},                                 // 0xdae50c
+    {"debugCinematics", 0x2d8812c4, 0},                                         // 0xdae5f8
+    {"displayPaths", 0x8c1827f2, 0},                                            // 0xdae608
+    {"displayLookAtBoxes", 0xac1827fc, 0},                                      // 0xdae618
+    {"displayMissingAnimations", 0x8d9a22c3, 0},                                // 0xdae62c
+    {"animationTimerIsMaster", 0x2cea9fb2, 1},                                  // 0xdae648
+    {"carsEnabled", 0xcc471cc8, 1},                                             // 0xdae660
+    {"carsCompact", 0xec3f494d, 0},                                             // 0xdae66c
+    {"lotTerrainCanvas", 0xac730900, 1},                                        // 0xdae678
+    {"lotTerrainPaints", 0xac730901, 1},                                        // 0xdae68c
+    {"lotWater", 0xac730902, 1},                                                // 0xdae6a0
+    {"lotTerrainLighting", 0x4c7ab209, 1},                                      // 0xdae6ac
+    {"displayLotImposters", 0x4c60901a, 1},                                     // 0xdae6c0
+    {"displayNeighborhoodWater", 0x2cae6756, 1},                                // 0xdae6d4
+    {"displayNeighborhoodFlora", 0x6c618b86, 1},                                // 0xdae6f0
+    {"displayNeighborhoodRoads", 0x4c618b90, 1},                                // 0xdae70c
+    {"displayNeighborhoodRoadsWithModel", 0xac618b98, 1},                       // 0xdae728
+    {"displayNeighborhoodProps", 0x0c618ba0, 1},                                // 0xdae74c
 };
 // Watched without a default (the notifier gets a null value).
 constexpr Option kPlainOptions[] = {
-    {0xdae4b8, 0x2f9dc7f9, 0}, // lotSkirtSizeIncrease
-    {0xdae4f4, 0x4f9dc80b, 0}, // enableLotImpostersInLot
-    {0xdae4d0, 0x4f9dc81a, 0}, // enableNeighborhoodOccupantsInLot
+    {"lotSkirtSizeIncrease", 0x2f9dc7f9, 0},                // 0xdae4b8
+    {"enableLotImpostersInLot", 0x4f9dc80b, 0},             // 0xdae4f4
+    {"enableNeighborhoodOccupantsInLot", 0x4f9dc81a, 0},    // 0xdae4d0
 };
 
-// A cRZString local (the game's hook-shaped string: Construct / Destruct by hand).
-struct LocalString {
-    cRZString s;
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
+using nTSSG::VirtualBase;
 
-// A virtual base of an object built with virtual inheritance: the virtual-base table pointer at +vbptr, entry `entry`.
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
-
-void ReleaseRef(void *object) { Call<2>(object); }
-
-// The framework (GetDirectorFrameworkObject, fetched first) gives `ref` the object of `clsid` as `iid`; the old reference is
+// The framework (GZCOM, fetched first) gives `ref` the object of `clsid` as `iid`; the old reference is
 // released and cleared before the request.
-bool Acquire(nTSSG::SGRef &ref, uint32_t clsid, uint32_t iid)
+template <class T> bool Acquire(nTSSG::SGRefOf<T> &ref, uint32_t clsid, uint32_t iid)
 {
-    void *framework = GetDirectorFrameworkObject();
-    if (void *old = ref.mObject) {
+    cIGZCOM *framework = GZCOM();
+    if (T *old = ref.Get()) {
         ref.mObject = nullptr;
-        ReleaseRef(old);
+        As<cIGZUnknown>(old)->Release();
     }
-    return Call<kFrameworkGetClassObject, uint8_t>(framework, clsid, iid, &ref.mObject) != 0;
+    return static_cast<uint8_t>(framework->GetClassObject(clsid, iid, &ref.mObject)) != 0;
 }
 
 // Acquire, then the manager's Init (no null test, as the original).
-void AcquireAndInit(nTSSG::SGRef &ref, uint32_t clsid, uint32_t iid)
+template <class T> void AcquireAndInit(nTSSG::SGRefOf<T> &ref, uint32_t clsid, uint32_t iid)
 {
     Acquire(ref, clsid, iid);
-    Call<kManagerInit>(ref.mObject);
+    As<cISubManager>(ref.mObject)->Init();
 }
 
 // Assigns `object` to `ref` (AddRef on the new one, Release on the old, nothing when they are the same).
@@ -142,46 +133,148 @@ void Assign(nTSSG::SGRef &ref, void *object)
 {
     void *old = ref.mObject;
     if (object == old) return;
-    if (object) Call<1>(object);
+    if (object) As<cIGZUnknown>(object)->AddRef();
     ref.mObject = object;
-    if (old) ReleaseRef(old);
+    if (old) As<cIGZUnknown>(old)->Release();
 }
 
-uint32_t ListWord(GZStringList &list) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)); }
+// ---- the procedural animation builders (0x3a27f0, 0x3a25e0) ----
+// The classes they get from the framework (class id, interface id).
+constexpr uint32_t kAnimationClass = 0xfb00791d, kAnimationIid = 0x7b007916;
+constexpr uint32_t kTrackClass = 0xa9de45ba, kTrackIid = 0xa9de45ae;
+constexpr uint32_t kChannelClass = 0xcc3504e1, kChannelIid = 0xac3504d7;
+constexpr uint32_t kDriverClass = 0x1b115b24, kDriverIid = 0x1b115b28;
+constexpr uint32_t kDriveKey = 0x9b5b3506;      // what the channel's drive (its base's slot 7) is keyed by
+constexpr uint32_t kAnimationRate = 0x4efffffe; // the animation's slot 3, a float (2147483520.0f): its bits
+// The animations' names and the bones the channels turn (byte-verified against unpacked image).
+constexpr char kClockName[] = "clock";              // 0xdbd298
+constexpr char kHourHandBone[] = "hourhand_rot";    // 0xdbd2a0
+constexpr char kMinuteHandBone[] = "minute_rot";    // 0xdbd2b0
+constexpr char kStudioName[] = "casstudio";         // 0xdbd2bc
+constexpr char kPlatformBone[] = "platform_rot";    // 0xdbd27c
+// The channel kinds (the channel's slot 0).
+constexpr uint32_t kHourHandKind = 1, kMinuteHandKind = 0, kPlatformKindFirst = 2, kPlatformKindOther = 3;
+
+// A builder's local reference. Its release goes through the virtual base the class keeps at vbptr kVbptr (entry 1), or to
+// the object itself when kVbptr is negative; the framework is fetched before the old reference goes.
+template <int kVbptr> struct BuildRef {
+    void *p = nullptr;
+    static void *Base(void *ptr) { return kVbptr < 0 ? ptr : VirtualBase(ptr, kVbptr, 1); }
+    BuildRef() = default;
+    BuildRef(const BuildRef &) = delete;
+    BuildRef &operator=(const BuildRef &) = delete;
+    ~BuildRef()
+    {
+        if (p) As<cIGZUnknown>(Base(p))->Release();
+    }
+    void Acquire(uint32_t clsid, uint32_t iid)
+    {
+        cIGZCOM *framework = GZCOM();
+        if (void *old = p) {
+            p = nullptr;
+            As<cIGZUnknown>(Base(old))->Release();
+        }
+        framework->GetClassObject(clsid, iid, &p);
+    }
+    // The virtual base as a pointer (null for no object).
+    void *BaseOrNull() const { return p ? Base(p) : nullptr; }
+};
+using TrackRef = BuildRef<-1>;  // the track: released directly
+using ChannelRef = BuildRef<4>; // the rotation channel: vbptr at +4
+using DriverRef = BuildRef<0>;  // the driver: vbptr at +0
+
+// The animation (in *out, from the framework) and its track, named `name`.
+void StartAnimation(void **out, TrackRef &track, const char *name)
+{
+    GZCOM()->GetClassObject(kAnimationClass, kAnimationIid, out);
+    track.Acquire(kTrackClass, kTrackIid);
+    auto *anim = As<nGZSceneDBAnim::cIAnimResource>(*out);
+    auto *target = As<nGZSceneDBAnim::cIAnimTarget>(track.p);
+    anim->AddTarget(target);
+    target->SetKind(1u);
+    anim->SetWord0AsFloat(std::bit_cast<float>(kAnimationRate));
+    anim->SetRecordField8Bits8To11(2u);
+    target->SetName(name);
+    anim->SetResourceName(name);
+}
+
+// A rotation channel of `kind` turning `bone` (the old channel released).
+void StartChannel(ChannelRef &channel, uint32_t kind, const char *bone)
+{
+    channel.Acquire(kChannelClass, kChannelIid);
+    As<nTSSG::cISharedChannelFunction>(channel.p)->SetKind(kind);
+    As<nGZSceneDBAnim::cISharedChannel>(ChannelRef::Base(channel.p))->SetName(bone);
+}
+
+// The channel driven by the driver (its second virtual base), then added to the track.
+void DriveChannel(TrackRef &track, ChannelRef &channel, DriverRef &driver)
+{
+    void *drive = driver.p ? VirtualBase(driver.p, 0, 2) : nullptr;
+    As<nGZSceneDBAnim::cISharedChannel>(ChannelRef::Base(channel.p))->SetTarget(drive, kDriveKey);
+    As<nGZSceneDBAnim::cIAnimTarget>(track.p)->AddChannel(
+        As<nGZSceneDBAnim::cISharedChannel>(channel.BaseOrNull()));
+}
 
 } // namespace
 
 namespace nTSSG {
 
+uint8_t BuildClockAnimation(void **out)
+{
+    TrackRef track;
+    ChannelRef channel;
+    DriverRef driver;
+    StartAnimation(out, track, kClockName);
+    StartChannel(channel, kHourHandKind, kHourHandBone);
+    driver.Acquire(kDriverClass, kDriverIid);
+    DriveChannel(track, channel, driver);
+    StartChannel(channel, kMinuteHandKind, kMinuteHandBone);
+    DriveChannel(track, channel, driver);
+    return 1;
+}
+
+uint8_t BuildPlatformAnimation(bool firstKind, void **out)
+{
+    TrackRef track;
+    ChannelRef channel;
+    DriverRef driver;
+    StartAnimation(out, track, kStudioName);
+    StartChannel(channel, firstKind ? kPlatformKindFirst : kPlatformKindOther, kPlatformBone);
+    driver.Acquire(kDriverClass, kDriverIid);
+    DriveChannel(track, channel, driver);
+    return 1;
+}
+
 void cTSSGSystem::CreateOverlay(uint32_t index)
 {
     // 0x248c80: the framework is fetched before the old overlay goes.
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     SGRef &ref = mOverlays[index];
     if (void *old = ref.mObject) {
         ref.mObject = nullptr;
-        ReleaseRef(old);
+        As<cIGZUnknown>(old)->Release();
     }
-    Call<kFrameworkGetClassObject, uint8_t>(framework, 0xac22fa8du, 0xac22fa89u, &ref.mObject);
-    if (ref.mObject) Call<kManagerInit>(ref.mObject);
+    framework->GetClassObject(0xac22fa8du, 0xac22fa89u, &ref.mObject);
+    if (ref.mObject) As<cISubManager>(ref.mObject)->Init();
 }
 
 void cTSSGSystem::ReadLotTunables(void *properties)
 {
-    nGZSceneGraph::ReadFloatProperty(properties, GameAddress<const char>(0xdaf038), &mLotTunables[0], nullptr);
-    nGZSceneGraph::ReadFloatProperty(properties, GameAddress<const char>(0xdaf048), &mLotTunables[1], nullptr);
-    nGZSceneGraph::ReadFloatProperty(properties, GameAddress<const char>(0xdaf058), &mLotTunables[2], nullptr);
+    nGZSceneGraph::ReadFloatProperty(properties, "AnimSpeedMedium", &mLotTunables[0], nullptr); // 0xdaf038
+    nGZSceneGraph::ReadFloatProperty(properties, "AnimSpeedFast", &mLotTunables[1], nullptr);   // 0xdaf048
+    nGZSceneGraph::ReadFloatProperty(properties, "AnimSpeedUltra", &mLotTunables[2], nullptr);  // 0xdaf058
 }
 
 void cTSSGSystem::AddProceduralAnimation(void *animation, const char *name)
 {
     // 0x24a280: the animation's virtual base names it, its key object takes the parsed key, the animation system adds it.
-    Call<12>(VirtualBase(animation, 4, 1), name, 0u);
+    auto *resource = As<nGZSceneGraph::cISGResource>(VirtualBase(animation, 4, 1));
+    resource->AssignAndSubmit(name, nullptr);
     StringKeyParser::Result key{};
     StringKeyParser::ParseKey(&key, name, 0xfb00791du, nullptr);
-    void *keyed = Call<8, void *>(VirtualBase(animation, 4, 1));
-    Call<4>(keyed, &key);
-    Call<13>(mAnimSystem.mObject, animation);
+    cIGZPersistResource *keyed = resource->GetPersistResource();
+    keyed->SetKey(reinterpret_cast<const cGZPersistResourceKey &>(key));
+    mAnimSystem->AddResident(As<nGZSceneDBAnim::cIAnimResource>(animation));
 }
 
 void cTSSGSystem::AddProceduralAnimations()
@@ -192,25 +285,24 @@ void cTSSGSystem::AddProceduralAnimations()
         void *object = nullptr;
         ~Held()
         {
-            if (object) ReleaseRef(VirtualBase(object, 4, 1));
+            if (object) As<cIGZUnknown>(VirtualBase(object, 4, 1))->Release();
         }
         void Clear()
         {
             if (void *old = object) {
                 object = nullptr;
-                ReleaseRef(VirtualBase(old, 4, 1));
+                As<cIGZUnknown>(VirtualBase(old, 4, 1))->Release();
             }
         }
     } held;
-    using Build = uint8_t(__cdecl *)(void **);
-    using BuildFlag = uint8_t(__cdecl *)(uint32_t, void **);
-    if (OriginalFunction<Build, 0x3a27f0>()(&held.object)) AddProceduralAnimation(held.object, GameAddress<const char>(0xdae7c0));
+    if (BuildClockAnimation(&held.object))
+        AddProceduralAnimation(held.object, "o-proceduralclockkeeptime_anim");        // 0xdae7c0
     held.Clear();
-    if (OriginalFunction<BuildFlag, 0x3a25e0>()(1, &held.object))
-        AddProceduralAnimation(held.object, GameAddress<const char>(0xdae7e0));
+    if (BuildPlatformAnimation(true, &held.object))
+        AddProceduralAnimation(held.object, "o-proceduralcasplatformrotatecw_anim");  // 0xdae7e0
     held.Clear();
-    if (OriginalFunction<BuildFlag, 0x3a25e0>()(0, &held.object))
-        AddProceduralAnimation(held.object, GameAddress<const char>(0xdae808));
+    if (BuildPlatformAnimation(false, &held.object))
+        AddProceduralAnimation(held.object, "o-proceduralcasplatformrotateccw_anim"); // 0xdae808
 }
 
 void cTSSGSystem::CreateManagers()
@@ -218,9 +310,9 @@ void cTSSGSystem::CreateManagers()
     if (mManagersCreated) return;
 
     // The system service face to the framework, then the cheat and effects-constraint registrations.
-    Call<kFrameworkAddSystemService>(GetServiceObject(), &mServiceVTable);
-    OriginalFunction<void(__cdecl *)(), 0x3a18b0>()();
-    world_colliders::RegisterWorldObjects(static_cast<cITSEffectsManager *>(OriginalFunction<void *(__cdecl *)(), 0xb39000>()()));
+    RZFramework()->AddToTick(static_cast<cIGZSystemService *>(this));
+    RegisterTSSGCheats();
+    world_colliders::RegisterWorldObjects(static_cast<cITSEffectsManager *>(GetCachedEffectsManager()));
     mStartupWatch.Start();
     CreateOverlay(0);
     CreateOverlay(1);
@@ -246,11 +338,11 @@ void cTSSGSystem::CreateManagers()
 
     GZStringList files; // one list for every option: slot 5 empties it before filling
     // The light rigs: the first file that exists.
-    appinit::CommonImplSlot5(kLightRigFiles, ListWord(files), 1, 0, 0xffffffff);
+    appinit::GetAppOptionList(kLightRigFiles, &files, 1, 0, 0xffffffff);
     for (const GZString &file : files) {
-        LocalString path(file.c_str());
-        if (cRZFile::PathExists(*path.s.AsInterface())) {
-            Call<5>(mLightRigManager.mObject, path.s.ToChar());
+        cRZString path(file.c_str());
+        if (cRZFile::PathExists(*path.AsInterface())) {
+            As<cILightRigManager>(mLightRigManager.mObject)->AddRigFile(path.ToChar());
             break;
         }
     }
@@ -258,17 +350,17 @@ void cTSSGSystem::CreateManagers()
     AcquireAndInit(mSceneManager, 0x69512c6d, 0x69512c64);
     AcquireAndInit(mTerrainSnowManager, 0x5224dfdf, 0x5224dfdb);
     AcquireAndInit(mLightingManager, 0x0b390bf7, 0x6b390bfe);
-    Call<5>(mLightingManager.mObject);
-    Assign(mRefB4, OriginalFunction<void *(__cdecl *)(), 0xb38ef0>()());
+    mLightingManager->LoadLightingFiles();
+    Assign(mViewService, GetCachedCameraControllerManager());
 
-    // The +0xb4 object: the first existing file of each of its two lists (slot 17, a cRZString of the name).
+    // The +0xb4 object: the first existing file of each of its two lists (LoadConfig, a cRZString of the name).
     for (uint32_t option : {kListB4Files, kListB4MoreFiles}) {
-        appinit::CommonImplSlot5(option, ListWord(files), 1, 0, 0xffffffff);
+        appinit::GetAppOptionList(option, &files, 1, 0, 0xffffffff);
         for (const GZString &file : files) {
-            LocalString path(file.c_str());
-            if (cRZFile::PathExists(*path.s.AsInterface())) {
-                LocalString name(path.s.ToChar());
-                Call<17>(mRefB4.mObject, &name.s);
+            cRZString path(file.c_str());
+            if (cRZFile::PathExists(*path.AsInterface())) {
+                cRZString name(path.ToChar());
+                As<cITSCameraControllerManager>(mViewService.mObject)->LoadConfig(name.AsInterface());
                 break;
             }
         }
@@ -280,36 +372,36 @@ void cTSSGSystem::CreateManagers()
     AcquireAndInit(m3DUIManager, 0x2c9a6255, 0x2c9a6250);
     AddProceduralAnimations();
 
-    // The scene's file loader (the scene's slot 12): every existing file of its list, last first.
-    if (void *loader = Call<12, void *>(mScene.mObject)) {
-        appinit::CommonImplSlot5(kSceneFiles, ListWord(files), 1, 0, 0xffffffff);
+    // The scene's LOD file loader (GetLODLevels): every existing file of its list, last first.
+    if (auto *loader = As<nGZSceneGraph::cISceneGraphSystem>(mScene.mObject)->GetLODLevels()) {
+        appinit::GetAppOptionList(kSceneFiles, &files, 1, 0, 0xffffffff);
         for (auto it = files.rbegin(); it != files.rend(); ++it) {
-            LocalString path(it->c_str());
-            if (cRZFile::PathExists(*path.s.AsInterface())) {
-                LocalString name(path.s.ToChar());
-                Call<7>(loader, &name.s);
+            cRZString path(it->c_str());
+            if (cRZFile::PathExists(*path.AsInterface())) {
+                cRZString name(path.ToChar());
+                loader->LoadFile(name.AsInterface());
             }
         }
     }
 
     // The command-file parser, its 500-byte target and its files (every existing one, last first).
     Acquire(mCommandParser, 0x5cf9459a, 0x1cf94583);
-    void *target = nullptr;
-    if (void *memory = ::operator new(500)) target = OriginalFunction<void *(__thiscall *)(void *, uint32_t), 0x3a1ae0>()(memory, 1);
-    if (void *old = mParserTarget; target != old) {
-        if (target) Call<1>(VirtualBase(target, 8, 1));
+    cConfigParserState *target = new cConfigParserState;
+    if (cConfigParserState *old = mParserTarget; target != old) {
+        if (target) static_cast<cIGZUnknown *>(target)->AddRef();
         mParserTarget = target;
-        if (old) ReleaseRef(VirtualBase(old, 8, 1));
+        if (old) static_cast<cIGZUnknown *>(old)->Release();
     }
-    Call<kManagerInit>(mCommandParser.mObject);
-    Call<5>(mCommandParser.mObject, mParserTarget ? VirtualBase(mParserTarget, 8, 2) : nullptr, 1u);
-    appinit::CommonImplSlot5(kParserFiles, ListWord(files), 1, 0, 0xffffffff);
+    auto *parser = As<nGZCommandParser::cIFileParser>(mCommandParser.mObject);
+    parser->Init();
+    parser->SetParser(static_cast<nGZCommandParser::cIBaseParser *>(mParserTarget), 1u);
+    appinit::GetAppOptionList(kParserFiles, &files, 1, 0, 0xffffffff);
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
-        LocalString path(it->c_str());
-        if (cRZFile::PathExists(*path.s.AsInterface())) Call<6>(mCommandParser.mObject, path.s.ToChar(), 5u);
+        cRZString path(it->c_str());
+        if (cRZFile::PathExists(*path.AsInterface())) parser->AddFile(path.ToChar(), 5u);
     }
-    Call<7>(mCommandParser.mObject);
-    ReadLotTunables(Call<9, void *>(mCommandParser.mObject));
+    parser->RunFiles();
+    ReadLotTunables(parser->GetParser());
 
     // The render options: watched through the property notifier, each with its default.
     // The notifier is held for the rest of the call and released at its end (0x1cbd79, after the command line and the
@@ -318,47 +410,46 @@ void cTSSGSystem::CreateManagers()
         ScopedRef ref{nullptr};
         ~HeldRef() { ref.ReleaseObject(); }
     } held;
-    if (void *framework = GetServiceObject())
-        Call<kFrameworkGetSystemService>(framework, kPropertyClass, kPropertyNotifierIid, &held.ref.mObject);
-    void *notifier = held.ref.mObject;
-    void *target8 = &mMessageVTable;
+    if (cIGZFrameWork *framework = RZFramework())
+        framework->GetSystemService(kPropertyClass, kPropertyNotifierIid, &held.ref.mObject);
+    auto *notifier = As<cIGZPropertyManagerString>(held.ref.mObject);
+    auto *target8 = static_cast<cIGZMessageTarget2 *>(this);
     for (const Option &o : kOptions) {
-        GZServiceString name(GameAddress<const char>(o.name));
+        GZServiceString name(o.name);
         if (o.value & kUint32Option) {
-            AnyUint32 value{GameAddress<const void>(gzany::kUint32VTable), o.value & 0xff};
-            Call<kNotifierWatch>(notifier, target8, o.message, &name, &value);
+            gz::AnyUint32 value(o.value & 0xff);
+            notifier->AddNotification(target8, o.message, &name, &value);
         } else {
-            AnyBoolean value{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(o.value), {}};
-            Call<kNotifierWatch>(notifier, target8, o.message, &name, &value);
+            gz::AnyBoolean value(uint8_t(o.value));
+            notifier->AddNotification(target8, o.message, &name, &value);
         }
     }
     for (const Option &o : kPlainOptions) {
-        GZServiceString name(GameAddress<const char>(o.name));
-        Call<kNotifierWatch>(notifier, target8, o.message, &name, static_cast<void *>(nullptr));
+        GZServiceString name(o.name);
+        notifier->AddNotification(target8, o.message, &name, nullptr);
     }
     {
-        GZServiceString name(GameAddress<const char>(kLightBoundsInflateName));
-        void *set = Call<kNotifierPropertySet, void *>(notifier);
-        AnyUint32 value{GameAddress<const void>(gzany::kUint32VTable), 3};
-        Call<kPropertySetSet>(set, &name, &value);
+        GZServiceString name(kLightBoundsInflateName);
+        cIGZPropertySetString *set = notifier->GetPropertySet();
+        gz::AnyUint32 value(3);
+        set->SetProperty(&name, &value);
     }
 
     // With the app in debug mode and no asset collector yet, the asset-server switch on the command line names the server
     // the asset collector (got from the framework) is given.
     bool debug = false;
-    if (GetCachedSingleton()) debug = Call<31, uint8_t>(GetCachedSingleton()) != 0;
-    LocalString server;
-    cRZCmdLine commandLine;
-    commandLine.Construct(Call<kFrameworkCommandLine, cIGZCmdLine *>(GetServiceObject()));
+    if (TSGlobals()) debug = TSGlobals()->TestingCheatsEnabled() != 0;
+    cRZString server;
+    cRZCmdLine commandLine(RZFramework()->CommandLine());
     bool collect = false;
     if (!mAssetCollector.mObject && debug) {
-        LocalString name;
-        name.s.mString.assign(GameAddress<const char>(kAssetServerSwitchText), kAssetServerSwitchLength);
-        collect = commandLine.IsSwitchPresent(*name.s.AsInterface(), *server.s.AsInterface(), true);
+        cRZString name;
+        name.mString.assign(kAssetServerSwitchText, kAssetServerSwitchLength);
+        collect = commandLine.IsSwitchPresent(*name.AsInterface(), *server.AsInterface(), true);
     }
-    if (collect && Acquire(mAssetCollector, 0xeda217dc, 0xeda217d1)) Call<7>(mAssetCollector.mObject, server.s.ToChar());
+    if (collect && Acquire(mAssetCollector, 0xeda217dc, 0xeda217d1))
+        As<ifaces::cITSObjectAssetCollector>(mAssetCollector.mObject)->WatchDirectory(server.ToChar());
     mManagersCreated = 1;
-    commandLine.Destruct();
 }
 
 } // namespace nTSSG

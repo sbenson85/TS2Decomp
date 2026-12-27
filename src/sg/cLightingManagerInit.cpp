@@ -4,111 +4,68 @@
 // Library code the members' types bring (not ours, never hooked): the sky samples' vector destroy (0x2c90d0, std::vector's)
 // and the strings' freeing (0x152b80, the temporary keys').
 //
-// Still the game's, called through OriginalFunction: the world database's cached getter 0x20e0b2.
+// The world database's cached getter 0x20e0b2 is ours (rz/StaticGetters.h, lane 261113b).
 #include "sg/cLightingManager.h"
-#include "sg/cLightingManagerDetail.h" // Switch, SampleKey, kLightRefNodeClass
+#include "sg/cLightingManagerDetail.h" // SampleKey, kLightRefNodeClass
 
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZPropertyManager.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cIGZUnknown.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
 #include "ifaces/cIGZFrameWork.h"
 #include "gz/cFileParser.h"
-#include "misc/UtilitiesC.h"     // KeyMapSlot5Walker
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/MiscHelpersB.h"     // KeyMapWalker
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "misc/UtilitiesC.h"     // MessageIdSet
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/MiscHelpersB.h"     // MessageIdSet
+#include "rz/StaticGetters.h"    // GZCOM
 #include "sg/cDiffusionManager.h"
 #include "sg/cLerpLightSet.h"
+#include "sg/cLightMapManager.h"
 #include "sg/cLightRefNode.h"
 #include "sg/cLightingParserState.h"
 #include "sg/cRenderGroupNameIterator.h"
 #include "sg/cTextureManager.h"
+#include "world/cPartitionManager.h"
 
 #include <cstdint>
 #include <new>
+#include "ifaces/cIDiffusionManager.h"
 
 namespace nTSSG {
 
 namespace {
 
 constexpr uint32_t kSettingsId = 0x0ac1887e, kSettingsIid = 0x6bb22f38;
-constexpr uint32_t kFirstOption = 0x2bf18d56;    // the fade byte 0xffde34's message
-constexpr uint32_t kOptionNames = 0xffde38;      // the 11 name cells (12 bytes apart: each is a settings row's name)
-constexpr uint32_t kOptionDefaults = 0xffde30;   // each row's value cell (the row's first word), handed as the default
-constexpr uint32_t kOptionStride = 12;
-constexpr uint32_t kFadeSwitch = 0xffde34;       // the cDiffusionManager is made only when it is set
+constexpr uint32_t kFirstOption = 0x2bf18d56; // the lightingEnabled switch's message
 
 // The director's classes Init makes.
 constexpr uint32_t kFileParserClass = 0x5cf9459a, kFileParserIid = 0x1cf94583;     // nGZCommandParser::cFileParser
 constexpr uint32_t kShadeTextureClass = 0x2a956dad, kShadeTextureIid = 0x2a956da8; // the shade texture's image
 constexpr uint32_t kFogLightClass = 0xac06a66f, kFogLightIid = 0x0c069ed0;         // cLinearFogLight, cILinearFogLight
-constexpr uint32_t kShadeTextureName = 0xdb60ac; // the game's text the texture manager files the shade texture under
+constexpr const char *kShadeTextureName = "nhoodLightMap"; // the name the texture manager files the shade texture under
 
-// The render groups' names (the game's texts, in the order Init asks the registry for them).
-constexpr uint32_t kPortalGroupNames[3] = {0xda63d4, 0xdb076c, 0xdb0764};
-constexpr uint32_t kOtherGroupNames[2] = {0xdb6074, 0xdb607c};
-constexpr uint32_t kShadeGroupName = 0xdb34ec;
-constexpr uint32_t kEnvironmentGroupNames[3] = {0xdb606c, 0xdb2b1c, 0xdb2b24};
-
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-// A counted pointer let go of when it is not null: nulled first, then slot `kSlot` called.
-template <int kSlot, class T> void Drop(T *&member)
-{
-    if (T *const object = member) {
-        member = nullptr;
-        RawSlot<kSlot, void>(object); // receiver: the member's object (its release slot)
-    }
-}
-
-// A reference member set to `value`: the new one counted (its slot `kAddRef`) when not null, stored, the old one
-// released (`kRelease`) when not null; nothing when they are the same.
-template <int kAddRef, int kRelease, class T> void Assign(T *&member, T *value)
-{
-    T *const old = member;
-    if (value == old) return;
-    if (value) RawSlot<kAddRef, void>(value); // receiver: the member's object (its AddRef slot)
-    member = value;
-    if (old) RawSlot<kRelease, void>(old); // receiver: the member's object (its Release slot)
-}
-
-// The cIGZUnknown of an object whose vbptr is at +8 (a cLightingParserState): its vbtable's second entry places it.
-void *UnknownOf(uint8_t *object)
-{
-    uint8_t *const vbptr = object + 8;
-    return vbptr + (*reinterpret_cast<int32_t *const *>(vbptr))[1];
-}
-
-// Its cIBaseParser face: the vbtable's third entry; null for null.
-nGZCommandParser::cIBaseParser *ParserOf(uint8_t *object)
-{
-    if (!object) return nullptr;
-    uint8_t *const vbptr = object + 8;
-    return reinterpret_cast<nGZCommandParser::cIBaseParser *>(vbptr + (*reinterpret_cast<int32_t *const *>(vbptr))[2]);
-}
+// The render groups' names (in the order Init asks the registry for them).
+constexpr const char *kPortalGroupNames[3] = {"Sims", "Props", "Portals"};
+constexpr const char *kOtherGroupNames[2] = {"Roof", "LotSkirt"};
+constexpr const char *kShadeGroupName = "Shade";
+constexpr const char *kEnvironmentGroupNames[3] = {"Walls", "Floors", "Ground"};
 
 // A director's class made into a member: the director asked for first, the old one let go of (nulled, slot 2), then
 // the director's slot 3 asked for the class into the member (its answer not read).
 template <class T> void Remake(T *&member, uint32_t classId, uint32_t iid)
 {
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-    Drop<2>(member);
+    cIGZCOM *const com = GZCOM();
+    Drop(member);
     com->GetClassObject(classId, iid, reinterpret_cast<void **>(&member)); // receiver: cIGZCOM
 }
 
 // A render group's bit, as the registry's slot 3 answers it (bts: the low five bits).
-uint32_t GroupBit(nGZSceneGraph::cIRenderGroupRegistry *registry, uint32_t name)
+uint32_t GroupBit(nGZSceneGraph::cIRenderGroupRegistry *registry, const char *name)
 {
-    return 1u << (registry->BitOfName(GameAddress<const char>(name)) & 31); // receiver: nGZSceneGraph::cIRenderGroupRegistry
-}
-
-cLerpLightSet *NewLerpSet()
-{
-    void *const memory = ::operator new(0x1c);
-    return memory ? static_cast<cLerpLightSet *>(memory)->Construct() : nullptr;
+    return 1u << (registry->BitOfName(name) & 31); // receiver: nGZSceneGraph::cIRenderGroupRegistry
 }
 
 } // namespace
@@ -117,58 +74,56 @@ bool cLightingManager::Init()
 {
     if (mInitialised) return true;
     mInitialised = 1;
-    cIGZMessageTarget2 *const target = reinterpret_cast<cIGZMessageTarget2 *>(&mVTable4);
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageTypes)->CallSlot5ForEachKey(Word(target), nullptr);
+    cIGZMessageTarget2 *const target = static_cast<cIGZMessageTarget2 *>(this);
+    mMessageTypes.AddNotifications(target, nullptr);
 
-    if (Switch(kFadeSwitch)) {
+    if (DiffusionLighting()) {
         void *const memory = ::operator new(0x94);
-        void *const made = memory ? static_cast<void *>(cDiffusionManager::Construct(memory, nullptr)) : nullptr;
-        Assign<1, 2>(mLitObject, made); // receiver: nTSSG::cDiffusionManager (AddRef 1, Release 2)
-        static_cast<cIDiffusionManager *>(mLitObject)->Init(); // receiver: nTSSG::cDiffusionManager (re-read, not checked)
+        cDiffusionManager *const made = memory ? cDiffusionManager::Construct(memory, nullptr) : nullptr;
+        Assign(mLitObject, made);
+        mLitObject->Init(); // re-read, not checked
     }
-    Assign<1, 2>(mTerrain, OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()()); // receiver: the world database
+    Assign(mTerrain, static_cast<nTSWorld::cIWorldDB *>(GetWorldDB()));
 
     {
-        void *const memory = ::operator new(cLightingParserState::kSize);
-        uint8_t *const made =
-            memory ? reinterpret_cast<uint8_t *>(static_cast<cLightingParserState *>(memory)->Construct()) : nullptr;
-        uint8_t *const old = mRef2C;
+        cLightingParserState *const made = new cLightingParserState();
+        cLightingParserState *const old = mParserState;
         if (made != old) {
-            if (made) RawSlot<1, void>(UnknownOf(made)); // receiver: cIGZUnknown (the parser state's virtual base; AddRef)
-            mRef2C = made;
-            if (old) RawSlot<2, void>(UnknownOf(old)); // receiver: cIGZUnknown (Release)
+            if (made) static_cast<cIGZUnknown *>(made)->AddRef();
+            mParserState = made;
+            if (old) static_cast<cIGZUnknown *>(old)->Release();
         }
     }
 
     Remake(mFileParser, kFileParserClass, kFileParserIid);
     mFileParser->Init();                          // receiver: nGZCommandParser::cIFileParser (not null-checked)
-    nGZCommandParser::cIBaseParser *const parser = ParserOf(mRef2C);
+    nGZCommandParser::cIBaseParser *const parser = mParserState; // null for null
     mFileParser->SetParser(parser, 0);            // receiver: nGZCommandParser::cIFileParser
 
     cIGZUnknown *image = nullptr;
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kShadeTextureClass, kShadeTextureIid, reinterpret_cast<void **>(&image)); // receiver: cIGZCOM
     {
         // receiver: nGZSceneGraph::cITextureManager
         const nGZSceneGraph::cTextureHandle made(
-            nGZSceneGraph::TextureManager()->Add(image, GameAddress<const char>(kShadeTextureName), 1));
-        *nGZSceneGraph::cTextureHandle::At(&mShadeTexture) = made;
+            nGZSceneGraph::TextureManager()->Add(image, kShadeTextureName, 1));
+        mShadeTexture = made;
     }
 
-    Remake(mRef238, kLightRefNodeClass, nGZSceneGraph::cILightRefNode::kIid);
-    Remake(mRef23C, kFogLightClass, kFogLightIid);
+    Remake(mFogNode, kLightRefNodeClass, nGZSceneGraph::cILightRefNode::kIid);
+    Remake(mFogLight, kFogLightClass, kFogLightIid);
     // receiver: nGZSceneGraph::cILightRefNode (not null-checked)
-    static_cast<nGZSceneGraph::cILightRefNode *>(mRef238)->SetLight(static_cast<nGZSceneGraph::cILight *>(mRef23C));
+    static_cast<nGZSceneGraph::cILightRefNode *>(mFogNode)->SetLight(static_cast<nGZSceneGraph::cILight *>(mFogLight));
 
     ScopedRef settings{nullptr};
-    if (auto *const framework = static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject); // receiver: ifaces::cIGZFrameWork
     if (auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject)) {
-        for (uint32_t i = 0; i < 11; ++i) {
+        for (uint32_t i = 0; i < LightingOption::kCount; ++i) {
             const uint32_t id = i == 0 ? kFirstOption : kFirstOption + 1 + i;
-            GZServiceString name(*GameAddress<const char *>(kOptionNames + kOptionStride * i));
-            // receiver: cIGZPropertyManagerString
-            manager->AddNotification(target, id, &name, GameAddress<void>(kOptionDefaults + kOptionStride * i));
+            LightingOption &option = LightingSwitch(static_cast<LightingOption::Row>(i));
+            GZServiceString name(option.mName);
+            manager->AddNotification(target, id, &name, &option.mValue); // the row's value as the default
         }
     }
 
@@ -182,7 +137,7 @@ bool cLightingManager::Init()
         const uint32_t bit = GroupBit(registry, kPortalGroupNames[i]);
         mPortalGroups[i] |= bit;
     }
-    for (const uint32_t name : kOtherGroupNames) {
+    for (const char *const name : kOtherGroupNames) {
         const uint32_t bit = GroupBit(registry, name);
         mOtherGroup |= bit;
     }
@@ -193,15 +148,15 @@ bool cLightingManager::Init()
         mEnvironmentGroup |= mPortalGroups[2] | mOtherGroup | mPortalGroups[1] | mPortalGroups[0];
         mShadeGroup = shadeGroup;
     }
-    for (const uint32_t name : kEnvironmentGroupNames) {
+    for (const char *const name : kEnvironmentGroupNames) {
         const uint32_t bit = GroupBit(registry, name);
         mEnvironmentGroup |= bit;
     }
 
-    Assign<2, 1>(mLerp22C, NewLerpSet()); // receiver: nTSSG::cLerpLightSet (cRZRefCount: slot 2 AddRef, slot 1 Release)
-    mLerp22C->SetKeys(SampleKey(0), 0);  // the member re-read
-    Assign<2, 1>(mLerp230, NewLerpSet()); // receiver: nTSSG::cLerpLightSet
-    mLerp230->SetKeys(SampleKey(0), 1);
+    Assign(mOutdoorFlatLerp, NewLerpSet());
+    mOutdoorFlatLerp->SetKeys(SampleKey(0), 0);  // the member re-read
+    Assign(mIndoorFlatLerp, NewLerpSet());
+    mIndoorFlatLerp->SetKeys(SampleKey(0), 1);
 
     settings.ReleaseObject();
     if (image) image->Release(); // receiver: cIGZUnknown (the shade texture's image; not nulled)
@@ -215,48 +170,44 @@ bool cLightingManager::Shutdown()
     mSunShadows = 0;
 
     ScopedRef settings{nullptr};
-    if (auto *const framework = static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     if (auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject)) {
-        cIGZMessageTarget2 *const target = reinterpret_cast<cIGZMessageTarget2 *>(&mVTable4);
-        for (uint32_t i = 0; i < 11; ++i) {
+        cIGZMessageTarget2 *const target = static_cast<cIGZMessageTarget2 *>(this);
+        for (uint32_t i = 0; i < LightingOption::kCount; ++i) {
             // The message ids run on from 0x2bf18d58 after the first: 0x2bf18d57 is not one of them.
             const uint32_t id = i == 0 ? kFirstOption : kFirstOption + 1 + i;
-            GZServiceString name(*GameAddress<const char *>(kOptionNames + kOptionStride * i));
+            GZServiceString name(LightingSwitch(static_cast<LightingOption::Row>(i)).mName);
             manager->RemoveNotification(target, id, &name);
         }
     }
-    nGZSceneGraph::cTextureHandle::At(&mShadeTexture)->Reset();
+    mShadeTexture.Reset();
     mFileParser->Shutdown(); // receiver: nGZCommandParser::cIFileParser (not null-checked)
-    Drop<2>(mFileParser);
-    if (mRef2C) {
-        // Released through its virtual base: the vbptr at +8, the base's offset in its second entry.
-        uint8_t *const object = mRef2C;
-        mRef2C = nullptr;
-        uint8_t *const vbptr = object + 8;
-        const int32_t offset = (*reinterpret_cast<int32_t *const *>(vbptr))[1];
-        RawSlot<2, void>(vbptr + offset); // receiver: cIGZUnknown (the object's virtual base; Release)
+    Drop(mFileParser);
+    if (mParserState) {
+        cLightingParserState *const object = mParserState;
+        mParserState = nullptr;
+        static_cast<cIGZUnknown *>(object)->Release();
     }
-    Drop<2>(mTerrain);
-    Drop<2>(mWorld);
-    Drop<2>(mRef24);
+    Drop(mTerrain);
+    Drop(mWorld);
+    Drop(mLightMaps);
     if (mLitObject) {
-        RawSlot<4, void>(mLitObject); // receiver: nTSSG::cDiffusionManager (cIDiffusionManager slot 4, Shutdown 0x3c6050)
-        Drop<2>(mLitObject);          // the member is read again after the call
+        mLitObject->Shutdown(); // nTSSG::cDiffusionManager's Shutdown 0x3c6050
+        Drop(mLitObject);          // the member is read again after the call
     }
-    reinterpret_cast<KeyMapWalker *>(&mMessageTypes)
-        ->CallSlot6ForEachKey(Word(reinterpret_cast<cIGZMessageTarget2 *>(&mVTable4)), nullptr);
+    mMessageTypes.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     if (mSceneManager) {
         RemoveSampleLights();
         RemoveBuiltLights();
-        Drop<2>(mSceneManager); // receiver: nTSSG::cSceneManager (Release; the member is read again)
+        Drop(mSceneManager); // receiver: nTSSG::cSceneManager (Release; the member is read again)
     }
-    Drop<2>(mRef238);
-    Drop<2>(mRef23C);
+    Drop(mFogNode);
+    Drop(mFogLight);
     mSkySamples.clear();
-    mLightingPath.clear();
-    Drop<1>(mLerp22C); // receiver: nTSSG::cLerpLightSet (cRZRefCount Release)
-    Drop<1>(mLerp230);
+    mLightingPath.mString.clear();
+    Drop(mOutdoorFlatLerp); // receiver: nTSSG::cLerpLightSet (cRZRefCount Release)
+    Drop(mIndoorFlatLerp);
     settings.ReleaseObject();
     return true;
 }

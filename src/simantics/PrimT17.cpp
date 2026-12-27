@@ -1,33 +1,59 @@
+#include "audio/cTSAudioEvent.h"
+#include "game/vtable.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZMessage2Standard.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/PersonServices.h"
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSAudioLookup.h"
+#include "ifaces/cTSBehavior.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeStackElem.h"
 #include "rz/RZMessageServer.h"
-#include "simantics/SimGeometry.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "world/WorldTileMath.h"
+#include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
+#include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
 #include "simantics/PrimTCommon.h"
+#include "simantics/SimGeometry.h"
+#include "world/WorldTileMath.h"
 
+#include <cctype>
 #include <cstring>
-#include <xmmintrin.h>
 
 using namespace primT;
 
 namespace {
+
+#pragma pack(push, 1)
+struct Prim17Params {
+    const void *mHeader;   // +0x00
+    int16_t mSoundIndex;   // +0x04
+    uint16_t mPadAfterIdx; // +0x06
+    uint8_t mFlags;        // +0x08
+    uint8_t mPadAfterFlags; // +0x09
+    uint8_t mSoundScope;   // +0x0a
+    uint16_t mSoundId;     // +0x0b
+};
+#pragma pack(pop)
+static_assert(offsetof(Prim17Params, mSoundIndex) == 0x04, "Prim17Params layout");
+static_assert(offsetof(Prim17Params, mFlags) == 0x08, "Prim17Params layout");
+static_assert(offsetof(Prim17Params, mSoundScope) == 0x0a, "Prim17Params layout");
+static_assert(offsetof(Prim17Params, mSoundId) == 0x0b, "Prim17Params layout");
 
 struct Vec3 {
     float x, y, z;
 };
 static_assert(sizeof(Vec3) == 12, "Vec3 layout");
 
-// What a world-transform object (slot 54) writes: a position and a rotation quaternion.
-struct Placement {
-    Vec3 mPosition;
-    float mRotation[4];
-};
-static_assert(sizeof(Placement) == 28, "Placement layout");
-
 constexpr uint32_t kInterfaceNamed = 0x5a69d3d5;
+constexpr uint32_t kAudioLookupClsid = 0x1c03c383u;
+constexpr uint32_t kAudioLookupIid = 0x1c03c382u;
+constexpr uint32_t kAudioEventClsid = 0xcbc79579u;
 
 // The cached message server (0x9c5a89, __cdecl).
 inline void *MessageServer()
@@ -44,31 +70,24 @@ struct Name {
     ~Name() noexcept { mString.Destruct(); }
 };
 
-// The float triple at a game global (three consecutive 32-bit values).
-inline Vec3 GlobalVector(uint32_t rva)
-{
-    const float *f = GameAddress<float>(rva);
-    return {f[0], f[1], f[2]};
-}
-
 } // namespace
 
 uint32_t PrimTObject::Prim17(void *frame, const PrimParamView *param)
 {
-    int16_t soundIndex = static_cast<int16_t>(Word(param, 4));
-    const uint8_t flags8 = Byte(param, 8);
-    const bool hasPtr20 = ((flags8 >> 6) & 1) != 0; // 0x1c05e0
+    const auto *params = reinterpret_cast<const Prim17Params *>(param);
+    int16_t soundIndex = params->mSoundIndex;
+    const uint8_t flags8 = params->mFlags;
+    const bool useAltEventId = ((flags8 >> 6) & 1) != 0; // bit 6 selects alternate audio event id
     int16_t ownerWord;
-    if (flags8 == 0xff) ownerWord = Call<int16_t>(this, 47);
-    else if (((flags8 >> 1) & 1) != 0) ownerWord = Call<int16_t>(frame, 12); // 0x1c05a0
-    else ownerWord = Call<int16_t>(this, 47);
-    void *table = Call<void *>(mContext, 26);
-    void *ownerObject = Call<void *>(table, 29, static_cast<int32_t>(ownerWord));
-    const bool verbose = Call<uint8_t>(mOwner, 39) != 0;
+    if (flags8 == 0xff) ownerWord = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+    else if (((flags8 >> 1) & 1) != 0) ownerWord = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId()); // 0x1c05a0
+    else ownerWord = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+    auto *table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    void *ownerObject = table->FindObject(static_cast<int32_t>(ownerWord));
+    const bool verbose = As<ifaces::PersonServices>(mOwner)->IsVerbose();
 
     Held lookup;
-    void *framework = GetDirectorFrameworkObject();
-    if (Call<uint8_t>(framework, 3, 0x1c03c383u, 0x1c03c382u, &lookup.mRef.mObject) == 0) return 1;
+    if (static_cast<uint8_t>(As<ifaces::cIGZCOM>(GZCOM())->GetClassObject(kAudioLookupClsid, kAudioLookupIid, &lookup.mRef.mObject)) == 0) return 1;
 
     // The sound number: negative means "read it from an operand"; 10000 and 20000 select the object kind.
     bool fromOperand = false;
@@ -76,113 +95,113 @@ uint32_t PrimTObject::Prim17(void *frame, const PrimParamView *param)
         fromOperand = true;
         soundIndex = static_cast<int16_t>(-static_cast<int32_t>(soundIndex));
     }
-    uint32_t kind = 0;
+    void *source = nullptr;
+    auto *behavior = As<ifaces::cTSBehavior>(As<ifaces::cTSTreeStackElem>(frame)->GetOwner());
     if (soundIndex >= 20000) {
-        void *owner = Call<void *>(frame, 20);
-        kind = Call<uint32_t>(owner, 15);
+        source = behavior->GetSemiGlobalSource();
         soundIndex = static_cast<int16_t>(soundIndex - 20000);
     } else if (soundIndex >= 10000) {
-        void *owner = Call<void *>(frame, 20);
-        kind = Call<uint32_t>(owner, 14);
+        source = behavior->GetGlobalSource();
         soundIndex = static_cast<int16_t>(soundIndex - 10000);
     } else {
-        void *owner = Call<void *>(frame, 20);
-        kind = Call<uint32_t>(owner, 16);
+        source = behavior->GetPrivateSource();
     }
-    if (fromOperand) soundIndex = Read(this, Byte(param, 0xa), Word(param, 0xb));
+    if (fromOperand) soundIndex = Read(params->mSoundScope, params->mSoundId);
 
     // (the original builds a log line " Sound: id %d, " here when the owner is verbose, and throws it away)
-    void *lookupObject = lookup.mRef.mObject;
-    if (Call<uint8_t>(lookupObject, 3, kind, static_cast<int32_t>(soundIndex)) == 0) return 1;
+    auto *lookupObject = As<ifaces::cTSAudioLookup>(lookup.mRef.mObject);
+    if (!lookupObject->HasSound(source, static_cast<int32_t>(soundIndex))) return 1;
 
     Name name;
-    Call<void>(lookupObject, 5, &name.mString);
+    lookupObject->GetSoundName(&name.mString);
     // (verbose: more of the discarded log line; the owner's slot 92 is asked for the source text)
-    if (verbose && ownerObject != nullptr) (void)Call<const char *>(ownerObject, 92);
-    _strlwr(const_cast<char *>(name.mString.mString.c_str())); // 0x1ad167
+    if (verbose && ownerObject != nullptr) (void)As<ifaces::cTSObject>(ownerObject)->GetName();
+    for (char &c : name.mString.mString) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); // 0x1ad167
 
-    if (OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()() == nullptr) return 1;
+    if (GetCachedSoundProbe() == nullptr) return 1;
 
     Held message;
-    void *framework2 = GetDirectorFrameworkObject();
-    (void)Call<uint8_t>(framework2, 3, 0xcbc79579u, 0x0bc7957du, &message.mRef.mObject);
+    (void)As<ifaces::cIGZCOM>(GZCOM())->GetClassObject(kAudioEventClsid, cITSAudioEvent::kIid, &message.mRef.mObject);
     if (message.mRef.mObject == nullptr) return 1;
+    cITSAudioEvent *audioEvent = static_cast<cITSAudioEvent *>(message.mRef.mObject);
 
-    void *table2 = Call<void *>(mContext, 26);
+    auto *table2 = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
     if (table2 != nullptr) {
-        if (ownerWord == 0) ownerWord = Call<int16_t>(this, 47);
+        if (ownerWord == 0) ownerWord = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
         if (ownerWord != 0) {
-            void *objectX = Call<void *>(table2, 29, static_cast<int32_t>(ownerWord));
-            if (objectX) Call<uint32_t>(objectX, 1); // AddRef
+            void *objectX = table2->FindObject(static_cast<int32_t>(ownerWord));
+            if (objectX) As<ifaces::cTSObject>(objectX)->AddRef();
             Held objectHeld;
             objectHeld.mRef.mObject = objectX;
             if (objectX != nullptr) {
-                void *relay = Call<void *>(message.mRef.mObject, 6);
-                Call<void>(relay, 33, objectX);
-                const uint16_t objectFlags = Call<uint16_t>(objectX, 13, 0x22u);
+                audioEvent->AsMessage()->SetIGZUnknown(static_cast<cIGZUnknown *>(objectX));
+                auto *tsObj = As<ifaces::cTSObject>(objectX);
+                const uint16_t objectFlags = tsObj->GetAttribute(0x22u);
                 if ((objectFlags & 2) != 0) return 1;
-                if ((objectFlags & 0x10) != 0 && name.mString.StartsWith(GameAddress<const char>(0xda8854), 3, true)) return 1;
+                if ((objectFlags & 0x10) != 0 && name.mString.StartsWith("vox", 3, true)) return 1;
 
-                Call<void>(message.mRef.mObject, 12, 0xc683d79u, static_cast<int32_t>(Call<int16_t>(objectX, 131)));
-                Call<void>(message.mRef.mObject, 15, 0xc683d7du, static_cast<int32_t>(Call<int16_t>(objectX, 36)) - 1);
+                audioEvent->SetUint32(0xc683d79u, static_cast<int32_t>(static_cast<int16_t>(tsObj->GetOwnerId())));
+                audioEvent->SetSint32(0xc683d7du, static_cast<int32_t>(tsObj->GetCategory()) - 1);
 
                 // ORIGINAL-BUG: when the interface exists but the query on slot 12 fails, the position and direction
                 // are sent uninitialised (stack garbage); ours sends zeros.
                 Vec3 position = {0, 0, 0};
                 Vec3 direction = {0, 0, 0};
                 Held iface;
-                if (Call<uint8_t>(objectX, 0, kInterfaceNamed, &iface.mRef.mObject) == 0) {
-                    const int16_t level = Call<int16_t>(objectX, 36);
-                    const int32_t *cell = Call<const int32_t *>(objectX, 33);
-                    Vec3 made;
-                    const Vec3 *converted = reinterpret_cast<Vec3 *>(worldmath::FixedToPosition(reinterpret_cast<float *>(&made), cell, level)); // 0x7dcc00
-                    position = *converted;
-                    const int32_t turns = Call<int32_t>(objectX, 43);
-                    const float angle = static_cast<float>(turns) * *GameAddress<float>(0xda77d8) * *GameAddress<float>(0xda03e0);
+                if (tsObj->QueryInterface(kInterfaceNamed, &iface.mRef.mObject) == 0) {
+                    const int16_t level = tsObj->GetCategory();
+                    const int32_t *cell = static_cast<const int32_t *>(tsObj->GetFixedPosition());
+                    worldmath::FixedToPosition(reinterpret_cast<float *>(&position), cell, level); // 0x7dcc00
+                    const int32_t turns = tsObj->GetFacingNotch();
+                    // 0xda77d8 (3.1415927f) * 0xda03e0 (0.25f)
+                    const float angle = static_cast<float>(turns) * 3.1415927f * 0.25f;
                     direction.x = -simgeom::SineOfFloat(angle);
                     direction.y = simgeom::CosineOfFloat(angle);
                     direction.z = 0.0f;
                 } else {
-                    if (Call<uint8_t>(objectX, 188) == 0) return 1;
-                    Call<void>(message.mRef.mObject, 12, 0xabd5ce41u, static_cast<int32_t>(Call<int16_t>(iface.mRef.mObject, 10, 0x3au, 1u)));
-                    Call<void>(message.mRef.mObject, 12, 0x8bd5ce44u, static_cast<int32_t>(Call<int16_t>(iface.mRef.mObject, 10, 0x41u, 1u)));
-                    Call<void>(message.mRef.mObject, 12, 0x2bd5ce4du, static_cast<int32_t>(Call<int16_t>(iface.mRef.mObject, 10, 0x58u, 1u)));
+                    if (tsObj->IsAvailable() == 0) return 1;
+                    auto *person = As<ifaces::cITSPerson>(iface.mRef.mObject);
+                    audioEvent->SetUint32(0xabd5ce41u, static_cast<int32_t>(static_cast<int16_t>(person->GetPersonData(0x3au, 1u))));
+                    audioEvent->SetUint32(0x8bd5ce44u, static_cast<int32_t>(static_cast<int16_t>(person->GetPersonData(0x41u, 1u))));
+                    audioEvent->SetUint32(0x2bd5ce4du, static_cast<int32_t>(static_cast<int16_t>(person->GetPersonData(0x58u, 1u))));
                     {
                         HeldVirtualBase skeleton;
                         skeleton.mRef.ResetVirtualBase();
-                        if (Call<uint8_t>(objectX, 12, 0xfa1c39f7u, 0xfa1c39edu, &skeleton.mRef) != 0) {
-                            Vec3 axis = GlobalVector(0x10dbdd8);
+                        if (tsObj->QueryModelInterface(0xfa1c39f7u, 0xfa1c39edu, &skeleton.mRef.mObject)) {
+                            // 0x10dbdd8: static-initialized Z-axis {0, 0, 1} (0x13c8c0)
+                            Vec3 axis = {0.0f, 0.0f, 1.0f};
                             void *node = nGZSceneGraph::FindNodeByName( // 0xae7490
                                 "root_rot", static_cast<nGZSceneGraph::cICompositionTreeNode *>(skeleton.mRef.mObject), 0xf);
                             if (node == nullptr) {
                                 node = skeleton.mRef.mObject;
-                                axis = GlobalVector(0x10dbdcc);
+                                // 0x10dbdcc: static-initialized Y-axis {0, 1, 0} (0x13c870)
+                                axis = {0.0f, 1.0f, 0.0f};
                             }
-                            Placement placement;
-                            Call<void>(node, 54, &placement);
-                            position = placement.mPosition;
-                            simgeom::RotateByQuaternion(reinterpret_cast<float *>(&axis), placement.mRotation);
+                            nGZSceneGraph::cRigidTransform placement =
+                                static_cast<nGZSceneGraph::cICompositionTreeNode *>(node)->GetWorldTransform();
+                            position = {placement.mValues[0], placement.mValues[1], placement.mValues[2]};
+                            simgeom::RotateByQuaternion(reinterpret_cast<float *>(&axis), placement.Rotation());
                             direction = axis;
                         }
-                        if (Call<int16_t>(iface.mRef.mObject, 10, 0x40u, 1u) != 0) {
+                        if (person->GetPersonData(0x40u, 1u) != 0) {
                             // max(position.z, 0): a NaN or negative value gives 0
-                            if (_mm_comigt_ss(_mm_set_ss(position.z), _mm_setzero_ps()) == 0) position.z = 0.0f;
+                            if (!(position.z > 0.0f)) position.z = 0.0f;
                         }
                     }
                 }
-                Call<void>(message.mRef.mObject, 18, 0xabcb73f3u, &position);
-                Call<void>(message.mRef.mObject, 18, 0xcbcb73f8u, &direction);
+                audioEvent->SetVector3(0xabcb73f3u, &position.x);
+                audioEvent->SetVector3(0xcbcb73f8u, &direction.x);
             }
         }
     }
 
-    Call<void>(message.mRef.mObject, 21, 0x2bcb73fcu, &name.mString);
-    Call<void>(message.mRef.mObject, 12, 0xabd5d0a2u, static_cast<int32_t>(ownerWord));
-    Call<void>(message.mRef.mObject, 5, hasPtr20 ? 0x2bc78968u : 0xcbc78960u);
+    audioEvent->SetText(0x2bcb73fcu, &name.mString);
+    audioEvent->SetUint32(0xabd5d0a2u, static_cast<int32_t>(ownerWord));
+    audioEvent->SetEventId(useAltEventId ? 0x2bc78968u : 0xcbc78960u);
     Held reply;
-    (void)Call<uint8_t>(message.mRef.mObject, 0, 0xa52294b4u, &reply.mRef.mObject);
-    Call<void>(reply.mRef.mObject, 5, 0xcc1533b9u);
+    (void)audioEvent->QueryInterface(cIGZMessage2::kIid, &reply.mRef.mObject);
+    static_cast<cIGZMessage2Standard *>(reply.mRef.mObject)->SetType(0xcc1533b9u);
     void *server = MessageServer();
-    Call<void>(server, 3, reply.mRef.mObject);
+    As<ifaces::cIGZMessageServer2>(server)->MessageSend(reply.mRef.mObject);
     return 1;
 }

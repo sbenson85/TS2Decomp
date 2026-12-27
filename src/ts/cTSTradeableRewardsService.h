@@ -132,7 +132,7 @@ struct TradeableRewardEntry {
     // there); ours zeroes them.
     TradeableRewardEntry() = default;
 
-    uint16_t mWord0 = 100;      // +0x00 100 (never read here)
+    uint16_t mUnidentified00 = 100; // +0x00 UNKNOWN: constructed 100 and copied; never read here
     int32_t mId = -1;           // +0x04 "ID"
     uint16_t mTextTable = 0;    // +0x08 "string": the string table id (high word)
     uint16_t mTextEntry = 0;    // +0x0a "string": the entry (low word)

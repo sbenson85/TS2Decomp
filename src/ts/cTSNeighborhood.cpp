@@ -2,8 +2,14 @@
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/ComFramework.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/NbrOwnerInfo.h"
+#include "ifaces/NbrPersonData.h"
 #include "ifaces/NeighborhoodDelegate.h"
 #include "ifaces/NeighborhoodInStream.h"
 #include "ifaces/NeighborhoodLot.h"
@@ -11,13 +17,33 @@
 #include "ifaces/NeighborhoodMember.h"
 #include "ifaces/NeighborhoodOutStream.h"
 #include "ifaces/NeighborhoodOwnerFace.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZPersistDBRecord.h"
+#include "ifaces/cIGZPersistDBSegment.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cITSBaseLotInfo.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSInventory.h"
+#include "ifaces/cITSInventoryToken.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSNeighborhood.h"
+#include "ifaces/cITSNeighborhoodInfo.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSStringSet.h"
 #include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cTSNeighborhoodConstants.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,18 +59,12 @@ constexpr uint32_t kPersistResourceInterface = 0x456b8f1d; // answered with the 
 constexpr uint32_t kContainerInterface = 0x8db5bf48;       // answered with the face at +8
 constexpr uint32_t kLotKindSkipped = 0x10;                 // lots whose kind object is of this type are not searched
 
-// The data the constructor copies for the default name: 8 bytes and 1 byte in the game's read-only data.
-constexpr uint32_t kDefaultNameWord = 0xdca1fc;
-constexpr uint32_t kDefaultNameByte = 0xdca204;
+// What a new neighbourhood is called until its record is read: the token of the default terrain type.
+constexpr char kDefaultName[] = "Temperate";
+constexpr float kTerrainCellSize = 10.0f;
 } // namespace
 
-// The game's globals read by the constant slots (RVAs of 1.18.0.187).
 namespace {
-constexpr uint32_t kGlobalFloatA = 0x10daa38;
-constexpr uint32_t kGlobalWord = 0x10daa3c;
-constexpr uint32_t kGlobalFloatB = 0x10daa40;
-constexpr uint32_t kTenRva = 0xda8658;
-
 // A counted pointer held by a local of the original: released when it goes out of scope.
 struct Held {
     void *object = nullptr;
@@ -54,17 +74,14 @@ struct Held {
     ~Held() noexcept(false) { if (object) As<cIGZUnknown>(object)->Release(); }
 };
 
-void AddRefObject(void *object) { if (object) As<cIGZUnknown>(object)->AddRef(); }
-void ReleaseObject(void *object) { if (object) As<cIGZUnknown>(object)->Release(); }
-
 // Replaces a counted pointer slot: counts the new object, stores it, releases the old one (the order of the original).
 void Replace(void *&slot, void *object)
 {
     void *old = slot;
     if (object == old) return;
-    AddRefObject(object);
+    if (object) As<cIGZUnknown>(object)->AddRef();
     slot = object;
-    ReleaseObject(old);
+    if (old) As<cIGZUnknown>(old)->Release();
 }
 
 // Takes a counted pointer out of a slot (the slot is cleared first), releasing it.
@@ -72,19 +89,49 @@ void Drop(void *&slot)
 {
     if (void *old = slot) {
         slot = nullptr;
-        ReleaseObject(old);
+        As<cIGZUnknown>(old)->Release();
     }
 }
 
-// The object the stream is handed to remember the version of the record it reads: 0x9c7b16 builds the same 0x14 bytes as
-// UtilObjectB::Construct (0x9c7b3d) except that the word at +0xe is 7.
-void *NewReadMetadata(uint32_t version)
+// cITSInventory slot 17, RemoveTokensWithGuid (called by NotifyMembers 0x4737e0 for every inventory of the
+// neighbourhood).
+class cIInventoryTokenSlot : public padslots::PadAfter<cIGZUnknown, 14> {
+public:
+    virtual void RemoveTokensWithGuid(uint32_t value) = 0; // slot 17
+};
+
+// cITSNeighborhood slots 74 and 75 of the neighbourhood this one delegates to (AdjustCounter 0x4754d0,
+// LookupEntryText 0x475a70).
+class cINeighborhoodCounterLookup : public padslots::PadAfter<cIGZUnknown, 71> {
+public:
+    virtual int32_t AdjustCounter(int32_t delta) = 0;             // slot 74
+    virtual uint8_t LookupEntryText(int32_t entryId, void *out) = 0; // slot 75
+};
+
+// cITSFamily slot 30, HasMemberObject (RefreshLotFlags 0x47aef0 asks the active family).
+class cIFamilyMemberSlot : public padslots::PadAfter<cIGZUnknown, 27> {
+public:
+    virtual uint8_t HasMemberObject(void *object) = 0; // slot 30
+};
+
+// cITSPerson slots 10 and 11, GetPersonData and SetPersonData (RefreshLotFlags 0x47aef0 sets the person type, 0x20).
+class cIPersonDataSlots : public padslots::PadAfter<cIGZUnknown, 7> {
+public:
+    virtual uint16_t GetPersonData(uint32_t attr, uint32_t flag) = 0;              // slot 10
+    virtual void SetPersonData(uint32_t attr, uint32_t value, uint32_t flag) = 0; // slot 11
+};
+
+// cITSLotInfo slot 29, StoreNamesInResource (called by SaveLot 0x479610).
+class cILotInfoSaveText : public padslots::PadAfter<cIGZUnknown, 26> {
+public:
+    virtual uint8_t StoreNamesInResource(uint32_t lot, uint32_t group) = 0; // slot 29
+};
+
+// The variant the stream is handed to remember the version of the record it reads: a sint32 one (0x9c7b16), where the
+// writers' are uint32 (0x9c7b3d).
+cRZVariant *NewReadMetadata(uint32_t version)
 {
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (!metadata) return nullptr;
-    metadata->Construct(version);
-    metadata->mWordE = 7;
-    return metadata;
+    return new cRZVariant(int32_t(version));
 }
 
 // Reads one helper map: its previous contents go, then a count and that many (id, object) records; each object is made by
@@ -98,7 +145,7 @@ void ReadMemberMap(NeighborhoodMemberMap &map, ifaces::NeighborhoodInStream *in,
         uint32_t id = 0;
         in->GetSint32(&id);
         Held member;
-        auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+        cIGZCOM *framework = GZCOM();
         if (framework->GetClassObject(cTSNeighborhood::kHelperClass, cTSNeighborhood::kHelperInterface, &member.object)) {
             As<ifaces::NeighborhoodMember>(member.object)->SetIdentity(kind, id);
             As<ifaces::NeighborhoodMember>(member.object)->Read(stream);
@@ -151,20 +198,19 @@ bool OverlapsPositively(const Bounds &lot, const int32_t *rect)
 } // namespace
 
 NeighborhoodTextEntry::NeighborhoodTextEntry(const cIGZString &name, void *held)
-    : mText{GameAddress<void>(cRZString::kVTable), std::string(), 0}, mHeld(held)
+    : mText(name), mHeld(held)
 {
-    mText.Construct(name);
-    AddRefObject(mHeld);
+    if (mHeld) As<cIGZUnknown>(mHeld)->AddRef();
 }
 
 NeighborhoodTextEntry::NeighborhoodTextEntry(const NeighborhoodTextEntry &other) : mText(other.mText), mHeld(other.mHeld)
 {
-    AddRefObject(mHeld);
+    if (mHeld) As<cIGZUnknown>(mHeld)->AddRef();
 }
 
 NeighborhoodTextEntry::~NeighborhoodTextEntry() noexcept(false)
 {
-    ReleaseObject(mHeld);
+    if (mHeld) As<cIGZUnknown>(mHeld)->Release();
     mText.Destruct();
 }
 
@@ -192,19 +238,10 @@ cTSNeighborhood::cTSNeighborhood()
     mRefCount = 0;
     mWidth = 0x80;
     mHeight = 0x80;
-    // The name: a cRZString holding the 9 characters stored in the game's data (the buffer is zeroed first).
-    auto *name = reinterpret_cast<uint8_t *>(&mName);
-    std::memset(name + 4, 0, 16);
-    *reinterpret_cast<uint32_t *>(name + 0x14) = 9;
-    *reinterpret_cast<uint32_t *>(name + 0x18) = 0xf;
-    std::memcpy(name + 4, GameAddress<uint8_t>(kDefaultNameWord), 8);
-    name[0xc] = *GameAddress<uint8_t>(kDefaultNameByte);
-    name[0xd] = 0;
-    *reinterpret_cast<const void **>(name) = GameAddress(cRZString::kVTable);
-    *reinterpret_cast<uint32_t *>(name + 0x1c) = 0;
+    new (&mName) cRZString(kDefaultName);
     new (&mLots) NeighborhoodLotMap();
     new (&mTexts) NeighborhoodTextSet();
-    mField6C = 1;
+    mNextLotNumber = 1;
     mLotCursor = mLots.end();
     mStateHelper = nullptr;
     new (&mMembers1) NeighborhoodMemberMap();
@@ -212,7 +249,7 @@ cTSNeighborhood::cTSNeighborhood()
     new (&mMembers3) NeighborhoodMemberMap();
     mKey[0] = mKey[1] = mKey[2] = mKey[3] = 0;
     mFlags = 1;
-    mField_A4 = nullptr;
+    mStringTable = nullptr;
     new (&mPlain) NeighborhoodPlainMap();
     mInitialized = 0;
     mFlagByte = 0;
@@ -220,7 +257,7 @@ cTSNeighborhood::cTSNeighborhood()
     mDelegate = nullptr;
     mSecondOwner = nullptr;
     mOwner = nullptr;
-    mByteC8 = 0;
+    mLotsLoaded = 0;
     std::memset(mCode, 0, sizeof(mCode));
     mServiceIds.insert(0xa4);
     mServiceIds.insert(0xaf);
@@ -229,16 +266,16 @@ cTSNeighborhood::cTSNeighborhood()
 
 cTSNeighborhood::~cTSNeighborhood()
 {
-    ReleaseObject(mOwner);
-    ReleaseObject(mSecondOwner);
-    ReleaseObject(mDelegate);
+    if (mOwner) As<cIGZUnknown>(mOwner)->Release();
+    if (mSecondOwner) As<cIGZUnknown>(mSecondOwner)->Release();
+    if (mDelegate) As<cIGZUnknown>(mDelegate)->Release();
     mServiceIds.~NeighborhoodIdSet();
     mPlain.~NeighborhoodPlainMap();
-    ReleaseObject(mField_A4);
+    if (mStringTable) As<cIGZUnknown>(mStringTable)->Release();
     mMembers3.~NeighborhoodMemberMap();
     mMembers2.~NeighborhoodMemberMap();
     mMembers1.~NeighborhoodMemberMap();
-    ReleaseObject(mStateHelper);
+    if (mStateHelper) As<cIGZUnknown>(mStateHelper)->Release();
     mTexts.~NeighborhoodTextSet();
     mLots.~NeighborhoodLotMap();
     mName.Destruct();
@@ -272,7 +309,7 @@ uint32_t cTSNeighborhood::GetGZCLSID() { return kClassId; }
 void __fastcall cTSNeighborhood::EnsureStateHelper(cTSNeighborhood *self)
 {
     if (!self->mStateHelper) {
-        auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+        cIGZCOM *framework = GZCOM();
         Drop(self->mStateHelper);
         if (framework->GetClassObject(kHelperClass, kHelperInterface, &self->mStateHelper))
             As<ifaces::NeighborhoodMember>(self->mStateHelper)->SetIdentity(0, 0);
@@ -294,8 +331,7 @@ bool cTSNeighborhood::Write(ifaces::cIGZOStream *stream)
     out->SetUint32(kClassId);
     out->SetUint32(kVersion);
     out->SetUint32(0);
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata->Construct(kVersion);
+    auto *metadata = new cRZVariant(uint32_t(kVersion));
     out->SetMetadata(metadata);
     out->SetUint32(mWidth);
     out->SetUint32(mHeight);
@@ -450,7 +486,7 @@ void *cTSNeighborhood::FindLotOverlapping(const int32_t *rect)
     return nullptr;
 }
 
-void cTSNeighborhood::CollectLotsOverlapping(const int32_t *rect, std::vector<void *> *out)
+void cTSNeighborhood::CollectLotsOverlapping(const int32_t *rect, LotRecordVector *out)
 {
     out->clear();
     for (auto it = mLots.begin(); it != mLots.end(); ++it) {
@@ -464,43 +500,14 @@ void cTSNeighborhood::CollectLotsOverlapping(const int32_t *rect, std::vector<vo
 }
 
 uint8_t cTSNeighborhood::GetFlagByte() { return mFlagByte; }
-uint32_t cTSNeighborhood::GetGlobalWord() { return *GameAddress<uint32_t>(kGlobalWord); }
-float cTSNeighborhood::GetGlobalFloatA() { return *GameAddress<float>(kGlobalFloatA); }
-float cTSNeighborhood::GetGlobalFloatB() { return *GameAddress<float>(kGlobalFloatB); }
-float cTSNeighborhood::GetTen() { return *GameAddress<float>(kTenRva); }
+uint32_t cTSNeighborhood::GetGlobalWord() { return static_cast<uint32_t>(ts_neighborhood_constants::LayoutHistoryFillValue()); }
+float cTSNeighborhood::GetGlobalFloatA() { return ts_neighborhood_constants::LotSizeWeight(); }
+float cTSNeighborhood::GetGlobalFloatB() { return ts_neighborhood_constants::YardScoreMultiplier(); }
+float cTSNeighborhood::GetTerrainCellSize() { return kTerrainCellSize; }
 
 // ---- initialisation, persistence of the lots, counters and string tables ----
 
 namespace {
-// A virtual function declared with its real narrow result type: MSVC then loads the slot into a register for the call (VirtualCall
-// declares narrow results as 32-bit to get `call [reg+off]` instead; the original's bool and byte results use the register form).
-template <int N, class R, class... A> struct NarrowSlot : vtable_detail::Pad<N> {
-    virtual R __thiscall call(A...) = 0;
-};
-
-// The object viewed as a class whose slot `N` has the narrow result type, for a call written out at the use site (so that the vtable
-// pointer is read before the arguments are evaluated, as the original does).
-template <int N, class R, class... A> NarrowSlot<N, R, A...> *Narrow(const void *object)
-{
-    return static_cast<NarrowSlot<N, R, A...> *>(const_cast<void *>(object));
-}
-
-// The cRZString printf member (slot 31, __cdecl, `this` first on the stack).
-struct PrintfSlot : vtable_detail::Pad<31> {
-    virtual void *__cdecl call(const char *format, ...) = 0;
-};
-
-template <class R> constexpr bool kNarrowResult = std::is_integral_v<R> && std::conjunction_v<std::bool_constant<(sizeof(std::conditional_t<std::is_void_v<R>, char, R>) < 4)>>;
-
-// A call through slot `Slot` of the object's own vtable with stack arguments `A...`.
-template <class R, int Slot, class... A> R CallSlot(const void *object, A... args)
-{
-    if constexpr (kNarrowResult<R>)
-        return static_cast<NarrowSlot<Slot, R, A...> *>(const_cast<void *>(object))->call(args...);
-    else
-        return VirtualCall<R(__thiscall *)(void *, A...), Slot>(object, args...);
-}
-
 constexpr uint32_t kCounterRecordType = 0x0fdfb4f5;
 constexpr uint32_t kLotRecordType = 0x0bf999e7;
 constexpr uint32_t kDbSegmentInterface = 0x656b8f0c;
@@ -511,10 +518,10 @@ constexpr uint32_t kStringTableInstance = 0x1f4;
 constexpr uint32_t kStringTableClass = 0xdb4cb0f9;
 constexpr uint32_t kStringTableInterface = 0xfb4cb0de;
 constexpr uint32_t kEntryClassId = 0xafe3c527;
-constexpr uint32_t kNumberFormatRva = 0xdca02c;
+constexpr char kLotFileFormat[] = "%s_Lot%d";
 
-__forceinline void *PersistSystem() { return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); }
-__forceinline void *ResourceManager() { return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()(); }
+__forceinline void *PersistSystem() { return CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>(); }
+__forceinline void *ResourceManager() { return GetCachedPersistResourceManager(); } // 0x20deb5
 
 // A resource key as the persist system takes it (16 bytes). A struct rather than an array: arrays on the stack would get a
 // stack-protector cookie the original does not have.
@@ -523,7 +530,7 @@ struct RecordKey {
 };
 
 // The group of the neighbourhood's persist face (slot 6).
-uint32_t PersistGroup(void *face) { return CallSlot<uint32_t, 6>(face); }
+uint32_t PersistGroup(void *face) { return As<ifaces::cIGZPersistResource>(face)->GetGroup(); }
 } // namespace
 
 uint8_t cTSNeighborhood::Initialize(void *owner)
@@ -533,8 +540,7 @@ uint8_t cTSNeighborhood::Initialize(void *owner)
         Replace(mOwner, owner);
         EnsureStateHelper(this);
         // The message face through the base conversion (null-tested: the original's compare-and-select).
-        reinterpret_cast<KeyMapSlot5Walker *>(&mServiceIds)
-            ->CallSlot5ForEachKey(reinterpret_cast<uint32_t>(static_cast<cIGZMessageTarget2 *>(this)), nullptr);
+        mServiceIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     }
     return 1;
 }
@@ -548,101 +554,102 @@ uint8_t cTSNeighborhood::Shutdown()
     Drop(mOwner);
     mLots.clear();
     mTexts.clear();
-    mField6C = 1;
-    reinterpret_cast<KeyMapWalker *>(&mServiceIds)
-        ->CallSlot6ForEachKey(reinterpret_cast<uint32_t>(static_cast<cIGZMessageTarget2 *>(this)), nullptr);
+    mNextLotNumber = 1;
+    mServiceIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     return 1;
 }
 
 uint8_t cTSNeighborhood::Save()
 {
-    void *persist = PersistSystem();
-    return Narrow<16, uint8_t, void *, uint32_t>(persist)->call(GetPersistResource(), 0u);
+    return As<ifaces::cITSPersistSystem>(PersistSystem())
+        ->SaveResource(reinterpret_cast<ifaces::cIGZPersistResource *>(GetPersistResource()), nullptr);
 }
 
 uint8_t cTSNeighborhood::FormatNumber(cRZString *out, uint32_t value, void *numberService)
 {
-    if (!numberService) numberService = CallSlot<void *, 6>(GetCachedSlot23());
-    static_cast<PrintfSlot *>(static_cast<void *>(out))
-        ->call(GameAddress<const char>(kNumberFormatRva), CallSlot<const char *, 5>(CallSlot<void *, 8>(numberService)), value);
+    if (!numberService) numberService = As<ifaces::cITSGameStateController>(GetGameStateController())->GetNeighborhoodInfo();
+    As<cIGZString>(out)->Sprintf(
+        kLotFileFormat, As<cIGZString>(As<ifaces::cITSNeighborhoodInfo>(numberService)->GetFilePrefix())->ToChar(), value);
     return value != 0;
 }
 
 uint8_t cTSNeighborhood::FormatNumberOf(cRZString *out, void *object, void *numberService)
 {
-    return FormatNumber(out, CallSlot<uint32_t, 18>(object), numberService);
+    return FormatNumber(out, static_cast<uint32_t>(As<ifaces::cITSLotInfo>(object)->GetLotNumber()), numberService);
 }
 
-const char *cTSNeighborhood::GetNameText() { return VirtualSlot<const char *(__thiscall *)(void *)>(&mName, 5)(&mName); }
+const char *cTSNeighborhood::GetNameText() { return As<cIGZString>(&mName)->ToChar(); }
 
 void cTSNeighborhood::NotifyMembers(uint32_t value)
 {
-    if (mDelegate) CallSlot<void, 43>(mDelegate, value);
-    if (GetCachedSingleton()) {
-        if (CallSlot<void *, 17>(GetCachedSingleton())) {
-            void *next = CallSlot<void *, 17>(GetCachedSingleton());
-            CallSlot<void, 17>(next, value);
+    if (mDelegate) As<ifaces::cITSNeighborhood>(mDelegate)->NotifyInventories(value);
+    if (TSGlobals()) {
+        if (TSGlobals()->GetGlobalInventory()) {
+            void *next = TSGlobals()->GetGlobalInventory();
+            As<cIInventoryTokenSlot>(next)->RemoveTokensWithGuid(value);
         }
     }
-    if (mStateHelper) CallSlot<void, 17>(mStateHelper, value);
+    if (mStateHelper) As<cIInventoryTokenSlot>(mStateHelper)->RemoveTokensWithGuid(value);
     for (auto &entry : mMembers1)
-        if (void *member = entry.second.Get()) CallSlot<void, 17>(member, value);
+        if (void *member = entry.second.Get()) As<cIInventoryTokenSlot>(member)->RemoveTokensWithGuid(value);
     for (auto &entry : mMembers2)
-        if (void *member = entry.second.Get()) CallSlot<void, 17>(member, value);
+        if (void *member = entry.second.Get()) As<cIInventoryTokenSlot>(member)->RemoveTokensWithGuid(value);
     for (auto &entry : mMembers3)
-        if (void *member = entry.second.Get()) CallSlot<void, 17>(member, value);
+        if (void *member = entry.second.Get()) As<cIInventoryTokenSlot>(member)->RemoveTokensWithGuid(value);
 }
 
 void *cTSNeighborhood::GetStringTable()
 {
-    if (mDelegate) return CallSlot<void *, 73>(mDelegate);
-    if (!mField_A4) {
+    if (mDelegate) return As<ifaces::cITSNeighborhood>(mDelegate)->GetStringTable();
+    if (!mStringTable) {
         const uint32_t group = PersistGroup(PersistFace());
-        const RecordKey key = {kStringTableType, group, kStringTableInstance, 1};
-        auto *framework = GetDirectorFrameworkObject();
-        Drop(mField_A4);
-        CallSlot<uint8_t, 3>(framework, kStringTableClass, kStringTableInterface, &mField_A4);
-        CallSlot<void, 17>(mField_A4, &key);
-        CallSlot<void, 19>(mField_A4);
+        RecordKey key = {kStringTableType, group, kStringTableInstance, 1};
+        cIGZCOM *framework = GZCOM();
+        Drop(mStringTable);
+        framework->GetClassObject(kStringTableClass, kStringTableInterface, &mStringTable);
+        auto *const strings = As<ifaces::cITSStringSet>(mStringTable);
+        strings->SetKey(&key);
+        strings->Load();
     }
-    return mField_A4;
+    return mStringTable;
 }
 
 int32_t cTSNeighborhood::AdjustCounter(int32_t delta)
 {
-    if (mDelegate) return CallSlot<int32_t, 74>(mDelegate, delta);
-    void *persist = PersistSystem();
+    if (mDelegate) return As<cINeighborhoodCounterLookup>(mDelegate)->AdjustCounter(delta);
+    auto *const persist = As<ifaces::cITSPersistSystem>(PersistSystem());
     const RecordKey key = {kCounterRecordType, PersistGroup(PersistFace()), 0, 0};
-    Held segment;
-    CallSlot<uint8_t, 34>(persist, &key, kDbSegmentInterface, &segment.object);
-    if (!segment.object) return 0;
+    Held segmentHeld;
+    persist->FindSegment(reinterpret_cast<const cGZPersistResourceKey *>(&key), kDbSegmentInterface, &segmentHeld.object);
+    if (!segmentHeld.object) return 0;
+    auto *const segment = As<ifaces::cIGZPersistDBSegment>(segmentHeld.object);
     int32_t value = 0;
-    if (!CallSlot<uint8_t, 20>(segment.object, &key)) {
-        Held record;
-        if (CallSlot<uint8_t, 23>(segment.object, &key, &record.object)) {
+    if (!segment->TestForRecord(reinterpret_cast<const cGZPersistResourceKey *>(&key))) {
+        Held recordHeld;
+        if (segment->CreateNewRecord(reinterpret_cast<const cGZPersistResourceKey *>(&key), &recordHeld.object)) {
             value = 1;
             Held writer;
-            if (As<cIGZUnknown>(record.object)->QueryInterface(kWriterInterface, &writer.object))
-                CallSlot<void, 8>(writer.object, value);
-            CallSlot<void, 24>(segment.object, record.object);
-            CallSlot<void, 10>(segment.object);
+            if (As<cIGZUnknown>(recordHeld.object)->QueryInterface(kWriterInterface, &writer.object))
+                As<ifaces::cIGZOStream>(writer.object)->SetSint32(value);
+            segment->CloseRecord(As<ifaces::cIGZPersistDBRecord>(recordHeld.object));
+            segment->Flush();
         }
     } else {
-        Held record;
-        if (CallSlot<uint8_t, 22>(segment.object, &key, &record.object, 3u)) {
+        Held recordHeld;
+        if (segment->OpenRecord(reinterpret_cast<const cGZPersistResourceKey *>(&key), &recordHeld.object, 3u)) {
             Held reader;
             Held writer;
-            if (As<cIGZUnknown>(record.object)->QueryInterface(kReaderInterface, &reader.object))
-                CallSlot<void, 8>(reader.object, &value);
+            if (As<cIGZUnknown>(recordHeld.object)->QueryInterface(kReaderInterface, &reader.object))
+                As<ifaces::cIGZIStream>(reader.object)->GetSint32(&value);
             if (delta) {
                 value += delta;
-                CallSlot<void, 13>(record.object, 0u);
-                if (As<cIGZUnknown>(record.object)->QueryInterface(kWriterInterface, &writer.object))
-                    CallSlot<void, 8>(writer.object, value);
+                As<ifaces::cIGZPersistDBRecord>(recordHeld.object)->SeekAbsolute(0u);
+                if (As<cIGZUnknown>(recordHeld.object)->QueryInterface(kWriterInterface, &writer.object))
+                    As<ifaces::cIGZOStream>(writer.object)->SetSint32(value);
             }
-            CallSlot<void, 24>(segment.object, record.object);
-            CallSlot<void, 10>(segment.object);
-            Drop(record.object);
+            segment->CloseRecord(As<ifaces::cIGZPersistDBRecord>(recordHeld.object));
+            segment->Flush();
+            Drop(recordHeld.object);
         }
     }
     return value;
@@ -650,23 +657,25 @@ int32_t cTSNeighborhood::AdjustCounter(int32_t delta)
 
 uint8_t cTSNeighborhood::LookupEntryText(int32_t entryId, void *out)
 {
-    if (mDelegate) return CallSlot<uint8_t, 75>(mDelegate, entryId, out);
+    if (mDelegate) return As<cINeighborhoodCounterLookup>(mDelegate)->LookupEntryText(entryId, out);
     if (mStateHelper) {
         Held table;
         table.object = GetStringTable();
-        AddRefObject(table.object);
+        if (table.object) As<cIGZUnknown>(table.object)->AddRef();
         if (table.object) {
             void **first;
             void **last;
-            CallSlot<void, 28>(mStateHelper, &first);
-            CallSlot<void, 29>(mStateHelper, &last);
+            auto *const helper = As<ifaces::cITSInventory>(mStateHelper);
+            helper->TokensBegin(&first);
+            helper->TokensEnd(&last);
             for (; first != last; ++first) {
                 void *entry = *first;
-                if (entry && CallSlot<int32_t, 6>(entry) == static_cast<int32_t>(kEntryClassId)) {
-                    CallSlot<int16_t, 21>(entry, 0);
-                    const int16_t id = CallSlot<int16_t, 21>(entry, 1);
-                    const int16_t text = CallSlot<int16_t, 21>(entry, 2);
-                    if (id == entryId) return CallSlot<uint8_t, 7>(table.object, out, static_cast<int32_t>(text), -1);
+                if (entry && As<ifaces::cITSInventoryToken>(entry)->GetGuid() == kEntryClassId) {
+                    auto *const token = As<ifaces::cITSInventoryToken>(entry);
+                    token->GetProperty(0);
+                    const int16_t id = static_cast<int16_t>(token->GetProperty(1));
+                    const int16_t text = static_cast<int16_t>(token->GetProperty(2));
+                    if (id == entryId) return As<ifaces::cITSStringSet>(table.object)->GetStringInto(out, static_cast<int32_t>(text), -1);
                 }
             }
         }
@@ -677,33 +686,35 @@ uint8_t cTSNeighborhood::LookupEntryText(int32_t entryId, void *out)
 uint8_t cTSNeighborhood::SaveLot(void *lot)
 {
     if (!lot) return 0;
-    void *persist = PersistSystem();
-    const uint32_t instance = CallSlot<uint32_t, 18>(lot);
-    const RecordKey key = {kLotRecordType, PersistGroup(PersistFace()), instance, 0};
-    CallSlot<void, 17>(persist, &key);
-    CallSlot<void, 4>(CallSlot<void *, 25>(lot), &key);
-    uint8_t saved = CallSlot<uint8_t, 16>(persist, CallSlot<void *, 25>(lot), 0u);
+    auto *const persist = As<ifaces::cITSPersistSystem>(PersistSystem());
+    auto *const lotInfo = As<ifaces::cITSLotInfo>(lot);
+    const uint32_t instance = static_cast<uint32_t>(lotInfo->GetLotNumber());
+    RecordKey key = {kLotRecordType, PersistGroup(PersistFace()), instance, 0};
+    persist->DeleteResource(&key);
+    lotInfo->AsPersistResource()->SetKey(&key);
+    uint8_t saved = persist->SaveResource(lotInfo->AsPersistResource(), nullptr);
     if (saved) {
         const uint32_t group = PersistGroup(PersistFace());
-        saved &= CallSlot<uint8_t, 29>(lot, CallSlot<uint32_t, 18>(lot), group);
-        if (saved) CallSlot<void, 23>(CallSlot<void *, 4>(lot), 0x20u);
+        saved &= As<cILotInfoSaveText>(lot)->StoreNamesInResource(static_cast<uint32_t>(lotInfo->GetLotNumber()), group);
+        if (saved) lotInfo->GetBaseLotInfo()->ClearFlags(0x20u);
     }
     return saved;
 }
 
 uint8_t cTSNeighborhood::SaveLots()
 {
-    if (!mByteC8) return 1;
-    void *persist = PersistSystem();
+    if (!mLotsLoaded) return 1;
+    auto *const persist = As<ifaces::cITSPersistSystem>(PersistSystem());
     ServiceBlockVector keys{};
-    CallSlot<void, 36>(persist, &keys, PersistGroup(PersistFace()), kLotRecordType);
+    persist->ListKeys(&keys, PersistGroup(PersistFace()), kLotRecordType);
     uint8_t saved = 1;
     for (auto &entry : mLots) {
         void *lot = entry.second.Get();
         if (!lot) continue;
-        if (CallSlot<uint8_t, 24>(CallSlot<void *, 4>(lot), 0x20u)) saved &= SaveLot(lot);
+        auto *const lotInfo = As<ifaces::cITSLotInfo>(lot);
+        if (As<ifaces::cITSBaseLotInfo>(lotInfo->GetBaseLotInfo())->HasFlags(0x20u)) saved &= SaveLot(lot);
         RecordKey scratch;
-        const RecordKey *lotKey = CallSlot<const RecordKey *, 3>(CallSlot<void *, 25>(lot), &scratch);
+        const auto *lotKey = static_cast<const RecordKey *>(lotInfo->AsPersistResource()->GetKey(&scratch));
         auto *begin = static_cast<RecordKey *>(keys.mFirst);
         auto *end = static_cast<RecordKey *>(keys.mLast);
         auto *found = begin;
@@ -714,79 +725,82 @@ uint8_t cTSNeighborhood::SaveLots()
         }
     }
     for (auto *key = static_cast<RecordKey *>(keys.mFirst); key != static_cast<RecordKey *>(keys.mLast); ++key)
-        CallSlot<void, 17>(persist, key);
+        persist->DeleteResource(key);
     keys.FreeBlock();
     return saved;
 }
 
 void cTSNeighborhood::ResetLots()
 {
-    mByteC8 = 0;
-    void *resources = ResourceManager();
+    mLotsLoaded = 0;
+    auto *const resources = As<ifaces::PersistResourceManager>(ResourceManager());
     for (auto &entry : mLots) {
         void *lot = entry.second.Get();
         if (!lot) continue;
         RecordKey scratch;
-        CallSlot<void, 10>(resources, CallSlot<const RecordKey *, 3>(CallSlot<void *, 25>(lot), &scratch));
+        resources->ForgetResource(As<ifaces::cITSLotInfo>(lot)->AsPersistResource()->GetKey(&scratch));
     }
     mLots.clear();
     mTexts.clear();
-    mField6C = 1;
+    mNextLotNumber = 1;
 }
 
-void *cTSNeighborhood::GetOrCreateMember2(uint32_t id)
+ifaces::cITSInventory *cTSNeighborhood::GetFamilyInventory(uint32_t id)
 {
-    if (mDelegate) return CallSlot<void *, 38>(mDelegate, id);
+    if (mDelegate) return As<ifaces::cITSNeighborhood>(mDelegate)->GetFamilyInventory(id);
     const int16_t key = static_cast<int16_t>(id);
     auto found = mMembers2.lower_bound(key);
     if (found == mMembers2.end() || key < found->first) {
         Held member;
-        auto *framework = GetDirectorFrameworkObject();
+        cIGZCOM *framework = GZCOM();
         Drop(member.object);
-        CallSlot<uint8_t, 3>(framework, kHelperClass, kHelperInterface, &member.object);
+        framework->GetClassObject(kHelperClass, kHelperInterface, &member.object);
         mMembers2[key].Assign(member.object);
         if (member.object) {
-            CallSlot<void, 6>(member.object, 2u, id);
-            CallSlot<void, 45>(member.object, PersistGroup(PersistFace()));
+            auto *const inv = As<ifaces::cITSInventory>(member.object);
+            inv->SetOwner(2u, id);
+            inv->SetOwnerGroup(PersistGroup(PersistFace()));
         }
     }
-    return mMembers2[key].Get();
+    return As<ifaces::cITSInventory>(mMembers2[key].Get());
 }
 
-void *cTSNeighborhood::GetOrCreateMember3(uint32_t id)
+ifaces::cITSInventory *cTSNeighborhood::GetSimInventory(uint32_t id)
 {
-    if (mDelegate) return CallSlot<void *, 39>(mDelegate, id);
+    if (mDelegate) return As<ifaces::cITSNeighborhood>(mDelegate)->GetSimInventory(id);
     const int16_t key = static_cast<int16_t>(id);
     auto found = mMembers3.lower_bound(key);
     if (found == mMembers3.end() || key < found->first) {
         Held member;
-        auto *framework = GetDirectorFrameworkObject();
+        cIGZCOM *framework = GZCOM();
         Drop(member.object);
-        CallSlot<uint8_t, 3>(framework, kHelperClass, kHelperInterface, &member.object);
+        framework->GetClassObject(kHelperClass, kHelperInterface, &member.object);
         mMembers3[key].Assign(member.object);
         if (member.object) {
-            CallSlot<void, 6>(member.object, 3u, id);
-            if (void *first = CallSlot<void *, 10>(GetCachedSingleton())) {
-                if (void *second = CallSlot<void *, 16>(first, static_cast<int32_t>(key), 1u)) {
-                    void *third = CallSlot<void *, 10>(second);
-                    void *fourth = CallSlot<void *, 67>(third);
-                    CallSlot<void, 45>(member.object, CallSlot<uint32_t, 11>(fourth));
+            auto *const inv = As<ifaces::cITSInventory>(member.object);
+            inv->SetOwner(3u, id);
+            if (void *first = TSGlobals()->GetNeighborManager()) {
+                if (ifaces::cITSNeighbor *second = As<ifaces::cITSNeighborManager>(first)->GetNeighbor(static_cast<int32_t>(key), 1u)) {
+                    ifaces::NbrPersonData *third = second->GetPersonData();
+                    ifaces::NbrOwnerInfo *fourth = third->GetOwnerInfo();
+                    inv->SetOwnerGroup(fourth->GetValue());
                 }
             }
         }
     }
-    return mMembers3[key].Get();
+    return As<ifaces::cITSInventory>(mMembers3[key].Get());
 }
 
 void cTSNeighborhood::RefreshLotFlags()
 {
-    void *checker = CallSlot<void *, 14>(GetCachedSlot23());
+    auto *const checker = As<cIFamilyMemberSlot>(As<ifaces::cITSGameStateController>(GetGameStateController())->GetActiveFamily());
     if (!checker) return;
-    auto *list = static_cast<void ***>(CallSlot<void *, 45>(CallSlot<void *, 26>(GetCachedSingleton())));
+    auto *list = static_cast<void ***>(TSGlobals()->GetObjectTable()->GetPersonsVector());
     for (void **item = list[0]; item != list[1]; ++item) {
-        const uint16_t value = CallSlot<uint16_t, 10>(*item, 0x20u, 1u);
-        const uint8_t blocked = CallSlot<uint8_t, 30>(checker, *item);
-        CallSlot<void, 11>(*item, 0x20u, static_cast<uint32_t>(blocked ? 0 : value), 1u);
+        auto *const obj = As<cIPersonDataSlots>(*item);
+        const uint16_t value = obj->GetPersonData(0x20u, 1u);
+        const uint8_t blocked = checker->HasMemberObject(*item);
+        obj->SetPersonData(0x20u, static_cast<uint32_t>(blocked ? 0 : value), 1u);
     }
 }
 
@@ -930,14 +944,14 @@ void * __fastcall Adapters::GetStateHelperOrDelegated(Self *self, void *)
 }
 
 
-void * __fastcall Adapters::GetOrCreateMember2(Self *self, void *, uint32_t id)
+ifaces::cITSInventory *__fastcall Adapters::GetFamilyInventory(Self *self, void *, uint32_t id)
 {
-    [[msvc::forceinline_calls]] return self->Self::GetOrCreateMember2(id);
+    [[msvc::forceinline_calls]] return self->Self::GetFamilyInventory(id);
 }
 
-void * __fastcall Adapters::GetOrCreateMember3(Self *self, void *, uint32_t id)
+ifaces::cITSInventory *__fastcall Adapters::GetSimInventory(Self *self, void *, uint32_t id)
 {
-    [[msvc::forceinline_calls]] return self->Self::GetOrCreateMember3(id);
+    [[msvc::forceinline_calls]] return self->Self::GetSimInventory(id);
 }
 
 void __fastcall Adapters::ClearMemberMap1(Self *self, void *)
@@ -990,9 +1004,9 @@ void ** __fastcall Adapters::MemberMap3End(Self *self, void *, void **out)
     [[msvc::forceinline_calls]] return self->Self::MemberMap3End(out);
 }
 
-float __fastcall Adapters::GetTen(Self *self, void *)
+float __fastcall Adapters::GetTerrainCellSize(Self *self, void *)
 {
-    [[msvc::forceinline_calls]] return self->Self::GetTen();
+    [[msvc::forceinline_calls]] return self->Self::GetTerrainCellSize();
 }
 
 void __fastcall Adapters::SetSize(Self *self, void *, uint32_t width, uint32_t height)
@@ -1026,7 +1040,7 @@ void * __fastcall Adapters::FindLotOverlapping(Self *self, void *, const int32_t
     [[msvc::forceinline_calls]] return self->Self::FindLotOverlapping(rect);
 }
 
-void __fastcall Adapters::CollectLotsOverlapping(Self *self, void *, const int32_t *rect, std::vector<void *> *out)
+void __fastcall Adapters::CollectLotsOverlapping(Self *self, void *, const int32_t *rect, LotRecordVector *out)
 {
     [[msvc::forceinline_calls]] self->Self::CollectLotsOverlapping(rect, out);
 }

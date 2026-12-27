@@ -223,6 +223,58 @@ DIFF_TEST(CompGeomTS_BoxContains, 0x19d2f0)
     }
 }
 
+DIFF_TEST(CompGeomTS_BoxContainsPoint, 0x19d340)
+{
+    std::mt19937 rng(0x19d3);
+    const HookSpec *h = HookAt(ctx, 0x19d340);
+    if (!h) return;
+    using Fn = uint32_t(__thiscall *)(const BoundBox *, const Vec3 *);
+    const Fn orig = ctx.Original<Fn>(0x19d340);
+    unsigned failures = 0;
+    for (unsigned i = 0; i < 40000 && failures < 5; ++i) {
+        Buf b;
+        Fill(b, rng);
+        for (unsigned k = 0; k < 9; ++k) b.f[k] = Num(rng);
+        switch (rng() % 4) {
+        case 0: break;
+        case 1: // point on a face / corner, then one coordinate nudged either way
+            for (unsigned a = 0; a < 3; ++a) {
+                const float lo = -float(rng() % 5) - 1.0f;
+                const float hi = float(rng() % 5) + 1.0f;
+                b.f[a] = lo;
+                b.f[3 + a] = hi;
+                b.f[6 + a] = (rng() % 2) ? lo : hi;
+            }
+            if (rng() % 2) b.f[6 + rng() % 3] += (rng() % 2 ? 1.0f : -1.0f) * (rng() % 3 ? 1.0f : 1e-7f);
+            break;
+        case 2: // point strictly inside ordered box, one coordinate possibly broken
+            for (unsigned a = 0; a < 3; ++a) {
+                b.f[a] = -float(rng() % 5) - 2.0f;
+                b.f[3 + a] = float(rng() % 5) + 2.0f;
+                b.f[6 + a] = b.f[a] + 1.0f + float(rng() % 3);
+            }
+            if (rng() % 2) b.f[rng() % 9] = Num(rng);
+            break;
+        default: // degenerate box min == max and signed zeros
+            for (unsigned a = 0; a < 3; ++a) {
+                const float v = (rng() % 3 == 0) ? (rng() % 2 ? 0.0f : -0.0f) : float(int(rng() % 3) - 1);
+                b.f[a] = b.f[3 + a] = v;
+                b.f[6 + a] = (rng() % 2) ? v : (rng() % 2 ? 0.0f : -0.0f);
+            }
+            break;
+        }
+        if (rng() % 4 == 0) TwoNaNs(b.f, 9, rng);
+        Buf c = b;
+        const uint32_t want = orig(reinterpret_cast<const BoundBox *>(&b.f[0]), reinterpret_cast<const Vec3 *>(&b.f[6])) & 0xffu;
+        const uint32_t got = reinterpret_cast<const BoundBox *>(&c.f[0])->Contains(*reinterpret_cast<const Vec3 *>(&c.f[6])) ? 1u : 0u;
+        ++ctx.cases;
+        if (want != got || std::memcmp(&b, &c, sizeof(Buf)) != 0) {
+            ctx.Fail("BoxContainsPoint case %u: original %u, ours %u", i, want, got);
+            ++failures;
+        }
+    }
+}
+
 DIFF_TEST(CompGeomTS_EulerMatrix, 0x1a5660)
 {
     std::mt19937 rng(0x1a56);

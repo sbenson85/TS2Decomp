@@ -36,6 +36,7 @@
 #include "sg/cCompactorBuilder.h"
 #include "sg/cIndexedMeshBuilder.h"
 #include "sg/cTangentSpaceBuilder.h"
+#include "word_ptr.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -262,7 +263,7 @@ void DirectRegistry(const Builder &b, std::mt19937 &rng)
     void *const self = b.object + 0x10;
     nGZEvent::cEventAttribute a{};
     nGZEvent::cEventAttribute *const ra = gCtx->Original<AttrFn>(0xa44ee0)(self, &a, kEvents[rng() % 4]);
-    drawfx::Note("direct attribute", {uint8_t(ra == &a), a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C});
+    drawfx::Note("direct attribute", {uint8_t(ra == &a), a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId});
     nGZEvent::cAttributeIDRange ids{};
     nGZEvent::cAttributeIDRange *const ri = gCtx->Original<IdsFn>(0xa44c60)(self, &ids);
     drawfx::Note("direct ids", {uint8_t(ri == &ids), drawfx::Norm(P(ids.mCurrent)) != 0, uint32_t(ids.mBegin != nullptr)});
@@ -333,7 +334,7 @@ void Operate(const Builder &b, unsigned op, std::mt19937 &rng)
     }
     case 11: {
         cIGeometryBuilder *const face = rng() % 2 ? b.base : b.OwnBase();
-        face->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        face->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {face->IsActive(), face->GetEventCount()});
         break;
     }
@@ -343,7 +344,7 @@ void Operate(const Builder &b, unsigned op, std::mt19937 &rng)
     default: { // 13-15: the event attribute and the registry's ids (slots 12 and 13), through either face
         cIGeometryBuilder *const face = rng() % 2 ? b.base : b.OwnBase();
         const nGZEvent::cEventAttribute a = face->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         nGZEvent::cAttributeIDRange ids = face->GetEventIds();
         unsigned steps = 0;
         while (steps < 20 && !ids.mCurrent->IsEqual(ids.mEnd)) {

@@ -58,7 +58,7 @@ public:
 
 #pragma warning(push)
 #pragma warning(disable : 4250) // via dominance: our bodies are the final overriders of the virtual bases' slots
-class cPerlinNoise final : public virtual cIPerlinNoise {
+class cPerlinNoise : public virtual cIPerlinNoise {
 public:
     // 0x98c450 (__cdecl): the director's factory: a new object (count 0), as its cIGZUnknown face (the director asks it for the interface).
     static cIGZUnknown *__cdecl Create();

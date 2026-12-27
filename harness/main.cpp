@@ -16,6 +16,10 @@
 // intermittent failure's rate, heap layouts and predecessors varying as they do in a long run). With --shuffle s,
 // iteration k (from 0) runs in the order of seed s + k. Each result line names its iteration ("iteration k" after the
 // cases); at the end one "repeat:" line per test that failed, with its failing iterations and count.
+// --mutant-id n (or TS2_MUTANT_ID=n; the flag wins): the active mutant of a mutation-schemata build (tools/mutate.py): the
+// mutated translation unit branches on ts2_active_mutant_id, 0 (the default) being the unmutated code. Only this
+// runner defines the symbol; it is never linked into ts2host or the image-free programs.
+#include "diagnostics.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
@@ -30,6 +34,7 @@
 #include <windows.h>
 #include <float.h>
 #include <malloc.h>
+#include <psapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -43,7 +48,15 @@
 #include <random>
 #include <set>
 #include <string>
+
+namespace vtpair {
+struct Pair;
+const Pair *Pairs(size_t &count);
+} // namespace vtpair
 #include <vector>
+
+// Read by a schemata-mutated src/ translation unit (tools/mutate.py injects the extern declaration for one run).
+extern "C" int ts2_active_mutant_id = 0;
 
 namespace difftest {
 std::vector<Test> &Registry()
@@ -156,8 +169,21 @@ constexpr WatchedGlobal kWatchedGlobals[] = {
     {"the game's general allocator", 0x10cb098, 0x518}, // sizeof(GeneralAllocator), src/rz/GeneralAllocator.h
     {"the allocator service's cache", 0x10c95d4, 4},
     {"the allocator service's guard", 0x10c95d8, 4},
+    {"the UI defaults service cache (cIGZUIDefaults)", 0x10f51b0, 4},      // GetCachedServiceObjectB, src/rz/MiscHelpersB.size.cpp
+    {"the TSGlobals cache (cTSGlobals)", 0x10cc288, 4},                   // src/rz/Singleton_20ddfb.size.cpp
+    {"the cached window manager (cIGZWinMgr)", 0x10cc2e4, 4},             // GetCachedWinMgr (0x20e087)
+    {"the cached message server 2 (cIGZMessageServer2)", 0x10f519c, 4},   // GetCachedMessageServer (0x9c5a89)
+    {"the game state controller cache (cITSGameStateController)", 0x10cc2a8, 4}, // src/rz/StaticGetters2.cpp
+    {"the persist system service cache (cITSPersistSystem)", 0x10faf6c, 4},    // CachedServiceGetter, src/rz/ServiceGetters.h:45
+    {"the want instance pool's current page (cRZFastAllocator<cTSWantInstance>::mCurrent)", 0x1015d5c, 4}, // pool at 0x1015d58, src/ts/cTSWantInstance.h
 };
-constexpr size_t kWatchedBytes = 0x518 + 4 + 4;
+constexpr size_t WatchedTotalBytes()
+{
+    size_t total = 0;
+    for (const WatchedGlobal &g : kWatchedGlobals) total += g.size;
+    return total;
+}
+constexpr size_t kWatchedBytes = WatchedTotalBytes();
 
 void SnapshotWatched(const OriginalImage &image, uint8_t (&out)[kWatchedBytes])
 {
@@ -265,6 +291,204 @@ void CheckFloatingPoint(unsigned int x87Before, unsigned int sseBefore, std::vec
         __control87_2(x87Before, _MCW_EM | _MCW_RC | _MCW_PC | _MCW_IC, &set, nullptr);
         __control87_2(sseBefore, _MCW_EM | _MCW_RC | _MCW_DN, nullptr, &set);
     }
+}
+
+// DIFFTEST_VMSTATS: the process's memory at one point of the run.
+struct MemoryFigures {
+    uint64_t addressSpace = 0; // reserved or committed anywhere (the process has 4 GB in all)
+    uint64_t commit = 0;       // private commit: what runs out when several full suites share the system's commit limit
+    uint64_t heap = 0;         // bytes allocated in the process heap (malloc and new)
+};
+
+MemoryFigures MeasureMemory()
+{
+    MemoryFigures m;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t at = 0x10000; VirtualQuery(reinterpret_cast<void *>(at), &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        if (mbi.State != MEM_FREE) m.addressSpace += mbi.RegionSize;
+        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= at) break;
+        at = next;
+    }
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters), sizeof(counters)))
+        m.commit = counters.PrivateUsage;
+    HEAP_SUMMARY heap{};
+    heap.cb = sizeof(heap);
+    if (HeapSummary(GetProcessHeap(), 0, &heap)) m.heap = heap.cbAllocated;
+    return m;
+}
+
+uint64_t PeakCommit()
+{
+    PROCESS_MEMORY_COUNTERS counters{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) ? counters.PeakPagefileUsage : 0;
+}
+
+// Code a test leaves patched. Fixtures put 5-byte jumps over functions (shape::CodePatch, StandIn and the files' own
+// patch structs) and take them off in their destructors, which a crash skips: RunGuarded's SEH handler does not unwind
+// C++ objects. A patch left behind sends every later test in the process through the dead test's stand-in. Seen in
+// full runs under commit pressure (notes/backlog.md, 11-16; lane 261204t): a Gimex test died with its HeapFakes over
+// gimex::Allocate / FreeMemory (Gimex_FshRoundTrip in memmove, GimexFshDirectory_ExtractRecord in memset: the fake's
+// malloc returned null), and the later Gimex tests in that shard went through the fake allocator, whose log vectors grew
+// inside their FreeRecorder windows: one free more on whichever side crossed a capacity, blocks and bytes equal; then
+// crashes, and the runner died. After every test the code is compared with what it was before the first test; changed
+// bytes fail the test that left them (a crashed test has failed already) and are put back, so the next test starts on
+// unpatched code.
+// The image is mapped writable and is patched without VirtualProtect, so its executable sections are copied whole (a
+// few MB). This exe's code and read-only data (.text, .rdata: compiled vtables, IAT) are read-only: a patch has to
+// VirtualProtect them first, so our IAT's VirtualProtect saves each page (its bytes and its protection) before it is
+// first made writable, and only saved pages are compared; after the check each saved page gets its protection back too
+// (a test that crashed between its two VirtualProtect calls left it writable, and a later write to it would not go
+// through the hook; and a `const_cast` write to a `const` vtable whose restore the optimiser drops is caught at once).
+// Only that import is watched: a patch through VirtualProtectEx, NtProtectVirtualMemory or WriteProcessMemory is not
+// seen (no test patches that way). The saving must not allocate (tests count the heap's allocations and fail them on
+// purpose): the copies go to slots committed once, before the first test.
+struct CodeCopy {
+    uint8_t *live;
+    std::vector<uint8_t> saved;
+};
+std::vector<CodeCopy> gImageCode;
+constexpr size_t kPage = 0x1000, kOwnPageSlots = 512; // more than any test patches
+constexpr size_t kOwnSectionSlots = 8;
+std::pair<uint8_t *, uint8_t *> gOwnCode[kOwnSectionSlots]; // this exe's read-only sections (.text, .rdata)
+size_t gOwnSections = 0;
+uint8_t *gOwnPageAt[kOwnPageSlots];    // a page of them saved since the last check, its copy below,
+size_t gOwnPageBytes[kOwnPageSlots];   // its length (a section's last page may be short)
+DWORD gOwnPageProtect[kOwnPageSlots];  // and its protection before the test made it writable
+uint8_t *gOwnPageCopies;               // kOwnPageSlots pages
+size_t gOwnPages = 0;
+bool gOwnPagesFull = false;
+SRWLOCK gOwnPagesLock = SRWLOCK_INIT;
+using VirtualProtectFn = BOOL(WINAPI *)(void *, SIZE_T, DWORD, DWORD *);
+VirtualProtectFn gRealVirtualProtect = &VirtualProtect;
+
+BOOL WINAPI SavingVirtualProtect(void *address, SIZE_T size, DWORD protect, DWORD *old)
+{
+    const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    auto *begin = static_cast<uint8_t *>(address);
+    if (!(protect & writable) || size == 0) return gRealVirtualProtect(address, size, protect, old);
+    AcquireSRWLockExclusive(&gOwnPagesLock);
+    for (size_t s = 0; s < gOwnSections && !gOwnPagesFull; ++s) {
+        const auto [first, last] = gOwnCode[s];
+        if (begin >= last || begin + size <= first) continue;
+        auto *page = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>((std::max)(begin, first)) & ~(kPage - 1));
+        for (; page < begin + size && page < last; page += kPage) {
+            if (std::find(gOwnPageAt, gOwnPageAt + gOwnPages, page) != gOwnPageAt + gOwnPages) continue;
+            if (gOwnPages == kOwnPageSlots) {
+                gOwnPagesFull = true;
+                break;
+            }
+            MEMORY_BASIC_INFORMATION info;
+            if (VirtualQuery(page, &info, sizeof(info)) != sizeof(info)) continue;
+            const size_t chunk = (std::min)(kPage, size_t(last - page)); // the section's last page may be short
+            std::memcpy(gOwnPageCopies + gOwnPages * kPage, page, chunk);
+            gOwnPageBytes[gOwnPages] = chunk;
+            gOwnPageProtect[gOwnPages] = info.Protect;
+            gOwnPageAt[gOwnPages++] = page;
+        }
+    }
+    ReleaseSRWLockExclusive(&gOwnPagesLock);
+    return gRealVirtualProtect(address, size, protect, old);
+}
+
+// False if this exe has more read-only sections than the guard has slots for (the runner then stops).
+bool SaveCodeBeforeTests(const OriginalImage &image)
+{
+    auto sections = [](uintptr_t base, auto &&pred, auto &&each) {
+        auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+        const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+            if (pred(sec[i].Characteristics))
+                each(reinterpret_cast<uint8_t *>(base + sec[i].VirtualAddress), sec[i].Misc.VirtualSize);
+    };
+    sections(
+        image.Base(), [](DWORD c) { return (c & IMAGE_SCN_MEM_EXECUTE) != 0; },
+        [](uint8_t *live, size_t size) { gImageCode.push_back({live, std::vector<uint8_t>(live, live + size)}); });
+    size_t found = 0;
+    sections(
+        reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)),
+        [](DWORD c) { return (c & IMAGE_SCN_MEM_WRITE) == 0 && (c & IMAGE_SCN_MEM_DISCARDABLE) == 0; },
+        [&found](uint8_t *live, size_t size) {
+            if (found++ < kOwnSectionSlots) gOwnCode[gOwnSections++] = {live, live + size};
+        });
+    if (found > kOwnSectionSlots) {
+        std::fprintf(stderr, "difftest: this exe has %zu read-only sections, the code-patch guard has room for %zu (raise "
+                             "kOwnSectionSlots)\n", found, kOwnSectionSlots);
+        return false;
+    }
+    gOwnPageCopies = static_cast<uint8_t *>(VirtualAlloc(nullptr, kOwnPageSlots * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (gOwnPageCopies == nullptr) return true; // then only the image's code is checked
+    if (void *real = difftest::SwapOwnImport("VirtualProtect", reinterpret_cast<void *>(&SavingVirtualProtect)))
+        gRealVirtualProtect = reinterpret_cast<VirtualProtectFn>(real);
+    return true;
+}
+
+// Puts back the bytes in [live, live + size) that differ from saved and names each run of them (gaps of up to 4
+// unchanged bytes are one patch: a jump's displacement). Answers the number of patches. Under a debugger (including
+// OpenCppCoverage), a saved 0xCC byte that is no longer 0xCC is a software breakpoint the debugger cleared when the
+// line ran; leave it alone rather than flagging a leaked patch and putting 0xCC back over live code.
+int RestoreCode(const OriginalImage &image, uint8_t *live, const uint8_t *saved, size_t size, std::string &where, bool executable)
+{
+    const bool ignoreInt3 = executable && IsDebuggerPresent() != 0;
+    auto differs = [&](size_t i) { return live[i] != saved[i] && !(ignoreInt3 && saved[i] == 0xCC); };
+    int patches = 0;
+    for (size_t at = 0; at < size;) {
+        if (!differs(at)) {
+            ++at;
+            continue;
+        }
+        size_t end = at + 1;
+        for (size_t k = end; k < size && k < end + 5; ++k)
+            if (differs(k)) end = k + 1;
+        if (++patches <= 3)
+            where += (where.empty() ? "" : "; ") +
+                     monitor::DescribeAddress(image.Base(), image.Size(), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(live + at)));
+        DWORD old;
+        gRealVirtualProtect(live + at, end - at, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old);
+        if (ignoreInt3) {
+            for (size_t i = at; i < end; ++i)
+                if (saved[i] != 0xCC) live[i] = saved[i];
+        } else {
+            std::memcpy(live + at, saved + at, end - at);
+        }
+        gRealVirtualProtect(live + at, end - at, old, &old);
+        if (executable) FlushInstructionCache(GetCurrentProcess(), live + at, end - at);
+        at = end;
+    }
+    return patches;
+}
+
+void CheckCodePatches(const OriginalImage &image, bool completed, std::vector<std::string> &failures)
+{
+    int patches = 0;
+    std::string where;
+    for (CodeCopy &c : gImageCode)
+        if (std::memcmp(c.live, c.saved.data(), c.saved.size()) != 0)
+            patches += RestoreCode(image, c.live, c.saved.data(), c.saved.size(), where, true);
+    AcquireSRWLockExclusive(&gOwnPagesLock);
+    const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    for (size_t k = 0; k < gOwnPages; ++k) { // a page is saved only while a test may have changed it
+        const uint8_t *saved = gOwnPageCopies + k * kPage;
+        if (std::memcmp(gOwnPageAt[k], saved, gOwnPageBytes[k]) != 0)
+            patches += RestoreCode(image, gOwnPageAt[k], saved, gOwnPageBytes[k], where, (gOwnPageProtect[k] & execMask) != 0);
+        MEMORY_BASIC_INFORMATION info;
+        DWORD old;
+        if (VirtualQuery(gOwnPageAt[k], &info, sizeof(info)) == sizeof(info) && info.Protect != gOwnPageProtect[k])
+            gRealVirtualProtect(gOwnPageAt[k], gOwnPageBytes[k], gOwnPageProtect[k], &old);
+    }
+    const bool full = gOwnPagesFull;
+    gOwnPages = 0;
+    gOwnPagesFull = false;
+    ReleaseSRWLockExclusive(&gOwnPagesLock);
+    if (full)
+        failures.push_back("made more than " + std::to_string(kOwnPageSlots) + " pages of our read-only sections writable: the pages after those "
+                           "were not saved, and a patch left in them is not put back (raise kOwnPageSlots)");
+    if (patches == 0) return;
+    failures.push_back("left " + std::to_string(patches) + " patch" + (patches == 1 ? "" : "es") + " in code/read-only data (" + where +
+                       (patches > 3 ? "; ..." : "") + ")" +
+                       (completed ? ": a fixture's patch outlived the test" : ": the crash skipped the fixtures' destructors") +
+                       "; put back for the next test");
 }
 
 // Appends one failure per watched global the test changed and restores it.
@@ -378,10 +602,46 @@ bool InitOriginalCrt(const OriginalImage &image, unsigned long &code)
     }
 }
 
+// Hex digits of `v` at `out`. By hand: the filter below may run on a corrupted heap, thread state or stack.
+void PutHex(char *out, uint32_t v)
+{
+    for (int i = 7; i >= 0; --i, v >>= 4) out[i] = "0123456789abcdef"[v & 0xf];
+}
+
+// An exception nothing handled (a test thread's, or one RunGuarded could not see): one line on stderr, then out with the
+// exception's code, which the monitor and tools/mutate.py read as a dead runner. Exiting here keeps the crash from
+// Windows Error Reporting, which takes seconds and, after a few crashes, puts the exe under the fault-tolerant heap.
+// It replaces the CRT's filter, which would call std::terminate for a C++ exception: the stack scan OnTerminate made for
+// the monitor's report is made here instead. WriteFile, not stdio: the crashed thread may hold a stream's lock.
+LONG WINAPI ExitOnUnhandledException(EXCEPTION_POINTERS *info)
+{
+    constexpr DWORD kCppException = 0xe06d7363;
+    const EXCEPTION_RECORD &record = *info->ExceptionRecord;
+    char line[] = "difftest: unhandled exception 0x________ at 0x________\n";
+    PutHex(std::strstr(line, "0x") + 2, record.ExceptionCode);
+    PutHex(std::strstr(line, "at 0x") + 5, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record.ExceptionAddress)));
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, sizeof(line) - 1, &written, nullptr);
+    if (record.ExceptionCode == kCppException && monitor::gState && monitor::gState->phase == 1)
+        monitor::ScanStack(*monitor::gState, 0);
+    TerminateProcess(GetCurrentProcess(), record.ExceptionCode ? record.ExceptionCode : 1);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// Without a debugger, a crash ends the process at once: no error dialog, no Windows Error Reporting. The monitor and shard
+// processes do this too; the runners they start inherit the error mode and install their own filter.
+void ExitFastOnCrash()
+{
+    if (IsDebuggerPresent()) return;
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    SetUnhandledExceptionFilter(&ExitOnUnhandledException);
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t **argv)
 {
+    ExitFastOnCrash();
     std::wstring imagePath, filter, jsonPath;
     uint32_t traceLimit = 0;
     std::wstring captureDir, replayDir, replayOne, monitorState, timesPath;
@@ -406,7 +666,10 @@ int wmain(int argc, wchar_t **argv)
         else if (a == L"--times") timesPath = argv[i + 1];
         else if (a == L"--shuffle") shuffleSeed = static_cast<uint32_t>(_wtoi(argv[i + 1]));
         else if (a == L"--repeat") repeat = (std::max)(1, _wtoi(argv[i + 1]));
+        else if (a == L"--check-image-dirty") _putenv_s("TS2_IMAGE_DIRTY", argv[i + 1] == std::wstring(L"1") ? "1" : ""); // shards inherit it
+        else if (a == L"--mutant-id") _putenv_s("TS2_MUTANT_ID", std::to_string(_wtoi(argv[i + 1])).c_str()); // shards inherit it
     }
+    if (const char *mutant = std::getenv("TS2_MUTANT_ID")) ts2_active_mutant_id = std::atoi(mutant);
     if ((shuffleSeed || repeat > 1) && jobs > 1) {
         std::fprintf(stderr, "--shuffle and --repeat run in one process: drop --jobs\n");
         return 2;
@@ -420,7 +683,7 @@ int wmain(int argc, wchar_t **argv)
         return 0;
     }
     if (imagePath.empty()) {
-        std::fprintf(stderr, "usage: difftest --image <unpacked exe> [--filter <substr>] [--json <path>]\n");
+        std::fprintf(stderr, "usage: difftest --image <unpacked exe> [--filter <substr>] [--json <path>] [--check-image-dirty 1]\n");
         return 2;
     }
     // Test names are ASCII, so a plain narrowing of the filter is enough.
@@ -519,6 +782,12 @@ int wmain(int argc, wchar_t **argv)
                 code == kImportTrapCode ? ("import " + OriginalImage::LastTrappedImport()).c_str() : "returned false or crashed");
             return 2;
         }
+        // The printf/scanf option words, as the game's _initterm_e entries 2 and 10 set them before WinMain
+        // (docs/startup-map.md): __scrt_initialize_default_local_stdio_options (standard float rounding, among
+        // others) and initialize_legacy_wide_specifiers. Without them the image's printf rounds an exact half away
+        // from zero, as no game process does. Both only OR bits into the two words.
+        image.At<void __cdecl()>(0x825927)();
+        image.At<int __cdecl()>(0xd17f1a)();
     }
     if (*image.At<HANDLE>(0x10e0380) != GetProcessHeap()) {
         std::fprintf(stderr, "original CRT heap (__acrt_heap, RVA 0x10e0380) is not the process heap\n");
@@ -572,8 +841,9 @@ int wmain(int argc, wchar_t **argv)
     }
     if (!replayDir.empty()) return ReplayAll(imagePath, replayDir, filter, ours);
 
-    // DIFFTEST_VMSTATS=1: report tests that leave more than 8 MB of address space reserved (the process has 4 GB in all).
-    // Leaked game allocator cores fail the test whatever this says (CheckCoreLeaks).
+    // DIFFTEST_VMSTATS=1: report tests that leave more than 8 MB more address space, commit or heap in use than they
+    // found, and at the end the peaks and the tests that left the most (MemoryFigures). Leaked game allocator cores fail
+    // the test whatever this says (CheckCoreLeaks).
     const bool vmStats = std::getenv("DIFFTEST_VMSTATS") != nullptr;
     gSweepNotes = std::getenv("TS2_FAILURE_NOTES") != nullptr;
     // TS2_X87_PC=24|53|64: every test runs with the x87 at that precision (difftest::X87Precision; the game's is 24).
@@ -588,18 +858,25 @@ int wmain(int argc, wchar_t **argv)
         }
         std::printf("x87 precision: %s-bit for every test (TS2_X87_PC)\n", pc);
     }
-    auto usedAddressSpace = []() {
-        uint64_t used = 0;
-        MEMORY_BASIC_INFORMATION mbi;
-        for (uintptr_t at = 0x10000; VirtualQuery(reinterpret_cast<void *>(at), &mbi, sizeof(mbi)) == sizeof(mbi);) {
-            if (mbi.State != MEM_FREE) used += mbi.RegionSize;
-            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            if (next <= at) break;
-            at = next;
-        }
-        return used;
+    MemoryFigures memoryAtStart, memoryPeak; // the peaks as seen after each test
+    struct MemoryGrowth {
+        std::string test;
+        int64_t addressSpace, commit, heap;
     };
+    std::vector<MemoryGrowth> memoryGrowth;
+    if (vmStats) memoryAtStart = memoryPeak = MeasureMemory();
     monitor::InstallRunner(monitorState, image.Base(), image.Size());
+    // Resolve paired vtables once before any test runs: CommandVTable entries construct temporary objects to read
+    // their vtable word, which would otherwise trigger ::operator delete inside a shard-first test's DeleteRecorder.
+    {
+        size_t vtPairCount = 0;
+        vtpair::Pairs(vtPairCount);
+    }
+    if (!SaveCodeBeforeTests(image)) return 2; // CheckCodePatches
+    diagnostics::StartCountingCrashes(image);
+    const bool checkImageDirt = std::getenv("TS2_IMAGE_DIRTY") != nullptr;
+    diagnostics::ImageDirt imageDirt;
+    if (checkImageDirt) imageDirt.Start(image);
     std::string json = "{\"tests\":[";
     int failed = 0, run = 0;
     std::map<std::string, std::vector<int>> failedIn; // --repeat: each failing test's iterations
@@ -618,13 +895,14 @@ int wmain(int argc, wchar_t **argv)
         if (!selected(test)) continue;
 
         difftest::Context &ctx = monitor::BeginTest(test, image); // in the monitor's shared block
+        EnsureSandboxDir();
         unsigned long code = 0;
         std::string tlsError;
         if (!image.EnsureTls(tlsError)) {
             std::fprintf(stderr, "image TLS: %s\n", tlsError.c_str());
             return 2;
         }
-        const uint64_t vmBefore = vmStats ? usedAddressSpace() : 0;
+        const MemoryFigures memoryBefore = vmStats ? MeasureMemory() : MemoryFigures{};
         const size_t allocationsBefore = Allocations(gAllocationsBefore);
         const uint64_t abandonedBefore = record::Stats().abandoned;
         uint8_t watchedBefore[kWatchedBytes];
@@ -639,6 +917,7 @@ int wmain(int argc, wchar_t **argv)
             record::Arm(reinterpret_cast<uintptr_t>(image.At(test.rva)), traceLimit);
         }
         bool completed;
+        diagnostics::BeginCrashCount();
         difftest::gLastMark[0] = 0;
         difftest::TakeBufferMoves(nullptr);
         difftest::gNoteCount = 0;
@@ -676,8 +955,17 @@ int wmain(int argc, wchar_t **argv)
                         captures.size(), record::Stats().abandoned - abandonedBefore, steps, reads, writes, calls);
         }
         if (vmStats) {
-            const int64_t grew = int64_t(usedAddressSpace()) - int64_t(vmBefore);
-            if (grew > (8 << 20)) std::printf("  vm: %s left %lld MB more address space in use\n", name.c_str(), grew >> 20);
+            const MemoryFigures after = MeasureMemory();
+            memoryPeak.addressSpace = (std::max)(memoryPeak.addressSpace, after.addressSpace);
+            memoryPeak.commit = (std::max)(memoryPeak.commit, after.commit);
+            memoryPeak.heap = (std::max)(memoryPeak.heap, after.heap);
+            const MemoryGrowth grew{name, int64_t(after.addressSpace - memoryBefore.addressSpace),
+                                    int64_t(after.commit - memoryBefore.commit), int64_t(after.heap - memoryBefore.heap)};
+            if (grew.addressSpace > (8 << 20) || grew.commit > (8 << 20) || grew.heap > (8 << 20)) {
+                std::printf("  vm: %s left %lld MB more address space, %lld MB more commit, %lld MB more heap in use\n",
+                            name.c_str(), grew.addressSpace >> 20, grew.commit >> 20, grew.heap >> 20);
+                memoryGrowth.push_back(grew);
+            }
         }
         std::string status = "pass";
         if (!completed) {
@@ -711,6 +999,7 @@ int wmain(int argc, wchar_t **argv)
             }
         }
         CheckWatched(image, watchedBefore, ctx.failures);
+        CheckCodePatches(image, completed, ctx.failures);
         CheckCoreLeaks(allocationsBefore, ctx.failures);
         CheckFloatingPoint(x87During, sseBefore, ctx.failures);
         if (x87During != x87Before) {
@@ -730,6 +1019,9 @@ int wmain(int argc, wchar_t **argv)
                 for (const std::string &n : notes) std::printf("  note: %s: %s\n", test.name, n.c_str());
         }
         if (status == "pass" && !ctx.failures.empty()) status = "fail";
+        if (std::string note; diagnostics::EndCrashCount(status == "pass", note) && gSweepNotes)
+            std::printf("  note: %s: %s\n", test.name, note.c_str());
+        if (checkImageDirt) imageDirt.Check(test.name);
         ++run;
         failed += status != "pass";
 
@@ -764,21 +1056,45 @@ int wmain(int argc, wchar_t **argv)
         std::printf("repeat: %s failed %zu of %d iterations (%s)\n", name.c_str(), its.size(), repeat, list.c_str());
     }
     if (repeat > 1 && failedOrder.empty()) std::printf("repeat: no test failed in %d iterations\n", repeat);
+    if (vmStats) {
+        const MemoryFigures end = MeasureMemory();
+        std::printf("vm: MB at start / end / peak after a test: address space %llu / %llu / %llu, commit %llu / %llu / %llu "
+                    "(peak at any moment %llu), heap %llu / %llu / %llu\n",
+                    memoryAtStart.addressSpace >> 20, end.addressSpace >> 20, memoryPeak.addressSpace >> 20,
+                    memoryAtStart.commit >> 20, end.commit >> 20, memoryPeak.commit >> 20, PeakCommit() >> 20,
+                    memoryAtStart.heap >> 20, end.heap >> 20, memoryPeak.heap >> 20);
+        std::sort(memoryGrowth.begin(), memoryGrowth.end(), [](const MemoryGrowth &a, const MemoryGrowth &b) {
+            return (std::max)(a.addressSpace, a.heap) > (std::max)(b.addressSpace, b.heap);
+        });
+        for (size_t k = 0; k < memoryGrowth.size() && k < 15; ++k)
+            std::printf("vm: left most (of the tests that left over 8 MB, by the larger of address space and heap): %s (%lld MB address space, %lld MB commit, %lld MB heap)\n", memoryGrowth[k].test.c_str(),
+                        memoryGrowth[k].addressSpace >> 20, memoryGrowth[k].commit >> 20, memoryGrowth[k].heap >> 20);
+    }
     json += "],\"run\":" + std::to_string(run) + ",\"failed\":" + std::to_string(failed) + "}\n";
 
     CleanupSandbox();
     image.DetachTlsFromThisThread();
     if (!jsonPath.empty()) std::ofstream(jsonPath) << json;
+    if (checkImageDirt) imageDirt.PrintSummary();
+    std::printf(diagnostics::kCrashLine, diagnostics::gCrashes.matches, diagnostics::gCrashes.passing);
     std::printf("%d run, %d failed\n", run, failed);
     std::fflush(stdout);
     monitor::Finish();
+    auto finishExit = [](int code) -> int {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        // Skip CRT/DLL teardown destructors that can hang after crashed tests; keep normal return under coverage/no-monitor.
+        if (!std::getenv("DIFFTEST_NO_MONITOR") && !std::getenv("TS2_DIFFTEST_NORMAL_EXIT")) {
+            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+        }
+        return code;
+    };
     if (run == 0 && !narrowFilter.empty()) {
         // Loudly: a filter that selects nothing looks like a clean run otherwise (it matches a test-name substring
         // or a test file's stem, case-sensitive for names).
         std::printf("NO TESTS MATCHED --filter \"%s\" (a test-name substring, a tests/ file stem or @file of names)\n",
                     narrowFilter.c_str());
-        std::fflush(stdout);
-        return 3;
+        return finishExit(3);
     }
     if (traceLimit) {
         auto &st = record::Stats();
@@ -786,6 +1102,5 @@ int wmain(int argc, wchar_t **argv)
                     st.captured, st.abandoned, st.tooLong, st.steps, st.decodeErrors);
         for (auto &[mnemonic, n] : st.unhandled) std::printf("  unsized memory operand: %s x%llu\n", mnemonic.c_str(), n);
     }
-    std::fflush(stdout);
-    return failed ? 1 : 0;
+    return finishExit(failed ? 1 : 0);
 }

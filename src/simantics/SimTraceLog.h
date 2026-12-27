@@ -1,9 +1,10 @@
 #pragma once
+#include "game/owned.h"
+
 #include <cstdint>
 
 // The SimAntics execution trace log (1.18.0.187): the global object at 0x10149e8 the interpreter (cTSTreeSim)
-// writes to when it is switched on in the game's debug settings. Only the members the interpreter calls are here; the
-// class has more (0x525ad0..0x5275c0 hold its other members). Output goes through the text sink object at +0x2c
+// writes to when it is switched on in the game's debug settings. Output goes through the text sink object at +0x2c
 // (slot 14 writes a string, slot 7 a 16-bit number, slot 9 an integer); indentation is one tab per nesting level
 // (+4), raised by every traced tree call and lowered by every traced return.
 //
@@ -42,10 +43,14 @@ public:
     uint8_t mEnabled;      // +0x00
     uint8_t mActive;       // +0x01
     uint8_t mShowNodeText; // +0x02
-    uint8_t mPad03;        // +0x03
+    uint8_t mUnidentified03; // +0x03 alignment, never written (tests/ts_sim_cheats.cpp reads it by this name)
     int32_t mDepth;        // +0x04
-    uint8_t mUnknown08[0x24]; // +0x08
+    // UNKNOWN: a cRZString (0x1c bytes; the global's static destructor 0xd92f70 frees it) and two more words (+0x24,
+    // +0x28). None of the class's functions uses them.
+    uint8_t mUnidentified08[0x24]; // +0x08
     void *mSink;           // +0x2c
 };
 
 static_assert(sizeof(SimTraceLog) == 0x30, "SimTraceLog layout (known part)");
+
+TS2_OWNED_STATIC(SimTraceLog, 10149e8);

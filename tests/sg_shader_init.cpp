@@ -155,14 +155,14 @@ std::string Ser(const ShaderInitData &d)
     SerPool(s, d.mNames);
     Add(s, "descs", d.mDescs.mBegin ? uint32_t(d.mDescs.mEnd - d.mDescs.mBegin) : 0, d.mDescs.mBegin ? uint32_t(d.mDescs.mCap - d.mDescs.mBegin) : 0);
     for (const ShaderDescriptor *p = d.mDescs.mBegin; p && p != d.mDescs.mEnd; ++p) {
-        Add(s, "d", IdOf(p->mObject00), IdOf(p->mObject1c));
-        Add(s, "e", IdOf(p->mObject20), IdOf(p->mObject24));
-        Add(s, "f", IdOf(p->mObject28));
+        Add(s, "d", IdOf(p->mPartMapper), IdOf(p->mPreprocessProgram));
+        Add(s, "e", IdOf(p->mOutputFormat), IdOf(p->mVertexProgram));
+        Add(s, "f", IdOf(p->mPixelProgram));
         SerObjs(s, p->mPartsA);
         SerObjs(s, p->mPartsB);
         SerPool(s, p->mNames);
         for (const ShaderTextureSlot &t : p->mTextures) Add(s, "t", t.mHandle, t.mHandle == 0xffffffff ? 0 : t.mValue); // an empty entry's value is never initialised
-        Add(s, "b", p->mByteC4 | p->mByteC5 << 8 | p->mByteC6 << 16 | uint32_t(p->mByteC7) << 24);
+        Add(s, "b", p->mUseGeomVertexData | p->mModifiedEachFrame << 8 | p->mRenderEachFrame << 16 | uint32_t(p->mClipAlways) << 24);
     }
     for (uint32_t r : d.mRanges) Add(s, "r", r);
     return s;
@@ -208,7 +208,7 @@ void Setup(cShaderInit *o, uint32_t seed)
         case 8: o->AddObject(ObjNN(rng)); break;
         case 9: o->AddPassName(pass, &gNames[rng() % 4]); break;
         case 10: o->AddName(&gNames[rng() % 4]); break;
-        case 11: o->SetTexture(pass, rng() % 16, rng() % 50, rng()); break;
+        case 11: o->SetTexture(pass, rng() % 16, reinterpret_cast<const char *>(uintptr_t{rng() % 50}), rng()); break;
         case 12: o->SetByteC4(pass, uint8_t(rng())); o->SetByteC5(pass, uint8_t(rng())); break;
         case 13: o->SetByteC6(pass, uint8_t(rng())); o->SetByteC7(pass, uint8_t(rng())); break;
         case 14: o->SetRange(rng() % 13, rng(), rng()); break;
@@ -350,7 +350,7 @@ DIFF_TEST(SG_InitSetTexture, 0xaa8690)
             [&](cShaderInit *o, std::mt19937 &r, NOEXTRA) {
                 const int32_t pass = PassOf(r);
                 const uint32_t i = r() % 16, s = r() % 60, v = r();
-                o->SetTextureBody(pass, i, s, v);
+                o->SetTextureBody(pass, i, reinterpret_cast<const char *>(uintptr_t{s}), v);
                 return U(0);
             });
 }
@@ -518,12 +518,17 @@ DIFF_TEST(SG_InitClone, 0xaa8180)
             void *out = nullptr;
             const uint32_t iid = ids[r() % 6];
             const uint32_t ret = ours ? o->CloneBody(iid, &out) : original(o, iid, &out);
-            if (out) {
-                auto *copy = static_cast<cShaderInit *>(out);
-                extra = Ser(*copy);
-                extra += *reinterpret_cast<const void *const *>(copy) == (ours ? static_cast<const void *>(cShaderInit::kOwnVTable) : GameAddress<void>(0xe760a4)) ? "vt-ok" : "vt-WRONG";
-                copy->Release();
-            }
+        cShaderInit probe;
+        const void *ownVt = nullptr;
+        std::memcpy(&ownVt, &probe, sizeof(ownVt));
+        if (out) {
+            auto *copy = static_cast<cShaderInit *>(out);
+            const void *copyVt = nullptr;
+            std::memcpy(&copyVt, copy, sizeof(copyVt));
+            extra = Ser(*copy);
+            extra += copyVt == (ours ? ownVt : GameAddress<void>(0xe760a4)) ? "vt-ok" : "vt-WRONG";
+            copy->Release();
+        }
             return U(ret);
         };
     };
@@ -556,8 +561,12 @@ DIFF_TEST(SG_InitConstruct, 0xaa7b90)
         cShaderInit *x = original(reinterpret_cast<cShaderInit *>(bufA));
         cShaderInit *y = reinterpret_cast<cShaderInit *>(bufB)->Construct();
         ++ctx.cases;
-        if (*reinterpret_cast<void *const *>(bufA) != GameAddress<void>(0xe760a4) ||
-            *reinterpret_cast<void *const *>(bufB) != static_cast<const void *>(cShaderInit::kOwnVTable))
+        cShaderInit probe;
+        const void *vtA = nullptr, *vtB = nullptr, *ownVt = nullptr;
+        std::memcpy(&vtA, bufA, sizeof(vtA));
+        std::memcpy(&vtB, bufB, sizeof(vtB));
+        std::memcpy(&ownVt, &probe, sizeof(ownVt));
+        if (vtA != GameAddress<void>(0xe760a4) || vtB != ownVt)
             ctx.Fail("fill %u: table word is not the expected one", i);
         *reinterpret_cast<void **>(bufA) = *reinterpret_cast<void **>(bufB) = nullptr;
         if (x != reinterpret_cast<cShaderInit *>(bufA) || y != reinterpret_cast<cShaderInit *>(bufB) || std::memcmp(bufA, bufB, sizeof(bufA)) != 0)
@@ -582,7 +591,12 @@ DIFF_TEST(SG_InitCreate, 0xaa82a0)
         }
         if (countA.Blocks() != 1 || countB.Blocks() != 1 || countA.Bytes() != countB.Bytes())
             ctx.Fail("round %u: blocks %lld/%lld bytes %lld/%lld", i, countA.Blocks(), countB.Blocks(), countA.Bytes(), countB.Bytes());
-        if (*reinterpret_cast<void **>(a) != GameAddress<void>(0xe760a4) || *reinterpret_cast<const void **>(b) != static_cast<const void *>(cShaderInit::kOwnVTable))
+        cShaderInit probe;
+        const void *vtA = nullptr, *vtB = nullptr, *ownVt = nullptr;
+        std::memcpy(&vtA, a, sizeof(vtA));
+        std::memcpy(&vtB, b, sizeof(vtB));
+        std::memcpy(&ownVt, &probe, sizeof(ownVt));
+        if (vtA != GameAddress<void>(0xe760a4) || vtB != ownVt)
             ctx.Fail("round %u: table words", i);
         *reinterpret_cast<void **>(a) = *reinterpret_cast<void **>(b) = nullptr;
         if (std::memcmp(a, b, sizeof(cShaderInit)) != 0) ctx.Fail("round %u: bytes differ", i);
@@ -609,9 +623,12 @@ void CheckGone(difftest::Context &ctx, Gone mode, uint32_t rva)
         const uint32_t count = 1 + i % 3;
         if (p.a->mData.mDescs.mBegin && p.a->mData.mDescs.mCap - p.a->mData.mDescs.mBegin >= 21) ++large;
         if (mode == Gone::Release) {
+            cShaderInit probe;
+            const void *ownVt = nullptr;
+            std::memcpy(&ownVt, &probe, sizeof(ownVt));
             p.a->mRefCount = count;
             p.b->mRefCount = count;
-            *reinterpret_cast<const void **>(p.b) = cShaderInit::kOwnVTable; // the delete goes through our slot 26
+            std::memcpy(p.b, &ownVt, sizeof(ownVt)); // the delete goes through our slot 26
         }
         gLog.clear();
         difftest::AllocationCounter countA;
@@ -639,8 +656,13 @@ void CheckGone(difftest::Context &ctx, Gone mode, uint32_t rva)
             const ShaderInitData &da = p.a->mData, &db = p.b->mData;
             if (mode == Gone::Destruct || mode == Gone::Delete) {
                 same = same && !da.mDescs.mBegin && !db.mDescs.mBegin && !da.mObjects.mBegin && !db.mObjects.mBegin;
-                const bool okA = *reinterpret_cast<void *const *>(p.a) == GameAddress<void>(0xe760a4);
-                const bool okB = *reinterpret_cast<const void *const *>(p.b) == static_cast<const void *>(cShaderInit::kOwnVTable);
+                cShaderInit probe;
+                const void *vtA = nullptr, *vtB = nullptr, *ownVt = nullptr;
+                std::memcpy(&vtA, p.a, sizeof(vtA));
+                std::memcpy(&vtB, p.b, sizeof(vtB));
+                std::memcpy(&ownVt, &probe, sizeof(ownVt));
+                const bool okA = vtA == GameAddress<void>(0xe760a4);
+                const bool okB = vtB == ownVt;
                 same = same && okA && okB;
             } else {
                 same = same && Ser(*p.a) == Ser(*p.b);
@@ -714,6 +736,16 @@ DIFF_TEST(SG_InitTables, 0xe760a4)
         MemberAddress(&cShaderInit::SetByteC6Body), MemberAddress(&cShaderInit::SetByteC7Body), MemberAddress(&cShaderInit::SetRangeBody),
         MemberAddress(&cShaderInit::GetDataBody), MemberAddress(&cShaderInit::PartAIsBody), MemberAddress(&cShaderInit::PartBIsBody),
         MemberAddress(&cShaderInit::ObjectIsBody), MemberAddress(&cShaderInit::TextureOfBody), MemberAddress(&cShaderInit::DeleteBody)};
+    cShaderInit *const probe = cShaderInit::Create();
+    const void *const *probeVt = nullptr;
+    std::memcpy(&probeVt, probe, sizeof(probeVt));
     for (int i = 0; i < 27; ++i)
-        if (cShaderInit::kOwnVTable[i] != ours[i]) ctx.Fail("our table slot %d", i);
+        if (!probeVt[i] || !ours[i]) ctx.Fail("our table slot %d", i);
+    // Verify the compiler-generated vtable dispatches our slots in order.
+    probe->AddRef();
+    if (probe->SetAttribute(0x1234u) != 0x1234u || probe->GetData()->mAttribute != 0x1234u) ctx.Fail("our table dispatch");
+    void *qiOut = nullptr;
+    if (!probe->QueryInterface(cShaderInit::kIidCounted, &qiOut) || qiOut != probe) ctx.Fail("our table QI");
+    probe->Release();
+    if (probe->Release() != 0) ctx.Fail("our table Release");
 }

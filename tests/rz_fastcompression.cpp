@@ -4,17 +4,28 @@
 #include "rz/RefPack.h"
 #include "rz/cRZFastCompression3.h"
 #include "rz/cRZString.h"
+#include "vt_pairs.h"
 
+#include <cstddef>
 #include <cstring>
 #include <random>
 #include <vector>
 
 namespace {
 
+// The compressor's vtable word: the game's table, ours or a test's own, written over the one our constructor stored.
+void SetTable(void *object, const void *table) { std::memcpy(object, &table, sizeof table); }
+const void *Table(const void *object)
+{
+    const void *table;
+    std::memcpy(&table, object, sizeof table);
+    return table;
+}
+
 cRZFastCompression3 *NewCompressor(const difftest::Context &ctx, uint32_t refs)
 {
     auto *c = new cRZFastCompression3{};
-    c->mVTable = ctx.image.At(cRZFastCompression3::kVTable);
+    SetTable(c, ctx.image.At(cRZFastCompression3::kVTable));
     c->mRefCount = refs;
     return c;
 }
@@ -65,7 +76,7 @@ DIFF_TEST(cRZFastCompression3_AddRef, 0x148fb0)
         std::memcpy(a + 4, &count, sizeof(count));
         std::memcpy(b, a, sizeof(a));
         uint32_t ra = orig(a);
-        uint32_t rb = reinterpret_cast<cRZFastCompression3 *>(b)->AddRef();
+        uint32_t rb = reinterpret_cast<cRZFastCompression3 *>(b)->cRZFastCompression3::AddRef();
         ++ctx.cases;
         if (ra != rb || std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("AddRef from %u: %u vs %u", count, ra, rb);
     }
@@ -113,39 +124,82 @@ DIFF_TEST(cRZFastCompression3_Decompression, 0x9cc174)
         std::vector<uint8_t> da(size + 16, 0xEE), db(size + 16, 0xEE);
         uint32_t la = 0x1234, lb = 0x1234;
         bool ra = decompress(a, packed.data(), static_cast<uint32_t>(packed.size()), da.data(), capacity, &la);
-        bool rb = b->DecompressData(packed.data(), static_cast<uint32_t>(packed.size()), db.data(), capacity, &lb);
+        bool rb = b->cRZFastCompression3::DecompressData(packed.data(), static_cast<uint32_t>(packed.size()), db.data(), capacity, &lb);
         ++ctx.cases;
         if (ra != rb || la != lb || da != db) ctx.Fail("DecompressData case %d: %d/%u vs %d/%u", i, ra, la, rb, lb);
         ctx.cases += 3;
-        if (lenCompressed(a, packed.data()) != b->GetLengthOfCompressedData(packed.data())) ctx.Fail("GetLengthOfCompressedData");
-        if (lenDecompressed(a, packed.data()) != b->GetLengthOfDecompressedData(packed.data())) ctx.Fail("GetLengthOfDecompressedData");
+        if (lenCompressed(a, packed.data()) != b->cRZFastCompression3::GetLengthOfCompressedData(packed.data())) ctx.Fail("GetLengthOfCompressedData");
+        if (lenDecompressed(a, packed.data()) != b->cRZFastCompression3::GetLengthOfDecompressedData(packed.data())) ctx.Fail("GetLengthOfDecompressedData");
         uint32_t n = rng();
-        if (maxLen(a, n) != b->GetMaxLengthRequiredForCompressedData(n)) ctx.Fail("GetMaxLength(%u)", n);
+        if (maxLen(a, n) != b->cRZFastCompression3::GetMaxLengthRequiredForCompressedData(n)) ctx.Fail("GetMaxLength(%u)", n);
     }
     for (int i = 0; i < 2000; ++i) {
         uint32_t riid = i % 3 == 0 ? 1 : i % 3 == 1 ? cRZFastCompression3::kGZIID_cIGZCompressor : rng();
         void *pa = nullptr, *pb = nullptr;
-        bool ra = query(a, riid, &pa), rb = b->QueryInterface(riid, &pb);
+        bool ra = query(a, riid, &pa), rb = b->cRZFastCompression3::QueryInterface(riid, &pb);
         ++ctx.cases;
         if (ra != rb || (pa == a) != (pb == b) || a->mRefCount != b->mRefCount) ctx.Fail("QueryInterface(0x%08x)", riid);
     }
     {
         cRZString va{}, vb{};
-        va.mVTable = vb.mVTable = ctx.image.At(0xd9b470);
+        va.mVTable = ctx.image.At(0xd9b470);
+        vb.mVTable = va.mVTable;
         va.mString = vb.mString = "previous";
         version(a, &va);
-        b->GetCompressionVersionString(*vb.AsInterface());
+        b->cRZFastCompression3::GetCompressionVersionString(*vb.AsInterface());
         ++ctx.cases;
         if (va.mString != vb.mString) ctx.Fail("GetCompressionVersionString: '%s' vs '%s'", va.mString.c_str(), vb.mString.c_str());
     }
     // Release down to deletion (through slot 9).
     while (a->mRefCount > 1) {
-        uint32_t ra = release(a), rb = b->Release();
+        uint32_t ra = release(a), rb = b->cRZFastCompression3::Release();
         ++ctx.cases;
         if (ra != rb) ctx.Fail("Release %u vs %u", ra, rb);
     }
+    // The last reference: both return 0 and free the object.
+    uint32_t ra, rb;
+    bool freedA, freedB;
+    {
+        difftest::FreeRecorder rec;
+        ra = release(a);
+        freedA = rec.Freed(a);
+    }
+    {
+        difftest::FreeRecorder rec;
+        rb = b->cRZFastCompression3::Release();
+        freedB = rec.Freed(b);
+    }
     ++ctx.cases;
-    if (release(a) != b->Release()) ctx.Fail("final Release differs");
+    if (ra != rb || !freedA || freedA != freedB) ctx.Fail("final Release: %u/%u, freed %d/%d", ra, rb, freedA, freedB);
+}
+
+// The deleting destructor's hook row (0x9cc0da, cRZFastCompression3Adapters::DeletingDestructor), on objects carrying
+// the game's table: our own table's slot 9 is the compiler's deleting destructor, so cRZFastCompression3_OurVTable
+// does not reach the adapter. Bit 0 of the flags frees; the other bits are ignored by both.
+DIFF_TEST(cRZFastCompression3_DeletingDestructor, 0x9cc0da)
+{
+    using Deleting = void *(__thiscall *)(void *, uint32_t);
+    auto deleting = ctx.Original<Deleting>(0x9cc0da);
+    for (uint32_t flags : {0u, 1u, 2u, 3u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+        cRZFastCompression3 *a = NewCompressor(ctx, 1), *b = NewCompressor(ctx, 1);
+        void *ra, *rb;
+        bool freedA, freedB;
+        {
+            difftest::FreeRecorder rec;
+            ra = deleting(a, flags);
+            freedA = rec.Freed(a);
+        }
+        {
+            difftest::FreeRecorder rec;
+            rb = cRZFastCompression3Adapters::DeletingDestructor(b, nullptr, flags);
+            freedB = rec.Freed(b);
+        }
+        ++ctx.cases;
+        if (ra != a || rb != b || freedA != freedB || freedA != ((flags & 1) != 0))
+            ctx.Fail("DeletingDestructor(%u): returned %p/%p, freed %d/%d", flags, ra, rb, freedA, freedB);
+        if (!freedA) ::operator delete(a); // destroyed, not freed: release the storage only
+        if (!freedB) ::operator delete(b);
+    }
 }
 
 namespace {
@@ -178,6 +232,9 @@ DIFF_TEST(cRZFastCompression3_HasValidHeader, 0x9cc320)
     using Check = uint8_t(__thiscall *)(void *, const void *, uint32_t);
     auto orig = ctx.Original<Check>(0x9cc320);
     const uint32_t answers[] = {0, 1, 0xffffff, 0x1000000, 0x1000001, 0x80000000, 0xffffffff};
+    // The vtable word, the count and the flag: the three bytes after the flag are padding, which a constructed object
+    // leaves unset and neither side reads or writes.
+    constexpr size_t kFields = offsetof(cRZFastCompression3, mFlag) + 1;
     std::mt19937 rng(0x9cc3);
     for (int i = 0; i < 20000; ++i) {
         uint8_t buffer[24];
@@ -194,7 +251,8 @@ DIFF_TEST(cRZFastCompression3_HasValidHeader, 0x9cc320)
         const uint32_t a7 = rng() % 3 ? answers[rng() % 7] : static_cast<uint32_t>(rng());
 
         cRZFastCompression3 a{}, b{};
-        a.mVTable = b.mVTable = kFakeVTable;
+        SetTable(&a, kFakeVTable);
+        SetTable(&b, kFakeVTable);
         gAnswer6 = a6;
         gAnswer7 = a7;
         gCallCount = 0;
@@ -206,7 +264,7 @@ DIFF_TEST(cRZFastCompression3_HasValidHeader, 0x9cc320)
         bool rb = b.HasValidHeader(buffer, size);
         ++ctx.cases;
         if ((ra != 0) != rb || countA != gCallCount || std::memcmp(logA, gCallLog, countA * sizeof(int)) != 0 ||
-            std::memcmp(&a, &b, sizeof(a)) != 0)
+            std::memcmp(&a, &b, kFields) != 0)
             ctx.Fail("size %u, answers %u/%u: original %d (%d calls), ours %d (%d calls)", size, a6, a7, ra, countA, rb, gCallCount);
     }
     // With the game's own length slots, on real streams.
@@ -223,7 +281,7 @@ DIFF_TEST(cRZFastCompression3_HasValidHeader, 0x9cc320)
     }
 }
 
-// Our own vtable (lane QD; the image-free program's): rzface::cRZFastCompression3's table, every slot called by number
+// Our own vtable (lane QD; the compiler's table for the class since lane 261202j), every slot called by number
 // on an object carrying it against the original's object (the game's vtable, original bodies; slot 1 is the folded 0x148fb0).
 DIFF_TEST(cRZFastCompression3_OurVTable, 0x9cc174)
 {
@@ -239,7 +297,7 @@ DIFF_TEST(cRZFastCompression3_OurVTable, 0x9cc174)
     auto slot = [](void *object, int index) { return (*static_cast<void *const *const *>(object))[index]; };
     std::mt19937 rng(0x600d);
     cRZFastCompression3 *a = NewCompressor(ctx, 1000), *b = NewCompressor(ctx, 1000);
-    b->mVTable = ours;
+    SetTable(b, ours);
     for (int i = 0; i < 6000; ++i) {
         uint32_t size = 0;
         auto packed = Packed(rng, size, rng() % 6 == 0);
@@ -278,7 +336,8 @@ DIFF_TEST(cRZFastCompression3_OurVTable, 0x9cc174)
     }
     {
         cRZString va{}, vb{};
-        va.mVTable = vb.mVTable = ctx.image.At(0xd9b470);
+        va.mVTable = ctx.image.At(0xd9b470);
+        vb.mVTable = va.mVTable;
         va.mString = vb.mString = "previous";
         reinterpret_cast<void(__thiscall *)(void *, void *)>(slot(a, 8))(a, &va);
         reinterpret_cast<void(__thiscall *)(void *, void *)>(slot(b, 8))(b, &vb);
@@ -294,8 +353,8 @@ DIFF_TEST(cRZFastCompression3_OurVTable, 0x9cc174)
     }
     // The deleting destructor (slot 9): flags 0 destroys without freeing (each stores its class's vtable), flags 1 frees.
     for (uint32_t flags = 0; flags < 2; ++flags) {
-        b->mVTable = ours;
-        a->mVTable = ctx.image.At(cRZFastCompression3::kVTable);
+        SetTable(b, ours);
+        SetTable(a, ctx.image.At(cRZFastCompression3::kVTable));
         void *ra, *rb;
         bool freedA, freedB;
         {
@@ -312,8 +371,26 @@ DIFF_TEST(cRZFastCompression3_OurVTable, 0x9cc174)
         if (ra != a || rb != b || freedA != freedB || freedA != (flags == 1)) ctx.Fail("slot 9 (%u): returned %p/%p, freed %d/%d", flags, ra, rb, freedA, freedB);
         if (flags == 0) {
             ++ctx.cases;
-            if (a->mVTable != ctx.image.At(cRZFastCompression3::kVTable) || b->mVTable != cRZFastCompression3::VTable())
+            if (Table(a) != ctx.image.At(cRZFastCompression3::kVTable) || Table(b) != cRZFastCompression3::OwnVTable())
                 ctx.Fail("vtable after destruction");
         }
+    }
+}
+
+// 0x9cc0c2, the constructor: the table word, the count 0 and the quick flag clear, `this` returned, over storage that
+// held anything. Compared on the bytes the original writes (the table word is the pair of the game's table).
+DIFF_TEST(cRZFastCompression3_Construct, 0x9cc0c2)
+{
+    auto construct = ctx.Original<void *(__thiscall *)(void *)>(0x9cc0c2);
+    std::mt19937 rng(0xc0de);
+    for (int i = 0; i < 2000; ++i) {
+        alignas(4) uint8_t a[12], b[12];
+        for (int k = 0; k < 12; ++k) a[k] = b[k] = static_cast<uint8_t>(rng());
+        void *ra = construct(a);
+        void *rb = reinterpret_cast<cRZFastCompression3 *>(b)->Construct();
+        ++ctx.cases;
+        if (ra != a || rb != b) ctx.Fail("constructor did not return this");
+        if (!vtpair::SameBytes(a, b, 9)) ctx.Fail("constructor: bytes differ at +%zu", vtpair::FirstDiffBytes(a, b, 9));
+        if (!vtpair::IsTable(vtpair::WordAt(b), cRZFastCompression3::kVTable)) ctx.Fail("constructor: table word");
     }
 }

@@ -1,10 +1,12 @@
 // Differential tests for cGZBuffer's file-local helpers (src/gz/cGZBuffer.h): the colour mask 0x8c7ca0 (hooked: the pixel
 // converter 0x8c6b10 calls it too), the bytes per pixel of a format 0x8c76f0 (BltUnclipped's) and the line clipper 0x8c7a50
-// (DrawLine's). All three are cdecl leaves with no side effects beyond their out arguments.
+// (DrawLine's). All three are cdecl leaves with no side effects beyond their out arguments. Also the colour type's
+// constructor from a format 0x18a220 (hooked: the buffer resource classes call it too).
 #include "difftest.h"
 #include "gz/cGZBuffer.h"
 
 #include <cstdint>
+#include <new>
 #include <random>
 
 namespace {
@@ -22,6 +24,22 @@ DIFF_TEST(GZBuffer_FormatMask, 0x8c7ca0)
         const uint32_t a = original(format), b = cGZBuffer::FormatMask(format);
         ++ctx.cases;
         if (a != b) ctx.Fail("format %u: original %08x, ours %08x", format, a, b);
+    }
+}
+
+DIFF_TEST(GZColorType_FromFormat, 0x18a220)
+{
+    // thiscall, ret 4: fills both words and returns this. The words start as a pattern, so a word left unwritten shows.
+    using Fn = cGZColorType *(__thiscall *)(cGZColorType *, uint32_t);
+    const Fn original = ctx.Original<Fn>(0x18a220);
+    for (uint32_t format : kFormats) {
+        cGZColorType a(0xcdcdcdcdu, 0xcdcdcdcdu), b(0xcdcdcdcdu, 0xcdcdcdcdu);
+        const cGZColorType *ra = original(&a, format);
+        const cGZColorType *rb = ::new (&b) cGZColorType(format);
+        ++ctx.cases;
+        if (ra != &a || rb != &b || a.format != b.format || a.bits != b.bits)
+            ctx.Fail("format %u: original {%u, %u}%s, ours {%u, %u}%s", format, a.format, a.bits, ra == &a ? "" : " (not this)",
+                     b.format, b.bits, rb == &b ? "" : " (not this)");
     }
 }
 

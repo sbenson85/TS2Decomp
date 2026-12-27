@@ -3,9 +3,11 @@
 // RunToCompletion (0x577890) they wrap are replaced, in the image and in our own code, by stubs that log their arguments
 // and answer from the seed (both are verified on their own); the stack, its frames, the listener subobject and the object's
 // slots 204 and 343 are fakes that record every call.
+#include "game/vtable.h"
 #include "simantics_treesim_world.h"
 
-#include "hook/hooks.h" // MemberAddress only
+#include "shape.h"
+#include "vt_pairs.h"
 #include "simantics/TreeSimObject.h"
 
 #include <windows.h>
@@ -15,6 +17,13 @@ namespace {
 using namespace tsw;
 
 constexpr int kFxFrames = 6;
+constexpr uint32_t kListenerFace = 0x70; // the cIEdithObject face, from the sim
+
+// The body our cTSTreeSim table holds for one of its slots.
+template <class M> void *OurSimBody(M member)
+{
+    return shape::VirtualMemberCode(member, vtpair::OurTable(cTSTreeSim::kVTable));
+}
 
 struct ObjFx {
     alignas(16) uint8_t object[0x300];
@@ -123,10 +132,10 @@ void BuildObj(ObjFx &fx, uint32_t seed)
     for (uint8_t &b : fx.object) b = static_cast<uint8_t>(r());
     TreeSimObject *sim = reinterpret_cast<TreeSimObject *>(fx.object + 4);
     *reinterpret_cast<void ***>(fx.object) = fx.vtObject;
-    sim->mSim.mVTable = fx.vtSim;
-    sim->mSim.mStack.mVTable = fx.vtStack;
+    shape::VTableAt(&sim->mSim, 0) = fx.vtSim;
+    shape::VTableAt(&sim->mSim.mStack, 0) = fx.vtStack;
     new (&sim->mSim.mStack.mFrames) std::vector<TreeFrameRef>();
-    sim->mListener.mVTable = fx.vtListener;
+    shape::VTableAt(sim, kListenerFace) = fx.vtListener;
     sim->mSim.mCallDepth = static_cast<uint16_t>(Pick(r, {0, 0, 0, 1, 2}));
     sim->mAnnounceRuns = static_cast<uint8_t>(Pick(r, {0, 1, 1, 2, 0x80}));
     sim->mActionPending = static_cast<uint8_t>(Pick(r, {0, 1, 1, 3}));
@@ -208,13 +217,13 @@ DIFF_TEST(TreeSim_ObjectCallTree, 0x53d2d0)
     using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     auto original = ctx.Original<Fn>(0x53d2d0);
     Patch imageStub(ctx.image.At<uint8_t>(0x577e80), reinterpret_cast<void *>(&CallTreeStub));
-    Patch ourStub(static_cast<uint8_t *>(MemberAddress(&cTSTreeSim::CallTree)), reinterpret_cast<void *>(&CallTreeStub));
+    Patch ourStub(static_cast<uint8_t *>(OurSimBody(&cTSTreeSim::CallTree)), reinterpret_cast<void *>(&CallTreeStub));
     for (uint32_t seed = 0; seed < 8000; ++seed) {
         const uint32_t a1 = seed * 3 + 1, a2 = seed ^ 0x5555, a3 = seed + 0x100, a4 = seed >> 1, a5 = seed * 7, a6 = 0x10 + seed, a7 = seed & 3, a8 = seed & 0xff;
         Result a = RunObj(seed, [&](ObjFx &fx) { return original(fx.object + 4, a1, a2, a3, a4, a5, a6, a7, a8); });
         Result b = RunObj(seed, [&](ObjFx &fx) {
             return reinterpret_cast<TreeSimObject *>(fx.object + 4)
-                ->CallTree(reinterpret_cast<void *>(static_cast<uintptr_t>(a1)), a2, a3, a4, a5, reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(a6)), a7, a8);
+                ->CallTree(reinterpret_cast<ifaces::TreeOwner *>(static_cast<uintptr_t>(a1)), a2, a3, a4, a5, reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(a6)), a7, a8);
         });
         Check(ctx, "ObjectCallTree", seed, a, b);
     }
@@ -225,7 +234,7 @@ DIFF_TEST(TreeSim_ObjectRunToCompletion, 0x5315a0)
     using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
     auto original = ctx.Original<Fn>(0x5315a0);
     Patch imageStub(ctx.image.At<uint8_t>(0x577890), reinterpret_cast<void *>(&RunToCompletionStub));
-    Patch ourStub(static_cast<uint8_t *>(MemberAddress(&cTSTreeSim::RunToCompletion)), reinterpret_cast<void *>(&RunToCompletionStub));
+    Patch ourStub(static_cast<uint8_t *>(OurSimBody(&cTSTreeSim::RunToCompletion)), reinterpret_cast<void *>(&RunToCompletionStub));
     for (uint32_t seed = 0; seed < 30000; ++seed) {
         const uint32_t a1 = seed * 5 + 2;
         const uint32_t a2 = seed % 3 == 0 ? 0u : (seed % 3 == 1 ? 1u : 0x100u); // only the low byte counts

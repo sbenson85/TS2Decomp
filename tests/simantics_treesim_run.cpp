@@ -1,6 +1,7 @@
 // Differential tests for pushing and running trees: cTSTreeSim::PushTree (0x577460), CallTree (0x577e80),
 // RunToCompletion (0x577890), StartTree (0x577e10) and ResumeFrame (0x577810), on the fake world of
 // simantics_treesim.h (the step they drive, DoNodeAction, is a scripted fake there).
+#include "game/vtable.h"
 #include "simantics_treesim_world.h"
 
 namespace {
@@ -72,7 +73,7 @@ PushArgs ArgsFor(World &w)
 DIFF_TEST(TreeSim_PushTree, 0x577460)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    auto original = ctx.Original<Fn>(0x577460);
+    auto original = SimSlot<Fn>(ctx, 0x577460);
     Stats st;
     Compare(ctx, "PushTree", 40000, TweakPush,
             [&](World &w) {
@@ -81,7 +82,7 @@ DIFF_TEST(TreeSim_PushTree, 0x577460)
             },
             [&](World &w) {
                 PushArgs a = ArgsFor(w);
-                return static_cast<uint32_t>(Sim(w)->PushTree(a.owner, a.args, a.treeId, a.flag16, a.w18, a.w1a, a.w1c)) & 0xff;
+                return static_cast<uint32_t>(cTSTreeSimAdapters::PushTree(Sim(w), nullptr, As<ifaces::TreeOwner>(a.owner), a.args, a.treeId, a.flag16, a.w18, a.w1a, a.w1c)) & 0xff;
             },
             st);
     Report("PushTree", st);
@@ -90,7 +91,7 @@ DIFF_TEST(TreeSim_PushTree, 0x577460)
 DIFF_TEST(TreeSim_CallTree, 0x577e80)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, uint32_t);
-    auto original = ctx.Original<Fn>(0x577e80);
+    auto original = SimSlot<Fn>(ctx, 0x577e80);
     Stats st;
     Compare(ctx, "CallTree", 40000, Tweak,
             [&](World &w) {
@@ -99,7 +100,7 @@ DIFF_TEST(TreeSim_CallTree, 0x577e80)
             },
             [&](World &w) {
                 PushArgs a = ArgsFor(w);
-                return static_cast<uint32_t>(Sim(w)->CallTree(a.owner, a.w1a, a.treeId, a.w18, a.w1c, a.args, a.result, a.flag16)) & 0xff;
+                return static_cast<uint32_t>(cTSTreeSimAdapters::CallTree(Sim(w), nullptr, As<ifaces::TreeOwner>(a.owner), a.w1a, a.treeId, a.w18, a.w1c, a.args, a.result, a.flag16)) & 0xff;
             },
             st);
     Report("CallTree", st);
@@ -108,17 +109,17 @@ DIFF_TEST(TreeSim_CallTree, 0x577e80)
 DIFF_TEST(TreeSim_RunToCompletion, 0x577890)
 {
     using Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    auto original = ctx.Original<Fn>(0x577890);
+    auto original = SimSlot<Fn>(ctx, 0x577890);
     Stats st;
     Compare(ctx, "RunToCompletion", 30000, Tweak, [&](World &w) { return original(Sim(w), 1, 2, 3) & 0xff; },
-            [&](World &w) { return static_cast<uint32_t>(Sim(w)->RunToCompletion(1, 2, 3)) & 0xff; }, st);
+            [&](World &w) { return static_cast<uint32_t>(cTSTreeSimAdapters::RunToCompletion(Sim(w), nullptr, 1, 2, 3)) & 0xff; }, st);
     Report("RunToCompletion", st);
 }
 
 DIFF_TEST(TreeSim_StartTree, 0x577e10)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, uint32_t, uint32_t);
-    auto original = ctx.Original<Fn>(0x577e10);
+    auto original = SimSlot<Fn>(ctx, 0x577e10);
     Stats st;
     // The original passes the address of two zero dwords as the argument block and PushTree copies up to eight words
     // from it (ORIGINAL-BUG: words 4..7 are whatever the stack holds, ours are zero), so only the four defined words
@@ -131,7 +132,7 @@ DIFF_TEST(TreeSim_StartTree, 0x577e10)
             },
             [&](World &w) {
                 PushArgs a = ArgsFor(w);
-                return Sim(w)->StartTree(a.owner ? a.owner : &w.owner[1], a.treeId, a.w18);
+                return cTSTreeSimAdapters::StartTree(Sim(w), nullptr, As<ifaces::TreeOwner>(a.owner ? a.owner : &w.owner[1]), a.treeId, a.w18);
             },
             st);
     gArgWords = 8;
@@ -141,7 +142,7 @@ DIFF_TEST(TreeSim_StartTree, 0x577e10)
 DIFF_TEST(TreeSim_ResumeFrame, 0x577810)
 {
     using Fn = uint32_t(__thiscall *)(void *, void *, void *);
-    auto original = ctx.Original<Fn>(0x577810);
+    auto original = SimSlot<Fn>(ctx, 0x577810);
     Stats st;
     auto pick = [](World &w, int which) -> void * {
         std::mt19937 r(gSeed ^ 0x1234u);
@@ -150,6 +151,6 @@ DIFF_TEST(TreeSim_ResumeFrame, 0x577810)
         return nodeChoice == 0 ? nullptr : &w.node[r() % kNodes];
     };
     Compare(ctx, "ResumeFrame", 20000, Tweak, [&](World &w) { return original(Sim(w), pick(w, 0), pick(w, 1)); },
-            [&](World &w) { return Sim(w)->ResumeFrame(pick(w, 0), pick(w, 1)); }, st);
+            [&](World &w) { return cTSTreeSimAdapters::ResumeFrame(Sim(w), nullptr, static_cast<cTSTreeStackElem *>(pick(w, 0)), As<ifaces::cTSBehaviorNode>(pick(w, 1))); }, st);
     Report("ResumeFrame", st);
 }

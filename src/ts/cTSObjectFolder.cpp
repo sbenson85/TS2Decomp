@@ -1,284 +1,58 @@
-#include "rz/RZMessageServer.h"
-#include "rz/PathFileOps.h"
-#include "ts/cTSObjectFolder.h"
-#include "ts/ObjectSaveTypeTable.h"
-#include "app/SpecialFolders.h"
+#include "ts/cTSObjectFolderParts.h"
 
-#include "app/AppInit.h"
-#include "app/ReportFinish.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "rz/cRZStringSub.h"
-#include "rz/cRZMessage2Standard.h"
-#include "game/vtable.h"
-#include "gz/cGZAny.h"
-#include "gz/cIGZPropertySet.h"
-#include "misc/UtilitiesC.h"
-#include "rz/MiscHelpersB.h"
-#include "rz/RZMemory.h"
-#include "rz/ServiceGetters.h"
-#include "rz/Singleton_20ddfb.h"
-#include "rz/StaticGetters.h"
-#include "rz/StaticGetters2.h"
-#include "rz/DirectoryScan.h"
-#include "rz/cRZFileName.h"
-#include "rz/PathAttributes.h"
-#include "rz/cRZString.h"
-#include "simantics/ServiceRefVector.h"
+#include "ifaces/cITSMissingObject.h"
 
-#include <cstring>
-#include <list>
-#include <new>
-#include <utility>
+#include <bit>
 
 // cTSObjectFolder (lane IK). Every call the original makes through an object's, a service's or a message's vtable is made the
 // same way and in the same order; the containers are the real ones (the game's STL is the same MSVC 14.40 library).
 //
-// The objects are game objects (cTSObject's primary face). The slots used here, as the original uses them:
-//   4 data object (its slot 3 GetData(index), 6 SetData(index, value), 8 IsDeleted, 9, 11 tile at (x, y)),
-//   5 SetResource, 7 Reload, 8 name text (also Unload(1) on the behaviour and the two framework parts), 11 contains(object),
-//   14 / 15 Get / SetName text, 18 behaviour, 19 SetBehavior, 20, 23, 28 the id to file under, 31, 37, 38, 40 / 41, 42 / 43,
-//   45 instance, 55, 57 / 58 save index, 62 / 63, 66 group, 67 / 70 framework parts, 73 portal index, 74, 75 resource, 76.
-// Message ids and the folder's ids are named below.
+// The objects are object selectors (cITSObjectSelector, class 0x5b12bf90: src/ts/cTSObjectSelector.h), called through that
+// interface. Their definitions (GetDefinition, or an OBJD resource asked for kResourceIid) are called through
+// ifaces::cITSObjectDefinition (src/ts/cEdithObjectDefinition.h): GetField / SetField, IsSingleTile, IsMultiTileLead,
+// MakeMultiTileSubIndex, GetName / SetName. The file references, the catalogue (cITSPersistSystem) and its resource manager,
+// the segments, streams, messages and the sim system are called through their interfaces. The "lot scripts" list holds the
+// save table's missing objects (cITSMissingObject, class 0x5b7ebdb1). The behaviour's language/primitives object is
+// called through ifaces::cIEdithLanguage (slot 10: GetObjectSelector) and the TREE record's 0xeda4decd face through
+// ifaces::cITSTreeResource (slot 3: SetOwner). Message ids and the folder's ids are named below.
 
-namespace {
+using namespace objectfolder;
 
-// A call through slot kSlot of the vtable at `object` (thiscall), with the result type of the original's use.
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
+// A new GUID translation table (0x14 bytes), counted once; null when the allocation failed.
+GUIDTranslation *NewGuidTranslation()
 {
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
-void AddRefObject(void *object) { Call<1>(object); }
-void ReleaseObject(void *object) { Call<2>(object); }
-void *Ptr(uint32_t value) { return reinterpret_cast<void *>(static_cast<uintptr_t>(value)); }
-
-constexpr uint32_t kTypeObjd = 0x4f424a44;  // 'OBJD' resource type
-constexpr uint32_t kTypeObjf = 0x4f424a66;  // 'OBJf' resource type
-constexpr uint32_t kTypeGlob = 0x474c4f42;  // 'GLOB' resource type
-constexpr uint32_t kTypeTree = 0x54524545;  // 'TREE' resource type
-constexpr uint32_t kTypeFern = 0x4e524546;  // 'FERN' (skipped by the import)
-constexpr uint32_t kResourceIid = 0x3b4b7a05;    // an object resource (catalogue slot 5 / QI)
-constexpr uint32_t kPersistIid = 0x456b8f1d;     // a persistent resource (key slot 4)
-constexpr uint32_t kPackageType = 0x3b2271bb;    // the lot package segment
-constexpr uint32_t kStringIid = 0x089b7dc8;      // cIGZString
-constexpr uint32_t kMessage2Iid = 0x65297976;    // cIGZMessage2
-
-constexpr uint32_t kMsgObjectsChanged = 0x8e;
-constexpr uint32_t kMsgObjectRemoved = 0xa8;
-constexpr uint32_t kMsgResourcesUnloaded = 0xab;
-constexpr uint32_t kMsgResourcesReloaded = 0xac;
-
-constexpr uint32_t kGlobalText = 0xda6340;          // "global"
-constexpr uint32_t kPreloadSettingText = 0xdcd090;  // the Init setting name
-constexpr uint32_t kCustomSettingText = 0xdcd0a4;   // the LoadGlobals setting name ("disableCustomObjects")
-constexpr uint32_t kScanSettingText = 0xdcd0dc;     // the neighbourhood-select setting name
-constexpr uint32_t kPackagePatternText = 0xdcbc50;  // the package file pattern
-constexpr uint32_t kSuffixSeparatorText = 0xd9f880; // what the import looks for in a package file name
-constexpr uint32_t kCopyNumberFormat = 0xdcd0f4;    // the import's copy number format
-constexpr uint32_t kTileFormat = 0xdcd0f8;          // the import's multi-tile suffix format
-constexpr uint32_t kLeadText = 0xdcd104;            // " - Lead" (7 characters)
-
-constexpr uint32_t kGuidTranslationVTable = 0xdcc87c; // the GUID translation table (0x14 bytes)
-constexpr uint32_t kTypeFilterVTable = 0xda5cf0;      // cGZPersistResourceKeyFilterByType (12 bytes)
-constexpr uint32_t kTypeGroupFilterVTable = 0xda5d08; // the type-and-group key filter (16 bytes)
-
-struct ResourceKey {
-    uint32_t type, group, instance, resource;
-};
-using KeyVector = std::vector<ResourceKey, GZServiceAllocator<ResourceKey>>;
-static_assert(sizeof(KeyVector) == 12);
-
-// The message server and a standard message made the way the game does: the server first (0x9c5a89), then 0x2c bytes
-// (RZMalloc) and the constructor 0x1c033d; counted when the allocation worked, used untested (a failed allocation faults on the
-// first call, as in the original), released when the scope ends.
-struct StandardMessage {
-    void *mServer;
-    void *mMessage = nullptr;
-
-    StandardMessage() : mServer(GetCachedMessageServer())
-    {
-        if (void *memory = RZMemory::Malloc(0x2c)) mMessage = static_cast<cRZMessage2Standard *>(memory)->Construct();
-        if (mMessage) AddRefObject(mMessage);
-    }
-    StandardMessage(const StandardMessage &) = delete;
-    StandardMessage &operator=(const StandardMessage &) = delete;
-    ~StandardMessage() noexcept(false)
-    {
-        if (mMessage) ReleaseObject(mMessage);
-    }
-    // SetId (slot 5), then the server's slot 3.
-    void Post(uint32_t id)
-    {
-        Call<5>(mMessage, id);
-        Call<3>(mServer, mMessage);
-    }
-    // SetId, SetValue0 (slot 11), then the server's slot 3.
-    void Post(uint32_t id, uint32_t value)
-    {
-        Call<5>(mMessage, id);
-        Call<11>(mMessage, value);
-        Call<3>(mServer, mMessage);
-    }
-};
-
-// A local counted pointer as the original's frames hold one: released (when set) at the end of the scope.
-struct LocalRef {
-    void *p = nullptr;
-    LocalRef() = default;
-    explicit LocalRef(void *object) : p(object) {}
-    LocalRef(const LocalRef &) = delete;
-    LocalRef &operator=(const LocalRef &) = delete;
-    ~LocalRef() noexcept(false)
-    {
-        if (p) ReleaseObject(p);
-    }
-    // The original's reset before a getter fills the pointer: null first, then the old one released.
-    void **Reset()
-    {
-        if (void *old = p) {
-            p = nullptr;
-            ReleaseObject(old);
-        }
-        return &p;
-    }
-};
-
-// A cRZString local (built empty or from text, destroyed at the end of the scope).
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    explicit LocalString(const cIGZString &text) { s.Construct(text); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    // A string with the given bytes (the original's inline basic_string construction from a pointer and a length).
-    LocalString(const char *text, uint32_t length)
-    {
-        s.Construct();
-        s.mString.assign(text, length);
-    }
-};
-
-// The calls that clear an object's links when it leaves the folder: slots 19, 20, 5, 55, 23 with 0.
-void DetachLinks(void *object)
-{
-    Call<19>(object, 0u);
-    Call<20>(object, 0u);
-    Call<5>(object, 0u);
-    Call<55>(object, 0u);
-    Call<23>(object, 0u);
-}
-
-// The id map's value for `id`, or null.
-void *FindIn(FolderIdMap &map, uint32_t id)
-{
-    auto it = map.find(id);
-    return it == map.end() ? nullptr : it->second.Get();
-}
-
-// 0x4d76a0 (__thiscall on the folder, ret 0x14, original): loads the object (group, instance): fills *out (counted) when out
-// is not null, `load` 1 for a load that keeps the object; `name` the neighbourhood text or null. True when it loaded one.
-bool LoadObject(cTSObjectFolder *folder, uint32_t group, uint16_t instance, void **out, uint32_t load, const char *name)
-{
-    using Fn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, const char *);
-    return OriginalFunction<Fn, 0x4d76a0>()(static_cast<cITSBehaviorFinder *>(folder), group, instance, out, load, name) != 0;
-}
-
-// The data value `index` of an object (its data object's slot 3).
-uint32_t DataOf(void *object, uint32_t index) { return Call<3>(Call<4, void *>(object), index); }
-
-// The original's setup of a loaded object's ownership data (Import / AddLotObjectCopy): 9 is 0x10 -> 2; 2 and 0x11 stay;
-// anything else gets 0xd2 = 0xb39360() (a constant getter, original).
-void FixObjectKind(void *object)
-{
-    int32_t kind = static_cast<int32_t>(Call<3>(object, 9u));
-    if (kind == 0x10) {
-        Call<6>(object, 9u, 2u);
-    } else if (kind != 2 && kind != 0x11) {
-        uint32_t value = OriginalFunction<uint32_t(__cdecl *)(), 0xb39360>()();
-        Call<6>(object, 0xd2u, value);
-    }
-}
-
-// The framework's object (GetDirectorFrameworkObject) slot 7: fills the default owner value.
-void DefaultOwner(uint32_t *out) { Call<7>(GetDirectorFrameworkObject(), out); }
-
-// The neighbourhood-text maps of LoadGlobals: id -> name, std::hash (FNV-1a) as the original's.
-using NameMap = std::unordered_map<uint32_t, FolderName>;
-static_assert(sizeof(NameMap) == 0x20);
-
-// A new GUID translation table (0x14 bytes, vtable 0xdcc87c, zeroed), counted once; null when the allocation failed.
-void *NewGuidTranslation()
-{
-    auto *table = static_cast<uint32_t *>(::operator new(0x14));
+    auto *table = new (std::nothrow) GUIDTranslation;
     if (!table) return nullptr;
-    table[1] = 0;
-    table[2] = 0;
-    table[3] = 0;
-    table[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(kGuidTranslationVTable)));
-    table[4] = 0;
-    AddRefObject(table);
+    table->AddRef();
     return table;
 }
-
-// A directory scan on the caller's stack, as the neighbourhood code uses it: our ::DirectoryScan (src/rz/DirectoryScan.h;
-// lane LY switched it from the original callees), built and destroyed through its adapters, the addressable entry points
-// tests stand in for.
-struct FolderScan {
-    alignas(::DirectoryScan) uint8_t bytes[sizeof(::DirectoryScan)];
-    ::DirectoryScan *scan;
-    explicit FolderScan(const cRZString *directory)
-        : scan(DirectoryScanAdapters::Construct(bytes, nullptr, directory, false, false, false))
-    {
-    }
-    FolderScan(const FolderScan &) = delete;
-    FolderScan &operator=(const FolderScan &) = delete;
-    ~FolderScan() { DirectoryScanAdapters::Destruct(scan, nullptr); }
-    void Find(cRZString *pattern) { scan->SetPattern(pattern, true); }
-    uint32_t Count() const { return scan->mCount; }
-    void EntryPath(uint32_t index, cRZString *out) { scan->EntryAt(index)->FullPath(out); }
-};
-
-// 0x1c8674 (45 bytes, as cTSNeighborhoodManagerLoad has it inline): the name part of a file name, split off the full path first
-// when it is still empty.
-cRZString *NamePart(cRZFileName &fileName)
-{
-    if (fileName.mName.mString.empty() && !fileName.mFull.mString.empty())
-        cRZFileName::SplitInto(&fileName.mFull, nullptr, nullptr, &fileName.mName, nullptr);
-    return &fileName.mName;
-}
-
-} // namespace
 
 // ---- FolderRef / FolderName ----
 
 FolderRef::FolderRef(void *object) : mObject(object)
 {
-    if (object) AddRefObject(object);
+    if (object) static_cast<cIGZUnknown *>(object)->AddRef();
 }
 
 FolderRef::~FolderRef()
 {
-    if (mObject) ReleaseObject(mObject);
+    if (mObject) static_cast<cIGZUnknown *>(mObject)->Release();
 }
 
 void FolderRef::Assign(void *object)
 {
     if (object == mObject) return;
-    if (object) AddRefObject(object);
+    if (object) static_cast<cIGZUnknown *>(object)->AddRef();
     void *old = mObject;
     mObject = object;
-    if (old) ReleaseObject(old);
+    if (old) static_cast<cIGZUnknown *>(old)->Release();
 }
 
 void **FolderRef::Reset()
 {
     if (void *old = mObject) {
         mObject = nullptr;
-        ReleaseObject(old);
+        static_cast<cIGZUnknown *>(old)->Release();
     }
     return &mObject;
 }
@@ -328,29 +102,31 @@ uint32_t cTSObjectFolder::Release()
 
 // ---- cITSBehaviorFinder ----
 
-// Writes an object's save index (its behaviour's slot 10 object's slot 57, as 16 bits), or -1 for none.
+// Writes an object's save index (its behaviour's cIEdithLanguage::GetObjectSelector()->GetSaveIndex(), as 16 bits), or -1 for none.
 void cTSObjectFolder::WriteObjectRef(void *stream, void **object)
 {
     uint32_t value = 0xffffffff;
     if (*object) {
-        if (void *part = Call<37, void *>(*object)) value = Call<57, uint16_t>(Call<10, void *>(part));
+        if (cIGZUnknown *primitives = static_cast<cITSBehavior *>(*object)->GetPrimitives())
+            value = As<cITSObjectSelector>(As<ifaces::cIEdithLanguage>(primitives)->GetObjectSelector())->GetSaveIndex();
     }
-    Call<6>(stream, value);
+    static_cast<cIGZOStream *>(stream)->SetSint16(static_cast<int16_t>(value));
 }
 
 // Reads an object reference: before version 0x2f an object id (FindObject), from 0x2f on a 16-bit save index.
 void cTSObjectFolder::ReadObjectRef(void *stream, void **out)
 {
-    const uint32_t *version = Call<78, const uint32_t *>(Call<20, void *>(stream));
+    auto *in = static_cast<cIGZIStream *>(stream);
+    const uint32_t *version = in->GetOwner()->AsUint32Ref();
     if (*version < 0x2f) {
-        uint32_t id;
-        Call<9>(stream, &id);
+        uint32_t id = 0; // a failed read finds no object
+        in->GetUint32(&id);
         void *object = static_cast<cITSObjectFolder *>(this)->FindObject(id);
-        *out = object ? Call<18, void *>(object) : nullptr;
+        *out = object ? As<cITSObjectSelector>(object)->GetBehavior() : nullptr;
         return;
     }
-    int16_t index;
-    Call<6>(stream, &index);
+    int16_t index = 0; // a failed read is no reference
+    in->GetSint16(&index);
     *out = nullptr;
     if (index <= 0 || static_cast<uint32_t>(index) >= mSaveIndex.size()) return;
     uint32_t id = mSaveIndex[index];
@@ -365,68 +141,82 @@ void cTSObjectFolder::ReadObjectRef(void *stream, void **out)
         object = global->second.Get();
     }
     if (!object) return;
-    if (!Call<63, uint8_t>(object)) Call<62>(object, 1u);
-    *out = Call<18, void *>(object);
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    if (!selector->IsLoaded()) selector->SetKeepLoaded(true);
+    *out = selector->GetBehavior();
 }
 
 void cTSObjectFolder::DetachObject(void *object)
 {
-    Call<19>(object, 0u);
-    Call<5>(object, 0u);
-    Call<55>(object, 0u);
-    Call<23>(object, 0u);
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    selector->SetBehavior(nullptr);
+    selector->SetDefinition(nullptr);
+    selector->SetCatalogResource(nullptr);
+    selector->SetFunctionTable(nullptr);
 }
 
 // Gives an object its OBJD resource and a fresh behaviour (framework class 0x1b269450) built from its framework parts.
 void cTSObjectFolder::AttachObjectResource(void *object)
 {
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    int16_t instance = Call<45, int16_t>(object);
-    uint32_t group = Call<66>(object);
-    ResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    // The instance id is sign-extended into the key (the original's movsx).
+    int16_t instance = static_cast<int16_t>(selector->GetInstanceId());
+    uint32_t group = selector->GetGroup();
+    cGZPersistResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
     LocalRef resource;
-    Call<5>(catalog, &key, kResourceIid, &resource.p, 0u, 0u);
+    catalog->GetResource(KeyWords(key), kResourceIid, &resource.p, 0, 0);
     if (!resource.p) return;
-    Call<5>(object, resource.p);
+    selector->SetDefinition(static_cast<ifaces::cITSObjectDefinition *>(resource.p));
     LocalRef behavior;
-    Call<3>(GetDirectorFrameworkObject(), 0x1b269450u, 0x7b269499u, &behavior.p);
-    void *partB = Call<70, void *>(object);
-    void *partA = Call<67, void *>(object);
-    uint32_t built = Call<21>(object, mFramework.Get(), partA, partB);
-    uint32_t id = Call<28>(object);
-    Call<3>(behavior.p, id, built);
-    Call<19>(object, behavior.p);
-    Call<23>(object, 0u);
-    if (Call<10>(Call<67, void *>(object)) == 1) LinkToContainer(object);
+    GZCOM()->GetClassObject(0x1b269450u, 0x7b269499u, &behavior.p);
+    // The behaviour's Init (cITSBehavior slot 3): the object's GUID, its extra object, the folder's framework, then the source
+    // and the object file references as the tree sources. Read in the original's order: the framework, 70, 67, 21, 28.
+    auto *made = static_cast<cITSBehavior *>(behavior.p);
+    cTSBehaviorSource *framework = Source(mFramework.Get());
+    cTSBehaviorSource *fileRef = Source(selector->GetFileRef());
+    cTSBehaviorSource *sourceRef = Source(selector->GetSourceFileRef());
+    cIGZUnknown *extra = selector->GetExtra();
+    int32_t guid = selector->GetGUID();
+    made->Init(guid, extra, framework, sourceRef, fileRef);
+    selector->SetBehavior(made);
+    selector->SetFunctionTable(nullptr);
+    if (selector->GetSourceFileRef()->GetPackedFileKind() == 1) LinkToContainer(object);
 }
 
 void cTSObjectFolder::ReloadObjectResource(void *object)
 {
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    int16_t instance = Call<45, int16_t>(object);
-    uint32_t group = Call<66>(object);
-    ResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    int16_t instance = static_cast<int16_t>(selector->GetInstanceId());
+    uint32_t group = selector->GetGroup();
+    cGZPersistResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
     LocalRef resource;
-    Call<5>(catalog, &key, kResourceIid, &resource.p, 0u, 0u);
-    if (resource.p) Call<5>(object, resource.p);
+    catalog->GetResource(KeyWords(key), kResourceIid, &resource.p, 0, 0);
+    if (resource.p) selector->SetDefinition(static_cast<ifaces::cITSObjectDefinition *>(resource.p));
 }
 
 // Links an object in a container (data 9 is 2) to the container (data 0xcb's object, whose data 9 is 0x10).
 void cTSObjectFolder::LinkToContainer(void *object)
 {
-    void *data = Call<4, void *>(object);
-    if (!data || Call<3>(data, 9u) != 2) return;
-    void *container = static_cast<cITSObjectFolder *>(this)->FindObject(Call<3>(data, 0xcbu));
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    ifaces::cITSObjectDefinition *data = selector->GetDefinition();
+    if (!data || data->GetField(9) != 2) return;
+    void *container = static_cast<cITSObjectFolder *>(this)->FindObject(static_cast<uint32_t>(data->GetField(0xcb)));
     if (!container) return;
-    void *containerData = Call<4, void *>(container);
-    if (!containerData || Call<3>(containerData, 9u) != 0x10) return;
-    void *containerBehavior = Call<18, void *>(container);
-    void *behavior = Call<18, void *>(object);
-    Call<8>(behavior, Call<11>(containerBehavior, Call<16>(containerBehavior)));
-    uint32_t x = Call<40>(container);
-    uint32_t y = Call<42>(container);
-    Call<41>(object, x);
-    Call<43>(object, y);
+    cITSObjectSelector *containerSelector = As<cITSObjectSelector>(container);
+    ifaces::cITSObjectDefinition *containerData = containerSelector->GetDefinition();
+    if (!containerData || containerData->GetField(9) != 0x10) return;
+    cITSBehavior *containerBehavior = containerSelector->GetBehavior();
+    cITSBehavior *behavior = selector->GetBehavior();
+    // The container's private tree source and group, read in the original's order.
+    cTSBehaviorSource *source = containerBehavior->GetPrivateSource();
+    uint32_t group = containerBehavior->GetPrivateGroup();
+    behavior->SetPrivateSource(group, source);
+    int32_t x = containerSelector->GetTreeCheckA();
+    int32_t y = containerSelector->GetTreeCheckB();
+    selector->SetTreeCheckA(x);
+    selector->SetTreeCheckB(y);
 }
 
 // ---- cITSObjectFolder: start and stop ----
@@ -435,45 +225,44 @@ void cTSObjectFolder::LinkToContainer(void *object)
 // (class 0x5b12bf90) when there is none, sets the game options from the settings and the memory, registers for the messages.
 void cTSObjectFolder::Init()
 {
-    LocalString global(GameAddress<const char>(kGlobalText));
-    uint32_t group = Call<11>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(), &global.s);
-    void *framework = GetDirectorFrameworkObject();
-    Call<3>(framework, 0x0b54e37du, 0xeb54e473u, mFramework.Reset());
-    Call<5>(mFramework.Get(), group, 4u);
-    Call<15>(mFramework.Get(), &global.s);
+    cRZString global(kGlobalText);
+    uint32_t group = nTSWorld::PersistSystem()->GetGroupIdForPath(&global);
+    cIGZCOM *framework = GZCOM();
+    framework->GetClassObject(0x0b54e37du, 0xeb54e473u, mFramework.Reset());
+    As<cITSObjectFileRef>(mFramework.Get())->Open(group, 4);
+    As<cITSObjectFileRef>(mFramework.Get())->SetName(&global);
     {
-        LocalString text;
-        appinit::CommonImplSlot4(0x2bd047c9, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&text.s)), 1, 0, 0xffffffff);
-        Call<58>(GetCachedSingletonC(), &text.s);
+        cRZString text;
+        appinit::GetAppOptionText(0x2bd047c9, &text, 1, 0, 0xffffffff);
+        SimSystem()->LoadBreakpoints(&text);
         static_cast<cITSObjectFolder *>(this)->LoadGlobals();
         if (!mLotObject.Get()) {
-            void *director = GetDirectorFrameworkObject();
-            Call<3>(director, 0x5b12bf90u, 0x5b12bf88u, mLotObject.Reset());
-            uint32_t value = Call<11>(mFramework.Get());
-            Call<68>(mLotObject.Get(), &value, mFramework.Get());
-            Call<77>(mLotObject.Get(), value);
+            cIGZCOM *director = GZCOM();
+            director->GetClassObject(0x5b12bf90u, 0x5b12bf88u, mLotObject.Reset());
+            uint32_t value = As<cITSObjectFileRef>(mFramework.Get())->GetGroup();
+            As<cITSObjectSelector>(mLotObject.Get())->SetSource(&value, static_cast<cITSObjectFileRef *>(mFramework.Get()));
+            As<cITSObjectSelector>(mLotObject.Get())->SetModelGroup(value);
         }
         ScopedRef settings{nullptr};
-        if (void *service = GetServiceObject()) Call<5>(service, 0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
+        if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
         gz::AnyBoolean preload(0);
         {
-            GZServiceString name(GameAddress<const char>(kPreloadSettingText));
-            Call<9>(settings.mObject, &name, static_cast<cIGZAny *>(&preload));
+            GZServiceString name(kPreloadSettingText);
+            Settings(settings.mObject)->GetPropertyValue(&name, static_cast<cIGZAny *>(&preload));
         }
-        appbase::cRZVersion version;
-        version.Construct();
+        alignas(appbase::cRZVersion) uint8_t versionMemory[sizeof(appbase::cRZVersion)];
+        appbase::cRZVersion &version = *reinterpret_cast<appbase::cRZVersion *>(versionMemory)->Construct();
         uint32_t total = 0, available = 0;
         version.GetMemory(&total, &available);
         if (!preload.mValue && total < 0x200) {
-            Call<73>(GetCachedSingletonC(), 0x54544142u, 0u);
+            SimSystem()->QueueResourcesOfType(kTypeTtab, 0);
         } else {
-            Call<73>(GetCachedSingletonC(), 0x54544142u, 0u);
-            Call<73>(GetCachedSingletonC(), 0x42484156u, 0u);
+            SimSystem()->QueueResourcesOfType(kTypeTtab, 0);
+            SimSystem()->QueueResourcesOfType(kTypeBhav, 0);
         }
-        Call<73>(GetCachedSingletonC(), 0x42434f4eu, 0u);
+        SimSystem()->QueueResourcesOfType(kTypeBcon, 0);
         mLoaded = true;
-        reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-            ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))),
+        mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this),
                                   nullptr);
         {
             StandardMessage message;
@@ -486,11 +275,10 @@ void cTSObjectFolder::Init()
 
 void cTSObjectFolder::Shutdown()
 {
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     mRegistered = false;
     ReleaseLotScripts();
-    Call<59>(GetCachedSingletonC());
+    SimSystem()->BehaviorNothing();
     ClearObjects();
     mFramework.Reset();
     mLoaded = false;
@@ -503,11 +291,22 @@ void cTSObjectFolder::ReleaseLotScripts()
     if (mLoaded) mLotScripts.clear();
 }
 
+void cTSObjectFolder::DetachLinks(cITSObjectSelector *selector)
+{
+    selector->SetBehavior(nullptr);
+    selector->SetExtra(nullptr);
+    selector->SetDefinition(nullptr);
+    selector->SetCatalogResource(nullptr);
+    selector->SetFunctionTable(nullptr);
+}
+
 void cTSObjectFolder::DetachObjectFully(void *object)
 {
-    DetachLinks(object);
-    Call<31>(object, 0u);
-    if (static_cast<int32_t>(Call<73>(object)) != -1) DetachLinks(mPortals[Call<73>(object)].Get());
+    DetachLinks(As<cITSObjectSelector>(object));
+    cITSObjectSelector *selector = As<cITSObjectSelector>(object);
+    selector->SetTreeTable(nullptr);
+    if (static_cast<int32_t>(selector->GetPortalIndex()) != -1)
+        DetachLinks(As<cITSObjectSelector>(mPortals[selector->GetPortalIndex()].Get()));
 }
 
 void cTSObjectFolder::ClearObjects()
@@ -515,14 +314,14 @@ void cTSObjectFolder::ClearObjects()
     for (uint32_t i = 0; i < mObjects.size(); ++i) DetachObjectFully(mObjects[i].Get());
     mObjects.clear();
     mObjectsById.clear();
-    for (uint32_t i = 0; i < mPortals.size(); ++i) DetachLinks(mPortals[i].Get());
+    for (uint32_t i = 0; i < mPortals.size(); ++i) DetachLinks(As<cITSObjectSelector>(mPortals[i].Get()));
     mPortals.clear();
-    DetachLinks(mLotObject.Get());
+    DetachLinks(As<cITSObjectSelector>(mLotObject.Get()));
     mLotObject.Reset();
     mGlobals = nullptr;
     mGlobalIds = nullptr;
     for (auto &entry : mGroupObjects) {
-        for (uint32_t i = 0; i < entry.second.size(); ++i) DetachLinks(entry.second[i].Get());
+        for (uint32_t i = 0; i < entry.second.size(); ++i) DetachLinks(As<cITSObjectSelector>(entry.second[i].Get()));
         entry.second.clear();
     }
     mGroupObjects.clear();
@@ -535,7 +334,8 @@ uint32_t cTSObjectFolder::GetSelectedGlobalValue()
 {
     if (!mLoaded) return 0;
     for (auto &object : *mGlobals)
-        if (Call<38, uint8_t>(object.Get())) return Call<15>(Call<18, void *>(object.Get()));
+        if (As<cITSObjectSelector>(object.Get())->IsPortalType())
+            return std::bit_cast<uint32_t>(As<cITSObjectSelector>(object.Get())->GetBehavior()->GetSemiGlobalSource()); // answered as a word
     return 0;
 }
 
@@ -573,10 +373,10 @@ void *cTSObjectFolder::FindObjectByObjectId(int32_t id)
 {
     if (!mLoaded) return nullptr;
     for (uint32_t i = 0; i < mObjects.size(); ++i)
-        if (Call<18>(mObjects[i].Get()) == static_cast<uint32_t>(id)) return mObjects[i].Get();
+        if (reinterpret_cast<uintptr_t>(As<cITSObjectSelector>(mObjects[i].Get())->GetBehavior()) == static_cast<uint32_t>(id)) return mObjects[i].Get();
     if (!mGlobals) return nullptr;
     for (uint32_t i = 0; i < mGlobals->size(); ++i)
-        if (Call<18>((*mGlobals)[i].Get()) == static_cast<uint32_t>(id)) return (*mGlobals)[i].Get();
+        if (reinterpret_cast<uintptr_t>(As<cITSObjectSelector>((*mGlobals)[i].Get())->GetBehavior()) == static_cast<uint32_t>(id)) return (*mGlobals)[i].Get();
     return nullptr;
 }
 
@@ -585,12 +385,12 @@ void *cTSObjectFolder::FindObjectByName(const char *name)
     if (!mLoaded) return nullptr;
     for (uint32_t i = 0; i < mObjects.size(); ++i) {
         void *object = mObjects[i].Get();
-        if (_stricmp(Call<8, const char *>(object), name) == 0) return object;
+        if (_stricmp(As<cITSObjectSelector>(object)->GetNameText(), name) == 0) return object;
     }
     if (!mGlobals) return nullptr;
     for (uint32_t i = 0; i < mGlobals->size(); ++i) {
         void *object = (*mGlobals)[i].Get();
-        if (_stricmp(Call<8, const char *>(object), name) == 0) return object;
+        if (_stricmp(As<cITSObjectSelector>(object)->GetNameText(), name) == 0) return object;
     }
     return nullptr;
 }
@@ -613,23 +413,23 @@ void *cTSObjectFolder::GetPortalAt(uint32_t index)
     return mPortals[index].Get();
 }
 
-// The object contained in `object` (one that answers its slot 11) whose data matches: data 10 the container's group, 0xb the
+// The object contained in `object` (a multi-tile one) whose data matches: data 10 the container's group, 0xb the
 // container's tile at (x, y), 0x38 `slot`.
 void *cTSObjectFolder::FindContainedAt(void *object, int32_t x, int32_t y, int32_t slot)
 {
     if (!mLoaded || x < 0 || y < 0) return nullptr;
-    void *data = Call<4, void *>(object);
-    if (Call<8, uint8_t>(data)) return nullptr;
-    uint16_t group = Call<3, uint16_t>(data, 10u);
-    uint16_t tile = Call<11, uint16_t>(data, x, y);
+    ifaces::cITSObjectDefinition *data = As<cITSObjectSelector>(object)->GetDefinition();
+    if (data->IsSingleTile()) return nullptr;
+    uint16_t group = static_cast<uint16_t>(data->GetField(10));
+    uint16_t tile = static_cast<uint16_t>(data->MakeMultiTileSubIndex(x, y));
     cITSObjectFolder *face = this;
     for (int32_t i = 0; i < face->GetAllObjectCount(); ++i) {
         void *other = face->GetObjectAt(static_cast<int16_t>(i));
-        if (!Call<11, uint8_t>(other, object)) continue;
-        void *otherData = Call<4, void *>(other);
-        if (static_cast<int32_t>(Call<3>(otherData, 10u)) != static_cast<int16_t>(group)) continue;
-        if (static_cast<int32_t>(Call<3>(otherData, 0xbu)) != static_cast<int16_t>(tile)) continue;
-        if (static_cast<int32_t>(Call<3>(otherData, 0x38u)) == slot) return other;
+        if (!As<cITSObjectSelector>(other)->IsSameGroup(As<cITSObjectSelector>(object))) continue;
+        ifaces::cITSObjectDefinition *otherData = As<cITSObjectSelector>(other)->GetDefinition();
+        if (otherData->GetField(10) != static_cast<int16_t>(group)) continue;
+        if (otherData->GetField(0xb) != static_cast<int16_t>(tile)) continue;
+        if (otherData->GetField(0x38) == slot) return other;
     }
     return nullptr;
 }
@@ -638,16 +438,16 @@ void *cTSObjectFolder::FindContainedAt(void *object, int32_t x, int32_t y, int32
 void *cTSObjectFolder::FindLeadContained(void *object)
 {
     if (!mLoaded) return nullptr;
-    void *data = Call<4, void *>(object);
-    if (Call<8, uint8_t>(data)) return nullptr;
-    uint16_t group = Call<3, uint16_t>(data, 10u);
+    ifaces::cITSObjectDefinition *data = As<cITSObjectSelector>(object)->GetDefinition();
+    if (data->IsSingleTile()) return nullptr;
+    uint16_t group = static_cast<uint16_t>(data->GetField(10));
     cITSObjectFolder *face = this;
     for (int32_t i = 0; i < face->GetAllObjectCount(); ++i) {
         void *other = face->GetObjectAt(static_cast<int16_t>(i));
-        if (!Call<11, uint8_t>(other, object)) continue;
-        void *otherData = Call<4, void *>(other);
-        if (static_cast<int32_t>(Call<3>(otherData, 10u)) != static_cast<int16_t>(group)) continue;
-        if (Call<3>(otherData, 0x3fu) != 0) return other;
+        if (!As<cITSObjectSelector>(other)->IsSameGroup(As<cITSObjectSelector>(object))) continue;
+        ifaces::cITSObjectDefinition *otherData = As<cITSObjectSelector>(other)->GetDefinition();
+        if (otherData->GetField(10) != static_cast<int16_t>(group)) continue;
+        if (otherData->GetField(0x3f) != 0) return other;
     }
     return face->FindContainedAt(object, 0, 0, 0);
 }
@@ -655,18 +455,19 @@ void *cTSObjectFolder::FindLeadContained(void *object)
 void *cTSObjectFolder::FindFirstMultitileMember(void *object)
 {
     if (!mLoaded) return nullptr;
-    void *data = Call<4, void *>(object);
-    if (Call<8, uint8_t>(data)) return object;
-    uint16_t group = Call<3, uint16_t>(data, 10u);
+    ifaces::cITSObjectDefinition *data = As<cITSObjectSelector>(object)->GetDefinition();
+    if (data->IsSingleTile()) return object;
+    uint16_t group = static_cast<uint16_t>(data->GetField(10));
     cITSObjectFolder *face = this;
     for (int32_t i = 0; i < face->GetAllObjectCount(); ++i) {
         void *other = face->GetObjectAt(i);
-        if (!Call<11, uint8_t>(other, object)) continue;
-        void *otherData = Call<4, void *>(other);
-        Call<9>(otherData);
-        Call<3>(otherData, 10u);
-        if (static_cast<int32_t>(Call<3>(otherData, 10u)) != static_cast<int16_t>(group)) continue;
-        if (Call<9, uint8_t>(otherData)) return other;
+        if (!As<cITSObjectSelector>(other)->IsSameGroup(As<cITSObjectSelector>(object))) continue;
+        ifaces::cITSObjectDefinition *otherData = As<cITSObjectSelector>(other)->GetDefinition();
+        // The original asks these twice and discards the first answers.
+        otherData->IsMultiTileLead();
+        otherData->GetField(10);
+        if (otherData->GetField(10) != static_cast<int16_t>(group)) continue;
+        if (otherData->IsMultiTileLead()) return other;
     }
     return nullptr;
 }
@@ -674,16 +475,16 @@ void *cTSObjectFolder::FindFirstMultitileMember(void *object)
 void *cTSObjectFolder::FindNthMultitileMember(void *object, int32_t n)
 {
     if (!mLoaded) return nullptr;
-    void *data = Call<4, void *>(object);
-    if (Call<8, uint8_t>(data)) return nullptr;
-    uint16_t group = Call<3, uint16_t>(data, 10u);
+    ifaces::cITSObjectDefinition *data = As<cITSObjectSelector>(object)->GetDefinition();
+    if (data->IsSingleTile()) return nullptr;
+    uint16_t group = static_cast<uint16_t>(data->GetField(10));
     cITSObjectFolder *face = this;
     for (int32_t i = 0; i < face->GetAllObjectCount(); ++i) {
         void *other = face->GetObjectAt(static_cast<int16_t>(i));
-        if (!Call<11, uint8_t>(other, object)) continue;
-        void *otherData = Call<4, void *>(other);
-        if (static_cast<int32_t>(Call<3>(otherData, 10u)) != static_cast<int16_t>(group)) continue;
-        if (Call<9, uint8_t>(otherData)) continue;
+        if (!As<cITSObjectSelector>(other)->IsSameGroup(As<cITSObjectSelector>(object))) continue;
+        ifaces::cITSObjectDefinition *otherData = As<cITSObjectSelector>(other)->GetDefinition();
+        if (otherData->GetField(10) != static_cast<int16_t>(group)) continue;
+        if (otherData->IsMultiTileLead()) continue;
         if (n == 0) return other;
         --n;
     }
@@ -697,58 +498,49 @@ void *cTSObjectFolder::FindNthMultitileMember(void *object, int32_t n)
 void cTSObjectFolder::LoadGlobals()
 {
     if (!mCachedResources.empty()) {
-        void *persist = Call<3, void *>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
-        for (const FolderRef &resource : mCachedResources)
-            if (resource.Get()) Call<30>(persist, resource.Get());
+        cIGZPersistResourceManager *resources = ResourceManager(nTSWorld::PersistSystem());
+        for (const FolderRef &segment : mCachedResources)
+            if (segment.Get()) resources->RemoveSegment(Segment(segment.Get()));
         mCachedResources.clear();
     }
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    void *persist = Call<3, void *>(catalog);
-    NameMap namesByGroup;  // the GLOB record's group -> neighbourhood name
-    NameMap namesByNameId; // the name's group id -> neighbourhood name
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    cIGZPersistResourceManager *resources = ResourceManager(catalog);
+    FolderNameMap namesByGroup;  // the GLOB record's group -> neighbourhood name
+    FolderNameMap namesByNameId; // the name's group id -> neighbourhood name
     {
-        KeyVector globs;
-        Call<19>(persist, &globs, kTypeGlob);
-        LocalString name;
-        for (const ResourceKey &key : globs) {
+        cIGZPersistResourceKeyList globs;
+        resources->GetResourceKeyListOfType(&globs, kTypeGlob);
+        cRZString name;
+        for (const cGZPersistResourceKey &key : globs) {
             uint32_t group = key.group;
-            using ReadName = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, cRZString *);
-            if (!OriginalFunction<ReadName, 0x4d8850>()(static_cast<cITSBehaviorFinder *>(this), group, key.instance, &name.s))
-                continue;
-            uint32_t nameId = Call<11>(catalog, &name.s);
+            if (!ReadGlobalName(group, key.instance, &name)) continue;
+            uint32_t nameId = catalog->GetGroupIdForPath(&name);
             FolderName &byId = namesByNameId[nameId];
-            if (&byId.s.mString != &name.s.mString) byId.s.mString.assign(name.s.mString.data(), name.s.mString.size());
+            if (&byId.s.mString != &name.mString) byId.s.mString.assign(name.mString.data(), name.mString.size());
             FolderName &byGroup = namesByGroup[group];
-            if (&byGroup.s.mString != &name.s.mString) byGroup.s.mString.swap(name.s.mString);
+            if (&byGroup.s.mString != &name.mString) byGroup.s.mString.swap(name.mString);
         }
     }
-    KeyVector objects;
-    uint32_t count = Call<19>(persist, &objects, kTypeObjd);
-    uint32_t skipEvery = OriginalFunction<uint32_t(__cdecl *)(), 0x4d3980>()();
+    cIGZPersistResourceKeyList objects;
+    uint32_t count = resources->GetResourceKeyListOfType(&objects, kTypeObjd);
+    // The original also asks SkipInterval (0x4d3980) for a stride and skips every stride-th object; it answers 0 on every
+    // path, so no object is ever skipped and the stride loop is left out.
     bool any = false;
-    uint32_t counter = 0;
     ScopedRef settings{nullptr};
-    if (void *service = GetServiceObject()) Call<5>(service, 0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
+    if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
     gz::AnyBoolean disableCustom(0);
     {
-        GZServiceString name(GameAddress<const char>(kCustomSettingText));
-        Call<9>(settings.mObject, &name, static_cast<cIGZAny *>(&disableCustom));
+        GZServiceString name(kCustomSettingText);
+        Settings(settings.mObject)->GetPropertyValue(&name, static_cast<cIGZAny *>(&disableCustom));
     }
-    using LoadCustom = void(__thiscall *)(void *, uint32_t, NameMap *);
-    OriginalFunction<LoadCustom, 0x4cfc20>()(static_cast<cITSBehaviorFinder *>(this), disableCustom.mValue, &namesByNameId);
+    LoadCustom(disableCustom.mValue != 0, &namesByNameId);
     for (uint32_t i = 0; static_cast<int32_t>(count) > 0 && i < count; ++i) {
         uint32_t group = objects.data()[i].group;
         auto it = namesByGroup.find(group);
         const char *name = it != namesByGroup.end() ? it->second.s.Data() : nullptr;
-        if (skipEvery) {
-            if (++counter == skipEvery) {
-                counter = 0;
-                continue;
-            }
-        }
-        any |= LoadObject(this, objects.data()[i].group, static_cast<uint16_t>(objects.data()[i].instance), nullptr, 1, name);
+        any |= LoadObject(objects.data()[i].group, static_cast<uint16_t>(objects.data()[i].instance), nullptr, true, name);
     }
-    any |= OriginalFunction<uint32_t(__thiscall *)(void *), 0x4d5d00>()(static_cast<cITSBehaviorFinder *>(this)) != 0;
+    any |= ImportPackages() != 0;
     if (any) {
         StandardMessage message;
         message.Post(kMsgObjectsChanged);
@@ -759,12 +551,12 @@ void cTSObjectFolder::LoadGlobals()
 // Loads the OBJD records of one group (the catalogue's slot 36); the loaded objects join `loaded` when it is given.
 bool cTSObjectFolder::LoadGroupObjects(uint32_t group, FolderObjectSet *loaded, bool notify)
 {
-    KeyVector keys;
-    uint32_t count = Call<36>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(), &keys, group, kTypeObjd);
+    cIGZPersistResourceKeyList keys;
+    uint32_t count = nTSWorld::PersistSystem()->ListKeys(&keys, group, kTypeObjd);
     bool any = false;
     for (uint32_t i = 0; i < count; ++i) {
         LocalRef object;
-        any |= LoadObject(this, keys.data()[i].group, static_cast<uint16_t>(keys.data()[i].instance), &object.p, 0, nullptr);
+        any |= LoadObject(keys.data()[i].group, static_cast<uint16_t>(keys.data()[i].instance), &object.p, false, nullptr);
         if (object.p && loaded) loaded->insert(object.p);
     }
     if (any && notify) {
@@ -779,23 +571,15 @@ bool cTSObjectFolder::LoadPackageObjects(void *package, FolderObjectSet *loaded)
 {
     if (!package) return false;
     bool any = false;
-    KeyVector keys;
-    void *filter = ::operator new(0xc);
-    if (filter) {
-        auto *words = static_cast<uint32_t *>(filter);
-        words[1] = 0;
-        words[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(kTypeFilterVTable)));
-        words[2] = kTypeObjd;
-        AddRefObject(filter);
-    }
-    LocalRef filterRef(filter);
-    Call<19>(package, &keys, filter);
+    cIGZPersistResourceKeyList keys;
+    cRZAutoRefCount<cGZPersistResourceKeyFilterByType> filter(new cGZPersistResourceKeyFilterByType(kTypeObjd));
+    Segment(package)->GetResourceKeyList(&keys, filter.Get());
     int32_t count = static_cast<int32_t>(keys.size());
     if (count > 0) {
         for (int32_t i = 0; i < count; ++i) {
             LocalRef object;
             bool loadedOne =
-                LoadObject(this, keys.data()[i].group, static_cast<uint16_t>(keys.data()[i].instance), &object.p, 0, nullptr);
+                LoadObject(keys.data()[i].group, static_cast<uint16_t>(keys.data()[i].instance), &object.p, false, nullptr);
             if (loadedOne && object.p) {
                 any = true;
                 if (loaded) loaded->insert(object.p);
@@ -813,14 +597,14 @@ bool cTSObjectFolder::LoadPackageObjects(void *package, FolderObjectSet *loaded)
 bool cTSObjectFolder::RemoveObject(void *object)
 {
     if (!mLoaded && !mImporting && !mLoadingGlobals) return false;
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
     FolderRef held;
     uint32_t id;
     auto it = mObjects.begin();
     for (; it != mObjects.end(); ++it)
         if (it->Get() == object) break;
     if (it != mObjects.end()) {
-        id = Call<28>(object);
+        id = As<cITSObjectSelector>(object)->GetGUID();
         held = *it;
         mObjects.erase(it);
     } else {
@@ -829,7 +613,7 @@ bool cTSObjectFolder::RemoveObject(void *object)
             if (global == mGlobals->end()) return false;
             if (global->Get() == object) break;
         }
-        id = Call<28>(object);
+        id = As<cITSObjectSelector>(object)->GetGUID();
         held = *global;
         mGlobals->erase(global);
     }
@@ -844,10 +628,8 @@ bool cTSObjectFolder::RemoveObject(void *object)
         message.Post(kMsgObjectRemoved, id);
         message.Post(kMsgObjectsChanged, 0);
     }
-    void *resource = Call<75, void *>(object);
-    void *persist = Call<3, void *>(catalog);
-    uint8_t keyBuffer[16];
-    Call<10>(persist, Call<3>(resource, keyBuffer));
+    cIGZPersistResource *resource = As<cITSObjectSelector>(object)->GetPersistResource();
+    ResourceManager(catalog)->ForgetResource(resource->GetKey());
     DetachObjectFully(held.Get());
     return true;
 }
@@ -858,35 +640,35 @@ void cTSObjectFolder::UnloadObjectResources(void *object)
     if (!object) return;
     StandardMessage message;
     message.Post(kMsgResourcesUnloaded, 0);
-    Call<59>(GetCachedSingletonC());
+    SimSystem()->BehaviorNothing();
     if (mFramework.Get()) {
-        if (mLotObject.Get() && Call<18, void *>(mLotObject.Get())) Call<28>(Call<18, void *>(mLotObject.Get()));
-        Call<8>(mFramework.Get(), 1u);
+        if (mLotObject.Get() && As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()) As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()->Nothing28();
+        As<cITSObjectFileRef>(mFramework.Get())->Close(1);
     }
-    if (void *behavior = Call<18, void *>(object)) {
-        Call<28>(behavior);
-        if (void *part = Call<67, void *>(object)) Call<8>(part, 1u);
-        if (void *part = Call<70, void *>(object)) Call<8>(part, 1u);
+    if (cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior()) {
+        behavior->Nothing28();
+        if (auto *part = As<cITSObjectSelector>(object)->GetSourceFileRef()) part->Close(1);
+        if (auto *part = As<cITSObjectSelector>(object)->GetFileRef()) part->Close(1);
     }
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    Call<39>(catalog);
-    Call<32>(Call<3, void *>(catalog));
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    catalog->AgeCaches();
+    ResourceManager(catalog)->FlushSegments();
 }
 
 void cTSObjectFolder::ReloadObjectResources(void *object)
 {
     if (!object) return;
-    LocalString text;
-    appinit::CommonImplSlot4(0x2bd047c9, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&text.s)), 1, 0, 0xffffffff);
-    Call<58>(GetCachedSingletonC(), &text.s);
+    cRZString text;
+    appinit::GetAppOptionText(0x2bd047c9, &text, 1, 0, 0xffffffff);
+    SimSystem()->LoadBreakpoints(&text);
     if (mFramework.Get()) {
-        Call<7>(mFramework.Get());
-        if (mLotObject.Get() && Call<18, void *>(mLotObject.Get())) Call<5>(Call<18, void *>(mLotObject.Get()));
+        As<cITSObjectFileRef>(mFramework.Get())->Reopen();
+        if (mLotObject.Get() && As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()) As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()->ApplyAllBreakpoints();
     }
-    Call<74>(object);
-    if (void *part = Call<67, void *>(object)) Call<7>(part);
-    if (void *part = Call<70, void *>(object)) Call<7>(part);
-    if (void *behavior = Call<18, void *>(object)) Call<5>(behavior);
+    As<cITSObjectSelector>(object)->Unload();
+    if (auto *part = As<cITSObjectSelector>(object)->GetSourceFileRef()) part->Reopen();
+    if (auto *part = As<cITSObjectSelector>(object)->GetFileRef()) part->Reopen();
+    if (cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior()) behavior->ApplyAllBreakpoints();
     ReloadObjectResource(object);
     StandardMessage message;
     message.Post(kMsgResourcesReloaded, 0);
@@ -897,51 +679,51 @@ void cTSObjectFolder::UnloadAllResources()
     if (!mLoaded) return;
     StandardMessage message;
     message.Post(kMsgResourcesUnloaded, 0);
-    Call<59>(GetCachedSingletonC());
+    SimSystem()->BehaviorNothing();
     if (mFramework.Get()) {
-        if (mLotObject.Get() && Call<18, void *>(mLotObject.Get())) Call<28>(Call<18, void *>(mLotObject.Get()));
-        Call<8>(mFramework.Get(), 1u);
+        if (mLotObject.Get() && As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()) As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()->Nothing28();
+        As<cITSObjectFileRef>(mFramework.Get())->Close(1);
     }
     for (auto &entry : mObjects) {
-        if (void *behavior = Call<18, void *>(entry.Get())) Call<28>(behavior);
-        if (void *part = Call<67, void *>(entry.Get())) Call<8>(part, 1u);
-        if (void *part = Call<70, void *>(entry.Get())) Call<8>(part, 1u);
+        if (cITSBehavior *behavior = As<cITSObjectSelector>(entry.Get())->GetBehavior()) behavior->Nothing28();
+        if (auto *part = As<cITSObjectSelector>(entry.Get())->GetSourceFileRef()) part->Close(1);
+        if (auto *part = As<cITSObjectSelector>(entry.Get())->GetFileRef()) part->Close(1);
     }
     for (auto &entry : mPortals) {
-        if (void *behavior = Call<18, void *>(entry.Get())) Call<28>(behavior);
-        if (void *part = Call<67, void *>(entry.Get())) Call<8>(part, 1u);
+        if (cITSBehavior *behavior = As<cITSObjectSelector>(entry.Get())->GetBehavior()) behavior->Nothing28();
+        if (auto *part = As<cITSObjectSelector>(entry.Get())->GetSourceFileRef()) part->Close(1);
     }
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    Call<39>(catalog);
-    Call<32>(Call<3, void *>(catalog));
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    catalog->AgeCaches();
+    ResourceManager(catalog)->FlushSegments();
 }
 
 void cTSObjectFolder::ReloadAllResources()
 {
     if (!mLoaded) return;
-    Call<43>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(), 0xfu);
-    LocalString text;
-    appinit::CommonImplSlot4(0x2bd047c9, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&text.s)), 1, 0, 0xffffffff);
-    Call<58>(GetCachedSingletonC(), &text.s);
+    nTSWorld::PersistSystem()->OpenContentPaths(0xf);
+    cRZString text;
+    appinit::GetAppOptionText(0x2bd047c9, &text, 1, 0, 0xffffffff);
+    SimSystem()->LoadBreakpoints(&text);
     if (mFramework.Get()) {
-        Call<7>(mFramework.Get());
-        if (mLotObject.Get() && Call<18, void *>(mLotObject.Get())) Call<5>(Call<18, void *>(mLotObject.Get()));
+        As<cITSObjectFileRef>(mFramework.Get())->Reopen();
+        if (mLotObject.Get() && As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()) As<cITSObjectSelector>(mLotObject.Get())->GetBehavior()->ApplyAllBreakpoints();
     }
     for (auto &entry : mObjects) {
         void *object = entry.Get();
         if (!object) continue;
-        Call<74>(object);
-        if (void *part = Call<67, void *>(object)) Call<7>(part);
-        if (void *part = Call<70, void *>(object)) Call<7>(part);
-        if (void *behavior = Call<18, void *>(object)) Call<5>(behavior);
+        As<cITSObjectSelector>(object)->Unload();
+        if (auto *part = As<cITSObjectSelector>(object)->GetSourceFileRef()) part->Reopen();
+        if (auto *part = As<cITSObjectSelector>(object)->GetFileRef()) part->Reopen();
+        if (cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior()) behavior->ApplyAllBreakpoints();
         ReloadObjectResource(object);
     }
     for (auto &entry : mPortals) {
         void *object = entry.Get();
         if (!object) continue;
-        Call<74>(object);
-        if (void *part = Call<67, void *>(object)) Call<7>(part);
-        if (void *behavior = Call<18, void *>(object)) Call<5>(behavior);
+        As<cITSObjectSelector>(object)->Unload();
+        if (auto *part = As<cITSObjectSelector>(object)->GetSourceFileRef()) part->Reopen();
+        if (cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior()) behavior->ApplyAllBreakpoints();
     }
     StandardMessage message;
     message.Post(kMsgResourcesReloaded, 0);
@@ -950,26 +732,26 @@ void cTSObjectFolder::ReloadAllResources()
 // ---- cITSObjectFolder: the save table ----
 
 // Reads the lot's save table: the objects' save indices cleared, the lot scripts dropped, the package's GUID translation read
-// (0xc0b669), the table read (catalogue slot 73), then the save index rebuilt from the objects' indices.
+// in, the table read (catalogue slot 73), then the save index rebuilt from the objects' indices.
 void cTSObjectFolder::ReadSaveTable(void *package)
 {
     if (!mLoaded) return;
-    for (auto &entry : mObjects) Call<58>(entry.Get(), 0u);
-    for (auto &entry : *mGlobals) Call<58>(entry.Get(), 0u);
+    for (auto &entry : mObjects) As<cITSObjectSelector>(entry.Get())->SetSaveIndex(0u);
+    for (auto &entry : *mGlobals) As<cITSObjectSelector>(entry.Get())->SetSaveIndex(0u);
     ReleaseLotScripts();
     LocalRef translation(NewGuidTranslation());
-    OriginalFunction<void(__thiscall *)(void *, void *), 0xc0b669>()(translation.p, package);
+    static_cast<GUIDTranslation *>(translation.p)->ReadFrom(static_cast<cITSObjectFileRef *>(package));
     {
         ObjectSaveTypeTable table(this, &mLotScripts, static_cast<GUIDTranslation *>(translation.p));
-        Call<73>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(), &table, package, 0u, 0u);
+        nTSWorld::PersistSystem()->ReadResourceFromSegment(&table, package, 0, 0);
         mSaveIndex.clear();
         mSaveIndex.push_back(0);
         auto record = [this](void *object) {
-            int16_t index = static_cast<int16_t>(Call<57, uint16_t>(object));
+            int16_t index = static_cast<int16_t>(As<cITSObjectSelector>(object)->GetSaveIndex());
             if (index <= 0) return;
             while (static_cast<uint32_t>(index) >= mSaveIndex.size()) mSaveIndex.push_back(0);
             uint32_t *slot = &mSaveIndex[index];
-            *slot = Call<28>(object);
+            *slot = As<cITSObjectSelector>(object)->GetGUID();
         };
         for (auto &entry : mObjects) record(entry.Get());
         for (auto &entry : *mGlobals) record(entry.Get());
@@ -984,33 +766,33 @@ void cTSObjectFolder::WriteSaveTable(void *package)
     uint32_t next = 1;
     mSaveIndex.push_back(0);
     auto number = [this, &next](void *object) {
-        if (Call<63, uint8_t>(object)) {
-            Call<58>(object, next);
+        if (As<cITSObjectSelector>(object)->IsLoaded()) {
+            As<cITSObjectSelector>(object)->SetSaveIndex(static_cast<uint16_t>(next));
             ++next;
-            mSaveIndex.push_back(Call<28>(object));
+            mSaveIndex.push_back(As<cITSObjectSelector>(object)->GetGUID());
         } else {
-            Call<58>(object, 0u);
+            As<cITSObjectSelector>(object)->SetSaveIndex(0u);
         }
     };
     for (auto &entry : mObjects) number(entry.Get());
     for (auto &entry : *mGlobals) number(entry.Get());
     LocalRef translation(NewGuidTranslation());
     ObjectSaveTypeTable table(this, &mLotScripts, static_cast<GUIDTranslation *>(translation.p));
-    Call<72>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(), &table, package, 0u);
+    nTSWorld::PersistSystem()->WriteResourceToFileRef(&table, package, 0);
 }
 
 void cTSObjectFolder::ClearSaveIndices()
 {
     mSaveIndex.clear();
-    for (auto &entry : mObjects) Call<58>(entry.Get(), 0u);
-    for (auto &entry : *mGlobals) Call<58>(entry.Get(), 0u);
+    for (auto &entry : mObjects) As<cITSObjectSelector>(entry.Get())->SetSaveIndex(0u);
+    for (auto &entry : *mGlobals) As<cITSObjectSelector>(entry.Get())->SetSaveIndex(0u);
 }
 
 bool cTSObjectFolder::AnyLotScriptBusy()
 {
     if (!mLoaded) return false;
     for (auto &script : mLotScripts)
-        if (Call<6>(script.Get()) != 2) return true;
+        if (As<ifaces::cITSMissingObject>(script.Get())->GetObjectType() != 2) return true;
     return false;
 }
 
@@ -1018,7 +800,7 @@ void *cTSObjectFolder::FindLotScript(int32_t id)
 {
     if (!mLoaded) return nullptr;
     for (auto &script : mLotScripts)
-        if (script.Get() && static_cast<int32_t>(Call<7, int16_t>(script.Get())) == id) return script.Get();
+        if (script.Get() && As<ifaces::cITSMissingObject>(script.Get())->GetSaveIndex() == id) return script.Get();
     return nullptr;
 }
 
@@ -1064,131 +846,134 @@ bool cTSObjectFolder::ImportLotObjects(uint32_t riid, void **out, uint32_t packa
                                        cIGZString *name, cIGZString *displayName, bool touchPackage, bool keepContainer,
                                        uint32_t owner)
 {
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    uint32_t directoryLength = Call<7>(directory); // Strlen first, then the text (slot 6)
-    LocalString path(Call<6, const char *>(directory), directoryLength);
-    cRZFileName::NormaliseSeparators(&path.s, '\\');
-    Call<11>(catalog, name);
-    uint32_t group = Call<66>(lotObject);
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    uint32_t directoryLength = directory->Strlen(); // the length first, then the text
+    cRZString path(directory->Data(), directoryLength);
+    cRZFileName::NormaliseSeparators(&path, '\\');
+    catalog->GetGroupIdForPath(name);
+    uint32_t group = As<cITSObjectSelector>(lotObject)->GetGroup();
     uint32_t treeOwner = owner;
     if (!owner) {
         DefaultOwner(&owner);
         treeOwner = owner;
     }
-    folders::EnsureDirectory(&path.s); // 0x1c5031, ours (lane LY)
+    folders::EnsureDirectory(&path); // 0x1c5031, ours (lane LY)
     ServiceRefVector sources{};
     struct Freed {
         ServiceRefVector &v;
         ~Freed() { v.ReleaseAndFree(); }
     } freed{sources};
-    Call<48>(catalog, group, &sources);
+    catalog->GetSegmentsForGroup(group, &sources);
     uint32_t copyNumber = 0;
     void **end = sources.mLast;
     for (void **source = sources.mFirst; source != end; ++source) {
         void *sourcePackage = *source;
         LocalRef script;
-        if (Call<0, uint8_t>(sourcePackage, 0x856c8cf7u, &script.p)) continue;
-        LocalString suffix;
-        LocalString fileName;
-        Call<11>(sourcePackage, &fileName.s);
-        cRZFileName parts;
-        parts.Construct(&fileName.s);
-        struct PartsGone {
-            cRZFileName &f;
-            ~PartsGone() { f.Destruct(); }
-        } partsGone{parts};
-        int32_t at = static_cast<int32_t>(Call<28>(NamePart(parts), GameAddress<const char>(kSuffixSeparatorText), 0u, 1u));
+        if (static_cast<cIGZUnknown *>(sourcePackage)->QueryInterface(cIGZPersistDBSegmentDirectoryFiles::kIid, &script.p)) continue;
+        cRZString suffix;
+        cRZString fileName;
+        Segment(sourcePackage)->GetPath(fileName);
+        cRZFileName parts(fileName);
+        int32_t at = NamePart(parts)->Find(kSuffixSeparatorText, 0, true);
         if (at != -1) {
             alignas(cRZString) uint8_t tail[sizeof(cRZString)];
             cRZString *rest = Sub(*NamePart(parts)).Mid(reinterpret_cast<cRZString *>(tail), static_cast<uint32_t>(at), 0xffffffffu);
-            if (&suffix.s.mString != &rest->mString) suffix.s.mString.assign(rest->mString.data(), rest->mString.size());
+            if (&suffix.mString != &rest->mString) suffix.mString.assign(rest->mString.data(), rest->mString.size());
             rest->Destruct();
         } else if (copyNumber) {
-            suffix.s.Sprintf(GameAddress<const char>(kCopyNumberFormat), copyNumber);
+            suffix.Sprintf(kCopyNumberFormat, copyNumber);
             ++copyNumber;
         } else {
             copyNumber = 1;
         }
         LocalRef package;
-        uint32_t nameLength = Call<7>(name);
-        LocalString packageName(Call<6, const char *>(name), nameLength);
-        packageName.s.mString.append(suffix.s.mString.data(), suffix.s.mString.size());
+        uint32_t nameLength = name->Strlen();
+        cRZString packageName(name->Data(), nameLength);
+        packageName.mString.append(suffix.mString.data(), suffix.mString.size());
         package.Reset();
-        if (!Call<22, uint8_t>(catalog, kPackageType, &package.p, packageArg, &path.s, &packageName.s, 1u, 1u)) return false;
+        // The generated view of the catalogue spells out OpenSegment's out-parameter; the answer is its low byte.
+        if (!static_cast<uint8_t>(As<ifaces::cITSPersistSystem>(catalog)->OpenSegment(kPackageType, &package.p, packageArg,
+                                                                                      &path, &packageName, 1, 1)))
+            return false;
+        auto *packageDb = static_cast<cITSPersistDBSegment *>(package.p);
         if (touchPackage) {
             LocalRef edit;
-            if (Call<0, uint8_t>(package.p, 0x8ceec300u, &edit.p)) {
-                Call<4>(edit.p);
-                Call<9>(edit.p, 1u);
+            if (packageDb->QueryInterface(cITSPersistDBSegmentWithRollback::kIid, &edit.p)) {
+                auto *rollback = static_cast<cITSPersistDBSegmentWithRollback *>(edit.p);
+                rollback->BeginRollback();
+                rollback->SetDeleteIfEmptyOnRollback(true);
             }
         }
-        KeyVector keys;
-        Call<19>(sourcePackage, &keys, 0u);
+        cIGZPersistResourceKeyList keys;
+        Segment(sourcePackage)->GetResourceKeyList(&keys, nullptr);
         LocalRef sourceDb;
-        Call<0>(sourcePackage, kPackageType, &sourceDb.p);
+        static_cast<cIGZUnknown *>(sourcePackage)->QueryInterface(kPackageType, &sourceDb.p);
         LocalRef record;
         int32_t count = static_cast<int32_t>(keys.size());
         for (int32_t i = 0; i < count; ++i) {
-            ResourceKey *key = &keys.data()[i];
+            cGZPersistResourceKey *key = &keys.data()[i];
             if (key->group != group || key->type == kTypeFern) continue;
-            ResourceKey target{};
-            ResourceKey renamed = *key;
+            cGZPersistResourceKey target{};
+            cGZPersistResourceKey renamed = *key;
             renamed.group = 0xffffffff;
-            Call<11>(package.p, &renamed, &target);
+            packageDb->MapKeyOnLoad(&renamed, &target);
             if (key->type == kTypeTree) {
-                void *persist = Call<3, void *>(catalog);
-                if (Call<5, uint8_t>(persist, key, kPersistIid, record.Reset(), 0u, 0u)) {
-                    Call<4>(record.p, &target);
+                cIGZPersistResourceManager *resources = ResourceManager(catalog);
+                if (resources->GetPrivateResource(*key, kPersistIid, record.Reset(), 0, 0)) {
+                    auto *persistent = static_cast<cIGZPersistResource *>(record.p);
+                    persistent->SetKey(target);
                     LocalRef tree;
-                    if (!Call<0, uint8_t>(record.p, 0xeda4decdu, &tree.p)) return false;
-                    Call<3>(tree.p, treeOwner);
-                    Call<4>(record.p, &target);
-                    void *segment = Call<3, void *>(package.p);
-                    Call<16>(catalog, record.p, segment);
+                    if (!persistent->QueryInterface(0xeda4decdu, &tree.p)) return false;
+                    As<ifaces::cITSTreeResource>(tree.p)->SetOwner(treeOwner);
+                    persistent->SetKey(target);
+                    void *segment = packageDb->GetPersistDBSegment();
+                    catalog->SaveResource(record.p, segment);
                     continue;
                 }
             } else if (key->type == kTypeObjd) {
-                void *persist = Call<3, void *>(catalog);
-                if (!Call<5, uint8_t>(persist, key, kPersistIid, record.Reset(), 0u, 0u)) return false;
-                Call<4>(record.p, &target);
+                cIGZPersistResourceManager *resources = ResourceManager(catalog);
+                if (!resources->GetPrivateResource(*key, kPersistIid, record.Reset(), 0, 0)) return false;
+                auto *persistent = static_cast<cIGZPersistResource *>(record.p);
+                persistent->SetKey(target);
                 LocalRef object;
-                if (!Call<0, uint8_t>(record.p, kResourceIid, &object.p)) return false;
-                LocalString oldName;
-                Call<14>(object.p, &oldName.s);
-                LocalString newName;
-                newName.s.Assign(displayName ? *displayName : *name);
-                if (Call<3>(object.p, 10u) != 0) {
-                    LocalString extra;
-                    int32_t tile = static_cast<int32_t>(Call<3>(object.p, 0xbu));
+                if (!persistent->QueryInterface(kResourceIid, &object.p)) return false;
+                ifaces::cITSObjectDefinition *definition = Definition(object.p);
+                cRZString oldName;
+                definition->GetName(&oldName);
+                cRZString newName;
+                newName = displayName ? *displayName : *name;
+                if (definition->GetField(10) != 0) {
+                    cRZString extra;
+                    int32_t tile = definition->GetField(0xb);
                     if (tile != -1) {
-                        LocalString tileText;
-                        tileText.s.Sprintf(GameAddress<const char>(kTileFormat), tile / 256, tile & 0xff);
-                        if (newName.s.Find(*tileText.s.AsInterface(), 0, true) == -1)
-                            extra.s.mString.append(tileText.s.mString.data(), tileText.s.mString.size());
+                        cRZString tileText;
+                        tileText.Sprintf(kTileFormat, tile / 256, tile & 0xff);
+                        if (newName.Find(*tileText.AsInterface(), 0, true) == -1)
+                            extra.mString.append(tileText.mString.data(), tileText.mString.size());
                     }
-                    if (Call<3>(object.p, 0x3fu) != 0) {
-                        if (newName.s.Find(GameAddress<const char>(kLeadText), 0, false) == -1)
-                            extra.s.mString.append(GameAddress<const char>(kLeadText), 7);
+                    if (definition->GetField(0x3f) != 0) {
+                        if (newName.Find(kLeadText, 0, false) == -1)
+                            extra.mString.append(kLeadText, 7);
                     }
-                    newName.s.mString.append(extra.s.mString.data(), extra.s.mString.size());
+                    newName.mString.append(extra.mString.data(), extra.mString.size());
                 }
-                Call<15>(object.p, &newName.s);
-                if (keepContainer) Call<6>(object.p, 0xcbu, Call<3>(object.p, 0xcau));
+                definition->SetName(&newName);
+                if (keepContainer) definition->SetField(0xcb, definition->GetField(0xca));
                 if (!owner) DefaultOwner(&owner);
-                Call<6>(object.p, 0xcau, owner);
-                Call<6>(object.p, 0xd0u, owner);
+                definition->SetField(0xca, static_cast<int32_t>(owner));
+                definition->SetField(0xd0, static_cast<int32_t>(owner));
                 owner = 0;
-                FixObjectKind(object.p);
-                Call<4>(record.p, &target);
-                void *segment = Call<3, void *>(package.p);
-                Call<16>(catalog, record.p, segment);
+                FixObjectKind(definition);
+                persistent->SetKey(target);
+                void *segment = packageDb->GetPersistDBSegment();
+                catalog->SaveResource(record.p, segment);
                 continue;
             }
-            void *segment = Call<3, void *>(package.p);
-            Call<37>(catalog, &keys.data()[i], sourcePackage, &target, segment);
+            void *segment = packageDb->GetPersistDBSegment();
+            catalog->CopyResource(&keys.data()[i], sourcePackage, &target, segment);
         }
-        Call<10>(Call<3, void *>(package.p));
-        if (suffix.s.mString.empty()) Call<0>(package.p, riid, out);
+        Segment(packageDb->GetPersistDBSegment())->Flush();
+        if (suffix.mString.empty()) packageDb->QueryInterface(riid, out);
     }
     return *out != nullptr;
 }
@@ -1198,65 +983,60 @@ bool cTSObjectFolder::ImportLotObjects(uint32_t riid, void **out, uint32_t packa
 bool cTSObjectFolder::AddLotObjectCopy(void *object, cIGZString *name)
 {
     if (!object) return false;
-    uint32_t nameLength = Call<7>(name);
-    LocalString text(Call<6, const char *>(name), nameLength);
-    uint32_t group = Call<66>(object);
-    int16_t instance = Call<45, int16_t>(object);
-    ResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
+    uint32_t nameLength = name->Strlen();
+    cRZString text(name->Data(), nameLength);
+    uint32_t group = As<cITSObjectSelector>(object)->GetGroup();
+    int16_t instance = static_cast<int16_t>(As<cITSObjectSelector>(object)->GetInstanceId());
+    cGZPersistResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
     LocalRef resource;
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    void *persist = Call<3, void *>(catalog);
-    Call<5>(persist, &key, kResourceIid, resource.Reset(), 0u, 0u);
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
+    cIGZPersistResourceManager *resources = ResourceManager(catalog);
+    resources->GetPrivateResource(key, kResourceIid, resource.Reset(), 0, 0);
     if (!resource.p) return false;
-    void *filter = ::operator new(0x10);
-    if (filter) {
-        auto *words = static_cast<uint32_t *>(filter);
-        words[1] = 0;
-        words[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(kTypeGroupFilterVTable)));
-        words[2] = kTypeObjd;
-        words[3] = group;
-        AddRefObject(filter);
-    }
-    LocalRef filterRef(filter);
+    cRZAutoRefCount<ts::TypeGroupKeyFilter> filter(new ts::TypeGroupKeyFilter(kTypeObjd, group));
     LocalRef package;
-    void *persist2 = Call<3, void *>(catalog);
-    Call<34>(persist2, &key, package.Reset());
+    resources = ResourceManager(catalog);
+    package.Reset();
+    cIGZPersistDBSegment *segment = nullptr;
+    resources->FindSegmentWithKey(key, &segment);
+    package.p = segment;
     if (!package.p) return false;
     LocalRef other;
-    LocalString otherName;
-    KeyVector keys;
-    Call<19>(package.p, &keys, filter);
+    cRZString otherName;
+    cIGZPersistResourceKeyList keys;
+    Segment(package.p)->GetResourceKeyList(&keys, filter.Get());
     uint32_t count = static_cast<uint32_t>(keys.size());
     uint32_t highest = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (keys.data()[i].instance > highest) highest = keys.data()[i].instance;
         other.Reset();
-        Call<5>(catalog, &key, kResourceIid, &other.p, 0u, 0u);
+        catalog->GetResource(KeyWords(key), kResourceIid, &other.p, 0, 0);
         if (!other.p) continue;
-        Call<14>(other.p, &otherName.s);
-        if (otherName.s.mString.size() == text.s.mString.size() &&
-            std::memcmp(text.s.mString.data(), otherName.s.mString.data(), text.s.mString.size()) == 0)
+        Definition(other.p)->GetName(&otherName);
+        if (otherName.mString.size() == text.mString.size() &&
+            std::memcmp(text.mString.data(), otherName.mString.data(), text.mString.size()) == 0)
             return false;
     }
     uint32_t newInstance = highest + 1;
     uint32_t owner = 0;
     DefaultOwner(&owner);
-    Call<6>(resource.p, 0xcbu, Call<3>(resource.p, 0xcau));
-    Call<6>(resource.p, 0xcau, owner);
-    FixObjectKind(resource.p);
-    Call<15>(resource.p, &text.s);
+    ifaces::cITSObjectDefinition *definition = Definition(resource.p);
+    definition->SetField(0xcb, definition->GetField(0xca));
+    definition->SetField(0xca, static_cast<int32_t>(owner));
+    FixObjectKind(definition);
+    definition->SetName(&text);
     LocalRef record;
-    if (!Call<0, uint8_t>(resource.p, kPersistIid, &record.p)) return false;
-    ResourceKey newKey{kTypeObjd, group, newInstance, 0};
-    Call<4>(record.p, &newKey);
-    if (!Call<16, uint8_t>(catalog, record.p, package.p)) return false;
+    if (!static_cast<cIGZUnknown *>(resource.p)->QueryInterface(kPersistIid, &record.p)) return false;
+    cGZPersistResourceKey newKey{kTypeObjd, group, newInstance, 0};
+    static_cast<cIGZPersistResource *>(record.p)->SetKey(newKey);
+    if (!catalog->SaveResource(record.p, package.p)) return false;
     key.type = kTypeObjf;
     LocalRef functions;
-    void *persist3 = Call<3, void *>(catalog);
-    if (!Call<5, uint8_t>(persist3, &key, kPersistIid, functions.Reset(), 0u, 0u)) return true;
+    resources = ResourceManager(catalog);
+    if (!resources->GetPrivateResource(key, kPersistIid, functions.Reset(), 0, 0)) return true;
     newKey.type = kTypeObjf;
-    Call<4>(functions.p, &newKey);
-    return Call<16, uint8_t>(catalog, functions.p, package.p) != 0;
+    static_cast<cIGZPersistResource *>(functions.p)->SetKey(newKey);
+    return catalog->SaveResource(functions.p, package.p) != 0;
 }
 
 // Asks every object's data 0x5a; for each that has one, a tag object (class 0x5a69d325) for (data 0xca, value) joins `list`.
@@ -1267,16 +1047,17 @@ void cTSObjectFolder::CollectTagged(void *list)
     for (int32_t i = 0; i < count; ++i) {
         void *object = face->GetObjectAt(i);
         if (!object) continue;
-        void *data = Call<4, void *>(object);
+        ifaces::cITSObjectDefinition *data = As<cITSObjectSelector>(object)->GetDefinition();
         if (!data) continue;
-        uint32_t value = Call<3>(data, 0x5au);
+        uint32_t value = static_cast<uint32_t>(data->GetField(0x5a));
         if (!value) continue;
         LocalRef tag;
-        void *framework = GetDirectorFrameworkObject();
-        Call<3>(framework, 0x5a69d325u, 0x5a69d324u, tag.Reset());
-        uint32_t owner = Call<3>(data, 0xcau);
-        Call<3>(tag.p, owner, value);
-        Call<8>(list, tag.p);
+        cIGZCOM *framework = GZCOM();
+        framework->GetClassObject(0x5a69d325u, 0x5a69d324u, tag.Reset());
+        uint32_t owner = static_cast<uint32_t>(data->GetField(0xca));
+        static_cast<cIEdithObjectTypeAttribute *>(tag.p)->Init(owner, value);
+        static_cast<cITSObjectTypeAttributeManager *>(list)->AddAttributes(
+            reinterpret_cast<ifaces::cIEdithObjectTypeAttribute *>(tag.p));
     }
 }
 
@@ -1287,7 +1068,7 @@ void cTSObjectFolder::CollectByAttribute(int32_t value, FolderObjectSet *out)
     int32_t count = face->GetAllObjectCount();
     for (int32_t i = 0; i < count; ++i) {
         void *object = face->GetObjectAt(i);
-        if (object && static_cast<int32_t>(Call<76>(object)) == value) out->insert(object);
+        if (object && static_cast<int32_t>(As<cITSObjectSelector>(object)->GetModelGroup()) == value) out->insert(object);
     }
 }
 
@@ -1300,44 +1081,38 @@ void cTSObjectFolder::GetPackageInfos(FolderPackageInfos *out)
 
 void cTSObjectFolder::SelectNeighborhoodFirstTime(const cRZString &name)
 {
-    void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    cITSPersistSystem *catalog = nTSWorld::PersistSystem();
     std::set<uint32_t> emptyGroups;
     std::set<uint32_t> groups;
-    void *options = Call<21, void *>(GetServiceObject());
+    cIGZCmdLine *options = RZFramework()->CommandLine();
     gz::AnyBoolean keepOpen(0);
     {
-        GZServiceString settingName(GameAddress<const char>(kScanSettingText));
+        GZServiceString settingName(kScanSettingText);
         ScopedRef settings{nullptr};
-        if (void *service = GetServiceObject()) Call<5>(service, 0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
-        bool found = Call<9, uint8_t>(settings.mObject, &settingName, static_cast<cIGZAny *>(&keepOpen)) != 0;
+        if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(0x0ac1887eu, 0x4bb0d269u, &settings.mObject);
+        bool found = Settings(settings.mObject)->GetPropertyValue(&settingName, static_cast<cIGZAny *>(&keepOpen));
         settings.ReleaseObject();
         if (!found) keepOpen.mValue = 0;
     }
-    if (Call<31, uint8_t>(GetCachedSingleton())) {
-        LocalString option(GameAddress<const char>(kScanSettingText), 0x14);
-        if (Call<9, uint8_t>(options, &option.s)) keepOpen.mValue = 1;
+    if (TSGlobals()->TestingCheatsEnabled()) {
+        cRZString option(kScanSettingText, 0x14);
+        if (options->IsSwitchPresent(option)) keepOpen.mValue = 1;
     }
-    LocalString directory;
-    using DirectoryOf = void(__cdecl *)(const cRZString *, cRZString *, uint32_t, uint32_t);
-    OriginalFunction<DirectoryOf, 0xc0b150>()(&name, &directory.s, 1, 0xffffffff);
-    FolderScan scan(&directory.s); // destroyed at the end, after the groups are loaded (0x4d318c)
+    cRZString directory;
+    BuildNeighborhoodCharactersPath(name.AsInterface(), directory.AsInterface(), true, -1);
+    FolderScan scan(&directory); // destroyed at the end, after the groups are loaded (0x4d318c)
     {
         {
-            LocalString pattern(GameAddress<const char>(kPackagePatternText), 9);
-            scan.Find(&pattern.s);
+            cRZString pattern(kPackagePatternText, 9);
+            scan.Find(&pattern);
         }
         uint32_t count = scan.Count();
         for (uint32_t i = 0; i < count; ++i) {
-            LocalString entry;
-            scan.EntryPath(i, &entry.s);
-            cRZFileName file;
-            file.Construct(&entry.s);
-            struct FileGone {
-                cRZFileName &f;
-                ~FileGone() { f.Destruct(); }
-            } fileGone{file};
-            LocalString fileName;
-            fileName.s.mString.assign(file.GetName()->mString);
+            cRZString entry;
+            scan.EntryPath(i, &entry);
+            cRZFileName file(entry);
+            cRZString fileName;
+            fileName.mString.assign(file.GetName()->mString);
             alignas(cRZString) uint8_t pathStorage[sizeof(cRZString)];
             cRZString *path = file.GetDrivePath(reinterpret_cast<cRZString *>(pathStorage));
             struct PathGone {
@@ -1346,9 +1121,9 @@ void cTSObjectFolder::SelectNeighborhoodFirstTime(const cRZString &name)
             } pathGone{path};
             cRZFileName::NormaliseSeparators(path, '/');
             LocalRef package;
-            Call<21>(catalog, kPackageType, &package.p, 1u, path->Data(), fileName.s.Data(), 1u, 1u);
-            if (!keepOpen.mValue) Call<26>(catalog, Call<3>(package.p));
-            uint32_t group = Call<11>(catalog, &fileName.s);
+            catalog->OpenSegmentFromValues(kPackageType, &package.p, 1, path->Data(), fileName.Data(), 1, 1);
+            if (!keepOpen.mValue) catalog->ReopenSegment(static_cast<cITSPersistDBSegment *>(package.p)->GetPersistDBSegment());
+            uint32_t group = catalog->GetGroupIdForPath(&fileName);
             groups.insert(group);
         }
     }
@@ -1367,18 +1142,18 @@ void cTSObjectFolder::SelectNeighborhoodFirstTime(const cRZString &name)
             ServiceRefVector &v;
             ~Freed() { v.ReleaseAndFree(); }
         } freed{packages};
-        Call<48>(catalog, group, &packages);
+        catalog->GetSegmentsForGroup(group, &packages);
         for (void **it = packages.mFirst; it != packages.mLast; ++it) {
-            void *package = *it;
-            LocalString path;
-            Call<11>(package, &path.s);
-            Call<9>(package);
-            Call<4>(package);
-            Call<30>(Call<3, void *>(catalog), package);
-            if (PathAttributesMatch(path.s.AsInterface(), pathattr::kDirectory))
-                OriginalFunction<uint8_t(__cdecl *)(cRZString *, uint32_t), 0x1c5fa0>()(&path.s, 1);
+            cIGZPersistDBSegment *package = Segment(*it);
+            cRZString path;
+            package->GetPath(path);
+            package->Close();
+            package->Shutdown();
+            ResourceManager(catalog)->RemoveSegment(package);
+            if (PathAttributesMatch(path.AsInterface(), pathattr::kDirectory))
+                RemoveDirectoryPath(&path, true);
             else
-                PathDelete(path.s.AsInterface());
+                PathDelete(path.AsInterface());
         }
     }
 }
@@ -1387,12 +1162,13 @@ bool cTSObjectFolder::DoMessage(void *message)
 {
     if (!message) return false;
     LocalRef standard;
-    if (!Call<0, uint8_t>(message, kMessage2Iid, &standard.p)) return false;
-    uint32_t type = Call<4>(standard.p);
+    if (!static_cast<cIGZUnknown *>(message)->QueryInterface(kMessage2Iid, &standard.p)) return false;
+    auto *received = static_cast<cIGZMessage2Standard *>(standard.p);
+    uint32_t type = received->GetType();
     switch (type) {
     case 0xc3: { // a neighbourhood was added: its (empty) entries
         LocalRef text;
-        if (Call<29, uint8_t>(standard.p, kStringIid, text.Reset())) {
+        if (received->GetString(kStringIid, text.Reset())) {
             FolderName key(*static_cast<cIGZString *>(text.p));
             if (mGroupObjects.find(key) == mGroupObjects.end()) mGroupObjects.emplace(key, FolderObjects());
             if (mGroupIds.find(key) == mGroupIds.end()) mGroupIds.emplace(key, FolderIdMap());
@@ -1400,19 +1176,19 @@ bool cTSObjectFolder::DoMessage(void *message)
         return true;
     }
     case 0xb5: { // the catalogue changed: every global object gets its resource again, or leaves
-        if (!Call<8, uint8_t>(standard.p) || Call<9>(standard.p) != 0 || !mGlobals) return true;
-        void *catalog = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+        if (!received->HasData1() || received->GetData1() != 0 || !mGlobals) return true;
+        cITSPersistSystem *catalog = nTSWorld::PersistSystem();
         std::list<void *> missing;
         for (auto &entry : *mGlobals) {
             void *object = entry.Get();
             if (!object) continue;
             LocalRef resource;
-            int16_t instance = Call<45, int16_t>(object);
-            uint32_t group = Call<66>(object);
-            ResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
+            int16_t instance = static_cast<int16_t>(As<cITSObjectSelector>(object)->GetInstanceId());
+            uint32_t group = As<cITSObjectSelector>(object)->GetGroup();
+            cGZPersistResourceKey key{kTypeObjd, group, static_cast<uint32_t>(static_cast<int32_t>(instance)), 0};
             resource.Reset();
-            if (Call<5, uint8_t>(catalog, &key, kResourceIid, &resource.p, 0u, 0u))
-                Call<5>(object, resource.p);
+            if (catalog->GetResource(KeyWords(key), kResourceIid, &resource.p, 0, 0))
+                As<cITSObjectSelector>(object)->SetDefinition(static_cast<ifaces::cITSObjectDefinition *>(resource.p));
             else
                 missing.push_back(object);
         }
@@ -1425,26 +1201,27 @@ bool cTSObjectFolder::DoMessage(void *message)
     }
     case 0xa2: { // a behaviour's object changed: objects that use it (slot 16, or slot 15 when set) get slot 31(0)
         LocalRef changed;
-        void *source = Call<32, void *>(standard.p);
-        if (Call<0, uint8_t>(source, 0x7b269499u, changed.Reset())) {
+        cIGZUnknown *source = received->GetIGZUnknown();
+        if (source->QueryInterface(0x7b269499u, changed.Reset())) {
             // The two loops ask the slot 16 values in opposite orders (0x4d26aa: the changed one first; 0x4d2739: the
             // object's behaviour first); slot 15 is asked the behaviour's first in both.
-            auto sameSlot15 = [&changed](void *behavior) {
-                if (Call<15>(behavior) == 0) return false;
-                uint32_t mine = Call<15>(behavior);
-                return mine == Call<15>(changed.p);
+            auto *changedBehavior = static_cast<cITSBehavior *>(changed.p);
+            auto sameSemiGlobalSource = [changedBehavior](cITSBehavior *behavior) {
+                if (!behavior->GetSemiGlobalSource()) return false;
+                cTSBehaviorSource *mine = behavior->GetSemiGlobalSource();
+                return mine == changedBehavior->GetSemiGlobalSource();
             };
             for (auto &entry : mObjects) {
-                void *behavior = Call<18, void *>(entry.Get());
-                uint32_t theirs = Call<16>(changed.p);
-                if (Call<16>(behavior) == theirs || sameSlot15(behavior)) Call<31>(entry.Get(), 0u);
+                cITSBehavior *behavior = As<cITSObjectSelector>(entry.Get())->GetBehavior();
+                cTSBehaviorSource *theirs = changedBehavior->GetPrivateSource();
+                if (behavior->GetPrivateSource() == theirs || sameSemiGlobalSource(behavior)) As<cITSObjectSelector>(entry.Get())->SetTreeTable(nullptr);
             }
             if (mGlobals) {
                 for (size_t i = 0; i < mGlobals->size(); ++i) {
                     void *object = (*mGlobals)[i].Get();
-                    void *behavior = Call<18, void *>(object);
-                    uint32_t mine = Call<16>(behavior);
-                    if (mine == Call<16>(changed.p) || sameSlot15(behavior)) Call<31>(object, 0u);
+                    cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior();
+                    cTSBehaviorSource *mine = behavior->GetPrivateSource();
+                    if (mine == changedBehavior->GetPrivateSource() || sameSemiGlobalSource(behavior)) As<cITSObjectSelector>(object)->SetTreeTable(nullptr);
                 }
             }
         }
@@ -1452,17 +1229,16 @@ bool cTSObjectFolder::DoMessage(void *message)
     }
     case 0xc4: { // a neighbourhood was removed: its global objects' resources dropped, its entries erased
         LocalRef text;
-        if (Call<29, uint8_t>(standard.p, kStringIid, text.Reset())) {
-            void *persist = Call<3, void *>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+        if (received->GetString(kStringIid, text.Reset())) {
+            cIGZPersistResourceManager *resources = ResourceManager(nTSWorld::PersistSystem());
             FolderName key(*static_cast<cIGZString *>(text.p));
             auto it = mGroupObjects.find(key);
             if (it != mGroupObjects.end()) {
                 for (auto &entry : it->second) {
                     void *object = entry.Get();
                     if (!object) continue;
-                    void *resource = Call<75, void *>(object);
-                    uint8_t keyBuffer[16];
-                    Call<10>(persist, Call<3>(resource, keyBuffer));
+                    cIGZPersistResource *resource = As<cITSObjectSelector>(object)->GetPersistResource();
+                    resources->ForgetResource(resource->GetKey());
                 }
                 mGroupObjects.erase(it);
             }
@@ -1473,7 +1249,7 @@ bool cTSObjectFolder::DoMessage(void *message)
     }
     case 0xc5: { // a neighbourhood was selected: its globals become current (loaded on first use)
         LocalRef text;
-        if (!Call<29, uint8_t>(standard.p, kStringIid, &text.p)) return true;
+        if (!received->GetString(kStringIid, &text.p)) return true;
         FolderName key(*static_cast<cIGZString *>(text.p));
         mGlobals = &mGroupObjects.find(key)->second;
         mGlobalIds = &mGroupIds.find(key)->second;
@@ -1484,17 +1260,17 @@ bool cTSObjectFolder::DoMessage(void *message)
     }
     case 0x7c26430f: { // a framework object went away: objects that reference it lose their links
         LocalRef gone;
-        void *source = Call<32, void *>(standard.p);
-        if (Call<0, uint8_t>(source, 0xeb54e473u, gone.Reset())) {
+        cIGZUnknown *source = received->GetIGZUnknown();
+        if (source->QueryInterface(cITSObjectFileRef::kIid, gone.Reset())) {
             auto uses = [&gone](void *object) {
-                void *behavior = Call<18, void *>(object);
-                return Call<16, void *>(behavior) == gone.p || Call<15, void *>(behavior) == gone.p ||
-                       Call<14, void *>(behavior) == gone.p;
+                cITSBehavior *behavior = As<cITSObjectSelector>(object)->GetBehavior();
+                return behavior->GetPrivateSource() == gone.p || behavior->GetSemiGlobalSource() == gone.p ||
+                       behavior->GetGlobalSource() == gone.p;
             };
             for (auto &entry : mObjects) {
                 if (!uses(entry.Get())) continue;
-                Call<41>(entry.Get(), 0xffffffffu);
-                Call<43>(entry.Get(), 0xffffffffu);
+                As<cITSObjectSelector>(entry.Get())->SetTreeCheckA(-1);
+                As<cITSObjectSelector>(entry.Get())->SetTreeCheckB(-1);
             }
             if (mGlobals)
                 for (size_t i = 0; i < mGlobals->size(); ++i)

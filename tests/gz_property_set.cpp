@@ -31,6 +31,8 @@
 // - the cursor after an operation that moves or removes entries, until the next GetFirst: it may point into a freed
 //   buffer (heap addresses differ between the worlds). GetNext is only called while the cursor is inside the entries:
 //   past the end it reads beyond the vector (ORIGINAL-BUG in the source).
+#include "inline_any.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "ts_services_fixture.h" // AllocatorScope
@@ -210,19 +212,18 @@ uint32_t NormAny(const void *p, const gz::cGZPropertyTable &set, const World &w,
 
 uint32_t NormPayload(const cGZPropertyEntry &e, const World &w)
 {
-    const uint32_t vt = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(e.mValue.mVTable));
-    if (e.mValue.mVTable == GameAddress(gzany::kBooleanVTable)) return e.mValue.mValue & 0xff; // see the header comment
-    if (e.mValue.mVTable == GameAddress(gzany::kStringVTable)) {
+    const InlineAny value = InlineValue(e);
+    if (vtpair::IsTable(value.mVTable, gzany::kBooleanVTable)) return value.mValue & 0xff; // see the header comment
+    if (vtpair::IsTable(value.mVTable, gzany::kStringVTable)) {
         for (uint32_t i = 0; i < kStrings; ++i)
-            if (e.mValue.mValue == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&w.texts[i]))) return 0x5000 + i;
+            if (value.mValue == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&w.texts[i]))) return 0x5000 + i;
         return 0x5fff;
     }
-    if (e.mValue.mVTable == GameAddress(gzany::kAnyAnyVTable)) {
-        auto *held = reinterpret_cast<const CustomAny *>(static_cast<uintptr_t>(e.mValue.mValue));
+    if (vtpair::IsTable(value.mVTable, gzany::kAnyAnyVTable)) {
+        auto *held = static_cast<const CustomAny *>(value.mHeld);
         return held ? 0xc0000000 | held->serial : 0;
     }
-    (void)vt;
-    return e.mValue.mValue;
+    return value.mValue;
 }
 
 void SnapWorld(Blob32 &b, const World &w)
@@ -242,7 +243,7 @@ void SnapSet(Blob32 &b, const gz::cGZPropertyTable &s, uint32_t vtClass, const W
     b.push_back(static_cast<uint32_t>(s.mEntries.capacity()));
     if (cursorValid) b.push_back(s.mCursor ? static_cast<uint32_t>(s.mCursor - s.mEntries.data()) : 0xfffffff0);
     for (const cGZPropertyEntry &e : s.mEntries)
-        b.insert(b.end(), {e.mKey, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(e.mValue.mVTable)), NormPayload(e, w)});
+        b.insert(b.end(), {e.mKey, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(InlineValue(e).mVTable)), NormPayload(e, w)});
 }
 
 void SnapText(Blob32 &b, const cGZPropertySetString &s)
@@ -255,14 +256,14 @@ void SnapText(Blob32 &b, const cGZPropertySetString &s)
 bool HasNullAnyAny(const gz::cGZPropertyTable &s)
 {
     for (const cGZPropertyEntry &e : s.mEntries)
-        if (e.mValue.mVTable == GameAddress(gzany::kAnyAnyVTable) && e.mValue.mValue == 0) return true;
+        if (vtpair::IsTable(InlineValue(e).mVTable, gzany::kAnyAnyVTable) && InlineValue(e).mHeld == nullptr) return true;
     return false;
 }
 
 bool KeyIsNullAnyAny(const gz::cGZPropertyTable &s, uint32_t key)
 {
     for (const cGZPropertyEntry &e : s.mEntries)
-        if (e.mKey == key) return e.mValue.mVTable == GameAddress(gzany::kAnyAnyVTable) && e.mValue.mValue == 0;
+        if (e.mKey == key) return vtpair::IsTable(InlineValue(e).mVTable, gzany::kAnyAnyVTable) && InlineValue(e).mHeld == nullptr;
     return false;
 }
 
@@ -358,6 +359,18 @@ template <class Set> const void *OurVTable()
         const void *word = VtWord(s);
         s->~Set();
         return word;
+    }();
+    return vt;
+}
+
+// The table our string set's destructor leaves behind (its base part's, as the original leaves 0xda3dc0).
+const void *OurStringBaseVTable()
+{
+    alignas(8) static unsigned char buffer[sizeof(cGZPropertySetString)];
+    static const void *vt = [] {
+        auto *s = ::new (buffer) cGZPropertySetString;
+        s->cGZPropertySetString::~cGZPropertySetString();
+        return VtWord(s);
     }();
     return vt;
 }
@@ -724,8 +737,9 @@ DIFF_TEST(PropertySet_Entry, 0x1bec9b)
         Blob32 a{ca == ea}, b{cb == eb};
         auto entryWords = [](Blob32 &out, const uint8_t *e, const World &w) {
             const auto *entry = reinterpret_cast<const cGZPropertyEntry *>(e);
-            out.insert(out.end(), {entry->mKey, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(entry->mValue.mVTable)),
-                                   entry->mValue.mVTable == GameAddress(gzany::kBooleanVTable) ? entry->mValue.mValue : NormPayload(*entry, w),
+            const InlineAny value = InlineValue(*entry);
+            out.insert(out.end(), {entry->mKey, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value.mVTable)),
+                                   vtpair::IsTable(value.mVTable, gzany::kBooleanVTable) ? value.mValue : NormPayload(*entry, w),
                                    entry->mValueExtra});
         };
         entryWords(a, ea, wa);
@@ -745,13 +759,14 @@ DIFF_TEST(PropertySet_Entry, 0x1bec9b)
         ctx.Original<void(__thiscall *)(void *)>(0x1bf210)(ea);
         reinterpret_cast<cGZPropertyEntry *>(eb)->Destroy();
         // What the destroyed entry still holds; a text object's or a freed clone's address is compared through the
-        // reference counts and logs instead.
-        auto rawWords = [kind](Blob32 &out, const uint8_t *e) {
+        // reference counts and logs instead. The vtable word is cIGZAny's: ours on our side (a vtable pair).
+        auto rawWords = [kind](Blob32 &out, const uint8_t *e, vtpair::Side side) {
             const auto *w = reinterpret_cast<const uint32_t *>(e);
-            out.insert(out.end(), {w[0], w[1], kind == kStr || kind == kCustom ? 0u : w[2], w[3]});
+            const uint32_t vtable = side == vtpair::Side::Ours ? vtpair::ToGame(w[1]) : w[1];
+            out.insert(out.end(), {w[0], vtable, kind == kStr || kind == kCustom ? 0u : w[2], w[3]});
         };
-        rawWords(a, ea);
-        rawWords(b, eb);
+        rawWords(a, ea, vtpair::Side::Original);
+        rawWords(b, eb, vtpair::Side::Ours);
         SnapWorld(a, wa);
         SnapWorld(b, wb);
         ++ctx.cases;
@@ -840,7 +855,7 @@ struct OursStr {
     }
     uint32_t Intern(StrSet *s, const GZServiceString *k) { return route == kVtableRoute ? s->InternKey(k) : StrAdapters::InternKey(s, nullptr, k); }
     uint32_t Find(StrSet *s, const GZServiceString *k) { return route == kVtableRoute ? s->FindKey(k) : StrAdapters::FindKey(s, nullptr, k); }
-    uint32_t Class(const StrSet *s) { return VtClass(s, {OurVTable<StrSet>(), traps->plain, traps->copying}); }
+    uint32_t Class(const StrSet *s) { return VtClass(s, {OurVTable<StrSet>(), OurStringBaseVTable(), traps->plain, traps->copying}); }
 };
 
 GZServiceString KeyText(uint32_t pick)

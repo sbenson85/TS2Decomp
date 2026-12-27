@@ -249,7 +249,7 @@ Value *cEvalDegreesToRadians::Evaluate(Value *out, const char **cursor, Expressi
 namespace {
 
 template <class C>
-struct OwnEvalFunction final : cIEvalFunction {
+struct OwnEvalFunction : cIEvalFunction {
     Value *Evaluate(Value *out, const char **cursor, ExpressionEvaluator *evaluator) override
     {
         C function;

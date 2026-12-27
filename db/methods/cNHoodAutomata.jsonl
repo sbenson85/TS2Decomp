@@ -1,0 +1,1 @@
+{"iface": "cINHoodAutomata", "class": "nTSSG::cNHoodAutomata", "vtable": 8, "slot": 6, "name": "SetCarsOnRight", "ret": "void", "params": [{"type": "bool", "name": "carsOnRight"}], "source": "lane 261216b: 0x2b5490", "lane": "261216b"}

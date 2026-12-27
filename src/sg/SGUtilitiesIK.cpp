@@ -4,10 +4,23 @@
 #include "compgeom/CompGeom.h"
 #include "compgeom/ConvexMath.h"
 #include "game/original.h"
+#include "gz/cIGZCOM.h"
 #include "game/vtable.h"
-#include "rz/StaticGetters.h"  // GetDirectorFrameworkObject
+#include "gz/cIGZUnknown.h"
+#include "misc/X87.h"
+#include "rz/StaticGetters.h"  // GZCOM
 #include "rz/StaticGetters2.h" // GetCachedObjectB: the string pool
 #include "sg/SGNodeInterfaces.h"
+#include "sg/cAnimResource.h"
+#include "sg/cAnimTarget.h"
+#include "sg/cBoneDataExtension.h"
+#include "sg/cGeometryBuilder.h" // cIGZPersistSerializable2
+#include "sg/cIChoreoQueue.h"
+#include "sg/cIChoreoRequest.h"
+#include "sg/cIChoreoRequestAnim.h"
+#include "sg/cIKChain.h"
+#include "sg/cIKTarget.h"
+#include "sg/cSharedChannelCubicKeys.h"
 #include "sg/cStringPool.h"
 
 #include <bit>
@@ -16,6 +29,8 @@
 #include <emmintrin.h>
 #include <string>
 #include <string.h> // _stricmp
+#include "ifaces/cIAnimTarget.h"
+#include "ifaces/cIGZPersistSerializable2.h"
 
 namespace nGZSceneGraph {
 
@@ -27,26 +42,21 @@ constexpr float kPitchHigh = std::bit_cast<float>(0x3f20d97cu); // 36 degrees
 constexpr float kYawLimit = std::bit_cast<float>(0x3f9c61aau);  // 70 degrees
 constexpr float kRollLimit = std::bit_cast<float>(0x3f32b8c2u); // 40 degrees
 
-// The look-at subject (nTSSG::cAnimatable's object; its class is not settled): its slots by what the callers show.
-constexpr int kSubjectNode = 49;    // (id): a node of the subject's model, or null
-constexpr int kSubjectCanLook = 73; // (): whether the subject looks at things at all
-constexpr int kSubjectTurn = 76;    // (): an object whose +0xc holds the head's turn quaternion
-constexpr uint32_t kHeadNodeId = 0xd08f50db;
-constexpr size_t kTurnOffset = 0xc;
+using nGZSceneDBAnim::cIAnimResourceConst;
+using nGZSceneDBAnim::cIChoreoQueue;
+using nGZSceneDBAnim::cIChoreoRequest;
+using nGZSceneDBAnim::cIChoreoRequestAnim;
+using nGZSceneDBAnim::cIIKChain;
+using nGZSceneDBAnim::cIIKTarget;
+using nGZSceneDBAnim::cISharedChannelCubicKeys;
 
-// The IK rig and target (their classes are not settled).
-constexpr int kTargetKind = 15;           // (): 1 the caller's node, 2 the rig's node
-constexpr int kTargetNameId = 22;         // (): the target's name id
-constexpr int kTargetAltNameId = 23;      // (): the id the rig's virtual base slot 46 picks instead
-constexpr int kRigNode = 5;               // (0): the rig's node
-constexpr int kRigHasNode = 7;            // (): whether the rig has one
-constexpr int kRigBaseUsesAltId = 46;     // the rig's second virtual base: (): which id
-constexpr int kRigBaseSettings = 28;      // the rig's second virtual base: (): an object whose slot 66 is the skip flag
-constexpr int kSettingsSkipFlag = 66;     // ()
-constexpr int kAnimatedFindTarget = 51;   // the animated face: (id, bone out): the node for the id
+// The look-at subject's head node.
+constexpr uint32_t kHeadNodeId = 0xd08f50db;
+
+// An IK target's kind (cIIKTarget::GetFlag): which node it is looked for under.
+constexpr uint32_t kKindSelf = 1;  // the caller's node (FindIKTargetNode) or the subject (CanFindIKTargets)
+constexpr uint32_t kKindOther = 2; // the request's first target (FindIKTargetNode) or `other` (CanFindIKTargets)
 constexpr uint32_t kRootTargetId = 0x6e80a11a;
-constexpr uint32_t kBoneDataIid = 0xe9075bbe; // cIBoneDataExtension (sg/cBoneDataExtension.h)
-constexpr uint32_t kKindRigNode = 2, kKindSelf = 1;
 
 // The original's scalar operations with their operand order (a NaN pair gives the first operand's NaN, quieted).
 using nGZCompGeom::convex::AddS;
@@ -61,6 +71,8 @@ float Root(float v) { return static_cast<float>(_mm_cvtsd_f64(_mm_sqrt_sd(_mm_se
 
 // The CRT's atan2 (0x831270, on the x87) of two floats widened to double, rounded back to float. A NaN operand comes
 // back as itself (quieted); of two, the x87's choice (the larger significand, equal ones the positive).
+// Matrix3ToEuler's narrowing: the x87's float store of atan2's st0, under the x87 rounding control (the double
+// returned in st0 and cast is stored with fstp dword).
 float Atan2(float y, float x)
 {
     const double dy = y, dx = x;
@@ -70,17 +82,35 @@ float Atan2(float y, float x)
     return static_cast<float>(std::atan2(dy, dx));
 }
 
+// The same angle as a double (NaN operands as Atan2 picks them).
+double Atan2Wide(float y, float x)
+{
+    const double dy = y, dx = x;
+    if (dy != dy && dx != dx) return nGZCompGeom::convex::X87Pick(dy, dx);
+    if (dy != dy) return dy;
+    if (dx != dx) return dx;
+    return std::atan2(dy, dx);
+}
+
+// LookAngles' narrowing: atan2's double stored to memory and narrowed by SSE (cvtpd2ps), under MXCSR's rounding, not
+// the x87's (lane 261121c: under x87 rounding up and MXCSR nearest the two differ by an ulp).
+float Atan2Sse(float y, float x)
+{
+    return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_set_sd(Atan2Wide(y, x))));
+}
+
 // Matrix3ToEuler's gimbal threshold: entry 8 of the .data table at 0x10859e8 (read by 0xc643a0, written by nothing):
 // 0x387f0000, about 6.08e-5.
 constexpr float kEulerEpsilon = std::bit_cast<float>(0x387f0000u);
 
-nGZCompGeom::RigidTransform3 *Rigid(cRigidTransform *t) { return reinterpret_cast<nGZCompGeom::RigidTransform3 *>(t); }
-
-// A face's virtual base number `index` (vbptr at +4).
-void *VirtualBase(void *face, int index)
+// A node transform (slots 53 / 54) as nGZCompGeom's rigid transform: the same seven floats (translation, then the
+// rotation quaternion), copied by value.
+nGZCompGeom::RigidTransform3 ToRigid(const cRigidTransform &t)
 {
-    char *p = static_cast<char *>(face) + 4;
-    return p + (*reinterpret_cast<int32_t **>(p))[index];
+    static_assert(sizeof(nGZCompGeom::RigidTransform3) == sizeof t.mValues, "transform layouts");
+    nGZCompGeom::RigidTransform3 rigid;
+    std::memcpy(&rigid, t.mValues, sizeof rigid);
+    return rigid;
 }
 
 bool HasFlag(cICompositionTreeNode *node, int32_t flag) { return flag >= 0 && node->TestFlag(static_cast<uint32_t>(flag)); }
@@ -110,73 +140,41 @@ bool FindNeck(cICompositionTreeNode *head, cITransformNode *&parent, cITransform
     return up->QueryInterface(cITransformNode::kIid, reinterpret_cast<void **>(&grandparent));
 }
 
-// A counted object whose cIGZUnknown is its first virtual base: AddRef (slot 1) and Release (slot 2) there.
-void AddRefThroughBase(void *p) { VirtualCall<uint32_t(__thiscall *)(void *), 1>(VirtualBase(p, 1)); }
-void ReleaseThroughBase(void *p) { VirtualCall<uint32_t(__thiscall *)(void *), 2>(VirtualBase(p, 1)); }
-
-// CanFindIKTargets' objects (their classes are not settled; slots by what the body asks).
-constexpr int kSubjectModel = 18;      // the subject's first virtual base: (): an object asked for the model node
-constexpr int kSubjectSkipFlag = 66;   // (): the flag FindNodeByNameConst skips
-constexpr int kChainsCount = 51;       // ()
-constexpr int kChainsChain = 20;       // (i)
-constexpr int kChainLinkCount = 36;    // ()
-constexpr int kChainLink = 20;         // (j)
-constexpr int kLinkNodeId = 42;        // (): the subject node the link sits on
-constexpr int kLinkAltNodeId = 43;     // (): the same when `alt`
-constexpr int kLinkTargetCount = 47;   // ()
-constexpr int kLinkTarget = 23;        // (k)
-constexpr int kTargetName = 16;        // (): the target's node name
-constexpr int kTargetAltName = 17;     // (): the same when `alt`
-constexpr int kAnimatedFindNode = 49;  // the animated face: (id): the node, or null
-constexpr uint32_t kKindOther = 2;
-
-// ShowPlayingAnimations' objects.
-constexpr uint32_t kQueueIid = 0x1aff3bd4;     // the animated face (cIChoreoQueue)
-constexpr uint32_t kAnimationIid = 0xc9de69ad; // an animation instance
-constexpr int kQueueCount = 58;                // the queue: ()
-constexpr int kQueueEntry = 9;                 // the queue: (i): an entry, or null
-constexpr int kEntryActive = 56;               // an entry: ()
-constexpr int kEntryDone = 60;                 // an entry: ()
-constexpr int kAnimationResource = 34;         // the animation's second virtual base: (): an object, or null
-constexpr int kResourceName = 17;              // that object's first virtual base: (): its name, or null
+// ShowPlayingAnimations' label colour.
 constexpr uint32_t kLabelColour = 0xffffff00;
-// MakeIKTargetsFromNames' objects (classes not settled; slots by what the body asks, arguments from the pushes).
-constexpr uint32_t kIkSetClass = 0xfb00791d, kIkSetIid = 0x7b007916;           // made in the caller's cell
-constexpr uint32_t kTargetListClass = 0xa9de45ba, kTargetListIid = 0xa9de45ae; // the targets' list
-constexpr uint32_t kRootSpaceClass = 0x5b0aff38, kRootSpaceIid = 0xbb0aff2f;   // handed to the root's target
-constexpr uint32_t kBoneSpaceClass = 0x1b115b24, kBoneSpaceIid = 0x1b115b28;   // handed to every other target
-constexpr uint32_t kTargetClass = 0x5d35d710, kTargetIid = 0x7d35d70a;         // one per named node
-constexpr uint32_t kModelIid = 0x4512dd13;                                     // asked of the subject's model holder
-constexpr uint32_t kRootSpaceKind = 0xfb5b3383, kBoneSpaceKind = 0x9b5b3506;
+// MakeIKTargetsFromNames' objects, made through GZCOM: the animation (cAnimResource, viewed as cIAnimResourceConst) in
+// the caller's cell, its one target (cAnimTarget's face), a channel per named node (cSharedChannelCubicKeys) and the
+// two channel types the channels are set to (cChannelTypeXYZ for the root, cChannelTypeQ for every other node).
+constexpr uint32_t kAnimTargetIid = 0xa9de45ae;                                // cIAnimTarget, cAnimTarget's face
+constexpr uint32_t kCubicKeysClass = 0x5d35d710, kCubicKeysIid = 0x7d35d70a;   // cISharedChannelCubicKeys
+constexpr uint32_t kRootSpaceClass = 0x5b0aff38, kRootSpaceIid = 0xbb0aff2f;   // cChannelTypeXYZ
+constexpr uint32_t kBoneSpaceClass = 0x1b115b24, kBoneSpaceIid = 0x1b115b28;   // cChannelTypeQ
+constexpr uint32_t kRootSpaceKind = 0xfb5b3383, kBoneSpaceKind = 0x9b5b3506;   // the channels' target words
+constexpr uint32_t kNewTargetKind = 1;                                         // the animation target's kind
+constexpr uint32_t kRecordBits8To11 = 2;                                       // the animation record's bits 8-11
 constexpr uint32_t kEulerOrder = 0x1020100;                                    // QuatToEuler's order word
 constexpr float kDegreesPerRadian = std::bit_cast<float>(0x42652ee1u);        // 57.29578
-constexpr int kSetMode3 = 3, kSetMode14 = 14, kSetList = 18;                    // the set: (0), (2), (list)
-constexpr int kListSlot9 = 9, kListAdd = 10, kListCount = 31;                   // the list: (1), (target), ()
-constexpr int kAnimatableFirst = 45, kAnimatableNext = 46;                      // (cursor out): a node, or null
-constexpr int kAnimatableRoot = 74;                                             // (): the root node
-constexpr int kCursorRotation = 9;                                              // the cursor's parent: (): a quaternion
-constexpr int kTargetSpace = 7, kTargetTag = 9, kTargetSlot12 = 12;            // the target: (space, kind), (tag), ()
-constexpr int kTargetAxis = 29, kTargetValue = 30, kTargetSlot39 = 39;          // (1, axis), (0, v, 0, 0, axis, 1), (1)
 constexpr const char *kSkippedSuffixes[] = {"_grip",   "target_surface", "_ikpole",     "_hair",      "_ikctr",
                                             "control0", "control1",      "control0rot", "control1rot"};
 
 bool CreateObject(uint32_t classId, uint32_t iid, void **out)
 {
-    // receiver: the framework (cIGZFrameworkW32's slot 3, CreateInstance).
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(GetDirectorFrameworkObject(), classId,
-                                                                                    iid, out);
+    return static_cast<uint8_t>(GZCOM()->GetClassObject(classId, iid, out)) != 0;
 }
 
-// The space objects have their vbptr at +0: the face handed on is virtual base 2, the cIGZUnknown virtual base 1.
-void *FaceAtZero(void *p)
-{
-    return p ? static_cast<char *>(p) + (*reinterpret_cast<int32_t **>(p))[2] : nullptr;
-}
-void ReleaseAtZero(void *p)
-{
-    char *const base = static_cast<char *>(p) + (*reinterpret_cast<int32_t **>(p))[1];
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(base);
-}
+// nGZSceneDBAnim::cIChannelType (vftable 0xe62678; src/sg/cChannelType.h): the face a channel's SetTarget takes. Only
+// its first slots are named here; nothing in this file calls them.
+class cIChannelType {
+public:
+    virtual uint32_t ComponentCount() = 0; // 0
+    virtual uint32_t Count() = 0;          // 1 (0x9dc260)
+    virtual uint32_t ByteSize() = 0;       // 2 (0x9dc240)
+};
+
+// cIChannelTypeXYZ / cIChannelTypeQ (kRootSpaceIid / kBoneSpaceIid, the part at +0x28 of cChannelTypeXYZ / Q): no slots
+// of their own, only the two virtual bases, so a vbptr at +0 whose word 1 is the persist face (the counted cIGZUnknown)
+// and word 2 the cIChannelType face.
+class cIChannelTypeSpace : public virtual cIGZPersistSerializable2, public virtual cIChannelType {};
 
 // Whether `tag` ends in one of the suffixes the targets leave out (case blind).
 bool SkippedName(const char *tag, size_t length)
@@ -236,13 +234,43 @@ float *QuatRotate(float *out, const float *v, const float *q)
 
 namespace {
 
+// The two functions below change and read MXCSR (SinCos87Float), so the compiler must keep their floating point where
+// it is written.
+#pragma fenv_access(on)
+
+// A result the x87 stores as a float (fstp dword): rounded by the thread's x87 rounding control (fsincos rounds its
+// extended result the same way first, which a directed rounding composes with), not SSE's. `v` is the true value
+// rounded to double; `below` says the true value lies under v when v itself is exact to double precision (cos(x)
+// rounds to 1 and sin(x) to x for tiny x != 0, where the x87's extended result still falls short of them).
+float Float87(double v, int below)
+{
+    float f = static_cast<float>(v); // nearest
+    if (v != v) return f;
+    // -1: the true value is below double(f), +1 above, 0 on it.
+    const int side = double(f) > v ? -1 : double(f) < v ? 1 : below;
+    switch (x87::ControlWord() & 0xc00) {
+    case 0x400: // down
+        if (side < 0) f = std::nextafter(f, -INFINITY);
+        break;
+    case 0x800: // up
+        if (side > 0) f = std::nextafter(f, INFINITY);
+        break;
+    case 0xc00: // toward zero
+        if (f != 0.0f && (f > 0.0f ? side < 0 : side > 0)) f = std::nextafter(f, 0.0f);
+        break;
+    }
+    return f;
+}
+
 // x87 fsincos of a float (the original loads it with fld and stores both results as floats). The x87 ignores precision
-// control here. A NaN comes back quieted in both; an infinity gives the default NaN in both. From 2^63 up the x87 leaves
-// the operand unreduced and pushes nothing: the "cosine" store takes the operand itself and the "sine" store pops an
-// empty register (the default NaN; the x87 stack is left one short, not reproduced). Below that the toolchain's double
-// sine and cosine rounded to float: the x87 reduces by a 66-bit pi, which agrees to float precision while the operand's
-// reduction error (about |x| * 2^-66) stays far under a float ulp of the result, that is for |x| below about 2^20.
-void SinCos87(float x, float &s, float &c)
+// control here, not its rounding control (Float87). A NaN comes back quieted in both; an infinity gives the default
+// NaN in both. From 2^63 up the x87 leaves the operand unreduced and pushes nothing: the "cosine" store takes the
+// operand itself and the "sine" store pops an empty register (the default NaN; the x87 stack is left one short, not
+// reproduced). Below that the toolchain's double sine and cosine rounded to float: the x87 reduces by a 66-bit pi,
+// which agrees to float precision while the operand's reduction error (about |x| * 2^-66) stays far under a float ulp
+// of the result, that is for |x| below about 2^20. The x87 does not look at SSE's rounding mode, and the toolchain's
+// sine, cosine and conversions do: they run at round-to-nearest, and MXCSR (mode and flags) is left as it came.
+void SinCos87Float(float x, float &s, float &c)
 {
     constexpr float kDefaultNaN = std::bit_cast<float>(0xffc00000u);
     const uint32_t bits = std::bit_cast<uint32_t>(x);
@@ -255,12 +283,24 @@ void SinCos87(float x, float &s, float &c)
         c = x;
         s = kDefaultNaN;
     } else {
-        s = static_cast<float>(std::sin(double(x)));
-        c = static_cast<float>(std::cos(double(x)));
+        const unsigned csr = _mm_getcsr();
+        _mm_setcsr(csr & ~0x6000u);
+        const double sine = std::sin(double(x)), cosine = std::cos(double(x));
+        // |sin x| < |x| and cos x < 1 for x != 0.
+        s = Float87(sine, x != 0.0f && sine == double(x) ? (x > 0.0f ? -1 : 1) : 0);
+        c = Float87(cosine, x != 0.0f && cosine == 1.0 ? -1 : 0);
+        _mm_setcsr(csr);
     }
 }
 
+#pragma fenv_access(off)
+
 } // namespace
+
+void SinCos87(float x, float &s, float &c)
+{
+    SinCos87Float(x, s, c);
+}
 
 // 0xc63510 (lane 261111k)
 float *QuatFromAxisAngle(float *out, const float *axis, int32_t stride, float angle)
@@ -336,8 +376,8 @@ float *Matrix3ToEuler(float *out, const float *m, uint32_t order)
             last = Atan2(m[3 * j + i], m[4 * i]);
         }
     }
-    // The sign: the order's top byte, read back from out.
-    const float sign = static_cast<float>(reinterpret_cast<const int8_t *>(out)[15]);
+    // The sign: the order's top byte (signed), as stored in out[3] above.
+    const float sign = static_cast<float>(static_cast<int8_t>(order >> 24));
     out[0] = MulS(sign, first);
     out[1] = MulS(sign, out[1]);
     out[2] = MulS(sign, last);
@@ -526,51 +566,47 @@ void LookAngles(bool yUp, const float *d, float *out)
     const float xx = MulS(d[0], d[0]);
     if (yUp) {
         const float length = Root(AddS(xx, MulS(d[2], d[2])));
-        out[0] = Atan2(Negated(d[1]), length);
-        out[1] = Atan2(d[0], d[2]); // read again: `out` may be `d`
+        out[0] = Atan2Sse(Negated(d[1]), length);
+        out[1] = Atan2Sse(d[0], d[2]); // read again: `out` may be `d`
     } else {
         const float length = Root(AddS(xx, MulS(d[1], d[1])));
-        out[0] = Atan2(Negated(d[2]), length);
-        out[1] = Atan2(Negated(d[0]), d[1]);
+        out[0] = Atan2Sse(Negated(d[2]), length);
+        out[1] = Atan2Sse(Negated(d[0]), d[1]);
     }
     out[2] = 0.0f;
 }
 
 // 0xae4490
-bool CanLookAt(void *subject, cICompositionTreeNode *frame, const float *point)
+bool CanLookAt(cIChoreoQueue *subject, cICompositionTreeNode *frame, const float *point)
 {
-    // receiver: the look-at subject (slots above).
-    const bool able = VirtualCall<bool(__thiscall *)(void *), kSubjectCanLook>(subject);
-    const bool yUp = Slot77IsNotDefault(subject);
-    cICompositionTreeNode *const head =
-        VirtualCall<cICompositionTreeNode *(__thiscall *)(void *, uint32_t), kSubjectNode>(subject, kHeadNodeId);
+    const bool able = subject->HasSkeleton();
+    const bool yUp = LookAtClassIsNotDefault(subject);
+    cICompositionTreeNode *const head = subject->IKTargetNodeConst(static_cast<int32_t>(kHeadNodeId));
     cITransformNode *parent = nullptr, *grandparent = nullptr;
     bool canLook = false;
     if (able && FindNeck(head, parent, grandparent)) {
         // The neck: the grandparent's world transform moved to the parent's position and turned by the subject's turn.
-        cRigidTransform neck = grandparent->GetWorldTransform();
+        nGZCompGeom::RigidTransform3 neck = ToRigid(grandparent->GetWorldTransform());
         const cRigidTransform local = parent->GetLocalTransform();
         nGZCompGeom::Vec3 at{local.mValues[0], local.mValues[1], local.mValues[2]};
-        Rigid(&neck)->TransformPoint(&at);
-        std::memcpy(neck.mValues, &at, sizeof at);
-        // receiver: the look-at subject.
-        const uint8_t *turnHolder = VirtualCall<const uint8_t *(__thiscall *)(void *), kSubjectTurn>(subject);
-        float turn[4], turned[4];
-        std::memcpy(turn, turnHolder + kTurnOffset, sizeof turn);
-        QuatMultiply(turned, neck.mValues + 3, turn);
-        std::memcpy(neck.mValues + 3, turned, sizeof turned);
-        cRigidTransform inverse = neck;
-        Rigid(&inverse)->Invert();
+        neck.TransformPoint(&at);
+        neck.translation = at;
+        float turned[4];
+        QuatMultiply(turned, neck.rotation, subject->HeadLocalTransform()->rotation);
+        std::memcpy(neck.rotation, turned, sizeof turned);
+        nGZCompGeom::RigidTransform3 inverse = neck;
+        inverse.Invert();
 
         // The point in the neck's frame.
-        cRigidTransform target = frame->GetWorldTransform();
+        nGZCompGeom::RigidTransform3 target = ToRigid(frame->GetWorldTransform());
         nGZCompGeom::Vec3 p{point[0], point[1], point[2]};
-        Rigid(&target)->TransformPoint(&p);
-        std::memcpy(target.mValues, &p, sizeof p);
-        Rigid(&target)->Compose(Rigid(&inverse));
+        target.TransformPoint(&p);
+        target.translation = p;
+        target.Compose(&inverse);
 
+        const float direction[3] = {target.translation.x, target.translation.y, target.translation.z};
         float angles[3], held[3];
-        LookAngles(yUp, target.mValues, angles);
+        LookAngles(yUp, direction, angles);
         canLook = !ClampLookAngles(angles, held);
     }
     if (grandparent) grandparent->Release();
@@ -623,113 +659,99 @@ cITransformNode *FindNodeByTagCrc(uint32_t crc, cICompositionTreeNode *node, int
 }
 
 // 0xae37c0
-bool FindIKTargetNode(cICompositionTreeNode *self, void *rig, void *target, uint32_t *id, cICompositionTreeNode **node,
-                      void **bone)
+bool FindIKTargetNode(cICompositionTreeNode *owner, cIChoreoRequestAnim *rig, cIIKTarget *target, uint32_t *id,
+                      cICompositionTreeNode **node, void **bone)
 {
-    using Word = uint32_t(__thiscall *)(void *);
     *node = nullptr;
     *bone = nullptr;
-    // receiver: the IK target.
-    const uint32_t kind = VirtualCall<Word, kTargetKind>(target);
-    if (kind == kKindRigNode) {
-        // receiver: the rig.
-        if (!VirtualCall<Word, kRigHasNode>(rig)) return false;
-        *node = VirtualCall<cICompositionTreeNode *(__thiscall *)(void *, uint32_t), kRigNode>(rig, 0);
+    const uint32_t kind = target->GetFlag();
+    if (kind == kKindOther) {
+        if (!rig->TargetCount()) return false;
+        // The request's first target is a scene node.
+        *node = static_cast<cICompositionTreeNode *>(rig->Target(0));
     } else if (kind == kKindSelf) {
-        *node = self;
+        *node = owner;
     }
     if (!*node) return true;
 
-    void *const rigBase = VirtualBase(rig, 2); // vbtable entry 2: the second virtual base
-    // receiver: the rig's second virtual base.
-    const bool altId = VirtualCall<bool(__thiscall *)(void *), kRigBaseUsesAltId>(rigBase);
-    // receiver: the IK target.
-    auto nameId = [&] { return altId ? VirtualCall<Word, kTargetAltNameId>(target) : VirtualCall<Word, kTargetNameId>(target); };
+    cIChoreoRequest *const request = rig;
+    const bool mirrored = request->IsMirrored();
+    auto nameId = [&] { return mirrored ? target->GetCrc2() : target->GetCrc1(); };
     const uint32_t first = nameId();
     if (first == 0) {
-        (*node)->FindExtension(kBoneDataIid, bone, nullptr);
+        (*node)->FindExtension(cIBoneDataExtension::kIid, bone, nullptr);
         return *node != nullptr;
     }
     if (first == kRootTargetId) {
         *id = first;
-        (*node)->FindExtension(kBoneDataIid, bone, nullptr);
+        (*node)->FindExtension(cIBoneDataExtension::kIid, bone, nullptr);
         return true;
     }
     // (The original also makes an empty cRZString here and destroys it unused: nothing to see from outside.)
     *id = nameId(); // asked again
     if (void *const face = AnimatedFaceOf(*node)) {
-        // receiver: the animated face (sg/SGUtilities.h, the choreography section): the first id, not the stored one.
-        *node = VirtualCall<cICompositionTreeNode *(__thiscall *)(void *, uint32_t, void **), kAnimatedFindTarget>(
-            face, first, bone);
+        // The animated face is the node's choreography queue: the first id, not the stored one.
+        cIBoneDataExtension *boneData = nullptr;
+        *node = static_cast<cIChoreoQueue *>(face)->IKTargetPair(static_cast<int32_t>(first), &boneData);
+        *bone = boneData;
         return *node != nullptr;
     }
-    // receiver: the rig's second virtual base, then the object it answers.
-    void *const settings = VirtualCall<void *(__thiscall *)(void *), kRigBaseSettings>(rigBase);
-    const int32_t skipFlag = VirtualCall<int32_t(__thiscall *)(void *), kSettingsSkipFlag>(settings);
-    *node = FindNodeByTagCrc(*id, *node, skipFlag);
-    if (*node) (*node)->FindExtension(kBoneDataIid, bone, nullptr);
+    cIChoreoQueue *const queue = static_cast<cIChoreoQueue *>(request->Node());
+    *node = FindNodeByTagCrc(*id, *node, queue->SkipFlag());
+    if (*node) (*node)->FindExtension(cIBoneDataExtension::kIid, bone, nullptr);
     return *node != nullptr;
 }
 
 // 0xae3fb0
-bool CanFindIKTargets(void *subject, cICompositionTreeNode *other, void *chains, bool alt, bool *otherMissing)
+bool CanFindIKTargets(cIChoreoQueue *subject, cICompositionTreeNode *other, cIAnimResourceConst *resource,
+                      bool mirrored, bool *otherMissing)
 {
-    using Word = uint32_t(__thiscall *)(void *);
-    using At = void *(__thiscall *)(void *, uint32_t);
-    // receiver: the subject's first virtual base, then the object it answers (asked for the model node).
-    void *const holder = VirtualCall<void *(__thiscall *)(void *), kSubjectModel>(VirtualBase(subject, 1));
     cICompositionTreeNode *model = nullptr;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(holder, cICompositionTreeNode::kIid,
-                                                                    reinterpret_cast<void **>(&model));
-    void *const face = other ? AnimatedFaceOf(other) : nullptr;
+    subject->GetOwner()->QueryInterface(cICompositionTreeNode::kIid, reinterpret_cast<void **>(&model));
+    cIChoreoQueue *const otherQueue = other ? static_cast<cIChoreoQueue *>(AnimatedFaceOf(other)) : nullptr;
 
+    // Every IK target of every chain of every animation target must have its node.
     const auto check = [&]() -> bool {
-        // receivers: `chains`, each chain, each link, each target (slots in the anonymous namespace).
-        const uint32_t chainCount = VirtualCall<Word, kChainsCount>(chains);
-        for (uint32_t i = 0; i < chainCount; ++i) {
-            void *const chain = VirtualCall<At, kChainsChain>(chains, i);
-            const uint32_t linkCount = VirtualCall<Word, kChainLinkCount>(chain);
-            for (uint32_t j = 0; j < linkCount; ++j) {
-                void *const link = VirtualCall<At, kChainLink>(chain, j);
-                const uint32_t at = alt ? VirtualCall<Word, kLinkAltNodeId>(link) : VirtualCall<Word, kLinkNodeId>(link);
-                // receiver: the subject.
-                if (at != 0 && !VirtualCall<At, kSubjectNode>(subject, at)) {
+        const uint32_t animTargetCount = resource->TargetCount();
+        for (uint32_t i = 0; i < animTargetCount; ++i) {
+            ifaces::cIAnimTarget *const animTarget = resource->GetTarget(i);
+            const uint32_t chainCount = animTarget->ChainsCount();
+            for (uint32_t j = 0; j < chainCount; ++j) {
+                cIIKChain *const chain = static_cast<cIIKChain *>(animTarget->ChainsAt(j));
+                // The subject node the chain hangs from.
+                const uint32_t at = mirrored ? chain->GetSwappedName8Crc() : chain->GetName8Crc();
+                if (at != 0 && !subject->IKTargetNodeConst(static_cast<int32_t>(at))) {
                     *otherMissing = false;
                     return false;
                 }
-                const uint32_t targetCount = VirtualCall<Word, kLinkTargetCount>(link);
+                const uint32_t targetCount = chain->GetTargetCount();
                 for (uint32_t k = 0; k < targetCount; ++k) {
-                    void *const target = VirtualCall<At, kLinkTarget>(link, k);
-                    const uint32_t kind = VirtualCall<Word, kTargetKind>(target);
-                    void *finder; // answers slot 49 (id): the animated face or the subject
+                    cIIKTarget *const target = chain->GetTargetAt(k);
+                    const uint32_t kind = target->GetFlag();
+                    cIChoreoQueue *finder; // the queue whose IK target nodes are looked through, if any
                     if (kind == kKindOther) {
                         if (!other) {
                             *otherMissing = true;
                             return false;
                         }
-                        finder = face;
+                        finder = otherQueue;
                     } else if (kind == kKindSelf) {
                         if (!model) continue;
                         finder = subject;
                     } else {
                         continue;
                     }
-                    const uint32_t id =
-                        alt ? VirtualCall<Word, kTargetAltNameId>(target) : VirtualCall<Word, kTargetNameId>(target);
+                    const uint32_t id = mirrored ? target->GetCrc2() : target->GetCrc1();
                     if (id == 0) continue;
                     if (id == kRootTargetId) return true;
-                    void *found;
+                    cICompositionTreeNode *found;
                     if (finder) {
-                        found = VirtualCall<At, kAnimatedFindNode>(finder, id);
+                        found = finder->IKTargetNodeConst(static_cast<int32_t>(id));
                     } else {
                         // Only `other` with no animated face: by the target's name.
-                        using Text = const char *(__thiscall *)(void *);
                         // ORIGINAL-BUG: a null name is copied all the same (a null fault in the copy).
-                        const std::string name(alt ? VirtualCall<Text, kTargetAltName>(target)
-                                                   : VirtualCall<Text, kTargetName>(target));
-                        // receiver: the subject.
-                        const int32_t skipFlag = VirtualCall<int32_t(__thiscall *)(void *), kSubjectSkipFlag>(subject);
-                        found = FindNodeByNameConst(name.c_str(), other, skipFlag);
+                        const std::string name(mirrored ? target->GetSwappedName() : target->GetName());
+                        found = FindNodeByNameConst(name.c_str(), other, subject->SkipFlag());
                     }
                     if (!found) {
                         *otherMissing = kind == kKindOther;
@@ -746,120 +768,106 @@ bool CanFindIKTargets(void *subject, cICompositionTreeNode *other, void *chains,
 }
 
 // 0xae2e70
-void ShowPlayingAnimations(cICompositionTreeNode *node, void *display)
+void ShowPlayingAnimations(cICompositionTreeNode *node, const char *display)
 {
-    void *queue = nullptr;
-    if (node->FindExtension(kQueueIid, &queue, nullptr)) {
-        ClearNodeTextLabels(node, static_cast<const char *>(display));
+    cIChoreoQueue *queue = nullptr;
+    if (node->FindExtension(cIChoreoQueue::kIid, reinterpret_cast<void **>(&queue), nullptr)) {
+        ClearNodeTextLabels(node, display);
         const uint32_t tagColour = kLabelColour;
-        AddNodeTextLabel(node, static_cast<const char *>(display), &tagColour, GetNodeTag(node));
-        // receiver: the animated face (cIChoreoQueue), then each entry, its animation and the animation's resource.
-        const int32_t count = VirtualCall<int32_t(__thiscall *)(void *), kQueueCount>(queue);
+        AddNodeTextLabel(node, display, &tagColour, GetNodeTag(node));
+        const int32_t count = queue->RequestCount();
         for (int32_t i = 0; i < count; ++i) {
-            void *const entry = VirtualCall<void *(__thiscall *)(void *, int32_t), kQueueEntry>(queue, i);
-            if (!entry) continue;
-            AddRefThroughBase(entry);
-            if (VirtualCall<bool(__thiscall *)(void *), kEntryActive>(entry) &&
-                !VirtualCall<bool(__thiscall *)(void *), kEntryDone>(entry)) {
-                void *animation = nullptr;
-                if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(VirtualBase(entry, 1), kAnimationIid,
-                                                                                  &animation)) {
-                    void *const resource =
-                        VirtualCall<void *(__thiscall *)(void *), kAnimationResource>(VirtualBase(animation, 2));
-                    const char *const name =
-                        resource ? VirtualCall<const char *(__thiscall *)(void *), kResourceName>(VirtualBase(resource, 1))
-                                 : nullptr;
+            cIChoreoRequest *const request = queue->RequestAt(i);
+            if (!request) continue;
+            request->AddRef();
+            if (request->HasStarted() && !request->IsDone()) {
+                cIChoreoRequestAnim *clip = nullptr;
+                if (request->QueryInterface(cIChoreoRequestAnim::kIid, reinterpret_cast<void **>(&clip))) {
+                    auto *const resource = static_cast<nGZSceneDBAnim::cIAnimResource *>(clip->Animation());
+                    const char *const name = resource ? resource->GetName() : nullptr;
                     if (name && *name) {
                         const uint32_t colour = kLabelColour;
-                        AddNodeTextLabel(node, static_cast<const char *>(display), &colour, name);
+                        AddNodeTextLabel(node, display, &colour, name);
                     }
                 }
-                if (animation) ReleaseThroughBase(animation);
+                if (clip) clip->Release();
             }
-            ReleaseThroughBase(entry);
+            request->Release();
         }
     }
-    if (queue) ReleaseThroughBase(queue);
+    if (queue) queue->Release();
 }
 
 // 0xae6290
-bool MakeIKTargetsFromNames(void *animatable, void **out)
+bool MakeIKTargetsFromNames(cIChoreoQueue *animatable, void **out)
 {
-    using Object = void *(__thiscall *)(void *);
-    using Step = cICompositionTreeNode *(__thiscall *)(void *, void **);
-    CreateObject(kIkSetClass, kIkSetIid, out);
-    void *list = nullptr;
-    CreateObject(kTargetListClass, kTargetListIid, &list);
+    CreateObject(nGZSceneDBAnim::cAnimResource::kTypeId, cIAnimResourceConst::kIid, out);
+    ifaces::cIAnimTarget *animTarget = nullptr;
+    CreateObject(nGZSceneDBAnim::cAnimTarget::kTypeId, kAnimTargetIid, reinterpret_cast<void **>(&animTarget));
     // ORIGINAL-BUG: neither creation is checked: a failed one faults on the calls that follow.
-    RawSlot<kSetList>(*out, list); // receiver: the set (then the list, then the set)
-    RawSlot<kListSlot9>(list, 1u);
-    RawSlot<kSetMode3>(*out, 0u);
-    RawSlot<kSetMode14>(*out, 2u);
+    cIAnimResourceConst *const animation = static_cast<cIAnimResourceConst *>(*out);
+    animation->AddTarget(animTarget);
+    animTarget->SetKind(kNewTargetKind);
+    animation->SetWord0AsFloat(0.0f);
+    animation->SetRecordField8Bits8To11(kRecordBits8To11);
 
     bool result = false;
-    void *model = nullptr;
-    // receiver: the subject's first virtual base (asked twice), then the holder it answers.
-    void *const subjectBase = VirtualBase(animatable, 1);
-    if (VirtualCall<Object, kSubjectModel>(subjectBase)) {
-        void *const holder = VirtualCall<Object, kSubjectModel>(subjectBase);
-        if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(holder, kModelIid, &model)) {
-            void *rootSpace = nullptr;
-            CreateObject(kRootSpaceClass, kRootSpaceIid, &rootSpace);
-            // receiver: the subject (its own slots: the root, then the node walk).
-            cICompositionTreeNode *const root = VirtualCall<cICompositionTreeNode *(__thiscall *)(void *),
-                                                            kAnimatableRoot>(animatable);
-            void *boneSpace = nullptr;
-            CreateObject(kBoneSpaceClass, kBoneSpaceIid, &boneSpace);
-            void *cursor; // the walk's parent cell: an object whose slot 9 answers the parent's rotation, or null
-            for (cICompositionTreeNode *node = VirtualCall<Step, kAnimatableFirst>(animatable, &cursor); node;
-                 node = VirtualCall<Step, kAnimatableNext>(animatable, &cursor)) {
-                const char *const tag = GetNodeTag(node);
-                if (!tag) continue;
-                const size_t length = std::strlen(tag);
-                if (length == 0 || SkippedName(tag, length)) continue;
+    cICompositionTreeNode *model = nullptr;
+    // (The owner is asked twice: once for the test, once for the model.)
+    if (animatable->GetOwner() &&
+        animatable->GetOwner()->QueryInterface(cICompositionTreeNode::kIid, reinterpret_cast<void **>(&model))) {
+        cIChannelTypeSpace *rootSpace = nullptr;
+        CreateObject(kRootSpaceClass, kRootSpaceIid, reinterpret_cast<void **>(&rootSpace));
+        cICompositionTreeNode *const root = animatable->Skeleton();
+        cIChannelTypeSpace *boneSpace = nullptr;
+        CreateObject(kBoneSpaceClass, kBoneSpaceIid, reinterpret_cast<void **>(&boneSpace));
+        // The walk's parent bone data, or null (FirstIKTarget and NextIKTarget always write it).
+        cIBoneDataExtension *parentBone = nullptr;
+        for (cICompositionTreeNode *node = animatable->FirstIKTarget(&parentBone); node;
+             node = animatable->NextIKTarget(&parentBone)) {
+            const char *const tag = GetNodeTag(node);
+            if (!tag) continue;
+            const size_t length = std::strlen(tag);
+            if (length == 0 || SkippedName(tag, length)) continue;
 
-                void *target = nullptr;
-                CreateObject(kTargetClass, kTargetIid, &target);
-                // receiver: the new target. ORIGINAL-BUG: a failed creation is called through null.
-                using Space = uint32_t(__thiscall *)(void *, void *, uint32_t);
-                float values[3];
-                if (node == root) {
-                    VirtualCall<Space, kTargetSpace>(target, FaceAtZero(rootSpace), kRootSpaceKind);
-                    cRigidTransform local = node->GetLocalTransform();
-                    std::memcpy(values, local.Translation(), sizeof values);
-                } else {
-                    VirtualCall<Space, kTargetSpace>(target, FaceAtZero(boneSpace), kBoneSpaceKind);
-                    cRigidTransform local = node->GetLocalTransform();
-                    float rotation[4];
-                    std::memcpy(rotation, local.mValues + 3, sizeof rotation);
-                    if (cursor) {
-                        // receiver: the walk's parent object.
-                        const float *const parent = VirtualCall<const float *(__thiscall *)(void *), kCursorRotation>(cursor);
-                        float inverse[4];
-                        QuatInverse(inverse, parent);
-                        QuatMultiply(rotation, inverse, rotation);
-                    }
-                    float euler[3];
-                    QuatToEuler(euler, rotation, kEulerOrder);
-                    for (int i = 0; i < 3; ++i) values[i] = MulS(euler[i], kDegreesPerRadian);
+            cISharedChannelCubicKeys *channel = nullptr;
+            CreateObject(kCubicKeysClass, kCubicKeysIid, reinterpret_cast<void **>(&channel));
+            // ORIGINAL-BUG: a failed creation is called through null.
+            float values[3];
+            if (node == root) {
+                // The root's channel: its translation.
+                channel->SetTarget(static_cast<cIChannelType *>(rootSpace), kRootSpaceKind);
+                cRigidTransform local = node->GetLocalTransform();
+                std::memcpy(values, local.Translation(), sizeof values);
+            } else {
+                // Every other node's: its rotation relative to its parent bone's, as Euler angles in degrees.
+                channel->SetTarget(static_cast<cIChannelType *>(boneSpace), kBoneSpaceKind);
+                cRigidTransform local = node->GetLocalTransform();
+                float rotation[4];
+                std::memcpy(rotation, local.mValues + 3, sizeof rotation);
+                if (parentBone) {
+                    float inverse[4];
+                    QuatInverse(inverse, parentBone->GetQuaternion());
+                    QuatMultiply(rotation, inverse, rotation);
                 }
-                RawSlot<kTargetTag>(target, tag);
-                for (uint32_t axis = 0; axis < 3; ++axis) RawSlot<kTargetAxis>(target, 1u, axis);
-                for (uint32_t axis = 0; axis < 3; ++axis)
-                    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, float, uint32_t, uint32_t, uint32_t, uint32_t),
-                                kTargetValue>(target, 0u, values[axis], 0u, 0u, axis, 1u);
-                RawSlot<kTargetSlot39>(target, 1u);
-                RawSlot<kTargetSlot12>(target);
-                RawSlot<kListAdd>(list, target); // receiver: the list
-                if (target) RawSlot<2>(target);  // Release
+                float euler[3];
+                QuatToEuler(euler, rotation, kEulerOrder);
+                for (int i = 0; i < 3; ++i) values[i] = MulS(euler[i], kDegreesPerRadian);
             }
-            result = RawSlot<kListCount>(list) != 0; // receiver: the list
-            if (boneSpace) ReleaseAtZero(boneSpace);
-            if (rootSpace) ReleaseAtZero(rootSpace);
+            channel->SetName(tag);
+            for (uint32_t axis = 0; axis < 3; ++axis) channel->ReserveKeys(1, axis);
+            for (uint32_t axis = 0; axis < 3; ++axis) channel->AddKey(0.0f, values[axis], 0.0f, 0.0f, axis, true);
+            channel->SetReplacesBase(true);
+            channel->IsConstant(); // (the answer is not used)
+            animTarget->AddChannel(channel);
+            if (channel) channel->Release();
         }
+        result = animTarget->ChannelsCount() != 0;
+        if (boneSpace) boneSpace->Release();
+        if (rootSpace) rootSpace->Release();
     }
-    if (model) RawSlot<2>(model); // Release (the model's own vtable)
-    if (list) RawSlot<2>(list);
+    if (model) model->Release();
+    if (animTarget) As<ifaces::cIGZPersistSerializable2>(animTarget)->Release();
     return result;
 }
 

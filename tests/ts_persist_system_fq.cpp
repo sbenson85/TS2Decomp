@@ -25,7 +25,9 @@
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSKeyXlate.h"
 #include "ts/DirectoryListing.h"
+#include "directory_listing_code.h"
 #include "ts_persist_system_shape.h"
 
 #include <algorithm>
@@ -398,7 +400,7 @@ PS_TEST(TSPersistSystemFQ_OpenContentFolder, 0x1e3c70)
     patch(0x824624, reinterpret_cast<void *>(&GameDelete));
     // The listing is ours now (DirectoryListing): stand in for the image's methods and ours.
     patch(0x1f58f0, reinterpret_cast<void *>(&ListingCtor));
-    patchOurs(reinterpret_cast<void *>(&DirectoryListingAdapters::Construct), reinterpret_cast<void *>(&ListingCtor));
+    patchOurs(reinterpret_cast<void *>(&DirectoryListingCtorCode), reinterpret_cast<void *>(&ListingCtor));
     patch(0x1f6dd0, reinterpret_cast<void *>(&ListingFirst));
     patchOurs(MemberCode(&DirectoryListing::First), reinterpret_cast<void *>(&ListingFirst));
     patch(0x1f64f0, reinterpret_cast<void *>(&ListingEntry));
@@ -408,18 +410,19 @@ PS_TEST(TSPersistSystemFQ_OpenContentFolder, 0x1e3c70)
     patch(0x1f61e0, reinterpret_cast<void *>(&ListingNext));
     patchOurs(MemberCode(&DirectoryListing::Next), reinterpret_cast<void *>(&ListingNext));
     patch(0x1f6090, reinterpret_cast<void *>(&ListingDtor));
-    patchOurs(reinterpret_cast<void *>(&DirectoryListingAdapters::Destruct), reinterpret_cast<void *>(&ListingDtor));
+    patchOurs(reinterpret_cast<void *>(&DirectoryListingDtorCode), reinterpret_cast<void *>(&ListingDtor));
     patch(0x1c0c07, reinterpret_cast<void *>(&FileConstruct));
-    patchOurs(MemberCode(static_cast<CtorString>(&cRZFile::Construct)), reinterpret_cast<void *>(&FileConstruct));
+    patchOurs(const_cast<uint8_t *>(&cRZFile_StringConstructor), reinterpret_cast<void *>(&FileConstruct));
     patch(0x1c0e6d, reinterpret_cast<void *>(&FileDestruct));
-    patchOurs(MemberCode(&cRZFile::Destruct), reinterpret_cast<void *>(&FileDestruct));
+    patchOurs(const_cast<uint8_t *>(&cRZFile_Destructor), reinterpret_cast<void *>(&FileDestruct));
     patch(0x1c285d, reinterpret_cast<void *>(&FileOpen));
-    patchOurs(MemberCode(&cRZFile::Open), reinterpret_cast<void *>(&FileOpen));
+    patchOurs(shape::OurVirtualBody<cRZFile>(&cRZFile::Open), reinterpret_cast<void *>(&FileOpen));
     patch(0x1e6e80, reinterpret_cast<void *>(&KeyStand));
     patchOurs(shape::MemberCode(&cTSPersistSystem::MakePathKey), reinterpret_cast<void *>(&KeyStand));
     patch(0x1e7230, reinterpret_cast<void *>(&SetUpStand));
     patchOurs(shape::MemberCode(&cTSPersistSystem::SetUpSegment), reinterpret_cast<void *>(&SetUpStand));
     patch(0x1dab60, reinterpret_cast<void *>(&FiltersStand));
+    patchOurs(reinterpret_cast<void *>(&InstallSegmentKeyTranslations), reinterpret_cast<void *>(&FiltersStand));
     patch(0x1e9b50, reinterpret_cast<void *>(&GroupsStand));
     patch(0x1e97b0, reinterpret_cast<void *>(&RangesStand));
     patchOurs(shape::MemberCode(&cTSPersistSystem::IndexSegmentGroups), reinterpret_cast<void *>(&GroupsStand));

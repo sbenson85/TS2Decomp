@@ -5,7 +5,8 @@
 // slot 89 gives a caption (empty or not), slot 126 answers the caption resource key property 0x0b31771a (a value of
 // 16 bytes with zero words sometimes, another size, or absent) and the tooltip property 0xbaca6879 (a counted source whose
 // flags have the texts bit or not, whose slot 62 answers true with a set of eight texts some empty, or false), and slot 128
-// (the property walk, whose callback is the original 0x86e7aa on both sides) is logged. Compared: the script text, the
+// (the property walk, whose callback is checked per side: 0x86e7aa on the original side and &WriteWindowPropertyVisitor
+// on ours; tests/gz_legacy_script_visitor.cpp tests the callback itself) is logged. Compared: the script text, the
 // counts of the window, the source and the set, the key value's counts and the log.
 #include "code_patch.h"
 #include "difftest.h"
@@ -53,18 +54,21 @@ LegacyText gCaption;
 cRZVariant *gKey;    // the caption resource (null: absent)
 bool gSourceAnswers; // the tooltip property is there
 bool gSetAnswers;    // slot 62 answers true
+uint32_t gVisitedCallback; // callback pointer passed to slot 128 (VisitProperties)
 
 uint32_t GetProperty(drawfx::Fake &, const uint32_t *a)
 {
     drawfx::gLog.back().words[1] = 1; // the out pointer is a stack address
     if (a[0] == kCaptionResourceProperty && gKey) {
         gKey->AddRef();
-        *reinterpret_cast<void **>(uintptr_t(a[1])) = gKey;
+        void *const out = gKey;
+        std::memcpy(reinterpret_cast<void *>(uintptr_t(a[1])), &out, sizeof out);
         return 1;
     }
     if (a[0] == kTooltipProperty && gSourceAnswers) {
         ++gSource.refs;
-        *reinterpret_cast<void **>(uintptr_t(a[1])) = &gSource;
+        void *const out = &gSource;
+        std::memcpy(reinterpret_cast<void *>(uintptr_t(a[1])), &out, sizeof out);
         return 1;
     }
     return 0;
@@ -78,7 +82,13 @@ uint32_t GetCaption(drawfx::Fake &, const uint32_t *) { return drawfx::P(&gCapti
 uint32_t GetTexts(drawfx::Fake &, const uint32_t *a)
 {
     if (!gSetAnswers) return 0;
-    *reinterpret_cast<void **>(uintptr_t(a[1])) = &gSet;
+    void *const out = &gSet;
+    std::memcpy(reinterpret_cast<void *>(uintptr_t(a[1])), &out, sizeof out);
+    return 1;
+}
+uint32_t VisitProperties(drawfx::Fake &, const uint32_t *a)
+{
+    gVisitedCallback = a[0];
     return 1;
 }
 
@@ -100,10 +110,12 @@ ifaces::cIGZWin *Build(uint32_t seed, LegacyText &out)
     if (!Draw(3)) w.id = 0;
     w.flags = Draw(4) ? uint32_t(gRng()) : (Draw(2) ? 0 : ~0u);
     w.f.Settle<117, 3>("aaa");
-    w.f.Settle<128, 2>("ua");
+    w.f.Settle<128, 2>("W0a"); // the callback address differs per side and is verified explicitly via gVisitedCallback
     w.f.On(117, &GetFillColor);
     w.f.On(89, &GetCaption);
     w.f.On(126, &GetProperty);
+    w.f.On(128, &VisitProperties);
+    gVisitedCallback = 0;
     gCaption.mText.FromChar(Draw(3) ? "a caption" : "");
     gKey = Draw(5) ? KeyValue() : nullptr;
     if (gKey) gKey->AddRef();
@@ -149,6 +161,13 @@ DIFF_TEST(LegacyScriptWriter_Common, 0x86f2b8)
             ifaces::cIGZWin *window = Build(seed, out);
             if (side) WriteWindowAttributes(window, &out.mText);
             else ctx.Original<CommonFn>(0x86f2b8)(window, &out.mText);
+            const uint32_t expectedCb = side ? uint32_t(uintptr_t(&WriteWindowPropertyVisitor))
+                                             : uint32_t(uintptr_t(GameAddress<void>(0x86e7aa)));
+            if (gVisitedCallback != expectedCb) {
+                ctx.Fail("LegacyScriptWriter_Common seed %u side %d: VisitProperties callback 0x%08x != expected 0x%08x",
+                         seed, side, gVisitedCallback, expectedCb);
+                return;
+            }
             Finish(results[side], out);
             logs[side] = drawfx::gLog;
         }

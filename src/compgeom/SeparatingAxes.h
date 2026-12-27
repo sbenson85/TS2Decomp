@@ -21,6 +21,8 @@ struct Matrix3x3 {
     float m[9];
     // 0x1a6650 (__thiscall, ret 4; returns this): this = this * b (0x1a5d20 into a temporary, then copied).
     Matrix3x3 *MultiplyBy(const Matrix3x3 *b);
+    // 0x1a5810 (__cdecl; returns out): the diagonal matrix (x, y, z), every other element zero.
+    static Matrix3x3 *__cdecl MakeScale(Matrix3x3 *out, float x, float y, float z);
 };
 static_assert(sizeof(Matrix3x3) == 0x24);
 

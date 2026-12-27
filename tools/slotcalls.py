@@ -13,8 +13,14 @@ RawSlot) that passes an integer template parameter on as the slot of one of thos
 (the form shown is the helper's name). The slot may be a number or a constant defined in the file or a header it
 includes (`kSlot = 23`).
 
+A method that happens to be named Call or PCall (cIGZLua5Thread's) is a named call, not a slot call: one after `->` or
+`.` never counts, nor one whose first argument is a number or a kConstant (a count, where the free helper has its object:
+`PCall(1, 1, 0, true)` on `this`). Known limit: an unqualified member call whose first argument is a variable
+(`PCall(count, 1, 0, true)`) still counts; there is none in the tree today (2026-12-25).
+
 Per call: file:line, the form, the slot, the object expression, the argument count, and the candidates: facts in db/methods
 at that slot, narrowed by what the receiver is known to be, best first:
+  comment  a `// receiver: Class` comment on the call's line names an interface or a class with facts;
   type   the object's declared type (`cIGZIStream *stream`, `ifaces::X *`) is an interface or a class with facts;
   this   `this` (or a member's address) in src/<area>/<Class>.cpp: the facts with that class;
   name   an interface whose name contains the object's identifier (stream -> cIGZIStream, NbrInStream);
@@ -242,9 +248,18 @@ def included(path, text, read=None):
     return out
 
 
+_COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def _blank_comments(text):
+    """Replace // and /* */ comments with spaces (preserving strings and length) so comments can't spoof tokens."""
+    return _COMMENT_OR_STRING.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else " " * len(m.group(0)), text)
+
+
 def find_calls(text, consts, helpers=None):
     calls = []
     taken = set()
+    code_only = None
     forms = list(FORMS) + [(name, re.compile(rf"\b{re.escape(name)}\s*<")) for name in (helpers or {})]
     for form, pat in forms:
         for m in pat.finditer(text):
@@ -309,12 +324,34 @@ def find_calls(text, consts, helpers=None):
                     nargs = len(more or []) - 1 if more else None
                     rest = (more or [])[1:] if more else None
             else:  # Call / PCall
+                # A method that happens to be named Call / PCall (cIGZLua5Thread's) is a named call, not a slot call.
+                # Blank comments first so a comment ending in `.` or `->` cannot mask a free Call<...>(...) on the next line.
+                if code_only is None:
+                    code_only = _blank_comments(text)
+                if code_only[:m.start()].rstrip().endswith(("->", ".")):
+                    continue
+                targs = None
                 if text[i] == "<":
-                    _, i = template_args(text, i)
+                    targs, i = template_args(text, i)
                 if i >= len(text) or text[i] != "(":
                     continue
                 args, _ = call_args(text, i)
+                # Call<kSizeSlot, void>(object, ...): a local helper with the slot as its first template argument
+                # (a number, or a constant named ...Slot...; -1 when the constant is another file's). The Haiku audit
+                # of 2026-12-01 found 167 of these counted as no slot call at all.
+                first = targs[0].strip() if targs else ""
+                if args and (re.fullmatch(r"(?:0x[0-9a-fA-F]+|\d+)[uU]?", first) or re.fullmatch(r"(?:\w+::)*k\w*Slot\w*", first)):
+                    slot = slot_value(first, consts)
+                    slot = -1 if slot is None else slot
+                    taken.add(m.start())
+                    calls.append({"pos": m.start(), "form": form, "slot": slot, "obj": " ".join(args[0].split()),
+                                  "nargs": len(args) - 1, "args": args[1:]})
+                    continue
                 if not args or len(args) < 2:
+                    continue
+                # The free helper's first argument is the object: a literal or a kConstant there is a count, so this
+                # is the method called on `this` (cGZLua5Thread.cpp: PCall(1, 1, 0, true)).
+                if re.fullmatch(r"\s*(?:0x[0-9a-fA-F]+|\d+)[uU]?\s*|\s*(?:\w+::)*k[A-Z]\w*\s*", args[0]):
                     continue
                 slot = slot_value(args[1], consts)
                 if slot is None and not re.fullmatch(r"\s*\w+\s*", args[1]):
@@ -330,11 +367,27 @@ def find_calls(text, consts, helpers=None):
     return calls
 
 
+RECEIVER_COMMENT = re.compile(r"//\s*receiver:\s*([A-Za-z_][\w:]*)")
+
+
 def receiver(obj, text, pos, path, facts_by_iface, classes_with_facts):
     """(how, [iface names]) the object is known to be."""
     o = obj.strip()
     o = re.sub(r"^\(?\s*(?:static_cast|reinterpret_cast)<[^>]*>\((.*)\)\)?$", r"\1", o).strip()
     cls = path.stem.split(".")[0]
+    # `// receiver: nTSWorld::tRoofObject` on the call's line (docs/lane/write.md): the lane's own statement
+    end = text.find("\n", pos)
+    said = RECEIVER_COMMENT.search(text[text.rfind("\n", 0, pos) + 1:end if end >= 0 else len(text)])
+    if said:
+        full, last = said.group(1), said.group(1).split("::")[-1]
+        if last in facts_by_iface:
+            return "comment", [last]
+        for key in (full, last):
+            if key in classes_with_facts:
+                return "comment", sorted(classes_with_facts[key])
+        short = sorted({i for c, v in classes_with_facts.items() if c.split("::")[-1] == last for i in v})
+        if short:
+            return "comment", short
     if o == "this" or o == "&mVTable":
         hit = sorted(classes_with_facts.get(cls, ()))
         if hit:

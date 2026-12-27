@@ -12,9 +12,11 @@
 #define NOMINMAX
 #include "app/ReportBlockers.h"
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "game/game.h"
 #include "rz/cRZString.h"
 #include "rz/cRZTextFile.h"
+#include "shape.h"
 
 #include <windows.h>
 
@@ -227,13 +229,13 @@ struct Reader {
     Reader(const std::string &path, const void *originalVTable) : original(originalVTable)
     {
         std::memset(raw, 0x6d, sizeof(raw));
-        file().Construct(path.c_str());
-        file().mVTable = gRecordingSlots;
+        ::new (raw) cRZTextFile(path.c_str());
+        shape::VTableAt(raw, 0) = static_cast<void **>(const_cast<void *>(static_cast<const void *>(gRecordingSlots)));
     }
     ~Reader()
     {
-        file().mVTable = original;
-        file().Destruct();
+        shape::VTableAt(raw, 0) = static_cast<void **>(const_cast<void *>(original));
+        cRZTextFileAdapters::Destructor(&file(), nullptr);
     }
     cRZTextFile &file() { return *reinterpret_cast<cRZTextFile *>(raw); }
 };
@@ -275,7 +277,7 @@ void RunStringReads(difftest::Context &ctx, const char *label, const FileSpec &s
         gReadCount = 0;
         for (int i = 0; i < reads; ++i) {
             Str out("stale text in the output string, long enough to be on the heap");
-            uint32_t r = side == 0 ? original(&reader.file(), out.S().AsInterface()) : appbase::ReadLineToString(&reader.file(), nullptr, out.S().AsInterface());
+            uint32_t r = side == 0 ? original(&reader.file(), out.S().AsInterface()) : appbase::ReportBlockersAdapters::ReadLineToString(&reader.file(), nullptr, out.S().AsInterface());
             summary += "ret " + std::to_string(r & 0xff) + " out " + Hex(out.S().mString.data(), out.S().mString.size()) + " " + State(reader.file()) + "\n" + Joined() + "\n";
             gLog.clear();
         }
@@ -345,7 +347,7 @@ DIFF_TEST(ReportBlockers_ReadLineToBuffer, kReadLineBuffer)
                 std::memset(buffer, 0xab, sizeof(buffer));
                 uint32_t length = capacities[local() % 8];
                 uint32_t r = side == 0 ? original(&reader.file(), reinterpret_cast<char *>(buffer), &length)
-                                       : appbase::ReadLineToBuffer(&reader.file(), nullptr, reinterpret_cast<char *>(buffer), &length);
+                                       : appbase::ReportBlockersAdapters::ReadLineToBuffer(&reader.file(), nullptr, reinterpret_cast<char *>(buffer), &length);
                 summary += "ret " + std::to_string(r & 0xff) + " length " + std::to_string(length) + " buffer " + Hex(buffer, length < 0x3f0 ? length + 8 : 0x3f8) + " " +
                            State(reader.file()) + "\n" + Joined() + "\n";
                 gLog.clear();
@@ -363,18 +365,11 @@ DIFF_TEST(ReportBlockers_ReadLineToBuffer, kReadLineBuffer)
 // the sandbox's, so both sides' handles are known to it (the ANSI path would use the real CreateFileA).
 namespace {
 
-void SetWideFileFunctions(difftest::Context &ctx, bool on)
-{
-    static const uint32_t globals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-    static const char *const names[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(globals[i]) = on ? difftest::SandboxFunction(names[i]) : nullptr;
-}
-
 } // namespace
 
 DIFF_TEST(ReportBlockers_ReadFileLine, kReadFileLine)
 {
-    SetWideFileFunctions(ctx, true);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     std::mt19937 rng(4404);
     auto original = ctx.Original<uint32_t(__cdecl *)(const char *, int32_t, cRZString *)>(kReadFileLine);
     for (int run = 0; run < 260; ++run) {
@@ -396,7 +391,6 @@ DIFF_TEST(ReportBlockers_ReadFileLine, kReadFileLine)
             ExpectSame(ctx, wide ? "file line, wide" : "file line, narrow", results[0], results[1]);
         }
     }
-    SetWideFileFunctions(ctx, false);
 }
 
 // ---- 0x1acbfb and 0x1ad84c ----

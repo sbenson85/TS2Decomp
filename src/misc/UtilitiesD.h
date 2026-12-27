@@ -10,6 +10,10 @@
 // Returns 1 when a child was found, else 0 (al).
 uint8_t __cdecl FindChildAndSetEnabled(void *window, uint32_t id, uint32_t enabled); // 0x9351fd
 
+// Finds the child button of `window` with id `id` through window slot 45 (cIGZWinBtn, iid 0x8810). If found, returns
+// its IsOn() (slot 8) byte; otherwise returns 0. Always releases whatever the lookup stored in the local pointer.
+uint8_t __cdecl FindChildIsOn(void *window, uint32_t id); // 0x935100
+
 // Origin-relative position: the three origin words at +0x24, +0x28, +0x2c.
 class cUtilitiesDOrigin {
 public:

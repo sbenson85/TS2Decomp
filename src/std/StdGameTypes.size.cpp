@@ -8,15 +8,15 @@
 
 namespace StdGameTypes {
 
-FwRefList::EmplaceOp *__fastcall ConstructFwRefEmplaceOp(FwRefList::EmplaceOp *self, void *, FwRefList::NodeAlloc &alloc,
-                                                        const FwRef &value)
+FwRefList::EmplaceOpAccess *FwRefList::EmplaceOpAccess::Construct(NodeAlloc &alloc, const FwRef &value)
 {
-    [[msvc::forceinline_calls]] return ::new (self) FwRefList::EmplaceOp(alloc, value);
+    [[msvc::forceinline_calls]] ::new (this) EmplaceOp(alloc, value);
+    return this;
 }
 
-void __fastcall DestroyFwRefEmplaceOp(FwRefList::EmplaceOp *self)
+void FwRefList::EmplaceOpAccess::Destroy()
 {
-    [[msvc::forceinline_calls]] std::destroy_at(self);
+    [[msvc::forceinline_calls]] std::destroy_at<EmplaceOp>(this);
 }
 
 RegionMapAccess::Node *RegionMapAccess::EraseNode(Node *where)
@@ -24,11 +24,10 @@ RegionMapAccess::Node *RegionMapAccess::EraseNode(Node *where)
     [[msvc::forceinline_calls]] return erase(const_iterator(where, _Get_scary()))._Ptr;
 }
 
-RegionMapAccess::TempNode *__fastcall ConstructRegionMapTempNode(RegionMapAccess::TempNode *self, void *,
-                                                                RegionMapAccess::NodeAlloc &alloc, RegionMapAccess::Node *head,
-                                                                const RegionMapAccess::value_type &value)
+RegionMapAccess::TempNodeAccess *RegionMapAccess::TempNodeAccess::Construct(NodeAlloc &alloc, Node *head, const value_type &value)
 {
-    [[msvc::forceinline_calls]] return ::new (self) RegionMapAccess::TempNode(alloc, head, value);
+    [[msvc::forceinline_calls]] ::new (this) TempNode(alloc, head, value);
+    return this;
 }
 
 void *__cdecl ProcessHeapAllocate(size_t bytes)
@@ -41,18 +40,18 @@ void __cdecl ProcessHeapDeallocate(void *block, size_t)
     HeapFree(GetProcessHeap(), 0, block);
 }
 
-FwServicePair *__fastcall DeleteFwServicePair(FwServicePair *self, void *, uint32_t flags)
+FwServicePairAccess *FwServicePairAccess::Delete(uint32_t flags)
 {
-    std::destroy_at(self);
-    if (flags & 1) ::operator delete(self, sizeof(FwServicePair));
-    return self;
+    std::destroy_at<FwServicePair>(this);
+    if (flags & 1) ::operator delete(this, sizeof(FwServicePair));
+    return this;
 }
 
-FwPriorityPair *__fastcall DeleteFwPriorityPair(FwPriorityPair *self, void *, uint32_t flags)
+FwPriorityPairAccess *FwPriorityPairAccess::Delete(uint32_t flags)
 {
-    std::destroy_at(self);
-    if (flags & 1) ::operator delete(self, sizeof(FwPriorityPair));
-    return self;
+    std::destroy_at<FwPriorityPair>(this);
+    if (flags & 1) ::operator delete(this, sizeof(FwPriorityPair));
+    return this;
 }
 
 void __cdecl FreeFwServiceMapNode(std::allocator<FwServiceMapAccess::Node> &alloc, FwServiceMapAccess::Node *node)

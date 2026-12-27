@@ -8,7 +8,8 @@
 // bodies), and destroy it with the game's destructor 0x3c81c0. On the second side 0x3c7cb0 is patched to our compiler's
 // constructor of the template (cLightT_ShadeLight_Constructor), which with flag 0 builds the cSGResource part, the node
 // and the referent exactly where the game's does. Every word the object holds, the vbtable's entries, the referrers by id,
-// the blocks freed and the fakes' counts are compared.
+// the blocks freed and the fakes' counts are compared. The template constructor's base chain runs on both sides: the
+// behaviour 0x3a3f10, the object-graph node 0x3a3fa0 and the referent node 0x3a4000 on the original's, ours on ours.
 #include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"

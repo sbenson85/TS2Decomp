@@ -1,7 +1,6 @@
 // The vertex and index arrays (lane NJ, rendering R3b item 1): src/gz/cVertexArrayDX.h.
 #include "gz/cVertexArrayDX.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cDeviceDX.h"
 #include "ifaces/cIDeviceEnum.h"
@@ -16,8 +15,7 @@ namespace array_detail {
 void Check(HRESULT hr, uint32_t line)
 {
     if (FAILED(hr))
-        LogD3DError(static_cast<uint32_t>(hr),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<const char>(kArraySourceFileRva))), line);
+        LogD3DError(hr, ts2_rva_d9e2f8, line);
 }
 
 ifaces::cIDeviceResourceManager *Manager(cIDeviceDX *device)
@@ -61,7 +59,7 @@ UsagePool ChooseUsagePool(cIDeviceDX *device, uint32_t kind)
     return kTable[index & 3];
 }
 
-void *PoolAlloc(uint32_t rva) { return GameAddress<RZFixedAllocatorBase>(rva)->Alloc(); }
+void *PoolAlloc(void *pool) { return static_cast<RZFixedAllocatorBase *>(pool)->Alloc(); }
 
 } // namespace array_detail
 
@@ -321,10 +319,10 @@ template class cDynamicVertexArrayDX<IndexTraits>;
 
 // ---- the leaves ----
 
-void *cStaticVertexComponentArrayDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
+void *cStaticVertexComponentArrayDX::operator new(size_t) { return PoolAlloc(&Pool()); }
 void cStaticVertexComponentArrayDX::operator delete(void *block, size_t)
 {
-    GameAddress<RZFastFixed0x1c>(kPoolRva)->Free(block);
+    reinterpret_cast<RZFastFixed0x1c *>(&Pool())->Free(block);
 }
 cIStaticVertexArray *__cdecl cStaticVertexComponentArrayDX::New() { return new cStaticVertexComponentArrayDX; }
 bool cStaticVertexComponentArrayDX::QueryInterface(uint32_t riid, void **out)
@@ -332,10 +330,10 @@ bool cStaticVertexComponentArrayDX::QueryInterface(uint32_t riid, void **out)
     return Answer(riid, out, kIidStaticVertexComponentArray, kIidStaticVertexComponentArray);
 }
 
-void *cDynamicVertexComponentArrayDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
+void *cDynamicVertexComponentArrayDX::operator new(size_t) { return PoolAlloc(&Pool()); }
 void cDynamicVertexComponentArrayDX::operator delete(void *block, size_t)
 {
-    GameAddress<RZFastFixed0x28>(kPoolRva)->Free(block);
+    reinterpret_cast<RZFastFixed0x28 *>(&Pool())->Free(block);
 }
 cIDynamicVertexArray *__cdecl cDynamicVertexComponentArrayDX::New() { return new cDynamicVertexComponentArrayDX; }
 bool cDynamicVertexComponentArrayDX::QueryInterface(uint32_t riid, void **out)
@@ -357,16 +355,16 @@ uint32_t cDynamicVertexComponentArrayDX::Reserve(uint32_t stride, uint32_t count
     return answer;
 }
 
-void *cStaticVertexIndexArrayDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
-void cStaticVertexIndexArrayDX::operator delete(void *block, size_t) { GameAddress<RZFastFixed0x1c>(kPoolRva)->Free(block); }
+void *cStaticVertexIndexArrayDX::operator new(size_t) { return PoolAlloc(&Pool()); }
+void cStaticVertexIndexArrayDX::operator delete(void *block, size_t) { reinterpret_cast<RZFastFixed0x1c *>(&Pool())->Free(block); }
 cIStaticVertexArray *__cdecl cStaticVertexIndexArrayDX::New() { return new cStaticVertexIndexArrayDX; }
 bool cStaticVertexIndexArrayDX::QueryInterface(uint32_t riid, void **out)
 {
     return Answer(riid, out, kIidStaticVertexIndexArray, kIidStaticVertexIndexArray);
 }
 
-void *cDynamicVertexIndexArrayDX::operator new(size_t) { return PoolAlloc(kPoolRva); }
-void cDynamicVertexIndexArrayDX::operator delete(void *block, size_t) { GameAddress<RZFastFixed0x28>(kPoolRva)->Free(block); }
+void *cDynamicVertexIndexArrayDX::operator new(size_t) { return PoolAlloc(&Pool()); }
+void cDynamicVertexIndexArrayDX::operator delete(void *block, size_t) { reinterpret_cast<RZFastFixed0x28 *>(&Pool())->Free(block); }
 cIDynamicVertexArray *__cdecl cDynamicVertexIndexArrayDX::New() { return new cDynamicVertexIndexArrayDX; }
 bool cDynamicVertexIndexArrayDX::QueryInterface(uint32_t riid, void **out)
 {

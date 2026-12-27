@@ -52,7 +52,7 @@ std::vector<int32_t> Platforms()
 
 // Runs `body(type, platform, record)` over every type byte and platform with a fresh random record each.
 template <class Body>
-void ForEveryRecord(std::mt19937 &rng, int repeats, Body body)
+void ForEveryRecord(fastrandom::FastMt19937 &rng, int repeats, Body body)
 {
     for (int round = 0; round < repeats; ++round)
         for (int type = 0; type < 256; ++type)
@@ -69,7 +69,7 @@ DIFF_TEST(GimexFshRecords_ClassifyRecord, 0x88677e)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kClassifyRecord);
-    std::mt19937 rng(0x88677e);
+    fastrandom::FastMt19937 rng(0x88677e);
     ForEveryRecord(rng, 1, [&](int type, int32_t platform, Buf &record) {
         ++ctx.cases;
         ClearStack();
@@ -85,7 +85,7 @@ DIFF_TEST(GimexFshRecords_ShapeBits, 0x886956)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kShapeBits);
-    std::mt19937 rng(0x886956);
+    fastrandom::FastMt19937 rng(0x886956);
     ForEveryRecord(rng, 1, [&](int type, int32_t platform, Buf &record) {
         ++ctx.cases;
         ClearStack();
@@ -101,7 +101,7 @@ DIFF_TEST(GimexFshRecords_HasCodec, 0x88888f)
 {
     using Fn = uint32_t(__cdecl *)(const uint8_t *, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kHasCodec);
-    std::mt19937 rng(0x88888f);
+    fastrandom::FastMt19937 rng(0x88888f);
     for (int round = 0; round < 60000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -121,7 +121,7 @@ DIFF_TEST(GimexFshRecords_RecordCodec, 0x8888e7)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kRecordCodec);
-    std::mt19937 rng(0x8888e7);
+    fastrandom::FastMt19937 rng(0x8888e7);
     for (int round = 0; round < 60000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -140,7 +140,7 @@ DIFF_TEST(GimexFshRecords_MipLevels, 0x88659e)
 {
     using Fn = int32_t(__cdecl *)(uint8_t *, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kMipLevels);
-    std::mt19937 rng(0x88659e);
+    fastrandom::FastMt19937 rng(0x88659e);
     for (int round = 0; round < 80000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf a = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -168,7 +168,7 @@ DIFF_TEST(GimexFshRecords_MipLevelsAt14, 0x887ea7)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kMipLevelsAt14);
-    std::mt19937 rng(0x887ea7);
+    fastrandom::FastMt19937 rng(0x887ea7);
     for (int round = 0; round < 80000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -189,7 +189,7 @@ DIFF_TEST(GimexFshRecords_RecordLength, 0x88663b)
 {
     using Fn = uint32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kRecordLength);
-    std::mt19937 rng(0x88663b);
+    fastrandom::FastMt19937 rng(0x88663b);
     ForEveryRecord(rng, 1, [&](int type, int32_t platform, Buf &record) {
         ++ctx.cases;
         ClearStack();
@@ -205,7 +205,7 @@ DIFF_TEST(GimexFshRecords_IsSwizzled, 0x88824b)
 {
     using Fn = bool(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kIsSwizzled);
-    std::mt19937 rng(0x88824b);
+    fastrandom::FastMt19937 rng(0x88824b);
     for (int round = 0; round < 40000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -223,7 +223,7 @@ DIFF_TEST(GimexFshRecords_IsKnownRecord, 0x888265)
 {
     using Fn = bool(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kIsKnownRecord);
-    std::mt19937 rng(0x888265);
+    fastrandom::FastMt19937 rng(0x888265);
     ForEveryRecord(rng, 1, [&](int type, int32_t platform, Buf &record) {
         ++ctx.cases;
         ClearStack();
@@ -239,7 +239,7 @@ DIFF_TEST(GimexFshRecords_IsCode, 0x88827a)
 {
     using Fn = bool(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kIsCode);
-    std::mt19937 rng(0x88827a);
+    fastrandom::FastMt19937 rng(0x88827a);
     for (int round = 0; round < 60000; ++round) {
         uint8_t word[8];
         RandomFill(rng, word, 8);
@@ -260,7 +260,7 @@ DIFF_TEST(GimexFshRecords_PaletteEntries, 0x8881f8)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t *, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kPaletteEntries);
-    std::mt19937 rng(0x8881f8);
+    fastrandom::FastMt19937 rng(0x8881f8);
     for (int round = 0; round < 80000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -283,7 +283,7 @@ DIFF_TEST(GimexFshRecords_RecordSize, 0x886b4e)
 {
     using Fn = int32_t(__cdecl *)(const uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kRecordSize);
-    std::mt19937 rng(0x886b4e);
+    fastrandom::FastMt19937 rng(0x886b4e);
     ForEveryRecord(rng, 6, [&](int type, int32_t platform, Buf &record) {
         ++ctx.cases;
         ClearStack();
@@ -299,7 +299,7 @@ DIFF_TEST(GimexFshRecords_RowBytes, 0x885e88)
 {
     using Fn = int32_t(__cdecl *)(int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kRowBytes);
-    std::mt19937 rng(0x885e88);
+    fastrandom::FastMt19937 rng(0x885e88);
     for (int round = 0; round < 100000; ++round) {
         const int32_t width = static_cast<int32_t>(round < 2000 ? round : Pick(rng, {0, 1, 7, 8, 9, 15, 16, 17, 100, 0x7fffffff, 0x80000000, 0xffffffff, rng()}));
         const int32_t bits = static_cast<int32_t>(round % 64 < 40 ? round % 64 : rng() % 80);
@@ -317,7 +317,7 @@ DIFF_TEST(GimexFshRecords_ImageBytes, 0x885eee)
 {
     using Fn = int32_t(__cdecl *)(int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kImageBytes);
-    std::mt19937 rng(0x885eee);
+    fastrandom::FastMt19937 rng(0x885eee);
     for (int round = 0; round < 100000; ++round) {
         const int32_t width = static_cast<int32_t>(Pick(rng, {0, 1, 7, 8, 9, 15, 16, 17, 100, 255, 256, 0x1000, 0x7fffffff, 0xffffffff, rng() % 70}));
         const int32_t rows = static_cast<int32_t>(Pick(rng, {0, 1, 2, 3, 100, 0x7fffffff, 0xffffffff, rng() % 70}));
@@ -337,7 +337,7 @@ DIFF_TEST(GimexFshRecords_RoundToByte, 0x885d30)
 {
     using Fn = int32_t(__cdecl *)(float);
     const Fn original = ctx.Original<Fn>(kRoundToByte);
-    std::mt19937 rng(0x885d30);
+    fastrandom::FastMt19937 rng(0x885d30);
     for (int round = 0; round < 200000; ++round) {
         float value;
         switch (round % 5) {
@@ -377,7 +377,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeText, 0x886652)
 {
     using Fn = void(__cdecl *)(const Directory *, int32_t, uint8_t *);
     const Fn original = ctx.Original<Fn>(kReadShapeText);
-    std::mt19937 rng(0x886652);
+    fastrandom::FastMt19937 rng(0x886652);
     for (int round = 0; round < 3000; ++round) {
         Dir dir(3);
         std::vector<Buf> texts;
@@ -398,7 +398,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeText, 0x886652)
         ClearStack();
         original(dir.Get(), frame, infoA.data());
         ClearStack();
-        ReadShapeText(dir.Get(), frame, infoB.data());
+        ReadShapeText(dir.Get(), frame, reinterpret_cast<gimex::fsh::FshInfo *>(infoB.data()));
         CompareBytes(ctx, "ReadShapeText", round, infoA.data(), infoB.data(), infoA.size());
     }
 }
@@ -408,7 +408,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeExtra, 0x886680)
 {
     using Fn = void(__cdecl *)(const Directory *, int32_t, uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kReadShapeExtra);
-    std::mt19937 rng(0x886680);
+    fastrandom::FastMt19937 rng(0x886680);
     for (int round = 0; round < 3000; ++round) {
         Dir dir(3);
         std::vector<Buf> extras;
@@ -427,7 +427,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeExtra, 0x886680)
         ClearStack();
         original(dir.Get(), frame, infoA.data(), platform);
         ClearStack();
-        ReadShapeExtra(dir.Get(), frame, infoB.data(), platform);
+        ReadShapeExtra(dir.Get(), frame, reinterpret_cast<gimex::fsh::FshInfo *>(infoB.data()), platform);
         CompareBytes(ctx, "ReadShapeExtra", round, infoA.data(), infoB.data(), infoA.size());
     }
 }
@@ -437,7 +437,7 @@ DIFF_TEST(GimexFshRecords_ReadShapePairs, 0x8866ae)
 {
     using Fn = int32_t(__cdecl *)(const Directory *, int32_t, uint8_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kReadShapePairs);
-    std::mt19937 rng(0x8866ae);
+    fastrandom::FastMt19937 rng(0x8866ae);
     for (int round = 0; round < 6000; ++round) {
         Dir dir(3);
         std::vector<Buf> blocks;
@@ -458,7 +458,7 @@ DIFF_TEST(GimexFshRecords_ReadShapePairs, 0x8866ae)
         ClearStack();
         const int32_t a = original(dir.Get(), frame, infoA.data(), platform);
         ClearStack();
-        const int32_t b = ReadShapePairs(dir.Get(), frame, infoB.data(), platform);
+        const int32_t b = ReadShapePairs(dir.Get(), frame, reinterpret_cast<FshInfo *>(infoB.data()), platform);
         if (a != b) ctx.Fail("round %d: original %d, ours %d", round, a, b);
         CompareBytes(ctx, "ReadShapePairs", round, infoA.data(), infoB.data(), infoA.size());
     }
@@ -469,7 +469,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeMarker, 0x88675f)
 {
     using Fn = void(__cdecl *)(const Directory *, int32_t, uint8_t *);
     const Fn original = ctx.Original<Fn>(kReadShapeMarker);
-    std::mt19937 rng(0x88675f);
+    fastrandom::FastMt19937 rng(0x88675f);
     for (int round = 0; round < 2000; ++round) {
         Dir dir(3);
         Buf marker(8);
@@ -482,7 +482,7 @@ DIFF_TEST(GimexFshRecords_ReadShapeMarker, 0x88675f)
         ClearStack();
         original(dir.Get(), frame, infoA.data());
         ClearStack();
-        ReadShapeMarker(dir.Get(), frame, infoB.data());
+        ReadShapeMarker(dir.Get(), frame, reinterpret_cast<gimex::fsh::FshInfo *>(infoB.data()));
         CompareBytes(ctx, "ReadShapeMarker", round, infoA.data(), infoB.data(), infoA.size());
     }
 }
@@ -492,7 +492,7 @@ DIFF_TEST(GimexFshRecords_FaceOffset, 0x885d54)
 {
     using Fn = int32_t(__cdecl *)(int32_t, int32_t, uint32_t, int32_t, int32_t *, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kFaceOffset);
-    std::mt19937 rng(0x885d54);
+    fastrandom::FastMt19937 rng(0x885d54);
     for (int round = 0; round < 100000; ++round) {
         const int32_t levelCount = static_cast<int32_t>(Pick(rng, {1, 2, 3, 5, 8, 12, 0, 0xffffffff, rng() % 14}));
         const int32_t level = static_cast<int32_t>(Pick(rng, {0, 1, 2, 3, 4, 7, 11, 0xffffffff, rng() % 14}));
@@ -518,7 +518,7 @@ DIFF_TEST(GimexFshRecords_NextLevelOffset, 0x885e69)
 {
     using Fn = uint32_t(__cdecl *)(int32_t, int32_t, uint32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kNextLevelOffset);
-    std::mt19937 rng(0x885e69);
+    fastrandom::FastMt19937 rng(0x885e69);
     for (int round = 0; round < 100000; ++round) {
         const int32_t level = static_cast<int32_t>(Pick(rng, {0, 1, 2, 3, 0xffffffff, rng() % 8}));
         const int32_t offset = static_cast<int32_t>(Pick(rng, {0, 1, 7, 100, 0x7fffffff, 0xffffffff, rng() % 5000}));
@@ -540,7 +540,7 @@ DIFF_TEST(GimexFshRecords_AllocateFaces, 0x885c25)
     using Fn = void *(__cdecl *)(int32_t, int32_t, int32_t, int32_t *, int32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(kAllocateFaces);
     HeapFakes heap;
-    std::mt19937 rng(0x885c25);
+    fastrandom::FastMt19937 rng(0x885c25);
     for (int round = 0; round < 20000; ++round) {
         const int32_t width = static_cast<int32_t>(Pick(rng, {0, 1, 2, 4, 8, 16, 33, 64, 256, rng() % 200}));
         const int32_t height = static_cast<int32_t>(Pick(rng, {0, 6, 12, 18, 24, 60, 96, 600, rng() % 700}));
@@ -577,7 +577,7 @@ DIFF_TEST(GimexFshRecords_BlockBits, 0x885cba)
 {
     using Fn = void(__cdecl *)(const uint8_t *, const uint8_t *, int32_t, int32_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kBlockBits);
-    std::mt19937 rng(0x885cba);
+    fastrandom::FastMt19937 rng(0x885cba);
     for (int round = 0; round < 60000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -600,7 +600,7 @@ DIFF_TEST(GimexFshRecords_IsTiled, 0x885def)
 {
     using Fn = uint32_t(__cdecl *)(const uint8_t *, int32_t, uint32_t, uint32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kIsTiled);
-    std::mt19937 rng(0x885def);
+    fastrandom::FastMt19937 rng(0x885def);
     for (int round = 0; round < 100000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
         Buf record = MakeRecord(rng, rng() & 0xff, rng() % 2 == 0);
@@ -626,7 +626,7 @@ struct Built {
     Directory *directory = nullptr;
 };
 
-uint8_t *AllocFilled(std::mt19937 &rng, uint32_t size)
+uint8_t *AllocFilled(fastrandom::FastMt19937 &rng, uint32_t size)
 {
     uint8_t *block = static_cast<uint8_t *>(FakeAllocate(size));
     RandomFill(rng, block, size);
@@ -651,7 +651,7 @@ DIFF_TEST(GimexFshRecords_SplitFaces, 0x88800e)
         int32_t result[2];
         std::vector<uint32_t> snap[2], logs[2];
         for (int side = 0; side < 2; ++side) {
-            std::mt19937 rng(round * 7919 + 13);
+            fastrandom::FastMt19937 rng(round * 7919 + 13);
             ResetHeap(-1);
             const int count = 1 + static_cast<int>(rng() % 3);
             Directory *directory = reinterpret_cast<Directory *>(FakeAllocate(4 + sizeof(Entry) * count));
@@ -706,7 +706,7 @@ DIFF_TEST(GimexFshRecords_FreeDirectory, 0x885f08)
     for (int round = 0; round < 2000; ++round) {
         std::vector<uint32_t> snap[2], logs[2];
         for (int side = 0; side < 2; ++side) {
-            std::mt19937 rng(round * 31 + 5);
+            fastrandom::FastMt19937 rng(round * 31 + 5);
             ResetHeap(-1);
             const int count = static_cast<int>(rng() % 4);
             Directory *directory = reinterpret_cast<Directory *>(FakeAllocate(4 + sizeof(Entry) * (count + 1)));

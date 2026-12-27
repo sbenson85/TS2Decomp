@@ -12,11 +12,13 @@
 //
 // A level-of-detail tag in a name is "SWX" and the two characters after it ("SWX" plus a two-digit level, five
 // characters: FindLod, StripLod).
+#include "rz/GameAllocator.h" // GZServiceAllocator
 #include "world/cSerializableMap.h" // cMapString: the game's cRZString layout with C++ construction
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 class cIGZString;
 class cIGZUnknown;
@@ -146,5 +148,13 @@ int32_t __cdecl StripLod(cIGZString *text);
 // 0xae7af0 (__cdecl): every shape of `node` with more than one referrer (slot 31) replaced by its own copy (a clone,
 // mode 1): all the shared shapes removed first, then each copy added, in list order.
 void __cdecl MakeMaterialsUnique(nGZSceneGraph::cIShapeRefNode *node);
+
+// 0xb61760 (__cdecl): finds the "GameData" extension on `node` and parses its comma-separated "LODs" string into `out`.
+__declspec(noinline) void __cdecl GetResourceNodeLods(nGZSceneGraph::cIResourceNode *node,
+                                                      std::vector<int32_t, GZServiceAllocator<int32_t>> *out);
+// 0xb616c0 (__cdecl): whether `node`'s "LODs" list (GetResourceNodeLods) contains `lod`.
+__declspec(noinline) bool __cdecl ResourceNodeHasLod(nGZSceneGraph::cIResourceNode *node, int32_t lod);
+// 0x3a97f0 (__cdecl): whether any direct child of `node` is a cIResourceNode whose "LODs" list contains `lod`.
+__declspec(noinline) bool __cdecl ObjectHasLod(nGZSceneGraph::cICompositionTreeNode *node, int32_t lod);
 
 } // namespace nTSSG

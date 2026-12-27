@@ -24,9 +24,9 @@
 // Every object the manager reaches is a recording fake (tests/ts_services_fixture.h). The events are ours on both sides
 // (the original's operator new 0x210087 and constructor 0x20ff24 patched to ours, from a pool of real pages) and logged by
 // content wherever the renderer gets one. The original callees are stood in for on the image (both sides call them): the
-// workers of the requests and of HandleEvent, the registry 0x21b370, the id iterators 0x1a9942 / 0x1a98e0 (and ours of 0x1a98e0), the curves
-// 0xc0a6a1 / 0xc0a86a, the memory buffer's constructor / destructor 0x23b4a8 / 0x23b4ce and load 0x21b203, the namers
-// 0x21efa5 / 0x21fd55; and on both sides: the thread id 0x1b9cad, the thread signal 0x9ccaa9 / 0x9ccb13, the message-id
+// workers of the requests and of HandleEvent, the registry 0x21b370, the id iterators 0x1a9942 / 0x1a98e0 (and ours of
+// 0x1a98e0), the curves 0xc0a6a1 / 0xc0a86a, the namers 0x21efa5 / 0x21fd55; and on both sides: the memory buffer's load
+// 0x21b203, the thread id 0x1b9cad, the thread signal 0x9ccaa9 / 0x9ccb13, the message-id
 // walks 0x1c0458 / 0x1c081e, cRZString::Sprintf 0x1ad6f7 and the log line. The startup workers (LoadSoundDefaults,
 // ApplySettings, UpdateSpeakerConfig, UpdateSounds) are ours on both sides here (the persist resource manager never loads
 // the defaults; no settings service; no config object; no sounds): their own tests are at the end of the file.
@@ -35,6 +35,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
+#include "ts_audio_sound_manager_fx.h"
 #include "ts_services_fixture.h"
 
 #include "audio/cTSAudioEvent.h"
@@ -68,50 +69,21 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "vt_pairs.h"
 
 namespace audiosnd_test {
+using namespace audiosnd_fx;
+
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
 constexpr svcfx::ValueKinds kValueKinds[] = {{11, "-d"}};
 
-using svcfx::Blob;
-using svcfx::Ev;
-using svcfx::F;
-using svcfx::Obj;
-using svcfx::P;
-using Mgr = cTSAudioSoundManager;
-
 constexpr uint32_t kTag = 0x7e000000;     // the manager under test
-constexpr uint32_t kPageTag = 0x7d000000; // the event pool's pages
 constexpr uint32_t kBufferTag = 0x7c000000; // the memory buffer's data
 
 enum : unsigned {
     kService = 0, kComFw, kRenderer, kRObj, kDevice, kSvc9C, kVoice, kReverb, kView, kEvMgrSvc, kEvMgr, kIter, kIterEnd,
     kListener, kDemon, kApp, kState, kTesting, kMsg, kStd, kSndEvent, kSndMsg, kSound, kName,
 };
-
-std::mt19937 gRng;
-uint32_t Draw(uint32_t n) { return uint32_t(gRng() % n); }
-uint32_t Roll() { return 0x100u | (gRng() & 1); }
-
-template <class R, class... A> R Slot(void *face, unsigned slot, A... a)
-{
-    auto fn = reinterpret_cast<R(__thiscall *)(void *, A...)>((*static_cast<void ***>(face))[slot]);
-    return fn(face, a...);
-}
-uint8_t *Face(void *object, uint32_t offset) { return static_cast<uint8_t *>(object) + offset; }
-uint32_t Word(const void *m, uint32_t off) { return *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(m) + off); }
-uint32_t Bits(float f)
-{
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return u;
-}
-float Float(uint32_t u)
-{
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 // ---- the world for a seed ----
 struct World {
@@ -123,127 +95,8 @@ struct World {
 World gWorld;
 constexpr uint32_t kThread = 0x7777;
 
-// ---- the event pool (real pages) ----
-constexpr uint32_t kPageSize = 4096;
-constexpr uint32_t kPages = 512;
-constexpr uint32_t kBlocks = 78;
-uint8_t *gPages;
-uint32_t gNextPage, gHighPage;
-RZFixedPage *Page(uint32_t i) { return reinterpret_cast<RZFixedPage *>(gPages + kPageSize * i); }
-RZFixedPage *ChainPage(uint32_t p)
-{
-    RZFixedPage *page = Page(p);
-    uint8_t *first = nullptr;
-    for (uint32_t k = kBlocks; k-- > 0;) {
-        uint8_t *block = gPages + kPageSize * p + 16 + k * 0x34;
-        *reinterpret_cast<uint8_t **>(block) = first;
-        first = block;
-    }
-    page->freeList = first;
-    page->used = 0;
-    page->next = page->prev = page;
-    return page;
-}
-RZFixedPage *__fastcall PoolNewPage(void *, void *)
-{
-    if (gNextPage >= kPages) std::abort();
-    if (gNextPage > gHighPage) gHighPage = gNextPage;
-    return ChainPage(gNextPage++);
-}
-void __fastcall PoolFreePage(void *, void *, RZFixedPage *) {}
-void *gPoolVT[4] = {nullptr, nullptr, reinterpret_cast<void *>(&PoolNewPage), reinterpret_cast<void *>(&PoolFreePage)};
-int32_t __fastcall LockLock(void *, void *) { return 1; }
-int32_t __fastcall LockUnlock(void *, void *) { return 0; }
-void *gLockVT[6] = {nullptr, reinterpret_cast<void *>(&LockLock), reinterpret_cast<void *>(&LockUnlock), nullptr, nullptr, nullptr};
-void BuildPool()
-{
-    if (!gPages) gPages = static_cast<uint8_t *>(VirtualAlloc(nullptr, kPageSize * kPages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    std::memset(gPages, 0x3b, kPageSize * (gHighPage + 1));
-    gNextPage = 0;
-    gHighPage = 0;
-    uint32_t *pool = GameAddress<uint32_t>(cTSAudioEvent::kPool);
-    pool[0] = P(gPoolVT);
-    pool[1] = P(PoolNewPage(nullptr, nullptr));
-    pool[2] = 0;
-    *GameAddress<uint32_t>(cTSAudioEvent::kPoolLock) = P(gLockVT);
-}
-
-// ---- dumping values ----
-void DumpText(Blob &b, const void *text)
-{
-    if (!text) {
-        b.push_back(0xdead0000);
-        return;
-    }
-    const char *chars = Slot<const char *>(const_cast<void *>(text), 5);
-    b.push_back(uint32_t(std::strlen(chars)));
-    for (const char *c = chars; *c; ++c) b.push_back(uint8_t(*c));
-}
-void DumpAny(Blob &b, void *any)
-{
-    if (!any) {
-        b.push_back(0xdead0001);
-        return;
-    }
-    const uint32_t type = Slot<uint32_t>(any, 4);
-    b.push_back(type);
-    if (type == gzany::kTypeString) DumpText(b, reinterpret_cast<void *>(uintptr_t(Word(any, 4))));
-    else if (type == nGZNumerics::AnyVector3::kType)
-        for (uint32_t i = 0; i < 3; ++i) b.push_back(Word(any, 4 + 4 * i));
-    else if (type == gzany::kTypeUint32 || type == gzany::kTypeSint32 || type == gzany::kTypeFloat32)
-        b.push_back(Word(any, 4)); // numbers: data
-    else b.push_back(svcfx::Norm(Word(any, 4))); // a string set, a wrapped clone: a pointer
-}
-// An event by content: its id, every entry (key and value), the message face's object.
-void DumpEvent(Blob &b, cITSAudioEvent *e)
-{
-    if (!e) {
-        b.push_back(0xdead0002);
-        return;
-    }
-    b.push_back(0xe7e70000);
-    b.push_back(e->GetEventId());
-    uint32_t key = 0;
-    void *value = nullptr;
-    for (bool ok = e->GetFirst(&key, &value); ok; ok = e->GetNext(&key, &value)) {
-        b.push_back(key);
-        DumpAny(b, value);
-    }
-    b.push_back(svcfx::Norm(P(e->AsMessage()->GetIGZUnknown())));
-}
-void LogEvent(uint32_t pointer) { DumpEvent(svcfx::gEv, reinterpret_cast<cITSAudioEvent *>(uintptr_t(pointer))); }
-
 // ---- stand-ins on both sides ----
 void __cdecl StandThread(uint32_t *out) { *out = kThread; }
-
-void *gSignalVT[6];
-void __fastcall SignalSignal(void *self, void *)
-{
-    Ev(0x51600001);
-    Ev(svcfx::Norm(P(self)));
-}
-uint32_t __fastcall SignalWait(void *self, void *, uint32_t ms)
-{
-    Ev(0x51600003);
-    Ev(svcfx::Norm(P(self)));
-    Ev(ms);
-    return Roll();
-}
-cRZThreadSignal *__fastcall StandSignal(cRZThreadSignal *self, void *, uint32_t manualReset)
-{
-    Ev(0x9ccaa9);
-    Ev(svcfx::Norm(P(self)));
-    Ev(manualReset);
-    auto *w = reinterpret_cast<uint32_t *>(self);
-    w[0] = P(gSignalVT);
-    w[1] = 0x5150;
-    return self;
-}
-void __fastcall StandSignalEnd(cRZThreadSignal *self, void *)
-{
-    Ev(0x9ccb13);
-    Ev(svcfx::Norm(P(self)));
-}
 
 uint32_t __fastcall StandWalk5(void *self, void *, uint32_t arg, void *obj)
 {
@@ -263,96 +116,28 @@ void __fastcall StandWalk6(void *self, void *, uint32_t arg, void *obj)
     for (uint32_t id : *reinterpret_cast<std::set<uint32_t> *>(self)) Ev(id);
 }
 
-void LogFormatted(const char *format, va_list args)
-{
-    for (const char *f = format; *f; ++f) {
-        if (*f != '%') continue;
-        ++f;
-        unsigned longs = 0;
-        for (; *f && std::strchr("-+ #0123456789.lhI", *f); ++f) longs += *f == 'l';
-        if (!*f) break;
-        if (*f == '%') continue;
-        if (*f == 's') {
-            const char *text = va_arg(args, const char *);
-            Ev(uint32_t(std::strlen(text)));
-        } else if (longs >= 2) {
-            const uint64_t v = va_arg(args, uint64_t);
-            Ev(uint32_t(v));
-            Ev(uint32_t(v >> 32));
-        } else if (std::strchr("eEfFgGaA", *f)) { // a double: its bits
-            const double v = va_arg(args, double);
-            uint64_t bits;
-            std::memcpy(&bits, &v, 8);
-            Ev(uint32_t(bits));
-            Ev(uint32_t(bits >> 32));
-        } else if (*f == 'p') { // the one pointer conversion
-            Ev(svcfx::Norm(va_arg(args, uint32_t)));
-        } else { // the integer conversions: data
-            Ev(va_arg(args, uint32_t));
-        }
-    }
-}
-void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *format, ...)
-{
-    Ev(0x10600);
-    Ev(self->mFirst - P(GameAddress<void>(0)));
-    Ev(self->mSecond);
-    Ev(channel);
-    Ev(level);
-    Ev(P(format) - P(GameAddress<void>(0)));
-    va_list args;
-    va_start(args, format);
-    LogFormatted(format, args);
-    va_end(args);
-}
-cRZString *__cdecl StandSprintf(cRZString *self, const char *format, ...)
-{
-    Ev(0x1ad6f7);
-    Ev(P(format) - P(GameAddress<void>(0)));
-    va_list args;
-    va_start(args, format);
-    va_list copy;
-    va_copy(copy, args);
-    LogFormatted(format, copy);
-    va_end(copy);
-    char text[128];
-    vsnprintf(text, sizeof(text), format, args);
-    va_end(args);
-    self->mString = text;
-    return self;
-}
-struct VtablePatch {
-    void **slot;
-    void *saved;
-    VtablePatch(uint32_t vtable, unsigned index, void *stand) : slot(GameAddress<void *>(vtable + index * 4))
-    {
-        DWORD old;
-        VirtualProtect(slot, 4, PAGE_READWRITE, &old);
-        saved = *slot;
-        *slot = stand;
-    }
-    ~VtablePatch() { *slot = saved; }
-    VtablePatch(const VtablePatch &) = delete;
-    VtablePatch &operator=(const VtablePatch &) = delete;
-};
-
-void *__cdecl GameNew(size_t n) { return ::operator new(n); }
-void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
-
 // ---- stand-ins on the image (the original callees both sides call) ----
 
 // The workers' and handlers' argument words by RVA (svcfx::detail::DumpKinds letters, one per argument).
 constexpr const char *ImplKinds(uint32_t rva)
 {
     // the event handlers: the event (inside the test's block); the request workers: the request's words (data) and
-    // the test's own image addresses
+    // the test's own image addresses. A bool argument is its low byte ('b'): the callers push whatever the register
+    // holds above it, and each worker reads the byte only (0x22001a `mov dl, byte ptr [esp + 8]`, 0x220828 and 0x22011e
+    // `mov al, byte ptr [esp + 4]`, the others `cmp byte ptr [ebp + n], 0` or a push on to such a reader).
     switch (rva) {
-    case 0x21d654: case 0x21db90: case 0x21e9e5: case 0x21ff2c: case 0x22011e: case 0x220828: case 0x220c98: return "d";
-    case 0x21f000: case 0x22001a: case 0x220062: case 0x2200ae: case 0x2201f9: case 0x220269: case 0x2206ca:
-    case 0x2207ac: case 0x2207ea: case 0x2209f1: case 0x221a18: case 0x221b59: case 0x222000: return "dd";
-    case 0x21d882: case 0x21dde7: case 0x21f0cc: case 0x22029e: case 0x220741: case 0x220b67: case 0x221c1e: return "ddd";
-    case 0x21ff8d: case 0x220bf5: case 0x220eec: return "dddd";
-    case 0x21d3ff: case 0x220d0a: return "dddddd";
+    case 0x22011e: case 0x220828: return "b";
+    case 0x21d654: case 0x21db90: case 0x21e9e5: case 0x21ff2c: case 0x220c98: return "d";
+    case 0x21f000: case 0x221a18: return "bd";
+    case 0x22001a: case 0x221b59: case 0x222000: return "db";
+    case 0x220062: case 0x2200ae: case 0x2201f9: case 0x220269: case 0x2206ca:
+    case 0x2207ac: case 0x2207ea: case 0x2209f1: return "dd";
+    case 0x221c1e: return "dbb";
+    case 0x21dde7: case 0x21f0cc: return "dbd";
+    case 0x21d882: case 0x22029e: case 0x220741: case 0x220b67: return "ddd";
+    case 0x21ff8d: case 0x220bf5: case 0x220eec: return "dddb";
+    case 0x21d3ff: return "dddddd";
+    case 0x220d0a: return "dddddb";
     case 0x21d4ff: return "dddp";
     case 0x220835: case 0x2208dc: case 0x22094a: case 0x220af9: return "dp";
     case 0x21de95: case 0x21def7: case 0x21dfae: case 0x21dff1: case 0x21e02d: case 0x21e04a: case 0x21e087:
@@ -416,18 +201,15 @@ Registry *__cdecl StandRegistry(uint32_t a, uint32_t *info)
 {
     Ev(0x21b370);
     Ev(a);
-    for (int i = 0; i < 6; ++i) Ev(i == 1 ? info[i] - P(GameAddress<void>(0)) : info[i]);
+    for (int i = 0; i < 6; ++i)
+        if (i == 1) LogText(reinterpret_cast<const char *>(uintptr_t(info[i])));
+        else Ev(info[i]);
     return &gRegistry;
 }
-// The id iterator 0x1a9942 (vector, cursor): the vector's ids and the cursor's index; holds the vector.
+// The id iterator 0x1a9942 (vector, cursor) for the image's callers: holds the vector as the constructor does. Ours is the
+// real constructor; StandRange logs the ids and cursors both sides' iterators end up with.
 void *__fastcall StandIterator(uint32_t *self, void *, void *vec, uint32_t *cursor)
 {
-    Ev(0x1a9942);
-    const auto &ids = *reinterpret_cast<const std::vector<uint32_t> *>(static_cast<uint8_t *>(vec) + 4);
-    Ev(uint32_t(ids.size()));
-    for (uint32_t id : ids) Ev(id);
-    Ev(uint32_t((*cursor - P(ids.data())) / 4));
-    Ev(Word(vec, 0x10));
     self[0] = 0x17e7a700;
     self[1] = 0;
     self[2] = P(vec);
@@ -443,6 +225,8 @@ void *__fastcall StandRange(uint32_t *out, void *, uint32_t *first, uint32_t *la
     void *vec = reinterpret_cast<void *>(uintptr_t(first[2]));
     const auto &ids = *reinterpret_cast<const std::vector<uint32_t> *>(static_cast<uint8_t *>(vec) + 4);
     Ev(first[2] == last[2]);
+    Ev(uint32_t(ids.size()));
+    for (uint32_t id : ids) Ev(id);
     Ev(uint32_t((first[3] - P(ids.data())) / 4));
     Ev(uint32_t((last[3] - P(ids.data())) / 4));
     Ev(Word(vec, 0x10));
@@ -453,6 +237,8 @@ void *__fastcall StandRange(uint32_t *out, void *, uint32_t *first, uint32_t *la
     out[0] = out[1] = out[2] = 0x0dd0dd00;
     return out;
 }
+// Ours of 0x1a98e0 returns the range by value: cdecl, the hidden result pointer first.
+void *__cdecl StandOurRange(uint32_t *out, uint32_t *first, uint32_t *last) { return StandRange(out, nullptr, first, last); }
 double __fastcall StandCurve(void *self, void *, float x)
 {
     Ev(0xc0a6a1);
@@ -466,30 +252,15 @@ void __fastcall StandCurveLoad(void *self, void *, void *text)
     Ev(svcfx::Norm(P(self)));
     Ev(svcfx::Norm(P(text)));
 }
-void *__fastcall StandBuffer(uint8_t *self, void *)
-{
-    Ev(0x23b4a8);
-    Ev(svcfx::Norm(P(self)));
-    std::memset(self, 0x3c, 0x18);
-    auto *data = ::new (self + 8) std::vector<char>();
-    for (uint32_t i = 0; i < gWorld.bufferBytes; ++i) data->push_back(char(0x41 + i));
-    if (!data->empty()) svcfx::AddRange(data->data(), data->size(), kBufferTag); // its data reaches the reverb
-    return self;
-}
-void __fastcall StandBufferEnd(uint8_t *self, void *)
-{
-    Ev(0x23b4ce);
-    Ev(svcfx::Norm(P(self)));
-    auto *data = reinterpret_cast<std::vector<char> *>(self + 8);
-    std::erase_if(svcfx::gRanges, [&](const svcfx::Range &r) { return r.tag == kBufferTag; });
-    data->~vector();
-}
 uint32_t __fastcall StandBufferLoad(uint8_t *self, void *, const uint32_t *key)
 {
     Ev(0x21b203);
     Ev(svcfx::Norm(P(self)));
     for (int i = 0; i < 4; ++i) Ev(key[i]);
-    const auto *data = reinterpret_cast<const std::vector<char> *>(self + 8);
+    auto *data = reinterpret_cast<std::vector<char> *>(self + 8);
+    for (uint32_t i = 0; i < gWorld.bufferBytes; ++i) data->push_back(char(0x41 + i));
+    std::erase_if(svcfx::gRanges, [&](const svcfx::Range &r) { return r.tag == kBufferTag; });
+    if (!data->empty()) svcfx::AddRange(data->data(), data->size(), kBufferTag); // its data reaches the reverb
     return data->empty() ? 0x100u : Roll(); // the original's at(0) throws on an empty buffer: not reached
 }
 // The namers 0x21efa5 / 0x21fd55 (a, b, out string): a name written on success.
@@ -553,7 +324,10 @@ uint32_t RendererSend(Obj *, uint32_t *a)
     const uint32_t id = e->GetEventId();
     const uint32_t out = e->GetUint32(0xbd63091);
     if (id == 0x8bdf1f98 && out && Draw(3)) *reinterpret_cast<float *>(uintptr_t(out)) = 0.5f + float(Draw(7));
-    if ((id == 0xec150cf5 || id == 0x4e710074) && out && Draw(3)) *reinterpret_cast<uint8_t *>(uintptr_t(out)) = uint8_t(Draw(3));
+    // The answer byte of Query41 / Query55 is 0 or 1: the renderer's handlers (0x21e675, HandleEvent's 0x4e710074 arm)
+    // store the al of the bool workers 0x220c98 / 0x21e9e5 (`xor al, al` or the sound instance's bool slot 62, whose
+    // tail call through +0x38's slot 7 is not traced: the evidence is these bool-shaped compiled boundaries).
+    if ((id == 0xec150cf5 || id == 0x4e710074) && out && Draw(3)) *reinterpret_cast<uint8_t *>(uintptr_t(out)) = uint8_t(Draw(2));
     return r;
 }
 uint32_t RendererFloat(Obj *, uint32_t *a)
@@ -595,7 +369,7 @@ uint32_t IterCurrent(Obj *self, uint32_t *a)
     auto *pair = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
     pair[0] = P(&F(kListener));
     pair[1] = 0x4000 + self->value[0] * 16 + (self->value[1]++ & 15);
-    return 0;
+    return a[0]; // a pair returned by value: the hidden result pointer comes back in eax
 }
 uint32_t IterNext(Obj *self, uint32_t *)
 {
@@ -623,6 +397,7 @@ uint32_t SndEventQuery(Obj *, uint32_t *a)
 uint32_t NameEquals(Obj *, uint32_t *a)
 {
     const char *text = reinterpret_cast<const char *>(uintptr_t(a[0]));
+    LogText(text);
     return gWorld.modeName && std::strcmp(text, gWorld.modeName) == 0 ? 0x101u : 0x100u;
 }
 
@@ -709,9 +484,12 @@ void BuildFakes(uint32_t seed)
     F(kSound).Set(12, 0, 0x2212);
     F(kSound).Set(30, 0, 0x2230);
     F(kSound).Set(31, 0, 0x2231);
-    F(kName).Set(10, "p-", 0, &NameEquals);
+    F(kName).Set(10, "x-", 0, &NameEquals); // the text logged by content
     F(kIterEnd).Set(5, "pdp--", 0x100); // the persist resource manager (0x10faf6c): the tuning values never load here
     for (int i = 0; i < 8; ++i) gStdBlock[i] = uint8_t(rng());
+    // The changed property the message carries is an AnyBoolean, whose value byte (+4) is a bool: the property manager's
+    // conversion writes 0 or 1. It lands in +0x208, which 0x21d654 only tests against 0 (`cmp byte ptr [ecx + 0x208], 0`).
+    gStdBlock[4] &= 1;
 
     gRegistry.clear();
     for (unsigned i = rng() % 7; i-- > 0;) {
@@ -804,7 +582,8 @@ void Dump(Blob &b, void *object, bool ours)
     b.push_back(gFactory ? m[0x20] : Word(m, 0x20));
     words(0x24, 0x40);
     DumpHash(b, m + 0x40, 2, -1);
-    DumpRefList(b, mgr.mList60, false);
+    b.push_back(uint32_t(mgr.mSounds.size()));
+    for (const auto &sound : mgr.mSounds) b.push_back(svcfx::Norm(P(sound.Get())));
     words(0x68, 0x98);
     for (uint32_t off = 0x98; off < 0xa8; off += 4) b.push_back(svcfx::Norm(Word(m, off)));
     b.push_back(uint32_t(mgr.mMessageIds.size()));
@@ -986,12 +765,12 @@ void RunOp(Blob &b, void *object, const Op &op)
             mgr.mUseNameMaps = uint8_t(Draw(3));
             for (unsigned i = Draw(4); i-- > 0;) {
                 const uint64_t id = uint64_t(Draw(3) ? Draw(4) : 0) << 32 | (Draw(4) ? 0x40 + Draw(8) : 0);
-                AudioNameMap &names = Draw(2) ? mgr.mNames348 : mgr.mNames368;
+                AudioNameMap &names = Draw(2) ? mgr.mTrackNames : mgr.mSampleNames;
                 char text[32];
                 std::snprintf(text, sizeof(text), "map-%08x-%u", uint32_t(id), uint32_t(id >> 32));
                 names[id].s.mString = text;
             }
-            for (unsigned i = Draw(3); i-- > 0;) mgr.mObjects[0x40 + Draw(8)] = P(&F(kSound));
+            for (unsigned i = Draw(3); i-- > 0;) mgr.mSoundsById[0x40 + Draw(8)] = reinterpret_cast<cITSAudioSoundInstance *>(&F(kSound));
         }
         const uint32_t instance = Draw(5) ? 0x40 + Draw(10) : 0; // 0 meets the maps' ids without an instance
         const char *name = Slot<const char *>(primary, 60, instance, Draw(5));
@@ -1000,7 +779,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         break;
     }
     case 8: // the getters
-        b.push_back(Slot<uint32_t>(primary, 61, a % 11));
+        LogChannel(Slot<uint32_t>(primary, 61, a % 11));
         for (unsigned s : {62u, 63u, 64u, 65u, 77u, 78u, 82u}) b.push_back(Slot<uint32_t>(primary, s) & (s >= 63 && s <= 77 && s != 78 ? 0xff : 0xffffffff));
         if (gFactory) b.back() = 0; // +0x344 is never written: from a factory it is the allocator's bytes
         for (unsigned s : {66u, 67u, 74u, 79u, 80u, 81u}) b.push_back(Bits(Slot<float>(primary, s)));
@@ -1095,7 +874,9 @@ void RunOp(Blob &b, void *object, const Op &op)
             uint32_t out[6];
             const uint32_t id = gRegistry.empty() || Draw(3) == 0 ? 41 : std::next(gRegistry.begin(), Draw(uint32_t(gRegistry.size())))->first;
             b.push_back(Slot<uint32_t *>(primary, 14, static_cast<void *>(out), id) == out);
-            for (uint32_t w : out) b.push_back(w);
+            for (int i = 0; i < 6; ++i)
+                if (i == 1 && !gRegistry.contains(id)) LogText(reinterpret_cast<const char *>(uintptr_t(out[i]))); // the empty record's
+                else b.push_back(out[i]);
             break;
         }
         default: Slot<void>(primary, 3, 0x5b51e806u, 0u, static_cast<void *>(data), 0u); break;
@@ -1116,8 +897,8 @@ void RunOp(Blob &b, void *object, const Op &op)
         gWorld.onThread = a % 2 != 0;
         gWorld.device = (a >> 1) % 4 != 0;
         gWorld.bufferBytes = (a >> 3) % 3;
-        mgr.mFlag2F8 = uint8_t((a >> 5) % 3);
-        if ((a >> 7) % 3 == 0) mgr.mRefB0.Assign((a >> 9) % 2 ? reinterpret_cast<cIGZUnknown *>(&F(kSound)) : nullptr);
+        mgr.mForwardEventsToRenderer = uint8_t((a >> 5) % 3);
+        if ((a >> 7) % 3 == 0) mgr.mDefaultsPropertySet.Assign((a >> 9) % 2 ? reinterpret_cast<cIGZUnknown *>(&F(kSound)) : nullptr);
         break;
     }
 }
@@ -1209,13 +990,14 @@ void __fastcall StandCurveLoadText(void *self, void *, void *text)
     Ev(svcfx::Norm(P(self)));
     DumpText(svcfx::gEv, text);
 }
-// ApplySettings' own slots 51 (the boolean's dword: only its low byte is the value, see the test) and 58 (the name).
+// ApplySettings' own slots 51 (the boolean's dword: only its low byte is the value, see the test; a switch, on when not
+// 0: slot 51 stores the byte in the category's enabled flag, 0x22001a, which 0x21a1d5 tests against 0) and 58 (the name).
 uint32_t __fastcall MgrSlot51(Obj *self, void *, uint32_t group, uint32_t on)
 {
     Ev(0x51);
     Ev(self->id);
     Ev(group);
-    Ev(on & 0xff);
+    Ev((on & 0xff) != 0);
     return 0;
 }
 uint32_t __fastcall MgrSlot58(Obj *self, void *, void *name)
@@ -1421,7 +1203,7 @@ DIFF_TEST(AudioSoundManager_Run, 0x2188d6)
     for (uint32_t cell : {0x10c9378u, 0x10faf6cu, 0x10f5194u, 0x10cc288u, 0x10cc2a8u, 0x10cc528u, 0xff4af8u, cTSAudioEvent::kPool,
                           cTSAudioEvent::kPool + 4, cTSAudioEvent::kPool + 8, cTSAudioEvent::kPoolLock})
         globals.SetWord(cell, 0);
-    globals.SetWord(0xff5f10, 0x10f5);
+    globals.SetWord(0xff5f10, kDefaultChannel);
     // GetSoundName's static string (0x10cc4f8) built, its guard (0x10cc518) past initialisation.
     for (uint32_t off = 0; off < 0x24; off += 4) globals.SetWord(0x10cc4f8 + off, 0);
     reinterpret_cast<cRZString *>(GameAddress<void>(0x10cc4f8))->Construct();
@@ -1435,53 +1217,111 @@ DIFF_TEST(AudioSoundManager_Run, 0x2188d6)
     patch(0x824624, shape::CodeOf(&GameDelete));
     patch(0x210087, reinterpret_cast<void *>(static_cast<void *(*)(size_t)>(&cTSAudioEvent::operator new)));
     patch(0x20ff24, shape::CodeOf(&cTSAudioEventAdapters::Construct));
-#define IMPL(rva, n) patch(rva, Impl<rva, n>())
+    std::vector<std::unique_ptr<shape::StandIn>> stands;
+#define BOTH(rva, n, fn) stands.push_back(std::make_unique<shape::StandIn>(rva, &Mgr::fn, Impl<rva, n>()))
     // the request workers
-    IMPL(0x220269, 2); IMPL(0x220062, 2); IMPL(0x21d882, 3); IMPL(0x21d3ff, 6); IMPL(0x21d4ff, 4); IMPL(0x22094a, 2);
-    IMPL(0x220835, 2); IMPL(0x220d0a, 6); IMPL(0x220eec, 4); IMPL(0x221c1e, 3); IMPL(0x222000, 2); IMPL(0x221b59, 2);
-    IMPL(0x21f0cc, 3); IMPL(0x221a18, 2); IMPL(0x21f000, 2); IMPL(0x21db90, 1); IMPL(0x220af9, 2); IMPL(0x2208dc, 2);
-    IMPL(0x220b67, 3); IMPL(0x21dde7, 3); IMPL(0x220c98, 1); IMPL(0x220bf5, 4); IMPL(0x21ff8d, 4);
-    IMPL(0x2206ca, 2); IMPL(0x22029e, 3); IMPL(0x2201f9, 2); IMPL(0x2200ae, 2); IMPL(0x2207ea, 2); IMPL(0x2207ac, 2);
-    IMPL(0x220741, 3); IMPL(0x22001a, 2); IMPL(0x21ff2c, 1); IMPL(0x220828, 1); IMPL(0x21e9e5, 1); IMPL(0x22011e, 1);
-    IMPL(0x2209f1, 2); IMPL(0x21fc9e, 0); IMPL(0x21ea18, 0);
-    IMPL(0x21d654, 1);
-    // the startup workers: ours on both sides (their own tests below compare them with the originals)
+    BOTH(0x220269, 2, FadeMasterVolume);
+    BOTH(0x220062, 2, SetCategoryVolume);
+    BOTH(0x21d882, 3, FadeCategoryVolume);
+    BOTH(0x21d3ff, 6, CreateSoundOfClass);
+    BOTH(0x21d4ff, 4, CreateSoundWithDefinition);
+    BOTH(0x22094a, 2, SetSoundPlaylist);
+    BOTH(0x220835, 2, SetSoundDataSource);
+    BOTH(0x220d0a, 6, PlayNewSound);
+    BOTH(0x220eec, 4, StartSound);
+    BOTH(0x221c1e, 3, StopSound);
+    BOTH(0x222000, 2, StopPlayback);
+    BOTH(0x221b59, 2, StopSoundsForObject);
+    BOTH(0x21f0cc, 3, PauseSound);
+    BOTH(0x221a18, 2, StopAllSounds);
+    BOTH(0x21f000, 2, PauseCategories);
+    BOTH(0x21db90, 1, RemoveSound);
+    BOTH(0x220af9, 2, SetSoundPosition);
+    BOTH(0x2208dc, 2, SetSoundDirection);
+    BOTH(0x220b67, 3, SetSoundVolume);
+    BOTH(0x21dde7, 3, FindSoundEmitter);
+    BOTH(0x220c98, 1, IsSoundPlaying);
+    BOTH(0x220bf5, 4, SetSoundUint32Property);
+    BOTH(0x21ff8d, 4, SetSoundFloatProperty);
+    BOTH(0x2206ca, 2, SetSoundPitchScale);
+    BOTH(0x22029e, 3, SetSoundDistances);
+    BOTH(0x2201f9, 2, SetSoundLowPassLevel);
+    BOTH(0x2200ae, 2, SetSoundHighPassLevel);
+    BOTH(0x2207ea, 2, SetObjectLowPassLevel);
+    BOTH(0x2207ac, 2, SetObjectHighPassLevel);
+    BOTH(0x220741, 3, SetSoundRoom);
+    BOTH(0x22001a, 2, EnableCategory);
+    BOTH(0x21ff2c, 1, SetPerformanceLevel);
+    BOTH(0x220828, 1, SetIgnoreGameSpeed);
+    BOTH(0x21e9e5, 1, IsInstancePlaying);
+    BOTH(0x22011e, 1, SetLotLoaded);
+    BOTH(0x2209f1, 2, SetSoundObject);
+    BOTH(0x21fc9e, 0, RestartSounds);
+    BOTH(0x21ea18, 0, LoadNameMaps);
+    BOTH(0x21d654, 1, ShowMissingSound);
+// the startup workers: ours on both sides (their own tests below compare them with the originals)
     patch(0x21f164, shape::CodeOf(&Mgr::LoadSoundDefaults));
     patch(0x220320, shape::CodeOf(&Mgr::ApplySettings));
     patch(0x2221e8, shape::CodeOf(&Mgr::UpdateSpeakerConfig));
     patch(0x222147, shape::CodeOf(&Mgr::UpdateSounds));
     // the event handlers
-    IMPL(0x21e502, 1); IMPL(0x21e3c2, 1); IMPL(0x21e0ca, 1); IMPL(0x21e80e, 1); IMPL(0x21e465, 1); IMPL(0x21e316, 1);
-    IMPL(0x21e432, 1); IMPL(0x21e3ff, 1); IMPL(0x21e5e2, 1); IMPL(0x21de95, 1); IMPL(0x21e087, 1); IMPL(0x21e751, 1);
-    IMPL(0x21e02d, 1); IMPL(0x21e1e2, 1); IMPL(0x21e623, 1); IMPL(0x21e27d, 1); IMPL(0x21e04a, 1); IMPL(0x21e228, 1);
-    IMPL(0x21e870, 1); IMPL(0x21e1ac, 1); IMPL(0x21e2e3, 1); IMPL(0x21e2b0, 1); IMPL(0x21dfae, 1); IMPL(0x21e59f, 1);
-    IMPL(0x21e675, 1); IMPL(0x21e8f5, 1); IMPL(0x21e38f, 1); IMPL(0x21e34c, 1); IMPL(0x21e6b2, 1); IMPL(0x21def7, 1);
-    IMPL(0x21e92b, 1); IMPL(0x21e7c1, 1); IMPL(0x21dff1, 1);
-#undef IMPL
-    patch(0x21dd75, shape::CodeOf(&StandCompletionTime));
-    patch(0x22012b, shape::CodeOf(&StandSetValue));
-    patch(0x21fba9, shape::CodeOf(&StandText));
-    patch(0x21b370, shape::CodeOf(&StandRegistry));
-    // Ours calls our 0x1a9942 (lane VX): the same stand-in over both.
-    shape::StandIn iterator(0x1a9942, &nGZEvent::cAttributeIDIterator::Construct, &StandIterator);
+    BOTH(0x21e502, 1, OnSetPlaylist);
+    BOTH(0x21e3c2, 1, OnSetRoom);
+    BOTH(0x21e0ca, 1, OnMoveListener);
+    BOTH(0x21e80e, 1, OnStopSound);
+    BOTH(0x21e465, 1, OnSetDataSource);
+    BOTH(0x21e316, 1, OnFadeMasterVolume);
+    BOTH(0x21e432, 1, OnSetObjectLowPassLevel);
+    BOTH(0x21e3ff, 1, OnSetObjectHighPassLevel);
+    BOTH(0x21e5e2, 1, OnSetVolume);
+    BOTH(0x21de95, 1, OnCreateSoundOfClass);
+    BOTH(0x21e087, 1, OnGetEmitter);
+    BOTH(0x21e751, 1, OnStartSound);
+    BOTH(0x21e02d, 1, OnRemoveSound);
+    BOTH(0x21e1e2, 1, OnPauseSound);
+    BOTH(0x21e623, 1, OnSetUint32Property);
+    BOTH(0x21e27d, 1, OnSetCategoryVolume);
+    BOTH(0x21e04a, 1, OnGetDuration);
+    BOTH(0x21e228, 1, OnSetFloatProperty);
+    BOTH(0x21e870, 1, OnStopSoundsPlaying);
+    BOTH(0x21e1ac, 1, OnPauseCategories);
+    BOTH(0x21e2e3, 1, OnSetLowPassLevel);
+    BOTH(0x21e2b0, 1, OnSetHighPassLevel);
+    BOTH(0x21dfae, 1, OnFadeCategoryVolume);
+    BOTH(0x21e59f, 1, OnSetPosition);
+    BOTH(0x21e675, 1, OnIsSoundPlaying);
+    BOTH(0x21e8f5, 1, OnStopPlayback);
+    BOTH(0x21e38f, 1, OnSetPitchScale);
+    BOTH(0x21e34c, 1, OnSetDistances);
+    BOTH(0x21e6b2, 1, OnPlaySound);
+    BOTH(0x21def7, 1, OnCreateSoundWithDefinition);
+    BOTH(0x21e92b, 1, OnPlaceSound);
+    BOTH(0x21e7c1, 1, OnStopSoundsForObject);
+    BOTH(0x21dff1, 1, OnGameActive);
+#undef BOTH
+    shape::StandIn completionTime(0x21dd75, &Mgr::GetSoundDuration, &StandCompletionTime);
+    shape::StandIn setValue(0x22012b, &Mgr::SetConfigProperty, &StandSetValue);
+    shape::StandIn registerName(0x21fba9, &Mgr::RegisterName, &StandText);
+    shape::StandIn registry(0x21b370, &Mgr::RegistryFor, &StandRegistry);
+    // Ours makes real iterators (lane VX); the image's callers get the stand-in.
+    patch(0x1a9942, shape::CodeOf(&StandIterator));
     patch(0x1a98e0, shape::CodeOf(&StandRange));
-    // Ours calls our 0x1a98e0 (lane LW): the same stand-in over it.
+    // Ours calls our 0x1a98e0 (lane LW): the same stand-in over it, in its cdecl hidden-pointer convention.
     patches.push_back(std::make_unique<shape::CodePatch>(
-        shape::CodeOf(&nGZEvent::cGZEventReflectorAdapters::MakeIteratorRange), shape::CodeOf(&StandRange)));
-    patch(0xc0a6a1, shape::CodeOf(&StandCurve));
-    patch(0xc0a86a, shape::CodeOf(&StandCurveLoad));
-    patch(0x23b4a8, shape::CodeOf(&StandBuffer));
-    patch(0x23b4ce, shape::CodeOf(&StandBufferEnd));
-    patch(0x21b203, shape::CodeOf(&StandBufferLoad));
-    patch(0x21efa5, shape::CodeOf(&StandNamer<0x21efa5>));
-    patch(0x21fd55, shape::CodeOf(&StandNamer<0x21fd55>));
+        shape::CodeOf(&nGZEvent::MakeIteratorRange), shape::CodeOf(&StandOurRange)));
+    shape::StandIn curve{0xc0a6a1u, &startupobj::ZeroedVector20::Evaluate, &StandCurve};
+    shape::StandIn curveLoad{0xc0a86au, &startupobj::ZeroedVector20::ParseFromString, &StandCurveLoad};
+    shape::StandIn bufferLoad{0x21b203u, static_cast<bool (cTSAudioResourceMemoryBuffer::*)(const cGZPersistResourceKey &)>(&cTSAudioResourceMemoryBuffer::Load), &StandBufferLoad};
+    shape::StandIn registeredName(0x21efa5, &Mgr::FindRegisteredName, &StandNamer<0x21efa5>);
+    shape::StandIn fileName(0x21fd55, &Mgr::FindFileName, &StandNamer<0x21fd55>);
     shape::StandIn thread(0x1b9cad, &nGZLog::StoreCurrentThreadId, &StandThread);
-    shape::StandIn signal(0x9ccaa9, &cRZThreadSignal::Construct, &StandSignal);
-    shape::StandIn signalEnd(0x9ccb13, &cRZThreadSignal::Destruct, &StandSignalEnd);
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
-    shape::StandIn sprintf(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn signal(0x9ccaa9, const_cast<uint8_t *>(&cRZThreadSignal_Constructor), &StandSignal);
+    shape::StandIn signalEnd(0x9ccb13, const_cast<uint8_t *>(&cRZThreadSignal_Destructor), &StandSignalEnd);
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
+    shape::StandIn sprintf(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    vtpair::MirrorSlots ourLogLine(cRZStd::kVTable, GameAddress<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
 
     gText = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
     gText->Construct("a request's text");
@@ -1587,14 +1427,15 @@ DIFF_TEST(SoundDefaults_Load, 0x21f164)
     globals.Set(svcfx::kPersistCell, &F(kDefRes));
     globals.SetWord(0x10cc4c8, 0);
     globals.SetWord(0x10cc4cc, 0);
-    globals.SetWord(0xff5f10, 0x10f5);
+    globals.SetWord(0xff5f10, kDefaultChannel);
     std::vector<std::unique_ptr<shape::CodePatch>> patches;
     auto patch = [&](uint32_t rva, void *code) { patches.push_back(std::make_unique<shape::CodePatch>(rva, code)); };
     patch(0x824632, shape::CodeOf(&GameNew));
     patch(0x824624, shape::CodeOf(&GameDelete));
-    patch(0xc0a86a, shape::CodeOf(&StandCurveLoadText));
-    shape::StandIn sprintf(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn curveLoadText{0xc0a86au, &startupobj::ZeroedVector20::ParseFromString, &StandCurveLoadText};
+    shape::StandIn sprintf(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    vtpair::MirrorSlots ourLogLine(cRZStd::kVTable, GameAddress<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
         std::mt19937 rng(seed);
@@ -1779,7 +1620,7 @@ DIFF_TEST(SoundSpeaker_Config, 0x2221e8)
             gRng.seed(seed);
             uint8_t *const mem = RawBlock();
             auto *mgr = reinterpret_cast<Mgr *>(mem);
-            auto *map = ::new (&mgr->mRefs318) std::unordered_map<uint32_t, AudioRef>();
+            auto *map = ::new (&mgr->mConfigSets) std::unordered_map<uint32_t, AudioRef>();
             for (uint32_t k = 0; k <= others; ++k)
                 (*map)[0x5000u + k].Assign(reinterpret_cast<cIGZUnknown *>(&F(kDefOther)));
             if (configs) (*map)[0xedc89ac8u].Assign(reinterpret_cast<cIGZUnknown *>(&F(kDefCfg)));
@@ -1846,7 +1687,7 @@ DIFF_TEST(SoundUpdate_Sounds, 0x222147)
             svcfx::ResetAll();
             uint8_t *const mem = RawBlock();
             auto *mgr = reinterpret_cast<Mgr *>(mem);
-            auto *list = ::new (&mgr->mList60) std::list<AudioRef>();
+            auto *list = ::new (&mgr->mSounds) std::list<AudioRef>();
             for (uint32_t i = 0; i < count; ++i) list->emplace_back(reinterpret_cast<cIGZUnknown *>(&sounds[i]));
             std::memcpy(mem + 0x28, fields, 4);
             std::memcpy(mem + 0x68, fields + 1, 0x30);

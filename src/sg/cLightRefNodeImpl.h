@@ -67,7 +67,7 @@ public:
     // 0xa623a0: the composition Impl's first; then a light subordinate added or removed (kinds 2 / 3) propagates the
     // transform and remakes the copy (when there are both), the detail event rereads the detail limit and remakes the
     // copy; both then tell the listeners (kLightChangedEvent, a cNullEvent). The transform event propagates only.
-    void OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender);
+    void OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender);
     // 0xa62d80: nothing for the same light; else the old one let go of (removing notification, the node no longer its
     // referrer, released, removed notification) and the new one taken (adding notification, counted, the node its
     // referrer, added notification).
@@ -107,8 +107,8 @@ public:
 
     cILight *mLight = nullptr;  // +0x70: the light referred to (counted)
     cILight *mHeld74 = nullptr; // +0x74: the node's copy of it (counted; released before the light)
-    int32_t mWord78 = -1;       // +0x78
-    uint8_t mFlag7c = 0;        // +0x7c (stored as given)
+    int32_t mListIndex = -1;    // +0x78: the display list's light record for the node (-1: none this pass)
+    uint8_t mLightFlag = 0;     // +0x7c: copied into the display list's record (stored as given)
     float mBoundsInflate;       // +0x80: "lightBoundsInflate" (a uint32 setting, 0 without one), as a float
 };
 static_assert(sizeof(cLightRefNodeImpl) == 0x84, "cLightRefNodeImpl size");

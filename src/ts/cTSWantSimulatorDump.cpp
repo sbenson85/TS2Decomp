@@ -3,16 +3,31 @@
 // The dump is a debug tool: it runs the sim's want update to the end (as RunUpdate does for one sim), then writes one row
 // per want and fear slot (and per memory) with the scores the update computed, and opens the file with the shell.
 #include "ts/cTSWantSimulator.h"
+#include "ts/cTSWantDefinition.h"
+#include "ts/cTSWantInstance.h"
+#include "ts/cTSWantNode.h"
+#include "ts/cTSWantTreeManager.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/NbrPersonData.h"
+#include "ifaces/SimServiceC.h"
+#include "ifaces/TokenObjectInfo.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cITSRelationshipTable.h"
+#include "ifaces/cTSObject.h"
 
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/CommandParser.h"
+#include "gz/PadSlots.h"
 #include "rz/CountedRefVector.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters2.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZString.h"
+#include "simantics/TreeSimGlobals.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector (Clear, 0x176f00)
 
 #include <bit>
@@ -26,13 +41,10 @@
 
 namespace {
 
-// ---- calls through other objects' vtables (slot numbers from the original's call sites) ----
-template <int N, typename R = uint32_t, typename... A> R Slot(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), N>(object, args...);
-}
-
-void ReleaseRef(void *object) { Slot<2>(object); }
+// The debugger service, as far as the dump asks it: whether the finished file may be opened.
+struct DebuggerService : padslots::PadAfter<cIGZUnknown, 2> {
+    virtual bool SuppressesReports() = 0; // slot 5
+};
 
 // A cRZString this function builds (inline in the original: vtable, text, refcount 0) and destroys on scope exit.
 struct Text {
@@ -55,48 +67,63 @@ struct Built {
     ~Built() { get()->Destruct(); }
 };
 
-// The text file (0x18 bytes, the file stream class cRZOFStream 0x1b4dd2 / 0x1b52d8, rz/RZFileStreams.h; the writes go
-// through its vtable). Its error test 0x1b5941 (a body the game folds across the stream classes) is ours, called directly.
-struct DumpFile {
-    alignas(4) unsigned char mBytes[0x18];
-    explicit DumpFile(cRZString *path) { Stream()->Construct(*path->AsInterface(), 0, 0, 0, 0); }
-    cRZOFStream *Stream() { return reinterpret_cast<cRZOFStream *>(mBytes); }
-    bool Fail() { return Stream()->GetError() != 0; }
-    void Flush() { Stream()->Flush(); }
-    void Close() { Stream()->Destruct(); }
-    void Put(const char *text) { Slot<14, uint8_t>(mBytes, text); }
-    void Put(cRZString &text) { Slot<15, uint8_t>(mBytes, static_cast<void *>(&text)); }
+// The text file (a cRZOFStream on the path, the four other arguments 0), closed by Close before the shell opens it. The
+// writes go through the stream's interface; the error test, the flush and the destructor (0x1b52d8) are cRZOFStream's
+// own, called directly as the game does (hence the qualified destructor call, not a virtual one).
+class DumpFile {
+public:
+    explicit DumpFile(cRZString *path) : mStream(*path->AsInterface(), 0, 0, 0, 0) {}
+    ~DumpFile() noexcept(false) { Close(); }
+    DumpFile(const DumpFile &) = delete;
+    DumpFile &operator=(const DumpFile &) = delete;
+    // The game tests al only: the error byte.
+    bool Fail() { return static_cast<uint8_t>(mStream.cRZOFStream::GetError()) != 0; }
+    void Flush() { mStream.cRZOFStream::Flush(); }
+    void Close()
+    {
+        if (!mOpen) return;
+        mOpen = false;
+        mStream.cRZOFStream::~cRZOFStream();
+    }
+    void Put(const char *text) { Out().SetRZCharStr(text); }
+    void Put(cRZString &text) { Out().SetGZStr(text.AsInterface()); }
     void Put(Text &text) { Put(text.s); }
-    void PutI16(int16_t value) { Slot<6, uint8_t>(mBytes, int32_t(value)); }
-    void PutI32(int32_t value) { Slot<8, uint8_t>(mBytes, value); }
-    void PutU32(uint32_t value) { Slot<9, uint8_t>(mBytes, value); }
+    void PutI16(int16_t value) { Out().SetSint16(value); }
+    void PutI32(int32_t value) { Out().SetSint32(value); }
+    void PutU32(uint32_t value) { Out().SetUint32(value); }
     void Cell(const char *text) { Put(text), Put(","); }
     void Cell(Text &text) { Put(text), Put(","); }
     void Cell(cRZString &text) { Put(text), Put(","); }
+
+private:
+    cIGZOStream &Out() { return mStream; }
+    union {
+        cRZOFStream mStream; // destroyed by Close
+    };
+    bool mOpen = true;
 };
 
 // Ticks to hours as the dump shows them (the original's constant, about 1/3600).
 const float kTicksToHours = std::bit_cast<float>(0x3991a2b4u);
 
-// ---- the original's callees still in the game (each in the slot 52 entry's original_calls) ----
-void CopyRefs(WantRefList &to, const WantRefList &from) // 0x1d89b0 ret 4: copy constructor (zeroes, then copies, counted)
+// ---- the lists, through the library functions the original calls ----
+void CopyRefs(WantRefList &to, const WantRefList &from) // copy constructor (zeroes, then copies, counted; library code, 0x1d89b0)
 {
-    OriginalFunction<void(__thiscall *)(WantRefList *, const WantRefList *), 0x1d89b0>()(&to, &from);
+    // Caller passes a default-constructed (empty) WantRefList; placement-new mirrors the original copy ctor 0x1d89b0.
+    ::new (&to) CountedServiceVector(*reinterpret_cast<const CountedServiceVector *>(&from));
 }
-void ResizeRefs(WantRefList &list, uint32_t slots) // 0x4992c0 ret 8: resize(slots, null)
+void ResizeRefs(WantRefList &list, uint32_t slots) // resize(slots, null) (library code 0x4992c0)
 {
-    void *null = nullptr;
-    OriginalFunction<void(__thiscall *)(WantRefList *, uint32_t, void *const *), 0x4992c0>()(&list, slots, &null);
+    ResizeCounted(&list, slots);
 }
 void AssignRefs(WantRefList &to, void **first, uint32_t count) // 0x483930 ret 8: assign (counted)
 {
-    OriginalFunction<void(__thiscall *)(WantRefList *, void **, uint32_t), 0x483930>()(&to, first, count);
+    to.Assign(first, count);
 }
 void AppendRefs(WantRefList &to, const WantRefList &from) // insert(end, first, count) (counted; library code, 0x1d6520)
 {
     AppendCounted(&to, from.mFirst, from.Size());
 }
-void ClearRefs(WantRefList &list) { reinterpret_cast<RefPtrVector *>(&list)->Clear(); }
 
 } // namespace
 
@@ -112,9 +139,9 @@ WantSimContext *WantSimContext::Assign(const WantSimContext &other)
     auto assign = [](void *&slot, void *value) {
         void *const old = slot;
         if (value == old) return;
-        if (value) Slot<1>(value);
+        if (value) As<cIGZUnknown>(value)->AddRef();
         slot = value;
-        if (old) ReleaseRef(old);
+        if (old) As<cIGZUnknown>(old)->Release();
     };
     if (&other.person != &person) assign(person, other.person);
     if (&other.neighbor != &neighbor) assign(reinterpret_cast<void *&>(neighbor), other.neighbor);
@@ -128,9 +155,9 @@ WantSimContext *WantSimContext::Assign(const WantSimContext &other)
 int32_t cTSWantSimulator::IndexOfMatch(void *want, WantRefList *list, void **out)
 {
     for (uint32_t i = 0; i < list->Size(); ++i) {
-        void *entry = list->mFirst[i];
+        cITSWantInstance *const entry = list->At(i);
         *out = entry;
-        if (entry && Slot<3, uint8_t>(entry, want)) return int32_t(i);
+        if (entry && entry->Equals(As<cITSWantInstance>(want))) return int32_t(i);
     }
     *out = nullptr;
     return -1;
@@ -153,19 +180,14 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
     FlushUpdates();
     mMap50.clear();
     mMap58.clear();
-    auto *options = reinterpret_cast<uint8_t *>(&m104);
-    options[1] = keepOptions;
+    DebugOptions &options = mDebugOptions;
+    options.keepDumpOptions = keepOptions;
     if (keepOptions) {
-        options[2] = withMemories;
-        options[3] = plainName;
+        options.dumpWithMemories = withMemories;
+        options.dumpPlainName = plainName;
     }
 
-    WantSimContext context;
-    context.Construct(simId);
-    struct ContextRelease { // the context released last, after every list
-        WantSimContext &context;
-        ~ContextRelease() { context.Destruct(); }
-    } releaseContext{context};
+    WantSimContext context(simId); // released last, after every list
     WantMemoryStore *const store = GetMemoryStore(context.simId);
 
     // The sim's update, run to the end on copies of its lists (wants padded to 4 slots, fears to 3).
@@ -177,44 +199,40 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
     ResizeRefs(newWants, wants.Size());
     ResizeRefs(newFears, fears.Size());
     mPendingPriority = 0;
-    reinterpret_cast<WantSimContext *>(&mCurrentSim)->Assign(context);
+    mUpdateContext = context;
     mCurrentStore = store;
-    mD0 = uint32_t(store->AdvanceToTick());
-    if (&mVecD4 != &newWants) AssignRefs(mVecD4, newWants.mFirst, newWants.Size());
-    if (&mVecE0 != &newFears) AssignRefs(mVecE0, newFears.mFirst, newFears.Size());
-    ClearRefs(mVecEC);
-    mF8 = **static_cast<uint32_t **>(Slot<6, void *>(mDefinitions.object));
-    while (!OriginalFunction<bool(__thiscall *)(cTSWantSimulator *, int32_t), 0x4978e0>()(this, 100)) {
+    mUpdateClock = uint32_t(store->AdvanceToTick());
+    AssignRefs(mPreviousWants, newWants.mFirst, newWants.Size());
+    AssignRefs(mPreviousFears, newFears.mFirst, newFears.Size());
+    mCandidates.Clear();
+    mNextTree = As<cITSWantTreeManager>(mDefinitions.object)->GetTrees()->begin();
+    while (!GatherCandidates(100)) {
     }
-    OriginalFunction<void(__thiscall *)(cTSWantSimulator *, WantSimContext *, WantRefList *), 0x492160>()(this, &context, &mVecEC);
-    OriginalFunction<void(__thiscall *)(cTSWantSimulator *, WantSimContext *, WantRefList *, WantRefList *, WantRefList *, uint32_t, uint32_t,
-                                        uint32_t),
-                     0x495650>()(this, &context, &mVecEC, &newWants, &newFears, 1, 1, 0);
+    ScoreCandidates(&context, &mCandidates);
+    ChooseWants(&context, &mCandidates, &newWants, &newFears, true, true, false);
 
-    // The rows: the wants, the fears, what the update left in mVecEC, then (on request) the sim's memories, oldest first.
+    // The rows: the wants, the fears, what the update left in mCandidates, then (on request) the sim's memories, oldest first.
     WantRefList rows;
     AssignRefs(rows, wants.mFirst, wants.Size());
     AppendRefs(rows, fears);
-    AppendRefs(rows, mVecEC);
-    mCurrentSim = 0;
-    ClearRefs(mVecEC);
+    AppendRefs(rows, mCandidates);
+    mUpdateContext.simId = 0;
+    mCandidates.Clear();
     if (withMemories) {
         MemoryList list;
         store->CollectMemories(&list, true);
         WantRefList memories;
-        OriginalFunction<void(__thiscall *)(WantRefList *, MemoryNode *, MemoryNode *), 0x4850c0>()(&memories, list.head->next,
-                                                                                                  list.head);
-        OriginalFunction<void(__cdecl *)(void **, void **, int32_t, void *), 0x484e00>()(
-            memories.mFirst, memories.mLast, int32_t(memories.Size()), OriginalAddress<void *, 0x487bc0>());
+        memories.AssignFromMemoryNodes(list.head->next, list.head);
+        memories.Sort(&WantCompareByIdAsc);
         AppendRefs(rows, memories);
     }
 
-    void *const globals = GetCachedSingleton();
-    void *const person = context.person;
-    void *const neighbor = context.neighbor;
+    cITSGlobals *const globals = TSGlobals();
+    auto *const person = As<ifaces::cITSPerson>(context.person);
+    ifaces::cITSNeighbor *const neighbor = context.neighbor;
     Text name;
-    if (person) name.s.mString.assign(Slot<92, const char *>(Slot<8, void *>(person)));
-    else if (neighbor) Slot<49>(Slot<10, void *>(neighbor), static_cast<void *>(&name.s));
+    if (person) name.s.mString.assign(person->GetSimObject()->GetName());
+    else if (neighbor) neighbor->GetPersonData()->GetFirstName(&name.s);
 
     Text fileName;
     if (plainName) fileName.s.Sprintf("%s%03d_ScoredWants.dwh", name.s.ToChar(), int32_t(context.simId));
@@ -235,7 +253,7 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
             auto attribute = [&](uint32_t offset) { return *reinterpret_cast<const int16_t *>(attributes + offset); };
 
             Text age("unknown");
-            const int32_t ageCode = Slot<74, int32_t>(GetCachedSingletonC(), int32_t(attribute(0x74)));
+            const int32_t ageCode = int32_t(As<ifaces::SimServiceC>(GetCachedSingletonC())->MapAgeStage(attribute(0x74)));
             switch (ageCode) {
             case 0: age = "Adult"; break;
             case 1: age = "Child"; break;
@@ -247,8 +265,8 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
             Text aspiration("unknown");
             Text secondary("None");
             const int32_t primary = attribute(0x5c);
-            // ORIGINAL-BUG: 0x54add0 is called with a null person when the sim is not instantiated.
-            const int32_t second = OriginalFunction<int16_t(__cdecl *)(void *), 0x54add0>()(person);
+            // ORIGINAL-BUG: WantGetSecondaryAspiration is called with a null person when the sim is not instantiated.
+            const int32_t second = WantGetSecondaryAspiration(person);
             auto aspirationName = [](int32_t value) -> const char * {
                 switch (value) {
                 case 1: return "Romance";
@@ -268,7 +286,7 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
             if (person) score = ScoreAttributeA2(person, 0);
             else if (neighbor) score = ScoreMotiveA2(neighbor, 0);
             const int32_t aspirationScore = ScoreForValue(ageCode, int32_t(score));
-            const int32_t mood = person ? int32_t(Slot<13, float>(person, int32_t(3))) : 0;
+            const int32_t mood = person ? int32_t(person->GetMotive(3)) : 0;
 
             file.Put("Scored Wants"), file.Put("\n");
             file.Cell("Name"), file.Put(name), file.Put("\n");
@@ -297,17 +315,17 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
 
             uint32_t row = 0;
             for (void **it = rows.mFirst; it != rows.mLast; ++it, ++row) {
-                void *const want = *it;
+                auto *const want = As<cITSWantInstance>(*it);
                 if (!want) {
                     file.Put("empty"), file.Put("\n");
                     continue;
                 }
-                const bool shown = !Slot<23, uint8_t>(want) && row >= wants.Size() + fears.Size();
-                void *const definition = Slot<12, void *>(want);
+                const bool shown = !want->HasId() && row >= wants.Size() + fears.Size();
+                cITSWantDefinition *const definition = want->GetDefinition();
                 Text id;
-                id.s.Sprintf("0x%08x", Slot<3>(definition));
-                const bool isFear = Slot<8, uint8_t>(definition) != 0;
-                void *const wantContext = Slot<20, void *>(want);
+                id.s.Sprintf("0x%08x", definition->GetId());
+                const bool isFear = definition->IsFear() != 0;
+                cITSWantNode *const wantContext = want->GetWantNode();
 
                 // "+"/"-": the update chose it this time.
                 const char *chosen = "";
@@ -328,19 +346,16 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                     WantRefList &list = isFear ? fears : wants;
                     const int32_t index = IndexOfMatch(want, &list, &match);
                     if (index >= 0) {
-                        if (void *const old = list.mFirst[index]) {
-                            list.mFirst[index] = nullptr;
-                            ReleaseRef(old);
-                        }
+                        list.SetAt(uint32_t(index), nullptr);
                         panel = isFear ? "-" : "+";
                     }
                 }
-                const float priority = Slot<23, uint8_t>(want) ? -1.0f : Slot<25, float>(want);
-                Text achievement(Slot<28, uint8_t>(want) ? "*" : (Slot<27, uint8_t>(want) ? "-" : ""));
+                const float priority = want->HasId() ? -1.0f : want->GetWeight();
+                Text achievement(want->IsTransient() ? "*" : (want->IsFulfilled() ? "-" : ""));
                 Text kind;
-                switch (Slot<26>(want)) {
+                switch (want->GetCheckState()) {
                 case 0:
-                    if (Slot<9, uint8_t>(Slot<13, void *>(definition), "", int32_t(-1), int32_t(1))) kind = "n/a";
+                    if (definition->GetCheckTree()->IsEqual("", 0xffffffffu, true)) kind = "n/a";
                     break;
                 case 1: kind = "+"; break;
                 case 2: kind = "-"; break;
@@ -353,32 +368,31 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                 int32_t maximum = 100;
                 std::vector<float> factors;
                 if (wantContext) {
-                    node.s.Sprintf("0x%08x", Slot<10>(wantContext));
-                    Slot<25>(wantContext, &minimum, &maximum);
-                    const int32_t ticks = Slot<21, int32_t>(wantContext);
-                    void *const predecessor = Slot<21, void *>(want);
-                    if (predecessor && Slot<23, uint8_t>(predecessor)) {
+                    node.s.Sprintf("0x%08x", wantContext->GetId());
+                    wantContext->GetScoreRange(&minimum, &maximum);
+                    const int32_t ticks = wantContext->GetLifetime();
+                    cITSWantInstance *const predecessor = want->GetParentInstance();
+                    if (predecessor && predecessor->HasId()) {
                         const int32_t clock = GetMemoryStore(simId)->AdvanceToTick();
-                        const int32_t since = clock - Slot<24, int32_t>(predecessor);
+                        const int32_t since = clock - int32_t(predecessor->GetId());
                         Built hours;
                         WantFloatText(hours.get(), float(since) * kTicksToHours);
                         elapsed.s.mString.assign(hours.get()->mString);
                     }
                     if (ticks <= 0) lifetime = "infinite";
                     else lifetime.s.Sprintf("%.0f", double(float(ticks) * kTicksToHours));
-                    OriginalFunction<float(__thiscall *)(cTSWantSimulator *, WantSimContext *, void *, std::vector<float> *), 0x4865b0>()(
-                        this, &context, want, &factors);
+                    ScoreWant(&context, want, &factors);
                 }
                 Text predecessorText("no predecessor");
-                if (void *const predecessor = Slot<21, void *>(want)) predecessorText.s.Sprintf("0x%08x", Slot<13>(predecessor));
+                if (cITSWantInstance *const predecessor = want->GetParentInstance()) predecessorText.s.Sprintf("0x%08x", predecessor->GetGuid());
                 Text category("unknown");
-                switch (Slot<9>(definition)) {
+                switch (definition->GetLevel()) {
                 case 0: category = "transient"; break;
                 case 1: category = "memorable"; break;
                 case 2: category = "power want"; break;
                 }
 
-                auto param = [&] { return Slot<14, const WantInstanceParam *>(want); };
+                auto param = [&] { return static_cast<const WantInstanceParam *>(want->GetParam()); };
                 const uint32_t paramKind = param()->kind;
                 Text subjectType("unknown"), subjectId("unknown"), subjectName("unknown"), rel, number;
                 auto numberFromParam = [&] { number.s.Sprintf("%d", int32_t(param()->extra)); };
@@ -389,15 +403,15 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                     break;
                 case 1: {
                     subjectType = "person";
-                    subjectId.s.Sprintf("%d", int32_t(Slot<15, int16_t>(want)));
-                    void *const table = Slot<10, void *>(globals);
-                    if (void *const object = Slot<16, void *>(table, int32_t(Slot<15, int16_t>(want)), int32_t(1))) {
-                        Slot<49>(Slot<10, void *>(object), static_cast<void *>(&subjectName.s));
+                    subjectId.s.Sprintf("%d", int32_t(want->GetParamSimId()));
+                    ifaces::cITSNeighborManager *const neighbors = globals->GetNeighborManager();
+                    if (ifaces::cITSNeighbor *const subject = neighbors->GetNeighbor(want->GetParamSimId(), 1)) {
+                        subject->GetPersonData()->GetFirstName(&subjectName.s);
                         // ORIGINAL-BUG: the sim's neighbour is not checked (a want about a person, of a sim without one, crashes).
                         int32_t value = 0;
-                        if (void *const relationships = Slot<12, void *>(neighbor)) {
-                            if (Slot<5>(relationships, int32_t(Slot<8, int16_t>(object))) > 2)
-                                value = Slot<9, int32_t>(relationships, int32_t(Slot<8, int16_t>(object)), int32_t(2));
+                        if (auto *const relationships = As<ifaces::cITSRelationshipTable>(neighbor->GetRelationshipTable())) {
+                            if (relationships->GetValueCount(int16_t(subject->GetId())) > 2)
+                                value = int32_t(relationships->GetValue(int16_t(subject->GetId()), 2));
                         }
                         rel.s.Sprintf("%d", value);
                     }
@@ -406,18 +420,19 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                 }
                 case 2:
                     subjectType = "object";
-                    subjectId.s.Sprintf("0x%08x", Slot<16>(want));
+                    subjectId.s.Sprintf("0x%08x", want->GetParamGuid());
                     numberFromParam();
-                    if (void *const object = Slot<17, void *>(want)) {
-                        void *const named = Slot<27, void *>(object) ? Slot<27, void *>(object) : object;
-                        Slot<49>(named, static_cast<void *>(&subjectName.s));
+                    if (ifaces::cITSObjectSelector *const object = want->GetTargetSelector()) {
+                        // The first tile of a multi-tile object has the name.
+                        auto *const named = object->GetMaster() ? As<ifaces::cITSObjectSelector>(object->GetMaster()) : object;
+                        named->CopyCatalogName(&subjectName.s);
                     }
                     break;
                 case 3:
                     subjectType = "object type";
                     subjectId.s.Sprintf("%d", param()->value);
                     numberFromParam();
-                    GetWantText(uint16_t(param()->value), 1, reinterpret_cast<uint32_t>(&subjectName.s));
+                    WantText(uint16_t(param()->value), 1, &subjectName.s);
                     break;
                 case 4:
                     subjectType = "skill";
@@ -425,8 +440,7 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                     numberFromParam();
                     {
                         Built skill;
-                        OriginalFunction<cRZString *(__cdecl *)(cRZString *, uint32_t), 0x496af0>()(skill.get(),
-                                                                                                  uint16_t(param()->value));
+                        WantGetSkillDisplayName(skill.get(), static_cast<int16_t>(param()->value));
                         if (&subjectName.s != skill.get()) subjectName.s.mString.assign(skill.get()->mString);
                     }
                     if (subjectName.s.mString.size() == 0)
@@ -435,17 +449,17 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                 case 5:
                 case 6: {
                     subjectType = paramKind == 5 ? "career" : "badge";
-                    subjectId.s.Sprintf("0x%08x", Slot<16>(want));
+                    subjectId.s.Sprintf("0x%08x", want->GetParamGuid());
                     numberFromParam();
-                    void *const registry = Slot<26, void *>(globals);
-                    if (void *const object = Slot<42, void *>(registry, Slot<16>(want)))
-                        Slot<49>(Slot<61, void *>(object), static_cast<void *>(&subjectName.s));
+                    ifaces::GscObjectTable *const objects = globals->GetObjectTable();
+                    if (ifaces::cTSObject *const object = objects->FindObjectWithGuid(want->GetParamGuid()))
+                        object->GetObjectInfo()->GetNameInto(&subjectName.s);
                     break;
                 }
                 }
 
                 Text op;
-                switch (Slot<17>(definition)) {
+                switch (definition->GetIntegerOperator()) {
                 case 1: op = "="; break;
                 case 2: op = "<"; break;
                 case 3: op = ">"; break;
@@ -453,15 +467,14 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                 case 5: op = ">="; break;
                 }
                 Text description;
-                Slot<6>(want, static_cast<void *>(&description.s), int32_t(1), int32_t(0x20), int32_t(0x20));
+                want->FormatDescription(&description.s, true, ' ', ' ');
                 {
-                    using Quote = cRZString *(__cdecl *)(cRZString *, cRZString *);
                     Built quotedDescription, quotedName;
-                    cRZString *const descriptionCell = OriginalFunction<Quote, 0x498d20>()(quotedDescription.get(), &description.s);
-                    cRZString *const nameCell = OriginalFunction<Quote, 0x498d20>()(quotedName.get(), &subjectName.s);
+                    cRZString *const descriptionCell = WantQuoteCsv(quotedDescription.get(), &description.s);
+                    cRZString *const nameCell = WantQuoteCsv(quotedName.get(), &subjectName.s);
                     file.Cell(id), file.Cell(category), file.Cell(subjectType), file.Cell(subjectId), file.Cell(*nameCell);
                     file.Cell(rel), file.Cell(number), file.Cell(op), file.Cell(*descriptionCell);
-                    file.PutI32(Slot<24, int32_t>(want)), file.Put(",");
+                    file.PutI32(int32_t(want->GetId())), file.Put(",");
                     file.Cell(achievement), file.Cell(panel);
                 }
 
@@ -470,7 +483,7 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                         {
                             Built priorityText;
                             WantFloatText(priorityText.get(), priority);
-                            const uint32_t tree = Slot<9>(wantContext);
+                            const uint32_t tree = wantContext->GetNodeId();
                             file.Cell(*priorityText.get()), file.Cell(kind), file.Cell(chosenText), file.Cell(node);
                             file.PutU32(tree), file.Put(",");
                             file.PutI32(minimum), file.Put(",");
@@ -484,8 +497,8 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                                 continue;
                             }
                             if (i < 7) {
-                                file.PutI32(Slot<28, int32_t>(wantContext, int32_t(i))), file.Put(",");
-                                if (Slot<27, uint8_t>(wantContext, int32_t(i))) file.Put("*");
+                                file.PutI32(wantContext->GetWeight(int32_t(i))), file.Put(",");
+                                if (wantContext->IsSuperZero(int32_t(i))) file.Put("*");
                             }
                             Built factor;
                             WantFloatText(factor.get(), factors[i]);
@@ -493,7 +506,7 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
                         }
                     } else {
                         file.Cell(""), file.Cell(""), file.Cell(""), file.Cell(node);
-                        file.PutU32(Slot<9>(wantContext));
+                        file.PutU32(wantContext->GetNodeId());
                     }
                 }
                 file.Put("\n");
@@ -501,9 +514,9 @@ void cTSWantSimulator::DumpScoredWants(int16_t simId, uint8_t withMemories, uint
             file.Flush();
             file.Close();
 
-            // The file opened with the shell (quoted), unless the debugger service (0x10cc294, slot 5) says not to.
-            void *const debugger = *GameAddress<void *>(0x10cc294);
-            if (debugger && !Slot<5, uint8_t>(debugger)) {
+            // The file opened with the shell (quoted), unless the debugger service (its slot 5) says not to.
+            auto *const debugger = As<DebuggerService>(treesim::DebugService());
+            if (debugger && !debugger->SuppressesReports()) {
                 {
                     Text quote("\"");
                     fileName.s.Insert(0, *quote.s.AsInterface());

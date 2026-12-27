@@ -2,13 +2,16 @@
 // The free helpers of the particle code (lane WV, rendering row E5): random points in the source shapes, the normalising divide and
 // the collision sweep over an effect's colliders. All scalar SSE single with the first-operand NaN rule of fx::Add / fx::Mul; the
 // random generator is the game's (0x10fd138).
-#include "game/game.h"
+#include "game/owned.h"
 #include "rz/cRZRandom.h"
 #include "ts/EffectsTransform.h"
 
+// The game's random generator (a static object; XC entry 0x1401b0).
+TS2_OWNED_STATIC(cRZRandom, 10fd138);
+
 namespace fx {
 
-inline cRZRandom &GameRandom() { return *GameAddress<cRZRandom>(0x10fd138); }
+inline cRZRandom &GameRandom() { return ts2_rva_10fd138; }
 // A random in [low, high), the bounds taken as doubles from the floats.
 inline float RandomIn(float low, float high)
 {

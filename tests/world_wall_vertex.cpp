@@ -123,7 +123,7 @@ void BuildEdges(Rig &r, Kind kind, uint32_t seed)
         edge->mIndex = i % 4;
         edge->mOnext = (rng() % 5 == 0) ? &r.e[i] : &r.e[rng() % kEdges];
         edge->mVertex = reinterpret_cast<cIWallVertex *>(&r.v[rng() % kVerts]);
-        edge->mOwner = reinterpret_cast<void *>(uintptr_t(0x1000 + rng() % 8));
+        edge->mOwner = reinterpret_cast<nTSWorld::cIWallSection *>(uintptr_t(0x1000 + rng() % 8));
     }
     // A ring of 1-5 distinct edges: Onext round, back to the first.
     r.ringSize = 1 + int(rng() % 5);

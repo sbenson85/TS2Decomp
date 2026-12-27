@@ -21,16 +21,11 @@
 #include "ts/cTSEffectBase.h"
 #include "ts/cTSEffectsManager.h"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
-
-// The description a visual effect was made from: only its flag word is read here (bit 2 camera, 4 stop at once, 6 ignore events,
-// 14 starts a sound object, ...); the rest belongs to the description's class.
-struct cTSVisualDescription {
-    uint32_t flags;
-};
 
 struct EffectEntry;
 
@@ -38,7 +33,7 @@ struct EffectEntry;
 struct cTSVisualChild {
     fx::EffectsTransform placement; // +0 the child's placement in the effect's
     cITSComponentEffect *effect;    // +0x38 counted: Detached when the effect is, released with the record
-    uint32_t unknown3c;
+    uint32_t componentIndex;
     float weight;                   // +0x40 scales the time the child is added to the scene with
     uint32_t flags;                 // +0x44 bit 3: takes event indexes, bit 5: left out of events
     std::vector<int32_t> indexes;   // +0x48
@@ -84,8 +79,8 @@ public:
     void Slot4(uint32_t a) override;                         // 4: 0xbeacd0 Stop
     bool Slot5() override { return mRunning != 0; }          // 5: 0xbe92c0 IsRunning
     bool Slot6() override { return mStopping != 0; }         // 6: shared 0x78e3d0: a stop is wanted once the effects end
-    void SetSuspended(bool on) override;                     // 7: 0xbe9910: effects flag bit 0
-    void SetHidden(bool on) override;                        // 8: 0xbe98e0: through the +4 face's SetFlagged, inverted
+    void SetSuspended(uint32_t on) override;                     // 7: 0xbe9910: effects flag bit 0
+    void SetHidden(uint32_t on) override;                        // 8: 0xbe98e0: through the +4 face's SetFlagged, inverted
     // 9 (0xbe96e0, ret 4): Update with this effect's block B placed in `parent`; 10 (0xbe99a0): block A under `local`.
     virtual void UpdateInside(const fx::EffectsTransform *parent);
     virtual void UpdateFrom(const fx::EffectsTransform *local);
@@ -115,11 +110,11 @@ public:
     bool IsRunning() override { return mRunning != 0; }      // 4: thunk 0xbe92c4
     void AddToScene(void *time, void *counters) override;   // 5: 0xbe8c10 (a float and a counter pair)
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override; // 6: 0xbe99c0
-    bool HandleEvent(uint32_t kind, void *values, void *count) override { return Event(kind, static_cast<const float *>(values), reinterpret_cast<uintptr_t>(count)); } // 7: thunk 0xbe98cb
-    bool Query(void *kind, void *resource) override;         // 8: thunk 0xbea9d8 to slot 14
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override { return Event(kind, static_cast<const float *>(values), count); } // 7: thunk 0xbe98cb
+    bool Query(uint32_t kind, cIGZUnknown *resource) override;         // 8: thunk 0xbea9d8 to slot 14
     void SetFlagged(bool value) override;                    // 9: 0xbe9930
-    void Slot10(uint32_t) override {}                        // 10, 11: shared 0x300a0
-    void Slot11(uint32_t) override {}
+    void SetFollower(cITSComponentEffect *) override {}                   // 10, 11: shared 0x300a0
+    void SetDescription(cITSComponentDescription *) override {}
 
     // 0xbead40 (this = the face 0): the camera's placement into block B and the children updated, when it moved or the
     // description asks for it every frame. The effects manager calls it when it gets a camera.
@@ -130,7 +125,7 @@ public:
     // children, 0xbcb4c0); the stored index (event 0xf) walked on top.
     void ReplayEvents();
     // 0xbe9670 (ret 4): the effect made from the manager's entry: the description, the entry's message pair (+0xc, +0x10), and
-    // with description bit 2 the owner's camera. The manager's entries are a cTSVisualDescription by their flag word.
+    // with description bit 2 the owner's camera.
     void Describe(const EffectEntry *entry);
     // 0xbe8de0: not running (or with no index) it is done; otherwise not while it waits for its stop (description bit 3) or
     // a child that counts (flag bit 0 clear) still runs. Once done it stops, and its message goes out (id +0x48, value +0x4c).
@@ -139,16 +134,16 @@ public:
     // The object's fields.
     uint32_t mRefs;                          // +0x10 the effect's count (not the rz count at +0xc)
     std::string mName;                       // +0x14
-    uint32_t mUnknown2c;                     // +0x2c
-    uint32_t mUnknown30;                     // +0x30
+    uint32_t mFirstAlias;                     // +0x2c
+    uint32_t mSecondAlias;                     // +0x30
     int32_t mEffectIndex;                    // +0x34 the manager's index of the effect (-1 for none)
-    uint8_t mUnknown38;                      // +0x38 (the manager tests it)
+    uint8_t mIsChild;                      // +0x38 (the manager tests it)
     uint8_t mUpdated;                        // +0x39 set at the end of Update, cleared by Start
-    uint8_t mFlag3a;                         // +0x3a set by Start, cleared by AddToScene; the constructor leaves it alone
+    uint8_t mPendingSceneAdd;                         // +0x3a set by Start, cleared by AddToScene; the constructor leaves it alone
     uint8_t mRunning;                        // +0x3b
     uint8_t mStopping;                       // +0x3c
     uint8_t mPadding3d[3];                   // +0x3d left alone by the constructor
-    const cTSVisualDescription *mDescription; // +0x40 null until the effect is made from one
+    const EffectEntry *mDescription; // +0x40 null until the effect is made from one
     uint32_t mFlags;                         // +0x44 bit 0: owner kind 2 or 3, bit 1: kind 3 / hidden, bit 2: an index step waits
     uint32_t mParameter48;                   // +0x48
     uint32_t mParameter4c;                   // +0x4c

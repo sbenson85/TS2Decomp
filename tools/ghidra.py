@@ -11,20 +11,22 @@
         --diff        with --overlay: print only the diff of plain vs overlay, per function (decompiler renumbering such as
                       uVar3 -> uVar4 ignored; --full-diff keeps it)
   tools/py -I tools/ghidra.py vars 0x1330                          the decompiler's variables: name, type, storage, first use
-  tools/py -I tools/ghidra.py annotate --apply f.json --lane BZ [--tentative|--confirmed] [--dry-run]
+  tools/py -I tools/ghidra.py annotate --apply f.json --lane 261116d [--tentative|--confirmed] [--dry-run]
         record facts: the same file as --overlay, applied and kept (see docs/lane/understand.md). Prints each entry's
         result, then the diff of the pseudo-code of the affected functions (callers: only hunks naming what changed;
         --full-diff for everything). All or nothing. Symbol names (functions, methods, fields, params, locals, types)
         may hold letters, digits and punctuation such as _:~<>,()&*[] but no spaces or control characters: such a
         file is refused before any server work (--fix-names: replace them with _ and say so).
-  tools/py -I tools/ghidra.py annotate --lane BZ --confirm KEY... | --delete KEY... | --rename KEY NEW_NAME
+  tools/py -I tools/ghidra.py annotate --lane 261116d --confirm KEY... | --delete KEY... | --rename KEY NEW_NAME
         promote, remove or rename recorded facts by key (0x5890c0, 0x5890c0@-8, SimDataRef, SimDataRef.index, cTSObject::Prim00,
         cTSString:40, equate:0x..., callsite:0x...; `annotate` without arguments lists them). The program follows: a deleted
         fact is undone (the function goes back to the analysed program, then the remaining facts apply again).
-  tools/py -I tools/ghidra.py recorded [--lane BZ] [--all]         recorded facts not in db/ yet, each with its key
+  tools/py -I tools/ghidra.py recorded [--lane 261116d] [--all]    recorded facts not in db/ yet, each with its key
   tools/py -I tools/ghidra.py facts cTSFamily [--out f.json]        a class's current facts as an annotate file (no server: db/)
   tools/py -I tools/ghidra.py cancel [--id N]                     stop the request the server is running (status names it)
-  tools/py -I tools/ghidra.py export [--lane BZ] [--no-snapshot]   write db/annotations.jsonl and db/methods/*.jsonl
+  tools/py -I tools/ghidra.py export [--lane 261116d] [--no-snapshot]   write db/annotations.jsonl and db/methods/*.jsonl
+        --lane: only what this lane recorded from this checkout (its branch is the run annotate records), never an earlier
+        lane's with the same name or a line another lane changed later (listed instead)
   tools/py -I tools/ghidra.py snapshot                             zip the annotated project into local/ghidra-backups/ (last 10 kept)
   tools/py -I tools/ghidra.py reload [--facts F]                   re-derive facts from this checkout's db/ and re-apply (if they changed)
   tools/py -I tools/ghidra.py status | stop                        status also says which request runs and how many wait
@@ -60,6 +62,16 @@ def main_root():
     out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                          capture_output=True, text=True)
     return Path(out.stdout.strip()).parent if out.returncode == 0 else ROOT
+
+
+def checkout_run(root=None):
+    """This lane run's name for the ledger: the checkout's branch (a lane's worktree branch is its own), or the checkout's
+    path when HEAD is detached or it is no git checkout. annotate records it with each operation; export --lane replays
+    only the operations of this run."""
+    root = Path(root or ROOT)
+    out = subprocess.run(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+    branch = out.stdout.strip()
+    return branch if out.returncode == 0 and branch and branch != "HEAD" else str(root.resolve())
 
 
 LOCAL = main_root() / "local"
@@ -167,9 +179,11 @@ def write_manifest(keys):
 
 def start_ledger(path):
     """db/'s hand facts of this checkout, plus the annotations a previous server run recorded that db/ does not contain
-    yet (replayed from the mirror of its ledger). Written to path."""
+    yet (replayed from the mirror of its ledger). Written to path. Returns the version of the live mirror it was derived
+    from (the server's ledger version when the mirror is current), or None when there was no live mirror."""
     files = ledger.read_db(ROOT)
     mirror = read_mirror()
+    base = int(mirror.get("version", 0)) if mirror else None
     if mirror is None and path.exists():  # a build that died after deleting the old mirror: the last start's ledger has the operations
         try:
             mirror = json.loads(path.read_text(encoding="utf-8"))
@@ -185,6 +199,7 @@ def start_ledger(path):
         if pending:
             print(f"replaying {len(pending)} annotation(s) recorded earlier that db/ does not contain yet")
     path.write_text(json.dumps({"version": version, "files": files}), encoding="utf-8")
+    return base
 
 
 def summary_line(text):
@@ -386,21 +401,45 @@ def cmd_cancel(a):
     return 0
 
 
+RELOAD_TRIES = 3
+
+
 def cmd_reload(a):
+    """Rebuilds the annotated project from this checkout's db/ plus the annotations the server recorded since (its ledger
+    mirror). Holds the annotate lock from reading the mirror until the rebuild is done, so no annotate can commit in
+    between and be lost by the rebuild; the server also refuses a reload whose mirror version is no longer its ledger
+    version (base_version), and then the start ledger is derived again."""
     led = DIR / "ledger-start.json"
-    start_ledger(led)
     facts = Path(a.facts) if a.facts else DIR / "facts.json"
-    if not a.facts:
-        print(summary_line(make_facts(led, facts)))
-    key = facts_key(facts)
-    if key in manifest_keys() and not a.force:
-        print("the annotated project already has these facts (use --force to rebuild)")
-        return 0
-    r = request("/reload", {"facts": str(facts), "ledger": str(led)})
+    with Lock():
+        for attempt in range(1, RELOAD_TRIES + 1):
+            base = start_ledger(led)
+            if not a.facts:
+                print(summary_line(make_facts(led, facts)))
+            key = facts_key(facts)
+            if key in manifest_keys() and not a.force:
+                print("the annotated project already has these facts (use --force to rebuild)")
+                return 0
+            body = {"facts": str(facts), "ledger": str(led)}
+            if base is not None:
+                body["base_version"] = base
+            try:
+                r = request("/reload", body)
+            except RuntimeError as e:
+                if not is_stale_ledger(e) or attempt == RELOAD_TRIES:
+                    raise
+                print(f"the server's ledger changed while the facts were derived ({str(e).splitlines()[0]}); deriving again")
+                continue
+            break
     write_manifest([key])
     print("\n".join(l for l in r["log"].splitlines() if "ApplyDb: " in l and ("structures," in l or "elapsed" in l)))
     print(f"reloaded in {r['ms'] / 1000:.1f} s")
     return 0
+
+
+def is_stale_ledger(e):
+    """The server's refusal of a request based on a ledger version it no longer has (/annotate, /reload base_version)."""
+    return "the ledger changed since you read it" in str(e)
 
 
 # ---------------------------------------------------------------- decompile
@@ -503,6 +542,66 @@ def cmd_vars(a):
     for row in rows:
         print(f"{row[0]:<{w[0]}}  {row[1]:<{w[1]}}  {row[2]:<{w[2]}}  {row[3]}")
     return 0
+
+
+WEAK_TYPE = re.compile(r"^(\?|undefined\d*|u?int|u?long(long)?|u?short|u?char|s?byte|bool|float\d*|double|void|code|pointer|dword|word|wchar_t)[ *]*(\[\d+\])?$")
+
+
+def object_type(t):
+    """A pointer to a class's vtable field is a pointer to the object (or to its face at that offset)."""
+    m = re.match(r"^(.+)_vtbl(?:_(\d+))? \*( .*)?$", t.strip())
+    if not m:
+        return t
+    return f"{m.group(1)} *{m.group(3) or ''}" + (f" (its face at +{m.group(2)})" if m.group(2) else "")
+
+
+def suggest_types(sites):
+    """Per argument position: the informative types callers pass ({type: call sites}), most common first. A type the
+    decompiler falls back on (int, undefined4 *, void *) says nothing and is left out."""
+    out = []
+    for i in range(max((len(s["args"]) for s in sites), default=0)):
+        counts = {}
+        for s in sites:
+            if i < len(s["args"]) and not WEAK_TYPE.match(s["args"][i].strip()):
+                t = object_type(s["args"][i])
+                counts[t] = counts.get(t, 0) + 1
+        out.append(sorted(counts.items(), key=lambda kv: -kv[1]))
+    return out
+
+
+def cmd_argtypes(a):
+    """What callers pass to a function: suggestions for its parameter types (tentative: annotate them as such)."""
+    rc = 0
+    for rva in a.rva:
+        try:
+            r = request("/argtypes", {"rva": rva, "max": a.max})
+        except ConnectionError:
+            print("no server running (tools/py -I tools/ghidra.py start)", file=sys.stderr)
+            return NO_SERVER
+        except RuntimeError as e:
+            print(f"{rva}: server error: {str(e).splitlines()[0]}", file=sys.stderr)
+            rc = 1
+            continue
+        sites = r["sites"]
+        print(f"== {r['rva']}  {r['signature']}")
+        print(f"   {len(sites)} call site(s) read in {r['asked']} of {r['callers']} calling function(s)"
+              + (" (--max for more)" if r["asked"] < r["callers"] else ""))
+        sug = suggest_types(sites)
+        for i, counts in enumerate(sug, 1):
+            if counts:
+                print(f"   arg {i} (ecx first when the call passes it): " + ", ".join(f"{t} x{n}" for t, n in counts[:4]))
+        results = {}
+        for s in sites:
+            if "result" in s and not WEAK_TYPE.match(s["result"].strip()):
+                results[object_type(s["result"])] = results.get(object_type(s["result"]), 0) + 1
+        if results:
+            print("   result used as: " + ", ".join(f"{t} x{n}" for t, n in sorted(results.items(), key=lambda kv: -kv[1])[:4]))
+        if not any(sug) and not results:
+            print("   no caller knows more than the decompiler's defaults")
+        if a.sites:
+            for s in sites:
+                print(f"     {s['at']} in {s['caller']} ({s['caller_rva']}): ({', '.join(s['args'])})" + (f" -> {s['result']}" if "result" in s else ""))
+    return rc
 
 
 # ---------------------------------------------------------------- annotate
@@ -620,7 +719,8 @@ def cmd_annotate(a):
             return NO_SERVER
         old_files = cur["files"]
         new_files = dict(old_files)
-        replaced, renames, key_lines, symbols = {}, [], [], set()
+        run = checkout_run()
+        replaced, unchanged, renames, key_lines, symbols = {}, set(), [], [], set()
         if a.apply:
             try:
                 problems = resolve_locals(entries)
@@ -629,21 +729,17 @@ def cmd_annotate(a):
             if problems:
                 print("\n".join("problem: " + p for p in problems) + "\nnothing recorded", file=sys.stderr)
                 return 2
+            replaced, unchanged = ledger.record(new_files, entries, a.lane, run)
             for file, rec in entries:
-                old = ledger.find_existing(new_files, file, rec)
-                if old is not None and rec.get("kind") != "fields" and \
-                        {k: v for k, v in old.items() if k not in ("lane", "tentative", "source")} != \
-                        {k: v for k, v in rec.items() if k not in ("lane", "tentative", "source")}:
-                    replaced[id(rec)] = old
-                ledger.upsert(new_files, file, json.loads(json.dumps(rec)))
-                ledger.add_op(new_files, a.lane, file, rec)
-                symbols |= entry_symbols(rec)
+                if id(rec) not in unchanged:
+                    symbols |= entry_symbols(rec)
         else:
             ops_, key_lines, symbols, problems = key_ops(a, old_files)
             if problems:
                 print("\n".join("problem: " + p for p in problems) + "\nnothing recorded\n" + ledger.KEY_HELP, file=sys.stderr)
                 return 2
             for op in ops_:
+                op["run"] = run
                 ledger.replay(new_files, [op])
                 ledger.add_raw_op(new_files, op)
             renames = [op["rename_type"] for op in ops_ if "rename_type" in op]
@@ -699,7 +795,9 @@ def cmd_annotate(a):
                 flag = "unapplied" if bad else ("applied" if r["applied"] else "rolled back")
                 old = replaced.get(id(rec))
                 note = ""
-                if old is not None:
+                if id(rec) in unchanged:
+                    flag, note = "unchanged", "  [already recorded with these values; not recorded again]"
+                elif old is not None:
                     note = f"  [replaces {old.get('name', '')} by lane {old.get('lane', 'db/')}{', tentative' if old.get('tentative') else ''}]"
                 print(f"  {flag:<10}{what}" + (f": {bad[0]}" if bad else "") + ("  (tentative)" if rec.get("tentative") else "") + note)
         else:
@@ -898,12 +996,27 @@ def cmd_export(a):
         return NO_SERVER
     files = cur["files"]
     if a.lane:
-        # Replay this lane's operations on the checkout's own files: the branch carries exactly its change.
-        mine = [op for op in ledger.ops(files) if op["lane"] == a.lane]
+        # Replay the operations this lane recorded in this run (this checkout's branch) on the checkout's own files: the
+        # branch carries exactly its change. Never an earlier lane's with the same name, never over a newer line.
+        run = a.run or checkout_run()
+        operations = ledger.ops(files)
+        mine, superseded, elsewhere = ledger.export_ops(operations, a.lane, run)
         target = ledger.read_db(ROOT)
         ledger.replay(target, mine)
         changed = ledger.write_files(ROOT, target)
-        print(f"exported lane {a.lane}: {len(mine)} operation(s) replayed on this checkout's db/")
+        print(f"exported lane {a.lane} (run {run}): {len(mine)} operation(s) replayed on this checkout's db/")
+        if superseded:
+            print(f"NOT exported: {len(superseded)} of this run's operation(s) that another lane changed afterwards (its line is "
+                  "newer; annotate again if yours should win):")
+            for op, later in superseded:
+                print(f"  {ledger.describe_op(op)}\n      changed by {ledger.describe_op(later)}")
+        if elsewhere:
+            runs = sorted({str(op.get("run") or "before runs were recorded") for op in elsewhere})
+            print(f"not exported: {len(elsewhere)} operation(s) of lane {a.lane} from other runs ({'; '.join(runs[:5])}"
+                  f"{'; ...' if len(runs) > 5 else ''}): an earlier lane with this name (--run NAME exports one of them)")
+        others = sorted({op.get("lane") for op in operations if op.get("run") == run and op.get("lane") != a.lane})
+        if others:
+            print(f"note: this checkout's run also recorded under lane name(s) {', '.join(others)}: export --lane those too")
     else:
         changed = ledger.write_files(ROOT, files)
         print("exported the whole ledger (all lanes' recorded annotations)")
@@ -942,6 +1055,10 @@ def main():
     c.add_argument("--id", type=int, help="cancel only if this request (from `status`) is the one running")
     v = sub.add_parser("vars")
     v.add_argument("rva")
+    at = sub.add_parser("argtypes", help="what callers pass to a function: suggestions for its parameter types")
+    at.add_argument("rva", nargs="+")
+    at.add_argument("--max", type=int, default=12, help="calling functions to decompile at most (smallest first)")
+    at.add_argument("--sites", action="store_true", help="list every call site")
     r = sub.add_parser("reload")
     r.add_argument("--facts")
     r.add_argument("--force", action="store_true")
@@ -962,7 +1079,8 @@ def main():
     n.add_argument("--delete", nargs="+", metavar="KEY", help="remove recorded facts (the program goes back to what remains)")
     n.add_argument("--rename", nargs=2, metavar=("KEY", "NEW_NAME"), help="rename one fact: a field, function, local, method; "
                    "a structure, union or enum with every use of it")
-    n.add_argument("--lane", required=True, help="your lane letter(s); recorded with every fact")
+    n.add_argument("--lane", required=True, help="your lane name (261116d); recorded with every fact, and with this "
+                   "checkout's branch as the run export --lane replays")
     n.add_argument("--full-diff", action="store_true", help="plain unified diffs (default: decompiler renumbering ignored, "
                    "callers show only hunks naming what changed)")
     g = n.add_mutually_exclusive_group()
@@ -984,11 +1102,13 @@ def main():
     fc.add_argument("cls", metavar="CLASS")
     fc.add_argument("--out", help="write it here (default: stdout)")
     e = sub.add_parser("export")
-    e.add_argument("--lane", help="only this lane's annotations, replayed on this checkout's db/ (default: the whole ledger)")
+    e.add_argument("--lane", help="only this lane's annotations from this checkout's run, replayed on this checkout's db/ "
+                   "(default: the whole ledger)")
+    e.add_argument("--run", help="with --lane: the operations of this recorded run (a branch name) instead of this checkout's")
     e.add_argument("--no-snapshot", action="store_true")
     sub.add_parser("snapshot")
     a = p.parse_args()
-    return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "cancel": cmd_cancel, "vars": cmd_vars,
+    return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "cancel": cmd_cancel, "vars": cmd_vars, "argtypes": cmd_argtypes,
             "reload": cmd_reload, "decompile": cmd_decompile,
             "annotate": cmd_annotate, "recorded": cmd_recorded, "facts": cmd_facts, "export": cmd_export, "snapshot": cmd_snapshot}[a.cmd](a)
 

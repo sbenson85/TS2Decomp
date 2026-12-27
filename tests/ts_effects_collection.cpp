@@ -16,6 +16,16 @@
 
 #include <new>
 
+#include "vt_pairs.h"
+
+extern "C" const char fxTableEffectsCollection;
+#pragma comment(linker, "/alternatename:_fxTableEffectsCollection=??_7cTSEffectsCollection@@6B@")
+
+static const vtpair::Entry kEffectsCollectionPairs[] = {
+    {"EffectsCollection", 0xe8e42c, []() -> const void * { return &fxTableEffectsCollection; }},
+};
+REGISTER_VT_PAIRS(kEffectsCollectionPairs);
+
 namespace {
 
 using namespace fxtest;
@@ -179,6 +189,21 @@ uint32_t PickOp(std::mt19937 &r, uint32_t step)
 // destructor (its releases logged, the frees counted by size).
 DIFF_TEST(EffectsCollection_Operations, 0xbd7c00)
 {
+    Descriptions descriptions;
+    descriptions.Build(0);
+    gEv.clear();
+    {
+        EffectDescriptionRef source(descriptions.At(0));
+        EffectDescriptionRef copy(source);
+        EffectDescriptionRef target(descriptions.At(1));
+        target = copy;
+        target = source;
+        Same(ctx, {103, 100}, {descriptions.d[0].refs, descriptions.d[1].refs}, "description assignment", 0);
+    }
+    Same(ctx, {100, 100}, {descriptions.d[0].refs, descriptions.d[1].refs}, "description destruction", 0);
+    Same(ctx, {evDescAddRef | 1, evDescAddRef | 1, evDescAddRef | 2, evDescAddRef | 1, evDescRelease | 2,
+               evDescRelease | 1, evDescRelease | 1, evDescRelease | 1}, gEv, "description ownership", 0);
+
     for (uint32_t seed = 0; seed < 60; ++seed) {
         Blob blobs[2];
         for (int side = 0; side < 2; ++side) {
@@ -232,7 +257,7 @@ DIFF_TEST(EffectsCollection_Merge, 0xbd7f30)
             const uint32_t sourceSteps = r() % 16, targetSteps = seed % 4 == 0 ? r() % 4 : r() % 16;
             for (uint32_t i = 0; i < sourceSteps; ++i) Operate(ctx, source, b, PickOp(r, i), r);
             for (uint32_t i = 0; i < targetSteps; ++i) Operate(ctx, target, b, PickOp(r, i), r);
-            source.obj->mFlag58 = r() % 3 == 0;
+            source.obj->mMergeByName = r() % 3 == 0;
             const uint32_t how = seed % 5 == 1 ? 1 : seed % 5 == 2 ? 2 : 0;
             b.push_back(0x0b000000u | how);
             b.insert(b.end(), gEv.begin(), gEv.end());
@@ -402,14 +427,14 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     if (orig)
                         ctx.Original<void(__thiscall *)(void *, const char *, const EffectEntry *)>(0xbd7c00)(c, name, &e);
                     else
-                        A::AddEffect(c, nullptr, name, &e);
+                        c->Coll::AddEffect(name, &e);
                     break;
                 }
                 case 1: {
                     const char *name = Name(r);
                     EffectEntry out;
                     b.push_back(orig ? ctx.Original<uint8_t(__thiscall *)(void *, const char *, EffectEntry *)>(0xbd8970)(c, name, &out)
-                                     : A::GetEffect(c, nullptr, name, &out));
+                                     : c->Coll::GetEffect(name, &out));
                     PushEffect(b, out);
                     break;
                 }
@@ -417,7 +442,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     const char *name = r() % 4 ? Name(r) : nullptr;
                     cITSComponentDescription *d = descs.At(r());
                     b.push_back(orig ? ctx.Original<uint32_t(__thiscall *)(void *, const char *, void *)>(0xbd7840)(c, name, d)
-                                     : A::AddDescription(c, nullptr, name, d));
+                                     : c->Coll::AddDescription(name, d));
                     break;
                 }
                 case 3: {
@@ -425,7 +450,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     const int32_t type = int32_t(1 + r() % 13);
                     cITSComponentDescription *out = nullptr;
                     b.push_back(orig ? ctx.Original<uint8_t(__thiscall *)(void *, const char *, int32_t, void *)>(0xbd8890)(c, name, type, &out)
-                                     : A::GetDescription(c, nullptr, name, type, &out));
+                                     : c->Coll::GetDescription(name, type, &out));
                     b.push_back(DescId(out));
                     break;
                 }
@@ -435,7 +460,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     if (orig)
                         ctx.Original<void(__thiscall *)(void *, const char *, uint32_t, uint32_t)>(0xbd7b40)(c, name, x, y);
                     else
-                        A::AddMessageAlias(c, nullptr, name, x, y);
+                        c->Coll::AddMessageAlias(name, x, y);
                     break;
                 }
                 case 5: {
@@ -443,7 +468,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     if (orig)
                         ctx.Original<void(__thiscall *)(void *, const EffectMessageTrigger *)>(0xbd7ef0)(c, &t);
                     else
-                        A::AddMessageTrigger(c, nullptr, t);
+                        c->Coll::AddMessageTrigger(t);
                     break;
                 }
                 case 6: {
@@ -451,7 +476,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     const uint32_t v = r() % 3;
                     const char *nn = r() % 2 ? Name(r) : nullptr;
                     b.push_back(orig ? ctx.Original<uint8_t(__thiscall *)(void *, const char *, uint32_t, const char *)>(0xbd8b50)(c, name, v, nn)
-                                     : A::SetEffectVariant(c, nullptr, name, v, nn));
+                                     : c->Coll::SetEffectVariant(name, v, nn));
                     break;
                 }
                 case 7: {
@@ -466,7 +491,7 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
                     void *out = nullptr;
                     const uint32_t id = r() % 2 ? Coll::kInterfaceId : r();
                     b.push_back(orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0xbd8a40)(c, id, &out)
-                                     : A::QueryInterface(c, nullptr, id, &out));
+                                     : c->Coll::QueryInterface(id, &out));
                     b.push_back(out == c);
                     break;
                 }
@@ -493,11 +518,10 @@ DIFF_TEST(EffectsCollection_Adapters, 0xbd7210)
             b.push_back(uint32_t(rec.Count()));
             b.insert(b.end(), gEv.begin(), gEv.end());
             gEv.clear();
-            // The deleting destructor's adapter on a heap collection (flags 1: freed).
-            Coll *heap = ctx.Original<Coll *(__cdecl *)()>(0xbd8820)();
-            *reinterpret_cast<void **>(heap) = gTrapVT;
+            // The deleting destructor on a heap collection (flags 1: freed).
+            Coll *heap = orig ? ctx.Original<Coll *(__cdecl *)()>(0xbd8820)() : Coll::Create();
             difftest::FreeRecorder rec2;
-            Coll *res = orig ? ctx.Original<Coll *(__thiscall *)(void *, uint32_t)>(0xbd7820)(heap, 1) : A::DeletingDestructor(heap, nullptr, 1);
+            Coll *res = orig ? ctx.Original<Coll *(__thiscall *)(void *, uint32_t)>(0xbd7820)(heap, 1) : CallSlot<Coll *>(heap, 12, 1u);
             rec2.Stop();
             b.insert(b.end(), {uint32_t(res == heap), uint32_t(rec2.Freed(heap)), gTrapHits});
         }

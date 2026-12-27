@@ -19,10 +19,12 @@
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
 #include "rz/cRZMessage2Standard.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts/cTSCompDescription.h"
 #include "ts/cTSWaterEffect.h"
 
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -112,6 +114,7 @@ struct Overrides {
     void *nodeSaved[kFakeNodeSlots];
     void *messageSaved[64];
     void **messageVT;
+    std::unique_ptr<vtpair::MirrorSlots> ourMessageSlots;
     Overrides()
     {
         std::memcpy(nodeSaved, gFakeNodeVT, sizeof(nodeSaved));
@@ -134,6 +137,7 @@ struct Overrides {
         messageVT[16] = reinterpret_cast<void *>(&MsgSetValue<16>);
         messageVT[21] = reinterpret_cast<void *>(&MsgSetValue<21>);
         messageVT[26] = reinterpret_cast<void *>(&MsgSetValue<26>);
+        ourMessageSlots.reset(new vtpair::MirrorSlots(cRZMessage2Standard::kVTable, messageVT, {1, 2, 5, 11, 16, 21, 26})); // our messages reach the same stand-ins through our table
         gServerVT[0] = reinterpret_cast<void *>(&ServerOther<0>);
         gServerVT[1] = reinterpret_cast<void *>(&ServerOther<1>);
         gServerVT[2] = reinterpret_cast<void *>(&ServerOther<2>);
@@ -218,19 +222,15 @@ void RandomDescription(cTSWaterDescription &d, std::mt19937 &r)
         }
     };
     d.mFlags = r() % 3 ? (r() & 1) : r();
-    d.mByte8 = uint8_t(r());
-    d.mByte9 = uint8_t(r());
-    d.mShortA = int16_t(r());
-    if (r() % 3 == 0) d.mFloat8 = value();
-    d.mFloatC = value();
+    d.mCols = uint8_t(r());
+    d.mRows = uint8_t(r());
+    d.mMode = int16_t(r());
+    if (r() % 3 == 0) d.mSplashSize = value();
+    d.mSplashStrength = value();
     // ORIGINAL-BUG (not reproduced): a negative interval makes AddToScene's splash loop run forever (the elapsed time only grows).
-    d.mFloat10 = r() % 4 == 0 ? 0.0f : r() % 2 ? 0.25f * float(1 + r() % 4) : std::fabs(value());
-    if (d.mFloat10 > 0.0f && d.mFloat10 < 0.1f) d.mFloat10 = 0.1f; // a tiny interval is only slow
-    d.mFloat14 = value();
-    d.mFloat18 = value();
-    d.mFloat1C = value();
-    d.mFloat20 = value();
-    d.mFloat24 = value();
+    d.mSplashInterval = r() % 4 == 0 ? 0.0f : r() % 2 ? 0.25f * float(1 + r() % 4) : std::fabs(value());
+    if (d.mSplashInterval > 0.0f && d.mSplashInterval < 0.1f) d.mSplashInterval = 0.1f; // a tiny interval is only slow
+    for (float &p : d.mParams) p = value();
 }
 
 } // namespace

@@ -1,0 +1,22 @@
+{"iface": "cITSWinProcModalSelectionDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcModalSelectionDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcModalSelectionDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcModalSelectionDialog", "slot": 3, "name": "LoadWindow", "ret": "bool", "params": [{"name": "scriptId", "type": "u32"}, {"name": "controls", "type": "void*"}], "source": "0x6320e7", "lane": "261226v"}
+{"iface": "cITSWinProcModalSelectionDialog", "slot": 4, "name": "Choose", "ret": "u32", "params": [{"name": "selected", "type": "u32"}, {"name": "count", "type": "u32"}, {"name": "position", "type": "void*"}, {"name": "anchor", "type": "u32"}], "source": "0x6321ec", "lane": "261226v"}
+{"iface": "cITSWinProcMakeABabyProgressDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcMakeABabyProgressDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcMakeABabyProgressDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcMakeABabyProgressDialog", "slot": 3, "name": "LoadWindow", "ret": "bool", "params": [{"name": "scriptId", "type": "u32"}, {"name": "value", "type": "u32"}], "source": "0x6da780", "lane": "261226v"}
+{"iface": "cITSWinProcMakeABabyProgressDialog", "slot": 4, "name": "ShowModal", "ret": "bool", "params": [], "source": "0x6da7ef", "lane": "261226v"}
+{"iface": "cITSWinProcFillDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFillDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFillDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFillDialog", "slot": 3, "name": "AsObjectDialog", "ret": "void*", "params": [], "source": "0x1f9910 (folded)", "lane": "261226v"}
+{"iface": "cITSWinProcPhoneGroupDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcPhoneGroupDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcPhoneGroupDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcPhoneGroupDialog", "slot": 3, "name": "AsObjectDialog", "ret": "void*", "params": [], "source": "the +0x11c face", "lane": "261226v"}
+{"iface": "cITSWinProcFindRoommateDialog", "slot": 0, "name": "QueryInterface", "ret": "bool", "params": [{"name": "riid", "type": "u32"}, {"name": "ppv", "type": "void*"}], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFindRoommateDialog", "slot": 1, "name": "AddRef", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFindRoommateDialog", "slot": 2, "name": "Release", "ret": "u32", "params": [], "source": "cIGZUnknown", "lane": "261226v"}
+{"iface": "cITSWinProcFindRoommateDialog", "slot": 3, "name": "AsObjectDialog", "ret": "void*", "params": [], "source": "0x1490a0 (folded)", "lane": "261226v"}

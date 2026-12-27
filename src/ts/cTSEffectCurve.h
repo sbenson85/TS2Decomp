@@ -4,27 +4,34 @@
 // angular frequency, a third value, offset). Every particle, decal, camera and screen description holds a few (size, alpha,
 // rotation, the camera's heading, the screen's strength, ...); the effects parser fills them (0xbd1a50, not ours) and the
 // description serializers read and write them. RVAs 1.18.0.187, all /O2.
-#include "gz/CommandParser.h" // cIGZExceptionBase
+#include "gz/cIGZExceptionBase.h"
+#include "gz/cIGZIStream.h"
+#include "gz/cIGZOStream.h"
 #include "rz/cRZString.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
-// What the curve throws (0x24 bytes): the game's cTSCurveError (base cIGZExceptionBase; vtable 0xe8e88c, its one slot the
-// message) with the message in a cRZString at +4. Named and laid out as the game's, so the game's handlers that catch it by
-// type (the match is by decorated name) catch ours; the vtable is a plain field (src/gz/CommandParser.h, cError).
+// What the curve throws (0x24 bytes): the game's cTSCurveError (table 0xe8e88c) with the message in a cRZString at +4.
+// Named and laid out as the game's, so the game's handlers that catch it by type (the match is by decorated name) catch
+// ours.
 class cTSCurveError : public cIGZExceptionBase {
 public:
     static constexpr uint32_t kVTable = 0xe8e88c;
+    static const void *OwnVTable(); // ours: the word our constructors store (tests/vt_pairs.cpp)
     static constexpr uint32_t kFormatBufferSize = 0x800;
 
     __declspec(noinline) cTSCurveError(const char *format, ...); // 0xbdc6f0 (cdecl, as any variadic member)
     __declspec(noinline) cTSCurveError(const cTSCurveError &other); // 0xbdc760
     cTSCurveError &operator=(const cTSCurveError &) = delete;
 
+    // Slot 0 (0x15e820, folded, not hooked): the message's characters.
+    const char *GetText() const override;
+
     cRZString mMessage; // +4
 };
-static_assert(sizeof(cTSCurveError) == 0x24);
+static_assert(sizeof(cTSCurveError) == 0x24 && offsetof(cTSCurveError, mMessage) == 4, "cTSCurveError layout");
 
 class cTSEffectCurve {
 public:
@@ -55,8 +62,8 @@ public:
     // 0xbdca50: the largest value a list holds (-FLT_MAX for none), a wave's |amplitude| + offset; other kinds -FLT_MAX.
     float GetMax() const;
     // 0xbdcac0 / 0xbdce40: the kind and count in one word (the count in the low 24 bits), then the values as floats.
-    void Read(void *stream);
-    void Write(void *stream) const;
+    void Read(cIGZIStream *stream);
+    void Write(cIGZOStream *stream) const;
     // 0xbdc950 (lane IX): a list's values times `factor`, a wave's amplitude (a factor of 0 throws the game's cTSCurveError);
     // other kinds unchanged.
     __declspec(noinline) cTSEffectCurve &Scale(float factor);

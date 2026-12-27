@@ -25,8 +25,10 @@ bool __cdecl GetProductPaths(const char *executable, char *key, uint32_t *keyLen
 bool __cdecl ListProductExecutables(const char *key, char ***names, int32_t *count, int32_t minimum);
 
 // 0xcb4bb0: each product's installation directory (GetProductPaths of its executable): a malloc'ed array of *count
-// malloc'ed 0x104-byte directories, null for a product whose directory doesn't exist. False (*directories null) when the
-// list is empty. The caller frees both.
+// malloc'ed 0x104-byte directories, null for a product whose directory doesn't exist. False (*directories null) when
+// the list is empty, and in ours (*count 0 too) when the array cannot be allocated. The caller frees both. A directory
+// path of 0x104 characters or more (which overflows the original's buffer) counts as not existing in ours; a failed or
+// truncated GetModuleFileNameA leaves an empty or cut-off path.
 bool __cdecl InstalledProductDirectories(const char *key, char ***directories, int32_t *count);
 
 // 0xcb4950: the newest product's executable name (the list's last non-empty entry, "Sims2EP9.exe") copied to `out`;

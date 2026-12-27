@@ -4,7 +4,7 @@
 // Each case builds one identical world (a byte-for-byte copy from one seed) twice: the original runs on the first
 // copy and our function on the second. A world holds a cGeometryNode object, a cShape object, the element array,
 // dword arrays, a virtual base table, fake element/cache/interface/target objects and the owner of the interface
-// used by ForwardElement. Every virtual call the bodies make goes to a fake that records (kind, object, arguments)
+// used by the render face's Begin. Every virtual call the bodies make goes to a fake that records (kind, object, arguments)
 // with pointers as offsets from its own world, so the two sides compare equal when they make the same calls.
 // Compared per case: the return value (all of eax unless the original's result is only in al), the log of calls,
 // and the observed fields (normalised pointers and the written bytes).
@@ -15,6 +15,7 @@
 #include "difftest.h"
 #include "game/vtable.h"
 #include "sg/SGShapeGeometry.h"
+#include "sg/cGeometryNode.h"
 
 #include <cstring>
 #include <random>
@@ -22,9 +23,9 @@
 
 namespace {
 
-using Node = nGZSceneGraph::cGeometryNodeObject;
+using Node = nGZSceneGraph::cGeometryNode;
+using Adapters = nGZSceneGraph::cGeometryNodeAdapters;
 using Secondary8 = nGZSceneGraph::cGeometryNodeSecondary8;
-using RenderSub = nGZSceneGraph::cGeometryNodeRenderSubobject;
 using ShapeSub = nGZSceneGraph::cShapeIShapeSubobject;
 
 constexpr uint32_t kCacheGlobal = 0x10f9070; // GetCachedObjectB's cache (RVA)
@@ -66,7 +67,7 @@ template <typename T> void Store(void *base, uint32_t off, T v)
 
 // ---- fakes ----
 
-// Slot 34 of the node's primary vtable (called by SetField124).
+// Slot 34 of the node's primary vtable (called by SetBuildFlags).
 void __fastcall FakeSlot34(void *self, void *)
 {
     Log(kP34, self);
@@ -92,7 +93,7 @@ uint32_t __fastcall FakeCacheSlot8(void *self, void *, uint32_t a)
     return Load<uint32_t>(self, 8);
 }
 
-// Slot 32 of the render interface (ForwardElement's callee), with six stack arguments.
+// Slot 32 of the render interface (Begin's callee), with six stack arguments.
 uint32_t __fastcall FakeInterfaceSlot32(void *self, void *, uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5,
                                         uint32_t p6)
 {
@@ -270,7 +271,7 @@ DIFF_TEST(sg_geom_dispatch8_of_element, 0xa42980)
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(orig(w.obj, index)); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<Node *>(w.obj)->Dispatch8OfElement(index));
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Adapters::GetElementName(reinterpret_cast<Node *>(w.obj), nullptr, index)));
         }, NoObs);
         Check(ctx, "sg_geom_dispatch8_of_element", seed, a, b);
     }
@@ -287,7 +288,7 @@ DIFF_TEST(sg_geom_dispatch8_of_word_10c, 0xa42800)
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(orig(w.obj, index)); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<Node *>(w.obj)->Dispatch8OfWordAt10c(index));
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Adapters::GetNameA(reinterpret_cast<Node *>(w.obj), nullptr, index)));
         }, NoObs);
         Check(ctx, "sg_geom_dispatch8_of_word_10c", seed, a, b);
     }
@@ -304,7 +305,7 @@ DIFF_TEST(sg_geom_dispatch8_of_word_118, 0xa427e0)
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(orig(w.obj, index)); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<Node *>(w.obj)->Dispatch8OfWordAt118(index));
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Adapters::GetNameB(reinterpret_cast<Node *>(w.obj), nullptr, index)));
         }, NoObs);
         Check(ctx, "sg_geom_dispatch8_of_word_118", seed, a, b);
     }
@@ -321,7 +322,7 @@ DIFF_TEST(sg_geom_element_word_38, 0xa429a0)
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(orig(w.obj, index)); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<Node *>(w.obj)->ElementWordAt38(index));
+            return static_cast<uint64_t>(Adapters::GetElementNameHandle(reinterpret_cast<Node *>(w.obj), nullptr, index));
         }, NoObs);
         Check(ctx, "sg_geom_element_word_38", seed, a, b);
     }
@@ -338,7 +339,7 @@ DIFF_TEST(sg_geom_render_element_pointer, 0xa42970)
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(Off(orig(w.obj + 0x40, index))); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(Off(reinterpret_cast<RenderSub *>(w.obj + 0x40)->ElementPointer(index)));
+            return static_cast<uint64_t>(Off(Adapters::GetDrawInfo(w.obj + 0x40, nullptr, index)));
         }, NoObs);
         Check(ctx, "sg_geom_render_element_pointer", seed, a, b);
     }
@@ -361,7 +362,7 @@ DIFF_TEST(sg_geom_set_field_124, 0xa43510)
             return uint64_t{0};
         }, obs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            reinterpret_cast<Node *>(w.obj)->SetField124(value);
+            Adapters::SetBuildFlags(reinterpret_cast<Node *>(w.obj), nullptr, value);
             return uint64_t{0};
         }, obs);
         Check(ctx, "sg_geom_set_field_124", seed, a, b);
@@ -390,7 +391,7 @@ DIFF_TEST(sg_geom_any_element_accepts, 0xa42ac0)
             return static_cast<uint64_t>(orig(w.obj, a1, a2));
         }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<Node *>(w.obj)->AnyElementAccepts(a1, a2));
+            return static_cast<uint64_t>(Adapters::FindPart(reinterpret_cast<Node *>(w.obj), nullptr, a1, reinterpret_cast<void **>(a2)));
         }, NoObs);
         Check(ctx, "sg_geom_any_element_accepts", seed, a, b);
     }
@@ -420,7 +421,8 @@ DIFF_TEST(sg_geom_replace_ref_e0, 0xa43530)
             return uint64_t{0};
         }, obs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            reinterpret_cast<Node *>(w.obj)->ReplaceRefE0(pick(w, newKind));
+            Adapters::SetContainer(reinterpret_cast<Node *>(w.obj), nullptr,
+                                   static_cast<nGZSceneGraph::cIGeometryDataContainer *>(pick(w, newKind)));
             return uint64_t{0};
         }, obs);
         Check(ctx, "sg_geom_replace_ref_e0", seed, a, b);
@@ -428,19 +430,23 @@ DIFF_TEST(sg_geom_replace_ref_e0, 0xa43530)
 }
 
 // 0xa423c0 (`ret 0xc`, 46 bytes): slot 32 of owner->+0x2a8 with the element's fields, the argument and a zero.
+// The callee is cIDeviceDX::DrawIndexedPrimitive (slot 32), declared void; the node's slot (cIGeometryRender 7) is void
+// too, so the eax the original leaves from the callee is not compared. The call and its six arguments are.
 DIFF_TEST(sg_geom_render_forward_element, 0xa423c0)
 {
     InitFakes();
-    auto orig = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void *, uint32_t)>(0xa423c0);
+    auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t, void *, uint32_t)>(0xa423c0);
     for (uint32_t seed = 1; seed <= 200; ++seed) {
         const uint32_t index = seed % 8, arg = seed * 0x27d4eb2fu;
         World wa, wb;
         auto setup = [](World &) {};
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(orig(w.obj + 0x40, index, w.owner, arg));
+            orig(w.obj + 0x40, index, w.owner, arg);
+            return uint64_t{0};
         }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<RenderSub *>(w.obj + 0x40)->ForwardElement(index, w.owner, arg));
+            Adapters::Begin(w.obj + 0x40, nullptr, index, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(w.owner), arg);
+            return uint64_t{0};
         }, NoObs);
         Check(ctx, "sg_geom_render_forward_element", seed, a, b);
     }
@@ -460,7 +466,7 @@ DIFF_TEST(sg_shape_first_record_word, 0xa5d420)
         World wa, wb;
         Outcome a = RunSide(ctx, wa, seed, setup, [&](World &w) { return static_cast<uint64_t>(orig(w.shape + 0x2c)); }, NoObs);
         Outcome b = RunSide(ctx, wb, seed, setup, [&](World &w) {
-            return static_cast<uint64_t>(reinterpret_cast<ShapeSub *>(w.shape + 0x2c)->FirstRecordWord());
+            return uint64_t(reinterpret_cast<uintptr_t>(reinterpret_cast<ShapeSub *>(w.shape + 0x2c)->FirstPartObject()));
         }, NoObs);
         Check(ctx, "sg_shape_first_record_word", seed, a, b);
     }

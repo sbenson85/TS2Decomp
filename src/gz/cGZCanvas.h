@@ -17,6 +17,7 @@
 // callers. The pools are owned statics (0xfeb660 / 0xfeb670 / 0xfeb680); their allocator 0x149040 (shared with other
 // pools) is ours, hooked at its RVA (lane RB).
 #include "gz/cAbstractBehaviorTypeMT.h"
+#include "gz/cCanvasW32.h" // the window's interface and rectangle
 #include "gz/cIGZSystemService.h"
 
 #include <cstddef>
@@ -215,34 +216,42 @@ public:
     virtual ~cGZCanvasBehavior() = default; // 15: the deleting destructor
 };
 
-// The window's rectangle as slot 12 returns it (the window's slot 29).
-struct cGZCanvasRect {
-    int32_t mLeft, mTop, mRight, mBottom;
-};
+// The window's rectangle as slot 12 returns it (the window's GetClientRect).
+using cGZCanvasRect = cCanvasRect;
 
 // cIGZCanvas (iid 0x66b217a1, 23 slots).
 class cIGZCanvas : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x66b217a1;
 
-    virtual bool CanvasSlot3(uint32_t, uint32_t, uint32_t) = 0;      // 3 (shared 0x147a70): true
-    virtual bool CanvasSlot4(uint32_t) = 0;                          // 4 (shared 0x148260): true
+    // Slot 3 takes three words and answers true (the shared body 0x147a70); nothing calls it.
+    virtual bool UnidentifiedSlot3(uint32_t, uint32_t, uint32_t) = 0;
+    // Slot 4 takes one word and answers true (the shared body 0x148260); nothing calls it.
+    virtual bool UnidentifiedSlot4(uint32_t) = 0;
     virtual bool IsConnected() = 0;                            // 5 (0x149cd0): Init connected it
     virtual bool Shutdown() = 0;                               // 6 (0x14a280): the service's Shutdown
-    virtual bool CanvasSlot7() = 0;                                  // 7 (shared 0x144910): true
-    virtual bool CanvasSlot8() = 0;                                  // 8 (shared 0x144910): true
-    virtual bool IsMaximized() = 0;                            // 9 (0x149ce0): the window's slot 34
-    virtual bool IsCaptionless() = 0;                          // 10 (0x149cc0): the window's slot 35
+    // Slot 7 answers true (the shared body 0x144910); nothing calls it.
+    virtual bool UnidentifiedSlot7() = 0;
+    // Slot 8 answers true (the shared body 0x144910); nothing calls it.
+    virtual bool UnidentifiedSlot8() = 0;
+    virtual bool IsMaximized() = 0;                            // 9 (0x149ce0): the window's IsMaximized
+    virtual bool IsCaptionless() = 0;                          // 10 (0x149cc0): the window's IsCaptionless
     virtual int32_t SetRect(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0; // 11 (0x14a210): SetWindowPos's
-    virtual cGZCanvasRect *GetClientRect(cGZCanvasRect *out) = 0; // 12 (0x1496c0): the window's slot 29 (a struct return)
-    virtual uint32_t Show() = 0;                               // 13 (0x14a270): the window's slot 15 (-1, 0)
-    virtual void CanvasSlot14() = 0;                                 // 14 (shared 0x140fe0)
-    virtual uint32_t SetTitle(cIGZString *title) = 0;          // 15 (0x14a240): the window's slot 17
-    virtual void CanvasSlot16() = 0;                                 // 16 (shared 0x140fe0)
-    virtual void CanvasSlot17() = 0;                                 // 17 (shared 0x140fe0)
+    virtual cGZCanvasRect *GetClientRect(cGZCanvasRect *out) = 0; // 12 (0x1496c0): the window's GetClientRect (a struct return)
+    // 0x14a270 eax-ignored: the original leaves the window's Show result in eax; no caller reads it.
+    virtual void Show() = 0;                                   // 13 (0x14a270): the window's Show (-1, no restore)
+    // Slot 14 does nothing (the shared body 0x140fe0); nothing calls it.
+    virtual void UnidentifiedSlot14() = 0;
+    // 0x14a240 eax-ignored: the original leaves the window's SetTitle result in eax; no caller reads it.
+    virtual void SetTitle(cIGZString *title) = 0;              // 15 (0x14a240): the window's SetTitle
+    // Slot 16 does nothing (the shared body 0x140fe0); nothing calls it.
+    virtual void UnidentifiedSlot16() = 0;
+    // Slot 17 does nothing (the shared body 0x140fe0); nothing calls it.
+    virtual void UnidentifiedSlot17() = 0;
     virtual int32_t GetMouseX() = 0;                           // 18 (shared 0x148ba0)
     virtual int32_t GetMouseY() = 0;                           // 19 (shared 0x147d00)
-    virtual uint32_t CanvasSlot20() = 0;                             // 20 (shared 0x6c6b0): 0
+    // Slot 20 answers 0 (the shared body 0x6c6b0); returned by cGZWinMgrW32::GetCanvasState (0x971302).
+    virtual uint32_t UnidentifiedSlot20() = 0;
     virtual bool PostWindowMessage(cIGZUnknown *message) = 0;  // 21 (0x149d80)
     virtual void *GetHwndCell() = 0;                           // 22 (0x1496e0): the HWND, in a static
 };
@@ -252,9 +261,9 @@ class cIGZCanvasW32 : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0xe46397db;
     virtual cIGZCanvas *GetCanvas() = 0;              // 3 (0x1490a0)
-    virtual void *GetHwnd() = 0;                      // 4 (0x149700): the window's canvas interface's slot 40
-    virtual uint16_t GetSlot41() = 0;                 // 5 (0x149400): its slot 41
-    virtual bool Slot43(uint32_t a, uint32_t b) = 0;  // 6 (0x148fc0): its slot 43
+    virtual void *GetHwnd() = 0;                      // 4 (0x149700): the window's GetHwnd
+    virtual uint16_t GetWindowClass() = 0;            // 5 (0x149400): the window's GetWindowClass
+    virtual bool SetMessageHook(cICanvasMessageHook *hook, bool add) = 0; // 6 (0x148fc0): the window's SetMessageHook
 };
 
 // cIGZCanvasMessaging (iid 0x3ac7a210, 4 slots).
@@ -308,35 +317,35 @@ public:
     uint32_t AddRef() override;                              // shared 0x148f80 (0x146a20)
     uint32_t Release() override;                             // 0x14a1a0 (0x1487e0)
 
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x149770
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x149770
 
     // ---- cIGZCanvas (+8) ----
-    bool CanvasSlot3(uint32_t, uint32_t, uint32_t) override;
-    bool CanvasSlot4(uint32_t) override;
+    bool UnidentifiedSlot3(uint32_t, uint32_t, uint32_t) override;
+    bool UnidentifiedSlot4(uint32_t) override;
     bool IsConnected() override;
     bool Shutdown() override; // 0x14a280 (+0x14 thunk 0x14a2c5)
-    bool CanvasSlot7() override;
-    bool CanvasSlot8() override;
+    bool UnidentifiedSlot7() override;
+    bool UnidentifiedSlot8() override;
     bool IsMaximized() override;
     bool IsCaptionless() override;
     int32_t SetRect(int32_t left, int32_t top, int32_t right, int32_t bottom) override;
     cGZCanvasRect *GetClientRect(cGZCanvasRect *out) override;
-    uint32_t Show() override;
-    void CanvasSlot14() override;
-    uint32_t SetTitle(cIGZString *title) override;
-    void CanvasSlot16() override;
-    void CanvasSlot17() override;
+    void Show() override;
+    void UnidentifiedSlot14() override;
+    void SetTitle(cIGZString *title) override;
+    void UnidentifiedSlot16() override;
+    void UnidentifiedSlot17() override;
     int32_t GetMouseX() override;
     int32_t GetMouseY() override;
-    uint32_t CanvasSlot20() override;
+    uint32_t UnidentifiedSlot20() override;
     bool PostWindowMessage(cIGZUnknown *message) override;
     void *GetHwndCell() override;
 
     // ---- cIGZCanvasW32 (+0xc) ----
     cIGZCanvas *GetCanvas() override;
     void *GetHwnd() override;
-    uint16_t GetSlot41() override;
-    bool Slot43(uint32_t a, uint32_t b) override;
+    uint16_t GetWindowClass() override;
+    bool SetMessageHook(cICanvasMessageHook *hook, bool add) override;
 
     // ---- cIGZCanvasMessaging (+0x10) ----
     cIGZUnknown *GetMessageServer() override;
@@ -357,7 +366,7 @@ public:
     bool mActive;                 // +0x1d: Init connected it, Shutdown clears it
     int32_t mMouseX;              // +0x20: the last mouse event's position
     int32_t mMouseY;              // +0x24
-    cIGZUnknown *mWindow;         // +0x28: the window service's 0x5b637209 interface (counted)
+    cICanvasW32Behavior *mWindow; // +0x28: the window service's 0x5b637209 interface (counted)
     cIGZUnknown *mMessageServer;  // +0x2c: the message server (counted)
 
 private:

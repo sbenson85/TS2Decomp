@@ -1,6 +1,6 @@
 // Differential tests for the display list's std::sort pieces (sg/DisplayListSort.h): the draw items in DrawItemOrder
 // and in DrawItemLayerOrder, and the floats. The original inlined its comparators, so the comparator's calls cannot be
-// observed one by one; instead every element carries its index (mWord00, mUserData), so any difference in the resulting
+// observed one by one; instead every element carries its index (mMaterialName, mUserData), so any difference in the resulting
 // permutation shows (an introsort does not keep the order of equal elements), and the keys are drawn from small pools so
 // that every tie level of the comparators is common: equal sort keys, equal materials, equal geometries, sub keys
 // equal in their low 16 bits only, equal layers, equal depths, +0 and -0, NaN depths, materials and geometries above
@@ -44,7 +44,7 @@ std::vector<DrawItem> RandomItems(std::mt19937 &gen, int round, size_t count)
     for (size_t i = 0; i < count; ++i) {
         DrawItem &item = items[i];
         std::memset(&item, 0, sizeof(item));
-        item.mWord00 = static_cast<uint32_t>(i);
+        item.mMaterialName = reinterpret_cast<const char *>(uintptr_t(i));
         item.mUserData = static_cast<uint32_t>(i) * 0x9e3779b9u;
         item.mSortKey = kKeys[gen() % keys];
         item.mMaterial = reinterpret_cast<void *>(kPointers[gen() % pointers]);

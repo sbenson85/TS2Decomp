@@ -16,7 +16,7 @@
 //       and clears of the real strategies (the original's on the original side, ours on ours) are compared. At the end
 //       the strategies the textures hold are released (the deleting destructor) and the heap compared.
 //
-// Stand-ins on both sides: GetDirectorFrameworkObject (0x1ae18d; a framework fake whose GetClassObject hands out the
+// Stand-ins on both sides: GZCOM (0x1ae18d; a framework fake whose GetClassObject hands out the
 // pools), the node tag helpers (0xae7900 / 0xae78f0, ours verified; a tag per fake), MakeBillboardQuadMesh (0xaf1420,
 // ours verified; its five floats noted, a mesh fake or null) and cRZString::Sprintf (0x1ad6f7: the image's formatting
 // reaches CRT state the harness has not set up; the format and the result noted). The texture manager and the material
@@ -513,11 +513,11 @@ void Run(difftest::Context &ctx, bool original, std::mt19937 &rng)
 // (RemoveBillboardTextOutput), 0xaf42e0 (FindNodeTextOutput).
 DIFF_TEST(SG_Utilities_TextBillboards, 0xaf3860)
 {
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &StandDirector};
+    shape::StandIn director{0x1ae18d, &GZCOM, &StandDirector};
     shape::StandIn getTag{0xae7900, &GetNodeTag, &StandGetTag};
     shape::StandIn setTag{0xae78f0, &SetNodeTag, &StandSetTag};
     shape::StandIn quad{0xaf1420, &MakeBillboardQuadMesh, &StandQuad};
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     sgfx::CheckSides(
         ctx, "text billboards", 1200, [&](uint32_t seed, drawfx::Cells &cells) { Build(seed, cells); },
         [&](bool original, std::mt19937 &rng) {

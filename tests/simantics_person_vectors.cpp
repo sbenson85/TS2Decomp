@@ -3,6 +3,7 @@
 #include "free_recorder.h"
 #include "game/game.h"
 #include "simantics/PersonVectors.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <memory>
@@ -47,15 +48,15 @@ void FillRecord(ActionRecord *r, std::mt19937 &rng, std::vector<FakeInteraction>
     r->mParameterA = rng();
     r->mParameterB = rng();
     r->mParameterC = static_cast<int16_t>(rng());
-    r->mFlag12 = static_cast<uint8_t>(rng());
+    r->mForcesChoice = static_cast<uint8_t>(rng());
     for (uint16_t &a : r->mArguments) a = static_cast<uint16_t>(rng());
     for (float *f : {&r->mMotiveScore, &r->mDistanceScale, &r->mDistance}) {
         bits = rng();
         std::memcpy(f, &bits, 4);
     }
     const size_t length = rng() % 41;
-    for (size_t k = 0; k < length; ++k) r->mName.mText.push_back(static_cast<char>('a' + rng() % 26));
-    r->mName.mRefCount = rng(); // a copy starts its own count at zero
+    for (size_t k = 0; k < length; ++k) r->mName.Text().push_back(static_cast<char>('a' + rng() % 26));
+    r->mName.mString.mRefCount = rng(); // a copy starts its own count at zero
     r->mChecked = static_cast<uint8_t>(rng());
     if (rng() % 4) {
         gEvents.clear();
@@ -81,10 +82,12 @@ struct RecordVector {
 bool SameRecord(const ActionRecord &a, const ActionRecord &b)
 {
     return a.mStackObjectId == b.mStackObjectId && a.mEntryIndex == b.mEntryIndex && std::memcmp(&a.mScore, &b.mScore, 4) == 0 &&
-           a.mParameterA == b.mParameterA && a.mParameterB == b.mParameterB && a.mParameterC == b.mParameterC && a.mFlag12 == b.mFlag12 &&
-           std::memcmp(a.mArguments, b.mArguments, sizeof(a.mArguments)) == 0 && std::memcmp(&a.mMotiveScore, &b.mMotiveScore, 12) == 0 &&
-           a.mName.mVTable == b.mName.mVTable && a.mName.mText == b.mName.mText && a.mName.mRefCount == b.mName.mRefCount &&
-           a.mChecked == b.mChecked && a.mInteraction.Get() == b.mInteraction.Get();
+           a.mParameterA == b.mParameterA && a.mParameterB == b.mParameterB && a.mParameterC == b.mParameterC &&
+           a.mForcesChoice == b.mForcesChoice && std::memcmp(a.mArguments, b.mArguments, sizeof(a.mArguments)) == 0 &&
+           std::memcmp(&a.mMotiveScore, &b.mMotiveScore, 12) == 0 &&
+           vtpair::Same(vtpair::WordAt(&a.mName), vtpair::WordAt(&b.mName)) && a.mName.Text() == b.mName.Text() &&
+           a.mName.mString.mRefCount == b.mName.mString.mRefCount && a.mChecked == b.mChecked &&
+           a.mInteraction.Get() == b.mInteraction.Get();
 }
 
 } // namespace
@@ -130,7 +133,7 @@ DIFF_TEST(PersonVectors_ActionRecordsReallocateExactly, 0x50f560)
         const bool freedA = oldA && smallBlock ? recA.Freed(oldA) : true;
         gEvents.clear();
         difftest::FreeRecorder recB;
-        ActionRecordsReallocateExactly(&b.v, nullptr, &wantB);
+        b.v.ReallocateExactly(&wantB);
         recB.Stop();
         const std::vector<int> eventsB = gEvents;
         const bool freedB = oldB && smallBlock ? recB.Freed(oldB) : true;

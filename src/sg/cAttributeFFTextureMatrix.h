@@ -57,15 +57,15 @@ public:
 
     // 9 (0xac20b0): the matrix source with no indexed parameter: the stage's commands (the matrix, then the type of two
     // coordinates) once, when M is not near the identity or a swizzle is set. Nothing otherwise.
-    void Slot9(void *device, const void *key) override;
+    void RecordState(nGZGraphic4::cIDeviceState *device, const ShaderKey *key) override;
     // 10 (0xac2b70): 1 when Apply needs the item (an indexed parameter; the cache dropped) or another source (M cached
     // in +0x60); 0 for the plain matrix source.
-    uint32_t Slot10() override;
-    void Apply(void *ctx, void *item) override;          // 11 (0xabfd60)
+    uint32_t GetDynamicStateFlags() override;
+    void Apply(cGeometryRenderContext *ctx, ShaderFrame *item) override;          // 11 (0xabfd60)
     // 12 (0xac1a50): the stage's commands for a preview without a scene: source 0 two coordinates and the identity;
     // 1 to 3 three coordinates and the Euler matrix of (pi / 2, pi, pi / 4) (0x1a5660); 4 four projected coordinates and
     // a fixed projection; above, none.
-    void Slot12(void *device, const void *key) override;
+    void PrepareDevice(nGZGraphic4::cIDeviceState *device, const ShaderKey *key) override;
 
     void SetStage(uint32_t stage) override { mStage = stage; } // 14 (folded shared_vf 0x1eeb80)
     void SetSource(uint16_t source) override;                  // 15 (0xac6600)
@@ -93,7 +93,7 @@ public:
     cIndexedFloat2 mScaleUV{-1, {1.0f, 1.0f}};    // +0x3c
     cIndexedFloat2 mTranslation{-1, {0.0f, 0.0f}}; // +0x48
     cIndexedFloat2 mCenter{-1, {0.0f, 0.0f}};      // +0x54
-    float mCache[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}; // +0x60: M when Slot10 cached it
+    float mCache[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}; // +0x60: M when GetDynamicStateFlags cached it
     bool mCacheValid = false;            // +0x84
 };
 static_assert(sizeof(cAttributeFFTextureMatrix) == 0x88);

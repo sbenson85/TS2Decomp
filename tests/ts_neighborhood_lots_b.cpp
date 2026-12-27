@@ -64,16 +64,19 @@ uint32_t Hash(const char *text)
     for (; *text; ++text) h = (h ^ uint8_t(*text)) * 16777619u;
     return h;
 }
-cRZString MakeString(const std::string &text)
+// Sets `s` to a string with the game's table (its slots the original's), `text`, and a count of 0, in place (a copy
+// would carry our constructor's table).
+void SetString(cRZString &s, const std::string &text)
 {
-    cRZString s{GameAddress<void>(cRZString::kVTable), std::string(text), 0};
-    return s;
+    s.mVTable = GameAddress<void>(cRZString::kVTable);
+    s.mString = text;
+    s.mRefCount = 0;
 }
 
 void CaptureNb(Blob &b, Nb *nb)
 {
-    b.push_back(nb->mField6C);
-    b.push_back(nb->mByteC8);
+    b.push_back(nb->mNextLotNumber);
+    b.push_back(nb->mLotsLoaded);
     b.push_back(Norm(P(nb->mDelegate)));
     b.push_back(Norm(P(nb->mSecondOwner)));
     b.push_back(uint32_t(nb->mLots.size()));
@@ -326,13 +329,15 @@ DIFF_TEST(NeighborhoodLotsB_FindLotByName, 0x474df0)
                 const char *names[] = {"Alpha", "beta", "GAMMA", "Delta Lot", "alphabet"};
                 for (unsigned i = 0; i < 5; ++i) {
                     if (rng() % 6 == 0) continue;
-                    cRZString name = MakeString(names[i]);
+                    cRZString name;
+                    SetString(name, names[i]);
                     nb->mTexts.insert(NeighborhoodTextEntry(*name.AsInterface(), &F(1 + i)));
                 }
                 // The queries that start with '#' stand for names that start with the game's marker character (read from its data).
                 std::string text = queries[seed % (sizeof(queries) / sizeof(queries[0]))];
                 if (!text.empty() && text[0] == '#') text[0] = *GameAddress<const char>(0xda33f8);
-                cRZString query = MakeString(text);
+                cRZString query;
+                SetString(query, text);
                 void *r = nbshape::Call<Fn>(ctx, original, nb, 0, 0x474df0, NB_ADAPTER(FindLotByName), &query);
                 return Norm(P(r));
             }))
@@ -350,18 +355,21 @@ DIFF_TEST(NeighborhoodLotsB_RenameLot, 0x478d80)
         if (Pair(ctx, "RenameLot", seed, [&](Globals &, Nb *nb, std::mt19937 &rng, bool original) {
                 // 1 the lot, 2 its base info, 3.. other lots in the index
                 const char *olds[] = {"Alpha", "beta", "Fresh"};
-                cRZString oldName = MakeString(olds[seed % 3]);
+                cRZString oldName;
+                SetString(oldName, olds[seed % 3]);
                 F(1).Set(4, 0, P(&F(2)));
                 F(2).Set(19, 0, P(&oldName));
                 F(2).Set(17, "p", 0, TextArg0);
                 const char *others[] = {"Alpha", "beta", "gamma"};
                 for (unsigned i = 0; i < 3; ++i) {
                     if (rng() % 5 == 0) continue;
-                    cRZString name = MakeString(others[i]);
+                    cRZString name;
+                    SetString(name, others[i]);
                     nb->mTexts.insert(NeighborhoodTextEntry(*name.AsInterface(), i == (seed % 3) && rng() % 2 ? &F(1) : &F(3 + i)));
                 }
                 const char *news[] = {"Alpha", "ALPHA", "delta", "Beta", "gamma", "Fresh", "fresh", "x", "alpha"};
-                cRZString newName = MakeString(news[(seed / 3) % 9]);
+                cRZString newName;
+                SetString(newName, news[(seed / 3) % 9]);
                 void *lot = (seed % 13 == 0) ? nullptr : &F(1);
                 return uint32_t(nbshape::Call<Fn>(ctx, original, nb, 0, 0x478d80, NB_ADAPTER(RenameLot), lot, &newName));
             }))
@@ -378,7 +386,8 @@ DIFF_TEST(NeighborhoodLotsB_NextFreeLotNumber, 0x472ad0)
     for (uint32_t seed = 0; seed < 200; ++seed) {
         if (Pair(ctx, "NextFreeLotNumber", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool original) {
                 // 1 state controller, 2 neighbourhood info, 3 persist system
-                static cRZString prefix = MakeString("Hood");
+                static cRZString prefix;
+                if (prefix.mString.empty()) SetString(prefix, "Hood");
                 g.Set(kSlot23Cache, &F(1));
                 g.Set(kPersistCell, &F(3));
                 // 0xc0b232 (an original callee) asks the common implementation service (cached at 0x10cc040, slot 4) for the
@@ -399,7 +408,7 @@ DIFF_TEST(NeighborhoodLotsB_NextFreeLotNumber, 0x472ad0)
                     return 1;
                 });
                 const uint32_t starts[] = {1, 2, 5, 100, 0xfffffffd, 0xffffffff, 0xfffffffe, 0};
-                nb->mField6C = starts[seed % 8];
+                nb->mNextLotNumber = starts[seed % 8];
                 if (seed % 8 >= 4) F(3).value[0] = 20;   // everything exists up to the wrap
                 return uint32_t(nbshape::Call<Fn>(ctx, original, nb, 0, 0x472ad0, NB_ADAPTER(NextFreeLotNumber)));
             }))

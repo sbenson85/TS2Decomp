@@ -8,7 +8,7 @@
 //
 // cBehaviorCopy<kDeletingSlot, Cell, RegistryFor> is cAbstractBehaviorTypeST over a face whose deleting destructor lands
 // at the copy's slot (Release deletes through it: `call [vtable + slot * 4]` with 1); the face is cIAbstractBehavior
-// padded with never-called virtuals, as only slots 0-14 and the destructor are ever reached from these bodies. The
+// followed by never-called virtuals, as only slots 0-14 and the destructor are ever reached from these bodies. The
 // traits name the copy's cell as an owned static (game/owned.h) and its registry function; the missing record is
 // behavior_mt::gMissingRecord (owned, lane SR) for every copy (the image's per-copy records all hold the same words).
 //
@@ -58,13 +58,14 @@ __declspec(noinline) nGZEvent::cEventAttributeMap *__cdecl ViewerRefRegistryFor(
 __declspec(noinline) nGZEvent::cEventAttributeMap *__cdecl DisplayListRegistryFor(uint32_t id, const nGZEvent::cEventAttribute *attribute);    // 0xaa2210
 void ResetDisplayListRegistryForTest(); // ours starts again from nothing (tests only)
 __declspec(noinline) nGZEvent::cEventAttributeMap *__cdecl CameraEffectsRegistryFor(uint32_t id, const nGZEvent::cEventAttribute *attribute);  // 0x361720
+void ResetCameraEffectsRegistryForTest(); // ours starts again from nothing (tests only)
 
 // cIAbstractBehavior (slots 0-14) followed by N never-called virtuals: a face whose next slot is the copy's deleting
 // destructor. Each level adds one slot (distinct parameter types, so none overrides another).
-template <int N> struct PaddedFace : PaddedFace<N - 1> {
-    virtual void PadSlot(std::integral_constant<int, N> *) = 0;
+template <int N> struct FaceWithUnusedSlots : FaceWithUnusedSlots<N - 1> {
+    virtual void UnusedSlot(std::integral_constant<int, N> *) = 0;
 };
-template <> struct PaddedFace<0> : nGZEvent::cIAbstractBehavior {};
+template <> struct FaceWithUnusedSlots<0> : nGZEvent::cIAbstractBehavior {};
 
 template <nGZEvent::cIConnectionManager *&Cell, RegistryForFn RegistryFor> struct CopyTraits {
     static nGZEvent::cIConnectionManager *&EventManagerCell() { return Cell; }
@@ -79,15 +80,15 @@ template <nGZEvent::cIConnectionManager *&Cell, RegistryForFn RegistryFor> struc
 // One copy. `this` is the game's object (its vtable the game's); each adapter calls the template's body qualified.
 template <int kDeletingSlot, nGZEvent::cIConnectionManager *&Cell, RegistryForFn RegistryFor>
 class cBehaviorCopy
-    : public nGZEvent::cAbstractBehaviorTypeST<PaddedFace<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFor>> {
+    : public nGZEvent::cAbstractBehaviorTypeST<FaceWithUnusedSlots<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFor>> {
     static_assert(kDeletingSlot > 15, "the deleting destructor follows cIAbstractBehavior's 15 slots");
-    using Behavior = nGZEvent::cAbstractBehaviorTypeST<PaddedFace<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFor>>;
+    using Behavior = nGZEvent::cAbstractBehaviorTypeST<FaceWithUnusedSlots<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFor>>;
 
 public:
     static constexpr int kSlot = kDeletingSlot;
 
     uint32_t HookRelease() { [[msvc::forceinline_calls]] return Behavior::Release(); }
-    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
     {
         [[msvc::forceinline_calls]] Behavior::OnEvent(type, arg1, data, arg3);
     }

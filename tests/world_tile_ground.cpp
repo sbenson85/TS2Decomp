@@ -1,12 +1,14 @@
 // Differential tests for the tile-maths functions that ask the world layer for a ground height (lane RY, src/world/
 // WorldTileMath.*): 0x7dcb90, 0x7dcc00, 0x7dd160, 0x7dd1b0, 0x7dd580, 0x7dd660, 0x7ddd30 and 0x7dddc0. Both sides run
 // against the fake cIWorldDB of tests/worldfx.h, programmed by tests/worldgrid.h as a small grid world with levels; the original ground height
-// (0x7e4680) and tile value (0x7e2cc0) run on both sides, and the fake's call log is compared as well as the outputs.
+// (0x7e4680) runs on both sides, the tile value is the original 0x7e2cc0 on the original side and our
+// worldheights::NearestGroundLevel on ours, and the fake's call log is compared as well as the outputs.
 #include "difftest.h"
 #include "worldgrid.h"
 
 #include "world/WorldTileMath.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -168,4 +170,39 @@ DIFF_TEST(WorldTileGround_WithTileValue, 0x7ddd30)
         const Outcome b = Run([&](uint32_t *w) { return Token(worldmath::WithTileValue(reinterpret_cast<int32_t *>(w), reinterpret_cast<const int32_t *>(in)), w); });
         CHECK_SAME(a, b, "case %d: in %08x %08x %08x", i, Bits(in[0]), Bits(in[1]), Bits(in[2]));
     }
+}
+
+// 0x7e0fd0: the bilinear ground height at a position, with one tile corner's height replaced by the caller's value (the
+// structure code asks "what if this corner were raised"). The planted corner is one of the position's four corners on
+// most cases, so each of the four replacement branches runs; the rest miss on x, y or level.
+DIFF_TEST(WorldTileGround_HeightAtPosition, 0x7e0fd0)
+{
+    worldfx::Scope scope;
+    ProgramWorld();
+    scope.Set(worldfx::kWorldDbCell, &gWorldDb);
+    auto original = ctx.Original<float(__cdecl *)(const int32_t *, float, const nTSWorld::WorldPoint *)>(0x7e0fd0);
+    std::mt19937 r(0x7e0fd0);
+    int replaced[4] = {};
+    for (int i = 0; i < 6000; ++i) {
+        RandomWorld(r);
+        gWorld.rough = r() % 2 != 0;
+        nTSWorld::WorldPoint at{};
+        at.x = RandomCoord(r);
+        at.y = RandomCoord(r);
+        at.level = RandomLevel(r);
+        const int32_t x = int32_t(std::floor(at.x)), y = int32_t(std::floor(at.y));
+        const int pick = int(r() % 7);
+        int32_t corner[3] = {x + pick / 2 % 2, y + pick % 2, at.level};
+        if (pick == 4) corner[0] += 2;
+        if (pick == 5) corner[1] -= 1;
+        if (pick == 6) corner[2] += 1;
+        if (pick < 4 && at.x == at.x && at.y == at.y) ++replaced[pick];
+        const float height = r() % 4 == 0 ? 0.0f : RandomCoord(r) * 0.75f;
+        const Outcome a = Run([&](uint32_t *w) { const float h = original(corner, height, &at); std::memcpy(w, &h, sizeof(h)); return 0u; });
+        const Outcome b = Run([&](uint32_t *w) { const float h = worldmath::HeightAtPosition(corner, height, &at); std::memcpy(w, &h, sizeof(h)); return 0u; });
+        CHECK_SAME(a, b, "case %d: at %08x %08x level %d corner %d %d %d height %08x", i, Bits(at.x), Bits(at.y), at.level,
+                   corner[0], corner[1], corner[2], Bits(height));
+    }
+    for (int k = 0; k < 4; ++k)
+        if (replaced[k] < 200) ctx.Fail("corner %d replaced only %d times", k, replaced[k]);
 }

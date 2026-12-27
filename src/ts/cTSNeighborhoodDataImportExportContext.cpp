@@ -1,74 +1,57 @@
 #include "ts/cTSNeighborhoodDataImportExportContext.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/RZFrameworkHelpers.h"
-#include "rz/cRZRefCount.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 
 #include <new>
 
 namespace {
 
-// Slots of a counted object (cIGZUnknown).
-using QueryFn = uint8_t(__thiscall *)(void *, uint32_t, void **);
-using RefFn = uint32_t(__thiscall *)(void *);
-constexpr int kQueryInterfaceSlot = 0;
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
-
-// Slots of the context's own vtables.
-constexpr int kFamilyAddIdSlot = 22;
-constexpr int kCopyResolvedSlot = 29;
-
-// Stream slots this class uses (reading and writing share the numbers): 9 a 32-bit word (version and counts), 8 a 32-bit word
-// (ids and values), 18 the error state.
-using StreamPutFn = uint8_t(__thiscall *)(void *, uint32_t);
-using StreamGetFn = uint8_t(__thiscall *)(void *, void *);
-using StreamErrorFn = uint8_t(__thiscall *)(void *);
-constexpr int kStreamIdSlot = 8;
-constexpr int kStreamCountSlot = 9;
-constexpr int kStreamErrorSlot = 18;
 constexpr uint32_t kWriteVersion = 2;
 
-__forceinline void WriteIdSet(void *stream, const NeighborIdSet &ids)
+void WriteIdSet(ifaces::cIGZOStream *stream, const NeighborIdSet &ids)
 {
-    VirtualCall<StreamPutFn, kStreamCountSlot>(stream, uint32_t(ids.size()));
-    for (int32_t id : ids) VirtualCall<StreamPutFn, kStreamIdSlot>(stream, uint32_t(id));
+    stream->SetUint32(static_cast<uint32_t>(ids.size()));
+    for (int32_t id : ids) stream->SetSint32(id);
 }
 
-// The count goes through `countSlot`: the first two tables write theirs as an id word (slot 8, read back as a signed count),
-// the others through the count slot.
-template <int countSlot> __forceinline void WriteIdMap(void *stream, const NhIdMap &map)
+// Writes the count as signed (int32_t) for the first two tables, or unsigned (uint32_t) for the others.
+template <bool kSignedCount> void WriteIdMap(ifaces::cIGZOStream *stream, const NhIdMap &map)
 {
-    VirtualCall<StreamPutFn, countSlot>(stream, uint32_t(map.size()));
+    if constexpr (kSignedCount) {
+        stream->SetSint32(static_cast<int32_t>(map.size()));
+    } else {
+        stream->SetUint32(static_cast<uint32_t>(map.size()));
+    }
     for (auto it = map.begin(); it != map.end(); ++it) {
-        VirtualCall<StreamPutFn, kStreamIdSlot>(stream, it->first);
-        VirtualCall<StreamPutFn, kStreamIdSlot>(stream, it->second);
+        stream->SetSint32(static_cast<int32_t>(it->first));
+        stream->SetSint32(static_cast<int32_t>(it->second));
     }
 }
 
 // Reads a count and that many ids into the set (an id already there is skipped).
-void ReadIdSet(void *stream, NeighborIdSet &ids)
+void ReadIdSet(ifaces::cIGZIStream *stream, NeighborIdSet &ids)
 {
     uint32_t count = 0;
-    VirtualCall<StreamGetFn, kStreamCountSlot>(stream, &count);
+    stream->GetUint32(&count);
     for (uint32_t i = 0; i < count; ++i) {
         int32_t id = 0;
-        VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &id);
+        stream->GetSint32(&id);
         if (ids.find(id) == ids.end()) ids.insert(id);
     }
 }
 
 // Reads a count and that many (key, value) pairs into the table.
-void ReadIdMap(void *stream, NhIdMap &map)
+void ReadIdMap(ifaces::cIGZIStream *stream, NhIdMap &map)
 {
     uint32_t count = 0;
-    VirtualCall<StreamGetFn, kStreamCountSlot>(stream, &count);
+    stream->GetUint32(&count);
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t key = 0, value = 0;
-        VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &key);
-        VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &value);
-        map[key] = value;
+        int32_t key = 0;
+        int32_t value = 0;
+        stream->GetSint32(&key);
+        stream->GetSint32(&value);
+        map[static_cast<uint32_t>(key)] = static_cast<uint32_t>(value);
     }
 }
 
@@ -76,413 +59,434 @@ void ReadIdMap(void *stream, NhIdMap &map)
 
 // ---- construction and destruction ----
 
-cTSNeighborhoodDataImportExportContext *cTSNeighborhoodDataImportExportContext::Construct()
+cTSNeighborhoodDataImportExportContext::cTSNeighborhoodDataImportExportContext() = default;
+
+cTSNeighborhoodDataImportExportContext::~cTSNeighborhoodDataImportExportContext()
 {
-    reinterpret_cast<RZUnknownLayout *>(this)->Construct();
-    mVTable = GameAddress(kVTable);
-    mHoodVTable = GameAddress(kHoodVTable);
-    mFamilyVTable = GameAddress(kFamilyVTable);
-    mNeighborVTable = GameAddress(kNeighborVTable);
-    mSerialVTable = GameAddress(kSerialVTable);
-    new (&mHoodIds) NhIdMap();
-    new (&mAux) NhIdMap();
-    mPairKey = kNoValue;
-    mPairValue = 1;
-    new (&mFamilyIds) NhIdMap();
-    new (&mResolved) NeighborIdSet();
-    new (&mPending) NeighborIdSet();
-    new (&mMapA) NhIdMap();
-    new (&mMapB) NhIdMap();
-    new (&mMapC) NhIdMap();
-    for (auto &word : mKey.words) word = 0;
-    new (&mObjects) NeighborContextList();
-    mHeld = nullptr;
-    mField10C = kNoValue;
-    return this;
+    if (mHeld) static_cast<cIGZUnknown *>(mHeld)->Release();
 }
 
-void *cTSNeighborhoodDataImportExportContext::Create()
+cITSNeighborhoodDataImportExportContext *__cdecl cTSNeighborhoodDataImportExportContext::Create()
 {
-    void *memory = ::operator new(kSize, std::nothrow);
-    auto *self = memory ? static_cast<cTSNeighborhoodDataImportExportContext *>(memory)->Construct() : nullptr;
-    return self ? static_cast<void *>(&self->mHoodVTable) : nullptr;
+    auto *self = new (std::nothrow) cTSNeighborhoodDataImportExportContext();
+    return self ? static_cast<cITSNeighborhoodDataImportExportContext *>(self) : nullptr;
 }
 
-cTSNeighborhoodDataImportExportContext *cTSNeighborhoodDataImportExportContext::DeletingDestructor(uint32_t flags)
-{
-    mVTable = GameAddress(kVTable);
-    mHoodVTable = GameAddress(kHoodVTable);
-    mFamilyVTable = GameAddress(kFamilyVTable);
-    mNeighborVTable = GameAddress(kNeighborVTable);
-    mSerialVTable = GameAddress(kSerialVTable);
-    if (mHeld) VirtualCall<RefFn, kReleaseSlot>(mHeld);
-    mObjects.~NeighborContextList();
-    mMapC.~NhIdMap();
-    mMapB.~NhIdMap();
-    mMapA.~NhIdMap();
-    mPending.~NeighborIdSet();
-    mResolved.~NeighborIdSet();
-    mFamilyIds.~NhIdMap();
-    mAux.~NhIdMap();
-    mHoodIds.~NhIdMap();
-    reinterpret_cast<cRZUnknown *>(this)->Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
+// ---- cRZUnknown (+0) ----
 
-uint8_t cTSNeighborhoodDataImportExportContext::QueryInterface(uint32_t id, void **out)
+bool cTSNeighborhoodDataImportExportContext::QueryInterface(uint32_t id, void **out)
 {
-    if (!out) return 0;
-    void *face;
+    if (!out) return false;
+    void *face = nullptr;
     switch (id) {
-    case 0x6db5bf2e:
-    case 0x4e9c59c7:
-    case 0x456b8f1d: face = &mHoodVTable; break;
-    case 0xdb5c0c2: face = &mNeighborVTable; break;
-    case 0x6db6f3ff: face = &mFamilyVTable; break;
-    case 0xe4fda3d4: face = &mSerialVTable; break;
-    default: return reinterpret_cast<RZUnknownQueryInterface *>(this)->QueryInterfaceUnknown(id, out);
+    case cITSDataImportExportContext::kIid:
+    case cITSNeighborhoodDataImportExportContext::kIid:
+    case kPersistResourceId: face = static_cast<cITSNeighborhoodDataImportExportContext *>(this); break;
+    case cITSNeighborDataImportExportContext::kIid: face = static_cast<cITSNeighborDataImportExportContext *>(this); break;
+    case cITSFamilyDataImportExportContext::kIid: face = static_cast<cITSFamilyDataImportExportContext *>(this); break;
+    case kSerializableId: face = static_cast<cIGZSerializable *>(this); break;
+    default: return cRZUnknown::QueryInterface(id, out);
     }
     *out = face;
-    VirtualCall<RefFn, kAddRefSlot>(this);
-    return 1;
+    AddRef();
+    return true;
 }
 
-// ---- the +8 face ----
-
-void NeighborhoodContextHoodFace::GetKey(NeighborhoodResourceKey *out)
+uint32_t cTSNeighborhoodDataImportExportContext::AddRef()
 {
-    *out = Owner()->mKey;
+    return cRZUnknown::AddRef();
 }
 
-uint8_t NeighborhoodContextHoodFace::SetKey(const NeighborhoodResourceKey *key)
+uint32_t cTSNeighborhoodDataImportExportContext::Release()
 {
-    Owner()->mKey = *key;
-    return 1;
+    return cRZUnknown::Release();
 }
 
-uint8_t NeighborhoodContextHoodFace::SetType(uint32_t type)
+// ---- cIGZPersistResource (shared across +8, +0xc, +0x10) ----
+
+cGZPersistResourceKey cTSNeighborhoodDataImportExportContext::GetKey()
 {
-    Owner()->mKey.words[0] = type;
-    return 1;
+    return mKey;
 }
 
-uint8_t NeighborhoodContextHoodFace::SetInstance(uint32_t instance)
+bool cTSNeighborhoodDataImportExportContext::SetKey(const cGZPersistResourceKey &key)
 {
-    Owner()->mKey.words[2] = instance;
-    return 1;
+    mKey = key;
+    return true;
 }
 
-uint8_t NeighborhoodContextHoodFace::QueryHeld(uint32_t id, void **out)
+uint32_t cTSNeighborhoodDataImportExportContext::GetType()
 {
-    void *held = Owner()->mHeld;
-    if (held) return VirtualSlot<QueryFn>(held, kQueryInterfaceSlot)(held, id, out);
-    return 0;
+    return mKey.type;
 }
 
-void NeighborhoodContextHoodFace::SetHeld(void *object)
+uint32_t cTSNeighborhoodDataImportExportContext::GetGroup()
 {
-    auto *owner = Owner();
-    void *old = owner->mHeld;
+    return mKey.group;
+}
+
+uint32_t cTSNeighborhoodDataImportExportContext::GetInstance()
+{
+    return mKey.instance;
+}
+
+bool cTSNeighborhoodDataImportExportContext::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSNeighborhoodDataImportExportContext::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSNeighborhoodDataImportExportContext::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+uint32_t cTSNeighborhoodDataImportExportContext::GetRefCount()
+{
+    return cRZUnknown::RefCount();
+}
+
+// ---- cITSDataImportExportContext (shared across +8, +0xc, +0x10) ----
+
+bool cTSNeighborhoodDataImportExportContext::QueryHeld(uint32_t id, void **out)
+{
+    if (mHeld) return static_cast<cIGZUnknown *>(mHeld)->QueryInterface(id, out);
+    return false;
+}
+
+void cTSNeighborhoodDataImportExportContext::SetHeld(void *object)
+{
+    void *old = mHeld;
     if (object == old) return;
-    if (object) VirtualCall<RefFn, kAddRefSlot>(object);
-    owner->mHeld = object;
-    if (old) VirtualCall<RefFn, kReleaseSlot>(old);
+    if (object) static_cast<cIGZUnknown *>(object)->AddRef();
+    mHeld = object;
+    if (old) static_cast<cIGZUnknown *>(old)->Release();
 }
 
-void NeighborhoodContextHoodFace::SetField10C(uint32_t value)
+uint32_t cTSNeighborhoodDataImportExportContext::GetContextGroup()
 {
-    Owner()->mField10C = value;
+    return mContextGroup;
 }
 
-void NeighborhoodContextHoodFace::AddObject(void *object)
+void cTSNeighborhoodDataImportExportContext::SetContextGroup(uint32_t value)
+{
+    mContextGroup = value;
+}
+
+void cTSNeighborhoodDataImportExportContext::AddObject(void *object)
 {
     const NeighborDataRef held(object); // counted for the call, released at the end
-    Owner()->mObjects.push_back(held);
+    mObjects.push_back(held);
 }
 
-void NeighborhoodContextHoodFace::RemoveObject(void *object)
+void cTSNeighborhoodDataImportExportContext::RemoveObject(void *object)
 {
-    auto &objects = Owner()->mObjects;
-    for (auto it = objects.begin(); it != objects.end(); ++it) {
+    for (auto it = mObjects.begin(); it != mObjects.end(); ++it) {
         if (it->Get() == object) {
-            objects.erase(it);
+            mObjects.erase(it);
             return;
         }
     }
 }
 
-void NeighborhoodContextHoodFace::ClearObjects()
+void cTSNeighborhoodDataImportExportContext::ClearObjects()
 {
-    Owner()->mObjects.clear();
+    mObjects.clear();
 }
 
-void NeighborhoodContextHoodFace::CopyObjects(ServiceWordVector *out)
+void cTSNeighborhoodDataImportExportContext::CopyObjects(ServicePointerVector *out)
 {
-    for (const auto &entry : Owner()->mObjects) out->push_back(uint32_t(reinterpret_cast<uintptr_t>(entry.Get())));
+    for (const auto &entry : mObjects) out->push_back(entry.Get());
 }
 
-uint32_t NeighborhoodContextHoodFace::GetClassId()
+uint32_t cTSNeighborhoodDataImportExportContext::GetClassId()
 {
-    return cTSNeighborhoodDataImportExportContext::kClassId;
+    return kClassId;
 }
 
-void NeighborhoodContextHoodFace::AddId(uint32_t id)
+cIGZPersistResource *cTSNeighborhoodDataImportExportContext::AsPersistResource()
 {
-    auto &ids = Owner()->mHoodIds;
-    if (ids.find(id) == ids.end()) ids[id] = cTSNeighborhoodDataImportExportContext::kNoValue;
+    return static_cast<cIGZPersistResource *>(static_cast<cITSNeighborhoodDataImportExportContext *>(this));
 }
 
-void NeighborhoodContextHoodFace::CopyIds(ServiceWordVector *out)
+// ---- cITSNeighborhoodDataImportExportContext (+8) ----
+
+void cTSNeighborhoodDataImportExportContext::AddNeighborhoodId(uint32_t id)
 {
-    for (const auto &entry : Owner()->mHoodIds) out->push_back(entry.first);
+    if (mHoodIds.find(id) == mHoodIds.end()) mHoodIds[id] = kNoValue;
 }
 
-uint8_t NeighborhoodContextHoodFace::SetMappedId(uint32_t id, uint32_t mapped)
+void cTSNeighborhoodDataImportExportContext::CopyNeighborhoodIds(ServiceWordVector *out)
 {
-    auto &ids = Owner()->mHoodIds;
-    auto found = ids.find(id);
-    if (found == ids.end()) return 0;
+    for (const auto &entry : mHoodIds) out->push_back(entry.first);
+}
+
+bool cTSNeighborhoodDataImportExportContext::SetMappedNeighborhoodId(uint32_t id, uint32_t mapped)
+{
+    auto found = mHoodIds.find(id);
+    if (found == mHoodIds.end()) return false;
     found->second = mapped;
-    return 1;
+    return true;
 }
 
-uint8_t NeighborhoodContextHoodFace::GetMappedId(uint32_t id, uint32_t *mapped)
+bool cTSNeighborhoodDataImportExportContext::GetMappedNeighborhoodId(uint32_t id, uint32_t *mapped)
 {
-    auto &ids = Owner()->mHoodIds;
-    auto found = ids.find(id);
-    if (found == ids.end()) return 0;
+    auto found = mHoodIds.find(id);
+    if (found == mHoodIds.end()) return false;
     *mapped = found->second;
-    return found->second != cTSNeighborhoodDataImportExportContext::kNoValue;
+    return found->second != kNoValue;
 }
 
-void NeighborhoodContextHoodFace::SetPairKey(uint32_t key, uint32_t)
+void cTSNeighborhoodDataImportExportContext::SetPairKey(uint32_t key, uint32_t)
 {
-    Owner()->mPairKey = key;
+    mPairKey = key;
 }
 
-uint8_t NeighborhoodContextHoodFace::GetPairValue(uint32_t key, uint32_t *value)
+bool cTSNeighborhoodDataImportExportContext::GetPairValue(uint32_t key, uint32_t *value)
 {
-    auto *owner = Owner();
-    if (owner->mPairKey == key) {
-        *value = owner->mPairValue;
-        return 1;
+    if (mPairKey == key) {
+        *value = mPairValue;
+        return true;
     }
-    return 0;
+    return false;
 }
 
-void NeighborhoodContextHoodFace::AddAux(uint32_t id, uint32_t value)
+void cTSNeighborhoodDataImportExportContext::AddAux(uint32_t id, uint32_t value)
 {
-    auto &aux = Owner()->mAux;
-    if (aux.find(id) == aux.end()) aux[id] = value;
+    if (mAux.find(id) == mAux.end()) mAux[id] = value;
 }
 
-uint8_t NeighborhoodContextHoodFace::GetAux(uint32_t id, uint32_t *value)
+bool cTSNeighborhoodDataImportExportContext::GetAux(uint32_t id, uint32_t *value)
 {
-    auto &aux = Owner()->mAux;
-    auto found = aux.find(id);
-    if (found == aux.end()) return 0;
+    auto found = mAux.find(id);
+    if (found == mAux.end()) return false;
     *value = found->second;
-    return 1;
+    return true;
 }
 
-// ---- the +0xc face ----
-
-void NeighborhoodContextFamilyFace::AddId(uint32_t id)
+cITSFamilyDataImportExportContext *cTSNeighborhoodDataImportExportContext::AsFamilyContext()
 {
-    auto &ids = Owner()->mFamilyIds;
-    if (ids.find(id) == ids.end()) ids[id] = cTSNeighborhoodDataImportExportContext::kNoValue;
+    return static_cast<cITSFamilyDataImportExportContext *>(this);
 }
 
-void NeighborhoodContextFamilyFace::CopyIds(ServiceWordVector *out)
+cITSNeighborDataImportExportContext *cTSNeighborhoodDataImportExportContext::AsNeighborContext()
 {
-    for (const auto &entry : Owner()->mFamilyIds) out->push_back(entry.first);
+    return static_cast<cITSNeighborDataImportExportContext *>(this);
 }
 
-uint8_t NeighborhoodContextFamilyFace::SetMappedId(uint32_t id, uint32_t mapped)
+// ---- cITSFamilyDataImportExportContext (+0xc) ----
+
+void cTSNeighborhoodDataImportExportContext::AddFamilyId(uint32_t id)
 {
-    auto &ids = Owner()->mFamilyIds;
-    auto found = ids.find(id);
-    if (found == ids.end()) return 0;
+    if (mFamilyIds.find(id) == mFamilyIds.end()) mFamilyIds[id] = kNoValue;
+}
+
+void cTSNeighborhoodDataImportExportContext::CopyFamilyIds(ServiceWordVector *out)
+{
+    for (const auto &entry : mFamilyIds) out->push_back(entry.first);
+}
+
+bool cTSNeighborhoodDataImportExportContext::SetMappedFamilyId(uint32_t id, uint32_t mapped)
+{
+    auto found = mFamilyIds.find(id);
+    if (found == mFamilyIds.end()) return false;
     found->second = mapped;
-    return 1;
+    return true;
 }
 
-uint8_t NeighborhoodContextFamilyFace::GetMappedId(uint32_t id, uint32_t *mapped)
+bool cTSNeighborhoodDataImportExportContext::GetMappedFamilyId(uint32_t id, uint32_t *mapped)
 {
-    auto &ids = Owner()->mFamilyIds;
-    auto found = ids.find(id);
-    if (found == ids.end()) return 0;
+    auto found = mFamilyIds.find(id);
+    if (found == mFamilyIds.end()) return false;
     *mapped = found->second;
-    return found->second != cTSNeighborhoodDataImportExportContext::kNoValue;
+    return found->second != kNoValue;
 }
 
-uint8_t NeighborhoodContextFamilyFace::QueryOwner(uint32_t id, void **out)
+void cTSNeighborhoodDataImportExportContext::SetDestinationFrom(void *) {}
+
+bool cTSNeighborhoodDataImportExportContext::QueryDestination(uint32_t id, void **out)
 {
-    auto *owner = Owner();
-    return VirtualSlot<QueryFn>(owner, kQueryInterfaceSlot)(owner, id, out);
+    return QueryInterface(id, out);
 }
 
-// ---- the +0x10 face ----
+// ---- cITSNeighborDataImportExportContext (+0x10) ----
 
-void NeighborhoodContextNeighborFace::AddListedId(uint32_t id)
+void cTSNeighborhoodDataImportExportContext::AddListedId(uint32_t id)
 {
-    VirtualCall<void(__thiscall *)(void *, uint32_t), kFamilyAddIdSlot>(Owner()->FamilyFace(), id);
+    static_cast<cITSFamilyDataImportExportContext *>(this)->AddFamilyId(id);
 }
 
-void NeighborhoodContextNeighborFace::AddResolved(int32_t id)
+void cTSNeighborhoodDataImportExportContext::CopyListedIds(ServiceWordVector *out)
 {
-    auto *owner = Owner();
-    owner->mResolved.insert(id);
-    auto pending = owner->mPending.find(id);
-    if (pending != owner->mPending.end()) owner->mPending.erase(pending);
+    static_cast<cITSFamilyDataImportExportContext *>(this)->CopyFamilyIds(out);
 }
 
-void NeighborhoodContextNeighborFace::AddPending(int32_t id)
+void cTSNeighborhoodDataImportExportContext::AddResolved(int32_t id)
 {
-    auto *owner = Owner();
-    if (owner->mResolved.find(id) == owner->mResolved.end()) owner->mPending.insert(id);
+    mResolved.insert(id);
+    auto pending = mPending.find(id);
+    if (pending != mPending.end()) mPending.erase(pending);
 }
 
-void NeighborhoodContextNeighborFace::RemoveId(int32_t id)
+void cTSNeighborhoodDataImportExportContext::AddPending(int32_t id)
 {
-    auto *owner = Owner();
-    owner->mResolved.erase(id);
-    owner->mPending.erase(id);
+    if (mResolved.find(id) == mResolved.end()) mPending.insert(id);
 }
 
-uint8_t NeighborhoodContextNeighborFace::IsResolved(int32_t id)
+void cTSNeighborhoodDataImportExportContext::RemoveId(int32_t id)
 {
-    auto *owner = Owner();
-    return owner->mResolved.find(id) != owner->mResolved.end();
+    mResolved.erase(id);
+    mPending.erase(id);
 }
 
-uint8_t NeighborhoodContextNeighborFace::IsKnown(int32_t id)
+bool cTSNeighborhoodDataImportExportContext::IsResolved(int32_t id)
 {
-    auto *owner = Owner();
-    if (owner->mPending.find(id) != owner->mPending.end()) return 1;
-    return owner->mResolved.find(id) != owner->mResolved.end();
+    return mResolved.find(id) != mResolved.end();
 }
 
-void NeighborhoodContextNeighborFace::CopyResolved(ServiceWordVector *out)
+bool cTSNeighborhoodDataImportExportContext::IsKnown(int32_t id)
 {
-    for (int32_t id : Owner()->mResolved) out->push_back(uint32_t(id));
+    if (mPending.find(id) != mPending.end()) return true;
+    return mResolved.find(id) != mResolved.end();
 }
 
-void NeighborhoodContextNeighborFace::CopyAll(ServiceWordVector *out)
+void cTSNeighborhoodDataImportExportContext::CopyResolved(ServiceWordVector *out)
 {
-    VirtualCall<void(__thiscall *)(void *, ServiceWordVector *), kCopyResolvedSlot>(this, out);
-    for (int32_t id : Owner()->mPending) out->push_back(uint32_t(id));
+    for (int32_t id : mResolved) out->push_back(static_cast<uint32_t>(id));
 }
 
-uint8_t NeighborhoodContextNeighborFace::SetMapA(int32_t id, uint32_t value)
+void cTSNeighborhoodDataImportExportContext::CopyAll(ServiceWordVector *out)
 {
-    auto *owner = Owner();
-    if (owner->mResolved.find(id) == owner->mResolved.end() && owner->mPending.find(id) == owner->mPending.end()) return 0;
-    owner->mMapA[uint32_t(id)] = value;
-    return 1;
+    CopyResolved(out);
+    for (int32_t id : mPending) out->push_back(static_cast<uint32_t>(id));
 }
 
-uint8_t NeighborhoodContextNeighborFace::GetMapA(uint32_t key, uint32_t *value)
+bool cTSNeighborhoodDataImportExportContext::SetMapA(int32_t id, uint32_t value)
 {
-    auto &map = Owner()->mMapA;
-    auto found = map.find(key);
-    if (found == map.end()) return 0;
+    if (mResolved.find(id) == mResolved.end() && mPending.find(id) == mPending.end()) return false;
+    mMapA[static_cast<uint32_t>(id)] = value;
+    return true;
+}
+
+bool cTSNeighborhoodDataImportExportContext::GetMapA(uint32_t key, uint32_t *value)
+{
+    auto found = mMapA.find(key);
+    if (found == mMapA.end()) return false;
     *value = found->second;
-    return 1;
+    return true;
 }
 
-uint32_t NeighborhoodContextNeighborFace::GetMapC(uint32_t key)
+uint32_t cTSNeighborhoodDataImportExportContext::GetMapC(uint32_t key)
 {
-    auto &map = Owner()->mMapC;
-    auto found = map.find(key);
-    return found == map.end() ? cTSNeighborhoodDataImportExportContext::kNoValue : found->second;
+    auto found = mMapC.find(key);
+    return found == mMapC.end() ? kNoValue : found->second;
 }
 
-uint8_t NeighborhoodContextNeighborFace::AddMapC(int32_t id, uint32_t value)
+bool cTSNeighborhoodDataImportExportContext::AddMapC(int32_t id, uint32_t value)
 {
-    auto *owner = Owner();
-    if (owner->mPending.find(id) == owner->mPending.end() && owner->mResolved.find(id) == owner->mResolved.end()) return 0;
-    if (owner->mMapC.find(uint32_t(id)) != owner->mMapC.end()) return 0;
-    owner->mMapC[uint32_t(id)] = value;
-    return 1;
+    if (mPending.find(id) == mPending.end() && mResolved.find(id) == mResolved.end()) return false;
+    if (mMapC.find(static_cast<uint32_t>(id)) != mMapC.end()) return false;
+    mMapC[static_cast<uint32_t>(id)] = value;
+    return true;
 }
 
-uint8_t NeighborhoodContextNeighborFace::SetMapBForValue(uint32_t a, uint32_t b)
+bool cTSNeighborhoodDataImportExportContext::SetMapBForValue(uint32_t a, uint32_t b)
 {
-    auto *owner = Owner();
-    for (const auto &entry : owner->mMapC) {
+    for (const auto &entry : mMapC) {
         if (entry.second == a) {
-            owner->mMapB[a] = b;
-            return 1;
+            mMapB[a] = b;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
-uint8_t NeighborhoodContextNeighborFace::GetMapB(uint32_t key, uint32_t *value)
+bool cTSNeighborhoodDataImportExportContext::GetMapB(uint32_t key, uint32_t *value)
 {
-    auto &map = Owner()->mMapB;
-    auto found = map.find(key);
-    if (found == map.end()) return 0;
+    auto found = mMapB.find(key);
+    if (found == mMapB.end()) return false;
     *value = found->second;
-    return 1;
+    return true;
 }
 
-// ---- the serialize face ----
+// ---- cIGZSerializable (+0x14) ----
 
-uint8_t NeighborhoodContextSerialFace::Write(void *stream)
+bool cTSNeighborhoodDataImportExportContext::Write(ifaces::cIGZOStream *stream)
 {
-    auto *owner = Owner();
-    VirtualCall<StreamPutFn, kStreamCountSlot>(stream, kWriteVersion);
-    WriteIdMap<kStreamIdSlot>(stream, owner->mHoodIds);
-    WriteIdMap<kStreamIdSlot>(stream, owner->mFamilyIds);
-    WriteIdSet(stream, owner->mResolved);
-    WriteIdSet(stream, owner->mPending);
-    WriteIdMap<kStreamCountSlot>(stream, owner->mMapC);
-    WriteIdMap<kStreamCountSlot>(stream, owner->mMapA);
-    WriteIdMap<kStreamCountSlot>(stream, owner->mMapB);
-    return VirtualCall<StreamErrorFn, kStreamErrorSlot>(stream) == 0;
+    stream->SetUint32(kWriteVersion);
+    WriteIdMap<true>(stream, mHoodIds);
+    WriteIdMap<true>(stream, mFamilyIds);
+    WriteIdSet(stream, mResolved);
+    WriteIdSet(stream, mPending);
+    WriteIdMap<false>(stream, mMapC);
+    WriteIdMap<false>(stream, mMapA);
+    WriteIdMap<false>(stream, mMapB);
+    return stream->GetError() == 0;
 }
 
-uint8_t NeighborhoodContextSerialFace::Read(void *stream)
+bool cTSNeighborhoodDataImportExportContext::Read(ifaces::cIGZIStream *stream)
 {
-    auto *owner = Owner();
-    owner->mHoodIds.clear();
-    owner->mFamilyIds.clear();
-    owner->mResolved.clear();
-    owner->mPending.clear();
-    owner->mMapA.clear();
-    owner->mMapB.clear();
-    owner->mMapC.clear();
-    // A failed read leaves the locals as they were (stack words in the original): they start at zero.
+    mHoodIds.clear();
+    mFamilyIds.clear();
+    mResolved.clear();
+    mPending.clear();
+    mMapA.clear();
+    mMapB.clear();
+    mMapC.clear();
+    // Locals start at zero so failed reads stay deterministic.
     uint32_t version = 0;
-    VirtualCall<StreamGetFn, kStreamCountSlot>(stream, &version);
+    stream->GetUint32(&version);
     if (version >= 1) {
         // The first two tables take a signed count (a negative one reads nothing).
         int32_t count = 0;
-        VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &count);
+        stream->GetSint32(&count);
         for (int32_t i = 0; i < count; ++i) {
-            uint32_t key = 0, value = 0;
-            VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &key);
-            VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &value);
-            owner->mHoodIds[key] = value;
+            int32_t key = 0;
+            int32_t value = 0;
+            stream->GetSint32(&key);
+            stream->GetSint32(&value);
+            mHoodIds[static_cast<uint32_t>(key)] = static_cast<uint32_t>(value);
         }
     }
     if (version >= 2) {
         int32_t count = 0;
-        VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &count);
+        stream->GetSint32(&count);
         for (int32_t i = 0; i < count; ++i) {
-            uint32_t key = 0, value = 0;
-            VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &key);
-            VirtualCall<StreamGetFn, kStreamIdSlot>(stream, &value);
-            owner->mFamilyIds[key] = value;
+            int32_t key = 0;
+            int32_t value = 0;
+            stream->GetSint32(&key);
+            stream->GetSint32(&value);
+            mFamilyIds[static_cast<uint32_t>(key)] = static_cast<uint32_t>(value);
         }
-        ReadIdSet(stream, owner->mResolved);
-        ReadIdSet(stream, owner->mPending);
-        ReadIdMap(stream, owner->mMapC);
-        ReadIdMap(stream, owner->mMapA);
-        ReadIdMap(stream, owner->mMapB);
+        ReadIdSet(stream, mResolved);
+        ReadIdSet(stream, mPending);
+        ReadIdMap(stream, mMapC);
+        ReadIdMap(stream, mMapA);
+        ReadIdMap(stream, mMapB);
     }
-    return VirtualCall<StreamErrorFn, kStreamErrorSlot>(stream) == 0;
+    return stream->GetError() == 0;
+}
+
+uint32_t cTSNeighborhoodDataImportExportContext::GetGZCLSID()
+{
+    return kClassId;
+}
+
+// ---- hook adapters (non-virtual dispatch for remaining RVA hooks) ----
+
+cTSNeighborhoodDataImportExportContext *__fastcall cTSNeighborhoodDataImportExportContextAdapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cTSNeighborhoodDataImportExportContext();
+}
+
+uint32_t __fastcall cTSNeighborhoodDataImportExportContextAdapters::GetClassId(Hood *face, void *)
+{
+    return static_cast<Self *>(face)->cTSNeighborhoodDataImportExportContext::GetClassId();
 }

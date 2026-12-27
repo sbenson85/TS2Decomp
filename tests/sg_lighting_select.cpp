@@ -28,6 +28,7 @@
 #include "sg/cLightingManager.h"
 #include "sg/cMaterialManager.h"
 
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -132,7 +133,7 @@ uint32_t __fastcall MaterialsLoaded(Fake *self, void *, const char *name) { retu
 nGZSceneGraph::MaterialInfo *__fastcall MaterialsInfo(Fake *self, void *, nGZSceneGraph::MaterialInfo *out, int32_t index)
 {
     L(0x3a33), L(Id(self)), L(uint32_t(index));
-    out->nameHash = Mix(uint32_t(index), 0x3a33);
+    out->name = std::bit_cast<const char *>(Mix(uint32_t(index), 0x3a33));
     out->material = &gDefinition;
     return out;
 }

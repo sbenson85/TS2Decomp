@@ -1,14 +1,11 @@
 #include "simantics/PrimHandlers.h"
 
 #include "game/vtable.h"
+#include "ifaces/cTSTreeSim.h"
 
-PrimShortDest *PrimShortDest::Construct()
+PrimShortDest::PrimShortDest()
+    : mLengthAndIndex(0), mTarget(nullptr), mMin(-32768), mMax(32767) // the dword at +8 is 0x7fff8000
 {
-    mUnknown0 = 0;
-    mTarget = nullptr;
-    mMin = -32768; // the dword at +8 is 0x7fff8000
-    mMax = 32767;
-    return this;
 }
 
 bool PrimShortDest::HasTarget() const
@@ -28,7 +25,6 @@ bool PrimShortDest::Set(int32_t value)
 
 int32_t PrimObject::ReadOperand(uint32_t scope, uint32_t id, PrimShortDest *dest, float **floatDest)
 {
-    using Fn = int32_t(__thiscall *)(void *, uint32_t, uint32_t, PrimShortDest *, float **, uint32_t, uint32_t, uint32_t);
-    void *sub = &mTreeSimVTable;
-    return VirtualCall<Fn, 7>(sub, scope, id, dest, floatDest, 0, 0, 0);
+    return static_cast<int32_t>(
+        As<ifaces::cTSTreeSim>(mTreeSim)->ReadOperand(scope, id, dest, floatDest, nullptr, 0u, 0u));
 }

@@ -139,6 +139,7 @@ const OurHandler kOurHandlers[] = {
     {0x866410, &ApplyFileBrowserProperties},
     {0x867920, &ApplyGridProperties},
     {0x86c19e, &ApplyTreeViewProperties},
+    {0x140fe0, &ApplyCustomProperties}, // the image's shared bare `ret`
 };
 
 uint32_t HandlerWord(LegacyHandler handler, bool oursSide)

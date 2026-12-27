@@ -14,7 +14,7 @@ const HookSpec kHooks[] = {
     {"fsh_gm_write_run_level", 0x89dfd7, 32, 0x95a92665, reinterpret_cast<void *>(&gimex::fsh::WriteRunLevel)},
     {"fsh_gm_write_dc", 0x89e098, 32, 0x5ad25a37, reinterpret_cast<void *>(&gimex::fsh::WriteDc)},
     {"fsh_gm_write_address_increment", 0x89e102, 32, 0x4bceacdd, reinterpret_cast<void *>(&gimex::fsh::WriteAddressIncrement)},
-    {"fsh_gm_write_header_code", 0x89e14a, 32, 0x59bea2f4, reinterpret_cast<void *>(&gimex::fsh::WriteHeaderCode)},
+    {"fsh_gm_write_macroblock_type", 0x89e14a, 32, 0x59bea2f4, reinterpret_cast<void *>(&gimex::fsh::WriteMacroblockType)},
     {"fsh_gm_quantise_block", 0x89e16f, 32, 0xaef3b730, reinterpret_cast<void *>(&gimex::fsh::QuantiseBlock)},
     {"fsh_gm_convert_to_blocks", 0x89e20d, 32, 0x10103ccb, reinterpret_cast<void *>(&gimex::fsh::ConvertToBlocks)},
     {"fsh_gm_put_bits", 0x89e3d7, 32, 0xb9168a59, reinterpret_cast<void *>(&gimex::fsh::PutBits)},

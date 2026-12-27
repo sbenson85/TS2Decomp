@@ -4,9 +4,15 @@
 #include "game/vtable.h"
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "ifaces/ComFramework.h"
+#include "ifaces/NeighborhoodImportSource.h"
 #include "ifaces/PersistResourceManager.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cITSDataImportExportContext.h"
 #include "ifaces/cITSInventory.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cITSNeighborDataImportExportContext.h"
 #include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cTSBusinessInfo.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 
@@ -19,7 +25,6 @@ constexpr uint32_t kContainerEntryId = 0x656b8f0c;      // the container's slot 
 constexpr uint32_t kNeighborhoodInterface = 0x7aa51c46;
 constexpr uint32_t kBusinessRecordType = 0x104f6a6e;
 constexpr uint32_t kBusinessRecordInterface = 0x104f6a72;
-constexpr uint32_t kPersistSystemCache = 0x10faf6c;
 constexpr uint32_t kPersistSystemIdA = 0x056b906e;
 constexpr uint32_t kPersistSystemIdB = 0x9af5e924;
 constexpr uint32_t kLotInventoryOwnerKind = 1;
@@ -30,7 +35,7 @@ struct Ref {
     Ref() = default;
     Ref(const Ref &) = delete;
     Ref &operator=(const Ref &) = delete;
-    ~Ref() noexcept(false) { if (object) VirtualCall<uint32_t(__thiscall *)(void *), 2>(object); }
+    ~Ref() noexcept(false) { if (object) As<cIGZUnknown>(object)->Release(); }
 };
 
 struct ResourceKey {
@@ -50,33 +55,41 @@ using LotNumberVector = std::vector<uint32_t, GZServiceAllocator<uint32_t>>;
 using PersonIdVector = std::vector<uint16_t, GZServiceAllocator<uint16_t>>;
 using ResourceKeyVector = std::vector<ResourceKey, GZServiceAllocator<ResourceKey>>;
 
-void *PersistSystem() { return CachedServiceGetter<kPersistSystemCache, kPersistSystemIdA, kPersistSystemIdB>(); }
+void *PersistSystem() { return CachedServiceGetter<ts2_rva_10faf6c, kPersistSystemIdA, kPersistSystemIdB>(); }
 bool GetResource(void *persist, const ResourceKey *key, uint32_t iid, void **out)
 {
-    return VirtualCall<bool(__thiscall *)(void *, const ResourceKey *, uint32_t, void **, uint32_t, uint32_t), 5>(persist, key, iid, out, 0, 0);
+    return As<ifaces::cITSPersistSystem>(persist)->GetResource(reinterpret_cast<const Key16 *>(key), iid, out, 0, 0) != 0;
 }
 // The id map of the import source (its slot 31): slot 32 renumbers a family or neighbour id; false when it has no new id.
-bool MapId(void *idMap, int32_t id, uint32_t *out) { return VirtualCall<bool(__thiscall *)(void *, int32_t, uint32_t *), 32>(idMap, id, out); }
+bool MapId(void *idMap, int32_t id, uint32_t *out)
+{
+    return As<ifaces::cITSNeighborDataImportExportContext>(idMap)->MapId(static_cast<uint32_t>(id), out);
+}
 
 // Moves a business record's entries to their renumbered ids: Fill lists the ids, Get reads an entry, Remove drops it, Put
 // makes the entry under the new id. The entries are gathered first (a std::unordered_map, so a renumbering that merges two ids
 // keeps the later entry), then written in the map's order.
-template <class Entry, unsigned Fill, unsigned Get, unsigned Remove, unsigned Put> void RenumberEntries(void *record, void *idMap)
+template <class Entry,
+          void (ifaces::cTSBusinessInfo::*Fill)(void *),
+          void *(ifaces::cTSBusinessInfo::*Get)(uint32_t),
+          void (ifaces::cTSBusinessInfo::*Remove)(uint32_t),
+          void *(ifaces::cTSBusinessInfo::*Put)(uint32_t)>
+void RenumberEntries(ifaces::cTSBusinessInfo *record, void *idMap)
 {
     PersonIdVector ids;
-    VirtualCall<void(__thiscall *)(void *, PersonIdVector *), Fill>(record, &ids);
+    (record->*Fill)(&ids);
     std::unordered_map<uint32_t, Entry> moved;
     for (uint16_t id : ids) {
         uint32_t mapped = 0;
         if (MapId(idMap, static_cast<int16_t>(id), &mapped)) {
-            const Entry *entry = VirtualCall<const Entry *(__thiscall *)(void *, uint32_t), Get>(record, id);
+            const Entry *entry = static_cast<const Entry *>((record->*Get)(id));
             moved[mapped] = *entry;
         }
-        VirtualCall<void(__thiscall *)(void *, uint32_t), Remove>(record, id);
+        (record->*Remove)(id);
     }
     for (const auto &[id, entry] : moved) {
         const Entry copy = entry;
-        *VirtualCall<Entry *(__thiscall *)(void *, uint32_t), Put>(record, id) = copy;
+        *static_cast<Entry *>((record->*Put)(id)) = copy;
     }
 }
 } // namespace
@@ -87,14 +100,15 @@ bool cTSNeighborhood::Import(ifaces::cITSDataImportExportContext *context)
     bool imported = false;
     if (!container) return imported;
     Ref source;
-    if (!VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(container, kImportSourceInterface, &source.object))
+    if (!As<cIGZUnknown>(container)->QueryInterface(kImportSourceInterface, &source.object))
         return imported;
-    void *idMap = VirtualCall<void *(__thiscall *)(void *), 31>(source.object);
+    auto *const importSource = As<ifaces::NeighborhoodImportSource>(source.object);
+    void *idMap = importSource->GetIdMap();
     Ref entry;
-    if (!VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 12>(container, kContainerEntryId, &entry.object))
+    if (!As<ifaces::cITSDataImportExportContext>(container)->QueryHeld(kContainerEntryId, &entry.object))
         return imported;
     void *persist = PersistSystem();
-    const uint32_t sourceGroup = VirtualCall<uint32_t(__thiscall *)(void *), 14>(source.object);
+    const uint32_t sourceGroup = As<ifaces::cITSDataImportExportContext>(source.object)->GetGroup();
     const uint32_t group = GetGroup(); // through the persist face's vtable (slot 6)
     Ref other; // the source neighbourhood, loaded from its group
     const ResourceKey otherKey{cTSNeighborhood::kClassId, sourceGroup, 1, 0};
@@ -102,17 +116,18 @@ bool cTSNeighborhood::Import(ifaces::cITSDataImportExportContext *context)
     imported = true;
     std::vector<NeighborDataRef> records; // the renumbered business records, saved at the end
     LotNumberVector lots;
-    VirtualCall<void(__thiscall *)(void *, LotNumberVector *), 23>(source.object, &lots);
+    importSource->GetLotIds(&lots);
     for (uint32_t lot : lots) {
-        int32_t newLot = -1;
-        if (!VirtualCall<bool(__thiscall *)(void *, uint32_t, int32_t *), 25>(source.object, lot, &newLot)) continue;
+        uint32_t newLotWord = static_cast<uint32_t>(-1);
+        if (!importSource->MapLotId(lot, &newLotWord)) continue;
+        const int32_t newLot = static_cast<int32_t>(newLotWord);
         // The lot's inventory: the source's tokens are added to this neighbourhood's inventory of the new lot (made when missing).
         ifaces::cITSInventory *sourceInventory = static_cast<cITSNeighborhood *>(other.object)->GetLotInventory(static_cast<int32_t>(lot));
         Ref inventory;
         inventory.object = GetLotInventory(newLot);
         if (inventory.object) As<cIGZUnknown>(inventory.object)->AddRef();
         if (!inventory.object) {
-            auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+            cIGZCOM *framework = GZCOM();
             framework->GetClassObject(cTSNeighborhood::kHelperClass, cTSNeighborhood::kHelperInterface, &inventory.object);
             mMembers1[static_cast<int16_t>(newLot)].Assign(inventory.object);
             if (inventory.object) {
@@ -134,27 +149,32 @@ bool cTSNeighborhood::Import(ifaces::cITSDataImportExportContext *context)
         // The lot's owning family gets its new id.
         if (void *lotInfo = GetLot(newLot)) {
             uint32_t family = 0;
-            MapId(idMap, static_cast<int32_t>(VirtualCall<uint32_t(__thiscall *)(void *), 33>(lotInfo)), &family);
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 34>(lotInfo, family);
+            MapId(idMap, static_cast<int32_t>(As<ifaces::cITSLotInfo>(lotInfo)->GetOwnerFamily()), &family);
+            As<ifaces::cITSLotInfo>(lotInfo)->SetOwnerFamily(family);
         }
         // The lot's business record: its people renumbered, its key moved to this group and the new lot number.
         const ResourceKey recordKey{kBusinessRecordType, sourceGroup, lot, 0};
         Ref record;
         if (GetResource(persist, &recordKey, kBusinessRecordInterface, &record.object)) {
-            RenumberEntries<BusinessEntry, 23, 25, 28, 27>(record.object, idMap);
-            RenumberEntries<BusinessPair, 29, 31, 34, 33>(record.object, idMap);
-            auto *manager = VirtualCall<ifaces::PersistResourceManager *(__thiscall *)(void *), 3>(persist);
+            auto *const business = As<ifaces::cTSBusinessInfo>(record.object);
+            RenumberEntries<BusinessEntry, &ifaces::cTSBusinessInfo::GetRecordIds, &ifaces::cTSBusinessInfo::FindRecord,
+                            &ifaces::cTSBusinessInfo::RemoveRecord, &ifaces::cTSBusinessInfo::GetOrAddRecord>(business, idMap);
+            RenumberEntries<BusinessPair, &ifaces::cTSBusinessInfo::GetPairIds, &ifaces::cTSBusinessInfo::FindPair,
+                            &ifaces::cTSBusinessInfo::RemovePair, &ifaces::cTSBusinessInfo::GetOrAddPair>(business, idMap);
+            auto *manager = As<ifaces::cITSPersistSystem>(persist)->GetResourceManager();
             manager->ForgetResource(const_cast<ResourceKey *>(&recordKey));
             ResourceKey newKey{kBusinessRecordType, group, static_cast<uint32_t>(newLot), 0};
-            VirtualCall<void(__thiscall *)(void *, ResourceKey *), 4>(record.object, &newKey); // SetKey
+            As<ifaces::cIGZPersistResource>(record.object)->SetKey(&newKey);
             records.emplace_back(record.object);
         }
     }
     // This group's old business records go, the imported ones are saved.
     ResourceKeyVector keys;
-    VirtualCall<void(__thiscall *)(void *, ResourceKeyVector *, uint32_t, uint32_t), 36>(persist, &keys, group, kBusinessRecordType);
-    for (ResourceKey &key : keys) VirtualCall<void(__thiscall *)(void *, ResourceKey *), 17>(persist, &key);
-    for (NeighborDataRef &record : records) VirtualCall<void(__thiscall *)(void *, void *, void *), 16>(persist, record.Get(), nullptr);
+    auto *const persistSystem = As<ifaces::cITSPersistSystem>(persist);
+    persistSystem->ListKeys(&keys, group, kBusinessRecordType);
+    for (ResourceKey &key : keys) persistSystem->DeleteResource(&key);
+    for (NeighborDataRef &record : records)
+        persistSystem->SaveResource(As<ifaces::cIGZPersistResource>(record.Get()), nullptr);
     return imported;
 }
 

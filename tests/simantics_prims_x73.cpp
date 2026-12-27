@@ -5,6 +5,7 @@
 // 0x1d0df0 is redirected to a stand-in building the same 0x34-byte object from a scripted text on both sides. The
 // console and log fakes log the strings they receive by content, so the commands the handler builds are compared.
 #include "simantics_prims_x.h"
+#include "scoped_restore.h"
 
 namespace {
 
@@ -60,11 +61,6 @@ const char *StrPick(std::mt19937 &r)
 {
     return kNames[r() % (sizeof(kNames) / sizeof(kNames[0]))];
 }
-
-struct Globals {
-    void *singleton, *console, *service;
-};
-Globals gSaved;
 
 void Build73(World &w, uint32_t seed)
 {
@@ -169,19 +165,17 @@ void Build73(World &w, uint32_t seed)
 
 DIFF_TEST(PrimX_Prim73, 0x586560)
 {
-    gSaved = {*GameAddress<void *>(0x10cc288), *GameAddress<void *>(0x10faf68), *GameAddress<void *>(0x10c9378)};
-    gBeforeRun = [](World &w) {
+    const ScopedRestore singleton(*GameAddress<void *>(0x10cc288));
+    const ScopedRestore console(*GameAddress<void *>(0x10faf68));
+    const ScopedRestore service(*GameAddress<void *>(0x10c9378));
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &w) {
         *GameAddress<void *>(0x10cc288) = &w.fk[2];
         *GameAddress<void *>(0x10faf68) = &w.sub[0];
         *GameAddress<void *>(0x10c9378) = &w.sub[1];
         gReadPos = 0;
-    };
+    });
     LoaderRedirect redirect(ctx);
     Stats st = RunHandler(ctx, "Prim73", 0x586560, 30000, Build73,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return SelfX(o)->Prim73(f, p); });
-    gBeforeRun = nullptr;
-    *GameAddress<void *>(0x10cc288) = gSaved.singleton;
-    *GameAddress<void *>(0x10faf68) = gSaved.console;
-    *GameAddress<void *>(0x10c9378) = gSaved.service;
     if (st.throws < 500 || st.returns < 15000) ctx.Fail("coverage: %u throws, %u returns", st.throws, st.returns);
 }

@@ -1,156 +1,135 @@
 #pragma once
 #include "game/owned.h"
+#include "gz/cIGZPersistDBSegment.h"
 #include "rz/cRZCriticalSection.h"
 
 #include <cstddef>
 #include <cstdint>
 
-// cGZPersistDBSegment: the base of the database segments (packed files, directories) that make up the
-// game's resource database. Primary vtable 0xe5e8c4 (cIGZPersistDBSegment and cIGZUnknown at +0, 50
-// slots). RVAs are 1.18.0.187.
-//
-// Object: 0x18 bytes. Constructor 0x99b790 writes the vtable, zeroes +4, +0x10 and +0x14, and constructs
-// the lock at +8. Deleting destructor vf33 (0x99b990) releases +0x14 and +0x10 through their slot 2, then
-// destroys the lock and frees 0x18 bytes when its flag has bit 0 set. Shutdown (below) does the releases
-// without the destructor's trailing work.
-//
-// Field map:
-//   +0x00  vptr (0xe5e8c4)
-//   +0x04  int32 reference count, updated with RZAtomicAdd (0x1bdbad)
-//   +0x08  cRZCriticalSection (8 bytes: vptr 0xda2708, Block*). Lock is its slot 1 and Unlock its slot 2,
-//          called with the lock's address (this + 8) as `this`. Locked forwarders take it around the call.
-//   +0x10  segment cache object (refcounted; type not identified yet). SetSegmentCache swaps it.
-//   +0x14  namespace object (refcounted). vf49 hands it out with AddRef; the inner setter for slot 48
-//          (shared with other classes, 0x4b8e40) swaps it in the same way as SetSegmentCache.
-//
-// Slots that forward to a pure virtual of this class (35..49, implemented by the subclasses) are called
-// through this object's vtable with the same arguments and in the same order as the original.
-
-class cGZPersistDBSegment {
+// cGZPersistDBSegment: the base of the database segments (packed files, directories) that make up the game's resource
+// database. It owns the reference count, the lock, the segment cache and the namespace, and implements the record slots
+// of cIGZPersistDBSegment as locked forwarders to its protected Do* virtuals, which the subclasses implement. The
+// game's table is 0xe5e8c4 (50 slots); the object is 0x18 bytes. RVAs are 1.18.0.187.
+class cGZPersistDBSegment : public cIGZPersistDBSegment {
 public:
-    static constexpr uint32_t kVTable = 0xe5e8c4; // the game's; VTable() is its owned symbol
-    static const void *VTable();                  // the word our Construct and Destruct store
-    static const void *OwnVTable();               // rzface::cGZPersistDBSegment's: the image-free program's VTable()
-    static constexpr uint32_t kIdSegment = 0x656b8f0c; // accepted by QueryInterface, with 1 (cIGZUnknown)
+    static constexpr uint32_t kVTable = 0xe5e8c4;
+    static const void *OwnVTable(); // ours (vtable pairs, tests/vt_pairs.cpp)
+    static constexpr uint32_t kIdUnknown = 1;
 
-    cGZPersistDBSegment *Construct();                   // constructor, 0x99b790 (returns this)
-    void Destruct();                                    // destructor body, 0x99b8e0 (the derived classes' base call)
-    cGZPersistDBSegment *DeletingDestructor(uint32_t flags); // slot 33, 0x99b990: Destruct, then frees 0x18 bytes if flags & 1
-    uint32_t AddRef();                                  // slot 1, 0x99ba50 (folded with one other class): +4 count + 1
-    void SetNamespaceInner(void *ns);                   // slot 48, 0x4b8e40 (folded, 10 classes): swaps +0x14
-    bool QueryInterface(uint32_t riid, void **ppvObj); // slot 0, 0x99cf70: id 1 or kIdSegment
-    uint32_t Release();                                 // slot 2, 0x99d070: at zero, deletes via slot 34
-    bool Shutdown();                                    // slot 4, 0x99de70: releases +0x14, then +0x10
-    bool Lock();                                        // slot 13, 0x99cef0
-    bool Unlock();                                      // slot 14, 0x99def0
-    void SetSegmentCache(void *cache);                  // slot 17, 0x1d4540: swaps +0x10 (AddRef new, Release old)
-    uint32_t GetRecordCount(uint32_t a);                // slot 18, 0x99ce10: under lock, returns slot 44(a)
-    uint32_t GetRecordSize(uint32_t a);                 // slot 21, 0x99ce40: under lock, returns slot 36(a)
-    uint32_t GetSegmentChangeID();                      // slot 29, 0x99ceb0: under lock, returns slot 46()
-    bool GetRecordChangeID(uint32_t key, uint32_t *changeId); // slot 30, 0x99cdd0: under lock, slot 47(key, changeId)
-    void SetNamespace(void *ns);                        // slot 31, 0x99dd70: under lock, slot 48(ns)
-    bool GetNamespace(void **out);                      // slot 32, 0x99cd90: under lock, slot 49(out)
-    uint32_t GetResourceKeyList(uint32_t a, uint32_t b); // slot 19, 0x99ce70: under lock, returns slot 45(a, b)
-    bool TestForRecord(uint32_t a);                     // slot 20, 0x99deb0: under lock, slot 35(a)
-    bool AbortRecord(uint32_t a);                       // slot 25, 0x99ba10: under lock, slot 40(a)
-    bool CloseRecord(uint32_t a);                       // slot 24, 0x99ba90: under lock, slot 39(a)
-    bool CreateNewRecord(uint32_t a, uint32_t b);       // slot 23, 0x99bad0: under lock, slot 38(a, b)
-    bool DeleteRecord(uint32_t a);                      // slot 26, 0x99bb10: under lock, slot 41(a)
-    bool OpenRecord(uint32_t a, uint32_t b, uint32_t c); // slot 22, 0x99cf00: under lock, slot 37(a, b, c)
-    uint32_t ReadRecord(uint32_t a, uint32_t b, uint32_t c); // slot 27, 0x99d010: under lock, returns slot 42(a, b, c)
-    bool WriteRecord(uint32_t a, uint32_t b, uint32_t c); // slot 28, 0x99df00: under lock, slot 43(a, b, c)
-    void vf34();                                        // slot 34, 0x99bba0: if non-null, this->slot33(1)
-    bool vf47(uint32_t key, uint32_t *changeId);        // slot 47, 0x99bb70: slot 35(key), then *changeId = 0
-    bool vf49(void **out);                              // slot 49, 0x99bb50: *out = +0x14 with AddRef
+    // 0x99b790: no references, no cache, no namespace.
+    cGZPersistDBSegment();
+    // Slot 33 (deleting, 0x99b990; body 0x99b8e0): releases the namespace, then the cache (neither pointer cleared).
+    virtual ~cGZPersistDBSegment();
 
-    const void *mVTable;               // +0x00
-    int32_t mRefCount;                 // +0x04
-    cRZCriticalSection mLock;          // +0x08
-    void *mSegmentCache;               // +0x10
-    void *mNamespace;                  // +0x14
+    bool QueryInterface(uint32_t riid, void **out) override; // slot 0, 0x99cf70: kIID or 1, AddRef through slot 1
+    uint32_t AddRef() override;                              // slot 1, 0x99ba50
+    uint32_t Release() override;                             // slot 2, 0x99d070: at zero, Destroy (slot 34)
+    bool Shutdown() override;                                // slot 4, 0x99de70: drops the namespace, then the cache
+    bool Lock() override;                                    // slot 13, 0x99cef0
+    bool Unlock() override;                                  // slot 14, 0x99def0
+    void SetSegmentCache(cIGZUnknown *cache) override;       // slot 17, 0x1d4540: AddRef the new, Release the old
+
+    // Slots 18..32: each takes the lock around the matching Do* slot (the arguments passed on in order).
+    uint32_t GetRecordCount(cIGZPersistResourceKeyFilter *filter) override;                           // 18, 0x99ce10
+    uint32_t GetResourceKeyList(cIGZPersistResourceKeyList *list,
+                                cIGZPersistResourceKeyFilter *filter) override;                       // 19, 0x99ce70
+    bool TestForRecord(const cGZPersistResourceKey &key) override;                                    // 20, 0x99deb0
+    uint32_t GetRecordSize(const cGZPersistResourceKey &key) override;                                // 21, 0x99ce40
+    bool OpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out, uint32_t mode) override; // 22, 0x99cf00
+    bool CreateNewRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out) override;       // 23, 0x99bad0
+    bool CloseRecord(cIGZPersistDBRecord *record) override;                                           // 24, 0x99ba90
+    bool AbortRecord(cIGZPersistDBRecord *record) override;                                           // 25, 0x99ba10
+    bool DeleteRecord(const cGZPersistResourceKey &key) override;                                     // 26, 0x99bb10
+    uint32_t ReadRecord(const cGZPersistResourceKey &key, void *data, uint32_t *size) override;      // 27, 0x99d010
+    bool WriteRecord(const cGZPersistResourceKey &key, const void *data, uint32_t size) override;     // 28, 0x99df00
+    uint32_t GetSegmentChangeID() override;                                                           // 29, 0x99ceb0
+    bool GetRecordChangeID(const cGZPersistResourceKey &key, uint32_t *changeId) override;            // 30, 0x99cdd0
+    void SetNamespace(cIGZUnknown *ns) override;                                                      // 31, 0x99dd70
+    bool GetNamespace(cIGZUnknown **out) override;                                                    // 32, 0x99cd90
+
+    // Slot 34, 0x99bba0: what Release runs at zero (delete this, through slot 33).
+    virtual void Destroy();
+
+protected:
+    // The record operations (35..45, pure in the game's table) and the change-id and namespace hooks (46..49), called
+    // under the lock by the slots above.
+    virtual bool DoTestForRecord(const cGZPersistResourceKey &key) = 0;                                  // 35
+    virtual uint32_t DoGetRecordSize(const cGZPersistResourceKey &key) = 0;                              // 36
+    virtual bool DoOpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out, uint32_t mode) = 0; // 37
+    virtual bool DoCreateNewRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out) = 0;     // 38
+    virtual bool DoCloseRecord(cIGZPersistDBRecord *record) = 0;                                         // 39
+    virtual bool DoAbortRecord(cIGZPersistDBRecord *record) = 0;                                         // 40
+    virtual bool DoDeleteRecord(const cGZPersistResourceKey &key) = 0;                                   // 41
+    virtual uint32_t DoReadRecord(const cGZPersistResourceKey &key, void *data, uint32_t *size) = 0;    // 42
+    virtual bool DoWriteRecord(const cGZPersistResourceKey &key, const void *data, uint32_t size) = 0;   // 43
+    virtual uint32_t DoGetRecordCount(cIGZPersistResourceKeyFilter *filter) = 0;                         // 44
+    virtual uint32_t DoGetResourceKeyList(cIGZPersistResourceKeyList *list,
+                                          cIGZPersistResourceKeyFilter *filter) = 0;                     // 45
+    virtual uint32_t DoGetSegmentChangeID();                                          // 46 (folded): 0
+    virtual bool DoGetRecordChangeID(const cGZPersistResourceKey &key, uint32_t *changeId); // 47, 0x99bb70: 0 when present
+    virtual void DoSetNamespace(cIGZUnknown *ns);    // 48 (0x4b8e40, folded across 10 classes): AddRef new, Release old
+    virtual bool DoGetNamespace(cIGZUnknown **out);  // 49, 0x99bb50: the namespace with a reference added
+
+    int32_t mRefCount = 0;                   // +0x04 (RZAtomicAdd)
+    cRZCriticalSection mLock;                // +0x08
+    cIGZUnknown *mSegmentCache = nullptr;    // +0x10 (type not identified yet)
+    cIGZUnknown *mNamespace = nullptr;       // +0x14 (a cIGZPersistDBSegmentNamespace)
+
+    friend struct cGZPersistDBSegmentLayoutCheck;
+    friend struct cGZPersistDBSegmentAdapters;
 };
 
-static_assert(sizeof(cGZPersistDBSegment) == 0x18, "cGZPersistDBSegment: 24 bytes");
-static_assert(offsetof(cGZPersistDBSegment, mRefCount) == 4, "cGZPersistDBSegment: refcount at +4");
-static_assert(offsetof(cGZPersistDBSegment, mLock) == 8, "cGZPersistDBSegment: lock at +8");
-static_assert(offsetof(cGZPersistDBSegment, mSegmentCache) == 0x10, "cGZPersistDBSegment: cache at +0x10");
-static_assert(offsetof(cGZPersistDBSegment, mNamespace) == 0x14, "cGZPersistDBSegment: namespace at +0x14");
-
-// The vtable (owned.h, OwnedVTable): `offset ts2_rva_e5e8c4`, the same one-instruction store as GameAddress(kVTable).
-TS2_OWNED_STATIC(const OwnedVTable, e5e8c4);
-
-namespace rzface {
-
-// A slot that is pure in the game's table (the derived segments implement it). Our table gives it a body that ends the
-// program the way the game's _purecall stub does; nothing calls it.
-[[noreturn]] void PureSlot();
-
-// cGZPersistDBSegment's own vtable (the image-free program's), over the hook-shaped class: `this` is the segment
-// (cGZDBSegmentPackedFile + 4 in a packed file). Each implemented slot runs the member of the same name
-// (src/gz/cGZPersistDBSegment.cpp); the pure ones (3, 5..12, 15, 16, 35..45) end in PureSlot. Namespaced so that its RTTI
-// name is still cGZPersistDBSegment (tools/matchcheck.py ties our vtable to the game's 0xe5e8c4).
-class cGZPersistDBSegment final {
-public:
-    virtual bool QueryInterface(uint32_t riid, void **ppvObj); // 0
-    virtual uint32_t AddRef();                                 // 1
-    virtual uint32_t Release();                                // 2
-    virtual void Pure3() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual bool Shutdown(); // 4
-    virtual void Pure5(uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure6(uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure7() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure8() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure9() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure10() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure11(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure12(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual bool Lock();   // 13
-    virtual bool Unlock(); // 14
-    virtual void Pure15() { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure16(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void SetSegmentCache(void *cache);                       // 17
-    virtual uint32_t GetRecordCount(uint32_t a);                     // 18
-    virtual uint32_t GetResourceKeyList(uint32_t a, uint32_t b);     // 19
-    virtual bool TestForRecord(uint32_t a);                          // 20
-    virtual uint32_t GetRecordSize(uint32_t a);                      // 21
-    virtual bool OpenRecord(uint32_t a, uint32_t b, uint32_t c);     // 22
-    virtual bool CreateNewRecord(uint32_t a, uint32_t b);            // 23
-    virtual bool CloseRecord(uint32_t a);                            // 24
-    virtual bool AbortRecord(uint32_t a);                            // 25
-    virtual bool DeleteRecord(uint32_t a);                           // 26
-    virtual uint32_t ReadRecord(uint32_t a, uint32_t b, uint32_t c); // 27
-    virtual bool WriteRecord(uint32_t a, uint32_t b, uint32_t c);    // 28
-    virtual uint32_t GetSegmentChangeID();                           // 29
-    virtual bool GetRecordChangeID(uint32_t key, uint32_t *changeId); // 30
-    virtual void SetNamespace(void *ns);                             // 31
-    virtual bool GetNamespace(void **out);                           // 32
-    virtual void *DeletingDestructor(uint32_t flags);                // 33
-    virtual void Delete();                                           // 34
-    virtual void Pure35(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure36(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure37(uint32_t, uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure38(uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure39(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure40(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure41(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure42(uint32_t, uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure43(uint32_t, uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure44(uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual void Pure45(uint32_t, uint32_t) { PureSlot(); } // eax-ignored: pure slot, aborts
-    virtual uint32_t Zero46();                                       // 46: returns 0
-    virtual bool GetRecordChangeIDInner(uint32_t key, uint32_t *changeId); // 47
-    virtual void SetNamespaceInner(void *ns);                        // 48
-    virtual bool GetNamespaceInner(void **out);                      // 49
+struct cGZPersistDBSegmentLayoutCheck {
+    static_assert(offsetof(cGZPersistDBSegment, mRefCount) == 4, "refcount at +4");
+    static_assert(offsetof(cGZPersistDBSegment, mLock) == 8, "lock at +8");
+    static_assert(offsetof(cGZPersistDBSegment, mSegmentCache) == 0x10, "cache at +0x10");
+    static_assert(offsetof(cGZPersistDBSegment, mNamespace) == 0x14, "namespace at +0x14");
+    static_assert(sizeof(cGZPersistDBSegment) == 0x18, "the size 0x99b990 frees");
 };
 
-} // namespace rzface
+extern "C" const OwnedVTable ts2_cGZPersistDBSegment_vftable;
+extern "C" const uint8_t cGZPersistDBSegment_Constructor; // cGZPersistDBSegment(), for the 0x99b790 row
+extern "C" const uint8_t cGZPersistDBSegment_Destructor;  // ~cGZPersistDBSegment, for the 0x99b8e0 row
+inline const void *cGZPersistDBSegment::OwnVTable() { return &ts2_cGZPersistDBSegment_vftable; }
 
-inline const void *cGZPersistDBSegment::VTable() { return &ts2_rva_e5e8c4; }
+// The hook rows' entry points (__thiscall bodies as __fastcall with the unused edx): each runs our member, qualified, on
+// the object it is given, so the slots the body calls go through the object's own table.
+struct cGZPersistDBSegmentAdapters {
+    using Key = cGZPersistResourceKey;
+    using Record = cIGZPersistDBRecord;
+    using Filter = cIGZPersistResourceKeyFilter;
+    static bool __fastcall QueryInterface(cGZPersistDBSegment *self, void *, uint32_t riid, void **out);
+    static uint32_t __fastcall Release(cGZPersistDBSegment *self, void *);
+    static bool __fastcall Shutdown(cGZPersistDBSegment *self, void *);
+    static bool __fastcall Lock(cGZPersistDBSegment *self, void *);
+    static bool __fastcall Unlock(cGZPersistDBSegment *self, void *);
+    static void __fastcall SetSegmentCache(cGZPersistDBSegment *self, void *, cIGZUnknown *cache);
+    static uint32_t __fastcall GetRecordCount(cGZPersistDBSegment *self, void *, Filter *filter);
+    static uint32_t __fastcall GetResourceKeyList(cGZPersistDBSegment *self, void *, cIGZPersistResourceKeyList *list,
+                                                  Filter *filter);
+    static bool __fastcall TestForRecord(cGZPersistDBSegment *self, void *, const Key &key);
+    static uint32_t __fastcall GetRecordSize(cGZPersistDBSegment *self, void *, const Key &key);
+    static bool __fastcall OpenRecord(cGZPersistDBSegment *self, void *, const Key &key, Record **out, uint32_t mode);
+    static bool __fastcall CreateNewRecord(cGZPersistDBSegment *self, void *, const Key &key, Record **out);
+    static bool __fastcall CloseRecord(cGZPersistDBSegment *self, void *, Record *record);
+    static bool __fastcall AbortRecord(cGZPersistDBSegment *self, void *, Record *record);
+    static bool __fastcall DeleteRecord(cGZPersistDBSegment *self, void *, const Key &key);
+    static uint32_t __fastcall ReadRecord(cGZPersistDBSegment *self, void *, const Key &key, void *data, uint32_t *size);
+    static bool __fastcall WriteRecord(cGZPersistDBSegment *self, void *, const Key &key, const void *data, uint32_t size);
+    static uint32_t __fastcall GetSegmentChangeID(cGZPersistDBSegment *self, void *);
+    static bool __fastcall GetRecordChangeID(cGZPersistDBSegment *self, void *, const Key &key, uint32_t *changeId);
+    static void __fastcall SetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown *ns);
+    static bool __fastcall GetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown **out);
+    static cGZPersistDBSegment *__fastcall DeletingDestructor(cGZPersistDBSegment *self, void *, uint32_t flags);
+    static void __fastcall Destroy(cGZPersistDBSegment *self, void *);
+    static bool __fastcall DoGetRecordChangeID(cGZPersistDBSegment *self, void *, const Key &key, uint32_t *changeId);
+    static void __fastcall DoSetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown *ns); // folded 0x4b8e40: tests only
+    static bool __fastcall DoGetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown **out);
+};
 
-// The address of rzface::cGZPersistDBSegment's vtable as a link-time constant (the compiler folds the local face's vptr;
-// no object is built).
-inline const void *cGZPersistDBSegment::OwnVTable()
+// Builds the base part of a hand-built segment at `memory` (the derived class then stores its own table over it).
+inline cGZPersistDBSegment *ConstructPersistDBSegment(void *memory)
 {
-    rzface::cGZPersistDBSegment face;
-    return *reinterpret_cast<const void *const *>(&face);
+    using Ctor = cGZPersistDBSegment *(__thiscall *)(void *);
+    return reinterpret_cast<Ctor>(const_cast<uint8_t *>(&cGZPersistDBSegment_Constructor))(memory);
 }

@@ -9,6 +9,7 @@
 // The original runs first, then ours, on the same scripted answers; the calls, the objects the function
 // leaves behind and the cheat global's impl must agree.
 #include "app/AppDebugger.h"
+#include "app/cTSWinCheatConsole.h"
 #include "rz/nGZLog.h"
 #include "app_debugger_fakes.h"
 #include "difftest.h"
@@ -38,7 +39,7 @@ using adt::kFramework;
 using adt::kLogService;
 using adt::kStreamBase;
 
-constexpr uint32_t kFrameworkGlobal = 0x10c9378, kCommonCache = 0x10cc040, kIatGetCurrentThreadId = 0xd9a194;
+constexpr uint32_t kLogCheatGlobal = 0x1107510, kFrameworkGlobal = 0x10c9378, kCommonCache = 0x10cc040, kIatGetCurrentThreadId = 0xd9a194;
 constexpr uint32_t kConsoleVTable = 0xeb5b44, kAdapterVTable = 0xeb47d8, kCaptionVTable = 0xeb4508;
 
 std::string Utf8(const std::wstring &w)
@@ -179,18 +180,18 @@ std::string DescribeObjects()
 {
     std::string out;
     for (const void *p : adt::gSeen) {
-        uint32_t vtable = *static_cast<const uint32_t *>(p);
+        uint32_t vtable = vtpair::ToGame(vtpair::WordAt(p)); // ours as the game's
         uint32_t base = static_cast<uint32_t>(GameBase());
         char buf[200];
         if (vtable == base + kAdapterVTable) {
-            auto *a = static_cast<const cRZStdAdapter *>(p);
-            std::snprintf(buf, sizeof(buf), "[adapter target=%d name=%s refs=%u] ", a->mTarget, a->mName.mString.c_str(), a->mBase.mRefCount);
+            auto *a = static_cast<const nGZLog::cRZStdAdapter *>(p);
+            std::snprintf(buf, sizeof(buf), "[adapter target=%d name=%s refs=%u] ", static_cast<int32_t>(a->Target()), a->Name().mString.c_str(), vtpair::WordAt(p, 4));
         } else if (vtable == base + kCaptionVTable) {
-            auto *c = static_cast<const nGZLog::cLogCaptionOutputBackEnd *>(p);
-            std::snprintf(buf, sizeof(buf), "[caption text=%s flags=%u,%u interval=%d refs=%u] ", c->mBase.Name(), c->mBase.mEnabled, c->mBase.mFlag, c->mBase.mInterval, c->mBase.mRefCount);
+            auto *c = static_cast<const nGZLog::cW32CaptionOutputBackEnd *>(p);
+            std::snprintf(buf, sizeof(buf), "[caption text=%s flags=%u,%u interval=%d refs=%u] ", c->mText.ToChar(), c->mEnabled, c->mSynchronous, c->mInterval, c->mRefCount);
         } else if (vtable == base + kConsoleVTable) {
             auto *c = static_cast<const cTSWinCheatConsole *>(p);
-            std::snprintf(buf, sizeof(buf), "[console ids=%zu thread=%u id=%x] ", c->mIds.size(), c->mOwnerThread, c->mSystem.mServiceId);
+            std::snprintf(buf, sizeof(buf), "[console ids=%zu thread=%u id=%x] ", c->mIds.size(), c->mOwnerThread, c->mServiceId);
         } else {
             continue;
         }
@@ -199,20 +200,20 @@ std::string DescribeObjects()
     return out;
 }
 
-std::string DescribeImpl(const LogCheatImpl *impl)
+std::string DescribeImpl(const nGZCommandParser::cGZLogParserState *impl)
 {
     char buf[120];
-    std::snprintf(buf, sizeof(buf), "f0=%x a=%p b=%p cap=%zu size=%zu text=", impl->mField0, impl->mServiceA, impl->mServiceB, impl->mName.capacity(), impl->mName.size());
+    std::snprintf(buf, sizeof(buf), "f0=%x a=%p b=%p cap=%zu size=%zu text=", impl->mTypeId, static_cast<void *>(impl->mLogService), static_cast<void *>(impl->mWindowService), impl->mName.capacity(), impl->mName.size());
     return std::string(buf) + impl->mName.c_str();
 }
 
-LogCheatImpl *MakeImpl(uint32_t seed)
+nGZCommandParser::cGZLogParserState *MakeImpl(uint32_t seed)
 {
-    auto *impl = new LogCheatImpl{};
+    auto *impl = new nGZCommandParser::cGZLogParserState{};
     std::mt19937 rng(seed);
-    impl->mField0 = rng();
-    impl->mServiceA = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
-    impl->mServiceB = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
+    impl->mTypeId = rng();
+    impl->mLogService = reinterpret_cast<nGZLog::cIService *>(static_cast<uintptr_t>(rng()));
+    impl->mWindowService = reinterpret_cast<cILogWindowService *>(static_cast<uintptr_t>(rng()));
     impl->mName = "old";
     return impl;
 }
@@ -222,7 +223,7 @@ LogCheatImpl *MakeImpl(uint32_t seed)
 DIFF_TEST(AppDebugger_SetupLogging, 0xc29d5a)
 {
     auto orig = ctx.Original<void(__cdecl *)()>(0xc29d5a);
-    adt::InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     DefineFakes();
     adt::AllocatorFake alloc(ctx);
     gAllocator = &alloc;
@@ -244,8 +245,8 @@ DIFF_TEST(AppDebugger_SetupLogging, 0xc29d5a)
     adt::PatchedVTable adapterVTable(ctx, kAdapterVTable, kAdapter, {1, 2});
     adt::GlobalOverride<void *> frameworkGlobal(ctx, kFrameworkGlobal, framework.get());
     adt::GlobalOverride<void *> commonCache(ctx, kCommonCache, common.get());
-    adt::GlobalOverride<void *> object(ctx, LogCheatGlobal::kRva, static_cast<void *>(stream.memory));
-    adt::GlobalOverride<LogCheatImpl *> impl(ctx, LogCheatGlobal::kRva + 4);
+    adt::GlobalOverride<void *> object(ctx, kLogCheatGlobal, static_cast<void *>(stream.memory));
+    adt::GlobalOverride<nGZCommandParser::cGZLogParserState *> impl(ctx, kLogCheatGlobal + 4);
 
     // Directories for the cheat files (sandbox), each maybe holding either file.
     std::wstring dirs[3];
@@ -283,7 +284,7 @@ DIFF_TEST(AppDebugger_SetupLogging, 0xc29d5a)
         std::vector<std::string> logs[2];
         std::string state[2];
         for (int side = 0; side < 2; ++side) {
-            LogCheatImpl *theImpl = MakeImpl(round);
+            nGZCommandParser::cGZLogParserState *theImpl = MakeImpl(round);
             impl.Set(theImpl);
             adt::ResetSide();
             if (side == 0) orig();

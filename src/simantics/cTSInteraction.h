@@ -1,4 +1,5 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZSerializable.h"
 #include "rz/cRZString.h"
 
@@ -40,6 +41,8 @@ static_assert(sizeof(cTSInteractionName) == 0x20, "name layout");
 // The interaction's interface (the original's name, global as its RTTI): slots 6..80 after cIGZSerializable's. Flag
 // getters and setters take and return the bit of the flag word at +0x68 named in the comment; a setter reads only the low
 // byte of its argument.
+TS2_OWNED_STATIC(int32_t, 10da95c); // cTSInteraction serial counter: the last serial handed out (slot 28, Read)
+
 class cITSInteraction : public cIGZSerializable {
 public:
     virtual bool IsDefault() = 0;                                   // 6: nothing set up (the creator's values)
@@ -102,14 +105,14 @@ public:
     virtual void *GetGroupObject() = 0;                             // 63: the object with id +0x10
     virtual int16_t GetGroupObjectId() = 0;                         // 64
     virtual void SetGroupObject(void *object) = 0;                  // 65: its id, -1 for none
-    virtual void AssignLinkId() = 0;                                // 66: a new id from the singleton's slot 3 object
+    virtual uint16_t AssignLinkId() = 0;                            // 66: a new id from the singleton's slot 3 object
     virtual void CancelLinked(void *exceptPerson) = 0;              // 67: ends the chain of linked interactions
     virtual uint16_t GetLinkId() = 0;                               // 68
     virtual uint16_t GetLinkNext() = 0;                             // 69
     virtual void SetLinkNext(uint16_t id) = 0;                      // 70
     virtual cITSInteraction *FindByLinkId(int16_t id) = 0;          // 71: among every person's interactions
     virtual void SetParameters(uint32_t a, uint32_t b) = 0;         // 72
-    virtual void GetParameters(uint32_t *a, uint32_t *b) = 0;       // 73
+    virtual void GetParameters(uint32_t *a, uint32_t *b) = 0;       // 73; eax-ignored: original leaves scratch eax, callers ignore return
     virtual int16_t GetWord32() = 0;                                // 74
     virtual void SetWord32(int16_t value) = 0;                      // 75
     virtual int16_t GetWord34() = 0;                                // 76
@@ -119,6 +122,9 @@ public:
     virtual void SetExtraObject(void *object) = 0;                  // 80: its id, -1 for none
 };
 
+// Our vtable's address as a link-time constant (cTSInteraction.cpp, /alternatename).
+extern "C" const OwnedVTable ts2_cTSInteraction_vftable;
+
 class cTSInteraction : public cITSInteraction {
 public:
     static constexpr uint32_t kOriginalVTable = 0xdc8324;
@@ -126,8 +132,9 @@ public:
     static constexpr uint32_t kClassId = 0xfc5ecc3d;
     static constexpr uint32_t kInterfaceId = 0x5aca6692;   // cITSInteraction
     static constexpr uint32_t kSerializableId = 0xe4fda3d4;
-    static constexpr uint32_t kSerialCounter = 0x10da95c;  // int32: the last serial handed out (slot 28, Read)
     static constexpr size_t kSize = 0x6c;
+
+    static const void *OwnVTable() { return &ts2_cTSInteraction_vftable; }
 
     cTSInteraction();
     cTSInteraction(const cTSInteraction &) = delete;
@@ -206,7 +213,7 @@ public:
     void *GetGroupObject() override;
     int16_t GetGroupObjectId() override;
     void SetGroupObject(void *object) override;
-    void AssignLinkId() override;
+    uint16_t AssignLinkId() override;
     void CancelLinked(void *exceptPerson) override;
     uint16_t GetLinkId() override;
     uint16_t GetLinkNext() override;
@@ -236,8 +243,11 @@ public:
     uint16_t mAllowSubQueue;     // +0x2c
     uint16_t mTypeSubQueue;      // +0x2e
     int16_t mUIDisplayType;      // +0x30
-    int16_t mWord32;             // +0x32
-    int16_t mWord34;             // +0x34 (+0x36 padding: never written)
+    // Object attribute 0x65 when the interaction was gathered; the pie menu gives its item this icon mask. Saved since
+    // version 0xbb.
+    int16_t mIconMask;     // +0x32
+    // Object attribute 0x68 when gathered: cTSInteractionContainer::Sort puts the higher first in a menu. Neither saved nor copied.
+    int16_t mMenuOrder;     // +0x34 (+0x36 padding: never written)
     uint32_t mParameterA;        // +0x38: the entry's slot 48 when its bit-22 flag is set
     uint32_t mParameterB;        // +0x3c: the entry's slot 46 likewise
     uint16_t mLinkId;            // +0x40
@@ -253,7 +263,7 @@ static_assert(offsetof(cTSInteraction, mInteractionIndex) == 0x14);
 static_assert(offsetof(cTSInteraction, mArguments) == 0x18);
 static_assert(offsetof(cTSInteraction, mPriority) == 0x20);
 static_assert(offsetof(cTSInteraction, mAttenuation) == 0x28);
-static_assert(offsetof(cTSInteraction, mWord34) == 0x34);
+static_assert(offsetof(cTSInteraction, mMenuOrder) == 0x34);
 static_assert(offsetof(cTSInteraction, mParameterA) == 0x38);
 static_assert(offsetof(cTSInteraction, mLinkId) == 0x40);
 static_assert(offsetof(cTSInteraction, mName) == 0x44);
@@ -309,7 +319,7 @@ struct cTSInteractionAdapters {
     static void *__fastcall GetExtraObject(Self *self, void *);
     static void *__fastcall GetGroupObject(Self *self, void *);
     static void __fastcall SetGroupObject(Self *self, void *, void *object);
-    static void __fastcall AssignLinkId(Self *self, void *);
+    static uint16_t __fastcall AssignLinkId(Self *self, void *);
     static uint16_t __fastcall GetLinkId(Self *self, void *);
     static uint16_t __fastcall GetLinkNext(Self *self, void *);
     static void __fastcall SetLinkNext(Self *self, void *, uint16_t id);

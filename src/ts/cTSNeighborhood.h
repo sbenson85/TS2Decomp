@@ -1,7 +1,9 @@
 #pragma once
+#include "rz/MessageIdSet.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZSerializable.h"
+#include "rz/GameAllocator.h"
 #include "rz/cRZString.h"
 #include "ts/cITSDataContainer.h"
 #include "ts/cTSNeighborGeneticDataTable.h" // NeighborDataRef: the counted object reference the member maps hold
@@ -23,6 +25,10 @@
 // and three maps of the same kind of helper keyed by a signed 16-bit id (kind 1, 2 and 3). Unless a delegate object is
 // set (+0xbc), the begin/end slots hand out iterators of those maps; with a delegate they forward to it.
 
+// Slot 60's out vector: the caller's (the original's flatten-under-lot code 0x4aee30 among them), grown here and freed
+// there through the allocator service (0x41dbd0 / 0x195720), so never std::allocator (rz/GameAllocator.h).
+using LotRecordVector = std::vector<void *, GZServiceAllocator<void *>>;
+static_assert(sizeof(LotRecordVector) == 12);
 // Map of lot objects: number -> counted object (node 0x18 bytes, erased through the game's releasing tree eraser).
 using NeighborhoodLotMap = std::map<int32_t, NeighborDataRef>; // signed keys (the game's lookups compare signed)
 static_assert(sizeof(NeighborhoodLotMap) == 8);
@@ -32,7 +38,7 @@ static_assert(sizeof(NeighborhoodMemberMap) == 8);
 // An id map without releasing values (node 0x18 bytes).
 using NeighborhoodPlainMap = std::map<uint32_t, uint32_t>;
 static_assert(sizeof(NeighborhoodPlainMap) == 8);
-using NeighborhoodIdSet = std::set<uint32_t>;
+using NeighborhoodIdSet = MessageIdSet;
 static_assert(sizeof(NeighborhoodIdSet) == 8);
 
 // The lot-name index (+0x64): in the game a std::map<cRZString, counted cITSLotInfo> ordered case-insensitively (its
@@ -45,7 +51,7 @@ static_assert(sizeof(NeighborhoodIdSet) == 8);
 struct NeighborhoodTextEntry {
     cRZString mText;    // +0x00 the lot's name (cITSBaseLotInfo::GetName)
     void *mHeld;        // +0x20 the lot (cITSLotInfo), released by the destructor (slot 2) before the text goes
-    NeighborhoodTextEntry() : mText{nullptr, std::string(), 0}, mHeld(nullptr) {} // empty (the tests fill one in)
+    NeighborhoodTextEntry() : mText(), mHeld(nullptr) {} // empty (the tests fill one in)
     // A new entry: a copy of the name, and the lot counted (slot 1).
     NeighborhoodTextEntry(const cIGZString &name, void *held);
     // The copy the tree makes of an inserted entry counts the lot again, as the game's pair copy does.
@@ -123,7 +129,7 @@ public:
     virtual uint8_t GetLotValue(int32_t lot, int32_t *value, uint8_t *flagA, uint8_t *flagB,
                                 uint8_t applyOwnerScale) = 0;                      // slot 23
     virtual uint16_t GetCodeWord(int32_t index) = 0;                               // slot 24
-    virtual void SetCodeWord(int32_t index, uint16_t value) = 0;                   // slot 25
+    virtual void SetCodeWord(int32_t index, uint16_t value) = 0;                   // slot 25 (0x479bc0 eax-ignored: callers ignore eax)
     virtual void RefreshLotFlags() = 0;                                            // slot 26
     virtual void RemoveListedObjects(void *report) = 0;                            // slot 27
     virtual void CopyNeighborToPerson(ifaces::cITSPerson *person) = 0;             // slot 28
@@ -136,8 +142,8 @@ public:
     virtual void ValidateInventories() = 0;                                        // slot 35
     virtual void *GetStateHelperOrDelegated() = 0;                                 // slot 36
     virtual ifaces::cITSInventory *GetLotInventory(int32_t lot) = 0;               // slot 37
-    virtual void *GetOrCreateMember2(uint32_t id) = 0;                             // slot 38
-    virtual void *GetOrCreateMember3(uint32_t id) = 0;                             // slot 39
+    virtual ifaces::cITSInventory *GetFamilyInventory(uint32_t id) = 0;                  // slot 38 (kind 2)
+    virtual ifaces::cITSInventory *GetSimInventory(uint32_t id) = 0;                     // slot 39 (kind 3)
     virtual void ClearMemberMap1() = 0;                                            // slot 40
     virtual void ClearMemberMap2() = 0;                                            // slot 41
     virtual void ClearMemberMap3() = 0;                                            // slot 42
@@ -148,7 +154,7 @@ public:
     virtual void **MemberMap2End(void **out) = 0;                                  // slot 47
     virtual void **MemberMap3Begin(void **out) = 0;                                // slot 48
     virtual void **MemberMap3End(void **out) = 0;                                  // slot 49
-    virtual float GetTen() = 0;                                                    // slot 50
+    virtual float GetTerrainCellSize() = 0;                                        // slot 50: 10.0, the terrain cell size
     virtual void SetSize(uint32_t width, uint32_t height) = 0;                     // slot 51
     virtual uint32_t GetWidth() = 0;                                               // slot 52
     virtual uint32_t GetHeight() = 0;                                              // slot 53
@@ -158,7 +164,7 @@ public:
     virtual void *GetLot(int32_t number) = 0;                                      // slot 57
     virtual void *FindLotAt(int32_t x, int32_t y) = 0;                             // slot 58
     virtual void *FindLotOverlapping(const int32_t *rect) = 0;                     // slot 59
-    virtual void CollectLotsOverlapping(const int32_t *rect, std::vector<void *> *out) = 0; // slot 60
+    virtual void CollectLotsOverlapping(const int32_t *rect, LotRecordVector *out) = 0; // slot 60
     virtual uint8_t AddLot(void *lot) = 0;                                         // slot 61
     virtual uint8_t RemoveLot(int32_t lotNumber) = 0;                              // slot 62
     virtual uint8_t RenameLot(ifaces::cITSLotInfo *lot, const cIGZString *name) = 0; // slot 63
@@ -283,6 +289,7 @@ public:
     // 0x475450 (slot 24, ret 4): the code word at the index (no range check).
     uint16_t GetCodeWord(int32_t index) override; // AX only
     // 0x479bc0 (slot 25, ret 8): stores a code word.
+    // 0x479bc0 eax-ignored: callers ignore eax; stores mCode[index] = value.
     void SetCodeWord(int32_t index, uint16_t value) override;
     // 0x47aef0 (slot 26): for each object of the app's slot 26 -> 45 list sets attribute 0x20 to 0 when the cached slot-23 object's
     // slot 14 answers true for it (its slot 30), else rewrites the value it had.
@@ -311,13 +318,13 @@ public:
     // 0x474530 (slot 37, ret 4): GetLotInventory: the kind-1 inventory of the lot, made when absent (three paths: lot 0, a lot
     // of this neighbourhood, a lot of another one through the group data).
     ifaces::cITSInventory *GetLotInventory(int32_t lot) override;
-    // 0x4743d0 (slot 38, ret 4): the delegate's slot 38 when there is one; else the kind-2 member under the id's low 16 bits,
+    // 0x4743d0 (slot 38, ret 4): GetFamilyInventory: the delegate's slot 38 when there is one; else the kind-2 member under the id's low 16 bits,
     // made by the framework (class 0xaba73af) when absent: identity (2, id), owner value = the persist face's group. The map
     // entry is inserted even when the framework fails (then it holds null).
-    void *GetOrCreateMember2(uint32_t id) override;
-    // 0x474830 (slot 39, ret 4): the same for kind 3 (map at +0x88, delegate slot 39); the new member's owner value comes from
+    ifaces::cITSInventory *GetFamilyInventory(uint32_t id) override;
+    // 0x474830 (slot 39, ret 4): GetSimInventory: the same for kind 3 (map at +0x88, delegate slot 39); the new member's owner value comes from
     // the app singleton's slot 10 -> slot 16(id as signed 16 bits, 1) -> slot 10 -> slot 67 -> slot 11 chain (when it exists).
-    void *GetOrCreateMember3(uint32_t id) override;
+    ifaces::cITSInventory *GetSimInventory(uint32_t id) override;
     // 0x473740 / 0x473710 / 0x473770 (slots 40 / 41 / 42): empty the helper map at +0x78 / +0x80 / +0x88 (values released).
     void ClearMemberMap1() override;
     void ClearMemberMap2() override;
@@ -334,7 +341,7 @@ public:
     void **MemberMap2End(void **out) override;
     void **MemberMap3Begin(void **out) override;
     void **MemberMap3End(void **out) override;
-    float GetTen() override;
+    float GetTerrainCellSize() override;
     // 0x479c30 (slot 51, ret 8): stores the two sizes.
     void SetSize(uint32_t width, uint32_t height) override;
     // slots 52 / 53 (folded 0x147800 / 0x1694c0): the two sizes.
@@ -353,7 +360,7 @@ public:
     // 0x473fd0 (slot 59, ret 4): the first such lot whose bounds overlap the rectangle {left, top, right, bottom} with a positive area.
     void *FindLotOverlapping(const int32_t *rect) override;
     // 0x475100 (slot 60, ret 8): clears the vector and collects every distinct such overlapping lot object.
-    void CollectLotsOverlapping(const int32_t *rect, std::vector<void *> *out) override;
+    void CollectLotsOverlapping(const int32_t *rect, LotRecordVector *out) override;
     // 0x4730b0 (slot 61, ret 4): AddLot: numbers, indexes and opens the lot's file, posts message 0xae. Answers 1.
     uint8_t AddLot(void *lot) override;
     // 0x478a70 (slot 62, ret 4): RemoveLot: by lot NUMBER (not the lot object): messages 0xaf (sent) / 0xb0 (posted) around dropping
@@ -370,6 +377,9 @@ public:
     void DebugDrawFamilyArches(void *family) override;
     // 0x475cb0 (slot 67): UnregisterRenderIds: clears the SG debug drawing and unregisters every id of +0xa8.
     void UnregisterRenderIds() override;
+    // 0x472e10 (ret 8): lays the material (null: the default highlight) over the lot's bounds through the SG render id
+    // registry, in place of the highlight the lot had; +0xa8 keeps the render id.
+    void HighlightLot(int32_t number, const char *material);
     // 0x472ad0 (slot 68): NextFreeLotNumber: the first number from +0x6c whose lot file does not exist yet.
     int32_t NextFreeLotNumber() override;
     // 0x473f50 (slot 69, ret 0xc): out->Sprintf(format, text, value) with the text the number service (the argument, or slot 6 of
@@ -453,7 +463,7 @@ public:
     union { cRZString mName; };                  // +0x3c default text from the game's data
     union { NeighborhoodLotMap mLots; };         // +0x5c lot number -> lot (cITSLotInfo face, counted)
     union { NeighborhoodTextSet mTexts; };       // +0x64 the lot-name index (case-insensitive name -> lot)
-    uint32_t mField6C;                 // +0x6c next lot number to try (NextFreeLotNumber, slot 68; LoadLots raises it);
+    uint32_t mNextLotNumber;           // +0x6c next lot number to try (NextFreeLotNumber, slot 68; LoadLots raises it);
                                        //       1 after construction and after a reset
     NeighborhoodLotMap::iterator mLotCursor; // +0x70 the lot cursor of slots 54 / 55 (the head node when idle)
     void *mStateHelper;                // +0x74 counted: created by the framework, written and read first
@@ -463,7 +473,7 @@ public:
     union { NeighborhoodMemberMap mMembers3; }; // +0x88 (kind 3) sim inventories, by neighbour id
     uint32_t mKey[4];                  // +0x90 the persist face's resource key (type, group, instance, 0)
     uint32_t mFlags;                   // +0xa0 bit 0 = the flag of slots 9 / 10
-    void *mField_A4;                   // +0xa4 counted (released in the destructor)
+    void *mStringTable;                // +0xa4 counted (released in the destructor)
     union { NeighborhoodPlainMap mPlain; }; // +0xa8 render ids of the debug drawing (UnregisterRenderIds, slot 67, hands each
                                             //       value to the SG render-id registry, then clears the map)
     uint8_t mInitialized;              // +0xb0
@@ -472,7 +482,7 @@ public:
     void *mDelegate;                   // +0xbc counted cITSNeighborhood
     void *mSecondOwner;                // +0xc0 counted cITSNeighborhoodGroupData (slot 13 / 14 GetGroupData / SetGroupData)
     void *mOwner;                      // +0xc4 counted cITSNeighborhoodInfo (slot 15 GetInfo; set by Initialize)
-    uint8_t mByteC8;                   // +0xc8 lots loaded (LoadLots / AddLot set it, ResetLots clears it; SaveLots
+    uint8_t mLotsLoaded;               // +0xc8 lots loaded (LoadLots / AddLot set it, ResetLots clears it; SaveLots
                                        //       and ValidateInventories test it)
 };
 static_assert(sizeof(cTSNeighborhood) == 0xcc);
@@ -491,7 +501,7 @@ static_assert(offsetof(cTSNeighborhood, mPlain) == 0xa8);
 static_assert(offsetof(cTSNeighborhood, mFlagByte) == 0xb1);
 static_assert(offsetof(cTSNeighborhood, mServiceIds) == 0xb4);
 static_assert(offsetof(cTSNeighborhood, mDelegate) == 0xbc);
-static_assert(offsetof(cTSNeighborhood, mByteC8) == 0xc8);
+static_assert(offsetof(cTSNeighborhood, mLotsLoaded) == 0xc8);
 
 // The RVA hooks' entry points (src/hook/tables/cTSNeighborhood.cpp). Every neighbourhood the game creates carries our vtables,
 // so these run only where the game calls an old entry point directly or holds a neighbourhood built with its own vtables
@@ -535,8 +545,8 @@ struct cTSNeighborhoodAdapters {
     static void __fastcall ValidateInventories(Self *self, void *);
     static void *__fastcall GetStateHelperOrDelegated(Self *self, void *);
     static ifaces::cITSInventory *__fastcall GetLotInventory(Self *self, void *, int32_t lot);
-    static void *__fastcall GetOrCreateMember2(Self *self, void *, uint32_t id);
-    static void *__fastcall GetOrCreateMember3(Self *self, void *, uint32_t id);
+    static ifaces::cITSInventory *__fastcall GetFamilyInventory(Self *self, void *, uint32_t id);
+    static ifaces::cITSInventory *__fastcall GetSimInventory(Self *self, void *, uint32_t id);
     static void __fastcall ClearMemberMap1(Self *self, void *);
     static void __fastcall ClearMemberMap2(Self *self, void *);
     static void __fastcall ClearMemberMap3(Self *self, void *);
@@ -547,7 +557,7 @@ struct cTSNeighborhoodAdapters {
     static void **__fastcall MemberMap2End(Self *self, void *, void **out);
     static void **__fastcall MemberMap3Begin(Self *self, void *, void **out);
     static void **__fastcall MemberMap3End(Self *self, void *, void **out);
-    static float __fastcall GetTen(Self *self, void *);
+    static float __fastcall GetTerrainCellSize(Self *self, void *);
     static void __fastcall SetSize(Self *self, void *, uint32_t width, uint32_t height);
     static void *__fastcall RewindLots(Self *self, void *);
     static void *__fastcall NextLot(Self *self, void *);
@@ -555,13 +565,14 @@ struct cTSNeighborhoodAdapters {
     static void *__fastcall GetLot(Self *self, void *, int32_t number);
     static void *__fastcall FindLotAt(Self *self, void *, int32_t x, int32_t y);
     static void *__fastcall FindLotOverlapping(Self *self, void *, const int32_t *rect);
-    static void __fastcall CollectLotsOverlapping(Self *self, void *, const int32_t *rect, std::vector<void *> *out);
+    static void __fastcall CollectLotsOverlapping(Self *self, void *, const int32_t *rect, LotRecordVector *out);
     static uint8_t __fastcall AddLot(Self *self, void *, void *lot);
     static uint8_t __fastcall RemoveLot(Self *self, void *, int32_t lotNumber);
     static uint8_t __fastcall RenameLot(Self *self, void *, ifaces::cITSLotInfo *lot, const cIGZString *name);
     static const char *__fastcall GetNameText(Self *self, void *);
     static void __fastcall DebugDrawFamilyArches(Self *self, void *, void *family);
     static void __fastcall UnregisterRenderIds(Self *self, void *);
+    static void __fastcall HighlightLot(Self *self, void *, int32_t number, const char *material);
     static int32_t __fastcall NextFreeLotNumber(Self *self, void *);
     static uint8_t __fastcall FormatNumber(Self *self, void *, cRZString *out, uint32_t value, void *numberService);
     static uint8_t __fastcall FormatNumberOf(Self *self, void *, cRZString *out, void *object, void *numberService);

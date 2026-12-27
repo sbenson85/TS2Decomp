@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "game/owned.h"
 #include "gz/cIGZBuffer.h"
 #include "gz/cIGZDrawContextEngine.h"
 
@@ -26,6 +27,15 @@
 // otherwise the height over the height of the framework's "uiScaleFactor" setting (clamped to 1..3, 1 unset: the design
 // height, 2 and 3 the globals). x87 result, ret 4, ecx unused.
 float __stdcall LegacyCalculateUIScale(const cGZRect *bounds);
+
+// The UI scale's globals (owned.h), shared with cGZWinMgrW32 (GetUIScale, SetDesignHeight): the smallest height that
+// is scaled (1080), the design height (zero at load, in .data past its raw bytes; static initialiser 503 copies the
+// smallest scaled height into it, and cGZWinMgrW32::SetDesignHeight changes it), and the heights the scale divides by
+// for the factors 2 (924) and 3 (768).
+TS2_OWNED_STATIC(float, 105f808); // smallest scaled height
+TS2_OWNED_STATIC(float, 10ecc88); // design height
+TS2_OWNED_STATIC(float, 105f80c); // height for factor 2
+TS2_OWNED_STATIC(float, 105f810); // height for factor 3
 
 class cGZDrawContextRenderToHardware : public cIGZDrawContextEngine {
 public:
@@ -70,18 +80,18 @@ public:
     cGZRect *GetBounds(cGZRect *bounds) override;                                         // 0x8b8380: the target's
     void SetClip(const cGZRect *clip) override;                                           // 0x8b8520
     void SetColors(uint32_t first, uint32_t count, const uint32_t *argb) override;        // 0x8b85d0
-    void vf8(uint32_t value) override;                                                    // 0x8b8ab0 blend modes
-    void vf9(uint8_t value) override;                                                     // 0x8b8af0
-    void vf10(uint8_t value) override;                                                    // 0x8b8b00
-    void vf11(uint8_t value) override;                                                    // 0x8b8b10 (no state change)
+    void SetBlendMode(uint32_t value) override;                                           // 0x8b8ab0 blend modes
+    void SetPremultipliedAlpha(uint8_t value) override;                                   // 0x8b8af0
+    void SetTextureModulate(uint8_t value) override;                                      // 0x8b8b00
+    void SetAntialias(uint8_t value) override;                                            // 0x8b8b10 (no state change)
     void SetLineWidth(float width) override;                                              // 0x8b8b20 (nothing)
     void SetGradient(const float *coefficients, float x, float y) override;               // 0x8b89c0
     bool SetTexture(cIGZUnknown *texture, float x, float y, float sx, float sy, cGZRect *area) override; // 0x8b8600
     void ClearTextureClip() override;                                                     // 0x8b8990
     void SetTextureClip(const cGZRect *clip) override;                                    // 0x8b89a0
-    void vf17() override;                                                                 // 0x8b8b30 the batch drawn
-    void vf18() override;                                                                 // 0x8b8b40
-    void vf19() override;                                                                 // 0x8b8b60
+    void Flush() override;                                                                // 0x8b8b30 the batch drawn
+    void BeginBatch() override;                                                           // 0x8b8b40
+    void EndBatch() override;                                                             // 0x8b8b60
     bool LockSurface(cGZDrawSurface *surface, uint32_t readOnly) override;                // shared 0x1474b0: false
     void UnlockSurface() override;                                                        // shared 0x140fe0: nothing
     uint32_t ChooseRoute(uint32_t kind, const float *points, uint32_t count) override;    // 0x8b8b70
@@ -132,16 +142,15 @@ public:
     float mInverseScaleX;               // +0x3c
     float mInverseScaleY;               // +0x40
     bool mScaled;                       // +0x44 scaled, or drawn at a UI scale above 1
-    uint8_t mModulate;                  // +0x45 (vf10)
-    bool mBlend;                        // +0x46 vf8: a value above 0 but 2
-    bool mBlendIs2;                     // +0x47 vf8: 2
-    bool mBlendAbove2;                  // +0x48 vf8: 3 or more
-    uint8_t mFlag49;                    // +0x49 (vf9)
-    uint8_t mFlag4a;                    // +0x4a (vf11)
+    uint8_t mModulate;                  // +0x45 (SetTextureModulate)
+    bool mBlend;                        // +0x46 SetBlendMode: a value above 0 but 2
+    bool mBlendIs2;                     // +0x47 SetBlendMode: 2
+    bool mBlendAbove2;                  // +0x48 SetBlendMode: 3 or more
+    uint8_t mPremultiplied;             // +0x49 (SetPremultipliedAlpha)
+    uint8_t mAntialias;                 // +0x4a (SetAntialias)
     bool mStateDirty;                   // +0x4b ApplyState before the next primitive
     bool mClipDirty;                    // +0x4c ApplyClip before the next primitive
     bool mQuadBatch;                    // +0x4d the batch holds quads (else triangles)
-    uint8_t mPad4e[2];
     float mTextureWidth;                // +0x50 the texture's bounds
     float mTextureHeight;               // +0x54
     cGZRect mTextureArea;               // +0x58 the area it covers (SetTexture's out-parameter)
@@ -149,13 +158,11 @@ public:
     int32_t mCurrentTile;               // +0x78 SelectTile's, -1 none
     bool mTextureClipped;               // +0x7c
     bool mClipToArea;                   // +0x7d ApplyClip cuts the clip to mTextureArea
-    uint8_t mPad7e[2];
     uint32_t mGradientBase[4];          // +0x80 per channel (A R G B order of the coefficients), 12.20 fixed
     int32_t mGradientDx[4];             // +0x90 per 1/256 pixel
     int32_t mGradientDy[4];             // +0xa0
     bool mGradientOn;                   // +0xb0
-    uint8_t mFlagB1;                    // +0xb1 SetTarget and vf19 set it, vf18 clears it
-    uint8_t mPadB2[2];
+    uint8_t mBatchEnded;                // +0xb1 SetTarget and EndBatch set it, BeginBatch clears it
     std::vector<Vertex> mVertices;      // +0xb4 the batch
     std::vector<Tile> mTiles;           // +0xc0
     std::vector<TileRect> mTileRects;   // +0xcc

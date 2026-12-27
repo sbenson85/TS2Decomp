@@ -199,7 +199,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyOutfitProperties, 0xcf9f30)
     gHairName = ctx.image.At<const char>(0xeb9f50);
     gSkinName = ctx.image.At<const char>(0xeb9f5c);
     gCountName = ctx.image.At<const char>(0xdbc964);
-    shape::StandIn sprintfStand(0x1ad6f7, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     Redirect atoiStand(ctx, 0x830972, reinterpret_cast<const void *>(&StandAtoi));
     // The image's operator new / sized delete (its strings past 15 characters) go to ours.
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
@@ -211,7 +211,7 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyOutfitProperties, 0xcf9f30)
         const uint8_t reset = rng() % 2 ? 0 : static_cast<uint8_t>(rng() % 3 == 0 ? 0x80 : 1);
         Compare(ctx, "ApplyOutfitProperties", sc, vt, [&](World &w, bool original) -> uint64_t {
             if (original) orig(w.S(), id, reset);
-            else w.S()->ApplyOutfitProperties(id, reset);
+            else w.S()->ApplyOutfitProperties(reinterpret_cast<const char *>(uintptr_t(id)), reset);
             return 0;
         });
     }

@@ -1,53 +1,10 @@
 #include "rz/RZSystemServiceBase.h"
 
-#include "rz/cRZRefCount.h" // RZAtomicAdd (0x1bdbad, ours)
-
 #include <new>
 
-// rz::cRZUnknownMT and rz::cRZSystemService in the standalone shape (lane EI). The game built these with /O1 (size); the
-// cRZSystemService QueryInterface (speed) is in RZSystemServiceBase.cpp.
+// rz::cRZSystemService in the standalone shape (lane EI; its base cRZUnknownMT is in cRZUnknownMT.size.cpp). The game
+// built these with /O1 (size); the cRZSystemService QueryInterface (speed) is in RZSystemServiceBase.cpp.
 namespace rz {
-
-// ---- cRZUnknownMT (vtable 0xda2fec)
-
-// Folded 0x1b945c (shared with cRZUnknown): id 1 only, counted through slot 1.
-bool cRZUnknownMT::QueryInterface(uint32_t riid, void **out)
-{
-    if (riid != 1) return false;
-    *out = static_cast<cIGZUnknown *>(this);
-    AddRef();
-    return true;
-}
-
-// 0x1b914d (shared with cRZRefCountMT): the interlocked add, the new count.
-uint32_t cRZUnknownMT::AddRef()
-{
-    return static_cast<uint32_t>(RZAtomicAdd(reinterpret_cast<volatile int32_t *>(&mRefCount), 1));
-}
-
-// 0x1b9517: the count is read without synchronisation to choose between decrementing and deleting (slot 3 with 1).
-uint32_t cRZUnknownMT::Release()
-{
-    if (mRefCount > 1) return static_cast<uint32_t>(RZAtomicAdd(reinterpret_cast<volatile int32_t *>(&mRefCount), -1));
-    delete this;
-    return 0;
-}
-
-// 0x1b90ab: nothing but the vtable store (the compiler's); the scalar deleting destructor is 0x1b912e.
-cRZUnknownMT::~cRZUnknownMT() = default;
-
-// 0x1b9544: decrement unless already 0; the count read afterwards.
-uint32_t cRZUnknownMT::RemoveRef()
-{
-    if (mRefCount > 0) RZAtomicAdd(reinterpret_cast<volatile int32_t *>(&mRefCount), -1);
-    return mRefCount;
-}
-
-// Folded 0x147a30: the count.
-uint32_t cRZUnknownMT::RefCount()
-{
-    return mRefCount;
-}
 
 // ---- cRZSystemService (vtables 0xda3058 at +0, 0xda3090 at +4)
 
@@ -90,29 +47,6 @@ bool cRZSystemService::OnIdle(uint32_t) { return true; }                      //
 int32_t cRZSystemService::GetServiceTickPriority() { return mTickPriority; }  // folded 0x149d00
 
 // ---- adapters
-
-cRZUnknownMT *__fastcall cRZUnknownMTAdapters::Construct(void *memory, void *)
-{
-    return ::new (memory) cRZUnknownMT;
-}
-void __fastcall cRZUnknownMTAdapters::Destruct(cRZUnknownMT *self, void *)
-{
-    [[msvc::forceinline_calls]] self->cRZUnknownMT::~cRZUnknownMT();
-}
-cRZUnknownMT *__fastcall cRZUnknownMTAdapters::DeletingDestructor(cRZUnknownMT *self, void *, uint32_t flags)
-{
-    [[msvc::forceinline_calls]] self->cRZUnknownMT::~cRZUnknownMT();
-    if (flags & 1) ::operator delete(self, sizeof(cRZUnknownMT));
-    return self;
-}
-uint32_t __fastcall cRZUnknownMTAdapters::Release(cRZUnknownMT *self, void *)
-{
-    [[msvc::forceinline_calls]] return self->cRZUnknownMT::Release();
-}
-uint32_t __fastcall cRZUnknownMTAdapters::RemoveRef(cRZUnknownMT *self, void *)
-{
-    [[msvc::forceinline_calls]] return self->cRZUnknownMT::RemoveRef();
-}
 
 cRZSystemService *__fastcall cRZSystemServiceAdapters::Construct(void *memory, void *, uint32_t id, int32_t priority)
 {

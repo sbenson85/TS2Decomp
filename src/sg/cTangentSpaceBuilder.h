@@ -35,7 +35,7 @@ public:
 // C4250 ("inherits ... via dominance"): intended, as cCompactorBuilder's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cTangentSpaceBuilder final : public cGeometryBuilder, public virtual cITangentSpaceBuilder {
+class cTangentSpaceBuilder : public cGeometryBuilder, public virtual cITangentSpaceBuilder {
 public:
     static constexpr uint32_t kClassId = 0x5d054225;
     static constexpr uint32_t kVersion = 2; // the type-info record's version (0xa888c0)

@@ -1,10 +1,11 @@
 // nTSSG::cShadowManager (lanes IR, 261108u and 261109a, scenegraph LG6c and LG6d; src/sg/cShadowManager.h).
 //
-// Still the original's here (OriginalFunction): the service getters 0x20dfb5 (textures, cell 0x10cc2d0), 0x20e0b2
-// (placement), 0x20de97 (wall partitions), 0x20defb (the camera's owner) and 0xb38f60 (the common system); the drawing's
-// callees 0x3ad4a0 (a material bound to a node's named subset), 0x3ca190 and 0x3ca030 (the brush drawn into a texture,
-// into the renderer's target) and 0x3a40d0 (the static shadow's light, constructed). 0xae1ed0 (a node's animated face),
-// 0xae7490 (a named node under a node) and 0xaeb2c0 (a node's transform relative to another) are ours (sg/SGUtilities.h).
+// Callees that are ours: the service getters 0x20dfb5 (textures, cell 0x10cc2d0), 0x20e0b2 (placement) and 0x20de97
+// (wall partitions) (rz/StaticGetters.h), 0x20defb (the camera's owner, sg/RoofFaces.h), 0xb38f60 (the common system),
+// 0x3ad4a0 (a material bound to a node's named subset, sg/SGUtilities.h), 0x3a40d0 (the static shadow's light,
+// constructed: sg/cProjectiveTextureLight.h), 0xae1ed0 (a node's animated face), 0xae7490 (a named node under a node)
+// and 0xaeb2c0 (a node's transform relative to another) (sg/SGUtilities.h).
+#include "sg/RoofFaces.h"
 #include "sg/cShadowManager.h"
 
 #include "compgeom/CompGeom.h"      // BoundBox, RigidTransform3
@@ -26,19 +27,25 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "misc/Quaternion.h"
 #include "misc/SmallVirtuals.h" // cBranchNodesMaskBitAndIIDFilter
-#include "misc/UtilitiesC.h" // KeyMapSlot5Walker
-#include "rz/MiscHelpersB.h" // KeyMapWalker
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef, GetCachedSingleton
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "misc/UtilitiesC.h" // MessageIdSet
+#include "rz/MiscHelpersB.h" // MessageIdSet
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef, TSGlobals
+#include "rz/StaticGetters.h"    // GZCOM
 #include "sg/SGLightInterfaces.h" // cILight
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
+#include "sg/cBlurredRenderTarget.h"
 #include "sg/cDataListExtension.h"
+#include "sg/cIChoreoQueue.h" // the animated face
 #include "sg/cDataListItem.h"
 #include "sg/cIViewerRefNode.h"
 #include "sg/cLightRefNode.h"
+#include "sg/cObject.h"
+#include "sg/cProjectiveTextureLight.h"
+#include "sg/cRenderTargetTexture.h"
 #include "sg/cSceneGraphSystem.h" // cISceneNodeIterator, cSceneNodeRange
 #include "sg/cShape.h"
+#include "sg/cShadow.h"
 #include "sg/cShapeRefNode.h"
 #include "sg/cViewerRefNodeImpl.h" // cViewerRefEntry
 #include "simantics/ServiceRefVector.h" // ServiceBlockVector
@@ -47,11 +54,20 @@
 #include "ts/cTSObjectFootprint.h" // FacingPointerToNotch
 #include "world/WorldTileMath.h"
 #include "world/WorldTileRects.h"
+#include "world/cWorldDB.h"
 
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <new>
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cILightingManager.h"
+#include "ifaces/cIPartitionManager.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSSGSystem.h"
+#include "ifaces/cTSObject.h"
+#include "rz/ServiceGetters.h" // GetCachedCommonSystem (0xb38f60)
+#include "rz/StaticGetters2.h"
 
 namespace nTSSG {
 
@@ -71,8 +87,9 @@ constexpr uint32_t kRequeueB = 0xb23b7d6f;
 constexpr uint32_t kMessageIds[] = {kWallChanged, kFenceChanged, kLevelChanged, kSegmentChanged, kRequeueA, kRequeueB};
 
 // The format texts (the game's): "%s_%d" (a shadow's key) and "%s_StaticShadow" (its texture's name).
-constexpr uint32_t kKeyFormat = 0xdb6910;
-constexpr uint32_t kTextureFormat = 0xdb69fc;
+constexpr const char *kKeyFormat = "%s_%d";                      // 0xdb6910
+constexpr const char *kTextureFormat = "%s_StaticShadow";         // 0xdb69fc
+constexpr int32_t kAllFaces = 0xf; // the face mask NamedNode and ShadowBounds take: every face
 
 // The image's fill values: what the pass-1 image (the original's 0x10d9448, zeroes) and a shadow's image (0xffdfcc)
 // are cleared to.
@@ -82,34 +99,32 @@ const float kShadowFill[4] = {0.0f, 1.0f, 1.0f, 1.0f};
 // The director's classes.
 constexpr uint32_t kImageClass = 0x2b96cc2b, kImageIid = 0x0b96cc22;
 constexpr uint32_t kClassBC = 0xdca76dbb, kIidBC = 0x5ca76db6;
-constexpr uint32_t kClassC0 = 0x25232b11, kIidC0 = 0x0516c708;
+constexpr uint32_t kClassSceneRoot = 0x25232b11, kIidSceneRoot = 0x0516c708;
 constexpr uint32_t kClassC4 = 0x65246462, kIidC4 = 0xe51c10f5;
 
 constexpr int32_t kInitialShadows = 64;
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 
 nGZSceneGraph::cITextureManager *TextureService()
 {
-    return OriginalFunction<nGZSceneGraph::cITextureManager *(__cdecl *)(), 0x20dfb5>()();
+    return GetCachedTextureManager();
 }
-void *Placement() { return OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()(); }
-void *Partitions() { return OriginalFunction<void *(__cdecl *)(), 0x20de97>()(); }
-void *CameraOwner() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
-cITSCommonSystem *CommonSystem() { return OriginalFunction<cITSCommonSystem *(__cdecl *)(), 0xb38f60>()(); }
+nTSWorld::cIWorldDB *World() { return static_cast<nTSWorld::cIWorldDB *>(GetWorldDB()); }
+ifaces::cIPartitionManager *Partitions() { return As<ifaces::cIPartitionManager>(GetWallPartitions()); }
+ifaces::cITSSGSystem *SgSystem() { return As<ifaces::cITSSGSystem>(nTSSG::GetCachedSgSystem()); }
+cITSCommonSystem *CommonSystem() { return GetCachedCommonSystem(); }
 
-cIGZCOM *Director() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // An object's cIGZUnknown virtual base: the vbtable at `vbptr`, entry 1, is the base's offset from it.
-cIGZUnknown *VirtualBase(uint8_t *object, size_t vbptr)
+cIGZUnknown *VirtualBase(uint8_t *derived, size_t vbptr)
 {
-    return reinterpret_cast<cIGZUnknown *>(object + vbptr + reinterpret_cast<const int32_t *const *>(object + vbptr)[0][1]);
+    return reinterpret_cast<cIGZUnknown *>(derived + vbptr + reinterpret_cast<const int32_t *const *>(derived + vbptr)[0][1]);
 }
 
-// A counted reference held through a virtual base (the vbtable at +4).
-void ReleaseThroughVirtualBase(uint8_t *object)
+// An object's model face (cIObject), counted through its cIGZUnknown virtual base (the vbtable at +4).
+void ReleaseThroughVirtualBase(cIObject *model)
 {
-    VirtualBase(object, 4)->Release(); // receiver: the object's cIGZUnknown virtual base
+    VirtualBase(reinterpret_cast<uint8_t *>(model), 4)->Release(); // receiver: the object's cIGZUnknown virtual base
 }
 
 // Release a pointer member: zeroed first, then released (the original's order).
@@ -131,18 +146,14 @@ template <class T> void Assign(ShadowRef<T> &ref, T *object)
     if (old) old->Release(); // receiver: the old object (cIGZUnknown, slot 2)
 }
 
-// What 0x20e0b2's slots 65, 67 and 71 take: the first 12 bytes of a tile quadrant (x, y, level).
-struct Tile12 {
-    int32_t words[3];
-};
 
 // ---- the drawing's constants and callees ----
 
-// What the node is turned and lifted by under mRefC4: the identity first, then 0.2 up on snow.
+// What the node is turned and lifted by under mCasterHolder: the identity first, then 0.2 up on snow.
 const nGZSceneGraph::cRigidTransform kIdentityTransform = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}};
 const float kSnowLift[3] = {0.0f, 0.0f, 0.2f};
 
-// The camera's owner's slot 23 finds a node by name as this interface.
+// The scene-graph system's FindModel finds the shadow's node by name as this interface.
 constexpr uint32_t kNamedNodeIid = 0xe519c92c;
 
 // The static shadow's light: a holder (the director's class 0x253d2018, a light reference node) and the light itself
@@ -162,43 +173,33 @@ constexpr uint32_t kItemSint32 = 2;           // a data-list item's type: a sign
 constexpr uint32_t kRootBoneA = 0x6c918d88, kRootBoneB = 0xe6e97a71;
 constexpr const char *kRootNames[] = {"root_rot", "root_trans", "chairdining_rot", "chairdining_trans"};
 
-void BindSubsetMaterial(cIGZUnknown *node, const char *material, const char *subset)
-{
-    OriginalFunction<void(__cdecl *)(cIGZUnknown *, const char *, const char *), 0x3ad4a0>()(node, material, subset);
-}
-void DrawBrushToTexture(cBlurBrush *brush, cIGZUnknown *texture)
-{
-    OriginalFunction<void(__cdecl *)(cBlurBrush *, cIGZUnknown *), 0x3ca190>()(brush, texture);
-}
-void DrawBrushToTarget(cBlurBrush *brush, cIGZUnknown *renderer, int32_t key0, int32_t key1)
-{
-    OriginalFunction<void(__cdecl *)(cBlurBrush *, cIGZUnknown *, int32_t, int32_t), 0x3ca030>()(brush, renderer, key0, key1);
-}
 // The scene-graph helpers (ours, sg/SGUtilities.h), the node pointers as the game passes them.
 nGZSceneGraph::cICompositionTreeNode *TreeNode(void *node)
 {
     return reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node);
 }
 void *AnimatedFace(cIGZUnknown *node) { return nGZSceneGraph::AnimatedFaceOf(TreeNode(node)); }
-void *NamedNode(const char *name, cIGZUnknown *node) { return nGZSceneGraph::FindNodeByName(name, TreeNode(node), 0xf); }
+void *NamedNode(const char *name, cIGZUnknown *node) { return nGZSceneGraph::FindNodeByName(name, TreeNode(node), kAllFaces); }
 const float *RelativeTransform(float *out, void *bone, cIGZUnknown *node)
 {
     return nGZSceneGraph::RelativeTransform(out, TreeNode(bone), TreeNode(node));
 }
 uint8_t *ConstructLight(void *memory)
 {
-    return OriginalFunction<uint8_t *(__thiscall *)(void *, uint32_t), 0x3a40d0>()(memory, 1u);
+    // Ours (0x3a40d0's replacement, sg/cProjectiveTextureLight.h), by its C name: thiscall, the most-derived flag.
+    return reinterpret_cast<uint8_t *(__thiscall *)(void *, uint32_t)>(
+        const_cast<uint8_t *>(&cProjectiveTextureLight_Constructor))(memory, 1u);
 }
 
-nGZSceneGraph::cIViewerRefNode *Viewer(cIGZUnknown *object) { return reinterpret_cast<nGZSceneGraph::cIViewerRefNode *>(object); }
-nGZSceneGraph::cITransformNode *TransformNode(cIGZUnknown *object) { return reinterpret_cast<nGZSceneGraph::cITransformNode *>(object); }
-nGZSceneGraph::cICompositionTreeNode *TreeNode(cIGZUnknown *object) { return reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(object); }
+nGZSceneGraph::cIViewerRefNode *Viewer(cIGZUnknown *node) { return reinterpret_cast<nGZSceneGraph::cIViewerRefNode *>(node); }
+nGZSceneGraph::cITransformNode *TransformNode(cIGZUnknown *node) { return reinterpret_cast<nGZSceneGraph::cITransformNode *>(node); }
+nGZSceneGraph::cICompositionTreeNode *TreeNode(cIGZUnknown *node) { return reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node); }
 
 // The settings service (into `settings`, which the caller releases) and its "useSnowForShadows" (false when unset).
 bool UseSnowForShadows(ScopedRef &settings)
 {
     gz::AnyBoolean snow(0);
-    if (auto *const framework = static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     // ORIGINAL-BUG: the settings service is used without a null test.
     auto *const properties = static_cast<cIGZPropertySetString *>(settings.mObject);
@@ -217,7 +218,7 @@ void LightViewProjection(nGZSceneGraph::cIViewerRefNode *viewer, float *out)
     nGZSceneGraph::cRigidTransform view;
     const nGZSceneGraph::cRigidTransform *const placed = viewer->GetView(&view, 0); // receiver: cIViewerRefNode
     nGZCompGeom::FrameMath frame;
-    frame.mUnknown0 = 1;
+    frame.mFlags = 1;
     std::memcpy(frame.mOffset, placed->Translation(), sizeof(frame.mOffset));
     frame.SetRotation(placed->Rotation());
     float inverse[16];
@@ -269,6 +270,8 @@ __declspec(noinline) cShadowManager *__fastcall cShadowManager::Construct(void *
 bool cShadowManager::QueryInterface(uint32_t iid, void **out)
 {
     if (!out) return false;
+    // The game hands back the subobject of the interface asked for (cIShadowManager's for its own ids, the message
+    // target's for the other).
     if (iid == 1 || iid == kIid) {
         *out = static_cast<cIShadowManager *>(this);
     } else if (iid == kIidMessageTarget2) {
@@ -276,7 +279,7 @@ bool cShadowManager::QueryInterface(uint32_t iid, void **out)
     } else {
         return false;
     }
-    // Through the object's own table, as the original (the class is final: a plain call would bind directly).
+    // Through the object's own table, as the original (a plain call would bind directly).
     using AddRefSlot = uint32_t(__thiscall *)(void *);
     (*reinterpret_cast<AddRefSlot *const *>(this))[1](this); // receiver: this (slot 1, AddRef)
     return true;
@@ -287,7 +290,7 @@ uint32_t cShadowManager::AddRef() { return ++mRefCount; }
 uint32_t cShadowManager::Release()
 {
     if (--mRefCount) return mRefCount;
-    // Through the object's own table (slot 17, flags 1), as the original: the class is final, so a delete expression
+    // Through the object's own table (slot 17, flags 1), as the original: a delete expression
     // would bind the destructor directly.
     using DeletingDestructor = void *(__thiscall *)(void *, uint32_t);
     (*reinterpret_cast<DeletingDestructor *const *>(this))[17](this, 1u); // receiver: this (slot 17, the deleting destructor)
@@ -310,9 +313,8 @@ bool cShadowManager::Init()
     SetOption(2, 1);
     SetOption(3, 1);
     cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(target), nullptr);
-    // receiver: the common system (cITSCommonSystem)
-    Assign(mRenderer, CommonSystem()->GetRenderTargetTextureManager());
+    mMessageIds.AddNotifications(target, nullptr);
+    Assign(mRenderer, static_cast<cITSRenderTargetTextureManager *>(CommonSystem()->GetRenderTargetTextureManager()));
     CreateResources();
     return true;
 }
@@ -322,7 +324,7 @@ bool cShadowManager::Shutdown()
     if (!mStarted) return false;
     mStarted = 0;
     cIGZMessageTarget2 *const target = this;
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(target), nullptr);
+    mMessageIds.RemoveNotifications(target, nullptr);
     ReleaseResources();
     Drop(mRenderer);
     return true;
@@ -338,7 +340,7 @@ void cShadowManager::Update()
     DrainQueue();
 
     ScopedRef settings{nullptr};
-    if (auto *const framework = static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kSettingsId, kSettingsIid, &settings.mObject);
     // ORIGINAL-BUG: the settings service is used without a null test.
     auto *const properties = static_cast<cIGZPropertySetString *>(settings.mObject);
@@ -407,11 +409,11 @@ void cShadowManager::ResetResources()
 int32_t cShadowManager::AcquireShadow(cIGZUnknown *node, int32_t owner)
 {
     if (!mEnabled) return -1;
-    const char *const name = reinterpret_cast<const char *>(RawSlot<124>(node)); // receiver: the scene node (its name)
+    const char *const name = As<cIObject>(node)->GetName();
     if (!name) return -1;
 
     ShadowName key;
-    key.Sprintf(GameAddress<const char>(kKeyFormat), name, owner);
+    key.Sprintf(kKeyFormat, name, owner);
     const auto found = mIndexByName.find(key);
     if (found != mIndexByName.end()) {
         const int32_t index = found->second;
@@ -428,12 +430,12 @@ int32_t cShadowManager::AcquireShadow(cIGZUnknown *node, int32_t owner)
     entry.mOwner = owner;
     nGZSceneGraph::cITextureManager *const textures = TextureService();
     nGZLog::LogString textureName;
-    textureName.Sprintf(GameAddress<const char>(kTextureFormat), key.mString.c_str());
+    textureName.Sprintf(kTextureFormat, key.mString.c_str());
     if (textures->Has(textureName.mString.c_str())) return -1; // receiver: the texture service (cITextureManager)
 
     uint32_t resolution = mResolution;
     float bounds[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
-    ShadowBounds(bounds, 0xf, node, node);
+    ShadowBounds(bounds, kAllFaces, node, node);
     // The comparisons are written so that a NaN goes the original's way: it passes every test (the box is kept) and
     // leaves the resolution as it is; the larger extent takes the later operand when the two are unordered.
     const float dy = bounds[4] - bounds[1];
@@ -448,26 +450,21 @@ int32_t cShadowManager::AcquireShadow(cIGZUnknown *node, int32_t owner)
     if (mBaseResolution < resolution) resolution = mBaseResolution;
 
     if (!mRenderTargets) {
-        cIGZUnknown *image = nullptr;
-        Director()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
-        // receiver: the image (the director's class 0x2b96cc2b): made with its size, format and fill
-        RawSlot<9>(image, resolution, resolution, 0x18u, 8u, 0u, 1u, kShadowFill, 0u);
-        if (!RawSlot<6, uint8_t>(image)) { // receiver: the image (ready)
-            image->Release();               // receiver: the image (cIGZUnknown)
+        nGZSceneGraph::cIRenderTargetTexture *image = nullptr;
+        GZCOM()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
+        image->Create(int32_t(resolution), int32_t(resolution), 0x18, 8, 0, 1u, kShadowFill, 0u);
+        if (!image->IsCreated()) {
+            image->Release();
             return -1;
         }
-        // receiver: the texture service (cITextureManager)
         entry.mTexture = nGZSceneGraph::cTextureHandle(textures->Add(image, textureName.mString.c_str(), 5));
-        image->Release(); // receiver: the image (cIGZUnknown)
+        image->Release();
     } else {
-        uint32_t keys[2];
-        // receiver: the render-target manager (+0x50): a target of the size, its two keys
-        const int32_t *const made = reinterpret_cast<const int32_t *>(RawSlot<5>(mRenderer.p, keys, resolution, resolution, 0u));
-        entry.mScaleKeys[0] = made[0];
-        entry.mScaleKeys[1] = made[1];
+        const RttRegion made = mRenderer.p->Allocate(int32_t(resolution), int32_t(resolution), 0);
+        entry.mScaleKeys[0] = made.page;
+        entry.mScaleKeys[1] = made.region;
         if (entry.mScaleKeys[0] < 0) return -1;
-        // receiver: the render-target manager (+0x50): the target's texture id
-        entry.mTexture = nGZSceneGraph::cTextureHandle(RawSlot<7>(mRenderer.p, entry.mScaleKeys[0], entry.mScaleKeys[1]));
+        entry.mTexture = nGZSceneGraph::cTextureHandle(mRenderer.p->GetTextureId(entry.mScaleKeys[0], entry.mScaleKeys[1]));
     }
 
     int32_t index;
@@ -492,25 +489,24 @@ void cShadowManager::ReleaseShadow(int32_t index)
     if (entry.mQueued) Unqueue(index);
     entry.mTexture.Reset();
     ShadowName key;
-    key.Sprintf(GameAddress<const char>(kKeyFormat), entry.mName.mString.c_str(), entry.mOwner);
+    key.Sprintf(kKeyFormat, entry.mName.mString.c_str(), entry.mOwner);
     mIndexByName.erase(key);
     if (entry.mScaleKeys[0] >= 0) {
-        // receiver: the render-target manager (+0x50): the target let go
-        RawSlot<6>(mRenderer.p, entry.mScaleKeys[0], entry.mScaleKeys[1]);
+        mRenderer.p->Free(entry.mScaleKeys[0], entry.mScaleKeys[1]);
         entry.mScaleKeys[0] = -1;
         entry.mScaleKeys[1] = -1;
     }
     mFreeIndices.push_back(index);
 }
 
-uint8_t cShadowManager::MakeStaticShadow(const float *position, cIGZUnknown *node, uint32_t *outHandle)
+uint8_t cShadowManager::MakeStaticShadow(const float *position, cIGZUnknown *node, cIGZUnknown **outHandle)
 {
     using namespace nGZSceneGraph;
     cICompositionTreeNode *const tree = TreeNode(node);
-    cITransformNode *const holder4 = TransformNode(mRefC4.p);
-    cIViewerRefNode *const viewer = Viewer(mRefBC.p);
+    cITransformNode *const holder4 = TransformNode(mCasterHolder.p);
+    cIViewerRefNode *const viewer = Viewer(mCameraNode.p);
 
-    // The node is taken from its parent (kept counted, to be given it back) and put under mRefC4, unturned.
+    // The node is taken from its parent (kept counted, to be given it back) and put under mCasterHolder, unturned.
     cICompositionTreeNode *previous = nullptr;
     if (tree->GetParent()) { // receiver: cICompositionTreeNode
         previous = tree->GetParent(); // receiver: cICompositionTreeNode
@@ -518,19 +514,19 @@ uint8_t cShadowManager::MakeStaticShadow(const float *position, cIGZUnknown *nod
         // ORIGINAL-BUG: a parent gone between the two asks is used without a null test.
         previous->RemoveChild(tree); // receiver: the parent (cICompositionTreeNode)
     }
-    holder4->AddChild(tree);                  // receiver: mRefC4 (cITransformNode)
-    holder4->SetTransform(&kIdentityTransform); // receiver: mRefC4 (cITransformNode)
+    holder4->AddChild(tree);                  // receiver: mCasterHolder (cITransformNode)
+    holder4->SetTransform(&kIdentityTransform); // receiver: mCasterHolder (cITransformNode)
     ScopedRef settings{nullptr};
-    if (UseSnowForShadows(settings)) holder4->SetTranslation(kSnowLift); // receiver: mRefC4 (cITransformNode)
+    if (UseSnowForShadows(settings)) holder4->SetTranslation(kSnowLift); // receiver: mCasterHolder (cITransformNode)
     float direction[4];
     viewer->SetRotation(ShadowDirection(direction, position)); // receiver: cIViewerRefNode
 
     uint8_t made = 0;
     bool restore = true;
-    if (FitShadowCamera(mRefBC.p, mRefC4.p)) {
+    if (FitShadowCamera(mCameraNode.p, mCasterHolder.p)) {
         cILightRefNode *lightHolder = nullptr;
         // receiver: the director (cIGZCOM)
-        Director()->GetClassObject(kLightHolderClass, cILightRefNode::kIid, reinterpret_cast<void **>(&lightHolder));
+        GZCOM()->GetClassObject(kLightHolderClass, cILightRefNode::kIid, reinterpret_cast<void **>(&lightHolder));
         // The game's operator new (0x824632) is the library's, and it throws rather than return null, so the original's
         // null test of the memory is dead.
         uint8_t *const light = ConstructLight(::operator new(kLightSize));
@@ -538,15 +534,14 @@ uint8_t cShadowManager::MakeStaticShadow(const float *position, cIGZUnknown *nod
         // receiver: the light holder (cILightRefNode)
         lightHolder->SetLight(light ? reinterpret_cast<cILight *>(light + kLightFace) : nullptr);
 
-        cIGZUnknown *image = nullptr;
-        Director()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
-        // receiver: the image (the director's class 0x2b96cc2b): made with its size, format and fill
-        RawSlot<9>(image, mResolution, mResolution, 0x18u, 8u, 0u, 1u, kShadowFill, 1u);
-        if (!RawSlot<6, uint8_t>(image)) { // receiver: the image (ready)
+        cIRenderTargetTexture *image = nullptr;
+        GZCOM()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
+        image->Create(int32_t(mResolution), int32_t(mResolution), 0x18, 8, 0, 1u, kShadowFill, 1u);
+        if (!image->IsCreated()) {
             if (image) image->Release(); // receiver: the image (cIGZUnknown)
             if (light) VirtualBase(light, kLightVbptr)->Release(); // receiver: the light's cIGZUnknown virtual base
             if (lightHolder) lightHolder->Release(); // receiver: the light holder (cIGZUnknown)
-            // ORIGINAL-BUG: this way out skips the restore: the node stays under mRefC4 and its old parent loses it.
+            // ORIGINAL-BUG: this way out skips the restore: the node stays under mCasterHolder and its old parent loses it.
             restore = false;
         } else {
             {
@@ -558,9 +553,10 @@ uint8_t cShadowManager::MakeStaticShadow(const float *position, cIGZUnknown *nod
                 // unset (the stack's leftovers).
                 float matrix[16];
                 RenderStatic(texture.Get(), matrix);
-                RawSlot<14>(light, texture.mId); // receiver: the light (its texture)
-                RawSlot<13>(light, matrix, 0u);  // receiver: the light (its matrix)
-                *outHandle = Word(lightHolder);
+                auto *const projector = reinterpret_cast<cProjectiveTextureLight *>(light);
+                projector->SetTexture(texture.mId);
+                projector->SetTransform(matrix, false);
+                *outHandle = lightHolder;
                 lightHolder->AddRef(); // receiver: the light holder (cIGZUnknown)
                 made = 1;
             }
@@ -589,13 +585,11 @@ cShadowEntry *cShadowManager::Entry(int32_t index)
     return entry->mUsers > 0 ? entry : nullptr;
 }
 
-uint32_t cShadowManager::ShadowTexture(int32_t index)
+const char *cShadowManager::ShadowTexture(int32_t index)
 {
     const cShadowEntry *const entry = Entry(index);
-    if (!entry) return 0;
-    uint32_t result[2];
-    // receiver: the texture service (cITextureManager, slot 24 GetInfo: the name word of the id's info)
-    return *RawSlot<24, uint32_t *>(TextureService(), result, entry->mTexture.mId);
+    if (!entry) return nullptr;
+    return TextureService()->GetInfo(entry->mTexture.mId).name;
 }
 
 bool cShadowManager::GetShadowMatrix(int32_t index, float *out, uint32_t *stamp)
@@ -613,8 +607,8 @@ bool cShadowManager::GetShadowMatrix(int32_t index, float *out, uint32_t *stamp)
 void cShadowManager::GetShadowScale(int32_t index, float *offset, float *scale)
 {
     if (const cShadowEntry *const entry = Entry(index)) {
-        // receiver: the render-target manager (+0x50): the target's offset and scale
-        RawSlot<8>(mRenderer.p, entry->mScaleKeys[0], entry->mScaleKeys[1], offset, scale);
+        // The region's {u, v} corners in its page (min into offset, max into scale; the answer is not looked at).
+        mRenderer.p->GetUvRect(entry->mScaleKeys[0], entry->mScaleKeys[1], offset, scale);
         return;
     }
     offset[0] = 0.0f, offset[1] = 0.0f;
@@ -657,27 +651,27 @@ bool cShadowManager::DoMessage(void *data)
         handled = true;
     } else if (type == kLevelChanged) {
         const uint32_t level = static_cast<uint16_t>(standard->GetData1()); // receiver: cIGZMessage2Standard
-        void *const placement = Placement();
-        void *const lot = reinterpret_cast<void *>(RawSlot<39>(placement)); // receiver: the placement service (its lot)
-        ServiceBlockVector rects{};
-        RawSlot<76>(lot, level, &rects, 0u); // receiver: the lot (the level's rectangles, 16 bytes each)
-        const int32_t count = int32_t(Word(rects.mLast) - Word(rects.mFirst)) >> 4;
+        nTSWorld::cIWorldDB *const world = World();
+        auto *const partitions = As<ifaces::cIPartitionManager>(world->GetPartitions());
+        ServiceBlockVector tiles{};
+        partitions->GetTiles(level, &tiles, 0u); // kind 0: a level
+        const auto *const first = static_cast<const nTSWorld::WorldTile *>(tiles.mFirst);
+        const int32_t count = static_cast<const nTSWorld::WorldTile *>(tiles.mLast) - first;
         for (int32_t r = 0; r < count; ++r) {
-            Tile12 tile;
-            std::memcpy(&tile, static_cast<const uint8_t *>(rects.mFirst) + r * 16, sizeof(tile));
-            const int32_t objects = int32_t(RawSlot<65>(placement, &tile)); // receiver: the placement service
+            // The tile without its segment mask (the world's object slots read x, y and the level only).
+            nTSWorld::WorldTile tile{};
+            std::memcpy(&tile, &first[r], 3 * sizeof(int32_t));
+            const int32_t objects = world->CountObjects(&tile);
             for (int32_t i = 0; i < objects; ++i) {
-                const uint32_t object = RawSlot<67>(placement, i, &tile, 1u); // receiver: the placement service
-                uint8_t *ref = nullptr;
-                Lookup(object, reinterpret_cast<void **>(&ref));
-                if (ref) {
-                    if (void *const shadow = reinterpret_cast<void *>(RawSlot<129>(ref))) // receiver: the object's sim face
-                        RawSlot<13>(shadow);                                               // receiver: its shadow user
+                cIObject *model = nullptr;
+                Lookup(uint32_t(world->GetObjectAt(i, &tile, true)), reinterpret_cast<void **>(&model));
+                if (model) {
+                    if (cIShadow *const shadow = model->GetShadow()) shadow->Refresh();
                 }
-                if (ref) ReleaseThroughVirtualBase(ref);
+                if (model) ReleaseThroughVirtualBase(model);
             }
         }
-        rects.FreeBlock();
+        tiles.FreeBlock();
         handled = true;
     } else if (type == kSegmentChanged) {
         mChangedSegments.insert(int32_t(standard->GetData1())); // receiver: cIGZMessage2Standard
@@ -690,10 +684,9 @@ bool cShadowManager::DoMessage(void *data)
 
 void cShadowManager::CreateResources()
 {
-    cIGZUnknown *image = nullptr;
-    Director()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
-    // receiver: the image (the director's class 0x2b96cc2b): made with its size, format and fill
-    RawSlot<9>(image, mBaseResolution, mBaseResolution, 0x18u, 8u, 0u, 1u, kPass1Fill, 1u);
+    nGZSceneGraph::cIRenderTargetTexture *image = nullptr;
+    GZCOM()->GetClassObject(kImageClass, kImageIid, reinterpret_cast<void **>(&image)); // receiver: the director
+    image->Create(int32_t(mBaseResolution), int32_t(mBaseResolution), 0x18, 8, 0, 1u, kPass1Fill, 1u);
     // receiver: the texture service (cITextureManager)
     mPass1 = nGZSceneGraph::cTextureHandle(TextureService()->Add(image, "staticShadowPass1", 5));
     Assign(mBrush, new (std::nothrow) cBlurBrush);
@@ -701,24 +694,25 @@ void cShadowManager::CreateResources()
     mBrush.p->SetTexture(mPass1.mId);        // receiver: cBlurBrush
     mBrush.p->SetScale(1.0f, 1.0f);          // receiver: cBlurBrush
 
-    cIGZCOM *director = Director();
-    Drop(mRefBC);
-    director->GetClassObject(kClassBC, kIidBC, reinterpret_cast<void **>(&mRefBC.p)); // receiver: the director
-    RawSlot<124>(mRefBC.p, 1u); // receiver: the director's class 0xdca76dbb
-    const uint32_t setup[7] = {3, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0};
-    RawSlot<91>(mRefBC.p, setup);                                                        // receiver: class 0xdca76dbb
-    RawSlot<136>(mRefBC.p, 0.0f, -2.0f, 2.0f, -2.0f, 2.0f, -6.0f, 1.0f);                 // receiver: class 0xdca76dbb
-    RawSlot<66>(mRefBC.p, 1u);                                                           // receiver: class 0xdca76dbb
-    RawSlot<97>(mRefBC.p, 1u);                                                           // receiver: class 0xdca76dbb
+    cIGZCOM *director = GZCOM();
+    Drop(mCameraNode);
+    director->GetClassObject(kClassBC, kIidBC, reinterpret_cast<void **>(&mCameraNode.p)); // receiver: the director
+    nGZSceneGraph::cIViewerRefNode *const viewer = Viewer(mCameraNode.p); // the director's class 0xdca76dbb
+    viewer->ResizeEntries(1);
+    const nGZSceneGraph::cViewerClearInfo clear = {3, {0.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0}; // colour, depth and stencil
+    viewer->SetClearInfo(&clear);
+    viewer->SetOrtho(0, -2.0f, 2.0f, -2.0f, 2.0f, -6.0f, 1.0f);
+    viewer->SetBoundFlag(true);
+    viewer->SetRenderType(1);
 
-    director = Director();
-    Drop(mRefC0);
-    director->GetClassObject(kClassC0, kIidC0, reinterpret_cast<void **>(&mRefC0.p)); // receiver: the director
-    RawSlot<45>(mRefC0.p, mRefBC.p); // receiver: the director's class 0x25232b11
-    director = Director();
-    Drop(mRefC4);
-    director->GetClassObject(kClassC4, kIidC4, reinterpret_cast<void **>(&mRefC4.p)); // receiver: the director
-    RawSlot<45>(mRefC0.p, mRefC4.p); // receiver: the director's class 0x25232b11
+    director = GZCOM();
+    Drop(mSceneRoot);
+    director->GetClassObject(kClassSceneRoot, kIidSceneRoot, reinterpret_cast<void **>(&mSceneRoot.p)); // receiver: the director
+    TreeNode(mSceneRoot.p)->AddChild(TreeNode(mCameraNode.p)); // the director's class 0x25232b11
+    director = GZCOM();
+    Drop(mCasterHolder);
+    director->GetClassObject(kClassC4, kIidC4, reinterpret_cast<void **>(&mCasterHolder.p)); // receiver: the director
+    TreeNode(mSceneRoot.p)->AddChild(TreeNode(mCasterHolder.p));
 
     if (mShadows.empty()) {
         mShadows.resize(kInitialShadows);
@@ -732,8 +726,8 @@ void cShadowManager::CreateResources()
 
 void cShadowManager::ReleaseResources()
 {
-    Drop(mRefBC);
-    Drop(mRefC0);
+    Drop(mCameraNode);
+    Drop(mSceneRoot);
     mPass1.Reset();
     Drop(mBrush);
 }
@@ -778,10 +772,11 @@ void cShadowManager::DrainQueue()
 
 void cShadowManager::TrackCamera()
 {
-    void *const camera = reinterpret_cast<void *>(RawSlot<49>(CameraOwner())); // receiver: 0x20defb's object (its camera)
+    // The light's direction (the lighting manager's negated one, turned back), followed when it moves.
+    auto *const lighting = As<ifaces::cILightingManager>(SgSystem()->GetLightingManager());
     float buffer[4];
-    const float *const position = reinterpret_cast<const float *>(RawSlot<30>(camera, buffer)); // receiver: the camera
-    const float negated[3] = {-position[0], -position[1], -position[2]};
+    const float *const away = static_cast<const float *>(lighting->NegatedDirection(buffer));
+    const float negated[3] = {-away[0], -away[1], -away[2]};
     const float dx = negated[0] - mCamera[0];
     const float dy = negated[1] - mCamera[1];
     const float dz = negated[2] - mCamera[2];
@@ -797,46 +792,47 @@ void cShadowManager::TrackCamera()
 
 void cShadowManager::SegmentChanged(int32_t id)
 {
-    void *const partitions = Partitions();
-    const int32_t count = int32_t(RawSlot<55>(partitions)); // receiver: 0x20de97's service (the segment count)
+    ifaces::cIPartitionManager *const partitions = Partitions();
+    const int32_t count = int32_t(partitions->SegmentCount());
     for (int32_t i = 0; i < count; ++i) {
         uint32_t segment[6];
-        RawSlot<56>(partitions, segment, i); // receiver: 0x20de97's service (segment i)
+        partitions->GetSegment(segment, uint32_t(i));
         if (int32_t(segment[2]) == id || int32_t(segment[5]) == id) Invalidate(segment);
     }
 }
 
 void cShadowManager::Invalidate(const uint32_t *segment)
 {
-    void *const placement = Placement();
+    nTSWorld::cIWorldDB *const world = World();
     const float *const rect = reinterpret_cast<const float *>(segment);
-    Tile12 tiles[2];
+    // The two tiles either side of the segment, without their quadrants (the world's object slots read x, y and the
+    // level only).
+    nTSWorld::WorldTile tiles[2] = {};
     worldmath::TileQuadrant quadrant;
-    std::memcpy(&tiles[0], worldrect::SegmentToQuadrants(&quadrant, rect), sizeof(Tile12));
-    std::memcpy(&tiles[1], worldrect::ReversedSegmentToQuadrants(&quadrant, rect), sizeof(Tile12));
-    for (Tile12 &tile : tiles) {
-        if (!RawSlot<71, uint8_t>(placement, &tile)) continue; // receiver: the placement service (the tile is valid)
-        const int32_t objects = int32_t(RawSlot<65>(placement, &tile)); // receiver: the placement service
+    std::memcpy(&tiles[0], worldrect::SegmentToQuadrants(&quadrant, rect), 3 * sizeof(int32_t));
+    std::memcpy(&tiles[1], worldrect::ReversedSegmentToQuadrants(&quadrant, rect), 3 * sizeof(int32_t));
+    for (const nTSWorld::WorldTile &tile : tiles) {
+        if (!world->IsInside(&tile)) continue;
+        const int32_t objects = world->CountObjects(&tile);
         for (int32_t i = 0; i < objects; ++i) {
-            const uint32_t object = RawSlot<67>(placement, i, &tile, 1u); // receiver: the placement service
-            uint8_t *ref = nullptr;
-            Lookup(object, reinterpret_cast<void **>(&ref));
-            if (ref) {
-                if (void *const shadow = reinterpret_cast<void *>(RawSlot<129>(ref))) // receiver: the object's sim face
-                    RawSlot<15>(shadow);                                               // receiver: its shadow user
+            cIObject *model = nullptr;
+            Lookup(uint32_t(world->GetObjectAt(i, &tile, true)), reinterpret_cast<void **>(&model));
+            if (model) {
+                if (cIShadow *const shadow = model->GetShadow()) shadow->ApplyMaterials();
             }
-            if (ref) ReleaseThroughVirtualBase(ref);
+            if (model) ReleaseThroughVirtualBase(model);
         }
     }
 }
 
 uint8_t cShadowManager::Lookup(uint32_t object, void **out)
 {
-    void *const app = reinterpret_cast<void *>(RawSlot<26>(GetCachedSingleton())); // receiver: the cached singleton
-    if (!app) return 0;
-    void *const found = reinterpret_cast<void *>(RawSlot<29>(app, object)); // receiver: the singleton's object table
+    ifaces::GscObjectTable *const table = TSGlobals()->GetObjectTable();
+    if (!table) return 0;
+    auto *const found = As<ifaces::cTSObject>(table->FindObject(int32_t(object)));
     if (!found) return 0;
-    return RawSlot<12, uint8_t>(found, 0xfa1c39f7u, 0xfa1c39edu, out); // receiver: the found object (its face)
+    // The object's model face (cIObject, through the scene-node kind 0xfa1c39f7), counted.
+    return found->QueryModelInterface(0xfa1c39f7u, cIObject::kIid, out);
 }
 
 // ---- drawing (lane 261109a) ---------------------------------------------------------------------------------------------
@@ -845,8 +841,8 @@ void __cdecl ShadowBounds(float *box, int32_t mask, cIGZUnknown *reference, cIGZ
 {
     using namespace nGZSceneGraph;
     auto *const shapes = reinterpret_cast<cIShapeRefNode *>(node);
-    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, AnyShapeSlot52 97)
-    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->AnyShapeSlot52()) {
+    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, HasShapeParts 97)
+    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->HasShapeParts()) {
         const cBoundBox own = shapes->GetBoundBox(); // receiver: cIShapeRefNode
         nGZCompGeom::ConvexBox placed;
         std::memcpy(&placed, &own, sizeof(placed));
@@ -903,9 +899,11 @@ void *__cdecl FindRootBone(cIGZUnknown *node)
 {
     void *bone;
     if (void *const face = AnimatedFace(node)) {
-        bone = reinterpret_cast<void *>(RawSlot<52>(face, kRootBoneA)); // receiver: the animated face (a bone by id)
+        // The animated face is the node's choreography queue: its IK targets' nodes by id.
+        auto *const queue = static_cast<nGZSceneDBAnim::cIChoreoQueue *>(face);
+        bone = queue->IKTargetNode(static_cast<int32_t>(kRootBoneA));
         if (bone) return bone;
-        bone = reinterpret_cast<void *>(RawSlot<52>(face, kRootBoneB)); // receiver: the animated face (a bone by id)
+        bone = queue->IKTargetNode(static_cast<int32_t>(kRootBoneB));
     } else {
         bone = NamedNode(kRootNames[0], node);
         if (bone) return bone;
@@ -919,24 +917,20 @@ void *__cdecl FindRootBone(cIGZUnknown *node)
 void __cdecl cShadowManager::PrepareNode(cIGZUnknown *node)
 {
     using namespace nGZSceneGraph;
-    for (const char *const subset : kShadowSubsets) BindSubsetMaterial(node, kShadowOff, subset);
+    for (const char *const subset : kShadowSubsets) nGZSceneGraph::BindSubsetMaterial(TreeNode(node), kShadowOff, subset);
 
     // Every shape node under it (mask bit 0xf, interface cIShapeRefNode).
-    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter{GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable),
-                                                         0xf, cIShapeRefNode::kIid};
+    nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter filter(0xf, cIShapeRefNode::kIid);
     {
         NodeRange range;
-        TreeNode(node)->MakeIterator44(&range, 0, Word(&filter)); // receiver: cICompositionTreeNode
-        ServiceBlockVector lods{};
+        TreeNode(node)->MakeIterator44(&range, 0, &filter); // receiver: cICompositionTreeNode
+        ShapeLodVector lods; // freed through the allocator service at the end of the block
         while (!range.AtEnd()) {
             auto *const holder = reinterpret_cast<cIShapeRefNode *>(range.mCursor->Get()); // receiver: cISceneNodeIterator
             const cShapeRange shapes = holder->GetShapes(); // receiver: cIShapeRefNode
             for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
-                (*shape)->GetPartLods(Word(&lods)); // receiver: cIShape
-                const auto lodCount = [&lods] {
-                    return uint32_t(int32_t(static_cast<uint8_t *>(lods.mLast) - static_cast<uint8_t *>(lods.mFirst)) >> 2);
-                };
-                for (uint32_t lod = 0; lod < lodCount(); ++lod) {
+                (*shape)->GetPartLods(&lods); // receiver: cIShape
+                for (uint32_t lod = 0; lod < lods.size(); ++lod) {
                     // receiver: cIShape
                     auto *const part = reinterpret_cast<cIObjectGraphNode *>((*shape)->PartObjectAtLod2(lod));
                     if (!part) continue;
@@ -979,20 +973,18 @@ void __cdecl cShadowManager::PrepareNode(cIGZUnknown *node)
             }
             range.mCursor->Next(); // receiver: cISceneNodeIterator
         }
-        lods.FreeBlock();
     }
-    filter.Destruct();
 }
 
 void cShadowManager::RenderStatic(cIGZUnknown *texture, float *out)
 {
-    if (!texture || !RawSlot<6, uint8_t>(texture)) return; // receiver: the texture (ready)
-    nGZSceneGraph::cIViewerRefNode *const viewer = Viewer(mRefBC.p);
-    viewer->Slot94(mPass1.mId); // receiver: cIViewerRefNode (the pass-1 texture)
+    if (!texture || !static_cast<nGZSceneGraph::cITexture *>(texture)->IsCreated()) return;
+    nGZSceneGraph::cIViewerRefNode *const viewer = Viewer(mCameraNode.p);
+    viewer->SetTexture(mPass1.mId); // receiver: cIViewerRefNode (the pass-1 texture)
     viewer->Render();           // receiver: cIViewerRefNode
     nGZGraphic4::cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
     device->BeginScene(); // receiver: cIDeviceDX
-    DrawBrushToTexture(mBrush.p, texture);
+    DrawBlurToTexture(mBrush.p, texture); // 0x3ca190 (ours, sg/cBlurredRenderTarget.h)
     device->GetStateConst()->Reset(8); // receiver: cIDeviceDX, then its state (cIDeviceState)
     device->EndScene();                // receiver: cIDeviceDX
     LightViewProjection(viewer, out);
@@ -1001,12 +993,12 @@ void cShadowManager::RenderStatic(cIGZUnknown *texture, float *out)
 void cShadowManager::RenderTarget(int32_t key0, int32_t key1, float *out)
 {
     if (key0 < 0) return;
-    nGZSceneGraph::cIViewerRefNode *const viewer = Viewer(mRefBC.p);
-    viewer->Slot94(mPass1.mId); // receiver: cIViewerRefNode (the pass-1 texture)
+    nGZSceneGraph::cIViewerRefNode *const viewer = Viewer(mCameraNode.p);
+    viewer->SetTexture(mPass1.mId); // receiver: cIViewerRefNode (the pass-1 texture)
     viewer->Render();           // receiver: cIViewerRefNode
     nGZGraphic4::cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
     device->BeginScene(); // receiver: cIDeviceDX
-    DrawBrushToTarget(mBrush.p, mRenderer.p, key0, key1);
+    DrawBlurToTarget(mBrush.p, mRenderer.p, key0, key1); // 0x3ca030 (ours, sg/cBlurredRenderTarget.h)
     device->GetStateConst()->Reset(8); // receiver: cIDeviceDX, then its state (cIDeviceState)
     device->EndScene();                // receiver: cIDeviceDX
     LightViewProjection(viewer, out);
@@ -1015,26 +1007,26 @@ void cShadowManager::RenderTarget(int32_t key0, int32_t key1, float *out)
 void cShadowManager::DrawShadow(int32_t index)
 {
     using namespace nGZSceneGraph;
-    if (!mRefC0.p || !mRefBC.p || index < 0 || uint32_t(index) >= mShadows.size()) return;
+    if (!mSceneRoot.p || !mCameraNode.p || index < 0 || uint32_t(index) >= mShadows.size()) return;
     cShadowEntry &entry = mShadows[uint32_t(index)];
     if (entry.mUsers <= 0) return;
 
     cICompositionTreeNode *node = nullptr;
-    // receiver: 0x20defb's object (the node of that name)
-    RawSlot<23>(CameraOwner(), entry.mName.mString.c_str(), 0u, 0u, kNamedNodeIid, &node, 0u);
+    SgSystem()->FindModel(const_cast<char *>(entry.mName.mString.c_str()), nullptr, nullptr, kNamedNodeIid,
+                          reinterpret_cast<void **>(&node), 0u);
     if (!node) return;
 
     PrepareNode(reinterpret_cast<cIGZUnknown *>(node));
-    cITransformNode *const holder4 = TransformNode(mRefC4.p);
-    holder4->AddChild(node);                    // receiver: mRefC4 (cITransformNode)
-    holder4->SetTransform(&kIdentityTransform); // receiver: mRefC4 (cITransformNode)
+    cITransformNode *const holder4 = TransformNode(mCasterHolder.p);
+    holder4->AddChild(node);                    // receiver: mCasterHolder (cITransformNode)
+    holder4->SetTransform(&kIdentityTransform); // receiver: mCasterHolder (cITransformNode)
     ScopedRef settings{nullptr};
-    if (UseSnowForShadows(settings)) holder4->SetTranslation(kSnowLift); // receiver: mRefC4 (cITransformNode)
+    if (UseSnowForShadows(settings)) holder4->SetTranslation(kSnowLift); // receiver: mCasterHolder (cITransformNode)
     float facing[4];
-    holder4->SetRotation(simgeom::NotchQuaternion(facing, int32_t(uint16_t(FacingPointerToNotch(&entry.mOwner))))); // receiver: mRefC4
-    Viewer(mRefBC.p)->SetRotation(mLightDirection); // receiver: cIViewerRefNode
+    holder4->SetRotation(simgeom::NotchQuaternion(facing, int32_t(uint16_t(FacingPointerToNotch(&entry.mOwner))))); // receiver: mCasterHolder
+    Viewer(mCameraNode.p)->SetRotation(mLightDirection); // receiver: cIViewerRefNode
 
-    if (FitShadowCamera(mRefBC.p, mRefC4.p)) {
+    if (FitShadowCamera(mCameraNode.p, mCasterHolder.p)) {
         if (entry.mScaleKeys[0] >= 0) RenderTarget(entry.mScaleKeys[0], entry.mScaleKeys[1], entry.mMatrix);
         else RenderStatic(entry.mTexture.Get(), entry.mMatrix);
         if (void *const bone = FindRootBone(reinterpret_cast<cIGZUnknown *>(node))) {

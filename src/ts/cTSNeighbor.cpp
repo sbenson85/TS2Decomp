@@ -1,7 +1,7 @@
 #include "ts/cTSNeighbor.h"
+#include "ts/cITSDataTables.h"
 
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/NbrAppSingleton.h"
@@ -17,7 +17,6 @@
 #include "ifaces/NbrPerson.h"
 #include "ifaces/NbrPersistService.h"
 #include "ifaces/NbrPersonData.h"
-#include "ifaces/NbrPersonDataCache.h"
 #include "ifaces/NbrRecord.h"
 #include "ifaces/NbrRelTable.h"
 #include "ifaces/NbrScoreObject.h"
@@ -31,11 +30,18 @@
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
 #include "simantics/TokenExpander.h"
+#include "ts/NeighborQueries.h"
+#include "ts/cTSLearnedBehavior.h"
 #include "ts/cTSRelationshipTable.h"
 #include "ts/cTSString.h"
 
 #include <cstring>
 #include <new>
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cITSCatalogResource.h"
+#include "ifaces/TokenLanguage.h"
+#include "ifaces/TokenLanguageService.h"
 
 namespace {
 constexpr uint32_t kUnknownInterface = 1;
@@ -90,8 +96,6 @@ struct Held {
     ~Held() noexcept(false) { if (object) As<cIGZUnknown>(object)->Release(); }
 };
 
-void ReleaseObject(void *object) { As<cIGZUnknown>(object)->Release(); }
-
 // A counted pointer field replaced by another object: counts the new one, stores it, releases the old one. The old
 // value is read when it is stored, so it sees what a lookup in between did.
 void AssignCounted(void *&field, void *object)
@@ -100,7 +104,7 @@ void AssignCounted(void *&field, void *object)
     if (object == old) return;
     if (object) As<cIGZUnknown>(object)->AddRef();
     field = object;
-    if (old) ReleaseObject(old);
+    if (old) As<cIGZUnknown>(old)->Release();
 }
 
 // A counted pointer field that is emptied before its object is released.
@@ -108,30 +112,13 @@ void ClearCounted(void *&field)
 {
     void *old = field;
     field = nullptr;
-    ReleaseObject(old);
-}
-
-// The person data object for a data id (0x54aad0, an uncounted pointer).
-void *LookupPersonData(uint32_t dataId)
-{
-    auto *app = As<ifaces::NbrAppSingleton>(GetCachedSingleton());
-    auto *cache = app->GetPersonDataCache();
-    return cache->GetPersonData(dataId);
+    As<cIGZUnknown>(old)->Release();
 }
 
 ifaces::NbrPersistService *PersistService()
 {
-    return As<ifaces::NbrPersistService>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::NbrPersistService>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-
-// The temporary the relationship query (0x55cce0) works with: a cRZUnknown-based holder (vtable 0xdd4b60, built by
-// 0x55c6d0, undone by 0x55c730) of a counted pointer at +8.
-struct RelationshipHolder {
-    const void *mVTable;
-    uint32_t mRefCount;
-    void *mTarget;
-};
-static_assert(sizeof(RelationshipHolder) == 12);
 } // namespace
 
 // ---- the persist face ----
@@ -182,8 +169,8 @@ uint32_t cTSNeighbor::GetRefCount() { return mRefCount; }
 // ---- construction ----
 
 cTSNeighbor::cTSNeighbor()
-    : mRefCount(0), mId(0), mPersonDataId(0), mPersonData(nullptr), mRelationships(nullptr), mRecord(nullptr), mFlag20(1),
-      mModified(1), mField24(0), mLayoutVersion(kLayoutVersion), mKey{0, 0, 0, 0}, mExtra20C(0), mExtra210(0)
+    : mRefCount(0), mId(0), mPersonDataId(0), mPersonData(nullptr), mRelationships(nullptr), mRecord(nullptr), mRelatedCountStale(1),
+      mModified(1), mRelatedCount(0), mLayoutVersion(kLayoutVersion), mKey{0, 0, 0, 0}, mExtra20C(0), mExtra210(0)
 {
     // The table in the standalone shape (lane DZ): our constructor, our vtables.
     cTSRelationshipTable *table = new cTSRelationshipTable;
@@ -197,9 +184,9 @@ cTSNeighbor::~cTSNeighbor()
 {
     cTSNeighbor::Detach();
     // The members' own destructors; the fields are empty unless a release above filled one again.
-    if (mRecord) ReleaseObject(mRecord);
-    if (mRelationships) ReleaseObject(mRelationships);
-    if (mPersonData) ReleaseObject(mPersonData);
+    if (mRecord) As<cIGZUnknown>(mRecord)->Release();
+    if (mRelationships) As<cIGZUnknown>(mRelationships)->Release();
+    if (mPersonData) As<cIGZUnknown>(mPersonData)->Release();
 }
 
 void cTSNeighbor::Detach()
@@ -304,7 +291,7 @@ bool cTSNeighbor::Read(ifaces::cIGZIStream *stream)
     }
     in->GetUint16(&mId);
     in->GetSint32(&mPersonDataId);
-    AssignCounted(mPersonData, LookupPersonData(mPersonDataId));
+    AssignCounted(mPersonData, PersonDataOf(mPersonDataId));
     As<ifaces::NbrRelTable>(mRelationships)->ReadForPerson(stream, uint32_t(int32_t(mId)));
     if (version >= 0x70) {
         uint8_t discarded = 0;
@@ -330,24 +317,24 @@ uint8_t cTSNeighbor::Attach(int16_t id, void *personData)
 
 void *cTSNeighbor::GetPersonData()
 {
-    if (mPersonData == nullptr && mPersonDataId != 0) AssignCounted(mPersonData, LookupPersonData(mPersonDataId));
+    if (mPersonData == nullptr && mPersonDataId != 0) AssignCounted(mPersonData, PersonDataOf(mPersonDataId));
     return mPersonData;
 }
 
-void *cTSNeighbor::GetRecord(uint8_t create)
+cITSDataTables *cTSNeighbor::GetRecord(uint8_t create)
 {
     if (mRecord == nullptr && create && mId != 0 && mKey[1] != 0) {
         const uint32_t key[4] = {kRecordClassId, mKey[1], uint32_t(int32_t(mId)), kNeighborClassId};
         auto *persist = PersistService();
         if (mRecord) ClearCounted(mRecord);
         if (!persist->GetResource(key, kRecordInterface, &mRecord, 0, 0)) {
-            auto *framework = As<ifaces::NbrFramework>(GetDirectorFrameworkObject());
+            cIGZCOM *framework = GZCOM();
             if (mRecord) ClearCounted(mRecord);
             framework->GetClassObject(kRecordClassId, kRecordInterface, &mRecord);
             As<ifaces::NbrRecord>(mRecord)->Initialize(0);
         }
     }
-    return mRecord;
+    return static_cast<cITSDataTables *>(mRecord);
 }
 
 uint16_t cTSNeighbor::GetId() { return uint16_t(mId); }
@@ -357,15 +344,15 @@ void cTSNeighbor::SetPersonData(void *personData) { AssignCounted(mPersonData, p
 
 void *cTSNeighbor::GetRelationshipTable() { return mRelationships; }
 
-void cTSNeighbor::SetRecord(void *record) { AssignCounted(mRecord, record); }
+void cTSNeighbor::SetRecord(cITSDataTables *record) { AssignCounted(mRecord, record); }
 
 uint32_t cTSNeighbor::GetPersonDataId() { return mPersonDataId; }
 
-uint8_t cTSNeighbor::GetFlag20() { return mFlag20; }
-void cTSNeighbor::SetFlag20(uint8_t value) { mFlag20 = value; }
+uint8_t cTSNeighbor::GetFlag20() { return mRelatedCountStale; }
+void cTSNeighbor::SetFlag20(uint8_t value) { mRelatedCountStale = value; }
 
-uint32_t cTSNeighbor::GetRelatedCount() { return mField24; }
-void cTSNeighbor::SetRelatedCount(uint32_t count) { mField24 = count; }
+uint32_t cTSNeighbor::GetRelatedCount() { return mRelatedCount; }
+void cTSNeighbor::SetRelatedCount(uint32_t count) { mRelatedCount = count; }
 
 uint32_t cTSNeighbor::GetLayoutVersion() { return mLayoutVersion; }
 
@@ -384,7 +371,7 @@ uint16_t cTSNeighbor::GetScore(uint16_t a, uint16_t b)
     if (holder.object) {
         void *old = holder.object;
         holder.object = nullptr;
-        ReleaseObject(old);
+        As<cIGZUnknown>(old)->Release();
     }
     uint16_t result = 0;
     if (persist->GetResource(key, kScoreInterface, &holder.object, 0, 0))
@@ -539,26 +526,27 @@ void cTSNeighbor::SetExtraWord(int32_t which, uint32_t value)
 
 uint8_t cTSNeighbor::BuildDisplayName(void *sink)
 {
+    cIGZString *out = As<cIGZString>(sink);
     constexpr uint32_t kNameTable = 0x336;        // the string table the name format comes from
     constexpr uint32_t kNameGroup = 0x7f96c284;   // its group
     constexpr uint32_t kNameEntryAttribute = 0xe6; // the attribute that picks the entry
     void *person = GetPersonData();
     if (!person) {
-        VirtualCall<void(__thiscall *)(void *, uint32_t, int32_t), 26>(sink, 0, -1);
+        out->Erase(0, uint32_t(-1));
         return 0;
     }
     cRZString first, last, name;
     first.Construct();
     last.Construct();
     name.Construct();
-    VirtualCall<void(__thiscall *)(void *, void *), 49>(person, &first);
-    void *details = VirtualCall<void *(__thiscall *)(void *), 54>(person);
-    VirtualCall<void(__thiscall *)(void *, void *), 7>(details, &last);
+    auto *selector = As<ifaces::cITSObjectSelector>(person);
+    selector->CopyCatalogName(&first);
+    selector->GetCatalogResource()->CopyDescription(&last); // (the catalog description holds a person's last name)
     void *languages = tokens::GetSecondLanguageService();
-    void *formatter = nullptr;
-    if (languages) formatter = VirtualCall<void *(__thiscall *)(void *, uint32_t), 38>(languages, 0);
+    ifaces::TokenLanguage *formatter =
+        languages ? As<ifaces::TokenLanguageService>(languages)->GetLanguage(0) : nullptr;
     if (formatter) {
-        VirtualCall<void(__thiscall *)(void *, void *, void *, void *), 28>(formatter, &first, &last, &name);
+        formatter->FormatFullName(&first, &last, &name);
     } else if (last.mString.empty() || first.mString.empty()) {
         const std::string &only = last.mString.empty() ? first.mString : last.mString;
         name.mString.assign(only.data(), only.size());
@@ -569,9 +557,9 @@ uint8_t cTSNeighbor::BuildDisplayName(void *sink)
         name.mString.assign(joined.data(), joined.size());
     }
     if (!name.mString.empty()) {
-        void *cache = OriginalFunction<void *(__cdecl *)(void *), 0x54ac40>()(this);
+        ifaces::cITSPerson *cache = PersonOfNeighbor(this);
         uint16_t entry;
-        if (cache) entry = VirtualCall<uint16_t(__thiscall *)(void *, uint32_t, uint32_t), 10>(cache, kNameEntryAttribute, 1);
+        if (cache) entry = cache->GetPersonData(kNameEntryAttribute, 1);
         else entry = GetAttribute(kNameEntryAttribute);
         if (entry) {
             cTSString format;
@@ -583,25 +571,19 @@ uint8_t cTSNeighbor::BuildDisplayName(void *sink)
                 cRZString formatted;
                 formatted.Construct();
                 formatted.Sprintf(text.ToChar(), name.ToChar());
-                name.Assign(*formatted.AsInterface());
+                name = *formatted.AsInterface();
             }
         }
     }
-    VirtualCall<void(__thiscall *)(void *, void *), 16>(sink, &name);
+    *out = name;
     return !name.mString.empty();
 }
 
-void cTSNeighbor::RunRelationshipQuery(uint32_t a, uint32_t b, uint32_t c)
+void cTSNeighbor::RunRelationshipQuery(ServiceRefVector *out, uint32_t kinds, int32_t minimumScore)
 {
-    using HolderFn = void *(__thiscall *)(RelationshipHolder *);
-    using QueryFn = void *(__thiscall *)(RelationshipHolder *, uint32_t, uint32_t, uint32_t);
-    struct Guard {
-        RelationshipHolder holder;
-        ~Guard() { OriginalFunction<HolderFn, 0x55c730>()(&holder); }
-    } guard;
-    OriginalFunction<HolderFn, 0x55c6d0>()(&guard.holder);
-    AssignCounted(guard.holder.mTarget, this);
-    OriginalFunction<QueryFn, 0x55cce0>()(&guard.holder, a, b, c);
+    cTSLearnedBehaviors behaviors;
+    behaviors.SetTarget(static_cast<cITSNeighbor *>(this));
+    behaviors.Collect(out, kinds, minimumScore);
 }
 
 // ---- the relationship level ----
@@ -678,7 +660,7 @@ int32_t cTSNeighbor::GetRelationshipLevel(void *otherObject, int32_t kind)
     const uint16_t attrSelf = self->GetAttribute(0xba);
     if (attrSelf != attrOther) return 0;
 
-    auto *people = As<ifaces::NbrAppSingleton>(GetCachedSingleton())->GetPeople();
+    auto *people = As<ifaces::NbrAppSingleton>(TSGlobals())->GetPeople();
     const uint32_t selfData = self->GetPersonDataId();
     auto *selfPerson = people->FindPerson(selfData);
     const uint32_t otherData = other->GetPersonDataId();
@@ -718,7 +700,7 @@ int32_t cTSNeighbor::GetRelationshipLevel(void *otherObject, int32_t kind)
 // The first item of the given type, with at least two values, whose first value is `key`.
 template <uint32_t TypeId> static uint8_t FindValueRatio(cTSNeighbor *neighbor, uint16_t key, float *out)
 {
-    void *app = GetCachedSingleton();
+    cITSGlobals *app = TSGlobals();
     if (!app) return 0;
     auto *holder = As<ifaces::NbrAppSingleton>(app)->GetListHolder();
     if (!holder) return 0;

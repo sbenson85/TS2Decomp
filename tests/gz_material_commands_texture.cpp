@@ -1,5 +1,6 @@
 // Differential tests for the material script's texture command (src/gz/MaterialCommands.cpp). The world:
 // tests/gz_material_commands.h, plus the texture manager, its textures and the texture generators here.
+#include "vt_pairs.h"
 #include "gz_material_commands.h"
 
 #include "rz/cRZString.h"
@@ -68,7 +69,8 @@ uint32_t __fastcall ManagerAdd(void *self, void *, uint32_t image, const char *n
 // The filter states: the bytes the original sets (not the pad bytes).
 void ExtraFilterState(const uint8_t *state)
 {
-    ExtraBytes(state, 5);
+    ExtraWord(vtpair::ToGame(vtpair::WordAt(state))); // the state's table: ours or the game's
+    ExtraBytes(state + 4, 1);
     if (state[4] == 0x1e)
         ExtraBytes(state + 6, 8);
     else
@@ -279,7 +281,7 @@ DIFF_TEST(TextureCommand_Execute, 0xad6f30)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cTextureCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cTextureCommand *>(w.cmd)->sg::cTextureCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -288,7 +290,8 @@ DIFF_TEST(TextureCommand_GetName, 0xad99a0)
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(0xad99a0);
     uint8_t object[0x10] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<sg::cTextureCommand *>(object)->GetName();
+    const char *b = reinterpret_cast<sg::cTextureCommand *>(object)->sg::cTextureCommand::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, "texture") != 0) ctx.Fail("GetName: %p '%s' vs %p '%s'", a, a, b, b);
+    // Our vtable now (lane 261129i): the text is compared, not the address (nothing reads the address).
+    if (std::strcmp(a, "texture") != 0 || std::strcmp(b, "texture") != 0) ctx.Fail("GetName: %p '%s' vs %p '%s'", a, a, b, b);
 }

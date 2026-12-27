@@ -13,6 +13,8 @@ const HookSpec kHooks[] = {
     {"GetAllocatorService", 0x1be693, 32, 0x861ff080, reinterpret_cast<void *>(&GetAllocatorService)},
     {"FreeThroughAllocatorService", 0x197100, 32, 0x5c93ffe2, reinterpret_cast<void *>(&FreeThroughAllocatorService)},
     {"FUN_a01d0903", 0x1d0903, 32, 0x1bb8f55f, MemberAddress(&GZServiceAllocatorBase::Deallocate)},
+    {"GZServiceAllocator_AllocateWords", 0x1d4b10, 32, 0xb8881eec, reinterpret_cast<void *>(&GZServiceAllocatorBase::AllocateWords)},
+    {"GZServiceAllocator_AllocateShorts", 0x194be0, 32, 0xb8881eec, reinterpret_cast<void *>(&GZServiceAllocatorBase::AllocateShorts)},
 };
 REGISTER_HOOKS(kHooks);
 

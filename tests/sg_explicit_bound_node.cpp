@@ -25,4 +25,6 @@ DIFF_TEST(SG_ExplicitBoundNode_Factory, Cfg::kFactory) { P::Factory(ctx); }
 DIFF_TEST(SG_ExplicitBoundNode_Slots, Cfg::kFactory) { P::Slots(ctx); }
 DIFF_TEST(SG_ExplicitBoundNode_Persist, Cfg::kFactory) { P::Persist(ctx); }
 DIFF_TEST(SG_ExplicitBoundNode_Clone, 0xa3ae50) { P::Clone(ctx); }
+// Events also covers the template NotifyListeners 0xa4c530 (vtable 0xe6c2a4): NotifyListeners ops reach the parent's
+// OnEvent, then this node's listeners.
 DIFF_TEST(SG_ExplicitBoundNode_Events, Cfg::kFactory) { P::Events(ctx); }

@@ -38,6 +38,8 @@ struct ContentKey {
         return mWords[0] == other.mWords[0] && mWords[1] == other.mWords[1] && mWords[2] == other.mWords[2] &&
                mWords[3] == other.mWords[3];
     }
+    // 0xb5a340 (src/ts/cTSObjectAssetCollectorHelpers.cpp): the 32 hex digits, with ".sims" after them unless `bare`. Always true.
+    bool Format(cIGZString *out, bool bare) const;
 };
 static_assert(sizeof(ContentKey) == 0x10, "ContentKey");
 // The keys' hash: the sum of the four words (inline in operator[] 0xb57140 and ReadKeys 0xb592c0); equality is the 16

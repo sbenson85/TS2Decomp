@@ -85,9 +85,9 @@ DIFF_TEST(NeighborhoodLotsD_LoadLots, 0x476390)
     unsigned ok = 0;
     for (uint32_t seed = 0; seed < 400; ++seed) {
         if (Pair(ctx, "LoadLots", seed, [&](Globals &g, Nb *nb, std::mt19937 &rng, bool original) {
-                gPrefix2 = MakeString("N001");
+                SetString(gPrefix2, "N001");
                 const char *baseNames[] = {"Maple", "Oak", "maple", "Birch"};
-                for (unsigned i = 0; i < kLotCount; ++i) gBaseNames[i] = MakeString(baseNames[(i + seed / 7) % 4]);
+                for (unsigned i = 0; i < kLotCount; ++i) SetString(gBaseNames[i], baseNames[(i + seed / 7) % 4]);
                 F(kNbFake).Set(70, "ppp", 0, LotFormat);
                 nb->mOwner = &F(11);
                 F(11).Set(24, 0, P(&F(12)));
@@ -118,14 +118,15 @@ DIFF_TEST(NeighborhoodLotsD_LoadLots, 0x476390)
                     if (how == 0 || how == 2) gExisting.push_back("lot" + std::to_string(lot.value[0]) + ".package");
                     if (how == 1 || how == 2) gExisting.push_back(std::string("N001_") + baseNames[(i + seed / 7) % 4]);
                 }
-                for (unsigned i = 0; i < kFakes; ++i) gFileNames[i] = MakeString("");
-                if (seed % 5 == 0) nb->mByteC8 = 1;
+                for (unsigned i = 0; i < kFakes; ++i) SetString(gFileNames[i], "");
+                if (seed % 5 == 0) nb->mLotsLoaded = 1;
                 if (rng() % 3 == 0) nb->mLots[int32_t(numbers[seed % 8])].Assign(&F(1));
                 if (rng() % 4 == 0) {
-                    cRZString taken = MakeString("Oak");
+                    cRZString taken;
+                    SetString(taken, "Oak");
                     nb->mTexts.insert(NeighborhoodTextEntry(*taken.AsInterface(), &F(2)));
                 }
-                nb->mField6C = (rng() % 3 == 0) ? 0xfffffff0u : 1 + rng() % 6;
+                nb->mNextLotNumber = (rng() % 3 == 0) ? 0xfffffff0u : 1 + rng() % 6;
                 return uint32_t(nbshape::Call<Fn>(ctx, original, nb, 0, 0x476390, NB_ADAPTER(LoadLots)));
             }))
             ++ok;

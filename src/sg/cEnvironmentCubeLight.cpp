@@ -72,7 +72,7 @@ cPersistTypeInfo cEnvironmentCubeLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cEnvironmentCubeLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 2;
     return info;
 }
@@ -84,8 +84,8 @@ void cEnvironmentCubeLight::Write(ifaces::cIGZPersistWriter *writer)
     if (info.mName) info.mName->Release();
     Light::Write(writer);
     const TextureInfo texture = TextureManager()->GetInfo(mTexture.mId);
-    const char *const name = texture.name ? reinterpret_cast<const char *>(uintptr_t(texture.name)) : "";
-    writer->WriteRZCharStr(const_cast<char *>(name));
+    const char *const name = texture.name ? texture.name : "";
+    writer->WriteRZCharStr(name);
     for (const auto &color : mColors)
         for (const float channel : color) writer->SetFloat32(channel);
 }

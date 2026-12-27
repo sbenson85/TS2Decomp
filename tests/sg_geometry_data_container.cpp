@@ -1,5 +1,5 @@
-// Differential tests for nGZSceneGraph::cIGeometryDataContainerSub (src/sg/cGeometryDataContainer.cpp), the
-// secondary subobject of cGeometryDataContainer (vtable 0xe73224, at object + 0x2c), and for the subobject thunks of
+// Differential tests for the slots in src/sg/cGeometryDataContainer.cpp of nGZSceneGraph::cGeometryDataContainer's
+// cIGeometryDataContainer face (vtable 0xe73224, at object + 0x2c), and for the subobject thunks of
 // the second vtable (0xe73314). Most functions call nothing; the ones that call a virtual slot (SetRecordCDword, and
 // the thunks whose bodies use QueryInterface, AddRef/Release, the primary key slot or the resource's slot 21) run
 // against small fake objects whose slots log their calls in the arena, so the comparison covers those calls too.
@@ -19,7 +19,12 @@
 
 namespace {
 
-using nGZSceneGraph::cIGeometryDataContainerSub;
+using Adapters = nGZSceneGraph::cGeometryDataContainerAdapters;
+using nGZSceneGraph::cGeometryElementHeader;
+using nGZSceneGraph::cGeometryGroupInfo;
+using nGZSceneGraph::cGeometryLinkageHeader;
+using nGZSceneGraph::cGeometryTransform;
+using nGZSceneGraph::cIGeometryDataContainer;
 
 constexpr uint32_t kObjSize = 0x40;
 constexpr uint32_t kArenaSize = 0x5000;
@@ -50,6 +55,12 @@ struct State {
 alignas(16) uint8_t gObj[kObjSize];
 alignas(16) uint8_t gArena[kArenaSize];
 State gA, gB;
+
+// gObj stands for the container's cIGeometryDataContainer face (object + 0x2c), its members at face + 4.
+cIGeometryDataContainer *Face()
+{
+    return reinterpret_cast<cIGeometryDataContainer *>(gObj);
+}
 
 void Load(const State &s)
 {
@@ -144,7 +155,7 @@ void Check(difftest::Context &ctx, const char *name, const State &start, const R
 
 // Counting functions (signed (end - begin) / divisor of the vector at beginOff/endOff) on random and edge values.
 void TestCount(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t beginOff, uint32_t endOff,
-               int32_t (cIGeometryDataContainerSub::*ours)())
+               uint32_t(__fastcall *ours)(cIGeometryDataContainer *, void *))
 {
     auto orig = ctx.Original<int32_t(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
@@ -166,7 +177,7 @@ void TestCount(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t 
         Put32(s.obj + endOff, end);
         Check(ctx, name, s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return static_cast<uint32_t>(orig(gObj));
-            return static_cast<uint32_t>((reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->*ours)());
+            return static_cast<uint32_t>(ours(Face(), nullptr));
         });
     }
 }
@@ -252,7 +263,7 @@ struct FakeVtables {
 
 // The thunks' `this` is T = gObj + 0x30, whose vtordisp (at T-4 = obj +0x2c) makes the adjusted pointer S = gArena +
 // sOff: `sub ecx,[ecx-4]; sub ecx,0x50` gives T - (T - 0x50 - S) - 0x50 = S.
-void *ThunkThis()
+uint8_t *ThunkThis()
 {
     return gObj + 0x30;
 }
@@ -305,32 +316,32 @@ uint32_t PickResource(std::mt19937 &gen)
 // 0xa70e10 (24 bytes): (end - begin) / 48 for vector A (+0x04/+0x08).
 DIFF_TEST(sg_geometry_count_records_a, 0xa70e10)
 {
-    TestCount(ctx, "sg_geometry_count_records_a", 0xa70e10, 0x04, 0x08, &cIGeometryDataContainerSub::CountRecordsA);
+    TestCount(ctx, "sg_geometry_count_records_a", 0xa70e10, 0x04, 0x08, &Adapters::CountElements);
 }
 
 // 0xa70e30 (28 bytes): (end - begin) / 60 for vector B (+0x10/+0x14).
 DIFF_TEST(sg_geometry_count_records_b, 0xa70e30)
 {
-    TestCount(ctx, "sg_geometry_count_records_b", 0xa70e30, 0x10, 0x14, &cIGeometryDataContainerSub::CountRecordsB);
+    TestCount(ctx, "sg_geometry_count_records_b", 0xa70e30, 0x10, 0x14, &Adapters::CountLinkages);
 }
 
 // 0xa70e50 (24 bytes): (end - begin) / 48 for vector D (+0x34/+0x38).
 DIFF_TEST(sg_geometry_count_records_d, 0xa70e50)
 {
-    TestCount(ctx, "sg_geometry_count_records_d", 0xa70e50, 0x34, 0x38, &cIGeometryDataContainerSub::CountRecordsD);
+    TestCount(ctx, "sg_geometry_count_records_d", 0xa70e50, 0x34, 0x38, &Adapters::CountNamePairs);
 }
 
 // 0xa70e70 (28 bytes): (end - begin) / 28 for the vector at +0x28/+0x2c.
 DIFF_TEST(sg_geometry_count_elements_28, 0xa70e70)
 {
     TestCount(ctx, "sg_geometry_count_elements_28", 0xa70e70, 0x28, 0x2c,
-              &cIGeometryDataContainerSub::CountElements28);
+              &Adapters::CountTransforms);
 }
 
 // 0xa70e90 (24 bytes): (end - begin) / 76 for vector C (+0x1c/+0x20).
 DIFF_TEST(sg_geometry_count_records_c, 0xa70e90)
 {
-    TestCount(ctx, "sg_geometry_count_records_c", 0xa70e90, 0x1c, 0x20, &cIGeometryDataContainerSub::CountRecordsC);
+    TestCount(ctx, "sg_geometry_count_records_c", 0xa70e90, 0x1c, 0x20, &Adapters::CountGroups);
 }
 
 // 0xa70b30 (108 bytes, `ret 8`): record index of vector B, query `which` (0..3, anything else gives 0). Only al is
@@ -357,7 +368,7 @@ DIFF_TEST(sg_geometry_record_has_words, 0xa70b30)
         Check(ctx, "sg_geometry_record_has_words", s, [&](bool useOrig) -> uint64_t {
             if (useOrig) return static_cast<uint8_t>(orig(gObj, index, which));
             return static_cast<uint8_t>(
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->RecordHasWords(index, which));
+                Adapters::LinkageHas(Face(), nullptr, index, which));
         });
     }
 }
@@ -375,7 +386,7 @@ DIFF_TEST(sg_geometry_record_string_at_18, 0xa70d80)
         uint32_t index = i < 2 ? (i ? kRecords - 1 : 0u) : gen() % kRecords;
         Check(ctx, "sg_geometry_record_string_at_18", s, [&](bool useOrig) -> uint64_t {
             const char *p = useOrig ? orig(gObj, index)
-                                    : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->RecordStringAt18(index);
+                                    : Adapters::GetNameSecond(Face(), nullptr, index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -394,7 +405,7 @@ DIFF_TEST(sg_geometry_record_string_at_00, 0xa70da0)
         uint32_t index = i < 2 ? (i ? kRecords - 1 : 0u) : gen() % kRecords;
         Check(ctx, "sg_geometry_record_string_at_00", s, [&](bool useOrig) -> uint64_t {
             const char *p = useOrig ? orig(gObj, index)
-                                    : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->RecordStringAt00(index);
+                                    : Adapters::GetNameFirst(Face(), nullptr, index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -413,8 +424,7 @@ DIFF_TEST(sg_geometry_copy_header_b, 0xa70d50)
         uint32_t out = Addr(kOut + (gen() % 2 ? 0 : 0x10));
         Check(ctx, "sg_geometry_copy_header_b", s, [&](bool useOrig) -> uint64_t {
             void *p = useOrig ? orig(gObj, reinterpret_cast<void *>(static_cast<uintptr_t>(out)), index)
-                              : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->CopyHeaderB(
-                                    reinterpret_cast<void *>(static_cast<uintptr_t>(out)), index);
+                              : Adapters::GetLinkageHeader(Face(), nullptr, static_cast<cGeometryLinkageHeader *>(reinterpret_cast<void *>(static_cast<uintptr_t>(out))), index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -435,7 +445,7 @@ DIFF_TEST(sg_geometry_copy_record_c, 0xa71000)
         Check(ctx, "sg_geometry_copy_record_c", s, [&](bool useOrig) -> uint64_t {
             void *o = reinterpret_cast<void *>(static_cast<uintptr_t>(out));
             void *p = useOrig ? orig(gObj, o, index)
-                              : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->CopyRecordC(o, index);
+                              : Adapters::GetGroupInfo(Face(), nullptr, static_cast<cGeometryGroupInfo *>(o), index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -455,7 +465,7 @@ DIFF_TEST(sg_geometry_copy_record_a24, 0xa708d0)
         Check(ctx, "sg_geometry_copy_record_a24", s, [&](bool useOrig) -> uint64_t {
             void *o = reinterpret_cast<void *>(static_cast<uintptr_t>(out));
             void *p = useOrig ? orig(gObj, o, index)
-                              : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->CopyRecordA24(o, index);
+                              : Adapters::GetElementHeader(Face(), nullptr, static_cast<cGeometryElementHeader *>(o), index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -476,7 +486,7 @@ DIFF_TEST(sg_geometry_set_record_a_dword, 0xa72d20)
             if (useOrig) {
                 orig(gObj, index, value);
             } else {
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->SetRecordADword(index, value);
+                Adapters::SetElementSetFormat(Face(), nullptr, index, value);
             }
             return 0;
         });
@@ -500,7 +510,7 @@ DIFF_TEST(sg_geometry_set_record_b_word, 0xa72fb0)
             if (useOrig) {
                 orig(gObj, index, element, value);
             } else {
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->SetRecordBWord(index, element, value);
+                Adapters::SetLinkageElement(Face(), nullptr, index, element, value);
             }
             return 0;
         });
@@ -531,7 +541,7 @@ DIFF_TEST(sg_geometry_set_record_b_and_trim, 0xa72dd0)
             if (useOrig) {
                 orig(gObj, index, value);
             } else {
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->SetRecordBAndTrim(index, value);
+                Adapters::SetLinkageReferencedSize(Face(), nullptr, index, value);
             }
             return 0;
         });
@@ -552,7 +562,7 @@ DIFF_TEST(sg_geometry_copy_element_28, 0xa70eb0)
         Check(ctx, "sg_geometry_copy_element_28", s, [&](bool useOrig) -> uint64_t {
             void *o = reinterpret_cast<void *>(static_cast<uintptr_t>(out));
             void *p = useOrig ? orig(gObj, o, index)
-                              : reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->CopyElement28(o, index);
+                              : Adapters::GetTransform(Face(), nullptr, static_cast<cGeometryTransform *>(o), index);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -582,7 +592,7 @@ DIFF_TEST(sg_geometry_trim_word_vector, 0xa700b0)
             if (useOrig) {
                 orig(gObj, index, which);
             } else {
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->TrimWordVector(index, which);
+                Adapters::ClearLinkageAliases(Face(), nullptr, index, which);
             }
             return 0;
         });
@@ -606,7 +616,7 @@ DIFF_TEST(sg_geometry_set_record_c_dword, 0xa72e70)
             if (useOrig) {
                 orig(gObj, index, a, b, value);
             } else {
-                reinterpret_cast<cIGeometryDataContainerSub *>(gObj)->SetRecordCDword(index, a, b, value);
+                Adapters::SetGroupVertexIndicesAndDrawOrder(Face(), nullptr, index, reinterpret_cast<const uint16_t *>(static_cast<uintptr_t>(a)), b, static_cast<int32_t>(value));
             }
             return 0;
         });
@@ -630,7 +640,7 @@ DIFF_TEST(sg_geometry_vb_thunk_set_flag, 0xa72d0f)
             if (useOrig) {
                 orig(ThunkThis(), value);
             } else {
-                nGZSceneGraph::VbThunkSetFlag(ThunkThis(), nullptr, static_cast<uint8_t>(value));
+                Adapters::SetFlag(ThunkThis(), nullptr, static_cast<uint8_t>(value));
             }
             return 0;
         });
@@ -653,7 +663,7 @@ DIFF_TEST(sg_geometry_vb_thunk_get_virtual_base, 0xa72c76)
         uint32_t arg = gen() % 2 ? 0u : Addr(kPeerA);
         Check(ctx, "sg_geometry_vb_thunk_get_virtual_base", s, [&](bool useOrig) -> uint64_t {
             void *a = reinterpret_cast<void *>(static_cast<uintptr_t>(arg));
-            void *p = useOrig ? orig(ThunkThis(), a) : nGZSceneGraph::VbThunkGetVirtualBase(ThunkThis(), nullptr, a);
+            void *p = useOrig ? orig(ThunkThis(), a) : Adapters::GetVirtualBase(ThunkThis(), nullptr, a);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -676,7 +686,7 @@ DIFF_TEST(sg_geometry_vb_thunk_compare_identity, 0xa70bac)
         uint32_t other = gen() % 2 ? Addr(kPeerA) : Addr(kPeerB);
         Check(ctx, "sg_geometry_vb_thunk_compare_identity", s, [&](bool useOrig) -> uint64_t {
             void *o = reinterpret_cast<void *>(static_cast<uintptr_t>(other));
-            int32_t r = useOrig ? orig(ThunkThis(), o) : nGZSceneGraph::VbThunkCompareIdentity(ThunkThis(), nullptr, o);
+            int32_t r = useOrig ? orig(ThunkThis(), o) : Adapters::CompareIdentity(ThunkThis(), nullptr, o);
             return static_cast<uint32_t>(r);
         });
     }
@@ -696,7 +706,7 @@ DIFF_TEST(sg_geometry_vb_thunk_copy_key_to, 0xa72c98)
         uint32_t out = Addr(kOut + (gen() % 2 ? 0 : 0x10));
         Check(ctx, "sg_geometry_vb_thunk_copy_key_to", s, [&](bool useOrig) -> uint64_t {
             void *o = reinterpret_cast<void *>(static_cast<uintptr_t>(out));
-            void *p = useOrig ? orig(ThunkThis(), o) : nGZSceneGraph::VbThunkCopyKeyTo(ThunkThis(), nullptr, o);
+            void *p = useOrig ? orig(ThunkThis(), o) : Adapters::CopyKeyTo(ThunkThis(), nullptr, o);
             return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
         });
     }
@@ -719,7 +729,7 @@ DIFF_TEST(sg_geometry_vb_thunk_set_resource, 0xa72eee)
         uint32_t fresh = gen() % 3 == 0 ? old : PickResource(gen);
         Check(ctx, "sg_geometry_vb_thunk_set_resource", s, [&](bool useOrig) -> uint64_t {
             void *r = reinterpret_cast<void *>(static_cast<uintptr_t>(fresh));
-            uint8_t v = useOrig ? orig(ThunkThis(), r) : nGZSceneGraph::VbThunkSetResource(ThunkThis(), nullptr, r);
+            uint8_t v = useOrig ? orig(ThunkThis(), r) : Adapters::SetResource(ThunkThis(), nullptr, r);
             return v;
         });
     }

@@ -1,112 +1,107 @@
 #include "ts/cTSPerson.h"
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/cITSPerson.h"
 
 #include <cstdint>
 
-namespace {
-
-// Field access relative to the subobject (`this`), as the original code uses it.
-template <typename T> T &At(const void *base, intptr_t offset)
+bool cTSPerson::QueryInterface(uint32_t iid, void **out)
 {
-    return *reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(base) + offset);
+    if (iid == kIidTSPerson)
+        *out = this;
+    else if (iid == kIidITSPerson)
+        *out = &mITS;
+    else
+        return cTSObject::QueryInterface(iid, out);
+    As<cIGZUnknown>(this)->AddRef();
+    return true;
 }
 
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-using OneArgRet32 = uint32_t(__thiscall *)(void *, uint32_t);
-using TwoArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using ThreeArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-
-} // namespace
-
-uint32_t cTSPersonITS::vf10(uint32_t index, uint32_t)
+uint32_t cTSPersonITS::GetPersonData(uint32_t index, uint32_t)
 {
-    // `mov eax, [esp+4]` then `mov ax, [ecx+eax*2+0x356]`: the index is a full dword, and the address wraps at 32 bits.
-    uint32_t offset = 0x356u + index * 2u; // 32-bit wrap, as the original's address arithmetic
-    uint16_t word = *reinterpret_cast<uint16_t *>(reinterpret_cast<uintptr_t>(this) + offset);
+    // `mov eax, [esp+4]` then `mov ax, [ecx+eax*2+0x356]`: bit 31 wraps out of index*2 in 32-bit arithmetic;
+    // eax keeps the index's high word. Callers pass an in-bounds index (< 0x100).
+    const uint16_t word = mPersonData[index & 0x7fffffffu];
     return (index & 0xffff0000u) | word;
 }
 
-uint8_t cTSPersonITS::vf30()
+uint8_t cTSPersonITS::PicksBestOnly()
 {
-    return At<uint16_t>(this, 0x396) != 0;
+    return mPicksBestOnly != 0;
 }
 
-uint32_t cTSPersonITS::vf32()
+uint32_t cTSPersonITS::GetUnidentified492Bit1()
 {
-    uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(At<uint16_t>(this, 0x492))));
+    uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(mSelectionFlags));
     v >>= 1;
     return (v & ~0xffu) | (v & 1u);
 }
 
-uint8_t cTSPersonITS::vf33()
+uint8_t cTSPersonITS::GetUnidentified3EABit0()
 {
-    return At<uint8_t>(this, 0x3ea) & 1;
+    return mRenderDisplayFlags & 1;
 }
 
-uint8_t cTSPersonITS::vf34()
+uint8_t cTSPersonITS::GetUnidentified3EABit1()
 {
-    return static_cast<uint8_t>(static_cast<int8_t>(At<uint8_t>(this, 0x3ea)) >> 1) & 1;
+    return static_cast<uint8_t>(static_cast<int8_t>(mRenderDisplayFlags) >> 1) & 1;
 }
 
-uint16_t cTSPersonITS::vf50()
+uint16_t cTSPersonITS::RequiresMinimumScore()
 {
-    return At<uint16_t>(this, 0x356);
+    return mPersonData[0];
 }
 
-uint16_t cTSPersonITS::vf126()
+uint16_t cTSPersonITS::GetPendingCount()
 {
-    return At<uint16_t>(this, 0x2b4);
+    return static_cast<uint16_t>(mPendingQueue.Size());
 }
 
-uint8_t cTSPersonITS::vf139()
+uint8_t cTSPersonITS::GetUnidentified2EC()
 {
-    return At<uint8_t>(this, 0x2ec);
+    return mCutShort;
 }
 
-void *cTSPersonITS::vf148()
+void *cTSPersonITS::GetUnidentified5F4()
 {
-    return reinterpret_cast<uint8_t *>(this) + 0x5f4;
+    return &mActionArguments;
 }
 
-uint32_t cTSPersonITS::vf57()
+uint16_t cTSPersonITS::GetSimRow()
 {
-    // push 1; push 0x1f; call [eax+0x28] (slot 10): the callee's eax is returned.
-    return VirtualCall<TwoArgRet32, 10>(this, 0x1f, 1);
+    // Original dispatches through this's vtable (cITSPerson).
+    return As<ifaces::cITSPerson>(this)->GetPersonData(0x1f, 1);
 }
 
-uint32_t cTSPersonITS::vf58(uint32_t a)
+void cTSPersonITS::SetNeighborId(uint32_t id)
 {
-    // push 1; push [esp+8] (a); push 0x1f; call [eax+0x2c] (slot 11): arguments are (0x1f, a, 1).
-    return VirtualCall<ThreeArgRet32, 11>(this, 0x1f, a, 1);
+    // Original dispatches through this's vtable (cITSPerson).
+    As<ifaces::cITSPerson>(this)->SetPersonData(0x1f, id, 1);
 }
 
-void cTSPersonITS::vf121(uint32_t w)
+void cTSPersonITS::SetUnidentified5B6(uint32_t w)
 {
-    At<uint16_t>(this, 0x5b6) = static_cast<uint16_t>(w);
+    mAnimationTargetId = static_cast<uint16_t>(w);
 }
 
-uint32_t cTSPersonITS::vf124(uint32_t a)
+uint8_t cTSPersonITS::TryCancelInteraction(uint32_t interactionId)
 {
-    uint32_t r = VirtualCall<OneArgRet32, 125>(this, a);
-    if (static_cast<uint8_t>(r) != 0) return VirtualCall<OneArgRet32, 123>(this, a);
-    // `xor al, al`: only the low byte is cleared; the rest of eax is slot 125's.
-    return r & ~0xffu;
+    // Original dispatches through this's vtable (cITSPerson).
+    auto *const self = As<ifaces::cITSPerson>(this);
+    if (self->CanCancelInteraction(interactionId) != 0) return self->CancelInteraction(interactionId);
+    return 0;
 }
 
-void cTSPersonITS::vf159()
+void cTSPersonITS::DecrementCooldownCounter()
 {
-    // push 1; push 0xbd; call [eax+0x28] (slot 10); movzx eax, ax; test ax, ax; jle; dec eax; push 1; push eax;
-    // push 0xbd; call [edx+0x2c] (slot 11).
-    uint32_t r = VirtualCall<TwoArgRet32, 10>(this, 0xbd, 1);
-    uint16_t word = static_cast<uint16_t>(r);
-    if (static_cast<int16_t>(word) > 0) {
-        uint32_t n = static_cast<uint32_t>(word) - 1;
-        VirtualCall<ThreeArgRet32, 11>(this, 0xbd, n, 1);
-    }
+    // Original dispatches through this's vtable (cITSPerson).
+    auto *const self = As<ifaces::cITSPerson>(this);
+    const uint16_t word = self->GetPersonData(0xbd, 1);
+    if (static_cast<int16_t>(word) > 0) self->SetPersonData(0xbd, static_cast<uint32_t>(word) - 1, 1);
 }
 
-void cTSPersonITS::vf169(uint32_t)
+void cTSPersonITS::ClearExtraWords(uint32_t)
 {
-    At<uint32_t>(this, 0x614) = 0;
-    At<uint32_t>(this, 0x618) = 0;
+    mExtraWord1 = 0;
+    mExtraWord2 = 0;
 }

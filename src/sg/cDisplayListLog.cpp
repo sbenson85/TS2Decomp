@@ -3,7 +3,6 @@
 // build: numbers through cRZString's Sprintf (the CRT's formatting), the lights' table in std::strings padded with spaces.
 #include "sg/cDisplayListLog.h"
 
-#include "game/game.h"
 #include "game/owned.h"
 #include "gz/cParserTexts.h" // the line end 0xd9e644
 #include "gz/GraphicServices.h" // GetVertexFormatsManagerCached
@@ -20,6 +19,7 @@
 #include "sg/cValidateRenderShaderContext.h" // LightTypeName
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <string>
 
@@ -122,8 +122,6 @@ constexpr const char *kLightFormat = ts2_rva_e7d50c; // a type's name, its count
 constexpr const char *kLastSeparator = ts2_rva_d9b9d0;
 constexpr const char *kMoreSeparator = ts2_rva_daa6c0;
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
 // The cumulative light count through type `type` (the state's nibble `type`): type t's lights are those from
 // LightsThrough(t - 1) to LightsThrough(t).
 uint32_t LightsThrough(const uint32_t state[3], uint32_t type)
@@ -131,45 +129,32 @@ uint32_t LightsThrough(const uint32_t state[3], uint32_t type)
     return state[type >> 3] >> ((type & 7) * 4) & 0xf;
 }
 
-// A cRZString on the stack (constructed and destroyed with cRZString's own bodies).
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    const char *Chars() const { return s.mString.c_str(); }
-    void AppendTo(std::string &to) const { to.append(s.mString.c_str(), s.mString.size()); }
-};
-
 // The lights' table of an item: seven columns, one cell per light, every column padded with spaces after each light
 // to one more than the longest.
-void LightTable(const DrawItem &item, LocalString &text, std::string (&columns)[7])
+void LightTable(const DrawItem &item, cRZString &text, std::string (&columns)[7])
 {
-    const LightRecord *const *const lights = reinterpret_cast<const LightRecord *const *>(item.mWord3c);
+    const LightRecord *const *const lights = reinterpret_cast<const LightRecord *const *>(item.mLightBlock);
     for (uint32_t type = 1; type <= kLastLightType; ++type) {
         const uint32_t first = LightsThrough(item.mState, type - 1);
         for (uint32_t j = 0; j < LightsThrough(item.mState, type) - first; ++j) {
             columns[0].append(LightTypeName(type));
             const LightRecord *const record = lights[first + j];
-            text.s.Sprintf(kPointerFormat, Word(record->mLight));
-            text.AppendTo(columns[1]);
-            text.s.Sprintf(kFrameFormat, record->mNode->GetDetailLimit());
-            text.AppendTo(columns[2]);
+            text.Sprintf(kPointerFormat, std::bit_cast<uint32_t>(record->mLight));
+            columns[1].append(text.mString);
+            text.Sprintf(kFrameFormat, record->mNode->GetDetailLimit());
+            columns[2].append(text.mString);
             if (record->mLight->GetStandardLightConst()) {
                 float params[8];
-                record->mLight->GetStandardLightConst()->GetParams(params, Word(&item));
-                text.s.Sprintf(kThreeFormat, static_cast<double>(params[0]), static_cast<double>(params[1]),
+                record->mLight->GetStandardLightConst()->GetParams(params, reinterpret_cast<const ShaderFrame *>(&item));
+                text.Sprintf(kThreeFormat, static_cast<double>(params[0]), static_cast<double>(params[1]),
                                static_cast<double>(params[2]));
-                text.AppendTo(columns[3]);
-                text.s.Sprintf(kOneFormat, static_cast<double>(params[3]));
-                text.AppendTo(columns[4]);
-                text.s.Sprintf(kTwoFormat, static_cast<double>(params[4]), static_cast<double>(params[5]));
-                text.AppendTo(columns[5]);
-                text.s.Sprintf(kTwoFormat, static_cast<double>(params[6]), static_cast<double>(params[7]));
-                text.AppendTo(columns[6]);
+                columns[3].append(text.mString);
+                text.Sprintf(kOneFormat, static_cast<double>(params[3]));
+                columns[4].append(text.mString);
+                text.Sprintf(kTwoFormat, static_cast<double>(params[4]), static_cast<double>(params[5]));
+                columns[5].append(text.mString);
+                text.Sprintf(kTwoFormat, static_cast<double>(params[6]), static_cast<double>(params[7]));
+                columns[6].append(text.mString);
             } else {
                 for (unsigned c = 3; c < 7; ++c) columns[c].append(kNoParamsText, 2);
             }
@@ -189,24 +174,22 @@ void LogItem(cIDisplayListLog *log, const DrawItem &item, int32_t index)
     log->SetSint32(item.mSortKey);
     log->SetRZCharStr(kLineEnd);
 
-    LocalString text;
-    text.s.Sprintf(kPointerFormat, Word(item.mMaterial));
+    cRZString text;
+    text.Sprintf(kPointerFormat, std::bit_cast<uint32_t>(item.mMaterial));
     log->SetRZCharStr(kVariantText);
-    log->SetRZCharStr(text.Chars());
+    log->SetRZCharStr(text.ToChar());
     log->SetRZCharStr(kLineEnd);
 
     cIMaterialManager *const materials = static_cast<cIMaterialManager *>(GetCachedQueriedObject());
     log->SetRZCharStr(kMaterialText);
-    // The info's first word is the material's name text.
-    log->SetRZCharStr(reinterpret_cast<const char *>(
-        static_cast<uintptr_t>(materials->GetInfo(item.mMaterialIndex).nameHash)));
+    log->SetRZCharStr(materials->GetInfo(item.mMaterialIndex).name);
     log->SetRZCharStr(kMaterialIndexText);
     log->SetUint32(static_cast<uint32_t>(item.mMaterialIndex));
     log->SetRZCharStr(kLineEnd);
 
-    text.s.Sprintf(kPointerFormat, Word(item.mGeometry));
+    text.Sprintf(kPointerFormat, std::bit_cast<uint32_t>(item.mGeometry));
     log->SetRZCharStr(kGeometryText);
-    log->SetRZCharStr(text.Chars());
+    log->SetRZCharStr(text.ToChar());
     log->SetRZCharStr(kLineEnd);
 
     log->SetRZCharStr(kUserDataText);
@@ -233,18 +216,18 @@ void LogItem(cIDisplayListLog *log, const DrawItem &item, int32_t index)
     log->SetRZCharStr(kLineEnd);
 
     const NodeRecord *const record = static_cast<const NodeRecord *>(item.mRecord);
-    text.s.Sprintf(kPointerFormat, Word(record->mNode));
+    text.Sprintf(kPointerFormat, std::bit_cast<uint32_t>(record->mNode));
     log->SetRZCharStr(kNodeText);
-    log->SetRZCharStr(text.Chars());
+    log->SetRZCharStr(text.ToChar());
     log->SetRZCharStr(kLineEnd);
 
     log->SetRZCharStr(kNodeFrameText);
     log->SetUint32(static_cast<cIShapeRefNode *>(record->mNode)->GetDetailLimit());
     log->SetRZCharStr(kLineEnd);
 
-    DescribeShaderContext(text.s.AsInterface(), item.mState);
+    DescribeShaderContext(text.AsInterface(), item.mState);
     log->SetRZCharStr(kContextText);
-    log->SetRZCharStr(text.Chars());
+    log->SetRZCharStr(text.ToChar());
     log->SetRZCharStr(kLineEnd);
 
     std::string columns[7];
@@ -259,11 +242,11 @@ void LogItem(cIDisplayListLog *log, const DrawItem &item, int32_t index)
 
     // The ambient colour: the three floats before the light block (none: zero).
     float ambient[3] = {0.0f, 0.0f, 0.0f};
-    if (item.mWord3c) std::memcpy(ambient, reinterpret_cast<const float *>(item.mWord3c) - 3, sizeof ambient);
-    text.s.Sprintf(kThreeFormat, static_cast<double>(ambient[0]), static_cast<double>(ambient[1]),
+    if (item.mLightBlock) std::memcpy(ambient, reinterpret_cast<const float *>(item.mLightBlock) - 3, sizeof ambient);
+    text.Sprintf(kThreeFormat, static_cast<double>(ambient[0]), static_cast<double>(ambient[1]),
                    static_cast<double>(ambient[2]));
     log->SetRZCharStr(kAmbientText);
-    log->SetRZCharStr(text.Chars());
+    log->SetRZCharStr(text.ToChar());
     log->SetRZCharStr(kLineEnd);
 }
 
@@ -281,9 +264,9 @@ void __cdecl DescribeShaderContext(cIGZString *out, const uint32_t state[3])
     cIVertexFormatsManager *const formats =
         static_cast<cIVertexFormatsManager *>(nGZGraphic4::GetVertexFormatsManagerCached());
     cIVertexFormat *const format = formats->GetFormat(state[2] >> 4 & 0x7f);
-    LocalString text;
-    format->Describe(text.s.AsInterface());
-    out->Sprintf(kContextFormat, text.Chars(), state[2] >> 11 & 0xf, state[2] >> 15 & 0x7f,
+    cRZString text;
+    format->Describe(text.AsInterface());
+    out->Sprintf(kContextFormat, text.ToChar(), state[2] >> 11 & 0xf, state[2] >> 15 & 0x7f,
                  state[2] >> 22 & 0x3f);
 
     // The flags, the last one set written without its separator: the count of those left decides.
@@ -307,10 +290,10 @@ void __cdecl DescribeShaderContext(cIGZString *out, const uint32_t state[3])
         const uint32_t count = LightsThrough(state, type) - LightsThrough(state, type - 1);
         remaining -= count;
         if (!count) continue;
-        LocalString line;
-        line.s.Sprintf(kLightFormat, LightTypeName(type), count,
+        cRZString line;
+        line.Sprintf(kLightFormat, LightTypeName(type), count,
                        remaining == 0 ? kLastSeparator : kMoreSeparator);
-        out->Append(*line.s.AsInterface());
+        out->Append(*line.AsInterface());
     }
 }
 

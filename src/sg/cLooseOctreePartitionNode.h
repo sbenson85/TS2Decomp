@@ -17,13 +17,19 @@
 // Still game code (original calls): nGZCompGeom's rigid-transform, box, cuboid shape, slab and frustum code (the .cpp's
 // compgeom wrappers). The tree code's world-transform refresh is ours (sg/SGWorldTransformRefresh.h).
 #include "compgeom/CompGeom.h"
+#include "game/owned.h"
 #include "misc/UtilitiesC.h" // AffineTransform3
+#include "rz/RZFastFixedAllocators.h"
 #include "sg/SGNodeTemplates.h"
 #include "sg/cPartitionNodeImpl.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+// The cells' and items' pools (0xa51280 / 0xa512e0 and 0xa512b0 / 0xa51360 make and drop them in the image).
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x3c>, 10f620c);
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f6218);
 
 namespace nGZSceneGraph {
 
@@ -36,11 +42,12 @@ public:
     static constexpr uint32_t kTypeWord4 = 0xebfda967; // the type record's second word
     static constexpr uint32_t kVersion = 1;
     static constexpr int kMaxDepth = 8;                   // cells below depth 8 are never made
-    static constexpr uint32_t kCellPool = 0x10f620c;      // cRZFastFixedAllocator2<0x3c> (0xa51280 / 0xa512e0)
-    static constexpr uint32_t kItemPool = 0x10f6218;      // cRZFastFixedAllocator2<0x10> (0xa512b0 / 0xa51360)
     static constexpr uint32_t kViewerFilterOffset = 0x20; // the viewer's cIVisibilityQueryFilter
     static constexpr uint32_t kViewerViewOffset = 0x184;  // the viewer's view (0x1a5eb0's third operand)
     static constexpr uint32_t kAllPlanes = 0x3f;           // a plane mask: inside all six planes, no test needed
+
+    static rz::cRZFastFixedAllocator2<0x3c> &CellPool() { return ts2_rva_10f620c; }
+    static rz::cRZFastFixedAllocator2<0x10> &ItemPool() { return ts2_rva_10f6218; }
 
     struct Cell;
     // A content node's place in the list (from the 0x10 pool): the node, its cell and the links.
@@ -75,13 +82,13 @@ public:
     bool QueryInterface(uint32_t iid, void **out) override;                              // 0xa52670
     void Clone(uint32_t, uint32_t, void **, cINodeCloneContext *) override {}             // 15: shared 0x16a930, nothing
     bool IsKindOf(uint32_t iid) override;                                                 // 25: 0xa535d0
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
-    void OnContentChanged(uint32_t transform, uint32_t b, uint32_t c) override;           // 60: 0xa536d0
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) override; // 60: 0xa536d0
     cBoundBox GetBoundBoxIn(const cTransform34 *frame) override;                          // 71: 0xa51fc0
     cBoundBox GetBoundBox() override;                                                     // 72: 0xa52080
-    bool IntersectsBound(uint32_t shape, uint32_t arg) override;                                   // 73: 0xa51bc0
+    bool IntersectsBound(nGZCompGeom::cIBound *shape, const AffineTransform3 *shapeFrame) override; // 73: 0xa51bc0
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) override;                       // 74: 0xa51c40
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) override;               // 75: 0xa51f10
     void Clear() override;                                                                // 77: 0xa51790
@@ -90,7 +97,8 @@ public:
     bool AddPartition(cIPartitionNode *partition) override;                               // 81: 0xa522a0
     bool UpdateNode(cIBoundedNode *node) override;                                        // 82: 0xa524b0
     bool InsertNode(cIBoundedNode *node) override;                                        // 83: 0xa520e0
-    uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg) override; // 84: 0xa52a80
+    uint32_t QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                        const AffineTransform3 *shapeFrame) override; // 84: 0xa52a80
     uint32_t QueryLinear(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear) override;           // 85: 0xa52b80
     void RayCast(float *t, void *context, cINearerIntersectionQueryStrategy *visitor,
                  nGZCompGeom::cILinear3 *linear) override;                                // 86: 0xa52f30
@@ -121,7 +129,7 @@ private:
     static void FreeItem(Item *item);                                                         // 0xa51360
     static bool HasChildren(const Cell *cell);                                                // 0xa51ba0
     static uint32_t QueryCells(Cell *cell, float size2, const AffineTransform3 *frame, cIIntersectionQueryStrategy *visitor,
-                               nGZCompGeom::cIBound *shape, uint32_t arg);                    // 0xa52c70
+                               nGZCompGeom::cIBound *shape, const AffineTransform3 *shapeFrame); // 0xa52c70
     static uint32_t QueryCellsLinear(Cell *cell, float size2, const AffineTransform3 *frame,
                                      cIIntersectionQueryStrategy *visitor, nGZCompGeom::cILinear3 *linear); // 0xa52dd0
     static void RayCells(Cell *cell, const RayRecord *record, float *t, void *context);       // 0xa53220

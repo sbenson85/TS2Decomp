@@ -14,6 +14,7 @@
 #include <cwchar>
 #include <new>
 #include <string>
+#include "ifaces/DNAOwnedString.h"
 
 namespace {
 
@@ -59,7 +60,7 @@ namespace dscan {
 
 Path::~Path()
 {
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), kSlotDeletingDestructor>(&s, 0);
+    As<ifaces::DNAOwnedString>(&s)->DeletingDestructor(0);
 }
 
 void Entry::FullPath(cRZString *out) const

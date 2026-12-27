@@ -3,7 +3,9 @@
 // base lookup (0xceefb0) and the resource catalog (cache 0x10faf74, slot 21) are recording fakes. The catalog answers
 // from a per-case table keyed by the filter's GUID and whether the filter's +0xc8 block is the iface's (first query)
 // or the skin base's (the retry); its matches have types 4 / 5 / other, missing interfaces, GUIDs and values.
+#include "cas/cTSSkinBase.h"
 #include "cas_body_part_system.h"
+#include "cas/cTSSkinFilters.h"
 #include "code_patch.h"
 #include "simantics/ServiceRefVector.h"
 
@@ -214,15 +216,15 @@ DIFF_TEST(cTSCASBodyPartSystem_IsGuidApplied, 0xcf45e0)
     void **const catalogCache = ctx.image.At<void *>(0x10faf74);
     void *const savedCatalog = *catalogCache;
     *catalogCache = &gCatalog;
-    Redirect r1(ctx, 0xceefb0, reinterpret_cast<const void *>(&F_ceefb0));
-    Redirect r2(ctx, 0xb654f0, reinterpret_cast<const void *>(&F_b654f0));
-    Redirect r3(ctx, 0xb655f0, reinterpret_cast<const void *>(&F_b655f0));
-    Redirect r4(ctx, 0xb65750, reinterpret_cast<const void *>(&F_b65750));
-    Redirect r5(ctx, 0xb656f0, reinterpret_cast<const void *>(&F_b656f0));
-    Redirect r6(ctx, 0xb65610, reinterpret_cast<const void *>(&F_b65610));
-    Redirect r7(ctx, 0xb65550, reinterpret_cast<const void *>(&F_b65550));
-    Redirect r8(ctx, 0xb5fc80, reinterpret_cast<const void *>(&F_b5fc80));
-    Redirect r9(ctx, 0xb5fd20, reinterpret_cast<const void *>(&F_b5fd20));
+    shape::StandIn r1(0xceefb0, &nTSCASCore::cTSCASBodyPartSystem::FindHairTone, &F_ceefb0);
+    shape::StandIn r2(0xb654f0, &nTSCASCore::cTSCommonSkinFilterBase::SetAges, &F_b654f0);
+    shape::StandIn r3(0xb655f0, &nTSCASCore::cTSCommonSkinFilterBase::SetGenders, &F_b655f0);
+    shape::StandIn r4(0xb65750, &nTSCASCore::cTSCommonSkinFilterBase::SetSpecies, &F_b65750);
+    shape::StandIn r5(0xb656f0, &nTSCASCore::cTSOverlayFilter::SetSkinTone, &F_b656f0);
+    shape::StandIn r6(0xb65610, &nTSCASCore::cTSOverlayFilter::SetHairTone, &F_b65610);
+    shape::StandIn r7(0xb65550, &nTSCASCore::cTSCommonSkinFilterBase::SetFamily, &F_b65550);
+    shape::StandIn r8(0xb5fc80, &nTSCASCore::PartKindBit, &F_b5fc80);
+    shape::StandIn r9(0xb5fd20, &nTSCASCore::PartSubKindCode, &F_b5fd20);
     gFilterVt = {};
     gFilterVt[7] = reinterpret_cast<const void *>(&FilterReset);
     gFilter.vt = gFilterVt.data();

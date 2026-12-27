@@ -1,6 +1,7 @@
 #include "difftest.h"
 #include "ts/cTSStringSet.h"
 #include "ts/cTSResourceFactoryForIGZSerializable.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "game/vtable.h"
 #include <array>
@@ -35,14 +36,16 @@ DIFF_TEST(StringSet_QueryInterface, 0x1ee280) {
         for (int side = 0; side < 2; ++side) {
             Guarded work = seed;
             auto *set = reinterpret_cast<cTSStringSet *>(work.object);
-            ctx.Original<cTSStringSet *(__thiscall *)(cTSStringSet *)>(0x1eace0)(set);
+            if (side) ::new (set) cTSStringSet();
+            else ctx.Original<cTSStringSet *(__thiscall *)(cTSStringSet *)>(0x1eace0)(set);
             set->mRefCount = 1 + i % 3;
             void *out = reinterpret_cast<void *>(uintptr_t(kSentinel));
-            const bool returned = side ? set->QueryInterface(ids[i % 12], &out) :
+            const bool returned = side ? static_cast<cITSStringSet *>(set)->QueryInterface(ids[i % 12], &out) :
                 ctx.Original<bool(__thiscall *)(cTSStringSet *, uint32_t, void **)>(0x1ee280)(set, ids[i % 12], &out);
             summary[side] = {uint32_t(returned),
                 uint32_t(uintptr_t(out) == kSentinel ? 0xdeadbeef : uintptr_t(out) - uintptr_t(set)), set->mRefCount};
-            ctx.Original<void(__thiscall *)(cTSStringSet *)>(0x1eae50)(set);
+            if (side) set->~cTSStringSet();
+            else ctx.Original<void(__thiscall *)(cTSStringSet *)>(0x1eae50)(set);
         }
         if (summary[0] != summary[1]) ctx.Fail("QueryInterface(0x%x) differs: returned/out/refcount", ids[i % 12]);
         ++ctx.cases;
@@ -57,10 +60,60 @@ DIFF_TEST(StringSetFactory_Create, 0x1eba40) {
             auto *factory = side ? reinterpret_cast<uint32_t *>(cTSResourceFactoryStringSet::Create()) :
                 ctx.Original<uint32_t *(__cdecl *)()>(0x1eba40)();
             if (!factory) ctx.Fail("factory creator returned null");
-            summary[side] = {uint32_t(factory[0] == uint32_t(uintptr_t(GameAddress(cTSResourceFactoryStringSet::kVTable)))), factory[1]};
+            summary[side] = {uint32_t(vtpair::IsTableOf(factory[0], side ? vtpair::Side::Ours : vtpair::Side::Original,
+                                                         cTSResourceFactoryStringSet::kVTable)), factory[1]};
             ::operator delete(factory);
         }
         if (summary[0] != summary[1]) ctx.Fail("string-set factory creator differs");
+        ++ctx.cases;
+    }
+}
+
+// Common factory slots (0 QI 0x1ee250, 1 AddRef 0x148fb0, 2 Release 0x1ee310, 5 Read 0x1474b0) called through the
+// factory's real vtable on both sides.
+DIFF_TEST(StringSetFactory_CommonSlots, 0x1eba40) {
+    using QiFn = bool(__thiscall *)(void *, uint32_t, void **);
+    using RcFn = uint32_t(__thiscall *)(void *);
+    using ReadFn = bool(__thiscall *)(void *, void *, void *);
+    const uint32_t iids[] = {1u, cTSResourceFactoryStringSet::kIid, 0u, 0x12345678u, 0xa56b8f16u, 0xa56b8f18u};
+    for (uint32_t iid : iids) {
+        std::array<uint32_t, 5> summary[2];
+        for (int side = 0; side < 2; ++side) {
+            void *fac = side ? static_cast<void *>(cTSResourceFactoryStringSet::Create())
+                             : ctx.Original<void *(__cdecl *)()>(0x1eba40)();
+            if (!fac) ctx.Fail("factory creator returned null");
+            auto *words = static_cast<uint32_t *>(fac);
+            void *const vtRaw = reinterpret_cast<void *>(uintptr_t(words[0]));
+            auto *const vt = static_cast<void *const *>(vtRaw);
+            words[1] = 1;
+            void *out = reinterpret_cast<void *>(uintptr_t(kSentinel));
+            const bool qi = side ? static_cast<cIGZPersistResourceFactory *>(fac)->QueryInterface(iid, &out)
+                                 : reinterpret_cast<QiFn>(vt[0])(fac, iid, &out);
+            const uint32_t rcAfterQi = words[1];
+            const uint32_t added = side ? static_cast<cIGZPersistResourceFactory *>(fac)->AddRef()
+                                        : reinterpret_cast<RcFn>(vt[1])(fac);
+            const bool readOk = side ? static_cast<cIGZPersistResourceFactory *>(fac)->Read(nullptr, nullptr)
+                                     : reinterpret_cast<ReadFn>(vt[5])(fac, nullptr, nullptr);
+            summary[side] = {uint32_t(qi),
+                             uint32_t(uintptr_t(out) == kSentinel ? 0xdeadbeef : uintptr_t(out) - uintptr_t(fac)),
+                             rcAfterQi, added, uint32_t(readOk)};
+            // Release all refs down to 0 and verify deletion happens only on the final release.
+            difftest::FreeRecorder frees;
+            uint32_t rc = added;
+            uint32_t freesBeforeLast = 0;
+            while (rc > 0) {
+                const bool wasLast = (rc == 1);
+                const uint32_t next = side ? static_cast<cIGZPersistResourceFactory *>(fac)->Release()
+                                           : reinterpret_cast<RcFn>(vt[2])(fac);
+                if (!wasLast) freesBeforeLast = frees.Count();
+                if (next != rc - 1) ctx.Fail("Release returned %u, expected %u", next, rc - 1);
+                rc = next;
+            }
+            frees.Stop();
+            if (freesBeforeLast != 0 || frees.Count() != 1)
+                ctx.Fail("Release free count differs: beforeLast=%u total=%u", freesBeforeLast, frees.Count());
+        }
+        if (summary[0] != summary[1]) ctx.Fail("StringSetFactory_CommonSlots(0x%x) differs", iid);
         ++ctx.cases;
     }
 }
@@ -73,7 +126,8 @@ DIFF_TEST(GenericFactory_Create, 0x1f6740) {
             auto *factory = side ? reinterpret_cast<uint32_t *>(cTSResourceFactoryForIGZSerializable::Create()) :
                 ctx.Original<uint32_t *(__cdecl *)()>(0x1f6740)();
             if (!factory) ctx.Fail("factory creator returned null");
-            summary[side] = {uint32_t(factory[0] == uint32_t(uintptr_t(GameAddress(cTSResourceFactoryForIGZSerializable::kVTable)))), factory[1]};
+            summary[side] = {uint32_t(vtpair::IsTableOf(factory[0], side ? vtpair::Side::Ours : vtpair::Side::Original,
+                                                         cTSResourceFactoryForIGZSerializable::kVTable)), factory[1]};
             ::operator delete(factory);
         }
         if (summary[0] != summary[1]) ctx.Fail("generic factory creator differs");
@@ -90,13 +144,17 @@ DIFF_TEST(StringSet_Destruct, 0x1eae50) {
         for (int side = 0; side < 2; ++side) {
             Guarded work = seed;
             auto *set = reinterpret_cast<cTSStringSet *>(work.object);
-            ctx.Original<cTSStringSet *(__thiscall *)(cTSStringSet *)>(0x1eace0)(set);
+            if (side) ::new (set) cTSStringSet();
+            else ctx.Original<cTSStringSet *(__thiscall *)(cTSStringSet *)>(0x1eace0)(set);
             difftest::FreeRecorder frees;
-            if (side) set->Destruct();
+            if (side) set->cTSStringSet::~cTSStringSet();
             else ctx.Original<void(__thiscall *)(cTSStringSet *)>(0x1eae50)(set);
             frees.Stop();
-            summary[side] = {frees.Count(), uint32_t(uintptr_t(set->mVTable) == uintptr_t(GameAddress(cTSStringSet::kVTable))),
-                uint32_t(uintptr_t(set->mPersist.mVTable) == uintptr_t(GameAddress(cTSStringSet::kPersistVTable)))};
+            const auto *words = reinterpret_cast<const uint32_t *>(set);
+            const auto expectedSide = side ? vtpair::Side::Ours : vtpair::Side::Original;
+            summary[side] = {frees.Count(),
+                uint32_t(vtpair::IsTableOf(words[0], expectedSide, cTSStringSet::kVTable)),
+                uint32_t(vtpair::IsTableOf(words[1], expectedSide, cTSStringSet::kPersistVTable))};
         }
         if (summary[0] != summary[1]) ctx.Fail("Destruct: frees or vtables differ");
         ++ctx.cases;

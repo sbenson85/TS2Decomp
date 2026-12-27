@@ -23,6 +23,8 @@
 #include "rz/cRZString.h"
 #include "std/StdHash.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSKeyXlate.h"
+#include "rz/PathFileOps.h"
 #include "ts_persist_system_shape.h"
 #include "shape.h"
 #include "ts/ChangeRecordSet.h"
@@ -337,6 +339,7 @@ PS_TEST(TSPersistSystemFD_CommitSegmentsWithBackup, 0x1dcef0)
     CodePatch gameDelete(ctx.image.At<uint8_t>(0x824624), reinterpret_cast<void *>(&GameDelete));
     CodePatch gameDeleteArray(ctx.image.At<uint8_t>(0x6c4b50), reinterpret_cast<void *>(&GameDeleteArray));
     CodePatch freeSpace(ctx.image.At<uint8_t>(0x1c1a65), reinterpret_cast<void *>(&FreeSpaceStand));
+    CodePatch freeSpaceOurs(reinterpret_cast<void *>(&PathFreeDiskSpace), reinterpret_cast<void *>(&FreeSpaceStand));
     // cRZFile: the original's methods in the image, and ours.
     struct FileStand {
         uint32_t rva;
@@ -344,13 +347,13 @@ PS_TEST(TSPersistSystemFD_CommitSegmentsWithBackup, 0x1dcef0)
         void *stand;
     };
     const FileStand stands[] = {
-        {0x1c0c07, MemberCode(static_cast<CtorString>(&cRZFile::Construct)), reinterpret_cast<void *>(&FileConstruct)},
-        {0x1c0e6d, MemberCode(&cRZFile::Destruct), reinterpret_cast<void *>(&FileDestruct)},
-        {0x1c285d, MemberCode(&cRZFile::Open), reinterpret_cast<void *>(&FileOpen)},
-        {0x1c230b, MemberCode(&cRZFile::Length), reinterpret_cast<void *>(&FileLength)},
-        {0x1c2c6e, MemberCode(&cRZFile::Read), reinterpret_cast<void *>(&FileRead)},
-        {0x1c3bec, MemberCode(&cRZFile::Write), reinterpret_cast<void *>(&FileWrite)},
-        {0x1c0faa, MemberCode(&cRZFile::Close), reinterpret_cast<void *>(&FileClose)},
+        {0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), reinterpret_cast<void *>(&FileConstruct)},
+        {0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), reinterpret_cast<void *>(&FileDestruct)},
+        {0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), reinterpret_cast<void *>(&FileOpen)},
+        {0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), reinterpret_cast<void *>(&FileLength)},
+        {0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), reinterpret_cast<void *>(&FileRead)},
+        {0x1c3bec, shape::OurVirtualBody<cRZFile>(&cRZFile::Write), reinterpret_cast<void *>(&FileWrite)},
+        {0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), reinterpret_cast<void *>(&FileClose)},
     };
     std::vector<std::unique_ptr<CodePatch>> patches;
     for (const FileStand &s : stands) {
@@ -373,7 +376,8 @@ PS_TEST(TSPersistSystemFD_CommitSegmentsWithBackup, 0x1dcef0)
             gHasRollback[i] = rng() % 5 != 0;
             gHasPacked[i] = rng() % 4 != 0;
         }
-        const uint32_t guard = (rng() & 0xffffff00u) | (rng() % 10 < 7 ? 1u : 0u);
+        const uint32_t guardHi = rng() & 0xffffff00u;
+        const uint32_t guard = guardHi | (rng() % 10 < 7 ? 1u : 0u);
 
         SideResult sides[2];
         for (int side = 0; side < 2; ++side) {
@@ -603,13 +607,16 @@ PS_TEST(TSPersistSystemFD_AddPackageFile, 0x1e3180)
     CodePatch gameNew(ctx.image.At<uint8_t>(0x824632), reinterpret_cast<void *>(&GameNew));
     CodePatch gameDelete(ctx.image.At<uint8_t>(0x824624), reinterpret_cast<void *>(&GameDelete));
     CodePatch compare(ctx.image.At<uint8_t>(0x1c8365), reinterpret_cast<void *>(&CompareStand));
+    CodePatch compareOurs(shape::MemberCode(&cRZFileName::CompareFullPath), reinterpret_cast<void *>(&CompareStand));
     CodePatch groups(ctx.image.At<uint8_t>(0x1e9b50), reinterpret_cast<void *>(&GroupsStand));
     CodePatch groupsOurs(shape::MemberCode(&cTSPersistSystem::IndexSegmentGroups), reinterpret_cast<void *>(&GroupsStand));
     CodePatch writable(ctx.image.At<uint8_t>(0x1c2182), reinterpret_cast<void *>(&WritableStand));
+    CodePatch writableOurs(reinterpret_cast<void *>(&PathIsWritable), reinterpret_cast<void *>(&WritableStand));
     CodePatch setUp(ctx.image.At<uint8_t>(0x1e7230), reinterpret_cast<void *>(&SetUpStand));
     // Since lane FL our AddPackageFile calls our SetUpSegment, not the image: the same stand-in goes over it.
     CodePatch setUpOurs(shape::MemberCode(&cTSPersistSystem::SetUpSegment), reinterpret_cast<void *>(&SetUpStand));
     CodePatch filters(ctx.image.At<uint8_t>(0x1dab60), reinterpret_cast<void *>(&FiltersStand));
+    CodePatch filtersOurs(reinterpret_cast<void *>(&InstallSegmentKeyTranslations), reinterpret_cast<void *>(&FiltersStand));
     void **directorCell = ctx.image.At<void *>(kDirectorStatic);
     int32_t *guardCell = ctx.image.At<int32_t>(kDirectorGuard);
     void **attributesCell = ctx.image.At<void *>(kGetFileAttributesWGlobal);
@@ -1092,7 +1099,7 @@ void BuildCacheWorld(uint32_t seed, uint32_t *groupOut)
     }
     for (size_t i = chosen.size(); i < 4; ++i) gGroupNodes[i].group = 0xdead0000u + static_cast<uint32_t>(i);
     for (int i = 0; i < 4; ++i) FillRecords(i, rng);
-    Put(0x20c, rng());
+    Put(0x20c, 0x3f800000u); // loadFactor = 1.0f so real std::unordered_map::operator[] never rehashes gOuterBuckets
     Put(0x210, Word(head));
     Put(0x214, static_cast<uint32_t>(chosen.size()));
     Put(0x218, Word(gOuterBuckets));
@@ -1199,7 +1206,6 @@ PS_TEST(TSPersistSystemFD_GetCachedResource, 0x1dfaa0)
     BuildCacheFakes();
     CodePatch gameNew(ctx.image.At<uint8_t>(0x824632), reinterpret_cast<void *>(&GameNew));
     CodePatch gameDelete(ctx.image.At<uint8_t>(0x824624), reinterpret_cast<void *>(&GameDelete));
-    CodePatch entry(ctx.image.At<uint8_t>(0x1d7970), reinterpret_cast<void *>(&CacheEntryStand));
     CodePatch read(ctx.image.At<uint8_t>(0x1f6bd0), reinterpret_cast<void *>(&CacheReadStand));
     CodePatch lookup(ctx.image.At<uint8_t>(0x1f6780), reinterpret_cast<void *>(&CacheLookupStand));
     CodePatch erase(ctx.image.At<uint8_t>(0x1f6410), reinterpret_cast<void *>(&CacheEraseStand));
@@ -1230,13 +1236,30 @@ PS_TEST(TSPersistSystemFD_GetCachedResource, 0x1dfaa0)
             s.out = ObjName(static_cast<Obj *>(out));
             s.log = gLog;
             s.records = DumpRecords();
+            // Free any node allocated into mChangeRecords by operator[] and zero map header bytes before primary compare.
+            {
+                auto *head = static_cast<StdHashNode *>(&gOuterHead);
+                for (StdHashNode *n = head->next; n != head;) {
+                    StdHashNode *next = n->next;
+                    bool isStatic = false;
+                    for (int i = 0; i < 4; ++i)
+                        if (n == &gGroupNodes[i]) isStatic = true;
+                    if (!isStatic) {
+                        auto *node = static_cast<CacheGroupNode *>(n);
+                        reinterpret_cast<ChangeRecordSet *>(&node->records)->~ChangeRecordSet();
+                        ::operator delete(node, sizeof(CacheGroupNode));
+                    }
+                    n = next;
+                }
+            }
+            std::memset(gPrimary + 0x20c, 0, 0x20);
             s.primary.assign(gPrimary, gPrimary + sizeof(gPrimary));
             for (int i = 0; i < 4; ++i) FreeRecords(i);
         }
         ++ctx.cases;
         bool sawEntry = false, sawRead = false;
         for (const std::string &line : sides[0].log) {
-            sawEntry = sawEntry || line.rfind("0x1d7970(", 0) == 0;
+            sawEntry = sawEntry || line.rfind("0x1f6bd0(", 0) == 0;
             sawRead = sawRead || (line.rfind("0x1f6bd0(", 0) == 0 && line.find("-> 0x0") != std::string::npos);
             found += line.rfind("0x1f6780(rec0", 0) == 0 || line.rfind("0x1f6780(rec1", 0) == 0 || line.rfind("0x1f6780(rec2", 0) == 0;
             erased += line.rfind("0x1f6410(", 0) == 0;

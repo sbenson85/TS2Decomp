@@ -14,7 +14,9 @@
 // constructor 0x1aa630 and destroyed by 0x1aa69a at exit; both are hooked, and the game vtable 0xda233c is stored by
 // nothing else, so the static carries our vtable. The iterators' game vtables (0xda2378, 0xda23bc) are stored only by
 // the manager's slots 10 / 11 and the iterators' own members, all reached through objects our code made.
+#include "gz/cIEventHeader.h"
 #include "gz/cIGZUnknown.h"
+#include "game/owned.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,9 +29,10 @@ namespace nGZEvent {
 class cIAbstractBehaviorType : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0xfb859324;
-    // Slot 3 (ret 0x10): an event delivered to the behaviour. The connection manager passes (kConnectionChanged, 0,
-    // the event, 0) and ignores the result.
-    virtual void OnEvent(uint32_t type, uint32_t arg1, void *event, uint32_t arg3) = 0;
+    // Slot 3 (ret 0x10): an event delivered to the behaviour, with the object that sent it (a scene graph node passes
+    // its own face; no override here reads it). The connection manager passes (kConnectionChanged, 0, the event, null)
+    // and ignores the result.
+    virtual void OnEvent(uint32_t type, uint32_t arg1, void *event, cIGZUnknown *arg3) = 0;
 };
 
 // One end of a connection, as the iterators hand it out (by value: Get's hidden out pointer).
@@ -39,12 +42,33 @@ struct cConnectionInfo {
 };
 static_assert(sizeof(cConnectionInfo) == 8, "cConnectionInfo size");
 
-// The event both ends receive (built on the stack by slots 3 and 4; 0x18 bytes). Its class is the game's
-// (cConnectionChangedEvent, vtable 0xda239c, 7 slots): receivers may call it, our code only fills it.
-struct cConnectionChangedEvent {
+// The event both ends receive (built on the stack by slots 3 and 4; 0x18 bytes): the game's class
+// (cConnectionChangedEvent, vtable 0xda239c, 7 slots, an event body on cIEventHeader's table 0xd9ca58). Receivers may call
+// its slots; ours carry our table. Game-built copies (the event system clones bodies into its own memory) are reached
+// through the hooks of lane IC (cConnectionChangedEventAdapters, src/hook/tables/ClassesRound3.cpp), which run these
+// members on the game's memory.
+struct cConnectionChangedEvent : public cIEventHeader {
+public:
     static constexpr uint32_t kVTable = 0xda239c;
-    static constexpr uint32_t kType = 0x5b51e806; // the type passed to OnEvent
-    const void *mVTable;
+    static constexpr uint32_t kType = 0x5b51e806;      // the type passed to OnEvent
+    static constexpr uint32_t kEventType = 0xdb27d6d4; // slot 3's answer
+    static const void *OwnVTable(); // our vtable (vt_pairs, owned_statics)
+
+    explicit cConnectionChangedEvent(uint32_t disconnected = 0, cIAbstractBehaviorType *source = nullptr,
+                                     cIAbstractBehaviorType *target = nullptr, uint32_t sourceEvent = 0,
+                                     uint32_t targetEvent = 0)
+        : mDisconnected(disconnected), mSource(source), mTarget(target), mSourceEvent(sourceEvent), mTargetEvent(targetEvent)
+    {
+    }
+    cConnectionChangedEvent(const cConnectionChangedEvent &other); // 0x1aa5d2 (cConnectionChangedEvent.size.cpp)
+    ~cConnectionChangedEvent() override {}                                             // slot 0, 0x1aa749
+    cIEventHeader *Assign(const cIEventHeader *other) override;                            // slot 1 (stub 0x1aa849), 0x1aa6c4
+    cIEventHeader *CopyFrom(const cIEventHeader *other) override;                             // slot 2: the same stub
+    uint32_t GetEventType() const override;                                            // slot 3, 0x1aafc5
+    uint32_t GetSize() const override;                                                 // slot 4
+    uint32_t GetBodySize() const override;                                             // slot 5
+    cIEventHeader *CloneInto(void *memory) const override;                               // slot 6, 0x1aaab0
+
     uint32_t mDisconnected; // 0 connected, 1 disconnected
     cIAbstractBehaviorType *mSource;
     cIAbstractBehaviorType *mTarget;
@@ -52,6 +76,24 @@ struct cConnectionChangedEvent {
     uint32_t mTargetEvent;
 };
 static_assert(sizeof(cConnectionChangedEvent) == 0x18, "cConnectionChangedEvent size");
+static_assert(offsetof(cConnectionChangedEvent, mDisconnected) == 4, "cConnectionChangedEvent layout");
+
+// The hooked entry points of the game's own copies (__thiscall; ret 4 where the original pops an argument): each is the
+// real member, called qualified.
+struct cConnectionChangedEventAdapters {
+    static cConnectionChangedEvent *__fastcall DeletingDestructor(cConnectionChangedEvent *self, void *, uint32_t flags); // 0x1aa749
+    static cConnectionChangedEvent *__fastcall Assign(cConnectionChangedEvent *self, void *,
+                                                      const cConnectionChangedEvent *other);                              // 0x1aa6c4
+    static uint32_t __fastcall GetEventType(const cConnectionChangedEvent *self, void *);                                 // 0x1aafc5
+    static void *__fastcall CloneInto(const cConnectionChangedEvent *self, void *, void *memory);                         // 0x1aaab0
+    static cConnectionChangedEvent *__fastcall CopyConstruct(cConnectionChangedEvent *self, void *,
+                                                             const cConnectionChangedEvent *other);                      // 0x1aa5d2
+};
+
+// Our vtable under a C name (the compiler's table; the alternatenames are in cConnectionChangedEvent.cpp and
+// standalone/owned_statics.cpp).
+extern "C" const OwnedVTable ts2_cConnectionChangedEvent_vftable;
+inline const void *cConnectionChangedEvent::OwnVTable() { return &ts2_cConnectionChangedEvent_vftable; }
 
 // cIGZIterator / cIGZForwardIterator<cConnectionInfo, cGZElementByValue<cConnectionInfo>>: slots 3-6.
 class cIConnectionIterator : public cIGZUnknown {

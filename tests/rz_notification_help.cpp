@@ -1,4 +1,4 @@
-// Differential tests for nRZSTD::cNotificationHelp1 (lane MC, src/rz/cNotificationHelp1.h).
+// Differential tests for nRZSTD::cNotificationHelp1 (src/rz/cNotificationHelp1.h).
 //
 // NotificationHelp_Run: AddNotifications 0xb6d960 and RemoveNotifications 0xb6e070 against ours on objects built the
 // same on both sides (the game's vtable 0xde21d8, an id set built in place: empty, one id, several). The framework
@@ -62,6 +62,8 @@ void BuildFakes()
     F(kServerFace).Set(6, "pd", 1);
 }
 
+// The same ids on both sides: the game's side an object with the game's vtable 0xde21d8 and the set built in place,
+// ours a real object (our constructor, our vtable), called through its vtable.
 struct Object {
     explicit Object(uint32_t seed)
     {
@@ -69,13 +71,18 @@ struct Object {
         mem[0] = uint32_t(uintptr_t(GameAddress<void>(Help::kVTable)));
         ids = ::new (&mem[1]) std::set<uint32_t>;
         const unsigned n = rng() % 3 == 0 ? 0 : 1 + rng() % 6;
-        for (unsigned i = 0; i < n; ++i) ids->insert(rng() % 4 ? 0x1000 + rng() % 64 : rng());
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t id = rng() % 4 ? 0x1000 + rng() % 64 : rng();
+            ids->insert(id);
+            ours.mIds.insert(id);
+        }
     }
     ~Object() { ids->~set(); }
     Object(const Object &) = delete;
     Object &operator=(const Object &) = delete;
     uint32_t mem[3];
     std::set<uint32_t> *ids;
+    Help ours;
 };
 
 } // namespace notification_help_test
@@ -103,7 +110,7 @@ DIFF_TEST(NotificationHelp_Run, 0xb6d960)
                                                     : reinterpret_cast<cIGZUnknown *>(&F(kTarget));
             const bool remove = seed % 2 == 0;
             Object object(seed);
-            auto *help = reinterpret_cast<Help *>(object.mem);
+            Help *help = &object.ours;
             bool r;
             if (side) {
                 r = remove ? help->RemoveNotifications(server, target) : help->AddNotifications(server, target);
@@ -113,7 +120,7 @@ DIFF_TEST(NotificationHelp_Run, 0xb6d960)
             }
             Blob &b = results[side];
             b.push_back(r);
-            b.push_back(uint32_t(object.ids->size()));
+            b.push_back(uint32_t(side ? object.ours.mIds.size() : object.ids->size()));
             b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
             svcfx::gEv.clear();
             svcfx::CaptureFakes(b);

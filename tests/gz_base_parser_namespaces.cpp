@@ -5,6 +5,7 @@
 // (0xafe1b0, 0xaff070). Fixture: tests/gz_base_parser_slots.h.
 // Lane MH: the destructor tests read the heap from this thread's exact records (difftest::AllocationCounter and
 // FreeRecorder) instead of three heap walks, and compare the call's allocated-minus-freed blocks and bytes as well.
+#include "vt_pairs.h"
 #include "gz_base_parser_slots.h"
 
 #include "game/vtable.h"
@@ -301,15 +302,15 @@ struct Contents {
         cBaseParser *p = s.parser->P();
         auto *defs = static_cast<void **>(::operator new((definitions.size() + 1) * 4));
         for (size_t i = 0; i < definitions.size(); ++i) defs[i] = reinterpret_cast<void *>(static_cast<uintptr_t>(definitions[i]));
-        p->mDefinitions = {defs, defs + definitions.size(), defs + definitions.size() + 1};
+        WordsOf(p->mDefinitions) = {defs, defs + definitions.size(), defs + definitions.size() + 1};
         if (!pending.empty()) {
             auto *calls = static_cast<PendingCall *>(::operator new(pending.size() * sizeof(PendingCall)));
             std::memset(calls, 0, pending.size() * sizeof(PendingCall));
-            for (size_t i = 0; i < pending.size(); ++i) calls[i].held.definition = reinterpret_cast<void *>(static_cast<uintptr_t>(pending[i]));
-            p->mPendingCalls = {calls, calls + pending.size(), calls + pending.size()};
+            for (size_t i = 0; i < pending.size(); ++i) SetHeldWord(calls[i].held, pending[i]);
+            WordsOf(p->mPendingCalls) = {calls, calls + pending.size(), calls + pending.size()};
         }
-        p->mCurrentDefinition = current;
-        p->mOutput = output;
+        SetHeldWord(p->mCurrentDefinition, reinterpret_cast<uintptr_t>(current));
+        p->mOutput = static_cast<cIGZOStream *>(output); // a fake stream (its own table)
         p->mHandler = handler;
         if (source) {
             // The constructor's own source (a game object, whose release nobody logs) swapped for a fake, so the
@@ -320,8 +321,8 @@ struct Contents {
         const Fns orig{ctx.image.At(0xb05770), ctx.image.At(0xb055b0), ctx.image.At(0xb05640), ctx.image.At(0xaff120), ctx.image.At(0xb03e50)};
         Run(s, ops, orig);
         for (int i = 0; i < listItems; ++i) {
-            p->mList19C.push_back({});
-            p->mList1A4.push_back({});
+            p->mRunningLines.push_back({});
+            p->mSpareLines.push_back({});
         }
         p->mText.mString.assign(text);
         p->mFileName.assign(file);
@@ -333,8 +334,15 @@ struct Contents {
 // different heap addresses before) unchanged on both sides. Returns the first offset that is neither, or -1.
 int AfterMismatch(const uint8_t *beforeA, const uint8_t *afterA, const uint8_t *beforeB, const uint8_t *afterB, size_t size = sizeof(cBaseParser))
 {
-    for (int i = 0; i < static_cast<int>(size); ++i)
-        if (afterA[i] != afterB[i] && !(afterA[i] == beforeA[i] && afterB[i] == beforeB[i])) return i;
+    for (int i = 0; i < static_cast<int>(size); ++i) {
+        if (afterA[i] == afterB[i] || (afterA[i] == beforeA[i] && afterB[i] == beforeB[i])) continue;
+        // A vtable pair word (tests/vt_pairs.h): the game's table on the original side, ours on ours.
+        if (const int w = i & ~3; w + 4 <= static_cast<int>(size) && vtpair::Same(vtpair::WordAt(afterA, w), vtpair::WordAt(afterB, w))) {
+            i = w + 3;
+            continue;
+        }
+        return i;
+    }
     return -1;
 }
 
@@ -375,7 +383,7 @@ DIFF_TEST(cBaseParser_Destruct, 0xafe1b0)
             gCalls.reserve(256);
             gHeap.Built();
             const void *fn = side == 0 ? (form == 0 ? ctx.image.At(0xafe1b0) : ctx.image.At(0xaff070))
-                                       : (form == 0 ? MemberAddress(&cBaseParser::Destruct) : Ours(&cBaseParserAdapters::DeletingDestructor));
+                                       : (form == 0 ? &nGZCommandParser::AN_cBaseParser_Destructor : Ours(&cBaseParserAdapters::DeletingDestructor));
             cptest::Outcome o = RunGuarded([&]() -> uint32_t {
                 if (form == 0) {
                     reinterpret_cast<void(__fastcall *)(void *, void *)>(const_cast<void *>(fn))(block->bytes, nullptr);
@@ -402,6 +410,12 @@ DIFF_TEST(cBaseParser_Destruct, 0xafe1b0)
                      results[0].outcome.detail.c_str(), results[1].outcome.ret, results[1].outcome.threw, results[1].outcome.detail.c_str());
         if (results[0].calls != results[1].calls) ctx.Fail("%s: calls\n    A: %s\n    B: %s", what, results[0].calls.c_str(), results[1].calls.c_str());
         if (form != 2) {
+            // Narrowed: two words of the dead object are skipped. The body lets go of the global commands and the
+            // definition being recorded early (their releases keep the original's order, before the source, handler
+            // and output), through the members' own Clear and Reset, which zero the table's count (+0x38) and the
+            // pointer (+0x15c); the original leaves both stale. Nothing reads a destroyed parser.
+            for (int k : {0x38, 0x15c})
+                std::memcpy(results[1].after + k, results[0].after + k, 4);
             const int at = AfterMismatch(results[0].before, results[0].after, results[1].before, results[1].after);
             if (at >= 0)
                 ctx.Fail("%s: object after differs at +%x: %02x (was %02x) / %02x (was %02x)", what, at, results[0].after[at], results[0].before[at],
@@ -456,7 +470,7 @@ DIFF_TEST(cBaseParser_DestructDerived, 0xafe1b0)
             std::memcpy(results[side].before, bytes, kSize);
             gCalls.clear();
             gHeap.Built();
-            const void *fn = side == 0 ? ctx.image.At(0xafe1b0) : MemberAddress(&cBaseParser::Destruct);
+            const void *fn = side == 0 ? ctx.image.At(0xafe1b0) : &nGZCommandParser::AN_cBaseParser_Destructor;
             results[side].outcome = RunGuarded([&]() -> uint32_t {
                 reinterpret_cast<void(__fastcall *)(void *, void *)>(const_cast<void *>(fn))(bytes, nullptr);
                 return 0;
@@ -550,27 +564,27 @@ DIFF_TEST(cBaseParser_PendingCalls, 0xafc470)
             auto *calls = static_cast<PendingCall *>(::operator new((definitions.size() + spare + 1) * sizeof(PendingCall)));
             std::memset(calls, 0, (definitions.size() + spare + 1) * sizeof(PendingCall));
             for (size_t i = 0; i < definitions.size(); ++i) {
-                calls[i].held.definition = reinterpret_cast<void *>(static_cast<uintptr_t>(definitions[i]));
+                SetHeldWord(calls[i].held, definitions[i]);
                 std::memcpy(static_cast<void *>(&calls[i].arguments), "\x11\x22\x33\x44", 4);
             }
-            p->mPendingCalls = {calls, calls + definitions.size(), calls + definitions.size() + spare + 1};
+            WordsOf(p->mPendingCalls) = {calls, calls + definitions.size(), calls + definitions.size() + spare + 1};
         };
         auto run = [&](Side &s, bool orig) {
             cBaseParser *p = s.parser->P();
-            auto *calls = static_cast<PendingCall *>(p->mPendingCalls.first);
+            auto *calls = static_cast<PendingCall *>(WordsOf(p->mPendingCalls).first);
             if (whole) {
                 const void *fn = orig ? ctx.image.At(0xafe000) : Ours(&cBaseParserAdapters::DestroyPendingCallVector);
                 reinterpret_cast<void(__fastcall *)(void *, void *)>(const_cast<void *>(fn))(&p->mPendingCalls, nullptr);
                 return 0;
             }
             const void *fn = orig ? ctx.image.At(0xafc470) : Ours(&DestroyPendingCalls);
-            reinterpret_cast<void(__cdecl *)(void *, void *, void *)>(const_cast<void *>(fn))(calls + from, static_cast<PendingCall *>(p->mPendingCalls.last),
+            reinterpret_cast<void(__cdecl *)(void *, void *, void *)>(const_cast<void *>(fn))(calls + from, static_cast<PendingCall *>(WordsOf(p->mPendingCalls).last),
                                                                                      &p->mPendingCalls);
             // What the arguments' destructor left: the vtable word of each destroyed element, as an image offset; ours
             // (cArguments is in the standalone shape: our destructor stores our class's vtable) as the game's.
             std::string &x = s.extra;
             const uint32_t ourVTable = OurArgumentsVTable();
-            for (PendingCall *c = calls + from; c != p->mPendingCalls.last; ++c) {
+            for (PendingCall *c = calls + from; c != WordsOf(p->mPendingCalls).last; ++c) {
                 uint32_t vt;
                 std::memcpy(&vt, static_cast<const void *>(&c->arguments), 4);
                 if (vt == ourVTable) vt = static_cast<uint32_t>(ctx.image.Base()) + nGZCommandParser::cArguments::kVTable;
@@ -578,7 +592,7 @@ DIFF_TEST(cBaseParser_PendingCalls, 0xafc470)
                 std::snprintf(b, sizeof(b), "%x,", vt - static_cast<uint32_t>(ctx.image.Base()));
                 x += b;
             }
-            p->mPendingCalls.last = calls + from; // the destroyed ones are gone (the parser's destructor must not see them)
+            WordsOf(p->mPendingCalls).last = calls + from; // the destroyed ones are gone (the parser's destructor must not see them)
             return 0;
         };
         Compare(

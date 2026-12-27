@@ -85,7 +85,7 @@ public:
     void Read(ifaces::cIGZPersistReader *reader) override;   // 0x9dc310 (folded): the type-info record only
     cPersistTypeInfo GetTypeInfo() override;                  // 0xa3c160: {"cExtension", 0, 3}
     void Write(ifaces::cIGZPersistWriter *writer) override;  // 0xa3c210 (WriteExtension; see there)
-    uint32_t GetOwnerInfo() override;                         // 0xa3bf60: the owner node's, or 0
+    void *GetOwnerInfo() override;                         // 0xa3bf60: the owner node's, or 0
 
     // ---- cIExtension (15 Clone and 25 stay pure) ----
     cIGZPersistSerializableReferent *GetPersistReferent() override; // 0xa3b950
@@ -131,9 +131,9 @@ struct cExtensionAdapters {
     static uint32_t __fastcall Release(void *face, void *);                                           // 0xa3bf50
     static cPersistTypeInfo *__fastcall GetTypeInfo(void *face, void *, cPersistTypeInfo *out);       // 0xa3c160
     static uint32_t __fastcall Write(void *face, void *, ifaces::cIGZPersistWriter *writer);          // 0xa3c210
-    static uint32_t __fastcall GetOwnerInfo(void *face, void *);                                      // 0xa3bf60
+    static void *__fastcall GetOwnerInfo(void *face, void *);                                      // 0xa3bf60
     // The behaviour template's bodies (object + 0x10).
-    static void __fastcall OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3); // 0xa3bd10
+    static void __fastcall OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3); // 0xa3bd10
     static void __fastcall NotifyListeners(void *face, void *, uint32_t type, uint32_t arg1, void *data);       // 0xa3bfb0
     static bool __fastcall AskListeners(void *face, void *, uint32_t type, uint32_t arg1, void *data);          // 0xa3bbc0
     static void __fastcall Connect(void *face, void *, uint32_t event, cIGZUnknown *target, uint32_t targetEvent);    // 0xa3ba80

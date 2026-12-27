@@ -35,7 +35,7 @@ constexpr uint32_t kOldPartIid = 0x7ce7e022;
 
 template <class T> void Create(uint32_t classId, T **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, T::kIid, reinterpret_cast<void **>(out));
+    GZCOM()->GetClassObject(classId, T::kIid, reinterpret_cast<void **>(out));
 }
 
 // half a size as the original takes it: the float widened, times 0.5 as a double, rounded back.
@@ -174,7 +174,7 @@ cIGeometryNode **MakePoolWaterRectMesh(cIGeometryNode **out, int32_t columns, in
     cIBoundingVolumeBuilder *bounds = nullptr;
     Create(cBoundingVolumeBuilder::kClassId, &bounds);
     cGeometryBuilderV *oldPart = nullptr; // held by its vbptr alone (+0)
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(kOldPartClass, kOldPartIid, reinterpret_cast<void **>(&oldPart));
     // ORIGINAL-BUG: neither the node nor the mesh is checked.
     // receiver: the node (slot 32 AddPart, each part by its cIGeometryBuilder face, null when it failed)

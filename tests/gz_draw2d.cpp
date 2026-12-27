@@ -19,7 +19,8 @@
 // GetDraw2D 0x18c000. The cache pool's page (0xfeb8e0) is a seeded page of the test's.
 //
 // GZDraw2D_Slots: each side builds the object in a heap block of the same seeded bytes, the original by its constructor
-// 0x14ba80, ours by placement new, and compares every word but the three vtable words right after (the constructor's
+// 0x14ba80 (its pools by 0x14bd20, cDraw2D::Pool's default constructor), ours by placement new,
+// and compares every word but the three vtable words right after (the constructor's
 // work: the graphics system's Connect, the device ready or not). The case then installs the device fakes, records,
 // atlas pools and a clip stack alike on both sides (through the vector types, whose layout is the game's), and makes
 // 90 random calls through the object's three faces by name: the clip stack, materials and shapes, blend modes, image
@@ -28,9 +29,11 @@
 // Release on every face, CreateEngine, and the engine face as the draw context drives it (targets, clips, colours,
 // gradients, textures through atlas tiles, routes that end in DrawTriangles / DrawQuads). After every call the log gets
 // every word of the object but the vtables (vectors as counts, capacities and elements, nested vectors too) and the
-// shader constants. At the end the object is released to zero (the destructor, ReleaseDeviceObjects, the members), and
-// the log gets every fake's count and the side's heap balance.
-// GZDraw2D_Intersect: 0x150e20 (hooked as itself) on random rectangles, the output aliasing an input or not.
+// shader constants. At the end the object is released to zero (the destructor, ReleaseDeviceObjects, the members: the
+// original's pools by 0x14c3f0, cDraw2D::Pool's destructor), and the log gets every fake's count and the side's heap
+// balance.
+// GZDraw2D_Intersect: 0x150e20 (hooked as itself, through cDraw2DAdapters) on random rectangles, the output aliasing
+// an input or not.
 // GZDraw2DService_Create: the creator 0x14f2b0 on a seeded block (every byte but the vtable), and a failed allocation.
 // GZDraw2DService_Run: a service from its creator (each side's), then random slot calls: QueryInterface, AddRef /
 // Release, the id, priorities, running flag, Init (which makes the side's cDraw2D and registers its factory with a
@@ -55,6 +58,7 @@
 #include "rz/RZFixedAllocator.h"
 #include "rz/StaticGetters.h"
 #include "sg/TextureDescription.h"
+#include "word_ptr.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -661,7 +665,7 @@ void __fastcall RecUpload(void *self, void *, D::Record *record)
 {
     D *const v = View(self);
     drawfx::Note("0x152410", {drawfx::Norm(drawfx::P(self)), uint32_t(record - v->mRecords.data()), record->width,
-                              record->height, record->c, record->d, record->word1c, record->pool, record->columns,
+                              record->height, record->c, record->d, record->colorKey, record->pool, record->columns,
                               record->rows, uint32_t(record->cells.size())});
 }
 // 0x18c990: the device's limits for a texture of the format.
@@ -726,8 +730,8 @@ void MakeDeviceObjects(bool ours, void *block)
 }
 nGZEvent::cEventAttributeMap *__cdecl RecRegistry(uint32_t a, const nGZEvent::cEventAttribute *defaults)
 {
-    drawfx::Note("0x1516f0", {a, defaults->mId, drawfx::P(defaults->mName), defaults->mWord08, defaults->mWord0C,
-                              defaults->mWord10, defaults->mWord14});
+    drawfx::Note("0x1516f0", {a, defaults->mId, drawfx::P(defaults->mName), defaults->mCount, defaults->mTypeId,
+                              defaults->mKind, defaults->mDataSize});
     return &gRegistry;
 }
 
@@ -741,7 +745,7 @@ struct Patches {
     shape::StandIn draw2d{0x18c000, &nGZGraphic4::GetDraw2DCached, &RecDraw2D};
     shape::StandIn formats{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &RecFormatsManager};
     shape::StandIn imageManip{0x18d120, &nGZGraphic4::GetImageManipCached, &RecImageManip};
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn pixelFormat{0x18a7f0, &nGZGraphic4::GetPixelFormatForColorType, &RecPixelFormat};
     shape::StandIn vertexFormats{0x18dcf0, &nGZGraphic4::GetVertexFormatsManagerCached, &RecVertexFormats};
     shape::StandIn shaderCompiler{0x18ddf0, &nGZGraphic4::GetShaderProgramsManagerCached, &RecShaderCompiler};
@@ -1069,7 +1073,7 @@ void Populate(void *block, std::mt19937 &rng)
         gRecordBuffers[i].value[2] = r.height = 1 + rng() % 200;
         gRecordBuffers[i].value[3] = rng() % 10;
         if (!r.bufferUncounted) ++gRecordBuffers[i].refs;
-        r.word1c = rng();
+        r.colorKey = rng();
         if (rng() % 6 == 0) continue; // not placed (pool 3)
         // Cells from the pool's atlases (an atlas with a region has a texture), each a real region of its tree.
         const unsigned pool = rng() % 3;
@@ -1212,12 +1216,12 @@ void EngineStep(std::mt19937 &rng, cIGZDrawContextEngine *e, int &target)
     }
     case 5: {
         const uint32_t values[] = {0, 1, 2, 3, 4, 0xffffffffu};
-        e->vf8(values[rng() % 6]);
+        e->SetBlendMode(values[rng() % 6]);
         break;
     }
-    case 6: e->vf9(uint8_t(rng() % 3 ? rng() % 2 : rng())); break;
-    case 7: e->vf10(uint8_t(rng() % 3 ? rng() % 2 : rng())); break;
-    case 8: e->vf11(uint8_t(rng() % 2)); break;
+    case 6: e->SetPremultipliedAlpha(uint8_t(rng() % 3 ? rng() % 2 : rng())); break;
+    case 7: e->SetTextureModulate(uint8_t(rng() % 3 ? rng() % 2 : rng())); break;
+    case 8: e->SetAntialias(uint8_t(rng() % 2)); break;
     case 9: {
         if (rng() % 4 == 0) {
             e->SetGradient(nullptr, 0.0f, 0.0f);
@@ -1251,9 +1255,9 @@ void EngineStep(std::mt19937 &rng, cIGZDrawContextEngine *e, int &target)
         e->SetTextureClip(&r);
         break;
     }
-    case 14: e->vf17(); break;
-    case 15: e->vf18(); break;
-    case 16: e->vf19(); break;
+    case 14: e->Flush(); break;
+    case 15: e->BeginBatch(); break;
+    case 16: e->EndBatch(); break;
     case 17: case 18: {
         if (!t) break;
         const uint32_t kinds[] = {6, 6, 3, 3, 1};
@@ -1274,7 +1278,7 @@ void EngineStep(std::mt19937 &rng, cIGZDrawContextEngine *e, int &target)
 
 // ---- the 0x20-byte pool the hardware caches come from (0xfeb8e0, lane OL) ----
 
-constexpr uint32_t kCachePool = cDraw2DBufferHardwareCache::kPoolRva;
+constexpr uint32_t kCachePool = 0xfeb8e0; // ts2_rva_feb8e0, cDraw2DBufferHardwareCache::Pool()
 constexpr uint32_t kPoolPage = 0x2000, kPoolBlocks = (kPoolPage - 16) / 0x20, kPoolBusy = 60;
 uint8_t *gPoolPage;
 
@@ -1483,7 +1487,7 @@ void RunSide(bool ours, uint32_t seed)
             const int32_t r = PickRecord(rng, v);
             if (r >= 0 && !v->mRecords[size_t(r)].buffer) break; // the buffer is used unchecked
             void *const bits = reinterpret_cast<void *>(uintptr_t(0x6b000000u + (rng() % 16) * 0x100u));
-            void *const format = reinterpret_cast<void *>(uintptr_t(kFormatTag + 0x1000 + rng() % 8));
+            auto *const format = reinterpret_cast<cIPixelFormat *>(uintptr_t(kFormatTag + 0x1000 + rng() % 8));
             d->SetRecordPixels(r, bits, format, rng() % 64, rng() % 64, rng() % 64 * 4, &g);
             break;
         }
@@ -1551,12 +1555,12 @@ void RunSide(bool ours, uint32_t seed)
                 // the object goes): the connection change alone. Ours is our template's, called by name.
                 using Template = nGZEvent::cAbstractBehaviorTypeST<cIDraw2D, cDraw2DBehaviorTraits>;
                 if (ours)
-                    static_cast<Template *>(v)->Template::OnEvent(type, a1, gEventData, a3);
+                    static_cast<Template *>(v)->Template::OnEvent(type, a1, gEventData, AsPtr(a3));
                 else
                     reinterpret_cast<void(__thiscall *)(void *, uint32_t, uint32_t, void *, uint32_t)>(
                         GameAddress<void>(0x1500a0))(block, type, a1, gEventData, a3);
             } else {
-                d->OnEvent(type, a1, gEventData, a3);
+                d->OnEvent(type, a1, gEventData, AsPtr(a3));
             }
             break;
         }
@@ -1584,9 +1588,9 @@ void RunSide(bool ours, uint32_t seed)
             NoteIdRange(d->GetEventIds());
             const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], rng()};
             const nGZEvent::cEventAttribute a = d->GetEventAttribute(ids[rng() % 4]);
-            drawfx::Note("attribute", {a.mId, drawfx::P(a.mName), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
-            d->SetAttribute(rng(), rng(), rng());
-            d->GetAttribute(rng(), rng(), rng());
+            drawfx::Note("attribute", {a.mId, drawfx::P(a.mName), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
+            d->SetAttribute(rng(), rng(), AsPtr(rng()));
+            d->GetAttribute(AsPtr(rng()), rng(), rng());
             break;
         }
         case 32: case 33: {
@@ -1725,7 +1729,7 @@ DIFF_TEST(GZDraw2D_Slots, 0x14ba80)
     // PushClip 0x1511e0, PopClip 0x151180, PushClipOrigin 0x151350, DrawLine 0x150f20, FillRect 0x14f0b0, FillTriangle
     // 0x14eee0, FillQuad 0x14efc0, SetBlendMode 0x151c40, DrawImageAt 0x14df20, DrawRecordAt 0x14deb0, Tick 0x14ee00,
     // AddRefRecord 0x14eec0, ReleaseRecord 0x151940, ApplyDrawState 0x151fa0, LockBatch 0x1519c0, DrawBatch 0x14ee30,
-    // GetClipDepth 0x14e710, GetClipOrigin 0x14e740, GetClipRect 0x14e6f0, GetRecordInfo 0x150140, the engine's vf19
+    // GetClipDepth 0x14e710, GetClipOrigin 0x14e740, GetClipRect 0x14e6f0, GetRecordInfo 0x150140, the engine's EndBatch
     // 0x151a60, OnTargetSet 0x14f960, ApplyState 0x14fd00, SetViewport 0x14fc20, SetProjection 0x14fb60,
     // GetTextureTiles 0x14f6f0, SelectTile 0x14fb10, DrawTriangles 0x14f580, DrawQuads 0x14f390, CreateEngine 0x14ea70,
     // the helpers ApplyTopClip 0x151d20, ReleaseDeviceObjects 0x152180, Intersect 0x150e20, the event manager's cell
@@ -1789,7 +1793,7 @@ DIFF_TEST(GZDraw2D_Intersect, 0x150e20)
         cGZRect *const outA = alias == 1 ? &ia : alias == 2 ? &ib : &oa;
         cGZRect *const outB = alias == 1 ? &ja : alias == 2 ? &jb : &ob;
         const bool ra = original(outA, &ia, &ib);
-        const bool rb = D::Intersect(outB, nullptr, &ja, &jb);
+        const bool rb = nGZGraphic4::cDraw2DAdapters::Intersect(outB, nullptr, &ja, &jb);
         ++ctx.cases;
         if (ra != rb || std::memcmp(outA, outB, sizeof(cGZRect)) != 0 || std::memcmp(&ia, &ja, sizeof(cGZRect)) != 0 ||
             std::memcmp(&ib, &jb, sizeof(cGZRect)) != 0) {

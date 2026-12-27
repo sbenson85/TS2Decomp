@@ -2,45 +2,34 @@
 
 #include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
+#include "ifaces/FamilyStringReader.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZSerializable.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ifaces/cIGZVariant.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ifaces/cITSPersistSystem.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/ServiceGetters.h"
 
-#include <bit>
 #include <new>
 
 // ---- one entry ----
 
 // An entry is 0, two empty strings (the shape the game's temporaries and the stream's fill value have).
-cTSFloatConstantPair::cTSFloatConstantPair() : mValue(0.0f)
-{
-    mName.Construct();
-    mDescription.Construct();
-}
+cTSFloatConstantPair::cTSFloatConstantPair() : mValue(0.0f) {}
 
 // 0x4df1c0 is the destructor body: the description then the name.
-cTSFloatConstantPair::~cTSFloatConstantPair()
-{
-    mDescription.Destruct();
-    mName.Destruct();
-}
+cTSFloatConstantPair::~cTSFloatConstantPair() = default;
 
-cTSFloatConstantPair::cTSFloatConstantPair(const cTSFloatConstantPair &other) : mValue(other.mValue)
-{
-    mName.Construct(other.mName, 0, UINT32_MAX);
-    mDescription.Construct(other.mDescription, 0, UINT32_MAX);
-}
+cTSFloatConstantPair::cTSFloatConstantPair(const cTSFloatConstantPair &other) = default;
 
 // The shifts of Remove (0x4df760) copy the value and the text of both strings (SString::AssignText 0x26be10), nothing else.
 void cTSFloatConstantPair::AssignContents(const cTSFloatConstantPair &other)
 {
     mValue = other.mValue;
-    mName.mString = other.mName.mString;
-    mDescription.mString = other.mDescription.mString;
+    mName.Copy(other.mName);
+    mDescription.Copy(other.mDescription);
 }
 
 cTSFloatConstantPair &cTSFloatConstantPair::operator=(const cTSFloatConstantPair &other)
@@ -55,7 +44,7 @@ cTSFloatConstantPair &cTSFloatConstantPair::operator=(const cTSFloatConstantPair
 bool cTSFloatConstantPair::Read(ifaces::cIGZIStream *stream)
 {
     // Slot 20 of the stream is its metadata object (the one Read of the array installed); its slot 78 points at the version.
-    const uint32_t version = *RawSlot<78, const uint32_t *>(RawSlot<20, void *>(stream));
+    const uint32_t version = *As<ifaces::cIGZVariant>(As<ifaces::cIGZIStream>(stream)->GetMetadata())->AsUint32Ref();
     if (version >= cTSFloatConstants::kNewStringVersion) {
         stream->GetGZStr(&mName);
         stream->GetFloat32(&mValue);
@@ -63,9 +52,9 @@ bool cTSFloatConstantPair::Read(ifaces::cIGZIStream *stream)
     } else {
         void *reader = nullptr;
         if (stream->QueryInterface(cTSFloatConstants::kStreamStringsId, &reader)) {
-            RawSlot<20, uint32_t>(reader, &mName); // the reader's string slot (reads one string into the argument)
+            As<ifaces::FamilyStringReader>(reader)->ReadStringInto(&mName); // reads one string into the argument
             stream->GetFloat32(&mValue);
-            if (version >= 1) RawSlot<20, uint32_t>(reader, &mDescription);
+            if (version >= 1) As<ifaces::FamilyStringReader>(reader)->ReadStringInto(&mDescription);
         }
         if (reader) As<cIGZUnknown>(reader)->Release();
     }
@@ -84,7 +73,7 @@ bool cTSFloatConstantPair::Write(ifaces::cIGZOStream *stream)
 // ---- construction and destruction ----
 
 // 0x4df0c0: the compiler installs the vtable; the padding bytes at +9 are left as they were.
-cTSFloatConstants::cTSFloatConstants() : mRefCount(0), mDirty(0), mEntries() {}
+cTSFloatConstants::cTSFloatConstants() : mRefCount(0), mDirty(false), mEntries() {}
 
 // The body 0x4df260 (the vtable, then the entries' destruction) and slot 19's scalar deleting form 0x4df2a0.
 cTSFloatConstants::~cTSFloatConstants() = default;
@@ -129,12 +118,11 @@ uint32_t cTSFloatConstants::DropReference()
 // ---- cIGZSerializable ----
 
 namespace {
-// The stream's metadata object the format version travels in (UtilObjectB, 0x14 bytes), given to the stream (SetMetadata
+// The stream's metadata object the format version travels in (a uint32 cRZVariant), given to the stream (SetMetadata
 // keeps it). A failed allocation hands the stream a null.
-UtilObjectB *NewMetadata(uint32_t version)
+cRZVariant *NewMetadata(uint32_t version)
 {
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(version);
+    auto *metadata = new cRZVariant(uint32_t(version));
     return metadata;
 }
 } // namespace
@@ -207,7 +195,7 @@ void cTSFloatConstants::SetFloat(const char *name, float value)
     if (cTSFloatConstantPair *entry = Find(name)) {
         if (!(entry->mValue == value)) {
             entry->mValue = value;
-            mDirty = 1;
+            mDirty = true;
         }
         return;
     }
@@ -215,7 +203,7 @@ void cTSFloatConstants::SetFloat(const char *name, float value)
     fresh.mName.FromChar(name);
     fresh.mValue = value;
     mEntries.push_back(fresh);
-    mDirty = 1;
+    mDirty = true;
 }
 
 // 0x4df380
@@ -245,7 +233,7 @@ void cTSFloatConstants::Remove(const char *name)
         if (mEntries[i].mName.IsEqual(name, false)) {
             for (size_t j = i + 1; j < mEntries.size(); ++j) mEntries[j - 1].AssignContents(mEntries[j]);
             mEntries.pop_back();
-            mDirty = 1;
+            mDirty = true;
         } else {
             ++i;
         }
@@ -256,7 +244,7 @@ void cTSFloatConstants::Remove(const char *name)
 void cTSFloatConstants::Clear()
 {
     mEntries.clear();
-    mDirty = 1;
+    mDirty = true;
 }
 
 // ---- the resource service ----
@@ -264,7 +252,7 @@ void cTSFloatConstants::Clear()
 namespace {
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 } // namespace
 
@@ -273,27 +261,27 @@ void cTSFloatConstants::Load(void *segment, uint32_t instance)
 {
     Clear();
     PersistSystem()->ReadResourceFromSegment(static_cast<cIGZSerializable *>(this), segment, instance, 0); // slot 73 takes the resource as a plain pointer
-    mDirty = 0;
+    mDirty = false;
 }
 
 // 0x4df880: only into a file reference that says (its slot 9) it can be written.
 void cTSFloatConstants::Save(void *fileRef, uint32_t instance)
 {
     if (!fileRef) return;
-    if (!RawSlot<9, bool>(fileRef)) return;
-    PersistSystem()->WriteResourceToFileRef(reinterpret_cast<ifaces::cIGZSerializable *>(static_cast<cIGZSerializable *>(this)),
-                                            static_cast<ifaces::cITSObjectFileRef *>(fileRef), instance);
+    if (!static_cast<cITSObjectFileRef *>(fileRef)->HasWritableSegment()) return;
+    PersistSystem()->WriteResourceToFileRef(As<ifaces::cIGZSerializable>(static_cast<cIGZSerializable *>(this)),
+                                            static_cast<cITSObjectFileRef *>(fileRef), instance);
 }
 
-// slots 16 and 17 (folded 0x1480a0 / 0x1489f0): the byte as it is
+// slots 16 and 17 (folded 0x1480a0 / 0x1489f0)
 bool cTSFloatConstants::IsDirty()
 {
-    return std::bit_cast<bool>(mDirty);
+    return mDirty;
 }
 
 void cTSFloatConstants::SetDirty(bool dirty)
 {
-    mDirty = std::bit_cast<uint8_t>(dirty);
+    mDirty = dirty;
 }
 
 // ---- the RVA hooks' adapters ----

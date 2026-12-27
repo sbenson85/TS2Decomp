@@ -431,5 +431,23 @@ class MapRows(unittest.TestCase):
         self.assertEqual(rows["0x5"], {"rva": "0x5", "subsystem": "other", "basis": "unassigned"})
 
 
+class FrameworkMisfilingRules(unittest.TestCase):
+    def test_previously_misfiled_classes(self):
+        self.assertEqual(SS.rule_subsystem("cRZCookieManager"), "network-web")
+        self.assertEqual(SS.rule_subsystem("cRZMessage2NetStandard"), "network-web")
+        self.assertEqual(SS.rule_subsystem("cRZCursorResource"), "persist-dbpf")
+        self.assertEqual(SS.rule_subsystem("cRZCursorResourceFactory"), "persist-dbpf")
+        self.assertEqual(SS.rule_subsystem("cRZStringResourceFactory"), "persist-dbpf")
+        self.assertEqual(SS.rule_subsystem("?$cSLTokenField VcRZString"), "persist-dbpf")
+        self.assertEqual(SS.rule_subsystem("cGZBufferResource"), "persist-dbpf")
+        self.assertEqual(SS.rule_subsystem("cGZBuffer"), "rendering-gfx")
+        self.assertEqual(SS.rule_subsystem("cGZTransientBuffer"), "rendering-gfx")
+        self.assertEqual(SS.rule_subsystem("cRenderGroupsVisibilityQueryFilter"), "scenegraph")
+        self.assertEqual(SS.rule_subsystem("cGZCommandParameterSet"), "command-parser")
+        self.assertEqual(SS.rule_subsystem("?$cAbstractBehaviorTypeT VcITSConfigurationManager"), "sim-core")
+        self.assertEqual(SS.rule_subsystem("?$cAbstractBehaviorTypeT VcITSScreenGrab"), "ui-game")
+        self.assertEqual(SS.rule_subsystem("?$cAbstractBehaviorTypeT VcITSMainToolbar"), "ui-game")
+
+
 if __name__ == "__main__":
     unittest.main()

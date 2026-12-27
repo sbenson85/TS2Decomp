@@ -13,7 +13,7 @@
 
 namespace nGZSceneGraph {
 
-class cDefaultDisplayListRenderStrategy final : public cIDisplayListRenderStrategy {
+class cDefaultDisplayListRenderStrategy : public cIDisplayListRenderStrategy {
 public:
     static constexpr uint32_t kIid = 0xbf077fd; // the strategy interface (QueryInterface also answers 1)
 

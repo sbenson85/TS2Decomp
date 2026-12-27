@@ -1,126 +1,122 @@
 #include "ts/cTSCompDescription.h"
+#include "ts/cTSCameraEffect.h"
 #include "ts/cTSDecalEffect.h"
 #include "ts/cTSLightEffect.h"
 #include "ts/cTSModelEffect.h"
+#include "ts/cTSScreenEffect.h"
 #include "ts/cTSSequenceEffect.h"
 #include "ts/cTSSoundEffect.h"
 #include "ts/cTSWaterEffect.h"
 
 #include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cIGZIStream.h"
+#include "gz/cIGZOStream.h"
 #include "rz/cRZString.h"
 
-// The effect component descriptions (lane IT): the stream helpers and the description structs' serializers. The reads that
-// mask a value (the flags) read into a temporary that starts as the stream pointer, as the originals read into their own
-// stream argument's stack slot: a stream that fails without writing leaves that.
+// The effect component descriptions (lane IT): the stream helpers and the description structs' serializers (reading from a
+// cIGZIStream, writing to a cIGZOStream). The reads that mask a value (the flags) read into a zeroed temporary: a stream
+// that fails without writing yields no flags.
 
 namespace fxdesc {
 
-namespace {
-uint32_t Initial(void *stream)
+void GetSint8(cIGZIStream *stream, uint8_t *value)
 {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stream));
+    stream->GetSint8(reinterpret_cast<int8_t *>(value));
 }
-} // namespace
-
-void GetSint8(void *stream, uint8_t *value)
+void PutSint8(cIGZOStream *stream, uint8_t value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint8_t *)>(stream, 4)(stream, value);
+    stream->SetSint8(static_cast<int8_t>(value));
 }
-void PutSint8(void *stream, uint8_t value)
-{
-    VirtualSlot<bool(__thiscall *)(void *, uint8_t)>(stream, 4)(stream, value);
-}
-void GetColor(void *stream, Color *c)
+void GetColor(cIGZIStream *stream, Color *c)
 {
     GetFloat(stream, &c->r);
     GetFloat(stream, &c->g);
     GetFloat(stream, &c->b);
 }
-void PutColor(void *stream, const Color &c)
+void PutColor(cIGZOStream *stream, const Color &c)
 {
     PutFloat(stream, c.r);
     PutFloat(stream, c.g);
     PutFloat(stream, c.b);
 }
-void GetUint8(void *stream, uint8_t *value)
+void GetUint8(cIGZIStream *stream, uint8_t *value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint8_t *)>(stream, 5)(stream, value);
+    stream->GetUint8(value);
 }
-void GetSint16(void *stream, int16_t *value)
+void GetSint16(cIGZIStream *stream, int16_t *value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, int16_t *)>(stream, 6)(stream, value);
+    stream->GetSint16(value);
 }
-void GetUint16(void *stream, uint16_t *value)
+void GetUint16(cIGZIStream *stream, uint16_t *value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint16_t *)>(stream, 7)(stream, value);
+    stream->GetUint16(value);
 }
-void GetUint32(void *stream, uint32_t *value)
+void GetUint32(cIGZIStream *stream, uint32_t *value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t *)>(stream, 9)(stream, value);
+    stream->GetUint32(value);
 }
-void GetFloat(void *stream, float *value)
+void GetFloat(cIGZIStream *stream, float *value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, float *)>(stream, 12)(stream, value);
+    stream->GetFloat32(value);
 }
-void PutUint8(void *stream, uint8_t value)
+void PutUint8(cIGZOStream *stream, uint8_t value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint8_t)>(stream, 5)(stream, value);
+    stream->SetUint8(value);
 }
-void PutSint16(void *stream, int16_t value)
+void PutSint16(cIGZOStream *stream, int16_t value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, int16_t)>(stream, 6)(stream, value);
+    stream->SetSint16(value);
 }
-void PutUint16(void *stream, uint16_t value)
+void PutUint16(cIGZOStream *stream, uint16_t value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint16_t)>(stream, 7)(stream, value);
+    stream->SetUint16(value);
 }
-void PutUint32(void *stream, uint32_t value)
+void PutUint32(cIGZOStream *stream, uint32_t value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, uint32_t)>(stream, 9)(stream, value);
+    stream->SetUint32(value);
 }
-void PutFloat(void *stream, float value)
+void PutFloat(cIGZOStream *stream, float value)
 {
-    VirtualSlot<bool(__thiscall *)(void *, float)>(stream, 12)(stream, value);
+    stream->SetFloat32(value);
 }
-void GetVector2(void *stream, Vector2 *v)
+void GetVector2(cIGZIStream *stream, Vector2 *v)
 {
     GetFloat(stream, &v->x);
     GetFloat(stream, &v->y);
 }
-void PutVector2(void *stream, const Vector2 &v)
+void PutVector2(cIGZOStream *stream, const Vector2 &v)
 {
     PutFloat(stream, v.x);
     PutFloat(stream, v.y);
 }
 
-void GetVector3(void *stream, Vector3 *v)
+void GetVector3(cIGZIStream *stream, Vector3 *v)
 {
     GetFloat(stream, &v->x);
     GetFloat(stream, &v->y);
     GetFloat(stream, &v->z);
 }
-void PutVector3(void *stream, const Vector3 &v)
+void PutVector3(cIGZOStream *stream, const Vector3 &v)
 {
     PutFloat(stream, v.x);
     PutFloat(stream, v.y);
     PutFloat(stream, v.z);
 }
-void GetText(void *stream, std::string *text)
+void GetText(cIGZIStream *stream, std::string *text)
 {
     cRZString &buffer = EffectsReadBuffer();
-    VirtualSlot<bool(__thiscall *)(void *, cRZString *)>(stream, 15)(stream, &buffer);
+    stream->GetGZStr(&buffer);
     if (text != &buffer.mString) text->assign(buffer.mString.c_str(), buffer.mString.size());
 }
-void PutText(void *stream, const std::string &text)
+void PutText(cIGZOStream *stream, const std::string &text)
 {
-    VirtualSlot<bool(__thiscall *)(void *, const char *)>(stream, 14)(stream, text.c_str());
+    stream->SetRZCharStr(text.c_str());
 }
 
-// The flags word: read, then masked to `mask`.
-uint32_t GetMasked(void *stream, uint32_t mask)
+// The flags word: read, then cut to its defined bits.
+uint32_t GetFlags(cIGZIStream *stream, uint32_t mask)
 {
-    uint32_t value = Initial(stream);
+    uint32_t value = 0;
     GetUint32(stream, &value);
     return value & mask;
 }
@@ -132,65 +128,65 @@ using namespace fxdesc;
 // ---- brush (type 4) ----
 
 // 0xbf89e0
-void __cdecl cTSBrushDescription::Read(void *stream, uint32_t, cTSBrushDescription *d)
+void __cdecl cTSBrushDescription::Read(cIGZIStream *stream, uint32_t, cTSBrushDescription *d)
 {
     GetUint32(stream, &d->mFlags);
-    GetFloat(stream, &d->mFloat4);
-    GetFloat(stream, &d->mFloat8);
-    GetUint8(stream, &d->mByteC);
-    GetUint32(stream, &d->mValue10);
-    GetVector2(stream, &d->mVector14);
-    GetVector2(stream, &d->mVector1C);
-    GetFloat(stream, &d->mFloat24);
+    GetFloat(stream, &d->mRate);
+    GetFloat(stream, &d->mLength);
+    GetUint8(stream, &d->mApplies);
+    GetUint32(stream, &d->mZoom);
+    GetVector2(stream, &d->mStrength);
+    GetVector2(stream, &d->mWidth);
+    GetFloat(stream, &d->mLevel);
 }
 
 // 0xbf8ba0
-void __cdecl cTSBrushDescription::Write(void *stream, const cTSBrushDescription *d)
+void __cdecl cTSBrushDescription::Write(cIGZOStream *stream, const cTSBrushDescription *d)
 {
     PutUint32(stream, d->mFlags);
-    PutFloat(stream, d->mFloat4);
-    PutFloat(stream, d->mFloat8);
-    PutUint8(stream, d->mByteC);
-    PutUint32(stream, d->mValue10);
-    PutVector2(stream, d->mVector14);
-    PutVector2(stream, d->mVector1C);
-    PutFloat(stream, d->mFloat24);
+    PutFloat(stream, d->mRate);
+    PutFloat(stream, d->mLength);
+    PutUint8(stream, d->mApplies);
+    PutUint32(stream, d->mZoom);
+    PutVector2(stream, d->mStrength);
+    PutVector2(stream, d->mWidth);
+    PutFloat(stream, d->mLevel);
 }
 
 // ---- scrubber (type 5) ----
 
 // 0xbfa0a0
-void __cdecl cTSScrubberDescription::Read(void *stream, uint32_t, cTSScrubberDescription *d)
+void __cdecl cTSScrubberDescription::Read(cIGZIStream *stream, uint32_t, cTSScrubberDescription *d)
 {
-    d->mFlags = GetMasked(stream, 0xf);
-    GetUint32(stream, &d->mValue4);
-    GetUint32(stream, &d->mValue8);
-    GetUint32(stream, &d->mValueC);
-    GetFloat(stream, &d->mFloat10);
-    GetFloat(stream, &d->mFloat14);
-    GetUint32(stream, &d->mValue18);
-    GetUint32(stream, &d->mValue1C);
-    GetFloat(stream, &d->mFloat20);
-    GetVector2(stream, &d->mVector24);
-    GetFloat(stream, &d->mFloat2C);
-    GetFloat(stream, &d->mFloat30);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
+    GetUint32(stream, &d->mUnidentified04);
+    GetUint32(stream, &d->mUnidentified08);
+    GetUint32(stream, &d->mUnidentified0C);
+    GetFloat(stream, &d->mUnidentified10);
+    GetFloat(stream, &d->mUnidentified14);
+    GetUint32(stream, &d->mUnidentified18);
+    GetUint32(stream, &d->mUnidentified1C);
+    GetFloat(stream, &d->mUnidentified20);
+    GetVector2(stream, &d->mUnidentified24);
+    GetFloat(stream, &d->mUnidentified2C);
+    GetFloat(stream, &d->mUnidentified30);
 }
 
 // 0xbfa1f0
-void __cdecl cTSScrubberDescription::Write(void *stream, const cTSScrubberDescription *d)
+void __cdecl cTSScrubberDescription::Write(cIGZOStream *stream, const cTSScrubberDescription *d)
 {
     PutUint32(stream, d->mFlags);
-    PutUint32(stream, d->mValue4);
-    PutUint32(stream, d->mValue8);
-    PutUint32(stream, d->mValueC);
-    PutFloat(stream, d->mFloat10);
-    PutFloat(stream, d->mFloat14);
-    PutUint32(stream, d->mValue18);
-    PutUint32(stream, d->mValue1C);
-    PutFloat(stream, d->mFloat20);
-    PutVector2(stream, d->mVector24);
-    PutFloat(stream, d->mFloat2C);
-    PutFloat(stream, d->mFloat30);
+    PutUint32(stream, d->mUnidentified04);
+    PutUint32(stream, d->mUnidentified08);
+    PutUint32(stream, d->mUnidentified0C);
+    PutFloat(stream, d->mUnidentified10);
+    PutFloat(stream, d->mUnidentified14);
+    PutUint32(stream, d->mUnidentified18);
+    PutUint32(stream, d->mUnidentified1C);
+    PutFloat(stream, d->mUnidentified20);
+    PutVector2(stream, d->mUnidentified24);
+    PutFloat(stream, d->mUnidentified2C);
+    PutFloat(stream, d->mUnidentified30);
 }
 
 // ---- sound (type 7) ----
@@ -202,43 +198,43 @@ cITSComponentEffect *cTSSoundDescription::CreateEffect()
 }
 
 // 0xbf2580
-void __cdecl cTSSoundDescription::Read(void *stream, uint32_t, cTSSoundDescription *d)
+void __cdecl cTSSoundDescription::Read(cIGZIStream *stream, uint32_t, cTSSoundDescription *d)
 {
-    d->mFlags = GetMasked(stream, 3);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
     GetUint32(stream, &d->mSound);
-    GetFloat(stream, &d->mFloat8);
-    GetFloat(stream, &d->mFloatC);
-    GetFloat(stream, &d->mFloat10);
+    GetFloat(stream, &d->mRepeatPeriod);
+    GetFloat(stream, &d->mDuration);
+    GetFloat(stream, &d->mVolume);
 }
 
 // 0xbf2720
-void __cdecl cTSSoundDescription::Write(void *stream, const cTSSoundDescription *d)
+void __cdecl cTSSoundDescription::Write(cIGZOStream *stream, const cTSSoundDescription *d)
 {
     PutUint32(stream, d->mFlags);
     PutUint32(stream, d->mSound);
-    PutFloat(stream, d->mFloat8);
-    PutFloat(stream, d->mFloatC);
-    PutFloat(stream, d->mFloat10);
+    PutFloat(stream, d->mRepeatPeriod);
+    PutFloat(stream, d->mDuration);
+    PutFloat(stream, d->mVolume);
 }
 
 // ---- game (type 9) ----
 
 // 0xbfa350
-void __cdecl cTSGameDescription::Read(void *stream, uint32_t, cTSGameDescription *d)
+void __cdecl cTSGameDescription::Read(cIGZIStream *stream, uint32_t, cTSGameDescription *d)
 {
-    d->mFlags = GetMasked(stream, 7);
-    GetUint32(stream, &d->mValue4);
-    GetUint32(stream, &d->mValue8);
-    GetFloat(stream, &d->mFloatC);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
+    GetUint32(stream, &d->mUnidentified04);
+    GetUint32(stream, &d->mUnidentified08);
+    GetFloat(stream, &d->mUnidentified0C);
 }
 
 // 0xbfa460
-void __cdecl cTSGameDescription::Write(void *stream, const cTSGameDescription *d)
+void __cdecl cTSGameDescription::Write(cIGZOStream *stream, const cTSGameDescription *d)
 {
     PutUint32(stream, d->mFlags);
-    PutUint32(stream, d->mValue4);
-    PutUint32(stream, d->mValue8);
-    PutFloat(stream, d->mFloatC);
+    PutUint32(stream, d->mUnidentified04);
+    PutUint32(stream, d->mUnidentified08);
+    PutFloat(stream, d->mUnidentified0C);
 }
 
 // ---- water (type 12) ----
@@ -250,43 +246,35 @@ cITSComponentEffect *cTSWaterDescription::CreateEffect()
 }
 
 // 0xbf6ef0
-void __cdecl cTSWaterDescription::Read(void *stream, uint32_t, cTSWaterDescription *d)
+void __cdecl cTSWaterDescription::Read(cIGZIStream *stream, uint32_t, cTSWaterDescription *d)
 {
-    d->mFlags = GetMasked(stream, 1);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
     if (d->mFlags & 1) {
-        GetUint8(stream, &d->mByte8);
-        GetUint8(stream, &d->mByte9);
-        GetSint16(stream, &d->mShortA);
-        GetFloat(stream, &d->mFloat14);
-        GetFloat(stream, &d->mFloat18);
-        GetFloat(stream, &d->mFloat1C);
-        GetFloat(stream, &d->mFloat20);
-        GetFloat(stream, &d->mFloat24);
+        GetUint8(stream, &d->mCols);
+        GetUint8(stream, &d->mRows);
+        GetSint16(stream, &d->mMode);
+        for (float &p : d->mParams) GetFloat(stream, &p);
         return;
     }
-    GetFloat(stream, &d->mFloat8);
-    GetFloat(stream, &d->mFloatC);
-    GetFloat(stream, &d->mFloat10);
+    GetFloat(stream, &d->mSplashSize);
+    GetFloat(stream, &d->mSplashStrength);
+    GetFloat(stream, &d->mSplashInterval);
 }
 
 // 0xbf71a0
-void __cdecl cTSWaterDescription::Write(void *stream, const cTSWaterDescription *d)
+void __cdecl cTSWaterDescription::Write(cIGZOStream *stream, const cTSWaterDescription *d)
 {
     PutUint32(stream, d->mFlags);
     if (d->mFlags & 1) {
-        PutUint8(stream, d->mByte8);
-        PutUint8(stream, d->mByte9);
-        PutSint16(stream, d->mShortA);
-        PutFloat(stream, d->mFloat14);
-        PutFloat(stream, d->mFloat18);
-        PutFloat(stream, d->mFloat1C);
-        PutFloat(stream, d->mFloat20);
-        PutFloat(stream, d->mFloat24);
+        PutUint8(stream, d->mCols);
+        PutUint8(stream, d->mRows);
+        PutSint16(stream, d->mMode);
+        for (float p : d->mParams) PutFloat(stream, p);
         return;
     }
-    PutFloat(stream, d->mFloat8);
-    PutFloat(stream, d->mFloatC);
-    PutFloat(stream, d->mFloat10);
+    PutFloat(stream, d->mSplashSize);
+    PutFloat(stream, d->mSplashStrength);
+    PutFloat(stream, d->mSplashInterval);
 }
 
 // ---- sequence (type 6) ----
@@ -298,14 +286,14 @@ cITSComponentEffect *cTSSequenceDescription::CreateEffect()
 }
 
 // 0xbf3930
-void __cdecl cTSSequenceEntry::Read(void *stream, cTSSequenceEntry *e)
+void __cdecl cTSSequenceEntry::Read(cIGZIStream *stream, cTSSequenceEntry *e)
 {
     GetVector2(stream, &e->mPosition);
     GetText(stream, &e->mName);
 }
 
 // 0xbf3a10
-void __cdecl cTSSequenceEntry::Write(void *stream, const cTSSequenceEntry *e)
+void __cdecl cTSSequenceEntry::Write(cIGZOStream *stream, const cTSSequenceEntry *e)
 {
     PutVector2(stream, e->mPosition);
     PutText(stream, e->mName);
@@ -313,17 +301,17 @@ void __cdecl cTSSequenceEntry::Write(void *stream, const cTSSequenceEntry *e)
 
 // 0xbf42b0. The count's temporary starts as 0 here; the original's is a stack word the caller left (a read that fails
 // without writing the count is undefined there).
-void __cdecl cTSSequenceDescription::Read(void *stream, uint32_t, cTSSequenceDescription *d)
+void __cdecl cTSSequenceDescription::Read(cIGZIStream *stream, uint32_t, cTSSequenceDescription *d)
 {
     uint32_t count = 0;
     GetUint32(stream, &count);
     d->mEntries.resize(count);
     for (uint32_t i = 0; i < count; ++i) cTSSequenceEntry::Read(stream, &d->mEntries[i]);
-    d->mFlags = GetMasked(stream, 0xf);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
 }
 
 // 0xbf4550
-void __cdecl cTSSequenceDescription::Write(void *stream, const cTSSequenceDescription *d)
+void __cdecl cTSSequenceDescription::Write(cIGZOStream *stream, const cTSSequenceDescription *d)
 {
     const uint32_t count = uint32_t(d->mEntries.size());
     PutUint32(stream, count);
@@ -340,21 +328,21 @@ cITSComponentEffect *cTSModelDescription::CreateEffect()
 }
 
 // 0xbf2f50
-void __cdecl cTSModelDescription::Read(void *stream, uint32_t, cTSModelDescription *d)
+void __cdecl cTSModelDescription::Read(cIGZIStream *stream, uint32_t, cTSModelDescription *d)
 {
     GetText(stream, &d->mName);
-    GetFloat(stream, &d->mFloat20);
-    GetVector3(stream, &d->mVector24);
-    GetFloat(stream, &d->mFloat30);
+    GetFloat(stream, &d->mSize);
+    GetVector3(stream, &d->mColor);
+    GetFloat(stream, &d->mAlpha);
 }
 
 // 0xbf3260
-void __cdecl cTSModelDescription::Write(void *stream, const cTSModelDescription *d)
+void __cdecl cTSModelDescription::Write(cIGZOStream *stream, const cTSModelDescription *d)
 {
     PutText(stream, d->mName);
-    PutFloat(stream, d->mFloat20);
-    PutVector3(stream, d->mVector24);
-    PutFloat(stream, d->mFloat30);
+    PutFloat(stream, d->mSize);
+    PutVector3(stream, d->mColor);
+    PutFloat(stream, d->mAlpha);
 }
 
 // ---- camera (type 8, lane IW) ----
@@ -362,20 +350,19 @@ void __cdecl cTSModelDescription::Write(void *stream, const cTSModelDescription 
 // 0xbf5700 (slot 1)
 cITSComponentEffect *cTSCameraDescription::CreateEffect()
 {
-    return OriginalFunction<cITSComponentEffect *(__cdecl *)(cTSCameraDescription *), 0xc08b90>()(this);
+    return cTSCameraEffect::Create(this);
 }
 
-// 0xbf6150. The table's byte is read over a temporary that starts as the description pointer's low byte (the original reads
-// into its description argument's stack slot).
-void __cdecl cTSCameraDescription::Read(void *stream, uint32_t, cTSCameraDescription *d)
+// 0xbf6150
+void __cdecl cTSCameraDescription::Read(cIGZIStream *stream, uint32_t, cTSCameraDescription *d)
 {
-    d->mFlags = GetMasked(stream, 0x3ffff);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
     GetFloat(stream, &d->mLife);
     GetFloat(stream, &d->mFade);
     d->mAmplitude.Read(stream);
     d->mFrequency.Read(stream);
     GetFloat(stream, &d->mShakeAspect);
-    uint8_t table = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(d));
+    uint8_t table = 0;
     GetUint8(stream, &table);
     d->mTable = table;
     d->mHeading.Read(stream);
@@ -392,7 +379,7 @@ void __cdecl cTSCameraDescription::Read(void *stream, uint32_t, cTSCameraDescrip
 }
 
 // 0xbf65f0
-void __cdecl cTSCameraDescription::Write(void *stream, const cTSCameraDescription *d)
+void __cdecl cTSCameraDescription::Write(cIGZOStream *stream, const cTSCameraDescription *d)
 {
     PutUint32(stream, d->mFlags);
     PutFloat(stream, d->mLife);
@@ -419,15 +406,14 @@ void __cdecl cTSCameraDescription::Write(void *stream, const cTSCameraDescriptio
 // 0xbf7bf0 (slot 1)
 cITSComponentEffect *cTSScreenDescription::CreateEffect()
 {
-    return OriginalFunction<cITSComponentEffect *(__cdecl *)(cTSScreenDescription *), 0xc09ee0>()(this);
+    return cTSScreenEffect::Create(this);
 }
 
-// 0xbf8190. The mode's byte is read over a temporary that starts as the stream pointer's low byte. The flags and the count
-// share one temporary: a count read that fails leaves the flags word (unmasked). That temporary starts as 0 here; the
-// original's is an unset stack word (a flags read that fails is undefined there).
-void __cdecl cTSScreenDescription::Read(void *stream, uint32_t, cTSScreenDescription *d)
+// 0xbf8190. The flags and the count share one temporary: a count read that fails leaves the flags word (unmasked). That
+// temporary starts as 0 here; the original's is an unset stack word (a flags read that fails is undefined there).
+void __cdecl cTSScreenDescription::Read(cIGZIStream *stream, uint32_t, cTSScreenDescription *d)
 {
-    uint8_t mode = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(stream));
+    uint8_t mode = 0;
     GetUint8(stream, &mode);
     d->mMode = mode;
     uint32_t word = 0;
@@ -444,7 +430,7 @@ void __cdecl cTSScreenDescription::Read(void *stream, uint32_t, cTSScreenDescrip
 }
 
 // 0xbf8550
-void __cdecl cTSScreenDescription::Write(void *stream, const cTSScreenDescription *d)
+void __cdecl cTSScreenDescription::Write(cIGZOStream *stream, const cTSScreenDescription *d)
 {
     PutUint8(stream, static_cast<uint8_t>(d->mMode));
     PutUint32(stream, d->mFlags);
@@ -467,28 +453,28 @@ cITSComponentEffect *cTSLightDescription::CreateEffect()
 
 // 0xbf9280. The count's temporary starts as 0 here; the original's is the stack word its caller's ecx left (a count read
 // that fails is undefined there).
-void __cdecl cTSLightDescription::Read(void *stream, uint32_t, cTSLightDescription *d)
+void __cdecl cTSLightDescription::Read(cIGZIStream *stream, uint32_t, cTSLightDescription *d)
 {
-    d->mFlags = GetMasked(stream, 3);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
     uint32_t count = 0;
     GetUint32(stream, &count);
     d->mColors.resize(count);
     for (uint32_t i = 0; i < count; ++i) GetColor(stream, &d->mColors[i]);
-    d->mCurve18.Read(stream);
-    d->mCurve28.Read(stream);
-    GetFloat(stream, &d->mFloat38);
+    d->mUnidentified18.Read(stream);
+    d->mUnidentified28.Read(stream);
+    GetFloat(stream, &d->mUnidentified38);
 }
 
 // 0xbf95a0
-void __cdecl cTSLightDescription::Write(void *stream, const cTSLightDescription *d)
+void __cdecl cTSLightDescription::Write(cIGZOStream *stream, const cTSLightDescription *d)
 {
     PutUint32(stream, d->mFlags);
     const uint32_t count = static_cast<uint32_t>(d->mColors.size());
     PutUint32(stream, count);
     for (uint32_t i = 0; i < count; ++i) PutColor(stream, d->mColors[i]);
-    d->mCurve18.Write(stream);
-    d->mCurve28.Write(stream);
-    PutFloat(stream, d->mFloat38);
+    d->mUnidentified18.Write(stream);
+    d->mUnidentified28.Write(stream);
+    PutFloat(stream, d->mUnidentified38);
 }
 
 // ---- decal (type 3, lane IW) ----
@@ -501,9 +487,9 @@ cITSComponentEffect *cTSDecalDescription::CreateEffect()
 
 // 0xbec8e0. The count's temporary starts as 0 here; the original's is a reused stack slot (a count read that fails is
 // undefined there).
-void __cdecl cTSDecalDescription::Read(void *stream, uint32_t, cTSDecalDescription *d)
+void __cdecl cTSDecalDescription::Read(cIGZIStream *stream, uint32_t, cTSDecalDescription *d)
 {
-    d->mFlags = GetMasked(stream, 0x7f);
+    d->mFlags = GetFlags(stream, d->kFlagBits);
     GetText(stream, &d->mTexture);
     GetUint8(stream, &d->mDraw);
     GetUint8(stream, &d->mLifeMode);
@@ -524,7 +510,7 @@ void __cdecl cTSDecalDescription::Read(void *stream, uint32_t, cTSDecalDescripti
 }
 
 // 0xbecd10
-void __cdecl cTSDecalDescription::Write(void *stream, const cTSDecalDescription *d)
+void __cdecl cTSDecalDescription::Write(cIGZOStream *stream, const cTSDecalDescription *d)
 {
     PutUint32(stream, d->mFlags);
     PutText(stream, d->mTexture);

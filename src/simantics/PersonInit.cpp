@@ -11,22 +11,21 @@
 #include "ifaces/cITSPerson.h"
 #include "ts/cTSObject.h"
 
-void PrimPersonObject::Initialise198(uint32_t argument)
+void PrimPersonObject::InitializePerson(uint32_t argument)
 {
-    reinterpret_cast<cTSObject *>(this)->vf198(argument); // the base, cTSObject's slot 198
+    reinterpret_cast<cTSObject *>(this)->cTSObject::InitializeObject(argument); // the base, cTSObject's slot 198
 
     // mCandidates.reserve(512) and the motive increments' reserve(2), through the vectors' own workers.
     uint32_t candidates = 512;
     if (mCandidates.capacity() < candidates)
-        ActionRecordsReallocateExactly(reinterpret_cast<ActionRecordVector *>(&mCandidates), nullptr, &candidates);
+        reinterpret_cast<ActionRecordVector *>(&mCandidates)->ReallocateExactly(&candidates);
     uint32_t motives = 2;
-    if (static_cast<uint32_t>((mMotiveLimit - mMotiveBegin) >> 4) < motives)
-        MotiveReallocateExactly(reinterpret_cast<MotiveIncVector *>(&mMotiveBegin), nullptr, &motives);
+    if (static_cast<uint32_t>(mMotives.mEnd - mMotives.mFirst) < motives) mMotives.ReallocateExactly(&motives);
 
     mRefsAInUse = nullptr;
     mRefsBInUse = nullptr;
-    ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(&mPersonVTable);
-    As<ifaces::PersonMotives>(&mObject60cVTable)->AttachPerson(person);
+    ifaces::cITSPerson *const person = As<ifaces::cITSPerson>(mPersonFace);
+    As<ifaces::PersonMotives>(mMotivesFace)->AttachPerson(person);
     ifaces::PersonInitHelper *const helper = As<ifaces::PersonServices>(mHolder48)->GetInitHelper();
     if (helper->IsReady() == 0) helper->Prepare();
     As<ifaces::PersonEnvironment>(mEnvironment)->GetPersonList()->AddPerson(person);

@@ -1,11 +1,11 @@
 #include "hook/hooks.h"
 #include "simantics/cTSTreeTableEntry.h"
 
-// Standalone shape (docs/standalone-shape.md, lane GN). The switch is the Construct hook (0x430f60, placement new): the game
-// builds entries only there (the table's slot 15 0x431410 and Read 0x433b10) and in the copy constructor 0x430d20 (only Write
+// Standalone shape (docs/standalone-shape.md, lane GN). The switch is the Construct hook (0x430f60, placement new): entries are
+// built only there (by the table's slot 15 0x431410 and Read 0x433b10, ours since cTSTreeTable) and in the copy constructor 0x430d20 (only Write
 // calls it, ours). With it on every entry carries our vtable; the slot entries below are adapters for entries built with the
 // game's vtable (none while Construct is on). Bisect: turn off Construct and CopyConstruct together.
-// Not hooked: the folded slots (shared_vf_*), and DumpText 0x432060 (slot 92, still the game's: our slot forwards to it).
+// Not hooked: the folded slots (shared_vf_*).
 namespace {
 
 using A = cTSTreeTableEntryAdapters;
@@ -84,6 +84,7 @@ const HookSpec kHooks[] = {
     {"cTSTreeTableEntry_Trim", 0x4339d0, 26, 0x98a26c76, reinterpret_cast<void *>(&A::Trim)},
     {"cTSTreeTableEntry_GetAffectsOwnership", 0x432b70, 9, 0x536f7f71, reinterpret_cast<void *>(&A::GetAffectsOwnership)},
     {"cTSTreeTableEntry_SetAffectsOwnership", 0x4350f0, 29, 0xed09b907, reinterpret_cast<void *>(&A::SetAffectsOwnership)},
+    {"cTSTreeTableEntry_DumpText", 0x432060, 32, 0x60fb3592, reinterpret_cast<void *>(&A::DumpText)},
     // Non-virtual members and the cdecl helpers (one base chain: plain member pointers).
     {"cTSTreeTableEntry_WriteBody", 0x4357c0, 32, 0x4558fbda, MemberAddress(&E::WriteBody)},
     {"cTSTreeTableEntry_ScaleMotiveMin", 0x433850, 32, 0xcb4d3d55, MemberAddress(&E::ScaleMotiveMin)},

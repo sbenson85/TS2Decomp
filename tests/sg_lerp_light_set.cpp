@@ -18,10 +18,12 @@
 // sets it: the original leaves it as the stack held it), the pools' counts and stored values, the heap blocks each side
 // made or freed (difftest::AllocationCounter) and, for the destructors, the delete each makes. All the code is SSE (the
 // light's falloff comes back on the x87 stack and is stored as it is), so the cases run at the harness's precision.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "rz/RZRefCountBase.h"
 #include "rz/StaticGetters.h"
@@ -118,7 +120,6 @@ Plain gCom, gGroups, gService, gRegistry, gSourceA, gSourceB, gParent;
 void *gNodeVT[100], *gLightVT[60], *gTextureVT[50], *gComVT[8], *gGroupsVT[8], *gServiceVT[52], *gRegistryVT[12];
 uint32_t gNextNode, gNextLight, gNextTexture, gNextMade, gComCalls, gComFail;
 uint32_t gBits[8];
-const void *gScalarVT, *gVectorVT;
 
 const char *const kGroupNames[8] = {"Sims", "Props", "Portals", "Roof", "LotSkirt", "Walls", "Floors", "Ground"};
 
@@ -143,7 +144,7 @@ uint32_t Id(const void *p)
 uint32_t EventKind(const void *event)
 {
     const void *vt = *static_cast<const void *const *>(event);
-    return vt == gScalarVT ? 1 : vt == gVectorVT ? 2 : 0xbad;
+    return vtpair::IsTable(vt, 0xdb07f4) ? 1 : vtpair::IsTable(vt, 0xdb5e70) ? 2 : 0xbad;
 }
 
 uint32_t __fastcall AddRef(Plain *self, void *) { return L(1), L(Id(self)), ++reinterpret_cast<FakeLight *>(self)->refs; }
@@ -340,10 +341,10 @@ void FillTables()
 
 // Every stand-in, on both sides.
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     shape::StandIn groups{0xaeb370, &nGZSceneGraph::RenderGroupRegistry, &GetGroups};
-    shape::CodePatch service{0x20defb, reinterpret_cast<const void *>(&GetService)};
-    shape::CodePatch registry{0x20df51, reinterpret_cast<const void *>(&GetRegistry)};
+    shape::StandIn service{0x20defb, &nTSSG::GetCachedSgSystem, reinterpret_cast<const void *>(&GetService)};
+    shape::StandIn registry{0x20df51, &nTSSG::GetCachedLevelService, reinterpret_cast<const void *>(&GetRegistry)};
     shape::StandIn name{0xae78f0, &nGZSceneGraph::SetNodeTag, &SetName};
     shape::StandIn direction{0xaeee30, &nGZSceneGraph::AimNode, &SetDirection};
     shape::StandIn lightMap{0x3c7d30, &cAmbientFromLightMapLight_Constructor, &MakeLightMapAmbient};
@@ -616,11 +617,9 @@ cLerpLightSet *Ours(uint8_t *o) { return reinterpret_cast<cLerpLightSet *>(o); }
 struct Scope {
     svcfx::AllocatorScope allocator;
     Stands stands;
-    Scope(difftest::Context &ctx)
+    Scope()
     {
         FillTables();
-        gScalarVT = ctx.image.At(0xdb07f4);
-        gVectorVT = ctx.image.At(0xdb5e70);
         gLog.reserve(1 << 16);
     }
 };
@@ -634,7 +633,7 @@ const char *const kNames[] = {"LM_Outdoor_Ambient", "L", "", "LM_Outdoor_Dir_3 a
 // the game's has it) and the vtable's other slots (the count's own on both).
 DIFF_TEST(sg_lerp_light_set_life, 0x3c0ec0)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto construct = ctx.Original<void *(__thiscall *)(void *)>(0x3c0ec0);
     auto destruct = ctx.Original<void(__thiscall *)(void *)>(0x3c1030);
     auto deleting = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x3c1080);
@@ -726,7 +725,7 @@ DIFF_TEST(sg_lerp_light_set_life, 0x3c0ec0)
 // constructor leaves is compared as it is), copies of drawn entries (each reference counted in field order).
 DIFF_TEST(sg_lerp_light_set_entry_life, 0x3c0d60)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto construct = ctx.Original<void *(__thiscall *)(void *)>(0x3c0e30);
     auto copy = ctx.Original<void *(__thiscall *)(void *, const void *)>(0x3c0d60);
     auto destroy = ctx.Original<void(__thiscall *)(void *)>(0x3c0fc0);
@@ -768,7 +767,7 @@ DIFF_TEST(sg_lerp_light_set_entry_life, 0x3c0d60)
 // SetKeys (the keys kept or not).
 DIFF_TEST(sg_lerp_light_set_queries, 0x3c26c0)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto clearActive = ctx.Original<void(__thiscall *)(void *)>(0x3c2570);
     auto fadeOut = ctx.Original<void(__thiscall *)(void *)>(0x3c25d0);
     auto find = ctx.Original<int32_t(__thiscall *)(void *, uint32_t, uint32_t)>(0x3c2660);
@@ -825,7 +824,7 @@ DIFF_TEST(sg_lerp_light_set_queries, 0x3c26c0)
 // as the stack held it: only the second and third are read back).
 DIFF_TEST(sg_lerp_light_set_events, 0x3c2b50)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto set = ctx.Original<void(__cdecl *)(void *, const float *, float)>(0x3c2d80);
     auto lerp = ctx.Original<void(__cdecl *)(void *, float, const float *, float)>(0x3c2b50);
     for (uint32_t seed = 0; seed < 4000; ++seed) {
@@ -855,7 +854,7 @@ DIFF_TEST(sg_lerp_light_set_events, 0x3c2b50)
 // order).
 DIFF_TEST(sg_lerp_light_set_evaluate, 0x3c3450)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto step = ctx.Original<void(__thiscall *)(void *, float)>(0x3c2e60);
     auto evaluate = ctx.Original<void(__thiscall *)(void *, float)>(0x3c3450);
     for (uint32_t seed = 0; seed < 8000; ++seed) {
@@ -894,7 +893,7 @@ DIFF_TEST(sg_lerp_light_set_evaluate, 0x3c3450)
 // caller's own), 0x3c1d60 AddPoint (scales at and below 0 and NaN; an entry's transform within NearlyEqual or not).
 DIFF_TEST(sg_lerp_light_set_creators, 0x3c10a0)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto addLight =
         ctx.Original<void(__thiscall *)(void *, uint32_t, const char *, uint32_t, const float *, float, float, float)>(0x3c10a0);
     auto addDirectional = ctx.Original<void(__thiscall *)(void *, uint32_t, const char *, uint32_t, const float *, float,
@@ -974,7 +973,7 @@ DIFF_TEST(sg_lerp_light_set_creators, 0x3c10a0)
 // reused), light 0's kind drawn.
 DIFF_TEST(sg_lerp_light_set_build, 0x3c2120)
 {
-    Scope scope(ctx);
+    Scope scope;
     auto build = ctx.Original<void(__cdecl *)(const void *, void *, uint32_t, float)>(0x3c2120);
     alignas(8) static uint8_t lightSet[sizeof(cLightSet)];
     for (uint32_t seed = 0; seed < 3000; ++seed) {

@@ -1,9 +1,9 @@
 // The tile maths of nTSWorld's helper module (lane RY): src/world/WorldTileMath.h. Built for speed (/O2).
 #include "world/WorldTileMath.h"
 
-#include "game/original.h"
 #include "misc/X87.h"
 #include "world/WorldHeights.h"
+#include "world/WorldService.h"
 
 #include <cmath>
 #include <cstring>
@@ -60,6 +60,30 @@ KindedTile *__thiscall KindedTile::Set(const int32_t *tile3)
     tile[0] = tile3[0];
     tile[1] = tile3[1];
     tile[2] = tile3[2];
+    return this;
+}
+
+float *__thiscall KindedTile::Edge(float *out) const
+{
+    // The corner offsets of the six edges of a tile, by kind: the four sides, then the two diagonals.
+    static constexpr int32_t kFromX[6] = {1, 0, 0, 1, 0, 1};
+    static constexpr int32_t kFromY[6] = {0, 0, 1, 1, 1, 1};
+    static constexpr int32_t kToX[6] = {0, 0, 1, 1, 1, 0};
+    static constexpr int32_t kToY[6] = {0, 1, 1, 0, 0, 0};
+    out[0] = static_cast<float>(tile[0] + kFromX[kind]);
+    out[1] = static_cast<float>(tile[1] + kFromY[kind]);
+    std::memcpy(&out[2], &tile[2], sizeof(float));
+    out[3] = static_cast<float>(tile[0] + kToX[kind]);
+    out[4] = static_cast<float>(tile[1] + kToY[kind]);
+    std::memcpy(&out[5], &tile[2], sizeof(float));
+    return out;
+}
+
+bool __thiscall KindedTile::AtEnd() const { return kind == 6; }
+
+KindedTile *__thiscall KindedTile::Advance()
+{
+    ++kind;
     return this;
 }
 
@@ -292,7 +316,8 @@ TileQuadrant *__cdecl PositionToTileQuadrant(TileQuadrant *out, const float *pos
     const float y = position[1];
     const int32_t tx = FloorToInt(x);
     const int32_t ty = FloorToInt(y);
-    const int32_t level = reinterpret_cast<const int32_t *>(position)[2];
+    int32_t level; // the position's third word holds the level's bits
+    std::memcpy(&level, &position[2], sizeof(level));
     out->x = tx;
     out->y = ty;
     out->level = level;
@@ -337,7 +362,7 @@ float *__cdecl QuadrantCentre(float *out, const TileQuadrant *tile)
     QuadrantOffset(offset, tile->quadrant);
     const int32_t level = tile->level;
     out[0] = offset[0] + x;
-    out[2] = *reinterpret_cast<const float *>(&level);
+    std::memcpy(&out[2], &level, sizeof(float));
     out[1] = offset[1] + y;
     return out;
 }
@@ -372,7 +397,9 @@ float *__cdecl PositionToTileCentre(float *out, const float *position)
 
 float *__cdecl WithGroundHeight(float *out, const float *in)
 {
-    const float height = GroundHeightAt(reinterpret_cast<const nTSWorld::WorldPoint *>(in));
+    nTSWorld::WorldPoint point;
+    std::memcpy(&point, in, sizeof(point));
+    const float height = GroundHeightAt(&point);
     out[0] = in[0];
     out[1] = in[1];
     out[2] = height;
@@ -381,7 +408,9 @@ float *__cdecl WithGroundHeight(float *out, const float *in)
 
 int32_t *__cdecl WithTileValue(int32_t *out, const int32_t *in)
 {
-    const int32_t value = OriginalFunction<int32_t(__cdecl *)(const int32_t *), 0x7e2cc0>()(in);
+    float position[3];
+    std::memcpy(position, in, sizeof(position)); // `in` holds float bits
+    const int32_t value = worldheights::NearestGroundLevel(position);
     out[0] = in[0];
     out[1] = in[1];
     out[2] = value;
@@ -494,6 +523,62 @@ TileQuadrant *__cdecl StepQuadrantTile(TileQuadrant *out, const TileQuadrant *ti
     out->level = moved[2];
     out->quadrant = OppositeQuadrant(q);
     return out;
+}
+
+namespace {
+
+// The sign of a cross product: 1, -1, or 0 (also for a NaN).
+int32_t SignOf(float v)
+{
+    if (v > 0.0f) return 1;
+    if (v < 0.0f) return -1;
+    return 0;
+}
+
+} // namespace
+
+float __cdecl HeightAtPosition(const int32_t *corner, float cornerHeight, const nTSWorld::WorldPoint *position)
+{
+    const int32_t x = FloorToInt(position->x);
+    const int32_t y = FloorToInt(position->y);
+    const int32_t level = position->level;
+    const float fx = position->x - static_cast<float>(x);
+    const float fy = position->y - static_cast<float>(y);
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB(); // ORIGINAL-BUG: not checked for null
+    float heights[4]; // (x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1)
+    for (int32_t i = 0; i < 4; ++i) {
+        const int32_t cx = x + i / 2, cy = y + i % 2;
+        if (cx == corner[0] && cy == corner[1] && level == corner[2]) {
+            heights[i] = cornerHeight;
+        } else {
+            const nTSWorld::WorldTile at{cx, cy, level, 0};
+            heights[i] = db->GetElevation(&at);
+        }
+    }
+    const float gx = kOne - fx;
+    return (gx * heights[0] + heights[2] * fx) * (kOne - fy) + (gx * heights[1] + heights[3] * fx) * fy;
+}
+
+double __cdecl Cross2D(const float *a, const float *b)
+{
+    return static_cast<double>(b[1]) * a[0] - static_cast<double>(a[1]) * b[0];
+}
+
+bool __cdecl SegmentCrossesPath(const float *segment, const float *from, const float *to, const float *direction)
+{
+    const float startFromFrom[2] = {segment[0] - from[0], segment[1] - from[1]};
+    const float endFromFrom[2] = {segment[3] - from[0], segment[4] - from[1]};
+    const float startCross = static_cast<float>(Cross2D(direction, startFromFrom));
+    const float endCross = static_cast<float>(Cross2D(direction, endFromFrom));
+    const int32_t startSide = SignOf(startCross);
+    if (startSide != -SignOf(endCross)) return false;
+
+    const float along[2] = {segment[3] - segment[0], segment[4] - segment[1]};
+    const float fromFromStart[2] = {-startFromFrom[0], -startFromFrom[1]};
+    const float toFromStart[2] = {to[0] - segment[0], to[1] - segment[1]};
+    const float fromCross = static_cast<float>(Cross2D(along, fromFromStart));
+    const float toCross = static_cast<float>(Cross2D(along, toFromStart));
+    return SignOf(fromCross) == -SignOf(toCross);
 }
 
 } // namespace worldmath

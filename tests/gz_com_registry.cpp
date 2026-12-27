@@ -44,13 +44,15 @@ DIFF_TEST(GZCOM_GetClassObject, 0x145702)
     IatFakes iat(ctx);
     FakeStaticDirector staticDirector(ctx);
     SetupDirectors();
-    // The framework answers through its own vtable.
+    // The framework answers through its own vtable, for 0x3e8 when no library registered it (frameworkMapped false).
+    for (bool frameworkMapped : {true, false})
     for (uint32_t clsid : {5u, 6u, 7u, 9u, 0x3e8u, 0x3e9u, 0u, 0xffffffffu}) {
         for (bool dirResult : {true, false}) {
             for (bool loadOk : {true, false}) {
                 std::string results[2];
                 for (int side = 0; side < 2; ++side) {
                     cGZCOM *com = BuildCom(ctx, side);
+                    if (!frameworkMapped) com->mClasses.erase(0x3e8);
                     gGetClassResult = dirResult;
                     gLoadable.clear();
                     if (loadOk) gLoadable["beta.dll"] = reinterpret_cast<void *>(0x3000);
@@ -63,8 +65,9 @@ DIFF_TEST(GZCOM_GetClassObject, 0x145702)
                     results[side] = std::string(r ? "true " : "false ") + Describe(com) + " | " + Joined(gLog);
                     FinishCom(ctx, com, side);
                 }
-                char what[64];
-                std::snprintf(what, sizeof(what), "GetClassObject %x dir=%d load=%d", clsid, dirResult, loadOk);
+                char what[80];
+                std::snprintf(what, sizeof(what), "GetClassObject %x dir=%d load=%d mapped=%d", clsid, dirResult, loadOk,
+                              frameworkMapped);
                 ExpectSame(ctx, what, results[0], results[1]);
             }
         }

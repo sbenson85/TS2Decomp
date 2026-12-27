@@ -1,77 +1,106 @@
 #pragma once
-// Helpers shared by the cTSMainToolbar source files (lane JE): virtual calls on the objects the slots reach, the game's
-// cached getters still original, the trace calls, and the standard message the slots post.
-#include "game/game.h"
-#include "game/vtable.h"
-#include "gz/cIGZUnknown.h"
-#include "ifaces/cIGZMessage2Standard.h"
-#include "rz/RZMemory.h"
+// What the cTSMainToolbar source files share: the services they ask, the messages they send and the buttons' sounds.
+#include "app/AppServices2.h" // AcquireTestingService
+#include "game/owned.h"
+#include "gz/cGZMessageServer2.h"
+#include "gz/cGZPropertyManager.h"
+#include "gz/cGZSndSys.h"
+#include "gz/cIGZMessage2Standard.h"
+#include "gz/cRZAutoRefCount.h"
+#include "ifaces/GscObjectTable.h"
+#include "rz/RZMessageServer.h" // GetCachedMessageServer
+#include "rz/ServiceGetters.h"
+#include "rz/Singleton_20ddfb.h" // TSGlobals
+#include "rz/StaticGetters2.h" // GetCachedSimulator
 #include "rz/cRZMessage2Standard.h"
+#include "sg/SgSystemService.h" // GetCachedStateService
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cITSSGSystem.h"
+#include "sg/cTSCameraSmoothSims1Controller.h"
+#include "ts/cITSGameStateController.h"
+#include "ts/cITSGlobals.h"
+#include "ts/cTSSimulator.h"
+#include "ts/cTSString.h"
+#include "ui/cTSMainToolbar.h"
 
 #include <cstdint>
 
+// The keys of the user interface's sounds, by the name each is made from.
+TS2_OWNED_STATIC(uint32_t, 10de54c); // ui_button_ffw
+TS2_OWNED_STATIC(uint32_t, 10de550); // ui_button_fw
+TS2_OWNED_STATIC(uint32_t, 10de554); // ui_button_pause
+TS2_OWNED_STATIC(uint32_t, 10de558); // ui_button_play
+TS2_OWNED_STATIC(uint32_t, 10de58c); // ui_softwindow_open
+TS2_OWNED_STATIC(uint32_t, 10de590); // ui_softwindow_close
+TS2_OWNED_STATIC(uint32_t, 10de594); // ui_hardwindow_open
+TS2_OWNED_STATIC(uint32_t, 10de598); // ui_hardwindow_close
+
+// The cameras' first uses: each has to reach its place at once the first time.
+TS2_OWNED_STATIC(bool, 10dc598); // the build camera's (SetBuildMode)
+TS2_OWNED_STATIC(bool, 10dc599); // the ceiling camera's (SetCeilingMode)
+
 namespace toolbar {
 
-inline uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-// The game's cached getters nobody has replaced (each returns its cell, filling it from the framework when empty), defined
-// in cTSMainToolbar.size.cpp (whose status entry lists them in original_calls).
-void *StateService();  // 0x211da3, cell 0x10cc458
-void *Clock();         // 0x20df9a, cell 0x10cc2ac
-void *Notifier();      // 0x9c5ab4, cell 0x10f5198
-void *MessageServer(); // 0x9c5a89, cell 0x10f519c
-void *SoundProbe();    // 0x9c5b7e, cell 0x10f51b4
-void *Framework();     // 0x211051 (the db calls it library code; a getter): cell 0x10f5194, else the service object
-
-// The trace calls (EA's event log: two words; or a slot word and the address of a value or of a pair of descriptors).
-void TraceA(uint32_t a, uint32_t b); // 0x61ea5d
-void TraceB(uint32_t a, uint32_t b); // 0x61eb0d
-// 0x620af9 / 0x620b15 / 0x620b31 / 0x620b4d / 0x620b69 / 0x620b85 / 0x620ba1 / 0x620bbd (__cdecl): the second argument
-// read, the first unused.
-void Trace(uint32_t rva, const void *value);
-
-// An object reached through a virtual base: +4 holds the vbtable pointer, whose second entry is the offset of the
-// cIGZUnknown base from +4.
-inline void *VirtualBase(void *object)
+inline nTSSG::cITSSGSystem *SceneSystem() { return static_cast<nTSSG::cITSSGSystem *>(nTSSG::GetCachedStateService()); }
+inline cITSCameraControllerManager *Cameras()
 {
-    auto *const vbptr = static_cast<uint8_t *>(object) + 4;
-    return vbptr + (*reinterpret_cast<int32_t *const *>(vbptr))[1];
+    return static_cast<cITSCameraControllerManager *>(SceneSystem()->GetViewService());
 }
-inline void ReleaseVirtual(void *object)
+inline cITSSimulator *Simulator() { return static_cast<cITSSimulator *>(GetCachedSimulator()); }
+// The lot's objects; null without a game.
+inline ifaces::GscObjectTable *ObjectTable()
 {
-    if (object) As<cIGZUnknown>(VirtualBase(object))->Release();
+    cITSGlobals *const globals = TSGlobals();
+    return globals ? globals->GetObjectTable() : nullptr;
+}
+inline cITSGameStateController *GameState() { return static_cast<cITSGameStateController *>(GetGameStateController()); }
+inline cIGZMessageServer2 *MessageServer() { return static_cast<cIGZMessageServer2 *>(GetCachedMessageServer()); }
+
+// The lot's camera, when the active one is of that kind; counted.
+inline cITSCameraSmoothSims1Controller *AcquireLotCamera()
+{
+    void *camera = nullptr;
+    cTSMainToolbar::QueryCameraInterface(&camera, Cameras()->GetActiveController(), cITSCameraSmoothSims1Controller::kIid);
+    return static_cast<cITSCameraSmoothSims1Controller *>(camera);
 }
 
-// The state service's slot 53 object's slot 37, asked for 0xeaf75329 (0x61838f: the out pointer cleared, then the
-// QueryInterface of the object's virtual base; the object is used unchecked).
-inline void *StateHolder()
+inline void PlayButtonSound(uint32_t key)
 {
-    void *const view = RawSlot<37, void *>(RawSlot<53, void *>(StateService()));
-    void *holder = nullptr;
-    As<cIGZUnknown>(VirtualBase(view))->QueryInterface(0xeaf75329u, &holder);
-    return holder;
+    if (auto *const sound = static_cast<cIGZSndSys *>(GetCachedSoundProbe())) sound->PostEvent(1, key, 0, 0, 0);
 }
 
-// A standard message (RZMemory 0x2c bytes, built as 0x1c03b7 / 0x1c033d build one), counted once when allocated, its
-// id set (used unchecked, as the original does).
-inline cRZMessage2Standard *NewMessage(uint32_t id)
+// A new message of type `id`.
+inline cRZAutoRefCount<cIGZMessage2Standard> NewMessage(uint32_t id)
 {
-    auto *const message = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (message) {
-        message->mVTable = GameAddress<void>(cRZMessage2Standard::kVTable);
-        message->mRefCount = 0;
-        message->mFlags = 0;
-        message->mId = 0;
-        for (uint32_t &v : message->mValue) v = 0;
-        message->mPtr20 = message->mPtr24 = message->mPtr28 = nullptr;
-        As<ifaces::cIGZMessage2Standard>(message)->AddRef();
-    }
-    As<ifaces::cIGZMessage2Standard>(message)->SetType(id);
+    cRZAutoRefCount<cIGZMessage2Standard> message(new cRZMessage2Standard);
+    message->SetType(id);
     return message;
 }
-inline void ReleaseOf(void *object)
-{
-    if (object) As<cIGZUnknown>(object)->Release();
-}
+
+// The service that keeps the settings and tells who asked of their changes.
+class SettingsManager {
+public:
+    SettingsManager() { as2::AcquireTestingService(mService); }
+    ~SettingsManager() { mService.ReleaseObject(); }
+    SettingsManager(const SettingsManager &) = delete;
+    SettingsManager &operator=(const SettingsManager &) = delete;
+
+    explicit operator bool() const { return mService.mObject != nullptr; }
+    cIGZPropertyManagerString *operator->() const { return static_cast<cIGZPropertyManagerString *>(mService.mObject); }
+
+private:
+    ScopedRef mService;
+};
+
+// A text of the game's string tables.
+class TableText : public cTSString {
+public:
+    static constexpr uint32_t kGroup = 0x7fa7dc7c; // the game's own texts
+    TableText(uint32_t table, uint32_t entry, uint32_t group = kGroup)
+    {
+        Construct(static_cast<uint16_t>(table), static_cast<uint16_t>(entry), group, kStringTableType);
+    }
+    const char *ToChar() const { return mString.ToChar(); }
+};
 
 } // namespace toolbar

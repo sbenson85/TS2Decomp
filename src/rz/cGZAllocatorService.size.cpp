@@ -1,10 +1,8 @@
 #include "rz/cGZAllocatorService.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "rz/RZMemory.h"
 #include "rz/Singleton_20ddfb.h"
-#include "rz/cRZRefCount.h"
+#include "rz/RZFrameworkHelpers.h"
 
 #include <windows.h>
 
@@ -17,48 +15,25 @@ extern "C" __declspec(thread) int _Init_thread_epoch;
 
 namespace {
 
-using AddRefFn = uint32_t(__thiscall *)(void *);
-
 // The exit handler the original registers (0xd90731): releases the static instance.
 void __cdecl ReleaseStaticInstance()
 {
-    void *instance = ts2_rva_10cb5b4;
-    if (instance) VirtualCall<AddRefFn, 2>(instance);
+    auto *instance = static_cast<cIGZAllocatorService *>(StaticAllocatorService());
+    if (instance) instance->Release();
 }
 
-// Release through slot 2, swallowing any exception: the original's catch(...) is built /EHa, so it
+// Release, swallowing any exception: the original's catch(...) is built /EHa, so it
 // also catches SEH exceptions. (__except doesn't destroy a C++ exception object as catch(...) would;
 // Release isn't expected to throw objects that own anything.)
-void ReleaseCatchingAll(void *object)
+void ReleaseCatchingAll(cIGZUnknown *service)
 {
     __try {
-        VirtualCall<AddRefFn, 2>(object);
+        service->Release();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 } // namespace
-
-cRZSystemService *cRZSystemService::Construct(uint32_t serviceId, uint32_t priority)
-{
-    mVTable = GameAddress(kTempVTable);
-    mBaseVTable = GameAddress(cRZUnknownMT::kVTable); // cRZUnknownMT constructor (0x1b9078)
-    mRefCount = 0;
-    mServiceId = serviceId;
-    mPriority = priority;
-    mPriority2 = priority;
-    mVTable = GameAddress(cRZSystemService::kVTable); // scoped: tools/callers.py resolves it to this class
-    mBaseVTable = GameAddress(kBaseVTable);
-    mByte18 = 0;
-    return this;
-}
-
-void cRZSystemService::Destruct()
-{
-    mVTable = GameAddress(cRZSystemService::kVTable); // scoped: tools/callers.py resolves it to this class
-    mBaseVTable = GameAddress(kBaseVTable);
-    reinterpret_cast<cRZUnknownMT *>(&mBaseVTable)->Destruct();
-}
 
 bool cGZAllocatorService::QueryInterface(uint32_t riid, void **ppv)
 {
@@ -84,16 +59,15 @@ cGZAllocatorService *__fastcall cGZAllocatorServiceAdapters::Construct(void *mem
 AllocatorServiceHolder *AllocatorServiceHolder::Acquire()
 {
     mService = nullptr;
-    if (void *framework = GetServiceObject()) {
-        using QueryFn = bool(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<QueryFn, 5>(framework, cGZAllocatorService::kServiceId, cGZAllocatorService::kInterfaceId, &mService);
+    if (cIGZFrameWork *framework = RZFramework()) {
+        framework->GetSystemService(cGZAllocatorService::kServiceId, cGZAllocatorService::kInterfaceId, &mService);
     }
     return this;
 }
 
 void AllocatorServiceHolder::Release()
 {
-    if (mService) ReleaseCatchingAll(mService);
+    if (mService) ReleaseCatchingAll(static_cast<cIGZUnknown *>(mService));
 }
 
 void *__cdecl GetAllocatorService()
@@ -102,8 +76,8 @@ void *__cdecl GetAllocatorService()
     holder.Acquire();
     void *service = holder.mService;
     if (!service) {
-        int *guard = &ts2_rva_10cb5b8;
-        void **instance = &ts2_rva_10cb5b4;
+        int *guard = &StaticAllocatorServiceGuard();
+        void **instance = &StaticAllocatorService();
         if (*guard > _Init_thread_epoch) {
             _Init_thread_header(guard);
             if (*guard == -1) {
@@ -121,10 +95,14 @@ void *__cdecl GetAllocatorService()
     return service;
 }
 
-void __stdcall FreeThroughAllocatorService(void *mem, uint32_t /*unused*/)
+namespace {
+
+// The service the allocation helpers (0x197100, 0x1d0903, 0x1d4b10) cache in a function-local static: fetched from
+// GetAllocatorService on first use; a throwing fetch leaves the static to be tried again.
+cIGZAllocatorService *HelpersAllocatorService()
 {
-    int *guard = &ts2_rva_10c95d8;
-    void **service = &ts2_rva_10c95d4;
+    int *guard = &HelpersCachedAllocatorServiceGuard();
+    void **service = &HelpersCachedAllocatorService();
     if (*guard > _Init_thread_epoch) {
         _Init_thread_header(guard);
         if (*guard == -1) {
@@ -137,12 +115,27 @@ void __stdcall FreeThroughAllocatorService(void *mem, uint32_t /*unused*/)
             _Init_thread_footer(guard);
         }
     }
-    using FreeFn = void(__thiscall *)(void *, void *);
-    VirtualCall<FreeFn, 4>(*service, mem);
+    return static_cast<cIGZAllocatorService *>(*service);
 }
+
+} // namespace
+
+void __stdcall FreeThroughAllocatorService(void *mem, uint32_t /*unused*/) { HelpersAllocatorService()->Free(mem); }
+
+void *AllocateThroughAllocatorService(uint32_t bytes) { return HelpersAllocatorService()->Allocate(bytes); }
 
 // The same body as 0x197100 (the original is a second copy of it, a __thiscall member).
 void GZServiceAllocatorBase::Deallocate(void *mem, uint32_t count)
 {
     FreeThroughAllocatorService(mem, count);
+}
+
+void *__cdecl GZServiceAllocatorBase::AllocateWords(const GZServiceAllocatorBase & /*allocator*/, const uint32_t &count)
+{
+    return HelpersAllocatorService()->Allocate(count * 4);
+}
+
+void *__cdecl GZServiceAllocatorBase::AllocateShorts(const GZServiceAllocatorBase & /*allocator*/, const uint32_t &count)
+{
+    return HelpersAllocatorService()->Allocate(count * 2);
 }

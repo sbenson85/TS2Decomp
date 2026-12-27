@@ -17,6 +17,7 @@ uint32_t TimeSeed()
     return ((c << 16) | c) ^ t;
 }
 
+// Hash's call count, a static of the original's own: every call mixes it in, so two hashes of the same values differ.
 uint32_t gHashCalls = 0;
 
 } // namespace
@@ -59,7 +60,10 @@ uint32_t cRZRandom::RandomUint32Uniform(uint32_t scale)
 
 int32_t cRZRandom::RandomSint32RangeUniform(int32_t min, int32_t max)
 {
-    return static_cast<int32_t>(RandomUint32Uniform(static_cast<uint32_t>(max - min)) + static_cast<uint32_t>(min));
+    // The width and the sum wrap at 32 bits (unsigned, as the original's sub/add): a range wider than INT32_MAX, or a
+    // reversed one, still gives the original's draw without the signed overflow of `max - min`.
+    const uint32_t width = static_cast<uint32_t>(max) - static_cast<uint32_t>(min);
+    return static_cast<int32_t>(RandomUint32Uniform(width) + static_cast<uint32_t>(min));
 }
 
 double cRZRandom::RandomDoubleUniform()
@@ -85,9 +89,10 @@ cRZRandomSuper *cRZRandomSuper::Construct(uint32_t seed)
 
 uint32_t __stdcall cRZRandomSuper::Hash(uint32_t a, uint32_t b)
 {
+    // Each value's bytes, lowest first (the original walks them in memory on a little-endian machine).
     uint32_t ha = 0, hb = 0;
-    for (int i = 0; i < 4; ++i) ha = ha * 257 + reinterpret_cast<const uint8_t *>(&a)[i];
-    for (int i = 0; i < 4; ++i) hb = hb * 257 + reinterpret_cast<const uint8_t *>(&b)[i];
+    for (int i = 0; i < 4; ++i) ha = ha * 257 + ((a >> (8 * i)) & 0xff);
+    for (int i = 0; i < 4; ++i) hb = hb * 257 + ((b >> (8 * i)) & 0xff);
     return (gHashCalls++ + ha) ^ hb;
 }
 

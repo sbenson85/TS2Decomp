@@ -71,6 +71,13 @@ Quaternion *Quaternion::PreMultiplyNormalised(const Quaternion *rhs)
     return this;
 }
 
+Quaternion *Quaternion::PreMultiplyConjugateNormalised(const Quaternion *rhs)
+{
+    // Sign flips (an xor of the sign bit), not subtractions from zero: a zero turns into -0 and a NaN keeps its payload.
+    const Quaternion conjugate = {-rhs->x, -rhs->y, -rhs->z, rhs->w};
+    return PreMultiplyNormalised(&conjugate);
+}
+
 Quaternion Quaternion::FromAxisHalfAngle(const float axis[3], double halfAngle)
 {
     const float inverseLength =

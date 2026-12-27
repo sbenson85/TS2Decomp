@@ -66,7 +66,7 @@ inline float Stored(double v) { return static_cast<float>(v); }
 inline AffineTransform3 UnitFrameAt(const Vec3 &p)
 {
     AffineTransform3 f;
-    f.mUnknown0 = 1;
+    f.mFlags = 1;
     for (float &m : f.mMatrix) m = 0.0f;
     f.mMatrix[0] = f.mMatrix[4] = f.mMatrix[8] = 1.0f;
     f.mOffset[0] = p.x;
@@ -78,7 +78,7 @@ inline AffineTransform3 UnitFrameAt(const Vec3 &p)
 inline AffineTransform3 FrameAt(const AffineTransform3 &frame, const Vec3 &p)
 {
     AffineTransform3 f = frame;
-    f.mUnknown0 |= 1;
+    f.mFlags |= 1;
     f.mOffset[0] = p.x;
     f.mOffset[1] = p.y;
     f.mOffset[2] = p.z;

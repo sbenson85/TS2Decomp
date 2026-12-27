@@ -5,11 +5,14 @@
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cFloatEvents.h"   // ts2_rva_db07f4, ts2_rva_db2bc8, ts2_rva_db5e70
 #include "gz/cVector4fEvent.h" // ts2_rva_db07d4
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "rz/StaticGetters2.h" // Dispatch8
 #include "sg/SGEventRecords.h"
+#include "sg/cIDisplayList.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cSubsetBindingIterator.h"
 #include "sg/SGLocalString.h"
 #include "misc/SmallVirtuals.h" // nGZEvent::cNullEvent::kVTable
 #include "gz/cEventFaces.h"    // nGZEvent::NullEventVTable (the owned word)
@@ -32,6 +35,7 @@
 #include <cstring>
 #include <new>
 #include <optional>
+#include "ifaces/cIMaterialAttributes.h"
 
 namespace nGZSceneGraph {
 
@@ -49,106 +53,55 @@ static_assert(sizeof(cShapeDetailRecord) == 8, "detail record");
 
 namespace {
 
-// What a shape's slot 52 fills in (0x20 bytes; the shape returns the buffer). Names tentative: the first word is both
-// the detail key 0xa59340 registers and the length of the material index list 0xa589a0 walks.
-struct cShapeLodInfo {
-    uint32_t mDetailKey;               // +0x00 (also the index count)
-    const uint32_t *mMaterialIndices;  // +0x04: material manager indices
-    uint32_t mWord8;                   // +0x08
-    uint32_t mTransformCount;          // +0x0c: transform slots the block reserves
-    uint32_t mWord10;                  // +0x10: slot 97's test
-    uint32_t mRest[3];                 // +0x14
-};
-static_assert(sizeof(cShapeLodInfo) == 0x20, "cShapeLodInfo size");
-
-// The detail object (0xaead80): slot 19 registers a detail key (the old handle and key given, the new
-// handle returned), slot 20 drops a registration.
-void *DetailObject() { return nGZSceneGraph::GetDetailObject(); }
-uint32_t RegisterDetail(uint32_t handle, uint32_t oldKey, uint32_t key)
-{
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 19>(DetailObject(), handle, oldKey, key);
-}
-void UnregisterDetail(uint32_t handle, uint32_t key)
-{
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 20>(DetailObject(), handle, key);
-}
+// The detail object (0xaead80) is the display list; the shape reference keeps a run of its slots per shape.
+cIDisplayList *DisplayList() { return static_cast<cIDisplayList *>(nGZSceneGraph::GetDetailObject()); }
 
 // ---- the material block (0xa589a0) ----
 
-// A material manager lookup (its slot 33 fills 0x14 bytes and returns them; the material is the third word).
-struct cMaterialLookup {
-    uint32_t mWord0;
-    uint32_t mWord4;
-    void *mMaterial; // +0x08
-    uint32_t mWordC;
-    uint32_t mWord10;
-};
-static_assert(sizeof(cMaterialLookup) == 0x14, "cMaterialLookup size");
-
-void *LookUpMaterial(void *manager, uint32_t index)
+cIMaterialManager *MaterialManager() { return static_cast<cIMaterialManager *>(GetCachedQueriedObject()); }
+void *LookUpMaterial(cIMaterialManager *manager, uint32_t index)
 {
-    cMaterialLookup lookup;
-    return VirtualCall<cMaterialLookup *(__thiscall *)(void *, cMaterialLookup *, uint32_t), 33>(manager, &lookup, index)
-        ->mMaterial;
+    return manager->GetInfo(static_cast<int32_t>(index)).parsed;
 }
 
 // The material slots the block reads (names tentative): 6 whether it is to be skipped, 9 how many parameters of a type
 // it has, 11 its parameter data size, 13 a parameter's description (its data offset at +0xc), 14 a parameter's value
 // written into an event.
 struct cParamInfo {
-    uint32_t mWords[3];
+    const char *mName; // +0 (AttributeRef, sg/cMaterialAttributes.h)
+    uint32_t mIndex;
+    uint32_t mWidth;
     uint32_t mOffset; // +0x0c
 };
-bool MaterialSkipped(void *material) { return VirtualCall<bool(__thiscall *)(void *), 6>(material); }
-int32_t ParamCount(void *material, uint32_t type) { return VirtualCall<int32_t(__thiscall *)(void *, uint32_t), 9>(material, type); }
-uint32_t ParamDataSize(void *material) { return VirtualCall<uint32_t(__thiscall *)(void *), 11>(material); }
+bool MaterialSkipped(void *material) { return As<ifaces::cIMaterialAttributes>(material)->IsEmpty(); }
+int32_t ParamCount(void *material, uint32_t type) { return static_cast<int32_t>(As<ifaces::cIMaterialAttributes>(material)->GetAttributeCount(type)); }
+uint32_t ParamDataSize(void *material) { return As<ifaces::cIMaterialAttributes>(material)->GetTotalValueCount(); }
 uint32_t ParamOffset(void *material, int32_t index, uint32_t type)
 {
     cParamInfo info;
-    return VirtualCall<cParamInfo *(__thiscall *)(void *, cParamInfo *, int32_t, uint32_t), 13>(material, &info, index, type)
+    return reinterpret_cast<cParamInfo *>(As<ifaces::cIMaterialAttributes>(material)->GetAttribute(&info, index, type))
         ->mOffset;
 }
-void GetParam(void *material, void *event, int32_t index)
+void GetParam(void *material, nGZEvent::cIEventHeader *event, int32_t index)
 {
-    VirtualCall<void(__thiscall *)(void *, void *, int32_t), 14>(material, event, index);
+    As<ifaces::cIMaterialAttributes>(material)->ReadAttribute(event, index);
 }
 
-// A shape's binding range (its slot 54 with no subset): three counted cursor objects (first, a middle one, end).
-// Cursor slots: 2 Release, 4 at the given end, 5 the current binding, 6 next.
-struct cBindingRange {
-    void *mCursor;
-    void *mMiddle;
-    void *mEnd;
-};
-struct cBinding {
-    uint32_t mWord0;
-    uint32_t mMaterialIndex; // +0x04
-    uint32_t mRest[2];       // (a cSubsetBinding, 0x10 bytes: sg/cSubsetBindingIterator.h)
-};
-bool CursorAtEnd(void *cursor, void *end) { return VirtualCall<bool(__thiscall *)(void *, void *), 4>(cursor, end); }
-void CursorGet(void *cursor, cBinding *out) { VirtualCall<void(__thiscall *)(void *, cBinding *), 5>(cursor, out); }
-void CursorNext(void *cursor) { VirtualCall<void(__thiscall *)(void *), 6>(cursor); }
-void ReleaseCursor(void *cursor)
+// A shape's subset bindings (its slot 54 with no subset), walked from the cursor to the end.
+void ReleaseCursor(cISubsetBindingIterator *cursor)
 {
-    if (cursor) VirtualCall<void(__thiscall *)(void *), 2>(cursor);
+    if (cursor) cursor->Release();
+}
+void ReleaseRange(const SubsetBindingRange &range)
+{
+    ReleaseCursor(range.mEnd);
+    ReleaseCursor(range.mBegin);
+    ReleaseCursor(range.mCursor);
 }
 
-// The four parameter types the block lists (float, float2, float3, float4 by their events), and the events a value is
-// read through: the game's cScalarEvent<float> 0xdb07f4 and cVectorEvent<2..4> 0xdb2bc8 / 0xdb5e70 / 0xdb07d4, each
-// {vtable, data}; their slot 5 is the data size.
-constexpr uint32_t kParamTypes[4] = {0xbb22dd17, 0x9b5b3300, 0x7b5b330c, 0x5b5b331a};
-constexpr uint32_t kParamEventVTables[4] = {0xdb07f4, 0xdb2bc8, 0xdb5e70, 0xdb07d4};
-struct cParamEvent {
-    const void *mVTable;
-    float mData[4];
-};
-uint32_t EventDataSize(cParamEvent *event) { return VirtualCall<uint32_t(__thiscall *)(void *), 5>(event); }
-
-// The persist reader's slot 23: skips n bytes of the stream (the generated interface leaves the slot untyped).
-void SkipBytes(ifaces::cIGZPersistReader *reader, uint32_t n)
-{
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 23>(reader, n);
-}
+// The four parameter types the block lists (float, float2, float3, float4 by their events).
+constexpr uint32_t kParamTypes[4] = {nGZEvent::cFloatEvent::kType, nGZEvent::cVector2fEvent::kType,
+                                     nGZEvent::cVector3fEvent::kType, nGZEvent::cVector4fEvent::kType};
 
 // The block: a 0x24-byte header, then (each present only when non-empty) the transforms (a count, then 0x1c-byte
 // rigid transforms), the parameter data, the material table (a count, then a pointer into the data per material index,
@@ -210,7 +163,7 @@ void cShapeRefNodeImpl::Destruct() { this->cShapeRefNodeImpl::~cShapeRefNodeImpl
 
 bool cShapeRefNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cRenderableNodeImpl::IsKindOf(iid); }
 
-void cShapeRefNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cShapeRefNodeImpl::OnEvent(cICompositionTreeNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     cCompositionTreeNodeImpl::OnEvent(outer, type, arg1, data, sender);
     switch (type) {
@@ -267,17 +220,18 @@ void cShapeRefNodeImpl::RemoveShape(cICompositionTreeNode *outer, cIShape *shape
         std::find_if(mShapes.begin(), mShapes.end(), [shape](const cShapeHandle &held) { return held.Get() == shape; });
     const size_t index = static_cast<size_t>(found - mShapes.begin());
     const cShapeDetailRecord record = mDetailRecords[index];
-    if (record.mKey) UnregisterDetail(record.mHandle, record.mKey);
+    if (record.mKey) DisplayList()->FreeSlots(static_cast<int32_t>(record.mHandle), record.mKey);
     mDetailRecords.erase(mDetailRecords.begin() + index);
     mShapes.erase(found);
     NotifySubordinateRemoved(outer, cIShape::kIid);
 }
 
-bool cShapeRefNodeImpl::AnyShapeSlot52()
+bool cShapeRefNodeImpl::HasShapeParts()
 {
     for (const cShapeHandle &held : mShapes) {
         cShapeLodInfo info;
-        if (reinterpret_cast<const cShapeLodInfo *>(held.Get()->GetRenderInfo(&info))->mWord10) return true;
+        held.Get()->GetRenderInfo(&info);
+        if (info.mPartCount) return true;
     }
     return false;
 }
@@ -287,9 +241,11 @@ void cShapeRefNodeImpl::RefreshDetailKeys(cICompositionTreeNode *)
     cShapeDetailRecord *record = mDetailRecords.data();
     for (const cShapeHandle &held : mShapes) {
         cShapeLodInfo info;
-        const uint32_t key = reinterpret_cast<const cShapeLodInfo *>(held.Get()->GetRenderInfo(&info))->mDetailKey;
+        held.Get()->GetRenderInfo(&info);
+        const uint32_t key = info.mDetailKey;
         if (record->mKey != key) {
-            record->mHandle = RegisterDetail(record->mHandle, record->mKey, key);
+            record->mHandle = static_cast<uint32_t>(
+                DisplayList()->ReallocSlots(static_cast<int32_t>(record->mHandle), record->mKey, key));
             record->mKey = key;
         }
         ++record;
@@ -298,7 +254,7 @@ void cShapeRefNodeImpl::RefreshDetailKeys(cICompositionTreeNode *)
 
 void cShapeRefNodeImpl::RebuildMaterialBlock(cICompositionTreeNode *outer)
 {
-    void *const manager = GetCachedQueriedObject();
+    cIMaterialManager *const manager = MaterialManager();
 
     // The transform slots: the largest any shape asks for.
     uint32_t transformCount = 0;
@@ -319,12 +275,12 @@ void cShapeRefNodeImpl::RebuildMaterialBlock(cICompositionTreeNode *outer)
     sMaterials.clear();
     sDataOffsets.clear();
     for (const cShapeHandle &held : mShapes) {
-        cBindingRange range;
+        SubsetBindingRange range;
         held.Get()->GetSubsetBindings(&range, nullptr);
-        while (!CursorAtEnd(range.mCursor, range.mEnd)) {
-            cBinding binding;
-            CursorGet(range.mCursor, &binding);
-            void *const material = LookUpMaterial(manager, binding.mMaterialIndex);
+        while (!range.mCursor->IsEqual(range.mEnd)) {
+            cSubsetBinding binding;
+            range.mCursor->Get(&binding);
+            void *const material = LookUpMaterial(manager, binding.mMaterial);
             if (material && !MaterialSkipped(material) &&
                 std::find(sMaterials.begin(), sMaterials.end(), material) == sMaterials.end()) {
                 sMaterials.push_back(material);
@@ -332,11 +288,9 @@ void cShapeRefNodeImpl::RebuildMaterialBlock(cICompositionTreeNode *outer)
                 dataSize += ParamDataSize(material);
                 for (int type = 0; type < 4; ++type) paramCounts[type] += ParamCount(material, kParamTypes[type]);
             }
-            CursorNext(range.mCursor);
+            range.mCursor->Next();
         }
-        ReleaseCursor(range.mEnd);
-        ReleaseCursor(range.mMiddle);
-        ReleaseCursor(range.mCursor);
+        ReleaseRange(range);
     }
 
     // Per material index of every shape (in order), the data offset of its material, kNoIndex for none; the list
@@ -403,9 +357,13 @@ void cShapeRefNodeImpl::RebuildMaterialBlock(cICompositionTreeNode *outer)
         cursor += dataSize;
         header->mTable = reinterpret_cast<uint32_t *>(cursor);
         *header->mTable = indexCount;
+        // The table words hold pointers into the data (null for a parameter the block lacks).
         uint32_t *entry = header->mTable + 1;
-        for (uint32_t offset : sTableOffsets)
-            *entry++ = offset == kNoIndex ? 0 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(header->mData + offset));
+        for (uint32_t offset : sTableOffsets) {
+            const uint8_t *const at = offset == kNoIndex ? nullptr : header->mData + offset;
+            static_assert(sizeof(at) == sizeof(*entry));
+            std::memcpy(entry++, &at, sizeof(at));
+        }
         cursor = reinterpret_cast<uint8_t *>(header->mTable + 1 + indexCount);
 
         uint32_t *lists[4] = {};
@@ -417,20 +375,21 @@ void cShapeRefNodeImpl::RebuildMaterialBlock(cICompositionTreeNode *outer)
             lists[type] = header->mParamLists[type] + 1;
         }
 
-        cParamEvent events[4];
-        for (int type = 0; type < 4; ++type) {
-            events[type].mVTable = type == 3 ? static_cast<const void *>(&ts2_rva_db07d4) // owned (gz/cVector4fEvent.h)
-                                             : GameAddress<const void>(kParamEventVTables[type]);
-            // The vector events start zeroed; the float event's value is left as it is.
-            if (type) std::fill(events[type].mData, events[type].mData + type + 1, 0.0f);
-        }
+        // One event per type to read a parameter into. (The original leaves the float event's value unset; every
+        // read overwrites it before it is copied.)
+        nGZEvent::cFloatEvent float1(0.0f);
+        nGZEvent::cVector2fEvent float2(0.0f, 0.0f);
+        nGZEvent::cVector3fEvent float3(0.0f, 0.0f, 0.0f);
+        nGZEvent::cVector4fEvent float4(0.0f, 0.0f, 0.0f, 0.0f);
+        nGZEvent::cIEventHeader *const events[4] = {&float1, &float2, &float3, &float4};
+        const float *const values[4] = {&float1.mValue, float2.mValue, float3.mValue, float4.mValue};
         uint32_t materialOffset = 0;
         for (void *material : sMaterials) {
             for (int type = 0; type < 4; ++type) {
                 for (int32_t i = 0; i < ParamCount(material, kParamTypes[type]); ++i) {
                     const uint32_t offset = ParamOffset(material, i, kParamTypes[type]) + materialOffset;
-                    GetParam(material, &events[type], i);
-                    std::memcpy(header->mData + offset, events[type].mData, EventDataSize(&events[type]));
+                    GetParam(material, events[type], i);
+                    std::memcpy(header->mData + offset, values[type], events[type]->GetBodySize());
                     *lists[type]++ = offset;
                 }
             }
@@ -449,7 +408,7 @@ OwnedCell *MakeMorphName(OwnedCell *out, const char *shapeName, const char *morp
 {
     nTSSG::SGLocalString text;
     text.value.Sprintf("%s::%s", shapeName, morphName);
-    out->cell.Open(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text.value.ToChar())), 1);
+    out->cell.Open(text.value.ToChar(), 1);
     return out;
 }
 
@@ -474,7 +433,8 @@ struct cMorphNameParts {
 
 cShapeLodInfo *LodInfo(cIShape *shape, cShapeLodInfo *buffer)
 {
-    return reinterpret_cast<cShapeLodInfo *>(static_cast<uintptr_t>(shape->GetRenderInfo(buffer)));
+    shape->GetRenderInfo(buffer);
+    return buffer;
 }
 
 } // namespace
@@ -492,8 +452,8 @@ void cShapeRefNodeImpl::RebuildMorphs()
     for (const cShapeHandle &held : mShapes) {
         cShapeLodInfo info;
         held.Get()->GetRenderInfo(&info);
-        mMorphCount = static_cast<uint8_t>(mMorphCount + info.mWord8);
-        for (uint32_t i = 0; i < info.mWord8; ++i) {
+        mMorphCount = static_cast<uint8_t>(mMorphCount + info.mMorphCount);
+        for (uint32_t i = 0; i < info.mMorphCount; ++i) {
             cMorphNameParts parts;
             held.Get()->QueryPair(&parts, i);
             OwnedCell name;
@@ -535,7 +495,7 @@ void cShapeRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
     mMorphCount = 0;
     for (const cShapeHandle &held : mShapes) {
         cShapeLodInfo buffer;
-        const int32_t count = static_cast<int32_t>(LodInfo(held.Get(), &buffer)->mWord8);
+        const int32_t count = static_cast<int32_t>(LodInfo(held.Get(), &buffer)->mMorphCount);
         mMorphCount = static_cast<uint8_t>(mMorphCount + count);
         for (int32_t i = 0; i < count; ++i) {
             cMorphNameParts parts;
@@ -551,7 +511,7 @@ void cShapeRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
         if (mMorphWeights.size() == weightCount) {
             reader->GetFloat32Array(mMorphWeights.data(), weightCount);
         } else {
-            SkipBytes(reader, weightCount * 4);
+            reader->Skip(weightCount * 4);
         }
         if (info.mVersion >= 0x15) {
             // A name per weight, read and dropped.
@@ -569,7 +529,7 @@ void cShapeRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
         if (block && block->mData && block->mDataSize == dataSize) {
             reader->GetVoid(block->mData, dataSize);
         } else {
-            SkipBytes(reader, dataSize);
+            reader->Skip(dataSize);
         }
     }
 
@@ -585,7 +545,7 @@ void cShapeRefNodeImpl::Read(cICompositionTreeNode *outer, ifaces::cIGZPersistRe
 cPersistTypeInfo *cShapeRefNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cShapeRefNode");
-    out->mWord4 = kTypeWord;
+    out->mTypeId = kTypeWord;
     out->mVersion = kVersion;
     return out;
 }
@@ -607,7 +567,7 @@ void cShapeRefNodeImpl::Write(cICompositionTreeNode *outer, ifaces::cIGZPersistW
         writer->SetUint32(0);
     }
     for (uint32_t i = 0; i < mMorphCount; ++i) {
-        writer->WriteRZCharStr(reinterpret_cast<char *>(static_cast<uintptr_t>(Dispatch8(&mMorphNames[i].cell))));
+        writer->WriteRZCharStr(mMorphNames[i].cell.GetText());
     }
     auto *const block = static_cast<cMaterialBlockHeader *>(mBlock);
     if (block && block->mDataSize) {
@@ -659,7 +619,6 @@ cBoundBox *Store(cBoundBox *out, const nGZCompGeom::BoundBox &box)
     *reinterpret_cast<nGZCompGeom::BoundBox *>(out) = box;
     return out;
 }
-constexpr uint32_t kRecordWords = 8; // OnContentChanged's records: the block transform's index, then the transform
 
 } // namespace
 
@@ -667,7 +626,7 @@ void cShapeRefNodeImpl::BoxFrame(AffineTransform3 *frame)
 {
     nGZCompGeom::Vec3 centre{mCentre[0], mCentre[1], mCentre[2]};
     AsRigid(mWorld).TransformPoint(&centre);
-    frame->mUnknown0 = 1;
+    frame->mFlags = 1;
     frame->mOffset[0] = centre.x;
     frame->mOffset[1] = centre.y;
     frame->mOffset[2] = centre.z;
@@ -679,7 +638,7 @@ template <class Visit> bool cShapeRefNodeImpl::VisitParts(cICompositionTreeNode 
     for (const cShapeHandle &held : mShapes) {
         cShapeLodInfo info;
         held.Get()->GetRenderInfo(&info);
-        nGZCompGeom::cIBound *const *parts = reinterpret_cast<nGZCompGeom::cIBound *const *>(uintptr_t(info.mRest[2]));
+        nGZCompGeom::cIBound *const *parts = info.mPartBounds;
         if (!parts) continue;
         const auto *block = static_cast<const cMaterialBlockHeader *>(mBlock);
         if (block && block->mTransforms) {
@@ -688,7 +647,7 @@ template <class Visit> bool cShapeRefNodeImpl::VisitParts(cICompositionTreeNode 
             for (uint32_t i = 0; i < n; ++i) {
                 if (!parts[i]) continue;
                 AffineTransform3 frame;
-                frame.mUnknown0 = 1;
+                frame.mFlags = 1;
                 std::memcpy(frame.mOffset, placed[i].Translation(), sizeof frame.mOffset);
                 game_code::SetFrameRotation(&frame, placed[i].Rotation());
                 if (visit(parts[i], &frame)) return true;
@@ -703,11 +662,11 @@ template <class Visit> bool cShapeRefNodeImpl::VisitParts(cICompositionTreeNode 
     return false;
 }
 
-void cShapeRefNodeImpl::OnContentChanged(const cRigidTransform *transform, const uint32_t *records, uint32_t count)
+void cShapeRefNodeImpl::OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count)
 {
-    cRenderableNodeImpl::SetWorldTransform(transform, uint32_t(uintptr_t(records)), count);
+    cRenderableNodeImpl::SetWorldTransform(transform, limits, count);
     mShapeFlags |= 0x10;
-    mByteA2 = 10;
+    mRestCheckCountdown = 10;
     uint32_t placedCount = 0;
     cRigidTransform *placed = nullptr;
     auto *block = static_cast<cMaterialBlockHeader *>(mBlock);
@@ -715,10 +674,9 @@ void cShapeRefNodeImpl::OnContentChanged(const cRigidTransform *transform, const
         placedCount = block->mTransforms[0];
         placed = reinterpret_cast<cRigidTransform *>(block->mTransforms + 1);
         if (count != 0) {
-            for (uint32_t i = 0; i < placedCount; ++i) std::memcpy(&placed[i], records + 1, sizeof(cRigidTransform));
+            for (uint32_t i = 0; i < placedCount; ++i) placed[i] = limits[0].mTransform;
             for (uint32_t r = 0; r < count; ++r) {
-                const uint32_t *record = records + r * kRecordWords;
-                if (record[0] < placedCount) std::memcpy(&placed[record[0]], record + 1, sizeof(cRigidTransform));
+                if (limits[r].mLimit < placedCount) placed[limits[r].mLimit] = limits[r].mTransform;
             }
         }
     }
@@ -732,13 +690,13 @@ void cShapeRefNodeImpl::OnContentChanged(const cRigidTransform *transform, const
     box.min = {FLT_MAX, FLT_MAX, FLT_MAX};
     box.max = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     if (!placed) {
-        for (const cShapeHandle &held : mShapes) held.Get()->GrowBoxByParts(uint32_t(uintptr_t(&box)));
+        for (const cShapeHandle &held : mShapes) held.Get()->GrowBoxByParts(&box);
     } else {
         cRigidTransform inverse = *transform;
         inverse = *RigidInvert(&inverse);
         for (const cShapeHandle &held : mShapes)
-            held.Get()->GrowBoxByPartsMoved(uint32_t(uintptr_t(&box)), uint32_t(uintptr_t(&inverse)), placedCount,
-                               uint32_t(uintptr_t(placed)));
+            held.Get()->GrowBoxByPartsMoved(&box, reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&inverse), placedCount,
+                                            reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(placed));
     }
     if (box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z) {
         mHalf[0] = (box.max.x - box.min.x) * 0.5f;
@@ -761,7 +719,7 @@ cBoundBox *cShapeRefNodeImpl::GetBoundBoxIn(cBoundBox *out, cICompositionTreeNod
     AffineTransform3 composed = *game_code::ComposeFrames(&mine, reinterpret_cast<const AffineTransform3 *>(frame));
     const nGZCompGeom::Vec3 centre =
         nGZCompGeom::FramePoint(composed, nGZCompGeom::Vec3{mCentre[0], mCentre[1], mCentre[2]});
-    composed.mUnknown0 |= 1;
+    composed.mFlags |= 1;
     composed.mOffset[0] = centre.x;
     composed.mOffset[1] = centre.y;
     composed.mOffset[2] = centre.z;
@@ -834,7 +792,6 @@ constexpr uint32_t kMorphWeightAttribute = 0x69c7eb40;
 constexpr uint32_t kColourAttribute = 0x8c798726;
 
 constexpr uint8_t kAllPlanes = 0x3f; // a plane mask inside all six planes: no frustum test
-constexpr int kDrawSlot = 25;        // the viewer's drawer: draw a node placed by a frame, in a box, with a plane mask
 
 int ParamList(uint32_t id)
 {
@@ -861,13 +818,13 @@ uint8_t ColourByte(float v)
 }
 float ChannelValue(uint8_t byte) { return float(int32_t(byte)) / kColourScale; }
 
-// A material's name (slot 5) and its parameter info's first word (slot 13), the name list's two words.
-const char *MaterialName(void *material) { return VirtualCall<const char *(__thiscall *)(void *), 5>(material); }
-uint32_t ParamNameWord(void *material, int32_t index, uint32_t type)
+// A material's name (slot 5) and a parameter's (slot 13), the name list's two texts.
+const char *MaterialName(void *material) { return As<ifaces::cIMaterialAttributes>(material)->GetName(); }
+const char *ParamName(void *material, int32_t index, uint32_t type)
 {
     cParamInfo info;
-    return VirtualCall<cParamInfo *(__thiscall *)(void *, cParamInfo *, int32_t, uint32_t), 13>(material, &info, index, type)
-        ->mWords[0];
+    return reinterpret_cast<cParamInfo *>(As<ifaces::cIMaterialAttributes>(material)->GetAttribute(&info, index, type))
+        ->mName;
 }
 
 // A shape's slot 58: the morph's {shape name, morph name}.
@@ -959,39 +916,37 @@ void *cShapeRefNodeImpl::MakeIterator51(void *outRange, uint32_t id)
     if (list >= 0) {
         // Each distinct material of the shapes' bindings with parameters of the type: {its name, each parameter's}.
         const uint32_t type = kParamTypes[list];
-        void *const manager = GetCachedQueriedObject();
+        cIMaterialManager *const manager = MaterialManager();
         // The materials seen: a function-local static like the original's, cleared on each call (its storage kept).
         static std::vector<void *> seen;
         seen.clear();
         for (const cShapeHandle &held : mShapes) {
-            cBindingRange range;
+            SubsetBindingRange range;
             held.Get()->GetSubsetBindings(&range, nullptr);
-            while (!CursorAtEnd(range.mCursor, range.mEnd)) {
-                cBinding binding;
-                CursorGet(range.mCursor, &binding);
-                void *const material = LookUpMaterial(manager, binding.mMaterialIndex);
+            while (!range.mCursor->IsEqual(range.mEnd)) {
+                cSubsetBinding binding;
+                range.mCursor->Get(&binding);
+                void *const material = LookUpMaterial(manager, binding.mMaterial);
                 if (material && ParamCount(material, type) != 0 &&
                     std::find(seen.begin(), seen.end(), material) == seen.end()) {
                     seen.push_back(material);
                     for (int32_t i = 0; i < ParamCount(material, type); ++i) {
                         const char *const name = MaterialName(material);
-                        names->mNames.push_back({uint32_t(uintptr_t(name)), ParamNameWord(material, i, type)});
+                        names->mNames.push_back({name, ParamName(material, i, type)});
                     }
                 }
-                CursorNext(range.mCursor);
+                range.mCursor->Next();
             }
-            ReleaseCursor(range.mEnd);
-            ReleaseCursor(range.mMiddle);
-            ReleaseCursor(range.mCursor);
+            ReleaseRange(range);
         }
     } else if (id == kMorphWeightAttribute) {
         for (const cShapeHandle &held : mShapes) {
             cShapeLodInfo info;
             held.Get()->GetRenderInfo(&info);
-            for (uint32_t i = 0; i < info.mWord8; ++i) names->mNames.push_back(MorphPair(held.Get(), i));
+            for (uint32_t i = 0; i < info.mMorphCount; ++i) names->mNames.push_back(MorphPair(held.Get(), i));
         }
     } else {
-        names->mNames.push_back({uint32_t(uintptr_t(kColourGroup)), uint32_t(uintptr_t(kColourName))});
+        names->mNames.push_back({kColourGroup, kColourName});
     }
     MakeAttributeNameRange(out, names);
     names->Release();
@@ -1008,10 +963,10 @@ void cShapeRefNodeImpl::Draw(cICompositionTreeNode *outer, cViewerView *viewer, 
         *game_code::ComposeFrames(&mine, reinterpret_cast<const AffineTransform3 *>(&viewer->mFrame));
     const nGZCompGeom::Vec3 centre{mCentre[0], mCentre[1], mCentre[2]};
     uint8_t mask = uint8_t(planeMask);
-    if (!(mShapeFlags & kFlag70) && mask != kAllPlanes) {
+    if (!(mShapeFlags & kEverywhere) && mask != kAllPlanes) {
         AffineTransform3 box = placed;
         const nGZCompGeom::Vec3 at = nGZCompGeom::FramePoint(placed, centre);
-        box.mUnknown0 |= 1;
+        box.mFlags |= 1;
         box.mOffset[0] = at.x;
         box.mOffset[1] = at.y;
         box.mOffset[2] = at.z;
@@ -1021,12 +976,10 @@ void cShapeRefNodeImpl::Draw(cICompositionTreeNode *outer, cViewerView *viewer, 
     // The classifier updates the mask's low byte (the planes the box is wholly inside); the rest of the word is kept.
     planeMask = (planeMask & ~0xffu) | mask;
     const nGZCompGeom::BoundBox bounds = AsCuboid(mHalf)->BoxAt(centre);
-    VirtualCall<void(__thiscall *)(void *, cICompositionTreeNode *, const AffineTransform3 *, const nGZCompGeom::BoundBox *,
-                                   uint32_t),
-                kDrawSlot>(viewer->mDrawer, outer, &placed, &bounds, planeMask);
+    static_cast<cIDisplayList *>(viewer->mDrawer)->DrawNode(outer, &placed, &bounds, planeMask);
 }
 
-void cShapeRefNodeImpl::QueueShapeDraws(cICompositionTreeNode *, void *sink, void *)
+void cShapeRefNodeImpl::QueueShapeDraws(cICompositionTreeNode *, void *sink, uint32_t)
 {
     const float *weights = mMorphWeights.empty() ? nullptr : mMorphWeights.data();
     const uint32_t *table = nullptr;
@@ -1037,16 +990,15 @@ void cShapeRefNodeImpl::QueueShapeDraws(cICompositionTreeNode *, void *sink, voi
             transforms = block->mTransforms + 1;
             // Every eleventh call after a content change, the shapes' rest transforms are checked against the block's
             // (each composed with the block's first): one that differs sets the stale flag 0x10.
-            if (mByteA2 <= 10) --mByteA2;
-            if (mByteA2 == 0) {
+            if (mRestCheckCountdown <= 10) --mRestCheckCountdown;
+            if (mRestCheckCountdown == 0) {
                 mShapeFlags &= uint16_t(~0x10u);
                 const auto *const placed = reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(transforms);
                 for (const cShapeHandle &held : mShapes) {
                     if (mShapeFlags & 0x10) break;
                     cShapeLodInfo info;
                     held.Get()->GetRenderInfo(&info);
-                    const auto *const rest =
-                        reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(uintptr_t(info.mRest[1]));
+                    const nGZCompGeom::RigidTransform3 *const rest = info.mRestTransforms;
                     if (!rest) continue;
                     for (uint32_t i = 0; i < info.mTransformCount; ++i) {
                         nGZCompGeom::RigidTransform3 composed = rest[i];
@@ -1057,14 +1009,15 @@ void cShapeRefNodeImpl::QueueShapeDraws(cICompositionTreeNode *, void *sink, voi
                         }
                     }
                 }
-                mByteA2 = 11;
+                mRestCheckCountdown = 11;
             }
         }
     }
     const cShapeDetailRecord *record = mDetailRecords.data();
     for (const cShapeHandle &held : mShapes) {
-        held.Get()->QueuePartDraw(mShapeFlags, uint32_t(uintptr_t(&table)), uint32_t(uintptr_t(&weights)),
-                           uint32_t(uintptr_t(transforms)), uint32_t(uintptr_t(sink)), record->mHandle);
+        held.Get()->QueuePartDraw(mShapeFlags, &table, &weights,
+                                  reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(transforms),
+                                  static_cast<cIDisplayList *const *>(sink), record->mHandle);
         ++record;
     }
 }
@@ -1090,7 +1043,7 @@ const nGZEvent::cEventAttribute kShapeColorRecord{kColourAttribute, "ShapeColor"
 nGZEvent::cEventAttribute WithLastWord4(const nGZEvent::cEventAttribute &record)
 {
     nGZEvent::cEventAttribute attribute = record;
-    attribute.mWord14 = 4;
+    attribute.mDataSize = 4;
     return attribute;
 }
 
@@ -1141,13 +1094,13 @@ nGZEvent::cEventAttribute cShapeRefNodeImpl::GetEventAttribute(uint32_t event) c
     if (found == registry->end()) return nGZEvent::behavior_mt::gMissingRecord;
     nGZEvent::cEventAttribute record = found->second;
     if (event == kMorphWeightAttribute) {
-        record.mWord08 = mMorphCount;
+        record.mCount = mMorphCount;
         return record;
     }
     if (!mBlock) return record;
     const auto *const block = static_cast<const cMaterialBlockHeader *>(mBlock);
     for (uint32_t k = 0; k < 4; ++k)
-        if (event == kFloatRecords[k].mId) record.mWord08 = block->mParamLists[k] ? *block->mParamLists[k] : 0;
+        if (event == kFloatRecords[k].mId) record.mCount = block->mParamLists[k] ? *block->mParamLists[k] : 0;
     return record;
 }
 
@@ -1158,67 +1111,12 @@ cShapeRefNode *__cdecl cShapeRefNode::Create() { return new cShapeRefNode; }
 
 cShapeRefNode *cShapeRefNode::Construct() { return ::new (this) cShapeRefNode; }
 void cShapeRefNode::Destruct() { this->cShapeRefNode::~cShapeRefNode(); }
-cShapeRefNode *cShapeRefNode::DeletingDestructor(uint32_t flags)
-{
-    this->cShapeRefNode::~cShapeRefNode();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
 
 bool cShapeRefNode::HookQueryInterface(uint32_t iid, void **out) { return cShapeRefNode::QueryInterface(iid, out); }
-void cShapeRefNode::HookClone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context)
-{
-    cShapeRefNode::Clone(mode, iid, out, context);
-}
-uint32_t cShapeRefNode::HookAccept(cICompositionTreeTraversal *traversal) { return cShapeRefNode::Accept(traversal); }
-void cShapeRefNode::HookOnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender)
-{
-    cShapeRefNode::OnEvent(type, arg1, data, sender);
-}
-bool cShapeRefNode::HookOnQuery(uint32_t type, uint32_t arg1, void *data) { return cShapeRefNode::OnQuery(type, arg1, data); }
-cShapeRange cShapeRefNode::HookGetShapes() { return Shapes(); }
 void cShapeRefNode::HookAddShape(cIShape *shape) { mImpl.AddShape(this, shape); }
-void cShapeRefNode::HookRemoveShape(cIShape *shape) { mImpl.RemoveShape(this, shape); }
-bool cShapeRefNode::HookAnyShapeSlot52() { return mImpl.AnyShapeSlot52(); }
-bool cShapeRefNode::HookHasShape(cIShape *shape) { return cShapeRefNode::HasShape(shape); }
-void cShapeRefNode::HookOnContentChanged(uint32_t transform, uint32_t records, uint32_t count)
-{
-    cShapeRefNode::OnContentChanged(transform, records, count);
-}
-cBoundBox cShapeRefNode::HookGetBoundBoxIn(const cTransform34 *frame) { return cShapeRefNode::GetBoundBoxIn(frame); }
-cBoundBox cShapeRefNode::HookGetBoundBox() { return cShapeRefNode::GetBoundBox(); }
-bool cShapeRefNode::HookIntersectsBound(uint32_t bound, uint32_t frame) { return cShapeRefNode::IntersectsBound(bound, frame); }
-bool cShapeRefNode::HookIntersectsLinear(nGZCompGeom::cILinear3 *linear) { return cShapeRefNode::IntersectsLinear(linear); }
-bool cShapeRefNode::HookFirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear)
-{
-    return cShapeRefNode::FirstHitLinear(t, linear);
-}
-void cShapeRefNode::HookSetAttribute(uint32_t id, uint32_t extra, uint32_t record) { cShapeRefNode::SetAttribute(id, extra, record); }
-void cShapeRefNode::HookGetAttribute(uint32_t record, uint32_t id, uint32_t extra) { cShapeRefNode::GetAttribute(record, id, extra); }
-bool cShapeRefNode::HookIsKindOf(uint32_t iid) { return cShapeRefNode::IsKindOf(iid); }
-void *cShapeRefNode::HookMakeIterator51(void *out, uint32_t id) { return cShapeRefNode::MakeIterator51(out, id); }
-void cShapeRefNode::HookDraw(void *viewer, uint32_t planeMask) { cShapeRefNode::Draw(viewer, planeMask); }
-void cShapeRefNode::HookSlot83(void *a, void *b) { cShapeRefNode::Slot83(a, b); }
-void cShapeRefNode::HookNotifyListeners(uint32_t type, uint32_t arg1, void *data)
-{
-    cShapeRefNode::NotifyListeners(type, arg1, data);
-}
-bool cShapeRefNode::HookAskListeners(uint32_t type, uint32_t arg1, void *data)
-{
-    return cShapeRefNode::AskListeners(type, arg1, data);
-}
 uint32_t cShapeRefNode::HookGetEventCount() { return cShapeRefNode::GetEventCount(); }
 nGZEvent::cAttributeIDRange cShapeRefNode::HookGetEventIds() { return cShapeRefNode::GetEventIds(); }
-nGZEvent::cEventAttribute cShapeRefNode::HookGetEventAttribute(uint32_t event) { return cShapeRefNode::GetEventAttribute(event); }
 
-uint32_t __fastcall cShapeRefNode::HookFaceRelease(void *face, void *)
-{
-    return reinterpret_cast<cShapeRefNode *>(static_cast<uint8_t *>(face) - kFace8)->cShapeRefNode::Release();
-}
-bool __fastcall cShapeRefNode::HookFaceQueryInterface(void *face, void *, uint32_t iid, void **out)
-{
-    return reinterpret_cast<cShapeRefNode *>(static_cast<uint8_t *>(face) - kFace8)->cShapeRefNode::QueryInterface(iid, out);
-}
 
 // (0xa543d0) Every shape removed through RemoveShape, front first.
 cShapeRefNode::~cShapeRefNode()
@@ -1226,7 +1124,7 @@ cShapeRefNode::~cShapeRefNode()
     while (!mImpl.mShapes.empty()) mImpl.RemoveShape(this, mImpl.mShapes.front().Get());
 }
 
-void cShapeRefNode::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cShapeRefNode::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     Behavior::OnEvent(type, arg1, data, sender);
     mImpl.OnEvent(this, type, arg1, data, sender);
@@ -1266,13 +1164,13 @@ void cShapeRefNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneCo
     if (clone) clone->Release();
 }
 
-void *cShapeRefNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cShapeRefNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cShapeRefNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cShapeRefNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 
 // 92 / 93 (0xa588e0): {first, first, end}, or three nulls when the list is empty.

@@ -8,7 +8,7 @@
 #include "ifaces/cIGZPersistDBSerialRecord.h"
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "game/vtable.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/StringKeyParser.h"
 #include "rz/cIGZVariant.h"
 #include "rz/cRZFile.h"
@@ -59,30 +59,14 @@ constexpr Entity kEntities[] = {
     {"apos", "'"},
 };
 
-// A cRZString on the stack, built and torn down by its own (hook-shaped) members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    explicit LocalString(const std::string &text)
-    {
-        s.Construct();
-        s.FromChar(text.data(), static_cast<uint32_t>(text.size()));
-    }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    const cIGZString &Face() { return *s.AsInterface(); }
-};
-
 // The persist resource manager as the getter 0x20db69 fetches it (the service object's slot 5), released at scope end
 // (0x1466e0).
 struct ResourceManagerRef {
     void *p = nullptr;
     ResourceManagerRef()
     {
-        if (void *const service = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(service)->GetSystemService(kResourceManagerId, kResourceManagerIid, &p);
+        if (cIGZFrameWork *const service = RZFramework())
+            service->GetSystemService(kResourceManagerId, kResourceManagerIid, &p);
     }
     ResourceManagerRef(const ResourceManagerRef &) = delete;
     ResourceManagerRef &operator=(const ResourceManagerRef &) = delete;
@@ -258,22 +242,20 @@ bool cGZScriptTerp::RunText(const cIGZString &text)
 
 bool cGZScriptTerp::RunFile(const cIGZString &path)
 {
-    cRZFile storage;
-    cRZFile *const file = storage.Construct(path);
+    cRZFile file(path);
     bool ok = false;
-    if (file->Exists()) {
-        file->Open(kFileAccessRead, kFileOpenExisting, kFileShareRead);
-        if (file->Length() != 0) {
-            uint32_t length = file->Length();
+    if (file.Exists()) {
+        file.Open(kFileAccessRead, kFileOpenExisting, kFileShareRead);
+        if (file.Length() != 0) {
+            uint32_t length = file.Length();
             char *const text = new char[length + 1];
             mText = text;
-            file->ReadWithCount(text, length);
+            file.ReadWithCount(text, length);
             text[length] = 0;
             ok = Run();
             ::operator delete[](const_cast<char *>(mText));
         }
     }
-    file->Destruct();
     return ok;
 }
 
@@ -294,8 +276,8 @@ bool cGZScriptTerp::RunResource(const void *key)
             serial->Release();
             const std::string text(data, size);
             ::operator delete[](data);
-            LocalString script(text);
-            ok = RunText(script.Face());
+            cRZString script(text);
+            ok = RunText(script);
         }
         manager->CloseRecord(resourceKey, &record);
     }
@@ -427,10 +409,9 @@ bool cGZScriptTerp::Run()
 bool cGZScriptTerp::NextToken(cIGZString **out, int32_t *kind, bool textMode)
 {
     if (!mCursor) return false;
-    cRZString *const made = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    cIGZString *const token = made ? made->Construct()->AsInterface() : nullptr;
+    // The original tests its allocation for null (a failed new gives no token and false); ours throws instead.
+    cIGZString *const token = (new cRZString)->AsInterface();
     *out = token;
-    if (!token) return false;
     token->AddRef();
     if (textMode && *mCursor != 0 && *mCursor != kTagOpen) {
         const char *const start = mCursor;
@@ -455,8 +436,8 @@ bool cGZScriptTerp::NextToken(cIGZString **out, int32_t *kind, bool textMode)
         while (*mCursor != 0 && *mCursor != kQuote) ++mCursor;
         const std::string raw(start, static_cast<size_t>(mCursor - start));
         if (*mCursor == kQuote) ++mCursor;
-        LocalString decoded(DecodeScriptEntities(raw));
-        token->operator=(decoded.Face());
+        cRZString decoded(DecodeScriptEntities(raw));
+        token->operator=(decoded);
         *kind = kTokText;
         return true;
     }

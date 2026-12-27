@@ -11,11 +11,13 @@
 // run: the image's on route 0, ours on route 1). Compared: the call log (arguments normalised: the simulator's own
 // addresses as offsets), every fake's count, and a digest of what the slot changes.
 #include "code_patch.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "difftest.h"
 #include "game/game.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 #include "ts_want_simulator_shape.h"
+#include "vt_pairs.h"
 
 #include "app/AppInit.h"
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocate
@@ -23,6 +25,7 @@
 #include "rz/MiscHelpersB.h"
 #include "ts/cTSWantSimulatorTuningLoader.h"
 #include "ts/cTSWantTreeManager.h"
+#include "ts/cTSWantInstance.h"
 
 #include <cstring>
 #include <new>
@@ -88,11 +91,12 @@ void LogLoadTuning(void *simulator)
 void __fastcall StandLoadTuningImage(void *simulator, void *) { LogLoadTuning(simulator); }
 void __cdecl StandLoadTuningOurs(cTSWantSimulator *simulator) { LogLoadTuning(simulator); }
 
-// A cheat as handed over: its vtable's RVA and its two words, then freed (nobody else keeps it here).
+// A cheat as handed over: the RVA of the game's vtable of its class (ours is paired with it) and its
+// two words, then freed (nobody else keeps it here).
 void TakeCheat(uint32_t cheat)
 {
     const auto *words = reinterpret_cast<const uint32_t *>(uintptr_t(cheat));
-    Ev(words[0] - P(GameAddress<void>(0)));
+    Ev(vtpair::ToGame(words[0]) - P(GameAddress<void>(0)));
     Ev(words[1]);
     Ev(words[2]);
     ::operator delete(reinterpret_cast<void *>(uintptr_t(cheat)));
@@ -257,7 +261,7 @@ W *Build(std::mt19937 &rng)
         WantRef &slot = w->mLifetimeWants[int16_t(rng() % 8)];
         if (!slot.object) slot.object = AnyRef(rng);
     }
-    FillRefs(w->mVec68, rng);
+    FillRefs(w->mDefaultWants, rng);
     for (int i = 0, n = rng() % 3; i < n; ++i) w->mMap48[int16_t(rng() % 8)] = int16_t(rng());
     for (auto *m : {&w->mWants, &w->mFears, &w->mMap50, &w->mMap58})
         for (int i = 0, n = rng() % 3; i < n; ++i) FillRefs((*m)[int16_t(rng() % 8)], rng);
@@ -277,10 +281,10 @@ W *Build(std::mt19937 &rng)
     }
     w->mCurrentStore = nullptr;
     if (!w->mMemoryStores.empty() && rng() % 2) w->mCurrentStore = w->mMemoryStores.begin()->second;
-    w->mRef90.object = AnyRef(rng);
-    w->mRef94.object = AnyRef(rng);
-    w->mRef1c.object = AnyRef(rng);
-    w->mRef20.object = AnyRef(rng);
+    w->mWantDefRecordObject.object = AnyRef(rng);
+    w->mWantObject.object = AnyRef(rng);
+    w->mInfluenceCurve.object = AnyRef(rng);
+    w->mInverseInfluenceCurve.object = AnyRef(rng);
     return w;
 }
 
@@ -293,7 +297,7 @@ void Teardown(W *w)
     }
     w->mMemoryStores.clear();
     w->mCurrentStore = nullptr;
-    for (WantRef *r : {&w->mDefinitions, &w->mRef90, &w->mRef94, &w->mRef1c, &w->mRef20}) r->object = nullptr;
+    for (WantRef *r : {&w->mDefinitions, &w->mWantDefRecordObject, &w->mWantObject, &w->mInfluenceCurve, &w->mInverseInfluenceCurve}) r->object = nullptr;
     w->mLifetimeWants.clear(); // releases the fakes (their counts are compared before this)
     Destroy(w);
 }
@@ -315,8 +319,8 @@ void Digest(Blob &b, W *w)
     b.push_back(uint32_t(w->mMap84.size()));
     for (auto &e : w->mMap84) b.push_back(uint32_t(e.first)), b.push_back(uint32_t(e.second));
     b.push_back(uint32_t(w->mLifetimeWants.size()));
-    b.push_back(w->mVec68.Size());
-    b.push_back(uint32_t(w->mVec68.mEnd - w->mVec68.mFirst));
+    b.push_back(w->mDefaultWants.Size());
+    b.push_back(uint32_t(w->mDefaultWants.mEnd - w->mDefaultWants.mFirst));
     b.push_back(uint32_t(w->mMap48.size()));
     refs(w->mWants);
     refs(w->mFears);
@@ -327,7 +331,7 @@ void Digest(Blob &b, W *w)
     b.push_back(uint32_t(w->mMap7c.size()));
     b.push_back(uint32_t(w->mMemoryStores.size()));
     b.push_back(w->mCurrentStore != nullptr);
-    for (WantRef *r : {&w->mRef90, &w->mRef94, &w->mRef1c, &w->mRef20}) b.push_back(svcfx::Norm(P(r->object)));
+    for (WantRef *r : {&w->mWantDefRecordObject, &w->mWantObject, &w->mInfluenceCurve, &w->mInverseInfluenceCurve}) b.push_back(svcfx::Norm(P(r->object)));
 }
 
 // Runs `body(w)` on routes 0 and 1 for each seed and compares what it returns and leaves.
@@ -380,8 +384,8 @@ DIFF_TEST(WantSimulator_Init, 0x4905e0)
     shape::CodePatch managerOurs(shape::CodeOf(&cTSWantTreeManager::Create), shape::CodeOf(&StandManagerCreate));
     shape::CodePatch tuningImage(0x494030, shape::CodeOf(&StandLoadTuningImage));
     shape::CodePatch tuningOurs(shape::CodeOf(&cTSWantSimulatorTuningLoader::LoadTuning), shape::CodeOf(&StandLoadTuningOurs));
-    shape::CodePatch cheats(0xb39640, shape::CodeOf(&StandCheatIfEnabled));
-    shape::StandIn walk(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
+    shape::StandIn cheats(0xb39640, &nTSSG::RegisterCheatIfTestingEnabled, &StandCheatIfEnabled);
+    shape::StandIn walk(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
     Compare(ctx, "WantSimulator_Init", 3000, [&](Blob &b, W *w, std::mt19937 &rng) {
         const bool framework = rng() % 5 != 0;
         scope.globals.Set(0x10c9378, framework ? &F(kFramework) : nullptr);
@@ -399,10 +403,10 @@ DIFF_TEST(WantSimulator_Init, 0x4905e0)
 DIFF_TEST(WantSimulator_Shutdown, 0x496720)
 {
     Scope scope;
-    shape::StandIn walk(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn walk(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     Compare(ctx, "WantSimulator_Shutdown", 3000, [&](Blob &b, W *w, std::mt19937 &) {
         const bool initialized = w->mInitialized != 0;
-        const bool last = w->mRef20.object != nullptr;
+        const bool last = w->mInverseInfluenceCurve.object != nullptr;
         const uint32_t r = Call<uint32_t(__thiscall *)(void *)>(ctx, w, 0x496720, 0, WANT_NA(Shutdown));
         // The original ends with a tail call to +0x20's Release (0x496911): its result is that Release's when +0x20 was
         // set, else what the previous code left in eax (not compared).
@@ -413,8 +417,8 @@ DIFF_TEST(WantSimulator_Shutdown, 0x496720)
 DIFF_TEST(WantSimulator_AddCategoryWant, 0x486430)
 {
     Scope scope;
-    shape::CodePatch pool(0x54e570, shape::CodeOf(&StandPool));
-    shape::CodePatch want(0x54e2b0, shape::CodeOf(&StandWantConstruct));
+    shape::StandIn pool(0x54e570, &cTSWantInstanceAdapters::Allocate, &StandPool);
+    shape::StandIn want(0x54e2b0, &cTSWantInstanceAdapters::ConstructParams, &StandWantConstruct);
     static const uint32_t kCategories[] = {1, 2, 4, 0x100, 0xffffffffu, 0x10000, 8};
     Compare(ctx, "WantSimulator_AddCategoryWant", 3000, [&](Blob &, W *w, std::mt19937 &rng) {
         svcfx::AddRange(gBlock, sizeof(gBlock), kBufferTag);

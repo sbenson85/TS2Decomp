@@ -1,4 +1,4 @@
-// Mode 0 of cRZStopwatch::Start (0x1c982b) and Elapsed (0x1c9256): the stopwatch reads the CPU
+// Mode 0 of cRZStopwatch::Start (0x1c982b) and Elapsed (0x1c9256), and Restart (0x1c95ec) in every mode: the stopwatch reads the CPU
 // time-stamp counter through the helper at 0x1c9244 (cpuid, rdtsc), which cannot be scripted.
 // Both methods reach it through a direct call, so the test overwrites the first five bytes of that
 // helper in the mapped original with a jump to a fake (restored afterwards) and points our reader at
@@ -6,7 +6,6 @@
 // (tests/rz_stopwatch.cpp compares it back to back only). The performance counter is scripted too,
 // to a different value, so a mode 0 stopwatch that read the wrong counter would show.
 #include "difftest.h"
-#include "rz/StopwatchMore.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZStopwatchCalibration.h"
 
@@ -19,7 +18,7 @@
 namespace {
 
 constexpr uint32_t kIatQpc = 0xd9a24c;
-constexpr uint32_t kCtor = 0x1c9030, kStart = 0x1c982b, kElapsed = 0x1c9256, kReadTsc = 0x1c9244;
+constexpr uint32_t kCtor = 0x1c9030, kStart = 0x1c982b, kRestart = 0x1c95ec, kElapsed = 0x1c9256, kReadTsc = 0x1c9244;
 
 uint64_t gTsc = 0, gQpcValue = 0;
 int gTscCalls = 0, gQpcCalls = 0;
@@ -103,6 +102,38 @@ DIFF_TEST(cRZStopwatch_StartMode0, 0x1c982b)
     }
 }
 
+// Restart: the mode's counter read into the start (time-stamp counter in mode 0, the performance counter
+// otherwise, negative modes and modes past 6 included), then the accumulated count cleared; the dword at +4 left alone.
+DIFF_TEST(cRZStopwatch_Restart, 0x1c95ec)
+{
+    auto orig = ctx.Original<void(__thiscall *)(void *)>(kRestart);
+    auto ctor = ctx.Original<cRZStopwatch *(__thiscall *)(void *, int32_t)>(kCtor);
+    Fakes fakes(ctx);
+    std::mt19937_64 rng(0x95ec);
+    for (int run = 0; run < 400; ++run) {
+        int32_t mode = run % 9;
+        if (run % 13 == 0) mode = -1 - run % 3;
+        cRZStopwatch a, b;
+        ctor(&a, mode);
+        b.Construct(mode);
+        a.mUnused = b.mUnused = static_cast<uint32_t>(rng());
+        a.mAccumulated = b.mAccumulated = run % 5 == 0 ? ~0ull : Rand64(rng, 1 + run % 64);
+        a.mStart = b.mStart = Rand64(rng, 40);
+        gTsc = Rand64(rng, 1 + run % 63);
+        gQpcValue = Rand64(rng, 1 + (run * 7) % 63) | 1ull << 63; // never equal to the TSC value
+        gTscCalls = gQpcCalls = 0;
+        orig(&a);
+        int tscA = gTscCalls, qpcA = gQpcCalls;
+        gTscCalls = gQpcCalls = 0;
+        b.Restart();
+        ++ctx.cases;
+        if (std::memcmp(&a, &b, sizeof(a)) != 0 || tscA != gTscCalls || qpcA != gQpcCalls || tscA + qpcA != 1) {
+            ctx.Fail("mode %d: start %llx/%llx accumulated %llx/%llx, TSC reads %d/%d, QPC reads %d/%d", mode, a.mStart,
+                     b.mStart, a.mAccumulated, b.mAccumulated, tscA, gTscCalls, qpcA, gQpcCalls);
+        }
+    }
+}
+
 DIFF_TEST(cRZStopwatch_ElapsedMode0, 0x1c9256)
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(kElapsed);
@@ -150,7 +181,7 @@ DIFF_TEST(cRZStopwatch_ElapsedMode0, 0x1c9256)
     }
 }
 
-// ---- ElapsedAsFloat (0x1c9368) and ElapsedAs64 (0x1c948d) in mode 0 (src/rz/StopwatchMore.h) ----
+// ---- ElapsedAsFloat (0x1c9368) and ElapsedAs64 (0x1c948d) in mode 0 (cRZStopwatch members, src/rz/cRZStopwatch.h) ----
 // The same redirection; tests/framework_startup.cpp covers modes 1..8 and negative ones. Both timebases are filled with
 // different junk per case (so reading the time-stamp counter's 0x10cb678 instead of 0x10cb648 shows), the counts reach
 // past 2^53 and 2^63 with float tie patterns (the int64 to double to float rounding), and the output starts as the same
@@ -252,12 +283,12 @@ DIFF_TEST(cRZStopwatch_ElapsedAsFloatMode0, 0x1c9368)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, float *)>(kElapsedFloat);
     CompareMode0<float>(ctx, kElapsedFloat, 0x9368, orig,
-                        [](cRZStopwatch *w, float *out) { stopwatch_more::ElapsedAsFloat(w, nullptr, out); });
+                        [](cRZStopwatch *w, float *out) { w->ElapsedAsFloat(out); });
 }
 
 DIFF_TEST(cRZStopwatch_ElapsedAs64Mode0, 0x1c948d)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint64_t *)>(kElapsed64);
     CompareMode0<uint64_t>(ctx, kElapsed64, 0x948d, orig,
-                           [](cRZStopwatch *w, uint64_t *out) { stopwatch_more::ElapsedAs64(w, nullptr, out); });
+                           [](cRZStopwatch *w, uint64_t *out) { w->ElapsedAs64(out); });
 }

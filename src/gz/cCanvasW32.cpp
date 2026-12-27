@@ -9,37 +9,35 @@
 #include <windows.h>
 
 #include "game/game.h"
-#include "game/import_slots.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/MultiMon.h"
+#include "gz/cCanvasW32Imports.h"
+#include "gz/cIGZString.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZTextConvert.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
+#include <cstddef>
 #include <cstring>
 #include <new>
 #include <string>
+#include "ifaces/cIGZFrameWorkW32.h"
 
 namespace nGZGraphic4 {
 
+// The layout the game's code and the tests rely on; the gaps after +0x1e, +0xa0, +0xc6 and +0xcc are natural padding.
+static_assert(sizeof(cCanvasW32) == cCanvasW32::kSize, "cCanvasW32 size");
+static_assert(offsetof(cCanvasW32, mStyleFlags) == 0x10 && offsetof(cCanvasW32, mFullscreen) == 0x18 &&
+                  offsetof(cCanvasW32, mInputOff) == 0x19 && offsetof(cCanvasW32, mPaintPending) == 0x1e &&
+                  offsetof(cCanvasW32, mStringA) == 0x20, "cCanvasW32 flags");
+static_assert(offsetof(cCanvasW32, mRect) == 0x90 && offsetof(cCanvasW32, mAtom) == 0xa0 &&
+                  offsetof(cCanvasW32, mHwnd) == 0xa4 && offsetof(cCanvasW32, mBrush) == 0xa8, "cCanvasW32 window");
+static_assert(offsetof(cCanvasW32, mHasMouseSonar) == 0xc6 && offsetof(cCanvasW32, mServiceId) == 0xc8 &&
+                  offsetof(cCanvasW32, mRunning) == 0xcc && offsetof(cCanvasW32, mHooks) == 0xd0, "cCanvasW32 tail");
+
 namespace {
 
-// The import address table slots the original's own calls read.
-constexpr IatSlot kIatGetWindowRect = &ts2_rva_d9a4a8, kIatSetWindowPos = &ts2_rva_d9a510, kIatSetLastError = &ts2_rva_d9a140;
-constexpr IatSlot kIatGetWindowLong = &ts2_rva_d9a5d8, kIatSetWindowLong = &ts2_rva_d9a5d4, kIatShowWindow = &ts2_rva_d9a538;
-constexpr IatSlot kIatGetDesktopWindow = &ts2_rva_d9a5d0, kIatIsIconic = &ts2_rva_d9a4a0, kIatIsZoomed = &ts2_rva_d9a540;
-constexpr IatSlot kIatGetAncestor = &ts2_rva_d9a5c8, kIatValidateRect = &ts2_rva_d9a594, kIatInvalidateRect = &ts2_rva_d9a590;
-constexpr IatSlot kIatUpdateWindow = &ts2_rva_d9a55c, kIatSetWindowText = &ts2_rva_d9a598, kIatGetClientRect = &ts2_rva_d9a59c;
-constexpr IatSlot kIatClientToScreen = &ts2_rva_d9a5e0, kIatGetActiveWindow = &ts2_rva_d9a544, kIatMoveWindow = &ts2_rva_d9a53c;
-constexpr IatSlot kIatSetActiveWindow = &ts2_rva_d9a560, kIatFillRect = &ts2_rva_d9a5dc, kIatGetDC = &ts2_rva_d9a518;
-constexpr IatSlot kIatReleaseDC = &ts2_rva_d9a514, kIatSetThreadExecutionState = &ts2_rva_d9a14c;
-constexpr IatSlot kIatAdjustWindowRectEx = &ts2_rva_d9a5a0, kIatSystemParametersInfo = &ts2_rva_d9a51c;
-constexpr IatSlot kIatGetKeyboardLayout = &ts2_rva_d9a520, kIatGetLocaleInfo = &ts2_rva_d9a150, kIatCreateSolidBrush = &ts2_rva_d9a0ac;
-constexpr IatSlot kIatGetModuleHandle = &ts2_rva_d9a114, kIatEnumResourceNames = &ts2_rva_d9a148;
-constexpr IatSlot kIatRegisterClassEx = &ts2_rva_d9a52c, kIatCreateWindowEx = &ts2_rva_d9a530, kIatSetTimer = &ts2_rva_d9a554;
-constexpr IatSlot kIatKillTimer = &ts2_rva_d9a558, kIatDestroyWindow = &ts2_rva_d9a534, kIatUnregisterClass = &ts2_rva_d9a528;
-constexpr IatSlot kIatDeleteObject = &ts2_rva_d9a0a8;
 
 // Game code and data Init and Show use.
 constexpr const char *kClassName = "{0xdb637c87}"; // the window class (the image's 0xd9cd04)
@@ -49,17 +47,13 @@ constexpr uint32_t kFrameworkServiceId = 0x23ea70a1;
 constexpr int kStyle = -0x10, kExStyle = -0x14, kUserData = -0x15;
 const HWND kTopmost = HWND(-1), kNoTopmost = HWND(-2);
 
-template <class Fn, void **Iat> Fn Import() { return ImportSlot<Fn, Iat>(); }
-
-HWND AsWindow(void *hwnd) { return static_cast<HWND>(hwnd); }
-
 // The framework's service 0x23ea70a1 (the one that wants the window): fetched through QueryInterface into a local that
 // is released after the call, as the original does (no check that it answered).
-void CallWindowService(void *hwnd)
+void CallWindowService(HWND window)
 {
     cIGZUnknown *service = nullptr;
-    As<ifaces::cIGZFrameWork>(GetServiceObject())->QueryInterface(kFrameworkServiceId, reinterpret_cast<void **>(&service));
-    RawSlot<6, void>(service, hwnd);
+    RZFramework()->QueryInterface(kFrameworkServiceId, reinterpret_cast<void **>(&service));
+    As<ifaces::cIGZFrameWorkW32>(service)->SetMainHWND(window);
     if (service) service->Release();
 }
 
@@ -91,11 +85,11 @@ void cCanvasW32Traits::ResetRegistryForTest() { gRegistry.reset(); }
 // 0x155c70 (the creator) stores the three vtables and these values; the allocator's other bytes stay (+0x1f, +0xa2,
 // +0xc7, +0xcd..+0xcf).
 cCanvasW32::cCanvasW32()
-    : mStyleFlags(0xb), mPowerFlags(10), mFullscreen(false), mFlag19(false), mFlag1A(false), mFlag1B(false),
-      mFlag1C(false), mFlag1D(false), mPaintPending(false), mPendingCharBytes(0), mPaintLock(0), mMinSize{0, 0},
+    : mStyleFlags(0xb), mPowerFlags(10), mFullscreen(false), mInputOff(false), mInSizeMove(false), mSizedInDrag(false),
+      mMovedInDrag(false), mLeaveTracked(false), mPaintPending(false), mPendingCharBytes(0), mPaintLock(0), mMinSize{0, 0},
       mRect{0, 0, 0, 0}, mAtom(0), mHwnd(nullptr), mBrush(nullptr), mWindowStyle(0xc80000), mWindowExStyle(0),
-      mCodePage(0), mSaved1A(0), mSaved5E(0), mSaved1C(0), mHasSaved1A(false), mHasSaved5E(false),
-      mHasSaved1C(false), mServiceId(kServiceId), mRunning(false), mHooks{nullptr, nullptr, nullptr}
+      mCodePage(0), mSavedCursorShadow(0), mSavedMouseTrails(0), mSavedMouseSonar(0), mHasCursorShadow(false),
+      mHasMouseTrails(false), mHasMouseSonar(false), mServiceId(kServiceId), mRunning(false), mHooks{nullptr, nullptr, nullptr}
 {
     mStringA.Construct();
     mStringB.Construct();
@@ -138,7 +132,7 @@ uint32_t cCanvasW32::AddRef() { return Behavior::AddRef(); }
 uint32_t cCanvasW32::Release() { return Behavior::Release(); }
 
 // Only the connection manager's change keeps the active bit.
-void cCanvasW32::OnEvent(uint32_t type, uint32_t, void *, uint32_t)
+void cCanvasW32::OnEvent(uint32_t type, uint32_t, void *, cIGZUnknown *)
 {
     if (type == kConnectionChangedEvent) SyncActive();
 }
@@ -150,9 +144,8 @@ void cCanvasW32::ApplyRect()
 {
     if (mFullscreen || IsMaximized() || IsMinimized()) return;
     RECT rect = {mRect.mLeft, mRect.mTop, mRect.mRight, mRect.mBottom};
-    Import<BOOL(WINAPI *)(LPRECT, DWORD, BOOL, DWORD), kIatAdjustWindowRectEx>()(&rect, mWindowStyle, FALSE, mWindowExStyle);
-    Import<BOOL(WINAPI *)(HWND, int, int, int, int, BOOL), kIatMoveWindow>()(
-        AsWindow(mHwnd), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, TRUE);
+    iat::AdjustWindowRectEx(&rect, mWindowStyle, FALSE, mWindowExStyle);
+    iat::MoveWindow(mHwnd, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, TRUE);
 }
 
 // 0x157780: the framework's tick flag follows whether the screen saver runs, the window is minimized or the flags
@@ -161,9 +154,9 @@ void cCanvasW32::CheckScreenSaver()
 {
     bool run = !IsMinimized() || ((mPowerFlags >> 4) & 1);
     DWORD saver = 0;
-    Import<BOOL(WINAPI *)(UINT, UINT, PVOID, UINT), kIatSystemParametersInfo>()(SPI_GETSCREENSAVERRUNNING, 0, &saver, 0);
-    run = saver == 0 && run && !mFlag1A && !mFlag19;
-    As<ifaces::cIGZFrameWork>(GetServiceObject())->ToggleTick(run);
+    iat::SystemParametersInfo(SPI_GETSCREENSAVERRUNNING, 0, &saver, 0);
+    run = saver == 0 && run && !mInSizeMove && !mInputOff;
+    RZFramework()->ToggleTick(run);
 }
 
 // 0x157220: shows (or restyles) the window as the flags say; the event goes out unless nothing changed.
@@ -183,49 +176,47 @@ void cCanvasW32::Show(int32_t flags, bool restore)
     if (f & 8) style |= 0xc00000;
     mWindowStyle = style;
 
-    const HWND hwnd = AsWindow(mHwnd);
+    const HWND hwnd = mHwnd;
     RECT rectA;
-    const auto getWindowRect = Import<BOOL(WINAPI *)(HWND, LPRECT), kIatGetWindowRect>();
-    getWindowRect(hwnd, &rectA);
+    iat::GetWindowRect(hwnd, &rectA);
     const bool captionless = !(f & 8);
     if (mFullscreen) return;
 
-    Import<void(WINAPI *)(DWORD), kIatSetLastError>()(0);
-    const uint32_t current = Import<LONG(WINAPI *)(HWND, int), kIatGetWindowLong>()(hwnd, kStyle);
-    const uint32_t currentEx = Import<LONG(WINAPI *)(HWND, int), kIatGetWindowLong>()(hwnd, kExStyle);
+    iat::SetLastError(0);
+    const uint32_t current = iat::GetWindowLong(hwnd, kStyle);
+    const uint32_t currentEx = iat::GetWindowLong(hwnd, kExStyle);
     if ((current & 0x80cf0000) == style && (currentEx & 0x300) == mWindowExStyle) return;
 
     const uint32_t newStyle = (current & 0x7f30ffff) | style;
     const uint32_t newEx = (currentEx & 0xfffffcff) | mWindowExStyle;
-    Import<void(WINAPI *)(DWORD), kIatSetLastError>()(0);
-    const auto setLong = Import<LONG(WINAPI *)(HWND, int, LONG), kIatSetWindowLong>();
-    setLong(hwnd, kStyle, LONG(newStyle));
-    setLong(hwnd, kExStyle, LONG(newEx));
-    getWindowRect(hwnd, &rectA);
-    Import<BOOL(WINAPI *)(HWND, int), kIatShowWindow>()(hwnd, captionless ? 3 : 1);
-    const auto setPos = Import<BOOL(WINAPI *)(HWND, HWND, int, int, int, int, UINT), kIatSetWindowPos>();
-    bool *const savedFlag = &ts2_rva_10c96dc;
-    RECT *const savedRect = reinterpret_cast<RECT *>(ts2_rva_10c96e0);
+    iat::SetLastError(0);
+    iat::SetWindowLong(hwnd, kStyle, LONG(newStyle));
+    iat::SetWindowLong(hwnd, kExStyle, LONG(newEx));
+    iat::GetWindowRect(hwnd, &rectA);
+    iat::ShowWindow(hwnd, captionless ? 3 : 1);
+    // Function-local statics in the original; the game's storage here (cCanvasW32.h).
+    bool &rectSaved = ts2_rva_10c96dc;
+    RECT &savedRect = ts2_rva_10c96e0;
     if (captionless) {
-        *savedFlag = true;
-        *savedRect = rectA;
-        setPos(hwnd, kTopmost, 0, 0, 0, 0, 0x2b);
+        rectSaved = true;
+        savedRect = rectA;
+        iat::SetWindowPos(hwnd, kTopmost, 0, 0, 0, 0, 0x2b);
     } else {
         RECT rectB;
-        getWindowRect(hwnd, &rectB);
+        iat::GetWindowRect(hwnd, &rectB);
         if (!restore) {
-            setPos(hwnd, kNoTopmost, 0, 0, 0, 0, 0x2b);
-        } else if (*savedFlag) {
-            rectB = *savedRect;
-            setPos(hwnd, kNoTopmost, savedRect->left, savedRect->top, savedRect->right - savedRect->left,
-                   savedRect->bottom - savedRect->top, 0x28);
+            iat::SetWindowPos(hwnd, kNoTopmost, 0, 0, 0, 0, 0x2b);
+        } else if (rectSaved) {
+            rectB = savedRect;
+            iat::SetWindowPos(hwnd, kNoTopmost, savedRect.left, savedRect.top, savedRect.right - savedRect.left,
+                              savedRect.bottom - savedRect.top, 0x28);
         } else {
             const int width = rectB.right - rectB.left;
             const int height = rectB.bottom - rectB.top;
-            setPos(hwnd, kNoTopmost, (rectA.right - rectA.left - width) / 2 + rectA.left,
-                   (rectA.bottom - rectA.top - height) / 2 + rectA.top, width, height, 0x28);
+            iat::SetWindowPos(hwnd, kNoTopmost, (rectA.right - rectA.left - width) / 2 + rectA.left,
+                              (rectA.bottom - rectA.top - height) / 2 + rectA.top, width, height, 0x28);
         }
-        *savedFlag = false;
+        rectSaved = false;
     }
     cCanvasEvent event(4);
     NotifyListeners(kCanvasEvent, 0, &event);
@@ -234,7 +225,7 @@ void cCanvasW32::Show(int32_t flags, bool restore)
 int32_t cCanvasW32::SetTopmost(bool topmost)
 {
     const HWND after = IsCaptionless() && topmost ? kTopmost : kNoTopmost;
-    return Import<BOOL(WINAPI *)(HWND, HWND, int, int, int, int, UINT), kIatSetWindowPos>()(AsWindow(mHwnd), after, 0, 0,
+    return iat::SetWindowPos(mHwnd, after, 0, 0,
                                                                                            0, 0, 0x503);
 }
 
@@ -243,10 +234,8 @@ void cCanvasW32::SetTitle(const char *title)
 {
     mTitle.mString.assign(title);
     cRZString converted;
-    converted.Construct();
     RZText::ConvertStringToString(*mTitle.AsInterface(), *converted.AsInterface(), -1);
-    Import<BOOL(WINAPI *)(HWND, LPCSTR), kIatSetWindowText>()(AsWindow(mHwnd), converted.mString.c_str());
-    converted.Destruct();
+    iat::SetWindowText(mHwnd, converted.mString.c_str());
 }
 
 void cCanvasW32::SetSize(int32_t width, int32_t height)
@@ -276,17 +265,17 @@ void cCanvasW32::SetMinSize(int32_t width, int32_t height)
 // first call measures.
 void cCanvasW32::PlaceOnMonitor(cICanvasMonitor *monitor)
 {
-    int32_t *const offset = &ts2_rva_10c96f0;
-    if (*offset == 0) {
+    int32_t &titleHeight = ts2_rva_10c96f0; // a function-local static in the original (cCanvasW32.h)
+    if (titleHeight == 0) {
         RECT probe = kProbeRect;
-        Import<BOOL(WINAPI *)(LPRECT, DWORD, BOOL, DWORD), kIatAdjustWindowRectEx>()(&probe, 0x80c00000, FALSE, 0);
-        *offset = 0x32 - probe.top;
+        iat::AdjustWindowRectEx(&probe, 0x80c00000, FALSE, 0);
+        titleHeight = 0x32 - probe.top;
     }
     const int32_t windowHeight = mRect.mBottom - mRect.mTop;
     const int32_t windowWidth = mRect.mRight - mRect.mLeft;
     cCanvasRect area;
-    monitor->GetRect(&area);
-    const int32_t top = *offset + area.mTop;
+    monitor->GetWorkRect(&area);
+    const int32_t top = titleHeight + area.mTop;
     const int32_t availableWidth = area.mRight - area.mLeft;
     const int32_t width = windowWidth <= availableWidth ? windowWidth : availableWidth;
     const int32_t availableHeight = area.mBottom - top;
@@ -301,18 +290,18 @@ void cCanvasW32::PlaceOnMonitor(cICanvasMonitor *monitor)
 uint32_t cCanvasW32::SetPowerFlags(uint32_t flags)
 {
     mPowerFlags = flags;
-    return Import<DWORD(WINAPI *)(DWORD), kIatSetThreadExecutionState>()((flags & 2) ? 0x80000000 : 0x80000003);
+    return iat::SetThreadExecutionState((flags & 2) ? 0x80000000 : 0x80000003);
 }
 
-void *cCanvasW32::SetActive(bool active)
+HWND cCanvasW32::SetActive(bool active)
 {
-    return Import<HWND(WINAPI *)(HWND), kIatSetActiveWindow>()(active ? AsWindow(mHwnd) : nullptr);
+    return iat::SetActiveWindow(active ? mHwnd : nullptr);
 }
 
 void cCanvasW32::LockPaint()
 {
     if (mPaintLock == 0 && mPaintPending)
-        Import<BOOL(WINAPI *)(HWND, const RECT *), kIatValidateRect>()(AsWindow(mHwnd), nullptr);
+        iat::ValidateRect(mHwnd, nullptr);
     ++mPaintLock;
 }
 
@@ -321,25 +310,25 @@ void cCanvasW32::UnlockPaint()
     if (mPaintLock == 0) return;
     if (--mPaintLock != 0) return;
     mPaintPending = true;
-    Import<BOOL(WINAPI *)(HWND, const RECT *, BOOL), kIatInvalidateRect>()(AsWindow(mHwnd), nullptr, FALSE);
+    iat::InvalidateRect(mHwnd, nullptr, FALSE);
 }
 
 void cCanvasW32::Repaint()
 {
     mPaintPending = true;
     if (mPaintLock != 0) return;
-    Import<BOOL(WINAPI *)(HWND, const RECT *, BOOL), kIatInvalidateRect>()(AsWindow(mHwnd), nullptr, FALSE);
-    Import<BOOL(WINAPI *)(HWND), kIatUpdateWindow>()(AsWindow(mHwnd));
+    iat::InvalidateRect(mHwnd, nullptr, FALSE);
+    iat::UpdateWindow(mHwnd);
 }
 
 void cCanvasW32::FillBackground()
 {
-    const HDC dc = Import<HDC(WINAPI *)(HWND), kIatGetDC>()(AsWindow(mHwnd));
+    const HDC dc = iat::GetDC(mHwnd);
     if (!dc) return;
     RECT client;
-    Import<BOOL(WINAPI *)(HWND, LPRECT), kIatGetClientRect>()(AsWindow(mHwnd), &client);
-    Import<int(WINAPI *)(HDC, const RECT *, HBRUSH), kIatFillRect>()(dc, &client, HBRUSH(mBrush));
-    Import<int(WINAPI *)(HWND, HDC), kIatReleaseDC>()(AsWindow(mHwnd), dc);
+    iat::GetClientRect(mHwnd, &client);
+    iat::FillRect(dc, &client, HBRUSH(mBrush));
+    iat::ReleaseDC(mHwnd, dc);
 }
 
 uint32_t cCanvasW32::GetStyleFlags() { return mStyleFlags; }
@@ -347,21 +336,19 @@ uint32_t cCanvasW32::GetStyleFlags() { return mStyleFlags; }
 // A copy of the title handed to the caller's string.
 void cCanvasW32::GetTitle(cIGZString *out)
 {
-    cRZString copy;
-    copy.Construct(mTitle, 0, std::string::npos);
-    RawSlot<17, void>(out, copy.AsInterface());
-    copy.Destruct();
+    cRZString copy(mTitle, 0, std::string::npos);
+    out->Copy(*copy.AsInterface());
 }
 
 // The client area in screen coordinates.
 cCanvasRect *cCanvasW32::GetClientRect(cCanvasRect *out)
 {
     RECT client;
-    Import<BOOL(WINAPI *)(HWND, LPRECT), kIatGetClientRect>()(AsWindow(mHwnd), &client);
+    iat::GetClientRect(mHwnd, &client);
     POINT topLeft = {client.left, client.top};
-    Import<BOOL(WINAPI *)(HWND, LPPOINT), kIatClientToScreen>()(AsWindow(mHwnd), &topLeft);
+    iat::ClientToScreen(mHwnd, &topLeft);
     POINT bottomRight = {client.right, client.bottom};
-    Import<BOOL(WINAPI *)(HWND, LPPOINT), kIatClientToScreen>()(AsWindow(mHwnd), &bottomRight);
+    iat::ClientToScreen(mHwnd, &bottomRight);
     out->mLeft = topLeft.x;
     out->mRight = bottomRight.x;
     out->mTop = topLeft.y;
@@ -379,24 +366,24 @@ uint32_t cCanvasW32::GetPowerFlags() { return mPowerFlags; }
 
 bool cCanvasW32::IsActiveWindow()
 {
-    return Import<HWND(WINAPI *)(), kIatGetActiveWindow>()() == AsWindow(mHwnd);
+    return iat::GetActiveWindow() == mHwnd;
 }
 
 bool cCanvasW32::IsMinimized()
 {
-    const HWND root = Import<HWND(WINAPI *)(HWND, UINT), kIatGetAncestor>()(AsWindow(mHwnd), 3);
-    return Import<BOOL(WINAPI *)(HWND), kIatIsIconic>()(root) != 0;
+    const HWND root = iat::GetAncestor(mHwnd, 3);
+    return iat::IsIconic(root) != 0;
 }
 
 bool cCanvasW32::IsMaximized()
 {
-    const HWND root = Import<HWND(WINAPI *)(HWND, UINT), kIatGetAncestor>()(AsWindow(mHwnd), 3);
-    return Import<BOOL(WINAPI *)(HWND), kIatIsZoomed>()(root) != 0;
+    const HWND root = iat::GetAncestor(mHwnd, 3);
+    return iat::IsZoomed(root) != 0;
 }
 
 bool cCanvasW32::IsCaptionless()
 {
-    return (Import<LONG(WINAPI *)(HWND, int), kIatGetWindowLong>()(AsWindow(mHwnd), kStyle) & 0xc00000) == 0;
+    return (iat::GetWindowLong(mHwnd, kStyle) & 0xc00000) == 0;
 }
 
 bool cCanvasW32::IsPaintUnlocked() { return mPaintLock == 0; }
@@ -407,41 +394,35 @@ void cCanvasW32::SetFullscreen(bool fullscreen)
     if (fullscreen) {
         if (mFullscreen) return;
         mFullscreen = true;
-        Import<void(WINAPI *)(DWORD), kIatSetLastError>()(0);
-        const HWND hwnd = AsWindow(mHwnd);
-        const uint32_t style = Import<LONG(WINAPI *)(HWND, int), kIatGetWindowLong>()(hwnd, kStyle);
-        const uint32_t exStyle = Import<LONG(WINAPI *)(HWND, int), kIatGetWindowLong>()(hwnd, kExStyle);
-        const auto setLong = Import<LONG(WINAPI *)(HWND, int, LONG), kIatSetWindowLong>();
-        setLong(hwnd, kStyle, LONG((style & 0xff30ffff) | 0x80000000));
-        setLong(hwnd, kExStyle, LONG((exStyle & 0xfffffcff) | 8));
+        iat::SetLastError(0);
+        const HWND hwnd = mHwnd;
+        const uint32_t style = iat::GetWindowLong(hwnd, kStyle);
+        const uint32_t exStyle = iat::GetWindowLong(hwnd, kExStyle);
+        iat::SetWindowLong(hwnd, kStyle, LONG((style & 0xff30ffff) | 0x80000000));
+        iat::SetWindowLong(hwnd, kExStyle, LONG((exStyle & 0xfffffcff) | 8));
         RECT desktop;
-        Import<BOOL(WINAPI *)(HWND, LPRECT), kIatGetWindowRect>()(
-            Import<HWND(WINAPI *)(), kIatGetDesktopWindow>()(), &desktop);
-        Import<BOOL(WINAPI *)(HWND, HWND, int, int, int, int, UINT), kIatSetWindowPos>()(hwnd, kTopmost, desktop.left,
-                                                                                       desktop.top, 0, 0, 0x31);
-        Import<BOOL(WINAPI *)(HWND, int), kIatShowWindow>()(hwnd, 1);
+        iat::GetWindowRect(iat::GetDesktopWindow(), &desktop);
+        iat::SetWindowPos(hwnd, kTopmost, desktop.left, desktop.top, 0, 0, 0x31);
+        iat::ShowWindow(hwnd, 1);
     } else if (mFullscreen) {
         mFullscreen = false;
-        Import<void(WINAPI *)(DWORD), kIatSetLastError>()(0);
+        iat::SetLastError(0);
         Show(-1, false);
         ApplyRect();
     }
 }
 
-void cCanvasW32::SetFlag19(bool value)
+void cCanvasW32::SetInputOff(bool off)
 {
-    mFlag19 = value;
+    mInputOff = off;
     CheckScreenSaver();
 }
 
-bool cCanvasW32::GetFlag18() { return mFullscreen; }
-void *cCanvasW32::GetHwnd() { return mHwnd; }
+bool cCanvasW32::IsFullscreen() { return mFullscreen; }
+HWND cCanvasW32::GetHwnd() { return mHwnd; }
 uint16_t cCanvasW32::GetWindowClass() { return mAtom; }
 
-void *cCanvasW32::GetMonitor()
-{
-    return nMultiMon::MonitorFromWindowStub(AsWindow(mHwnd), 0);
-}
+HMONITOR cCanvasW32::GetMonitor() { return nMultiMon::MonitorFromWindowStub(mHwnd, 0); }
 
 // Adds the hook (counted) unless it is there; removes it (the later ones shifted down, the last one released) when it
 // is there; false for adding a present one or removing an absent one.
@@ -497,7 +478,7 @@ bool cCanvasW32::OnTick(uint32_t)
     if (mPowerFlags & 8) {
         mPaintPending = true;
         if (mPaintLock == 0)
-            Import<BOOL(WINAPI *)(HWND, const RECT *, BOOL), kIatInvalidateRect>()(AsWindow(mHwnd), nullptr, FALSE);
+            iat::InvalidateRect(mHwnd, nullptr, FALSE);
     }
     return true;
 }
@@ -508,53 +489,49 @@ bool cCanvasW32::OnTick(uint32_t)
 bool cCanvasW32::Init()
 {
     char text[0x80];
-    const HKL layout = Import<HKL(WINAPI *)(DWORD), kIatGetKeyboardLayout>()(0);
-    Import<int(WINAPI *)(LCID, LCTYPE, LPSTR, int), kIatGetLocaleInfo>()(LCID(WORD(uintptr_t(layout))), 0x1004, text, 0x80);
+    const HKL layout = iat::GetKeyboardLayout(0);
+    iat::GetLocaleInfo(LCID(WORD(uintptr_t(layout))), 0x1004, text, 0x80);
     mCodePage = uint32_t(atoi(text));
     if (mCodePage == 0) mCodePage = 0x10;
-    mBrush = Import<HBRUSH(WINAPI *)(COLORREF), kIatCreateSolidBrush>()(0xa85e02);
+    mBrush = iat::CreateSolidBrush(0xa85e02);
 
-    const auto getModule = Import<HMODULE(WINAPI *)(LPCSTR), kIatGetModuleHandle>();
     WNDCLASSEXA wc;
     wc.cbSize = 0x30;
     wc.style = 8;
-    wc.lpfnWndProc = reinterpret_cast<WNDPROC>(&WindowProc);
+    wc.lpfnWndProc = &WindowProc;
     wc.cbClsExtra = 0;
     wc.cbWndExtra = 0;
-    wc.hInstance = getModule(nullptr);
+    wc.hInstance = iat::GetModuleHandle(nullptr);
     wc.hIcon = nullptr;
     wc.hCursor = nullptr;
     wc.hbrBackground = nullptr;
     wc.lpszMenuName = nullptr;
     wc.lpszClassName = kClassName;
     wc.hIconSm = nullptr;
-    Import<BOOL(WINAPI *)(HMODULE, LPCSTR, ENUMRESNAMEPROCA, LONG_PTR), kIatEnumResourceNames>()(
-        getModule(nullptr), MAKEINTRESOURCEA(0xe), reinterpret_cast<ENUMRESNAMEPROCA>(&LoadClassIcon),
-        reinterpret_cast<LONG_PTR>(&wc));
-    mAtom = Import<ATOM(WINAPI *)(const WNDCLASSEXA *), kIatRegisterClassEx>()(&wc);
-    const HMODULE module = getModule(nullptr);
-    mHwnd = Import<HWND(WINAPI *)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID),
-                   kIatCreateWindowEx>()(0, MAKEINTATOM(mAtom), nullptr, 0x90000000, CW_USEDEFAULT, CW_USEDEFAULT,
-                                         CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, module, nullptr);
-    const HWND hwnd = AsWindow(mHwnd);
-    Import<LONG(WINAPI *)(HWND, int, LONG), kIatSetWindowLong>()(hwnd, kUserData,
-                                                                 LONG(reinterpret_cast<uintptr_t>(
-                                                                     static_cast<cICanvasW32Behavior *>(this))));
-    Import<BOOL(WINAPI *)(HWND, int), kIatShowWindow>()(hwnd, 1);
-    Import<BOOL(WINAPI *)(HWND), kIatUpdateWindow>()(hwnd);
+    // The first icon resource (RT_ICON) becomes the class's icon.
+    iat::EnumResourceNames(iat::GetModuleHandle(nullptr), MAKEINTRESOURCEA(0xe), &LoadClassIcon,
+                           reinterpret_cast<LONG_PTR>(&wc));
+    mAtom = iat::RegisterClassEx(&wc);
+    const HMODULE module = iat::GetModuleHandle(nullptr);
+    mHwnd = iat::CreateWindowEx(0, MAKEINTATOM(mAtom), nullptr, 0x90000000, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                CW_USEDEFAULT, nullptr, nullptr, module, nullptr);
+    const HWND hwnd = mHwnd;
+    // WindowProc finds the window through its user data: the behaviour face.
+    iat::SetWindowLong(hwnd, kUserData, reinterpret_cast<LONG>(static_cast<cICanvasW32Behavior *>(this)));
+    iat::ShowWindow(hwnd, 1);
+    iat::UpdateWindow(hwnd);
     cCanvasRect client;
     GetClientRect(&client);
     mRect = client;
     cIGZUnknown *windowService = nullptr;
-    As<ifaces::cIGZFrameWork>(GetServiceObject())->QueryInterface(kFrameworkServiceId, reinterpret_cast<void **>(&windowService));
-    RawSlot<6, void>(windowService, mHwnd);
-    Import<UINT_PTR(WINAPI *)(HWND, UINT_PTR, UINT, TIMERPROC), kIatSetTimer>()(hwnd, 0, 2000, nullptr);
-    As<ifaces::cIGZFrameWork>(GetServiceObject())->AddToTick(reinterpret_cast<ifaces::cIGZSystemService *>(static_cast<cIGZSystemService *>(this)));
+    RZFramework()->QueryInterface(kFrameworkServiceId, reinterpret_cast<void **>(&windowService));
+    As<ifaces::cIGZFrameWorkW32>(windowService)->SetMainHWND(mHwnd);
+    iat::SetTimer(hwnd, 0, 2000, nullptr);
+    RZFramework()->AddToTick(static_cast<cIGZSystemService *>(this));
     SetPowerFlags(10);
-    const auto parameters = Import<BOOL(WINAPI *)(UINT, UINT, PVOID, UINT), kIatSystemParametersInfo>();
-    mHasSaved1A = parameters(0x101a, 0, &mSaved1A, 0) != 0;
-    mHasSaved5E = parameters(0x5e, 0, &mSaved5E, 0) != 0;
-    mHasSaved1C = parameters(0x101c, 0, &mSaved1C, 0) != 0;
+    mHasCursorShadow = iat::SystemParametersInfo(0x101a, 0, &mSavedCursorShadow, 0) != 0;
+    mHasMouseTrails = iat::SystemParametersInfo(0x5e, 0, &mSavedMouseTrails, 0) != 0;
+    mHasMouseSonar = iat::SystemParametersInfo(0x101c, 0, &mSavedMouseSonar, 0) != 0;
     if (windowService) windowService->Release();
     return true;
 }
@@ -571,24 +548,22 @@ bool cCanvasW32::Shutdown()
         if (auto *const hook = static_cast<cIGZUnknown *>(*it)) hook->Release();
     mHooks.mLast = mHooks.mFirst;
     if (mHwnd) {
-        Import<BOOL(WINAPI *)(HWND, UINT_PTR), kIatKillTimer>()(AsWindow(mHwnd), 0);
-        Import<BOOL(WINAPI *)(HWND), kIatDestroyWindow>()(AsWindow(mHwnd));
+        iat::KillTimer(mHwnd, 0);
+        iat::DestroyWindow(mHwnd);
         mHwnd = nullptr;
         CallWindowService(nullptr);
     }
     if (mAtom) {
-        Import<BOOL(WINAPI *)(LPCSTR, HINSTANCE), kIatUnregisterClass>()(
-            MAKEINTATOM(mAtom), Import<HMODULE(WINAPI *)(LPCSTR), kIatGetModuleHandle>()(nullptr));
+        iat::UnregisterClass(MAKEINTATOM(mAtom), iat::GetModuleHandle(nullptr));
         mAtom = 0;
     }
     if (mBrush) {
-        Import<BOOL(WINAPI *)(HGDIOBJ), kIatDeleteObject>()(mBrush);
+        iat::DeleteObject(mBrush);
         mBrush = nullptr;
     }
-    const auto parameters = Import<BOOL(WINAPI *)(UINT, UINT, PVOID, UINT), kIatSystemParametersInfo>();
-    if (mHasSaved1A) parameters(0x101b, 0, reinterpret_cast<PVOID>(uintptr_t(mSaved1A)), 0);
-    if (mHasSaved5E) parameters(0x5d, mSaved5E, nullptr, 0);
-    if (mHasSaved1C) parameters(0x101d, 0, reinterpret_cast<PVOID>(uintptr_t(mSaved1C)), 0);
+    if (mHasCursorShadow) iat::SystemParametersInfo(0x101b, 0, reinterpret_cast<PVOID>(uintptr_t(mSavedCursorShadow)), 0);
+    if (mHasMouseTrails) iat::SystemParametersInfo(0x5d, mSavedMouseTrails, nullptr, 0);
+    if (mHasMouseSonar) iat::SystemParametersInfo(0x101d, 0, reinterpret_cast<PVOID>(uintptr_t(mSavedMouseSonar)), 0);
     return true;
 }
 

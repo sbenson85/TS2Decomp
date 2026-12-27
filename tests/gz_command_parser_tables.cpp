@@ -1,5 +1,5 @@
 // Differential test for the command parser's own tables (lane RS; src/gz/CommandParserTables.cpp): what an image-free
-// program's commands, functions and errors store in place of the image's vtables (standalone/owned_statics.cpp aliases
+// program's command bases store in place of the image's vtables (standalone/owned_statics.cpp aliases
 // the owned statics to them).
 //
 // Slot for slot: an entry whose image body is hooked is the replacement the hook installs; the image's _purecall is
@@ -16,6 +16,7 @@
 #include "gz/ParserFunctions.h"
 #include "hook/hooks.h"
 #include "rz/TopCallersA.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -59,26 +60,19 @@ std::vector<Unhooked> UnhookedEntries()
         {0x12e40, Member(&cCommand::GetHelpDefault)},
         {0x6c6b0, Member(&cCommand::ReturnsZero)},
         {0x140fe0, Member(&cBlockCommandBase::EndBlock)},
-        {0x142700, Fn(&cExpressionFunctionFace::FaceGetFunction)},
         {0x145260, Member(&cCommand::AddRef)},
         {0x147480, Member(&cCommand::ReturnsFalse)},
         {0x148fb0, Member(&cMetaCommand::AddRef)},
         {0x153f70, Member(&cMetaCommand::Release)},
-        {0x1acd4f, Fn(&cExpressionFunctionFace::ErrorMessage)},
-        {0x1b86e0, Member(&cElseCommand::ReturnsMinusOne)},
         {0x1b9a50, Member(&cMetaCommand::SetContext)},
         {0x1d0b40, Member(&cCommand::SetContext)},
         {0x247a60, Member(&cCommandT::DeletingDestructor)},
-        {0x247a80, Fn(&cExpressionFunctionFace::DeletingDestructor)},
         {0x24c810, Member(&cCommandT::SetContextAdjusted)},
         {0x24c860, Member(&cMetaCommandT::SetContextAdjusted)},
         {0x2c2160, Member(&cBlockCommandT::DeletingDestructor)},
         {0x2c3c40, Member(&cBlockCommandT::SetContextAdjusted)},
         {0x313300, Member(&cBlockCommandBase::Release)},
-        {0x369510, Member(&cCommandT::SetContextExact)},
         {0xacfdc0, Member(&cMetaCommandT::DeletingDestructor)},
-        {0xb02350, Member(&cMetaCommandT::RegisterInScope)},
-        {0xb03b80, Member(&cAliasStubCommand::GetName)},
     };
 }
 
@@ -175,9 +169,11 @@ DIFF_TEST(CommandParser_OwnTables, 0xe7d72c)
     }
 }
 
-// The face's QueryInterface: ids 1 and 0xcc1d5da0 give the face, AddRef'd through its own slot 1; the result is a
-// byte (al).
-DIFF_TEST(cExpressionFunctionFace_QueryInterface, 0xaf7c60)
+// ---- the expression functions' base (gz/ExpressionFunctionBase.h; lane 261204f) ----
+
+// The face's QueryInterface (the hook's adapter on a game-shaped object): ids 1 and 0xcc1d5da0 give the face, AddRef'd
+// through its own slot 1; the result is a byte (al).
+DIFF_TEST(cExpressionFunction_QueryInterface, 0xaf7c60)
 {
     auto orig = ctx.Original<QiFn>(0xaf7c60);
     std::mt19937 gen(0xaf7c60);
@@ -198,7 +194,8 @@ DIFF_TEST(cExpressionFunctionFace_QueryInterface, 0xaf7c60)
         std::memcpy(after, words, sizeof(words));
         std::memcpy(words, saved, sizeof(words));
         gCalls.clear();
-        const uint32_t rb = cExpressionFunctionFace::FaceQueryInterface(face, nullptr, iid, nullOut ? nullptr : &outB);
+        const uint32_t rb = gzexpr::cExpressionFunctionAdapters::QueryInterface(static_cast<gzexpr::cIExpressionFunction *>(face), nullptr, iid,
+                                                                                nullOut ? nullptr : &outB);
         ++ctx.cases;
         if ((ra & 0xff) != (rb & 0xff)) ctx.Fail("face QI iid %x out %d: returned %u, original %u", iid, !nullOut, rb & 0xff, ra & 0xff);
         if (outA != outB) ctx.Fail("face QI iid %x: out %p, original %p", iid, outB, outA);
@@ -207,8 +204,9 @@ DIFF_TEST(cExpressionFunctionFace_QueryInterface, 0xaf7c60)
     }
 }
 
-// The face's Release: the count at face+4; at zero the object's deleting destructor (its slot 1) with 1.
-DIFF_TEST(cExpressionFunctionFace_Release, 0xaf7d80)
+// The face's Release (the hook's adapter): the count at face+4; at zero the object's deleting destructor (its slot 1)
+// with 1.
+DIFF_TEST(cExpressionFunction_Release, 0xaf7d80)
 {
     auto orig = ctx.Original<Ret0Fn>(0xaf7d80);
     std::mt19937 gen(0xaf7d80);
@@ -227,7 +225,7 @@ DIFF_TEST(cExpressionFunctionFace_Release, 0xaf7d80)
         std::memcpy(after, words, sizeof(words));
         std::memcpy(words, saved, sizeof(words));
         gCalls.clear();
-        const uint32_t rb = cExpressionFunctionFace::FaceRelease(face, nullptr);
+        const uint32_t rb = gzexpr::cExpressionFunctionAdapters::Release(static_cast<gzexpr::cIExpressionFunction *>(face), nullptr);
         ++ctx.cases;
         if (ra != rb) ctx.Fail("face Release count %x: returned %x, original %x", saved[2], rb, ra);
         if (!SameCalls(callsA, gCalls)) ctx.Fail("face Release count %x: %zu calls, original %zu (or different)", saved[2], gCalls.size(), callsA.size());
@@ -235,19 +233,24 @@ DIFF_TEST(cExpressionFunctionFace_Release, 0xaf7d80)
     }
 }
 
-DIFF_TEST(cExpressionFunctionFace_GetFunction, 0x142700)
+// GetFunction (folded, 4 bytes): our face table's slot 4 (the compiler's adjustor), on any face pointer.
+DIFF_TEST(cExpressionFunction_GetFunction, 0x142700)
 {
     auto orig = ctx.Original<Ret0Fn>(0x142700);
+    auto *made = new cVarExistsFunction;
+    const auto ours = reinterpret_cast<Ret0Fn>((*reinterpret_cast<void *const *const *>(static_cast<gzexpr::cIExpressionFunction *>(made)))[4]);
+    delete made;
     std::mt19937 gen(0x142700);
     for (int i = 0; i < 200; ++i) {
         void *face = reinterpret_cast<void *>(static_cast<uintptr_t>(Pick(gen, {0, 4, 8, 0xffffffffu, 0x10000})));
         ++ctx.cases;
-        const uint32_t ra = orig(face), rb = P(cExpressionFunctionFace::FaceGetFunction(face, nullptr));
+        const uint32_t ra = orig(face), rb = ours(face);
         if (ra != rb) ctx.Fail("face GetFunction %p: %x, original %x", face, rb, ra);
     }
 }
 
-// cError's slot 0 (cRZString's body): the message string's characters, inline or on the heap by its capacity.
+// cError::GetText (slot 0; the image folds it with cRZString's body, 0x1acd4f): the message string's characters, inline
+// or on the heap by its capacity.
 DIFF_TEST(cError_Message, 0x1acd4f)
 {
     auto orig = ctx.Original<Ret0Fn>(0x1acd4f);
@@ -260,7 +263,7 @@ DIFF_TEST(cError_Message, 0x1acd4f)
         std::memcpy(saved, words, sizeof(words));
         ++ctx.cases;
         const uint32_t ra = orig(words);
-        const uint32_t rb = P(cExpressionFunctionFace::ErrorMessage(reinterpret_cast<const cError *>(words), nullptr));
+        const uint32_t rb = P(reinterpret_cast<const cError *>(words)->cError::GetText());
         if (ra != rb) ctx.Fail("cError message capacity %x: %x, original %x", saved[6], rb, ra);
         if (std::memcmp(saved, words, sizeof(words)) != 0) ctx.Fail("cError message: object written");
     }
@@ -268,9 +271,10 @@ DIFF_TEST(cError_Message, 0x1acd4f)
 
 namespace {
 
-// The functions' deleting destructors: both vtables stored; with bit 0 the block freed.
-void FunctionDeletingTest(difftest::Context &ctx, uint32_t rva,
-                          cExpressionFunction *(__fastcall *ours)(cExpressionFunction *, void *, uint32_t), size_t size)
+// The functions' deleting destructors: the base's two tables stored (ours: our base's, read as the game's, vt_pairs);
+// with bit 0 the block freed.
+using DeletingFn = void *(__fastcall *)(void *, void *, uint32_t);
+void FunctionDeletingTest(difftest::Context &ctx, uint32_t rva, DeletingFn ours, size_t size)
 {
     auto orig = ctx.Original<Ret4Fn>(rva);
     std::mt19937 gen(rva);
@@ -289,7 +293,7 @@ void FunctionDeletingTest(difftest::Context &ctx, uint32_t rva,
         }
         {
             difftest::FreeRecorder rec;
-            rb = P(ours(reinterpret_cast<cExpressionFunction *>(b), nullptr, flags));
+            rb = P(ours(b, nullptr, flags));
             rec.Stop();
             freedB = rec.Freed(b);
         }
@@ -299,6 +303,8 @@ void FunctionDeletingTest(difftest::Context &ctx, uint32_t rva,
         if (flags & 1) {
             if (!freedA) ctx.Fail("deleting destructor %x flags %x: original did not free", rva, flags);
         } else {
+            b[0] = vtpair::ToGame(b[0]);
+            b[1] = vtpair::ToGame(b[1]);
             if (std::memcmp(a, b, size) != 0) ctx.Fail("deleting destructor %x flags %x: object differs", rva, flags);
             ::operator delete(a);
             ::operator delete(b);
@@ -310,17 +316,27 @@ void FunctionDeletingTest(difftest::Context &ctx, uint32_t rva,
 
 DIFF_TEST(cExpressionFunction_DeletingDestructor, 0xaf7a30)
 {
-    FunctionDeletingTest(ctx, 0xaf7a30, &cExpressionFunctionFace::BaseDeletingDestructor, 0xc);
+    FunctionDeletingTest(ctx, 0xaf7a30, reinterpret_cast<DeletingFn>(&gzexpr::cExpressionFunctionAdapters::DeletingDestructor), 0xc);
 }
+// 0x247a80 (folded across the six): our classes' deleting destructor, their table's slot 1 (each class its own).
 DIFF_TEST(cParserFunction_DeletingDestructor, 0x247a80)
 {
-    FunctionDeletingTest(ctx, 0x247a80, &cExpressionFunctionFace::DeletingDestructor, 0x10);
+    const auto slot1 = [](gzexpr::cFunction *made) {
+        const auto fn = reinterpret_cast<DeletingFn>((*reinterpret_cast<void *const *const *>(made))[1]);
+        delete made;
+        return fn;
+    };
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cVarExistsFunction), 0x10);
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cDefinitionExistsFunction), 0x10);
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cCommandExistsFunction), 0x10);
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cMinVersionFunction), 0x10);
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cMaxVersionFunction), 0x10);
+    FunctionDeletingTest(ctx, 0x247a80, slot1(new cMatchFunction), 0x10);
 }
 
-// Dispatch on whole objects. The commands: slots 0-3 and 5-8 (4, Execute, and the block and meta slots past 8 are run
-// by the parser tests, and so is slot 3 of the block commands, which queries its argument, and cEndIfCommand's slot 8, which reads
-// through a member pointer); the faces: slots 0-6 (the object's own table before the face); the functions' own slot 1 with
-// flags 0; cError's slot 0. Pure slots are not called. The same random bytes at the same address (no word is 1, so no
+// Dispatch on whole objects: the command bases' slots 0-3 and 5-8 (4, Execute, and the block and meta slots past 8 are
+// run by the parser tests, and so is slot 3 of the block commands, which queries its argument). Pure slots are not
+// called. The same random bytes at the same address (no word is 1, so no
 // count reaches zero), the image's tables stored for the original run and ours for ours; results compared where the
 // slot returns one, and the object afterwards with our table words read as the image's.
 DIFF_TEST(CommandParser_OwnTablesDispatch, 0xe7d758)
@@ -330,53 +346,39 @@ DIFF_TEST(CommandParser_OwnTablesDispatch, 0xe7d758)
     for (size_t t = 0; t < kOwnTableCount; ++t) {
         const OwnTable &table = kOwnTables[t];
         const uint32_t *image = GameAddress<uint32_t>(table.rva);
-        const bool command = table.count >= 10, face = table.count == 7, function = table.count == 2;
-        // A face's object: its own table is the one before it in kOwnTables (the image's and ours alike); cFunctionT's
-        // face, which Initialise stores before the derived class's, sits on cExpressionFunction's own table.
-        const OwnTable *own = !face ? nullptr : table.rva == 0xe7eefc ? Find(0xe7d7c4) : &kOwnTables[t - 1];
-        if (face && (!own || own->count != 2 || (own->rva + 0xc != table.rva && table.rva != 0xe7eefc))) {
-            ctx.Fail("%x: no function table before the face", table.rva);
-            continue;
-        }
         for (uint32_t i = 0; i < table.count; ++i) {
             const uint32_t irva = image[i] - base;
             if (irva == kPurecall) continue;
-            if (command && (i == 4 || i > 8 || (i == 3 && (irva == 0xaf7bd0 || irva == 0x2c3c40)) || irva == 0xb02860)) continue;
-            if (function && i != 1) continue;
+            if ((i == 4 || i > 8 || (i == 3 && (irva == 0xaf7bd0 || irva == 0x2c3c40)) || irva == 0xb02860)) continue;
             for (int c = 0; c < 30; ++c) {
                 uint32_t words[32];
                 for (auto &w : words)
                     do w = gen(); while (w == 1);
-                const size_t at = face ? 1 : 0;
-                words[at] = P(image);
-                if (face) words[0] = P(GameAddress<uint32_t>(own->rva));
+                words[0] = P(image);
                 uint32_t saved[32];
                 std::memcpy(saved, words, sizeof(words));
-                void *self = &words[at];
+                void *self = &words[0];
                 const uint32_t a1 = i == 0 ? Pick(gen, {1, 0xcc1d5da0, 0xaada39c7, 0xcada39cd, 0xcae872f1, 0, 2})
-                                  : i == 1 && function ? 0
                                   : i == 6 ? gen() % 4 : gen();
                 const uint32_t a2 = gen();
                 const bool nullOut = gen() % 4 == 0;
                 void *outA = reinterpret_cast<void *>(0x2468aceu), *outB = outA;
                 auto run = [&](const void *const *slots, void **out) -> uint32_t {
                     const void *fn = slots[i];
-                    if (table.count == 1 || i == 5 || i == 7 || i == 8 || (i == 1 && !function) || i == 2 || (face && i == 4))
+                    if (i == 1 || i == 2 || i == 5 || i == 7 || i == 8)
                         return reinterpret_cast<Ret0Fn>(fn)(self);
                     if (i == 0) return reinterpret_cast<QiFn>(fn)(self, a1, nullOut ? nullptr : out);
-                    if (i == 1 || i == 6) return reinterpret_cast<Ret4Fn>(fn)(self, a1);
+                    if (i == 6) return reinterpret_cast<Ret4Fn>(fn)(self, a1);
                     return reinterpret_cast<Ret8Fn>(fn)(self, a1, a2);
                 };
                 const uint32_t ra = run(reinterpret_cast<const void *const *>(image), &outA);
                 uint32_t after[32];
                 std::memcpy(after, words, sizeof(words));
                 std::memcpy(words, saved, sizeof(words));
-                words[at] = P(table.slots);
-                if (face) words[0] = P(own->slots);
+                words[0] = P(table.slots);
                 const uint32_t rb = run(table.slots, &outB);
                 // Ours stored where the image's were: read as the image's.
-                if (words[at] == P(table.slots)) words[at] = P(image);
-                if (face && words[0] == P(own->slots)) words[0] = P(GameAddress<uint32_t>(own->rva));
+                if (words[0] == P(table.slots)) words[0] = P(image);
                 ++ctx.cases;
                 // Slot 3 returns nothing; QI and slot 7 return a byte.
                 const bool byteResult = i == 0 || i == 7;
@@ -388,7 +390,7 @@ DIFF_TEST(CommandParser_OwnTablesDispatch, 0xe7d758)
             }
         }
     }
-    // Every table took part.
+    // Every command base took part.
     ++ctx.cases;
-    if (!Find(0xda5060) || !Find(0xe7eefc)) ctx.Fail("cError's or cFunctionT's table missing from kOwnTables");
+    if (!Find(0xe7d72c) || !Find(0xe7d758) || !Find(0xe7d790)) ctx.Fail("a command base missing from kOwnTables");
 }

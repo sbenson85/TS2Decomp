@@ -2,11 +2,15 @@
 #include "rz/RZMessageServer.h"
 #include "ts/cTSTradeableRewardsService.h"
 
-#include "app/AppInit.h"      // CommonImplSlot4, CommonImplSlot5
+#include "app/AppInit.h"      // GetAppOptionText, GetAppOptionList
 #include "app/AppServices2.h" // DirectoryExists
 #include "game/original.h"
 #include "rz/cRZMessage2Standard.h"
 #include "game/vtable.h"
+#include "cas/cTSSkinCatalog.h"
+#include "gz/PadSlots.h"
+#include "gz/cGZRESIDtoExtensionMap.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
 #include "gz/GZCOM.h"       // ConvertBytesToString
 #include "gz/cGZAny.h"      // GZString
 #include "gz/cIGZCOM.h"
@@ -22,26 +26,26 @@
 #include "rz/RZMemory.h"
 #include "rz/RZTextConvert.h"
 #include "rz/ServiceGetters.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZIniFile.h"       // cRZIniStringHelpers::TrimBoth
 #include "rz/cRZRandom.h"
 #include "ts/cTSString.h"
 
+#include <bit>
 #include <list>
 #include <new>
+#include "ifaces/cITSBinCatalog.h"
 
 namespace {
 
 // The persist system (service 0x056b906e, cITSPersistSystem 0x9af5e924) from its cached getter (0xb390c0).
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 const Key16 *AsKey16(const cGZPersistResourceKey *key) { return reinterpret_cast<const Key16 *>(key); }
-
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 
 using tradeable_rewards::CodeAlphabet;
 using tradeable_rewards::DecodeCode;
@@ -57,7 +61,7 @@ constexpr uint32_t kRewardsInstance = 0x319c0fcc;
 constexpr uint32_t kLooseSegmentClass = 0xa079ce1b;
 constexpr uint32_t kLooseSegmentIid = 0x856c8cf7;
 using GZDirectoryList = std::list<GZString, GZServiceAllocator<GZString>>; // AllocateListNodes 0x1e7190
-// The "kissingpoints" package (CommonImplSlot4's path option, the segment interface and its name).
+// The "kissingpoints" package (GetAppOptionText's path option, the segment interface and its name).
 constexpr uint32_t kPathOption = 0xf1a54fd7;
 constexpr uint32_t kSegmentIid = 0x3b2271bb;
 const char kSegmentName[] = "kissingpoints";
@@ -307,7 +311,7 @@ bool cTSTradeableRewardsService::Init()
 {
     if (!rz::cRZSystemService::Init()) return false;
     ScopedRef held{nullptr};
-    if (auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *framework = RZFramework())
         framework->GetSystemService(kInitServiceId, kInitServiceIid, &held.mObject);
     held.ReleaseObject();
     return true;
@@ -545,8 +549,7 @@ bool cTSTradeableRewardsService::Unlock(int32_t id)
     if (!entry) return false;
     if (IsLocked(id) && UnlockBins(&entry->mFamilyIds, &entry->mObjectKeys)) {
         entry->mFlags = (entry->mFlags & ~TradeableRewardEntry::kLocked) | TradeableRewardEntry::kUnlocked;
-        void *message = nullptr;
-        if (void *memory = RZMemory::Malloc(0x2c)) message = static_cast<cRZMessage2Standard *>(memory)->Construct();
+        void *message = new cRZMessage2Standard;
         if (message) As<ifaces::cIGZMessage2Standard>(message)->AddRef();
         // ORIGINAL-BUG: a failed allocation is not checked: SetType is called on the null message.
         As<ifaces::cIGZMessage2Standard>(message)->SetType(kUnlockMessage);
@@ -564,20 +567,36 @@ namespace {
 // their cached getters (0xb38e50, 0xb390a0..).
 nTSCASCore::cITSBinCatalog *BinCatalog()
 {
-    return static_cast<nTSCASCore::cITSBinCatalog *>(CachedServiceGetter<0x10faf78, 0x0c4f252f, 0x2c4f2954>());
+    return CachedService<nTSCASCore::cITSBinCatalog, ts2_rva_10faf78, 0x0c4f252f, 0x2c4f2954>();
 }
-cIGZUnknown *ResourceService() { return static_cast<cIGZUnknown *>(CachedServiceGetter<0x10faf74, 0x4bcf1bb0, 0x0bcf1b58>()); }
+cIGZUnknown *ResourceService() { return CachedService<cIGZUnknown, ts2_rva_10faf74, 0x4bcf1bb0, 0x0bcf1b58>(); }
+
+// The faces the unlocking calls, as far as it calls them (each method at the slot noted).
+struct RewardBin : padslots::PadAfter<cIGZUnknown, 24> {
+    virtual uint32_t GetFlags() = 0; // slot 27
+};
+struct RewardFragmentBin : padslots::PadAfter<cIGZUnknown, 15> {
+    virtual void SetBinKey(const cGZPersistResourceKey *key) = 0; // slot 18
+    virtual const cGZPersistResourceKey *GetBinKey() = 0;         // slot 19
+};
+struct RewardFragment : padslots::PadAfter<RewardFragmentBin, 1> {
+    virtual const cGZPersistResourceKey *GetKey() = 0; // slot 21: the outfit key
+};
+struct RewardPropertySet : padslots::PadAfter<cIGZUnknown, 14> {
+    virtual const RewardBinKey *GetFamilyId() = 0; // slot 17
+};
+// The bin catalog's slot 30, which takes the fragment filter as its third argument.
+struct RewardFragmentQuery : padslots::PadAfter<cIGZUnknown, 27> {
+    virtual void GetAllFragments(nTSCASCore::BinList *out, nTSCASCore::cITSBinFilter *bins,
+                                 nTSCASCore::cITSSimFragmentFilter *fragments) = 0; // slot 30
+};
 
 constexpr uint32_t kPropertiesIid = 0x8c1571d6; // a fragment's property set (the resource service's slot 37)
-
-// A fragment's keys: its bin's (slot 19), its own (slot 21); slot 18 sets its bin's.
-const cGZPersistResourceKey *FragmentBinKey(cIGZUnknown *fragment) { return RawSlot<19, const cGZPersistResourceKey *>(fragment); }
-const cGZPersistResourceKey *FragmentKey(cIGZUnknown *fragment) { return RawSlot<21, const cGZPersistResourceKey *>(fragment); }
 
 } // namespace
 
 // 0xcb7ea0
-bool cTSTradeableRewardsService::cLockedBinFilter::Accept(cIGZUnknown *bin) { return bin && (RawSlot<27>(bin) & 1) != 0; }
+bool cTSTradeableRewardsService::cLockedBinFilter::Accept(cIGZUnknown *bin) { return bin && (As<RewardBin>(bin)->GetFlags() & 1) != 0; }
 
 // 0xcb7150: the base part (dropping duplicates: unused here), the set, the resource service counted, the key map.
 cTSTradeableRewardsService::cSkinFamilyIdFragmentFilter::cSkinFamilyIdFragmentFilter(const RewardBinKeys *families,
@@ -596,13 +615,16 @@ cTSTradeableRewardsService::cSkinFamilyIdFragmentFilter::~cSkinFamilyIdFragmentF
 // 0xcb8040
 bool cTSTradeableRewardsService::cSkinFamilyIdFragmentFilter::Accept(cIGZUnknown *fragment)
 {
-    const cGZPersistResourceKey *key = FragmentKey(fragment);
+    RewardFragment *face = As<RewardFragment>(fragment);
+    const cGZPersistResourceKey *key = face->GetKey();
     cRZAutoRefCount<cIGZUnknown> properties;
     // ORIGINAL-BUG: the resource service (null when its getter finds none) is used without a null test.
-    if (!RawSlot<37, bool>(mResourceService, key, kPropertiesIid, properties.AsPPVoid())) return false;
-    const auto *family = RawSlot<17, const RewardBinKey *>(properties.Get());
+    if (!As<nTSCASCore::cITSSkinCatalog>(mResourceService)
+             ->ApplyEntry(reinterpret_cast<const nTSCASCore::SkinKey *>(key), kPropertiesIid, properties.AsPPVoid()))
+        return false;
+    const RewardBinKey *family = As<RewardPropertySet>(properties.Get())->GetFamilyId();
     if (mFamilies->find(*family) == mFamilies->end()) return false;
-    return mKeyMap->find(*FragmentBinKey(fragment)) != mKeyMap->end();
+    return mKeyMap->find(*face->GetBinKey()) != mKeyMap->end();
 }
 
 // 0xcb7120
@@ -615,8 +637,9 @@ cTSTradeableRewardsService::cObjectKeyFragmentFilter::cObjectKeyFragmentFilter(c
 // 0xcb7f80
 bool cTSTradeableRewardsService::cObjectKeyFragmentFilter::Accept(cIGZUnknown *fragment)
 {
-    if (mObjects->find(*FragmentKey(fragment)) == mObjects->end()) return false;
-    return mKeyMap->find(*FragmentBinKey(fragment)) != mKeyMap->end();
+    RewardFragment *face = As<RewardFragment>(fragment);
+    if (mObjects->find(*face->GetKey()) == mObjects->end()) return false;
+    return mKeyMap->find(*face->GetBinKey()) != mKeyMap->end();
 }
 
 // 0xcb8430
@@ -627,9 +650,10 @@ bool cTSTradeableRewardsService::MoveFragments(const nTSCASCore::BinList *fragme
     for (const nTSCASCore::BinRef &ref : *fragments) {
         cIGZUnknown *fragment = ref.Get();
         if (!fragment) continue;
-        const auto found = mKeyMap.find(*FragmentBinKey(fragment));
+        RewardFragment *face = As<RewardFragment>(fragment);
+        const auto found = mKeyMap.find(*face->GetBinKey());
         if (found == mKeyMap.end()) continue;
-        RawSlot<18, void>(fragment, &found->second);
+        face->SetBinKey(&found->second);
         if (catalog->SaveFragment(fragment)) moved = true;
     }
     return moved;
@@ -645,15 +669,13 @@ bool cTSTradeableRewardsService::UnlockBins(const RewardBinKeys *families, const
     if (!families->empty()) {
         nTSCASCore::BinList fragments;
         cSkinFamilyIdFragmentFilter filter(families, &mKeyMap);
-        RawSlot<30, void>(catalog, &fragments, static_cast<nTSCASCore::cITSBinFilter *>(&locked),
-                          static_cast<nTSCASCore::cITSSimFragmentFilter *>(&filter));
+        As<RewardFragmentQuery>(catalog)->GetAllFragments(&fragments, &locked, &filter);
         moved = MoveFragments(&fragments);
     }
     if (!objects->empty()) {
         nTSCASCore::BinList fragments;
         cObjectKeyFragmentFilter filter(objects, &mKeyMap);
-        RawSlot<30, void>(catalog, &fragments, static_cast<nTSCASCore::cITSBinFilter *>(&locked),
-                          static_cast<nTSCASCore::cITSSimFragmentFilter *>(&filter));
+        As<RewardFragmentQuery>(catalog)->GetAllFragments(&fragments, &locked, &filter);
         if (MoveFragments(&fragments)) moved = true;
     }
     return moved;
@@ -665,28 +687,29 @@ bool cTSTradeableRewardsService::AddDirectorySegments(cIGZUnknown *manager, uint
 {
     bool added = false;
     GZDirectoryList directories;
-    appinit::CommonImplSlot5(option, Word(&directories), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionList(option, &directories, 1, 0, 0xffffffffu);
     for (auto it = directories.rbegin(); it != directories.rend(); ++it) { // last listed first
         cRZString path;
         path.Construct(it->c_str());
         if (as2::DirectoryExists(&path)) {
             cRZAutoRefCount<cIGZUnknown> segment;
-            As<cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(kLooseSegmentClass, kLooseSegmentIid, segment.AsPPVoid());
+            GZCOM()->GetClassObject(kLooseSegmentClass, kLooseSegmentIid, segment.AsPPVoid());
             if (!segment) {
                 path.Destruct();
                 added = false;
                 break;
             }
             added = true;
-            cIGZUnknown *s = segment.Get();
-            RawSlot<15, void>(s, 1u, 1u);
-            RawSlot<16, void>(s, 1u);
-            RawSlot<10, void>(s, group);
-            RawSlot<3, void>(RawSlot<12, void *>(s), type, extension);
-            RawSlot<4, void>(s);
-            RawSlot<9, void>(s, &path);
-            RawSlot<6, void>(s, 1u, 1u);
-            RawSlot<27, void>(manager, RawSlot<3, void *>(s));
+            auto *files = As<cIGZPersistDBSegmentDirectoryFiles>(segment.Get());
+            files->SetHexInstanceDigits(true, true);
+            files->SetHashNameInstances(true);
+            files->SetGroupID(group);
+            files->GetExtensionMap()->AddExtension(type, *extension);
+            files->Init();
+            files->SetPath(path);
+            files->Open(true, true);
+            As<ifaces::cIGZPersistResourceManager>(manager)->AddSegment(
+                reinterpret_cast<ifaces::cIGZPersistDBSegment *>(files->AsPersistDBSegment()));
         }
         path.Destruct();
     }
@@ -721,9 +744,9 @@ void cTSTradeableRewardsService::Load()
     record->Close();
 
     ContentString path;
-    appinit::CommonImplSlot4(kPathOption, Word(&path.s), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionText(kPathOption, &path.s, 1, 0, 0xffffffffu);
     cRZAutoRefCount<cIGZUnknown> segment;
-    persist->OpenSegmentFromValues(kSegmentIid, segment.AsPPVoid(), 1, Word(path.s.mString.c_str()), Word(kSegmentName), 1, 1);
+    persist->OpenSegmentFromValues(kSegmentIid, segment.AsPPVoid(), 1, path.s.mString.c_str(), kSegmentName, 1, 1);
     if (!segment) return;
     cGZPersistResourceKey tableKey{kStringSetType, 0, 0, 0};
     tableKey.group = As<ifaces::cITSPersistDBSegment>(segment.Get())->GetGroup();
@@ -744,7 +767,7 @@ void cTSTradeableRewardsService::Load()
             }
         }
     } else {
-        auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+        cIGZCOM *com = GZCOM();
         void **slot = mStrings.AsPPVoid();
         com->GetClassObject(kStringSetClass, kStringSetIid, slot);
         // ORIGINAL-BUG: the new string set is used without a null test.

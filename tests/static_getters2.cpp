@@ -19,6 +19,7 @@
 #include "difftest.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters2.h"
+#include "sg/SGResourceHelpers.h" // cSGSecondary::GetName (0xa3c4b0)
 
 #include <cstring>
 #include <utility>
@@ -39,17 +40,25 @@ uint32_t gSlot5Result = 0;        // what the cached object's slot 5 returns
 uint32_t gCachedSlot8Result = 0;  // what the cached object's slot 8 returns
 void *gAcquiredSlot8Result = nullptr; // what the acquired object's slot 8 returns (the cached object)
 void *gSlot23Result = nullptr;    // what the acquired object's slot 23 returns
+void *gSlot3Result = nullptr;     // what the acquired object's slot 3 returns
 
 // Game globals the code reads or writes.
-constexpr uint32_t kService = 0x10c9378;      // GetServiceObject
-constexpr uint32_t kSingletonA = 0x10cc288;   // GetCachedSingleton
+constexpr uint32_t kService = 0x10c9378;      // RZFramework
+constexpr uint32_t kSingletonA = 0x10cc288;   // TSGlobals
 constexpr uint32_t kCacheB = 0x10cc28c;       // GetCachedSingletonB
 constexpr uint32_t kCacheC = 0x10cc290;       // GetCachedSingletonC
-constexpr uint32_t kCacheSlot23 = 0x10cc2a8;  // GetCachedSlot23
+constexpr uint32_t kCacheSlot23 = 0x10cc2a8;  // GetGameStateController
 constexpr uint32_t kCacheObject = 0x10f9070;  // GetCachedObjectB
+constexpr uint32_t kCacheSimulator = 0x10cc2ac; // GetCachedSimulator
+constexpr uint32_t kCachePainting = 0x10cc2a4;  // GetCachedPaintingService
+constexpr uint32_t kCacheScene = 0x10cc2c8;     // GetCachedSceneGraphSystem
+constexpr uint32_t kCacheTexture = 0x10cc2d0;   // GetCachedTextureManager
+constexpr uint32_t kCacheUI = 0x10cc2a0;        // GetUIServiceManager
+void *gSlot6Result = nullptr;                   // what the acquired object's slot 6 returns (the texture manager)
 
 struct Globals {
-    void *service, *singleton, *cacheB, *cacheC, *cacheSlot23, *cacheObject;
+    void *service, *singleton, *cacheB, *cacheC, *cacheSlot23, *cacheObject, *cacheSimulator, *cachePainting, *cacheScene, *cacheTexture;
+    void *cacheUI;
 };
 
 void Apply(difftest::Context &ctx, const Globals &g)
@@ -60,6 +69,11 @@ void Apply(difftest::Context &ctx, const Globals &g)
     *ctx.image.At<void *>(kCacheC) = g.cacheC;
     *ctx.image.At<void *>(kCacheSlot23) = g.cacheSlot23;
     *ctx.image.At<void *>(kCacheObject) = g.cacheObject;
+    *ctx.image.At<void *>(kCacheSimulator) = g.cacheSimulator;
+    *ctx.image.At<void *>(kCachePainting) = g.cachePainting;
+    *ctx.image.At<void *>(kCacheScene) = g.cacheScene;
+    *ctx.image.At<void *>(kCacheTexture) = g.cacheTexture;
+    *ctx.image.At<void *>(kCacheUI) = g.cacheUI;
 }
 
 void Snapshot(difftest::Context &ctx, Globals &g)
@@ -70,12 +84,19 @@ void Snapshot(difftest::Context &ctx, Globals &g)
     g.cacheC = *ctx.image.At<void *>(kCacheC);
     g.cacheSlot23 = *ctx.image.At<void *>(kCacheSlot23);
     g.cacheObject = *ctx.image.At<void *>(kCacheObject);
+    g.cacheSimulator = *ctx.image.At<void *>(kCacheSimulator);
+    g.cachePainting = *ctx.image.At<void *>(kCachePainting);
+    g.cacheScene = *ctx.image.At<void *>(kCacheScene);
+    g.cacheTexture = *ctx.image.At<void *>(kCacheTexture);
+    g.cacheUI = *ctx.image.At<void *>(kCacheUI);
 }
 
 bool SameGlobals(const Globals &a, const Globals &b)
 {
     return a.service == b.service && a.singleton == b.singleton && a.cacheB == b.cacheB && a.cacheC == b.cacheC &&
-           a.cacheSlot23 == b.cacheSlot23 && a.cacheObject == b.cacheObject;
+           a.cacheSlot23 == b.cacheSlot23 && a.cacheObject == b.cacheObject && a.cacheSimulator == b.cacheSimulator &&
+           a.cachePainting == b.cachePainting && a.cacheScene == b.cacheScene && a.cacheTexture == b.cacheTexture &&
+           a.cacheUI == b.cacheUI;
 }
 
 void *gVtService[8];
@@ -106,6 +127,18 @@ void *__fastcall FakeAcquiredSlot23(void *self, void *)
 {
     gEvents.push_back({23, self, 0, 0, reinterpret_cast<uintptr_t>(gSlot23Result)});
     return gSlot23Result;
+}
+
+void *__fastcall FakeAcquiredSlot3(void *self, void *)
+{
+    gEvents.push_back({3, self, 0, 0, reinterpret_cast<uintptr_t>(gSlot3Result)});
+    return gSlot3Result;
+}
+
+void *__fastcall FakeAcquiredSlot6(void *self, void *)
+{
+    gEvents.push_back({6, self, 0, 0, reinterpret_cast<uintptr_t>(gSlot6Result)});
+    return gSlot6Result;
 }
 
 void *__fastcall ThrowingSlot8(void *self, void *)
@@ -147,6 +180,8 @@ void SetupFakes()
     gVtService[5] = reinterpret_cast<void *>(&FakeServiceQuery);
     gVtAcquired[2] = reinterpret_cast<void *>(&FakeRelease);
     gVtAcquired[8] = reinterpret_cast<void *>(&FakeAcquiredSlot8);
+    gVtAcquired[6] = reinterpret_cast<void *>(&FakeAcquiredSlot6);
+    gVtAcquired[3] = reinterpret_cast<void *>(&FakeAcquiredSlot3);
     gVtAcquired[23] = reinterpret_cast<void *>(&FakeAcquiredSlot23);
     gVtCached[2] = reinterpret_cast<void *>(&FakeRelease);
     gVtCached[5] = reinterpret_cast<void *>(&CachedSlot5);
@@ -204,7 +239,7 @@ DIFF_TEST(StaticGetters2_AcquireB, 0x20dcb6)
 
                 Apply(ctx, g);
                 ResetRun(result);
-                ScopedRef *rb = AcquireServiceRefB(&b);
+                ScopedRef *rb = b.AcquireServiceRefB();
                 ++ctx.cases;
                 if (ra != &a || rb != &b || a.mObject != b.mObject || !SameEvents(eventsA, gEvents))
                     ctx.Fail("AcquireB prior=%p service=%p result=%p: original (%p, %p, %zu events), ours (%p, %p, %zu events)", prior,
@@ -230,7 +265,7 @@ DIFF_TEST(StaticGetters2_AcquireC, 0x20dd00)
 
                 Apply(ctx, g);
                 ResetRun(result);
-                ScopedRef *rb = AcquireServiceRefC(&b);
+                ScopedRef *rb = b.AcquireServiceRefC();
                 ++ctx.cases;
                 if (ra != &a || rb != &b || a.mObject != b.mObject || !SameEvents(eventsA, gEvents))
                     ctx.Fail("AcquireC prior=%p service=%p result=%p: original (%p, %p, %zu events), ours (%p, %p, %zu events)", prior,
@@ -239,11 +274,38 @@ DIFF_TEST(StaticGetters2_AcquireC, 0x20dd00)
     Apply(ctx, Globals{});
 }
 
+DIFF_TEST(StaticGetters2_AcquireUIServiceManagerRef, 0x20dd4a)
+{
+    SetupFakes();
+    auto orig = ctx.Original<ScopedRef *(__thiscall *)(void *)>(0x20dd4a);
+    void *priors[] = {nullptr, gHeld};
+    for (void *prior : priors)
+        for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
+            for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(gAcquired)}) {
+                Globals g{service, nullptr, nullptr, nullptr, nullptr, nullptr};
+                ScopedRef a{prior}, b{prior};
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *ra = orig(&a);
+                std::vector<Event> eventsA = gEvents;
+
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *rb = b.AcquireUIServiceManagerRef();
+                ++ctx.cases;
+                if (ra != &a || rb != &b || a.mObject != b.mObject || !SameEvents(eventsA, gEvents))
+                    ctx.Fail("AcquireUIServiceManagerRef prior=%p service=%p result=%p: original (%p, %p, %zu events), ours (%p, %p, %zu events)", prior,
+                             service, result, a.mObject, ra, eventsA.size(), b.mObject, rb, gEvents.size());
+            }
+    Apply(ctx, Globals{});
+}
+
 namespace {
 
-// Shared body for the two cached singletons (0x20de51 with cache 0x10cc28c, 0x20df6f with 0x10cc290).
+// Shared body for the cached singletons (0x20de51 with cache 0x10cc28c, 0x20df6f with 0x10cc290, 0x20e006 with 0x10cc2a4,
+// 0x20e031 with 0x10cc2a0).
 template <typename Get>
-void CheckCachedSingleton(difftest::Context &ctx, uint32_t rva, Get ours, bool useB)
+void CheckCachedSingleton(difftest::Context &ctx, uint32_t rva, Get ours, void *Globals::*cell)
 {
     SetupFakes();
     auto orig = ctx.Original<void *(__cdecl *)()>(rva);
@@ -251,7 +313,7 @@ void CheckCachedSingleton(difftest::Context &ctx, uint32_t rva, Get ours, bool u
         for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
             for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(gAcquired)}) {
                 Globals g{service, nullptr, nullptr, nullptr, nullptr, nullptr};
-                (useB ? g.cacheB : g.cacheC) = cacheIn;
+                g.*cell = cacheIn;
                 Apply(ctx, g);
                 ResetRun(result);
                 void *a = orig();
@@ -276,12 +338,116 @@ void CheckCachedSingleton(difftest::Context &ctx, uint32_t rva, Get ours, bool u
 
 DIFF_TEST(StaticGetters2_CachedB, 0x20de51)
 {
-    CheckCachedSingleton(ctx, 0x20de51, &GetCachedSingletonB, true);
+    CheckCachedSingleton(ctx, 0x20de51, &GetCachedSingletonB, &Globals::cacheB);
+}
+
+DIFF_TEST(StaticGetters2_UIServiceManager, 0x20e031)
+{
+    CheckCachedSingleton(ctx, 0x20e031, &GetUIServiceManager, &Globals::cacheUI);
 }
 
 DIFF_TEST(StaticGetters2_CachedC, 0x20df6f)
 {
-    CheckCachedSingleton(ctx, 0x20df6f, &GetCachedSingletonC, false);
+    CheckCachedSingleton(ctx, 0x20df6f, &GetCachedSingletonC, &Globals::cacheC);
+}
+
+DIFF_TEST(StaticGetters2_CachedPainting, 0x20e006)
+{
+    CheckCachedSingleton(ctx, 0x20e006, &GetCachedPaintingService, &Globals::cachePainting);
+}
+
+DIFF_TEST(StaticGetters2_CachedSceneGraphSystem, 0x20df26)
+{
+    CheckCachedSingleton(ctx, 0x20df26, &GetCachedSceneGraphSystem, &Globals::cacheScene);
+}
+
+DIFF_TEST(StaticGetters2_AcquireSceneGraphSystem, 0x20dc6c)
+{
+    SetupFakes();
+    auto orig = ctx.Original<ScopedRef *(__thiscall *)(void *)>(0x20dc6c);
+    void *priors[] = {nullptr, gHeld};
+    for (void *prior : priors)
+        for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
+            for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(gAcquired)}) {
+                Globals g{service, nullptr, nullptr, nullptr, nullptr, nullptr};
+                ScopedRef a{prior}, b{prior};
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *ra = orig(&a);
+                std::vector<Event> eventsA = gEvents;
+
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *rb = b.AcquireSceneGraphSystemRef();
+                ++ctx.cases;
+                if (ra != &a || rb != &b || a.mObject != b.mObject || !SameEvents(eventsA, gEvents))
+                    ctx.Fail("AcquireSceneGraphSystem prior=%p service=%p result=%p: original (%p, %p, %zu events), ours (%p, %p, %zu events)",
+                             prior, service, result, a.mObject, ra, eventsA.size(), b.mObject, rb, gEvents.size());
+            }
+    Apply(ctx, Globals{});
+}
+
+// 0x20dfb5: the cache 0x10cc2d0, else slot 6 of GetCachedSceneGraphSystem()'s object (stored, null included).
+DIFF_TEST(StaticGetters2_CachedTextureManager, 0x20dfb5)
+{
+    SetupFakes();
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20dfb5);
+    for (void *cacheIn : {kEmpty, static_cast<void *>(gOtherCached)})
+        for (void *scene : {kEmpty, static_cast<void *>(gAcquired)})
+            for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
+                for (void *slot6 : {static_cast<void *>(nullptr), static_cast<void *>(gCachedObject)}) {
+                    // Nothing to call slot 6 on.
+                    if (cacheIn == nullptr && scene == nullptr && service == nullptr) continue;
+                    Globals g{service, nullptr, nullptr, nullptr, nullptr, nullptr};
+                    g.cacheTexture = cacheIn;
+                    g.cacheScene = scene;
+                    Apply(ctx, g);
+                    ResetRun(gAcquired);
+                    gSlot6Result = slot6;
+                    void *a = orig();
+                    std::vector<Event> eventsA = gEvents;
+                    Globals afterA{};
+                    Snapshot(ctx, afterA);
+
+                    Apply(ctx, g);
+                    ResetRun(gAcquired);
+                    gSlot6Result = slot6;
+                    void *b = GetCachedTextureManager();
+                    Globals afterB{};
+                    Snapshot(ctx, afterB);
+                    ++ctx.cases;
+                    if (a != b || !SameGlobals(afterA, afterB) || !SameEvents(eventsA, gEvents))
+                        ctx.Fail("TextureManager cache=%p scene=%p service=%p slot6=%p: original %p (%zu events), ours %p (%zu events)",
+                                 cacheIn, scene, service, slot6, a, eventsA.size(), b, gEvents.size());
+                }
+    gSlot6Result = nullptr;
+    Apply(ctx, Globals{});
+}
+
+DIFF_TEST(StaticGetters2_AcquirePainting, 0x20dd25)
+{
+    SetupFakes();
+    auto orig = ctx.Original<ScopedRef *(__thiscall *)(void *)>(0x20dd25);
+    void *priors[] = {nullptr, gHeld};
+    for (void *prior : priors)
+        for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
+            for (void *result : {static_cast<void *>(nullptr), static_cast<void *>(gAcquired)}) {
+                Globals g{service, nullptr, nullptr, nullptr, nullptr, nullptr};
+                ScopedRef a{prior}, b{prior};
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *ra = orig(&a);
+                std::vector<Event> eventsA = gEvents;
+
+                Apply(ctx, g);
+                ResetRun(result);
+                ScopedRef *rb = b.AcquirePaintingServiceRef();
+                ++ctx.cases;
+                if (ra != &a || rb != &b || a.mObject != b.mObject || !SameEvents(eventsA, gEvents))
+                    ctx.Fail("AcquirePainting prior=%p service=%p result=%p: original (%p, %p, %zu events), ours (%p, %p, %zu events)",
+                             prior, service, result, a.mObject, ra, eventsA.size(), b.mObject, rb, gEvents.size());
+            }
+    Apply(ctx, Globals{});
 }
 
 DIFF_TEST(StaticGetters2_Slot23, 0x20dde0)
@@ -306,7 +472,7 @@ DIFF_TEST(StaticGetters2_Slot23, 0x20dde0)
                     Apply(ctx, g);
                     ResetRun(gAcquired);
                     gSlot23Result = slot23;
-                    void *b = GetCachedSlot23();
+                    void *b = GetGameStateController();
                     Globals afterB{};
                     Snapshot(ctx, afterB);
                     ++ctx.cases;
@@ -315,6 +481,41 @@ DIFF_TEST(StaticGetters2_Slot23, 0x20dde0)
                                  cacheIn, singleton, service, slot23, a, eventsA.size(), b, gEvents.size());
                 }
     gSlot23Result = nullptr;
+    Apply(ctx, Globals{});
+}
+
+// 0x20df9a: the cache 0x10cc2ac, else slot 3 of TSGlobals()'s object (stored whatever it is, null included).
+DIFF_TEST(StaticGetters2_Simulator, 0x20df9a)
+{
+    SetupFakes();
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20df9a);
+    for (void *cacheIn : {kEmpty, static_cast<void *>(gOtherCached)})
+        for (void *singleton : {kEmpty, static_cast<void *>(gAcquired)})
+            for (void *service : {static_cast<void *>(nullptr), static_cast<void *>(gService)})
+                for (void *slot3 : {static_cast<void *>(nullptr), static_cast<void *>(gCachedObject)}) {
+                    // Nothing to call slot 3 on: no singleton and no service.
+                    if (singleton == nullptr && service == nullptr && cacheIn == nullptr) continue;
+                    Globals g{service, singleton, nullptr, nullptr, nullptr, nullptr, cacheIn};
+                    Apply(ctx, g);
+                    ResetRun(gAcquired);
+                    gSlot3Result = slot3;
+                    void *a = orig();
+                    std::vector<Event> eventsA = gEvents;
+                    Globals afterA{};
+                    Snapshot(ctx, afterA);
+
+                    Apply(ctx, g);
+                    ResetRun(gAcquired);
+                    gSlot3Result = slot3;
+                    void *b = GetCachedSimulator();
+                    Globals afterB{};
+                    Snapshot(ctx, afterB);
+                    ++ctx.cases;
+                    if (a != b || !SameGlobals(afterA, afterB) || !SameEvents(eventsA, gEvents))
+                        ctx.Fail("Simulator cache=%p singleton=%p service=%p slot3=%p: original %p (%zu events), ours %p (%zu events)",
+                                 cacheIn, singleton, service, slot3, a, eventsA.size(), b, gEvents.size());
+                }
+    gSlot3Result = nullptr;
     Apply(ctx, Globals{});
 }
 
@@ -412,7 +613,7 @@ DIFF_TEST(StaticGetters2_Dispatch8, 0xaeb800)
                 ResetRun(gAcquired);
                 gAcquiredSlot8Result = gCachedObject;
                 gCachedSlot8Result = slot8;
-                uint32_t b = Dispatch8(&cellB);
+                uint32_t b = reinterpret_cast<uintptr_t>(reinterpret_cast<ServiceCell *>(&cellB)->GetText());
                 ++ctx.cases;
                 if (a != b || cellA != cellB || !SameEvents(eventsA, gEvents))
                     ctx.Fail("Dispatch8 cache=%p word=%08x slot8=%08x: original %08x (%zu events), ours %08x (%zu events)", cacheIn, word,
@@ -443,7 +644,7 @@ DIFF_TEST(StaticGetters2_Dispatch8Thunk, 0xa3c4b0)
             Apply(ctx, g);
             ResetRun(gAcquired);
             gCachedSlot8Result = slot8;
-            uint32_t b = Dispatch8Adjusted(&bufferB[4]);
+            uint32_t b = reinterpret_cast<uintptr_t>(reinterpret_cast<SGResourceHelpers::cSGSecondary *>(&bufferB[4])->GetName());
             ++ctx.cases;
             if (a != b || !SameEvents(eventsA, gEvents))
                 ctx.Fail("Dispatch8Adjusted word=%08x slot8=%08x: original %08x (%zu events), ours %08x (%zu events)", word, slot8, a,
@@ -516,7 +717,7 @@ DIFF_TEST(StaticGetters2_CellOpen, 0xaeb730)
     for (uint32_t cellStart : {0x11223344u, 0xffffffffu})
         for (void *cacheIn : {kEmpty, static_cast<void *>(gCachedObject)})
             for (uint32_t slot5 : {0u, 0x7fffffffu})
-                for (auto args : {std::pair<uint32_t, uint32_t>{1, 2}, std::pair<uint32_t, uint32_t>{0xdeadbeef, 0}}) {
+                for (auto args : {std::pair<uint32_t, uint32_t>{1, 1}, std::pair<uint32_t, uint32_t>{0xdeadbeef, 0}}) {
                     Globals g{gService, nullptr, nullptr, nullptr, nullptr, cacheIn};
                     uint32_t cellA = cellStart, cellB = cellStart;
                     Apply(ctx, g);
@@ -532,7 +733,7 @@ DIFF_TEST(StaticGetters2_CellOpen, 0xaeb730)
                     ResetRun(gAcquired);
                     gAcquiredSlot8Result = gCachedObject;
                     gSlot5Result = slot5;
-                    void *rb = reinterpret_cast<ServiceCell *>(&cellB)->Open(args.first, args.second);
+                    void *rb = reinterpret_cast<ServiceCell *>(&cellB)->Open(reinterpret_cast<const char *>(args.first), args.second != 0); // the fakes never read the text; the game's callers pass 0 or 1
                     Globals afterB{};
                     Snapshot(ctx, afterB);
                     ++ctx.cases;

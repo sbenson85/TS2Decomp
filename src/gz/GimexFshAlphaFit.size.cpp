@@ -4,7 +4,12 @@
 // are written there.
 #include "gz/GimexFshCluster.h"
 
-#include "game/game.h"
+#include "game/owned.h"
+
+// The image's globals (owned statics, game/owned.h): the solver's error for each list and the five lists of 16 values
+// (0x10ebb48, 0x80 bytes apart).
+TS2_OWNED_STATIC(double, 10ebb20)[5];
+TS2_OWNED_STATIC(double, 10ebb48)[5][16];
 
 namespace gimex {
 
@@ -14,14 +19,6 @@ namespace {
 
 constexpr int32_t kConfigs = 5;
 constexpr int32_t kListValues = 16;
-constexpr uint32_t kListRvas[kConfigs] = {
-    0x10ebb48,
-    0x10ebbc8,
-    0x10ebc48,
-    0x10ebcc8,
-    0x10ebd48,
-};
-constexpr uint32_t kErrorsRva = 0x10ebb20;
 constexpr int32_t kLevelsOfConfig[kConfigs] = {8, 6, 6, 6, 6};
 constexpr int32_t kUsesZero[kConfigs] = {0, 0, 1, 0, 1};   // the list has no zero: the code 6 is available
 constexpr int32_t kUsesOne[kConfigs] = {0, 0, 0, 1, 1};    // the list has no one: the code 7 is available
@@ -36,9 +33,8 @@ constexpr float kOne = 1.0f;
 // 0x897b56
 void __cdecl FitAlpha(AlphaFit *fit)
 {
-    double *lists[kConfigs];
-    for (int32_t c = 0; c < kConfigs; ++c) lists[c] = GameAddress<double>(kListRvas[c]);
-    double *errors = GameAddress<double>(kErrorsRva);
+    double (*const lists)[kListValues] = ts2_rva_10ebb48;
+    double *const errors = ts2_rva_10ebb20;
 
     int32_t counts[kConfigs] = {};
     for (int32_t i = 0; i < fit->count; ++i) {

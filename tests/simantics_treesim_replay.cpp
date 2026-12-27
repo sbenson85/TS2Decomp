@@ -214,6 +214,65 @@ DIFF_TEST(TreeSim_ReplayResult, 0x576e70)
     Report("ReplayResult", st);
 }
 
+// Ours only: the guards for rows the game never makes (TreeSimReplay.cpp, ORIGINAL-BUG at 0x576e70; the original reads
+// past such rows or through a null vector, so it is not run on them). A table the original recorded is replayed once as
+// it is (the control), then again after every row lost its last argument word (odd seeds) or all its recorded words
+// (even seeds). A shorter row never matches a call that passes arguments (one with none still matches as before); a row
+// without words matches as before and leaves the object's words alone.
+DIFF_TEST(TreeSim_ReplayResultShortRows, 0x576e70)
+{
+    auto record = ctx.Original<RecordFn>(0x575ed0);
+    gMapDestroy = ctx.Original<void(__thiscall *)(void *)>(0x5757a0);
+    World &w = SharedWorld();
+    uint32_t matchedWithoutWords = 0, refusedShort = 0;
+    for (uint32_t seed = 0; seed < 4000; ++seed) {
+        const bool shortArgs = seed % 2 != 0;
+        uint32_t results[2] = {};
+        std::vector<uint16_t> before, after;
+        Call c{};
+        for (int pass = 0; pass < 2; ++pass) {
+            Build(w, seed);
+            Populate(w, seed, record);
+            c = ChooseCall(w, seed);
+            if (pass == 1) {
+                const TreeReplayMap &m = Sim(w)->mReplayMap;
+                for (StdHashNode *n = m.mList.mHead->next; n != m.mList.mHead; n = n->next) {
+                    for (TreeReplayRow &row : static_cast<TreeReplayNode *>(n)->mRows) {
+                        if (shortArgs && !row.mArgs.empty()) row.mArgs.pop_back();
+                        if (!shortArgs) row.mTemps.clear();
+                    }
+                }
+            }
+            {
+                SetupScope scope(w);
+                before.assign(std::begin(w.temps.value), std::end(w.temps.value));
+                uint32_t out = 0xdeadbeefu;
+                const uint32_t ret = Sim(w)->ReplayResult(c.flags, c.cache, c.opcode, c.argCount, c.args, &out, nullptr, nullptr);
+                results[pass] = ReplayOutcome(ret, out);
+                after.assign(std::begin(w.temps.value), std::end(w.temps.value));
+            }
+            FreeWorld(w);
+        }
+        ++ctx.cases;
+        const bool matched = (results[0] & 0xff) != 0;
+        if (shortArgs) {
+            const uint32_t expected = c.argCount == 0 ? results[0] : ReplayOutcome(0, 0xdeadbeefu);
+            if (matched && c.argCount != 0) ++refusedShort;
+            if (results[1] != expected)
+                ctx.Fail("seed %u (rows one word short, %u arguments): 0x%x, expected 0x%x", seed, c.argCount, results[1], expected);
+        } else {
+            if (matched && (c.cache & 0xff) != 0) ++matchedWithoutWords;
+            if (results[1] != results[0]) ctx.Fail("seed %u (rows without words): 0x%x, the control 0x%x", seed, results[1], results[0]);
+            if (after != before) ctx.Fail("seed %u (rows without words): the object's words changed", seed);
+        }
+    }
+    // The guarded paths were reached.
+    if (refusedShort == 0) ctx.Fail("no shortened row was refused");
+    if (matchedWithoutWords == 0) ctx.Fail("no row without words was replayed");
+    std::printf("  ReplayResultShortRows: %u refused short rows, %u replays of rows without words\n", refusedShort,
+                matchedWithoutWords);
+}
+
 // Whole scripts with each side's own functions: records and replays interleaved (the table grows through several
 // rehashes), now and then emptied through the slot.
 DIFF_TEST(TreeSim_ReplayScript, 0x575ed0)
@@ -260,7 +319,7 @@ DIFF_TEST(TreeSim_ReplayScript, 0x575ed0)
                     w, [&](World &x, const Call &c) { Sim(x)->RecordResult(c.flags, c.cache, c.opcode, Fr(x, c.frame)); },
                     [&](cTSTreeSim *sim, uint32_t f, uint32_t cache, uint32_t op, uint32_t n, const uint16_t *args, uint32_t *out, void *u1,
                         void *u2) { return static_cast<uint32_t>(sim->ReplayResult(f, cache, op, n, args, out, u1, u2)); },
-                    [&](World &x) { Sim(x)->ClearReplayCache(0); });
+                    [&](World &x) { cTSTreeSimAdapters::ClearReplayCache(Sim(x), nullptr, 0); });
             },
             st);
     Report("ReplayScript", st);
@@ -275,17 +334,18 @@ using RehashFn = void(__thiscall *)(void *, uint32_t);
 using VoidFn = void(__thiscall *)(void *);
 
 // A table built by hand (the way the constructor builds it, so both sides start alike), with its allocations.
+// The tests destroy the map themselves (with the original's destructor or ours), so it lives in plain storage.
 struct Table {
-    TreeReplayMap map;
+    alignas(TreeReplayMap) uint8_t storage[sizeof(TreeReplayMap)] = {};
+    TreeReplayMap &map = *reinterpret_cast<TreeReplayMap *>(storage);
     Table()
     {
-        std::memset(static_cast<void *>(&map), 0, sizeof(map));
         TreeReplayNode *head = static_cast<TreeReplayNode *>(::operator new(0x20));
         head->next = head;
         head->prev = head;
         map.mMaxLoadFactor = 1.0f;
         map.mList.mHead = head;
-        new (&map.mBuckets) std::vector<TreeReplayNode *>(0x10, head);
+        new (&map.mBuckets) std::vector<TreeReplayBucket>(8, TreeReplayBucket{head, head});
         map.mMask = 7;
         map.mBucketCount = 8;
     }
@@ -431,7 +491,7 @@ DIFF_TEST(TreeSim_ReplayMapFree, 0x5787b0)
                         else t.map.Clear();
                     } else if (what == 1) {
                         if (side == 0) destroy(&t.map);
-                        else t.map.Destroy();
+                        else t.map.~TreeReplayMap();
                     } else {
                         if (side == 0) freeNodes(&t.map.mList);
                         else t.map.mList.FreeNodes();
@@ -446,7 +506,7 @@ DIFF_TEST(TreeSim_ReplayMapFree, 0x5787b0)
                     shape[side] = Shape(t.map);
                     destroy(&t.map);
                 } else if (what == 2) {
-                    std::vector<TreeReplayNode *>().swap(t.map.mBuckets);
+                    std::vector<TreeReplayBucket>().swap(t.map.mBuckets);
                 }
             }
             ++ctx.cases;
@@ -465,6 +525,7 @@ DIFF_TEST(TreeSim_ReplayMapRehashDuplicates, 0x578680)
 {
     auto rehash = ctx.Original<RehashFn>(0x578680);
     auto destroy = ctx.Original<VoidFn>(0x5757a0);
+    uint32_t kept = 0;
     for (uint32_t seed = 0; seed < 6000; ++seed) {
         Table a, b;
         std::mt19937 r(seed + 5);
@@ -485,11 +546,20 @@ DIFF_TEST(TreeSim_ReplayMapRehashDuplicates, 0x578680)
             }
         }
         const uint32_t buckets = 1 + r() % 100;
+        const TreeReplayBucket *const before[2] = {a.map.mBuckets.data(), b.map.mBuckets.data()};
+        const size_t sizeBefore = a.map.mBuckets.size();
         rehash(&a.map, buckets);
         b.map.Rehash(buckets);
         ++ctx.cases;
+        if (a.map.mBuckets.size() == sizeBefore) { // the bucket vector keeps its storage when it is large enough
+            ++kept;
+            if (a.map.mBuckets.data() != before[0] || b.map.mBuckets.data() != before[1])
+                ctx.Fail("ReplayMap rehash to %u buckets, seed %u: storage kept %d (original) / %d (ours)", buckets, seed,
+                         a.map.mBuckets.data() == before[0], b.map.mBuckets.data() == before[1]);
+        }
         if (Shape(a.map) != Shape(b.map)) ctx.Fail("ReplayMap rehash of duplicate keys, seed %u: the tables differ", seed);
         destroy(&a.map);
         destroy(&b.map);
     }
+    if (!kept) ctx.Fail("coverage: no rehash kept the bucket vector");
 }

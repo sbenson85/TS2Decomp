@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+struct PrimRObjectRegistry;
+
 // SimAntics primitive handlers, lane R (1.18.0.187): functions cTSObject::vf332 (0x534650) calls for opcodes 0x0d,
 // 0x0e, 0x10, 0x12, 0x1a and 0x1c, each `handler(this = the object, frame, param)` (__thiscall, ret 8). Opcode ->
 // handler map: docs/subsystems.md ("Established by the host trace"). They return the branch code the interpreter
@@ -16,12 +18,19 @@
 // The object as these handlers see it (same prefix as PrimMidObject): the secondary subobject at +4 (its vtable
 // slot 7 reads an operand), the holder at +0x40 and the field at +0x48.
 struct PrimRObject {
-    void **mVTable;         // +0x00 primary vtable (cTSObject, 0xdd2f0c)
+    void **mPrimaryFace;    // +0x00 primary vtable (cTSObject, 0xdd2f0c)
     void **mSecondary;      // +0x04 vtable of the secondary subobject (this + 4 is that subobject)
     uint8_t mPad[0x38];     // +0x08..+0x3f
     void *mContext;         // +0x40 a holder: the pointer in it (0x57cc80 reads it) is the context object
-    uint8_t mPad2[4];       // +0x44
-    void *mOwner;           // +0x48
+    uint8_t mDebugService[4]; // +0x44 the debugger service of the tree sim, not used here
+    void *mOwner;           // +0x48 cITSSimSystem (cTSTreeSim::mServiceC)
+    uint8_t mObjectFields4c[0x1c4 - 0x4c]; // +0x4c..+0x1c3 other cTSObject fields (ts/cTSObject.h), not used here
+    PrimRObjectRegistry *mObjectRegistry; // +0x1c4 object registry holding active object list
+
+    void *RegistryElement(void *frame);
+
+    // Operand read: slot 7 of the secondary subobject (this + 4), defined inline in PrimRCommon.h.
+    inline int16_t Read(uint32_t scope, uint32_t id, SimDataRef *dest, float **floatDest);
 
     // 0x59e6e0 (opcode 0x1a). Two operands name object ids A and B (param byte +6 / word +7, byte +9 / word
     // +0xa). The objects they stand for are found by param byte +5: bit 1 asks the context's slot-10 manager for
@@ -92,3 +101,4 @@ struct PrimRObject {
 };
 static_assert(offsetof(PrimRObject, mContext) == 0x40, "PrimRObject layout");
 static_assert(offsetof(PrimRObject, mOwner) == 0x48, "PrimRObject layout");
+static_assert(offsetof(PrimRObject, mObjectRegistry) == 0x1c4, "PrimRObject layout");

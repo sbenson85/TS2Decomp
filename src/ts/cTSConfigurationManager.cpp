@@ -1,8 +1,10 @@
 #include "ts/cTSConfigurationManager.h"
 #include "app/ExceptionReporter.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "game/owned.h"
+#include "game/vtable.h" // As<>
+#include "gz/cDeviceDX.h"
+#include "gz/cDeviceEnum.h"
+#include "gz/cGraphicSystemDX.h"
 #include "gz/cGZAny.h"
 #include "misc/HexParse.h"
 #include "rz/Singleton_20ddfb.h"
@@ -11,26 +13,30 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include "ifaces/cIGZAny.h"
+#include "ifaces/cIGZFrameWork.h"
+
+// Owned statics (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(const char, d9b648)[];    // "%d"
+TS2_OWNED_STATIC(const char, dab158)[];    // ";"
+TS2_OWNED_STATIC(const char, eb983c)[];    // "%d;%s;%04x;%04x;%d;%s"
+TS2_OWNED_STATIC(const char *, 10899e0);   // "activeDeviceNum"
+TS2_OWNED_STATIC(const char *, 10899e4);   // "activeDeviceList"
+TS2_OWNED_STATIC(const char *, 10899e8);   // "activeDeviceUseSoftwareRasterizer"
+TS2_OWNED_STATIC(const char *, 10899ec);   // "configParserErrorCode"
+TS2_OWNED_STATIC(std::string, 10899f0);    // "option"
 
 namespace {
 
-// The script variable names (game globals holding pointers to the image's text) and the option key prefix (a std::string
-// global the image's initialiser builds).
-constexpr uint32_t kActiveDeviceNumName = 0x10899e0;
-constexpr uint32_t kActiveDeviceListName = 0x10899e4;
-constexpr uint32_t kSoftwareRasterizerName = 0x10899e8;
-constexpr uint32_t kParserErrorCodeName = 0x10899ec; // the script's error code in a record's variables
-constexpr uint32_t kOptionPrefix = 0x10899f0;
-
-// Formats and delimiters in the image's data.
-constexpr uint32_t kDescriptionFormat = 0xeb983c; // the device description
-constexpr uint32_t kDecimalFormat = 0xd9b648;     // one decimal number
-constexpr uint32_t kListDelimiter = 0xdab158;     // between the saved device's fields
-
-// The record's machine strings the configuration reads (vector<cRZString> at +0x14).
-constexpr uint32_t kDriverString = 11; // copied to +0x88, last field of the description
-constexpr uint32_t kNameString = 12;   // the card's name (compared when restoring the active device)
-constexpr uint32_t kPciString = 13;    // the PCI id text the vendor and device ids are read from
+inline const char *ActiveDeviceNumName() { return ts2_rva_10899e0; }
+inline const char *ActiveDeviceListName() { return ts2_rva_10899e4; }
+inline const char *SoftwareRasterizerName() { return ts2_rva_10899e8; }
+inline const char *ParserErrorCodeName() { return ts2_rva_10899ec; }
+inline const std::string &OptionPrefixString() { return ts2_rva_10899f0; }
+inline const char *OptionPrefix() { return OptionPrefixString().c_str(); }
+inline const char *DescriptionFormat() { return ts2_rva_eb983c; }
+inline const char *DecimalFormat() { return ts2_rva_d9b648; }
+inline const char *ListDelimiter() { return ts2_rva_dab158; }
 
 // ORIGINAL-BUG: the saved device's number field is read with the string conversion of the format at 0xda34f0 into a
 // 4-byte integer (the argument's stack slot): the first whitespace-delimited token's bytes and its terminator land on the
@@ -45,9 +51,6 @@ void ScanTokenInto(const char *text, uint32_t *out)
     for (; i < 4 && text[i] && !(text[i] == ' ' || (text[i] >= '\t' && text[i] <= '\r')); ++i) bytes[i] = uint8_t(text[i]);
     if (i < 4) bytes[i] = 0;
 }
-
-const char *NameAt(uint32_t rva) { return *GameAddress<const char *const>(rva); }
-const char *OptionPrefix() { return GameAddress<const std::string>(kOptionPrefix)->c_str(); }
 
 // The framework's slot 5: the system service of a class, as the interface asked for, into `out`.
 constexpr uint32_t kSettingsClassId = 0xac1887e;
@@ -80,22 +83,22 @@ Device::Device()
 void Value::ApplyTo(cIGZPropertySetString *set) const
 {
     for (const Setting &s : mBooleans) {
-        AnyBoolean any{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(s.mValue), {}};
+        gz::AnyBoolean any(uint8_t(s.mValue));
         GZServiceString key(s.mName.c_str());
         set->SetProperty(&key, &any);
     }
     for (const Setting &s : mUint32s) {
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), s.mValue};
+        gz::AnyUint32 any(s.mValue);
         GZServiceString key(s.mName.c_str());
         set->SetProperty(&key, &any);
     }
     for (const Setting &s : mSint32s) {
-        AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), int32_t(s.mValue)};
+        gz::AnySint32 any(int32_t(s.mValue));
         GZServiceString key(s.mName.c_str());
         set->SetProperty(&key, &any);
     }
     for (const Setting &s : mFloats) {
-        AnyFloat32 any{GameAddress<const void>(gzany::kFloat32VTable), 0.0f};
+        gz::AnyFloat32 any(0.0f);
         std::memcpy(&any.mValue, &s.mValue, sizeof(float)); // the float's bits as stored
         GZServiceString key(s.mName.c_str());
         set->SetProperty(&key, &any);
@@ -108,7 +111,7 @@ void Device::ApplyOptions(bool useSaved)
     GZServiceString key;
     for (Option &o : mOptions) {
         OptionKey(key, o.mName.c_str());
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), o.mCurrent};
+        gz::AnyUint32 any(o.mCurrent);
         mApplied.SetProperty(&key, &any);
     }
     SetDeviceNumber(&mApplied);
@@ -116,8 +119,8 @@ void Device::ApplyOptions(bool useSaved)
 
 void Device::SetDeviceNumber(cIGZPropertySetString *set) const
 {
-    AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), int32_t(mIndex)};
-    GZServiceString key(NameAt(kActiveDeviceNumName));
+    gz::AnySint32 any{int32_t(mIndex)};
+    GZServiceString key(ActiveDeviceNumName());
     set->SetProperty(&key, &any);
 }
 
@@ -125,7 +128,7 @@ void Device::ResetForDetection()
 {
     mVendorId = 0;
     mDeviceId = 0;
-    const std::string &pci = mMachine.mFirst[kPciString].mString;
+    const std::string &pci = mMachine.mFirst[kCardIds].mString;
     if (pci.size() > 0x1a) {
         {
             const std::string vendor(pci, 8, 4);
@@ -134,14 +137,14 @@ void Device::ResetForDetection()
         const std::string device(pci, 0x16, 4);
         mDeviceId = hexparse::ParseHex32(device.c_str());
     }
-    mUnknown2c = -1;
-    mUnknown30 = -1;
+    mOptionIndex = -1;
+    mValueIndex = -1;
     mOptions.clear();
     mCardFound = 0;
     mText40.clear();
     mCardVendor.clear();
     mCardName.clear();
-    mText88 = mMachine.mFirst[kDriverString].mString;
+    mText88 = mMachine.mFirst[kDriverVersion].mString;
     mErrorCode = 1;
 }
 
@@ -149,24 +152,24 @@ void Device::BuildDescription()
 {
     StringMember line;
     line.mString.mString.reserve(0x5dc);
-    std::string name(mMachine.mFirst[kNameString].mString.c_str());
+    std::string name(mMachine.mFirst[kCardName].mString.c_str());
     for (size_t i = 0; i < name.size(); ++i)
         if (name[i] == ';') name[i] = ' ';
-    line.mString.Sprintf(GameAddress<const char>(kDescriptionFormat), mIndex, name.c_str(), mVendorId, mDeviceId,
-                         int32_t(mNumbers[1]), mMachine.mFirst[kDriverString].mString.c_str());
+    line.mString.Sprintf(DescriptionFormat(), mIndex, name.c_str(), mVendorId, mDeviceId,
+                         int32_t(mNumbers[kDriverBuild]), mMachine.mFirst[kDriverVersion].mString.c_str());
     mDescription.assign(line.mString.ToChar());
 }
 
 void Device::RestoreSavedOptions(cIGZPropertySetString *saved)
 {
-    const std::string &prefix = *GameAddress<const std::string>(kOptionPrefix);
+    const std::string &prefix = OptionPrefixString();
     GZServiceString key;
     GZServiceString optionName;
     void *value;
     for (bool more = saved->GetFirst(&key, &value); more; more = saved->GetNext(&key, &value)) {
-        if (VirtualCall<uint32_t(__thiscall *)(void *), 4>(value) != gzany::kTypeUint32 || key.size() < prefix.size()) continue;
+        if (As<ifaces::cIGZAny>(value)->GetType() != gzany::kTypeUint32 || key.size() < prefix.size()) continue;
         if (_strnicmp(key.c_str(), prefix.c_str(), prefix.size()) != 0) continue;
-        const uint32_t index = static_cast<const AnyUint32 *>(value)->mValue;
+        const uint32_t index = static_cast<const gz::AnyUint32 *>(value)->mValue;
         {
             const GZServiceString rest(key.c_str() + prefix.size(), key.size() - prefix.size());
             const GZServiceString text(rest.c_str());
@@ -181,6 +184,24 @@ void Device::RestoreSavedOptions(cIGZPropertySetString *saved)
     }
 }
 
+bool Device::SetOption(const char *name, uint32_t value)
+{
+    for (Option &o : mOptions) {
+        if (o.mName == name) {
+            o.mCurrent = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t Device::GetOption(const char *name) const
+{
+    for (const Option &o : mOptions)
+        if (o.mName == name) return o.mCurrent;
+    return 0;
+}
+
 void Device::CopyAppliedSettings(cIGZPropertySetString *set) { CopyProperties(&mApplied, set); }
 
 void Device::CopyScriptVariables(cIGZPropertySetString *set) { CopyProperties(&mVariables, set); }
@@ -191,8 +212,6 @@ void CopyProperties(cIGZPropertySetString *from, cIGZPropertySetString *to)
     void *value;
     for (bool more = from->GetFirst(&key, &value); more; more = from->GetNext(&key, &value)) to->SetProperty(&key, value);
 }
-
-TextFileMember::TextFileMember() { appbase::ConstructTextFile(&mFile, nullptr); }
 
 } // namespace tsconfig
 
@@ -234,9 +253,8 @@ uint8_t cTSConfigurationManager::Init()
         old->Release();
     }
     cIGZUnknown *held = nullptr;
-    if (void *framework = GetServiceObject()) {
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<Query, 5>(framework, kSettingsClassId, cGZPropertySetString::kIid, reinterpret_cast<void **>(&held));
+    if (cIGZFrameWork *framework = RZFramework()) {
+        framework->GetSystemService(kSettingsClassId, cGZPropertySetString::kIid, reinterpret_cast<void **>(&held));
     }
     uint8_t found = 0;
     if (held) {
@@ -267,70 +285,65 @@ uint8_t cTSConfigurationManager::Shutdown()
 void cTSConfigurationManager::DetectAndConfigure()
 {
     // Shutdown and Init through this object's vtable (slots 4 and 3), as the original.
-    cITSConfigurationManager *self = this;
-    VirtualCall<uint8_t(__thiscall *)(void *), 4>(self);
-    VirtualCall<uint8_t(__thiscall *)(void *), 3>(self);
+    Shutdown();
+    Init();
     tsconfig::CountedMember<cIGZUnknown> enumerator; // released after the log, as the original's local reference
-    if (void *framework = GetServiceObject()) {
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<Query, 5>(framework, kDeviceEnumClassId, kDeviceEnumIid, reinterpret_cast<void **>(&enumerator.mObject));
+    if (cIGZFrameWork *framework = RZFramework()) {
+        framework->GetSystemService(kDeviceEnumClassId, kDeviceEnumIid, reinterpret_cast<void **>(&enumerator.mObject));
     }
-    void *const devices = enumerator.mObject;
-    using Count = int32_t(__thiscall *)(void *);
-    using DeviceAt = void *(__thiscall *)(void *, int32_t);
-    using ReleaseDevice = void(__thiscall *)(void *);
+    auto *const devices = static_cast<nGZGraphic4::cIGraphicSystemDX *>(enumerator.mObject);
     // One record per device: detected, reset, described.
-    for (int32_t i = 0; i < VirtualCall<Count, 23>(devices); ++i) {
-        void *device = VirtualCall<DeviceAt, 24>(devices, i);
+    for (int32_t i = 0; i < int32_t(devices->GetDeviceCount()); ++i) {
+        nGZGraphic4::cIDeviceDX *device = devices->GetDevice(uint32_t(i));
         Device *record = new Device;
         record->mDevice = device;
         record->mIndex = uint32_t(i);
-        OriginalFunction<void(__thiscall *)(Device *, int32_t, void *), 0xcd0600>()(record, i, device);
+        record->DetectProcessor(uint32_t(i), device);
         record->ResetForDetection();
         record->BuildDescription();
         mDevices.push_back(record);
-        VirtualCall<ReleaseDevice, 25>(device);
+        device->ReleaseDevice();
     }
     RestoreActiveDevice(mSettings.mObject);
     // Each record's configuration script. A record the script left without an error code keeps its current options as the
     // saved ones, applies them and hands its script variables to the device's properties.
-    for (int32_t i = 0; i < VirtualCall<Count, 23>(devices); ++i) {
-        void *device = VirtualCall<DeviceAt, 24>(devices, i);
+    for (int32_t i = 0; i < int32_t(devices->GetDeviceCount()); ++i) {
+        nGZGraphic4::cIDeviceDX *device = devices->GetDevice(uint32_t(i));
         Device *record = mDevices[i];
         try {
-            OriginalFunction<void(__thiscall *)(cTSConfigurationManager *, Device *), 0xcd3550>()(this, record);
+            RunConfigurationScript(record);
         } catch (...) {
             // The original's catch (...) swallows whatever the script throws.
         }
-        AnyUint32 code{GameAddress<const void>(gzany::kUint32VTable), 1};
+        gz::AnyUint32 code(1);
         bool found;
         {
-            GZServiceString key(NameAt(kParserErrorCodeName));
+            GZServiceString key(ParserErrorCodeName());
             found = record->mVariables.GetPropertyValue(&key, &code);
         }
         if (found) record->mErrorCode = code.mValue;
         if (record->mErrorCode == 0) {
             for (Option &o : record->mOptions) o.mSaved = o.mCurrent;
             record->ApplyOptions(false);
-            void *info = VirtualCall<void *(__thiscall *)(void *), 16>(device);
-            auto *properties = VirtualCall<cIGZPropertySetString *(__thiscall *)(void *), 22>(info);
+            auto *info = static_cast<nGZGraphic4::cIDeviceEnum *>(device->GetDeviceEnumConst());
+            cIGZPropertySetString *properties = info->GetProperties();
             record->CopyScriptVariables(properties);
         }
-        VirtualCall<ReleaseDevice, 25>(device);
+        device->ReleaseDevice();
     }
     // The active device, when configured: its saved options again if the software-rasterizer flag in the settings is the
     // one its script set.
-    if (mActiveDevice != -1 && VirtualCall<uint8_t(__thiscall *)(void *, int32_t), 6>(self, mActiveDevice)) {
+    if (mActiveDevice != -1 && IsDeviceConfigured(mActiveDevice)) {
         Device *record = mDevices[mActiveDevice];
-        AnyBoolean wanted{GameAddress<const void>(gzany::kBooleanVTable), 1, {}};
-        AnyBoolean detected{GameAddress<const void>(gzany::kBooleanVTable), 1, {}};
+        gz::AnyBoolean wanted(1);
+        gz::AnyBoolean detected(1);
         {
-            GZServiceString key(NameAt(kSoftwareRasterizerName));
+            GZServiceString key(SoftwareRasterizerName());
             record->mVariables.GetPropertyValue(&key, &detected);
         }
         bool found;
         {
-            GZServiceString key(NameAt(kSoftwareRasterizerName));
+            GZServiceString key(SoftwareRasterizerName());
             found = mSettings.mObject->GetPropertyValue(&key, &wanted);
         }
         if (found && wanted.mValue == detected.mValue) {
@@ -338,16 +351,10 @@ void cTSConfigurationManager::DetectAndConfigure()
             record->ApplyOptions(false);
         }
     }
-    OriginalFunction<void(__thiscall *)(cTSConfigurationManager *), 0xcd2190>()(this);
+    WriteConfigLog();
 }
 
 uint8_t cTSConfigurationManager::IsDeviceConfigured(int32_t index) { return mDevices[index]->mErrorCode == 0; }
-
-uint8_t cTSConfigurationManager::GetUploadTarget(cIGZString *a, cIGZString *b, cIGZString *c)
-{
-    using Fn = uint8_t(__thiscall *)(cTSConfigurationManager *, cIGZString *, cIGZString *, cIGZString *);
-    return OriginalFunction<Fn, 0xcd0d80>()(this, a, b, c);
-}
 
 void cTSConfigurationManager::SelectDevice(int32_t index)
 {
@@ -369,54 +376,50 @@ void cTSConfigurationManager::SetActiveDevice(void *device)
     for (Device *record : mDevices) {
         if (record->mDevice != device) continue;
         record->SetDeviceNumber(mSettings.mObject);
-        AnyBoolean software{GameAddress<const void>(gzany::kBooleanVTable), 1, {}};
+        gz::AnyBoolean software(1);
         {
-            GZServiceString key(NameAt(kSoftwareRasterizerName));
-            void *info = VirtualCall<void *(__thiscall *)(void *), 16>(device);
-            auto *properties = VirtualCall<cIGZPropertySetString *(__thiscall *)(void *), 22>(info);
+            GZServiceString key(SoftwareRasterizerName());
+            auto *info = static_cast<nGZGraphic4::cIDeviceEnum *>(static_cast<nGZGraphic4::cIDeviceDX *>(device)->GetDeviceEnumConst());
+            cIGZPropertySetString *properties = info->GetProperties();
             properties->GetPropertyValue(&key, &software);
         }
-        GZServiceString key(NameAt(kSoftwareRasterizerName));
+        GZServiceString key(SoftwareRasterizerName());
         mSettings.mObject->SetProperty(&key, &software);
         break;
     }
     std::string list;
     tsconfig::StringMember count;
-    count.mString.Sprintf(GameAddress<const char>(kDecimalFormat), int32_t(mDevices.size()));
+    count.mString.Sprintf(DecimalFormat(), int32_t(mDevices.size()));
     list.append(count.mString.ToChar());
     list.push_back(';');
     for (Device *record : mDevices) {
         list.append(record->mDescription);
         list.push_back(';');
     }
-    AnyString any;
-    any.Construct(list.c_str());
-    {
-        GZServiceString key(NameAt(kActiveDeviceListName));
-        mSettings.mObject->SetProperty(&key, &any);
-    }
-    any.Destruct();
+    gz::AnyString any(list.c_str());
+    GZServiceString key(ActiveDeviceListName());
+    mSettings.mObject->SetProperty(&key, &any);
 }
 
 void cTSConfigurationManager::RestoreActiveDevice(cIGZPropertySetString *saved)
 {
     mActiveDevice = -1;
-    AnySint32 number{GameAddress<const void>(gzany::kSint32VTable), 0};
+    gz::AnySint32 number(0);
     {
-        GZServiceString key(NameAt(kActiveDeviceNumName));
+        GZServiceString key(ActiveDeviceNumName());
         mActiveSoftware = saved->GetPropertyValue(&key, &number);
     }
-    AnyString list{GameAddress<const void>(gzany::kStringVTable), nullptr};
+    gz::AnyString list;
     bool have = false;
     if (mActiveSoftware) {
-        GZServiceString key(NameAt(kActiveDeviceListName));
+        GZServiceString key(ActiveDeviceListName());
         have = saved->GetPropertyValue(&key, &list);
     }
     mActiveSoftware = have;
     if (have) {
-        const std::string text(VirtualCall<const char *(__thiscall *)(void *), 5>(list.mString));
+        const std::string text(list.mString->ToChar());
         int32_t count = 0;
-        if (std::sscanf(text.c_str(), GameAddress<const char>(kDecimalFormat), &count) == 1 && count != 0) {
+        if (std::sscanf(text.c_str(), DecimalFormat(), &count) == 1 && count != 0) {
             int32_t separators = 0;
             for (size_t i = 0; i < text.size(); ++i)
                 if (text[i] == ';') ++separators;
@@ -453,15 +456,14 @@ void cTSConfigurationManager::RestoreActiveDevice(cIGZPropertySetString *saved)
             if (!found) {
                 uint32_t index = devices;
                 auto *helpers = reinterpret_cast<cRZIniStringHelpers *>(&name.mString);
-                const char *delimiter = GameAddress<const char>(kListDelimiter);
+                const char *delimiter = ListDelimiter();
                 tsconfig::RawStringMember numberText;
                 helpers->SplitOff(&numberText.mString, delimiter);
                 ScanTokenInto(numberText.mString.ToChar(), &index);
                 tsconfig::RawStringMember cardName;
                 helpers->SplitOff(&cardName.mString, delimiter);
-                using CompareTo = int32_t(__thiscall *)(void *, const void *, uint32_t);
                 auto sameCard = [&](uint32_t i) {
-                    return VirtualCall<CompareTo, 15>(&mDevices[i]->mMachine.mFirst[kNameString], &cardName.mString, 1u) == 0;
+                    return mDevices[i]->mMachine.mFirst[tsconfig::kCardName].CompareTo(cardName.mString, true) == 0;
                 };
                 if (index < uint32_t(mDevices.size()) && sameCard(index)) {
                     mActiveDevice = int32_t(index);
@@ -479,7 +481,6 @@ void cTSConfigurationManager::RestoreActiveDevice(cIGZPropertySetString *saved)
             }
         }
     }
-    if (list.mString) list.mString->Release();
 }
 
 void cTSConfigurationManager::SetCurrentDevice(int32_t index) { mCurrentDevice = index; }
@@ -493,9 +494,9 @@ void cTSConfigurationManager::SetOptionValue(const char *name, uint32_t index)
         if (o.mName != name || index >= o.mValues.size()) continue;
         o.mCurrent = index;
         OptionKey(key, o.mName.c_str());
-        AnyUint32 setting{GameAddress<const void>(gzany::kUint32VTable), index};
+        gz::AnyUint32 setting(index);
         mSettings.mObject->SetProperty(&key, &setting);
-        AnyUint32 variable{GameAddress<const void>(gzany::kUint32VTable), index};
+        gz::AnyUint32 variable(index);
         mDevices[mCurrentDevice]->mVariables.SetProperty(&key, &variable);
         o.mValues[index].ApplyTo(&mOverrides);
         o.mValues[index].ApplyTo(mSettings.mObject);
@@ -546,11 +547,11 @@ void cTSConfigurationManager::SetListener(cIGZUnknown *listener)
     if (old) old->Release();
 }
 
-void cTSConfigurationManager::NotifyListener(const char *name, uint32_t value)
+void cTSConfigurationManager::NotifyListener(const char *name, const cIGZAny *value)
 {
     if (!mListener.mObject) return;
     GZServiceString key(name);
-    VirtualCall<void(__thiscall *)(void *, GZServiceString *, uint32_t), 9>(mListener.mObject, &key, value);
+    static_cast<cITSConfigurationListener *>(mListener.mObject)->OnOptionChanged(&key, value);
 }
 
 // ---- the RVA hook's adapter ----

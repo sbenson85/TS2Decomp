@@ -116,7 +116,7 @@ public:
     // 0xaaef20 at its RVA (thiscall with a hidden out, ret 4; `this` unused): the game's Write 0xaaefc0 calls it directly.
     static cPersistTypeInfo *__fastcall GetTypeInfoAt(void *face, void *, cPersistTypeInfo *out);
     void Write(ifaces::cIGZPersistWriter *writer) override; // 0xaaefc0
-    uint32_t GetOwnerInfo() override;                       // shared 0xa72c90: the cSGResource part's
+    void *GetOwnerInfo() override;                       // shared 0xa72c90: the cSGResource part's
 
     // ---- cISGResource (the virtual base) ----
     const void *GetRecord18() override; // 0xaae0d0: "_txmt"
@@ -154,6 +154,6 @@ public:
 
 // 0xae88d0 (__cdecl (cell, name)): name nonzero opens the cell case-sensitively (flag 1), else the cell's value becomes
 // 0xffffffff; returns the cell. The flag-0 twin is OpenNameCell (0xae87d0, sg/cMaterialAttributes.h).
-ServiceCell *OpenNameCellCaseSensitive(ServiceCell *cell, uint32_t name);
+ServiceCell *OpenNameCellCaseSensitive(ServiceCell *cell, const char *name);
 
 } // namespace nGZSceneGraph

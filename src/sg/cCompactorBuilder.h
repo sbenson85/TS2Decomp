@@ -30,7 +30,7 @@ public:
 // cIGeometryBuilder slots cICompactorBuilder reaches through the shared virtual base.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cCompactorBuilder final : public cGeometryBuilder, public virtual cICompactorBuilder {
+class cCompactorBuilder : public cGeometryBuilder, public virtual cICompactorBuilder {
 public:
     static constexpr uint32_t kClassId = 0xdcdda078;
     static constexpr uint32_t kVersion = 1; // the type-info record's version (0xa84480)

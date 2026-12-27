@@ -48,6 +48,8 @@
 #include "sg/cGeometryNode.h"
 #include "sg/cGeometryNodeFormats.h"
 #include "sg/cGeometryNodeIterators.h"
+#include "word_ptr.h"
+#include "sg_geometry_words.h"
 
 #include <algorithm>
 #include <array>
@@ -285,7 +287,7 @@ uint32_t ResourceTypeInfo(Fake &, const uint32_t *a)
     auto *info = reinterpret_cast<cPersistTypeInfo *>(uintptr_t(a[0]));
     ++w.typeName.refs;
     info->mName = reinterpret_cast<cIGZUnknown *>(&w.typeName);
-    info->mWord4 = kContainerClass;
+    info->mTypeId = kContainerClass;
     info->mVersion = 1;
     return a[0];
 }
@@ -423,15 +425,15 @@ void __fastcall StandBuild(cGeometryNode *self, void *, void *container)
     if (self->mElements.size() < 3) {
         static const char *const kNames[] = {"elem0", "elem1", "elem2"};
         cGeometryNodeElement &e = self->mElements.emplace_back();
-        e.mWords[0] = 0xe000 + k;
+        ElementWords(e)[0] = 0xe000 + k;
         e.mName.mCell.mValue = Cell(kNames[k % 3]);
         for (unsigned i = 2; i < 6; ++i) Counted(e.mRefs[i], w.objects[(i + k) % 4]);
         e.mPrepared = 1;
     }
-    Counted(self->mRefB8, w.objects[k % 4]);
-    Counted(self->mRefBC, w.objects[(k + 1) % 4]);
-    Counted(self->mRefC0, w.objects[(k + 2) % 4]);
-    Counted(self->mRefC4, w.objects[(k + 3) % 4]);
+    Counted(self->mIndexArray, w.objects[k % 4]);
+    Counted(self->mVertexArray, w.objects[(k + 1) % 4]);
+    Counted(self->mSecondStreamArray, w.objects[(k + 2) % 4]);
+    Counted(self->mDeviceSecondStreamArray, w.objects[(k + 3) % 4]);
     cGeometryNodeCell subset;
     subset.mCell.mValue = Cell(k % 2 ? "sub1" : "sub0");
     self->mSubsets.emplace(std::move(subset), k);
@@ -442,7 +444,7 @@ void __fastcall StandBuild(cGeometryNode *self, void *, void *container)
     }
     self->mNamesA.emplace_back().mCell.mValue = Cell("nameA");
     if (k % 2) self->mNamesB.emplace_back().mCell.mValue = Cell("nameB");
-    self->mRenderInfo[0] = 0x100 + k;
+    InfoWords(self->mRenderInfo)[0] = 0x100 + k;
     self->mDeviceReady = 1;
     self->mResourcesReady = 1;
 }
@@ -517,7 +519,7 @@ void NoteNode(const char *label, cIGeometryNode *n)
     for (const auto &s : g->mSubsets) c.words.insert(c.words.end(), {s.first.mCell.mValue, s.second});
     c.words.push_back(0xeeee);
     for (const cGeometryNodeElement &e : g->mElements) {
-        c.words.insert(c.words.end(), {e.mWords[0], e.mPrepared, e.mName.mCell.mValue});
+        c.words.insert(c.words.end(), {ElementWords(e)[0], e.mPrepared, e.mName.mCell.mValue});
         for (const auto &r : e.mRefs) c.words.push_back(Ptr(r.mPtr));
     }
     c.words.push_back(0xeeee);
@@ -526,8 +528,8 @@ void NoteNode(const char *label, cIGeometryNode *n)
     for (const auto &p : g->mParts) c.words.push_back(Ptr(p.mPtr));
     for (const auto &a : g->mNamesA) c.words.push_back(a.mCell.mValue);
     for (const auto &b : g->mNamesB) c.words.push_back(b.mCell.mValue);
-    c.words.insert(c.words.end(), {uint32_t(g->mRecords.size()), uint32_t(g->mRecords24.size()),
-                                   uint32_t(g->mRecordsF4.size()), uint32_t(g->mRecords100.size())});
+    c.words.insert(c.words.end(), {uint32_t(g->mRecords.size()), uint32_t(g->mBoundingBoxes.size()),
+                                   uint32_t(g->mTransforms.size()), uint32_t(g->mInverseTransforms.size())});
     EmitChunks("contents", c.words);
 }
 
@@ -734,13 +736,13 @@ void Operate(difftest::Context &ctx, int step, std::mt19937 &rng)
     case 12: { // the element and name getters
         const uint32_t elements = uint32_t(g->mElements.size());
         for (uint32_t i = 0; i < elements; ++i) {
-            sgfx::NoteText("element name", reinterpret_cast<const char *>(uintptr_t(n->GetElementName(i))));
+            sgfx::NoteText("element name", n->GetElementName(i));
             drawfx::Note("element handle", n->GetElementNameHandle(i));
         }
         for (uint32_t i = 0; i < g->mNamesA.size(); ++i)
-            sgfx::NoteText("name A", reinterpret_cast<const char *>(uintptr_t(n->GetNameA(i))));
+            sgfx::NoteText("name A", n->GetNameA(i));
         for (uint32_t i = 0; i < g->mNamesB.size(); ++i)
-            sgfx::NoteText("name B", reinterpret_cast<const char *>(uintptr_t(n->GetNameB(i))));
+            sgfx::NoteText("name B", n->GetNameB(i));
         drawfx::Note("getters", {Ptr(n->GetBoundsInfo()), Ptr(n->GetRender()), Ptr(n->GetRenderConst())});
         break;
     }
@@ -751,11 +753,11 @@ void Operate(difftest::Context &ctx, int step, std::mt19937 &rng)
         const uint32_t type = k == 0 ? cGeometryNode::kRebuildEvent : k == 1 ? 0x777u : cGeometryNode::kDeviceEvent;
         const uint32_t arg1 = rng() % 4;
         const uint32_t arg3 = rng() % 4;
-        n->OnEvent(type, arg1, data, arg3);
+        n->OnEvent(type, arg1, data, AsPtr(arg3));
         break;
     }
     case 14: { // listeners told and asked
-        nGZEvent::cNullEvent event{GameAddress<void>(nGZEvent::cNullEvent::kVTable)};
+        nGZEvent::cNullEvent event;
         const uint32_t type = rng() % 2 ? cGeometryNode::kBuiltEvent : 0x1234u;
         const bool notify = rng() % 2 != 0;
         const uint32_t arg1 = rng() % 4;
@@ -832,7 +834,7 @@ void Operate(difftest::Context &ctx, int step, std::mt19937 &rng)
         const uint32_t events[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[2], 0x5678};
         const uint32_t event = events[rng() % 3];
         const nGZEvent::cEventAttribute a = n->GetEventAttribute(event);
-        drawfx::Note("event attribute", {a.mId, a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         if (event == 0x5678)
             drawfx::Note("missing name", P(a.mName));
         else
@@ -1175,32 +1177,32 @@ void NoteBuilt(const char *label, cIGeometryNode *n)
     for (const auto &s : g->mSubsets) add({s.first.mCell.mValue, s.second});
     add({0xeeee});
     for (const cGeometryNodeElement &e : g->mElements) {
-        for (int i = 0; i < 13; ++i) c.words.push_back(i == 5 ? uint32_t(e.mWords[5] != 0) : i == 3 ? Ptr(e.mWords[3]) : e.mWords[i]);
-        add({e.mPrepared, e.mName.mCell.mValue, e.mWord3c, e.mWord4c, e.mWord50});
+        for (int i = 0; i < 13; ++i) c.words.push_back(i == 5 ? uint32_t(ElementWords(e)[5] != 0) : i == 3 ? Ptr(ElementWords(e)[3]) : ElementWords(e)[i]);
+        add({e.mPrepared, e.mName.mCell.mValue, e.mGroup, e.mPrimitiveType, e.mFirstIndex});
         c.words.insert(c.words.end(), e.mIndices.begin(), e.mIndices.end());
         add({0xdddd});
         for (const auto &r : e.mRefs) c.words.push_back(Ptr(r.mPtr));
-        add({e.mTail[0], e.mWord3c == 0xffffffff ? 0u : e.mTail[1], e.mTail[2], e.mTail[3]});
+        add({e.mBaseVertex, e.mGroup == 0xffffffff ? 0u : e.mStateBlockBaseVertex, e.mStride0, e.mStride1});
     }
     add({0xeeee});
-    for (const auto &r : g->mRecords) add({Ptr(r.mRef.mPtr), r.mWords[0], r.mWords[1], r.mWords[2]});
+    for (const auto &r : g->mRecords) add({Ptr(r.mRef.mPtr), r.mVertexCount, r.mBaseVertex, r.mStream1Start});
     add({0xeeee});
-    for (const auto &r : g->mRecords24) c.words.insert(c.words.end(), r.mWords, r.mWords + 6);
+    for (const auto &r : g->mBoundingBoxes) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
-    for (const auto &r : g->mRecordsF4) c.words.insert(c.words.end(), r.mWords, r.mWords + 7);
+    for (const auto &r : g->mTransforms) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
-    for (const auto &r : g->mRecords100) c.words.insert(c.words.end(), r.mWords, r.mWords + 7);
+    for (const auto &r : g->mInverseTransforms) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
     for (const auto &a : g->mNamesA) c.words.push_back(a.mCell.mValue);
     add({0xeeee});
     for (const auto &b : g->mNamesB) c.words.push_back(b.mCell.mValue);
     add({0xeeee});
     for (const auto &b : g->mBounds) c.words.push_back(Ptr(b.mPtr));
-    add({Ptr(g->mRefB8.mPtr), Ptr(g->mRefBC.mPtr), Ptr(g->mRefC0.mPtr), Ptr(g->mRefC4.mPtr)});
-    add({g->mBoundsInfo, g->mBoundsCount, uint32_t(g->mWord94 != 0), uint32_t(g->mBoundsData != 0)});
-    add({g->mRenderInfo[0], g->mRenderInfo[1], g->mRenderInfo[2], uint32_t(g->mRenderInfo[3] != 0),
-         uint32_t(g->mRenderInfo[4] != 0)});
-    c.words.insert(c.words.end(), g->mRenderInfo + 5, g->mRenderInfo + 11);
+    add({Ptr(g->mIndexArray.mPtr), Ptr(g->mVertexArray.mPtr), Ptr(g->mSecondStreamArray.mPtr), Ptr(g->mDeviceSecondStreamArray.mPtr)});
+    add({g->mBoundsInfo, g->mBoundsCount, uint32_t(g->mBoundsRecords != nullptr), uint32_t(g->mBoundsData != nullptr)});
+    add({InfoWords(g->mRenderInfo)[0], InfoWords(g->mRenderInfo)[1], InfoWords(g->mRenderInfo)[2], uint32_t(InfoWords(g->mRenderInfo)[3] != 0),
+         uint32_t(InfoWords(g->mRenderInfo)[4] != 0)});
+    c.words.insert(c.words.end(), InfoWords(g->mRenderInfo) + 5, InfoWords(g->mRenderInfo) + 11);
     EmitChunks(label, c.words);
 }
 
@@ -1379,22 +1381,27 @@ void NoteIterator(const char *label, cIGZUnknown *it, unsigned words)
     drawfx::gLog.push_back(std::move(c));
 }
 
-void WalkRange(const cGeometrySubsetRange &r, bool names)
+template <class T> void WalkRange(const cGeometrySubsetRange &r)
 {
-    auto *begin = reinterpret_cast<cIGeometrySubsetIterator *>(r.mBegin);
-    auto *end = reinterpret_cast<cIGeometrySubsetIterator *>(r.mEnd);
+    constexpr bool names = std::is_same_v<T, const char *>;
+    auto *begin = reinterpret_cast<cIGeometryForwardIterator<T> *>(r.mBegin);
+    auto *end = reinterpret_cast<cIGeometryForwardIterator<T> *>(r.mEnd);
     if (!begin || !end) return;
-    cIGeometrySubsetIterator *it = begin->Clone();
+    cIGeometryForwardIterator<T> *it = begin->Clone();
     NoteIterator("clone", it, names ? 4 : 3);
     if (!it) return;
     drawfx::Note("clone addref", it->AddRef());
     drawfx::Note("begin is end", begin->IsEqual(end));
     for (int k = 0; k < 12 && !it->IsEqual(end); ++k) {
-        const uint32_t value = it->Get();
+        const T value = it->Get();
         drawfx::Call c;
         c.note = names ? "name" : "part";
-        if (names && value) c.text = std::string(reinterpret_cast<const char *>(value));
-        else c.words.push_back(value);
+        if constexpr (names) {
+            if (value) c.text = value;
+            else c.words.push_back(0);
+        } else {
+            c.words.push_back(value);
+        }
         drawfx::gLog.push_back(std::move(c));
         it->Next();
     }
@@ -1407,7 +1414,8 @@ void NoteRange(const char *label, const cGeometrySubsetRange &r, unsigned words)
     drawfx::Note(label, {Ptr(r.mCursor), Ptr(r.mBegin), Ptr(r.mEnd)});
     NoteIterator("begin", r.mBegin, words);
     NoteIterator("end", r.mEnd, words);
-    WalkRange(r, words == 4);
+    if (words == 4) WalkRange<const char *>(r);
+    else WalkRange<uint32_t>(r);
     for (cIGZUnknown *it : {r.mCursor, r.mBegin, r.mEnd})
         if (it) drawfx::Note("iterator released", it->Release());
 }
@@ -1658,7 +1666,8 @@ DIFF_TEST(SG_GeometryNode_Render, 0xa41ee0)
                 const uint32_t pick = rng() % 4;
                 // (a set low byte other than 1 too: the original tests the whole byte; coordinator mutant)
                 const uint32_t flag = pick == 0 ? 0x100 : pick == 1 ? 0 : pick == 2 ? 1 : 0x82;
-                drawfx::Note("prepare", r->Prepare(index, P(&dw.context), P(&dw.target), flag));
+                drawfx::Note("prepare", r->Prepare(index, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(&dw.context),
+                                           reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(&dw.target), flag));
             } else {
                 const uint32_t index = uint32_t(rng() % g->mElements.size());
                 const uint8_t hardware = uint8_t(rng() % 2);

@@ -34,6 +34,13 @@ struct FrameMath : AffineTransform3 {
     // 0x19c0e0 (__thiscall, ret 4; returns out; src/compgeom/Matrix4.h): the frame as a 4x4 (sixteen floats: the 3x3
     // matrix, the offset in the last column, a last row of 0 0 0 1).
     float *ToMatrix4(float *out) const;
+    // 0x19ce20 (__thiscall, ret 4; returns out; lane 261126ad): the matrix with the frame's per-axis scales
+    // (ConvexFrame::AxisScales) taken out of its columns, nine floats: without bit 2 a copy; with it, element (i, j) is
+    // (1 / scale j) * m(i, j), the reciprocal the first operand.
+    float *UnscaledMatrix(float *out) const;
+    // 0x19bdc0 (__thiscall, ret 4; returns this; lane 261126ad): this frame set from a row-major 4x4: flags 0x1f (a general
+    // matrix with an offset), the offset its last column, the matrix its upper-left 3x3; the last row is not read.
+    FrameMath *FromMatrix4(const float *m4);
 };
 static_assert(sizeof(FrameMath) == sizeof(AffineTransform3));
 

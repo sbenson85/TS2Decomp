@@ -14,6 +14,7 @@
 //            the swept slot, the adapter called (an adapter that dispatched virtually lands on the trap: in game it would be
 //            its own hook, an endless loop); its other slots stay the game's.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
@@ -259,8 +260,11 @@ void *__fastcall TableEntry(Fake *, void *, uint32_t index)
 template <int S> uint32_t __fastcall EntryGet(Fake *self, void *) { Note(0xE700 + S, self->code); return gW.entries[IndexOf(self, gEntries)].values[S]; }
 float __fastcall EntryAttenuation(Fake *self, void *, uint32_t alternate)
 {
-    Note(0xE754, self->code, alternate);
-    return gW.entries[IndexOf(self, gEntries)].attenuation[alternate & 1];
+    // Narrowing (docs/verification.md, lane 261214u): ::cITSTreeTableEntry::GetAttenuationValue(bool) (called by
+    // cTSInteraction::SetUpBetween 0x4510e0 and SetUp 0x4512c0) takes bool; nonzero low byte normalizes to 1.
+    const uint32_t flag = (alternate & 0xffu) != 0 ? 1u : 0u;
+    Note(0xE754, self->code, flag);
+    return gW.entries[IndexOf(self, gEntries)].attenuation[flag];
 }
 void *__fastcall EntryName(Fake *self, void *) { Note(0xE75A, self->code); return &gNames[gW.entries[IndexOf(self, gEntries)].values[90] % kNames]; }
 
@@ -580,8 +584,8 @@ void Seed(X *x, std::mt19937 &r)
     x->mAllowSubQueue = uint16_t(r());
     x->mTypeSubQueue = uint16_t(r());
     x->mUIDisplayType = int16_t(r());
-    x->mWord32 = int16_t(r());
-    x->mWord34 = int16_t(r());
+    x->mIconMask = int16_t(r());
+    x->mMenuOrder = int16_t(r());
     const uint32_t params[] = {0, 0xffffffffu, 1, r()};
     x->mParameterA = params[r() % 4];
     x->mParameterB = params[r() % 4];
@@ -609,10 +613,10 @@ void Capture(Blob &out, int route, const X *x)
     out.insert(out.end(), {x->mRefCount, x->mSourceKind, uint16_t(x->mActorId), uint16_t(x->mStackObjectId), uint16_t(x->mGroupObjectId),
         uint16_t(x->mExtraObjectId), uint32_t(x->mInteractionIndex), uint16_t(x->mArguments[0]), uint16_t(x->mArguments[1]),
         uint16_t(x->mArguments[2]), uint16_t(x->mArguments[3]), x->mPriority, uint16_t(x->mActionTreeId), Bits(x->mAttenuation),
-        x->mAllowSubQueue, x->mTypeSubQueue, uint16_t(x->mUIDisplayType), uint16_t(x->mWord32), uint16_t(x->mWord34), x->mParameterA,
+        x->mAllowSubQueue, x->mTypeSubQueue, uint16_t(x->mUIDisplayType), uint16_t(x->mIconMask), uint16_t(x->mMenuOrder), x->mParameterA,
         x->mParameterB, x->mLinkId, x->mLinkNext, x->mSerial, x->mFlags});
     const cRZString &name = x->mName.mString;
-    out.push_back(*reinterpret_cast<const uint32_t *>(&name) == P(GameAddress<void>(cRZString::kVTable)) ? 0x5A : 0x5B);
+    out.push_back(vtpair::IsTable(vtpair::WordAt(&name), cRZString::kVTable) ? 0x5A : 0x5B);
     out.push_back(name.mRefCount);
     out.push_back(uint32_t(name.mString.size()));
     out.push_back(uint32_t(name.mString.capacity()));
@@ -624,7 +628,7 @@ void CaptureWorld(Blob &out)
 {
     for (const PersonValues &p : gW.persons) out.push_back(p.refs);
     for (const InterValues &v : gW.inters) out.push_back(v.values[69]);
-    out.push_back(*GameAddress<uint32_t>(X::kSerialCounter));
+    out.push_back(static_cast<uint32_t>(ts2_rva_10da95c));
 }
 
 // ---- running a case on both routes ----
@@ -688,7 +692,7 @@ Blob RunRoute(difftest::Context &ctx, int route, uint32_t seed, Case call, uint3
     gSelf = x;
     gOther = nullptr;
     gLog.clear();
-    *GameAddress<uint32_t>(X::kSerialCounter) = gW.counter;
+    ts2_rva_10da95c = static_cast<int32_t>(gW.counter);
     std::mt19937 r(caseSeed);
     Ctx c{ctx, route, x, r, false};
     const uint32_t result = call(c);
@@ -711,11 +715,11 @@ Blob RunRoute(difftest::Context &ctx, int route, uint32_t seed, Case call, uint3
 // The environment every test runs in: the fakes, the cached singleton and the framework getter stood in for (the image's
 // and ours), the language service cache and the serial counter saved and restored.
 struct Env {
-    shape::StandIn singleton{0x20ddfb, &GetCachedSingleton, &StandSingleton};
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn singleton{0x20ddfb, &TSGlobals, &StandSingleton};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     void **languageCache = GameAddress<void *>(kLanguageCache);
     void *savedLanguage = *languageCache;
-    uint32_t savedCounter = *GameAddress<uint32_t>(X::kSerialCounter);
+    int32_t savedCounter = ts2_rva_10da95c;
     explicit Env(difftest::Context &ctx)
     {
         SetupFakes();
@@ -728,7 +732,7 @@ struct Env {
     ~Env()
     {
         *languageCache = savedLanguage;
-        *GameAddress<uint32_t>(X::kSerialCounter) = savedCounter;
+        ts2_rva_10da95c = savedCounter;
     }
 };
 
@@ -748,9 +752,8 @@ void Sweep(difftest::Context &ctx, const char *name, unsigned slot, Case call, u
             ctx.Fail("%s (slot %u) seed %u: the adapter dispatched through the vtable", name, slot, seed);
             return;
         }
-        if (original != ours) {
-            size_t at = 0;
-            while (at < original.size() && at < ours.size() && original[at] == ours[at]) ++at;
+        if (!vtpair::SameWords(original, ours)) {
+            size_t at = vtpair::FirstDiff(original, ours);
             ctx.Fail("%s (slot %u, 0x%x) seed %u route %d: differs at word %zu (%zu / %zu words): %08x / %08x", name, slot, kSlotRva[slot],
                 seed, route, at, original.size(), ours.size(), at < original.size() ? original[at] : 0, at < ours.size() ? ours[at] : 0);
             return;
@@ -820,7 +823,7 @@ DIFF_TEST(Interaction_Slots, 0x451560)
     Sweep(ctx, "AssignSerial", 28, [](Ctx &c) -> uint32_t { return Call<void>(c, 28); }, 20);
     Sweep(ctx, "SetGroupObject", 65, [](Ctx &c) -> uint32_t { return Call<void>(c, 65, AnyObject(c.r)); }, 30);
     Sweep(ctx, "SetExtraObject", 80, [](Ctx &c) -> uint32_t { return Call<void>(c, 80, AnyObject(c.r)); }, 30);
-    Sweep(ctx, "AssignLinkId", 66, [](Ctx &c) -> uint32_t { return Call<void>(c, 66); }, 10);
+    Sweep(ctx, "AssignLinkId", 66, [](Ctx &c) -> uint32_t { return Call<uint16_t>(c, 66); }, 10);
     Sweep(ctx, "SetParameters", 72, [](Ctx &c) -> uint32_t { return Call<void>(c, 72, uint32_t(c.r()), uint32_t(c.r())); }, 10);
     Sweep(ctx, "GetParameters", 73, [](Ctx &c) -> uint32_t {
         uint32_t a = 0x11111111, b = 0x22222222;

@@ -16,6 +16,6 @@ void cTSLightEffect::Attach(cIGZUnknown *owner) { AttachNode(owner, kNodeClass, 
 
 void cTSLightEffect::Detach() { mNode.Reset(); }
 
-bool cTSLightEffect::HandleEvent(uint32_t kind, void *, void *) { return kind == 3 || kind == 4; }
+bool cTSLightEffect::HandleEvent(uint32_t kind, const void *, uint32_t) { return kind == 3 || kind == 4; }
 
 void cTSLightEffect::SetFlagged(bool value) { mNode->SetFlag(10, value); }

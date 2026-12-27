@@ -143,6 +143,78 @@ class Files(unittest.TestCase):
         self.assertIn("rests on no hook", out)
         self.assertEqual(json.loads(got[0])["notes"], NOTE)
 
+    def external(self):
+        other = self.path.with_name("Other.jsonl")
+        rows = [entry("0x2000", "Hooks.Retired=1"), entry("0x2010", "Hooks.H_1030=1"),
+                entry("0x2020", "Hooks.New=1"), entry("0x2030", "Startup.OwnStart=1,2"),
+                entry("0x2040", "Hooks.Retired=1", in_effect="hook")]
+        other.write_bytes("\r\n".join(map(json.dumps, rows)).encode())
+        return other
+
+    def sync(self, *args):
+        with mock.patch.object(TR.callers, "Image"), mock.patch.object(TR.callers, "Db") as database, \
+                mock.patch.object(TR.callers, "Checker") as checker:
+            database.return_value.binary_note = None
+            checker.return_value.trap_hooks.side_effect = lambda rva: {
+                0x1010: ["H_1030"], 0x1050: [], 0x2000: ["New"], 0x2010: ["New"], 0x2020: ["New"]}[rva]
+            return self.run_main("--sync", *args)
+
+    def test_external_warning_does_not_write(self):
+        other = self.external()
+        before = other.read_bytes()
+        out = self.sync("--group", "G.jsonl")
+        self.assertIn("WARNING: 2 stale trap(s) outside --group: Other=2", out)
+        self.assertIn("--follow-deps or without --group", out)
+        self.assertTrue(out.rstrip().endswith("1 trap(s) changed across 1 group(s): G=1"))
+        self.assertEqual(other.read_bytes(), before)
+
+    def test_external_no_hook_summary_even_when_nothing_can_be_synced(self):
+        other = self.path.with_name("Other.jsonl")
+        other.write_text(self.lines[3])
+        for extra in [(), ("--follow-deps",)]:
+            out = self.sync("--group", "G", "--rva", "1050", *extra)
+            self.assertIn("1 no-hook trap(s) outside --group: Other=1", out)
+            self.assertIn("0 trap(s) changed across 0 group(s)", out)
+            self.assertEqual(other.read_text(), self.lines[3])
+
+    def test_follow_dry_run_regeneration_and_idempotence(self):
+        other = self.external()
+        before = self.path.read_bytes(), other.read_bytes()
+        args = ("--group", "G", "--follow-deps", "--write-traps")
+        with mock.patch.object(TR.callers, "trap_rows") as rows, \
+                mock.patch.object(TR.callers, "trap_table_text", return_value="table"):
+            self.assertIn("3 trap(s) would change across 2 group(s): G=1, Other=2", self.sync(*args, "--dry-run"))
+            rows.assert_not_called()
+            self.assertEqual(before, (self.path.read_bytes(), other.read_bytes()))
+            self.assertIn("3 trap(s) changed across 2 group(s): G=1, Other=2", self.sync(*args))
+            self.assertEqual((self.root / TR.callers.TRAP_TABLE).read_text(), "table")
+            self.assertEqual(other.read_bytes(), before[1].replace(b"Hooks.Retired", b"Hooks.New", 1)
+                             .replace(b"Hooks.H_1030", b"Hooks.New"))
+            self.assertIn("0 trap(s) changed across 0 group(s)", self.sync(*args))
+            rows.assert_called_once()
+
+    def test_external_filters_and_global_sync(self):
+        other = self.external()
+        out = self.sync("--group", "G", "--follow-deps", "--where", "Retired", "--rva", "2000")
+        self.assertIn("1 trap(s) changed across 1 group(s): Other=1", out)
+        self.assertIn("Hooks.H_1030", other.read_text())
+        self.assertIn("2 trap(s) changed across 2 group(s): G=1, Other=1", self.sync())
+
+    def test_check_writes_nothing_and_tells_by_its_exit_code(self):
+        img, db = TC.make_image(), TC.make_db(hooked={0x1030})
+        before = self.path.read_bytes()
+
+        def check(*args):
+            with mock.patch.object(TR.callers, "Image", lambda: img), \
+                    mock.patch.object(TR.callers, "Db", lambda binary=None: db), \
+                    mock.patch.object(TR.tsdb, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()):
+                return TR.main(["--sync", "--group", "G", *args])
+        self.assertEqual(check("--check"), 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(check(), 0)
+        self.assertNotEqual(self.path.read_bytes(), before)
+        self.assertEqual(check("--check"), 0)
+
     def test_sync_uses_the_checks_db_and_refuses_a_stale_build(self):
         # The hooks depend on which vtables our build holds, so --sync builds the Db status.py --check does (the binary
         # scan, not binary=False: lane LP found the two disagreeing) and stops when that scan is missing or stale.

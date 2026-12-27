@@ -1,192 +1,82 @@
+#include <new>
+#include "rz/ServiceGetters.h"
+#include <string>
+
 #include "ui/cGZWinBtn.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "gz/cGZWin.h"
+#include "gz/cGZClipboardManagerClipboard.h"
+#include "gz/cGZDrawContext.h"
+#include "gz/cGZMessageServer.h"
+#include "gz/cGZSndSys.h"
+#include "gz/cGZWinCtrlMgr.h"
+#include "gz/cGZWinMgrW32.h"
 #include "misc/UtilitiesC.h"
 #include "rz/MiscHelpersB.h"
-#include "rz/QueryInterfaces.h"
-#include "rz/cRZCallbackTimer.h"
 #include "ui/GZWinHelpers.h"
 
-#include <string>
-#include "gz/cGZClipboardManagerClipboard.h"
+// cGZWinBtn (src/ui/cGZWinBtn.h). A body that calls another slot on its own object calls it virtually, as the
+// original does, so a subclass's override (cTSWinBtn, cTSWinTextLabel) runs; a call to cGZWin's own body is qualified.
 
-// cGZWinBtn (src/ui/cGZWinBtn.h). Calls the original makes through a vtable go through the object's own vtables
-// (VirtualCall), so subclasses (cTSWinBtn, cTSWinTextLabel) and the tests' recording vtables see them.
+#pragma comment(linker, "/alternatename:_ts2_cGZWinBtn_vftable=??_7cGZWinBtn@@6BcIGZWinBtn@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZWinBtn_cGZWin_vftable=??_7cGZWinBtn@@6BcGZWin@@@")
+#pragma comment(linker, "/alternatename:_cGZWinBtn_Constructor=??0cGZWinBtn@@QAE@XZ")
 
 namespace {
 
-using Fn0 = uint32_t(__thiscall *)(void *);
-using Fn1 = uint32_t(__thiscall *)(void *, uint32_t);
-using Fn2 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using Fn3 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using Fn4 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
-using Fn5 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using Fn7 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using Fn9 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                   uint32_t, uint32_t);
-using Bool0 = bool(__thiscall *)(void *);
-using Bool1 = bool(__thiscall *)(void *, uint32_t);
-using Bool2 = bool(__thiscall *)(void *, uint32_t, uint32_t);
-using Bool3 = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using Bool5 = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using Bool7 = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-
-// cIGZWin slots used here (the cGZWin face at +4).
-enum WinSlot : int {
-    kWinDoMessage = 3,
-    kWinGetWidth = 49,
-    kWinGetHeight = 50,
-    kWinSetSize = 62,
-    kWinClientToScreen = 75, // (int *x, int *y): adds the window's screen position
-    kWinIsFlagSet = 82,
-    kWinHide = 85,
-    kWinInvalidate = 105,
-    kWinHitTest = 134,
-    kWinGetBackgroundColor = 141,
-    kWinColorFromRGB = 143,
-    kWinColorToRGB = 144,
-    kWinSendToTarget = 166,  // (target, kind, a, b, c)
-    kWinNotify = 168,        // (target, kind, message, id, value)
-};
-
-// cIGZWinBtn slots called on the object itself.
-enum BtnSlot : int {
-    kBtnAsWin = 3,
-    kBtnSetStyle = 5,
-    kBtnSetImage = 12,
-    kBtnSetFont = 19,
-    kBtnSetColor = 23,
-    kBtnSetMargins = 29,
-    kBtnSizeToFit = 33,
-    kBtnGetSizeLimits = 34,
-    kBtnClearTooltip = 37,
-    kBtnSetSound = 45,
-    kBtnGetID = 48,
-    kBtnSetCaption = 49,
-    kBtnGetCaption = 50,
-    kBtnNotifyToggled = 51,
-    kBtnNotifyClicked = 52,
-};
-
-// cRZCallbackTimer (vtable 0xe61bb8) slots.
-enum TimerSlot : int {
-    kTimerStart = 5,       // (interval, object)
-    kTimerStop = 7,
-    kTimerIsRunning = 8,
-    kTimerSetCallback = 9, // (fn, data)
-};
-
+// Commands posted to the focus fallback window (WindowMessage::kCommand, the button's id, the new value).
 constexpr uint32_t kNotifyToggled = 0x287259f6;
 constexpr uint32_t kNotifyClicked = 0x287259f0;
 constexpr uint32_t kNotifyOn = 0x287259f7;
 constexpr uint32_t kNotifyPressed = 0x287259f8;
 constexpr uint32_t kNotifyMouseOver = 0x287259f9;
+
 constexpr uint32_t kDefaultFont = 0x68963c4c;
 constexpr uint32_t kFallbackFont = 0x68963c54;
 constexpr uint32_t kDefaultCheckImage = 0xe8963ef1;
-constexpr uint32_t kShowTooltipMessage = 0x22c010d0;
-constexpr uint32_t kHideTooltipMessage = 0x22c010d8;
+constexpr uint32_t kShowTooltipMessage = 0x22c010d0; // to the message server; the request's address in mData1
+constexpr uint32_t kHideTooltipMessage = 0x22c010d8; // the tooltip's id in mData1
+constexpr uint32_t kSoundEventType = 1;
+constexpr uint32_t kSoundEventIid = 0x5b523ba4;      // cIGZSndEventStd
+constexpr uint32_t kKeyReturn = 0x0d;                // key codes (Win32 virtual keys)
+constexpr uint32_t kKeySpace = 0x20;
+constexpr uint32_t kWhite = 0xffffffff;              // the mouse-over frame
 constexpr int32_t kNoLimit = 0x7fffffff;
 
-uint32_t U(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+// The control manager service (GetCachedServiceObjectB queries it): the UI's fonts, images and sound aliases.
+cIGZWinCtrlMgr *ControlManager() { return static_cast<cIGZWinCtrlMgr *>(GetCachedServiceObjectB()); }
 
-template <typename T> T &At(void *base, uint32_t offset)
+// The manager's tables hold their objects as cIGZUnknown.
+cIGZFont *FindFont(cIGZWinCtrlMgr *manager, uint32_t id) { return static_cast<cIGZFont *>(manager->GetFont(id)); }
+cIGZLegacyImage *FindImage(cIGZWinCtrlMgr *manager, uint32_t id)
 {
-    return *reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
+    return static_cast<cIGZLegacyImage *>(manager->GetImage(id));
 }
 
-cGZWin *AsGZWin(void *win) { return static_cast<cGZWin *>(win); }
+const cGZRect *AsRect(const int32_t *rect) { return reinterpret_cast<const cGZRect *>(rect); }
 
-// The cGZWin face's notification target (+0x5c of the face) and draw rect (+0x34 of the face).
-uint32_t Target(cGZWinBtn *self) { return At<uint32_t>(self, 0x60); }
-int32_t *DrawRect(cGZWinBtn *self) { return &At<int32_t>(self, 0x38); }
-
-// The message the tooltip functions send to the window manager's tooltip window (0x9c5ab4's object, slot 3).
-struct TooltipMessage {
-    uint32_t id;
-    uint32_t data;
-    uint32_t zero1;
-    uint32_t zero2;
-};
-
-// The tooltip request ShowTooltip builds (0x741869 initialises it; 0x2c bytes).
-struct TooltipRequest {
-    uint32_t version;   // +0x00 1
-    uint32_t flags;     // +0x04
-    void *text;         // +0x08 the tooltip string (a cIGZString)
-    int32_t area[4];    // +0x0c anchor rect (screen)
-    uint32_t color[3];  // +0x1c
-    uint32_t id;        // +0x28 written by the receiver
-};
-static_assert(sizeof(TooltipRequest) == 0x2c);
+// The sound system (the sound probe's object).
+cIGZSndSys *SoundSystem() { return static_cast<cIGZSndSys *>(GetCachedSoundProbe()); }
 
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------
 // Construction and destruction
 
-cGZWinBtn *cGZWinBtn::Construct()
+cGZWinBtn::cGZWinBtn()
 {
-    mVTable = GameAddress(kInterfaceVTable);
-    OriginalFunction<void *(__thiscall *)(void *), 0x92ff2a>()(Win()); // cGZWin constructor
-    mVTable = GameAddress(kVTable);
-    At<const void *>(Win(), 0) = GameAddress(kWinVTable);
-    mStyle = 0;
-    mName.Construct();
-    At<uint32_t>(this, 0x120) = 0; // mTextX, mTextY
-    At<uint32_t>(this, 0x124) = 0; // mTextWidth, mTextHeight
-    mAlignment = 0;
-    At<uint32_t>(this, 0x12e) = 0; // the four margins
-    mFont.mObject = nullptr;
-    mFontID = 0;
-    mType = 0;
-    mImageMode = 0;
-    mImageRect[0] = 0;
-    mImageRect[1] = 0;
-    mImageRect[2] = 0;
-    mImageRect[3] = 0;
-    mImageX = 0;
-    mImageOffsetX = 0;
-    mImageOffsetY = 0;
-    mImage.mObject = nullptr;
-    mTooltip.Construct();
-    mTooltipID = 0;
-    mTooltipFlags = 0;
-    At<uint32_t>(this, 0x1b0) = 0; // mTooltipX, mTooltipY
-    mFlashCount = 0;
-    reinterpret_cast<cRZCallbackTimer *>(mTimer)->Construct();
-    mStyle |= 0x6a0;
-    reinterpret_cast<cGZWinBtnWin *>(Win())->SetFlag(0x800, 0);
-    AsGZWin(Win())->SetF4Ok(0xffc0c0c0);
+    mButtonStyle |= kStyleSizeToFit | kStyleShiftPressed | kStyleTooltipFlag1 | kStyleTooltipFlag2; // 0x6a0
+    cGZWinBtn::SetFlag(0x800, 0);
+    cGZWin::SetBackgroundColorValue(0xffc0c0c0);
     for (int32_t &color : mColor) color = kUnsetColor;
     for (uint32_t &sound : mSound) sound = 0;
     mTooltipColor[0] = 0;
     mTooltipColor[2] = 0;
     mTooltipColor[1] = 0xffffe0;
-    return this;
 }
 
-void cGZWinBtn::Destruct()
+cGZWinBtn::~cGZWinBtn() noexcept
 {
-    mVTable = GameAddress(kVTable);
-    At<const void *>(Win(), 0) = GameAddress(kWinVTable);
-    reinterpret_cast<cGZWinBtnWin *>(Win())->Teardown();
-    reinterpret_cast<cRZCallbackTimer *>(mTimer)->Destruct();
-    mTooltip.Destruct();
-    if (mImage.mObject) VirtualCall<Fn0, 2>(mImage.mObject);
-    if (mFont.mObject) VirtualCall<Fn0, 2>(mFont.mObject);
-    mName.Destruct();
-    OriginalFunction<void(__thiscall *)(void *), 0x930094>()(Win()); // cGZWin destructor
-}
-
-cGZWinBtn *cGZWinBtn::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    cGZWinBtn::Teardown();
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -194,22 +84,21 @@ cGZWinBtn *cGZWinBtn::DeletingDestructor(uint32_t flags)
 
 bool cGZWinBtn::QueryInterface(uint32_t riid, void **ppv)
 {
-    if (riid == kIid) {
-        *ppv = this;
-        VirtualCall<Fn0, 1>(this);
+    if (riid == cIGZWinBtn::kIID) {
+        *ppv = static_cast<cIGZWinBtn *>(this);
+        AddRef();
         return true;
     }
-    return qi::GZWinQueryInterface(Win(), nullptr, riid, ppv);
+    return cGZWin::QueryInterface(riid, ppv);
 }
 
-bool cGZWinBtn::IsStyleSet(uint32_t mask) { return Style(mask); }
 bool cGZWinBtn::SetStyle(uint32_t mask, uint32_t on) { return SetStyleBits(mask, on); }
-bool cGZWinBtn::SetOn() { return SetStyleBits(1, 1); }
-bool cGZWinBtn::SetOff() { return SetStyleBits(1, 0); }
-bool cGZWinBtn::IsOn() { return Style(1); }
-bool cGZWinBtn::SetOnState(uint32_t on) { return SetStyleBits(1, on); }
+bool cGZWinBtn::SetOn() { return SetStyleBits(kStyleOn, 1); }
+bool cGZWinBtn::SetOff() { return SetStyleBits(kStyleOn, 0); }
+bool cGZWinBtn::IsOn() { return Style(kStyleOn); }
+bool cGZWinBtn::SetOnState(uint32_t on) { return SetStyleBits(kStyleOn, on); }
 
-bool cGZWinBtn::SetImage(uint32_t type, void *image, const int32_t *rect)
+bool cGZWinBtn::SetImage(uint32_t type, cIGZLegacyImage *image, const int32_t *rect)
 {
     if (type == 0) return false;
     mType = type;
@@ -225,18 +114,18 @@ bool cGZWinBtn::SetImage(uint32_t type, void *image, const int32_t *rect)
         break;
     case 4:
         mImageMode = 2;
-        VirtualCall<Fn2, kBtnSetStyle>(this, 0x80, 0);
+        SetStyle(kStyleShiftPressed, 0);
         states = 8;
         break;
     default:
         return false;
     }
-    if (image != mImage.mObject) mImage.Assign(image);
+    if (image != mImage.Get()) mImage.Assign(image);
     if (rect) {
         mImageRect[0] = rect[0];
         mImageRect[1] = rect[1];
         mImageRect[2] = (rect[2] - rect[0]) / states + rect[0];
-        mImageRect[3] = rect[3] - rect[1] + rect[1];
+        mImageRect[3] = rect[3];
     } else {
         if (!image) {
             mImageMode = 0;
@@ -244,11 +133,11 @@ bool cGZWinBtn::SetImage(uint32_t type, void *image, const int32_t *rect)
         }
         mImageRect[0] = 0;
         mImageRect[1] = 0;
-        mImageRect[2] = static_cast<int32_t>(VirtualCall<Fn0, 9>(image) / static_cast<uint32_t>(states));
-        mImageRect[3] = static_cast<int32_t>(VirtualCall<Fn0, 10>(image));
+        mImageRect[2] = static_cast<int32_t>(static_cast<uint32_t>(image->GetWidth()) / static_cast<uint32_t>(states));
+        mImageRect[3] = image->GetHeight();
     }
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     return Layout(width, height);
 }
 
@@ -259,50 +148,50 @@ bool cGZWinBtn::SetType(uint32_t type)
     if (mType == 2 || mType == 3) states = 4;
     else if (mType == 4) states = 8;
     rect[2] = (rect[2] - rect[0]) * states + rect[0];
-    VirtualCall<Fn3, kBtnSetImage>(this, type, U(mImage.mObject), U(rect));
-    VirtualCall<Fn0, kWinInvalidate>(Win());
+    SetImage(type, mImage.Get(), rect);
+    Invalidate();
     return true;
 }
 
 int32_t cGZWinBtn::GetImageWidth() { return mImageRect[2] - mImageRect[0]; }
 int32_t cGZWinBtn::GetImageHeight() { return mImageRect[3] - mImageRect[1]; }
 
-bool cGZWinBtn::GetImageRect(int32_t *out)
+bool cGZWinBtn::GetImageRect(int32_t *rect)
 {
-    out[0] = mImageRect[0];
-    out[1] = mImageRect[1];
-    out[2] = mImageRect[2];
-    out[3] = mImageRect[3];
+    rect[0] = mImageRect[0];
+    rect[1] = mImageRect[1];
+    rect[2] = mImageRect[2];
+    rect[3] = mImageRect[3];
     return true;
 }
 
-bool cGZWinBtn::SetImageResource(void *image)
+bool cGZWinBtn::SetImageResource(cIGZLegacyImage *image)
 {
-    VirtualCall<Fn3, kBtnSetImage>(this, mType, U(image), 0);
-    VirtualCall<Fn0, kWinInvalidate>(Win());
+    SetImage(mType, image, nullptr);
+    Invalidate();
     return true;
 }
 
-bool cGZWinBtn::GetImage(void **out)
+bool cGZWinBtn::GetImage(cIGZLegacyImage **image)
 {
-    *out = mImage.mObject;
+    *image = mImage.Get();
     return true;
 }
 
-bool cGZWinBtn::SetFont(void *font)
+bool cGZWinBtn::SetFont(cIGZFont *font)
 {
-    if (mFont.mObject != font) {
+    if (mFont.Get() != font) {
         mFont.Assign(font);
-        if (mFont.mObject) {
-            const int32_t first = static_cast<int32_t>(VirtualCall<Fn0, 12>(mFont.mObject));
-            const int32_t second = static_cast<int32_t>(VirtualCall<Fn0, 13>(mFont.mObject));
+        if (mFont) {
+            const int32_t first = static_cast<int32_t>(mFont->GetColour());
+            const int32_t second = static_cast<int32_t>(mFont->GetShadowColour());
             for (int i = 0; i < 6; i += 2) {
                 if (mColor[i] == kUnsetColor) mColor[i] = first;
                 if (mColor[i + 1] == kUnsetColor) mColor[i + 1] = second;
             }
         }
-        const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-        const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+        const int32_t height = GetHeight();
+        const int32_t width = GetWidth();
         Layout(width, height);
     }
     return true;
@@ -311,58 +200,56 @@ bool cGZWinBtn::SetFont(void *font)
 bool cGZWinBtn::SetFontID(uint32_t id)
 {
     mFontID = id;
-    if (AsGZWin(Win())->TestFlag4000() || mFont.mObject) {
+    if (IsActivated() || mFont) {
         const uint32_t wanted = mFontID ? mFontID : kDefaultFont;
-        void *service = GetCachedServiceObjectB();
-        const uint32_t font = VirtualCall<Fn1, 5>(service, wanted);
-        VirtualCall<Fn1, kBtnSetFont>(this, font);
+        SetFont(FindFont(ControlManager(), wanted));
     }
     return true;
 }
 
-bool cGZWinBtn::GetFontID(uint32_t *out)
+bool cGZWinBtn::GetFontID(uint32_t *id)
 {
-    const uint32_t id = mFontID;
-    if (id) *out = id;
-    return id != 0;
+    const uint32_t current = mFontID;
+    if (current) *id = current;
+    return current != 0;
 }
 
 bool cGZWinBtn::SetColorRGB(uint32_t index, uint32_t rgb)
 {
-    const int32_t color = static_cast<int32_t>(VirtualCall<Fn1, kWinColorFromRGB>(Win(), rgb));
+    const int32_t color = static_cast<int32_t>(ColorFromRGB(rgb));
     if (mColor[index] != color) {
         mColor[index] = color;
-        VirtualCall<Fn0, kWinInvalidate>(Win());
+        Invalidate();
     }
     return true;
 }
 
-bool cGZWinBtn::SetColor(uint32_t index, int32_t argb)
+bool cGZWinBtn::SetColor(uint32_t index, int32_t color)
 {
-    if (mColor[index] != argb) {
-        mColor[index] = argb;
-        VirtualCall<Fn0, kWinInvalidate>(Win());
+    if (mColor[index] != color) {
+        mColor[index] = color;
+        Invalidate();
     }
     return true;
 }
 
-bool cGZWinBtn::GetColorRGB(uint32_t index, uint32_t *out)
+bool cGZWinBtn::GetColorRGB(uint32_t index, uint32_t *rgb)
 {
     const int32_t color = mColor[index];
-    if (color != kUnsetColor) *out = VirtualCall<Fn1, kWinColorToRGB>(Win(), static_cast<uint32_t>(color));
+    if (color != kUnsetColor) *rgb = ColorToRGB(static_cast<uint32_t>(color));
     return color != kUnsetColor;
 }
 
-bool cGZWinBtn::GetColor(uint32_t index, int32_t *out)
+bool cGZWinBtn::GetColor(uint32_t index, int32_t *color)
 {
-    const int32_t color = mColor[index];
-    if (color != kUnsetColor) *out = color;
-    return color != kUnsetColor;
+    const int32_t current = mColor[index];
+    if (current != kUnsetColor) *color = current;
+    return current != kUnsetColor;
 }
 
 bool cGZWinBtn::ResetColor(uint32_t index)
 {
-    VirtualCall<Fn2, kBtnSetColor>(this, index, static_cast<uint32_t>(kUnsetColor));
+    SetColor(index, kUnsetColor);
     return true;
 }
 
@@ -372,15 +259,15 @@ bool cGZWinBtn::SetAlignment(uint32_t alignment)
     if (alignment == 0) mTextFormat = 1;
     else if (alignment == 1) mTextFormat = 0;
     else if (alignment == 2) mTextFormat = 2;
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     Layout(width, height);
     return true;
 }
 
-bool cGZWinBtn::GetAlignment(uint32_t *out)
+bool cGZWinBtn::GetAlignment(uint32_t *alignment)
 {
-    *out = mAlignment;
+    *alignment = mAlignment;
     return true;
 }
 
@@ -390,15 +277,16 @@ bool cGZWinBtn::SetMargins(uint8_t left, uint8_t top, uint8_t right, uint8_t bot
     mMargin[1] = top;
     mMargin[2] = right;
     mMargin[3] = bottom;
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     Layout(width, height);
     return true;
 }
 
-uint32_t cGZWinBtn::SetMargins2(uint32_t horizontal, uint32_t vertical)
+bool cGZWinBtn::SetMargins2(uint32_t horizontal, uint32_t vertical)
 {
-    return VirtualCall<Fn4, kBtnSetMargins>(this, horizontal, vertical, horizontal, vertical);
+    return SetMargins(static_cast<uint8_t>(horizontal), static_cast<uint8_t>(vertical), static_cast<uint8_t>(horizontal),
+                      static_cast<uint8_t>(vertical));
 }
 
 bool cGZWinBtn::GetMargins(uint32_t *left, uint32_t *top, uint32_t *right, uint32_t *bottom)
@@ -420,109 +308,108 @@ bool cGZWinBtn::GetMargins2(uint32_t *left, uint32_t *top)
 bool cGZWinBtn::SizeToFit()
 {
     int32_t limits[4];
-    if (!VirtualCall<Bool1, kBtnGetSizeLimits>(this, U(limits))) return false;
-    if (limits[0] != 0 || limits[1] != 0)
-        VirtualCall<Fn2, kWinSetSize>(Win(), static_cast<uint32_t>(limits[0]), static_cast<uint32_t>(limits[1]));
+    if (!GetSizeLimits(limits)) return false;
+    if (limits[0] != 0 || limits[1] != 0) SetSize(limits[0], limits[1]);
     return true;
 }
 
-bool cGZWinBtn::GetSizeLimits(int32_t *out)
+bool cGZWinBtn::GetSizeLimits(int32_t *limits)
 {
     const int32_t imageWidth = mImageRect[2] - mImageRect[0];
     const int32_t imageHeight = mImageRect[3] - mImageRect[1];
     const int32_t textWidth = mTextWidth;
     const int32_t captionWidth = textWidth + mMargin[2] + mMargin[0];
     const int32_t captionHeight = mMargin[3] + mMargin[1] + mTextHeight;
-    const int32_t *area = DrawRect(this);
+    const int32_t *area = mLocalArea;
     int32_t width = imageWidth;
     int32_t height = imageHeight;
     switch (mType) {
     case 1:
-        out[0] = captionWidth;
-        out[1] = captionHeight;
-        out[2] = kNoLimit;
-        out[3] = kNoLimit;
+        limits[0] = captionWidth;
+        limits[1] = captionHeight;
+        limits[2] = kNoLimit;
+        limits[3] = kNoLimit;
         return true;
     case 2:
     case 3:
-        if (Style(4)) {
-            if (Style(0x40)) {
-                out[0] = area[2] - area[0];
+        if (Style(kStyleCaption)) {
+            if (Style(kStyleWrap)) {
+                limits[0] = area[2] - area[0];
             } else {
-                out[0] = captionWidth;
-                if (captionWidth < imageWidth) out[0] = imageWidth;
+                limits[0] = captionWidth;
+                if (captionWidth < imageWidth) limits[0] = imageWidth;
             }
-            out[1] = captionHeight;
-            if (captionHeight < imageHeight) out[1] = imageHeight;
+            limits[1] = captionHeight;
+            if (captionHeight < imageHeight) limits[1] = imageHeight;
         } else {
-            out[0] = imageWidth;
-            out[1] = imageHeight;
+            limits[0] = imageWidth;
+            limits[1] = imageHeight;
         }
-        out[2] = kNoLimit;
-        out[3] = kNoLimit;
+        limits[2] = kNoLimit;
+        limits[3] = kNoLimit;
         return true;
     case 4:
-        if (Style(4)) {
-            out[2] = kNoLimit;
+        if (Style(kStyleCaption)) {
+            limits[2] = kNoLimit;
             if (height < captionHeight) height = captionHeight;
-            out[0] = captionWidth - mImageRect[0] + mImageRect[2];
-            out[1] = height;
+            limits[0] = captionWidth - mImageRect[0] + mImageRect[2];
+            limits[1] = height;
         } else {
-            out[0] = width;
+            limits[0] = width;
             height = mImageRect[3] - mImageRect[1];
-            out[1] = height;
-            out[2] = width > 0 ? width : kNoLimit;
+            limits[1] = height;
+            limits[2] = width > 0 ? width : kNoLimit;
         }
-        out[3] = height > 0 ? height : kNoLimit;
+        limits[3] = height > 0 ? height : kNoLimit;
         return true;
     default:
-        if (mImage.mObject) {
-            out[0] = width;
+        if (mImage) {
+            limits[0] = width;
             height = mImageRect[3] - mImageRect[1];
-            out[1] = height;
-            if (Style(4)) {
+            limits[1] = height;
+            if (Style(kStyleCaption)) {
                 if (width < textWidth) {
-                    out[0] = textWidth;
+                    limits[0] = textWidth;
                     width = textWidth;
                 }
                 if (height < mTextHeight) {
-                    out[1] = mTextHeight;
+                    limits[1] = mTextHeight;
                     height = mTextHeight;
                 }
             }
         } else {
-            if (Style(4)) {
+            if (Style(kStyleCaption)) {
                 width = textWidth;
-                out[0] = width;
+                limits[0] = width;
                 height = mTextHeight;
             } else {
                 width = area[2] - area[0];
-                out[0] = width;
+                limits[0] = width;
                 height = area[3] - area[1];
             }
-            out[1] = height;
+            limits[1] = height;
         }
-        out[2] = width > 0 ? width : kNoLimit;
-        out[3] = height > 0 ? height : kNoLimit;
+        limits[2] = width > 0 ? width : kNoLimit;
+        limits[3] = height > 0 ? height : kNoLimit;
         return true;
     }
 }
 
-bool cGZWinBtn::SetTooltip(void *text)
+bool cGZWinBtn::SetTooltip(const cIGZString *text)
 {
-    if (VirtualCall<Fn0, 7>(text) == 0) {
-        VirtualCall<Fn2, kBtnSetStyle>(this, 0x100, 0);
-        VirtualCall<Fn0, kBtnClearTooltip>(this);
+    if (text->Strlen() == 0) {
+        SetStyle(kStyleTooltip, 0);
+        ClearTooltip();
     } else {
-        VirtualCall<Fn1, 17>(&mTooltip, U(text));
-        VirtualCall<Fn2, kBtnSetStyle>(this, 0x100, 1);
+        mTooltip.Copy(*text);
+        SetStyle(kStyleTooltip, 1);
     }
     return true;
 }
 
-bool cGZWinBtn::GetTooltip(void *out)
+bool cGZWinBtn::GetTooltip(cIGZString *text)
 {
-    VirtualCall<Fn1, 17>(out, U(&mTooltip));
+    text->Copy(mTooltip);
     return true;
 }
 
@@ -539,9 +426,9 @@ bool cGZWinBtn::SetTooltipFlags(uint32_t flags)
     return true;
 }
 
-bool cGZWinBtn::GetTooltipFlags(uint32_t *out)
+bool cGZWinBtn::GetTooltipFlags(uint32_t *flags)
 {
-    *out = mTooltipFlags;
+    *flags = mTooltipFlags;
     return true;
 }
 
@@ -573,15 +460,15 @@ bool cGZWinBtn::GetTooltipColor(uint32_t index, uint8_t *r, uint8_t *g, uint8_t 
     return true;
 }
 
-uint32_t cGZWinBtn::Flash(int32_t count, uint32_t interval)
+bool cGZWinBtn::Flash(int32_t count, uint32_t interval)
 {
-    if (VirtualCall<Bool0, kTimerIsRunning>(mTimer)) VirtualCall<Fn0, kTimerStop>(mTimer);
+    if (mTimer.IsActive()) mTimer.Stop();
     mFlashCount = count;
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     Layout(width, height);
-    VirtualCall<Fn2, kTimerSetCallback>(mTimer, U(reinterpret_cast<void *>(&cGZWinBtn::FlashTick)), U(this));
-    return VirtualCall<Fn2, kTimerStart>(mTimer, interval, 0);
+    mTimer.SetCallback(&FlashTick, this);
+    return mTimer.StartRepeating(interval, nullptr);
 }
 
 bool cGZWinBtn::SetSound(uint32_t index, uint32_t sound)
@@ -591,39 +478,37 @@ bool cGZWinBtn::SetSound(uint32_t index, uint32_t sound)
 }
 
 uint32_t cGZWinBtn::GetSound(uint32_t index) { return mSound[index]; }
-uint32_t cGZWinBtn::SetID(uint32_t id) { return At<uint32_t>(this, 0x14) = id; }
-uint32_t cGZWinBtn::GetID() { return At<uint32_t>(this, 0x14); }
+uint32_t cGZWinBtn::SetButtonID(uint32_t id) { return mID = id; }
+uint32_t cGZWinBtn::GetButtonID() { return mID; }
 
-bool cGZWinBtn::SetCaption(void *text)
+bool cGZWinBtn::SetCaption(const cIGZString *caption)
 {
-    OriginalFunction<void(__thiscall *)(void *, void *), 0x932bdd>()(Win(), text); // cGZWin::SetCaption
-    int32_t height;
-    int32_t width;
-    if (VirtualCall<Fn0, 7>(text) != 0) {
-        VirtualCall<Fn2, kBtnSetStyle>(this, 4, 1);
+    cGZWin::SetCaption(caption);
+    if (caption->Strlen() != 0) {
+        SetStyle(kStyleCaption, 1);
         UpdateTextExtent();
     } else {
-        VirtualCall<Fn2, kBtnSetStyle>(this, 4, 0);
+        SetStyle(kStyleCaption, 0);
     }
-    height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     return Layout(width, height);
 }
 
-void *cGZWinBtn::GetCaption() { return reinterpret_cast<uint8_t *>(this) + 0x64; }
+cIGZString *cGZWinBtn::GetButtonCaption() { return &mCaption; }
 
 bool cGZWinBtn::NotifyToggled()
 {
-    const uint32_t on = Style(1);
-    const uint32_t id = VirtualCall<Fn0, kBtnGetID>(this);
-    VirtualCall<Fn5, kWinNotify>(Win(), Target(this), 3, kNotifyToggled, id, on);
+    const uint32_t on = Style(kStyleOn);
+    const uint32_t id = GetButtonID();
+    PostWindowMessage(FocusFallback(), WindowMessage::kCommand, kNotifyToggled, id, on);
     return true;
 }
 
 bool cGZWinBtn::NotifyClicked()
 {
-    const uint32_t id = VirtualCall<Fn0, kBtnGetID>(this);
-    VirtualCall<Fn5, kWinNotify>(Win(), Target(this), 3, kNotifyClicked, id, 0);
+    const uint32_t id = GetButtonID();
+    PostWindowMessage(FocusFallback(), WindowMessage::kCommand, kNotifyClicked, id, 0);
     return true;
 }
 
@@ -633,51 +518,42 @@ bool cGZWinBtn::NotifyClicked()
 bool cGZWinBtn::SetStyleBits(uint32_t mask, uint32_t on)
 {
     const uint8_t set = static_cast<uint8_t>(on);
-    const uint32_t old = mStyle;
+    const uint32_t old = mButtonStyle;
     const uint32_t now = set ? old | mask : old & ~mask;
     if (now == old) return true;
-    mStyle = now;
+    mButtonStyle = now;
     uint32_t message;
     switch (mask) {
-    case 1: message = kNotifyOn; break;
-    case 0x1000: message = kNotifyPressed; break;
-    case 0x2000: message = kNotifyMouseOver; break;
-    case 4:
-    case 0x20:
-    case 0x40: message = 0; break;
-    case 0x1000000:
-        VirtualCall<Fn0, kWinInvalidate>(Win());
+    case kStyleOn: message = kNotifyOn; break;
+    case kStylePressed: message = kNotifyPressed; break;
+    case kStyleMouseOver: message = kNotifyMouseOver; break;
+    case kStyleCaption:
+    case kStyleSizeToFit:
+    case kStyleWrap: message = 0; break;
+    case kStyleRedraw:
+        Invalidate();
         return true;
     default: return true;
     }
-    if (message) {
-        const uint32_t id = VirtualCall<Fn0, kBtnGetID>(this);
-        VirtualCall<Fn5, kWinNotify>(Win(), Target(this), 3, message, id, set);
-    }
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(Win()));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+    if (message) PostWindowMessage(FocusFallback(), WindowMessage::kCommand, message, GetButtonID(), set);
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
     Layout(width, height);
     return true;
 }
 
 bool cGZWinBtn::HideTooltip()
 {
-    void *tooltips = static_cast<void *>(GetMessageServer());
-    if (tooltips) {
-        TooltipMessage message;
-        message.id = kHideTooltipMessage;
-        message.data = mTooltipID;
-        message.zero1 = 0;
-        message.zero2 = 0;
-        VirtualCall<Fn1, kWinDoMessage>(tooltips, U(&message));
+    if (cIGZMessageServer *server = GetMessageServer()) {
+        cGZMessage message{kHideTooltipMessage, mTooltipID, nullptr, 0};
+        server->MessageSend(&message);
     }
     return true;
 }
 
 bool cGZWinBtn::Layout(int32_t width, int32_t height)
 {
-    void *win = Win();
-    VirtualCall<Fn0, kWinInvalidate>(win);
+    Invalidate();
     UpdateTextExtent();
     const int32_t imageWidth = mImageRect[2] - mImageRect[0];
     const int32_t imageHeight = mImageRect[3] - mImageRect[1];
@@ -685,31 +561,32 @@ bool cGZWinBtn::Layout(int32_t width, int32_t height)
     int32_t text[4];
     switch (mImageMode) {
     case 0:
-        if (!Style(4)) return true;
-        text[3] = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(win)) - mMargin[3];
-        text[2] = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(win)) - mMargin[2];
+        if (!Style(kStyleCaption)) return true;
+        text[3] = GetHeight() - mMargin[3];
+        text[2] = GetWidth() - mMargin[2];
         text[0] = mMargin[0];
         text[1] = mMargin[1];
         PlaceText(text);
         return true;
     case 1:
+        // Four states side by side: normal, disabled... (the frame by the state).
         mImageX = mImageRect[0];
         if (mType == 2) {
-            if (VirtualCall<Bool1, kWinIsFlagSet>(win, 2)) {
+            if (IsFlagSet(kFlagEnabled)) {
                 if (lit) mImageX += imageWidth * 3;
-                else if (Style(0x1000)) mImageX = mImageX + imageWidth * 2;
-                else if (Style(0x2000)) mImageX = imageWidth * 3 + mImageX;
-                else mImageX = mImageX + imageWidth;
+                else if (Style(kStylePressed)) mImageX += imageWidth * 2;
+                else if (Style(kStyleMouseOver)) mImageX += imageWidth * 3;
+                else mImageX += imageWidth;
             }
-        } else if (VirtualCall<Bool1, kWinIsFlagSet>(win, 2)) {
+        } else if (IsFlagSet(kFlagEnabled)) {
             if (lit) mImageX += imageWidth * 3;
-            else if (Style(0x1000) || Style(1)) mImageX += imageWidth + imageWidth;
-            else if (Style(0x2000)) mImageX = imageWidth * 3 + mImageX;
-            else mImageX = mImageX + imageWidth;
+            else if (Style(kStylePressed) || Style(kStyleOn)) mImageX += imageWidth * 2;
+            else if (Style(kStyleMouseOver)) mImageX += imageWidth * 3;
+            else mImageX += imageWidth;
         }
         mImageOffsetX = 0;
         mImageOffsetY = 0;
-        if (!Style(4)) return true;
+        if (!Style(kStyleCaption)) return true;
         text[0] = mMargin[0];
         text[1] = mMargin[1];
         text[2] = width - mMargin[2];
@@ -717,57 +594,39 @@ bool cGZWinBtn::Layout(int32_t width, int32_t height)
         PlaceText(text);
         return true;
     case 2: {
+        // Eight states: off and on for each of normal, lit / mouse over, pressed and disabled.
         mImageX = mImageRect[0];
         int32_t frame;
-        if (!VirtualCall<Bool1, kWinIsFlagSet>(win, 2)) {
-            frame = Style(1) ? 6 : 7;
-        } else if (lit) {
-            frame = Style(1) ? 2 : 3;
-        } else if (Style(0x1000)) {
-            frame = Style(1) ? 4 : 5;
-        } else if (Style(0x2000)) {
-            frame = Style(1) ? 2 : 3;
-        } else {
-            const int32_t x = mImageX;
-            if (Style(1)) mImageX = x;
-            else mImageX = x + imageWidth;
-            frame = 0;
-        }
-        if (frame) mImageX += imageWidth * frame;
+        if (!IsFlagSet(kFlagEnabled)) frame = Style(kStyleOn) ? 6 : 7;
+        else if (lit) frame = Style(kStyleOn) ? 2 : 3;
+        else if (Style(kStylePressed)) frame = Style(kStyleOn) ? 4 : 5;
+        else if (Style(kStyleMouseOver)) frame = Style(kStyleOn) ? 2 : 3;
+        else frame = Style(kStyleOn) ? 0 : 1;
+        mImageX += imageWidth * frame;
         break;
     }
     case 3:
         mImageX = mImageRect[0];
-        if (VirtualCall<Bool1, kWinIsFlagSet>(win, 2)) {
-            if (lit) {
-                mImageX += imageWidth;
-            } else if (Style(0x1000)) {
-                mImageX = mImageX + imageWidth * 2;
-            } else {
-                const int32_t x = mImageX;
-                Style(0x2000);
-                mImageX = imageWidth + x;
-            }
+        if (IsFlagSet(kFlagEnabled)) {
+            if (lit) mImageX += imageWidth;
+            else if (Style(kStylePressed)) mImageX += imageWidth * 2;
+            else mImageX += imageWidth;
         }
         mImageOffsetX = 0;
         mImageOffsetY = (height - imageHeight) / 2;
-        if (!Style(4)) return true;
-        text[3] = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(win)) - mMargin[3];
-        text[2] = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(win)) - mMargin[2];
+        if (!Style(kStyleCaption)) return true;
+        text[3] = GetHeight() - mMargin[3];
+        text[2] = GetWidth() - mMargin[2];
         text[0] = mMargin[0];
         text[1] = mMargin[1];
         PlaceText(text);
         return true;
     case 4:
         mImageX = mImageRect[0];
-        if (VirtualCall<Bool1, kWinIsFlagSet>(win, 2)) {
-            if (Style(0x1000)) {
-                mImageX = mImageX + imageWidth * 2;
-            } else {
-                const int32_t x = mImageX;
-                if (Style(1)) mImageX = imageWidth * 3 + x;
-                else mImageX = x + imageWidth;
-            }
+        if (IsFlagSet(kFlagEnabled)) {
+            if (Style(kStylePressed)) mImageX += imageWidth * 2;
+            else if (Style(kStyleOn)) mImageX += imageWidth * 3;
+            else mImageX += imageWidth;
         }
         break;
     default:
@@ -779,13 +638,13 @@ bool cGZWinBtn::Layout(int32_t width, int32_t height)
     case 2:
         mImageOffsetX = 0;
         mImageOffsetY = (height - imageHeight) / 2;
-        if (!Style(4)) return true;
+        if (!Style(kStyleCaption)) return true;
         text[0] = mMargin[0] + imageWidth;
         break;
     case 1:
         mImageOffsetX = width - imageWidth;
         mImageOffsetY = (height - imageHeight) / 2;
-        if (!Style(4)) return true;
+        if (!Style(kStyleCaption)) return true;
         text[0] = mMargin[0];
         break;
     default:
@@ -801,51 +660,54 @@ bool cGZWinBtn::Layout(int32_t width, int32_t height)
 void cGZWinBtn::PlayEffect(uint32_t index)
 {
     if (mSound[index] == 0) return;
-    void *audio = OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()();
-    if (!audio) return;
-    void *sound = nullptr;
-    if (VirtualCall<Bool7, 13>(audio, 1, 0x5b523ba4, U(&sound), mSound[index], 0, 0, 0))
-        VirtualCall<Fn1, 12>(audio, U(sound));
-    if (sound) VirtualCall<Fn0, 2>(sound);
+    cIGZSndSys *sounds = SoundSystem();
+    if (!sounds) return;
+    cIGZUnknown *event = nullptr;
+    if (sounds->CreateEvent(kSoundEventType, kSoundEventIid, reinterpret_cast<void **>(&event), mSound[index], 0, 0, 0))
+        sounds->QueueEvent(event);
+    if (event) event->Release();
+}
+
+void cGZWinBtn::ToggleOnClick()
+{
+    PlayEffect(2);
+    SetStyleBits(kStyleOn, !Style(kStyleOn));
+    NotifyToggled();
 }
 
 bool cGZWinBtn::ShowTooltip()
 {
-    if (!Style(0x100) || mTooltip.mString.size() == 0) return false;
-    TooltipRequest request;
-    OriginalFunction<void *(__thiscall *)(void *), 0x741869>()(&request);
+    if (!Style(kStyleTooltip) || mTooltip.mString.size() == 0) return false;
+    GZWinTooltipRequest request;
     request.text = &mTooltip;
     uint32_t flags = request.flags;
-    if (Style(0x200)) flags |= 1;
-    if (Style(0x400)) flags |= 2;
+    if (Style(kStyleTooltipFlag1)) flags |= kTooltipFlag1;
+    if (Style(kStyleTooltipFlag2)) flags |= kTooltipFlag2;
     flags |= mTooltipFlags;
     request.flags = flags;
-    if (flags & 0x10000) {
+    if (flags & kTooltipAtOffset) {
+        // At the offset in the window, not over its area.
         int32_t x = mTooltipX;
         int32_t y = mTooltipY;
-        VirtualCall<Fn2, kWinClientToScreen>(Win(), U(&x), U(&y));
+        AddOffset(&x, &y);
         request.area[0] = x;
         request.area[1] = y;
         request.area[2] = x;
         request.area[3] = y;
     } else {
-        const int32_t *area = &At<int32_t>(this, 0x28);
-        request.area[0] = area[0];
-        request.area[1] = area[1];
-        request.area[2] = area[2];
-        request.area[3] = area[3];
+        request.area[0] = mScreenArea[0];
+        request.area[1] = mScreenArea[1];
+        request.area[2] = mScreenArea[2];
+        request.area[3] = mScreenArea[3];
     }
     request.color[0] = mTooltipColor[0];
     request.color[1] = mTooltipColor[1];
     request.color[2] = mTooltipColor[2];
-    void *tooltips = static_cast<void *>(GetMessageServer());
-    if (tooltips) {
-        TooltipMessage message;
-        message.id = kShowTooltipMessage;
-        message.data = U(&request);
-        message.zero1 = 0;
-        message.zero2 = 0;
-        VirtualCall<Fn1, kWinDoMessage>(tooltips, U(&message));
+    if (cIGZMessageServer *server = GetMessageServer()) {
+        cGZMessage message{};
+        message.mId = kShowTooltipMessage;
+        message.mData1Ptr = &request;
+        server->MessageSend(&message);
     }
     mTooltipID = request.id;
     return true;
@@ -853,61 +715,52 @@ bool cGZWinBtn::ShowTooltip()
 
 void cGZWinBtn::UpdateTextExtent()
 {
-    if (!mFont.mObject) {
-        void *service = GetCachedServiceObjectB();
-        if (service) {
-            if (mFontID) mFont.Assign(reinterpret_cast<void *>(VirtualCall<Fn1, 5>(service, mFontID)));
-            if (!mFont.mObject) {
-                mFont.Assign(reinterpret_cast<void *>(VirtualCall<Fn1, 5>(service, kFallbackFont)));
-                if (!mFont.mObject) mFont.Assign(reinterpret_cast<void *>(VirtualCall<Fn1, 5>(service, kDefaultFont)));
+    if (!mFont) {
+        if (cIGZWinCtrlMgr *manager = ControlManager()) {
+            if (mFontID) mFont.Assign(FindFont(manager, mFontID));
+            if (!mFont) {
+                mFont.Assign(FindFont(manager, kFallbackFont));
+                if (!mFont) mFont.Assign(FindFont(manager, kDefaultFont));
             }
         }
     }
-    void *font = mFont.mObject;
-    if (!font || !Style(4)) {
-        At<uint32_t>(this, 0x124) = 0; // both mTextWidth and mTextHeight
+    cIGZFont *font = mFont.Get();
+    if (!font || !Style(kStyleCaption)) {
+        mTextWidth = 0;
+        mTextHeight = 0;
         return;
     }
-    void *caption = GetCaption();
-    if (Style(0x40)) {
-        int32_t available;
-        if (mType == 4) {
-            const int32_t imageWidth = mImageRect[2] - mImageRect[0];
-            available = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win())) - mMargin[2] - mMargin[0] -
-                        imageWidth;
-        } else {
-            available = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win())) - mMargin[2] - mMargin[0];
-        }
+    const cIGZString *caption = &mCaption;
+    if (Style(kStyleWrap)) {
+        int32_t available = GetWidth() - mMargin[2] - mMargin[0];
+        if (mType == 4) available -= mImageRect[2] - mImageRect[0];
         uint8_t truncated;
-        const uint32_t length = VirtualCall<Fn0, 7>(caption);
-        const uint32_t data = VirtualCall<Fn0, 6>(caption);
+        uint32_t length = caption->Strlen();
+        const char *data = caption->Data();
         const int32_t lines = static_cast<int32_t>(
-            VirtualCall<Fn5, 43>(mFont.mObject, data, length, static_cast<uint32_t>(available), 0, U(&truncated)));
-        const uint32_t lineHeight = VirtualCall<Fn0, 35>(mFont.mObject);
-        void *lineFont = mFont.mObject;
+            font->WrapLines(data, length, static_cast<uint32_t>(available), 0, &truncated));
+        const uint32_t lineHeight = static_cast<uint32_t>(font->GetLineSpacing());
         const uint16_t height = static_cast<uint16_t>(lineHeight * static_cast<uint32_t>(lines));
         mTextHeight = static_cast<int16_t>(height);
         uint16_t width;
+        length = caption->Strlen();
+        data = caption->Data();
         if (lines == 1) {
-            int32_t extent[4];
-            const uint32_t length1 = VirtualCall<Fn0, 7>(caption);
-            const uint32_t data1 = VirtualCall<Fn0, 6>(caption);
-            VirtualCall<Fn3, 48>(lineFont, data1, length1, U(extent));
-            width = static_cast<uint16_t>(extent[2] - extent[0]);
+            cGZRect extent;
+            font->GetExtent(data, length, &extent);
+            width = static_cast<uint16_t>(extent.right - extent.left);
         } else {
-            const uint32_t length1 = VirtualCall<Fn0, 7>(caption);
-            const uint32_t data1 = VirtualCall<Fn0, 6>(caption);
-            width = static_cast<uint16_t>(VirtualCall<Fn3, 45>(
-                lineFont, data1, length1, static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(height)))));
+            width = static_cast<uint16_t>(
+                font->WidthForLines(data, length, static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(height)))));
         }
         mTextWidth = static_cast<int16_t>(width);
     } else {
-        int32_t extent[4];
-        const uint32_t length = VirtualCall<Fn0, 7>(caption);
-        const uint32_t data = VirtualCall<Fn0, 6>(caption);
-        VirtualCall<Fn3, 48>(font, data, length, U(extent));
-        mTextHeight = static_cast<int16_t>(extent[3] - extent[1]);
-        mTextWidth = static_cast<int16_t>(extent[2] - extent[0]);
+        cGZRect extent;
+        const uint32_t length = caption->Strlen();
+        const char *data = caption->Data();
+        font->GetExtent(data, length, &extent);
+        mTextHeight = static_cast<int16_t>(extent.bottom - extent.top);
+        mTextWidth = static_cast<int16_t>(extent.right - extent.left);
     }
 }
 
@@ -936,9 +789,9 @@ bool cGZWinBtn::DrawImage()
     const int32_t imageWidth = mImageRect[2] - mImageRect[0];
     const int32_t imageHeight = mImageRect[3] - mImageRect[1];
     const int32_t source[4] = {mImageX, mImageRect[1], mImageX + imageWidth, mImageRect[3]};
-    int32_t *area = DrawRect(this);
-    void *context = At<void *>(this, 0x8c);
-    const bool stretch = !Style(0x20) || Style(4);
+    const int32_t *area = mLocalArea;
+    cIGZDrawContext *context = mDrawContext;
+    const bool stretch = !Style(kStyleSizeToFit) || Style(kStyleCaption);
     if (stretch && area[2] - area[0] != imageWidth && mType != 4) {
         // Nine-slice: the corner cell is a third of the state's image.
         int32_t corner[4];
@@ -946,8 +799,7 @@ bool cGZWinBtn::DrawImage()
         corner[2] = imageWidth / 3 + mImageX;
         corner[1] = mImageRect[1];
         corner[3] = imageHeight / 3 + mImageRect[1];
-        OriginalFunction<void(__cdecl *)(void *, void *, const int32_t *, const int32_t *, uint32_t), 0x92bd70>()(
-            context, mImage.mObject, corner, area, 1);
+        GZWinDraw9SliceImage(context, mImage.Get(), AsRect(corner), AsRect(area), true);
         return true;
     }
     int32_t target[4];
@@ -955,335 +807,687 @@ bool cGZWinBtn::DrawImage()
     target[1] = mImageOffsetY + area[1];
     target[2] = target[0] + imageWidth;
     target[3] = target[1] + imageHeight;
-    VirtualCall<Fn3, 39>(context, U(mImage.mObject), U(source), U(target));
+    context->DrawTextureStretched(mImage.Get(), AsRect(source), AsRect(target));
     return true;
 }
 
 bool cGZWinBtn::DrawBevel()
 {
-    if (Style(0x10)) return false;
+    if (Style(kStyleNoBevel)) return false;
     uint8_t raised = 1;
     switch (mType) {
-    case 2: raised = !Style(0x1000); break;
+    case 2: raised = !Style(kStylePressed); break;
     case 3:
-    case 4: raised = !(Style(0x1000) || Style(1)); break;
+    case 4: raised = !(Style(kStylePressed) || Style(kStyleOn)); break;
     default: break;
     }
-    int32_t *area = DrawRect(this);
-    // The original pushes two arguments (raised, 1) to this slot, which takes none (cGZWin's 0x254bc0 returns +0xf4).
-    const uint32_t color = VirtualCall<Fn0, kWinGetBackgroundColor>(Win());
-    void *context = At<void *>(this, 0x8c);
-    GZWinDrawBevel(context, area, color, raised);
-    if (Style(0x2000)) {
-        const int32_t inner[4] = {area[0] + 1, area[1] + 1, area[2] - 1, area[3] - 1};
-        GZWinDrawFrame(context, inner, 0xffffffff, 1);
+    // The original pushes two arguments (raised, 1) to slot 141, which takes none.
+    const uint32_t color = GetBackgroundColorRaw();
+    GZWinDrawBevel(mDrawContext, mLocalArea, color, raised);
+    if (Style(kStyleMouseOver)) {
+        const int32_t inner[4] = {mLocalArea[0] + 1, mLocalArea[1] + 1, mLocalArea[2] - 1, mLocalArea[3] - 1};
+        GZWinDrawFrame(mDrawContext, inner, kWhite, 1);
     }
     return true;
 }
 
 void cGZWinBtn::DrawCaption()
 {
-    if (!Style(4) || !mFont.mObject) return;
+    if (!Style(kStyleCaption) || !mFont) return;
     uint32_t first;
     uint32_t second;
-    if (VirtualCall<Bool1, kWinIsFlagSet>(Win(), 2)) {
-        if (Style(0x2000)) {
-            first = static_cast<uint32_t>(mColor[2]);
-            second = static_cast<uint32_t>(mColor[3]);
-        } else {
-            first = static_cast<uint32_t>(mColor[0]);
-            second = static_cast<uint32_t>(mColor[1]);
-        }
+    if (IsFlagSet(kFlagEnabled)) {
+        const int32_t pair = Style(kStyleMouseOver) ? 2 : 0;
+        first = static_cast<uint32_t>(mColor[pair]);
+        second = static_cast<uint32_t>(mColor[pair + 1]);
     } else {
         first = static_cast<uint32_t>(mColor[4]);
         second = static_cast<uint32_t>(mColor[5]);
     }
-    const int32_t shift = Style(0x80) && Style(0x1000) ? 1 : 0;
-    const std::string &caption = At<std::string>(this, 0x68);
-    const uint32_t text = U(caption.data());
+    const int32_t shift = Style(kStyleShiftPressed) && Style(kStylePressed) ? 1 : 0;
+    const std::string &caption = mCaption.mString;
+    const char *text = caption.data();
     const uint32_t length = static_cast<uint32_t>(caption.size());
-    void *textContext = At<void *>(this, 0x88);
-    int32_t *area = DrawRect(this);
-    if (Style(0x40)) {
+    cIGZBuffer *buffer = mTargetBuffer;
+    const int32_t *area = mLocalArea;
+    if (Style(kStyleWrap)) {
         int32_t box[4];
-        const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(Win()));
+        const int32_t width = GetWidth();
         box[0] = mMargin[0] + shift;
         box[2] = width - mMargin[2] + shift;
         int32_t top = mTextY + shift;
         box[3] = mTextY + (mTextHeight + shift);
         if (top < area[1]) top = area[1];
         box[1] = top;
-        VirtualCall<Fn9, 53>(mFont.mObject, U(textContext), U(box), text, length, mTextFormat, first, second, U(area),
-                             0);
+        mFont->DrawBox(buffer, AsRect(box), text, length, mTextFormat, first, second, AsRect(area), nullptr);
     } else {
         const int32_t x = mTextX + shift + area[0];
         const int32_t y = mTextY + area[1] + shift;
-        VirtualCall<Fn9, 52>(mFont.mObject, U(textContext), static_cast<uint32_t>(x), static_cast<uint32_t>(y), text,
-                             length, first, second, U(area), 0);
+        mFont->DrawText(buffer, x, y, text, length, first, second, AsRect(area), nullptr);
     }
 }
 
-void __cdecl cGZWinBtn::FlashTick(cGZWinBtn *self)
+void __cdecl cGZWinBtn::FlashTick(void *data)
 {
-    void *manager = GetCachedServiceObjectD();
-    const uint32_t win = VirtualCall<Fn0, kBtnAsWin>(self);
-    VirtualCall<Fn5, 12>(manager, win, kTimerMessage, 0, 0, 0);
+    cIGZWinMgr *manager = static_cast<cIGZWinMgr *>(GetCachedServiceObjectD());
+    cIGZWin *window = static_cast<cGZWinBtn *>(data)->GetWindow();
+    manager->PostWinMessage(window, kTimerMessage, 0, 0, 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// The cGZWin face
+// cGZWin slots
 
-bool cGZWinBtnWin::DoMessage(const uint32_t *message)
+bool cGZWinBtn::DoMessage(cGZMessage *message)
 {
-    if (message[0] != cGZWinBtn::kTimerMessage)
-        return OriginalFunction<bool(__thiscall *)(void *, const uint32_t *), 0x930c91>()(this, message);
-    cGZWinBtn *btn = Btn();
-    const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(this));
-    const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(this));
-    btn->Layout(width, height);
-    int32_t count = btn->mFlashCount;
+    if (message->mId != kTimerMessage) return cGZWin::DoMessage(message);
+    // The original takes the height from slot 50 of the button face's table, called on the window face: on that face's
+    // table, slot 50 is GetHeight.
+    const int32_t height = GetHeight();
+    const int32_t width = GetWidth();
+    Layout(width, height);
+    int32_t count = mFlashCount;
     if (count != 0) {
         int32_t next = -1;
         if (count == -1) count = -2;
         if (count != -2) next = count - 1;
-        btn->mFlashCount = next;
-    } else if (VirtualCall<Bool0, kTimerIsRunning>(btn->mTimer)) {
-        VirtualCall<Fn0, kTimerStop>(btn->mTimer);
+        mFlashCount = next;
+    } else if (mTimer.IsActive()) {
+        mTimer.Stop();
     }
     return true;
 }
 
-bool cGZWinBtnWin::Activate()
+bool cGZWinBtn::Activate()
 {
-    cGZWin *win = AsGZWin(this);
-    if (win->TestFlag4000()) return true;
-    win->Activate();
-    void *service = GetCachedServiceObjectB();
-    cGZWinBtn *btn = Btn();
-    if (btn->Style(4) && !btn->mFont.mObject && service) {
-        const uint32_t wanted = btn->mFontID ? btn->mFontID : kDefaultFont;
-        const uint32_t font = VirtualCall<Fn1, 5>(service, wanted);
-        VirtualCall<Fn1, kBtnSetFont>(btn, font);
+    if (IsActivated()) return true;
+    cGZWin::Activate();
+    cIGZWinCtrlMgr *manager = ControlManager();
+    if (Style(kStyleCaption) && !mFont && manager) SetFont(FindFont(manager, mFontID ? mFontID : kDefaultFont));
+    if (mType == 0) {
+        cIGZLegacyImage *image = manager ? FindImage(manager, kDefaultCheckImage) : nullptr;
+        if (image) SetImage(2, image, image->GetRect());
+        else SetImage(2, nullptr, nullptr);
     }
-    if (btn->mType == 0) {
-        void *image = nullptr;
-        if (service) image = reinterpret_cast<void *>(VirtualCall<Fn1, 7>(service, kDefaultCheckImage));
-        if (image) {
-            const uint32_t rect = VirtualCall<Fn0, 12>(image);
-            VirtualCall<Fn3, kBtnSetImage>(btn, 2, U(image), rect);
-        } else {
-            VirtualCall<Fn3, kBtnSetImage>(btn, 2, 0, 0);
-        }
-    }
-    if (btn->Style(0x20)) VirtualCall<Fn0, kBtnSizeToFit>(btn);
-    if (service) {
+    if (Style(kStyleSizeToFit)) SizeToFit();
+    if (manager) {
         for (uint32_t i = 0; i < 3; ++i) {
-            if (btn->mSound[i] == 0) {
-                const uint32_t sound = VirtualCall<Fn1, 29>(service, i);
-                VirtualCall<Fn2, kBtnSetSound>(btn, i, sound);
-            }
+            if (mSound[i] == 0) SetSound(i, manager->GetSoundAlias(i));
         }
     }
     return true;
 }
 
-bool cGZWinBtnWin::Teardown()
+bool cGZWinBtn::Teardown()
 {
-    cGZWin *win = AsGZWin(this);
-    if (!win->TestFlag4000()) return true;
-    cGZWinBtn *btn = Btn();
-    if (VirtualCall<Bool0, kTimerIsRunning>(btn->mTimer)) VirtualCall<Fn0, kTimerStop>(btn->mTimer);
-    btn->HideTooltip();
-    VirtualCall<Fn0, kWinHide>(this);
-    btn->mImage.Assign(nullptr);
-    btn->mFont.Assign(nullptr);
-    win->Teardown();
+    if (!IsActivated()) return true;
+    if (mTimer.IsActive()) mTimer.Stop();
+    HideTooltip();
+    Hide();
+    mImage.Assign(nullptr);
+    mFont.Assign(nullptr);
+    cGZWin::Teardown();
     return true;
 }
 
-bool cGZWinBtnWin::SetArea(int32_t left, int32_t top, int32_t right, int32_t bottom)
+void cGZWinBtn::SetArea(int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
     const int32_t dx = static_cast<int32_t>(static_cast<uint32_t>(right) - static_cast<uint32_t>(left));
     const int32_t dy = static_cast<int32_t>(static_cast<uint32_t>(bottom) - static_cast<uint32_t>(top));
     const int32_t width = dx >= 0 ? dx : 0;
     const int32_t height = dy >= 0 ? dy : 0;
-    OriginalFunction<void(__thiscall *)(void *, int32_t, int32_t, int32_t, int32_t), 0x932914>()(
-        this, left, top, width + left, height + top); // cGZWin::SetArea
-    return Btn()->Layout(width, height);
+    cGZWin::SetArea(left, top, width + left, height + top);
+    Layout(width, height);
 }
 
-uint32_t cGZWinBtnWin::SetFlag(uint32_t mask, uint32_t on)
+uint32_t cGZWinBtn::SetFlag(uint32_t mask, uint32_t value)
 {
-    const uint32_t before = At<uint32_t>(this, 0xe8);
-    const uint32_t result =
-        OriginalFunction<uint32_t(__thiscall *)(void *, uint32_t, uint32_t), 0x932c88>()(this, mask, on); // cGZWin::SetFlag
-    if (before != At<uint32_t>(this, 0xe8) && mask == 2) {
-        const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kWinGetHeight>(this));
-        const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kWinGetWidth>(this));
-        Btn()->Layout(width, height);
-        VirtualCall<Fn0, kWinInvalidate>(this);
+    const uint32_t before = mFlags;
+    const uint32_t result = cGZWin::SetFlag(mask, value);
+    if (before != mFlags && mask == kFlagEnabled) {
+        // As DoMessage: the original's "slot 50 of the button face" on the window face is GetHeight.
+        const int32_t height = GetHeight();
+        const int32_t width = GetWidth();
+        Layout(width, height);
+        Invalidate();
     }
     return result;
 }
 
-uint32_t cGZWinBtnWin::SetFontStyle(uint32_t value)
+void cGZWinBtn::SetKey(uint32_t key)
 {
-    At<uint32_t>(this, 0xbc) = value;
-    cGZWinBtn *btn = Btn();
-    const uint32_t caption = VirtualCall<Fn0, kBtnGetCaption>(btn);
-    return VirtualCall<Fn1, kBtnSetCaption>(btn, caption);
+    mKey = key;
+    SetCaption(GetButtonCaption());
 }
 
-bool cGZWinBtnWin::Draw()
+bool cGZWinBtn::Draw()
 {
-    cGZWinBtn *btn = Btn();
-    if (btn->mImage.mObject) btn->DrawImage();
-    else btn->DrawBevel();
-    if (btn->Style(4)) btn->DrawCaption();
+    if (mImage) DrawImage();
+    else DrawBevel();
+    if (Style(kStyleCaption)) DrawCaption();
     return true;
 }
 
-bool cGZWinBtnWin::OnKeyDown(uint32_t key, uint32_t modifiers)
+bool cGZWinBtn::OnKeyDown(uint32_t key, uint32_t modifiers)
 {
-    cGZWinBtn *btn = Btn();
-    if (key == 0xd) {
-        VirtualCall<Fn0, kBtnNotifyToggled>(btn);
+    if (key == kKeyReturn) {
+        NotifyToggled();
         return true;
     }
-    if (key != 0x20)
-        return VirtualCall<Bool5, kWinSendToTarget>(this, At<uint32_t>(this, 0x5c), 5, key, modifiers, 0);
-    if (!btn->Style(0x4000)) {
-        btn->SetStyleBits(0x4000, 1);
-        VirtualCall<Fn5, kWinSendToTarget>(this, U(static_cast<void *>(btn ? this : nullptr)), 7, 1, 1, modifiers);
+    if (key != kKeySpace) return SendWindowMessage(FocusFallback(), WindowMessage::kKeyDown, key, modifiers, 0);
+    // Space presses the button as the left mouse button does.
+    if (!Style(kStyleKeyHeld)) {
+        SetStyleBits(kStyleKeyHeld, 1);
+        SendWindowMessage(Self(), WindowMessage::kMouseDown, 1, 1, modifiers);
     }
     return true;
 }
 
-uint32_t cGZWinBtnWin::OnKeyUp(uint32_t key, uint32_t modifiers)
+bool cGZWinBtn::OnKeyUp(uint32_t key, uint32_t modifiers)
 {
-    if (key != 0x20) return VirtualCall<Fn5, kWinSendToTarget>(this, At<uint32_t>(this, 0x5c), 6, key, modifiers, 0);
-    cGZWinBtn *btn = Btn();
-    btn->SetStyleBits(0x4000, 0);
-    return VirtualCall<Fn5, kWinSendToTarget>(this, U(static_cast<void *>(btn ? this : nullptr)), 10, 1, 1, modifiers);
+    if (key != kKeySpace) return SendWindowMessage(FocusFallback(), WindowMessage::kKeyUp, key, modifiers, 0);
+    SetStyleBits(kStyleKeyHeld, 0);
+    return SendWindowMessage(Self(), WindowMessage::kMouseUp, 1, 1, modifiers);
+}
+
+bool cGZWinBtn::OnMouseDown(int32_t, int32_t, uint32_t)
+{
+    if (Style(kStylePressed)) return true;
+    PlayEffect(0);
+    cGZWin::SetCapture();
+    HideTooltip();
+    SetStyleBits(kStylePressed, 1);
+    if (Style(kStyleToggleOnPress) && !Style(kStyleToggles)) ToggleOnClick();
+    Invalidate();
+    return true;
+}
+
+bool cGZWinBtn::OnMouseDownR(int32_t, int32_t, uint32_t)
+{
+    if (Style(kStylePressed)) return true;
+    PlayEffect(0);
+    cGZWin::SetCapture();
+    HideTooltip();
+    SetStyleBits(kStylePressed, 1);
+    if (Style(kStyleToggleOnPress)) {
+        if (Style(kStyleToggles)) ToggleOnClick();
+        else NotifyClicked();
+    }
+    Invalidate();
+    return true;
+}
+
+bool cGZWinBtn::OnMouseUp(int32_t x, int32_t y, uint32_t)
+{
+    const bool pressed = Style(kStylePressed);
+    if (pressed) {
+        PlayEffect(1);
+        SetStyleBits(kStylePressed, 0);
+    }
+    if (HasCapture()) {
+        if (!Style(kStyleToggleOnPress) && ContainsPoint(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) && pressed)
+            ToggleOnClick();
+        ReleaseCapture();
+    }
+    if (pressed) Invalidate();
+    return true;
+}
+
+bool cGZWinBtn::OnMouseUpR(int32_t x, int32_t y, uint32_t)
+{
+    const bool pressed = Style(kStylePressed);
+    if (pressed) {
+        PlayEffect(1);
+        SetStyleBits(kStylePressed, 0);
+    }
+    if (HasCapture()) {
+        if (!Style(kStyleToggleOnPress) && ContainsPoint(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) &&
+            pressed) {
+            if (Style(kStyleToggles)) ToggleOnClick();
+            else NotifyClicked();
+        }
+        ReleaseCapture();
+    }
+    if (pressed) Invalidate();
+    return true;
+}
+
+bool cGZWinBtn::OnMouseMove(int32_t x, int32_t y, uint32_t)
+{
+    if (!Style(kStyleTracking) || !HasCapture()) return true;
+    const uint32_t px = static_cast<uint32_t>(x);
+    const uint32_t py = static_cast<uint32_t>(y);
+    if (Style(kStylePressed)) {
+        if (!ContainsPoint(px, py)) SetStyleBits(kStylePressed, 0);
+    } else if (ContainsPoint(px, py)) {
+        SetStyleBits(kStylePressed, 1);
+    }
+    return true;
+}
+
+bool cGZWinBtn::OnCaptureChanged(ifaces::cIGZWin *, ifaces::cIGZWin *newCapture)
+{
+    if (newCapture != Self()) {
+        SetStyleBits(kStyleMouseOver, 0);
+        SetStyleBits(kStylePressed, 0);
+        HideTooltip();
+    }
+    return true;
+}
+
+bool cGZWinBtn::OnMouseEnter(uint32_t)
+{
+    if (!Style(kStylePressed)) {
+        SetStyleBits(kStyleMouseOver, 1);
+        ShowTooltip();
+    }
+    return true;
+}
+
+bool cGZWinBtn::OnMouseExit(uint32_t)
+{
+    SetStyleBits(kStyleMouseOver, 0);
+    HideTooltip();
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Hook entry points
+
+cGZWinBtn *__fastcall cGZWinBtnAdapters::Construct(void *memory, void *) { return ::new (memory) cGZWinBtn; }
+
+void __fastcall cGZWinBtnAdapters::Destruct(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGZWinBtn::~cGZWinBtn();
+}
+
+cGZWinBtn *__fastcall cGZWinBtnAdapters::DeletingDestructor(cGZWinBtn *self, void *, uint32_t flags)
+{
+    self->cGZWinBtn::~cGZWinBtn();
+    if (flags & 1u) ::operator delete(self, sizeof(cGZWinBtn));
+    return self;
 }
 
 namespace {
-
-// Toggles the on state as a click does: the click sound, the state, the toggled notification (slot 51).
-void ToggleOnClick(cGZWinBtn *btn)
-{
-    btn->PlayEffect(2);
-    btn->SetStyleBits(1, !btn->Style(1));
-    VirtualCall<Fn0, kBtnNotifyToggled>(btn);
-}
-
-void SetCapture(void *win) { OriginalFunction<void(__thiscall *)(void *), 0x930f6d>()(win); }
-void ReleaseCapture(void *win) { OriginalFunction<void(__thiscall *)(void *), 0x930f61>()(win); }
-bool HasCapture(void *win) { return OriginalFunction<bool(__thiscall *)(void *), 0x930f07>()(win); }
-
+cGZWinBtn *Btn(cGZWin *face) { return static_cast<cGZWinBtn *>(face); }
 } // namespace
 
-bool cGZWinBtnWin::OnMouseDown(uint32_t, uint32_t, uint32_t)
+bool __fastcall cGZWinBtnAdapters::QueryInterface(cGZWinBtn *self, void *, uint32_t riid, void **ppv)
 {
-    cGZWinBtn *btn = Btn();
-    if (btn->Style(0x1000)) return true;
-    btn->PlayEffect(0);
-    SetCapture(this);
-    btn->HideTooltip();
-    btn->SetStyleBits(0x1000, 1);
-    if (btn->Style(2) && !btn->Style(0x800)) ToggleOnClick(btn);
-    VirtualCall<Fn0, kWinInvalidate>(this);
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::QueryInterface(riid, ppv);
 }
 
-bool cGZWinBtnWin::OnMouseDownR(uint32_t, uint32_t, uint32_t)
+bool __fastcall cGZWinBtnAdapters::IsStyleSet(cGZWinBtn *self, void *, uint32_t mask)
 {
-    cGZWinBtn *btn = Btn();
-    if (btn->Style(0x1000)) return true;
-    btn->PlayEffect(0);
-    SetCapture(this);
-    btn->HideTooltip();
-    btn->SetStyleBits(0x1000, 1);
-    if (btn->Style(2)) {
-        if (btn->Style(0x800)) ToggleOnClick(btn);
-        else VirtualCall<Fn0, kBtnNotifyClicked>(btn);
-    }
-    VirtualCall<Fn0, kWinInvalidate>(this);
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::IsStyleSet(mask);
 }
 
-bool cGZWinBtnWin::OnMouseUp(uint32_t x, uint32_t y, uint32_t)
+bool __fastcall cGZWinBtnAdapters::SetStyle(cGZWinBtn *self, void *, uint32_t mask, uint32_t on)
 {
-    cGZWinBtn *btn = Btn();
-    const bool pressed = btn->Style(0x1000);
-    if (pressed) {
-        btn->PlayEffect(1);
-        btn->SetStyleBits(0x1000, 0);
-    }
-    if (HasCapture(this)) {
-        if (!btn->Style(2) && VirtualCall<Bool2, kWinHitTest>(this, x, y) && pressed) ToggleOnClick(btn);
-        ReleaseCapture(this);
-    }
-    if (pressed) VirtualCall<Fn0, kWinInvalidate>(this);
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetStyle(mask, on);
 }
 
-bool cGZWinBtnWin::OnMouseUpR(uint32_t x, uint32_t y, uint32_t)
+bool __fastcall cGZWinBtnAdapters::SetOn(cGZWinBtn *self, void *)
 {
-    cGZWinBtn *btn = Btn();
-    const bool pressed = btn->Style(0x1000);
-    if (pressed) {
-        btn->PlayEffect(1);
-        btn->SetStyleBits(0x1000, 0);
-    }
-    if (HasCapture(this)) {
-        if (!btn->Style(2) && VirtualCall<Bool2, kWinHitTest>(this, x, y) && pressed) {
-            if (btn->Style(0x800)) ToggleOnClick(btn);
-            else VirtualCall<Fn0, kBtnNotifyClicked>(btn);
-        }
-        ReleaseCapture(this);
-    }
-    if (pressed) VirtualCall<Fn0, kWinInvalidate>(this);
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetOn();
 }
 
-bool cGZWinBtnWin::OnMouseMove(uint32_t x, uint32_t y, uint32_t)
+bool __fastcall cGZWinBtnAdapters::SetOff(cGZWinBtn *self, void *)
 {
-    cGZWinBtn *btn = Btn();
-    if (!btn->Style(0x10000000) || !HasCapture(this)) return true;
-    if (btn->Style(0x1000)) {
-        if (!VirtualCall<Bool2, kWinHitTest>(this, x, y)) btn->SetStyleBits(0x1000, 0);
-    } else if (VirtualCall<Bool2, kWinHitTest>(this, x, y)) {
-        btn->SetStyleBits(0x1000, 1);
-    }
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetOff();
 }
 
-bool cGZWinBtnWin::OnFocusChange(uint32_t, void *gained)
+bool __fastcall cGZWinBtnAdapters::IsOn(cGZWinBtn *self, void *)
 {
-    cGZWinBtn *btn = Btn();
-    if (gained != (btn ? static_cast<void *>(this) : nullptr)) {
-        btn->SetStyleBits(0x2000, 0);
-        btn->SetStyleBits(0x1000, 0);
-        btn->HideTooltip();
-    }
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::IsOn();
 }
 
-bool cGZWinBtnWin::OnMouseEnter(uint32_t)
+bool __fastcall cGZWinBtnAdapters::SetOnState(cGZWinBtn *self, void *, uint32_t on)
 {
-    cGZWinBtn *btn = Btn();
-    if (!btn->Style(0x1000)) {
-        btn->SetStyleBits(0x2000, 1);
-        btn->ShowTooltip();
-    }
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetOnState(on);
 }
 
-bool cGZWinBtnWin::OnMouseExit(uint32_t)
+bool __fastcall cGZWinBtnAdapters::SetImage(cGZWinBtn *self, void *, uint32_t type, cIGZLegacyImage *image, const int32_t *rect)
 {
-    cGZWinBtn *btn = Btn();
-    btn->SetStyleBits(0x2000, 0);
-    btn->HideTooltip();
-    return true;
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetImage(type, image, rect);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetType(cGZWinBtn *self, void *, uint32_t type)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetType(type);
+}
+
+int32_t __fastcall cGZWinBtnAdapters::GetImageWidth(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetImageWidth();
+}
+
+int32_t __fastcall cGZWinBtnAdapters::GetImageHeight(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetImageHeight();
+}
+
+bool __fastcall cGZWinBtnAdapters::GetImageRect(cGZWinBtn *self, void *, int32_t *rect)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetImageRect(rect);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetImageResource(cGZWinBtn *self, void *, cIGZLegacyImage *image)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetImageResource(image);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetImage(cGZWinBtn *self, void *, cIGZLegacyImage **image)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetImage(image);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetFont(cGZWinBtn *self, void *, cIGZFont *font)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetFont(font);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetFontID(cGZWinBtn *self, void *, uint32_t id)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetFontID(id);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetFontID(cGZWinBtn *self, void *, uint32_t *id)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetFontID(id);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetColorRGB(cGZWinBtn *self, void *, uint32_t index, uint32_t rgb)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetColorRGB(index, rgb);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetColor(cGZWinBtn *self, void *, uint32_t index, int32_t color)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetColor(index, color);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetColorRGB(cGZWinBtn *self, void *, uint32_t index, uint32_t *rgb)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetColorRGB(index, rgb);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetColor(cGZWinBtn *self, void *, uint32_t index, int32_t *color)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetColor(index, color);
+}
+
+bool __fastcall cGZWinBtnAdapters::ResetColor(cGZWinBtn *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::ResetColor(index);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetAlignment(cGZWinBtn *self, void *, uint32_t alignment)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetAlignment(alignment);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetAlignment(cGZWinBtn *self, void *, uint32_t *alignment)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetAlignment(alignment);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetMargins(cGZWinBtn *self, void *, uint8_t left, uint8_t top, uint8_t right, uint8_t bottom)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetMargins(left, top, right, bottom);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetMargins2(cGZWinBtn *self, void *, uint32_t horizontal, uint32_t vertical)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetMargins2(horizontal, vertical);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetMargins(cGZWinBtn *self, void *, uint32_t *left, uint32_t *top, uint32_t *right, uint32_t *bottom)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetMargins(left, top, right, bottom);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetMargins2(cGZWinBtn *self, void *, uint32_t *left, uint32_t *top)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetMargins2(left, top);
+}
+
+bool __fastcall cGZWinBtnAdapters::SizeToFit(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SizeToFit();
+}
+
+bool __fastcall cGZWinBtnAdapters::GetSizeLimits(cGZWinBtn *self, void *, int32_t *limits)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetSizeLimits(limits);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetTooltip(cGZWinBtn *self, void *, const cIGZString *text)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetTooltip(text);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetTooltip(cGZWinBtn *self, void *, cIGZString *text)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetTooltip(text);
+}
+
+bool __fastcall cGZWinBtnAdapters::ClearTooltip(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::ClearTooltip();
+}
+
+bool __fastcall cGZWinBtnAdapters::SetTooltipFlags(cGZWinBtn *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetTooltipFlags(flags);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetTooltipFlags(cGZWinBtn *self, void *, uint32_t *flags)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetTooltipFlags(flags);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetTooltipOffset(cGZWinBtn *self, void *, int16_t x, int16_t y)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetTooltipOffset(x, y);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetTooltipOffset(cGZWinBtn *self, void *, int32_t *x, int32_t *y)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetTooltipOffset(x, y);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetTooltipColor(cGZWinBtn *self, void *, uint32_t index, uint8_t r, uint8_t g, uint8_t b)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetTooltipColor(index, r, g, b);
+}
+
+bool __fastcall cGZWinBtnAdapters::GetTooltipColor(cGZWinBtn *self, void *, uint32_t index, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetTooltipColor(index, r, g, b);
+}
+
+bool __fastcall cGZWinBtnAdapters::Flash(cGZWinBtn *self, void *, int32_t count, uint32_t interval)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::Flash(count, interval);
+}
+
+bool __fastcall cGZWinBtnAdapters::SetSound(cGZWinBtn *self, void *, uint32_t index, uint32_t sound)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetSound(index, sound);
+}
+
+uint32_t __fastcall cGZWinBtnAdapters::GetSound(cGZWinBtn *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetSound(index);
+}
+
+uint32_t __fastcall cGZWinBtnAdapters::SetButtonID(cGZWinBtn *self, void *, uint32_t id)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetButtonID(id);
+}
+
+uint32_t __fastcall cGZWinBtnAdapters::GetButtonID(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetButtonID();
+}
+
+bool __fastcall cGZWinBtnAdapters::SetCaption(cGZWinBtn *self, void *, const cIGZString *caption)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetCaption(caption);
+}
+
+cIGZString *__fastcall cGZWinBtnAdapters::GetButtonCaption(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::GetButtonCaption();
+}
+
+bool __fastcall cGZWinBtnAdapters::NotifyToggled(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::NotifyToggled();
+}
+
+bool __fastcall cGZWinBtnAdapters::NotifyClicked(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::NotifyClicked();
+}
+
+bool __fastcall cGZWinBtnAdapters::SetStyleBits(cGZWinBtn *self, void *, uint32_t mask, uint32_t on)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::SetStyleBits(mask, on);
+}
+
+bool __fastcall cGZWinBtnAdapters::HideTooltip(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::HideTooltip();
+}
+
+bool __fastcall cGZWinBtnAdapters::Layout(cGZWinBtn *self, void *, int32_t width, int32_t height)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::Layout(width, height);
+}
+
+void __fastcall cGZWinBtnAdapters::PlayEffect(cGZWinBtn *self, void *, uint32_t index)
+{
+    [[msvc::forceinline_calls]] self->cGZWinBtn::PlayEffect(index);
+}
+
+bool __fastcall cGZWinBtnAdapters::ShowTooltip(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::ShowTooltip();
+}
+
+void __fastcall cGZWinBtnAdapters::UpdateTextExtent(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGZWinBtn::UpdateTextExtent();
+}
+
+void __fastcall cGZWinBtnAdapters::PlaceText(cGZWinBtn *self, void *, const int32_t *rect)
+{
+    [[msvc::forceinline_calls]] self->cGZWinBtn::PlaceText(rect);
+}
+
+bool __fastcall cGZWinBtnAdapters::DrawImage(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::DrawImage();
+}
+
+bool __fastcall cGZWinBtnAdapters::DrawBevel(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinBtn::DrawBevel();
+}
+
+void __fastcall cGZWinBtnAdapters::DrawCaption(cGZWinBtn *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGZWinBtn::DrawCaption();
+}
+
+bool __fastcall cGZWinBtnAdapters::DoMessage(cGZWin *face, void *, cGZMessage *message)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::DoMessage(message);
+}
+
+bool __fastcall cGZWinBtnAdapters::Activate(cGZWin *face, void *)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::Activate();
+}
+
+bool __fastcall cGZWinBtnAdapters::Teardown(cGZWin *face, void *)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::Teardown();
+}
+
+void __fastcall cGZWinBtnAdapters::SetArea(cGZWin *face, void *, int32_t left, int32_t top, int32_t right, int32_t bottom)
+{
+    [[msvc::forceinline_calls]] Btn(face)->cGZWinBtn::SetArea(left, top, right, bottom);
+}
+
+uint32_t __fastcall cGZWinBtnAdapters::SetFlag(cGZWin *face, void *, uint32_t mask, uint32_t value)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::SetFlag(mask, value);
+}
+
+void __fastcall cGZWinBtnAdapters::SetKey(cGZWin *face, void *, uint32_t key)
+{
+    [[msvc::forceinline_calls]] Btn(face)->cGZWinBtn::SetKey(key);
+}
+
+bool __fastcall cGZWinBtnAdapters::Draw(cGZWin *face, void *)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::Draw();
+}
+
+bool __fastcall cGZWinBtnAdapters::OnKeyDown(cGZWin *face, void *, uint32_t key, uint32_t modifiers)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnKeyDown(key, modifiers);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnKeyUp(cGZWin *face, void *, uint32_t key, uint32_t modifiers)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnKeyUp(key, modifiers);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseDown(cGZWin *face, void *, int32_t x, int32_t y, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseDown(x, y, keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseDownR(cGZWin *face, void *, int32_t x, int32_t y, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseDownR(x, y, keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseUp(cGZWin *face, void *, int32_t x, int32_t y, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseUp(x, y, keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseUpR(cGZWin *face, void *, int32_t x, int32_t y, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseUpR(x, y, keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseMove(cGZWin *face, void *, int32_t x, int32_t y, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseMove(x, y, keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnCaptureChanged(cGZWin *face, void *, ifaces::cIGZWin *oldCapture,
+                                                    ifaces::cIGZWin *newCapture)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnCaptureChanged(oldCapture, newCapture);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseEnter(cGZWin *face, void *, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseEnter(keys);
+}
+
+bool __fastcall cGZWinBtnAdapters::OnMouseExit(cGZWin *face, void *, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::OnMouseExit(keys);
+}
+
+uint32_t __fastcall cGZWinBtnAdapters::GetButtonIDFromWin(cGZWin *face, void *)
+{
+    [[msvc::forceinline_calls]] return Btn(face)->cGZWinBtn::GetButtonID();
 }

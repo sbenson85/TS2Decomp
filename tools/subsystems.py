@@ -77,7 +77,7 @@ RULES = [
     (r"cSampleGrabber", "audio-video"),
     (r"^crashpad|crashpad", "third-party"),
     (r"^CMpegBase|^cRSC|Expat", "third-party"),
-    (r"nGZCommandParser|cMetaParticle|cParticlePath|cLightAttributesCommand|CommandT |cBlockCommand|cFunctionT|cCommandT", "command-parser"),
+    (r"nGZCommandParser|cMetaParticle|cParticlePath|cLightAttributesCommand|CommandT |cBlockCommand|cFunctionT|cCommandT|cGZCommandParameterSet", "command-parser"),
     (r"cGZLua|nTSSimulatorLua|cTSSimulatorLua|cTSLua|Lua5|LuaScript", "lua-scripting"),
     (r"AttributeEdithShape|EdithShapeColor", "scenegraph"),
     (r"cTSBehavior|cTSTreeSim|cTSTreeStack|cTSTreeTable|cTSTreeConstant|cTSTreeProperties|cTSInteraction|cITSTree|cITSBehavior|XPrimParam|cTSPrimitive|cTSSimAntics|BHAV|cTSTTAB", "simantics-vm"),
@@ -93,14 +93,14 @@ RULES = [
     (r"nTSWorld|cTSLot|nPathPlanner|cTSRoute|cTSTerrain|cTSNHoodTerrain|nTSSG::c.*(Roof|Wall|Floor|Fence|Pool|Terrain|Awning|Rug|Dormer|Stair|Foundation|Deck|Fireplace)|cWorld|cTSSimulatorWorld|cTSHouse|cTSLandscape", "world-lot"),
     (r"nTSSG::cNHood|cTSNeighbor|cTSNH|nTSMetaData|cTSNHood|cTSWinProcNeighbo|cTSUserToolNeighbo|cTSStoryTelling|cTSTown|cTSHood", "neighbourhood"),
     (r"cTSAudio|cGZSnd|cGZWave|cWave[A-Z]|cHit|cFreshPlayer|cGZVideo|cGZMadCow|cTSWinReia|Speex|cRZAudio|cGZMusic|cGZStream|cTSMusic", "audio-video"),
-    (r"cGZDB|cGZPersist|cTSPersist|cGZBufferResource|cGZResource|cRZResource|cGZPackedFile|cGZDirectory|cGZFile|cRZFile|cRZStream|cRZDirectory|cRZSystemFile|cRZCompress|cGZCompress|cGZResMan", "persist-dbpf"),
-    (r"cGZWWW|cRZNet|cTSWebService|cGZNet|cGZHTTP|cGZSocket|cTSTradeable|cTSAnalytics|cTSUpdate|cTSEA|cGZDownload|nGZNet", "network-web"),
+    (r"cGZDB|cGZPersist|cTSPersist|cGZBufferResource|cRZCursorResource|cRZStringResource|cSLToken|cGZResource|cRZResource|cGZPackedFile|cGZDirectory|cGZFile|cRZFile|cRZStream|cRZDirectory|cRZSystemFile|cRZCompress|cGZCompress|cGZResMan", "persist-dbpf"),
+    (r"cGZWWW|cRZNet|cRZCookieManager|cRZMessage2Net|cTSWebService|cGZNet|cGZHTTP|cGZSocket|cTSTradeable|cTSAnalytics|cTSUpdate|cTSEA|cGZDownload|nGZNet", "network-web"),
     (r"cTSCustomContent|cTSContentRegistry|cTSStringSet|cTSMaterialCatalog|cTSCatalog|cTSBinCatalog|cTSSkinCatalog|cTSLotCatalog|cTSObjectFileRef|cTSInventory|cTSObject|cTSMetaData", "objects"),
-    (r"nGZGraphic4|nRZGraphic4|nGZDrawSoftRender|cTSParticles|cTSEffects|cTSVisualEffect|cGZImage|cGZBitmap|cGZDraw|cGZFontSys|cGZFont|nGZNumerics|nGZCompGeom|cTSLightingMan|cGZSurface|cGZCanvas|cGZTexture|cGZGfx", "rendering-gfx"),
-    (r"nGZSceneGraph|nRZSceneGraph|nTSSG|cTSWinSceneGraph|cTSWinSceneDB|cTSSceneGraph|cTSCamera|cPoolWater|cTSSG", "scenegraph"),
+    (r"nGZGraphic4|nRZGraphic4|nGZDrawSoftRender|cTSParticles|cTSEffects|cTSVisualEffect|cGZImage|cGZBitmap|cGZDraw|cGZFontSys|cGZFont|nGZNumerics|nGZCompGeom|cTSLightingMan|cGZSurface|cGZCanvas|cGZTexture|cGZGfx|cGZTransientBuffer|cGZBuffer\b", "rendering-gfx"),
+    (r"nGZSceneGraph|nRZSceneGraph|nTSSG|cTSWinSceneGraph|cTSWinSceneDB|cTSSceneGraph|cTSCamera|cPoolWater|cTSSG|cRenderGroupsVisibilityQueryFilter", "scenegraph"),
     (r"cGZWin|cWin[A-Z]|cRZWin|cGZFade|cRZWinKey|cGZDebugWin|cTSWinGen|cGZPie|cGZIME|cGZ.*Mgr.*Win", "ui-windowing"),
-    (r"cTSWin|cTSUI|nTSUI|cTSMain|cTSUser|cTSGameState|cTSScriptedProgress|cTSDialog|cTSTutorial|cTSHelp|cTSToolbar|cTSPanel|cTSHUD|cTSAlbum|cTSScreen|cTSCursor|cTSWindow|cTSCallout|cTSNotification|cTSPhotoBooth|cTSPieMenu", "ui-game"),
-    (r"cTSSimulator|cTSSimSystem|cTSCommonSystem|nTSSim|nTSCommon|cTSConfiguration|cTSEvent|cTSTime|cTSClock|cTSSystem|cTSGlobal|cTSCheat|cITSCheat|cTSSaveGame|cTSGame|cTSScript", "sim-core"),
+    (r"cTSWin|cTSUI|nTSUI|cI?TSMain|cTSUser|cTSGameState|cTSScriptedProgress|cTSDialog|cTSTutorial|cTSHelp|cTSToolbar|cTSPanel|cTSHUD|cTSAlbum|cI?TSScreen|cTSCursor|cTSWindow|cTSCallout|cTSNotification|cTSPhotoBooth|cTSPieMenu", "ui-game"),
+    (r"cTSSimulator|cTSSimSystem|cTSCommonSystem|nTSSim|nTSCommon|cI?TSConfiguration|cTSEvent|cTSTime|cTSClock|cTSSystem|cTSGlobal|cTSCheat|cITSCheat|cTSSaveGame|cTSGame|cTSScript", "sim-core"),
     (r"cTSApp|cCTGFramework|cGZFrame|cGZApp|cIGZApp|cRZApp|cRZCmdLine|cGZCmdLine", "framework-gz"),
     (r"nGZLog|nGZEvent|cGZ|cRZ|cIGZ|nRZSTD|nGZ|nRZ|cHitIni|cRZIni|cRZLanguage|cRZVariant|cRZString|cCTG|cTSIniFile|cTSStatic|cIRZ", "framework-gz"),
     # The classes that would otherwise end in other-ts, by owning campaign: LL's triage (docs/subsystems.md), then lane XJ's
@@ -824,12 +824,19 @@ def build(hide=frozenset()):
         put(r, sub, "vtable:" + cname[:40])
     shared_vf = {r for r, n in names.items() if n["name"].startswith("shared_vf_")}
 
+    # Value-type string classes frequently embedded at offset +0 of plain non-polymorphic structs across every
+    # subsystem (e.g. LightingState, cTSCameraParserState::Def): storing their vftable into [ecx+0] is not evidence
+    # that the function belongs to framework-gz. Their own methods are seeded by vtable: and status:.
+    CTOR_SKIP_VALUE_CLASSES = {"cRZString", "cTSString"}
+
     # --- seeds 3: functions that store a named class's vftable address (constructors/destructors)
     pe = load_exe()
     starts = sorted(int(r, 16) for r in F)
     fsorted = [F[hex(s)] for s in starts]
     vt_class = {}  # vftable address -> (class, offset of the subobject it belongs to)
     for c in classes:
+        if class_match_string(c) in CTOR_SKIP_VALUE_CLASSES:
+            continue
         for v in c["vftables"]:
             vt_class[BASE + int(v["rva"], 16)] = (c, v.get("offset", 0))
     relocs = reloc_refs(pe)

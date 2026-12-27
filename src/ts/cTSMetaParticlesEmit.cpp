@@ -6,8 +6,7 @@
 #include "ts/cTSMetaParticlesEffect.h"
 
 #include "compgeom/ConvexMath.h"
-#include "game/game.h"
-#include "game/vtable.h"
+#include "ts/cTSCommonSystemObjects.h"
 #include "misc/X87.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
@@ -228,7 +227,7 @@ void cTSMetaParticlesEffect::EmitContinuous(float step)
 // 0xbffb30's tail is in cTSMetaParticlesEffect.cpp; this is slot 5, 0xbfe210.
 void cTSMetaParticlesEffect::AddToScene(void *stepArg, void *statsArg)
 {
-    const float step = std::bit_cast<float>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stepArg)));
+    const float step = std::bit_cast<float>(stepArg);
     int32_t *const stats = static_cast<int32_t *>(statsArg);
     const cTSMetaParticlesDescription *const d = mDescription;
 
@@ -242,7 +241,7 @@ void cTSMetaParticlesEffect::AddToScene(void *stepArg, void *statsArg)
     for (cTSParticleAttractorState &attractor : mAttractors) attractor.Follow(&mLocal);
     {
         const float k = d->mGlobalWind;
-        const Vector3 &s = *reinterpret_cast<const Vector3 *>(mSettings->mBefore);
+        const Vector3 &s = mSettings->mGlobalWind;
         mForce.x = Add(Mul(s.x, k), d->mForce.x);
         mForce.y = Add(Mul(s.y, k), d->mForce.y);
         mForce.z = Add(Mul(s.z, k), d->mForce.z);
@@ -251,9 +250,11 @@ void cTSMetaParticlesEffect::AddToScene(void *stepArg, void *statsArg)
         for (const cTSMetaWalk &walk : mWalks) walk.Apply(&mForce);
     }
     if (!mColliderState.empty() && !mCollidersPlaced) {
-        for (const cTSParticleColliderState &c : mColliders)
-            VirtualCall<void(__thiscall *)(void *, const void *, void *, void *, void *), 4>(
-                c.mObject, c.mDescription, &mLocal, &mWorld, mColliderState.data() + c.mStateOffset);
+        for (const cTSParticleColliderState &c : mColliders) {
+            auto *const state = reinterpret_cast<EffectsTransform *>(mColliderState.data() + c.mStateOffset);
+            static_cast<common_system::cITSEffectsCollider *>(c.mObject)->CopyState(const_cast<cTSParticleCollider *>(c.mDescription),
+                                                                                   &mLocal, &mWorld, state);
+        }
         mCollidersPlaced = true;
     }
     for (auto it = mParticles.begin(); it != mParticles.end();) {

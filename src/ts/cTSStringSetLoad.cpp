@@ -1,17 +1,24 @@
 // cTSStringSet: the loaders (GetStrings, GetComments, OpenResourceRecord, LoadAll), the writer (WriteStrings, Commit)
-// and IsValidUtf8. Lane DG; the record formats are in notes/feedback/DA.md ("Record format"). All /O2.
+// and IsValidUtf8. All /O2.
 #include "ts/cTSStringSet.h"
+#include "ts/cTSStringSetInternal.h"
 
 #include "app/AppInit.h"
 #include "app/AppServices2.h"
-#include "game/game.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "gz/GZCOM.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/cITSPersistSystem.h"
 #include "ifaces/ComFramework.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZPersistDBSerialRecord.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ts/cITSPersistDBRecord.h"
+#include "ts/cTSObjectFileRef.h"
+#include "ts/cTSPersistSystem.h"
 #include "ifaces/cITSPersistDBRecord.h"
 #include "ifaces/cITSStringSet.h"
 #include "rz/ServiceGetters.h"
@@ -20,56 +27,37 @@
 #include <cstring>
 #include <string>
 
+TS2_OWNED_STATIC(signed char, ff275c); // current language cache, -1 until the language service has been asked
+
 namespace {
 
-constexpr uint32_t kCurrentLanguageCache = 0xff275c; // signed char, -1 until the language service has been asked
-constexpr uint32_t kCrLfText = 0xda31d8;             // the line break the texts are stored with (read at run time)
-constexpr uint32_t kCrText = 0xda6954;               // what it is replaced by (read at run time)
+using tsstringset_detail::CurrentLanguageCache;
+using tsstringset_detail::kSegmentKind;
+using tsstringset_detail::Ref;
+using tsstringset_detail::TempString;
+
+constexpr const char *kCrLfText = "\r\n"; // the line break the texts are stored with
+constexpr const char *kCrText = "\r";     // what it is replaced by
 
 constexpr uint32_t kFileRefClass = 0xb54e37d;     // cTSObjectFileRef, framework class
 constexpr uint32_t kFileRefIid = 0xeb54e473;      // cITSObjectFileRef
 constexpr uint32_t kRecordClass = 0x2b70a71b;     // cTSPersistDBRecord, framework class
 constexpr uint32_t kRecordIid = 0x3b2271c0;       // cITSPersistDBRecord
 constexpr uint32_t kSerialRecordIid = 0xc56b8f08; // cIGZPersistDBSerialRecord
-constexpr uint32_t kSegmentKind = 0x656b8f0c;     // what FindSegment is asked for
-constexpr int kLanguageServiceGetId = 7;          // TokenLanguageService::GetLanguageId
-constexpr int kPersistGetResourceManager = 3;     // cITSPersistSystem
-constexpr int kPersistFindSegment = 34;           // cITSPersistSystem
-constexpr int kManagerOpenRecord = 39;            // cIGZPersistResourceManager
 constexpr uint32_t kOpenForRead = 4;              // cITSObjectFileRef::Open mode of the loaders
 constexpr uint32_t kRecordNameSize = 0x40;        // the name the record starts with
 constexpr signed char kBulletLanguage = 0x12;     // language byte 19 (index 18): bullets become zero-width spaces
 
-// A string living on the stack: the game's cRZString, constructed, and destroyed with its std::string.
-struct TempString : cRZString {
-    TempString() { Construct(); }
-    TempString(const TempString &) = delete;
-    TempString &operator=(const TempString &) = delete;
-};
-
-// A held COM reference (the original's smart pointers): released through slot 2 when it goes out of scope.
-struct Ref {
-    void *object = nullptr;
-    Ref() = default;
-    Ref(const Ref &) = delete;
-    Ref &operator=(const Ref &) = delete;
-    ~Ref()
-    {
-        if (object) VirtualSlot<uint32_t(__thiscall *)(void *)>(object, 2)(object);
-    }
-};
-
 // The language argument: -1 means the current language, which the language service tells once (cached in 0xff275c).
 signed char ResolveLanguage(signed char language)
 {
-    signed char *cache = GameAddress<signed char>(kCurrentLanguageCache);
-    if (*cache == -1) {
-        signed char id = static_cast<signed char>(
-            VirtualCall<int32_t(__thiscall *)(void *), kLanguageServiceGetId>(appinit::GetLanguageService()));
+    signed char &cache = CurrentLanguageCache();
+    if (cache == -1) {
+        signed char id = static_cast<signed char>(appinit::LanguageManager()->GetLanguage());
         if (id == -1 || id == 0) id = 1;
-        *cache = static_cast<signed char>(id - 1);
+        cache = static_cast<signed char>(id - 1);
     }
-    return language == -1 ? *cache : language;
+    return language == -1 ? cache : language;
 }
 
 uint32_t CStringLength(const uint8_t *text)
@@ -81,9 +69,8 @@ uint32_t CStringLength(const uint8_t *text)
 // operator=, slot 16, as in the original).
 void ReplaceLineBreaks(cRZString &text)
 {
-    const char *crlf = GameAddress<const char>(kCrLfText);
-    const char *cr = GameAddress<const char>(kCrText);
-    for (int32_t at = text.Find(crlf, 0, true); at != -1; at = text.Find(crlf, 0, true)) text.Assign(*text.Replace(at, cr, 2)->AsInterface());
+    for (int32_t at = text.Find(kCrLfText, 0, true); at != -1; at = text.Find(kCrLfText, 0, true))
+        text = *text.Replace(at, kCrText, 2)->AsInterface();
 }
 
 // Language byte 19 only: U+2022 (bullet) becomes U+200B. The search resumes at the last match, as the original does.
@@ -117,12 +104,19 @@ void FinishText(cRZString &text, signed char language)
 // resource manager. Both stay open until the references go out of scope.
 void OpenKeyRecord(const uint32_t *key, Ref &file, Ref &record)
 {
-    auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+    cIGZCOM *framework = GZCOM();
+    // ABI: GetClassObject returns bool in al (upper eax bits undefined).
     if (static_cast<uint8_t>(framework->GetClassObject(kFileRefClass, kFileRefIid, &file.object)) != 0) {
-        auto *fileRef = As<ifaces::cITSObjectFileRef>(file.object);
-        if (fileRef->Open(key[1], kOpenForRead) == 0) fileRef->OpenRecord(key[0], key[2], &record.object);
+        auto *fileRef = As<cITSObjectFileRef>(file.object);
+        cITSPersistDBRecord *opened = nullptr;
+        if (fileRef->Open(key[1], kOpenForRead) == 0) fileRef->OpenRecord(key[0], key[2], &opened);
+        record.object = opened;
     }
-    if (record.object == nullptr && (key[2] & 0xffff0000) != 0) cTSStringSet::OpenResourceRecord(key, &record.object);
+    if (record.object == nullptr && (key[2] & 0xffff0000) != 0) {
+        cITSPersistDBRecord *opened = nullptr;
+        cTSStringSet::OpenResourceRecord(key, &opened);
+        record.object = opened;
+    }
 }
 
 // ---- GetStrings: one parser per record format ----
@@ -170,18 +164,18 @@ void ReadTextsFFFE(cRZStringVector *list, const uint8_t *data, signed char langu
 void ReadTextsFFF6(cRZStringVector *list, ifaces::cITSPersistDBRecord *record, signed char language)
 {
     ifaces::cIGZIStream *in = record->GetIStream();
-    int16_t format, languageCount;
+    int16_t format = 0, languageCount = 0; // the stream locals start at 0 (uninitialised in the original)
     in->GetSint16(&format); // the format word again
     in->GetSint16(&languageCount);
     for (int16_t i = 0; i < languageCount; ++i) {
-        signed char entryLanguage;
-        int16_t count;
+        signed char entryLanguage = 0;
+        int16_t count = 0;
         in->GetSint8(&entryLanguage);
         in->GetSint16(&count);
         for (int16_t j = 0; j < count; ++j) {
             TempString text, comment;
-            uint8_t ignoredUnsigned;
-            signed char ignoredSigned;
+            uint8_t ignoredUnsigned = 0;
+            signed char ignoredSigned = 0;
             in->GetUint8(&ignoredUnsigned);
             in->GetSint8(&ignoredSigned);
             in->GetGZStr(text.AsInterface());
@@ -203,8 +197,8 @@ void ReadTextsOld(cRZStringVector *list, const uint8_t *data, signed char langua
     const uint32_t count = static_cast<uint32_t>(data[0]) << 8 | data[1];
     for (uint32_t i = 0; i < count; ++i) {
         const int32_t length = static_cast<signed char>(p[0]); // ORIGINAL-BUG: a length byte >= 0x80 is negative (huge string, throws)
-        // ORIGINAL-BUG: the original means to turn the code-page bytes 0xA1 and 0xD5 into 'o' and an apostrophe in the
-        // record's buffer, but compares a signed char with 0xA1 / 0xD5, which never matches: the loop changes nothing.
+        // ORIGINAL-BUG: the original attempts to remap code-page bytes 0xA1 and 0xD5 to 'o' and an apostrophe in the
+        // record's buffer, but compares a signed char against 0xA1 / 0xD5, which never matches so the loop is a no-op.
         TempString item;
         item.mString.assign(reinterpret_cast<const char *>(p + 1), static_cast<size_t>(length));
         FinishText(item, language);
@@ -244,18 +238,18 @@ void ReadCommentsFFFE(cRZStringVector *list, const uint8_t *data)
 void ReadCommentsFFF6(cRZStringVector *list, ifaces::cITSPersistDBRecord *record, signed char language)
 {
     ifaces::cIGZIStream *in = record->GetIStream();
-    int16_t format, languageCount;
+    int16_t format = 0, languageCount = 0; // as in ReadTextsFFF6
     in->GetSint16(&format);
     in->GetSint16(&languageCount);
     for (int16_t i = 0; i < languageCount; ++i) {
-        signed char entryLanguage;
-        int16_t count;
+        signed char entryLanguage = 0;
+        int16_t count = 0;
         in->GetSint8(&entryLanguage);
         in->GetSint16(&count);
         for (int16_t j = 0; j < count; ++j) {
             TempString text, comment;
-            uint8_t ignoredUnsigned;
-            signed char ignoredSigned;
+            uint8_t ignoredUnsigned = 0;
+            signed char ignoredSigned = 0;
             in->GetUint8(&ignoredUnsigned);
             in->GetSint8(&ignoredSigned);
             in->GetGZStr(text.AsInterface());
@@ -312,55 +306,60 @@ bool cTSStringSet::IsValidUtf8(const uint8_t *bytes, int32_t length)
 // cITSPersistDBRecord is used as it is; a serial record (cIGZPersistDBSerialRecord) is copied into a new one. Either way the
 // position ends after the name (at most 0x40 bytes in). True once the manager has the record, even if neither interface
 // answered (then *record stays as the caller had it).
-bool cTSStringSet::OpenResourceRecord(const uint32_t *key, void **record)
+bool cTSStringSet::OpenResourceRecord(const uint32_t *key, cITSPersistDBRecord **record)
 {
     Ref dbRecord;
-    void *persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    void *manager = VirtualSlot<void *(__thiscall *)(void *)>(persist, kPersistGetResourceManager)(persist);
-    using OpenRecordFn = uint32_t(__thiscall *)(void *, const uint32_t *, void **, uint32_t);
-    if (static_cast<uint8_t>(VirtualSlot<OpenRecordFn>(manager, kManagerOpenRecord)(manager, key, &dbRecord.object, 0)) == 0)
+    auto *persist = As<::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
+    auto *manager = As<::cIGZPersistResourceManager>(persist->GetResourceManager());
+    ::cIGZPersistDBRecord *opened = nullptr;
+    if (manager->OpenRecord(*reinterpret_cast<const cGZPersistResourceKey *>(key), &opened, 0) == 0)
         return false;
+    dbRecord.object = opened;
 
-    using QueryFn = uint32_t(__thiscall *)(void *, uint32_t, void **);
-    using SeekPastNameFn = uint32_t(__thiscall *)(void *, uint32_t);
     const auto seekPastName = [&]() {
-        // The position after the name: own position plus the bytes left, capped at 0x40, then slot 13; slot 16(0).
-        const uint32_t position = VirtualSlot<uint32_t(__thiscall *)(void *)>(*record, 12)(*record);
-        const uint32_t bytesLeft = VirtualSlot<uint32_t(__thiscall *)(void *)>(*record, 10)(*record);
+        // The position after the name: own header size plus the bytes left, capped at 0x40; data position reset to 0.
+        cITSPersistDBRecord *rec = *record;
+        const uint32_t position = rec->GetHeaderSize();
+        const uint32_t bytesLeft = rec->GetDataSize();
         const uint32_t total = position + bytesLeft;
-        VirtualSlot<SeekPastNameFn>(*record, 13)(*record, total < kRecordNameSize ? total : kRecordNameSize);
-        VirtualSlot<SeekPastNameFn>(*record, 16)(*record, 0);
+        rec->SetHeaderSize(total < kRecordNameSize ? total : kRecordNameSize);
+        rec->SetDataPosition(0);
     };
-    if (static_cast<uint8_t>(VirtualSlot<QueryFn>(dbRecord.object, 0)(dbRecord.object, kRecordIid, record)) != 0) {
+    auto *dbUnknown = static_cast<cIGZUnknown *>(dbRecord.object);
+    void *raw = nullptr;
+    if (dbUnknown->QueryInterface(kRecordIid, &raw)) {
+        *record = static_cast<cITSPersistDBRecord *>(raw);
         seekPastName();
         return true;
     }
     Ref serial;
-    if (static_cast<uint8_t>(VirtualSlot<QueryFn>(dbRecord.object, 0)(dbRecord.object, kSerialRecordIid, &serial.object)) != 0) {
+    if (dbUnknown->QueryInterface(kSerialRecordIid, &serial.object)) {
         auto *serialRecord = As<ifaces::cIGZPersistDBSerialRecord>(serial.object);
         const uint32_t size = serialRecord->GetSize();
-        As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(kRecordClass, kRecordIid, record);
-        auto *copy = As<ifaces::cITSPersistDBRecord>(*record);
-        VirtualSlot<SeekPastNameFn>(copy, 21)(copy, size); // reserve and set the size
+        void *created = *record;
+        GZCOM()->GetClassObject(kRecordClass, kRecordIid, &created);
+        *record = static_cast<cITSPersistDBRecord *>(created);
+        cITSPersistDBRecord *copy = *record;
+        copy->Resize(size);
         // The buffer is the record's current data; the original pushes `size` before this call and the data call leaves it
         // on the stack as the second argument of the field read.
-        serialRecord->GetFieldVoid(copy->GetCurrentData(), size);
-        const void *dbKey = VirtualSlot<const void *(__thiscall *)(void *)>(dbRecord.object, 3)(dbRecord.object);
-        copy->SetKey(static_cast<const cGZPersistResourceKey *>(dbKey));
+        serialRecord->GetFieldVoid(copy->GetData(), size);
+        auto *dbRec = As<::cIGZPersistDBRecord>(dbRecord.object);
+        copy->SetKey(dbRec->GetKey());
         seekPastName();
-        VirtualSlot<uint32_t(__thiscall *)(void *)>(dbRecord.object, 6)(dbRecord.object); // Close
+        dbRec->Close();
     }
     return true;
 }
 
-cRZStringVector *cTSStringSet::GetStrings(signed char language)
+cTSStringSetStringList *cTSStringSet::GetStrings(signed char language)
 {
     language = ResolveLanguage(language);
     const auto found = mStrings.find(language);
     if (found != mStrings.end()) return &found->second;
     if (mKey[1] == 0) return nullptr;
     // The language's entry exists from here on, even when the record cannot be read (a later call gets the empty list).
-    cRZStringVector *list = &mStrings[language];
+    cTSStringSetStringList *list = &mStrings[language];
 
     Ref file, record;
     OpenKeyRecord(mKey, file, record);
@@ -390,13 +389,13 @@ cRZStringVector *cTSStringSet::GetStrings(signed char language)
     }
 }
 
-cRZStringVector *cTSStringSet::GetComments(signed char language)
+cTSStringSetStringList *cTSStringSet::GetComments(signed char language)
 {
     language = ResolveLanguage(language);
     const auto found = mComments.find(language);
     if (found != mComments.end()) return &found->second;
     if (mKey[1] == 0) return nullptr;
-    cRZStringVector *list = &mComments[language];
+    cTSStringSetStringList *list = &mComments[language];
 
     Ref file, record;
     OpenKeyRecord(mKey, file, record);
@@ -445,9 +444,8 @@ void cTSStringSet::LoadAll()
 
 // 0x1ef4e0: 0xFFFD, the total count, then per language {language + 1, text, 0, comment, 0}, the comments of that language
 // (or, without any, those of language 0). Only the languages loaded so far are written.
-bool cTSStringSet::WriteStrings(void *stream)
+bool cTSStringSet::WriteStrings(ifaces::cIGZOStream *out)
 {
-    auto *out = static_cast<ifaces::cIGZOStream *>(stream);
     out->SetSint16(-3);
     int32_t total = 0;
     for (const auto &entry : mStrings) total += entry.second.Count();
@@ -479,25 +477,35 @@ bool cTSStringSet::WriteStrings(void *stream)
 // tested by anyone). A record that could not be made is still handed to AddRecord as null.
 uint32_t cTSStringSet::Commit()
 {
-    As<ifaces::cITSStringSet>(this)->LoadAll();
+    LoadAll();
     Ref segment;
-    void *persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    using FindSegmentFn = uint32_t(__thiscall *)(void *, const uint32_t *, uint32_t, void **);
-    if (static_cast<uint8_t>(VirtualSlot<FindSegmentFn>(persist, kPersistFindSegment)(persist, mKey, kSegmentKind, &segment.object)) == 0)
+    auto *persist = As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
+    if (persist->FindSegment(reinterpret_cast<const ::cGZPersistResourceKey *>(mKey), kSegmentKind, &segment.object) == 0)
         return 0;
 
     Ref record;
-    if (static_cast<uint8_t>(As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(kRecordClass, kRecordIid, &record.object)) != 0) {
+    // ABI: GetClassObject returns bool in al (upper eax bits undefined).
+    if (static_cast<uint8_t>(GZCOM()->GetClassObject(kRecordClass, kRecordIid, &record.object)) != 0) {
         auto *rec = As<ifaces::cITSPersistDBRecord>(record.object);
         rec->GetPosition(); // the result is not used
         WriteStrings(rec->GetOStream());
     }
     Ref file;
-    As<ifaces::ComFramework>(GetDirectorFrameworkObject())->GetClassObject(kFileRefClass, kFileRefIid, &file.object);
-    auto *fileRef = As<ifaces::cITSObjectFileRef>(file.object);
+    GZCOM()->GetClassObject(kFileRefClass, kFileRefIid, &file.object);
+    auto *fileRef = As<cITSObjectFileRef>(file.object);
     fileRef->Open(mKey[1], 0);
-    fileRef->AddRecord(static_cast<ifaces::cITSPersistDBRecord *>(record.object), mKey[0],
+    fileRef->AddRecord(As<::cITSPersistDBRecord>(record.object), mKey[0],
         static_cast<uint16_t>(mKey[2]), mName.AsInterface(), 1);
     fileRef->Close(0);
     return 0;
+}
+
+void __fastcall cTSStringSetAdapters::LoadAll(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] self->Self::LoadAll();
+}
+
+uint32_t __fastcall cTSStringSetAdapters::Commit(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->Self::Commit();
 }

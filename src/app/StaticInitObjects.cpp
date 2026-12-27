@@ -5,6 +5,7 @@
 #include "app/StaticInit.h"
 
 #include "game/game.h"
+#include "game/owned.h"
 #include "gz/PixelFormat.h"
 #include "gz/PixelFormatStore.h"
 #include "rz/cRZCriticalSection.h"
@@ -123,17 +124,17 @@ void DestroyPixelFormat(const PixelFormatStatic &e)
     using namespace nGZGraphic4;
     void *object = GameAddress<void>(e.storage);
     if (e.spec == kUnknownFormatSpec) {
-        static_cast<cPixelFormatUnknown *>(object)->DeletingDestructor(0);
+        static_cast<cPixelFormatUnknown *>(object)->cPixelFormatUnknown::~cPixelFormatUnknown();
         return;
     }
     switch (kStaticFormatSpecs[e.spec].kind) {
-    case StaticKind::Base: static_cast<cPixelFormat *>(object)->DeletingDestructor(0); break;
-    case StaticKind::ARGB: static_cast<cPixelFormatARGB *>(object)->DeletingDestructor(0); break;
-    case StaticKind::AlphaLuminance: static_cast<cPixelFormatAlphaLuminance *>(object)->DeletingDestructor(0); break;
-    case StaticKind::YUV: static_cast<cPixelFormatYUV *>(object)->DeletingDestructor(0); break;
-    case StaticKind::DepthStencil: static_cast<cPixelFormatDepthStencil *>(object)->DeletingDestructor(0); break;
-    case StaticKind::ABGRFloat: static_cast<cPixelFormatABGRFloat *>(object)->DeletingDestructor(0); break;
-    case StaticKind::DXT: static_cast<cPixelFormatDXT *>(object)->DeletingDestructor(0); break;
+    case StaticKind::Base: static_cast<cPixelFormat *>(object)->cPixelFormat::~cPixelFormat(); break;
+    case StaticKind::ARGB: static_cast<cPixelFormatARGB *>(object)->cPixelFormatARGB::~cPixelFormatARGB(); break;
+    case StaticKind::AlphaLuminance: static_cast<cPixelFormatAlphaLuminance *>(object)->cPixelFormatAlphaLuminance::~cPixelFormatAlphaLuminance(); break;
+    case StaticKind::YUV: static_cast<cPixelFormatYUV *>(object)->cPixelFormatYUV::~cPixelFormatYUV(); break;
+    case StaticKind::DepthStencil: static_cast<cPixelFormatDepthStencil *>(object)->cPixelFormatDepthStencil::~cPixelFormatDepthStencil(); break;
+    case StaticKind::ABGRFloat: static_cast<cPixelFormatABGRFloat *>(object)->cPixelFormatABGRFloat::~cPixelFormatABGRFloat(); break;
+    case StaticKind::DXT: static_cast<cPixelFormatDXT *>(object)->cPixelFormatDXT::~cPixelFormatDXT(); break;
     }
 }
 
@@ -201,10 +202,15 @@ void __cdecl InitLock(const void *lockStatic)
     gRegisterAtExit(kLockThunks[&e - kLocks]);
 }
 
+// The jitter source the lighting owns (sg/cLightingManagerDetail.h): in an image-free program the object is ours, not
+// the image's cell, so its start-up goes through the owned symbol.
+TS2_OWNED_STATIC(cRZRandom, 10d93f0);
+
 void __cdecl InitRandom(const void *randomStatic)
 {
     const auto &e = *static_cast<const RandomStatic *>(randomStatic);
-    GameAddress<cRZRandom>(e.storage)->ConstructAt(UINT32_MAX, e.callSite);
+    cRZRandom *const random = e.storage == 0x10d93f0 ? &ts2_rva_10d93f0 : GameAddress<cRZRandom>(e.storage);
+    random->ConstructAt(UINT32_MAX, e.callSite);
 }
 
 const PixelFormatStatic *PixelFormatStatics(size_t *count)

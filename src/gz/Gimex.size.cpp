@@ -1,8 +1,6 @@
 // Gimex's codec table and dispatchers (lane LX). Layout and contracts: src/gz/Gimex.h.
 #include "gz/GimexFormats.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "ifaces/cIGZFile.h"
 #include "rz/cRZCriticalSection.h"
 
@@ -13,8 +11,10 @@ namespace gimex {
 
 namespace {
 
-constexpr uint32_t kLock = 0x10e6918;     // the Gimex lock (a static cRZCriticalSection)
 constexpr uint32_t kMaxExtension = 0x400; // FindFormatByExtension's buffer: '.', the extension, its NUL
+constexpr uint32_t kNullFourcc = 0x4e554c4c;   // "LLUN" in memory
+constexpr uint32_t kNullVersion = 0x159;       // as every codec's
+constexpr uint32_t kNullAboutFlags = 0x1000;
 
 int32_t sCurrentFormat = 0;
 
@@ -49,9 +49,7 @@ struct Table {
 
     Table() : rows{}
     {
-        // The null codec's about (0x87d9d2: "NULL", its notes from the game's strings) is the codecs' code.
-        const Codec null{OriginalAddress<AboutFn, 0x87d9d2>(), &NullIs, &NullOpen, &NullInfo, &NullRead, &NullClose,
-                         &NullOpen, &NullWrite, &NullClose};
+        const Codec null{&NullAbout, &NullIs, &NullOpen, &NullInfo, &NullRead, &NullClose, &NullOpen, &NullWrite, &NullClose};
         for (int32_t i = 0; i < kRows; ++i) rows[i] = null;
         rows[1] = {&fsh::NewAbout, &fsh::Probe,                                               // FSH
                    &fsh::Open, &fsh::GetInfo,
@@ -87,6 +85,27 @@ const Codec &Current()
 
 } // namespace
 
+About *__stdcall NullAbout()
+{
+    About *about = static_cast<About *>(Allocate(sizeof(About)));
+    if (about != nullptr) {
+        std::memset(about, 0, sizeof(About));
+        about->size = sizeof(About);
+        about->fourcc = kNullFourcc;
+        about->version = kNullVersion;
+        about->flags = kNullAboutFlags;
+        about->defaultQuality = 100;
+        // A developer credit string from the original binary, kept verbatim; the C++ around it is clean-room
+        // reverse engineering, not that author's source.
+        std::strcpy(about->author, "Colin Andrews");
+        std::strcpy(about->revision, "0");
+        std::strcpy(about->shortName, "Null");
+        std::strcpy(about->typeName, "Not");
+        std::strcpy(about->description, "Not Gimex");
+    }
+    return about;
+}
+
 const Codec *Codecs()
 {
     static const Table table;
@@ -100,12 +119,12 @@ int32_t CurrentFormat()
 
 void Lock()
 {
-    GameAddress<cRZCriticalSection>(kLock)->Lock();
+    ts2_rva_10e6918.Lock();
 }
 
 void Unlock()
 {
-    GameAddress<cRZCriticalSection>(kLock)->Unlock();
+    ts2_rva_10e6918.Unlock();
 }
 
 int32_t __cdecl FormatCount()
@@ -142,19 +161,19 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *pat
     return Current().open(out, stream, path, flag);
 }
 
-Info *__stdcall GetInfo(Instance *instance, int32_t frame)
+Info *__stdcall Instance::GetInfo(int32_t frame)
 {
-    return Current().info(instance, frame);
+    return Current().info(this, frame);
 }
 
-bool __stdcall Read(Instance *instance, Info *info, void *pixels, int32_t pitch)
+bool __stdcall Instance::Read(Info *info, void *pixels, int32_t pitch)
 {
-    return Current().read(instance, info, pixels, pitch) != 0;
+    return Current().read(this, info, pixels, pitch) != 0;
 }
 
-bool __stdcall Close(Instance *instance)
+bool __stdcall Instance::Close()
 {
-    return Current().close(instance) != 0;
+    return Current().close(this) != 0;
 }
 
 int32_t __stdcall WOpen(Instance **out, ifaces::cIGZFile *stream, const char *path, int32_t flag)
@@ -162,14 +181,14 @@ int32_t __stdcall WOpen(Instance **out, ifaces::cIGZFile *stream, const char *pa
     return Current().wopen(out, stream, path, flag);
 }
 
-bool __stdcall Write(Instance *instance, const Info *info, const void *pixels, int32_t pitch)
+bool __stdcall Instance::Write(const Info *info, const void *pixels, int32_t pitch)
 {
-    return Current().write(instance, info, pixels, pitch) != 0;
+    return Current().write(this, info, pixels, pitch) != 0;
 }
 
-bool __stdcall WClose(Instance *instance)
+bool __stdcall Instance::WClose()
 {
-    return Current().wclose(instance) != 0;
+    return Current().wclose(this) != 0;
 }
 
 int32_t __cdecl CompareNoCase(const char *a, const char *b)

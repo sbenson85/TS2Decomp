@@ -18,29 +18,35 @@
 //
 // Every object the manager reaches is a recording fake (tests/ts_services_fixture.h); the callees that are other classes'
 // code are stood in for on both sides: the message-id walks (0x1c0458 / 0x1c081e), the stopwatch's Start / Elapsed
-// (0x1c982b / 0x1c9256), cRZVersion's constructor / GetMemory / destructor (0x1c98d6 / 0x1c9c01 / 0x1c9901), the log line
-// (cRZStd's slot 2, vtable 0xda3e6c: logged with its file, line, channel, level, format and arguments by content) and
-// cRZString's Sprintf (slot 31 of 0xd9b470); on the image (original code on both sides): the sound probe 0x9c5b7e,
-// BuildResourceMaps 0x22cf55 (a stand-in that fills the key maps, lists, caches, filters, groups and segments the same way
-// on both sides), the memory record 0x22b41e, the two decoders 0xb22549 / 0xb22c42, the memory buffer 0x23b4a8 and its fill
-// 0x21b2e2. Compared after every operation: the result, the event log, every field (the never-written bytes too: both blocks
+// (0x1c982b / 0x1c9256), cRZVersion's GetMemory (0x1c9c01; on the original side its constructor and destructor 0x1c98d6 /
+// 0x1c9901 too: they reach the system), the log line (cRZStd's slot 2, vtable 0xda3e6c: logged with its file, line, channel,
+// level, format and arguments by content), cRZString's Sprintf (slot 31 of 0xd9b470), the sound probe (0x9c5b7e) and
+// BuildResourceMaps (0x22cf55: a stand-in that fills the key maps, lists, caches, filters, groups and segments the same way
+// on both sides; tests/ts_audio_resource_maps.cpp runs the real one). The memory buffers and records and the two data
+// sources (tests/ts_audio_resource_memory.cpp, tests/gz_snd_segment_data_sources.cpp) are the real ones of each side, over
+// a real stream with a wave file, an .xa file or neither. Compared after every operation: the result (a data source by its
+// class, its size and what it reads), the event log, every field (the never-written bytes too: both blocks
 // start as 0xc5), the key maps and caches (list order, buckets as list indices, mask, size), the lists, the cursor, the
 // groups, the segments, the filters and every fake's count.
 //
 // AudioKeyFilter_Run: the filter alone (constructor 0x22b17a, IsKeyIncluded 0x22df58, its QueryInterface / AddRef / Release,
 // the deleting destructor 0x22b76c), built by the original constructor on the heap against ours.
 #include "code_patch.h"
+#include "rz/ServiceGetters.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
 #include "app/ReportFinish.h"
 #include "audio/cTSAudioResourceManager.h"
+#include "audio/cTSAudioResourceMemory.h"
 #include "game/game.h"
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocate
+#include "gz/cGZSndSegmentDataSources.h"
+#include "gz/cIGZPersistDBSegment.h"
 #include "misc/UtilitiesC.h"
-#include "rz/MiscHelpersA.h"
-#include "rz/MiscHelpersB.h"
+#include "rz/cRZStd.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
 
@@ -55,7 +61,7 @@
 
 namespace audiores_test {
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
-constexpr svcfx::ValueKinds kValueKinds[] = {{9, "d"}, {10, "d"}, {11, "d"}, {12, "d"}};
+constexpr svcfx::ValueKinds kValueKinds[] = {{9, "d"}, {12, "d"}};
 
 using svcfx::Blob;
 using svcfx::Ev;
@@ -67,8 +73,8 @@ using Mgr = cTSAudioResourceManager;
 constexpr uint32_t kTag = 0x7e000000; // the manager under test
 
 enum : unsigned {
-    kService = 0, kComFw, kProbe, kPersist, kRM, kRecord, kNamer, kData, kStream, kDec0, kDecA, kDecB, kDec3, kMsg, kPayload,
-    kStd, kEvent, kSegObj, kSegKeys, kRes0, kRes1, kMemRecord, kBuffer, kSegRef,
+    kService = 0, kComFw, kProbe, kPersist, kRM, kRecord, kNamer, kData, kDec0 = 9, kDec3 = 12, kMsg, kPayload,
+    kStd, kEvent, kSegObj, kSegKeys, kRes0, kRes1, kSource, kUnused, kSegRef,
 };
 
 std::mt19937 gRng;
@@ -106,7 +112,7 @@ void LogKey(const void *key)
 uint32_t HandOut(uint32_t out, Obj &obj)
 {
     ++obj.refs;
-    *reinterpret_cast<void **>(uintptr_t(out)) = &obj;
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(out))) = &obj;
     return 1;
 }
 
@@ -145,26 +151,16 @@ uint32_t __fastcall StandElapsed(const cRZStopwatch *, void *)
     return gElapsed++;
 }
 
-appbase::cRZVersion *__fastcall StandVersion(appbase::cRZVersion *self, void *)
-{
-    Ev(0x1c98d6);
-    std::memset(self, 0x5a, sizeof(*self));
-    return self;
-}
-uint8_t __fastcall StandMemory(const appbase::cRZVersion *self, void *, uint32_t *total, uint32_t *available)
+appbase::cRZVersion *__fastcall StandVersion(appbase::cRZVersion *self, void *) { return self; }
+void __fastcall StandVersionEnd(appbase::cRZVersion *, void *) {}
+uint8_t __fastcall StandMemory(const appbase::cRZVersion *, void *, uint32_t *total, uint32_t *available)
 {
     Ev(0x1c9c01);
-    Ev(*reinterpret_cast<const uint32_t *>(self));
     Ev(*total);
     Ev(*available);
     *total = gWorld.memory;
     *available = 0x40;
     return 1;
-}
-void __fastcall StandVersionEnd(appbase::cRZVersion *self, void *)
-{
-    Ev(0x1c9901);
-    Ev(*reinterpret_cast<const uint32_t *>(self));
 }
 
 // The log line: cRZStd's slot 2 (cdecl: the object, channel, level, format, arguments). The arguments by the format: %s
@@ -198,11 +194,11 @@ void LogFormatted(const char *format, va_list args)
 void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *format, ...)
 {
     Ev(0x10600);
-    Ev(self->mFirst - P(GameAddress<void>(0)));
-    Ev(self->mSecond);
+    LogText(self->mFile);
+    Ev(self->mLine);
     Ev(channel);
     Ev(level);
-    Ev(P(format) - P(GameAddress<void>(0)));
+    LogText(format);
     va_list args;
     va_start(args, format);
     LogFormatted(format, args);
@@ -212,7 +208,7 @@ void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char 
 void __cdecl StandSprintf(cRZString *self, const char *format, ...)
 {
     Ev(0x10631);
-    Ev(P(format) - P(GameAddress<void>(0)));
+    LogText(format);
     va_list args;
     va_start(args, format);
     va_list copy;
@@ -227,7 +223,8 @@ void __cdecl StandSprintf(cRZString *self, const char *format, ...)
 struct VtablePatch {
     void **slot;
     void *saved;
-    VtablePatch(uint32_t vtable, unsigned index, void *stand) : slot(GameAddress<void *>(vtable + index * 4))
+    VtablePatch(uint32_t vtable, unsigned index, void *stand) : VtablePatch(GameAddress<void *>(vtable), index, stand) {}
+    VtablePatch(void **table, unsigned index, void *stand) : slot(table + index)
     {
         DWORD old;
         VirtualProtect(slot, 4, PAGE_READWRITE, &old);
@@ -241,37 +238,106 @@ struct VtablePatch {
 
 void *__cdecl StandProbe() { return gWorld.probe ? &F(kProbe) : nullptr; }
 
-// The constructors of the game objects the manager makes: the memory is freed, a fake stands for the object.
-void *__fastcall StandMemoryRecord(void *memory, void *, void *buffer)
+// ---- the sounds ----
+
+using Buffer = cTSAudioResourceMemoryBuffer;
+
+std::vector<uint8_t> gSound; // the sound every record of the seed has
+
+void Append(std::vector<uint8_t> &bytes, const void *data, size_t size)
 {
-    Ev(0x22b41e);
-    Ev(svcfx::Norm(P(buffer)));
-    ::operator delete(memory);
-    return &F(kMemRecord);
+    const auto *const from = static_cast<const uint8_t *>(data);
+    bytes.insert(bytes.end(), from, from + size);
 }
-void *__fastcall StandDecoderA(void *memory, void *)
+void AppendWord(std::vector<uint8_t> &bytes, uint32_t word) { Append(bytes, &word, 4); }
+
+// A wave file, an .xa file, or neither.
+void MakeSound(std::mt19937 &rng)
 {
-    Ev(0xb22549);
-    ::operator delete(memory);
-    return &F(kDecA);
+    gSound.clear();
+    const uint16_t channels = uint16_t(1 + rng() % 2);
+    const uint32_t rate = 22050;
+    const auto appendFormat = [&](uint16_t tag, uint16_t bits) {
+        const uint16_t words[] = {tag, channels};
+        const uint16_t tail[] = {uint16_t(channels * bits / 8), bits};
+        Append(gSound, words, 4);
+        AppendWord(gSound, rate);
+        AppendWord(gSound, rate * channels * bits / 8);
+        Append(gSound, tail, 4);
+    };
+    const uint32_t kind = rng() % 3, size = 4 * (8 + rng() % 40);
+    if (kind == 0) {
+        Append(gSound, "RIFF", 4);
+        AppendWord(gSound, 36 + size);
+        Append(gSound, "WAVEfmt ", 8);
+        AppendWord(gSound, 16);
+        appendFormat(1, 16);
+        Append(gSound, "data", 4);
+        AppendWord(gSound, size);
+    } else if (kind == 1) {
+        Append(gSound, "XA\0\0", 4);
+        AppendWord(gSound, size);
+        appendFormat(1, 16);
+    }
+    for (uint32_t i = 0; i < 400; ++i) gSound.push_back(uint8_t(rng() % 0x34)); // predictors 0..3
 }
-void *__fastcall StandDecoderB(void *memory, void *)
+
+// The record a buffer is loaded from.
+uint32_t SourceQuery(Obj *self, uint32_t *a)
 {
-    Ev(0xb22c42);
-    ::operator delete(memory);
-    return &F(kDecB);
+    ++self->refs;
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(a[1]))) = self;
+    return 1;
 }
-void *__fastcall StandBuffer(void *memory, void *)
+uint32_t SourceRead(Obj *, uint32_t *a)
 {
-    Ev(0x23b4a8);
-    ::operator delete(memory);
-    return &F(kBuffer);
+    std::memcpy(reinterpret_cast<void *>(uintptr_t(a[0])), gSound.data(), a[1]);
+    return 1;
 }
-void __fastcall StandFill(void *buffer, void *, void *stream)
+Buffer *NewSoundBuffer()
 {
-    Ev(0x21b2e2);
-    Ev(svcfx::Norm(P(buffer)));
-    Ev(svcfx::Norm(P(stream)));
+    auto *const buffer = new Buffer;
+    const size_t logged = svcfx::gEv.size();
+    buffer->Load(reinterpret_cast<cIGZUnknown *>(&F(kSource)));
+    svcfx::gEv.resize(logged);
+    return buffer;
+}
+
+// The stream the segments' records hand out: at any position, and its rewinds logged.
+class SoundStream : public cTSAudioResourceMemorySerialRecord {
+public:
+    using cTSAudioResourceMemorySerialRecord::cTSAudioResourceMemorySerialRecord;
+    bool SeekAbsolute(uint32_t position) override
+    {
+        Ev(0x55);
+        Ev(position);
+        return cTSAudioResourceMemorySerialRecord::SeekAbsolute(position);
+    }
+    void MoveTo(uint32_t position) { cTSAudioResourceMemorySerialRecord::SeekAbsolute(position); }
+};
+SoundStream *gStream;
+
+uint32_t HandOutStream(uint32_t out)
+{
+    gStream->MoveTo(Draw(3) ? 0 : 1 + Draw(100));
+    gStream->AddRef();
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(out))) = static_cast<cIGZPersistDBSerialRecord *>(gStream);
+    return 1;
+}
+uint32_t StreamReferences()
+{
+    gStream->AddRef();
+    return gStream->Release();
+}
+uint32_t WhichStream(uint32_t pointer)
+{
+    if (!pointer) return 0;
+    return pointer == P(static_cast<cIGZPersistDBSerialRecord *>(gStream)) ? 1 : 2; // else a preloaded sound's record
+}
+uint32_t SetStream(Obj *, uint32_t *a)
+{
+    Ev(WhichStream(a[0]));
+    return 0x333;
 }
 
 // BuildResourceMaps: fills the manager's containers (the same types on both sides, so the same layout) from the op's
@@ -306,10 +372,11 @@ void __fastcall StandBuildMaps(uint8_t *self, void *)
         for (unsigned k = 0; k < n; ++k) {
             const cGZPersistResourceKey &key = gKeys[Draw(20)];
             const uint64_t id = uint64_t(key.resource) << 32 | key.instance;
-            (*caches[i])[id].Assign(reinterpret_cast<cIGZUnknown *>(&F(Draw(2) ? kRes0 : kRes1)));
+            cIGZUnknown *const resource = i == 2 ? NewSoundBuffer() : reinterpret_cast<cIGZUnknown *>(&F(Draw(2) ? kRes0 : kRes1));
+            (*caches[i])[id].Assign(resource);
         }
     }
-    if (Draw(2)) m.mSegments[Draw(5)].Assign(reinterpret_cast<cIGZUnknown *>(&F(kSegRef)));
+    if (Draw(2)) m.mSegments[Draw(5)].Assign(reinterpret_cast<cIGZPersistDBSegment *>(&F(kSegRef)));
 }
 
 // ---- fake handlers ----
@@ -347,13 +414,12 @@ uint32_t GetRecord(Obj *, uint32_t *a)
     return HandOut(a[1], F(kRecord));
 }
 // QueryInterface on a roll: the record gives the namer (0x856c8cf7), the data the stream (0xc56b8f08), the resources and
-// the buffer themselves; the memory record always the stream (the original uses it unchecked: 0x22be08).
+// the segment objects themselves.
 uint32_t Query(Obj *self, uint32_t *a)
 {
-    if (self == &F(kMemRecord)) return HandOut(a[1], F(kStream));
     if (Draw(5) == 0) return 0x3300u;
     if (self == &F(kRecord)) return a[0] == 0x856c8cf7 ? HandOut(a[1], F(kNamer)) : 0x3302u;
-    if (self == &F(kData)) return a[0] == 0xc56b8f08 ? HandOut(a[1], F(kStream)) : 0x3302u;
+    if (self == &F(kData)) return a[0] == 0xc56b8f08 ? HandOutStream(a[1]) : 0x3302u;
     if (self == &F(kSegObj)) return a[0] == 0x656b8f0c ? HandOut(a[1], F(kSegKeys)) : a[0] == 1 ? HandOut(a[1], *self) : 0x3302u;
     if (self == &F(kStd)) return a[0] == 0x65297976 ? HandOut(a[1], *self) : 0x3302u;
     HandOut(a[1], *self);
@@ -400,13 +466,14 @@ void BuildFakes(uint32_t seed)
     std::mt19937 rng(seed * 2654435761u + 11);
     svcfx::ResetAll();
     MakeKeys(rng);
+    MakeSound(rng);
     gWorld.probe = rng() % 6 != 0;
     gWorld.persist = rng() % 6 != 0;
 
     Obj &service = F(kService);
     service.Set(3, "p", 0x303);
     service.Set(4, "p", 0x304);
-    service.Set(5, "pdp", 0, &GetSystemService);
+    service.Set(5, "ddp", 0, &GetSystemService);
     F(kComFw).Set(3, "ddp", 0, &CreateInstance);
     Obj &probe = F(kProbe);
     for (unsigned s : {7u, 11u}) probe.Set(s, "d----", 0x700 + s);
@@ -418,13 +485,15 @@ void BuildFakes(uint32_t seed)
     rm.Set(20, "dd-", 0x2000);
     rm.Set(21, "d", 0x2100);
     rm.Set(34, "pp", 0, &GetRecord);
-    for (unsigned q : {kRecord, kData, kRes0, kRes1, kMemRecord, kBuffer, kSegObj, kStd}) F(q).Set(0, "dp", 0, &Query);
+    for (unsigned q : {kRecord, kData, kRes0, kRes1, kSegObj, kStd}) F(q).Set(0, "dp", 0, &Query);
     F(kRecord).Set(22, "ppd", 0, &GetData);
     F(kNamer).Set(17, "pp", 0, &NameKey);
     F(kData).Set(6, 0, 0x606);
-    F(kStream).Set(55, 1, 0x5555);
-    for (unsigned d : {kDec0, kDecA, kDecB, kDec3}) {
-        F(d).Set(3, "p", 0x333);
+    F(kSource).Set(0, "dx", 0, &SourceQuery);
+    F(kSource).Set(27, "xd", 0, &SourceRead);
+    F(kSource).Set(52, "", uint32_t(gSound.size()));
+    for (unsigned d : {kDec0, kDec3}) {
+        F(d).Set(3, "x", 0, &SetStream);
         F(d).Set(13, 0, 0, &Roll);
         F(d).value[0] = rng() % 3;
     }
@@ -443,6 +512,9 @@ void BuildFakes(uint32_t seed)
     *GameAddress<void *>(0x10f5194) = rng() % 2 ? &F(kService) : nullptr;
     *GameAddress<void *>(0x10f51a8) = rng() % 2 ? &F(kRM) : nullptr;
     svcfx::gFrameworkIndex = kComFw;
+
+    gStream = new SoundStream(NewSoundBuffer());
+    gStream->AddRef();
 }
 
 // ---- driving a manager ----
@@ -470,7 +542,7 @@ uint32_t Word(const uint8_t *m, uint32_t off) { return *reinterpret_cast<const u
 
 void DumpString(Blob &b, const uint8_t *at)
 {
-    b.push_back(Word(at, 0) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(at, 0)) - P(GameAddress<void>(0)));
     const auto *s = reinterpret_cast<const std::string *>(at + 4);
     b.push_back(uint32_t(s->size()));
     b.push_back(uint32_t(s->capacity()));
@@ -483,8 +555,19 @@ void DumpKeyList(Blob &b, const AudioKeyList &l)
     for (const auto &k : l) b.push_back(k.type), b.push_back(k.group), b.push_back(k.instance), b.push_back(k.resource);
     for (auto it = l.rbegin(); it != l.rend(); ++it) b.push_back(it->instance);
 }
-// An unordered map: its words, its list (each node's words from +8, `refAt` normalised), the buckets as list indices.
-void DumpHash(Blob &b, const uint8_t *at, unsigned words, int refAt)
+// An unordered map: its words, its list (each node's words from +8; the resources at +0x10), the buckets as list indices.
+// Of the sounds' cache the buffers are dumped.
+void DumpBuffer(Blob &b, uint32_t pointer)
+{
+    const auto *const buffer = reinterpret_cast<const uint8_t *>(uintptr_t(pointer));
+    const uint32_t first = Word(buffer, 8), size = Word(buffer, 0xc) - first;
+    b.push_back(Word(buffer, 4));
+    b.push_back(Word(buffer, 0x14));
+    b.push_back(size);
+    for (uint32_t i = 0; i < size; ++i) b.push_back(reinterpret_cast<const uint8_t *>(uintptr_t(first))[i]);
+}
+enum class Refs { kNone, kFakes, kBuffers };
+void DumpHash(Blob &b, const uint8_t *at, unsigned words, Refs refs)
 {
     b.push_back(Word(at, 0)); // max load factor
     b.push_back(Word(at, 8)); // size
@@ -496,7 +579,11 @@ void DumpHash(Blob &b, const uint8_t *at, unsigned words, int refAt)
          n = *reinterpret_cast<const uint32_t *>(uintptr_t(n))) {
         order.push_back(n);
         const auto *w = reinterpret_cast<const uint32_t *>(uintptr_t(n));
-        for (unsigned i = 2; i < 2 + words; ++i) b.push_back(int(i) == refAt ? svcfx::Norm(w[i]) : w[i]);
+        for (unsigned i = 2; i < 2 + words; ++i) {
+            if (i != 4 || refs == Refs::kNone) b.push_back(w[i]);
+            else if (refs == Refs::kFakes) b.push_back(svcfx::Norm(w[i]));
+            else DumpBuffer(b, w[i]);
+        }
     }
     const auto *first = reinterpret_cast<const uint32_t *>(uintptr_t(Word(at, 0xc)));
     const auto *last = reinterpret_cast<const uint32_t *>(uintptr_t(Word(at, 0x10)));
@@ -539,7 +626,7 @@ void Dump(Blob &b, void *object, bool ours)
     for (uint32_t id : mgr.mMessageIds) b.push_back(id);
     DumpString(b, m + 0x3c);
     b.push_back(gFactory ? m[0x5c] : Word(m, 0x5c));
-    for (uint32_t off : {0x60u, 0x80u, 0xa0u}) DumpHash(b, m + off, 6, -1);
+    for (uint32_t off : {0x60u, 0x80u, 0xa0u}) DumpHash(b, m + off, 6, Refs::kNone);
     DumpKeyList(b, mgr.mSoundDefinitionPreload);
     DumpKeyList(b, mgr.mHitListPreload);
     DumpKeyList(b, mgr.mDataSourcePreload);
@@ -561,7 +648,9 @@ void Dump(Blob &b, void *object, bool ours)
     b.push_back(where);
     b.push_back(uint32_t(mgr.mPreloadGroups.size()));
     for (uint32_t g : mgr.mPreloadGroups) b.push_back(g);
-    for (uint32_t off : {0xecu, 0x10cu, 0x12cu}) DumpHash(b, m + off, 3, 4);
+    for (uint32_t off : {0xecu, 0x10cu}) DumpHash(b, m + off, 3, Refs::kFakes);
+    DumpHash(b, m + 0x12c, 3, Refs::kBuffers);
+    b.push_back(StreamReferences());
     b.push_back(uint32_t(mgr.mSegments.size()));
     for (const auto &s : mgr.mSegments) b.push_back(s.first), b.push_back(svcfx::Norm(P(s.second.Get())));
     for (uint32_t off : {0x154u, 0x16cu, 0x184u}) DumpFilter(b, m + off, ours);
@@ -602,7 +691,25 @@ static const uint32_t kIids[] = {1, Mgr::kIid, Mgr::kMessageTargetIid, 0x287fb69
 // both sides would crash, so the run skips them then.
 bool HasPersist(void *object) { return Word(static_cast<const uint8_t *>(object), 0x2c) != 0; }
 
-void RunOp(Blob &b, void *object, const Op &op)
+// A data source handed out: a fake one, or a real one, by its class and what it reads. Released.
+void DumpDataSource(Blob &b, void *source, bool ours)
+{
+    for (unsigned fake : {kDec0, kDec3}) {
+        if (source == &F(fake)) return b.push_back(200 + fake);
+    }
+    if (P(source) == 0x5e5e5e5e) return b.push_back(P(source));
+    const auto side = ours ? vtpair::Side::Ours : vtpair::Side::Original;
+    b.push_back(vtpair::IsTableOf(P(*static_cast<void **>(source)), side, cGZSndSegmentDataSourceXA::kVTable));
+    b.push_back(vtpair::IsTableOf(P(*static_cast<void **>(source)), side, cGZSndSegmentWavDataSource::kVTable));
+    uint8_t samples[64] = {};
+    b.push_back(Slot<uint32_t>(source, 6) & 0xff);
+    b.push_back(Slot<uint32_t>(source, 9));
+    b.push_back(Slot<uint32_t>(source, 10, static_cast<void *>(samples), 64u));
+    for (const uint8_t sample : samples) b.push_back(sample);
+    b.push_back(Slot<uint32_t>(source, 2));
+}
+
+void RunOp(Blob &b, void *object, const Op &op, bool ours)
 {
     void *const primary = object;
     void *const events = Face(object, 4);
@@ -629,12 +736,13 @@ void RunOp(Blob &b, void *object, const Op &op)
         uint32_t lo, hi;
         PickId(a, lo, hi);
         b.push_back(Slot<uint32_t>(primary, 10, lo, hi, &out) & 0xff);
-        b.push_back(svcfx::NormOut(P(out)));
+        DumpDataSource(b, out, ours);
         break;
     }
     case 8: // CreateDecoder
-        b.push_back(Slot<uint32_t>(primary, 11, static_cast<void *>(&F(kStream)), &out) & 0xff);
-        b.push_back(svcfx::NormOut(P(out)));
+        gStream->MoveTo(Draw(3) ? 0 : 1 + Draw(100));
+        b.push_back(Slot<uint32_t>(primary, 11, static_cast<cIGZPersistDBSerialRecord *>(gStream), &out) & 0xff);
+        DumpDataSource(b, out, ours);
         break;
     case 9: b.push_back(Slot<uint32_t>(primary, 12) == Word(static_cast<uint8_t *>(object), 0x1a8)); break;
     case 10: { // HandleEvent
@@ -706,22 +814,19 @@ DIFF_TEST(AudioResourceManager_Run, 0x22b1d9)
     globals.SetWord(0xff5f10, 0x10f5);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch probe(0x9c5b7e, shape::CodeOf(&StandProbe));
-    shape::CodePatch buildMaps(0x22cf55, shape::CodeOf(&StandBuildMaps));
-    shape::CodePatch memoryRecord(0x22b41e, shape::CodeOf(&StandMemoryRecord));
-    shape::CodePatch decoderA(0xb22549, shape::CodeOf(&StandDecoderA));
-    shape::CodePatch decoderB(0xb22c42, shape::CodeOf(&StandDecoderB));
-    shape::CodePatch buffer(0x23b4a8, shape::CodeOf(&StandBuffer));
-    shape::CodePatch fill(0x21b2e2, shape::CodeOf(&StandFill));
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn probe(0x9c5b7e, &GetCachedSoundProbe, &StandProbe);
+    shape::StandIn buildMaps(0x22cf55, &Mgr::BuildResourceMaps, &StandBuildMaps);
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     shape::StandIn start(0x1c982b, &cRZStopwatch::Start, &StandStart);
     shape::StandIn elapsed(0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed);
-    shape::StandIn version(0x1c98d6, &appbase::cRZVersion::Construct, &StandVersion);
+    shape::CodePatch version(0x1c98d6, shape::CodeOf(&StandVersion));
     shape::StandIn memory(0x1c9c01, &appbase::cRZVersion::GetMemory, &StandMemory);
-    shape::StandIn versionEnd(0x1c9901, &appbase::cRZVersion::Destruct, &StandVersionEnd);
+    shape::CodePatch versionEnd(0x1c9901, shape::CodeOf(&StandVersionEnd));
     VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    vtpair::MirrorSlots ourLogLine(cRZStd::kVTable, GameAddress<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     VtablePatch sprintf(cRZString::kVTable, 31, reinterpret_cast<void *>(&StandSprintf));
+    VtablePatch ourSprintf(vtpair::OurTable(cRZString::kVTable), 31, reinterpret_cast<void *>(&StandSprintf));   // our strings reach it too
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);
@@ -737,7 +842,7 @@ DIFF_TEST(AudioResourceManager_Run, 0x22b1d9)
                 gRng.seed(seed * 1000 + uint32_t(i) + 17);
                 if (i < ops.size()) {
                     if (svcfx::gTrace) fprintf(stderr, "seed %u side %d op %u kind %u\n", seed, side, unsigned(i), ops[i].kind);
-                    RunOp(b, object, ops[i]);
+                    RunOp(b, object, ops[i], side == 1);
                     Dump(b, object, side == 1);
                 } else {
                     b.push_back(Slot<uint32_t>(object, 2)); // the last release destroys it
@@ -747,6 +852,7 @@ DIFF_TEST(AudioResourceManager_Run, 0x22b1d9)
                 svcfx::CaptureFakes(b, kValueKinds);
                 results[side].push_back(std::move(b));
             }
+            gStream->Release();
             svcfx::gRanges.clear();
         }
         for (size_t i = 0; i < results[0].size(); ++i) {

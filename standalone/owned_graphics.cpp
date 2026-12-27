@@ -15,21 +15,32 @@
 #include "gz/cEventSystemService.h"
 #include "rz/MiscHelpersA.h"
 #include "gz/GraphicServices.h"
+#include "gz/cGZAny.h"
 #include "gz/cDeviceResourceManagerDX.h"
 #include "gz/cStateBlockDX.h"
 #include "gz/cVertexFormat.h"
 #include "gz/cShaderProgramsDX.h"
 #include "gz/cSurfaceDX.h"
+#include "gz/cTextureDX.h"
 #include "gz/MultiMon.h"
 #include "gz/cGZGraphicSystem.h"
 #include "gz/GraphicModeSearch.h"
 #include "gz/cGraphicSystemDX.h"
 #include "gz/cCanvasW32.h"
 #include "gz/cGZCanvas.h"
+#include "gz/cBrushes.h"
+#include "sg/AnimTrackRecords.h"
+#include "sg/cBlurBrush.h"
+#include "sg/cLotImposterManager.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cDeviceEnumDX.h"
 #include "gz/cDeviceStateDXDetail.h"
 #include "rz/cRZString.h"
+#include "gz/CommandParser.h" // EnumTable
+#include "gz/LightingColor.h"
+#include "std/StdInstances.h" // NameValueTable
+
+#include <vector>
 
 // D3DX9 and DxErr9 (DirectX 9.0 SDK Update, Summer 2004: the library the game links statically, db/library-matches.jsonl):
 // our code calls them through OriginalFunction at the game's copy; the image-free program links the SDK's libraries
@@ -53,7 +64,8 @@
 #pragma comment(linker, "/alternatename:??$OriginalEntry@$0NFGGD@@@YAXXZ=_DXGetErrorString9A@4")
 
 // The import slots our graphics code calls through (game/import_slots.h), each holding the function this program's
-// own import table resolves.
+// own import table resolves. cRZThreadSignal's (SetEvent, CloseHandle, WaitForSingleObject, CreateEventA, ResetEvent,
+// PulseEvent) are owned_statics.cpp's: gmdc_decode reaches them too.
 TS2_OWNED_STATIC(void *, d9a0a8) = reinterpret_cast<void *>(::DeleteObject);
 TS2_OWNED_STATIC(void *, d9a0ac) = reinterpret_cast<void *>(::CreateSolidBrush);
 TS2_OWNED_STATIC(void *, d9a0b0) = reinterpret_cast<void *>(::GetDCOrgEx);
@@ -62,7 +74,11 @@ TS2_OWNED_STATIC(void *, d9a0b8) = reinterpret_cast<void *>(::DeleteDC);
 TS2_OWNED_STATIC(void *, d9a0bc) = reinterpret_cast<void *>(::CreateDCA);
 TS2_OWNED_STATIC(void *, d9a0c0) = reinterpret_cast<void *>(::GetDeviceCaps);
 TS2_OWNED_STATIC(void *, d9a114) = reinterpret_cast<void *>(::GetModuleHandleA);
+TS2_OWNED_STATIC(void *, d9a11c) = reinterpret_cast<void *>(::GetVersion);
+TS2_OWNED_STATIC(void *, d9a120) = reinterpret_cast<void *>(::FreeLibrary);
 TS2_OWNED_STATIC(void *, d9a124) = reinterpret_cast<void *>(::GetProcAddress);
+TS2_OWNED_STATIC(void *, d9a128) = reinterpret_cast<void *>(::LoadLibraryA);
+TS2_OWNED_STATIC(void *, d9a12c) = reinterpret_cast<void *>(::LoadLibraryW);
 TS2_OWNED_STATIC(void *, d9a138) = reinterpret_cast<void *>(::GetVersionExA);
 TS2_OWNED_STATIC(void *, d9a13c) = reinterpret_cast<void *>(::lstrcpyA);
 TS2_OWNED_STATIC(void *, d9a140) = reinterpret_cast<void *>(::SetLastError);
@@ -70,14 +86,10 @@ TS2_OWNED_STATIC(void *, d9a144) = reinterpret_cast<void *>(::Sleep);
 TS2_OWNED_STATIC(void *, d9a148) = reinterpret_cast<void *>(::EnumResourceNamesA);
 TS2_OWNED_STATIC(void *, d9a14c) = reinterpret_cast<void *>(::SetThreadExecutionState);
 TS2_OWNED_STATIC(void *, d9a150) = reinterpret_cast<void *>(::GetLocaleInfoA);
-TS2_OWNED_STATIC(void *, d9a10c) = reinterpret_cast<void *>(::SetEvent);
-TS2_OWNED_STATIC(void *, d9a17c) = reinterpret_cast<void *>(::CloseHandle);
-TS2_OWNED_STATIC(void *, d9a184) = reinterpret_cast<void *>(::WaitForSingleObject);
+TS2_OWNED_STATIC(void *, d9a168) = reinterpret_cast<void *>(::SetEnvironmentVariableA);
 TS2_OWNED_STATIC(void *, d9a1e4) = reinterpret_cast<void *>(::VirtualAlloc);
 TS2_OWNED_STATIC(void *, d9a1e8) = reinterpret_cast<void *>(::VirtualFree);
-TS2_OWNED_STATIC(void *, d9a244) = reinterpret_cast<void *>(::CreateEventA);
-TS2_OWNED_STATIC(void *, d9a3d8) = reinterpret_cast<void *>(::ResetEvent);
-TS2_OWNED_STATIC(void *, d9a3dc) = reinterpret_cast<void *>(::PulseEvent);
+TS2_OWNED_STATIC(void *, d9a204) = reinterpret_cast<void *>(::GetFileAttributesA);
 TS2_OWNED_STATIC(void *, d9a49c) = reinterpret_cast<void *>(::ScreenToClient);
 TS2_OWNED_STATIC(void *, d9a4a0) = reinterpret_cast<void *>(::IsIconic);
 TS2_OWNED_STATIC(void *, d9a4a4) = reinterpret_cast<void *>(::GetSystemMetrics);
@@ -109,6 +121,10 @@ TS2_OWNED_STATIC(void *, d9a55c) = reinterpret_cast<void *>(::UpdateWindow);
 TS2_OWNED_STATIC(void *, d9a560) = reinterpret_cast<void *>(::SetActiveWindow);
 // d9a568 (MessageBoxA): standalone/owned_statics.cpp (cRZStd's message box; lane FA).
 TS2_OWNED_STATIC(void *, d9a570) = reinterpret_cast<void *>(::PostMessageA);
+TS2_OWNED_STATIC(void *, d9a574) = reinterpret_cast<void *>(::WaitMessage);
+TS2_OWNED_STATIC(void *, d9a578) = reinterpret_cast<void *>(::PeekMessageA);
+TS2_OWNED_STATIC(void *, d9a57c) = reinterpret_cast<void *>(::DispatchMessageA);
+TS2_OWNED_STATIC(void *, d9a580) = reinterpret_cast<void *>(::TranslateMessage);
 TS2_OWNED_STATIC(void *, d9a588) = reinterpret_cast<void *>(::BeginPaint);
 TS2_OWNED_STATIC(void *, d9a58c) = reinterpret_cast<void *>(::EndPaint);
 TS2_OWNED_STATIC(void *, d9a590) = reinterpret_cast<void *>(::InvalidateRect);
@@ -116,6 +132,7 @@ TS2_OWNED_STATIC(void *, d9a594) = reinterpret_cast<void *>(::ValidateRect);
 TS2_OWNED_STATIC(void *, d9a598) = reinterpret_cast<void *>(::SetWindowTextA);
 TS2_OWNED_STATIC(void *, d9a59c) = reinterpret_cast<void *>(::GetClientRect);
 TS2_OWNED_STATIC(void *, d9a5a0) = reinterpret_cast<void *>(::AdjustWindowRectEx);
+TS2_OWNED_STATIC(void *, d9a5a4) = reinterpret_cast<void *>(::GetKeyState);
 TS2_OWNED_STATIC(void *, d9a5c8) = reinterpret_cast<void *>(::GetAncestor);
 TS2_OWNED_STATIC(void *, d9a5cc) = reinterpret_cast<void *>(::LoadIconA);
 TS2_OWNED_STATIC(void *, d9a5d0) = reinterpret_cast<void *>(::GetDesktopWindow);
@@ -132,6 +149,7 @@ TS2_OWNED_STATIC(const char, d9e540)[] = "src/gz/cDeviceDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9e880)[] = "src/gz/cImageManipDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9f140)[] = "src/gz/cShaderProgramsDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9f810)[] = "src/gz/cDeviceEnumDX.cpp"; // own text
+TS2_OWNED_STATIC(const char, d9e2f8)[] = "src/gz/cVertexArrayDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9fa60)[] = "src/gz/cDeviceResourceManagerDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9fba8)[] = "src/gz/cDeviceStateDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9cf08)[] = "src/gz/cGraphicSystemDX.cpp"; // own text
@@ -335,11 +353,13 @@ TS2_OWNED_STATIC(uint8_t, 10ca510)[0xd]{};
 TS2_OWNED_STATIC(nGZGraphic4::cDisplayMode, 10ca208){};
 TS2_OWNED_STATIC(nGZGraphic4::cDisplayMode, 10ca868){}; // the desktop mode request (gz/GraphicModeSearch.h)
 TS2_OWNED_STATIC(uint32_t, 10ca21c){};
+TS2_OWNED_STATIC(uint32_t, feb9f4) = 0xff000000; // the default brush colour (gz/cBrushes.h)
+TS2_OWNED_STATIC(float, 10da49c)[4]{};             // the blur brush's clear colour (sg/cBlurBrush.h)
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10ca22c){};
 TS2_OWNED_STATIC(const nGZEvent::cEventAttribute, fecaf8) = {0, ts2_rva_d9b9d0, 0, 0, 0, 0};
 TS2_OWNED_STATIC(const char, d9e598)[] = "--------------------------------------------------------------------------------\n"; // own text
 TS2_OWNED_STATIC(const char, d9e5f0)[] = "Direct3D device\n"; // own text
-TS2_OWNED_STATIC(const char, d9e644)[] = "\n";
+// Its closing "\n" (d9e644) is owned_statics.cpp's: the parser, the text streams and cDebugStream's cell use it too.
 
 // cDeviceEnumDX (src/gz/cDeviceEnumDX.h).
 TS2_OWNED_STATIC(const uint32_t, d9f498)[6] = {D3DFMT_A2R10G10B10, D3DFMT_A8R8G8B8, D3DFMT_A1R5G5B5, D3DFMT_X8R8G8B8,
@@ -381,10 +401,11 @@ TS2_OWNED_STATIC(void *, 10c9570){};
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c9500){};
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c9708){};
 TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c9774){};
+TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c95ec){};
 
 // cCanvasW32: Show's saved flag and rectangle, PlaceOnMonitor's title bar offset (measured on first use).
 TS2_OWNED_STATIC(bool, 10c96dc){};
-TS2_OWNED_STATIC(int32_t, 10c96e0)[4]{};
+TS2_OWNED_STATIC(RECT, 10c96e0){};
 TS2_OWNED_STATIC(int32_t, 10c96f0){};
 
 // The multi-monitor stubs' pointers and flags (src/gz/MultiMon.h), all unset until the first lookup.
@@ -410,6 +431,14 @@ TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x58>, fed220){};  // cVertexDeclara
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x18>, fee35c){};  // cStateBlockDX
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0xc>, fedb58){};   // cDeviceResourceIterator
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, fed8f8){};  // cDisplayModeIterator
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x14>, fec088){};  // cPixelFormatIterator
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x5c>, fec630){};  // cTextureDX
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x19c>, fec898){}; // cCubeTextureDX
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x20>, feb8e0){};  // cDraw2DBufferHardwareCache
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x1c>, 10ca160){}; // cStaticVertexComponentArrayDX
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x28>, 10ca16c){}; // cDynamicVertexComponentArrayDX
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x1c>, 10ca178){}; // cStaticVertexIndexArrayDX
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x28>, 10ca184){}; // cDynamicVertexIndexArrayDX
 
 // The graphic services' manager caches (GraphicServices.h); all start empty.
 TS2_OWNED_STATIC(void *, 10ca87c){};
@@ -429,13 +458,14 @@ TS2_OWNED_STATIC(uint8_t, ff246c) = 1;
 // and the vertex declarations' report source file (cVertexFormat.h).
 TS2_OWNED_STATIC(const char, d9dab0)[] = "src/gz/cSurfaceDX.cpp"; // own text
 TS2_OWNED_STATIC(const char, d9dcd8)[] = "src/gz/cSurfaceDX.cpp (texture level)"; // own text
+TS2_OWNED_STATIC(const char, d9de40)[] = "src/gz/cTextureDX.cpp (cube texture)"; // own text
 TS2_OWNED_STATIC(const IID, d9c8a8) = {0x580ca87e, 0x1d3c, 0x4d54, {0x99, 0x1d, 0xb7, 0xd3, 0xe3, 0xc2, 0x98, 0xce}};
 TS2_OWNED_STATIC(const uint32_t, d9db08)[6] = {1, 4, 11, 12, 2, 7};
 TS2_OWNED_STATIC(const char, d9ea18)[] = "src/gz/cVertexFormat.cpp"; // own text
 
 // TrackMouseLeave's TrackMouseEvent cell and guard (cCanvasW32.h), the event system's connection manager static and
 // guard (cEventSystemService.h), the cursor code's graphics system cell (cRZCursor.h) and cGZBuffer's pool.
-TS2_OWNED_STATIC(void *, 10c96f4){};
+TS2_OWNED_STATIC(cCanvasTrackMouseEventFn, 10c96f4){};
 TS2_OWNED_STATIC(int, 10c96f8){};
 TS2_OWNED_STATIC(uint32_t, 10cadd8)[0x11]{};
 TS2_OWNED_STATIC(int, 10cae1c){};
@@ -446,6 +476,395 @@ TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x54>, 105f82c){};
 // each face's table so it is emitted in this program.
 #pragma comment(linker, "/alternatename:_ts2_rva_d9ca78=??_7cNullEvent@rzface@@6B@")
 #pragma comment(linker, "/alternatename:_ts2_rva_d9cb2c=??_7?$cScalarEvent@K@rzface@@6B@")
-#pragma comment(linker, "/alternatename:_ts2_rva_da239c=??_7cConnectionChangedEvent@rzface@@6B@")
-extern "C" const void *const ts2_own_event_vtables[] = {nGZEvent::OwnNullEventVTable(), nGZEvent::OwnScalarEventVTable(),
-                                                        nGZEvent::OwnConnectionChangedEventVTable()};
+extern "C" const void *const ts2_own_event_vtables[] = {nGZEvent::OwnNullEventVTable(), nGZEvent::OwnScalarEventVTable()};
+
+// The material script's name tables (gz/Material*Commands.cpp, sg/MaterialParserFunctions.h; lane 261206c): the
+// NameValueTable statics the image's start-up builds (0x13ea60..0x13ef20, each from a {name, value} array) and its
+// atexit destroys. Same entries in the same order; Construct sorts them as the image's does.
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10d9ff8){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69b4){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69c0){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69cc){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69d8){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69e4){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69f0){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f69fc){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a08){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a14){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a20){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a2c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a38){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a44){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a50){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a5c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a68){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a74){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a80){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a8c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6a98){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6aa4){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6ab0){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6abc){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6ac8){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6ad4){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6ae0){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6aec){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6af8){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b04){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b10){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b1c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b28){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b34){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b40){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b4c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b58){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b64){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b70){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10f6b7c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 1107668){}; // queryIntegerGraphicsDeviceCap (the configuration script)
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 1107674){}; // queryBooleanGraphicsDeviceCap
+namespace {
+void FillNames(nGZCommandParser::EnumTable &table, const NameValueEntry *entries)
+{
+    static_assert(sizeof(nGZCommandParser::EnumTable) == sizeof(NameValueTable), "a NameValueTable");
+    reinterpret_cast<NameValueTable *>(&table)->Construct(entries);
+}
+
+struct MaterialNameTables {
+    MaterialNameTables()
+    {
+        // the vertex element usages (name hashes)
+        static const NameValueEntry kVertexUsages[] = {
+            {"position", 0x5b830781}, {"normal", 0x3b83078b}, {"tangent", 0x89d92ba0}, {"binormal", 0x69d92b93},
+            {"color", 0xdb830795}, {"texcoord", 0xbb8307ab}, {"blendindices", 0xfbd70111},
+            {"blendweights", 0x3bd70105}, {"targetindices", 0xdcf2cfdc}, {"positiondelta", 0x5cf2cfe1},
+            {"normaldelta", 0xcb6f3a6a}, {"colordelta", 0xeb720693}, {"texcoorddelta", 0xcb7206a1},
+            {"vertexid", 0x114113c3}, {"seamvrtexid", 0x114113cd}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69b4, kVertexUsages);
+        // vertex element types
+        static const NameValueEntry kVertexTypes[] = {
+            {"float", 0}, {"vector2f", 1}, {"vector3f", 2}, {"vector4f", 3}, {"ubyte4", 4}, {"argb", 5},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69c0, kVertexTypes);
+        // animation waves
+        static const NameValueEntry kAnimationWaves[] = {
+            {"sawtooth", 0}, {"triangular", 1}, {"sine", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69cc, kAnimationWaves);
+        // the light types
+        static const NameValueEntry kLightTypes[] = {
+            {"ambient", 0}, {"directional", 1}, {"point", 2}, {"spot", 3}, {"environmentCube", 4}, {"linearFog", 5},
+            {"drawState", 6}, {"user0", 7}, {"user1", 8}, {"user2", 9}, {"user3", 10}, {"user4", 11}, {"user5", 12},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69d8, kLightTypes);
+        // the user light kinds (tsUserLight; cApplyUserLightState's kinds)
+        static const NameValueEntry kUserLightKinds[] = {
+            {"shapeColorLight", 7}, {"additiveLight", 9}, {"shadeLight", 8}, {"terrainShadeLight", 11},
+            {"projectiveTextureLight", 10}, {"weatherLight", 12}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10d9ff8, kUserLightKinds);
+        // render target kinds
+        static const NameValueEntry kRenderTargets[] = {
+            {"viewerCompositingTarget", 0}, {"backbuffer", 0}, {"viewerRenderTarget", 1}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69e4, kRenderTargets);
+        // viewport modes
+        static const NameValueEntry kViewportModes[] = {
+            {"viewportFromRenderContext", 0}, {"viewportFromParentRenderContext", 1}, {"resetViewport", 2},
+            {"fullRenderTargetViewport", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69f0, kViewportModes);
+        // animation targets
+        static const NameValueEntry kAnimationTargets[] = {
+            {"fixedFunction", 0}, {"vsConstants", 1}, {"psConstants", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f69fc, kAnimationTargets);
+        // fixed-function colour sources
+        static const NameValueEntry kColorSources[] = {
+            {"material", 0}, {"vertexDiffuse", 1}, {"vertexSpecular", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a08, kColorSources);
+        // fixed-function texture coordinate sources
+        static const NameValueEntry kCoordSources[] = {
+            {"0", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"fromNormal", 256}, {"fromPosition", 257},
+            {"fromReflectionVector", 258}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a14, kCoordSources);
+        // texture transform counts
+        static const NameValueEntry kTransformCounts[] = {
+            {"disable", 0}, {"scalar", 1}, {"vector2", 2}, {"vector3", 3}, {"vector4", 4}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a20, kTransformCounts);
+        // texture transform projection
+        static const NameValueEntry kTransformProjection[] = {{"none", 0}, {"homogeneous", 1}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6a2c, kTransformProjection);
+        // cull modes
+        static const NameValueEntry kCullModes[] = {
+            {"none", 0}, {"cullClockwise", 1}, {"cullCounterClockwise", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a38, kCullModes);
+        // fill modes
+        static const NameValueEntry kFillModes[] = {{"wireframe", 0}, {"solid", 1}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6a44, kFillModes);
+        // shading modes
+        static const NameValueEntry kShadingModes[] = {{"flat", 0}, {"interpolate", 1}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6a50, kShadingModes);
+        // blend factor sides
+        static const NameValueEntry kBlendSides[] = {{"srcFactor", 0}, {"dstFactor", 1}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6a5c, kBlendSides);
+        // blend factors
+        static const NameValueEntry kBlendFactors[] = {
+            {"zero", 0}, {"one", 1}, {"srcAlpha", 4}, {"invSrcAlpha", 5}, {"destAlpha", 6}, {"invDestAlpha", 7},
+            {"srcColor", 2}, {"invSrcColor", 3}, {"destColor", 8}, {"invDestColor", 9}, {"srcAlphaSaturate", 10},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a68, kBlendFactors);
+        // blend operations
+        static const NameValueEntry kBlendOperations[] = {
+            {"add", 0}, {"sub", 1}, {"min", 3}, {"max", 4}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a74, kBlendOperations);
+        // alpha test functions
+        static const NameValueEntry kAlphaFunctions[] = {
+            {"reject", 0}, {"acceptIfLess", 1}, {"acceptIfEqual", 2}, {"acceptIfLessOrEqual", 3},
+            {"acceptIfGreater", 4}, {"acceptIfNotEqual", 5}, {"acceptIfGreaterOrEqual", 6}, {"accept", 7},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a80, kAlphaFunctions);
+        // depth test functions
+        static const NameValueEntry kDepthFunctions[] = {
+            {"reject", 0}, {"acceptIfLess", 1}, {"acceptIfEqual", 2}, {"acceptIfLessOrEqual", 3},
+            {"acceptIfGreater", 4}, {"acceptIfNotEqual", 5}, {"acceptIfGreaterOrEqual", 6}, {"accept", 7},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6a8c, kDepthFunctions);
+        // forced depth test fail conditions
+        static const NameValueEntry kDepthFailConditions[] = {{"renderableIsNotTargetBounded", 1}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6a98, kDepthFailConditions);
+        // stencil functions
+        static const NameValueEntry kStencilFunctions[] = {
+            {"reject", 0}, {"acceptIfLess", 1}, {"acceptIfEqual", 2}, {"acceptIfLessOrEqual", 3},
+            {"acceptIfGreater", 4}, {"acceptIfNotEqual", 5}, {"acceptIfGreaterOrEqual", 6}, {"accept", 7},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6aa4, kStencilFunctions);
+        // stencil operations
+        static const NameValueEntry kStencilOperations[] = {
+            {"noWrite", 0}, {"writeZero", 1}, {"writeRef", 2}, {"incrementSaturate", 3}, {"decrementSaturate", 4},
+            {"invert", 5}, {"incrementWrap", 6}, {"decrementWrap", 7}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6ab0, kStencilOperations);
+        // fog modes
+        static const NameValueEntry kFogModes[] = {
+            {"none", 0}, {"exponential", 1}, {"exponential2", 2}, {"linear", 3}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6abc, kFogModes);
+        // texture addressing modes
+        static const NameValueEntry kAddressModes[] = {
+            {"tile", 0}, {"mirror", 1}, {"clamp", 2}, {"borderColor", 3}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6ac8, kAddressModes);
+        // texture coordinate interpolation flags
+        static const NameValueEntry kWrapFlags[] = {
+            {"wrapCoord0", 1}, {"wrapCoord1", 2}, {"wrapCoord2", 4}, {"wrapCoord3", 8}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6ad4, kWrapFlags);
+        // texture filters
+        static const NameValueEntry kTextureFilters[] = {
+            {"point", 0}, {"bilinear", 1}, {"anisotropic", 2}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6ae0, kTextureFilters);
+        // mip filters
+        static const NameValueEntry kMipFilters[] = {{"disabled", 0}, {"point", 1}, {"linear", 2}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6aec, kMipFilters);
+        // texture blend arguments
+        static const NameValueEntry kBlendArguments[] = {
+            {"outRegister", 0}, {"tempRegister", 1}, {"texture", 2}, {"diffuse", 3}, {"specular", 4},
+            {"colorScalar", 5}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6af8, kBlendArguments);
+        // texture blend argument modifiers
+        static const NameValueEntry kArgumentModifiers[] = {
+            {"invert", 16}, {"alphaReplicate", 32}, {"alphaReplicateAndInvert", 48}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b04, kArgumentModifiers);
+        // texture blend operations
+        static const NameValueEntry kBlendOps[] = {
+            {"select", 1}, {"multiply", 3}, {"multiplyScale1", 3}, {"multiplyScale2", 4}, {"multiplyScale4", 5},
+            {"add", 6}, {"addSigned", 7}, {"addSignedScale1", 7}, {"addSignedScale2", 8}, {"addSmooth", 9},
+            {"subtract", 10}, {"lerpOutRegisterAlpha", 11}, {"lerpDiffuseAlpha", 12}, {"lerpTextureAlpha", 13},
+            {"lerpColorScalarAlpha", 14}, {"addAlphaMultiplied", 15}, {"addInvAlphaMultiplied", 16},
+            {"multiplyAddAlpha", 17}, {"invMultiplyAddAlpha", 18}, {"dotProduct3", 21}, {"multiplyAdd", 22},
+            {"lerp", 23}, {"bumpEnvironmentMap", 19}, {"bumpEnvironmentMapLuminance", 20}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b10, kBlendOps);
+        // the constant binding sources
+        static const NameValueEntry kBindingSources[] = {
+            {"geomToCamera", 0}, {"cameraToGeom", 1}, {"globalToCamera", 2}, {"cameraToGlobal", 3},
+            {"geomToGlobal", 4}, {"globalToGeom", 5}, {"clipToCamera", 6}, {"cameraToClip", 7},
+            {"clipToViewTarget", 8}, {"geomToClip", 9}, {"geomToClipFromParentView", 10}, {"clipToGeom", 11},
+            {"globalToClip", 12}, {"clipToGlobal", 13}, {"cameraToClipWithDepthOffset", 14}, {"posesToCamera", 15},
+            {"posesToCameraPacked", 16}, {"morphWeights", 17}, {"cameraToLightClip", 18},
+            {"cameraToLightClipAdj", 19}, {"frameInfo", 20}, {"frameTimeInfo", 20}, {"sunLightDir", 21},
+            {"ambientLight", 22}, {"cursorTerrainPosition", 23}, {"immediateData", 24}, {"shapeColorIndex0", 26},
+            {"linearFog", 27}, {"allTextureLights", 28}, {"allStandardLightData", 29}, {"allStandardLightData2", 30},
+            {"allStandardLightCameraSpaceDirections", 31}, {"allStandardLightCameraSpacePositions", 32},
+            {"allStandardLightColors", 33}, {"allStandardLightColorsHalf", 34},
+            {"allStandardLightSquaredRangesPacked", 35}, {"allStandardLightFalloffRatesPacked", 36},
+            {"allStandardLightSpotHelper1Packed", 37}, {"allStandardLightSpotHelper2Packed", 38},
+            {"allStandardLightLoopDataPerVertex", 41}, {"allStandardLightLoopDataPerPixel", 40},
+            {"allStandardLightExtraData", 39}, {"perPixelLightColors", 42}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b1c, kBindingSources);
+        // the constant types
+        static const NameValueEntry kConstantTypes[] = {
+            {"float", 2}, {"boolean", 0}, {"integer", 1}, {"bool", 0}, {"int", 1}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b28, kConstantTypes);
+        // shader program targets
+        static const NameValueEntry kProgramTargets[] = {
+            {"preprocessVertexProgram", 0}, {"vertexProgram", 1}, {"pixelProgram", 2}, {"fragments", 3},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b34, kProgramTargets);
+        // shader program compile methods
+        static const NameValueEntry kCompileMethods[] = {
+            {"addFragment", 0}, {"assemble", 1}, {"compile", 2}, {"link", 3}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b40, kCompileMethods);
+        // validator requirements
+        static const NameValueEntry kRequirements[] = {{"required", 1}, {"unsupported", 0}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6b4c, kRequirements);
+        // the validator's flags
+        static const NameValueEntry kValidatorFlags[] = {{"skin", 1}, {"morph", 2}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6b58, kValidatorFlags);
+        // the integer cap names
+        static const NameValueEntry kIntegerCaps[] = {
+            {"maxVertexProgramVersionMajorHW", 4}, {"maxVertexProgramVersionMinorHW", 5},
+            {"maxPixelProgramVersionMajor", 8}, {"maxPixelProgramVersionMinor", 9}, {"numSimultaneousRTs", 1},
+            {"maxSimultaneousTextures", 3}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b64, kIntegerCaps);
+        FillNames(ts2_rva_1107668, kIntegerCaps);
+        // the boolean cap names
+        static const NameValueEntry kBooleanCaps[] = {
+            {"hasFixedFunctionVPHW", 0}, {"hasProgrammableVPHW", 2}, {"hasUByte4VertexType", 4},
+            {"hasCubeMapSupport", 6}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10f6b70, kBooleanCaps);
+        FillNames(ts2_rva_1107674, kBooleanCaps);
+        // the render shader context's flags
+        static const NameValueEntry kContextFlags[] = {{"skinning", 1}, {"morphing", 2}, {nullptr, 0}};
+        FillNames(ts2_rva_10f6b7c, kContextFlags);
+    }
+};
+MaterialNameTables gMaterialNameTables;
+} // namespace
+
+// The lighting script's two colour constants and its light / modifier type names (gz/LightingCommands.cpp).
+TS2_OWNED_STATIC(LightingColor, 1079104){{1.0f, 1.0f, 1.0f}};
+TS2_OWNED_STATIC(LightingColor, 10fb040){};
+TS2_OWNED_STATIC(const char, e84440)[] = "Sets lighting switches"; // own text
+TS2_OWNED_STATIC(const char, e84460)[] = "Boolean switches: -debugPortals, -edith, -optimize\n"; // own text
+TS2_OWNED_STATIC(const char, e8481c)[] = "Arguments: colour, near, far"; // own text
+TS2_OWNED_STATIC(const char, e8487c)[] = "Arguments: id; optional -strength and -tint"; // own text
+TS2_OWNED_STATIC(const char, e84900)[] = "Arguments: time in, time out"; // own text
+TS2_OWNED_STATIC(const char, e8456c)[] = "Colour for rooms without light"; // own text
+TS2_OWNED_STATIC(const char, e84598)[] = "Arguments: colour; optional -threshold\n"; // own text
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10fb00c){};
+TS2_OWNED_STATIC(nGZCommandParser::EnumTable, 10fb018){};
+namespace {
+struct LightingNameTables {
+    LightingNameTables()
+    {
+        static const NameValueEntry kLights[] = {
+            {"sun", 0}, {"sky", 1}, {"fill1", 2}, {"fill2", 3}, {"simFill1", 4}, {"simFill2", 5}, {"simFill3", 6},
+            {nullptr, 0}
+        };
+        FillNames(ts2_rva_10fb00c, kLights);
+        static const NameValueEntry kModifiers[] = {
+            {"insidePortals", 0}, {"outsidePortals", 1}, {"insidePortalSpills", 2}, {"outsidePortalSpills", 3},
+            {"insideObjects", 4}, {"outsideObjects", 5}, {nullptr, 0}
+        };
+        FillNames(ts2_rva_10fb018, kModifiers);
+    }
+};
+LightingNameTables gLightingNameTables;
+} // namespace
+
+// renderTarget's default clear colour (MaterialPassCommands.cpp): .bss that nothing writes, so zero.
+TS2_OWNED_STATIC(float, 10f6b94)[4]{};
+// The material throw helpers' message buffers (MaterialCommands.cpp, MaterialCommandThrowers.h).
+TS2_OWNED_STATIC(char, 10f73c8)[0x800]{};
+TS2_OWNED_STATIC(char, 10f7bc8)[0x800]{};
+TS2_OWNED_STATIC(char, 10f83c8)[0x800]{};
+
+// Cached anim system getter cell (sg/cTSSGSystem.h, GetCachedAnimSystem).
+TS2_OWNED_STATIC(void *, 10cc2c4){};
+// Cached service getter cells (rz/ServiceGetters.h/.cpp).
+TS2_OWNED_STATIC(void *, 10cc2cc){};
+TS2_OWNED_STATIC(void *, 10f51b4){};
+TS2_OWNED_STATIC(void *, 10faf68){};
+TS2_OWNED_STATIC(void *, 10faf88){};
+
+// Terrain, water and cliff statics (sg/cTerrainGeometryData.h, sg/cWaterGeometryBuilder.h, sg/cTerrainWater.h,
+// sg/cTerrainCliff.h; lane 261213q).
+TS2_OWNED_STATIC(float, 100cee0)[3] = {0.0f, 0.0f, 1.0f};
+TS2_OWNED_STATIC(float, 100d138) = 0.6f;
+TS2_OWNED_STATIC(float, 100d13c) = 0.5f;
+TS2_OWNED_STATIC(float, 100d140) = 1.2f;
+TS2_OWNED_STATIC(float, 100d168)[3] = {0.0f, 0.0f, 1.0f};
+TS2_OWNED_STATIC(uint8_t, 10d8dcc){};
+TS2_OWNED_STATIC(uint8_t, 10da170){};
+TS2_OWNED_STATIC(float, 10da174){};
+TS2_OWNED_STATIC(float, 10da178){};
+TS2_OWNED_STATIC(float, 10da17c){};
+TS2_OWNED_STATIC(uint8_t, 10da1b4){};
+TS2_OWNED_STATIC(float, 10da1b8){};
+TS2_OWNED_STATIC(float, 10da1bc){};
+TS2_OWNED_STATIC(float, 10da1c0){};
+TS2_OWNED_STATIC(float, 10da1c4){};
+TS2_OWNED_STATIC(float, 10da1c8){};
+TS2_OWNED_STATIC(float, 10da1cc){};
+TS2_OWNED_STATIC(float, 10da1d0){};
+TS2_OWNED_STATIC(float, 10da1d4){};
+TS2_OWNED_STATIC(float, 10da1d8){};
+TS2_OWNED_STATIC(float, 10da1dc){};
+TS2_OWNED_STATIC(float, 10da1e0){};
+TS2_OWNED_STATIC(int32_t, 10da1e4){};
+TS2_OWNED_STATIC(float, 10da1e8){};
+
+// Milestone L (lane 261213z): the diffusion manager's debug switches (sg/cDiffusionManager.cpp; the image's .data
+// bytes), the light-map manager's lmReserveBorderTiles value (sg/cLightMapManager.cpp; the image's .data holds it
+// built, true) and the cached Draw2D cell (gz/GraphicServices.h).
+TS2_OWNED_STATIC(uint8_t, 100eb20) = 1;
+TS2_OWNED_STATIC(uint8_t, 100eb21) = 1;
+TS2_OWNED_STATIC(uint8_t, 100eb22) = 1;
+TS2_OWNED_STATIC(uint8_t, 100eb23) = 1;
+TS2_OWNED_STATIC(uint8_t, 10da3dc){};
+TS2_OWNED_STATIC(uint8_t, 10da3dd){};
+TS2_OWNED_STATIC(uint8_t, 10da3de){};
+TS2_OWNED_STATIC(uint8_t, 10da3df){};
+TS2_OWNED_STATIC(gz::AnyBoolean, ffd8e4){1};
+TS2_OWNED_STATIC(void *, 10ca8fc){};
+
+// Animation trace-name list and ready flag (sg/AnimTrackDump.h, sg/AnimTrackRecords.cpp, misc/StartupObjects.cpp;
+// lane 261213w). 0xff8ba8 lives in the image's .data initialized to 1 (verified by tools/ownedcheck.py; not
+// zero-initialized .bss).
+TS2_OWNED_STATIC(uint8_t, ff8ba8){1};
+TS2_OWNED_STATIC(std::vector<cRZString>, 10d8ca0){};
+
+// Animation track pool, next ring index, and dump-name filter list (sg/AnimTrackRecords.h, misc/StartupObjects.cpp;
+// lane 261213zj). All three live in .bss (zero-initialised).
+TS2_OWNED_STATIC(int32_t, 10cca40){};
+TS2_OWNED_STATIC(nTSSG::AnimTrackRecord, 10cca58)[401]{};
+TS2_OWNED_STATIC(std::vector<cRZString>, 10d8c94){};
+
+// Lot imposter render constants (sg/cLotImposterManager.h; lane 261213zj): clear/frame floor colour (.bss),
+// view direction (.data {0, 1, 0}), and up direction (.data {0, 0, 1}).
+TS2_OWNED_STATIC(float, 10d9ca4)[4]{};
+TS2_OWNED_STATIC(float, 100830c)[3] = {0.0f, 1.0f, 0.0f};
+TS2_OWNED_STATIC(float, 1008318)[3] = {0.0f, 0.0f, 1.0f};

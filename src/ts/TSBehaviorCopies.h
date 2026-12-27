@@ -44,20 +44,25 @@ using RegistryGetFn = Map *(__cdecl *)();
 
 // The registries nobody has replaced yet (game code: function-local static maps built on first use; a non-zero id stores
 // `attribute`). Not inlined: tests stand in for them.
+// 0xcc3550 is ours (lane 261125e; in effect through its callers, all of them ours): the reset is for tests.
 __declspec(noinline) Map *__cdecl CameraControllerManagerRegistryFor(uint32_t id, const Attribute *attribute); // 0xcc3550
+void ResetCameraControllerManagerRegistryForTest();
 __declspec(noinline) Map *__cdecl ConfigurationChangeManagerRegistryFor(uint32_t id, const Attribute *attribute); // 0xcd6c00
 __declspec(noinline) Map *__cdecl SmoothFirstPersonRegistryFor(uint32_t id, const Attribute *attribute); // 0xb4f2a0
 __declspec(noinline) Map *__cdecl ConfigDeviceSettingsRegistryFor(uint32_t id, const Attribute *attribute); // 0xb6f910
-// The /O1 copies' getters (each the registry with id 0 and the default record).
-__declspec(noinline) Map *__cdecl MainToolbarRegistry(); // 0x61fea4
-__declspec(noinline) Map *__cdecl ScreenGrabberRegistry(); // 0x60e453
+// The /O1 copies' getters (each the registry with id 0 and the default record), built on first use (lane 261218zb; in
+// effect through the copies' bodies and their hooks): the resets are for tests.
+__declspec(noinline) Map *__cdecl MainToolbarRegistry(); // 0x61fea4 (-> 0x62039d, holder 0x6183d4)
+__declspec(noinline) Map *__cdecl ScreenGrabberRegistry(); // 0x60e453 (-> 0x60e617, holder 0x60d9ac)
+void ResetMainToolbarRegistryForTest();
+void ResetScreenGrabberRegistryForTest();
 
 // cIAbstractBehavior (slots 0-14) followed by N never-called virtuals: a face whose next slot is the copy's deleting
 // destructor. Each level adds one slot (distinct parameter types, so none overrides another).
-template <int N> struct PaddedFace : PaddedFace<N - 1> {
-    virtual void PadSlot(std::integral_constant<int, N> *) = 0;
+template <int N> struct FaceWithUnusedSlots : FaceWithUnusedSlots<N - 1> {
+    virtual void UnusedSlot(std::integral_constant<int, N> *) = 0;
 };
-template <> struct PaddedFace<0> : nGZEvent::cIAbstractBehavior {};
+template <> struct FaceWithUnusedSlots<0> : nGZEvent::cIAbstractBehavior {};
 
 template <nGZEvent::cIConnectionManager *&Cell, auto RegistryFn> struct CopyTraits {
     static nGZEvent::cIConnectionManager *&EventManagerCell() { return Cell; }
@@ -76,15 +81,15 @@ template <nGZEvent::cIConnectionManager *&Cell, auto RegistryFn> struct CopyTrai
 // One copy. `this` is the game's object (its vtable the game's); each adapter calls the template's body qualified.
 template <int kDeletingSlot, nGZEvent::cIConnectionManager *&Cell, auto RegistryFn>
 class cTSBehaviorCopy
-    : public nGZEvent::cAbstractBehaviorTypeST<PaddedFace<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFn>> {
+    : public nGZEvent::cAbstractBehaviorTypeST<FaceWithUnusedSlots<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFn>> {
     static_assert(kDeletingSlot >= 15, "the deleting destructor follows cIAbstractBehavior's 15 slots");
-    using Behavior = nGZEvent::cAbstractBehaviorTypeST<PaddedFace<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFn>>;
+    using Behavior = nGZEvent::cAbstractBehaviorTypeST<FaceWithUnusedSlots<kDeletingSlot - 15>, CopyTraits<Cell, RegistryFn>>;
 
 public:
     static constexpr int kSlot = kDeletingSlot;
 
     uint32_t HookRelease() { [[msvc::forceinline_calls]] return Behavior::Release(); }
-    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+    void HookOnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
     {
         [[msvc::forceinline_calls]] Behavior::OnEvent(type, arg1, data, arg3);
     }

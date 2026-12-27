@@ -1,0 +1,15 @@
+# Riverblossom Hills from the chooser, then its neighbourhood view in frame captures (the user's report of 2026-11-22:
+# red flashing areas on buildings and floors there). frame: reads the back buffer inside the process; compare the PNGs
+# with tools/framediff.py, and the same run with -Reference.
+start; wait:35
+click:1546,660; wait:5        # Riverblossom Hills thumbnail
+click:1216,1022; wait:80      # Play
+frame:loaded
+click:1272,858; wait:8        # OK on a notice, if one shows
+frame:notice
+click:1280,962; wait:6        # close the welcome album, if one shows
+frame:hood1; wait:2
+frame:hood2; wait:3
+frame:hood3; wait:5
+frame:hood4
+log; stop

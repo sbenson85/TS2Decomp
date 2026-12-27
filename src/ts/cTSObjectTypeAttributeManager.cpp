@@ -10,7 +10,7 @@
 #include "ifaces/cIGZPersistResource.h"
 #include "ifaces/cITSObjectTypeAttributeManager.h"
 #include "ifaces/cITSPersistSystem.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/ServiceGetters.h"
 
 #include <cstring>
@@ -22,14 +22,13 @@ constexpr uint32_t kSegmentIid = 0x656b8f0c; // cIGZPersistDBSegment, asked of F
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 // The stream metadata object both directions hand to the stream (slot 19), which takes it over.
-UtilObjectB *NewMetadata(uint32_t version)
+cRZVariant *NewMetadata(uint32_t version)
 {
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(version);
+    auto *metadata = new cRZVariant(uint32_t(version));
     return metadata;
 }
 
@@ -53,7 +52,7 @@ struct HeldManager {
     HeldManager &operator=(const HeldManager &) = delete;
     ~HeldManager()
     {
-        if (object) As<cIGZUnknown>(object)->Release();
+        if (object) object->Release();
     }
 };
 
@@ -63,26 +62,26 @@ struct HeldManager {
 
 ObjectTypeAttributeRef::ObjectTypeAttributeRef(ifaces::cIEdithObjectTypeAttribute *object) : mObject(object)
 {
-    if (mObject) As<cIGZUnknown>(mObject)->AddRef();
+    if (mObject) mObject->AddRef();
 }
 
 ObjectTypeAttributeRef::ObjectTypeAttributeRef(const ObjectTypeAttributeRef &other) : mObject(other.mObject)
 {
-    if (mObject) As<cIGZUnknown>(mObject)->AddRef();
+    if (mObject) mObject->AddRef();
 }
 
 ObjectTypeAttributeRef::~ObjectTypeAttributeRef()
 {
-    if (mObject) As<cIGZUnknown>(mObject)->Release();
+    if (mObject) mObject->Release();
 }
 
 void ObjectTypeAttributeRef::Assign(ifaces::cIEdithObjectTypeAttribute *object)
 {
     ifaces::cIEdithObjectTypeAttribute *old = mObject;
     if (object == old) return;
-    if (object) As<cIGZUnknown>(object)->AddRef();
+    if (object) object->AddRef();
     mObject = object;
-    if (old) As<cIGZUnknown>(old)->Release();
+    if (old) old->Release();
 }
 
 // ---- construction and destruction ----
@@ -146,19 +145,20 @@ bool cTSObjectTypeAttributeManager::Write(ifaces::cIGZOStream *stream)
 
 bool cTSObjectTypeAttributeManager::Read(ifaces::cIGZIStream *stream)
 {
-    // Every word below is a stack local the stream fills; a failing read leaves it as it was (uninitialised in the original).
-    uint32_t word;
-    uint32_t version;
+    // Every word below is a local the stream fills; a failing read leaves it as it was. The original leaves them
+    // uninitialised (stack garbage on a failed read); ours start at 0, so a failed stream reads nothing further.
+    uint32_t word = 0;
+    uint32_t version = 0;
     stream->Skip(kHeaderBytes);
     stream->GetUint32(&word); // the class id, not checked
     stream->GetUint32(&version);
     stream->GetUint32(&word); // the zero word
     stream->SetMetadata(NewMetadata(version));
-    uint32_t entries;
+    uint32_t entries = 0;
     stream->GetUint32(&entries);
     uint16_t scratch[kScratchValues]; // where the values of an unknown id go
     for (uint32_t entry = 0; entry < entries; ++entry) {
-        uint32_t id;
+        uint32_t id = 0;
         stream->GetUint32(&id);
         ifaces::cIEdithObjectTypeAttribute *attribute = FindAttributes(id);
         uint32_t capacity;
@@ -170,7 +170,7 @@ bool cTSObjectTypeAttributeManager::Read(ifaces::cIGZIStream *stream)
             capacity = kScratchValues;
             values = scratch;
         }
-        uint32_t count;
+        uint32_t count = 0;
         stream->GetUint32(&count);
         if (count > capacity) return false;
         uint32_t i = 0;
@@ -205,7 +205,10 @@ uint8_t cTSObjectTypeAttributeManager::AddAttributes(ifaces::cIEdithObjectTypeAt
 void cTSObjectTypeAttributeManager::AddAllFrom(cIGZUnknown *other)
 {
     HeldManager source;
-    if (other->QueryInterface(kClassInterfaceId, reinterpret_cast<void **>(&source.object))) {
+    void *found = nullptr;
+    const bool answered = other->QueryInterface(kClassInterfaceId, &found);
+    source.object = static_cast<cTSObjectTypeAttributeManager *>(found); // the class's own face: the object itself
+    if (answered) {
         ObjectTypeAttributeMap &attributes = source.object->mAttributes;
         for (auto it = attributes.begin(); it != attributes.end(); ++it)
             AddAttributes(it->second.Get());
@@ -215,6 +218,7 @@ void cTSObjectTypeAttributeManager::AddAllFrom(cIGZUnknown *other)
 uint8_t cTSObjectTypeAttributeManager::Save()
 {
     ifaces::cITSPersistSystem *persist = PersistSystem();
+    if (!persist) return 0; // a service of the running game: the original calls it unchecked
     HeldSegment segment;
     // The key through the persist face's slot 3 (this + 4, no null test), the resource as that face (null-tested).
     const cGZPersistResourceKey key = GetKey();

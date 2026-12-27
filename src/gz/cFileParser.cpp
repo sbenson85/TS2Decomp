@@ -7,11 +7,14 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/CommandParser.h"
+#include "gz/cFileSource.h" // cIParserSource
+#include "gz/cGZMessageServer2.h" // cIGZMessageServer2
+#include "gz/cIBaseParser.h"
 #include "gz/cIGZCOM.h"
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
 #include "rz/StaticGetters.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZFileName.h"
 #include "rz/cRZMessage2Standard.h"
 
@@ -23,36 +26,13 @@ namespace nGZCommandParser {
 
 namespace {
 
-// The parser's slots the file parser calls (its cIBaseParser face, 0xe7db4c).
-constexpr int kParserInitialise = 0; // (caseSensitive)
-constexpr int kParserShutdown = 1;
-constexpr int kParserRestart = 8;
-constexpr int kParserFinished = 11;  // after every file ran without a required one failing
-constexpr int kParserRunFile = 12;   // (path, flags)
-constexpr int kParserGetSource = 50;
+// The change filter a watched directory is given.
+constexpr uint32_t kWatchFilter = 0x18;
 
-// The source's slot 7: `out` = the source's name for `path`.
-constexpr int kSourceCanonicalPath = 7;
-
-// The message's slots (cRZMessage2Standard, the game's vtable 0xda4064).
-constexpr int kMessageGetId = 4;
-constexpr int kMessageSetId = 5;
-constexpr int kMessageSetPtr24 = 33; // a counted object pointer
-// The message server's slot 3: posts a message.
-constexpr int kServerPost = 3;
-
-template <class R = uint32_t, class... A> R Call(const void *object, int slot, A... args)
-{
-    using Fn = R(__thiscall *)(const void *, A...);
-    return VirtualSlot<Fn>(object, slot)(object, args...);
-}
-
-// The parser's cIGZUnknown: the face's vbptr (+4) and that vbtable's second entry, from the vbptr.
+// The parser's cIGZUnknown, its virtual base (found through the face's vbtable at +4).
 cIGZUnknown *UnknownOf(cIBaseParser *parser)
 {
-    char *vbptr = reinterpret_cast<char *>(parser) + 4;
-    const int32_t offset = (*reinterpret_cast<int32_t *const *>(vbptr))[1];
-    return reinterpret_cast<cIGZUnknown *>(vbptr + offset);
+    return static_cast<cIGZUnknown *>(parser);
 }
 
 // A cRZString local built and destroyed by the game's bodies (Construct / Destruct).
@@ -66,40 +46,23 @@ struct LocalString {
     LocalString &operator=(const LocalString &) = delete;
 };
 
-// A cRZFileName local from a path (0x1c7ef4), destroyed by 0x1c0eb2.
-struct LocalFileName {
-    union {
-        cRZFileName value;
-    };
-    explicit LocalFileName(const cRZString *path) { value.Construct(path); }
-    ~LocalFileName() { value.Destruct(); }
-    LocalFileName(const LocalFileName &) = delete;
-    LocalFileName &operator=(const LocalFileName &) = delete;
-};
-
 } // namespace
 
 // ---- the members' helpers ----
 
 FileString::FileString()
 {
-    value.mVTable = const_cast<void *>(cRZString::VTable());
-    ::new (&value.mString) std::string();
-    value.mRefCount = 0;
+    ::new (&value) cRZString();
 }
 
 FileString::FileString(const std::string &text)
 {
-    ::new (&value.mString) std::string(text);
-    value.mVTable = const_cast<void *>(cRZString::VTable());
-    value.mRefCount = 0;
+    ::new (&value) cRZString(text);
 }
 
 FileString::FileString(const FileString &other)
 {
-    ::new (&value.mString) std::string(other.value.mString);
-    value.mVTable = const_cast<void *>(cRZString::VTable());
-    value.mRefCount = 0;
+    ::new (&value) cRZString(other.value);
 }
 
 FileString::~FileString()
@@ -174,7 +137,7 @@ bool cFileParser::Shutdown()
     if (!mInitialised) return false;
     mInitialised = false;
     if (mParser.p) {
-        Call(mParser.p, kParserShutdown);
+        mParser.p->Shutdown();
         if (cIBaseParser *parser = mParser.p) {
             mParser.p = nullptr;
             UnknownOf(parser)->Release();
@@ -189,14 +152,15 @@ bool cFileParser::Shutdown()
 // `caseSensitive` (its slot 0).
 void cFileParser::SetParser(cIBaseParser *parser, uint32_t caseSensitive)
 {
-    if (mParser.p) Call(mParser.p, kParserShutdown);
+    if (mParser.p) mParser.p->Shutdown();
     cIBaseParser *old = mParser.p;
     if (parser != old) {
         if (parser) UnknownOf(parser)->AddRef();
         mParser.p = parser;
         if (old) UnknownOf(old)->Release();
     }
-    if (mParser.p) Call(mParser.p, kParserInitialise, caseSensitive);
+    // Initialise reads the low byte only (0xb02880).
+    if (mParser.p) mParser.p->Initialise(static_cast<uint8_t>(caseSensitive));
 }
 
 // The path is made absolute (inifile::AbsolutePathString) unless letters and ":/" start it (a URL-like "scheme:/"); the
@@ -208,28 +172,28 @@ void cFileParser::AddFile(const char *path, uint32_t flags)
 {
     LocalString full(path);
     const char *at = path;
-    while (isalpha(*at)) ++at;
+    while (isalpha(static_cast<unsigned char>(*at))) ++at;
     if (!(at[0] == ':' && at[1] == '/')) inifile::AbsolutePathString(&full.value, &full.value);
 
     FileEntry entry{FileString(full.value.mString), FileString(), static_cast<bool>(flags & 1)};
-    void *source = Call<void *>(mParser.p, kParserGetSource);
-    Call(source, kSourceCanonicalPath, full.value.mString.c_str(), entry.resolved.Face());
+    auto *source = static_cast<cIParserSource *>(mParser.p->GetSource());
+    source->CanonicalPath(full.value.mString.c_str(), entry.resolved.Face());
     mFiles.push_back(entry);
 
     if ((flags & 2) && !entry.resolved.value.mString.empty()) {
-        LocalFileName name(entry.resolved.RZ());
-        cRZString *directory = SplitDirectory(&name.value);
-        cRZString *drive = SplitDrive(&name.value);
+        cRZFileName name(*entry.resolved.RZ());
+        cRZString *directory = SplitDirectory(&name);
+        cRZString *drive = SplitDrive(&name);
         FileString key(drive->mString + directory->mString);
         if (mWatchers.find(key.value.mString) == mWatchers.end()) {
             WatcherRef watcher;
-            auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+            cIGZCOM *com = GZCOM();
             com->GetClassObject(cIGZPersistDirectoryWatcher::kClassId, cIGZPersistDirectoryWatcher::kIID,
                                 reinterpret_cast<void **>(&watcher.p));
             if (watcher.p) {
                 watcher.p->Init();
                 watcher.p->SetTarget(static_cast<cIGZMessageTarget2 *>(this));
-                watcher.p->SetDirectory(key.Face(), 0x18, true);
+                watcher.p->SetDirectory(key.Face(), kWatchFilter, true);
                 watcher.p->Start();
                 mWatchers.try_emplace(key.value.mString).first->second.Assign(watcher.p);
             }
@@ -246,36 +210,29 @@ bool cFileParser::RunFiles()
 {
     bool failed = false;
     if (mParser.p) {
-        Call(mParser.p, kParserRestart);
+        mParser.p->RestartViaReset();
         for (uint32_t i = 0; i < mFiles.size(); ++i) {
             mStopwatch.value.Start();
             FileEntry &entry = mFiles[i];
             try {
-                Call(mParser.p, kParserRunFile, entry.path.value.mString.c_str(), 0u);
+                mParser.p->RunFile(entry.path.value.mString.c_str(), 0u);
             } catch (const cIGZExceptionBase &) {
                 if (entry.required) failed = true;
             }
             float seconds;
-            stopwatch_more::ElapsedAsFloat(&mStopwatch.value, nullptr, &seconds);
+            mStopwatch.value.ElapsedAsFloat(&seconds);
             ResetStopwatch(&mStopwatch.value);
         }
-        if (!failed) Call(mParser.p, kParserFinished);
-        if (void *server = GetCachedMessageServer()) {
-            // A cRZMessage2Standard built as 0x1c033d builds one, in RZMemory (0x1c03b7).
-            auto *message = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-            if (message) {
-                message->mVTable = &ts2_rva_da4064;
-                message->mRefCount = 0;
-                message->mFlags = 0;
-                message->mId = 0;
-                for (uint32_t &value : message->mValue) value = 0;
-                message->mPtr20 = message->mPtr24 = message->mPtr28 = nullptr;
-                Call(message, 1);
-            }
-            Call(message, kMessageSetId, kRanMessage);
-            Call(message, kMessageSetPtr24, mParser.p ? UnknownOf(mParser.p) : nullptr);
-            Call(server, kServerPost, message);
-            if (message) Call(message, 2);
+        // Slot 11, after every file ran without a required one failing.
+        if (!failed) mParser.p->NoOp();
+        if (auto *server = static_cast<cIGZMessageServer2 *>(GetCachedMessageServer())) {
+            // A cRZMessage2Standard in RZMemory (0x1c03b7); null when the allocation failed.
+            auto *message = new cRZMessage2Standard;
+            if (message) message->AddRef();
+            message->SetType(kRanMessage);
+            message->SetIGZUnknown(mParser.p ? UnknownOf(mParser.p) : nullptr);
+            server->MessageSend(message);
+            if (message) message->Release();
         }
     }
     mDirty = false;
@@ -300,7 +257,7 @@ bool cFileParser::IsDirty()
 // A watcher's "changed" message marks the list dirty.
 bool cFileParser::DoMessage(void *message)
 {
-    if (Call(message, kMessageGetId) != kChangedMessage) return false;
+    if (static_cast<cIGZMessage2Standard *>(message)->GetType() != kChangedMessage) return false;
     mDirty = true;
     return true;
 }

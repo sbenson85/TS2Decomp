@@ -19,6 +19,7 @@
 #include "app/ReportFinish.h"
 #include "app/ReportWrite.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
@@ -31,6 +32,7 @@
 #include <tlhelp32.h>
 #include <intrin.h>
 
+#include <memory>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -177,7 +179,7 @@ DIFF_TEST(ReportWrite_WaitStopwatch, kWait)
             gNow = start;
             gQpcCalls = 0;
             if (side == 0) orig(&mode, units);
-            else appbase::WaitStopwatch(&mode, nullptr, units);
+            else mode.Wait(units);
             results[side] = "qpc " + std::to_string(gQpcCalls) + " end " + std::to_string(gNow) + "|" + Joined();
         }
         char label[64];
@@ -564,6 +566,7 @@ struct Env {
     GeneralAllocator *allocator;
     void **messageVtable;
     void *savedSlots[3];
+    std::unique_ptr<vtpair::MirrorSlots> ourMessageSlots;
 
     explicit Env(difftest::Context &c) : ctx(c), slots(c), malloc(c, kMalloc, reinterpret_cast<void *>(&TestMalloc))
     {
@@ -624,6 +627,7 @@ struct Env {
         messageVtable[1] = reinterpret_cast<void *>(&MsgAddRef);
         messageVtable[2] = reinterpret_cast<void *>(&MsgRelease);
         messageVtable[5] = reinterpret_cast<void *>(&MsgSetId);
+        ourMessageSlots.reset(new vtpair::MirrorSlots(cRZMessage2Standard::kVTable, messageVtable, {1, 2, 5})); // our messages reach the same stand-ins through our table
         BuildImage();
     }
     ~Env()
@@ -779,13 +783,19 @@ DIFF_TEST(ReportWrite_WriteReport, kWriteReport)
             {
                 StackBounds bounds(base, limit);
                 if (side == 0) orig(raw, &pointers);
-                else appbase::WriteReport(obj, nullptr, &pointers);
+                else obj->WriteReport(&pointers);
             }
             std::string log = Joined();
             // The original's allocator allocations are not logged (TestMalloc does not log); nothing to strip.
             results[side] = "extra " + std::to_string(obj->mExtraStarted) + " " + log;
             obj->mListeners.~list();
             obj->mReportFile.Destruct();
+        }
+        // DEVIATION(ub-fix): 0x1c9c01 asks GlobalMemoryStatusEx with length 0x20, ours with sizeof(MEMORYSTATUSEX).
+        {
+            const std::string theirs = "GlobalMemoryStatusEx(length 32)", ours = "GlobalMemoryStatusEx(length 64)";
+            if (results[1].find(theirs) != std::string::npos) ctx.Fail("write report run %d: ours asks with length 32", run);
+            for (size_t at; (at = results[1].find(ours)) != std::string::npos;) results[1].replace(at, ours.size(), theirs);
         }
         char label[64];
         std::snprintf(label, sizeof(label), "write report run %d", run);

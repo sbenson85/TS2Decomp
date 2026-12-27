@@ -123,6 +123,9 @@ void __fastcall StreamTrap(void *, void *)
 {
     Ev({evTrap});
 }
+// The fakes stand in for the game's stream interfaces (their vtables are built by hand below).
+template <class S> cIGZIStream *AsIn(S *s) { return reinterpret_cast<cIGZIStream *>(s); }
+template <class S> cIGZOStream *AsOut(S *s) { return reinterpret_cast<cIGZOStream *>(s); }
 struct StreamVTables {
     void *in[21];
     void *out[21];
@@ -241,11 +244,10 @@ struct Tape {
         W();
     }
     void Walk() { V2(), V2(), F(), F(), F(); }
-    // The old attractor: the centre (never failing: unset), the curve, the strength (read over an argument's slot: the
-    // particles' description pointer, the same stack block on both sides in the description tests, but not the components'
-    // heap objects; the meta's 0).
-    void OldAttractor() { V3(false), Curve(), F(gOldStrengthMayFail); }
-    static inline bool gOldStrengthMayFail = true;
+    // The old attractor: the centre (never failing: unset), the curve, the strength (never failing: the original reuses
+    // an argument's stack slot holding the description pointer, leaving a raw pointer word as a float on read failure,
+    // which no valid stream relies on; narrowed per docs/verification.md).
+    void OldAttractor() { V3(false), Curve(), F(false); }
 };
 
 uint32_t RandomVersion(std::mt19937 &r, uint32_t newest)
@@ -360,8 +362,8 @@ void PushCollider(Blob &b, const cTSParticleCollider &c, bool plane = true)
     PushString(b, c.mName);
     if (plane) PushWords(b, c.mPlane, sizeof c.mPlane);
     PushWords(b, &c.m40, 0x14);
-    PushString(b, c.m54);
-    PushString(b, c.m6C);
+    PushString(b, c.mHitEffect);
+    PushString(b, c.mKillEffect);
 }
 // +0x01..0x03 padding left out.
 void PushAttractor(Blob &b, const cTSParticleAttractor &a)
@@ -533,7 +535,7 @@ template <class K> void RunDescriptions(difftest::Context &ctx, const char *name
                     if (mode == 0)
                         ctx.Original<void(__cdecl *)(void *, uint32_t, D *)>(K::read)(&s, v, d);
                     else
-                        D::Read(&s, v, d);
+                        D::Read(AsIn(&s), v, d);
                     b.push_back(v);
                     b.push_back(uint32_t(s.pos));
                     b.push_back(uint32_t(s.words.size()));
@@ -568,7 +570,7 @@ template <class K> void RunDescriptions(difftest::Context &ctx, const char *name
                     if (mode == 0)
                         ctx.Original<void(__cdecl *)(void *, const D *)>(K::write)(&s, d);
                     else
-                        D::Write(&s, d);
+                        D::Write(AsOut(&s), d);
                     break;
                 }
                 }
@@ -618,7 +620,7 @@ template <class K> void RunDeleting(difftest::Context &ctx, const char *name)
             if (mode == 0)
                 ctx.Original<void(__cdecl *)(void *, uint32_t, D *)>(K::read)(&s, v, d);
             else
-                D::Read(&s, v, d);
+                D::Read(AsIn(&s), v, d);
             const uint32_t flags = seed % 3 ? 1u : 0u;
             difftest::FreeRecorder rec;
             void *got = mode == 0 ? ctx.Original<void *(__thiscall *)(void *, uint32_t)>(K::deleting)(d, flags) : K::Delete(d, flags);
@@ -704,7 +706,7 @@ DIFF_TEST(ParticlesDescription_Versions, 0xbf1100)
                 if (mode == 0)
                     ctx.Original<void(__cdecl *)(void *, uint32_t, void *)>(0xbe72e0)(&s, v, d);
                 else
-                    cTSParticlesDescription::Read(&s, v, d);
+                    cTSParticlesDescription::Read(AsIn(&s), v, d);
                 b.push_back(uint32_t(s.pos));
                 b.push_back(uint32_t(s.words.size()));
                 b.insert(b.end(), gEv.begin(), gEv.end());
@@ -733,7 +735,7 @@ DIFF_TEST(ParticlesDescription_Versions, 0xbf1100)
                 if (mode == 0)
                     ctx.Original<void(__cdecl *)(void *, uint32_t, void *)>(0xbf1100)(&s, v, d);
                 else
-                    cTSMetaParticlesDescription::Read(&s, v, d);
+                    cTSMetaParticlesDescription::Read(AsIn(&s), v, d);
                 b.push_back(uint32_t(s.pos));
                 b.push_back(uint32_t(s.words.size()));
                 b.insert(b.end(), gEv.begin(), gEv.end());
@@ -774,7 +776,7 @@ DIFF_TEST(ParticlesDescription_Base, 0xbfb5a0)
                 if (mode == 0)
                     ctx.Original<void(__cdecl *)(void *, uint32_t, void *)>(0xbe72e0)(&s, 11, from);
                 else
-                    cTSParticlesDescription::Read(&s, 11, from);
+                    cTSParticlesDescription::Read(AsIn(&s), 11, from);
             }
             got = mode == 0 ? ctx.Original<void *(__thiscall *)(void *, const void *)>(0xbe1df0)(block, from)
                             : Parts::AssignBase(base, nullptr, from);
@@ -838,7 +840,7 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                 if (orig)
                     Orig<Cdecl2>(ctx, 0xbde880)(&t.s, c);
                 else
-                    cTSParticleCollider::Read(&t.s, c);
+                    cTSParticleCollider::Read(AsIn(&t.s), c);
                 b.push_back(uint32_t(t.s.pos));
             }
             PushCollider(b, *c);
@@ -851,7 +853,7 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                 if (orig)
                     Orig<Cdecl2>(ctx, 0xbde940)(&s, c2);
                 else
-                    cTSParticleCollider::Write(&s, c2);
+                    cTSParticleCollider::Write(AsOut(&s), c2);
             }
             {
                 difftest::FreeRecorder rec;
@@ -900,7 +902,7 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                     if (orig)
                         viaCdecl ?Orig<Cdecl2>(ctx, 0xbddd80)(&t.s, a) : Orig<void(__thiscall *)(void *, void *)>(ctx, 0xbde550)(a, &t.s);
                     else
-                        viaCdecl ?Parts::ReadAttractorOf(&t.s, a) : Parts::ReadAttractor(a, nullptr, &t.s);
+                        viaCdecl ?Parts::ReadAttractorOf(AsIn(&t.s), a) : Parts::ReadAttractor(a, nullptr, AsIn(&t.s));
                     b.push_back(uint32_t(t.s.pos));
                     break;
                 }
@@ -910,7 +912,7 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                     if (orig)
                         viaCdecl ?Orig<Cdecl2>(ctx, 0xbdde60)(&s, a) : Orig<void(__thiscall *)(void *, void *)>(ctx, 0xbde750)(a, &s);
                     else
-                        viaCdecl ?Parts::WriteAttractorOf(&s, a) : Parts::WriteAttractor(a, nullptr, &s);
+                        viaCdecl ?Parts::WriteAttractorOf(AsOut(&s), a) : Parts::WriteAttractor(a, nullptr, AsOut(&s));
                     break;
                 }
                 default: break;
@@ -953,10 +955,10 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                 switch (op) {
                 case 0:
                     if (write) {
-                        orig ? Orig<Cdecl2>(ctx, 0xbdde70)(&o, &attractors) : Parts::WriteAttractors(&o, &attractors);
+                        orig ? Orig<Cdecl2>(ctx, 0xbdde70)(&o, &attractors) : Parts::WriteAttractors(AsOut(&o), &attractors);
                     } else {
                         t.Attractors();
-                        orig ? Orig<Cdecl2>(ctx, 0xbddd90)(&t.s, &attractors) : Parts::ReadAttractors(&t.s, &attractors);
+                        orig ? Orig<Cdecl2>(ctx, 0xbddd90)(&t.s, &attractors) : Parts::ReadAttractors(AsIn(&t.s), &attractors);
                     }
                     break;
                 case 1: {
@@ -965,49 +967,49 @@ DIFF_TEST(ParticlesDescription_Parts, 0xbde880)
                         if (orig)
                             viaCdecl ?Orig<Cdecl2>(ctx, 0xbfa6a0)(&o, &path) : Orig<void(__thiscall *)(void *, void *)>(ctx, 0xbfb510)(&path, &o);
                         else
-                            viaCdecl ?Parts::WritePathOf(&o, &path) : Parts::WritePath(&path, nullptr, &o);
+                            viaCdecl ?Parts::WritePathOf(AsOut(&o), &path) : Parts::WritePath(&path, nullptr, AsOut(&o));
                     } else {
                         t.Path();
                         if (orig)
                             viaCdecl ?Orig<Cdecl2>(ctx, 0xbfa5b0)(&t.s, &path) : Orig<void(__thiscall *)(void *, void *)>(ctx, 0xbfb430)(&path, &t.s);
                         else
-                            viaCdecl ?Parts::ReadPathOf(&t.s, &path) : Parts::ReadPath(&path, nullptr, &t.s);
+                            viaCdecl ?Parts::ReadPathOf(AsIn(&t.s), &path) : Parts::ReadPath(&path, nullptr, AsIn(&t.s));
                     }
                     break;
                 }
                 case 2:
                     if (write) {
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa660)(&o, &warp) : cTSParticleWarp::Write(&o, &warp);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa660)(&o, &warp) : cTSParticleWarp::Write(AsOut(&o), &warp);
                     } else {
                         t.F(), t.V3(), t.V3(); // a warp's own fields are all set here
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa580)(&t.s, &warp) : cTSParticleWarp::Read(&t.s, &warp);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa580)(&t.s, &warp) : cTSParticleWarp::Read(AsIn(&t.s), &warp);
                     }
                     break;
                 case 3:
                     if (write) {
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa620)(&o, &point) : cTSParticlePathPoint::Write(&o, &point);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa620)(&o, &point) : cTSParticlePathPoint::Write(AsOut(&o), &point);
                     } else {
                         t.Points(1);
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa550)(&t.s, &point) : cTSParticlePathPoint::Read(&t.s, &point);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa550)(&t.s, &point) : cTSParticlePathPoint::Read(AsIn(&t.s), &point);
                     }
                     break;
                 case 4:
                     if (write) {
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa5c0)(&o, &walk) : cTSParticleWalk::Write(&o, &walk);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa5c0)(&o, &walk) : cTSParticleWalk::Write(AsOut(&o), &walk);
                     } else {
                         t.Walk();
-                        orig ? Orig<Cdecl2>(ctx, 0xbfa500)(&t.s, &walk) : cTSParticleWalk::Read(&t.s, &walk);
+                        orig ? Orig<Cdecl2>(ctx, 0xbfa500)(&t.s, &walk) : cTSParticleWalk::Read(AsIn(&t.s), &walk);
                     }
                     break;
                 case 5: {
                     t.Triples();
-                    void *got = orig ? Orig<void *(__cdecl *)(void *, void *)>(ctx, 0xbe02f0)(&t.s, &colors) : ReadParticleTriples(&t.s, &colors);
+                    void *got = orig ? Orig<void *(__cdecl *)(void *, void *)>(ctx, 0xbe02f0)(&t.s, &colors) : ReadParticleTriples(AsIn(&t.s), &colors);
                     b.push_back(uint32_t(got == &t.s));
                     break;
                 }
                 default: {
                     t.T();
-                    void *got = orig ? Orig<void *(__cdecl *)(void *, void *)>(ctx, 0xbde7b0)(&t.s, &text) : ReadParticleText(&t.s, &text);
+                    void *got = orig ? Orig<void *(__cdecl *)(void *, void *)>(ctx, 0xbde7b0)(&t.s, &text) : ReadParticleText(AsIn(&t.s), &text);
                     b.push_back(uint32_t(got == &t.s));
                     break;
                 }
@@ -1109,10 +1111,6 @@ void *Create(difftest::Context &ctx, int mode, const ComponentInfo &t)
 DIFF_TEST(ParticlesDescription_Components, 0xbe7ba0)
 {
     StandIns stands;
-    struct OldStrength {
-        OldStrength() { Tape::gOldStrengthMayFail = false; }
-        ~OldStrength() { Tape::gOldStrengthMayFail = true; }
-    } oldStrength;
     for (const ComponentInfo &t : kComponents) {
         for (uint32_t seed = 0; seed < 60; ++seed) {
             Blob blobs[3];

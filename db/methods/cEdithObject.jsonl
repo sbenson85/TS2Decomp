@@ -1,0 +1,2 @@
+{"iface": "cEdithObject", "class": "cEdithObject", "vtable": 0, "slot": 43, "name": "ShouldSkipReset", "ret": "u8", "params": [{"name": "flag", "type": "u32"}], "source": "lane 261213zc: guards cTSObject::ResetObjectData (0x53ccb0)", "lane": "261213zc"}
+{"iface": "cEdithObject", "class": "cEdithObject", "vtable": 0, "slot": 46, "name": "OnPhaseAdvance", "ret": "void", "params": [{"name": "phase", "type": "u32"}], "source": "lane 261213zc: called with phase in cTSObject::AdvancePhase (0x53aa80)", "lane": "261213zc"}

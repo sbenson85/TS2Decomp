@@ -459,7 +459,8 @@ DIFF_TEST(Rect_Slots, 0xa441a0)
             }
             case 6: {
                 const uint32_t a = rng(), b = rng(), c = rng(), d = rng();
-                drawfx::Note("prepare", g->Prepare(a, b, c, d));
+                drawfx::Note("prepare", g->Prepare(a, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(uintptr_t(b)),
+                                                     reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(uintptr_t(c)), d));
             } break;
             default: NoteObject("object", mem); break;
             }

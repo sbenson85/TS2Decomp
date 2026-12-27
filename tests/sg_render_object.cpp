@@ -44,6 +44,7 @@
 #include "gz/cIGZPropertySet.h"
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cGeometryNode.h"
+#include "sg_geometry_words.h"
 
 #include <array>
 #include <cstdio>
@@ -371,32 +372,32 @@ void NoteBuilt(const char *label, cIGeometryNode *n)
     for (const auto &s : g->mSubsets) add({s.first.mCell.mValue, s.second});
     add({0xeeee});
     for (const cGeometryNodeElement &e : g->mElements) {
-        for (int i = 0; i < 13; ++i) c.words.push_back(i == 5 ? uint32_t(e.mWords[5] != 0) : i == 3 ? Ptr(e.mWords[3]) : e.mWords[i]);
-        add({e.mPrepared, e.mName.mCell.mValue, e.mWord3c, e.mWord4c, e.mWord50});
+        for (int i = 0; i < 13; ++i) c.words.push_back(i == 5 ? uint32_t(ElementWords(e)[5] != 0) : i == 3 ? Ptr(ElementWords(e)[3]) : ElementWords(e)[i]);
+        add({e.mPrepared, e.mName.mCell.mValue, e.mGroup, e.mPrimitiveType, e.mFirstIndex});
         c.words.insert(c.words.end(), e.mIndices.begin(), e.mIndices.end());
         add({0xdddd});
         for (const auto &r : e.mRefs) c.words.push_back(Ptr(r.mPtr));
-        add({e.mTail[0], e.mWord3c == 0xffffffff ? 0u : e.mTail[1], e.mTail[2], e.mTail[3]});
+        add({e.mBaseVertex, e.mGroup == 0xffffffff ? 0u : e.mStateBlockBaseVertex, e.mStride0, e.mStride1});
     }
     add({0xeeee});
-    for (const auto &r : g->mRecords) add({Ptr(r.mRef.mPtr), r.mWords[0], r.mWords[1], r.mWords[2]});
+    for (const auto &r : g->mRecords) add({Ptr(r.mRef.mPtr), r.mVertexCount, r.mBaseVertex, r.mStream1Start});
     add({0xeeee});
-    for (const auto &r : g->mRecords24) c.words.insert(c.words.end(), r.mWords, r.mWords + 6);
+    for (const auto &r : g->mBoundingBoxes) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
-    for (const auto &r : g->mRecordsF4) c.words.insert(c.words.end(), r.mWords, r.mWords + 7);
+    for (const auto &r : g->mTransforms) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
-    for (const auto &r : g->mRecords100) c.words.insert(c.words.end(), r.mWords, r.mWords + 7);
+    for (const auto &r : g->mInverseTransforms) c.words.insert(c.words.end(), reinterpret_cast<const uint32_t *>(&r), reinterpret_cast<const uint32_t *>(&r + 1));
     add({0xeeee});
     for (const auto &a : g->mNamesA) c.words.push_back(a.mCell.mValue);
     add({0xeeee});
     for (const auto &b : g->mNamesB) c.words.push_back(b.mCell.mValue);
     add({0xeeee});
     for (const auto &b : g->mBounds) c.words.push_back(Ptr(b.mPtr));
-    add({Ptr(g->mRefB8.mPtr), Ptr(g->mRefBC.mPtr), Ptr(g->mRefC0.mPtr), Ptr(g->mRefC4.mPtr), Ptr(g->mContainer.mPtr)});
-    add({g->mBoundsInfo, g->mBoundsCount, uint32_t(g->mWord94 != 0), uint32_t(g->mBoundsData != 0)});
-    add({g->mRenderInfo[0], g->mRenderInfo[1], g->mRenderInfo[2], uint32_t(g->mRenderInfo[3] != 0),
-         uint32_t(g->mRenderInfo[4] != 0)});
-    c.words.insert(c.words.end(), g->mRenderInfo + 5, g->mRenderInfo + 11);
+    add({Ptr(g->mIndexArray.mPtr), Ptr(g->mVertexArray.mPtr), Ptr(g->mSecondStreamArray.mPtr), Ptr(g->mDeviceSecondStreamArray.mPtr), Ptr(g->mContainer.mPtr)});
+    add({g->mBoundsInfo, g->mBoundsCount, uint32_t(g->mBoundsRecords != nullptr), uint32_t(g->mBoundsData != nullptr)});
+    add({InfoWords(g->mRenderInfo)[0], InfoWords(g->mRenderInfo)[1], InfoWords(g->mRenderInfo)[2], uint32_t(InfoWords(g->mRenderInfo)[3] != 0),
+         uint32_t(InfoWords(g->mRenderInfo)[4] != 0)});
+    c.words.insert(c.words.end(), InfoWords(g->mRenderInfo) + 5, InfoWords(g->mRenderInfo) + 11);
     EmitChunks(label, c.words);
 }
 
@@ -433,10 +434,12 @@ void Draw(cIGeometryNode *n)
         drawfx::Note("element", i);
         drawfx::Note("render blocks", r->Render(i, &dw.context, 1, 1));
         drawfx::Note("render", r->Render(i, &dw.context, 1, 0));
-        dw.target.value[0] = g->mElements[i].mWords[3]; // the caller's declaration, of the element's format
-        drawfx::Note("prepare", r->Prepare(i, P(&dw.context), P(&dw.target), 1));
+        dw.target.value[0] = ElementWords(g->mElements[i])[3]; // the caller's declaration, of the element's format
+        drawfx::Note("prepare", r->Prepare(i, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(&dw.context),
+                                           reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(&dw.target), 1));
         drawfx::Note("render software", r->Render(i, &dw.context, 0, 1));
-        drawfx::Note("prepare unflagged", r->Prepare(i, P(&dw.context), P(&dw.target), 0));
+        drawfx::Note("prepare unflagged", r->Prepare(i, reinterpret_cast<nGZSceneGraph::cGeometryRenderContext *>(&dw.context),
+                                           reinterpret_cast<nGZGraphic4::cIVertexDeclarationDX *>(&dw.target), 0));
         drawfx::Note("render software unflagged", r->Render(i, &dw.context, 0, 0));
     }
     drawfx::Note("is supported again", r->IsSupported(1));
@@ -577,12 +580,11 @@ DIFF_TEST(SG_Render_Object, 0xa3ebe0)
         }
 
     w.ctx = &ctx;
-    gmdcfx::MakeTable();
     svcfx::AllocatorScope allocator;
     sgfx::RegistryScope registry{kRegistry};
     MissingRecordScope missing;
     shape::StandIn registryStand{0xa42f30, &cGeometryNodeBehaviorTraits::RegistryFor, &pdfx::StandRegistry<kRegistry.map>};
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "render object", kObjectCount * kVariants, Build,
                      [&](bool original, std::mt19937 &) { Run(original); });
     w.manager.Drop();

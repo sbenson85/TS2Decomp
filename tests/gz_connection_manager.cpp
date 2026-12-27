@@ -11,6 +11,7 @@
 #include "difftest.h"
 #include "free_recorder.h"
 #include "impfx.h"
+#include "vt_pairs.h"
 
 #include "gz/cConnectionManager.h"
 
@@ -59,9 +60,8 @@ uint32_t Word(const void *p) { return uint32_t(uintptr_t(p)); }
 uint32_t OnEvent(drawfx::Fake &self, const uint32_t *args)
 {
     auto *event = reinterpret_cast<cConnectionChangedEvent *>(uintptr_t(args[2]));
-    const uint32_t vtable = Word(event->mVTable) == Word(GameAddress<void>(cConnectionChangedEvent::kVTable))
-                                ? 1u
-                                : Word(event->mVTable);
+    const uint32_t word = vtpair::WordAt(event);
+    const uint32_t vtable = vtpair::IsTable(word, cConnectionChangedEvent::kVTable) ? 1u : word;
     drawfx::Note("event", {vtable, event->mDisconnected, drawfx::Norm(Word(event->mSource)),
                            drawfx::Norm(Word(event->mTarget)), event->mSourceEvent, event->mTargetEvent});
     if (&self == &gPool[4] && Word(event->mSource) == Word(&self))
@@ -359,3 +359,5 @@ DIFF_TEST(GZConnectionManager_DisconnectMissing, 0x1aa84e)
             return;
     }
 }
+
+// 261210c: 0x1aa3e8 is the connection table find (t_ConnectionTable_Find_unchecked), in effect through its callers; the tests above exercise it through those callers.

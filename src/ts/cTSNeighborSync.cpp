@@ -1,6 +1,7 @@
 // The person / neighbour sync table and the two slots of cTSNeighborhood that copy a sim's data between its person object and
 // its neighbour record (CopyNeighborToPerson, slot 28; CopyPersonToNeighbor, slot 29; GetSyncTableEntry, slot 30).
 #include "ts/cTSNeighborhood.h"
+#include "ts/cTSWantSimulator.h"
 #include "game/vtable.h"
 #include "ifaces/TokenObjectInfo.h"
 #include "ifaces/TokenWantFearService.h"
@@ -77,7 +78,7 @@ constexpr uint32_t kNewNeighborValue = 0x13;
 
 void cTSNeighborhood::CopyNeighborToPerson(ifaces::cITSPerson *person)
 {
-    auto *app = As<ifaces::cITSGlobals>(GetCachedSingleton());
+    cITSGlobals *app = TSGlobals();
     auto *neighbors = app->GetNeighborManager();
     ifaces::cITSNeighbor *neighbor = neighbors->FindNeighborByKey(person->GetSimObject()->GetObjectInfo()->GetDataId());
     person->SetNeighborId(0);
@@ -100,7 +101,7 @@ void cTSNeighborhood::CopyNeighborToPerson(ifaces::cITSPerson *person)
 
 void cTSNeighborhood::CopyPersonToNeighbor(ifaces::cITSPerson *person)
 {
-    auto *app = As<ifaces::cITSGlobals>(GetCachedSingleton());
+    cITSGlobals *app = TSGlobals();
     ifaces::cITSNeighbor *neighbor = app->GetNeighborManager()->GetNeighbor(static_cast<int16_t>(person->GetSimRow()), 1);
     if (!neighbor) return;
     const NeighborSyncTable *table = GetNeighborSyncTable();

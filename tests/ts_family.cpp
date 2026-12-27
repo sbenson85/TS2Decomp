@@ -1,5 +1,6 @@
 // Differential tests for cTSFamily: construction and destruction, QueryInterface/Release, the member id vector, the group
 // maps, and the small accessors. The fake world is in ts_family_world.cpp.
+#include "vt_pairs.h"
 #include "ts_family.h"
 #include "free_recorder.h"
 #include "simantics/ServiceRefVector.h"
@@ -63,8 +64,8 @@ DIFF_TEST(Family_Construct, 0x49b340)
                 OurVTable(0) == GameVTable(0) || OurVTable(1) == GameVTable(1))
                 ctx.Fail("construct route %d seed %u vtables", route, seed);
             for (uint32_t *words : {wordsA, wordsB}) words[0] = VtCode(words[0]), words[1] = VtCode(words[1]);
-            if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("construct route %d seed %u bytes differ", route, seed);
-            if (left->mRefCount != 0 || left->mField0C != 1 || left->mField68 != 0xffffffff || left->mModified != 1 || left->mFlag79 != 1)
+            if (!vtpair::SameBytes(&a, &b, sizeof(a))) ctx.Fail("construct route %d seed %u bytes differ", route, seed);
+            if (left->mRefCount != 0 || left->mNeighborhoodType != 1 || left->mCreationOrder != 0xffffffff || left->mModified != 1 || left->mFriendsStale != 1)
                 ctx.Fail("construct route %d seed %u fields", route, seed);
         }
     }
@@ -105,7 +106,7 @@ DIFF_TEST(Family_Create, 0x49e180)
                 for (unsigned i = (base + 8) / 4; i < (base + 0x14) / 4; ++i) words[side][i] = 0;
             }
         }
-        if (std::memcmp(words[0], words[1], sizeof(words[0])) != 0) ctx.Fail("Create: bytes differ");
+        if (!vtpair::SameBytes(words[0], words[1], sizeof(words[0]))) ctx.Fail("Create: bytes differ");
         for (Family *f : made) {
             f->Family::~Family();
             ::operator delete(f, sizeof(Family));
@@ -442,7 +443,7 @@ void __fastcall FrameworkSlot7(Obj *, void *, uint32_t *out)
 
 DIFF_TEST(Family_GetUniqueId, 0x49d590)
 {
-    // GetDirectorFrameworkObject (0x1ae18d) reads the director static at 0x10c9390 (its guard at 0x10c93f4 marks it built).
+    // GZCOM (0x1ae18d) reads the director static at 0x10c9390 (its guard at 0x10c93f4 marks it built).
     void *savedDirector = *ctx.image.At<void *>(0x10c9390);
     const int32_t savedGuard = *ctx.image.At<int32_t>(0x10c93f4);
     gDirectorVT[12] = reinterpret_cast<void *>(&DirectorSlot12);

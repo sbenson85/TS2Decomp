@@ -79,10 +79,12 @@ public:
     virtual uint32_t GetPriority() = 0;                  // 14
 };
 
+class cILockableSurface;
+
 // A lock of a lockable surface (0x24 bytes): the surface (counted while locked), the locked rectangle, the bits, the
 // pitch, the bytes of one row and the number of rows (block rows for compressed formats).
 struct cSurfaceLock {
-    void *surface;     // +0 cILockableSurface (counted)
+    cILockableSurface *surface; // +0 (counted)
     RECT rect;         // +4
     void *bits;        // +0x14
     int32_t pitch;     // +0x18
@@ -118,6 +120,32 @@ public:
     virtual int32_t Lock(cSurfaceLock *lock, bool readOnly) = 0;
     virtual void Unlock(cSurfaceLock *lock) = 0; // 27
     virtual uint32_t GetLockCount() = 0;         // 28
+};
+
+// A lock held for a scope: Lock fills it (the surface counted in it); Unlock, or the destructor, unlocks the surface,
+// lets it go and empties the bits and sizes. The image manipulator's level copies hold theirs this way.
+struct cScopedSurfaceLock : cSurfaceLock {
+    cScopedSurfaceLock() : cSurfaceLock{} {}
+    cScopedSurfaceLock(const cScopedSurfaceLock &) = delete;
+    cScopedSurfaceLock &operator=(const cScopedSurfaceLock &) = delete;
+    ~cScopedSurfaceLock() { Unlock(); }
+
+    // `lockable` is the engine's lockable surface (the textures hand them out untyped).
+    void Lock(void *lockable, bool readOnly) { static_cast<cILockableSurface *>(lockable)->Lock(this, readOnly); }
+    void Unlock()
+    {
+        if (!surface) return;
+        surface->Unlock(this);
+        if (cILockableSurface *const held = surface) {
+            surface = nullptr;
+            held->Release();
+        }
+        bits = nullptr;
+        rowBytes = 0;
+        pitch = 0;
+        rows = 0;
+    }
+    uint8_t *Bits() const { return static_cast<uint8_t *>(bits); }
 };
 
 // The leaves (their last slot is the deleting destructor).
@@ -243,7 +271,7 @@ public:
 };
 
 // A texture level (made by cTextureDX / cCubeTextureDX for each level they create).
-class cMipSurfaceDX final : public cImageSurfaceDX {
+class cMipSurfaceDX : public cImageSurfaceDX {
 public:
     static constexpr uint32_t kSize = 0x20, kPoolRva = 0xfec63c;
     static rz::cRZFastFixedAllocator2<0x20> &Pool() { return ts2_rva_fec63c; }
@@ -266,7 +294,7 @@ public:
     uint32_t mAccess = 0; // +0x1c: 8 | 4 render target | 2 depth stencil | 1 not in the default pool
 };
 
-class cLockableRenderTargetDX final : public cLockableSurfaceDX<cILockableRenderTarget> {
+class cLockableRenderTargetDX : public cLockableSurfaceDX<cILockableRenderTarget> {
 public:
     static constexpr uint32_t kSize = 0x1c, kPoolRva = 0x10ca07c;
     static rz::cRZFastFixedAllocator2<0x1c> &Pool() { return ts2_rva_10ca07c; }
@@ -280,7 +308,7 @@ public:
     ~cLockableRenderTargetDX() override = default;
 };
 
-class cDepthStencilSurfaceDX final : public cSurfaceDX<cIDepthStencilSurface> {
+class cDepthStencilSurfaceDX : public cSurfaceDX<cIDepthStencilSurface> {
 public:
     static constexpr uint32_t kSize = 0x18, kPoolRva = 0x10ca064;
     static rz::cRZFastFixedAllocator2<0x18> &Pool() { return ts2_rva_10ca064; }
@@ -295,7 +323,7 @@ public:
     ~cDepthStencilSurfaceDX() override = default;
 };
 
-class cRenderTargetDX final : public cSurfaceDX<cIRenderTarget> {
+class cRenderTargetDX : public cSurfaceDX<cIRenderTarget> {
 public:
     static constexpr uint32_t kSize = 0x18, kPoolRva = 0x10ca070;
     static rz::cRZFastFixedAllocator2<0x18> &Pool() { return ts2_rva_10ca070; }

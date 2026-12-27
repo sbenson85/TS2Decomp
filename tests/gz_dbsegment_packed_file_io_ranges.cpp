@@ -31,7 +31,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_CountRanges, 0x9abde0)
     auto orig = ctx.Original<BoolPtrsFn>(0x9abde0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[47] = Addr(static_cast<BoolPtrsMember>(&cGZDBSegmentPackedFile::GetFreeRangeTotals));
+    routed.primary[47] = reinterpret_cast<void *>(&A::GetFreeRangeTotals);
     std::mt19937 rng(0x9abde0);
     for (int i = 0; i < 300; ++i) {
         Image s = MakeImage(rng);
@@ -50,7 +50,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_CountRanges, 0x9abde0)
             };
         };
         auto a = Run(plain, s, call([&](uint8_t *self, uint32_t *x, uint32_t *y) { return orig(self, x, y); }));
-        auto b = Run(plain, s, call([&](uint8_t *self, uint32_t *x, uint32_t *y) { return Obj(self)->GetFreeRangeTotals(x, y); }));
+        auto b = Run(plain, s, call([&](uint8_t *self, uint32_t *x, uint32_t *y) { return Obj(self)->cGZDBSegmentPackedFile::GetFreeRangeTotals(x, y); }));
         auto c = Run(routed, s, call([&](uint8_t *self, uint32_t *x, uint32_t *y) {
             return VirtualSlot<BoolPtrsFn>(self, 47)(self, x, y);
         }));
@@ -214,11 +214,10 @@ DIFF_TEST(cGZDBSegmentPackedFile_AddFreeRangeDefault, 0x9ab820)
 {
     WorldScope world(ctx);
     using Fn = bool(__thiscall *)(void *, uint32_t, uint32_t);
-    using Member = bool (cGZDBSegmentPackedFile::*)(uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(0x9ab820);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[45] = Addr(static_cast<Member>(&cGZDBSegmentPackedFile::AddFreeRange));
+    routed.primary[45] = reinterpret_cast<void *>(&A::AddFreeRange);
     std::mt19937 rng(0x9ab820);
     for (int i = 0; i < 1000; ++i) {
         ResetWorld();
@@ -233,7 +232,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_AddFreeRangeDefault, 0x9ab820)
         Snapshot snap;
         snap.Take();
         auto a = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return orig(self, offset, length); });
-        auto b = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return Obj(self)->AddFreeRange(offset, length); });
+        auto b = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::AddFreeRange(offset, length); });
         auto c = WorldRun(snap, routed, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self, 45)(self, offset, length); });
         WorldCompare(ctx, "AddFreeRange", a, b, c);
     }
@@ -317,16 +316,15 @@ template <typename Call> Outcome RunFilter(const Tables &t, const Image &s, cons
     return out;
 }
 
-template <int Slot, typename Member>
-void EditTest(difftest::Context &ctx, const char *name, uint32_t rva, Member member, size_t slotOffset, uint32_t seed)
+template <int Slot, auto Adapter>
+void EditTest(difftest::Context &ctx, const char *name, uint32_t rva, size_t slotOffset, uint32_t seed)
 {
     InitFakes();
     using Fn = bool(__thiscall *)(void *, uint32_t, bool);
-    using M = bool (cGZDBSegmentPackedFile::*)(uint32_t, bool);
     auto orig = ctx.Original<Fn>(rva);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[Slot] = Addr(static_cast<M>(member));
+    routed.primary[Slot] = reinterpret_cast<void *>(Adapter);
     std::mt19937 rng(seed);
     int created = 0, emptied = 0, kept = 0;
     for (int i = 0; i < 800; ++i) {
@@ -341,7 +339,7 @@ void EditTest(difftest::Context &ctx, const char *name, uint32_t rva, Member mem
         // A value from the small domain, so that it is often present; sometimes a fresh one.
         uint32_t value = rng() % 4 == 0 ? static_cast<uint32_t>(rng()) : static_cast<uint32_t>(rng() % 16);
         auto a = RunFilter(plain, s, f, [&](uint8_t *self) -> uint64_t { return orig(self, value, add); });
-        auto b = RunFilter(plain, s, f, [&](uint8_t *self) -> uint64_t { return (Obj(self)->*member)(value, add); });
+        auto b = RunFilter(plain, s, f, [&](uint8_t *self) -> uint64_t { return Adapter(Obj(self), nullptr, value, add); });
         auto c = RunFilter(routed, s, f, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self, Slot)(self, value, add); });
         Compare(ctx, name, a, b, c);
         // The edited set's description starts after the -2 marker; the types' comes first, then the groups'.
@@ -360,12 +358,12 @@ void EditTest(difftest::Context &ctx, const char *name, uint32_t rva, Member mem
 
 DIFF_TEST(cGZDBSegmentPackedFile_EditTypeFilter, 0x9aac00)
 {
-    EditTest<39>(ctx, "EditCompressedTypes", 0x9aac00, &cGZDBSegmentPackedFile::EditCompressedTypes, 0x1ac, 0x9aac00);
+    EditTest<39, &A::EditCompressedTypes>(ctx, "EditCompressedTypes", 0x9aac00, 0x1ac, 0x9aac00);
 }
 
 DIFF_TEST(cGZDBSegmentPackedFile_EditGroupFilter, 0x9aab40)
 {
-    EditTest<40>(ctx, "EditCompressedGroups", 0x9aab40, &cGZDBSegmentPackedFile::EditCompressedGroups, 0x1b0, 0x9aab40);
+    EditTest<40, &A::EditCompressedGroups>(ctx, "EditCompressedGroups", 0x9aab40, 0x1b0, 0x9aab40);
 }
 
 DIFF_TEST(cGZDBSegmentPackedFile_PassesFilter, 0x9b03a0)
@@ -534,11 +532,10 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetRefTracking, 0x9aacf0)
     InitMapFakes();
     ServiceScope service(ctx);
     using Fn = uint32_t(__thiscall *)(void *, uint8_t);
-    using Member = uint32_t (cGZDBSegmentPackedFile::*)(uint8_t);
     auto orig = ctx.Original<Fn>(0x9aacf0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[33] = Addr(static_cast<Member>(&cGZDBSegmentPackedFile::SetRefTracking));
+    routed.primary[33] = reinterpret_cast<void *>(&A::SetRefTracking);
     std::mt19937 rng(0x9aacf0);
     int disabled = 0, enabled = 0, unchanged = 0;
     for (int i = 0; i < 1000; ++i) {
@@ -557,7 +554,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetRefTracking, 0x9aacf0)
             };
         };
         auto a = RunMaps(plain, s, f, call([&](uint8_t *self) { return orig(self, wanted); }));
-        auto b = RunMaps(plain, s, f, call([&](uint8_t *self) { return Obj(self)->SetRefTracking(wanted); }));
+        auto b = RunMaps(plain, s, f, call([&](uint8_t *self) { return Obj(self)->cGZDBSegmentPackedFile::SetRefTracking(wanted); }));
         auto c = RunMaps(routed, s, f, call([&](uint8_t *self) { return VirtualSlot<Fn>(self, 33)(self, wanted); }));
         Compare(ctx, "SetRefTracking", a, b, c);
         if (wanted == current) ++unchanged;

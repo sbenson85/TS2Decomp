@@ -8,6 +8,7 @@
 // would log a trap). Stream fakes: tests/gz_property_set_serializer.h (failure injection, record face). Sets: the game's uint32
 // set (0x1bec5f), dumped through its vtable. Compared: result, the set, the stream calls, the read position, the version, the
 // bytes written, the record face's reference count; vtable words as "the side's own".
+#include "inline_any.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "gz_property_set_serializer.h"
@@ -69,13 +70,13 @@ Blob DumpSet32(void *set)
         case gzany::kTypeFloat32: out.push_back(static_cast<InlineAny *>(value)->mValue); break;
         case gzany::kTypeBoolean: out.push_back(static_cast<InlineAny *>(value)->mValue & 0xff); break;
         case gzany::kTypeString: {
-            cIGZString *text = static_cast<AnyString *>(value)->mString;
+            cIGZString *text = static_cast<gz::AnyString *>(value)->mString;
             out.push_back(text ? Hash(text->ToChar()) : 0xdeadu);
             break;
         }
         case gzany::kTypeStringSet:
-            out.push_back(uint32_t(static_cast<AnyStringSet *>(value)->mSet.size()));
-            for (const GZString &s : static_cast<AnyStringSet *>(value)->mSet) out.push_back(Hash(s.data(), s.size()));
+            out.push_back(uint32_t(static_cast<gz::AnyStringSet *>(value)->mSet.size()));
+            for (const GZString &s : static_cast<gz::AnyStringSet *>(value)->mSet) out.push_back(Hash(s.data(), s.size()));
             break;
         default: out.push_back(0xcccc); break;
         }

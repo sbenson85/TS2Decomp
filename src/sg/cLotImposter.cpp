@@ -6,34 +6,38 @@
 #include "game/owned.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZOStream.h"
 #include "misc/ClassesRound4.h" // BitMask
-#include "misc/SmallVirtuals.h" // cBranchNodesIIDFilter's vtable 0xe7cf54, cObjectImposterFilter
+#include "misc/SmallVirtuals.h" // cBranchNodesIIDFilter, cObjectImposterFilter
 #include "rz/ServiceGetters.h"  // CachedServiceGetter
 #include "rz/StringKeyParser.h"
 #include "sg/SGNodeInterfaces.h"
 #include "sg/SGUtilities.h"
+#include "sg/cITSSGSystem.h"
 #include "sg/cLotImposterDesignModes.h"
 #include "sg/cSceneGraphSystem.h"
 #include "sg/cShapeRefNode.h"
 #include "sg/cTextureManager.h" // ResolveResourceName
+#include "ts/cTSPersistResKeyList.h"
 
 #include <cstring>
 #include <new>
+#include "ifaces/PersistResourceManager.h"
 
 using nGZSceneGraph::cIResourceNode;
 using nGZSceneGraph::cISceneNodeIterator;
 
 namespace {
 
-// The resource manager Load asks for the lot's resources (original, not replaced yet).
-void *ResourceManager() { return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()(); }
+// The resource manager Load asks for the lot's resources (0x20deb5).
+void *ResourceManager() { return GetCachedPersistResourceManager(); }
 
 // The scene graph system (the game's cache 0x10cc458) and its slot 66, the season manager.
 void *SeasonManager()
 {
-    void *system = CachedServiceGetter<0x10cc458, 0x9a353ce8, 0xfa353cdb>();
-    return RawSlot<66, void *>(system); // receiver: nTSSG::cITSSGSystem (0x254bc0, ret 0)
+    void *system = CachedServiceGetter<ts2_rva_10cc458, 0x9a353ce8, 0xfa353cdb>();
+    return As<nTSSG::cITSSGSystem>(system)->GetSeasonManager(); // receiver: nTSSG::cITSSGSystem (0x254bc0, ret 0)
 }
 
 template <class T> void ReleaseAndNull(T *&p)
@@ -63,33 +67,11 @@ struct ImposterNodeRange {
 };
 static_assert(sizeof(ImposterNodeRange) == 0xc, "a child range: cursor, begin, end");
 
-// The filter by interface id the first range takes: an nRZSceneGraph::cBranchNodesIIDFilter (vtable 0xe7cf54, built
-// inline; its destructor stores the vtable again).
-struct ImposterIidFilter {
-    const void *mVTable;
-    uint32_t mIid;
-    explicit ImposterIidFilter(uint32_t iid) : mVTable(&ts2_rva_e7cf54), mIid(iid) {}
-    ImposterIidFilter(const ImposterIidFilter &) = delete;
-    ImposterIidFilter &operator=(const ImposterIidFilter &) = delete;
-    ~ImposterIidFilter() { *static_cast<const void *volatile *>(&mVTable) = &ts2_rva_e7cf54; }
-};
-
-// The second range's filter: an nTSSG::cObjectImposterFilter (one slot, IsIncluded; the image's vtable 0xdbb3bc holds
-// the same body, ours in SmallVirtuals.cpp).
-template <typename T> const void *MemberCode(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-const void *const gObjectImposterFilterVTable[1] = {MemberCode(&nTSSG::cObjectImposterFilter::IsIncluded)};
-
 // The resource manager's slots 3 and 5: the resource of a key, as interface `iid`, into `*out` (counted).
 bool GetResource(void *manager, const void *key, uint32_t iid, void **out)
 {
     // cTSPersistSystem 0x1e0890 or cGZPersistResourceManager 0x9b4d70, both ret 20
-    return RawSlot<3, bool>(manager, key, iid, out, 0u, 0u); // receiver: cIGZPersistResourceManager
+    return As<ifaces::PersistResourceManager>(manager)->GetResource(key, iid, out, 0u, 0u); // receiver: cIGZPersistResourceManager
 }
 
 } // namespace
@@ -223,9 +205,13 @@ bool cLotImposter::Load(uint32_t lot)
 
     // slot 5: cTSPersistSystem 0x1e04a0 or cGZPersistResourceManager 0x9b4d20, both ret 20
     void *resources = ResourceManager(); // receiver: cIGZPersistResourceManager
-    const ImposterKey listKey = {kLotGroupType, group, kLotGroupInstance, 0};
-    cIGZUnknown *list = nullptr; // receiver: cITSPersistResKeyList (slot 7 0x147780, ret 0)
-    bool ok = RawSlot<5, bool>(resources, &listKey, kKeyListIid, reinterpret_cast<void **>(&list), 0u, 0u);
+    const cGZPersistResourceKey listKey = {kLotGroupType, group, kLotGroupInstance, 0};
+    void *listRaw = nullptr; // receiver: cITSPersistResKeyList (slot 7 0x147780, ret 0)
+    // Generated ifaces::cIGZPersistResourceManager declares uint32_t, while the real slot returns uint8_t (al).
+    bool ok = (As<ifaces::cIGZPersistResourceManager>(resources)->GetPrivateResource(
+                   &listKey, kKeyListIid, &listRaw, 0u, 0u) &
+               0xff) != 0;
+    auto *const list = static_cast<cITSPersistResKeyList *>(listRaw);
     if (!ok) {
         StringKeyParser::Result key = {};
         cMapString name;
@@ -235,14 +221,14 @@ bool cLotImposter::Load(uint32_t lot)
         ok = GetResource(resources, &key, kResourceNodeIid, reinterpret_cast<void **>(&mNode));
     } else {
         ReleaseAndNull(mNode);
-        ok = LoadImposterResources(RawSlot<7, const ImposterKeyRange *>(list), &mNode);
+        ok = LoadImposterResources(reinterpret_cast<const ImposterKeyRange *>(list->GetKeyVector()), &mNode);
         if (ok) {
             // The list's keys are asked for again for every count, every type looked at and the key handed on.
             for (uint32_t i = 0;; ++i) {
-                const ImposterKeyRange *keys = RawSlot<7, const ImposterKeyRange *>(list);
-                if (i >= static_cast<uint32_t>(keys->mEnd - keys->mBegin)) break;
-                if (RawSlot<7, const ImposterKeyRange *>(list)->mBegin[i].mType == cLotImposterDesc::kType) {
-                    const ImposterKey *descKey = &RawSlot<7, const ImposterKeyRange *>(list)->mBegin[i];
+                const PersistResKeyVector *const keys = list->GetKeyVector();
+                if (i >= keys->size()) break;
+                if ((*list->GetKeyVector())[i].type == cLotImposterDesc::kType) {
+                    const PersistResKey *const descKey = &(*list->GetKeyVector())[i];
                     ReleaseAndNull(mDesc);
                     GetResource(resources, descKey, cILotImposterDesc::kIid, reinterpret_cast<void **>(&mDesc));
                     break;
@@ -254,9 +240,9 @@ bool cLotImposter::Load(uint32_t lot)
     if (!mNode) {
         ok = false;
     } else {
-        ImposterIidFilter shapeFilter(kShapeRefNodeIid);
+        nRZSceneGraph::cBranchNodesIIDFilter shapeFilter(kShapeRefNodeIid);
         ImposterNodeRange shapes;
-        RawSlot<44>(mNode, &shapes, 0u, &shapeFilter);
+        mNode->MakeIterator44(&shapes, 0u, &shapeFilter);
         while (!shapes.AtEnd()) {
             nGZSceneGraph::cIShapeRefNode *ref = nullptr;
             nGZSceneGraph::cISceneNode *node = shapes.mCursor->Get();
@@ -271,9 +257,9 @@ bool cLotImposter::Load(uint32_t lot)
         void *seasons = nullptr;
         if (static_cast<uint8_t>(appinit::HasOptionBits(BitMask(kSeasonsBit)))) seasons = SeasonManager();
 
-        const void *objectFilter = gObjectImposterFilterVTable; // a cObjectImposterFilter: its vtable alone
+        nTSSG::cObjectImposterFilter objectFilter;
         ImposterNodeRange objects;
-        RawSlot<44>(mNode, &objects, 0u, &objectFilter);
+        mNode->MakeIterator44(&objects, 0u, &objectFilter);
         while (!objects.AtEnd()) {
             { // the node and its modes are let go before the cursor moves on
                 cDesignModeNode modes;

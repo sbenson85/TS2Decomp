@@ -1,5 +1,5 @@
 // Differential tests for cRZSystemService's constructor/destructor, cGZAllocatorService, its
-// framework holder and GetAllocatorService (src/rz/cGZAllocatorService.*).
+// framework holder, GetAllocatorService and the allocation helpers on its cached service (src/rz/cGZAllocatorService.*).
 //
 // Objects are built in buffers pre-filled with the same random bytes on both sides and compared
 // whole. Fake framework and service objects record the slot calls. GetAllocatorService is run on the
@@ -9,6 +9,7 @@
 #include "free_recorder.h"
 #include "service_shape.h"
 #include "rz/cGZAllocatorService.h"
+#include "rz/RZSystemServiceBase.h"
 
 #include <windows.h>
 
@@ -56,7 +57,15 @@ void __fastcall RecordFree(void *self, void *, void *mem)
     gCalls.push_back({4, self, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mem)), 0});
 }
 
-void *gFakeVTable[8] = {nullptr, reinterpret_cast<void *>(&RecordAddRef), reinterpret_cast<void *>(&RecordRelease), nullptr,
+// Slot 3 (Allocate): records the size and answers a pointer made from it and the receiver.
+void *__fastcall RecordAllocate(void *self, void *, uint32_t bytes)
+{
+    gCalls.push_back({3, self, bytes, 0});
+    return reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(self) ^ (uintptr_t(bytes) * 0x9e3779b1u)) | 1u);
+}
+
+void *gFakeVTable[8] = {nullptr, reinterpret_cast<void *>(&RecordAddRef), reinterpret_cast<void *>(&RecordRelease),
+                        reinterpret_cast<void *>(&RecordAllocate),
                         reinterpret_cast<void *>(&RecordFree), reinterpret_cast<void *>(&RecordQuery), nullptr, nullptr};
 struct FakeObject {
     void *vtable = gFakeVTable;
@@ -101,6 +110,27 @@ template <size_t N> void FillRandom(uint8_t (&a)[N], uint8_t (&b)[N], std::mt199
     for (size_t i = 0; i < N; ++i) a[i] = b[i] = static_cast<uint8_t>(rng());
 }
 
+// Our service's tables read as the game's: the two faces of rz::cRZSystemService (0xda3058, 0xda3090) in the words at `service`.
+// Its cRZUnknownMT table, which the destructor leaves at +4, is a registered vtable pair.
+void ReadTablesAsGame(uint8_t *service)
+{
+    static uint32_t ours[2] = {};
+    if (!ours[0]) {
+        alignas(4) uint8_t memory[sizeof(rz::cRZSystemService)];
+        auto *const built = rz::cRZSystemServiceAdapters::Construct(memory, nullptr, 0, 0);
+        std::memcpy(ours, memory, sizeof(ours));
+        rz::cRZSystemServiceAdapters::Destruct(built, nullptr);
+    }
+    constexpr uint32_t kGame[2] = {0xda3058, 0xda3090};
+    for (int face = 0; face < 2; ++face) {
+        uint32_t word;
+        std::memcpy(&word, service + 4 * face, 4);
+        if (word != ours[face]) continue;
+        word = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(kGame[face])));
+        std::memcpy(service + 4 * face, &word, 4);
+    }
+}
+
 } // namespace
 
 DIFF_TEST(RZSystemService_ConstructDestruct, 0x1b9584)
@@ -113,15 +143,17 @@ DIFF_TEST(RZSystemService_ConstructDestruct, 0x1b9584)
         FillRandom(a, b, rng);
         uint32_t id = rng(), priority = rng();
         void *ra = construct(a + 4, id, priority);
-        void *rb = reinterpret_cast<cRZSystemService *>(b + 4)->Construct(id, priority);
+        void *rb = rz::cRZSystemServiceAdapters::Construct(b + 4, nullptr, id, static_cast<int32_t>(priority));
+        ReadTablesAsGame(b + 4);
         ++ctx.cases;
         if (static_cast<uint8_t *>(ra) - a != static_cast<uint8_t *>(rb) - b || std::memcmp(a, b, sizeof(a)) != 0)
             ctx.Fail("Construct(%08x, %08x)", id, priority);
         FillRandom(a, b, rng);
         destruct(a + 4);
-        reinterpret_cast<cRZSystemService *>(b + 4)->Destruct();
+        rz::cRZSystemServiceAdapters::Destruct(reinterpret_cast<rz::cRZSystemService *>(b + 4), nullptr);
+        ReadTablesAsGame(b + 4);
         ++ctx.cases;
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("Destruct");
+        if (!vtpair::SameBytes(a, b, sizeof(a))) ctx.Fail("Destruct"); // cRZUnknownMT's own table left (a vtable pair)
     }
 }
 
@@ -491,6 +523,53 @@ DIFF_TEST(GZAllocatorService_AllocatorDeallocate, 0x1d0903)
             }
             ++ctx.cases;
             if (ra != rb || !SameCalls(callsA, gCalls)) ctx.Fail("first use %d, case %d: cached %p/%p, calls differ", firstUse, i, ra, rb);
+            if (firstUse && (*guard == 0 || *guard == -1)) ctx.Fail("first use: guard not marked initialised");
+        }
+    }
+    *frameworkGlobal = savedFramework;
+    *cached = savedCached;
+    *guard = savedGuard;
+}
+
+// GZServiceAllocatorBase::AllocateWords (0x1d4b10, __cdecl): count * 4 bytes from the cached service's Allocate
+// (slot 3), the allocator and the count by reference; on first use the service comes from GetAllocatorService, as for
+// 0x197100. The allocator reference is a random value (neither side may read it); counts include 0 and values whose
+// byte size wraps.
+DIFF_TEST(GZAllocatorService_AllocatorAllocateWords, 0x1d4b10)
+{
+    auto allocate = ctx.Original<void *(__cdecl *)(const void *, const uint32_t *)>(0x1d4b10);
+    void **frameworkGlobal = ctx.image.At<void *>(0x10c9378);
+    void **cached = ctx.image.At<void *>(0x10c95d4);
+    int *guard = ctx.image.At<int>(0x10c95d8);
+    void *savedFramework = *frameworkGlobal, *savedCached = *cached;
+    int savedGuard = *guard;
+    FakeObject framework, service, other;
+    const GZServiceAllocatorBase allocator{}; // an empty object; neither side reads it
+    std::mt19937 rng(0x1d4b10);
+    for (int firstUse = 0; firstUse < 2; ++firstUse) {
+        for (int i = 0; i < 200; ++i) {
+            const uint32_t count = i < 20 ? uint32_t(i) : i % 4 ? uint32_t(rng() % 0x10000) : uint32_t(rng());
+            void *ra = nullptr, *rb = nullptr, *ca = nullptr, *cb = nullptr;
+            std::vector<Call> callsA;
+            for (int side = 0; side < 2; ++side) {
+                *frameworkGlobal = &framework;
+                gQueryResult = &service;
+                if (firstUse) {
+                    *cached = nullptr;
+                    *guard = 0;
+                } else {
+                    *cached = &other; // already initialised: the framework isn't asked
+                    *guard = INT_MIN;
+                }
+                gCalls.clear();
+                if (side == 0) ra = allocate(&allocator, &count);
+                else rb = GZServiceAllocatorBase::AllocateWords(allocator, count);
+                (side ? cb : ca) = *cached;
+                if (side == 0) callsA = gCalls;
+            }
+            ++ctx.cases;
+            if (ra != rb || ca != cb || !SameCalls(callsA, gCalls))
+                ctx.Fail("first use %d, count %u: result %p/%p, cached %p/%p, calls differ", firstUse, count, ra, rb, ca, cb);
             if (firstUse && (*guard == 0 || *guard == -1)) ctx.Fail("first use: guard not marked initialised");
         }
     }

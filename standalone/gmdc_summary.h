@@ -117,7 +117,7 @@ inline Summary Summarize(const nGZSceneGraph::cGeometryDataContainer &c)
     }
     s.counts[2] = uint32_t(c.mGroups.size());
     for (const auto &g : c.mGroups) {
-        for (uint32_t w : {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mWord10), g.mWord14,
+        for (uint32_t w : {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mDrawOrder), g.mUnidentified14,
                            g.mBoneCount})
             h[2].U32(w);
         h[2].Text(g.mName);

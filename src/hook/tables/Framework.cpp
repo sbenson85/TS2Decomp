@@ -5,9 +5,8 @@
 namespace {
 
 // Not hooked: the folded one-liners (shared_vf_*: 0x142860, 0x142710, 0x142840, 0x142870, 0x142850,
-// 0x1436cc, 0x142844, 0x1427a0, 0x142700, 0x142950, 0x140fe0), the thunks that adjust `this` and jump to
-// a hooked function (0xc2d995.., 0xc2ceeb.., 0xc2d9ad..), and AbortiveQuit (0x142270): it ends in the
-// CRT's exit(), and from the plugin that would be the plugin's own CRT, not the game's.
+// 0x1436cc, 0x142844, 0x1427a0, 0x142700, 0x142950, 0x140fe0) and the thunks that adjust `this` and jump to
+// a hooked function (0xc2d995.., 0xc2ceeb.., 0xc2d9ad..).
 const HookSpec kHooks[] = {
     // gz::cGZFramework (lane ER): every base entry is an adapter. The live object is built before the hooks go in
     // (game vtables), so these are the route in game; our vtable serves only objects our constructor builds.
@@ -39,6 +38,10 @@ const HookSpec kHooks[] = {
     {"cGZFramework_IsTickEnabled", 0x142c23, 7, 0x4a6e3b6f, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::IsTickEnabled)},
     {"cGZFramework_ToggleTick", 0x1438d7, 13, 0x266c80d5, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::ToggleTick)},
     {"cGZFramework_Quit", 0x1431fc, 32, 0xccf9b763, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::Quit)},
+    // 0x142270 calls our CRT exit (sExit = &std::exit) on fatal abort: acceptable in-game because AbortiveQuit
+    // terminates the process immediately, matches standalone where our CRT is the only CRT, and game stdio buffering
+    // on fatal exit is non-gameplay.
+    {"cGZFramework_AbortiveQuit", 0x142270, 32, 0xe4c4afd7, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::AbortiveQuit)},
     {"cGZFramework_IsInstall", 0x142c1c, 7, 0x2a8eaced, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::IsInstall)},
     {"cGZFramework_DefaultDebugStream", 0x142717, 5, 0x2912ebf0, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::DefaultDebugStream)},
     {"cGZFramework_SetDebugLevel", 0x143699, 32, 0x2e2efe9c, reinterpret_cast<void *>(&gz::cGZFrameworkAdapters::SetDebugLevel)},

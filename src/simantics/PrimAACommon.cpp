@@ -28,8 +28,10 @@ constexpr size_t kAttrMax = 0x0ccccccc;   // 0x5a9d90: the largest element count
 
 void *AllocateThroughAllocatorService(size_t bytes)
 {
-    int *guard = &ts2_rva_10c95d8;
-    void **service = &ts2_rva_10c95d4;
+    // Shared with game code at 0x10c95d4 / 0x10c95d8 (rz/cGZAllocatorService.h), so keep the MSVC
+    // thread-safe-static init protocol on that guard.
+    int *guard = &HelpersCachedAllocatorServiceGuard();
+    void **service = &HelpersCachedAllocatorService();
     if (*guard > _Init_thread_epoch) {
         _Init_thread_header(guard);
         if (*guard == -1) {
@@ -42,8 +44,7 @@ void *AllocateThroughAllocatorService(size_t bytes)
             _Init_thread_footer(guard);
         }
     }
-    using AllocFn = void *(__thiscall *)(void *, uint32_t);
-    return VirtualCall<AllocFn, 3>(*service, static_cast<uint32_t>(bytes));
+    return static_cast<cIGZAllocatorService *>(*service)->Allocate(static_cast<uint32_t>(bytes));
 }
 
 // 0x5799b0 -> 0x5798a0 (room left) or 0x47b780 (grow): the new buffer has max(capacity * 1.5, size + 1) elements.
@@ -139,16 +140,12 @@ void AttrVec::Tidy()
     }
 }
 
-void *NewPropertySet()
+cIGZPropertySetString *NewPropertySet()
 {
     // The original inlines the base constructor 0x1bec45 and stores the vtable 0xd9f718 itself (an empty set, count 0);
-    // lane EU: ours builds our class (src/gz/cGZPropertySet.h), so the set carries our vtable.
+    // ours builds cGZPropertySetString (src/gz/cGZPropertySet.h), so the set carries our vtable.
     return static_cast<cIGZPropertySetString *>(new cGZPropertySetString);
 }
-
-PropInt::PropInt(int32_t v) : vtable(GameAddress<void>(0xda3d48)), value(static_cast<uint32_t>(v)) {}
-
-PropBool::PropBool(bool v) : vtable(GameAddress<void>(0xd9c670)), value(v ? 1 : 0) {}
 
 cRZString *NewStringCopy(cRZString &source)
 {

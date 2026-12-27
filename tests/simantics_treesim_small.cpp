@@ -1,6 +1,10 @@
 // Differential tests for the small cTSTreeSim slots (queries on the stack, accessors, the shutdown) and for the trace log
 // functions the interpreter calls (SimTraceLog), on the fake world of simantics_treesim.h.
+#include "fuzz_helpers.h"
 #include "simantics_treesim_world.h"
+
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -36,21 +40,21 @@ void TopTreeWord(World &w)
         Report(#name, st);                                                                                     \
     }
 
-#define ORIG(rva, Sig) ctx.Original<Sig>(rva)
+#define ORIG(rva, Sig) SimSlot<Sig>(ctx, rva)
 
 SMALL_TEST(ClearErrorCode, 0x5761d0, 3000, (ORIG(0x5761d0, void(__thiscall *)(void *))(Sim(w)), 0),
-           (Sim(w)->ClearErrorCode(), 0))
-SMALL_TEST(ClearResult, 0x577e70, 3000, (ORIG(0x577e70, void(__thiscall *)(void *))(Sim(w)), 0), (Sim(w)->ClearResult(), 0))
-SMALL_TEST(GetResult, 0x5773f0, 3000, ORIG(0x5773f0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xffff, Sim(w)->GetResult() & 0xffff)
-SMALL_TEST(ReturnedTrue, 0x5772b0, 3000, ORIG(0x5772b0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xff, Sim(w)->ReturnedTrue())
-SMALL_TEST(GetStepLimit, 0x577360, 3000, ORIG(0x577360, uint32_t(__thiscall *)(void *))(Sim(w)), Sim(w)->GetStepLimit())
+           (cTSTreeSimAdapters::ClearErrorCode(Sim(w), nullptr), 0))
+SMALL_TEST(ClearResult, 0x577e70, 3000, (ORIG(0x577e70, void(__thiscall *)(void *))(Sim(w)), 0), (cTSTreeSimAdapters::ClearResult(Sim(w), nullptr), 0))
+SMALL_TEST(GetResult, 0x5773f0, 3000, ORIG(0x5773f0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xffff, cTSTreeSimAdapters::GetResult(Sim(w), nullptr) & 0xffff)
+SMALL_TEST(ReturnedTrue, 0x5772b0, 3000, ORIG(0x5772b0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xff, cTSTreeSimAdapters::ReturnedTrue(Sim(w), nullptr))
+SMALL_TEST(GetStepLimit, 0x577360, 3000, ORIG(0x577360, uint32_t(__thiscall *)(void *))(Sim(w)), cTSTreeSimAdapters::GetStepLimit(Sim(w), nullptr))
 SMALL_TEST(SetStepLimit, 0x5782d0, 3000, (ORIG(0x5782d0, void(__thiscall *)(void *, uint32_t))(Sim(w), gSeed * 7), 0),
-           (Sim(w)->SetStepLimit(static_cast<int32_t>(gSeed * 7)), 0))
-SMALL_TEST(GetRunFlag, 0x5779b0, 3000, ORIG(0x5779b0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xff, Sim(w)->GetRunFlag())
+           (cTSTreeSimAdapters::SetStepLimit(Sim(w), nullptr, static_cast<int32_t>(gSeed * 7)), 0))
+SMALL_TEST(GetRunFlag, 0x5779b0, 3000, ORIG(0x5779b0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xff, cTSTreeSimAdapters::GetRunFlag(Sim(w), nullptr))
 
-SMALL_TEST(GetTopFrame, 0x577040, 5000, PtrBits(ORIG(0x577040, void *(__thiscall *)(void *))(Sim(w))), PtrBits(Sim(w)->GetTopFrame()))
-SMALL_TEST(GetFrameAt, 0x577370, 8000, PtrBits(ORIG(0x577370, void *(__thiscall *)(void *, uint32_t))(Sim(w), gSeed % 7 - 1 + (gSeed & 0x10000) + (gSeed & 0x200 ? 0x100 : 0))),
-           PtrBits(Sim(w)->GetFrameAt(static_cast<int32_t>(gSeed % 7 - 1 + (gSeed & 0x10000) + (gSeed & 0x200 ? 0x100 : 0)))))
+SMALL_TEST(GetTopFrame, 0x577040, 5000, PtrBits(ORIG(0x577040, void *(__thiscall *)(void *))(Sim(w))), PtrBits(cTSTreeSimAdapters::GetTopFrame(Sim(w), nullptr)))
+SMALL_TEST(GetFrameAt, 0x577370, 8000, PtrBits(ORIG(0x577370, void *(__thiscall *)(void *, uint32_t))(Sim(w), gSeed % 7 - 1 + (gSeed & 0x400 ? 0x10000 : 0) + (gSeed & 0x200 ? 0x100 : 0))),
+           PtrBits(cTSTreeSimAdapters::GetFrameAt(Sim(w), nullptr, static_cast<int32_t>(gSeed % 7 - 1 + (gSeed & 0x400 ? 0x10000 : 0) + (gSeed & 0x200 ? 0x100 : 0)))))
 SMALL_TEST(NewFrame, 0x5761f0, 3000,
            ([&] {
                void *out = nullptr;
@@ -59,12 +63,12 @@ SMALL_TEST(NewFrame, 0x5761f0, 3000,
            }()),
            ([&] {
                void *out = nullptr;
-               const uint32_t ok = Sim(w)->NewFrame(0x7a53b3dd, &out) & 0xff;
+               const uint32_t ok = cTSTreeSimAdapters::NewFrame(Sim(w), nullptr, 0x7a53b3dd, &out) & 0xff;
                return ok | PtrBits(out) << 1;
            }()))
 SMALL_TEST(PrepareStack, 0x5779d0, 3000,
            (ORIG(0x5779d0, void(__thiscall *)(void *, uint32_t, void *))(Sim(w), gSeed & 15, gSeed & 1 ? static_cast<void *>(w.defaultArgs) : nullptr), 0),
-           (Sim(w)->PrepareStack(gSeed & 15, gSeed & 1 ? w.defaultArgs : nullptr), 0))
+           (cTSTreeSimAdapters::PrepareStack(Sim(w), nullptr, gSeed & 15, gSeed & 1 ? w.defaultArgs : nullptr), 0))
 SMALL_TEST(GetPosition, 0x577060, 10000,
            ([&] {
                TopTreeWord(w);
@@ -75,16 +79,16 @@ SMALL_TEST(GetPosition, 0x577060, 10000,
            ([&] {
                TopTreeWord(w);
                uint16_t out[2] = {0x1111, 0x2222};
-               Sim(w)->GetPosition(&out[0], &out[1]);
+               cTSTreeSimAdapters::GetPosition(Sim(w), nullptr, &out[0], &out[1]);
                return static_cast<uint32_t>(out[0]) << 16 | out[1];
            }()))
 SMALL_TEST(FindOwnerBaseFrame, 0x577220, 10000, PtrBits(ORIG(0x577220, void *(__thiscall *)(void *))(Sim(w))),
-           PtrBits(Sim(w)->FindOwnerBaseFrame()))
+           PtrBits(cTSTreeSimAdapters::FindOwnerBaseFrame(Sim(w), nullptr)))
 SMALL_TEST(FindLastRealFrame, 0x5772e0, 10000, PtrBits(ORIG(0x5772e0, void *(__thiscall *)(void *))(Sim(w))),
-           PtrBits(Sim(w)->FindLastRealFrame()))
+           PtrBits(cTSTreeSimAdapters::FindLastRealFrame(Sim(w), nullptr)))
 SMALL_TEST(GetCurrentOpcode, 0x5770e0, 10000, ORIG(0x5770e0, uint32_t(__thiscall *)(void *))(Sim(w)) & 0xffff,
-           Sim(w)->GetCurrentOpcode() & 0xffff)
-SMALL_TEST(Detach, 0x578450, 5000, (ORIG(0x578450, void(__thiscall *)(void *))(Sim(w)), 0), (Sim(w)->Detach(), 0))
+           cTSTreeSimAdapters::GetCurrentOpcode(Sim(w), nullptr) & 0xffff)
+SMALL_TEST(Detach, 0x578450, 5000, (ORIG(0x578450, void(__thiscall *)(void *))(Sim(w)), 0), (cTSTreeSimAdapters::Detach(Sim(w), nullptr), 0))
 SMALL_TEST(QueryInterface, 0x577af0, 5000,
            ([&] {
                void *out = nullptr;
@@ -95,9 +99,66 @@ SMALL_TEST(QueryInterface, 0x577af0, 5000,
            ([&] {
                void *out = nullptr;
                const uint32_t iid = gSeed % 3 == 0 ? 0x3ac12b12u : (gSeed % 3 == 1 ? 1u : 0x99u);
-               const uint32_t ok = Sim(w)->QueryInterface(iid, &out) & 0xff;
+               const uint32_t ok = cTSTreeSimAdapters::QueryInterface(Sim(w), nullptr, iid, &out) & 0xff;
                return ok | PtrBits(out) << 1;
            }()))
+
+// The slots whose bodies the game shares with other classes (never hooked): the game's table entry against ours.
+DIFF_TEST(TreeSim_SharedSlots, 0x450fe0)
+{
+    struct SharedSlot {
+        unsigned slot;
+        uint32_t mask; // the bits of eax that are the result
+    };
+    static constexpr SharedSlot kShared[] = {{1, ~0u},  {2, ~0u},  {3, ~0u},   {4, ~0u},  {9, 0},   {17, 0xffff},
+                                             {23, ~0u}, {25, ~0u}, {29, 0xff}, {34, ~0u}, {35, ~0u}};
+    using Get = uint32_t(__thiscall *)(void *);
+    void *const *const ours = vtpair::OurTable(cTSTreeSim::kVTable);
+    if (!ours) {
+        ctx.Fail("no table of ours is registered for cTSTreeSim");
+        return;
+    }
+    const auto setup = [](World &w, uint32_t seed) {
+        Sim(w)->mRefCount = 2 + seed % 3;
+        Sim(w)->mErrorCode = static_cast<uint16_t>(seed * 40503u);
+        Sim(w)->mLastBranch = static_cast<uint8_t>(seed * 7);
+        Sim(w)->mStepCount = seed * 2654435761u;
+    };
+    const auto call = [](World &w, void *const *table) {
+        for (const SharedSlot &s : kShared)
+            gTrace.push_back(Norm(reinterpret_cast<Get>(table[s.slot])(Sim(w)) & s.mask));
+        return 0u;
+    };
+    Stats st;
+    Compare(
+        ctx, "SharedSlots", 4000, setup, [&](World &w) { return call(w, shape::GameVTable(cTSTreeSim::kVTable)); },
+        [&](World &w) { return call(w, ours); }, st);
+    Report("SharedSlots", st);
+}
+
+// Slot 0 of the +4 table: the thunk to QueryInterface.
+DIFF_TEST(TreeSim_UnknownFaceQuery, 0x577b17)
+{
+    void *const *const ours = vtpair::OurTable(cTSTreeSim::kUnknownVTable);
+    if (!ours) {
+        ctx.Fail("no table of ours is registered for cTSTreeSim's +4 face");
+        return;
+    }
+    const auto call = [](World &w, void *const *table) {
+        void *out = nullptr;
+        const uint32_t iid = gSeed % 3 == 0 ? cTSTreeSim::kIidTreeSim : (gSeed % 3 == 1 ? 1u : 0x99u);
+        void *const face = static_cast<cRZUnknown *>(Sim(w));
+        const auto query = reinterpret_cast<uint32_t(__thiscall *)(void *, uint32_t, void **)>(table[0]);
+        gTrace.push_back(query(face, iid, &out) & 0xff);
+        return PtrBits(out);
+    };
+    Stats st;
+    Compare(
+        ctx, "UnknownFaceQuery", 4000, NoSetup,
+        [&](World &w) { return call(w, shape::GameVTable(cTSTreeSim::kUnknownVTable)); },
+        [&](World &w) { return call(w, ours); }, st);
+    Report("UnknownFaceQuery", st);
+}
 
 // ---- the trace log -------------------------------------------------------------------------------------------------
 
@@ -123,11 +184,76 @@ void *FrameFor(World &w, uint32_t seed)
     }
 }
 
+// LogNode: the debug service's text for the node. The line is formatted into 256 bytes ("    Node text: ", the text and a
+// newline), so 239 characters are the longest text it holds with its terminator. Longer ones are left out: 0x527245 is a
+// plain _snprintf, which then writes no terminator, and the sink would read on into the original's own frame.
+constexpr uint32_t kLongestNodeText = 239;
+std::string gNodeText;
+uint32_t gWholeLines = 0; // lines with a text the sink was given (both sides)
+
+uint32_t __fastcall NodeText(void *self, void *, uint32_t owner, uint32_t treeId, uint32_t nodeIndex)
+{
+    Rec(self, 4, {owner, treeId, nodeIndex});
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gNodeText.c_str()));
+}
+
+// The log swallows every C++ error, not only the shorts the fakes of the shared world throw: here the sink throws other types.
+uint32_t gSinkCalls = 0, gSinkThrowsAt = 0, gSinkThrew = 0;
+uint32_t __fastcall SinkText(void *self, void *edx, uint32_t text)
+{
+    if (++gSinkCalls == gSinkThrowsAt) {
+        ++gSinkThrew;
+        gTrace.push_back(0xdead0002u);
+        if (gSeed % 2) throw std::runtime_error("sink");
+        throw 0x66;
+    }
+    if (reinterpret_cast<const char *>(static_cast<uintptr_t>(text))[0] == ' ') ++gWholeLines;
+    return SkText(self, edx, text);
+}
+
+void SetUpLogNode(World &w, uint32_t seed)
+{
+    if (const uint32_t offset = fuzz::SeedOffset()) { // (Compare counts its seeds from 0)
+        FreeWorld(w);
+        Build(w, seed + offset);
+    }
+    std::mt19937 r(gSeed ^ 0x0de7e87u);
+    gNodeText.assign(r() % 3 ? r() % (kLongestNodeText + 1) : kLongestNodeText - r() % 3, 'x');
+    for (char &c : gNodeText) c = static_cast<char>(r() % 12 ? 'a' + r() % 26 : '%');
+    w.vtDebug[4] = reinterpret_cast<void *>(&NodeText);
+    w.vtSink[14] = reinterpret_cast<void *>(&SinkText);
+    gSinkCalls = 0;
+    gSinkThrowsAt = r() % 6 == 0 ? 1 + r() % 10 : 0;
+}
+
+// Any non-zero word means true.
+uint32_t NodeResult()
+{
+    static constexpr uint32_t kResults[] = {0, 1, 0x100, 0, 0x80000000u, 2};
+    return kResults[gSeed % 6];
+}
+
 } // namespace
 
-SMALL_TEST(SimTraceLog_LogNode, 0x5270a0, 40000,
-           (ORIG(0x5270a0, void(__thiscall *)(void *, void *, uint32_t))(Log(), FrameFor(w, gSeed), gSeed & 1), 0),
-           (Log()->LogNode(FrameFor(w, gSeed), gSeed & 1), 0))
+DIFF_TEST(TreeSim_SimTraceLog_LogNode, 0x5270a0)
+{
+    gWholeLines = gSinkThrew = 0;
+    Stats st;
+    Compare(
+        ctx, "SimTraceLog_LogNode", 40000, SetUpLogNode,
+        [&](World &w) {
+            ORIG(0x5270a0, void(__thiscall *)(void *, void *, uint32_t))(Log(), FrameFor(w, gSeed), NodeResult());
+            return 0u;
+        },
+        [&](World &w) {
+            Log()->LogNode(FrameFor(w, gSeed), NodeResult());
+            return 0u;
+        },
+        st);
+    Report("SimTraceLog_LogNode", st);
+    fuzz::RequireOccurred(ctx, "a line with the node's text", gWholeLines, 2000);
+    fuzz::RequireOccurred(ctx, "an error of another type than short", gSinkThrew, 2000);
+}
 
 // HasNoOperands (0x577990) reads a node parameter block directly, so it needs no world: blocks whose bytes +4..+0xb are
 // all 0xff, ones with a single byte there that is not 0xff (every position), and random ones.

@@ -126,26 +126,26 @@ struct Lists {
 struct Fixture {
     Pair pair;
     Lists &lists;
-    Fixture(std::mt19937 &rng, Lists &l, int extra) : pair(cLogService::kSize, rng), lists(l)
+    Fixture(std::mt19937 &rng, Lists &l, int extra) : pair(cService::kSize, rng), lists(l)
     {
         for (uint8_t *obj : {pair.a, pair.b}) {
-            *reinterpret_cast<void **>(obj + offsetof(cLogService, mLock90)) = gLockVTable;
-            auto *s = reinterpret_cast<cLogService *>(obj);
-            new (&s->mOutputs) std::vector<RefHolder>();
-            new (&s->mFilters) std::vector<RefHolder>();
-            new (&s->mFormatters) std::vector<RefHolder>();
-            for (void *o : lists.outputs) s->mOutputs.push_back(reinterpret_cast<const RefHolder &>(o));
-            for (void *o : lists.filters) s->mFilters.push_back(reinterpret_cast<const RefHolder &>(o));
-            for (void *o : lists.formatters) s->mFormatters.push_back(reinterpret_cast<const RefHolder &>(o));
+            *reinterpret_cast<void **>(obj + offsetof(cService, mOutputsLock)) = gLockVTable;
+            auto *s = reinterpret_cast<cService *>(obj);
+            new (&s->mOutputs) std::remove_reference_t<decltype(s->mOutputs)>();
+            new (&s->mFilters) std::remove_reference_t<decltype(s->mFilters)>();
+            new (&s->mFormatters) std::remove_reference_t<decltype(s->mFormatters)>();
+            for (void *o : lists.outputs) PushRaw(s->mOutputs, o);
+            for (void *o : lists.filters) PushRaw(s->mFilters, o);
+            for (void *o : lists.formatters) PushRaw(s->mFormatters, o);
             s->mOutputs.reserve(s->mOutputs.size() + extra);
         }
     }
-    cLogService *A() { return reinterpret_cast<cLogService *>(pair.a); }
-    cLogService *B() { return reinterpret_cast<cLogService *>(pair.b); }
+    cService *A() { return reinterpret_cast<cService *>(pair.a); }
+    cService *B() { return reinterpret_cast<cService *>(pair.b); }
     ~Fixture()
     {
         gLog.clear();
-        for (cLogService *s : {A(), B()}) {
+        for (cService *s : {A(), B()}) {
             s->mOutputs.~vector();
             s->mFilters.~vector();
             s->mFormatters.~vector();
@@ -155,10 +155,10 @@ struct Fixture {
 
 int IdOf(void *p) { return p ? Self(p)->id : -1; }
 
-std::string Vec(const std::vector<RefHolder> &v)
+template <class List> std::string Vec(const List &v)
 {
     std::string s = "[";
-    for (const RefHolder &r : v) s += std::to_string(IdOf(r.mObject)) + ",";
+    for (const auto &r : v) s += std::to_string(IdOf(r.Get())) + ",";
     return s + "] cap" + std::to_string(v.capacity());
 }
 
@@ -184,12 +184,12 @@ template <typename OrigFn, typename OursFn> void RunFind(difftest::Context &ctx,
         void *ra = original(f.pair.a, name.c_str());
         std::string logA = Joined();
         gLog.clear();
-        void *rb = ours(reinterpret_cast<cLogService *>(f.pair.b), nullptr, name.c_str());
+        void *rb = ours(reinterpret_cast<cService *>(f.pair.b), nullptr, name.c_str());
         std::string logB = Joined();
         ++ctx.cases;
         if (ra != rb) ctx.Fail("%s \"%s\": found %d vs %d", what, name.c_str(), IdOf(ra), IdOf(rb));
         if (logA != logB) ctx.Fail("%s \"%s\": calls differ: %.150s / %.150s", what, name.c_str(), logA.c_str(), logB.c_str());
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("%s: service bytes changed", what);
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("%s: service bytes changed", what);
         (void)listKind;
     }
 }
@@ -198,34 +198,34 @@ template <typename OrigFn, typename OursFn> void RunFind(difftest::Context &ctx,
 
 DIFF_TEST(GZLog_FindOutput, kFindOutput)
 {
-    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindOutput, &FindOutput, 0, "FindOutput");
+    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindOutput, [](cService *service, void *, const char *name) -> void * { return service->FindOutput(name); }, 0, "FindOutput");
 }
 
 DIFF_TEST(GZLog_FindFilter, kFindFilter)
 {
-    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindFilter, &FindFilter, 1, "FindFilter");
+    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindFilter, [](cService *service, void *, const char *name) -> void * { return service->FindFilter(name); }, 1, "FindFilter");
 }
 
 DIFF_TEST(GZLog_FindFormatter, kFindFormatter)
 {
-    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindFormatter, &FindFormatter, 2, "FindFormatter");
+    RunFind<void *(__thiscall *)(void *, const char *)>(ctx, kFindFormatter, [](cService *service, void *, const char *name) -> void * { return service->FindFormatter(name); }, 2, "FindFormatter");
 }
 
 DIFF_TEST(GZLog_EraseRef, kErase)
 {
-    auto original = ctx.Original<void(__thiscall *)(void *, RefHolder **, RefHolder *)>(kErase);
+    auto original = ctx.Original<void(__thiscall *)(void *, cRZAutoRefCount<cIOutputBackEnd> **, cRZAutoRefCount<cIOutputBackEnd> *)>(kErase);
     std::mt19937 rng(kErase);
     for (int i = 0; i < 300; ++i) {
         Lists lists(rng);
         if (lists.outputs.empty()) continue;
         Fixture f(rng, lists, rng() % 3);
         size_t at = rng() % lists.outputs.size();
-        RefHolder *outA = nullptr, *outB = nullptr;
+        cRZAutoRefCount<cIOutputBackEnd> *outA = nullptr, *outB = nullptr;
         gLog.clear();
         original(&f.A()->mOutputs, &outA, f.A()->mOutputs.data() + at);
         std::string logA = Joined();
         gLog.clear();
-        EraseRef(&f.B()->mOutputs, nullptr, &outB, f.B()->mOutputs.data() + at);
+        cServiceAdapters::EraseOutput(&f.B()->mOutputs, nullptr, &outB, f.B()->mOutputs.data() + at);
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB) ctx.Fail("erase at %zu of %zu: calls differ: %.150s / %.150s", at, lists.outputs.size(), logA.c_str(), logB.c_str());
@@ -261,11 +261,11 @@ template <typename OrigFn, typename Run> void RunSlotTest(difftest::Context &ctx
         if (logA != logB) ctx.Fail("%s \"%s\": calls differ: %.170s / %.170s", what, name.c_str(), logA.c_str(), logB.c_str());
         if (listsA != Vec(f.B()->mOutputs)) ctx.Fail("%s \"%s\": output lists differ: %s / %s", what, name.c_str(), listsA.c_str(), Vec(f.B()->mOutputs).c_str());
         if (locked && (logA.find("lock") == std::string::npos)) ctx.Fail("%s: lock never taken", what);
-        if (FirstDifference(f.pair.a, f.pair.b, cLogService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("%s: service bytes changed", what);
+        if (FirstDifference(f.pair.a, f.pair.b, cService::kSize, {{0x60, 36}}) >= 0) ctx.Fail("%s: service bytes changed", what);
     }
 }
 
-constexpr size_t kSub = cLogService::kServiceSubobjectOffset;
+constexpr size_t kSub = kServiceFace;
 
 } // namespace
 
@@ -274,7 +274,7 @@ DIFF_TEST(GZLog_ServiceSetFormatterFormat, kSetFormat)
     using Fn = void(__thiscall *)(void *, const char *, uint32_t, const char *);
     RunSlotTest<Fn>(ctx, kSetFormat, "SetFormatterFormat", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *other, uint32_t arg, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, arg, other);
-        else ServiceSetFormatterFormat(obj + kSub, nullptr, name, arg, other);
+        else cServiceAdapters::SetFormatterFormat(Face(obj + kSub), nullptr, name, arg, other);
         return 0;
     });
 }
@@ -284,7 +284,7 @@ DIFF_TEST(GZLog_ServiceOutputSlot12, kSlot12)
     using Fn = void(__thiscall *)(void *, const char *, uint32_t);
     RunSlotTest<Fn>(ctx, kSlot12, "OutputSlot12", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *, uint32_t arg, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, arg);
-        else ServiceOutputSlot12(obj + kSub, nullptr, name, arg);
+        else cServiceAdapters::SetOutputEnabled(Face(obj + kSub), nullptr, name, arg);
         return 0;
     });
 }
@@ -294,7 +294,7 @@ DIFF_TEST(GZLog_ServiceOutputSlot16, kSlot16)
     using Fn = void(__thiscall *)(void *, const char *, uint32_t);
     RunSlotTest<Fn>(ctx, kSlot16, "OutputSlot16", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *, uint32_t arg, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, arg);
-        else ServiceOutputSlot16(obj + kSub, nullptr, name, arg);
+        else cServiceAdapters::SetOutputFlushInterval(Face(obj + kSub), nullptr, name, arg);
         return 0;
     });
 }
@@ -304,7 +304,7 @@ DIFF_TEST(GZLog_ServiceOutputSlot14, kSlot14)
     using Fn = void(__thiscall *)(void *, const char *, uint32_t);
     RunSlotTest<Fn>(ctx, kSlot14, "OutputSlot14", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *, uint32_t arg, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, arg);
-        else ServiceOutputSlot14(obj + kSub, nullptr, name, arg);
+        else cServiceAdapters::SetOutputSynchronous(Face(obj + kSub), nullptr, name, arg);
         return 0;
     });
 }
@@ -314,7 +314,7 @@ DIFF_TEST(GZLog_ServiceSetOutputFilter, kSetFilter)
     using Fn = void(__thiscall *)(void *, const char *, const char *);
     RunSlotTest<Fn>(ctx, kSetFilter, "SetOutputFilter", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *other, uint32_t, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, other);
-        else ServiceSetOutputFilter(obj + kSub, nullptr, name, other);
+        else cServiceAdapters::SetOutputFilter(Face(obj + kSub), nullptr, name, other);
         return 0;
     });
 }
@@ -324,7 +324,7 @@ DIFF_TEST(GZLog_ServiceSetOutputFormatter, kSetFormatter)
     using Fn = void(__thiscall *)(void *, const char *, const char *);
     RunSlotTest<Fn>(ctx, kSetFormatter, "SetOutputFormatter", false, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *other, uint32_t, void **) -> uint32_t {
         if (orig) original(obj + kSub, name, other);
-        else ServiceSetOutputFormatter(obj + kSub, nullptr, name, other);
+        else cServiceAdapters::SetOutputFormatter(Face(obj + kSub), nullptr, name, other);
         return 0;
     });
 }
@@ -335,7 +335,7 @@ DIFF_TEST(GZLog_ServiceQueryOutput, kQueryOutput)
     RunSlotTest<Fn>(ctx, kQueryOutput, "QueryOutput", true, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *, uint32_t, void **ppv) -> uint32_t {
         // Only the low byte is the result in the original (al).
         if (orig) return original(obj + kSub, name, ppv);
-        return ServiceQueryOutput(obj + kSub, nullptr, name, ppv);
+        return cServiceAdapters::QueryOutput(Face(obj + kSub), nullptr, name, ppv);
     });
 }
 
@@ -344,6 +344,6 @@ DIFF_TEST(GZLog_ServiceRemoveOutput, kRemoveOutput)
     using Fn = uint8_t(__thiscall *)(void *, const char *);
     RunSlotTest<Fn>(ctx, kRemoveOutput, "RemoveOutput", true, [](bool orig, Fn original, uint8_t *obj, const char *name, const char *, uint32_t, void **) -> uint32_t {
         if (orig) return original(obj + kSub, name);
-        return ServiceRemoveOutput(obj + kSub, nullptr, name) ? 1 : 0;
+        return cServiceAdapters::RemoveOutput(Face(obj + kSub), nullptr, name) ? 1 : 0;
     });
 }

@@ -234,7 +234,7 @@ bool __cdecl StandChoose(TextureDescription *desc, int32_t width, int32_t height
 
 struct Stands {
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn choose{0xab5f50, &ChooseTextureDescription, &StandChoose};
 };
 
@@ -450,18 +450,19 @@ DIFF_TEST(SG_TextureImageSlots, 0xab5610)
 DIFF_TEST(SG_TextureImage_CreateDeviceTexture, 0xab57d0)
 {
     Stands stands;
-    using Fn = void(__cdecl *)(nGZGraphic4::cITextureBase *, const uint32_t *, float, uint32_t);
+    using Fn = void(__cdecl *)(nGZGraphic4::cITextureBase *, const TextureDescription *, float, uint32_t);
     const Fn original = ctx.Original<Fn>(0xab57d0);
     sgfx::CheckSides(
         ctx, "create device texture", 400, [&](uint32_t seed, drawfx::Cells &cells) { Build(seed, cells); },
         [&](bool isOriginal, std::mt19937 &rng) {
             static constexpr uint32_t kKinds[] = {4, 6, 0, 5, 7};
-            const uint32_t desc[4] = {rng() % 2048, rng() % 2048, rng() % 12, rng()};
+            const TextureDescription desc{int32_t(rng() % 2048), int32_t(rng() % 2048), rng() % 12,
+                                          reinterpret_cast<nGZGraphic4::cIPixelFormat *>(uintptr_t(rng()))};
             const float quality = float(rng() % 9) * 0.125f;
             const uint32_t kind = kKinds[rng() % 5];
             auto *const texture = reinterpret_cast<nGZGraphic4::cITextureBase *>(&gw.base);
-            if (isOriginal) original(texture, desc, quality, kind);
-            else cTextureImage::CreateDeviceTexture(texture, desc, quality, kind);
+            if (isOriginal) original(texture, &desc, quality, kind);
+            else cTextureImage::CreateDeviceTexture(texture, &desc, quality, kind);
             NoteFakes();
             drawfx::Note("created", gw.base.value[0]);
             ++ctx.cases;

@@ -34,10 +34,12 @@
 // state's constructor 0x2c1800 and ours (a block whose vbtable leads to two fakes: the parser face and its cIGZUnknown;
 // the state has its own test, tests/sg_light_rig_parser.cpp), the animated-face finder 0xae1ed0, the scene graph system
 // 0x20defb and the service 0x20deb5 (fakes), the tagged-node finder 0xae7820 and the named-node finder 0xae7490.
+#include "sg/RoofFaces.h"
 #include "sgfx.h"
 
 #include "code_patch.h"
 
+#include "rz/ServiceGetters.h" // GetCachedPersistResourceManager
 #include "rz/StaticGetters.h"
 #include "sg/SGUtilities.h"
 #include "sg/cLightRigAndCameraParserState.h"
@@ -836,15 +838,15 @@ void RunLife(difftest::Context &ctx, bool original, std::mt19937 &rng)
 // record's destructor 0x2c1ed0 and the map pair's 0x2c1c10.
 DIFF_TEST(SG_LightRigManagerLife, 0x2c3340)
 {
-    shape::StandIn com{0x1ae18du, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18du, &GZCOM, &StandCom};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};
     shape::CodePatch atexitPatch{0x824cbeu, shape::CodeOf(&NoAtexit)};
-    shape::StandIn state{0x2c1800u, &nTSSG::cLightRigAndCameraParserState::Construct, &StandState};
+    shape::StandIn state{0x2c1800u, const_cast<uint8_t *>(&AN_cLightRigAndCameraParserState_Constructor), &StandState};
     shape::StandIn animated{0xae1ed0u, &nGZSceneGraph::AnimatedFaceOf, &StandAnimated};
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
-    shape::CodePatch service{0x20deb5u, shape::CodeOf(&StandService)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
+    shape::StandIn service{0x20deb5u, &GetCachedPersistResourceManager, &StandService};
     shape::StandIn findTag{0xae7820u, &nGZSceneGraph::FindNodeOfKindByName, &StandFindTag};
     shape::StandIn findNamed{0xae7490u, &nGZSceneGraph::FindNodeByName, &StandFindNamed};
     sgfx::CheckSides(

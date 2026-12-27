@@ -19,6 +19,7 @@
 // 0x556c2d), and a document without the writer face (StartDocument is called on the null writer, 0x556aef).
 #include "difftest.h"
 #include "ts_services_fixture.h"
+#include "inline_any.h"
 
 #include "game/game.h"
 #include "game/vtable.h"
@@ -280,7 +281,7 @@ uint32_t SetGetNext(svcfx::Obj *self, uint32_t *args)
 struct Values {
     std::vector<uint32_t *> words;  // two-word Anys
     std::vector<cRZString *> strings;
-    std::vector<AnyStringSet *> sets;
+    std::vector<InlineAnyStringSet *> sets;
 
     ~Values()
     {
@@ -289,7 +290,7 @@ struct Values {
             s->Destruct();
             operator delete(s);
         }
-        for (AnyStringSet *s : sets) {
+        for (InlineAnyStringSet *s : sets) {
             reinterpret_cast<GZStringSetOps *>(&s->mSet)->Destruct();
             operator delete(s);
         }
@@ -317,7 +318,7 @@ struct Values {
     }
     void *Set(const std::vector<std::string> &members)
     {
-        auto *s = static_cast<AnyStringSet *>(operator new(sizeof(AnyStringSet)));
+        auto *s = static_cast<InlineAnyStringSet *>(operator new(sizeof(InlineAnyStringSet)));
         s->mVTable = GameAddress<const void>(gzany::kStringSetVTable);
         reinterpret_cast<GZStringSetOps *>(&s->mSet)->Construct();
         for (const std::string &m : members) reinterpret_cast<GZStringSetOps *>(&s->mSet)->Insert(GZString(m.data(), m.size()));

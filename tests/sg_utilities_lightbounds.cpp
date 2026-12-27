@@ -9,7 +9,7 @@
 // of three iterator fakes for the filter it is given, whose two words are noted), the iterators (slot 4 the cursor at
 // the end, 5 the node, 6 the step), the shape-ref nodes the first walk finds (slot 34 their parent, whose slot 46 is
 // noted), the light-ref nodes the second walk finds (slot 10 writes the drawn range / cone angles into the event, whose
-// vtable is noted; slot 95 the light or null; slot 45 noted), the lights (slot 36 the drawn type), and the shape-ref
+// vtable is noted as the game's float event table or our cFloatEvent's (261207p: the event is a real object now); slot 95 the light or null; slot 45 noted), the lights (slot 36 the drawn type), and the shape-ref
 // nodes and shapes the framework's slot 3 makes (slot 94 counted into slot 98's answer, which starts at a drawn word
 // including negative ones; slots 34 / 41 noted). Ranges and angles are edge floats (zeros of both signs, infinities,
 // NaN payloads, denormals) and random ones; flags 0, 4, 8, 0xc and others. After each call every count is noted.
@@ -17,6 +17,7 @@
 
 #include "code_patch.h"
 #include "game/game.h"
+#include "gz/cFloatEvents.h"
 #include "rz/StaticGetters.h"
 #include "sg/SGUtilities.h"
 
@@ -155,7 +156,7 @@ uint32_t SceneRange(Fake &, const uint32_t *a)
 {
     auto *const out = reinterpret_cast<Fake **>(uintptr_t(a[0]));
     const auto *const filter = reinterpret_cast<const uint32_t *>(uintptr_t(a[2]));
-    drawfx::Note("filter", {uint32_t(filter[0] == drawfx::P(GameAddress<const void>(0xe7cf54))), filter[1]});
+    drawfx::Note("filter", {uint32_t(vtpair::ToGame(filter[0]) == drawfx::P(GameAddress<const void>(0xe7cf54))), filter[1]});
     const unsigned which = filter[1] == kShapeRefIid ? 0 : 1;
     Fake &cursor = gw.cursors[which];
     cursor.value[0] = 0;
@@ -169,7 +170,9 @@ uint32_t SceneRange(Fake &, const uint32_t *a)
 uint32_t LightAttribute(Fake &self, const uint32_t *a)
 {
     auto *const event = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
-    drawfx::Note("event vtable", uint32_t(event[0] == drawfx::P(GameAddress<const void>(0xdb07f4))));
+    const nGZEvent::cFloatEvent ours;
+    drawfx::Note("event is a float event", uint32_t(event[0] == drawfx::P(GameAddress<const void>(0xdb07f4)) ||
+                                                    event[0] == *reinterpret_cast<const uint32_t *>(&ours)));
     switch (a[1]) {
     case kRange: event[1] = self.value[0]; break;
     case kAngle: event[1] = self.value[1]; break;
@@ -315,7 +318,7 @@ DIFF_TEST(SG_Utilities_RebuildLightBounds, 0xaeeea0)
 {
     using Fn = void(__cdecl *)(void *, uint32_t);
     const Fn original = ctx.Original<Fn>(0xaeeea0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn getTag{0xae7900, &GetNodeTag, &StandGetTag};
     shape::StandIn setTag{0xae78f0, &SetNodeTag, &StandSetTag};
     shape::StandIn sphere{0xaf05b0, &MakeSphereMesh, &StandSphere};

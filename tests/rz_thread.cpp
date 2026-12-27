@@ -6,8 +6,8 @@
 #include "difftest.h"
 #include "free_recorder.h"
 #include "impfx.h"
+#include "vt_pairs.h"
 #include "rz/cRZThread.h"
-#include "rz/cRZThreadRelease.h"
 
 #include <array>
 #include <cstdint>
@@ -64,7 +64,7 @@ World Build(difftest::Context &ctx, bool original)
     if (original)
         ctx.Original<cRZThread *(__thiscall *)(cRZThread *)>(kCtor)(w.thread);
     else
-        w.thread->Construct();
+        cRZThreadAdapters::Construct(w.thread);
     w.state = w.thread->mState;
     w.startable = {gStartableVTable, 0};
     drawfx::AddRange(w.thread, sizeof(cRZThread), kTagThread);
@@ -87,20 +87,20 @@ World Build(difftest::Context &ctx, bool original)
 void NoteState(const World &w)
 {
     const cRZThreadState *s = w.state;
-    drawfx::Note("state", {s->mField0, drawfx::Norm(s->mField4), s->mThreadId, s->mMagic, s->mRefCount});
-    drawfx::Note("thread", {uint32_t(uintptr_t(w.thread->mVTable)), drawfx::Norm(uint32_t(uintptr_t(w.thread->mState)))});
+    drawfx::Note("state", {s->mExitCode, drawfx::Norm(uint32_t(uintptr_t(s->mHandle))), s->mThreadId, s->mPriority, s->mRefCount});
+    drawfx::Note("thread", {vtpair::ToGame(vtpair::WordAt(w.thread)), drawfx::Norm(uint32_t(uintptr_t(w.thread->mState)))});
     drawfx::Note(s->mName.mString.c_str()[0] ? "named" : "unnamed", uint32_t(s->mName.mString.size()));
 }
 
 // Frees a side's thread without closing fake handles for real: the handle is dropped first.
 void Free(difftest::Context &ctx, World &w, bool original)
 {
-    w.state->mField4 = 0;
+    w.state->mHandle = 0;
     w.state->mRefCount = 1;
     if (original)
         ctx.Original<U1>(kDeletingRva)(w.thread, 1);
     else
-        w.thread->DeletingDestructor(1);
+        cRZThreadAdapters::DeletingDestructor(w.thread, nullptr, 1);
 }
 
 // A fake thread record for the state (made suspended, so it never runs; `suspended` false then clears the count).
@@ -158,8 +158,8 @@ DIFF_TEST(RZThread_Slots, 0x1b9db2)
         const uint32_t waitResult = std::array<uint32_t, 4>{WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED, WAIT_ABANDONED}[rng() % 4];
         imp.ScriptWaits({waitResult});
         auto setup = [&](World &w) {
-            w.state->mMagic = magic;
-            w.state->mField0 = exitCode;
+            w.state->mPriority = magic;
+            w.state->mExitCode = exitCode;
             w.state->mThreadId = threadId;
             if (kind == kNone) return;
             const uint32_t h = FakeThread(kind != kRunning);
@@ -170,7 +170,7 @@ DIFF_TEST(RZThread_Slots, 0x1b9db2)
                 t->exitCode = exitCode ^ 1;
             }
             if (kind == kClosed) t->open = false;
-            w.state->mField4 = h;
+            w.state->mHandle = reinterpret_cast<void *>(static_cast<uintptr_t>(h));
         };
         struct Slot {
             const char *name;
@@ -262,17 +262,17 @@ DIFF_TEST(RZThread_Start, 0x1b9c32)
             if (running || finished) {
                 const uint32_t h = FakeThread();
                 if (finished) impfx::Find(h)->signaled = true;
-                w.state->mField4 = h;
+                w.state->mHandle = reinterpret_cast<void *>(static_cast<uintptr_t>(h));
             }
         };
         Case(
             ctx, imp, "Start(startable)", seed, setup,
             [&](World &w) { return ctx.Original<U1>(kStartStartable)(w.thread, uint32_t(uintptr_t(&w.startable))); },
-            [&](World &w) { return w.thread->Start(&w.startable); });
+            [&](World &w) { return w.thread->cRZThread::StartStartable(reinterpret_cast<cIGZThreadStartable *>(&w.startable)); });
         Case(
             ctx, imp, "Start(routine)", seed, setup,
             [&](World &w) { return ctx.Original<U2>(kStartRoutine)(w.thread, uint32_t(uintptr_t(&Routine)), data); },
-            [&](World &w) { return w.thread->Start(&Routine, reinterpret_cast<void *>(uintptr_t(data))); });
+            [&](World &w) { return w.thread->cRZThread::StartRoutine(&Routine, reinterpret_cast<void *>(uintptr_t(data))); });
     }
 }
 
@@ -305,7 +305,7 @@ DIFF_TEST(RZThread_Exit, 0x1b9fd2)
             [&](World &w) {
                 w.startable.exitCode = code;
                 auto *args = static_cast<cRZThreadStartableArgs *>(::operator new(sizeof(cRZThreadStartableArgs)));
-                *args = {&w.startable, w.thread, w.state};
+                *args = {reinterpret_cast<cIGZThreadStartable *>(&w.startable), w.thread, w.state};
                 difftest::FreeRecorder rec;
                 const uint32_t r = inThread([&] { return ctx.Original<uint32_t(__stdcall *)(void *)>(kRunStartable)(args); });
                 rec.Stop();
@@ -315,7 +315,7 @@ DIFF_TEST(RZThread_Exit, 0x1b9fd2)
             [&](World &w) {
                 w.startable.exitCode = code;
                 auto *args = static_cast<cRZThreadStartableArgs *>(::operator new(sizeof(cRZThreadStartableArgs)));
-                *args = {&w.startable, w.thread, w.state};
+                *args = {reinterpret_cast<cIGZThreadStartable *>(&w.startable), w.thread, w.state};
                 difftest::FreeRecorder rec;
                 const uint32_t r = inThread([&] { return cRZThread::RunStartable(args); });
                 rec.Stop();
@@ -369,7 +369,7 @@ DIFF_TEST(RZThread_Exit, 0x1b9fd2)
             auto b = drawfx::Side([&] { imp.BeginSide(); wu = Build(ctx, false); wu.state->mRefCount = refs; },
                                   [&] {
                                       difftest::FreeRecorder rec;
-                                      const uint32_t r = uint32_t(uintptr_t(wu.thread->DeletingDestructor(flags)));
+                                      const uint32_t r = uint32_t(uintptr_t(cRZThreadAdapters::DeletingDestructor(wu.thread, nullptr, flags)));
                                       rec.Stop();
                                       drawfx::Note("deleting", {drawfx::Norm(r), rec.Freed(wu.thread) ? 1u : 0u, wu.state->mRefCount});
                                   });
@@ -377,7 +377,7 @@ DIFF_TEST(RZThread_Exit, 0x1b9fd2)
             for (World *w : {&wo, &wu}) {
                 if (!(flags & 1)) ::operator delete(w->thread, sizeof(cRZThread));
                 w->state->mRefCount = 1;
-                appdebugger::ReleaseThreadState(w->state, nullptr);
+                w->state->Release();
             }
         }
         {
@@ -393,8 +393,8 @@ DIFF_TEST(RZThread_Exit, 0x1b9fd2)
             auto b = drawfx::Side([&] { imp.BeginSide(); wu = Build(ctx, false); wu.state->mRefCount = 1; },
                                   [&] {
                                       difftest::FreeRecorder rec;
-                                      const uint32_t r0 = cRZThread::Release(nullptr, nullptr);
-                                      const uint32_t r = cRZThread::Release(wu.thread, nullptr);
+                                      const uint32_t r0 = cRZThreadAdapters::Release(nullptr);
+                                      const uint32_t r = cRZThreadAdapters::Release(wu.thread);
                                       rec.Stop();
                                       drawfx::Note("release", {r0, r, rec.Freed(wu.thread) ? 1u : 0u, rec.Freed(wu.state) ? 1u : 0u});
                                   });

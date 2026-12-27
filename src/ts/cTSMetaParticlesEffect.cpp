@@ -3,13 +3,12 @@
 #include "ts/cTSMetaParticlesEffect.h"
 
 #include "compgeom/ConvexMath.h"
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZRandom.h"
+#include "sg/SGNodeInterfaces.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
+#include "ts/cTSCommonSystemObjects.h"
 
 #include <bit>
 #include <cfloat>
@@ -47,52 +46,11 @@ constexpr uint32_t kFlagWalks = 0x800000;
 constexpr uint32_t kFlagWalkRandomStart = 0x2000000;
 constexpr uint32_t kHighFlagInitOnHandOver = 0x1; // of the high word
 
-constexpr uint32_t kNoDirectionCell = 0x10fd35c; // three floats the prefer direction is compared with
-constexpr uint32_t kPoolElementCell = 0x107eef0, kPoolBlockCell = 0x107eef4, kPoolBlockListCell = 0x107eef8, kPoolFreeCell = 0x107eefc;
-
-// Formats and suffixes of the names the owner is asked about (game text, by address).
-constexpr uint32_t kSurfaceFormat0 = 0xe912d4, kSurfaceFormat1 = 0xe912e0, kDeathFormat = 0xe912ec;
-constexpr uint32_t kDeathSuffix = 0xe91304, kHandOverSuffix = 0xe9130c;
-
 constexpr float kTwoPi = 6.2831855f;
 constexpr float kHalfPi = 1.5707964f;
 
 uint32_t LowFlags(const cTSMetaParticlesDescription *d) { return static_cast<uint32_t>(d->mFlags); }
 uint32_t HighFlags(const cTSMetaParticlesDescription *d) { return static_cast<uint32_t>(d->mFlags >> 32); }
-
-// The owner: the effects world's slots this class uses.
-const cTSParticlesSettings *SettingsOf(cIGZUnknown *owner)
-{
-    return VirtualCall<const cTSParticlesSettings *(__thiscall *)(void *), 21>(owner);
-}
-cIGZUnknown *SurfaceOf(cIGZUnknown *owner)
-{
-    void *const source = VirtualCall<void *(__thiscall *)(void *), 24>(owner);
-    return VirtualCall<cIGZUnknown *(__thiscall *)(void *, uint32_t), 7>(source, 0);
-}
-bool KnowsEffect(cIGZUnknown *owner, const char *name)
-{
-    return VirtualCall<bool(__thiscall *)(void *, const char *), 12>(owner, name);
-}
-bool MakeEffect(cIGZUnknown *owner, const char *name, void *effect)
-{
-    return VirtualCall<bool(__thiscall *)(void *, const char *, void *), 14>(owner, name, effect);
-}
-
-// A spawned effect or a particle's, by the visual-effect face (its own slots, not cITSComponentEffect's).
-void EffectStart(void *effect, uint32_t argument) { VirtualCall<void(__thiscall *)(void *, uint32_t), 3>(effect, argument); }
-void EffectStop(void *effect, uint32_t mode) { VirtualCall<void(__thiscall *)(void *, uint32_t), 4>(effect, mode); }
-bool EffectRunning(void *effect) { return VirtualCall<bool(__thiscall *)(void *), 5>(effect); }
-void EffectHide(void *effect, bool hide) { VirtualCall<void(__thiscall *)(void *, bool), 8>(effect, hide); }
-void EffectSetParent(void *effect, const EffectsTransform *t)
-{
-    VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 9>(effect, t);
-}
-void EffectSetLocal(void *effect, const EffectsTransform *t)
-{
-    VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 10>(effect, t);
-}
-void EffectQuery(void *effect, uint32_t key, void *value) { VirtualCall<void(__thiscall *)(void *, uint32_t, void *), 14>(effect, key, value); }
 
 // A float's bits as a number line through zero; two floats closer than 32 steps count as the same.
 int32_t OnLine(uint32_t bits)
@@ -208,14 +166,14 @@ cTSMetaParticle::cTSMetaParticle()
 // 0xbfda30.
 void *__cdecl cTSMetaParticle::Allocate(size_t)
 {
-    void **const freeList = GameAddress<void *>(kPoolFreeCell);
+    void **const freeList = &fx::meta_particle_pool::FreeList();
     if (!*freeList) {
-        void **const blocks = GameAddress<void *>(kPoolBlockListCell);
-        const uint32_t element = *GameAddress<uint32_t>(kPoolElementCell);
-        const uint32_t bytes = *GameAddress<uint32_t>(kPoolBlockCell);
+        void *&blocks = fx::meta_particle_pool::Blocks();
+        const uint32_t element = fx::meta_particle_pool::ElementSize();
+        const uint32_t bytes = fx::meta_particle_pool::BlockSize();
         void **const block = static_cast<void **>(RZMemory::Malloc(bytes + 8));
-        *block = *blocks;
-        *blocks = block;
+        *block = blocks;
+        blocks = block;
         char *const first = reinterpret_cast<char *>(block + 1);
         *freeList = first;
         char *const last = first + (bytes / element - 1) * element;
@@ -231,9 +189,8 @@ void *__cdecl cTSMetaParticle::Allocate(size_t)
 void __cdecl cTSMetaParticle::Free(void *particle)
 {
     if (!particle) return;
-    void **const freeList = GameAddress<void *>(kPoolFreeCell);
-    *static_cast<void **>(particle) = *freeList;
-    *freeList = particle;
+    *static_cast<void **>(particle) = fx::meta_particle_pool::FreeList();
+    fx::meta_particle_pool::FreeList() = particle;
 }
 
 // ---- life and death ----
@@ -246,7 +203,8 @@ cTSMetaParticlesEffect::cTSMetaParticlesEffect(cTSMetaParticlesDescription *desc
       mPreferPitch(0.0f), mStartArgument(1), mStopMode(1), mDelay(0.0f), mEvent101{1.0f, 1.0f}, mSpeedScale(1.0f), mEvent3(1.0f),
       mEvent4{1.0f, 1.0f, 1.0f}, mSurfaceRange{0.0f, 0.0f}, mSurfaceBase(0.0f),
       mSource{{FLT_MAX, FLT_MAX, FLT_MAX}, {-FLT_MAX, -FLT_MAX, -FLT_MAX}}, mHasEffect(false), mHasDeathEffect(false),
-      mHasSurfaceEffect{false, false}, mHasSpawnArgument(false), mFirstFrame(-1.0f), mWord1c4(1.0f), mWord1d8(0)
+      mHasSurfaceEffect{false, false}, mHasSpawnArgument(false), mFirstFrame(-1.0f), mUnidentified1c4(1.0f),
+      mUnidentified1d8(0)
 {
     mLocal.Reset();
     mWorld.Reset();
@@ -269,7 +227,8 @@ void cTSMetaParticlesEffect::Attach(cIGZUnknown *owner)
     if (mAttached) return;
     mAttached = true;
     mOwner.Assign(owner);
-    mSettings = SettingsOf(owner);
+    // Slot 21 hands out the manager's parameters; the settings are those and the words that follow them.
+    mSettings = reinterpret_cast<const cTSParticlesSettings *>(Manager()->GetParams());
     mSpeedScale = mEvent3 = mRateScale = mLifeScale = 1.0f;
     mEvent4 = {1.0f, 1.0f, 1.0f};
     mEmitterPosition = {0.0f, 0.0f, 0.0f};
@@ -277,14 +236,13 @@ void cTSMetaParticlesEffect::Attach(cIGZUnknown *owner)
     mFollowerSet = false;
     mHasSpawnArgument = false;
     mSpawnArgument.Reset();
-    mSurface.Assign(SurfaceOf(owner));
+    mSurface.Assign(static_cast<cITSParticleSurfaceProvider *>(Manager()->GetBCC())->GetSurface(0));
     if (mSurface.Get()) {
         float low, high;
-        VirtualCall<void(__thiscall *)(void *, float *, float *, float *, float *), 3>(mSurface.Get(), &low, &high, &mSurfaceRange[0],
-                                                                                      &mSurfaceRange[1]);
+        Surface()->GetBounds(&low, &high, &mSurfaceRange[0], &mSurfaceRange[1]);
         mSurfaceRange[0] = Sub(mSurfaceRange[0], low);
         mSurfaceRange[1] = Sub(mSurfaceRange[1], high);
-        mSurfaceBase = VirtualCall<float(__thiscall *)(void *), 7>(mSurface.Get());
+        mSurfaceBase = Surface()->GetBaseHeight();
     }
     Prepare();
 }
@@ -296,10 +254,8 @@ void cTSMetaParticlesEffect::Detach()
     mAttached = false;
     if (mRunning) Stop(1);
     if (mNode.Get()) {
-        if (VirtualCall<void *(__thiscall *)(void *), 34>(mNode.Get())) {
-            void *const parent = VirtualCall<void *(__thiscall *)(void *), 34>(mNode.Get());
-            VirtualCall<void(__thiscall *)(void *, void *), 46>(parent, mNode.Get());
-        }
+        auto *const node = static_cast<nGZSceneGraph::cICompositionTreeNode *>(mNode.Get());
+        if (node->GetParent()) node->GetParent()->RemoveChild(node);
     }
     mNode.Reset();
     mSurface.Reset();
@@ -322,12 +278,12 @@ void cTSMetaParticlesEffect::Start(uint32_t a)
     const uint32_t flags = LowFlags(d);
     if (flags & kFlagWalks) {
         Vector3 direction;
-        fx::RandomInBox(&direction, reinterpret_cast<const float *>(&d->m38));
+        fx::RandomInBox(&direction, reinterpret_cast<const float *>(&d->mDirectionMin));
         for (int i = 0; i < 2; ++i) mWalks[i].Init(&mDescription->mWalks[i], &direction, (flags & kFlagWalkRandomStart) != 0);
     }
     float delay = 0.0f;
-    if (d->m28.x >= 0.0f) { // a NaN takes neither
-        delay = RandomIn(d->m28.x, d->m28.y);
+    if (d->mDelayRange.x >= 0.0f) { // a NaN takes neither
+        delay = RandomIn(d->mDelayRange.x, d->mDelayRange.y);
     } else if (d->m30.x >= 0.0f) {
         delay = RandomIn(d->m30.x, d->m30.y);
     }
@@ -352,7 +308,7 @@ void cTSMetaParticlesEffect::Stop(uint32_t a)
     }
     mParticles.clear();
     for (size_t i = 0; i < mSpawned.size(); ++i) {
-        if (EffectRunning(mSpawned[i].Get())) EffectStop(mSpawned[i].Get(), a);
+        if (Visual(mSpawned[i])->IsEffectRunning()) Visual(mSpawned[i])->StopEffect(a);
     }
     mSpawned.clear();
 }
@@ -381,24 +337,24 @@ void cTSMetaParticlesEffect::Update(const EffectsTransform *local, const Effects
     mEmitterPosition = {Add(Mul(scale, p.x), mWorld.translation.x), Add(Mul(scale, p.y), mWorld.translation.y),
                         Add(Mul(scale, p.z), mWorld.translation.z)};
     if (mWorld.scale != 1.0f || (mWorld.flags & (EffectsTransform::kRotated | EffectsTransform::kTranslated))) {
-        for (size_t i = 0; i < mSpawned.size(); ++i) EffectSetParent(mSpawned[i].Get(), &mWorld);
+        for (size_t i = 0; i < mSpawned.size(); ++i) Visual(mSpawned[i])->UpdateInside(&mWorld);
     }
 }
 
-// 0xc020c0. `a` the values; `b` a count, for event 0xe.
-bool cTSMetaParticlesEffect::HandleEvent(uint32_t kind, void *a, void *b)
+// 0xc020c0. The count is read for event 0xe only.
+bool cTSMetaParticlesEffect::HandleEvent(uint32_t kind, const void *values, uint32_t count)
 {
-    const float *const v = static_cast<const float *>(a);
+    const float *const v = static_cast<const float *>(values);
     switch (kind) {
     case 0: mSpeedScale = *v; return true;
     case 1: mLifeScale = *v; return true;
     case 2: mRateScale = *v; return true;
     case 3: mEvent3 = *v; return true;
-    case 4: mEvent4 = *static_cast<const Vector3 *>(a); return true;
-    case 5: Aim(static_cast<const Vector3 *>(a)); return true;
+    case 4: mEvent4 = *static_cast<const Vector3 *>(values); return true;
+    case 5: Aim(static_cast<const Vector3 *>(values)); return true;
     case 7:
         if (!mAttractors.empty()) {
-            Vector3 point = *static_cast<const Vector3 *>(a);
+            Vector3 point = *static_cast<const Vector3 *>(values);
             mWorld.ToLocal(&point);
             mAttractors[0].SetCentre(&point);
         }
@@ -420,15 +376,15 @@ bool cTSMetaParticlesEffect::HandleEvent(uint32_t kind, void *a, void *b)
     case 0xd:
         mFirstFrame = static_cast<float>(static_cast<int32_t>(std::bit_cast<uint32_t>(Add(*v, 12582912.0f)) + 0xb4c00000u));
         return true;
-    case 0xe: { // `b` numbers, three to a point: a path at the description's speed
-        const int32_t count = static_cast<int32_t>(reinterpret_cast<intptr_t>(b)) / 3;
+    case 0xe: { // `count` numbers, three to a point: a path at the description's speed
+        const int32_t pointCount = static_cast<int32_t>(count) / 3;
         const float speed = mDescription->mEmitVolume.x;
-        const Vector3 *const points = static_cast<const Vector3 *>(a);
+        const Vector3 *const points = static_cast<const Vector3 *>(values);
         mPath.clear();
         float time = 0.0f;
-        for (int32_t i = 0; i < count; ++i) {
+        for (int32_t i = 0; i < pointCount; ++i) {
             const Vector3 &before = points[i - 1 < 0 ? 0 : i - 1];
-            const Vector3 &after = points[i + 1 >= count ? count - 1 : i + 1];
+            const Vector3 &after = points[i + 1 >= pointCount ? pointCount - 1 : i + 1];
             const Vector3 along = {Sub(after.x, before.x), Sub(after.y, before.y), Sub(after.z, before.z)};
             const float length = SqrtF(Add(Add(Mul(along.x, along.x), Mul(along.y, along.y)), Mul(along.z, along.z)));
             cTSParticlePathPoint point;
@@ -455,20 +411,20 @@ bool cTSMetaParticlesEffect::HandleEvent(uint32_t kind, void *a, void *b)
 }
 
 // 0xc02dd0.
-bool cTSMetaParticlesEffect::Query(void *a, void *b)
+bool cTSMetaParticlesEffect::Query(uint32_t kind, cIGZUnknown *resource)
 {
-    if (a == nullptr) {
+    if (kind == 0) {
         cIGZString *name = nullptr;
-        static_cast<cIGZUnknown *>(b)->QueryInterface(cRZString::kGZIID_cIGZString, reinterpret_cast<void **>(&name));
+        resource->QueryInterface(cRZString::kGZIID_cIGZString, reinterpret_cast<void **>(&name));
         if (name) {
             *mNameOverride.mString.AsInterface() = *name;
             name->Release();
         }
         return true;
     }
-    if (reinterpret_cast<uintptr_t>(a) == 1) {
+    if (kind == 1) {
         mHasSpawnArgument = true;
-        mSpawnArgument.Assign(static_cast<cIGZUnknown *>(b));
+        mSpawnArgument.Assign(resource);
         return true;
     }
     return false;
@@ -479,22 +435,22 @@ void cTSMetaParticlesEffect::SetFlagged(bool value)
 {
     mVisible = value;
     for (cTSMetaParticle *const particle : mParticles) {
-        if (particle->mEffect.Get()) EffectHide(particle->mEffect.Get(), !value);
+        if (particle->mEffect.Get()) Visual(particle->mEffect)->SetHidden(!value);
     }
-    for (size_t i = 0; i < mSpawned.size(); ++i) EffectHide(mSpawned[i].Get(), !value);
+    for (size_t i = 0; i < mSpawned.size(); ++i) Visual(mSpawned[i])->SetHidden(!value);
 }
 
 // 0xc02080.
-void cTSMetaParticlesEffect::Slot10(uint32_t follower)
+void cTSMetaParticlesEffect::SetFollower(cITSComponentEffect *follower)
 {
-    mFollower.Assign(reinterpret_cast<cITSComponentEffect *>(static_cast<uintptr_t>(follower)));
+    mFollower.Assign(follower);
     static_cast<cTSMetaParticlesEffect *>(mFollower.Get())->MarkFollowerSet(); // a null follower: as in the game, no check
 }
 
 // 0xc038f0.
-void cTSMetaParticlesEffect::Slot11(uint32_t description)
+void cTSMetaParticlesEffect::SetDescription(cITSComponentDescription *description)
 {
-    mDescription = VirtualCall<cTSMetaParticlesDescription *(__thiscall *)(void *), 3>(reinterpret_cast<void *>(static_cast<uintptr_t>(description)));
+    mDescription = static_cast<cTSMetaParticlesDescription *>(description->GetDescription());
     Prepare();
 }
 
@@ -525,9 +481,10 @@ void cTSMetaParticlesEffect::Prepare()
         }
     }
 
-    const uint32_t *const prefer = reinterpret_cast<const uint32_t *>(&d->mPreferDir);
-    const uint32_t *const zero = GameAddress<uint32_t>(kNoDirectionCell);
-    if (Close(prefer[0], zero[0]) && Close(prefer[1], zero[1]) && Close(prefer[2], zero[2])) {
+    const float (&none)[3] = fx::NoPreferredDirection();
+    if (Close(std::bit_cast<uint32_t>(d->mPreferDir.x), std::bit_cast<uint32_t>(none[0])) &&
+        Close(std::bit_cast<uint32_t>(d->mPreferDir.y), std::bit_cast<uint32_t>(none[1])) &&
+        Close(std::bit_cast<uint32_t>(d->mPreferDir.z), std::bit_cast<uint32_t>(none[2]))) {
         mHasPreferDir = false;
     } else {
         mHasPreferDir = true;
@@ -537,10 +494,10 @@ void cTSMetaParticlesEffect::Prepare()
     if (flags & kFlagSurfaceEffects) {
         {
             cTSParticlesEffect::Text name;
-            mHasSurfaceEffect[0] = KnowsEffect(mOwner.Get(), name.mString.Sprintf(GameAddress<const char>(kSurfaceFormat0), d->mEffect.c_str())->ToChar());
+            mHasSurfaceEffect[0] = Manager()->HasEffect(name.mString.Sprintf("%s_terrain", d->mEffect.c_str())->ToChar());
         }
         cTSParticlesEffect::Text name;
-        mHasSurfaceEffect[1] = KnowsEffect(mOwner.Get(), name.mString.Sprintf(GameAddress<const char>(kSurfaceFormat1), mDescription->mEffect.c_str())->ToChar());
+        mHasSurfaceEffect[1] = Manager()->HasEffect(name.mString.Sprintf("%s_water", mDescription->mEffect.c_str())->ToChar());
     }
 
     cTSParticleAttractorState::Assign(&mAttractors, nullptr, &mDescription->mAttractors);
@@ -550,9 +507,9 @@ void cTSMetaParticlesEffect::Prepare()
         mColliders.clear();
         mColliderState.clear();
         for (const cTSParticleCollider &collider : mDescription->mColliders) {
-            cIGZUnknown *const object = VirtualCall<cIGZUnknown *(__thiscall *)(void *, const char *), 28>(mOwner.Get(), collider.mName.c_str());
+            cIGZUnknown *const object = Manager()->GetNamedA(collider.mName.c_str());
             if (!object) continue;
-            const uint32_t wanted = VirtualCall<uint32_t(__thiscall *)(void *), 3>(object);
+            const uint32_t wanted = static_cast<common_system::cITSEffectsCollider *>(object)->GetStateSize();
             mColliders.push_back({object, &collider, state});
             state += wanted;
         }
@@ -560,9 +517,9 @@ void cTSMetaParticlesEffect::Prepare()
         mColliderState.resize(state);
     }
 
-    mHasEffect = KnowsEffect(mOwner.Get(), mDescription->mEffect.c_str());
+    mHasEffect = Manager()->HasEffect(mDescription->mEffect.c_str());
     cTSParticlesEffect::Text name;
-    mHasDeathEffect = KnowsEffect(mOwner.Get(), name.mString.Sprintf(GameAddress<const char>(kDeathFormat), mDescription->mEffect.c_str())->ToChar());
+    mHasDeathEffect = Manager()->HasEffect(name.mString.Sprintf("%s_death", mDescription->mEffect.c_str())->ToChar());
 }
 
 // 0xc02a80.
@@ -570,7 +527,7 @@ void cTSMetaParticlesEffect::ChooseSourceQuadrant(uint32_t quadrant)
 {
     int32_t chosen = static_cast<int32_t>(quadrant);
     if (LowFlags(mDescription) & kFlagSurfaceQuadrant) {
-        const float *const wind = reinterpret_cast<const float *>(mSettings->mBefore); // +0x10, unnamed in the settings so far
+        const float *const wind = &mSettings->mGlobalWind.x; // +0x10, unnamed in the settings so far
         const float x = wind[0], y = wind[1];
         const int32_t turn = x > y ? (x > 0.0f ? 3 : 2) : (y > 0.0f ? 0 : 1);
         chosen = (chosen + turn) % 4; // a negative sum stays negative: no case
@@ -664,7 +621,7 @@ void cTSMetaParticlesEffect::PruneSpawned()
 {
     size_t kept = 0;
     for (size_t i = 0; i < mSpawned.size(); ++i) {
-        if (!EffectRunning(mSpawned[i].Get())) continue;
+        if (!Visual(mSpawned[i])->IsEffectRunning()) continue;
         if (kept < i) mSpawned[kept].Assign(mSpawned[i].Get());
         ++kept;
     }
@@ -678,25 +635,25 @@ void cTSMetaParticlesEffect::RetireParticle(cTSMetaParticle *particle)
         HandParticleOn(particle);
     } else {
         if (particle->mEffect.Get()) {
-            EffectStop(particle->mEffect.Get(), mStopMode);
-            if (mStopMode == 0 && EffectRunning(particle->mEffect.Get())) mSpawned.push_back(particle->mEffect);
+            Visual(particle->mEffect)->StopEffect(mStopMode);
+            if (mStopMode == 0 && Visual(particle->mEffect)->IsEffectRunning()) mSpawned.push_back(particle->mEffect);
             particle->mEffect.Reset();
         }
         fx::CountedRef<cIGZUnknown> effect;
         if (mHasDeathEffect && mStopMode == 0 && mVisible) {
-            cIGZUnknown *const owner = mOwner.Get();
-            const std::string name = mDescription->mEffect + GameAddress<const char>(kDeathSuffix);
-            if (MakeEffect(owner, name.c_str(), effect.Address())) {
+            cITSEffectsManager *const owner = Manager();
+            const std::string name = mDescription->mEffect + "_death";
+            if (owner->CreateVisualEffect(name.c_str(), effect.Address())) {
                 EffectsTransform place;
                 place.Reset();
                 place.translation = particle->mPosition;
                 place.flags |= EffectsTransform::kTranslated;
                 ++place.Version();
-                EffectSetParent(effect.Get(), &mWorld);
-                EffectSetLocal(effect.Get(), &place);
-                if (mHasSpawnArgument) EffectQuery(effect.Get(), 1, mSpawnArgument.Get());
-                EffectHide(effect.Get(), !mVisible);
-                EffectStart(effect.Get(), 0);
+                Visual(effect)->UpdateInside(&mWorld);
+                Visual(effect)->UpdateFrom(&place);
+                if (mHasSpawnArgument) Visual(effect)->SetResource(1, mSpawnArgument.Get());
+                Visual(effect)->SetHidden(!mVisible);
+                Visual(effect)->StartEffect(0);
                 mSpawned.push_back(effect);
             }
         }
@@ -712,19 +669,19 @@ void cTSMetaParticlesEffect::SpawnSurfaceEffect(const char *suffix, const Vector
     const std::string name = mDescription->mEffect + suffix;
     if (!mVisible) return;
     fx::CountedRef<cIGZUnknown> effect;
-    if (!MakeEffect(mOwner.Get(), name.c_str(), effect.Address())) return;
+    if (!Manager()->CreateVisualEffect(name.c_str(), effect.Address())) return;
     Vector3 point = *place;
     mWorld.ToLocal(&point);
-    EffectSetParent(effect.Get(), &mWorld);
+    Visual(effect)->UpdateInside(&mWorld);
     mSpawned.push_back(effect);
     EffectsTransform local;
     local.Reset();
     local.translation = point;
     local.flags |= EffectsTransform::kTranslated;
     ++local.Version();
-    EffectSetLocal(effect.Get(), &local);
-    EffectHide(effect.Get(), !mVisible);
-    EffectStart(effect.Get(), 0);
+    Visual(effect)->UpdateFrom(&local);
+    Visual(effect)->SetHidden(!mVisible);
+    Visual(effect)->StartEffect(0);
 }
 
 // 0xbffbd0.
@@ -740,20 +697,20 @@ void cTSMetaParticlesEffect::HandParticleOn(cTSMetaParticle *particle)
         parent.Reset();
         local.Reset();
         if (particle->mEffect.Get()) {
-            VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 18>(particle->mEffect.Get(), &parent);
-            VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 19>(particle->mEffect.Get(), &local);
-            EffectStop(particle->mEffect.Get(), mStopMode);
+            Visual(particle->mEffect)->GetBlockA(&parent);
+            Visual(particle->mEffect)->GetBlockB(&local);
+            Visual(particle->mEffect)->StopEffect(mStopMode);
             particle->mEffect.Reset();
         }
-        cIGZUnknown *const owner = mOwner.Get();
-        const std::string name = d->mEffect + GameAddress<const char>(kHandOverSuffix);
+        cITSEffectsManager *const owner = Manager();
+        const std::string name = d->mEffect + "_slave";
         particle->mEffect.Reset();
-        if (MakeEffect(owner, name.c_str(), particle->mEffect.Address())) {
-            EffectSetParent(particle->mEffect.Get(), &parent);
-            EffectSetLocal(particle->mEffect.Get(), &parent); // ORIGINAL-BUG: the parent place again; `local`, read just above, is not used
-            if (mHasSpawnArgument) EffectQuery(particle->mEffect.Get(), 1, mSpawnArgument.Get());
-            EffectHide(particle->mEffect.Get(), !mVisible);
-            EffectStart(particle->mEffect.Get(), mStartArgument);
+        if (owner->CreateVisualEffect(name.c_str(), particle->mEffect.Address())) {
+            Visual(particle->mEffect)->UpdateInside(&parent);
+            Visual(particle->mEffect)->UpdateFrom(&parent); // ORIGINAL-BUG: the parent place again; `local`, read just above, is not used
+            if (mHasSpawnArgument) Visual(particle->mEffect)->SetResource(1, mSpawnArgument.Get());
+            Visual(particle->mEffect)->SetHidden(!mVisible);
+            Visual(particle->mEffect)->StartEffect(mStartArgument);
         }
     }
     if (!follower->IsRunning()) follower->Start(0);

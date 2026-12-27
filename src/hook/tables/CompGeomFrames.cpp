@@ -11,6 +11,8 @@ const HookSpec kHooks[] = {
     {"Frame_InversePointTo", 0x19c3b0, 32, 0xef6308f5, MemberAddress(&nGZCompGeom::FrameMath::InversePointTo)},
     {"Frame_InverseMatrix", 0x19cb30, 32, 0x16b7d0bb, MemberAddress(&nGZCompGeom::FrameMath::InverseMatrix)},
     {"Frame_Scale", 0x19cf10, 32, 0xb4e3260e, MemberAddress(&nGZCompGeom::FrameMath::Scale)},
+    {"Frame_UnscaledMatrix", 0x19ce20, 32, 0x97c98ea6, MemberAddress(&nGZCompGeom::FrameMath::UnscaledMatrix)},
+    {"Frame_FromMatrix4", 0x19bdc0, 32, 0xa9574819, MemberAddress(&nGZCompGeom::FrameMath::FromMatrix4)},
     {"TransposeMatrix", 0x1a6590, 32, 0x5d75ceb5, reinterpret_cast<void *>(&nGZCompGeom::TransposeMatrix)},
 };
 REGISTER_HOOKS(kHooks);

@@ -108,7 +108,7 @@ uint32_t __fastcall SetNameFake(void *self, void *, const EmbeddedString *name)
     Tick();
     gTrace.push_back(Off(self));
     gTrace.push_back(26u << 8 | 1u);
-    gTrace.push_back(TextCode(name->mText));
+    gTrace.push_back(TextCode(name->Text()));
     return 0;
 }
 
@@ -129,7 +129,7 @@ uint32_t __fastcall TableNameFake(void *self, void *, EmbeddedString *out)
     gTrace.push_back(Off(self));
     gTrace.push_back(19u << 8 | 1u);
     gTrace.push_back(Norm(reinterpret_cast<uint32_t>(out)));
-    out->mText.assign("Table");
+    out->Text().assign("Table");
     return 1;
 }
 
@@ -396,19 +396,19 @@ void BuildGatherWorld(WorldP &w, uint32_t seed, uint32_t salt, const GatherParam
     self->mVTable[131] = gThunk[131][0];
     RetValue(w.obj, 131, (r() & 0xffff0000u) | (chance(10) ? 0xffffu : r() % 4), w);
     w.vtPerson[150] = reinterpret_cast<void *>(&FillOwnerIdsFake);
-    RetValue(&self->mPersonVTable, 150, NoiseAl(r, chance(70)), w);
+    RetValue(self->mPersonFace, 150, NoiseAl(r, chance(70)), w);
     w.vtPerson[10] = reinterpret_cast<void *>(&PersonDataFake);
-    for (int i = 0; i < 4; ++i) EnqueueValue(&self->mPersonVTable, 10, chance(30) ? r() & 0xffff0000u : Val16Noise(r), w);
+    for (int i = 0; i < 4; ++i) EnqueueValue(self->mPersonFace, 10, chance(30) ? r() & 0xffff0000u : Val16Noise(r), w);
     Use(w.vtPerson, 52, 0);
-    RetValue(&self->mPersonVTable, 52, chance(85) ? 0x1u << (r() % 6) : 0u, w);
+    RetValue(self->mPersonFace, 52, chance(85) ? 0x1u << (r() % 6) : 0u, w);
     Use(w.vtPerson, 126, 0);
     Use(w.vtPerson, 127, 0);
     Use(w.vtPerson, 128, 1);
     Use(w.vtPerson, 129, 1);
-    RetValue(&self->mPersonVTable, 126, (r() & 0xffff0000u) | (chance(20) ? 0u : (chance(50) ? 5 + r() % 5 : r() % 5)), w);
-    RetValue(&self->mPersonVTable, 127, (r() & 0xffff0000u) | (chance(25) ? 5 + r() % 3 : r() % 5), w);
-    RetValue(&self->mPersonVTable, 128, NoiseAl(r, chance(40)), w);
-    for (int i = 0; i < 12; ++i) EnqueueObject(&self->mPersonVTable, 129, &Interaction(w, r()), w);
+    RetValue(self->mPersonFace, 126, (r() & 0xffff0000u) | (chance(20) ? 0u : (chance(50) ? 5 + r() % 5 : r() % 5)), w);
+    RetValue(self->mPersonFace, 127, (r() & 0xffff0000u) | (chance(25) ? 5 + r() % 3 : r() % 5), w);
+    RetValue(self->mPersonFace, 128, NoiseAl(r, chance(40)), w);
+    for (int i = 0; i < 12; ++i) EnqueueObject(self->mPersonFace, 129, &Interaction(w, r()), w);
     Use(w.vtPerson, 38, 0);
 
     // The module.
@@ -458,12 +458,10 @@ void BuildGatherWorld(WorldP &w, uint32_t seed, uint32_t salt, const GatherParam
     }
 
     // The test sim and the list.
-    cEdithObjectTestSim *sim = arena.Sim();
     std::memset(arena.simBytes, 0xa5, sizeof(arena.simBytes));
-    sim->Construct();
-    sim->mVTable = GameAddress<void *>(cEdithObjectTestSim::kVTable);
-    sim->mPerson = &self->mPersonVTable;
-    sim->mObjectKey = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Fk(w, kS0 + r() % kObjects)));
+    cEdithObjectTestSim *sim = ::new (arena.simBytes) cEdithObjectTestSim();
+    sim->mPerson = self->mPersonFace;
+    sim->mObjectKey = &Fk(w, kS0 + r() % kObjects);
     sim->mFlagA = static_cast<uint8_t>(r() % 2);
     sim->mFlagB = static_cast<uint8_t>(r() % 4 == 0);
     const uint32_t indexCount = r() % 5;
@@ -489,9 +487,9 @@ void BuildGatherWorld(WorldP &w, uint32_t seed, uint32_t salt, const GatherParam
         self->mPending.mEnd = self->mPending.mFirst + capacity;
     }
 
-    self->mResult830 = r();
-    self->mFlag81c = static_cast<uint8_t>(chance(40));
-    self->mFlag81d = static_cast<uint8_t>(chance(50));
+    self->mActiveInput = r();
+    self->mLimitToTargetObject = static_cast<uint8_t>(chance(40));
+    self->mIncludeBecameUnavailable = static_cast<uint8_t>(chance(50));
 
     auto world = gBeforeRun;
     gBeforeRun = [=](WorldP &world2) {
@@ -537,7 +535,7 @@ void FinishGatherWorld(WorldP &w, bool describeSim)
     if (describeSim) {
         const cEdithObjectTestSim *sim = arena.Sim();
         d.push_back(Norm(reinterpret_cast<uint32_t>(sim->mPerson)));
-        d.push_back(Norm(sim->mObjectKey));
+        d.push_back(Norm(reinterpret_cast<uint32_t>(sim->mObjectKey)));
         d.push_back(sim->mFlagA | (static_cast<uint32_t>(sim->mFlagB) << 8));
     }
     const void *menuSim = *GameAddress<void *>(kGlobalMenuSim), *menuList = *GameAddress<void *>(kGlobalMenuList);

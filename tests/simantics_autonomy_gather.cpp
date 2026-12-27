@@ -76,8 +76,6 @@ void RunGather(difftest::Context &ctx, uint32_t seeds, uint32_t salt, const Gath
             return 0u;
         },
         [&](WorldP &w, const Trial &t) { Observe(cover, w, t); });
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
 }
 
 // Fails when `ok` is not true; with GATHER_COVER set, fails with the numbers either way (to read them).

@@ -25,6 +25,7 @@
 // A slot may also carry a hook that runs after the logging and produces the return value itself.
 #include "game_allocator.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
@@ -586,17 +587,17 @@ inline void ResetWorld(uint32_t seed)
     // the object under test
     PrimGscObject *self = reinterpret_cast<PrimGscObject *>(w.self);
     const int selfType = TypeIndex("Self");
-    self->mVTable = reinterpret_cast<void **>(gVtables[selfType].data());
-    self->mSecondary = self->mVTable;
+    self->mPrimaryFace = gVtables[selfType].data();
+    self->mSecondary = self->mPrimaryFace;
 }
 
 inline void SetObjectFields(const char *context, const char *field240, const char *field48, const char *field2c8 = nullptr)
 {
     PrimGscObject *self = reinterpret_cast<PrimGscObject *>(gWorld->self);
     self->mContext = InstancePtr(context);
-    self->mField240 = field240 ? InstancePtr(field240) : nullptr;
-    self->mField48 = field48 ? InstancePtr(field48) : nullptr;
-    self->mField2c8 = field2c8 ? InstancePtr(field2c8) : nullptr;
+    self->mSelector = field240 ? InstancePtr(field240) : nullptr;
+    self->mSimSystem = field48 ? InstancePtr(field48) : nullptr;
+    self->mSimulator = field2c8 ? InstancePtr(field2c8) : nullptr;
 }
 
 // ---- running both sides -----------------------------------------------------------------------------------------------------
@@ -642,7 +643,7 @@ template <typename Fn> inline Outcome RunSide(int caseNumber, Fn call)
 {
     PrimParamView param;
     std::memset(&param, 0, sizeof(param));
-    param.mWord4 = static_cast<int16_t>(caseNumber);
+    param.mOperands[0] = static_cast<int16_t>(caseNumber);
     Outcome o;
     try {
         o.ret = Guarded(call, &param, o.crashed);
@@ -898,6 +899,7 @@ struct MessageSupport {
     GeneralAllocator *allocator;
     void **vtable;
     void *saved[64];
+    std::unique_ptr<vtpair::MirrorSlots> ours; // our messages reach the same stand-ins through our table
     MessageSupport(difftest::Context &ctx) : alloc(ctx, 0x1be3b0, reinterpret_cast<void *>(&TestMalloc))
     {
         allocator = static_cast<GeneralAllocator *>(::operator new(sizeof(GeneralAllocator)));
@@ -909,6 +911,8 @@ struct MessageSupport {
         std::memcpy(saved, vtable, sizeof(saved));
         const int type = TypeIndex("Msg");
         for (const Slot &s : gTypes[type].slots) vtable[s.slot] = gVtables[type][s.slot];
+        ours.reset(new vtpair::MirrorSlots(cRZMessage2Standard::kVTable, vtable));
+        for (const Slot &s : gTypes[type].slots) ours->Mirror(s.slot);
     }
     MessageSupport(const MessageSupport &) = delete;
     ~MessageSupport()

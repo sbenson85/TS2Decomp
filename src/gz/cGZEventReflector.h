@@ -29,15 +29,31 @@
 
 namespace nGZEvent {
 
+// The record a behaviour's attribute slots (7 and 10) read and write: a type word, then up to seven floats (the scene
+// graph's transform nodes: the limit's value is one word; a translation three floats, a rotation four, the whole
+// transform seven).
+// The callers hand an event body (nGZEvent::cIEventHeader's kind: its vtable, then its values) as the record.
+struct cAttributeValue {
+    uint32_t mType;   // +0 the event body's vtable word (never touched by the nodes)
+    float mValues[7]; // +4
+};
+static_assert(sizeof(cAttributeValue) == 0x20, "cAttributeValue size");
+
+// An event body (a vtable word, then its float values) seen as the attribute slots' record.
+template <class Event>
+const cAttributeValue *AsAttributeValue(const Event *event) { return reinterpret_cast<const cAttributeValue *>(event); }
+template <class Event>
+cAttributeValue *AsAttributeValue(Event *event) { return reinterpret_cast<cAttributeValue *>(event); }
+
 // One event's attribute record (24 bytes): what the behaviour types' slot 14 hands out by value. The registry's
 // default record is {0, the empty text 0xd9b9d0, 0, 0, 0, 0}; a missing id reads as the static record 0xff2374.
 struct cEventAttribute {
     uint32_t mId;          // +0x00 the event id (0: no such event)
     const char *mName;     // +0x04 a text pointer (the default: the shared empty text)
-    uint32_t mWord08;      // +0x08
-    uint32_t mWord0C;      // +0x0c
-    uint32_t mWord10;      // +0x10
-    uint32_t mWord14;      // +0x14 the reflector stores 4 in the records it adds
+    uint32_t mCount;      // +0x08
+    uint32_t mTypeId;      // +0x0c
+    uint32_t mKind;      // +0x10
+    uint32_t mDataSize;      // +0x14 the reflector stores 4 in the records it adds
 };
 static_assert(sizeof(cEventAttribute) == 0x18, "cEventAttribute size");
 
@@ -51,6 +67,7 @@ public:
     virtual bool IsEqual(const cIAttributeIDIterator *other) = 0;  // slot 4
     virtual uint32_t Get() = 0;                                    // slot 5
     virtual void Next() = 0;                                       // slot 6
+    virtual ~cIAttributeIDIterator() = default;                    // slot 7: the deleting destructor (flags 1 frees)
 };
 
 // What slot 13 returns (by hidden pointer; 0x1a98e0 fills it): a cursor (a clone of begin) and the two ends, counted.
@@ -76,10 +93,10 @@ public:
     virtual bool OnQuery(uint32_t type, uint32_t arg1, void *data) = 0;           // 4
     virtual void NotifyListeners(uint32_t type, uint32_t arg1, void *data) = 0;   // 5
     virtual bool AskListeners(uint32_t type, uint32_t arg1, void *data) = 0;      // 6: every listener said yes
-    virtual void SetAttribute(uint32_t, uint32_t, uint32_t) = 0;                         // 7 (nothing here)
+    virtual void SetAttribute(uint32_t id, uint32_t index, const cAttributeValue *value) = 0; // 7 (nothing here)
     virtual void Connect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) = 0;    // 8
     virtual void Disconnect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) = 0; // 9
-    virtual void GetAttribute(uint32_t, uint32_t, uint32_t) = 0;                        // 10 (nothing here)
+    virtual void GetAttribute(cAttributeValue *out, uint32_t id, uint32_t index) = 0;        // 10 (nothing here)
     virtual uint32_t IsActive() = 0;                                              // 11: the count's top bit
     virtual uint32_t GetEventCount() = 0;                                         // 12
     virtual cAttributeIDRange GetEventIds() = 0;                                  // 13
@@ -106,14 +123,14 @@ public:
     uint32_t Release() override;                             // 0x1aa071
 
     // cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override;  // 0x1a9e32
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override;  // 0x1a9e32
     bool OnQuery(uint32_t type, uint32_t arg1, void *data) override;                 // shared_vf_1a9f00: slot 6
     void NotifyListeners(uint32_t type, uint32_t arg1, void *data) override;         // 0x1aa0c4
     bool AskListeners(uint32_t type, uint32_t arg1, void *data) override;            // 0x1a9d56
-    void SetAttribute(uint32_t, uint32_t, uint32_t) override {}                             // shared 0x377e0
+    void SetAttribute(uint32_t, uint32_t, const cAttributeValue *) override {}              // shared 0x377e0
     void Connect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override;    // 0x1a9ce1
     void Disconnect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override; // 0x1a9d36
-    void GetAttribute(uint32_t, uint32_t, uint32_t) override {}                            // shared 0x377e0
+    void GetAttribute(cAttributeValue *, uint32_t, uint32_t) override {}                    // shared 0x377e0
     uint32_t IsActive() override;                                                    // shared 0x147cf0
     uint32_t GetEventCount() override;                                               // shared_vf_1a9ff1
     cAttributeIDRange GetEventIds() override;                                        // 0x1a9a41
@@ -179,7 +196,7 @@ public:
     static constexpr uint32_t kClassId = 0xad6c43e8;       // the COM class (0x1a9e2c returns it)
     static constexpr uint32_t kMessageType = 0xed6c1159;   // the messages sent to the target
     static constexpr uint32_t kReflectedEvent = 0xe9dd42cf; // notified to listeners when an event is first reflected
-    static constexpr uint32_t kAddedWord14 = 4;            // mWord14 of the records Reflect adds
+    static constexpr uint32_t kAddedDataSize = 4;            // mDataSize of the records Reflect adds
     static constexpr uint32_t kNullEventVTable = 0xd9ca78; // cNullEvent's (game) vtable: the event of kReflectedEvent
 
     cGZEventReflector() = default; // 0x1a999a
@@ -199,7 +216,7 @@ public:
     uint32_t Release() override;                             // 0x1aa0b7: the base's
 
     // cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x1a9e5f
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x1a9e5f
     bool OnQuery(uint32_t type, uint32_t arg1, void *data) override;                // 0x1a9f05
     uint32_t GetEventCount() override;                                              // 0x1a9ffa
     cAttributeIDRange GetEventIds() override;                                       // 0x1a9b15

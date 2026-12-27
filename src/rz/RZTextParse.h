@@ -9,8 +9,8 @@ class cRZString;
 
 namespace rztext {
 
-// 0x1b0ec2: white space skipped (the CRT's isspace on the sign-extended character), an optional "0x" / "0X", then up
-// to 16 hexadecimal digits of either case up to the first other character. No digits: 0.
+// 0x1b0ec2: white space skipped (the CRT's isspace; a byte of 0x80 or above is never white space), an optional "0x" /
+// "0X", then up to 16 hexadecimal digits of either case up to the first other character. No digits: 0.
 uint64_t __cdecl ParseHex64(const char *text);
 
 // 0x1b101c: white space skipped, an optional sign, then the base from the prefix ("0x" / "0X" 16, another leading
@@ -28,6 +28,9 @@ double __cdecl ReadDouble(const char *text, const char **end);
 
 // 0x1b1008: ReadDouble without the end pointer.
 double __cdecl ParseDouble(const char *text);
+
+// 0x1b0ff4: the CRT's strtod, its end pointer dropped (cRZVariant's float kinds, the sim DNA's gene numbers).
+double __cdecl ParseStrtod(const char *text);
 
 // 0x1b1557: splits text[0, size) at `separator` (' ' means a space or a tab) into parts[0 .. *count) (on entry *count
 // is how many parts there is room for). Leading white space of the whole text is skipped; a separator inside an odd

@@ -7,7 +7,7 @@
 #include "ifaces/cIGZPersistWriter.h"
 #include "ifaces/cISceneGraphSystemPrivate.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h"     // GetServiceObject: the framework
+#include "rz/Singleton_20ddfb.h"     // RZFramework: the framework
 #include "sg/SGWorldTransformRefresh.h"
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
 #include "sg/cTransformNode.h"       // node_family: the iterator builders
@@ -32,7 +32,7 @@ namespace {
 // The scene graph system (counted, in ref.mObject), or null without a framework or a system.
 void GetSystem(RZAutoRef &ref)
 {
-    if (auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *framework = RZFramework())
         framework->GetSystemService(cSceneNode::kSystemService, cSceneNode::kSystemIid, &ref.mObject);
 }
 
@@ -101,16 +101,16 @@ bool cSceneNode::IsKindOf(uint32_t iid) { return iid == cISceneNode::kIid || Nod
 uint32_t cSceneNode::Accept(cICompositionTreeTraversal *traversal) { return traversal->VisitScene(this); }
 uint32_t cSceneNode::AcceptReadOnly(cICompositionTreeTraversal *traversal) { return traversal->VisitScene(this); }
 
-uint32_t cSceneNode::GetFromParent31() { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cISceneNode *>(this))); }
-uint32_t cSceneNode::GetFromParent32() { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cISceneNode *>(this))); }
+cISceneNode *cSceneNode::GetSceneConst() { return this; }
+cISceneNode *cSceneNode::GetScene() { return this; }
 
-void *cSceneNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cSceneNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cSceneNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cSceneNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cSceneNode::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
@@ -240,15 +240,15 @@ void cSceneNode::PlaceNode(cIBoundedNode *node)
     }
 }
 
-uint32_t cSceneNode::QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg)
+uint32_t cSceneNode::QueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                                const AffineTransform3 *shapeFrame)
 {
-    const uint32_t shapeWord = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shape));
     for (size_t i = 0; i < mPartitions.size(); ++i) {
         cIPartitionNode *const sub = mPartitions[i];
-        if (sub && sub->IntersectsBound(shapeWord, arg) && sub->QueryShape(visitor, shape, arg) == 1) return 1;
+        if (sub && sub->IntersectsBound(shape, shapeFrame) && sub->QueryShape(visitor, shape, shapeFrame) == 1) return 1;
     }
     for (size_t i = 0; i < mNodes.size(); ++i) {
-        if (mNodes[i] && visitor->VisitShape(mNodes[i], shape, arg) == 1) break;
+        if (mNodes[i] && visitor->VisitShape(mNodes[i], shape, shapeFrame) == 1) break;
     }
     return 1;
 }
@@ -303,11 +303,12 @@ void cSceneNode::FlushIfPending()
     if (!mPendingPartitions.empty() || !mPendingNodes.empty()) FlushPending();
 }
 
-uint32_t cSceneNode::SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape, uint32_t arg)
+uint32_t cSceneNode::SceneQueryShape(cIIntersectionQueryStrategy *visitor, nGZCompGeom::cIBound *shape,
+                                     const AffineTransform3 *shapeFrame)
 {
     FlushIfPending();
     mInQuery = 1;
-    const uint32_t result = QueryShape(visitor, shape, arg);
+    const uint32_t result = QueryShape(visitor, shape, shapeFrame);
     mInQuery = 0;
     return result;
 }
@@ -421,7 +422,7 @@ cPersistTypeInfo cSceneNode::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cSceneNode");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -435,7 +436,7 @@ void cSceneNode::Write(ifaces::cIGZPersistWriter *writer)
     Node::Write(writer);
 }
 
-uint32_t cSceneNode::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cSceneNode::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 uint32_t cSceneNode::GetRefCount() { return this->Node::mRefCount & nGZEvent::behavior_mt::kCountMask; }
 

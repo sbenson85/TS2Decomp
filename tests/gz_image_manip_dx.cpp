@@ -14,6 +14,12 @@
 //   IDirect3DBaseTexture9 / IDirect3DTexture9 always (the original asks into uninitialised locals for some of them:
 //   0x16af30 [ebp-0x14], 0x16ac20 [ebp-0x14], 0x16bf80 [ebp-0x14], 0x16a980 [ebp-0x30]), and for the memory-texture
 //   interface (0x5b891e1e) when the case says so.
+// - Narrowed: SaveSurfaceRectToFile's file format for an unknown format (3, 0xffffffff) is compared only as "not a D3DX
+//   file format" (StandSave's FileFormatWord). 0x16ac20 leaves that local uninitialised in its default arm (its stack
+//   word then holds the path pointer, or the graphic service's after a cache fill), and D3DX refuses any such word;
+//   no caller depends on the stale value (docs/verification.md, plausible-code narrowing). Likewise ours asks engine
+//   objects for their Direct3D object into a null local (Direct3DOf), not the original's reused slot: engine surfaces
+//   and textures always answer their Direct3D iid, so the slot's old word is never seen.
 // - D3DX (third-party, statically linked: 0x1e310, 0x1d57c, 0x1e256, 0x1d73e, 0x1e5ac, 0x1d884) and the engine's
 //   memory-texture helpers (0x184710, 0x183500, cMemBlockAsTexture's 0x18c300 / 0x18c350 / 0x18c5b0 / 0x18c3e0) are
 //   stood in on both sides (shape::CodePatch for D3DX, shape::StandIn for the engine's, ours too): recorders noting their
@@ -278,12 +284,14 @@ HRESULT __stdcall StandLoadFromFile(void *dst, void *dstPal, const RECT *dstRect
     NoteWords("D3DXLoadSurfaceFromFileInMemory", w);
     return HRESULT(gWorld.script.hr[2]);
 }
+// D3DXIMAGE_FILEFORMAT runs 0..8 (BMP .. PFM); any other word is one refused format (see the header's narrowing).
+uint32_t FileFormatWord(uint32_t format) { return format <= 8 ? format : 0xffffffffu; }
 HRESULT __stdcall StandSave(const char *file, uint32_t format, void *surface, void *palette, const RECT *rect)
 {
     drawfx::Call c;
     c.note = "D3DXSaveSurfaceToFileA";
     c.text = file ? file : "(null)";
-    c.words = {file != nullptr, N(format), N(surface), N(palette)};
+    c.words = {file != nullptr, FileFormatWord(format), N(surface), N(palette)};
     Rect(c.words, rect);
     drawfx::gLog.push_back(std::move(c));
     return HRESULT(gWorld.script.hr[3]);

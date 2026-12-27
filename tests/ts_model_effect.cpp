@@ -390,8 +390,8 @@ void *StandMatMgr()
 
 // Everything a test patches, for as long as it lives.
 struct Stands {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
-    shape::StandIn service{0x14323f, &GetServiceObject, &StandService};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandCom};
+    shape::StandIn service{0x14323f, &RZFramework, &StandService};
     shape::StandIn parse{0xae6e60, &StringKeyParser::ParseKey, &StandParse};
     shape::StandIn axes{0xaef310u, &cTSModelEffect::MakeAxesPart, &StandAxes};
     shape::StandIn box{0xaef5b0u, &nGZSceneGraph::MakeBoxMesh, &StandBox};
@@ -513,11 +513,11 @@ void FillDescription(cTSModelDescription &d, const std::string &name, double raw
 {
     FillName(d.mName, name, raw);
     const bool plain = r() % 2 == 0;
-    d.mFloat20 = testhelp::FewOrUniform(r, 0.0f, 4.0f);
-    d.mVector24.x = plain ? 1.0f : Colour(r);
-    d.mVector24.y = plain ? 1.0f : Colour(r);
-    d.mVector24.z = plain ? 1.0f : Colour(r);
-    d.mFloat30 = plain ? 1.0f : Colour(r);
+    d.mSize = testhelp::FewOrUniform(r, 0.0f, 4.0f);
+    d.mColor.x = plain ? 1.0f : Colour(r);
+    d.mColor.y = plain ? 1.0f : Colour(r);
+    d.mColor.z = plain ? 1.0f : Colour(r);
+    d.mAlpha = plain ? 1.0f : Colour(r);
 }
 
 // The deleting destructor through the count's face (flags 1) or the +4 face's slot 0 (flags 0, the block left to read).

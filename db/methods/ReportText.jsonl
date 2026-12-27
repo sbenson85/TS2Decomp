@@ -1,0 +1,1 @@
+{"iface": "cRZDate", "class": "cRZDate", "vtable": 0, "slot": 2, "name": "Format", "ret": "void", "params": [{"type": "cIGZString*", "name": "out"}, {"type": "i32", "name": "format"}], "source": "factgen: cRZDate::Format 0x1b9738 (verified), 1 of 1 implementers ours and agreeing", "tentative": true, "lane": "261121k"}

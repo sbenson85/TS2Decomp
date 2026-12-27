@@ -165,7 +165,7 @@ struct World {
         Add(c.image.At(0x1c9901), &VersionDestruct);
         Add(MemberAddress(&appbase::cRZVersion::Destruct), &VersionDestruct);
         Add(c.image.At(0x1d0c00), &FakeGetOption);
-        Add(reinterpret_cast<void *>(&appinit::CommonImplSlot4), &FakeGetOption);
+        Add(reinterpret_cast<void *>(&appinit::GetAppOptionText), &FakeGetOption);
         Add(c.image.At(0x1c1242), &FakePathExists);
         Add(reinterpret_cast<void *>(&cRZFile::PathExists), &FakePathExists);
         framework = c.image.At<void *>(0x10c9378);

@@ -1,9 +1,13 @@
 // Differential tests for src/rz/RZFileStreams.*: cRZTextOStream, cRZTextODSStream, cRZOFStream, cRZIFStream and the
 // path helper 0x1b5fa4.
 //
-// The streams are hook-shaped (the game's vtables): each side gets its own vtable. The original side keeps the image's
-// (every slot the original code), ours a copy of it with our members in the slots this file covers, so every virtual
-// call a member makes reaches the same side's code. Values go in through function pointers of the original's
+// The output streams are real classes (lane 261202b): the original side runs the image's table (every slot the original
+// code), ours our compiler's table (a vtable pair, tests/vt_pairs.cpp), so every virtual call a member makes reaches the
+// same side's code. A third route runs the hook rows (tests/hooked_table.h): an object our constructor built, with the
+// image's table as the hooks leave it stored over ours, as the game's inline builders do; its adapters must match the
+// original too. Deleting destructors also run on heap copies with any flags, where the free is seen (FreeRecorder).
+// cRZIFStream is still hook-shaped: ours is a copy of the image's table with our members in the slots
+// this file covers. Values go in through function pointers of the original's
 // signature (byte arguments as full words with junk above the byte), so ours sees the raw words the game passes.
 //
 // The file streams use real files in the harness sandbox: each side writes its own file and the bytes are compared;
@@ -11,11 +15,16 @@
 // the stream pointer at +0x10 (a heap address).
 #define _CRT_SECURE_NO_WARNINGS
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "hook/hooks.h"
+#include "hooked_table.h"
 #include "impfx.h"
+#include "kept_file.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZString.h"
+
+#include <windows.h>
 
 #include <cmath>
 #include <cstdio>
@@ -24,6 +33,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -83,72 +93,12 @@ struct ClassicLocaleKept {
 struct VTable {
     void *slots[kSlots];
     VTable(const difftest::Context &ctx, uint32_t rva) { std::memcpy(slots, ctx.image.At(rva), sizeof(slots)); }
+    explicit VTable(const void *table) { std::memcpy(slots, table, sizeof(slots)); } // a copy of one of ours
 };
 
-void OurTextSetters(VTable &vt)
-{
-    vt.slots[4] = MemberAddress(&cRZTextOStream::SetSint8);
-    vt.slots[5] = MemberAddress(&cRZTextOStream::SetUint8);
-    vt.slots[6] = MemberAddress(&cRZTextOStream::SetSint16);
-    vt.slots[7] = MemberAddress(&cRZTextOStream::SetUint16);
-    vt.slots[8] = MemberAddress(&cRZTextOStream::SetSint32);
-    vt.slots[9] = MemberAddress(&cRZTextOStream::SetUint32);
-    vt.slots[10] = MemberAddress(&cRZTextOStream::SetSint64);
-    vt.slots[11] = MemberAddress(&cRZTextOStream::SetUint64);
-    vt.slots[12] = MemberAddress(&cRZTextOStream::SetFloat32);
-    vt.slots[13] = MemberAddress(&cRZTextOStream::SetFloat64);
-    vt.slots[15] = MemberAddress(&cRZTextOStream::SetGZStr);
-    vt.slots[17] = MemberAddress(&cRZTextOStream::SetVoid);
-    vt.slots[kDeletingDestructorSlot] = MemberAddress(&cRZTextOStream::DeletingDestructor);
-}
-
-VTable OurOFStreamVTable(const difftest::Context &ctx)
-{
-    VTable vt(ctx, cRZOFStream::kVTable);
-    vt.slots[0] = MemberAddress(&cRZOStream::QueryInterface);
-    vt.slots[3] = MemberAddress(&cRZOFStream::Flush);
-    vt.slots[4] = MemberAddress(&cRZOFStream::SetSint8);
-    vt.slots[5] = MemberAddress(&cRZOFStream::SetUint8);
-    vt.slots[6] = MemberAddress(&cRZOFStream::SetSint16);
-    vt.slots[7] = MemberAddress(&cRZOFStream::SetUint16);
-    vt.slots[8] = MemberAddress(&cRZOFStream::SetSint32);
-    vt.slots[9] = MemberAddress(&cRZOFStream::SetUint32);
-    vt.slots[10] = MemberAddress(&cRZOFStream::SetSint64);
-    vt.slots[11] = MemberAddress(&cRZOFStream::SetUint64);
-    vt.slots[12] = MemberAddress(&cRZOFStream::SetFloat32);
-    vt.slots[13] = MemberAddress(&cRZOFStream::SetFloat64);
-    vt.slots[14] = MemberAddress(&cRZOFStream::SetRZCharStr);
-    vt.slots[15] = MemberAddress(&cRZOFStream::SetGZStr);
-    vt.slots[16] = MemberAddress(&cRZOStream::SetGZSerializable);
-    vt.slots[17] = MemberAddress(&cRZOFStream::SetVoid);
-    vt.slots[18] = MemberAddress(&cRZOFStream::GetError);
-    vt.slots[kDeletingDestructorSlot] = MemberAddress(&cRZOFStream::DeletingDestructor);
-    return vt;
-}
-
-VTable OurIFStreamVTable(const difftest::Context &ctx)
-{
-    VTable vt(ctx, cRZIFStream::kVTable);
-    vt.slots[0] = MemberAddress(&cRZIStream::QueryInterface);
-    vt.slots[3] = MemberAddress(&cRZIFStream::Skip);
-    vt.slots[4] = MemberAddress(&cRZIFStream::GetSint8);
-    vt.slots[5] = MemberAddress(&cRZIFStream::GetSint8);
-    vt.slots[6] = MemberAddress(&cRZIFStream::GetSint16);
-    vt.slots[7] = MemberAddress(&cRZIFStream::GetUint16);
-    vt.slots[8] = MemberAddress(&cRZIFStream::GetSint32);
-    vt.slots[9] = MemberAddress(&cRZIFStream::GetUint32);
-    vt.slots[10] = MemberAddress(&cRZIFStream::GetSint64);
-    vt.slots[11] = MemberAddress(&cRZIFStream::GetUint64);
-    vt.slots[12] = MemberAddress(&cRZIFStream::GetFloat32);
-    vt.slots[13] = MemberAddress(&cRZIFStream::GetFloat64);
-    vt.slots[14] = MemberAddress(&cRZIFStream::GetRZCharStr);
-    vt.slots[15] = MemberAddress(&cRZIFStream::GetGZStr);
-    vt.slots[16] = MemberAddress(&cRZIStream::GetGZSerializable);
-    vt.slots[17] = MemberAddress(&cRZIFStream::GetVoid);
-    vt.slots[18] = MemberAddress(&cRZOFStream::GetError);
-    vt.slots[kDeletingDestructorSlot] = MemberAddress(&cRZIFStream::DeletingDestructor);
-    return vt;
-}
+// Our constructors and destructors under their C names (src/rz/RZFileStreams.h): entry points of the original's
+// signature.
+void *CodeOf(const uint8_t &code) { return const_cast<uint8_t *>(&code); }
 
 template <typename Fn> Fn SlotOf(const void *object, int slot)
 {
@@ -190,15 +140,13 @@ std::string Narrow(const std::wstring &w)
     return s;
 }
 
-std::vector<uint8_t> ReadFileBytes(const std::string &path)
+// The file's size as the file system has it now (what the stream's flushes have written so far), without opening it
+// for reading: an attributes query is far cheaper than an open and a read after every call of a script.
+uint32_t FileSizeOnDisk(const std::string &path)
 {
-    std::vector<uint8_t> out;
-    FILE *f = std::fopen(path.c_str(), "rb");
-    if (!f) return out;
-    int c;
-    while ((c = std::fgetc(f)) != EOF) out.push_back(static_cast<uint8_t>(c));
-    std::fclose(f);
-    return out;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    return data.nFileSizeLow;
 }
 
 void WriteFileBytes(const std::string &path, const std::vector<uint8_t> &bytes)
@@ -326,12 +274,13 @@ DIFF_TEST(RZTextOStream_Setters, 0x1b63f6)
 {
     ClassicLocaleKept keepLocale(ctx);
     VTable origVt(ctx, cRZTextOStream::kVTable);
-    VTable ourVt(ctx, cRZTextOStream::kVTable);
-    OurTextSetters(ourVt);
-    origVt.slots[14] = ourVt.slots[14] = reinterpret_cast<void *>(&RecordWrite);
+    VTable ourVt(cRZTextOStream::OwnVTable());
+    hookedtable::HookedTable hookedVt(cRZTextOStream::kVTable, kSlots);
+    origVt.slots[14] = ourVt.slots[14] = hookedVt.slots[14] = reinterpret_cast<void *>(&RecordWrite);
     std::mt19937 rng(7101);
     for (int i = 0; i < 6000; ++i) {
-        const SetterCall c = RandomSetter(rng, false);
+        SetterCall c = RandomSetter(rng, true);
+        if (c.slot == 3) c.slot = 18; // the text stream's Flush is pure (_purecall) on both sides; GetError instead
         std::vector<uint32_t> script;
         for (int k = 0; k < 120; ++k) script.push_back(rng() % 12 == 0 ? rng() & 0xffffff00u : (rng() & 0xffffff00u) | 1 + rng() % 255);
         Slot a, b;
@@ -341,8 +290,10 @@ DIFF_TEST(RZTextOStream_Setters, 0x1b63f6)
         a.SetWord(8, rng());
         a.SetWord(12, 0);
         b = a;
+        Slot h = a;
         a.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(origVt.slots)));
         b.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ourVt.slots)));
+        h.SetWord(0, hookedVt.Word());
         auto run = [&](Slot &s, std::vector<std::string> &writes) {
             gWrites.clear();
             gWriteResults = script;
@@ -351,21 +302,26 @@ DIFF_TEST(RZTextOStream_Setters, 0x1b63f6)
             writes = gWrites;
             return r;
         };
-        std::vector<std::string> wa, wb;
+        std::vector<std::string> wa, wb, wh;
         const uint32_t ra = run(a, wa);
         const uint32_t rb = run(b, wb);
-        ++ctx.cases;
-        if (ra != rb) ctx.Fail("case %d slot %d: result original 0x%x, ours 0x%x", i, c.slot, ra, rb);
-        if (wa != wb) {
-            ctx.Fail("case %d slot %d: writes differ (original %zu, ours %zu)", i, c.slot, wa.size(), wb.size());
-            for (size_t k = 0; k < wa.size() && k < wb.size(); ++k) {
-                if (wa[k] != wb[k]) {
-                    ctx.Fail("  write %zu: original \"%.60s\", ours \"%.60s\"", k, wa[k].c_str(), wb[k].c_str());
-                    break;
+        const uint32_t rh = run(h, wh);
+        auto compare = [&](const char *route, uint32_t r, const std::vector<std::string> &w, const Slot &s) {
+            ++ctx.cases;
+            if (ra != r) ctx.Fail("case %d slot %d (%s): result original 0x%x, ours 0x%x", i, c.slot, route, ra, r);
+            if (wa != w) {
+                ctx.Fail("case %d slot %d (%s): writes differ (original %zu, ours %zu)", i, c.slot, route, wa.size(), w.size());
+                for (size_t k = 0; k < wa.size() && k < w.size(); ++k) {
+                    if (wa[k] != w[k]) {
+                        ctx.Fail("  write %zu: original \"%.60s\", ours \"%.60s\"", k, wa[k].c_str(), w[k].c_str());
+                        break;
+                    }
                 }
             }
-        }
-        if (!SameObject(a, b, false)) ctx.Fail("case %d slot %d: object bytes differ", i, c.slot);
+            if (!SameObject(a, s, false)) ctx.Fail("case %d slot %d (%s): object bytes differ", i, c.slot, route);
+        };
+        compare("our table", rb, wb, b);
+        compare("hook rows", rh, wh, h);
         if (ctx.failures.size() >= 20) return;
     }
 }
@@ -378,45 +334,47 @@ DIFF_TEST(RZTextODSStream_Script, 0x1b61fe)
     ClassicLocaleKept keepLocale(ctx);
     impfx::Imports imp(ctx);
     IMPFX_ADD(imp, OutputDebugStringA, "s");
-    VTable ourVt(ctx, cRZTextODSStream::kVTable);
-    OurTextSetters(ourVt);
-    ourVt.slots[14] = MemberAddress(&cRZTextODSStream::SetRZCharStr);
-    ourVt.slots[kDeletingDestructorSlot] = MemberAddress(&cRZTextODSStream::DeletingDestructor);
     using Ctor = void *(__thiscall *)(void *);
     using Dtor = void(__thiscall *)(void *);
     using Deleting = void *(__thiscall *)(void *, uint32_t);
+    const hookedtable::HookedTable hookedVt(cRZTextODSStream::kVTable, kSlots);
+    enum Route { kOriginal, kOurs, kHookRows };
     for (uint32_t seed = 0; seed < 1500; ++seed) {
-        Slot objects[2];
-        auto side = [&](bool ours) {
+        Slot objects[3];
+        auto side = [&](Route route) {
             return drawfx::Side([&] { imp.BeginSide(); }, [&] {
                 std::mt19937 rng(seed);
-                Slot &s = objects[ours];
+                Slot &s = objects[route];
                 s.Fill(0xc3);
-                void *self = ours ? reinterpret_cast<Ctor>(MemberAddress(&cRZTextODSStream::Construct))(s.Object())
-                                  : ctx.Original<Ctor>(kODSConstruct)(s.Object());
+                const vtpair::Side tables = route == kOriginal ? vtpair::Side::Original : vtpair::Side::Ours;
+                void *self = route == kOriginal ? ctx.Original<Ctor>(kODSConstruct)(s.Object())
+                                                : reinterpret_cast<Ctor>(CodeOf(cRZTextODSStream_Constructor))(s.Object());
                 drawfx::Note("this", self == s.Object());
-                drawfx::Note("vtable", s.Word(0) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cRZTextODSStream::kVTable))));
-                if (ours) s.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ourVt.slots)));
+                drawfx::Note("vtable", vtpair::IsTableOf(s.Word(0), tables, cRZTextODSStream::kVTable));
+                if (route == kHookRows) s.SetWord(0, hookedVt.Word()); // the game's table, through the hook rows
                 const int calls = int(rng() % 6);
-                for (int k = 0; k < calls; ++k) drawfx::Note("result", CallSetter(s.Object(), RandomSetter(rng, false)));
+                for (int k = 0; k < calls; ++k) drawfx::Note("result", CallSetter(s.Object(), RandomSetter(rng, true)));
                 const uint32_t end = rng() % 3;
                 if (end == 0) {
-                    (ours ? reinterpret_cast<Dtor>(MemberAddress(&cRZTextODSStream::Destruct)) : ctx.Original<Dtor>(kODSDestruct))(s.Object());
+                    (route == kOriginal ? ctx.Original<Dtor>(kODSDestruct) : reinterpret_cast<Dtor>(CodeOf(cRZTextODSStream_Destructor)))(s.Object());
                 } else if (end == 1) {
                     drawfx::Note("deleting", SlotOf<Deleting>(s.Object(), kDeletingDestructorSlot)(s.Object(), rng() & ~1u) == s.Object());
                 } else {
-                    // A heap copy, deleted with flags & 1.
-                    void *heap = ::operator new(0x10);
-                    std::memcpy(heap, s.Object(), 0x10);
-                    drawfx::Note("deleting heap", SlotOf<Deleting>(heap, kDeletingDestructorSlot)(heap, rng() | 1) == heap);
+                    // A heap copy, deleted with any flags: freed when bit 0 is set.
+                    bool freed;
+                    const bool same = hookedtable::DeleteHeapCopy(s.Object(), 0x10, kDeletingDestructorSlot, rng(), freed);
+                    drawfx::Note("deleting heap", same);
+                    drawfx::Note("freed", freed);
                 }
-                drawfx::Note("vtable after", s.Word(0) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cRZOStream::kVTable))));
+                if (end != 2) drawfx::Note("vtable after", vtpair::IsTableOf(s.Word(0), tables, cRZOStream::kVTable));
             });
         };
-        auto a = side(false);
-        auto b = side(true);
+        auto a = side(kOriginal);
+        auto b = side(kOurs);
+        auto h = side(kHookRows);
         if (!drawfx::Same(ctx, a.first, b.first, "ods", seed, a.second.empty() ? b.second : a.second)) return;
-        if (!SameObject(objects[0], objects[1], false)) {
+        if (!drawfx::Same(ctx, a.first, h.first, "ods hook rows", seed, a.second.empty() ? h.second : a.second)) return;
+        if (!SameObject(objects[kOriginal], objects[kOurs], false) || !SameObject(objects[kOriginal], objects[kHookRows], false)) {
             ctx.Fail("ods seed %u: object bytes differ", seed);
             return;
         }
@@ -435,8 +393,7 @@ DIFF_TEST(RZTextOStream_Destruct, 0x1b5319)
     void *owner = ownerVt;
     using Dtor = void(__thiscall *)(void *);
     using Deleting = void *(__thiscall *)(void *, uint32_t);
-    VTable ourVt(ctx, cRZTextOStream::kVTable);
-    OurTextSetters(ourVt);
+    const hookedtable::HookedTable hookedVt(cRZTextOStream::kVTable, kSlots);
     std::mt19937 rng(7103);
     for (int i = 0; i < 2000; ++i) {
         Slot a;
@@ -444,21 +401,32 @@ DIFF_TEST(RZTextOStream_Destruct, 0x1b5319)
         a.SetWord(4, rng());
         a.SetWord(8, rng());
         a.SetWord(12, rng() % 2 ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&owner)) : 0);
-        Slot b = a;
-        const bool deleting = rng() % 2;
+        Slot b = a, h = a;
+        // 0: the destructor; 1: the deleting destructor in place (flags without bit 0); 2: on a heap copy, any flags.
+        const uint32_t end = rng() % 3;
+        const uint32_t flags = end == 1 ? rng() & ~1u : rng();
         a.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cRZTextOStream::kVTable))));
-        b.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ourVt.slots)));
-        releases = 0;
-        uint32_t ra = 0, rb = 0;
-        if (deleting) ra = SlotOf<Deleting>(a.Object(), kDeletingDestructorSlot)(a.Object(), rng() & ~1u) == a.Object();
-        else ctx.Original<Dtor>(kTextDestruct)(a.Object());
-        const uint32_t releasesA = releases;
-        releases = 0;
-        if (deleting) rb = SlotOf<Deleting>(b.Object(), kDeletingDestructorSlot)(b.Object(), rng() & ~1u) == b.Object();
-        else reinterpret_cast<Dtor>(MemberAddress(&cRZTextOStream::Destruct))(b.Object());
-        ++ctx.cases;
-        if (ra != rb || releasesA != releases) ctx.Fail("case %d: results or owner releases differ", i);
-        if (std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) != 0) ctx.Fail("case %d: object bytes differ", i);
+        b.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cRZTextOStream::OwnVTable())));
+        h.SetWord(0, hookedVt.Word()); // the game's table, through the hook rows
+        struct Outcome { uint32_t result = 0, releases = 0; bool freed = false; };
+        auto run = [&](Slot &s, Dtor dtor) {
+            Outcome o;
+            releases = 0;
+            if (end == 0) dtor(s.Object());
+            else if (end == 1) o.result = SlotOf<Deleting>(s.Object(), kDeletingDestructorSlot)(s.Object(), flags) == s.Object();
+            else o.result = hookedtable::DeleteHeapCopy(s.Object(), 0x10, kDeletingDestructorSlot, flags, o.freed);
+            o.releases = releases;
+            return o;
+        };
+        const Outcome oa = run(a, ctx.Original<Dtor>(kTextDestruct));
+        const Outcome ob = run(b, reinterpret_cast<Dtor>(CodeOf(cRZTextOStream_Destructor)));
+        const Outcome oh = run(h, reinterpret_cast<Dtor>(CodeOf(cRZTextOStream_Destructor)));
+        for (const auto &[route, o, s] : {std::tuple{"our table", ob, &b}, std::tuple{"hook rows", oh, &h}}) {
+            ++ctx.cases;
+            if (oa.result != o.result || oa.releases != o.releases || oa.freed != o.freed)
+                ctx.Fail("case %d end %u flags 0x%x (%s): results, owner releases or the free differ", i, end, flags, route);
+            if (end != 2 && !vtpair::SameBytes(a.bytes, s->bytes, sizeof(a.bytes))) ctx.Fail("case %d (%s): object bytes differ", i, route);
+        }
         if (ctx.failures.size() >= 20) return;
     }
 }
@@ -490,7 +458,7 @@ OFCase RandomOFCase(std::mt19937 &rng)
     for (uint32_t i = 0; i < n; ++i) c.prefix.push_back(static_cast<uint8_t>('a' + rng() % 26));
     const int calls = int(rng() % 25);
     for (int k = 0; k < calls; ++k) c.calls.push_back(RandomSetter(rng, true));
-    c.endFlags = rng() & ~1u;
+    c.endFlags = rng();
     return c;
 }
 
@@ -500,40 +468,51 @@ struct OFResult {
     Slot object;
 };
 
-OFResult RunOF(difftest::Context &ctx, const OFCase &c, bool ours, const VTable &ourVt, const std::string &path)
+enum class OFRoute { kOriginal, kOurs, kHookRows };
+
+OFResult RunOF(difftest::Context &ctx, const OFCase &c, OFRoute route, const std::string &path, KeptFile &written)
 {
+    const bool ours = route != OFRoute::kOriginal;
     OFResult r;
     WriteFileBytes(path, c.prefix);
     Slot &s = r.object;
     s.Fill(0x3c);
     void *self;
     if (c.chars) {
-        OFCtor ctor = ours ? reinterpret_cast<OFCtor>(MemberAddress(static_cast<cRZOFStreamFromChars>(&cRZOFStream::Construct)))
+        OFCtor ctor = ours ? reinterpret_cast<OFCtor>(CodeOf(cRZOFStream_ConstructorFromChars))
                            : ctx.Original<OFCtor>(kOFStreamConstructChars);
         self = ctor(s.Object(), path.c_str(), c.binary, c.order, c.autoFlush, c.append);
     } else {
         GameString name(path.c_str());
-        OFCtor ctor = ours ? reinterpret_cast<OFCtor>(MemberAddress(static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct)))
+        OFCtor ctor = ours ? reinterpret_cast<OFCtor>(CodeOf(cRZOFStream_ConstructorFromString))
                            : ctx.Original<OFCtor>(kOFStreamConstruct);
         self = ctor(s.Object(), name.Interface(), c.binary, c.order, c.autoFlush, c.append);
     }
     r.results.push_back(self == s.Object());
-    r.results.push_back(s.Word(0) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cRZOFStream::kVTable))));
+    r.results.push_back(vtpair::IsTableOf(s.Word(0), ours ? vtpair::Side::Ours : vtpair::Side::Original, cRZOFStream::kVTable));
     r.results.push_back(s.Word(0x10) != 0);
-    if (ours) s.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ourVt.slots)));
+    static const hookedtable::HookedTable hookedVt(cRZOFStream::kVTable, kSlots);
+    if (route == OFRoute::kHookRows) s.SetWord(0, hookedVt.Word()); // the game's table, through the hook rows
     for (const SetterCall &call : c.calls) {
         r.results.push_back(CallSetter(s.Object(), call));
-        r.results.push_back(static_cast<uint32_t>(ReadFileBytes(path).size())); // what reached the disk so far
+        r.results.push_back(FileSizeOnDisk(path)); // what reached the disk so far
     }
     using Deleting = void *(__thiscall *)(void *, uint32_t);
     using Dtor = void(__thiscall *)(void *);
     if (c.endFlags & 2) {
-        (ours ? reinterpret_cast<Dtor>(MemberAddress(&cRZOFStream::Destruct)) : ctx.Original<Dtor>(kOFStreamDestruct))(s.Object());
+        (ours ? reinterpret_cast<Dtor>(CodeOf(cRZOFStream_Destructor)) : ctx.Original<Dtor>(kOFStreamDestruct))(s.Object());
+    } else if (c.endFlags & 1) {
+        // On a heap copy: the deleting destructor frees it.
+        bool freed;
+        r.results.push_back(hookedtable::DeleteHeapCopy(s.Object(), sizeof(cRZOFStream), kDeletingDestructorSlot, c.endFlags, freed));
+        r.results.push_back(freed);
+        r.file = written.Bytes<uint8_t>();
+        return r;
     } else {
         r.results.push_back(SlotOf<Deleting>(s.Object(), kDeletingDestructorSlot)(s.Object(), c.endFlags) == s.Object());
     }
-    r.results.push_back(s.Word(0) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(cRZOStream::kVTable))));
-    r.file = ReadFileBytes(path);
+    r.results.push_back(vtpair::IsTableOf(s.Word(0), ours ? vtpair::Side::Ours : vtpair::Side::Original, cRZOStream::kVTable));
+    r.file = written.Bytes<uint8_t>();
     return r;
 }
 
@@ -545,33 +524,40 @@ OFResult RunOF(difftest::Context &ctx, const OFCase &c, bool ours, const VTable 
 // 0x1b5fdb, 0x1b6069, 0x1b6109), SetRZCharStr 0x1b616d, SetVoid 0x1b661f, Flush 0x1b5939, GetError 0x1b5941, and the
 // text setters (0x1b63f6, 0x1b65c3, 0x1b624d, 0x1b648d, 0x1b62dd, 0x1b64f0, 0x1b6383, 0x1b655f, 0x1b600b, 0x1b609a,
 // 0x1b6153) and cRZOStream's binary ones behind them; then the destructor 0x1b52d8 (and through it the text stream's
-// 0x1b5319) directly or through the deleting destructor 0x1b57eb (flags 0). Each side writes its own sandbox file
+// 0x1b5319) directly or through the deleting destructor 0x1b57eb (in place, or on a heap copy with bit 0 set). Each
+// side (original, ours, the hook rows) writes its own sandbox file
 // (with the same prefix, for append); the file's size on disk after each call (what the auto-flush wrote) and its
 // bytes at the end must match.
 DIFF_TEST(RZOFStream_Script, 0x1b4dd2)
 {
     ClassicLocaleKept keepLocale(ctx);
     PrepareOriginalStdio(ctx);
-    const VTable ourVt = OurOFStreamVTable(ctx);
     const std::string pathA = Narrow(difftest::SandboxPath(L"ofstream_orig.txt"));
     const std::string pathB = Narrow(difftest::SandboxPath(L"ofstream_ours.txt"));
+    const std::string pathH = Narrow(difftest::SandboxPath(L"ofstream_hooks.txt"));
+    KeptFile fileA(difftest::SandboxPath(L"ofstream_orig.txt")), fileB(difftest::SandboxPath(L"ofstream_ours.txt")),
+        fileH(difftest::SandboxPath(L"ofstream_hooks.txt"));
     std::mt19937 rng(7104);
     for (int i = 0; i < 1500; ++i) {
         const OFCase c = RandomOFCase(rng);
         ctx.Mark("ofstream original");
-        const OFResult a = RunOF(ctx, c, false, ourVt, pathA);
+        const OFResult a = RunOF(ctx, c, OFRoute::kOriginal, pathA, fileA);
         ctx.Mark("ofstream ours");
-        const OFResult b = RunOF(ctx, c, true, ourVt, pathB);
-        ++ctx.cases;
-        if (a.results != b.results) {
-            size_t k = 0;
-            while (k < a.results.size() && k < b.results.size() && a.results[k] == b.results[k]) ++k;
-            ctx.Fail("case %d (binary 0x%x append 0x%x): result %zu differs (original %zu results, ours %zu)", i, c.binary,
-                     c.append, k, a.results.size(), b.results.size());
+        const OFResult b = RunOF(ctx, c, OFRoute::kOurs, pathB, fileB);
+        ctx.Mark("ofstream hook rows");
+        const OFResult h = RunOF(ctx, c, OFRoute::kHookRows, pathH, fileH);
+        for (const auto &[route, o] : {std::pair<const char *, const OFResult *>{"our table", &b}, {"hook rows", &h}}) {
+            ++ctx.cases;
+            if (a.results != o->results) {
+                size_t k = 0;
+                while (k < a.results.size() && k < o->results.size() && a.results[k] == o->results[k]) ++k;
+                ctx.Fail("case %d (binary 0x%x append 0x%x, %s): result %zu differs (original %zu results, ours %zu)", i,
+                         c.binary, c.append, route, k, a.results.size(), o->results.size());
+            }
+            if (a.file != o->file) ctx.Fail("case %d (binary 0x%x append 0x%x, %s): files differ (%zu / %zu bytes)", i,
+                                            c.binary, c.append, route, a.file.size(), o->file.size());
+            if (!SameObject(a.object, o->object, true)) ctx.Fail("case %d (%s): object bytes differ", i, route);
         }
-        if (a.file != b.file) ctx.Fail("case %d (binary 0x%x append 0x%x): files differ (%zu / %zu bytes)", i, c.binary,
-                                       c.append, a.file.size(), b.file.size());
-        if (!SameObject(a.object, b.object, true)) ctx.Fail("case %d: object bytes differ", i);
         if (ctx.failures.size() >= 20) return;
     }
 }
@@ -592,7 +578,7 @@ DIFF_TEST(RZFileStreams_ConvertPath, 0x1b5fa4)
         auto *sb = reinterpret_cast<cRZString *>(b);
         ++ctx.cases;
         if ((ra == a) != (rb == b)) ctx.Fail("case %d: return differs", i);
-        if (sa->mString != sb->mString || sa->mVTable != sb->mVTable || sa->mRefCount != sb->mRefCount) {
+        if (sa->mString != sb->mString || !vtpair::Same(sa->mVTable, sb->mVTable) || sa->mRefCount != sb->mRefCount) {
             ctx.Fail("case %d: strings differ", i);
         }
         sa->Destruct();
@@ -749,7 +735,6 @@ DIFF_TEST(RZIFStream_Script, 0x1b4cdc)
 {
     ClassicLocaleKept keepLocale(ctx);
     PrepareOriginalStdio(ctx);
-    const VTable ourVt = OurIFStreamVTable(ctx);
     const std::string path = Narrow(difftest::SandboxPath(L"ifstream_input.txt"));
     std::mt19937 rng(7106);
     for (int i = 0; i < 2500; ++i) {
@@ -773,18 +758,18 @@ DIFF_TEST(RZIFStream_Script, 0x1b4cdc)
         b.Fill(0x4b);
         GameString name(path.c_str());
         void *ra = ctx.Original<IFCtor>(kIFStreamConstruct)(a.Object(), name.Interface(), binary, order);
-        void *rb = reinterpret_cast<IFCtor>(MemberAddress(&cRZIFStream::Construct))(b.Object(), name.Interface(), binary, order);
+        void *rb = reinterpret_cast<IFCtor>(CodeOf(cRZIFStream_Constructor))(b.Object(), name.Interface(), binary, order);
         ++ctx.cases;
         if ((ra == a.Object()) != (rb == b.Object())) ctx.Fail("case %d: constructor results differ", i);
-        if (a.Word(0) != b.Word(0)) ctx.Fail("case %d: constructor vtables differ", i);
+        if (a.Word(0) != vtpair::ToGame(b.Word(0))) ctx.Fail("case %d: constructor vtables differ", i);
         if (!SameObject(a, b, true)) ctx.Fail("case %d: constructed objects differ", i);
-        b.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ourVt.slots)));
-        auto *ours = static_cast<cRZIFStream *>(b.Object());
+        // Ours keeps the table its constructor stored (our compiler's); the std::ifstream is the word at +0x10.
         for (size_t k = 0; k < script.size(); ++k) {
             const IFCall &c = script[k];
-            const bool good = ours->mStream->rdstate() == 0;
-            const int next = good ? ours->mStream->rdbuf()->sgetc() : EOF;
-            const long long pos = good ? static_cast<long long>(ours->mStream->tellg()) : -1;
+            auto *const stream = reinterpret_cast<std::ifstream *>(uintptr_t(b.Word(0x10)));
+            const bool good = stream->rdstate() == 0;
+            const int next = good ? stream->rdbuf()->sgetc() : EOF;
+            const long long pos = good ? static_cast<long long>(stream->tellg()) : -1;
             if (!Safe(c, (binary & 0xff) != 0, good, next, file, pos)) continue;
             GameString ta(""), tb("");
             std::vector<uint8_t> oa, ob;
@@ -812,7 +797,7 @@ DIFF_TEST(RZIFStream_Script, 0x1b4cdc)
         uint32_t da = 0, db = 0;
         if (endFlags & 2) {
             ctx.Original<Dtor>(kIFStreamDestruct)(a.Object());
-            reinterpret_cast<Dtor>(MemberAddress(&cRZIFStream::Destruct))(b.Object());
+            reinterpret_cast<Dtor>(CodeOf(cRZIFStream_Destructor))(b.Object());
         } else {
             da = SlotOf<Deleting>(a.Object(), kDeletingDestructorSlot)(a.Object(), endFlags) == a.Object();
             db = SlotOf<Deleting>(b.Object(), kDeletingDestructorSlot)(b.Object(), endFlags) == b.Object();

@@ -5,8 +5,9 @@
 #include "game/original.h"
 #include "gz/cDeviceDX.h"
 #include "gz/cDeviceStateDX.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZCOM.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/DetailObject.h"
 #include "sg/SGUtilities.h" // ProjectBox
 #include "sg/cDisplayList.h"
@@ -36,11 +37,11 @@ constexpr uint32_t kStrategyIid = 0x0bf077fd; // nGZSceneGraph::cIDisplayListRen
 constexpr uint32_t kStateClass = 0x6d548978, kUnknownIid = 1;
 
 // The texture pass: the screen reflection's pass type (its stencil is cleared to 1), the device's clear flags (all
-// sixteen bits), the depth it clears to and the clear colour (a game global only this reads).
+// sixteen bits), the depth it clears to and the clear colour.
 constexpr uint32_t kTypeScreenOwn = 3;
 constexpr uint32_t kClearAll = 0xffff;
 constexpr float kClearDepth = 1.0f;
-constexpr uint32_t kClearColorCell = 0x100933c;
+constexpr float kClearColor[4] = {1.0f, 0.0f, 0.0f, 0.0f}; // the game global 0x100933c, only read here
 constexpr uint8_t kViewportId = 1, kDepthRangeId = 2;
 
 // Sort keys DrawItems passes over: an item without one, and on the screen reflection's pass the two the reflection
@@ -49,27 +50,10 @@ constexpr int32_t kNoSortKey = -1;
 constexpr int32_t kReflectionKey = 9998;
 
 // An item's material variant (the material manager's GetVariant): slot 11 draws the item in the pass.
-class cIDrawItemVariant : public cIGZUnknown {
+class cIDrawItemVariant : public padslots::PadAfter<cIGZUnknown, 8> { // slots 3-10 are not called here
 public:
-    virtual void Slot3() = 0;
-    virtual void Slot4() = 0;
-    virtual void Slot5() = 0;
-    virtual void Slot6() = 0;
-    virtual void Slot7() = 0;
-    virtual void Slot8() = 0;
-    virtual void Slot9() = 0;
-    virtual void Slot10() = 0;
     virtual void Draw(Pass *pass, DrawItem *item) = 0; // 11
 };
-
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
 
 // The frame state, counted while held.
 struct HeldFrameState {
@@ -79,7 +63,7 @@ struct HeldFrameState {
     HeldFrameState &operator=(const HeldFrameState &) = delete;
     ~HeldFrameState()
     {
-        if (mState) mState->Unknown()->Release();
+        if (mState) mState->Release();
     }
 };
 constexpr const char kMaterialName[] = "CensorMaterial";
@@ -264,13 +248,13 @@ void cDisplayListCensorRenderStrategy::BeginPass(nGZSceneGraph::Pass *pass)
 
 void GetViewerFrameState(nGZSceneGraph::cIViewerRefNodeBase *viewer, DynamicStrategyState **out)
 {
-    cIGZUnknown *made = viewer->Slot116(); // receiver: cIViewerRefNodeBase (0xa68fa0 / 0xa6c380, ret 0)
+    cIGZUnknown *made = viewer->GetStrategyState(); // receiver: cIViewerRefNodeBase (0xa68fa0 / 0xa6c380, ret 0)
     if (made) {
         made->AddRef(); // receiver: cIGZUnknown (the frame state class)
     } else {
-        cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+        cIGZCOM *const com = GZCOM();
         com->GetClassObject(kStateClass, kUnknownIid, reinterpret_cast<void **>(&made)); // receiver: cIGZCOM (the director)
-        viewer->Slot99(made); // receiver: cIViewerRefNodeBase (0xa69530 / 0xa6c9d0, ret 4)
+        viewer->SetStrategyState(made); // receiver: cIViewerRefNodeBase (0xa69530 / 0xa6c9d0, ret 4)
     }
     *out = reinterpret_cast<DynamicStrategyState *>(made);
     // ORIGINAL-BUG: not checked; a state the director could not make is a null call here.
@@ -296,7 +280,7 @@ int32_t cDisplayListCensorRenderStrategy::CollectDirtyRects(Pass *pass, std::vec
     const int32_t boxes = CopyBoxRects(out);
     HeldFrameState held;
     GetViewerFrameState(pass->mViewer, &held.mState);
-    const std::vector<DynamicWords16> &kept = held.mState->mRects54;
+    const std::vector<DynamicWords16> &kept = held.mState->mFrameRects;
     const int32_t count = static_cast<int32_t>(kept.size());
     for (int32_t i = 0; i < count; ++i) out->push_back(kept[i]);
     return boxes + count;
@@ -327,7 +311,7 @@ void cDisplayListCensorRenderStrategy::RenderTexture(Pass *pass, const std::vect
     }
     HeldFrameState held;
     GetViewerFrameState(pass->mViewer, &held.mState);
-    CopyBoxRects(&held.mState->mRects54);
+    CopyBoxRects(&held.mState->mFrameRects);
 }
 
 // 0x378400. The texture applied (forced), the pass's projection, viewport and depth range set (the viewport's MinZ and
@@ -340,17 +324,17 @@ void cDisplayListCensorRenderStrategy::SetUpTexture(Pass *pass)
     nGZGraphic4::cIDeviceState *const state = pass->mDeviceState;
     state->SetProjection(reinterpret_cast<const D3DMATRIX *>(pass->mMatrices[0])); // receiver: nGZGraphic4::cDeviceStateDX
     nGZGraphic4::cViewportState viewport =
-        Command<nGZGraphic4::cViewportState>(kViewportId, nGZGraphic4::cViewportState::VTable());
+        nGZGraphic4::cStateHeader::Make<nGZGraphic4::cViewportState>(kViewportId);
     std::memcpy(&viewport.mX, pass->mViewportMin, sizeof(pass->mViewportMin));
     std::memcpy(&viewport.mWidth, pass->mViewportMax, sizeof(pass->mViewportMax));
-    state->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&viewport))); // receiver: nGZGraphic4::cDeviceStateDX
+    state->ApplyStateCommand(&viewport); // receiver: nGZGraphic4::cDeviceStateDX
     nGZGraphic4::cDepthRangeState depth =
-        Command<nGZGraphic4::cDepthRangeState>(kDepthRangeId, nGZGraphic4::cDepthRangeState::VTable());
+        nGZGraphic4::cStateHeader::Make<nGZGraphic4::cDepthRangeState>(kDepthRangeId);
     depth.mMin = pass->mDepthRange[0];
     depth.mMax = pass->mDepthRange[1];
-    state->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&depth))); // receiver: nGZGraphic4::cDeviceStateDX
+    state->ApplyStateCommand(&depth); // receiver: nGZGraphic4::cDeviceStateDX
     // receiver: nGZGraphic4::cDeviceDX
-    pass->mDevice->Clear(kClearAll, GameAddress<const float>(kClearColorCell), kClearDepth,
+    pass->mDevice->Clear(kClearAll, kClearColor, kClearDepth,
                          pass->mRenderType == kTypeScreenOwn ? 1u : 0u);
 }
 
@@ -368,7 +352,7 @@ void cDisplayListCensorRenderStrategy::DrawItems(Pass *pass, const std::vector<D
         const int32_t key = item->mSortKey;
         if (key == kNoSortKey) continue;
         if (type == kTypeScreenOwn && (key == -kReflectionKey || key == kReflectionKey)) continue;
-        if (record->mFlag1d) DrawOne(pass, item);
+        if (record->mMarked) DrawOne(pass, item);
     }
 }
 

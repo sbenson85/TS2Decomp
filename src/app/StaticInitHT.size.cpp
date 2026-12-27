@@ -3,8 +3,8 @@
 #include "app/ReporterDump.h"
 #include "app/StaticInitHT.h"
 #include "game/game.h"
+#include "game/import_slots.h"
 #include "game/original.h"
-#include "game/vtable.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZThread.h"
 #include "rz/nGZLog.h"
@@ -16,12 +16,8 @@ namespace staticinit {
 
 namespace {
 
-constexpr int kThreadSlotResume = 5, kThreadSlotIsRunning = 11, kThreadSlotDelete = 13;
 constexpr uint32_t kWorkerCount = 3;
-constexpr uint32_t kIatFreeLibrary = 0xd9a120, kIatCloseHandle = 0xd9a17c;
-
-// The image's import slots (as the original calls them).
-template <typename Fn> Fn Import(uint32_t iatRva) { return *GameAddress<Fn>(iatRva); }
+constexpr IatSlot kIatFreeLibrary = &ts2_rva_d9a120, kIatCloseHandle = &ts2_rva_d9a17c;
 
 } // namespace
 
@@ -44,10 +40,10 @@ uint32_t __cdecl WorkerThreads::Shutdown(int32_t seconds)
             ++found;
             if (suspended[i]) {
                 suspended[i] = 0;
-                VirtualCall<uint32_t(__thiscall *)(void *), kThreadSlotResume>(threads[i]);
+                static_cast<cRZThread *>(threads[i])->Resume();
             }
-            if (VirtualCall<uint32_t(__thiscall *)(void *), kThreadSlotIsRunning>(threads[i])) continue;
-            if (threads[i]) VirtualCall<void *(__thiscall *)(void *, uint32_t), kThreadSlotDelete>(threads[i], 1u);
+            if (static_cast<cRZThread *>(threads[i])->IsRunning()) continue;
+            delete static_cast<cRZThread *>(threads[i]);
             ++deleted;
             threads[i] = nullptr;
         }
@@ -74,9 +70,9 @@ uint8_t DbgHelpTable::Unload()
     flags[1] = 0;
     if (symCleanup) reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(symCleanup)(process);
     for (void *module : {dbghelp, ntdll, kernel32, tlhelp32, psapi}) {
-        if (module) staticinit::Import<BOOL(WINAPI *)(void *)>(staticinit::kIatFreeLibrary)(module);
+        if (module) ImportSlot<BOOL(WINAPI *)(void *), staticinit::kIatFreeLibrary>()(module);
     }
-    staticinit::Import<BOOL(WINAPI *)(void *)>(staticinit::kIatCloseHandle)(process);
+    ImportSlot<BOOL(WINAPI *)(void *), staticinit::kIatCloseHandle>()(process);
     process = nullptr;
     return 1;
 }

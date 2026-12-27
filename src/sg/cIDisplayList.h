@@ -80,11 +80,11 @@ public:
     // 28 0xa9e700 (ret 0x20): a draw item for each subset of `geometry` (its slot 4 GeometryInfo, slot 5 per subset)
     // whose material (materials[i], -1 for none) has a variant the geometry supports and whose layer state (the current
     // node's, or layerStates[i]) the pass shows; `flags` pick frustum culling (0x80), the bone frames from `bonePoses`
-    // (0x10), the blend count (0x20), the light state (1 none, 2 its own lights, else the item at +0xe4's), the depth
+    // (0x10), the blend count (0x20, only with `*blendWeights` set; each item keeps that pointer), the light state (1 none, 2 its own lights, else the item at +0xe4's), the depth
     // (0x40 the centre's, else the nearest corner's) and sub key bits (2, 0x100). Items with odd sort keys are sorted
     // and get depths in their order.
     virtual void AddGeometrySubsets(cIGeometryRender *geometry, uint32_t flags, const int32_t *materials,
-                                    const uint32_t *const *subsetWords, const uint32_t *word24,
+                                    const uint32_t *const *subsetWords, const float *const *blendWeights,
                                     const uint32_t (*layerStates)[2], const nGZCompGeom::RigidTransform3 *bonePoses,
                                     uint32_t userDataBase) = 0;
     // 29 0xa9f460: a draw item for `geometry` with the material manager's `material` in `pass` (built by 0xaeae00),

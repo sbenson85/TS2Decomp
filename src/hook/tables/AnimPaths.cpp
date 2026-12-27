@@ -1,0 +1,220 @@
+#include "hook/hooks.h"
+#include "sg/cLocoCycle.h"
+#include "sg/cLocoSet.h"
+#include "sg/cPath.h"
+#include "sg/cPathData.h"
+#include "sg/cPathStrategyCubic.h"
+#include "sg/cPathStrategyInPlace.h"
+#include "sg/cPathStrategyLinear.h"
+#include "sg/cWayPoint.h"
+
+namespace {
+
+using namespace nGZSceneDBAnim;
+
+// AnimPaths (lane 261119c, row AN-4a): cWayPoint and the cPathData family. The face bodies are hooked behind their
+// vtordisp thunks (the thunks stay the image's).
+const HookSpec kHooks[] = {
+    // cWayPoint (real C++ inheritance since lane 261123k): the constructor our compiler's (by its C name), the rest
+    // through cWayPointAdapters (`this` from the image's static place).
+    {"cWayPoint_Construct", 0x9f2c60, 32, 0xa039d232, const_cast<uint8_t *>(&AN_cWayPoint_Constructor)},
+    {"cWayPoint_Destruct", 0x9f2d30, 32, 0x84a8ec55, reinterpret_cast<void *>(&cWayPointAdapters::Destruct)},
+    {"cWayPoint_DeletingDestructor", 0x9f2e40, 32, 0x7d711b1e,
+     reinterpret_cast<void *>(&cWayPointAdapters::DeletingDestructor)},
+    {"cWayPoint_PoolAlloc", 0x9f2da0, 32, 0xeea707ab, reinterpret_cast<void *>(&cWayPoint::PoolAlloc)},
+    {"cWayPoint_PoolFree", 0x9f2e20, 22, 0x799feaf5, reinterpret_cast<void *>(&cWayPoint::PoolFree)},
+    {"cWayPoint_Create", 0x9f2f60, 32, 0xed189af5, reinterpret_cast<void *>(&cWayPoint::Create)},
+    {"cWayPoint_ClassId", 0x9f2fa0, 6, 0x12ab38ea, reinterpret_cast<void *>(&cWayPoint::ClassId)},
+    {"cWayPoint_QueryInterface", 0x9f3090, 32, 0x8659c06b, reinterpret_cast<void *>(&cWayPointAdapters::QueryInterface)},
+    {"cWayPoint_SetPosition", 0x9f3200, 22, 0x97bda534, reinterpret_cast<void *>(&cWayPointAdapters::SetPosition)},
+    {"cWayPoint_GetPosition", 0x9f3070, 22, 0xa10dfab8, reinterpret_cast<void *>(&cWayPointAdapters::GetPosition)},
+    {"cWayPoint_AddItem", 0x9f2e80, 32, 0x037d44ef, reinterpret_cast<void *>(&cWayPointAdapters::AddItem)},
+    {"cWayPoint_RemoveItem", 0x9f30f0, 32, 0x8a9b379b, reinterpret_cast<void *>(&cWayPointAdapters::RemoveItem)},
+    {"cWayPoint_FindItem", 0x9f3030, 32, 0x18f2b0b7, reinterpret_cast<void *>(&cWayPointAdapters::FindItem)},
+    {"cWayPoint_ItemBefore", 0x9f2fc0, 32, 0x5e960ba3, reinterpret_cast<void *>(&cWayPointAdapters::ItemBefore)},
+
+    // The cPathData family (real C++ inheritance since lane 261123a): the constructors our compiler's (by their C
+    // names), the rest through cPathDataAdapters (`this` from the image's static place).
+    {"cPathData_Construct", 0xa28590, 32, 0x093b966c, const_cast<uint8_t *>(&AN_cPathData_Constructor)},
+    {"cPathData_Destruct", 0xa28640, 32, 0x9e6bfba4, reinterpret_cast<void *>(&cPathDataAdapters::Destruct)},
+    {"cPathData_DeletingDestructor", 0xa286d0, 32, 0xaafe608a,
+     reinterpret_cast<void *>(&cPathDataAdapters::DeletingDestructor)},
+    {"cPathData_QueryInterface", 0xa28860, 32, 0xfb7edb75, reinterpret_cast<void *>(&cPathDataAdapters::QueryInterface)},
+    {"cPathData_Clear", 0xa288c0, 12, 0x129cd29f, reinterpret_cast<void *>(&cPathDataAdapters::Clear)},
+    {"cPathData_Append", 0xa28810, 32, 0xe9a62f8c, reinterpret_cast<void *>(&cPathDataAdapters::Append)},
+    {"cPathData_LastX", 0xa288d0, 24, 0xa0360710, reinterpret_cast<void *>(&cPathDataAdapters::LastX)},
+    {"cPathData_XAtY", 0xa286f0, 32, 0x19490214, reinterpret_cast<void *>(&cPathDataAdapters::XAtY)},
+    {"cPathData_YAtX", 0xa28780, 32, 0x19490214, reinterpret_cast<void *>(&cPathDataAdapters::YAtX)},
+
+    {"cPathDataLinear_Construct", 0x9f6460, 32, 0x8b419bd5, const_cast<uint8_t *>(&AN_cPathDataLinear_Constructor)},
+    {"cPathDataLinear_Destruct", 0x9f6510, 32, 0x5ddc5aa4, reinterpret_cast<void *>(&cPathDataAdapters::LinearDestruct)},
+    {"cPathDataLinear_DeletingDestructor", 0x9f6560, 32, 0x03213a29,
+     reinterpret_cast<void *>(&cPathDataAdapters::LinearDeletingDestructor)},
+    {"cPathDataLinear_Create", 0x9f6590, 32, 0x56cee25c, reinterpret_cast<void *>(&cPathDataLinear::Create)},
+    {"cPathDataLinear_ClassId", 0x9f6600, 6, 0x79bba371, reinterpret_cast<void *>(&cPathDataLinear::ClassId)},
+    {"cPathDataLinear_QueryInterface", 0x9f6620, 32, 0xa343407d,
+     reinterpret_cast<void *>(&cPathDataAdapters::LinearQueryInterface)},
+
+    {"cPathDataCubic_Construct", 0x9f6690, 32, 0x7b7a0ebf, const_cast<uint8_t *>(&AN_cPathDataCubic_Constructor)},
+    {"cPathDataCubic_Destruct", 0x9f6760, 32, 0xc8bd217d, reinterpret_cast<void *>(&cPathDataAdapters::CubicDestruct)},
+    {"cPathDataCubic_DeletingDestructor", 0x9f6860, 32, 0x662ecace,
+     reinterpret_cast<void *>(&cPathDataAdapters::CubicDeletingDestructor)},
+    {"cPathDataCubic_Create", 0x9f68d0, 32, 0x30a60029, reinterpret_cast<void *>(&cPathDataCubic::Create)},
+    {"cPathDataCubic_ClassId", 0x9f6940, 6, 0x8968ad4a, reinterpret_cast<void *>(&cPathDataCubic::ClassId)},
+    {"cPathDataCubic_PoolAlloc", 0x9f67c0, 32, 0xb7cc9b0a, reinterpret_cast<void *>(&cPathDataCubic::PoolAlloc)},
+    {"cPathDataCubic_PoolFree", 0x9f6840, 22, 0xc898d015, reinterpret_cast<void *>(&cPathDataCubic::PoolFree)},
+    {"cPathDataCubic_QueryInterface", 0x9f6970, 32, 0x8c9c8d98,
+     reinterpret_cast<void *>(&cPathDataAdapters::CubicQueryInterface)},
+    {"cPathDataCubic_SetControl", 0x9f69e0, 23, 0x9e10113e, reinterpret_cast<void *>(&cPathDataAdapters::SetControl)},
+    {"cPathDataCubic_GetControl", 0x9f68b0, 21, 0x2c612e74, reinterpret_cast<void *>(&cPathDataAdapters::GetControl)},
+
+    {"cPath_Construct", 0x9f5630, 32, 0xed11e67e, const_cast<uint8_t *>(&AN_cPath_Constructor)},
+    {"cPath_Destruct", 0x9f5700, 32, 0x31ce6569, const_cast<uint8_t *>(&AN_cPath_Destructor)},
+    {"cPath_Create", 0x9f59a0, 32, 0x8a03a856, reinterpret_cast<void *>(&cPath::Create)},
+    {"cPath_ClassId", 0x9f5a20, 6, 0x1a63ca34, reinterpret_cast<void *>(&cPath::ClassId)},
+    // Lane 261119d, row AN-4b: the cPathStrategy base, cPathStrategyLinear and cPathStrategyInPlace. The bodies at
+    // 0x9f3730, 0x9f36e0, 0x9f5260 and 0x9f52d0 follow their vtordisp thunks in one record (manual starts in
+    // db/missed-functions.jsonl). 0x9f3420 and 0x9f36e0 are reached only through the thunks shared_vf_9f340b and
+    // shared_vf_9f36cf, which only the Linear and InPlace face vtables (0xe645f8/0xe645fc, 0xe647a8/0xe647ac) reference:
+    // one family, both ours (docs/verification.md row 29).
+    // Real C++ inheritance since lane 261123a: the constructors our compiler's (by their C names), the rest through
+    // each class's adapters (`this` from the image's static place).
+    {"cPathStrategy_Construct", 0xa27ed0, 32, 0x8334ec39, const_cast<uint8_t *>(&AN_cPathStrategy_Constructor)},
+    {"cPathStrategy_Destruct", 0xa27f20, 32, 0x8334ec39, reinterpret_cast<void *>(&cPathStrategyAdapters::Destruct)},
+    {"cPathStrategy_DeletingDestructor", 0xa27f60, 32, 0x99b8322b,
+     reinterpret_cast<void *>(&cPathStrategyAdapters::DeletingDestructor)},
+    {"cPathStrategy_StartDirection", 0xa27f80, 32, 0x51788c28,
+     reinterpret_cast<void *>(&cPathStrategyAdapters::StartDirection)},
+    {"cPathStrategy_EndDirection", 0xa28300, 32, 0x9cd23540, reinterpret_cast<void *>(&cPathStrategyAdapters::EndDirection)},
+    {"cPathStrategy_Position", 0xa28420, 32, 0xd808ee81, reinterpret_cast<void *>(&cPathStrategyAdapters::Position)},
+    {"cPathStrategy_Direction", 0xa281d0, 32, 0x19d1d5ef, reinterpret_cast<void *>(&cPathStrategyAdapters::Direction)},
+    {"cPathStrategy_Heading", 0xa283b0, 32, 0xf53baa42, reinterpret_cast<void *>(&cPathStrategyAdapters::Heading)},
+    {"cPathStrategy_Curvature", 0xa28040, 32, 0x0be04751, reinterpret_cast<void *>(&cPathStrategyAdapters::Curvature)},
+    {"cPathStrategy_QueryInterface", 0xa28530, 32, 0x01419904,
+     reinterpret_cast<void *>(&cPathStrategyAdapters::QueryInterface)},
+    {"cPathStrategyKind_SecondDerivative", 0x9f3420, 32, 0x43c10726,
+     reinterpret_cast<void *>(&cPathStrategyAdapters::ZeroSecondDerivative)},
+    {"cPathStrategyKind_CurvatureSize", 0x9f36e0, 32, 0xa184557e,
+     reinterpret_cast<void *>(&cPathStrategyAdapters::ZeroCurvature)},
+    {"cPathStrategyLinear_Construct", 0x9f3230, 32, 0xc1336877, const_cast<uint8_t *>(&AN_cPathStrategyLinear_Constructor)},
+    {"cPathStrategyLinear_Destruct", 0x9f32e0, 32, 0x451be9c4,
+     reinterpret_cast<void *>(&cPathStrategyLinearAdapters::Destruct)},
+    {"cPathStrategyLinear_DeletingDestructor", 0x9f3330, 32, 0x91e804b0,
+     reinterpret_cast<void *>(&cPathStrategyLinearAdapters::DeletingDestructor)},
+    {"cPathStrategyLinear_Create", 0x9f3360, 24, 0x508762cf, reinterpret_cast<void *>(&cPathStrategyLinear::Create)},
+    {"cPathStrategyLinear_ClassId", 0x9f3380, 6, 0x0f78d33d, reinterpret_cast<void *>(&cPathStrategyLinear::ClassId)},
+    {"cPathStrategyLinear_GetInstance", 0x9f3390, 32, 0xec052d1f, reinterpret_cast<void *>(&cPathStrategyLinear::GetInstance)},
+    {"cPathStrategyLinear_QueryInterface", 0x9f3730, 32, 0xfbfa67d2,
+     reinterpret_cast<void *>(&cPathStrategyLinearAdapters::QueryInterface)},
+    {"cPathStrategyLinear_Position", 0x9f35f0, 32, 0xa491f415,
+     reinterpret_cast<void *>(&cPathStrategyLinearAdapters::Position)},
+    {"cPathStrategyLinear_Direction", 0x9f3490, 32, 0x4e6b4c16,
+     reinterpret_cast<void *>(&cPathStrategyLinearAdapters::Direction)},
+    {"cPathStrategyLinear_Prepare", 0x9f3790, 32, 0x8f61e3dc, reinterpret_cast<void *>(&cPathStrategyLinearAdapters::Prepare)},
+    {"cPathStrategyInPlace_Construct", 0x9f4f60, 32, 0x549fca44,
+     const_cast<uint8_t *>(&AN_cPathStrategyInPlace_Constructor)},
+    {"cPathStrategyInPlace_Destruct", 0x9f5010, 32, 0x9ac9b6f2,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::Destruct)},
+    {"cPathStrategyInPlace_DeletingDestructor", 0x9f5060, 32, 0xd69f4d93,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::DeletingDestructor)},
+    {"cPathStrategyInPlace_Create", 0x9f5080, 24, 0x508762cf, reinterpret_cast<void *>(&cPathStrategyInPlace::Create)},
+    {"cPathStrategyInPlace_ClassId", 0x9f50a0, 6, 0xfef995db, reinterpret_cast<void *>(&cPathStrategyInPlace::ClassId)},
+    {"cPathStrategyInPlace_GetInstance", 0x9f50b0, 32, 0x0056af72,
+     reinterpret_cast<void *>(&cPathStrategyInPlace::GetInstance)},
+    {"cPathStrategyInPlace_QueryInterface", 0x9f52d0, 32, 0xdbfae9fd,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::QueryInterface)},
+    {"cPathStrategyInPlace_Position", 0x9f5260, 32, 0xfeab53db,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::Position)},
+    {"cPathStrategyInPlace_Direction", 0x9f5130, 32, 0x6373e50f,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::Direction)},
+    {"cPathStrategyInPlace_Prepare", 0x9f5330, 32, 0x8f61e3dc,
+     reinterpret_cast<void *>(&cPathStrategyInPlaceAdapters::Prepare)},
+    // lane 261119e, row AN-4d: cLocoCycle (real C++ inheritance since lane 261214zh; face and cIGZUnknown bodies
+    // behind their vtordisp thunks, constructor by its C name).
+    {"cLocoCycle_Construct", 0xa0a740, 32, 0x7d37518e, const_cast<uint8_t *>(&AN_cLocoCycle_Constructor)},
+    {"cLocoCycle_Destruct", 0xa0a900, 32, 0xda659564, reinterpret_cast<void *>(&cLocoCycleAdapters::Destruct)},
+    {"cLocoCycle_DeletingDestructor", 0xa0ab40, 32, 0x47b5381f,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::DeletingDestructor)},
+    {"cLocoCycle_PoolAlloc", 0xa0aaa0, 32, 0x514b4d5d, reinterpret_cast<void *>(&cLocoCycle::PoolAlloc)},
+    {"cLocoCycle_PoolFree", 0xa0ab20, 22, 0xeadfefa7, reinterpret_cast<void *>(&cLocoCycle::PoolFree)},
+    {"cLocoCycle_Create", 0xa0beb0, 32, 0x2832383a, reinterpret_cast<void *>(&cLocoCycle::Create)},
+    {"cLocoCycle_ClassId", 0xa0bf20, 6, 0x64a7b3de, reinterpret_cast<void *>(&cLocoCycle::ClassId)},
+    {"cLocoCycle_PlayAnimation", 0xa0c6b0, 32, 0xb7eaafcd,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::PlayAnimation)},
+    {"cLocoCycle_QueryInterface", 0xa0bf90, 32, 0xdaa5db03,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::QueryInterface)},
+    {"cLocoCycle_AddRef", 0xa0ab80, 14, 0x1f8c8e41, reinterpret_cast<void *>(&cLocoCycleAdapters::AddRef)},
+    {"cLocoCycle_Release", 0xa0c020, 32, 0x64aaf748, reinterpret_cast<void *>(&cLocoCycleAdapters::Release)},
+    {"cLocoCycle_AddToCounter", 0xa0c670, 23, 0xadb7a493,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::AddToCounter)},
+    {"cLocoCycle_Clear", 0xa0c470, 32, 0xd35090cd, reinterpret_cast<void *>(&cLocoCycleAdapters::Clear)},
+    {"cLocoCycle_SetRef10", 0xa0c2c0, 32, 0x1e9c3d13,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::SetSecondaryResource)},
+    {"cLocoCycle_SetRef14", 0xa0c110, 32, 0x0c6539a8, reinterpret_cast<void *>(&cLocoCycleAdapters::SetSideResource0)},
+    {"cLocoCycle_SetRef18", 0xa0c160, 32, 0x3b6e3465, reinterpret_cast<void *>(&cLocoCycleAdapters::SetSideResource1)},
+    {"cLocoCycle_SetFloat24", 0xa0c1f0, 14, 0x2cacc578, reinterpret_cast<void *>(&cLocoCycleAdapters::SetEnd)},
+    {"cLocoCycle_SetFloat3c", 0xa0c050, 14, 0xb901ba08, reinterpret_cast<void *>(&cLocoCycleAdapters::SetScale)},
+    {"cLocoCycle_SetFloat40", 0xa0c310, 14, 0x03fcfd11, reinterpret_cast<void *>(&cLocoCycleAdapters::SetSpeedFrom)},
+    {"cLocoCycle_SetFloat44", 0xa0c1b0, 14, 0x8c9e6a46, reinterpret_cast<void *>(&cLocoCycleAdapters::SetSpeedTo)},
+    {"cLocoCycle_SetInstance6c", 0xa0c070, 32, 0xe7999caa,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::SetMainInstance0)},
+    {"cLocoCycle_SetInstance70", 0xa0c0c0, 32, 0x9b76838b,
+     reinterpret_cast<void *>(&cLocoCycleAdapters::SetMainInstance1)},
+    {"cLocoCycle_SetRef7c", 0xa0c230, 32, 0xac7d8e46, reinterpret_cast<void *>(&cLocoCycleAdapters::SetPickedCycle)},
+    {"cLocoCycle_SetLinked", 0xa0c350, 32, 0xf4d1a726, reinterpret_cast<void *>(&cLocoCycleAdapters::SetLinked)},
+    {"cLocoCycle_Innermost", 0xa0be80, 32, 0x5343a11c, reinterpret_cast<void *>(&cLocoCycleAdapters::Innermost)},
+    {"cLocoCycle_Ref10", 0xa0bf60, 7, 0xca971aa0, reinterpret_cast<void *>(&cLocoCycleAdapters::SecondaryResource)},
+    // lane 261119e, row AN-4e: cLocoSet (face and cIGZUnknown bodies behind their vtordisp thunks; real C++
+    // inheritance since lane 261123c: each through its adapter, the constructor ours by its C name).
+    {"cLocoSet_Construct", 0xa0cd00, 32, 0xb0640c67, const_cast<uint8_t *>(&AN_cLocoSet_Constructor)},
+    {"cLocoSet_Destruct", 0xa0ce30, 32, 0x5f2d18dc, reinterpret_cast<void *>(&cLocoSetAdapters::Destruct)},
+    {"cLocoSet_DeletingDestructor", 0xa0ced0, 32, 0xd8b94341,
+     reinterpret_cast<void *>(&cLocoSetAdapters::DeletingDestructor)},
+    {"cLocoSet_Create", 0xa0d1a0, 32, 0x058573ef, reinterpret_cast<void *>(&cLocoSet::Create)},
+    {"cLocoSet_ClassId", 0xa0d1d0, 6, 0x95dcff1a, &cLocoSet::ClassId},
+    {"cLocoSet_Insert", 0xa0cb60, 32, 0x82063ed0, MemberAddress(&cLocoSetEntries::Insert)},
+    {"cLocoSet_QueryInterface", 0xa0da60, 32, 0x8eb310bd, reinterpret_cast<void *>(&cLocoSetAdapters::QueryInterface)},
+    {"cLocoSet_AddRef", 0xa0d0b0, 8, 0x7ae9bb6a, reinterpret_cast<void *>(&cLocoSetAdapters::AddRef)},
+    {"cLocoSet_Release", 0xa0dac0, 25, 0x255d08d0, reinterpret_cast<void *>(&cLocoSetAdapters::Release)},
+    {"cLocoSet_Add", 0xa0cf00, 32, 0xa5ef1e33, reinterpret_cast<void *>(&cLocoSetAdapters::Add)},
+    {"cLocoSet_Erase", 0xa0db20, 32, 0x72f999f2, reinterpret_cast<void *>(&cLocoSetAdapters::Erase)},
+    {"cLocoSet_Clear", 0xa0daf0, 32, 0x38229c24, reinterpret_cast<void *>(&cLocoSetAdapters::Clear)},
+    {"cLocoSet_At", 0xa0d2b0, 13, 0x4df18ffb, reinterpret_cast<void *>(&cLocoSetAdapters::At)},
+    {"cLocoSet_ValueAt", 0xa0d710, 14, 0xe15a5948, reinterpret_cast<void *>(&cLocoSetAdapters::ValueAt)},
+    {"cLocoSet_FindNext", 0xa0d970, 32, 0x23845532, reinterpret_cast<void *>(&cLocoSetAdapters::FindNext)},
+    {"cLocoSet_FindPrevious", 0xa0da00, 32, 0x9371bf3c, reinterpret_cast<void *>(&cLocoSetAdapters::FindPrevious)},
+    {"cLocoSet_FindPose", 0xa0d730, 32, 0x0549eb89, reinterpret_cast<void *>(&cLocoSetAdapters::FindPose)},
+    {"cLocoSet_Bracket", 0xa0d2d0, 32, 0xe65b2b97, reinterpret_cast<void *>(&cLocoSetAdapters::Bracket)},
+    {"cLocoSet_FirstTwo", 0xa0d0c0, 32, 0x115df49e, reinterpret_cast<void *>(&cLocoSetAdapters::FirstTwo)},
+    {"cLocoSet_WeightedTime", 0xa0d470, 32, 0x04dcb6b9, reinterpret_cast<void *>(&cLocoSetAdapters::WeightedTime)},
+    {"cLocoSet_IndexOf", 0xa0d270, 32, 0x0d9625b3, reinterpret_cast<void *>(&cLocoSetAdapters::IndexOf)},
+    {"cLocoSet_Count", 0xa0d9e0, 10, 0xae8be590, reinterpret_cast<void *>(&cLocoSetAdapters::Count)},
+    {"cLocoSet_Longest100", 0xa0d130, 32, 0x8d51e18f, reinterpret_cast<void *>(&cLocoSetAdapters::Longest100)},
+    {"cLocoSet_LongestStill", 0xa0d160, 32, 0x668c7f9c, reinterpret_cast<void *>(&cLocoSetAdapters::LongestStill)},
+    {"cLocoSet_AnyMoving", 0xa0d1e0, 32, 0x8d6e76c0, reinterpret_cast<void *>(&cLocoSetAdapters::AnyMoving)},
+    {"cLocoCycle_Update", 0xa0aba0, 32, 0xb5b9a08c, reinterpret_cast<void *>(&cLocoCycleAdapters::Update)},
+    {"CountedPointer_Assign", 0x26bdc0, 32, 0x2c9661ed, MemberAddress(&CountedPointer::Assign)},
+    // Lane 261119f, row AN-4c: cPathStrategyCubic. The bodies at 0x9f4390 (QueryInterface) and 0x9f4400 (Prepare)
+    // follow their vtordisp thunks 0x9f437d and 0x9f43ea in one record (manual starts in db/missed-functions.jsonl).
+    {"cPathStrategyCubic_Construct", 0x9f3aa0, 32, 0x0c9c6a17, const_cast<uint8_t *>(&AN_cPathStrategyCubic_Constructor)},
+    {"cPathStrategyCubic_Destruct", 0x9f3b60, 32, 0x40375324, reinterpret_cast<void *>(&cPathStrategyCubicAdapters::Destruct)},
+    {"cPathStrategyCubic_DeletingDestructor", 0x9f3be0, 32, 0x1faaac28,
+     reinterpret_cast<void *>(&cPathStrategyCubicAdapters::DeletingDestructor)},
+    {"cPathStrategyCubic_Create", 0x9f3c30, 24, 0x508762cf, reinterpret_cast<void *>(&cPathStrategyCubic::Create)},
+    {"cPathStrategyCubic_ClassId", 0x9f3c50, 6, 0x5697e106, reinterpret_cast<void *>(&cPathStrategyCubic::ClassId)},
+    {"cPathStrategyCubic_GetInstance", 0x9f3c60, 32, 0xab09827a, reinterpret_cast<void *>(&cPathStrategyCubic::GetInstance)},
+    {"cPathStrategyCubic_QueryInterface", 0x9f4390, 32, 0x173f5019,
+     reinterpret_cast<void *>(&cPathStrategyCubicAdapters::QueryInterface)},
+    {"cPathStrategyCubic_Position", 0x9f3ff0, 32, 0x6e33538a, reinterpret_cast<void *>(&cPathStrategyCubicAdapters::Position)},
+    {"cPathStrategyCubic_Direction", 0x9f3e50, 32, 0x19f193f1,
+     reinterpret_cast<void *>(&cPathStrategyCubicAdapters::Direction)},
+    {"cPathStrategyCubic_SecondDerivative", 0x9f3cf0, 32, 0x8260d1e7,
+     reinterpret_cast<void *>(&cPathStrategyCubicAdapters::SecondDerivative)},
+    {"cPathStrategyCubic_Curvature", 0x9f4190, 32, 0x6de55111,
+     reinterpret_cast<void *>(&cPathStrategyCubicAdapters::Curvature)},
+    // Lane 261119i, row AN-4f: Prepare's body (after its thunk 0x9f43ea).
+    {"cPathStrategyCubic_Prepare", 0x9f4400, 32, 0xf0af6f34, reinterpret_cast<void *>(&cPathStrategyCubicAdapters::Prepare)},
+};
+REGISTER_HOOKS(kHooks);
+
+} // namespace

@@ -9,6 +9,7 @@
 //
 // Masked: the viewport command's last two words (+0x18 / +0x1c): the original never writes them (its stack as it was),
 // ours zeroes them.
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "sg_display_list_world.h"
 
@@ -56,7 +57,7 @@ uint32_t StateCommand(svcfx::Obj *, uint32_t *args)
 {
     const auto *words = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(args[0]));
     svcfx::Ev(evCommand);
-    svcfx::Ev(words[0] - svcfx::P(GameAddress<void>(0))); // the vtable as an RVA
+    svcfx::Ev(vtpair::ToGame(words[0]) - svcfx::P(GameAddress<void>(0))); // the vtable as an RVA
     svcfx::Ev(words[1] & 0xffff00ffu); // id and size (the pad byte between them is the stack's in the original)
     const uint32_t size = words[1] >> 16;
     const uint32_t shown = size == 0x20 ? 0x18 : size;

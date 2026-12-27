@@ -83,7 +83,7 @@ DIFF_TEST(cAliasStubCommand_GetName, 0xb03b80)
         Stub s;
         s.Randomize(gen);
         s.Build();
-        const char *a = orig(s.obj), *b = reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->GetName();
+        const char *a = orig(s.obj), *b = reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->cAliasStubCommand::GetName();
         ++ctx.cases;
         if (a != b || std::strcmp(a, s.texts[0].c_str()) != 0) ctx.Fail("GetName: %p vs %p", a, b);
         s.Free();
@@ -99,7 +99,7 @@ DIFF_TEST(cAliasStubCommand_GetHelp, 0xaff5c0)
         s.Randomize(gen);
         s.Build();
         uint32_t index = i % 4 < 3 ? i % 4 : gen();
-        const char *a = orig(s.obj, index), *b = reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->GetHelp(index);
+        const char *a = orig(s.obj, index), *b = reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->cAliasStubCommand::GetHelp(index);
         ++ctx.cases;
         if (a != b) ctx.Fail("GetHelp(%u): %p vs %p", index, a, b);
         s.Free();
@@ -111,7 +111,7 @@ DIFF_TEST(cAliasCommand_GetName, 0xb03b70)
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(0xb03b70);
     alignas(8) uint8_t obj[0x10] = {};
     ++ctx.cases;
-    const char *a = orig(obj), *b = reinterpret_cast<cp::cAliasCommand *>(obj)->GetName();
+    const char *a = orig(obj), *b = reinterpret_cast<cp::cAliasCommand *>(obj)->cAliasCommand::GetName();
     if (a != b) ctx.Fail("GetName: %p vs %p", a, b);
 }
 
@@ -122,7 +122,7 @@ DIFF_TEST(cAliasCommand_GetHelp, 0xaff590)
     for (int i = 0; i < 60; ++i) {
         alignas(8) uint8_t obj[0x10] = {};
         uint32_t index = i < 4 ? i : (i % 2 ? gen() : gen() % 5);
-        const char *a = orig(obj, index), *b = reinterpret_cast<cp::cAliasCommand *>(obj)->GetHelp(index);
+        const char *a = orig(obj, index), *b = reinterpret_cast<cp::cAliasCommand *>(obj)->cAliasCommand::GetHelp(index);
         ++ctx.cases;
         if (a != b) ctx.Fail("GetHelp(%u): %p vs %p", index, a, b);
     }
@@ -146,12 +146,12 @@ DIFF_TEST(cAliasStubCommand_Execute, 0xaffb80)
         Differential(
             ctx, "cAliasStubCommand::Execute", {{s.obj, kStubSize}},
             [&] { return RunGuarded([&] { orig(s.obj, e.args); }); },
-            [&] { return RunGuarded([&] { reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->Execute(reinterpret_cast<cp::cIArguments *>(e.args)); }); });
+            [&] { return RunGuarded([&] { reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->cAliasStubCommand::Execute(reinterpret_cast<cp::cIArguments *>(e.args)); }); });
         s.Free();
     }
 }
 
-// The destructor body: the strings are released (their heap blocks freed) and reset to empty; the
+// The destructor body (called by name: not through the object's table): the strings are released (their heap blocks freed) and reset to empty; the
 // pointer left in the buffer of a string that was on the heap is stale and differs between sides.
 DIFF_TEST(cAliasStubCommand_Destruct, 0xafe080)
 {
@@ -168,7 +168,7 @@ DIFF_TEST(cAliasStubCommand_Destruct, 0xafe080)
                 return Outcome{};
             },
             [&] {
-                reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->Destruct();
+                reinterpret_cast<cp::cAliasStubCommand *>(s.obj)->cAliasStubCommand::~cAliasStubCommand();
                 return Outcome{};
             },
             [&] {
@@ -205,7 +205,20 @@ DIFF_TEST(cAliasStubCommand_DeletingDestructor, 0xaff050)
         bool freedA = false, freedB = false, stringFreed[2][4] = {};
         for (int side = 0; side < 2; ++side) {
             difftest::FreeRecorder rec;
-            void *r = side == 0 ? orig(objs[0], flags) : reinterpret_cast<cp::cAliasStubCommand *>(objs[1])->DeletingDestructor(flags);
+            // Ours is the compiler's deleting destructor, reached as C++ reaches it: through our table (stored in the
+            // object first), by delete (flag 1) or by a virtual destructor call (no flag); it returns nothing, so its
+            // result is taken as the object. Bit 1 (an array) is not read by a scalar deleting destructor.
+            void *r = objs[side];
+            if (side == 0) {
+                r = orig(objs[0], flags);
+            } else {
+                *reinterpret_cast<void ***>(objs[1]) = vtpair::OurTable(0xe7ed4c);
+                auto *stub = reinterpret_cast<cp::cAliasStubCommand *>(objs[1]);
+                if (flags & 1)
+                    delete stub;
+                else
+                    stub->~cAliasStubCommand();
+            }
             rec.Stop();
             (side == 0 ? ra : rb) = r;
             (side == 0 ? freedA : freedB) = rec.Freed(objs[side]);
@@ -229,7 +242,7 @@ DIFF_TEST(cAliasStubCommand_DeletingDestructor, 0xaff050)
                 size_t from = blocks[0][k] ? 4 : 0;
                 if (std::memcmp(a + from, b + from, 0x18 - from) != 0) ctx.Fail("deleting destructor flags %x: string %d differs", flags, k);
             }
-            if (std::memcmp(objs[0], objs[1], 0x10) != 0) ctx.Fail("deleting destructor flags %x: base differs", flags);
+            if (!vtpair::SameBytes(objs[0], objs[1], 0x10)) ctx.Fail("deleting destructor flags %x: base differs", flags);
             ::operator delete(objs[0]);
             ::operator delete(objs[1]);
         }
@@ -257,7 +270,10 @@ uint32_t __fastcall ParserRegister(void *self, void *, void *stub)
     Record(self, 4, 0);
     auto *bytes = static_cast<uint8_t *>(stub);
     // The state word at +0xc is not set by the command (uninitialised heap bytes): not compared.
-    gExtra.insert(gExtra.end(), bytes, bytes + 0xc);
+    // The vtable word by the game table it stands for (our stub is a real class with our own table).
+    const uint32_t table = vtpair::ToGame(*reinterpret_cast<const uint32_t *>(bytes));
+    gExtra.insert(gExtra.end(), reinterpret_cast<const uint8_t *>(&table), reinterpret_cast<const uint8_t *>(&table) + 4);
+    gExtra.insert(gExtra.end(), bytes + 4, bytes + 0xc);
     for (size_t offset : kStringOffsets) {
         auto &s = *reinterpret_cast<std::string *>(bytes + offset);
         uint32_t size = static_cast<uint32_t>(s.size()), capacity = static_cast<uint32_t>(s.capacity());

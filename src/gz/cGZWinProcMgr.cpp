@@ -2,18 +2,12 @@
 #include "gz/cGZWinProcMgr.h"
 
 #include "game/vtable.h"
+#include "gz/cGZLegacyControl.h" // cIGZWinProcHost
 #include "gz/cGZWinCtrlMgr.h" // cIGZWinCtrlMgr
 #include "gz/cIGZCOM.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
-
-namespace {
-
-// The window's slot 7 (0x5386d516): gives it a window procedure (null clears it).
-bool WinSetProc(void *window, void *proc) { return RawSlot<7, bool>(window, proc); }
-
-} // namespace
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 
 cGZWinProcMgr::cGZWinProcMgr() : rz::cRZSystemService(kServiceId, kPriority), mDefaultWindowId(kDefaultWindowId) {}
 
@@ -44,14 +38,14 @@ bool cGZWinProcMgr::Slot4(uint32_t) { return true; }
 
 uint32_t cGZWinProcMgr::GetClassObject(uint32_t classId, uint32_t iid, void **out)
 {
-    return static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, iid, out);
+    return GZCOM()->GetClassObject(classId, iid, out);
 }
 
 bool cGZWinProcMgr::FindWindow(uint32_t windowId, WinProcRef &window)
 {
     ScopedRef winMgr{nullptr};
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kWinMgrServiceId, kWinMgrIid, &winMgr.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kWinMgrServiceId, kWinMgrIid, &winMgr.mObject);
     bool found = false;
     // The control manager's CreateControl (slot 26): the creators first, then its default control; with iid 1 and the
     // default type 0x88963e39 it creates a generic window (it searches nothing).
@@ -68,8 +62,9 @@ bool cGZWinProcMgr::AttachProc(cIGZUnknown *window, cIGZUnknown *proc)
     if (!win) return false;
     proc->QueryInterface(kWinProcIid, winProc.AsPPVoid());
     if (!winProc) return false;
-    if (WinSetProc(win.Get(), winProc.Get())) return true;
-    WinSetProc(win.Get(), nullptr);
+    auto *const host = As<cIGZWinProcHost>(win.Get()); // the window's 0x5386d516 face
+    if (host->SetWinProc(winProc.Get())) return true;
+    host->SetWinProc(nullptr);
     return false;
 }
 

@@ -2,10 +2,9 @@
 // the class in the standalone shape (lane KC): our vtables, the forwarding overrides of the cITSCASBodyPartSystem face and the
 // hooks' adapters. See cTSCASBodyPartSystem.h.
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSSkinFilters.h"
 
 #include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 
 #include <cstring>
 #include <new>
@@ -14,219 +13,78 @@ namespace nTSCASCore {
 
 namespace {
 
-// The node sizes the image's head allocators ask the allocator service for (the typed maps' own: ResourceMap 0x18 from
-// 0x2040a0, AgeNameMap 0x38 from 0xcfceb0, SurfaceMap 0x50 from 0xcfcf50).
-static_assert(sizeof(std::_Tree_node<ResourceMap::value_type, void *>) == 0x18 &&
-                  sizeof(std::_Tree_node<AgeNameMap::value_type, void *>) == 0x38 &&
-                  sizeof(std::_Tree_node<SurfaceMap::value_type, void *>) == 0x50,
-              "the embedded maps' node sizes");
-constexpr size_t kNodeResources = 0x18;    // +0x4c
-constexpr size_t kNodeAgeNames = 0x38;     // +0x54 (four), +0x74; 0xcfceb0
-constexpr size_t kNodeOffsetLimits = 0x30; // +0x20, 0xcfce10
-constexpr size_t kNode24 = 0x24;           // +0x28, 0xcfca50
-constexpr size_t kNode1C = 0x1c;           // +0x2c, +0x30, +0x3c, +0x48, 0x3cff20
-constexpr size_t kNodeSnapshot = 0x78;     // +0x44, 0xcfcaf0
-constexpr size_t kNodeFloatNames = 0x34;   // the float name map's
-
-// nTSCASCore::cFloatNameMap (0xc bytes): its vtable and a map.
-constexpr uint32_t kFloatNameMapVTable = 0xeba0dc;
-struct FloatNameMap {
-    const void *mVTable;
-    TreeHeader mNames;
-};
-
-// The skin filters (nTSCASCore::cTSSkinBaseFilter, cTSSkinFilter, cTSOverlayFilter; the image's classes): the base
-// part's constructor 0xb64d00, the vtables the derived constructors store inline (+0 primary, +0x54 the second face).
-constexpr size_t kSkinBaseFilterSize = 0x58, kSkinFilterSize = 0x7c, kOverlayFilterSize = 0x78;
-constexpr uint32_t kCommonFaceVTable = 0xdde514;                                  // the base's second face
-constexpr uint32_t kSkinBaseFilterVTable = 0xdde904, kSkinBaseFilterFaceVTable = 0xdde928;
-constexpr uint32_t kOverlayFilterVTable = 0xdde940, kOverlayFilterFaceVTable = 0xdde964;
-
-void ConstructFilterBase(uint8_t *filter)
-{
-    OriginalFunction<void *(__thiscall *)(void *), 0xb64d00>()(filter);
-}
-void SetWord(uint8_t *p, size_t offset, const void *value) { std::memcpy(p + offset, &value, 4); }
-
-void *NewSkinBaseFilter()
-{
-    auto *const f = static_cast<uint8_t *>(::operator new(kSkinBaseFilterSize));
-    std::memset(f, 0, kSkinBaseFilterSize);
-    ConstructFilterBase(f);
-    SetWord(f, 0x54, GameAddress(kCommonFaceVTable));
-    SetWord(f, 0, GameAddress(kSkinBaseFilterVTable));
-    SetWord(f, 0x54, GameAddress(kSkinBaseFilterFaceVTable));
-    return f;
-}
-void *NewSkinFilter()
-{
-    void *const f = ::operator new(kSkinFilterSize);
-    return OriginalFunction<void *(__thiscall *)(void *, uint32_t), 0xb64e00>()(f, 0);
-}
-void *NewOverlayFilter()
-{
-    auto *const f = static_cast<uint8_t *>(::operator new(kOverlayFilterSize));
-    std::memset(f, 0, kOverlayFilterSize);
-    ConstructFilterBase(f);
-    SetWord(f, 0x54, GameAddress(kCommonFaceVTable));
-    SetWord(f, 0x54, GameAddress(kSkinBaseFilterFaceVTable));
-    SetWord(f, 0, GameAddress(kOverlayFilterVTable));
-    SetWord(f, 0x54, GameAddress(kOverlayFilterFaceVTable));
-    std::memset(f + 0x58, 0, 0x20); // two empty vectors' worth of words
-    return f;
-}
-
 // A counted pointer member assigned: the new object AddRef'd, stored, the old one released.
-void Assign(void *&member, void *object)
+template <typename T> void Assign(T *&member, T *object)
 {
-    void *const old = member;
+    T *const old = member;
     if (object == old) return;
-    if (object) VirtualCall<uint32_t(__thiscall *)(void *), 1>(object);
+    if (object) object->AddRef();
     member = object;
-    if (old) VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
-}
-
-// A counted pointer member released (slot 2) when set; the pointer is left as it was.
-void ReleaseMember(void *object)
-{
-    if (object) VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
-}
-
-BodyPartEntryVector *NewVector() { return new BodyPartEntryVector{nullptr, nullptr, nullptr}; }
-
-// A heap map deleted as the destructor does each one: the image's erase from the root, the head freed, then the header
-// (nothing reset; nothing when the pointer is null).
-// Each map's erase from its root (the image's: values destroyed, nodes freed to the allocator service).
-using Erase = void(__thiscall *)(TreeHeader *, TreeHeader *, TreeHeader::Node *);
-using EraseAllFn = void (*)(TreeHeader *);
-void EraseOffsetLimits(TreeHeader *t) { OriginalFunction<Erase, 0xcdbf10>()(t, t, t->mHead->mParent); } // +0x20
-void EraseTree28(TreeHeader *t) { OriginalFunction<Erase, 0xcdb5e0>()(t, t, t->mHead->mParent); }       // +0x28
-void EraseTree2C(TreeHeader *t) { OriginalFunction<Erase, 0xcdb4a0>()(t, t, t->mHead->mParent); }       // +0x2c
-void EraseTree30(TreeHeader *t) { OriginalFunction<Erase, 0xcdb400>()(t, t, t->mHead->mParent); }       // +0x30
-void EraseTree3C(TreeHeader *t) { OriginalFunction<Erase, 0xcdb970>()(t, t, t->mHead->mParent); }       // +0x3c
-void EraseSnapshots(TreeHeader *t) { OriginalFunction<Erase, 0xcdb710>()(t, t, t->mHead->mParent); }    // +0x44
-void EraseMaterials(TreeHeader *t) { OriginalFunction<Erase, 0xcdb540>()(t, t, t->mHead->mParent); }    // +0x48
-void EraseTree158(TreeHeader *t) { OriginalFunction<Erase, 0xd0a8e0>()(t, t, t->mHead->mParent); }      // +0x158 (0xd0a980's)
-void EraseResources(TreeHeader *t) { OriginalFunction<Erase, 0xcdbc10>()(t, t, t->mHead->mParent); }    // +0x4c
-void EraseAgeNames(TreeHeader *t) { OriginalFunction<Erase, 0xcdc280>()(t, t, t->mHead->mParent); }     // +0x54 (four)
-void EraseTree74(TreeHeader *t) { OriginalFunction<Erase, 0xcdc300>()(t, t, t->mHead->mParent); }       // +0x74
-
-void DeleteHeapTree(TreeHeader *tree, EraseAllFn eraseAll)
-{
-    if (tree == nullptr) return;
-    eraseAll(tree);
-    GZServiceFree(tree->mHead);
-    ::operator delete(tree, sizeof(TreeHeader));
-}
-
-// A stack deleted: the vector's destructor (the image's 0xcdf230: each record's destructor 0xcdf820, the buffer freed), then
-// the header.
-void DeleteStack(BodyPartEntryVector *stack)
-{
-    if (stack == nullptr) return;
-    OriginalFunction<void(__thiscall *)(BodyPartEntryVector *), 0xcdf230>()(stack);
-    ::operator delete(stack, sizeof(BodyPartEntryVector));
-}
-
-// An embedded map destroyed: the erase, then the head freed (0xcdea90 for the per-age maps).
-void DestroyEmbedded(TreeHeader *tree, EraseAllFn eraseAll)
-{
-    eraseAll(tree);
-    GZServiceFree(tree->mHead);
+    if (old) old->Release();
 }
 
 } // namespace
-
-ResourceTree::ResourceTree() { InitTree(this, kNodeResources); }
-ResourceTree::~ResourceTree() { DestroyEmbedded(this, EraseResources); }
-AgeNameTree::AgeNameTree() { InitTree(this, kNodeAgeNames); }
-AgeNameTree::~AgeNameTree() { DestroyEmbedded(this, EraseAgeNames); }
-Tree74::Tree74() { InitTree(this, kNodeAgeNames); }
-Tree74::~Tree74() { DestroyEmbedded(this, EraseTree74); }
-
-SystemName::SystemName()
-{
-    mText.mVTable = GameAddress<void>(cRZString::kVTable);
-    std::memset(&mText.mString, 0, sizeof(mText.mString));
-    ::new (&mText.mString) std::string();
-    mText.mRefCount = 0;
-}
-SystemName::~SystemName()
-{
-    mText.mVTable = GameAddress<void>(cRZString::kVTable);
-    mText.mString.~basic_string();
-}
 
 cTSCASBodyPartSystem::cTSCASBodyPartSystem() : rz::cRZSystemService(kServiceId, kPriority)
 {
     // The embedded containers are the members' constructors (+0x4c .. +0xb4, in that order).
     std::memset(mGuids, 0, sizeof(mGuids));
-    mByte128 = 0;
-    mDword12C = 6;
-    mDword130 = 2;
+    mUsesPlainCoat = 0;
+    mLastKind = 6;
+    mLastKey = 2;
     mAge = 0;
-    mDword138 = 0x3f;
-    mByte13C = 1;
-    mDword140 = 0;
-    mByte144 = 0;
-    mByte145 = 1;
-    mByte146 = 0;
+    mCategoryMask = 0x3f;
+    mAllLevelsOfDetail = 1;
+    mLastPartId = 0;
+    mUnused144 = 0;
+    mCheckOffsetLimits = 1;
+    mKind6Dirty = 0;
     mDirectorCookie = 0;
-    OriginalFunction<void *(__thiscall *)(void *), 0xcfdf50>()(&mLockedObjects);
-    mTree158 = nullptr; // 0xd0a970
     mSkinBaseFilter = nullptr;
     mSkinFilter = nullptr;
     mOverlayFilter = nullptr;
 
-    // The containers on the heap.
-    mTree20 = NewHeapTree(kNodeOffsetLimits);
-    mRecords = new std::vector<SurfaceRecord, CasAlloc<SurfaceRecord>>();
-    mTree28 = NewHeapTree(kNode24);
-    mTree2C = NewHeapTree(kNode1C);
-    mTree30 = NewHeapTree(kNode1C);
-    mRedoStack = NewVector();
-    mStack = NewVector();
-    mTree3C = NewHeapTree(kNode1C);
-    auto *const floatNames = static_cast<FloatNameMap *>(::operator new(sizeof(FloatNameMap)));
-    floatNames->mVTable = GameAddress(kFloatNameMapVTable);
-    InitTree(&floatNames->mNames, kNodeFloatNames);
-    mFloatNameMap = floatNames;
-    mTree44 = NewHeapTree(kNodeSnapshot);
-    mTree48 = NewHeapTree(kNode1C);
+    mOffsetLimits = new OffsetLimitTable;
+    mRecords = new std::vector<SurfaceRecord, CasAlloc<SurfaceRecord>>;
+    mShapes = new PartShapeMap;
+    mMeshes = new PartMeshTable;
+    mRegionMasks = new RegionMaskTable;
+    mRedoStack = new BodyPartEntryVector;
+    mStack = new BodyPartEntryVector;
+    mActiveRegions = new ActiveRegionTable;
+    mFloatNameMap = new cFloatNameMap;
+    mSnapshots = new SnapshotMap;
+    mMaterials = new PartMaterialTable;
 
-    Assign(mSkinBaseFilter, NewSkinBaseFilter());
-    Assign(mSkinFilter, NewSkinFilter());
-    Assign(mOverlayFilter, NewOverlayFilter());
+    Assign(mSkinBaseFilter, new cTSSkinBaseFilter);
+    Assign(mSkinFilter, new cTSSkinFilter(0));
+    Assign(mOverlayFilter, new cTSOverlayFilter);
 
     InitCategoryLists();
     InitTargetSurfaceNames();
-    Iface()->ClearTreeAt14();
+    Iface()->ClearRegionMasks();
     Iface()->ResetState();
     ResetKeys();
 }
 
 cTSCASBodyPartSystem::~cTSCASBodyPartSystem()
 {
-    Iface()->ClearTreeAt14();
+    Iface()->ClearRegionMasks();
     Iface()->ResetState();
-    DeleteHeapTree(mTree20, EraseOffsetLimits);
-    delete mRecords; // the vector's destructor (the image's 0xcdf1a0: each record's strings, the buffer to the service)
-    DeleteHeapTree(mTree28, EraseTree28);
-    if (mFloatNameMap) VirtualCall<void *(__thiscall *)(void *, uint32_t), 0>(mFloatNameMap, 1); // its deleting destructor
-    DeleteHeapTree(mTree2C, EraseTree2C);
-    DeleteHeapTree(mTree30, EraseTree30);
-    DeleteStack(mRedoStack);
-    DeleteStack(mStack);
-    DeleteHeapTree(mTree3C, EraseTree3C);
-    DeleteHeapTree(mTree44, EraseSnapshots);
-    DeleteHeapTree(mTree48, EraseMaterials);
-    ReleaseMember(mOverlayFilter);
-    ReleaseMember(mSkinFilter);
-    ReleaseMember(mSkinBaseFilter);
-    DeleteHeapTree(mTree158, EraseTree158);
-    OriginalFunction<void(__thiscall *)(void *), 0xcfe450>()(&mLockedObjects);
-    // Then the members (the name, the surface sets and map, the three id lists, +0x74, the per-age maps from the last,
-    // +0x4c) and the service.
+    delete mOffsetLimits;
+    delete mRecords;
+    delete mShapes;
+    delete mFloatNameMap;
+    delete mMeshes;
+    delete mRegionMasks;
+    delete mRedoStack;
+    delete mStack;
+    delete mActiveRegions;
+    delete mSnapshots;
+    delete mMaterials;
+    if (mOverlayFilter) mOverlayFilter->Release();
+    if (mSkinFilter) mSkinFilter->Release();
+    if (mSkinBaseFilter) mSkinBaseFilter->Release();
 }
 
 cTSCASBodyPartSystem *__cdecl cTSCASBodyPartSystem::Create() { return new cTSCASBodyPartSystem; }
@@ -273,7 +131,7 @@ void cTSCASBodyPartSystem::EraseAgeName(const char *name) { Iface()->EraseAgeNam
 bool cTSCASBodyPartSystem::HasAgeName(const char *name) { return Iface()->HasAgeName(name); }
 bool cTSCASBodyPartSystem::HasActiveMorph(const char *name) { return Iface()->HasActiveMorph(name); }
 void cTSCASBodyPartSystem::ResetState() { Iface()->ResetState(); }
-void cTSCASBodyPartSystem::ClearTreeAt14() { Iface()->ClearTreeAt14(); }
+void cTSCASBodyPartSystem::ClearRegionMasks() { Iface()->ClearRegionMasks(); }
 const char *cTSCASBodyPartSystem::GetText() { return Iface()->GetText(); }
 void cTSCASBodyPartSystem::SaveSnapshot(int32_t id) { Iface()->SaveSnapshot(id); }
 bool cTSCASBodyPartSystem::RestoreSnapshot(int32_t id) { return Iface()->RestoreSnapshot(id); }
@@ -299,16 +157,20 @@ bool cTSCASBodyPartSystem::RebuildPartMaterials(uint32_t kind, uint32_t key, uin
 {
     return Iface()->RebuildPartMaterials(kind, key, materialArg, applyToParts);
 }
-uint32_t cTSCASBodyPartSystem::CreateSkinMaterial(uint32_t id, uint32_t resourceArg, const char *name, uint32_t keyArg, uint8_t eyeGizmo)
+const char *cTSCASBodyPartSystem::CreateSkinMaterial(const char *baseMaterial, cIGZUnknown *segment, const char *name,
+                                                     uint32_t keyArg, uint8_t eyeGizmo)
 {
-    return Iface()->CreateSkinMaterial(id, resourceArg, name, keyArg, eyeGizmo);
+    return Iface()->CreateSkinMaterial(baseMaterial, segment, name, keyArg, eyeGizmo);
 }
-uint32_t cTSCASBodyPartSystem::CreateHairMaterial(uint32_t id, uint32_t resourceArg, const char *name, uint32_t keyArg, uint32_t a,
-                                                  uint32_t b, uint32_t species, uint8_t hair)
+const char *cTSCASBodyPartSystem::CreateHairMaterial(const char *baseMaterial, cIGZUnknown *segment, const char *name,
+                                                     uint32_t keyArg, uint32_t a, uint32_t b, uint32_t species, uint8_t hair)
 {
-    return Iface()->CreateHairMaterial(id, resourceArg, name, keyArg, a, b, species, hair);
+    return Iface()->CreateHairMaterial(baseMaterial, segment, name, keyArg, a, b, species, hair);
 }
-void cTSCASBodyPartSystem::ApplyOutfitProperties(uint32_t id, uint8_t reset) { Iface()->ApplyOutfitProperties(id, reset); }
+void cTSCASBodyPartSystem::ApplyOutfitProperties(const char *baseMaterial, uint8_t reset)
+{
+    Iface()->ApplyOutfitProperties(baseMaterial, reset);
+}
 void cTSCASBodyPartSystem::CopyFrom(void *source, uint8_t resetBlocks, uint8_t copyWord, uint8_t copyKeys, uint8_t copyNamed,
                                     uint8_t copyItems, uint8_t copyNames5)
 {
@@ -328,12 +190,12 @@ void cTSCASBodyPartSystem::ApplyPartGuid(const uint32_t *guid, uint8_t on, uint8
 void cTSCASBodyPartSystem::ApplyGuidText(const char *text, uint32_t a, uint32_t b) { Iface()->ApplyGuidText(text, a, b); }
 void cTSCASBodyPartSystem::ClearGuidPartWeights(const uint32_t *guid) { Iface()->ClearGuidPartWeights(guid); }
 uint32_t cTSCASBodyPartSystem::IsGuidApplied(uint32_t a, uint32_t b, const char *guidText) { return Iface()->IsGuidApplied(a, b, guidText); }
-void cTSCASBodyPartSystem::ApplyModifierTexts(const StringVector *texts) { Iface()->ApplyModifierTexts(texts); }
-void cTSCASBodyPartSystem::ExportModifierTexts(StringVector *out) { Iface()->ExportModifierTexts(out); }
-void cTSCASBodyPartSystem::ApplyNamesValue0B(const StringVector *names) { Iface()->ApplyNamesValue0B(names); }
-void cTSCASBodyPartSystem::CollectNamesValue0B(StringVector *out) { Iface()->CollectNamesValue0B(out); }
-void cTSCASBodyPartSystem::ApplyNamesValue5(const StringVector *names) { Iface()->ApplyNamesValue5(names); }
-void cTSCASBodyPartSystem::CollectNamesValue5(StringVector *out) { Iface()->CollectNamesValue5(out); }
+void cTSCASBodyPartSystem::ApplyModifierTexts(const NameVector *texts) { Iface()->ApplyModifierTexts(texts); }
+void cTSCASBodyPartSystem::ExportModifierTexts(NameVector *out) { Iface()->ExportModifierTexts(out); }
+void cTSCASBodyPartSystem::ApplyNamesValue0B(const NameVector *names) { Iface()->ApplyNamesValue0B(names); }
+void cTSCASBodyPartSystem::CollectNamesValue0B(NameVector *out) { Iface()->CollectNamesValue0B(out); }
+void cTSCASBodyPartSystem::ApplyNamesValue5(const NameVector *names) { Iface()->ApplyNamesValue5(names); }
+void cTSCASBodyPartSystem::CollectNamesValue5(NameVector *out) { Iface()->CollectNamesValue5(out); }
 void cTSCASBodyPartSystem::PushKind0(const char *name) { Iface()->PushKind0(name); }
 void cTSCASBodyPartSystem::AddMorph(const char *name, float weight, uint8_t merge) { Iface()->AddMorph(name, weight, merge); }
 void cTSCASBodyPartSystem::AddNamedWeight(const char *name, float weight) { Iface()->AddNamedWeight(name, weight); }
@@ -355,13 +217,13 @@ void cTSCASBodyPartSystem::CheckRegionPairs(void *outfitA, void *outfitB, const 
 {
     Iface()->CheckRegionPairs(outfitA, outfitB, flags, out);
 }
-void cTSCASBodyPartSystem::VisitIdsF7(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5, uint32_t p6)
+void cTSCASBodyPartSystem::SetOffsetLimits(uint32_t kind, uint32_t key, const char *first, const char *second, float low, float high)
 {
-    Iface()->VisitIdsF7(p1, p2, p3, p4, p5, p6);
+    Iface()->SetOffsetLimits(kind, key, first, second, low, high);
 }
-void cTSCASBodyPartSystem::VisitIdsEA(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5, uint32_t p6)
+void cTSCASBodyPartSystem::GetOffsetLimits(uint32_t kind, uint32_t key, const char *first, const char *second, float *low, float *high)
 {
-    Iface()->VisitIdsEA(p1, p2, p3, p4, p5, p6);
+    Iface()->GetOffsetLimits(kind, key, first, second, low, high);
 }
 void cTSCASBodyPartSystem::CollectRecordTexts(ServiceStringVector *out) { Iface()->CollectRecordTexts(out); }
 void cTSCASBodyPartSystem::StoreByte129(uint8_t value) { Iface()->StoreByte129(value); }
@@ -372,9 +234,9 @@ void cTSCASBodyPartSystem::StoreBlockC8(const void *src) { Iface()->StoreBlockC8
 void cTSCASBodyPartSystem::ExportPointDeltas(void *source, void *target) { Iface()->ExportPointDeltas(source, target); }
 void cTSCASBodyPartSystem::ExportPointPositions(void *source, void *target) { Iface()->ExportPointPositions(source, target); }
 void cTSCASBodyPartSystem::ExportPositionsByUv(void *source, void *target, uint32_t mode) { Iface()->ExportPositionsByUv(source, target, mode); }
-bool cTSCASBodyPartSystem::AverageWeightedOffset(uint32_t kind, uint32_t key, uint32_t id, uint32_t morph, float *out)
+bool cTSCASBodyPartSystem::AverageWeightedOffset(uint32_t kind, uint32_t key, uint32_t id, const char *region, float *out)
 {
-    return Iface()->AverageWeightedOffset(kind, key, id, morph, out);
+    return Iface()->AverageWeightedOffset(kind, key, id, region, out);
 }
 uint8_t cTSCASBodyPartSystem::ApplyToChildren(uint32_t a, uint32_t b, void *target) { return Iface()->ApplyToChildren(a, b, target); }
 bool cTSCASBodyPartSystem::ApplyBoneAdjusts(uint32_t kind, uint32_t key, uint32_t id, void *target)

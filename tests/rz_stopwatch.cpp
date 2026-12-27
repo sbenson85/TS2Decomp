@@ -270,3 +270,27 @@ DIFF_TEST(cRZStopwatch_Elapsed, 0x1c9256)
         if (diff < 0 || diff > 2000000000 || ra < 1000000) ctx.Fail("mode 0: %u then %u", ra, rb);
     }
 }
+
+// 0x1c95cf: true when the 64-bit start counter is not zero (al only; the rest of eax is not part of the result).
+DIFF_TEST(cRZStopwatch_IsRunning, 0x1c95cf)
+{
+    auto orig = ctx.Original<bool(__thiscall *)(const void *)>(0x1c95cf);
+    std::mt19937_64 rng(0x1c95cf);
+    for (int run = 0; run < 400; ++run) {
+        cRZStopwatch w;
+        std::memset(&w, 0xa5, sizeof(w));
+        w.mMode = static_cast<int32_t>(rng());
+        w.mAccumulated = rng();
+        switch (run % 5) {
+        case 0: w.mStart = 0; break;                                // not started
+        case 1: w.mStart = 1 + (rng() & 0xfffffffe); break;         // low word only
+        case 2: w.mStart = rng() | 0x100000000ull; w.mStart &= ~0xffffffffull; break; // high word only
+        case 3: w.mStart = rng() | 0x100000001ull; break;          // both words
+        default: w.mStart = Rand64(rng, 1 + run % 63); break;
+        }
+        bool expected = orig(&w);
+        bool got = w.IsRunning();
+        ++ctx.cases;
+        if (expected != got) ctx.Fail("start %llx: original %d ours %d", w.mStart, expected, got);
+    }
+}

@@ -19,7 +19,7 @@ class cIGZFont;
 
 namespace nGZSceneGraph {
 
-class cTextureTextUpdateStrategy final : public nRZSceneGraph::cTextureUpdateStrategy {
+class cTextureTextUpdateStrategy : public nRZSceneGraph::cTextureUpdateStrategy {
 public:
     static constexpr uint32_t kSize = 0x1c;
     static constexpr uint32_t kIid = 0xcb86c1bd; // what the label helpers ask of the texture's strategy (any iid answers)

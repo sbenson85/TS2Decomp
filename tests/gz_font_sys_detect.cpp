@@ -5,7 +5,7 @@
 // The file is a fake: cRZFile::Open (0x1c285d), Read (0x1c2c6e) and Close (0x1c0faa) stand in on both sides (the
 // constructor and destructor run for real: the image's on one side, ours on the other); Open and Read answer from the case
 // (success or failure, a content of 32 bytes or a short write), and every call is logged with the file's path and its
-// arguments. The extension helper 0x1c1e0e is the image's on both sides. Compared: the kind, the call log, and the heap
+// arguments. The extension helper 0x1c1e0e is each side's own. Compared: the kind, the call log, and the heap
 // balance of each side.
 #include "code_patch.h"
 #include "difftest.h"
@@ -86,9 +86,9 @@ void Fill(std::mt19937 &g, uint8_t (&content)[32])
 
 DIFF_TEST(GZFontSys_DetectKind, 0x910b35)
 {
-    shape::StandIn open(0x1c285d, &cRZFile::Open, &StandOpen);
-    shape::StandIn read(0x1c2c6e, &cRZFile::Read, &StandRead);
-    shape::StandIn close(0x1c0faa, &cRZFile::Close, &StandClose);
+    shape::StandIn open(0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandOpen);
+    shape::StandIn read(0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), &StandRead);
+    shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandClose);
     std::mt19937 g(910);
 
     const char *const dirs[] = {"", "c:\\fonts\\", "D:\\Data.v2\\Fonts\\", "e:/fonts/", ".\\"};

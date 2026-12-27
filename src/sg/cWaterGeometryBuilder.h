@@ -28,7 +28,9 @@
 #include "game/owned.h"
 #include "rz/GameAllocator.h"
 #include "rz/RZRefCountBase.h"
+#include "misc/StartupObjects.h" // ZeroedVector20: the depth curve
 #include "rz/cRZRandom.h"
+#include "rz/cRZString.h"
 #include "sg/SGLocalString.h"
 #include "sg/cBoundingVolumeBuilder.h" // cBoundingVolumeNameLess: the subset names' case-blind order
 #include "sg/cGeometryBuilder.h"
@@ -58,13 +60,18 @@ TS2_OWNED_STATIC(float, 100d138);   // 0.6 in the image: the shallow seabed's hi
 TS2_OWNED_STATIC(float, 100d13c);   // 0.5 in the image: the shallow seabed's fade start, the deep seabed's lowest depth
 TS2_OWNED_STATIC(float, 100d140);   // 1.2 in the image: the deep seabed's full depth
 TS2_OWNED_STATIC(float, 100d168)[3]; // {0, 0, 1} in the image: every vertex's normal
+// The curve that turns a depth into a colour's alpha (slot 212's object; its points come from the render parameters).
+TS2_OWNED_STATIC(startupobj::ZeroedVector20, 10da238);
+inline startupobj::ZeroedVector20 &DepthCurve() { return ts2_rva_10da238; }
 
 namespace nTSSG {
+
+class cTerrainGeometryData;
 
 // C4250 ("inherits ... via dominance"): intended, as cTangentSpaceBuilder's; C4324: RandomBlock's alignment, intended.
 #pragma warning(push)
 #pragma warning(disable : 4250 4324)
-class cWaterGeometryBuilder final : public nGZSceneGraph::cGeometryBuilder {
+class cWaterGeometryBuilder : public nGZSceneGraph::cGeometryBuilder {
 public:
     using Vec3 = nGZCompGeom::Vec3;
     struct Vec2 {
@@ -84,7 +91,7 @@ public:
 
     // A draw group: the lot's name, its triangles (sorted numbers) and their corners (three indices each, in the same
     // order). Counted (rz::cRZRefCount: the deleting destructor 0x3b5e60, vtable 0xdbe594).
-    class cSubset final : public rz::cRZRefCount {
+    class cSubset : public rz::cRZRefCount {
     public:
         cSubset() = default;
         ~cSubset() override = default;
@@ -107,7 +114,7 @@ public:
     ~cWaterGeometryBuilder() override;     // 0x3b5b80 (deleting 0x3b5f70)
 
     // ---- the persist face (+0xc) ----
-    void Read(ifaces::cIGZPersistReader *reader) override;  // shared_vf_3b7bd0: the record, then cGeometryBuilder's
+    void Read(ifaces::cIGZPersistReader *reader) override;  // shared_vf_3b7bd0 (0x3b7bd0): the record, then cGeometryBuilder's
     cPersistTypeInfo GetTypeInfo() override;                // 0x3b94e0: {"cWaterGeometryBuilder", kClassId, 1}
     void Write(ifaces::cIGZPersistWriter *writer) override; // 0x3b95c0
 
@@ -186,7 +193,7 @@ public:
     cIGZUnknown *mService = nullptr;                 // +0x134 counted: the placement service
     cIGZUnknown *mPainter = nullptr;                 // +0x138 counted: its terrain painter
     cIGZUnknown *mTerrain = nullptr;                 // +0x13c counted: the cTerrain
-    cIGZUnknown *mGrid = nullptr;                    // +0x140 counted: the terrain's cTerrainGeometryData
+    cTerrainGeometryData *mGrid = nullptr;           // +0x140 counted: the terrain's grid
 };
 #pragma warning(pop)
 

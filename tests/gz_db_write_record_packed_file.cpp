@@ -20,23 +20,20 @@ using BoolU32Fn = bool (__thiscall *)(void *, uint32_t);
 using BoolI32Fn = bool (__thiscall *)(void *, int32_t);
 using BoolVoidU32Fn = bool (__thiscall *)(void *, void *, uint32_t);
 
-using GetFieldMember = bool (cGZDBWriteRecordPackedFile::*)(void *, uint32_t);
-using U32Member = uint32_t (cGZDBWriteRecordPackedFile::*)();
-using BoolU32Member = bool (cGZDBWriteRecordPackedFile::*)(uint32_t);
-using BoolI32Member = bool (cGZDBWriteRecordPackedFile::*)(int32_t);
+using A = cGZDBWriteRecordPackedFileAdapters;
+
+// Slots: the record face's GetAccessFlags; the primary's raw read and stream-like part.
+constexpr size_t kAccessFlagsSlot = 5;
+constexpr size_t kGetFieldVoidSlot = 27;
+constexpr size_t kGetSizeSlot = 52;
+constexpr size_t kGetPositionSlot = 54;
+constexpr size_t kSeekAbsoluteSlot = 55;
+constexpr size_t kSeekRelativeSlot = 56;
 
 constexpr size_t kBytes = 0x300;
 constexpr size_t kSinkObj = 0x80; // fake sink object (vtable pointer at its +0)
 constexpr size_t kBufBase = 0x100; // the buffer's start is inside [kBufBase, kBufBase + 0x40)
 constexpr size_t kOut = 0x200;     // GetFieldVoid's output (at most 0x80 bytes are written)
-
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
 
 cGZDBWriteRecordPackedFile *Obj(void *p)
 {
@@ -116,8 +113,8 @@ Tables MakeTables(const difftest::Context &ctx)
 {
     Tables t{};
     std::memcpy(t.primary, ctx.image.At(cGZDBWriteRecordPackedFile::kVTable), sizeof(t.primary));
-    std::memcpy(t.sub, ctx.image.At(cGZDBWriteRecordPackedFile::kSubVTable), sizeof(t.sub));
-    t.sub[cGZDBWriteRecordPackedFile::kAccessFlagsSlot] = reinterpret_cast<void *>(&RecordAccess);
+    std::memcpy(t.sub, ctx.image.At(cGZDBWriteRecordPackedFile::kRecordVTable), sizeof(t.sub));
+    t.sub[kAccessFlagsSlot] = reinterpret_cast<void *>(&RecordAccess);
     return t;
 }
 
@@ -244,8 +241,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetFieldVoid, 0x9abd70)
     auto orig = ctx.Original<BoolVoidU32Fn>(0x9abd70);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[cGZDBWriteRecordPackedFile::kGetFieldVoidSlot] =
-        Addr(static_cast<GetFieldMember>(&cGZDBWriteRecordPackedFile::GetFieldVoid));
+    routed.primary[kGetFieldVoidSlot] =
+        reinterpret_cast<void *>(&A::GetFieldVoid);
     std::mt19937 rng(0x0a27);
     for (int i = 0; i < 800; ++i) {
         Scene s = MakeScene(rng);
@@ -254,8 +251,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetFieldVoid, 0x9abd70)
         s.sinkRet = PickWord(rng);
         uint32_t beginOffset, capacity;
         SetBuffer(rng, s, beginOffset, capacity);
-        // Positions: small (inside or just past the buffer), a wrap just below zero (reaching back through the
-        // buffer's start, which the arena has room for), or any value.
+        // Positions: small (inside or just past the buffer), a wrap just below zero, or any value.
         switch (rng() % 3) {
         case 0: s.position = static_cast<uint32_t>(rng() % (capacity + 4)); break;
         case 1: s.position = 0u - static_cast<uint32_t>(rng() % (beginOffset + 1)); break;
@@ -271,16 +267,21 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetFieldVoid, 0x9abd70)
         }
         bool passes = (s.position + s.arg) <= capacity;
         if (passes && s.arg > 0x80) s.arg = 0;
+        // Narrowed (docs/verification.md): when position + size wraps past 4 GB the original's check passes and it
+        // reads before the buffer; ours refuses. Without a sink the size reaches nothing else, so the original is run
+        // with a size that fails its check (all ones: the position is near 4 GB, so the sum stays far past the buffer).
+        bool wraps = !s.hasSink && s.position + s.arg < s.position;
         // The output region starts zeroed in every run, so unwritten bytes compare equal.
         uint32_t size = s.arg;
+        uint32_t origSize = wraps ? 0xffffffffu : size;
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return orig(self, self + kOut, size);
+            return orig(self, self + kOut, origSize);
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return Obj(self)->GetFieldVoid(self + kOut, size);
+            return A::GetFieldVoid(Obj(self), nullptr, self + kOut, size);
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<BoolVoidU32Fn>(self, cGZDBWriteRecordPackedFile::kGetFieldVoidSlot)(self, self + kOut, size);
+            return VirtualSlot<BoolVoidU32Fn>(self, kGetFieldVoidSlot)(self, self + kOut, size);
         });
         Compare(ctx, "GetFieldVoid", a, b, c);
     }
@@ -292,7 +293,7 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetSize, 0x9acb80)
     auto orig = ctx.Original<U32Fn>(0x9acb80);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[cGZDBWriteRecordPackedFile::kGetSizeSlot] = Addr(static_cast<U32Member>(&cGZDBWriteRecordPackedFile::GetSize));
+    routed.primary[kGetSizeSlot] = reinterpret_cast<void *>(&A::GetSize);
     std::mt19937 rng(0x0a52);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -303,9 +304,9 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetSize, 0x9acb80)
         SetBuffer(rng, s, beginOffset, capacity);
         s.position = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->GetSize(); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return A::GetSize(Obj(self), nullptr); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<U32Fn>(self, cGZDBWriteRecordPackedFile::kGetSizeSlot)(self);
+            return VirtualSlot<U32Fn>(self, kGetSizeSlot)(self);
         });
         Compare(ctx, "GetSize", a, b, c);
     }
@@ -317,8 +318,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetPosition, 0x9ac910)
     auto orig = ctx.Original<U32Fn>(0x9ac910);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[cGZDBWriteRecordPackedFile::kGetPositionSlot] =
-        Addr(static_cast<U32Member>(&cGZDBWriteRecordPackedFile::GetPosition));
+    routed.primary[kGetPositionSlot] =
+        reinterpret_cast<void *>(&A::GetPosition);
     std::mt19937 rng(0x0a91);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -329,9 +330,9 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_GetPosition, 0x9ac910)
         SetBuffer(rng, s, beginOffset, capacity);
         s.position = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->GetPosition(); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return A::GetPosition(Obj(self), nullptr); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<U32Fn>(self, cGZDBWriteRecordPackedFile::kGetPositionSlot)(self);
+            return VirtualSlot<U32Fn>(self, kGetPositionSlot)(self);
         });
         Compare(ctx, "GetPosition", a, b, c);
     }
@@ -343,8 +344,8 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SeekAbsolute, 0x9afac0)
     auto orig = ctx.Original<BoolU32Fn>(0x9afac0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[cGZDBWriteRecordPackedFile::kSeekAbsoluteSlot] =
-        Addr(static_cast<BoolU32Member>(&cGZDBWriteRecordPackedFile::SeekAbsolute));
+    routed.primary[kSeekAbsoluteSlot] =
+        reinterpret_cast<void *>(&A::SeekAbsolute);
     std::mt19937 rng(0x0ab1);
     for (int i = 0; i < 600; ++i) {
         Scene s = MakeScene(rng);
@@ -358,9 +359,9 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SeekAbsolute, 0x9afac0)
         s.arg = (rng() % 3 == 0) ? s.sinkRet : PickWord(rng);
         uint32_t position = s.arg;
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, position); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SeekAbsolute(position); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return A::SeekAbsolute(Obj(self), nullptr, position); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<BoolU32Fn>(self, cGZDBWriteRecordPackedFile::kSeekAbsoluteSlot)(self, position);
+            return VirtualSlot<BoolU32Fn>(self, kSeekAbsoluteSlot)(self, position);
         });
         Compare(ctx, "SeekAbsolute", a, b, c);
     }
@@ -373,14 +374,14 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SeekRelative, 0x9afb90)
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
     // SeekRelative calls this's GetPosition and SeekAbsolute through the vtable, so route all three.
-    routed.primary[cGZDBWriteRecordPackedFile::kSeekRelativeSlot] =
-        Addr(static_cast<BoolI32Member>(&cGZDBWriteRecordPackedFile::SeekRelative));
-    routed.primary[cGZDBWriteRecordPackedFile::kGetPositionSlot] =
-        Addr(static_cast<U32Member>(&cGZDBWriteRecordPackedFile::GetPosition));
-    routed.primary[cGZDBWriteRecordPackedFile::kSeekAbsoluteSlot] =
-        Addr(static_cast<BoolU32Member>(&cGZDBWriteRecordPackedFile::SeekAbsolute));
+    routed.primary[kSeekRelativeSlot] =
+        reinterpret_cast<void *>(&A::SeekRelative);
+    routed.primary[kGetPositionSlot] =
+        reinterpret_cast<void *>(&A::GetPosition);
+    routed.primary[kSeekAbsoluteSlot] =
+        reinterpret_cast<void *>(&A::SeekAbsolute);
     Tables fake = MakeTables(ctx);
-    fake.primary[cGZDBWriteRecordPackedFile::kSeekAbsoluteSlot] = reinterpret_cast<void *>(&RecordSeekFake);
+    fake.primary[kSeekAbsoluteSlot] = reinterpret_cast<void *>(&RecordSeekFake);
     std::mt19937 rng(0x0ac3);
     static const int32_t edges[] = {0, 1, -1, 2, -2, INT_MAX, INT_MIN, 0x7ffffff0, -0x7ffffff0};
     for (int i = 0; i < 800; ++i) {
@@ -400,15 +401,15 @@ DIFF_TEST(cGZDBWriteRecordPackedFile_SeekRelative, 0x9afb90)
         // The sink's answer to SeekAbsolute matches the position in a third of the trials.
         if (rng() % 3 == 0) s.sinkRet = static_cast<uint32_t>(s.position + offset);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, offset); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SeekRelative(offset); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return A::SeekRelative(Obj(self), nullptr, offset); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<BoolI32Fn>(self, cGZDBWriteRecordPackedFile::kSeekRelativeSlot)(self, offset);
+            return VirtualSlot<BoolI32Fn>(self, kSeekRelativeSlot)(self, offset);
         });
         Compare(ctx, "SeekRelative", a, b, c);
         // With a fake SeekAbsolute in primary slot 55, the call must go through the vtable: both the original and
         // ours must hand the fake the same position.
         auto d = Run(fake, s, [&](uint8_t *self) -> uint64_t { return orig(self, offset); });
-        auto e = Run(fake, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SeekRelative(offset); });
+        auto e = Run(fake, s, [&](uint8_t *self) -> uint64_t { return A::SeekRelative(Obj(self), nullptr, offset); });
         Compare2(ctx, "SeekRelative via fake SeekAbsolute", d, e);
     }
 }

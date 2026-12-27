@@ -1,5 +1,5 @@
 #pragma once
-// nTSWorld::cWorldDB (lane JC): the world database service (system service id 0x4a037ee3, priority -1,000,001; class id
+// nTSWorld::cWorldDB (RVAs 1.18.0.187): the world database service (system service id 0x4a037ee3, priority -1,000,001; class id
 // 0x49ff7d76, cIWorldDB iid 0x49ff7d6f). 0xd4 bytes, /O2. It holds the lot's bounds and level range, the tile grids of the
 // floors (pattern ids and rotations of two layers, elevations, visibility, a byte grid, the objects on each tile, deck
 // foundation markers, awnings), the world objects the framework makes (terrain, roofs, pools, partitions, ...) and the
@@ -21,10 +21,13 @@
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZSerializable.h"
+#include "gz/PadSlots.h"
 #include "gz/cIGZUnknown.h"
 #include "game/vtable.h"
 #include "rz/RZSystemServiceBase.h"
 #include "rz/cRZString.h"
+#include "sg/FootprintRects.h" // slot 21 takes an object's footprint rectangles
+#include "ts/cCheatCommand.h"
 #include "world/c3DArray.h"
 #include "world/cStringMap.h"
 #include "world/cVertexLayer.h"
@@ -33,9 +36,14 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <vector>
 
 class cIGZString;
+class cIPatternProduct;
+class cITSCatalog;
+class cITSLotInfo;
+class cITSNeighborhood;
 
 namespace nTSWorld {
 
@@ -72,10 +80,6 @@ struct WorldPoint {
     int32_t level;
 };
 
-// A rectangle in world units (x0, y0, x1, y1): Slot21's footprint.
-struct WorldRect {
-    float x0, y0, x1, y1;
-};
 
 // A pattern name: the pattern table's interned text (null for none). Returned by value (through the hidden pointer).
 struct WorldName {
@@ -111,7 +115,7 @@ struct WorldString {
 };
 static_assert(sizeof(WorldString) == 0x20, "cRZString");
 
-// A counted pointer to a framework object, a grid or a table (AddRef slot 1, Release slot 2 through its own vtable).
+// A counted pointer to a framework object, a grid or a table (AddRef / Release through cIGZUnknown).
 template <class T> class WorldRef {
 public:
     WorldRef() = default;
@@ -119,41 +123,139 @@ public:
     WorldRef &operator=(const WorldRef &) = delete;
     ~WorldRef() noexcept(false)
     {
-        if (mObject) ReleaseOf(mObject);
+        if (T *const obj = Get()) obj->Release();
     }
     // The new one counted and stored, then the old one released; nothing for the same pointer.
-    void Assign(T *object)
+    void Assign(T *ptr)
     {
-        T *const old = mObject;
-        if (object == old) return;
-        if (object) AddRefOf(object);
-        mObject = object;
-        if (old) ReleaseOf(old);
+        T *const old = Get();
+        if (ptr == old) return;
+        if (ptr) ptr->AddRef();
+        mObject = ptr;
+        if (old) old->Release();
     }
     // The held one released, the member nulled first.
     void Clear()
     {
-        if (T *const old = mObject) {
+        if (T *const old = Get()) {
             mObject = nullptr;
-            ReleaseOf(old);
+            old->Release();
         }
     }
-    // For an out-parameter (CreateInstance): what is held released (nulled first), the slot handed out.
+    // For an out-parameter (CreateInstance / GetClassObject): what is held is released (nulled first),
+    // and the underlying void* slot is handed out directly without pointer-punning.
     void **Out()
     {
         Clear();
-        return reinterpret_cast<void **>(&mObject);
+        return &mObject;
     }
-    T *Get() const { return mObject; }
-    T *operator->() const { return mObject; }
+    T *Get() const { return static_cast<T *>(mObject); }
+    T *operator->() const { return static_cast<T *>(mObject); }
     explicit operator bool() const { return mObject != nullptr; }
 
 private:
-    static void AddRefOf(T *object) { VirtualCall<uint32_t(__thiscall *)(void *), 1>(object); }
-    static void ReleaseOf(T *object) { VirtualCall<uint32_t(__thiscall *)(void *), 2>(object); }
-    T *mObject = nullptr;
+    void *mObject = nullptr;
 };
-static_assert(sizeof(WorldRef<void>) == 4, "WorldRef");
+static_assert(sizeof(WorldRef<cIGZUnknown>) == 4, "WorldRef");
+
+class cIWorldDB;
+
+// The framework's world objects (terrain, roofs, pools, partitions, outside support, the proxy manager) share slots 3 and 4:
+// Init and Shutdown run by the database's own (results unused).
+class cIWorldObject : public cIGZUnknown {
+public:
+    virtual bool Init() = 0;     // 3
+    virtual bool Shutdown() = 0; // 4
+};
+
+// The records cWorldTerrain's slots take.
+struct TerrainPoint {
+    int32_t x, y;
+};
+struct TerrainRect {
+    int32_t x0, y0, x1, y1; // paint vertices, inclusive
+};
+struct TerrainTileQuarter {
+    int32_t x, y;  // the tile
+    uint32_t side; // 0-3: which of its four triangles
+};
+struct TerrainPlane {
+    float a, b, c, d;
+};
+// The vectors the terrain hands out or grows come from the allocator service.
+template <class T> using TerrainList = std::vector<T, GZServiceAllocator<T>>;
+struct TerrainHeightChange {
+    int32_t x, y;
+    float previous, current;
+};
+
+// nTSWorld::cWorldTerrain (framework class 0x4b58975b, iid 0xeb589762; the face at +8): the lot's corner heights, its water
+// and its terrain paint (world/cWorldTerrain.h).
+class cIWorldTerrain : public cIWorldObject {
+public:
+    virtual bool Write(void *segment) = 0;                                    // 5
+    virtual bool Load(void *segment, cITSLotInfo *lot) = 0;                   // 6 (the lot may be null)
+    virtual bool CreateForLot(int32_t lotId, void *segment) = 0;              // 7
+    virtual bool CreateFromSegment(int32_t lotId, void *segment) = 0;         // 8 (lots flagged 0x80)
+    virtual void SetSize(int32_t width, int32_t height) = 0;                  // 9
+    virtual void SetHeight(int32_t x, int32_t y, float height) = 0;           // 10
+    virtual float GetHeightAt(float x, float y) = 0;                          // 11: interpolated
+    virtual float GetHeight(int32_t x, int32_t y) = 0;                        // 12: the corner height
+    virtual bool IsAboveGround(int32_t x, int32_t y) = 0;                     // 13
+    virtual bool IsWater(int32_t x, int32_t y) = 0;                           // 14
+    virtual float GetWaterSurfaceOffset() = 0;                                // 15
+    virtual float GetWaterDepthThreshold() = 0;                               // 16
+    virtual void UpdateWater(const TerrainList<TerrainPoint> &points, bool flatten,
+                             TerrainList<TerrainHeightChange> &changes) = 0;  // 17
+    virtual uint8_t GetPaintLayer(const cIGZString &name) = 0;                // 18: added when new
+    virtual void GetPaintLayerName(uint8_t layer, cIGZString *out) = 0;       // 19
+    virtual uint32_t GetPaintLayerCount() = 0;                                // 20
+    virtual bool UsesPaint(const cIGZString &name) = 0;                       // 21
+    virtual int32_t GetVerticesPerTile() = 0;                                 // 22
+    virtual void AddPaint(uint8_t layer, int32_t x, int32_t y, uint8_t add, uint8_t reduceOthers) = 0; // 23
+    virtual void SetPaint(uint8_t layer, int32_t x, int32_t y, uint8_t value) = 0;      // 24
+    virtual void ReducePaint(int32_t x, int32_t y, uint8_t amount) = 0;                 // 25
+    virtual void ClearPaint(int32_t x, int32_t y) = 0;                                  // 26
+    virtual void RemovePaint(uint8_t layer, int32_t x, int32_t y, uint8_t amount) = 0;  // 27
+    virtual void RemovePaintLayer(uint8_t layer) = 0;                                   // 28
+    virtual void NormalizePaint(const TerrainRect &rect) = 0;                           // 29
+    virtual uint8_t GetPaintWeight(uint8_t layer, int32_t x, int32_t y) = 0;            // 30
+    virtual uint8_t GetPaintTotal(int32_t x, int32_t y) = 0;                            // 31
+    virtual void GetVertexLayers(int32_t x, int32_t y, TerrainList<uint8_t> &layers) = 0;   // 32
+    virtual void GetTileLayers(const TerrainPoint &tile, TerrainList<uint8_t> &layers) = 0; // 33
+    virtual uint8_t *GetPaintWeights(uint8_t layer) = 0;                                // 34
+    virtual bool VertexHasPaint(uint8_t layer, int32_t x, int32_t y) = 0;               // 35
+    virtual void FadePaintByPlane(const TerrainTileQuarter &quarter, const TerrainPlane &plane) = 0; // 36
+    virtual void ClearTileQuarterPaint(const TerrainTileQuarter &quarter) = 0;          // 37
+    virtual void GetVertexPosition(int32_t x, int32_t y, float *outX, float *outY) = 0; // 38; eax-ignored: eax holds outY (the last argument); no result
+    virtual void PaintLotTerrain(cITSLotInfo *lot) = 0;                                 // 39
+    virtual void GetBasePaintName(cIGZString &out) = 0;                                 // 40
+};
+
+// nTSWorld::cWorldRoof, cWorldPool and cWorldCurvedPool (classes 0xab9406aa, 0x0c900fdb, 0x916da14d): saved, loaded and
+// emptied with the database.
+class cIWorldLayer : public cIWorldObject {
+public:
+    virtual void Write(void *writer) = 0;  // 5
+    virtual void Load(void *segment) = 0;  // 6
+    virtual void Reset() = 0;              // 7: emptied (Create)
+};
+
+// nTSWorld::cWorldOutsideSupport (class 0xb21f9b20; world/cWorldOutsideSupport.h): slot 5 rebuilds, slot 6 clears.
+class cIWorldOutsideSupport;
+
+// nTSWorld::cProxyManager (class 0x8ce45d10, iid 0x8ce45d17): made for one save or load, then released.
+class cIWorldProxies : public cIWorldObject {
+public:
+    virtual bool Write(void *writer) = 0;           // 5: 0x81cfc0
+    virtual bool Read(void *segment) = 0;           // 6: 0x81af70
+    virtual void CollectFrom(cIWorldDB *world) = 0; // 7: 0x81b7e0 (Save, before slot 5)
+    virtual bool ApplyTo(cIWorldDB *world) = 0;     // 8: 0x81c2e0 (Load, after slot 6)
+};
+
+// nTSWorld::cPartitionManager (framework class 0x6ca2a642, iid 0x6ca2a64e): the wall and room partitions
+// (world/cPartitionManager.h).
+class cIPartitionManager;
 
 // nTSWorld::cIWorldDB (iid 0x49ff7d6f): slots 6-100 after cIGZSerializable.
 class cIWorldDB : public cIGZSerializable {
@@ -161,10 +263,10 @@ public:
     virtual void SetBounds(int32_t minX, int32_t minY, int32_t maxX, int32_t maxY) = 0;         // 6
     virtual void SetLevels(int32_t minLevel, int32_t maxLevel) = 0;                             // 7
     virtual bool Save(void *writer, bool skipObjects) = 0;                                      // 8
-    virtual uint32_t Load(uint32_t a, uint32_t b) = 0;                                          // 9 (game code)
+    virtual bool Load(void *segment, cITSLotInfo *lot) = 0;                                     // 9
     virtual bool Reset() = 0;                                                                   // 10
-    virtual uint32_t Create(uint32_t a, uint32_t b, uint32_t c) = 0;                            // 11 (game code)
-    virtual void Slot12(uint32_t a) = 0;                                                        // 12
+    virtual bool Create(int32_t lotId, void *segment, uint32_t rotation) = 0;                   // 11
+    virtual void PlaceLotEdgeObjects(uint32_t lotId) = 0;                                       // 12
     virtual void SetFloorPattern(const WorldName *name, const WorldTile *tile) = 0;             // 13
     virtual void SetFloorRotation(const uint16_t *rotation, const WorldTile *tile) = 0;         // 14
     virtual void SetFloorPatternB(const WorldName *name, const WorldTile *tile) = 0;            // 15
@@ -173,7 +275,7 @@ public:
     virtual void SetFloorElevation(float elevation, const WorldTile *tile) = 0;                 // 18
     virtual void SetFloorElevationQuiet(float elevation, const WorldTile *tile) = 0;            // 19
     virtual void SetFloorVisibility(uint8_t visible, const WorldTile *tile) = 0;                // 20
-    virtual void AddObjectRects(int32_t id, const std::vector<WorldRect> *rects, int32_t level) = 0; // 21
+    virtual void AddObjectRects(int32_t id, const FootprintRects *rects, int32_t level) = 0; // 21
     virtual void AddObjectAt(int32_t id, const WorldPoint *point) = 0;                          // 22
     virtual void RemoveObject(int32_t id) = 0;                                                  // 23
     virtual bool GetObjectCells(int32_t id, WorldCellList *cells) = 0;                          // 24
@@ -187,14 +289,14 @@ public:
     virtual void SetMinGrade(int32_t value) = 0;                                                // 32
     virtual void SetName(cIGZString *name) = 0;                                                 // 33
     virtual bool PostsMessages() = 0;                                                           // 34
-    virtual void *GetTerrain() = 0;                                                             // 35
-    virtual void *GetRoofs() = 0;                                                               // 36
-    virtual void *GetPools() = 0;                                                               // 37
-    virtual void *GetCurvedPools() = 0;                                                         // 38
-    virtual void *GetPartitions() = 0;                                                          // 39
+    virtual cIWorldTerrain *GetTerrain() = 0;                                                   // 35
+    virtual cIWorldLayer *GetRoofs() = 0;                                                       // 36
+    virtual cIWorldLayer *GetPools() = 0;                                                       // 37
+    virtual cIWorldLayer *GetCurvedPools() = 0;                                                 // 38
+    virtual cIPartitionManager *GetPartitions() = 0;                                            // 39
     virtual WorldName GetEmptyPatternName() = 0;                                                // 40
     virtual WorldName GetDefaultPatternName() = 0;                                              // 41
-    virtual void *StoreVTable(void *target) = 0; // 42: returns target (the original leaves it in eax)
+    virtual WorldName GetUnderlayPatternName() = 0;                                             // 42
     virtual WorldName GetFloorPatternName(const WorldTile *tile) = 0;                           // 43
     virtual uint32_t GetFloorRotation(const WorldTile *tile) = 0;                               // 44
     virtual WorldName GetFloorPatternNameB(const WorldTile *tile) = 0;                          // 45
@@ -208,7 +310,7 @@ public:
     virtual bool HasAnyFloorOrGround(const WorldTile *tile, int8_t mask, bool checkVisible) = 0; // 53
     virtual bool HasFloorAbove(const WorldTile *tile, int8_t mask, bool checkVisible) = 0;      // 54
     virtual bool HasAnyFloorAbove(const WorldTile *tile, int8_t mask, bool checkVisible) = 0;   // 55
-    virtual bool TerrainSlot13(const WorldTile *tile) = 0;                                      // 56
+    virtual bool IsAboveGround(const WorldTile *tile) = 0;                                      // 56
     virtual bool GetByteTile(const WorldTile *tile) = 0;                                        // 57
     virtual uint32_t GetDeckFoundation(const WorldTile *tile) = 0;                              // 58
     virtual uint32_t GetAwning(const WorldTile *tile) = 0;                                      // 59
@@ -252,7 +354,7 @@ public:
     virtual uint8_t UnevenTilesFloorable() = 0; // 97: the byte as stored (DoMessage copies the setting's byte)
     virtual int32_t GetMinGrade() = 0;                                                          // 98
     virtual bool GetName(cIGZString *out) = 0;                                                  // 99
-    virtual void *GetOutsideSupport() = 0;                                                      // 100
+    virtual cIWorldOutsideSupport *GetOutsideSupport() = 0;                                     // 100
 };
 
 class cWorldDB : public rz::cRZSystemService, public cIWorldDB, public cIGZMessageTarget2 {
@@ -299,10 +401,10 @@ public:
     void SetBounds(int32_t minX, int32_t minY, int32_t maxX, int32_t maxY) override;
     void SetLevels(int32_t minLevel, int32_t maxLevel) override;
     bool Save(void *writer, bool skipObjects) override;
-    uint32_t Load(uint32_t a, uint32_t b) override;
+    bool Load(void *segment, cITSLotInfo *lot) override;
     bool Reset() override;
-    uint32_t Create(uint32_t a, uint32_t b, uint32_t c) override;
-    void Slot12(uint32_t a) override;
+    bool Create(int32_t lotId, void *segment, uint32_t rotation) override;
+    void PlaceLotEdgeObjects(uint32_t lotId) override;
     void SetFloorPattern(const WorldName *name, const WorldTile *tile) override;
     void SetFloorRotation(const uint16_t *rotation, const WorldTile *tile) override;
     void SetFloorPatternB(const WorldName *name, const WorldTile *tile) override;
@@ -311,7 +413,7 @@ public:
     void SetFloorElevation(float elevation, const WorldTile *tile) override;
     void SetFloorElevationQuiet(float elevation, const WorldTile *tile) override;
     void SetFloorVisibility(uint8_t visible, const WorldTile *tile) override;
-    void AddObjectRects(int32_t id, const std::vector<WorldRect> *rects, int32_t level) override;
+    void AddObjectRects(int32_t id, const FootprintRects *rects, int32_t level) override;
     void AddObjectAt(int32_t id, const WorldPoint *point) override;
     void RemoveObject(int32_t id) override;
     bool GetObjectCells(int32_t id, WorldCellList *cells) override;
@@ -327,14 +429,14 @@ public:
     void SetMinGrade(int32_t value) override;
     void SetName(cIGZString *name) override;
     bool PostsMessages() override;
-    void *GetTerrain() override;
-    void *GetRoofs() override;
-    void *GetPools() override;
-    void *GetCurvedPools() override;
-    void *GetPartitions() override;
+    cIWorldTerrain *GetTerrain() override;
+    cIWorldLayer *GetRoofs() override;
+    cIWorldLayer *GetPools() override;
+    cIWorldLayer *GetCurvedPools() override;
+    cIPartitionManager *GetPartitions() override;
     WorldName GetEmptyPatternName() override;
     WorldName GetDefaultPatternName() override;
-    void *StoreVTable(void *target) override;
+    WorldName GetUnderlayPatternName() override;
     WorldName GetFloorPatternName(const WorldTile *tile) override;
     uint32_t GetFloorRotation(const WorldTile *tile) override;
     WorldName GetFloorPatternNameB(const WorldTile *tile) override;
@@ -348,7 +450,7 @@ public:
     bool HasAnyFloorOrGround(const WorldTile *tile, int8_t mask, bool checkVisible) override;
     bool HasFloorAbove(const WorldTile *tile, int8_t mask, bool checkVisible) override;
     bool HasAnyFloorAbove(const WorldTile *tile, int8_t mask, bool checkVisible) override;
-    bool TerrainSlot13(const WorldTile *tile) override;
+    bool IsAboveGround(const WorldTile *tile) override;
     bool GetByteTile(const WorldTile *tile) override;
     uint32_t GetDeckFoundation(const WorldTile *tile) override;
     uint32_t GetAwning(const WorldTile *tile) override;
@@ -392,7 +494,7 @@ public:
     uint8_t UnevenTilesFloorable() override;
     int32_t GetMinGrade() override;
     bool GetName(cIGZString *out) override;
-    void *GetOutsideSupport() override;
+    cIWorldOutsideSupport *GetOutsideSupport() override;
 
     // ---- cIGZMessageTarget2 (+0x20) ----
     bool DoMessage(void *message) override; // 0xd0db70
@@ -402,14 +504,19 @@ public:
     void SetPatternByNameImplB(const WorldName *name, const WorldTile *tile); // 0xd127b0
     void SetElevationImpl(float elevation, const WorldTile *tile);           // 0xd12bd0
     void SetByteTileImpl(uint8_t value, const WorldTile *tile);              // 0xd13290
-    void AddObjectRectsImpl(int32_t id, const std::vector<WorldRect> *rects, int32_t level); // 0xd0d400
+    void AddObjectRectsImpl(int32_t id, const FootprintRects *rects, int32_t level); // 0xd0d400
     void AddObjectAtImpl(int32_t id, const WorldPoint *point);                // 0xd0d330
-    WorldName PatternName(const uint32_t *id);                                // 0xd0df10: the pattern table's slot 8
+    bool IsInsideCell(const WorldCell &cell);                                 // IsInside (slot 71) for a cell
+    WorldName PatternName(uint16_t id);                                       // 0xd0df10: the pattern table's slot 8
     uint16_t PatternId(const WorldName *name);                                // 0xd0e1d0: its slot 7, 0 for 0xffff
     void UsePatternName(const WorldName *oldName, const WorldName *newName, uint8_t segments); // 0xd138d0
     bool FloorSegments(const WorldTile *tile, int8_t mask, bool want, bool checkVisible);   // 0xd0e4f0
     void SetLevelsImpl(int32_t minLevel, int32_t maxLevel);                   // 0xd13230
+    void VisibilityFromBytes(ByteGrid *bytes);                                // 0xd137b0: an older save's visibility
     void ResizeGrids();                                                       // 0xd11e80
+    void ShiftLevels(int32_t delta, bool top);                                // 0xd0d040
+    static void SetUpStatics();                                               // 0xd15080 (__cdecl): Init's cheats
+    static void RebuildDerived(cWorldDB *db);                                 // 0xd17090 (__cdecl)
     void PostTerrainElevation(float elevation, const WorldTile *tile);        // 0xd11150
 
     cIWorldDB *World() { return this; }
@@ -422,17 +529,17 @@ public:
     uint32_t mMaxTerrainGrade = 5;                 // 0x40 the setting "maxTerrainGrade" (DoMessage 0x2c02eff6)
     float mLevelHeight = 0.1875f;                  // 0x44
     uint8_t mUnevenTilesFloorable = 1;             // 0x48 the setting "unevenTilesFloorable" (DoMessage 0x0c02efce)
-    std::set<uint32_t> mMessageIds;                // 0x4c the messages it takes ({0xad})
+    MessageIdSet mMessageIds;                // 0x4c the messages it takes ({0xad})
     bool mInitialized = false;                     // 0x54 (Init sets it, Shutdown clears it)
     bool mPostMessages = false;                    // 0x55 (slot 34; Reset clears it)
     WorldString mName;                             // 0x58 (slots 33 / 99; written when mHasName)
     bool mHasName = false;                         // 0x78
-    WorldRef<void> mTerrain;                       // 0x7c framework class 0x4b58975b (cWorldTerrain)
-    WorldRef<void> mRoofs;                         // 0x80 class 0xab9406aa (cWorldRoof)
-    WorldRef<void> mPools;                         // 0x84 class 0x0c900fdb (cWorldPool)
-    WorldRef<void> mCurvedPools;                   // 0x88 class 0x916da14d (cWorldCurvedPool)
-    WorldRef<void> mPartitions;                    // 0x8c class 0x6ca2a642 (cPartitionManager)
-    WorldRef<void> mOutsideSupport;                // 0x90 class 0xb21f9b20 (cWorldOutsideSupport)
+    WorldRef<cIWorldTerrain> mTerrain; // 0x7c framework class 0x4b58975b (cWorldTerrain)
+    WorldRef<cIWorldLayer> mRoofs; // 0x80 class 0xab9406aa (cWorldRoof)
+    WorldRef<cIWorldLayer> mPools; // 0x84 class 0x0c900fdb (cWorldPool)
+    WorldRef<cIWorldLayer> mCurvedPools; // 0x88 class 0x916da14d (cWorldCurvedPool)
+    WorldRef<cIPartitionManager> mPartitions; // 0x8c class 0x6ca2a642 (cPartitionManager)
+    WorldRef<cIWorldOutsideSupport> mOutsideSupport; // 0x90 class 0xb21f9b20 (cWorldOutsideSupport)
     WorldRef<PatternGrid> mPatterns;               // 0x94
     WorldRef<RotationGrid> mRotations;             // 0x98
     WorldRef<PatternGrid> mPatternsB;              // 0x9c
@@ -447,7 +554,7 @@ public:
     WorldRef<cVertexLayer> mObjectIndex;           // 0xc4 object id <-> vertex (world/cVertexLayer.h)
     WorldRef<DeckGrid> mDeckFoundations;           // 0xc8
     WorldRef<AwningGrid> mAwnings;                 // 0xcc
-    WorldRef<void> mProxies;                       // 0xd0 framework class 0x8ce45d10 (cProxyManager), only during Save
+    WorldRef<cIWorldProxies> mProxies; // 0xd0 framework class 0x8ce45d10 (cProxyManager), only during Save
 };
 static_assert(sizeof(cWorldDB) == cWorldDB::kSize, "cWorldDB size");
 static_assert(offsetof(cWorldDB, mMinX) == 0x24 && offsetof(cWorldDB, mMaxLevel) == 0x38, "bounds");
@@ -462,15 +569,74 @@ static_assert(offsetof(cWorldDB, mPatternTable) == 0xc0 && offsetof(cWorldDB, mP
 // The hook's entry point: the constructor (placement new of ours).
 struct cWorldDBAdapters {
     static cWorldDB *__fastcall Construct(void *memory, void *edx); // 0xd0b6c0
-    // The helpers Load (0xd0fb30) and Create (0xd0ef80), still game code, call directly on our objects (`this` the
-    // primary face).
-    static uint16_t __fastcall PatternId(cWorldDB *self, void *edx, const WorldName *name); // 0xd0e1d0
-    static void __fastcall SetPatternByNameB(cWorldDB *self, void *edx, const WorldName *name,
-                                             const WorldTile *tile); // 0xd127b0
-    static void __fastcall SetLevels(cWorldDB *self, void *edx, int32_t minLevel, int32_t maxLevel); // 0xd13230
-    static void __fastcall SetByteTile(cWorldDB *self, void *edx, uint8_t value, const WorldTile *tile); // 0xd13290
-    static void __fastcall UsePatternName(cWorldDB *self, void *edx, const WorldName *oldName, const WorldName *newName,
-                                          uint8_t segments); // 0xd138d0
 };
 
+struct RoadStripTile {
+    int32_t kind;
+    int32_t rot;
+};
+
+// 0xd15240 / 0xd15860 / 0xd15660 / 0xd16a90 + helpers: marks out the lot's sides that face a road.
+class LotEdges {
+public:
+    explicit LotEdges(int32_t lotId);
+    ~LotEdges();
+    LotEdges(const LotEdges &) = delete;
+    LotEdges &operator=(const LotEdges &) = delete;
+
+    void MarkRoadSides();                                                                                       // 0xd15860
+    void MarkRoadSide(int32_t side);                                                                            // 0xd16a90
+    void GetNeighborhoodSideStart(int32_t rotatedSide, int32_t *outX, int32_t *outY, int32_t *outLength) const; // 0xd15ea0
+    void GetWorldSideStart(int32_t side, int32_t *outX, int32_t *outY) const;                                   // 0xd16570
+    void ReadRoadConnections(cIGZUnknown *occupant, int32_t rotatedSide, bool *outConnections,
+                             bool *outIsIntersection);                                                          // 0xd15790
+    void FillInnerStrip(RoadStripTile *strip, int32_t row, const bool *conn) const;                             // 0xd158c0
+    void FillMiddleStrip(RoadStripTile *strip, int32_t row, const bool *conn) const;                            // 0xd15b10
+    void FillOuterStrip(RoadStripTile *strip, int32_t row, const bool *conn) const;                             // 0xd15c60
+    void ApplyRoadStrip(const RoadStripTile *strip, int32_t count, const WorldCell *start, int32_t stepX,
+                        int32_t stepY, int32_t side);                                                           // 0xd169a0
+    const char *RoadPatternName(int32_t kind, uint32_t rotation);                                               // 0xd15f60
+
+    // The members in the original's order: the destructor releases them last to first (0xd15660).
+    WorldRef<cITSCatalog> mCatalog;             // +0
+    WorldRef<cITSNeighborhood> mNeighborhood;   // +4
+    WorldRef<cIGZUnknown> mObjectQuery;         // +8 cITSNHoodOccupantManager (globals slot 12)
+    WorldRef<cITSLotInfo> mLot;                 // +0xc
+    WorldRef<cIWorldDB> mWorld;                 // +0x10
+    bool mEuropean = false;                     // +0x14 the neighbourhood named "european" (any case)
+    int32_t mBounds[4] = {};                    // +0x18 the lot's x0, y0, x1, y1
+    int32_t mWorldMaxX = 0, mWorldMaxY = 0;     // +0x28
+    uint32_t mNeighborhoodWidth = 0;            // +0x30
+    uint32_t mNeighborhoodHeight = 0;           // +0x34
+    std::vector<bool> mVisited;                 // +0x38 one per tile of the lot's bounds
+    uint32_t mRotation = 0;                     // +0x48 the lot's relative rotation
+    cIPatternProduct *mRoadProducts[9][4] = {}; // +0x4c cached pattern products [kind][rotation]
+};
+static_assert(sizeof(std::vector<bool>) == 0x10, "MSVC 14.40 vector<bool>");
+static_assert(offsetof(LotEdges, mEuropean) == 0x14 && offsetof(LotEdges, mBounds) == 0x18, "LotEdges head");
+static_assert(offsetof(LotEdges, mNeighborhoodWidth) == 0x30 && offsetof(LotEdges, mVisited) == 0x38, "LotEdges vector");
+static_assert(offsetof(LotEdges, mRotation) == 0x48 && sizeof(LotEdges) == 0xdc, "LotEdges tail");
+
 } // namespace nTSWorld
+
+// The two cheats cWorldDB::SetUpStatics registers with cITSCheatSystem (RVAs 1.18.0.187).
+// RTTI: `.?AVcHighestAllowedLevelCheat@@` (vtable 0xebb874), `.?AVcRoofSlopeFactorCheat@@` (vtable 0xebb8e8).
+class cHighestAllowedLevelCheat : public cCheatCommand {
+public:
+    static constexpr uint32_t kOriginalVTable = 0xebb874;
+
+    void Execute(nGZCommandParser::cIArguments *args) override; // slot 4: 0xd14ed0
+    const char *GetName() override;                             // slot 5: 0xd15060
+    const char *GetDescription() override;                      // slot 10: 0xd14ec0
+};
+static_assert(sizeof(cHighestAllowedLevelCheat) == sizeof(cCheatCommand), "cHighestAllowedLevelCheat layout");
+
+class cRoofSlopeFactorCheat : public cCheatCommand {
+public:
+    static constexpr uint32_t kOriginalVTable = 0xebb8e8;
+
+    void Execute(nGZCommandParser::cIArguments *args) override; // slot 4: 0xd14f50
+    const char *GetName() override;                             // slot 5: 0xd15070
+    const char *GetDescription() override;                      // slot 10: shared_vf_774210
+};
+static_assert(sizeof(cRoofSlopeFactorCheat) == sizeof(cCheatCommand), "cRoofSlopeFactorCheat layout");

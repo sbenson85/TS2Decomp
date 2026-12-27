@@ -89,7 +89,7 @@ public:
     cPersistTypeInfo GetTypeInfo() override; // 0xa69750: {"cViewer", 0xbca76ddc, 0x11}
     void Write(ifaces::cIGZPersistWriter *) override {} // shared 0x300a0 (ret 4): nothing is written
     // shared 0x3a5fb0 -> 0xa3c750: the cSGResource part's (the virtual base).
-    uint32_t GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); }
+    void *GetOwnerInfo() override { return cSGResource::GetOwnerInfo(); }
 
     // ---- cIGZPersistResource (the primary) ----
     // shared 0x3a56b0 -> 0x3a56a0: the node's count.

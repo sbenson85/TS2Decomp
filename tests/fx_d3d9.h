@@ -10,7 +10,7 @@ inline constexpr const char *kDeclare = "in tools/d3dslots.py (by the argument's
 
 // IDirect3D9: 17 slots
 inline constexpr Slot kIDirect3D9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "RegisterSoftwareDevice", "a"}, // 3
@@ -32,7 +32,7 @@ inline constexpr drawfx::Iface IDirect3D9{"IDirect3D9", 17, kIDirect3D9Slots, tr
 
 // IDirect3DDevice9: 119 slots
 inline constexpr Slot kIDirect3DDevice9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {0, Ret::Int, true, "TestCooperativeLevel", ""}, // 3
@@ -156,7 +156,7 @@ inline constexpr drawfx::Iface IDirect3DDevice9{"IDirect3DDevice9", 119, kIDirec
 
 // IDirect3DStateBlock9: 6 slots
 inline constexpr Slot kIDirect3DStateBlock9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
@@ -167,7 +167,7 @@ inline constexpr drawfx::Iface IDirect3DStateBlock9{"IDirect3DStateBlock9", 6, k
 
 // IDirect3DSwapChain9: 10 slots
 inline constexpr Slot kIDirect3DSwapChain9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {5, Ret::Int, true, "Present", "rruau"}, // 3
@@ -182,13 +182,13 @@ inline constexpr drawfx::Iface IDirect3DSwapChain9{"IDirect3DSwapChain9", 10, kI
 
 // IDirect3DResource9: 11 slots
 inline constexpr Slot kIDirect3DResource9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -198,7 +198,7 @@ inline constexpr drawfx::Iface IDirect3DResource9{"IDirect3DResource9", 11, kIDi
 
 // IDirect3DVertexDeclaration9: 5 slots
 inline constexpr Slot kIDirect3DVertexDeclaration9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
@@ -208,7 +208,7 @@ inline constexpr drawfx::Iface IDirect3DVertexDeclaration9{"IDirect3DVertexDecla
 
 // IDirect3DVertexShader9: 5 slots
 inline constexpr Slot kIDirect3DVertexShader9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
@@ -218,7 +218,7 @@ inline constexpr drawfx::Iface IDirect3DVertexShader9{"IDirect3DVertexShader9", 
 
 // IDirect3DPixelShader9: 5 slots
 inline constexpr Slot kIDirect3DPixelShader9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
@@ -228,13 +228,13 @@ inline constexpr drawfx::Iface IDirect3DPixelShader9{"IDirect3DPixelShader9", 5,
 
 // IDirect3DBaseTexture9: 17 slots
 inline constexpr Slot kIDirect3DBaseTexture9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -250,13 +250,13 @@ inline constexpr drawfx::Iface IDirect3DBaseTexture9{"IDirect3DBaseTexture9", 17
 
 // IDirect3DTexture9: 22 slots
 inline constexpr Slot kIDirect3DTexture9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -277,13 +277,13 @@ inline constexpr drawfx::Iface IDirect3DTexture9{"IDirect3DTexture9", 22, kIDire
 
 // IDirect3DVolumeTexture9: 22 slots
 inline constexpr Slot kIDirect3DVolumeTexture9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -304,13 +304,13 @@ inline constexpr drawfx::Iface IDirect3DVolumeTexture9{"IDirect3DVolumeTexture9"
 
 // IDirect3DCubeTexture9: 22 slots
 inline constexpr Slot kIDirect3DCubeTexture9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -331,13 +331,13 @@ inline constexpr drawfx::Iface IDirect3DCubeTexture9{"IDirect3DCubeTexture9", 22
 
 // IDirect3DVertexBuffer9: 14 slots
 inline constexpr Slot kIDirect3DVertexBuffer9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -350,13 +350,13 @@ inline constexpr drawfx::Iface IDirect3DVertexBuffer9{"IDirect3DVertexBuffer9", 
 
 // IDirect3DIndexBuffer9: 14 slots
 inline constexpr Slot kIDirect3DIndexBuffer9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
@@ -369,18 +369,18 @@ inline constexpr drawfx::Iface IDirect3DIndexBuffer9{"IDirect3DIndexBuffer9", 14
 
 // IDirect3DSurface9: 17 slots
 inline constexpr Slot kIDirect3DSurface9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
     {1, Ret::Int, true, "SetPriority", "u"}, // 7
     {0, Ret::Int, true, "GetPriority", ""}, // 8
     {0, Ret::Int, true, "PreLoad", ""}, // 9
     {0, Ret::Int, true, "GetType", ""}, // 10
-    {2, Ret::Int, true, "GetContainer", "aa"}, // 11
+    {2, Ret::Int, true, "GetContainer", "Ia"}, // 11
     {1, Ret::Int, true, "GetDesc", "a"}, // 12
     {3, Ret::Int, true, "LockRect", "aru"}, // 13
     {0, Ret::Int, true, "UnlockRect", ""}, // 14
@@ -391,14 +391,14 @@ inline constexpr drawfx::Iface IDirect3DSurface9{"IDirect3DSurface9", 17, kIDire
 
 // IDirect3DVolume9: 11 slots
 inline constexpr Slot kIDirect3DVolume9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3
-    {4, Ret::Int, true, "SetPrivateData", "aauu"}, // 4
-    {3, Ret::Int, true, "GetPrivateData", "aaa"}, // 5
-    {1, Ret::Int, true, "FreePrivateData", "a"}, // 6
-    {2, Ret::Int, true, "GetContainer", "aa"}, // 7
+    {4, Ret::Int, true, "SetPrivateData", "Iauu"}, // 4
+    {3, Ret::Int, true, "GetPrivateData", "Iaa"}, // 5
+    {1, Ret::Int, true, "FreePrivateData", "I"}, // 6
+    {2, Ret::Int, true, "GetContainer", "Ia"}, // 7
     {1, Ret::Int, true, "GetDesc", "a"}, // 8
     {3, Ret::Int, true, "LockBox", "aau"}, // 9
     {0, Ret::Int, true, "UnlockBox", ""}, // 10
@@ -407,7 +407,7 @@ inline constexpr drawfx::Iface IDirect3DVolume9{"IDirect3DVolume9", 11, kIDirect
 
 // IDirect3DQuery9: 8 slots
 inline constexpr Slot kIDirect3DQuery9Slots[] = {
-    {2, Ret::Int, true, "QueryInterface", "aa"}, // 0
+    {2, Ret::Int, true, "QueryInterface", "Ia"}, // 0
     {0, Ret::Int, true, "AddRef", ""}, // 1
     {0, Ret::Int, true, "Release", ""}, // 2
     {1, Ret::Int, true, "GetDevice", "a"}, // 3

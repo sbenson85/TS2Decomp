@@ -98,7 +98,7 @@ DIFF_TEST(cDraw2D_DrawSystemGetter, 0x14f330)
     gFramework.vtable = gCached.vtable = gFromA.vtable = gFromB.vtable = gVTable;
     gRaising.vtable = gThrowing.vtable = gRaisingVTable;
     gOriginal = ctx.image.At(0x14f330);
-    gOurs = &CachedServiceGetter<cDraw2D::kDrawSystemCell, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>;
+    gOurs = &CachedServiceGetter<ts2_rva_10c95dc, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>;
 
     void *caches[] = {nullptr, &gCached};
     void *services[] = {nullptr, &gFramework};

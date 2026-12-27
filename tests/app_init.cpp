@@ -16,9 +16,11 @@
 // Compared: al, the log (every string argument's text), the application digest and the message block.
 #include "rz/RZMessageServer.h"
 #include "app_fixture.h"
+#include "vt_pairs.h"
 
 #include "app/AppServices2.h"
 #include "app/ProductInfo.h"
+#include "app/ReportFinish.h"
 #include "ts/cTSAppFWHelpers.h"
 #include "app/WinMain.h"
 #include "rz/DirectoryScan.h"
@@ -27,6 +29,7 @@
 #include "ts/cTSAppPropertyFiles.h"
 #include "ts/cTSString.h"
 
+#include <memory>
 #include <utility>
 
 namespace {
@@ -103,7 +106,7 @@ void *__fastcall FwCommandLine(void *, void *)
 }
 void *__cdecl FakeGetGlobals()
 {
-    Log("GetCachedSingleton");
+    Log("TSGlobals");
     return &gGlobals;
 }
 void *__fastcall GlobalsTarget(void *, void *)
@@ -262,7 +265,7 @@ uint32_t __cdecl FakeNewerProduct(char *executable, uint32_t *out)
 std::string gKeyText, gDirectoryText;
 uint32_t __cdecl FakeProductPaths(const char *executable, char *key, uint32_t *keyLength, char *directory, uint32_t *directoryLength, void *a, void *b, void *c)
 {
-    const char *which = executable == *gCtx->image.At<const char *>(0x10819b8) ? "exe" : executable == gNewerBuffer ? "newer" : "?";
+    const char *which = executable == gNewerBuffer ? "newer" : (executable && std::strcmp(executable, "Sims2EP9.exe") == 0 ? "exe" : "?");
     Log("0xcb4690(%s, %s %d, %s %d, %s %s %s)", which, key ? "key" : "null", keyLength ? static_cast<int>(*keyLength) : -1,
         directory ? "dir" : "null", directoryLength ? static_cast<int>(*directoryLength) : -1, a ? "?" : "0", b ? "?" : "0", c ? "?" : "0");
     if (key && keyLength) {
@@ -393,6 +396,8 @@ struct World {
     void **framework;
     void *savedFramework;
     void *savedMessageVt[32];
+    std::unique_ptr<vtpair::MirrorSlots> ourMessageSlots;
+    std::unique_ptr<vtpair::MirrorSlots> ourFileSlots;
     void *savedFileVt[30];
     uint8_t savedCaption[0x20];
     explicit World(difftest::Context &c) : ctx(c)
@@ -415,9 +420,9 @@ struct World {
         Add(c.image.At(0xc2896d), &FakeElevation);
         Add(reinterpret_cast<void *>(&appfw::IsUserAdministrator), &FakeElevation); // ours (lane MB)
         Add(c.image.At(0x20ddfb), &FakeGetGlobals);
-        Add(reinterpret_cast<void *>(&GetCachedSingleton), &FakeGetGlobals);
+        Add(reinterpret_cast<void *>(&TSGlobals), &FakeGetGlobals);
         Add(c.image.At(0x1d0c00), &FakeGetOption);
-        Add(reinterpret_cast<void *>(&appinit::CommonImplSlot4), &FakeGetOption);
+        Add(reinterpret_cast<void *>(&appinit::GetAppOptionText), &FakeGetOption);
         Add(c.image.At(0x1c4f94), &FakeDirectoryExists);
         Add(reinterpret_cast<void *>(&as2::DirectoryExists), &FakeDirectoryExists);
         Add(c.image.At(0x1c48da), &FakeScanBuild);
@@ -439,6 +444,7 @@ struct World {
         Add(c.image.At(0xcb1780), &FakeConfigurationSet);
         Add(MemberAddress(&ts::cTSAppPropertyFiles::LoadGlobalInto), &FakeConfigurationSet); // ours (lane MA)
         Add(c.image.At(0x1c9e49), &FakeSysMem);
+        Add(reinterpret_cast<void *>(&appbase::SetSystemMemoryOverride), &FakeSysMem);
         Import(0xd9a398, &FakeGetCommandLineW);
         Import(0xd9a3e0, &FakeGetDiskFreeSpaceExA);
         Import(0xd9a028, &FakeRegOpenKeyExA);
@@ -457,6 +463,7 @@ struct World {
         messageVt[11] = reinterpret_cast<void *>(&MessageSetWord<11>);
         messageVt[16] = reinterpret_cast<void *>(&MessageSetWord<16>);
         messageVt[30] = reinterpret_cast<void *>(&MessageSetText);
+        ourMessageSlots.reset(new vtpair::MirrorSlots(0xda4064, messageVt, {1, 2, 5, 11, 16, 30})); // our messages reach the same stand-ins through our table
         void **fileVt = c.image.At<void *>(0xda42a0);
         std::memcpy(savedFileVt, fileVt, sizeof(savedFileVt));
         for (int i = 0; i < 3; ++i) gRealFileSlots[i] = fileVt[i];
@@ -464,6 +471,7 @@ struct World {
         fileVt[2] = reinterpret_cast<void *>(&FileRelease);
         fileVt[22] = reinterpret_cast<void *>(&FileExists);
         fileVt[29] = reinterpret_cast<void *>(&FileSetPath);
+        ourFileSlots.reset(new vtpair::MirrorSlots(0xda42a0, fileVt, {1, 2, 22, 29})); // our files (new cRZFile) too
         auto *caption = c.image.At<cRZString>(0x10fda54);
         std::memcpy(savedCaption, caption, sizeof(savedCaption));
         caption->Construct("The Sims 2");
@@ -584,7 +592,8 @@ DIFF_TEST(cTSAppFW_Init, 0xc27c3e)
                     result = CallSlot<uint32_t>(app.Face(0), 8);
                 uint8_t block[0x2c];
                 std::memcpy(block, gMessageBlock, sizeof(block));
-                const bool gameVt = *reinterpret_cast<void **>(block) == ctx.image.At<void>(0xda4064);
+                const bool gameVt = vtpair::IsTableOf(*reinterpret_cast<void **>(block),
+                                                       original ? vtpair::Side::Original : vtpair::Side::Ours, 0xda4064);
                 std::memset(block, 0, 4);
                 results[side] = Outcome(result, app.Digest()) + (gameVt ? "msgvt " : "other ") + Hex(block, sizeof(block));
             }

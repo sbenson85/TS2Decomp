@@ -52,7 +52,7 @@ public:
     uint32_t GetSerializedSize() override;                      // slot 7, 0x9ac720: 0x24 + 0x20 per record
     void CollectTypes(std::set<uint32_t> *types) override;      // slot 8, 0x9acd90
     void CollectGroups(std::set<uint32_t> *groups) override;    // slot 9, 0x9abf10
-    uint32_t GetResourceKeyList(cGZDBPFResourceKeyList *list, void *filter) override; // slot 10, 0x9ac300
+    uint32_t GetResourceKeyList(cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter) override; // slot 10, 0x9ac300
     // Slots 11 and 12, both 0x9ab220: the record of `key` (the map's find), or else, when the low byte of `anyResource` is set
     // and the key's resource is 0, the first record in list order with the key's type, group and instance; when the low
     // byte of `resourceZero` is set and the key's resource is not 0, the first such record with resource 0. Null when none.
@@ -72,12 +72,12 @@ public:
     bool IsRangeFree(uint32_t start, uint32_t length) override;                       // slot 17, 0x9b0bd0
     // Slot 18, 0x9ae1d0: adds each entry (key through the key map's slot 4, memory size flagged) unless its key is present.
     // The map is not cleared first.
-    bool SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap) override;
-    void CopyEntries(cGZDBPFIndexEntry *out, void *keyMap) override;                  // slot 19, 0x9b1030
-    bool SetEntriesFromIndex(const uint32_t *words, uint32_t count, void *keyMap,
+    bool SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap) override;
+    void CopyEntries(cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap) override;                  // slot 19, 0x9b1030
+    bool SetEntriesFromIndex(const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                              uint32_t minorVersion) override;                         // slot 20, 0x9aece0
-    void WriteIndexEntries(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion) override; // slot 21, 0x9b1630
-    void WriteCompressionDirectory(std::vector<uint32_t> *out, void *keyMap,
+    void WriteIndexEntries(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion) override; // slot 21, 0x9b1630
+    void WriteCompressionDirectory(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                    uint32_t minorVersion) override;                   // slot 22, 0x9b1320
     void SetFlagOnAll() override;                                                     // slot 23, 0x9ad810
 

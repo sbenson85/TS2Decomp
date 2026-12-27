@@ -61,8 +61,6 @@ DIFF_TEST(Autonomy_CheckInteraction, 0x515c80)
             return result;
         },
         [&](WorldP &, const Trial &) {});
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (!cover.accepted || !cover.rejected || !cover.recorded || !cover.actionString)
         ctx.Fail("coverage: accepted %u rejected %u recorded %u action string %u", cover.accepted, cover.rejected, cover.recorded, cover.actionString);
 }

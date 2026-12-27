@@ -28,7 +28,10 @@
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSWantSimulator.h"
+#include "ts/cTSPiecewiseFunction.h"
 #include "ts/cTSWantSimulatorTuningLoader.h"
+#include "ts/cTSWantInstance.h"
+#include "vt_pairs.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -157,13 +160,13 @@ WantInstanceParam *__fastcall ParamConstruct(WantInstanceParam *p, void *)
     p->kind = 0xa1a1a1a1;
     p->value = 0xb2b2b2b2;
     p->extra = 0x1313;
-    p->pad0a = 0x4545;
+    p->padding = 0x4545;
     return p;
 }
 void *__fastcall WantConstruct(void *block, void *, int32_t sim, uint32_t guid, WantInstanceParam *p, void *a, void *b)
 {
     Ev(0x512), Ev(Norm(svcfx::P(block))), Ev(uint32_t(sim)), Ev(guid), Ev(p->kind), Ev(p->value), Ev(uint16_t(p->extra)),
-        Ev(p->pad0a), Ev(svcfx::P(a)), Ev(svcfx::P(b));
+        Ev(p->padding), Ev(svcfx::P(a)), Ev(svcfx::P(b));
     return block;
 }
 
@@ -215,17 +218,17 @@ cTSWantSimulator *BuildSim(SimBuffer &buffer)
         gOldCurve[i] = {gCurveVt, 0x2f0u + i, 5};
         gCurves[gOldCurve[i].id] = {{{1.0f, 2.0f}}, &gOldCurve[i]};
     }
-    w->mRef1c.object = &gOldCurve[0];
-    w->mRef20.object = &gOldCurve[1];
-    for (uint32_t i = 0; i < gPlan.oldCount; ++i) reinterpret_cast<ServiceRefVector *>(&w->mVec68)->PushBack(&F(kOld0 + i));
+    w->mInfluenceCurve.object = &gOldCurve[0];
+    w->mInverseInfluenceCurve.object = &gOldCurve[1];
+    for (uint32_t i = 0; i < gPlan.oldCount; ++i) reinterpret_cast<ServiceRefVector *>(&w->mDefaultWants)->PushBack(&F(kOld0 + i));
     return w;
 }
 
 void TearDown(cTSWantSimulator *w)
 {
-    w->mRef1c.object = nullptr;
-    w->mRef20.object = nullptr;
-    reinterpret_cast<ServiceRefVector *>(&w->mVec68)->ReleaseAndFree();
+    w->mInfluenceCurve.object = nullptr;
+    w->mInverseInfluenceCurve.object = nullptr;
+    reinterpret_cast<ServiceRefVector *>(&w->mDefaultWants)->ReleaseAndFree();
     std::destroy_at(&w->mCategoryWants);
     std::destroy_at(&w->mLevelTables);
     std::destroy_at(&w->mMap7c);
@@ -240,8 +243,8 @@ uint32_t CurveWord(void *p)
 void DigestSim(Blob &d, cTSWantSimulator *w)
 {
     d.push_back(0x600);
-    d.push_back(CurveWord(w->mRef1c.object));
-    d.push_back(CurveWord(w->mRef20.object));
+    d.push_back(CurveWord(w->mInfluenceCurve.object));
+    d.push_back(CurveWord(w->mInverseInfluenceCurve.object));
     for (auto &[id, data] : gCurves) {
         d.push_back(id);
         d.push_back(uint32_t(data.self->refs));
@@ -252,8 +255,8 @@ void DigestSim(Blob &d, cTSWantSimulator *w)
     d.push_back(uint32_t(w->mCategoryWants.size()));
     for (auto &[key, list] : w->mCategoryWants) d.push_back(uint32_t(key)), d.push_back(list.Size());
     d.push_back(0x602);
-    d.push_back(w->mVec68.Size());
-    for (void **p = w->mVec68.mFirst; p != w->mVec68.mLast; ++p) d.push_back(Norm(svcfx::P(*p)));
+    d.push_back(w->mDefaultWants.Size());
+    for (void **p = w->mDefaultWants.mFirst; p != w->mDefaultWants.mLast; ++p) d.push_back(Norm(svcfx::P(*p)));
     d.push_back(0x603);
     d.push_back(uint32_t(w->mLevelTables.size()));
     for (auto &[key, table] : w->mLevelTables) {
@@ -323,7 +326,7 @@ uint32_t StreamRead(Obj *, uint32_t *args)
 uint32_t FrameworkCreate(Obj *, uint32_t *args)
 {
     if (gPlan.createOk || gPlan.createSetsOut) *reinterpret_cast<void **>(uintptr_t(args[2])) = &F(kParser);
-    return gPlan.createOk;
+    return 0x5c5c5c00u | gPlan.createOk; // a bool in al: the callers test the low byte only
 }
 uint32_t ParserSetHandler(Obj *, uint32_t *args)
 {
@@ -545,11 +548,11 @@ DIFF_TEST(WantTuningLoader_Load, 0x494030)
     globals.Set(svcfx::kAppCell, &F(kGlobals));
     globals.Set(kResourceCell, &F(kResources));
     svcfx::gFrameworkIndex = kFramework;
-    shape::CodePatch curve(0x54b890, reinterpret_cast<const void *>(&CurveConstruct));
-    shape::CodePatch block(0x54e570, reinterpret_cast<const void *>(&WantBlock));
-    shape::CodePatch param(0x54e500, reinterpret_cast<const void *>(&ParamConstruct));
-    shape::CodePatch want(0x54e2b0, reinterpret_cast<const void *>(&WantConstruct));
-    shape::CodePatch skill(0x496af0, reinterpret_cast<const void *>(&SkillName));
+    shape::StandIn curve(0x54b890, &cTSPiecewiseFunctionAdapters::Construct, &CurveConstruct);
+    shape::StandIn block(0x54e570, &cTSWantInstanceAdapters::Allocate, &WantBlock);
+    shape::StandIn param(0x54e500, shape::MemberCode(&WantInstanceParam::Construct), &ParamConstruct);
+    shape::StandIn want(0x54e2b0, &cTSWantInstanceAdapters::ConstructParams, &WantConstruct);
+    shape::StandIn skill(0x496af0, &WantGetSkillDisplayName, &SkillName);
     shape::CodePatch strtolPatch(0x836d08, reinterpret_cast<const void *>(&LibStrtol));
     shape::CodePatch strtoulPatch(0x836d4e, reinterpret_cast<const void *>(&LibStrtoul));
     shape::CodePatch atoiPatch(0x830972, reinterpret_cast<const void *>(&LibAtoi));
@@ -674,5 +677,53 @@ DIFF_TEST(WantTuningLoader_Collect, 0x48d470)
         const Blob a = RunCollect(ctx, true, rngA);
         const Blob b = RunCollect(ctx, false, rngB);
         if (!svcfx::Same(ctx, a, b, "Collect", seed)) break;
+    }
+}
+
+DIFF_TEST(WantInstanceParam_Construct, 0x54e500)
+{
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        std::mt19937 rng(seed);
+        alignas(4) uint8_t init[sizeof(WantInstanceParam)];
+        for (uint8_t &b : init) b = uint8_t(rng() & 0xffu);
+        alignas(4) uint8_t origBuf[sizeof(WantInstanceParam)], oursBuf[sizeof(WantInstanceParam)];
+        std::memcpy(origBuf, init, sizeof(init));
+        std::memcpy(oursBuf, init, sizeof(init));
+        auto *origRet = ctx.Original<WantInstanceParam *(__thiscall *)(WantInstanceParam *)>(0x54e500)(
+            reinterpret_cast<WantInstanceParam *>(origBuf));
+        auto *oursRet = reinterpret_cast<WantInstanceParam *>(oursBuf)->Construct();
+        if (origRet != reinterpret_cast<WantInstanceParam *>(origBuf) ||
+            oursRet != reinterpret_cast<WantInstanceParam *>(oursBuf)) {
+            ctx.Fail("WantInstanceParam_Construct seed %u return pointer mismatch", seed);
+            break;
+        }
+        if (std::memcmp(origBuf, oursBuf, sizeof(init)) != 0) {
+            ctx.Fail("WantInstanceParam_Construct seed %u bytes mismatch", seed);
+            break;
+        }
+    }
+}
+
+DIFF_TEST(WantPiecewiseFunction_Construct, 0x54b890)
+{
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        std::mt19937 rng(seed);
+        std::vector<uint8_t> init(sizeof(cTSPiecewiseFunction));
+        for (uint8_t &b : init) b = uint8_t(rng() & 0xffu);
+        std::vector<uint8_t> origBuf = init, oursBuf = init;
+        auto *origRet = ctx.Original<cTSPiecewiseFunction *(__thiscall *)(cTSPiecewiseFunction *)>(0x54b890)(
+            reinterpret_cast<cTSPiecewiseFunction *>(origBuf.data()));
+        auto *oursRet = cTSPiecewiseFunctionAdapters::Construct(
+            reinterpret_cast<cTSPiecewiseFunction *>(oursBuf.data()), nullptr);
+        if (origRet != reinterpret_cast<cTSPiecewiseFunction *>(origBuf.data()) ||
+            oursRet != reinterpret_cast<cTSPiecewiseFunction *>(oursBuf.data())) {
+            ctx.Fail("WantPiecewiseFunction_Construct seed %u return pointer mismatch", seed);
+            break;
+        }
+        if (!vtpair::SameByteVectors(origBuf, oursBuf)) {
+            ctx.Fail("WantPiecewiseFunction_Construct seed %u bytes mismatch at +%u", seed,
+                     unsigned(vtpair::FirstDiffBytes(origBuf.data(), oursBuf.data(), origBuf.size())));
+            break;
+        }
     }
 }

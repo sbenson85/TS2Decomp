@@ -188,7 +188,7 @@ bool __cdecl ApplyTextTickerProperties(ifaces::cIGZWin *window, cGZScriptAttribu
                 cIGZString *const text = made ? made->Construct()->AsInterface() : nullptr;
                 text->AddRef();
                 ReadValueText(attribute, text);
-                face->SetMessage(text, foreColor, backColor, 0, 0);
+                face->AddMessage(text, foreColor, backColor, 0, nullptr);
                 text->Release();
             } else if (attribute.mId == kBackColorAttribute || attribute.mId == kForeColorAttribute) {
                 if (!IsTextValue(attribute)) continue;

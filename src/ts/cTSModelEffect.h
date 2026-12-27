@@ -38,7 +38,7 @@ public:
     void Attach(cIGZUnknown *owner) override;                   // 0: 0xc05cf0
     void Detach() override;                                     // 1: 0xc06b80: the node and the model dropped
     // 7: 0xc06710: 3 sets the first colour from a float, 4 the other three from three; the node is tinted unless all four are 1.
-    bool HandleEvent(uint32_t kind, void *a, void *b) override;
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override;
     void SetFlagged(bool value) override;                       // 9: 0xc069c0: the node's persisted flag 10 through the tree
     virtual bool SetModel(const char *text);                    // 14: 0xc06550: the model resource for the key `text`
 

@@ -318,3 +318,57 @@ DIFF_TEST(UtilitiesD_ValueForKey, 0x93d6eb)
     std::mt19937 rng(0x93d6eb);
     TestValueForKey(ctx, rng);
 }
+
+namespace {
+bool gChildIsOnAnswer = false;
+uint32_t __fastcall FakeBtnIsOn(void *, void *)
+{
+    Record(8, 0, 0);
+    return gChildIsOnAnswer ? 1u : 0u;
+}
+} // namespace
+
+DIFF_TEST(UtilitiesD_FindChildIsOn, 0x935100)
+{
+    using Fn = uint8_t(__cdecl *)(void *, uint32_t);
+    Fn orig = ctx.Original<Fn>(0x935100);
+    std::mt19937 rng(0x935100);
+    void *windowVt[46] = {};
+    windowVt[45] = reinterpret_cast<void *>(&FakeFind);
+    void *childVt[16] = {};
+    childVt[2] = reinterpret_cast<void *>(&FakeRelease);
+    childVt[8] = reinterpret_cast<void *>(&FakeBtnIsOn);
+    void *child[2] = {childVt, nullptr};
+    void *window[2] = {windowVt, nullptr};
+    for (int i = 0; i < 400; ++i) {
+        const uint32_t id = rng();
+        gFoundAl = (rng() % 3 == 0) ? 0 : static_cast<uint8_t>(1u + (rng() & 0xffu));
+        gChild = (gFoundAl != 0 || (rng() % 4 == 0)) ? child : nullptr;
+        gChildIsOnAnswer = (rng() & 1u) != 0;
+        const uint8_t savedAl = gFoundAl;
+
+        gCallCount = 0;
+        const uint8_t ra = orig(window, id);
+        const int countA = gCallCount;
+        Call logA[8];
+        std::memcpy(logA, gCalls, sizeof(logA));
+
+        gCallCount = 0;
+        gFoundAl = savedAl;
+        const uint8_t rb = FindChildIsOn(window, id);
+        const int countB = gCallCount;
+
+        ++ctx.cases;
+        if (ra != rb || countA != countB) {
+            ctx.Fail("FindChildIsOn %d: ret %u vs %u, calls %d vs %d", i, ra, rb, countA, countB);
+            return;
+        }
+        for (int j = 0; j < countA; ++j) {
+            if (logA[j].slot != gCalls[j].slot || logA[j].a != gCalls[j].a || logA[j].b != gCalls[j].b) {
+                ctx.Fail("FindChildIsOn %d call %d differs", i, j);
+                return;
+            }
+        }
+    }
+    if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
+}

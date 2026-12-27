@@ -1,10 +1,15 @@
 // nTSCASCore::cTSCASBodyPartSystem: the part slots of the cITSCASBodyPartSystem face (lane JA). The face's `this` is the
 // subobject at +0x1c; see cTSCASBodyPartSystem.h.
+#include "cas/cTSBodyPartData.h"
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSCASBodyPartSystemMesh.h"
+#include "cas/cTSSkinBase.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cRZAutoRefCount.h"
 #include "sg/SGUtilities.h" // FindNodeByName
+#include "sg/cGeometryNode.h"
+#include "sg/cShape.h"
+#include "sg/cSkinExtension.h"
 #include "simantics/ServiceRefVector.h"
 
 #include <cstddef>
@@ -14,87 +19,60 @@ namespace nTSCASCore {
 
 namespace {
 
-void *SystemOf(BodyPartSystemIface *iface)
-{
-    return reinterpret_cast<uint8_t *>(iface) - 0x1c;
-}
-
-// An object reached through an interface whose cIGZUnknown is a virtual base: the vbptr at +4, the base's offset in its
-// second entry, relative to the vbptr.
-void *VirtualBaseOf(void *object)
-{
-    uint8_t *const vbptrAt = static_cast<uint8_t *>(object) + 4;
-    const int32_t *const vbtable = *reinterpret_cast<const int32_t *const *>(vbptrAt);
-    return vbptrAt + vbtable[1];
-}
-
-constexpr uint32_t kIidChildPart = 0x3ca0e8ab;   // asked of each child of a part (slot 81)
-constexpr uint32_t kIidBodyPartSystem = 0x4512dd13; // asked of the system itself (slot 81)
-
-// The transform a scene node hands back by value (its slot 53, hidden result pointer): a position, then 16 bytes.
-struct NodeTransform {
-    float mPosition[3]; // +0x00
-    float mRotation[4]; // +0x0c
-};
-static_assert(sizeof(NodeTransform) == 0x1c, "NodeTransform layout");
-
-using ClearPartWeightSlot = bool(__thiscall *)(void *, int32_t, int32_t);         // slot 17
-using ApplyGuidTextSlot = void(__thiscall *)(void *, const char *, uint32_t, uint32_t); // slot 38
-using GetPartSlot = void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);   // slot 52
-using ApplyPartSlot = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *); // slot 82
-
-// Applies each name of the vector through slot 38 with (1, 0).
-void ApplyNames(BodyPartSystemIface *self, const StringVector *names)
-{
-    for (cRZString *name = names->mFirst; name != names->mLast; ++name) {
-        const char *const text = VirtualCall<const char *(__thiscall *)(void *), 5>(name);
-        VirtualCall<ApplyGuidTextSlot, 38>(self, text, 1, 0);
-    }
-}
+using nGZSceneGraph::cICompositionTreeNode;
+using nGZSceneGraph::cIExtension;
+using nGZSceneGraph::cIGeometryNode;
+using nGZSceneGraph::cIShape;
+using nGZSceneGraph::cISkinExtension;
+using nGZSceneGraph::ShapeLodVector;
 
 } // namespace
 
-void BodyPartSystemIface::ApplyNamesValue0B(const StringVector *names)
+void BodyPartSystemIface::ApplyNames(const NameVector *names)
 {
-    if (mAge == 0) return;
-    VirtualCall<ClearPartWeightSlot, 17>(this, 0, -1);
-    VirtualCall<ClearPartWeightSlot, 17>(this, 0xb, -1);
-    ApplyNames(this, names);
+    for (const cRZString &name : *names) Face()->ApplyGuidText(name.ToChar(), 1, 0);
 }
 
-void BodyPartSystemIface::ApplyNamesValue5(const StringVector *names)
+void BodyPartSystemIface::ApplyNamesValue0B(const NameVector *names)
 {
     if (mAge == 0) return;
-    VirtualCall<ClearPartWeightSlot, 17>(this, 5, -1);
-    ApplyNames(this, names);
+    Face()->ClearPartWeight(0, -1);
+    Face()->ClearPartWeight(0xb, -1);
+    ApplyNames(names);
+}
+
+void BodyPartSystemIface::ApplyNamesValue5(const NameVector *names)
+{
+    if (mAge == 0) return;
+    Face()->ClearPartWeight(5, -1);
+    ApplyNames(names);
 }
 
 void *BodyPartSystemIface::GetPart(uint32_t a, uint32_t b, uint32_t id)
 {
-    const uint8_t *const entry =
-        OriginalFunction<const uint8_t *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 0xcf1670>()(SystemOf(this), a, b, id);
-    return *reinterpret_cast<void *const *>(entry + 0xc);
+    return System()->GetPartShape(a, b, id)->mShape.Get();
 }
 
 uint8_t BodyPartSystemIface::ApplyToAllParts(void *target)
 {
     if (target == nullptr) return 0;
-    VirtualCall<void(__thiscall *)(void *), 18>(target);
-    using ApplyFn = uint8_t(__thiscall *)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    auto *const points = static_cast<cITSBodyPartData *>(target);
+    points->Clear();
+    cTSCASBodyPartSystem *const system = System();
     uint8_t result = 1;
-    for (const uint32_t *a = mListAFirst; a != mListALast; ++a) {
-        for (const uint32_t *b = mListBFirst; b != mListBLast; ++b) {
+    for (const uint32_t a : mListA) {
+        for (const uint32_t b : mListB) {
             if (mAge == 0) {
-                for (const uint32_t *c = mIdsFirst; c != mIdsLast; ++c) {
-                    result &= OriginalFunction<ApplyFn, 0xce5830>()(SystemOf(this), target, *a, *b, *c, 1, 1);
+                for (const uint32_t c : mListC) {
+                    result &= system->ExportPartPoints(points, a, b, c, true, true);
                 }
             } else {
-                for (const uint32_t *c = mIdsFirst; c != mIdsLast; ++c) {
-                    result &= OriginalFunction<ApplyFn, 0xce5830>()(SystemOf(this), target, *a, *b, *c, 1, 0);
+                for (const uint32_t c : mListC) {
+                    result &= system->ExportPartPoints(points, a, b, c, true, false);
                 }
-                OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcfa2d0>()(SystemOf(this), *a, *b, 0, 0);
-                for (const uint32_t *c = mIdsFirst; c != mIdsLast; ++c) {
-                    result &= OriginalFunction<ApplyFn, 0xce5830>()(SystemOf(this), target, *a, *b, *c, 0, 1);
+                system->AverageMeshSeams(a, b, false, false);
+                for (const uint32_t c : mListC) {
+                    result &= system->ExportPartPoints(points, a, b, c, false, true);
                 }
             }
         }
@@ -106,145 +84,86 @@ uint8_t BodyPartSystemIface::ApplyToChildren(uint32_t a, uint32_t b, void *targe
 {
     if (target == nullptr) return 0;
     uint8_t result = 1;
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) {
-        void *const part = VirtualCall<GetPartSlot, 52>(this, a, b, *id);
+    for (const uint32_t id : mListC) {
+        cIShape *const part = ShapeOf(a, b, id);
         if (part == nullptr) continue;
-        void *child = VirtualCall<void *(__thiscall *)(void *), 21>(part);
-        while (child != nullptr) {
-            void *childPart = nullptr;
-            if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(child, kIidChildPart, &childPart) &&
-                VirtualCall<uint32_t(__thiscall *)(void *), 18>(VirtualBaseOf(childPart)) != 0) {
-                void *system = nullptr;
-                if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(SystemOf(this), kIidBodyPartSystem, &system)) {
-                    result &= VirtualCall<ApplyPartSlot, 82>(this, a, b, *id, system);
+        // Once for each skin of the shape that belongs to a node.
+        cIExtension *extension = part->GetFirstExtension();
+        while (extension != nullptr) {
+            cRZAutoRefCount<cISkinExtension> skin;
+            if (extension->QueryInterface(cISkinExtension::kIid, skin.AsPPVoid()) && skin->GetOwner() != nullptr) {
+                cRZAutoRefCount<cICompositionTreeNode> node; // the original asks the system itself for the interface
+                if (System()->QueryInterface(cICompositionTreeNode::kIid, node.AsPPVoid())) {
+                    result &= static_cast<uint8_t>(Face()->ApplyBoneAdjusts(a, b, id, node.Get()));
                 }
-                if (system != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 2>(system);
             }
-            child = VirtualCall<void *(__thiscall *)(void *), 20>(child);
-            if (childPart != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 2>(VirtualBaseOf(childPart));
+            extension = extension->GetNext();
         }
     }
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) {
-        result &= VirtualCall<ApplyPartSlot, 82>(this, a, b, *id, target);
+    for (const uint32_t id : mListC) {
+        result &= static_cast<uint8_t>(Face()->ApplyBoneAdjusts(a, b, id, target));
     }
     return result;
 }
 
 bool BodyPartSystemIface::GetNodeTransform(uint32_t a, uint32_t b, const char *name, void *position, void *rotation)
 {
-    // The system's +0 face slot 14 (0xcf43f0): the object for (a, b), held for the duration.
-    void *const object = VirtualCall<void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 14>(SystemOf(this), a, b, 0);
-    if (object != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 1>(object);
-    bool found = false;
-    if (object != nullptr) {
-        // FindNodeByName (0xae7490, ours): the node of that name, search flags 0xf.
-        void *const node =
-            nGZSceneGraph::FindNodeByName(name, static_cast<nGZSceneGraph::cICompositionTreeNode *>(object), 0xf);
-        if (node != nullptr) {
-            using TransformSlot = const NodeTransform *(__thiscall *)(void *, NodeTransform *);
-            NodeTransform scratch;
-            std::memcpy(position, VirtualCall<TransformSlot, 53>(node, &scratch)->mPosition, 12);
-            std::memcpy(rotation, VirtualCall<TransformSlot, 53>(node, &scratch)->mRotation, 16);
-            found = true;
-        }
-    }
-    if (object != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
-    return found;
+    // The part's resource, held for the duration.
+    const cRZAutoRefCount<cICompositionTreeNode> root(static_cast<cICompositionTreeNode *>(System()->GetPartResource(a, b, 0)));
+    if (!root) return false;
+    nGZSceneGraph::cITransformNode *const node = nGZSceneGraph::FindNodeByName(name, root.Get(), 0xf);
+    if (node == nullptr) return false;
+    std::memcpy(position, node->GetLocalTransform().Translation(), 3 * sizeof(float));
+    std::memcpy(rotation, node->GetLocalTransform().Rotation(), 4 * sizeof(float));
+    return true;
 }
-
-namespace {
-
-using IdsSlot = void(__thiscall *)(void *, IdVector *);       // a part's slot 56: its ids, appended
-using EntrySlot = void *(__thiscall *)(void *, uint32_t);     // a part's slot 48: the entry of an id
-using UpdateSlot = void(__thiscall *)(void *);                 // an entry's slot 34
-
-// Whether ids other than 0 are refreshed: slot 69 of the face (the byte at +0x120).
-bool ShowsAllIds(BodyPartSystemIface *self)
-{
-    return VirtualCall<bool(__thiscall *)(void *), 69>(self);
-}
-
-} // namespace
 
 void BodyPartSystemIface::RefreshPart(uint32_t a, uint32_t b, uint32_t id)
 {
-    void *const part = VirtualCall<GetPartSlot, 52>(this, a, b, id);
-    if (part != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 1>(part);
-    if (part != nullptr) {
-        IdVector ids;
-        VirtualCall<IdsSlot, 56>(part, &ids);
-        for (const uint32_t *x = ids.data(), *end = ids.data() + ids.size(); x != end; ++x) {
-            // The part's own entries are not tested for null.
-            if (*x == 0 || ShowsAllIds(this)) VirtualCall<UpdateSlot, 34>(VirtualCall<EntrySlot, 48>(part, *x));
+    const cRZAutoRefCount<cIShape> part(ShapeOf(a, b, id));
+    if (part) {
+        ShapeLodVector lods;
+        part->GetPartLods(&lods);
+        for (const int32_t lod : lods) {
+            // The part's own geometry is not tested for null. Levels other than 0 only while the byte at +0x120 is set.
+            if (lod == 0 || Face()->GetByte120() != 0) static_cast<cIGeometryNode *>(part->PartObjectAtLod2(lod))->Rebuild();
         }
     }
     ServiceRefVector linked{};
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, ServiceRefVector *, IdVector *, GuidVector *), 53>(
-        this, a, b, id, &linked, nullptr, nullptr);
+    Face()->CollectLinkedParts(a, b, id, &linked, nullptr, nullptr);
     for (void **object = linked.mFirst; object != linked.mLast; ++object) {
-        IdVector ids;
-        VirtualCall<IdsSlot, 56>(*object, &ids);
-        for (const uint32_t *x = ids.data(), *end = ids.data() + ids.size(); x != end; ++x) {
-            if (*x != 0 && !ShowsAllIds(this)) continue;
-            void *const entry = VirtualCall<EntrySlot, 48>(*object, *x);
-            if (entry != nullptr) VirtualCall<UpdateSlot, 34>(entry);
+        auto *const shape = static_cast<cIShape *>(*object);
+        ShapeLodVector lods;
+        shape->GetPartLods(&lods);
+        for (const int32_t lod : lods) {
+            if (lod != 0 && Face()->GetByte120() == 0) continue;
+            auto *const geometry = static_cast<cIGeometryNode *>(shape->PartObjectAtLod2(lod));
+            if (geometry != nullptr) geometry->Rebuild();
         }
     }
     linked.ReleaseAndFree();
-    if (part != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 2>(part);
 }
-
-namespace {
-
-// One link of a part's entry (the vector at +0x68 of what 0xcf04b0 returns).
-struct PartLink {
-    uint8_t mPad0[8];
-    uint8_t mEnabled; // +0x08
-    uint8_t mPad9[3];
-    void *mObject;    // +0x0c  counted
-};
-static_assert(offsetof(PartLink, mObject) == 0xc, "PartLink layout");
-
-struct PartEntry {
-    uint8_t mPad0[0x68];
-    PartLink **mLinksFirst; // +0x68
-    PartLink **mLinksLast;  // +0x6c
-};
-
-} // namespace
 
 void BodyPartSystemIface::CollectLinkedParts(uint32_t a, uint32_t b, uint32_t id, ServiceRefVector *objects, IdVector *values,
                                              GuidVector *guids)
 {
-    void *const part = VirtualCall<GetPartSlot, 52>(this, a, b, id);
+    cIShape *const part = ShapeOf(a, b, id);
     if (part == nullptr) return;
-    IdVector ids;
-    VirtualCall<IdsSlot, 56>(part, &ids);
-    if (ids.empty()) return;
-    const PartEntry *const entry = OriginalFunction<const PartEntry *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcf04b0>()(
-        SystemOf(this), a, b, id, ids[0]);
-    for (PartLink *const *at = entry->mLinksFirst; at != entry->mLinksLast; ++at) {
-        PartLink *const link = *at;
-        if (link == nullptr || !link->mEnabled || link->mObject == nullptr) continue;
-        // A counted null appended, then the object assigned into it (as the original's push_back of an empty
-        // reference and the assignment after it).
+    ShapeLodVector lods;
+    part->GetPartLods(&lods);
+    if (lods.empty()) return;
+    for (const auto &held : System()->GetOrLoadPartMesh(a, b, id, lods[0])->mLinks) {
+        const cTSCASLockedObject *const link = held.Get();
+        if (link == nullptr || !link->mEnabled || !link->mShape) continue;
+        // An empty reference appended, then the shape assigned into it, as in the original.
         objects->PushBack(nullptr);
-        void **const slot = objects->mLast - 1;
-        void *const previous = *slot;
-        if (link->mObject != previous) {
-            VirtualCall<uint32_t(__thiscall *)(void *), 1>(link->mObject);
-            *slot = link->mObject;
-            if (previous != nullptr) VirtualCall<uint32_t(__thiscall *)(void *), 2>(previous);
-        }
-        if (values != nullptr) values->push_back(OriginalFunction<uint32_t(__thiscall *)(PartLink *), 0xcfeba0>()(link));
+        link->mShape->AddRef();
+        objects->mLast[-1] = link->mShape.Get();
+        if (values != nullptr) values->push_back(link->Category());
         if (guids != nullptr) {
-            const CasGuid *guid;
-            if (OriginalFunction<int32_t(__thiscall *)(PartLink *), 0xd025f0>()(link) == 8) {
-                guid = OriginalFunction<const CasGuid *(__thiscall *)(PartLink *), 0xcff0c0>()(link);
-            } else {
-                guid = OriginalFunction<const CasGuid *(__cdecl *)(), 0x4f8e50>()();
-            }
-            guids->push_back(*guid);
+            CasGuid guid{};
+            std::memcpy(&guid, link->Subtype() == 8 ? &link->Family() : GetZeroResourceKey(), sizeof(guid));
+            guids->push_back(guid);
         }
     }
 }

@@ -15,6 +15,7 @@
 #include "rz/cRZStopwatch.h"
 #include "std/StdInstances.h"
 
+#include <new>
 #include <array>
 #include <iterator>
 #include <list>
@@ -225,7 +226,7 @@ void __cdecl InitConstructed(const void *constructedStatic)
         for (uint32_t i = 0; i < e.arg; ++i) values[i] = e.value[i];
         break;
     }
-    case ConstructedKind::Date: GameAddress<appbase::cRZDate>(e.storage)->ConstructDays(e.arg, 0); break;
+    case ConstructedKind::Date: ::new (GameAddress<void>(e.storage)) appbase::cRZDate(e.arg, 0); break;
     case ConstructedKind::FileName: GameAddress<cRZFileName>(e.storage)->ConstructEmpty(); break;
     case ConstructedKind::Flag: *GameAddress<uint8_t>(e.storage) = 1; break;
     case ConstructedKind::Stopwatch: GameAddress<cRZStopwatch>(e.storage)->Construct(static_cast<int32_t>(e.arg)); break;

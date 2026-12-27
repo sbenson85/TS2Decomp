@@ -119,7 +119,7 @@ void SetupCopy(std::mt19937 &rng)
     S(kApp).Set(10, 0, 0, &GetNeighbors);
     S(kApp).value[0] = rng() % 4 != 0;
     S(kNeighbors).Set(26, 1);
-    F()->mFlag79 = uint8_t(rng() % 2 ? 0 : rng());
+    F()->mFriendsStale = uint8_t(rng() % 2 ? 0 : rng());
     gOut->clear();
     const unsigned n = rng() % 6;
     for (unsigned i = 0; i < n; ++i) gOut->insert(rng() % 10);

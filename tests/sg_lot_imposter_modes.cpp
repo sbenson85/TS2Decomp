@@ -20,6 +20,7 @@
 // The shapes' AddRef / Release calls are taken out of the logs (the original's MakeMaterialsUnique keeps its shapes in a
 // function-static vector of counted pointers whose growth adds and drops references the first time only); every fake's
 // final count is compared instead. Everything else is compared call for call with its arguments.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "sgfx.h"
 
@@ -555,7 +556,7 @@ DIFF_TEST(LotImposterModes_Node, 0x3f8a10)
 {
     unsigned seasons = 0;
     shape::StandIn finder(0xaeb5b0, &nGZSceneGraph::FindDataList, &FindDataList);
-    shape::CodePatch manager(0x20defb, reinterpret_cast<const void *>(&ResourceManager));
+    shape::StandIn manager(0x20defb, &nTSSG::GetCachedSgSystem, reinterpret_cast<const void *>(&ResourceManager));
     sgfx::CheckSides(
         ctx, "design mode node", 1500, [&](uint32_t seed, drawfx::Cells &cells) { BuildWorld(seed, cells); },
         [&](bool original, std::mt19937 &g) {

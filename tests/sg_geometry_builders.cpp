@@ -5,7 +5,7 @@
 // Each side's builder comes from its own factory: the game's 0xa83930 / 0xa85090 and ours Create. The containers they
 // build are ours on both sides (lane PA's cGeometryDataContainer, verified), filled with synthetic geometry through its
 // face. The triangle sets the bounding volume builder makes are the geometry library's on both sides: the COM director's
-// framework object 0x1ae18d (ours: GetDirectorFrameworkObject) is stood in for, and its GetClassObject (slot 3) logs the
+// framework object 0x1ae18d (ours: GZCOM) is stood in for, and its GetClassObject (slot 3) logs the
 // ids and answers a new triangle set from the library's factory 0x196560, counted for the caller and once more for the
 // test. At the end of a side the test drops its references (the containers, then the triangle sets, in the order they
 // were made) and notes each answer and the side's net count of heap blocks (difftest::AllocationCounter).
@@ -54,6 +54,7 @@
 #include "sg/cBoundingVolumeBuilder.h"
 #include "sg/cCompactorBuilder.h"
 #include "sg/cGeometryDataContainerClass.h"
+#include "word_ptr.h"
 
 #include <cmath>
 #include <cstdint>
@@ -247,7 +248,7 @@ struct TapeWriter {
     SGGB_BAD(24) SGGB_BAD(25) SGGB_BAD(26) SGGB_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -289,7 +290,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -554,13 +555,13 @@ void Operate(const Builder &b, const Builder &other, unsigned op, std::mt19937 &
             drawfx::Note("asked", uint8_t(b.base->AskListeners(kEvents[rng() % 4], rng(), nullptr)));
         break;
     case 9:
-        b.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        b.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {b.base->IsActive(), b.base->GetEventCount()});
         break;
     case 10: drawfx::Note("on query", uint8_t(b.base->OnQuery(kEvents[rng() % 4], rng(), nullptr))); break;
     case 11: {
         const nGZEvent::cEventAttribute a = b.base->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         // The registry's ids (slot 13): each id in order, then the three iterators' Release answers.
         nGZEvent::cAttributeIDRange ids = b.base->GetEventIds();
         unsigned steps = 0;
@@ -590,7 +591,7 @@ void RunSlots(difftest::Context &ctx, const Kind &kind)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, kind.name, 48, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make(kind);
@@ -670,7 +671,7 @@ void DumpLinkagesAndGroups(cIGeometryDataContainer *f)
     for (uint32_t i = 0; i < ng; ++i) {
         cGeometryGroupInfo g{};
         f->GetGroupInfo(&g, i);
-        drawfx::Note("group", {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mWord10), g.mBoneCount});
+        drawfx::Note("group", {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mDrawOrder), g.mBoneCount});
         cGeometryRange<uint16_t> r;
         f->GetGroupVertexIndices(&r, i);
         NoteRange("group indices", r);
@@ -710,7 +711,7 @@ void MakeCompactorGeometry(cIGeometryDataContainer *f, std::mt19937 &rng)
 void RunCompactorBuild(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "compactor build", 96, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         cIGeometryDataContainer *f = NewBox();
@@ -846,7 +847,7 @@ void DumpMeshes(cIGeometryDataContainer *f)
 void RunBoundingBuild(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     ServiceFake service(ctx);
     sgfx::CheckSides(ctx, "bounding volume build", 128, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);

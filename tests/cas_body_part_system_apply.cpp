@@ -85,7 +85,7 @@ void __fastcall F_ce7430(void *self, void *, uint8_t *e)
 }
 void __fastcall F_cfb180(void *self, void *, uint8_t *e, uint32_t a, uint32_t b)
 {
-    gEvents.push_back({0xcfb180, Rel(self), EntryIndex(e), a, b});
+    gEvents.push_back({0xcfb180, Rel(self), EntryIndex(e), (a & 0xff) != 0, (b & 0xff) != 0});
     const int32_t index = static_cast<int32_t>(Pick() % 7);
     std::memcpy(e + 0x50, &index, 4);
 }
@@ -109,10 +109,10 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyPart, 0xcfaec0)
     gPartVt[57] = reinterpret_cast<const void *>(&PartFirstId);
     for (int i = 0; i < 2; ++i) gParts[i] = {gPartVt.data(), 0x10u + i};
     Env env(ctx);
-    Redirect f1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect f2(ctx, 0xcfbbb0, reinterpret_cast<const void *>(&F_cfbbb0));
-    Redirect f3(ctx, 0xce7430, reinterpret_cast<const void *>(&F_ce7430));
-    Redirect f4(ctx, 0xcfb180, reinterpret_cast<const void *>(&F_cfb180));
+    EntryLookup f1(&F_cf04b0);
+    shape::StandIn f2(0xcfbbb0, &nTSCASCore::cTSCASBodyPartSystem::ApplyModifierStack, &F_cfbbb0);
+    shape::StandIn f3(0xce7430, &nTSCASCore::cTSCASBodyPartSystem::RecomputeNormals, &F_ce7430);
+    shape::StandIn f4(0xcfb180, &nTSCASCore::cTSCASBodyPartSystem::MoveLockedObjects, &F_cfb180);
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());

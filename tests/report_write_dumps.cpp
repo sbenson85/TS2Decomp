@@ -222,7 +222,7 @@ DIFF_TEST(ReportWrite_WriteHexDump, kHexDump)
             gLog.clear();
             Reporter reporter(charSize, 0x31);
             if (side == 0) orig(reporter.raw, address, data, count, groups, bytes, align);
-            else appbase::WriteHexDump(reporter.get(), nullptr, address, data, count, groups, bytes, align);
+            else reporter.get()->WriteHexDump(address, data, count, groups, bytes, align);
             results[side] = Joined();
         }
         char label[96];
@@ -297,7 +297,7 @@ DIFF_TEST(ReportWrite_WriteManualCallStack, kManualStack)
             *codePage = -3;
             Reporter reporter(charSize, 0x44);
             if (side == 0) orig(reporter.raw, &context);
-            else appbase::WriteManualCallStack(reporter.get(), nullptr, &context);
+            else reporter.get()->WriteManualCallStack(&context);
             results[side] = Joined();
         }
         char label[48];
@@ -374,12 +374,12 @@ DIFF_TEST(ReportWrite_WriteInstructionData, kInstructionData)
                     Log("IBR(1)");
                     char header[64];
                     std::snprintf(header, sizeof(header), "\r\nInstruction data: (EIP is 0x%08x)", context.Eip);
-                    appbase::WriteLine(&reporter.get()->mLog, nullptr, header, static_cast<uint32_t>(std::strlen(header)));
+                    reporter.get()->mLog.WriteLine(header, static_cast<uint32_t>(std::strlen(header)));
                     auto hex = ctx.Original<void(__thiscall *)(void *, uint32_t, const uint8_t *, uint32_t, int32_t, int32_t, int32_t)>(kHexDump);
                     hex(reporter.raw, shownStart, readable.data(), static_cast<uint32_t>(readable.size()), 0x20, 1, 1);
                     expected = Joined();
                 } else {
-                    appbase::WriteInstructionData(reporter.get(), nullptr, &context);
+                    reporter.get()->WriteInstructionData(&context);
                     ours = Joined();
                 }
             }
@@ -391,7 +391,7 @@ DIFF_TEST(ReportWrite_WriteInstructionData, kInstructionData)
             gLog.clear();
             Reporter reporter(charSize, 0x55);
             if (side == 0) orig(reporter.raw, &context);
-            else appbase::WriteInstructionData(reporter.get(), nullptr, &context);
+            else reporter.get()->WriteInstructionData(&context);
             results[side] = Joined();
         }
         ExpectSame(ctx, label, results[0], results[1]);
@@ -437,7 +437,7 @@ DIFF_TEST(ReportWrite_WriteStackData, kStackData)
             {
                 StackBounds bounds(base, limit);
                 if (side == 0) orig(reporter.raw, &context);
-                else appbase::WriteStackData(reporter.get(), nullptr, &context);
+                else reporter.get()->WriteStackData(&context);
             }
             results[side] = Joined();
         }
@@ -467,13 +467,13 @@ DIFF_TEST(ReportWrite_WriteStackData, kStackData)
                 if (side == 0) {
                     char header[64];
                     std::snprintf(header, sizeof(header), "\r\nStack data: (ESP is 0x%08x)", context.Esp);
-                    appbase::WriteLine(&reporter.get()->mLog, nullptr, header, static_cast<uint32_t>(std::strlen(header)));
+                    reporter.get()->mLog.WriteLine(header, static_cast<uint32_t>(std::strlen(header)));
                     const char *const note = "   Stack data is not readable -- exception during read.";
-                    appbase::WriteLine(&reporter.get()->mLog, nullptr, note, static_cast<uint32_t>(std::strlen(note)));
+                    reporter.get()->mLog.WriteLine(note, static_cast<uint32_t>(std::strlen(note)));
                     expected = Joined();
                 } else {
                     StackBounds bounds(realBase, lowLimit);
-                    appbase::WriteStackData(reporter.get(), nullptr, &context);
+                    reporter.get()->WriteStackData(&context);
                     ours = Joined();
                 }
             }

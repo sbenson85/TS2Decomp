@@ -8,9 +8,13 @@
 // recorded calls, the return value and every word of the world afterwards must match, with addresses inside the world
 // normalised to offsets. Callees nobody has replaced (table clears, SaveGroupMap, the base Shutdown, ...) are replaced
 // by recording stand-ins in the image; both sides call them.
+#include "gz_persist_resource_manager_ours.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "rz/cRZFileName.h"
 #include "rz/cRZString.h"
+#include "code_patch.h"
+#include "ts/cTSDirectoryCache.h"
 #include "ts/cTSPersistSystem.h"
 #include "ts_persist_system_shape.h"
 #include "shape.h"
@@ -19,6 +23,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <list>
+#include <map>
 #include <memory>
 #include <random>
 #include <unordered_map>
@@ -759,7 +765,7 @@ void NormaliseThread(World &w)
     uint32_t t = Get<uint32_t>(w.primary, 0x1e4);
     if (t && t != Addr(w.obj[0])) {
         uint32_t vtable = Get<uint32_t>(reinterpret_cast<void *>(static_cast<uintptr_t>(t)), 0);
-        gTrace.push_back(vtable);
+        gTrace.push_back(vtpair::ToGame(vtable));
         Put(w.primary, 0x1e4, 0xdead0001u);
     }
 }
@@ -776,6 +782,7 @@ PS_TEST(TSPersistSystemCT_StartBackgroundOpen, 0x1e2c40)
     DataPatch d10(vtable + 10, Addr(Fn(&GPriority)));
     DataPatch d11(vtable + 11, Addr(Fn(&GRunning)));
     DataPatch d12(vtable + 12, Addr(Fn(&GName)));
+    vtpair::MirrorSlots mirror(0xda3168, reinterpret_cast<void **>(vtable), {2, 10, 11, 12});
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "StartBackgroundOpen", seed, &BackgroundSetup,
                 [&](World &w) {
@@ -813,8 +820,10 @@ void __fastcall StandInSet(void *self, void *, void *a, void *b)
     RecPtr(a);
     RecPtr(b);
 }
+unsigned gBaseShutdownHits; // proves the patched base Shutdown is reached
 uint32_t __fastcall StandInBase(void *self, void *)
 {
+    ++gBaseShutdownHits;
     Note(5007, self);
     return gWorld->args[3];
 }
@@ -865,12 +874,9 @@ void ShutdownSetup(World &w, std::mt19937 &rng)
     Put(w.primary, 0xd0, rng() % 3 ? Addr(w.obj[4]) : 0u);
     // The caches (ReleaseSegments, ours or the original's): none, so it does nothing.
     for (uint32_t off : {0xe0u, 0xe4u, 0xe8u, 0xecu}) Put(w.primary, off, 0u);
-    // The set at +0x23c.
-    Put(w.primary, 0x23c, Addr(w.setHead));
-    Put(w.primary, 0x240, static_cast<uint32_t>(rng() % 5));
-    Put(w.setHead, 0, static_cast<uint32_t>(rng()));
-    Put(w.setHead, 4, Addr(w.obj[7]));
-    Put(w.setHead, 8, static_cast<uint32_t>(rng()));
+    // The set at +0x23c is built per side as a real empty std::map in MakeKeyed/NoteKeyed.
+    Put(w.primary, 0x23c, 0u);
+    Put(w.primary, 0x240, 0u);
     // The thread: a heap object with a fake vtable (freed by the call).
     // (made by MakeThread at the start of the call, so that the heap address stays out of the same-start check)
     w.text[0] = rng() % 3 ? 1 : 0;
@@ -893,12 +899,20 @@ PS_TEST(TSPersistSystemCT_Shutdown, 0x1e53c0)
     CodePatch p1(ctx.image.At(0x1ea190), Fn(&StandInSave));
     CodePatch p1ours(shape::MemberCode(&cTSPersistSystem::SaveGroupMap), Fn(&StandInSave));
     gBuildTable = ctx.Original<BuildFn>(0x1d8a50);
-    CodePatch p4(ctx.image.At(0x1f42b0), Fn(&StandInGlobal));
+    shape::StandIn p4(0x1f42b0, &cTSDirectoryCache::Shutdown, &StandInGlobal); // ours since lane 261213m
     CodePatch p5(ctx.image.At(0x1dedf0), Fn(&StandInFlush));
     CodePatch p5ours(shape::MemberCode(&cTSPersistSystem::SaveChangeRecords), Fn(&StandInFlush));
-    CodePatch p6(ctx.image.At(0x1d5aa0), Fn(&StandInSet));
     CodePatch p7(ctx.image.At(0x9b57e0), Fn(&StandInBase));
-    CodePatch p7ours(shape::MemberCode(&::cGZPersistResourceManager::Shutdown), Fn(&StandInBase)); // ours (lane NP)
+    CodePatch p7ours(OurManagerBody(9, 4), Fn(&StandInBase)); // ours (lane NP)
+    using CatMap = std::map<int32_t, std::list<cRZString>>;
+    auto initCat = [](World &w) { ::new (w.primary + 0x23c) CatMap(); };
+    auto finishCat = [](World &w) {
+        auto *m = reinterpret_cast<CatMap *>(w.primary + 0x23c);
+        Rec(static_cast<uint32_t>(m->size()));
+        m->~CatMap();
+        std::memset(w.primary + 0x23c, 0, sizeof(CatMap));
+    };
+    unsigned oursHits = 0;
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         // The service object the call reaches through the cached global: object 7 of the world.
         // The service object comes from the cached global (0x10f5194), or, when that is empty, from the getter's
@@ -910,9 +924,11 @@ PS_TEST(TSPersistSystemCT_Shutdown, 0x1e53c0)
                     DataPatch g2(ctx.image.At(0x10c9378), Addr(w.obj[7]));
                     MakeThread(w);
                     MakeKeyed(w, ctx);
+                    initCat(w);
                     uint32_t r = orig(w.primary + 4) & 0xff;
                     Rec(*static_cast<uint32_t *>(ctx.image.At(0x10f5194)));
                     NoteKeyed(w);
+                    finishCat(w);
                     return r;
                 },
                 [&](World &w) {
@@ -920,10 +936,46 @@ PS_TEST(TSPersistSystemCT_Shutdown, 0x1e53c0)
                     DataPatch g2(ctx.image.At(0x10c9378), Addr(w.obj[7]));
                     MakeThread(w);
                     MakeKeyed(w, ctx);
+                    initCat(w);
+                    const unsigned hitsBefore = gBaseShutdownHits;
                     uint32_t r = psshape::Call(PSX(Shutdown), w.primary + 4) & 0xff;
+                    oursHits += gBaseShutdownHits - hitsBefore;
                     Rec(*static_cast<uint32_t *>(ctx.image.At(0x10f5194)));
                     NoteKeyed(w);
+                    finishCat(w);
                     return r;
                 });
+    }
+    if (!oursHits) ctx.Fail("Shutdown: our side never reached the base Shutdown stand-in");
+}
+
+DIFF_TEST(TSPersistSystemCT_PathGroupHash, 0x1d4a70)
+{
+    auto orig = ctx.Original<uint32_t(__stdcall *)(const cRZString *)>(0x1d4a70);
+    static const char *const kSamples[] = {
+        "", ".", ".package", "a", "A", "z", "Z", "0", "9", "_", "-", "/", "\\",
+        "objects.package", "OBJECTS.PACKAGE", "LongPathStringMoreThan15Chars.package",
+        "1234567890abcdef.dbpf",
+    };
+    for (const char *text : kSamples) {
+        cRZString s(text);
+        const uint32_t ro = orig(&s);
+        const uint32_t rn = ts::PersistPathGroupHash::Hash(&s);
+        ++ctx.cases;
+        if (ro != rn) ctx.Fail("PathGroupHash(\"%s\"): orig=%08x, ours=%08x", text, ro, rn);
+    }
+    std::mt19937 rng(0x1d4a70);
+    for (int i = 0; i < 200; ++i) {
+        const size_t len = rng() % 32;
+        std::string s(len, '\0');
+        for (size_t j = 0; j < len; ++j) {
+            const uint32_t pick = rng() % 40;
+            s[j] = pick == 0 ? '.' : static_cast<char>(0x21 + (rng() % 90));
+        }
+        cRZString str(s.c_str());
+        const uint32_t ro = orig(&str);
+        const uint32_t rn = ts::PersistPathGroupHash::Hash(&str);
+        ++ctx.cases;
+        if (ro != rn) ctx.Fail("PathGroupHash random %d (\"%s\"): orig=%08x, ours=%08x", i, s.c_str(), ro, rn);
     }
 }

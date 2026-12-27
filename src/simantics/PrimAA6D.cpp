@@ -1,481 +1,612 @@
-#include "sg/cTextureManager.h"
-#include "sg/SGUtilities.h" // MakeTextureFromBuffer
+#include "app/AppInit.h" // IsOptionSet (0xb394b0)
+#include "gz/cGZGimexFactory.h"
+#include "gz/cIGZBuffer.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZFile.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cIGZPropertySet.h"
+#include "gz/cIGZString.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/SimServiceB.h"
+#include "ifaces/cIAlbumManager.h"
+#include "ifaces/cIGZFile.h"
+#include "ifaces/cIObject.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSStringSet.h"
+#include "ifaces/cITSUIThumbnailService.h"
+#include "ifaces/cTSBehavior.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeStackElem.h"
 #include "misc/UtilitiesE.h"
+#include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
-#include "rz/ServiceGetters.h"
+#include "rz/cGZAllocatorService.h"
 #include "rz/cRZFile.h"
+#include "sg/SGUtilities.h" // MakeTextureFromBuffer
+#include "sg/SgSystemService.h" // GetCachedStateService
+#include "sg/cITSSGSystem.h"
+#include "sg/cImageData.h"
+#include "sg/cMaterialDefinition.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cSGResource.h"
+#include "sg/cSceneGraphSystem.h"
+#include "sg/cSeasonManager.h"
+#include "sg/cTextureImage.h"
+#include "sg/cTextureManager.h"
+#include "sg/cVideoBroadcastManager.h"
 #include "simantics/PrimAACommon.h"
+#include "ts/cTSObjectFileRef.h"
+#include "ts/cTSObjectSelector.h"
+#include "ui/cTSUIServiceManager.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
 
 using namespace primAA;
 
 // SimAntics opcode 0x6d, MaterialChange (0x5827e0). The handler reads the target object (operand 1: scope byte +9, id
 // word +10; error 0x17) and, for the flag byte at param +0x11, one of five jobs:
 //   bit 1 or 5   a TV/paintings job through the file and UI services: the cached state singleton must not report 10,
-//                then (frame slot 18 == 0) the dialog service's slot-7 object is told a mode from this's data words
-//                2/3 and the primitive ends with 2; otherwise the object's file is opened and handed to the service,
-//                bit 5 ending with data word 2 set from a lookup
-//   bit 2        a dialog request: ids from the data words 0/1, a property set from word 2, the dialog service's slots
-//                15/17/36/63 (the result lands in the output holder)
-//   bit 3        a "painting_%08lx" name made from data words 4/5 through the key parser
-//   bit 4        a property set from data words 0..3 handed to the dialog service (slot 63)
+//                then (frame slot 18 == 0) the album manager is told a mode from this's data words 2/3 and the
+//                primitive yields with 2; otherwise the captured file is opened and loaded through the Gimex factory,
+//                bit 5 ending with AddSnapshot and data word 2 set from its result
+//   bit 2        a thumbnail request: ids from data words 0/1, an optional property set from word 2, and the thumbnail
+//                service's GetSimThumbnail / GetSimPortrait / GetObjectThumbnail
+//   bit 3        a "painting_%08lx" name made from data words 4/5 resolved against the lot's group id
+//   bit 4        a property set from data words 0..3 handed to the thumbnail service (GetCustomThumbnail)
 // Two string-table texts are loaded first (table 0x88 into D, 0x87 into E; entries and groups from the flags in the
-// bytes +6 and +0x11), then the material is bound: a new texture/material name from a fresh id (data words 4/5), the
-// effect's property list ("stdMatBaseTextureName" ...), or the TV station's screen. Every path ends with the target
-// object's slot 104 (D, E, 1) and slot 296 (1), returning 1; some return 2 early.
+// bytes +6 and +0x11), then the material is bound: a new texture/material name from a fresh guid (data words 4/5), the
+// cloned material's properties ("stdMatBaseTextureName" ...), or the TV station's screen. Every path ends with the
+// target model's ApplyMaterialOverride (D, E, 1) and SetPhaseState (1), returning 1; some yield with 2 early.
 
 namespace {
 
-// The handle shape of the cached queried object (0xae8900; slots 19/20/21 = 0x4c/0x50/0x54): built from an id (it
-// takes a reference, slot 20) or from a string (slot 19 gives the id, then slot 20); Assign takes a reference on the
-// source, releases the old one (slot 21) and copies the id; the destructor releases (slot 21) unless invalid.
-struct Tag2 {
-    int32_t v;
-    explicit Tag2(int32_t handle) : v(handle) { Call<uint32_t>(Service(), 20, handle); }
-    explicit Tag2(const char *name)
+#pragma pack(push, 1)
+struct Prim6DParam {
+    uint32_t mHeader;        // +0x00
+    uint16_t mMaterialIndex; // +0x04
+    uint8_t mTextFlags;      // +0x06
+    uint16_t mSubsetIndex;   // +0x07
+    uint8_t mTargetScope;    // +0x09
+    uint16_t mTargetId;      // +0x0a
+    uint8_t mSourceScope;    // +0x0c
+    uint16_t mSourceId;      // +0x0d
+    uint8_t mReserved[2];    // +0x0f..+0x10
+    uint8_t mJobFlags;       // +0x11
+
+    bool TextFlag(int bit) const { return ((mTextFlags >> bit) & 1u) != 0u; }
+    bool JobFlag(int bit) const { return ((mJobFlags >> bit) & 1u) != 0u; }
+};
+#pragma pack(pop)
+static_assert(offsetof(Prim6DParam, mMaterialIndex) == 0x04, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mTextFlags) == 0x06, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mSubsetIndex) == 0x07, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mTargetScope) == 0x09, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mTargetId) == 0x0a, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mSourceScope) == 0x0c, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mSourceId) == 0x0d, "Prim6DParam layout");
+static_assert(offsetof(Prim6DParam, mJobFlags) == 0x11, "Prim6DParam layout");
+
+constexpr uint32_t kMaterialNameTable = 0x88;
+constexpr uint32_t kMaterialSubsetTable = 0x87;
+constexpr uint32_t kGimexFactoryClassId = 0xa2ffb5d3u;
+
+constexpr const char kFormatPainting[] = "painting_%08lx";
+constexpr const char kKeyType[] = "type";
+constexpr const char kKeySuccess[] = "successCase";
+constexpr const char kKeySimA[] = "simA";
+constexpr const char kKeySimB[] = "simB";
+constexpr const char kSuffixTexture[] = "_txtr";
+constexpr const char kSuffixMaterial[] = "_txmt";
+constexpr const char kTextTrue[] = "true";
+constexpr const char kTextFalse[] = "false";
+constexpr const char kPropBaseTexture[] = "stdMatBaseTextureName";
+constexpr const char kPropBaseTextureOn[] = "stdMatBaseTextureEnabled";
+constexpr const char kPropRemove[] = "kRemoveFromSegmentWhenUnused";
+constexpr const char kTvScreen[] = "tvscreenanimations_screen_simscommercial";
+constexpr const char kPropEachFrame[] = "modifiedEachFrame";
+constexpr const char kPropNotify[] = "shaderNotifyString";
+constexpr const char kTextVideo[] = "video";
+constexpr const char kPropAnimMode[] = "stdMatTextureCoordAnimMode";
+constexpr const char kPropLighting[] = "stdMatLightingEnabled";
+constexpr const char kTvNone[] = "tvstation_none";
+
+// The 12-byte counted-segment vector GetSegmentsForGroup populates (storage freed through the allocator service).
+struct SegmentRefVector {
+    cIGZUnknown **mFirst = nullptr;
+    cIGZUnknown **mLast = nullptr;
+    cIGZUnknown **mEnd = nullptr;
+
+    SegmentRefVector() = default;
+    SegmentRefVector(const SegmentRefVector &) = delete;
+    SegmentRefVector &operator=(const SegmentRefVector &) = delete;
+
+    size_t Size() const { return static_cast<size_t>(mLast - mFirst); }
+
+    ~SegmentRefVector() noexcept
     {
-        v = static_cast<int32_t>(Call<uint32_t>(Service(), 19, name));
-        Call<uint32_t>(Service(), 20, v);
+        if (mFirst != nullptr) {
+            for (cIGZUnknown **it = mFirst; it != mLast; ++it) {
+                if (*it != nullptr) (*it)->Release();
+            }
+            FreeThroughAllocatorService(mFirst, 0);
+        }
     }
-    Tag2() : v(-1) {} // 0x18bf80: the invalid handle
-    Tag2(const Tag2 &) = delete;
-    Tag2 &operator=(const Tag2 &) = delete;
-    void Assign(const Tag2 &src) // 0xae88a0
+};
+static_assert(sizeof(SegmentRefVector) == 12, "SegmentRefVector layout");
+
+// A counted material-manager handle (0xae8900): FindOrLoad (slot 19), AddRefIndex (slot 20), ReleaseIndex (slot 21).
+struct MaterialHandle {
+    int32_t v;
+    explicit MaterialHandle(int32_t handle) : v(handle) { Service()->AddRefIndex(handle); }
+    explicit MaterialHandle(const char *name)
     {
-        Call<uint32_t>(Service(), 20, src.v);
-        Call<uint32_t>(Service(), 21, v);
+        v = static_cast<int32_t>(Service()->FindOrLoad(name));
+        Service()->AddRefIndex(v);
+    }
+    MaterialHandle() : v(-1) {} // 0x18bf80: the invalid handle
+    MaterialHandle(const MaterialHandle &) = delete;
+    MaterialHandle &operator=(const MaterialHandle &) = delete;
+    void Assign(const MaterialHandle &src) // 0xae88a0
+    {
+        Service()->AddRefIndex(src.v);
+        Service()->ReleaseIndex(v);
         v = src.v;
     }
-    ~Tag2() noexcept(false)
+    ~MaterialHandle() noexcept(false)
     {
         if (v != -1) {
-            Call<uint32_t>(Service(), 21, v);
+            Service()->ReleaseIndex(v);
             v = -1;
         }
     }
-    static void *Service() { return GetCachedQueriedObject(); } // 0xae8900
+    static nGZSceneGraph::cIMaterialManager *Service()
+    {
+        return static_cast<nGZSceneGraph::cIMaterialManager *>(GetCachedQueriedObject());
+    }
 };
 
-inline void *DialogHolder() // 0x20e031: the cached dialog service holder (slot 4: the dialog service, slot 7: its object)
+inline cITSUIServiceManager *UIServiceManager()
 {
-    return OriginalFunction<void *(__cdecl *)(), 0x20e031>()();
-}
-inline void *FileService() // 0x20df26: the cached service whose slot 5 hands out the texture/material tables
-{
-    return OriginalFunction<void *(__cdecl *)(), 0x20df26>()();
-}
-inline void *ResourceManager() // 0x20deb5
-{
-    return OriginalFunction<void *(__cdecl *)(), 0x20deb5>()();
-}
-inline void *PaintingService() // 0x211da3: slot 42 the wall-art object, slot 66 the station table
-{
-    return OriginalFunction<void *(__cdecl *)(), 0x211da3>()();
-}
-// 0xae7340 (__cdecl: output string, text, id, key): turns a "##" text or a keyed name into the final text of `out`.
-inline void ResolveKey(cRZString *out, const char *text, void *id, const char *key)
-{
-    nGZSceneGraph::ResolveResourceName(out->AsInterface(), text, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(id)), key);
-}
-// 0xaece50 (nGZSceneGraph::MakeTextureFromBuffer, ours): the texture of the buffer `material`'s pixels named `name` into
-// *result, added to the texture manager when `flag`.
-inline void MakeTexture(void *material, void **result, const char *name, uint32_t flag)
-{
-    nGZSceneGraph::MakeTextureFromBuffer(static_cast<cIGZBuffer *>(material), result, name, uint8_t(flag));
-}
-// 0x54a410 (__cdecl, one output slot): finds the one resource of the cached lists and stores it in *result.
-inline void FindResource(void **result)
-{
-    OriginalFunction<uint8_t(__cdecl *)(void **), 0x54a410>()(result);
-}
-inline bool OptionSet(uint32_t index) // 0xb394b0: bit `index` of the option mask
-{
-    return OriginalFunction<uint8_t(__cdecl *)(uint32_t), 0xb394b0>()(index) != 0;
-}
-// 0x54a380: slot 11 of the cached slot-23 object (null without one).
-inline void *Slot23Value()
-{
-    void *cached = GetCachedSlot23();
-    return cached ? Call<void *>(cached, 11) : nullptr;
+    return static_cast<cITSUIServiceManager *>(GetUIServiceManager());
 }
 
-inline const char *GameText(uint32_t rva)
+inline nGZSceneGraph::cISceneGraphSystem *SceneGraphSystem()
 {
-    return static_cast<const char *>(GameAddress<void>(rva));
-}
-inline const char *GameString(uint32_t rva) // a char * variable holding a text
-{
-    return *GameAddress<const char *>(rva);
+    return GetCachedSceneGraphSystem();
 }
 
-constexpr uint32_t kFormatPainting = 0xdd7fb0;    // "painting_%08lx"
-constexpr uint32_t kKeyType = 0xdd7a84;           // "type"
-constexpr uint32_t kKeySuccess = 0xdd7a80;        // "successCase"
-constexpr uint32_t kKeySimA = 0xdd7a88;           // "simA"
-constexpr uint32_t kKeySimB = 0xdd7a8c;           // "simB"
-constexpr uint32_t kSuffixTexture = 0xdd7a90;     // "_txtr"
-constexpr uint32_t kSuffixMaterial = 0xdd7a94;    // "_txmt"
-constexpr uint32_t kTextTrue = 0xda2d44;          // "true"
-constexpr uint32_t kTextFalse = 0xda2d3c;         // "false"
-constexpr uint32_t kPropBaseTexture = 0xdb7724;   // "stdMatBaseTextureName"
-constexpr uint32_t kPropBaseTextureOn = 0xdd7fc0; // "stdMatBaseTextureEnabled"
-constexpr uint32_t kPropRemove = 0xdd7fdc;        // "kRemoveFromSegmentWhenUnused"
-constexpr uint32_t kTvScreen = 0xdd7ffc;          // "tvscreenanimations_screen_simscommercial"
-constexpr uint32_t kPropEachFrame = 0xdd8028;     // "modifiedEachFrame"
-constexpr uint32_t kPropNotify = 0xdd803c;        // "shaderNotifyString"
-constexpr uint32_t kTextVideo = 0xdd8050;         // "video"
-constexpr uint32_t kPropAnimMode = 0xdd8058;      // "stdMatTextureCoordAnimMode"
-constexpr uint32_t kPropLighting = 0xdd8074;      // "stdMatLightingEnabled"
-constexpr uint32_t kTvNone = 0xdb3688;            // "tvstation_none"
+inline cIGZPersistResourceManager *ResourceManager()
+{
+    return static_cast<cIGZPersistResourceManager *>(GetCachedPersistResourceManager());
+}
+
+inline nTSSG::cITSSGSystem *SGStateService()
+{
+    return static_cast<nTSSG::cITSSGSystem *>(nTSSG::GetCachedStateService());
+}
+
+// 0xae7340 (__cdecl: output string, text, groupId, key): turns a "##" text or a keyed name into the final text of `out`.
+inline void ResolveKey(cRZString *out, const char *text, uint32_t groupId, const char *key)
+{
+    nGZSceneGraph::ResolveResourceName(out->AsInterface(), text, groupId, key);
+}
+
+// 0xaece50 (nGZSceneGraph::MakeTextureFromBuffer): creates a texture from `buffer`'s pixels named `name`.
+inline void MakeTexture(void *buffer, void **result, const char *name, uint32_t addToManager)
+{
+    nGZSceneGraph::MakeTextureFromBuffer(static_cast<cIGZBuffer *>(buffer), result, name, static_cast<uint8_t>(addToManager));
+}
+
+inline bool OptionSet(uint32_t index) // appinit::IsOptionSet (0xb394b0): bit `index` of the option mask; the answer is al
+{
+    return static_cast<uint8_t>(appinit::IsOptionSet(index)) != 0;
+}
+
+// 0x54a380: current lot's group id from the cached game state controller (0 without one).
+inline uint32_t CurrentLotGroupId()
+{
+    void *cached = GetGameStateController();
+    return cached ? As<ifaces::cITSGameStateController>(cached)->GetCurrentLotGroupId() : 0u;
+}
 
 } // namespace
 
+// 0x54a410 (__cdecl, 463 B): resolves the single database segment of the current lot's group.
+__declspec(noinline) bool __cdecl GetCurrentLotSegment(void **outSegment)
+{
+    auto *persistSystem = CachedService<ifaces::cITSPersistSystem, ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
+    void *gameState = GetGameStateController();
+    const uint32_t groupId = gameState ? As<ifaces::cITSGameStateController>(gameState)->GetCurrentLotGroupId() : 0u;
+    if (persistSystem == nullptr || groupId == 0u) return false;
+
+    SegmentRefVector segments;
+    persistSystem->GetSegmentsForGroup(groupId, &segments);
+    if (segments.Size() != 1) return false;
+
+    cIGZUnknown *segment = segments.mFirst[0];
+    *outSegment = segment;
+    segment->AddRef();
+    return true;
+}
+
 uint32_t PrimAAObject::Prim6D(void *frame, const PrimParamView *param)
 {
-    const uint8_t *p = reinterpret_cast<const uint8_t *>(param);
+    const auto *p = reinterpret_cast<const Prim6DParam *>(param);
+    auto *selfObj = As<ifaces::cTSObject>(this);
+    auto *globals = As<ifaces::cITSGlobals>(mContext);
+    auto *stackFrame = As<ifaces::cTSTreeStackElem>(frame);
 
-    void *byId = Call<void *>(mContext, 26);
-    const int16_t targetId = Read(this, Byte(p, 9), Word(p, 0xa));
-    void *target = Call<void *>(byId, 29, static_cast<int32_t>(targetId));
+    ifaces::GscObjectTable *byId = globals->GetObjectTable();
+    const int16_t targetId = Read(this, p->mTargetScope, p->mTargetId);
+    void *target = byId->FindObject(static_cast<int32_t>(targetId));
     if (!target) Raise(0x17);
-    void *lists = Call<void *>(mContext, 24);
+    auto *targetObj = As<ifaces::cTSObject>(target);
+    ifaces::GscObjectDefTable *lists = globals->GetObjectDefTable();
 
-    const bool fA = Bit(p, 0x11, 1) || Bit(p, 0x11, 5);
-    const bool fB = Bit(p, 0x11, 2);
+    const bool isCaptureJob = p->JobFlag(1) || p->JobFlag(5);
+    const bool isThumbnailJob = p->JobFlag(2);
     Text text; // D: the main text
 
-    if (!fA && !fB) {
-        const int32_t entryIndex = Bit(p, 6, 4) ? static_cast<int32_t>(DataWord(this, 0)) : static_cast<int32_t>(Word(p, 4));
-        void *locale = nullptr;
+    if (!isCaptureJob && !isThumbnailJob) {
+        const int32_t entryIndex = p->TextFlag(4) ? static_cast<int32_t>(DataWord(this, 0)) : static_cast<int32_t>(p->mMaterialIndex);
+        cITSObjectSelector *locale = nullptr;
         UnkRef holder(this);
-        if (Bit(p, 6, 3)) {
-            const int16_t id = Read(this, Byte(p, 0xc), Word(p, 0xd));
-            void *object = Call<void *>(byId, 29, static_cast<int32_t>(id));
+        if (p->TextFlag(3)) {
+            const int16_t id = Read(this, p->mSourceScope, p->mSourceId);
+            void *object = byId->FindObject(static_cast<int32_t>(id));
             if (!object) Raise(0x17);
-            locale = Call<void *>(object, 61);
+            locale = As<cITSObjectSelector>(As<ifaces::cTSObject>(object)->GetObjectInfo());
             holder.Assign(object);
         } else {
-            void *owner = Call<void *>(frame, 20);
-            locale = Call<void *>(lists, 14, Call<uint32_t>(owner, 38));
+            auto *owner = As<ifaces::cTSBehavior>(stackFrame->GetOwner());
+            locale = static_cast<cITSObjectSelector *>(lists->FindRecord(owner->GetOwner()));
             if (target) holder.Assign(target);
         }
         const uint32_t entry = static_cast<uint32_t>(entryIndex + 1);
-        if (Bit(p, 6, 1)) {
-            LoadInto(text, 0x88, entry, kDefaultGroup);
-        } else if (Bit(p, 6, 2)) {
-            if (Call<void *>(locale, 70) != nullptr) {
-                void *group = Call<void *>(locale, 70);
-                LoadInto(text, 0x88, entry, Call<uint32_t>(group, 11));
+        if (p->TextFlag(1)) {
+            LoadInto(text, kMaterialNameTable, entry, kDefaultGroup);
+        } else if (p->TextFlag(2)) {
+            if (locale->GetFileRef() != nullptr) {
+                cITSObjectFileRef *group = locale->GetFileRef();
+                LoadInto(text, kMaterialNameTable, entry, group->GetGroup());
             }
         } else {
-            void *source = *reinterpret_cast<void **>(static_cast<uint8_t *>(holder.p) + 0x18c);
-            void *found = Call<void *>(source, 6, entry, 0u);
-            Call<uint32_t>(&text.mText, 16, found); // D.Assign
+            ifaces::cITSStringSet *source = static_cast<PrimAAObject *>(holder.p)->mMaterialStrings;
+            void *found = source->GetString(entry, 0);
+            *text.mText.AsInterface() = *static_cast<const cIGZString *>(found);
             if (text.str().empty()) {
-                void *lang = Call<void *>(locale, 18);
-                LoadInto(text, 0x88, entry, Call<uint32_t>(lang, 11));
+                auto *lang = As<ifaces::cTSBehavior>(locale->GetBehavior());
+                LoadInto(text, kMaterialNameTable, entry, lang->GetPrivateGroup());
             }
         }
         if (text.str().empty()) Raise(0x46);
     }
 
-    const int32_t groupIndex = Bit(p, 6, 5) ? static_cast<int32_t>(DataWord(this, 1)) : static_cast<int32_t>(Word(p, 7));
-    void *locale2 = nullptr;
-    if (Bit(p, 6, 0)) {
-        const int16_t id = Read(this, Byte(p, 0xc), Word(p, 0xd));
-        void *object = Call<void *>(byId, 29, static_cast<int32_t>(id));
+    const int32_t groupIndex = p->TextFlag(5) ? static_cast<int32_t>(DataWord(this, 1)) : static_cast<int32_t>(p->mSubsetIndex);
+    cITSObjectSelector *locale2 = nullptr;
+    if (p->TextFlag(0)) {
+        const int16_t id = Read(this, p->mSourceScope, p->mSourceId);
+        void *object = byId->FindObject(static_cast<int32_t>(id));
         if (!object) Raise(0x17);
-        locale2 = Call<void *>(object, 61);
+        locale2 = As<cITSObjectSelector>(As<ifaces::cTSObject>(object)->GetObjectInfo());
     } else {
-        void *owner = Call<void *>(frame, 20);
-        locale2 = Call<void *>(lists, 14, Call<uint32_t>(owner, 38));
+        auto *owner = As<ifaces::cTSBehavior>(stackFrame->GetOwner());
+        locale2 = static_cast<cITSObjectSelector *>(lists->FindRecord(owner->GetOwner()));
     }
     Text extra; // E: the second text
     if (groupIndex != -1) {
         const uint32_t entry = static_cast<uint32_t>(groupIndex + 1);
-        if (Bit(p, 6, 6)) {
-            LoadInto(extra, 0x87, entry, kDefaultGroup);
-        } else if (Bit(p, 6, 7)) {
-            if (Call<void *>(locale2, 70) != nullptr) {
-                void *group = Call<void *>(locale2, 70);
-                LoadInto(extra, 0x87, entry, Call<uint32_t>(group, 11));
+        if (p->TextFlag(6)) {
+            LoadInto(extra, kMaterialSubsetTable, entry, kDefaultGroup);
+        } else if (p->TextFlag(7)) {
+            if (locale2->GetFileRef() != nullptr) {
+                cITSObjectFileRef *group = locale2->GetFileRef();
+                LoadInto(extra, kMaterialSubsetTable, entry, group->GetGroup());
             }
         } else {
-            void *lang = Call<void *>(locale2, 18);
-            LoadInto(extra, 0x87, entry, Call<uint32_t>(lang, 11));
+            auto *lang = As<ifaces::cTSBehavior>(locale2->GetBehavior());
+            LoadInto(extra, kMaterialSubsetTable, entry, lang->GetPrivateGroup());
         }
     }
 
     VBRef component;
     component.r.ResetVirtualBase();
-    Call<uint8_t>(target, 9, kIidA, kIidB, component.out());
+    targetObj->FindModelInterface(kIidA, kIidB, component.out());
     if (component.get() == nullptr) Raise(0x45);
 
-    void *service = FileService();
+    nGZSceneGraph::cISceneGraphSystem *service = SceneGraphSystem();
     if (service == nullptr) return 1;
 
-    const bool f6a = Bit(p, 0x11, 3);
-    const bool f3a = Bit(p, 0x11, 4);
-    const bool f69 = Bit(p, 0x11, 5);
-    OutRef current; // the object the dialog/file services fill in
+    const bool isPaintingIdJob = p->JobFlag(3);
+    const bool isCustomThumbJob = p->JobFlag(4);
+    const bool isSnapshotJob = p->JobFlag(5);
+    OutRef current; // the buffer the thumbnail/file services fill in
 
-    if (fA) {
-        void *state = GetCachedSingletonB();
-        if (Call<int32_t>(state, 23) == 10) return 2;
-        if (Call<int32_t>(frame, 18) == 0) {
-            UnkRef holder(Call<void *>(DialogHolder(), 7));
+    if (isCaptureJob) {
+        auto *state = As<ifaces::SimServiceB>(GetCachedSingletonB());
+        if (state->GetState() == 10) return 2;
+        if (stackFrame->GetResumeState() == 0) {
+            UnkRef holder(UIServiceManager()->GetService5());
+            auto *album = As<ifaces::cIAlbumManager>(holder.p);
             const int32_t selector = DataWord(this, 2);
             if (selector == 1) {
-                Call<uint32_t>(holder.p, 18, 0u, static_cast<int32_t>(DataWord(this, 3)));
+                album->StartCapture(0u, static_cast<int32_t>(DataWord(this, 3)));
             } else if (selector == 2) {
-                Call<uint32_t>(holder.p, 18, 1u, static_cast<int32_t>(DataWord(this, 3)));
+                album->StartCapture(1u, static_cast<int32_t>(DataWord(this, 3)));
             } else if (selector == 3) {
-                Call<uint32_t>(holder.p, 18, 2u, static_cast<int32_t>(DataWord(this, 3)));
+                album->StartCapture(2u, static_cast<int32_t>(DataWord(this, 3)));
             } else {
-                Call<uint32_t>(holder.p, 18, 0u, static_cast<int32_t>(DataWord(this, 3)));
+                album->StartCapture(0u, static_cast<int32_t>(DataWord(this, 3)));
             }
-            Call<uint32_t>(frame, 19, 1u);
+            stackFrame->SetResumeState(1);
             return 2;
         }
-        UnkRef panel(Call<void *>(DialogHolder(), 7));
-        if (Call<uint8_t>(panel.p, 20) == 0) {
-            Call<uint32_t>(panel.p, 17); // the answer is not used
-            if (Call<uint8_t>(panel.p, 22) == 0) {
-                Call<uint32_t>(this, 20, 2u, 0u);
+        UnkRef panel(UIServiceManager()->GetService5());
+        auto *album = As<ifaces::cIAlbumManager>(panel.p);
+        if (!album->HasCapturedFile()) {
+            album->GetCaptureState(); // the answer is not used
+            if (!album->IsCaptureActive()) {
+                selfObj->SetArgument(2u, 0u);
                 return 1;
             }
             return 2;
         }
         OutRef factory;
-        void *director = GetDirectorFrameworkObject();
-        if (Call<uint8_t>(director, 3, 0xa2ffb5d3u, 0x02ffbb60u, &factory.p) == 0) {
-            Call<uint32_t>(this, 20, 2u, 0u);
+        cIGZCOM *director = GZCOM();
+        if (static_cast<uint8_t>(director->GetClassObject(kGimexFactoryClassId, cIGZGimexFactory::kIid, &factory.p)) == 0) {
+            selfObj->SetArgument(2u, 0u);
             return 1;
         }
-        cRZFile *file = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-        file->Construct();
+        cRZFile *file = new cRZFile;
         UnkRef fileRef(file);
         Text path;
-        Call<uint32_t>(panel.p, 21, &path.mText);
-        Call<uint32_t>(file, 29, &path.mText);
-        if (Call<uint8_t>(file, 3, 1u, 2u, 1u) == 0) {
-            Call<uint32_t>(this, 20, 2u, 0u);
+        album->GetCapturedFilePath(&path.mText);
+        file->SetPath(*path.mText.AsInterface());
+        if (!file->Open(1u, 2u, 1u)) {
+            selfObj->SetArgument(2u, 0u);
             return 1;
         }
-        const bool loaded = Call<uint8_t>(factory.p, 12, file, 5u, current.Reset(), 8u) != 0;
-        if (loaded && f69) {
-            void *named = Call<void *>(current.p, 12, 0x5au);
-            if (Call<uint8_t>(panel.p, 23, path.c_str(), named) == 0) {
-                Call<uint32_t>(this, 20, 2u, 0u);
+        auto *gimex = static_cast<cIGZGimexFactory *>(factory.p);
+        current.Reset();
+        struct BufferOut {
+            cIGZBuffer *p = nullptr;
+            ~BufferOut()
+            {
+                if (p) p->Release();
+            }
+        } loadedBuf;
+        const bool loaded = gimex->NewFromStream(As<ifaces::cIGZFile>(file), 5u, &loadedBuf.p, 8u);
+        current.p = loadedBuf.p;
+        loadedBuf.p = nullptr;
+        if (loaded && isSnapshotJob) {
+            const cGZRect *bounds = static_cast<cIGZBuffer *>(current.p)->GetBoundsPtr();
+            if (!album->AddSnapshot(path.c_str(), bounds, 0x5au)) {
+                selfObj->SetArgument(2u, 0u);
             } else {
-                Call<uint32_t>(this, 20, 2u, 1u);
+                selfObj->SetArgument(2u, 1u);
             }
             return 1;
         }
-    } else if (fB) {
-        void *dialogs = Call<void *>(DialogHolder(), 4);
-        if (dialogs != nullptr) {
+    } else if (isThumbnailJob) {
+        cIGZUnknown *thumbObj = UIServiceManager()->GetService3();
+        if (thumbObj != nullptr) {
+            auto *thumbnails = As<ifaces::cITSUIThumbnailService>(thumbObj);
             uint32_t id = 0;
             UnkRef person;
             if (DataWord(this, 1) == 0) {
                 const int16_t word = DataWord(this, 0);
-                void *registry = Call<void *>(mContext, 10);
-                void *found = Call<void *>(registry, 16, static_cast<int32_t>(word), 1u);
-                if (found != nullptr) id = Call<uint32_t>(found, 15);
+                ifaces::cITSNeighborManager *registry = globals->GetNeighborManager();
+                ifaces::cITSNeighbor *found = registry->GetNeighbor(static_cast<int32_t>(word), 1u);
+                if (found != nullptr) id = found->GetPersonDataId();
             } else {
                 const uint32_t low = static_cast<uint16_t>(DataWord(this, 0));
                 const int32_t high = DataWord(this, 1);
                 id = low | static_cast<uint32_t>(high << 16);
             }
             if (id != 0) {
-                person.Assign(Call<void *>(lists, 14, id));
+                person.Assign(lists->FindRecord(id));
                 if (person.p != nullptr) {
-                    if (Call<uint8_t>(person.p, 38) != 0) {
+                    if (static_cast<cITSObjectSelector *>(person.p)->IsPortalType()) {
                         if (DataWord(this, 2) == 1) {
                             UnkRef properties(NewPropertySet());
+                            auto *propSet = static_cast<cIGZPropertySetString *>(properties.p);
                             {
-                                std::string key(GameString(kKeyType));
+                                GZServiceString key(kKeyType);
                                 PropInt value(DataWord(this, 2));
-                                Call<uint32_t>(properties.p, 3, &key, &value);
+                                propSet->SetProperty(&key, &value);
                             }
                             current.Reset();
-                            Call<uint32_t>(dialogs, 17, id, 0x100u, 0x100u, kIidDialog, &current.p, 0u, properties.p);
+                            thumbnails->GetSimPortrait(id, 0x100u, 0x100u, kIidDialog, &current.p, 0u, properties.p);
                         } else {
                             current.Reset();
-                            Call<uint32_t>(dialogs, 15, id, kIidDialog, &current.p);
+                            thumbnails->GetSimThumbnail(id, kIidDialog, &current.p);
                         }
                     } else {
-                        void *object = Call<void *>(byId, 42, id);
+                        ifaces::cTSObject *object = byId->FindObjectWithGuid(id);
                         if (object != nullptr) {
                             current.Reset();
-                            Call<uint32_t>(dialogs, 36, object, kIidDialog, &current.p);
+                            thumbnails->GetObjectThumbnail(object, kIidDialog, &current.p);
                         }
                     }
                 }
             }
         }
-    } else if (f6a) {
-        void *names = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-        void *chain = Call<void *>(Call<void *>(Call<void *>(mContext, 23), 10), 8);
-        void *group = Call<void *>(names, 11, chain);
+    } else if (isPaintingIdJob) {
+        auto *persistSystem = CachedService<ifaces::cITSPersistSystem, ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
+        ifaces::cITSLotInfo *lotInfo = globals->GetGameStateController()->GetCurrentLotInfo();
+        const uint32_t group = persistSystem->GetGroupIdForPath(lotInfo->GetFileName());
         const uint32_t low = static_cast<uint16_t>(DataWord(this, 4));
         const int32_t high = DataWord(this, 5);
-        text.mText.Sprintf(GameText(kFormatPainting), low | static_cast<uint32_t>(high << 16));
+        text.mText.Sprintf(kFormatPainting, low | static_cast<uint32_t>(high << 16));
         Text resolved;
         ResolveKey(&resolved.mText, text.c_str(), group, nullptr);
         AssignText(text.mText, resolved.mText);
-    } else if (f3a) {
+    } else if (isCustomThumbJob) {
         const int16_t typeWord = DataWord(this, 0);
         const bool success = DataWord(this, 1) == 1;
         const int16_t simA = DataWord(this, 2);
         const int16_t simB = DataWord(this, 3);
         UnkRef properties(NewPropertySet());
+        auto *propSet = static_cast<cIGZPropertySetString *>(properties.p);
         {
-            std::string key(GameString(kKeyType));
+            GZServiceString key(kKeyType);
             PropInt value(typeWord);
-            Call<uint32_t>(properties.p, 3, &key, &value);
+            propSet->SetProperty(&key, &value);
         }
         {
-            std::string key(GameString(kKeySuccess));
-            PropBool value(success);
-            Call<uint32_t>(properties.p, 3, &key, &value);
+            GZServiceString key(kKeySuccess);
+            PropBool value(success ? 1u : 0u);
+            propSet->SetProperty(&key, &value);
         }
         {
-            std::string key(GameString(kKeySimA));
+            GZServiceString key(kKeySimA);
             PropInt value(simA);
-            Call<uint32_t>(properties.p, 3, &key, &value);
+            propSet->SetProperty(&key, &value);
         }
         {
-            std::string key(GameString(kKeySimB));
+            GZServiceString key(kKeySimB);
             PropInt value(simB);
-            Call<uint32_t>(properties.p, 3, &key, &value);
+            propSet->SetProperty(&key, &value);
         }
-        void *dialogs = Call<void *>(DialogHolder(), 4);
-        if (dialogs != nullptr) {
+        cIGZUnknown *thumbObj = UIServiceManager()->GetService3();
+        if (thumbObj != nullptr) {
             current.Reset();
-            Call<uint32_t>(dialogs, 63, properties.p, kIidDialog, &current.p);
+            As<ifaces::cITSUIThumbnailService>(thumbObj)->GetCustomThumbnail(properties.p, kIidDialog, &current.p);
         }
     }
 
-    Tag2 materialTag; // the material the code below registers (starts invalid)
-    if (current.p != nullptr && (fA || fB || f3a)) {
-        const int16_t titleObject = Read(this, Byte(p, 0xc), Word(p, 0xd));
-        void *object = Call<void *>(byId, 29, static_cast<int32_t>(titleObject));
+    MaterialHandle materialTag; // the material the code below registers (starts invalid)
+    if (current.p != nullptr && (isCaptureJob || isThumbnailJob || isCustomThumbJob)) {
+        const int16_t titleObject = Read(this, p->mSourceScope, p->mSourceId);
+        void *object = byId->FindObject(static_cast<int32_t>(titleObject));
         if (!object) Raise(0x17);
-        void *lang = Call<void *>(Call<void *>(object, 61), 18);
+        auto *selector = As<cITSObjectSelector>(As<ifaces::cTSObject>(object)->GetObjectInfo());
+        auto *lang = As<ifaces::cTSBehavior>(selector->GetBehavior());
         Loader title;
-        title.Construct(0x88, 1, Call<uint32_t>(lang, 11), 1);
+        title.Construct(kMaterialNameTable, 1, lang->GetPrivateGroup(), 1);
         if (title.empty()) Raise(0x46);
 
         OutRef resource;
         resource.Reset();
-        FindResource(&resource.p);
-        void *slot23 = Slot23Value();
+        GetCurrentLotSegment(&resource.p);
+        const uint32_t lotGroupId = CurrentLotGroupId();
         uint32_t newId = 0;
-        Call<uint32_t>(GetDirectorFrameworkObject(), 7, &newId);
+        GZCOM()->CreateGuid(&newId);
         Text name;
-        name.mText.Sprintf(GameText(kFormatPainting), newId);
+        name.mText.Sprintf(kFormatPainting, newId);
         Text label;
-        ResolveKey(&label.mText, name.c_str(), slot23, nullptr);
-        Call<uint32_t>(this, 20, 5u, newId >> 16);
-        Call<uint32_t>(this, 20, 4u, newId & 0xffffu);
+        ResolveKey(&label.mText, name.c_str(), lotGroupId, nullptr);
+        selfObj->SetArgument(5u, newId >> 16);
+        selfObj->SetArgument(4u, newId & 0xffffu);
         OutRef texture;
         MakeTexture(current.p, texture.Reset(), label.c_str(), 1);
         UnkRef shader;
         OutRef iface;
         // ORIGINAL-BUG: when the texture object has no such interface the shader stays empty and the calls below
         // dereference it (the original faults the same way).
-        if (Call<uint8_t>(texture.p, 0, 0x2a956da8u, &iface.p) != 0) {
-            shader.Assign(Call<void *>(iface.p, 11));
+        if (static_cast<cIGZUnknown *>(texture.p)->QueryInterface(nGZSceneGraph::cITextureImage::kIid, &iface.p)) {
+            shader.Assign(static_cast<nGZSceneGraph::cITextureImage *>(iface.p)->GetImage());
         }
         Text bound;
         {
-            std::string joined = name.str() + GameString(kSuffixTexture);
+            std::string joined = name.str() + kSuffixTexture;
             bound.str().assign(joined);
         }
-        ResolveKey(&bound.mText, bound.c_str(), slot23, nullptr);
+        ResolveKey(&bound.mText, bound.c_str(), lotGroupId, nullptr);
         {
-            void *textures = Call<void *>(shader.p, 5);
-            Call<uint32_t>(textures, 12, bound.c_str(), resource.p);
+            nGZSceneGraph::cISGResource *texResource = static_cast<nGZSceneGraph::cIImageData *>(shader.p)->GetResource();
+            texResource->AssignAndSubmit(bound.c_str(), static_cast<cIGZUnknown *>(resource.p));
         }
-        void *manager = ResourceManager();
+        cIGZPersistResourceManager *manager = ResourceManager();
         {
-            void *textures = Call<void *>(shader.p, 5);
-            void *table = Call<void *>(textures, 8);
-            uint8_t scratch[0x14] = {};
-            void *entry = Call<void *>(table, 3, scratch, resource.p);
-            Call<uint32_t>(manager, 14, table, entry);
+            nGZSceneGraph::cISGResource *texResource = static_cast<nGZSceneGraph::cIImageData *>(shader.p)->GetResource();
+            cIGZPersistResource *persistRes = texResource->GetPersistResource();
+            const cGZPersistResourceKey key = persistRes->GetKey();
+            manager->SaveResourceTo(persistRes, key, static_cast<cIGZPersistDBSegment *>(resource.p));
         }
-        Tag2 titleTag(title.c_str());
-        void *registry = Call<void *>(service, 5);
-        uint8_t reply[0x14] = {};
-        Call<uint32_t>(registry, 33, reply, titleTag.v);
-        UnkRef material(Call<void *>(*reinterpret_cast<void **>(reply + 4), 7));
-        Call<uint32_t>(material.p, 13, GameText(kPropBaseTexture), label.c_str());
-        Call<uint32_t>(material.p, 13, GameText(kPropBaseTextureOn), GameText(kTextTrue));
-        Call<uint32_t>(material.p, 13, GameText(kPropRemove), GameText(kTextTrue));
-        Call<uint32_t>(material.p, 10, name.c_str());
+        MaterialHandle titleTag(title.c_str());
+        nGZSceneGraph::cIMaterialManager *registry = service->GetMaterialManager();
+        const nGZSceneGraph::MaterialInfo info = registry->GetInfo(titleTag.v);
+        UnkRef material(static_cast<nGZSceneGraph::cIMaterialDefinition *>(info.material)->Clone());
+        auto *matDef = static_cast<nGZSceneGraph::cIMaterialDefinition *>(material.p);
+        matDef->SetProperty(kPropBaseTexture, label.c_str());
+        matDef->SetProperty(kPropBaseTextureOn, kTextTrue);
+        matDef->SetProperty(kPropRemove, kTextTrue);
+        matDef->SetMaterialName(name.c_str());
         {
-            Tag2 registered(static_cast<int32_t>(Call<uint32_t>(registry, 23, material.p, 2u)));
+            MaterialHandle registered(static_cast<int32_t>(registry->AddMaterial(static_cast<cIGZUnknown *>(material.p), 2u)));
             materialTag.Assign(registered);
         }
         {
-            std::string joined = name.str() + GameString(kSuffixMaterial);
+            std::string joined = name.str() + kSuffixMaterial;
             bound.str().assign(joined);
         }
-        ResolveKey(&bound.mText, bound.c_str(), slot23, nullptr);
+        ResolveKey(&bound.mText, bound.c_str(), lotGroupId, nullptr);
         {
-            void *lists2 = Call<void *>(material.p, 9);
-            Call<uint32_t>(lists2, 12, bound.c_str(), resource.p);
+            nGZSceneGraph::cISGResource *matResource = matDef->GetResource();
+            matResource->AssignAndSubmit(bound.c_str(), static_cast<cIGZUnknown *>(resource.p));
         }
         {
-            void *lists2 = Call<void *>(material.p, 9);
-            void *table = Call<void *>(lists2, 8);
-            uint8_t scratch[0x14] = {};
-            void *entry = Call<void *>(table, 3, scratch, resource.p);
-            Call<uint32_t>(manager, 14, table, entry);
+            nGZSceneGraph::cISGResource *matResource = matDef->GetResource();
+            cIGZPersistResource *persistRes = matResource->GetPersistResource();
+            const cGZPersistResourceKey key = persistRes->GetKey();
+            manager->SaveResourceTo(persistRes, key, static_cast<cIGZPersistDBSegment *>(resource.p));
         }
         AssignText(text.mText, label.mText);
-        Call<uint32_t>(this, 20, 2u, 1u);
+        selfObj->SetArgument(2u, 1u);
     } else {
-        if (Bit(p, 0x11, 0)) {
-            void *panel = Call<void *>(PaintingService(), 42);
-            if (panel != nullptr) {
-                Call<uint32_t>(panel, 7, static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(frame, 12))));
-                if (!text.mText.IsEqual(GameText(kTvNone), 0xffffffffu, false)) {
-                    void *tables = Call<void *>(service, 5);
-                    // (the original builds and drops a text here when slot 32 says yes)
-                    if (Call<uint8_t>(tables, 32, text.c_str()) == 0 && Call<uint8_t>(panel, 8, text.c_str()) != 0) {
-                        Tag2 screenTag(GameText(kTvScreen));
-                        uint8_t reply[0x14] = {};
-                        Call<uint32_t>(tables, 33, reply, screenTag.v);
-                        UnkRef screen(Call<void *>(*reinterpret_cast<void **>(reply + 4), 7));
-                        Call<uint32_t>(screen.p, 13, GameText(kPropEachFrame), GameText(kTextTrue));
-                        Call<uint32_t>(screen.p, 13, GameText(kPropNotify), text.c_str());
-                        Call<uint32_t>(screen.p, 13, GameText(kPropAnimMode), GameText(kTextVideo));
-                        Call<uint32_t>(screen.p, 13, GameText(kPropLighting), GameText(kTextFalse));
-                        Call<uint32_t>(screen.p, 13, GameText(kPropBaseTexture), text.c_str());
-                        Call<uint32_t>(screen.p, 13, GameText(kPropBaseTextureOn), GameText(kTextTrue));
-                        Call<uint32_t>(screen.p, 10, text.c_str());
-                        Tag2 registered(static_cast<int32_t>(Call<uint32_t>(tables, 23, screen.p, 2u)));
+        auto *broadcast = static_cast<nTSSG::cIVideoBroadcastManager *>(SGStateService()->GetVideoBroadcastManager());
+        if (p->JobFlag(0)) {
+            if (broadcast != nullptr) {
+                broadcast->DetachReceiver(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(stackFrame->GetStackObjectId()))));
+                if (!text.mText.IsEqual(kTvNone, 0xffffffffu, false)) {
+                    nGZSceneGraph::cIMaterialManager *tables = service->GetMaterialManager();
+                    // (the original builds and drops a text here when IsAvailable says yes)
+                    if (!tables->IsAvailable(text.c_str()) && broadcast->HasChannel(text.c_str())) {
+                        MaterialHandle screenTag(kTvScreen);
+                        const nGZSceneGraph::MaterialInfo info = tables->GetInfo(screenTag.v);
+                        UnkRef screen(static_cast<nGZSceneGraph::cIMaterialDefinition *>(info.material)->Clone());
+                        auto *screenDef = static_cast<nGZSceneGraph::cIMaterialDefinition *>(screen.p);
+                        screenDef->SetProperty(kPropEachFrame, kTextTrue);
+                        screenDef->SetProperty(kPropNotify, text.c_str());
+                        screenDef->SetProperty(kPropAnimMode, kTextVideo);
+                        screenDef->SetProperty(kPropLighting, kTextFalse);
+                        screenDef->SetProperty(kPropBaseTexture, text.c_str());
+                        screenDef->SetProperty(kPropBaseTextureOn, kTextTrue);
+                        screenDef->SetMaterialName(text.c_str());
+                        MaterialHandle registered(static_cast<int32_t>(tables->AddMaterial(static_cast<cIGZUnknown *>(screen.p), 2u)));
                         materialTag.Assign(registered);
                     }
-                    Call<uint32_t>(panel, 6, static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(frame, 12))), text.c_str());
+                    broadcast->TuneReceiver(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(stackFrame->GetStackObjectId()))),
+                                            text.c_str());
                 }
             }
         } else {
-            void *panel = Call<void *>(PaintingService(), 42);
-            if (panel != nullptr) Call<uint32_t>(panel, 7, static_cast<int32_t>(static_cast<int16_t>(Call<uint32_t>(frame, 12))));
+            if (broadcast != nullptr) {
+                broadcast->DetachReceiver(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(stackFrame->GetStackObjectId()))));
+            }
         }
     }
 
     if (OptionSet(7)) {
-        void *stations = Call<void *>(PaintingService(), 66);
+        auto *seasons = static_cast<nTSSG::cISeasonManager *>(SGStateService()->GetSeasonManager());
         Text replaced;
-        if (stations != nullptr && Call<uint8_t>(stations, 8, &text.mText, &replaced.mText, 0u) != 0) AssignText(text.mText, replaced.mText);
+        if (seasons != nullptr && seasons->SelectMaterialVariant(text.mText.AsInterface(), replaced.mText.AsInterface(), nullptr)) {
+            AssignText(text.mText, replaced.mText);
+        }
     }
-    Call<uint32_t>(component.get(), 104, text.c_str(), extra.c_str(), 1u);
-    Call<uint32_t>(target, 296, 1u);
+    As<ifaces::cIObject>(component.get())->ApplyMaterialOverride(const_cast<char *>(text.c_str()), const_cast<char *>(extra.c_str()), 1u);
+    targetObj->SetPhaseState(1u);
     return 1;
 }

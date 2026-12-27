@@ -5,9 +5,11 @@ namespace {
 
 const HookSpec kHooks[] = {
     // The behaviour registry of the object-graph nodes: the template slots of cAbstractBehaviorTypeT<cIObjectGraphNode> and the
-    // other registries' holders call it. Its holder 0x255910 is folded into ours (0x25f030, its id-0 form, is reached only by 0x3a5d00).
+    // other registries' holders call it. Its holder 0x255910 is folded into ours; 0x25f030 is its id-0 form.
     {"nGZSceneGraph_cObjectGraphNode_EventRegistry", 0x264010, 32, 0x2170c03c,
      reinterpret_cast<void *>(&nGZSceneGraph::cObjectGraphBehaviorTraits::RegistryFor)},
+    {"nGZSceneGraph_cObjectGraphNode_EventRegistryNoId", 0x25f030, 32, 0x8ff279cf,
+     reinterpret_cast<void *>(&nGZSceneGraph::cObjectGraphBehaviorTraits::Registry)},
     {"nGZSceneGraph_cObjectGraphNodeImpl_cObjectGraphNodeImpl", 0xa342a0, 32, 0xe958fc1f, MemberAddress(&nGZSceneGraph::cObjectGraphNodeImpl::Destruct)},
     {"FUN_a0a34530", 0xa34530, 32, 0xd73b286a, MemberAddress(&nGZSceneGraph::cObjectGraphNodeImpl::AddExtension)},
     {"FUN_a0a34570", 0xa34570, 32, 0x9a3868c2, MemberAddress(&nGZSceneGraph::cObjectGraphNodeImpl::HasExtension)},

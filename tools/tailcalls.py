@@ -1,6 +1,6 @@
 """Finds tail calls: jumps (jmp / jcc with an immediate target) from a function to the start of another
 function. db/functions.jsonl's callees come from Ghidra's call references and leave these out, so a
-function that tail-jumps to unfinished code looked ready to tools/candidates.py.
+function that tail-jumps to unfinished code looked ready to tools/archive/candidates.py.
 
     .venv/Scripts/python -I tools/tailcalls.py     # writes db/tail-calls.jsonl ({rva, targets})
 

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <list>
 #include <set>
+#include "rz/MessageIdSet.h"
 
 // ts::cTSAppFW in the standalone shape (lane FG; docs/subsystems/startup.md, handoff item A2a): the application object.
 // RVAs 1.18.0.187.
@@ -95,17 +96,16 @@ public:
     void UnlockNeighborhoodFiles(cIGZString *neighborhood);
 
     cTSAppPropertyFiles *mPropertyFiles;       // +0x60 built by PreFrameworkInit; DoMessage 0xcd and Shutdown save it
-    std::set<uint32_t> mMessageIds;            // +0x64 0xc3, 0xce1505fd, 0xce, 0xcd
-    uint8_t mByte6c;                           // +0x6c 1 after construction (OnTick clears it)
+    MessageIdSet mMessageIds;                  // +0x64 0xc3, 0xce1505fd, 0xce, 0xcd
+    uint8_t mSkipFirstTick;                    // +0x6c 1 after construction (OnTick clears it)
     uint8_t mOtherInstance;                    // +0x6d 1 when "Global\The Sims 2" was already held
     uint8_t mOtherBodyShop;                    // +0x6e 1 when "Global\The Sims 2 Body Shop" was already held
-    uint8_t pad6f;
-    uint32_t mWord70;                          // +0x70 (cITSAppFW slot 4): 1 in develop mode (userDataMode=develop)
+    uint32_t mDevelopMode;                     // +0x70 (cITSAppFW slot 4): 1 in develop mode (userDataMode=develop)
     cRZMutex *mMutex;                          // +0x74 "Global\The Sims 2", held for the life of the application
     std::list<appctor::AutoRefElement> mList;  // +0x78 counted references, released by the destructor
-    cIGZUnknown *mObject80;                    // +0x80 PreTranslateMessage's delegate (its slot 3); released by the destructor
-    uint32_t mWord84;                          // +0x84 never written by the constructor
-    uint32_t mWord88, mWord8c, mWord90;        // +0x88.. cleared
+    cIGZUnknown *mPreTranslateDelegate;        // +0x80 PreTranslateMessage's delegate (its slot 3); released by the destructor
+    uint32_t mUnidentified84;                  // +0x84 never written by the constructor
+    uint32_t mUnidentified88, mUnidentified8c, mUnidentified90; // +0x88.. cleared
     uint32_t mShutdownMessage;                 // +0x94 RegisterWindowMessageA("EA_LAUNCHER_SHUTDOWN_REQUEST_SIMS2EP")
     // The two hook-shaped members are built and torn down by their own Construct / Destruct (game vtables), in the order
     // the original's inlined code has: anonymous unions keep the compiler from doing it a second time.
@@ -115,8 +115,7 @@ public:
     union {
         cRZString mString244;                       // +0x244 (DoMessage 0xce1505fd assigns its text)
     };
-    uint8_t mFlags264;                         // +0x264 bit 0 quietCrash, bit 1 noExceptionUpload, bit 2 set by message 0xce
-    uint8_t pad265[3];
+    uint8_t mCrashFlags;                       // +0x264 bit 0 quietCrash, bit 1 noExceptionUpload, bit 2 set by message 0xce
 
 private:
     // The pieces of DoMessage's 0xce1505fd case (the string-table texts the application keeps).
@@ -128,15 +127,15 @@ private:
 static_assert(sizeof(cTSAppFW) == 0x268, "cTSAppFW size");
 static_assert(offsetof(cTSAppFW, mPropertyFiles) == 0x60, "cTSAppFW layout: the four faces end at +0x60");
 static_assert(offsetof(cTSAppFW, mMessageIds) == 0x64, "cTSAppFW layout");
-static_assert(offsetof(cTSAppFW, mByte6c) == 0x6c, "cTSAppFW layout");
-static_assert(offsetof(cTSAppFW, mWord70) == 0x70, "cTSAppFW layout");
+static_assert(offsetof(cTSAppFW, mSkipFirstTick) == 0x6c, "cTSAppFW layout");
+static_assert(offsetof(cTSAppFW, mDevelopMode) == 0x70, "cTSAppFW layout");
 static_assert(offsetof(cTSAppFW, mMutex) == 0x74, "cTSAppFW layout");
 static_assert(offsetof(cTSAppFW, mList) == 0x78, "cTSAppFW layout");
-static_assert(offsetof(cTSAppFW, mObject80) == 0x80, "cTSAppFW layout");
+static_assert(offsetof(cTSAppFW, mPreTranslateDelegate) == 0x80, "cTSAppFW layout");
 static_assert(offsetof(cTSAppFW, mShutdownMessage) == 0x94, "cTSAppFW layout");
 static_assert(offsetof(cTSAppFW, mReporter) == 0x98, "cTSAppFW layout");
 static_assert(offsetof(cTSAppFW, mString244) == 0x244, "cTSAppFW layout");
-static_assert(offsetof(cTSAppFW, mFlags264) == 0x264, "cTSAppFW layout");
+static_assert(offsetof(cTSAppFW, mCrashFlags) == 0x264, "cTSAppFW layout");
 
 // The RVA hooks' entry points (docs/standalone-shape.md, step 6): `this` in ecx (the face the slot is called on), the
 // dummy edx, the stack arguments. One statement each (forced inlining of the qualified member), except the constructor

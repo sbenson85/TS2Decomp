@@ -68,7 +68,7 @@ public:
 // slot 6 (0x1474a0) are the common system's base's (the same folded bodies; not hooked), CollideWorld (7) stays pure.
 class cTSWorldSpaceColliderBase : public common_system::cTSWorldSpaceColliderBase {
 public:
-    bool Collide(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from, Vector3 *to,
+    bool Collide(const void *context, const void *state, float radius, const Vector3 *from, Vector3 *to,
                  Vector3 *normal) override;
     // 0x3a30f0 (ret 0x18): the body of Collide.
     bool CollideBody(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from, Vector3 *to,

@@ -19,17 +19,6 @@ using legacy_script::FlagAttribute;
 using legacy_script::Of;
 using legacy_script::Text;
 
-// A UI defaults font entry (the defaults' FindFontEntry answer): slot 5 gives its name.
-class cIGZUIFontEntry {
-public:
-    virtual void vf0() = 0;
-    virtual void vf1() = 0;
-    virtual void vf2() = 0;
-    virtual void vf3() = 0;
-    virtual void vf4() = 0;
-    virtual const char *GetName() = 0; // 5
-};
-
 // "<name>=text ": both are the game's literals.
 void TextAttribute(cRZString *out, const char *name, const char *value)
 {
@@ -110,7 +99,7 @@ void __cdecl WriteFileBrowserAttributes(cIGZWinFileBrowser *face, cRZString *out
     }
     {
         LegacyText name, extension;
-        int32_t type;
+        uint32_t type;
         face->GetDefaultSelection(&type, &name.mText, &extension.mText);
         switch (type) {
         case 0: TextAttribute(out, "defaultselectiontype", "backdir"); break;
@@ -123,19 +112,19 @@ void __cdecl WriteFileBrowserAttributes(cIGZWinFileBrowser *face, cRZString *out
     }
     {
         uint32_t primary, secondary;
-        face->GetCorners(&primary, &secondary);
+        face->GetFileSort(&primary, &secondary);
         WriteSortAttribute(out, "filesortprimary", int32_t(primary));
         WriteSortAttribute(out, "filesortsecondary", int32_t(secondary));
     }
     {
-        int32_t sort;
-        face->GetDirectorySort(&sort);
+        uint32_t sort;
+        face->GetFolderSort(&sort);
         static const char *const kNames[4] = {"topascending", "topdescending", "bottomascending", "bottomdescending"};
-        if (const char *word = Pick(sort, kNames, 4)) TextAttribute(out, "directorysort", word);
+        if (const char *word = Pick(int32_t(sort), kNames, 4)) TextAttribute(out, "directorysort", word);
     }
     {
         uint32_t first, second, third;
-        face->GetBars(&first, &second, &third);
+        face->GetColumns(&first, &second, &third);
         WriteColumnAttribute(out, "column1data", int32_t(first));
         WriteColumnAttribute(out, "column2data", int32_t(second));
         WriteColumnAttribute(out, "column3data", int32_t(third));
@@ -148,14 +137,14 @@ void __cdecl WriteFileBrowserAttributes(cIGZWinFileBrowser *face, cRZString *out
         if (FormatFontProperty(AsWin(face->GetWindow()), font.mText.AsInterface(), index))
             AppendTextAttribute(out, Of(Text(section.font)), &font.mText);
         for (uint32_t color = 0; color < 6; ++color) {
-            const uint32_t native = index == 0   ? face->GetFileNameColor(color)
-                                    : index == 1 ? face->GetFileExtensionColor(color)
-                                                 : face->GetDriveNameColor(color);
+            const uint32_t native = index == 0   ? face->GetNameColor(color)
+                                    : index == 1 ? face->GetExtensionColor(color)
+                                                 : face->GetDriveColor(color);
             NativeColor(out, section.colors[color], native);
         }
-        const int32_t alignment = index == 0   ? face->GetFileNameAlignment()
-                                  : index == 1 ? face->GetFileExtensionAlignment()
-                                               : face->GetDriveNameAlignment();
+        const int32_t alignment = index == 0   ? face->GetNameAlign()
+                                  : index == 1 ? face->GetExtensionAlign()
+                                               : face->GetDriveAlign();
         static const char *const kAlignments[5] = {"unused", "default", "left", "center", "right"};
         if (const char *word = Pick(alignment, kAlignments, 5)) TextAttribute(out, section.alignment, word);
     }
@@ -164,48 +153,48 @@ void __cdecl WriteFileBrowserAttributes(cIGZWinFileBrowser *face, cRZString *out
     IntAttribute(out, "extensioncolumnwidth", face->GetExtensionColumnWidth());
     IntAttribute(out, "rowheight", face->GetRowHeight());
     {
-        bool enabled;
+        bool hidden;
         uint32_t color;
-        face->GetSelection(&enabled, &color);
-        TextAttribute(out, "linegridenabled", uint8_t(enabled) == 1 ? "yes" : "no");
+        face->GetRowLines(&hidden, &color); // ORIGINAL-BUG: "yes" for lines that are hidden, here and below (ApplyFileBrowserProperties)
+        TextAttribute(out, "linegridenabled", uint8_t(hidden) == 1 ? "yes" : "no");
         NativeColor(out, "linegridcolor", color);
     }
     {
-        bool enabled;
+        bool hidden;
         uint32_t color;
-        face->GetCursor(&enabled, &color);
-        TextAttribute(out, "columngridenabled", uint8_t(enabled) == 1 ? "yes" : "no");
+        face->GetColumnLines(&hidden, &color);
+        TextAttribute(out, "columngridenabled", uint8_t(hidden) == 1 ? "yes" : "no");
         NativeColor(out, "columngridcolor", color);
     }
     {
         uint32_t foreground, background;
-        face->GetBorder(&foreground, &background);
+        face->GetSelectedColors(&foreground, &background);
         NativeColor(out, "highlightcolorforeground", foreground);
         NativeColor(out, "highlightcolorbackground", background);
     }
     {
         LegacyText text;
-        face->GetBackDirText(&text.mText);
+        face->GetUpFolderText(&text.mText);
         AppendQuotedAttribute(out, Of(Text("backdirtext")), &text.mText);
     }
-    IntAttribute(out, "drivelistsize", face->GetDriveListSize());
-    NativeColor(out, "backgroundcolor", face->GetBackgroundColor());
+    IntAttribute(out, "drivelistsize", int32_t(face->GetVisibleDrives()));
+    NativeColor(out, "backgroundcolor", face->GetBackColor());
     YesNo(out, "backgroundtransparent", face->IsBackgroundTransparent());
-    YesNo(out, "outline", face->IsOutline());
+    YesNo(out, "outline", face->HasOutline());
 
     uint32_t key[4] = {0, 0, 0, 0};
     if (GetKeyProperty(AsWin(face->GetWindow()), 0xec64c1b3, key)) AppendKeyAttribute(out, Of(Text("backgroundimage")), key[1], key[2]);
 
-    // The entries: each one's name, number and key. The answer of the key list is not looked at.
+    // The filters: each one's name, number and key. The answer of the key list is not looked at.
     LegacyText name;
-    uint32_t unused;
-    int32_t number;
-    for (uint32_t index = 0; face->GetEntry(index, &name.mText, &unused, &number, 0); ++index) {
+    cIGZBuffer *unused;
+    uint32_t number;
+    for (uint32_t index = 0; face->GetFilter(index, &name.mText, &unused, &number, 0); ++index) {
         key[1] = 0;
         key[2] = 0;
         GetKeyListEntry(AsWin(face->GetWindow()), 0x2c64e5c4, int32_t(index), key);
         LegacyText line;
-        line.mText.Sprintf("%s:%d:{%08x,%08x}", name.mText.mString.c_str(), number, key[1], key[2]);
+        line.mText.Sprintf("%s:%d:{%08x,%08x}", name.mText.mString.c_str(), int32_t(number), key[1], key[2]);
         AppendQuotedAttribute(out, Of(Text("filter")), &line.mText);
     }
 }
@@ -301,11 +290,11 @@ void __cdecl WriteGridAttributes(cIGZWinGrid *face, cRZString *out)
                     data.mText.Sprintf("%08x,%08x", cell.mGroup, cell.mInstance);
                 else
                     data.mText.Sprintf("%s", cell.mText.mString.c_str());
-                auto *fontEntry = static_cast<cIGZUIFontEntry *>(UIDefaults()->FindFontEntry(cell.mFontId));
+                cIGZString *fontName = UIDefaults()->GetFontName(cell.mFontId);
                 LegacyText result;
                 if (cell.mFlags & kCellFont) {
                     result.mText.Sprintf("%d,%d,%08x,%s,%s,%08x,%08x,%08x,%08x,%08x", entry.second.mIndex, line.second.mIndex,
-                                         cell.mFlags, data.Chars(), fontEntry ? fontEntry->GetName() : "NONAME", cell.mFontWords[0],
+                                         cell.mFlags, data.Chars(), fontName ? fontName->ToChar() : "NONAME", cell.mFontWords[0],
                                          cell.mFontWords[1], cell.mFontWords[2], cell.mFontWords[3], cell.mFontWords[4]);
                 } else {
                     result.mText.Sprintf("%d,%d,%08x,%s", entry.second.mIndex, line.second.mIndex, cell.mFlags, data.Chars());

@@ -26,9 +26,9 @@ static_assert(offsetof(cIndexedMeshBuilder, mPositions) == 0x14, "positions");
 static_assert(offsetof(cIndexedMeshBuilder, mNormals) == 0x20, "normals");
 static_assert(offsetof(cIndexedMeshBuilder, mTexCoords) == 0x2c, "texture coordinates");
 static_assert(offsetof(cIndexedMeshBuilder, mColours) == 0x5c, "colours");
-static_assert(offsetof(cIndexedMeshBuilder, mWord74) == 0x74, "word 0x74");
-static_assert(offsetof(cIndexedMeshBuilder, mWordsA) == 0x78, "words A");
-static_assert(offsetof(cIndexedMeshBuilder, mWordsB) == 0x84, "words B");
+static_assert(offsetof(cIndexedMeshBuilder, mVertexCount) == 0x74, "vertex count");
+static_assert(offsetof(cIndexedMeshBuilder, mVertexIds) == 0x78, "unidentified +0x78");
+static_assert(offsetof(cIndexedMeshBuilder, mSeamVertexIds) == 0x84, "unidentified +0x84");
 static_assert(offsetof(cIndexedMeshBuilder, mGroups) == 0x90, "groups");
 static_assert(offsetof(cIndexedMeshBuilder, mRuns) == 0x9c, "runs");
 static_assert(offsetof(cIndexedMeshBuilder, mNames) == 0xa8, "names");
@@ -65,8 +65,8 @@ constexpr uint32_t kColourIdentity = 0xdb830795;    // the vertex colours elemen
 constexpr uint32_t kInfluenceIdentity = 0x5c4afc5c; // a bone's weights element
 constexpr uint32_t kMorphPositionIdentity = 0x1c4afc56;
 constexpr uint32_t kMorphNormalIdentity = 0x7c4dee82;
-constexpr uint32_t kWordsAIdentity = 0x114113c3;
-constexpr uint32_t kWordsBIdentity = 0x114113cd;
+constexpr uint32_t kVertexIdIdentity = 0x114113c3;
+constexpr uint32_t kSeamVertexIdIdentity = 0x114113cd;
 constexpr uint32_t kTriangleList = 2;
 constexpr uint32_t kFinishEvent = 0xbbb112f6; // sent to the listeners when Finish is done
 
@@ -144,7 +144,7 @@ cPersistTypeInfo cIndexedMeshBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cIndexedMeshBuilder");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -221,16 +221,16 @@ void cIndexedMeshBuilder::AddColours(uint32_t count, const float *rgba, uint32_t
 void cIndexedMeshBuilder::AddColour(const float *rgba, uint32_t set) { mColours[set].push_back(PackColour(rgba)); }
 
 // 0xa7dcc7 / 0xa7db33.
-void cIndexedMeshBuilder::AddWordsA(uint32_t count, const uint32_t *values)
+void cIndexedMeshBuilder::AddUnidentified78(uint32_t count, const uint32_t *values)
 {
-    mWordsA.reserve(mWordsA.size() + count);
-    mWordsA.insert(mWordsA.end(), values, values + count);
+    mVertexIds.reserve(mVertexIds.size() + count);
+    mVertexIds.insert(mVertexIds.end(), values, values + count);
 }
 
-void cIndexedMeshBuilder::AddWordsB(uint32_t count, const uint32_t *values)
+void cIndexedMeshBuilder::AddUnidentified84(uint32_t count, const uint32_t *values)
 {
-    mWordsB.reserve(mWordsB.size() + count);
-    mWordsB.insert(mWordsB.end(), values, values + count);
+    mSeamVertexIds.reserve(mSeamVertexIds.size() + count);
+    mSeamVertexIds.insert(mSeamVertexIds.end(), values, values + count);
 }
 
 // 0xa81ebf: the 13 words kept; the normal matrix is the inverse's transpose of the matrix.
@@ -570,8 +570,8 @@ void cIndexedMeshBuilder::Reset(bool keepGroups)
     if (!keepGroups) {
         mPositions.clear();
         mNormals.clear();
-        mWordsA.clear();
-        mWordsB.clear();
+        mVertexIds.clear();
+        mSeamVertexIds.clear();
         for (auto &list : mTexCoords) list.clear();
         for (auto &list : mColours) list.clear();
         mBones.clear();
@@ -596,7 +596,7 @@ void cIndexedMeshBuilder::Reset(bool keepGroups)
     mNormalBase = static_cast<uint32_t>(mNormals.size());
     for (uint32_t k = 0; k < 4; ++k) mTexCoordBase[k] = static_cast<uint32_t>(mTexCoords[k].size());
     for (uint32_t k = 0; k < 2; ++k) mColourBase[k] = static_cast<uint32_t>(mColours[k].size());
-    mWord74 = 0;
+    mVertexCount = 0;
     mLastName = -1;
     mCurrentGroup = -1;
 }
@@ -694,7 +694,7 @@ void cIndexedMeshBuilder::WeldVertices()
         }
         mColours[k] = std::move(welded);
     }
-    mWord74 = static_cast<uint32_t>(representatives.size());
+    mVertexCount = static_cast<uint32_t>(representatives.size());
 }
 
 // 0xa7f4a0: inside each group, vertices with equal position, normal and source indices become one (numbered in the order
@@ -781,8 +781,8 @@ void cIndexedMeshBuilder::ClassifyGroups()
                 if (influenced[p] > 0) group.flags |= 0x80;
                 if (positionMoved[p] > 0) group.flags |= 0x100;
                 if (added) {
-                    if (!mWordsA.empty() && mWordsA[p] != 0) group.flags |= 0x400;
-                    if (!mWordsB.empty() && mWordsB[p] != 0) group.flags |= 0x800;
+                    if (!mVertexIds.empty() && mVertexIds[p] != 0) group.flags |= 0x400;
+                    if (!mSeamVertexIds.empty() && mSeamVertexIds[p] != 0) group.flags |= 0x800;
                 }
                 const bool more = (group.flags & 0x180) != 0x180 || (added && (group.flags & 0xc00) != 0xc00);
                 if (!more) break;
@@ -905,11 +905,11 @@ float *__cdecl QuaternionFromMatrix(float *out, const float *m)
 // group, a group for each run, the bones as transforms.
 void cIndexedMeshBuilder::Build(cIGeometryDataContainer *container)
 {
-    bool hasA = false, hasB = false;
+    bool hasVertexIds = false, hasSeamVertexIds = false;
     for (const Group &group : mGroups) {
-        if (group.flags & 0x400) hasA = true;
-        if (group.flags & 0x800) hasB = true;
-        if (hasA && hasB) break;
+        if (group.flags & 0x400) hasVertexIds = true;
+        if (group.flags & 0x800) hasSeamVertexIds = true;
+        if (hasVertexIds && hasSeamVertexIds) break;
     }
 
     const uint32_t positionCount = static_cast<uint32_t>(mPositions.size());
@@ -963,16 +963,16 @@ void cIndexedMeshBuilder::Build(cIGeometryDataContainer *container)
         container->AddNamePair(morph.first.value.mString.c_str(), morph.second.value.mString.c_str());
         element += 2;
     }
-    if (hasA) {
-        const uint32_t n = static_cast<uint32_t>(mWordsA.size());
-        container->AddElement(kWordsAIdentity, 0, 4, 0);
-        container->SetElementData(element, n, mWordsA.data(), n * 4, nullptr, 0);
+    if (hasVertexIds) {
+        const uint32_t n = static_cast<uint32_t>(mVertexIds.size());
+        container->AddElement(kVertexIdIdentity, 0, 4, 0);
+        container->SetElementData(element, n, mVertexIds.data(), n * 4, nullptr, 0);
         ++element;
     }
-    if (hasB) {
-        const uint32_t n = static_cast<uint32_t>(mWordsB.size());
-        container->AddElement(kWordsBIdentity, 0, 4, 0);
-        container->SetElementData(element, n, mWordsB.data(), n * 4, nullptr, 0);
+    if (hasSeamVertexIds) {
+        const uint32_t n = static_cast<uint32_t>(mSeamVertexIds.size());
+        container->AddElement(kSeamVertexIdIdentity, 0, 4, 0);
+        container->SetElementData(element, n, mSeamVertexIds.data(), n * 4, nullptr, 0);
     }
 
     const uint32_t influenceCount = static_cast<uint32_t>(mInfluences.size());
@@ -997,7 +997,7 @@ void cIndexedMeshBuilder::Build(cIGeometryDataContainer *container)
         if (group.flags & 0x400) {
             container->AddLinkageElement(g, static_cast<uint16_t>(next));
             ++next;
-        } else if (hasA) {
+        } else if (hasVertexIds) {
             ++next;
         }
         if (group.flags & 0x800) container->AddLinkageElement(g, static_cast<uint16_t>(next));
@@ -1092,11 +1092,11 @@ void cIndexedMeshBuilder::ReadMorphs(ifaces::cIGZPersistReader *reader)
 void cIndexedMeshBuilder::ReadGroups(ifaces::cIGZPersistReader *reader)
 {
     uint32_t n = reader->GetUint32();
-    mWordsA.resize(n);
-    if (n) reader->GetSint32Array(reinterpret_cast<int32_t *>(mWordsA.data()), n);
+    mVertexIds.resize(n);
+    if (n) reader->GetSint32Array(reinterpret_cast<int32_t *>(mVertexIds.data()), n);
     n = reader->GetUint32();
-    mWordsB.resize(n);
-    if (n) reader->GetSint32Array(reinterpret_cast<int32_t *>(mWordsB.data()), n);
+    mSeamVertexIds.resize(n);
+    if (n) reader->GetSint32Array(reinterpret_cast<int32_t *>(mSeamVertexIds.data()), n);
 
     const uint32_t groups = reader->GetUint32();
     mGroups.resize(groups);
@@ -1152,7 +1152,7 @@ void cIndexedMeshBuilder::Read(ifaces::cIGZPersistReader *reader)
         list.resize(n);
         if (n) reader->GetUint32Array(list.data(), n);
     }
-    mWord74 = reader->GetUint32();
+    mVertexCount = reader->GetUint32();
     ReadBones(reader, info.mVersion);
     ReadMorphs(reader);
     ReadGroups(reader);
@@ -1199,10 +1199,10 @@ void cIndexedMeshBuilder::WriteMorphs(ifaces::cIGZPersistWriter *writer)
 
 void cIndexedMeshBuilder::WriteGroups(ifaces::cIGZPersistWriter *writer)
 {
-    writer->SetUint32(static_cast<uint32_t>(mWordsA.size()));
-    if (!mWordsA.empty()) WriterArray(writer, kWriteSint32Array, mWordsA.data(), static_cast<uint32_t>(mWordsA.size()));
-    writer->SetUint32(static_cast<uint32_t>(mWordsB.size()));
-    if (!mWordsB.empty()) WriterArray(writer, kWriteSint32Array, mWordsB.data(), static_cast<uint32_t>(mWordsB.size()));
+    writer->SetUint32(static_cast<uint32_t>(mVertexIds.size()));
+    if (!mVertexIds.empty()) WriterArray(writer, kWriteSint32Array, mVertexIds.data(), static_cast<uint32_t>(mVertexIds.size()));
+    writer->SetUint32(static_cast<uint32_t>(mSeamVertexIds.size()));
+    if (!mSeamVertexIds.empty()) WriterArray(writer, kWriteSint32Array, mSeamVertexIds.data(), static_cast<uint32_t>(mSeamVertexIds.size()));
 
     writer->SetUint32(static_cast<uint32_t>(mGroups.size()));
     for (Group &group : mGroups) {
@@ -1221,7 +1221,7 @@ void cIndexedMeshBuilder::WriteGroups(ifaces::cIGZPersistWriter *writer)
     if (!mRuns.empty()) writer->SetVoid(mRuns.data(), static_cast<uint32_t>(mRuns.size() * sizeof(Run)));
 
     writer->SetUint32(static_cast<uint32_t>(mNames.size()));
-    for (std::string &name : mNames) writer->WriteRZCharStr(const_cast<char *>(name.c_str()));
+    for (std::string &name : mNames) writer->WriteRZCharStr(name.c_str());
 }
 
 // 0xa826c0 (ret 4): its record, its name released, cGeometryBuilder's Write, then the lists.
@@ -1245,7 +1245,7 @@ void cIndexedMeshBuilder::Write(ifaces::cIGZPersistWriter *writer)
         writer->SetUint32(static_cast<uint32_t>(list.size()));
         if (!list.empty()) WriterArray(writer, kWriteUint32Array, list.data(), static_cast<uint32_t>(list.size()));
     }
-    writer->SetUint32(mWord74);
+    writer->SetUint32(mVertexCount);
     WriteBones(writer);
     WriteMorphs(writer);
     WriteGroups(writer);

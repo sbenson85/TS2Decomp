@@ -4,13 +4,16 @@
 //   0xcb2d00 section walk (slot 13), 0xcb30f0 HasSection with prefixes (slot 20), 0x9c6a0e HasSection (cRZIniFile
 //   slot 15), 0xc2b078 AppendIniCommandLine.
 //
-// Object pairs: side A is built, used and destroyed by the original code, side B by ours; both carry the original
-// vtable, so the slots the code calls through it (load, clear, the base section walk) are the game's on both sides.
+// Object pairs: side A is built, used and destroyed by the original code, side B by ours; each carries its own
+// side's table (the game's or ours, compared through tests/vt_pairs.cpp), so the slots the code calls through it
+// (load, clear, the base section walk) are each side's own. Side B's slots are called qualified.
 // The framework (game global 0x10c9378) and the cTSAppCommonImpl object (cache global 0x10cc040) are fakes with
 // recording vtables; each side has its own sandboxed copy of the same ini text.
 #include "app/AppInit.h"
 #include "app/AppServices3.h"
 #include "difftest.h"
+#include "wide_file_functions.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "rz/cRZFile.h"
@@ -58,16 +61,6 @@ bool WriteFileBytes(const std::wstring &path, const std::string &text)
     return ok;
 }
 
-// The game fills these globals with its wide file functions at start-up; the sandbox provides the same
-// functions, so the original's file code runs against the sandbox.
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
-void InstallWideFunctions(difftest::Context &ctx)
-{
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = difftest::SandboxFunction(kWideNames[i]);
-}
-
 struct Str {
     alignas(cRZString) unsigned char raw[sizeof(cRZString)];
     explicit Str(const std::string &text = "")
@@ -84,7 +77,7 @@ struct Str {
 
 bool SameString(const cRZString &a, const cRZString &b)
 {
-    return a.mVTable == b.mVTable && a.mString == b.mString && a.mString.capacity() == b.mString.capacity() && a.mRefCount == b.mRefCount;
+    return vtpair::Same(a.mVTable, b.mVTable) && a.mString == b.mString && a.mString.capacity() == b.mString.capacity() && a.mRefCount == b.mRefCount;
 }
 
 std::string Describe(const cRZString &s)
@@ -254,11 +247,9 @@ struct Pair {
     }
 };
 
-uint32_t TreeSize(const uint8_t *header)
+template <class Table> uint32_t TreeSize(const Table &table)
 {
-    uint32_t size;
-    std::memcpy(&size, header + 4, sizeof(size));
-    return size;
+    return static_cast<uint32_t>(table.size());
 }
 
 bool SameFile(const cRZFile &a, const cRZFile &b)
@@ -280,9 +271,9 @@ bool SameVector(const cRZStringVector &a, const cRZStringVector &b)
 
 bool SameIni(const cTSIniFile &a, const cTSIniFile &b)
 {
-    return a.mVTable == b.mVTable && a.mPath.mString.size() == b.mPath.mString.size() && a.mPath.mString.capacity() == b.mPath.mString.capacity() &&
-           a.mPath.mRefCount == b.mPath.mRefCount && a.mPath.mVTable == b.mPath.mVTable && a.mEnabled == b.mEnabled && a.mLoaded == b.mLoaded &&
-           TreeSize(a.mEntries) == TreeSize(b.mEntries) && TreeSize(a.mSecondTable) == TreeSize(b.mSecondTable) && (a.mFile == nullptr) == (b.mFile == nullptr) &&
+    return vtpair::Same(vtpair::WordAt(&a), vtpair::WordAt(&b)) && a.mPath.mString.size() == b.mPath.mString.size() && a.mPath.mString.capacity() == b.mPath.mString.capacity() &&
+           a.mPath.mRefCount == b.mPath.mRefCount && vtpair::Same(a.mPath.mVTable, b.mPath.mVTable) && a.mEnabled == b.mEnabled && a.mLoaded == b.mLoaded &&
+           TreeSize(a.mSections) == TreeSize(b.mSections) && TreeSize(a.mNames) == TreeSize(b.mNames) && (a.mFile == nullptr) == (b.mFile == nullptr) &&
            SameVector(a.mPrefixes, b.mPrefixes);
 }
 
@@ -291,8 +282,8 @@ std::string Describe(const cTSIniFile &p)
     std::string prefixes;
     for (int32_t i = 0; i < p.mPrefixes.Count(); ++i) prefixes += "[" + p.mPrefixes.mFirst[i].mString + "]";
     char buf[400];
-    std::snprintf(buf, sizeof(buf), "path '%s' enabled %d loaded %d tables %u/%u prefixes %d/%d %s", p.mPath.mString.c_str(), p.mEnabled, p.mLoaded, TreeSize(p.mEntries),
-                  TreeSize(p.mSecondTable), p.mPrefixes.Count(), static_cast<int>(p.mPrefixes.mEnd - p.mPrefixes.mFirst), prefixes.c_str());
+    std::snprintf(buf, sizeof(buf), "path '%s' enabled %d loaded %d tables %u/%u prefixes %d/%d %s", p.mPath.mString.c_str(), p.mEnabled, p.mLoaded, TreeSize(p.mSections),
+                  TreeSize(p.mNames), p.mPrefixes.Count(), static_cast<int>(p.mPrefixes.mEnd - p.mPrefixes.mFirst), prefixes.c_str());
     return buf;
 }
 
@@ -311,7 +302,7 @@ bool __cdecl WalkCallback(const cRZString *key, const cRZString *value, void *co
 // The constructor, then random operations on the pair, then the destructors.
 DIFF_TEST(AppServices3_TSIniFile, kCtor)
 {
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     SetupFakes(ctx);
     auto construct = ctx.Original<CtorFn>(kCtor);
     auto destruct = ctx.Original<DtorFn>(kDtor);
@@ -346,13 +337,13 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
         void *ra = construct(&a, pathA.I(), extraText ? &extraA.S() : nullptr);
         std::vector<Call> callsA = gCalls;
         gCalls.clear();
-        void *rb = b.Construct(*pathB.I(), extraText ? &extraB.S() : nullptr);
+        void *rb = ::new (static_cast<void *>(pair.rawB)) cTSIniFile(*pathB.I(), extraText ? &extraB.S() : nullptr);
         ++ctx.cases;
         if (ra != &a || rb != &b) ctx.Fail("Construct returns %p/%p (this %p/%p)", ra, rb, static_cast<void *>(&a), static_cast<void *>(&b));
         if (callsA != gCalls) ctx.Fail("Construct: calls differ: %s | %s", DescribeCalls(callsA).c_str(), DescribeCalls(gCalls).c_str());
         if (!SameIni(a, b) || std::memcmp(pair.rawA + 0x26, pair.rawB + 0x26, 2) != 0 || std::memcmp(pair.rawA + 0x3c, pair.rawB + 0x3c, 4) != 0)
             ctx.Fail("Construct: state differs: %s | %s", Describe(a).c_str(), Describe(b).c_str());
-        if (!SameFile(*static_cast<cRZFile *>(a.mFile), *static_cast<cRZFile *>(b.mFile))) ctx.Fail("Construct: file differs");
+        if (!SameFile(*reinterpret_cast<cRZFile *>(a.mFile), *reinterpret_cast<cRZFile *>(b.mFile))) ctx.Fail("Construct: file differs");
         if (!SameString(extraA.S(), extraB.S())) ctx.Fail("Construct changed the extra argument");
         if (a.mPrefixes.Count() > 1) ++prefixedHits;
 
@@ -377,7 +368,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
                 bool resA = getString(&a, sA.I(), kA.I(), outA.S().AsInterface());
                 std::vector<Call> logA = gCalls;
                 gCalls.clear();
-                bool resB = b.GetString(*sB.I(), *kB.I(), outB.S().AsInterface());
+                bool resB = b.cTSIniFile::GetString(*sB.I(), *kB.I(), outB.S().AsInterface());
                 ++ctx.cases;
                 if (resA) ++found;
                 if (resA && outA.S().mString.size() != 0 && outA.S().mString.find("%") == std::string::npos && gDirFlag) ++replaced;
@@ -391,9 +382,9 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
                 Str sA(section), sB(section);
                 gCalls.clear();
                 bool resA = hasPrefixed(&a, sA.I());
-                bool resB = b.HasSectionPrefixed(*sB.I());
+                bool resB = b.cTSIniFile::HasSectionPrefixed(*sB.I());
                 bool baseA = hasBase(&a, sA.I());
-                bool baseB = b.HasSection(*sB.I());
+                bool baseB = b.cRZIniFile::HasSection(*sB.I());
                 ++ctx.cases;
                 if (resA) ++sections;
                 if (resA != resB || baseA != baseB) ctx.Fail("HasSection(\"%s\"): prefixed %d/%d base %d/%d", section.c_str(), resA, resB, baseA, baseB);
@@ -406,7 +397,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
                 bool resA = walk(&a, sA.I(), reinterpret_cast<void *>(&WalkCallback), &gCookie);
                 std::vector<Call> logA = gCalls;
                 gCalls.clear();
-                bool resB = b.SectionWalk(*sB.I(), reinterpret_cast<void *>(&WalkCallback), &gCookie);
+                bool resB = b.cTSIniFile::ForEachKey(*sB.I(), reinterpret_cast<cRZIniFile::KeyCallback>(&WalkCallback), &gCookie);
                 ++ctx.cases;
                 if (logA.size() > 1) ++walked;
                 if (resA != resB) ctx.Fail("SectionWalk(\"%s\"): returns %d vs %d", section.c_str(), resA, resB);
@@ -416,7 +407,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
             }
             }
             if (!SameIni(a, b)) ctx.Fail("step %d: state differs: %s | %s", step, Describe(a).c_str(), Describe(b).c_str());
-            if (!SameFile(*static_cast<cRZFile *>(a.mFile), *static_cast<cRZFile *>(b.mFile))) ctx.Fail("step %d: file state differs", step);
+            if (!SameFile(*reinterpret_cast<cRZFile *>(a.mFile), *reinterpret_cast<cRZFile *>(b.mFile))) ctx.Fail("step %d: file state differs", step);
         }
 
         // The destructors. Hold a second reference on each side's file to watch the count drop; remember the
@@ -446,7 +437,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
             recA.Stop();
             stillA = still(recA, arrayA, buffersA);
             difftest::FreeRecorder recB;
-            b.Destruct();
+            b.cTSIniFile::~cTSIniFile();
             recB.Stop();
             stillB = still(recB, arrayB, buffersB);
         } else {
@@ -462,7 +453,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
             bool liveA = !recA.Freed(ha);
             stillA = still(recA, arrayA, buffersA);
             difftest::FreeRecorder recB;
-            db = reinterpret_cast<cTSIniFile *>(hb)->DeletingDestructor(how == 1 ? 1u : 0u);
+            db = cTSIniFileAdapters::DeletingDestructor(reinterpret_cast<cTSIniFile *>(hb), nullptr, how == 1 ? 1u : 0u);
             recB.Stop();
             bool liveB = !recB.Freed(hb);
             stillB = still(recB, arrayB, buffersB);
@@ -477,7 +468,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
         if (fa->mRefCount != fb->mRefCount || fa->mOpen != fb->mOpen) ctx.Fail("destructor: file refs %u/%u open %d/%d", fa->mRefCount, fb->mRefCount, fa->mOpen, fb->mOpen);
         VirtualSlot<UintThiscall0>(fileA, 2)(fileA);
         VirtualSlot<UintThiscall0>(fileB, 2)(fileB);
-        if (how == 0 && std::memcmp(pair.rawA + 0x38, pair.rawB + 0x38, 0x14) != 0) ctx.Fail("destructor: fields left %p/%p", a.mFile, b.mFile);
+        if (how == 0 && std::memcmp(pair.rawA + 0x38, pair.rawB + 0x38, 0x14) != 0) ctx.Fail("destructor: fields left %p/%p", static_cast<void *>(a.mFile), static_cast<void *>(b.mFile));
         if (how == 2) {
             ::operator delete(ha);
             ::operator delete(hb);
@@ -492,7 +483,7 @@ DIFF_TEST(AppServices3_TSIniFile, kCtor)
 // AppendIniCommandLine: the ini path query, the [CommandLine] Append= value, the arguments inserted at ArgC.
 DIFF_TEST(AppServices3_AppendIniCommandLine, kAppend)
 {
-    InstallWideFunctions(ctx);
+    const testhelp::ScopedWideFileFunctions wideFiles;
     SetupFakes(ctx);
     auto original = ctx.Original<void(__cdecl *)()>(kAppend);
     std::mt19937 rng(kAppend);

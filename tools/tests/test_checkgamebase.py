@@ -94,6 +94,43 @@ class MapCheck(unittest.TestCase):
         self.assertEqual(self.check(f"{(C.BASE + 0xcece60 - 0x400000):08x}", kind="ts2core:a.obj"), 1)
 
 
+class LldMapCheck(unittest.TestCase):
+    """lld-link's map: link.exe's layout with 16-digit values, and a rel32 reference to an absolute symbol resolved at
+    its value (no image base added), so OriginalEntry symbols are game base + RVA (origsyms.py --out-lld)."""
+
+    def check(self, value, base="0000000000400000", kind="<absolute>", rva_value=None):
+        rva_value = rva_value or f"{C.BASE:016x}"
+        text = (" difftest\n\n Timestamp is 6b140103 (Sat Dec  5 12:18:11 2026)\n\n"
+                f" Preferred load address is {base}\n\n"
+                "  Address         Publics by Value              Rva+Base               Lib:Object\n\n"
+                " 0000:00000003       @vol.md                    0000000000000003     <absolute>\n"
+                f" 0000:{C.BASE:08x}       _ts2_rva_0                 {rva_value}     <absolute>\n"
+                f" 0000:{int(value, 16) & 0xFFFFFFFF:08x}       {S.encode(0xcece60)}   {value}     {kind}\n"
+                " 0001:00000000       _main                      0000000000401000     main.obj\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.map"
+            p.write_text(text)
+            return C.check_map(str(p))
+
+    def test_value_is_the_target(self):
+        self.assertEqual(self.check(f"{C.BASE + 0xcece60:016x}"), 0)
+
+    def test_link_exe_value_is_wrong_under_lld(self):
+        self.assertEqual(self.check(f"{C.BASE + 0xcece60 - 0x400000:016x}"), 1)
+
+    def test_wrong_rva_and_not_absolute(self):
+        self.assertEqual(self.check(f"{C.BASE + 0xcece70:016x}"), 1)
+        self.assertEqual(self.check(f"{C.BASE + 0xcece60:016x}", kind="main.obj"), 1)
+
+    def test_ts2_rva_checked(self):
+        self.assertEqual(self.check(f"{C.BASE + 0xcece60:016x}", rva_value=f"{C.BASE + 4:016x}"), 1)
+
+    def test_link_exe_map_unchanged(self):
+        # an 8-digit preferred address is link.exe's: the image-relative value stays the right one there
+        self.assertEqual(MapCheck().check(f"{(C.BASE + 0xcece60 - 0x400000):08x}"), 0)
+        self.assertEqual(MapCheck().check(f"{C.BASE + 0xcece60:08x}"), 1)
+
+
 class FixedImage(unittest.TestCase):
     def exe(self, characteristics, dll_characteristics):
         pe = 0x80

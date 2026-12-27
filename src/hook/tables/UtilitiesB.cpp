@@ -4,7 +4,7 @@
 namespace {
 
 const HookSpec kHooks[] = {
-    {"UtilitiesB_SetInvalidIndex", 0x18bf80, 9, 0xa97adb54, reinterpret_cast<void *>(&UtilitiesB_SetInvalidIndex)},
+    {"UtilitiesB_SetInvalidIndex", 0x18bf80, 9, 0xa97adb54, MemberAddress(&InvalidIndex::SetInvalid)},
 };
 REGISTER_HOOKS(kHooks);
 

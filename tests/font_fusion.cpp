@@ -42,6 +42,13 @@ const GlyphName kGlyphNames[] = {
 
 std::wstring FontsDir()
 {
+    // The runner (tools/difftest.ps1) names the main checkout's local/ in TS2_LOCAL, wherever the worktree is.
+    wchar_t local[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"TS2_LOCAL", local, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const std::wstring probe = std::wstring(local) + L"\\game\\Base\\TSData\\Res\\UI\\Fonts";
+        if (GetFileAttributesW(probe.c_str()) != INVALID_FILE_ATTRIBUTES) return probe;
+    }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring dir = exe;
@@ -265,6 +272,7 @@ struct Render {
     int32_t err = 0;
     int32_t advance = 0, top = 0, left = 0;
     int32_t yAdvance = 0, xLinear = 0, yLinear = 0; // +0xd4, +0xd8, +0xdc
+    uint32_t horizontalMetricsValid = 0;            // +0xcc
     uint32_t width = 0, height = 0, pitch = 0;
     bool bitmap = false;
     std::vector<uint8_t> pixels; // width x height, 0..255 (mono: 0 or 255)
@@ -282,6 +290,7 @@ Render RenderOne(const Engine &e, uint8_t *t2k, uint32_t index, uint32_t mode, u
     e.render(t2k, index, 0, 0, mode, flags, &r.err);
     if (r.err == 0) {
         r.advance = At<int32_t>(t2k, 0xd0);
+        r.horizontalMetricsValid = At<uint32_t>(t2k, 0xcc);
         r.yAdvance = At<int32_t>(t2k, 0xd4);
         r.xLinear = At<int32_t>(t2k, 0xd8);
         r.yLinear = At<int32_t>(t2k, 0xdc);
@@ -540,6 +549,9 @@ DIFF_TEST(FontFusion_MatchesOriginalOnGameFonts, 0x91c9a8)
                         Mismatch(ctx, "%s size %u x%.1f mode %u: code %x advance %d, ours %d", label, size.size, size.scaleX, mode, code,
                                  ra.advance >> 16, rb.advance >> 16);
                     // The other advances: the y one (0 here) and the linear (unrounded) pair, exact.
+                    if (ra.horizontalMetricsValid != rb.horizontalMetricsValid)
+                        Mismatch(ctx, "%s size %u mode %u code %x: T2K+cc %u, ours %u", label, size.size, mode, code,
+                                 ra.horizontalMetricsValid, rb.horizontalMetricsValid);
                     if (ra.yAdvance != rb.yAdvance || ra.xLinear != rb.xLinear || ra.yLinear != rb.yLinear)
                         Mismatch(ctx, "%s size %u x%.1f mode %u: code %x advance y %x linear %x %x, ours %x %x %x", label, size.size,
                                  size.scaleX, mode, code, ra.yAdvance, ra.xLinear, ra.yLinear, rb.yAdvance, rb.xLinear, rb.yLinear);

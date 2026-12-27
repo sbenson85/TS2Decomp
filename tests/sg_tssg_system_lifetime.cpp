@@ -1,28 +1,34 @@
 // Differential tests for nTSSG::cTSSGSystem's constructor 0x246110 (ours: cTSSGSystemAdapters::Construct, `::new (memory)
-// cTSSGSystem`) and destructor 0x246f00 (ours: cTSSGSystem::Destruct), src/sg/cTSSGSystemLifetime.cpp. Hook shape: both
-// sides run on object images of their own, built from the same seed.
+// cTSSGSystem`), destructor 0x246f00 (ours: ~cTSSGSystem, through cTSSGSystemAdapters::Destruct) and deleting destructor
+// 0x247aa0 (ours: the compiler's, slot 88 of our table), src/sg/cTSSGSystemLifetime.cpp. Hook shape: both sides run on
+// object images of their own, built from the same seed. Our side's vtable words are our compiler's tables (tests/
+// vt_pairs.cpp): they are logged and compared as the game's.
 //
 // Constructor: both buffers start as the same random bytes; the two game globals it copies (the default camera position
-// 0x10cc860 and the forward axis 0xff78f4, three floats each) hold random floats. Compared: the result, every byte of the
-// 0x3b8 except the message-id set's head pointer (+0x14, a heap address of each side's own), and the set's ids in order.
+// 0x10cc860 and the forward axis 0xff78f4) keep the image's values (ours has them as constants checked against the
+// unpacked image). Compared: the result, every byte of the 0x3b8 except the message-id set's head pointer (+0x14, a heap
+// address of each side's own), and the set's ids in order.
 //
-// Destructor: each side's object is built by the original constructor from the seed's random bytes, then every reference
+// Destructor (and deleting destructor): each side's object is built by the original constructor from the seed's random bytes, then every reference
 // field gets a recording fake (tests/ts_services_fixture.h), null, or (the fields held through a virtual base) a block
 // whose virtual-base table reaches a fake; the vectors get elements (null or not), the set extra ids, and the three
 // vtable words junk. EndCinematic (0x255250) is stood in on both sides (it logs the vtable words it sees and its
-// argument). The entry handles' destructor 0xae82b0 runs for real on both sides (the image's and ours): the texture
+// argument). The entry handles' destructor 0xae82b0 (nGZSceneGraph::cTextureHandle's) runs for real on both sides (the image's and ours): the texture
 // manager is a fake in 0xae8750's cache 0x10f8f94 whose slot 19 (ReleaseId) logs. Compared: the event log (each release
-// with its fake and order), every fake's count, the object's bytes afterwards (but the set's freed head pointer), and the
-// number and sizes of the heap blocks freed (FreeRecorder).
+// with its fake and order), every fake's count, the object's bytes afterwards (but the set's freed head pointer and, narrowed,
+// the primary vtable word: Bytes says why), and the
+// number and sizes of the heap blocks freed (FreeRecorder). The deleting destructor's object is a heap block, its primary
+// word each side's own table (the slot's caller dispatches through it); flags with bit 0 or not, high bits too; also
+// compared: the returned pointer and whether the block itself was freed (its bytes only when it was not).
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
+#include "fuzz_helpers.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "sg/cTSSGSystem.h"
-
-#include <windows.h>
 
 #include <cstdint>
 #include <cstring>
@@ -48,26 +54,35 @@ constexpr char kObjectKinds[] =
     "ddddddd- ddd-dddd ddd-ddpd dddddddd dddddddd d-d-pp";
 enum : uint32_t { evStand = 0x90 };
 
-// Overwrites `size` bytes of the image at `rva` (data or read-only data) for the scope.
-struct ImagePoke {
-    uint8_t *at;
-    uint8_t saved[16];
-    size_t size;
-    ImagePoke(uint32_t rva, const void *bytes, size_t n) : at(GameAddress<uint8_t>(rva)), size(n)
-    {
-        DWORD old;
-        VirtualProtect(at, size, PAGE_READWRITE, &old);
-        std::memcpy(saved, at, size);
-        std::memcpy(at, bytes, size);
-    }
-    ~ImagePoke() { std::memcpy(at, saved, size); }
-};
-
-// The object's bytes as words, but the set's head pointer.
-Blob Bytes(const uint8_t *object)
+// Our primary table (tests/vt_pairs.cpp names it).
+extern "C" const uint8_t ts2_nTSSG_cTSSGSystem_vftable;
+void *const *OurTable()
 {
+    return static_cast<void *const *>(static_cast<const void *>(&ts2_nTSSG_cTSSGSystem_vftable));
+}
+
+// A vtable word as the game's (our tables named for theirs; others as they are).
+uint32_t GameWord(uint32_t word) { return vtpair::ToGame(word); }
+
+// The object's bytes as words, but the set's head pointer; the three vtable words as the game's. After destruction the
+// primary word is left out (0): the vtable word is not part of the object's value once its lifetime has ended
+// ([basic.life]: after ~T nothing may read it through the object; the destructor returns to the deleting destructor
+// 0x247aa0, which frees the block, or to the director's teardown, which drops it). The original's last store there is the
+// behaviour template's destructor's (its table 0xdae0fc), which our compiler leaves out with the template's inline, empty
+// destructor. The narrowing is written in the status rows of 0x246f00 and 0x247aa0 too.
+Blob Bytes(const uint8_t *object, bool destroyed = false)
+{
+    uint8_t copy[kSize];
+    std::memcpy(copy, object, kSize);
+    if (destroyed) std::memset(copy, 0, 4);
+    for (uint32_t offset : {0u, 8u, 0xcu}) {
+        uint32_t word;
+        std::memcpy(&word, copy + offset, 4);
+        word = GameWord(word);
+        std::memcpy(copy + offset, &word, 4);
+    }
     Blob b;
-    svcfx::DumpWords(b, object, kSize, kObjectKinds);
+    svcfx::DumpWords(b, copy, kSize, kObjectKinds);
     return b;
 }
 
@@ -81,11 +96,6 @@ DIFF_TEST(sg_tssg_system_construct, 0x246110)
     auto original = ctx.Original<void *(__thiscall *)(void *)>(0x246110);
     for (uint32_t seed = 0; seed < 30; ++seed) {
         std::mt19937 gen(seed * 7919u + 0x246110u);
-        float camera[3], axis[3];
-        for (float &f : camera) f = float(int32_t(gen() % 20001) - 10000) / 7.0f;
-        for (float &f : axis) f = float(int32_t(gen() % 2001) - 1000) / 1000.0f;
-        ImagePoke pokeCamera(0x10cc860, camera, sizeof(camera));
-        ImagePoke pokeAxis(0xff78f4, axis, sizeof(axis));
         std::vector<uint8_t> start(kSize);
         for (uint8_t &byte : start) byte = uint8_t(gen());
 
@@ -142,7 +152,8 @@ void SetBlocks()
 void __fastcall StandEndCinematic(void *self, void *, uint32_t abort)
 {
     const auto *words = static_cast<const uint32_t *>(self);
-    Ev(evStand), Ev(0x255250), Ev(Norm(P(self))), Ev(abort & 0xff), Ev(Norm(words[0])), Ev(Norm(words[2])), Ev(Norm(words[3]));
+    Ev(evStand), Ev(0x255250), Ev(Norm(P(self))), Ev(abort & 0xff), Ev(Norm(GameWord(words[0]))),
+        Ev(Norm(GameWord(words[2]))), Ev(Norm(GameWord(words[3])));
 }
 // The texture manager the entry handles release their ids to (ids 400: past the fixture's).
 Obj gTextureManager;
@@ -188,7 +199,7 @@ void Build(uint32_t seed, uint8_t *buffer, void *(__thiscall *construct)(void *)
     s->mCinematicRefs.resize(count());
     for (auto &r : s->mCinematicRefs) r.mObject = gen() % 4 ? &gBlocks[gen() % 6] : nullptr;
     s->mEntryHandles.resize(count());
-    for (auto &h : s->mEntryHandles) h.mValue = reinterpret_cast<void *>(uintptr_t(gen() % 4 ? gen() | 1 : 0xffffffffu));
+    for (auto &h : s->mEntryHandles) h.mId = uint32_t(gen() % 4 ? gen() | 1 : 0xffffffffu);
     for (unsigned i = 0, n = gen() % 4; i < n; ++i) s->mMessageIds.insert(gen());
 }
 
@@ -197,7 +208,8 @@ void Build(uint32_t seed, uint8_t *buffer, void *(__thiscall *construct)(void *)
 // 0x246f00 destructor.
 DIFF_TEST(sg_tssg_system_destruct, 0x246f00)
 {
-    shape::StandIn endCinematic(0x255250, &cTSSGSystem::EndCinematic, &StandEndCinematic);
+    shape::StandIn endCinematic(0x255250, shape::VirtualMemberCode(&cTSSGSystem::EndCinematic, OurTable()),
+                                &StandEndCinematic);
     Globals globals;
     globals.Set(0x10f8f94, &gTextureManager); // the texture manager's cache (0xae8750)
     auto construct = ctx.Original<void *(__thiscall *)(void *)>(0x246110);
@@ -218,12 +230,12 @@ DIFF_TEST(sg_tssg_system_destruct, 0x246f00)
             gEv.reserve(1024);
             difftest::FreeRecorder rec;
             if (side == 0) original(buffer);
-            else reinterpret_cast<cTSSGSystem *>(buffer)->Destruct();
+            else nTSSG::cTSSGSystemAdapters::Destruct(reinterpret_cast<cTSSGSystem *>(buffer), nullptr);
             rec.Stop();
             Blob &b = blobs[side];
             b = gEv;
             CaptureFakes(b);
-            Blob bytes = Bytes(buffer);
+            Blob bytes = Bytes(buffer, true);
             b.insert(b.end(), bytes.begin(), bytes.end());
             size_t sizes[64];
             const size_t freed = rec.SortedSizes(sizes, 64);
@@ -231,5 +243,78 @@ DIFF_TEST(sg_tssg_system_destruct, 0x246f00)
             for (size_t i = 0; i < freed && i < 64; ++i) b.push_back(uint32_t(sizes[i]));
         }
         Same(ctx, blobs[0], blobs[1], "destruct", seed);
+    }
+}
+
+// 0x247aa0 deleting destructor (slot 88): ours is the compiler's, called through our table's slot 88 as the game's
+// callers call it.
+DIFF_TEST(sg_tssg_system_deleting_destructor, 0x247aa0)
+{
+    using Deleting = void *(__thiscall *)(void *, uint32_t);
+    shape::StandIn endCinematic(0x255250, shape::VirtualMemberCode(&cTSSGSystem::EndCinematic, OurTable()),
+                                &StandEndCinematic);
+    Globals globals;
+    globals.Set(0x10f8f94, &gTextureManager); // the texture manager's cache (0xae8750)
+    auto construct = ctx.Original<void *(__thiscall *)(void *)>(0x246110);
+    auto original = ctx.Original<Deleting>(0x247aa0);
+    const Deleting ours = reinterpret_cast<const Deleting *>(&ts2_nTSSG_cTSSGSystem_vftable)[88];
+    for (uint32_t seed = 0; seed < 40; ++seed) {
+        std::mt19937 gen(seed * 7919u + 0x247aa0u);
+        const uint32_t flags = gen() % 4 | (seed % 3 == 0 ? gen() & 0xfffffff0u : 0u);
+        Blob blobs[2];
+        for (int side = 0; side < 2; ++side) {
+            auto *buffer = static_cast<uint8_t *>(::operator new(kSize));
+            ResetAll();
+            SetBlocks();
+            gTextureManager.Reset(400);
+            gTextureManager.Set(19, "d"); // ReleaseId
+            AddRange(buffer, kSize, kObjectTag);
+            Build(seed, buffer, construct);
+            const void *table = side == 0 ? GameAddress<const void>(0xdae264) : &ts2_nTSSG_cTSSGSystem_vftable;
+            std::memcpy(buffer, &table, sizeof table);
+            gEv.clear();
+            gEv.reserve(1024); // as in the destructor test: the log's growth is not the original's frees
+            difftest::FreeRecorder rec;
+            void *returned = side == 0 ? original(buffer, flags) : ours(buffer, flags);
+            rec.Stop();
+            const bool freed = rec.Freed(buffer);
+            Blob &b = blobs[side];
+            b = gEv;
+            CaptureFakes(b);
+            b.push_back(returned == buffer);
+            b.push_back(freed);
+            if (!freed) {
+                Blob bytes = Bytes(buffer, true);
+                b.insert(b.end(), bytes.begin(), bytes.end());
+            }
+            size_t sizes[64];
+            const size_t count = rec.SortedSizes(sizes, 64);
+            b.push_back(uint32_t(count));
+            for (size_t i = 0; i < count && i < 64; ++i) b.push_back(uint32_t(sizes[i]));
+            if (!freed) ::operator delete(buffer);
+        }
+        Same(ctx, blobs[0], blobs[1], "deleting_destructor", seed);
+    }
+}
+
+// 0x246bd0, the behaviour template's destructor under cTSSGSystem's: it lets go of nothing. The game's stores the
+// template's table, which our compiler leaves out as in the destructor's test above (Bytes): that word is compared with
+// what each side is expected to leave, the others with each other.
+DIFF_TEST(sg_tssg_system_behavior_destructor, 0x246bd0)
+{
+    using Behavior = nGZEvent::cAbstractBehaviorTypeMT<nTSSG::cITSSGSystem, nTSSG::cTSSGSystemBehaviorTraits>;
+    constexpr size_t kWords = 8;
+    static_assert(sizeof(Behavior) <= kWords * 4);
+    for (const uint32_t seed : fuzz::Seeds(32)) {
+        uint32_t words[2][kWords];
+        std::mt19937 gen(seed);
+        for (size_t i = 0; i < kWords; ++i) words[0][i] = words[1][i] = gen();
+        ctx.Original<void(__thiscall *)(void *)>(0x246bd0)(words[0]);
+        reinterpret_cast<Behavior *>(words[1])->Behavior::~Behavior();
+        ++ctx.cases;
+        if (words[0][0] != P(GameAddress<const void>(0xdae0fc))) return ctx.Fail("seed %u: the game's table word %08x", seed, words[0][0]);
+        for (size_t i = 1; i < kWords; ++i)
+            if (words[0][i] != words[1][i])
+                return ctx.Fail("seed %u: word %u original %08x, ours %08x", seed, uint32_t(i), words[0][i], words[1][i]);
     }
 }

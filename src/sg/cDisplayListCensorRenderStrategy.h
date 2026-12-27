@@ -36,7 +36,7 @@ namespace nTSSG {
 
 class cITSRenderSurface;
 struct DynamicRectRecord;
-struct DynamicStrategyState;
+class DynamicStrategyState;
 struct DynamicWords16;
 
 // 0x378200 (__cdecl): the viewer's frame state (its +0xa8 reference, slot 116; when it has none, a new one from the COM
@@ -54,7 +54,7 @@ public:
     virtual void Clear() = 0;                                    // 5: the boxes forgotten
     virtual void Invalidate() = 0;                               // 6
     virtual void AddBox(const nGZCompGeom::BoundBox *box) = 0;   // 7: a world-space box to censor this frame
-    virtual void Slot8() = 0;                                    // 8
+    virtual void EnsureSurfaces() = 0;                           // 8
     virtual void Register(void *item) = 0;                       // 9
     virtual void Unregister(void *item) = 0;                     // 10
 };
@@ -80,7 +80,7 @@ static_assert(offsetof(CensorBox, mRect) == 0x18);
 static_assert(offsetof(CensorBox, mGeometry) == 0x28);
 static_assert(offsetof(CensorBox, mVisible) == 0x2c);
 
-class cDisplayListCensorRenderStrategy final : public rz::cRZUnknown, public cITSDisplayListRenderStrategy {
+class cDisplayListCensorRenderStrategy : public rz::cRZUnknown, public cITSDisplayListRenderStrategy {
 public:
     static constexpr uint32_t kSize = 0x38;
     static constexpr uint32_t kClassId = 0x0ca4c077; // the COM director's class (factory 0x377ee0)
@@ -105,7 +105,7 @@ public:
     void Invalidate() override {}                                   // 6 (folded 0x140fe0, ret 0)
     // 0x377880 (+8 slot 7): the box appended (0x377190 when the list grows).
     void AddBox(const nGZCompGeom::BoundBox *box) override;
-    void Slot8() override {}                                        // 8 (folded 0x140fe0, ret 0)
+    void EnsureSurfaces() override {}                               // 8 (folded 0x140fe0, ret 0)
     void Register(void *) override {}                               // 9 (folded 0x300a0)
     void Unregister(void *) override {}                             // 10 (folded 0x300a0)
 

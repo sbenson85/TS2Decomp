@@ -3,7 +3,8 @@
 
 #include "game/vtable.h"
 #include "gz/cIGZFrameWork.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "gz/cIHit.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 #include "rz/cRZFileName.h"
 #include "rz/cRZString.h"
 
@@ -17,28 +18,6 @@ int(__cdecl *cHitDebugInfo::sClose)(FILE *file) = &fclose;
 
 namespace {
 
-// A cRZString local built from an interface (0x144f2a) and destroyed at the end of its scope.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    explicit LocalString(const cIGZString &text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
-// A cRZFileName local (0x1c7ef4 / 0x1c0eb2).
-struct LocalFileName {
-    union {
-        cRZFileName f;
-    };
-    explicit LocalFileName(const cRZString &path) { f.Construct(&path); }
-    ~LocalFileName() { f.Destruct(); }
-    LocalFileName(const LocalFileName &) = delete;
-    LocalFileName &operator=(const LocalFileName &) = delete;
-};
-
 // The file's drive and directory (GetDrivePath 0x1c87c7, into a temporary string).
 std::string DrivePath(cRZFileName &file)
 {
@@ -51,18 +30,12 @@ std::string DrivePath(cRZFileName &file)
 }
 
 // The hit manager service (0x22b0b2: null unless the framework hands it out).
-void *HitMan()
+cIHitMan *HitMan()
 {
     void *out = nullptr;
-    if (auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject()))
+    if (cIGZFrameWork *framework = RZFramework())
         framework->GetSystemService(cHitDebugInfo::kHitManId, cHitDebugInfo::kHitManIid, &out);
-    return out;
-}
-
-// The hit manager's slot 14: the object and offset of `key`.
-bool HitManLookup(void *hitMan, uint32_t key, void **object, int32_t *offset)
-{
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, void **, int32_t *), 14>(hitMan, key, object, offset);
+    return static_cast<cIHitMan *>(out);
 }
 
 } // namespace
@@ -116,7 +89,7 @@ int32_t HitDebugModule::LineAtOffset(int32_t offset) const
 
 // 0xb31526: the base part (id 0xfbc9cd04, priority 0), count 0, no modules, no current one.
 cHitDebugInfo::cHitDebugInfo()
-    : rz::cRZSystemService(kServiceId, kPriority), mCount(0), mCurrent(nullptr), mWord50(0), mWord54(0)
+    : rz::cRZSystemService(kServiceId, kPriority), mCount(0), mCurrent(nullptr), mUnused50(0), mUnused54(0)
 {
 }
 
@@ -206,15 +179,15 @@ bool cHitDebugInfo::FindLine(uint32_t address, cIGZString *file, int32_t *line)
 }
 
 // 0xb31711. ORIGINAL-BUG: the hit manager is used without a null test.
-bool cHitDebugInfo::HitManAddress(uint32_t key, uint32_t *address)
+bool cHitDebugInfo::GetTrackAddress(uint32_t id, const uint8_t **address)
 {
     ScopedRef hitMan{HitMan()};
     bool ok = false;
-    void *object = nullptr;
+    cIHitTrackDataBlock *file = nullptr;
     int32_t offset = 0;
-    if (HitManLookup(hitMan.mObject, key, &object, &offset) && object) {
-        if (const uint32_t base = RawSlot<3>(object)) {
-            *address = base + static_cast<uint32_t>(offset);
+    if (static_cast<cIHitMan *>(hitMan.mObject)->FindTrack(id, &file, &offset) && file) {
+        if (const uint8_t *const base = file->GetBase()) {
+            *address = base + offset;
             ok = true;
         }
     }
@@ -223,14 +196,14 @@ bool cHitDebugInfo::HitManAddress(uint32_t key, uint32_t *address)
 }
 
 // 0xb31817. ORIGINAL-BUG: the hit manager is used without a null test.
-bool cHitDebugInfo::HitManSet(uint32_t key, uint32_t value)
+bool cHitDebugInfo::GetTrackFileName(uint32_t id, cIGZString &name)
 {
     ScopedRef hitMan{HitMan()};
     bool ok = false;
-    void *object = nullptr;
+    cIHitTrackDataBlock *file = nullptr;
     int32_t offset = 0;
-    if (HitManLookup(hitMan.mObject, key, &object, &offset) && object) {
-        RawSlot<6, uint32_t>(object, value);
+    if (static_cast<cIHitMan *>(hitMan.mObject)->FindTrack(id, &file, &offset) && file) {
+        file->GetFileName(name);
         ok = true;
     }
     hitMan.ReleaseObject();
@@ -242,8 +215,8 @@ bool cHitDebugInfo::HitManSet(uint32_t key, uint32_t value)
 // before any SOURCEFILE line goes to the current module from earlier calls (none: AddLine's null use).
 bool cHitDebugInfo::LoadLineInfo(const cIGZString &path, uint32_t base, uint32_t size)
 {
-    LocalFileName file{LocalString(path).s};
-    const std::string hdb = DrivePath(file.f) + file.f.GetName()->mString + ".HDB";
+    cRZFileName file{cRZString(path)};
+    const std::string hdb = DrivePath(file) + file.GetName()->mString + ".HDB";
     FILE *stream = sOpen(hdb.c_str(), "rt");
     if (!stream) return false;
     char text[0x400];
@@ -253,7 +226,7 @@ bool cHitDebugInfo::LoadLineInfo(const cIGZString &path, uint32_t base, uint32_t
         if (text[0] == 'S') {
             sScan(text, "SOURCEFILE %s  {line,offset}", source);
             ContentString name(source);
-            name.s.mString = DrivePath(file.f) + name.s.mString;
+            name.s.mString = DrivePath(file) + name.s.mString;
             AddModule(*name.Interface(), base, size);
         } else if (text[0] == '{') {
             sScan(text, "{%d,%d}", &line, &offset);
@@ -267,8 +240,8 @@ bool cHitDebugInfo::LoadLineInfo(const cIGZString &path, uint32_t base, uint32_t
 // 0xb31b28. ORIGINAL-BUG: the file is never closed.
 bool cHitDebugInfo::ReadSymbolFile(const cIGZString &path)
 {
-    LocalString name{path};
-    FILE *stream = sOpen(name.s.mString.c_str(), "rt");
+    cRZString name(path);
+    FILE *stream = sOpen(name.mString.c_str(), "rt");
     if (!stream) return false;
     char text[0x400];
     char symbol[0x400];

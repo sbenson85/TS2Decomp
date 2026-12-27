@@ -19,6 +19,7 @@
 #include "app/ProductInfo.h"
 #include "app/IniFile.h"
 #include "rz/cTSIniFile.h"
+#include "shape.h"
 
 #include <windows.h>
 
@@ -337,10 +338,7 @@ DIFF_TEST(CommonImplDirs_ReadResourceConfiguration, kReadResourceConfig)
     adt::GlobalOverride<uint32_t> wordA(ctx, kWordResourceFactories, 0x11110001), wordB(ctx, kWordDBSegments, 0x22220002);
     Redirect process(ctx.image.At(kIniProcessSection), reinterpret_cast<void *>(&FakeProcessSection));
     // Ours calls our section walk (cRZIniFile::ForEachKey, 0x9c5ef2's replacement): the same fake.
-    auto forEachKey = &cRZIniFile::ForEachKey;
-    void *ourForEachKey;
-    std::memcpy(&ourForEachKey, &forEachKey, sizeof(ourForEachKey));
-    Redirect processOurs(ourForEachKey, reinterpret_cast<void *>(&FakeProcessSection));
+    Redirect processOurs(shape::OurVirtualBody<cRZIniFile>(&cRZIniFile::ForEachKey), reinterpret_cast<void *>(&FakeProcessSection));
     Redirect existsGame(ctx.image.At(kPathExists), reinterpret_cast<void *>(&FakePathExists));
     Redirect existsOurs(reinterpret_cast<void *>(&cRZFile::PathExists), reinterpret_cast<void *>(&FakePathExists));
     std::mt19937 rng(kReadResourceConfig);
@@ -402,13 +400,6 @@ constexpr uint32_t kDirectoryExists = 0x1c4f94, kAbsolutePath = 0x1c1760;
 constexpr uint32_t kIniConstruct = 0xcb2a20, kIniGetString = 0xcb2e90, kIniDestruct = 0xcb2cc0;
 constexpr uint32_t kFileSystemGlobal = 0x10f51c4, kCodePageGlobal = 0xff23a4;
 
-template <typename T> void *MemberEntry(T member)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single inheritance");
-    void *p;
-    std::memcpy(&p, &member, sizeof(p));
-    return p;
-}
 
 uint32_t gSalt = 0;
 bool Answer(const std::string &path, uint32_t bias)
@@ -578,11 +569,11 @@ DIFF_TEST(CommonImplDirs_FindProductDirectories, kFindProductDirs)
     Redirect absGame(ctx.image.At(kAbsolutePath), reinterpret_cast<void *>(&FakeAbsolutePath));
     Redirect absOurs(reinterpret_cast<void *>(&inifile::AbsolutePathString), reinterpret_cast<void *>(&FakeAbsolutePath));
     Redirect iniCtorGame(ctx.image.At(kIniConstruct), reinterpret_cast<void *>(&FakeIniConstruct));
-    Redirect iniCtorOurs(MemberEntry(&cTSIniFile::Construct), reinterpret_cast<void *>(&FakeIniConstruct));
+    Redirect iniCtorOurs(const_cast<uint8_t *>(&cTSIniFile_Constructor), reinterpret_cast<void *>(&FakeIniConstruct));
     Redirect iniGetGame(ctx.image.At(kIniGetString), reinterpret_cast<void *>(&FakeIniGetString));
-    Redirect iniGetOurs(MemberEntry(&cTSIniFile::GetString), reinterpret_cast<void *>(&FakeIniGetString));
+    Redirect iniGetOurs(shape::OurVirtualBody<cTSIniFile>(&cTSIniFile::GetString), reinterpret_cast<void *>(&FakeIniGetString));
     Redirect iniDtorGame(ctx.image.At(kIniDestruct), reinterpret_cast<void *>(&FakeIniDestruct));
-    Redirect iniDtorOurs(MemberEntry(&cTSIniFile::Destruct), reinterpret_cast<void *>(&FakeIniDestruct));
+    Redirect iniDtorOurs(const_cast<uint8_t *>(&cTSIniFile_Destructor), reinterpret_cast<void *>(&FakeIniDestruct));
     std::mt19937 rng(kFindProductDirs);
     static const uint32_t kFlagWords[] = {1, 3, 0x80000001, 0xffffffff, 2, 0x80000000, 0xfffffffe};
     for (unsigned i = 0; i < 600; ++i) {

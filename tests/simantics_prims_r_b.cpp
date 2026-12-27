@@ -243,18 +243,17 @@ void Build1C(World &w, uint32_t seed)
 DIFF_TEST(PrimR_Prim1C, 0x53de40)
 {
     LoaderRedirect redirect(ctx);
-    gBeforeRun = [](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &w) {
         ResetQueues();
         uint32_t count;
         std::memcpy(&count, w.bytes + 0x3c, 4);
         *reinterpret_cast<uint8_t **>(gRegistry + 0x1a24) = w.bytes;
         *reinterpret_cast<uint8_t **>(gRegistry + 0x1a28) = w.bytes + count * 4;
-    };
+    });
     Stats st = RunHandler(ctx, "Prim1C", 0x53de40, 60000, Build1C,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim1C(f, p);
                           });
-    gBeforeRun = nullptr;
     if (st.throws < 1000 || st.byRet[0] < 3000 || st.byRet[1] < 1000 || st.byRet[3] < 1000)
         ctx.Fail("coverage: %u throws, returns 0/1/3: %u/%u/%u", st.throws, st.byRet[0], st.byRet[1], st.byRet[3]);
 }

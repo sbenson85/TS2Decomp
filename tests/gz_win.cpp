@@ -84,7 +84,7 @@ void Check(difftest::Context &ctx, const char *name, const Case &a, const Case &
 } // namespace
 
 // 0x931862: byte at +0x8c = 1
-DIFF_TEST(cGZWin_SetFlag8C, 0x931862)
+DIFF_TEST(cGZWin_SetNeedsRedraw, 0x931862)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *)>(0x931862);
     std::mt19937 rng(9001);
@@ -93,13 +93,13 @@ DIFF_TEST(cGZWin_SetFlag8C, 0x931862)
         Randomize(a, rng);
         b = a;
         orig(a.obj);
-        reinterpret_cast<cGZWin *>(b.obj)->SetFlag8C();
-        Check(ctx, "SetFlag8C", a, b, 0, 0);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetNeedsRedraw();
+        Check(ctx, "SetNeedsRedraw", a, b, 0, 0);
     }
 }
 
 // 0x931727: (+0xf4) | 0xff000000
-DIFF_TEST(cGZWin_GetOpaqueF4, 0x931727)
+DIFF_TEST(cGZWin_GetBackgroundColor, 0x931727)
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0x931727);
     std::mt19937 rng(9002);
@@ -109,8 +109,8 @@ DIFF_TEST(cGZWin_GetOpaqueF4, 0x931727)
         Set32(a, 0xf4, Edge(rng, i));
         b = a;
         uint32_t ra = orig(a.obj);
-        uint32_t rb = reinterpret_cast<cGZWin *>(b.obj)->GetOpaqueF4();
-        Check(ctx, "GetOpaqueF4", a, b, ra, rb);
+        uint32_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetBackgroundColor();
+        Check(ctx, "GetBackgroundColor", a, b, ra, rb);
     }
 }
 
@@ -126,7 +126,7 @@ DIFF_TEST(cGZWin_GetWidth, 0x9317b7)
         Set32(a, 0xd0, Edge(rng, i / 2 + 3));
         b = a;
         int32_t ra = orig(a.obj);
-        int32_t rb = reinterpret_cast<cGZWin *>(b.obj)->GetWidth();
+        int32_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetWidth();
         Check(ctx, "GetWidth", a, b, static_cast<uint32_t>(ra), static_cast<uint32_t>(rb));
     }
 }
@@ -142,13 +142,13 @@ DIFF_TEST(cGZWin_GetHeight, 0x93174e)
         Set32(a, 0xd4, Edge(rng, i / 2 + 3));
         b = a;
         int32_t ra = orig(a.obj);
-        int32_t rb = reinterpret_cast<cGZWin *>(b.obj)->GetHeight();
+        int32_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetHeight();
         Check(ctx, "GetHeight", a, b, static_cast<uint32_t>(ra), static_cast<uint32_t>(rb));
     }
 }
 
 // 0x933038: +0xf0 = arg
-DIFF_TEST(cGZWin_SetF0, 0x933038)
+DIFF_TEST(cGZWin_SetTag, 0x933038)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x933038);
     std::mt19937 rng(9005);
@@ -158,13 +158,13 @@ DIFF_TEST(cGZWin_SetF0, 0x933038)
         uint32_t value = Edge(rng, i);
         b = a;
         orig(a.obj, value);
-        reinterpret_cast<cGZWin *>(b.obj)->SetF0(value);
-        Check(ctx, "SetF0", a, b, 0, 0);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetTag(value);
+        Check(ctx, "SetTag", a, b, 0, 0);
     }
 }
 
 // 0x931792: *out = +0xf0
-DIFF_TEST(cGZWin_GetF0, 0x931792)
+DIFF_TEST(cGZWin_GetTag, 0x931792)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x931792);
     std::mt19937 rng(9006);
@@ -174,13 +174,13 @@ DIFF_TEST(cGZWin_GetF0, 0x931792)
         Set32(a, 0xf0, Edge(rng, i));
         b = a;
         orig(a.obj, OutArea(a));
-        reinterpret_cast<cGZWin *>(b.obj)->GetF0(reinterpret_cast<uint32_t *>(OutArea(b)));
-        Check(ctx, "GetF0", a, b, 0, 0);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetTag(reinterpret_cast<uint32_t *>(OutArea(b)));
+        Check(ctx, "GetTag", a, b, 0, 0);
     }
 }
 
 // 0x931733: setne al of (+0xe8 & mask). Only al is the result (the original's eax keeps the mask's bits).
-DIFF_TEST(cGZWin_TestFlagsE8, 0x931733)
+DIFF_TEST(cGZWin_IsFlagSet, 0x931733)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(0x931733);
     std::mt19937 rng(9007);
@@ -191,13 +191,13 @@ DIFF_TEST(cGZWin_TestFlagsE8, 0x931733)
         uint32_t mask = i % 4 == 0 ? 0u : Edge(rng, i + 1);
         b = a;
         uint8_t ra = orig(a.obj, mask);
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->TestFlagsE8(mask) ? 1 : 0;
-        Check(ctx, "TestFlagsE8", a, b, ra, rb);
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::IsFlagSet(mask) ? 1 : 0;
+        Check(ctx, "IsFlagSet", a, b, ra, rb);
     }
 }
 
 // 0x931716: *out = +0xf4; returns al = 1
-DIFF_TEST(cGZWin_GetF4, 0x931716)
+DIFF_TEST(cGZWin_GetBackgroundColorValue, 0x931716)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x931716);
     std::mt19937 rng(9008);
@@ -207,13 +207,13 @@ DIFF_TEST(cGZWin_GetF4, 0x931716)
         Set32(a, 0xf4, Edge(rng, i));
         b = a;
         uint8_t ra = orig(a.obj, OutArea(a));
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->GetF4(reinterpret_cast<uint32_t *>(OutArea(b))) ? 1 : 0;
-        Check(ctx, "GetF4", a, b, ra, rb);
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetBackgroundColorValue(reinterpret_cast<uint32_t *>(OutArea(b))) ? 1 : 0;
+        Check(ctx, "GetBackgroundColorValue", a, b, ra, rb);
     }
 }
 
 // 0x9311ac: four dwords from +0x24 to the output
-DIFF_TEST(cGZWin_CopyRectA, 0x9311ac)
+DIFF_TEST(cGZWin_GetScreenArea, 0x9311ac)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x9311ac);
     std::mt19937 rng(9009);
@@ -222,13 +222,13 @@ DIFF_TEST(cGZWin_CopyRectA, 0x9311ac)
         Randomize(a, rng);
         b = a;
         orig(a.obj, OutArea(a));
-        reinterpret_cast<cGZWin *>(b.obj)->CopyRectA(reinterpret_cast<int32_t *>(OutArea(b)));
-        Check(ctx, "CopyRectA", a, b, 0, 0);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetScreenArea(reinterpret_cast<int32_t *>(OutArea(b)));
+        Check(ctx, "GetScreenArea", a, b, 0, 0);
     }
 }
 
 // 0x931197: four dwords from +0xc8 to the output
-DIFF_TEST(cGZWin_CopyRectB, 0x931197)
+DIFF_TEST(cGZWin_GetArea, 0x931197)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x931197);
     std::mt19937 rng(9010);
@@ -237,8 +237,8 @@ DIFF_TEST(cGZWin_CopyRectB, 0x931197)
         Randomize(a, rng);
         b = a;
         orig(a.obj, OutArea(a));
-        reinterpret_cast<cGZWin *>(b.obj)->CopyRectB(reinterpret_cast<int32_t *>(OutArea(b)));
-        Check(ctx, "CopyRectB", a, b, 0, 0);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetArea(reinterpret_cast<int32_t *>(OutArea(b)));
+        Check(ctx, "GetArea", a, b, 0, 0);
     }
 }
 
@@ -257,26 +257,26 @@ DIFF_TEST(cGZWin_AddOffset, 0x933327)
         std::memcpy(OutArea(a) + 4, &y, 4);
         b = a;
         orig(a.obj, OutArea(a), OutArea(a) + 4);
-        reinterpret_cast<cGZWin *>(b.obj)->AddOffset(reinterpret_cast<int32_t *>(OutArea(b)),
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::AddOffset(reinterpret_cast<int32_t *>(OutArea(b)),
                                                       reinterpret_cast<int32_t *>(OutArea(b) + 4));
         Check(ctx, "AddOffset", a, b, 0, 0);
     }
 }
 
 // 0x931c61: (hi << 16) | (word)lo. The original reads only the low word of the first stack argument, so the
-// test passes dirty high bits there. __stdcall: the callee pops 8 bytes.
-DIFF_TEST(cGZWin_PackWords, 0x931c61)
+// test passes dirty high bits there. It ignores ecx and the callee pops 8 bytes (our hook adapter is the __fastcall shape).
+DIFF_TEST(cGZWin_PackKey, 0x931c61)
 {
-    using Fn = uint32_t(__stdcall *)(uint32_t, uint32_t);
+    using Fn = uint32_t(__fastcall *)(cGZWin *, void *, uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(0x931c61);
-    auto ours = reinterpret_cast<Fn>(&cGZWin::PackWords);
+    Fn ours = &cGZWinAdapters::PackKey;
     std::mt19937 rng(9012);
     for (int i = 0; i < 400; ++i) {
         uint32_t lo = Edge(rng, i), hi = Edge(rng, i + 3);
-        uint32_t ra = orig(lo, hi);
-        uint32_t rb = ours(lo, hi);
+        uint32_t ra = orig(nullptr, nullptr, lo, hi);
+        uint32_t rb = ours(nullptr, nullptr, lo, hi);
         ++ctx.cases;
-        if (ra != rb) ctx.Fail("PackWords(%08x, %08x): original %08x, ours %08x", lo, hi, ra, rb);
+        if (ra != rb) ctx.Fail("PackKey(%08x, %08x): original %08x, ours %08x", lo, hi, ra, rb);
     }
 }
 
@@ -324,7 +324,7 @@ void __fastcall FakeSlot28(void *self, void *, void *arg) // the parent's slot 2
 {
     Record(28, self, static_cast<uint32_t>(TagOf(arg)));
 }
-bool __fastcall FakeSlot82(void *self, void *, uint32_t mask) // a child's TestFlagsE8
+bool __fastcall FakeSlot82(void *self, void *, uint32_t mask) // a child's IsFlagSet
 {
     Record(82, self, mask);
     return static_cast<Obj *>(self)->flag;
@@ -369,7 +369,7 @@ void __fastcall WinSlot109(void *self, void *)
 }
 
 // The window vtable: a copy of the original with slots 23, 39, 83, 85, 97, 109 and 113 replaced. Slot 82 stays the
-// original TestFlagsE8, which is pure. The child vtable has slots 2, 28, 82, 83 and 105.
+// original IsFlagSet, which is pure. The child vtable has slots 2, 28, 82, 83 and 105.
 struct Fakes {
     void *winVt[173];
     void *childVt[110];
@@ -504,7 +504,7 @@ DIFF_TEST(cGZWin_Teardown, 0x9330c1)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->Teardown() ? 1 : 0;
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::Teardown() ? 1 : 0;
         std::vector<Event> lb = gLog;
 
         // With flag 0x4000 clear both return at once and leave the containers alone (no clear is expected).
@@ -518,7 +518,7 @@ DIFF_TEST(cGZWin_Teardown, 0x9330c1)
 }
 
 // 0x933f35: this->vf83(0x4000, value)
-DIFF_TEST(cGZWin_SetFlag4000, 0x933f35)
+DIFF_TEST(cGZWin_SetActivated, 0x933f35)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x933f35);
     Fakes fakes(ctx);
@@ -535,15 +535,15 @@ DIFF_TEST(cGZWin_SetFlag4000, 0x933f35)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        reinterpret_cast<cGZWin *>(b.obj)->SetFlag4000(value);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetActivated(value);
         std::vector<Event> lb = gLog;
-        CheckRun(ctx, "SetFlag4000", a, b, 0, 0, la, lb);
+        CheckRun(ctx, "SetActivated", a, b, 0, 0, la, lb);
     }
 }
 
 // 0x933b29: return this->vf82(0x4000). The original's eax is 0x4000 with the low byte set to the result, so
 // only al is compared (the callers test al).
-DIFF_TEST(cGZWin_TestFlag4000, 0x933b29)
+DIFF_TEST(cGZWin_IsActivated, 0x933b29)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *)>(0x933b29);
     Fakes fakes(ctx);
@@ -552,14 +552,14 @@ DIFF_TEST(cGZWin_TestFlag4000, 0x933b29)
         Case a, b;
         Randomize(a, rng);
         SetWord(a, 0x00, fakes.winVt);
-        // Bit 0x4000 set in about half the cases. Slot 82 is the original TestFlagsE8 here, so this test is
-        // about the wrapper's call; slot 82 is tested on its own (cGZWin_TestFlagsE8).
+        // Bit 0x4000 set in about half the cases. Slot 82 is the original IsFlagSet here, so this test is
+        // about the wrapper's call; slot 82 is tested on its own (cGZWin_IsFlagSet).
         uint32_t e8 = static_cast<uint32_t>(rng());
         Set32(a, 0xe8, (i % 2) ? (e8 | 0x4000u) : (e8 & ~0x4000u));
         b = a;
         uint8_t ra = orig(a.obj);
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->TestFlag4000() ? 1 : 0;
-        CheckRun(ctx, "TestFlag4000", a, b, ra, rb, {}, {});
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::IsActivated() ? 1 : 0;
+        CheckRun(ctx, "IsActivated", a, b, ra, rb, {}, {});
     }
 }
 
@@ -592,13 +592,13 @@ DIFF_TEST(cGZWin_SetChildFlagNotify, 0x9352d8)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        uint8_t rb = SetChildFlagNotify(b.obj, key, value, notify) ? 1 : 0;
+        uint8_t rb = SetChildFlagNotify(reinterpret_cast<ifaces::cIGZWin *>(b.obj), key, value, notify) ? 1 : 0;
         std::vector<Event> lb = gLog;
         CheckRun(ctx, "SetChildFlagNotify", a, b, ra, rb, la, lb);
     }
 }
 
-// 0x9317d9 (slot 4): unless flag 0x4000 is set, SetFlag4000(1), slot 113 with 1 when (+0xe8 & 0x10001) is
+// 0x9317d9 (slot 4): unless flag 0x4000 is set, SetActivated(1), slot 113 with 1 when (+0xe8 & 0x10001) is
 // 0x10001, then slot 109. Returns al = 1. The flag bits are random, so every path is taken.
 DIFF_TEST(cGZWin_Activate, 0x9317d9)
 {
@@ -624,14 +624,14 @@ DIFF_TEST(cGZWin_Activate, 0x9317d9)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->Activate() ? 1 : 0;
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::Activate() ? 1 : 0;
         std::vector<Event> lb = gLog;
         CheckRun(ctx, "Activate", a, b, ra, rb, la, lb);
     }
 }
 
 // 0x9330b0 (slot 84): this->vf83(1, value)
-DIFF_TEST(cGZWin_SetFlag1, 0x9330b0)
+DIFF_TEST(cGZWin_SetVisible, 0x9330b0)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x9330b0);
     Fakes fakes(ctx);
@@ -648,14 +648,14 @@ DIFF_TEST(cGZWin_SetFlag1, 0x9330b0)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        reinterpret_cast<cGZWin *>(b.obj)->SetFlag1(value);
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetVisible(value);
         std::vector<Event> lb = gLog;
-        CheckRun(ctx, "SetFlag1", a, b, 0, 0, la, lb);
+        CheckRun(ctx, "SetVisible", a, b, 0, 0, la, lb);
     }
 }
 
 // 0x9317cc (slot 85): this->vf83(1, 0)
-DIFF_TEST(cGZWin_ClearFlag1, 0x9317cc)
+DIFF_TEST(cGZWin_Hide, 0x9317cc)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *)>(0x9317cc);
     Fakes fakes(ctx);
@@ -671,15 +671,15 @@ DIFF_TEST(cGZWin_ClearFlag1, 0x9317cc)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        reinterpret_cast<cGZWin *>(b.obj)->ClearFlag1();
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::Hide();
         std::vector<Event> lb = gLog;
-        CheckRun(ctx, "ClearFlag1", a, b, 0, 0, la, lb);
+        CheckRun(ctx, "Hide", a, b, 0, 0, la, lb);
     }
 }
 
 // 0x932be5 (slot 98, ret 8): +0x90 = value; if the low byte of notify is set, slot 97. Notify's high bits are
 // random, so a notify of 0x100 must not call.
-DIFF_TEST(cGZWin_SetF90Notify, 0x932be5)
+DIFF_TEST(cGZWin_SetCursor, 0x932be5)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0x932be5);
     Fakes fakes(ctx);
@@ -697,14 +697,15 @@ DIFF_TEST(cGZWin_SetF90Notify, 0x932be5)
         std::vector<Event> la = gLog;
         gLog.clear();
         gWindow = b.obj;
-        reinterpret_cast<cGZWin *>(b.obj)->SetF90Notify(value, notify);
+        // Through the slot ABI, so the high bits of notify reach our body as the game passes them.
+        reinterpret_cast<void(__thiscall *)(void *, uint32_t, uint32_t)>(reinterpret_cast<void *>(&cGZWinAdapters::SetCursor))(b.obj, value, notify);
         std::vector<Event> lb = gLog;
-        CheckRun(ctx, "SetF90Notify", a, b, 0, 0, la, lb);
+        CheckRun(ctx, "SetCursor", a, b, 0, 0, la, lb);
     }
 }
 
 // 0x5c8be0 (slot 140): +0xf4 = value
-DIFF_TEST(cGZWin_SetF4, 0x5c8be0)
+DIFF_TEST(cGZWin_SetBackgroundColorRaw, 0x5c8be0)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x5c8be0);
     Fakes fakes(ctx);
@@ -716,13 +717,13 @@ DIFF_TEST(cGZWin_SetF4, 0x5c8be0)
         b = a;
         uint32_t value = Edge(rng, i);
         orig(a.obj, value);
-        reinterpret_cast<cGZWin *>(b.obj)->SetF4(value);
-        CheckRun(ctx, "SetF4", a, b, 0, 0, {}, {});
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetBackgroundColorRaw(value);
+        CheckRun(ctx, "SetBackgroundColorRaw", a, b, 0, 0, {}, {});
     }
 }
 
 // 0x932c79 (slot 118): +0xf4 = value; returns al = 1
-DIFF_TEST(cGZWin_SetF4Ok, 0x932c79)
+DIFF_TEST(cGZWin_SetBackgroundColorValue, 0x932c79)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(0x932c79);
     Fakes fakes(ctx);
@@ -734,13 +735,13 @@ DIFF_TEST(cGZWin_SetF4Ok, 0x932c79)
         b = a;
         uint32_t value = Edge(rng, i);
         uint8_t ra = orig(a.obj, value);
-        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->SetF4Ok(value) ? 1 : 0;
-        CheckRun(ctx, "SetF4Ok", a, b, ra, rb, {}, {});
+        uint8_t rb = reinterpret_cast<cGZWin *>(b.obj)->cGZWin::SetBackgroundColorValue(value) ? 1 : 0;
+        CheckRun(ctx, "SetBackgroundColorValue", a, b, ra, rb, {}, {});
     }
 }
 
 // 0x9316ef (slot 117, ret 0xc): bytes of +0xf6, +0xf5, +0xf4 to the three pointers (in the output area)
-DIFF_TEST(cGZWin_GetF4Bytes, 0x9316ef)
+DIFF_TEST(cGZWin_GetBackgroundRGB, 0x9316ef)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, void *, void *, void *)>(0x9316ef);
     Fakes fakes(ctx);
@@ -752,18 +753,18 @@ DIFF_TEST(cGZWin_GetF4Bytes, 0x9316ef)
         Set32(a, 0xf4, Edge(rng, i));
         b = a;
         orig(a.obj, OutArea(a), OutArea(a) + 4, OutArea(a) + 8);
-        reinterpret_cast<cGZWin *>(b.obj)->GetF4Bytes(OutArea(b), OutArea(b) + 4, OutArea(b) + 8);
-        CheckRun(ctx, "GetF4Bytes", a, b, 0, 0, {}, {});
+        reinterpret_cast<cGZWin *>(b.obj)->cGZWin::GetBackgroundRGB(OutArea(b), OutArea(b) + 4, OutArea(b) + 8);
+        CheckRun(ctx, "GetBackgroundRGB", a, b, 0, 0, {}, {});
     }
 }
 
 // 0x932c18 (slot 120, ret 0xc): +0xf4 = top << 16 | middle << 8 | bottom from the low bytes of the three stack
 // arguments. The arguments are passed as full dwords with random high bits.
-DIFF_TEST(cGZWin_SetF4Bytes, 0x932c18)
+DIFF_TEST(cGZWin_SetBackgroundColor, 0x932c18)
 {
     using Fn = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(0x932c18);
-    auto ours = reinterpret_cast<Fn>(MemberAddress(&cGZWin::SetF4Bytes));
+    auto ours = reinterpret_cast<Fn>(reinterpret_cast<void *>(&cGZWinAdapters::SetBackgroundColor));
     Fakes fakes(ctx);
     std::mt19937 rng(9024);
     for (int i = 0; i < 300; ++i) {
@@ -775,6 +776,6 @@ DIFF_TEST(cGZWin_SetF4Bytes, 0x932c18)
                  bottom = static_cast<uint32_t>(rng());
         orig(a.obj, top, middle, bottom);
         ours(b.obj, top, middle, bottom);
-        CheckRun(ctx, "SetF4Bytes", a, b, 0, 0, {}, {});
+        CheckRun(ctx, "SetBackgroundColor", a, b, 0, 0, {}, {});
     }
 }

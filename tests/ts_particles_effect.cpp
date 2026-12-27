@@ -133,14 +133,14 @@ void Step(int mode, EffectsWorld &w, Effect *t, cITSComponentEffect *follower, s
         break;
     case 16: {
         const Vector3 point = {Wild(r), Wild(r), Wild(r)};
-        auto *box = reinterpret_cast<cTSParticleBox *>(t->mBound);
+        auto *box = &t->mBound;
         if (mode) box->Extend(&point);
         else Helper<void(__thiscall *)(void *, const Vector3 *)>(0xbb5bd0, box, &point);
         break;
     }
     case 17: {
         Vector3 out = {1.0f, 2.0f, 3.0f};
-        auto *box = reinterpret_cast<cTSParticleBox *>(t->mBound);
+        auto *box = &t->mBound;
         if (mode) out = box->Center();
         else Helper<void(__thiscall *)(void *, Vector3 *)>(0xbb9350, box, &out);
         b.insert(b.end(), {Bits(out.x), Bits(out.y), Bits(out.z)});
@@ -368,7 +368,7 @@ bool __fastcall ColliderPlace(FakeNode *n, void *, const cTSParticleCollider *d,
                               const EffectsTransform *world, char *state)
 {
     // 0xbb6830 calls slot 4 (thiscall, ret 0x10) with the collider's description, the effect's two transforms and its scratch.
-    Ev({evCollider | 4, n->id, uint32_t(state - gScratch), Bits(d->m50), Bits(local->translation.x), Bits(local->scale),
+    Ev({evCollider | 4, n->id, uint32_t(state - gScratch), Bits(d->mKillChance), Bits(local->translation.x), Bits(local->scale),
         Bits(world->translation.y), Bits(world->scale), uint32_t(local->flags) | uint32_t(world->flags) << 8});
     for (uint32_t i = 0; i < (n->id & 7); ++i) state[i] = char(Bits(local->translation.x) >> i);
     return true;
@@ -377,7 +377,7 @@ bool __fastcall ColliderHit(FakeNode *n, void *, const cTSParticleCollider *d, c
                             Vector3 *position, Vector3 *normal)
 {
     Ev({evCollider | 5, n->id, uint32_t(state - gScratch), Bits(distance), Bits(vector->x), Bits(vector->y), Bits(vector->z),
-        Bits(position->x), Bits(position->y), Bits(position->z), Bits(d->m50)});
+        Bits(position->x), Bits(position->y), Bits(position->z), Bits(d->mKillChance)});
     const bool hit = gHit() % 4 != 0;
     if (hit) *normal = {Tame(gHit) / 1024.0f, Tame(gHit) / 1024.0f, Tame(gHit) / 1024.0f};
     return hit;
@@ -466,12 +466,12 @@ bool Describe(cTSParticlesDescription &d, uint32_t seed, std::mt19937 &rx)
     d.mGlobalWind = rx() % 3 == 0 ? 0.0f : Tame(rx);
     // Velocities and forces with zero components (the longest component is not the first), some of them the same.
     const auto zeroed = [&] { return rx() % 2 ? Tame(rx) : 0.0f; };
-    d.m38 = {zeroed(), zeroed(), zeroed()};
-    d.m44 = rx() % 4 == 0 ? d.m38 : fxdesc::Vector3{zeroed(), zeroed(), zeroed()};
+    d.mDirectionMin = {zeroed(), zeroed(), zeroed()};
+    d.mDirectionMax = rx() % 4 == 0 ? d.mDirectionMin : fxdesc::Vector3{zeroed(), zeroed(), zeroed()};
     if (rx() % 3 == 0) d.mForce = {zeroed(), zeroed(), zeroed()};
     bool tiny = false;
     if (rx() % 5 == 0 && !(high & 6)) { // nothing changes the velocity: it is the speed along x, exactly the stretch's limit
-        d.m38 = d.m44 = {0.0f, 0.0f, 0.0f};
+        d.mDirectionMin = d.mDirectionMax = {0.0f, 0.0f, 0.0f};
         d.mEmitVolume = {1e-6f, 1e-6f};
         d.mForce = {0.0f, 0.0f, 0.0f};
         d.mGlobalWind = 0.0f;
@@ -480,7 +480,7 @@ bool Describe(cTSParticlesDescription &d, uint32_t seed, std::mt19937 &rx)
         tiny = true;
     } else if (rx() % 4 == 0 && !(high & 6)) { // a velocity along one axis only (y or z): the longest component is not the first
         const float v = Tame(rx);
-        d.m38 = d.m44 = rx() % 2 ? fxdesc::Vector3{0.0f, v, 0.0f} : fxdesc::Vector3{0.0f, 0.0f, v};
+        d.mDirectionMin = d.mDirectionMax = rx() % 2 ? fxdesc::Vector3{0.0f, v, 0.0f} : fxdesc::Vector3{0.0f, 0.0f, v};
         d.mEmitVolume = {1.0f, 1.0f};
         d.mForce = {0.0f, 0.0f, 0.0f};
         d.mGlobalWind = 0.0f;
@@ -541,7 +541,7 @@ void Tweak(Effect &o, std::mt19937 &rx, bool tiny)
     if (rx() % 3 == 0) o.mLocal.scale = rx() % 2 ? 2.0f : Positive(rx);
     if (rx() % 10 == 0) o.MarkFollowerSet();
     o.mFramesDrawn = uint16_t(rx() % 3);
-    o.mWord142 = uint16_t(rx() % 3);
+    o.mLastCountedFrame = uint16_t(rx() % 3);
 }
 
 float Step(std::mt19937 &rx)
@@ -629,8 +629,9 @@ DIFF_TEST(Particles_Effect_Frame, 0xbb6830)
                 // A shape on a third of the seeds: the shape-only branches (add and erase a child, the children's update) run for
                 // real on both sides, on tests/ts_child_nodes.h's children.
                 gSettings.mRateFactor = rx() % 2 ? 1.0f : Positive(rx) / 2.0f;
+                gSettings.mRenderLayer = int32_t((seed / 3) % 4) - 1;
                 const fxdesc::Vector3 s3 = {Tame(rx), Tame(rx), Tame(rx)};
-                std::memcpy(gSettings.mBefore, &s3, sizeof(s3));
+                gSettings.mGlobalWind = {s3.x, s3.y, s3.z};
                 fr::gHit.seed(seed + 5);
             }
             gDescriptions[0] = first.get();

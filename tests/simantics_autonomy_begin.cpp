@@ -91,7 +91,7 @@ void BuildBegin(WorldP &w, uint32_t seed)
     Use(w.vtPerson, 31, 0);
     Use(w.vtPerson, 56, 0);
     Use(w.vtPerson, 59, 1);
-    for (int slot : {30, 31, 38, 56}) RetValue(&self->mPersonVTable, slot, NoiseAl(r, chance(slot == 30 ? 25 : 70)), w);
+    for (int slot : {30, 31, 38, 56}) RetValue(self->mPersonFace, slot, NoiseAl(r, chance(slot == 30 ? 25 : 70)), w);
     Use(Fk(w, kActorObject).vt, 15, 1);
     Use(Fk(w, kActorObject).vt, 36, 0);
     RetValue(&Fk(w, kActorObject), 15, chance(80) ? 0u : Edge16(r), w);
@@ -114,7 +114,7 @@ void BuildBegin(WorldP &w, uint32_t seed)
     self->mChosenInput = 77;
     self->mChosen = reinterpret_cast<ActionRecord *>(static_cast<uintptr_t>(r() | 1));
     self->mLifeStageAtSearch = 999;
-    self->mSearchFlag18 = r();
+    self->mUnidentified18 = r();
     Fresh(self->mCandidates);
     Fresh(self->mCandidateScores);
     Fresh(self->mChoices);
@@ -154,7 +154,7 @@ void BuildBegin(WorldP &w, uint32_t seed)
         a.mStackObjectId = static_cast<uint16_t>(r() % 6);
         a.mEntryIndex = static_cast<uint16_t>(r() % 6);
         a.mExpiryTick = (r() % 4 == 0) ? tick : tick + static_cast<int32_t>(r() % 21) - 10;
-        a.mName.mText = (r() % 2) ? "x" : "a longer remembered action name";
+        a.mName.Text() = (r() % 2) ? "x" : "a longer remembered action name";
         recent.push_back(a);
     }
 
@@ -202,7 +202,7 @@ void FinishBegin(WorldP &w, BeginCoverage *cover, uint32_t result)
     d.push_back(self->mHasChoice);
     d.push_back(static_cast<uint32_t>(self->mChosenInput));
     d.push_back(static_cast<uint32_t>(self->mLifeStageAtSearch));
-    d.push_back(self->mSearchFlag18);
+    d.push_back(self->mUnidentified18);
     d.push_back(self->mCheckTreeRuns);
     d.push_back(self->mAcceptedCount);
     for (uint32_t word : self->mSnapshotA.mData) d.push_back(word);
@@ -238,7 +238,7 @@ DIFF_TEST(Autonomy_BeginSearch, 0x515940)
     const SavedGlobals saved(ctx);
     GameAllocatorFixture allocator;
     // The file class is ours (rz/RZFileStreams.h): the stand-in covers the image's constructor and ours.
-    shape::StandIn fileClass(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &FileClassStandIn);
+    shape::StandIn fileClass(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &FileClassStandIn);
     auto original = ctx.Original<uint32_t(__thiscall *)(void *)>(0x515940);
     BeginCoverage cover;
     RunSeeds(
@@ -272,8 +272,6 @@ DIFF_TEST(Autonomy_BeginSearch, 0x515940)
             return result;
         },
         [&](WorldP &, const Trial &) {});
-    gBeforeRun = nullptr;
-    saved.Restore(ctx);
     if (!cover.started || !cover.refused || !cover.logged)
         ctx.Fail("coverage: started %u refused %u log opened %u", cover.started, cover.refused, cover.logged);
 }

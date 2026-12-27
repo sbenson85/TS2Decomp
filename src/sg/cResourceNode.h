@@ -11,7 +11,7 @@
 //   +0x08 the persist face (vtable 0xe6d7a4, 7 slots), +0x0c the composition Impl (0x1c bytes)
 //   +0x28 the cSGResource part (vtable 0xe6d7c4, 13 slots; vbptr +0x44, name +0x48, segment +0x4c, flags +0x50 / +0x51)
 //   +0x54 mSource      the resource node this one instances (counted), or null
-//   +0x58 mWord        slots 63 / 64 (read, written and cloned along; meaning unknown)
+//   +0x58 mSkinKind        slots 63 / 64 (read, written and cloned along)
 //   +0x5c the vtordisp, +0x60 the virtual base cISGResource (vtable 0xe6d7fc, 25 slots)
 //
 // MSVC gives that layout from the declaration (static_asserts in the .cpp). Each override below is the one final
@@ -75,15 +75,15 @@ public:
     uint32_t Accept(cICompositionTreeTraversal *traversal) override;
     uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override;
     // 43 / 44 / 51 (shared 0xa37380 / 0xa37360 / 0xa37260): the Impl's iterator builders (ours).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
 
     // ---- cIResourceNode ----
     cISGResource *GetResourceConst() override; // 61 (0xa4ff90): the virtual base
     cISGResource *GetResource() override;      // 62 (0xa4ff90)
-    void Slot63(uint32_t value) override;      // 63 (shared 0x1fc130): the word
-    uint32_t Slot64() override;                // 64 (shared 0x1dff70)
+    void UnidentifiedSlot63(uint32_t value) override;      // 63 (shared 0x1fc130): sets mSkinKind
+    uint32_t UnidentifiedSlot64() override;                // 64 (shared 0x1dff70): gets it
 
     // ---- cIGZPersistSerializableReferent (+8, and the virtual base's 3-6) ----
     // 0xa50690 (ret 4): the record; a flag: set, the cSGResource part (0xa3c540) and the composition part (0xa38180),
@@ -96,7 +96,7 @@ public:
     // resource (writer slot 27, null without a source); the word.
     void Write(ifaces::cIGZPersistWriter *writer) override;
     // 0xa508f0: with a source the composition node's (the parent's referent), else the cSGResource part's (0xa3c750).
-    uint32_t GetOwnerInfo() override;
+    void *GetOwnerInfo() override;
 
     // ---- cIGZPersistResource (+0x28) ----
     uint32_t GetRefCount() override; // 0xa50410 -> 0x3a56a0: the node's count
@@ -106,12 +106,14 @@ public:
     const void *GetRecord18() override;            // 18 (0xa50600): "_cres"
     const void *GetRecord19() override;            // 19 (0xa505f0): "5cr"
 
-    // 0xa504b0 (ret 0xc): the Impl's CloneInto (CloneCompositionInto) into the clone's Impl; the clone's source set
+    // 0xa504b0 (ret 0xc): the Impl's CloneInto into the clone's Impl; the clone's source set
     // to this node's source, or to this node when it has none; the word copied.
     void CopyContentTo(cResourceNode *clone, uint32_t mode, cINodeCloneContext *context);
 
     cIResourceNode *mSource = nullptr; // +0x54 counted
-    uint32_t mWord = 0;                // +0x58
+    // The kind of skin the resource is (body, top, bottom, hair, face...: cas/BodyPartIds.h's kSkinWord values, 0xc an
+    // object's), which AddSkinExtension's callers give the node's skin extension. Slots 63 / 64 set and get it.
+    uint32_t mSkinKind = 0;                // +0x58
 };
 
 } // namespace nGZSceneGraph

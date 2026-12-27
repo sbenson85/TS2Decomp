@@ -196,13 +196,16 @@ inline void PushEffect(Blob &b, const EffectEntry &e)
         // Every field; the padding at +0x5a (never copied by the original's assignments) is left out.
         b.push_back(uint32_t(c.mType));
         // +0x21 is left out: a copy construction leaves it as the fresh element's memory had it.
-        b.insert(b.end(), {c.mWord1c, uint32_t(c.mFlags20.mByte) | uint32_t(c.mFlags20.mCounter) << 16});
-        b.insert(b.end(), std::begin(c.mWords24), std::end(c.mWords24));
-        b.insert(b.end(), std::begin(c.mWords50), std::end(c.mWords50));
-        b.push_back(uint32_t(c.mByte58) | uint32_t(c.mByte59) << 8);
-        b.insert(b.end(), std::begin(c.mWords5c), std::end(c.mWords5c));
-        b.push_back(uint32_t(c.mHalf7c) | uint32_t(c.mHalf7e) << 16);
-        b.push_back(c.mWord80);
+        b.push_back(c.mComponentFlags);
+        uint32_t placement[14];
+        std::memcpy(placement, &c.mPlacement, sizeof(placement));
+        placement[0] &= 0xffff00ff;
+        b.insert(b.end(), std::begin(placement), std::end(placement));
+        b.push_back(uint32_t(c.mMinDetail) | uint32_t(c.mMaxDetail) << 8);
+        for (float value : c.mBlend) b.push_back(std::bit_cast<uint32_t>(value));
+        b.insert(b.end(), {c.mDebugValue, c.mDebugMask});
+        b.push_back(uint32_t(c.mChoiceGroup) | uint32_t(c.mChoiceWeight) << 16);
+        b.push_back(std::bit_cast<uint32_t>(c.mWeight));
         b.push_back(uint32_t(c.mIndex));
     }
 }
@@ -242,7 +245,7 @@ inline void PushCollection(Blob &b, const cTSEffectsCollection *c)
         b.push_back(t.mMessage);
         PushString(b, t.mEffect);
     }
-    b.push_back(*reinterpret_cast<const uint8_t *>(&c->mFlag58));
+    b.push_back(*reinterpret_cast<const uint8_t *>(&c->mMergeByName));
     PushString(b, c->mScratch);
 }
 
@@ -455,7 +458,7 @@ inline void *const kFakeComVT[8] = {
     reinterpret_cast<void *>(&ComOther<2>), reinterpret_cast<void *>(&ComGetClassObject),
     reinterpret_cast<void *>(&ComOther<4>), reinterpret_cast<void *>(&ComOther<5>),
     reinterpret_cast<void *>(&ComOther<6>), reinterpret_cast<void *>(&ComOther<7>)};
-inline EffectsWorld::EffectsWorld() : framework(0x1ae18d, &GetDirectorFrameworkObject, &StandFramework)
+inline EffectsWorld::EffectsWorld() : framework(0x1ae18d, &GZCOM, &StandFramework)
 {
     gWorld = this;
     com.vt = kFakeComVT;

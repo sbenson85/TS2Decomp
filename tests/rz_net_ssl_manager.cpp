@@ -1,15 +1,13 @@
 // Differential tests for cRZNetSSLManager (src/rz/cRZNetSSLManager.*, lane PW): the original object (the game's
 // constructor 0xc644aa, its own vtables) against ours (cRZNetSSLManagerAdapters::Construct, our vtables).
 //
-// Isolation (docs/lane/test.md): OpenSSL 0.9.7d is library code in the image that both sides call at the same RVAs, so a
-// CodePatch over each entry stands in for both sides at once (SSL_library_init, RAND_seed, CRYPTO_num_locks /
-// add_lock / the five callback setters, the three SSL methods, SSL_CTX_new / free / load_verify_locations /
-// set_default_verify_paths / set_verify / set_tmp_dh_callback / set_verify_depth / ctrl / set_cipher_list,
-// SSL_SESSION_free), as does one over the SSL socket's constructor 0xc6524c (a fake socket that logs AddRef and its
-// manager). The CRT's _time64 (the image's 0x82fbf6 and ours) and cRZFile::PathExists (0x1c1242 and ours) are stood
-// in on both sides; the mutex, thread and process-id imports are impfx fakes. The fakes log through drawfx, and each
-// side's log is compared (contexts and sessions are test blocks logged by offset; the lock callbacks each side hands
-// OpenSSL are logged as which callback they are, the original's and ours alike).
+// Isolation (docs/lane/test.md): stand-ins over OpenSSL, the image's copy and the one we link (SSL_library_init, RAND_seed,
+// CRYPTO_num_locks / add_lock / the five callback setters, the three SSL methods, SSL_CTX_new / free / load_verify_locations /
+// set_default_verify_paths / set_verify / set_tmp_dh_callback / set_verify_depth / ctrl / set_cipher_list, SSL_SESSION_free), over the
+// CRT's _time64 (the image's 0x82fbf6 and ours) and over cRZFile::PathExists (0x1c1242 and ours); the mutex, thread and process-id
+// imports are impfx fakes. The fakes log through drawfx, and each side's log is compared (contexts and sessions are test blocks logged by
+// offset; the callbacks each side hands OpenSSL are logged as which callback they are, the original's and ours alike). The callbacks
+// themselves and the manager over the real OpenSSL: tests/rz_openssl097d_library.cpp.
 //
 // Sequences: random steps on every slot of every face (Init / Shutdown on both the interface and the service face),
 // the fakes' answers scripted per step; after each step a snapshot of the object (the service fields, the flags, the
@@ -33,7 +31,12 @@
 
 #include "rz/cRZFile.h"
 #include "rz/cRZNetSSLManager.h"
+#include "rz/cRZNetStreamSSLSocket.h"
 
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+
+#include <malloc.h>
 #include <windows.h>
 
 #include <cstdint>
@@ -174,12 +177,12 @@ int __cdecl StandDefaultPaths(void *ctx)
 void __cdecl StandSetVerify(void *ctx, int mode, void *cb)
 {
     difftest::NotCounted nc;
-    Note("set_verify", {NormWord(ctx), uint32_t(mode), cb == GameAddress<void>(0xc64f6f) ? 1u : P(cb)});
+    Note("set_verify", {NormWord(ctx), uint32_t(mode), cb == GameAddress<void>(0xc64f6f) || cb == &netssl::VerifyCertificate ? 1u : P(cb)});
 }
 void __cdecl StandSetDh(void *ctx, void *cb)
 {
     difftest::NotCounted nc;
-    Note("set_tmp_dh_callback", {NormWord(ctx), cb == GameAddress<void>(0xc64ee9) ? 1u : P(cb)});
+    Note("set_tmp_dh_callback", {NormWord(ctx), cb == GameAddress<void>(0xc64ee9) || cb == &netssl::ServerParameters::Get ? 1u : P(cb)});
 }
 void __cdecl StandVerifyDepth(void *ctx, int depth)
 {
@@ -217,53 +220,30 @@ bool __cdecl StandPathExists(const cIGZString &path)
     return gWorld.exists;
 }
 
-// The SSL socket: a block with a vtable whose slot 1 (AddRef) and slot 13 (the manager) log.
-uint32_t __fastcall SocketAddRef(void *self, void *)
-{
-    difftest::NotCounted nc;
-    Note("socket.AddRef", 0);
-    return 1;
-}
-void __fastcall SocketSetManager(void *self, void *, void *manager)
-{
-    difftest::NotCounted nc;
-    Note("socket.SetManager", manager == gWorld.object ? 1u : NormWord(manager));
-}
-void *gSocketVTable[14] = {nullptr, reinterpret_cast<void *>(&SocketAddRef), nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void *>(&SocketSetManager)};
-void *__fastcall StandSocketCtor(void *self, void *)
-{
-    difftest::NotCounted nc;
-    Note("socket.ctor", 0);
-    *static_cast<void ***>(self) = gSocketVTable;
-    return self;
-}
-
 // Every stand-in for one test.
 struct StandIns {
-    shape::CodePatch libInit{0xfa570, reinterpret_cast<void *>(&StandLibraryInit)};
-    shape::CodePatch randSeed{0xf2ee0, reinterpret_cast<void *>(&StandRandSeed)};
-    shape::CodePatch numLocks{0xf2010, reinterpret_cast<void *>(&StandNumLocks)};
-    shape::CodePatch addLock{0xf22a0, reinterpret_cast<void *>(&StandAddLock)};
-    shape::CodePatch setId{0xf21c0, reinterpret_cast<void *>(&StandSetCallback<0>)};
-    shape::CodePatch setLocking{0xf21b0, reinterpret_cast<void *>(&StandSetCallback<1>)};
-    shape::CodePatch setCreate{0xf2180, reinterpret_cast<void *>(&StandSetCallback<2>)};
-    shape::CodePatch setDynLock{0xf2190, reinterpret_cast<void *>(&StandSetCallback<3>)};
-    shape::CodePatch setDestroy{0xf21a0, reinterpret_cast<void *>(&StandSetCallback<4>)};
-    shape::CodePatch client{0xfa4f0, reinterpret_cast<void *>(&StandMethod<0x3e700001>)};
-    shape::CodePatch server{0xf9ca0, reinterpret_cast<void *>(&StandMethod<0x3e700002>)};
-    shape::CodePatch any{0xf9480, reinterpret_cast<void *>(&StandMethod<0x3e700003>)};
-    shape::CodePatch ctxNew{0xf8500, reinterpret_cast<void *>(&StandCtxNew)};
-    shape::CodePatch ctxFree{0xf7840, reinterpret_cast<void *>(&StandCtxFree)};
-    shape::CodePatch loadVerify{0xf7fb0, reinterpret_cast<void *>(&StandLoadVerify)};
-    shape::CodePatch defaultPaths{0xf7fa0, reinterpret_cast<void *>(&StandDefaultPaths)};
-    shape::CodePatch setVerify{0xf7930, reinterpret_cast<void *>(&StandSetVerify)};
-    shape::CodePatch setDh{0xf7ff0, reinterpret_cast<void *>(&StandSetDh)};
-    shape::CodePatch depth{0xf7950, reinterpret_cast<void *>(&StandVerifyDepth)};
-    shape::CodePatch ctrl{0xf73e0, reinterpret_cast<void *>(&StandCtrl)};
-    shape::CodePatch cipher{0xf7650, reinterpret_cast<void *>(&StandCipherList)};
-    shape::CodePatch sessionFree{0xf8940, reinterpret_cast<void *>(&StandSessionFree)};
-    shape::CodePatch socket{0xc6524c, reinterpret_cast<void *>(&StandSocketCtor)};
+    shape::StandIn libInit{0xfa570, &SSL_library_init, &StandLibraryInit};
+    shape::StandIn randSeed{0xf2ee0, &RAND_seed, &StandRandSeed};
+    shape::StandIn numLocks{0xf2010, &CRYPTO_num_locks, &StandNumLocks};
+    shape::StandIn addLock{0xf22a0, &CRYPTO_add_lock, &StandAddLock};
+    shape::StandIn setId{0xf21c0, &CRYPTO_set_id_callback, &StandSetCallback<0>};
+    shape::StandIn setLocking{0xf21b0, &CRYPTO_set_locking_callback, &StandSetCallback<1>};
+    shape::StandIn setCreate{0xf2180, &CRYPTO_set_dynlock_create_callback, &StandSetCallback<2>};
+    shape::StandIn setDynLock{0xf2190, &CRYPTO_set_dynlock_lock_callback, &StandSetCallback<3>};
+    shape::StandIn setDestroy{0xf21a0, &CRYPTO_set_dynlock_destroy_callback, &StandSetCallback<4>};
+    shape::StandIn client{0xfa4f0, &SSLv23_client_method, &StandMethod<0x3e700001>};
+    shape::StandIn server{0xf9ca0, &SSLv23_server_method, &StandMethod<0x3e700002>};
+    shape::StandIn any{0xf9480, &SSLv23_method, &StandMethod<0x3e700003>};
+    shape::StandIn ctxNew{0xf8500, &SSL_CTX_new, &StandCtxNew};
+    shape::StandIn ctxFree{0xf7840, &SSL_CTX_free, &StandCtxFree};
+    shape::StandIn loadVerify{0xf7fb0, &SSL_CTX_load_verify_locations, &StandLoadVerify};
+    shape::StandIn defaultPaths{0xf7fa0, &SSL_CTX_set_default_verify_paths, &StandDefaultPaths};
+    shape::StandIn setVerify{0xf7930, &SSL_CTX_set_verify, &StandSetVerify};
+    shape::StandIn setDh{0xf7ff0, &SSL_CTX_set_tmp_dh_callback, &StandSetDh};
+    shape::StandIn depth{0xf7950, &SSL_CTX_set_verify_depth, &StandVerifyDepth};
+    shape::StandIn ctrl{0xf73e0, &SSL_CTX_ctrl, &StandCtrl};
+    shape::StandIn cipher{0xf7650, &SSL_CTX_set_cipher_list, &StandCipherList};
+    shape::StandIn sessionFree{0xf8940, &SSL_SESSION_free, &StandSessionFree};
     shape::StandIn time{0x82fbf6, &::_time64, &StandTime64};
     shape::StandIn exists{0x1c1242, &cRZFile::PathExists, &StandPathExists};
 };
@@ -401,9 +381,13 @@ void Apply(void *m, const Step &st)
         break;
     }
     case kCreateSocket: {
-        void *socket = reinterpret_cast<void *>(uintptr_t(Call(m, 0, 7, 0, nullptr)));
-        Note("CreateSocket", socket ? 1u : 0u);
-        ::operator delete(socket);
+        // A real socket on both sides (its own tests: rz_net_stream_ssl_socket.cpp): counted once, holding the manager. It is deleted
+        // without the Close of its last Release, which needs an SSL in the original.
+        auto *socket = reinterpret_cast<cRZNetStreamSSLSocket *>(uintptr_t(Call(m, 0, 7, 0, nullptr)));
+        Note("CreateSocket", {uint32_t(_msize(socket)), socket->mRefCount, socket->mManager.Get() == m ? 1u : 0u, socket->mUseSSL});
+        Note("manager refs", *reinterpret_cast<const uint32_t *>(static_cast<uint8_t *>(m) + 0xc));
+        const uint32_t a[1] = {1};
+        Call(socket, 8, 62, 1, a);
         break;
     }
     case kGetMode: Note("GetMode", Call(m, 0, 8, 0, nullptr)); break;

@@ -12,7 +12,7 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGraphicSystemDX.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 namespace nGZGraphic4 {
 
@@ -38,11 +38,11 @@ struct FixedState {
     uint32_t line;
 };
 constexpr FixedState kFixedStates[] = {
-    {D3DRS_DITHERENABLE, 0, 0x4cc},                {D3DRS_VERTEXBLEND, 0, 0x4cd},
-    {D3DRS_POINTSIZE, 0x3f800000u, 0x4ce},         {D3DRS_POINTSCALEENABLE, 0, 0x4cf},
-    {D3DRS_POINTSCALE_A, 0x3f800000u, 0x4d0},      {D3DRS_POINTSCALE_B, 0, 0x4d1},
-    {D3DRS_POINTSCALE_C, 0, 0x4d2},                {D3DRS_INDEXEDVERTEXBLENDENABLE, 0, 0x4d3},
-    {D3DRS_TWEENFACTOR, 0, 0x4d4},                 {D3DRS_ANTIALIASEDLINEENABLE, 0, 0x4d5},
+    {D3DRS_DITHERENABLE, 0, 1228},                {D3DRS_VERTEXBLEND, 0, 1229},
+    {D3DRS_POINTSIZE, 0x3f800000u, 1230},         {D3DRS_POINTSCALEENABLE, 0, 1231},
+    {D3DRS_POINTSCALE_A, 0x3f800000u, 1232},      {D3DRS_POINTSCALE_B, 0, 1233},
+    {D3DRS_POINTSCALE_C, 0, 1234},                {D3DRS_INDEXEDVERTEXBLENDENABLE, 0, 1235},
+    {D3DRS_TWEENFACTOR, 0, 1236},                 {D3DRS_ANTIALIASEDLINEENABLE, 0, 1237},
 };
 static_assert(D3DRS_DITHERENABLE == 0x1a && D3DRS_VERTEXBLEND == 0x97 && D3DRS_POINTSIZE == 0x9a, "d3d9 values");
 static_assert(D3DRS_POINTSCALEENABLE == 0x9d && D3DRS_POINTSCALE_A == 0x9e && D3DRS_POINTSCALE_C == 0xa0, "d3d9 values");
@@ -68,9 +68,9 @@ void cDeviceStateDX::SetUpDevice(IDirect3DDevice9 *device)
 
     // The behaviour flags are read even when the call fails (the original's local, uninitialised then).
     D3DDEVICE_CREATION_PARAMETERS parameters;
-    Report(mD3D->GetCreationParameters(&parameters), 0x42f);
+    Report(mD3D->GetCreationParameters(&parameters), 1071);
     const uint32_t software = (parameters.BehaviorFlags & (D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING)) != 0;
-    Report(mD3D->SetSoftwareVertexProcessing(software), 0x434);
+    Report(mD3D->SetSoftwareVertexProcessing(software), 1076);
 
     if (!mDefaultsBuilt) {
         const StateName *names = RenderStateNames();
@@ -98,19 +98,19 @@ void cDeviceStateDX::SetUpDevice(IDirect3DDevice9 *device)
     // The device's surfaces. The original reads the present parameters and the description even when the calls fail
     // (and would fault on a null back buffer: the device always has one).
     IDirect3DSwapChain9 *swapChain = nullptr;
-    Report(mD3D->GetSwapChain(0, &swapChain), 0x48e);
+    Report(mD3D->GetSwapChain(0, &swapChain), 1166);
     D3DPRESENT_PARAMETERS present;
-    Report(swapChain->GetPresentParameters(&present), 0x491);
+    Report(swapChain->GetPresentParameters(&present), 1169);
     mDefaults.renderStates[0x2d] = present.EnableAutoDepthStencil; // depth test on when the device has a depth buffer
     IDirect3DSurface9 *backBuffer = nullptr;
-    Report(mD3D->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer), 0x495);
+    Report(mD3D->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer), 1173);
     mDefaults.targets[0] = backBuffer;
     D3DSURFACE_DESC desc;
-    Report(backBuffer->GetDesc(&desc), 0x49c);
+    Report(backBuffer->GetDesc(&desc), 1180);
     mDefaults.targetWidth = desc.Width;
     mDefaults.targetHeight = desc.Height;
     IDirect3DSurface9 *depth = nullptr;
-    Report(mD3D->GetDepthStencilSurface(&depth), 0x4a1);
+    Report(mD3D->GetDepthStencilSurface(&depth), 1185);
     mDefaults.depth = depth;
 
     // What the device has now: nothing pending, the back buffer, the whole target.
@@ -127,63 +127,63 @@ void cDeviceStateDX::SetUpDevice(IDirect3DDevice9 *device)
     // The whole default state.
     const uint16_t *renderMap = RenderStateMap();
     for (uint32_t i = 0; i < 0x59; ++i)
-        Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(renderMap[i]), mDefaults.renderStates[i]), 0x4c9);
+        Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(renderMap[i]), mDefaults.renderStates[i]), 1225);
     for (const FixedState &fixed : kFixedStates) Report(mD3D->SetRenderState(fixed.state, fixed.value), fixed.line);
-    Report(mD3D->SetRenderState(D3DRS_CLIPPING, mDefaults.clipping), 0x4d6);
-    Report(mD3D->SetRenderState(D3DRS_AMBIENT, mDefaults.ambient), 0x4d7);
+    Report(mD3D->SetRenderState(D3DRS_CLIPPING, mDefaults.clipping), 1238);
+    Report(mD3D->SetRenderState(D3DRS_AMBIENT, mDefaults.ambient), 1239);
     const uint8_t *stageMap = StageStateMap();
     for (uint32_t stage = 0; stage < 8; ++stage)
         for (uint32_t k = 0; k < 0x12; ++k)
             Report(mD3D->SetTextureStageState(stage, static_cast<D3DTEXTURESTAGESTATETYPE>(stageMap[k]),
                                               mDefaults.stageStates[stage][k]),
-                   0x4de);
+                   1246);
     const uint8_t *samplerMap = SamplerStateMap();
     for (uint32_t sampler = 0; sampler < 16; ++sampler)
         for (uint32_t k = 0; k < 0xd; ++k)
             Report(mD3D->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(samplerMap[k]),
                                          mDefaults.samplerStates[sampler][k]),
-                   0x4e7);
-    for (uint32_t i = 0; i < 16; ++i) Report(mD3D->SetTexture(i, mDefaults.textures[i]), 0x4ed);
-    for (uint32_t i = 0; i < 5; ++i) Report(mD3D->SetTexture(D3DDMAPSAMPLER + i, nullptr), 0x4f0 + i);
-    Report(mD3D->SetNPatchMode(0.0f), 0x4f6);
-    Report(mD3D->SetVertexShader(mDefaults.vertexShader), 0x4f8);
-    Report(mD3D->SetPixelShader(mDefaults.pixelShader), 0x4f9);
-    Report(mD3D->SetMaterial(&mDefaults.material), 0x4fa);
-    Report(mD3D->SetVertexDeclaration(mDefaults.declaration), 0x4fc);
+                   1255);
+    for (uint32_t i = 0; i < 16; ++i) Report(mD3D->SetTexture(i, mDefaults.textures[i]), 1261);
+    for (uint32_t i = 0; i < 5; ++i) Report(mD3D->SetTexture(D3DDMAPSAMPLER + i, nullptr), 1264 + i);
+    Report(mD3D->SetNPatchMode(0.0f), 1270);
+    Report(mD3D->SetVertexShader(mDefaults.vertexShader), 1272);
+    Report(mD3D->SetPixelShader(mDefaults.pixelShader), 1273);
+    Report(mD3D->SetMaterial(&mDefaults.material), 1274);
+    Report(mD3D->SetVertexDeclaration(mDefaults.declaration), 1276);
     const int32_t streams = static_cast<int32_t>(limits->GetLimit(kLimitStreams + software));
     for (int32_t i = 0; i < streams; ++i) {
         const StreamSource &stream = mDefaults.streams[i];
-        Report(mD3D->SetStreamSource(i, stream.buffer, stream.offset, stream.stride), 0x503);
-        if (limits->GetLimit(kLimitStreamFrequency) >= 3) Report(mD3D->SetStreamSourceFreq(i, 1), 0x50c);
+        Report(mD3D->SetStreamSource(i, stream.buffer, stream.offset, stream.stride), 1283);
+        if (limits->GetLimit(kLimitStreamFrequency) >= 3) Report(mD3D->SetStreamSourceFreq(i, 1), 1292);
     }
-    Report(mD3D->SetIndices(mDefaults.indices), 0x510);
+    Report(mD3D->SetIndices(mDefaults.indices), 1296);
     for (uint32_t i = 0; i < 8; ++i)
         Report(mD3D->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + i), &mDefaults.textureTransforms[i]),
-               0x514);
+               1300);
     const D3DMATRIX identity = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
     D3DMATRIX sent;
     CopyMatrixTransposed(&sent, &identity);
-    Report(mD3D->SetTransform(D3DTS_VIEW, &sent), 0x519);
-    Report(mD3D->SetTransform(D3DTS_PROJECTION, &sent), 0x51a);
-    Report(mD3D->SetTransform(D3DTS_WORLD, &sent), 0x51b);
+    Report(mD3D->SetTransform(D3DTS_VIEW, &sent), 1305);
+    Report(mD3D->SetTransform(D3DTS_PROJECTION, &sent), 1306);
+    Report(mD3D->SetTransform(D3DTS_WORLD, &sent), 1307);
     const uint32_t lights = limits->GetLimit(kLimitLights + software);
     for (uint32_t i = 0; i < lights; ++i) {
-        Report(mD3D->SetLight(i, &mDefaults.lights[i]), 0x520);
-        Report(mD3D->LightEnable(i, FALSE), 0x521);
+        Report(mD3D->SetLight(i, &mDefaults.lights[i]), 1312);
+        Report(mD3D->LightEnable(i, FALSE), 1313);
     }
     Reset(kFlushAll);
     Flush(kFlushAll);
 
     if (limits->HasProcessingCap(kCapPalettes)) {
         RZAutoRef graphics{nullptr};
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &graphics.mObject);
         // ORIGINAL-BUG: the graphic service is used without a check; it always exists while a device does.
         const auto *palette = static_cast<const PALETTEENTRY *>(As<ifaces::cIGraphicSystemDX>(graphics.mObject)->GetPalette());
         const HRESULT hr = mD3D->SetPaletteEntries(0, palette);
         graphics.ReleaseObject();
-        Report(hr, 0x530);
-        Report(mD3D->SetCurrentTexturePalette(0), 0x531);
+        Report(hr, 1328);
+        Report(mD3D->SetCurrentTexturePalette(0), 1329);
     }
     ReleaseHeld(depth);
     ReleaseHeld(backBuffer);

@@ -256,7 +256,7 @@ DIFF_TEST(AppServices_TSGlobals_Construct, kCtor)
         auto *g = reinterpret_cast<cTSGlobals *>(b);
         if (g->mServiceId != cTSGlobals::kServiceId || g->mPriority != cTSGlobals::kPriority || g->mTickPriority != cTSGlobals::kPriority)
             ctx.Fail("fill %02x: service id or priorities", fill);
-        if (g->mField20.mObject || g->mGlobalInventory.mObject || g->mField94.mObject || g->mFlag90) ctx.Fail("fill %02x: fields not cleared", fill);
+        if (g->mSimulator.mObject || g->mGlobalInventory.mObject || g->mWeatherInfo.mObject || g->mTextDebugging) ctx.Fail("fill %02x: fields not cleared", fill);
         ::operator delete(a);
         ::operator delete(b);
     }
@@ -504,14 +504,19 @@ void __fastcall StandSetTestingCheats(void *self, void *, uint32_t value)
 
 } // namespace
 
-// Slots 31 and 56 through each side's own vtable, the bodies stood in on both sides: ours must reach the AppServices2 body
-// once, with this = the object and the argument unchanged.
+// Slots 31 and 56 through each side's own vtable, the bodies stood in on both sides: each must be reached once, with
+// this = the object and the argument unchanged.
 DIFF_TEST(AppServices_TSGlobals_TestingCheatsSlots, kTestingCheats)
 {
     InitPool();
     Maps maps;
-    shape::StandIn getter(kTestingCheats, &as2::TestingCheatsEnabled, &StandTestingCheats);
-    shape::StandIn setter(kSetTestingCheats, &as2::SetTestingCheatsEnabled, &StandSetTestingCheats);
+    // Our slots 31 and 56 are the bodies themselves (cTSGlobals's members, defined in AppServices2.size.cpp).
+    std::mt19937 probeRng(1);
+    Pair probe = MakePair(ctx, probeRng, 2, 0);
+    void *const *ours = *reinterpret_cast<void *const *const *>(probe.b);
+    shape::StandIn getter(kTestingCheats, shape::VirtualMemberCode(&cTSGlobals::TestingCheatsEnabled, ours), &StandTestingCheats);
+    shape::StandIn setter(kSetTestingCheats, shape::VirtualMemberCode(&cTSGlobals::SetTestingCheatsEnabled, ours), &StandSetTestingCheats);
+    Free(probe);
     std::mt19937 rng(0xc2c9f6);
     for (int run = 0; run < 64; ++run) {
         Pair p = MakePair(ctx, rng, 2, run);

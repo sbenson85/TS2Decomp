@@ -2,6 +2,8 @@
 #include "rz/Singleton_20ddfb.h"
 #include "simantics/TokenExpanderInline.h"
 
+#include <windows.h>
+
 using namespace ifaces;
 
 // The stages of the string-token expansion that name families, sims, neighborhoods and lots (see TokenExpander.h).
@@ -11,14 +13,14 @@ namespace tokens {
 namespace {
 
 // ORIGINAL-BUG: $TokenNameLocal can never finish. After asking the object for its 0x5a69d3d5 interface it reads the dword
-// at address 0 (the compiler dereferenced a pointer that was never loaded) and the access violation ends the program.
-// Reproduced as the same read (after the lookup-list call that precedes it).
+// at address 0 (the compiler dereferenced a pointer that was never loaded) and the access violation ends the program
+// (0x535130). Reproduced as the same fault, raised rather than read (a null read is undefined in C++): an access
+// violation reading address 0, after the lookup-list call that precedes it.
 [[noreturn]] void ReadAddressZero()
 {
-    static volatile uint32_t *const nothing = nullptr;
-    const uint32_t ignored = *nothing;
-    (void)ignored;
-    std::terminate();
+    const ULONG_PTR readOfAddressZero[2] = {0, 0}; // the access (0: a read) and the address
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 2, readOfAddressZero);
+    std::terminate(); // not reached: a non-continuable exception does not return
 }
 
 } // namespace
@@ -29,7 +31,9 @@ namespace {
 // of one of its tokens; the token's definition gives the name or the description. The sibling markers differ in whom
 // they ask (the person's token set, or the family's) and in which of the token set's two accessors they use. The
 // family markers use the accessors the other way round than the person ones (Counted with the slot the person's
-// Singular uses): probably a swap in the original, reproduced.
+// Singular uses).
+// ORIGINAL-BUG: the family markers' Counted and Singular accessors look swapped against the person ones, so a family's
+// counted name reads the singular token and the other way round (0x535130).
 void StringTokenExpander::ExpandTokenName(const char *marker, bool personal, bool viaCountedSlot)
 {
     ExpandTokenText(marker, personal, viaCountedSlot, false);
@@ -55,7 +59,7 @@ void StringTokenExpander::ExpandTokenText(const char *marker, bool personal, boo
         void **cell = static_cast<void **>(viaCountedSlot ? tokenSet->GetCountedToken(&scratchCell, index) : tokenSet->GetSingularToken(&scratchCell, index));
         HeldReference token;
         token.AddRefAndHold(static_cast<RZAutoRef *>(*cell)->mObject);
-        // ORIGINAL-BUG: a token set that holds no token there (a null token) crashes the next call.
+        // ORIGINAL-BUG: a token set that holds no token there (a null token) crashes the next call (0x535130).
         void *record = mDefinitions->FindRecord(As<TokenInstance>(token.Get())->GetDefinitionId());
         if (!record) return;
         ScopedText text;
@@ -141,7 +145,7 @@ void StringTokenExpander::ExpandNeighborhoodLocal()
 void StringTokenExpander::ExpandPrimaryNeighborhood()
 {
     ForEachMarker("$PrimaryNeighborhood", false, [&](const Occurrence &at) {
-        TokenCurrentHood *current = As<TokenService23>(GetCachedSlot23())->GetCurrentNeighborhood();
+        TokenCurrentHood *current = As<TokenService23>(GetGameStateController())->GetCurrentNeighborhood();
         if (!current) return;
         const uint32_t key = current->GetKeyHolder()->GetKey();
         TokenNeighborhood *neighborhood = mNeighborhoods->FindNeighborhoodByKey(key);
@@ -257,8 +261,9 @@ void StringTokenExpander::ExpandFullName()
 }
 
 // "$TokenNameLocal:n": broken in the original (see ReadAddressZero). It asks this object for the 0x5a69d3d5 interface
-// and, if it got one, throws error 0x1c (the test is the wrong way round); if it got none it asks the context for its
-// lookup list and reads address 0.
+// and, if it got one, throws error 0x1c; if it got none it asks the context for its lookup list and reads address 0.
+// ORIGINAL-BUG: the interface test is the wrong way round, so an object that has the interface throws the bad-interface
+// error and one that lacks it goes on to the null read (0x535130).
 void StringTokenExpander::ExpandTokenNameLocal()
 {
     ForEachMarker("$TokenNameLocal", true, [&](const Occurrence &at) {

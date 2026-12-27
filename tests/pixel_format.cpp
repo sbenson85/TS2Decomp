@@ -15,6 +15,7 @@
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "gz/PixelFormat.h"
+#include "hook/tables/PixelFormatAdapters.h"
 #include "pixel_format_vtables.h"
 
 #include <windows.h>
@@ -25,6 +26,7 @@
 #include <vector>
 
 using namespace nGZGraphic4;
+using pftest::FormatClass;
 
 namespace {
 
@@ -121,7 +123,7 @@ void CtorCase(difftest::Context &ctx, const CtorSpec &spec, OrigFn orig, std::mt
     std::vector<uint8_t> image = RandomImage(rng, spec.size);
     Raw a(image), b(image);
     void *ra = orig(a.p, id, args...);
-    Obj *rb = reinterpret_cast<Obj *>(b.p)->Construct(id, args...);
+    Obj *rb = pftest::ConstructAt<Obj>(b.p, id, args...);
     ++ctx.cases;
     if (ra != a.p || static_cast<void *>(rb) != b.p) ctx.Fail("%s: returned object differs", spec.name);
     if (!SameObject(ctx, spec.cls, false, a.p, b.p, spec.size)) {
@@ -223,7 +225,7 @@ DIFF_TEST(PixelFormat_Construct_DepthStencil, 0x15cc10)
         uint32_t id = FormatId(rng);
         auto orig = ctx.Original<Fn>(0x15cc10);
         void *ra = orig(a.p, id, total, depth, stencil, flagWord);
-        void *rb = reinterpret_cast<cPixelFormatDepthStencil *>(b.p)->Construct(id, total, depth, stencil, flag);
+        void *rb = pftest::ConstructAt<cPixelFormatDepthStencil>(b.p, id, total, depth, stencil, flag);
         ++ctx.cases;
         if (ra != a.p || rb != b.p || !SameObject(ctx, spec.cls, false, a.p, b.p, spec.size)) {
             auto &na = *reinterpret_cast<const std::string *>(a.p + 8);
@@ -262,7 +264,7 @@ DIFF_TEST(PixelFormat_Construct_YUV, 0x15d230)
         for (int k = 0; k < 4; ++k) w[k] = c[k] | (i % 3 == 0 ? (static_cast<uint32_t>(rng()) & 0xffffff00u) : 0u);
         auto orig = ctx.Original<Fn>(0x15d230);
         void *ra = orig(a.p, id, w[0], w[1], w[2], w[3]);
-        void *rb = reinterpret_cast<cPixelFormatYUV *>(b.p)->Construct(id, w[0], w[1], w[2], w[3]);
+        void *rb = pftest::ConstructAt<cPixelFormatYUV>(b.p, id, w[0], w[1], w[2], w[3]);
         ++ctx.cases;
         if (ra != a.p || rb != b.p || !SameObject(ctx, spec.cls, false, a.p, b.p, spec.size)) {
             auto &na = *reinterpret_cast<const std::string *>(a.p + 8);
@@ -290,52 +292,52 @@ struct Accessor {
 template <typename T> T *As(uint8_t *p) { return reinterpret_cast<T *>(p); }
 
 const Accessor kAccessors[] = {
-    {"ReturnOne", 0x15e510, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormat>(s)->ReturnOne(); }},
-    {"GetFormatId", 0x147a30, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormat>(s)->GetFormatId(); }},
-    {"GetClassId (base)", 0x15fd30, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormat>(s)->GetClassId(); }},
-    {"GetClassId (ABGRFloat)", 0x15fd40, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetClassId(); }},
-    {"GetClassId (ARGB)", 0x15fd50, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetClassId(); }},
-    {"GetClassId (AlphaLuminance)", 0x15fd60, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatAlphaLuminance>(s)->GetClassId(); }},
-    {"GetClassId (DXT)", 0x15fd70, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetClassId(); }},
-    {"GetClassId (DepthStencil)", 0x15fd80, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDepthStencil>(s)->GetClassId(); }},
-    {"GetClassId (Unknown)", 0x15fd90, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatUnknown>(s)->GetClassId(); }},
-    {"GetClassId (YUV)", 0x15fda0, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatYUV>(s)->GetClassId(); }},
-    {"base GetRowBytes", 0x147140, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormat>(s)->GetRowBytes(a); }},
-    {"Unknown GetRowBytes", 0x12e40, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatUnknown>(s)->GetRowBytes(a); }},
-    {"Unknown ReturnZero", 0x6c6b0, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatUnknown>(s)->ReturnZero(); }},
-    {"ARGB GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetBitsPerPixel(); }},
-    {"AlphaLuminance GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatAlphaLuminance>(s)->GetBitsPerPixel(); }},
-    {"DXT GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetBitsPerPixel(); }},
-    {"DepthStencil GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDepthStencil>(s)->GetBitsPerPixel(); }},
-    {"YUV GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatYUV>(s)->GetBitsPerPixel(); }},
-    {"ABGRFloat GetAlphaBits", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetAlphaBits(); }},
-    {"ARGB GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetAlphaBits(); }},
-    {"AlphaLuminance GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatAlphaLuminance>(s)->GetAlphaBits(); }},
-    {"DXT GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetAlphaBits(); }},
-    {"DepthStencil GetDepthBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDepthStencil>(s)->GetDepthBits(); }},
-    {"YUV GetFourCC", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatYUV>(s)->GetFourCC(); }},
-    {"ABGRFloat GetBlueBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetBlueBits(); }},
-    {"ABGRFloat GetGreenBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetGreenBits(); }},
-    {"ARGB GetRedBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetRedBits(); }},
-    {"AlphaLuminance GetLuminanceBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatAlphaLuminance>(s)->GetLuminanceBits(); }},
-    {"DXT GetVersion", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetVersion(); }},
-    {"DepthStencil GetStencilBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDepthStencil>(s)->GetStencilBits(); }},
-    {"ABGRFloat GetRedBits", 0x147770, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetRedBits(); }},
-    {"ARGB GetGreenBits", 0x147770, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetGreenBits(); }},
-    {"ARGB GetBlueBits", 0x1457d0, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetBlueBits(); }},
-    {"DepthStencil IsFloatDepth", 0x15e850, false, 0xff, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->IsFloatDepth(); }},
-    {"ABGRFloat GetBitsPerPixel", 0x15e540, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetBitsPerPixel(); }},
-    {"ABGRFloat GetChannelBitsOr", 0x15f900, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatABGRFloat>(s)->GetChannelBitsOr(); }},
-    {"ARGB GetUnusedBits", 0x15fdb0, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatARGB>(s)->GetUnusedBits(); }},
-    {"DXT GetBlockBytes", 0x15e560, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetBlockBytes(); }},
-    {"YUV GetBlockWidth", 0x15e570, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatYUV>(s)->GetBlockWidth(); }},
-    {"DXT GetBlockSize", 0x155a00, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetBlockSize(); }},
-    {"DXT GetColorBits", 0x1559c0, false, ~0u, [](uint8_t *s, uint32_t) { return As<cPixelFormatDXT>(s)->GetColorBits(); }},
-    {"ARGB GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatARGB>(s)->GetRowBytes(a); }},
-    {"AlphaLuminance GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatAlphaLuminance>(s)->GetRowBytes(a); }},
-    {"DepthStencil GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatDepthStencil>(s)->GetRowBytes(a); }},
-    {"DXT GetRowBytes", 0x15e660, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatDXT>(s)->GetRowBytes(a); }},
-    {"YUV GetRowBytes", 0x15e680, true, ~0u, [](uint8_t *s, uint32_t a) { return As<cPixelFormatYUV>(s)->GetRowBytes(a); }},
+    {"AddRef", 0x15e510, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormat>(s)->cPixelFormat::AddRef(); }},
+    {"GetFormatId", 0x147a30, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormat>(s)->cPixelFormat::GetFormatId(); }},
+    {"GetClassId (base)", 0x15fd30, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormat>(s)->cPixelFormat::GetClassId(); }},
+    {"GetClassId (ABGRFloat)", 0x15fd40, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetClassId(); }},
+    {"GetClassId (ARGB)", 0x15fd50, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetClassId(); }},
+    {"GetClassId (AlphaLuminance)", 0x15fd60, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatAlphaLuminance>(s)->cPixelFormatAlphaLuminance::GetClassId(); }},
+    {"GetClassId (DXT)", 0x15fd70, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetClassId(); }},
+    {"GetClassId (DepthStencil)", 0x15fd80, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::GetClassId(); }},
+    {"GetClassId (Unknown)", 0x15fd90, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatUnknown>(s)->cPixelFormatUnknown::GetClassId(); }},
+    {"GetClassId (YUV)", 0x15fda0, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatYUV>(s)->cPixelFormatYUV::GetClassId(); }},
+    {"base GetRowBytes", 0x147140, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormat>(s)->cPixelFormat::GetRowBytes(a); }},
+    {"Unknown GetRowBytes", 0x12e40, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatUnknown>(s)->cPixelFormatUnknown::GetRowBytes(a); }},
+    {"Unknown GetBitsPerPixel", 0x6c6b0, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatUnknown>(s)->cPixelFormatUnknown::GetBitsPerPixel(); }},
+    {"ARGB GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetBitsPerPixel(); }},
+    {"AlphaLuminance GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatAlphaLuminance>(s)->cPixelFormatAlphaLuminance::GetBitsPerPixel(); }},
+    {"DXT GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetBitsPerPixel(); }},
+    {"DepthStencil GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::GetBitsPerPixel(); }},
+    {"YUV GetBitsPerPixel", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatYUV>(s)->cPixelFormatYUV::GetBitsPerPixel(); }},
+    {"ABGRFloat GetAlphaBits", 0x15e550, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetAlphaBits(); }},
+    {"ARGB GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetAlphaBits(); }},
+    {"AlphaLuminance GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatAlphaLuminance>(s)->cPixelFormatAlphaLuminance::GetAlphaBits(); }},
+    {"DXT GetAlphaBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetAlphaBits(); }},
+    {"DepthStencil GetDepthBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::GetDepthBits(); }},
+    {"YUV GetFourCC", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatYUV>(s)->cPixelFormatYUV::GetFourCC(); }},
+    {"ABGRFloat GetBlueBits", 0x15e970, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetBlueBits(); }},
+    {"ABGRFloat GetGreenBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetGreenBits(); }},
+    {"ARGB GetRedBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetRedBits(); }},
+    {"AlphaLuminance GetLuminanceBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatAlphaLuminance>(s)->cPixelFormatAlphaLuminance::GetLuminanceBits(); }},
+    {"DXT GetVersion", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetVersion(); }},
+    {"DepthStencil GetStencilBits", 0x15f390, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::GetStencilBits(); }},
+    {"ABGRFloat GetRedBits", 0x147770, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetRedBits(); }},
+    {"ARGB GetGreenBits", 0x147770, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetGreenBits(); }},
+    {"ARGB GetBlueBits", 0x1457d0, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetBlueBits(); }},
+    {"DepthStencil IsFloatDepth", 0x15e850, false, 0xff, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::IsFloatDepth(); }},
+    {"ABGRFloat GetBitsPerPixel", 0x15e540, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetBitsPerPixel(); }},
+    {"ABGRFloat GetChannelBitsOr", 0x15f900, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatABGRFloat>(s)->cPixelFormatABGRFloat::GetChannelBitsOr(); }},
+    {"ARGB GetUnusedBits", 0x15fdb0, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetUnusedBits(); }},
+    {"DXT GetBlockBytes", 0x15e560, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetBlockBytes(); }},
+    {"YUV GetBlockWidth", 0x15e570, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatYUV>(s)->cPixelFormatYUV::GetBlockWidth(); }},
+    {"DXT GetBlockWidth", 0x155a00, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetBlockWidth(); }},
+    {"DXT GetRedBits", 0x1559c0, false, ~0u, [](uint8_t *s, uint32_t) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetRedBits(); }},
+    {"ARGB GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatARGB>(s)->cPixelFormatARGB::GetRowBytes(a); }},
+    {"AlphaLuminance GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatAlphaLuminance>(s)->cPixelFormatAlphaLuminance::GetRowBytes(a); }},
+    {"DepthStencil GetRowBytes", 0x15e640, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatDepthStencil>(s)->cPixelFormatDepthStencil::GetRowBytes(a); }},
+    {"DXT GetRowBytes", 0x15e660, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatDXT>(s)->cPixelFormatDXT::GetRowBytes(a); }},
+    {"YUV GetRowBytes", 0x15e680, true, ~0u, [](uint8_t *s, uint32_t a) -> uint32_t { return As<cPixelFormatYUV>(s)->cPixelFormatYUV::GetRowBytes(a); }},
 };
 
 DIFF_TEST(PixelFormat_Accessors, 0x15e550)
@@ -377,7 +379,7 @@ DIFF_TEST(PixelFormat_GetName, 0x15e820)
         new (a.p + 8) std::string(text);
         new (b.p + 8) std::string(text);
         const char *ra = ctx.Original<const char *(__thiscall *)(void *)>(0x15e820)(a.p);
-        const char *rb = As<cPixelFormat>(b.p)->GetName();
+        const char *rb = As<cPixelFormat>(b.p)->cPixelFormat::GetName();
         ++ctx.cases;
         auto &sa = *reinterpret_cast<std::string *>(a.p + 8);
         auto &sb = *reinterpret_cast<std::string *>(b.p + 8);
@@ -449,15 +451,17 @@ struct QiSpec {
     bool (*ours)(uint8_t *self, uint32_t riid, void **ppv);
 };
 
-#define QI_LAMBDA(Type) [](uint8_t *s, uint32_t r, void **p) { return As<Type>(s)->QueryInterface(r, p); }
-#define QI_TEMPLATE(iid) [](uint8_t *s, uint32_t r, void **p) { return As<cPixelFormat>(s)->QueryInterfaceT<iid>(r, p); }
+// Qualified: the fake vtable is installed, so an unqualified call would dispatch into it. The cPixelFormatBaseT<> rows
+// call the template's own QueryInterface (the one the DepthStencil, Unknown and YUV classes inherit as well).
+#define QI_LAMBDA(Type) [](uint8_t *s, uint32_t r, void **p) { return As<Type>(s)->Type::QueryInterface(r, p); }
+#define QI_TEMPLATE(Type) [](uint8_t *s, uint32_t r, void **p) { return As<pftest::Base##Type>(s)->pftest::Base##Type::QueryInterface(r, p); }
 
 const QiSpec kQis[] = {
     {"cPixelFormat", 0x15f980, 0x20, kIidPixelFormat, false, QI_LAMBDA(cPixelFormat)},
-    {"BaseT<ABGRFloat>", 0x15f9b0, 0x20, kIidABGRFloat, false, QI_TEMPLATE(kIidABGRFloat)},
-    {"BaseT<ARGB>", 0x15f9e0, 0x20, kIidARGB, false, QI_TEMPLATE(kIidARGB)},
-    {"BaseT<AlphaLuminance>", 0x15fa10, 0x20, kIidAlphaLuminance, false, QI_TEMPLATE(kIidAlphaLuminance)},
-    {"BaseT<DXT>", 0x15fa40, 0x20, kIidDXT, false, QI_TEMPLATE(kIidDXT)},
+    {"BaseT<ABGRFloat>", 0x15f9b0, 0x20, kIidABGRFloat, false, QI_TEMPLATE(ABGRFloat)},
+    {"BaseT<ARGB>", 0x15f9e0, 0x20, kIidARGB, false, QI_TEMPLATE(ARGB)},
+    {"BaseT<AlphaLuminance>", 0x15fa10, 0x20, kIidAlphaLuminance, false, QI_TEMPLATE(AlphaLuminance)},
+    {"BaseT<DXT>", 0x15fa40, 0x20, kIidDXT, false, QI_TEMPLATE(DXT)},
     {"cPixelFormatDepthStencil (BaseT)", 0x15fa70, 0x30, kIidDepthStencil, false, QI_LAMBDA(cPixelFormatDepthStencil)},
     {"cPixelFormatUnknown (BaseT)", 0x15faa0, 0x20, kIidUnknownFormat, false, QI_LAMBDA(cPixelFormatUnknown)},
     {"cPixelFormatYUV (BaseT)", 0x15fad0, 0x28, kIidYUV, false, QI_LAMBDA(cPixelFormatYUV)},
@@ -527,7 +531,7 @@ struct LessSpec {
     bool (*ours)(uint8_t *self, const void *other, bool strict);
 };
 
-#define LESS_LAMBDA(Type) [](uint8_t *s, const void *o, bool st) { return As<Type>(s)->Less(static_cast<const cPixelFormat *>(o), st); }
+#define LESS_LAMBDA(Type) [](uint8_t *s, const void *o, bool st) { return As<Type>(s)->Type::Less(static_cast<const cIPixelFormat *>(o), st); }
 
 DIFF_TEST(PixelFormat_Less, 0x15eba0)
 {
@@ -632,7 +636,7 @@ DIFF_TEST(PixelFormat_ABGRFloat_GetRowBytes, 0x15e620)
         std::vector<uint32_t> logA = gLog;
         gScript.object[0] = b.p;
         gLog.clear();
-        uint32_t rb = As<cPixelFormatABGRFloat>(b.p)->GetRowBytes(width);
+        uint32_t rb = As<cPixelFormatABGRFloat>(b.p)->cPixelFormatABGRFloat::GetRowBytes(width);
         ++ctx.cases;
         if (ra != rb || logA != gLog) ctx.Fail("ABGRFloat::GetRowBytes(%u): original %u ours %u", width, ra, rb);
         ::operator delete(a.p);
@@ -662,7 +666,7 @@ DIFF_TEST(PixelFormat_ARGB_PackColor, 0x15e6a0)
         for (auto &c : bgra) c = rng() % 3 == 0 ? Pick(rng, {0, 1, 127, 128, 254, 255}) : static_cast<uint8_t>(rng());
         Raw a(image), b(image);
         uint32_t ra = ctx.Original<U32Fn1>(0x15e6a0)(a.p, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bgra)));
-        uint32_t rb = As<cPixelFormatARGB>(b.p)->PackColor(bgra);
+        uint32_t rb = As<cPixelFormatARGB>(b.p)->cPixelFormatARGB::PackColor(bgra);
         ++ctx.cases;
         if (ra != rb) ctx.Fail("PackColor(bits %u/%u/%u/%u, bgra %02x%02x%02x%02x): original %08x ours %08x", f[0], f[1], f[2], f[3], bgra[0], bgra[1], bgra[2], bgra[3], ra, rb);
         ::operator delete(a.p);
@@ -691,7 +695,7 @@ DIFF_TEST(PixelFormat_ARGB_UnpackColor, 0x15e790)
         std::memset(outB, 0xcd, sizeof(outB));
         Raw a(image), b(image);
         uint8_t *ra = ctx.Original<UnpackFn>(0x15e790)(a.p, outA, pixel);
-        uint8_t *rb = As<cPixelFormatARGB>(b.p)->UnpackColor(outB, pixel);
+        uint8_t *rb = As<cPixelFormatARGB>(b.p)->cPixelFormatARGB::UnpackColor(outB, pixel);
         ++ctx.cases;
         if (ra != outA || rb != outB) ctx.Fail("UnpackColor: return value is not the output pointer");
         if (std::memcmp(outA, outB, sizeof(outA)) != 0) {
@@ -714,8 +718,11 @@ struct DtorSpec {
     void *(*ours)(uint8_t *self, uint32_t flags);
 };
 
-#define DTOR_LAMBDA(Type) [](uint8_t *s, uint32_t f) { return As<Type>(s)->DeletingDestructor(f); }
-#define DTOR_BASET(cls) [](uint8_t *s, uint32_t f) { return As<cPixelFormat>(s)->DeletingDestructorT<FormatClass::cls, 0x20>(f); }
+// The adapters the hook table points at: they run the class's own destructor (qualified, the object may carry the game's
+// vtable) and free sizeof(C) when bit 0 is set. For the cPixelFormatBaseT<> rows that is the template's destructor over the
+// first 0x20 bytes.
+#define DTOR_LAMBDA(Type) [](uint8_t *s, uint32_t f) -> void * { return PixelFormatAdapters::DeletingDestructor<Type>(As<Type>(s), nullptr, f); }
+#define DTOR_BASET(cls) [](uint8_t *s, uint32_t f) -> void * { return PixelFormatAdapters::DeletingDestructor<pftest::Base##cls>(As<pftest::Base##cls>(s), nullptr, f); }
 
 DIFF_TEST(PixelFormat_DeletingDestructors, 0x15dcb0)
 {

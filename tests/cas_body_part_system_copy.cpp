@@ -3,7 +3,10 @@
 // case's seed and the number of calls recorded so far), so both sides get the same answers while they make the same
 // calls. See cas_body_part_system.h for the fixture.
 #include "cas_body_part_system.h"
+#include "cas/cTSSkinFilters.h"
+#include "code_patch.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cTSSimDNA.h"
 
 #include <string>
 
@@ -85,6 +88,10 @@ void __fastcall F_4fdd30(const uint32_t *guid, void *, ServiceString *out)
     static const char *const kTexts[] = {"", "abc", "0123456789abcdef-long-enough-for-the-heap"};
     *out = kTexts[Pick() % 3];
 }
+void __cdecl F_4fdd30_Ours(const uint32_t *guid, GZServiceString *out)
+{
+    F_4fdd30(guid, nullptr, reinterpret_cast<ServiceString *>(out));
+}
 
 template <int kSlot> void __fastcall SelfVoid(void *self, void *)
 {
@@ -152,6 +159,8 @@ DIFF_TEST(cTSCASBodyPartSystem_CopyFrom, 0xcf8700)
     const VTable vt = CopyVTableFakes(ctx);
     Env env(ctx);
     Redirect fake(ctx, 0x4fdd30, reinterpret_cast<const void *>(&F_4fdd30));
+    shape::CodePatch fakeOurs(reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText),
+                              reinterpret_cast<const void *>(&F_4fdd30_Ours));
     for (int i = 0; i < 3000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
@@ -211,7 +220,7 @@ void __fastcall CatalogSlot21(FakeCatalog *, void *, ServiceBlockVector *out, vo
     out->mLast = ids + n;
     out->mEnd = ids + n;
 }
-uint32_t __cdecl F_cf1c20(uint32_t id, uint32_t *category, uint32_t *value, uint32_t *layer)
+uint32_t __cdecl F_cf1c20(uint32_t id, uint32_t *category, uint32_t *value, uint16_t *layer)
 {
     gEvents.push_back({0xcf1c20, id, *category, *value, *layer});
     const uint32_t x = Pick();
@@ -237,9 +246,9 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyPartGuid, 0xcf5a80)
     gCatalogVt = {};
     gCatalogVt[21] = reinterpret_cast<const void *>(&CatalogSlot21);
     gCatalog.vtable = gCatalogVt.data();
-    Redirect f1(ctx, 0xb65750, reinterpret_cast<const void *>(&F_b65750));
-    Redirect f2(ctx, 0xb65550, reinterpret_cast<const void *>(&F_b65550));
-    Redirect f3(ctx, 0xcf1c20, reinterpret_cast<const void *>(&F_cf1c20));
+    shape::StandIn f1(0xb65750, &nTSCASCore::cTSCommonSkinFilterBase::SetSpecies, &F_b65750);
+    shape::StandIn f2(0xb65550, &nTSCASCore::cTSCommonSkinFilterBase::SetFamily, &F_b65550);
+    shape::StandIn f3(0xcf1c20, &nTSCASCore::GetOverlayPlacement, &F_cf1c20);
     void **const catalogCache = ctx.image.At<void *>(0x10faf74);
     void *const savedCatalog = *catalogCache;
     *catalogCache = &gCatalog;

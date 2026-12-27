@@ -15,7 +15,7 @@ namespace nGZSceneGraph {
 
 static_assert(sizeof(cResourceNode) == cResourceNode::kSize, "cResourceNode size");
 static_assert(offsetof(cResourceNode, mSource) == 0x54, "cResourceNode source");
-static_assert(offsetof(cResourceNode, mWord) == 0x58, "cResourceNode word");
+static_assert(offsetof(cResourceNode, mSkinKind) == 0x58, "cResourceNode word");
 
 cResourceNode::cResourceNode() { mImpl.SetFlag(3, true); }
 
@@ -63,7 +63,7 @@ void cResourceNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneCo
 
 void cResourceNode::CopyContentTo(cResourceNode *clone, uint32_t mode, cINodeCloneContext *context)
 {
-    CloneCompositionInto(&mImpl, nullptr, this, clone, &clone->mImpl, mode, context);
+    mImpl.CloneInto(this, clone, &clone->mImpl, mode, context);
 
     // The clone instances what this node instances, or this node itself (a counted temporary holds it meanwhile).
     cIResourceNode *const source = mSource ? mSource : static_cast<cIResourceNode *>(this);
@@ -74,7 +74,7 @@ void cResourceNode::CopyContentTo(cResourceNode *clone, uint32_t mode, cINodeClo
         if (old) old->Release();
     }
     source->Release();
-    clone->mWord = mWord;
+    clone->mSkinKind = mSkinKind;
 }
 
 bool cResourceNode::IsKindOf(uint32_t iid)
@@ -86,20 +86,20 @@ bool cResourceNode::IsKindOf(uint32_t iid)
 uint32_t cResourceNode::Accept(cICompositionTreeTraversal *traversal) { return traversal->VisitResource(this); }
 uint32_t cResourceNode::AcceptReadOnly(cICompositionTreeTraversal *traversal) { return traversal->VisitResource(this); }
 
-void *cResourceNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cResourceNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cResourceNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cResourceNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cResourceNode::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
 cISGResource *cResourceNode::GetResourceConst() { return static_cast<cISGResource *>(this); }
 cISGResource *cResourceNode::GetResource() { return static_cast<cISGResource *>(this); }
-void cResourceNode::Slot63(uint32_t value) { mWord = value; }
-uint32_t cResourceNode::Slot64() { return mWord; }
+void cResourceNode::UnidentifiedSlot63(uint32_t value) { mSkinKind = value; }
+uint32_t cResourceNode::UnidentifiedSlot64() { return mSkinKind; }
 
 void cResourceNode::Read(ifaces::cIGZPersistReader *reader)
 {
@@ -127,7 +127,7 @@ void cResourceNode::Read(ifaces::cIGZPersistReader *reader)
             if (copy) copy->Release();
         }
     }
-    mWord = reader->GetUint32();
+    mSkinKind = reader->GetUint32();
     if (info.mVersion < kVersion) {
         nTSSG::SGLocalString dropped; // an old field, read and not kept
         reader->GetGZStr(&dropped.value);
@@ -139,7 +139,7 @@ cPersistTypeInfo cResourceNode::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cResourceNode");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -157,10 +157,10 @@ void cResourceNode::Write(ifaces::cIGZPersistWriter *writer)
         mImpl.cObjectGraphNodeImpl::Write(this, writer);
     }
     writer->WriteFlaggedObject(mSource ? mSource->GetResource() : nullptr);
-    writer->SetUint32(mWord);
+    writer->SetUint32(mSkinKind);
 }
 
-uint32_t cResourceNode::GetOwnerInfo() { return mSource ? Node::GetOwnerInfo() : cSGResource::GetOwnerInfo(); }
+void *cResourceNode::GetOwnerInfo() { return mSource ? Node::GetOwnerInfo() : cSGResource::GetOwnerInfo(); }
 
 uint32_t cResourceNode::GetRefCount() { return this->Node::mRefCount & nGZEvent::behavior_mt::kCountMask; }
 

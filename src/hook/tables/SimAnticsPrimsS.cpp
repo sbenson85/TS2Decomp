@@ -1,4 +1,5 @@
 #include "hook/hooks.h"
+#include "simantics/ActionStringInteraction.h"
 #include "simantics/PrimS.h"
 
 namespace {
@@ -12,6 +13,8 @@ const HookSpec kHooks[] = {
     {"Prim_2A_CreateObject", 0x585a60, 32, 0x2f93721b, MemberAddress(&PrimSObject::Prim2A)},
     {"Prim_22_UIEffect", 0x5a7c60, 32, 0xd1c39d66, MemberAddress(&PrimSObject::Prim22)},
     {"Prim_32_MakeActionString", 0x59d740, 32, 0xa3920b9b, MemberAddress(&PrimSObject::Prim32)},
+    {"SetCheckedInteractionParameters", 0x4529d0, 32, 0x7ae4a0bf, reinterpret_cast<void *>(&SetCheckedInteractionParameters)},
+    {"AddActionStringInteraction", 0x4526a0, 32, 0x43ff72d0, reinterpret_cast<void *>(&AddActionStringInteraction)},
     {"ResolveEntityId", 0x5a9f00, 32, 0xefde13e0, reinterpret_cast<void *>(&ResolveEntityId)},
     {"SString_AssignText", 0x26be10, 32, 0x59c3951c, MemberAddress(&SString::AssignText)},
 };

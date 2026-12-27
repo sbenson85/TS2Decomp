@@ -22,7 +22,7 @@
 // Through them: CallUpdateTargets 0xb250f0 (Update), UpdateOne 0xb250e0 (its callback), FindSound 0xb2376d (QuerySound /
 // HasSound's callback) and TimerTick 0xb23923 (the timer's callback, called as the timer would).
 //
-// Every object the system reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's cell
+// Every object the system reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's cell
 // 0x10c9378) with the name service, the message server (cell 0x10f519c), the director's framework (class objects), the queue
 // (0xc66b0d stood in for), the callback timer (0x9ccf32 stood in for) and its thread, the events (the allocator 0xb2878d and
 // the constructors 0xb286d4 / 0xb28731 stood in for) with their data, a queued message, six items (handlers, update targets,
@@ -39,6 +39,7 @@
 
 #include "game/game.h"
 #include "gz/cGZMessageQueue.h"
+#include "gz/cGZSndEventStd.h"
 #include "gz/cGZSndSys.h"
 #include "rz/cRZCallbackTimer.h"
 #include "rz/cRZStopwatch.h"
@@ -223,6 +224,10 @@ uint32_t SoundQuery(Obj *self, uint32_t *a)
 }
 uint32_t TimerStart(Obj *, uint32_t *) { return gWorld.timerStarts ? 0x501 : 0x500; }
 uint32_t TimerThread(Obj *, uint32_t *) { return P(&F(kThread)); }
+// The timer's slot 3 (SetPeriod) returns a bool in al; true for an odd period, so both answers reach slot 52. Its
+// answer is a bool (cRZCallbackTimer::SetPeriod), so the fake gives 0 or 1 and slot 52's result is compared by its low
+// byte (case 30): a narrowing beyond the original, which passes the timer's whole eax through (db/status 0xb24b42).
+uint32_t TimerSetPeriod(Obj *, uint32_t *a) { return a[0] & 1; }
 uint32_t EventDataOf(Obj *, uint32_t *) { return P(&F(kData)); }
 
 // The timer's slot 9 (callback, argument): remembered so the test can tick as the timer would; the callback is logged as
@@ -277,11 +282,42 @@ void *__fastcall StandQueue(void *memory, void *)
     ::operator delete(memory);
     return &F(kQueue);
 }
+// The timer's constructor. The original uses its return value as the timer, so it gets F(kTimer); ours (`new`) keeps
+// the memory it allocated, so that becomes a proxy whose table forwards each slot the system calls to F(kTimer), and the
+// proxy's address is logged as the fake's (TimerWord). The proxy's slot 0 frees it, after the fake's slot 0 is logged.
+void *gTimerProxy = nullptr;
+template <unsigned S, class... A> uint32_t __fastcall TimerForward(void *, void *, A... a)
+{
+    return Slot<uint32_t>(&F(kTimer), S, a...);
+}
+uint32_t __fastcall TimerProxyDelete(void *self, void *, uint32_t flags)
+{
+    const uint32_t r = Slot<uint32_t>(&F(kTimer), 0, flags);
+    if (flags & 1) ::operator delete(self);
+    gTimerProxy = nullptr;
+    return r;
+}
+void *const gTimerProxyTable[13] = {
+    reinterpret_cast<void *>(&TimerProxyDelete), reinterpret_cast<void *>(&TimerForward<1, uint32_t>), nullptr,
+    reinterpret_cast<void *>(&TimerForward<3, uint32_t>), nullptr,
+    reinterpret_cast<void *>(&TimerForward<5, uint32_t, uint32_t>), nullptr, reinterpret_cast<void *>(&TimerForward<7>),
+    nullptr, reinterpret_cast<void *>(&TimerForward<9, uint32_t, uint32_t>), nullptr, nullptr,
+    reinterpret_cast<void *>(&TimerForward<12>)};
 void *__fastcall StandTimer(void *memory, void *)
 {
     Ev(0xe5000000);
+    if (gOurs) {
+        *static_cast<void *const **>(memory) = gTimerProxyTable;
+        gTimerProxy = memory;
+        return memory;
+    }
     ::operator delete(memory);
     return &F(kTimer);
+}
+uint32_t TimerWord(const uint8_t *m)
+{
+    const uint32_t timer = Word(m, 0x64);
+    return gOurs && gTimerProxy && timer == P(gTimerProxy) ? P(&F(kTimer)) : timer;
 }
 int32_t __cdecl StandCounter(uint64_t *out)
 {
@@ -311,7 +347,7 @@ void BuildFakes(uint32_t seed)
     F(kQueue).value[0] = rng() % 3;
     F(kTimer).Set(0, "d", 0x7000);
     F(kTimer).Set(1, "d", 0x7001);
-    F(kTimer).Set(3, "d", 0x7003);
+    F(kTimer).Set(3, "d", 0, &TimerSetPeriod);
     F(kTimer).Set(5, "d-", 0, &TimerStart);
     F(kTimer).Set(7, 0, 0x7007);
     F(kTimer).Set(9, 2);
@@ -415,7 +451,7 @@ void Dump(Blob &b, void *object, bool ours)
     DumpStopwatch(b, m + 0x48, !gFactory);
     b.push_back(Word(m, 0x60) != 0);
     if (const uint32_t uptime = Word(m, 0x60)) DumpStopwatch(b, reinterpret_cast<const uint8_t *>(uintptr_t(uptime)), false);
-    b.push_back(svcfx::Norm(Word(m, 0x64)));
+    b.push_back(svcfx::Norm(TimerWord(m)));
     b.push_back(Word(m, 0x70) & (gFactory ? 0xff : 0xffffffff));
     for (const Sys::RefList *list : {&sys.mFastTargets, &sys.mSlowTargets, &sys.mPendingFast, &sys.mPendingSlow,
                                      &sys.mPendingTargetRemovals, &sys.mRenderers, &sys.mHandlers, &sys.mPendingHandlers,
@@ -607,7 +643,8 @@ void RunOp(Blob &b, void *object, const Op &op)
         Slot<void>(object, 49, bool(a % 2));
         b.push_back(Slot<uint32_t>(object, 50) & 0xff);
         b.push_back(Slot<uint32_t>(object, 51));
-        if (Word(m, 0x64)) b.push_back(Slot<uint32_t>(object, 52, c)); // eax is left as it is without a timer
+        // Low byte only: the timer's SetPeriod answers a bool (see TimerSetPeriod); eax is undefined without a timer.
+        if (Word(m, 0x64)) b.push_back(Slot<uint32_t>(object, 52, c) & 0xff);
         break;
     case 31: { // QueryInterface on a face, AddRef / Release through others
         static const uint32_t kAsk[] = {1, 0x452294aa, cIGZSndSys::kIid, 0x406077d2, 0x5b30e7b3, 0x287fb697, 0x12345678};
@@ -719,11 +756,11 @@ DIFF_TEST(SndSys_Run, 0xb22fd5)
     svcfx::gFrameworkIndex = kDirector;
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::CodePatch eventMemory(0xb2878d, shape::CodeOf(&StandEventMemory));
-    shape::CodePatch event(0xb286d4, shape::CodeOf(&StandEvent));
-    shape::CodePatch emptyEvent(0xb28731, shape::CodeOf(&StandEmptyEvent));
+    shape::StandIn eventMemory(0xb2878d, static_cast<void *(*)(size_t)>(&cGZSndEventStd::operator new), &StandEventMemory);
+    shape::StandIn event(0xb286d4, const_cast<uint8_t *>(&cGZSndEventStd_Constructor), &StandEvent);
+    shape::StandIn emptyEvent(0xb28731, const_cast<uint8_t *>(&cGZSndEventStd_DefaultConstructor), &StandEmptyEvent);
     shape::StandIn queue(0xc66b0d, &cGZMessageQueueAdapters::Construct2, &StandQueue);
-    shape::StandIn timer(0x9ccf32, &cRZCallbackTimer::Construct, &StandTimer);
+    shape::StandIn timer(0x9ccf32, reinterpret_cast<void *>(&cRZCallbackTimer_Constructor), &StandTimer);
     shape::CodePatch counter(0x1c95c4, shape::CodeOf(&StandCounter));
     const auto savedCounter = cRZStopwatch::sPerformanceCounterOverride;
     cRZStopwatch::sPerformanceCounterOverride = &StandCounterOurs;
@@ -737,6 +774,7 @@ DIFF_TEST(SndSys_Run, 0xb22fd5)
         for (int side = 0; side < 2; ++side) {
             BuildFakes(seed);
             gOurs = side == 1;
+            gTimerProxy = nullptr;
             void *object = Build(ctx, side == 1);
             gObject = static_cast<uint8_t *>(object);
             svcfx::AddRange(object, Sys::kSize, kTag);

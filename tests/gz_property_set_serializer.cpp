@@ -12,6 +12,7 @@
 // call (with its value) and the record-face calls, with a failing n-th stream call and with / without the record
 // face. Dispatcher: fake delegates record what they are asked; the creation path is checked by the object it creates.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "gz_property_set_serializer.h"
 #include "ts_services_fixture.h" // AllocatorScope
@@ -345,6 +346,8 @@ struct Delegate {
     uint32_t id;
     int32_t refs;
 };
+// The fake as the dispatcher holds its delegates.
+cIGZPropertySetSerializerString *Face(Delegate *d) { return reinterpret_cast<cIGZPropertySetSerializerString *>(d); }
 uint8_t gDelegateResult = 1;
 uint8_t __fastcall DlQI(Delegate *self, void *, uint32_t riid, void **) { Log(0x200, self->id, riid); return 0; }
 uint32_t __fastcall DlAddRef(Delegate *self, void *) { Log(0x201, self->id); return uint32_t(++self->refs); }
@@ -389,8 +392,8 @@ struct Dispatcher {
         } else {
             ::new (raw) Disp;
         }
-        S()->mXml = delegates ? &xml : nullptr;
-        S()->mBinary = delegates ? &bin : nullptr;
+        S()->mXml = delegates ? Face(&xml) : nullptr;
+        S()->mBinary = delegates ? Face(&bin) : nullptr;
         S()->mRefCount = 3;
     }
     Disp *S() { return reinterpret_cast<Disp *>(raw); }
@@ -523,9 +526,12 @@ DIFF_TEST(PropSetSer_DispatchCreate, 0x555b10)
                 CallSlot<void *>(disp.raw, 5, 0u);
         }
         ++ctx.cases;
-        if (oks[0] != oks[1] || logs[0] != logs[1] || sets[0] != sets[1] || objects[0] != objects[1])
+        // The delegate's texts hold a vtable pair's words (tests/vt_pairs.h).
+        const bool sameObject = objects[0].size() == objects[1].size() &&
+                                vtpair::SameBytes(objects[0].data(), objects[1].data(), objects[0].size());
+        if (oks[0] != oks[1] || logs[0] != logs[1] || sets[0] != sets[1] || !sameObject)
             ctx.Fail("mode %d: ok %u/%u, log %zu/%zu, set %zu/%zu, object %s", mode, oks[0], oks[1], logs[0].size(), logs[1].size(),
-                     sets[0].size(), sets[1].size(), objects[0] == objects[1] ? "same" : "differs");
+                     sets[0].size(), sets[1].size(), sameObject ? "same" : "differs");
     }
 }
 
@@ -551,8 +557,8 @@ DIFF_TEST(PropSetSer_DispatchDestructQI, 0x552190)
                     *reinterpret_cast<uint32_t *>(d) = 0x1234;
                 else
                     ::new (d) Disp;
-                d->mXml = present & 1 ? &xml : nullptr;
-                d->mBinary = present & 2 ? &bin : nullptr;
+                d->mXml = present & 1 ? Face(&xml) : nullptr;
+                d->mBinary = present & 2 ? Face(&bin) : nullptr;
                 d->mRefCount = 9;
                 Begin(true, {}, -1, false);
                 difftest::FreeRecorder rec;

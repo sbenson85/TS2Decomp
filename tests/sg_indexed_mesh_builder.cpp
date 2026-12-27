@@ -20,6 +20,10 @@
 //                              made from a current one), the builder read then written again.
 //   sg_indexed_mesh_builder_faces     QueryInterface over the iids through either face, the type info, GetName,
 //                              the reference counts of the faces, the listeners Finish notifies.
+//   sg_indexed_mesh_builder_merge     Finish's fourth step 0xa7ed00 called alone, on groups of equal and different flags
+//                              with random lists (CommitGroup joins equal groups itself, so no mesh above brings it any).
+//   sg_indexed_mesh_builder_event     OnEvent through the cIGeometryBuilder face (the thunk 0xa80026): the active bit
+//                              follows the listeners on a connection change, and on no other event.
 //
 // Left out, with the original's reasons: indices past a list's size (unchecked vector indexing on both sides), a
 // morph add past the position or normal count, a bone number past the bone count.
@@ -30,6 +34,7 @@
 // 0xa83740 and 0x1a7570 (the thunks the tests call are the compiler's, in our vtables).
 #include "code_patch.h"
 #include "difftest.h"
+#include "fuzz_helpers.h"
 #include "sgfx.h"
 
 #include "hook/hooks.h"
@@ -48,7 +53,9 @@
 // 0xa7ed00, 0xa7f0b0 (Read reaches 0xa820a0 and 0x1a7570 too; 0x1a7570 has its own test, sg_matrix_to_quaternion).
 
 #include "sg/cIndexedMeshBuilder.h"
+#include "word_ptr.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -201,7 +208,7 @@ struct TapeWriter {
     SGGB_BAD(25) SGGB_BAD(26) SGGB_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', 'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', 'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -264,7 +271,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->kind == 'i' && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->kind == 'i' && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->kind == 'i' && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -554,7 +561,7 @@ std::vector<float> Floats(uint32_t n, std::mt19937 &rng)
 void RandomTransform(cIIndexedMeshBuilder *m, std::mt19937 &rng)
 {
     AffineTransform3 t{};
-    t.mUnknown0 = rng() % 4;
+    t.mFlags = rng() % 4;
     for (int i = 0; i < 9; ++i) t.mMatrix[i] = (i % 4 == 0) ? 0.5f + float(rng() % 7) * 0.25f : float(int(rng() % 5) - 2) * 0.125f;
     for (float &x : t.mOffset) x = SmallFloat(rng);
     m->SetTransform(&t);
@@ -597,13 +604,13 @@ void AddAttributes(cIIndexedMeshBuilder *m, std::mt19937 &rng)
         const uint32_t wn = 1 + rng() % 4;
         std::vector<uint32_t> words(gLoose ? wn : m->CountPositions()); // one a vertex when the helpers will read them
         for (uint32_t &x : words) x = rng() % 3 ? 0 : rng() % 100;
-        m->AddWordsA(uint32_t(words.size()), words.data());
+        m->AddUnidentified78(uint32_t(words.size()), words.data());
     }
     if (rng() % 3 == 0) {
         const uint32_t wn = 1 + rng() % 4;
         std::vector<uint32_t> words(gLoose ? wn : m->CountPositions()); // one a vertex when the helpers will read them
         for (uint32_t &x : words) x = rng() % 3 ? 0 : rng() % 100;
-        m->AddWordsB(uint32_t(words.size()), words.data());
+        m->AddUnidentified84(uint32_t(words.size()), words.data());
     }
 }
 
@@ -806,7 +813,7 @@ void DumpContainer(cIGeometryDataContainer *f)
     for (uint32_t i = 0; i < ng; ++i) {
         cGeometryGroupInfo g{};
         f->GetGroupInfo(&g, i);
-        drawfx::Note("group", {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mWord10), g.mBoneCount});
+        drawfx::Note("group", {g.mIndex, g.mPrimType, g.mIndexCount, g.mLinkIndex, uint32_t(g.mDrawOrder), g.mBoneCount});
         sgfx::NoteText("group name", g.mName);
         cGeometryRange<uint16_t> r;
         f->GetGroupVertexIndices(&r, i);
@@ -912,7 +919,7 @@ void RunCollect(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "indexed mesh collect", 200, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make();
@@ -934,7 +941,7 @@ void RunBuild(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "indexed mesh build", 200, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make();
@@ -1117,7 +1124,7 @@ void RunPersist(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "indexed mesh persist", 200, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make();
@@ -1152,7 +1159,7 @@ void RunFaces(difftest::Context &ctx)
 {
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "indexed mesh faces", 48, BuildWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         const Builder b = Make();
@@ -1197,7 +1204,7 @@ void RunFaces(difftest::Context &ctx)
                 const uint32_t event = rng() % 3 ? kFinishEvent : 0x1234;
                 drawfx::Note("on query", uint8_t(b.base->OnQuery(event, rng(), nullptr)));
                 drawfx::Note("asked", uint8_t(b.base->AskListeners(event, rng(), nullptr)));
-                b.base->SetAttribute(rng(), rng(), rng());
+                b.base->SetAttribute(rng(), rng(), AsPtr(rng()));
                 break;
             }
             case 6: { // the registry slots: count, ids, the attribute of a known and an unknown event
@@ -1213,8 +1220,8 @@ void RunFaces(difftest::Context &ctx)
                 const nGZEvent::cEventAttribute a = b.base->GetEventAttribute(rng() % 2 ? kFinishEvent : 0x1234);
                 // The missing record (MissingRecordScope's planted words, data) or a registered event's, whose name is a pointer.
                 const bool missing = a.mId == MissingRecordScope::kPlanted;
-                drawfx::Note("event attribute", {a.mId, missing ? P(a.mName) : drawfx::Ptr(a.mName), a.mWord08, a.mWord0C,
-                                                 a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, missing ? P(a.mName) : drawfx::Ptr(a.mName), a.mCount, a.mTypeId,
+                                                 a.mKind, a.mDataSize});
                 break;
             }
             default: { // listeners on the finish event, then a mesh and Finish
@@ -1246,3 +1253,110 @@ DIFF_TEST(sg_indexed_mesh_builder_build, 0xa80200) { RunBuild(ctx); }
 DIFF_TEST(sg_indexed_mesh_builder_persist, 0xa80c90) { RunPersist(ctx); }
 
 DIFF_TEST(sg_indexed_mesh_builder_faces, 0xa80c30) { RunFaces(ctx); }
+
+// ---- Finish's fourth step alone ----
+
+namespace {
+
+// A private step, named as an explicit instantiation may name it.
+void CallMergeGroups(cIndexedMeshBuilder &builder);
+template <void (cIndexedMeshBuilder::*Member)()> struct MergeGroupsAccess {
+    friend void CallMergeGroups(cIndexedMeshBuilder &builder) { (builder.*Member)(); }
+};
+template struct MergeGroupsAccess<&cIndexedMeshBuilder::MergeGroups>;
+
+std::vector<uint32_t> RandomList(std::mt19937 &rng, uint32_t count)
+{
+    std::vector<uint32_t> list(count);
+    for (uint32_t &value : list) value = rng() % 1000;
+    return list;
+}
+
+// Up to seven groups of a few flags, each with its lists, and runs over their triangles.
+void PlantGroups(cIndexedMeshBuilder &builder, std::mt19937 &rng)
+{
+    static constexpr uint32_t kFlags[] = {0, 1, 3, 0x80000001u};
+    const uint32_t groups = rng() % 8, kinds = 1 + rng() % 4;
+    for (uint32_t i = 0; i < groups; ++i) {
+        indexedmesh::Group group;
+        group.flags = kFlags[rng() % kinds];
+        group.count = rng() % 6;
+        group.positions = RandomList(rng, group.count);
+        group.normals = RandomList(rng, rng() % 3 ? group.count : 0);
+        for (std::vector<uint32_t> &list : group.texCoords) list = RandomList(rng, rng() % 3);
+        for (std::vector<uint32_t> &list : group.colours) list = RandomList(rng, rng() % 3);
+        group.source = RandomList(rng, rng() % 3 ? group.count : 0);
+        group.triangles = RandomList(rng, rng() % 4 * 3);
+        for (int32_t end = 0, start = 0; start < int32_t(group.triangles.size()); start = end) {
+            end = start + 3;
+            builder.mRuns.push_back({int32_t(rng() % 5), int32_t(i), start, end});
+        }
+        builder.mGroups.push_back(std::move(group));
+    }
+    std::shuffle(builder.mRuns.begin(), builder.mRuns.end(), rng);
+}
+
+void RunMerge(difftest::Context &ctx)
+{
+    sgfx::RegistryScope registry(kBuilderRegistry);
+    MissingRecordScope missing;
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
+    uint32_t merged = 0, unmerged = 0;
+    sgfx::CheckSides(ctx, "indexed mesh merge", 400, BuildWorld, [&](bool original, std::mt19937 &rng) {
+        SideScope side(ctx, original);
+        const Builder b = Make();
+        auto &builder = *reinterpret_cast<cIndexedMeshBuilder *>(b.object);
+        PlantGroups(builder, rng);
+        const size_t before = builder.mGroups.size();
+        sgfx::MarkStep(ctx, "merge");
+        if (original) ctx.Original<void(__thiscall *)(void *)>(0xa7ed00)(&builder);
+        else CallMergeGroups(builder);
+        ++(builder.mGroups.size() < before ? merged : unmerged);
+        NoteObject(b, "Me");
+        Drop(b);
+        side.End();
+    });
+    w.manager.Drop();
+    fuzz::RequireOccurred(ctx, "groups merged", merged);
+    fuzz::RequireOccurred(ctx, "no groups to merge", unmerged);
+}
+
+// ---- the face's OnEvent ----
+
+void RunEvent(difftest::Context &ctx)
+{
+    constexpr uint32_t kConnectionChanged = 0x5b51e806, kActive = 0x80000000u;
+    sgfx::RegistryScope registry(kBuilderRegistry);
+    MissingRecordScope missing;
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
+    uint32_t corrected = 0, ignored = 0;
+    sgfx::CheckSides(ctx, "indexed mesh event", 60, BuildWorld, [&](bool original, std::mt19937 &rng) {
+        SideScope side(ctx, original);
+        const Builder b = Make();
+        uint32_t &count = *reinterpret_cast<uint32_t *>(b.object + 8); // the active bit on top
+        for (int k = 0; k < 12; ++k) {
+            cIGZUnknown *const listener = reinterpret_cast<cIGZUnknown *>(&w.listener[rng() % 2]);
+            if (rng() % 2) b.base->Connect(kFinishEvent, listener, 0x500);
+            else b.base->Disconnect(kFinishEvent, listener, 0x500);
+            if (rng() % 2) count ^= kActive; // out of step with the listeners
+            const uint32_t before = count;
+            const uint32_t event = rng() % 3 ? kConnectionChanged : kConnectionChanged + 1 - rng() % 2 * 2;
+            b.base->OnEvent(event, rng(), nullptr, nullptr);
+            drawfx::Note("count", {before, event, count});
+            if (event != kConnectionChanged) ++ignored;
+            else corrected += count != before;
+        }
+        b.base->OnEvent(kConnectionChanged, 0, nullptr, nullptr);
+        Drop(b);
+        side.End();
+    });
+    w.manager.Drop();
+    fuzz::RequireOccurred(ctx, "the active bit was put right", corrected);
+    fuzz::RequireOccurred(ctx, "another event", ignored);
+}
+
+} // namespace
+
+DIFF_TEST(sg_indexed_mesh_builder_merge, 0xa7ed00) { RunMerge(ctx); }
+
+DIFF_TEST(sg_indexed_mesh_builder_event, 0xa80026) { RunEvent(ctx); }

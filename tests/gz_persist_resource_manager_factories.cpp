@@ -1,4 +1,4 @@
-// Differential test for cGZPersistResourceManager::vf21 (0x9b5b20, unregisters a factory). Each case
+// Differential test for cGZPersistResourceManager::UnregisterFactory (0x9b5b20, unregisters a factory). Each case
 // builds two identical managers whose hash maps (+0x28 factory id -> factory, +0x48 type -> factory
 // id) hold random entries in the game's layout (a list whose nodes are grouped by bucket, each bucket
 // {first, last} or {head, head} when empty, FNV-1a over the key's bytes), with small key sets so
@@ -8,7 +8,7 @@
 // (difftest::FreeRecorder).
 #include "difftest.h"
 #include "free_recorder.h"
-#include "gz/cGZPersistResourceManager.h"
+#include "gz_persist_resource_manager_ours.h"
 
 #include <windows.h>
 
@@ -217,7 +217,7 @@ DIFF_TEST(GZPersistResourceManager_UnregisterFactory, 0x9b5b20)
 
         gTrace.clear();
         difftest::FreeRecorder rb;
-        uint8_t resB = reinterpret_cast<cGZPersistResourceManager *>(b.self)->vf21(id);
+        uint8_t resB = Ours(&cGZPersistResourceManagerAdapters::UnregisterFactory, b.self, id);
         rb.Stop();
         std::vector<uint32_t> tb = gTrace;
         std::vector<uint32_t> sb = Summary(b, rb);

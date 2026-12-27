@@ -10,9 +10,12 @@
 //
 // The director's guard (0x10c93f4) and the thread's TLS epoch are shared state. The original
 // run goes first in each test, so the guard always holds the original's epoch when the
-// reimplementation's fast path reads the image's TLS copy (the footer updates that copy).
+// reimplementation's fast path reads the image's TLS copy (the footer updates that copy). A test that
+// touches them, or the framework's cell, holds a DirectorStateScope: a director left built (or destroyed) with
+// its guard set would hand the next test in the process the fake framework pointer.
 #include "difftest.h"
 #include "test_helpers.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/RZCOMDllDirectorShape.h"
 #include "rz/StaticGetters.h"
@@ -22,6 +25,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <vector>
 
 extern "C" __declspec(thread) int _Init_thread_epoch; // our CRT's statics epoch (our getters' fast path)
 
@@ -46,7 +50,7 @@ struct FakeService {
 
 FakeService gFramework{};
 
-// Installs the fake service in game global 0x10c9378 (the service GetServiceObject returns).
+// Installs the fake service in game global 0x10c9378 (the service RZFramework returns).
 void SetupFramework(difftest::Context &ctx)
 {
     std::memset(gFakeVTable, 0, sizeof(gFakeVTable));
@@ -149,7 +153,7 @@ DirectorCanon CanonDirector(const uint8_t *object)
 
 bool SameDirector(const DirectorCanon &a, const DirectorCanon &b)
 {
-    return std::memcmp(a.head, b.head, sizeof(a.head)) == 0 && SameSet(a.set, b.set);
+    return vtpair::SameBytes(a.head, b.head, sizeof(a.head)) && SameSet(a.set, b.set);
 }
 
 bool CanaryIntact()
@@ -177,6 +181,44 @@ void ResetDirector(difftest::Context &ctx)
     *ctx.image.At<int>(0x10c93f4) = 0;
     gSlotCalls = 0;
 }
+
+// The thread's TLS copy of the director's epoch: offset 4 of the image's TLS block for its index.
+// The fast path reads it; the tests set it to choose the path (high: fast, -1: slow).
+int *ImageTlsBlock(difftest::Context &ctx)
+{
+    uint32_t index = *ctx.image.At<uint32_t>(0x10df814);
+    auto **array = reinterpret_cast<int **>(__readfsdword(0x2c));
+    return array[index];
+}
+
+// Puts the framework's cell, the director static, its guard and both epochs (the image's and our CRT's) back as they were.
+class DirectorStateScope {
+public:
+    explicit DirectorStateScope(difftest::Context &ctx)
+        : mContext(ctx), mFramework(*ctx.image.At<void *>(0x10c9378)), mGuard(*ctx.image.At<int>(0x10c93f4)),
+          mImageEpoch(ImageTlsBlock(ctx)[1]), mOurEpoch(_Init_thread_epoch)
+    {
+        std::memcpy(mDirector, DirectorBytes(ctx), sizeof(mDirector));
+    }
+    ~DirectorStateScope()
+    {
+        *mContext.image.At<void *>(0x10c9378) = mFramework;
+        std::memcpy(DirectorBytes(mContext), mDirector, sizeof(mDirector));
+        *mContext.image.At<int>(0x10c93f4) = mGuard;
+        ImageTlsBlock(mContext)[1] = mImageEpoch;
+        _Init_thread_epoch = mOurEpoch;
+    }
+    DirectorStateScope(const DirectorStateScope &) = delete;
+    DirectorStateScope &operator=(const DirectorStateScope &) = delete;
+
+private:
+    difftest::Context &mContext;
+    void *mFramework;
+    int mGuard;
+    int mImageEpoch;
+    int mOurEpoch;
+    uint8_t mDirector[kObjectSize];
+};
 
 // Overwrites the framework field of an already-built director, to check the getter leaves an
 // existing object alone.
@@ -252,6 +294,7 @@ DIFF_TEST(StaticGetters_DllDirectorConstruct, 0x1adffa)
 
 DIFF_TEST(StaticGetters_DirectorConstruct, 0x144897)
 {
+    DirectorStateScope directorState(ctx);
     LearnVTables(ctx);
     SetupFramework(ctx);
     auto orig = ctx.Original<DirectorCtorOriginal>(0x144897);
@@ -281,15 +324,6 @@ DIFF_TEST(StaticGetters_DirectorConstruct, 0x144897)
 }
 
 
-// The thread's TLS copy of the director's epoch: offset 4 of the image's TLS block for its index.
-// The fast path reads it; the tests set it to choose the path (high: fast, -1: slow).
-int *ImageTlsBlock(difftest::Context &ctx)
-{
-    uint32_t index = *ctx.image.At<uint32_t>(0x10df814);
-    auto **array = reinterpret_cast<int **>(__readfsdword(0x2c));
-    return array[index];
-}
-
 // Builds the director with the original's constructor (0x144897), which runs no atexit: it is
 // the expected state of a first use.
 void BuildWithOriginalConstructor(difftest::Context &ctx)
@@ -303,9 +337,9 @@ void BuildWithOriginalConstructor(difftest::Context &ctx)
 // The first-use path is in StaticGetters_GetCOMDirectorFirstUse.
 DIFF_TEST(StaticGetters_GetCOMDirectorFast, 0x14491b)
 {
+    DirectorStateScope directorState(ctx);
     SetupFramework(ctx);
     int *tls = ImageTlsBlock(ctx);
-    int savedEpoch = tls[1];
     tls[1] = 0x7fffffff;
 
     ResetDirector(ctx);
@@ -326,8 +360,6 @@ DIFF_TEST(StaticGetters_GetCOMDirectorFast, 0x14491b)
                  gSlotCalls == callsBefore;
     ++ctx.cases;
     if (b != a || !sameB) ctx.Fail("fast path: ours returned %p, changed state %d", b, !sameB);
-
-    tls[1] = savedEpoch;
 }
 
 // The first use: the reimplementation builds the director through the guard protocol. The guard
@@ -365,9 +397,10 @@ DirectorBytesSnap SnapDirector(const uint8_t *object)
     return s;
 }
 
+// `a` the original side's, `b` ours: the string's vtable word a pair (tests/vt_pairs.h).
 bool SameSnap(const DirectorBytesSnap &a, const DirectorBytesSnap &b)
 {
-    return std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0;
+    return vtpair::SameBytes(a.bytes, b.bytes, sizeof(a.bytes));
 }
 
 // Gives an empty director heap memory to free (variant 1): a long string and a vector of two entries.
@@ -375,7 +408,7 @@ void PrepareDirector(uint8_t *object, bool withHeap)
 {
     if (!withHeap) return;
     auto *d = reinterpret_cast<rz::cRZCOMDllDirector *>(object);
-    d->mLibraryPath.value.mString.assign(40, 'x');
+    d->mLibraryPath.mString.assign(40, 'x');
     d->mChildren.assign(2, nullptr);
 }
 
@@ -443,6 +476,7 @@ DIFF_TEST(StaticGetters_ListDestruct, 0x1ae301)
 // adds a long string and a vector entry block so the destructor frees them too.
 DIFF_TEST(StaticGetters_DirectorDestruct, 0x1ae048)
 {
+    DirectorStateScope directorState(ctx);
     LearnVTables(ctx);
     SetupFramework(ctx);
     auto origCtor = ctx.Original<DirectorCtorOriginal>(0x144897);
@@ -482,10 +516,10 @@ DIFF_TEST(StaticGetters_DirectorDestruct, 0x1ae048)
 // handler is run afterwards, and the director it leaves must match.
 DIFF_TEST(StaticGetters_GetCOMDirectorFirstUse, 0x14491b)
 {
+    DirectorStateScope directorState(ctx);
     LearnVTables(ctx);
     SetupFramework(ctx);
     int *tls = ImageTlsBlock(ctx);
-    int savedEpoch = tls[1];
     tls[1] = -1; // the guard is 0: the slow path runs for both getters
 
     auto orig = ctx.Original<GetterOriginal>(0x14491b);
@@ -538,15 +572,13 @@ DIFF_TEST(StaticGetters_GetCOMDirectorFirstUse, 0x14491b)
     if (!SameSnap(postA, postB)) ctx.Fail("first use: the destroyed directors differ");
 
     gOursRegistered.clear();
-    tls[1] = savedEpoch;
 }
 DIFF_TEST(StaticGetters_GetDirectorFramework, 0x1ae18d)
 {
+    DirectorStateScope directorState(ctx);
     SetupFramework(ctx);
     int *tls = ImageTlsBlock(ctx);
-    int savedEpoch = tls[1];
     tls[1] = 0x7fffffff; // fast path for both getters: the original reads the image's epoch, ours our CRT's
-    const int savedOurEpoch = _Init_thread_epoch;
     _Init_thread_epoch = 0x7fffffff;
 
     ResetDirector(ctx);
@@ -556,12 +588,10 @@ DIFF_TEST(StaticGetters_GetDirectorFramework, 0x1ae18d)
     for (void *value : values) {
         *reinterpret_cast<void **>(DirectorBytes(ctx) + 0x30) = value;
         void *a = orig();
-        void *b = GetDirectorFrameworkObject();
+        cIGZCOM *b = GZCOM();
         ++ctx.cases;
         if (a != value || b != value) ctx.Fail("framework %p: original returned %p, ours %p", value, a, b);
     }
-    tls[1] = savedEpoch;
-    _Init_thread_epoch = savedOurEpoch;
 }
 
 namespace {
@@ -585,3 +615,191 @@ void LearnVTables(difftest::Context &ctx)
     if (gVTableWords[0] == gVTableWords[4] || gVTableWords[2] == gVTableWords[6]) ctx.Fail("our directors carry the game's vtables");
 }
 } // namespace
+
+// The world's cached getters (lane 261113b): 0x20dd6f (the world DB's acquire), 0x20e0b2 (the world DB, cache 0x10cc298)
+// and 0x20de97 (the wall partitions, cache 0x10cc2b0). The service (cell 0x10c9378), the world and the partitions are
+// fakes logging every slot call (slot, receiver, arguments); both sides start from the same cells and holder words.
+namespace world_getters {
+
+struct Call {
+    uint32_t slot;
+    const void *self;
+    uint32_t a, b;
+    const void *out;
+};
+std::vector<Call> gCalls;
+void *gServiceAnswer;  // what the service's slot 5 writes through its out pointer
+void *gWorldSlot39;    // what the world's slot 39 answers
+void *gVtService[8], *gVtWorld[40];
+struct Obj {
+    void **vtable;
+    uint32_t tag;
+};
+Obj gService{gVtService, 1}, gWorld{gVtWorld, 2}, gOtherWorld{gVtWorld, 3}, gParts{gVtWorld, 4}, gOtherParts{gVtWorld, 5};
+
+uint32_t __fastcall ServiceQuery(void *self, void *, uint32_t a, uint32_t b, void **out)
+{
+    gCalls.push_back({5, self, a, b, out});
+    *out = gServiceAnswer;
+    return 0x55;
+}
+uint32_t __fastcall WorldRelease(void *self, void *)
+{
+    // the cell is already stored when the holder is released (0x20e0cc before 0x20e0d1)
+    gCalls.push_back({2, self, uint32_t(uintptr_t(*GameAddress<void *>(0x10cc298))), 0, nullptr});
+    return 0x22;
+}
+void *__fastcall WorldPartitions(void *self, void *)
+{
+    gCalls.push_back({39, self, 0, 0, gWorldSlot39});
+    return gWorldSlot39;
+}
+
+void Setup()
+{
+    std::memset(gVtService, 0, sizeof(gVtService));
+    std::memset(gVtWorld, 0, sizeof(gVtWorld));
+    gVtService[5] = reinterpret_cast<void *>(&ServiceQuery);
+    gVtWorld[2] = reinterpret_cast<void *>(&WorldRelease);
+    gVtWorld[39] = reinterpret_cast<void *>(&WorldPartitions);
+}
+
+struct Cells {
+    void *service, *world, *parts;
+};
+void Put(const Cells &c)
+{
+    *GameAddress<void *>(0x10c9378) = c.service;
+    *GameAddress<void *>(0x10cc298) = c.world;
+    *GameAddress<void *>(0x10cc2b0) = c.parts;
+}
+Cells Get() { return {*GameAddress<void *>(0x10c9378), *GameAddress<void *>(0x10cc298), *GameAddress<void *>(0x10cc2b0)}; }
+bool Same(const Cells &a, const Cells &b) { return a.service == b.service && a.world == b.world && a.parts == b.parts; }
+bool Same(const std::vector<Call> &a, const std::vector<Call> &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].slot != b[i].slot || a[i].self != b[i].self || a[i].a != b[i].a || a[i].b != b[i].b) return false;
+    return true;
+}
+
+struct Saved {
+    Cells cells = Get();
+    ~Saved() { Put(cells); }
+};
+
+void *const kNull = nullptr;
+
+} // namespace world_getters
+
+DIFF_TEST(StaticGetters_AcquireWorldDBRef, 0x20dd6f)
+{
+    using namespace world_getters;
+    Setup();
+    Saved saved;
+    auto orig = ctx.Original<ScopedRef *(__thiscall *)(ScopedRef *)>(0x20dd6f);
+    for (void *service : {kNull, static_cast<void *>(&gService)})
+        for (void *answer : {kNull, static_cast<void *>(&gWorld)})
+            for (void *prior : {kNull, static_cast<void *>(&gOtherWorld)}) {
+                ScopedRef holder[2] = {{prior}, {prior}};
+                ScopedRef *result[2];
+                std::vector<Call> calls[2];
+                for (int side = 0; side < 2; ++side) {
+                    Put({service, nullptr, nullptr});
+                    gCalls.clear();
+                    gServiceAnswer = answer;
+                    result[side] = side ? AcquireWorldDBRef(&holder[1]) : orig(&holder[0]);
+                    calls[side] = gCalls;
+                }
+                ++ctx.cases;
+                // the out pointer is the holder's own word on each side
+                bool outOk = true;
+                for (int side = 0; side < 2; ++side)
+                    for (const Call &c : calls[side]) outOk = outOk && c.out == &holder[side];
+                if (result[0] != &holder[0] || result[1] != &holder[1] || holder[0].mObject != holder[1].mObject ||
+                    !Same(calls[0], calls[1]) || !outOk)
+                    ctx.Fail("AcquireWorldDBRef service=%p answer=%p prior=%p: original %p (%zu calls), ours %p (%zu calls)", service, answer,
+                             prior, holder[0].mObject, calls[0].size(), holder[1].mObject, calls[1].size());
+            }
+    // The holder is the service cell itself (the aliasing mode): the holder is cleared before the service is read
+    // (0x20dd6f's store comes before 0x1427b5's read), so the read finds null and nothing is asked. A read before the
+    // clear would ask the service and leave its answer in the cell. RZFramework is a plain read of the cell on our
+    // side, so this alias is what makes the order visible.
+    for (void *answer : {kNull, static_cast<void *>(&gWorld)}) {
+        ScopedRef *const cell = GameAddress<ScopedRef>(0x10c9378);
+        ScopedRef *result[2];
+        std::vector<Call> calls[2];
+        void *after[2];
+        for (int side = 0; side < 2; ++side) {
+            Put({&gService, nullptr, nullptr});
+            gCalls.clear();
+            gServiceAnswer = answer;
+            result[side] = side ? AcquireWorldDBRef(cell) : orig(cell);
+            calls[side] = gCalls;
+            after[side] = cell->mObject;
+        }
+        ++ctx.cases;
+        if (result[0] != cell || result[1] != cell || after[0] != after[1] || !Same(calls[0], calls[1]))
+            ctx.Fail("AcquireWorldDBRef holder = the service cell, answer=%p: original %p (%zu calls), ours %p (%zu calls)", answer,
+                     after[0], calls[0].size(), after[1], calls[1].size());
+    }
+}
+
+DIFF_TEST(StaticGetters_GetWorldDB, 0x20e0b2)
+{
+    using namespace world_getters;
+    Setup();
+    Saved saved;
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20e0b2);
+    for (void *cached : {kNull, static_cast<void *>(&gOtherWorld)})
+        for (void *service : {kNull, static_cast<void *>(&gService)})
+            for (void *answer : {kNull, static_cast<void *>(&gWorld)}) {
+                void *result[2];
+                std::vector<Call> calls[2];
+                Cells after[2];
+                for (int side = 0; side < 2; ++side) {
+                    Put({service, cached, &gOtherParts});
+                    gCalls.clear();
+                    gServiceAnswer = answer;
+                    result[side] = side ? GetWorldDB() : orig();
+                    calls[side] = gCalls;
+                    after[side] = Get();
+                }
+                ++ctx.cases;
+                if (result[0] != result[1] || !Same(after[0], after[1]) || !Same(calls[0], calls[1]))
+                    ctx.Fail("GetWorldDB cached=%p service=%p answer=%p: original %p (%zu calls), ours %p (%zu calls)", cached, service, answer,
+                             result[0], calls[0].size(), result[1], calls[1].size());
+            }
+}
+
+DIFF_TEST(StaticGetters_GetWallPartitions, 0x20de97)
+{
+    using namespace world_getters;
+    Setup();
+    Saved saved;
+    auto orig = ctx.Original<void *(__cdecl *)()>(0x20de97);
+    for (void *cachedParts : {kNull, static_cast<void *>(&gOtherParts)})
+        for (void *cachedWorld : {kNull, static_cast<void *>(&gOtherWorld)})
+            for (void *answer : {kNull, static_cast<void *>(&gWorld)})
+                for (void *parts : {kNull, static_cast<void *>(&gParts)}) {
+                    // No world at all (empty cell, the service answers null) is dereferenced by both (0x20dea7): the game
+                    // always has its world database by the time the partitions are asked for.
+                    if (!cachedParts && !cachedWorld && !answer) continue;
+                    void *result[2];
+                    std::vector<Call> calls[2];
+                    Cells after[2];
+                    for (int side = 0; side < 2; ++side) {
+                        Put({&gService, cachedWorld, cachedParts});
+                        gCalls.clear();
+                        gServiceAnswer = answer;
+                        gWorldSlot39 = parts;
+                        result[side] = side ? GetWallPartitions() : orig();
+                        calls[side] = gCalls;
+                        after[side] = Get();
+                    }
+                    ++ctx.cases;
+                    if (result[0] != result[1] || !Same(after[0], after[1]) || !Same(calls[0], calls[1]))
+                        ctx.Fail("GetWallPartitions parts=%p world=%p answer=%p slot39=%p: original %p (%zu calls), ours %p (%zu calls)",
+                                 cachedParts, cachedWorld, answer, parts, result[0], calls[0].size(), result[1], calls[1].size());
+                }
+}

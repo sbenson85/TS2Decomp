@@ -1,12 +1,14 @@
 // Differential tests for the tile maths of src/world/WorldTileMath.* (lane RY, 0x7dcb90-0x7ddea0): conversions between tile
 // bytes, 16.16 values, tiles, positions and quadrant bytes. Floats are compared bit for bit. The ones that ask the world
 // layer for a ground height are in tests/world_tile_ground.cpp (they need the fake world DB).
+// NARROWED (lane 261214zj): Cross2D (0x7f1ec0) does not compare which of two NaN operands survives (see the test).
 #include "difftest.h"
 
 #include "world/WorldTileMath.h"
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 
 namespace {
@@ -451,4 +453,93 @@ DIFF_TEST(WorldTileMath_KindedTileSet, 0x7dde80)
         if (ra != a.w || rb != b.w) ctx.Fail("case %d: return value", i);
         COMPARE_WORDS(a, b, "tile %d %d %d", tile[0], tile[1], tile[2]);
     }
+}
+
+// ---- the edges of a kinded tile (lane 261209n, 0x7dede0 / 0x7de310 / 0x7ddea0) ----
+// Edge reads kinds 0-5 only (its tables have six entries; callers walk kinds 0..5 and stop at 6, so kinds past 5 are not
+// compared: the original reads past its tables there).
+
+DIFF_TEST(WorldTileMath_KindedTileEdge, 0x7dede0)
+{
+    auto original = ctx.Original<float *(__thiscall *)(const void *, float *)>(0x7dede0);
+    std::mt19937 r(0x7dede0);
+    for (int i = 0; i < 4000; ++i) {
+        Words<4> tile;
+        tile.w[0] = static_cast<uint32_t>(i % 6);
+        for (unsigned k = 1; k < 4; ++k) tile.w[k] = static_cast<uint32_t>(RandomInt(r));
+        Words<6> a, b;
+        float *ra = original(tile.w, reinterpret_cast<float *>(a.w));
+        float *rb = reinterpret_cast<const worldmath::KindedTile *>(tile.w)->Edge(reinterpret_cast<float *>(b.w));
+        if (ra != reinterpret_cast<float *>(a.w) || rb != reinterpret_cast<float *>(b.w)) ctx.Fail("case %d: return value", i);
+        COMPARE_WORDS(a, b, "kind %u tile %d %d %d", tile.w[0], static_cast<int32_t>(tile.w[1]), static_cast<int32_t>(tile.w[2]),
+                      static_cast<int32_t>(tile.w[3]));
+    }
+}
+
+DIFF_TEST(WorldTileMath_KindedTileWalk, 0x7de310)
+{
+    auto atEnd = ctx.Original<uint32_t(__thiscall *)(const void *)>(0x7de310);
+    auto advance = ctx.Original<void *(__thiscall *)(void *)>(0x7ddea0);
+    std::mt19937 r(0x7de310);
+    for (int i = 0; i < 2000; ++i) {
+        Words<4> a, b;
+        a.w[0] = b.w[0] = (i % 3 == 0) ? r() : static_cast<uint32_t>(i % 9);
+        for (unsigned k = 1; k < 4; ++k) a.w[k] = b.w[k] = r();
+        const auto *ours = reinterpret_cast<const worldmath::KindedTile *>(b.w);
+        if ((atEnd(a.w) & 0xff) != static_cast<uint32_t>(ours->AtEnd())) ctx.Fail("case %d: AtEnd kind %u", i, a.w[0]);
+        void *ra = advance(a.w);
+        void *rb = reinterpret_cast<worldmath::KindedTile *>(b.w)->Advance();
+        if (ra != a.w || rb != b.w) ctx.Fail("case %d: Advance return value", i);
+        COMPARE_WORDS(a, b, "advance kind %u", a.w[0]);
+    }
+}
+
+// 0x7f1ec0: the 2D cross product b.y * a.x - a.y * b.x, returned in st0 unrounded; the full double is compared.
+DIFF_TEST(WorldTileMath_Cross2D, 0x7f1ec0)
+{
+    auto original = ctx.Original<double(__cdecl *)(const float *, const float *)>(0x7f1ec0);
+    std::mt19937 r(0x7f1ec0);
+    for (int i = 0; i < 20000; ++i) {
+        const float a[2] = {RandomFloat(r), RandomFloat(r)};
+        float b[2] = {RandomFloat(r), RandomFloat(r)};
+        if (r() % 5 == 0) { b[0] = a[0] * 2.0f; b[1] = a[1] * 2.0f; } // parallel: an exact zero
+        double x = original(a, b), y = worldmath::Cross2D(a, b);
+        // NARROWED (lane 261214zj): which of two NaN operands survives is not compared (x87 keeps the larger significand,
+        // SSE the first operand; every caller only takes the sign, docs/lane/test/floats.md); a single NaN still is.
+        if (x != x && y != y) x = y = std::numeric_limits<double>::quiet_NaN();
+        COMPARE_WORDS(x, y, "a %08x %08x b %08x %08x", Bits(a[0]), Bits(a[1]), Bits(b[0]), Bits(b[1]));
+    }
+}
+
+namespace {
+// A small grid coordinate, so that collinear and touching cases (cross products of exactly zero) come up often.
+float GridCoord(std::mt19937 &r)
+{
+    return r() % 4 == 0 ? RandomFloat(r) : static_cast<float>(static_cast<int32_t>(r() % 9) - 4) * 0.5f;
+}
+} // namespace
+
+// 0x7f2510: does the segment (a wall, words 0-1 and 3-4 of a 6-word record) cross the path from -> to, with direction
+// the path's direction vector. Both sign tests (strictly opposite, zero meaning "touching" and so no crossing) are
+// reached with every combination of signs.
+DIFF_TEST(WorldTileMath_SegmentCrossesPath, 0x7f2510)
+{
+    auto original = ctx.Original<bool(__cdecl *)(const float *, const float *, const float *, const float *)>(0x7f2510);
+    std::mt19937 r(0x7f2510);
+    int crossed = 0;
+    for (int i = 0; i < 20000; ++i) {
+        float segment[6] = {GridCoord(r), GridCoord(r), FromBits(0xdeadbeefu), GridCoord(r), GridCoord(r), FromBits(0xfeedf00du)};
+        const float from[2] = {GridCoord(r), GridCoord(r)};
+        const float to[2] = {GridCoord(r), GridCoord(r)};
+        float direction[2] = {to[0] - from[0], to[1] - from[1]};
+        if (r() % 4 == 0) { direction[0] = GridCoord(r); direction[1] = GridCoord(r); }
+        const bool x = original(segment, from, to, direction), y = worldmath::SegmentCrossesPath(segment, from, to, direction);
+        crossed += y ? 1 : 0;
+        ++ctx.cases;
+        if (x != y)
+            ctx.Fail("case %d: segment %08x %08x %08x %08x from %08x %08x to %08x %08x dir %08x %08x: %d vs %d", i,
+                     Bits(segment[0]), Bits(segment[1]), Bits(segment[3]), Bits(segment[4]), Bits(from[0]), Bits(from[1]),
+                     Bits(to[0]), Bits(to[1]), Bits(direction[0]), Bits(direction[1]), int(x), int(y));
+    }
+    if (crossed < 1000 || crossed > 19000) ctx.Fail("crossed %d of 20000", crossed);
 }

@@ -57,8 +57,8 @@ public:
     virtual void CopyState(void *a, void *b, const EffectsTransform *from, EffectsTransform *to) = 0;
     // 5 (ret 0x18): a particle moving from `from` to `to` (both in the effect's space) against the world: on a hit, `to`
     // is the corrected point and `normal` the surface's (both in the effect's space) and the result true; else both
-    // untouched. `radius` times the context's float at +0x4c is the world test's distance.
-    virtual bool Collide(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from, Vector3 *to,
+    // untouched. `radius` times the context's (a cTSParticleCollider's) mBounce is the world test's distance.
+    virtual bool Collide(const void *context, const void *state, float radius, const Vector3 *from, Vector3 *to,
                          Vector3 *normal) = 0;
     // 6 (ret 0xc)
     virtual bool Slot6(uint32_t, uint32_t, uint32_t) = 0;
@@ -85,7 +85,7 @@ public:
     uint32_t Release() override;                             // 0x1e3970 (0x356902)
     uint32_t GetStateSize() override;                                                         // 0x3a3c20
     void CopyState(void *a, void *b, const EffectsTransform *from, EffectsTransform *to) override; // 0x3a35b0 eax-ignored: scratch of the copy, no value
-    bool Collide(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from, Vector3 *to,
+    bool Collide(const void *context, const void *state, float radius, const Vector3 *from, Vector3 *to,
                  Vector3 *normal) override;                                                   // 0xcb97a0
     bool Slot6(uint32_t, uint32_t, uint32_t) override;                                        // 0x1474a0
     // 7 (ret 0x10): the world test on world-space points: `to` corrected and `normal` written on a hit.

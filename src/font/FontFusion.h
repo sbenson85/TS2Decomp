@@ -28,6 +28,7 @@ enum : int32_t {
     kErrGreyLevel = 0x2713,      // T2K_RenderGlyph: a grey level above 5
     kErrGlyphNotFound = 0x2715,  // no glyph for the code or index
     kErrBadT2KStamp = 0x2717,    // DeleteT2K on something that isn't a T2K object
+    kErrMemAllocFailed = 0x2718, // tsi_NewMemhandler allocation or FreeType init failed
     kErrBadMemhandler = 0x2723,  // a memory handler whose stamp is wrong
     kErrUnsupportedCmap = 0x2725, // the chosen cmap subtable has a format other than 0, 2, 4 or 6
     kErrRead = 0x2728,           // the input stream's reader failed
@@ -94,12 +95,13 @@ struct Sfnt {
     uint8_t reservedC4[8];
     Memhandler *mem;              // +0xcc
     uint8_t reservedD0[8];
-    uint32_t field_d8;            // +0xd8: 1 (NewT2K copies it to T2K +0x58)
+    uint32_t logicalFontCount;    // +0xd8: 1, or a TrueType collection's number of fonts (0x918f6e; the shim keeps 1)
     // ---- ours ----
     SfntState *state;             // +0xdc
 };
 static_assert(offsetof(Sfnt, head) == 0x40 && offsetof(Sfnt, preferredPlatform) == 0x78 &&
               offsetof(Sfnt, isFixedPitch) == 0x80 && offsetof(Sfnt, input) == 0xc0 && offsetof(Sfnt, mem) == 0xcc &&
+              offsetof(Sfnt, logicalFontCount) == 0xd8 &&
               offsetof(Sfnt, state) == 0xdc);
 
 // Font Fusion's T2K scaler: the font at a size and the last glyph rendered.
@@ -107,14 +109,17 @@ struct T2K {
     uint32_t stamp1;                    // +0x00: kT2KStamp1
     Memhandler *mem;                    // +0x04
     int32_t matrix[4];                  // +0x08: the normalised transform (16.16): xx, xy, yx, yy
-    uint32_t field_18;
+    void *glyphBits;                    // +0x18: the renderer's two bits a glyph (0x91bfa3; null in the shim)
     uint32_t isIdentity;                // +0x1c: the matrix is the identity (the metrics skip it)
     uint8_t reserved20[0x28];
-    uint32_t field_48;                  // +0x48: cGZFont sets 1
-    uint32_t field_4c;
+    // The bitmap's grey bytes, 0 to 126 from the scan converter, are to be spread over 0 to 255: the original's renderer makes
+    // each v 2 * v + v / 32 (0x92770e). cGZFont sets it to 1 when it opens a face. The shim's are 0 to 255 anyway and it
+    // doesn't read this.
+    uint32_t mUnidentified48;           // +0x48
+    const uint8_t *greyRemapTable;      // +0x4c: without +0x48, maps each grey byte (0x927743; null in the shim)
     char *nameString8;                  // +0x50: the last T2K_GetNameString's 8-bit result (null: none)
     uint16_t *nameString16;             // +0x54: ... its 16-bit result
-    uint32_t field_58;                  // +0x58: sfnt +0xd8
+    uint32_t logicalFontCount;          // +0x58: the sfnt's
     uint32_t isFixedPitch;              // +0x5c
     uint16_t firstCharCode;             // +0x60
     uint16_t lastCharCode;              // +0x62
@@ -129,8 +134,9 @@ struct T2K {
     int32_t xUnderlineThickness, yUnderlineThickness; // +0x98
     uint32_t verticalMetricsAreValid;   // +0xa0
     int32_t vertical[10];               // +0xa4
-    uint32_t field_cc;
     // The last rendered glyph.
+    // +0xcc: 1 for an outline (0x91caa2); 0 for an embedded bitmap that only has vertical metrics (0x91c2dc)
+    uint32_t horizontalGlyphMetricsAreValid;
     int32_t xAdvanceWidth16Dot16;       // +0xd0: whole pixels
     int32_t yAdvanceWidth16Dot16;       // +0xd4
     int32_t xLinearAdvanceWidth16Dot16; // +0xd8: the unrounded advance
@@ -140,7 +146,7 @@ struct T2K {
     uint8_t reservedE8[0x1c];
     void *glyph;                        // +0x104: Font Fusion's glyph outline (the shim keeps none)
     uint16_t glyphIndex;                // +0x108
-    uint16_t field_10a;
+    uint8_t reserved10a[2];
     uint32_t width;                     // +0x10c: the bitmap, in pixels
     uint32_t height;                    // +0x110
     int32_t rowBytes;                   // +0x114
@@ -151,13 +157,14 @@ struct T2K {
     int32_t xPixelsPerEm16Dot16, yPixelsPerEm16Dot16; // +0x12c
     int32_t xScale, yScale;             // +0x134: pixels per font unit (16.16)
     uint8_t reserved13c[0x28];
-    int32_t field_164;                  // +0x164
+    // +0x164: half a font unit at the smaller size, in 26.6 pixels; the scan converter takes it, at most 16 (0x92860e)
+    int32_t halfFontUnit26Dot6;
     uint8_t reserved168[0x10];
     uint32_t enableSbits;               // +0x178
     uint16_t unitsPerEm;                // +0x17c
-    uint16_t field_17e;
+    uint8_t reserved17e[2];
     Sfnt *font;                         // +0x180
-    uint32_t field_184;
+    uint8_t reserved184[4];             // NewT2K clears it
     uint32_t stamp2;                    // +0x188: kT2KStamp2
     // ---- ours ----
     T2KState *state;                    // +0x18c
@@ -167,7 +174,10 @@ static_assert(offsetof(T2K, nameString8) == 0x50 && offsetof(T2K, isFixedPitch) 
               offsetof(T2K, xMaxLinearAdvanceWidth) == 0x80 && offsetof(T2K, xAdvanceWidth16Dot16) == 0xd0 &&
               offsetof(T2K, fTop26Dot6) == 0xe0 && offsetof(T2K, fLeft26Dot6) == 0xe4 && offsetof(T2K, glyph) == 0x104 &&
               offsetof(T2K, width) == 0x10c && offsetof(T2K, baseAddr) == 0x118 && offsetof(T2K, xPixelsPerEm) == 0x124 &&
-              offsetof(T2K, field_164) == 0x164 && offsetof(T2K, unitsPerEm) == 0x17c && offsetof(T2K, font) == 0x180 &&
+              offsetof(T2K, glyphBits) == 0x18 && offsetof(T2K, greyRemapTable) == 0x4c &&
+              offsetof(T2K, logicalFontCount) == 0x58 && offsetof(T2K, horizontalGlyphMetricsAreValid) == 0xcc &&
+              offsetof(T2K, halfFontUnit26Dot6) == 0x164 && offsetof(T2K, unitsPerEm) == 0x17c &&
+              offsetof(T2K, font) == 0x180 &&
               offsetof(T2K, stamp2) == 0x188 && offsetof(T2K, state) == 0x18c);
 
 constexpr uint32_t kT2KStamp1 = 0x5a1234a5;

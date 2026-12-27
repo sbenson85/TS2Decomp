@@ -6,6 +6,7 @@
 
 #include "compgeom/ConvexMath.h"
 #include "game/game.h"
+#include "gz/cFloatEvents.h"
 #include "gz/cIGZCOM.h"
 #include "misc/SmallVirtuals.h"
 #include "rz/StaticGetters.h"
@@ -47,7 +48,7 @@ float Sin(float angle) { return float(std::sin(double(angle))); }
 
 template <class T> void Create(uint32_t classId, T **out)
 {
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, T::kIid, reinterpret_cast<void **>(out));
+    GZCOM()->GetClassObject(classId, T::kIid, reinterpret_cast<void **>(out));
 }
 
 } // namespace
@@ -170,7 +171,6 @@ cIGeometryNode **MakeSphereMesh(cIGeometryNode **out, float radius, uint32_t seg
     const uint32_t stride = segments + 1;
     uint32_t base = 0;
     for (uint32_t row = 0; row < half; ++row, base += stride) {
-        if (segments == 0) continue;
         const uint32_t next = base + stride;
         const bool full = int32_t(row) < lastRow;
         for (uint32_t k = 0; k < segments; ++k) {
@@ -193,7 +193,6 @@ constexpr uint32_t kShapeRefNodeClass = 0x65245517;
 constexpr uint32_t kRangeAttribute = 0x0a5622e9;
 constexpr uint32_t kConeAngleAttribute = 0x29de5328;
 constexpr uint32_t kConeAngle2Attribute = 0x49de5331;
-constexpr uint32_t kScalarEventVTable = 0xdb07f4; // the game's nGZEvent::cScalarEvent<float>
 constexpr uint32_t kPointLightType = 2, kSpotLightType = 3;
 constexpr uint32_t kPointLightFlag = 4, kSpotLightFlag = 8;
 constexpr uint32_t kBoundSegments = 32;
@@ -217,36 +216,27 @@ struct NodeRange {
     bool AtEnd() { return mCursor->IsEqual(mEnd); } // receiver: cISceneNodeIterator (slot 4)
 };
 
-// The game's cScalarEvent<float> an attribute is read into (the node's slot 10).
-struct ScalarEvent {
-    const void *mVTable;
-    float mValue;
-};
-
-uint32_t WordOf(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
 nRZSceneGraph::cBranchNodesIIDFilter MakeFilter(uint32_t iid)
 {
-    return {&ts2_rva_e7cf54, iid}; // the inline constructor 0xaea7a0's two words
+    return nRZSceneGraph::cBranchNodesIIDFilter(iid); // the inline constructor 0xaea7a0's two words
 }
 
-// The node's attribute `id` read into a scalar event. ORIGINAL-BUG: the value is not set first, so a node that does not
-// write it leaves what the stack held.
+// The node's attribute `id` read into a scalar event. ORIGINAL-BUG: 0xaeac50's helper does not set the value first, so a
+// node that does not write it leaves what the stack held; ours reads 0 there (an indeterminate read is not worth keeping).
 float ReadScalar(cILightRefNode *node, uint32_t id)
 {
-    ScalarEvent event;
-    event.mVTable = GameAddress<const void>(kScalarEventVTable);
-    node->GetAttribute(WordOf(&event), id, 0); // receiver: the light-ref node (slot 10)
+    nGZEvent::cFloatEvent event;
+    node->GetAttribute(nGZEvent::AsAttributeValue(&event), id, 0); // receiver: the light-ref node (slot 10)
     return event.mValue;
 }
 
 // The bound mesh given to the shape (lod 0) under `material`, the shape to the shape-ref node, the mesh let go of.
 void AddBound(cIShape *shape, cIShapeRefNode *holder, cIGeometryNode *mesh, const char *material)
 {
-    shape->AddPart(reinterpret_cast<cIGZUnknown *>(mesh), 0); // receiver: cIShape (slot 41)
+    shape->AddPart(static_cast<cIGZUnknown *>(mesh), 0); // receiver: cIShape (slot 41)
     shape->BindMaterial(material, kSubset);                   // receiver: cIShape (slot 34)
     holder->AddShape(shape);                                  // receiver: cIShapeRefNode (slot 94)
-    if (mesh) reinterpret_cast<cIGZUnknown *>(mesh)->Release();
+    if (mesh) static_cast<cIGZUnknown *>(mesh)->Release();
 }
 
 } // namespace
@@ -256,9 +246,9 @@ void RebuildLightBounds(cICompositionTreeNode *scene, uint32_t flags)
     nRZSceneGraph::cBranchNodesIIDFilter shapes = MakeFilter(cIShapeRefNode::kIid);
     {
         NodeRange range;
-        scene->MakeIterator44(&range, 0, WordOf(&shapes)); // receiver: the scene (slot 44)
+        scene->MakeIterator44(&range, 0, &shapes); // receiver: the scene (slot 44)
         while (!range.AtEnd()) {
-            auto *const node = reinterpret_cast<cICompositionTreeNode *>(range.mCursor->Get()); // receiver: cISceneNodeIterator
+            auto *const node = static_cast<cICompositionTreeNode *>(range.mCursor->Get()); // receiver: cISceneNodeIterator
             const char *const tag = GetNodeTag(node);
             if (tag && std::strcmp(tag, kBoundTag) == 0) node->GetParent()->RemoveChild(node); // receiver: the node, its parent
             range.mCursor->Next(); // receiver: cISceneNodeIterator
@@ -268,16 +258,16 @@ void RebuildLightBounds(cICompositionTreeNode *scene, uint32_t flags)
             nRZSceneGraph::cBranchNodesIIDFilter lights = MakeFilter(cILightRefNode::kIid);
             {
                 NodeRange lightRange;
-                scene->MakeIterator44(&lightRange, 0, WordOf(&lights)); // receiver: the scene (slot 44)
+                scene->MakeIterator44(&lightRange, 0, &lights); // receiver: the scene (slot 44)
                 while (!lightRange.AtEnd()) {
                     auto *const node = reinterpret_cast<cILightRefNode *>(lightRange.mCursor->Get()); // receiver: cISceneNodeIterator
                     cIShapeRefNode *holder = nullptr;
-                    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+                    GZCOM()
                         ->GetClassObject(kShapeRefNodeClass, cIShapeRefNode::kIid, reinterpret_cast<void **>(&holder));
                     // ORIGINAL-BUG: neither the shape-ref node nor the shape is checked before it is used.
                     SetNodeTag(holder, kBoundTag);
                     cIShape *shape = nullptr;
-                    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+                    GZCOM()
                         ->GetClassObject(cShape::kClassId, cIShape::kIid, reinterpret_cast<void **>(&shape));
                     bool keep = true;
                     if (cILight *const light = node->GetLight()) { // receiver: the light-ref node (slot 95)
@@ -304,10 +294,8 @@ void RebuildLightBounds(cICompositionTreeNode *scene, uint32_t flags)
                     lightRange.mCursor->Next(); // receiver: cISceneNodeIterator
                 }
             }
-            lights.Destruct();
         }
     }
-    shapes.Destruct();
 }
 
 cIGeometryNode **MakeQuadMesh(cIGeometryNode **out, const float *center, const float *size, const float *uvLow,
@@ -381,6 +369,87 @@ cIGeometryNode **MakeBoxMesh(cIGeometryNode **out, const float *low, const float
         mesh->MarkUnknown();
         mesh->AddNormalIndex(face);
         mesh->AddPositionIndices(4, kFaces[face], 0);
+        mesh->CommitGroup();
+    }
+    mesh->Finish();
+    if (mesh) mesh->Release();
+    return out;
+}
+
+// 0xaefdf0 (lane 261219ao)
+cIGeometryNode **MakeSegmentBoxMesh(cIGeometryNode **out, const float *start, const float *end, float width)
+{
+    *out = nullptr;
+    Create(kGeometryNodeClass, out);
+    cIIndexedMeshBuilder *mesh = nullptr;
+    Create(kIndexedMeshBuilderClass, &mesh);
+    // ORIGINAL-BUG: neither the node nor the mesh is checked.
+    (*out)->AddPart(mesh);
+
+    const float dx = SubS(end[0], start[0]);
+    const float dy = SubS(end[1], start[1]);
+    const float dz = SubS(end[2], start[2]);
+    const float lenSq = AddS(AddS(MulS(dy, dy), MulS(dx, dx)), MulS(dz, dz));
+    const float len = static_cast<float>(std::sqrt(static_cast<double>(lenSq)));
+    const float invLen = DivS(1.0f, len);
+
+    const float a[3] = {MulS(dx, invLen), MulS(dy, invLen), MulS(invLen, dz)};
+    const double azD = static_cast<double>(a[2]);
+    const bool useZ = (azD > 0.01) || (-0.01 > azD);
+    const float ref[3] = {0.0f, useZ ? 0.0f : 1.0f, useZ ? 1.0f : 0.0f};
+
+    const float u[3] = {
+        SubS(MulS(a[1], ref[2]), MulS(a[2], ref[1])),
+        SubS(MulS(a[2], ref[0]), MulS(a[0], ref[2])),
+        SubS(MulS(a[0], ref[1]), MulS(a[1], ref[0])),
+    };
+    const float v[3] = {
+        SubS(MulS(u[1], a[2]), MulS(a[1], u[2])),
+        SubS(MulS(a[0], u[2]), MulS(u[0], a[2])),
+        SubS(MulS(u[0], a[1]), MulS(a[0], u[1])),
+    };
+
+    mesh->Reset(false);
+
+    const float halfW = MulS(width, 0.5f);
+    const float hu[3] = {MulS(u[0], halfW), MulS(u[1], halfW), MulS(u[2], halfW)};
+    const float hv[3] = {MulS(v[0], halfW), MulS(v[1], halfW), MulS(v[2], halfW)};
+
+    // Emit the 4 corners around `end`, then the 4 corners around `start`.
+    const float *const endpoints[2] = {end, start};
+    for (int ei = 0; ei < 2; ++ei) {
+        const float *const ep = endpoints[ei];
+        const float plusV[3] = {AddS(ep[0], hv[0]), AddS(ep[1], hv[1]), AddS(ep[2], hv[2])};
+        const float p0[3] = {AddS(plusV[0], hu[0]), AddS(plusV[1], hu[1]), AddS(plusV[2], hu[2])};
+        const float p1[3] = {SubS(plusV[0], hu[0]), SubS(plusV[1], hu[1]), SubS(plusV[2], hu[2])};
+        mesh->AddPosition(p0);
+        mesh->AddPosition(p1);
+
+        const float minusV[3] = {SubS(ep[0], hv[0]), SubS(ep[1], hv[1]), SubS(ep[2], hv[2])};
+        const float p2[3] = {AddS(minusV[0], hu[0]), AddS(minusV[1], hu[1]), AddS(minusV[2], hu[2])};
+        const float p3[3] = {SubS(minusV[0], hu[0]), SubS(minusV[1], hu[1]), SubS(minusV[2], hu[2])};
+        mesh->AddPosition(p2);
+        mesh->AddPosition(p3);
+    }
+
+    const float negU[3] = {Negated(u[0]), Negated(u[1]), Negated(u[2])};
+    const float negV[3] = {Negated(v[0]), Negated(v[1]), Negated(v[2])};
+    const float negA[3] = {Negated(a[0]), Negated(a[1]), Negated(a[2])};
+    mesh->AddNormal(negU);
+    mesh->AddNormal(u);
+    mesh->AddNormal(negV);
+    mesh->AddNormal(v);
+    mesh->AddNormal(negA);
+    mesh->AddNormal(a);
+
+    mesh->SetGroupName("subset0");
+    static const uint32_t kFaces[6][4] = {
+        {1, 3, 7, 5}, {2, 0, 4, 6}, {3, 2, 6, 7}, {0, 1, 5, 4}, {4, 5, 7, 6}, {2, 3, 1, 0},
+    };
+    for (uint32_t face = 0; face < 6; ++face) {
+        mesh->MarkUnknown();
+        mesh->AddNormalIndex(face);
+        for (uint32_t corner : kFaces[face]) mesh->AddPositionIndex(corner);
         mesh->CommitGroup();
     }
     mesh->Finish();

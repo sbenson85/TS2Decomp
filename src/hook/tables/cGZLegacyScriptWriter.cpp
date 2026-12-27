@@ -55,6 +55,8 @@ const HookSpec kHooks[] = {
     {"LegacyScript_WriteWindowAttributes", 0x86f2b8, 32, 0xbe144b01, reinterpret_cast<void *>(&WriteWindowAttributes)},
     {"LegacyScript_WriteFileBrowserAttributes", 0x87117a, 32, 0x1f19091f, reinterpret_cast<void *>(&WriteFileBrowserAttributes)},
     {"LegacyScript_WriteGridAttributes", 0x873913, 32, 0x1991dc2e, reinterpret_cast<void *>(&WriteGridAttributes)},
+    {"WriteOptionItem", 0x86ea36, 32, 0x08f67a86, reinterpret_cast<void *>(&WriteOptionItem)},
+    {"WriteWindowPropertyVisitor", 0x86e7aa, 32, 0xbe16b10f, reinterpret_cast<void *>(&WriteWindowPropertyVisitor)},
 };
 REGISTER_HOOKS(kHooks);
 

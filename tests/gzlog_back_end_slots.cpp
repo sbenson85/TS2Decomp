@@ -7,6 +7,7 @@
 #include "difftest.h"
 #include "game/vtable.h"
 #include "rz/nGZLog.h"
+#include "vt_pairs.h"
 
 #include <climits>
 #include <cstring>
@@ -18,7 +19,9 @@
 
 namespace {
 
-using Cob = nGZLog::cLogOutputBackEnd;
+using Cob = nGZLog::cOutputBackEnd;
+using Record = nGZLog::cIGZLogRecord;
+constexpr size_t kSlotDeletingDestructor = 24;
 using Str = std::string;
 
 // Recorded fake calls, in order: (kind, detail). Each side of a case clears them first.
@@ -123,7 +126,7 @@ ObVTable RecordingSlots(const difftest::Context &ctx)
 {
     ObVTable v = OriginalSlots(ctx);
     v.slots[1] = reinterpret_cast<void *>(&FakeAddRef);
-    v.slots[Cob::kSlotDelete] = reinterpret_cast<void *>(&FakeDelete);
+    v.slots[kSlotDeletingDestructor] = reinterpret_cast<void *>(&FakeDelete);
     return v;
 }
 
@@ -160,17 +163,21 @@ Init RandomInit(std::mt19937 &rng)
     return s;
 }
 
-// Heap objects with the fields filled in. Unused bytes are 0xCC so a stray read shows up.
+// Puts a fake in a counted member without AddRef (the fixture holds it; the objects are freed without destructors).
+template <class T> void Place(cRZAutoRefCount<T> &member, void *object) { std::memcpy(&member, &object, sizeof object); }
+
+// Heap objects with the fields filled in, both sides under the same recording table (the original's slots with the
+// object's own AddRef and deleting destructor faked). Unused bytes are 0xCC so a stray read shows up.
 Cob *Make(const void *vtable, const Init &s)
 {
     auto *p = static_cast<Cob *>(::operator new(sizeof(Cob)));
     std::memset(static_cast<void *>(p), 0xCC, sizeof(Cob));
-    p->mVTable = const_cast<void *>(vtable);
+    std::memcpy(static_cast<void *>(p), &vtable, sizeof vtable);
     p->mRefCount = s.refs;
-    p->mFilter = s.filter;
-    p->mFormatter = s.gate;
+    Place(p->mFilter, s.filter);
+    Place(p->mFormatter, s.gate);
     p->mEnabled = s.enabled;
-    p->mFlag = s.flag;
+    p->mSynchronous = s.flag;
     p->mInterval = s.interval;
     p->mCounter = s.counter;
     new (&p->mText.mString) Str(s.text);
@@ -186,8 +193,8 @@ void Free(Cob *p)
 // Compares the fields the reimplemented functions can change, the string including its capacity.
 bool SameObject(const Cob *x, const Cob *y)
 {
-    return x->mVTable == y->mVTable && x->mRefCount == y->mRefCount && x->mFilter == y->mFilter &&
-           x->mFormatter == y->mFormatter && x->mEnabled == y->mEnabled && x->mFlag == y->mFlag &&
+    return vtpair::WordAt(x) == vtpair::WordAt(y) && x->mRefCount == y->mRefCount && x->mFilter.Get() == y->mFilter.Get() &&
+           x->mFormatter.Get() == y->mFormatter.Get() && x->mEnabled == y->mEnabled && x->mSynchronous == y->mSynchronous &&
            x->mInterval == y->mInterval && x->mCounter == y->mCounter && x->mText.mString == y->mText.mString &&
            x->mText.mString.size() == y->mText.mString.size() && x->mText.mString.capacity() == y->mText.mString.capacity();
 }
@@ -230,7 +237,7 @@ DIFF_TEST(GZLog_OutputBackEnd_SetText, 0xc9f4f4)
         gSelf = a;
         Str *ra = orig(a, nullptr, text.c_str());
         gSelf = b;
-        Str *rb = b->SetName(text.c_str());
+        Str *rb = b->Cob::SetName(text.c_str());
         ++ctx.cases;
         if (RelTo(ra, a) != RelTo(rb, b)) ctx.Fail("SetText return: original %u, ours %u", RelTo(ra, a), RelTo(rb, b));
         if (!SameObject(a, b) || a->mText.mString != text) ctx.Fail("SetText object state differs for text '%s'", text.c_str());
@@ -251,7 +258,7 @@ DIFF_TEST(GZLog_OutputBackEnd_GetText, 0xc9f4ad)
         gSelf = a;
         const char *ra = orig(a, nullptr);
         gSelf = b;
-        const char *rb = b->Name();
+        const char *rb = b->Cob::Name();
         ++ctx.cases;
         // Short strings are returned as a pointer into the object, long ones as a heap pointer: compare which, and the text.
         bool inlineA = ra == reinterpret_cast<const char *>(a) + 0x18, inlineB = rb == reinterpret_cast<const char *>(b) + 0x18;
@@ -276,9 +283,9 @@ DIFF_TEST(GZLog_OutputBackEnd_SetFlag, 0xc9f4fc)
             gSelf = a;
             orig(a, nullptr, arg);
             gSelf = b;
-            b->SetSynchronous(static_cast<uint8_t>(arg));
+            b->Cob::SetSynchronous(static_cast<uint8_t>(arg));
             ++ctx.cases;
-            if (!SameObject(a, b) || a->mFlag != static_cast<uint8_t>(low)) ctx.Fail("SetFlag(%08x): flag %02x vs %02x", arg, a->mFlag, b->mFlag);
+            if (!SameObject(a, b) || a->mSynchronous != static_cast<uint8_t>(low)) ctx.Fail("SetFlag(%08x): flag %02x vs %02x", arg, a->mSynchronous, b->mSynchronous);
             Free(a);
             Free(b);
         }
@@ -303,7 +310,7 @@ DIFF_TEST(GZLog_OutputBackEnd_TickEveryN, 0xc9f446)
         gSelf = a;
         bool ra = orig(a, nullptr);
         gSelf = b;
-        bool rb = b->FlushDue();
+        bool rb = b->Cob::FlushDue();
         ++ctx.cases;
         if (ra != rb) ctx.Fail("TickEveryN(count %u, interval %d): original %d, ours %d", s.counter, s.interval, ra, rb);
         if (!SameObject(a, b)) ctx.Fail("TickEveryN(count %u, interval %d): counter %u vs %u", s.counter, s.interval, a->mCounter, b->mCounter);
@@ -329,7 +336,7 @@ DIFF_TEST(GZLog_OutputBackEnd_Release, 0xc9f4dd)
         Events ea = gEvents;
         gSelf = b;
         gEvents.clear();
-        uint32_t rb = b->Release();
+        uint32_t rb = b->Cob::Release();
         Events eb = gEvents;
         ++ctx.cases;
         if (ra != rb || ea != eb) ctx.Fail("Release(refs %u): return %u vs %u, %zu vs %zu calls", s.refs, ra, rb, ea.size(), eb.size());
@@ -357,7 +364,7 @@ DIFF_TEST(GZLog_OutputBackEnd_QueryInterface, 0xc9f4b9)
         Events ea = gEvents;
         gSelf = b;
         gEvents.clear();
-        bool rb = b->QueryInterface(riid, &pb);
+        bool rb = b->Cob::QueryInterface(riid, &pb);
         Events eb = gEvents;
         ++ctx.cases;
         // What *ppv holds: this, or the untouched sentinel (compared by value, since it is not in the object).
@@ -389,7 +396,7 @@ DIFF_TEST(GZLog_OutputBackEnd_AcceptFilter3, 0xc9f45b)
         Events ea = gEvents;
         gSelf = b;
         gEvents.clear();
-        bool rb = b->AcceptFirst(arg);
+        bool rb = b->Cob::AcceptFirst(reinterpret_cast<Record *>(static_cast<uintptr_t>(arg)));
         Events eb = gEvents;
         ++ctx.cases;
         if (ra != rb || ea != eb) ctx.Fail("AcceptFilter3: %d vs %d, %zu vs %zu calls", ra, rb, ea.size(), eb.size());
@@ -417,7 +424,7 @@ DIFF_TEST(GZLog_OutputBackEnd_AcceptFilter4, 0xc9f484)
         Events ea = gEvents;
         gSelf = b;
         gEvents.clear();
-        bool rb = b->Accept(arg);
+        bool rb = b->Cob::Accept(reinterpret_cast<Record *>(static_cast<uintptr_t>(arg)));
         Events eb = gEvents;
         ++ctx.cases;
         if (ra != rb || ea != eb) ctx.Fail("AcceptFilter4: %d vs %d, %zu vs %zu calls", ra, rb, ea.size(), eb.size());
@@ -445,7 +452,7 @@ DIFF_TEST(GZLog_OutputBackEnd_Forward, 0xc9f405)
         Events ea = gEvents;
         gSelf = b;
         gEvents.clear();
-        uint32_t rb = b->GroupLevel(arg);
+        uint32_t rb = b->Cob::GroupLevel(reinterpret_cast<const char *>(static_cast<uintptr_t>(arg)));
         Events eb = gEvents;
         ++ctx.cases;
         if (ra != rb || ea != eb) ctx.Fail("Forward(%u): return %u vs %u, %zu vs %zu calls", arg, ra, rb, ea.size(), eb.size());
@@ -472,7 +479,7 @@ DIFF_TEST(GZLog_FormatterText_SetText, 0xc9e41e)
         gSelf = fa;
         Str *ra = orig(fa, nullptr, text.c_str());
         gSelf = fb;
-        Str *rb = reinterpret_cast<nGZLog::cLogFormatterText *>(fb)->SetName(text.c_str());
+        Str *rb = reinterpret_cast<nGZLog::cGZLogFormatterText *>(fb)->nGZLog::cGZLogFormatterText::SetName(text.c_str());
         ++ctx.cases;
         auto *sa = reinterpret_cast<Str *>(fa + 0x10);
         auto *sb = reinterpret_cast<Str *>(fb + 0x10);
@@ -487,9 +494,10 @@ DIFF_TEST(GZLog_Service_OnTick, 0xc9dd3a)
 {
     using Fn = bool(__fastcall *)(void *, void *, uint32_t);
     auto orig = ctx.Original<Fn>(0xc9dd3a);
+    constexpr size_t kServiceFace = 0x1c; // the cIService face
     // The subobject's vtable: the original's, with slots 26 and 29 (the calls OnTick makes) faked.
     void *slotsA[30], *slotsB[30];
-    std::memcpy(slotsA, ctx.image.At(nGZLog::cLogService::kServiceVTable), sizeof(slotsA));
+    std::memcpy(slotsA, ctx.image.At(nGZLog::cService::kServiceVTable), sizeof(slotsA));
     std::memcpy(slotsB, slotsA, sizeof(slotsA));
     slotsA[26] = slotsB[26] = reinterpret_cast<void *>(&FakeSub26);
     slotsA[29] = slotsB[29] = reinterpret_cast<void *>(&FakeSub29);
@@ -498,8 +506,8 @@ DIFF_TEST(GZLog_Service_OnTick, 0xc9dd3a)
         alignas(8) uint8_t sa[0x80], sb[0x80];
         std::memset(sa, 0xCC, sizeof(sa));
         std::memset(sb, 0xCC, sizeof(sb));
-        *reinterpret_cast<void **>(sa + nGZLog::cLogService::kServiceSubobjectOffset) = slotsA;
-        *reinterpret_cast<void **>(sb + nGZLog::cLogService::kServiceSubobjectOffset) = slotsB;
+        *reinterpret_cast<void **>(sa + kServiceFace) = slotsA;
+        *reinterpret_cast<void **>(sb + kServiceFace) = slotsB;
         uint32_t arg = rng();
         gSelf = sa;
         gEvents.clear();
@@ -507,7 +515,7 @@ DIFF_TEST(GZLog_Service_OnTick, 0xc9dd3a)
         Events ea = gEvents;
         gSelf = sb;
         gEvents.clear();
-        bool rb = nGZLog::cLogServiceAdapters::OnTick(reinterpret_cast<nGZLog::cLogService *>(sb), nullptr, arg);
+        bool rb = nGZLog::cServiceAdapters::OnTick(reinterpret_cast<nGZLog::cService *>(sb), nullptr, arg);
         Events eb = gEvents;
         ++ctx.cases;
         if (ra != rb || ea != eb) ctx.Fail("OnTick(%u): %d vs %d, %zu vs %zu calls", arg, ra, rb, ea.size(), eb.size());

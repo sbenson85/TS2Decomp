@@ -41,9 +41,9 @@ void DestroyH5(const H5Static &e)
     case K::TryEnterLoader: rz::TryEnterCriticalSectionLoader::Unload(); break;
     case K::ShellLoader: rz::ShellExecuteLoader::Unload(); break;
     case K::MemoryReport:
-        OriginalFunction<void(__thiscall *)(void *), 0xc69888>()(GameAddress<void>(e.storage)); // ~cRZMemoryReport
+        cRZMemoryReportAdapters::DestructReport(GameAddress<cRZMemoryReport>(e.storage), nullptr);
         break;
-    case K::MemoryHook: GameAddress<cRZMemoryHook>(e.storage)->Destruct(); break;
+    case K::MemoryHook: GameAddress<cRZMemoryHook>(e.storage)->~cRZMemoryHook(); break;
     default: break; // MmxTables: nothing
     }
 }
@@ -88,8 +88,8 @@ void __cdecl InitH5(const void *h5Static)
         *GameAddress<math::Quaternion>(e.storage) = *b.PreMultiplyNormalised(&a);
         break;
     }
-    case K::MemoryReport: GameAddress<cRZMemoryReport>(e.storage)->Construct(); break;
-    case K::MemoryHook: GameAddress<cRZMemoryHook>(e.storage)->Construct(GameAddress<const char>(kMemoryHookText)); break;
+    case K::MemoryReport: cRZMemoryReportAdapters::ConstructReport(GameAddress<void>(e.storage), nullptr); break;
+    case K::MemoryHook: cRZMemoryReportAdapters::ConstructHook(GameAddress<void>(e.storage), nullptr, GameAddress<const char>(kMemoryHookText)); break;
     case K::MmxTables: GameAddress<MmxResampleTables>(e.storage)->Construct(); break;
     }
     if (e.thunk) BoundAtExit()(kH5Thunks[&e - kH5]);

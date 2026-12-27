@@ -27,11 +27,13 @@
 #include "rz/RZMessageServer.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "fuzz_helpers.h"
 #include "game_allocator.h"
 #include "stack_out.h"
 #include "ts_persist_world.h"
 
 #include "app/AppInit.h"
+#include "cas/cTSProductPatternFactory.h"
 #include "game/game.h"
 #include "gz/cGZAny.h"
 #include "rz/GeneralAllocator.h"
@@ -42,11 +44,19 @@
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSCatalog.h"
+#include "ts/cTSCatalogPatternKey.h"
+#include "ts/cTSProductBuildStructuresParser.h"
+#include "ts/cTSProductCatalogObjects.h"
+#include "ts/cTSProductCatalogObjectsParser.h"
+#include "ts/cTSProductPartition.h"
+#include "ts/cTSProductPartitionParser.h"
+#include "ts/cTSProductPatternTerrainParser.h"
 
 #include <windows.h>
 
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -575,12 +585,6 @@ template <uint32_t Rva> void *__fastcall ParserCtor(void *memory, void *, uint32
     Ev({evCtor, Rva, arg});
     return p;
 }
-constexpr uint32_t kParserCtors[] = {0xc18a8b, 0xc0e98b, 0xc0e8f2, 0xc19b92, 0xc1a432, 0xc1ab57, 0xc1b0ff,
-                                     0xc1bd0c, 0xc1c34f, 0xc1c9a7, 0xc1d540, 0xc1da3d, 0xc1e16d};
-template <size_t... I> std::vector<std::pair<uint32_t, void *>> ParserCtorStands(std::index_sequence<I...>)
-{
-    return {{kParserCtors[I], reinterpret_cast<void *>(&ParserCtor<kParserCtors[I]>)}...};
-}
 void FillParserVtables()
 {
     for (auto &vt : gParserVt) FillTraps(vt);
@@ -670,7 +674,7 @@ void BuildPool(uint32_t seed)
         gRoleStart[role] = at;
         at += kPerRole[role];
     }
-    const char *special = GameAddress<const char>(0x10806a8);
+    const char *special = "aaaaaaaaaaaaaaaaaaaaaaaaa"; // the pattern name AddPattern treats specially (25 characters)
     for (int i = 0; i < kPool; ++i) {
         Product &p = gPool[i];
         std::memset(static_cast<void *>(&p), 0, sizeof(p));
@@ -816,6 +820,11 @@ void PushMap(Blob &b, const ProductIdMap &m)
     b.push_back(uint32_t(m.size()));
     for (const auto &e : m) b.insert(b.end(), {Norm(e.first), NormPtr(e.second.Get())});
 }
+void PushMap(Blob &b, const ProductDefinitionMap &m)
+{
+    b.push_back(uint32_t(m.size()));
+    for (const auto &e : m) b.insert(b.end(), {NormPtr(e.first), NormPtr(e.second.Get())});
+}
 void PushMap(Blob &b, const ProductNameMap &m)
 {
     b.push_back(uint32_t(m.size()));
@@ -830,7 +839,8 @@ void Dump(Blob &b, const void *object)
                                    &c->mTerrainPaints, &c->mStairs, &c->mFireplaces, &c->mAwnings, &c->mRoofs, &c->mRoofPatterns,
                                    &c->mExtras, &c->mRootExtras, &c->mUserTools})
         PushRefs(b, *v);
-    for (const ProductIdMap *m : {&c->mObjectsByDefinition, &c->mWallPartsById, &c->mWallsById, &c->mFencesById,
+    PushMap(b, c->mObjectsByDefinition);
+    for (const ProductIdMap *m : {&c->mWallPartsById, &c->mWallsById, &c->mFencesById,
                                   &c->mHalfWallsById, &c->mFenceArchesById, &c->mDeckFoundationsById, &c->mStairsByGuid,
                                   &c->mFireplacesByKey, &c->mAwningsByKey, &c->mRoofsByKey, &c->mRoofPatternsByKey,
                                   &c->mExtrasByGuid, &c->mUserToolsByKey})
@@ -899,17 +909,29 @@ struct Fixture {
         *ctx.image.At<void *>(0x10cc288) = Find(fApp);
 
         patches.Heap();
-        for (const auto &stand : ParserCtorStands(std::make_index_sequence<sizeof(kParserCtors) / sizeof(kParserCtors[0])>{}))
-            patches.Image(stand.first, stand.second);
-        patches.Image(0xc15270, &StandObjectCtor);
-        patches.Image(0xc170be, &StandHalfWallCtor);
-        patches.Image(0xc0e8c8, &StandFactoryCtor);
-        patches.Image(0xc13038, &StandParseFile);
-        patches.Image(0xc130db, &StandPatternKey);
+        // All catalog parsers and product classes are ours: patch both the image's and ours.
+        patches.Both(0xc19b92, &AN_cTSProductWallParser_Constructor, &ParserCtor<0xc19b92>);
+        patches.Both(0xc1a432, &AN_cTSProductFenceParser_Constructor, &ParserCtor<0xc1a432>);
+        patches.Both(0xc1ab57, &AN_cTSProductFenceArchParser_Constructor, &ParserCtor<0xc1ab57>);
+        patches.Both(0xc1b0ff, &AN_cTSProductDeckFoundationParser_Constructor, &ParserCtor<0xc1b0ff>);
+        patches.Both(0xc1bd0c, &AN_cTSProductModularStairsParser_Constructor, &ParserCtor<0xc1bd0c>);
+        patches.Both(0xc1c34f, &AN_cTSProductFireplaceParser_Constructor, &ParserCtor<0xc1c34f>);
+        patches.Both(0xc1c9a7, &AN_cTSProductAwningParser_Constructor, &ParserCtor<0xc1c9a7>);
+        patches.Both(0xc1d540, &AN_cTSProductRoofParser_Constructor, &ParserCtor<0xc1d540>);
+        patches.Both(0xc18a8b, &AN_cTSProductPatternParser_Constructor, &ParserCtor<0xc18a8b>);
+        patches.Both(0xc0e98b, &AN_cTSProductTerrainSculptBrushParser_Constructor, &ParserCtor<0xc0e98b>);
+        patches.Both(0xc0e8f2, &AN_cTSProductTerrainPaintParser_Constructor, &ParserCtor<0xc0e8f2>);
+        patches.Both(0xc170be, &AN_cTSProductHalfWall_Constructor, &StandHalfWallCtor);
+        patches.Both(0xc1da3d, &AN_cTSProductRoofPatternParser_Constructor, &ParserCtor<0xc1da3d>);
+        patches.Both(0xc1e16d, &AN_cTSProductUserToolProxyParser_Constructor, &ParserCtor<0xc1e16d>);
+        patches.Both(0xc15270, &AN_cTSProductObject_Constructor, &StandObjectCtor);
+        patches.Both(0xc0e8c8, &AN_cTSProductPatternFactory_Constructor, &StandFactoryCtor);
+        patches.Both(0xc13038, &tscatalog::ReadCatalogFile, &StandParseFile);
+        patches.Both(0xc130db, &tscatalog::AddPatternEntryProduct, &StandPatternKey);
         patches.Both(0x1c033d, &cRZMessage2Standard::Construct, &StandMessageCtor);
         patches.Both(0x9c5a89, &GetCachedMessageServer, &StandMessageServer);
         patches.Both(0x1c1242, &cRZFile::PathExists, &StandPathExists);
-        patches.Both(0x1d0c60, &appinit::CommonImplSlot5, &StandCommonImpl5);
+        patches.Both(0x1d0c60, &appinit::GetAppOptionList, &StandCommonImpl5);
 
         randomSite = ctx.image.At<uint8_t>(0x1b8bc8);
         std::memcpy(randomSaved, randomSite, 5);
@@ -998,7 +1020,7 @@ std::vector<Op> MakeOps(uint32_t seed, int count)
     //  66 GetRoofPatternAt 0xc1469a, 67 FindRoofPattern 0xc14661, 68 GetDefaultRoofPattern 0x52fd40,
     //  69 RemoveRoofPattern 0xc102fc, 70 GetExtraCount 0xc12fb4, 71 GetExtraAt 0xc12f3d, 72 FindExtra 0xc12f4d,
     //  74 RemoveExtra 0xc10178, 75 GetUserToolCount 0xc13007, 76 GetUserToolAt 0xc148d0, 77 FindUserTool 0xc148ae,
-    //  79 GetSlot79Value 0xc14616, 80 SortFences 0xc14796, 82 AddRoofPattern 0xc0f6c5, 83 AddFence 0xc0ef18,
+    //  79 GetValueScale 0xc14616, 80 SortFences 0xc14796, 82 AddRoofPattern 0xc0f6c5, 83 AddFence 0xc0ef18,
     //  87 ParseHeldPatternKeys 0xc11d1c, 88 AddObjectsFromDefinitions 0xc11cbe, 89 LoadPatterns 0xc11ec4,
     //  90 LoadTerrainBrushes 0xc1276e, 91 LoadTerrainPaints 0xc1256c, 92 LoadWallsAndFences 0xc11df2,
     //  93 LoadWalls 0xc12b83, 94 LoadFences 0xc111c0, 95 LoadFenceArches 0xc10e7d, 96 LoadDeckFoundations 0xc11650,
@@ -1251,3 +1273,61 @@ DIFF_TEST(Catalog_Load, 0xc109b4) { RunSeeds(ctx, 1, 120, 0); }
 // filter cPatternParsingFilter: IsKeyIncluded 0xc10965, Release 0x72c480, the destructor 0xc0ed68), FindFirstKnownSegment
 // 0xc1061d, GetRandomRootExtra 0xc105e0, Shutdown 0xc14786, the loaders and passes called directly, reloads.
 DIFF_TEST(Catalog_Slots, 0xc0fb91) { RunSeeds(ctx, 1000, 160, 60); }
+
+namespace {
+
+uint32_t gFilterAddRefs = 0;
+uint32_t __fastcall CountedFilterAddRef(cPatternParsingFilter *filter, void *)
+{
+    ++gFilterAddRefs;
+    return ++filter->mRefCount;
+}
+
+} // namespace
+
+// The filter's QueryInterface, slot 0 of its table 0xe91fe4 (the body is folded with that of an unrelated class). The
+// original's object is laid by hand, as slots 7 and 87 build theirs: the table and a count. Each side calls through a copy of
+// its own table with a counting AddRef in slot 1.
+DIFF_TEST(PatternParsingFilter_QueryInterface, 0x72baec)
+{
+    constexpr uint32_t kFilterVTable = 0xe91fe4;
+    constexpr unsigned kSlots = 5;
+    constexpr uint32_t kIid = cPatternParsingFilter::kInterfaceId;
+    using Fn = bool(__thiscall *)(void *, uint32_t, void **);
+    int answered = 0, refused = 0;
+    for (const uint32_t seed : fuzz::Seeds(200)) {
+        uint32_t summary[2][4];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 rng(seed);
+            cPatternParsingFilter filter;
+            void **own;
+            std::memcpy(&own, &filter, sizeof(own));
+            void *table[kSlots];
+            std::memcpy(table, side ? own : GameAddress<void *>(kFilterVTable), sizeof(table));
+            if (side == 0 && table[0] != GameAddress<void>(0x72baec)) ctx.Fail("slot 0 of the game's table is another function");
+            table[1] = reinterpret_cast<void *>(&CountedFilterAddRef);
+            void **const copy = table;
+            std::memcpy(static_cast<void *>(&filter), &copy, sizeof(copy));
+            const uint32_t count = rng();
+            filter.mRefCount = count;
+
+            const uint32_t ids[] = {0, 1, 2, kIid, kIid - 1, kIid + 1, rng()};
+            const uint32_t id = ids[rng() % std::size(ids)];
+            void *out = nullptr;
+            gFilterAddRefs = 0;
+            summary[side][0] = reinterpret_cast<Fn>(table[0])(&filter, id, &out);
+            summary[side][1] = out ? static_cast<uint32_t>(static_cast<uint8_t *>(out) - reinterpret_cast<uint8_t *>(&filter)) : 0xffffffff;
+            summary[side][2] = gFilterAddRefs;
+            summary[side][3] = filter.mRefCount - count;
+            std::memcpy(static_cast<void *>(&filter), &own, sizeof(own));
+        }
+        ++ctx.cases;
+        ++(summary[0][0] ? answered : refused);
+        for (int k = 0; k < 4; ++k) {
+            if (summary[0][k] != summary[1][k])
+                ctx.Fail("filter QueryInterface seed %u field %d: original %08x ours %08x", seed, k, summary[0][k], summary[1][k]);
+        }
+    }
+    fuzz::RequireOccurred(ctx, "an interface answered", answered, 20);
+    fuzz::RequireOccurred(ctx, "an interface refused", refused, 20);
+}

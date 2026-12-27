@@ -1,13 +1,14 @@
 // nTSSG::cShadow (lane 261109e, scenegraph LG7d; src/sg/cShadow.h).
 //
-// Still the original's here (OriginalFunction): the service getters 0x20defb (the camera's owner: slot 49 the camera,
-// 50 the shadow manager, 45 / 38 the grids) and 0x20e0b2 (placement), the scene 0x211ce1; 0x3ad4a0 (a material bound to
-// a node's named subset), 0x7e2cc0 (the terrain query of a point,
-// its answer unused), 0x7e0920 (a tile quadrant's test), 0x1a77c0 (a quaternion's Euler angles), the render target's
-// constructor 0x3c9ed0. The quad geometry maker 0xaf16f0 is ours (nGZSceneGraph::MakeQuadMesh, lane 261111c). Row LG7d2 (lane 261109g) added UpdateSettings,
-// PlaceProjectors, FloorTest and their helpers; row LG7d3 (lane 261109h) CreateResources, its two helpers and the
-// visibility filter.
+// The services: the world database 0x20e0b2, the scene graph system 0x20defb (ours, sg/RoofFaces.h: its lighting
+// manager, shadow manager and overlay managers) and the scene manager 0x211ce1 (ours). BindSubsetMaterial (0x3ad4a0),
+// IsDeckFoundationKind4Tile (0x7e0920), the render target's constructor (0x3c9ed0, sg/cBlurredRenderTarget.h), and
+// MakeQuadMesh (0xaf16f0) are all ours. Row LG7d2 (lane 261109g) added UpdateSettings, PlaceProjectors, FloorTest and
+// their helpers; row LG7d3 (lane 261109h) CreateResources, its two helpers and the visibility filter.
+#include "sg/RoofFaces.h"
 #include "sg/cShadow.h"
+#include "sg/cFloor.h"
+#include "sg/cFloorManager.h"
 
 #include "compgeom/CompGeom.h" // BoundBox, RigidTransform3
 #include "compgeom/ConvexMath.h" // MulS, AddS, SubS, Negated: SSE operand order
@@ -15,16 +16,19 @@
 #include "compgeom/Frames.h"   // FrameMath
 #include "compgeom/Matrix4.h"  // Matrix4Multiply
 #include "compgeom/SeparatingAxes.h" // FramePlacement
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "misc/Quaternion.h"
 #include "misc/UtilitiesE.h"   // GetCachedQueriedObject: the material manager
-#include "rz/StaticGetters.h"  // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h"  // GZCOM
 #include "rz/StaticGetters2.h" // GetCachedSingletonB
 #include "rz/cRZString.h"
 #include "sg/SGNodeInterfaces.h"
+#include "sg/cBlurredRenderTarget.h"
 #include "sg/SGUtilities.h" // RelativeTransform 0xaeb2c0, MakeQuadMesh 0xaf16f0
+#include "sg/cGeometryIterators.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cIGeometryRender.h"
 #include "sg/cIViewerRefNode.h"
 #include "sg/cMaterialDefinition.h"
 #include "sg/cMaterialManager.h"
@@ -33,13 +37,25 @@
 #include "sg/cShapeRefNode.h"
 #include "sg/cViewerRefNodeImpl.h" // cViewerRefEntry
 #include "simantics/SimGeometry.h" // RotateByQuaternion
-#include "world/WorldHeights.h"    // WithLevelOfGround
+#include "world/WorldHeights.h"    // WithLevelOfGround, IsDeckFoundationKind4Tile
 #include "world/WorldTileMath.h"   // WithTileValue, PositionToTileQuadrant
 
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <new>
+#include "ifaces/cILightingManager.h"
+#include "ifaces/cIPartitionManager.h"
+#include "ifaces/cISceneManager.h"
+#include "ifaces/cITSSGSystem.h"
+#include "ui/cTSMainToolbar.h" // cITSMainToolbar (GetCachedSingletonB)
+#include "ifaces/cTSObject.h"
+#include "sg/SGLightingReceivers.h" // cISceneManagerScene
+#include "sg/SgSystemService.h" // GetCachedSceneManager (0x211ce1)
+#include "sg/cObject.h"         // cIObject
+#include "ts/cTSOverlayManager.h" // cITSOverlayManager, cITSOverlay
+#include "world/cWorldDB.h"       // cIWorldDB
 
 namespace nTSSG {
 
@@ -61,32 +77,47 @@ constexpr uint32_t kOptionModeTwo = 1u << 3;
 constexpr uint32_t kOptionVisible = 1u << 7;
 constexpr uint32_t kOptionAllSubsets = 1u << 9;
 
-void *CameraOwner() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
-void *Placement() { return OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()(); }
-void *Scene() { return OriginalFunction<void *(__cdecl *)(), 0x211ce1>()(); }
+// The lot view (GetCachedSingletonB): the main toolbar.
+cITSMainToolbar *LotView() { return static_cast<cITSMainToolbar *>(GetCachedSingletonB()); }
+ifaces::cITSSGSystem *SgSystem() { return As<ifaces::cITSSGSystem>(nTSSG::GetCachedSgSystem()); }
+nTSWorld::cIWorldDB *World() { return static_cast<nTSWorld::cIWorldDB *>(GetWorldDB()); }
+cISceneManagerScene *SceneManager() { return As<cISceneManagerScene>(nTSSG::GetCachedSceneManager()); }
 
-cIShadowManager *ShadowManager(void *owner)
+cIShadowManager *ShadowManager(ifaces::cITSSGSystem *system)
 {
-    return RawSlot<50, cIShadowManager *>(owner); // receiver: the camera's owner (slot 50: the shadow manager)
+    return static_cast<cIShadowManager *>(system->GetShadowManager());
 }
-void *Camera(void *owner) { return RawSlot<49, void *>(owner); } // receiver: the camera's owner (slot 49: the camera)
+ifaces::cILightingManager *LightingManager(ifaces::cITSSGSystem *system)
+{
+    return As<ifaces::cILightingManager>(system->GetLightingManager());
+}
+// The system's overlay manager `index` (0 the ground's, 1 the one for the shadow manager's shadows, 8 the floors').
+cITSOverlayManager *OverlayManager(ifaces::cITSSGSystem *system, int32_t index)
+{
+    return As<cITSOverlayManager>(system->GetOverlayManager(index));
+}
+// The overlay manager of floor `level` (the floor is not checked for null).
+cITSOverlayManager *FloorOverlayManager(ifaces::cITSSGSystem *system, int32_t level)
+{
+    return static_cast<cIFloorManager *>(system->GetFloorManager())->GetFloor(level)->GetOverlayManager();
+}
+cITSOverlayManager *Grid(cIGZUnknown *grid) { return As<cITSOverlayManager>(grid); }
+cITSOverlay *Overlay(cIGZUnknown *overlay) { return As<cITSOverlay>(overlay); }
+nTSSG::cIObject *Object(cIGZUnknown *node) { return As<nTSSG::cIObject>(node); }
+nTSSG::cIBlurredRenderTarget *RenderTarget(cIGZUnknown *target) { return As<nTSSG::cIBlurredRenderTarget>(target); }
 
-void BindSubsetMaterial(cIGZUnknown *node, const char *material, const char *subset)
-{
-    OriginalFunction<void(__cdecl *)(cIGZUnknown *, const char *, const char *), 0x3ad4a0>()(node, material, subset);
-}
 const float *RelativeTransform(float *out, void *bone, cIGZUnknown *node)
 {
     // 0xaeb2c0 (ours); both pointers as the game passes them.
     return nGZSceneGraph::RelativeTransform(out, static_cast<nGZSceneGraph::cICompositionTreeNode *>(bone),
                                             reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node));
 }
-void TerrainQuery(const void *point) { OriginalFunction<int32_t(__cdecl *)(const void *), 0x7e2cc0>()(point); }
+void TerrainQuery(const float *point) { worldheights::NearestGroundLevel(point); }
 uint8_t QuadrantTest(const worldmath::TileQuadrant *tile)
 {
-    return OriginalFunction<uint8_t(__cdecl *)(const worldmath::TileQuadrant *), 0x7e0920>()(tile);
+    return worldheights::IsDeckFoundationKind4Tile(tile) ? 1 : 0;
 }
-void *LevelShown() { return OriginalFunction<void *(__cdecl *)(), 0x20df51>()(); }
+void *LevelShown() { return nTSSG::GetCachedLevelService(); }
 
 // A float rounded to the nearest integer the original's way: 1.5 * 2^23 added, the sum's low bits taken.
 int32_t RoundToTile(float value)
@@ -97,7 +128,6 @@ int32_t RoundToTile(float value)
     return int32_t(bits + 0xb4c00000u);
 }
 
-cIGZCOM *Director() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // The director's classes CreateResources makes (with the interface asked of each).
 constexpr uint32_t kViewerClass = 0xdca76dbb, kViewerIid = 0x5ca76db6;
@@ -118,28 +148,17 @@ struct LocalRef {
     void **Out() { return reinterpret_cast<void **>(&p); }
 };
 
-// A cRZString on the stack (constructed and destroyed with cRZString's own bodies).
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    const char *Chars() const { return s.mString.c_str(); }
-};
-
-// 0x3c9ed0 (thiscall on 0x18 bytes; returns this): nTSSG::cBlurredRenderTarget's constructor (its texture index, +0x10,
-// starts at -1).
+// 0x3c9ed0 (ours, sg/cBlurredRenderTarget.h): nTSSG::cBlurredRenderTarget's constructor (its texture index, +0x10,
+// starts at -1), on the game's operator new of 0x18 bytes.
 cIGZUnknown *ConstructRenderTarget(void *memory)
 {
-    return OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0x3c9ed0>()(memory);
+    return nTSSG::cBlurredRenderTargetAdapters::Construct(static_cast<nTSSG::cBlurredRenderTarget *>(memory), nullptr);
 }
-// The render target's texture index (its +0x10; the original reads it through the shared getter 0x149cf0).
+// The render target's internal texture id (-1 when Create could not make it; the original reads it through the shared
+// getter 0x149cf0).
 int32_t TargetIndex(const cIGZUnknown *target)
 {
-    return *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(target) + 0x10);
+    return int32_t(static_cast<const nTSSG::cBlurredRenderTarget *>(target)->Internal().mId);
 }
 // 0xaf16f0 (ours, nGZSceneGraph::MakeQuadMesh): a quad's geometry into *out (cleared first): the centre, the size,
 // then the texture coordinates' two corners.
@@ -148,18 +167,18 @@ void MakeQuadGeometry(void **out, const float *center, const float *size, const 
     nGZSceneGraph::MakeQuadMesh(reinterpret_cast<nGZSceneGraph::cIGeometryNode **>(out), center, size, uvLow, uvHigh);
 }
 
-// 0x1a77c0 (__cdecl; returns out): a quaternion's three Euler angles, through its matrix.
+// 0x1a77c0 (__cdecl; returns out; ours): a quaternion's three Euler angles, through its matrix.
 const float *QuaternionAngles(float *out, const float *quaternion)
 {
-    return OriginalFunction<const float *(__cdecl *)(float *, const float *), 0x1a77c0>()(out, quaternion);
+    return nGZCompGeom::QuaternionToEulerAngles(out, quaternion);
 }
 
-nGZSceneGraph::cICompositionTreeNode *TreeNode(void *object) { return static_cast<nGZSceneGraph::cICompositionTreeNode *>(object); }
+nGZSceneGraph::cICompositionTreeNode *TreeNode(cIGZUnknown *node) { return static_cast<nGZSceneGraph::cICompositionTreeNode *>(node); }
 
 // An object's cIGZUnknown virtual base: the vbtable at +4, entry 1, is the base's offset from it.
-cIGZUnknown *VirtualBase(cIGZUnknown *object)
+cIGZUnknown *VirtualBase(cIGZUnknown *node)
 {
-    uint8_t *const vbptr = reinterpret_cast<uint8_t *>(object) + 4;
+    uint8_t *const vbptr = reinterpret_cast<uint8_t *>(node) + 4;
     return reinterpret_cast<cIGZUnknown *>(vbptr + reinterpret_cast<const int32_t *const *>(vbptr)[0][1]);
 }
 
@@ -182,22 +201,22 @@ void Assign(ShadowRef<cIGZUnknown> &ref, cIGZUnknown *object)
     if (old) old->Release(); // receiver: the old object (cIGZUnknown, slot 2)
 }
 
-// The camera's negated position (its slot 30 answers the position through a buffer).
-void NegatedCameraPosition(void *camera, float *out)
+// The direction towards the light: the lighting manager's NegatedDirection (a cLightVector by value) negated back.
+void LightDirection(ifaces::cILightingManager *lighting, float *out)
 {
     float buffer[4];
-    const float *const position = RawSlot<30, const float *>(camera, buffer); // receiver: the camera (slot 30)
-    out[0] = -position[0];
-    out[1] = -position[1];
-    out[2] = -position[2];
+    const float *const away = static_cast<const float *>(lighting->NegatedDirection(buffer));
+    out[0] = -away[0];
+    out[1] = -away[1];
+    out[2] = -away[2];
 }
 
-// A projector told the camera's view (the camera's slot 31 answers it through a buffer).
-void TellView(cIGZUnknown *projector, void *camera)
+// An overlay coloured with the lighting manager's shadow tint (a cLightVector by value).
+void SetShadowTint(cIGZUnknown *overlay, ifaces::cILightingManager *lighting)
 {
     float buffer[16];
-    const void *const view = RawSlot<31, const void *>(camera, buffer); // receiver: the camera (slot 31)
-    RawSlot<5>(projector, view);                                        // receiver: the projector (slot 5)
+    const void *const tint = lighting->ShadowTint(buffer);
+    Overlay(overlay)->SetColor(static_cast<const fx::Vector3 *>(tint));
 }
 
 // The float's bits as a signed integer mapped so that integer order is float order, compared within 32 steps: the
@@ -237,13 +256,13 @@ constexpr float kAxisZ[3] = {0.0f, 0.0f, 1.0f};
 
 constexpr float kNear = -8.0f, kFar = 1.0f; // the settings view's clip range
 
-nGZSceneGraph::cIViewerRefNode *ViewerNode(cIGZUnknown *object)
+nGZSceneGraph::cIViewerRefNode *ViewerNode(cIGZUnknown *node)
 {
-    return reinterpret_cast<nGZSceneGraph::cIViewerRefNode *>(object);
+    return reinterpret_cast<nGZSceneGraph::cIViewerRefNode *>(node);
 }
-nGZSceneGraph::cITransformNode *TransformNode(cIGZUnknown *object)
+nGZSceneGraph::cITransformNode *TransformNode(cIGZUnknown *node)
 {
-    return reinterpret_cast<nGZSceneGraph::cITransformNode *>(object);
+    return reinterpret_cast<nGZSceneGraph::cITransformNode *>(node);
 }
 
 // The span [out[0], out[1]] the two W / H rows give along slope t: the four values W1 + t H1, t H1 - W1, t H0 - W0 and
@@ -326,8 +345,8 @@ void __cdecl ObjectBounds(float *box, int32_t mask, cIGZUnknown *node)
 {
     using namespace nGZSceneGraph;
     auto *const shapes = reinterpret_cast<cIShapeRefNode *>(node);
-    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, AnyShapeSlot52 97)
-    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->AnyShapeSlot52()) {
+    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, HasShapeParts 97)
+    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->HasShapeParts()) {
         const cBoundBox own = shapes->GetBoundBox(); // receiver: cIShapeRefNode
         nGZCompGeom::BoundBox grown;
         std::memcpy(&grown, &own, sizeof(grown));
@@ -350,7 +369,7 @@ const char *__cdecl FindSubsetMaterial(cIGZUnknown *node, const char *subset)
         const cShapeRange shapes = holder->GetShapes(); // receiver: cIShapeRefNode
         for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
             // receiver: the shape (cIShape)
-            found = reinterpret_cast<const char *>(static_cast<uintptr_t>((*shape)->MaterialNameOf(subset)));
+            found = (*shape)->MaterialNameOf(subset);
             if (found) break;
         }
     }
@@ -370,30 +389,11 @@ const char *__cdecl SubsetMaterial(cIGZUnknown *node, const char *subset)
 {
     const char *const found = FindSubsetMaterial(node, subset);
     if (found && _stricmp(found, kShadowOff) == 0) {
-        RawSlot<124>(node); // receiver: the node (slot 124; its answer unused)
+        Object(node)->GetName(); // its answer unused
         return nullptr;
     }
     return found;
 }
-
-namespace {
-
-// A mesh's elements of one subset, as a counted cursor {walker, mark, end}: the walker's slot 4 tells the end, slot 5
-// the element's index, slot 6 steps. Each word is released at the end, the last first.
-struct SubsetCursor {
-    cIGZUnknown *mWalker;
-    cIGZUnknown *mMark;
-    cIGZUnknown *mEnd;
-};
-
-void GrowBy(float *box, const float *element)
-{
-    nGZCompGeom::BoundBox grown;
-    std::memcpy(&grown, element, sizeof(grown));
-    reinterpret_cast<nGZCompGeom::BoundBox *>(box)->Grow(grown);
-}
-
-} // namespace
 
 void __cdecl SubsetBounds(cIGZUnknown *node, const char *subset, float *out)
 {
@@ -404,19 +404,22 @@ void __cdecl SubsetBounds(cIGZUnknown *node, const char *subset, float *out)
     for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
         const uint32_t lod = (*shape)->GetShownLod(); // receiver: the shape (cIShape)
         // receiver: the shape (cIShape, slot 47: the part's object at the level)
-        void *const mesh = reinterpret_cast<void *>(static_cast<uintptr_t>((*shape)->PartObjectAtLod(lod)));
+        auto *const mesh = static_cast<cIGeometryNode *>((*shape)->PartObjectAtLod(lod));
         if (!mesh) continue;
-        void *const geometry = RawSlot<29, void *>(mesh);                       // receiver: the part's mesh (slot 29)
-        const SubsetCursor cursor = RawSlot<44, SubsetCursor>(mesh, subset);    // receiver: the part's mesh (slot 44)
-        while (!RawSlot<4, uint8_t>(cursor.mWalker, cursor.mEnd)) {               // receiver: the cursor's walker (slot 4)
-            const uint32_t index = RawSlot<5, uint32_t>(cursor.mWalker);        // receiver: the cursor's walker (slot 5)
-            const uint8_t *const element = RawSlot<5, const uint8_t *>(geometry, index); // receiver: the geometry (slot 5)
-            GrowBy(out, reinterpret_cast<const float *>(element + 0x1c));
-            RawSlot<6>(cursor.mWalker); // receiver: the cursor's walker (slot 6: the next element)
+        cIGeometryRender *const geometry = mesh->GetRenderConst();
+        cGeometrySubsetRange cursor{};
+        mesh->GetSubsetParts(&cursor, subset);
+        auto *const walker = static_cast<cIGeometryIterator<uint32_t> *>(cursor.mCursor);
+        auto *const end = static_cast<cIGeometryIterator<uint32_t> *>(cursor.mEnd);
+        while (!walker->IsEqual(end)) {
+            const uint32_t index = walker->Get();
+            const GeometrySubset *const element = geometry->GetSubset(index);
+            reinterpret_cast<nGZCompGeom::BoundBox *>(out)->Grow(element->mBounds);
+            walker->Next();
         }
         if (cursor.mEnd) cursor.mEnd->Release();       // receiver: the cursor's end (cIGZUnknown, slot 2)
-        if (cursor.mMark) cursor.mMark->Release();     // receiver: the cursor's mark (cIGZUnknown, slot 2)
-        if (cursor.mWalker) cursor.mWalker->Release(); // receiver: the cursor's walker (cIGZUnknown, slot 2)
+        if (cursor.mBegin) cursor.mBegin->Release();   // receiver: the cursor's mark (cIGZUnknown, slot 2)
+        if (cursor.mCursor) cursor.mCursor->Release(); // receiver: the cursor's walker (cIGZUnknown, slot 2)
     }
 }
 
@@ -424,8 +427,8 @@ void __cdecl SubsetWorldBounds(float *box, const char *subset, cIGZUnknown *node
 {
     using namespace nGZSceneGraph;
     auto *const shapes = reinterpret_cast<cIShapeRefNode *>(node);
-    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, AnyShapeSlot52 97)
-    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->AnyShapeSlot52()) {
+    // receiver: the node (cIShapeRefNode: TestFlag 48, IsEverywhere 70, HasShapeParts 97)
+    if (shapes->TestFlag(4) && !shapes->IsEverywhere() && shapes->HasShapeParts()) {
         nGZCompGeom::ConvexBox own;
         SubsetBounds(node, subset, reinterpret_cast<float *>(&own));
         const float *const b = reinterpret_cast<const float *>(&own);
@@ -471,32 +474,32 @@ void __cdecl TileSpan(const float *box, int32_t *x0, int32_t *x1, int32_t *y0, i
 
 uint8_t __cdecl FloorTest(cIGZUnknown *node, uint32_t subset)
 {
-    void *const owner = RawSlot<120, void *>(node); // receiver: the node (slot 120: its owner)
+    ifaces::cTSObject *const owner = Object(node)->GetOwner();
     float position[6];
-    const float height = RawSlot<42, const float *>(owner, position)[2]; // receiver: the owner (slot 42: its position)
-    if (!RawSlot<22, uint8_t>(LevelShown(), height)) return 0; // receiver: the level service 0x20df51 (slot 22)
-    // receiver: the cached singleton B (slot 28, no arguments), asked twice
-    if (RawSlot<28, uint32_t>(GetCachedSingletonB()) != 2 && RawSlot<28, uint32_t>(GetCachedSingletonB()) != 3) return 0;
+    const float height = reinterpret_cast<const float *>(owner->GetDefinitionKey(position))[2]; // slot 42: its position
+    if (!static_cast<ifaces::cISceneManager *>(LevelShown())->FrameFlag(std::bit_cast<uint32_t>(height))) return 0; // receiver: the level service 0x20df51 (slot 22)
+    // the lot view's view, asked twice
+    if (LotView()->View() != 2 && LotView()->View() != 3) return 0;
     float box[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     SubsetWorldBounds(box, kSubsetNames[subset], node);
     if (box[0] > box[3] || box[1] > box[4] || box[2] > box[5]) return 0;
     int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
     TileSpan(box, &x0, &x1, &y0, &y1);
     if (x0 == x1 && y0 == y1) return 0;
-    void *const walls = RawSlot<39, void *>(Placement()); // receiver: placement (slot 39)
+    auto *const walls = As<ifaces::cIPartitionManager>(World()->GetPartitions());
     float edge[6];
     edge[2] = edge[5] = height;
     if (x0 == x1) {
         for (int32_t y = y0; y < y1; ++y) {
             edge[0] = float(x0), edge[1] = float(y);
             edge[3] = float(x0), edge[4] = float(y + 1);
-            if (!RawSlot<44, uint8_t>(walls, edge)) return 0; // receiver: placement's slot-39 object (slot 44)
+            if (!walls->HasWallSegment(edge)) return 0;
         }
     } else {
         for (int32_t x = x0; x < x1; ++x) {
             edge[0] = float(x + 1), edge[1] = float(y0);
             edge[3] = float(x), edge[4] = float(y0);
-            if (!RawSlot<44, uint8_t>(walls, edge)) return 0; // receiver: placement's slot-39 object (slot 44)
+            if (!walls->HasWallSegment(edge)) return 0;
         }
     }
     return 1;
@@ -514,9 +517,9 @@ uint8_t __cdecl PointInView(cIGZUnknown *viewer, const float *point)
 
 // The masks swap places at each level, so the viewer (taking every bit away, then giving back the group's) gets the group
 // alone while its children have the group taken away and every other bit given.
-void __cdecl SwapLayerBitsDeep(cIGZUnknown *object, uint32_t remove, uint32_t add)
+void __cdecl SwapLayerBitsDeep(cIGZUnknown *treeNode, uint32_t remove, uint32_t add)
 {
-    auto *const node = reinterpret_cast<nGZSceneGraph::cIRenderableNode *>(object);
+    auto *const node = reinterpret_cast<nGZSceneGraph::cIRenderableNode *>(treeNode);
     if (node->TestFlag(5)) {           // receiver: nGZSceneGraph::cIRenderableNode (cICompositionTreeNode slot 48)
         node->RemoveLayerBits(remove); // receiver: nGZSceneGraph::cIRenderableNode
         node->AddLayerBits(add);       // receiver: nGZSceneGraph::cIRenderableNode
@@ -524,7 +527,7 @@ void __cdecl SwapLayerBitsDeep(cIGZUnknown *object, uint32_t remove, uint32_t ad
     const nGZSceneGraph::cChildRange children = node->GetChildren(); // receiver: nGZSceneGraph::cIRenderableNode
     for (nGZSceneGraph::cICompositionTreeNode *child = children.mCurrent; child != children.mEnd;
          child = child->GetNextSibling()) { // receiver: nGZSceneGraph::cICompositionTreeNode
-        // ORIGINAL-BUG: the recursion passes (add, remove), so the masks swap at every level of the tree.
+        // ORIGINAL-BUG: 0x354630: the recursion passes (add, remove), so the masks swap at every level of the tree.
         SwapLayerBitsDeep(child, add, remove);
     }
 }
@@ -533,7 +536,7 @@ int32_t __cdecl AddShadowMaterial(const char *name, const char *texture, const c
 {
     nGZSceneGraph::cIMaterialDefinition *material = nullptr;
     // receiver: the director (cIGZCOM); its answer unused (the original calls on through the out unchecked)
-    Director()->GetClassObject(nGZSceneGraph::cMaterialDefinition::kClassId, nGZSceneGraph::cIMaterialDefinition::kIid,
+    GZCOM()->GetClassObject(nGZSceneGraph::cMaterialDefinition::kClassId, nGZSceneGraph::cIMaterialDefinition::kIid,
                                reinterpret_cast<void **>(&material));
     material->SetMaterialName(name);                         // receiver: nGZSceneGraph::cIMaterialDefinition
     material->SetMaterialType(shader);                       // receiver: nGZSceneGraph::cIMaterialDefinition
@@ -565,9 +568,9 @@ bool cObjectShadowFilter::Accept(nGZSceneGraph::cIBoundedNode *node, void *)
             if ((*reinterpret_cast<nGZSceneGraph::cIRenderableNode *>(node)->GetLayerState(state) & mMask) == 0)
                 return false;
         }
-        if (at->TestFlag(0xf)) {                                // receiver: nGZSceneGraph::cICompositionTreeNode
-            if (void *const owner = RawSlot<120, void *>(at)) { // receiver: the node (slot 120: its owner)
-                if (uint16_t(RawSlot<47, uint32_t>(owner)) == mOwnerId) return true; // receiver: the owner (slot 47)
+        if (at->TestFlag(0xf)) { // receiver: nGZSceneGraph::cICompositionTreeNode (flag 15: an object's node)
+            if (ifaces::cTSObject *const owner = As<nTSSG::cIObject>(at)->GetOwner()) {
+                if (owner->GetObjectId() == mOwnerId) return true;
             }
         }
         at = at->GetParent(); // receiver: nGZSceneGraph::cICompositionTreeNode
@@ -591,16 +594,14 @@ cShadow::~cShadow()
 
 cShadow *__cdecl cShadow::Create() { return new (std::nothrow) cShadow; }
 
-__declspec(noinline) cShadow *__fastcall cShadow::Construct(void *memory, void *) { return ::new (memory) cShadow; }
+__declspec(noinline) cShadow *__fastcall cShadowAdapters::Construct(void *memory, void *) { return ::new (memory) cShadow; }
 
 bool cShadow::QueryInterface(uint32_t iid, void **out)
 {
     if (!out) return false;
     if (iid != 1 && iid != kIid) return false;
     *out = this;
-    // Through the object's own table, as the original (the class is final: a plain call would bind directly).
-    using AddRefSlot = uint32_t(__thiscall *)(void *);
-    (*reinterpret_cast<AddRefSlot *const *>(this))[1](this); // receiver: this (slot 1, AddRef)
+    AddRef();
     return true;
 }
 
@@ -609,9 +610,7 @@ uint32_t cShadow::AddRef() { return ++mRefCount; }
 uint32_t cShadow::Release()
 {
     if (--mRefCount) return mRefCount;
-    // Through the object's own table (slot 23, flags 1), as the original.
-    using DeletingDestructor = void *(__thiscall *)(void *, uint32_t);
-    (*reinterpret_cast<DeletingDestructor *const *>(this))[23](this, 1u); // receiver: this (slot 23)
+    delete this;
     return 0;
 }
 
@@ -624,8 +623,8 @@ bool cShadow::Init()
     mShown = 0;
     mEnabled = 0;
     mResourcesMade = 0;
-    NegatedCameraPosition(Camera(CameraOwner()), mCamera);
-    mChangeId = *ShadowManager(CameraOwner())->ChangeCount(); // receiver: cIShadowManager
+    LightDirection(LightingManager(SgSystem()), mLightDirection);
+    mChangeId = *ShadowManager(SgSystem())->ChangeCount(); // receiver: cIShadowManager
     return true;
 }
 
@@ -691,8 +690,7 @@ void cShadow::Show()
     if (mShown) return;
     mShown = 1;
     if (mNode.p && !TreeNode(mNode.p)->GetParent()) { // receiver: our node (cICompositionTreeNode)
-        void *const root = RawSlot<17, void *>(Scene()); // receiver: the scene (slot 17: its root)
-        TreeNode(root)->AddChild(TreeNode(mNode.p));      // receiver: the scene's root (cICompositionTreeNode)
+        SceneManager()->GetScene()->AddChild(TreeNode(mNode.p));
     }
     UpdateVisibility();
 }
@@ -704,8 +702,8 @@ void cShadow::Hide()
     if (mNode.p && TreeNode(mNode.p)->GetParent()) {                       // receiver: our node (cICompositionTreeNode)
         TreeNode(mNode.p)->GetParent()->RemoveChild(TreeNode(mNode.p)); // receiver: our node, then its parent
     }
-    if (mProjector.p) RawSlot<3>(mProjector.p, uint8_t(0));           // receiver: the projector (slot 3: on)
-    if (mFloorProjector.p) RawSlot<3>(mFloorProjector.p, uint8_t(0)); // receiver: the projector (slot 3: on)
+    if (mProjector.p) Overlay(mProjector.p)->SetVisible(false);
+    if (mFloorProjector.p) Overlay(mFloorProjector.p)->SetVisible(false);
 }
 
 void cShadow::Update()
@@ -724,18 +722,18 @@ void cShadow::Update()
     if (!ObjectVisible()) return;
 
     if (mMode == 2) {
-        cIShadowManager *const manager = ShadowManager(CameraOwner());
-        void *const owner = RawSlot<120, void *>(mObject.p); // receiver: the object (slot 120)
-        mOwner = RawSlot<43, int32_t>(owner);                 // receiver: the object's slot-120 answer (slot 43)
-        if (mLastOwner != mOwner) {
-            mLastOwner = mOwner;
+        cIShadowManager *const manager = ShadowManager(SgSystem());
+        mFacing = Object(mObject.p)->GetOwner()->GetFacingNotch();
+        if (mLastFacing != mFacing) {
+            mLastFacing = mFacing;
             if (mShadowIndex != -1) manager->ReleaseShadow(mShadowIndex); // receiver: cIShadowManager
-            mShadowIndex = manager->AcquireShadow(mObject.p, mLastOwner); // receiver: cIShadowManager
+            mShadowIndex = manager->AcquireShadow(mObject.p, mLastFacing); // receiver: cIShadowManager
             mMatrixStamp = 0;
             if (mShadowIndex != -1) {
-                if (const uint32_t texture = manager->ShadowTexture(mShadowIndex)) { // receiver: cIShadowManager
-                    if (mProjector.p) RawSlot<7>(mProjector.p, texture);           // receiver: the projector (slot 7)
-                    if (mFloorProjector.p) RawSlot<7>(mFloorProjector.p, texture); // receiver: the projector (slot 7)
+                // The shadow's texture name (the texture manager's).
+                if (const char *const name = manager->ShadowTexture(mShadowIndex)) { // receiver: cIShadowManager
+                    if (mProjector.p) Overlay(mProjector.p)->SetTexture(name);
+                    if (mFloorProjector.p) Overlay(mFloorProjector.p)->SetTexture(name);
                 }
             }
             UpdateVisibility();
@@ -769,7 +767,7 @@ void cShadow::Update()
                 nGZCompGeom::RigidTransform3 placed;
                 std::memcpy(&placed, &world, sizeof(placed));
                 const float origin[3] = {world.mValues[0], world.mValues[1], world.mValues[2]};
-                TerrainQuery(&placed);
+                TerrainQuery(&placed.translation.x);
                 if (bone) {
                     const cShadowBox box = manager->GetShadowBox(mShadowIndex); // receiver: cIShadowManager
                     float offset[3] = {relative[0] - box.mValues[0], relative[1] - box.mValues[1],
@@ -798,37 +796,33 @@ void cShadow::Update()
                     manager->GetShadowScale(mShadowIndex, scaleOffset, scale); // receiver: cIShadowManager
                     float bounds[6] = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
                     ObjectBounds(bounds, -1, mObject.p);
-                    // The rectangle kept to the object's side away from the camera.
-                    if (0.0f > mCamera[0])
+                    // The rectangle kept to the object's side away from the light.
+                    if (0.0f > mLightDirection[0])
                         low[0] = bounds[0] > low[0] ? bounds[0] : low[0];
                     else
                         high[0] = high[0] > bounds[3] ? bounds[3] : high[0];
-                    if (0.0f > mCamera[1])
+                    if (0.0f > mLightDirection[1])
                         low[1] = bounds[1] > low[1] ? bounds[1] : low[1];
                     else
                         high[1] = high[1] > bounds[4] ? bounds[4] : high[1];
                     const float rect[4] = {low[0], high[0], low[1], high[1]};
                     if (mProjector.p) {
-                        // receiver: the projector (slot 9: the rectangle, the projection, the scale)
-                        RawSlot<9>(mProjector.p, rect, static_cast<const float *>(placedProjection),
-                                   static_cast<const float *>(scaleOffset), static_cast<const float *>(scale), 0u);
+                        Overlay(mProjector.p)->SetWindowedPlacement(rect, placedProjection, scaleOffset, scale, false);
                         int32_t ground[3];
                         worldmath::TileQuadrant tile;
                         worldmath::PositionToTileQuadrant(
                             &tile, reinterpret_cast<const float *>(worldmath::WithTileValue(
                                        ground, reinterpret_cast<const int32_t *>(origin))));
-                        RawSlot<8>(mProjector.p, uint32_t(QuadrantTest(&tile))); // receiver: the projector (slot 8)
-                        TellView(mProjector.p, Camera(CameraOwner()));
+                        Overlay(mProjector.p)->SetLayer(uint16_t(QuadrantTest(&tile)));
+                        SetShadowTint(mProjector.p, LightingManager(SgSystem()));
                     }
                     if (mFloorProjector.p) {
-                        // receiver: the projector (slot 9: the rectangle, the projection, the scale)
-                        RawSlot<9>(mFloorProjector.p, rect, static_cast<const float *>(placedProjection),
-                                   static_cast<const float *>(scaleOffset), static_cast<const float *>(scale), 0u);
-                        TellView(mFloorProjector.p, Camera(CameraOwner()));
-                        // receiver: placement (slot 72: a point inside the lot), twice
-                        const bool inside = RawSlot<72, uint8_t>(Placement(), low[0], low[1]) &&
-                                            RawSlot<72, uint8_t>(Placement(), high[0], high[1]);
-                        if (!inside) RawSlot<3>(mFloorProjector.p, uint8_t(mGroundLevel == 0)); // receiver: slot 3
+                        Overlay(mFloorProjector.p)->SetWindowedPlacement(rect, placedProjection, scaleOffset, scale,
+                                                                         false);
+                        SetShadowTint(mFloorProjector.p, LightingManager(SgSystem()));
+                        // Both corners inside the world, else the floor projector shows on the ground level only.
+                        const bool inside = World()->IsInWorld(low[0], low[1]) && World()->IsInWorld(high[0], high[1]);
+                        if (!inside) Overlay(mFloorProjector.p)->SetVisible(mGroundLevel == 0);
                     }
                 }
             }
@@ -836,19 +830,20 @@ void cShadow::Update()
     }
 
     if (!mSettingsDone) UpdateSettings();
-    void *const camera = Camera(CameraOwner());
-    float position[3];
-    NegatedCameraPosition(camera, position);
-    const float dx = position[0] - mCamera[0], dy = position[1] - mCamera[1], dz = position[2] - mCamera[2];
+    ifaces::cILightingManager *const lighting = LightingManager(SgSystem());
+    float direction[3];
+    LightDirection(lighting, direction);
+    const float dx = direction[0] - mLightDirection[0], dy = direction[1] - mLightDirection[1],
+                dz = direction[2] - mLightDirection[2];
     if (double(dy * dy + dx * dx + dz * dz) > 1e-6) {
-        mCamera[0] = position[0];
-        mCamera[1] = position[1];
-        mCamera[2] = position[2];
+        mLightDirection[0] = direction[0];
+        mLightDirection[1] = direction[1];
+        mLightDirection[2] = direction[2];
         if (FollowsCamera()) {
             UpdateSettings();
             PlaceProjectors();
-            if (mProjector.p) TellView(mProjector.p, camera);
-            if (mFloorProjector.p) TellView(mFloorProjector.p, camera);
+            if (mProjector.p) SetShadowTint(mProjector.p, lighting);
+            if (mFloorProjector.p) SetShadowTint(mFloorProjector.p, lighting);
         }
     } else if (mMode == 1 || mMode == 4) {
         PlaceProjectors();
@@ -866,28 +861,21 @@ void cShadow::Refresh()
     ApplyMaterials();
     if (!mGrid.p || !mProjector.p || mLevel == mGroundLevel) return;
     mLevel = mGroundLevel;
-    RawSlot<9>(mGrid.p, mProjector.p); // receiver: the grid (slot 9: a projector out)
-    cIGZUnknown *grid;
-    if (mLevel == 0) {
-        grid = RawSlot<45, cIGZUnknown *>(CameraOwner(), uint32_t(mMode == 2 ? 1 : 0)); // receiver: the camera's owner
-    } else {
-        void *const levels = RawSlot<38, void *>(CameraOwner()); // receiver: the camera's owner (slot 38)
-        void *const level = RawSlot<19, void *>(levels, mLevel); // receiver: slot 38's answer (slot 19: a level)
-        grid = RawSlot<25, cIGZUnknown *>(level);                // receiver: the level (slot 25: its grid)
-    }
+    Grid(mGrid.p)->RemoveOverlay(Overlay(mProjector.p));
+    cITSOverlayManager *const grid = mLevel == 0 ? OverlayManager(SgSystem(), mMode == 2 ? 1 : 0)
+                                                 : FloorOverlayManager(SgSystem(), mLevel);
     Assign(mGrid, grid);
-    RawSlot<6>(mGrid.p, mProjector.p); // receiver: the grid (slot 6: a projector in)
+    Grid(mGrid.p)->AddOverlay(Overlay(mProjector.p));
 }
 
-void cShadow::Slot14() {}
+void cShadow::UnidentifiedSlot14() {}
 
 void cShadow::ApplyMaterials()
 {
     if (!mObject.p || !mMaterialsBound || mRequestedMode == 1) return;
-    void *const owner = RawSlot<120, void *>(mObject.p); // receiver: the object (slot 120)
-    if (RawSlot<13, uint8_t>(owner, 0x22u) & 1) return;  // receiver: the object's slot-120 answer (slot 13)
+    if (Object(mObject.p)->GetOwner()->GetAttribute(0x22) & 1) return; // the owner's attribute 0x22, bit 0
     if (mMode == 3) {
-        const uint32_t options = ShadowManager(CameraOwner())->ChangeCount()[11]; // receiver: cIShadowManager
+        const uint32_t options = ShadowManager(SgSystem())->ChangeCount()[11]; // receiver: cIShadowManager
         const uint8_t visible = (options & kOptionVisible) ? 1 : 0;
         const bool allSubsets = (options & kOptionAllSubsets) != 0;
         if (mEnabled || allSubsets) {
@@ -898,9 +886,8 @@ void cShadow::ApplyMaterials()
             }
             if (mMaterials[0].mString.size()) BindSubset(0, 1, visible);
             if (mMaterials[1].mString.size()) {
-                // receiver: the cached singleton B (slot 28, no arguments: the visible byte pushed before it is
-                // BindSubset's third)
-                const uint32_t on = RawSlot<28, uint32_t>(GetCachedSingletonB());
+                // The visible byte pushed before the call is BindSubset's third argument.
+                const int32_t on = LotView()->View();
                 BindSubset(1, on != 0, visible);
             }
             for (uint32_t i = 2; i < kSubsets; ++i)
@@ -931,34 +918,33 @@ bool cShadow::HasMaterial(uint32_t subset) { return mMaterials[subset].mString.s
 
 bool cShadow::CreateResources()
 {
-    void *const owner = CameraOwner();
-    const ShadowSettings &settings = Settings(ShadowManager(owner)->ChangeCount()); // receiver: cIShadowManager
-    const uint8_t debug = uint8_t(settings.options >> 8 & 1);
-    LocalString name;
+    ifaces::cITSSGSystem *const system = SgSystem();
+    const ShadowSettings &settings = Settings(ShadowManager(system)->ChangeCount()); // receiver: cIShadowManager
+    const uint8_t debug = uint8_t((settings.options >> 8) & 1);
+    cRZString name;
     if (mMode != 4 && mMode != 1) {
         mSettingsDone = 1;
     } else {
-        name.s.Sprintf("shadowTexture%x", uint32_t(reinterpret_cast<uintptr_t>(this)));
+        name.Sprintf("shadowTexture%lx", static_cast<unsigned long>(reinterpret_cast<uintptr_t>(this)));
         // The game's operator new (0x824632) throws rather than return null, so the original's null test is dead.
         Assign(mTarget, ConstructRenderTarget(::operator new(0x18)));
-        // receiver: the render target (nTSSG::cBlurredRenderTarget slot 6: its texture, by name and size)
-        RawSlot<6>(mTarget.p, name.Chars(), settings.resolution, settings.resolution);
+        RenderTarget(mTarget.p)->Create(name.ToChar(), int32_t(settings.resolution), int32_t(settings.resolution));
         if (TargetIndex(mTarget.p) == -1) {
-            RawSlot<7>(mTarget.p); // receiver: the render target (nTSSG::cBlurredRenderTarget slot 7)
+            RenderTarget(mTarget.p)->Reset();
             Drop(mTarget);
             return false;
         }
 
         LocalRef viewer, node, holder;
-        Director()->GetClassObject(kViewerClass, kViewerIid, viewer.Out());     // receiver: the director (cIGZCOM)
-        Director()->GetClassObject(kTransformClass, kTransformIid, node.Out()); // receiver: the director (cIGZCOM)
+        GZCOM()->GetClassObject(kViewerClass, kViewerIid, viewer.Out());     // receiver: the director (cIGZCOM)
+        GZCOM()->GetClassObject(kTransformClass, kTransformIid, node.Out()); // receiver: the director (cIGZCOM)
         nGZSceneGraph::cIViewerRefNode *const view = ViewerNode(viewer.p);
         view->ResizeEntries(1);                                   // receiver: nGZSceneGraph::cIViewerRefNode
-        view->Slot94(uint32_t(TargetIndex(mTarget.p)));           // receiver: nGZSceneGraph::cIViewerRefNode
-        view->Slot100(mTarget.p);                                 // receiver: nGZSceneGraph::cIViewerRefNode
+        view->SetTexture(uint32_t(TargetIndex(mTarget.p)));           // receiver: nGZSceneGraph::cIViewerRefNode
+        view->SetRenderStrategy(mTarget.p);                                 // receiver: nGZSceneGraph::cIViewerRefNode
         view->SetOrtho(0, -2.0f, 2.0f, -2.0f, 2.0f, -6.0f, 1.0f); // receiver: nGZSceneGraph::cIViewerRefNode
         view->SetBoundFlag(true);                                 // receiver: nGZSceneGraph::cIViewerRefNode
-        view->Slot97(1);                                          // receiver: nGZSceneGraph::cIViewerRefNode
+        view->SetRenderType(1);                                          // receiver: nGZSceneGraph::cIViewerRefNode
         Assign(mNode, node.p);
         Assign(mViewer, viewer.p);
 
@@ -966,12 +952,11 @@ bool cShadow::CreateResources()
         const uint32_t bit = nGZSceneGraph::RenderGroupRegistry()->BitOfName(mMode == 1 ? "Sims" : "Props");
         const uint32_t mask = 1u << (bit & 31);
         auto *const filter = new cObjectShadowFilter(mask);
-        void *const objectOwner = RawSlot<120, void *>(mObject.p);       // receiver: the object (slot 120)
-        filter->mOwnerId = uint16_t(RawSlot<47, uint32_t>(objectOwner)); // receiver: the object's slot-120 answer
-        view->Slot103(static_cast<nGZSceneGraph::cIVisibilityQueryFilter *>(filter)); // receiver: cIViewerRefNode
+        filter->mOwnerId = Object(mObject.p)->GetOwner()->GetObjectId();
+        view->SetVisibilityFilter(static_cast<nGZSceneGraph::cIVisibilityQueryFilter *>(filter)); // receiver: cIViewerRefNode
         SwapLayerBitsDeep(mViewer.p, 0xffffffffu, mask);
 
-        Director()->GetClassObject(kTransformClass, kTransformIid, holder.Out()); // receiver: the director (cIGZCOM)
+        GZCOM()->GetClassObject(kTransformClass, kTransformIid, holder.Out()); // receiver: the director (cIGZCOM)
         TreeNode(holder.p)->AddChild(TreeNode(viewer.p)); // receiver: nGZSceneGraph::cICompositionTreeNode
         const float lift[3] = {0.0f, 0.125f, 0.0f};
         TransformNode(holder.p)->SetTranslation(lift);  // receiver: nGZSceneGraph::cITransformNode
@@ -989,8 +974,8 @@ bool cShadow::CreateResources()
 
             LocalRef shapeRef, shape, geometry;
             // receiver: the director (cIGZCOM)
-            Director()->GetClassObject(kShapeRefClass, nGZSceneGraph::cIShapeRefNode::kIid, shapeRef.Out());
-            Director()->GetClassObject(kShapeClass, nGZSceneGraph::cIShape::kIid, shape.Out()); // receiver: cIGZCOM
+            GZCOM()->GetClassObject(kShapeRefClass, nGZSceneGraph::cIShapeRefNode::kIid, shapeRef.Out());
+            GZCOM()->GetClassObject(kShapeClass, nGZSceneGraph::cIShape::kIid, shape.Out()); // receiver: cIGZCOM
             const float extent[2] = {MulS(across, ratio), MulS(along, ratio)};
             const float corner[3] = {0.0f, 0.0f, 0.0f};
             const float high = AddS(half, 0.5f), low = SubS(0.5f, half);
@@ -1001,67 +986,55 @@ bool cShadow::CreateResources()
             shapes->AddShape(quad);       // receiver: nGZSceneGraph::cIShapeRefNode
             quad->AddPart(geometry.p, 0); // receiver: nGZSceneGraph::cIShape
             shapes->AddLayer("Sims");     // receiver: nGZSceneGraph::cIShapeRefNode
-            LocalString material;
-            material.s.Sprintf("shadowMaterial%x", uint32_t(reinterpret_cast<uintptr_t>(this)));
+            cRZString material;
+            material.Sprintf("shadowMaterial%lx", static_cast<unsigned long>(reinterpret_cast<uintptr_t>(this)));
             const nGZSceneGraph::ShapeMaterialHandle handle(
-                AddShadowMaterial(material.Chars(), name.Chars(), "ShadowShader", debug));
-            quad->BindMaterial(material.Chars(), "layer"); // receiver: nGZSceneGraph::cIShape
+                AddShadowMaterial(material.ToChar(), name.ToChar(), "ShadowShader", debug));
+            quad->BindMaterial(material.ToChar(), "layer"); // receiver: nGZSceneGraph::cIShape
             Assign(mDrawable, shapeRef.p);
             // receiver: nGZSceneGraph::cIViewerRefNode
-            view->Slot102(reinterpret_cast<nGZSceneGraph::cIBoundedNode *>(shapeRef.p));
+            view->SetBound(reinterpret_cast<nGZSceneGraph::cIBoundedNode *>(shapeRef.p));
             TreeNode(holder.p)->AddChild(TreeNode(mDrawable.p)); // receiver: nGZSceneGraph::cICompositionTreeNode
         }
-        if (mShown) {
-            void *const root = RawSlot<17, void *>(Scene()); // receiver: the scene (slot 17: its root)
-            TreeNode(root)->AddChild(TreeNode(mNode.p));      // receiver: the scene's root (cICompositionTreeNode)
-        }
+        if (mShown) SceneManager()->GetScene()->AddChild(TreeNode(mNode.p));
     }
 
     if (mMode == 2) {
-        mLastOwner = 8;
+        mLastFacing = 8;
         mBoneValid = 0;
-        name.s.mString.assign("reggrid2");
+        name.mString.assign("reggrid2");
     }
     if (mMode == 2 || mMode == 4 || mMode == 1) {
         UpdateLevel();
         mLevel = mGroundLevel;
-        cIGZUnknown *grid;
-        if (mLevel == 0) {
-            grid = RawSlot<45, cIGZUnknown *>(owner, uint32_t(mMode == 2 ? 1 : 0)); // receiver: the camera's owner
-        } else {
-            void *const levels = RawSlot<38, void *>(owner);         // receiver: the camera's owner (slot 38)
-            void *const level = RawSlot<19, void *>(levels, mLevel); // receiver: slot 38's answer (slot 19: a level)
-            grid = RawSlot<25, cIGZUnknown *>(level);                // receiver: the level (slot 25: its grid)
-        }
+        cITSOverlayManager *const grid =
+            mLevel == 0 ? OverlayManager(system, mMode == 2 ? 1 : 0) : FloorOverlayManager(system, mLevel);
         Assign(mGrid, grid);
         const float origin[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const float identity[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
                                     0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-        // receiver: the grid (slot 8: a projector on it, by name)
-        Assign(mProjector, RawSlot<8, cIGZUnknown *>(mGrid.p, name.Chars(), origin, identity));
+        Assign(mProjector, Grid(mGrid.p)->CreateOverlay(name.ToChar(), origin, identity));
         if (debug) {
-            RawSlot<6>(mProjector.p, 0u); // receiver: the projector (slot 6: its kind)
+            Overlay(mProjector.p)->SetDraw(0);
         } else if (settings.options >> 5 & 1) {
-            const float white[3] = {1.0f, 1.0f, 1.0f};
-            RawSlot<5>(mProjector.p, white); // receiver: the projector (slot 5)
-            RawSlot<6>(mProjector.p, 6u);    // receiver: the projector (slot 6: its kind)
+            const fx::Vector3 white = {1.0f, 1.0f, 1.0f};
+            Overlay(mProjector.p)->SetColor(&white);
+            Overlay(mProjector.p)->SetDraw(6);
         } else if (settings.options >> 4 & 1) {
-            TellView(mProjector.p, Camera(owner));
-            RawSlot<6>(mProjector.p, 5u); // receiver: the projector (slot 6: its kind)
+            SetShadowTint(mProjector.p, LightingManager(system));
+            Overlay(mProjector.p)->SetDraw(5);
         } else {
-            RawSlot<6>(mProjector.p, 2u); // receiver: the projector (slot 6: its kind)
+            Overlay(mProjector.p)->SetDraw(2);
         }
         if (mMode == 2 || ((mMode == 4 || mMode == 1) && (settings.options >> 6 & 1))) {
-            cIGZUnknown *const floorGrid = RawSlot<45, cIGZUnknown *>(owner, 8u); // receiver: the camera's owner
-            // receiver: the floor grid (slot 8: a projector on it, by name)
-            Assign(mFloorProjector, RawSlot<8, cIGZUnknown *>(floorGrid, name.Chars(), origin, identity));
+            Assign(mFloorProjector, OverlayManager(system, 8)->CreateOverlay(name.ToChar(), origin, identity));
             if (debug) {
-                RawSlot<6>(mFloorProjector.p, 0u); // receiver: the projector (slot 6: its kind)
+                Overlay(mFloorProjector.p)->SetDraw(0);
             } else if (settings.options >> 4 & 1) {
-                TellView(mFloorProjector.p, Camera(owner));
-                RawSlot<6>(mFloorProjector.p, 5u); // receiver: the projector (slot 6: its kind)
+                SetShadowTint(mFloorProjector.p, LightingManager(system));
+                Overlay(mFloorProjector.p)->SetDraw(5);
             } else {
-                RawSlot<6>(mFloorProjector.p, 2u); // receiver: the projector (slot 6: its kind)
+                Overlay(mFloorProjector.p)->SetDraw(2);
             }
         }
     }
@@ -1075,25 +1048,24 @@ void cShadow::ReleaseResources()
         TreeNode(mNode.p)->GetParent()->RemoveChild(TreeNode(mNode.p)); // receiver: our node, then its parent
     }
     if (mTarget.p) {
-        RawSlot<7>(mTarget.p); // receiver: the render target (slot 7)
+        RenderTarget(mTarget.p)->Reset();
         Drop(mTarget);
     }
     Drop(mDrawable);
     Drop(mViewer);
     Drop(mNode);
-    void *const owner = CameraOwner();
+    ifaces::cITSSGSystem *const system = SgSystem();
     if (mShadowIndex != -1) {
-        ShadowManager(owner)->ReleaseShadow(mShadowIndex); // receiver: cIShadowManager
+        ShadowManager(system)->ReleaseShadow(mShadowIndex); // receiver: cIShadowManager
         mShadowIndex = -1;
     }
     if (mGrid.p && mProjector.p) {
-        RawSlot<9>(mGrid.p, mProjector.p); // receiver: the grid (slot 9: a projector out)
+        Grid(mGrid.p)->RemoveOverlay(Overlay(mProjector.p));
         Drop(mProjector);
     }
     Drop(mGrid);
     if (mFloorProjector.p) {
-        void *const grid = RawSlot<45, void *>(owner, 8u); // receiver: the camera's owner (slot 45: a grid)
-        RawSlot<9>(grid, mFloorProjector.p);              // receiver: that grid (slot 9: a projector out)
+        OverlayManager(system, 8)->RemoveOverlay(Overlay(mFloorProjector.p));
         Drop(mFloorProjector);
     }
     mResourcesMade = 0;
@@ -1125,7 +1097,7 @@ void cShadow::BindMaterials()
 void cShadow::BindSubset(uint32_t index, uint8_t on, uint8_t visible)
 {
     const char *const material = !on ? kShadowOff : visible ? kVisibleShadow : mMaterials[index].mString.c_str();
-    BindSubsetMaterial(mObject.p, material, kSubsetNames[index]);
+    nGZSceneGraph::BindSubsetMaterial(TreeNode(mObject.p), material, kSubsetNames[index]);
 }
 
 void cShadow::UpdateLevel()
@@ -1138,23 +1110,23 @@ void cShadow::UpdateLevel()
     const nGZSceneGraph::cBoundBox box = reinterpret_cast<nGZSceneGraph::cIShapeRefNode *>(mObject.p)->GetBoundBox();
     float centre[3];
     for (int i = 0; i < 3; ++i) centre[i] = (box.mMax[i] - box.mMin[i]) * 0.5f + box.mMin[i];
-    int32_t ground[3];
-    worldheights::WithLevelOfGround(ground, centre);
-    mGroundLevel = ground[2];
+    nTSWorld::WorldPoint ground{};
+    worldheights::WithLevelOfGround(&ground, centre);
+    mGroundLevel = ground.level;
 }
 
 void cShadow::UpdateVisibility()
 {
     const bool visible = ObjectVisible();
-    if (mDrawable.p) RawSlot<29>(mDrawable.p, 10u, uint8_t(mEnabled && !visible)); // receiver: the drawable (slot 29)
+    if (mDrawable.p) TreeNode(mDrawable.p)->SetFlag(10, mEnabled && !visible); // flag 10: enabled and not outside
     const bool on = mEnabled && visible && !(mMode == 2 && mShadowIndex == -1);
-    if (mProjector.p) RawSlot<3>(mProjector.p, uint8_t(on)); // receiver: the projector (slot 3: on)
-    if (mFloorProjector.p) RawSlot<3>(mFloorProjector.p, uint8_t(on && mGroundLevel == 0)); // receiver: slot 3
+    if (mProjector.p) Overlay(mProjector.p)->SetVisible(on);
+    if (mFloorProjector.p) Overlay(mFloorProjector.p)->SetVisible(on && mGroundLevel == 0);
 }
 
 bool cShadow::SelectMode(uint8_t force)
 {
-    const int32_t *const record = ShadowManager(CameraOwner())->ChangeCount(); // receiver: cIShadowManager
+    const int32_t *const record = ShadowManager(SgSystem())->ChangeCount(); // receiver: cIShadowManager
     const int32_t id = record[0];
     const int32_t seen = mChangeId;
     if (id != seen) mChangeId = id;
@@ -1188,11 +1160,12 @@ bool cShadow::SelectMode(uint8_t force)
         }
     }
     if (check && mObject.p && ObjectVisible()) {
-        if (void *const owner = RawSlot<120, void *>(mObject.p)) { // receiver: the object (slot 120)
-            const int32_t kind = RawSlot<98, int32_t>(owner);    // receiver: the object's slot-120 answer (slot 98)
+        if (ifaces::cTSObject *const owner = Object(mObject.p)->GetOwner()) {
+            const int32_t kind = owner->ObjectKind();
             if (kind < 8 || kind > 12) {
-                // receiver: the object's slot-120 answer (slots 189 and 144)
-                if (!RawSlot<189, uint8_t>(owner) || !RawSlot<144, uint8_t>(owner)) mode = 0;
+                // An object of another kind keeps its shadow mode only when it is placed on a wall (0x5432b0: attribute 0xd,
+                // the wall placement word, & 0x3f) with one of attribute 8's bits 2 and 4 (0x541680).
+                if (!owner->UnidentifiedSlot189() || !owner->UnidentifiedSlot144()) mode = 0;
             }
         }
     }
@@ -1219,16 +1192,17 @@ void cShadow::ModeChanged()
 
 bool cShadow::FollowsCamera() { return mMode == 4 || mMode == 1; }
 
-bool cShadow::ObjectVisible() { return RawSlot<112, uint8_t>(mObject.p) != 0; } // receiver: the object (slot 112)
+// The object's IsOutside (nTSSG::cIObject slot 112, in no room): outdoors the shadow follows the light.
+bool cShadow::ObjectVisible() { return Object(mObject.p)->IsOutside() != 0; }
 
 void cShadow::UpdateSettings()
 {
     if (!mViewer.p) return;
-    const ShadowSettings &settings = Settings(ShadowManager(CameraOwner())->ChangeCount()); // receiver: cIShadowManager
+    const ShadowSettings &settings = Settings(ShadowManager(SgSystem())->ChangeCount()); // receiver: cIShadowManager
     if (ObjectVisible()) {
-        RawSlot<8>(mTarget.p, settings.outdoorBlur); // receiver: nTSSG::cBlurredRenderTarget (slot 8: the blur radius)
-        // The view along the camera's negated position: its yaw about z, then its pitch about x.
-        float n[3] = {mCamera[0], mCamera[1], mCamera[2]};
+        RenderTarget(mTarget.p)->SetRadius(settings.outdoorBlur);
+        // The view along the light direction: its yaw about z, then its pitch about x.
+        float n[3] = {mLightDirection[0], mLightDirection[1], mLightDirection[2]};
         const float length = float(std::sqrt(double(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])));
         if (length > 0.0f) n[0] /= length, n[1] /= length, n[2] /= length;
         const float negY = -n[1];
@@ -1251,7 +1225,7 @@ void cShadow::UpdateSettings()
         }
         // The node at the root bone's position (unrotated), the camera fitted to the object.
         void *const bone = FindRootBone(mObject.p);
-        nGZSceneGraph::cICompositionTreeNode *const root = TreeNode(bone ? bone : mObject.p);
+        nGZSceneGraph::cICompositionTreeNode *const root = TreeNode(bone ? static_cast<cIGZUnknown *>(bone) : mObject.p);
         const nGZSceneGraph::cRigidTransform where = root->GetWorldTransform(); // receiver: nGZSceneGraph::cICompositionTreeNode
         const float position[3] = {where.mValues[0], where.mValues[1], where.mValues[2]};
         static constexpr float kIdentity[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1261,7 +1235,7 @@ void cShadow::UpdateSettings()
         if (!mSettingsDone) mSettingsDone = PointInView(mViewer.p, position);
         return;
     }
-    RawSlot<8>(mTarget.p, settings.blurRadius); // receiver: nTSSG::cBlurredRenderTarget (slot 8: the blur radius)
+    RenderTarget(mTarget.p)->SetRadius(settings.blurRadius);
     // Straight down: the rotation taking y to -z.
     const float *const a = kAxisZ;
     float n[3] = {a[0], a[1], a[2]};
@@ -1285,7 +1259,7 @@ void cShadow::UpdateSettings()
 void cShadow::PlaceProjectors()
 {
     void *const bone = FindRootBone(mObject.p);
-    nGZSceneGraph::cICompositionTreeNode *const root = TreeNode(bone ? bone : mObject.p);
+    nGZSceneGraph::cICompositionTreeNode *const root = TreeNode(bone ? static_cast<cIGZUnknown *>(bone) : mObject.p);
     const bool visible = ObjectVisible();
     if (mNode.p) {
         const nGZSceneGraph::cRigidTransform where = root->GetWorldTransform(); // receiver: nGZSceneGraph::cICompositionTreeNode
@@ -1314,7 +1288,7 @@ void cShadow::PlaceProjectors()
         nGZSceneGraph::cRigidTransform buffer;
         const float *const view = ViewerNode(mViewer.p)->GetView(&buffer, 0)->mValues; // receiver: cIViewerRefNode
         nGZCompGeom::FramePlacement frame;
-        frame.mUnknown0 = 1;
+        frame.mFlags = 1;
         std::memcpy(frame.mOffset, view, sizeof(frame.mOffset));
         static_cast<nGZCompGeom::FrameMath &>(static_cast<AffineTransform3 &>(frame)).SetRotation(view + 3);
         float toView[16], matrix[16];
@@ -1342,19 +1316,15 @@ void cShadow::PlaceProjectors()
             rect[3] = high[1];
         }
         if (mProjector.p) {
-            // receiver: the projector (slot 10: the rectangle, the view-projection)
-            RawSlot<10>(mProjector.p, static_cast<const float *>(rect), static_cast<const float *>(matrix), 0u);
+            Overlay(mProjector.p)->SetPlacement(rect, matrix, false); // the rectangle, the view-projection
             int32_t ground[3];
             worldmath::TileQuadrant tile;
             worldmath::PositionToTileQuadrant(
                 &tile, reinterpret_cast<const float *>(
                            worldmath::WithTileValue(ground, reinterpret_cast<const int32_t *>(centre))));
-            RawSlot<8>(mProjector.p, uint32_t(QuadrantTest(&tile))); // receiver: the projector (slot 8)
+            Overlay(mProjector.p)->SetLayer(uint16_t(QuadrantTest(&tile)));
         }
-        if (mFloorProjector.p) {
-            // receiver: the projector (slot 10: the rectangle, the view-projection)
-            RawSlot<10>(mFloorProjector.p, static_cast<const float *>(rect), static_cast<const float *>(matrix), 0u);
-        }
+        if (mFloorProjector.p) Overlay(mFloorProjector.p)->SetPlacement(rect, matrix, false);
     }
     if (mMode == 2) mMatrixStamp = 0;
 }

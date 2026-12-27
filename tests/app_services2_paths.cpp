@@ -1,6 +1,7 @@
 // Differential tests for the path helpers of src/app/AppServices2.*: the string conversions 0x1b0356 and 0x1c53c2,
 // the file search 0x1c54dd with its close (0x1c54b2, 0x1c49cb), the directory checks 0x1c4f79 / 0x1c4f94 and
-// the three cGZFileSystem directory setters (0xc76611, 0xc7664e, 0xc766a7).
+// the three cGZFileSystem directory setters (0xc76611, 0xc7664e, 0xc766a7), and the drive root 0x1c1d74 and volume name
+// 0x1c20d8 (GetVolumeInformationA, a scripted fake too).
 //
 // The search goes through the import slots of FindFirstFileA / FindClose (and the game's optional
 // FindFirstFileW pointer), pointed at scripted fakes for the life of a guard; our code reads the same slots.
@@ -9,6 +10,7 @@
 #include "app/AppServices.h"
 #include "app/AppServices2.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 
@@ -361,13 +363,14 @@ DIFF_TEST(AppServices2_DestructFindNode, kDestructNode)
                 node->mIsDirectory = 1;
                 node->mHandle = reinterpret_cast<void *>(0x99);
                 if (side == 0) original(node);
-                else as2::DestructFindNode(node, nullptr);
+                else as2::AppServices2Adapters::DestructFindNode(node, nullptr);
             }
             ++ctx.cases;
             // Heap pointers of the long strings are the only bytes that may differ (and are dead): the fields after
             // destruction are vtable, empty small string, refcount, flag, handle.
             // Only the freed pointers of long strings (bytes 1..3 of the buffer, byte 0 is cleared) may differ.
             bool same = true;
+            for (auto &block : blocks) vtpair::ToGameWords(block, sizeof(block));
             for (size_t i = 0; i < sizeof(blocks[0]); ++i) {
                 bool nameKnown = std::strlen(name) > 15 && i >= 5 && i < 8;
                 bool patternKnown = std::strlen(pattern) > 15 && i >= 0x29 && i < 0x2c;
@@ -516,4 +519,58 @@ DIFF_TEST(AppServices2_SetDataDirectory, kSetData)
 DIFF_TEST(AppServices2_SetPlugInDirectory, kSetPlugIn)
 {
     CompareSetter(ctx, kSetPlugIn, [](cGZFileSystem &fs, const cIGZString *p) { return fs.cGZFileSystem::SetPlugInDirectory(p); }, "SetPlugInDirectory");
+}
+
+// 0x1c1d74: the root directory of a path's drive.
+DIFF_TEST(AppServices2_DriveRoot, 0x1c1d74)
+{
+    auto original = ctx.Original<bool(__cdecl *)(const cIGZString *, cIGZString *)>(0x1c1d74);
+    for (const char *path : {"", "C", "C:", "c:\\", "Q:\\dir\\file.ext", "D:file", "\\dir\\file", "//server/share", "name.ext", ":", "1:\\x", "ab:\\x"}) {
+        for (const char *before : {"", "what the string held before, on the heap"}) {
+            Str pathA(path), pathB(path), rootA(before), rootB(before);
+            const bool ra = original(pathA.I(), rootA.I());
+            const bool rb = as2::DriveRoot(pathB.I(), rootB.I());
+            ++ctx.cases;
+            if (ra != rb || rootA.S().mString != rootB.S().mString || pathA.S().mString != pathB.S().mString)
+                ctx.Fail("'%s': %d '%s', original %d '%s'", path, rb, rootB.S().mString.c_str(), ra, rootA.S().mString.c_str());
+        }
+    }
+}
+
+namespace {
+
+const char *gVolume = nullptr; // the fake volume's name, null when there is none
+
+BOOL WINAPI FakeGetVolumeInformation(const char *root, char *name, DWORD nameSize, DWORD *, DWORD *, DWORD *, char *, DWORD systemSize)
+{
+    Log("GetVolumeInformationA(%s, %lu, %lu)", root, nameSize, systemSize);
+    if (gVolume == nullptr) return FALSE;
+    strcpy_s(name, nameSize, gVolume);
+    return TRUE;
+}
+
+} // namespace
+
+// 0x1c20d8: the name of the volume in a path's drive.
+DIFF_TEST(AppServices2_VolumeName, 0x1c20d8)
+{
+    Slots slots(ctx);
+    slots.Set(0xd9a220, reinterpret_cast<void *>(&FakeGetVolumeInformation));
+    auto original = ctx.Original<bool(__cdecl *)(const cIGZString *, cIGZString *)>(0x1c20d8);
+    for (const char *path : {"", "E:\\", "f:", "Z:\\games\\a.exe", "games\\a.exe"}) {
+        for (const char *volume : {static_cast<const char *>(nullptr), "", "Sims2EP9", "caf\xe9", "a volume name on the heap"}) {
+            gVolume = volume;
+            Str pathA(path), pathB(path), nameA("the name before, on the heap"), nameB("the name before, on the heap");
+            gLog.clear();
+            const bool ra = original(pathA.I(), nameA.I());
+            const std::string logA = Joined();
+            gLog.clear();
+            const bool rb = as2::VolumeName(pathB.I(), nameB.I());
+            ++ctx.cases;
+            if (ra != rb || logA != Joined() || nameA.S().mString != nameB.S().mString || pathA.S().mString != pathB.S().mString)
+                ctx.Fail("'%s' '%s': %d '%s' %s, original %d '%s' %s", path, volume ? volume : "(none)", rb,
+                         nameB.S().mString.c_str(), Joined().c_str(), ra, nameA.S().mString.c_str(), logA.c_str());
+        }
+    }
+    gVolume = nullptr;
 }

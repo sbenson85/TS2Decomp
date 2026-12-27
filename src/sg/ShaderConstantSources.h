@@ -33,9 +33,9 @@ namespace nGZSceneGraph {
 
 // 0xaba8f0 (__cdecl; SEH frame on an aligned stack): the float file's registers for `binding`.
 void __cdecl FillFloatConstants(float *dst, const cApplyShaderProgramConstants::Binding *binding,
-                                const cShaderApplyContext *ctx, const cShaderApplyItem *item);
+                                const cGeometryRenderContext *ctx, const ShaderFrame *item);
 // 0xab7cd0 (__cdecl): the integer file's registers for `binding`: the same sources as int32.
 void __cdecl FillIntConstants(int32_t *dst, const cApplyShaderProgramConstants::Binding *binding,
-                              const cShaderApplyContext *ctx, const cShaderApplyItem *item);
+                              const cGeometryRenderContext *ctx, const ShaderFrame *item);
 
 } // namespace nGZSceneGraph

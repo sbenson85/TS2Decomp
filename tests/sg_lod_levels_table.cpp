@@ -3,25 +3,33 @@
 //
 // The constructor (0xab6b00) and the factory (0xab6fa0) run cBaseParser's constructor for real on both sides (the image's
 // 0xafd800 on the original's, ours on ours: verified equal by tests/gz_base_parser.cpp) and are compared as the parser
-// Form (tests/gz_base_parser_form.h) of the whole 0x1cc bytes. The bodies of slots 0, 1 and 9 and the destructor stand in
-// for the cBaseParser call they make (the image's body on the original's side, our member on ours, each logging the
-// cBaseParser `this` as an offset in the table) and are reached through the image's vtordisp thunks and our forwarders.
-// The LOD command runs on a table whose cIBaseParser face has a fake vtable (slot 32, EvalInt, answers from a list).
-// The faces' shifted thunks are checked like tests/gz_parser_thunks.cpp checks cBaseParser's. Last, a whole table runs
-// synthetic LOD text through the image's RunText: the original's table built and initialised by the image, ours by our code
-// with our command body patched over the image's.
+// Form (tests/gz_base_parser_form.h) of the whole 0x1cc bytes, each side's table words checked to be its own side's
+// (tests/vt_pairs.h) and then blanked. The bodies of slots 0, 1 and 9 and the deleting destructor stand in for the
+// cBaseParser call they make (the image's body on the original's side, our cBaseParser's on ours, each logging the
+// cBaseParser `this` as an offset in the table) and are reached through the image's vtordisp thunks and the compiler's
+// (our face table's slots). The LOD command runs on a table whose cIBaseParser face has a fake vtable (slot 32, EvalInt,
+// answers from a list). The faces' shifted thunks are checked as tests/sg_config_parser_state.cpp checks
+// cConfigParserState's. Last, a whole table runs synthetic LOD text through the image's RunText: the original's table
+// built and initialised by the image, ours by our constructor with our command body patched over the image's.
+//
+// Narrowing (Initialise): a registered command's 16 bytes are compared by words 0..2 (vtable, parser, count: what
+// cCommand's constructor writes). Word 3 (cCommandT's state) is written by neither side's Initialise (the state is set
+// later by SetContextState); the original's block holds the allocator's fill there, which the test checks, ours whatever
+// the heap left.
 #define NOMINMAX
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "gz_base_parser_form.h"
 #include "shape.h"
+#include "vt_pairs.h"
 
+#include "gz/CommandParser.h"
 #include "gz/cBaseParser.h"
-#include "gz/cParserThunks.h"
 #include "hook/hooks.h"
 #include "rz/RZMemory.h"
 #include "sg/cLODLevels.h"
+#include "gz_base_parser_bodies.h"
 
 #include <malloc.h>
 
@@ -44,12 +52,17 @@ using cp::cBaseParser;
 using cp::cBaseParserAdapters;
 using nGZSceneGraph::cLODCommand;
 using nGZSceneGraph::cLODLevelsTable;
-using nGZSceneGraph::cLODLevelsTableAdapters;
 using nGZSceneGraph::LODLevel;
 
 namespace {
 
-void *__cdecl GameNew(size_t n) { return ::operator new(n); }
+// New memory from the game's operator new is filled with a pattern, so that words nobody writes are the same on both sides.
+void *__cdecl GameNew(size_t n)
+{
+    void *p = ::operator new(n);
+    std::memset(p, 0xa5, n);
+    return p;
+}
 void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 
 struct Allocators {
@@ -72,11 +85,79 @@ void Junk(std::mt19937 &g, void *p, size_t n)
     for (size_t i = 0; i < n; ++i) b[i] = static_cast<uint8_t>(g());
 }
 
-std::string gLog;
+struct Log : std::string { // never shrinks or regrows between runs: the sides' heap traffic must not depend on earlier logs
+    Log() { reserve(1 << 22); }
+};
+Log gLog;
 const uint8_t *gTable = nullptr; // the table of the side running: `this` pointers are logged as offsets in it
+int gSide = 0;
 uint32_t gBaseResult = 0;
 
 std::string Offset(const void *p) { return Hex(P(p) - P(gTable)); }
+
+uint32_t ImageBase() { return P(GameAddress<void>(0)); }
+bool InImage(uint32_t p) { return p - ImageBase() < 0x1800000u; }
+// A vtable pair's table of ours is written as the game's (tests/vt_pairs.h).
+std::string WordText(uint32_t w) { w = vtpair::ToGame(w); return InImage(w) ? "i" + Hex(w - ImageBase()) : Hex(w); }
+
+uint32_t &At(void *o, size_t off) { return *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(o) + off); }
+uint32_t At(const void *o, size_t off) { return *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(o) + off); }
+
+// The table's own words (its tables) and where they are.
+struct TableWord {
+    const char *name;
+    size_t off;
+    uint32_t rva;
+};
+const TableWord kTableWords[] = {{"primary", 0, cLODLevelsTable::kVTable},
+                                 {"vbtable", 8, cLODLevelsTable::kVbTable},
+                                 {"cIGZUnknown", 0x1bc, cLODLevelsTable::kUnknownVTable},
+                                 {"cIBaseParser", 0x1c4, cLODLevelsTable::kParserVTable},
+                                 {"cIBaseParser vbtable", 0x1c8, cLODLevelsTable::kParserFaceVbTable}};
+
+// Each of the table's words checked to be its side's table, then zeroed (so the Forms compare the rest). The virtual base
+// tables' words, which a constructor called for a base (`asBase`) leaves alone, are the caller's (the image's).
+void BlankTableWords(difftest::Context &ctx, const char *what, int round, int side, void *t, bool asBase = false)
+{
+    for (const TableWord &w : kTableWords) {
+        const bool vbWord = w.off == 0x008 || w.off == 0x1c8;
+        const vtpair::Side who = side == 0 || (asBase && vbWord) ? vtpair::Side::Original : vtpair::Side::Ours;
+        if (!vtpair::IsTableOf(At(t, w.off), who, w.rva)) ctx.Fail("%s round %d side %d: the %s word %s is not its side's table", what, round, side, w.name, WordText(At(t, w.off)).c_str());
+        At(t, w.off) = 0;
+    }
+}
+
+int32_t Vtordisp(std::mt19937 &g, int round) { return round % 4 == 3 ? 0xc + 4 * static_cast<int32_t>(g() % 12) : 0; }
+
+// Our face table's slot (the compiler's thunk).
+const void *OurSlot(uint32_t table, size_t slot) { return vtpair::OurTable(table)[slot]; }
+
+// Runs a face's slot through the image's entry (the original's) or our table's (the compiler's thunk), on the face moved by
+// a vtordisp (the thunk takes it off). R the entry's result type (the face entries are __fastcall with an unused edx, ecx
+// the face).
+template <class R, class... A>
+std::string RunFace(int side, uint32_t entry, const void *ours, difftest::Context &ctx, cLODLevelsTable *t, uint32_t faceOffset,
+                    int32_t vtordisp, A... args)
+{
+    using Sig = R(__fastcall *)(void *, void *, A...);
+    uint8_t *faceAt = reinterpret_cast<uint8_t *>(t) + faceOffset + vtordisp;
+    struct Restore { // also when a throw escapes the body
+        uint8_t *at;
+        alignas(4) uint8_t saved[8];
+        ~Restore() { std::memcpy(at, saved, 8); }
+    } restore{faceAt - 4, {}};
+    std::memcpy(restore.saved, faceAt - 4, 8);
+    std::memcpy(faceAt - 4, &vtordisp, 4);
+    if (vtordisp) std::memcpy(faceAt, reinterpret_cast<uint8_t *>(t) + faceOffset, 4); // the face's vtable word moves too
+    const Sig fn = side == 0 ? ctx.Original<Sig>(entry) : reinterpret_cast<Sig>(ours);
+    if constexpr (std::is_void_v<R>) {
+        fn(faceAt, nullptr, args...);
+        return "-> void";
+    } else {
+        const R r = fn(faceAt, nullptr, args...);
+        return "-> " + Hex(static_cast<uint32_t>(r) & (std::is_same_v<R, bool> ? 0xffu : 0xffffffffu));
+    }
+}
 
 // ---- a table for the body tests --------------------------------------------------------------------------------------
 //
@@ -93,11 +174,12 @@ cLODLevelsTable *NewTable(std::mt19937 &g, const FaceVTable &face, const std::ve
 {
     auto *t = static_cast<cLODLevelsTable *>(::operator new(cLODLevelsTable::kSize + 0x40));
     Junk(g, t, cLODLevelsTable::kSize + 0x40);
-    *reinterpret_cast<const void **>(t->mBase + 8) = GameAddress<void>(cLODLevelsTable::kVbTable);
-    t->mUnknownVtorDisp = 0;
-    t->mParserVtorDisp = 0;
-    t->mUnknownFaceVTable = GameAddress<void>(cLODLevelsTable::kUnknownVTable);
-    t->mParserFaceVTable = face.slots;
+    At(t, 8) = P(GameAddress<void>(cLODLevelsTable::kVbTable));
+    At(t, 0x1b8) = 0; // the faces' vtordisps
+    At(t, 0x1c0) = 0;
+    At(t, 0x1bc) = P(GameAddress<void>(cLODLevelsTable::kUnknownVTable));
+    At(t, 0x1c4) = P(face.slots);
+    At(t, 0x1c8) = P(GameAddress<void>(cLODLevelsTable::kParserFaceVbTable));
     ::new (&t->mLevels) std::vector<LODLevel>();
     t->mLevels.reserve(capacity);
     t->mLevels.assign(levels.begin(), levels.end());
@@ -153,7 +235,8 @@ std::vector<LODLevel> SomeLevels(std::mt19937 &g, size_t n)
 }
 
 // ---- stand-ins for the cBaseParser calls ---------------------------------------------------------------------------
-// The image's bodies take the face cBaseParser has (+0x1b8 of its part); ours are members on the part itself.
+// Both sides' bodies take the face cBaseParser has (+0x1b8 of its part), as virtuals its virtual bases introduce do;
+// so one stand-in serves both.
 
 std::string Snapshot(const cBaseParser *parser)
 {
@@ -161,52 +244,42 @@ std::string Snapshot(const cBaseParser *parser)
     return " levels " + Levels(reinterpret_cast<const cLODLevelsTable *>(parser));
 }
 
-bool __fastcall ImageBaseInitialise(void *face, void *, uint32_t caseSensitive)
+bool __fastcall FaceBaseInitialise(void *face, void *, uint32_t caseSensitive)
 {
     const cBaseParser *p = cBaseParser::FromParserFace(face);
     gLog += "base Initialise this " + Offset(p) + " case " + Hex(caseSensitive & 0xff) + Snapshot(p) + "\n";
     return (gBaseResult & 1) != 0;
 }
-bool __fastcall OurBaseInitialise(cBaseParser *self, void *, uint32_t caseSensitive)
-{
-    gLog += "base Initialise this " + Offset(self) + " case " + Hex(caseSensitive & 0xff) + Snapshot(self) + "\n";
-    return (gBaseResult & 1) != 0;
-}
-bool __fastcall ImageBaseShutdown(void *face, void *)
+bool __fastcall FaceBaseShutdown(void *face, void *)
 {
     const cBaseParser *p = cBaseParser::FromParserFace(face);
     gLog += "base Shutdown this " + Offset(p) + Snapshot(p) + "\n";
     return (gBaseResult & 1) != 0;
 }
-bool __fastcall OurBaseShutdown(cBaseParser *self, void *)
-{
-    gLog += "base Shutdown this " + Offset(self) + Snapshot(self) + "\n";
-    return (gBaseResult & 1) != 0;
-}
-void __fastcall ImageBaseReset(void *face, void *)
+void __fastcall FaceBaseReset(void *face, void *)
 {
     const cBaseParser *p = cBaseParser::FromParserFace(face);
     gLog += "base Reset this " + Offset(p) + Snapshot(p) + "\n";
 }
-void __fastcall OurBaseReset(cBaseParser *self, void *) { gLog += "base Reset this " + Offset(self) + Snapshot(self) + "\n"; }
 // The destructor's base call (0xafe1b0) takes the part itself on both sides.
 void __fastcall BaseDestruct(cBaseParser *self, void *)
 {
     const auto *t = reinterpret_cast<const cLODLevelsTable *>(self);
     const uint32_t *w = reinterpret_cast<const uint32_t *>(t);
-    gLog += "base Destruct this " + Offset(self) + " vtables " + Hex(w[0]) + " " + Hex(w[0x1bc / 4]) + " " + Hex(w[0x1c4 / 4]) +
-            " vector words " + Hex(w[0x1ac / 4]) + " " + Hex(w[0x1b0 / 4]) + " " + Hex(w[0x1b4 / 4]) + "\n";
+    // The tables each side stores before the base call (ours written as the game's), the vtordisps, the vector's words.
+    gLog += "base Destruct this " + Offset(self) + " vtables " + WordText(w[0]) + " " + WordText(w[0x1bc / 4]) + " " +
+            WordText(w[0x1c4 / 4]) + " vtordisps " + Hex(w[0x1b8 / 4]) + " " + Hex(w[0x1c0 / 4]) + " vector words " +
+            Hex(w[0x1ac / 4]) + " " + Hex(w[0x1b0 / 4]) + " " + Hex(w[0x1b4 / 4]) + "\n";
 }
 
-// Face slot 4 (RegisterCommand): the command by its words (+0xc, the state, is written by the parser at registration,
-// not by the constructor), then freed.
+// Face slot 4 (RegisterCommand): the command by its words (see the narrowing above), then freed.
 void __fastcall FakeRegisterCommand(void *face, void *, void *command)
 {
     gLog += "register on " + Offset(face);
     if (command) {
         const uint32_t *w = static_cast<const uint32_t *>(command);
-        gLog += " vtable " + Hex(w[0] - P(GameAddress<void>(0))) + " parser " + Hex(w[1]) + " count " + Hex(w[2]) +
-                " block " + std::to_string(_msize(command));
+        gLog += " vtable " + WordText(w[0]) + " parser " + Hex(w[1]) + " count " + Hex(w[2]) + " block " + std::to_string(_msize(command));
+        if (gSide == 0 && w[3] != 0xa5a5a5a5u) gLog += " state written " + Hex(w[3]);
         ::operator delete(command);
     } else {
         gLog += " null";
@@ -217,12 +290,15 @@ void __fastcall FakeRegisterCommand(void *face, void *, void *command)
 } // namespace
 
 // 0xab6b00 (__thiscall, ret 4): the whole table (flag 1, and flags with other bits) and the table as a base (flag 0, the
-// virtual bases' words then left as the caller had them, the vbtable at +8 the table's own). Compared: the result and
-// the parser Form of all 0x1cc bytes (cBaseParser's heap members by what they hold, the vector words as bytes).
+// virtual bases' words then left as the caller had them, the vbtables the table's own). Compared: the result and the
+// parser Form of all 0x1cc bytes (cBaseParser's heap members by what they hold, the vector words as bytes), each side's
+// table words checked to be its own side's and blanked (the base case: the caller's words, the game's, on both).
 DIFF_TEST(LODLevelsTable_Construct, 0xab6b00)
 {
     Allocators allocators;
-    auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xab6b00);
+    using Fn = void *(__thiscall *)(void *, uint32_t);
+    auto orig = ctx.Original<Fn>(0xab6b00);
+    auto ours = reinterpret_cast<Fn>(const_cast<uint8_t *>(&AN_cLODLevelsTable_Constructor));
     std::mt19937 g(0xab6b00);
     for (int round = 0; round < 40; ++round) {
         const uint32_t flag = round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : (g() | 1u);
@@ -236,16 +312,20 @@ DIFF_TEST(LODLevelsTable_Construct, 0xab6b00)
         }
         std::memcpy(b, a, sizeof(a));
         void *ra = orig(a, flag);
-        void *rb = cLODLevelsTableAdapters::Construct(reinterpret_cast<cLODLevelsTable *>(b), nullptr, flag);
+        void *rb = ours(b, flag);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("round %d: returned %p / %p, expected this", round, ra, rb);
-        const auto fa = parserform::ParserForm(a, sizeof(a)), fb = parserform::ParserForm(b, sizeof(b));
-        if (fa != fb) ctx.Fail("round %d (flag %08x): the tables differ from byte %ld", round, flag, parserform::FirstDiff(fa, fb));
         // The layout on the original's side.
         const auto *ta = reinterpret_cast<const cLODLevelsTable *>(a);
-        if (!ta->mLevels.empty() || ta->mLevels.capacity() != 0 || P(*reinterpret_cast<void *const *>(a)) != P(GameAddress<void>(cLODLevelsTable::kVTable)) ||
-            P(ta->mParserFaceVTable) != P(GameAddress<void>(cLODLevelsTable::kParserVTable)) || ta->mParserVtorDisp != 0 || ta->mUnknownVtorDisp != 0)
+        if (!ta->mLevels.empty() || ta->mLevels.capacity() != 0 || At(a, 0x1b8) != 0 || At(a, 0x1c0) != 0)
             ctx.Fail("round %d: the original's table does not have the layout's fields", round);
+        uint8_t ca[sizeof(a)], cb[sizeof(b)];
+        std::memcpy(ca, a, sizeof(a));
+        std::memcpy(cb, b, sizeof(b));
+        BlankTableWords(ctx, "construct", round, 0, ca, !flag);
+        BlankTableWords(ctx, "construct", round, 1, cb, !flag);
+        const auto fa = parserform::ParserForm(ca, sizeof(ca)), fb = parserform::ParserForm(cb, sizeof(cb));
+        if (fa != fb) ctx.Fail("round %d (flag %08x): the tables differ from byte %ld", round, flag, parserform::FirstDiff(fa, fb));
         parserform::TearDownParser(*reinterpret_cast<cBaseParser *>(a));
         parserform::TearDownParser(*reinterpret_cast<cBaseParser *>(b));
     }
@@ -267,11 +347,13 @@ DIFF_TEST(LODLevelsTable_Create, 0xab6fa0)
         }
         auto *a = static_cast<uint8_t *>(fa) - 0x1bc, *b = static_cast<uint8_t *>(fb) - 0x1bc;
         if (_msize(a) != cLODLevelsTable::kSize || _msize(b) != cLODLevelsTable::kSize) ctx.Fail("round %d: blocks of %zu / %zu bytes", round, _msize(a), _msize(b));
-        auto form = [](const uint8_t *t) {
-            std::vector<uint8_t> f = parserform::ParserForm(t, cLODLevelsTable::kSize, true);
-            return f;
+        auto form = [&](int side, const uint8_t *t) {
+            uint8_t copy[cLODLevelsTable::kSize];
+            std::memcpy(copy, t, sizeof(copy));
+            BlankTableWords(ctx, "create", round, side, copy);
+            return parserform::ParserForm(copy, sizeof(copy), true);
         };
-        const auto ga = form(a), gb = form(b);
+        const auto ga = form(0, a), gb = form(1, b);
         if (ga != gb) ctx.Fail("round %d: the tables differ from byte %ld", round, parserform::FirstDiff(ga, gb));
         for (uint8_t *t : {a, b}) {
             parserform::TearDownParser(*reinterpret_cast<cBaseParser *>(t));
@@ -289,13 +371,11 @@ DIFF_TEST(LODLevelsTable_Initialise, 0xab7210)
     Allocators allocators;
     FaceVTable face(ctx);
     face.slots[4] = reinterpret_cast<void *>(&FakeRegisterCommand);
-    shape::CodePatch imageBase(0xb02880u, shape::CodeOf(&ImageBaseInitialise));
-    shape::CodePatch ourBase(shape::MemberCode(&cBaseParser::Initialise), shape::CodeOf(&OurBaseInitialise));
-    using Fn = uint32_t(__fastcall *)(void *, void *, uint32_t);
-    const Fn sides[2] = {ctx.Original<Fn>(0xab7203), reinterpret_cast<Fn>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Initialise>::Call)};
+    shape::StandIn base(0xb02880u, parserbodies::Initialise(), &FaceBaseInitialise);
+    shape::CodePatch ourBase(parserbodies::Initialise(), shape::CodeOf(&FaceBaseInitialise));
     std::mt19937 g(0xab7210);
     for (int round = 0; round < 40; ++round) {
-        const int32_t vtordisp = round % 4 == 3 ? 0xc + 4 * static_cast<int32_t>(g() % 12) : 0;
+        const int32_t vtordisp = Vtordisp(g, round);
         const uint32_t arg = (g() & 0xffffff00u) | (round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : (g() & 0xff));
         gBaseResult = g() & 1;
         Pair pair(g(), face, SomeLevels(g, round % 5), 8);
@@ -303,16 +383,12 @@ DIFF_TEST(LODLevelsTable_Initialise, 0xab7210)
         for (int side = 0; side < 2; ++side) {
             cLODLevelsTable *t = pair.t[side];
             gTable = reinterpret_cast<const uint8_t *>(t);
-            // The face moved by the vtordisp (the thunk takes it off again).
-            uint8_t *faceAt = reinterpret_cast<uint8_t *>(t) + 0x1c4 + vtordisp;
-            alignas(4) uint8_t saved[8];
-            std::memcpy(saved, faceAt - 4, 8);
-            std::memcpy(faceAt - 4, &vtordisp, 4);
+            gSide = side;
             gLog.clear();
-            const uint32_t r = sides[side](faceAt, nullptr, arg) & 0xff;
-            std::memcpy(faceAt - 4, saved, 8);
-            got[side] = gLog + "-> " + Hex(r) + "\n" + TableBytes(t);
+            const std::string r = RunFace<bool>(side, 0xab7203, OurSlot(cLODLevelsTable::kParserVTable, 0), ctx, t, 0x1c4, vtordisp, arg);
+            got[side] = gLog + r + "\n" + TableBytes(t);
         }
+        gSide = 0;
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d (vtordisp %d arg %08x base %u):\n%s\n----\n%s", round, vtordisp, arg, gBaseResult, got[0].c_str(), got[1].c_str());
     }
@@ -325,18 +401,15 @@ template <bool IsShutdown> void RunEmptying(difftest::Context &ctx, uint32_t thu
 {
     Allocators allocators;
     FaceVTable face(ctx);
-    shape::CodePatch imageBase(IsShutdown ? 0xb06760u : 0xaff120u,
-                               IsShutdown ? shape::CodeOf(&ImageBaseShutdown) : shape::CodeOf(&ImageBaseReset));
-    shape::CodePatch ourBase(IsShutdown ? shape::MemberCode(&cBaseParser::Shutdown) : shape::MemberCode(&cBaseParser::Reset),
-                             IsShutdown ? shape::CodeOf(&OurBaseShutdown) : shape::CodeOf(&OurBaseReset));
-    using Fn = uint32_t(__fastcall *)(void *, void *);
-    Fn ours;
-    if constexpr (IsShutdown) ours = reinterpret_cast<Fn>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Shutdown>::Call);
-    else ours = reinterpret_cast<Fn>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Reset>::Call);
-    const Fn sides[2] = {ctx.Original<Fn>(thunk), ours};
+    std::unique_ptr<shape::StandIn> base;
+    if constexpr (IsShutdown) base = std::make_unique<shape::StandIn>(0xb06760u, parserbodies::Shutdown(), &FaceBaseShutdown);
+    else base = std::make_unique<shape::StandIn>(0xaff120u, parserbodies::Reset(), &FaceBaseReset);
+    shape::CodePatch ourBase(IsShutdown ? parserbodies::Shutdown() : parserbodies::Reset(),
+                             IsShutdown ? shape::CodeOf(&FaceBaseShutdown) : shape::CodeOf(&FaceBaseReset));
+    const void *ours = OurSlot(cLODLevelsTable::kParserVTable, IsShutdown ? 1 : 9);
     std::mt19937 g(seed);
     for (int round = 0; round < 60; ++round) {
-        const int32_t vtordisp = round % 4 == 3 ? 0xc + 4 * static_cast<int32_t>(g() % 12) : 0;
+        const int32_t vtordisp = Vtordisp(g, round);
         const size_t n = round < 10 ? static_cast<size_t>(round) : g() % 41;
         const size_t capacity = n + (round % 2 ? g() % 9 : 0);
         gBaseResult = g() & 1;
@@ -346,14 +419,11 @@ template <bool IsShutdown> void RunEmptying(difftest::Context &ctx, uint32_t thu
             cLODLevelsTable *t = pair.t[side];
             const LODLevel *data = t->mLevels.data();
             gTable = reinterpret_cast<const uint8_t *>(t);
-            uint8_t *faceAt = reinterpret_cast<uint8_t *>(t) + 0x1c4 + vtordisp;
-            alignas(4) uint8_t saved[8];
-            std::memcpy(saved, faceAt - 4, 8);
-            std::memcpy(faceAt - 4, &vtordisp, 4);
             gLog.clear();
-            const uint32_t r = sides[side](faceAt, nullptr);
-            std::memcpy(faceAt - 4, saved, 8);
-            got[side] = gLog + (IsShutdown ? "-> " + Hex(r & 0xff) : std::string("-> void")) + (t->mLevels.data() == data ? " same storage\n" : " moved\n") + TableBytes(t);
+            std::string r;
+            if constexpr (IsShutdown) r = RunFace<bool>(side, thunk, ours, ctx, t, 0x1c4, vtordisp);
+            else r = RunFace<void>(side, thunk, ours, ctx, t, 0x1c4, vtordisp);
+            got[side] = gLog + r + (t->mLevels.data() == data ? " same storage\n" : " moved\n") + TableBytes(t);
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d (vtordisp %d n %zu capacity %zu base %u):\n%s\n----\n%s", round, vtordisp, n, capacity, gBaseResult, got[0].c_str(), got[1].c_str());
@@ -370,9 +440,9 @@ DIFF_TEST(LODLevelsTable_DeletingDestructor, 0xab6c50)
 {
     Allocators allocators;
     FaceVTable face(ctx);
-    shape::StandIn base(0xafe1b0u, &cBaseParser::Destruct, &BaseDestruct);
+    shape::StandIn base(0xafe1b0u, &nGZCommandParser::AN_cBaseParser_Destructor, &BaseDestruct);
     using Fn = void *(__fastcall *)(void *, void *, uint32_t);
-    const Fn sides[2] = {ctx.Original<Fn>(0xab6c50), reinterpret_cast<Fn>(&cLODLevelsTableAdapters::DeletingDestructor)};
+    const Fn sides[2] = {ctx.Original<Fn>(0xab6c50), reinterpret_cast<Fn>(const_cast<void *>(OurSlot(cLODLevelsTable::kVTable, 0)))};
     std::mt19937 g(0xab6c50);
     for (int round = 0; round < 40; ++round) {
         const uint32_t flags = round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : g();
@@ -383,6 +453,8 @@ DIFF_TEST(LODLevelsTable_DeletingDestructor, 0xab6c50)
         for (int side = 0; side < 2; ++side) {
             std::mt19937 tg(seed);
             cLODLevelsTable *t = NewTable(tg, face, levels, n);
+            // The words the destructor writes before the base call: junk, so that what it writes shows.
+            for (size_t off : {0x1bcu, 0x1c4u, 0x1b8u, 0x1c0u}) At(t, off) = tg();
             const LODLevel *data = t->mLevels.data();
             gTable = reinterpret_cast<const uint8_t *>(t);
             gLog.clear();
@@ -397,7 +469,13 @@ DIFF_TEST(LODLevelsTable_DeletingDestructor, 0xab6c50)
             }
             got[side] = gLog + "-> " + Offset(r) + " storage freed " + std::to_string(dataFreed) + " table freed " + std::to_string(tableFreed);
             if (!tableFreed) {
-                got[side] += "\n" + std::string(reinterpret_cast<const char *>(t), cLODLevelsTable::kSize);
+                // The table words as the game's (ours written as the pairs' game tables), then the other bytes.
+                std::string bytes(reinterpret_cast<const char *>(t), cLODLevelsTable::kSize);
+                for (const TableWord &w : kTableWords) {
+                    got[side] += " " + std::string(w.name) + " " + WordText(At(t, w.off));
+                    std::memset(bytes.data() + w.off, 0, 4);
+                }
+                got[side] += "\n" + bytes;
                 ::operator delete(t);
             }
         }
@@ -447,7 +525,7 @@ DIFF_TEST(LODLevelsTable_CommandExecute, 0xab6e90)
     for (int i = 0; i < 16; ++i) gArgsVTable[i] = reinterpret_cast<void *>(&ArgsPrepare);
     gArgsVTable[11] = reinterpret_cast<void *>(&ArgsGet);
     using Fn = void(__fastcall *)(void *, void *, void *);
-    const Fn sides[2] = {ctx.Original<Fn>(0xab6e90), reinterpret_cast<Fn>(&cLODLevelsTableAdapters::Execute)};
+    const Fn sides[2] = {ctx.Original<Fn>(0xab6e90), reinterpret_cast<Fn>(MemberAddress(&cLODCommand::Execute))};
     static const int32_t kEdges[] = {0, 1, -1, 29, 30, 31, 100, INT_MIN, INT_MAX, -30};
     std::mt19937 g(0xab6e90);
     for (int round = 0; round < 300; ++round) {
@@ -464,11 +542,15 @@ DIFF_TEST(LODLevelsTable_CommandExecute, 0xab6e90)
         for (int side = 0; side < 2; ++side) {
             cLODLevelsTable *t = pair.t[side];
             gTable = reinterpret_cast<const uint8_t *>(t);
-            cLODCommand command{GameAddress<void>(cLODCommand::kVTable), nullptr, static_cast<int32_t>(refCount), t};
+            cLODCommand command;
+            command.mVTable = GameAddress<void>(cLODCommand::kVTable);
+            command.mParser = nullptr;
+            command.mRefCount = static_cast<int32_t>(refCount);
+            command.mState = t;
             FakeArgs args;
             gLog.clear();
             sides[side](&command, nullptr, &args);
-            got[side] = gLog + TableBytes(t) + " command " + Hex(P(command.mParser)) + " " + Hex(static_cast<uint32_t>(command.mRefCount)) + " " + Offset(command.mTable);
+            got[side] = gLog + TableBytes(t) + " command " + Hex(P(command.mParser)) + " " + Hex(static_cast<uint32_t>(command.mRefCount)) + " " + Offset(command.mState);
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d (level %d size %d n %zu):\n%s\n----\n%s", round, level, size, n, got[0].c_str(), got[1].c_str());
@@ -481,7 +563,7 @@ DIFF_TEST(LODLevelsTable_CommandGetName, 0xab7320)
     using Fn = const char *(__fastcall *)(void *, void *);
     alignas(4) uint8_t junk[16] = {};
     const char *a = ctx.Original<Fn>(0xab7320)(junk, nullptr);
-    const char *b = reinterpret_cast<Fn>(&cLODLevelsTableAdapters::GetName)(junk, nullptr);
+    const char *b = reinterpret_cast<Fn>(MemberAddress(&cLODCommand::GetName))(junk, nullptr);
     ++ctx.cases;
     if (a != b) ctx.Fail("name %p / %p", static_cast<const void *>(a), static_cast<const void *>(b));
     if (!a || std::strcmp(a, "LOD") != 0) ctx.Fail("the original's name is not \"LOD\"");
@@ -543,36 +625,87 @@ template <class R> std::string ResultText(R r)
 }
 
 const int32_t kFixedVtordisps[] = {0, 4, 8, 0x10, -8, -0x14, 0x1b8, -0x100};
-int32_t Vtordisp(std::mt19937 &g, int i) { return i < 8 ? kFixedVtordisps[i] : static_cast<int32_t>(g() % 129) * 4 - 0x100; }
+int32_t ThunkVtordisp(std::mt19937 &g, int i) { return i < 8 ? kFixedVtordisps[i] : static_cast<int32_t>(g() % 129) * 4 - 0x100; }
 
-// A thunk `sub ecx, [ecx-4]; sub ecx, 0xc; jmp body` whose body is one of cBaseParser's (its registered hook the adapter):
-// the image's thunk and our hook of it called on a face with a vtordisp, the body stood in for on both sides.
+// `sub ecx, [ecx-4]; sub ecx, 0xc; jmp body`.
+const uint8_t kShiftedPrefix[] = {0x2b, 0x49, 0xfc, 0x83, 0xe9, 0x0c, 0xe9};
+
+// The code a thunk reaches: its `sub ecx, [ecx-4]` and `sub ecx, imm8` skipped, then `jmp rel32`s followed.
+const uint8_t *Follow(const void *code)
+{
+    const auto *c = static_cast<const uint8_t *>(code);
+    if (c[0] == 0x2b && c[1] == 0x49 && c[2] == 0xfc) c += 3;
+    if (c[0] == 0x83 && c[1] == 0xe9) c += 3;
+    for (int hops = 0; hops < 4 && c[0] == 0xe9; ++hops) {
+        int32_t rel;
+        std::memcpy(&rel, c + 1, 4);
+        c += 5 + rel;
+    }
+    return c;
+}
+
+// The face table (the image's kUnknownVTable or kParserVTable) and slot holding the image's thunk `thunk` (the first slot).
+bool SlotOf(uint32_t thunk, uint32_t &table, size_t &slot)
+{
+    const uint32_t base = ImageBase();
+    const struct { uint32_t rva; size_t count; } faces[] = {{cLODLevelsTable::kUnknownVTable, 3}, {cLODLevelsTable::kParserVTable, 51}};
+    for (const auto &f : faces)
+        for (size_t i = 0; i < f.count; ++i)
+            if (GameAddress<uint32_t>(f.rva)[i] - base == thunk) {
+                table = f.rva;
+                slot = i;
+                return true;
+            }
+    return false;
+}
+
+// cBaseParser's face table matching one of ours.
+uint32_t BaseFace(uint32_t table) { return table == cLODLevelsTable::kUnknownVTable ? cBaseParser::kUnknownVTable : cBaseParser::kParserVTable; }
+
+// A shifted thunk whose body is one of cBaseParser's (its registered hook the adapter): the image's thunk and our table's slot
+// (the compiler's thunk, reaching our cBaseParser's body: the one cBaseParser's own table reaches) called on a face with a
+// vtordisp, the body stood in for on both sides. The image's thunk is no hook point (every live object has our tables).
 template <auto Adapter> struct Check;
 template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...)> struct Check<Adapter> {
-    static void Run(difftest::Context &ctx, uint32_t thunk, const char *name, std::mt19937 &g)
+    static void Run(difftest::Context &ctx, uint32_t thunk, const char *name, std::mt19937 &g, int forceSlot = -1)
     {
         using Fn = R(__fastcall *)(void *, void *, Args...);
         const uint8_t *code = ctx.image.At<uint8_t>(thunk);
-        static const uint8_t kPrefix[] = {0x2b, 0x49, 0xfc, 0x83, 0xe9, 0x0c, 0xe9};
-        if (std::memcmp(code, kPrefix, sizeof(kPrefix)) != 0) {
+        if (std::memcmp(code, kShiftedPrefix, sizeof(kShiftedPrefix)) != 0) {
             ctx.Fail("%s %x: not a shifted vtordisp thunk", name, thunk);
             return;
         }
         int32_t rel;
         std::memcpy(&rel, code + 7, 4);
         const uint32_t body = thunk + 11 + rel;
-        const HookSpec *bodyHook = HookAt(body), *thunkHook = HookAt(thunk);
+        uint32_t table = 0;
+        size_t slot = 0;
+        if (!SlotOf(thunk, table, slot)) {
+            ctx.Fail("%s %x: in neither face table", name, thunk);
+            return;
+        }
+        if (forceSlot >= 0) slot = static_cast<size_t>(forceSlot);
+        const HookSpec *bodyHook = HookAt(body);
         if (!bodyHook || bodyHook->replacement != reinterpret_cast<void *>(Adapter)) {
             ctx.Fail("%s %x: the body %x is not hooked to this adapter", name, thunk, body);
             return;
         }
-        if (!thunkHook) {
-            ctx.Fail("%s %x: the thunk is not hooked", name, thunk);
+        ++ctx.cases;
+        if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+        const void *ours = OurSlot(table, slot);
+        const uint8_t *ourBody = Follow(OurSlot(BaseFace(table), slot));
+        if (Follow(ours) != ourBody) {
+            ctx.Fail("%s slot %zu: our thunk reaches %p, our cBaseParser's table %p", name, slot, static_cast<const void *>(Follow(ours)),
+                     static_cast<const void *>(ourBody));
             return;
         }
-        shape::StandIn stand(body, Adapter, &Recorder<Adapter>::Call);
+        if (InImage(P(ourBody))) {
+            ctx.Fail("%s slot %zu: our thunk reaches the image", name, slot);
+            return;
+        }
+        shape::StandIn stand(body, const_cast<uint8_t *>(ourBody), &Recorder<Adapter>::Call);
         for (int i = 0; i < 24; ++i) {
-            const int32_t d = Vtordisp(g, i);
+            const int32_t d = ThunkVtordisp(g, i);
             uint8_t *face = gBuffer + 0x200;
             std::memcpy(face - 4, &d, 4);
             const std::tuple<Args...> args{Make<Args>(g)...};
@@ -580,7 +713,7 @@ template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...
             std::string got[2];
             for (int side = 0; side < 2; ++side) {
                 gSeen = "not reached";
-                const Fn fn = side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(thunkHook->replacement);
+                const Fn fn = side == 0 ? ctx.Original<Fn>(GameAddress<uint32_t>(table)[slot] - ImageBase()) : reinterpret_cast<Fn>(ours);
                 if constexpr (std::is_void_v<R>) {
                     std::apply([&](Args... a) { fn(face, nullptr, a...); }, args);
                     got[side] = gSeen;
@@ -595,30 +728,35 @@ template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...
     }
 };
 
-// A `sub ecx, [ecx-4]; jmp body` thunk: its body, and the thunk hooked to the forwarder `ours`.
-void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, const void *ours, const char *name)
+// A `sub ecx, [ecx-4]; jmp body` thunk of the image: its body and the thunk not hooked (only the image's vtable reaches them:
+// the body trapped), and our table's slot the compiler's thunk of the same form (taking the vtordisp off, reaching our body:
+// the tests above run it).
+void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, size_t slot, const char *name)
 {
     const uint8_t *code = ctx.image.At<uint8_t>(thunk);
+    ++ctx.cases;
     if (!(code[0] == 0x2b && code[1] == 0x49 && code[2] == 0xfc && code[3] == 0xe9)) {
         ctx.Fail("%s %x: not a vtordisp thunk", name, thunk);
         return;
     }
     int32_t rel;
     std::memcpy(&rel, code + 4, 4);
-    ++ctx.cases;
     if (thunk + 8 + rel != body) ctx.Fail("%s %x: the body is %x, not %x", name, thunk, thunk + 8 + rel, body);
-    const HookSpec *h = HookAt(thunk);
-    if (!h || h->replacement != ours) ctx.Fail("%s %x: not hooked to its forwarder", name, thunk);
-    const HookSpec *b = HookAt(body);
-    if (!b) ctx.Fail("%s %x: the body %x is not hooked", name, thunk, body);
+    if (GameAddress<uint32_t>(cLODLevelsTable::kParserVTable)[slot] - ImageBase() != thunk) ctx.Fail("%s: the image's slot %zu is not %x", name, slot, thunk);
+    if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+    if (HookAt(body)) ctx.Fail("%s %x: the body %x is hooked (only the image's vtable reaches it: trapped)", name, thunk, body);
+    const auto *ours = static_cast<const uint8_t *>(OurSlot(cLODLevelsTable::kParserVTable, slot));
+    if (!(ours[0] == 0x2b && ours[1] == 0x49 && ours[2] == 0xfc && ours[3] == 0xe9) || InImage(P(Follow(ours))))
+        ctx.Fail("%s: our slot %zu is not a vtordisp thunk into our code", name, slot);
 }
 
 } // namespace
 
 // Every shifted thunk of the two faces (+0x1bc: 0xe767d0 slots 0..2; +0x1c4: 0xe767e0, all but 0, 1, 9 and the folded
-// 11, 45; 33 shares 32's), each with its cBaseParser body's adapter; the three own thunks (slots 0, 1, 9: their bodies
-// and forwarders); slots 11 and 45 (shifted thunks into folded bodies: a bare `ret` and the version word) called on
-// random buffers.
+// 11, 45; 33 shares 32's), the image's thunk against our table's slot, each with its cBaseParser body's adapter standing
+// in; the three own thunks (slots 0, 1, 9: their bodies, unhooked, and our slots' thunk form); slot 33 against the image's
+// shared entry; slots 11 and 45 (shifted thunks into folded bodies: a bare `ret` and the version word) against our
+// table's slots on random buffers.
 DIFF_TEST(LODLevelsTable_FaceThunks, 0xab7448)
 {
     std::mt19937 g(0xab7448);
@@ -672,28 +810,37 @@ DIFF_TEST(LODLevelsTable_FaceThunks, 0xab7448)
     X(0xab6d33, HasCommand)
     X(0xab797a, GetSource)
 #undef X
-    CheckOwnThunk(ctx, 0xab7203, 0xab7210, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Initialise>::Call), "Initialise");
-    CheckOwnThunk(ctx, 0xab794c, 0xab7960, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Shutdown>::Call), "Shutdown");
-    CheckOwnThunk(ctx, 0xab6cfd, 0xab6d10, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cLODLevelsTableAdapters::Reset>::Call), "Reset");
+    CheckOwnThunk(ctx, 0xab7203, 0xab7210, 0, "Initialise");
+    CheckOwnThunk(ctx, 0xab794c, 0xab7960, 1, "Shutdown");
+    CheckOwnThunk(ctx, 0xab6cfd, 0xab6d10, 9, "Reset");
+    // The image's slot-33 entry is slot 32's thunk (EvalUint folded into EvalInt); ours is EvalUint's thunk, run against it.
+    ++ctx.cases;
+    if (GameAddress<uint32_t>(cLODLevelsTable::kParserVTable)[33] != GameAddress<uint32_t>(cLODLevelsTable::kParserVTable)[32])
+        ctx.Fail("slot 33 is not slot 32's thunk");
+    Check<&cBaseParserAdapters::EvalInt>::Run(ctx, 0xab73da, "EvalUint", g, 33);
 
-    // Slots 11 and 45: no stand-in (the folded bodies are run), the buffer's words random.
-    const HookSpec *noOp = HookAt(0xab6d3e), *version = HookAt(0xab79c7);
-    if (!noOp || !version) {
-        ctx.Fail("slots 11 / 45 not hooked");
+    // Slots 11 and 45: shifted thunks into folded bodies (not hookable); no stand-in (the bodies are run), the buffer's words random.
+    ++ctx.cases;
+    if (HookAt(0xab6d3e) || HookAt(0xab79c7) || GameAddress<uint32_t>(cLODLevelsTable::kParserVTable)[11] - ImageBase() != 0xab6d3e ||
+        GameAddress<uint32_t>(cLODLevelsTable::kParserVTable)[45] - ImageBase() != 0xab79c7 ||
+        std::memcmp(ctx.image.At<uint8_t>(0xab6d3e), kShiftedPrefix, 7) != 0 ||
+        std::memcmp(ctx.image.At<uint8_t>(0xab79c7), kShiftedPrefix, 7) != 0) {
+        ctx.Fail("slots 11 / 45: hooked, or not the image's shifted thunks");
         return;
     }
+    const void *noOp = OurSlot(cLODLevelsTable::kParserVTable, 11), *version = OurSlot(cLODLevelsTable::kParserVTable, 45);
     for (int i = 0; i < 64; ++i) {
         Junk(g, gBuffer, sizeof(gBuffer));
-        const int32_t d = Vtordisp(g, i % 24);
+        const int32_t d = ThunkVtordisp(g, i % 24);
         uint8_t *face = gBuffer + 0x200;
         std::memcpy(face - 4, &d, 4);
         using VersionFn = int32_t(__fastcall *)(void *, void *);
         const int32_t a = ctx.Original<VersionFn>(0xab79c7)(face, nullptr);
-        const int32_t b = reinterpret_cast<VersionFn>(version->replacement)(face, nullptr);
+        const int32_t b = reinterpret_cast<VersionFn>(version)(face, nullptr);
         using NoOpFn = void(__fastcall *)(void *, void *);
         std::vector<uint8_t> before(gBuffer, gBuffer + sizeof(gBuffer));
         ctx.Original<NoOpFn>(0xab6d3e)(face, nullptr);
-        reinterpret_cast<NoOpFn>(noOp->replacement)(face, nullptr);
+        reinterpret_cast<NoOpFn>(noOp)(face, nullptr);
         ++ctx.cases;
         if (a != b) ctx.Fail("slot 45 vtordisp %d: %d / %d", d, a, b);
         if (std::memcmp(before.data(), gBuffer, sizeof(gBuffer)) != 0) ctx.Fail("slot 11 wrote to the buffer");
@@ -768,22 +915,22 @@ DIFF_TEST(LODLevelsTable_RunText, 0xab6e90)
                 face = reinterpret_cast<uint8_t *>(t) + 0x1c4;
                 ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(0xab7203)(face, 1);
             } else {
-                t->Construct(1);
-                face = t->ParserFace();
+                new (t) cLODLevelsTable;
+                face = reinterpret_cast<uint8_t *>(t) + 0x1c4;
                 t->Initialise(1);
             }
             std::vector<char> buffer(text.begin(), text.end());
             buffer.push_back(0);
             {
                 std::unique_ptr<shape::CodePatch> ours;
-                if (side == 1) ours = std::make_unique<shape::CodePatch>(0xab6e90u, shape::CodeOf(&cLODLevelsTableAdapters::Execute));
+                if (side == 1) ours = std::make_unique<shape::CodePatch>(0xab6e90u, MemberAddress(&cLODCommand::Execute));
                 const auto run = (*reinterpret_cast<RunTextFn *const *>(face))[14];
                 run(face, buffer.data(), static_cast<uint32_t>(buffer.size() - 1), "lod.txt");
             }
             const uint32_t commands = (*reinterpret_cast<CountFn *const *>(face))[40](face);
             got[side] = Levels(t) + " commands " + std::to_string(commands);
             if (side == 0) ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xab6c50)(t, 1);
-            else t->DeletingDestructor(1);
+            else delete t;
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d:\n%s\n%s\n----\n%s", round, text.c_str(), got[0].c_str(), got[1].c_str());

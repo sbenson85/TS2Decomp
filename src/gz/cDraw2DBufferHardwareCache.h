@@ -19,6 +19,11 @@
 #include "gz/cDraw2D.h"
 #include "gz/cIGZBuffer.h"
 #include "gz/cIGZUnknown.h"
+#include "game/owned.h"
+#include "rz/RZFastFixedAllocators.h"
+
+// The caches' 0x20-byte block pool (cRZFastFixedAllocator2<0x20>; built by the static initialiser 0x136e90).
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x20>, feb8e0);
 
 namespace nGZGraphic4 {
 
@@ -49,7 +54,6 @@ static_assert(sizeof(cDraw2DRecordRef) == 4, "cDraw2DRecordRef: 4 bytes");
 class cDraw2DBufferHardwareCache : public cIGZUnknown {
 public:
     static constexpr uint32_t kSize = 0x20;
-    static constexpr uint32_t kPoolRva = 0xfeb8e0;          // the 0x20-byte block pool (RZFastFixed0x20)
     static constexpr uint32_t kIidHardwareCache = 0xc99579d; // cIGZBufferHardwareCache
     static constexpr uint32_t kIidOther = 0xfa59f7b9;       // also answered, as the same object
 
@@ -59,6 +63,7 @@ public:
     // The pool's blocks (0x14a2d0 / the page free list); delete returns the block.
     static void *operator new(size_t size);
     static void operator delete(void *block);
+    static rz::cRZFastFixedAllocator2<kSize> &Pool() { return ts2_rva_feb8e0; }
 
     // ---- cIGZUnknown ----
     bool QueryInterface(uint32_t riid, void **out) override; // 0x151420: ids 1, 0xc99579d, 0xfa59f7b9
@@ -87,8 +92,7 @@ public:
     cDraw2DRecordRef mRecord;   // +0x10
     uint32_t mTick;             // +0x14
     uint32_t mChangeCounter;    // +0x18
-    bool mDirty;                // +0x1c
-    uint8_t mPad1d[3];
+    bool mDirty;                // +0x1c (0x1d..0x1f: alignment, never written)
 };
 static_assert(sizeof(cDraw2DBufferHardwareCache) == cDraw2DBufferHardwareCache::kSize &&
                   offsetof(cDraw2DBufferHardwareCache, mRecord) == 0x10 &&

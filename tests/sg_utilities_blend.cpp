@@ -431,7 +431,7 @@ constexpr auto kSettingsSlots = TableOf<26>({{10, I1("Set10", "u")},
                                              {18, I1("Set18", "u")},
                                              {19, I1("Set19", "f")},
                                              {24, I1("Set24", "u")},
-                                             {25, I1("Set25", "u")}});
+                                             {25, I1("Set25", "b")}}); // 25 is a bool setter: its low byte is compared
 constexpr drawfx::Iface kSettings{"InstanceSettings", 26, kSettingsSlots.data(), false, drawfx::kTestTable};
 constexpr auto kPlacementSlots = TableOf<3>({{0, {2, Ret::Int, true, "Place", "uF7"}}});
 constexpr drawfx::Iface kPlacement{"InstancePlacement", 3, kPlacementSlots.data(), false, drawfx::kTestTable};
@@ -598,7 +598,7 @@ DIFF_TEST(SG_UtilitiesBlend_MakeBlendForSource, 0xae4d10)
     using Fn = uint8_t(__cdecl *)(void **, uint32_t, void *, uint32_t, uint32_t, int32_t, uint32_t, uint32_t, int32_t,
                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae4d10);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(
         ctx, "MakeBlendForSource", kSeeds, [](uint32_t seed, drawfx::Cells &) { BuildNewBlend(seed); },
         [&](bool isOriginal, std::mt19937 &rng) {
@@ -643,7 +643,7 @@ DIFF_TEST(SG_UtilitiesBlend_MakeTransitionBlend, 0xae4900)
     using Fn = uint8_t(__cdecl *)(void **, uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae4900);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(
         ctx, "MakeTransitionBlend", kSeeds, [](uint32_t seed, drawfx::Cells &) { BuildNewBlend(seed); },
         [&](bool isOriginal, std::mt19937 &rng) {
@@ -689,7 +689,7 @@ DIFF_TEST(SG_UtilitiesBlend_StartControllerBlend, 0xae5140)
 {
     using Fn = uint8_t(__cdecl *)(uint32_t, void *, int32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae5140);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(
         ctx, "StartControllerBlend", kSeeds, [](uint32_t seed, drawfx::Cells &) { BuildStart(seed); },
         [&](bool isOriginal, std::mt19937 &rng) {
@@ -736,7 +736,7 @@ DIFF_TEST(SG_UtilitiesBlend_MakeControllerInstance, 0xae2b50)
     using Fn = uint8_t(__cdecl *)(void **, void *, uint32_t, uint32_t, const float *, uint32_t, uint32_t, uint32_t,
                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae2b50);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(
         ctx, "MakeControllerInstance", kSeeds, [](uint32_t seed, drawfx::Cells &) { BuildInstance(seed); },
         [&](bool isOriginal, std::mt19937 &rng) {
@@ -744,14 +744,18 @@ DIFF_TEST(SG_UtilitiesBlend_MakeControllerInstance, 0xae2b50)
                 for (float &p : gi.position) p = std::bit_cast<float>(AnyWord(rng));
                 uint32_t w[16];
                 for (uint32_t &x : w) x = rng() % 2 ? rng() : AnyWord(rng);
+                w[15] &= 0xffffff01u; // a15 is a flag: the game passes a low byte of 0 or 1
                 void *const host = rng() % 3 ? &gi.host : nullptr;
                 void *made = &gSentinel[0];
                 gCell = &made;
                 const uint8_t al =
                     isOriginal ? original(&made, host, w[3], w[4], gi.position, w[6], w[7], w[8], w[9], w[10], w[11],
                                           w[12], w[13], w[14], w[15])
-                               : uint8_t(MakeControllerInstance(&made, host, w[3], w[4], gi.position, W(w[6]), W(w[7]),
-                                                                w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]));
+                               : uint8_t(MakeControllerInstance(
+                                      &made, host, reinterpret_cast<const char *>(uintptr_t(w[3])),
+                                      reinterpret_cast<cIGZUnknown *>(uintptr_t(w[4])), gi.position, W(w[6]), W(w[7]),
+                                      w[8], w[9], w[10], w[11], reinterpret_cast<void *>(uintptr_t(w[12])), w[13],
+                                      w[14], w[15]));
                 gCell = nullptr;
                 drawfx::Note("al", al);
                 drawfx::Note("made", drawfx::Norm(drawfx::P(made)));
@@ -765,7 +769,7 @@ DIFF_TEST(SG_UtilitiesBlend_ScaleSkeleton, 0xae3cd0)
 {
     using Fn = uint8_t(__cdecl *)(void *, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae3cd0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandMaker};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandMaker};
     sgfx::CheckSides(ctx, "ScaleSkeleton", kSeeds, [](uint32_t seed, drawfx::Cells &) { BuildSkeleton(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          uint32_t scale = rng() % 3 ? B(Plain(rng)) : AnyWord(rng);

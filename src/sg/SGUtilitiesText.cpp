@@ -16,6 +16,7 @@
 #include "sg/cTextureManager.h"
 #include "sg/cTextureTextUpdateStrategy.h"
 
+#include <bit>
 #include <cstring>
 #include <new>
 #include <string>
@@ -35,25 +36,12 @@ constexpr char kNodeTagFormat[] = "@@TextOutput_%s";
 constexpr char kTextureFormat[] = "@@TextOutput_%d_%s";
 constexpr char kSubset[] = "layer";
 
-// A cRZString on the stack as the original builds its temporaries (vtable, empty text, count 0), destroyed at the end
-// of its scope.
-struct LocalString {
-    union {
-        cRZString mText;
-    };
-    LocalString()
-    {
-        ::new (&mText.mString) std::string();
-        mText.mVTable = cRZString::VTable();
-        mText.mRefCount = 0;
-    }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { mText.Destruct(); }
-    const char *c_str() const { return mText.mString.c_str(); }
-};
-
-int32_t NodeWord(const void *node) { return int32_t(reinterpret_cast<uintptr_t>(node)); }
+// The node's address as the signed 32-bit decimal the "@@TextOutput_%d_%s" names print (the game is 32-bit).
+int32_t NodeAddressKey(const void *node)
+{
+    static_assert(sizeof(node) == sizeof(int32_t), "a 32-bit address");
+    return std::bit_cast<int32_t>(node);
+}
 
 template <class T> void Create(uint32_t classId, uint32_t iid, T **cell)
 {
@@ -61,7 +49,7 @@ template <class T> void Create(uint32_t classId, uint32_t iid, T **cell)
         *cell = nullptr;
         held->Release();
     }
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(classId, iid, reinterpret_cast<void **>(cell));
+    GZCOM()->GetClassObject(classId, iid, reinterpret_cast<void **>(cell));
 }
 
 // The first child of `node` (slot 42's range, slot 38 next) whose tag is `tag`, or null.
@@ -79,8 +67,8 @@ cICompositionTreeNode *FindTaggedChild(cICompositionTreeNode *node, const char *
 template <class... Args> void SetFormattedProperty(cIMaterialDefinition *material, const char *name, const char *format,
                                                    Args... args)
 {
-    LocalString value;
-    material->SetProperty(name, value.mText.Sprintf(format, args...)->AsInterface()->ToChar());
+    cRZString value;
+    material->SetProperty(name, value.Sprintf(format, args...)->AsInterface()->ToChar());
 }
 
 } // namespace
@@ -88,10 +76,10 @@ template <class... Args> void SetFormattedProperty(cIMaterialDefinition *materia
 // 0xaf42e0
 TextOutput *FindNodeTextOutput(TextOutput *out, cICompositionTreeNode *node, const char *name)
 {
-    LocalString texture;
-    texture.mText.Sprintf(kTextureFormat, NodeWord(node), name);
-    if (TextureManager()->Has(texture.c_str())) {
-        const uint32_t id = TextureManager()->FindOrLoad(texture.c_str());
+    cRZString texture;
+    texture.Sprintf(kTextureFormat, NodeAddressKey(node), name);
+    if (TextureManager()->Has(texture.ToChar())) {
+        const uint32_t id = TextureManager()->FindOrLoad(texture.ToChar());
         cIProceduralTexture *procedural = nullptr;
         // ORIGINAL-BUG: the texture the id answers is not checked before it is asked.
         TextureManager()->GetTexture(id)->QueryInterface(cIProceduralTexture::kIid, reinterpret_cast<void **>(&procedural));
@@ -134,33 +122,33 @@ void ClearNodeTextLabels(cICompositionTreeNode *node, const char *name)
 // 0xaf4120
 void RemoveBillboardTextOutput(cICompositionTreeNode *node, const char *name)
 {
-    LocalString tag;
-    tag.mText.Sprintf(kNodeTagFormat, name);
-    if (cICompositionTreeNode *const child = FindTaggedChild(node, tag.c_str())) node->RemoveChild(child);
+    cRZString tag;
+    tag.Sprintf(kNodeTagFormat, name);
+    if (cICompositionTreeNode *const child = FindTaggedChild(node, tag.ToChar())) node->RemoveChild(child);
 }
 
 // 0xaf3860
 void MakeBillboardTextOutput(cICompositionTreeNode *node, const float *translation, const char *name, uint32_t width,
                              uint32_t height, const float *colour, uint32_t fontSize)
 {
-    LocalString tag;
-    tag.mText.Sprintf(kNodeTagFormat, name);
-    if (FindTaggedChild(node, tag.c_str())) return;
+    cRZString tag;
+    tag.Sprintf(kNodeTagFormat, name);
+    if (FindTaggedChild(node, tag.ToChar())) return;
 
-    LocalString materialName;
-    materialName.mText.Sprintf(kTextureFormat, NodeWord(node), name);
-    LocalString textureName;
-    textureName.mText.Sprintf(kTextureFormat, NodeWord(node), name);
+    cRZString materialName;
+    materialName.Sprintf(kTextureFormat, NodeAddressKey(node), name);
+    cRZString textureName;
+    textureName.Sprintf(kTextureFormat, NodeAddressKey(node), name);
     const bool blend = !(colour[0] == 1.0f); // a NaN alpha blends too
 
     cIMaterialDefinition *material = nullptr;
     Create(cMaterialDefinition::kClassId, cIMaterialDefinition::kIid, &material);
     // ORIGINAL-BUG: none of the objects made here is checked before it is used.
-    material->SetMaterialName(materialName.c_str());
+    material->SetMaterialName(materialName.ToChar());
     material->SetMaterialType("BillboardTextOutputMaterial");
     SetFormattedProperty(material, "width", "%d", width);
     SetFormattedProperty(material, "height", "%d", height);
-    material->SetProperty("textureName", textureName.c_str());
+    material->SetProperty("textureName", textureName.ToChar());
     material->SetProperty("enableAlphaBlend", blend ? "true" : "false");
     SetFormattedProperty(material, "backgroundColor", "(%g,%g,%g,%g)", double(colour[1]), double(colour[2]),
                          double(colour[3]), double(colour[0]));
@@ -169,14 +157,14 @@ void MakeBillboardTextOutput(cICompositionTreeNode *node, const float *translati
             static_cast<cIMaterialManager *>(GetCachedQueriedObject())->AddMaterial(material, kMaterialFlags);
         const ShapeMaterialHandle handle{static_cast<int32_t>(index)};
 
-        if (!TextureManager()->Has(textureName.c_str())) {
+        if (!TextureManager()->Has(textureName.ToChar())) {
             cTextureTextUpdateStrategy *const strategy = new cTextureTextUpdateStrategy(height, fontSize);
             strategy->AddRef();
             cIProceduralTexture *texture = nullptr;
             Create(kProceduralTextureClass, cIProceduralTexture::kIid, &texture);
             texture->CreateClosest(strategy, width, height, kTextureLevels, kMinColourBits, kMinAlphaBits, 1.0f);
             {
-                cTextureHandle id(TextureManager()->Add(texture, textureName.c_str(), kTextureFlags));
+                cTextureHandle id(TextureManager()->Add(texture, textureName.ToChar(), kTextureFlags));
                 material->AddTextureById(id.mId);
             }
             if (texture) texture->Release();
@@ -186,14 +174,14 @@ void MakeBillboardTextOutput(cICompositionTreeNode *node, const float *translati
         cIShapeRefNode *holder = nullptr;
         Create(kShapeRefNodeClass, cIShapeRefNode::kIid, &holder);
         holder->SetTranslation(translation);
-        SetNodeTag(holder, tag.c_str());
+        SetNodeTag(holder, tag.ToChar());
         cIShape *shape = nullptr;
         Create(cShape::kClassId, cIShape::kIid, &shape);
         holder->AddShape(shape);
         cIGeometryNode *mesh;
         MakeBillboardQuadMesh(&mesh, 0.5f, 0.0f, 1.0f, 0.0f, 0.0f);
         shape->AddPart(reinterpret_cast<cIGZUnknown *>(mesh), 0);
-        shape->BindMaterial(materialName.c_str(), kSubset);
+        shape->BindMaterial(materialName.ToChar(), kSubset);
         node->AddChild(holder);
         if (mesh) reinterpret_cast<cIGZUnknown *>(mesh)->Release();
         if (shape) shape->Release();

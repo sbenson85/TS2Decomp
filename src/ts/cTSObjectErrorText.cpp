@@ -1,8 +1,10 @@
 // Where the game keeps the text of each tree sim error code (cTSObject::vf261, 0x5290e0): the RVA of the string in the image.
-// The codes are the values of the tree sim's error slot (cTSTreeSim slot 17). Only the addresses are recorded here; the text is read
-// from the game's data at run time.
+// The codes are the values of the tree sim's error slot (cTSTreeSim slot 17). Only the addresses are recorded here; hooked builds
+// read the text from the game's data at run time via src/hook/tables/cTSObjectErrorText.cpp, while standalone builds use the
+// diagnostic fallback below with no game-image reference.
 #include "ts/cTSObjectErrorText.h"
-#include "game/game.h"
+
+#include <cstdio>
 
 namespace {
 
@@ -183,9 +185,40 @@ const ErrorText kErrorTexts[] = {
 
 } // namespace
 
-const char *TreeErrorText(int32_t code)
+uint32_t TreeErrorTextRva(int32_t code)
 {
     for (const ErrorText &entry : kErrorTexts)
-        if (entry.mCode == code) return GameAddress<const char>(entry.mTextRva);
-    return nullptr;
+        if (entry.mCode == code) return entry.mTextRva;
+    return 0;
+}
+
+namespace {
+
+const char *StandaloneTreeErrorText(int32_t code)
+{
+    if (TreeErrorTextRva(code) == 0) return nullptr;
+    thread_local char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "BHAV error 0x%x", static_cast<unsigned>(code));
+    return buffer;
+}
+
+// constinit: the default provider is set before any dynamic initialiser runs, so the hook table's startup
+// selection (src/hook/tables/cTSObjectErrorText.cpp) can never be overwritten by this translation unit.
+constinit TreeErrorTextProvider gProvider = &StandaloneTreeErrorText;
+
+} // namespace
+
+void SetTreeErrorTextProvider(TreeErrorTextProvider provider)
+{
+    gProvider = provider ? provider : &StandaloneTreeErrorText;
+}
+
+TreeErrorTextProvider CurrentTreeErrorTextProvider()
+{
+    return gProvider;
+}
+
+const char *TreeErrorText(int32_t code)
+{
+    return gProvider(code);
 }

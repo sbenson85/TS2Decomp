@@ -2,9 +2,14 @@
 // The application's free helpers (lane MB, foundations F4e): __cdecl functions only cTSAppFW calls. RVAs 1.18.0.187.
 // Its member helpers (the exception uploader, the fatal report, the crash data, the neighbourhood files' unlocking) are
 // declared in ts/cTSAppFW.h.
+#include "game/owned.h"
+
 #include <cstdint>
 
 class cIGZString;
+class cRZString;
+
+TS2_OWNED_STATIC(cRZString, 10fb08c)[20]; // Body Shop localized product names
 
 namespace appfw {
 

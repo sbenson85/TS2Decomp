@@ -6,9 +6,8 @@
 #include "gz/cIGZCOM.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject: the COM
+#include "rz/StaticGetters.h" // GZCOM: the COM
 #include "sg/SGLocalString.h"
-#include "sg/cGeometryDataContainer.h" // the hook-shaped slot bodies
 #include "sg/cObjectGraphNodeImpl.h"   // NewTypeName
 
 #include <algorithm>
@@ -57,12 +56,12 @@ const char kVertIndicesLabel[] = "vertIndices";
 // makes the new one into `slot`.
 void ReadMeshInto(cITriangleSetShape **slot, uint32_t vertexCount, uint32_t version, ifaces::cIGZPersistReader *reader)
 {
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     if (cITriangleSetShape *const old = *slot) {
         *slot = nullptr;
         old->Release();
     }
-    com->GetClassObject(cITriangleSetShape::kClassId, cITriangleSetShape::kClassId, reinterpret_cast<void **>(slot));
+    com->GetClassObject(cITriangleSetShape::kClassId, cITriangleSetShape::kClassId, slot);
     cTriangleSetData *const data = (*slot)->GetTriangleSet();
     const uint32_t triangles = reader->GetUint32() / 3;
     SetOf(data)->Resize(vertexCount, triangles);
@@ -184,11 +183,6 @@ cISGResource *__cdecl cGeometryDataContainer::Create() { return static_cast<cISG
 
 uint32_t __cdecl cGeometryDataContainer::GetClassId() { return kClassId; }
 
-cIGeometryDataContainerSub *cGeometryDataContainer::Sub()
-{
-    return reinterpret_cast<cIGeometryDataContainerSub *>(static_cast<cIGeometryDataContainer *>(this));
-}
-
 // ---- cIGZUnknown ----
 
 bool cGeometryDataContainer::QueryInterface(uint32_t iid, void **out)
@@ -256,7 +250,7 @@ void cGeometryDataContainer::Read(ifaces::cIGZPersistReader *reader)
         group.mIndex = i;
         group.mPrimType = reader->GetUint32();
         group.mLinkIndex = reader->GetUint32();
-        group.mWord14 = 0;
+        group.mUnidentified14 = 0;
         nTSSG::SGLocalString name;
         reader->GetGZStr(&name.value);
         group.mName.assign(name.value.mString.data(), name.value.mString.size());
@@ -264,7 +258,7 @@ void cGeometryDataContainer::Read(ifaces::cIGZPersistReader *reader)
         group.mVertexIndices.resize(group.mIndexCount);
         ReadGeometryIndexList("vertexIndices", group.mVertexIndices.data(),
                               static_cast<uint32_t>(group.mVertexIndices.size()), static_cast<int32_t>(version), reader);
-        group.mWord10 = reader->GetSint32();
+        group.mDrawOrder = reader->GetSint32();
         group.mBoneCount = 0;
         if (version > 1) {
             group.mBoneCount = reader->GetUint32();
@@ -320,14 +314,14 @@ cPersistTypeInfo cGeometryDataContainer::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cGeometryDataContainer");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
 
 void cGeometryDataContainer::Write(ifaces::cIGZPersistWriter *writer)
 {
-    Slot55();
+    CheckDataIntegrity();
     {
         cPersistTypeInfo info = cGeometryDataContainer::GetTypeInfo();
         writer->WriteTypeInfo(&info);
@@ -364,10 +358,10 @@ void cGeometryDataContainer::Write(ifaces::cIGZPersistWriter *writer)
     for (cGeometryGroup &group : mGroups) {
         writer->SetUint32(group.mPrimType);
         writer->SetUint32(group.mLinkIndex);
-        writer->WriteRZCharStr(const_cast<char *>(group.mName.c_str()));
+        writer->WriteRZCharStr(group.mName.c_str());
         writer->SetUint32(static_cast<uint32_t>(group.mVertexIndices.size()));
         writer->SetUint16Array(group.mVertexIndices.data(), static_cast<uint32_t>(group.mVertexIndices.size()));
-        writer->SetSint32(group.mWord10);
+        writer->SetSint32(group.mDrawOrder);
         writer->SetUint32(group.mBoneCount);
         // The bone list goes without its own count: a reader takes the bone count for it.
         if (group.mBoneCount != 0)
@@ -384,8 +378,8 @@ void cGeometryDataContainer::Write(ifaces::cIGZPersistWriter *writer)
 
     writer->SetUint32(static_cast<uint32_t>(mNamePairs.size()));
     for (cGeometryNamePair &pair : mNamePairs) {
-        writer->WriteRZCharStr(const_cast<char *>(pair.first.c_str()));
-        writer->WriteRZCharStr(const_cast<char *>(pair.second.c_str()));
+        writer->WriteRZCharStr(pair.first.c_str());
+        writer->WriteRZCharStr(pair.second.c_str());
     }
 
     WriteMesh(mBoundingMesh, writer);
@@ -393,7 +387,7 @@ void cGeometryDataContainer::Write(ifaces::cIGZPersistWriter *writer)
     for (uint32_t i = 0; i < mSubsetMeshes.size(); ++i) WriteMesh(mSubsetMeshes[i].mMesh, writer);
 }
 
-uint32_t cGeometryDataContainer::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
+void *cGeometryDataContainer::GetOwnerInfo() { return cSGResource::GetOwnerInfo(); }
 
 const void *cGeometryDataContainer::GetRecord18() { return "_gmdc"; }
 const void *cGeometryDataContainer::GetRecord19() { return "5gd"; }
@@ -445,8 +439,6 @@ void cGeometryDataContainer::RemoveElements(uint32_t identity, uint32_t blockFor
     }
 }
 
-void cGeometryDataContainer::SetElementSetFormat(uint32_t index, uint32_t value) { Sub()->SetRecordADword(index, value); }
-
 void cGeometryDataContainer::SetElementData(uint32_t index, uint32_t number, const void *data, uint32_t size,
                                             const uint16_t *indices, uint32_t indexCount)
 {
@@ -479,16 +471,6 @@ uint32_t cGeometryDataContainer::AddLinkageElement(uint32_t index, uint16_t elem
     return linkage.mActiveCount;
 }
 
-void cGeometryDataContainer::SetLinkageElement(uint32_t index, uint32_t position, uint16_t element)
-{
-    Sub()->SetRecordBWord(index, position, element);
-}
-
-void cGeometryDataContainer::SetLinkageReferencedSize(uint32_t index, uint32_t value)
-{
-    Sub()->SetRecordBAndTrim(index, value);
-}
-
 void cGeometryDataContainer::SetLinkageAliases(uint32_t index, uint32_t which, const uint16_t *data, uint32_t count)
 {
     if (which > 2) return;
@@ -497,19 +479,17 @@ void cGeometryDataContainer::SetLinkageAliases(uint32_t index, uint32_t which, c
     if (count != 0) std::memmove(aliases.data(), data, count * 2);
 }
 
-void cGeometryDataContainer::ClearLinkageAliases(uint32_t index, uint32_t which) { Sub()->TrimWordVector(index, which); }
-
 void cGeometryDataContainer::ReserveGroups(uint32_t count) { mGroups.reserve(count); }
 
-void cGeometryDataContainer::AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t word10)
+void cGeometryDataContainer::AddGroup(uint32_t primType, const char *name, uint32_t linkIndex, int32_t drawOrder)
 {
     cGeometryGroup group{};
     group.mIndex = static_cast<uint32_t>(mGroups.size());
     group.mPrimType = primType;
     group.mIndexCount = 0;
     group.mLinkIndex = linkIndex;
-    group.mWord10 = word10;
-    group.mWord14 = 0;
+    group.mDrawOrder = drawOrder;
+    group.mUnidentified14 = 0;
     group.mBoneCount = 0;
     group.mName.assign(name);
     mGroups.push_back(group);
@@ -521,13 +501,6 @@ void cGeometryDataContainer::SetGroupVertexIndices(uint32_t index, const uint16_
     group.mIndexCount = count;
     group.mVertexIndices.resize(count);
     std::memcpy(group.mVertexIndices.data(), data, count * 2);
-}
-
-void cGeometryDataContainer::SetGroupVertexIndicesAndWord(uint32_t index, const uint16_t *data, uint32_t count,
-                                                          int32_t word10)
-{
-    Sub()->SetRecordCDword(index, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data)), count,
-                           static_cast<uint32_t>(word10));
 }
 
 void cGeometryDataContainer::SetGroupVertexIndicesAndBones(uint32_t index, const uint16_t *data, uint32_t count,
@@ -572,13 +545,6 @@ void cGeometryDataContainer::ClearLinkages() { mLinkages.clear(); }
 void cGeometryDataContainer::ClearElements() { mElements.clear(); }
 void cGeometryDataContainer::ClearGroups() { mGroups.clear(); }
 
-uint32_t cGeometryDataContainer::CountElements() { return static_cast<uint32_t>(Sub()->CountRecordsA()); }
-
-cGeometryElementHeader *cGeometryDataContainer::GetElementHeader(cGeometryElementHeader *out, uint32_t index)
-{
-    return static_cast<cGeometryElementHeader *>(Sub()->CopyRecordA24(out, index));
-}
-
 cGeometryRange<float> *cGeometryDataContainer::GetElementFloats(cGeometryRange<float> *out, uint32_t index)
 {
     return ElementRange<float>(out, mElements[index], 4);
@@ -615,13 +581,6 @@ cGeometryRange<uint16_t> *cGeometryDataContainer::GetElementIndices(cGeometryRan
     return FillGeometryRange(out, last, first);
 }
 
-uint32_t cGeometryDataContainer::CountLinkages() { return static_cast<uint32_t>(Sub()->CountRecordsB()); }
-
-cGeometryLinkageHeader *cGeometryDataContainer::GetLinkageHeader(cGeometryLinkageHeader *out, uint32_t index)
-{
-    return static_cast<cGeometryLinkageHeader *>(Sub()->CopyHeaderB(out, index));
-}
-
 cGeometryRange<uint16_t> *cGeometryDataContainer::GetLinkageElements(cGeometryRange<uint16_t> *out, uint32_t index)
 {
     return WordRange(out, mLinkages[index].mElementIndices);
@@ -638,15 +597,6 @@ cGeometryRange<uint16_t> *cGeometryDataContainer::GetLinkageAliases(cGeometryRan
     return FillGeometryRange(out, last, first);
 }
 
-uint8_t cGeometryDataContainer::LinkageHas(uint32_t index, uint32_t which) { return Sub()->RecordHasWords(index, which); }
-
-uint32_t cGeometryDataContainer::CountGroups() { return static_cast<uint32_t>(Sub()->CountRecordsC()); }
-
-cGeometryGroupInfo *cGeometryDataContainer::GetGroupInfo(cGeometryGroupInfo *out, uint32_t index)
-{
-    return static_cast<cGeometryGroupInfo *>(Sub()->CopyRecordC(out, index));
-}
-
 cGeometryRange<uint16_t> *cGeometryDataContainer::GetGroupVertexIndices(cGeometryRange<uint16_t> *out, uint32_t index)
 {
     return WordRange(out, mGroups[index].mVertexIndices);
@@ -657,17 +607,6 @@ cGeometryRange<uint16_t> *cGeometryDataContainer::GetGroupBones(cGeometryRange<u
     return WordRange(out, mGroups[index].mBones);
 }
 
-uint32_t cGeometryDataContainer::CountTransforms() { return static_cast<uint32_t>(Sub()->CountElements28()); }
-
-cGeometryTransform *cGeometryDataContainer::GetTransform(cGeometryTransform *out, uint32_t index)
-{
-    return static_cast<cGeometryTransform *>(Sub()->CopyElement28(out, index));
-}
-
-uint32_t cGeometryDataContainer::CountNamePairs() { return static_cast<uint32_t>(Sub()->CountRecordsD()); }
-const char *cGeometryDataContainer::GetNameFirst(uint32_t index) { return Sub()->RecordStringAt00(index); }
-const char *cGeometryDataContainer::GetNameSecond(uint32_t index) { return Sub()->RecordStringAt18(index); }
-
 cITriangleSetShape *cGeometryDataContainer::GetBoundingMesh() { return mBoundingMesh; }
 
 cITriangleSetShape *cGeometryDataContainer::GetSubsetMesh(uint32_t index)
@@ -675,7 +614,7 @@ cITriangleSetShape *cGeometryDataContainer::GetSubsetMesh(uint32_t index)
     return index < mSubsetMeshes.size() ? mSubsetMeshes[index].mMesh : nullptr;
 }
 
-void cGeometryDataContainer::Slot55() {}
+void cGeometryDataContainer::CheckDataIntegrity() {}
 
 bool cGeometryDataContainer::Clone(uint32_t iid, void **out)
 {
@@ -686,7 +625,7 @@ bool cGeometryDataContainer::Clone(uint32_t iid, void **out)
     copy->mTransforms = mTransforms;
     copy->mNamePairs = mNamePairs;
     copy->mSubsetMeshes = mSubsetMeshes;
-    if (mBoundingMesh) mBoundingMesh->CloneAs(cITriangleSetShape::kClassId, reinterpret_cast<void **>(&copy->mBoundingMesh));
+    if (mBoundingMesh) mBoundingMesh->CloneAs(cITriangleSetShape::kClassId, &copy->mBoundingMesh);
     // ORIGINAL-BUG: the copy is never counted itself, so when the query fails it is never freed.
     return copy->QueryInterface(iid, out);
 }

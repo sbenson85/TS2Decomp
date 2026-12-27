@@ -3,7 +3,16 @@
 // atexit(0xd98a7e), whose body does nothing whichever way its test of the flag goes: `cmp [0x11032d8], 0; jne
 // 0x140fe0 (ret); ret`). The constructor asks whether the CPU has MMX and, when it does, lays out the shifted copies
 // of two coefficient tables the MMX mixing code reads.
+#include "game/owned.h"
+
 #include <cstdint>
+
+// The flag, the laid-out tables and the two .rdata sources (the image's; owned statics, game/owned.h). A row's copy starts up
+// to 30 bytes before its source row (the shifted copies), so the sources are declared without a bound.
+TS2_OWNED_STATIC(uint32_t, 11032d8);
+TS2_OWNED_STATIC(uint8_t, 11033b8)[0x4000];
+TS2_OWNED_STATIC(const uint8_t, eb33f0)[];
+TS2_OWNED_STATIC(const uint8_t, eb37f0)[];
 
 class MmxResampleTables {
 public:

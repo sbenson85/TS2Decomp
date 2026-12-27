@@ -1,6 +1,7 @@
 #pragma once
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "gz/cIGZMessageTarget2.h"
+#include "gz/cIGZPersistDBSegment.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/cRZString.h"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -56,9 +58,18 @@ static_assert(sizeof(FolderRef) == 4);
 using FolderObjects = std::vector<FolderRef>; // the game's vector of counted pointers (operator new)
 static_assert(sizeof(FolderObjects) == 12);
 
-// An ordered set of counted pointers (by address; erasing a node releases it, 0x16f520).
+// An ordered set of counted database segments, by segment id (slot 15, the left one's first; a null on either side is
+// not less). Erasing a node releases it (0x16f520). The only insert (LoadPackage, after a successful segment open) never
+// passes a null, so the null case is never reached.
 struct FolderRefLess {
-    bool operator()(const FolderRef &a, const FolderRef &b) const { return a.Get() < b.Get(); }
+    bool operator()(const FolderRef &a, const FolderRef &b) const
+    {
+        auto *left = static_cast<cIGZPersistDBSegment *>(a.Get());
+        auto *right = static_cast<cIGZPersistDBSegment *>(b.Get());
+        if (!left || !right) return false;
+        uint32_t leftId = left->GetSegmentID();
+        return leftId < right->GetSegmentID();
+    }
 };
 using FolderRefSet = std::set<FolderRef, FolderRefLess>;
 static_assert(sizeof(FolderRefSet) == 8);
@@ -97,6 +108,9 @@ struct FolderNameLess {
 // name -> the neighbourhood's global objects (node 0x3c) / their id map (node 0x50).
 using FolderGroupObjects = std::map<FolderName, FolderObjects, FolderNameLess>;
 using FolderGroupIds = std::map<FolderName, FolderIdMap, FolderNameLess>;
+// LoadGlobals' neighbourhood names: id -> name, std::hash (FNV-1a) as the original's.
+using FolderNameMap = std::unordered_map<uint32_t, FolderName>;
+static_assert(sizeof(FolderNameMap) == 0x20);
 static_assert(sizeof(FolderGroupObjects) == 8 && sizeof(FolderGroupIds) == 8);
 
 // The lot package descriptions slot 57 copies in (vectors over the allocator service; 0x50- and 0x58-byte elements, copied
@@ -286,10 +300,28 @@ public:
     void ReleaseLotScripts();       // 0x4d5610: (loaded only) every lot script released, the list emptied
     void ClearObjects();            // 0x4d1f90: every object, portal, the lot object and the global objects detached and dropped
     void DetachObjectFully(void *object); // 0x4d2210: slots 19, 20, 5, 55, 23 (0) and 31 (0), then the object's portal's five
+    static void DetachLinks(class cITSObjectSelector *selector);
     // Part of DoMessage (message 0xc5, a neighbourhood selected whose id map is still empty): scans the neighbourhood's
     // directory for packages, opens each (catalogue slot 21), loads the OBJD records of their groups (slot 25), and closes
     // and deletes the files of the groups that gave none.
     void SelectNeighborhoodFirstTime(const cRZString &name);
+
+    // The loaders (cTSObjectFolderLoad.cpp).
+    // 0x4d3980: LoadGlobals' skip interval (every Nth global object left out; 0, none, in every build).
+    static uint32_t SkipInterval();
+    // 0x4d8850: the neighbourhood name in GLOB record (group, instance) into *out; true when the record was read.
+    bool ReadGlobalName(uint32_t group, uint32_t instance, cRZString *out);
+    // 0x4d76a0: loads object (group, instance) from its OBJD record into the folder; *out (counted) gets it when out is not
+    // null. `load` takes `name` as the neighbourhood text (LoadGlobals); otherwise the group's GLOB record names it. True when
+    // an object was added.
+    bool LoadObject(uint32_t group, uint16_t instance, void **out, bool load, const char *name);
+    // 0x4d5d00: reloads the objects of the downloaded packages over the loaded ones; the number reloaded.
+    uint32_t ImportPackages();
+    // 0x4cfc20: once per run, describes the custom packages (segment kind 1) in mPackageInfos; their segments are closed
+    // afterwards when `removeSegments`. `names` maps a group id to its neighbourhood name.
+    void LoadCustom(bool removeSegments, const FolderNameMap *names);
+    // The original's 0x10dab90: LoadCustom ran.
+    static bool sCustomObjectsLoaded;
 
     uint32_t mRefCount = 0;                 // +0x0c
     bool mLoaded = false;                   // +0x10 Init .. Shutdown
@@ -307,9 +339,9 @@ public:
     FolderObjects *mGlobals = nullptr;      // +0x70 the current neighbourhood's entry of mGroupObjects
     FolderIdMap *mGlobalIds = nullptr;      // +0x74 ... and of mGroupIds
     FolderPackageInfos mPackageInfos;       // +0x78
-    FolderRefSet mCachedResources;          // +0x84 resources LoadGlobals drops (persist slot 30) and releases
+    FolderRefSet mCachedResources;          // +0x84 the imported package segments, closed (RemoveSegment) by LoadGlobals
     std::vector<uint32_t> mSaveIndex;       // +0x8c save index -> object id
-    std::set<uint32_t> mMessageIds;         // +0x98
+    MessageIdSet mMessageIds;         // +0x98
     uint32_t mMessageCount = 0;             // +0xa0 messages 0x8ecc1b6d seen
 };
 

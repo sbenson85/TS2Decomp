@@ -1,133 +1,54 @@
 #include "simantics/cTSBehaviorTree.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/RZFastFixedAllocators.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cTSBehavior.h"
 
+#include <algorithm>
 #include <corecrt.h>
 #include <cstring>
+#include <map>
 #include <new>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace {
 
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-using NoArgU32Fn = uint32_t(__thiscall *)(void *);
-using NoArgU8Fn = uint8_t(__thiscall *)(void *);
-using GetNodeFn = void *(__thiscall *)(void *, int32_t);
-using StreamErrorFn = uint8_t(__thiscall *)(void *);
-using StreamPtrFn = void(__thiscall *)(void *, void *);
-using StreamBlockFn = void(__thiscall *)(void *, void *, uint32_t);
-using StreamPutFn = void(__thiscall *)(void *, uint32_t);
-using NodeReadFn = void(__thiscall *)(void *, void *, int32_t);
-using NodeWriteFn = void(__thiscall *)(void *, void *);
-using NodeSetFn = void(__thiscall *)(void *, uint32_t);
-using NodeCopyParamToFn = void *(__thiscall *)(void *, void *);
-using NodeCopyParamFromFn = void(__thiscall *)(void *, const void *);
-using NodeGetParamFn = uint8_t *(__thiscall *)(void *);
-using ValidatorFn = uint8_t(__thiscall *)(void *, void *);
-using ProviderGetTreeFn = void *(__thiscall *)(void *, uint32_t);
-using AnalyseFn = void(__thiscall *)(void *, void *);
-using ExportNodeFn = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *);
-
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
-
-// Slots of the node (cITSBehaviorNode).
-constexpr int kNodeGetOpcodeSlot = 3;
-constexpr int kNodeSetOpcodeSlot = 5;
-constexpr int kNodeGetTrueSlot = 6;
-constexpr int kNodeGetFalseSlot = 8;
-constexpr int kNodeSetTrueSlot = 10;
-constexpr int kNodeSetFalseSlot = 11;
-constexpr int kNodeCopyParamToSlot = 15;
-constexpr int kNodeGetParamSlot = 16;
-constexpr int kNodeCopyParamFromSlot = 17;
-constexpr int kNodeWriteSlot = 20;
-constexpr int kNodeReadSlot = 21;
-
-// Slots of a stream (reader or writer).
-constexpr int kStreamByteSlot = 5;
-constexpr int kStreamWordSlot = 6;
-constexpr int kStreamDwordSlot = 8;
-constexpr int kStreamBlockSlot = 17;
-constexpr int kStreamErrorSlot = 18;
-
-// Slots of the sink ExportTo writes to.
-constexpr int kSinkBeginSlot = 26;
-constexpr int kSinkVersionSlot = 7;
-constexpr int kSinkTypeSlot = 11;
-constexpr int kSinkArgsSlot = 13;
-constexpr int kSinkLocalsSlot = 15;
-constexpr int kSinkFlagsSlot = 17;
-constexpr int kSinkCacheSlot = 19;
-constexpr int kSinkTreeVersionSlot = 9;
-constexpr int kSinkNodeSlot = 24;
-
-constexpr int kProviderGetTreeSlot = 23;
-constexpr int kValidatorSlot = 8;
-constexpr int kNameAssignSlot = 16;
-
-constexpr uint32_t kNodeVTable = 0xdc8fb4;
-constexpr uint32_t kNodePool = 0x1012908;
-constexpr uint32_t kStringVTable = 0xd9b470;
 constexpr uint32_t kNameBytes = 0x40;
 constexpr uint32_t kMaxNodes = 0xfffb;
 
-// A reference held on a cIGZUnknown-style object for the duration of a scope (AddRef when non-null at
+// A reference held on a cIGZUnknown object for the duration of a scope (AddRef when non-null at
 // construction, Release when non-null at destruction), as the original's unwind frames do.
 struct Held {
-    void *p;
-    explicit Held(void *obj) : p(obj)
+    struct AdoptTag {};
+    static constexpr AdoptTag kAdopt{};
+    cIGZUnknown *p;
+    explicit Held(cIGZUnknown *obj) : p(obj)
     {
-        if (p) VirtualCall<AddRefFn, kAddRefSlot>(p);
+        if (p) p->AddRef();
     }
+    Held(cIGZUnknown *obj, AdoptTag) : p(obj) {}
     ~Held()
     {
-        if (p) VirtualCall<ReleaseFn, kReleaseSlot>(p);
+        if (p) p->Release();
     }
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
 };
 
-bool StreamOk(void *stream)
-{
-    return VirtualCall<StreamErrorFn, kStreamErrorSlot>(stream) == 0;
-}
-
-// One block from the cTSBehaviorNode pool (the pool's Allocate slot, written inline against TakeFreePage as
-// XPrimParam::AllocateBlock does), initialised the way the tree's code does: vtable, count/opcode/targets/operand
-// zero. The reference count is still 0.
-cTSBehaviorNode *NewNode()
-{
-    RZFixedAllocatorBase *pool = GameAddress<RZFixedAllocatorBase>(kNodePool);
-    void *block = pool->mCurrent->freeList;
-    if (!block) block = pool->TakeFreePage();
-    RZFixedPage *page = pool->mCurrent; // read again: TakeFreePage moved it
-    page->freeList = *static_cast<void **>(block);
-    ++page->used;
-    cTSBehaviorNode *node = static_cast<cTSBehaviorNode *>(block);
-    node->mVTable = GameAddress<void>(kNodeVTable);
-    node->mRefCount = 0;
-    node->mOpcode = 0;
-    node->mTrue = 0;
-    node->mFalse = 0;
-    node->mParam = nullptr;
-    return node;
-}
-
 // push_back of an AddRef'd node pointer: the room-left path is inline in the original; growing is the shared
 // reallocating function.
-void PushNode(RefPtrVector &v, void *node)
+void PushNode(RefPtrVector &v, cITSBehaviorNode *node)
 {
     if (v.mLast != v.mEnd) {
         *v.mLast = node;
-        VirtualCall<AddRefFn, kAddRefSlot>(node);
+        node->AddRef();
         ++v.mLast;
         return;
     }
-    v.EmplaceReallocate(v.mLast, &node);
+    void *raw = node;
+    v.EmplaceReallocate(v.mLast, &raw);
 }
 
 } // namespace
@@ -140,7 +61,7 @@ void RefPtrVector::Clear() noexcept
     void **last = mLast;
     if (first == last) return;
     for (void **p = first; p != last; ++p)
-        if (*p) VirtualCall<ReleaseFn, kReleaseSlot>(*p);
+        if (*p) static_cast<cIGZUnknown *>(*p)->Release();
     mLast = mFirst;
 }
 
@@ -149,98 +70,196 @@ void RefPtrVector::Destroy() noexcept
     void **first = mFirst;
     if (!first) return;
     for (void **p = first; p != mLast; ++p)
-        if (*p) VirtualCall<ReleaseFn, kReleaseSlot>(*p);
-    uint32_t bytes = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mEnd) - reinterpret_cast<uintptr_t>(mFirst)) & ~3u;
+        if (*p) static_cast<cIGZUnknown *>(*p)->Release();
+    uint32_t bytes = static_cast<uint32_t>(mEnd - mFirst) * sizeof(void *);
     void *block = first;
     if (bytes >= 0x1000) {
         // Large blocks were allocated 32-byte aligned with the real pointer stored just before them.
         block = first[-1];
         if (reinterpret_cast<uintptr_t>(first) - reinterpret_cast<uintptr_t>(block) - 4 > 0x1f) _invalid_parameter_noinfo_noreturn();
+        bytes += 0x23; // the padding and the stored pointer, as the original's sized delete is passed
     }
-    ::operator delete(block);
+    ::operator delete(block, bytes);
     mFirst = nullptr;
     mLast = nullptr;
     mEnd = nullptr;
 }
 
-// ----- construction ----------------------------------------------------------------------------------
+// ----- cTSPersistResourceImpl ----------------------------------------------------------------------
 
-cTSBehaviorTree *cTSBehaviorTree::Create()
+bool cTSPersistResourceImpl::QueryInterface(uint32_t riid, void **out)
 {
-    void *block = ::operator new(kSize);
-    if (!block) return nullptr;
-    cTSBehaviorTree *t = static_cast<cTSBehaviorTree *>(block);
-    t->mVTable2 = GameAddress<void>(kBaseVTable);
-    std::memset(t->mKey, 0, sizeof(t->mKey));
-    t->mVTable = GameAddress<void>(kVTable);
-    t->mVTable2 = GameAddress<void>(kVTable2);
-    t->mRefCount = 0;
-    t->mVersion = 0;
-    t->mNodeCount = 0;
-    t->mType = 0;
-    t->mArgCount = 0;
-    t->mLocalCount = 0;
-    t->mFlags = 0;
-    t->mCacheFlags = 0;
-    t->mTreeVersion = 0xffff8009;
-    t->mNodes.mFirst = t->mNodes.mLast = t->mNodes.mEnd = nullptr;
-    t->mOwned38 = nullptr;
-    t->mOwned3C = nullptr;
-    // The original zeroes the whole 16-byte small-string buffer (the library constructor only clears the first byte).
-    std::memset(reinterpret_cast<uint8_t *>(t) + 0x44, 0, 16);
-    t->mName.Construct();
-    return t;
-}
-
-cTSBehaviorTree *cTSBehaviorTree::DeletingDestructor(uint32_t flags)
-{
-    mVTable = GameAddress<void>(kVTable);
-    mVTable2 = GameAddress<void>(kVTable2);
-    mName.Destruct();
-    if (mOwned3C) VirtualCall<ReleaseFn, kReleaseSlot>(mOwned3C);
-    if (mOwned38) VirtualCall<ReleaseFn, kReleaseSlot>(mOwned38);
-    mNodes.Destroy();
-    mVTable2 = GameAddress<void>(kBaseVTable);
-    if (flags & 1) ::operator delete(this);
-    return this;
-}
-
-// ----- interface -------------------------------------------------------------------------------------
-
-bool cTSBehaviorTree::QueryInterface(uint32_t iid, void **out)
-{
-    void *p = this;
-    if (iid != kIidTree && iid != kIidSerializable) {
-        p = reinterpret_cast<uint8_t *>(this) + 4;
-        if (iid != kIidUnknown && iid != kIidPersistResource) return false;
-    }
-    *out = p;
-    VirtualCall<AddRefFn, kAddRefSlot>(p);
+    if (riid != kIidUnknown && riid != kIidPersistResource) return false;
+    *out = this;
+    AddRef();
     return true;
 }
 
-uint32_t cTSBehaviorTree::GetClassId() const
+cGZPersistResourceKey cTSPersistResourceImpl::GetKey()
+{
+    return mKey;
+}
+
+bool cTSPersistResourceImpl::SetKey(const cGZPersistResourceKey &key)
+{
+    mKey = key;
+    return true;
+}
+
+uint32_t cTSPersistResourceImpl::GetType()
+{
+    return mKey.type;
+}
+
+uint32_t cTSPersistResourceImpl::GetGroup()
+{
+    return mKey.group;
+}
+
+uint32_t cTSPersistResourceImpl::GetInstance()
+{
+    return mKey.instance;
+}
+
+bool cTSPersistResourceImpl::SetType(uint32_t type)
+{
+    mKey.type = type;
+    return true;
+}
+
+bool cTSPersistResourceImpl::SetGroup(uint32_t group)
+{
+    mKey.group = group;
+    return true;
+}
+
+bool cTSPersistResourceImpl::SetInstance(uint32_t instance)
+{
+    mKey.instance = instance;
+    return true;
+}
+
+uint32_t cTSPersistResourceImpl::GetRefCount()
+{
+    return 0;
+}
+
+// ----- construction & destruction ------------------------------------------------------------------
+
+cTSBehaviorTree::cTSBehaviorTree()
+    : cTSPersistResourceImpl(),
+      mRefCount(0),
+      mVersion(0),
+      mNodeCount(0),
+      mType(0),
+      mArgCount(0),
+      mLocalCount(0),
+      mFlags(0),
+      mCacheFlags(0),
+      mTreeVersion(0xffff8009u),
+      mNodes{nullptr, nullptr, nullptr},
+      mUnidentified38(nullptr),
+      mPrimitives(nullptr),
+      mName()
+{
+}
+
+cTSBehaviorTree::~cTSBehaviorTree()
+{
+    if (mPrimitives) mPrimitives->Release();
+    if (mUnidentified38) mUnidentified38->Release();
+    mNodes.Destroy();
+}
+
+cTSBehaviorTree *cTSBehaviorTree::Create()
+{
+    return new (std::nothrow) cTSBehaviorTree();
+}
+
+// ----- interface -----------------------------------------------------------------------------------
+
+bool cTSBehaviorTree::QueryInterface(uint32_t iid, void **out)
+{
+    cIGZUnknown *face = static_cast<cITSBehaviorTree *>(this);
+    if (iid != kIidTree && iid != kIidSerializable) {
+        face = static_cast<cTSPersistResourceImpl *>(this);
+        if (iid != kIidUnknown && iid != kIidPersistResource) return false;
+    }
+    *out = face;
+    face->AddRef();
+    return true;
+}
+
+uint32_t cTSBehaviorTree::AddRef()
+{
+    return ++mRefCount;
+}
+
+uint32_t cTSBehaviorTree::Release()
+{
+    if (mRefCount <= 1) {
+        delete this;
+        return 0;
+    }
+    --mRefCount;
+    return mRefCount;
+}
+
+uint32_t cTSBehaviorTree::GetGZCLSID()
 {
     return kClassId;
 }
 
-// The format word compares as a signed 16-bit value against 0x8002 and 0x8001; the result is built in eax
-// from the zero-extended word, with only al replaced, so the bits 8..15 of the format word survive (callers
-// read al, or ax at most; they are reproduced anyway).
-uint32_t cTSBehaviorTree::GetArgCount() const
+int16_t cTSBehaviorTree::GetFormatVersion()
 {
-    uint32_t w = static_cast<uint16_t>(mVersion);
-    if (mVersion >= static_cast<int16_t>(0x8002)) return (w & ~0xffu) | mArgCount;
-    if (mVersion == static_cast<int16_t>(0x8001)) return mArgCount > 4 ? 4u : mArgCount;
-    return (w & ~0xffu) | 8u;
+    return mVersion;
 }
 
-uint32_t cTSBehaviorTree::GetLocalCount() const
+void cTSBehaviorTree::SetFormatVersion(int16_t version)
 {
-    uint32_t w = static_cast<uint16_t>(mVersion);
-    if (mVersion >= static_cast<int16_t>(0x8002)) return (w & ~0xffu) | mLocalCount;
+    mVersion = version;
+}
+
+uint32_t cTSBehaviorTree::GetTreeVersion()
+{
+    return mTreeVersion;
+}
+
+void cTSBehaviorTree::SetTreeVersion(uint32_t version)
+{
+    mTreeVersion = version;
+}
+
+uint8_t cTSBehaviorTree::GetTreeType()
+{
+    return mType;
+}
+
+void cTSBehaviorTree::SetTreeType(uint8_t type)
+{
+    mType = type;
+}
+
+// The format word compares as a signed 16-bit value against 0x8002 and 0x8001.
+// Narrowing (0x46bd30 / 0x46a7d0): original builds al over zero-extended mVersion, leaving mVersion's high
+// byte in ah; no caller reads above the low byte, so return uint8_t cleanly.
+uint8_t cTSBehaviorTree::GetArgCount()
+{
+    if (mVersion >= static_cast<int16_t>(0x8002)) return mArgCount;
+    if (mVersion == static_cast<int16_t>(0x8001)) return mArgCount > 4 ? 4u : mArgCount;
+    return 8u;
+}
+
+void cTSBehaviorTree::SetArgCount(uint8_t count)
+{
+    mArgCount = count;
+}
+
+uint8_t cTSBehaviorTree::GetLocalCount()
+{
+    if (mVersion >= static_cast<int16_t>(0x8002)) return mLocalCount;
     if (mVersion == static_cast<int16_t>(0x8001)) return mLocalCount > 4 ? 4u : mLocalCount;
-    return w & ~0xffu;
+    return 0u;
 }
 
 void cTSBehaviorTree::SetLocalCount(uint32_t v)
@@ -248,42 +267,105 @@ void cTSBehaviorTree::SetLocalCount(uint32_t v)
     mLocalCount = static_cast<uint8_t>(v);
 }
 
+uint8_t cTSBehaviorTree::GetFlags()
+{
+    return mFlags;
+}
+
 void cTSBehaviorTree::SetFlags(uint32_t v)
 {
     mFlags = static_cast<uint8_t>(v);
 }
 
-uint16_t cTSBehaviorTree::GetNodeCount() const
+uint8_t cTSBehaviorTree::GetCacheFlags()
+{
+    return mCacheFlags;
+}
+
+void cTSBehaviorTree::SetCacheFlags(uint8_t flags)
+{
+    mCacheFlags = flags;
+}
+
+uint16_t cTSBehaviorTree::GetNodeCount()
 {
     return mNodeCount;
 }
 
-void *cTSBehaviorTree::GetNode(uint32_t index) const
+void cTSBehaviorTree::SetNodeCount(uint16_t)
+{
+}
+
+cITSBehaviorNode *cTSBehaviorTree::GetNode(uint32_t index)
 {
     if (index >= mNodes.Size()) return nullptr;
-    return mNodes.mFirst[index];
+    return static_cast<cITSBehaviorNode *>(mNodes.mFirst[index]);
 }
 
-void *cTSBehaviorTree::SetName(void *name)
+cITSBehaviorNode *cTSBehaviorTree::UnidentifiedSlot23(uint32_t)
 {
-    return VirtualCall<void *(__thiscall *)(void *, void *), kNameAssignSlot>(&mName, name);
+    return nullptr;
 }
 
-// ----- nodes -----------------------------------------------------------------------------------------
+bool cTSBehaviorTree::UnidentifiedSlot25(uint32_t)
+{
+    return false;
+}
+
+cITSBehaviorPrimitives *cTSBehaviorTree::GetPrimitives()
+{
+    return mPrimitives;
+}
+
+void cTSBehaviorTree::SetPrimitives(cITSBehaviorPrimitives *primitives)
+{
+    cITSBehaviorPrimitives *old = mPrimitives;
+    if (primitives == old) return;
+    if (primitives) primitives->AddRef();
+    mPrimitives = primitives;
+    if (old) old->Release();
+}
+
+cIGZString *cTSBehaviorTree::GetName()
+{
+    return &mName;
+}
+
+cIGZString *cTSBehaviorTree::SetName(const cIGZString *name)
+{
+    // Virtual dispatch through mName's vtable slot 16 (0x46e170 tail-jumps to cIGZString::operator=).
+    return &static_cast<cIGZString &>(mName).operator=(*name);
+}
+
+cITSBehaviorTree *cTSBehaviorTree::AsBehaviorTree()
+{
+    return this;
+}
+
+cITSBehaviorTree *cTSBehaviorTree::AsBehaviorTreeConst()
+{
+    return this;
+}
+
+uint32_t cTSBehaviorTree::GetRefCount()
+{
+    return mRefCount;
+}
+
+// ----- nodes ---------------------------------------------------------------------------------------
 
 bool cTSBehaviorTree::AddNode(uint32_t opcode, uint32_t trueTarget, uint32_t falseTarget, const XPrimParam *param)
 {
     if (mNodes.Size() >= kMaxNodes) return false;
-    cTSBehaviorNode *node = NewNode();
+    cTSBehaviorNode *node = new cTSBehaviorNode();
     ++node->mRefCount; // the slot-1 AddRef of the new block (0x469a20)
-    void *n = node;
-    VirtualCall<NodeSetFn, kNodeSetOpcodeSlot>(n, opcode);
-    VirtualCall<NodeSetFn, kNodeSetTrueSlot>(n, trueTarget);
-    VirtualCall<NodeSetFn, kNodeSetFalseSlot>(n, falseTarget);
-    VirtualCall<NodeCopyParamFromFn, kNodeCopyParamFromSlot>(n, param);
-    PushNode(mNodes, n);
+    node->SetOpcode(opcode);
+    node->SetTrueTarget(trueTarget);
+    node->SetFalseTarget(falseTarget);
+    node->CopyParamFrom(param);
+    PushNode(mNodes, node);
     mNodeCount = static_cast<uint16_t>(mNodes.Size());
-    VirtualCall<ReleaseFn, kReleaseSlot>(n);
+    node->Release();
     return true;
 }
 
@@ -293,71 +375,74 @@ void cTSBehaviorTree::ClearNodes()
     mNodeCount = static_cast<uint16_t>(mNodes.Size());
 }
 
+// ORIGINAL-BUG: IsJumpTarget (0x46c3f0), CheckNode (0x46c470), AnalyseFlags (0x469a30), VisitGraph (0x46e3f0),
+// ExportTo (0x469cb0), and Read (0x46d530) compare the 16-bit node count as signed int16_t, so trees with
+// 0x8000..0xfffb nodes compare negative and behave as empty in these loops (benign value bug, matched).
 bool cTSBehaviorTree::IsJumpTarget(int32_t index)
 {
     if (index < 0) return false;
-    if (index >= static_cast<int16_t>(VirtualCall<NoArgU32Fn, kGetNodeCountSlot>(this))) return false;
-    int32_t count = static_cast<int16_t>(VirtualCall<NoArgU32Fn, kGetNodeCountSlot>(this));
-    if (0 >= count) return false;
+    if (index >= static_cast<int16_t>(GetNodeCount())) return false;
+    // GetNodeCount() is intentionally re-read before and after each iteration (observable via virtual dispatch).
+    int32_t count = static_cast<int16_t>(GetNodeCount());
     for (int32_t i = 0; i < count;) {
         if (i != index) {
-            void *node = VirtualCall<GetNodeFn, kGetNodeSlot>(this, i);
-            if (static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetTrueSlot>(node)) == static_cast<uint32_t>(index)) return true;
-            node = VirtualCall<GetNodeFn, kGetNodeSlot>(this, i);
-            if (static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetFalseSlot>(node)) == static_cast<uint32_t>(index)) return true;
+            cITSBehaviorNode *node = GetNode(static_cast<uint32_t>(i));
+            // UB-guard narrowing (0x46c3f0): failed Read can leave mNodeCount > mNodes.Size(), yielding nullptr.
+            if (node && node->GetTrueTarget() == static_cast<uint32_t>(index)) return true;
+            node = GetNode(static_cast<uint32_t>(i));
+            if (node && node->GetFalseTarget() == static_cast<uint32_t>(index)) return true;
         }
         ++i;
-        count = static_cast<int16_t>(VirtualCall<NoArgU32Fn, kGetNodeCountSlot>(this));
+        count = static_cast<int16_t>(GetNodeCount());
     }
     return false;
 }
 
 uint8_t cTSBehaviorTree::CheckNode(int16_t index)
 {
-    void *node = VirtualCall<GetNodeFn, kGetNodeSlot>(this, index);
+    cITSBehaviorNode *node = GetNode(static_cast<uint32_t>(static_cast<int32_t>(index)));
     Held hold(node);
     if (!node) return 1;
-    int16_t opcode = static_cast<int16_t>(VirtualCall<NoArgU32Fn, kNodeGetOpcodeSlot>(node));
+    int16_t opcode = static_cast<int16_t>(node->GetOpcode());
     if (opcode < 0x100) {
-        // A primitive: the owned validator decides, and its al is the result.
-        return VirtualCall<ValidatorFn, kValidatorSlot>(mOwned3C, node);
+        // Precondition in game: SetPrimitives precedes CheckNode for primitive opcodes (0x46c470 does not check null).
+        return mPrimitives->CheckNode(node);
     }
     // A subroutine call: no node may jump to the error exit (0xfffe).
     int32_t i = 0;
-    if (0 >= static_cast<int16_t>(VirtualCall<NoArgU32Fn, kGetNodeCountSlot>(this))) return 1;
+    if (0 >= static_cast<int16_t>(GetNodeCount())) return 1;
     do {
-        void *n = VirtualCall<GetNodeFn, kGetNodeSlot>(this, i);
+        cITSBehaviorNode *n = GetNode(static_cast<uint32_t>(i));
         Held holdN(n);
-        if (static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetTrueSlot>(n)) == 0xfffe) return 0;
-        if (static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetFalseSlot>(n)) == 0xfffe) return 0;
+        // UB-guard narrowing (0x46c470): failed Read can leave mNodeCount > mNodes.Size(), yielding nullptr.
+        if (n) {
+            if (n->GetTrueTarget() == 0xfffe) return 0;
+            if (n->GetFalseTarget() == 0xfffe) return 0;
+        }
         ++i;
-    } while (i < static_cast<int16_t>(VirtualCall<NoArgU32Fn, kGetNodeCountSlot>(this)));
+    } while (i < static_cast<int16_t>(GetNodeCount()));
     return 1;
 }
 
-// ----- analysis and export ---------------------------------------------------------------------------
+// ----- analysis, graph traversal, and export -------------------------------------------------------
 
-void cTSBehaviorTree::AnalyseFlags(void *provider)
+void cTSBehaviorTree::AnalyseFlags(ifaces::cTSBehavior *provider)
 {
     mFlags = (mFlags & 0xf9) | 1;
     int32_t count = static_cast<int16_t>(mNodeCount);
     if (count <= 0) return;
-    for (int32_t i = 0; i < count;) {
-        void *node = static_cast<uint32_t>(i) < mNodes.Size() ? mNodes.mFirst[i] : nullptr;
-        int16_t opcode = static_cast<int16_t>(VirtualCall<NoArgU32Fn, kNodeGetOpcodeSlot>(node));
-        uint32_t idx = static_cast<uint32_t>(static_cast<int32_t>(opcode) - 2);
-        int cls = 4; // everything the switch does not name goes to the subroutine test
-        if (idx <= 0x7c) {
-            if (opcode == 2) cls = 0;
-            else if (opcode == 20 || opcode == 28) cls = 1;
-            else if (opcode == 50) cls = 2;
-            else if (opcode == 126) cls = 3;
-        }
-        switch (cls) {
-        case 0: {
+    for (int32_t i = 0; i < count; ++i) {
+        cITSBehaviorNode *node = static_cast<uint32_t>(i) < mNodes.Size()
+                                     ? static_cast<cITSBehaviorNode *>(mNodes.mFirst[i])
+                                     : nullptr;
+        // UB-guard narrowing (0x469a30): failed Read can leave mNodeCount > mNodes.Size(), yielding nullptr.
+        if (!node) continue;
+        int16_t opcode = static_cast<int16_t>(node->GetOpcode());
+        switch (opcode) {
+        case 2: {
             // Opcode 2: the operand bytes decide. Byte +0xa (12, 28 and 29 only) then byte +9 (anything in 3..21
             // except 8, 14, 15 and 16).
-            uint8_t *param = VirtualCall<NodeGetParamFn, kNodeGetParamSlot>(node);
+            const uint8_t *param = reinterpret_cast<const uint8_t *>(node->GetParam());
             uint32_t a = static_cast<uint32_t>(param[0xa]) - 12;
             if (a <= 0x11 && (a == 0 || a == 16 || a == 17)) {
                 uint32_t b = static_cast<uint32_t>(param[9]) - 3;
@@ -365,73 +450,161 @@ void cTSBehaviorTree::AnalyseFlags(void *provider)
             }
             break;
         }
-        case 1:
+        case 20:
+        case 28:
             mFlags |= 6;
             break;
-        case 2:
+        case 50:
             mFlags |= 4;
             break;
-        case 3:
+        case 126:
             mFlags |= 2;
             break;
         default:
             if (opcode > 0xff) {
-                void *tree = VirtualCall<ProviderGetTreeFn, kProviderGetTreeSlot>(provider, static_cast<uint16_t>(opcode));
+                cITSBehaviorTree *tree = static_cast<cITSBehaviorTree *>(provider->GetTree(static_cast<uint16_t>(opcode)));
                 Held hold(tree);
                 if (tree) {
-                    uint8_t flags = VirtualCall<NoArgU8Fn, kFlagsSlot>(tree);
+                    uint8_t flags = tree->GetFlags();
                     if (!(flags & 1)) {
-                        VirtualCall<AnalyseFn, kAnalyseSlot>(tree, provider);
-                        flags = VirtualCall<NoArgU8Fn, kFlagsSlot>(tree);
+                        tree->AnalyseFlags(provider);
+                        flags = tree->GetFlags();
                     }
-                    uint8_t b = mFlags;
-                    if (flags & 4) {
-                        b |= 4;
-                        mFlags = b;
-                    }
-                    if (flags & 2) {
-                        b |= 2;
-                        mFlags = b;
-                    }
+                    if (flags & 4) mFlags |= 4;
+                    if (flags & 2) mFlags |= 2;
                 }
             }
             break;
         }
         if ((mFlags & 6) == 6) return;
-        ++i;
     }
 }
 
-void *cTSBehaviorTree::ExportTo(void *sink)
+void cTSBehaviorTree::VisitGraph(cITSBehaviorTreeVisitor *visitor)
 {
-    VirtualCall<NoArgU32Fn, kSinkBeginSlot>(sink);
-    VirtualCall<StreamPutFn, kSinkVersionSlot>(sink, static_cast<uint16_t>(mVersion));
-    VirtualCall<StreamPutFn, kSinkTypeSlot>(sink, mType);
-    VirtualCall<StreamPutFn, kSinkArgsSlot>(sink, mArgCount);
-    VirtualCall<StreamPutFn, kSinkLocalsSlot>(sink, mLocalCount);
-    VirtualCall<StreamPutFn, kSinkFlagsSlot>(sink, static_cast<uint8_t>(mFlags & 0xfe));
-    VirtualCall<StreamPutFn, kSinkCacheSlot>(sink, mCacheFlags);
-    VirtualCall<StreamPutFn, kSinkTreeVersionSlot>(sink, mTreeVersion);
-    if (0 >= static_cast<int16_t>(mNodeCount)) return nullptr;
-    int32_t i = 0;
-    do {
-        void *node = VirtualCall<GetNodeFn, kGetNodeSlot>(this, i);
-        Held hold(node);
-        void *const *sinkVTable = *static_cast<void *const *const *>(sink); // read before the node calls
-        alignas(4) uint8_t param[XPrimParam::kSize];
-        void *copy = VirtualCall<NodeCopyParamToFn, kNodeCopyParamToSlot>(node, param);
-        uint32_t falseTarget = static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetFalseSlot>(node));
-        uint32_t trueTarget = static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetTrueSlot>(node));
-        uint32_t opcode = static_cast<uint16_t>(VirtualCall<NoArgU32Fn, kNodeGetOpcodeSlot>(node));
-        reinterpret_cast<ExportNodeFn>(sinkVTable[kSinkNodeSlot])(sink, opcode, trueTarget, falseTarget, copy);
-        ++i;
-    } while (i < static_cast<int16_t>(mNodeCount));
-    return nullptr;
+    // The original (0x46e3f0) also maintains a fourth local vector (pushed/popped in Pass 2, never read); omitted.
+    std::vector<int16_t> nodeStack;
+    std::vector<int16_t> parentStack;
+    std::vector<int16_t> depthStack;
+    std::map<int16_t, int16_t> minDepth;
+
+    visitor->Begin();
+
+    // Pass 1: DFS from node 0 to find each reachable node's minimum depth.
+    nodeStack.push_back(0);
+    depthStack.push_back(0);
+    while (!nodeStack.empty()) {
+        int16_t nodeIdx = nodeStack.back();
+        nodeStack.pop_back();
+        int16_t depth = depthStack.back();
+        depthStack.pop_back();
+
+        if (minDepth.find(nodeIdx) == minDepth.end()) {
+            minDepth[nodeIdx] = depth;
+            cITSBehaviorNode *node = GetNode(static_cast<uint32_t>(static_cast<int32_t>(nodeIdx)));
+            if (node) {
+                uint16_t falseTarget = node->GetFalseTarget();
+                uint16_t trueTarget = node->GetTrueTarget();
+                if (falseTarget < 0xfffc &&
+                    static_cast<uint32_t>(falseTarget) != static_cast<uint32_t>(static_cast<int32_t>(nodeIdx)) &&
+                    falseTarget != trueTarget) {
+                    nodeStack.push_back(static_cast<int16_t>(falseTarget));
+                    depthStack.push_back(static_cast<int16_t>(depth + 1));
+                }
+                if (trueTarget < 0xfffc &&
+                    static_cast<uint32_t>(trueTarget) != static_cast<uint32_t>(static_cast<int32_t>(nodeIdx))) {
+                    nodeStack.push_back(static_cast<int16_t>(trueTarget));
+                    depthStack.push_back(static_cast<int16_t>(depth + 1));
+                }
+            }
+            if (nodeStack.size() > 0x1000) break;
+        } else {
+            if (depth < minDepth[nodeIdx]) minDepth[nodeIdx] = depth;
+        }
+    }
+
+    // Pass 2: DFS from node 0 emitting tree nodes and back/cross edges.
+    nodeStack.push_back(0);
+    depthStack.push_back(0);
+    parentStack.push_back(-1);
+    std::set<uint16_t> visited;
+
+    while (!nodeStack.empty()) {
+        int16_t nodeIdx = nodeStack.back();
+        nodeStack.pop_back();
+        int16_t parent = parentStack.back();
+        parentStack.pop_back();
+        int16_t depth = depthStack.back();
+        depthStack.pop_back();
+
+        visited.insert(static_cast<uint16_t>(nodeIdx));
+
+        if (minDepth[nodeIdx] < depth) {
+            visitor->OnBackEdge(static_cast<uint16_t>(parent), static_cast<uint16_t>(minDepth[parent]),
+                                static_cast<uint16_t>(nodeIdx), static_cast<uint16_t>(minDepth[nodeIdx]));
+        } else {
+            cITSBehaviorNode *node = GetNode(static_cast<uint32_t>(static_cast<int32_t>(nodeIdx)));
+            if (node) {
+                uint16_t falseTarget = node->GetFalseTarget();
+                uint16_t trueTarget = node->GetTrueTarget();
+                if (falseTarget < 0xfffc &&
+                    static_cast<uint32_t>(falseTarget) != static_cast<uint32_t>(static_cast<int32_t>(nodeIdx)) &&
+                    falseTarget != trueTarget) {
+                    nodeStack.push_back(static_cast<int16_t>(falseTarget));
+                    depthStack.push_back(static_cast<int16_t>(depth + 1));
+                    parentStack.push_back(nodeIdx);
+                }
+                if (trueTarget < 0xfffc &&
+                    static_cast<uint32_t>(trueTarget) != static_cast<uint32_t>(static_cast<int32_t>(nodeIdx))) {
+                    nodeStack.push_back(static_cast<int16_t>(trueTarget));
+                    depthStack.push_back(static_cast<int16_t>(depth + 1));
+                    parentStack.push_back(nodeIdx);
+                }
+                visitor->OnNode(static_cast<uint16_t>(nodeIdx), trueTarget, falseTarget);
+            }
+            if (nodeStack.size() > 0x1000) break;
+        }
+    }
+
+    // Pass 3: report unreachable nodes (1 .. count - 1).
+    int16_t count = static_cast<int16_t>(GetNodeCount());
+    for (int32_t i = 1; i < count; ++i) {
+        (void)GetNode(static_cast<uint32_t>(i));
+        uint16_t idx = static_cast<uint16_t>(i);
+        if (visited.find(idx) == visited.end()) visitor->OnUnreachableNode(idx);
+    }
+
+    visitor->End();
 }
 
-// ----- serialisation ---------------------------------------------------------------------------------
+void cTSBehaviorTree::ExportTo(cITSBehaviorTree *dest)
+{
+    dest->ClearNodes();
+    dest->SetFormatVersion(mVersion);
+    dest->SetTreeType(mType);
+    dest->SetArgCount(mArgCount);
+    dest->SetLocalCount(mLocalCount);
+    dest->SetFlags(static_cast<uint8_t>(mFlags & 0xfe));
+    dest->SetCacheFlags(mCacheFlags);
+    dest->SetTreeVersion(mTreeVersion);
+    if (0 >= static_cast<int16_t>(mNodeCount)) return;
+    for (int32_t i = 0; i < static_cast<int16_t>(mNodeCount); ++i) {
+        cITSBehaviorNode *node = GetNode(static_cast<uint32_t>(i));
+        Held hold(node);
+        // UB-guard narrowing (0x469cb0): failed Read can leave mNodeCount > mNodes.Size(), yielding nullptr.
+        if (!node) continue;
+        alignas(4) uint8_t param[XPrimParam::kSize] = {};
+        XPrimParam *copy = node->CopyParamTo(reinterpret_cast<XPrimParam *>(param));
+        uint16_t falseTarget = node->GetFalseTarget();
+        uint16_t trueTarget = node->GetTrueTarget();
+        uint16_t opcode = node->GetOpcode();
+        dest->AddNode(opcode, trueTarget, falseTarget, copy);
+    }
+}
 
-bool cTSBehaviorTree::Write(void *stream)
+// ----- serialisation -------------------------------------------------------------------------------
+
+bool cTSBehaviorTree::Write(ifaces::cIGZOStream *stream)
 {
     // The name goes out as a zero-filled 0x40-byte block.
     struct Block {
@@ -439,48 +612,42 @@ bool cTSBehaviorTree::Write(void *stream)
         ~Block() { ::operator delete(p); }
     } block{static_cast<uint8_t *>(::operator new(kNameBytes))};
     std::memset(block.p, 0, kNameBytes);
-    // ORIGINAL-BUG: the copy uses the name's full length, not min(length, 0x40): a name longer than 0x40 bytes
-    // writes past the end of the 0x40-byte block (heap overflow). Names come from 0x40-byte fields, so only
-    // a name set later through SetName can trigger it.
-    std::memcpy(block.p, mName.mString.c_str(), mName.mString.size());
-    VirtualCall<StreamBlockFn, kStreamBlockSlot>(stream, block.p, kNameBytes);
-    VirtualCall<StreamPutFn, kStreamWordSlot>(stream, 0xffff8009u);
-    VirtualCall<StreamPutFn, kStreamWordSlot>(stream, mNodeCount);
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, mType);
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, mArgCount);
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, mLocalCount);
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, mFlags);
-    VirtualCall<StreamPutFn, kStreamDwordSlot>(stream, mTreeVersion);
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, mCacheFlags);
+    // UB-guard narrowing (0x46ef80): original memcpy'd full mName length into the 0x40-byte heap block,
+    // overflowing on names > 0x40 bytes set via SetName; clamp copy to kNameBytes.
+    const size_t copyLen = std::min<size_t>(mName.mString.size(), kNameBytes);
+    std::memcpy(block.p, mName.mString.c_str(), copyLen);
+    stream->SetVoid(block.p, kNameBytes);
+    stream->SetSint16(static_cast<int16_t>(0x8009));
+    stream->SetSint16(static_cast<int16_t>(mNodeCount));
+    stream->SetUint8(mType);
+    stream->SetUint8(mArgCount);
+    stream->SetUint8(mLocalCount);
+    stream->SetUint8(mFlags);
+    stream->SetSint32(static_cast<int32_t>(mTreeVersion));
+    stream->SetUint8(mCacheFlags);
     if (mNodes.Size() != 0) {
         uint32_t i = 0;
         do {
-            if (!StreamOk(stream)) break;
-            void *node = mNodes.mFirst[i];
-            VirtualCall<NodeWriteFn, kNodeWriteSlot>(node, stream);
+            if (stream->GetError() != 0) break;
+            cITSBehaviorNode *node = static_cast<cITSBehaviorNode *>(mNodes.mFirst[i]);
+            node->Write(stream);
             ++i;
         } while (i < mNodes.Size());
     }
-    return StreamOk(stream);
+    return stream->GetError() == 0;
 }
 
-bool cTSBehaviorTree::Read(void *stream)
+bool cTSBehaviorTree::Read(ifaces::cIGZIStream *stream)
 {
     mNodes.Clear();
-    // The name field: 0x40 bytes. The original runs strlen over its stack buffer; if the field has no NUL, the
-    // scan continues into four uninitialised bytes before the (zeroed) temporary string, so this assumes a NUL
-    // (a name field always has one).
-    struct {
-        char text[kNameBytes];
-        char after[4];
-    } name;
-    std::memset(name.after, 0, sizeof(name.after));
-    VirtualCall<StreamBlockFn, kStreamBlockSlot>(stream, name.text, kNameBytes);
-    {
-        std::string tmp(name.text, std::strlen(name.text));
-        mName.mString.assign(tmp.data(), tmp.size());
-    }
-    VirtualCall<StreamPtrFn, kStreamWordSlot>(stream, &mVersion);
+    // UB-guard narrowing (0x46d530): original ran unbounded strlen over an uninitialized 0x40-byte stack buffer
+    // (reading past the array when no NUL is present, or reading indeterminate bytes if GetVoid writes nothing);
+    // zero-initialize and scan bounded to kNameBytes instead.
+    char text[kNameBytes] = {};
+    stream->GetVoid(text, kNameBytes);
+    const char *end = std::find(text, text + kNameBytes, '\0');
+    mName.mString.assign(text, static_cast<size_t>(end - text));
+    stream->GetSint16(&mVersion);
     if (mVersion > 0) {
         // The old format has no signature: the first word is the node count.
         mNodeCount = static_cast<uint16_t>(mVersion);
@@ -491,14 +658,14 @@ bool cTSBehaviorTree::Read(void *stream)
         mCacheFlags = 0;
         mTreeVersion = 0;
     } else {
-        VirtualCall<StreamPtrFn, kStreamWordSlot>(stream, &mNodeCount);
-        VirtualCall<StreamPtrFn, kStreamByteSlot>(stream, &mType);
-        VirtualCall<StreamPtrFn, kStreamByteSlot>(stream, &mArgCount);
-        VirtualCall<StreamPtrFn, kStreamByteSlot>(stream, &mLocalCount);
-        VirtualCall<StreamPtrFn, kStreamByteSlot>(stream, &mFlags);
-        VirtualCall<StreamPtrFn, kStreamDwordSlot>(stream, &mTreeVersion);
+        stream->GetSint16(reinterpret_cast<int16_t *>(&mNodeCount));
+        stream->GetUint8(&mType);
+        stream->GetUint8(&mArgCount);
+        stream->GetUint8(&mLocalCount);
+        stream->GetUint8(&mFlags);
+        stream->GetSint32(reinterpret_cast<int32_t *>(&mTreeVersion));
         if (mVersion >= static_cast<int16_t>(0x8009))
-            VirtualCall<StreamPtrFn, kStreamByteSlot>(stream, &mCacheFlags);
+            stream->GetUint8(&mCacheFlags);
         else
             mCacheFlags = 0;
         if (mVersion < static_cast<int16_t>(0x8008)) mFlags = 0;
@@ -507,17 +674,117 @@ bool cTSBehaviorTree::Read(void *stream)
     if (0 < static_cast<int16_t>(mNodeCount)) {
         int32_t i = 0;
         do {
-            if (!StreamOk(stream)) break;
-            cTSBehaviorNode *node = NewNode();
+            if (stream->GetError() != 0) break;
+            cTSBehaviorNode *node = new cTSBehaviorNode();
             ++node->mRefCount; // 0x469a20, the slot-1 AddRef called directly
-            void *n = node;
-            Held local(nullptr);
-            local.p = n; // owns the reference just taken; Released at scope exit
-            PushNode(mNodes, n);
-            void *element = mNodes.mFirst[i];
-            VirtualCall<NodeReadFn, kNodeReadSlot>(element, stream, static_cast<int32_t>(mVersion));
+            Held local(node, Held::kAdopt); // owns the reference just taken; Released at scope exit
+            PushNode(mNodes, node);
+            cITSBehaviorNode *element = static_cast<cITSBehaviorNode *>(mNodes.mFirst[i]);
+            element->Read(stream, static_cast<int32_t>(mVersion));
             ++i;
         } while (i < static_cast<int16_t>(mNodeCount));
     }
-    return StreamOk(stream);
+    return stream->GetError() == 0;
+}
+
+// ----- RVA hook adapters ---------------------------------------------------------------------------
+
+using TA = cTSBehaviorTreeAdapters;
+
+[[msvc::forceinline_calls]] uint32_t __fastcall TA::GetGZCLSID(Self *self, void *)
+{
+    return self->Self::GetGZCLSID();
+}
+
+[[msvc::forceinline_calls]] bool __fastcall TA::QueryInterface(Self *self, void *, uint32_t iid, void **out)
+{
+    return self->Self::QueryInterface(iid, out);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall TA::GetArgCount(Self *self, void *)
+{
+    return self->Self::GetArgCount();
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall TA::GetLocalCount(Self *self, void *)
+{
+    return self->Self::GetLocalCount();
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::SetLocalCount(Self *self, void *, uint32_t v)
+{
+    self->Self::SetLocalCount(v);
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::SetFlags(Self *self, void *, uint32_t v)
+{
+    self->Self::SetFlags(v);
+}
+
+[[msvc::forceinline_calls]] uint16_t __fastcall TA::GetNodeCount(Self *self, void *)
+{
+    return self->Self::GetNodeCount();
+}
+
+[[msvc::forceinline_calls]] cITSBehaviorNode *__fastcall TA::GetNode(Self *self, void *, uint32_t index)
+{
+    return self->Self::GetNode(index);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall TA::AddNode(Self *self, void *, uint32_t opcode, uint32_t trueTarget,
+                                                        uint32_t falseTarget, const XPrimParam *param)
+{
+    return self->Self::AddNode(opcode, trueTarget, falseTarget, param);
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::ClearNodes(Self *self, void *)
+{
+    self->Self::ClearNodes();
+}
+
+[[msvc::forceinline_calls]] bool __fastcall TA::IsJumpTarget(Self *self, void *, int32_t index)
+{
+    return self->Self::IsJumpTarget(index);
+}
+
+[[msvc::forceinline_calls]] uint8_t __fastcall TA::CheckNode(Self *self, void *, int16_t index)
+{
+    return self->Self::CheckNode(index);
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::ExportTo(Self *self, void *, cITSBehaviorTree *dest)
+{
+    self->Self::ExportTo(dest);
+}
+
+[[msvc::forceinline_calls]] cIGZString *__fastcall TA::SetName(Self *self, void *, const cIGZString *name)
+{
+    return self->Self::SetName(name);
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::AnalyseFlags(Self *self, void *, ifaces::cTSBehavior *provider)
+{
+    self->Self::AnalyseFlags(provider);
+}
+
+[[msvc::forceinline_calls]] void __fastcall TA::VisitGraph(Self *self, void *, cITSBehaviorTreeVisitor *visitor)
+{
+    self->Self::VisitGraph(visitor);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall TA::Write(Self *self, void *, ifaces::cIGZOStream *stream)
+{
+    return self->Self::Write(stream);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall TA::Read(Self *self, void *, ifaces::cIGZIStream *stream)
+{
+    return self->Self::Read(stream);
+}
+
+[[msvc::forceinline_calls]] cTSBehaviorTree *__fastcall TA::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->Self::~cTSBehaviorTree();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
 }

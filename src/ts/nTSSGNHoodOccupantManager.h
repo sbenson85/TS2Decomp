@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <vector>
 
 // nTSSG::cNHoodOccupantManager: the neighbourhood view's scene side of the decorations (flora, roads, props): it builds the
@@ -22,18 +23,32 @@
 // Every slot is ours (lanes GO, GR), and so are the scene-building helpers (lane GW) and PrepareBuildAll 0x2a81f0 and the
 // node builders 0x2a5ef0, 0x2a63a0, 0x2a69b0, 0x2a7130, 0x2a7be0 (lane HB).
 
+namespace nGZSceneGraph {
+class cIRenderableNode;
+class cICompositionTreeNode;
+}
+
 namespace nTSSG {
 
 // A counted pointer member: null at first, Release (slot 2) when it goes, without clearing (the original's inline
 // `test ecx, ecx; je; call [eax + 8]`, and the RZAutoRef arrays' 0x14c5b0 / 0x145d50).
-struct SGRef {
+struct SGCountedRef {
     cIGZUnknown *mObject = nullptr;
-    SGRef() = default;
-    SGRef(const SGRef &) = delete;
-    SGRef &operator=(const SGRef &) = delete;
-    ~SGRef()
+    SGCountedRef() = default;
+    SGCountedRef(const SGCountedRef &) = delete;
+    SGCountedRef &operator=(const SGCountedRef &) = delete;
+    ~SGCountedRef()
     {
         if (mObject) mObject->Release();
+    }
+    // QueryInterface of `source` into this reference: the slot's out word is this one (it may be written even when the
+    // answer is no). Precondition: `source` is not null (the original's call is unguarded; callers check or know it).
+    bool Resolve(cIGZUnknown *source, uint32_t iid)
+    {
+        void *out = mObject;
+        const bool found = source->QueryInterface(iid, &out);
+        mObject = static_cast<cIGZUnknown *>(out);
+        return found;
     }
     // Null first, then the old object released (the original's `mov [x], 0; call [eax + 8]`).
     void Reset()
@@ -44,7 +59,7 @@ struct SGRef {
         }
     }
 };
-static_assert(sizeof(SGRef) == 4);
+static_assert(sizeof(SGCountedRef) == 4);
 
 // A cRZString member (hook-shaped: Construct / Destruct by hand), built and destroyed in member order.
 struct SGString {
@@ -52,7 +67,7 @@ struct SGString {
         cRZString mString;
     };
     SGString() { mString.Construct(); }
-    SGString(const SGString &) = delete;
+    SGString(const SGString &other) { mString.Construct(other.mString, 0, 0xFFFFFFFFu); }
     SGString &operator=(const SGString &) = delete;
     ~SGString() { mString.Destruct(); }
 };
@@ -61,9 +76,23 @@ static_assert(sizeof(SGString) == 0x20);
 // An element of the node list at +0x88 (the props that fade, filled by game code): a counted scene node and a byte saying the
 // node is faded (its shape-colour flag set). 0x2a4e40 (its vector's tidy) and DetachScene release the node of each.
 struct SGNodeEntry {
-    SGRef mNode;
-    uint8_t mFaded;
-    uint8_t mPad[3];
+    SGCountedRef mNode;
+    uint8_t mFaded = 0;
+
+    SGNodeEntry() = default;
+    // Holds `node`, counting it.
+    explicit SGNodeEntry(cIGZUnknown *node)
+    {
+        mNode.mObject = node;
+        if (node) node->AddRef();
+    }
+    // A copy holds the node too (the vector's growth copies its entries, then destroys the old ones).
+    SGNodeEntry(const SGNodeEntry &other) : mFaded(other.mFaded)
+    {
+        mNode.mObject = other.mNode.mObject;
+        if (mNode.mObject) mNode.mObject->AddRef();
+    }
+    SGNodeEntry &operator=(const SGNodeEntry &) = delete;
 };
 static_assert(sizeof(SGNodeEntry) == 8);
 
@@ -72,6 +101,10 @@ static_assert(sizeof(SGNodeEntry) == 8);
 struct SGTextPair {
     SGString mFirst;  // +0
     SGString mSecond; // +0x20
+
+    SGTextPair() = default;
+    SGTextPair(const SGTextPair &other); // 0x2a4cb0
+    SGTextPair &operator=(const SGTextPair &) = delete;
 };
 static_assert(sizeof(SGTextPair) == 0x40);
 
@@ -120,14 +153,13 @@ public:
     static constexpr uint32_t kMessageVTable = 0xdb3420;
     static constexpr uint32_t kSceneIid = 0xebd4927b;         // QI -> +8
     static constexpr uint32_t kMessageTargetIid = 0x452294aa; // QI -> +0xc
-    // Services through the framework's slot 5 (GetServiceObject, game global 0x10c9378): the property set and the property
+    // Services through the framework's slot 5 (RZFramework, game global 0x10c9378): the property set and the property
     // notifier (one class id, two interfaces).
     static constexpr uint32_t kPropertyClass = 0x0ac1887e;
     static constexpr uint32_t kPropertySetIid = 0x4bb0d269;
     static constexpr uint32_t kPropertyNotifierIid = 0x6bb22f38;
     static constexpr uint32_t kFadeDistanceWatchId = 0x6fbda451;
-    // The scene-graph system, cached in game global 0x10cc458 (shared with other code).
-    static constexpr uint32_t kSgSystemCache = 0x10cc458;
+    // The scene-graph system service ids (the cache cell 0x10cc458 is nTSSG::GetCachedStateService's).
     static constexpr uint32_t kSgSystemIdA = 0x9a353ce8;
     static constexpr uint32_t kSgSystemIdB = 0xfa353cdb;
     static constexpr uint32_t kOptionBit = 7; // game option bit read by Initialize (0xb39370 is 1 << n)
@@ -173,8 +205,11 @@ public:
     __declspec(noinline) void AddOccupant(cIGZUnknown *occupant);
     // 0x2a8e70 (ret 4, EH): an occupant's node taken out of its layer; the flora layer marked dirty.
     __declspec(noinline) void RemoveOccupant(cIGZUnknown *occupant);
+    // 0x2a53f0 (ret 8, EH): an occupant's node attached: the occupant taken down first, its "nhoodOcc" extension (made
+    // when the node has none) told the occupant, the node added under the layer node of the occupant's type.
+    __declspec(noinline) void AttachOccupantNode(cIGZUnknown *occupant, cIGZUnknown *node);
     // 0x2a9100 (ret 4, EH): a queued occupant's props handed to its layer's target in the merged flora node.
-    __declspec(noinline) void HandOnPending(void *occupant);
+    __declspec(noinline) void HandOnPending(cIGZUnknown *occupant);
     // 0x2a5a40 (EH): the merged flora node (+0x94) and the per-layer merge nodes (+0x98) and builders (+0xa8) built.
     __declspec(noinline) void BuildFloraNode();
     // 0x2a5d70 (EH): when building everything, layers 1 and 2 rebuilt from app slot 12's lists and merged.
@@ -182,13 +217,16 @@ public:
     // 0x2a5860: layers 1 and 2 emptied of their children.
     __declspec(noinline) void ClearLayers1And2();
     // 0x2a5560 (cdecl, recursive): on a node and its descendants (where slot 48(4) says so) `clear` cleared, `set` set.
-    static __declspec(noinline) void __cdecl ChangeNodeFlags(void *node, uint32_t set, uint32_t clear);
+    static __declspec(noinline) void __cdecl ChangeNodeFlags(nGZSceneGraph::cIRenderableNode *node, uint32_t set, uint32_t clear);
     // 0x2a55e0 (cdecl, recursive, EH; also called by 0x2b0d30): the colour event to a node and its descendants.
-    static __declspec(noinline) void __cdecl SetNodeColor(void *node, uint32_t arg, const float *rgba);
+    static __declspec(noinline) void __cdecl SetNodeColor(nGZSceneGraph::cIRenderableNode *node, uint32_t arg, const float *rgba);
     // 0x2a7f20 (cdecl): an occupant's layer (0-3) from its position, -1 for none.
-    static __declspec(noinline) int32_t __cdecl LayerOf(void *occupant);
+    static __declspec(noinline) int32_t __cdecl LayerOf(cIGZUnknown *occupant);
     // 0x2a8570 (cdecl): a footprint touching the rectangle (`whole`: lying wholly inside it).
-    static __declspec(noinline) bool __cdecl FootprintIn(void *footprint, const int32_t *rect, uint8_t whole);
+    static __declspec(noinline) bool __cdecl FootprintIn(cIGZUnknown *footprint, const int32_t *rect, uint8_t whole);
+    // 0x2a9000 (ret 4): a flora occupant's footprint (its bounds scaled to 0.7 about their centre, in tiles) told to the
+    // lighting manager with the occupant's height when either side is over 9 wide.
+    __declspec(noinline) void AddLightingSample(cIGZUnknown *occupant);
     // 0x2a5ef0 (ret 4, EH): a flora occupant's node built (its model's shape placed, turned, attached; queued to fade for one
     // lot); its layer marked dirty.
     __declspec(noinline) void AddFloraOccupant(cIGZUnknown *occupant);
@@ -213,53 +251,53 @@ public:
     void HighlightOccupant(cIGZUnknown *occupant, uint32_t argb);
     // 0x2a8e30 (ret 4; does not use this): the occupant's node's shape-colour flag cleared.
     void ClearOccupantHighlight(cIGZUnknown *occupant);
-    // 0x2a9260: with +0x78, its slot 34 for each text pair (second, first as C strings).
+    // 0x2a9260: with the fx-cube part, its text setter for each text pair (second, first as C strings).
     void ApplyTexts();
-    // 0x2a8020: with +0x78, its slot 35 with the pointer in game data 0xffac34.
-    void ApplyRef78Setting();
+    // 0x2a8020: with the fx-cube part, its setting setter with the game's fx-cube setting value.
+    void ApplyFxCubeSetting();
 
     // +0x00 cRZUnknown (vtable, mRefCount at +4); +0x08 and +0x0c the two interface vtables.
     uint32_t mFadeDistanceSq;         // +0x10 2500 (50 squared); DoMessage: the fade distance property squared
     int32_t mViewRect[4];             // +0x14 x0, y0, x1, y1: the lot's rect grown by 3 (BuildScene); not initialised
     uint8_t mInitialized;             // +0x24 Initialize / Shutdown
-    uint8_t mPad25[3];
-    SGRef mAppSlot12;                 // +0x28 app slot 12 (BuildScene); DetachScene calls its slot 21 and drops it
-    SGRef mAppSlot11;                 // +0x2c app slot 11 (BuildScene)
-    SGRef mSgSystem;                  // +0x30 the scene-graph system (BuildScene); Shutdown drops it
-    std::set<uint32_t> mMessageIds;   // +0x34 the ten ids listened to
+    SGCountedRef mGridOccupants;          // +0x28 the game's grid occupant manager (cITSNHoodOccupantManager; BuildScene); DetachScene resets its grid and drops it
+    SGCountedRef mNHoodTerrain;            // +0x2c the neighbourhood terrain (BuildScene)
+    SGCountedRef mSgSystem;                  // +0x30 the scene-graph system (BuildScene); Shutdown drops it
+    MessageIdSet mMessageIds;   // +0x34 the ten ids listened to
     SGString mNeighborhoodName;       // +0x3c app slot 6's slot 65 text (BuildScene)
     uint8_t mLayerVisible[4];         // +0x5c all 1
     uint8_t mDirty;                   // +0x60 slots 7 / 8; BuildScene sets it (scene built), DoMessage's occupant messages need it
-    uint8_t mPad61[3];
-    SGRef mLayerNodes[4];             // +0x64
-    SGRef mRoot;                      // +0x74 the group node under the scene
-    SGRef mRef78;                     // +0x78 Shutdown drops it
+    SGCountedRef mLayerNodes[4];             // +0x64
+    SGCountedRef mRoot;                      // +0x74 the group node under the scene
+    SGCountedRef mFxCubePart;               // +0x78 the first part of the "neighborhood_fxCube" shape (Occupants.cpp); Shutdown drops it
     std::vector<SGTextPair> mTexts;   // +0x7c
     std::vector<SGNodeEntry> mNodes;  // +0x88
-    SGRef mFloraNode;                 // +0x94 the merged flora node
-    SGRef mMergeNodes[4];             // +0x98 per layer, the flora merge (SetMergeFlora resets them, slot 5)
-    SGRef mLayerBuilders[4];          // +0xa8 per layer (slot 34 rebuilds once the layer's merge is redone)
+    SGCountedRef mFloraNode;                 // +0x94 the merged flora node
+    SGCountedRef mMergeNodes[4];             // +0x98 per layer, the flora merge (SetMergeFlora resets them, slot 5)
+    SGCountedRef mLayerBuilders[4];          // +0xa8 per layer (slot 34 rebuilds once the layer's merge is redone)
     uint8_t mLayerDirty[4];           // +0xb8 per layer: its merge needs redoing; not initialised
     RefPtrVector mPending;            // +0xbc counted pointers (destroyed first)
     uint8_t mMergeFlora;              // +0xc8 1, 0 with "dontMergeNHFlora"
     uint8_t mBuildAll;                // +0xc9 1; BuildScene's argument
-    uint8_t mPadCA[2];
     uint32_t mLotByte;                // +0xcc 0; BuildScene: the lot's slot 23 byte (0 when building everything)
     uint8_t mFloraPending;            // +0xd0 0
     uint8_t mOptionBit7;              // +0xd1 0; Initialize
-    uint8_t mPadD2[2];
 };
 
 static_assert(sizeof(cNHoodOccupantManager) == 0xd4, "new 0xd4 in 0x2a7b70, delete 0xd4 in 0x2a5310");
 static_assert(offsetof(cNHoodOccupantManager, mFadeDistanceSq) == 0x10);
+static_assert(offsetof(cNHoodOccupantManager, mViewRect) == 0x14);
 static_assert(offsetof(cNHoodOccupantManager, mInitialized) == 0x24);
-static_assert(offsetof(cNHoodOccupantManager, mAppSlot12) == 0x28);
+static_assert(offsetof(cNHoodOccupantManager, mGridOccupants) == 0x28);
+static_assert(offsetof(cNHoodOccupantManager, mNHoodTerrain) == 0x2c);
+static_assert(offsetof(cNHoodOccupantManager, mSgSystem) == 0x30);
 static_assert(offsetof(cNHoodOccupantManager, mMessageIds) == 0x34);
 static_assert(offsetof(cNHoodOccupantManager, mNeighborhoodName) == 0x3c);
 static_assert(offsetof(cNHoodOccupantManager, mLayerVisible) == 0x5c);
 static_assert(offsetof(cNHoodOccupantManager, mDirty) == 0x60);
 static_assert(offsetof(cNHoodOccupantManager, mLayerNodes) == 0x64);
 static_assert(offsetof(cNHoodOccupantManager, mRoot) == 0x74);
+static_assert(offsetof(cNHoodOccupantManager, mFxCubePart) == 0x78);
 static_assert(offsetof(cNHoodOccupantManager, mTexts) == 0x7c);
 static_assert(offsetof(cNHoodOccupantManager, mNodes) == 0x88);
 static_assert(offsetof(cNHoodOccupantManager, mFloraNode) == 0x94);
@@ -297,6 +335,14 @@ struct cNHoodOccupantManagerAdapters {
     static void __fastcall SetMergeFlora(cINHoodOccupantManager *face, void *, uint32_t merge);
     static void __fastcall UpdateFade(cINHoodOccupantManager *face, void *, cIGZUnknown *view);
     static void __fastcall BuildScene(cINHoodOccupantManager *face, void *, uint32_t all);
+    static SGTextPair *__fastcall CopyConstructTextPair(SGTextPair *self, void *, const SGTextPair *other); // 0x2a4cb0
 };
+
+// 0x2a8640 (cdecl): transforms a world point into the active lot's frame using the cached scene-graph system's lot skirt.
+__declspec(noinline) void __cdecl WorldToLotPoint(float *point);
+
+// 0xb3c070 (cdecl, EH): the effects listed in a scene tree's "EffectsList" data list (found on the node or above it) started
+// on its effects extension, one per list entry that has a name.
+__declspec(noinline) void __cdecl StartSceneTreeEffects(nGZSceneGraph::cICompositionTreeNode *node);
 
 } // namespace nTSSG

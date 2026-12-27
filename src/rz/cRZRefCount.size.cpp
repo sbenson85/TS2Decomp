@@ -1,116 +1,130 @@
 #include "rz/cRZRefCount.h"
 
-#include "game/game.h"
-
 #include <windows.h>
 
 #include <new>
 
-namespace {
+// cRZUnknown, cRZRefCount and RZAtomicAdd (the game built them with /O1). The MT classes are in cRZUnknownMT.size.cpp, so
+// their calls to RZAtomicAdd stay calls.
 
-// Calls the object's deleting destructor at `slot` with the "delete" flag, like the originals.
-void DeleteThroughSlot(void *object, int slot)
-{
-    using DeletingDtor = void *(__thiscall *)(void *, uint32_t);
-    (*reinterpret_cast<DeletingDtor *const *>(object))[slot](object, 1);
-}
-
-template <typename T> T *DeletingDestructorOf(T *self, uint32_t flags)
-{
-    self->Destruct();
-    if (flags & 1) ::operator delete(self, sizeof(T));
-    return self;
-}
-
-} // namespace
+// Our vtables under C names (rz/cRZRefCount.h).
+#pragma comment(linker, "/alternatename:_ts2_cRZUnknown_vftable=??_7cRZUnknown@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_cRZRefCount_vftable=??_7cRZRefCount@@6B@")
 
 int32_t __cdecl RZAtomicAdd(volatile int32_t *value, int32_t delta)
 {
     return InterlockedExchangeAdd(reinterpret_cast<volatile LONG *>(value), delta) + delta;
 }
 
+// ---- cRZUnknown (vtable 0xda2fd0)
+
+// 0x1b945c: AddRef through the vtable (slot 1), as the original.
+bool cRZUnknown::QueryInterface(uint32_t riid, void **out)
+{
+    if (riid != 1) return false;
+    *out = static_cast<cIGZUnknown *>(this);
+    AddRef();
+    return true;
+}
+
+// 0x148fb0
+uint32_t cRZUnknown::AddRef()
+{
+    return ++mRefCount;
+}
+
+// 0x1b94e9: the deleting destructor through slot 3 (push 1; call [vtable + 0xc]).
 uint32_t cRZUnknown::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    DeleteThroughSlot(this, 3);
+    delete this;
     return 0;
 }
 
-void cRZUnknown::Destruct()
+// 0x1b9096: nothing but the vtable store (the compiler's).
+cRZUnknown::~cRZUnknown() = default;
+
+// 0x1b9538
+uint32_t cRZUnknown::RemoveRef()
 {
-    mVTable = GameAddress(kVTable);
+    if (mRefCount != 0) --mRefCount;
+    return mRefCount;
 }
 
-cRZUnknown *cRZUnknown::DeletingDestructor(uint32_t flags)
+// 0x147a30
+uint32_t cRZUnknown::RefCount()
 {
-    return DeletingDestructorOf(this, flags);
+    return mRefCount;
 }
 
+// ---- cRZRefCount (vtable 0xda2fa8)
+
+// 0x1b9088: nothing but the vtable store (the compiler's).
+cRZRefCount::~cRZRefCount() = default;
+
+// 0x1b94af: the deleting destructor through slot 0 (push 1; call [vtable]).
 uint32_t cRZRefCount::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    DeleteThroughSlot(this, 0);
+    delete this;
     return 0;
 }
 
-void cRZRefCount::Destruct()
+// 0x148fb0
+uint32_t cRZRefCount::AddRef()
 {
-    mVTable = &ts2_rva_da2fa8;
+    return ++mRefCount;
 }
 
-cRZRefCount *cRZRefCount::DeletingDestructor(uint32_t flags)
+// 0x1b9538
+uint32_t cRZRefCount::RemoveRef()
 {
-    return DeletingDestructorOf(this, flags);
+    if (mRefCount != 0) --mRefCount;
+    return mRefCount;
 }
 
-uint32_t cRZUnknownMT::AddRef()
+// 0x147a30
+uint32_t cRZRefCount::RefCount()
 {
-    return static_cast<uint32_t>(RZAtomicAdd(&mRefCount, 1));
+    return mRefCount;
 }
 
-uint32_t cRZUnknownMT::Release()
+// ---- adapters
+
+cRZUnknown *__fastcall cRZUnknownAdapters::Construct(void *memory)
 {
-    // The count is read without synchronisation to choose between decrementing and deleting.
-    if (static_cast<uint32_t>(mRefCount) > 1) return static_cast<uint32_t>(RZAtomicAdd(&mRefCount, -1));
-    if (this) DeleteThroughSlot(this, 3);
-    return 0;
+    return ::new (memory) cRZUnknown;
+}
+void __fastcall cRZUnknownAdapters::Destruct(cRZUnknown *self)
+{
+    [[msvc::forceinline_calls]] self->cRZUnknown::~cRZUnknown();
+}
+cRZUnknown *__fastcall cRZUnknownAdapters::DeletingDestructor(cRZUnknown *self, void *, uint32_t flags)
+{
+    [[msvc::forceinline_calls]] self->cRZUnknown::~cRZUnknown();
+    if (flags & 1) ::operator delete(self, sizeof(cRZUnknown));
+    return self;
+}
+uint32_t __fastcall cRZUnknownAdapters::Release(cRZUnknown *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZUnknown::Release();
 }
 
-uint32_t cRZUnknownMT::RemoveRef()
+cRZRefCount *__fastcall cRZRefCountAdapters::Construct(void *memory)
 {
-    if (static_cast<uint32_t>(mRefCount) > 0) RZAtomicAdd(&mRefCount, -1);
-    return static_cast<uint32_t>(mRefCount);
+    return ::new (memory) cRZRefCount;
 }
-
-void cRZUnknownMT::Destruct()
+void __fastcall cRZRefCountAdapters::Destruct(cRZRefCount *self)
 {
-    mVTable = GameAddress(kVTable);
+    [[msvc::forceinline_calls]] self->cRZRefCount::~cRZRefCount();
 }
-
-cRZUnknownMT *cRZUnknownMT::DeletingDestructor(uint32_t flags)
+cRZRefCount *__fastcall cRZRefCountAdapters::DeletingDestructor(cRZRefCount *self, void *, uint32_t flags)
 {
-    return DeletingDestructorOf(this, flags);
+    [[msvc::forceinline_calls]] self->cRZRefCount::~cRZRefCount();
+    if (flags & 1) ::operator delete(self, sizeof(cRZRefCount));
+    return self;
 }
-
-uint32_t cRZRefCountMT::AddRef()
+uint32_t __fastcall cRZRefCountAdapters::Release(cRZRefCount *self)
 {
-    return static_cast<uint32_t>(RZAtomicAdd(&mRefCount, 1));
-}
-
-uint32_t cRZRefCountMT::Release()
-{
-    int32_t count = RZAtomicAdd(&mRefCount, -1);
-    if (count != 0) return static_cast<uint32_t>(count);
-    if (this) DeleteThroughSlot(this, 0);
-    return 0;
-}
-
-void cRZRefCountMT::Destruct()
-{
-    mVTable = GameAddress(kVTable);
-}
-
-cRZRefCountMT *cRZRefCountMT::DeletingDestructor(uint32_t flags)
-{
-    return DeletingDestructorOf(this, flags);
+    [[msvc::forceinline_calls]] return self->cRZRefCount::Release();
 }

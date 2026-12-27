@@ -194,7 +194,7 @@ Vec3 *cTranslatedSphereBound::DoSupportPointIn(Vec3 *out, const AffineTransform3
     Vec3 local, support;
     static_cast<const ConvexFrame &>(here).TransposedVectorTo(&local, direction);
     mData.SupportAlong(&support, &local);
-    const_cast<AffineTransform3 &>(here).TransformPoint(&out->x, &support.x);
+    here.TransformPoint(&out->x, &support.x);
     return out;
 }
 Vec3 *cTranslatedSphereBound::DoSupportPointRigid(Vec3 *out, const RigidTransform3 *rigid, const Vec3 *direction)

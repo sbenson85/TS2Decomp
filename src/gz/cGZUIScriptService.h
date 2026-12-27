@@ -13,6 +13,7 @@
 // Standalone shape (docs/standalone-shape.md): the creator 0x85b2df (`new`, then a tail jump to the constructor) is the
 // only way to the constructor 0x85b39a, and the vtables are referenced only by that constructor and the destructor
 // 0x85b434, so with the creator hooked every object carries ours. Slot names are lane KS's (tentative, from the bodies).
+#include "gz/cGZPersistResourceManager.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/RZSystemServiceBase.h"
 
@@ -24,14 +25,9 @@
 
 class cIGZString;
 
-// The key a script is looked up by (16 bytes, copied by value; the second word is the instance the resource manager's
-// lookup may replace).
-struct cGZUIScriptKey {
-    uint32_t mType;
-    uint32_t mInstance;
-    uint32_t mGroup;
-    uint32_t mExtra;
-};
+// The key a script is looked up by: a standard cGZPersistResourceKey (type, group, instance, resource).
+// GetScriptObject (0x85b581) tries replacing `group` (+0x04) with the resolution-formatted group id when present.
+using cGZUIScriptKey = cGZPersistResourceKey;
 
 // One argument of a compiling target's slot 3 with kind 3: its kind (4 the source object, 5 the value) and the object.
 using cGZUIScriptArgs = std::vector<std::pair<int32_t, cIGZUnknown *>>;
@@ -41,11 +37,11 @@ class cIGZUIScriptService : public cIGZUnknown {
 public:
     static constexpr uint32_t kIID = 0xfa3562fa;
     // slot 3 (ret 0x14): slot 4's object asked for `iid` (and released).
-    virtual bool QueryScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg, uint32_t iid,
+    virtual bool QueryScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg, uint32_t iid,
                                    void **out) = 0;
-    // slot 4 (ret 0xc): the script for `key` (its instance as the resource manager knows it) compiled; the object its slot
+    // slot 4 (ret 0xc): the script for `key` (its group as the resource manager knows it) compiled; the object its slot
     // 5 hands out for `objectArg`, asked for interface 0x9a4527cb: that one's slot 3, counted. Null when anything fails.
-    virtual cIGZUnknown *GetScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg) = 0;
+    virtual cIGZUnknown *GetScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg) = 0;
     // slots 5-7 (ret 4): the script node's slot 6 / 7 / 8 for `arg` (the node made ready, the +8 face its target first);
     // the result object the run left (handed over, no longer held).
     virtual cIGZUnknown *RunNode6(void *arg) = 0;
@@ -62,8 +58,8 @@ public:
 class cIGZUILegacyScriptService : public cIGZUnknown {
 public:
     static constexpr uint32_t kIID = 0x7a4a48ed;
-    // slot 3 (ret 4): a new script object (class 0xfa450242) given `arg` and pushed on the pending stack.
-    virtual bool PushNewScript(uint32_t arg) = 0;
+    // slot 3 (ret 4): a new script object (class 0xfa450242) given `window` and pushed on the pending stack.
+    virtual bool PushNewScript(cIGZUnknown *window) = 0;
     // slot 4 (ret 4): the object handed to every compiler (counted).
     virtual bool SetCompilerArgument(cIGZUnknown *object) = 0;
 };
@@ -124,9 +120,9 @@ public:
     uint32_t Release() override;                             // 0x85b8c7
 
     // cIGZUIScriptService
-    bool QueryScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg, uint32_t iid,
+    bool QueryScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg, uint32_t iid,
                            void **out) override;                                                     // 0x85b6ab
-    cIGZUnknown *GetScriptObject(const cGZUIScriptKey *key, uint32_t loadArg, uint32_t objectArg) override; // 0x85b581
+    cIGZUnknown *GetScriptObject(const cGZUIScriptKey *key, cIGZUnknown *loadArg, uint32_t objectArg) override; // 0x85b581
     cIGZUnknown *RunNode6(void *arg) override;    // 0x85b776
     cIGZUnknown *RunNode7(void *arg) override;    // 0x85b704
     cIGZUnknown *CompileNode(void *arg) override; // 0x85b73d
@@ -135,7 +131,7 @@ public:
     void SetContext(cIGZUnknown *context) override; // 0x85bbaf
 
     // cIGZUILegacyScriptService
-    bool PushNewScript(uint32_t arg) override;              // 0x85bb0c
+    bool PushNewScript(cIGZUnknown *window) override;       // 0x85bb0c
     bool SetCompilerArgument(cIGZUnknown *object) override; // 0x85bb82
 
     // cIGZScriptTarget

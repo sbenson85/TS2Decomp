@@ -13,10 +13,11 @@
 // an original-built object, or through our vtable on ours.
 #define NOMINMAX
 #include "difftest.h"
+#include "shape.h"
 #include "game/game.h"
 #include "gz/FrameworkStartup.h"
 #include "gz/FrameworkShape.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZCmdLine.h"
 
 #include <windows.h>
@@ -552,7 +553,7 @@ enum class Bands { Stub, Real, Adapters };
 
 void WireFw(Fw *fw, Bands bands)
 {
-    std::memcpy(gFwVt, fw->mVTable, sizeof(void *) * 49);
+    std::memcpy(gFwVt, fw->mVptr, sizeof(void *) * 49);
     gFwVt[3] = reinterpret_cast<void *>(&FwAddService);
     gFwVt[18] = reinterpret_cast<void *>(&FwToggle);
     gFwVt[23] = reinterpret_cast<void *>(&FwGetCom);
@@ -569,11 +570,11 @@ void WireFw(Fw *fw, Bands bands)
         gFwVt[42] = reinterpret_cast<void *>(&gz::cCTGFrameworkAdapters::InitAppBandServices);
         gFwVt[43] = reinterpret_cast<void *>(&gz::cCTGFrameworkAdapters::InitLowPriorityServices);
     }
-    fw->mVTable = gFwVt;
+    fw->mVptr = gFwVt;
     for (auto &s : gLockVt) s = reinterpret_cast<void *>(&Trap);
     gLockVt[1] = reinterpret_cast<void *>(&LockRec);
     gLockVt[2] = reinterpret_cast<void *>(&UnlockRec);
-    fw->mLock.mVTable = gLockVt;
+    shape::VTableAt(&fw->mLock, 0) = gLockVt;
 }
 
 } // namespace
@@ -797,7 +798,7 @@ DIFF_TEST(FrameworkStartup_StopwatchElapsedFloat, kElapsedFloat)
         orig(&a, reinterpret_cast<float *>(&fa));
         int callsA = gQpcCalls;
         gQpcCalls = 0;
-        stopwatch_more::ElapsedAsFloat(&b, nullptr, reinterpret_cast<float *>(&fb));
+        b.ElapsedAsFloat(reinterpret_cast<float *>(&fb));
         ++ctx.cases;
         if (fa != fb || callsA != gQpcCalls || callsA != (s.started ? 1 : 0) || std::memcmp(&a, &b, sizeof(a)) != 0)
             ctx.Fail("mode %d start %llx acc %llx now %llx overhead %llx: %08x/%08x, counter reads %d/%d", s.mode, s.start, s.accumulated, s.now, s.overhead, fa, fb, callsA, gQpcCalls);
@@ -814,7 +815,7 @@ DIFF_TEST(FrameworkStartup_StopwatchElapsedFloat, kElapsedFloat)
         a.mAccumulated = b.mAccumulated = 0;
         float fa = 0, fb = 0;
         orig(&a, &fa);
-        stopwatch_more::ElapsedAsFloat(&b, nullptr, &fb);
+        b.ElapsedAsFloat(&fb);
         ++ctx.cases;
         if (fa < 1000000.0f || fb < fa || fb - fa > 2.0e9f) ctx.Fail("mode 0: %f then %f", fa, fb);
     }
@@ -834,7 +835,7 @@ DIFF_TEST(FrameworkStartup_StopwatchElapsed64, kElapsed64)
         orig(&a, &ra);
         int callsA = gQpcCalls;
         gQpcCalls = 0;
-        stopwatch_more::ElapsedAs64(&b, nullptr, &rb);
+        b.ElapsedAs64(&rb);
         ++ctx.cases;
         if (ra != rb || callsA != gQpcCalls || callsA != (s.started ? 1 : 0) || std::memcmp(&a, &b, sizeof(a)) != 0)
             ctx.Fail("mode %d start %llx acc %llx now %llx overhead %llx: %llx/%llx, counter reads %d/%d", s.mode, s.start, s.accumulated, s.now, s.overhead, ra, rb, callsA, gQpcCalls);
@@ -850,7 +851,7 @@ DIFF_TEST(FrameworkStartup_StopwatchElapsed64, kElapsed64)
         a.mAccumulated = b.mAccumulated = 0;
         uint64_t ra = 0, rb = 0;
         orig(&a, &ra);
-        stopwatch_more::ElapsedAs64(&b, nullptr, &rb);
+        b.ElapsedAs64(&rb);
         ++ctx.cases;
         if (ra < 1000000 || rb < ra || rb - ra > 2000000000ull) ctx.Fail("mode 0: %llu then %llu", ra, rb);
     }
@@ -870,7 +871,7 @@ DIFF_TEST(FrameworkStartup_StopwatchStop, kStop)
         orig(&a);
         int callsA = gQpcCalls;
         gQpcCalls = 0;
-        stopwatch_more::Stop(&b, nullptr);
+        b.Stop();
         ++ctx.cases;
         if (callsA != gQpcCalls || callsA != (s.started ? 1 : 0) || std::memcmp(&a, &b, sizeof(a)) != 0)
             ctx.Fail("mode %d start %llx acc %llx now %llx overhead %llx: result %llx/%llx start %llx/%llx, counter reads %d/%d", s.mode, s.start, s.accumulated, s.now, s.overhead, a.mAccumulated, b.mAccumulated, a.mStart, b.mStart, callsA, gQpcCalls);

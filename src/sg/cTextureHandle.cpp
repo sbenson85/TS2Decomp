@@ -3,10 +3,12 @@
 
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 #include "rz/StringKeyParser.h"
+#include "ts/cTSPersistSystem.h" // nRZSceneGraph::cGroupNameTranslationProvider
 
 #include <cstring>
+#include "ifaces/cISceneGraphSystemPrivate.h"
 
 namespace nGZSceneGraph {
 
@@ -19,7 +21,6 @@ constexpr uint32_t kHashedGroupBits = 0x7f000000;   // or-ed into a group name's
 
 using ServiceQuery = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
 using SystemTextureManager = cITextureManager *(__thiscall *)(void *);
-using GroupOfName = uint32_t(__thiscall *)(void *, const char *);
 
 // Releases the system's reference on every way out after the query (the original's one unwind action covers slot 6).
 struct ReleaseOnExit {
@@ -45,10 +46,10 @@ cITextureManager *TextureManager()
     void **const cache = &ts2_rva_10f8f94;
     if (*cache == nullptr) {
         ScopedRef system{nullptr};
-        if (void *const service = GetServiceObject())
-            VirtualCall<ServiceQuery, 5>(service, kSceneGraphService, kSceneGraphIid, &system.mObject); // receiver: cIGZFrameWork (slot 5 is 0x1428e2, ret 0xc)
+        if (cIGZFrameWork *const service = RZFramework())
+            service->GetSystemService(kSceneGraphService, kSceneGraphIid, &system.mObject); // receiver: cIGZFrameWork (slot 5 is 0x1428e2, ret 0xc)
         ReleaseOnExit release{&system};
-        *cache = VirtualCall<SystemTextureManager, 6>(system.mObject); // receiver: nGZSceneGraph::cISceneGraphSystem (slot 6 is 0xa4d300, ret 0)
+        *cache = reinterpret_cast<cITextureManager *>(As<ifaces::cISceneGraphSystemPrivate>(system.mObject)->GetTextureManager()); // receiver: nGZSceneGraph::cISceneGraphSystem (slot 6 is 0xa4d300, ret 0)
     }
     return static_cast<cITextureManager *>(*cache);
 }
@@ -107,7 +108,7 @@ bool __cdecl ResolveResourceName(cIGZString *out, const char *text, uint32_t gro
     if (groupName) {
         StringKeyParser::EnsureServiceObject();
         if (void *const keys = ts2_rva_10f8f2c)
-            group = VirtualCall<GroupOfName, 0>(keys, groupName); // receiver: nRZSceneGraph::cGroupNameTranslationProvider
+            group = static_cast<nRZSceneGraph::cGroupNameTranslationProvider *>(keys)->GetGroupIdForPathChars(groupName);
         else
             group = StringKeyParser::Crc24(groupName, 1) | kHashedGroupBits;
     }

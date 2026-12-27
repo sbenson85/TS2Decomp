@@ -1,12 +1,19 @@
 #pragma once
+#include "game/owned.h"
+#include "gz/cIGZOStream.h"
+#include "gz/cRZAutoRefCount.h"
 #include "rz/RZAutoRef.h"
+#include "rz/RZFileStreams.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/RZRefCountedLayout.h"
 #include "rz/cGZAllocatorService.h" // cRZSystemService
 #include "rz/cRZCriticalSection.h"
+#include "rz/cRZRefCount.h"
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
 #include "rz/cRZThread.h"
 #include "rz/cRZThreadSignal.h"
+#include "rz/nGZLogInterfaces.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,11 +23,42 @@
 #include <unordered_set>
 #include <vector>
 
-// The log service's object layouts and constructors (nGZLog, RVAs 1.18.0.187). The classes use their own
-// names (cLog...); the original's are in each comment. Fields are named by offset where their role isn't known.
+// The log service's classes (nGZLog, RVAs 1.18.0.187), under the original's RTTI names. Fields whose role isn't
+// known are mUnidentified*, each with its evidence noted beside it.
 class cRZOFStream;
+class cIGZOStream;
+
+// The game's level and group names and two switches, owned statics (game/owned.h): the hooked game reads its own.
+TS2_OWNED_STATIC(const char *, 1085d64); // "ALL"
+TS2_OWNED_STATIC(const char *, 1085d6c); // "ERROR"
+TS2_OWNED_STATIC(const char *, 1085d74); // "WARNING"
+TS2_OWNED_STATIC(const char *, 1085d7c); // "ALWAYS"
+TS2_OWNED_STATIC(const char *, 1085d84); // "INFO"
+TS2_OWNED_STATIC(const char *, 1085d8c); // "DEBUG"
+TS2_OWNED_STATIC(const char *, 1085d94); // "NONE"
+TS2_OWNED_STATIC(const char *, 1085d98); // "NoGroup"
+TS2_OWNED_STATIC(const char *, 1085d9c); // "AnyGroup"
+TS2_OWNED_STATIC(const char *, 1085da0); // "NoPreset": the formatter's default preset name
+TS2_OWNED_STATIC(uint32_t, 1085da4);     // 1: how deep Write may nest per thread
+TS2_OWNED_STATIC(uint8_t, 11074ba);      // 0: nonzero turns Log off
+// The empty text LevelText gives for other levels is ts2_rva_d9b9d0 (rz/cRZString.h).
 
 namespace nGZLog {
+
+// The owned statics above by name.
+inline const char *LevelNameAll() { return ts2_rva_1085d64; }
+inline const char *LevelNameError() { return ts2_rva_1085d6c; }
+inline const char *LevelNameWarning() { return ts2_rva_1085d74; }
+inline const char *LevelNameAlways() { return ts2_rva_1085d7c; }
+inline const char *LevelNameInfo() { return ts2_rva_1085d84; }
+inline const char *LevelNameDebug() { return ts2_rva_1085d8c; }
+inline const char *LevelNameNone() { return ts2_rva_1085d94; }
+inline const char *NoGroupName() { return ts2_rva_1085d98; }
+inline const char *AnyGroupName() { return ts2_rva_1085d9c; }
+inline const char *NoPresetName() { return ts2_rva_1085da0; }
+inline uint32_t MaxWriteNesting() { return ts2_rva_1085da4; }
+inline bool LoggingDisabled() { return ts2_rva_11074ba != 0; }
+inline const char *EmptyText() { return ts2_rva_d9b9d0; }
 
 // A cRZString that can live in the standard containers the log classes use: the copy is the
 // game's cRZString(const cRZString &, 0, npos) (0x141eb3), the destructor 0x141193.
@@ -53,20 +91,31 @@ struct LogStringEq {
     bool operator()(const LogString &a, const LogString &b) const { return a.mString == b.mString; }
 };
 
-using NameSet = std::unordered_set<LogString, LogStringHash, LogStringEq>;             // 0x20 bytes, 32-byte elements
-using AliasMap = std::unordered_map<LogString, LogString, LogStringHash, LogStringEq>; // 0x20 bytes, 64-byte elements
-using LevelMap = std::unordered_map<LogString, uint32_t, LogStringHash, LogStringEq>;  // 0x20 bytes, 36-byte elements
+using NameSet = std::unordered_set<LogString, LogStringHash, LogStringEq>;            // 0x20 bytes, 32-byte elements
+using LevelMap = std::unordered_map<LogString, uint32_t, LogStringHash, LogStringEq>; // 0x20 bytes, 36-byte elements
+
+// The alias table (0x20 bytes, 64-byte elements): format names ("DebugFormat", "SingleLine", ...) to the format
+// texts they stand for. The service builds one; its formatters share it. Deleting: 0xc9ca0e (sized delete, 0x20).
+class AliasMap : public std::unordered_map<LogString, LogString, LogStringHash, LogStringEq> {
+public:
+    // 0xc9ce86 (ret 8): sets the alias for `key` to `value`, creating it first if there is none (a later call for the
+    // same key replaces the text). Does nothing for a null value. The library's std::string::assign(const char *) is
+    // what it calls (its match in db/library-matches.jsonl is also named append, which is wrong for this body).
+    void Add(const char *key, const char *value);
+    // 0xc9d452 (ret 8): empties `out`; when `name` has an alias, copies its text into `out` and answers 1, else 0.
+    uint8_t Lookup(const char *name, cRZString *out);
+    // 0xc9ead7 (ret 4): a "logPreset <name> <quoted text>" line on `stream` for every alias, in the table's order.
+    void WritePresets(cIGZOStream *stream);
+    // 0xc9d07a (ret 8; `this` not read): `out` = `text` in double quotes, line breaks and tabs written as \n and \t;
+    // returns `out`.
+    static cRZString *__stdcall QuoteText(const cRZString *text, cRZString *out); // __thiscall in the game; ecx unused
+};
 static_assert(sizeof(NameSet) == 0x20 && sizeof(AliasMap) == 0x20 && sizeof(LevelMap) == 0x20, "hash containers are 0x20 bytes");
 
-// An element of the service's lists of output back ends, filters and formatters: a counted
-// reference. Copying calls AddRef (slot 1) on a non-null object, destroying calls Release (slot 2).
-struct RefHolder {
-    void *mObject;
-    RefHolder(const RefHolder &other);
-    ~RefHolder() noexcept;
-    RefHolder &operator=(const RefHolder &other); // RZUnknownSlot::Assign (0x142080): AddRef the new, store, release the old
+// The hook row's entry point for the alias table's deleting destructor (the members are hooked directly).
+struct AliasMapAdapters {
+    static AliasMap *__fastcall DeletingDestructor(AliasMap *self, void *, uint32_t flags); // 0xc9ca0e
 };
-static_assert(sizeof(RefHolder) == 4, "RefHolder is one pointer");
 
 // 0x1b9cad (__cdecl): *out = GetCurrentThreadId() (through the game's import table).
 void __cdecl StoreCurrentThreadId(uint32_t *out);
@@ -76,7 +125,9 @@ void __cdecl StoreCurrentThreadId(uint32_t *out);
 // The time stamp the service takes at construction (0x58 bytes, constructor 0xc9c291).
 struct cLogTimestamp {
     static constexpr uint32_t kSize = 0x58;
-    cLogTimestamp *Construct();
+    // 0xc9c291: the stopwatch in mode 4, started, and its first reading (mElapsedLow); the low half of _time64();
+    // the date and clock texts on, local time.
+    cLogTimestamp();
 
     // Lane LY. 0xc9d137 (ret 4): the texts for a record's time (milliseconds on the stopwatch's scale), unless they
     // already are for that time. The wall-clock time is mTime plus the whole seconds since mElapsedLow (signed);
@@ -98,7 +149,9 @@ struct cLogTimestamp {
     uint8_t mFlag0;          // 0x00 set to 1: Update writes the date
     uint8_t mFlag1;          // 0x01 set to 1: Update writes the clock time and the elapsed time
     uint8_t mFlag2;          // 0x02 cleared: local time; set: UTC
-    uint8_t mUnk03;          // 0x03 not written
+    // Padding: nothing that uses the object (the constructor 0xc9c291, Update 0xc9d137, CopyFrom 0xc9e950,
+    // ElapsedMilliseconds 0xc9d4ef, the service's destructor 0xc9c843) reads or writes byte 3.
+    uint8_t mPadding03; // 0x03
     uint32_t mTime;          // 0x04 low 32 bits of _time64(), seconds
     uint32_t mElapsedLow;    // 0x08 the stopwatch's reading (low half) when the object was built
     uint32_t mElapsedHigh;   // 0x0c cleared; the time Update last formatted
@@ -114,734 +167,809 @@ static_assert(offsetof(cLogTimestamp, mTime) == 4 && offsetof(cLogTimestamp, mSt
 // count, and whether kernel32 exports GetProcessTimes.
 struct cLogProcessInfo {
     static constexpr uint32_t kSize = 0x30;
-    cLogProcessInfo *Construct();
+    // 0xc9c221: the process handle and processor count; the times cleared; then whether LoadLibraryA("kernel32.dll")
+    // and GetProcAddress(.., "GetProcessTimes") both succeed.
+    cLogProcessInfo();
     // Lane LZ. 0xc9cf24: with mHasProcessTimes, GetProcessTimes (the game's import slot) on mProcess; the kernel
     // and user times are kept, creation and exit dropped.
     void Sample();
     // 0xc9d2a2: (kernel + user) / mScaled, unsigned 64-bit, low 32 bits.
     uint32_t CpuTime() const;
 
-    uint32_t mField0;        // 0x00 cleared
-    uint32_t mField4;        // 0x04 cleared
-    uint8_t mHasProcessTimes; // 0x08 1 when LoadLibraryA("kernel32.dll") and GetProcAddress(.., "GetProcessTimes") both succeed
-    uint8_t mPad09[3];
-    uint32_t mField0c;       // 0x0c not written
-    uint32_t mKernelTimeLow;       // 0x10 cleared
-    uint32_t mKernelTimeHigh;       // 0x14 cleared
-    uint32_t mUserTimeLow;       // 0x18 cleared
-    uint32_t mUserTimeHigh;       // 0x1c cleared
-    uint32_t mProcess;       // 0x20 GetCurrentProcess()
-    uint32_t mProcessors;    // 0x24 dwNumberOfProcessors from GetSystemInfo
-    int64_t mScaled;         // 0x28 processors (as a signed 32-bit) * 10000
+    // +0x00, +0x04 and +0x0c are unused: the constructor (0xc9c221) clears the first two and skips the third, and
+    // Sample (0xc9cf24), CpuTime (0xc9d2a2) and the service's destructor (0xc9c843), the only other users, touch none.
+    uint32_t mUnidentified00;  // 0x00 cleared
+    uint32_t mUnidentified04;  // 0x04 cleared
+    uint8_t mHasProcessTimes;  // 0x08 1 when LoadLibraryA("kernel32.dll") and GetProcAddress(.., "GetProcessTimes") both succeed
+    uint32_t mUnused0c;  // 0x0c never written (see above)
+    uint32_t mKernelTimeLow;   // 0x10 cleared
+    uint32_t mKernelTimeHigh;  // 0x14 cleared
+    uint32_t mUserTimeLow;     // 0x18 cleared
+    uint32_t mUserTimeHigh;    // 0x1c cleared
+    void *mProcess;            // 0x20 GetCurrentProcess()
+    uint32_t mProcessors;      // 0x24 dwNumberOfProcessors from GetSystemInfo
+    int64_t mScaled;           // 0x28 processors (as a signed 32-bit) * 10000
 };
 static_assert(sizeof(cLogProcessInfo) == cLogProcessInfo::kSize, "cLogProcessInfo size");
+static_assert(offsetof(cLogProcessInfo, mUnused0c) == 0x0c && offsetof(cLogProcessInfo, mProcess) == 0x20, "cLogProcessInfo layout");
 
-// A log record (0x7c bytes, constructor 0xc9c1ed): two strings; cRZUnknown at +4. Vtables
-// 0xeb458c (cIGZLogRecord, set first) then 0xeb473c / 0xeb4778.
-struct cLogRecord {
+// The hook rows' entry points for the two constructors (`this` in ecx, the dummy edx).
+struct cLogTimestampAdapters {
+    static cLogTimestamp *__fastcall Construct(void *memory, void *); // 0xc9c291
+};
+struct cLogProcessInfoAdapters {
+    static cLogProcessInfo *__fastcall Construct(void *memory, void *); // 0xc9c221
+};
+
+// ---- The record, formatter and filter -------------------------------------------------------------------------
+
+// nGZLog::cGZLogRecord (0x7c bytes, constructor 0xc9c1ed): the record the write path builds and hands to every output.
+// Game vtables 0xeb473c (+0, 14 slots) and 0xeb4778 (the cRZUnknown at +4: QueryInterface thunk 0xc9e09f, destructor
+// thunk 0xc9c9df).
+class cGZLogRecord : public cIGZLogRecord, public cRZUnknown {
+public:
     static constexpr uint32_t kSize = 0x7c;
-    static constexpr uint32_t kBaseVTable = 0xeb458c;
     static constexpr uint32_t kVTable = 0xeb473c;
     static constexpr uint32_t kUnknownVTable = 0xeb4778;
-    cLogRecord *Construct();
-    void Destruct();                                  // 0xc9c7f1: vtables, both strings, then the cRZUnknown base
-    cLogRecord *DeletingDestructor(uint32_t flags);   // 0xc9ca5a (ret 4): Destruct, then with flags & 1 a sized delete (0x7c)
-    void SetLevel(uint32_t level, uint32_t arg);      // 0xc9e5e6 (ret 8): [+0x30] = 0, [+0x0c] = level, [+0x54] = arg
+    static const void *OwnVTable();        // ours, +0
+    static const void *OwnUnknownVTable(); // ours, +4
+
+    cGZLogRecord() = default;         // 0xc9c1ed: the two strings; nothing else is written
+    ~cGZLogRecord() override;         // 0xc9c7f1; deleting 0xc9ca5a (sized delete, 0x7c)
+    cGZLogRecord(const cGZLogRecord &) = delete;
+    cGZLogRecord &operator=(const cGZLogRecord &) = delete;
+
+    // cIGZUnknown (both faces)
+    bool QueryInterface(uint32_t riid, void **ppv) override; // 0xc9e06e: a null ppv fails; else kIid, else the base's
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+
+    // cIGZLogRecord (shared one-line bodies, not hooked)
+    int32_t Level() override { return mLevel; }
+    const char *Message() override { return mMessage; }
+    const char *Group() override { return mGroup; }
+    int32_t Time() override { return mTime; }
+    int32_t Frame() override { return mFrame; }
+    int32_t CpuTime() override { return mCpuTime; }
+    int32_t ExtraNumber() override { return mExtraNumber; }
+    int32_t SinceLast() override { return mSinceLast; }
+    int32_t Number() override { return mNumber; }
+    const char *File() override { return mFile; }
+    int32_t Line() override { return mLine; }
+
+    // 0xc9e5e6 (ret 8): the record Log (cIService slot 27) asks the outputs about: the level and the group, no message.
+    void SetLevel(int32_t level, const char *group);
     // 0xc9e57b (ret 0x2c, lane LZ): fills a record for the write path (slot 28) and empties both strings.
-    void Set(uint32_t level, uint32_t group, uint32_t message, uint32_t threadId, uint32_t number, uint32_t time,
-             uint32_t cpuTime, uint32_t field60, uint32_t frame, uint32_t file, uint32_t line);
+    void Set(int32_t level, const char *group, const char *message, uint32_t threadId, int32_t number, int32_t time,
+             int32_t cpuTime, int32_t extraNumber, int32_t frame, const char *file, int32_t line);
 
-    // The getters of vtable 0xeb473c read these: slot 3 the level, 4 the message, 5 the group, 6 the time, 7 the
-    // frame, 8 the CPU time, 9 +0x60, 10 the time since the output's last record, 11 the number, 12 the file, 13
-    // the line. Pointers are kept as words (the record only hands them back).
-    const void *mVTable;       // 0x00
-    RZUnknownLayout mUnknown;  // 0x04 vtable (0xeb4778) and the reference count
-    uint32_t mLevel;           // 0x0c not written by the constructor; SetLevel stores the log level here
-    cRZString mText;           // 0x10
-    uint32_t mMessage;         // 0x30 the message text (char *); SetLevel clears it
-    cRZString mText2;          // 0x34
-    uint32_t mGroup;           // 0x54 the group text (char *); SetLevel stores its second argument
-    uint32_t mTime;            // 0x58 milliseconds on the service's time stamp
-    uint32_t mCpuTime;         // 0x5c the process's CPU time (cLogProcessInfo::CpuTime)
-    uint32_t mField60;         // 0x60 the write path stores 0
-    uint32_t mSinceLast;       // 0x64 the write path: time since the output's last record (0 for its first)
-    uint32_t mFrame;           // 0x68 the service's frame number
-    uint32_t mNumber;          // 0x6c the record number
-    uint32_t mFile;            // 0x70 the source file text (char *)
-    uint32_t mLine;            // 0x74 the source line
-    uint32_t mThreadId;        // 0x78 the writing thread (no getter)
+    // (cRZUnknown's reference count at +0x08)
+    int32_t mLevel;              // 0x0c not written by the constructor
+    // Two unused strings (+0x10, +0x34): built and destroyed with the record and emptied by Set (0xc9e57b), never
+    // filled or read.
+    cRZString mUnidentified10;   // 0x10
+    const char *mMessage;        // 0x30 SetLevel clears it
+    cRZString mUnidentified34;   // 0x34
+    const char *mGroup;          // 0x54
+    int32_t mTime;               // 0x58 milliseconds on the service's time stamp
+    int32_t mCpuTime;            // 0x5c the process's CPU time (cLogProcessInfo::CpuTime)
+    int32_t mExtraNumber;        // 0x60 the write path stores 0 (the formatter's 'C')
+    int32_t mSinceLast;          // 0x64 the write path: time since the output's last record (0 for its first)
+    int32_t mFrame;              // 0x68 the service's frame number
+    int32_t mNumber;             // 0x6c the record number
+    const char *mFile;           // 0x70 the source file
+    int32_t mLine;               // 0x74 the source line
+    uint32_t mThreadId;          // 0x78 the writing thread (no getter)
 };
-static_assert(sizeof(cLogRecord) == cLogRecord::kSize, "cLogRecord size");
-static_assert(offsetof(cLogRecord, mText) == 0x10 && offsetof(cLogRecord, mText2) == 0x34, "cLogRecord layout");
-static_assert(offsetof(cLogRecord, mTime) == 0x58 && offsetof(cLogRecord, mSinceLast) == 0x64 && offsetof(cLogRecord, mThreadId) == 0x78, "cLogRecord layout");
+static_assert(sizeof(cGZLogRecord) == cGZLogRecord::kSize, "cGZLogRecord size");
+static_assert(offsetof(cGZLogRecord, mRefCount) == 8 && offsetof(cGZLogRecord, mLevel) == 0x0c, "cGZLogRecord layout: cRZUnknown at +4");
+static_assert(offsetof(cGZLogRecord, mUnidentified10) == 0x10 && offsetof(cGZLogRecord, mMessage) == 0x30, "cGZLogRecord layout");
+static_assert(offsetof(cGZLogRecord, mUnidentified34) == 0x34 && offsetof(cGZLogRecord, mGroup) == 0x54, "cGZLogRecord layout");
+static_assert(offsetof(cGZLogRecord, mTime) == 0x58 && offsetof(cGZLogRecord, mSinceLast) == 0x64, "cGZLogRecord layout");
+static_assert(offsetof(cGZLogRecord, mFile) == 0x70 && offsetof(cGZLogRecord, mThreadId) == 0x78, "cGZLogRecord layout");
 
-// The text formatter (0x1bc bytes, constructor 0xc9c164). Vtables 0xeb45c8 (set first), 0xeb4794
-// and 0xeb47bc (cRZUnknown at +4).
-struct cLogFormatterText {
+// nGZLog::cGZLogFormatterText (0x1bc bytes, constructor 0xc9c164). Game vtables 0xeb4794 (+0) and 0xeb47bc (the
+// cRZUnknown at +4: QueryInterface thunk 0xc9e066, destructor thunk 0xc9c9d7). A level's format sits at
+// LevelIndex(level).
+class cGZLogFormatterText : public cIGZLogFormatter, public cRZUnknown {
+public:
     static constexpr uint32_t kSize = 0x1bc;
-    static constexpr uint32_t kBaseVTable = 0xeb45c8;
     static constexpr uint32_t kVTable = 0xeb4794;
     static constexpr uint32_t kUnknownVTable = 0xeb47bc;
-    static constexpr int kSlotSetFormat = 3;  // (index, format name): 0xc9e426
-    static constexpr int kSlotSetName = 6;    // 0xc9e41e
-    cLogFormatterText *Construct();
-    void Destruct();                                       // 0xc9c75e: vtables, the lock, the strings back to front, the base
-    cLogFormatterText *DeletingDestructor(uint32_t flags); // 0xc9ca38 (ret 4): Destruct, then with flags & 1 a sized delete (0x1bc)
-    // 0xc9e509 (ret 4): stores the alias table, then calls slot 3 with (0, the game's string global at 0x1085da0).
+    static const void *OwnVTable();        // ours, +0
+    static const void *OwnUnknownVTable(); // ours, +4
+
+    cGZLogFormatterText() = default;   // 0xc9c164
+    ~cGZLogFormatterText() override;   // 0xc9c75e; deleting 0xc9ca38 (sized delete, 0x1bc)
+    cGZLogFormatterText(const cGZLogFormatterText &) = delete;
+    cGZLogFormatterText &operator=(const cGZLogFormatterText &) = delete;
+
+    // cIGZUnknown (both faces)
+    bool QueryInterface(uint32_t riid, void **ppv) override; // 0xc9e035: a null ppv fails; else kIid, else the base's
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+
+    // cIGZLogFormatter (lane LY)
+    // Slot 3, 0xc9e426 (ret 8): looks the preset up in the alias table (none: nothing happens); found, the level's
+    // format becomes its text and its preset name `preset`; level 7 sets all five, level 0 empties all five formats
+    // and names them the game's "no preset" text (0x1085da0).
+    void SetFormat(int32_t level, const char *preset) override;
+    // Slot 4, 0xc9d121 (ret 4): Compose, then the output string.
+    cRZString *Format(cIGZLogRecord *record) override;
+    // Slot 5, 0xc9eb68 (ret 4): "logFormatter <name>\n", then "logFormatterPreset <name> <preset> <level name>\n" for
+    // the levels 6, 5, 4, 3, 2.
+    void Write(cIGZOStream *stream) override;
+    // Slot 6, 0xc9e41e (ret 4): the name's text assigned (a tail jump to std::string::assign); returns that string.
+    std::string *SetName(const char *name) override;
+    // Slot 7 (shared 0xc9dd2e, not hooked): the name's text.
+    const char *Name() override;
+    // Slot 8, 0xc9cfa1: a new formatter with this one's alias table (SetAliasMap, which resets its formats through
+    // slot 3), time stamp, formats and presets; the name is not copied.
+    cGZLogFormatterText *Clone() override;
+
+    // 0xc9e509 (ret 4): stores the alias table, then SetFormat(0, the "no preset" text).
     void SetAliasMap(AliasMap *aliases);
     // 0xc9e822 (ret 4): stores the time stamp object.
     void SetTimestamp(cLogTimestamp *timestamp);
-
-    // The slots of vtable 0xeb4794 and their helpers (lane LY). A level's format sits at LevelIndex(level).
-    // Slot 3, 0xc9e426 (ret 8): looks the preset up in the alias table (none: nothing happens); found, the level's
-    // format becomes its text and its preset name `preset`; level 7 sets all five, level 0 empties all five
-    // formats and names them the game's "no preset" text (0x1085da0).
-    void SetFormat(int32_t level, const char *preset);
-    // Slot 4, 0xc9d121 (ret 4): Compose, then the output string.
-    cRZString *Format(void *record);
-    // 0xc9d711 (ret 4): empties the output and, when the record's level (its slot 3) has a non-empty format,
-    // expands it into the output: "%x" through Expand ('%' last is dropped), "\\\\", "\\n", "\\t" as escapes and
-    // "\\x" as x ('\\' last is dropped), every other character as is.
-    void Compose(void *record);
+    // 0xc9d711 (ret 4): empties the output and, when the record's level has a non-empty format, expands it into the
+    // output: "%x" through Expand ('%' last is dropped), "\\\\", "\\n", "\\t" as escapes and "\\x" as x ('\\' last
+    // is dropped), every other character as is.
+    void Compose(cIGZLogRecord *record);
     // 0xc9d807 (ret 8): appends the field `code` names (N M G L F D t e c p f r C R %) of the record; unknown codes
     // append nothing.
-    void Expand(void *record, char code);
-    // Slot 5, 0xc9eb68 (ret 4): "logFormatter <name>\n", then "logFormatterPreset <name> <preset> <level name>\n"
-    // for the levels 6, 5, 4, 3, 2.
-    void Write(void *stream);
-    // Slot 8, 0xc9cfa1: a new formatter (no allocation check: ORIGINAL-BUG) with this one's alias table (SetAliasMap,
-    // which resets its formats through slot 3), time stamp, formats and presets; the name is not copied.
-    cLogFormatterText *Clone();
+    void Expand(cIGZLogRecord *record, char code);
     // 0xc9d3bb (ret 4; `this` not read): the format index of a level: 2 -> 0, 3 -> 1, 4 -> 2, 5 -> 4, 6 -> 3, any
     // other -1.
     static int32_t __stdcall LevelIndex(int32_t level);
-    // Slot 6, 0xc9e41e (ret 4): the name's text assigned (a tail jump to std::string::assign); returns that string.
-    std::string *SetName(const char *name);
 
-    const void *mVTable;        // 0x000
-    RZUnknownLayout mUnknown;   // 0x004
-    cRZString mName;            // 0x00c slot 6 sets it, slot 7 reads it
-    cRZString mFormats[5];      // 0x02c the format texts
-    cRZString mPresets[5];      // 0x0cc the presets they came from
-    cRZString mOutput;          // 0x16c what Format composed
-    cRZString mScratch;         // 0x18c numbers are printed here first
-    cLogTimestamp *mTimestamp;  // 0x1ac
-    cRZCriticalSection mLock;   // 0x1b0
-    AliasMap *mAliases;         // 0x1b8
+    // (cRZUnknown's reference count at +0x08)
+    cRZString mName;                    // 0x00c
+    cRZString mFormats[5];              // 0x02c the format texts
+    cRZString mPresets[5];              // 0x0cc the presets they came from
+    cRZString mOutput;                  // 0x16c what Format composed
+    cRZString mScratch;                 // 0x18c numbers are printed here first
+    cLogTimestamp *mTimestamp = nullptr; // 0x1ac
+    cRZCriticalSection mLock;           // 0x1b0
+    AliasMap *mAliases = nullptr;       // 0x1b8
 };
-
-// 0xc9d452 (__thiscall on the alias table, ret 8): out is emptied (its slot 26, Erase(0, -1)); when the table has
-// `name`, out is assigned the text (out's slot 16) and the result is true (al only).
-uint8_t __fastcall LookupAlias(AliasMap *self, void *edx, const char *name, cRZString *out);
+static_assert(sizeof(cGZLogFormatterText) == cGZLogFormatterText::kSize, "cGZLogFormatterText size");
+static_assert(offsetof(cGZLogFormatterText, mRefCount) == 8 && offsetof(cGZLogFormatterText, mName) == 0xc, "cGZLogFormatterText layout: cRZUnknown at +4");
+static_assert(offsetof(cGZLogFormatterText, mFormats) == 0x2c && offsetof(cGZLogFormatterText, mPresets) == 0xcc, "cGZLogFormatterText layout");
+static_assert(offsetof(cGZLogFormatterText, mOutput) == 0x16c && offsetof(cGZLogFormatterText, mScratch) == 0x18c, "cGZLogFormatterText layout");
+static_assert(offsetof(cGZLogFormatterText, mTimestamp) == 0x1ac && offsetof(cGZLogFormatterText, mLock) == 0x1b0 && offsetof(cGZLogFormatterText, mAliases) == 0x1b8, "cGZLogFormatterText layout");
 
 // 0xc6aa35 (ownerless, __cdecl): the executable's "__export__GetMemoryReport" export (GetModuleHandleA(null),
 // GetProcAddress, through the game's import slots) called with no arguments (a tail jump); null without one.
-void *__cdecl MemoryReport();
-static_assert(sizeof(cLogFormatterText) == cLogFormatterText::kSize, "cLogFormatterText size");
-static_assert(offsetof(cLogFormatterText, mFormats) == 0x2c && offsetof(cLogFormatterText, mPresets) == 0xcc, "cLogFormatterText layout");
-static_assert(offsetof(cLogFormatterText, mTimestamp) == 0x1ac && offsetof(cLogFormatterText, mLock) == 0x1b0 && offsetof(cLogFormatterText, mAliases) == 0x1b8, "cLogFormatterText layout");
+// The object "__export__GetMemoryReport" hands back. The game's executable has no such export, so nothing implements
+// it; the formatter's 'R' (Expand, 0xc9d807), the only caller of MemoryReport (0xc6aa35), would use slot 9 alone: (the
+// formatter's scratch string, 9, 0x39, 0), after which the scratch string is appended.
+class cIUnidentifiedMemoryReport {
+public:
+    // Slots 0-8: never called (Expand uses slot 9 only, and nothing else gets the object); their arguments and
+    // results are unknown, so they are declared without either.
+    virtual void UnidentifiedSlot0() = 0;
+    virtual void UnidentifiedSlot1() = 0;
+    virtual void UnidentifiedSlot2() = 0;
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void Print(cRZString *out, uint32_t unidentified1, uint32_t unidentified2, uint32_t unidentified3) = 0; // slot 9
+};
+cIUnidentifiedMemoryReport *__cdecl MemoryReport();
 
-// The group level filter (0x54 bytes, constructor 0xc9c113). Vtables 0xeb45f0 (set first), 0xeb46f0
-// and 0xeb4720 (cRZUnknown at +4).
-struct cLogFilterGroupLevels {
+// nGZLog::cGZLogFilterGroupLevels (0x54 bytes, constructor 0xc9c113). Game vtables 0xeb46f0 (+0) and 0xeb4720 (the
+// cRZUnknown at +4: QueryInterface thunk 0xc9e02d, destructor thunk 0xc9c9cf). Levels compare signed; a smaller level
+// is more important.
+class cGZLogFilterGroupLevels : public cIGZLogFilterGroupLevels, public cRZUnknown {
+public:
     static constexpr uint32_t kSize = 0x54;
-    static constexpr uint32_t kBaseVTable = 0xeb45f0;
     static constexpr uint32_t kVTable = 0xeb46f0;
     static constexpr uint32_t kUnknownVTable = 0xeb4720;
-    static constexpr int kSlotSetName = 6;
-    cLogFilterGroupLevels *Construct();
-    void Destruct();                                           // 0xc9c724: vtables, the level table, the name, the base
-    cLogFilterGroupLevels *DeletingDestructor(uint32_t flags); // 0xc9c9ef (ret 4): Destruct, then with flags & 1 a sized delete (0x54)
+    static const void *OwnVTable();        // ours, +0
+    static const void *OwnUnknownVTable(); // ours, +4
 
-    // The slots of vtable 0xeb46f0 (lane LY). Levels compare signed; a smaller level is more important.
-    static constexpr int kSlotGroupLevel = 10;
-    // Slot 4, 0xc9dbfb (ret 4): 1 when the record's level (its slot 3) is at most the AnyGroup level and at most
-    // the level of the record's group (its slot 5, asked through this object's slot 10); the record's level is
-    // read again for the second test. Only al is defined.
-    uint8_t Accept(void *record);
-    // Slot 5, 0xc9e96e (ret 4): writes the filter as configuration text to `stream` (its slot 14 writes a C
-    // string, slot 15 a cIGZString): "logFilter <name>", then a "logFilterLevel <name> <group> <level name>" line
-    // for AnyGroup, NoGroup and every group in the level table (in its list order).
-    void Write(void *stream);
-    // Slot 8, 0xc9cf67: a new filter (operator new, constructor) with this one's two levels and level table; the
-    // name is not copied. Null when the allocation fails.
-    cLogFilterGroupLevels *Clone();
-    // Slot 9, 0xc9cbf2 (ret 8): "AnyGroup" and "NoGroup" (the game's text pointers, compared case-insensitively)
-    // set those levels; any other group's level goes into the table.
-    void SetGroupLevel(const char *group, int32_t level);
+    cGZLogFilterGroupLevels() = default;   // 0xc9c113
+    ~cGZLogFilterGroupLevels() override;   // 0xc9c724; deleting 0xc9c9ef (sized delete, 0x54)
+    cGZLogFilterGroupLevels(const cGZLogFilterGroupLevels &) = delete;
+    cGZLogFilterGroupLevels &operator=(const cGZLogFilterGroupLevels &) = delete;
+
+    // cIGZUnknown (both faces)
+    // 0xc9dff2: a null ppv fails; cIGZLogFilter's and cIGZLogFilterGroupLevels's ids hand out this, else the base's.
+    bool QueryInterface(uint32_t riid, void **ppv) override;
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+
+    // cIGZLogFilter (lane LY)
+    // Slot 3 (0x2b5d40, a body folded across classes, not hooked): Accept, through this object's vtable.
+    bool AcceptFirst(cIGZLogRecord *record) override;
+    // Slot 4, 0xc9dbfb (ret 4): true when the record's level is at most the AnyGroup level and at most the level of
+    // the record's group (GroupLevel, through this object's vtable); the record's level is read again for the second
+    // test.
+    bool Accept(cIGZLogRecord *record) override;
+    // Slot 5, 0xc9e96e (ret 4): writes the filter as configuration text: "logFilter <name>", then a
+    // "logFilterLevel <name> <group> <level name>" line for AnyGroup, NoGroup and every group in the level table (in
+    // its list order).
+    void Write(cIGZOStream *stream) override;
+    // Slot 6 (0xc1f263, a body folded across classes, not hooked): the name's text assigned; returns that string.
+    std::string *SetName(const char *name) override;
+    // Slot 7 (shared 0xc9dd2e, not hooked): the name's text.
+    const char *Name() override;
+    // Slot 8, 0xc9cf67: a new filter with this one's two levels and level table; the name is not copied.
+    cGZLogFilterGroupLevels *Clone() override;
+
+    // cIGZLogFilterGroupLevels
+    // Slot 9, 0xc9cbf2 (ret 8): "AnyGroup" and "NoGroup" (the game's texts, compared case-insensitively) set those
+    // levels; any other group's level goes into the table.
+    void SetGroupLevel(const char *group, int32_t level) override;
     // Slot 10, 0xc9d322 (ret 4): the group's level from the table, else the NoGroup level.
-    int32_t GroupLevel(const char *group);
+    int32_t GroupLevel(const char *group) override;
 
-    const void *mVTable;       // 0x00
-    RZUnknownLayout mUnknown;  // 0x04
-    cRZString mName;           // 0x0c
-    int32_t mNoGroupLevel;     // 0x2c cleared
-    int32_t mAnyGroupLevel;    // 0x30 set to 7
-    LevelMap mLevels;          // 0x34 group -> level
+    // (cRZUnknown's reference count at +0x08)
+    cRZString mName;             // 0x0c
+    int32_t mNoGroupLevel = 0;   // 0x2c
+    int32_t mAnyGroupLevel = 7;  // 0x30
+    LevelMap mLevels;            // 0x34 group -> level
 };
-static_assert(sizeof(cLogFilterGroupLevels) == cLogFilterGroupLevels::kSize, "cLogFilterGroupLevels size");
-static_assert(offsetof(cLogFilterGroupLevels, mLevels) == 0x34, "cLogFilterGroupLevels layout");
+static_assert(sizeof(cGZLogFilterGroupLevels) == cGZLogFilterGroupLevels::kSize, "cGZLogFilterGroupLevels size");
+static_assert(offsetof(cGZLogFilterGroupLevels, mRefCount) == 8 && offsetof(cGZLogFilterGroupLevels, mName) == 0xc, "cGZLogFilterGroupLevels layout: cRZUnknown at +4");
+static_assert(offsetof(cGZLogFilterGroupLevels, mNoGroupLevel) == 0x2c && offsetof(cGZLogFilterGroupLevels, mAnyGroupLevel) == 0x30, "cGZLogFilterGroupLevels layout");
+static_assert(offsetof(cGZLogFilterGroupLevels, mLevels) == 0x34, "cGZLogFilterGroupLevels layout");
 
-// The output back end base, nGZLog::cOutputBackEnd (0x44 bytes, constructor 0xc9f372). Vtable 0xeb4b48, which the
-// four back ends share up to their own slots 5 (output a record) and 21 (flush). Slots 7 / 9 set the formatter /
-// filter, 8 / 6 read them, 12 / 13 the enabled byte, 15 the synch byte, 16 / 17 the flush interval, 22 / 23 the word
-// at +0x40 (shared one-line bodies, not hooked). Members in src/rz/nGZLogOutput.cpp; the small slots (0, 2, 3, 4,
-// 10, 11, 14, 18, 20) in src/rz/nGZLogBackEndSlots.size.cpp.
-struct cLogOutputBackEnd {
+// The hook rows' entry points for the three (src/hook/tables/nGZLog.cpp): `this` in ecx (the primary, or the
+// cRZUnknown face for the +4 thunks) and the dummy edx, each running the member qualified, never through the object's
+// vtable.
+struct cGZLogRecordAdapters {
+    static cGZLogRecord *__fastcall Construct(void *memory);
+    static void __fastcall Destruct(cGZLogRecord *self);
+    static cGZLogRecord *__fastcall DeletingDestructor(cGZLogRecord *self, void *, uint32_t flags);
+    static cGZLogRecord *__fastcall DeletingDestructorThunk(cRZUnknown *face, void *, uint32_t flags);
+    static bool __fastcall QueryInterface(cGZLogRecord *self, void *, uint32_t riid, void **ppv);
+    static bool __fastcall QueryInterfaceThunk(cRZUnknown *face, void *, uint32_t riid, void **ppv);
+};
+struct cGZLogFormatterTextAdapters {
+    static cGZLogFormatterText *__fastcall Construct(void *memory);
+    static void __fastcall Destruct(cGZLogFormatterText *self);
+    static cGZLogFormatterText *__fastcall DeletingDestructor(cGZLogFormatterText *self, void *, uint32_t flags);
+    static cGZLogFormatterText *__fastcall DeletingDestructorThunk(cRZUnknown *face, void *, uint32_t flags);
+    static bool __fastcall QueryInterface(cGZLogFormatterText *self, void *, uint32_t riid, void **ppv);
+    static bool __fastcall QueryInterfaceThunk(cRZUnknown *face, void *, uint32_t riid, void **ppv);
+    static void __fastcall SetFormat(cGZLogFormatterText *self, void *, int32_t level, const char *preset);
+    static cRZString *__fastcall Format(cGZLogFormatterText *self, void *, cIGZLogRecord *record);
+    static void __fastcall Write(cGZLogFormatterText *self, void *, cIGZOStream *stream);
+    static std::string *__fastcall SetName(cGZLogFormatterText *self, void *, const char *name);
+    static cGZLogFormatterText *__fastcall Clone(cGZLogFormatterText *self);
+};
+struct cGZLogFilterGroupLevelsAdapters {
+    static cGZLogFilterGroupLevels *__fastcall Construct(void *memory);
+    static void __fastcall Destruct(cGZLogFilterGroupLevels *self);
+    static cGZLogFilterGroupLevels *__fastcall DeletingDestructor(cGZLogFilterGroupLevels *self, void *, uint32_t flags);
+    static cGZLogFilterGroupLevels *__fastcall DeletingDestructorThunk(cRZUnknown *face, void *, uint32_t flags);
+    static bool __fastcall QueryInterface(cGZLogFilterGroupLevels *self, void *, uint32_t riid, void **ppv);
+    static bool __fastcall QueryInterfaceThunk(cRZUnknown *face, void *, uint32_t riid, void **ppv);
+    static bool __fastcall Accept(cGZLogFilterGroupLevels *self, void *, cIGZLogRecord *record);
+    static void __fastcall Write(cGZLogFilterGroupLevels *self, void *, cIGZOStream *stream);
+    static cGZLogFilterGroupLevels *__fastcall Clone(cGZLogFilterGroupLevels *self);
+    static void __fastcall SetGroupLevel(cGZLogFilterGroupLevels *self, void *, const char *group, int32_t level);
+    static int32_t __fastcall GroupLevel(cGZLogFilterGroupLevels *self, void *, const char *group);
+};
+
+// ---- The output back ends -------------------------------------------------------------------------------------
+
+// The output back end base, nGZLog::cOutputBackEnd (0x44 bytes, constructor 0xc9f372, destructor 0xc9f3a8, deleting
+// 0xc9f3e6). Vtable 0xeb4b48, which the four back ends share up to their own slots 5 (output a record) and 21 (flush).
+// The one-line accessors (slots 1, 6-9, 12, 13, 15-17, 21-23) are shared bodies, not hooked. Members in
+// src/rz/nGZLogOutput.cpp; the small slots (0, 2, 3, 4, 10, 11, 14, 18, 20) in src/rz/nGZLogBackEndSlots.size.cpp.
+class cOutputBackEnd : public cIOutputBackEnd {
+public:
     static constexpr uint32_t kSize = 0x44;
     static constexpr uint32_t kVTable = 0xeb4b48;
-    cLogOutputBackEnd *Construct();
-    // 0xc9f3a8: the destructor body: vtable reset, the text destroyed, then the formatter, the filter and the
-    // stream released (slot 2) when present.
-    void Destruct();
-    // Slot 24, 0xc9f3e6 (ret 4): Destruct, then (flags & 1) a sized delete (0x44). Returns this.
-    cLogOutputBackEnd *DeletingDestructor(uint32_t flags);
-    // Slot 19, 0xc9f506 (ret 4): writes "logReporterProp <text> -formatter <name> -filter <name> -flush <interval>
-    // -synch <true|false> -enabled <true|false>\n" to the stream (its slots 14, 15 and 8); a missing formatter or
-    // filter writes an empty name.
-    void WriteConfig(void *stream);
+    static const void *OwnVTable(); // ours (a vtable pair, tests/vt_pairs.cpp)
 
-    static constexpr int kSlotAddRef = 1;
-    static constexpr int kSlotDelete = 24;
-    static constexpr int kFilterSlotAcceptFirst = 3;
-    static constexpr int kFilterSlotAccept = 4;
-    static constexpr int kGroupLevelsSlotGroupLevel = 10;
-    static constexpr uint32_t kGroupLevelsIid = 0xaca92697; // the filter's group-levels face
-    // Slot 0, 0xc9f4b9 (ret 8): matches the ids 1 and 0x49b84afb (this stored, AddRef through slot 1); only al.
-    bool QueryInterface(uint32_t riid, void **out);
-    // Slot 2, 0xc9f4dd: above 1 (signed) the count drops and is returned; otherwise the deleting destructor (slot 24,
-    // flags 1) and 0.
-    uint32_t Release();
+    cOutputBackEnd();                       // 0xc9f372: nothing held, interval 1, the rest cleared
+    ~cOutputBackEnd() noexcept(false) override; // 0xc9f3a8: the text, then the formatter, filter and stream released
+    cOutputBackEnd(const cOutputBackEnd &) = delete;
+    cOutputBackEnd &operator=(const cOutputBackEnd &) = delete;
+
+    // Slot 0, 0xc9f4b9 (ret 8): matches the ids 1 and kIid (this stored, AddRef through slot 1); no null check.
+    bool QueryInterface(uint32_t riid, void **out) override;
+    uint32_t AddRef() override { return ++mRefCount; } // slot 1 (shared 0x148fb0)
+    // Slot 2, 0xc9f4dd: above 1 (signed) the count drops and is returned; otherwise the deleting destructor and 0.
+    uint32_t Release() override;
     // Slots 3 and 4, 0xc9f45b / 0xc9f484 (ret 4): false when disabled or without a formatter; with a filter, its
-    // answer (its slot 3 or 4) for the argument. Slot 4's argument is the record (the write path's accept test);
-    // the filter's slot 3 is a body folded across classes (its role is not known).
-    bool AcceptFirst(uint32_t arg);
-    bool Accept(uint32_t record);
+    // answer (its slot 3 or 4) for the record (the write path's accept test). The filter's slot 3 is a body folded
+    // across classes that jumps to its own slot 4.
+    bool AcceptFirst(cIGZLogRecord *record) override;
+    bool Accept(cIGZLogRecord *record) override;
+    cIGZLogFormatter *Formatter() override { return mFormatter.Get(); }
+    void SetFormatter(cIGZLogFormatter *formatter) override { mFormatter = formatter; }
+    cIGZLogFilter *Filter() override { return mFilter.Get(); }
+    void SetFilter(cIGZLogFilter *filter) override { mFilter = filter; }
     // Slot 10, 0xc9f4f4 (ret 4): the name's text assigned (std::string::assign); returns that string.
-    std::string *SetName(const char *name);
+    std::string *SetName(const char *name) override;
     // Slot 11, 0xc9f4ad: the name's text.
-    const char *Name() const;
+    const char *Name() override;
+    void SetEnabled(uint8_t enabled) override { mEnabled = enabled; }
+    uint8_t Enabled() override { return mEnabled; }
     // Slot 14, 0xc9f4fc (ret 4): the synch byte.
-    void SetSynchronous(uint8_t value);
+    void SetSynchronous(uint8_t synchronous) override;
+    uint8_t Synchronous() override { return mSynchronous; }
+    void SetFlushInterval(int32_t interval) override { mInterval = interval; }
+    int32_t FlushInterval() override { return mInterval; }
     // Slot 18, 0xc9f446: counts a record; true when the count before it is a multiple of the flush interval.
-    bool FlushDue();
+    bool FlushDue() override;
+    // Slot 19, 0xc9f506 (ret 4): writes "logReporterProp <name> -formatter <name> -filter <name> -flush <interval>
+    // -synch <true|false> -enabled <true|false>\n" to the stream; a missing formatter or filter writes "\"\"".
+    void WriteConfig(cIGZOStream *stream) override;
     // Slot 20, 0xc9f405 (ret 4): the filter's level for a group (its group-levels face, slot 10); 0 without a filter.
-    uint32_t GroupLevel(uint32_t group);
+    int32_t GroupLevel(const char *group) override;
+    void Flush() override {} // slot 21 (shared 0x140fe0): nothing
+    uint32_t LastTime() override { return mLastTime; }
+    void SetLastTime(uint32_t time) override { mLastTime = time; }
 
-    const void *mVTable;     // 0x00
-    uint32_t mRefCount;      // 0x04 cleared
-    RZUnknownSlot mStream;   // 0x08 the output stream (cleared)
-    void *mFilter;           // 0x0c cleared
-    void *mFormatter;        // 0x10 cleared
-    cRZString mText;         // 0x14 the back end's name
-    uint8_t mEnabled;        // 0x34 cleared
-    uint8_t mFlag;           // 0x35 cleared ("synch")
-    uint8_t mUnk36[2];       // 0x36 not written
-    int32_t mInterval;       // 0x38 set to 1 (flush every N records)
-    uint32_t mCounter;       // 0x3c cleared
-    uint32_t mField40;       // 0x40 cleared
+    uint32_t mRefCount = 0;                    // 0x04
+    cRZAutoRefCount<cIGZOStream> mStream;      // 0x08 where the records go (the default back end)
+    cRZAutoRefCount<cIGZLogFilter> mFilter;    // 0x0c
+    cRZAutoRefCount<cIGZLogFormatter> mFormatter; // 0x10
+    cRZString mText;                           // 0x14 the back end's name
+    uint8_t mEnabled = 0;                      // 0x34
+    uint8_t mSynchronous = 0;                  // 0x35 ("synch")
+    int32_t mInterval = 1;                     // 0x38 flush every N records
+    uint32_t mCounter = 0;                     // 0x3c records counted by FlushDue
+    uint32_t mLastTime = 0;                    // 0x40 the time of the last record given (slots 22 / 23)
 };
-static_assert(sizeof(cLogOutputBackEnd) == cLogOutputBackEnd::kSize, "cLogOutputBackEnd size");
-static_assert(offsetof(cLogOutputBackEnd, mText) == 0x14 && offsetof(cLogOutputBackEnd, mInterval) == 0x38, "cLogOutputBackEnd layout");
 
 // nGZLog::cDefaultOutputBackEnd (0x44 bytes, vtable 0xeb4c08): writes each record's text to a stream.
-struct cLogDefaultOutputBackEnd {
+class cDefaultOutputBackEnd : public cOutputBackEnd {
+public:
     static constexpr uint32_t kSize = 0x44;
     static constexpr uint32_t kVTable = 0xeb4c08;
-    // 0xc9f5df (ret 8): the base, this vtable, the text set, the stream held (RZUnknownSlot::Assign).
-    cLogDefaultOutputBackEnd *Construct(const char *text, void *stream);
-    // 0xc9f65e: vtable reset, then the base's Destruct.
-    void Destruct();
-    // Slot 24, 0xc9f683 (ret 4): Destruct, then (flags & 1) a sized delete (0x44). Returns this.
-    cLogDefaultOutputBackEnd *DeletingDestructor(uint32_t flags);
+    static const void *OwnVTable();
+
+    // 0xc9f5df (ret 8): the base, the name set (the base's SetName, called directly), the stream held.
+    cDefaultOutputBackEnd(const char *name, cIGZOStream *stream);
+    ~cDefaultOutputBackEnd() noexcept(false) override; // 0xc9f65e; deleting 0xc9f683 (sized delete, 0x44)
+
     // Slot 5, 0xc9f6c1 (ret 4): with a stream: the formatter's text for the record (its slot 4) to the stream (slot
     // 15); a failed write drops the stream and turns this back end off (own slot 12 with 0); otherwise, when own
-    // slot 18 (TickEveryN) says so, the stream is flushed (slot 3).
-    void Output(void *record);
-
-    cLogOutputBackEnd mBase;   // 0x00
+    // slot 18 says so, the stream is flushed (slot 3). The formatter is not checked: Accept turned records away
+    // without one.
+    void Output(cIGZLogRecord *record) override;
 };
-static_assert(sizeof(cLogDefaultOutputBackEnd) == cLogDefaultOutputBackEnd::kSize, "cLogDefaultOutputBackEnd size");
 
 // nGZLog::cGZLogFileOutputBackEnd (0x68 bytes, vtable 0xeb4c70): the default back end on a log file (cRZOFStream).
-struct cLogFileOutputBackEnd {
+class cGZLogFileOutputBackEnd : public cDefaultOutputBackEnd {
+public:
     static constexpr uint32_t kSize = 0x68;
     static constexpr uint32_t kVTable = 0xeb4c70;
-    // 0xc9f60a (ret 0x10): unless deferOpen, opens `path` now (new cRZOFStream from a char string: text mode,
-    // order 0, no auto flush, `append`); then the default back end's constructor with that stream, this vtable,
-    // an empty mPath and mDeferOpen. Neither mPath nor mAppend is given the arguments: a deferred open (slot 5 or
-    // 25) opens an empty path with whatever byte the allocation left at +0x64 (ORIGINAL-BUG).
-    cLogFileOutputBackEnd *Construct(const char *text, const char *path, uint8_t append, uint8_t deferOpen);
-    // 0xc9f669: mPath destroyed, then the default back end's Destruct.
-    void Destruct();
-    // Slot 24, 0xc9f6a2 (ret 4): Destruct, then (flags & 1) a sized delete (0x68). Returns this.
-    cLogFileOutputBackEnd *DeletingDestructor(uint32_t flags);
+    static const void *OwnVTable();
+
+    // 0xc9f60a (ret 0x10): unless deferOpen, opens `path` now (new cRZOFStream from a char string: text mode, order 0,
+    // no auto flush, `append`); then the default back end with that stream, an empty mPath and mDeferOpen.
+    // ORIGINAL-BUG: neither mPath nor mAppend is given the arguments: a deferred open (slot 5 or 25) opens an empty
+    // path. The original leaves +0x64 as the allocation had it, so its append mode is indeterminate; ours zeroes
+    // mAppend (no append) rather than read an uninitialised byte.
+    cGZLogFileOutputBackEnd(const char *name, const char *path, uint8_t append, uint8_t deferOpen);
+    ~cGZLogFileOutputBackEnd() noexcept(false) override; // 0xc9f669; deleting 0xc9f6a2 (sized delete, 0x68)
+
     // Slot 5, 0xc9f716 (ret 4): with mDeferOpen and no stream yet, opens mPath (OpenStream) and holds it; then
     // the default back end's Output.
-    void Output(void *record);
+    void Output(cIGZLogRecord *record) override;
     // Slot 25, 0xc9f763: unless mAppend is set and a stream is open, drops the stream and opens mPath again.
-    void Reopen();
-    // new cRZOFStream on mPath (text mode, order 0, no auto flush, mAppend); null if the allocation fails.
+    virtual void Reopen();
+
+    // new cRZOFStream on mPath (text mode, order 0, no auto flush, mAppend).
     cRZOFStream *OpenStream();
 
-    cLogDefaultOutputBackEnd mDefault; // 0x00
-    cRZString mPath;                   // 0x44
-    uint8_t mAppend;                   // 0x64 never written by the constructor
-    uint8_t mDeferOpen;                // 0x65
-    uint8_t mPad66[2];
+    cRZString mPath;          // 0x44 left empty by the constructor
+    uint8_t mAppend = 0;      // 0x64 the original's constructor never writes it (see above)
+    uint8_t mDeferOpen;       // 0x65
 };
-static_assert(sizeof(cLogFileOutputBackEnd) == cLogFileOutputBackEnd::kSize, "cLogFileOutputBackEnd size");
-static_assert(offsetof(cLogFileOutputBackEnd, mPath) == 0x44 && offsetof(cLogFileOutputBackEnd, mDeferOpen) == 0x65, "cLogFileOutputBackEnd layout");
 
-// nGZLog::cW32CaptionOutputBackEnd (0x6c bytes, constructor 0xc9b998, ret 4): the base, a string at +0x44 and a
-// lock at +0x64; then the text is set (std::string::assign). Vtable 0xeb4508. The caption is set from the log
-// thread (Output) and shown on the main thread (Flush).
-struct cLogCaptionOutputBackEnd {
+// nGZLog::cW32CaptionOutputBackEnd (0x6c bytes, constructor 0xc9b998, vtable 0xeb4508): shows the last record in the
+// main window's caption. The caption is set from the log thread (Output) and shown on the main thread (Flush).
+class cW32CaptionOutputBackEnd : public cOutputBackEnd {
+public:
     static constexpr uint32_t kSize = 0x6c;
     static constexpr uint32_t kVTable = 0xeb4508;
-    cLogCaptionOutputBackEnd *Construct(const char *text);
-    // 0xc9b9c7: vtable reset, the lock and the caption destroyed, then the base's Destruct.
-    void Destruct();
-    // Slot 24, 0xc9b9ef (ret 4): Destruct, then (flags & 1) a sized delete (0x6c). Returns this.
-    cLogCaptionOutputBackEnd *DeletingDestructor(uint32_t flags);
+    static const void *OwnVTable();
+
+    // 0xc9b998 (ret 4): the base, the caption and the lock, then the name set (the base's SetName, called directly).
+    explicit cW32CaptionOutputBackEnd(const char *name);
+    ~cW32CaptionOutputBackEnd() noexcept(false) override; // 0xc9b9c7; deleting 0xc9b9ef (sized delete, 0x6c)
+
     // Slot 5, 0xc9baa4 (ret 4): under the lock: the caption = the formatter's text for the record (its slot 4),
     // cut to 0x50 characters, line breaks made spaces.
-    void Output(void *record);
-    // Slot 21, 0xc9ba0e: under the lock, with a caption: the framework (game global 0x10c9378) is asked for the
-    // window interface 0x23ea70a1 (its slot 0); a window whose handle (slot 5) is non-null and IsWindow gets the
-    // caption (SetWindowTextA), which is then emptied. The interface is released.
-    void Flush();
+    void Output(cIGZLogRecord *record) override;
+    // Slot 21, 0xc9ba0e: under the lock, with a caption: the framework is asked for its Win32 face (0x23ea70a1); a
+    // main window that is set and IsWindow gets the caption (SetWindowTextA), which is then emptied.
+    void Flush() override;
 
-    cLogOutputBackEnd mBase;   // 0x00
     cRZString mCaption;        // 0x44
     cRZCriticalSection mLock;  // 0x64
 };
-static_assert(sizeof(cLogCaptionOutputBackEnd) == cLogCaptionOutputBackEnd::kSize, "cLogCaptionOutputBackEnd size");
 
-// nGZLog::cRZStdAdapter (0x34 bytes, constructor 0xc9c2e2, ret 8): a cRZTextOStream whose first argument is
-// kept at +0x10 and whose second becomes the string at +0x14. Vtable 0xeb47d8. The base constructors it runs
-// (0x1b4fab, 0x1b4f60: the second is a 6-instruction cRZOStream constructor that library matching named
-// SingleWaitBlock) are folded in: +4 cleared, +8 set to 1, +0xc cleared.
-struct cLogStdAdapter {
-    static constexpr uint32_t kSize = 0x34;
-    static constexpr uint32_t kVTable = 0xeb47d8;
-    static constexpr uint32_t kStreamBaseVTable = 0xda29bc; // set by 0x1b4f60, replaced at once
-    static constexpr uint32_t kTextStreamVTable = 0xda2b4c; // set by 0x1b4fab, replaced at once
-    cLogStdAdapter *Construct(uint32_t target, const char *name);
-    // Lane LZ. 0xc9c829: the name destroyed, then cRZTextOStream::Destruct (0x1b5319).
-    void Destruct();
-    // Slot 21, 0xc9ca79 (ret 4): Destruct, then (flags & 1) a sized delete (0x34). Returns this.
-    cLogStdAdapter *DeletingDestructor(uint32_t flags);
-    // Slot 14, 0xc9e523 (ret 4): writes `text` to the log service: the service is asked for (0x1bf8fb) and, when
-    // there is one, gets the record through its cIService slot 28 (no file or line, the name as the group, level
-    // 4 for target 0 and 2 otherwise, `text` as the format with no arguments); 1, or 0 without a service. The
-    // service reference is released (0x1be5d1) either way.
-    uint8_t WriteText(const char *text);
+static_assert(sizeof(cOutputBackEnd) == cOutputBackEnd::kSize, "cOutputBackEnd size");
+static_assert(offsetof(cOutputBackEnd, mRefCount) == 0x04 && offsetof(cOutputBackEnd, mStream) == 0x08, "cOutputBackEnd layout");
+static_assert(offsetof(cOutputBackEnd, mFilter) == 0x0c && offsetof(cOutputBackEnd, mFormatter) == 0x10, "cOutputBackEnd layout");
+static_assert(offsetof(cOutputBackEnd, mText) == 0x14 && offsetof(cOutputBackEnd, mEnabled) == 0x34, "cOutputBackEnd layout");
+static_assert(offsetof(cOutputBackEnd, mSynchronous) == 0x35 && offsetof(cOutputBackEnd, mInterval) == 0x38, "cOutputBackEnd layout");
+static_assert(offsetof(cOutputBackEnd, mCounter) == 0x3c && offsetof(cOutputBackEnd, mLastTime) == 0x40, "cOutputBackEnd layout");
+static_assert(sizeof(cDefaultOutputBackEnd) == cDefaultOutputBackEnd::kSize, "cDefaultOutputBackEnd size");
+static_assert(sizeof(cGZLogFileOutputBackEnd) == cGZLogFileOutputBackEnd::kSize, "cGZLogFileOutputBackEnd size");
+static_assert(offsetof(cGZLogFileOutputBackEnd, mPath) == 0x44 && offsetof(cGZLogFileOutputBackEnd, mAppend) == 0x64, "cGZLogFileOutputBackEnd layout");
+static_assert(offsetof(cGZLogFileOutputBackEnd, mDeferOpen) == 0x65, "cGZLogFileOutputBackEnd layout");
+static_assert(sizeof(cW32CaptionOutputBackEnd) == cW32CaptionOutputBackEnd::kSize, "cW32CaptionOutputBackEnd size");
+static_assert(offsetof(cW32CaptionOutputBackEnd, mCaption) == 0x44 && offsetof(cW32CaptionOutputBackEnd, mLock) == 0x64, "cW32CaptionOutputBackEnd layout");
 
-    const void *mVTable;    // 0x00
-    uint32_t mField4;       // 0x04 cleared
-    uint8_t mField8;        // 0x08 set to 1
-    uint8_t mPad9[3];
-    uint32_t mFieldC;       // 0x0c cleared
-    uint32_t mTarget;       // 0x10 the first argument
-    cRZString mName;        // 0x14 built from the second
+// The hook rows' entry points for the back ends' virtual slots and deleting destructors (src/hook/tables/nGZLog.cpp):
+// `this` in ecx and the dummy edx, each running the member qualified, never through the object's vtable. The
+// constructors and destructors are hooked at their own symbols (the extern "C" names at the end of this header).
+struct cOutputBackEndAdapters {
+    static cOutputBackEnd *__fastcall DeletingDestructor(cOutputBackEnd *self, void *, uint32_t flags);
+    static bool __fastcall QueryInterface(cOutputBackEnd *self, void *, uint32_t riid, void **out);
+    static uint32_t __fastcall Release(cOutputBackEnd *self);
+    static bool __fastcall AcceptFirst(cOutputBackEnd *self, void *, cIGZLogRecord *record);
+    static bool __fastcall Accept(cOutputBackEnd *self, void *, cIGZLogRecord *record);
+    static std::string *__fastcall SetName(cOutputBackEnd *self, void *, const char *name);
+    static const char *__fastcall Name(cOutputBackEnd *self);
+    static void __fastcall SetSynchronous(cOutputBackEnd *self, void *, uint8_t synchronous);
+    static bool __fastcall FlushDue(cOutputBackEnd *self);
+    static void __fastcall WriteConfig(cOutputBackEnd *self, void *, cIGZOStream *stream);
+    static int32_t __fastcall GroupLevel(cOutputBackEnd *self, void *, const char *group);
 };
-static_assert(sizeof(cLogStdAdapter) == cLogStdAdapter::kSize, "cLogStdAdapter size");
+struct cDefaultOutputBackEndAdapters {
+    static cDefaultOutputBackEnd *__fastcall DeletingDestructor(cDefaultOutputBackEnd *self, void *, uint32_t flags);
+    static void __fastcall Output(cDefaultOutputBackEnd *self, void *, cIGZLogRecord *record);
+};
+struct cGZLogFileOutputBackEndAdapters {
+    static cGZLogFileOutputBackEnd *__fastcall DeletingDestructor(cGZLogFileOutputBackEnd *self, void *, uint32_t flags);
+    static void __fastcall Output(cGZLogFileOutputBackEnd *self, void *, cIGZLogRecord *record);
+    static void __fastcall Reopen(cGZLogFileOutputBackEnd *self);
+};
+struct cW32CaptionOutputBackEndAdapters {
+    static cW32CaptionOutputBackEnd *__fastcall DeletingDestructor(cW32CaptionOutputBackEnd *self, void *, uint32_t flags);
+    static void __fastcall Output(cW32CaptionOutputBackEnd *self, void *, cIGZLogRecord *record);
+    static void __fastcall Flush(cW32CaptionOutputBackEnd *self);
+};
 
-// 0xc9ce86 (__thiscall, ret 8): sets the alias for `key` to `value`, creating it first if there is
-// none (a later call for the same key replaces the text). Does nothing for a null value. Called as
-// (map, key, value). The library's std::string::assign(const char *) is what it calls (its match
-// in db/library-matches.jsonl is also named append, which is wrong for this body).
-void __fastcall AddAliasText(AliasMap *self, void *edx, const char *key, const char *value);
+// nGZLog::cRZStdAdapter (0x34 bytes, vtable 0xeb47d8): a text stream that sends what is written to it to the log
+// service under its name. SetupLogging (0xc29d5a) registers two with the framework, "StdOut" (target 0) and "StdErr"
+// (target 1). The base constructors (0x1b4f60 cRZOStream, 0x1b4fab cRZTextOStream) are ours by inheritance.
+class cRZStdAdapter : public cRZTextOStream {
+public:
+    static constexpr uint32_t kVTable = 0xeb47d8;
+    static const void *OwnVTable(); // ours (a vtable pair, tests/vt_pairs.cpp)
 
-// 0xc9ca0e (__thiscall, ret 4): the alias table's deleting destructor: destroys the table (its
-// entries, bucket vector and list head), then with flags & 1 a sized delete (0x20). Returns self.
-AliasMap *__fastcall DeleteAliasMap(AliasMap *self, void *edx, uint32_t flags);
+    // 0xc9c2e2 (ret 8): the text stream, then the target and the name.
+    cRZStdAdapter(uint32_t target, const char *name);
+    // 0xc9c829: the name, then cRZTextOStream's destructor. The deleting destructor (slot 21, 0xc9ca79) frees 0x34.
+    ~cRZStdAdapter() noexcept(false) override;
 
-// QueryInterface of the helper objects and the service (slot 0 of their primary vtables; __thiscall,
-// ret 8; written as __fastcall with a dummy edx like src/rz/QueryInterfaces.h). A null ppv fails the
-// three helper objects (the service stores through it unchecked). Their own interface id stores this and
-// AddRefs it (vtable slot 1); anything else goes to the cRZUnknown base at +4 (riid 1 only), except the
-// service, which hands other ids to cRZSystemService::QueryInterface.
-//   record 0xc9e06e: id 0xcca124a1; formatter 0xc9e035: id 0xcca124b6; filter 0xc9dff2: ids 0x2ca92615 and
-//   0xaca92697; service 0xc9e0a7: id 0x09b69c46 stores the cIService subobject (this + 0x1c, null stays null).
-bool __fastcall RecordQueryInterface(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall FormatterQueryInterface(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall FilterQueryInterface(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall ServiceQueryInterface(void *self, void *edx, uint32_t riid, void **ppv);
+    // Slot 3 (0x140fe0, shared, not hooked): nothing. The original leaves eax as it found it; ours answers 0.
+    uint32_t Flush() override;
+    // Slot 14, 0xc9e523 (ret 4): writes `text` to the log service: the service is asked for (0x1bf8fb) and, when
+    // there is one, gets the record through its cIService slot 28 (no file or line, the name as the group, level 4
+    // for target 0 and 2 otherwise, `text` as the format with no arguments); 1, or 0 without a service. The service
+    // reference is released (0x1be5d1) either way.
+    uint8_t SetRZCharStr(const char *text) override;
 
-// The same QueryInterface entered through a secondary vtable: each subtracts the subobject's offset from
-// `self` and runs the one above (0xc9e09f / 0xc9e066 / 0xc9e02d from the base at +4, 0xc9e0d2 from the
-// service's +4, 0xc9e0da from its cIService at +0x1c).
-namespace thunks {
-bool __fastcall RecordQueryInterfaceFromUnknown(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall FormatterQueryInterfaceFromUnknown(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall FilterQueryInterfaceFromUnknown(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall ServiceQueryInterfaceFromUnknown(void *self, void *edx, uint32_t riid, void **ppv);
-bool __fastcall ServiceQueryInterfaceFromService(void *self, void *edx, uint32_t riid, void **ppv);
-} // namespace thunks
+    uint32_t Target() const { return mTarget; }
+    const cRZString &Name() const { return mName; }
 
-// The deleting destructors as seen from the cRZUnknown base at +4 (vtable slot 3 there): each subtracts
-// 4 from `self` and runs the deleting destructor (0xc9c9df, 0xc9c9d7, 0xc9c9cf; ret 4).
-namespace thunks {
-cLogRecord *__fastcall RecordDeletingFromUnknown(void *self, void *edx, uint32_t flags);
-cLogFormatterText *__fastcall FormatterDeletingFromUnknown(void *self, void *edx, uint32_t flags);
-cLogFilterGroupLevels *__fastcall FilterDeletingFromUnknown(void *self, void *edx, uint32_t flags);
-} // namespace thunks
+private:
+    uint32_t mTarget; // 0x10: 0 for StdOut, 1 for StdErr (the offsets are checked in the constructor)
+    cRZString mName;  // 0x14: the log group the text goes to
+};
+static_assert(sizeof(cRZStdAdapter) == 0x34, "cRZStdAdapter is 0x34 bytes");
+
+// The hook rows' entry points (__thiscall bodies as __fastcall with the unused edx), qualified calls.
+struct cRZStdAdapterAdapters {
+    static cRZStdAdapter *__fastcall DeletingDestructor(cRZStdAdapter *self, void *, uint32_t flags);
+    static uint8_t __fastcall SetRZCharStr(cRZStdAdapter *self, void *, const char *text);
+};
 
 // ---- The service -------------------------------------------------------------------------------
-
-using NameCallback = void(__stdcall *)(void *arg, const char *name);
-
-// nGZLog::cIService (iid 0x09b69c46): the log service's own interface, slots 3-29 of the game's vtable 0xeb4674. The
-// bodies are the hooked free functions below (Service*), each taking this face; the slots' comments are there.
-class cIService : public cIGZUnknown {
-public:
-    static constexpr uint32_t kIid = 0x09b69c46;
-
-    virtual const char *LevelName(int32_t level) = 0;                                       // 3
-    virtual int32_t ParseLevelName(const char *text) = 0;                                   // 4
-    virtual void AddAlias(const char *key, const char *value) = 0;                          // 5
-    virtual void AddFormatter(const char *name) = 0;                                        // 6
-    virtual void SetFormatterFormat(const char *name, uint32_t index, const char *format) = 0; // 7
-    virtual void SetLevelLimit(uint32_t level) = 0;                                         // 8: the level Log accepts up to
-    virtual uint8_t SetFilterGroupLevel(const char *pattern, const char *group, int32_t level) = 0; // 9
-    virtual void AddFilter(const char *name) = 0;                                           // 10
-    virtual uint8_t AddOutput(const char *name, void *output) = 0;                          // 11
-    virtual uint8_t QueryOutput(const char *name, void **ppv) = 0;                          // 12
-    virtual bool RemoveOutput(const char *name) = 0;                                        // 13
-    virtual uint32_t ClearOutputs() = 0;                                                    // 14
-    virtual void OutputSlot12(const char *name, uint32_t arg) = 0;                          // 15
-    virtual void SetOutputFilter(const char *name, const char *filter) = 0;                 // 16
-    virtual void SetOutputFormatter(const char *name, const char *formatter) = 0;           // 17
-    virtual void OutputSlot16(const char *name, uint32_t arg) = 0;                          // 18
-    virtual void OutputSlot14(const char *name, uint32_t arg) = 0;                          // 19
-    virtual uint8_t SetOutputGroupLevel(const char *pattern, const char *group, int32_t level) = 0; // 20
-    virtual uint32_t AddStreamOutput(const char *name, void *stream) = 0;                   // 21
-    virtual uint32_t AddFileOutput(const char *name, const char *path, uint8_t append, uint8_t deferOpen) = 0; // 22
-    virtual void TimestampedName(cIGZString *name) = 0;                                     // 23
-    virtual void WriteConfig(void *stream) = 0;                                             // 24
-    virtual void EnumerateNames(void *arg, NameCallback callback) = 0;                      // 25
-    virtual void SetFrame(uint32_t frame) = 0;                                              // 26: the frame records carry
-    virtual uint8_t Log(uint32_t arg, int32_t level) = 0;                                   // 27
-    virtual void Write(const char *file, uint32_t line, const char *group, int32_t level, const char *format,
-                       va_list args) = 0;                                                   // 28
-    virtual uint32_t FlushOutputs() = 0;                                                    // 29
-};
 
 // nGZLog::cService (0xfc bytes; id 0x09b69c4e, priority 0x89543f) in the standalone shape (docs/standalone-shape.md):
 // the compiler emits the three vtables (the game's: 0xeb4620 cIGZSystemService, 0xeb4658 cRZUnknownMT at +4, 0xeb4674
 // cIService at +0x1c) and the adjustor thunks. The constructor (0xc9c309) builds the record pool, the default formatter
 // and filter, the alias table of format names, and starts the asynchronous output thread; it is hooked to
-// cLogServiceAdapters::Construct and our caller (cTSAppFW::AddApplicationServicesHere) builds the class directly.
-// Named cLogService here (see the file comment).
-class cLogService : public rz::cRZSystemService, public cIService {
+// cServiceAdapters::Construct and our caller (cTSAppFW::AddApplicationServicesHere) builds the class directly.
+// Named cService here (see the file comment).
+class cService : public rz::cRZSystemService, public cIService {
 public:
     static constexpr uint32_t kSize = 0xfc;
-    static constexpr uint32_t kServiceSubobjectOffset = 0x1c; // the cIService vtable pointer's offset
     static constexpr uint32_t kServiceId = 0x09b69c4e;
     static constexpr uint32_t kPriority = 0x89543f;
     static constexpr uint32_t kVTable = 0xeb4620;
     static constexpr uint32_t kUnknownVTable = 0xeb4658;
     static constexpr uint32_t kServiceVTable = 0xeb4674;
-    static constexpr int kSlotAddRef = 1;
-    static constexpr uint32_t kThreadProc = 0xc9e8ab; // the log thread's entry point (ThreadEntry, hooked)
-    static constexpr uint32_t kThreadNameRva = 0xeb4b30; // "cGZLogAsynchOutput"
-    static constexpr uint32_t kNoPresetPointerRva = 0x1085da0; // game global: pointer to the default preset name
+    static const void *OwnVTable();        // ours, +0
+    static const void *OwnServiceVTable(); // ours, the cIService face (+0x1c)
 
-    static constexpr int kFrameworkSlotRegister = 9;    // the framework's slots Init and Shutdown call (the
-    static constexpr int kFrameworkSlotUnregister = 10; // framework is the game global at 0x10c9378)
-    static constexpr uint32_t kLoggingDisabledRva = 0x11074ba; // game byte global: nonzero turns off ServiceLog
+    using OutputList = std::vector<cRZAutoRefCount<cIOutputBackEnd>>;
+    using FilterList = std::vector<cRZAutoRefCount<cIGZLogFilter>>;
+    using FormatterList = std::vector<cRZAutoRefCount<cIGZLogFormatter>>;
+    using RecordList = std::vector<cGZLogRecord *>;
 
-    cLogService(); // 0xc9c309
+    cService(); // 0xc9c309
     // 0xc9c843: the default formatter dropped; every queued record and every pooled one released (no null check);
     // the alias table, the process probe (no null check) and the time stamp deleted; then the members back to front
     // (the pool's buffer, two locks, the nesting map, the thread, the signal, two locks, the default filter, formatter
     // and +0x84 released when set, the three lists, the queue's buffer, the name table, the first lock) and the
     // cRZSystemService base. Deleting: 0xc9ca98 (+4 slot 3, thunk 0xc9c9e7).
-    ~cLogService() override;
-    cLogService(const cLogService &) = delete;
-    cLogService &operator=(const cLogService &) = delete;
+    ~cService() noexcept override;
+    cService(const cService &) = delete;
+    cService &operator=(const cService &) = delete;
 
     // cIGZUnknown, every face (the +4 / +0x1c ones through the compiler's thunks: QueryInterface 0xc9e0d2 / 0xc9e0da)
-    bool QueryInterface(uint32_t riid, void **ppv) override; // 0xc9e0a7 (ServiceQueryInterface)
-    uint32_t AddRef() override;                              // shared 0x1cc320 (the service part's)
-    uint32_t Release() override;                             // shared 0x1cd7a0 (the service part's)
+    // 0xc9e0a7 (ret 8): id 0x09b69c46 stores the cIService face (null stays null) without a null check on ppv and
+    // AddRefs; other ids go to cRZSystemService::QueryInterface.
+    bool QueryInterface(uint32_t riid, void **ppv) override;
+    uint32_t AddRef() override;  // shared 0x1cc320 (the service part's)
+    uint32_t Release() override; // shared 0x1cd7a0 (the service part's)
 
     // cIGZSystemService
-    // 0xc9db60 (slot 8): once only (mField20), registers this with the framework (its slot 9). Always true.
+    // 0xc9db60 (slot 8): once only (mRegisteredForTick), adds this to the framework's tick list. Always true.
     bool Init() override;
-    // 0xc9e82f (slot 9): StopOutputThread, unregisters from the framework (its slot 10) if registered, then
-    // empties the three lists under the lock. Always true.
+    // 0xc9e82f (slot 9): StopOutputThread, takes this off the tick list if it was put there, then empties the three
+    // lists under the output lock. Always true.
     bool Shutdown() override;
-    // 0xc9dd3a (slot 10, ret 4): the cIService face's SetFrame (slot 26) with the argument, then its FlushOutputs
-    // (slot 29). Always true.
-    static constexpr int kServiceSlotTick = 26;
-    static constexpr int kServiceSlotFlush = 29;
-    bool OnTick(uint32_t arg) override;
+    // 0xc9dd3a (slot 10, ret 4): SetFrame (cIService slot 26) with the argument, then FlushOutputs (slot 29), both
+    // through the table. Always true.
+    bool OnTick(uint32_t frame) override;
 
-    // cIService (the bodies at the RVAs of the free functions below)
+    // cIService
+    // Slots 3 (0xc9e943, ret 4) and 4 (0xc9dd21, ret 4): LevelText and ParseLevelText.
     const char *LevelName(int32_t level) override;
     int32_t ParseLevelName(const char *text) override;
+    // Slot 5, 0xc9ceda (ret 8): AliasMap::Add on the service's alias table.
     void AddAlias(const char *key, const char *value) override;
+    // Slots 6 (0xc9cb65) and 10 (0xc9caf5) (ret 4): when no formatter (filter) of that name exists, makes one (its
+    // name set; a formatter also gets the alias table and time stamp), holds a reference across adding it to the list
+    // (so the list's copy is the only reference left), and returns.
     void AddFormatter(const char *name) override;
+    // Slot 7, 0xc9e3ea (ret 0xc): formatter `name`, held across its SetFormat(index, format).
     void SetFormatterFormat(const char *name, uint32_t index, const char *format) override;
     void SetLevelLimit(uint32_t level) override; // shared_vf_14a260 (+0x24 of the service = +8 of the face)
+    // Slots 9 (0xc9e2da) and 20 (0xc9e6d7) (ret 0xc): sets `group`'s level on every filter whose name matches
+    // `pattern` (RZWildcard::MatchCase, not case-sensitive), or on the filter of every output whose name matches.
+    // Filters are asked for cIGZLogFilterGroupLevels first. While mCollectGroups is set, `group` is first recorded
+    // in the name table (RecordGroupName). 1 when anything matched (slot 20: any output, even one whose filter
+    // declines the interface).
     uint8_t SetFilterGroupLevel(const char *pattern, const char *group, int32_t level) override;
     void AddFilter(const char *name) override;
-    uint8_t AddOutput(const char *name, void *output) override;
+    // Slot 11, 0xc9cc74 (ret 8): adds the output back end `output` as `name`; 0 (nothing done) when an output of that
+    // name (_stricmp) is already listed. The filter is the output's own, else the service's of that name, else a
+    // clone of the default filter named `name` and listed; the formatter likewise. The output gets its name, formatter
+    // and filter and is enabled, then is listed. All under the output lock; 1.
+    uint8_t AddOutput(const char *name, cIOutputBackEnd *output) override;
+    // Slot 12, 0xc9d3f5 (ret 8): under the output lock, output `name` is asked for cIOutputBackEnd into *ppv; returns
+    // whether it answered, 0 when there is no such output.
     uint8_t QueryOutput(const char *name, void **ppv) override;
+    // Slot 13, 0xc9e101 (ret 4): under the output lock, removes the first output called `name`; true when there was one.
     bool RemoveOutput(const char *name) override;
+    // Slot 14, 0xc9e0e2: under the output lock, empties the list of outputs. Returns what the unlock returns.
     uint32_t ClearOutputs() override;
-    void OutputSlot12(const char *name, uint32_t arg) override;
+    // Slots 15 (0xc9e5fb), 18 (0xc9e669) and 19 (0xc9e7f2) (ret 8): output `name`, held across one setter.
+    void SetOutputEnabled(const char *name, uint32_t enabled) override;
+    // Slots 16 (0xc9e62b) and 17 (0xc9e699) (ret 8): output `name`, held across setting its filter (formatter) to
+    // the one called `filter` (`formatter`), looked up after the AddRef; null when there is none.
     void SetOutputFilter(const char *name, const char *filter) override;
     void SetOutputFormatter(const char *name, const char *formatter) override;
-    void OutputSlot16(const char *name, uint32_t arg) override;
-    void OutputSlot14(const char *name, uint32_t arg) override;
+    void SetOutputFlushInterval(const char *name, uint32_t interval) override;
+    void SetOutputSynchronous(const char *name, uint32_t synchronous) override;
     uint8_t SetOutputGroupLevel(const char *pattern, const char *group, int32_t level) override;
-    uint32_t AddStreamOutput(const char *name, void *stream) override;
-    uint32_t AddFileOutput(const char *name, const char *path, uint8_t append, uint8_t deferOpen) override;
+    // Slots 21 and 22, 0xc9ce52 / 0xc9caba: a new default (stream) or log file back end under `name`, given to AddOutput
+    // (slot 11, called through the table); its answer.
+    uint8_t AddStreamOutput(const char *name, cIGZOStream *stream) override;
+    uint8_t AddFileOutput(const char *name, const char *path, uint8_t append, uint8_t deferOpen) override;
+    // Lane LZ (src/rz/nGZLogLifetime.size.cpp). Slot 23, 0xc9d505 (ret 4): turns the file name `name` into a
+    // time-stamped one: "<stem> <date> <clock>.<extension>", the date ("%Y/%m/%d") with '/' and the clock
+    // ("%H:%M:%S:mmm") with ':' written as '.', from a copy of the service's time stamp. The extension is the text from
+    // the last '.' on (the dot included, so the result has two); the stem loses the character before that dot.
     void TimestampedName(cIGZString *name) override;
-    void WriteConfig(void *stream) override;
+    // Slot 24, 0xc9eded (ret 4; a thunk to the body at 0xc9edf5): the configuration text on `stream`: the group names
+    // (name lock) and presets, then every formatter's and filter's own text, then every output's (output lock), each
+    // section under its header line.
+    void WriteConfig(cIGZOStream *stream) override;
+    // Slot 25, 0xc9d374 (ret 8): does nothing for a null callback; otherwise, under the name lock, calls
+    // callback(arg, name) for every name in the name table, in the table's list order.
     void EnumerateNames(void *arg, NameCallback callback) override;
     void SetFrame(uint32_t frame) override; // shared_vf_470710 (+0xc0 of the service = +0xa4 of the face)
-    uint8_t Log(uint32_t arg, int32_t level) override;
+    // Slot 27, 0xc9db7e (ret 8): unless the level is above the limit (signed) or logging is off (the game's byte
+    // global), a record on the stack (SetLevel(level, group)) is offered, under the output lock, to each output
+    // (AcceptFirst) until one answers nonzero. 1 when one did.
+    uint8_t Log(const char *group, int32_t level) override;
+    // Lane LZ. Slot 28, 0xc9dd56 (ret 0x18): the write path. Nothing unless the service runs; the group is recorded in
+    // the name table while mCollectGroups is set; nothing unless Log (slot 27) accepts (group, level), nor on the
+    // output thread itself. Per thread a nesting count (mNesting, its lock) bounds re-entry by the game's dword global
+    // 0x1085da4. Otherwise WriteRecord. The writing (constructing) thread then flushes (slot 29).
     void Write(const char *file, uint32_t line, const char *group, int32_t level, const char *format,
                va_list args) override;
+    // Slot 29, 0xc9d04d: under the output lock, every output's Flush in order. Returns what the unlock returns.
     uint32_t FlushOutputs() override;
 
-    void StartOutputThread();      // 0xc9e880: AddRef this, name the thread, start it on kThreadProc
-    // 0xc9e8b9: clears the running flag, signals the thread signal (its slot 1), waits for the thread (its
-    // slot 8 with -1), flushes the outputs (cIService slot 29) and releases this (slot 2, which is the
-    // reference StartOutputThread took). Returns what the release returns.
+    // 0xc9e8eb (__cdecl): the text for a log level: levels 0, 2, 3, 4, 5, 6 and 7 are "NONE", "ERROR", "WARNING",
+    // "ALWAYS", "INFO", "DEBUG" and "ALL" (game string globals); any other level (1 included) gives the game's empty string.
+    static const char *__cdecl LevelText(int32_t level);
+    // 0xc9dc38 (__cdecl): the level a text names: -1 for null; otherwise the first of those texts (in the order 2, 3,
+    // 4, 5, 6, 0, 7) that the argument contains, case-insensitively, or -1.
+    static int32_t __cdecl ParseLevelText(const char *text);
+
+    // The lookups by name (ret 4): the first element of the list whose name matches case-insensitively (_stricmp),
+    // or null. The end of the list is read again on every pass.
+    cIOutputBackEnd *FindOutput(const char *name);     // 0xc9d4bc
+    cIGZLogFilter *FindFilter(const char *name);       // 0xc9d2bc
+    cIGZLogFormatter *FindFormatter(const char *name); // 0xc9d2ef
+
+    void StartOutputThread(); // 0xc9e880: AddRef this, name the thread, start it on ThreadEntry
+    // 0xc9e8b9: clears the running flag, signals the thread, waits for it (no time-out), flushes the outputs (cIService
+    // slot 29) and releases this (the reference StartOutputThread took). Returns what the release returns.
     uint32_t StopOutputThread();
 
     // Lane LZ (src/rz/nGZLogLifetime.size.cpp).
-    static constexpr uint32_t kMaxNestingRva = 0x1085da4; // game dword global: writes nested deeper are dropped
-    // 0xc9e159: the output thread's loop. Records its thread id (+0x9c); while running, or while the last pass
-    // left records queued, waits on the signal (its slot 3, -1) and, when that answers 1, under the queue lock
-    // (+0xa0) takes as many records as were queued when it started, each from the front: held (AddRef), handed
-    // to every output that is not synchronous (its slot 15 false) and accepts it (slot 4) for output (slot 5),
-    // each output's calls inside catch(...), under the output lock (+0x90); then returned to the pool and
-    // released. An empty queue resets the signal (its slot 6).
+    // 0xc9e159: the output thread's loop. Records its thread id; while running, or while the last pass left records
+    // queued, waits on the signal (no time-out) and, when that answers 1, under the queue lock takes as many records as
+    // were queued when it started, each from the front: held (AddRef), handed to every output that is not synchronous
+    // and accepts it (Accept) for output (Output), each output's calls inside catch(...), under the output lock; then
+    // returned to the pool and released. An empty queue resets the signal.
     void OutputThread();
     // 0xc9e8ab (ret 4): the thread procedure StartOutputThread passes: OutputThread on `service`, then 0.
     static uint32_t __stdcall ThreadEntry(void *service);
-    // 0xc9d020 (ret 4): under the pool lock (+0xe0) the record goes back on the pool's list (push_back).
-    void ReturnRecord(void *record);
+    // 0xc9d020 (ret 4): under the pool lock the record goes back on the pool's list (push_back).
+    void ReturnRecord(cGZLogRecord *record);
 
-    // The members that clean up after themselves: the hook-shaped types with the calls the original's constructor and
-    // destructor make on them (the declaration order is the original's construction order, so the compiler's
-    // destruction order is the original's too).
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
-    struct OwnedSignal : cRZThreadSignal { // an auto-reset event
-        OwnedSignal() { Construct(1); }
-        ~OwnedSignal() { Destruct(); }
-        OwnedSignal(const OwnedSignal &) = delete;
-        OwnedSignal &operator=(const OwnedSignal &) = delete;
-    };
-    struct OwnedThread : cRZThread {
-        OwnedThread() { Construct(); }
-        ~OwnedThread(); // appdebugger::DestroyThread
-        OwnedThread(const OwnedThread &) = delete;
-        OwnedThread &operator=(const OwnedThread &) = delete;
-    };
-    struct HeldObject : RZUnknownSlot { // released (slot 2) when set
-        HeldObject() { mObject = nullptr; }
-        ~HeldObject();
-        HeldObject(const HeldObject &) = delete;
-        HeldObject &operator=(const HeldObject &) = delete;
-    };
-    struct HeldWord { // an object kept as a dword, released (slot 2) when set
-        uint32_t mValue = 0;
-        HeldWord() = default;
-        ~HeldWord();
-        HeldWord(const HeldWord &) = delete;
-        HeldWord &operator=(const HeldWord &) = delete;
-        HeldWord &operator=(uint32_t value) { mValue = value; return *this; }
-        operator uint32_t() const { return mValue; }
-    };
+private:
+    // Records `group` in the name table while mCollectGroups is set, unless it is "NoGroup" or "AnyGroup" (inlined in
+    // slots 9 and 20).
+    void RecordGroupName(const char *group);
+    // Slot 28's record: the number, text, times and frame, offered to every output (inlined in 0xc9dd56).
+    void WriteRecord(const char *file, uint32_t line, const char *group, int32_t level, const char *format, va_list args,
+                     uint32_t threadId);
 
-    uint8_t mField20 = 0;          // 0x20 registered with the framework
-    uint8_t mPad21[3];
-    uint32_t mField24 = 7;         // 0x24 the level limit (SetLevelLimit)
-    OwnedLock mLock28;             // 0x28
-    NameSet mNames;                // 0x30
-    uint32_t mQueueCount = 0;      // 0x50
-    std::vector<void *> mQueue;   // 0x54 reserved for 2 * mRecordCount entries, left empty
-    std::vector<RefHolder> mOutputs;    // 0x60
-    std::vector<RefHolder> mFilters;    // 0x6c
-    std::vector<RefHolder> mFormatters; // 0x78
-    HeldWord mField84;             // 0x84 cleared; an object the destructor releases (slot 2) when set
-    HeldObject mFormatter;         // 0x88 the default formatter (cLogFormatterText)
-    HeldObject mFilter;            // 0x8c the default filter (cLogFilterGroupLevels)
-    OwnedLock mLock90;             // 0x90
-    uint32_t mThreadId;            // 0x98 the constructing thread
-    uint32_t mOutputThreadId;      // 0x9c cleared
-    OwnedLock mLockA0;             // 0xa0
-    OwnedSignal mSignal;           // 0xa8 auto-reset event
-    OwnedThread mThread;           // 0xb0
-    uint8_t mOutputRunning;        // 0xb8 set to 1 at the end of the constructor
-    uint8_t mPadB9[3];
-    int32_t mRecordCount = 100;    // 0xbc
-    uint32_t mFrame = 0;           // 0xc0 (SetFrame)
-    std::map<uint32_t, uint32_t> mNesting; // 0xc4
-    OwnedLock mLockCC;             // 0xcc
-    cLogTimestamp *mTimestamp;     // 0xd4
-    cLogProcessInfo *mProcessInfo; // 0xd8
-    uint32_t mRecordNumber;        // 0xdc cleared
-    OwnedLock mLockE0;             // 0xe0
-    std::vector<void *> mRecords;  // 0xe8 the record pool (mRecordCount cLogRecord, each AddRef'd once)
-    uint8_t mCollectGroups = 1;    // 0xf4 group names given to the write path and the level setters are recorded
-    uint8_t mPadF5[3];
-    AliasMap *mAliases;            // 0xf8 format name -> format text
+public:
+    // The declaration order is the original's construction order, so the compiler's destruction order is the
+    // original's too.
+    bool mRegisteredForTick = false;           // 0x20 Init put this on the framework's tick list
+    uint32_t mLevelLimit = 7;                  // 0x24 the level Log accepts up to (SetLevelLimit)
+    cRZCriticalSection mNamesLock;             // 0x28 the name table and the alias table's presets
+    NameSet mNames;                            // 0x30 group names seen
+    uint32_t mQueueCount = 0;                  // 0x50
+    RecordList mQueue;                         // 0x54 reserved for 2 * mRecordCount entries, left empty
+    OutputList mOutputs;                       // 0x60
+    FilterList mFilters;                       // 0x6c
+    FormatterList mFormatters;                 // 0x78
+    // Unused: the constructor (0xc9c309) clears this reference and the destructor (0xc9c843) releases it; nothing sets
+    // it.
+    cRZAutoRefCount<cIGZUnknown> mUnidentified84; // 0x84
+    cRZAutoRefCount<cIGZLogFormatter> mFormatter; // 0x88 the default formatter (cGZLogFormatterText)
+    cRZAutoRefCount<cIGZLogFilter> mFilter;       // 0x8c the default filter (cGZLogFilterGroupLevels)
+    cRZCriticalSection mOutputsLock;           // 0x90 the three lists
+    uint32_t mThreadId;                        // 0x98 the constructing thread
+    uint32_t mOutputThreadId;                  // 0x9c cleared
+    cRZCriticalSection mQueueLock;             // 0xa0
+    cRZThreadSignal mSignal{1};                // 0xa8 a manual-reset event (the output thread resets it when the queue empties)
+    cRZThread mThread;                         // 0xb0
+    bool mOutputRunning;                       // 0xb8 set at the end of the constructor
+    int32_t mRecordCount = 100;                // 0xbc
+    uint32_t mFrame = 0;                       // 0xc0 (SetFrame)
+    std::map<uint32_t, uint32_t> mNesting;     // 0xc4 per thread id, how deep Write is
+    cRZCriticalSection mNestingLock;           // 0xcc
+    cLogTimestamp *mTimestamp;                 // 0xd4
+    cLogProcessInfo *mProcessInfo;             // 0xd8
+    uint32_t mRecordNumber;                    // 0xdc cleared
+    cRZCriticalSection mPoolLock;              // 0xe0
+    RecordList mRecords;                       // 0xe8 the record pool (mRecordCount cGZLogRecord, each AddRef'd once)
+    bool mCollectGroups = true;                // 0xf4 group names given to the write path and the level setters are recorded
+    AliasMap *mAliases;                        // 0xf8 format name -> format text
 };
-static_assert(sizeof(cLogService) == cLogService::kSize, "cLogService size");
-static_assert(offsetof(cLogService, mServiceId) == 0xc && offsetof(cLogService, mField20) == 0x20, "cLogService layout: the service part at +0");
-static_assert(offsetof(cLogService, mField24) == 0x24 && offsetof(cLogService, mField84) == 0x84 && offsetof(cLogService, mOutputRunning) == 0xb8, "cLogService layout");
-static_assert(offsetof(cLogService, mFrame) == 0xc0 && offsetof(cLogService, mCollectGroups) == 0xf4, "cLogService layout");
-static_assert(offsetof(cLogService, mNames) == 0x30 && offsetof(cLogService, mQueue) == 0x54 && offsetof(cLogService, mOutputs) == 0x60, "cLogService layout");
-static_assert(offsetof(cLogService, mFormatter) == 0x88 && offsetof(cLogService, mLock90) == 0x90 && offsetof(cLogService, mSignal) == 0xa8, "cLogService layout");
-static_assert(offsetof(cLogService, mThread) == 0xb0 && offsetof(cLogService, mNesting) == 0xc4 && offsetof(cLogService, mTimestamp) == 0xd4, "cLogService layout");
-static_assert(offsetof(cLogService, mRecords) == 0xe8 && offsetof(cLogService, mAliases) == 0xf8, "cLogService layout");
+static_assert(sizeof(cService) == cService::kSize, "cService size");
+static_assert(offsetof(cService, mServiceId) == 0xc && offsetof(cService, mRegisteredForTick) == 0x20, "cService layout: the service part at +0");
+static_assert(offsetof(cService, mLevelLimit) == 0x24 && offsetof(cService, mUnidentified84) == 0x84 && offsetof(cService, mOutputRunning) == 0xb8, "cService layout");
+static_assert(offsetof(cService, mFrame) == 0xc0 && offsetof(cService, mCollectGroups) == 0xf4, "cService layout");
+static_assert(offsetof(cService, mNames) == 0x30 && offsetof(cService, mQueue) == 0x54 && offsetof(cService, mOutputs) == 0x60, "cService layout");
+static_assert(offsetof(cService, mFormatter) == 0x88 && offsetof(cService, mOutputsLock) == 0x90 && offsetof(cService, mSignal) == 0xa8, "cService layout");
+static_assert(offsetof(cService, mThread) == 0xb0 && offsetof(cService, mNesting) == 0xc4 && offsetof(cService, mTimestamp) == 0xd4, "cService layout");
+static_assert(offsetof(cService, mRecords) == 0xe8 && offsetof(cService, mAliases) == 0xf8, "cService layout");
 
-// ---- cIService methods ---------------------------------------------------------------------------
-// Slots of the cIService vtable (0xeb4674) at service + 0x1c: `sub` is that subobject, the service is
-// sub - 0x1c. __thiscall; written as __fastcall with a dummy edx.
-
-// Slot 5, 0xc9ceda (ret 8): AddAliasText on the service's alias table (key, value).
-void __fastcall ServiceAddAlias(void *sub, void *edx, const char *key, const char *value);
-// Slot 14, 0xc9e0e2: with the lock at +0x90 held (vtable slots 1 and 2 of the lock object), empties the
-// list of output back ends (each released). Returns what the lock's slot 2 (unlock) returns.
-uint32_t __fastcall ServiceClearOutputs(void *sub, void *edx);
-// Slot 29, 0xc9d04d: with the same lock held, calls slot 21 of every output back end in order. Returns
-// what the unlock returns.
-uint32_t __fastcall ServiceFlushOutputs(void *sub, void *edx);
-
-// The service's lookups by name (__thiscall on the service itself, ret 4): the first element of the list
-// whose name matches case-insensitively (_stricmp), or null. The name comes from slot 11 of an output back
-// end (its text) and slot 7 of a filter or formatter. The end of the list is read again on every pass.
-void *__fastcall FindOutput(cLogService *service, void *edx, const char *name);     // 0xc9d4bc (outputs, +0x60)
-void *__fastcall FindFilter(cLogService *service, void *edx, const char *name);     // 0xc9d2bc (filters, +0x6c)
-void *__fastcall FindFormatter(cLogService *service, void *edx, const char *name);  // 0xc9d2ef (formatters, +0x78)
-
-// 0xc9f33e (__thiscall, ret 8): vector<RefHolder>::erase: the elements after `where` are copy-assigned down
-// (AddRef the new, release the old), the last one is destroyed (released) and the list shortens by one;
-// *out receives `where`.
-void __fastcall EraseRef(std::vector<RefHolder> *self, void *edx, RefHolder **out, RefHolder *where);
-
-// Level names. 0xc9e8eb (__cdecl): the text for a log level: levels 0, 2, 3, 4, 5, 6 and 7 read game string
-// globals (0x1085d94, 0x1085d6c, 0x1085d74, 0x1085d7c, 0x1085d84, 0x1085d8c, 0x1085d64); any other level
-// (1 included) gives an empty string. 0xc9dc38 (__cdecl): the level a text names: -1 for null; otherwise
-// the first of those texts (in the order 2, 3, 4, 5, 6, 0, 7) that the argument contains, case-insensitively,
-// or -1. Slots 3 (0xc9e943, ret 4) and 4 (0xc9dd21, ret 4) of the cIService vtable forward to them.
-const char *__cdecl LevelName(int32_t level);
-int32_t __cdecl ParseLevelName(const char *text);
-const char *__fastcall ServiceLevelName(void *sub, void *edx, int32_t level);
-int32_t __fastcall ServiceParseLevelName(void *sub, void *edx, const char *text);
-
-// 0xc9cb65 slot 6 / 0xc9caf5 slot 10 (ret 4): when no formatter (filter) of that name exists, makes one
-// (new, constructor, slot 6 = its name; a formatter also gets the alias table and time stamp), holds a
-// reference across adding it to the list (so the list's copy is the only reference left), and returns.
-void __fastcall ServiceAddFormatter(void *sub, void *edx, const char *name);
-void __fastcall ServiceAddFilter(void *sub, void *edx, const char *name);
-// 0xc9db7e slot 27 (ret 8; arguments are the record's second value, then the level): builds a record on the stack (constructor, SetLevel(level, arg)) unless the level
-// is above the service's limit (+0x24 of the service, signed) or logging is disabled (byte global); with the
-// lock held offers it to each output back end (its slot 3) until one answers nonzero. 1 when one did.
-uint8_t __fastcall ServiceLog(void *sub, void *edx, uint32_t arg, int32_t level);
-
-// More cIService slots (`sub` as above). Each looks an object up by name and, when found, holds a reference
-// (AddRef, slot 1) across one call through its vtable and then releases it (slot 2).
-//  0xc9e3ea slot 7  (ret 0xc): formatter `name`, its slot 3 (index, format name)
-//  0xc9e5fb slot 15 (ret 8):   output `name`, its slot 12 (arg)
-//  0xc9e669 slot 18 (ret 8):   output `name`, its slot 16 (arg)
-//  0xc9e7f2 slot 19 (ret 8):   output `name`, its slot 14 (arg)
-//  0xc9e62b slot 16 (ret 8):   output `name`, its slot 9 (the filter called `filter`, looked up after the AddRef)
-//  0xc9e699 slot 17 (ret 8):   output `name`, its slot 7 (the formatter called `formatter`)
-void __fastcall ServiceSetFormatterFormat(void *sub, void *edx, const char *name, uint32_t index, const char *format);
-void __fastcall ServiceOutputSlot12(void *sub, void *edx, const char *name, uint32_t arg);
-void __fastcall ServiceOutputSlot16(void *sub, void *edx, const char *name, uint32_t arg);
-void __fastcall ServiceOutputSlot14(void *sub, void *edx, const char *name, uint32_t arg);
-void __fastcall ServiceSetOutputFilter(void *sub, void *edx, const char *name, const char *filter);
-void __fastcall ServiceSetOutputFormatter(void *sub, void *edx, const char *name, const char *formatter);
-// 0xc9d374 slot 25 (ret 8): does nothing for a null callback; otherwise, with the lock at +0x28 held, calls
-// callback(arg, name) (__stdcall) for every name in the service's name table, in the table's list order.
-void __fastcall ServiceEnumerateNames(void *sub, void *edx, void *arg, NameCallback callback);
-// 0xc9d3f5 slot 12 (ret 8): with the lock held, the output called `name` is asked for interface 0x49b84afb
-// into *ppv (its slot 0); returns the byte it answered with (not normalised to 0/1), 0 when there is no such output. 0xc9e101 slot 13 (ret 4):
-// with the lock held, removes the output called `name` from the list (EraseRef); true when there was one.
-uint8_t __fastcall ServiceQueryOutput(void *sub, void *edx, const char *name, void **ppv);
-bool __fastcall ServiceRemoveOutput(void *sub, void *edx, const char *name);
-// 0xc9ce52 slot 21 (ret 8): a new default back end (cLogDefaultOutputBackEnd) named `name` on `stream`, handed to
-// slot 11 (add an output) as (name, back end). 0xc9caba slot 22 (ret 0x10): the same with a log file back end
-// (cLogFileOutputBackEnd: path, append, deferOpen). Both return what slot 11 returns (a failed allocation hands
-// it null).
-uint32_t __fastcall ServiceAddStreamOutput(void *sub, void *edx, const char *name, void *stream);
-uint32_t __fastcall ServiceAddFileOutput(void *sub, void *edx, const char *name, const char *path, uint8_t append, uint8_t deferOpen);
-// 0xc9cc74 slot 11 (ret 8): adds the output back end `output` as `name`; 0 (nothing done) when an output of that name
-// (slot 11, _stricmp) is already listed. The filter is the output's own (slot 8), else the service's of that name,
-// else a clone (slot 8) of the default filter (+0x8c) named `name` (slot 6) and listed; the formatter likewise
-// (output slot 6, the default at +0x88). The output gets its text (slot 10), formatter (7), filter (9) and is
-// enabled (12, 1), then is listed. All under the lock at +0x90; 1.
-uint8_t __fastcall ServiceAddOutput(void *sub, void *edx, const char *name, void *output);
-// 0xc9e2da slot 9 / 0xc9e6d7 slot 20 (ret 0xc): sets `group`'s level on every filter whose name (slot 7) matches
-// `pattern` (RZWildcard::MatchCase, not case-sensitive), or on the filter of every output whose text (slot 11)
-// matches. Filters are asked for interface 0xaca92697 first (their slot 0); the set is its slot 9. While the flag
-// at +0xf4 is set, `group` is first recorded in the name table (lock +0x28) unless it is the "NoGroup" or
-// "AnyGroup" text (game pointers 0x1085d98 / 0x1085d9c, _stricmp). 1 when anything matched (slot 20: any output,
-// even one whose filter declines the interface).
-uint8_t __fastcall ServiceSetFilterGroupLevel(void *sub, void *edx, const char *pattern, const char *group, int32_t level);
-uint8_t __fastcall ServiceSetOutputGroupLevel(void *sub, void *edx, const char *pattern, const char *group, int32_t level);
-// 0xc9d07a (ret 8, ecx unused): `out` = `text` in double quotes, line breaks and tabs written as \n and \t; returns
-// `out`.
-cRZString *__fastcall QuoteText(void *ecx, void *edx, const cRZString *text, cRZString *out);
-// 0xc9ead7 (__thiscall on the alias table, ret 4): a "logPreset <name> <quoted text>" line on `stream` (slots 14
-// and 15) for every alias, in the table's order.
-void __fastcall WritePresets(AliasMap *aliases, void *edx, void *stream);
-// 0xc9eded slot 24 (ret 4; a thunk to the body at 0xc9edf5): the configuration text on `stream`: the group names
-// (lock +0x28) and presets, then every formatter's and filter's own text (their slot 5), then every output's
-// (slot 19, lock +0x90), each section under its header line.
-void __fastcall ServiceWriteConfig(void *sub, void *edx, void *stream);
-
-// Lane LZ (src/rz/nGZLogLifetime.size.cpp).
-// 0xc9d505 slot 23 (ret 4): turns the file name `name` into a time-stamped one (its slot 16 assigns the result):
-// "<stem> <date> <clock>.<extension>", the date ("%Y/%m/%d") with '/' and the clock ("%H:%M:%S:mmm") with ':'
-// written as '.', from a copy of the service's time stamp. The extension is the text from the last '.' on
-// (the dot included, so the result has two); the stem loses the character before that dot.
-void __fastcall ServiceTimestampedName(void *sub, void *edx, cIGZString *name);
-// 0xc9dd56 slot 28 (ret 0x18): the write path. Nothing unless the service runs (primary slot 6); the group is
-// recorded in the name table while +0xf4 is set; nothing unless slot 27 accepts (group, level), nor on the output
-// thread itself. Per thread a nesting count (+0xc4, lock +0xcc) bounds re-entry by the game global
-// kMaxNestingRva. Otherwise: the next record number, the text (`format` as is without `args`, else FormatText
-// into a 1 KB buffer), the CPU and stamp times and the frame go into a record on the stack, which every output
-// that accepts it (its slot 4) is given (slot 5) after its time since the last record (slots 22 / 23), each
-// output inside catch(...), under the lock at +0x90. The writing (constructing) thread flushes (slot 29).
-void __fastcall ServiceWrite(void *sub, void *edx, const char *file, uint32_t line, const char *group, int32_t level,
-                             const char *format, va_list args);
 // 0xc9d22a (__cdecl): `format` printed into `buffer` (_vsnprintf). A text of exactly `size` characters (no room
 // for the NUL) is printed again into a new block (malloc) of size + 1; a -1 answer (too long) prints into blocks
 // of twice the size (the previous one freed) until it fits or the size reaches 100000 (the last attempt's block
 // is returned anyway). Returns the text's buffer.
 char *__cdecl FormatText(char *buffer, uint32_t size, const char *format, va_list args);
 
-namespace thunks {
-// 0xc9c9e7 (ret 4): the service's deleting destructor seen from the cRZUnknown base at +4.
-cLogService *__fastcall ServiceDeletingFromUnknown(void *self, void *edx, uint32_t flags);
-} // namespace thunks
+// The hooks' entry points for the class's members (docs/standalone-shape.md): `this` in ecx, the dummy edx, qualified
+// calls. The cIService slots take that face (the service is at face - 0x1c).
+struct cServiceAdapters {
+    static cService *__fastcall Construct(void *memory, void *);                     // 0xc9c309
+    static void __fastcall Destruct(cService *self, void *);                         // 0xc9c843
+    static cService *__fastcall DeletingDestructor(cService *self, void *, uint32_t flags); // 0xc9ca98
+    static cService *__fastcall DeletingDestructorFromUnknown(rz::cRZUnknownMT *unknown, void *, uint32_t flags); // 0xc9c9e7
+    static bool __fastcall QueryInterface(cService *self, void *, uint32_t riid, void **ppv);   // 0xc9e0a7
+    static bool __fastcall QueryInterfaceFromUnknown(rz::cRZUnknownMT *unknown, void *, uint32_t riid, void **ppv); // 0xc9e0d2
+    static bool __fastcall QueryInterfaceFromService(cIService *face, void *, uint32_t riid, void **ppv); // 0xc9e0da
+    static bool __fastcall Init(cService *self, void *);                             // 0xc9db60
+    static bool __fastcall Shutdown(cService *self, void *);                         // 0xc9e82f
+    static bool __fastcall OnTick(cService *self, void *, uint32_t frame);           // 0xc9dd3a
+    // 0xc9f33e (ret 8): the library's vector erase, one copy the image's linker folded for all three lists: the
+    // elements after `where` are copy-assigned down, the last is destroyed and the list shortens by one; *out
+    // receives `where`. The hook row takes the cIGZUnknown instantiation, since the image passes any of the three
+    // (references to single-inheritance cIGZUnknown interfaces, the same layout and the same AddRef / Release).
+    template <class T>
+    static void __fastcall EraseOutput(std::vector<cRZAutoRefCount<T>> *list, void *, cRZAutoRefCount<T> **out,
+                                       cRZAutoRefCount<T> *where)
+    {
+        list->erase(list->begin() + (where - list->data()));
+        *out = where;
+    }
 
-// The hooks' entry points for the class's members (docs/standalone-shape.md): `this` in ecx, the dummy edx.
-struct cLogServiceAdapters {
-    static cLogService *__fastcall Construct(void *memory, void *edx);                     // 0xc9c309
-    static void __fastcall Destruct(cLogService *self, void *edx);                         // 0xc9c843
-    static cLogService *__fastcall DeletingDestructor(cLogService *self, void *edx, uint32_t flags); // 0xc9ca98
-    static bool __fastcall Init(cLogService *self, void *edx);                             // 0xc9db60
-    static bool __fastcall Shutdown(cLogService *self, void *edx);                         // 0xc9e82f
-    static bool __fastcall OnTick(cLogService *self, void *edx, uint32_t arg);             // 0xc9dd3a
+    static const char *__fastcall LevelName(cIService *face, void *, int32_t level);
+    static int32_t __fastcall ParseLevelName(cIService *face, void *, const char *text);
+    static void __fastcall AddAlias(cIService *face, void *, const char *key, const char *value);
+    static void __fastcall AddFormatter(cIService *face, void *, const char *name);
+    static void __fastcall SetFormatterFormat(cIService *face, void *, const char *name, uint32_t index, const char *format);
+    static uint8_t __fastcall SetFilterGroupLevel(cIService *face, void *, const char *pattern, const char *group, int32_t level);
+    static void __fastcall AddFilter(cIService *face, void *, const char *name);
+    static uint8_t __fastcall AddOutput(cIService *face, void *, const char *name, cIOutputBackEnd *output);
+    static uint8_t __fastcall QueryOutput(cIService *face, void *, const char *name, void **ppv);
+    static bool __fastcall RemoveOutput(cIService *face, void *, const char *name);
+    static uint32_t __fastcall ClearOutputs(cIService *face, void *);
+    static void __fastcall SetOutputEnabled(cIService *face, void *, const char *name, uint32_t enabled);
+    static void __fastcall SetOutputFilter(cIService *face, void *, const char *name, const char *filter);
+    static void __fastcall SetOutputFormatter(cIService *face, void *, const char *name, const char *formatter);
+    static void __fastcall SetOutputFlushInterval(cIService *face, void *, const char *name, uint32_t interval);
+    static void __fastcall SetOutputSynchronous(cIService *face, void *, const char *name, uint32_t synchronous);
+    static uint8_t __fastcall SetOutputGroupLevel(cIService *face, void *, const char *pattern, const char *group, int32_t level);
+    static uint8_t __fastcall AddStreamOutput(cIService *face, void *, const char *name, cIGZOStream *stream); // 0xc9ce52
+    static uint8_t __fastcall AddFileOutput(cIService *face, void *, const char *name, const char *path, uint8_t append,
+                                            uint8_t deferOpen);                            // 0xc9caba
+    static void __fastcall TimestampedName(cIService *face, void *, cIGZString *name);
+    static void __fastcall WriteConfig(cIService *face, void *, cIGZOStream *stream);
+    static void __fastcall EnumerateNames(cIService *face, void *, void *arg, NameCallback callback);
+    static uint8_t __fastcall Log(cIService *face, void *, const char *group, int32_t level);
+    static void __fastcall Write(cIService *face, void *, const char *file, uint32_t line, const char *group, int32_t level,
+                                 const char *format, va_list args);
+    static uint32_t __fastcall FlushOutputs(cIService *face, void *);
 };
 
 } // namespace nGZLog
+
+// cRZStdAdapter's table and constructor / destructor under C names (nGZLogLifetime.size.cpp, /alternatename): the hook rows
+// call them directly.
+extern "C" const OwnedVTable ts2_nGZLog_cRZStdAdapter_vftable; // ??_7cRZStdAdapter@nGZLog@@6B@
+extern "C" const uint8_t nGZLog_cRZStdAdapter_Constructor;      // 0xc9c2e2
+extern "C" const uint8_t nGZLog_cRZStdAdapter_Destructor;       // 0xc9c829
+inline const void *nGZLog::cRZStdAdapter::OwnVTable() { return &ts2_nGZLog_cRZStdAdapter_vftable; }
+
+// The record's, formatter's and filter's own tables under C names (nGZLog.size.cpp, /alternatename).
+extern "C" const OwnedVTable ts2_nGZLog_cGZLogRecord_vftable, ts2_nGZLog_cGZLogRecord_unknown_vftable;
+extern "C" const OwnedVTable ts2_nGZLog_cGZLogFormatterText_vftable, ts2_nGZLog_cGZLogFormatterText_unknown_vftable;
+extern "C" const OwnedVTable ts2_nGZLog_cGZLogFilterGroupLevels_vftable, ts2_nGZLog_cGZLogFilterGroupLevels_unknown_vftable;
+inline const void *nGZLog::cGZLogRecord::OwnVTable() { return &ts2_nGZLog_cGZLogRecord_vftable; }
+inline const void *nGZLog::cGZLogRecord::OwnUnknownVTable() { return &ts2_nGZLog_cGZLogRecord_unknown_vftable; }
+inline const void *nGZLog::cGZLogFormatterText::OwnVTable() { return &ts2_nGZLog_cGZLogFormatterText_vftable; }
+inline const void *nGZLog::cGZLogFormatterText::OwnUnknownVTable() { return &ts2_nGZLog_cGZLogFormatterText_unknown_vftable; }
+inline const void *nGZLog::cGZLogFilterGroupLevels::OwnVTable() { return &ts2_nGZLog_cGZLogFilterGroupLevels_vftable; }
+inline const void *nGZLog::cGZLogFilterGroupLevels::OwnUnknownVTable() { return &ts2_nGZLog_cGZLogFilterGroupLevels_unknown_vftable; }
+
+// The service's own tables at +0 and on its cIService face, under C names (nGZLog.size.cpp, /alternatename).
+extern "C" const OwnedVTable ts2_nGZLog_cService_vftable, ts2_nGZLog_cService_service_vftable;
+inline const void *nGZLog::cService::OwnVTable() { return &ts2_nGZLog_cService_vftable; }
+inline const void *nGZLog::cService::OwnServiceVTable() { return &ts2_nGZLog_cService_service_vftable; }
+
+// The output back ends' tables, constructors and destructors under C names (nGZLogOutput.cpp, /alternatename): the
+// hook rows call the constructors and destructors directly.
+extern "C" const OwnedVTable ts2_nGZLog_cOutputBackEnd_vftable, ts2_nGZLog_cDefaultOutputBackEnd_vftable;
+extern "C" const OwnedVTable ts2_nGZLog_cGZLogFileOutputBackEnd_vftable, ts2_nGZLog_cW32CaptionOutputBackEnd_vftable;
+extern "C" const uint8_t nGZLog_cOutputBackEnd_Constructor, nGZLog_cOutputBackEnd_Destructor;               // 0xc9f372, 0xc9f3a8
+extern "C" const uint8_t nGZLog_cDefaultOutputBackEnd_Constructor, nGZLog_cDefaultOutputBackEnd_Destructor; // 0xc9f5df, 0xc9f65e
+extern "C" const uint8_t nGZLog_cGZLogFileOutputBackEnd_Constructor, nGZLog_cGZLogFileOutputBackEnd_Destructor;       // 0xc9f60a, 0xc9f669
+extern "C" const uint8_t nGZLog_cW32CaptionOutputBackEnd_Constructor, nGZLog_cW32CaptionOutputBackEnd_Destructor; // 0xc9b998, 0xc9b9c7
+inline const void *nGZLog::cOutputBackEnd::OwnVTable() { return &ts2_nGZLog_cOutputBackEnd_vftable; }
+inline const void *nGZLog::cDefaultOutputBackEnd::OwnVTable() { return &ts2_nGZLog_cDefaultOutputBackEnd_vftable; }
+inline const void *nGZLog::cGZLogFileOutputBackEnd::OwnVTable() { return &ts2_nGZLog_cGZLogFileOutputBackEnd_vftable; }
+inline const void *nGZLog::cW32CaptionOutputBackEnd::OwnVTable() { return &ts2_nGZLog_cW32CaptionOutputBackEnd_vftable; }

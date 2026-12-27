@@ -8,7 +8,7 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGraphicSystemDX.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 namespace nGZGraphic4 {
 
@@ -22,22 +22,23 @@ constexpr int32_t kCurrentDevice = -1;
 constexpr uint32_t kUnset = 0x3fffffff; // the mode search's "nothing yet" width, height and unused bits
 
 // A format's face for `iid`, released at once (the formats are static), or null.
-void *FaceOf(cIPixelFormat *format, uint32_t iid)
+template <class Face> Face *FaceOf(cIPixelFormat *format, uint32_t iid)
 {
     void *face = nullptr;
     format->QueryInterface(iid, &face);
     if (face) static_cast<cIGZUnknown *>(face)->Release();
-    return face;
+    return static_cast<Face *>(face);
 }
 
-// The ARGB face's slots (gz/PixelFormat.h, cPixelFormatARGB).
-int32_t BitsPerPixel(void *face) { return VirtualCall<int32_t(__thiscall *)(void *), 6>(face); }
-int32_t AlphaBits(void *face) { return VirtualCall<int32_t(__thiscall *)(void *), 11>(face); }
-int32_t UnusedBits(void *face) { return VirtualCall<int32_t(__thiscall *)(void *), 15>(face); }
-// The depth-stencil face's slots (cPixelFormatDepthStencil).
-int32_t DepthBits(void *face) { return VirtualCall<int32_t(__thiscall *)(void *), 11>(face); }
-bool IsFloatDepth(void *face) { return VirtualCall<bool(__thiscall *)(void *), 12>(face); }
-int32_t StencilBits(void *face) { return VirtualCall<int32_t(__thiscall *)(void *), 13>(face); }
+cIPixelFormatARGB *ArgbFaceOf(cIPixelFormat *format) { return FaceOf<cIPixelFormatARGB>(format, kArgbFaceIid); }
+
+// The searches compare the faces' bit counts signed.
+int32_t BitsPerPixel(const cIPixelFormatARGB *face) { return face->GetBitsPerPixel(); }
+int32_t AlphaBits(const cIPixelFormatARGB *face) { return int32_t(face->GetAlphaBits()); }
+int32_t UnusedBits(const cIPixelFormatARGB *face) { return int32_t(face->GetUnusedBits()); }
+int32_t DepthBits(const cIPixelFormatDepthStencil *face) { return int32_t(face->GetDepthBits()); }
+bool IsFloatDepth(const cIPixelFormatDepthStencil *face) { return face->IsFloatDepth() != 0; }
+int32_t StencilBits(const cIPixelFormatDepthStencil *face) { return int32_t(face->GetStencilBits()); }
 
 template <class Iterator> void ReleaseRange(const cIteratorRange<Iterator> &range)
 {
@@ -52,8 +53,8 @@ public:
     HeldService(uint32_t id, uint32_t iid)
     {
         mRef.mObject = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &mRef.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(id, iid, &mRef.mObject);
     }
     ~HeldService() { mRef.ReleaseObject(); }
     HeldService(const HeldService &) = delete;
@@ -78,7 +79,7 @@ bool __cdecl FindClosestDisplayMode(cDisplayMode *mode, cDisplayModeRange modes,
     cIDisplayModeIterator *const it = modes.mCurrent;
     cDisplayMode best{kUnset, kUnset, 0.0f, 0, nullptr};
     while (!it->IsEqual(modes.mEnd)) {
-        void *const argb = FaceOf(it->Get().mFormat, kArgbFaceIid);
+        cIPixelFormatARGB *const argb = ArgbFaceOf(it->Get().mFormat);
         if (it->Get().mWidth >= minWidth && it->Get().mHeight >= minHeight && BitsPerPixel(argb) >= minBits &&
             BitsPerPixel(argb) <= maxBits && it->Get().mRefresh >= minRefresh && it->Get().mRefresh <= maxRefresh) {
             const uint32_t width = it->Get().mWidth;
@@ -86,8 +87,8 @@ bool __cdecl FindClosestDisplayMode(cDisplayMode *mode, cDisplayModeRange modes,
             const uint32_t bestArea = best.mHeight * best.mWidth;
             uint32_t bestBits = 0, bestUnused = kUnset;
             if (best.mFormat) {
-                bestBits = uint32_t(BitsPerPixel(FaceOf(best.mFormat, kArgbFaceIid)));
-                bestUnused = uint32_t(UnusedBits(FaceOf(best.mFormat, kArgbFaceIid)));
+                bestBits = uint32_t(BitsPerPixel(ArgbFaceOf(best.mFormat)));
+                bestUnused = uint32_t(UnusedBits(ArgbFaceOf(best.mFormat)));
             }
             bool better = area < bestArea;
             if (!better && area == bestArea) {
@@ -111,9 +112,9 @@ bool __cdecl FindClosestDisplayMode(cDisplayMode *mode, cDisplayModeRange modes,
 cIPixelFormat *__cdecl FindClosestColorFormat(cPixelFormatRange formats, int32_t minBits, int32_t minAlphaBits)
 {
     cIPixelFormatIterator *const it = formats.mCurrent;
-    void *best = nullptr;
+    cIPixelFormatARGB *best = nullptr;
     while (!it->IsEqual(formats.mEnd)) {
-        void *const argb = FaceOf(it->Get(), kArgbFaceIid);
+        cIPixelFormatARGB *const argb = ArgbFaceOf(it->Get());
         if (argb && BitsPerPixel(argb) >= minBits && AlphaBits(argb) >= minAlphaBits) {
             bool better = !best || BitsPerPixel(argb) < BitsPerPixel(best);
             if (!better) {
@@ -131,16 +132,17 @@ cIPixelFormat *__cdecl FindClosestColorFormat(cPixelFormatRange formats, int32_t
         it->Next();
     }
     ReleaseRange(formats);
-    return static_cast<cIPixelFormat *>(best);
+    return best; // the answer is the face QueryInterface gave, not the iterator's pointer
 }
 
 cIPixelFormat *__cdecl FindClosestDepthFormat(cPixelFormatRange formats, int32_t minDepthBits, int32_t minStencilBits,
                                               bool floatDepth)
 {
     cIPixelFormatIterator *const it = formats.mCurrent;
-    void *best = nullptr;
+    cIPixelFormatDepthStencil *best = nullptr;
     while (!it->IsEqual(formats.mEnd)) {
-        void *const depth = FaceOf(it->Get(), kDepthStencilFaceIid);
+        cIPixelFormatDepthStencil *const depth =
+            FaceOf<cIPixelFormatDepthStencil>(it->Get(), kDepthStencilFaceIid);
         if (depth && DepthBits(depth) >= minDepthBits && StencilBits(depth) >= minStencilBits &&
             (!floatDepth || IsFloatDepth(depth))) {
             const bool better = !best || (IsFloatDepth(depth) && !IsFloatDepth(best)) ||
@@ -151,7 +153,7 @@ cIPixelFormat *__cdecl FindClosestDepthFormat(cPixelFormatRange formats, int32_t
         it->Next();
     }
     ReleaseRange(formats);
-    return static_cast<cIPixelFormat *>(best);
+    return best;
 }
 
 cIPixelFormat *__cdecl FindFormatLowerBound(cPixelFormatRange formats, cIPixelFormat *wanted)

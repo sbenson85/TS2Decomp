@@ -48,4 +48,18 @@ bool __cdecl MatchCase(const char *text, const char *pattern, uint8_t caseSensit
     return Match(loweredText.string.ToChar(), loweredPattern.string.ToChar());
 }
 
+bool __cdecl MatchCaseString(const cIGZString *text, const cIGZString *pattern, uint8_t caseSensitive)
+{
+    if (caseSensitive) {
+        const char *patternChars = pattern->ToChar();
+        const char *textChars = text->ToChar();
+        return Match(textChars, patternChars);
+    }
+    cRZString loweredText(*text);
+    cRZString loweredPattern(*pattern);
+    reinterpret_cast<cRZStringHelpers *>(&loweredText)->LowerCase();
+    reinterpret_cast<cRZStringHelpers *>(&loweredPattern)->LowerCase();
+    return Match(loweredText.ToChar(), loweredPattern.ToChar());
+}
+
 } // namespace RZWildcard

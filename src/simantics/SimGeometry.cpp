@@ -1,6 +1,5 @@
 #include "simantics/SimGeometry.h"
 
-#include "game/vtable.h"
 #include "misc/X87.h"
 
 #include <cmath>
@@ -14,8 +13,6 @@ constexpr float kTileCentre = 0.5f;           // 0xd9c694
 constexpr float kQuarterPi = 0.7853981852531433f; // 0xdb1dcc (pi / 4 as a float)
 constexpr float kTwoPiFloat = 6.2831854820251465f; // 0xda20f0
 constexpr double kTwoPiDouble = 6.2831854820251465; // 0xdbed40 (the float's value as a double)
-
-using ObjectFloatGetter = float(__thiscall *)(void *);
 
 } // namespace
 
@@ -45,13 +42,13 @@ void __cdecl RotateByQuaternion(float *v, const float *q)
     v[2] = (m20 * v0 + m21 * v1) + m22 * v2;
 }
 
-float *__cdecl ReadObjectVector(float *out, void *object)
+float *__cdecl ReadObjectVector(float *out, cITSSlot *slot)
 {
-    if (!object) return out;
-    out[0] = VirtualCall<ObjectFloatGetter, 4>(object);
-    const float y = VirtualCall<ObjectFloatGetter, 5>(object);
+    if (!slot) return out;
+    out[0] = slot->GetX();
+    const float y = slot->GetY();
     out[1] = -y;
-    out[2] = VirtualCall<ObjectFloatGetter, 6>(object);
+    out[2] = slot->GetZ();
     return out;
 }
 

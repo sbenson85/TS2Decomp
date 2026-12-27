@@ -25,6 +25,7 @@
 #include "sg/cRenderableNodeImpl.h"
 #include "sg/cTransformNode.h"
 #include "sg/cViewerRefNodeBaseImpl.h"
+#include "word_ptr.h"
 
 #include <array>
 #include <bit>
@@ -214,10 +215,10 @@ uint32_t FindOrLoad(Fake &, const uint32_t *a)
 
 void RandomEntry(OverlayEntry &e, std::mt19937 &rng)
 {
-    for (uint32_t &word : e.mWords) word = uint32_t(rng());
-    e.mWordA4 = rng() % 2 ? -1 : int32_t(rng());
-    for (uint8_t &b : e.mPadA9) b = uint8_t(rng());
-    for (uint8_t &b : e.mPadB5) b = uint8_t(rng());
+    for (uint32_t &word : e.mPlacementAndColor) word = uint32_t(rng());
+    e.mTexture = rng() % 2 ? -1 : int32_t(rng());
+    for (uint8_t &b : e.mFlagsLayerAndKey) b = uint8_t(rng());
+    for (uint8_t &b : e.mPaddingB5) b = uint8_t(rng());
     e.mMaterial = uint8_t(rng() % Node::kMaterialCount);
     const uint8_t enabled[] = {0, 1, 0x80, 0};
     e.mEnabled = enabled[rng() % 4];
@@ -266,7 +267,7 @@ uint32_t Build(Fake &, const uint32_t *a)
     const auto *const first = reinterpret_cast<const OverlayEntry *>(uintptr_t(vector[0]));
     const auto *const last = reinterpret_cast<const OverlayEntry *>(uintptr_t(vector[1]));
     c.words.push_back(uint32_t(last - first));
-    for (const OverlayEntry *e = first; e != last; ++e) c.words.push_back(e->mMaterial | e->mEnabled << 8 | e->mWords[0] << 16);
+    for (const OverlayEntry *e = first; e != last; ++e) c.words.push_back(e->mMaterial | e->mEnabled << 8 | e->mPlacementAndColor[0] << 16);
     drawfx::gLog.push_back(std::move(c));
     return 0;
 }
@@ -564,7 +565,7 @@ void OperateDraw(difftest::Context &ctx, int k, std::mt19937 &rng)
         s->Draw(&gView, rng() % 2 ? 0x3fu : uint32_t(rng()));
         break;
     case 5: // 83
-        s->Slot83(&gView, reinterpret_cast<void *>(uintptr_t(rng())));
+        s->DrawInPass(&gView, uint32_t(rng()));
         break;
     case 6:
         RandomView(rng);
@@ -576,12 +577,12 @@ void OperateDraw(difftest::Context &ctx, int k, std::mt19937 &rng)
         RandomInfo(rng() % 2, rng);
         break;
     case 9: // 87-90
-        if (rng() % 2) s->SetWord6c(rng() % 2 ? 0 : uint32_t(rng()));
-        drawfx::Note("words", {s->GetRenderableKind(), s->GetDetailLimit(), s->GetWord6c()});
+        if (rng() % 2) s->SetDrawFrame(rng() % 2 ? 0 : uint32_t(rng()));
+        drawfx::Note("words", {s->GetRenderableKind(), s->GetDetailLimit(), s->GetDrawFrame()});
         break;
     case 10: { // 60
         const cRigidTransform t = sgtx::RandomRigid(rng);
-        n->OnContentChanged(P(&t), 0, 0);
+        n->OnContentChanged(&t, nullptr, 0);
         const cRigidTransform world = n->GetWorldTransform();
         sgtx::NoteFloats("world", world.mValues, 7);
         break;
@@ -601,8 +602,8 @@ void OperateDraw(difftest::Context &ctx, int k, std::mt19937 &rng)
         face->SetGeometry(reinterpret_cast<nTSSG::cIOverlayGeometry *>(&w.geometries[rng() % 2]));
         break;
     case 15: // face 7, 12
-        if (rng() % 2) face->SetWord84(uint32_t(rng()));
-        drawfx::Note("word84", face->GetWord84());
+        if (rng() % 2) face->UnidentifiedSlot7(uint32_t(rng()));
+        drawfx::Note("word84", face->UnidentifiedSlot12());
         break;
     case 16: // face 8
         drawfx::Note("update", uint8_t(face->Update()));

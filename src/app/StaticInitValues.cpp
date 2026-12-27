@@ -31,6 +31,12 @@ void Store(uint32_t rva, uint32_t v)
     std::memcpy(GameAddress<uint8_t>(rva), &v, 4);
 }
 
+void StoreAddress(uint32_t rva, const void *p)
+{
+    static_assert(sizeof(p) == 4);
+    std::memcpy(GameAddress<uint8_t>(rva), &p, sizeof(p));
+}
+
 float LoadFloat(uint32_t rva)
 {
     float f;
@@ -88,7 +94,7 @@ void __cdecl InitValue(const void *valueStatic)
         Store(e.target, e.constant);
         break;
     case ValueOp::StoreAddress:
-        Store(e.target, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(e.source))));
+        StoreAddress(e.target, GameAddress<void>(e.source));
         break;
     case ValueOp::Copy:
         for (uint32_t i = 0; i < e.constant; ++i) Store(e.target + 4 * i, Load(e.source + 4 * i));

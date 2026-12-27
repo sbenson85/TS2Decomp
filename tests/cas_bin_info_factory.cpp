@@ -9,6 +9,7 @@
 //
 // Left out: Write with no list at all (GetResource succeeding without one): the original calls slot 7 of a
 // null list (0xb910c5); a real persist system fills the pointer when it succeeds, and the framework fake always makes one.
+#include "inline_any.h"
 #include "difftest.h"
 #include "gz_property_set_serializer.h"
 #include "ts_services_fixture.h"
@@ -197,9 +198,11 @@ DIFF_TEST(BinInfoFactory_Read, 0xb8ddb0)
                     Setup(kTypes[t], 0x051b11bd, mask, kIids[t]);
                     const std::vector<uint8_t> data = truncate ? std::vector<uint8_t>(record.begin(), record.end() - 3) : record;
                     psfake::Begin(true, data, -1, true);
-                    uint8_t factory[0xc] = {};
-                    const uint8_t ok = side == 0 ? Game<uint8_t(__thiscall *)(void *, void *, void *)>(0xb8ddb0)(factory, &F(2), &F(0))
-                                                 : reinterpret_cast<nTSCASCore::cTSBinInfoFactory *>(factory)->Read(&F(2), &F(0));
+                    uint8_t origFactory[0xc] = {};
+                    nTSCASCore::cTSBinInfoFactory ownFactory;
+                    cIGZPersistResourceFactory *const iface = &ownFactory;
+                    const uint8_t ok = side == 0 ? Game<uint8_t(__thiscall *)(void *, void *, void *)>(0xb8ddb0)(origFactory, &F(2), &F(0))
+                                                 : iface->Read(reinterpret_cast<cIGZUnknown *>(&F(2)), reinterpret_cast<cIGZUnknown *>(&F(0)));
                     runs[side] = Capture(ok);
                 }
                 ++ctx.cases;
@@ -225,9 +228,11 @@ DIFF_TEST(BinInfoFactory_Write, 0xb90e10)
                 for (int side = 0; side < 2; ++side) {
                     Setup(kTypes[t], 0xc51b11cb, mask, kIids[t]);
                     psfake::Begin(false, {}, failAt, (mask & 2) != 0);
-                    uint8_t factory[0xc] = {};
-                    const uint8_t ok = side == 0 ? Game<uint8_t(__thiscall *)(void *, void *, void *)>(0xb90e10)(factory, &F(2), &F(0))
-                                                 : reinterpret_cast<nTSCASCore::cTSBinInfoFactory *>(factory)->Write(&F(2), &F(0));
+                    uint8_t origFactory[0xc] = {};
+                    nTSCASCore::cTSBinInfoFactory ownFactory;
+                    cIGZPersistResourceFactory *const iface = &ownFactory;
+                    const uint8_t ok = side == 0 ? Game<uint8_t(__thiscall *)(void *, void *, void *)>(0xb90e10)(origFactory, &F(2), &F(0))
+                                                 : iface->Write(reinterpret_cast<cIGZUnknown *>(&F(2)), reinterpret_cast<cIGZUnknown *>(&F(0)));
                     runs[side] = Capture(ok);
                 }
                 ++ctx.cases;

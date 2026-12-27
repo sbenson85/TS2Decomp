@@ -40,7 +40,7 @@ import tsdb  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DONE = ("verified", "trace-verified", "replaced", "library")
-DOC_GLOBS = ("docs/subsystems/*.md", "docs/contracts/*.md")
+DOC_GLOBS = ("docs/subsystems/*.md", "docs/subsystems/*/*.md", "docs/contracts/*.md")  # */: a page's topic pages
 GENERATED = ":!src/hook/trap_table.cpp"  # lists every RVA; never where anything lives
 HOOK_ENTRY = r'^\s*\{\s*"[^"]*",\s*0[xX]([0-9a-fA-F]+)\s*,'  # {"FUN_a0aa7b90", 0xaa7b90, 32, 0x..., target}
 

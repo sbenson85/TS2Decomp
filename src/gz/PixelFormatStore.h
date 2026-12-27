@@ -33,9 +33,8 @@
 //     bits, alpha bits and version, and their initialisers (0x1372d0, 0x137460, 0x1375f0, 0x137780,
 //     0x137910) only set the name ("DXT" + n). Same for the unknown format (initialiser 0x137cf0 copies
 //     "UNKNOWN"). Those six therefore carry the image's vtable until ImageStore adopts them.
-//   * CreateIterator (manager slot 3, 0x15e860, with the cPixelFormatIterator class and its node pool)
-//     is not reimplemented: the image store lends the image's function, the standalone store has none
-//     and the slot aborts with a message.
+//   * CreateIterator (manager slot 3, 0x15e860) is cPixelFormatIterator::CreateRange: the image store
+//     lends the image's function (hooked to ours); the standalone store has none, so the slot calls ours.
 namespace nGZGraphic4 {
 
 class cPixelFormatsManagerDX;
@@ -43,9 +42,9 @@ class cPixelFormatsManagerDX;
 constexpr uint32_t kFormatCount = 56;
 
 struct PixelFormatStore {
-    cPixelFormat *const *table; // kFormatCount pointers, in the original table order
-    cPixelFormat *unknown;      // the static cPixelFormatUnknown
-    // Manager slot 3 (ret 8): fills `out`, returns it. Null when not available (standalone).
+    cIPixelFormat *const *table; // kFormatCount pointers, in the original table order
+    cIPixelFormat *unknown;     // the static cPixelFormatUnknown
+    // Manager slot 3 (ret 8): fills `out`, returns it. Null in the standalone store (the slot calls ours).
     void *(__thiscall *createIterator)(cPixelFormatsManagerDX *self, void *out, uint32_t flags);
 };
 
@@ -78,6 +77,6 @@ extern const StaticFormatSpec kStaticFormatSpecs[kFormatCount];
 
 constexpr size_t kStaticFormatStorage = 0x38; // the largest format is 0x34 bytes
 // Runs the constructor `spec` names on raw, 8-byte aligned storage of kStaticFormatStorage bytes.
-cPixelFormat *ConstructStaticFormat(void *storage, const StaticFormatSpec &spec);
+cIPixelFormat *ConstructStaticFormat(void *storage, const StaticFormatSpec &spec);
 
 } // namespace nGZGraphic4

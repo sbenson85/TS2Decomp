@@ -1,18 +1,13 @@
-// Differential test for cMacroDefinition's own table (lane RU; src/gz/MacroDefinitionTable.cpp): what an image-free
-// program's definitions store in place of the image's 0xe7db0c (standalone/owned_statics.cpp aliases it).
-//
-// Slot for slot: an entry whose image body is hooked is the replacement the hook installs; the image's folded bodies
-// (0x148fb0, 0x1b9538, 0x147a30) are our members, run here against those bodies. The table is as long as the image's
-// (the word after it is no code). Then dispatch on random objects: the same words, once with the image's table stored,
-// once with ours, the same results and the same words afterwards (slot 1 only with a count of 2 or more, where it
-// deletes nothing; slot 0 deletes and is the hooked deleting destructor, tested in gz_macro_definition.cpp).
+// Differential test for cMacroDefinition's vtable (lane 261204b): the definitions our constructor makes carry our
+// compiler's table (vt_pairs) where the game's carry 0xe7db0c. Slot for slot, the image's table and ours run on the same
+// words: slots 1-4 (cRZRefCount's Release, AddRef, RemoveRef and count) on random counts (Release only with a count of
+// 2 or more, where it deletes nothing). Slot 0 (the deleting destructor) through our table is tested with the hooked
+// bodies in gz_macro_definition.cpp (cMacroDefinition_Destruct).
 #include "difftest.h"
 
 #include "game/game.h"
 #include "gz/MacroDefinition.h"
-#include "hook/hooks.h"
-
-#include <windows.h>
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
@@ -22,79 +17,21 @@ using nGZCommandParser::cMacroDefinition;
 
 namespace {
 
+constexpr uint32_t kSlots = 5;
+
 uint32_t P(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-const HookSpec *HookAt(uint32_t rva)
-{
-    for (const HookSpec *h : RegisteredHooks())
-        if (h->rva == rva) return h;
-    return nullptr;
-}
-
-template <typename T> const void *Member(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
-bool IsCode(uint32_t rva)
-{
-    const auto *dos = GameAddress<IMAGE_DOS_HEADER>(0);
-    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(reinterpret_cast<const char *>(dos) + dos->e_lfanew);
-    const IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
-    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++s)
-        if (rva >= s->VirtualAddress && rva < s->VirtualAddress + s->Misc.VirtualSize)
-            return (s->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-    return false;
-}
-
-constexpr uint32_t kSlots = sizeof(ts2_own_vt_e7db0c) / sizeof(ts2_own_vt_e7db0c[0]);
 
 using Ret0Fn = uint32_t(__thiscall *)(void *);
 
+const void *const *OurSlots() { return static_cast<const void *const *>(cMacroDefinition::OwnVTable()); }
+
 } // namespace
 
-DIFF_TEST(MacroDefinition_OwnTable, 0xe7db0c)
-{
-    const uint32_t base = P(GameAddress<void>(0));
-    const uint32_t *image = GameAddress<uint32_t>(cMacroDefinition::kVTable);
-    const struct { uint32_t rva; const void *ours; } folded[] = {
-        {0x148fb0, Member(&cMacroDefinition::AddRef)},
-        {0x1b9538, Member(&cMacroDefinition::RemoveRef)},
-        {0x147a30, Member(&cMacroDefinition::RefCount)},
-    };
-    for (uint32_t i = 0; i < kSlots; ++i) {
-        ++ctx.cases;
-        const uint32_t irva = image[i] - base;
-        const void *ours = ts2_own_vt_e7db0c[i];
-        if (!IsCode(irva)) {
-            ctx.Fail("slot %u: the image's entry %x is no code (table too long)", i, irva);
-            continue;
-        }
-        if (const HookSpec *h = HookAt(irva)) {
-            if (h->replacement != ours) ctx.Fail("slot %u: ours is %p, the hook of %x installs %p", i, ours, irva, h->replacement);
-            continue;
-        }
-        const void *want = nullptr;
-        for (const auto &f : folded)
-            if (f.rva == irva) want = f.ours;
-        if (!want) ctx.Fail("slot %u: the image's entry %x is neither hooked nor listed", i, irva);
-        else if (want != ours) ctx.Fail("slot %u: ours is %p, the member doing %x's work is %p", i, ours, irva, want);
-    }
-    ++ctx.cases;
-    if (IsCode(image[kSlots] - base)) ctx.Fail("the image's table has more than %u slots", kSlots);
-    // A definition built by our constructor stores the owned table (the image's in a hooked build).
-    ++ctx.cases;
-    if (&ts2_rva_e7db0c != reinterpret_cast<const OwnedVTable *>(image))
-        ctx.Fail("ts2_rva_e7db0c is %p, the image's table %p", static_cast<const void *>(&ts2_rva_e7db0c), image);
-}
-
-DIFF_TEST(MacroDefinition_OwnTableDispatch, 0x1b9538)
+DIFF_TEST(cMacroDefinition_Slots, 0xe7db0c)
 {
     std::mt19937 gen(0xe7db0c);
     const uint32_t *image = GameAddress<uint32_t>(cMacroDefinition::kVTable);
+    const void *const *ours = OurSlots();
     for (uint32_t i = 1; i < kSlots; ++i) {
         for (int c = 0; c < 200; ++c) {
             uint32_t words[8];
@@ -110,12 +47,11 @@ DIFF_TEST(MacroDefinition_OwnTableDispatch, 0x1b9538)
             uint32_t after[8];
             std::memcpy(after, words, sizeof(words));
             std::memcpy(words, saved, sizeof(words));
-            words[0] = P(ts2_own_vt_e7db0c);
-            const uint32_t rb = reinterpret_cast<Ret0Fn>(ts2_own_vt_e7db0c[i])(words);
-            if (words[0] == P(ts2_own_vt_e7db0c)) words[0] = P(image);
+            words[0] = P(ours);
+            const uint32_t rb = reinterpret_cast<Ret0Fn>(ours[i])(words);
             ++ctx.cases;
             if (ra != rb) ctx.Fail("slot %u case %d (count %x): returned %x, the image's table %x", i, c, saved[1], rb, ra);
-            if (std::memcmp(after, words, sizeof(words)) != 0)
+            if (!vtpair::Same(after[0], words[0]) || std::memcmp(after + 1, words + 1, sizeof(words) - 4) != 0)
                 ctx.Fail("slot %u case %d (count %x): count %x, the image's table's %x", i, c, saved[1], words[1], after[1]);
         }
     }

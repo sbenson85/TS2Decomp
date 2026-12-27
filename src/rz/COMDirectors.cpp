@@ -1,8 +1,11 @@
+#include "audio/cTSAudioCheats.h"
 #include "rz/RZMessageServer.h"
+#include "rz/ServiceGetters.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "rz/COMDirectors.h"
 
-#include "game/game.h"
 #include "game/original.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "misc/UtilitiesC.h"
 #include "rz/MiscHelpersA.h"
@@ -13,17 +16,21 @@
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
 #include "rz/cTSIniFile.h"
+#include "gz/cGZAny.h"
 #include "gz/cGZRealtimeDebugDisplay.h"
 #include "gz/cIGZPropertySet.h"
+#include "gz/cIGZSnd.h"
+#include "gz/cIGZSystemService.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cGZAllocatorService.h"
 #include "sg/cTSSGSystem.h"
 #include "ts/cTSPersistSystem.h"
 #include "ts/cTSSimSystem.h"
+#include "rz/StaticGetters.h"
+#include "ui/cTSUIToolHotKeyFilter.h"
 
 #include <intrin.h>
 
-#include <cstdlib>
 #include <new>
 
 // Library functions of the thread-safe statics protocol (our toolchain's copies, as the original
@@ -33,11 +40,124 @@ extern "C" void __cdecl _Init_thread_footer(int *target) noexcept;
 extern "C" void __cdecl _Init_thread_abort(int *target) noexcept;
 extern "C" __declspec(thread) int _Init_thread_epoch; // our CRT's statics epoch, not the image's TLS block (docs/standalone-shape.md, "Owned statics")
 
+// Owned mutable globals (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(int, 10118ac);         // SimProbe debug-hook word (initialized to 6)
+TS2_OWNED_STATIC(const char *, ff5f10); // Audio log channel name pointer (initialized to "TSAudio")
+TS2_OWNED_STATIC(comdir::AudioDirectorStorage, 10cc328);
+TS2_OWNED_STATIC(int, 10cc3d0);
+// 41 COM director statics and their thread-safe-static guards (matching COMDirectorData.cpp).
+TS2_OWNED_STATIC(comdir::DirectorStorage<0>, 10fff78);
+TS2_OWNED_STATIC(comdir::DirectorStorage<1>, 10c9438); TS2_OWNED_STATIC(int, 10c949c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<2>, 10c9650); TS2_OWNED_STATIC(int, 10c96b4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<3>, 10caad8); TS2_OWNED_STATIC(int, 10cab3c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<4>, 10cad50); TS2_OWNED_STATIC(int, 10cadb4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<5>, 10cae30); TS2_OWNED_STATIC(int, 10cae94);
+TS2_OWNED_STATIC(comdir::DirectorStorage<6>, 10cb6c0); TS2_OWNED_STATIC(int, 10cb724);
+TS2_OWNED_STATIC(comdir::DirectorStorage<7>, 10cc098); TS2_OWNED_STATIC(int, 10cc0fc);
+TS2_OWNED_STATIC(comdir::DirectorStorage<8>, 10cc150); TS2_OWNED_STATIC(int, 10cc1b4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<9>, 10cc7d0); TS2_OWNED_STATIC(int, 10cc834);
+TS2_OWNED_STATIC(comdir::DirectorStorage<10>, 10da750); TS2_OWNED_STATIC(int, 10da7b4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<11>, 10dbfe0); TS2_OWNED_STATIC(int, 10dc044);
+TS2_OWNED_STATIC(comdir::DirectorStorage<12>, 10df3c8); TS2_OWNED_STATIC(int, 10df42c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<13>, 10e67b8); TS2_OWNED_STATIC(int, 10e681c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<14>, 10e6828); TS2_OWNED_STATIC(int, 10e688c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<15>, 10e68b0); TS2_OWNED_STATIC(int, 10e6914);
+TS2_OWNED_STATIC(comdir::DirectorStorage<16>, 10ecc20); TS2_OWNED_STATIC(int, 10ecc84);
+TS2_OWNED_STATIC(comdir::DirectorStorage<17>, 10ecc98); TS2_OWNED_STATIC(int, 10eccfc);
+TS2_OWNED_STATIC(comdir::DirectorStorage<18>, 10f4d28); TS2_OWNED_STATIC(int, 10f4d8c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<19>, 10f4e20); TS2_OWNED_STATIC(int, 10f4e84);
+TS2_OWNED_STATIC(comdir::DirectorStorage<20>, 10f4f50); TS2_OWNED_STATIC(int, 10f4fb4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<21>, 10f5038); TS2_OWNED_STATIC(int, 10f509c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<22>, 10f50a0); TS2_OWNED_STATIC(int, 10f5104);
+TS2_OWNED_STATIC(comdir::DirectorStorage<23>, 10f5128); TS2_OWNED_STATIC(int, 10f518c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<24>, 10f5a40); TS2_OWNED_STATIC(int, 10f5aa4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<25>, 10f5ee8); TS2_OWNED_STATIC(int, 10f5f4c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<26>, 10faa78); TS2_OWNED_STATIC(int, 10faadc);
+TS2_OWNED_STATIC(comdir::DirectorStorage<27>, 10fab10); TS2_OWNED_STATIC(int, 10fab74);
+TS2_OWNED_STATIC(comdir::DirectorStorage<28>, 10fabc8); TS2_OWNED_STATIC(int, 10fac2c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<29>, 10faca8); TS2_OWNED_STATIC(int, 10fad0c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<30>, 10fad20); TS2_OWNED_STATIC(int, 10fad84);
+TS2_OWNED_STATIC(comdir::DirectorStorage<31>, 10fadb0); TS2_OWNED_STATIC(int, 10fae14);
+TS2_OWNED_STATIC(comdir::DirectorStorage<32>, 10faef8); TS2_OWNED_STATIC(int, 10faf5c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<33>, 10fc770); TS2_OWNED_STATIC(int, 10fc7d4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<34>, 10fd4f0); TS2_OWNED_STATIC(int, 10fd554);
+TS2_OWNED_STATIC(comdir::DirectorStorage<35>, 10fdf60); TS2_OWNED_STATIC(int, 10fdfc4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<36>, 11031e0); TS2_OWNED_STATIC(int, 1103244);
+TS2_OWNED_STATIC(comdir::DirectorStorage<37>, 1103260); TS2_OWNED_STATIC(int, 11032c4);
+TS2_OWNED_STATIC(comdir::DirectorStorage<38>, 1107528); TS2_OWNED_STATIC(int, 110758c);
+TS2_OWNED_STATIC(comdir::DirectorStorage<39>, 1107598); TS2_OWNED_STATIC(int, 11075fc);
+TS2_OWNED_STATIC(comdir::DirectorStorage<40>, 1107d78); TS2_OWNED_STATIC(int, 1107ddc);
+
 namespace comdir {
 
 namespace {
-template <typename Fn> Fn Slot(const void *object, int slot) { return VirtualSlot<Fn>(object, slot); }
 using Slot0Args = uint32_t(__thiscall *)(void *);
+
+inline int &SimProbeFlag() { return ts2_rva_10118ac; }
+inline const char *&AudioLogChannel() { return ts2_rva_ff5f10; }
+inline AudioDirector *AudioDirectorInstance() { return reinterpret_cast<AudioDirector *>(&ts2_rva_10cc328); }
+inline int *AudioDirectorGuard() { return &ts2_rva_10cc3d0; }
+
+template <unsigned N> struct DirectorSlot;
+#define COMDIR_SLOT_SPEC(N, StaticRva, GuardRva) \
+    template <> struct DirectorSlot<N> { \
+        static rz::cCOMDirectorT<N> *Object() { return reinterpret_cast<rz::cCOMDirectorT<N> *>(&ts2_rva_##StaticRva); } \
+        static int *Guard() { return &ts2_rva_##GuardRva; } \
+    };
+template <> struct DirectorSlot<0> {
+    static rz::cCOMDirectorT<0> *Object() { return reinterpret_cast<rz::cCOMDirectorT<0> *>(&ts2_rva_10fff78); }
+    static int *Guard() { return nullptr; }
+};
+COMDIR_SLOT_SPEC(1, 10c9438, 10c949c)
+COMDIR_SLOT_SPEC(2, 10c9650, 10c96b4)
+COMDIR_SLOT_SPEC(3, 10caad8, 10cab3c)
+COMDIR_SLOT_SPEC(4, 10cad50, 10cadb4)
+COMDIR_SLOT_SPEC(5, 10cae30, 10cae94)
+COMDIR_SLOT_SPEC(6, 10cb6c0, 10cb724)
+COMDIR_SLOT_SPEC(7, 10cc098, 10cc0fc)
+COMDIR_SLOT_SPEC(8, 10cc150, 10cc1b4)
+COMDIR_SLOT_SPEC(9, 10cc7d0, 10cc834)
+COMDIR_SLOT_SPEC(10, 10da750, 10da7b4)
+COMDIR_SLOT_SPEC(11, 10dbfe0, 10dc044)
+COMDIR_SLOT_SPEC(12, 10df3c8, 10df42c)
+COMDIR_SLOT_SPEC(13, 10e67b8, 10e681c)
+COMDIR_SLOT_SPEC(14, 10e6828, 10e688c)
+COMDIR_SLOT_SPEC(15, 10e68b0, 10e6914)
+COMDIR_SLOT_SPEC(16, 10ecc20, 10ecc84)
+COMDIR_SLOT_SPEC(17, 10ecc98, 10eccfc)
+COMDIR_SLOT_SPEC(18, 10f4d28, 10f4d8c)
+COMDIR_SLOT_SPEC(19, 10f4e20, 10f4e84)
+COMDIR_SLOT_SPEC(20, 10f4f50, 10f4fb4)
+COMDIR_SLOT_SPEC(21, 10f5038, 10f509c)
+COMDIR_SLOT_SPEC(22, 10f50a0, 10f5104)
+COMDIR_SLOT_SPEC(23, 10f5128, 10f518c)
+COMDIR_SLOT_SPEC(24, 10f5a40, 10f5aa4)
+COMDIR_SLOT_SPEC(25, 10f5ee8, 10f5f4c)
+COMDIR_SLOT_SPEC(26, 10faa78, 10faadc)
+COMDIR_SLOT_SPEC(27, 10fab10, 10fab74)
+COMDIR_SLOT_SPEC(28, 10fabc8, 10fac2c)
+COMDIR_SLOT_SPEC(29, 10faca8, 10fad0c)
+COMDIR_SLOT_SPEC(30, 10fad20, 10fad84)
+COMDIR_SLOT_SPEC(31, 10fadb0, 10fae14)
+COMDIR_SLOT_SPEC(32, 10faef8, 10faf5c)
+COMDIR_SLOT_SPEC(33, 10fc770, 10fc7d4)
+COMDIR_SLOT_SPEC(34, 10fd4f0, 10fd554)
+COMDIR_SLOT_SPEC(35, 10fdf60, 10fdfc4)
+COMDIR_SLOT_SPEC(36, 11031e0, 1103244)
+COMDIR_SLOT_SPEC(37, 1103260, 11032c4)
+COMDIR_SLOT_SPEC(38, 1107528, 110758c)
+COMDIR_SLOT_SPEC(39, 1107598, 11075fc)
+COMDIR_SLOT_SPEC(40, 1107d78, 1107ddc)
+#undef COMDIR_SLOT_SPEC
+
+struct ComDispatch {
+    template <typename Fn> static Fn ResolveSlot(const void *target, int slot) { return VirtualSlot<Fn>(target, slot); }
+    static void AddRef(void *target) { static_cast<cIGZUnknown *>(target)->AddRef(); }
+    static void Release(void *target) { static_cast<cIGZUnknown *>(target)->Release(); }
+    static bool Query(void *target, uint32_t iid, void **out) { return static_cast<cIGZUnknown *>(target)->QueryInterface(iid, out); }
+    static bool Answer(void *target, int slot) { return static_cast<uint8_t>(ResolveSlot<Slot0Args>(target, slot)(target)) != 0; }
+    static void Call(void *target, int slot) { ResolveSlot<Slot0Args>(target, slot)(target); }
+};
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -49,7 +169,7 @@ bool SimProbe()
     // normally and 0 when anything is raised. The word holds 6 in the image. The pointer at
     // 0x10118b4 is 0x415a90, which tests the same word and calls the pointer again, so a zero word
     // recurses until the stack overflows and the handler returns 0.
-    return *GameAddress<int>(0x10118ac) != 0;
+    return SimProbeFlag() != 0;
 }
 
 void AddTSSGHelper(rz::cRZCOMDllDirector *director)
@@ -82,29 +202,24 @@ namespace {
 
 constexpr uint32_t kSystemServiceIid = 0x287fb697;
 
-// The COM object's slot 3: creates the service object of class `clsid` for interface `iid` (the result in al).
-bool CreateService(void *com, uint32_t clsid, uint32_t iid, void **out)
+// The COM object's GetClassObject: creates the service object of class `clsid` for interface `iid` (the answer in al).
+bool CreateService(cIGZCOM *com, uint32_t clsid, uint32_t iid, void **out)
 {
-    return Slot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(com, 3)(com, clsid, iid, out);
+    return static_cast<uint8_t>(com->GetClassObject(clsid, iid, out)) != 0;
 }
 
-// GetServiceObject()'s slot 3: AddSystemService(object).
-void AddService(void *service, void *object)
+// The framework's AddSystemService(service).
+void AddService(cIGZFrameWork *framework, cIGZSystemService *service)
 {
-    Slot<void(__thiscall *)(void *, void *)>(service, 3)(service, object);
+    framework->AddSystemService(service);
 }
 
-void AddService(void *object) { AddService(GetServiceObject(), object); }
+void AddService(cIGZSystemService *service) { AddService(RZFramework(), service); }
 
-void ReleaseObject(void *object)
+// The framework's AddHook(the director's hooks face).
+void AddHooks(cIGZFrameWork *framework, cIGZFrameWorkHooks *hooks)
 {
-    Slot<Slot0Args>(object, 2)(object);
-}
-
-// slot 7 of the service object: AddHook(the director's hooks face).
-void AddHooks(void *service, cIGZFrameWorkHooks *hooks)
-{
-    Slot<void(__thiscall *)(void *, void *)>(service, 7)(service, hooks);
+    framework->AddHook(hooks);
 }
 
 // A local reference in a frame that releases it when an exception escapes (the original's unwind
@@ -118,45 +233,51 @@ struct LocalRef {
     LocalRef &operator=(const LocalRef &) = delete;
     ~LocalRef() noexcept
     {
-        if (p) ReleaseObject(p);
+        if (p) ComDispatch::Release(p);
     }
     void Release() noexcept
     {
-        void *object = p;
+        void *target = p;
         p = nullptr;
-        if (object) ReleaseObject(object);
+        if (target) ComDispatch::Release(target);
     }
 };
 
 // The shape of Event and Draw: the COM object creates the service, which is added even when nothing was created.
-bool AddAlways(void *com, uint32_t clsid)
+bool AddAlways(cIGZCOM *com, uint32_t clsid)
 {
     void *out = nullptr;
     CreateService(com, clsid, kSystemServiceIid, &out);
-    AddService(out);
-    if (out) ReleaseObject(out);
+    AddService(static_cast<cIGZSystemService *>(out));
+    if (out) ComDispatch::Release(out);
     return true;
 }
 
-bool AddIfCreated(void *com, uint32_t clsid)
+bool AddIfCreated(cIGZCOM *com, uint32_t clsid)
 {
     void *out = nullptr;
     CreateService(com, clsid, kSystemServiceIid, &out);
     if (out) {
-        AddService(out);
-        ReleaseObject(out);
+        AddService(static_cast<cIGZSystemService *>(out));
+        ComDispatch::Release(out);
     }
     return true;
 }
 
 // SceneDBAnim, SceneGraph, TSWeb: one local reference, added even when nothing was created.
-bool AddAlwaysFramed(void *com, uint32_t clsid)
+bool AddAlwaysFramed(cIGZCOM *com, uint32_t clsid)
 {
     LocalRef out;
     CreateService(com, clsid, kSystemServiceIid, &out.p);
-    AddService(out.p);
+    AddService(static_cast<cIGZSystemService *>(out.p));
     out.Release();
     return true;
+}
+
+// The factory a table row registers: ours, or what stands for the game's while the class is still the game's.
+void *FactoryOf(void *ours, uint32_t gameRva)
+{
+    return ours != nullptr ? ours : UnbuiltFactory(gameRva);
 }
 
 } // namespace
@@ -166,6 +287,44 @@ bool AddAlwaysFramed(void *com, uint32_t clsid)
 namespace rz {
 
 using namespace comdir;
+
+// ---------------------------------------------------------------------------------------------
+// The constructors' registration steps
+
+void cRZCOMDllDirector::RunSteps(unsigned index)
+{
+    const DirectorSpec &spec = kDirectorSpecs[index];
+    for (unsigned i = 0; i < spec.stepCount; ++i) {
+        const Step &step = kSteps[spec.firstStep + i];
+        switch (step.op) {
+        case kAddCls:
+            AddCls(step.a, FactoryOf(step.Factory(), step.b));
+            break;
+        case kAddClsDirect:
+            AddClsDirect(step.a, FactoryOf(step.Factory(), step.b));
+            break;
+        case kAddDirector:
+            AddDirector(GetDirector(step.a));
+            break;
+        case kAddDirectorIfPresent:
+            // The original calls the getter once to test it and again to use it.
+            if (GetDirector(step.a) != nullptr) AddDirector(GetDirector(step.a));
+            break;
+        case kAddClsIfSimProbe:
+            if (SimProbe()) AddCls(step.a, FactoryOf(step.Factory(), step.b));
+            break;
+        case kAddTSSGHelper:
+            AddTSSGHelper(this);
+            break;
+        case kAddEngineHelper:
+            AddEngineHelper(this);
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OnStart
 
 template <> bool cCOMDirectorT<kDir_Event>::OnStart(cIGZCOM *com)
 {
@@ -194,12 +353,12 @@ template <> bool cCOMDirectorT<kDir_UIScript>::OnStart(cIGZCOM *)
 template <> bool cCOMDirectorT<kDir_RZMessage>::OnStart(cIGZCOM *com)
 {
     // 0xc6ec41: the service object is fetched first.
-    void *service = GetServiceObject();
+    cIGZFrameWork *service = RZFramework();
     void *out = nullptr;
     CreateService(com, 0x252294e9, kSystemServiceIid, &out);
     if (out) {
-        AddService(service, out);
-        if (out) ReleaseObject(out);
+        AddService(service, static_cast<cIGZSystemService *>(out));
+        if (out) ComDispatch::Release(out);
     }
     return true;
 }
@@ -210,10 +369,9 @@ template <> bool cCOMDirectorT<kDir_ResMan>::OnStart(cIGZCOM *com)
     void *out = nullptr;
     CreateService(com, 0x656b8f27, kSystemServiceIid, &out);
     if (out) {
-        AddService(out);
-        void *service = GetServiceObject();
-        Slot<void(__thiscall *)(void *, void *)>(service, 11)(service, out);
-        if (out) ReleaseObject(out);
+        AddService(static_cast<cIGZSystemService *>(out));
+        RZFramework()->AddToOnIdle(static_cast<cIGZSystemService *>(out));
+        if (out) ComDispatch::Release(out);
     }
     return true;
 }
@@ -239,35 +397,35 @@ template <> bool cCOMDirectorT<kDir_TSWeb>::OnStart(cIGZCOM *)
 template <> bool cCOMDirectorT<kDir_SndEa>::OnStart(cIGZCOM *)
 {
     // 0xb12c5f: the hooks, then one service; the result tells whether it was created and added.
-    AddHooks(GetServiceObject(), this);
+    AddHooks(RZFramework(), this);
     void *out = nullptr;
-    void *com = GZCOM();
+    cIGZCOM *com = GZCOM();
     bool created = CreateService(com, 0x499b183a, kSystemServiceIid, &out);
     bool result = false;
     if (created && out) {
-        AddService(out);
+        AddService(static_cast<cIGZSystemService *>(out));
         result = true;
     }
-    if (out) ReleaseObject(out);
+    if (out) ComDispatch::Release(out);
     return result;
 }
 
 template <> bool cCOMDirectorT<kDir_Win>::OnStart(cIGZCOM *com)
 {
     // 0x92f8da: the argument creates; the service object of the first call is used for both.
-    void *service = GetServiceObject();
+    cIGZFrameWork *service = RZFramework();
     AddHooks(service, this);
     void *out = nullptr;
     CreateService(com, 0x84174448, kSystemServiceIid, &out);
     if (out) {
-        AddService(service, out);
-        ReleaseObject(out);
+        AddService(service, static_cast<cIGZSystemService *>(out));
+        ComDispatch::Release(out);
         out = nullptr;
     }
     CreateService(com, 0xc2c2eb0f, kSystemServiceIid, &out);
     if (out) {
-        AddService(service, out);
-        ReleaseObject(out);
+        AddService(service, static_cast<cIGZSystemService *>(out));
+        ComDispatch::Release(out);
     }
     return true;
 }
@@ -275,18 +433,18 @@ template <> bool cCOMDirectorT<kDir_Win>::OnStart(cIGZCOM *com)
 template <> bool cCOMDirectorT<kDir_HitMan>::OnStart(cIGZCOM *)
 {
     // 0xb2a422.
-    AddHooks(GetServiceObject(), this);
+    AddHooks(RZFramework(), this);
     void *out = nullptr;
     CreateService(GZCOM(), 0x7b1bd993, kSystemServiceIid, &out);
     if (out) {
-        AddService(out);
-        ReleaseObject(out);
+        AddService(static_cast<cIGZSystemService *>(out));
+        ComDispatch::Release(out);
         out = nullptr;
     }
     CreateService(GZCOM(), 0x3bc9e6e0, kSystemServiceIid, &out);
     if (out) {
-        AddService(out);
-        ReleaseObject(out);
+        AddService(static_cast<cIGZSystemService *>(out));
+        ComDispatch::Release(out);
     }
     return true;
 }
@@ -294,20 +452,20 @@ template <> bool cCOMDirectorT<kDir_HitMan>::OnStart(cIGZCOM *)
 template <> bool cCOMDirectorT<kDir_Sound>::OnStart(cIGZCOM *)
 {
     // 0xb22420. The first object is released only when the second is requested.
-    AddHooks(GetServiceObject(), this);
+    AddHooks(RZFramework(), this);
     void *out = nullptr;
     CreateService(GZCOM(), 0xe41ce9fd, kSystemServiceIid, &out);
-    if (out) AddService(out);
-    void *com = GZCOM();
+    if (out) AddService(static_cast<cIGZSystemService *>(out));
+    cIGZCOM *com = GZCOM();
     if (out) {
         void *old = out;
         out = nullptr;
-        ReleaseObject(old);
+        ComDispatch::Release(old);
     }
     CreateService(com, 0x7af85b98, kSystemServiceIid, &out);
     if (out) {
-        AddService(out);
-        if (out) ReleaseObject(out);
+        AddService(static_cast<cIGZSystemService *>(out));
+        if (out) ComDispatch::Release(out);
     }
     return true;
 }
@@ -317,10 +475,10 @@ template <> bool cCOMDirectorT<kDir_Graphics>::OnStart(cIGZCOM *)
     // 0x154460: two services, each from a fresh slot 12 call; released in reverse order.
     LocalRef first;
     CreateService(GZCOM(), 0xbb637286, kSystemServiceIid, &first.p);
-    AddService(first.p);
+    AddService(static_cast<cIGZSystemService *>(first.p));
     LocalRef second;
     CreateService(GZCOM(), 0x855227cd, kSystemServiceIid, &second.p);
-    AddService(second.p);
+    AddService(static_cast<cIGZSystemService *>(second.p));
     second.Release();
     first.Release();
     return true;
@@ -332,13 +490,13 @@ template <> bool cCOMDirectorT<kDir_Draw2D>::OnStart(cIGZCOM *com)
     // with the same argument; the references are released in reverse order.
     LocalRef first;
     CreateService(GZCOM(), 0x20732180, kSystemServiceIid, &first.p);
-    AddService(first.p);
+    AddService(static_cast<cIGZSystemService *>(first.p));
     LocalRef second;
     CreateService(GZCOM(), 0x445fabbb, kSystemServiceIid, &second.p);
-    AddService(second.p);
+    AddService(static_cast<cIGZSystemService *>(second.p));
     LocalRef third;
     CreateService(GZCOM(), 0x4c9282f8, 0x4c9282f2, &third.p);
-    AddService(third.p);
+    AddService(static_cast<cIGZSystemService *>(third.p));
     GetDirector(kDir_Font)->OnStart(com);
     GetDirector(kDir_Draw)->OnStart(com);
     third.Release();
@@ -348,21 +506,12 @@ template <> bool cCOMDirectorT<kDir_Draw2D>::OnStart(cIGZCOM *com)
 }
 
 // ---------------------------------------------------------------------------------------------
-// OnStart of the directors that build their own services (handoff D2, lane ET)
+// OnStart of the directors that build their own services
 
 namespace {
 
-void AddRefObject(void *object) { Slot<Slot0Args>(object, 1)(object); }
-
-// Slot 0 of a created object: QueryInterface(iid, out) (the result is not read by the callers).
-void QueryObject(void *object, uint32_t iid, void **out)
-{
-    Slot<bool(__thiscall *)(void *, uint32_t, void **)>(object, 0)(object, iid, out);
-}
-
 // `new T` of a class that is still the game's: operator new, then its original constructor `construct` (when the memory
 // is not null). The original's frame frees the memory (sized delete) when the constructor throws.
-using CtorFn = void *(__thiscall *)(void *);
 template <typename Construct> void *NewGameObject(size_t size, Construct construct)
 {
     void *memory = ::operator new(size);
@@ -375,18 +524,15 @@ template <typename Construct> void *NewGameObject(size_t size, Construct constru
     }
 }
 
-// A face of a new object, null for a null object (the original's neg/sbb/and).
-void *FaceOf(void *object, uint32_t offset) { return object ? static_cast<uint8_t *>(object) + offset : nullptr; }
-
 // One service through a class object: the director's COM object creates it (clsid, iid), and when that succeeds the
 // class object's QueryInterface gives the system-service face, which is added (null or not) and released. The class
 // object is held by the caller's frame (`factory`) until it returns.
-void AddThroughFactory(void *com, uint32_t clsid, uint32_t iid, LocalRef &factory)
+void AddThroughFactory(cIGZCOM *com, uint32_t clsid, uint32_t iid, LocalRef &factory)
 {
     if (CreateService(com, clsid, iid, &factory.p)) {
         LocalRef service;
-        QueryObject(factory.p, kSystemServiceIid, &service.p);
-        AddService(service.p);
+        ComDispatch::Query(factory.p, kSystemServiceIid, &service.p);
+        AddService(static_cast<cIGZSystemService *>(service.p));
         service.Release();
     }
 }
@@ -397,7 +543,7 @@ void AddThroughFactory(void *com, uint32_t clsid, uint32_t iid, LocalRef &factor
 void *QueryService(uint32_t id, uint32_t iid)
 {
     void *out = nullptr;
-    if (void *service = GetServiceObject()) Slot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(service, 5)(service, id, iid, &out);
+    if (cIGZFrameWork *framework = RZFramework()) framework->GetSystemService(id, iid, &out);
     return out;
 }
 
@@ -409,14 +555,13 @@ template <> bool cCOMDirectorT<kDir_TSPersist>::OnStart(cIGZCOM *)
     // replaces with its fake constructor), referenced; its +4 face (null for none) is added as a service and passed to the
     // service object's slot 11; then its slot 56 is called (no null check) and the reference released.
     void *system = NewGameObject(0x268, [](void *memory) -> void * { return cTSPersistSystemAdapters::Construct(memory, nullptr); });
-    if (system) AddRefObject(system);
+    if (system) ComDispatch::AddRef(system);
     LocalRef held;
     held.p = system;
-    void *face = FaceOf(system, 4);
-    AddService(face);
-    void *service = GetServiceObject();
-    Slot<void(__thiscall *)(void *, void *)>(service, 11)(service, face);
-    Slot<Slot0Args>(system, 56)(system);
+    void *face = system ? static_cast<uint8_t *>(system) + 4 : nullptr;
+    AddService(static_cast<cIGZSystemService *>(face));
+    RZFramework()->AddToOnIdle(static_cast<cIGZSystemService *>(face));
+    ComDispatch::ResolveSlot<Slot0Args>(system, 56)(system);
     held.Release();
     return true;
 }
@@ -428,13 +573,14 @@ template <> bool cCOMDirectorT<kDir_TSSG>::OnStart(cIGZCOM *com)
     // there is one; then one service from this director's COM object, added when the creation succeeds.
     GetDirector(kDir_SceneGraph)->OnStart(com);
     GetDirector(kDir_SceneDBAnim)->OnStart(com);
-    void *face = FaceOf(NewGameObject(0x3b8, [](void *memory) -> void * { return nTSSG::cTSSGSystemAdapters::Construct(memory, nullptr); }), 0xc);
-    if (face) AddRefObject(face);
+    void *raw = NewGameObject(0x3b8, [](void *memory) -> void * { return nTSSG::cTSSGSystemAdapters::Construct(memory, nullptr); });
+    void *face = raw ? static_cast<uint8_t *>(raw) + 0xc : nullptr;
+    if (face) ComDispatch::AddRef(face);
     LocalRef held;
     held.p = face;
-    if (face) AddService(face);
+    if (face) AddService(static_cast<cIGZSystemService *>(face));
     LocalRef out;
-    if (CreateService(GZCOM(), 0xec59ab08, kSystemServiceIid, &out.p)) AddService(out.p);
+    if (CreateService(GZCOM(), 0xec59ab08, kSystemServiceIid, &out.p)) AddService(static_cast<cIGZSystemService *>(out.p));
     out.Release();
     held.Release();
     return true;
@@ -445,10 +591,10 @@ template <> bool cCOMDirectorT<kDir_TSSim>::OnStart(cIGZCOM *)
     // 0x416370: the sim system (0x170 bytes, constructor 0x416810), referenced and added (null or not); then one service
     // through a class object (0x2cf22aa2 for 0x2cf22a9b).
     void *system = NewGameObject(0x170, [](void *memory) -> void * { return cTSSimSystemAdapters::Construct(memory, nullptr); });
-    if (system) AddRefObject(system);
+    if (system) ComDispatch::AddRef(system);
     LocalRef held;
     held.p = system;
-    AddService(system);
+    AddService(static_cast<cIGZSystemService *>(system));
     LocalRef factory;
     AddThroughFactory(GZCOM(), 0x2cf22aa2, 0x2cf22a9b, factory);
     factory.Release();
@@ -461,13 +607,13 @@ template <> bool cCOMDirectorT<kDir_TSCommon>::OnStart(cIGZCOM *)
     // 0xcb5110: four services from this director's COM object, each added when its creation succeeds; the references
     // are held to the end and released in reverse order.
     LocalRef first;
-    if (CreateService(GZCOM(), 0x4af76d96, kSystemServiceIid, &first.p)) AddService(first.p);
+    if (CreateService(GZCOM(), 0x4af76d96, kSystemServiceIid, &first.p)) AddService(static_cast<cIGZSystemService *>(first.p));
     LocalRef second;
-    if (CreateService(GZCOM(), 0x2a490dda, kSystemServiceIid, &second.p)) AddService(second.p);
+    if (CreateService(GZCOM(), 0x2a490dda, kSystemServiceIid, &second.p)) AddService(static_cast<cIGZSystemService *>(second.p));
     LocalRef third;
-    if (CreateService(GZCOM(), 0x4c8cc5b8, kSystemServiceIid, &third.p)) AddService(third.p);
+    if (CreateService(GZCOM(), 0x4c8cc5b8, kSystemServiceIid, &third.p)) AddService(static_cast<cIGZSystemService *>(third.p));
     LocalRef fourth;
-    if (CreateService(GZCOM(), 0xcdb467b8, kSystemServiceIid, &fourth.p)) AddService(fourth.p);
+    if (CreateService(GZCOM(), 0xcdb467b8, kSystemServiceIid, &fourth.p)) AddService(static_cast<cIGZSystemService *>(fourth.p));
     fourth.Release();
     third.Release();
     second.Release();
@@ -498,20 +644,20 @@ template <> bool cCOMDirectorT<kDir_TSAppFW>::OnStart(cIGZCOM *com)
     // (null or not) and released; the MadCow director is started with this director's COM object; the realtime debug
     // display (0x34 bytes, constructor 0x9704bb: ours) is referenced and added; the third service is released, and two more
     // come from the argument (the last one held); then the display and the last reference are released.
-    void *service = GetServiceObject();
+    cIGZFrameWork *service = RZFramework();
     LocalRef out;
     CreateService(com, 0xa3024279, kSystemServiceIid, &out.p);
     if (out.p) {
-        AddService(service, out.p);
+        AddService(service, static_cast<cIGZSystemService *>(out.p));
         out.Release();
     }
     CreateService(com, 0x04063236, kSystemServiceIid, &out.p);
     if (out.p) {
-        AddService(service, out.p);
+        AddService(service, static_cast<cIGZSystemService *>(out.p));
         out.Release();
     }
     CreateService(com, 0x252294e9, kSystemServiceIid, &out.p);
-    if (out.p) AddService(service, out.p);
+    if (out.p) AddService(service, static_cast<cIGZSystemService *>(out.p));
     StartEngineDirectors(com);
     GetDirector(kDir_TSCommon)->OnStart(com);
     GetDirector(kDir_TSCAS)->OnStart(com);
@@ -519,32 +665,32 @@ template <> bool cCOMDirectorT<kDir_TSAppFW>::OnStart(cIGZCOM *com)
     {
         LocalRef own;
         CreateService(GZCOM(), 0x8c6965a7, kSystemServiceIid, &own.p);
-        AddService(own.p);
+        AddService(static_cast<cIGZSystemService *>(own.p));
         own.Release();
     }
     rz::cRZCOMDllDirector *madCow = GetDirector(kDir_MadCow);
     cIGZCOM *ownCom = GZCOM();
     madCow->OnStart(ownCom);
     void *display = NewGameObject(sizeof(cGZRealtimeDebugDisplay), [](void *memory) -> void * { return cGZRealtimeDebugDisplayAdapters::Construct(memory, nullptr); });
-    if (display) AddRefObject(display);
+    if (display) ComDispatch::AddRef(display);
     LocalRef held;
     held.p = display;
-    if (display) AddService(service, display);
+    if (display) AddService(service, static_cast<cIGZSystemService *>(display));
     out.Release();
     CreateService(com, 0x51814215, kSystemServiceIid, &out.p);
     if (out.p) {
-        AddService(service, out.p);
+        AddService(service, static_cast<cIGZSystemService *>(out.p));
         out.Release();
     }
     CreateService(com, 0x7181c501, kSystemServiceIid, &out.p);
-    if (out.p) AddService(service, out.p);
+    if (out.p) AddService(service, static_cast<cIGZSystemService *>(out.p));
     held.Release();
     out.Release();
     return true;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Hooks-face overrides (handoff D2, lane ET). None of them has an EH frame: an exception leaves the local references
+// Hooks-face overrides. None of them has an EH frame: an exception leaves the local references
 // unreleased, as in the original (plain holders, released explicitly).
 
 template <> bool cCOMDirectorT<kDir_Sound>::PostAppInit()
@@ -554,11 +700,12 @@ template <> bool cCOMDirectorT<kDir_Sound>::PostAppInit()
     ScopedRef sound{QueryService(0x23cecba0, 0x106077d2)};
     bool result = false;
     if (sound.mObject) {
-        void *object = Slot<void *(__thiscall *)(void *)>(sound.mObject, 43)(sound.mObject);
-        if (object) AddRefObject(object);
-        Slot<void(__thiscall *)(void *, uint32_t)>(object, 3)(object, 0xcc3014ee);
+        void *object = ComDispatch::ResolveSlot<void *(__thiscall *)(void *)>(sound.mObject, 43)(sound.mObject);
+        if (object) ComDispatch::AddRef(object);
+        // Precondition: sound->slot 43 always returns a valid object for the active sound service (no null check in 0xb224d9).
+        ComDispatch::ResolveSlot<void(__thiscall *)(void *, uint32_t)>(object, 3)(object, 0xcc3014ee);
         result = true;
-        if (object) ReleaseObject(object);
+        if (object) ComDispatch::Release(object);
     }
     sound.ReleaseObject();
     return result;
@@ -567,10 +714,9 @@ template <> bool cCOMDirectorT<kDir_Sound>::PostAppInit()
 template <> bool cCOMDirectorT<kDir_Sound>::PreAppShutdown()
 {
     // 0xb2252e: the cached sound service (0x9c5b7e, still the game's), when there is one: its slot 34.
-    using CachedFn = void *(__cdecl *)();
-    if (OriginalFunction<CachedFn, 0x9c5b7e>()()) {
-        void *sound = OriginalFunction<CachedFn, 0x9c5b7e>()();
-        Slot<Slot0Args>(sound, 34)(sound);
+    if (GetCachedSoundProbe()) {
+        void *sound = GetCachedSoundProbe();
+        ComDispatch::ResolveSlot<Slot0Args>(sound, 34)(sound);
     }
     return true;
 }
@@ -583,12 +729,14 @@ template <> bool cCOMDirectorT<kDir_HitMan>::PreAppInit()
     // the second as ScopedRef.
     RZAutoRef registry{QueryService(0x56b906e, 0x656b8efc)};
     using Register = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    for (uint32_t id : {0xdb9a4f83u, 0xa3cd96cfu, 0x7b1acfcdu, 0xebfee345u}) Slot<Register>(registry.mObject, 20)(registry.mObject, 0x5b945038, id, 0);
+    for (uint32_t id : {0xdb9a4f83u, 0xa3cd96cfu, 0x7b1acfcdu, 0xebfee345u})
+        ComDispatch::ResolveSlot<Register>(registry.mObject, 20)(registry.mObject, 0x5b945038, id, 0);
     ScopedRef target{QueryService(0x1af85bfb, 0x3af85bb7)};
     void *created = nullptr;
-    CreateService(GetDirectorFrameworkObject(), 0x2b2eb869, 0x3af9866f, &created);
-    Slot<void(__thiscall *)(void *, void *)>(target.mObject, 15)(target.mObject, created);
-    if (created) ReleaseObject(created);
+    CreateService(::GZCOM(), 0x2b2eb869, 0x3af9866f, &created);
+    // Precondition: target service (0x1af85bfb) is registered before HitMan::PreAppInit runs (no null check in 0xb2a4c3).
+    ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *)>(target.mObject, 15)(target.mObject, created);
+    if (created) ComDispatch::Release(created);
     target.ReleaseObject();
     registry.ReleaseObject();
     return true;
@@ -599,15 +747,15 @@ template <> bool cCOMDirectorT<kDir_HitMan>::PreAppShutdown()
     // 0xb2a568: slot 4 of the service (0x1b2ce671, 0xbb1bd9a8) and slot 3 of the service (0xfbc9cd04, 0x7bba0cbd), each
     // when present; the second holder released with the /EHa catch (0x1be5d1), the first as ScopedRef.
     ScopedRef first{QueryService(0x1b2ce671, 0xbb1bd9a8)};
-    if (first.mObject) Slot<Slot0Args>(first.mObject, 4)(first.mObject);
+    if (first.mObject) ComDispatch::ResolveSlot<Slot0Args>(first.mObject, 4)(first.mObject);
     AllocatorServiceHolder second{QueryService(0xfbc9cd04, 0x7bba0cbd)};
-    if (second.mService) Slot<Slot0Args>(second.mService, 3)(second.mService);
+    if (second.mService) ComDispatch::ResolveSlot<Slot0Args>(second.mService, 3)(second.mService);
     second.Release();
     first.ReleaseObject();
     return true;
 }
 
-// TSUI's OnStart and PostAppInit (lane FB).
+// TSUI's OnStart and PostAppInit.
 namespace {
 
 // 0x5b7b88 (__thiscall, ret 0xc, EH frame; `this` and the third argument, the service's name, are not read): the COM
@@ -618,81 +766,22 @@ void AddCreatedService(cIGZCOM *com, uint32_t clsid)
 {
     LocalRef made;
     if (CreateService(com, clsid, kSystemServiceIid, &made.p)) {
-        void *service = GetServiceObject();
-        Slot<uint32_t(__thiscall *)(void *, void *)>(service, 3)(service, made.p);
+        RZFramework()->AddSystemService(static_cast<cIGZSystemService *>(made.p));
     }
     made.Release();
 }
-
-constexpr uint32_t kXBreakName = 0xdd88d8; // "XBreak"
-
-// A cRZString in the frame: built on raw memory by our cRZString bodies and destroyed with the frame.
-struct FrameString {
-    alignas(cRZString) unsigned char mBytes[sizeof(cRZString)];
-    cRZString *Get() { return reinterpret_cast<cRZString *>(mBytes); }
-    FrameString() { Get()->Construct(); }
-    explicit FrameString(const char *text) { Get()->Construct(text); }
-    FrameString(const FrameString &) = delete;
-    FrameString &operator=(const FrameString &) = delete;
-    ~FrameString() { Get()->Destruct(); }
-};
-
-// The XBreak scan: the framework's slot 21 object reads option "XBreak" (slot 8: key, out, 1) and, when it has one,
-// its comma-separated values are read (NextToken) until one reads as `wanted` (atoi, 0x830972:
-// it parses bytes). True when one did.
-bool XBreakListed(int wanted)
-{
-    void *service = GetServiceObject();
-    void *options = Slot<void *(__thiscall *)(void *)>(service, 21)(service);
-    FrameString value;
-    bool found;
-    {
-        FrameString key(GameAddress<char>(kXBreakName));
-        found = static_cast<uint8_t>(Slot<uint32_t(__thiscall *)(void *, void *, void *, uint32_t)>(options, 8)(options, key.Get(), value.Get(), 1)) != 0;
-    }
-    if (!found) return false;
-    FrameString token;
-    while (reinterpret_cast<cRZStringTokenizer *>(value.Get())->NextToken(',', token.Get()))
-        if (std::atoi(token.Get()->mString.c_str()) == wanted) return true;
-    return false;
-}
-
-// The dispatchers TSUI's OnStart asks (cdecl, two arguments; each calls a hook pointer of the game's or its default).
-using DispatchFn = int(__cdecl *)(int, int);
-
-// The tool classes OnStart removes from this director's class map (the ids their 6-byte getters return: 0x5e0064,
-// 0x63983f, 0x691f3f cTSUserToolWall, 0x6865f5 cTSUserToolBulldozeLot, 0x6abfc1 cTSUserToolPlaceNewLot).
-constexpr uint32_t kFirstTools[] = {0x6bb9232a, 0x27d98e43, 0xa9e3b32b};
-constexpr uint32_t kLotTools[] = {0x29638d09, 0x4be71e86};
 
 } // namespace
 
 template <> bool cCOMDirectorT<kDir_TSUI>::OnStart(cIGZCOM *com)
 {
     // 0x5b72e7. The hooks face is added to the service object; WinCOM, Script, UIScript and XmlUtils start with this
-    // director's COM object (+0x30); five system services are created with the argument (0x5b7b88). Then two XBreak
-    // checks: the dispatcher 0x5b696a(0x1cf, 0x1cf) is asked first, and value 7 runs 0x5b6aca(0, 0) and
-    // 0x5b6912(0xaf111d00, twice); then 0x5b6a72(-22, -22), and value 8 runs 0x5b6b22(0, 0) and 0x5b6a1a(0x352d2ff1, twice).
-    // Last, unless 0x5b68ba(first, first) gives 0x1cf back the first three tool classes leave the class map, and unless
-    // 0x5b69c2(second, second) gives -22 back the two lot tools do. Returns true.
-    AddHooks(GetServiceObject(), this);
+    // director's COM object (+0x30); five system services are created with the argument (0x5b7b88). The dead
+    // SafeDisc/SecuROM XBreak checks (0x5b68ba..0x5b6b22) and tool-class removals are dropped under the user-approved
+    // XBreak drop (notes/decisions.md, 2026-12-21): authentic copies always keep all five tools.
+    AddHooks(RZFramework(), this);
     for (unsigned index : {kDir_Win, kDir_Script, kDir_UIScript, kDir_XmlUtils}) GetDirector(index)->OnStart(mCOM);
     for (uint32_t clsid : {0x77aa34e6u, 0x7834ba24u, 0xebd09b02u, 0xac0874d8u, 0x8b0c79d6u}) AddCreatedService(com, clsid);
-    int first = OriginalFunction<DispatchFn, 0x5b696a>()(0x1cf, 0x1cf);
-    if (XBreakListed(7)) {
-        OriginalFunction<DispatchFn, 0x5b6aca>()(0, 0);
-        OriginalFunction<DispatchFn, 0x5b6912>()(static_cast<int>(0xaf111d00), static_cast<int>(0xaf111d00));
-    }
-    int second = OriginalFunction<DispatchFn, 0x5b6a72>()(-0x16, -0x16);
-    if (XBreakListed(8)) {
-        OriginalFunction<DispatchFn, 0x5b6b22>()(0, 0);
-        OriginalFunction<DispatchFn, 0x5b6a1a>()(0x352d2ff1, 0x352d2ff1);
-    }
-    // ORIGINAL-BUG: the original erases what find gives without testing it, so an absent class would erase end().
-    if (OriginalFunction<DispatchFn, 0x5b68ba>()(first, first) != 0x1cf)
-        for (uint32_t clsid : kFirstTools) mClasses.erase(mClasses.find(clsid));
-    if (OriginalFunction<DispatchFn, 0x5b69c2>()(second, second) != -0x16)
-        for (uint32_t clsid : kLotTools) mClasses.erase(mClasses.find(clsid));
     return true;
 }
 
@@ -701,7 +790,7 @@ template <> bool cCOMDirectorT<kDir_TSUI>::PreFrameWorkInit()
     // 0x5b7722. With the window service (0xc2c2eb0f, 0x22c2eb1f): this director's COM object creates 0x6786ddc5 (iid
     // 0x2786ddc5; the result not tested), its QueryInterface (0xa2ed067f, through 0x5b4484; no null check) gives an
     // object passed to the window service's slot 24 when non-null; both released. Then the 25 ids are sent to slot 3 of
-    // the service (0x17aa3541, 0x47aa34da) when present, 0x5b7a9c runs (still the game's), and the two holders are
+    // the service (0x17aa3541, 0x47aa34da) when present, RegisterUIToolHotKeyFilter (0x5b7a9c) runs, and the two holders are
     // released (ScopedRef; the frame releases them too when an exception escapes).
     LocalRef window;
     window.p = QueryService(0xc2c2eb0f, 0x22c2eb1f);
@@ -709,8 +798,8 @@ template <> bool cCOMDirectorT<kDir_TSUI>::PreFrameWorkInit()
         LocalRef made;
         CreateService(GZCOM(), 0x6786ddc5, 0x2786ddc5, &made.p);
         LocalRef face;
-        QueryObject(made.p, 0xa2ed067f, &face.p);
-        if (face.p) Slot<void(__thiscall *)(void *, void *)>(window.p, 24)(window.p, face.p);
+        ComDispatch::Query(made.p, 0xa2ed067f, &face.p);
+        if (face.p) ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *)>(window.p, 24)(window.p, face.p);
         face.Release();
         made.Release();
     }
@@ -721,9 +810,9 @@ template <> bool cCOMDirectorT<kDir_TSUI>::PreFrameWorkInit()
                                             0x57aa295e, 0xcb983199, 0x17f5752a, 0x57d98e37, 0x77e17d08, 0xf155d4c0, 0x0c4484b2,
                                             0x47e17d13, 0x37e17d03, 0x47e17d0e, 0x37d5d3d7, 0x0b93f5c6, 0x6b943be0, 0x0ba6a89f,
                                             0xebaffbbd, 0x4c8004f5, 0x0d0cf3f7, 0xb534225f};
-        for (uint32_t id : kIds) Slot<void(__thiscall *)(void *, uint32_t)>(ids.p, 3)(ids.p, id);
+        for (uint32_t id : kIds) ComDispatch::ResolveSlot<void(__thiscall *)(void *, uint32_t)>(ids.p, 3)(ids.p, id);
     }
-    OriginalFunction<void(__cdecl *)(), 0x5b7a9c>()();
+    RegisterUIToolHotKeyFilter();
     ids.Release();
     window.Release();
     return true;
@@ -731,16 +820,8 @@ template <> bool cCOMDirectorT<kDir_TSUI>::PreFrameWorkInit()
 namespace {
 constexpr uint32_t kSettingsService = 0x0ac1887e; // the settings service (QueryService pair of 0x1cbaf3)
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr uint32_t kTSUISettingName = 0xdd87cc;   // the setting PostAppInit reads (a C string of the game's)
+constexpr const char *kTSUISettingName = "livePIP"; // the setting PostAppInit reads
 constexpr uint32_t kTSUISettingMessage = 0xac646794;
-constexpr uint32_t kAnyBooleanVTable = 0xd9c670;  // cGZAny<bool> (AnyBoolean)
-
-// The AnyBoolean in the frame (the original resets its vtable to the base's, 0xd9c654, when it goes; nothing reads it).
-struct BooleanValue {
-    void *mVTable;
-    uint8_t mValue;
-    uint8_t mPad[3];
-};
 } // namespace
 
 template <> bool cCOMDirectorT<kDir_TSUI>::PostAppInit()
@@ -752,27 +833,20 @@ template <> bool cCOMDirectorT<kDir_TSUI>::PostAppInit()
     // with 0). The message and the service are released; the frame releases them too when an exception escapes.
     LocalRef settings;
     settings.p = QueryService(kSettingsService, kSettingsIid);
-    BooleanValue value{GameAddress<void>(kAnyBooleanVTable), 0, {}};
+    gz::AnyBoolean value(0);
     if (settings.p) {
-        GZServiceString name(GameAddress<char>(kTSUISettingName));
-        Slot<void(__thiscall *)(void *, void *, void *)>(settings.p, 9)(settings.p, &name, &value);
+        GZServiceString name(kTSUISettingName);
+        ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *, void *)>(settings.p, 9)(settings.p, &name, &value);
     }
-    auto *raw = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (raw) {
-        raw->mVTable = &ts2_rva_da4064;
-        raw->mRefCount = 0;
-        raw->mFlags = 0;
-        raw->mId = 0;
-        for (uint32_t &v : raw->mValue) v = 0;
-        raw->mPtr20 = raw->mPtr24 = raw->mPtr28 = nullptr;
-    }
+    auto *raw = new cRZMessage2Standard; // RZMemory; null when the allocation failed
     LocalRef message;
     message.p = raw;
-    if (message.p) Slot<Slot0Args>(message.p, 1)(message.p);
-    Slot<void(__thiscall *)(void *, uint32_t)>(message.p, 5)(message.p, kTSUISettingMessage);
-    Slot<void(__thiscall *)(void *, uint32_t)>(message.p, 11)(message.p, value.mValue);
+    if (message.p) ComDispatch::ResolveSlot<Slot0Args>(message.p, 1)(message.p);
+    ComDispatch::ResolveSlot<void(__thiscall *)(void *, uint32_t)>(message.p, 5)(message.p, kTSUISettingMessage);
+    ComDispatch::ResolveSlot<void(__thiscall *)(void *, uint32_t)>(message.p, 11)(message.p, value.mValue);
     void *server = GetCachedMessageServer();
-    Slot<void(__thiscall *)(void *, void *, uint32_t)>(server, 4)(server, message.p, 0);
+    // Precondition: cached message server (0x9c5a89) is initialized before TSUI::PostAppInit runs (no null check in 0x5b763c).
+    ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *, uint32_t)>(server, 4)(server, message.p, 0);
     message.Release();
     settings.Release();
     return true;
@@ -792,7 +866,7 @@ namespace comdir {
 template <unsigned N> void DirectorFns<N>::Destroy()
 {
     using Self = rz::cCOMDirectorT<N>;
-    GameAddress<Self>(kDirectorSpecs[N].staticRva)->Self::~cCOMDirectorT();
+    DirectorSlot<N>::Object()->Self::~cCOMDirectorT();
 }
 
 template <unsigned N> rz::cRZCOMDllDirector *DirectorFns<N>::Get()
@@ -800,29 +874,34 @@ template <unsigned N> rz::cRZCOMDllDirector *DirectorFns<N>::Get()
     // The thread-safe statics protocol, as GetCOMDirector: the guard is not above the thread's epoch (our
     // CRT's) once the static is built. The director is built in place: our class, our vtables.
     const DirectorSpec &spec = kDirectorSpecs[N];
-    auto *object = GameAddress<rz::cCOMDirectorT<N>>(spec.staticRva);
-    if (spec.flags & kStaticInit) return object;
-    auto *guard = GameAddress<int>(spec.guardRva);
-    if (*guard > _Init_thread_epoch) {
-        _Init_thread_header(guard);
-        if (*guard == -1) {
-            if (spec.flags & kGetterUnwinds) {
-                // The getter's EH frame abandons the guard when the constructor throws.
-                try {
+    auto *object = DirectorSlot<N>::Object();
+    if constexpr ((N == kDir_MadCow)) {
+        return object;
+    } else {
+        if (spec.flags & kStaticInit) return object;
+        int *volatile guardPtr = DirectorSlot<N>::Guard();
+        int *guard = guardPtr;
+        if (*guard > _Init_thread_epoch) {
+            _Init_thread_header(guard);
+            if (*guard == -1) {
+                if (spec.flags & kGetterUnwinds) {
+                    // The getter's EH frame abandons the guard when the constructor throws.
+                    try {
+                        ::new (object) rz::cCOMDirectorT<N>;
+                    } catch (...) {
+                        _Init_thread_abort(guard);
+                        throw;
+                    }
+                } else {
                     ::new (object) rz::cCOMDirectorT<N>;
-                } catch (...) {
-                    _Init_thread_abort(guard);
-                    throw;
                 }
-            } else {
-                ::new (object) rz::cCOMDirectorT<N>;
+                // The original registers a stub that destroys the static; ours registers Destroy.
+                gRegisterExitHandler(&DirectorFns<N>::Destroy);
+                _Init_thread_footer(guard);
             }
-            // The original registers a stub that destroys the static; ours registers Destroy.
-            gRegisterExitHandler(&DirectorFns<N>::Destroy);
-            _Init_thread_footer(guard);
         }
+        return object;
     }
-    return object;
 }
 
 #define COMDIR_INSTANTIATE(N) template struct DirectorFns<N>;
@@ -833,7 +912,7 @@ void InitMadCow()
 {
     // 0x1408d0: the director (its four AddCls) built on the global, then atexit of its destructor (the original
     // registers the stub 0xd98a00).
-    ::new (GameAddress<void>(kDirectorSpecs[kDir_MadCow].staticRva)) rz::cCOMDirectorT<kDir_MadCow>;
+    ::new (DirectorSlot<kDir_MadCow>::Object()) rz::cCOMDirectorT<kDir_MadCow>;
     gRegisterExitHandler(&DirectorFns<kDir_MadCow>::Destroy);
 }
 
@@ -854,104 +933,81 @@ namespace {
 
 constexpr uint32_t kAudioServiceClass = 0x499b183a; // asked of the framework object by OnStart
 constexpr uint32_t kAudioServiceIid = 0x899b182d;
-constexpr uint32_t kAudioLogGlobal = 0xff5f10;    // a word the "No sound hardware" line passes to the log
-constexpr uint32_t kSourceFileName = 0xda7e80;    // "C:\dev\sims2remaster\DL\TS\TSAudioD\source\TSAudioCOMDirector.cp(p)"
-constexpr uint32_t kNoSoundHardwareText = 0xda7ec4; // "No sound hardware is present.\n"
-constexpr uint32_t kBeginPreAppInitText = 0xda7ee4; // "TSAudio: Begin PreAppInit\n"
-constexpr uint32_t kEndPreAppInitText = 0xda7f0c;   // "TSAudio: End PreAppInit\n"
-constexpr uint32_t kSims2LoadText = 0xda7f00;       // "Sims2Load"
+constexpr const char *kSourceFileName = "C:\\dev\\sims2remaster\\DL\\TS\\TSAudioD\\source\\TSAudioCOMDirector.cpp";
+constexpr const char *kNoSoundHardwareText = "No sound hardware is present.\n";
+constexpr const char *kBeginPreAppInitText = "TSAudio: Begin PreAppInit\n";
+constexpr const char *kEndPreAppInitText = "TSAudio: End PreAppInit\n";
+constexpr const char *kSims2LoadText = "Sims2Load";
 
 // A line for the log: a cRZStd built for (mode 8, source file, line), then its slot 2 called (cdecl,
 // this first) with a channel word, a level and the text.
-void WriteLog(uint32_t line, uint32_t channel, uint32_t level, uint32_t text)
+void WriteLog(uint32_t line, const char *channel, int32_t level, const char *text)
 {
-    cRZStd log;
-    cRZStd *object = log.Construct(8, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<char>(kSourceFileName))), line);
-    Slot<void(__cdecl *)(cRZStd *, uint32_t, uint32_t, const char *)>(object, 2)(object, channel, level, GameAddress<char>(text));
-}
-
-// The hooks face of a hook-shaped director (null for a null director, as the original).
-cIGZFrameWorkHooks *HooksOf(void *director)
-{
-    return director ? reinterpret_cast<cIGZFrameWorkHooks *>(static_cast<uint8_t *>(director) + 4) : nullptr;
-}
-
-uint32_t Address(uint32_t rva) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<char>(rva))); }
-
-// Release of a reference field: slot 2 when non-null (the original does not clear the field).
-void ReleaseField(void *object)
-{
-    if (object) Slot<Slot0Args>(object, 2)(object);
+    cRZStd log(8, const_cast<char *>(kSourceFileName), line);
+    cRZStd *const report = &log; // Report through the table, as the original
+    report->Report(channel, level, const_cast<char *>(text));
 }
 
 } // namespace
 
-AudioDirector *AudioDirector::Construct()
+// Our tables under C names (AudioDirector::Own*VTable, for the vtable pairs).
+#pragma comment(linker, "/alternatename:_ts2_comdir_AudioDirector_vftable=??_7AudioDirector@comdir@@6BcIGZCOMDirector@@@")
+#pragma comment(linker, "/alternatename:_ts2_comdir_AudioDirector_hooks_vftable=??_7AudioDirector@comdir@@6BcIGZFrameWorkHooks@@@")
+#pragma comment(linker, "/alternatename:_ts2_comdir_AudioDirector_target_vftable=??_7AudioDirector@comdir@@6B@")
+extern "C" const OwnedVTable ts2_comdir_AudioDirector_vftable, ts2_comdir_AudioDirector_hooks_vftable,
+    ts2_comdir_AudioDirector_target_vftable;
+
+const void *AudioDirector::OwnVTable() { return &ts2_comdir_AudioDirector_vftable; }
+const void *AudioDirector::OwnHooksVTable() { return &ts2_comdir_AudioDirector_hooks_vftable; }
+const void *AudioDirector::OwnMessageTargetVTable() { return &ts2_comdir_AudioDirector_target_vftable; }
+
+void AssignRef(cIGZUnknown *&field, void *object) { reinterpret_cast<RZUnknownSlot *>(&field)->Assign(object); }
+
+AudioServiceRefs::~AudioServiceRefs()
 {
-    cRZCOMDllDirector::Construct();
-    // (the original stores a vtable at +0x64 first, 0xda49bc, and overwrites it before anything else runs)
-    mVTable = GameAddress<void>(kVTable);
-    mVTableAt4 = GameAddress<void>(kVTableAt4);
-    mMessageTargetVTable = GameAddress<void>(kVTableAt64);
-    for (void *&ref : mRefs) ref = nullptr;
-    mField90 = mField94 = mField98 = mField9C = 0;
-    bool idsBuilt = false;
-    try {
-        new (&mMessageIds) std::set<uint32_t>();
-        idsBuilt = true;
-        for (unsigned i = 0; i < kAudioClassCount; ++i) AddCls(kAudioClasses[i].clsid, GameAddress<void>(kAudioClasses[i].factoryRva));
-        // Sound, HitMan, SndEa, Freshness (through the jump at 0xb0e1d0), HitMp3, Speex.
-        AddDirector(GetDirector(kDir_Sound));
-        AddDirector(GetDirector(kDir_HitMan));
-        AddDirector(GetDirector(kDir_SndEa));
-        AddDirector(GetDirector(kDir_Freshness));
-        AddDirector(GetDirector(kDir_HitMp3));
-        AddDirector(GetDirector(kDir_SpeexCodec));
-        mMessageIds.insert(0xca);
-        mMessageIds.insert(0xcb);
-        mMessageIds.insert(0xeded3807);
-    } catch (...) {
-        // The constructor's unwind: the id set (once built), the ten references (all null here), then the base.
-        if (idsBuilt) mMessageIds.~set();
-        for (unsigned i = kRefCount; i-- > 0;) ReleaseField(mRefs[i]);
-        cRZCOMDllDirector::Destruct();
-        throw;
-    }
-    return this;
+    // Slot 2 of each set reference, from the last (the original does not clear the words).
+    for (unsigned i = kCount; i-- > 0;)
+        if (refs[i]) refs[i]->Release();
 }
 
-void AudioDirector::Destruct() noexcept
+AudioDirector::AudioDirector()
 {
-    mVTable = GameAddress<void>(kVTable);
-    mVTableAt4 = GameAddress<void>(kVTableAt4);
-    mMessageTargetVTable = GameAddress<void>(kVTableAt64);
-    mMessageIds.~set();
-    for (unsigned i = kRefCount; i-- > 0;) ReleaseField(mRefs[i]);
-    cRZCOMDllDirector::Destruct();
+    // (the original stores a table at +0x64 first, 0xda49bc, and overwrites it before anything else runs)
+    for (unsigned i = 0; i < kAudioClassCount; ++i)
+        AddCls(kAudioClasses[i].clsid, FactoryOf(kAudioClasses[i].Factory(), kAudioClasses[i].factoryRva));
+    // Sound, HitMan, SndEa, Freshness (through the jump at 0xb0e1d0), HitMp3, Speex.
+    AddDirector(GetDirector(kDir_Sound));
+    AddDirector(GetDirector(kDir_HitMan));
+    AddDirector(GetDirector(kDir_SndEa));
+    AddDirector(GetDirector(kDir_Freshness));
+    AddDirector(GetDirector(kDir_HitMp3));
+    AddDirector(GetDirector(kDir_SpeexCodec));
+    mMessageIds.insert(0xca);
+    mMessageIds.insert(0xcb);
+    mMessageIds.insert(0xeded3807);
 }
 
-AudioDirector *AudioDirector::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(AudioDirector));
-    return this;
-}
+AudioDirector::~AudioDirector() = default;
+
+bool AudioDirector::QueryInterface(uint32_t riid, void **out) { return cRZCOMDllDirector::QueryInterface(riid, out); }
+uint32_t AudioDirector::AddRef() { return cRZCOMDllDirector::AddRef(); }
+uint32_t AudioDirector::Release() { return cRZCOMDllDirector::Release(); }
 
 namespace {
-void DestroyAudioDirector() { GameAddress<AudioDirector>(AudioDirector::kStaticRva)->Destruct(); }
+void DestroyAudioDirector() { AudioDirectorInstance()->AudioDirector::~AudioDirector(); }
 } // namespace
 
 AudioDirector *GetAudioDirector()
 {
     // The thread-safe statics protocol, as DirectorFns<N>::Get; the getter's EH frame abandons the guard
     // when the constructor throws.
-    auto *object = GameAddress<AudioDirector>(AudioDirector::kStaticRva);
-    auto *guard = GameAddressOpaque<int>(AudioDirector::kGuardRva); // opaque: ICE with the constant form (game.h)
+    auto *object = AudioDirectorInstance();
+    auto *guard = AudioDirectorGuard();
     if (*guard > _Init_thread_epoch) {
         _Init_thread_header(guard);
         if (*guard == -1) {
             try {
-                object->Construct();
+                ::new (static_cast<void *>(object)) AudioDirector;
             } catch (...) {
                 _Init_thread_abort(guard);
                 throw;
@@ -964,66 +1020,41 @@ AudioDirector *GetAudioDirector()
     return object;
 }
 
-bool AudioDirector::OnStart(void *framework)
+bool AudioDirector::OnStart(cIGZCOM *com)
 {
-    // 0x20f454. The framework object (slot 12) creates the audio service object (class 0x499b183a,
-    // interface 0x899b182d); the service answers slot 5, and when it says yes the director's hooks are added
-    // to the application's service object and the argument is passed to OnStart (slot 4) of Sound,
-    // HitMan, SndEa, Freshness and HitMp3, in that order. Otherwise a line is logged. The reference is
-    // released on the way out (an exception releases it too; a Release that throws ends the process).
+    // 0x20f454. The framework COM object (GZCOM) creates the audio service object (class 0x499b183a, interface
+    // 0x899b182d); the service answers slot 5, and when it says yes the director's hooks are added to the application's
+    // service object and `com` is passed to OnStart of Sound, HitMan, SndEa, Freshness and HitMp3, in that order.
+    // Otherwise a line is logged. The reference is released on the way out (an exception releases it too; a Release
+    // that throws ends the process).
     LocalRef service;
-    CreateService(Slot<void *(__thiscall *)(void *)>(this, 12)(this), kAudioServiceClass, kAudioServiceIid, &service.p);
+    CreateService(GZCOM(), kAudioServiceClass, kAudioServiceIid, &service.p);
     bool started = false;
-    if (service.p && static_cast<uint8_t>(Slot<Slot0Args>(service.p, 5)(service.p)) != 0) {
-        AddHooks(GetServiceObject(), HooksOf(this));
-        for (unsigned index : {kDir_Sound, kDir_HitMan, kDir_SndEa, kDir_Freshness, kDir_HitMp3}) {
-            rz::cRZCOMDllDirector *director = GetDirector(index);
-            Slot<bool(__thiscall *)(void *, void *)>(director, 4)(director, framework);
-        }
+    if (service.p && ComDispatch::Answer(service.p, 5)) {
+        AddHooks(RZFramework(), this);
+        for (unsigned index : {kDir_Sound, kDir_HitMan, kDir_SndEa, kDir_Freshness, kDir_HitMp3}) GetDirector(index)->OnStart(com);
         started = true;
     } else {
-        WriteLog(0xbe, *GameAddress<uint32_t>(kAudioLogGlobal), 2, kNoSoundHardwareText);
+        WriteLog(0xbe, AudioLogChannel(), 2, kNoSoundHardwareText);
     }
     service.Release();
     return started;
 }
 
-bool AudioDirectorHooks::PreAppInit()
+bool AudioDirector::PreAppInit()
 {
-    // 0x20f571. `this` is the +4 subobject; the message target is director + 0x64 (null for a null director).
-    auto *self = reinterpret_cast<uint8_t *>(this);
-    uint32_t target = self == reinterpret_cast<uint8_t *>(4) ? 0 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self + 0x60));
-    reinterpret_cast<KeyMapSlot5Walker *>(self + 0x9c)->CallSlot5ForEachKey(target, nullptr);
-    WriteLog(0xd3, Address(kSims2LoadText), 6, kBeginPreAppInitText);
-    WriteLog(0xd4, Address(kSims2LoadText), 6, kEndPreAppInitText);
+    // 0x20f571 (the walk comes before both lines).
+    mMessageIds.AddNotifications(this, nullptr);
+    WriteLog(0xd3, kSims2LoadText, 6, kBeginPreAppInitText);
+    WriteLog(0xd4, kSims2LoadText, 6, kEndPreAppInitText);
     return true;
 }
 
-bool AudioDirectorHooks::PostAppShutdown()
+bool AudioDirector::PostAppShutdown()
 {
     // 0x20f555.
-    auto *self = reinterpret_cast<uint8_t *>(this);
-    uint32_t target = self == reinterpret_cast<uint8_t *>(4) ? 0 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self + 0x60));
-    reinterpret_cast<KeyMapWalker *>(self + 0x9c)->CallSlot6ForEachKey(target, nullptr);
+    mMessageIds.RemoveNotifications(this, nullptr);
     return true;
-}
-
-bool AudioMessageTarget::QueryInterface(uint32_t iid, void **out)
-{
-    // 0x20f5f1: adjusts to the director and jumps to its QueryInterface (0x1ae298 through 0x20f5e4).
-    return reinterpret_cast<COMDirector *>(reinterpret_cast<uint8_t *>(this) - 0x64)->AsShape()->rz::cRZCOMDllDirector::QueryInterface(iid, out);
-}
-
-uint32_t AudioMessageTarget::AddRef()
-{
-    // 0x20e7bf: adjusts and jumps to 0x145260 (through 0x20e7b2).
-    return reinterpret_cast<COMDirector *>(reinterpret_cast<uint8_t *>(this) - 0x64)->AsShape()->rz::cRZCOMDllDirector::AddRef();
-}
-
-uint32_t AudioMessageTarget::Release()
-{
-    // 0x20f606: adjusts and jumps to 0x1ae2f0 (through 0x20f5f9).
-    return reinterpret_cast<COMDirector *>(reinterpret_cast<uint8_t *>(this) - 0x64)->AsShape()->rz::cRZCOMDllDirector::Release();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1036,106 +1067,89 @@ constexpr uint32_t kMsgAppInit = 0xca;             // the message types it was r
 constexpr uint32_t kMsgAppShutdown = 0xcb;
 constexpr uint32_t kMsgAudioReset = 0xeded3807;
 constexpr uint32_t kStartedIid = 0x89e51472;       // asked of reference 1 (slot 0) before it is used
-constexpr uint32_t kAudioEventCheatVTable = 0xda7e10;        // cTSAudioEventCheat (12 bytes)
-constexpr uint32_t kAudioEventHandlerCheatVTable = 0xda7ddc; // cTSAudioEventHandlerCheat (12 bytes)
 
-// The low byte of a bool slot's result (the original tests al).
-bool Answer(void *object, int slot) { return static_cast<uint8_t>(Slot<Slot0Args>(object, slot)(object)) != 0; }
+constexpr const char *kFailResManText = "Failed to initialize resource manager.\n";
+constexpr const char *kFailSoundMgrText = "Failed to initialize TSAudioSoundManager.\n";
+constexpr const char *kFailStitcherMgrText = "Failed to initialize TSAudioSoundStitcherManager.\n";
+constexpr const char *kFailMusicMgrText = "Failed to initialize TSAudioMusicManager.\n";
+constexpr const char *kFailAmbienceMgrText = "Failed to initialize TSAudioAmbienceManager.\n";
+constexpr const char *kFailEventHandlerText = "Failed to initialize TSAudioEventHandler.\n";
+constexpr const char *kFailEventModifierText = "Failed to initialiaze TSAudioEventModifier.\n";
 
-void CallSlot(void *object, int slot) { Slot<Slot0Args>(object, slot)(object); }
-
-void AssignRef(void *&field, void *object) { reinterpret_cast<RZUnknownSlot *>(&field)->Assign(object); }
-
-// The director's framework COM object (its slot 12, asked again for every service) creates class `clsid` for `iid`.
+// The director's framework COM object (GZCOM, asked again for every service) creates class `clsid` for `iid`.
 void CreateFromFramework(AudioDirector *director, uint32_t clsid, uint32_t iid, LocalRef &out)
 {
-    void *com = Slot<void *(__thiscall *)(void *)>(director, 12)(director);
-    out.Release(); // (out is still empty: the holder's out-parameter reset)
+    cIGZCOM *com = director->GZCOM();
     CreateService(com, clsid, iid, &out.p);
 }
 
-void LogFailure(uint32_t line, uint32_t text) { WriteLog(line, *GameAddress<uint32_t>(kAudioLogGlobal), 2, text); }
+void LogFailure(uint32_t line, const char *text) { WriteLog(line, AudioLogChannel(), 2, text); }
 
 // One service of the init message: created, then kept in `field` when it answers `checkSlot`. `logWhenNull`: a missing
-// object logs too (only the first service does that); text 0 logs nothing.
-void KeepService(AudioDirector *director, LocalRef &holder, uint32_t clsid, uint32_t iid, void *&field, uint32_t line, uint32_t text, bool logWhenNull)
+// object logs too (only the first service does that); text nullptr logs nothing.
+void KeepService(AudioDirector *director, LocalRef &holder, uint32_t clsid, uint32_t iid, cIGZUnknown *&field, uint32_t line, const char *text, bool logWhenNull)
 {
     CreateFromFramework(director, clsid, iid, holder);
-    if (holder.p && Answer(holder.p, 3))
+    if (holder.p && ComDispatch::Answer(holder.p, 3))
         AssignRef(field, holder.p);
     else if (text && (holder.p || logWhenNull))
         LogFailure(line, text);
 }
 
-// A cheat command of the audio director (cITSCheatSystem::cCheatCommand: the game's vtable, then two zero words),
-// handed to 0xb39640, which registers it (the original passes null when its allocation fails; ours throws instead).
-struct AudioCheatCommand {
-    void *mVTable;
-    uint32_t mWord4;
-    uint32_t mWord8;
-};
-static_assert(sizeof(AudioCheatCommand) == 0xc, "AudioCheatCommand layout");
-
-void RegisterCheat(uint32_t vtableRva)
-{
-    auto *command = static_cast<AudioCheatCommand *>(::operator new(sizeof(AudioCheatCommand)));
-    command->mWord4 = 0;
-    command->mWord8 = 0;
-    command->mVTable = GameAddress<void>(vtableRva);
-    OriginalFunction<void(__cdecl *)(void *), 0xb39640>()(command);
-}
-
 // Message 0xca. The ten references in creation order (the holders are released in reverse at the end).
 void StartAudioServices(AudioDirector *director)
 {
-    void **refs = director->mRefs;
+    AudioServiceRefs &refs = director->mRefs;
     LocalRef r8, r0, r2, r3, r4, r6;
-    KeepService(director, r8, 0xcce5d633, 0xcce5d62f, refs[8], 0xf8, 0xda7f28, true);
-    KeepService(director, r0, 0x6b8d3d09, 0x4b8d3d02, refs[0], 0, 0, false);
+    KeepService(director, r8, 0xcce5d633, 0xcce5d62f, refs[8], 0xf8, kFailResManText, true);
+    KeepService(director, r0, 0x6b8d3d09, 0x4b8d3d02, refs[0], 0, nullptr, false);
     CreateFromFramework(director, 0x4a47dc0d, 0x4ba8123a, r2);
     if (r2.p) {
-        if (Answer(r2.p, 15)) {
+        if (ComDispatch::Answer(r2.p, 15)) {
             AssignRef(refs[2], r2.p);
-            if (refs[9] && !Answer(refs[9], 7)) {
-                AssignRef(refs[9], nullptr);
-                OriginalFunction<void(__thiscall *)(void *, void *), 0x20f805>()(director, &director->mField90);
+            cIGZUnknown *&splash = refs[AudioServiceRefs::kSplashSound];
+            if (splash && !static_cast<cIGZSnd *>(splash)->IsPlaying()) { // it ended: again
+                AssignRef(splash, nullptr);
+                director->PlaySplashMusic(director->mSplashMusicKey);
             }
         } else {
-            LogFailure(0x113, 0xda7f50);
+            LogFailure(0x113, kFailSoundMgrText);
         }
     }
-    KeepService(director, r3, 0xef73718f, 0x0f737196, refs[3], 0x120, 0xda7f7c, false);
-    KeepService(director, r4, 0x0bb90bdd, 0xabb90bdb, refs[4], 0x12d, 0xda7fb0, false);
-    KeepService(director, r6, 0xebb90bd1, 0x8bb90bcc, refs[6], 0x13a, 0xda7fdc, false);
+    KeepService(director, r3, 0xef73718f, 0x0f737196, refs[3], 0x120, kFailStitcherMgrText, false);
+    KeepService(director, r4, 0x0bb90bdd, 0xabb90bdb, refs[4], 0x12d, kFailMusicMgrText, false);
+    KeepService(director, r6, 0xebb90bd1, 0x8bb90bcc, refs[6], 0x13a, kFailAmbienceMgrText, false);
     LocalRef started; // what reference 1's object answers for kStartedIid (asked without testing the answer)
     LocalRef r5, r1, r7;
-    KeepService(director, r5, 0x6c1a7e40, 0x6c1a7e3d, refs[5], 0x14a, 0xda7fdc, false);
+    KeepService(director, r5, 0x6c1a7e40, 0x6c1a7e3d, refs[5], 0x14a, kFailAmbienceMgrText, false);
     // Reference 1: the created object (the original uses it untested) is asked for kStartedIid and the object it gives
     // (untested too) answers slot 3.
     CreateFromFramework(director, 0x1c45c26d, 0xbb523bb2, r1);
     started.Release();
-    Slot<bool(__thiscall *)(void *, uint32_t, void **)>(r1.p, 0)(r1.p, kStartedIid, &started.p);
-    if (!Answer(started.p, 3))
-        LogFailure(0x154, 0xda800c);
+    ComDispatch::Query(r1.p, kStartedIid, &started.p);
+    // Precondition: r1's kStartedIid query returns a valid started interface (no null check in 0x20e7c7).
+    if (!ComDispatch::Answer(started.p, 3))
+        LogFailure(0x154, kFailEventHandlerText);
     else
         AssignRef(refs[1], r1.p);
-    KeepService(director, r7, 0x0c0d3773, 0xec0d3755, refs[7], 0x162, 0xda8038, false);
+    KeepService(director, r7, 0x0c0d3773, 0xec0d3755, refs[7], 0x162, kFailEventModifierText, false);
 
-    RegisterCheat(kAudioEventCheatVTable);
-    RegisterCheat(kAudioEventHandlerCheatVTable);
+    nTSSG::RegisterCheatIfTestingEnabled(new cTSAudioEventCheat);
+    nTSSG::RegisterCheatIfTestingEnabled(new cTSAudioEventHandlerCheat);
 
     // Reference 9 goes to the sound service (0x9c5b7e, still the game's): its slot 13 makes an object whose slot 6
     // object takes the reference (slot 33); the made object is handed back (slot 8) and the reference dropped.
     LocalRef sound;
-    sound.p = OriginalFunction<void *(__cdecl *)(), 0x9c5b7e>()();
-    if (sound.p) CallSlot(sound.p, 1);
+    sound.p = GetCachedSoundProbe();
+    if (sound.p) ComDispatch::AddRef(sound.p);
     if (sound.p && refs[9]) {
         LocalRef made;
-        Slot<void(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t, uint32_t, uint32_t)>(sound.p, 13)(sound.p, 0x2bc250e7, 0x5b523ba4, &made.p, 0, 0,
-                                                                                                                        0, 0);
-        void *target = Slot<void *(__thiscall *)(void *)>(made.p, 6)(made.p);
-        Slot<void(__thiscall *)(void *, void *)>(target, 33)(target, refs[9]);
-        Slot<void(__thiscall *)(void *, void *)>(sound.p, 8)(sound.p, made.p);
+        ComDispatch::ResolveSlot<void(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t, uint32_t, uint32_t)>(sound.p, 13)(sound.p, 0x2bc250e7, 0x5b523ba4, &made.p, 0, 0,
+                                                                                                                                      0, 0);
+        // Precondition: sound->slot 13 returns a valid object and its slot 6 returns a valid target (no null checks in 0x20e7c7).
+        void *target = ComDispatch::ResolveSlot<void *(__thiscall *)(void *)>(made.p, 6)(made.p);
+        ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *)>(target, 33)(target, refs[9]);
+        ComDispatch::ResolveSlot<void(__thiscall *)(void *, void *)>(sound.p, 8)(sound.p, made.p);
         AssignRef(refs[9], nullptr);
         made.Release();
     }
@@ -1156,43 +1170,94 @@ void StartAudioServices(AudioDirector *director)
 // answers for kStartedIid, when it answers) and cleared, in this order. Reference 9 is left alone.
 void StopAudioServices(AudioDirector *director)
 {
-    void **refs = director->mRefs;
+    AudioServiceRefs &refs = director->mRefs;
     if (refs[1]) {
         LocalRef started;
-        if (Slot<bool(__thiscall *)(void *, uint32_t, void **)>(refs[1], 0)(refs[1], kStartedIid, &started.p)) CallSlot(started.p, 4);
+        if (ComDispatch::Query(refs[1], kStartedIid, &started.p)) ComDispatch::ResolveSlot<Slot0Args>(started.p, 4)(started.p);
         AssignRef(refs[1], nullptr);
         started.Release();
     }
     for (unsigned index : {4u, 5u, 6u, 3u, 2u, 0u, 7u, 8u}) {
         if (!refs[index]) continue;
-        CallSlot(refs[index], index == 2 ? 16 : 4);
+        ComDispatch::Call(refs[index], index == 2 ? 16 : 4);
         AssignRef(refs[index], nullptr);
     }
 }
 
 } // namespace
 
-bool AudioMessageTarget::DoMessage(void *message)
+bool AudioDirector::DoMessage(void *message)
 {
-    // 0x20e7c7. `this` is director + 0x64.
+    // 0x20e7c7.
     if (!message) return false;
-    auto *director = reinterpret_cast<AudioDirector *>(reinterpret_cast<uint8_t *>(this) - 0x64);
+    AudioDirector *director = this;
     LocalRef asked; // the message's answer for cIGZMessage2, released on the way out whatever happens
     bool handled = false;
-    if (Slot<bool(__thiscall *)(void *, uint32_t, void **)>(message, 0)(message, kMessage2Iid, &asked.p)) {
-        uint32_t type = Slot<Slot0Args>(message, 4)(message);
+    if (ComDispatch::Query(message, kMessage2Iid, &asked.p)) {
+        uint32_t type = ComDispatch::ResolveSlot<Slot0Args>(message, 4)(message);
         if (type == kMsgAppInit) {
             StartAudioServices(director);
             handled = true;
         } else if (type == kMsgAppShutdown) {
             StopAudioServices(director);
         } else if (type == kMsgAudioReset) {
-            OriginalFunction<void(__thiscall *)(void *), 0x20f60e>()(director);
-            OriginalFunction<void(__thiscall *)(void *), 0x20f028>()(director);
+            ApplyDefaultOutputMode();
+            StartSplashMusic();
         }
     }
     asked.Release();
     return handled;
+}
+
+} // namespace comdir
+
+// ---- the game's RVAs (src/hook/tables/COMDirectors.cpp) ----
+
+namespace comdir {
+
+AudioDirector *__fastcall AudioDirectorAdapters::Construct(void *memory, void *) { return ::new (memory) AudioDirector; }
+void __fastcall AudioDirectorAdapters::Destruct(cIGZCOMDirector *face, void *)
+{
+    [[msvc::forceinline_calls]] static_cast<AudioDirector *>(face)->AudioDirector::~AudioDirector();
+}
+AudioDirector *__fastcall AudioDirectorAdapters::DeletingDestructor(cIGZCOMDirector *face, void *, uint32_t flags)
+{
+    auto *self = static_cast<AudioDirector *>(face);
+    [[msvc::forceinline_calls]] self->AudioDirector::~AudioDirector();
+    if (flags & 1) ::operator delete(self, sizeof(AudioDirector));
+    return self;
+}
+uint32_t __fastcall AudioDirectorAdapters::GetDirectorID(cIGZCOMDirector *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::GetDirectorID();
+}
+bool __fastcall AudioDirectorAdapters::OnStart(cIGZCOMDirector *face, void *, cIGZCOM *com)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::OnStart(com);
+}
+bool __fastcall AudioDirectorAdapters::PreAppInit(cIGZFrameWorkHooks *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::PreAppInit();
+}
+bool __fastcall AudioDirectorAdapters::PostAppShutdown(cIGZFrameWorkHooks *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::PostAppShutdown();
+}
+bool __fastcall AudioDirectorAdapters::TargetQueryInterface(cIGZMessageTarget2 *face, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::QueryInterface(riid, out);
+}
+uint32_t __fastcall AudioDirectorAdapters::TargetAddRef(cIGZMessageTarget2 *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::AddRef();
+}
+uint32_t __fastcall AudioDirectorAdapters::TargetRelease(cIGZMessageTarget2 *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::Release();
+}
+bool __fastcall AudioDirectorAdapters::DoMessage(cIGZMessageTarget2 *face, void *, void *message)
+{
+    [[msvc::forceinline_calls]] return static_cast<AudioDirector *>(face)->AudioDirector::DoMessage(message);
 }
 
 } // namespace comdir

@@ -4,7 +4,7 @@
 //
 // What it holds: three queues of sim-building jobs (+0xf8 new sims, +0x100 children of two parents, +0x108 outfit jobs),
 // worked one step per OnTick through the job steppers (0x5083b0, 0x507600 and 0x508c60, all ours); the
-// outcome of each finished job by sim id (+0x110); the sim being edited (+0xac, with the outfits it can wear at +0xb0);
+// outcome of each finished job by sim id (+0x110); the family being edited (+0xac, with its members at +0xb0);
 // caches of what CAS asked the catalogs before (+0x2c skin-fragment queries by kind, +0x4c fragments by type, +0x6c / +0x8c
 // keys by name, +0xd8 "is not the default" by resource group), and the free-will / detail settings CAS mode saves.
 //
@@ -28,80 +28,132 @@
 #include <cstdint>
 #include <list>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+class cITSFamily;
+class cITSNeighbor;
+class cITSObjectSelector;
+
+namespace nGZSceneGraph {
+class cIGeometryNode;
+class cIShape;
+class cIShapeRefNode;
+} // namespace nGZSceneGraph
+
 namespace nTSCASCore {
+
+class cITSBinInfo;
+class cITSSimFragment;
+class cITSSimOutfitData;
 
 using CASRef = cRZAutoRefCount<cIGZUnknown>;
 
 // A catalog item a gather hands out (0x28 bytes; copy 0x50c7b0, destructor 0x500050): nine counted objects (the fragment,
 // its outfit, the property set and what the gatherer 0x506c80 looked up for it) and a flag.
 struct CASItem {
-    CASRef refs[9];   // +0x00; +0x14 (refs[5]) is the property set the slot 25 filter reads
-    bool flag;        // +0x24
+    enum RefSlot : unsigned {
+        kRefFragment = 0,    // the sim fragment
+        kRefBinSkin = 1,     // 0xebcf3e27 (iid 0xebcf3e20)
+        kRefOverlay = 2,     // texture/mesh overlay properties (0x2c1fd8a1 / 0x0c1fe246, iid 0x8c1571d6)
+        kRefArchetype = 3,   // 0x8c93e35c (iid 0x8c93e358)
+        kRefModifier = 4,    // 0x0c93e3de (iid 0x0c93e3da)
+        kRefOutfit = 5,      // 0xac598eac (iid 0xac598ea8)
+        kRefSkinTone = 6,    // 0x4c158081 (iid 0x4c15807c)
+        kRefSkinToneAlt = 7, // 0x8c1580b5 (iid 0x8c1580ae)
+        kRefBodyOptions = 8, // 0xd1954460 (iid 0xd1954459)
+        kRefCount = 9,
+    };
+
+    CASRef refs[kRefCount]; // +0x00
+    bool flag;              // +0x24
 };
 static_assert(sizeof(CASItem) == 0x28, "CASItem");
 // The gathers' out-parameter and the type cache's value (allocator service; growth 0x4fe430).
 using CASItemVector = std::vector<CASItem, GZServiceAllocator<CASItem>>;
 
-// A queued new sim (slot 5; node 0x38, copy 0x4ff570 = the implicit copy): stepped by 0x5083b0.
+// The library's functions over CASItem that game code still calls: 0x5f3dd7 grows a vector of them, 0x75616b copies a
+// range, 0x31c000 and 0x31c2e0 allocate for elements of the same size.
+struct CASItemAdapters {
+    // 0x4fe430: a copy of `item` at `where`, in a bigger block (the vector is full). The new element.
+    static CASItem *__fastcall GrowAndInsert(CASItemVector *self, void *edx, CASItem *where, const CASItem &item);
+    static void __fastcall CopyConstruct(void *allocator, void *edx, CASItem *memory, const CASItem &item); // 0x50c7b0
+    static CASItem *__fastcall Construct(CASItem *memory, void *edx, const CASItem &item); // 0x5f421d: the copy constructor
+    static CASItem *__fastcall Assign(CASItem *self, void *edx, const CASItem &item);      // 0x5002a0: operator=
+    static void __fastcall Destroy(CASItem *self, void *edx);                                             // 0x500050
+    // 0x31bf60: raw memory for `count` elements.
+    static CASItem *__cdecl Allocate(GZServiceAllocator<CASItem> &allocator, const uint32_t &count);
+    // 0x4ff0c0: copies [first, last) into raw memory. The end of the copies.
+    static CASItem *__cdecl UninitializedCopy(const CASItem *first, const CASItem *last, CASItem *memory,
+                                              GZServiceAllocator<CASItem> &allocator);
+};
+
+// What an outfit job does besides putting the stored skins on the outfit and saving it (the last argument of a job).
+enum OutfitJobKind : uint32_t {
+    kSaveFaceSkins = 0x1,       // face skins made from the look shown and saved with the outfit
+    kEveryAge = 0x2,            // made for every age, not only the outfit's own
+    kFillNames = 0x4,           // a new Sim gets names (StepNewSimJob; the outfit job does not look at it)
+    kArchetypeInstance0 = 0x8,  // the archetype saved with the face skins has instance 0,
+    kArchetypeInstance2 = 0x10, // or 2; 1 with neither
+};
+
+// A queued new Sim (CreateSim; node 0x38, copy 0x4ff570 = the implicit copy): stepped by StepNewSimJob 0x5083b0.
 struct NewSimJob {
-    uint32_t state;        // +0x00 the stepper's state (0 at the start)
-    int32_t age;           // +0x04 slot 5's first argument (-1 -> 0)
-    uint32_t arg2;         // +0x08
-    uint32_t arg3;         // +0x0c
-    uint32_t arg4;         // +0x10
-    uint32_t outfitKind;   // +0x14 slot 5's sixth argument: the kind handed to the sim's slot 28 when done
-    bool done;             // +0x18 set by the stepper when the sim was built
-    CASRef sim;            // +0x1c the sim description the job builds (its slot 8: the sim id)
-    CASRef ref20;          // +0x20 (its slot 28: the outfit source for the follow-up outfit job)
-    CASRef ref24;          // +0x24
-    std::list<CASRef> extras; // +0x28 slot 5's seventh argument, when given
+    uint32_t state;                                          // +0x00 the stepper's state (0 at the start)
+    int32_t species;                                         // +0x04 its index: human, large dog, small dog, cat
+    uint32_t ages;                                           // +0x08 -1: drawn
+    uint32_t genders;                                        // +0x0c -1: drawn
+    uint32_t skinTone;                                       // +0x10 1..4; anything else: drawn
+    uint32_t outfitKind;                                     // +0x14 OutfitJobKind bits of the outfit job that follows
+    bool done;                                               // +0x18 set by the stepper when the Sim was built
+    cRZAutoRefCount<cITSNeighbor> neighbor;                  // +0x1c the neighbour the job builds
+    cRZAutoRefCount<cITSObjectSelector> character;           // +0x20 its character's definition
+    cRZAutoRefCount<cITSSimOutfitData> outfit;               // +0x24
+    std::list<cRZAutoRefCount<cITSSimOutfitData>> extras;    // +0x28 outfits merged into its own
 };
 static_assert(sizeof(NewSimJob) == 0x30, "NewSimJob");
 
-// A queued child of two parents (slot 6; node 0x28): stepped by StepChildJob 0x507600.
+// A queued child of two parents (CreateChild; node 0x28): stepped by StepChildJob 0x507600.
 struct ChildJob {
-    uint32_t state;        // +0x00 the stepper's state (0 at the start)
-    void *parentA;         // +0x04 (not counted; the factory's slot 16 gives its description)
-    void *parentB;         // +0x08
-    uint32_t kind;         // +0x0c the age kind bit (1, 2, 4, 8; the stepper's "1" is a baby's)
-    bool done;             // +0x10 set by the stepper's last state
-    CASRef sim;            // +0x14 the child's description (its slot 8: the sim id)
-    CASRef ref18;          // +0x18 the description's slot 10 (its slot 28(3): the outfit source)
-    CASRef ref1c;          // +0x1c the child's outfit object (the framework's class 0xac598eac), made in state 1
+    uint32_t state;                                // +0x00 the stepper's state (0 at the start)
+    int32_t parentA;                               // +0x04 the parents' neighbour ids
+    int32_t parentB;                               // +0x08
+    uint32_t species;                              // +0x0c the species bit (1, 2, 4, 8)
+    bool done;                                     // +0x10 set by the stepper's last state
+    cRZAutoRefCount<cITSNeighbor> neighbor;        // +0x14 the child
+    cRZAutoRefCount<cITSObjectSelector> character; // +0x18 its character's definition
+    cRZAutoRefCount<cITSSimOutfitData> outfit;     // +0x1c made in state 1
 };
 static_assert(sizeof(ChildJob) == 0x20, "ChildJob");
 
-// A queued outfit job (slot 8, and the follow-up of a finished sim; node 0x58, constructor 0x4ff710, destructor 0x500180
-// (the implicit one), copy in 0x50ca40): stepped by StepOutfitJob 0x508c60.
+// A queued outfit job (RunOutfitJob, and the follow-up of a finished Sim; node 0x58, constructor 0x4ff710, destructor
+// 0x500180 (the implicit one), copy in 0x50ca40): stepped by StepOutfitJob 0x508c60.
 struct OutfitJob {
-    uint32_t state = 0;        // +0x00
-    int32_t step = -1;         // +0x04 (the stepper never reads it)
-    uint32_t source;           // +0x08 constructor argument 1: the sim's id the factory (slot 17), the UI and dialogs take
-    bool result = false;       // +0x0c the outcome filed by sim id when done
-    uint32_t kind;             // +0x10 constructor argument 2: bit 0 the outfit set from the stored one (bits 1, 3, 4 how),
-                               //       bits 0 / 1 the dialogs told
-    uint32_t ageIndex = 0;     // +0x14 the outfit's ages (slot 22) as the UI's index (1 -> 0 .. 0x40 -> 7; others 3)
-    uint32_t genderIndex = 0;  // +0x18 the outfit's genders (slot 23): 2 -> 0, others 1
-    CASRef sim;                // +0x1c the description (its slot 8: the sim id; the factory's slot 17(source) when none)
-    CASRef ref20;              // +0x20 the description's slot 10 (its slot 67's slot 11: the outfit resources' group)
-    CASRef ref24;              // +0x24 the outfit object (loaded, iid 0xac598ea8, when none)
-    bool hasKeyA = false;      // +0x28
-    bool hasKeyB = false;      // +0x29
-    SkinKey keyA = {};         // +0x2c the hair key the UI gets instead of the outfit's slot 29
-    SkinKey keyB = {};         // +0x3c the key the UI gets instead of the outfit's slot 28
-    uint8_t reloadRecord = 0;  // +0x4c slot 8's last argument (its low byte): the outfit's record (0x8ceec300) reloaded
+    uint32_t state = 0;                            // +0x00
+    int32_t step = -1;                             // +0x04 (the stepper never reads it)
+    uint32_t guid;                                 // +0x08 the character's GUID
+    bool result = false;                           // +0x0c the outcome filed by sim id when done
+    uint32_t kind;                                 // +0x10 OutfitJobKind bits
+    uint32_t ageIndex = 0;                         // +0x14 the outfit's age and gender as the body part system's indices
+    uint32_t genderIndex = 0;                      // +0x18
+    cRZAutoRefCount<cITSNeighbor> neighbor;        // +0x1c found by the GUID when none
+    cRZAutoRefCount<cITSObjectSelector> character; // +0x20 its character's definition
+    cRZAutoRefCount<cITSSimOutfitData> outfit;     // +0x24 loaded from the character's file when none
+    bool hasHairTone = false;                      // +0x28
+    bool hasSkinTone = false;                      // +0x29
+    SkinKey hairTone = {};                         // +0x2c shown instead of the outfit's own
+    SkinKey skinTone = {};                         // +0x3c
+    uint8_t reloadRecord = 0;                      // +0x4c the rollback of the character's file ended before it is flushed
 
-    OutfitJob(uint32_t source_, uint32_t kind_) : source(source_), kind(kind_) {}
+    OutfitJob(uint32_t guid, uint32_t kind);
 };
 static_assert(sizeof(OutfitJob) == 0x50, "OutfitJob");
 
-// A cached skin-fragment query (slot 23; node 0x68): the query's arguments and what slot 31 answered.
+// A cached skin-fragment query (QueryFragments; node 0x68): its arguments and what GetSkinFragments answered.
 struct FragmentQuery {
-    CASRef bin;                // +0x00 slot 23's first argument (counted)
+    CASRef bin;                // +0x00 the bin asked (counted)
     uint32_t kind;             // +0x04
     int32_t arg4;              // +0x08
     SkinKey keyA;              // +0x0c
@@ -128,44 +180,47 @@ class cITSCASSystem : public cIGZUnknown {
 public:
     virtual uint32_t GetEditedSimId() = 0;                                       // 3 (folded 0x145770): +0x28
     virtual void SetEditedSimId(uint32_t id) = 0;                                // 4 (folded 0x149c60)
-    // 5 (0x5011d0): a new sim's description (kind -1: from the age 0..3) and its job, queued or (`now`'s low byte) worked
-    // to the end with its outfit job; the sim's id, -1 when it failed.
-    virtual int32_t CreateSim(int32_t age, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t kind, uint32_t outfitKind,
-                              void *extra, uint32_t now) = 0;
-    // 6 (0x500e50): the same for a child of two parents (kind -1: a parent's, drawn at random).
-    virtual int32_t CreateChild(void *parentA, void *parentB, uint32_t kind, uint32_t now) = 0;
-    virtual bool SetEditedSim(void *sim) = 0;                                    // 7 (0x50b590)
-    virtual bool RunOutfitJob(uint32_t source, uint32_t kind, const SkinKey *keyA, const SkinKey *keyB,
-                              uint32_t flag) = 0;                                // 8 (0x50b750)
-    // 9 (0x502490): the outfit of the object a sim id names checked part by part (FixOutfitPart 0x502120 for each body
-    // bit and kind; bit 0x100 also a random hair outfit) and, when anything changed, saved; whether it was (true also
-    // when the object's slot 23 or 0x54b250 say it needs none). `pickOne`'s low byte: one match per part, not the first.
+    // 5 (0x5011d0): a new Sim made from a template (-1: that of the species, an index 0..3) and its job, queued or (`now`'s
+    // low byte) worked to the end with its outfit job. `extra`: an outfit (or none) merged into the Sim's own. The Sim's
+    // id, -1 when it failed.
+    virtual int32_t CreateSim(int32_t species, uint32_t ages, uint32_t genders, uint32_t skinTone, uint32_t templateId,
+                              uint32_t outfitKind, void *extra, uint32_t now) = 0;
+    // 6 (0x500e50): the same for a child of two parents, given by their neighbour ids (template -1: that of the species of
+    // one of them, drawn at random).
+    virtual int32_t CreateChild(int32_t parentA, int32_t parentB, uint32_t templateId, uint32_t now) = 0;
+    virtual bool SetEditedSim(void *family) = 0;                                 // 7 (0x50b590): the family being edited
+    // 8 (0x50b750): an outfit job (OutfitJobKind bits) for the character worked to the end at once; its outcome.
+    virtual bool RunOutfitJob(uint32_t guid, uint32_t kind, const SkinKey *hairTone, const SkinKey *skinTone,
+                              uint32_t reloadRecord) = 0;
+    // 9 (0x502490): the Sim's outfit checked part by part in each category (FixOutfitPart 0x502120; the maternity one is
+    // drawn at random) and, when anything changed, saved; whether it was (true also for a pet or a Servo, which need none).
+    // `pickOne`'s low byte: a random skin for a part, not the first.
     virtual bool FixOutfitParts(uint32_t simId, uint32_t pickOne) = 0;
     // 10 (0x5009b0): the special outfit a key names applied to a sim (by id) and shown; false when nothing was found.
-    virtual bool ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t flag) = 0;
+    virtual bool ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t wear) = 0;
     virtual bool IsIdle() = 0;                                                   // 11 (0x5008b0): no job queued
     virtual bool GetResult(uint32_t simId, bool *out) = 0;                       // 12 (0x50b3d0)
     virtual bool IsNotDefault(const SkinKey *key) = 0;                           // 13 (0x504aa0)
-    // 14 (0x50a9f0): a not-default content resource's keys (its 0x3b2271bb face's list) registered with the resource
-    // service or dropped by the persist system, the caches they touch emptied and the fragment types they change gathered
-    // again; false when the key is the default or names no such resource.
+    // 14 (0x50a9f0): the resources of the package the key's resource is in dropped by the skin catalog or the persist
+    // system, the caches they touch emptied and the fragment types they change gathered again; false when the key is the
+    // default or in no such package.
     virtual bool RefreshContent(const SkinKey *key) = 0;
     virtual bool IsCustomOrNotDefault(const SkinKey *key) = 0;                   // 15 (0x500cd0)
-    virtual bool Slot16(const SkinKey *key) = 0;                                 // 16 (0x50a980)
+    virtual bool DeleteContent(const SkinKey *key) = 0;                          // 16 (0x50a980)
     virtual bool ResetCaches() = 0;                                              // 17 (0x500d00)
     virtual bool FillTypeCaches() = 0;                                           // 18 (0x506a10)
     // 19 (0x501dd0): the first bin the catalog lists whose name (its string resource's entry) is `name` (case ignored),
     // asked for `iid`; whether it had one.
     virtual bool FindBinByName(const char *name, uint32_t iid, void **out) = 0;
-    // 20 (0x506ee0): the sim's name lists (its 44 first and last names in the language's string set) drawn from the name
-    // tables for the description's age, or emptied; false without a sim, a description or the sim's info.
+    // 20 (0x506ee0): a character's first and last names (its definition; in each of 44 languages) drawn from the name
+    // tables for the neighbour's gender, or the last names emptied; false without either or the definition's fields.
     virtual bool FillNames(void *sim, void *description) = 0;
-    virtual void ReloadOutfits(void *sim) = 0;                                   // 21 (0x500d30)
-    // 22 (0x504910): slot 23 without a bin, into a vector of its own (a8 = a3, a9 = a4, a10 = -2): any fragment.
+    virtual void ReloadOutfits(void *family) = 0;                                // 21 (0x500d30)
+    // 22 (0x504910): QueryFragments without a bin, into a vector of its own (a8 = a3, a9 = a4, a10 = -2): any fragment.
     virtual bool HasFragments(uint32_t kind, int32_t a4, uint32_t a8, uint32_t a9, const SkinKey *keyA,
                               const SkinKey *keyB, uint32_t a7) = 0;
     // 23 (0x5039b0): eleven dwords (`ret 0x2c`; the game's callers, e.g. 0x757705, push eleven). The body reads ten and
-    // passes nine of them on to slot 31; `unused` (+0x30) is never read. Declared with ten, the forwarder left the
+    // passes nine of them on to GetSkinFragments; `unused` (+0x30) is never read. Declared with ten, the forwarder left the
     // caller's stack 4 bytes off (lane JJ: the Create-a-Sim crash in 0x5fe69f).
     virtual int32_t QueryFragments(void *bin, CASItemVector *out, uint32_t kind, int32_t a4, const SkinKey *keyA,
                                    const SkinKey *keyB, uint32_t a7, uint32_t a8, uint32_t a9, uint32_t a10,
@@ -186,25 +241,25 @@ public:
     virtual bool GetSkinFragments(void *bin, CASItemVector *out, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                   const SkinKey *keyB, uint32_t styles, uint32_t categories, uint32_t parts,
                                   uint32_t allowedFlags, const SkinKey *keyC) = 0;
-    // 32 (0x502e40): a skin part for body-part bits that fits the masks and keys: the part itself or a stand-in (not
-    // counted; none without a part or keyB).
+    // 32 (0x502e40): a skin for outfit categories (`parts`) that fits the masks and tones (keyA the skin tone, keyB the hair
+    // tone): the skin itself or a stand-in (not counted; none without a skin or keyB).
     virtual void *FindSkinPart(uint32_t parts, void *part, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                const SkinKey *keyB, uint32_t strict) = 0;
     virtual bool ApplyParts(void *target, const SkinKey *key, uint32_t part) = 0; // 33 (0x505de0)
     // 34 (0x503580): the same for a mesh overlay (either key may be none).
     virtual void *FindMeshOverlay(uint32_t parts, void *overlay, uint32_t ages, uint32_t genders, const SkinKey *keyA,
                                   const SkinKey *keyB) = 0;
-    // 35 (0x505fb0): the sim's mesh-overlay keys for the part bit (`parts` 13: every bit but 0xc80) rewritten without the
-    // overlays whose mesh id (slot 6) is `excludeId` (a zero key) or the id of the mesh `key` names, which is then added
-    // with the overlay FindMeshOverlay picks; whether `key` named a mesh overlay (type 8).
+    // 35 (0x505fb0): the outfit's accessories for a category (`parts`, its index; 13: every one) without those of the bin
+    // `excludeId` (a zero key) or of the bin of the mesh overlay `key` names, which is then put on (or a stand-in
+    // FindMeshOverlay picks); whether `key` named an accessory.
     virtual bool ApplyMeshOverlay(void *sim, const SkinKey *key, uint32_t parts, uint32_t excludeId) = 0;
-    // 36 (0x501730): the sim's face shown in CAS (`show`'s low byte: with its thumbnail / text); whether its id was.
+    // 36 (0x501730): an outfit's face shown in CAS (`show`'s low byte: with its stored face data); whether it has one.
     virtual bool ShowFace(void *sim, uint32_t show) = 0;
-    virtual bool Slot37(uint32_t a1, void *sim, uint32_t ages, uint32_t genders) = 0; // 37 (0x501d20)
-    // 38 (0x504230): with flags bit 1, whether the "face" part of the sim's first part key that has one names (its
-    // properties' cafOverlay<i> entries, a GUID before a comma) an overlay the resource service lists for the sim's ages,
-    // genders, kind and keys, and that overlay's slot 3 says yes (slot 18). Other non-zero flags: the sim's part keys
-    // asked for every kind and body part (slot 42), and false.
+    // 37 (0x501d20): an outfit's face for the age and gender written to a file.
+    virtual bool ExportFace(const char *path, void *outfit, uint32_t ages, uint32_t genders) = 0;
+    // 38 (0x504230): with flags bit 1, whether the material of the outfit's face names (its cafOverlay<i> properties, a GUID
+    // before a comma) an overlay that is custom content. Other non-zero flags: the outfit's parts asked for in every
+    // category, and false.
     virtual bool FindFaceOverlay(void *sim, uint32_t flags) = 0;
     // 39 (0x5028d0): a random outfit of an object definition's group for the ages / genders (uncounted; null for none).
     virtual void *PickRandomOutfit(uint32_t definitionId, uint32_t seed, uint32_t ages, uint32_t genders) = 0;
@@ -246,24 +301,25 @@ public:
     // ---- cITSCASSystem (+0x1c) ----
     uint32_t GetEditedSimId() override { return mEditedSimId; }
     void SetEditedSimId(uint32_t id) override { mEditedSimId = id; }
-    int32_t CreateSim(int32_t age, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t kind, uint32_t outfitKind, void *extra,
-                      uint32_t now) override;
-    int32_t CreateChild(void *parentA, void *parentB, uint32_t kind, uint32_t now) override;
-    bool SetEditedSim(void *sim) override;
-    bool RunOutfitJob(uint32_t source, uint32_t kind, const SkinKey *keyA, const SkinKey *keyB, uint32_t flag) override;
+    int32_t CreateSim(int32_t species, uint32_t ages, uint32_t genders, uint32_t skinTone, uint32_t templateId,
+                      uint32_t outfitKind, void *extra, uint32_t now) override;
+    int32_t CreateChild(int32_t parentA, int32_t parentB, uint32_t templateId, uint32_t now) override;
+    bool SetEditedSim(void *family) override;
+    bool RunOutfitJob(uint32_t guid, uint32_t kind, const SkinKey *hairTone, const SkinKey *skinTone,
+                      uint32_t reloadRecord) override;
     bool FixOutfitParts(uint32_t simId, uint32_t pickOne) override;
-    bool ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t flag) override;
+    bool ApplySpecialOutfit(const SkinKey *key, uint32_t simId, uint32_t wear) override;
     bool IsIdle() override;
     bool GetResult(uint32_t simId, bool *out) override;
     bool IsNotDefault(const SkinKey *key) override;
     bool RefreshContent(const SkinKey *key) override;
     bool IsCustomOrNotDefault(const SkinKey *key) override;
-    bool Slot16(const SkinKey *key) override;
+    bool DeleteContent(const SkinKey *key) override;
     bool ResetCaches() override;
     bool FillTypeCaches() override;
     bool FindBinByName(const char *name, uint32_t iid, void **out) override;
     bool FillNames(void *sim, void *description) override;
-    void ReloadOutfits(void *sim) override;
+    void ReloadOutfits(void *family) override;
     bool HasFragments(uint32_t kind, int32_t a4, uint32_t a8, uint32_t a9, const SkinKey *keyA, const SkinKey *keyB,
                       uint32_t a7) override;
     int32_t QueryFragments(void *bin, CASItemVector *out, uint32_t kind, int32_t a4, const SkinKey *keyA,
@@ -288,7 +344,7 @@ public:
                           const SkinKey *keyB) override;
     bool ApplyMeshOverlay(void *sim, const SkinKey *key, uint32_t parts, uint32_t excludeId) override;
     bool ShowFace(void *sim, uint32_t show) override;
-    bool Slot37(uint32_t a1, void *sim, uint32_t ages, uint32_t genders) override;
+    bool ExportFace(const char *path, void *outfit, uint32_t ages, uint32_t genders) override;
     bool FindFaceOverlay(void *sim, uint32_t flags) override;
     void *PickRandomOutfit(uint32_t definitionId, uint32_t seed, uint32_t ages, uint32_t genders) override;
 
@@ -298,15 +354,15 @@ public:
 
     // ---- the gathers (non-slot members, `this` the +0 face) ----
     // 0x509b90: the fragments of a type the filter accepts, from the type cache (filled first when the type is missing),
-    // or (cache off) from the catalog's slot 30 over the type's bins. Whether any. Hooked (the filter slots call it).
+    // or (cache off) from the catalog (GetAllFragments) over the type's bins. Whether any. Hooked (the filter slots call it).
     bool GatherByType(CASItemVector *out, uint32_t type, cITSFragEntryFilter *filter);
-    // 0x50a1d0: the fragments of one bin the filter (each once without one) accepts (the catalog's slot 32). Hooked.
-    bool GatherFromBin(CASItemVector *out, cIGZUnknown *bin, cITSFragEntryFilter *filter);
-    // 0x50bc00: the type cache's entry for a type, from the catalog's slot 30 (each fragment once). Hooked (0x503e20).
+    // 0x50a1d0: the fragments of one bin the filter (each once without one) accepts (the catalog's GetBinFragments). Hooked.
+    bool GatherFromBin(CASItemVector *out, cITSBinInfo *bin, cITSFragEntryFilter *filter);
+    // 0x50bc00: the type cache's entry for a type, from the catalog's GetAllFragments (each fragment once). Hooked (0x503e20).
     void FillTypeCache(uint32_t type);
     // 0x506c80: the item for a fragment of a type: the resource its key names in the type's place (two tries for type 8;
-    // type 0x20000 by the key's own type), then the fragment and whether its slot 27 is zero.
-    bool GatherItem(uint32_t type, cIGZUnknown *fragment, CASItem *item);
+    // type 0x20000 by the key's own type), then the fragment and whether it is of the base game.
+    bool GatherItem(uint32_t type, cITSSimFragment *fragment, CASItem *item);
     // 0x502c00: the resource a key names, loaded into the item's place for the key's type. Hooked (0x503e20).
     bool LoadByKeyType(const SkinKey *key, CASItem *item);
 
@@ -318,56 +374,61 @@ public:
     void LeaveCASMode();
 
     // ---- the job steppers (CreateSim / CreateChild / OnTick / RunOutfitJob; lane JT) ----
-    // 0x5083b0 (2081 B, ret 4): one step of a queued new sim (states 0..7): its outfit object made and set up, the
-    // description's ages / genders / data, the extras matched against the outfit, the parts applied, the description
-    // filed with the app's tables, the names and the outfit's name, the app's hook. True while steps are left; state 7
-    // marks the job done and answers false (as does no app).
+    // 0x5083b0 (2081 B, ret 4): one step of a queued new Sim (states 0..7): its outfit made and set up, the neighbour's
+    // attributes and personality, the look (the extras merged in), its genes, its names. True while steps are left; state
+    // 7 marks the job done and answers false (as does no app).
     bool StepNewSimJob(NewSimJob *job);
-    // 0x507600 (3440 B, ret 4; lane JU): one step of a queued child of two parents (states 0..6): the parents' outfits
-    // queued for loading, the child's description data and its outfit object, the description filed with the app's tables
-    // (with its hair, face and genes from the parents' look), the outfit's tidy-up, its name from the string tables and the
-    // parents' last name, the app's world told. True while steps are left; state 6 marks the job done and answers false.
+    // 0x507600 (3440 B, ret 4; lane JU): one step of a queued child of two parents (states 0..6): the parents' face data
+    // queued for loading, the child's attributes and its outfit, its genes bred and shown, what the outfit misses drawn,
+    // its name from the string tables and the parents' last name. True while steps are left; state 6 marks the job done
+    // and answers false.
     bool StepChildJob(ChildJob *job);
-    // 0x508c60 (3752 B, ret 4; lane JV): one step of a queued outfit job (states 0..7): the description, its outfit
-    // object and the UI's view of it (keys, thumbnail, name), the stored outfit's stale part keys dropped and (kind bit 0)
-    // the outfit set from it; the parts the stored outfit lists put on the outfit body part by part; the outfit saved;
-    // the dialogs told; the result from the stored outfit; the framework's class 0xcdcbe0e3 told. True while steps are left; state 7 answers
-    // false (as does a description without a usable source in state 0, with the result false).
+    // 0x508c60 (3752 B, ret 4; lane JV): one step of a queued outfit job (states 0..7): the outfit and its look given to the
+    // body part system, the character's file cleared of stale skins and (kSaveFaceSkins) given new ones; those skins put
+    // on in each category; the outfit saved; the Sim's thumbnail made anew; the file flushed (the result); the save-game
+    // info told. True while steps are left; state 7 answers false (as does state 0, with the result false, for a character
+    // that cannot be placed).
     bool StepOutfitJob(OutfitJob *job);
 
-    // ---- non-slot members still game code (called through OriginalFunction) ----
-    // 0x503e20 (1035 B; only ApplySpecialOutfit calls it): the special-outfit items for a key (its resource, iid 0x6c4f3599,
-    // of type 0x20000) and a sim's outfit, through a cTSSpecialOutfitFragFilter (from the type cache, or the bin catalog's
-    // slot 32 over the key's bin). Whether the key named such a resource.
-    bool SpecialOutfitItems(const SkinKey *key, void *outfit, uint32_t flag, CASItemVector *out);
+    // 0x503e20 (ret 0x10; only ApplySpecialOutfit calls it): adds the items of a special-outfit bin that the Sim of the
+    // outfit can wear (cTSSpecialOutfitFragFilter; the skin tone's low byte: whether it has to fit too), from the type cache
+    // or the bin catalog. False when the key names no such bin.
+    bool SpecialOutfitItems(const SkinKey *binKey, cITSSimOutfitData *outfit, uint32_t matchSkinTone, CASItemVector *out);
     cIGZMessageTarget2 *MessageTarget() { return this; }
     cITSCASSystem *Face() { return this; }
 
+private:
+    // An outfit job for the neighbour's character worked to the end at once; its outcome.
+    bool RunOutfitNow(cITSNeighbor *neighbor, uint32_t kind, bool askCharacter);
+    // What the filter accepts of the bin, or of the type without one. Whether any.
+    bool GatherWith(void *bin, CASItemVector *out, uint32_t type, cITSFragEntryFilter &filter);
+
+public:
     // +0x00 .. +0x1b: cRZSystemService; +0x1c, +0x20: the faces' vtables
     bool mCachesFilled;            // 0x24 FillTypeCaches ran (cleared by ResetCaches)
     bool mCacheTypes;              // 0x25 the type cache is used (true)
-    uint8_t mPad26[2];             // 0x26 never written
-    uint32_t mEditedSimId;         // 0x28 the edited sim's id (its slot 41; -1 when none)
-    QueryCache mQueries;           // 0x2c kind -> the skin-fragment queries answered (slot 23)
+    uint8_t mPadding26[2];    // 0x26 padding
+    uint32_t mEditedSimId;         // 0x28 the edited family's id (-1 when none)
+    QueryCache mQueries;           // 0x2c kind -> the skin-fragment queries answered (QueryFragments)
     TypeCache mTypes;              // 0x4c type -> the fragments gathered (0x509b90)
     NamedKeys mNamedKeysA;         // 0x6c
     NamedKeys mNamedKeysB;         // 0x8c
-    CASRef mEditedSim;             // 0xac the sim being edited (slot 7)
-    std::list<void *> mEditedOutfits; // 0xb0 its outfits that pass its slot 29 (not counted)
+    cRZAutoRefCount<cITSFamily> mEditedFamily; // 0xac the family being edited (SetEditedSim)
+    std::list<uint32_t> mEditedMembers; // 0xb0 the GUIDs of its members
     cRZRandom mRandom;             // 0xb8 seeded from the clock (constructor, Init)
-    uint8_t mUnusedC4[0xc];        // 0xc4 never written
-    std::set<uint32_t> mMessageIds; // 0xd0 0xd9, 0xda, 0xdb, 0xb5, 0x91a4f0d0 (Init registers each)
+    uint8_t mUnusedC4[0xc];  // 0xc4 unused: never written nor read
+    MessageIdSet mMessageIds; // 0xd0 0xd9, 0xda, 0xdb, 0xb5, 0x91a4f0d0 (Init registers each)
     FlagCache mNotDefault;         // 0xd8 resource group -> IsNotDefault's answer
     std::list<NewSimJob> mNewSims; // 0xf8
     std::list<ChildJob> mChildren; // 0x100
     std::list<OutfitJob> mOutfitJobs; // 0x108
-    FlagCache mResults;            // 0x110 sim id -> its finished job's outcome (slot 12)
-    int32_t mObjectDetail;         // 0x130 the "ObjectDetail" setting CAS mode saved (3)
-    int32_t mReflection;           // 0x134 the "Reflection" setting (0)
+    FlagCache mResults;            // 0x110 sim id -> its finished job's outcome (GetResult)
+    uint32_t mObjectDetail;        // 0x130 the "ObjectDetail" setting CAS mode saved (3)
+    uint32_t mReflection;          // 0x134 the "Reflection" setting (0)
     uint8_t mFreeWill;             // 0x138 the "freeWill" setting's raw byte before CAS mode (1)
     bool mInCASMode;               // 0x139
     uint16_t mSavedOption21;       // 0x13a the app's option 0x21 before CAS mode
-    uint32_t mUnused13C;           // 0x13c never written
+    uint32_t mUnused13C;     // 0x13c unused: never written nor read
 };
 
 static_assert(sizeof(cTSCASSystem) == cTSCASSystem::kSize, "cTSCASSystem size");
@@ -377,8 +438,8 @@ static_assert(offsetof(cTSCASSystem, mQueries) == 0x2c, "mQueries");
 static_assert(offsetof(cTSCASSystem, mTypes) == 0x4c, "mTypes");
 static_assert(offsetof(cTSCASSystem, mNamedKeysA) == 0x6c, "mNamedKeysA");
 static_assert(offsetof(cTSCASSystem, mNamedKeysB) == 0x8c, "mNamedKeysB");
-static_assert(offsetof(cTSCASSystem, mEditedSim) == 0xac, "mEditedSim");
-static_assert(offsetof(cTSCASSystem, mEditedOutfits) == 0xb0, "mEditedOutfits");
+static_assert(offsetof(cTSCASSystem, mEditedFamily) == 0xac, "mEditedFamily");
+static_assert(offsetof(cTSCASSystem, mEditedMembers) == 0xb0, "mEditedMembers");
 static_assert(offsetof(cTSCASSystem, mRandom) == 0xb8, "mRandom");
 static_assert(offsetof(cTSCASSystem, mMessageIds) == 0xd0, "mMessageIds");
 static_assert(offsetof(cTSCASSystem, mNotDefault) == 0xd8, "mNotDefault");
@@ -390,16 +451,40 @@ static_assert(offsetof(cTSCASSystem, mObjectDetail) == 0x130, "mObjectDetail");
 static_assert(offsetof(cTSCASSystem, mFreeWill) == 0x138, "mFreeWill");
 static_assert(offsetof(cTSCASSystem, mSavedOption21) == 0x13a, "mSavedOption21");
 
-// 0x501f80 (__cdecl; hooked: game code called it from slot 38): the first part of a model whose name list holds `name`
-// (without case), handed out counted with that list; both null when none.
-void __cdecl FindNamedPart(void *model, const char *name, void **part, void **names);
+// 0x501f80 (__cdecl; hooked): the first shape of a model whose mesh has a subset `name` (without case), handed out counted
+// with that mesh; both null when none.
+void __cdecl FindNamedPart(nGZSceneGraph::cIShapeRefNode *model, const char *name, nGZSceneGraph::cIShape **shape,
+                           nGZSceneGraph::cIGeometryNode **mesh);
 
-// 0x502120 (__cdecl; only slot 9 calls it): an outfit's part keys of a kind for a body bit (its slot 42) kept when its slot
-// 101 accepts them and each part (persist, 0xebcf3e20) fits the outfit's ages / genders (slots 22 / 23), the bit and the
-// kind: false. Else (no keys, or a misfit) a part the resource service picks through a cTSOutfitMatchSkinFilter for the
-// outfit (slot 38, one match, when `pickOne`'s low byte is set; else slot 12's first) set on the outfit (slot 73); whether
-// one was.
-bool __cdecl FixOutfitPart(void *outfit, uint32_t kind, uint32_t bit, uint32_t pickOne);
+// 0x502120 (__cdecl; only FixOutfitParts calls it): the skins an outfit has for a part in a category kept when all are
+// available and fit the outfit's ages and genders, the part and the category: false. Else (none, or a misfit) one the skin
+// catalog finds for the outfit (cTSOutfitMatchSkinFilter; a random one when `pickOne`'s low byte is set, else the first to
+// wear by default) put in their place; whether one was.
+bool __cdecl FixOutfitPart(cITSSimOutfitData *outfit, uint32_t part, uint32_t category, uint32_t pickOne);
+
+class cITSSkinEntryBase;
+
+// Stack filter matching cITSSkinEntryBase::GetFamily() (slot 17) against a target hair colour key.
+// Original vtable 0xe87d14 (5 slots; only constructed inside HairColorKey 0xb5cce0).
+class cHairColorFilter : public cIGZUnknown {
+public:
+    explicit cHairColorFilter(const SkinKey &family) : mFamily(family) {}
+
+    bool QueryInterface(uint32_t /*iid*/, void ** /*out*/) override { return false; } // 0x1474b0 (folded)
+    uint32_t AddRef() override { return 1; }                                           // 0x15e510 (folded)
+    uint32_t Release() override { return 1; }                                          // 0x15e510 (folded)
+    virtual bool Accept(cITSSkinEntryBase *entry);                                     // 0xb5b800 (in effect via 0xb5cce0)
+    virtual bool AcceptsType(uint32_t /*type*/) { return true; }                       // 0x148260 (folded)
+
+    SkinKey mFamily; // +0x04
+};
+static_assert(sizeof(cHairColorFilter) == 0x14 && offsetof(cHairColorFilter, mFamily) == 4,
+              "cHairColorFilter layout");
+
+// 0xb5cce0 (__cdecl): resolves the hair colour key for `key` (fixed GUID for age bit 0x10; otherwise queries the skin
+// catalog's FindType3Matching with a cHairColorFilter and returns the first match's GetProxy() key, or *key when none).
+// `genders` is unused.
+__declspec(noinline) SkinKey *__cdecl HairColorKey(SkinKey *out, uint32_t ages, uint32_t genders, const SkinKey *key);
 
 // The hooks' entry points: the constructor (placement new of ours) for the creator's call; the creator itself is hooked
 // directly (Create).

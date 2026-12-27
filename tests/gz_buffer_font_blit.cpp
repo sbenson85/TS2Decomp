@@ -7,6 +7,7 @@
 // sides on copies of the same random pixel memory (with margins around it) and compares the memory, the log and the
 // result. The blend table is the game's (built by the original builder first; the builder is compared separately).
 #include "difftest.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "gz/cGZBufferFontBlit.h"
@@ -100,7 +101,7 @@ void InitBuffer()
 void BuildTableWithOriginal()
 {
     Game<bool(__cdecl *)()>(kBuild)();
-    *GameAddress<uint8_t>(Code::kTableBuilt) = 1;
+    BlendTableBuilt() = 1;
 }
 
 std::string Hex(uint32_t v)
@@ -115,7 +116,7 @@ std::string Hex(uint32_t v)
 // The builder: the table filled from garbage by each side, the 0x8000 bytes and the result compared.
 DIFF_TEST(BufferFontBlit_BuildBlendTable, kBuild)
 {
-    uint8_t *table = GameAddress<uint8_t>(Code::kBlendTable);
+    uint8_t *table = BlendTable();
     std::vector<uint8_t> runs[2];
     bool results[2];
     for (int side = 0; side < 2; ++side) {
@@ -134,8 +135,8 @@ DIFF_TEST(BufferFontBlit_BuildBlendTable, kBuild)
 // The constructor on 0xcd-filled memory with the table flag clear (the table built) and set (the table untouched).
 DIFF_TEST(BufferFontBlit_Construct, kConstruct)
 {
-    uint8_t *table = GameAddress<uint8_t>(Code::kBlendTable);
-    uint8_t *flag = GameAddress<uint8_t>(Code::kTableBuilt);
+    uint8_t *table = BlendTable();
+    uint8_t *flag = &BlendTableBuilt();
     for (const uint8_t initialFlag : {uint8_t{0}, uint8_t{1}, uint8_t{2}}) {
         std::string runs[2];
         for (int side = 0; side < 2; ++side) {
@@ -148,7 +149,11 @@ DIFF_TEST(BufferFontBlit_Construct, kConstruct)
                                      : static_cast<void *>(Code::Construct(self, nullptr));
             std::string &r = runs[side];
             r = result == object ? "this" : "other";
-            r += " vt " + std::string(self->mVTable == GameAddress<void>(Code::kVTable) ? "game" : "other");
+            r += " vt " +
+                 std::string(vtpair::IsTableOf(vtpair::WordAt(object),
+                                               side == 0 ? vtpair::Side::Original : vtpair::Side::Ours, Code::kVTable)
+                                 ? "class"
+                                 : "other");
             for (int at = 4; at < 12; at += 4) r += " " + Hex(*reinterpret_cast<uint32_t *>(object + at));
             r += " flag " + std::to_string(*flag);
             uint32_t sum = 0;
@@ -242,9 +247,10 @@ DIFF_TEST(BufferFontBlit_Blit, kBlit)
             uint32_t self[2] = {0, 0};
             results[side] = side == 0 ? original(self, 0x1234, &gBuffer, dest, 0x41, glyph.data(), src, pitch, mode,
                                                  palette, clip)
-                                      : reinterpret_cast<Code *>(self)->Blit(0x1234, reinterpret_cast<cIGZBuffer *>(&gBuffer),
-                                                                             dest, 0x41, glyph.data(), src, pitch, mode,
-                                                                             palette, clip);
+                                      : reinterpret_cast<Code *>(self)->Blit(
+                                            reinterpret_cast<cIGZFont *>(uintptr_t(0x1234)),
+                                            reinterpret_cast<cIGZBuffer *>(&gBuffer), dest, 0x41, glyph.data(), src,
+                                            pitch, mode, palette, clip);
             logs[side] = gLog;
         }
         ++ctx.cases;

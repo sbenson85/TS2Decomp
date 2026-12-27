@@ -4,18 +4,20 @@
 // weights (<ads>), flag maps (<bool>) and ranges (<range>), and each node's property set (<cGZPropertySetString>, read by a
 // cGZPropertySetSerializerXmlString subclass that hands the end tag back). Game vtable 0xdd43c0 (12 slots), 0x48 bytes.
 // Creation sites: LoadTree (0x5550c0, called by cTSWantTreeManager::vf3 for each tree record) through the constructor
-// 0x551bd0, and cTSWantTreeManager::vf8 0x554a50 (trees from a text file on disk), which builds one inline with the game's
-// vtable.
+// 0x551bd0, and cTSWantTreeManager::LoadTreesFromFile (0x554a50, trees from a text file on disk), both now ours.
 //
-// Shape: a real class on cIGZExpatContentHandler. LoadTree (hooked) builds ours; the loaders vf8 still builds keep the game's
-// vtable and reach our code through the slot adapters (StartElement, EndElement, Release; the layout is the original's).
-// Strings are the image's, read through their pointer cells at run time.
+// Shape: a real class on cIGZExpatContentHandler. LoadTree and LoadTreesFromFile both build ours; the slot adapters cover
+// direct calls to the original RVAs (StartElement, EndElement, Release; the layout is the original's).
+// Element, attribute and value names are the XML's own tokens.
 #include "gz/cGZPropertySetSerializer.h"
 #include "gz/cIGZPropertySetSerializer.h"
 
 #include <cstdint>
 #include <map>
 #include <string>
+
+class cITSWantNode;
+class cTSWantTreeManager;
 
 class cTSWantTreeLoader : public cIGZExpatContentHandler {
 public:
@@ -44,12 +46,12 @@ public:
     // slots 5-11: everything else accepted (shared bodies returning true: 0x1477b0 for 5/8/10, 0x144910 for 6/7, 0x148260
     // for 9, 0x1ac160 for 11).
     bool CharacterData(const char *, uint32_t) override { return true; }
-    bool Callback6() override { return true; }
-    bool Callback7() override { return true; }
-    bool Callback8(uint32_t, uint32_t) override { return true; }
-    bool Callback9(uint32_t) override { return true; }
-    bool Callback10(uint32_t, uint32_t) override { return true; }
-    bool Callback11(uint32_t, uint32_t, uint32_t, uint32_t) override { return true; }
+    bool StartCdataSection() override { return true; }
+    bool EndCdataSection() override { return true; }
+    bool UnidentifiedSlot8(uint32_t, uint32_t) override { return true; }
+    bool UnidentifiedSlot9(uint32_t) override { return true; }
+    bool InternalParsedEntityDecl(const char *, const char *) override { return true; }
+    bool NotationDecl(const char *, const char *, const char *, const char *) override { return true; }
 
     // Element names neither handler knows, with the tree id current when last seen (the original's function-local static
     // maps 0x10db040 for StartElement and 0x10db04c for EndElement, std::map<cRZString, uint32_t>; nothing reads them), and
@@ -59,8 +61,8 @@ public:
     static bool sNewVersionSeen;
     static bool sOldVersionSeen;
 
-    void *mManager = nullptr;      // 0x04 the cTSWantTreeManager being filled (its tree map at +0x34)
-    void *mParser = nullptr;       // 0x08 the expat parser (counted)
+    cTSWantTreeManager *mManager = nullptr; // 0x04 the manager being filled (its mTrees)
+    cIGZExpatXmlParser *mParser = nullptr; // 0x08 the expat parser (counted)
     // 0x0c-0x28: the current <ads>, <bool> and <range> values. The original's constructor leaves them unset (the first
     // <ads> start writes them all); ours zeroes them.
     uint32_t mFactor = 0;          // 0x0c advertisement factor 0..6 (age .. personData) of the <ads> key; kNoFactor none
@@ -76,9 +78,9 @@ public:
     int32_t mVersion = 0;          // 0x34
     bool mInEditorValues = false;  // 0x38 inside <editorValues>: everything is skipped
     bool mSeenNode = false;        // 0x39 a <wantNode> started since the last </tree>
-    void *mPropertyLoader = nullptr; // 0x3c cTSWantPropertySetLoader (counted) while a property set is read
-    void *mProperties = nullptr;   // 0x40 its cGZPropertySetString (counted)
-    void *mNode = nullptr;         // 0x44 the current cTSWantNode (counted)
+    cIGZPropertySetSerializerString *mPropertyLoader = nullptr; // 0x3c cTSWantPropertySetLoader (counted), reading a set
+    cIGZPropertySetString *mProperties = nullptr; // 0x40 its cGZPropertySetString (counted)
+    cITSWantNode *mNode = nullptr;                 // 0x44 the current cTSWantNode (counted)
 
 private:
     ~cTSWantTreeLoader() = default; // Release's `delete this` (the original: sized delete of 0x48); not virtual
@@ -98,7 +100,7 @@ public:
     // takes back its previous handler) and the tree loader's EndElement. Returns the base's result.
     bool EndElement(const char *name) override;
 
-    void *mParser = nullptr;                  // +0x5c the tree loader's parser (counted)
+    cIGZExpatXmlParser *mParser = nullptr;    // +0x5c the tree loader's parser (counted)
     cTSWantTreeLoader *mTreeLoader = nullptr; // +0x60 not counted
 };
 static_assert(sizeof(cTSWantPropertySetLoader) == 0x64, "cTSWantPropertySetLoader size");

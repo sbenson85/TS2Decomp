@@ -3,6 +3,7 @@
 // buffer (0x180 bytes, the interface subobject at +0x1c) with canaries around it, a modifier stack and a redo stack built
 // on the heap from plain specs, and a fake copy of the interface's vtable whose slots record their calls.
 #include "difftest.h"
+#include "code_patch.h"
 #include "cas/cTSCASBodyPartSystem.h"
 #include "game/game.h"
 #include "simantics_autonomy_records.h" // GameAllocatorFixture
@@ -99,6 +100,43 @@ struct Redirect {
     ~Redirect() { std::memcpy(site, saved, 5); }
 };
 
+// ---- A part's mesh entry over the test's own memory ------------------------------------------------------------------
+
+// A PartMeshEntry (and its groups) as raw words: the fakes of the entry lookup hand out entries whose vectors lie in the
+// test's storage, filled with random bytes around the fields a caller may read.
+struct MeshGroupView {
+    nTSCASCore::PartMeshVertex *mFirst, *mLast, *mEnd;
+};
+struct MeshFaceGroupView {
+    nTSCASCore::PartMeshFace *mFirst, *mLast, *mEnd;
+};
+struct MeshEntryView {
+    MeshGroupView *mGroupsFirst, *mGroupsLast, *mGroupsEnd;             // +0x00
+    MeshFaceGroupView *mFaceGroupsFirst, *mFaceGroupsLast, *mFaceGroupsEnd; // +0x0c
+    uint8_t mRest18[0x50 - 0x18];
+    int32_t mStackIndex; // +0x50
+    uint8_t mEnabled;    // +0x54
+    uint8_t mPad55[3];
+    uint32_t mKind;      // +0x58
+    uint32_t mKey;       // +0x5c
+    uint8_t mRest60[0x74 - 0x60];
+};
+// A point vector over the test's storage.
+struct PointsView {
+    nTSCASCore::PartPoint *mFirst, *mLast, *mEnd;
+};
+static_assert(sizeof(PointsView) == sizeof(nTSCASCore::PartPointVector));
+static_assert(sizeof(MeshGroupView) == sizeof(nTSCASCore::PartMeshGroup) &&
+                  sizeof(MeshFaceGroupView) == sizeof(nTSCASCore::PartMeshFaceGroup) &&
+                  sizeof(MeshEntryView) == sizeof(nTSCASCore::PartMeshEntry) &&
+                  offsetof(MeshEntryView, mKind) == offsetof(nTSCASCore::PartMeshEntry, mKind),
+              "the views have the entry's layout");
+
+// The entry lookup (0xcf04b0 and ours) stood in for by `fake` on both sides.
+template <typename Fake> struct EntryLookup : shape::StandIn {
+    explicit EntryLookup(Fake fake) : StandIn(0xcf04b0, &nTSCASCore::cTSCASBodyPartSystem::GetOrLoadPartMesh, fake) {}
+};
+
 inline uint32_t FloatBits(float f)
 {
     uint32_t u;
@@ -136,8 +174,8 @@ struct Scenario {
     int stackSpare = 0, redoSpare = 0;
 };
 
-// Builds one stack on the heap from specs using the original record constructor and copy constructor.
-BodyPartEntryVector *BuildStack(difftest::Context &ctx, const std::vector<Spec> &specs, int spare);
+// Builds one stack on the heap from specs, with room for `spare` more records.
+BodyPartEntryVector *BuildStack(const std::vector<Spec> &specs, int spare);
 
 // Fills a world from a scenario. `vtable` goes into the iface's vtable slot.
 void Setup(difftest::Context &ctx, World &w, const Scenario &sc, const void *vtable);

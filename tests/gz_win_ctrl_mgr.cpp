@@ -6,22 +6,24 @@
 // thunk 0x94ad77, the deleting destructor 0x94ad7f and the destructor 0x94acd4, which runs Shutdown) or by that thunk.
 // Operations: QueryInterface 0x94c1a3 on every face (thunks 0x94c1cd / 0x94c1d5), Init 0x94bf56 and Shutdown 0x94c581
 // through both faces (thunks 0x94c19b / 0x94c66b), the tables (GetFont 0x94c69e, SetFont 0x94c4d7, GetImage 0x94c673,
-// SetImage 0x94c455, GetObject8C 0x94beaf, SetObject8C 0x94c335, GetObjectAC 0x94beda, FindObjectAC 0x94bf0b,
-// SetObjectAC 0x94c3cd), the colours (GetColorRGB 0x94be2a, GetColor 0x94bde5, SetColor 0x94c286, SetColorFromValue
-// 0x94c2e8), the sound manager (0x94c572, 0x94bf47, 0x94c6c9, 0x94c559), GetWordD4 (folded 0x254680) / SetWordD4
+// SetImage 0x94c455, GetUnidentified8C 0x94beaf, SetUnidentified8C 0x94c335, GetUnidentifiedAC 0x94beda, FindObjectAC 0x94bf0b,
+// SetUnidentifiedAC 0x94c3cd), the colours (GetColorRGB 0x94be2a, GetColor 0x94bde5, SetColor 0x94c286, SetColorFromValue
+// 0x94c2e8), the sound manager (0x94c572, 0x94bf47, 0x94c6c9, 0x94c559), GetUnidentifiedD4 (folded 0x254680) / SetUnidentifiedD4
 // 0x94c3c0, the creators list (AddCreator 0x94c1dd, RemoveCreator 0x94c235, CreateControl 0x94aed0), every control
 // creator (CreateButton 0x94adbe, the kinds 0x94ada1 / 0x94b791 / 0x94aeb3 through slots 9, 11, 12 and 20 to 23,
 // CreateText 0x94b7ae, CreateOptionGroup 0x94b95e, CreateBitmap 0x94bd40, CreateSlider 0x94bb54, CreateScrollbar
 // 0x94ba91, CreateSpinner 0x94bc1b, CreateLineInput 0x94b895) and CreateDefaultControl 0x94af1f on every type it knows
 // (GetFontOrDefault 0x94c88a through the buttons) and unknown ones.
 //
-// Every object reached is a recording fake: the framework (GetServiceObject's cell 0x10c9378) with the colour service
+// Every object reached is a recording fake: the framework (RZFramework's cell 0x10c9378) with the colour service
 // (0xc416025c) and the sound manager (0x1af85bfb), the COM object (the director's slot 12; GetClassObject answers by class
 // id, a byte result with noise above), fonts, images, table objects, creators, a matcher, one fake per control kind with
-// its window face (slot 3) and the scroll bar's bar (slot 4). The controls' constructors (cGZWinBtn::Construct 0x93536f
-// and cGZWinText::Construct 0x949ed1 on both sides, the originals' 0x95b137, 0x93741a, 0x957b0e, 0x9586a8, 0x95c6d1,
-// 0x95d9dd, 0x937b4c, 0x94cb2e, 0x953f2f) are stand-ins that log their argument, free the block and hand back the kind's
-// fake. The game's operator new / delete (0x824632 / 0x824624) are ours. Compared after every operation: the result and
+// its window face (slot 3) and the scroll bar's bar (slot 4). The controls' constructors (the cGZWinBtn constructor 0x93536f,
+// the cGZWinText constructor 0x949ed1, the cGZWinGen constructor 0x937b4c, the cGZWinSlider constructor 0x957b0e, the
+// cGZWinScrollbar constructor 0x9586a8, the cGZWinSpinner constructor 0x95c6d1, and the cGZWinTextEdit constructor 0x94cb2e
+// on both sides via shape::StandIn, plus the originals' 0x95b137, 0x93741a, 0x95d9dd, 0x953f2f) are stand-ins that log
+// their argument, free the block and hand back the kind's fake. The game's operator
+// new / delete (0x824632 / 0x824624) are ours. Compared after every operation: the result and
 // out words, the vtable words, the service fields, the init byte, the two held services, every table and the colour map
 // by content in list order (and bucket counts), the creators list, the word +0xd4, the event log and every fake's
 // reference count and values. Not compared: the padding bytes +0x21..+0x23 (the constructor writes the byte +0x20 only).
@@ -33,7 +35,16 @@
 
 #include "game/game.h"
 #include "gz/cGZWinCtrlMgr.h"
+#include "ui/cGZWinBMP.h"
 #include "ui/cGZWinBtn.h"
+#include "ui/cGZWinGen.h"
+#include "ui/cGZWinLineInput.h"
+#include "ui/cGZWinListBox.h"
+#include "ui/cGZWinTextEdit.h"
+#include "ui/cGZWinOptGrp.h"
+#include "ui/cGZWinScrollbar.h"
+#include "ui/cGZWinSlider.h"
+#include "ui/cGZWinSpinner.h"
 #include "ui/cGZWinText.h"
 
 #include <cstdio>
@@ -183,7 +194,7 @@ template <class T> T *As(uintptr_t word) { return reinterpret_cast<T *>(word); }
 // ---- the world ----
 
 constexpr uint32_t kIids[4] = {0x11111111, 0x22222222, 0x231a1c57, 1};
-constexpr uint32_t kCreatorIid = Mgr::kCreatorIid;
+constexpr uint32_t kCreatorIid = cIGZWinCtrlCreator::kIID;
 
 struct World {
     bool framework, colorSvc, sound;
@@ -468,8 +479,8 @@ void Dump(Blob &b, void *object, bool ours)
     for (const auto &e : mgr.mColors) b.push_back(e.first), b.push_back(e.second);
     DumpTable(b, mgr.mFonts);
     DumpTable(b, mgr.mImages);
-    DumpTable(b, mgr.mObjects8C);
-    DumpTable(b, mgr.mObjectsAC);
+    DumpTable(b, mgr.mTexts);
+    DumpTable(b, mgr.mFontStyleNames);
     b.push_back(uint32_t(mgr.mCreators.size()));
     for (cIGZUnknown *c : mgr.mCreators) b.push_back(Norm(P(c)));
     b.push_back(Word32(m, 0xd4));
@@ -682,17 +693,17 @@ void winctrlmgr_test::RunSeeds(difftest::Context &ctx, const char *name, uint32_
     globals.SetWord(0x10c9378, 0);
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
-    shape::StandIn btnCtor(0x93536f, &cGZWinBtn::Construct, &Ctor0<kBtn, 0>);
-    shape::StandIn textCtor(0x949ed1, &cGZWinText::Construct, &Ctor0<kText, 0xf8>);
-    shape::CodePatch grpCtor(0x95b137, shape::CodeOf(&Ctor0<kOptGrp, 0xf8>));
-    shape::CodePatch bmpCtor(0x93741a, shape::CodeOf(&Ctor0<kBmp, 0xf8>));
-    shape::CodePatch sliderCtor(0x957b0e, shape::CodeOf(&Ctor0<kSlider, 0xf8>));
-    shape::CodePatch scrollCtor(0x9586a8, shape::CodeOf(&Ctor0<kScroll, 0x144>));
-    shape::CodePatch spinCtor(0x95c6d1, shape::CodeOf(&Ctor0<kSpinner, 0xf8>));
-    shape::CodePatch lineCtor(0x95d9dd, shape::CodeOf(&Ctor1<kLine, 0xf8>));
-    shape::CodePatch windowCtor(0x937b4c, shape::CodeOf(&Ctor0<kWindowCtl, 0xf8>));
-    shape::CodePatch c231Ctor(0x94cb2e, shape::CodeOf(&Ctor1<kC231a, 0xf8>));
-    shape::CodePatch c598Ctor(0x953f2f, shape::CodeOf(&Ctor1<kC598, 0xf8>));
+    shape::StandIn btnCtor(0x93536f, const_cast<uint8_t *>(&cGZWinBtn_Constructor), &Ctor0<kBtn, 0>);
+    shape::StandIn textCtor(0x949ed1, const_cast<uint8_t *>(&cGZWinText_Constructor), &Ctor0<kText, 0xf8>);
+    shape::StandIn grpCtor(0x95b137, const_cast<uint8_t *>(&cGZWinOptGrp_Constructor), &Ctor0<kOptGrp, 0xf8>);
+    shape::StandIn bmpCtor(0x93741a, const_cast<uint8_t *>(&cGZWinBMP_Constructor), &Ctor0<kBmp, 0xf8>);
+    shape::StandIn sliderCtor(0x957b0e, const_cast<uint8_t *>(&cGZWinSlider_Constructor), &Ctor0<kSlider, 0xf8>);
+    shape::StandIn scrollCtor(0x9586a8, const_cast<uint8_t *>(&cGZWinScrollbar_Constructor), &Ctor0<kScroll, 0x144>);
+    shape::StandIn spinCtor(0x95c6d1, const_cast<uint8_t *>(&cGZWinSpinner_Constructor), &Ctor0<kSpinner, 0xf8>);
+    shape::StandIn lineCtor(0x95d9dd, const_cast<uint8_t *>(&cGZWinLineInput_Constructor), &Ctor1<kLine, 0xf8>);
+    shape::StandIn windowCtor(0x937b4c, const_cast<uint8_t *>(&cGZWinGen_Constructor), &Ctor0<kWindowCtl, 0xf8>);
+    shape::StandIn c231Ctor(0x94cb2e, const_cast<uint8_t *>(&cGZWinTextEdit_Constructor), &Ctor1<kC231a, 0xf8>);
+    shape::StandIn c598Ctor(0x953f2f, const_cast<uint8_t *>(&cGZWinListBox_Constructor), &Ctor1<kC598, 0xf8>);
     svcfx::gFrameworkIndex = 0; // the COM object: svcfx fake 0
 
     bool failed = false;

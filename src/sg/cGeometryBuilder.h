@@ -86,10 +86,10 @@ public:
     static constexpr uint32_t kIidBehavior = 0x3b253dc7;        // the virtual base, counted
     static constexpr uint32_t kIidBehaviorUncounted = 0xfb859324; // the virtual base, not counted
 
-    cGeometryBuilder() = default;
+    cGeometryBuilder(); // 0xa44b50 (the behaviour template's part 0xa44b10 inside)
     cGeometryBuilder(const cGeometryBuilder &) = delete;
     cGeometryBuilder &operator=(const cGeometryBuilder &) = delete;
-    ~cGeometryBuilder() override = default;
+    ~cGeometryBuilder() override; // 0xa44bd0 (then the template's 0xa44ba0)
 
     // ---- cIGZUnknown (both faces) ----
     bool QueryInterface(uint32_t iid, void **out) override; // 0xa45310
@@ -126,10 +126,11 @@ struct cGeometryBuilderAdapters {
     static constexpr int kListenerOffset = 0x18; // NotifyListeners, SetListener (the cIGeometryBuilder face of the bare base)
     static Self *FromFace(void *face, int offset) { return reinterpret_cast<Self *>(static_cast<uint8_t *>(face) - offset); }
 
+    static void __fastcall Destruct(Self *self, void *); // 0xa44bd0 (the derived destructors tail-jump to it)
     static bool __fastcall QueryInterface(void *face, void *, uint32_t iid, void **out); // 0xa45310
     static uint32_t __fastcall Release(void *face, void *);                              // 0xa45530
     static void __fastcall Write(void *face, void *, ifaces::cIGZPersistWriter *writer); // 0xa45790
-    static void __fastcall OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3); // 0xa45240
+    static void __fastcall OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3); // 0xa45240
     static bool __fastcall AskListeners(void *face, void *, uint32_t type, uint32_t arg1, void *data);          // 0xa450f0
     static void __fastcall Connect(void *face, void *, uint32_t event, cIGZUnknown *target, uint32_t targetEvent);    // 0xa44fd0
     static void __fastcall Disconnect(void *face, void *, uint32_t event, cIGZUnknown *target, uint32_t targetEvent); // 0xa450a0
@@ -143,3 +144,8 @@ struct cGeometryBuilderAdapters {
 };
 
 } // namespace nGZSceneGraph
+
+// 0xa44b50's hook: the address of our constructor (`??0cGeometryBuilder@nGZSceneGraph@@QAE@XZ`, thiscall with the
+// most-derived flag on the stack, ret 4), which C++ cannot name: a C name the linker resolves to the decorated one
+// (/alternatename in cGeometryBuilder.cpp; a wrong decoration fails the link). Code, never data.
+extern "C" const uint8_t cGeometryBuilder_BasePartConstructor;

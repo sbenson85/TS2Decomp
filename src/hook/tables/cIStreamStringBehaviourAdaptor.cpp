@@ -6,10 +6,12 @@
 
 namespace {
 
+using A = cIStreamStringBehaviourAdaptor;
+
 const HookSpec kHooks[] = {
-    {"cIStreamStringBehaviourAdaptor_QueryInterface", 0xa4d6d0, 32, 0x757d6637, MemberAddress(&cIStreamStringBehaviourAdaptor::QueryInterface)},
-    {"cIStreamStringBehaviourAdaptor_Skip", 0xa4da80, 10, 0xd5be4c8a, MemberAddress(&cIStreamStringBehaviourAdaptor::Skip)},
-    {"cIStreamStringBehaviourAdaptor_vf21", 0xa4d4b0, 32, 0xe7236098, MemberAddress(&cIStreamStringBehaviourAdaptor::DeletingDestructor)},
+    {"cIStreamStringBehaviourAdaptor_QueryInterface", 0xa4d6d0, 32, 0x757d6637, reinterpret_cast<void *>(&A::QueryInterfaceEntry)},
+    {"cIStreamStringBehaviourAdaptor_Skip", 0xa4da80, 10, 0xd5be4c8a, reinterpret_cast<void *>(&A::SkipEntry)},
+    {"cIStreamStringBehaviourAdaptor_vf21", 0xa4d4b0, 32, 0xe7236098, reinterpret_cast<void *>(&A::DeletingDestructorEntry)},
 };
 REGISTER_HOOKS(kHooks);
 

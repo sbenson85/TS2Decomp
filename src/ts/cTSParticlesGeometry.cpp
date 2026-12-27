@@ -94,9 +94,9 @@ struct Basis {
 Basis AlongDirection(const cTSParticlesEffect *effect, const cTSParticlesDescription *description, uint8_t alignment)
 {
     const float half = 0.5f;
-    Vector3 direction{Mul(Add(description->m38.x, description->m44.x), half),
-                      Mul(Add(description->m38.y, description->m44.y), half),
-                      Mul(Add(description->m38.z, description->m44.z), half)};
+    Vector3 direction{Mul(Add(description->mDirectionMin.x, description->mDirectionMax.x), half),
+                      Mul(Add(description->mDirectionMin.y, description->mDirectionMax.y), half),
+                      Mul(Add(description->mDirectionMin.z, description->mDirectionMax.z), half)};
     if (alignment == kAlignSpeed) {
         effect->mLocal.Rotate(&direction);
         effect->mWorld.Rotate(&direction);
@@ -411,7 +411,7 @@ cTSParticlesGeometry::cTSParticlesGeometry(cTSParticlesEffect *effect)
     mFormatRaw = mFormat;
     mDrawInfo[0] = mDrawInfo[1] = 0;
     mZeros2[0] = mZeros2[1] = mZeros2[2] = 0;
-    mByte68 = 1;
+    mUnidentified68 = 1;
 }
 
 // 0xbb5490: the declaration, then the format.
@@ -503,17 +503,15 @@ uint32_t cTSParticlesGeometry::Render(uint32_t, cGeometryRenderContext *context,
 
     if (effect->mSettings->mSetsBlend) {
         cAlphaBlendState blend{};
-        blend.mVTable = GameAddress<void>(cAlphaBlendState::kVTable);
         blend.mId = 0x11;
         blend.mSize = sizeof blend;
         blend.mEnabled = 1;
         blend.mSource = 1;
-        context->mState->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&blend)));
+        context->mState->ApplyStateCommand(&blend);
         cAlphaTestState test{};
-        test.mVTable = GameAddress<void>(cAlphaTestState::kVTable);
         test.mId = 0x12;
         test.mSize = sizeof test;
-        context->mState->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&test)));
+        context->mState->ApplyStateCommand(&test);
     }
 
     const uint32_t positionOffset = mFormat->GetOffsetAny(kUsagePosition, 0);

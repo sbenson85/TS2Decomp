@@ -28,7 +28,6 @@ static_assert(offsetof(cAmbientLight, mStrength) == 0x64, "cAmbientLight strengt
 static_assert(offsetof(cDirectionalLight, mStrength) == 0x64, "cDirectionalLight strength");
 
 namespace {
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 
 // |colour|: the squares summed in float, the root taken in double and rounded back (0xa48230 / 0xa482b0).
 float ColorLength(const float *c)
@@ -94,7 +93,7 @@ bool cStandardLightBase::IsKindOf(uint32_t iid) { return iid == cIStandardLight:
 void cStandardLightBase::SetLightName(const char *name)
 {
     ServiceCell temp;
-    mLightName.Assign(&temp.Open(Word(name), 0)->mValue);
+    mLightName.Assign(&temp.Open(name, 0)->mValue);
     temp.Close();
     const void *nullEvent = nGZEvent::NullEventVTable();
     NotifyListeners(kChangedEvent, 0, &nullEvent);
@@ -128,7 +127,7 @@ void cStandardLightBase::SetFactor(float value)
 const char *cStandardLightBase::GetLightName()
 {
     if (mLightName.mValue == kNoName) return nullptr;
-    return reinterpret_cast<const char *>(static_cast<uintptr_t>(Dispatch8(&mLightName)));
+    return mLightName.GetText();
 }
 
 float *cStandardLightBase::GetColor(float *rgb)
@@ -149,7 +148,7 @@ void cStandardLightBase::Read(ifaces::cIGZPersistReader *reader)
         nTSSG::SGLocalString text;
         reader->GetGZStr(&text.value);
         ServiceCell temp;
-        mLightName.Assign(&temp.Open(Word(text.Text()), 0)->mValue);
+        mLightName.Assign(&temp.Open(text.Text(), 0)->mValue);
         temp.Close();
         mIntensity = reader->GetFloat32();
         mFactor = reader->GetFloat32();
@@ -165,7 +164,7 @@ cPersistTypeInfo cStandardLightBase::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cStandardLightBase");
-    info.mWord4 = 0;
+    info.mTypeId = 0;
     info.mVersion = kVersion;
     return info;
 }
@@ -177,7 +176,7 @@ void cStandardLightBase::Write(ifaces::cIGZPersistWriter *writer)
     if (info.mName) info.mName->Release();
     cSGResource::WriteResource(writer);
     Light::Write(writer);
-    writer->WriteRZCharStr(reinterpret_cast<char *>(static_cast<uintptr_t>(Dispatch8(&mLightName))));
+    writer->WriteRZCharStr(mLightName.GetText());
     writer->SetFloat32(mIntensity);
     writer->SetFloat32(mFactor);
     writer->SetFloat32(mColor[0]);
@@ -217,7 +216,7 @@ void cAmbientLight::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneCo
     clone->QueryInterface(iid, out);
 }
 
-void cAmbientLight::GetParams(float *out, uint32_t)
+void cAmbientLight::GetParams(float *out, const ShaderFrame *)
 {
     out[0] = mColor[0] * mIntensity;
     out[1] = mColor[1] * mIntensity;
@@ -241,7 +240,7 @@ cPersistTypeInfo cAmbientLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cAmbientLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 1;
     return info;
 }
@@ -280,7 +279,7 @@ void cDirectionalLight::Clone(uint32_t mode, uint32_t iid, void **out, cINodeClo
     clone->QueryInterface(iid, out);
 }
 
-void cDirectionalLight::GetParams(float *out, uint32_t)
+void cDirectionalLight::GetParams(float *out, const ShaderFrame *)
 {
     out[0] = mColor[0] * mIntensity;
     out[1] = mColor[1] * mIntensity;
@@ -304,7 +303,7 @@ cPersistTypeInfo cDirectionalLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cDirectionalLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 1;
     return info;
 }
@@ -440,9 +439,9 @@ void __fastcall Adapters::DirectionalClone(void *face, void *, uint32_t mode, ui
     [[msvc::forceinline_calls]] DirectionalFrom(FromNode(face))->cDirectionalLight::Clone(mode, iid, out, context);
 }
 
-void __fastcall Adapters::DirectionalGetParams(void *face, void *, float *out, uint32_t unused)
+void __fastcall Adapters::DirectionalGetParams(void *face, void *, float *out, const ShaderFrame *item)
 {
-    [[msvc::forceinline_calls]] DirectionalFrom(FromNode(face))->cDirectionalLight::GetParams(out, unused);
+    [[msvc::forceinline_calls]] DirectionalFrom(FromNode(face))->cDirectionalLight::GetParams(out, item);
 }
 
 bool __fastcall Adapters::PersistQueryInterface(void *face, void *, uint32_t iid, void **out)

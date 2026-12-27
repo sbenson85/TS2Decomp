@@ -22,6 +22,10 @@ using namespace StdGameTypes;
 
 namespace {
 
+// The region map's keys are region addresses; these tests use small numbers as keys (never dereferenced).
+uint8_t *RegionKey(uint32_t k) { return reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(k)); }
+uint32_t RegionKeyWord(const uint8_t *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+
 constexpr uint32_t kFwRefOpCtor = 0x141503, kFwRefOpDtor = 0x141f0c;
 constexpr uint32_t kRegionErase = 0x1be496, kHeapDeallocate = 0x1be435;
 constexpr uint32_t kAppendChar = 0x15aa90, kFindText = 0x1adba0, kFindLastOfText = 0x1af5d6;
@@ -168,7 +172,7 @@ DIFF_TEST(StdGameTypes_FwRefEmplaceOp, kFwRefOpCtor)
             ops[side][0] = ops[side][1] = ops[side][2] = 0xcdcdcdcd;
             gEvents.clear();
             returned[side] = side == 0 ? originalCtor(ops[0], nullptr, alloc, &value)
-                                       : ConstructFwRefEmplaceOp(reinterpret_cast<Op *>(ops[1]), nullptr, *alloc, value);
+                                       : reinterpret_cast<FwRefList::EmplaceOpAccess *>(ops[1])->Construct(*alloc, value);
             events[side] = Events();
         }
         auto *nodes0 = reinterpret_cast<uint32_t *>(ops[0][1]), *nodes1 = reinterpret_cast<uint32_t *>(ops[1][1]);
@@ -189,7 +193,7 @@ DIFF_TEST(StdGameTypes_FwRefEmplaceOp, kFwRefOpCtor)
             gEvents.clear();
             difftest::FreeRecorder rec;
             if (side == 0) originalDtor(ops[0]);
-            else DestroyFwRefEmplaceOp(reinterpret_cast<Op *>(ops[1]));
+            else reinterpret_cast<FwRefList::EmplaceOpAccess *>(ops[1])->Destroy();
             rec.Stop();
             events[side] = Events();
             freedCounts[side] = rec.Count();
@@ -225,7 +229,7 @@ DIFF_TEST(StdGameTypes_RegionMapErase, kRegionErase)
         size_t frees[2] = {};
         for (int side = 0; side < 2; ++side) {
             RegionMapAccess map;
-            for (uint32_t k : keys) map.emplace(k, k * 7 + 1);
+            for (uint32_t k : keys) map.emplace(RegionKey(k), k * 7 + 1);
             auto where = map.begin();
             std::advance(where, pick % map.size());
             Node *node = where._Ptr;
@@ -234,7 +238,7 @@ DIFF_TEST(StdGameTypes_RegionMapErase, kRegionErase)
             rec.Stop();
             frees[side] = rec.Count();
             freedNode[side] = rec.Freed(node);
-            successor[side] = next == map.end()._Ptr ? 0xffffffffu : next->_Myval.first;
+            successor[side] = next == map.end()._Ptr ? 0xffffffffu : RegionKeyWord(next->_Myval.first);
             dumps[side] = DumpTree<2>(map.end()._Ptr, static_cast<uint32_t>(map.size()));
         }
         ++ctx.cases;
@@ -363,14 +367,14 @@ DIFF_TEST(StdGameTypes_RegionMapEmplace, kRegionEmplace)
         const uint32_t range = i % 3 == 0 ? 0xffffffffu : 64;
         for (uint32_t &k : keys) k = rng() % range;
         const uint32_t key = i % 7 == 0 && n ? keys[rng() % n] : rng() % range;
-        const RegionMapAccess::value_type value{key, static_cast<uint32_t>(rng())};
+        const RegionMapAccess::value_type value{RegionKey(key), static_cast<uint32_t>(rng())};
         const bool full = i % 40 == 39;
         std::string dumps[2];
         bool threw[2] = {}, inserted[2] = {};
         uint32_t found[2][2] = {};
         for (int side = 0; side < 2; ++side) {
             RegionMapAccess map;
-            for (uint32_t k : keys) map.emplace(k, k * 5 + 3);
+            for (uint32_t k : keys) map.emplace(RegionKey(k), k * 5 + 3);
             uint32_t *size = reinterpret_cast<uint32_t *>(&map) + 1;
             const uint32_t realSize = *size;
             if (full) *size = 0xaaaaaaa; // max_size(): a new key throws, an existing one is found first
@@ -390,7 +394,7 @@ DIFF_TEST(StdGameTypes_RegionMapEmplace, kRegionEmplace)
             // The bool's byte only (the other three bytes of the pair's second word are padding).
             inserted[side] = (result[1] & 0xff) != 0;
             if (!threw[side]) {
-                found[side][0] = reinterpret_cast<Node *>(result[0])->_Myval.first;
+                found[side][0] = RegionKeyWord(reinterpret_cast<Node *>(result[0])->_Myval.first);
                 found[side][1] = reinterpret_cast<Node *>(result[0])->_Myval.second;
             }
             dumps[side] = DumpTree<2>(map.end()._Ptr, *size);
@@ -417,8 +421,8 @@ DIFF_TEST(StdGameTypes_RegionMapTempNode, kRegionTemp)
         for (int side = 0; side < 2; ++side) {
             guards[side][0] = guards[side][1] = 0xcdcdcdcd;
             returned[side] = side == 0 ? original(guards[0], nullptr, alloc, head, value)
-                                       : ConstructRegionMapTempNode(reinterpret_cast<RegionMapAccess::TempNode *>(guards[1]), nullptr, *alloc,
-                                             head, *reinterpret_cast<const RegionMapAccess::value_type *>(value));
+                                       : reinterpret_cast<RegionMapAccess::TempNodeAccess *>(guards[1])->Construct(
+                                             *alloc, head, *reinterpret_cast<const RegionMapAccess::value_type *>(value));
         }
         auto *a = reinterpret_cast<uint8_t *>(guards[0][1]), *b = reinterpret_cast<uint8_t *>(guards[1][1]);
         ++ctx.cases;
@@ -540,11 +544,11 @@ void PairDeleteTest(difftest::Context &ctx, uint32_t rva, size_t bytes, size_t r
 
 void *__fastcall OurDeleteServicePair(void *self, void *, uint32_t flags)
 {
-    return DeleteFwServicePair(static_cast<FwServicePair *>(self), nullptr, flags);
+    return static_cast<FwServicePairAccess *>(self)->Delete(flags);
 }
 void *__fastcall OurDeletePriorityPair(void *self, void *, uint32_t flags)
 {
-    return DeleteFwPriorityPair(static_cast<FwPriorityPair *>(self), nullptr, flags);
+    return static_cast<FwPriorityPairAccess *>(self)->Delete(flags);
 }
 } // namespace
 

@@ -4,19 +4,21 @@
 // Slot 52 has no caller in the image but the vtable (decision 2026-10-18: no adapter route), so it runs on two routes:
 // route 0 the original RVA on a simulator carrying copies of the game's vtables, route 1 our vtable's slot on a simulator
 // carrying ours (tests/ts_want_simulator_shape.h). Recording stand-ins replace every callee that is game code doing work
-// of its own (the update steps 0x4978e0 / 0x492160 / 0x495650 / 0x4865b0, the memory listing and sort, the text helpers
+// of its own (the update steps 0x4978e0 / 0x492160 / 0x495650 / 0x4865b0, the memory listing, the text helpers
 // 0x54add0 / 0x496af0 / 0x498d20, the file stream, the shell); the vector helpers (0x1d89b0, 0x4992c0, 0x483930,
-// 0x1d6520, 0x4850c0) and our callees (Assign, AdvanceClock, IndexOfMatch, WantFloatText, RefPtrVector::Clear,
+// 0x1d6520, 0x4850c0), the memories' std::sort (0x484e00; every id its comparator 0x487bc0 reads is logged) and our callees (Assign, AdvanceClock, IndexOfMatch, WantFloatText, RefPtrVector::Clear,
 // Sprintf, Insert, FormatDecimal) run for real on both sides. WantSimContext::Construct and GetMemoryStore stand in on
 // both sides. Compared: every call the stand-ins and fakes see (in order, with their arguments and the text written to
 // the file), the reference counts of every fake, the simulator's fields slot 52 writes, and the memory store's clock.
 #include "cas_body_part_system.h" // bpt::Env: the game allocator (torn down with ShutdownAndRelease) and service cache
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZString.h"
 #include "ts/cTSWantSimulator.h"
+#include "ts/cTSWantInstance.h"
 #include "ts_persist_world.h" // pworld::Patches (Heap: the image's operator new / delete to ours)
 #include "ts_want_simulator_shape.h"
 
@@ -100,7 +102,11 @@ void *__fastcall W_Object(void *s, void *) { return F(s)->p3; }
 void *__fastcall W_Context(void *s, void *) { return F(s)->p2; }
 void *__fastcall W_Pred(void *s, void *) { return (F(s)->e & 2) ? &gFakes[F(s)->b % 8 + 40] : nullptr; }
 uint8_t __fastcall W_HasId(void *s, void *) { return (F(s)->e & 4) != 0; }
-int32_t __fastcall W_Id(void *s, void *) { return int32_t(F(s)->c); }
+int32_t __fastcall W_Id(void *s, void *)
+{
+    Log("id %d", F(s)->tag);
+    return int32_t(F(s)->c);
+}
 float __fastcall W_Priority(void *s, void *) { return F(s)->f; }
 uint32_t __fastcall W_Kind(void *s, void *) { return F(s)->d; }
 uint8_t __fastcall W_FlagB(void *s, void *) { return (F(s)->e & 8) != 0; }
@@ -416,7 +422,7 @@ WantSimContext *__fastcall StandContext(WantSimContext *c, void *, int16_t sim)
     c->neighbor = gWorld.neighbor ? reinterpret_cast<ifaces::cITSNeighbor *>(&gFakes[29]) : nullptr;
     if (c->person) ++gFakes[28].refs;
     if (c->neighbor) ++gFakes[29].refs;
-    c->attributes = reinterpret_cast<uint32_t>(gAttributes);
+    c->attributes = reinterpret_cast<const int16_t *>(gAttributes);
     return c;
 }
 WantMemoryStore *__fastcall StandStore(W *, void *, int16_t sim)
@@ -428,25 +434,25 @@ using AssignFn = void(__thiscall *)(WantRefList *, void **, uint32_t);
 uint8_t __fastcall StandLoop(W *w, void *, int32_t steps)
 {
     ++gLoopCalls;
-    Log("loop %d %u", steps, gLoopCalls);
+    Log("loop %d %u scored %d", steps, gLoopCalls, int(w->mCandidates.Size()));
     if (gLoopCalls == 1) {
         std::mt19937 rng(gWorld.seed + 5);
         void *items[6];
         const uint32_t n = rng() % 6;
         for (uint32_t i = 0; i < n; ++i) items[i] = rng() % 5 ? &gFakes[rng() % 20] : nullptr;
-        reinterpret_cast<AssignFn>(GameAddress<void>(0x483930))(&w->mVecEC, items, n);
+        reinterpret_cast<AssignFn>(GameAddress<void>(0x483930))(&w->mCandidates, items, n);
     }
     return gLoopCalls >= gWorld.loops;
 }
 void __fastcall StandRank(W *w, void *, WantSimContext *c, WantRefList *list)
 {
-    Log("rank %d %d %d", c->simId, list == &w->mVecEC, int(list->Size()));
+    Log("rank %d %d %d", c->simId, list == &w->mCandidates, int(list->Size()));
 }
 void __fastcall StandChoose(W *w, void *, WantSimContext *c, WantRefList *pool, WantRefList *wants, WantRefList *fears, uint32_t a,
                             uint32_t b, uint32_t d)
 {
-    Log("choose %d %d %u %u %u %u %u %u", c->simId, pool == &w->mVecEC, wants->Size(), fears->Size(), a, b, d,
-        uint32_t(w->mCurrentSim));
+    Log("choose %d %d %u %u %u %u %u %u", c->simId, pool == &w->mCandidates, wants->Size(), fears->Size(), a, b, d,
+        uint32_t(w->mUpdateContext.simId));
     std::mt19937 rng(gWorld.seed + 9);
     for (WantRefList *l : {wants, fears})
         for (void **it = l->mFirst; it != l->mLast; ++it)
@@ -463,12 +469,9 @@ void __fastcall StandMemories(WantMemoryStore *s, void *, MemoryList *list, uint
     Log("memories %d %u", s == gStore, flag);
     if (!gWorld.withMemories) return;
     std::mt19937 rng(gWorld.seed + 11);
-    for (uint32_t i = 0, n = rng() % 4; i < n; ++i) list->Append(reinterpret_cast<ifaces::cITSWantInstance *>(&gFakes[rng() % 20]));
-}
-void __cdecl StandSort(void **first, void **last, int32_t count, void *pred)
-{
-    Log("sort %d %d %d", int(last - first), count, pred == GameAddress<void>(0x487bc0));
-    for (void **a = first, **b = last; a < b && a < --b; ++a) std::swap(*a, *b);
+    // Now and then more than std::sort's insertion sort takes (32).
+    for (uint32_t i = 0, n = rng() % 8 ? rng() % 4 : 30 + rng() % 40; i < n; ++i)
+        list->Append(reinterpret_cast<ifaces::cITSWantInstance *>(&gFakes[rng() % 20]));
 }
 int16_t __cdecl StandSecondary(void *person)
 {
@@ -558,6 +561,8 @@ WantRefList *NewRefs(std::mt19937 &rng, WantRefList &l, uint32_t maxCount)
     }
     return &l;
 }
+// The two bytes after the sim id, which nothing writes.
+uint16_t ContextPadding(const WantSimContext &context) { return reinterpret_cast<const uint16_t *>(&context)[1]; }
 W *BuildSim()
 {
     std::mt19937 rng(gWorld.seed * 13 + 5);
@@ -565,18 +570,18 @@ W *BuildSim()
     W *w = wantshape::Construct(gSimBuf);
     w->mDefinitions.object = &gFakes[58];
     w->mPendingPriority = rng();
-    w->mD0 = rng();
-    w->mF8 = rng();
-    w->m104 = int32_t(rng());
-    if (rng() % 2) w->mRefC0.object = &gFakes[28], ++gFakes[28].refs;
-    if (rng() % 2) w->mRefC4.object = &gFakes[29], ++gFakes[29].refs;
+    w->mUpdateClock = rng();
+    w->mNextTree = std::bit_cast<WantResourceMap::iterator>(static_cast<uint32_t>(rng()));
+    w->mDebugOptions = std::bit_cast<W::DebugOptions>(static_cast<uint32_t>(rng()));
+    if (rng() % 2) w->mUpdateContext.person = &gFakes[28], ++gFakes[28].refs;
+    if (rng() % 2) w->mUpdateContext.neighbor = reinterpret_cast<ifaces::cITSNeighbor *>(&gFakes[29]), ++gFakes[29].refs;
     NewRefs(rng, w->mWants[gWorld.sim], 6);
     NewRefs(rng, w->mFears[gWorld.sim], 5);
     if (rng() % 2) NewRefs(rng, w->mWants[int16_t(gWorld.sim + 1)], 3);
     if (rng() % 2) NewRefs(rng, w->mMap50[gWorld.sim], 3);
     if (rng() % 2) NewRefs(rng, w->mMap58[3], 3);
-    NewRefs(rng, w->mVecD4, 3);
-    NewRefs(rng, w->mVecEC, 3);
+    NewRefs(rng, w->mPreviousWants, 3);
+    NewRefs(rng, w->mCandidates, 3);
     return w;
 }
 void DumpRefs(std::vector<int64_t> &d, const WantRefList &l)
@@ -587,13 +592,14 @@ void DumpRefs(std::vector<int64_t> &d, const WantRefList &l)
 std::vector<int64_t> Snapshot(W *w)
 {
     std::vector<int64_t> d;
-    d.push_back(w->m104);
+    d.push_back(std::bit_cast<int32_t>(w->mDebugOptions));
     d.push_back(w->mPendingPriority);
-    d.push_back(w->mCurrentSim), d.push_back(w->mBE);
-    d.push_back(TagOf(w->mRefC0.object)), d.push_back(TagOf(w->mRefC4.object));
-    d.push_back(w->mC8 == reinterpret_cast<uint32_t>(gAttributes) ? 1 : int64_t(w->mC8));
-    d.push_back(w->mCurrentStore == gStore), d.push_back(w->mD0), d.push_back(w->mF8);
-    DumpRefs(d, w->mVecD4), DumpRefs(d, w->mVecE0), DumpRefs(d, w->mVecEC);
+    d.push_back(w->mUpdateContext.simId), d.push_back(ContextPadding(w->mUpdateContext));
+    d.push_back(TagOf(w->mUpdateContext.person)), d.push_back(TagOf(w->mUpdateContext.neighbor));
+    const auto *const attributes = reinterpret_cast<const unsigned char *>(w->mUpdateContext.attributes);
+    d.push_back(attributes == gAttributes ? 1 : reinterpret_cast<intptr_t>(attributes));
+    d.push_back(w->mCurrentStore == gStore), d.push_back(w->mUpdateClock), d.push_back(std::bit_cast<uint32_t>(w->mNextTree));
+    DumpRefs(d, w->mPreviousWants), DumpRefs(d, w->mPreviousFears), DumpRefs(d, w->mCandidates);
     for (auto *m : {&w->mWants, &w->mFears, &w->mMap50, &w->mMap58}) {
         d.push_back(int64_t(m->size()));
         for (auto &e : *m) d.push_back(e.first), DumpRefs(d, e.second);
@@ -617,19 +623,18 @@ void RunDump(difftest::Context &ctx, uint32_t seeds)
     p.Heap();
     p.Both(0x4854b0, &WantSimContext::Construct, &StandContext);
     p.Both(0x48d650, &W::GetMemoryStore, &StandStore);
-    p.Image(0x4978e0, &StandLoop);
-    p.Image(0x492160, &StandRank);
-    p.Image(0x495650, &StandChoose);
+    p.Both(0x4978e0, &W::GatherCandidates, &StandLoop);
+    p.Both(0x492160, &W::ScoreCandidates, &StandRank);
+    p.Both(0x495650, &W::ChooseWants, &StandChoose);
     p.Both(0x550d80, &WantMemoryStore::CollectMemories, &StandMemories); // ours calls our CollectMemories
-    p.Image(0x484e00, &StandSort);
-    p.Image(0x54add0, &StandSecondary);
-    p.Image(0x4865b0, &StandFactors);
-    p.Image(0x496af0, &StandSkill);
-    p.Image(0x498d20, &StandQuote);
-    p.Both(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &StandOpen); // the file stream is ours
-    p.Both(0x1b5941, &cRZOFStream::GetError, &StandFail);
-    p.Both(0x1b5939, &cRZOFStream::Flush, &StandFlush);
-    p.Both(0x1b52d8, &cRZOFStream::Destruct, &StandClose);
+    p.Both(0x54add0, &WantGetSecondaryAspiration, &StandSecondary);
+    p.Both(0x4865b0, &W::ScoreWant, &StandFactors);
+    p.Both(0x496af0, &WantGetSkillDisplayName, &StandSkill);
+    p.Both(0x498d20, &WantQuoteCsv, &StandQuote);
+    p.Both(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &StandOpen); // the file stream is ours
+    p.Both(0x1b5941, shape::OurVirtualBody<cRZOFStream>(&cRZOFStream::GetError), &StandFail);
+    p.Both(0x1b5939, shape::OurVirtualBody<cRZOFStream>(&cRZOFStream::Flush), &StandFlush);
+    p.Both(0x1b52d8, const_cast<uint8_t *>(&cRZOFStream_Destructor), &StandClose);
     // The shell: the image's import cell, and the function our import reaches.
     void **cell = ctx.image.At<void *>(0xd9a484);
     DWORD old;
@@ -716,7 +721,7 @@ void TestAssign(difftest::Context &ctx)
                 c.simId = int16_t(rng());
                 c.person = rng() % 3 ? &gFakes[28 + rng() % 2] : nullptr;
                 c.neighbor = rng() % 3 ? reinterpret_cast<ifaces::cITSNeighbor *>(&gFakes[28 + rng() % 2]) : nullptr;
-                c.attributes = rng();
+                c.attributes = reinterpret_cast<const int16_t *>(static_cast<uintptr_t>(rng()));
             }
             gFakes[28].vt = gFakes[29].vt = gWantVt;
             WantSimContext &to = pair[0];
@@ -729,6 +734,7 @@ void TestAssign(difftest::Context &ctx)
                 for (int i = 0; i < 4; ++i) d.push_back(words[i]);
             }
             d.push_back(gFakes[28].refs), d.push_back(gFakes[29].refs);
+            for (WantSimContext &c : pair) c.person = nullptr, c.neighbor = nullptr; // the fakes were never counted for them
         }
         if (out[0] != out[1]) ctx.Fail("Assign seed %u differs", seed);
     }
@@ -811,7 +817,8 @@ void TestFloatText(difftest::Context &ctx)
         cRZString *rb = WantFloatText(reinterpret_cast<cRZString *>(b), v);
         auto *sa = reinterpret_cast<cRZString *>(a), *sb = reinterpret_cast<cRZString *>(b);
         if (ra != sa || rb != sb || sa->mString != sb->mString || sa->mRefCount != sb->mRefCount ||
-            sa->mVTable != ctx.image.At<void>(0xd9b470) || sb->mVTable != sa->mVTable)
+            !vtpair::IsTableOf(sa->mVTable, vtpair::Side::Original, 0xd9b470) ||
+            !vtpair::IsTableOf(sb->mVTable, vtpair::Side::Ours, 0xd9b470))
             ctx.Fail("FloatText %08x: '%s' vs '%s'", std::bit_cast<uint32_t>(v), sa->mString.c_str(), sb->mString.c_str());
         sa->Destruct();
         sb->Destruct();

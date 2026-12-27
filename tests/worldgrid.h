@@ -132,7 +132,7 @@ struct Outcome {
 };
 
 // The tile-pointer slots of the log (their pointer argument is cleared, the logged tile content follows the entry).
-inline bool TileSlot(uint32_t slot) { return slot == 62 || slot == 70 || slot == 71 || slot == 52; }
+inline bool TileSlot(uint32_t slot) { return slot == 62 || slot == 70 || slot == 71 || slot == 52 || slot == 58; }
 
 template <class F> Outcome Run(F &&f)
 {

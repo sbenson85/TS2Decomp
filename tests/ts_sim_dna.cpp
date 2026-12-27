@@ -9,9 +9,11 @@
 // SetPropertyStore, GetPropertyStore); SimDNA_Adapters the RVA hooks' entry points on an object carrying the game's vtable with
 // the forwarded slot trapped.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "ts/cTSSimDNA.h"
 #include "misc/HexParse.h"
+#include "rz/RZTextParse.h"
 #include "game/game.h"
 #include "code_patch.h"
 #include "shape.h"
@@ -421,6 +423,9 @@ DIFF_TEST(SimDNA_CopyFrom, 0x4f6aa0) {
 
 namespace DNAExtended {
 using namespace nTSGenetics;
+// A DNAStringVector's three words, for vectors whose blocks the test itself makes, damages and frees.
+using StringWords = DNAVector<cRZString>;
+static_assert(sizeof(StringWords) == sizeof(DNAStringVector));
 struct FakeText { void **vt; uint32_t id, calls; char data[96]; };
 struct FakeObject { void **vt; uint32_t id, calls; };
 struct World {
@@ -433,7 +438,7 @@ struct World {
     DNAWeightedGene weighted[3];
     cRZString stringValues[3], additionalValues[3];
     DNAWeightedVector weightedView;
-    DNAStringVector stringsView, additionalView;
+    StringWords stringsView, additionalView;
 };
 World *world;
 void *dnaPatch[18]{}, *appearanceVT[66]{}, *textVT[34]{}, *singletonVT[28]{}, *policyVT[10]{}, *allocatorVT[5]{};
@@ -448,7 +453,8 @@ unsigned vectorMethod;
 bool selectedSecond;
 cIGZString *pendingWeight;
 bool mutateProperty;
-void *alternatePolicyVT[10]{};
+// Narrowed (lane 261213l): SelectKey no longer swaps world->policy.vt mid-call; mutating an object's vptr during a
+// virtual call is C++ UB and only tested an MSVC vtable-load hoist artifact no game caller relies on.
 int nullNewAt = -1;
 unsigned objectNews;
 uint64_t exceptions, captureSpecial, captureNormal, captureBits[9]{}, applyNull, applySpecial, applyNormal;
@@ -486,7 +492,7 @@ Block &Track(void *pointer, uint32_t size, bool stringObject = false) {
     return block;
 }
 void StringBytes(const cRZString &text) {
-    Emit({uint32_t(reinterpret_cast<uintptr_t>(text.mVTable)), text.mRefCount, uint32_t(text.mString.size()), uint32_t(text.mString.capacity())});
+    Emit({vtpair::ToGame(uint32_t(reinterpret_cast<uintptr_t>(text.mVTable))), text.mRefCount, uint32_t(text.mString.size()), uint32_t(text.mString.capacity())});
     if (text.mString.capacity() <= 15) Bytes(text.mString.data(), 16);
     else Bytes(text.mString.data(), text.mString.size() + 1);
 }
@@ -502,13 +508,13 @@ cTSSimDNA *DNA() { return reinterpret_cast<cTSSimDNA *>(world->dna.bytes); }
 uint32_t __fastcall FreshAdd(cRZString *text, void *) {
     Track(text, 32, true);
     Emit({101, Id(text)}); StringBytes(*text); Tick();
-    return text->AddRef();
+    return text->cRZString::AddRef(); // qualified: the slot is this stand-in
 }
 uint32_t __fastcall FreshRelease(cRZString *text, void *) {
     Emit({102, Id(text)}); StringBytes(*text);
     if (text->mRefCount <= 1)
         for (unsigned i = blockCount; i; --i) if (blocks[i - 1].pointer == text && !blocks[i - 1].freed) { blocks[i - 1].freed = true; break; }
-    return text->Release();
+    return text->cRZString::Release();
 }
 uint32_t __fastcall TextRelease(FakeText *text, void *) { Emit({2, text->id}); ++text->calls; return 0; }
 const char *__fastcall TextData(FakeText *text, void *) {
@@ -576,7 +582,6 @@ uint32_t __fastcall Selection(FakeObject *self, void *) {
 int32_t __fastcall SelectKey(FakeObject *self, void *, void *dna, cIGZString **out) {
     Emit({23, self->id, Id(dna)}); Tick(); ++self->calls;
     *out = seed & 2 ? reinterpret_cast<cIGZString *>(&world->texts[38]) : nullptr;
-    if (seed & 16) world->policy.vt = alternatePolicyVT;
     Emit({Id(*out)}); return seed & 2 ? 2 : 1;
 }
 void *__fastcall Policy(FakeObject *self, void *) { Emit({27, self->id}); Tick(); ++self->calls; return &world->policy; }
@@ -585,9 +590,6 @@ uint8_t __fastcall Override(FakeObject *self, void *, uint32_t matched) {
     bool override = matched && (seed & 4);
     override ? ++policyYes : ++policyNo;
     return override ? 0x80 : 0;
-}
-uint8_t __fastcall UnexpectedOverride(FakeObject *self, void *, uint32_t matched) {
-    Emit({999, self->id, matched}); Tick(); ++self->calls; return 0;
 }
 void *__fastcall FloatValue(FakeObject *self, void *) { Emit({38, self->id}); Tick(); ++self->calls; return &world->value; }
 uint32_t __fastcall Numeric(FakeObject *self, void *) { Emit({33, self->id}); Tick(); ++self->calls; return seed ^ 0x98765432; }
@@ -653,8 +655,8 @@ template<unsigned Which, class T> uint8_t FillVector(DNAVector<T> *out) {
     return result ? 0x80 : 0;
 }
 uint8_t __fastcall GetWeighted(cTSSimDNA *, void *, DNAWeightedVector *out, uint8_t second) { Emit({9, second}); return FillVector<0>(out); }
-uint8_t __fastcall GetStrings(cTSSimDNA *, void *, DNAStringVector *out) { Emit({11}); return FillVector<1>(out); }
-uint8_t __fastcall GetAdditional(cTSSimDNA *, void *, DNAStringVector *out) { Emit({13}); return FillVector<2>(out); }
+uint8_t __fastcall GetStrings(cTSSimDNA *, void *, StringWords *out) { Emit({11}); return FillVector<1>(out); }
+uint8_t __fastcall GetAdditional(cTSSimDNA *, void *, StringWords *out) { Emit({13}); return FillVector<2>(out); }
 void __fastcall Format(const DNAResourceKey *key, void *, std::string *out) {
     Emit({0x4fdd30}); Bytes(key, 16);
     Emit({uint32_t(out->size()), uint32_t(out->capacity())});
@@ -670,6 +672,9 @@ void __fastcall Format(const DNAResourceKey *key, void *, std::string *out) {
     for (unsigned i = 0; i < blockCount; ++i) if (blocks[i].pointer == out->data() && !blocks[i].freed) tracked = true;
     if (out->capacity() > 15 && !tracked) Track(out->data(), uint32_t(out->capacity() + 1));
 }
+void __cdecl FormatOurs(const uint32_t *words, GZServiceString *out) {
+    Format(reinterpret_cast<const DNAResourceKey *>(words), nullptr, reinterpret_cast<std::string *>(out));
+}
 DNAResourceKey *__cdecl Resolve(DNAResourceKey *out, uint32_t category, uint32_t selection, const DNAResourceKey *fallback) {
     Emit({0xb5e590, category, selection}); Bytes(fallback, 16); Tick();
     *out = *fallback; out->words[0] ^= selection; return out;
@@ -684,9 +689,9 @@ void __fastcall FormatFloat(DNAResourceKey *key, void *, cRZString *text) {
     Emit({0x4fdcf0}); Bytes(key, 16); StringBytes(*text); Tick();
     text->mString.assign(seed & 1 ? "composite-value-longer-than-sso" : "value");
 }
-void __fastcall DestroyFloat(DNAStringFloat *value, void *) {
-    Emit({0x1d99b0}); StringBytes(value->text); Bytes(&value->value, 4);
-    value->text.Destruct();
+void __cdecl FormatFloatOurs(const uint32_t *words, cIGZString *text) {
+    FormatFloat(const_cast<DNAResourceKey *>(reinterpret_cast<const DNAResourceKey *>(words)), nullptr,
+                static_cast<cRZString *>(text));
 }
 void __fastcall DestroyWeighted(DNAWeightedVector *values, void *) {
     Emit({0x4f5cc0}); VectorBytes(*values);
@@ -735,7 +740,6 @@ void Initialize(difftest::Context &ctx, World &w, uint32_t value, bool apply) {
     appearanceVT[59] = reinterpret_cast<void *>(&PutPaired); appearanceVT[60] = reinterpret_cast<void *>(&PutNumber); appearanceVT[65] = reinterpret_cast<void *>(&PutFloat);
     appearanceVT[61] = reinterpret_cast<void *>(&PutVector<61, DNAWeightedGene>); appearanceVT[62] = reinterpret_cast<void *>(&PutVector<62, cRZString>); appearanceVT[63] = reinterpret_cast<void *>(&PutVector<63, cRZString>);
     singletonVT[27] = reinterpret_cast<void *>(&Policy); policyVT[9] = reinterpret_cast<void *>(&Override);
-    alternatePolicyVT[9] = reinterpret_cast<void *>(&UnexpectedOverride);
     allocatorVT[3] = reinterpret_cast<void *>(&ServiceAllocate); allocatorVT[4] = reinterpret_cast<void *>(&ServiceFree);
     for (unsigned i = 0; i < 40; ++i) {
         w.texts[i] = {textVT, 100 + i, 0, {}};
@@ -829,9 +833,12 @@ DIFF_TEST(SimDNA_CaptureAppearance, 0x4fb740) {
     profile = Profile::Capture;
     auto original = ctx.Original<void(__thiscall *)(void *, void *, uint32_t)>(0x4fb740);
     Redirect format(ctx.image.At(0x4fdd30), reinterpret_cast<void *>(&Format));
-    Redirect resolve(ctx.image.At(0xb5e590), reinterpret_cast<void *>(&Resolve));
-    Redirect destroyFloat(ctx.image.At(0x1d99b0), reinterpret_cast<void *>(&DestroyFloat));
+    shape::CodePatch formatOurs(reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText), reinterpret_cast<const void *>(&FormatOurs));
+    shape::StandIn resolve(0xb5e590, &nTSGenetics::ValidateOrPickSkinKey, &Resolve);
+    // Narrowing (lane 261215z): 0x1d99b0 (~DNAStringFloat) is no longer redirected to a trace stub;
+    // both sides run cRZString::Destruct() for real and heap frees are compared directly.
     Slots stringSlots(ctx.image.At<void *>(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
+    Slots ourStringSlots(vtpair::OurTable(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
     for (uint32_t i = 0; i < 1600; ++i) {
         uint32_t value = i * 7919 + 13;
         Initialize(ctx, w, value, false); Globals globals(ctx); auto initial = w.dna;
@@ -856,10 +863,14 @@ DIFF_TEST(SimDNA_ApplyAppearance, 0x4fc8a0) {
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(0x4fc8a0);
     // 0x4f8eb0 is ours now (hexparse::ParseGuidText): the stand-in covers the image's and ours.
     shape::StandIn parse(0x4f8eb0, &hexparse::ParseGuidText, &Parse);
-    Redirect number(ctx.image.At(0x1b0ff4), reinterpret_cast<void *>(&Number));
+    // 0x1b0ff4 is ours now too (rztext::ParseStrtod).
+    shape::StandIn number(0x1b0ff4, &rztext::ParseStrtod, &Number);
     Redirect formatFloat(ctx.image.At(0x4fdcf0), reinterpret_cast<void *>(&FormatFloat));
-    Redirect destroyFloat(ctx.image.At(0x1d99b0), reinterpret_cast<void *>(&DestroyFloat));
-    Redirect destroyWeighted(ctx.image.At(0x4f5cc0), reinterpret_cast<void *>(&DestroyWeighted));
+    shape::CodePatch formatFloatOurs(reinterpret_cast<void *>(&nTSCASCore::SkinKeyToGZString),
+                                     reinterpret_cast<const void *>(&FormatFloatOurs));
+    shape::StandIn destroyWeighted(0x4f5cc0, &DNAWeightedVector::Clear, &DestroyWeighted);
+    // Narrowing (lane 261215z): 0x1d99b0 (~DNAStringFloat) is no longer redirected to a trace stub;
+    // both sides run cRZString::Destruct() for real and heap frees are compared directly.
     for (uint32_t i = 0; i < 1600; ++i) {
         uint32_t value = i * 7919 + 17;
         Initialize(ctx, w, value, true); Globals globals(ctx); auto initial = w.dna;
@@ -888,9 +899,11 @@ bool mutateStore;
 uint64_t propertyNull, propertyReadSuccess, propertyReadFailure, propertyHasFirst, propertyHasSecond, propertyHasNeither;
 uint64_t geneMissing, genePresent, getterThrows, writerThrows, reallocations, spareCapacity;
 struct AnyValue { const void *vt; cIGZString *value; };
+// The value's vtable word as the game's: a value our code built carries gz::AnyString's (a vtable pair, tests/vt_pairs.cpp).
+uint32_t ValueTable(const AnyValue &any) { return vtpair::ToGame(uint32_t(reinterpret_cast<uintptr_t>(any.vt))); }
 void KeyBytes(const std::string &key) { Emit({uint32_t(key.size()), uint32_t(key.capacity())}); Bytes(key.data(), 16); }
 uint8_t __fastcall PropertyRead(FakeObject *self, void *, const std::string *key, AnyValue *out) {
-    Emit({309, self->id}); KeyBytes(*key); Emit({uint32_t(reinterpret_cast<uintptr_t>(out->vt)), Id(out->value)}); Tick(); ++self->calls;
+    Emit({309, self->id}); KeyBytes(*key); Emit({ValueTable(*out), Id(out->value)}); Tick(); ++self->calls;
     bool found = seed & (1u << propertyReads);
     unsigned index = propertyReads++;
     if (found || (seed & 8)) {
@@ -910,7 +923,7 @@ uint8_t __fastcall PropertyTest(FakeObject *self, void *, const std::string *key
     return found ? 0xff : 0;
 }
 void __fastcall PropertyWrite(FakeObject *self, void *, const std::string *key, AnyValue *value) {
-    Emit({303, self->id}); KeyBytes(*key); Emit({uint32_t(reinterpret_cast<uintptr_t>(value->vt))}); TextValue(value->value); Tick(); ++self->calls;
+    Emit({303, self->id}); KeyBytes(*key); Emit({ValueTable(*value)}); TextValue(value->value); Tick(); ++self->calls;
 }
 void __fastcall TextCopy(FakeText *self, void *, const cIGZString *source) {
     Emit({17, self->id}); TextValue(source); Tick(); ++self->calls;
@@ -961,9 +974,12 @@ void CanonicalBytes(const void *pointer, unsigned size, unsigned elementSize) {
         for (unsigned stringOffset = 0; stringOffset < elementSize; stringOffset += 32) {
             if (stringOffset + 32 > elementSize) break;
             auto *text = reinterpret_cast<const cRZString *>(static_cast<const uint8_t *>(pointer) + offset + stringOffset);
-            if (text->mVTable == GameAddress(cRZString::kVTable) && text->mString.capacity() > 15) {
+            // the table word as the game's (a vtable pair, tests/vt_pairs.h)
+            const uint32_t table = vtpair::ToGame(vtpair::WordAt(bytes + stringOffset));
+            std::memcpy(bytes + stringOffset, &table, 4);
+            if (vtpair::IsTable(text->mVTable, 0xd9b470) && text->mString.capacity() > 15) {
                 uint32_t id = Id(text->mString.data()); std::memcpy(bytes + stringOffset + 4, &id, 4);
-            } else if (text->mVTable == GameAddress(cRZString::kVTable) && text->mString.empty()) {
+            } else if (vtpair::IsTable(text->mVTable, 0xd9b470) && text->mString.empty()) {
                 // Destruction resets the first SSO byte but leaves three bytes of
                 // the freed heap pointer behind. Normalize those address bytes;
                 // compare all other inactive-slot bytes, including the SSO tail.
@@ -998,15 +1014,13 @@ void InputBytes() {
     CanonicalBytes(world->additionalValues, sizeof(world->additionalValues), 32);
     for (auto &value : world->additionalValues) StringBytes(value);
 }
+// The gene's destructor (0x257860) is not redirected: the original runs its own, ours the compiler's inline (tests/
+// rz_string_pair_destruct.cpp compares the two); its frees reach MemorySpy and the destroyed slots' bytes RecordOutput.
 DNAWeightedGene *__fastcall CopyRecord(DNAWeightedGene *out, void *, const DNAWeightedGene *value) {
     Emit({0x4f5a10, Id(out), Id(value)}); StringBytes(value->name); StringBytes(value->value); Bytes(&value->weight, 4); Tick();
     std::memset(&out->name.mString, 0, 24); out->name.Construct(value->name, 0, UINT32_MAX);
     std::memset(&out->value.mString, 0, 24); out->value.Construct(value->value, 0, UINT32_MAX);
     out->weight = value->weight; return out;
-}
-void __fastcall DestroyRecord(DNAWeightedGene *value, void *) {
-    Emit({0x257860, Id(value)}); StringBytes(value->name); StringBytes(value->value); Bytes(&value->weight, 4);
-    value->value.Destruct(); value->name.Destruct();
 }
 void PrepareGenes(difftest::Context &ctx, World &w, uint32_t value, bool writing) {
     Initialize(ctx, w, value, true); writingGenes = writing;
@@ -1029,7 +1043,7 @@ void PrepareGenes(difftest::Context &ctx, World &w, uint32_t value, bool writing
     }
 }
 void ResetGenes(const Guarded &initial, int side) { ResetWorld(initial, side); propertyReads = propertyTests = objectNews = 0; }
-struct VectorOutput { DNAWeightedVector weighted{}; DNAStringVector strings{}; };
+struct VectorOutput { DNAWeightedVector weighted{}; StringWords strings{}; };
 void InitializeOutput(VectorOutput &out, bool weighted, unsigned count, unsigned capacity) {
     if (!capacity) return;
     if (weighted) {
@@ -1072,6 +1086,7 @@ DIFF_TEST(SimDNA_PropertyAccessors, 0x4f9280) {
     auto set = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, const DNAStringPair *)>(0x4fc690);
     auto has = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t)>(0x4fa590);
     Slots stringSlots(ctx.image.At<void *>(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
+    Slots ourStringSlots(vtpair::OurTable(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
     for (unsigned method = 0; method < 3; ++method) for (uint32_t i = 0; i < 700; ++i) {
         uint32_t value = i * 7919 + 13;
         PrepareGenes(ctx, w, value, false); Globals globals(ctx);
@@ -1113,10 +1128,9 @@ DIFF_TEST(SimDNA_VectorGetters, 0x4f9830) {
     World w{};
     profile = Profile::GetVectors;
     auto weighted = ctx.Original<uint8_t(__thiscall *)(void *, DNAWeightedVector *, uint8_t)>(0x4f9830);
-    auto strings = ctx.Original<uint8_t(__thiscall *)(void *, DNAStringVector *)>(0x4f9d30);
-    auto additional = ctx.Original<uint8_t(__thiscall *)(void *, DNAStringVector *)>(0x4f9600);
-    Redirect copy(ctx.image.At(0x4f5a10), reinterpret_cast<void *>(&CopyRecord));
-    Redirect destroy(ctx.image.At(0x257860), reinterpret_cast<void *>(&DestroyRecord));
+    auto strings = ctx.Original<uint8_t(__thiscall *)(void *, StringWords *)>(0x4f9d30);
+    auto additional = ctx.Original<uint8_t(__thiscall *)(void *, StringWords *)>(0x4f9600);
+    shape::StandIn copy(0x4f5a10, &DNAWeightedGene::ConstructCopy, &CopyRecord);
     for (unsigned method = 0; method < 3; ++method) for (uint32_t i = 0; i < 700; ++i) {
         uint32_t value = i * 7919 + 17;
         PrepareGenes(ctx, w, value, false); Globals globals(ctx); auto initial = w.dna;
@@ -1155,8 +1169,8 @@ DIFF_TEST(SimDNA_VectorSetters, 0x4fd090) {
     World w{};
     profile = Profile::SetVectors;
     auto weighted = ctx.Original<uint8_t(__thiscall *)(void *, const DNAWeightedVector *, uint8_t)>(0x4fd090);
-    auto strings = ctx.Original<uint8_t(__thiscall *)(void *, const DNAStringVector *, uint8_t)>(0x4fd390);
-    auto additional = ctx.Original<uint8_t(__thiscall *)(void *, const DNAStringVector *, uint8_t)>(0x4fcea0);
+    auto strings = ctx.Original<uint8_t(__thiscall *)(void *, const StringWords *, uint8_t)>(0x4fd390);
+    auto additional = ctx.Original<uint8_t(__thiscall *)(void *, const StringWords *, uint8_t)>(0x4fcea0);
     for (unsigned method = 0; method < 3; ++method) for (uint32_t i = 0; i < 700; ++i) {
         uint32_t value = i * 7919 + 19;
         PrepareGenes(ctx, w, value, true); Globals globals(ctx);
@@ -1198,8 +1212,7 @@ DIFF_TEST(SimDNA_WeightedInsertReallocate, 0x4f50e0) {
     World w{};
     profile = Profile::Insert;
     auto original = ctx.Original<DNAWeightedGene *(__thiscall *)(DNAWeightedVector *, DNAWeightedGene *, const DNAWeightedGene *)>(0x4f50e0);
-    Redirect copy(ctx.image.At(0x4f5a10), reinterpret_cast<void *>(&CopyRecord));
-    Redirect destroy(ctx.image.At(0x257860), reinterpret_cast<void *>(&DestroyRecord));
+    shape::StandIn copy(0x4f5a10, &DNAWeightedGene::ConstructCopy, &CopyRecord);
     unsigned appends = 0, interiors = 0, aliases = 0, firstUse = 0, failures = 0;
     auto **framework = ctx.image.At<void *>(0x10c9378); void *savedFramework = *framework;
     for (uint32_t i = 0; i < 1000; ++i) {
@@ -1246,9 +1259,12 @@ DIFF_TEST(SimDNA_CaptureAllocationFailures, 0x4fb740) {
     World w{}; profile = Profile::Capture; forceShort = true;
     auto original = ctx.Original<void(__thiscall *)(void *, void *, uint32_t)>(0x4fb740);
     Redirect format(ctx.image.At(0x4fdd30), reinterpret_cast<void *>(&Format));
-    Redirect resolve(ctx.image.At(0xb5e590), reinterpret_cast<void *>(&Resolve));
-    Redirect destroyFloat(ctx.image.At(0x1d99b0), reinterpret_cast<void *>(&DestroyFloat));
+    shape::CodePatch formatOurs(reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText), reinterpret_cast<const void *>(&FormatOurs));
+    shape::StandIn resolve(0xb5e590, &nTSGenetics::ValidateOrPickSkinKey, &Resolve);
+    // Narrowing (lane 261215z): 0x1d99b0 (~DNAStringFloat) is no longer redirected to a trace stub;
+    // both sides run cRZString::Destruct() for real and heap frees are compared directly.
     Slots stringSlots(ctx.image.At<void *>(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
+    Slots ourStringSlots(vtpair::OurTable(cRZString::kVTable), 1, {reinterpret_cast<void *>(&FreshAdd), reinterpret_cast<void *>(&FreshRelease)});
     for (uint32_t i = 0; i < 100; ++i) {
         uint32_t value = (i * 7919 + 13) & ~0x600u;
         if (i & 1) value |= 0x600;

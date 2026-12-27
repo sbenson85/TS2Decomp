@@ -18,7 +18,7 @@
 // up to 256 times, Release until the deleting Release), the text copies held by the test to see the destructor release
 // them (only the first mTextCount of them).
 //
-// Fakes (tests/ts_services_fixture.h): the service object (GetServiceObject's cell 0x10c9378) answers GetSystemService
+// Fakes (tests/ts_services_fixture.h): the service object (RZFramework's cell 0x10c9378) answers GetSystemService
 // (slot 5) with the message server fake, whose MessageSend (slot 3) and MessagePost (slot 4) log the message's contents;
 // the texts are fakes whose ToChar (slot 5) gives a chosen text. Compared after every operation: the result (the low byte
 // where the original returns a byte in al), every byte of the display except the list's head pointer (a heap address: the
@@ -35,6 +35,7 @@
 // original then calls through a null pointer: ORIGINAL-BUG), and entry kinds other than 0-2 (no code makes one).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -202,7 +203,7 @@ uint32_t EntryKind(const void *entry)
 
 void DumpString(Blob &b, const cRZString *s)
 {
-    b.push_back(P(s->mVTable) == P(GameAddress<void>(cRZString::kVTable)));
+    b.push_back(vtpair::IsTable(P(s->mVTable), 0xd9b470));
     b.push_back(uint32_t(s->mString.size()));
     b.push_back(uint32_t(s->mString.capacity()));
     for (char c : s->mString) b.push_back(uint8_t(c));
@@ -517,9 +518,9 @@ DIFF_TEST(RTDEntry_Run, 0x9703fc)
             std::memset(memory, 0xc5, size);
             void *r;
             if (gOurs) {
-                if (ctor == 0) r = ::new (memory) Entry(key);
-                else if (ctor == 1) r = static_cast<Entry *>(::new (memory) ValueEntry(key, value));
-                else r = static_cast<Entry *>(::new (memory) ValueEntry(key, value, &gTexts[first], count));
+                if (ctor == 0) r = ::new (memory) Entry(reinterpret_cast<const void *>(key));
+                else if (ctor == 1) r = static_cast<Entry *>(::new (memory) ValueEntry(reinterpret_cast<const float *>(key), value));
+                else r = static_cast<Entry *>(::new (memory) ValueEntry(reinterpret_cast<const float *>(key), value, &gTexts[first], count));
             } else if (ctor == 0) {
                 r = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x970399)(memory, key);
             } else if (ctor == 1) {

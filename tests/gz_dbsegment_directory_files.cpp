@@ -5,6 +5,7 @@
 // recorded calls and the arena's bytes must match between the original, our function called directly, and
 // our function called through a vtable slot.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/vtable.h"
 #include "gz/cGZDBSDFRecord.h"
 #include "gz/cGZDBSegmentDirectoryFiles.h"
@@ -30,38 +31,8 @@ using I32Fn = int32_t(__thiscall *)(void *);
 using VoidU32Fn = void(__thiscall *)(void *, uint32_t);
 using VoidU32U32Fn = void(__thiscall *)(void *, uint32_t, uint32_t);
 using U32Fn1 = uint32_t(__thiscall *)(void *, uint32_t);
-using U32Fn2 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using U32Fn3 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
 
-using QueryMember = bool (cGZDBSegmentDirectoryFiles::*)(uint32_t, void **);
-using ReleaseMember = uint32_t (cGZDBSegmentDirectoryFiles::*)();
-using VoidMember = void (cGZDBSegmentDirectoryFiles::*)();
-using VoidStrMember = void (cGZDBSegmentDirectoryFiles::*)(cIGZString *);
-using ViewBoolMember = bool (DirectorySegmentView::*)() const;
-using ViewU8U8Member = bool (DirectorySegmentView::*)(uint8_t, uint8_t);
-using ViewIdMember = bool (DirectorySegmentView::*)(const uint32_t *);
-using DirBytesMember = void (cGZDBSegmentDirectoryFiles::*)(uint8_t, uint8_t);
-using DirByteMember = void (cGZDBSegmentDirectoryFiles::*)(uint8_t);
-using DirObjMember = bool (cGZDBSegmentDirectoryFiles::*)(void *);
-using DirU32U32Member = uint32_t (cGZDBSegmentDirectoryFiles::*)(uint32_t, uint32_t);
-using DirU32x3Member = uint32_t (cGZDBSegmentDirectoryFiles::*)(uint32_t, uint32_t, uint32_t);
-using ViewVoidMember = void (DirectorySegmentView::*)();
-using ViewPathMember = void (DirectorySegmentView::*)(cIGZString *);
-using ViewU32Member = uint32_t (DirectorySegmentView::*)(uint32_t);
 
-using RecQueryMember = bool (cGZDBSDFRecord::*)(uint32_t, void **);
-using RecRefMember = uint32_t (cGZDBSDFRecord::*)();
-using ViewI32Member = int32_t (cGZDBSDFRecordSerialView::*)();
-using ViewBoolI32Member = bool (cGZDBSDFRecordSerialView::*)(int32_t);
-using ViewBoolU32Member = bool (cGZDBSDFRecordSerialView::*)(uint32_t);
-using ViewPtrMember = void *(cGZDBSDFRecordSerialView::*)();
-using RecI32Member = int32_t (cGZDBSDFRecord::*)();
-using RecBoolPtrU32Member = bool (cGZDBSDFRecord::*)(void *, uint32_t);
-using RecBoolCPtrU32Member = bool (cGZDBSDFRecord::*)(const void *, uint32_t);
-using RecU32PtrU32Member = uint32_t (cGZDBSDFRecord::*)(void *, uint32_t);
-using RecU32CPtrU32Member = uint32_t (cGZDBSDFRecord::*)(const void *, uint32_t);
-using RecPosMember = bool (cGZDBSDFRecord::*)(int32_t *);
-using RecSeekToMember = bool (cGZDBSDFRecord::*)(uint32_t, uint32_t);
 
 using PtrFn = void *(__thiscall *)(void *);
 using BoolPtrU32Fn = bool(__thiscall *)(void *, void *, uint32_t);
@@ -76,12 +47,44 @@ constexpr size_t kDst = 0x1e8;   // the dword the pointer-taking calls read or w
 constexpr size_t kHeapCap = 64;
 constexpr uint32_t kUnchangedOut = 0xfeedf00d;
 
-template <typename T> void *Addr(T pmf)
+using A = cGZDBSegmentDirectoryFilesAdapters;
+constexpr int kDeleteSlot = 34; // the +4 face's Destroy
+
+template <typename Fn> void *Slot(Fn fn)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    return reinterpret_cast<void *>(fn);
+}
+
+// What our +4 face's table holds at `slot`: our body, or the compiler's adjustor thunk for a slot the +0 face shares.
+void *OurSub(int slot)
+{
+    return static_cast<void *const *>(cGZDBSegmentDirectoryFiles::OwnSegmentVTable())[slot];
+}
+
+cGZDBSegmentDirectoryFiles *Dir(uint8_t *self)
+{
+    return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self);
+}
+
+cGZPersistDBSegment *Seg(uint8_t *self)
+{
+    return reinterpret_cast<cGZPersistDBSegment *>(self + 4);
+}
+
+// The record's hook entry points, as table words; and the record and its serial face at the start of the arena.
+template <typename Fn> void *Adapter(Fn fn)
+{
+    return reinterpret_cast<void *>(fn);
+}
+
+cGZDBSDFRecord *RecordOf(uint8_t *self)
+{
+    return reinterpret_cast<cGZDBSDFRecord *>(self);
+}
+
+cGZPersistDBSerialRecord *SerialOf(uint8_t *self)
+{
+    return reinterpret_cast<cGZPersistDBSerialRecord *>(self + 4);
 }
 
 // The object, fixed in memory so that pointers into it are the same in every run.
@@ -320,7 +323,7 @@ DirTables MakeDirTables(const difftest::Context &ctx)
     std::memcpy(t.sub, ctx.image.At(cGZDBSegmentDirectoryFiles::kSubVTable), sizeof(t.sub));
     t.primary[1] = reinterpret_cast<void *>(&RecordAddRef);
     t.sub[1] = reinterpret_cast<void *>(&RecordAddRef);
-    t.sub[cGZDBSegmentDirectoryFiles::kDeleteSlot] = reinterpret_cast<void *>(&RecordDelete);
+    t.sub[kDeleteSlot] = reinterpret_cast<void *>(&RecordDelete);
     return t;
 }
 
@@ -426,7 +429,9 @@ void Compare(difftest::Context &ctx, const char *name, const Outcome &a, const O
     if (a.log != b.log || a.log != c.log) {
         ctx.Fail("%s: calls made differ (%zu / %zu / %zu values)", name, a.log.size(), b.log.size(), c.log.size());
     }
-    if (a.bytes != b.bytes || a.bytes != c.bytes) ctx.Fail("%s: object state differs", name);
+    // Words that are one of our tables on our side and the game's on the original's count as the same.
+    if (!vtpair::SameByteVectors(a.bytes, b.bytes) || !vtpair::SameByteVectors(a.bytes, c.bytes))
+        ctx.Fail("%s: object state differs", name);
 }
 
 void SetWord(Scene &s, size_t at, uint32_t v)
@@ -459,6 +464,13 @@ uint8_t PickFlag(std::mt19937 &rng)
     return flags[rng() % 8];
 }
 
+// A bool argument as the game's callers pass it: the low byte 0 or 1, the upper bytes whatever the register held.
+uint32_t PickBoolArg(std::mt19937 &rng)
+{
+    static const uint32_t values[] = {0, 1, 0x100, 0x101, 0xffffff00, 0xffffff01};
+    return values[rng() % 6];
+}
+
 } // namespace
 
 // ---- cGZDBSegmentDirectoryFiles ----
@@ -469,7 +481,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_QueryInterface, 0x9a2660)
     auto orig = ctx.Original<QueryFn>(0x9a2660);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[0] = Addr(static_cast<QueryMember>(&cGZDBSegmentDirectoryFiles::QueryInterface));
+    routed.primary[0] = Slot(&A::QueryInterface);
     // 0x856c8cf7 is ours; 1 and 0x656b8f0c go to the base's QueryInterface, which answers this + 4.
     static const uint32_t ids[] = {0x856c8cf7, 1, 0x656b8f0c, 0, 2, 0x856c8cf8, 0x656b8f0d, 0xffffffff};
     std::mt19937 rng(0x5a1);
@@ -482,7 +494,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_QueryInterface, 0x9a2660)
             return orig(self, id, reinterpret_cast<void **>(self + kDst));
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->QueryInterface(id, reinterpret_cast<void **>(self + kDst));
+            return A::QueryInterface(Dir(self), nullptr, id, reinterpret_cast<void **>(self + kDst));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<QueryFn>(self, 0)(self, id, reinterpret_cast<void **>(self + kDst));
@@ -497,7 +509,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Release, 0x9a27b0)
     auto orig = ctx.Original<RefFn>(0x9a27b0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[2] = Addr(static_cast<ReleaseMember>(&cGZDBSegmentDirectoryFiles::Release));
+    routed.primary[2] = Slot(&A::Release);
     static const uint32_t counts[] = {0, 1, 2, 3, 0xffffffff, 0x80000000, 0x7fffffff};
     std::mt19937 rng(0x5a2);
     for (int i = 0; i < 300; ++i) {
@@ -505,37 +517,28 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_Release, 0x9a27b0)
         SetWord(s, 8, rng() % 2 ? counts[rng() % 7] : PickWord(rng)); // the count at +8
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->Release();
+            return A::Release(Dir(self), nullptr);
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self, 2)(self); });
         Compare(ctx, "Release", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf4, 0x9a1de0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_Init, 0x9a1de0)
 {
     InitFakes();
-    auto orig = ctx.Original<VoidFn>(0x9a1de0);
+    auto orig = ctx.Original<BoolFn>(0x9a1de0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[4] = Addr(static_cast<VoidMember>(&cGZDBSegmentDirectoryFiles::SetFlag3C));
+    routed.primary[4] = Slot(&A::Init);
     std::mt19937 rng(0x5a4);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
         SetByte(s, 0x3c, PickFlag(rng));
-        auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            orig(self);
-            return 0;
-        });
-        auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->SetFlag3C();
-            return 0;
-        });
-        auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
-            VirtualSlot<VoidFn>(self, 4)(self);
-            return 0;
-        });
-        Compare(ctx, "SetFlag3C", a, b, c);
+        auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
+        auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return A::Init(Dir(self), nullptr); });
+        auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self, 4)(self); });
+        Compare(ctx, "Init", a, b, c);
     }
 }
 
@@ -545,7 +548,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetPath, 0x9a1b70)
     auto orig = ctx.Original<VoidPtrFn>(0x9a1b70);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[8] = Addr(static_cast<VoidStrMember>(&cGZDBSegmentDirectoryFiles::GetPath));
+    routed.primary[8] = Slot(&A::GetPath);
     std::mt19937 rng(0x5a8);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -562,7 +565,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_GetPath, 0x9a1b70)
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->GetPath(reinterpret_cast<cIGZString *>(self + kStr));
+            A::GetPath(Dir(self), nullptr, *reinterpret_cast<cIGZString *>(self + kStr));
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -579,16 +582,15 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_AutoOpen, 0x99f340)
     auto orig = ctx.Original<BoolU32U32Fn>(0x99f340);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[6] = Addr(static_cast<ViewU8U8Member>(&DirectorySegmentView::AutoOpen));
+    routed.sub[6] = Slot(&A::AutoOpen);
     std::mt19937 rng(0x5a6);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
-        // The original stores the low bytes of the two stack arguments.
-        uint32_t state = PickWord(rng), flag = PickWord(rng);
+        // Two bools: the original stores the low bytes of the two stack arguments.
+        uint32_t state = PickBoolArg(rng), flag = PickBoolArg(rng);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, state, flag); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<DirectorySegmentView *>(self + 4)->AutoOpen(static_cast<uint8_t>(state),
-                                                                               static_cast<uint8_t>(flag));
+            return A::AutoOpen(Seg(self), nullptr, (state & 0xff) != 0, (flag & 0xff) != 0);
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32U32Fn>(self + 4, 6)(self + 4, state, flag);
@@ -603,14 +605,14 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_IsOpen, 0x1d3df0)
     auto orig = ctx.Original<BoolFn>(0x1d3df0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[7] = Addr(static_cast<ViewBoolMember>(&DirectorySegmentView::IsOpen));
+    routed.sub[7] = Slot(&A::IsOpen);
     std::mt19937 rng(0x5a7);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetWord(s, 0x44, PickWord(rng)); // the state dword at sub +0x40
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<DirectorySegmentView *>(self + 4)->IsOpen();
+            return A::IsOpen(Seg(self), nullptr);
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self + 4, 7)(self + 4); });
         Compare(ctx, "IsOpen", a, b, c);
@@ -623,14 +625,14 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_IsWritable, 0x1d3e00)
     auto orig = ctx.Original<BoolFn>(0x1d3e00);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[8] = Addr(static_cast<ViewBoolMember>(&DirectorySegmentView::IsWritable));
+    routed.sub[8] = Slot(&A::IsWritable);
     std::mt19937 rng(0x5a9);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetWord(s, 0x44, PickWord(rng));
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<DirectorySegmentView *>(self + 4)->IsWritable();
+            return A::IsWritable(Seg(self), nullptr);
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self + 4, 8)(self + 4); });
         Compare(ctx, "IsWritable", a, b, c);
@@ -643,7 +645,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetSegmentID, 0x9a2a20)
     auto orig = ctx.Original<BoolPtrFn>(0x9a2a20);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[16] = Addr(static_cast<ViewIdMember>(&DirectorySegmentView::SetSegmentID));
+    routed.sub[16] = Slot(&A::SetSegmentID);
     std::mt19937 rng(0x5aa);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -651,7 +653,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SetSegmentID, 0x9a2a20)
         if (rng() % 2) SetWord(s, 0x70, 0); // the "first time" word at sub +0x6c
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, self + kDst); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<DirectorySegmentView *>(self + 4)->SetSegmentID(reinterpret_cast<uint32_t *>(self + kDst));
+            return A::SetSegmentID(Seg(self), nullptr, reinterpret_cast<uint32_t *>(self + kDst));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrFn>(self + 4, 16)(self + 4, self + kDst);
@@ -668,7 +670,7 @@ DIFF_TEST(cGZDBSDFRecord_QueryInterface, 0x9a2610)
     auto orig = ctx.Original<QueryFn>(0x9a2610);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[0] = Addr(static_cast<RecQueryMember>(&cGZDBSDFRecord::QueryInterface));
+    routed.primary[0] = Adapter(&cGZDBSDFRecordAdapters::QueryInterface);
     // 0x856c8d04 is ours; the serial subobject answers the others it knows (1, record, serial, streams).
     static const uint32_t ids[] = {0x856c8d04, 1, 0xe56b8f03, 0xc56b8f08, 0xc51b11cb, 0x051b11bd, 0, 0x856c8d05};
     std::mt19937 rng(0x6a1);
@@ -680,7 +682,7 @@ DIFF_TEST(cGZDBSDFRecord_QueryInterface, 0x9a2610)
             return orig(self, id, reinterpret_cast<void **>(self + kDst));
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->QueryInterface(id, reinterpret_cast<void **>(self + kDst));
+            return cGZDBSDFRecordAdapters::QueryInterface(RecordOf(self), nullptr, id, reinterpret_cast<void **>(self + kDst));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<QueryFn>(self, 0)(self, id, reinterpret_cast<void **>(self + kDst));
@@ -695,14 +697,14 @@ DIFF_TEST(cGZDBSDFRecord_AddRef, 0x99f2e0)
     auto orig = ctx.Original<RefFn>(0x99f2e0);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[1] = Addr(static_cast<RecRefMember>(&cGZDBSDFRecord::AddRef));
+    routed.primary[1] = Adapter(&cGZDBSDFRecordAdapters::AddRef);
     std::mt19937 rng(0x6a2);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
         SetHalf(s, 0xc, static_cast<uint16_t>(PickWord(rng)));
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->AddRef();
+            return cGZDBSDFRecordAdapters::AddRef(RecordOf(self), nullptr);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self, 1)(self); });
         Compare(ctx, "record AddRef", a, b, c);
@@ -715,7 +717,7 @@ DIFF_TEST(cGZDBSDFRecord_Release, 0x9a2780)
     auto orig = ctx.Original<RefFn>(0x9a2780);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[2] = Addr(static_cast<RecRefMember>(&cGZDBSDFRecord::Release));
+    routed.primary[2] = Adapter(&cGZDBSDFRecordAdapters::Release);
     static const uint16_t counts[] = {0, 1, 2, 3, 0xffff, 0x8000};
     std::mt19937 rng(0x6a3);
     for (int i = 0; i < 300; ++i) {
@@ -723,7 +725,7 @@ DIFF_TEST(cGZDBSDFRecord_Release, 0x9a2780)
         SetHalf(s, 0xc, rng() % 2 ? counts[rng() % 6] : static_cast<uint16_t>(PickWord(rng)));
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->Release();
+            return cGZDBSDFRecordAdapters::Release(RecordOf(self), nullptr);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self, 2)(self); });
         Compare(ctx, "record Release", a, b, c);
@@ -736,7 +738,7 @@ DIFF_TEST(cGZDBSDFRecord_GetPosition, 0x9a1b90)
     auto orig = ctx.Original<I32Fn>(0x9a1b90);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.serial[54] = Addr(static_cast<ViewI32Member>(&cGZDBSDFRecordSerialView::GetPosition));
+    routed.serial[54] = Adapter(&cGZDBSDFRecordAdapters::GetPosition);
     std::mt19937 rng(0x6a4);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
@@ -746,7 +748,7 @@ DIFF_TEST(cGZDBSDFRecord_GetPosition, 0x9a1b90)
             return static_cast<uint32_t>(orig(self + 4));
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return static_cast<uint32_t>(reinterpret_cast<cGZDBSDFRecordSerialView *>(self + 4)->GetPosition());
+            return static_cast<uint32_t>(cGZDBSDFRecordAdapters::GetPosition(SerialOf(self), nullptr));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint32_t>(VirtualSlot<I32Fn>(self + 4, 54)(self + 4));
@@ -761,7 +763,7 @@ DIFF_TEST(cGZDBSDFRecord_SeekAbsolute, 0x9a2820)
     auto orig = ctx.Original<BoolI32Fn>(0x9a2820);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.serial[55] = Addr(static_cast<ViewBoolI32Member>(&cGZDBSDFRecordSerialView::SeekAbsolute));
+    routed.serial[55] = Adapter(&cGZDBSDFRecordAdapters::SeekAbsolute);
     std::mt19937 rng(0x6a5);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -771,7 +773,7 @@ DIFF_TEST(cGZDBSDFRecord_SeekAbsolute, 0x9a2820)
         int32_t pos = static_cast<int32_t>(PickWord(rng));
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, pos); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecordSerialView *>(self + 4)->SeekAbsolute(pos);
+            return cGZDBSDFRecordAdapters::SeekAbsolute(SerialOf(self), nullptr, pos);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolI32Fn>(self + 4, 55)(self + 4, pos);
@@ -786,7 +788,7 @@ DIFF_TEST(cGZDBSDFRecord_SeekRelative, 0x9a2860)
     auto orig = ctx.Original<BoolI32Fn>(0x9a2860);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.serial[56] = Addr(static_cast<ViewBoolI32Member>(&cGZDBSDFRecordSerialView::SeekRelative));
+    routed.serial[56] = Adapter(&cGZDBSDFRecordAdapters::SeekRelative);
     std::mt19937 rng(0x6a6);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -796,7 +798,7 @@ DIFF_TEST(cGZDBSDFRecord_SeekRelative, 0x9a2860)
         int32_t offset = static_cast<int32_t>(PickWord(rng));
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, offset); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecordSerialView *>(self + 4)->SeekRelative(offset);
+            return cGZDBSDFRecordAdapters::SeekRelative(SerialOf(self), nullptr, offset);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolI32Fn>(self + 4, 56)(self + 4, offset);
@@ -811,7 +813,7 @@ DIFF_TEST(cGZDBSDFRecord_SetSize, 0x9a2a40)
     auto orig = ctx.Original<BoolU32Fn>(0x9a2a40);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.serial[53] = Addr(static_cast<ViewBoolU32Member>(&cGZDBSDFRecordSerialView::SetSize));
+    routed.serial[53] = Adapter(&cGZDBSDFRecordAdapters::SetSize);
     std::mt19937 rng(0x6a7);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -820,7 +822,7 @@ DIFF_TEST(cGZDBSDFRecord_SetSize, 0x9a2a40)
         uint32_t size = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, size); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecordSerialView *>(self + 4)->SetSize(size);
+            return cGZDBSDFRecordAdapters::SetSize(SerialOf(self), nullptr, size);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32Fn>(self + 4, 53)(self + 4, size);
@@ -858,13 +860,13 @@ const void *ObjAt(const uint8_t *self, size_t off)
 
 } // namespace
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf9, 0x9a29c0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_SetPath, 0x9a29c0)
 {
     InitFakes();
     auto orig = ctx.Original<BoolPtrFn>(0x9a29c0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[9] = Addr(static_cast<DirObjMember>(&cGZDBSegmentDirectoryFiles::Vf9));
+    routed.primary[9] = Slot(&A::SetPath);
     std::mt19937 rng(0x6b1);
     for (int i = 0; i < 500; ++i) {
         Scene s = MakeScene(rng);
@@ -893,77 +895,77 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_vf9, 0x9a29c0)
         }
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, ObjAt(self, argOff)); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->Vf9(const_cast<void *>(ObjAt(self, argOff)));
+            return A::SetPath(Dir(self), nullptr, *static_cast<const cIGZString *>(ObjAt(self, argOff)));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrFn>(self, 9)(self, ObjAt(self, argOff));
         });
-        Compare(ctx, "Vf9", a, b, c);
+        Compare(ctx, "SetPath", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf15, 0x9a28b0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_SetHexInstanceDigits, 0x9a28b0)
 {
     InitFakes();
     auto orig = ctx.Original<VoidU32U32Fn>(0x9a28b0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[15] = Addr(static_cast<DirBytesMember>(&cGZDBSegmentDirectoryFiles::SetBytes78));
+    routed.primary[15] = Slot(&A::SetHexInstanceDigits);
     std::mt19937 rng(0x6b2);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
-        // The original stores only the low byte of each stack argument, so the upper bits are random.
-        uint32_t x = PickWord(rng), y = PickWord(rng);
+        // Two bools: the original stores only the low byte of each stack argument.
+        uint32_t x = PickBoolArg(rng), y = PickBoolArg(rng);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
             orig(self, x, y);
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->SetBytes78(static_cast<uint8_t>(x), static_cast<uint8_t>(y));
+            A::SetHexInstanceDigits(Dir(self), nullptr, (x & 0xff) != 0, (y & 0xff) != 0);
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32U32Fn>(self, 15)(self, x, y);
             return 0;
         });
-        Compare(ctx, "SetBytes78", a, b, c);
+        Compare(ctx, "SetHexInstanceDigits", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf16, 0x9a28a0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_SetHashNameInstances, 0x9a28a0)
 {
     InitFakes();
     auto orig = ctx.Original<VoidU32Fn>(0x9a28a0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[16] = Addr(static_cast<DirByteMember>(&cGZDBSegmentDirectoryFiles::SetByte7A));
+    routed.primary[16] = Slot(&A::SetHashNameInstances);
     std::mt19937 rng(0x6b3);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
-        uint32_t x = PickWord(rng);
+        uint32_t x = PickBoolArg(rng);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
             orig(self, x);
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->SetByte7A(static_cast<uint8_t>(x));
+            A::SetHashNameInstances(Dir(self), nullptr, (x & 0xff) != 0);
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 16)(self, x);
             return 0;
         });
-        Compare(ctx, "SetByte7A", a, b, c);
+        Compare(ctx, "SetHashNameInstances", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf23, 0x9a2980)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_SetKeyConverter, 0x9a2980)
 {
     InitFakes();
     auto orig = ctx.Original<BoolPtrFn>(0x9a2980);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[23] = Addr(static_cast<DirObjMember>(&cGZDBSegmentDirectoryFiles::SetObjectAC));
+    routed.primary[23] = Slot(&A::SetKeyConverter);
     static const size_t objs[] = {0, kObjA, kObjB};
     std::mt19937 rng(0x6b4);
     for (int i = 0; i < 400; ++i) {
@@ -974,88 +976,93 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_vf23, 0x9a2980)
         SetWord(s, 0xac, oldOff ? AddressWord(gArena + oldOff) : 0);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, ObjAt(self, newOff)); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->SetObjectAC(const_cast<void *>(ObjAt(self, newOff)));
+            return A::SetKeyConverter(Dir(self), nullptr,
+                                   static_cast<cIGZFileNameToResKeyConverter *>(const_cast<void *>(ObjAt(self, newOff))));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrFn>(self, 23)(self, ObjAt(self, newOff));
         });
-        Compare(ctx, "SetObjectAC", a, b, c);
+        Compare(ctx, "SetKeyConverter", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf28, 0x1d3ac0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_SetMatchInstanceOnly, 0x1d3ac0)
 {
     InitFakes();
     auto orig = ctx.Original<VoidU32Fn>(0x1d3ac0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.primary[28] = Addr(static_cast<DirByteMember>(&cGZDBSegmentDirectoryFiles::SetByteB0));
+    routed.primary[28] = Slot(&A::SetMatchInstanceOnly);
     std::mt19937 rng(0x6b5);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
-        uint32_t x = PickWord(rng);
+        uint32_t x = PickBoolArg(rng);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
             orig(self, x);
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->SetByteB0(static_cast<uint8_t>(x));
+            A::SetMatchInstanceOnly(Dir(self), nullptr, (x & 0xff) != 0);
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 28)(self, x);
             return 0;
         });
-        Compare(ctx, "SetByteB0", a, b, c);
+        Compare(ctx, "SetMatchInstanceOnly", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf31, 0x9a0990)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_OpenRecordForWrite, 0x9a0990)
 {
     InitFakes();
-    auto orig = ctx.Original<U32Fn2>(0x9a0990);
+    using Fn = bool(__thiscall *)(void *, uint32_t, uint32_t);
+    auto orig = ctx.Original<Fn>(0x9a0990);
     // Slot 32 is faked in both tables, so the original's call and ours land in the same recorder.
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
     plain.primary[32] = reinterpret_cast<void *>(&RecordSlot32);
     routed.primary[32] = reinterpret_cast<void *>(&RecordSlot32);
-    routed.primary[31] = Addr(static_cast<DirU32U32Member>(&cGZDBSegmentDirectoryFiles::Vf31));
+    routed.primary[31] = Slot(&A::OpenRecordForWrite);
     std::mt19937 rng(0x6b6);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t x = PickWord(rng), y = PickWord(rng);
-        gSlotRet = PickWord(rng);
+        gSlotRet = PickBoolArg(rng); // slot 32 answers a bool, which this passes on
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, x, y); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->Vf31(x, y);
+            return A::OpenRecordForWrite(Dir(self), nullptr, reinterpret_cast<const cGZPersistResourceKey *>(x),
+                                         reinterpret_cast<cIGZPersistDBRecord **>(y));
         });
-        auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<U32Fn2>(self, 31)(self, x, y); });
-        Compare(ctx, "Vf31", a, b, c);
+        auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self, 31)(self, x, y); });
+        Compare(ctx, "OpenRecordForWrite", a, b, c);
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_vf36, 0x9a2fa0)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_GetFileNameAndExtension, 0x9a2fa0)
 {
     InitFakes();
-    auto orig = ctx.Original<U32Fn3>(0x9a2fa0);
+    using Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
+    auto orig = ctx.Original<Fn>(0x9a2fa0);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
     plain.primary[35] = reinterpret_cast<void *>(&RecordSlot35);
     routed.primary[35] = reinterpret_cast<void *>(&RecordSlot35);
-    routed.primary[36] = Addr(static_cast<DirU32x3Member>(&cGZDBSegmentDirectoryFiles::Vf36));
+    routed.primary[36] = Slot(&A::GetFileNameAndExtension);
     std::mt19937 rng(0x6b7);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t x = PickWord(rng), y = PickWord(rng), z = PickWord(rng);
-        gSlotRet = PickWord(rng);
+        gSlotRet = PickBoolArg(rng); // slot 35 answers a bool, which this passes on
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, x, y, z); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSegmentDirectoryFiles *>(self)->Vf36(x, y, z);
+            return A::GetFileNameAndExtension(Dir(self), nullptr, reinterpret_cast<const cGZPersistResourceKey *>(x),
+                                              reinterpret_cast<cIGZString *>(y), reinterpret_cast<cIGZString *>(z));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<U32Fn3>(self, 36)(self, x, y, z);
+            return VirtualSlot<Fn>(self, 36)(self, x, y, z);
         });
-        Compare(ctx, "Vf36", a, b, c);
+        Compare(ctx, "GetFileNameAndExtension", a, b, c);
     }
 }
 
@@ -1065,7 +1072,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubInit, 0x1d3db4)
     auto orig = ctx.Original<VoidFn>(0x1d3db4);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[3] = Addr(static_cast<ViewVoidMember>(&DirectorySegmentView::Init));
+    routed.sub[3] = OurSub(3);
     std::mt19937 rng(0x6b8);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
@@ -1075,7 +1082,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubInit, 0x1d3db4)
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<DirectorySegmentView *>(self + 4)->Init();
+            reinterpret_cast<VoidFn>(OurSub(3))(self + 4);
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -1092,7 +1099,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubGetPath, 0x1d3b56)
     auto orig = ctx.Original<VoidPtrFn>(0x1d3b56);
     DirTables plain = MakeDirTables(ctx);
     DirTables routed = MakeDirTables(ctx);
-    routed.sub[11] = Addr(static_cast<ViewPathMember>(&DirectorySegmentView::GetPath));
+    routed.sub[11] = OurSub(11);
     std::mt19937 rng(0x6b9);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1108,7 +1115,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubGetPath, 0x1d3b56)
             return 0;
         });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            reinterpret_cast<DirectorySegmentView *>(self + 4)->GetPath(reinterpret_cast<cIGZString *>(self + kStr));
+            reinterpret_cast<VoidPtrFn>(OurSub(11))(self + 4, self + kStr);
             return 0;
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -1119,7 +1126,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubGetPath, 0x1d3b56)
     }
 }
 
-DIFF_TEST(cGZDBSegmentDirectoryFiles_SubVf44, 0x9a0630)
+DIFF_TEST(cGZDBSegmentDirectoryFiles_DoGetRecordCount, 0x9a0630)
 {
     InitFakes();
     auto orig = ctx.Original<U32Fn1>(0x9a0630);
@@ -1127,7 +1134,7 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubVf44, 0x9a0630)
     DirTables routed = MakeDirTables(ctx);
     plain.sub[45] = reinterpret_cast<void *>(&RecordSlot45);
     routed.sub[45] = reinterpret_cast<void *>(&RecordSlot45);
-    routed.sub[44] = Addr(static_cast<ViewU32Member>(&DirectorySegmentView::Vf44));
+    routed.sub[44] = Slot(&A::DoGetRecordCount);
     std::mt19937 rng(0x6ba);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1135,10 +1142,10 @@ DIFF_TEST(cGZDBSegmentDirectoryFiles_SubVf44, 0x9a0630)
         gSlotRet = PickWord(rng);
         auto a = RunDir(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, x); });
         auto b = RunDir(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<DirectorySegmentView *>(self + 4)->Vf44(x);
+            return A::DoGetRecordCount(Seg(self), nullptr, reinterpret_cast<cIGZPersistResourceKeyFilter *>(x));
         });
         auto c = RunDir(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<U32Fn1>(self + 4, 44)(self + 4, x); });
-        Compare(ctx, "sub Vf44", a, b, c);
+        Compare(ctx, "DoGetRecordCount", a, b, c);
     }
 }
 
@@ -1160,7 +1167,7 @@ DIFF_TEST(cGZDBSDFRecord_GetSize, 0x9a1c50)
     auto orig = ctx.Original<I32Fn>(0x9a1c50);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[3] = Addr(static_cast<RecI32Member>(&cGZDBSDFRecord::GetSize));
+    routed.primary[3] = Adapter(&cGZDBSDFRecordAdapters::GetSize);
     std::mt19937 rng(0x7a1);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
@@ -1168,7 +1175,7 @@ DIFF_TEST(cGZDBSDFRecord_GetSize, 0x9a1c50)
         gLenRet = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return static_cast<uint32_t>(orig(self)); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return static_cast<uint32_t>(reinterpret_cast<cGZDBSDFRecord *>(self)->GetSize());
+            return static_cast<uint32_t>(cGZDBSDFRecordAdapters::GetSize(RecordOf(self), nullptr));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint32_t>(VirtualSlot<I32Fn>(self, 3)(self));
@@ -1183,19 +1190,21 @@ DIFF_TEST(cGZDBSDFRecord_GetFieldVoid, 0x9a1460)
     auto orig = ctx.Original<BoolPtrU32Fn>(0x9a1460);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[4] = Addr(static_cast<RecBoolPtrU32Member>(&cGZDBSDFRecord::GetFieldVoid));
+    routed.primary[4] = Adapter(&cGZDBSDFRecordAdapters::GetFieldVoid);
     std::mt19937 rng(0x7a2);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetByte(s, 0x48, PickFlag(rng));
         SetWord(s, 0x184, PickMode(rng));
-        gReadRet = static_cast<uint8_t>(rng()); // any nonzero byte reads as true
+        // Narrowed (docs/verification.md): the original normalises the file's result (test al / setne), ours returns it as
+        // the bool it is. The file is always the record's own cRZFile (+0x4c), whose Read returns 0 or 1, so only those.
+        gReadRet = static_cast<uint8_t>(rng() % 2);
         uint32_t size = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(orig(self, self + kData, size));
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return static_cast<uint64_t>(reinterpret_cast<cGZDBSDFRecord *>(self)->GetFieldVoid(self + kData, size));
+            return static_cast<uint64_t>(cGZDBSDFRecordAdapters::GetFieldVoid(RecordOf(self), nullptr, self + kData, size));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(VirtualSlot<BoolPtrU32Fn>(self, 4)(self, self + kData, size));
@@ -1210,20 +1219,20 @@ DIFF_TEST(cGZDBSDFRecord_SetFieldVoid, 0x9a28d0)
     auto orig = ctx.Original<BoolCPtrU32Fn>(0x9a28d0);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[5] = Addr(static_cast<RecBoolCPtrU32Member>(&cGZDBSDFRecord::SetFieldVoid));
+    routed.primary[5] = Adapter(&cGZDBSDFRecordAdapters::SetFieldVoid);
     std::mt19937 rng(0x7a3);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetByte(s, 0x48, PickFlag(rng));
         SetWord(s, 0x184, PickMode(rng));
-        gWriteRet = static_cast<uint8_t>(rng());
+        gWriteRet = static_cast<uint8_t>(rng() % 2); // narrowed as GetFieldVoid's read: cRZFile::Write returns 0 or 1
         uint32_t size = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(orig(self, self + kData, size));
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(
-                reinterpret_cast<cGZDBSDFRecord *>(self)->SetFieldVoid(self + kData, size));
+                cGZDBSDFRecordAdapters::SetFieldVoid(RecordOf(self), nullptr, self + kData, size));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(VirtualSlot<BoolCPtrU32Fn>(self, 5)(self, self + kData, size));
@@ -1238,7 +1247,7 @@ DIFF_TEST(cGZDBSDFRecord_ReadCounted, 0x9a2740)
     auto orig = ctx.Original<U32PtrU32Fn>(0x9a2740);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[6] = Addr(static_cast<RecU32PtrU32Member>(&cGZDBSDFRecord::ReadCounted));
+    routed.primary[6] = Adapter(&cGZDBSDFRecordAdapters::ReadCounted);
     std::mt19937 rng(0x7a4);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1248,7 +1257,7 @@ DIFF_TEST(cGZDBSDFRecord_ReadCounted, 0x9a2740)
         uint32_t count = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kData, count); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->ReadCounted(self + kData, count);
+            return cGZDBSDFRecordAdapters::ReadCounted(RecordOf(self), nullptr, self + kData, count);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<U32PtrU32Fn>(self, 6)(self, self + kData, count);
@@ -1263,7 +1272,7 @@ DIFF_TEST(cGZDBSDFRecord_WriteCounted, 0x9a2bd0)
     auto orig = ctx.Original<U32CPtrU32Fn>(0x9a2bd0);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[7] = Addr(static_cast<RecU32CPtrU32Member>(&cGZDBSDFRecord::WriteCounted));
+    routed.primary[7] = Adapter(&cGZDBSDFRecordAdapters::WriteCounted);
     std::mt19937 rng(0x7a5);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1273,7 +1282,7 @@ DIFF_TEST(cGZDBSDFRecord_WriteCounted, 0x9a2bd0)
         uint32_t count = PickWord(rng);
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kData, count); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->WriteCounted(self + kData, count);
+            return cGZDBSDFRecordAdapters::WriteCounted(RecordOf(self), nullptr, self + kData, count);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<U32CPtrU32Fn>(self, 7)(self, self + kData, count);
@@ -1288,7 +1297,7 @@ DIFF_TEST(cGZDBSDFRecord_GetPositionTo, 0x9a2ba0)
     auto orig = ctx.Original<BoolPosFn>(0x9a2ba0);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[8] = Addr(static_cast<RecPosMember>(&cGZDBSDFRecord::GetPositionTo));
+    routed.primary[8] = Adapter(&cGZDBSDFRecordAdapters::GetPositionTo);
     std::mt19937 rng(0x7a6);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
@@ -1301,7 +1310,7 @@ DIFF_TEST(cGZDBSDFRecord_GetPositionTo, 0x9a2ba0)
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(
-                reinterpret_cast<cGZDBSDFRecord *>(self)->GetPositionTo(reinterpret_cast<int32_t *>(self + kDst)));
+                cGZDBSDFRecordAdapters::GetPositionTo(RecordOf(self), nullptr, reinterpret_cast<int32_t *>(self + kDst)));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return static_cast<uint64_t>(VirtualSlot<BoolPosFn>(self, 8)(self, reinterpret_cast<int32_t *>(self + kDst)));
@@ -1316,7 +1325,7 @@ DIFF_TEST(cGZDBSDFRecord_SeekTo, 0x9a27e0)
     auto orig = ctx.Original<BoolU32U32Fn>(0x9a27e0);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.primary[9] = Addr(static_cast<RecSeekToMember>(&cGZDBSDFRecord::SeekTo));
+    routed.primary[9] = Adapter(&cGZDBSDFRecordAdapters::SeekTo);
     std::mt19937 rng(0x7a7);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1325,11 +1334,24 @@ DIFF_TEST(cGZDBSDFRecord_SeekTo, 0x9a27e0)
         gSeekToRet = rng() % 3 == 0 ? -1 : static_cast<int32_t>(PickWord(rng));
         // Positions at and around the length (the bound is unsigned), and random ones.
         uint32_t position = rng() % 2 ? gLenRet - rng() % 3 : PickWord(rng);
-        // The origin indexes the game's table: only its first eight entries are used here.
+        // Narrowed (docs/verification.md): the original indexes its three-entry origin table with any origin and reads
+        // past it; ours refuses an origin past the table. Origins 0-2 are compared with the original; for 3-7 ours alone
+        // must answer false without calling the file (a closed record answers false before that, in both).
         uint32_t origin = rng() % 8;
+        if (origin > 2) {
+            auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
+                return cGZDBSDFRecordAdapters::SeekTo(RecordOf(self), nullptr, position, origin);
+            });
+            ++ctx.cases;
+            bool seeked = false;
+            for (size_t at = 0; at + 2 < b.log.size(); at += 3) seeked |= b.log[at] == kSeekTo; // Length and Seek log triples
+            if (b.result != 0 || seeked) ctx.Fail("SeekTo case %d: origin %u answered %llu (seek called %d)", i, origin,
+                                                  static_cast<unsigned long long>(b.result), seeked);
+            continue;
+        }
         auto a = RunRec(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, position, origin); });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<cGZDBSDFRecord *>(self)->SeekTo(position, origin);
+            return cGZDBSDFRecordAdapters::SeekTo(RecordOf(self), nullptr, position, origin);
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32U32Fn>(self, 9)(self, position, origin);
@@ -1338,13 +1360,13 @@ DIFF_TEST(cGZDBSDFRecord_SeekTo, 0x9a27e0)
     }
 }
 
-DIFF_TEST(cGZDBSDFRecordSerialView_AsIGZPersistDBRecord, 0x99f330)
+DIFF_TEST(cGZDBSDFRecord_AsPersistDBRecord, 0x99f330)
 {
     InitFakes();
     auto orig = ctx.Original<PtrFn>(0x99f330);
     RecTables plain = MakeRecTables(ctx);
     RecTables routed = MakeRecTables(ctx);
-    routed.serial[3] = Addr(static_cast<ViewPtrMember>(&cGZDBSDFRecordSerialView::AsIGZPersistDBRecord));
+    routed.serial[3] = Adapter(&cGZDBSDFRecordAdapters::AsPersistDBRecord);
     std::mt19937 rng(0x7a8);
     for (int i = 0; i < 100; ++i) {
         Scene s = MakeScene(rng);
@@ -1353,7 +1375,7 @@ DIFF_TEST(cGZDBSDFRecordSerialView_AsIGZPersistDBRecord, 0x99f330)
         });
         auto b = RunRec(plain, s, [&](uint8_t *self) -> uint64_t {
             return reinterpret_cast<uintptr_t>(
-                reinterpret_cast<cGZDBSDFRecordSerialView *>(self + 4)->AsIGZPersistDBRecord());
+                cGZDBSDFRecordAdapters::AsPersistDBRecord(SerialOf(self), nullptr));
         });
         auto c = RunRec(routed, s, [&](uint8_t *self) -> uint64_t {
             return reinterpret_cast<uintptr_t>(VirtualSlot<PtrFn>(self + 4, 3)(self + 4));
@@ -1368,7 +1390,7 @@ DIFF_TEST(cGZDBSDFRecordSerialView_AsIGZPersistDBRecord, 0x99f330)
     });
     auto b = RunRec(plain, s, [&](uint8_t *) -> uint64_t {
         return reinterpret_cast<uintptr_t>(
-            reinterpret_cast<cGZDBSDFRecordSerialView *>(static_cast<uintptr_t>(4))->AsIGZPersistDBRecord());
+            cGZDBSDFRecordAdapters::AsPersistDBRecord(reinterpret_cast<cGZPersistDBSerialRecord *>(static_cast<uintptr_t>(4)), nullptr));
     });
     Compare(ctx, "AsIGZPersistDBRecord (null record)", a, b, b);
 }

@@ -1,6 +1,6 @@
 #include "sg/cRenderGroupManager.h"
 
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 
 #include <cstring>
 #include <new>
@@ -12,7 +12,6 @@ namespace {
 constexpr uint32_t kSceneGraphServiceId = 0xe5074b6b;
 constexpr uint32_t kSceneGraphServiceIid = 0x25074b4d;
 constexpr uint32_t kGetRegistrySlot = 7;
-constexpr uint32_t kFrameworkGetSystemServiceSlot = 5;
 
 // The scene graph service as far as this file uses it.
 class cISceneGraphService : public cIGZUnknown {
@@ -24,13 +23,7 @@ public:
     virtual cIRenderGroupRegistry *Registry() = 0; // 7
 };
 
-class cIFrameworkServices : public cIGZUnknown {
-public:
-    virtual void Slot3() = 0;
-    virtual void Slot4() = 0;
-    virtual bool GetSystemService(uint32_t id, uint32_t iid, void **out) = 0; // 5
-};
-static_assert(kFrameworkGetSystemServiceSlot == 5 && kGetRegistrySlot == 7, "the slots the interfaces above declare");
+static_assert(kGetRegistrySlot == 7, "the slot the interface above declares");
 
 } // namespace
 
@@ -90,7 +83,7 @@ cIRenderGroupRegistry *RenderGroupRegistry()
 {
     if (!gRenderGroupRegistry) {
         ScopedRef service{nullptr};
-        if (auto *const framework = static_cast<cIFrameworkServices *>(GetServiceObject()))
+        if (cIGZFrameWork *const framework = RZFramework())
             framework->GetSystemService(kSceneGraphServiceId, kSceneGraphServiceIid, &service.mObject);
         gRenderGroupRegistry = static_cast<cISceneGraphService *>(service.mObject)->Registry();
         service.ReleaseObject();

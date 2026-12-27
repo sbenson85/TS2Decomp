@@ -4,7 +4,7 @@
 // image as ours.
 //
 // The world: the object is 0x548 random bytes with its vtable a fake (slots 13 and 14 log), mWorld null now and then,
-// mFlag4D any byte, 0..3 light sets (random words, mEnabled's bit 12 drawn) and the current index in and out of range;
+// mKeepStrength any byte, 0..3 light sets (random words, mEnabled's bit 12 drawn) and the current index in and out of range;
 // the extension finder 0xaeb5b0 (ours too: a StandIn on both sides) a fake that logs and answers the extension or null; the extension's slots
 // 3 (set a value) and 15 (get one: drawn answer, drawn value near the strength) log; its virtual base (through the vbptr
 // at +4) and that base's slot 18 handler (slot 23) log; the object's slot 134 and the source's slot 5 answer drawn
@@ -14,6 +14,13 @@
 //
 // Compared: results, out buffers, the fakes' log, the object's bytes and the light sets' bytes; at the x87's 53-bit and
 // 24-bit precision where floats are computed.
+//
+// Narrowings (notes/feedback/261209j.md; the status rows of 0x2d9480, 0x2e29b0 and 0x2ded30): (1) the extension and
+// name fakes log the text's hash, not its pointer, because our source's literal names live at other addresses than the
+// game's: the content is compared instead; (2) the lot slots' int16 arguments are logged as a short holds them
+// (sign-extended), because ours passes shorts where the original passes dwords with junk above the low word; (3) the lot
+// setter's result is not compared, since the callee it forwards to returns void (the original's eax is whatever the
+// fake answered).
 #include "code_patch.h"
 #include "sg_lighting_common.h"
 
@@ -38,7 +45,9 @@ constexpr uint32_t kSlot23Cell = 0x10cc2a8;
 constexpr uint32_t kDefaultName = 0xdaefa0;
 
 alignas(16) uint8_t gObject[kObjectSize];
-alignas(16) cLightSet gSets[3];
+// The sets as raw bytes (the tests fill every word, the name's too): storage, not constructed light sets.
+alignas(16) uint8_t gSetBytes[3][sizeof(cLightSet)];
+cLightSet *const gSets = reinterpret_cast<cLightSet *>(gSetBytes);
 void Put(uint32_t offset, uint32_t value) { std::memcpy(gObject + offset, &value, 4); }
 void PutF(uint32_t offset, float value) { Put(offset, U(value)); }
 
@@ -74,16 +83,16 @@ uint32_t gGetAnswer, gSlot134Answer, gSourceValue;
 float gCurrent;
 void *__cdecl FindExtension(void *object, const char *name, void *after)
 {
-    gLog.push_back(0xaeb5b0), gLog.push_back(P(object)), gLog.push_back(P(name)), gLog.push_back(P(after));
+    gLog.push_back(0xaeb5b0), gLog.push_back(P(object)), gLog.push_back(Hash(name)), gLog.push_back(P(after));
     return gExtensionFound ? &gExtension : nullptr;
 }
 void __fastcall ExtensionSet(FakeExtension *self, void *, const char *name, float value)
 {
-    gLog.push_back(0xe03), gLog.push_back(self == &gExtension), gLog.push_back(P(name)), gLog.push_back(U(value));
+    gLog.push_back(0xe03), gLog.push_back(self == &gExtension), gLog.push_back(Hash(name)), gLog.push_back(U(value));
 }
 uint32_t __fastcall ExtensionGet(FakeExtension *self, void *, const char *name, float *value)
 {
-    gLog.push_back(0xe15), gLog.push_back(self == &gExtension), gLog.push_back(P(name));
+    gLog.push_back(0xe15), gLog.push_back(self == &gExtension), gLog.push_back(Hash(name));
     *value = gCurrent;
     return gGetAnswer;
 }
@@ -127,7 +136,7 @@ uint32_t gPickAnswer;
 void __fastcall PickByTime(void *self, void *) { gLog.push_back(0x2e4480), gLog.push_back(self == gObject); }
 uint32_t __fastcall PickByName(void *self, void *, const char *name)
 {
-    gLog.push_back(0x2e10a0), gLog.push_back(self == gObject), gLog.push_back(P(name));
+    gLog.push_back(0x2e10a0), gLog.push_back(self == gObject), gLog.push_back(Hash(name));
     return gPickAnswer;
 }
 void __fastcall AfterPick(void *self, void *) { gLog.push_back(0x2d0730), gLog.push_back(self == gObject); }
@@ -144,15 +153,19 @@ void *__fastcall Slot23Get10(Fake *self, void *)
     gLog.push_back(0x2310), gLog.push_back(self == &gSlot23);
     return &gLotB;
 }
+// The real slots 55 / 56 take int16 arguments (the callers push full dwords, the callee reads the low words), so the
+// fakes read and log what a short holds, sign-extended: ours passes shorts, the original dwords with junk above them.
 uint32_t __fastcall LotGet(Fake *self, void *, uint32_t id)
 {
-    gLog.push_back(0x55), gLog.push_back(P(self)), gLog.push_back(id);
-    return Mix(self->salt, id);
+    const uint32_t id16 = uint32_t(int32_t(int16_t(id)));
+    gLog.push_back(0x55), gLog.push_back(P(self)), gLog.push_back(id16);
+    return Mix(self->salt, id16);
 }
 uint32_t __fastcall LotSet(Fake *self, void *, uint32_t id, uint32_t value)
 {
-    gLog.push_back(0x56), gLog.push_back(P(self)), gLog.push_back(id), gLog.push_back(value);
-    return Mix(Mix(self->salt, id), value);
+    const uint32_t id16 = uint32_t(int32_t(int16_t(id))), value16 = uint32_t(int32_t(int16_t(value)));
+    gLog.push_back(0x56), gLog.push_back(P(self)), gLog.push_back(id16), gLog.push_back(value16);
+    return Mix(Mix(self->salt, id16), value16);
 }
 void *gSlot23VT[11];
 void *gLotVT[57];
@@ -191,8 +204,8 @@ void Build(uint32_t seed)
 {
     std::mt19937 gen(seed);
     for (auto &b : gObject) b = uint8_t(gen());
-    for (auto &s : gSets) {
-        auto *w = reinterpret_cast<uint32_t *>(&s);
+    for (auto &bytes : gSetBytes) {
+        auto *w = reinterpret_cast<uint32_t *>(bytes);
         for (size_t i = 0; i < sizeof(cLightSet) / 4; ++i) w[i] = gen();
     }
     Put(0, P(gManagerVT));
@@ -224,7 +237,7 @@ Blob End(const uint32_t *values, unsigned count)
         o.push_back(w);
     }
     const auto *s = reinterpret_cast<const uint32_t *>(gSets);
-    for (size_t i = 0; i < sizeof(gSets) / 4; ++i) o.push_back(s[i]);
+    for (size_t i = 0; i < sizeof(gSetBytes) / 4; ++i) o.push_back(s[i]);
     return o;
 }
 
@@ -252,7 +265,7 @@ DIFF_TEST(sg_lighting_life_current, 0x2d37c0)
 }
 
 // 0x2d39f0 slot 12, 0x2d2610 slot 14, 0x2d2720 slot 15: an extension or none, mWorld null or not, the strength kept
-// or 1, the current value equal, within 0.001 and outside it (and NaN), mField500 raised or kept (NaNs on both sides).
+// or 1, the current value equal, within 0.001 and outside it (and NaN), mFadeDuration raised or kept (NaNs on both sides).
 DIFF_TEST(sg_lighting_life_strength, 0x2d2610)
 {
     FillFakes();
@@ -292,9 +305,9 @@ DIFF_TEST(sg_lighting_life_strength, 0x2d2610)
                 else if (which == 1) slot14(gObject, &gTarget, a2, strength, a4);
                 else slot15(gObject, &gTarget, &gSource, strength, a4);
             } else {
-                if (which == 0) Ours()->ResetObjectLighting(&gTarget);
-                else if (which == 1) Ours()->SetObjectStrength(&gTarget, a2, strength, a4);
-                else Ours()->UpdateObjectStrength(&gTarget, &gSource, strength, a4);
+                if (which == 0) Ours()->cLightingManager::ResetObjectLighting(&gTarget);
+                else if (which == 1) Ours()->cLightingManager::SetObjectStrength(&gTarget, a2, strength, a4);
+                else Ours()->cLightingManager::UpdateObjectStrength(&gTarget, &gSource, strength, a4);
             }
             outcome[side] = End(nullptr, 0);
         }
@@ -331,7 +344,7 @@ DIFF_TEST(sg_lighting_life_image, 0x2df290)
             ctx.Mark(side ? "ours" : "original");
             uint32_t result;
             if (side == 0) result = original(gObject, xy, out) & 0xff;
-            else result = Ours()->AmbientImageAt(xy, out);
+            else result = Ours()->cLightingManager::AmbientImageAt(xy, out);
             const uint32_t values[5] = {result, U(out[0]), U(out[1]), U(out[2]), U(out[3])};
             outcome[side] = End(values, 5);
         }
@@ -373,7 +386,7 @@ DIFF_TEST(sg_lighting_life_select, 0x2e1020)
             gPickAnswer = answer;
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) original(gObject, name);
-            else Ours()->SelectLightSet(name);
+            else Ours()->cLightingManager::SelectLightSet(name);
             outcome[side] = End(nullptr, 0);
         }
         svcfx::Same(ctx, outcome[0], outcome[1], "select", seed);
@@ -399,8 +412,9 @@ DIFF_TEST(sg_lighting_life_lot, 0x2d9480)
             ctx.Mark(side ? "ours" : "original");
             uint32_t result;
             if (side == 0) result = setting ? set(gObject, id, value) : get(gObject, id);
-            else result = setting ? Ours()->SetLotValue(id, value) : Ours()->LotValue(id);
-            outcome[side] = End(&result, 1);
+            else result = setting ? Ours()->cLightingManager::SetLotValue(id, value) : Ours()->cLightingManager::LotValue(id);
+            // The set's result is the void slot 56's eax in the original, which ours does not return: not compared.
+            outcome[side] = setting ? End(nullptr, 0) : End(&result, 1);
         }
         svcfx::Same(ctx, outcome[0], outcome[1], setting ? "lot set" : "lot get", seed);
     }

@@ -1,10 +1,11 @@
-// cTSNHoodOccupantManager: core, grid and persistence (lane DI, lane 3 of DD's split), removal, queries and roads (lane FY),
-// in the standalone shape (lane FY). Layout and facts: DD.
+// cTSNHoodOccupantManager: core, grid, persistence, removal and queries. The road tracing and fitting is in
+// cTSNHoodOccupantManagerRoads.cpp.
 #include "rz/RZMessageServer.h"
+#include "ts/cTSNHoodOccupant.h"
 #include "ts/cTSNHoodOccupantManager.h"
+#include "ts/cTSNHoodRoadOccupant.h"
 
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZMessage2Standard.h"
@@ -21,6 +22,7 @@
 #include "ifaces/cITSNeighborhood.h"
 #include "ifaces/cITSPersistSystem.h"
 #include "misc/UtilitiesC.h"
+#include "rz/CountedRefVector.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/RZMemory.h"
 #include "rz/ServiceGetters.h"
@@ -34,53 +36,40 @@
 namespace {
 constexpr uint32_t kSegmentIid = 0x656b8f0c;
 constexpr uint32_t kMessageDataIid = 0x65297976;      // the message's data interface, asked by DoMessage
-constexpr uint32_t kGridScaleConstant = 0xda03e4;     // float: the grid cell size is the terrain cell size times this
-constexpr uint32_t kMaxPointerCount = 0x3fffffff;     // vector<pointer>::max_size
+constexpr float kTerrainCellsPerGridCell = 4.0f;
 constexpr uint16_t kFloraSubVersion = 8, kRoadSubVersion = 3, kModelRoadSubVersion = 3, kPropSubVersion = 8;
 constexpr uint32_t kMessageOccupantRemoved = 0x2c7812db; // sent (not posted) by RemoveOccupant, the occupant as its object
 constexpr uint32_t kRoadTypeMask = 2;                     // FindOccupantsInRect's type mask for roads
 constexpr uint32_t kMinGroupTiles = 0x14;                 // a traced road group shorter than this is dropped
 
 using MessageServerGetter = void *(__cdecl *)();
-using ReserveCounted = void(__thiscall *)(RefPtrVector *, const uint32_t *);
 using ConstructOccupant = void *(__thiscall *)(void *);
-using GrowService = void(__thiscall *)(RefPtrVector *, void **, void **);
-using DestroyService = void(__thiscall *)(RefPtrVector *);
-using SnapAtVertex = void(__thiscall *)(cTSNHoodOccupantManager *, uint32_t, uint32_t, void *);
-using TraceRoadGroup = void(__thiscall *)(cTSNHoodOccupantManager *, void *road, cTSNHoodRoadTileVector *group);
-using SnapRoad = void(__thiscall *)(cTSNHoodOccupantManager *, void *road);
 
 // An object held by a local of the original: released when the scope ends, also when a call throws.
 struct Held {
     void *object = nullptr;
     Held() = default;
+    explicit Held(void *counted) : object(counted) {} // takes over a count the caller holds
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
+    void Acquire(void *counted)
+    {
+        object = counted;
+        if (object) As<cIGZUnknown>(object)->AddRef();
+    }
     ~Held() noexcept(false)
     {
         if (object) As<cIGZUnknown>(object)->Release();
     }
 };
 
-void AddRefIfAny(void *object)
-{
-    if (object) As<cIGZUnknown>(object)->AddRef();
-}
-
-// A message made the way the game does (0x1c03b7 allocates 0x2c bytes, 0x1c033d builds a cRZMessage2Standard) and counted once.
+// A new cRZMessage2Standard (RZMemory), counted once.
 // When the allocation fails the pointer stays null and the caller's first virtual call dereferences it, as in the original.
 struct Message {
     void *object = nullptr;
     Message()
     {
-        auto *raw = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-        if (raw) {
-            *reinterpret_cast<const void **>(raw) = GameAddress<void>(cRZMessage2Standard::kVTable);
-            *reinterpret_cast<uint32_t *>(raw + 4) = 0;
-            raw[8] = 0;
-            for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(raw + offset) = 0;
-        }
-        object = raw;
+        object = new cRZMessage2Standard; // null when the allocation failed
         if (object) As<ifaces::cIGZMessage2Standard>(object)->AddRef();
     }
     Message(const Message &) = delete;
@@ -99,49 +88,42 @@ ifaces::cIGZMessageServer *MessageServer()
 
 ifaces::cITSNeighborhood *Neighborhood()
 {
-    return As<ifaces::cITSNeighborhood>(As<ifaces::cITSGlobals>(GetCachedSingleton())->GetNeighborhood());
+    return As<ifaces::cITSNeighborhood>(TSGlobals()->GetNeighborhood());
 }
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 // The inlined push_back of a list of counted pointers: counted once for the local that holds it, stored (counted again)
 // when there is room, else the reallocating insert; the local lets go at the end.
-template <class Grow> void PushBackWith(RefPtrVector &list, void *object, Grow grow)
+void PushBackCounted(RefPtrVector &list, void *object)
 {
-    AddRefIfAny(object);
+    if (object) As<cIGZUnknown>(object)->AddRef();
     if (list.mLast != list.mEnd) {
         *list.mLast = object;
-        AddRefIfAny(object);
+        if (object) As<cIGZUnknown>(object)->AddRef();
         ++list.mLast;
     } else {
-        grow(list, &object);
+        list.EmplaceReallocate(list.mLast, &object);
     }
     if (object) As<cIGZUnknown>(object)->Release();
 }
 
-// The four lists grow over operator new (RefPtrVector::EmplaceReallocate); the grid cells and the vectors handed to the Get
-// functions are vectors over the game's allocator service, so they grow, and are emptied and freed, by the original's code.
-void PushBackCounted(RefPtrVector &list, void *object)
+// The four lists above grow over operator new; the grid cells and the vectors handed to the Get functions are vectors over
+// the game's allocator service. The object is counted once more, for a local, while it is stored.
+void PushBackToCell(ServiceRefVector &cell, void *object)
 {
-    PushBackWith(list, object, [](RefPtrVector &l, void **value) { l.EmplaceReallocate(l.mLast, value); });
+    if (object) As<cIGZUnknown>(object)->AddRef();
+    const Held held(object);
+    cell.PushBack(object);
 }
-void PushBackToCell(RefPtrVector &cell, void *object)
-{
-    PushBackWith(cell, object, [](RefPtrVector &c, void **value) { OriginalFunction<GrowService, 0x4a7490>()(&c, c.mLast, value); });
-}
-void DestroyCell(RefPtrVector &cell) { OriginalFunction<DestroyService, 0x22589e>()(&cell); }
 
-// vector::reserve(count) as the original inlines its guard: only when the capacity is smaller; 0x158da0 does the work.
+// vector::reserve(count) over operator new (0x158da0 is library code: std::vector<counted pointer>::_Reallocate).
 void ReserveFor(RefPtrVector &list, uint32_t count)
 {
-    const uint32_t capacity = static_cast<uint32_t>(list.mEnd - list.mFirst);
-    if (count > capacity) {
-        if (count > kMaxPointerCount) throw std::length_error("vector too long");
-        OriginalFunction<ReserveCounted, 0x158da0>()(&list, &count);
-    }
+    ReserveCountedHeap(&list, count);
 }
 
 // The occupant's grid footprint: its tile bounds (x0, y0, x1, y1) turned into a cell rectangle.
@@ -152,26 +134,22 @@ void FootprintOf(cTSNHoodOccupantManager *manager, void *occupant, int32_t rect[
     manager->BoundsToCellRect(bounds, rect);
 }
 
-RefPtrVector &CellAt(cTSNHoodOccupantManager *manager, int32_t x, int32_t y)
+ServiceRefVector &CellAt(cTSNHoodOccupantManager *manager, int32_t x, int32_t y)
 {
     return manager->mGrid.data()[manager->mGridCellsX * static_cast<uint32_t>(y) + static_cast<uint32_t>(x)];
 }
 
-// A local vector of counted pointers over the allocator service (grown by 0x4a7490 and destroyed by 0x22589e, also when a
-// call throws).
+// A local vector of counted pointers over the allocator service.
 struct LocalCell {
-    RefPtrVector list{};
+    ServiceRefVector list{};
     LocalCell() = default;
     LocalCell(const LocalCell &) = delete;
     LocalCell &operator=(const LocalCell &) = delete;
-    ~LocalCell() { DestroyCell(list); }
+    ~LocalCell() { list.ReleaseAndFree(); }
 };
 
-// The unnamed road face slots (cITSNHoodRoadOccupant): 19 a flag, 23 sets the snap mark, 25 a byte (0 = snap the road;
-// below 4 = the road joins road groups).
-bool RoadSlot19(void *road) { return VirtualCall<uint32_t(__thiscall *)(void *), 19>(road) & 0xff; }
-void SetRoadMark(void *road, bool mark) { VirtualCall<void(__thiscall *)(void *, uint32_t), 23>(road, mark ? 1u : 0u); }
-uint8_t RoadSlot25(void *road) { return static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *), 25>(road)); }
+// An entry of mRoads, or what a QueryInterface for the road interface answered.
+cITSNHoodRoadOccupant *Road(void *road) { return static_cast<cITSNHoodRoadOccupant *>(road); }
 
 // The list holds `object` (compared as a pointer): the first entry equal to it goes, the later ones move up (each move
 // counted, the overwritten one let go) and the last entry is let go.
@@ -185,7 +163,7 @@ void EraseFirst(RefPtrVector &list, void *object)
         void *moved = *next;
         void *old = *(next - 1);
         if (moved != old) {
-            AddRefIfAny(moved);
+            if (moved) As<cIGZUnknown>(moved)->AddRef();
             *(next - 1) = moved;
             if (old) As<cIGZUnknown>(old)->Release();
         }
@@ -219,19 +197,10 @@ void ReleaseAll(RefPtrVector &list)
 }
 
 // The four Get functions: `out` is emptied (letting go of what it held) and receives a counted copy of the list.
-void CopyCounted(RefPtrVector *out, const RefPtrVector &list)
+void CopyCounted(ServiceRefVector *out, const RefPtrVector &list)
 {
     out->Clear();
-    void **end = list.mLast;
-    for (void **at = list.mFirst; at != end; ++at) {
-        if (out->mLast != out->mEnd) {
-            *out->mLast = *at;
-            AddRefIfAny(*at);
-            ++out->mLast;
-        } else {
-            OriginalFunction<GrowService, 0x38c9a0>()(out, out->mLast, at);
-        }
-    }
+    for (size_t i = 0; i < list.Size(); ++i) out->PushBack(list.mFirst[i]);
 }
 } // namespace
 
@@ -260,17 +229,16 @@ cTSNHoodOccupantManager::~cTSNHoodOccupantManager()
 {
     if (mInitialized) {
         mInitialized = 0;
-        reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-            ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+        mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
         mFlora.Clear();
         mRoads.Clear();
         mModelRoads.Clear();
         mProps.Clear();
     }
     mRoadGroups.~vector(); // 0x4a8250: every group's tiles freed, then the group storage
-    mMessageIds.~set();
+    mMessageIds.~MessageIdSet();
     mPendingVertices.~unordered_set();
-    for (RefPtrVector &cell : mGrid) DestroyCell(cell);
+    for (ServiceRefVector &cell : mGrid) cell.ReleaseAndFree();
     mGrid.~vector();
     mProps.Destroy();
     mModelRoads.Destroy();
@@ -315,12 +283,12 @@ uint32_t cTSNHoodOccupantManager::Release()
 void cTSNHoodOccupantManager::InitGrid()
 {
     ifaces::cITSNeighborhood *neighborhood = Neighborhood();
-    mGridCellSize = neighborhood->GetTerrainCellSize() * *GameAddress<float>(kGridScaleConstant);
+    mGridCellSize = neighborhood->GetTerrainCellSize() * kTerrainCellsPerGridCell;
     mTerrainWidth = neighborhood->GetTerrainWidth();
     mTerrainHeight = neighborhood->GetTerrainHeight();
     mGridCellsX = mTerrainWidth >> 2;
     mGridCellsY = mTerrainHeight >> 2;
-    for (RefPtrVector &cell : mGrid) DestroyCell(cell);
+    for (ServiceRefVector &cell : mGrid) cell.ReleaseAndFree();
     mGrid.clear();
     mGrid.resize(mGridCellsY * mGridCellsX);
 }
@@ -364,7 +332,7 @@ void cTSNHoodOccupantManager::InsertIntoGrid(void *occupant)
     FootprintOf(this, occupant, rect);
     for (int32_t y = rect[1]; y <= rect[3]; ++y) {
         for (int32_t x = rect[0]; x <= rect[2]; ++x) {
-            RefPtrVector &cell = CellAt(this, x, y);
+            ServiceRefVector &cell = CellAt(this, x, y);
             bool present = false;
             for (void **at = cell.mFirst; at != cell.mLast; ++at) {
                 if (*at == occupant) {
@@ -385,7 +353,7 @@ void cTSNHoodOccupantManager::RemoveFromGrid(void *occupant)
     FootprintOf(this, occupant, rect);
     for (int32_t y = rect[1]; y <= rect[3]; ++y) {
         for (int32_t x = rect[0]; x <= rect[2]; ++x) {
-            RefPtrVector &cell = CellAt(this, x, y);
+            ServiceRefVector &cell = CellAt(this, x, y);
             void **end = cell.mLast;
             void **at = cell.mFirst;
             while (at != end && *at != occupant) ++at;
@@ -394,7 +362,7 @@ void cTSNHoodOccupantManager::RemoveFromGrid(void *occupant)
                 void *moved = *next;
                 void *old = *(next - 1);
                 if (moved != old) {
-                    AddRefIfAny(moved);
+                    if (moved) As<cIGZUnknown>(moved)->AddRef();
                     *(next - 1) = moved;
                     if (old) As<cIGZUnknown>(old)->Release();
                 }
@@ -433,8 +401,7 @@ bool cTSNHoodOccupantManager::Initialize()
     mInitialized = 1;
     mDeferVertexUpdates = 0;
     InitGrid();
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
     return true;
 }
 
@@ -443,8 +410,7 @@ bool cTSNHoodOccupantManager::Shutdown()
 {
     if (mInitialized) {
         mInitialized = 0;
-        reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-            ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+        mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
         mFlora.Clear();
         mRoads.Clear();
         mModelRoads.Clear();
@@ -474,15 +440,20 @@ bool cTSNHoodOccupantManager::AddOccupant(void *occupant)
 {
     if (!occupant) return false;
     AddOccupantInternal(occupant);
+    PostOccupantMessage(kMessageOccupantAdded, occupant);
+    return true;
+}
+
+void cTSNHoodOccupantManager::PostOccupantMessage(uint32_t type, void *occupant)
+{
     ifaces::cIGZMessageServer *server = MessageServer();
     Message message;
-    message->SetType(kMessageOccupantAdded);
+    message->SetType(type);
     message->SetObject(occupant);
     message->SetData1(0);
     message->SetData2(0);
     message->SetData3(0);
     server->MessagePost(message.object, 0);
-    return true;
 }
 
 // 0x4aa070
@@ -498,37 +469,33 @@ uint32_t cTSNHoodOccupantManager::GetOccupantLayerMask(void *occupant)
     return As<ifaces::cITSNHoodRoadOccupant>(occupant)->GetRoadType() ? 3 : 0;
 }
 
-// The four Create functions: the occupant is made by the original class constructor on fresh memory and the face the lists
-// and the stream use is handed out (null when the allocation failed).
+// The four Create functions construct our standalone-shape occupant classes directly (0x558890 / 0x558910 / 0x558990 /
+// 0x558a10). Each returns the +0x28/+0x98 face (null on OOM).
 void *cTSNHoodOccupantManager::CreateFloraOccupant() // 0x4a8ef0
 {
-    void *raw = ::operator new(0x34);
-    auto *occupant = raw ? static_cast<uint8_t *>(OriginalFunction<ConstructOccupant, 0x558890>()(raw)) : nullptr;
-    return occupant ? occupant + 0x28 : nullptr;
+    auto *occupant = new (std::nothrow) cTSNHoodFloraOccupant();
+    return occupant ? static_cast<cITSNHoodFloraOccupant *>(occupant) : nullptr;
 }
 void *cTSNHoodOccupantManager::CreatePropOccupant() // 0x4a8f50
 {
-    void *raw = ::operator new(0x34);
-    auto *occupant = raw ? static_cast<uint8_t *>(OriginalFunction<ConstructOccupant, 0x558910>()(raw)) : nullptr;
-    return occupant ? occupant + 0x28 : nullptr;
+    auto *occupant = new (std::nothrow) cTSNHoodPropOccupant();
+    return occupant ? static_cast<cITSNHoodPropOccupant *>(occupant) : nullptr;
 }
 void *cTSNHoodOccupantManager::CreateRoadOccupant() // 0x4a8fb0
 {
-    void *raw = ::operator new(0x98);
-    auto *occupant = raw ? static_cast<uint8_t *>(OriginalFunction<ConstructOccupant, 0x558990>()(raw)) : nullptr;
-    return occupant ? occupant + 0x28 : nullptr;
+    auto *occupant = new (std::nothrow) cTSNHoodRoadOccupant();
+    return occupant ? static_cast<cITSNHoodRoadOccupant *>(occupant) : nullptr;
 }
 void *cTSNHoodOccupantManager::CreateModelRoadOccupant() // 0x4a9010
 {
-    void *raw = ::operator new(0xc4);
-    auto *occupant = raw ? static_cast<uint8_t *>(OriginalFunction<ConstructOccupant, 0x558a10>()(raw)) : nullptr;
-    return occupant ? occupant + 0x98 : nullptr;
+    auto *occupant = new (std::nothrow) cTSNHoodRoadOccupantWithModel();
+    return occupant ? static_cast<cITSNHoodRoadOccupantWithModel *>(occupant) : nullptr;
 }
 
-void cTSNHoodOccupantManager::GetFloraOccupants(RefPtrVector *out) { CopyCounted(out, mFlora); }         // 0x4a92c0
-void cTSNHoodOccupantManager::GetRoadOccupants(RefPtrVector *out) { CopyCounted(out, mRoads); }          // 0x4a96f0
-void cTSNHoodOccupantManager::GetModelRoadOccupants(RefPtrVector *out) { CopyCounted(out, mModelRoads); } // 0x4a97a0
-void cTSNHoodOccupantManager::GetPropOccupants(RefPtrVector *out) { CopyCounted(out, mProps); }          // 0x4a9630
+void cTSNHoodOccupantManager::GetFloraOccupants(ServiceRefVector *out) { CopyCounted(out, mFlora); }         // 0x4a92c0
+void cTSNHoodOccupantManager::GetRoadOccupants(ServiceRefVector *out) { CopyCounted(out, mRoads); }          // 0x4a96f0
+void cTSNHoodOccupantManager::GetModelRoadOccupants(ServiceRefVector *out) { CopyCounted(out, mModelRoads); } // 0x4a97a0
+void cTSNHoodOccupantManager::GetPropOccupants(ServiceRefVector *out) { CopyCounted(out, mProps); }          // 0x4a9630
 
 // 0x4aa830: the occupant (held counted for the call) leaves the grid and the list of the first kind it answers to (road
 // with model, road, flora, prop), then an "occupant removed" message carrying it is sent at once.
@@ -585,7 +552,7 @@ void cTSNHoodOccupantManager::FindLinkedOccupants(void *road)
 }
 
 // 0x4a9450
-bool cTSNHoodOccupantManager::FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, RefPtrVector *out)
+bool cTSNHoodOccupantManager::FindOccupantsInRect(const int32_t *rect, uint8_t typeMask, ServiceRefVector *out)
 {
     if (out) ReleaseAll(*out);
     bool found = false;
@@ -593,11 +560,11 @@ bool cTSNHoodOccupantManager::FindOccupantsInRect(const int32_t *rect, uint8_t t
     BoundsToCellRect(rect, cells);
     for (int32_t y = cells[1]; y <= cells[3]; ++y) {
         for (int32_t x = cells[0]; x <= cells[2]; ++x) {
-            RefPtrVector &cell = CellAt(this, x, y);
+            ServiceRefVector &cell = CellAt(this, x, y);
             const uint32_t count = static_cast<uint32_t>(cell.mLast - cell.mFirst);
             for (uint32_t i = 0; i < count; ++i) {
                 void *occupant = cell.mFirst[i];
-                const uint8_t type = static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *), 3>(occupant));
+                const uint8_t type = As<cITSNHoodOccupant>(occupant)->GetOccupantType();
                 if (!(typeMask & type)) continue;
                 int32_t bounds[4];
                 As<ifaces::cITSNHoodOccupant>(occupant)->GetTileBounds(bounds);
@@ -623,12 +590,16 @@ void cTSNHoodOccupantManager::SnapAllRoads()
 {
     PostDeferral(kMessageBeginDefer);
     void **end = mRoads.mLast;
-    for (void **at = mRoads.mFirst; at != end; ++at) SetRoadMark(*at, RoadSlot19(*at));
+    for (void **at = mRoads.mFirst; at != end; ++at) {
+        cITSNHoodRoadOccupant *road = Road(*at);
+        if (road->IsIntersection()) road->SetGroupMark(true);
+        else road->SetGroupMark(false);
+    }
     end = mRoads.mLast;
     for (void **at = mRoads.mFirst; at != end; ++at)
-        if (!RoadSlot25(*at)) OriginalFunction<SnapRoad, 0x4aaf80>()(this, *at);
+        if (!Road(*at)->GetGroupMark()) SnapRoad(Road(*at));
     end = mRoads.mLast;
-    for (void **at = mRoads.mFirst; at != end; ++at) SetRoadMark(*at, false);
+    for (void **at = mRoads.mFirst; at != end; ++at) Road(*at)->SetGroupMark(false);
     PostDeferral(kMessageEndDefer);
 }
 
@@ -641,21 +612,17 @@ void cTSNHoodOccupantManager::SnapRoadsInRect(const int32_t *rect)
         void **end = found.list.mLast;
         for (void **at = found.list.mFirst; at != end; ++at) {
             Held road;
-            if (As<ifaces::cITSNHoodOccupant>(*at)->QueryInterface(kRoadIid, &road.object)) SetRoadMark(road.object, true);
+            if (As<ifaces::cITSNHoodOccupant>(*at)->QueryInterface(kRoadIid, &road.object)) Road(road.object)->SetGroupMark(true);
         }
         int32_t grown[4] = {rect[0] - 1, rect[1] - 1, rect[2] + 1, rect[3] + 1};
-        const uint32_t limits[4] = {mTerrainWidth, mTerrainHeight, mTerrainWidth, mTerrainHeight};
-        for (int k = 0; k < 4; ++k) {
-            if (grown[k] < 0) grown[k] = 0;
-            else if (static_cast<uint32_t>(grown[k]) > limits[k]) grown[k] = static_cast<int32_t>(limits[k]);
-        }
+        ClampToTerrain(grown);
         if (FindOccupantsInRect(grown, kRoadTypeMask, &found.list)) {
             end = found.list.mLast;
             for (void **at = found.list.mFirst; at != end; ++at) {
                 Held road;
-                if (As<ifaces::cITSNHoodOccupant>(*at)->QueryInterface(kRoadIid, &road.object) && !RoadSlot25(road.object)) {
-                    if (RoadSlot19(road.object)) SetRoadMark(road.object, true);
-                    else OriginalFunction<SnapRoad, 0x4aaf80>()(this, road.object);
+                if (As<ifaces::cITSNHoodOccupant>(*at)->QueryInterface(kRoadIid, &road.object) && !Road(road.object)->GetGroupMark()) {
+                    if (Road(road.object)->IsIntersection()) Road(road.object)->SetGroupMark(true);
+                    else SnapRoad(Road(road.object));
                 }
             }
         }
@@ -666,19 +633,19 @@ void cTSNHoodOccupantManager::SnapRoadsInRect(const int32_t *rect)
 // 0x4a85f0: every occupant of every grid cell gets its slot 10 with 0.
 void cTSNHoodOccupantManager::ResetGridOccupants()
 {
-    for (RefPtrVector &cell : mGrid)
-        for (void **at = cell.mFirst; at != cell.mLast; ++at) VirtualCall<void(__thiscall *)(void *, uint32_t), 10>(*at, 0u);
+    for (ServiceRefVector &cell : mGrid)
+        for (void **at = cell.mFirst; at != cell.mLast; ++at) As<cITSNHoodOccupant>(*at)->SetSceneNode(nullptr);
 }
 
 // 0x4a8b70: the marks (road slot 23) are cleared before and after. Each road whose slot 25 answers below 4 is traced from
-// (0x4a8930) into the newest group; a group of 20 tiles or more is kept and a new empty one started, a shorter one emptied.
+// (TraceRoadGroup) into the newest group; a group of 20 tiles or more is kept and a new empty one started, a shorter one emptied.
 // Two passes over the roads, stopping once there are more than `maxGroups` groups; the last (open) group is dropped.
 int32_t cTSNHoodOccupantManager::BuildRoadGroups(uint32_t maxGroups)
 {
     std::vector<cTSNHoodRoadGroup> &groups = mRoadGroups;
     if (!groups.empty()) groups.clear();
     void **end = mRoads.mLast;
-    for (void **at = mRoads.mFirst; at != end; ++at) SetRoadMark(*at, false);
+    for (void **at = mRoads.mFirst; at != end; ++at) Road(*at)->SetGroupMark(false);
     groups.push_back(cTSNHoodRoadGroup{});
     uint32_t count = 1;
     cTSNHoodRoadTileVector *group = &groups.back().mTiles;
@@ -687,9 +654,9 @@ int32_t cTSNHoodOccupantManager::BuildRoadGroups(uint32_t maxGroups)
         end = mRoads.mLast;
         for (void **at = mRoads.mFirst; at != end; ++at) {
             if (count > maxGroups) break;
-            void *road = *at;
-            if (RoadSlot25(road) >= 4) continue;
-            OriginalFunction<TraceRoadGroup, 0x4a8930>()(this, road, group);
+            cITSNHoodRoadOccupant *const road = Road(*at);
+            if (road->GetGroupMark() >= 4) continue;
+            TraceRoadGroup(road, group);
             if (group->size() < kMinGroupTiles) {
                 group->clear();
             } else {
@@ -701,7 +668,7 @@ int32_t cTSNHoodOccupantManager::BuildRoadGroups(uint32_t maxGroups)
     }
     groups.pop_back();
     end = mRoads.mLast;
-    for (void **at = mRoads.mFirst; at != end; ++at) SetRoadMark(*at, false);
+    for (void **at = mRoads.mFirst; at != end; ++at) Road(*at)->SetGroupMark(false);
     return static_cast<int32_t>(groups.size());
 }
 
@@ -756,9 +723,8 @@ bool cTSNHoodOccupantManager::Read(ifaces::cIGZIStream *stream)
     mInitialized = 1;
     mDeferVertexUpdates = 0;
     InitGrid();
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
-    uint32_t version; // an uninitialised stack local in the original
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
+    uint32_t version = 0; // uninitialised in the original; a silent stream reads as too old (true, nothing read)
     stream->GetUint32(&version);
     if (version < kOldestReadableVersion) return true;
 
@@ -774,8 +740,7 @@ bool cTSNHoodOccupantManager::Read(ifaces::cIGZIStream *stream)
     result = true;
     for (uint32_t i = 0; i < count; ++i) {
         Held occupant;
-        occupant.object = CreateFloraOccupant();
-        AddRefIfAny(occupant.object);
+        occupant.Acquire(CreateFloraOccupant());
         if (!As<ifaces::cITSNHoodFloraOccupant>(occupant.object)->Read(stream, subVersion)) {
             result = false;
             break;
@@ -792,8 +757,7 @@ bool cTSNHoodOccupantManager::Read(ifaces::cIGZIStream *stream)
     bool listResult = true;
     for (uint32_t i = 0; i < count; ++i) {
         Held occupant;
-        occupant.object = CreateRoadOccupant();
-        AddRefIfAny(occupant.object);
+        occupant.Acquire(CreateRoadOccupant());
         if (!As<ifaces::cITSNHoodRoadOccupant>(occupant.object)->Read(stream, subVersion)) {
             listResult = false;
             break;
@@ -809,8 +773,7 @@ bool cTSNHoodOccupantManager::Read(ifaces::cIGZIStream *stream)
     listResult = true;
     for (uint32_t i = 0; i < count; ++i) {
         Held occupant;
-        occupant.object = CreateModelRoadOccupant();
-        AddRefIfAny(occupant.object);
+        occupant.Acquire(CreateModelRoadOccupant());
         if (!As<ifaces::cITSNHoodRoadOccupantWithModel>(occupant.object)->Read(stream, subVersion)) {
             listResult = false;
             break;
@@ -828,8 +791,7 @@ bool cTSNHoodOccupantManager::Read(ifaces::cIGZIStream *stream)
     listResult = true;
     for (uint32_t i = 0; i < count; ++i) {
         Held occupant;
-        occupant.object = CreatePropOccupant();
-        AddRefIfAny(occupant.object);
+        occupant.Acquire(CreatePropOccupant());
         if (!As<ifaces::cITSNHoodPropOccupant>(occupant.object)->Read(stream, subVersion)) {
             listResult = false;
             break;
@@ -882,13 +844,13 @@ bool cTSNHoodOccupantManager::DoMessage(void *message)
             if (mDeferVertexUpdates) {
                 mPendingVertices.insert((y << 16) + x);
             } else {
-                std::unordered_set<uint32_t> done;
-                OriginalFunction<SnapAtVertex, 0x4a9850>()(this, x, y, &done);
+                cTSNHoodOccupantSet done;
+                SnapOccupantsAtVertex(x, y, &done);
             }
             handled = true;
         } else if (type == kMessageEndDefer) {
-            std::unordered_set<uint32_t> done;
-            for (uint32_t vertex : mPendingVertices) OriginalFunction<SnapAtVertex, 0x4a9850>()(this, vertex & 0xffff, vertex >> 16, &done);
+            cTSNHoodOccupantSet done;
+            for (uint32_t vertex : mPendingVertices) SnapOccupantsAtVertex(vertex & 0xffff, vertex >> 16, &done);
             mPendingVertices.clear();
             mDeferVertexUpdates = 0;
             handled = true;
@@ -969,11 +931,11 @@ void __fastcall Adapters::UpdateOccupantPosition(cITSNHoodOccupantManager *face,
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::UpdateOccupantPosition(occupant);
 }
-bool __fastcall Adapters::FindOccupantsInRect(cITSNHoodOccupantManager *face, void *, const int32_t *rect, uint8_t typeMask, RefPtrVector *out)
+bool __fastcall Adapters::FindOccupantsInRect(cITSNHoodOccupantManager *face, void *, const int32_t *rect, uint8_t typeMask, ServiceRefVector *out)
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::FindOccupantsInRect(rect, typeMask, out);
 }
-void __fastcall Adapters::GetFloraOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out)
+void __fastcall Adapters::GetFloraOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out)
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::GetFloraOccupants(out);
 }
@@ -981,7 +943,7 @@ void *__fastcall Adapters::CreateFloraOccupant(cITSNHoodOccupantManager *face, v
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::CreateFloraOccupant();
 }
-void __fastcall Adapters::GetRoadOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out)
+void __fastcall Adapters::GetRoadOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out)
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::GetRoadOccupants(out);
 }
@@ -989,7 +951,7 @@ void *__fastcall Adapters::CreateRoadOccupant(cITSNHoodOccupantManager *face, vo
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::CreateRoadOccupant();
 }
-void __fastcall Adapters::GetModelRoadOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out)
+void __fastcall Adapters::GetModelRoadOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out)
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::GetModelRoadOccupants(out);
 }
@@ -997,7 +959,7 @@ void *__fastcall Adapters::CreateModelRoadOccupant(cITSNHoodOccupantManager *fac
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::CreateModelRoadOccupant();
 }
-void __fastcall Adapters::GetPropOccupants(cITSNHoodOccupantManager *face, void *, RefPtrVector *out)
+void __fastcall Adapters::GetPropOccupants(cITSNHoodOccupantManager *face, void *, ServiceRefVector *out)
 {
     [[msvc::forceinline_calls]] return static_cast<Self *>(face)->Self::GetPropOccupants(out);
 }

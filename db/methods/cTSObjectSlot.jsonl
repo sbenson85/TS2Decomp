@@ -1,0 +1,1 @@
+{"iface": "cITSObjectSlot", "class": "cTSObjectSlot", "vtable": 32, "slot": 11, "name": "GetMaskForKind", "ret": "u32", "params": [{"name": "kind", "type": "u32"}], "source": "lane 261213zc: 0x4db4c0 maps kind to bit mask in cTSObject::AdvancePhase (0x53aa80)", "lane": "261213zc"}

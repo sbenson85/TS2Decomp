@@ -36,19 +36,19 @@ public:
     ~cApplyRenderTarget() override; // 0xabe230 (deleting 0xabe950, slot 20)
 
     // 0xac1c40 (ret 4): the render targets command for the target kind (none for an out-of-range context surface).
-    void SendTargets(const cShaderApplyContext *ctx) const;
+    void SendTargets(const cGeometryRenderContext *ctx) const;
     // 0xac22c0 (ret 4): the viewport command for the viewport mode.
-    void SendViewport(const cShaderApplyContext *ctx) const;
+    void SendViewport(const cGeometryRenderContext *ctx) const;
 
     // 3 (0xac6720): a valid texture's device resource released (its slot 4).
     void Reset() override;
     // 8 (0xac3f20): the device's render target count (caps slot 21 with 1) kept; the target checked against it (a
-    // report line per failure when `report`'s low byte is set), then the template's hash. Init's first argument is
+    // report line per failure when `report` is set), then the template's hash. Init's first argument is
     // what the shader passes in (tentative: the device's caps).
-    bool Init(void *caps, void *key, void *table, void *report) override;
-    uint32_t Slot10() override; // 10 (0xac2b00): 3 with mRestore, else 1
-    void Apply(void *ctx, void *item) override; // 11 (0xabf490): the targets, the viewport, then the clear
-    void EndState(void *ctx) override;          // 13 (0xac6740): the context's surfaces and viewport
+    bool Init(nGZGraphic4::cIDeviceEnum *caps, const nGZSceneGraph::ShaderKey *key, bool hardware, bool report) override;
+    uint32_t GetDynamicStateFlags() override; // 10 (0xac2b00): 3 with mRestore, else 1
+    void Apply(cGeometryRenderContext *ctx, ShaderFrame *item) override; // 11 (0xabf490): the targets, the viewport, then the clear
+    void EndState(cGeometryRenderContext *ctx) override;          // 13 (0xac6740): the context's surfaces and viewport
 
     void SetTexture(const char *name, uint32_t index) override; // 14 (0xac6440)
     void SetTarget(uint32_t kind, uint32_t index) override;     // 15 (0xac6420)
@@ -58,6 +58,7 @@ public:
     void SetClearDepth(bool on, float z, uint32_t stencil) override; // 19 (0xac6210)
     uint32_t HashParams() override;                             // 21 (0xac3540): JenkinsHash of +0x10..+0x37
     bool EqualParams(cIApplyRenderTarget *other) override;      // 22 (0xac5350): the same 10 words
+    static size_t ParamBytes();                                 // the bytes both compare
 
     cTextureHandle mTexture;           // +0x10
     uint32_t mKind = kTargetTexture;   // +0x14

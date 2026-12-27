@@ -21,13 +21,12 @@ cIGZUnknown *__cdecl cSkinExtension::Create()
 }
 
 // 0xa97240: cExtension's part (0xa3b7d0), an empty name, the word 0 and three empty lists.
-cSkinExtension::cSkinExtension() { mName.Construct(); }
+cSkinExtension::cSkinExtension() = default;
 
 // 0xa970e0: cExtension's copy (0xa3b750: nothing copied), then `other`'s word and name through its face.
 // ORIGINAL-BUG: the three lists are not copied, so a Clone has none (kept: the game's clones behave so).
 cSkinExtension::cSkinExtension(const cSkinExtension &other) : cExtension(other)
 {
-    mName.Construct();
     cSkinExtension &source = const_cast<cSkinExtension &>(other);
     mWord = source.GetWord();
     mName.FromChar(source.GetName());
@@ -40,7 +39,6 @@ cSkinExtension::~cSkinExtension()
     mPairs.clear();
     mNameMap.clear();
     mRefs.clear();
-    mName.Destruct();
 }
 
 // ---- the referent face ----
@@ -72,7 +70,7 @@ cPersistTypeInfo cSkinExtension::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cSkinExtension");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -86,7 +84,7 @@ void cSkinExtension::Write(ifaces::cIGZPersistWriter *writer)
     writer->WriteTypeInfo(&info);
     if (info.mName) info.mName->Release();
     cExtension::WriteExtension(writer);
-    writer->WriteRZCharStr(const_cast<char *>(GetName()));
+    writer->WriteRZCharStr(GetName());
     writer->SetUint32(GetWord());
 }
 
@@ -135,7 +133,7 @@ void cSkinExtension::SetPairSecond(uint32_t index, cIGZUnknown *second) { mPairs
 
 // 0xa97880 (ret 8): both strings lowercased (_strlwr, as cRZString's helper 0x1ad167). With no key the name map is
 // emptied and {name, ""} appended. Otherwise the first element whose key equals the key gets the name; with none,
-// {name, key} is appended.
+// {name, key} is appended. `name` must not be null (the original measures it unchecked; callers pass names they hold).
 void cSkinExtension::MapName(const char *name, const char *key)
 {
     std::string lowerName(name);

@@ -11,12 +11,13 @@
 // at +0 and +8 and the fields the cheats read), visual effects, the terrain, the renderer, the effects parser, the
 // framework service (game global 0x10c9378) and the services it hands out. Every call a fake receives is logged by name
 // (pointers as the fake they are, floats as bits, strings as text) and the two logs compared, with a dump of the cheat's
-// fields after each command. The option parser (CheatOptionSpec) is the game's on both sides; its state is compared
-// through what it does (the fields Parse fills, Help's texts), never its bytes (heap pointers).
+// fields after each command. The option parser (CheatOptionSpec, ours since lane 261219am, own test
+// tests/cheat_option_spec.cpp) is ours on one side and the image's on the other; its state is compared through what it does
+// (the fields Parse fills, Help's texts), never its bytes (heap pointers).
 //
 // Stood in on both sides: SendText (0xbca590, ours since lane XG) and KillOrphans (0xbc97f0, its own test below) in the
-// Execute tests; the editor helpers 0xbc9c00 / 0x1b14c5 (not ours: image only); the game's operator new / delete
-// (0x824632 / 0x824624, 0x82540f) by ours; the RZ allocator (cArguments' buffers) by the process heap.
+// Execute tests; the editor helpers 0xbc9c00 / 0x1b14c5 (ours since lane 261219am, own test tests/editor_launch.cpp: stood
+// in so that no editor or shell is started); the game's operator new / delete (0x824632 / 0x824624, 0x82540f) by ours; the RZ allocator (cArguments' buffers) by the process heap.
 //
 // Not reached on purpose (the originals' faults, reproduced): `effect -pos` with no effect in the slot (an unchecked read
 // past the vector), `effectsManager -load` without a resource service and `overlay` without the overlay service (null
@@ -25,6 +26,7 @@
 #include "code_patch.h"
 #include "command_parser.h"
 #include "difftest.h"
+#include "prose_help.h"
 #include "free_recorder.h"
 #include "test_helpers.h"
 #include "game/game.h"
@@ -34,6 +36,7 @@
 #include "rz/RZMemory.h"
 #include "rz/cGZAllocatorService.h"
 #include "rz/cRZString.h"
+#include "ts/EditorLaunch.h"
 #include "ts/EffectsTransform.h"
 #include "ts/cTSEffectCheats.h"
 #include "ts/cTSEffectsManager.h"
@@ -738,8 +741,9 @@ void __stdcall StandFreeService(void *memory, uint32_t)
 struct ExecuteStands {
     shape::StandIn sendText{0xbca590u, &cTSEffectsManager::SendText, &StandSendText};
     shape::StandIn kill{0xbc97f0u, &cTSEffectsManager::KillOrphans, &StandKillOrphans};
-    shape::CodePatch openEditor{0xbc9c00u, shape::CodeOf(&StandOpenEditor)};
-    shape::CodePatch showFile{0x1b14c5u, shape::CodeOf(&StandShowFile)};
+    // Both sides stand in for the editor launch, so no editor or shell is ever started.
+    shape::StandIn openEditor{0xbc9c00u, &editor::OpenInEditor, &StandOpenEditor};
+    shape::StandIn showFile{0x1b14c5u, &editor::ShowFile, &StandShowFile};
     // The original frees the list vector through the allocator service (0x197100, ours and verified); both sides free
     // through the test's heap instead, so the service is never looked up.
     shape::StandIn freeService{0x197100u, &FreeThroughAllocatorService, &StandFreeService};
@@ -755,7 +759,7 @@ const Kind kEffect{"effect", 0xbc46d0, 0xbc7590, 0xbc5930, kEffectVTable, 0xdc};
 const Kind kManager{"effectsManager", 0xbc4fb0, 0xbc7e30, 0xbc59a0, kManagerVTable, 0xb4};
 const Kind kOverlay{"overlay", 0xbd9da0, 0xbdade0, 0xbda350, kOverlayVTable, 0xbc};
 
-cICommand *MakeOurs(const Kind &k, void *memory, cITSEffectsManager *manager)
+cCheatCommand *MakeOurs(const Kind &k, void *memory, cITSEffectsManager *manager)
 {
     if (&k == &kEffect) return new (memory) cTSEffectCheat(manager);
     if (&k == &kManager) return new (memory) cTSEffectsManagerCheat(manager);
@@ -1094,7 +1098,8 @@ void CheckSlots(difftest::Context &ctx, const Kind &k)
         L("SetContext: parser %s", NameOf(Ptr(object, 4)).c_str());
         L("GetName %s", Str(Slot<const char *(__thiscall *)(void *)>(object, 5)(object)).c_str());
         for (uint32_t index = 0; index < 4; ++index)
-            L("GetHelp %u %s", index, Str(Slot<const char *(__thiscall *)(void *, uint32_t)>(object, 6)(object, index)).c_str());
+            // The sentences are ours (DEVIATION(prose)): the syntax is compared.
+            L("GetHelp %u %s", index, prose::Skeleton(Slot<const char *(__thiscall *)(void *, uint32_t)>(object, 6)(object, index)).c_str());
         L("slot7 %d", int(Slot<bool(__thiscall *)(void *)>(object, 7)(object)));
         L("slot8 %u", Slot<uint32_t(__thiscall *)(void *)>(object, 8)(object));
         L("slot10 %s", Str(Slot<const char *(__thiscall *)(void *)>(object, 10)(object)).c_str());
@@ -1172,9 +1177,9 @@ DIFF_TEST(EffectCheats_Makers, 0xbc5aa0)
     const Kind *kinds[3] = {&kEffect, &kManager, &kOverlay};
     for (int i = 0; i < 3; ++i) {
         alignas(16) uint8_t memory[0x100];
-        cICommand *c = MakeOurs(*kinds[i], memory, Manager());
+        cCheatCommand *c = MakeOurs(*kinds[i], memory, Manager());
         ourVTables[i] = Word(memory, 0);
-        c->~cICommand();
+        c->~cCheatCommand();
     }
     struct Maker {
         const char *name;
@@ -1196,9 +1201,10 @@ DIFF_TEST(EffectCheats_Makers, 0xbc5aa0)
             else m.ours(cheats, Manager());
             difftest::WatchHeap(nullptr);
             const int count = std::min(gAllocations.count, Allocations::kMax);
-            std::string sizes;
-            for (int i = 0; i < count; ++i) sizes += " " + std::to_string(gAllocations.bytes[i]);
-            L("%d allocations:%s", gAllocations.count, sizes.c_str());
+            // The container blocks of the cheats' option specs come from each side's own STL (the image's older library
+            // and ours grow vectors and strings differently), so the allocation sequence is not compared; the cheats
+            // themselves are found below by size and vtable, and the allocation count must still be non-empty.
+            L("allocated %d", int(count > 0));
             bool untouched = true;
             for (uint8_t byte : cheats) untouched = untouched && byte == 0x77;
             L("cheat list untouched %d", int(untouched));
@@ -1215,9 +1221,9 @@ DIFF_TEST(EffectCheats_Makers, 0xbc5aa0)
             for (const auto &[i, k] : found) {
                 void *block = gAllocations.block[i];
                 const uint32_t managerAt = k == &kOverlay ? 0x98 : 0xc;
-                L("made %s (allocation %d): manager %s refs %u parser %s", k->name, i, NameOf(Ptr(block, managerAt)).c_str(),
+                L("made %s: manager %s refs %u parser %s", k->name, NameOf(Ptr(block, managerAt)).c_str(),
                   Word(block, 8), NameOf(Ptr(block, 4)).c_str());
-                L("  help %s", Str(Slot<const char *(__thiscall *)(void *, uint32_t)>(block, 6)(block, 0)).c_str());
+                L("  help %s", prose::Skeleton(Slot<const char *(__thiscall *)(void *, uint32_t)>(block, 6)(block, 0)).c_str());
             }
             for (const auto &[i, k] : found) {
                 void *block = gAllocations.block[i];

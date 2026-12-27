@@ -270,7 +270,7 @@ void NoteObject(const void *object)
 
 struct Stands {
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn manager{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandManager};
     shape::StandIn colour{0x18a9b0, &nGZGraphic4::FindClosestColorFormat, &StandColour};
     shape::StandIn depth{0x18ab60, &nGZGraphic4::FindClosestDepthFormat, &StandDepth};

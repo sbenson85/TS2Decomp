@@ -7,7 +7,7 @@
 #include "gz/cIGZFrameWork.h"
 #include "gz/cSurfaceLockAsGZBuffer.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/cRZString.h"
 
 #include <cstring>
@@ -30,35 +30,19 @@ constexpr uint32_t kFontColour2 = 0x8000000; // the font's own second colour
 constexpr const char *kFontName = "Lucida Console";
 constexpr uint32_t kFontSize = 14;
 
-// A cRZString on the stack as the image builds the font's name (the string's vtable, the text, count 0).
-struct LocalRZString {
-    union {
-        cRZString mText;
-    };
-    explicit LocalRZString(const char *text)
-    {
-        ::new (&mText.mString) std::string(text);
-        mText.mVTable = cRZString::VTable();
-        mText.mRefCount = 0;
-    }
-    LocalRZString(const LocalRZString &) = delete;
-    LocalRZString &operator=(const LocalRZString &) = delete;
-    ~LocalRZString() { mText.Destruct(); }
-};
-
 // The font system's "Lucida Console" at size 14 (shared), or null. The service is asked for and let go around the
 // lookup; the image calls the lookup on whatever it got.
 cIGZFont *FindNameFont()
 {
     RZAutoRef fonts;
     fonts.mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        static_cast<cIGZFrameWork *>(framework)->GetSystemService(cIGZFontSys::kServiceId, cIGZFontSys::kIid,
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(cIGZFontSys::kServiceId, cIGZFontSys::kIid,
                                                                    &fonts.mObject);
     cIGZFont *font;
     {
-        LocalRZString family(kFontName);
-        font = static_cast<cIGZFontSys *>(fonts.mObject)->FindFont(family.mText.AsInterface(), 0, kFontSize, 0, true);
+        cRZString family(kFontName);
+        font = static_cast<cIGZFontSys *>(fonts.mObject)->FindFont(family.AsInterface(), 0, kFontSize, 0, true);
     }
     fonts.ReleaseObject();
     return font;

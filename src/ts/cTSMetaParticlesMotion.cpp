@@ -174,8 +174,8 @@ bool cTSMetaParticlesEffect::FollowPath(cTSMetaParticle *particle, float)
         const float speed = d->mEmitVolume.x;
         startPosition = {Mul(Add(d->mSourceMin.x, d->mSourceMax.x), 0.5f), Mul(Add(d->mSourceMin.y, d->mSourceMax.y), 0.5f),
                          Mul(Add(d->mSourceMin.z, d->mSourceMax.z), 0.5f)};
-        startVelocity = {Mul(Mul(Add(d->m38.x, d->m44.x), 0.5f), speed), Mul(Mul(Add(d->m38.y, d->m44.y), 0.5f), speed),
-                         Mul(Mul(Add(d->m38.z, d->m44.z), 0.5f), speed)};
+        startVelocity = {Mul(Mul(Add(d->mDirectionMin.x, d->mDirectionMax.x), 0.5f), speed), Mul(Mul(Add(d->mDirectionMin.y, d->mDirectionMax.y), 0.5f), speed),
+                         Mul(Mul(Add(d->mDirectionMin.z, d->mDirectionMax.z), 0.5f), speed)};
         startTime = 0.0f;
     }
     const float dt = Sub(endTime, startTime);

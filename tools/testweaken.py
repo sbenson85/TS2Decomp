@@ -41,6 +41,7 @@ import tsdb  # noqa: E402
 
 CHECK_RE = re.compile(r"\b(ctx\s*\.\s*Fail|Fail\w*|Compare\w*|Same\w*|Check\w*|Expect\w*|Dump\w*|Assert\w*|Verify\w*|"
                       r"memcmp)\s*(?:<[^;{}()]*>)?\s*\(")
+VTPAIR_RE = re.compile(r"\bvtpair::\w+\s*\(")
 CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*>)?\s*\(")
 FOR_RE = re.compile(r"\bfor\s*\(([^;()]*(?:\([^()]*\))?[^;()]*);([^;]*);")
 BOUND_RE = re.compile(r"(<=?|!=)\s*([0-9][0-9'_]*[uU]?|[A-Za-z_]\w*)\s*$")
@@ -125,6 +126,7 @@ class Model:
         body = self.body(unit)
         parts = [(None, body)] + self.reach(body, {unit.name})
         checks = sum(len(CHECK_RE.findall(b)) for _, b in parts)
+        vtpairs = sum(len(VTPAIR_RE.findall(b)) for _, b in parts)
         loops = []
         for where, b in parts:
             for m in FOR_RE.finditer(b):
@@ -139,7 +141,7 @@ class Model:
                     continue
                 key = (where, re.sub(r"\s+", " ", DECIMAL.sub("#", m.group(1) + ";" + cond[:bm.start()])))
                 loops.append((key, value, f"for ({m.group(1).strip()}; {cond})"))
-        self._memo[unit.name] = (checks, loops, [n for n, _ in parts[1:]])
+        self._memo[unit.name] = (checks, loops, [n for n, _ in parts[1:]], vtpairs)
         return self._memo[unit.name]
 
 
@@ -247,11 +249,13 @@ def analyse(path, old_text, new_text, old_headers=(), new_headers=(), test_exist
             out.append(f"{name}: removed (not registered anywhere in the branch's tests/"
                        + (f", rva 0x{rva:x} named nowhere there)" if rva is not None else ")"))
             continue
-        oc, ol, _ = old.stats(ou)
-        nc, nl, _ = new.stats(nu)
+        oc, ol, _, ovt = old.stats(ou)
+        nc, nl, _, nvt = new.stats(nu)
         if nc < oc:
             out.append(f"{name}: {oc} -> {nc} comparison/failure calls (Fail, Compare*, Same*, Check*, Expect*, Dump*, "
                        "memcmp; in the test and the helpers it calls)")
+        if nvt < ovt:
+            out.append(f"{name}: {ovt} -> {nvt} vtpair:: vtable-identity call(s) (in the test and the helpers it calls)")
         for (ok_, ov, otext), (nk, nv, ntext) in _pair_loops(ol, nl):
             if nv < ov:
                 out.append(f"{name}: loop bound {ov} -> {nv}: `{ntext[:80]}`")
@@ -305,14 +309,19 @@ def analyse(path, old_text, new_text, old_headers=(), new_headers=(), test_exist
     return out
 
 
-def headers_of(rev, path, text):
+def headers_of(rev, path, text, _seen=None):
+    """The tests/ headers a file includes and the ones those include, each once (a helper moved into a new header
+    that includes the old helpers' header is still reached)."""
+    seen = {path} if _seen is None else _seen
     out = []
     for inc in re.findall(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text or "", re.M):
         p = (Path(path).parent / inc).as_posix()
-        if p.startswith("tests/"):
+        if p.startswith("tests/") and p not in seen:
+            seen.add(p)
             h = show(rev, p)
             if h is not None:
                 out.append(h)
+                out += headers_of(rev, p, h, seen)
     return out
 
 

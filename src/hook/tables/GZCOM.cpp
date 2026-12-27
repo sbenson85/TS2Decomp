@@ -42,6 +42,10 @@ const HookSpec kHooks[] = {
     {"ConvertBytesToString", 0x1afc9d, 32, 0x37be0c89, reinterpret_cast<void *>(&ConvertBytesToString)},
     {"GetModulePath", 0x1b139f, 32, 0xcf8837c5, reinterpret_cast<void *>(&GetModulePath)},
     // cCTGFramework's constructor and destructors: the Framework table (gz::cCTGFrameworkAdapters, lane EX).
+    {"GuardedFreeLibrary", 0x145602, 32, 0xd0175262, reinterpret_cast<void *>(&GuardedFreeLibrary)},
+    {"GuardedGetProcAddress", 0x145637, 32, 0xfab1fc1e, reinterpret_cast<void *>(&GuardedGetProcAddress)},
+    {"GuardedLoadLibraryA", 0x14567e, 32, 0xfc4a3c83, reinterpret_cast<void *>(&GuardedLoadLibraryA)},
+    {"GuardedLoadLibraryW", 0x1456c0, 32, 0xae45b432, reinterpret_cast<void *>(&GuardedLoadLibraryW)},
 };
 REGISTER_HOOKS(kHooks);
 

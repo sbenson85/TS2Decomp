@@ -1,26 +1,14 @@
 #include "ts/c2DArray.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
-#include "ifaces/cIGZSerializable.h"
 #include "rz/cRZString.h"
 
 #include <new>
 
 namespace nTSWorld {
 namespace {
-// The record's name field: a local cRZString of the original, destroyed when the scope ends, also when a stream call throws
-// (the original's EH frame).
-struct LocalString {
-    cRZString mString;
-    LocalString() { mString.Construct(); }
-    explicit LocalString(const char *text) { mString.Construct(text); }
-    ~LocalString() { mString.Destruct(); }
-};
-
 constexpr const char *kRecordName = "c2DArray";
 
 uint8_t GetElement(ifaces::cIGZIStream *stream, float *out) { return stream->GetFloat32(out); }
@@ -28,6 +16,24 @@ uint8_t GetElement(ifaces::cIGZIStream *stream, uint8_t *out) { return stream->G
 uint8_t SetElement(ifaces::cIGZOStream *stream, float value) { return stream->SetFloat32(value); }
 uint8_t SetElement(ifaces::cIGZOStream *stream, uint8_t value) { return stream->SetUint8(value); }
 } // namespace
+
+// Slots 0-2, as the folded bodies behave.
+template <class T> bool c2DArray<T>::QueryInterface(uint32_t riid, void **out)
+{
+    if (!out || riid != 1) return false;
+    *out = this;
+    AddRef();
+    return true;
+}
+
+template <class T> uint32_t c2DArray<T>::AddRef() { return ++mRefCount; }
+
+template <class T> uint32_t c2DArray<T>::Release()
+{
+    if (--mRefCount != 0) return mRefCount;
+    delete this;
+    return 0;
+}
 
 // float 0x4b1db0, u8 0x4b1d20: the vector takes width * height elements (zero-filled when it grows).
 template <class T> void c2DArray<T>::Resize(uint32_t width, uint32_t height)
@@ -40,10 +46,10 @@ template <class T> void c2DArray<T>::Resize(uint32_t width, uint32_t height)
 // float 0x4b2e90, u8 0x4b2d80: always true; the stream's errors are not looked at.
 template <class T> bool c2DArray<T>::Write(ifaces::cIGZOStream *stream)
 {
-    stream->SetUint32(As<ifaces::cIGZSerializable>(this)->GetGZCLSID());
+    stream->SetUint32(GetGZCLSID());
     stream->SetUint32(kVersion);
-    LocalString name(kRecordName);
-    stream->SetGZStr(&name.mString);
+    cRZString name(kRecordName);
+    stream->SetGZStr(&name);
     stream->SetUint32(mWidth);
     stream->SetUint32(mHeight);
     const int32_t count = static_cast<int32_t>(mData.size());
@@ -55,16 +61,15 @@ template <class T> bool c2DArray<T>::Write(ifaces::cIGZOStream *stream)
 // without looking at the stream's errors, so a short stream leaves the zero-filled tail.
 template <class T> bool c2DArray<T>::Read(ifaces::cIGZIStream *stream)
 {
-    // The class id is read into the stack slot of the stream argument: a failing read leaves the stream pointer there.
-    uint32_t classId = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stream));
+    uint32_t classId = 0; // a failing read leaves a value that is not the class id
     stream->GetUint32(&classId);
-    if (classId != As<ifaces::cIGZSerializable>(this)->GetGZCLSID()) return false;
-    int32_t version; // an uninitialised stack local in the original: stays garbage when the read fails
+    if (classId != GetGZCLSID()) return false;
+    int32_t version = 0; // uninitialised in the original; ours starts at 0, so a silent stream fails the version check
     stream->GetSint32(&version);
     if (version != static_cast<int32_t>(kVersion)) return false;
-    LocalString name;
-    stream->GetGZStr(&name.mString);
-    int32_t width, height; // as above
+    cRZString name;
+    stream->GetGZStr(&name);
+    int32_t width = 0, height = 0; // likewise: a silent stream gives an empty array
     stream->GetSint32(&width);
     stream->GetSint32(&height);
     Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
@@ -73,38 +78,20 @@ template <class T> bool c2DArray<T>::Read(ifaces::cIGZIStream *stream)
     return true;
 }
 
-// float 0x4ad220, u8 0x4ad200 (the latter calls 0x4acfe0, which stores the u8 vtable and frees the data): the vtable is
-// stored first, the data block goes back, and the object itself when bit 0 of the flags is set.
-template <class T> c2DArray<T> *c2DArray<T>::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(c2DArray<T>));
-    return this;
-}
-
-// paint 0x801440 (u8 0x4acfe0): the copy's own vtable goes back in, then the data block is freed.
-template <class T> void c2DArray<T>::Destruct()
-{
-    mVTable = GameAddress<void>(kVTable);
-    std::vector<T>().swap(mData);
-}
-
 // 0x4af570: slot 5 of all three copies.
-template <class T> uint32_t c2DArray<T>::GetGZCLSID() const { return kClassId; }
+template <class T> uint32_t c2DArray<T>::GetGZCLSID() { return kClassId; }
 
 namespace {
-// The version of the terrain record being read (cWorldTerrain::Read 0x8034d0 stores it before it reads the paint).
-constexpr uint32_t kTerrainReadVersion = 0x10df504;
 constexpr uint32_t kPaintBytes = 3;
 } // namespace
 
 // 0x804d40: always true. Each element writes how many of its paint bytes come before the first 0xff, then those bytes.
 template <> bool c2DArray<tVertPaintInfo>::Write(ifaces::cIGZOStream *stream)
 {
-    stream->SetUint32(As<ifaces::cIGZSerializable>(this)->GetGZCLSID());
+    stream->SetUint32(GetGZCLSID());
     stream->SetUint32(kVersion);
-    LocalString name(kRecordName);
-    stream->SetGZStr(&name.mString);
+    cRZString name(kRecordName);
+    stream->SetGZStr(&name);
     stream->SetSint32(static_cast<int32_t>(mWidth));
     stream->SetSint32(static_cast<int32_t>(mHeight));
     const int32_t count = static_cast<int32_t>(mData.size());
@@ -123,22 +110,22 @@ template <> bool c2DArray<tVertPaintInfo>::Write(ifaces::cIGZOStream *stream)
 // 1. The stream's errors are not looked at.
 template <> bool c2DArray<tVertPaintInfo>::Read(ifaces::cIGZIStream *stream)
 {
-    uint32_t classId; // uninitialised stack locals in the original: a failed read leaves them as they were
+    uint32_t classId = 0; // locals start at 0 (uninitialised in the original): a silent stream fails the class id
     stream->GetUint32(&classId);
-    if (classId != As<ifaces::cIGZSerializable>(this)->GetGZCLSID()) return false;
-    int32_t version;
+    if (classId != GetGZCLSID()) return false;
+    int32_t version = 0;
     stream->GetSint32(&version);
     if (version != static_cast<int32_t>(kVersion)) return false;
-    LocalString name;
-    stream->GetGZStr(&name.mString);
-    int32_t width, height;
+    cRZString name;
+    stream->GetGZStr(&name);
+    int32_t width = 0, height = 0;
     stream->GetSint32(&width);
     stream->GetSint32(&height);
     Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
-    const bool wide = *GameAddress<uint32_t>(kTerrainReadVersion) < 4;
+    const bool wide = gTerrainReadVersion < 4;
     // One count and one u16 for the whole loop, as in the original: a failed read leaves the previous element's.
-    uint8_t used;
-    uint16_t wideByte;
+    uint8_t used = 0;
+    uint16_t wideByte = 0;
     const int32_t count = static_cast<int32_t>(mData.size());
     for (int32_t i = 0; i < count; ++i) {
         uint8_t *paint = mData.data()[i].mPaint;
@@ -160,7 +147,36 @@ template <> bool c2DArray<tVertPaintInfo>::Read(ifaces::cIGZIStream *stream)
     return true;
 }
 
+template <class T> bool __fastcall c2DArrayAdapters<T>::Write(Self *self, void *, ifaces::cIGZOStream *stream)
+{
+    [[msvc::forceinline_calls]] return self->Self::Write(stream);
+}
+
+template <class T> bool __fastcall c2DArrayAdapters<T>::Read(Self *self, void *, ifaces::cIGZIStream *stream)
+{
+    [[msvc::forceinline_calls]] return self->Self::Read(stream);
+}
+
+template <class T> uint32_t __fastcall c2DArrayAdapters<T>::GetGZCLSID(Self *self, void *)
+{
+    return self->Self::GetGZCLSID();
+}
+
+// Slot 6 of the game's vtables: the destructor, then the object freed when bit 0 of the flags is set.
+template <class T> c2DArray<T> *__fastcall c2DArrayAdapters<T>::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->Self::~Self();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
+}
+
+// The destructor body alone (paint 0x801440).
+template <class T> void __fastcall c2DArrayAdapters<T>::Destruct(Self *self, void *) { self->Self::~Self(); }
+
 template struct c2DArray<float>;
 template struct c2DArray<uint8_t>;
 template struct c2DArray<tVertPaintInfo>;
+template struct c2DArrayAdapters<float>;
+template struct c2DArrayAdapters<uint8_t>;
+template struct c2DArrayAdapters<tVertPaintInfo>;
 } // namespace nTSWorld

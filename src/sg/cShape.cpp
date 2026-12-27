@@ -1,4 +1,5 @@
 // nGZSceneGraph::cShape (lane RY, scenegraph H1a). Layout, faces and the switch: see the header.
+#include "gz/cGZPersistResourceManager.h"
 #include "sg/SGEventRecords.h"
 #include "sg/cShape.h"
 
@@ -8,6 +9,7 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cEventFaces.h" // rzface::cNullEvent
+#include "gz/cIGZPersistReader.h"
 #include "gz/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
@@ -17,15 +19,20 @@
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/GameAllocator.h" // GZServiceAllocator
 #include "rz/RZMemory.h"
-#include "rz/StaticGetters2.h" // Dispatch8
+#include "rz/StaticGetters2.h" // ServiceCell
 #include "rz/StringKeyParser.h"
 #include "sg/SGLocalString.h"
 #include "sg/SGShapeGeometry.h"          // slots 49 / 50 / 58
 #include "gz/cGZAny.h"                  // AnyUint32
 #include "gz/cIGZPropertySet.h"         // GZServiceString
-#include "gz/cInputDeviceMap.h"          // nGZEvent::cIEventBody
+#include "gz/cVertexFormat.h"
+#include "sg/cIDisplayList.h"
+#include "sg/cLODLevels.h"
+#include "sg/cMaterialIterators.h"
+#include "sg/cShader.h"
+#include "gz/cInputDeviceMap.h"          // nGZEvent::cIEventHeader
 #include "sg/cGeometryNode.h"            // cIGeometryNode
-#include "sg/cGeometryNodeIterators.h"  // cIGeometrySubsetIterator
+#include "sg/cGeometryNodeIterators.h"  // cIGeometryNameIterator
 #include "sg/cTextureManager.h"         // ResolveResourceName
 #include "sg/cStringPool.h"              // cIStringPool
 #include "sg/cMaterialManager.h"         // cIMaterialManager
@@ -38,9 +45,13 @@
 #include "gz/cGZEventReflector.h" // cAbstractBehaviorType::RegisterBaseEvents
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <optional>
 #include <string>
+#include "ifaces/cGZFramework.h"
+#include "ifaces/cISceneGraphSystem.h"
+#include "rz/Singleton_20ddfb.h"
 
 extern "C" __declspec(thread) int _Init_thread_epoch; // the CRT's thread-safe statics, on the game's guard (as app/AppDebugger.cpp)
 
@@ -56,7 +67,14 @@ static_assert(sizeof(std::deque<int32_t>) == 0x14, "the deque is the original's:
 
 namespace {
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+// A geometry node's slot 49 record (+0x90 of the node): the part boxes, then the bounds objects.
+struct BoundsInfo {
+    int32_t count;
+    nGZCompGeom::BoundBox *boxes;
+    uint32_t boundsCount;
+    cIGZUnknown *const *bounds;
+};
+static_assert(sizeof(BoundsInfo) == 16, "BoundsInfo layout");
 
 cIMaterialManager *MaterialManager() { return static_cast<cIMaterialManager *>(GetCachedQueriedObject()); }
 
@@ -64,7 +82,7 @@ cIMaterialManager *MaterialManager() { return static_cast<cIMaterialManager *>(G
 __forceinline void OpenNameCell(ServiceCell &cell, const char *name)
 {
     if (name && *name)
-        cell.Open(Word(name), 0);
+        cell.Open(name, 0);
     else
         cell.mValue = 0xffffffff;
 }
@@ -84,31 +102,31 @@ __forceinline void ResolveGroupText(cRZString *out, const char *text, uint32_t g
     ResolveResourceName(out->AsInterface(), text, group, nullptr);
 }
 
-// The reader's slot 28 (the group of the stream being read; the generated interface stops at slot 26).
+// The group of the stream being read: slot 28, which the generated interface leaves unnamed, so asked of the reader's
+// own interface (gz/cIGZPersistReader.h, the same table).
 __forceinline uint32_t ReaderGroup(ifaces::cIGZPersistReader *reader)
 {
-    using Fn = uint32_t(__thiscall *)(void *);
-    return (*reinterpret_cast<Fn **>(reader))[28](reader);
+    return As<::cIGZPersistReader>(reader)->GetGroup();
 }
 
 // nGZSceneGraph::cMaterialBindingsUpdated (vtable 0xe6f1bc, 8 bytes): what slot 34 tells the listeners (id 0x3d44b140).
 // Slots 1 and 2 copy the flag byte (0xa5cb90), 3 is the type, 4 and 5 are the folded 8 and 4 (0x1559c0, 0x155a00), 6
 // builds a copy in caller memory (0xa5d1c0).
-class MaterialBindingsUpdated final : public nGZEvent::cIEventBody {
+class MaterialBindingsUpdated : public nGZEvent::cIEventHeader {
 public:
     static constexpr uint32_t kEventId = 0x3d44b140;
     static constexpr uint32_t kType = 0x2c27f3de;
     ~MaterialBindingsUpdated() override {}
-    cIEventBody *Assign(const cIEventBody *other) override
+    cIEventHeader *Assign(const cIEventHeader *other) override
     {
         mFlag = static_cast<const MaterialBindingsUpdated *>(other)->mFlag;
         return this;
     }
-    cIEventBody *Slot2(const cIEventBody *other) override { return Assign(other); }
+    cIEventHeader *CopyFrom(const cIEventHeader *other) override { return Assign(other); }
     uint32_t GetEventType() const override { return kType; }
     uint32_t GetSize() const override { return 8; }
     uint32_t GetBodySize() const override { return 4; }
-    cIEventBody *CloneInto(void *memory) const override
+    cIEventHeader *CloneInto(void *memory) const override
     {
         MaterialBindingsUpdated *copy = new (memory) MaterialBindingsUpdated;
         copy->mFlag = mFlag;
@@ -157,7 +175,7 @@ void BindPartMaterials(cShape *shape)
                 return shape->mBindings.find(cell);
             };
             auto it = found();
-            const char *const name = reinterpret_cast<const char *>(static_cast<uintptr_t>(node->GetElementName(i)));
+            const char *const name = node->GetElementName(i);
             if (it == shape->mBindings.end() && name && *name && (strstr(name, kLodLower) || strstr(name, kLodUpper))) {
                 // A level-of-detail subset nobody bound gets its own name as its material.
                 BindSubsetMaterial(shape, name, name);
@@ -209,9 +227,9 @@ void SortParts(std::vector<ShapePart> &parts)
 // The framework's slot 5 (+0x14): the service (id, interface id) into `held`.
 void GetFrameworkService(uint32_t service, uint32_t iid, RZAutoRef &held)
 {
-    void *framework = reinterpret_cast<void *>(static_cast<uintptr_t>(RZGetGlobal10C9378())); // receiver: cGZFramework
+    cIGZFrameWork *framework = RZFramework(); // receiver: cGZFramework
     if (framework != nullptr)
-        VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(framework, service, iid, &held.mObject);
+        As<ifaces::cGZFramework>(framework)->GetSystemService(service, iid, &held.mObject);
 }
 
 // 0xa5e280 (this unused): the preferred level of detail, from the preferences service's "systemSpecifiedPreferredLOD";
@@ -229,15 +247,14 @@ uint32_t PreferredLod()
     }
     uint32_t level = value.mValue;
     if (level == 0xffffffffu) {
-        int *guard = &ts2_rva_10f6314;
+        int *guard = &cShape::LodStoreGuard();
         if (*guard > _Init_thread_epoch) {
             _Init_thread_header(guard);
             if (*guard == -1) {
                 try {
                     RZAutoRef holder{nullptr};
                     GetFrameworkService(0xe5074b6bu, 0x25074b4du, holder);
-                    using Get = void *(__thiscall *)(void *);
-                    ts2_rva_10f6310 = VirtualCall<Get, 12>(holder.mObject);
+                    cShape::CachedLodStore() = static_cast<cILODLevelsStore *>(As<ifaces::cISceneGraphSystem>(holder.mObject)->GetLODLevels());
                     holder.ReleaseObject();
                 } catch (...) {
                     _Init_thread_abort(guard);
@@ -247,9 +264,9 @@ uint32_t PreferredLod()
             }
         }
         level = 0;
-        void *const fallback = ts2_rva_10f6310;
-        if (fallback != nullptr && VirtualCall<bool(__thiscall *)(void *), 10>(fallback)) {
-            level = VirtualCall<uint32_t(__thiscall *)(void *), 11>(fallback);
+        cILODLevelsStore *const fallback = cShape::CachedLodStore();
+        if (fallback != nullptr && fallback->IsEnabled()) {
+            level = static_cast<uint32_t>(fallback->GetOverride());
             if (level == 0xffffffffu) level = 0;
         }
     }
@@ -270,7 +287,7 @@ void TouchPartName(int32_t, cIGZUnknown *object)
 // default group resolves it. True when the resource manager answers for either key (the object in *out, counted).
 bool LoadNamedPart(OwnedCell cell, void **out)
 {
-    const char *const text = reinterpret_cast<const char *>(static_cast<uintptr_t>(Dispatch8(&cell.cell)));
+    const char *const text = cell.cell.GetText();
     if (!text) return false;
     nTSSG::SGLocalString plain(text);
     nTSSG::SGLocalString resolved;
@@ -282,8 +299,8 @@ bool LoadNamedPart(OwnedCell cell, void **out)
     RZAutoRef manager{nullptr};
     GetFrameworkService(0x56b906eu, 0x656b8efcu, manager);
     auto *const resources = static_cast<cIGZPersistResourceManager *>(manager.mObject);
-    bool found = (resources->vf3(Word(&first), cShape::kPartIid, Word(out), 0, 0) & 0xff) != 0;
-    if (!found) found = (resources->vf3(Word(&second), cShape::kPartIid, Word(out), 0, 0) & 0xff) != 0;
+    bool found = (resources->GetResource(*reinterpret_cast<const cGZPersistResourceKey *>(&first), cShape::kPartIid, reinterpret_cast<void **>(out), 0, 0) & 0xff) != 0;
+    if (!found) found = (resources->GetResource(*reinterpret_cast<const cGZPersistResourceKey *>(&second), cShape::kPartIid, reinterpret_cast<void **>(out), 0, 0) & 0xff) != 0;
     manager.ReleaseObject();
     return found;
 }
@@ -343,9 +360,9 @@ void KeepLodPart(cShape *shape, int32_t level)
         const ShapePart *const found = &*it;
         auto *const firstNode = static_cast<cIGeometryNode *>(shape->mParts.front().mObject);
         auto *const foundNode = static_cast<cIGeometryNode *>(found->mObject);
-        const uint32_t *const firstInfo = static_cast<const uint32_t *>(firstNode->GetBoundsInfo());
-        const uint32_t *const info = static_cast<const uint32_t *>(foundNode->GetBoundsInfo());
-        if (info[2] == 0 && firstInfo[2] != 0) foundNode->SetBounds(firstInfo[2], reinterpret_cast<cIGZUnknown *const *>(uintptr_t(firstInfo[3])));
+        const BoundsInfo *const firstInfo = static_cast<const BoundsInfo *>(firstNode->GetBoundsInfo());
+        const BoundsInfo *const info = static_cast<const BoundsInfo *>(foundNode->GetBoundsInfo());
+        if (info->boundsCount == 0 && firstInfo->boundsCount != 0) foundNode->SetBounds(firstInfo->boundsCount, firstInfo->bounds);
     }
     while (shape->mParts.size() > 1) {
         const ShapePart &first = shape->mParts[0];
@@ -440,11 +457,11 @@ nGZEvent::cEventAttributeMap *ObjectGraphRegistry(uint32_t id, const nGZEvent::c
 // An event's record as the game's data holds it (24 bytes, owned in sg/SGEventRecords.h).
 nGZEvent::cEventAttribute GameRecord(const nGZEvent::cEventAttribute &record) { return record; }
 
-// The 20-byte records: the last word is the holder's own.
-nGZEvent::cEventAttribute GameRecord20(const nGZEvent::cEventAttribute &record, uint32_t lastWord)
+// The 20-byte records: the data size is the holder's own.
+nGZEvent::cEventAttribute GameRecord20(const nGZEvent::cEventAttribute &record, uint32_t dataSize)
 {
     nGZEvent::cEventAttribute attribute = GameRecord(record);
-    attribute.mWord14 = lastWord;
+    attribute.mDataSize = dataSize;
     return attribute;
 }
 
@@ -472,7 +489,7 @@ nGZEvent::cEventAttributeMap *__cdecl cShapeBehaviorTraits::RegistryFor(uint32_t
         gShapeRegistry.emplace(*SimpleRegistry(0, &defaults));
         nGZEvent::cEventAttributeMap &map = *gShapeRegistry;
         map[0x9bb24282] = GameRecord20(sgevents::kGeometryNodeUpdated, 4);
-        map[0x2a7e3a48] = GameRecord20(sgevents::kHandleGeometryNodeUpdated, 0xc);
+        map[0x2a7e3a48] = GameRecord20(sgevents::kHandleGeometryNodeUpdated, 12);
         map[0x3d44b140] = GameRecord(sgevents::kMaterialBindingsUpdated);
         map[0xedf79966] = GameRecord(sgevents::kPartCountUpdated);
     }
@@ -482,12 +499,12 @@ nGZEvent::cEventAttributeMap *__cdecl cShapeBehaviorTraits::RegistryFor(uint32_t
 
 void cShapeBehaviorTraits::ResetRegistryForTest() { gShapeRegistry.reset(); }
 
-const char *ShapeObjectName(cIGZUnknown *object)
+const char *ShapeObjectName(cIGZUnknown *part)
 {
-    if (!object) return nullptr;
+    if (!part) return nullptr;
     cISGResource *resource = nullptr;
     const char *name = nullptr;
-    if (object->QueryInterface(cISGResource::kIid, reinterpret_cast<void **>(&resource))) {
+    if (part->QueryInterface(cISGResource::kIid, reinterpret_cast<void **>(&resource))) {
         name = resource->GetName();
         if (name && !*name) name = nullptr;
     }
@@ -523,7 +540,7 @@ bool cShape::QueryInterface(uint32_t iid, void **out)
 // 0xa5d710: the behaviour's, then the two events this shape answers: 0x1d05597b tells the listeners three things in
 // order (a null event 0xdd041f30, the materials updated 0x3d44b140 with the flag set, a null event 0xedf79966), and
 // 0x9bb24282 binds every part's materials again.
-void cShape::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t sender)
+void cShape::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender)
 {
     Node::OnEvent(type, arg1, data, sender);
     if (type == 0x1d05597b) {
@@ -659,7 +676,7 @@ cPersistTypeInfo cShape::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cShape");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -677,9 +694,9 @@ void cShape::Write(ifaces::cIGZPersistWriter *writer)
 
     // The resource manager, held only for the lookup (the original drops its reference at once and uses the pointer).
     RZAutoRef held{nullptr};
-    void *framework = reinterpret_cast<void *>(static_cast<uintptr_t>(RZGetGlobal10C9378())); // receiver: cGZFramework
+    cIGZFrameWork *framework = RZFramework(); // receiver: cGZFramework
     if (framework != nullptr)
-        VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(framework, 0x56b906eu, 0x656b8efcu, &held.mObject);
+        As<ifaces::cGZFramework>(framework)->GetSystemService(0x56b906eu, 0x656b8efcu, &held.mObject);
     cIGZPersistResourceManager *const manager = static_cast<cIGZPersistResourceManager *>(held.mObject);
     held.ReleaseObject();
 
@@ -693,7 +710,7 @@ void cShape::Write(ifaces::cIGZPersistWriter *writer)
             continue;
         }
         // A named part is written by name, and its resource is made known to the resource manager under that key.
-        writer->WriteRZCharStr(const_cast<char *>(name));
+        writer->WriteRZCharStr(name);
         StringKeyParser::Result key{};
         StringKeyParser::ParseKey(&key, std::string(name).c_str(), kKeyType, nullptr);
         cIGZUnknown *const object = mParts[i].mObject;
@@ -701,7 +718,8 @@ void cShape::Write(ifaces::cIGZPersistWriter *writer)
         if (object && object->QueryInterface(cISGResource::kIid, reinterpret_cast<void **>(&resource))) {
             cIGZUnknown *const segment = resource->GetSegment();
             cIGZPersistResource *const persist = resource->GetPersistResource();
-            manager->vf14(persist, &key, segment);
+            manager->SaveResourceTo(persist, *reinterpret_cast<const cGZPersistResourceKey *>(&key),
+                                    reinterpret_cast<cIGZPersistDBSegment *>(segment));
         }
         if (resource) resource->Release();
     }
@@ -710,10 +728,8 @@ void cShape::Write(ifaces::cIGZPersistWriter *writer)
     writer->SetUint32(static_cast<uint32_t>(mBindings.size()));
     for (const auto &binding : mBindings) {
         writer->WriteRZCharStr(
-            reinterpret_cast<char *>(static_cast<uintptr_t>(Dispatch8(const_cast<ServiceCell *>(&binding.first.cell)))));
-        // The info's first word is the material's name text.
-        const MaterialInfo material = materials->GetInfo(binding.second.mMaterial.mIndex);
-        const char *materialName = reinterpret_cast<const char *>(static_cast<uintptr_t>(material.nameHash));
+            binding.first.cell.GetText());
+        const char *materialName = materials->GetInfo(binding.second.mMaterial.mIndex).name;
         std::string text = WrittenMaterialName(materialName ? materialName : "");
         writer->WriteRZCharStr(text.data());
         const uint32_t mask = binding.second.mMask;
@@ -722,7 +738,7 @@ void cShape::Write(ifaces::cIGZPersistWriter *writer)
         writer->SetUint32(groups);
         // ORIGINAL-BUG: the names written are those of bits 0 .. count-1, not of the mask's set bits.
         for (int32_t bit = 0; bit < static_cast<int32_t>(groups); ++bit)
-            writer->WriteRZCharStr(const_cast<char *>(RenderGroupRegistry()->NameOfBit(static_cast<uint32_t>(bit))));
+            writer->WriteRZCharStr(RenderGroupRegistry()->NameOfBit(static_cast<uint32_t>(bit)));
         writer->SetUint32(binding.second.mWord);
     }
 }
@@ -740,42 +756,21 @@ ServiceCell *__cdecl MakeNameCell(ServiceCell *out, const char *name)
 // A draw element as the render's slot 5 hands it out: the format object at +0xc (its slot 3 the format's index), a
 // flag byte at +0x34.
 namespace {
-class cIElementFormat : public cIGZUnknown {
-public:
-    virtual uint32_t FormatIndex() = 0; // 3
-};
-// A material variant as the variant iterators' Get writes it: three key words, then the variant object.
-struct VariantEntry {
-    uint32_t key[3];
-    cIGZUnknown *variant;
-};
-// The variant iterators (cMaterialManager's range of slot 35).
-class cIVariantIterator : public cIGZUnknown {
-public:
-    virtual cIVariantIterator *Clone() = 0;                // 3
-    virtual bool IsEqual(cIGZUnknown *other) = 0;          // 4
-    virtual VariantEntry *Get(VariantEntry *out) = 0;      // 5 (ret 4)
-    virtual void Next() = 0;                               // 6
-};
-// The variant object's slot 9: a record whose first word says whether it is in use and whose byte +0xc is a format.
-using VariantRecordFn = const uint32_t *(__thiscall *)(cIGZUnknown *);
 } // namespace
 
 void __cdecl RequestDrawVariants(cIGeometryRender *render, uint32_t index, int32_t material)
 {
     if (material == -1) return;
-    const uint8_t *const element = reinterpret_cast<const uint8_t *>(render->GetDrawInfo(index));
-    auto *const format = *reinterpret_cast<cIElementFormat *const *>(element + 0xc);
+    const auto *const element = reinterpret_cast<const cGeometryNodeElement *>(render->GetDrawInfo(index));
     uint32_t key[3] = {0, 0, 0};
-    key[2] = (format->FormatIndex() & 0x7f) << 4 | (element[0x34] != 0 ? 1u : 0u);
+    key[2] = (element->mVertexFormat->GetId() & 0x7f) << 4 | (static_cast<uint8_t>(element->mPrepared) != 0 ? 1u : 0u);
     MaterialManager()->GetVariant(uint32_t(material), key, 0, 0, 0);
     const MaterialRange range = MaterialManager()->VariantRange(uint32_t(material));
-    auto *const cursor = static_cast<cIVariantIterator *>(range.cursor);
-    while (!cursor->IsEqual(range.end)) {
-        VariantEntry entry;
-        cursor->Get(&entry);
-        const uint32_t *const record = VirtualSlot<VariantRecordFn>(entry.variant, 9)(entry.variant);
-        if (record[0] != 0) render->IsSupported(reinterpret_cast<const uint8_t *>(record)[0xc]);
+    auto *const cursor = static_cast<cIRenderShaderContextIterator *>(range.cursor);
+    while (!cursor->IsEqual(static_cast<cIRenderShaderContextIterator *>(range.end))) {
+        const MaterialVariantValue entry = cursor->Get();
+        const ShaderInfo *const info = static_cast<cIShader *>(entry.material)->GetInfo();
+        if (info->mFirstPass != nullptr) render->IsSupported(info->mFlags[0]);
         cursor->Next();
     }
     if (range.end) range.end->Release();
@@ -784,6 +779,7 @@ void __cdecl RequestDrawVariants(cIGeometryRender *render, uint32_t index, int32
 }
 
 // The slots return what the originals leave in eax, which no caller reads (zero here).
+// 34 (0xa5f5b0).
 uint32_t cShape::BindMaterial(const char *material, const char *subset)
 {
     BindSubsetMaterial(this, material, subset);
@@ -793,16 +789,14 @@ uint32_t cShape::BindMaterial(const char *material, const char *subset)
     return 0;
 }
 // 35 (0xa5f620): the material bound to every subset name of every part.
-uint32_t cShape::BindMaterialToAllSubsets(uint32_t material)
+uint32_t cShape::BindMaterialToAllSubsets(const char *material)
 {
     for (size_t i = 0; i < mParts.size(); ++i) {
         cGeometrySubsetRange range{};
         static_cast<cIGeometryNode *>(mParts[i].mObject)->GetSubsetNames(&range);
-        auto *const cursor = static_cast<cIGeometrySubsetIterator *>(range.mCursor);
-        while (!cursor->IsEqual(static_cast<cIGeometrySubsetIterator *>(range.mEnd))) {
-            const uint32_t name = cursor->Get();
-            Face()->BindMaterial(reinterpret_cast<const char *>(static_cast<uintptr_t>(material)),
-                                 reinterpret_cast<const char *>(static_cast<uintptr_t>(name)));
+        auto *const cursor = static_cast<cIGeometryNameIterator *>(range.mCursor);
+        while (!cursor->IsEqual(static_cast<cIGeometryNameIterator *>(range.mEnd))) {
+            Face()->BindMaterial(material, cursor->Get());
             cursor->Next();
         }
         if (range.mEnd) range.mEnd->Release();
@@ -811,12 +805,14 @@ uint32_t cShape::BindMaterialToAllSubsets(uint32_t material)
     }
     return 0;
 }
+// 36 (0xa5cad0).
 uint32_t cShape::AddRenderGroup(const char *group, const char *subset)
 {
     const uint32_t bit = static_cast<uint8_t>(RenderGroupRegistry()->BitOfName(group));
     Face()->SetRenderGroupMask(1u << (bit & 0x1f), subset);
     return 0;
 }
+// 37 (0xa5cb10).
 uint32_t cShape::SetRenderGroupMask(uint32_t mask, const char *subset)
 {
     OwnedCell key;
@@ -825,12 +821,14 @@ uint32_t cShape::SetRenderGroupMask(uint32_t mask, const char *subset)
     BindPartMaterials(this);
     return 0;
 }
+// 38 (0xa5f180).
 uint32_t cShape::RemoveRenderGroup(const char *group, const char *subset)
 {
     const uint32_t bit = static_cast<uint8_t>(RenderGroupRegistry()->BitOfName(group));
     Face()->ClearRenderGroupMask(1u << (bit & 0x1f), subset);
     return 0;
 }
+// 39 (0xa5f1c0).
 uint32_t cShape::ClearRenderGroupMask(uint32_t mask, const char *subset)
 {
     OwnedCell key;
@@ -839,6 +837,7 @@ uint32_t cShape::ClearRenderGroupMask(uint32_t mask, const char *subset)
     BindPartMaterials(this);
     return 0;
 }
+// 40 (0xa5f7d0).
 uint32_t cShape::SetSubsetWord(uint32_t word, const char *subset)
 {
     OwnedCell key;
@@ -937,29 +936,26 @@ uint32_t cShape::PrepareSubsetVariants(const char *subset)
     return static_cast<uint32_t>(mParts.back().mMaterials.size());
 }
 static std::vector<ShapePart>::iterator PartToShow(cShape *shape); // below, with slot 57
-// 46 (0xa5c6f0, ret 0x18): with parts, the part to show (the only one, else PartToShow) hands its object's render, the
-// addresses of the part's materials and groups (zero for none groups) and the caller's four words to the sink `**sink` (slot 28, eight
-// words); the two words (`*tablePtr`, `*weightsPtr`, when set) then move on by the first part info's words (+0x3c, +0x34) times
-// four. (The original's cached-service static at 0x10f6308 is written here and read nowhere.)
-uint32_t cShape::QueuePartDraw(uint32_t flags, uint32_t tablePtr, uint32_t weightsPtr, uint32_t transforms, uint32_t sink,
-                               uint32_t detailHandle)
+// 46 (0xa5c6f0, ret 0x18): with parts, the part to show (the only one, else PartToShow) hands its object's render, its
+// materials and groups (null for no groups) and the caller's pointers to the display list `*sink` (slot 28); the two
+// pointers then move on, when set, by the first part info's counts (+0x3c, +0x34). (The original's cached-service static
+// at 0x10f6308 is written here and read nowhere.)
+uint32_t cShape::QueuePartDraw(uint32_t flags, const uint32_t **subsetWords, const float **blendWeights,
+                               const nGZCompGeom::RigidTransform3 *bonePoses, cIDisplayList *const *sink, uint32_t userData)
 {
     if (mParts.empty()) return 0;
     const ShapePart &part = mParts.size() == 1 ? mParts.front() : *PartToShow(this);
     cIGZUnknown *const object = part.mObject;
     if (object == nullptr || part.mMaterials.empty()) return 0;
-    const uint32_t materials = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(part.mMaterials.data()));
-    const uint32_t groups = part.mGroups.empty() ? 0 : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(part.mGroups.data()));
-    void **const sinkObject = reinterpret_cast<void **>(static_cast<uintptr_t>(sink));
-    using SinkFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    const SinkFn put = reinterpret_cast<SinkFn *>(*static_cast<void ***>(*sinkObject))[28];
+    const auto *const materials = reinterpret_cast<const int32_t *>(part.mMaterials.data());
+    const auto *const groups =
+        part.mGroups.empty() ? nullptr : reinterpret_cast<const uint32_t(*)[2]>(part.mGroups.data());
     // (Slot 30 takes no arguments and leaves the stack to the caller, which the original reuses for the next call.)
-    const uint32_t render = Word(static_cast<cIGeometryNode *>(object)->GetRender());
-    put(*sinkObject, render, flags, materials, tablePtr, weightsPtr, groups, transforms, detailHandle);
-    auto *posA = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(tablePtr));
-    auto *posB = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(weightsPtr));
-    if (*posA != 0) *posA += mFirstPartInfo[2] * 4;
-    if (*posB != 0) *posB += mFirstPartInfo[0] * 4;
+    cIGeometryRender *const render = static_cast<cIGeometryNode *>(object)->GetRender();
+    // The display list reads the two pointers through their addresses.
+    (*sink)->AddGeometrySubsets(render, flags, materials, subsetWords, blendWeights, groups, bonePoses, userData);
+    if (*subsetWords != nullptr) *subsetWords += mFirstPartInfo[2];
+    if (*blendWeights != nullptr) *blendWeights += mFirstPartInfo[0];
     return 0;
 }
 // 0xa5db60: the first part of the level (the parts are sorted by level), the end for none.
@@ -969,58 +965,60 @@ std::vector<ShapePart>::iterator cShape::FindPartRange(int32_t lod)
                                         [](const ShapePart &part, int32_t value) { return part.mLod < value; });
     return first != mParts.end() && first->mLod == lod ? first : mParts.end();
 }
-// 47 and 48 (0xa5d430, one body): the object of the part at the level, zero for none.
-uint32_t cShape::PartObjectAtLod(uint32_t lod)
+// 47 and 48 (0xa5d430, one body): the object of the part at the level, null for none.
+cIGZUnknown *cShape::PartObjectAtLod(uint32_t lod)
 {
     if (!mParts.empty()) {
         const auto it = FindPartRange(static_cast<int32_t>(lod));
-        if (it != mParts.end()) return Word(it->mObject);
+        if (it != mParts.end()) return it->mObject;
     }
-    return 0;
+    return nullptr;
 }
-uint32_t cShape::PartObjectAtLod2(uint32_t lod) { return PartObjectAtLod(lod); }
-uint32_t cShape::FirstPartObject() { return reinterpret_cast<cShapeIShapeSubobject *>(Face())->FirstRecordWord(); }
-uint32_t cShape::FirstPartObject2() { return reinterpret_cast<cShapeIShapeSubobject *>(Face())->FirstRecordWord(); }
+cIGZUnknown *cShape::PartObjectAtLod2(uint32_t lod) { return PartObjectAtLod(lod); }
+cIGZUnknown *cShape::FirstPartObject()
+{
+    return reinterpret_cast<cShapeIShapeSubobject *>(Face())->FirstPartObject();
+}
+cIGZUnknown *cShape::FirstPartObject2() { return FirstPartObject(); }
 // 51 (0xa5f540, ret 8): the levels become the `count` words at `levels`.
-uint32_t cShape::SetLods(uint32_t count, uint32_t levels)
+uint32_t cShape::SetLods(uint32_t count, const int32_t *levels)
 {
     mLods.resize(count, 0);
-    const auto *words = reinterpret_cast<const int32_t *>(static_cast<uintptr_t>(levels));
-    for (uint32_t i = 0; i < count; ++i) mLods[i] = words[i];
+    for (uint32_t i = 0; i < count; ++i) mLods[i] = levels[i];
     return 0;
 }
 // 0xa5d7f0 (ret 4): eight words for the renderer: the first part's record, its first material, the part count and the
 // first part's bounds word (none without parts).
-uint32_t cShape::GetRenderInfo(void *out)
+void *cShape::GetRenderInfo(void *out)
 {
-    auto *words = static_cast<uint32_t *>(out);
+    auto *const info = static_cast<cShapeLodInfo *>(out);
     const ShapePart *first = mParts.empty() ? nullptr : &mParts.front();
-    uint32_t materials = 0;
-    uint32_t bounds = 0;
+    const uint32_t *materials = nullptr;
+    nGZCompGeom::cIBound *const *bounds = nullptr;
     if (first) {
-        if (!first->mMaterials.empty()) materials = Word(first->mMaterials.data());
-        const auto *info = static_cast<cIGeometryNode *>(first->mObject)->GetBoundsInfo();
-        bounds = static_cast<const uint32_t *>(info)[3];
+        if (!first->mMaterials.empty()) materials = reinterpret_cast<const uint32_t *>(first->mMaterials.data());
+        const auto *record = static_cast<const BoundsInfo *>(static_cast<cIGeometryNode *>(first->mObject)->GetBoundsInfo());
+        bounds = reinterpret_cast<nGZCompGeom::cIBound *const *>(record->bounds);
     }
-    words[0] = mFirstPartInfo[2];
-    words[1] = materials;
-    words[2] = mFirstPartInfo[0];
-    words[3] = mFirstPartInfo[1];
-    words[4] = uint32_t(mParts.size());
-    words[5] = mFirstPartInfo[3];
-    words[6] = mFirstPartInfo[4];
-    words[7] = bounds;
-    return Word(out);
+    info->mDetailKey = mFirstPartInfo[2];
+    info->mMaterialIndices = materials;
+    info->mMorphCount = mFirstPartInfo[0];
+    info->mTransformCount = mFirstPartInfo[1];
+    info->mPartCount = uint32_t(mParts.size());
+    info->mUnidentified14 = mFirstPartInfo[3];
+    info->mRestTransforms = std::bit_cast<const nGZCompGeom::RigidTransform3 *>(mFirstPartInfo[4]); // a record word
+    info->mPartBounds = bounds;
+    return out;
 }
-// 53 (0xa5cfd0, ret 4): the name text of the material bound to the subset, zero for none.
-uint32_t cShape::MaterialNameOf(const char *subset)
+// 53 (0xa5cfd0, ret 4): the name text of the material bound to the subset, null for none.
+const char *cShape::MaterialNameOf(const char *subset)
 {
     OwnedCell key;
     OpenNameCell(key.cell, subset);
     const auto found = mBindings.find(key);
-    if (found == mBindings.end()) return 0;
+    if (found == mBindings.end()) return nullptr;
     const MaterialInfo info = MaterialManager()->GetInfo(found->second.mMaterial.mIndex);
-    return info.nameHash; // (the info's first word is the name text)
+    return info.name;
 }
 // 54 (0xa5f840, ret 8: returns out): the range of the subset's bindings (cursor, begin, end; each counted for the
 // caller), every binding for a null subset. The end iterator is made first. (The original reaches begin's slots without
@@ -1037,7 +1035,7 @@ void FillBindingRange(cIGZUnknown **out, cSubsetBindingIterator *begin, cSubsetB
     if (end) end->AddRef();
 }
 } // namespace
-uint32_t cShape::GetSubsetBindings(void *out, const char *subset)
+void *cShape::GetSubsetBindings(void *out, const char *subset)
 {
     auto *const range = static_cast<cIGZUnknown **>(out);
     if (subset) {
@@ -1050,30 +1048,28 @@ uint32_t cShape::GetSubsetBindings(void *out, const char *subset)
         cSubsetBindingIterator *const end = new cSubsetBindingIterator(mBindings.end());
         FillBindingRange(range, new cSubsetBindingIterator(mBindings.begin()), end);
     }
-    return Word(out);
+    return out;
 }
 // 0xa5e1d0 (ret 8): the name of the part at a level, as a counted cell written to out (the none-cell when no part has it).
-uint32_t cShape::GetPartNameAtLod(uint32_t a, uint32_t b)
+OwnedCell *cShape::GetPartNameAtLod(OwnedCell *out, int32_t lod)
 {
-    auto *out = reinterpret_cast<OwnedCell *>(static_cast<uintptr_t>(a));
     for (const ShapePartName &name : mPartNames) {
-        if (name.mLod == static_cast<int32_t>(b)) {
+        if (name.mLod == lod) {
             new (out) OwnedCell(name.mName);
-            return a;
+            return out;
         }
     }
     new (out) OwnedCell(CountedCell(0xffffffffu));
-    return a;
+    return out;
 }
 
 // 56 (0xa5dca0): the vector of words (begin, end, capacity) becomes the parts' levels.
-uint32_t cShape::GetPartLods(uint32_t out)
+uint32_t cShape::GetPartLods(ShapeLodVector *out)
 {
     // The caller owns the vector and its code frees it: the blocks come from the allocator service, as the original grows
     // it, never operator new (that crashed CAS sim creation, 2026-11-01: the game's free of a CRT block).
-    using LevelVector = std::vector<int32_t, GZServiceAllocator<int32_t>>;
-    static_assert(sizeof(LevelVector) == 12, "begin, end, capacity");
-    auto &levels = *reinterpret_cast<LevelVector *>(static_cast<uintptr_t>(out));
+    static_assert(sizeof(ShapeLodVector) == 12, "begin, end, capacity");
+    ShapeLodVector &levels = *out;
     levels.resize(mParts.size());
     for (size_t i = 0; i < mParts.size(); ++i) levels[i] = mParts[i].mLod;
     return 0;
@@ -1098,15 +1094,11 @@ uint32_t cShape::GetShownLod()
     if (mParts.size() == 1) return static_cast<uint32_t>(mParts.front().mLod);
     return static_cast<uint32_t>(PartToShow(this)->mLod);
 }
-uint32_t cShape::QueryPair(void *out, uint32_t a)
+void *cShape::QueryPair(void *out, uint32_t a)
 {
-    return Word(reinterpret_cast<cShapeIShapeSubobject *>(Face())->QueryPair(out, a));
+    return reinterpret_cast<cShapeIShapeSubobject *>(Face())->QueryPair(out, a);
 }
 namespace {
-struct BoundsInfo {
-    int32_t count;
-    nGZCompGeom::BoundBox *boxes;
-};
 // A part box counts when no axis has its minimum above its maximum (a NaN does not make it empty).
 bool BoxUsable(const nGZCompGeom::BoundBox &box)
 {
@@ -1125,38 +1117,36 @@ void GrowByOrigin(nGZCompGeom::BoundBox *target)
 
 // 59 (0xa5d590, ret 0x10): grows the box `target` by the first part's bounds boxes (at most `count`) that are usable, each
 // carried by that index's rigid transform of `rigids` (0x1c apiece) after the transform `base`; the origin without parts.
-uint32_t cShape::GrowBoxByPartsMoved(uint32_t target, uint32_t base, uint32_t count, uint32_t rigids)
+uint32_t cShape::GrowBoxByPartsMoved(nGZCompGeom::BoundBox *target, const nGZCompGeom::RigidTransform3 *base,
+                                     uint32_t count, const nGZCompGeom::RigidTransform3 *rigids)
 {
-    auto *const box = reinterpret_cast<nGZCompGeom::BoundBox *>(static_cast<uintptr_t>(target));
     if (mParts.empty()) {
-        GrowByOrigin(box);
+        GrowByOrigin(target);
         return 0;
     }
     const BoundsInfo &info = FirstPartBounds(this);
     int32_t n = std::min<int32_t>(static_cast<int32_t>(count), info.count);
-    const auto *rigid = reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(static_cast<uintptr_t>(rigids));
-    const auto *from = reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(static_cast<uintptr_t>(base));
+    const nGZCompGeom::RigidTransform3 *rigid = rigids;
     for (int32_t i = 0; i < n; ++i, ++rigid) {
         if (!BoxUsable(info.boxes[i])) continue;
         nGZCompGeom::RigidTransform3 placed = *rigid;
-        placed.Compose(from);
+        placed.Compose(base);
         nGZCompGeom::ConvexBox moved;
         static_cast<nGZCompGeom::BoundBox &>(moved) = info.boxes[i];
-        box->Grow(*moved.TransformRigid(&placed));
+        target->Grow(*moved.TransformRigid(&placed));
     }
     return 0;
 }
 // 60 (0xa5d4f0, ret 4): grows the box `target` by the first part's usable bounds boxes; the origin without parts.
-uint32_t cShape::GrowBoxByParts(uint32_t target)
+uint32_t cShape::GrowBoxByParts(nGZCompGeom::BoundBox *target)
 {
-    auto *const box = reinterpret_cast<nGZCompGeom::BoundBox *>(static_cast<uintptr_t>(target));
     if (mParts.empty()) {
-        GrowByOrigin(box);
+        GrowByOrigin(target);
         return 0;
     }
     const BoundsInfo &info = FirstPartBounds(this);
     for (int32_t i = 0; i < info.count; ++i)
-        if (BoxUsable(info.boxes[i])) box->Grow(info.boxes[i]);
+        if (BoxUsable(info.boxes[i])) target->Grow(info.boxes[i]);
     return 0;
 }
 

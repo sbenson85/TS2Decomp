@@ -1,33 +1,36 @@
 #include "ts/cTSEffectCheats.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/CommandParser.h"
+#include "gz/PadSlots.h"
 #include "gz/cArguments.h"
+#include "gz/cFileParser.h"
+#include "gz/cGZPersistResourceManager.h"
+#include "gz/cIBaseParser.h"
+#include "gz/cIGZFrameWork.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "rz/RZAutoRef.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cRZString.h"
+#include "ts/EditorLaunch.h"
 #include "ts/EffectsTransform.h"
 #include "ts/cTSEffectsManager.h"
+#include "ts/cTSEffectsParser.h"
+#include "ts/cTSEffectsResource.h"
+#include "ts/cTSOverlayManager.h"
+#include "ts/cTSVisualEffect.h"
 
 #include <new>
 #include <string>
 #include <utility>
 
-// The effects cheats (lane YB). The option parser is the game's (CheatOptionSpec: every member an OriginalFunction); the
-// editor helpers the `-edit` option calls (0xbc9c00, 0x1b14c5) are not ours yet either. Calls follow the originals' order,
+// The effects cheats (lane YB). The option parser is ts/CheatOptionSpec.h, the editor helpers the `-edit` option calls are
+// ts/EditorLaunch.h. Calls follow the originals' order,
 // including their re-reads of the effect slot before each call.
 
 using nGZCommandParser::cIArguments;
+using nGZCommandParser::cIBaseParser;
 
 namespace {
-
-// The game's option parser members.
-using SpecCtorFn = void(__thiscall *)(CheatOptionSpec *, uint32_t);
-using SpecDtorFn = void(__thiscall *)(CheatOptionSpec *);
-using SpecDefineFn = void(__cdecl *)(CheatOptionSpec *, const char *, ...);
-using SpecParseFn = void(__thiscall *)(CheatOptionSpec *, cIArguments *, void *);
-using SpecHelpFn = const char *(__thiscall *)(CheatOptionSpec *, const char *, uint32_t);
 
 // A named value of an option type (`:managerState`, `:overlayType`): the parser keeps the table, so it is static.
 struct EnumValue {
@@ -37,11 +40,9 @@ struct EnumValue {
 const EnumValue kManagerStates[] = {{"active", 0}, {"inactive", 1}, {"pause", 2}, {"hidden", 3}, {nullptr, 0}};
 const EnumValue kOverlayTypes[] = {{"terrain", 0}, {"water", 1}, {nullptr, 0}};
 
-// The visual effect's slots past cITSVisualEffect's that the effect cheat calls (cTSVisualEffect's 9-14).
+// The visual effect's slots past cITSVisualEffect's that the effect cheat calls (cTSVisualEffect's 11-14).
 class cITSVisualEffectControls : public cITSVisualEffect {
 public:
-    virtual void UpdateInside(const fx::EffectsTransform *parent) = 0;              // 9
-    virtual void UpdateFrom(const fx::EffectsTransform *local) = 0;                 // 10
     virtual void SetParameters(uint32_t a, uint32_t b) = 0;                         // 11
     virtual bool EventAlias(uint32_t kind, const float *values, uint32_t count) = 0; // 12 (count of vec3s)
     virtual bool Event(uint32_t kind, const float *values, uint32_t count) = 0;      // 13
@@ -53,16 +54,20 @@ cITSVisualEffectControls *Controls(cITSVisualEffect *effect)
     return static_cast<cITSVisualEffectControls *>(effect);
 }
 
-// A cRZString on the stack, built and destroyed by the hook-shaped members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const char *text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
+// Minimal typed views for interfaces whose full headers are not defined yet.
+class BccTerrainView : public padslots::PadAfter<cIGZUnknown, 4> {
+public:
+    virtual cITSEffectMap *GetTerrain(uint32_t kind) = 0; // slot 7
+};
+
+class OverlayOwnerView : public padslots::PadAfter<cIGZUnknown, 23> {
+public:
+    virtual cITSOverlayManager *GetOverlayManager(int32_t type) = 0; // slot 26
+};
+
+class OverlayServiceView : public padslots::PadAfter<cIGZUnknown, 1> {
+public:
+    virtual OverlayOwnerView *GetOverlayOwner() = 0; // slot 4
 };
 
 // A framework service (the service object's slot 5) held for a scope: released once, explicitly or at the end of the scope
@@ -72,9 +77,8 @@ template <class Holder> struct HeldService {
     bool released = false;
     HeldService(uint32_t classId, uint32_t interfaceId)
     {
-        if (void *framework = GetServiceObject())
-            VirtualSlot<bool(__thiscall *)(void *, uint32_t, uint32_t, void **)>(framework, 5)(framework, classId,
-                                                                                             interfaceId, &ref.mObject);
+        if (cIGZFrameWork *framework = RZFramework())
+            framework->GetSystemService(classId, interfaceId, &ref.mObject);
     }
     void Release()
     {
@@ -96,43 +100,10 @@ constexpr uint32_t kOverlayInterface = 0x4af76d8c;
 
 } // namespace
 
-// ---- CheatOptionSpec: the game's members ----
-
-CheatOptionSpec::CheatOptionSpec(uint32_t mode)
-{
-    OriginalFunction<SpecCtorFn, 0xaf88a0>()(this, mode);
-}
-
-CheatOptionSpec::~CheatOptionSpec()
-{
-    OriginalFunction<SpecDtorFn, 0x2b3ef0>()(this);
-}
-
-void CheatOptionSpec::Parse(cIArguments *args, void *parser)
-{
-    OriginalFunction<SpecParseFn, 0xafb500>()(this, args, parser);
-}
-
-const char *CheatOptionSpec::Help(const char *name, uint32_t index)
-{
-    return OriginalFunction<SpecHelpFn, 0xafa670>()(this, name, index);
-}
-
-// ---- the cheat family's QueryInterface ----
-
-bool CheatQueryInterface(nGZCommandParser::cICommand *self, uint32_t iid, void **out)
-{
-    if (!out) return false;
-    if (iid != 1 && iid != cCheatCommand::kIid) return false;
-    *out = self;
-    self->AddRef();
-    return true;
-}
-
 // ---- effect ----
 
 cTSEffectCheat::cTSEffectCheat(cITSEffectsManager *manager)
-    : mManager(static_cast<cTSEffectsManager *>(manager)), mSpec(1)
+    : mManager(static_cast<cTSEffectsManager *>(manager)), mSpec(true)
 {
     // ORIGINAL-BUG: -texture is declared `string` (type 6: the parser std::string-assigns through the pointer, 0xafb8c7)
     // on mTexture, a const char *. The assignment treats +0xac..+0xc3 as a std::string: "reggrid2" as its pointer, the
@@ -140,28 +111,29 @@ cTSEffectCheat::cTSEffectCheat(cITSEffectsManager *manager)
     // "reggrid2" literal (read-only: the game faults); text no longer than a smaller capacity lands in the bytes at +0xac
     // (the pointer becomes characters); otherwise it grows on the heap (leaked), the slot becomes the text's length and the
     // frame the new capacity. Kept: the parser is the game's, and the declaration is what the game passes it.
-    OriginalFunction<SpecDefineFn, 0xaf90e0>()(
-        &mSpec, "Starts the named effect, or, with no arguments, stops the current effect.",
+    // DEVIATION(prose): 0xbc46d0 our wording
+    mSpec.Define(
+        "Runs an effect by name; a bare command stops the current one.",
         "[<effectName:cstring>]", &mName,
-        "Set the current effect and start it, or stop the current effect, if no effect name or options given.",
+        "Picks and starts an effect; with neither a name nor options, stops the current one.",
         "-pos^ <x:float> <y:float> [<z:float>^]", kPos, &mPosition[0], &mPosition[1], &mPosition[2], kPosZ,
-        "Where to place the effect, or move the current effect",
+        "Position for the new or current effect",
         "-id <n:int>", &mId,
-        "Apply this command to effect slot 'n'. The default slot is 0. This can be used to run several effects "
-        "simultaneously.",
-        "-start^", kStart, "(Re)start current effect.",
-        "-stop^", kStop, "Stop current effect.",
-        "-hard^", kHard, "Modifier on -start or -stop.",
-        "-soft^", kSoft, "Modifier on -start or -stop.",
-        "-clear^", kClear, "Drop reference to the current effect. (for testing.)",
-        "-edit^", kEdit, "If file location tracking is on, open effect in editor",
-        "-texture^ <name:string>", kTexture, &mTexture, "Set an override texture for the current effect.",
-        "-frame^ <n:int>", kFrame, &mFrame, "Select the given texture particle frame.",
-        "-state^ <n:int>", kState, &mState, "Select the given state. (See the effect 'states' command).",
+        "Act on effect slot n (0 unless given), so that several effects "
+        "can run at once.",
+        "-start^", kStart, "Play the current effect from the start.",
+        "-stop^", kStop, "End the current effect.",
+        "-hard^", kHard, "Changes how -start and -stop act.",
+        "-soft^", kSoft, "Soft mode for -start and -stop.",
+        "-clear^", kClear, "Let go of the current effect (a testing aid).",
+        "-edit^", kEdit, "Edit the effect's source, when locations are tracked",
+        "-texture^ <name:string>", kTexture, &mTexture, "Replace the current effect's texture.",
+        "-frame^ <n:int>", kFrame, &mFrame, "Show one frame of the particle texture.",
+        "-state^ <n:int>", kState, &mState, "Switch to a state (the 'states' command lists them).",
         "-attract^ <strength:float> [<position:vector3>^]", kAttract, &mAttractStrength, &mAttractPosition,
-        kAttractPosition, "Set the attractor strength/position for the current effect.",
-        "-paused^ <bool>", kPaused, &mPaused, "Set whether current effect is paused.",
-        "-hidden^ <bool>", kHidden, &mHidden, "Set whether current effect is hidden.",
+        kAttractPosition, "Pull the current effect toward a point with a strength.",
+        "-paused^ <bool>", kPaused, &mPaused, "Pause or resume the current effect.",
+        "-hidden^ <bool>", kHidden, &mHidden, "Hide or show the current effect.",
         0);
 }
 
@@ -185,11 +157,11 @@ void cTSEffectCheat::Execute(cIArguments *args)
     mPosition[1] = 0.0f;
     mPosition[2] = 0.0f;
     mId = 0;
-    mSpec.Parse(args, mParser);
+    mSpec.Parse(args, static_cast<cIBaseParser *>(mParser));
 
     cITSEffectsManager *manager = mManager;
     // The terrain (the BCC's slot 7 with 0): its bounds centre a new effect, its height places one.
-    void *terrain = VirtualCall<void *(__thiscall *)(void *, uint32_t), 7>(manager->GetBCC(), 0u);
+    cITSEffectMap *terrain = static_cast<BccTerrainView *>(manager->GetBCC())->GetTerrain(0u);
 
     if (mName) {
         if (mId < mEffects.size()) {
@@ -208,8 +180,7 @@ void cTSEffectCheat::Execute(cIArguments *args)
             if (manager->CreateVisualEffect(mName, reinterpret_cast<void **>(mEffects[mId].Address()))) {
                 if (!mSpec.Has(kPos) && terrain) {
                     float left, top, right, bottom;
-                    VirtualCall<void(__thiscall *)(void *, float *, float *, float *, float *), 3>(terrain, &left, &top,
-                                                                                                    &right, &bottom);
+                    terrain->GetBounds(&left, &top, &right, &bottom);
                     mPosition[0] = (left + right) * 0.5f;
                     mPosition[1] = (top + bottom) * 0.5f;
                     mSpec.mBits |= 1u << kPos;
@@ -223,12 +194,12 @@ void cTSEffectCheat::Execute(cIArguments *args)
     // with an `-id` past the slots) reads past the vector (an empty one: a null read).
     if (mSpec.Has(kPos) && mEffects.data()[mId].Get()) {
         if (!mSpec.Has(kPosZ)) {
-            if (terrain && VirtualCall<bool(__thiscall *)(void *, float, float), 4>(terrain, mPosition[0], mPosition[1]))
-                mPosition[2] = VirtualCall<float(__thiscall *)(void *, float, float), 5>(terrain, mPosition[0], mPosition[1]);
+            if (terrain && terrain->Contains(mPosition[0], mPosition[1]))
+                mPosition[2] = terrain->GetHeight(mPosition[0], mPosition[1]);
             // The up axis (the manager's +0xaf8): the height goes to y for 1, to x for 0.
-            if (mManager->mWordAF8 == 1)
+            if (mManager->mUnidentifiedAF8 == 1)
                 std::swap(mPosition[1], mPosition[2]);
-            else if (mManager->mWordAF8 == 0)
+            else if (mManager->mUnidentifiedAF8 == 0)
                 std::swap(mPosition[0], mPosition[2]);
         }
         fx::EffectsTransform placement;
@@ -243,19 +214,18 @@ void cTSEffectCheat::Execute(cIArguments *args)
     }
 
     if (mSpec.Has(kEdit) && mName) {
-        void *renderer = mManager->mRenderer.mObject;
-        if (const char *location =
-                VirtualCall<const char *(__thiscall *)(void *, const char *, uint32_t), 5>(renderer, mName, 1u)) {
+        cITSEffectsParser *renderer = mManager->mRenderer.mObject;
+        if (const char *location = renderer->FindLocation(mName, 1)) {
             // "file:line": the file opened in the editor at the line, else the file shown.
-            LocalString file(location);
-            LocalString line;
-            const size_t colon = file.s.mString.rfind(':');
+            cRZString file(location);
+            cRZString line;
+            const size_t colon = file.mString.rfind(':');
             if (colon != std::string::npos) {
-                line.s.mString.assign(file.s.mString, colon + 1, std::string::npos);
-                file.s.mString.resize(colon);
+                line.mString.assign(file.mString, colon + 1, std::string::npos);
+                file.mString.resize(colon);
             }
-            if (!OriginalFunction<bool(__cdecl *)(const char *, const char *), 0xbc9c00>()(file.s.Data(), line.s.Data()))
-                OriginalFunction<void(__cdecl *)(const char *), 0x1b14c5>()(file.s.Data());
+            if (!editor::OpenInEditor(file.Data(), line.Data()))
+                editor::ShowFile(file.Data());
         }
     }
 
@@ -263,7 +233,7 @@ void cTSEffectCheat::Execute(cIArguments *args)
         if (mSpec.Has(kTexture)) {
             void *memory = ::operator new(sizeof(cRZString));
             cRZString *texture = memory ? static_cast<cRZString *>(memory)->Construct(mTexture) : nullptr;
-            Controls(mEffects.data()[mId].Get())->SetResource(0, reinterpret_cast<cIGZUnknown *>(texture));
+            Controls(mEffects.data()[mId].Get())->SetResource(0, texture);
         }
         if (mSpec.Has(kFrame)) {
             const float frame = static_cast<float>(mFrame);
@@ -286,31 +256,32 @@ void cTSEffectCheat::Execute(cIArguments *args)
 // ---- effectsManager ----
 
 cTSEffectsManagerCheat::cTSEffectsManagerCheat(cITSEffectsManager *manager)
-    : mManager(static_cast<cTSEffectsManager *>(manager)), mSpec(1)
+    : mManager(static_cast<cTSEffectsManager *>(manager)), mSpec(true)
 {
     mBoundsSchema = -1;
-    OriginalFunction<SpecDefineFn, 0xaf90e0>()(
-        &mSpec, "Used to control the effect manager and global effect settings.",
+    // DEVIATION(prose): 0xbc4fb0 our wording
+    mSpec.Define(
+        "Manages the effects system and its global settings.",
         ":managerState", kManagerStates,
-        "", "Used for querying and controlling the effects manager.",
-        "-stats^", kStats, "Lists various effect system statistics",
-        "-listActive^ [<pattern:cstring>]", kListActive, &mPattern, "Lists all active effects",
-        "-list^ [<pattern:cstring>]", kList, &mPattern, "Lists all or specified effects",
+        "", "Query or steer the effects manager.",
+        "-stats^", kStats, "Print effect system figures",
+        "-listActive^ [<pattern:cstring>]", kListActive, &mPattern, "Show the running effects",
+        "-list^ [<pattern:cstring>]", kList, &mPattern, "Show effects, all or matching",
         "-where^ [<pattern:cstring>]", kWhere, &mPattern,
-        "Lists specified effects and shows where in the script files they come from",
-        "-locationInfo^", kLocationInfo, "Enables gathering of effect locations",
-        "-kill^ [<pattern:cstring>]", kKill, &mPattern, "Kill any orphaned effects, or, with pattern, the named effects",
-        "-showBounds^ <on:bool>", kShowBounds, &mShowBounds, "Show particle system bounds",
-        "-boundsSchema^ <id:int>", kBoundsSchema, &mBoundsSchema, "Set particle bounding box schema",
-        "-showColliders^ <on:bool>", kShowColliders, &mShowColliders, "Show particle colliders",
-        "-noAlpha^ <on:bool>", kNoAlpha, &mNoAlpha, "Force no alpha in particles -- makes amount of overdraw clearer",
-        "-appFlag^ <flag:int> <setting:bool>", kAppFlag, &mAppFlag, &mAppFlagSetting, "Set the given application flag",
-        "-memStats^", kMemStats, "Lists various memory statistics",
-        "-version^", kVersion, "Print current effects script version",
-        "-v^", kVersion, "Shorthand for -version",
-        "-save^", kSave, "Save any resource sections",
-        "-load^", kLoad, "Load effects from resource ID 1",
-        "-state^ <managerState>", kState, &mManagerState, "Set effects manager state",
+        "Show matching effects with the script lines defining them",
+        "-locationInfo^", kLocationInfo, "Start recording where effects are defined",
+        "-kill^ [<pattern:cstring>]", kKill, &mPattern, "End orphaned effects, or those matching the pattern",
+        "-showBounds^ <on:bool>", kShowBounds, &mShowBounds, "Draw the bounds of particle systems",
+        "-boundsSchema^ <id:int>", kBoundsSchema, &mBoundsSchema, "Choose the particle box scheme",
+        "-showColliders^ <on:bool>", kShowColliders, &mShowColliders, "Draw what particles collide with",
+        "-noAlpha^ <on:bool>", kNoAlpha, &mNoAlpha, "Draw particles opaque, to make overdraw visible",
+        "-appFlag^ <flag:int> <setting:bool>", kAppFlag, &mAppFlag, &mAppFlagSetting, "Change one application flag",
+        "-memStats^", kMemStats, "Print memory use figures",
+        "-version^", kVersion, "Show the effects script version",
+        "-v^", kVersion, "Same as -version",
+        "-save^", kSave, "Write out resource sections",
+        "-load^", kLoad, "Read effects back from resource 1",
+        "-state^ <managerState>", kState, &mManagerState, "Change the manager's state",
         0);
 }
 
@@ -329,13 +300,13 @@ const char *cTSEffectsManagerCheat::GetHelp(uint32_t index)
 void cTSEffectsManagerCheat::Execute(cIArguments *args)
 {
     mPattern = nullptr;
-    mSpec.Parse(args, mParser);
+    mSpec.Parse(args, static_cast<cIBaseParser *>(mParser));
     cITSEffectsManager *manager = mManager;
 
     if (mSpec.Has(kStats)) {
-        LocalString text;
-        manager->PrintStats(&text.s);
-        cTSEffectsManager::SendText(text.s.Data());
+        cRZString text;
+        manager->PrintStats(&text);
+        cTSEffectsManager::SendText(text.Data());
     }
 
     if (mSpec.Has(kListActive)) {
@@ -344,12 +315,13 @@ void cTSEffectsManagerCheat::Execute(cIArguments *args)
         std::vector<fx::EffectListEntry> list;
         manager->ListActive(&list, mPattern);
         for (size_t i = 0; i < list.size(); ++i) {
-            cIGZUnknown *effect = list[i].mObject;
+            const auto effect = [&list, i] {
+                return static_cast<cTSVisualEffect *>(static_cast<cITSVisualEffect *>(list[i].mObject));
+            };
             uint8_t counters[0x30] = {};
-            VirtualCall<void(__thiscall *)(void *, void *, void *), 5>(reinterpret_cast<uint8_t *>(effect) + 4, nullptr,
-                                                                      counters);
-            VirtualCall<bool(__thiscall *)(void *), 20>(list[i].mObject);
-            VirtualCall<bool(__thiscall *)(void *), 21>(list[i].mObject);
+            static_cast<cITSComponentEffect *>(effect())->AddToScene(nullptr, counters);
+            effect()->IsFlag0();
+            effect()->IsFlag1();
         }
     }
 
@@ -357,7 +329,7 @@ void cTSEffectsManagerCheat::Execute(cIArguments *args)
         // Location gathering (flag 1), and the parser told (its slot 8).
         if (!manager->GetFlag(1)) {
             manager->SetFlag(1, true);
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 8>(mManager->mParser.Get(), 1u);
+            static_cast<nGZCommandParser::cIFileParser *>(mManager->mParser.Get())->SetDirty(true);
         }
     }
 
@@ -376,16 +348,15 @@ void cTSEffectsManagerCheat::Execute(cIArguments *args)
         }
     }
 
-    uint8_t *settings = reinterpret_cast<uint8_t *>(&mManager->mHalfB50);
-    if (mSpec.Has(kShowBounds)) settings[0] = mShowBounds;
+    if (mSpec.Has(kShowBounds)) mManager->mShowBounds = mShowBounds;
     // kBoundsSchema: the original hands mBoundsSchema to an empty function (0x140fe0); nothing happens.
-    if (mSpec.Has(kShowColliders)) settings[1] = mShowColliders;
-    if (mSpec.Has(kNoAlpha)) mManager->mByteB52 = mNoAlpha;
+    if (mSpec.Has(kShowColliders)) mManager->mShowColliders = mShowColliders;
+    if (mSpec.Has(kNoAlpha)) mManager->mNoAlpha = mNoAlpha;
 
     if (mSpec.Has(kState)) manager->SetState(mManagerState);
 
     if (mSpec.Has(kAppFlag)) {
-        if (static_cast<uint32_t>(mAppFlag) > 0x1f) nGZCommandParser::ThrowFormatted("invalid flag");
+        if (static_cast<uint32_t>(mAppFlag) > 0x1f) throw nGZCommandParser::cError("invalid flag");
         manager->SetDebugBit(static_cast<uint32_t>(mAppFlag), mAppFlagSetting);
     }
 
@@ -400,41 +371,41 @@ void cTSEffectsManagerCheat::Execute(cIArguments *args)
     }
 
     if (mSpec.Has(kVersion)) {
-        LocalString text;
-        text.s.Sprintf("Manager: %d\nScript: %d\nBrushes: %d\nCameras: %d\nDecals: %d\nGame: %d\nLights: %d\n"
+        cRZString text;
+        text.Sprintf("Manager: %d\nScript: %d\nBrushes: %d\nCameras: %d\nDecals: %d\nGame: %d\nLights: %d\n"
                        "MetaParticles: %d\nModels: %d\nParticles: %d\nScreens: %d\nScrubbers: %d\nSequences: %d\n"
                        "Sounds: %d\nWater: %d\n",
                        2, 0x16, 1, 1, 1, 1, 1, 4, 1, 0xb, 1, 1, 1, 1, 1);
-        cTSEffectsManager::SendText(text.s.Data());
+        cTSEffectsManager::SendText(text.Data());
     }
 
     if (mSpec.Has(kSave)) {
         // The renderer given the resource manager (its slot 2), the parser's answer shown, the renderer's manager cleared.
-        void *renderer = mManager->mRenderer.mObject;
+        cITSEffectsParser *renderer = mManager->mRenderer.mObject;
         {
             HeldService<RZAutoRef> resources(kResourceClass, kResourceInterface);
-            VirtualCall<void(__thiscall *)(void *, void *), 2>(renderer, resources.ref.mObject);
+            renderer->SetResourceManager(static_cast<cIGZUnknown *>(resources.ref.mObject));
             resources.Release();
         }
-        void *parser = mManager->mParser.Get();
+        auto *parser = static_cast<nGZCommandParser::cIFileParser *>(mManager->mParser.Get());
         const char *text = nullptr;
-        if (!VirtualCall<bool(__thiscall *)(void *), 7>(parser)) {
-            void *state = VirtualCall<void *(__thiscall *)(void *), 9>(mManager->mParser.Get());
-            text = VirtualCall<const char *(__thiscall *)(void *), 44>(state);
+        if (!parser->RunFiles()) {
+            cIBaseParser *state = parser->GetParser();
+            text = state->GetText();
         }
         cTSEffectsManager::SendText(text);
-        VirtualCall<void(__thiscall *)(void *, void *), 2>(mManager->mRenderer.mObject, nullptr);
+        mManager->mRenderer.mObject->SetResourceManager(nullptr);
     }
 
     if (mSpec.Has(kLoad)) {
         // The main effects resource (its key, of type 0xca51189b) loaded into the collection, cleared first.
         HeldService<RZAutoRef> resources(kResourceClass, kResourceInterface);
-        const uint32_t key[4] = {0xea5118b0, 0xea5118b1, 1, 0};
+        const cGZPersistResourceKey key{0xea5118b0, 0xea5118b1, 1, 0};
         fx::CountedRef<cIGZUnknown> resource;
-        if (VirtualCall<bool(__thiscall *)(void *, const void *, uint32_t, void **, uint32_t, uint32_t), 5>(
-                resources.ref.mObject, key, 0xca51189bu, reinterpret_cast<void **>(resource.Address()), 0u, 0u)) {
+        if (static_cast<cIGZPersistResourceManager *>(resources.ref.mObject)->GetPrivateResource(
+                key, 0xca51189bu, reinterpret_cast<void **>(resource.Address()), 0u, 0u)) {
             static_cast<cITSEffectsCollection *>(mManager)->Clear();
-            VirtualCall<void(__thiscall *)(void *, void *), 5>(resource.Get(), static_cast<cITSEffectsCollection *>(mManager));
+            static_cast<cITSEffectsResource *>(resource.Get())->MergeInto(static_cast<cTSEffectsCollection *>(mManager));
             static_cast<cITSEffectsCollection *>(mManager)->Link();
         } else {
             cTSEffectsManager::SendText("Couldn't load main effect resource");
@@ -444,15 +415,16 @@ void cTSEffectsManagerCheat::Execute(cIArguments *args)
 
 // ---- overlay ----
 
-cOverlayCheat::cOverlayCheat(cITSEffectsManager *manager) : mSpec(1), mManager(manager)
+cOverlayCheat::cOverlayCheat(cITSEffectsManager *manager) : mSpec(true), mManager(manager)
 {
-    OriginalFunction<SpecDefineFn, 0xaf90e0>()(
-        &mSpec, "Controls the given overlay manager",
+    // DEVIATION(prose): 0xbd9da0 our wording
+    mSpec.Define(
+        "Drives one of the overlay managers",
         ":overlayType", kOverlayTypes,
-        "<type:overlayType>", &mType, "Perform an operation on the given type of overlay",
-        "-status^", kStatus, "Show status",
+        "<type:overlayType>", &mType, "Act on overlays of that type",
+        "-status^", kStatus, "Print its state",
         "-decal^ <name:cstring> <location:vector3> <size:float> [<turns:float>]", kDecal, &mDecalName, &mDecalLocation,
-        &mDecalSize, &mDecalTurns, "Create a decal",
+        &mDecalSize, &mDecalTurns, "Add a decal",
         0);
 }
 
@@ -472,27 +444,27 @@ void cOverlayCheat::Execute(cIArguments *args)
 {
     mDecalSize = 32.0f;
     mDecalTurns = 0.0f;
-    mWordB8 = 0x20;
-    mSpec.Parse(args, mParser);
+    mUnidentifiedB8 = 0x20;
+    mSpec.Parse(args, static_cast<cIBaseParser *>(mParser));
 
     // The overlay manager of the type: the service's slot 4 (not checked), then that object's slot 26.
-    void *overlays;
+    cITSOverlayManager *overlays;
     {
         HeldService<ScopedRef> service(kOverlayClass, kOverlayInterface);
-        void *owner = VirtualCall<void *(__thiscall *)(void *), 4>(service.ref.mObject);
-        overlays = VirtualCall<void *(__thiscall *)(void *, int32_t), 26>(owner, mType);
+        OverlayOwnerView *owner = static_cast<OverlayServiceView *>(service.ref.mObject)->GetOverlayOwner();
+        overlays = owner->GetOverlayManager(mType);
         service.Release();
     }
-    if (!overlays) nGZCommandParser::ThrowFormatted("no manager for this overlay type");
+    if (!overlays) throw nGZCommandParser::cError("no manager for this overlay type");
 
     if (mSpec.Has(kStatus)) {
         // The status text is made and dropped: nothing shows it.
-        LocalString status;
-        VirtualCall<void(__thiscall *)(void *, void *), 10>(overlays, &status.s);
+        cRZString status;
+        overlays->GetStatus(status.AsInterface());
     }
     if (mSpec.Has(kDecal))
-        VirtualCall<void(__thiscall *)(void *, const char *, const float *, float, float), 5>(
-            overlays, mDecalName, mDecalLocation, mDecalSize, mDecalTurns);
+        overlays->CreateDecal(mDecalName, reinterpret_cast<const fx::Vector3 *>(mDecalLocation), mDecalSize,
+                              mDecalTurns);
 }
 
 // ---- the effects manager's KillOrphans (0xbc97f0) ----
@@ -501,11 +473,11 @@ void cOverlayCheat::Execute(cIArguments *args)
 // cleared. Not inlined into the manager cheat's Execute: the Execute tests stand in for it there.
 __declspec(noinline) void cTSEffectsManager::KillOrphans()
 {
-    mWordB00 = 0;
+    mActiveCount = 0;
     mNoFlush = true;
     for (auto it = mActive.begin(); it != mActive.end(); ++it) {
         cITSVisualEffect *effect = mPool[*it].Get();
-        if (VisualEffectFields::RefCount(effect) == 1) effect->Slot4(1);
+        if (static_cast<cTSVisualEffect *>(effect)->mRefs == 1) effect->Slot4(1);
     }
     mNoFlush = false;
 }

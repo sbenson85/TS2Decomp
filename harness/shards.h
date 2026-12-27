@@ -5,8 +5,9 @@
 // the last runs (the times file; a test without a recorded time weighs the mean of those that have one, or 1 when none
 // has), so a shard runs its tests in the order a single run would, and each test has the same predecessors as there
 // except the first of each shard. The plan depends only on the selection and the times file, and is printed first.
-// Each shard is this exe again with `--filter @<file of its test names>` (and its own monitor, harness/monitor.h), at
-// below-normal priority, in a job object that dies with this process (a caller's timeout kills every shard).
+// Each shard is this exe again with `--filter @<file of its test names>` (and its own monitor, harness/monitor.h),
+// inheriting the caller's priority (so lanes stay below-normal while main/validation shards keep normal priority), in a
+// job object that dies with this process (a caller's timeout kills every shard).
 // Output: the shards' stdout in shard order (so in registry order), streamed as the shard at the head finishes tests,
 // without the shards' own totals lines, then one totals line "N run, M failed" for the whole run; their stderr after
 // that, in shard order. A shard whose runner dies keeps its "DIED ..." report and is started again on the tests after
@@ -14,7 +15,10 @@
 // (in shard order) death's exit code, else 1 when a test failed, else 0.
 // --json: the shards' JSON merged (a died runner writes none: its tests come from its output lines).
 // Each test's time (from its result line's arrival) goes back to the times file (--times <file>, default
-// difftest.times.txt next to this exe), replaced atomically.
+// difftest.times.txt next to this exe), replaced atomically, only when the run selects the full registry, passes with
+// no deaths or failures, and TS2_DIFFTEST_WRITE_TIMES is not "0"/"false". Note: Release vs Debug and @file full lists
+// are enforced by tools/difftest.ps1 setting TS2_DIFFTEST_WRITE_TIMES=0.
+#include "diagnostics.h"
 #include "difftest.h"
 
 #include <windows.h>
@@ -23,6 +27,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -50,6 +55,7 @@ struct Attempt {
     DWORD exitCode = 0;
     bool completed = false; // printed its totals line
     int run = 0, failed = 0; // from its totals line, or counted from its result lines when it died
+    unsigned crashMatches = 0, passing = 0; // diagnostics::kCrashLine
     std::string diedIn;     // the test the monitor says it died in
     std::string stderrText;
 };
@@ -192,22 +198,33 @@ inline bool Launch(Run &r, Attempt &a, HANDLE &process, HANDLE &out, HANDLE &err
     if (!a.jsonFile.empty()) cmd += L" --json \"" + a.jsonFile + L"\"";
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(r.self.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                   CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr,
+                                   CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
                                    &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(list);
     CloseHandle(outWrite);
     CloseHandle(errWrite);
     if (!ok) return false;
-    if (r.job) AssignProcessToJobObject(r.job, pi.hProcess);
+    if (r.job && !AssignProcessToJobObject(r.job, pi.hProcess)) {
+        const DWORD errCode = GetLastError();
+        std::fprintf(stderr, "difftest: AssignProcessToJobObject failed (error %lu); terminating shard\n", errCode);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(out);
+        CloseHandle(err);
+        return false;
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     process = pi.hProcess;
     return true;
 }
 
-// Runs one shard to its end: its tests, then again on the rest after each death that got past at least one test.
+// Runs one shard to its end: its tests in bounded runner batches (so 32-bit virtual address space never exhausts on
+// 18k+ test suites), and again on the rest after each death that got past at least one test.
 inline void Supervise(Run &r, size_t index)
 {
+    constexpr size_t kMaxTestsPerRunner = 1500;
     Shard &shard = r.shards[index];
     std::vector<std::string> todo = shard.names;
     const Clock::time_point shardStart = Clock::now();
@@ -217,8 +234,10 @@ inline void Supervise(Run &r, size_t index)
         r.changed.notify_all();
     };
     for (int attempt = 0; !todo.empty(); ++attempt) {
+        const size_t batchCount = (std::min)(todo.size(), kMaxTestsPerRunner);
         Attempt a;
-        a.names = todo;
+        a.names.assign(todo.begin(), todo.begin() + batchCount);
+        std::vector<std::string> rest(todo.begin() + batchCount, todo.end());
         const std::wstring stem = r.tempDir + L"shard-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(index) + L"-" +
                                   std::to_wstring(attempt);
         a.listFile = stem + L".txt";
@@ -236,10 +255,27 @@ inline void Supervise(Run &r, size_t index)
             shard.attempts.push_back(std::move(a));
             break;
         }
+        std::mutex exitMu;
+        std::condition_variable exitCv;
+        bool exited = false;
+        bool timedOutExit = false;
+        std::thread exitWatchdog;
+        auto armExitWatchdog = [&] {
+            if (exitWatchdog.joinable()) return;
+            exitWatchdog = std::thread([&] {
+                std::unique_lock<std::mutex> lock(exitMu);
+                if (!exitCv.wait_for(lock, std::chrono::seconds(15), [&] { return exited; })) {
+                    timedOutExit = true;
+                    TerminateProcess(process, a.failed ? 1u : 0u);
+                }
+            });
+        };
         std::thread errReader([&] {
             char buf[4096];
             DWORD got = 0;
-            while (ReadFile(err, buf, sizeof(buf), &got, nullptr) && got) a.stderrText.append(buf, got);
+            while (ReadFile(err, buf, sizeof(buf), &got, nullptr)) {
+                if (got) a.stderrText.append(buf, got);
+            }
         });
         std::string pending, status, name, lastFinished;
         auto take = [&](std::string text) {
@@ -247,8 +283,10 @@ inline void Supervise(Run &r, size_t index)
             if (IsTotals(text)) {
                 std::sscanf(text.c_str(), "%d run, %d failed", &a.run, &a.failed);
                 a.completed = true;
+                armExitWatchdog();
                 return;
             }
+            if (diagnostics::ParseCrashLine(text, a.crashMatches, a.passing)) return; // summed at the end
             if (ParseResult(text, status, name)) {
                 lastFinished = name;
                 if (!a.completed) {
@@ -264,7 +302,8 @@ inline void Supervise(Run &r, size_t index)
         };
         char buf[4096];
         DWORD got = 0;
-        while (ReadFile(out, buf, sizeof(buf), &got, nullptr) && got) {
+        while (ReadFile(out, buf, sizeof(buf), &got, nullptr)) {
+            if (!got) continue;
             pending.append(buf, got);
             for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {
                 take(pending.substr(0, nl));
@@ -273,6 +312,16 @@ inline void Supervise(Run &r, size_t index)
         }
         if (!pending.empty()) take(pending);
         WaitForSingleObject(process, INFINITE);
+        {
+            std::lock_guard<std::mutex> lock(exitMu);
+            exited = true;
+        }
+        exitCv.notify_all();
+        if (exitWatchdog.joinable()) exitWatchdog.join();
+        if (timedOutExit) {
+            add("difftest: shard " + std::to_string(index + 1) +
+                " did not exit within 15 s after finishing its tests; terminated");
+        }
         GetExitCodeProcess(process, &a.exitCode);
         CloseHandle(process);
         errReader.join();
@@ -280,7 +329,9 @@ inline void Supervise(Run &r, size_t index)
         CloseHandle(err);
         DeleteFileW(a.listFile.c_str());
         todo.clear();
-        if (!a.completed) {
+        if (a.completed) {
+            todo = std::move(rest);
+        } else {
             if (!a.diedIn.empty()) {
                 ++a.run;
                 ++a.failed;
@@ -290,6 +341,7 @@ inline void Supervise(Run &r, size_t index)
             const std::string &after = !a.diedIn.empty() ? a.diedIn : lastFinished;
             auto it = after.empty() ? a.names.end() : std::find(a.names.begin(), a.names.end(), after);
             if (it != a.names.end()) todo.assign(it + 1, a.names.end());
+            todo.insert(todo.end(), rest.begin(), rest.end());
             char code[16];
             std::snprintf(code, sizeof(code), "0x%08lx", a.exitCode);
             if (!todo.empty())
@@ -343,6 +395,14 @@ inline std::string EntriesFromLines(const Shard &shard, size_t from, size_t to, 
     }
     close();
     return json;
+}
+
+inline bool ShouldWriteTimes(size_t selectedCount, size_t totalCount, bool died, int failed)
+{
+    if (const char *env = std::getenv("TS2_DIFFTEST_WRITE_TIMES")) {
+        if (std::strcmp(env, "0") == 0 || _stricmp(env, "false") == 0) return false;
+    }
+    return !died && failed == 0 && totalCount > 0 && selectedCount == totalCount;
 }
 
 inline int RunSharded(const std::vector<const difftest::Test *> &selected, const std::wstring &imagePath, const std::wstring &jsonPath,
@@ -433,6 +493,7 @@ inline int RunSharded(const std::vector<const difftest::Test *> &selected, const
     for (std::thread &t : supervisors) t.join();
 
     int run = 0, failed = 0;
+    unsigned crashMatches = 0, passing = 0; // (a runner that died took its counts along)
     DWORD exitCode = 0;
     bool died = false;
     std::string json;
@@ -441,6 +502,8 @@ inline int RunSharded(const std::vector<const difftest::Test *> &selected, const
             Attempt &a = shard.attempts[k];
             run += a.run;
             failed += a.failed;
+            crashMatches += a.crashMatches;
+            passing += a.passing;
             if (!a.completed && !died) {
                 died = true;
                 exitCode = a.exitCode ? a.exitCode : 1;
@@ -463,22 +526,25 @@ inline int RunSharded(const std::vector<const difftest::Test *> &selected, const
     }
 
     // Each test's time: from the previous result line (or the runner's start) to its own.
-    for (Shard &shard : r.shards) {
-        for (size_t k = 0; k < shard.attempts.size(); ++k) {
-            const Attempt &a = shard.attempts[k];
-            const size_t to = k + 1 < shard.attempts.size() ? shard.attempts[k + 1].firstLine : shard.lines.size();
-            double previous = std::chrono::duration<double>(a.start - r.start).count();
-            bool first = true; // its time includes the runner's start-up: kept only when the test has no other
-            for (size_t i = a.firstLine; i < to; ++i) {
-                std::string status, name;
-                if (!ParseResult(shard.lines[i].text, status, name)) continue;
-                if (!first || !known.count(name)) known[name] = (std::max)(0.0, (shard.lines[i].seconds - previous) * 1000.0);
-                previous = shard.lines[i].seconds;
-                first = false;
+    // Only full, passing, unfiltered runs update the shared times file so filtered/mutated runs never skew balancing.
+    if (ShouldWriteTimes(selected.size(), difftest::Registry().size(), died, failed)) {
+        for (Shard &shard : r.shards) {
+            for (size_t k = 0; k < shard.attempts.size(); ++k) {
+                const Attempt &a = shard.attempts[k];
+                const size_t to = k + 1 < shard.attempts.size() ? shard.attempts[k + 1].firstLine : shard.lines.size();
+                double previous = std::chrono::duration<double>(a.start - r.start).count();
+                bool first = true; // its time includes the runner's start-up: kept only when the test has no other
+                for (size_t i = a.firstLine; i < to; ++i) {
+                    std::string status, name;
+                    if (!ParseResult(shard.lines[i].text, status, name)) continue;
+                    if (!first || !known.count(name)) known[name] = (std::max)(0.0, (shard.lines[i].seconds - previous) * 1000.0);
+                    previous = shard.lines[i].seconds;
+                    first = false;
+                }
             }
         }
+        WriteTimes(times, known);
     }
-    WriteTimes(times, known);
 
     std::string took;
     for (size_t s = 0; s < r.shards.size(); ++s) {
@@ -487,6 +553,7 @@ inline int RunSharded(const std::vector<const difftest::Test *> &selected, const
         took += b;
     }
     std::printf("difftest: shards took %s s (wall %.0f s)\n", took.c_str(), std::chrono::duration<double>(Clock::now() - r.start).count());
+    std::printf(diagnostics::kCrashLine, crashMatches, passing);
     std::printf("%d run, %d failed\n", run, failed);
     std::fflush(stdout);
     for (Shard &shard : r.shards)

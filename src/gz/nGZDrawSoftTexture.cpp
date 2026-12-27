@@ -189,7 +189,7 @@ struct Dest8888 {
         for (int shift = 0; shift < 32; shift += 8) {
             const int32_t dd = static_cast<int32_t>(d >> shift & 0xff);
             const int32_t tt = shift == 24 ? 0xff : static_cast<int32_t>(t >> shift & 0xff);
-            const int32_t v = dd + (((tt - dd) * static_cast<int32_t>(a) + 0x40) >> 7);
+            const int32_t v = dd + ((0x40 + (tt - dd) * static_cast<int32_t>(a)) >> 7);
             out |= static_cast<uint32_t>(std::clamp(v, 0, 255)) << shift;
         }
         return out;

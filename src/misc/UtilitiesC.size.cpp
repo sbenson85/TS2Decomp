@@ -1,74 +1,54 @@
 #include "misc/UtilitiesC.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
+#include "compgeom/CompGeom.h"
+#include "compgeom/Rigid.h"
+#include "compgeom/SeparatingAxes.h" // Matrix3x3
+#include "game/owned.h"
+#include "misc/Quaternion.h"
+#include "gz/cGZMessageServer2.h" // cIGZMessageServer2
+#include "gz/cIGZFrameWork.h"
 #include "rz/MiscHelpersB.h"
-#include "rz/cRZRefCount.h" // ts2_rva_da2fa8, the owned vtable
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
 
+// The caches of the two cached getters (GetCachedServiceObjectC and D).
+TS2_OWNED_STATIC(void *, 10cc648);
+TS2_OWNED_STATIC(void *, 10f51ac);
+
 namespace {
 
-// Slot 5 of the service object: (this, first, second, output).
-using QueryFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-
-// Vtable slot 5 of the walked object: (this, arg, key).
-using WalkSlot5Fn = void(__thiscall *)(void *, uint32_t, uint32_t);
-
-// Clears *out, then asks the service object (GetServiceObject, game global 0x10c9378) for one
-// through slot 5 with the two identifiers, the output in *out. Nothing else happens when there is no
-// service object. Same as the query in ServiceHolder::QueryFromService (0x1c02bf).
+// Clears *out, then asks the framework (game global 0x10c9378) for the system service with the two
+// identifiers, the output in *out. Nothing else happens when there is no framework. Same as the
+// query in ServiceHolder::QueryFromService (0x1c02bf).
 void QueryService(void **out, uint32_t first, uint32_t second)
 {
     *out = nullptr;
-    void *service = GetServiceObject();
-    if (service) VirtualCall<QueryFn, 5>(service, first, second, out);
+    if (cIGZFrameWork *framework = RZFramework()) framework->GetSystemService(first, second, out);
 }
-
-// Cache globals of the two cached getters.
-constexpr uint32_t kCacheGlobalC = 0x10cc648;
-constexpr uint32_t kCacheGlobalD = 0x10f51ac;
 
 // Identifiers of the queries (the first parameter is the last one pushed).
 constexpr uint32_t kQueryAFirst = 0xa417445e;
 constexpr uint32_t kQueryASecond = 0x5a4;
 constexpr uint32_t kQueryBFirst = 0xcba95d2d;
 constexpr uint32_t kQueryBSecond = 0x4ba8123a;
+constexpr uint32_t kQueryCFirst = 0xc2c2eb0f;
+constexpr uint32_t kQueryCSecond = 0x22c2eb1f;
 
 // The cached getter shape: the global, when null, takes the object from the query into a local
 // reference, stores it and releases the local (ScopedRef::ReleaseObject, 0x1cbd79). Returns the
 // global re-read after the release.
-void *CachedGetter(uint32_t cacheRva, uint32_t first, uint32_t second)
+void *CachedGetter(void *&cache, uint32_t first, uint32_t second)
 {
-    void **cache = GameAddress<void *>(cacheRva);
-    if (*cache == nullptr) {
+    if (cache == nullptr) {
         ScopedRef held{nullptr};
         QueryService(&held.mObject, first, second);
-        *cache = held.mObject;
+        cache = held.mObject;
         held.ReleaseObject();
     }
-    return *cache;
+    return cache;
 }
 
 } // namespace
-
-UtilObjectA *UtilObjectA::Construct()
-{
-    mVTable = const_cast<void *>(static_cast<const void *>(&ts2_rva_da2fa8));
-    mValue = 0;
-    return this;
-}
-
-UtilObjectB *UtilObjectB::Construct(uint32_t arg)
-{
-    mVTable = GameAddress<void>(0xe6180c);
-    mArg = arg;
-    mZero8 = 0;
-    mWordC = 0;
-    mWordE = 6;
-    mZero10 = 0;
-    return this;
-}
 
 ServiceQueryHolder *ServiceQueryHolder::QueryWithIdsA()
 {
@@ -82,32 +62,38 @@ ServiceQueryHolder *ServiceQueryHolder::QueryWithIdsB()
     return this;
 }
 
-void KeyMapSlot5Walker::CallSlot5ForEachKey(uint32_t arg, void *obj)
+ServiceQueryHolder *ServiceQueryHolder::QueryWithIdsC()
 {
-    if (obj == nullptr) {
+    QueryService(&mObject, kQueryCFirst, kQueryCSecond);
+    return this;
+}
+
+void MessageIdSet::AddNotifications(cIGZMessageTarget2 *target, cIGZMessageServer2 *server)
+{
+    if (server == nullptr) {
         // The holder is a temporary, released right after the query through 0x1466e0.
         ServiceHolder holder{nullptr};
         holder.QueryFromService();
-        obj = holder.mObject;
+        server = static_cast<cIGZMessageServer2 *>(holder.mObject);
         ReleaseHeldObject(holder.mObject);
     }
     // ORIGINAL-BUG: there is no null check after the query. With no service object and a non-empty
-    // map, the first call below goes through a null object (access violation). Reproduced as is.
-    for (auto it = mMap.begin(); it != mMap.end(); ++it)
-        VirtualCall<WalkSlot5Fn, 5>(obj, arg, it->first);
+    // set, the first call below goes through a null object (access violation). Reproduced as is.
+    // (The walker pair with MessageIdSet::RemoveNotifications: AddNotification here, RemoveNotification there.)
+    for (uint32_t id : *this) server->AddNotification(target, id);
 }
 
 void *GetCachedServiceObjectC()
 {
-    return CachedGetter(kCacheGlobalC, kQueryBFirst, kQueryBSecond);
+    return CachedGetter(ts2_rva_10cc648, kQueryBFirst, kQueryBSecond);
 }
 
 void *GetCachedServiceObjectD()
 {
-    return CachedGetter(kCacheGlobalD, kQueryAFirst, kQueryASecond);
+    return CachedGetter(ts2_rva_10f51ac, kQueryAFirst, kQueryASecond);
 }
 
-void AffineTransform3::TransformPoint(float *out, const float *in)
+void AffineTransform3::TransformPoint(float *out, const float *in) const
 {
     // The three inputs are read before out is written, so out may alias in.
     const float x = in[0], y = in[1], z = in[2];
@@ -117,5 +103,34 @@ void AffineTransform3::TransformPoint(float *out, const float *in)
         v = v + x * row[0];
         v = v + z * row[2];
         out[i] = v + mOffset[i];
+    }
+}
+
+nGZCompGeom::Matrix3x3 *__cdecl nGZCompGeom::Matrix3x3::MakeScale(Matrix3x3 *out, float x, float y, float z)
+{
+    *out = Matrix3x3{};
+    out->m[0] = x;
+    out->m[4] = y;
+    out->m[8] = z;
+    return out;
+}
+
+void AffineTransform3::SetScale(float x, float y, float z)
+{
+    mFlags = (mFlags & 1) | 0xc;
+    nGZCompGeom::Matrix3x3 scale;
+    nGZCompGeom::Matrix3x3::MakeScale(&scale, x, y, z);
+    for (int i = 0; i < 9; ++i) mMatrix[i] = scale.m[i];
+}
+
+void AffineTransform3::SetRotationAndScale(const math::Quaternion *q, float scale)
+{
+    mFlags = (mFlags & 1) | 2;
+    float rotation[9];
+    nGZCompGeom::QuaternionToMatrix(rotation, &q->x);
+    for (int i = 0; i < 9; ++i) mMatrix[i] = rotation[i];
+    if (!nGZCompGeom::NearlyEqual(scale, 1.0f)) {
+        mFlags |= 4;
+        for (float &m : mMatrix) m *= scale;
     }
 }

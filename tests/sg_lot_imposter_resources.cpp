@@ -1,7 +1,7 @@
 // Differential tests of the lot imposter's resource helpers (src/sg/cLotImposterResources.cpp; lane 261108j, scenegraph
 // row LT2a).
 //
-//   LotImposterResources_LotGroup  GetLotGroup 0x401790: the neighbourhood (GetCachedSingleton's cell 0x10cc288, its
+//   LotImposterResources_LotGroup  GetLotGroup 0x401790: the neighbourhood (TSGlobals's cell 0x10cc288, its
 //       slot 6, sometimes none) asked for the lot (slot 57; found or not), or without one the cached slot-23 object (cell
 //       0x10cc2a8, its slot 9; found or not); the lot's name (slot 8: a string fake, slots 7 and 6; random text, empty
 //       too) handed to the persist service (cell 0x10faf6c, slot 11) as a string. The result, the group written (over a
@@ -11,7 +11,7 @@
 //       slot 3, its slot 3 finding a resource by key, interface and group or not, so the global-group retry is taken or
 //       not), each material's name resolved (ResolveResourceName 0xae7340 stood in for) and set, each texture image's
 //       name (or none) and kind (6: the cube class) looked up in the texture manager (cell 0x10f8f94: Has, FindOrLoad,
-//       GetTexture, Add), a texture made through the director framework (GetDirectorFrameworkObject 0x1ae18d stood in
+//       GetTexture, Add), a texture made through the director framework (GZCOM 0x1ae18d stood in
 //       for) or an existing one asked for its image face (there or not); the scene node written over a held one or
 //       null. The result and every count.
 #include "code_patch.h"
@@ -289,7 +289,7 @@ DIFF_TEST(LotImposterResources_LotGroup, 0x401790)
 DIFF_TEST(LotImposterResources_Load, 0xb40560)
 {
     shape::StandIn resolve(0xae7340, &nGZSceneGraph::ResolveResourceName, &ResolveStand);
-    shape::StandIn framework(0x1ae18d, &GetDirectorFrameworkObject, &FrameworkStand);
+    shape::StandIn framework(0x1ae18d, &GZCOM, &FrameworkStand);
     unsigned loaded = 0, created = 0;
     sgfx::CheckSides(
         ctx, "imposter resources", 3000, [&](uint32_t seed, drawfx::Cells &cells) { BuildWorld(seed, cells); },

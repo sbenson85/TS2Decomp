@@ -68,14 +68,14 @@ public:
     // 15 (0xa655a0): as cLightRefNode's, asking the context for the viewer interface; the Impl's CloneInto (0xa68660).
     void Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneContext *context) override;
     // 30 / 50 (0xa696f0): the traversal's slot 11.
-    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot11(this); }
-    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot11(this); }
+    uint32_t Accept(cICompositionTreeTraversal *traversal) override { return traversal->VisitViewerRef(this); }
+    uint32_t AcceptReadOnly(cICompositionTreeTraversal *traversal) override { return traversal->VisitViewerRef(this); }
     // 51 (0xa64c80 -> 0xa66440): the Impl's attribute names (43 / 44: the viewer base template's).
     void *MakeIterator51(void *out, uint32_t a) override { return mImpl.MakeIterator51(out, a); }
     // 83 (0xa64c30 -> 0xa661a0): the entries drawn once per frame of the view (82: the viewer base template's).
-    void Slot83(void *a, void *b) override
+    void DrawInPass(void *a, uint32_t b) override
     {
-        mImpl.Cull(this, static_cast<cViewerView *>(a), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b)));
+        mImpl.Cull(this, static_cast<cViewerView *>(a), b);
     }
 
     // ---- the viewer level (123-145) ----

@@ -7,6 +7,7 @@
 //
 // Standalone shape (docs/standalone-shape.md): a real class on cIGZExpatContentHandler; LoadTuning (hooked) builds ours, so
 // the game's vtable is only referenced by the replaced original; the slots run through our vtable ("in_effect": "callers").
+#include "game/owned.h"
 #include "gz/cIGZPropertySetSerializer.h"
 
 #include <cstdint>
@@ -50,12 +51,12 @@ public:
     // slots 5-11: the loader accepts everything else (shared bodies returning true: 0x1477b0 for 5/8/10, 0x144910 for 6/7,
     // 0x148260 for 9, 0x1ac160 for 11).
     bool CharacterData(const char *, uint32_t) override { return true; }
-    bool Callback6() override { return true; }
-    bool Callback7() override { return true; }
-    bool Callback8(uint32_t, uint32_t) override { return true; }
-    bool Callback9(uint32_t) override { return true; }
-    bool Callback10(uint32_t, uint32_t) override { return true; }
-    bool Callback11(uint32_t, uint32_t, uint32_t, uint32_t) override { return true; }
+    bool StartCdataSection() override { return true; }
+    bool EndCdataSection() override { return true; }
+    bool UnidentifiedSlot8(uint32_t, uint32_t) override { return true; }
+    bool UnidentifiedSlot9(uint32_t) override { return true; }
+    bool InternalParsedEntityDecl(const char *, const char *) override { return true; }
+    bool NotationDecl(const char *, const char *, const char *, const char *) override { return true; }
 
     // The element names neither handler knows, each kept once (the original's function-local static sets 0x10daa7c for
     // StartElement and 0x10daa88 for EndElement, std::set<cRZString>; nothing reads them). Exposed for the tests.

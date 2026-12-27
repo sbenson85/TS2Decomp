@@ -143,7 +143,7 @@ DIFF_TEST(cTSPerson_SelectInteraction, 0x5205c0)
         },
         [&](WorldP &w, const Trial &t) {
             auto *self = reinterpret_cast<PrimPersonObject *>(w.obj);
-            cleared += self->mMotiveBegin == self->mMotiveEnd;
+            cleared += self->mMotives.mFirst == self->mMotives.mLast;
             completed += t.oa.thrown < 0;
             injected += t.oa.thrown == 0x66;
         });

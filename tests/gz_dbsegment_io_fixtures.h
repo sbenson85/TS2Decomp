@@ -9,12 +9,14 @@
 #include "gz/cGZDBPFIndexStatic.h"
 #include "gz/cGZDBPFIndexModifiable.h"
 #include "gz/cGZDBSegmentPackedFile.h"
+#include "hook/hooks.h"
 #include "gz/cGZDBWriteRecordPackedFile.h"
 #include "rz/PathFileOps.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZFastCompression3.h"
 #include "rz/cRZString.h"
+#include "vt_pairs.h"
 #include <Windows.h>
 #include <algorithm>
 #include <array>
@@ -198,24 +200,29 @@ void Compare(difftest::Context &ctx, const char *name, const Outcome &a, const O
                  static_cast<unsigned long long>(b.result), static_cast<unsigned long long>(c.result));
     }
     if (a.log != b.log || a.log != c.log) {
-        ctx.Fail("%s: calls made differ (%zu / %zu / %zu values)", name, a.log.size(), b.log.size(), c.log.size());
+        const std::vector<int64_t> &d = a.log != b.log ? b.log : c.log;
+        size_t k = 0;
+        while (k < a.log.size() && k < d.size() && a.log[k] == d[k]) ++k;
+        ctx.Fail("%s: calls made differ (%zu / %zu / %zu values; %s first differs at %zu: %llx vs %llx)", name, a.log.size(),
+                 b.log.size(), c.log.size(), a.log != b.log ? "ours" : "via slot", k,
+                 static_cast<unsigned long long>(k < a.log.size() ? a.log[k] : 0), static_cast<unsigned long long>(k < d.size() ? d[k] : 0));
     }
     if (a.bytes != b.bytes || a.bytes != c.bytes) ctx.Fail("%s: object state differs", name);
 }
 
 using U32RecFn = uint32_t(__thiscall *)(void *, const void *);
-using U32RecMember = uint32_t (cGZDBSegmentPackedFile::*)(const uint32_t *);
 using BoolPtrsFn = bool(__thiscall *)(void *, uint32_t *, uint32_t *);
-using BoolPtrsMember = bool (cGZDBSegmentPackedFile::*)(uint32_t *, uint32_t *);
 using BoolFn = bool(__thiscall *)(void *);
-using BoolMember = bool (cGZDBSegmentPackedFile::*)();
 
-template <typename T> void *Addr(T pmf)
+using A = cGZDBSegmentPackedFileAdapters;
+
+// Runs a hook row's entry the way the game reaches the slot: `self` is the face the slot is on (the object, or the
+// object + 4 for the cIGZPersistDBSegment face), the arguments as the game passes them (keys and records as pointers).
+template <typename R, typename S, typename... P, typename... Args>
+R Hooked(R(__fastcall *entry)(S *, void *, P...), void *self, Args... args)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    static_assert(sizeof...(P) == sizeof...(Args), "one argument per parameter");
+    return reinterpret_cast<R(__thiscall *)(void *, Args...)>(entry)(self, args...);
 }
 
 } // namespace
@@ -285,6 +292,21 @@ struct SlotPatch {
     ~SlotPatch() { *slot = saved; }
 };
 
+// Patches a slot of one of our own compiled vtables (for objects our code builds with `new`) while alive.
+// `volatile` keeps MSVC /O2 from dead-store-eliminating the restore when `vtable` is an `extern "C" const OwnedVTable`.
+struct OwnSlotPatch {
+    void *volatile *slot;
+    void *saved;
+    OwnSlotPatch(const void *vtable, int index, void *fn)
+        : slot(const_cast<void *volatile *>(static_cast<void *const *>(vtable)) + index), saved(*slot)
+    {
+        DWORD old;
+        VirtualProtect(const_cast<void **>(slot), sizeof(void *), PAGE_READWRITE, &old);
+        *slot = fn;
+    }
+    ~OwnSlotPatch() { *slot = saved; }
+};
+
 // Patches a slot of our cGZDBPFIndexModifiable's vtable while alive: the record store our code builds carries it (the
 // game's builds carry the game's vtable, patched with SlotPatch). Its address is read once from a probe object, built and
 // destroyed at once with a private allocator on a static core (the world's allocators stay untouched).
@@ -308,14 +330,14 @@ void **OurStoreVTable()
 }
 
 struct OurStoreSlotPatch {
-    void **slot;
+    void *volatile *slot;
     void *saved;
     OurStoreSlotPatch(int index, void *fn)
     {
         slot = OurStoreVTable() + index;
         saved = *slot;
         DWORD old;
-        VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old);
+        VirtualProtect(const_cast<void **>(slot), sizeof(void *), PAGE_READWRITE, &old);
         *slot = fn;
     }
     ~OurStoreSlotPatch() { *slot = saved; }
@@ -386,11 +408,19 @@ void WorldCompare(difftest::Context &ctx, const char *name, const WorldOutcome &
         ctx.Fail("%s: result original %llu, ours %llu, via slot %llu", name, static_cast<unsigned long long>(a.result),
                  static_cast<unsigned long long>(b.result), static_cast<unsigned long long>(c.result));
     }
-    if (a.log != b.log || a.log != c.log) ctx.Fail("%s: calls made differ", name);
-    if (a.bytes != b.bytes || a.bytes != c.bytes) {
-        size_t at = 0;
-        const WorldOutcome &bad = (a.bytes != b.bytes) ? b : c;
-        while (at < a.bytes.size() && a.bytes[at] == bad.bytes[at]) ++at;
+    if (a.log != b.log || a.log != c.log) {
+        const std::vector<int64_t> &d = a.log != b.log ? b.log : c.log;
+        size_t k = 0;
+        while (k < a.log.size() && k < d.size() && a.log[k] == d[k]) ++k;
+        ctx.Fail("%s: calls made differ (%zu / %zu / %zu values; %s first differs at %zu: %llx vs %llx)", name, a.log.size(),
+                 b.log.size(), c.log.size(), a.log != b.log ? "ours" : "via slot", k,
+                 static_cast<unsigned long long>(k < a.log.size() ? a.log[k] : 0),
+                 static_cast<unsigned long long>(k < d.size() ? d[k] : 0));
+    }
+    // Records the segment makes carry their class's table: the game's on the original side, ours on ours (vt_pairs).
+    if (!vtpair::SameByteVectors(a.bytes, b.bytes) || !vtpair::SameByteVectors(a.bytes, c.bytes)) {
+        const WorldOutcome &bad = vtpair::SameByteVectors(a.bytes, b.bytes) ? c : b;
+        size_t at = vtpair::FirstDiffBytes(a.bytes.data(), bad.bytes.data(), a.bytes.size());
         ctx.Fail("%s: world differs (first difference at byte %zu of %zu: object %zu, allocator %zu)", name, at, a.bytes.size(), kBytes,
                  sizeof(gAllocMem));
     }
@@ -1077,11 +1107,11 @@ struct HelperFakes {
     Redirect loadIndex, loadIndexOurs, commit, commitOurs, compact, compactOurs, copyOne, copyOneOurs;
     explicit HelperFakes(difftest::Context &ctx)
         : loadIndex(ctx, 0x9ae5c0, reinterpret_cast<void *>(&FakeLoadIndex)),
-          loadIndexOurs(Addr(&cGZDBSegmentPackedFile::LoadCachedIndex), reinterpret_cast<void *>(&FakeLoadIndex)), commit(ctx, 0x9b0670, reinterpret_cast<void *>(&FakeCommit)),
-          commitOurs(Addr(&cGZDBSegmentPackedFile::SaveCachedIndex), reinterpret_cast<void *>(&FakeCommit)),
+          loadIndexOurs(MemberAddress<&cGZDBSegmentPackedFile::LoadCachedIndex>(), reinterpret_cast<void *>(&FakeLoadIndex)), commit(ctx, 0x9b0670, reinterpret_cast<void *>(&FakeCommit)),
+          commitOurs(MemberAddress<&cGZDBSegmentPackedFile::SaveCachedIndex>(), reinterpret_cast<void *>(&FakeCommit)),
           compact(ctx, 0x9a83d0, reinterpret_cast<void *>(&FakeCompact)),
-          compactOurs(Addr(&cGZDBSegmentPackedFile::CompactBody), reinterpret_cast<void *>(&FakeCompact)), copyOne(ctx, 0x9a8be0, reinterpret_cast<void *>(&FakeCopyOne)),
-          copyOneOurs(Addr(&cGZDBSegmentPackedFile::CopyOneRecord), reinterpret_cast<void *>(&FakeCopyOne))
+          compactOurs(MemberAddress<&cGZDBSegmentPackedFile::CompactBody>(), reinterpret_cast<void *>(&FakeCompact)), copyOne(ctx, 0x9a8be0, reinterpret_cast<void *>(&FakeCopyOne)),
+          copyOneOurs(MemberAddress<&cGZDBSegmentPackedFile::CopyOneRecord>(), reinterpret_cast<void *>(&FakeCopyOne))
     {
     }
 };
@@ -1407,8 +1437,6 @@ std::vector<uint8_t> MakeData(std::mt19937 &rng, size_t size, int kind)
 std::vector<uint8_t> CompressWithTheGame(const std::vector<uint8_t> &data, bool quick = false)
 {
     cRZFastCompression3 c{};
-    c.mVTable = GameAddress(cRZFastCompression3::kVTable);
-    c.mRefCount = 0;
     c.mFlag = quick;
     std::vector<uint8_t> out(c.GetMaxLengthRequiredForCompressedData(static_cast<uint32_t>(data.size())) + 16);
     uint32_t length = static_cast<uint32_t>(out.size());

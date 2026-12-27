@@ -2,7 +2,6 @@
 #include "gz/cConnectionManager.h"
 
 #include "game/game.h"
-#include "gz/cEventFaces.h" // the event's vtable
 
 #include <algorithm>
 #include <new>
@@ -27,12 +26,7 @@ Connections::iterator FindConnection(Connections &connections, uint32_t key, cCo
 void Notify(cIAbstractBehaviorType *source, cIAbstractBehaviorType *target, uint32_t sourceEvent, uint32_t targetEvent,
             uint32_t disconnected)
 {
-    cConnectionChangedEvent event{ConnectionChangedEventVTable(),
-                                  disconnected,
-                                  source,
-                                  target,
-                                  sourceEvent,
-                                  targetEvent};
+    cConnectionChangedEvent event(disconnected, source, target, sourceEvent, targetEvent);
     source->OnEvent(cConnectionChangedEvent::kType, 0, &event, 0);
     target->OnEvent(cConnectionChangedEvent::kType, 0, &event, 0);
 }

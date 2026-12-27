@@ -1,4 +1,5 @@
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "simantics/cTSBehaviorTree.h"
 
 #include <corecrt.h>
@@ -8,33 +9,20 @@
 #include <xutility>
 
 // RefPtrVector::EmplaceReallocate (0x14aac0): the reallocating insert of the game's std::vector<counted pointer> whose storage
-// comes from operator new (ServiceRefVector::InsertGrown is the same algorithm over the allocator service). Lane AJ.
+// comes from operator new (ServiceRefVector::InsertGrown is the same algorithm over the allocator service).
 
 namespace {
 
-constexpr int kAddRefSlot = 1;
-constexpr int kReleaseSlot = 2;
-// The most elements a vector of 4-byte pointers can hold (std::vector::max_size here).
 constexpr uint32_t kMaxElements = 0x3fffffff;
 // Blocks of this many bytes and more are allocated 32-byte aligned: the real pointer is stored in the dword before the block.
 constexpr uint32_t kBigBlockBytes = 0x1000;
 constexpr uint32_t kBigBlockExtra = 0x23;
 
-void AddRef(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kAddRefSlot>(object);
-}
-
-void Release(void *object)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), kReleaseSlot>(object);
-}
-
 // Releases the elements [first, last) (null ones are skipped).
 void ReleaseRange(void *const *first, void *const *last)
 {
     for (void *const *element = first; element != last; ++element) {
-        if (*element) Release(*element);
+        if (*element) As<::cIGZUnknown>(*element)->Release();
     }
 }
 
@@ -46,7 +34,7 @@ void **CopyCounted(void *const *first, void *const *last, void **destination)
     try {
         for (void *const *source = first; source != last; ++source) {
             *copied = *source;
-            if (*copied) AddRef(*copied);
+            if (*copied) As<::cIGZUnknown>(*copied)->AddRef();
             ++copied;
         }
     } catch (...) {
@@ -85,13 +73,13 @@ void **RefPtrVector::EmplaceReallocate(void **where, void *const *value)
 {
     // The element counts come from arithmetic shifts of the byte distances (a corrupt vector gives negative counts, which the
     // unsigned compares below then reject).
-    const uint32_t whereIndex = static_cast<uint32_t>(static_cast<int32_t>(reinterpret_cast<uintptr_t>(where) - reinterpret_cast<uintptr_t>(mFirst)) >> 2);
-    const uint32_t size = static_cast<uint32_t>(static_cast<int32_t>(reinterpret_cast<uintptr_t>(mLast) - reinterpret_cast<uintptr_t>(mFirst)) >> 2);
+    const uint32_t whereIndex = static_cast<uint32_t>(where - mFirst);
+    const uint32_t size = static_cast<uint32_t>(mLast - mFirst);
     if (size == kMaxElements) std::_Xlength_error("vector too long"); // never true for a valid vector: the count is a sign-extended shift
     const uint32_t newSize = size + 1;
 
     // The new capacity: one and a half times the old one, at least the new size.
-    const uint32_t capacity = static_cast<uint32_t>(static_cast<int32_t>(reinterpret_cast<uintptr_t>(mEnd) - reinterpret_cast<uintptr_t>(mFirst)) >> 2);
+    const uint32_t capacity = static_cast<uint32_t>(mEnd - mFirst);
     if (capacity > kMaxElements - (capacity >> 1)) std::_Xbad_alloc();
     uint32_t newCapacity = capacity + (capacity >> 1);
     if (newCapacity < newSize) newCapacity = newSize;
@@ -106,7 +94,7 @@ void **RefPtrVector::EmplaceReallocate(void **where, void *const *value)
     void **const heldEnd = newElement + 1;
     try {
         *newElement = *value;
-        if (*newElement) AddRef(*newElement);
+        if (*newElement) As<::cIGZUnknown>(*newElement)->AddRef();
         heldBegin = newElement;
         if (where == mLast) {
             CopyCounted(mFirst, mLast, newBlock);
@@ -124,7 +112,7 @@ void **RefPtrVector::EmplaceReallocate(void **where, void *const *value)
     // The new block replaces the old one: the old elements are released and their block freed.
     if (mFirst) {
         ReleaseRange(mFirst, mLast);
-        FreeElements(mFirst, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mEnd) - reinterpret_cast<uintptr_t>(mFirst)) & ~3u);
+        FreeElements(mFirst, static_cast<uint32_t>(mEnd - mFirst) * 4u);
     }
     mFirst = newBlock;
     mLast = newBlock + newSize;

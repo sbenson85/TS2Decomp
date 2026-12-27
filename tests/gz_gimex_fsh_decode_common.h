@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include "code_patch.h"
 #include "difftest.h"
+#include "fast_random.h"
 #include "game/game.h"
 #include "gz/GimexFshConvert.h"
 #include "gz/GimexFshDecode.h"
@@ -25,8 +26,8 @@ using Buf = std::vector<uint8_t>;
 // Zeroes a stretch of the stack below the caller, so a function that reads an uninitialised local reads the same on both sides.
 __declspec(noinline) inline void ClearStack()
 {
-    volatile uint8_t scratch[0x4000];
-    for (size_t i = 0; i < sizeof(scratch); ++i) scratch[i] = 0;
+    volatile uint32_t scratch[0x1000];
+    for (volatile uint32_t &word : scratch) word = 0;
 }
 
 // Bytes the fake allocator keeps past every block.
@@ -159,14 +160,14 @@ inline void Put(uint8_t *at, uint32_t value, int bytes, bool big)
     for (int i = 0; i < bytes; ++i) at[big ? bytes - 1 - i : i] = static_cast<uint8_t>(value >> (8 * i));
 }
 
-inline uint32_t Pick(std::mt19937 &rng, std::initializer_list<int64_t> values)
+inline uint32_t Pick(fastrandom::FastMt19937 &rng, std::initializer_list<int64_t> values)
 {
     return static_cast<uint32_t>(values.begin()[rng() % values.size()]);
 }
 
-inline void RandomFill(std::mt19937 &rng, uint8_t *bytes, size_t count)
+inline void RandomFill(fastrandom::FastMt19937 &rng, uint8_t *bytes, size_t count)
 {
-    for (size_t i = 0; i < count; ++i) bytes[i] = static_cast<uint8_t>(rng());
+    rng.FillBytes(bytes, count);
 }
 
 // The interleaved layout of the untiler (every platform but 5, 6, 0xf and 0x10) puts pixel (x, y) at a Morton-like index that passes
@@ -181,7 +182,7 @@ constexpr int32_t kPlatforms[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 
 
 // A record: 0x20-byte header, then pixels. The type byte `type`; fields drawn to hit every branch the readers have. `big` is the
 // byte order of the fields (the platform decides which order is read, so half the draws are read as garbage, which is also wanted).
-inline Buf MakeRecord(std::mt19937 &rng, int type, bool big, size_t size = 0x600)
+inline Buf MakeRecord(fastrandom::FastMt19937 &rng, int type, bool big, size_t size = 0x600)
 {
     Buf b(size);
     RandomFill(rng, b.data(), size);
@@ -221,7 +222,14 @@ inline std::vector<uint32_t> Snapshot(const gimex::fsh::Directory *directory, bo
         const uint8_t *p = static_cast<const uint8_t *>(gBlocks[i]);
         uint32_t hash = 2166136261u;
         // the directory block holds pointers, which differ between sides (its entries follow, as ordinals)
-        for (uint32_t k = 0; k < gSizes[i] + kSlack && i + 1 != directoryOrdinal; ++k) hash = (hash ^ p[k]) * 16777619u;
+        // (each step is one-to-one in the hash and in the word, so two blocks that differ in one place never hash alike)
+        const uint32_t bytes = i + 1 != directoryOrdinal ? gSizes[i] + kSlack : 0;
+        uint32_t k = 0;
+        for (uint32_t word; k + 4 <= bytes; k += 4) {
+            std::memcpy(&word, p + k, 4);
+            hash = (hash ^ word) * 16777619u;
+        }
+        for (; k < bytes; ++k) hash = (hash ^ p[k]) * 16777619u;
         out.push_back(hash);
     }
     if (directoryAlive && directory != nullptr) {

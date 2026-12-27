@@ -156,6 +156,7 @@ const HookSpec kHooks[] = {
     {"Cone_BoxInRigid", 0x1936b0, 32, 0x4d4311f0, MemberAddress(&nGZCompGeom::Cone::BoxInRigid)},
     {"Cone_BoxAt", 0x193730, 32, 0x9359bdf2, MemberAddress(&nGZCompGeom::Cone::BoxAt)},
     {"Cone_SupportAlong", 0x194450, 32, 0x8b52b85d, MemberAddress(&nGZCompGeom::Cone::SupportAlong)},
+    {"Cone_Height", 0x193ad0, 14, 0xcfabd2c7, MemberAddress(&nGZCompGeom::Cone::Height)},
     // The oriented cone (lane PS). Slots 6/7/9 share 0x193b90, 12/13/14 share 0x193e00 and 17/18/19 share 0x193ae0 (bodies only
     // this family's two vtables reference), hooked once each.
     {"OrientedCone_Create", 0x193a50, 32, 0x5da9b555, reinterpret_cast<void *>(&nGZCompGeom::cOrientedConeShape::Create)},

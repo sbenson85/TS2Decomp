@@ -1,63 +1,31 @@
 #include "gz/cGZPersistDBSegment.h"
-#include "game/game.h"
-#include "game/vtable.h"
+#include "gz/cGZDBSegmentPackedFileInternal.h"
+
 #include "rz/cRZRefCount.h"
 
 #include <new>
 
-namespace {
+// Ours: the compiler's table, constructor and destructor, under C names the header, the vtable pairs and the hook table
+// use.
+#pragma comment(linker, "/alternatename:_ts2_cGZPersistDBSegment_vftable=??_7cGZPersistDBSegment@@6B@")
+#pragma comment(linker, "/alternatename:_cGZPersistDBSegment_Constructor=??0cGZPersistDBSegment@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cGZPersistDBSegment_Destructor=??1cGZPersistDBSegment@@UAE@XZ")
 
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using VoidFn = void(__thiscall *)(void *);
-using VoidFlagFn = void(__thiscall *)(void *, uint32_t);
-using BoolFn = bool(__thiscall *)(void *);
-using U32ArgFn = uint32_t(__thiscall *)(void *, uint32_t);
-using BoolArgFn = bool(__thiscall *)(void *, uint32_t);
-using BoolArgPtrFn = bool(__thiscall *)(void *, void **);
-using BoolArg2Fn = bool(__thiscall *)(void *, uint32_t, uint32_t *);
-using VoidPtrFn = void(__thiscall *)(void *, void *);
-using U32Arg2Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using U32Arg3Fn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using BoolArg2ValFn = bool(__thiscall *)(void *, uint32_t, uint32_t);
-using BoolArg3Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
+cGZPersistDBSegment::cGZPersistDBSegment() = default;
 
-// The lock is the cRZCriticalSection at +8: slot 1 Lock, slot 2 Unlock, with its own address as `this`.
-void Enter(cGZPersistDBSegment *self)
+cGZPersistDBSegment::~cGZPersistDBSegment()
 {
-    VirtualSlot<AddRefFn>(&self->mLock, 1)(&self->mLock);
-}
-
-void Leave(cGZPersistDBSegment *self)
-{
-    VirtualSlot<AddRefFn>(&self->mLock, 2)(&self->mLock);
-}
-
-} // namespace
-
-cGZPersistDBSegment *cGZPersistDBSegment::Construct()
-{
-    mVTable = VTable();
-    mRefCount = 0;
-    mLock.Construct();
-    mSegmentCache = nullptr;
-    mNamespace = nullptr;
-    return this;
-}
-
-void cGZPersistDBSegment::Destruct()
-{
-    mVTable = VTable();
     // Namespace first, then the cache; neither pointer is cleared.
-    if (void *ns = mNamespace) VirtualCall<VoidFn, 2>(ns);
-    if (void *cache = mSegmentCache) VirtualCall<VoidFn, 2>(cache);
-    mLock.Destruct();
+    if (mNamespace) mNamespace->Release();
+    if (mSegmentCache) mSegmentCache->Release();
 }
 
-cGZPersistDBSegment *cGZPersistDBSegment::DeletingDestructor(uint32_t flags)
+bool cGZPersistDBSegment::QueryInterface(uint32_t riid, void **out)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
+    if (riid != kIID && riid != kIdUnknown) return false;
+    *out = this;
+    AddRef();
+    return true;
 }
 
 uint32_t cGZPersistDBSegment::AddRef()
@@ -65,251 +33,315 @@ uint32_t cGZPersistDBSegment::AddRef()
     return static_cast<uint32_t>(RZAtomicAdd(&mRefCount, 1));
 }
 
-void cGZPersistDBSegment::SetNamespaceInner(void *ns)
-{
-    void *old = mNamespace;
-    if (ns == old) return;
-    if (ns) VirtualCall<AddRefFn, 1>(ns);
-    mNamespace = ns;
-    if (old) VirtualCall<VoidFn, 2>(old);
-}
-
-bool cGZPersistDBSegment::QueryInterface(uint32_t riid, void **ppvObj)
-{
-    if (riid != kIdSegment && riid != 1) return false;
-    *ppvObj = this;
-    VirtualCall<AddRefFn, 1>(this);
-    return true;
-}
-
 uint32_t cGZPersistDBSegment::Release()
 {
     int32_t count = RZAtomicAdd(&mRefCount, -1);
     if (count != 0) return static_cast<uint32_t>(count);
-    // Last reference: the count is reset to 1 before the object deletes itself through slot 34.
+    // Last reference: the count is reset to 1 before the object deletes itself.
     mRefCount = 1;
-    VirtualCall<VoidFn, 34>(this);
+    Destroy();
     return 0;
 }
 
 bool cGZPersistDBSegment::Shutdown()
 {
-    if (void *ns = mNamespace) {
+    if (cIGZUnknown *ns = mNamespace) {
         mNamespace = nullptr;
-        VirtualCall<VoidFn, 2>(ns);
+        ns->Release();
     }
-    if (void *cache = mSegmentCache) {
+    if (cIGZUnknown *cache = mSegmentCache) {
         mSegmentCache = nullptr;
-        VirtualCall<VoidFn, 2>(cache);
+        cache->Release();
     }
     return true;
 }
 
 bool cGZPersistDBSegment::Lock()
 {
-    Enter(this);
+    mLock.Lock();
     return true;
 }
 
 bool cGZPersistDBSegment::Unlock()
 {
-    Leave(this);
+    mLock.Unlock();
     return true;
 }
 
-void cGZPersistDBSegment::SetSegmentCache(void *cache)
+void cGZPersistDBSegment::SetSegmentCache(cIGZUnknown *cache)
 {
-    void *old = mSegmentCache;
+    cIGZUnknown *old = mSegmentCache;
     if (cache == old) return;
-    if (cache) VirtualCall<AddRefFn, 1>(cache);
+    if (cache) cache->AddRef();
     mSegmentCache = cache;
-    if (old) VirtualCall<VoidFn, 2>(old);
+    if (old) old->Release();
 }
 
-uint32_t cGZPersistDBSegment::GetRecordCount(uint32_t a)
+// The record slots: each runs its Do* slot under the lock.
+
+using gz_dbsegment_detail::LockGuard;
+
+uint32_t cGZPersistDBSegment::GetRecordCount(cIGZPersistResourceKeyFilter *filter)
 {
-    Enter(this);
-    uint32_t result = VirtualCall<U32ArgFn, 44>(this, a);
-    Leave(this);
-    return result;
+    LockGuard guard(mLock);
+    return DoGetRecordCount(filter);
 }
 
-uint32_t cGZPersistDBSegment::GetRecordSize(uint32_t a)
+uint32_t cGZPersistDBSegment::GetResourceKeyList(cIGZPersistResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
-    Enter(this);
-    uint32_t result = VirtualCall<U32ArgFn, 36>(this, a);
-    Leave(this);
-    return result;
+    LockGuard guard(mLock);
+    return DoGetResourceKeyList(list, filter);
+}
+
+bool cGZPersistDBSegment::TestForRecord(const cGZPersistResourceKey &key)
+{
+    LockGuard guard(mLock);
+    return DoTestForRecord(key);
+}
+
+uint32_t cGZPersistDBSegment::GetRecordSize(const cGZPersistResourceKey &key)
+{
+    LockGuard guard(mLock);
+    return DoGetRecordSize(key);
+}
+
+bool cGZPersistDBSegment::OpenRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out, uint32_t mode)
+{
+    LockGuard guard(mLock);
+    return DoOpenRecord(key, out, mode);
+}
+
+bool cGZPersistDBSegment::CreateNewRecord(const cGZPersistResourceKey &key, cIGZPersistDBRecord **out)
+{
+    LockGuard guard(mLock);
+    return DoCreateNewRecord(key, out);
+}
+
+bool cGZPersistDBSegment::CloseRecord(cIGZPersistDBRecord *record)
+{
+    LockGuard guard(mLock);
+    return DoCloseRecord(record);
+}
+
+bool cGZPersistDBSegment::AbortRecord(cIGZPersistDBRecord *record)
+{
+    LockGuard guard(mLock);
+    return DoAbortRecord(record);
+}
+
+bool cGZPersistDBSegment::DeleteRecord(const cGZPersistResourceKey &key)
+{
+    LockGuard guard(mLock);
+    return DoDeleteRecord(key);
+}
+
+uint32_t cGZPersistDBSegment::ReadRecord(const cGZPersistResourceKey &key, void *data, uint32_t *size)
+{
+    LockGuard guard(mLock);
+    return DoReadRecord(key, data, size);
+}
+
+bool cGZPersistDBSegment::WriteRecord(const cGZPersistResourceKey &key, const void *data, uint32_t size)
+{
+    LockGuard guard(mLock);
+    return DoWriteRecord(key, data, size);
 }
 
 uint32_t cGZPersistDBSegment::GetSegmentChangeID()
 {
-    Enter(this);
-    uint32_t result = VirtualCall<AddRefFn, 46>(this);
-    Leave(this);
-    return result;
+    LockGuard guard(mLock);
+    return DoGetSegmentChangeID();
 }
 
-bool cGZPersistDBSegment::GetRecordChangeID(uint32_t key, uint32_t *changeId)
+bool cGZPersistDBSegment::GetRecordChangeID(const cGZPersistResourceKey &key, uint32_t *changeId)
 {
-    Enter(this);
-    bool result = VirtualCall<BoolArg2Fn, 47>(this, key, changeId);
-    Leave(this);
-    return result;
+    LockGuard guard(mLock);
+    return DoGetRecordChangeID(key, changeId);
 }
 
-void cGZPersistDBSegment::SetNamespace(void *ns)
+void cGZPersistDBSegment::SetNamespace(cIGZUnknown *ns)
 {
-    Enter(this);
-    VirtualCall<VoidPtrFn, 48>(this, ns);
-    Leave(this);
+    LockGuard guard(mLock);
+    DoSetNamespace(ns);
 }
 
-bool cGZPersistDBSegment::GetNamespace(void **out)
+bool cGZPersistDBSegment::GetNamespace(cIGZUnknown **out)
 {
-    Enter(this);
-    bool result = VirtualCall<BoolArgPtrFn, 49>(this, out);
-    Leave(this);
-    return result;
+    LockGuard guard(mLock);
+    return DoGetNamespace(out);
 }
 
-// Record operations: each is a locked forwarder to one of the pure slots (the arguments in order).
-
-uint32_t cGZPersistDBSegment::GetResourceKeyList(uint32_t a, uint32_t b)
+void cGZPersistDBSegment::Destroy()
 {
-    Enter(this);
-    uint32_t result = VirtualCall<U32Arg2Fn, 45>(this, a, b);
-    Leave(this);
-    return result;
+    // The original tests `this` before the deleting call (a delete-expression on a null pointer does nothing).
+    delete this;
 }
 
-bool cGZPersistDBSegment::TestForRecord(uint32_t a)
+uint32_t cGZPersistDBSegment::DoGetSegmentChangeID()
 {
-    Enter(this);
-    bool result = VirtualCall<BoolArgFn, 35>(this, a);
-    Leave(this);
-    return result;
+    return 0;
 }
 
-bool cGZPersistDBSegment::AbortRecord(uint32_t a)
+bool cGZPersistDBSegment::DoGetRecordChangeID(const cGZPersistResourceKey &key, uint32_t *changeId)
 {
-    Enter(this);
-    bool result = VirtualCall<BoolArgFn, 40>(this, a);
-    Leave(this);
-    return result;
-}
-
-bool cGZPersistDBSegment::CloseRecord(uint32_t a)
-{
-    Enter(this);
-    bool result = VirtualCall<BoolArgFn, 39>(this, a);
-    Leave(this);
-    return result;
-}
-
-bool cGZPersistDBSegment::CreateNewRecord(uint32_t a, uint32_t b)
-{
-    Enter(this);
-    bool result = VirtualCall<BoolArg2ValFn, 38>(this, a, b);
-    Leave(this);
-    return result;
-}
-
-bool cGZPersistDBSegment::DeleteRecord(uint32_t a)
-{
-    Enter(this);
-    bool result = VirtualCall<BoolArgFn, 41>(this, a);
-    Leave(this);
-    return result;
-}
-
-bool cGZPersistDBSegment::OpenRecord(uint32_t a, uint32_t b, uint32_t c)
-{
-    Enter(this);
-    bool result = VirtualCall<BoolArg3Fn, 37>(this, a, b, c);
-    Leave(this);
-    return result;
-}
-
-uint32_t cGZPersistDBSegment::ReadRecord(uint32_t a, uint32_t b, uint32_t c)
-{
-    Enter(this);
-    uint32_t result = VirtualCall<U32Arg3Fn, 42>(this, a, b, c);
-    Leave(this);
-    return result;
-}
-
-bool cGZPersistDBSegment::WriteRecord(uint32_t a, uint32_t b, uint32_t c)
-{
-    Enter(this);
-    bool result = VirtualCall<BoolArg3Fn, 43>(this, a, b, c);
-    Leave(this);
-    return result;
-}
-
-void cGZPersistDBSegment::vf34()
-{
-    if (this) VirtualCall<VoidFlagFn, 33>(this, 1);
-}
-
-bool cGZPersistDBSegment::vf47(uint32_t key, uint32_t *changeId)
-{
-    if (!VirtualCall<BoolArgFn, 35>(this, key)) return false;
+    if (!DoTestForRecord(key)) return false;
     *changeId = 0;
     return true;
 }
 
-bool cGZPersistDBSegment::vf49(void **out)
+void cGZPersistDBSegment::DoSetNamespace(cIGZUnknown *ns)
 {
-    void *ns = mNamespace;
+    cIGZUnknown *old = mNamespace;
+    if (ns == old) return;
+    if (ns) ns->AddRef();
+    mNamespace = ns;
+    if (old) old->Release();
+}
+
+bool cGZPersistDBSegment::DoGetNamespace(cIGZUnknown **out)
+{
+    cIGZUnknown *ns = mNamespace;
     if (!ns) return false;
     *out = ns;
-    VirtualCall<AddRefFn, 1>(ns);
+    ns->AddRef();
     return true;
 }
 
-// Our vtable's slots (rzface::cGZPersistDBSegment, the header): each runs the member of the same name.
-extern "C" int __cdecl _purecall(void);
+// The hook rows' entry points.
 
-namespace rzface {
+using A = cGZPersistDBSegmentAdapters;
 
-[[noreturn]] void PureSlot()
+bool __fastcall A::QueryInterface(cGZPersistDBSegment *self, void *, uint32_t riid, void **out)
 {
-    _purecall();
-    __assume(0);
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::QueryInterface(riid, out);
 }
 
-namespace {
-::cGZPersistDBSegment *Self(cGZPersistDBSegment *face) { return reinterpret_cast<::cGZPersistDBSegment *>(face); }
-} // namespace
+uint32_t __fastcall A::Release(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::Release();
+}
 
-bool cGZPersistDBSegment::QueryInterface(uint32_t riid, void **ppvObj) { return Self(this)->QueryInterface(riid, ppvObj); }
-uint32_t cGZPersistDBSegment::AddRef() { return Self(this)->AddRef(); }
-uint32_t cGZPersistDBSegment::Release() { return Self(this)->Release(); }
-bool cGZPersistDBSegment::Shutdown() { return Self(this)->Shutdown(); }
-bool cGZPersistDBSegment::Lock() { return Self(this)->Lock(); }
-bool cGZPersistDBSegment::Unlock() { return Self(this)->Unlock(); }
-void cGZPersistDBSegment::SetSegmentCache(void *cache) { Self(this)->SetSegmentCache(cache); }
-uint32_t cGZPersistDBSegment::GetRecordCount(uint32_t a) { return Self(this)->GetRecordCount(a); }
-uint32_t cGZPersistDBSegment::GetResourceKeyList(uint32_t a, uint32_t b) { return Self(this)->GetResourceKeyList(a, b); }
-bool cGZPersistDBSegment::TestForRecord(uint32_t a) { return Self(this)->TestForRecord(a); }
-uint32_t cGZPersistDBSegment::GetRecordSize(uint32_t a) { return Self(this)->GetRecordSize(a); }
-bool cGZPersistDBSegment::OpenRecord(uint32_t a, uint32_t b, uint32_t c) { return Self(this)->OpenRecord(a, b, c); }
-bool cGZPersistDBSegment::CreateNewRecord(uint32_t a, uint32_t b) { return Self(this)->CreateNewRecord(a, b); }
-bool cGZPersistDBSegment::CloseRecord(uint32_t a) { return Self(this)->CloseRecord(a); }
-bool cGZPersistDBSegment::AbortRecord(uint32_t a) { return Self(this)->AbortRecord(a); }
-bool cGZPersistDBSegment::DeleteRecord(uint32_t a) { return Self(this)->DeleteRecord(a); }
-uint32_t cGZPersistDBSegment::ReadRecord(uint32_t a, uint32_t b, uint32_t c) { return Self(this)->ReadRecord(a, b, c); }
-bool cGZPersistDBSegment::WriteRecord(uint32_t a, uint32_t b, uint32_t c) { return Self(this)->WriteRecord(a, b, c); }
-uint32_t cGZPersistDBSegment::GetSegmentChangeID() { return Self(this)->GetSegmentChangeID(); }
-bool cGZPersistDBSegment::GetRecordChangeID(uint32_t key, uint32_t *changeId) { return Self(this)->GetRecordChangeID(key, changeId); }
-void cGZPersistDBSegment::SetNamespace(void *ns) { Self(this)->SetNamespace(ns); }
-bool cGZPersistDBSegment::GetNamespace(void **out) { return Self(this)->GetNamespace(out); }
-void *cGZPersistDBSegment::DeletingDestructor(uint32_t flags) { return Self(this)->DeletingDestructor(flags); }
-void cGZPersistDBSegment::Delete() { Self(this)->vf34(); }
-uint32_t cGZPersistDBSegment::Zero46() { return 0; }
-bool cGZPersistDBSegment::GetRecordChangeIDInner(uint32_t key, uint32_t *changeId) { return Self(this)->vf47(key, changeId); }
-void cGZPersistDBSegment::SetNamespaceInner(void *ns) { Self(this)->SetNamespaceInner(ns); }
-bool cGZPersistDBSegment::GetNamespaceInner(void **out) { return Self(this)->vf49(out); }
+bool __fastcall A::Shutdown(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::Shutdown();
+}
 
-} // namespace rzface
+bool __fastcall A::Lock(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::Lock();
+}
+
+bool __fastcall A::Unlock(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::Unlock();
+}
+
+void __fastcall A::SetSegmentCache(cGZPersistDBSegment *self, void *, cIGZUnknown *cache)
+{
+    [[msvc::forceinline_calls]] self->cGZPersistDBSegment::SetSegmentCache(cache);
+}
+
+uint32_t __fastcall A::GetRecordCount(cGZPersistDBSegment *self, void *, Filter *filter)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetRecordCount(filter);
+}
+
+uint32_t __fastcall A::GetResourceKeyList(cGZPersistDBSegment *self, void *, cIGZPersistResourceKeyList *list,
+                                          Filter *filter)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetResourceKeyList(list, filter);
+}
+
+bool __fastcall A::TestForRecord(cGZPersistDBSegment *self, void *, const Key &key)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::TestForRecord(key);
+}
+
+uint32_t __fastcall A::GetRecordSize(cGZPersistDBSegment *self, void *, const Key &key)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetRecordSize(key);
+}
+
+bool __fastcall A::OpenRecord(cGZPersistDBSegment *self, void *, const Key &key, Record **out, uint32_t mode)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::OpenRecord(key, out, mode);
+}
+
+bool __fastcall A::CreateNewRecord(cGZPersistDBSegment *self, void *, const Key &key, Record **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::CreateNewRecord(key, out);
+}
+
+bool __fastcall A::CloseRecord(cGZPersistDBSegment *self, void *, Record *record)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::CloseRecord(record);
+}
+
+bool __fastcall A::AbortRecord(cGZPersistDBSegment *self, void *, Record *record)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::AbortRecord(record);
+}
+
+bool __fastcall A::DeleteRecord(cGZPersistDBSegment *self, void *, const Key &key)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::DeleteRecord(key);
+}
+
+uint32_t __fastcall A::ReadRecord(cGZPersistDBSegment *self, void *, const Key &key, void *data, uint32_t *size)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::ReadRecord(key, data, size);
+}
+
+bool __fastcall A::WriteRecord(cGZPersistDBSegment *self, void *, const Key &key, const void *data, uint32_t size)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::WriteRecord(key, data, size);
+}
+
+uint32_t __fastcall A::GetSegmentChangeID(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetSegmentChangeID();
+}
+
+bool __fastcall A::GetRecordChangeID(cGZPersistDBSegment *self, void *, const Key &key, uint32_t *changeId)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetRecordChangeID(key, changeId);
+}
+
+void __fastcall A::SetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown *ns)
+{
+    [[msvc::forceinline_calls]] self->cGZPersistDBSegment::SetNamespace(ns);
+}
+
+bool __fastcall A::GetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::GetNamespace(out);
+}
+
+constexpr uint32_t kDeleteObjectFlag = 1u;
+
+cGZPersistDBSegment *__fastcall A::DeletingDestructor(cGZPersistDBSegment *self, void *, uint32_t flags)
+{
+    self->cGZPersistDBSegment::~cGZPersistDBSegment();
+    if (flags & kDeleteObjectFlag) ::operator delete(self, sizeof(cGZPersistDBSegment));
+    return self;
+}
+
+void __fastcall A::Destroy(cGZPersistDBSegment *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGZPersistDBSegment::Destroy();
+}
+
+bool __fastcall A::DoGetRecordChangeID(cGZPersistDBSegment *self, void *, const Key &key, uint32_t *changeId)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::DoGetRecordChangeID(key, changeId);
+}
+
+bool __fastcall A::DoGetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown **out)
+{
+    [[msvc::forceinline_calls]] return self->cGZPersistDBSegment::DoGetNamespace(out);
+}
+
+void __fastcall A::DoSetNamespace(cGZPersistDBSegment *self, void *, cIGZUnknown *ns)
+{
+    [[msvc::forceinline_calls]] self->cGZPersistDBSegment::DoSetNamespace(ns);
+}

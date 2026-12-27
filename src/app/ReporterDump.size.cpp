@@ -1,6 +1,7 @@
 #include "app/ReporterDump.h"
 
-#include "game/game.h"
+#include "game/import_slots.h"
+#include "rz/PathFileOps.h"
 #include "rz/RZTextConvert.h"
 #include "rz/cRZString.h"
 
@@ -14,24 +15,20 @@ namespace appbase {
 namespace {
 
 // Import address table slots in the image.
-constexpr uint32_t kIatGetProcAddress = 0xd9a124, kIatLoadLibraryA = 0xd9a128, kIatGetModuleFileNameA = 0xd9a16c;
-constexpr uint32_t kIatCloseHandle = 0xd9a17c, kIatGetCurrentThreadId = 0xd9a194, kIatCreateFileA = 0xd9a1ac;
-constexpr uint32_t kIatSetFilePointer = 0xd9a1b0, kIatGetCurrentProcess = 0xd9a1b8, kIatGetCurrentProcessId = 0xd9a1bc;
-constexpr uint32_t kIatGetFileVersionInfoA = 0xd9a5e8, kIatVerQueryValueA = 0xd9a5ec, kIatGetFileVersionInfoSizeA = 0xd9a5f0;
-
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
+constexpr IatSlot kIatGetProcAddress = &ts2_rva_d9a124, kIatLoadLibraryA = &ts2_rva_d9a128, kIatGetModuleFileNameA = &ts2_rva_d9a16c;
+constexpr IatSlot kIatCloseHandle = &ts2_rva_d9a17c, kIatGetCurrentThreadId = &ts2_rva_d9a194, kIatCreateFileA = &ts2_rva_d9a1ac;
+constexpr IatSlot kIatSetFilePointer = &ts2_rva_d9a1b0, kIatGetCurrentProcess = &ts2_rva_d9a1b8, kIatGetCurrentProcessId = &ts2_rva_d9a1bc;
+constexpr IatSlot kIatGetFileVersionInfoA = &ts2_rva_d9a5e8, kIatVerQueryValueA = &ts2_rva_d9a5ec,
+                  kIatGetFileVersionInfoSizeA = &ts2_rva_d9a5f0;
 
 void *LoadLib(const char *name)
 {
-    return Import<void *(WINAPI *)(const char *)>(kIatLoadLibraryA)(name);
+    return ImportSlot<void *(WINAPI *)(const char *), kIatLoadLibraryA>()(name);
 }
 
 void *GetProc(void *module, const char *name)
 {
-    return Import<void *(WINAPI *)(void *, const char *)>(kIatGetProcAddress)(module, name);
+    return ImportSlot<void *(WINAPI *)(void *, const char *), kIatGetProcAddress>()(module, name);
 }
 
 struct Entry {
@@ -46,24 +43,25 @@ struct Entry {
 uint8_t __cdecl QueryModuleVersion(void *module, uint32_t *fileVersion, uint32_t *productVersion)
 {
     char path[0x104];
-    if (!Import<DWORD(WINAPI *)(void *, char *, DWORD)>(kIatGetModuleFileNameA)(module, path, 0x104)) return 0;
+    if (!ImportSlot<DWORD(WINAPI *)(void *, char *, DWORD), kIatGetModuleFileNameA>()(module, path, 0x104)) return 0;
     DWORD handle = 0;
-    DWORD size = Import<DWORD(WINAPI *)(const char *, DWORD *)>(kIatGetFileVersionInfoSizeA)(path, &handle);
+    DWORD size = ImportSlot<DWORD(WINAPI *)(const char *, DWORD *), kIatGetFileVersionInfoSizeA>()(path, &handle);
     if (!size) return 0;
     std::vector<char> data(size);
-    if (!Import<BOOL(WINAPI *)(const char *, DWORD, DWORD, void *)>(kIatGetFileVersionInfoA)(path, 0, size, data.data())) return 0;
-    uint16_t *info = nullptr; // VS_FIXEDFILEINFO viewed as words
+    if (!ImportSlot<BOOL(WINAPI *)(const char *, DWORD, DWORD, void *), kIatGetFileVersionInfoA>()(path, 0, size, data.data())) return 0;
+    void *rawInfo = nullptr;
     UINT length = 0;
-    if (!Import<BOOL(WINAPI *)(const void *, const char *, void **, UINT *)>(kIatVerQueryValueA)(data.data(), "\\", reinterpret_cast<void **>(&info), &length)) return 0;
-    // fixed info: file version MS at +8, LS at +0xc, product version MS at +0x10, LS at +0x14
-    fileVersion[0] = info[5];
-    fileVersion[1] = info[4];
-    fileVersion[2] = info[7];
-    fileVersion[3] = info[6];
-    productVersion[0] = info[9];
-    productVersion[1] = info[8];
-    productVersion[2] = info[11];
-    productVersion[3] = info[10];
+    if (!ImportSlot<BOOL(WINAPI *)(const void *, const char *, void **, UINT *), kIatVerQueryValueA>()(data.data(), "\\", &rawInfo, &length)) return 0;
+    VS_FIXEDFILEINFO fixed{};
+    std::memcpy(&fixed, rawInfo, sizeof(fixed));
+    fileVersion[0] = HIWORD(fixed.dwFileVersionMS);
+    fileVersion[1] = LOWORD(fixed.dwFileVersionMS);
+    fileVersion[2] = HIWORD(fixed.dwFileVersionLS);
+    fileVersion[3] = LOWORD(fixed.dwFileVersionLS);
+    productVersion[0] = HIWORD(fixed.dwProductVersionMS);
+    productVersion[1] = LOWORD(fixed.dwProductVersionMS);
+    productVersion[2] = HIWORD(fixed.dwProductVersionLS);
+    productVersion[3] = LOWORD(fixed.dwProductVersionLS);
     return 1;
 }
 
@@ -71,12 +69,12 @@ uint8_t __cdecl QueryModuleVersion(void *module, uint32_t *fileVersion, uint32_t
 
 uint8_t DbgHelpTable::Load()
 {
-    uint8_t *const done = GameAddress<uint8_t>(kDoneFlag);
-    if (*done) return 1;
+    uint8_t &done = DbgHelpDoneFlag();
+    if (done) return 1;
 
     std::memset(this, 0, sizeof(*this));
-    processId = Import<DWORD(WINAPI *)()>(kIatGetCurrentProcessId)();
-    process = reinterpret_cast<void *>(static_cast<uintptr_t>(Import<DWORD_PTR(WINAPI *)()>(kIatGetCurrentProcess)()));
+    processId = ImportSlot<DWORD(WINAPI *)(), kIatGetCurrentProcessId>()();
+    process = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentProcess>()();
 
     // Every slot is zero from here (the memset above), so the original's "only if not yet set"
     // tests are all true and are not repeated.
@@ -128,46 +126,44 @@ uint8_t DbgHelpTable::Load()
 
     // SymInitialize(process, NULL, FALSE) through the table (null when no module loaded: crash).
     if (!reinterpret_cast<BOOL(WINAPI *)(void *, const char *, BOOL)>(symInitialize)(process, nullptr, FALSE)) return 0;
-    *done = 1;
+    done = 1;
     return 1;
 }
 
-uint8_t __fastcall LoadDbgHelp(DbgHelpTable *table, void *)
+uint8_t __fastcall ReporterDumpAdapters::LoadDbgHelp(DbgHelpTable *table, void *)
 {
     return table->Load();
 }
 
 // ---- 0x1bd87a ----
 
-void __fastcall WriteMiniDump(ExceptionReporterObject *self, void *, _EXCEPTION_POINTERS *info)
+void __fastcall ReporterDumpAdapters::WriteMiniDump(ExceptionReporterObject *self, void *, _EXCEPTION_POINTERS *info)
 {
-    DbgHelpTable *table = GameAddress<DbgHelpTable>(DbgHelpTable::kGlobal);
+    DbgHelpTable *table = &GlobalDbgHelpTable();
     if (!table->Load()) return;
     if (!table->miniDumpWriteDump) return;
 
-    void *process = reinterpret_cast<void *>(static_cast<uintptr_t>(Import<DWORD_PTR(WINAPI *)()>(kIatGetCurrentProcess)()));
-    DWORD processId = Import<DWORD(WINAPI *)()>(kIatGetCurrentProcessId)();
+    HANDLE process = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentProcess>()();
+    DWORD processId = ImportSlot<DWORD(WINAPI *)(), kIatGetCurrentProcessId>()();
     struct ExceptionInformation { // MINIDUMP_EXCEPTION_INFORMATION
         DWORD threadId;
         _EXCEPTION_POINTERS *pointers;
         BOOL clientPointers;
     } exception;
-    exception.threadId = Import<DWORD(WINAPI *)()>(kIatGetCurrentThreadId)();
+    exception.threadId = ImportSlot<DWORD(WINAPI *)(), kIatGetCurrentThreadId>()();
     exception.pointers = info;
     exception.clientPointers = TRUE;
 
     cRZString name;
-    name.Construct();
     RZText::ConvertStringToString(*self->mDumpFile.AsInterface(), *name.AsInterface(), -1);
-    void *file = Import<void *(WINAPI *)(const char *, DWORD, DWORD, void *, DWORD, DWORD, void *)>(kIatCreateFileA)(
-        name.mString.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);
+    void *file = ImportSlot<void *(WINAPI *)(const char *, DWORD, DWORD, void *, DWORD, DWORD, void *), kIatCreateFileA>(
+        )(name.mString.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file) {
-        Import<DWORD(WINAPI *)(void *, LONG, LONG *, DWORD)>(kIatSetFilePointer)(file, 0, nullptr, FILE_END);
+        ImportSlot<DWORD(WINAPI *)(void *, LONG, LONG *, DWORD), kIatSetFilePointer>()(file, 0, nullptr, FILE_END);
         reinterpret_cast<BOOL(WINAPI *)(void *, DWORD, void *, DWORD, void *, void *, void *)>(table->miniDumpWriteDump)(
             process, processId, file, 0 /* MiniDumpNormal */, &exception, nullptr, nullptr);
-        Import<BOOL(WINAPI *)(void *)>(kIatCloseHandle)(file);
+        ImportSlot<BOOL(WINAPI *)(void *), kIatCloseHandle>()(file);
     }
-    name.Destruct();
 }
 
 } // namespace appbase

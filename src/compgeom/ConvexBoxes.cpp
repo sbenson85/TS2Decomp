@@ -12,7 +12,7 @@ using namespace convex;
 
 Vec3 *ConvexFrame::AxisScales(Vec3 *out) const
 {
-    if (!(mUnknown0 & 4)) {
+    if (!(mFlags & 4)) {
         *out = {1.0f, 1.0f, 1.0f};
         return out;
     }
@@ -21,7 +21,7 @@ Vec3 *ConvexFrame::AxisScales(Vec3 *out) const
         return static_cast<float>(std::sqrt(static_cast<double>(AddS(AddS(MulS(a, a), MulS(b, b)), MulS(c, c)))));
     };
     const float x = norm(m[0], m[3], m[6]);
-    if (!(mUnknown0 & 8)) {
+    if (!(mFlags & 8)) {
         *out = {x, x, x};
         return out;
     }
@@ -89,7 +89,7 @@ bool __cdecl CuboidsOverlap(const Cuboid *halfA, const AffineTransform3 *frameA,
     float TB[9];
     TransposeMatrix(TB, frameB->mMatrix);
 
-    if (frameA->mUnknown0 & 4) {
+    if (frameA->mFlags & 4) {
         Vec3 s;
         static_cast<const ConvexFrame *>(frameA)->AxisScales(&s);
         a[0] = MulS(a[0], s.x);
@@ -98,7 +98,7 @@ bool __cdecl CuboidsOverlap(const Cuboid *halfA, const AffineTransform3 *frameA,
         const float inverse[3] = {1.0f / s.x, 1.0f / s.y, 1.0f / s.z};
         for (int i = 0; i < 9; ++i) MA[i] = MulS(MA[i], inverse[i % 3]); // column i % 3
     }
-    if (frameB->mUnknown0 & 4) {
+    if (frameB->mFlags & 4) {
         Vec3 s;
         static_cast<const ConvexFrame *>(frameB)->AxisScales(&s);
         b[0] = MulS(b[0], s.x);

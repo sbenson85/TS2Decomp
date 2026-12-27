@@ -2,14 +2,20 @@
 // the game.
 #include "gz/cGZWinIMEProxy.h"
 
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cGZWinCtrlMgr.h"
 #include "gz/cIGZCOM.h"
+#include "gz/cIGZFont.h"
+#include "gz/cIGZFontSys.h"
 #include "ifaces/cIGZFrameWork.h"
+#include "ifaces/cIGZMessageServer.h"
 #include "ifaces/cIGZWin.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "ifaces/cIGZWinMgr.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZString.h"
+#include "ui/cGZWinIMECandidateList.h"
+#include "ui/cGZWinIMEComposition.h"
 
 #include <new>
 
@@ -20,20 +26,8 @@ namespace {
 template <class Ref> void GetService(uint32_t id, uint32_t iid, Ref &out)
 {
     void **const slot = out.AsPPVoid();
-    if (void *const framework = GetServiceObject()) As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, slot);
+    if (cIGZFrameWork *const framework = RZFramework()) framework->GetSystemService(id, iid, slot);
 }
-
-// A cRZString on the stack (constructed by Construct 0x144f5b, destroyed by Destruct 0x141193, as the original's inline
-// vtable store and std::string teardown).
-struct LocalString {
-    union {
-        cRZString text;
-    };
-    LocalString() { text.Construct(); }
-    ~LocalString() { text.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
 
 // The message server's message (slot 3 sends it and the handlers fill it in): the caret query.
 struct CaretMessage {
@@ -111,17 +105,18 @@ bool cGZWinIMEProxy::Init()
     UnknownRef notifier; // the message server again: the four notifications (its slot 5: target, message type)
     GetService(kMessageServerId, kMessageServerIid, notifier);
     if (notifier) {
+        auto *const server = As<ifaces::cIGZMessageServer>(notifier.Get());
         cIGZMessageTarget *const target = static_cast<cIGZMessageTarget *>(this);
-        RawSlot<5, bool>(notifier.Get(), target, kMsgOpenComposition);
-        RawSlot<5, bool>(notifier.Get(), target, kMsgCloseComposition);
-        RawSlot<5, bool>(notifier.Get(), target, kMsgOpenCandidates);
-        RawSlot<5, bool>(notifier.Get(), target, kMsgCloseCandidates);
+        server->AddNotification(target, kMsgOpenComposition);
+        server->AddNotification(target, kMsgCloseComposition);
+        server->AddNotification(target, kMsgOpenCandidates);
+        server->AddNotification(target, kMsgCloseCandidates);
     }
 
     if (mIMEServer && mIMEServer->IsAvailable()) {
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->AddToTick(
-                As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->AddToTick(
+                static_cast<rz::cRZSystemService *>(this));
     }
     return true;
 }
@@ -130,9 +125,9 @@ bool cGZWinIMEProxy::Shutdown()
 {
     if (!mInitialized) return true;
     mInitialized = false;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->RemoveFromTick(
-            As<ifaces::cIGZSystemService>(static_cast<rz::cRZSystemService *>(this)));
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->RemoveFromTick(
+            static_cast<rz::cRZSystemService *>(this));
     mMessageServer.Assign(nullptr);
     mIMEServer.Assign(nullptr);
     mWinRoot.Assign(nullptr);
@@ -148,11 +143,12 @@ bool cGZWinIMEProxy::Shutdown()
     UnknownRef notifier; // its slot 6: the notification removed
     GetService(kMessageServerId, kMessageServerIid, notifier);
     if (notifier) {
+        auto *const server = As<ifaces::cIGZMessageServer>(notifier.Get());
         cIGZMessageTarget *const target = static_cast<cIGZMessageTarget *>(this);
-        RawSlot<6, bool>(notifier.Get(), target, kMsgOpenComposition);
-        RawSlot<6, bool>(notifier.Get(), target, kMsgCloseComposition);
-        RawSlot<6, bool>(notifier.Get(), target, kMsgOpenCandidates);
-        RawSlot<6, bool>(notifier.Get(), target, kMsgCloseCandidates);
+        server->RemoveNotification(target, kMsgOpenComposition);
+        server->RemoveNotification(target, kMsgCloseComposition);
+        server->RemoveNotification(target, kMsgOpenCandidates);
+        server->RemoveNotification(target, kMsgCloseCandidates);
     }
     return true;
 }
@@ -193,7 +189,7 @@ bool cGZWinIMEProxy::OnTick(uint32_t)
 {
     if (++mTickCount & 3) return true;
     if (!mWinRoot || !mIMEServer) return true;
-    cIGZUnknown *const focus = RawSlot<37, cIGZUnknown *>(mWinRoot.Get()); // the focused window
+    cIGZUnknown *const focus = reinterpret_cast<cIGZUnknown *>(As<ifaces::cIGZWinMgr>(mWinRoot.Get())->GetFocus()); // the focused window
     if (mFocusWindow == focus && (mTickCount & 7)) return true;
     mFocusWindow = focus;
     mCaretX = kNoPosition;
@@ -210,7 +206,7 @@ bool cGZWinIMEProxy::OnTick(uint32_t)
     }
 
     CaretMessage message = {kCaretMessage, 0, 2, 2};
-    RawSlot<3, bool>(mMessageServer.Get(), &message);
+    As<ifaces::cIGZMessageServer>(mMessageServer.Get())->MessageSend(&message);
     if (message.answered) {
         mCaretX = message.x;
         mCaretY = message.y;
@@ -233,16 +229,18 @@ bool cGZWinIMEProxy::DoMessage(cGZMessage *message)
 void cGZWinIMEProxy::LoadFonts()
 {
     if (mCompositionFont && mCandidateFont) return;
-    UnknownRef fonts, winMgr;
+    UnknownRef fonts, ctrlMgr;
     GetService(kFontServiceId, kFontServiceIid, fonts);
-    GetService(kWinMgrServiceId, kWinMgrIid, winMgr);
-    if (!fonts || !winMgr) return;
-    void *const window = RawSlot<5, void *>(winMgr.Get(), kFontWindowId); // not counted
-    LocalString name;
-    if (window) RawSlot<5, uint32_t>(window, name.text.AsInterface()); // its caption into `name`
-    // The font service's slot 11 (name, 0, size 0x12, 0, 1) hands out a counted font: stored without AddRef.
-    if (!mCompositionFont) *mCompositionFont.AsPPVoid() = RawSlot<11, void *>(fonts.Get(), name.text.AsInterface(), 0u, 0x12u, 0u, 1u);
-    if (!mCandidateFont) *mCandidateFont.AsPPVoid() = RawSlot<11, void *>(fonts.Get(), name.text.AsInterface(), 0u, 0x12u, 0u, 1u);
+    GetService(kWinMgrServiceId, kWinMgrIid, ctrlMgr);
+    if (!fonts || !ctrlMgr) return;
+    cIGZFont *const defaultFont =
+        static_cast<cIGZFont *>(static_cast<cIGZWinCtrlMgr *>(ctrlMgr.Get())->GetFont(kFontWindowId));
+    cRZString name;
+    if (defaultFont) defaultFont->GetFamily(name.AsInterface());
+    // The font service's FindFont (name, 0, size 0x12, 0, true) hands out a counted font: stored without AddRef.
+    auto *const fontSys = static_cast<cIGZFontSys *>(fonts.Get());
+    if (!mCompositionFont) *mCompositionFont.AsPPVoid() = fontSys->FindFont(name.AsInterface(), 0u, 0x12u, 0u, true);
+    if (!mCandidateFont) *mCandidateFont.AsPPVoid() = fontSys->FindFont(name.AsInterface(), 0u, 0x12u, 0u, true);
 }
 
 void cGZWinIMEProxy::OpenCompositionWindow()
@@ -250,20 +248,20 @@ void cGZWinIMEProxy::OpenCompositionWindow()
     if (!mCompositionEnabled || mCompositionWindow) return;
     UnknownRef winRoot;
     GetService(kWinRootServiceId, kWinRootServiceIid, winRoot);
-    void *const mainWindow = RawSlot<3, void *>(winRoot.Get()); // no null test (as the original)
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    auto *const mainWindow = As<ifaces::cIGZWin>(As<ifaces::cIGZWinMgr>(winRoot.Get())->GetMainWindow()); // no null test (as the original)
+    cIGZCOM *const com = GZCOM();
     if (!static_cast<uint8_t>(com->GetClassObject(kCompositionClass, kCompositionIid, mCompositionWindow.AsPPVoid()))) {
-        void *const memory = ::operator new(kCompositionWindowSize);
-        mCompositionWindow.Assign(OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0x96ca20>()(memory));
+        mCompositionWindow.Assign(cGZWinIMEComposition::Create());
     }
     if (!mCompositionWindow) return;
     LoadFonts();
-    RawSlot<7, uint32_t>(mCompositionWindow.Get(), mCompositionFont.Get()); // its font
-    void *const window = RawSlot<3, void *>(mCompositionWindow.Get());        // its cIGZWin
-    RawSlot<19, uint32_t>(mainWindow, window);                               // a child of the main window
-    RawSlot<28, uint32_t>(window);
-    if (mCaretX != kNoPosition) RawSlot<66, uint32_t>(window, mCaretX, mCaretY); // at the caret
-    As<ifaces::cIGZWin>(window)->SetFlag(0x800, 0);
+    auto *const composition = static_cast<cIGZWinIMEComposition *>(mCompositionWindow.Get());
+    composition->SetFontObject(mCompositionFont.Get());
+    auto *const window = As<ifaces::cIGZWin>(composition->GetWindow());
+    mainWindow->InsertChild(window);
+    window->BringToFront();
+    if (mCaretX != kNoPosition) window->MoveTo(mCaretX, mCaretY);
+    window->SetFlag(0x800, 0);
 }
 
 void cGZWinIMEProxy::OpenCandidateWindow()
@@ -271,19 +269,19 @@ void cGZWinIMEProxy::OpenCandidateWindow()
     if (!mCandidateEnabled || mCandidateWindow) return;
     UnknownRef winRoot;
     GetService(kWinRootServiceId, kWinRootServiceIid, winRoot);
-    void *const mainWindow = RawSlot<3, void *>(winRoot.Get());
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    auto *const mainWindow = As<ifaces::cIGZWin>(As<ifaces::cIGZWinMgr>(winRoot.Get())->GetMainWindow());
+    cIGZCOM *const com = GZCOM();
     if (!static_cast<uint8_t>(com->GetClassObject(kCandidateClass, kCandidateIid, mCandidateWindow.AsPPVoid()))) {
-        void *const memory = ::operator new(kCandidateWindowSize);
-        mCandidateWindow.Assign(OriginalFunction<cIGZUnknown *(__thiscall *)(void *), 0x96c9c9>()(memory));
+        mCandidateWindow.Assign(cGZWinIMECandidateList::Create());
     }
     if (!mCandidateWindow) return;
     LoadFonts();
-    RawSlot<7, uint32_t>(mCandidateWindow.Get(), mCandidateFont.Get());
-    void *const window = RawSlot<3, void *>(mCandidateWindow.Get());
-    RawSlot<19, uint32_t>(mainWindow, window);
-    RawSlot<28, uint32_t>(window);
-    As<ifaces::cIGZWin>(window)->SetFlag(0x800, 0);
+    auto *const candidate = static_cast<cIGZWinIMECandidateList *>(mCandidateWindow.Get());
+    candidate->SetFontObject(mCandidateFont.Get());
+    auto *const window = As<ifaces::cIGZWin>(candidate->GetWindow());
+    mainWindow->InsertChild(window);
+    window->BringToFront();
+    window->SetFlag(0x800, 0);
 }
 
 void cGZWinIMEProxy::CloseCompositionWindow()
@@ -291,7 +289,8 @@ void cGZWinIMEProxy::CloseCompositionWindow()
     if (!mCompositionWindow) return;
     UnknownRef winRoot;
     GetService(kWinRootServiceId, kWinRootServiceIid, winRoot);
-    RawSlot<21, uint32_t>(winRoot.Get(), RawSlot<3, void *>(mCompositionWindow.Get())); // off the root (no null test)
+    auto *const composition = static_cast<cIGZWinIMEComposition *>(mCompositionWindow.Get());
+    As<ifaces::cIGZWinMgr>(winRoot.Get())->DestroyWindow(composition->GetWindow()); // off the root (no null test)
     mCompositionWindow.Assign(nullptr);
 }
 
@@ -300,6 +299,7 @@ void cGZWinIMEProxy::CloseCandidateWindow()
     if (!mCandidateWindow) return;
     UnknownRef winRoot;
     GetService(kWinRootServiceId, kWinRootServiceIid, winRoot);
-    RawSlot<21, uint32_t>(winRoot.Get(), RawSlot<3, void *>(mCandidateWindow.Get()));
+    auto *const candidate = static_cast<cIGZWinIMECandidateList *>(mCandidateWindow.Get());
+    As<ifaces::cIGZWinMgr>(winRoot.Get())->DestroyWindow(candidate->GetWindow());
     mCandidateWindow.Assign(nullptr);
 }

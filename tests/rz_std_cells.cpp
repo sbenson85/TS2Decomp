@@ -1,27 +1,25 @@
-// cRZStd's owned table and cells (lane FA; src/rz/cRZStd.h, src/rz/cRZStdTable.cpp). In a hooked build every owned
-// symbol must be the image's own cell, so the word cRZStd::Construct (0x1bf920) stores is the image's table on both sides
-// and the slots read the image's debug level, lock, log group and import slots. The image-free program's own table must
-// hold our three slots in the image's order.
+// cRZStd's cells and table (lane FA; src/rz/cRZStd.h). In a hooked build every owned cell must be the image's own, so the
+// slots read the image's debug level, lock, log group and import slots. The constructor (0x1bf920) stores the image's
+// table on the original side and our compiler's on ours (a vtable pair, tests/vt_pairs.cpp, since lane 261204w); our
+// table holds our three slots in the image's order.
 #include "difftest.h"
 #include "game/import_slots.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZStd.h"
+#include "vt_pairs.h"
 
 #include <cstring>
+#include <new>
 #include <random>
 
 namespace {
 
 using CtorCRZStd = void *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
 
-template <typename T> const void *Member(T pmf)
-{
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
-
 } // namespace
+
+// The three slots under their C names (src/rz/cRZStd.cpp).
+extern "C" const uint8_t AN_cRZStd_Printf, AN_cRZStd_Assert, AN_cRZStd_Report;
 
 DIFF_TEST(cRZStd_OwnedTable, 0x1bf920)
 {
@@ -31,7 +29,6 @@ DIFF_TEST(cRZStd_OwnedTable, 0x1bf920)
         const char *what;
     };
     const Cell cells[] = {
-        {&ts2_rva_da3e6c, 0xda3e6c, "vtable"},
         {&ts2_rva_10cb5d4, 0x10cb5d4, "debug level"},
         {&ts2_rva_10cb5cc, 0x10cb5cc, "message-box lock"},
         {ts2_rva_da3f88, 0xda3f88, "log group"},
@@ -51,25 +48,30 @@ DIFF_TEST(cRZStd_OwnedTable, 0x1bf920)
     ++ctx.cases;
     if (std::strcmp(ts2_rva_da3f88, "ASSERT") != 0) ctx.Fail("log group \"%s\"", ts2_rva_da3f88);
 
-    // The word each side's constructor stores: the image's table, on both sides.
+    // The word each side's constructor stores: the image's table on the original side, ours on ours.
     auto orig = ctx.Original<CtorCRZStd>(0x1bf920);
     std::mt19937 gen(0x3e6c);
     for (int i = 0; i < 64; ++i) {
         uint32_t mode = gen(), first = gen(), second = gen();
-        cRZStd a{}, b{};
-        a.mVTable = b.mVTable = reinterpret_cast<void *>(static_cast<uintptr_t>(gen()));
-        orig(&a, mode, first, second);
-        b.Construct(mode, first, second);
+        alignas(cRZStd) unsigned char a[sizeof(cRZStd)], b[sizeof(cRZStd)];
+        const uint32_t junk = gen();
+        std::memcpy(a, &junk, 4);
+        std::memcpy(b, &junk, 4);
+        orig(a, mode, first, second);
+        new (b) cRZStd(mode, reinterpret_cast<const char *>(static_cast<uintptr_t>(first)), second);
+        const uint32_t wordA = vtpair::WordAt(a), wordB = vtpair::WordAt(b);
         ++ctx.cases;
-        if (a.mVTable != ctx.image.At(0xda3e6c) || b.mVTable != a.mVTable)
-            ctx.Fail("mode 0x%x: original stores %p, ours %p (image table %p)", mode, a.mVTable, b.mVTable, ctx.image.At(0xda3e6c));
+        if (wordA != uint32_t(reinterpret_cast<uintptr_t>(ctx.image.At(cRZStd::kVTable))) || !vtpair::Same(wordA, wordB) ||
+            wordB != uint32_t(reinterpret_cast<uintptr_t>(cRZStd::OwnVTable())))
+            ctx.Fail("mode 0x%x: original stores 0x%x, ours 0x%x (image table %p, ours %p)", mode, wordA, wordB,
+                     ctx.image.At(cRZStd::kVTable), cRZStd::OwnVTable());
     }
 
-    // Our table for image-free programs: the image's slot order, each slot our replacement.
-    const void *expected[] = {reinterpret_cast<const void *>(&cRZStd::Printf), Member(&cRZStd::Assert),
-                              reinterpret_cast<const void *>(&cRZStd::Report)};
+    // Our table: the image's slot order, each slot our member.
+    const void *const *ours = static_cast<const void *const *>(cRZStd::OwnVTable());
+    const void *expected[] = {&AN_cRZStd_Printf, &AN_cRZStd_Assert, &AN_cRZStd_Report};
     for (int i = 0; i < 3; ++i) {
         ++ctx.cases;
-        if (ts2_own_vt_da3e6c[i] != expected[i]) ctx.Fail("own table slot %d: %p, expected %p", i, ts2_own_vt_da3e6c[i], expected[i]);
+        if (ours[i] != expected[i]) ctx.Fail("our table slot %d: %p, expected %p", i, ours[i], expected[i]);
     }
 }

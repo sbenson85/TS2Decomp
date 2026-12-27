@@ -39,7 +39,8 @@ public:
     virtual void Hide() = 0;                         // 11
     virtual void Update() = 0;                       // 12: each frame
     virtual void Refresh() = 0;                      // 13
-    virtual void Slot14() = 0;                       // 14: nothing (shared 0x140fe0)
+    // UNKNOWN: slot 14 is shared 0x140fe0 (no-op); no callers in reimplemented code
+    virtual void UnidentifiedSlot14() = 0;         // 14: nothing (shared 0x140fe0)
     virtual void ApplyMaterials() = 0;               // 15
     virtual void RestoreMaterials() = 0;             // 16: every subset its own material
     virtual void ApplyMaterialsAgain() = 0;          // 17: a jump to 15's body
@@ -60,7 +61,7 @@ struct ShadowObjectRef {
     ~ShadowObjectRef();
 };
 
-class cShadow final : public cIShadow {
+class cShadow : public cIShadow {
 public:
     static constexpr uint32_t kClass = 0x6aa7ec20;
     static constexpr uint32_t kIid = 0x4aa7ec1a;
@@ -69,13 +70,12 @@ public:
     cShadow();           // 0x354320
     ~cShadow() override; // 0x354480; deleting 0x3545b0
     static cShadow *__cdecl Create(); // 0x355700: null on failure
-    static cShadow *__fastcall Construct(void *memory, void *); // the tests' way to the constructor
 
     bool QueryInterface(uint32_t iid, void **out) override; // 0: 0x356880
     uint32_t AddRef() override;                             // 1: shared 0x148fb0 (++mRefCount)
     uint32_t Release() override;                            // 2: shared 0x356910 (slot 23 with 1 at zero)
 
-    // 0x355ab0: once: shown, enabled and the resources cleared, the camera's negated position and the manager's change
+    // 0x355ab0: once: shown, enabled and the resources cleared, the light direction and the manager's change
     // count taken. False when already started.
     bool Init() override;
     // 0x3569e0: the resources and the materials let go, the object released; false when not started.
@@ -90,11 +90,11 @@ public:
     void Show() override;                 // 0x3545e0: the node put under the scene's root, the visibility
     void Hide() override;                 // 0x3553b0: the node taken out, both projectors off
     // 0x355d20: the frame update: the mode, the resources, the shadow of the owner in mode 2 placed under the root
-    // bone and handed to the projectors; the camera followed.
+    // bone and handed to the projectors; the light followed (FollowsCamera).
     void Update() override;
     // 0x355be0: the mode forced, everything brought up to date; the grid followed to the ground level.
     void Refresh() override;
-    void Slot14() override;               // shared 0x140fe0: nothing
+    void UnidentifiedSlot14() override;   // shared 0x140fe0: nothing
     // 0x356cc0: each subset's material for the mode: in mode 3 (the option bits 7 and 9, the enabled flag, the
     // ground test of the wall subsets) "VisGUOBMaterial", its own, or "GUOBOff"; otherwise "GUOBOff".
     void ApplyMaterials() override;
@@ -128,7 +128,7 @@ public:
     bool FollowsCamera();      // 0x355a70: mode 4 or 1
     bool ObjectVisible();      // 0x355bd0: the object's slot 112
     // 0x356e40: the viewer turned and its orthographic view set for the manager's settings: when the object is
-    // visible (outdoors), the view along the camera's negated position (the outdoor blur radius); otherwise straight
+    // visible (outdoors), the view along the light direction (the outdoor blur radius); otherwise straight
     // down (the indoor one). In mode 1 the view's box comes from the W / H settings and the extents (+0x54) follow;
     // otherwise (visible only) the node is put at the root bone's position and the camera fitted to the object. Sets
     // mSettingsDone (mode 1, or the bone's position in view). Nothing without a viewer.
@@ -155,16 +155,17 @@ public:
     ShadowRef<cIGZUnknown> mDrawable;        // +0x28
     ShadowRef<cIGZUnknown> mViewer;          // +0x2c
     ShadowRef<cIGZUnknown> mTarget;          // +0x30
-    float mCamera[3];                        // +0x34 the camera's negated position (not set by the constructor)
+    float mLightDirection[3];                // +0x34 towards the light (the lighting manager's slot 30 negated back;
+                                             // not set by the constructor)
     int32_t mShadowIndex = -1;               // +0x40 the manager's shadow (mode 2)
-    ShadowRef<cIGZUnknown> mGrid;            // +0x44
+    ShadowRef<cIGZUnknown> mGrid;            // +0x44 the cITSOverlayManager mProjector is in
     ShadowRef<cIGZUnknown> mProjector;       // +0x48 the ground projector
     ShadowRef<cIGZUnknown> mFloorProjector;  // +0x4c the second projector (only on level 0 inside the lot)
     int32_t mLevel = 0;                      // +0x50 the level mGrid was picked for
     float mExtents[4] = {-1.0f, 1.0f, -1.0f, 1.0f}; // +0x54
     nGZLog::LogString mMaterials[kSubsets];  // +0x64 each subset's own material
-    int32_t mOwner = 8;                      // +0x124
-    int32_t mLastOwner = 8;                  // +0x128
+    int32_t mFacing = 8;                     // +0x124 the owner's facing notch (cTSObject slot 43)
+    int32_t mLastFacing = 8;                 // +0x128 the one the manager's shadow was acquired for
     float mBone[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}; // +0x12c the root bone's transform last used
     int32_t mGroundLevel = 0;                // +0x148
     uint8_t mBoneValid = 0;                  // +0x14c
@@ -173,15 +174,19 @@ public:
 static_assert(offsetof(cShadow, mRefCount) == 0x04 && offsetof(cShadow, mStarted) == 0x08 &&
               offsetof(cShadow, mEnabled) == 0x0c && offsetof(cShadow, mChangeId) == 0x10 &&
               offsetof(cShadow, mMode) == 0x1c && offsetof(cShadow, mObject) == 0x20 &&
-              offsetof(cShadow, mTarget) == 0x30 && offsetof(cShadow, mCamera) == 0x34 &&
+              offsetof(cShadow, mTarget) == 0x30 && offsetof(cShadow, mLightDirection) == 0x34 &&
               offsetof(cShadow, mShadowIndex) == 0x40 && offsetof(cShadow, mGrid) == 0x44 &&
               offsetof(cShadow, mFloorProjector) == 0x4c && offsetof(cShadow, mLevel) == 0x50 &&
               offsetof(cShadow, mExtents) == 0x54 && offsetof(cShadow, mMaterials) == 0x64 &&
-              offsetof(cShadow, mOwner) == 0x124 && offsetof(cShadow, mBone) == 0x12c &&
+              offsetof(cShadow, mFacing) == 0x124 && offsetof(cShadow, mBone) == 0x12c &&
               offsetof(cShadow, mGroundLevel) == 0x148 && offsetof(cShadow, mBoneValid) == 0x14c &&
               offsetof(cShadow, mSettingsDone) == 0x14d,
               "cShadow layout");
 static_assert(sizeof(cShadow) == 0x150, "cShadow size");
+
+struct cShadowAdapters {
+    static cShadow *__fastcall Construct(void *memory, void *); // the tests' way to the constructor
+};
 
 // Free helpers (cdecl).
 // 0x3ad380: where two of a projection's clip planes meet in x, y (p[0], p[1], p[3] of each); false when the
@@ -225,7 +230,7 @@ uint8_t __cdecl PointInView(cIGZUnknown *viewer, const float *point);
 // vtables 0xdba368 / 0xdba37c; made only by CreateResources, which hands it to the viewer's slot 103). A node is drawn
 // when its flag 8 is clear and, walking from it up its parents, one with flag 15 has an owner whose slot 47 is
 // mOwnerId before the node's own render-group bits (when its flag 5 is set) are found to miss mMask.
-class cObjectShadowFilter final : public nGZSceneGraph::cIVisibilityQueryFilter, public rz::cRZUnknown {
+class cObjectShadowFilter : public nGZSceneGraph::cIVisibilityQueryFilter, public rz::cRZUnknown {
 public:
     explicit cObjectShadowFilter(uint32_t mask) : mMask(mask) {}
     ~cObjectShadowFilter() override; // deleting 0x354580 (thunk 0x3545a3): only the cRZUnknown's destructor

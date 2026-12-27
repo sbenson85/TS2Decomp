@@ -11,6 +11,8 @@
 //   the three flag bytes with junk upper bytes, every mode 0..3 and out of range; the old-style part 0x5ce7e026 has its
 //   vbptr at +0 and may fail too; cRZString::Sprintf stood in on both sides; the out cell noted at each
 //   GetClassObject, AddPart and Finish)
+//   SG_Utilities_MakeSegmentBoxMesh 0xaefdf0 (lane 261219ao; 8 deterministic axis/threshold presets + random/edge
+//   segments; AddPosition/AddNormal NaN payloads folded to 0x7fc00000 on both sides per docs/lane/test/floats.md)
 //
 // Fakes: the framework (0x1ae18d stood in on both sides; slot 3 GetClassObject hands out the node, the mesh builder,
 // the bounding volume, compactor and tangent space builders by class, the bounding volume and compactor failing (null)
@@ -283,7 +285,7 @@ DIFF_TEST(SG_Utilities_MakeConeMesh, 0xaef950)
 {
     using Fn = void **(__cdecl *)(void **, uint32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xaef950);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeConeMesh", kSeeds, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -310,7 +312,7 @@ DIFF_TEST(SG_Utilities_MakeSphereMesh, 0xaf05b0)
 {
     using Fn = void **(__cdecl *)(void **, uint32_t, uint32_t, const char *, uint32_t);
     const Fn original = ctx.Original<Fn>(0xaf05b0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeSphereMesh", kSeeds, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -337,7 +339,7 @@ DIFF_TEST(SG_Utilities_MakeQuadMesh, 0xaf16f0)
 {
     using Fn = void **(__cdecl *)(void **, const uint32_t *, const uint32_t *, const uint32_t *, const uint32_t *);
     const Fn original = ctx.Original<Fn>(0xaf16f0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeQuadMesh", kSeeds * 2, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -370,7 +372,7 @@ DIFF_TEST(SG_Utilities_MakeBoxMesh, 0xaef5b0)
 {
     using Fn = void **(__cdecl *)(void **, const uint32_t *, const uint32_t *);
     const Fn original = ctx.Original<Fn>(0xaef5b0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeBoxMesh", kSeeds, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -399,7 +401,7 @@ DIFF_TEST(SG_Utilities_MakeBillboardQuadMesh, 0xaf1420)
 {
     using Fn = void **(__cdecl *)(void **, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xaf1420);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeBillboardQuadMesh", kSeeds * 2, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -425,7 +427,7 @@ DIFF_TEST(SG_Utilities_MakeQuadMeshXZ, 0xaf1ad0)
 {
     using Fn = void **(__cdecl *)(void **, const uint32_t *, const uint32_t *, const uint32_t *, const uint32_t *);
     const Fn original = ctx.Original<Fn>(0xaf1ad0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeQuadMeshXZ", kSeeds * 2, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -455,7 +457,7 @@ DIFF_TEST(SG_Utilities_MakePlainQuadMesh, 0xaf1eb0)
 {
     using Fn = void **(__cdecl *)(void **, const uint32_t *, const uint32_t *, uint32_t);
     const Fn original = ctx.Original<Fn>(0xaf1eb0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakePlainQuadMesh", kSeeds * 2, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 2; ++k) {
@@ -485,8 +487,8 @@ DIFF_TEST(SG_Utilities_MakePoolWaterRectMesh, 0xaf09e0)
 {
     using Fn = void **(__cdecl *)(void **, int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t, int32_t);
     const Fn original = ctx.Original<Fn>(0xaf09e0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
-    shape::StandIn sprintfStand(0x1ad6f7u, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
+    shape::StandIn sprintfStand(0x1ad6f7u, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     sgfx::CheckSides(ctx, "MakePoolWaterRectMesh", kSeeds * 2,
                      [](uint32_t seed, drawfx::Cells &) {
                          Build(seed);
@@ -519,5 +521,72 @@ DIFF_TEST(SG_Utilities_MakePoolWaterRectMesh, 0xaf09e0)
                                  uint8_t(morphNormals & 0xff), uint8_t(normalised & 0xff), uint8_t(centred & 0xff), mode));
                          gw.out = nullptr;
                          NoteState(result, made, &made);
+                     });
+}
+
+uint32_t FoldMeshNaNs(Fake &, const uint32_t *)
+{
+    for (uint32_t &w : drawfx::gLog.back().words)
+        if ((w & 0x7f800000u) == 0x7f800000u && (w & 0x007fffffu) != 0) w = 0x7fc00000u;
+    return 0;
+}
+
+DIFF_TEST(SG_Utilities_MakeSegmentBoxMesh, 0xaefdf0)
+{
+    using Fn = void **(__cdecl *)(void **, const float *, const float *, float);
+    const Fn original = ctx.Original<Fn>(0xaefdf0);
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
+    uint32_t curSeed = 0;
+    sgfx::CheckSides(ctx, "MakeSegmentBoxMesh", kSeeds,
+                     [&](uint32_t seed, drawfx::Cells &) {
+                         curSeed = seed;
+                         Build(seed);
+                         gw.meshFace.On(9, &FoldMeshNaNs);
+                         gw.meshFace.On(10, &FoldMeshNaNs);
+                     },
+                     [&](bool isOriginal, std::mt19937 &rng) {
+                         float start[3], end[3], radius;
+                         // First 8 seeds exercise exact |az| > 0.01, == 0.01, < 0.01, negative az, and axis-aligned rays.
+                         static constexpr float kPresets[][7] = {
+                             {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.01f},   // +Z (|az| == 1 > 0.01)
+                             {1.0f, 2.0f, 3.0f, 1.0f, 2.0f, -5.0f, 0.05f},   // -Z (|az| == 1 > 0.01)
+                             {0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.02f},   // +X (|az| == 0 <= 0.01)
+                             {0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.25f},   // +Y (|az| == 0 <= 0.01)
+                             {0.0f, 0.0f, 0.0f, 100.0f, 0.0f, 1.0f, 0.1f},   // |az| ~ 0.0099995 <= 0.01
+                             {0.0f, 0.0f, 0.0f, 99.0f, 0.0f, 1.0f, 0.1f},    // |az| ~ 0.0101005 > 0.01
+                             {-3.5f, 4.25f, 1.0f, 6.5f, -2.75f, 1.0f, 0.0f}, // horizontal, zero radius
+                             {2.0f, -1.0f, 5.0f, -4.0f, 7.0f, -3.0f, 1.5f},  // diagonal 3D
+                         };
+                         const uint32_t idx = curSeed;
+                         if (idx < std::size(kPresets)) {
+                             start[0] = kPresets[idx][0];
+                             start[1] = kPresets[idx][1];
+                             start[2] = kPresets[idx][2];
+                             end[0] = kPresets[idx][3];
+                             end[1] = kPresets[idx][4];
+                             end[2] = kPresets[idx][5];
+                             radius = kPresets[idx][6];
+                         } else {
+                             for (int i = 0; i < 3; ++i) {
+                                 start[i] = float(int(rng() % 41) - 20) * 0.25f;
+                                 end[i] = float(int(rng() % 41) - 20) * 0.25f;
+                             }
+                             if (rng() % 5 == 0) end[2] = start[2]; // force |az| == 0 branch
+                             if (rng() % 8 == 0) {
+                                 for (int i = 0; i < 3; ++i) start[i] = Pick(rng), end[i] = Pick(rng);
+                             }
+                             radius = (rng() % 4 == 0) ? Pick(rng) : (float(rng() % 100) * 0.01f);
+                         }
+                         cIGeometryNode *madeNode = reinterpret_cast<cIGeometryNode *>(uintptr_t(0x5a5a5a5a));
+                         void *made = madeNode;
+                         void *resultPtr = nullptr;
+                         if (isOriginal) {
+                             resultPtr = original(&made, start, end, radius);
+                         } else {
+                             cIGeometryNode **r = MakeSegmentBoxMesh(&madeNode, start, end, radius);
+                             resultPtr = (r == &madeNode) ? static_cast<void *>(&made) : static_cast<void *>(r);
+                             made = madeNode;
+                         }
+                         NoteState(resultPtr, made, &made);
                      });
 }

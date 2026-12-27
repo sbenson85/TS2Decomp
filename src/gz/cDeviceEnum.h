@@ -10,25 +10,13 @@
 
 #include "gz/cIGZPropertySet.h" // cIGZPropertySetString
 #include "gz/cIGZUnknown.h"
+#include "gz/cIPixelFormat.h"
 
 class cIGZString;
 
 namespace nGZGraphic4 {
 
-// nGZGraphic4::cIPixelFormat, slots 3-10 (the rest per format class: gz/PixelFormat.h).
-class cIPixelFormat : public cIGZUnknown {
-public:
-    virtual uint32_t GetFormatId() = 0;     // slot 3: the D3DFORMAT (or FOURCC)
-    virtual const char *GetName() = 0;      // slot 4
-    virtual uint32_t GetClassId() = 0;      // slot 5
-    virtual int32_t GetBitsPerPixel() = 0;  // slot 6 (CreateDevice compares it signed)
-    virtual uint32_t GetBlockHeight() = 0;  // slot 7 (gz/PixelFormat.h: a guess)
-    virtual uint32_t GetBlockWidth() = 0;   // slot 8 (a guess)
-    virtual uint32_t GetRowBytes(uint32_t width) = 0;                 // slot 9
-    // slot 10: the formats' order (class id first, then the class's fields); the pixel format and display mode sets
-    // sort with strict false (lane NK).
-    virtual bool Less(const cIPixelFormat *other, bool strict) = 0;
-};
+// nGZGraphic4::cIPixelFormat (gz/cIPixelFormat.h) is what the formats are handed out as.
 
 // nGZGraphic4::cDisplayMode (20 bytes): what the mode iterators hand out, and the first five words of the device's
 // settings. The process default (0x10ca208, the constructor's) means "windowed on the desktop".

@@ -1,16 +1,16 @@
-// Differential test for cRZRefCount's own table (lane RW; src/rz/cRZRefCountTable.cpp): what an image-free program's
-// reference-counted objects store in place of the image's 0xda2fa8 (standalone/owned_statics.cpp aliases it).
+// Differential test for the reference-counting bases' own tables (src/rz/cRZRefCount.h): what our objects store in
+// place of the image's 0xda2fd0, 0xda2fa8, 0xda2fec and 0xda2fc0 (tests/vt_pairs.cpp pairs them).
 //
-// Slot for slot: an entry whose image body is hooked is the replacement the hook installs; the image's folded bodies
-// (0x148fb0, 0x1b9538, 0x147a30) are our members, run here against those bodies. The table is as long as the image's
-// (the word after it is no code). Then dispatch on random objects: the same words, once with the image's table stored,
-// once with ours, the same results and the same words afterwards (slot 1 only with a count of 2 or more, where it
-// deletes nothing; slot 0 deletes and is the hooked deleting destructor, tested in rz_refcount.cpp).
+// Dispatch on random objects, slot by slot: the same words, once with the image's table stored, once with ours, the
+// same results and the same words afterwards. Only the slots taking no argument and deleting nothing are run here
+// (Release only with a count of 2 or more); the deleting destructors and the deleting Releases are tested through
+// their adapters in rz_refcount.cpp. QueryInterface (slot 0 of the cRZUnknown and cRZUnknownMT tables) is dispatched
+// below on its own: the id, the out word and the count it adds through slot 1. The tables are compared for length too.
 #include "difftest.h"
 
 #include "game/game.h"
-#include "hook/hooks.h"
 #include "rz/cRZRefCount.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -21,21 +21,6 @@
 namespace {
 
 uint32_t P(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-const HookSpec *HookAt(uint32_t rva)
-{
-    for (const HookSpec *h : RegisteredHooks())
-        if (h->rva == rva) return h;
-    return nullptr;
-}
-
-template <typename T> const void *Member(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance members only");
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
 
 bool IsCode(uint32_t rva)
 {
@@ -48,73 +33,114 @@ bool IsCode(uint32_t rva)
     return false;
 }
 
-constexpr uint32_t kSlots = sizeof(ts2_own_vt_da2fa8) / sizeof(ts2_own_vt_da2fa8[0]);
-
 using Ret0Fn = uint32_t(__thiscall *)(void *);
+
+struct Table {
+    const char *name;
+    uint32_t rva;
+    const void *(*ours)();
+    uint32_t slots;
+    uint32_t release;   // the Release slot (run with a count of 2 or more)
+    uint32_t run[4];    // the no-argument slots run here
+    uint32_t runCount;
+};
+
+const Table kTables[] = {
+    {"cRZUnknown", cRZUnknown::kVTable, &cRZUnknown::OwnVTable, 6, 2, {1, 2, 4, 5}, 4},
+    {"cRZRefCount", cRZRefCount::kVTable, &cRZRefCount::OwnVTable, 5, 1, {1, 2, 3, 4}, 4},
+    {"cRZUnknownMT", cRZUnknownMT::kVTable, &cRZUnknownMT::OwnVTable, 6, 2, {1, 2, 4, 5}, 4},
+    {"cRZRefCountMT", cRZRefCountMT::kVTable, &cRZRefCountMT::OwnVTable, 3, 2, {1, 2}, 2},
+};
 
 } // namespace
 
-DIFF_TEST(RZRefCount_OwnTable, 0xda2fa8)
+DIFF_TEST(RZRefCount_OwnTables, 0xda2fa8)
 {
     const uint32_t base = P(GameAddress<void>(0));
-    const uint32_t *image = GameAddress<uint32_t>(cRZRefCount::kVTable);
-    const struct { uint32_t rva; const void *ours; } folded[] = {
-        {0x148fb0, Member(&cRZRefCount::AddRef)},
-        {0x1b9538, Member(&cRZRefCount::RemoveRef)},
-        {0x147a30, Member(&cRZRefCount::RefCount)},
-    };
-    for (uint32_t i = 0; i < kSlots; ++i) {
+    for (const Table &t : kTables) {
+        const uint32_t *image = GameAddress<uint32_t>(t.rva);
         ++ctx.cases;
-        const uint32_t irva = image[i] - base;
-        const void *ours = ts2_own_vt_da2fa8[i];
-        if (!IsCode(irva)) {
-            ctx.Fail("slot %u: the image's entry %x is no code (table too long)", i, irva);
-            continue;
-        }
-        if (const HookSpec *h = HookAt(irva)) {
-            if (h->replacement != ours) ctx.Fail("slot %u: ours is %p, the hook of %x installs %p", i, ours, irva, h->replacement);
-            continue;
-        }
-        const void *want = nullptr;
-        for (const auto &f : folded)
-            if (f.rva == irva) want = f.ours;
-        if (!want) ctx.Fail("slot %u: the image's entry %x is neither hooked nor listed", i, irva);
-        else if (want != ours) ctx.Fail("slot %u: ours is %p, the member doing %x's work is %p", i, ours, irva, want);
+        for (uint32_t i = 0; i < t.slots; ++i)
+            if (!IsCode(image[i] - base)) ctx.Fail("%s slot %u: the image's entry is no code", t.name, i);
+        if (IsCode(image[t.slots] - base)) ctx.Fail("%s: the image's table has more than %u slots", t.name, t.slots);
+        ++ctx.cases;
+        if (vtpair::OurTable(t.rva) != t.ours()) ctx.Fail("%s: the pair's table is not OwnVTable()", t.name);
     }
-    ++ctx.cases;
-    if (IsCode(image[kSlots] - base)) ctx.Fail("the image's table has more than %u slots", kSlots);
-    // An object built by our destructor stores the owned table (the image's in a hooked build).
-    ++ctx.cases;
-    if (&ts2_rva_da2fa8 != reinterpret_cast<const OwnedVTable *>(image))
-        ctx.Fail("ts2_rva_da2fa8 is %p, the image's table %p", static_cast<const void *>(&ts2_rva_da2fa8), image);
 }
 
 DIFF_TEST(RZRefCount_OwnTableDispatch, 0x1b9538)
 {
     std::mt19937 gen(0xda2fa8);
-    const uint32_t *image = GameAddress<uint32_t>(cRZRefCount::kVTable);
-    for (uint32_t i = 1; i < kSlots; ++i) {
-        for (int c = 0; c < 200; ++c) {
+    for (const Table &t : kTables) {
+        const uint32_t *image = GameAddress<uint32_t>(t.rva);
+        const void *const *ours = static_cast<const void *const *>(t.ours());
+        for (uint32_t k = 0; k < t.runCount; ++k) {
+            const uint32_t i = t.run[k];
+            for (int c = 0; c < 200; ++c) {
+                uint32_t words[8];
+                for (auto &w : words) w = gen();
+                // Counts around the edges: 0, 1, 2, the top, random.
+                const uint32_t kinds[] = {0, 1, 2, 0xffffffffu, 0x80000000u, words[1]};
+                words[1] = kinds[gen() % 6];
+                if (i == t.release && (words[1] < 2 || words[1] >= 0x80000000u)) words[1] = 2 + (words[1] & 0xffff);
+                uint32_t saved[8];
+                std::memcpy(saved, words, sizeof(words));
+                words[0] = P(image);
+                const uint32_t ra = reinterpret_cast<Ret0Fn>(image[i])(words);
+                uint32_t after[8];
+                std::memcpy(after, words, sizeof(words));
+                std::memcpy(words, saved, sizeof(words));
+                words[0] = P(ours);
+                const uint32_t rb = reinterpret_cast<Ret0Fn>(ours[i])(words);
+                ++ctx.cases;
+                if (ra != rb) ctx.Fail("%s slot %u case %d (count %x): returned %x, the image's table %x", t.name, i, c, saved[1], rb, ra);
+                if (!vtpair::Same(after[0], words[0]) || std::memcmp(after + 1, words + 1, sizeof(words) - 4) != 0)
+                    ctx.Fail("%s slot %u case %d (count %x): count %x, the image's table's %x", t.name, i, c, saved[1], words[1], after[1]);
+            }
+        }
+    }
+}
+
+namespace {
+
+using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
+
+} // namespace
+
+DIFF_TEST(RZRefCount_OwnTableQueryInterface, 0x1b945c)
+{
+    std::mt19937 gen(0x1b945c);
+    for (const Table &t : kTables) {
+        if (t.slots != 6) continue; // only cRZUnknown and cRZUnknownMT have QueryInterface (slot 0)
+        const uint32_t *image = GameAddress<uint32_t>(t.rva);
+        const void *const *ours = static_cast<const void *const *>(t.ours());
+        for (int c = 0; c < 400; ++c) {
             uint32_t words[8];
             for (auto &w : words) w = gen();
-            // Counts around the edges: 0, 1, 2, the top, random.
-            const uint32_t kinds[] = {0, 1, 2, 0xffffffffu, 0x80000000u, words[1]};
-            words[1] = kinds[gen() % 6];
-            if (i == 1 && words[1] < 2) words[1] += 2;
+            words[1] &= 0xffff; // a count AddRef can add to
+            const uint32_t ids[] = {0, 1, 2, 0xffffffffu, gen()};
+            const uint32_t riid = ids[gen() % 5];
             uint32_t saved[8];
             std::memcpy(saved, words, sizeof(words));
+            void *outA = reinterpret_cast<void *>(uintptr_t(0xdead0000u));
             words[0] = P(image);
-            const uint32_t ra = reinterpret_cast<Ret0Fn>(image[i])(words);
+            const bool ra = reinterpret_cast<QueryFn>(image[0])(words, riid, &outA);
+            const bool foundA = outA == words; // the out word is the object itself
+            const bool keptA = outA == reinterpret_cast<void *>(uintptr_t(0xdead0000u));
             uint32_t after[8];
             std::memcpy(after, words, sizeof(words));
             std::memcpy(words, saved, sizeof(words));
-            words[0] = P(ts2_own_vt_da2fa8);
-            const uint32_t rb = reinterpret_cast<Ret0Fn>(ts2_own_vt_da2fa8[i])(words);
-            if (words[0] == P(ts2_own_vt_da2fa8)) words[0] = P(image);
+            void *outB = reinterpret_cast<void *>(uintptr_t(0xdead0000u));
+            words[0] = P(ours);
+            const bool rb = reinterpret_cast<QueryFn>(ours[0])(words, riid, &outB);
+            const bool foundB = outB == words;
+            const bool keptB = outB == reinterpret_cast<void *>(uintptr_t(0xdead0000u));
             ++ctx.cases;
-            if (ra != rb) ctx.Fail("slot %u case %d (count %x): returned %x, the image's table %x", i, c, saved[1], rb, ra);
-            if (std::memcmp(after, words, sizeof(words)) != 0)
-                ctx.Fail("slot %u case %d (count %x): count %x, the image's table's %x", i, c, saved[1], words[1], after[1]);
+            if (ra != rb || foundA != foundB || keptA != keptB)
+                ctx.Fail("%s riid %x case %d: returned %d (out %s), the image's table %d (out %s)", t.name, riid, c, rb,
+                         foundB ? "this" : keptB ? "untouched" : "other", ra, foundA ? "this" : keptA ? "untouched" : "other");
+            if (!vtpair::Same(after[0], words[0]) || std::memcmp(after + 1, words + 1, sizeof(words) - 4) != 0)
+                ctx.Fail("%s riid %x case %d: count %x, the image's table's %x", t.name, riid, c, words[1], after[1]);
         }
     }
 }

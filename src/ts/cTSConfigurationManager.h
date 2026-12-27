@@ -7,6 +7,7 @@
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZString.h"
 #include "rz/cRZTextFile.h"
+#include "ts/cTSStringSet.h" // cTSStringSetStringList
 
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,10 @@
 // Standalone shape (docs/standalone-shape.md, lane IO): a real C++ class deriving from its interface and rz::cRZUnknown; the
 // compiler emits the vtables and the +4 face's thunks. The factory hook builds ours (the class's switch); the RVA hooks on the
 // slot functions are adapters (cTSConfigurationManagerAdapters below) for direct calls and game-built objects.
+
+namespace nGZGraphic4 {
+class cIDeviceDX;
+}
 
 namespace tsconfig {
 
@@ -63,14 +68,99 @@ struct Option {
 static_assert(sizeof(Option) == 0x2c);
 using OptionVector = std::vector<Option>; // destroyed by 0xcce490 (elements by 0xcccfc0)
 
-// The record's machine strings (vector<cRZString>, 0xc bytes): the game's vector with its destructor (0x1441eb, Tidy).
-struct MachineStrings : cRZStringVector {
-    MachineStrings() : cRZStringVector{nullptr, nullptr, nullptr} {}
-    MachineStrings(const MachineStrings &) = delete;
-    MachineStrings &operator=(const MachineStrings &) = delete;
-    ~MachineStrings() { Tidy(); }
-};
+// The record's machine strings (vector<cRZString>, 0xc bytes).
+using MachineStrings = cTSStringSetStringList;
 static_assert(sizeof(MachineStrings) == 0xc);
+
+// What DetectProcessor finds out, by place in the record's strings, numbers and flags. The configuration script gets each
+// as a variable (cTSConfigurationManagerScript.cpp has their names).
+enum MachineString : uint32_t {
+    kUserName,
+    kAppName,
+    kAppVersion,
+    kOsVersion,
+    kComputerName,
+    kProcessorName,
+    kGraphicsApi, // from here to kCardIds in DisplayFacts' order
+    kGraphicsApiVersion,
+    kMonitorName,
+    kMonitorAspectName,
+    kDriverName,
+    kDriverVersion, // copied to +0x88, last field of the description
+    kCardName,      // compared when restoring the active device
+    kCardIds,       // the PCI id text the vendor and device ids are read from
+    kSoundDriverName,
+    kSoundCardName,
+    kBuildType,
+    kMachineStringCount
+};
+enum MachineNumber : uint32_t {
+    kProcessorSpeed, // megahertz
+    kDriverBuild,
+    kMemory, // megabytes, as the next
+    kFreeMemory,
+    kScreenWidth,
+    kScreenHeight,
+    kScreenBitsPerPixel,
+    kScreenRefresh,
+    kDeviceNumber,
+    kMonitorAspect,
+    kTextureMemory, // megabytes
+    kTextureStages,
+    kVertexShaderMajor,
+    kVertexShaderMinor,
+    kPixelShaderMajor,
+    kPixelShaderMinor,
+    kMachineNumberCount
+};
+enum MachineFlag : uint32_t {
+    kHasMmx = 1u << 0,
+    kHasFpu = 1u << 1,
+    kHasHardwareTnL = 1u << 2,
+    kApplicationSetsAntialiasing = 1u << 3
+};
+
+// What a display device tells about its card, driver and monitor (0x140 bytes): DetectProcessor's working copy.
+struct DisplayFacts {
+    DisplayFacts();                                        // 0xccdd80
+    ~DisplayFacts();                                       // 0xcce590: the strings, last first
+    DisplayFacts(const DisplayFacts &) = delete;
+    DisplayFacts &operator=(const DisplayFacts &) = delete;
+    // 0xcd03d0 (__thiscall, ret 4): everything asked of `device`: its enumeration's current display mode, limits and
+    // descriptions, the four numbers of the driver's version, and its monitor's name and aspect ratio (named when it is
+    // within 0.05 of 4:3, 5:4 or 16:9).
+    void Read(nGZGraphic4::cIDeviceDX *device);
+
+    uint32_t mScreenWidth;                // +0x00
+    uint32_t mScreenHeight;               // +0x04
+    uint32_t mBitsPerPixel;               // +0x08
+    float mRefresh;                       // +0x0c hertz
+    float mMonitorAspect;                 // +0x10
+    float mTextureMemory;                 // +0x14 megabytes
+    bool mHardwareTnL;                    // +0x18
+    uint32_t mTextureStages;              // +0x1c
+    uint32_t mVertexShaderMajor;          // +0x20
+    uint32_t mVertexShaderMinor;          // +0x24
+    uint32_t mPixelShaderMajor;           // +0x28
+    uint32_t mPixelShaderMinor;           // +0x2c
+    cRZString mGraphicsApi;               // +0x30
+    cRZString mGraphicsApiVersion;        // +0x50
+    cRZString mMonitorName;               // +0x70
+    cRZString mMonitorAspectName;         // +0x90
+    cRZString mDriverName;                // +0xb0
+    cRZString mDriverVersion;             // +0xd0
+    cRZString mCardName;                  // +0xf0
+    cRZString mCardIds;                   // +0x110
+    int32_t mDriverVersionNumbers[4];     // +0x130 the last is the build
+};
+static_assert(sizeof(DisplayFacts) == 0x140);
+static_assert(offsetof(DisplayFacts, mHardwareTnL) == 0x18);
+static_assert(offsetof(DisplayFacts, mGraphicsApi) == 0x30);
+static_assert(offsetof(DisplayFacts, mDriverVersionNumbers) == 0x130);
+
+// 0xcd1b60 (__cdecl): false when NVIDIA's control panel library says its driver forces an antialiasing setting on every
+// program; true without that library.
+__declspec(noinline) bool __cdecl ApplicationControlsAntialiasing();
 
 // One display device's record (0x118 bytes, no vtable): built inline in slot 5 (0xcd4270), destroyed by 0xcce860.
 struct Device {
@@ -82,6 +172,10 @@ struct Device {
     Device &operator=(const Device &) = delete;
     ~Device() = default; // 0xcce860: the members, last first
 
+    // 0xcd0600 (__thiscall, ret 8): the machine's and the display device's facts into the flags, strings and numbers (all
+    // overwritten): the processor, memory, system and program (appbase::cRZVersion), then `device`'s DisplayFacts, its
+    // number `index` among them.
+    void DetectProcessor(uint32_t index, nGZGraphic4::cIDeviceDX *device);
     // 0xccf4f0 (__thiscall, ret 4): the chosen value of every option (the saved one when `useSaved`, else the current one)
     // applied to +0xd0, then every option's current index as an AnyUint32 under the option prefix + its name, then the
     // device number (0xcd47d0).
@@ -102,16 +196,21 @@ struct Device {
     // 0xcd3cf0 (ret 4): every AnyUint32 of `saved` whose key starts with the option prefix (case-insensitive) sets the
     // current index of the first option named by the rest of the key.
     void RestoreSavedOptions(cIGZPropertySetString *saved);
+    // 0xcd54b0 (ret 8): the current value of the first option called `name` becomes `value`; false without one.
+    bool SetOption(const char *name, uint32_t value);
+    // 0xcd1980 (ret 4): the current value of the first option called `name`, 0 without one.
+    uint32_t GetOption(const char *name) const;
     // 0xcd1550: the description string (+0xf8).
     std::string *Description() { return &mDescription; }
 
     uint32_t mTag;                          // +0x00 kTag
     std::vector<std::string> mText;         // +0x04
-    uint32_t mFlags;                        // +0x10 bit 0 CPU feature, bits 1-2 from the device, bit 3 the NVCPL check
-    MachineStrings mMachine;                // +0x14 resized to 0x11 by the detection
-    std::vector<float> mNumbers;            // +0x20 resized to 0x10 (CPU speed, memory, device numbers)
-    int32_t mUnknown2c;                     // +0x2c -1 after the detection
-    int32_t mUnknown30;                     // +0x30 -1 after the detection
+    uint32_t mFlags;                        // +0x10 MachineFlag bits
+    MachineStrings mMachine;                // +0x14 by MachineString, once detected
+    std::vector<float> mNumbers;            // +0x20 by MachineNumber, once detected
+    // The option and value the configuration script's option block is filling; -1 outside it.
+    int32_t mOptionIndex;                   // +0x2c
+    int32_t mValueIndex;                    // +0x30
     uint32_t mVendorId;                     // +0x34
     uint32_t mDeviceId;                     // +0x38
     uint8_t mCardFound;                     // +0x3c
@@ -181,18 +280,6 @@ struct RawStringMember {
     ~RawStringMember() { mString.Destruct(); }
 };
 
-// The config log's cRZTextFile member (0xf4 bytes).
-struct TextFileMember {
-    union {
-        cRZTextFile mFile;
-    };
-    TextFileMember(); // 0x1c3f3e
-    TextFileMember(const TextFileMember &) = delete;
-    TextFileMember &operator=(const TextFileMember &) = delete;
-    ~TextFileMember() { mFile.Destruct(); } // 0x1bab55
-};
-static_assert(sizeof(TextFileMember) == 0xf4);
-
 } // namespace tsconfig
 
 // cITSConfigurationManager (iid 0xa1d8284), slots 3..18.
@@ -213,7 +300,7 @@ public:
     virtual uint8_t GetOptionSetting(const char *option, const char *property, void *out) = 0; // slot 15
     virtual void GetSavedOptionValue(const char *name, uint32_t *out) = 0;              // slot 16
     virtual void SetListener(cIGZUnknown *listener) = 0;                                // slot 17
-    virtual void NotifyListener(const char *name, uint32_t value) = 0;                  // slot 18
+    virtual void NotifyListener(const char *name, const cIGZAny *value) = 0;            // slot 18
 };
 
 class cTSConfigurationManager : public cITSConfigurationManager, public rz::cRZUnknown {
@@ -238,16 +325,18 @@ public:
     // 0xcd5540 (slot 4): drops the settings set and every device record; answers 1.
     uint8_t Shutdown() override;
     // 0xcd4270 (slot 5): the detection and configuration. Shutdown and Init (slots 4, 3 through the vtable); the device
-    // enumerator from the framework (clsid 0x85522803): per device a new record, DetectProcessor (0xcd0600, original), reset
-    // and description, pushed; RestoreActiveDevice from the settings; per record the configuration script (0xcd3550, original,
-    // inside catch (...)), the configParserErrorCode it set, and for a configured record its options saved and applied and
+    // enumerator from the framework (clsid 0x85522803): per device a new record, DetectProcessor, reset
+    // and description, pushed; RestoreActiveDevice from the settings; per record RunConfigurationScript (inside
+    // catch (...)), the configParserErrorCode it set, and for a configured record its options saved and applied and
     // its variables copied to the device's properties; the active device's saved options again when the settings' software
-    // flag matches its own; then WriteConfigLog (0xcd2190, original).
+    // flag matches its own; then WriteConfigLog.
     void DetectAndConfigure() override;
     // 0xcd1be0 (slot 6): whether device `index`'s record says configured (+0x114 == 0).
     uint8_t IsDeviceConfigured(int32_t index) override;
-    // 0xcd0d80 (slot 7): the upload target from the command line (original for now).
-    uint8_t GetUploadTarget(cIGZString *a, cIGZString *b, cIGZString *c) override;
+    // 0xcd0d80 (slot 7): where the config log is to be uploaded: `server`, `directory` and the log's `path`. 1 when the
+    // upload is wanted ("-uploadLog:on", or testing cheats) and a log path is set; else the three are emptied and 0.
+    // "-configLog:off" answers 0 leaving them alone; "-configLog:server;directory" overrides the first two.
+    uint8_t GetUploadTarget(cIGZString *server, cIGZString *directory, cIGZString *path) override;
     // 0xccf880 (slot 8): for a configured device, its current options applied and its script variables copied into the
     // settings; then its applied settings copied into the settings.
     void SelectDevice(int32_t index) override;
@@ -278,14 +367,28 @@ public:
     // 0xcd4ec0 (slot 17): the listener (+0x174), counted.
     void SetListener(cIGZUnknown *listener) override;
     // 0xcd1a10 (slot 18): with a listener, its slot 9 with the name as a service string and the value.
-    void NotifyListener(const char *name, uint32_t value) override;
+    void NotifyListener(const char *name, const cIGZAny *value) override;
+
+    // 0xcd3550 (__thiscall, ret 4): the first existing file of the application option 0x4c9f74fe run by a parser of its
+    // own over `device`: the script's commands, property commands and capability functions, the script variables
+    // predefined from the command line and the device's facts. Throws cError without a script.
+    void RunConfigurationScript(tsconfig::Device *device);
+    // 0xcd2190: the config log (application option 0x4d4896ba + the computer name + "-config-log.txt") unless
+    // "-cardConfig:..." or "-writeLog:off" is on the command line, or there is no device.
+    void WriteConfigLog();
+    // 0xcd1c00 (ret 4): a device's options, applied settings and script variables into the open log.
+    void LogDevice(tsconfig::Device *device);
+    // 0xcd1d80 (ret 4): a line per option: name, current and saved value.
+    void LogOptions(const tsconfig::Device *device);
+    // 0xcd1f00 (ret 4): a line per bool, int, uint, float or string property (other types are skipped), then a blank.
+    void LogProperties(cIGZPropertySetString *set);
 
     tsconfig::Device *CurrentDevice() const { return mDevices[mCurrentDevice]; }
 
     // +0x00 cITSConfigurationManager vtable, +0x04 cRZUnknown vtable, +0x08 its count (mRefCount)
     tsconfig::StringMember mLogPath;                           // +0x0c
     tsconfig::StringMember mLine;                              // +0x2c
-    tsconfig::TextFileMember mLog;                             // +0x4c
+    cRZTextFile mLog;                                          // +0x4c: the config log (0x1c3f3e, 0x1bab55)
     tsconfig::OptionVector mOptions;                           // +0x140
     cGZPropertySetString mOverrides;                           // +0x14c
     tsconfig::CountedMember<cIGZPropertySetString> mSettings;  // +0x170
@@ -294,6 +397,15 @@ public:
     int32_t mActiveDevice;                                     // +0x184 not set by the constructor
     uint8_t mActiveSoftware;                                   // +0x188 not set by the constructor
     int32_t mCurrentDevice;                                    // +0x18c
+
+private:
+    // One formatted line into the config log, when it is open (inline in the game).
+    template <class... Arguments> void LogLine(const char *format, Arguments... arguments)
+    {
+        if (!mLog.IsOpen()) return;
+        mLine.mString.Sprintf(format, arguments...);
+        mLog.WriteLine(mLine.mString.ToChar(), mLine.mString.Strlen());
+    }
 };
 static_assert(sizeof(cTSConfigurationManager) == 0x190);
 static_assert(offsetof(cTSConfigurationManager, mRefCount) == 0x8);
@@ -309,12 +421,38 @@ static_assert(offsetof(cTSConfigurationManager, mActiveDevice) == 0x184);
 static_assert(offsetof(cTSConfigurationManager, mActiveSoftware) == 0x188);
 static_assert(offsetof(cTSConfigurationManager, mCurrentDevice) == 0x18c);
 
+// Listener interface invoked by cTSConfigurationManager::NotifyListener (0xcd1a10, slot 9) when an option changes.
+// UNKNOWN: receiver class / names of slots 3..8 are not established; only slot 9 is called here.
+class cITSConfigurationListener : public cIGZUnknown {
+public:
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void OnOptionChanged(GZServiceString *name, const cIGZAny *value) = 0; // slot 9
+};
+
 namespace tsconfig {
-constexpr uint32_t kUnknownFace = 4;
+// An id's name in a script variable table.
+struct NamedId {
+    const char *name; // null ends the table
+    int32_t id;
+};
+// 0xccf9f0 (__cdecl): the name `table` gives `id`, "unknown" without one.
+const char *__cdecl NameOfId(int32_t id, const NamedId *table);
+// 0xaf6c00 (__cdecl): constructs `head` as `text` up to the first of the `delimiters`, leaving the rest after it in
+// `text`; without one, `head` gets everything and `text` is emptied. Returns `head`.
+cRZString *__cdecl SplitOffHead(cRZString *head, cRZString *text, const char *delimiters);
+
+constexpr uint32_t kRefCountFace = 4; // cRZUnknown secondary face offset (vtable 0xeb95fc, count at +8; line 17)
 }
 
 struct cTSConfigurationManagerAdapters {
     using Self = cTSConfigurationManager;
     using Device = tsconfig::Device;
     static void __fastcall SetCurrentDevice(Self *self, void *, int32_t index);                      // 0x7c4ff0
+    static tsconfig::DisplayFacts *__fastcall ConstructDisplayFacts(void *memory, void *);           // 0xccdd80
+    static void __fastcall DestroyDisplayFacts(tsconfig::DisplayFacts *self, void *);                // 0xcce590
 };

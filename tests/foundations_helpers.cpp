@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr uint32_t kServiceGlobal = 0x10c9378; // the framework service object GetServiceObject (0x1427b5) returns
+constexpr uint32_t kServiceGlobal = 0x10c9378; // the framework service object RZFramework (0x1427b5) returns
 
 struct Call {
     int slot;
@@ -217,7 +217,7 @@ DIFF_TEST(FoundationsHelpers_FindLogTableEntry, 0xc9bff9)
             LogString key(kNames[q]);
             LevelMap::iterator a{}, b{};
             LevelMap::iterator *ra = orig(&table, &a, key);
-            LevelMap::iterator *rb = FindLogTableEntry(&table, nullptr, &b, key);
+            LevelMap::iterator *rb = nGZLog::LogTableAdapters::FindLogTableEntry(&table, nullptr, &b, key);
             ++ctx.cases;
             uint32_t wa, wb;
             std::memcpy(&wa, &a, 4);

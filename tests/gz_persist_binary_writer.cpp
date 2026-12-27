@@ -5,9 +5,13 @@
 // stream, every other entry is a decoy with the same recording vtable, so a wrong index shows up.
 // Every element's slots 4-9, 12-15, 17, 29, 32, 35 and 38 record their calls; any other slot records a
 // trap. The object and out-pointer arguments of the object writes are fake objects with recording
-// vtables. Array writes are called with a preset eax, so the count-0 return (the entry eax) is compared.
+// vtables. Array writes are called with a preset eax; their results are compared for a count above 0 only
+// (for 0 the original leaves the entry eax and ours returns 0; no caller reads it).
+// The object carries the game's table and the members are virtual, so ours are called qualified.
 #include "difftest.h"
 #include "gz/cGZPersistBinaryWriter.h"
+#include "gz/cIGZOStream.h"
+#include "sg/SGNodeInterfaces.h"
 
 #include <array>
 #include <cstring>
@@ -17,6 +21,8 @@
 #include <vector>
 
 namespace {
+
+using Writer = cGZPersistBinaryWriter;
 
 struct CallRec {
     int slot;             // 1000 + n for a trap in slot n
@@ -38,11 +44,11 @@ uint32_t gSlot32[2] = {0, 0};
 int gSlot32Calls = 0;
 uint32_t gRet35 = 0, gRet38 = 0;
 
-// Stream recorders: the 8-bit slots compare only the low byte (the original's byte array loop
-// pushes a stack slot whose upper bytes it never writes, and SetUint8 reads only the low byte).
+// Stream recorders: the 8-bit slots (4, 5) compare the low byte and the 16-bit slots (6, 7) the low word: the
+// parameters are that wide, and the bytes above them are whatever the caller's register or stack slot held.
 template <int S> uint32_t __fastcall RecU(void *self, void * /*edx*/, uint32_t v)
 {
-    uint64_t arg = (S == 4 || S == 5) ? (v & 0xff) : v;
+    uint64_t arg = (S == 4 || S == 5) ? (v & 0xff) : (S == 6 || S == 7) ? (v & 0xffff) : v;
     gLog.push_back({S, self, arg, 0, {}});
     return gRet;
 }
@@ -173,9 +179,10 @@ struct Rig {
     const void *Stream() const { return &pool[0]; }
 };
 
-// Fake argument objects for the object writes. Slot 4 writes gOutTarget through its out pointer and
-// returns the address of rec (rec[1] is the size); slot 5 records whether it got the writer under
-// test (gExpectWriter); slot 6 returns gArgCount. The out object's slot 2 is a recorded Release.
+// Fake argument objects for the object writes. Slot 4 is GetTypeInfo (the result struct is {name, type id,
+// version}, filled through the hidden pointer, which it returns): the name is gOutTarget and the type id rec[1];
+// slot 5 records whether it got the writer under test (gExpectWriter); slot 6 returns gArgCount. The name
+// object's slot 2 is a recorded Release.
 struct FakeArg {
     const void *vtable;
     uint32_t rec[2];
@@ -190,11 +197,14 @@ uint32_t gArgCount = 0, gArgRet5 = 0;
 const void *gExpectWriter = nullptr;
 const void *gOutTarget = nullptr;
 
-void *__fastcall ArgSlot4(void *self, void * /*edx*/, void **out)
+void *__fastcall ArgSlot4(void *self, void * /*edx*/, uint32_t *out)
 {
     gLog.push_back({4, self, out == nullptr ? 0u : 1u, 0, {}});
-    if (out) *out = const_cast<void *>(gOutTarget);
-    return &static_cast<FakeArg *>(self)->rec[0];
+    const auto *arg = static_cast<const FakeArg *>(self);
+    out[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gOutTarget));
+    out[1] = arg->rec[1];
+    out[2] = arg->rec[0];
+    return out;
 }
 
 uint32_t __fastcall ArgSlot5(void *self, void * /*edx*/, void *writer)
@@ -233,9 +243,9 @@ struct WriterVTable {
     void *slots[32];
     explicit WriterVTable(const difftest::Context &ctx)
     {
-        std::memcpy(slots, ctx.image.At(cGZPersistBinaryWriter::kVTable), sizeof(slots));
-        slots[cGZPersistBinaryWriter::kAddRefSlot] = reinterpret_cast<void *>(&RecordAddRef);
-        slots[cGZPersistBinaryWriter::kCurrentSlot] = reinterpret_cast<void *>(&RecordCurrent);
+        std::memcpy(slots, ctx.image.At(Writer::kVTable), sizeof(slots));
+        slots[1] = reinterpret_cast<void *>(&RecordAddRef);
+        slots[29] = reinterpret_cast<void *>(&RecordCurrent);
         gOrigCurrent = ctx.Original<void *(__thiscall *)(void *)>(0x9bfc80);
     }
 };
@@ -247,13 +257,11 @@ struct Slot {
     void Init(void *const *vtable, Rig &rig)
     {
         std::memset(bytes, 0xA5, sizeof(bytes));
-        auto *obj = reinterpret_cast<cGZPersistBinaryWriter *>(bytes + 16);
-        obj->mVTable = vtable;
-        std::memset(obj->mUnknown4, 0x3c, sizeof(obj->mUnknown4));
-        obj->mBlocks = rig.topArr;
-        obj->mBlockCount = rig.count;
-        obj->mOffset = rig.offset;
-        obj->mSize = rig.size;
+        // Raw words: vtable, refcount, the deque's {proxy, map, map size, offset, size} over the rig's blocks, and
+        // the group (left as the canary).
+        const uint32_t words[7] = {uint32_t(uintptr_t(vtable)), 0x3c3c3c3cu, 0x3c3c3c3cu,
+                                   uint32_t(uintptr_t(rig.topArr)), rig.count, rig.offset, rig.size};
+        std::memcpy(bytes + 16, words, sizeof(words));
     }
     cGZPersistBinaryWriter *Object() { return reinterpret_cast<cGZPersistBinaryWriter *>(bytes + 16); }
     const void *ObjectAddress() const { return bytes + 16; }
@@ -330,14 +338,8 @@ __declspec(naked) uint32_t __cdecl CallThiscallEax(void *fn, void *self, const v
     }
 }
 
-// The address of a member function (a plain address for this class: no bases, no virtual functions).
-template <typename MP> void *AddressOf(MP member)
-{
-    static_assert(sizeof(MP) == sizeof(void *), "member function pointer is a plain address");
-    void *p;
-    std::memcpy(&p, &member, sizeof(p));
-    return p;
-}
+// The body in our vtable's slot (the object carries the game's table, so a member pointer would reach the game).
+void *OurSlot(int slot) { return static_cast<void *const *>(Writer::OwnVTable())[slot]; }
 
 constexpr uint32_t kWriteResults[] = {0u, 1u, 0x100u, 0xffffffffu, 0x80000001u};
 
@@ -349,7 +351,7 @@ uint32_t PickEax(std::mt19937 &rng, int i)
 {
     switch (i % 3) {
     case 0: return 0u;
-    case 1: return cGZPersistBinaryWriter::kVTable;
+    case 1: return Writer::kVTable;
     default: return rng();
     }
 }
@@ -376,7 +378,7 @@ DIFF_TEST(cGZPersistBinaryWriter_QueryInterface, 0x9bfce0)
             return orig(a.Object(), riid, nullOut ? nullptr : reinterpret_cast<void **>(outA));
         });
         Trace got = Capture(0, [&] {
-            return static_cast<uint32_t>(b.Object()->QueryInterface(riid, nullOut ? nullptr : reinterpret_cast<void **>(outB)));
+            return static_cast<uint32_t>(b.Object()->Writer::QueryInterface(riid, nullOut ? nullptr : reinterpret_cast<void **>(outB)));
         });
         // The caller reads only al for a bool return.
         want.ret &= 0xff;
@@ -409,7 +411,7 @@ DIFF_TEST(cGZPersistBinaryWriter_GetCurrent, 0x9bfc80)
             ctx, "GetCurrent", vt, rig, 0, true,
             [&](void *o) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(orig(o))); },
             [&](cGZPersistBinaryWriter *o) {
-                ours = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->GetCurrent()));
+                ours = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->Writer::GetCurrent()));
                 return ours;
             });
         ++ctx.cases;
@@ -431,7 +433,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint8, 0x9c0930)
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint8(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetUint8(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetUint8(static_cast<uint8_t>(v)); });
     }
 }
 
@@ -448,7 +450,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetSint8, 0x9c0c80)
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint8(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetSint8(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetSint8(static_cast<int8_t>(v)); });
     }
 }
 
@@ -465,7 +467,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetSint16, 0x9c0be0)
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint16(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetSint16(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetSint16(static_cast<int16_t>(v)); });
     }
 }
 
@@ -482,7 +484,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint16, 0x9c0cb0)
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint16(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetUint16(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetUint16(static_cast<uint16_t>(v)); });
     }
 }
 
@@ -499,7 +501,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetSint32, 0x9c0c30)
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint32(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetSint32(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetSint32(static_cast<int32_t>(v)); });
     }
 }
 
@@ -516,7 +518,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint32, 0x9c0d00)
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint32(0x%08x)", v);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, v); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetUint32(v); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetUint32(static_cast<uint32_t>(v)); });
     }
 }
 
@@ -537,7 +539,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetFloat32, 0x9c0980)
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat32(0x%08x)", bits);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, value); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetFloat32(value); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetFloat32(value); });
     }
 }
 
@@ -559,7 +561,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetFloat64, 0x9c09f0)
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat64(0x%016llx)", static_cast<unsigned long long>(bits));
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, value); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetFloat64(value); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetFloat64(value); });
     }
 }
 
@@ -579,7 +581,7 @@ DIFF_TEST(cGZPersistBinaryWriter_SetVoid, 0x9c0bd0)
         char what[80];
         std::snprintf(what, sizeof(what), "SetVoid(%u bytes at +%u)", size, off);
         Check(ctx, what, vt, rig, wr, true, [&](void *o) { return orig(o, data.data() + off, size); },
-              [&](cGZPersistBinaryWriter *o) { return o->SetVoid(data.data() + off, size); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::SetVoid(data.data() + off, size); });
     }
 }
 
@@ -595,9 +597,10 @@ DIFF_TEST(cGZPersistBinaryWriter_WriteRZCharStr, 0x9c0c90)
         Rig rig;
         rig.Build(rng);
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
-        // The stream's slot 14 gets the pointer word; the element records it as is.
-        Check(ctx, "WriteRZCharStr", vt, rig, wr, true, [&](void *o) { return orig(o, str); },
-              [&](cGZPersistBinaryWriter *o) { return o->WriteRZCharStr(str); });
+        // The stream's slot 14 gets the pointer word; the element records it as is. Slot 14 returns a byte, so the
+        // results are compared in the low byte.
+        Check(ctx, "WriteRZCharStr", vt, rig, wr, true, [&](void *o) { return orig(o, str) & 0xff; },
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::WriteRZCharStr(str) & 0xff; });
     }
 }
 
@@ -614,7 +617,7 @@ DIFF_TEST(cGZPersistBinaryWriter_WriteGZStr, 0x9c0ca0)
         rig.Build(rng);
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         Check(ctx, "WriteGZStr", vt, rig, wr, true, [&](void *o) { return orig(o, str); },
-              [&](cGZPersistBinaryWriter *o) { return o->WriteGZStr(str); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::WriteGZStr(static_cast<const cIGZString *>(str)); });
     }
 }
 
@@ -633,10 +636,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint8Array, 0x9c0940)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint8Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetUint8Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(13), o, data.data(), count, eax);
               });
     }
 }
@@ -656,10 +659,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetSint16Array, 0x9c0bf0)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint16Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetSint16Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(16), o, data.data(), count, eax);
               });
     }
 }
@@ -679,10 +682,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint16Array, 0x9c0cc0)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint16Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetUint16Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(17), o, data.data(), count, eax);
               });
     }
 }
@@ -702,10 +705,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetSint32Array, 0x9c0c40)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint32Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetSint32Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(18), o, data.data(), count, eax);
               });
     }
 }
@@ -725,10 +728,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetUint32Array, 0x9c0d10)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetUint32Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetUint32Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(19), o, data.data(), count, eax);
               });
     }
 }
@@ -751,10 +754,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetFloat32Array, 0x9c09a0)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat32Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetFloat32Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(20), o, data.data(), count, eax);
               });
     }
 }
@@ -777,10 +780,10 @@ DIFF_TEST(cGZPersistBinaryWriter_SetFloat64Array, 0x9c0a10)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "SetFloat64Array(%u, eax 0x%08x)", count, eax);
-        Check(ctx, what, vt, rig, wr, true,
+        Check(ctx, what, vt, rig, wr, count != 0,
               [&](void *o) { return CallThiscallEax(reinterpret_cast<void *>(orig), o, data.data(), count, eax); },
               [&](cGZPersistBinaryWriter *o) {
-                  return CallThiscallEax(AddressOf(&cGZPersistBinaryWriter::SetFloat64Array), o, data.data(), count, eax);
+                  return CallThiscallEax(OurSlot(21), o, data.data(), count, eax);
               });
     }
 }
@@ -797,7 +800,7 @@ DIFF_TEST(cGZPersistBinaryWriter_WriteRecord, 0x9c1230)
         rig.Build(rng);
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         Check(ctx, "WriteRecord", vt, rig, wr, true, [&](void *o) { return orig(o, rec); },
-              [&](cGZPersistBinaryWriter *o) { return o->WriteRecord(rec); });
+              [&](cGZPersistBinaryWriter *o) { return o->Writer::WriteTypeInfo(reinterpret_cast<const cPersistTypeInfo *>(rec)); });
     }
 }
 
@@ -823,15 +826,18 @@ DIFF_TEST(cGZPersistBinaryWriter_WriteSerialized, 0x9c0a60)
         uint32_t wr = kWriteResults[i % std::size(kWriteResults)];
         char what[80];
         std::snprintf(what, sizeof(what), "WriteSerialized(null %d, out null %d)", nullObj ? 1 : 0, nullOut ? 1 : 0);
+        // The result is not compared: the original leaves the last call's eax and the one caller ignores it.
+        auto *object = nullObj ? nullptr : reinterpret_cast<cIGZPersistSerializableReferent *>(&arg);
         Check(
-            ctx, what, vt, rig, wr, true,
+            ctx, what, vt, rig, wr, false,
             [&](void *o) {
                 gExpectWriter = o;
                 return orig(o, nullObj ? nullptr : &arg);
             },
             [&](cGZPersistBinaryWriter *o) {
                 gExpectWriter = o;
-                return o->WriteSerialized(nullObj ? nullptr : &arg);
+                o->Writer::WriteSerialized(object);
+                return 0u;
             });
     }
 }
@@ -869,6 +875,60 @@ DIFF_TEST(cGZPersistBinaryWriter_WriteFlaggedObject, 0x9c0ad0)
         Check(
             ctx, what, vt, rig, wr, true,
             [&](void *o) { return orig(o, nullObj ? nullptr : &arg); },
-            [&](cGZPersistBinaryWriter *o) { return o->WriteFlaggedObject(nullObj ? nullptr : &arg); });
+            [&](cGZPersistBinaryWriter *o) { return o->Writer::WriteFlaggedObject(nullObj ? nullptr : reinterpret_cast<cIGZPersistSerializableReferent *>(&arg)); });
+    }
+}
+
+namespace {
+
+// The object and referent of WriteObjectRef: QueryInterface records the iid and hands out gRefAnswer (or leaves
+// the out word alone), the referent's Release records, and the writer's slot 27 records the face it is given.
+void *gRefAnswer = nullptr;
+
+uint32_t __fastcall RefQueryInterface(void *self, void * /*edx*/, uint32_t iid, void **out)
+{
+    gLog.push_back({0, self, iid, 0, {}});
+    if (!gRefAnswer) return 0;
+    *out = gRefAnswer;
+    return 1;
+}
+
+uint32_t __fastcall RefRelease(void *self, void * /*edx*/)
+{
+    gLog.push_back({2, self, 0, 0, {}});
+    return 0;
+}
+
+uint32_t __fastcall RecordFlagged(void *self, void * /*edx*/, void *face)
+{
+    gLog.push_back({127, self, reinterpret_cast<uintptr_t>(face), 0, {}});
+    return 1;
+}
+
+} // namespace
+
+// The result is not compared: the original leaves the last callee's eax.
+DIFF_TEST(cGZPersistBinaryWriter_WriteObjectRef, 0x9bf780)
+{
+    auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0x9bf780);
+    void *writerSlots[32];
+    std::memcpy(writerSlots, ctx.Original<void *const *>(0xe60fb0), sizeof(writerSlots));
+    writerSlots[27] = reinterpret_cast<void *>(&RecordFlagged);
+    void *objectSlots[3] = {reinterpret_cast<void *>(&RefQueryInterface), nullptr, nullptr};
+    void *referentSlots[3] = {nullptr, nullptr, reinterpret_cast<void *>(&RefRelease)};
+    struct {
+        void **vtable;
+    } writer{writerSlots}, object{objectSlots}, referent{referentSlots};
+
+    for (int i = 0; i < 3; ++i) { // null object, an object with the face, an object whose query fails
+        void *argument = i == 0 ? nullptr : &object;
+        gRefAnswer = i == 1 ? &referent : nullptr;
+        gLog.clear();
+        orig(&writer, argument);
+        std::vector<CallRec> expected = gLog;
+        gLog.clear();
+        reinterpret_cast<void(__thiscall *)(void *, void *)>(OurSlot(26))(&writer, argument);
+        ++ctx.cases;
+        if (expected.empty() || gLog != expected) ctx.Fail("WriteObjectRef: calls differ");
     }
 }

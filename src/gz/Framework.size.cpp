@@ -4,16 +4,18 @@
 // g_Framework. Built for size (/O1), as the game's framework module.
 #include "gz/Framework.h"
 #include "gz/FrameworkShape.h"
+#include "gz/cGZMessageServer2.h" // cIGZMessageServer2
 #include "gz/cIGZApp.h"
+#include "gz/cIGZMessage2Standard.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
 #include "misc/UtilitiesC.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/RZAutoRef.h"
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
 #include "rz/cRZMessage2Standard.h"
+#include "ts/cTSAppFW.h" // the application the message hook calls (its cITSAppFW face)
 
 #include <windows.h>
 
@@ -22,21 +24,10 @@
 
 namespace {
 
-// Calls slot `slot` of `obj`'s own vtable, __thiscall (services, messages and the message server: objects the framework
-// only knows as cIGZUnknown-shaped pointers; results moved through as the original moves them).
-template <typename R, typename... Args> R CallSlot(void *obj, int slot, Args... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, Args...)>(obj, slot)(obj, args...);
-}
-
 // The message pump's imports, read from the game's import address table (as the base's other imports in
 // GZFramework.size.cpp), so the tests can script the queue on both sides with one patch.
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-constexpr uint32_t kIatWaitMessage = 0xd9a574, kIatPeekMessageA = 0xd9a578, kIatDispatchMessageA = 0xd9a57c,
-                   kIatTranslateMessage = 0xd9a580;
+constexpr IatSlot kIatWaitMessage = &ts2_rva_d9a574, kIatPeekMessageA = &ts2_rva_d9a578,
+                  kIatDispatchMessageA = &ts2_rva_d9a57c, kIatTranslateMessage = &ts2_rva_d9a580;
 
 // Service priorities that bound the three bands (the application is the only service in the middle one; the engine's
 // high-priority services are above, the CAS/catalog systems below).
@@ -54,56 +45,50 @@ constexpr uint32_t kMessageIdPersistReady = 0xce1505fd;
 constexpr uint32_t kManualServiceIds[] = {0x6baa8ba3, 0xeb7d6513, 0x2b33d319, 0x9b3798f7, 0x4a037ee3, 0xdae3783f, 0x7a3e667d, 0x9a353ce8,
                                           0x056b906e, 0x8af76dc8, 0xe92db716, 0x1835d96f, 0x0bd09b0b, 0x67780399, 0x6778039a};
 
-// cIGZSystemService slots.
-enum SystemServiceSlot {
-    kSvcQueryInterface = 0,
-    kSvcAddRef = 1,
-    kSvcRelease = 2,
-    kSvcGetServiceID = 3,
-    kSvcGetServicePriority = 5,
-    kSvcIsServiceRunning = 6,
-    kSvcSetServiceRunning = 7,
-    kSvcInit = 8,
-    kSvcShutdown = 9,
-    kSvcOnTick = 10,
-};
-
-// The lock is the cIGZCriticalSection at +0xf4 (hook-shaped, the game's vtable): slot 1 locks, slot 2 unlocks.
-void Lock(cRZCriticalSection &lock)
+// The lock is the cIGZCriticalSection at +0xf4, called through its interface as the original does.
+void Lock(cIGZCriticalSection &lock)
 {
-    CallSlot<int32_t>(&lock, 1);
+    lock.Lock();
 }
-void Unlock(cRZCriticalSection &lock)
+void Unlock(cIGZCriticalSection &lock)
 {
-    CallSlot<int32_t>(&lock, 2);
+    lock.Unlock();
 }
 
 // The cached message server (0x9c5a89, rz/RZMessageServer.h).
-void *CachedMessageServer()
+cIGZMessageServer2 *CachedMessageServer()
 {
-    return GetCachedMessageServer();
+    return static_cast<cIGZMessageServer2 *>(GetCachedMessageServer());
+}
+
+// The application WinMain records for the message hook (g_AppForMsgHook, written by WinMain).
+ts::cTSAppFW *AppForMessageHook()
+{
+    return static_cast<ts::cTSAppFW *>(GlobalAppForMessageHook());
 }
 
 gz::cGZFramework *GlobalFramework()
 {
-    return static_cast<gz::cGZFramework *>(ts2_rva_10c9378);
+    return static_cast<gz::cGZFramework *>(static_cast<cIGZFrameWork *>(GlobalFrameworkFace()));
 }
+
+
 
 } // namespace
 
-FwRef::FwRef(void *object) : mObject(object)
+FwRef::FwRef(void *object) : RZUnknownSlot{object}
 {
-    if (mObject) CallSlot<uint32_t>(mObject, kSvcAddRef);
+    if (mObject) Get()->AddRef();
 }
 
-FwRef::FwRef(const FwRef &other) : mObject(other.mObject)
+FwRef::FwRef(const FwRef &other) : RZUnknownSlot{other.mObject}
 {
-    if (mObject) CallSlot<uint32_t>(mObject, kSvcAddRef);
+    if (mObject) Get()->AddRef();
 }
 
 FwRef::~FwRef() noexcept
 {
-    if (mObject) CallSlot<uint32_t>(mObject, kSvcRelease);
+    if (mObject) Get()->Release();
 }
 
 namespace gz {
@@ -147,13 +132,13 @@ void cCTGFramework::OnTick(uint32_t counter)
     if (sTickObserver) sTickObserver();
     Lock(mLock);
     ++mTickNesting;
-    std::vector<void *> services;
+    std::vector<cIGZSystemService *> services;
     mTickBusy = 1;
-    for (FwRef &service : mTickList) services.push_back(service.mObject);
+    for (FwRef &service : mTickList) services.push_back(service.Get<cIGZSystemService>());
     mTickBusy = 0;
     Unlock(mLock);
-    for (void *service : services) {
-        if (CallSlot<uint8_t>(service, kSvcIsServiceRunning)) CallSlot<void>(service, kSvcOnTick, counter);
+    for (cIGZSystemService *service : services) {
+        if (service->IsServiceRunning()) service->OnTick(counter);
     }
     if (mTickNesting == 1) mTickRemoved.clear();
     --mTickNesting;
@@ -166,23 +151,25 @@ bool cCTGFramework::DoMessage(void *message)
 {
     if (!message) return false;
     bool result = false;
+    // The message is asked for its cIGZMessage2 face, but the type is read through the pointer given.
+    auto *given = static_cast<cIGZMessage2 *>(message);
     void *typed = nullptr;
-    if (CallSlot<uint8_t>(message, kSvcQueryInterface, kIidMessage2, &typed)) {
-        uint32_t id = CallSlot<uint32_t>(message, 4);
+    if (given->QueryInterface(kIidMessage2, &typed)) {
+        uint32_t id = given->GetType();
         if (id == kMessageServiceStart || id == kMessageServiceStop) {
             bool start = id == kMessageServiceStart;
             std::list<FwRef> services;
             BuildServiceList(services, start ? FwWalk::Ascending : FwWalk::Descending);
             for (FwRef &service : services) {
-                uint32_t serviceId = CallSlot<uint32_t>(service.mObject, kSvcGetServiceID);
+                uint32_t serviceId = service.Get<cIGZSystemService>()->GetServiceID();
                 if (mManualServiceIds.find(serviceId) != mManualServiceIds.end()) {
-                    CallSlot<void>(service.mObject, kSvcSetServiceRunning, start ? 1u : 0u);
+                    service.Get<cIGZSystemService>()->SetServiceRunning(start);
                 }
             }
             result = true;
         }
     }
-    if (typed) CallSlot<uint32_t>(typed, kSvcRelease);
+    if (typed) static_cast<cIGZMessage2 *>(typed)->Release();
     return result;
 }
 
@@ -196,20 +183,20 @@ bool cCTGFramework::InitAppBandServices()
     BuildServiceList(services, FwWalk::Descending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        int32_t priority = CallSlot<int32_t>(service, kSvcGetServicePriority);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        int32_t priority = service->GetServicePriority();
         if (priority > kAppBandTop) continue;
         if (priority < kAppBandBottom) break;
-        if (CallSlot<uint8_t>(service, kSvcInit)) {
-            uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+        if (service->Init()) {
+            uint32_t id = service->GetServiceID();
             if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+                service->SetServiceRunning(true);
             }
         } else {
             // A failed Init only aborts startup when the service is the application itself.
             void *app = nullptr;
-            if (CallSlot<uint8_t>(service, kSvcQueryInterface, kIidApp, &app)) {
-                CallSlot<uint32_t>(app, kSvcRelease);
+            if (service->QueryInterface(kIidApp, &app)) {
+                static_cast<cIGZApp *>(app)->Release();
                 result = false;
                 break;
             }
@@ -224,14 +211,14 @@ bool cCTGFramework::ShutdownAppBandServices()
     BuildServiceList(services, FwWalk::Ascending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        int32_t priority = CallSlot<int32_t>(service, kSvcGetServicePriority);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        int32_t priority = service->GetServicePriority();
         if (priority < kAppBandBottom) continue;
         if (priority > kAppBandTop) break;
-        if (CallSlot<uint8_t>(service, kSvcShutdown)) {
-            uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+        if (service->Shutdown()) {
+            uint32_t id = service->GetServiceID();
             if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+                service->SetServiceRunning(false);
             }
         } else {
             result = false;
@@ -245,12 +232,12 @@ bool cCTGFramework::InitLowPriorityServices()
     std::list<FwRef> services;
     BuildServiceList(services, FwWalk::Descending);
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        if (CallSlot<int32_t>(service, kSvcGetServicePriority) >= kAppBandBottom) continue;
-        if (CallSlot<uint8_t>(service, kSvcInit)) {
-            uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        if (service->GetServicePriority() >= kAppBandBottom) continue;
+        if (service->Init()) {
+            uint32_t id = service->GetServiceID();
             if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+                service->SetServiceRunning(true);
             }
         }
     }
@@ -263,12 +250,12 @@ bool cCTGFramework::ShutdownLowPriorityServices()
     BuildServiceList(services, FwWalk::Ascending);
     bool result = true;
     for (FwRef &holder : services) {
-        void *service = holder.mObject;
-        if (CallSlot<int32_t>(service, kSvcGetServicePriority) >= kAppBandBottom) break; // ascending: the rest are higher still
-        if (CallSlot<uint8_t>(service, kSvcShutdown)) {
-            uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+        cIGZSystemService *service = holder.Get<cIGZSystemService>();
+        if (service->GetServicePriority() >= kAppBandBottom) break; // ascending: the rest are higher still
+        if (service->Shutdown()) {
+            uint32_t id = service->GetServiceID();
             if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+                service->SetServiceRunning(false);
             }
         } else {
             result = false;
@@ -282,85 +269,72 @@ bool cCTGFramework::InitHighPriorityServices()
     // The application registers itself as a service first (its cIGZSystemService face).
     void *appService = nullptr;
     cIGZApp *app = Application();
-    CallSlot<uint8_t>(app, kSvcQueryInterface, kIidSystemService, &appService);
+    app->QueryInterface(kIidSystemService, &appService);
     AddSystemService(static_cast<cIGZSystemService *>(appService));
 
     {
         std::list<FwRef> services;
         BuildServiceList(services, FwWalk::Descending);
         for (FwRef &holder : services) {
-            void *service = holder.mObject;
-            if (CallSlot<int32_t>(service, kSvcGetServicePriority) <= kAppBandTop) break;
-            if (!CallSlot<uint8_t>(service, kSvcInit)) continue;
-            uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+            cIGZSystemService *service = holder.Get<cIGZSystemService>();
+            if (service->GetServicePriority() <= kAppBandTop) break;
+            if (!service->Init()) continue;
+            uint32_t id = service->GetServiceID();
             if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                CallSlot<void>(service, kSvcSetServiceRunning, 1u);
+                service->SetServiceRunning(true);
             }
-            if (CallSlot<uint32_t>(service, kSvcGetServiceID) == kServiceIdPersistManager) {
+            if (service->GetServiceID() == kServiceIdPersistManager) {
                 // Once the persist resource manager is up, tell everyone.
-                void *message = RZMemory::Malloc(cRZMessage2Standard::kSize);
-                if (message) {
-                    // The constructor (0x1c033d): vtable, a zero count, a clear flag byte and the rest zero. Its class
-                    // is not in the shape: the game's vtable.
-                    auto *raw = static_cast<uint8_t *>(message);
-                    *reinterpret_cast<const void **>(raw) = &ts2_rva_da4064;
-                    *reinterpret_cast<uint32_t *>(raw + 4) = 0;
-                    raw[8] = 0;
-                    for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(raw + offset) = 0;
-                }
-                // ORIGINAL-BUG: a null allocation result would be called through (it never happens: the
-                // allocator throws). The same holds here.
-                CallSlot<uint32_t>(message, kSvcAddRef);
-                CallSlot<void>(message, 5, kMessageIdPersistReady); // SetId
-                void *server = CachedMessageServer();
-                CallSlot<void>(server, 3, message);
-                CallSlot<uint32_t>(message, kSvcRelease);
+                cIGZMessage2 *message = new cRZMessage2Standard; // RZMemory
+                // A null allocation result would be called through (it never happens: the allocator throws).
+                message->AddRef();
+                message->SetType(kMessageIdPersistReady);
+                CachedMessageServer()->MessageSend(message);
+                message->Release();
             }
         }
 
         // Subscribe to the start/stop messages, then start the message server service.
-        reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-            ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
-        void *server = CachedMessageServer();
+        mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
+        cIGZMessageServer2 *server = CachedMessageServer();
         void *serverService = nullptr;
-        if (CallSlot<uint8_t>(server, kSvcQueryInterface, kIidSystemService, &serverService)) {
-            CallSlot<void>(serverService, kSvcSetServiceRunning, 1u);
+        if (server->QueryInterface(kIidSystemService, &serverService)) {
+            static_cast<cIGZSystemService *>(serverService)->SetServiceRunning(true);
         }
-        if (serverService) CallSlot<uint32_t>(serverService, kSvcRelease);
+        if (serverService) static_cast<cIGZSystemService *>(serverService)->Release();
     } // the service list is destroyed before the application's reference goes
-    if (appService) CallSlot<uint32_t>(appService, kSvcRelease);
+    if (appService) static_cast<cIGZSystemService *>(appService)->Release();
     return true;
 }
 
 bool cCTGFramework::ShutdownHighPriorityServices()
 {
     // Stop the message server service first and drop the subscriptions.
-    void *server = CachedMessageServer();
+    cIGZMessageServer2 *server = CachedMessageServer();
     void *serverService = nullptr;
-    if (CallSlot<uint8_t>(server, kSvcQueryInterface, kIidSystemService, &serverService)) {
-        CallSlot<void>(serverService, kSvcSetServiceRunning, 0u);
+    if (server->QueryInterface(kIidSystemService, &serverService)) {
+        static_cast<cIGZSystemService *>(serverService)->SetServiceRunning(false);
     }
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
 
     bool result = true;
     {
         std::list<FwRef> services;
         BuildServiceList(services, FwWalk::Ascending);
         for (FwRef &holder : services) {
-            void *service = holder.mObject;
-            if (CallSlot<int32_t>(service, kSvcGetServicePriority) <= kAppBandTop) continue;
-            if (CallSlot<uint8_t>(service, kSvcShutdown)) {
-                uint32_t id = CallSlot<uint32_t>(service, kSvcGetServiceID);
+            cIGZSystemService *service = holder.Get<cIGZSystemService>();
+            if (service->GetServicePriority() <= kAppBandTop) continue;
+            if (service->Shutdown()) {
+                uint32_t id = service->GetServiceID();
                 if (mManualServiceIds.find(id) == mManualServiceIds.end()) {
-                    CallSlot<void>(service, kSvcSetServiceRunning, 0u);
+                    service->SetServiceRunning(false);
                 }
             } else {
                 result = false;
             }
         }
     } // the list is destroyed before the message server's service face is released
-    if (serverService) CallSlot<uint32_t>(serverService, kSvcRelease);
+    if (serverService) static_cast<cIGZSystemService *>(serverService)->Release();
     return result;
 }
 
@@ -371,27 +345,23 @@ uint32_t cCTGFramework::MainLoop()
 {
     MSG msg;
     for (;;) {
-        if (!IsTickEnabled()) Import<BOOL(WINAPI *)()>(kIatWaitMessage)();
+        if (!IsTickEnabled()) ImportSlot<BOOL(WINAPI *)(), kIatWaitMessage>()();
         for (;;) {
-            if (!Import<BOOL(WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>(kIatPeekMessageA)(&msg, nullptr, 0, 0, PM_REMOVE)) break;
+            using PeekMessageFn = BOOL(WINAPI *)(MSG *, HWND, UINT, UINT, UINT);
+            if (!ImportSlot<PeekMessageFn, kIatPeekMessageA>()(&msg, nullptr, 0, 0, PM_REMOVE)) break;
             if (msg.message == WM_QUIT) {
-                *GameAddress<uint32_t>(kGlobalExitCode) = static_cast<uint32_t>(msg.wParam);
+                GlobalExitCode() = static_cast<int32_t>(msg.wParam);
                 return static_cast<uint32_t>(msg.wParam);
             }
-            // The application's message hook (the cITSAppFW face at +0x40): a true result means it consumed the
-            // message.
-            void *hookOwner = *GameAddress<void *>(kGlobalAppForMsgHook);
-            if (hookOwner) {
-                void *face = static_cast<char *>(hookOwner) + 0x40;
-                if (CallSlot<uint8_t>(face, 3, &msg)) continue;
-            }
-            Import<BOOL(WINAPI *)(const MSG *)>(kIatTranslateMessage)(&msg);
-            Import<LRESULT(WINAPI *)(const MSG *)>(kIatDispatchMessageA)(&msg);
+            // The application's message hook (its cITSAppFW face): a true result means it consumed the message.
+            ts::cTSAppFW *app = AppForMessageHook();
+            if (app && static_cast<cITSAppFW *>(app)->PreTranslateMessage(&msg)) continue;
+            ImportSlot<BOOL(WINAPI *)(const MSG *), kIatTranslateMessage>()(&msg);
+            ImportSlot<LRESULT(WINAPI *)(const MSG *), kIatDispatchMessageA>()(&msg);
         }
         // No message waiting: the hook gets an idle call (null message), then a frame runs.
         // The original does not check the application pointer here.
-        void *face = static_cast<char *>(*GameAddress<void *>(kGlobalAppForMsgHook)) + 0x40;
-        CallSlot<uint8_t>(face, 3, static_cast<MSG *>(nullptr));
+        static_cast<cITSAppFW *>(AppForMessageHook())->PreTranslateMessage(nullptr);
         if (IsTickEnabled()) OnIdle();
     }
 }
@@ -461,25 +431,21 @@ bool __cdecl GZFrameWork_Run()
     cIGZApp *app = GlobalFramework()->Application();
     GlobalFramework()->mState = 7;
     if (!app->GZRun()) GlobalFramework()->MainLoop();
-    return *GameAddress<int32_t>(gz::cGZFramework::kGlobalExitCode) == 0;
+    return GlobalExitCode() == 0;
 }
 
 void __cdecl ReleaseFrameworkGlobals()
 {
-    void **app = GameAddress<void *>(gz::cGZFramework::kGlobalApp);
-    if (*app) {
-        CallSlot<uint32_t>(*app, kSvcRelease);
-        *app = nullptr;
+    if (GlobalApplication()) {
+        GlobalApplication()->Release();
+        GlobalApplication() = nullptr;
     }
-    void **framework = &ts2_rva_10c9378;
-    if (*framework) {
-        CallSlot<uint32_t>(*framework, kSvcRelease);
-        *framework = nullptr;
-    }
-    void **framework2 = &ts2_rva_10c937c;
-    if (*framework2) {
-        CallSlot<uint32_t>(*framework2, kSvcRelease);
-        *framework2 = nullptr;
+    // The two framework words hold the cIGZFrameWork face.
+    for (void **framework : {&GlobalFrameworkFace(), &GlobalFrameworkSecondRef()}) {
+        if (*framework) {
+            static_cast<cIGZFrameWork *>(*framework)->Release();
+            *framework = nullptr;
+        }
     }
 }
 
@@ -505,8 +471,5 @@ bool __cdecl GZFrameWork_Shutdown()
     GlobalFramework()->mState = 13;
     GlobalFramework()->mState = 14;
     ReleaseFrameworkGlobals();
-    bool ok = *GameAddress<int32_t>(gz::cGZFramework::kGlobalExitCode) == 0;
-    ts2_rva_10c9378 = nullptr;
-    ts2_rva_10c937c = nullptr;
-    return ok;
+    return GlobalExitCode() == 0;
 }

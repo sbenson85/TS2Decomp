@@ -21,6 +21,8 @@
 // ours (lane LE did the monitor's placement update 0x22a5ad, its step 0x2299b7 with the view ray 0x2296d2, the playing
 // sound's update 0x22a119 and their small helpers), so nothing original reaches any member and only the factory is hooked.
 #include "audio/cTSAudioResourceManager.h" // AudioRef
+#include "compgeom/Linear3.h"             // nGZCompGeom::cRay3
+#include "game/owned.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/RZSystemServiceBase.h"
@@ -33,9 +35,14 @@
 #include <cstdint>
 #include <list>
 #include <set>
+#include "rz/MessageIdSet.h"
 
 class cTSAudioTSObjectUpdateDemon;
 class cITSAudioEvent;
+namespace nGZSceneGraph {
+class cIViewerRefNode;
+class cISceneNode;
+}
 
 // The 12-byte points the monitor and the sound keep.
 struct AudioPoint {
@@ -51,15 +58,11 @@ struct AudioTransform {
 };
 static_assert(sizeof(AudioTransform) == 0x1c);
 
+TS2_OWNED_STATIC(float, 10cc5a0)[3]; // the point a new playing sound starts at (.bss)
+
 // nGZCompGeom::cRay3 (0x20 bytes; vtable 0xda139c): an origin and a direction. Built here only by its constructor 0x18e720
-// (origin, direction; +0x1c zero) and assigned by 0x18e880 (origin and direction only), destroyed by 0x18e860 (the vtable
-// back to 0xda139c, then the base's 0xda1304): another class's code, called as the original.
-struct AudioRay {
-    const void *mVTable;  // +0x00
-    AudioPoint mOrigin;    // +0x04
-    AudioPoint mDirection; // +0x10
-    uint32_t mWord1c;      // +0x1c
-};
+// (origin, direction; +0x1c zero) and assigned by 0x18e880 (origin and direction only), destroyed by 0x18e860.
+using AudioRay = nGZCompGeom::cRay3;
 static_assert(sizeof(AudioRay) == 0x20);
 
 // tMonitorEntry (0x70 bytes; cRZUnknown at +0, vtable 0xdaa9f0: every slot cRZUnknown's but the deleting destructor
@@ -86,32 +89,32 @@ public:
     AudioPoint Position() const { return mPosition; } // 0x229e85 (ret 4: the out point)
     AudioPoint Facing() const { return mFacing; }     // 0x2297af (ret 4: the out point)
     bool Hidden() const { return mHidden != 0; }      // 0x229d15
-    static void *View();     // 0x22ab53: the state service's slot 33, its slot 18 (a nGZSceneGraph::cViewerRefNode)
-    static void *LotScene(); // 0x229f1d: the state service's slot 33, its slot 17 (its slot 92 casts a ray)
+    static nGZSceneGraph::cIViewerRefNode *View(); // 0x22ab53: the scene manager's viewer
+    static nGZSceneGraph::cISceneNode *LotScene(); // 0x229f1d: the scene manager's scene
 
     cRZAutoRefCount<cTSAudioTSObjectUpdateDemon> mDemon; // +0x08
     AudioRef mLot;                    // +0x0c the state service's slot 46, its slot 4
     AudioRef mObject;                 // +0x10 the object (the app's slot 26, its slot 29 by id): placement update
     ProductRef mModel;                // +0x14 the object's model (its slot 12; a virtual-base reference): placement update
-    AudioRef mRef18;                  // +0x18 never set here
+    AudioRef mUnused18;               // +0x18 null from the constructor (0x2291ac) on: no method sets it
     uint32_t mRegistered;             // +0x1c set to 1 by AddMonitor
     uint32_t mUpdatedAt;              // +0x20 the demon's seconds at Init and at each step
     uint32_t mStepAt;                 // +0x24 the demon's seconds at Init, then at each update while sounds play
     uint32_t mInterval;               // +0x28 the update interval (Update)
     uint16_t mObjectId;               // +0x2c
-    uint8_t mUnknown2e[2];            // +0x2e never written
+    uint8_t mPadding2e[2];            // +0x2e
     int32_t mRoom;                    // +0x30 -1; the object's slot 131 (16 bits, sign-extended): placement update
     int32_t mFloor;                   // +0x34 -1; the object's slot 36 (16 bits) less one: placement update
     float mAudibility;                // +0x38 1 or 0 (Step); 0 when disabled (placement update)
     uint32_t mSoundCount;             // +0x3c the playing sounds tied to it (tPlayingSound::SetMonitor)
     float mDistance;                  // +0x40 to the view's eye: placement update
     uint8_t mEnabled;                 // +0x44
-    uint8_t mUnknown45[3];            // +0x45 never written
+    uint8_t mPadding45[3];            // +0x45
     AudioPoint mCentre;               // +0x48 the bounding box centre: placement update (not set by the constructor)
     AudioPoint mPosition;             // +0x54 placement update (not set by the constructor)
     AudioPoint mFacing;               // +0x60 placement update (not set by the constructor)
     uint8_t mHidden;                  // +0x6c the object's slot 13 (0x22) bit 1: placement update
-    uint8_t mUnknown6d[3];            // +0x6d never written
+    uint8_t mPadding6d[3];            // +0x6d
 };
 static_assert(sizeof(tMonitorEntry) == tMonitorEntry::kSize, "new 0x70 in AddMonitor");
 static_assert(offsetof(tMonitorEntry, mDemon) == 8 && offsetof(tMonitorEntry, mModel) == 0x14 &&
@@ -143,7 +146,7 @@ public:
     cRZAutoRefCount<cTSAudioTSObjectUpdateDemon> mDemon; // +0x08
     cRZAutoRefCount<tMonitorEntry> mMonitor;             // +0x0c
     uint16_t mObjectId;                                  // +0x10
-    uint8_t mUnknown12[2];                               // +0x12 never written
+    uint8_t mPadding12[2];                               // +0x12
     uint32_t mSoundId;                                   // +0x14
     float mVolume;                                       // +0x18
     AudioPoint mPosition;                                // +0x1c from 0x10cc5a0; the monitor's (the update)
@@ -152,7 +155,7 @@ public:
     int32_t mFloor;                                      // +0x38 the monitor's (the update)
     float mAudibility;                                   // +0x3c the monitor's (the update)
     uint8_t mHidden;                                     // +0x40 the monitor's (the update)
-    uint8_t mUnknown41[3];                               // +0x41 never written
+    uint8_t mPadding41[3];                               // +0x41
 };
 static_assert(sizeof(tPlayingSound) == tPlayingSound::kSize, "new 0x44 in AddSound");
 static_assert(offsetof(tPlayingSound, mMonitor) == 0xc && offsetof(tPlayingSound, mSoundId) == 0x14 &&
@@ -224,26 +227,26 @@ public:
     cIGZSystemService *Service() { return this; }
 
     // +0x00 .. +0x07: the two interface faces; +0x08 .. +0x23: cRZSystemService
-    std::set<uint32_t> mMessageIds; // +0x24
+    MessageIdSet mMessageIds; // +0x24
     PlayingSoundList mSounds;       // +0x2c
     MonitorList mMonitors;          // +0x34
-    uint32_t mWord3c = 0;           // +0x3c never read here
+    uint32_t mUnused3c = 0;         // +0x3c zeroed by the constructor; no method uses it
     cRZStopwatch mWatch;            // +0x40 mode 3
     uint32_t mMonitorsAdded = 0;    // +0x58
-    int32_t mModeWord5c = -1;       // +0x5c message 0xece20be8: its 0x65297976 face's slot 9; the floor Step compares with
-    int32_t mModeWord60 = -1;       // +0x60 message 0xece20be8: its 0x65297976 face's slot 19
-    uint32_t mUnknown64;            // +0x64 never written
+    int32_t mViewFloor = -1;        // +0x5c message 0xece20be8: its GetData1; the floor Step compares with
+    int32_t mLastLevel = -1;        // +0x60 the lot's highest level (the same message's GetData3); no method reads it
+    uint32_t mUnused64;             // +0x64 not even the constructor writes it
 };
 
 static_assert(sizeof(cTSAudioTSObjectUpdateDemon) == cTSAudioTSObjectUpdateDemon::kSize, "new 0x68 in the factory");
 static_assert(offsetof(cTSAudioTSObjectUpdateDemon, mMessageIds) == 0x24 &&
                   offsetof(cTSAudioTSObjectUpdateDemon, mSounds) == 0x2c &&
                   offsetof(cTSAudioTSObjectUpdateDemon, mMonitors) == 0x34 &&
-                  offsetof(cTSAudioTSObjectUpdateDemon, mWord3c) == 0x3c &&
+                  offsetof(cTSAudioTSObjectUpdateDemon, mUnused3c) == 0x3c &&
                   offsetof(cTSAudioTSObjectUpdateDemon, mWatch) == 0x40 &&
                   offsetof(cTSAudioTSObjectUpdateDemon, mMonitorsAdded) == 0x58 &&
-                  offsetof(cTSAudioTSObjectUpdateDemon, mModeWord5c) == 0x5c &&
-                  offsetof(cTSAudioTSObjectUpdateDemon, mUnknown64) == 0x64,
+                  offsetof(cTSAudioTSObjectUpdateDemon, mViewFloor) == 0x5c &&
+                  offsetof(cTSAudioTSObjectUpdateDemon, mUnused64) == 0x64,
               "cTSAudioTSObjectUpdateDemon layout");
 
 // The hooks' entry points.

@@ -1,136 +1,71 @@
 #include "rz/cRZSerializableStream.h"
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/cRZIStream.h"
-#include "rz/cRZOStream.h"
 
 #include <cstring>
 #include <new>
 
-namespace {
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-using OneArgRet32 = uint32_t(__thiscall *)(void *, uint32_t);
-using OneArgPtr = uint32_t(__thiscall *)(void *, void *);
-using TwoArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
+// Members of src/rz/cRZSerializableStream.h.
 
-// The base streams' vtables (the classes the +0 and +0x10 subobjects derive from).
-constexpr uint32_t kOStreamVTable = 0xda29bc;
-constexpr uint32_t kIStreamVTable = 0xda2a20;
+#pragma comment(linker, "/alternatename:_ts2_cRZSerializableStream_vftable=??_7cRZSerializableStream@@6BcRZOStream@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRZSerializableStream_istream_vftable=??_7cRZSerializableStream@@6BcRZIStream@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRZSerializableStream_serializable_vftable=??_7cRZSerializableStream@@6BcIGZSerializableStream@@@")
+#pragma comment(linker, "/alternatename:_cRZSerializableStream_Constructor=??0cRZSerializableStream@@QAE@I@Z")
+#pragma comment(linker, "/alternatename:_cRZSerializableStream_Destructor=??1cRZSerializableStream@@UAE@XZ")
 
-// The stream's slot 18 (GetError) as a boolean: the original returns !al.
-bool NoError(cRZSerializableStream *self)
+cRZSerializableStream::cRZSerializableStream(uint32_t order) : cRZOStream(order), cRZIStream(order)
 {
-    uint32_t r = VirtualCall<NoArgRet32, cRZSerializableStream::kGetErrorSlot>(self);
-    return static_cast<uint8_t>(r) == 0;
-}
-
-void SetError(cRZSerializableStream *self, uint32_t flag)
-{
-    VirtualCall<OneArgRet32, cRZSerializableStream::kSetErrorSlot>(self, flag);
-}
-
-// Releases the owner object a base stream holds at +0xc (slot 2, no arguments), if any.
-void ReleaseOwner(void *owner)
-{
-    if (owner) VirtualCall<NoArgRet32, 2>(owner);
-}
-
-cRZSerializableStream *Primary(void *subobject, intptr_t offset)
-{
-    return reinterpret_cast<cRZSerializableStream *>(reinterpret_cast<uintptr_t>(subobject) - offset);
-}
-
-// Replaces the buffer with a zeroed one of `bytes` bytes holding the first `size` bytes of the old one.
-bool ReplaceBuffer(cRZSerializableStream *s, uint32_t bytes)
-{
-    uint8_t *old = s->mData;
-    uint8_t *fresh = new uint8_t[bytes];
-    if (!fresh) return false;
-    s->mData = fresh;
-    std::memset(fresh, 0, bytes);
-    if (old) {
-        std::memcpy(s->mData, old, s->mSize);
-        delete[] old;
-    }
-    return true;
-}
-
-} // namespace
-
-cRZSerializableStream *cRZSerializableStream::Construct(uint32_t order)
-{
-    // The two stream base constructors (0x1b4f75 and 0x1b4d82): reference count and owner cleared, the
-    // byte-order flag set to the low byte of the argument.
-    mRefCount = 0;
-    mNativeOrder = static_cast<uint8_t>(order);
-    mOutOwner = nullptr;
-    mRefCountIn = 0;
-    mSkipByteSwap = static_cast<uint8_t>(order);
-    mInOwner = nullptr;
-    mVTable = GameAddress(kVTable);
-    mVTableIn = GameAddress(kVTableIStream);
-    mVTableSer = GameAddress(kVTableSerializable);
-    mSize = 0;
-    mCapacity = 0;
-    mPosition = 0;
-    mError = 0;
-    mData = nullptr;
     SetByteOrder(order);
-    return this;
 }
 
-void cRZSerializableStream::Destruct()
+cRZSerializableStream::~cRZSerializableStream() noexcept(false)
 {
-    mVTable = GameAddress(kVTable);
-    mVTableIn = GameAddress(kVTableIStream);
-    mVTableSer = GameAddress(kVTableSerializable);
     Reset();
-    // The input base's destructor, then the output base's.
-    mVTableIn = GameAddress(kIStreamVTable);
-    ReleaseOwner(mInOwner);
-    mVTable = GameAddress(kOStreamVTable);
-    ReleaseOwner(mOutOwner);
-}
-
-cRZSerializableStream *cRZSerializableStream::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZSerializableStream));
-    return this;
 }
 
 bool cRZSerializableStream::QueryInterface(uint32_t riid, void **out)
 {
     if (riid == kIdSerializableStream || riid == kIdSerializable) {
-        // The pointer to the +0x20 subobject, null for a null object.
-        uintptr_t self = reinterpret_cast<uintptr_t>(this);
-        *out = self ? reinterpret_cast<void *>(self + 0x20) : nullptr;
-        VirtualCall<NoArgRet32, kAddRefSlot>(this);
+        *out = static_cast<cIGZSerializableStream *>(this);
+        AddRef();
         return true;
     }
-    if (reinterpret_cast<cRZOStream *>(this)->QueryInterface(riid, out)) return true;
-    return reinterpret_cast<cRZIStream *>(&mVTableIn)->QueryInterface(riid, out);
+    if (cRZOStream::QueryInterface(riid, out)) return true;
+    return cRZIStream::QueryInterface(riid, out);
+}
+
+uint32_t cRZSerializableStream::AddRef()
+{
+    return cRZOStream::AddRef();
 }
 
 uint32_t cRZSerializableStream::Release()
 {
-    if (mRefCount > 1) return --mRefCount;
-    VirtualCall<OneArgRet32, kReleaseDeleteSlot>(this, 1);
+    return cRZOStream::Release();
+}
+
+uint32_t cRZSerializableStream::Flush()
+{
     return 0;
 }
 
-bool cRZSerializableStream::SetVoid(const void *src, uint32_t n)
+uint32_t cRZSerializableStream::SetVoid(const void *src, uint32_t n)
 {
     if (src && n) {
-        // ORIGINAL-BUG: the result of Grow is ignored, so a failed allocation would copy through the
-        // old (too small or null) buffer. Unreachable while operator new[] throws instead of
-        // returning null.
+        // ORIGINAL-BUG: the result of Grow is ignored, so a failed allocation would copy through the old (too small or
+        // null) buffer. Unreachable while operator new[] throws instead of returning null.
         Grow(n);
         std::memcpy(mData + mSize, src, n);
         mSize += n;
     }
-    return NoError(this);
+    // Only the low byte counts: GetError is virtual and the original tests al alone.
+    return static_cast<uint8_t>(GetError()) == 0;
+}
+
+uint32_t cRZSerializableStream::GetError()
+{
+    return mError;
 }
 
 bool cRZSerializableStream::SetByteOrder(uint32_t order)
@@ -154,15 +89,101 @@ bool cRZSerializableStream::Reset()
     return true;
 }
 
+uint32_t cRZSerializableStream::Skip(uint32_t n)
+{
+    if (Remaining() >= n) {
+        mPosition += n;
+        SetError(0);
+    } else {
+        SetError(1);
+    }
+    return static_cast<uint8_t>(GetError()) == 0;
+}
+
+uint32_t cRZSerializableStream::GetVoid(void *dst, uint32_t n)
+{
+    if (Remaining() >= n) {
+        std::memcpy(dst, mData + mPosition, n);
+        mPosition += n;
+        SetError(0);
+    } else {
+        SetError(1);
+    }
+    return static_cast<uint8_t>(GetError()) == 0;
+}
+
+bool cRZSerializableStream::Write(ifaces::cIGZOStream *out)
+{
+    if (mSize && mData) {
+        out->SetUint32(mSize);
+        if (mSize && mData) out->SetVoid(mData, mSize);
+    } else {
+        out->SetUint32(0);
+    }
+    return true;
+}
+
+bool cRZSerializableStream::Read(ifaces::cIGZIStream *in)
+{
+    uint32_t size = 0;
+    in->GetUint32(&size);
+    if (Reserve(size)) {
+        // ORIGINAL-BUG: a short read is not noticed: the size is stored and the answer is true, the unread bytes
+        // being whatever the buffer held (zeros when it was just replaced). The position is left as it was.
+        in->GetVoid(mData, size);
+        mSize = size;
+    } else {
+        SetError(1);
+    }
+    return true;
+}
+
+uint32_t cRZSerializableStream::GetGZCLSID()
+{
+    return 0;
+}
+
+cIGZOStream *cRZSerializableStream::GetOStream()
+{
+    return this;
+}
+
+cIGZIStream *cRZSerializableStream::GetIStream()
+{
+    return this;
+}
+
+uint8_t *cRZSerializableStream::GetData()
+{
+    return mData;
+}
+
+uint32_t cRZSerializableStream::GetDataSize()
+{
+    return mSize;
+}
+
+uint32_t cRZSerializableStream::GetCapacity()
+{
+    return mCapacity;
+}
+
+void cRZSerializableStream::SetError(uint8_t error)
+{
+    mError = error;
+}
+
 uint32_t cRZSerializableStream::Remaining() const
 {
-    return mSize - mPosition;
+    // The original subtracts unsigned: a position left past a smaller size (Read keeps the position) wraps to a huge
+    // count that lets Skip and GetVoid run off the buffer. Ours counts nothing left.
+    return mPosition < mSize ? mSize - mPosition : 0;
 }
 
 bool cRZSerializableStream::Reserve(uint32_t n)
 {
     if (mCapacity < n) {
-        if (!ReplaceBuffer(this, n)) return false;
+        if (!ReplaceBuffer(n)) return false;
         mCapacity = n;
     }
     return true;
@@ -171,109 +192,120 @@ bool cRZSerializableStream::Reserve(uint32_t n)
 bool cRZSerializableStream::Grow(uint32_t n)
 {
     if (mCapacity - mSize <= n) {
-        uint32_t bytes = n + 0x80 + mCapacity;
-        if (!ReplaceBuffer(this, bytes)) return false;
+        if (!ReplaceBuffer(n + 0x80 + mCapacity)) return false;
         mCapacity += n + 0x80;
     }
     return true;
 }
 
-// ---- the cRZIStream subobject --------------------------------------------------------------------
-
-bool cRZSerializableStreamIS::QueryInterface(uint32_t riid, void **out)
+bool cRZSerializableStream::ReplaceBuffer(uint32_t bytes)
 {
-    return Primary(this, 0x10)->QueryInterface(riid, out);
-}
-
-uint32_t cRZSerializableStreamIS::Release()
-{
-    return Primary(this, 0x10)->Release();
-}
-
-bool cRZSerializableStreamIS::Skip(uint32_t n)
-{
-    cRZSerializableStream *p = Primary(this, 0x10);
-    if (p->Remaining() >= n) {
-        p->mPosition += n;
-        SetError(p, 0);
-    } else {
-        SetError(p, 1);
-    }
-    return NoError(p);
-}
-
-bool cRZSerializableStreamIS::GetVoid(void *dst, uint32_t n)
-{
-    cRZSerializableStream *p = Primary(this, 0x10);
-    if (p->Remaining() >= n) {
-        std::memcpy(dst, p->mData + p->mPosition, n);
-        p->mPosition += n;
-        SetError(p, 0);
-    } else {
-        SetError(p, 1);
-    }
-    return NoError(p);
-}
-
-cRZSerializableStream *cRZSerializableStreamIS::vf16_21(uint32_t flags)
-{
-    return Primary(this, 0x10)->DeletingDestructor(flags);
-}
-
-bool cRZSerializableStreamIS::vf16_22(uint32_t order)
-{
-    return Primary(this, 0x10)->SetByteOrder(order);
-}
-
-bool cRZSerializableStreamIS::vf16_23()
-{
-    return Primary(this, 0x10)->Reset();
-}
-
-// ---- the cIGZSerializableStream subobject --------------------------------------------------------
-
-bool cRZSerializableStreamSS::QueryInterface(uint32_t riid, void **out)
-{
-    return Primary(this, 0x20)->QueryInterface(riid, out);
-}
-
-uint32_t cRZSerializableStreamSS::Release()
-{
-    return Primary(this, 0x20)->Release();
-}
-
-bool cRZSerializableStreamSS::Write(void *out)
-{
-    cRZSerializableStream *p = Primary(this, 0x20);
-    if (p->mSize && p->mData) {
-        VirtualCall<OneArgRet32, 9>(out, p->mSize);
-        if (p->mSize && p->mData) VirtualCall<TwoArgRet32, 17>(out, reinterpret_cast<uint32_t>(p->mData), p->mSize);
-    } else {
-        VirtualCall<OneArgRet32, 9>(out, 0);
+    uint8_t *old = mData;
+    uint8_t *fresh = new uint8_t[bytes]; // throws rather than return null: the false answer is never given
+    mData = fresh;
+    std::memset(fresh, 0, bytes);
+    if (old) {
+        std::memcpy(mData, old, mSize);
+        delete[] old;
     }
     return true;
 }
 
-bool cRZSerializableStreamSS::Read(void *in)
+// ---- the hook rows' entry points ----
+
+cRZSerializableStream *__fastcall cRZSerializableStreamAdapters::DeletingDestructor(cRZSerializableStream *self, void *,
+                                                                                   uint32_t flags)
 {
-    cRZSerializableStream *p = Primary(this, 0x20);
-    uint32_t size = 0;
-    VirtualCall<OneArgPtr, 9>(in, &size);
-    if (p->Reserve(size)) {
-        VirtualCall<TwoArgRet32, 17>(in, reinterpret_cast<uint32_t>(p->mData), size);
-        p->mSize = size;
-    } else {
-        SetError(p, 1);
-    }
-    return true;
+    self->cRZSerializableStream::~cRZSerializableStream();
+    if (flags & 1) ::operator delete(self, sizeof(cRZSerializableStream));
+    return self;
 }
 
-bool cRZSerializableStreamSS::vf32_8(uint32_t order)
+bool __fastcall cRZSerializableStreamAdapters::QueryInterface(cRZSerializableStream *self, void *, uint32_t riid,
+                                                              void **out)
 {
-    return Primary(this, 0x20)->SetByteOrder(order);
+    [[msvc::forceinline_calls]] return self->cRZSerializableStream::QueryInterface(riid, out);
 }
 
-bool cRZSerializableStreamSS::vf32_9()
+uint32_t __fastcall cRZSerializableStreamAdapters::SetVoid(cRZSerializableStream *self, void *, const void *src,
+                                                           uint32_t n)
 {
-    return Primary(this, 0x20)->Reset();
+    [[msvc::forceinline_calls]] return self->cRZSerializableStream::SetVoid(src, n);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::SetByteOrder(cRZSerializableStream *self, void *, uint32_t order)
+{
+    [[msvc::forceinline_calls]] return self->cRZSerializableStream::SetByteOrder(order);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::Reset(cRZSerializableStream *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cRZSerializableStream::Reset();
+}
+
+uint32_t __fastcall cRZSerializableStreamAdapters::Skip(cRZIStream *face, void *, uint32_t n)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Skip(n);
+}
+
+uint32_t __fastcall cRZSerializableStreamAdapters::GetVoid(cRZIStream *face, void *, void *dst, uint32_t n)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::GetVoid(dst, n);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::Write(cIGZSerializableStream *face, void *, ifaces::cIGZOStream *out)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Write(out);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::Read(cIGZSerializableStream *face, void *, ifaces::cIGZIStream *in)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Read(in);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::QueryInterfaceIS(cRZIStream *face, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::QueryInterface(riid, out);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::QueryInterfaceSS(cIGZSerializableStream *face, void *, uint32_t riid,
+                                                                void **out)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::QueryInterface(riid, out);
+}
+
+uint32_t __fastcall cRZSerializableStreamAdapters::ReleaseIS(cRZIStream *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Release();
+}
+
+uint32_t __fastcall cRZSerializableStreamAdapters::ReleaseSS(cIGZSerializableStream *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Release();
+}
+
+cRZSerializableStream *__fastcall cRZSerializableStreamAdapters::DeletingDestructorIS(cRZIStream *face, void *,
+                                                                                     uint32_t flags)
+{
+    return DeletingDestructor(static_cast<cRZSerializableStream *>(face), nullptr, flags);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::SetByteOrderIS(cRZIStream *face, void *, uint32_t order)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::SetByteOrder(order);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::SetByteOrderSS(cIGZSerializableStream *face, void *, uint32_t order)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::SetByteOrder(order);
+}
+
+bool __fastcall cRZSerializableStreamAdapters::ResetIS(cRZIStream *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Reset();
+}
+
+bool __fastcall cRZSerializableStreamAdapters::ResetSS(cIGZSerializableStream *face, void *)
+{
+    [[msvc::forceinline_calls]] return static_cast<cRZSerializableStream *>(face)->cRZSerializableStream::Reset();
 }

@@ -1,148 +1,193 @@
-// Differential tests of the `particles` block's commands (src/gz/ParticleCommands.cpp) against the originals: each runs
-// with the world's state block as the particles state (real strings and vectors in the fields the commands use), the
-// face's float / vector slots answering from tables, switches by name, and the game functions they hand work to
-// patched with recording stand-ins (tests/gz_particle_commands.h).
-#include "gz_particle_commands.h"
+// Differential tests of the commands of the `particles` block (src/gz/ParticleCommands.cpp) against the originals, on lines of
+// script (tests/particle_script.h). The blocks themselves are in tests/gz_particle_commands.cpp.
+#include "particle_script.h"
+#include "gz_particle_commands.h" // EnumTableFill
 
-using namespace ptest;
+using namespace pscript;
 
 namespace {
 
-
-const char *const kChildWords[] = {"a", "bb", "ccc", "dddd", "nope", "", "a much longer name than fifteen", "smoke", "x y"};
-const char *const kSwitchNames[] = {"base",        "radial",         "scaleExisting",  "light",          "reset",
-                                    "acceptOverride", "acceptComposite", "pinToTerrain", "sticky",       "killOutsideTerrain",
-                                    "point",       "scaleParticles", "resetIncoming"};
-const char *const kSwitchArgNames[] = {
-    "speed",       "count",           "start",          "delay",       "strength",      "turn",          "tile",
-    "draw",        "layer",           "directLayer",    "bounce",      "death",         "deathByWater",  "limitHeight",
-    "vary",        "multVaryRange",   "offset",         "axis",        "pivot",         "pivotVary",     "square",
-    "quad",        "cube",            "box",            "circle",      "sphere",        "ellipse",       "ellipsoid",
-    "ring",        "torus",           "constrain",      "constrainOffset", "belowHeight", "aboveHeight", "heightRange",
-    "gravity",     "wind",            "globalWind",     "screw",       "screwRadius",   "screwRadiusToSpeed",
-    "screwRadiusVary", "screwRadiusMax", "screwAngle",  "screwAngleToSpeed", "screwAngleVary", "bomb", "drag",
-    "presetAttractor", "terrainRepel", "wiggle",        "wiggleDir",   "screenBloom",   "bloomAlpha",    "bloomSize"};
-
-template <class C> void ChildCases(difftest::Context &ctx, int cases)
+template <class C> void ParticleCases(difftest::Context &ctx, uint32_t rva, const Grammar &grammar, uint32_t seeds = 400)
 {
-    auto orig = ctx.Original<ExecuteFn>(C::kExecute);
-    ParticleStands stands;
-    AlignmentTable alignment(ctx);
-    FreeWatch watch;
-    std::mt19937 gen(C::kExecute);
-    const float floats[] = {0.5f, -2.0f, 0.0f, 3.0e38f, 1.0f, -0.0f, 7.25f, 1e-7f, 0.25f, 0.999f, 2.5e-3f, 1.0e-30f};
-    const int32_t counts[] = {0, 1, 2, 3, 3, 4, 5, static_cast<int32_t>(0x80000002u)};
-    for (int i = 0; i < cases; ++i) {
-        World w(gen);
-        StateContainers containers(w);
-        gObjectBase = w.cmd;
-        gStateBase = w.state;
-        *reinterpret_cast<void **>(w.cmd + 4) = w.face;
-        *reinterpret_cast<void **>(w.cmd + 0xc) = w.state;
-        // GetName (slot 5 of the command's own vtable) for the material command's message.
-        w.cmdVt.vt.ret[5] = reinterpret_cast<uint32_t>("material");
-        w.faceVt.slots[31] = reinterpret_cast<void *>(&FaceEvalFloat);
-        w.faceVt.slots[34] = reinterpret_cast<void *>(&FaceEvalVector2);
-        w.faceVt.slots[35] = reinterpret_cast<void *>(&FaceEvalVector3);
-        w.faceVt.ret[33] = gen() % 2 ? gen() % 300 : gen();
-        w.faceVt.ret[32] = gen() % 2 ? static_cast<uint32_t>(static_cast<int32_t>(gen() % 200) - 100) : gen();
-        w.argsVt.slots[1] = reinterpret_cast<void *>(&ArgsTakeSwitch);
-        w.argsVt.slots[2] = reinterpret_cast<void *>(&ArgsTakeSwitchArgsRange);
-        w.argsVt.slots[3] = reinterpret_cast<void *>(&ArgsTakeSwitchArgs);
-        for (auto &s : w.argv) s = kChildWords[gen() % std::size(kChildWords)];
-        for (auto &s : w.switchArgs) s = kChildWords[gen() % std::size(kChildWords)];
-        const char *switchValues[8];
-        for (auto &s : switchValues) s = kChildWords[gen() % std::size(kChildWords)];
-        gPositionalCount = counts[gen() % std::size(counts)];
-        // The flags: random, with the material / shape bits often clear.
-        uint32_t flagsLow = gen();
-        if (gen() % 2) flagsLow &= ~0x600000u;
-        w.Put(0x160, flagsLow);
-        w.Put(0x164, gen());
-        w.state[0x184] = static_cast<uint8_t>(gen() % 4); // how many rotate axes so far (at most 2 in the game)
-        // The force so far: often from the float table (negative zeros included: the original adds zeros to it).
-        if (gen() % 2)
-            for (int k = 0; k < 3; ++k) w.Put(0xd0 + 4 * k, Bits(floats[gen() % std::size(floats)]));
-        // The game's zero vector (the source box's start), from the float table too.
-        float origin[3];
-        for (float &f : origin) f = floats[gen() % std::size(floats)];
-        ZeroVector zero(ctx, origin);
-        // How many switches are given: none at all in some cases, about half in others.
-        const uint32_t density = gen() % 4;
-        gSwitches.clear();
-        for (const char *s : kSwitchNames)
-            if (gen() % 6 < density) gSwitches.push_back({s, gen() % 3 == 0 ? 0x100u : 1u});
-        gSwitchArgs.clear();
-        gSwitchCounts.clear();
-        for (const char *s : kSwitchArgNames)
-            if (gen() % 6 < density) {
-                gSwitchArgs.push_back({s, switchValues});
-                // -pivot's count bounds an unsigned loop over the values: kept within them.
-                const int32_t count = counts[gen() % std::size(counts)];
-                gSwitchCounts.push_back({s, std::strcmp(s, "pivot") == 0 && (count < 0 || count > 8) ? 2 : count});
-            }
-        gAttractorParseResult = gen() % 2 != 0;
-        for (float &f : gFloats) f = floats[gen() % std::size(floats)];
-        for (auto &v : gVectors)
-            for (float &f : v) f = floats[gen() % std::size(floats)];
-        for (float &f : gElsewhere) f = floats[gen() % std::size(floats)];
-        for (float &f : gRanged) f = floats[gen() % std::size(floats)];
-        for (float &f : gEmitVolume) f = gen() % 2 ? floats[gen() % std::size(floats)] : 1e-7f * static_cast<float>(gen() % 20);
-        gReturnElsewhere = gen() % 3 == 0;
-        gAttractorValues = static_cast<int>(gen() % 3);
-        w.before = [&] {
-            gFloatNext = 0;
-            gVectorNext = 0;
-            gRangedNext = 0;
-            gToken = 0;
-            gColliderPattern = 0;
-            FreeWatch::Reset();
-            containers.Before();
-        };
-        w.after = [&] {
-            containers.After();
-            FreeWatch::Capture();
-        };
-        char what[64];
-        std::snprintf(what, sizeof(what), "%08x case %d", C::kExecute, i);
-        Differential(
-            ctx, what, w.Regions(), [&] { return RunGuarded([&] { orig(w.cmd, w.args); }); },
-            [&] { return RunGuarded([&] { reinterpret_cast<C *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); }); },
-            [&] { w.After(); }, [&] { w.Before(); });
-    }
+    const ptest::EnumTableFill align(ctx, 0x10fd18c, 0), draw(ctx, 0x10fd180, 0x20), speeds(ctx, 0x10fd198, 0x40);
+    CommandCases<C, cParticlesState>(ctx, rva, grammar, {.seeds = seeds});
+}
+
+const std::vector<Switch> kCollider = {{"bounce", "ff?"},      {"slide", "f"},       {"absorb", "f"}, {"radius", "f"},   {"death", "f"},
+                                       {"collideEffect", "x"}, {"deathEffect", "x"}, {"debug"},       {"basis", "vvv"}, {"rect", "vfff*"}};
+const std::vector<Switch> kScrew = {{"screw", "f"},       {"screwRadius", "ff*"}, {"screwRadiusToSpeed", "e"}, {"screwRadiusVary", "u"},
+                                    {"screwRadiusMax", "f"}, {"screwAngle", "ff*"}, {"screwAngleToSpeed", "e"}, {"screwAngleVary", "u"}};
+
+std::vector<Switch> With(std::vector<Switch> all, std::initializer_list<Switch> more)
+{
+    all.insert(all.end(), more);
+    return all;
 }
 
 } // namespace
 
-DIFF_TEST(ParticleCommand_Forwarders, 0xbe2ed0)
+DIFF_TEST(ParticleCommand_Color, 0xbe2ed0)
 {
-    ChildCases<cParticleColorCommand>(ctx, 20);        // 0xbe2ed0 (shared with the meta color command)
-    ChildCases<cParticleAlphaCommand>(ctx, 20);        // 0xbe2c70 (shared with the meta alpha command)
-    ChildCases<cParticleSizeCommand>(ctx, 20);         // 0xbe43c0 (shared with the meta size command)
-    ChildCases<cParticleLifeCommand>(ctx, 20);         // 0xbe3ab0 (shared with the meta life command)
-    ChildCases<cParticleAspectCommand>(ctx, 20);       // 0xbe2c90
-    ChildCases<cParticleTerrainRepelCommand>(ctx, 20); // 0xbe4d30
+    for (const char *const name : {"color", "colour255"}) ParticleCases<cParticleColorCommand>(ctx, 0xbe2ed0, {name, "cc*", {{"vary", "c"}}});
 }
-DIFF_TEST(ParticleCommand_Emit, 0xbe30c0) { ChildCases<cParticleEmitCommand>(ctx, 150); }
+DIFF_TEST(ParticleCommand_Alpha, 0xbe2c70)
+{
+    for (const char *const name : {"alpha", "alpha255"})
+        ParticleCases<cParticleAlphaCommand>(ctx, 0xbe2c70, {name, "f*", {{"sin", "fff?f?"}, {"vary", "u"}}});
+}
+DIFF_TEST(ParticleCommand_Size, 0xbe43c0) { ParticleCases<cParticleSizeCommand>(ctx, 0xbe43c0, {"size", "f*", {{"sin", "fff?f?"}, {"vary", "u"}}}); }
+DIFF_TEST(ParticleCommand_Aspect, 0xbe2c90) { ParticleCases<cParticleAspectCommand>(ctx, 0xbe2c90, {"aspect", "f*", {{"sin", "fff?f?"}, {"vary", "u"}}}); }
+DIFF_TEST(ParticleCommand_Life, 0xbe3ab0) { ParticleCases<cParticleLifeCommand>(ctx, 0xbe3ab0, {"life", "ff?", {{"preroll", "f"}}}); }
+DIFF_TEST(ParticleCommand_TerrainRepel, 0xbe4d30)
+{
+    ParticleCases<cParticleTerrainRepelCommand>(ctx, 0xbe4d30, {"terrainRepel", "ff", {{"scout", "f"}, {"vertical", "f"}, {"killHeight", "f"}}});
+}
+DIFF_TEST(ParticleCommand_Emit, 0xbe30c0)
+{
+    ParticleCases<cParticleEmitCommand>(
+        ctx, 0xbe30c0, {"emit", "", {{"speed", "ff?"}, {"dir", "vd?"}, {"base"}, {"radial"}, {"scaleExisting"}}}, 800);
+}
 DIFF_TEST(ParticleCommand_Rates, 0xbe3fc0)
 {
-    ChildCases<cParticleRateCommand>(ctx, 20);     // 0xbe3fc0
-    ChildCases<cParticleInjectCommand>(ctx, 20);   // 0xbe3a60
-    ChildCases<cParticleMaintainCommand>(ctx, 20); // 0xbe3ad0
+    const std::vector<Switch> often = {{"loop", "fn?"},  {"single", "f?"},   {"sustain", "fn?"}, {"sizeScale"},      {"areaScale"},
+                                       {"volumeScale"}, {"speedScale", "f"}, {"delay", "ff?"},   {"trigger", "ff?"}, {"cycleKill"}};
+    ParticleCases<cParticleRateCommand>(ctx, 0xbe3fc0, {"rate", "f*", With(often, {{"sin", "fff?f?"}})}, 800);
+    ParticleCases<cParticleInjectCommand>(ctx, 0xbe3a60, {"inject", "f?", often});
+    ParticleCases<cParticleMaintainCommand>(ctx, 0xbe3ad0, {"maintain", "f?", often});
 }
-DIFF_TEST(ParticleCommand_Stretch, 0xbe4b40) { ChildCases<cParticleStretchCommand>(ctx, 30); }
-DIFF_TEST(ParticleCommand_DeathEffect, 0xbe2ef0) { ChildCases<cParticleDeathEffectCommand>(ctx, 40); }
-DIFF_TEST(ParticleCommand_Alignment, 0xbe2c40) { ChildCases<cParticleAlignmentCommand>(ctx, 60); }
-DIFF_TEST(ParticleCommand_Frames, 0xbe39c0) { ChildCases<cParticleFramesCommand>(ctx, 120); }
-DIFF_TEST(ParticleCommand_Material, 0xbe3b20) { ChildCases<cParticleMaterialCommand>(ctx, 150); }
-DIFF_TEST(ParticleCommand_Shape, 0xbe4300) { ChildCases<cParticleShapeCommand>(ctx, 150); }
-DIFF_TEST(ParticleCommand_RandomWalk, 0xbe3dd0) { ChildCases<cParticleRandomWalkCommand>(ctx, 300); }
-DIFF_TEST(ParticleCommand_Attractor, 0xbe2cc0) { ChildCases<cParticleAttractorCommand>(ctx, 100); }
-DIFF_TEST(ParticleCommand_Collide, 0xbe2da0) { ChildCases<cParticleCollideCommand>(ctx, 150); }
-DIFF_TEST(ParticleCommand_PlaneCollision, 0xbe3ca0) { ChildCases<cParticlePlaneCollisionCommand>(ctx, 100); }
-DIFF_TEST(ParticleCommand_TerrainCollide, 0xbe4b80) { ChildCases<cParticleTerrainCollideCommand>(ctx, 150); }
-DIFF_TEST(ParticleCommand_Texture, 0xbe4d70) { ChildCases<cParticleTextureCommand>(ctx, 300); }
-DIFF_TEST(ParticleCommand_Rotate, 0xbe4000) { ChildCases<cParticleRotateCommand>(ctx, 300); }
-DIFF_TEST(ParticleCommand_Source, 0xbe43e0) { ChildCases<cParticleSourceCommand>(ctx, 500); }
-DIFF_TEST(ParticleCommand_Force, 0xbe31a0) { ChildCases<cParticleForceCommand>(ctx, 500); }
-DIFF_TEST(ParticleCommand_Warp, 0xbe5050) { ChildCases<cParticleWarpCommand>(ctx, 400); }
+DIFF_TEST(ParticleCommand_Stretch, 0xbe4b40) { ParticleCases<cParticleStretchCommand>(ctx, 0xbe4b40, {"stretch", "f"}, 40); }
+DIFF_TEST(ParticleCommand_DeathEffect, 0xbe2ef0) { ParticleCases<cParticleDeathEffectCommand>(ctx, 0xbe2ef0, {"deathEffect", "x"}, 40); }
+DIFF_TEST(ParticleCommand_Alignment, 0xbe2c40) { ParticleCases<cParticleAlignmentCommand>(ctx, 0xbe2c40, {"align", "e"}, 100); }
+DIFF_TEST(ParticleCommand_Frames, 0xbe39c0)
+{
+    ParticleCases<cParticleFramesCommand>(ctx, 0xbe39c0, {"frames", "", {{"speed", "f"}, {"count", "n"}, {"start", "n"}}});
+}
+DIFF_TEST(ParticleCommand_Material, 0xbe3b20)
+{
+    for (const char *const name : {"material", "billboardMaterial"})
+        ParticleCases<cParticleMaterialCommand>(ctx, 0xbe3b20, {name, "x", {{"light"}}}, 200);
+}
+DIFF_TEST(ParticleCommand_Shape, 0xbe4300) { ParticleCases<cParticleShapeCommand>(ctx, 0xbe4300, {"shape", "x", {{"light"}}}, 200); }
+DIFF_TEST(ParticleCommand_Texture, 0xbe4d70)
+{
+    ParticleCases<cParticleTextureCommand>(
+        ctx, 0xbe4d70,
+        {"texture", "x?", {{"tile", "nn?"}, {"draw", "e"}, {"layer", "n"}, {"directLayer", "n"}, {"light"}, {"acceptOverride"}, {"acceptComposite"}}},
+        1200);
+}
+DIFF_TEST(ParticleCommand_RandomWalk, 0xbe3dd0)
+{
+    ParticleCases<cParticleRandomWalkCommand>(ctx, 0xbe3dd0, {"randomWalk", "", {{"delay", "ff?"}, {"strength", "ff?"}, {"turn", "uu?"}}});
+}
+DIFF_TEST(ParticleCommand_Attractor, 0xbe2cc0)
+{
+    ParticleCases<cParticleAttractorCommand>(
+        ctx, 0xbe2cc0,
+        {"attractor", "fff*", {{"local", "v"}, {"point", "v"}, {"line", "vv"}, {"plane", "vvv"}, {"sphere", "vf"}, {"death", "f?"}}}, 800);
+}
+DIFF_TEST(ParticleCommand_Collide, 0xbe2da0)
+{
+    ParticleCases<cParticleCollideCommand>(ctx, 0xbe2da0, {"collide", "x", With(kCollider, {{"reset"}})}, 800);
+}
+DIFF_TEST(ParticleCommand_PlaneCollision, 0xbe3ca0)
+{
+    ParticleCases<cParticlePlaneCollisionCommand>(ctx, 0xbe3ca0, {"collider-plane", "vvv", kCollider});
+}
+DIFF_TEST(ParticleCommand_TerrainCollide, 0xbe4b80)
+{
+    ParticleCases<cParticleTerrainCollideCommand>(ctx, 0xbe4b80,
+                                                  {"terrainCollide",
+                                                   "",
+                                                   {{"bounce", "f"},
+                                                    {"pinToTerrain"},
+                                                    {"sticky"},
+                                                    {"killOutsideTerrain"},
+                                                    {"death", "u"},
+                                                    {"deathByWater", "u"},
+                                                    {"limitHeight", "f"}}},
+                                                  600);
+}
+DIFF_TEST(ParticleCommand_Rotate, 0xbe4000)
+{
+    ParticleCases<cParticleRotateCommand>(ctx, 0xbe4000,
+                                          {"rotate",
+                                           "f*",
+                                           {{"sin", "fff?f?"},
+                                            {"vary", "u"},
+                                            {"multVaryRange", "ff"},
+                                            {"offset", "f"},
+                                            {"axis", "v"},
+                                            {"pivot", "vv*"},
+                                            {"pivotVary", "v"}}},
+                                          1200);
+}
+// A block's second turn, or its third, which is refused once `-axis` is read. A third turn's curve is written before that, over
+// the pivots (0xbe4024): there are none here, and the curve is taken out again.
+struct LastTurn : cParticlesState {
+    bool isThird = false;
+    std::optional<cTSEffectCurve> curve;
+
+    void TakeCurve()
+    {
+        cTSEffectCurve &written = reinterpret_cast<cTSEffectCurve &>(mDescription.mPivots);
+        curve.emplace(std::move(written));
+        written.~cTSEffectCurve();
+        new (&mDescription.mPivots) std::vector<fxdesc::Color>;
+        mDescription.mPivotVary = {0.0f, 0.0f, 0.0f};
+    }
+};
+void Prepare(LastTurn &state, std::mt19937 &gen)
+{
+    state.mDescription.mFlags |= ParticleFlags::kShape;
+    state.isThird = gen() % 2 != 0;
+    state.mDescription.mRotateCount = state.isThird ? 2 : 1;
+    std::vector<fxdesc::Color>().swap(state.mDescription.mPivots);
+}
+void List(Dump &dump, LastTurn &state)
+{
+    if (state.isThird) {
+        state.TakeCurve();
+        dump("the third curve", *state.curve);
+    }
+    pscript::List(dump, state.mDescription);
+}
+DIFF_TEST(ParticleCommand_RotateLimit, 0xbe4000)
+{
+    CommandCases<cParticleRotateCommand, LastTurn>(ctx, 0xbe4000, {"rotate", "", {{"axis", "v"}}}, {.seeds = 40});
+}
+DIFF_TEST(ParticleCommand_Source, 0xbe43e0)
+{
+    ParticleCases<cParticleSourceCommand>(
+        ctx, 0xbe43e0,
+        {"source", "", {{"point"},          {"square", "f"},   {"quad", "w"},     {"cube", "f"},         {"box", "v"},
+                        {"circle", "f"},    {"sphere", "f"},   {"ellipse", "v"},  {"ellipsoid", "v"},    {"ring", "fu"},
+                        {"torus", "vu"},    {"offset", "v"},   {"constrain", "x"}, {"constrainOffset", "v"}, {"scaleParticles"},
+                        {"belowHeight", "f"}, {"aboveHeight", "f"}, {"heightRange", "ff"}, {"resetIncoming"}}},
+        2500);
+}
+DIFF_TEST(ParticleCommand_Force, 0xbe31a0)
+{
+    ParticleCases<cParticleForceCommand>(ctx, 0xbe31a0,
+                                         {"force", "",
+                                          With(kScrew, {{"reset"},
+                                                        {"gravity", "f"},
+                                                        {"wind", "vf?"},
+                                                        {"globalWind", "f"},
+                                                        {"bomb", "fv?"},
+                                                        {"drag", "f"},
+                                                        {"attractor", "vfff*"},
+                                                        {"presetAttractor", "fff*"},
+                                                        {"terrainRepel", "fff?f?f?"}})},
+                                         2500);
+}
+DIFF_TEST(ParticleCommand_Warp, 0xbe5050)
+{
+    ParticleCases<cParticleWarpCommand>(ctx, 0xbe5050,
+                                        {"warp", "",
+                                         With(kScrew, {{"wiggle", "fffu"},
+                                                       {"wiggleDir", "fvv?"},
+                                                       {"screenBloom", "ff"},
+                                                       {"bloomAlpha", "ff"},
+                                                       {"bloomSize", "ff"}})},
+                                        2500);
+}

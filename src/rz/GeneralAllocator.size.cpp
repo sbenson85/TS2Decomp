@@ -1,15 +1,35 @@
 #include "rz/GeneralAllocator.h"
 
 #include "game/game.h"
+#include "game/import_slots.h"
 
 #include <windows.h>
 
 #include <cstring>
+#include <new>
 
 namespace GeneralAllocatorOs {
-VirtualAllocFn virtualAlloc = reinterpret_cast<VirtualAllocFn>(&::VirtualAlloc);
-VirtualFreeFn virtualFree = reinterpret_cast<VirtualFreeFn>(&::VirtualFree);
-VirtualQueryFn virtualQuery = reinterpret_cast<VirtualQueryFn>(&::VirtualQuery);
+namespace {
+// The defaults go through our own functions: the address of a dllimport function is read from the import table at
+// run time, so a pointer set to it straight would be filled by a dynamic initialiser, too late for the start-up
+// allocations other static constructors make. These addresses are link-time constants.
+LPVOID WINAPI OsVirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
+{
+    return ::VirtualAlloc(address, size, type, protect);
+}
+BOOL WINAPI OsVirtualFree(LPVOID address, SIZE_T size, DWORD type)
+{
+    return ::VirtualFree(address, size, type);
+}
+SIZE_T WINAPI OsVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
+{
+    return ::VirtualQuery(address, info, length);
+}
+} // namespace
+
+VirtualAllocFn virtualAlloc = &OsVirtualAlloc;
+VirtualFreeFn virtualFree = &OsVirtualFree;
+VirtualQueryFn virtualQuery = &OsVirtualQuery;
 } // namespace GeneralAllocatorOs
 
 namespace {
@@ -21,21 +41,45 @@ constexpr uint32_t kSizeMask = ~7u;
 constexpr uint32_t kMinSize = 0x10;
 constexpr uint32_t kSmallLimit = 0x200; // sizes below are small bins
 
+// A chunk's boundary tag and free-list links. An in-use chunk's user memory starts at fd; a fencepost keeps small
+// marker words there instead of links.
+// Allocator-internal overlay (docs/style.md rule 6): the cores are untyped OS pages (VirtualAlloc) that this allocator
+// alone carves into chunks, so a Chunk view over a byte address is how the boundary tags are read and written (as in
+// any dlmalloc-style heap). Every field is read through the same member type it was written with; the fencepost words
+// are only ever written (a fencepost is recognised by its head's size, never by reading these back as links).
+struct Chunk {
+    uint32_t prevSize;
+    uint32_t head; // size | flag bits
+    union {
+        uint8_t *fd;
+        uint32_t fencepostFirst;
+    };
+    union {
+        uint8_t *bk;
+        uint32_t fencepostSecond;
+    };
+};
+static_assert(sizeof(Chunk) == 0x10 && offsetof(Chunk, fd) == 8 && offsetof(Chunk, bk) == 0xc, "chunk layout");
+
+Chunk &AsChunk(uint8_t *p)
+{
+    return *reinterpret_cast<Chunk *>(p);
+}
 uint32_t &PrevSize(uint8_t *p)
 {
-    return *reinterpret_cast<uint32_t *>(p);
+    return AsChunk(p).prevSize;
 }
 uint32_t &Head(uint8_t *p)
 {
-    return *reinterpret_cast<uint32_t *>(p + 4);
+    return AsChunk(p).head;
 }
 uint8_t *&Fd(uint8_t *p)
 {
-    return *reinterpret_cast<uint8_t **>(p + 8);
+    return AsChunk(p).fd;
 }
 uint8_t *&Bk(uint8_t *p)
 {
-    return *reinterpret_cast<uint8_t **>(p + 0xc);
+    return AsChunk(p).bk;
 }
 uint32_t SizeOf(uint8_t *p)
 {
@@ -51,6 +95,13 @@ void Unlink(uint8_t *p)
     Fd(bk) = fd;
 }
 
+// The first chunk of a core block: the first 8-aligned address past the core header.
+uint8_t *FirstChunkAddress(const void *core)
+{
+    uintptr_t afterHeader = reinterpret_cast<uintptr_t>(core) + sizeof(GeneralAllocatorCore);
+    return reinterpret_cast<uint8_t *>((afterHeader + 7) & kSizeMask);
+}
+
 uint32_t RequestToSize(uint32_t bytes)
 {
     uint32_t r = bytes + 0xb;
@@ -62,26 +113,23 @@ uint32_t RoundUp(uint32_t value, uint32_t page)
     return (value - 1 + page) & ~(page - 1);
 }
 
-using CoreFreeFn = bool(__cdecl *)(GeneralAllocator *, void *, uint32_t, void *);
-using OutOfMemoryFn = bool(__cdecl *)(GeneralAllocator *, uint32_t, uint32_t, void *);
-
 } // namespace
 
 // Small helpers ------------------------------------------------------------------------------------
 
 uint8_t *GeneralAllocator_BinAt(GeneralAllocator *a, uint32_t index)
 {
-    return reinterpret_cast<uint8_t *>(a) + 0x28 + 8 * index;
+    return a->mBins - 8 + 8 * index; // bin_at(i): the pseudo-chunk whose fd and bk are bin i's links
 }
 
 namespace {
 uint8_t *Unsorted(GeneralAllocator *a)
 {
-    return reinterpret_cast<uint8_t *>(a) + 0x30;
+    return a->mBins;
 }
 uint8_t **FastBin(GeneralAllocator *a, uint32_t index)
 {
-    return reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(a) + 4 * index);
+    return a->mFastBins + (index - 2); // index = chunk size >> 3, so the smallest fast chunk (0x10) is slot 0
 }
 // Appends p at the back (bk side) of the unsorted bin.
 void InsertUnsorted(GeneralAllocator *a, uint8_t *p)
@@ -114,8 +162,8 @@ void GeneralAllocator::SetFenceposts(uint8_t *chunk, uint32_t prevInUse)
     uint32_t size = reduced & kSizeMask;
     PrevSize(chunk + size) = size;
     Head(chunk + size) = prevInUse | 8;
-    *reinterpret_cast<uint32_t *>(chunk + size + 8) = 8;
-    *reinterpret_cast<uint32_t *>(chunk + size + 0xc) = 9;
+    AsChunk(chunk + size).fencepostFirst = 8;
+    AsChunk(chunk + size).fencepostSecond = 9;
 }
 
 void GeneralAllocator::SetFencepostsAt(uint8_t *chunk, uint32_t size)
@@ -123,8 +171,8 @@ void GeneralAllocator::SetFencepostsAt(uint8_t *chunk, uint32_t size)
     uint8_t *f = chunk + size;
     PrevSize(f) = size;
     Head(f) = 8;
-    *reinterpret_cast<uint32_t *>(f + 8) = 8;
-    *reinterpret_cast<uint32_t *>(f + 0xc) = 9;
+    AsChunk(f).fencepostFirst = 8;
+    AsChunk(f).fencepostSecond = 9;
 }
 
 uint8_t *GeneralAllocator::InitCoreChunk(uint8_t *chunk, uint32_t size, uint32_t flags)
@@ -155,13 +203,13 @@ uint32_t GeneralAllocator::PageSize()
 GeneralAllocatorLock *GeneralAllocator::CreateLock(GeneralAllocatorLock *lock)
 {
     lock->count = 0;
-    InitializeCriticalSection(reinterpret_cast<CRITICAL_SECTION *>(lock->criticalSection));
+    InitializeCriticalSection(&lock->criticalSection);
     return lock;
 }
 
 void GeneralAllocator::DestroyLock(GeneralAllocatorLock *lock)
 {
-    DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION *>(lock->criticalSection));
+    DeleteCriticalSection(&lock->criticalSection);
 }
 
 int32_t GeneralAllocator::LockCount(GeneralAllocatorLock *lock)
@@ -171,20 +219,20 @@ int32_t GeneralAllocator::LockCount(GeneralAllocatorLock *lock)
 
 int32_t GeneralAllocator::Lock(GeneralAllocatorLock *lock)
 {
-    EnterCriticalSection(reinterpret_cast<CRITICAL_SECTION *>(lock->criticalSection));
+    EnterCriticalSection(&lock->criticalSection);
     return ++lock->count;
 }
 
 int32_t GeneralAllocator::Unlock(GeneralAllocatorLock *lock)
 {
     int32_t count = --lock->count;
-    LeaveCriticalSection(reinterpret_cast<CRITICAL_SECTION *>(lock->criticalSection));
+    LeaveCriticalSection(&lock->criticalSection);
     return count;
 }
 
 void GeneralAllocator::DebugString(const char *text)
 {
-    OutputDebugStringA(text);
+    ImportSlot<decltype(&OutputDebugStringA), &ts2_rva_d9a110>()(text);
 }
 
 void GeneralAllocator::DefaultAssert(const char *text, void *)
@@ -251,8 +299,11 @@ void GeneralAllocator::SetTop(uint8_t *chunk, uint32_t keepOldTop)
 
 GeneralAllocatorCore *GeneralAllocator::FindCore(const void *p)
 {
+    // p may lie in no core at all, so the test compares addresses (pointer ordering is only defined within one object).
+    const uintptr_t address = reinterpret_cast<uintptr_t>(p);
     for (GeneralAllocatorCore *c = mCores.next; c != &mCores; c = c->next) {
-        if (p >= c && p < reinterpret_cast<uint8_t *>(c) + c->committed) return c;
+        const uintptr_t start = reinterpret_cast<uintptr_t>(c);
+        if (address >= start && address < start + c->committed) return c;
     }
     return nullptr;
 }
@@ -269,7 +320,7 @@ bool GeneralAllocator::FreeCore(GeneralAllocatorCore *core)
 {
     if (!core->canFree) return false;
     if (core->freeFunction) {
-        reinterpret_cast<CoreFreeFn>(core->freeFunction)(this, core, core->reserved, core->freeContext);
+        core->freeFunction(this, core, core->reserved, core->freeContext);
     } else {
         // ORIGINAL-BUG: MEM_RELEASE with a non-zero size fails, so the core is leaked.
         GeneralAllocatorOs::virtualFree(core, core->reserved, MEM_RELEASE);
@@ -279,7 +330,7 @@ bool GeneralAllocator::FreeCore(GeneralAllocatorCore *core)
 
 // Cores --------------------------------------------------------------------------------------------
 
-bool GeneralAllocator::AddCore(void *coreMemory, uint32_t size, uint32_t canFree, uint32_t canTrim, void *freeFunction, void *freeContext)
+bool GeneralAllocator::AddCore(void *coreMemory, uint32_t size, uint32_t canFree, uint32_t canTrim, GeneralAllocatorCoreFree freeFunction, void *freeContext)
 {
     GeneralAllocatorLock *lock = mLock;
     if (lock) Lock(lock);
@@ -291,7 +342,7 @@ bool GeneralAllocator::AddCore(void *coreMemory, uint32_t size, uint32_t canFree
         } else {
             if (size % mPageSize) size &= 0u - mPageSize;
             core->reserved = size;
-            core->firstChunk = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(core) + 0x27) & kSizeMask);
+            core->firstChunk = FirstChunkAddress(core);
             core->canFree = static_cast<uint8_t>(canFree);
             core->canTrim = static_cast<uint8_t>(canTrim);
             core->freeContext = freeContext;
@@ -354,7 +405,7 @@ uint8_t *GeneralAllocator::CreateCore(uint32_t size)
     }
     auto *header = reinterpret_cast<GeneralAllocatorCore *>(core);
     header->committed = commit;
-    header->firstChunk = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(core) + 0x27) & kSizeMask);
+    header->firstChunk = FirstChunkAddress(core);
     header->reserved = commit;
     header->allocatedWhole = static_cast<uint8_t>(mode >> 1);
     bool notFirst = mCores.prev != &mCores;
@@ -409,7 +460,7 @@ uint8_t *GeneralAllocator::ExtendCore(uint32_t nb)
                 }
                 SetFencepostsAt(chunk, size);
             } else {
-                uint8_t *first = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(core) + 0x27) & kSizeMask);
+                uint8_t *first = FirstChunkAddress(core);
                 core->firstChunk = first;
                 chunk = InitCoreChunk(first, static_cast<uint32_t>(reinterpret_cast<uint8_t *>(core) - first) + grow, 1);
                 size = grow;
@@ -444,9 +495,9 @@ haveChunk:
 
 // Init / shutdown / options -------------------------------------------------------------------------
 
-GeneralAllocator *GeneralAllocator::Construct(void *core, uint32_t size, uint32_t canFree, uint32_t canTrim, void *freeFunction, void *freeContext)
+GeneralAllocator::GeneralAllocator(void *core, uint32_t size, uint32_t canFree, uint32_t canTrim, GeneralAllocatorCoreFree freeFunction,
+                                   void *freeContext)
 {
-    auto *bytes = reinterpret_cast<uint8_t *>(this);
     mInitialized = 0;
     mMaxFast = 0;
     std::memset(mFastBins, 0, sizeof(mFastBins));
@@ -455,22 +506,24 @@ GeneralAllocator *GeneralAllocator::Construct(void *core, uint32_t size, uint32_
     mTop = nullptr;
     mLastRemainder = nullptr;
     std::memset(&mCores, 0, sizeof(mCores));
-    mUnknown468 = 0;
-    *reinterpret_cast<uint16_t *>(bytes + 0x46c) = 0x100; // mUnknown46c = 0, mCanGrow = 1
-    *reinterpret_cast<uint32_t *>(bytes + 0x470) = 0;
-    *reinterpret_cast<uint16_t *>(bytes + 0x474) = 0xa09;
-    mUnknown478 = 0;
-    *reinterpret_cast<uint32_t *>(bytes + 0x47c) = 0;
-    *reinterpret_cast<uint32_t *>(bytes + 0x480) = 0;
-    bytes[0x484] = 0;
+    mCheckingEnabled = 0;
+    mCheckingLocked = 0;
+    mCanGrow = 1;
+    mTraceFlags = 0;
+    mTraceFill[0] = 9;
+    mTraceFill[1] = 0xa;
+    mReallocFreeState = 0;
+    mTraceCounters[0] = 0;
+    mTraceCounters[1] = 0;
+    mTraceCountersTail = 0;
     mLargeBlockCount = 0;
     mLargeBlockBytes = 0;
     mMaxLargeBlocks = 0;
     mLargeBlockThreshold = 0;
     mTopDown = 0;
     std::memset(mLargeBlocks, 0, sizeof(mLargeBlocks));
-    *reinterpret_cast<uint32_t *>(bytes + 0x4ac) = 0;
-    *reinterpret_cast<uint32_t *>(bytes + 0x4b0) = 0;
+    mLargeBlockSpare[0] = 0;
+    mLargeBlockSpare[1] = 0;
     mOutOfMemory = nullptr;
     mOutOfMemoryContext = nullptr;
     mOutOfMemoryRetries = 0x100;
@@ -480,22 +533,28 @@ GeneralAllocator *GeneralAllocator::Construct(void *core, uint32_t size, uint32_
     mPageSize = 0x1000;
     mCoreMinimum = 0x1000000;
     mCoreIncrement = 0x400000;
-    mUnknown4e8 = 0;
+    mOptionFlag = 0;
     mLock = nullptr;
     std::memset(&mLockStorage, 0, sizeof(mLockStorage));
-    mUnknown50c = 0;
+    mReserved = 0;
     mMagic = 0xabcddedd;
     mFillByte = 0xfe;
     // Default assert and trace callbacks (game functions) with this allocator as their context.
-    *reinterpret_cast<void **>(bytes + 0x4c0) = const_cast<OwnedCode *>(&ts2_rva_1c6970);
-    *reinterpret_cast<void **>(bytes + 0x4c4) = this;
-    *reinterpret_cast<void **>(bytes + 0x4c8) = const_cast<OwnedCode *>(&ts2_rva_1c7cac);
-    *reinterpret_cast<void **>(bytes + 0x4cc) = this;
+    mAssertCallback = DefaultAssertCallback();
+    mAssertContext = this;
+    mTraceCallback = DefaultTraceCallback();
+    mTraceContext = this;
     Init(core, size, canFree, canTrim, freeFunction, freeContext);
-    return this;
 }
 
-bool GeneralAllocator::Init(void *core, uint32_t size, uint32_t canFree, uint32_t canTrim, void *freeFunction, void *freeContext)
+// 0x1c655d
+GeneralAllocator *GeneralAllocator::Construct(void *core, uint32_t size, uint32_t canFree, uint32_t canTrim,
+                                              GeneralAllocatorCoreFree freeFunction, void *freeContext)
+{
+    return ::new (this) GeneralAllocator(core, size, canFree, canTrim, freeFunction, freeContext);
+}
+
+bool GeneralAllocator::Init(void *core, uint32_t size, uint32_t canFree, uint32_t canTrim, GeneralAllocatorCoreFree freeFunction, void *freeContext)
 {
     if (!mInitialized) {
         mInitialized = 1;
@@ -514,8 +573,8 @@ bool GeneralAllocator::Init(void *core, uint32_t size, uint32_t canFree, uint32_
         mLastRemainder = nullptr;
         mTop = Unsorted(this);
         std::memset(&mCores, 0, 0x18);
-        mUnknown468 = 0;
-        mUnknown46c = 0;
+        mCheckingEnabled = 0;
+        mCheckingLocked = 0;
         mCores.next = &mCores;
         mCores.prev = &mCores;
         SetMaxFast(0x40);
@@ -555,9 +614,9 @@ void GeneralAllocator::SetOption(uint32_t option, int32_t value)
         break;
     case 1:
         if (value) {
-            if (!mUnknown46c && !mUnknown468) mUnknown468 = 1;
+            if (!mCheckingLocked && !mCheckingEnabled) mCheckingEnabled = 1;
         } else {
-            mUnknown468 = 0;
+            mCheckingEnabled = 0;
         }
         break;
     case 2: mCanGrow = value != 0; break;
@@ -594,7 +653,7 @@ void GeneralAllocator::SetOption(uint32_t option, int32_t value)
     case 8: mLargeBlockThreshold = static_cast<uint32_t>(value); break;
     case 9: mMaxLargeBlocks = value; break;
     case 10: mTopDown = value != 0; break;
-    case 11: mUnknown4e8 = value != 0; break;
+    case 11: mOptionFlag = value != 0; break;
     case 12: mOutOfMemoryRetries = static_cast<uint32_t>(value); break;
     default: break;
     }
@@ -614,8 +673,8 @@ bool GeneralAllocator::Shutdown()
             FreeCore(core);
         }
         mTop = Unsorted(this);
-        mUnknown468 = 0;
-        mUnknown46c = 0;
+        mCheckingEnabled = 0;
+        mCheckingLocked = 0;
     }
     if (mLock) {
         GeneralAllocatorLock *lock = mLock;
@@ -1018,7 +1077,7 @@ retry:
     {
         int32_t held = LockCount(mLock);
         for (int32_t i = held; i > 0; --i) Unlock(mLock);
-        bool again = reinterpret_cast<OutOfMemoryFn>(mOutOfMemory)(this, bytes, bytes + 0x40, mOutOfMemoryContext);
+        bool again = mOutOfMemory(this, bytes, bytes + 0x40, mOutOfMemoryContext);
         for (int32_t i = held; i > 0; --i) Lock(mLock);
         if (!again) return result;
     }
@@ -1041,7 +1100,8 @@ void *GeneralAllocator::ReallocInternal(void *mem, uint32_t bytes, uint32_t flag
     if (!mem) return MallocInternal(bytes, flags);
     uint8_t *m = static_cast<uint8_t *>(mem);
     uint32_t nb = RequestToSize(bytes);
-    uint32_t head = *reinterpret_cast<uint32_t *>(m - 4);
+    uint8_t *chunk = m - 8;
+    uint32_t head = Head(chunk);
     uint32_t oldSize = head & kSizeMask;
     uint32_t newSize;
 
@@ -1058,12 +1118,12 @@ void *GeneralAllocator::ReallocInternal(void *mem, uint32_t bytes, uint32_t flag
     if (nb <= oldSize) {
         newSize = oldSize;
     } else {
-        uint8_t *next = m - 8 + oldSize;
+        uint8_t *next = chunk + oldSize;
         if (next == mTop) {
             uint32_t total = SizeOf(next) + oldSize;
             if (total >= nb + kMinSize) {
-                *reinterpret_cast<uint32_t *>(m - 4) = (head & 7) | nb;
-                mTop = m - 8 + nb;
+                Head(chunk) = (head & 7) | nb;
+                mTop = chunk + nb;
                 SetFreeChunk(mTop, total - nb);
                 return mem;
             }
@@ -1079,18 +1139,14 @@ void *GeneralAllocator::ReallocInternal(void *mem, uint32_t bytes, uint32_t flag
         void *freshMem = MallocInternal(nb - 7, flags);
         if (!freshMem) return nullptr;
         uint8_t *fresh = static_cast<uint8_t *>(freshMem) - 8;
-        if (fresh == m - 8 + oldSize) {
+        if (fresh == chunk + oldSize) {
             newSize = SizeOf(fresh) + oldSize;
             goto split;
         }
         uint32_t copy = oldSize - 4;
         if (copy <= 0x20) {
             uint32_t words = copy >> 2;
-            if (words - 1 <= 7) {
-                auto *d = static_cast<uint32_t *>(freshMem);
-                auto *s = reinterpret_cast<const uint32_t *>(m);
-                for (uint32_t i = 0; i < words; ++i) d[i] = s[i];
-            }
+            if (words - 1 <= 7) std::memcpy(freshMem, m, words * 4); // whole words only, 1 to 8 of them
         } else {
             std::memcpy(freshMem, mem, copy);
         }
@@ -1100,22 +1156,23 @@ void *GeneralAllocator::ReallocInternal(void *mem, uint32_t bytes, uint32_t flag
 
 split:
     {
-        uint32_t flagsBits = *reinterpret_cast<uint32_t *>(m - 4) & 7;
+        uint32_t flagsBits = Head(chunk) & 7;
         uint32_t rest = newSize - nb;
         if (rest < kMinSize) {
-            *reinterpret_cast<uint32_t *>(m - 4) = flagsBits | newSize;
-            *reinterpret_cast<uint32_t *>(m - 4 + newSize) |= kPrevInUse;
+            Head(chunk) = flagsBits | newSize;
+            Head(chunk + newSize) |= kPrevInUse;
             return mem;
         }
-        *reinterpret_cast<uint32_t *>(m - 4) = flagsBits | nb;
+        Head(chunk) = flagsBits | nb;
+        uint8_t *restChunk = chunk + nb;
         uint8_t *restMem = m + nb;
-        *reinterpret_cast<uint32_t *>(restMem - 4) = rest | kPrevInUse;
-        *reinterpret_cast<uint32_t *>(restMem + rest - 4) |= kPrevInUse;
-        *reinterpret_cast<uint32_t *>(restMem + rest - 8) = rest;
-        uint32_t saved = mUnknown478;
-        mUnknown478 = 0;
+        Head(restChunk) = rest | kPrevInUse;
+        Head(restChunk + rest) |= kPrevInUse;
+        PrevSize(restChunk + rest) = rest;
+        uint32_t saved = mReallocFreeState;
+        mReallocFreeState = 0;
         FreeInternal(restMem);
-        mUnknown478 = saved;
+        mReallocFreeState = saved;
         return mem;
     }
 }

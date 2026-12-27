@@ -4,16 +4,19 @@
 // Every collaborator is an svcfx fake (tests/ts_services_fixture.h): the context and its group face (slot 5 the group,
 // slot 3 maps a key, logging both), the director framework that creates the write context, the write context (slot 3
 // begin, slot 29 the stream, 33/34 objects, 36/37 dependent resource entries), the entries (slot 7 the resource,
-// slot 10 after the write), the resources (slot 3 fills a key), the objects (slot 4 hands out a counted info and a
-// block whose +4 is the class id; slot 5 writes, logging the writer's ring at that moment) and the stream (slot 9 logs
+// slot 10 after the write), the resources (slot 3 fills a key), the objects (slot 4 fills the type info: a counted
+// name, the class id and a version, and returns the hidden pointer; slot 5 writes, logging the writer's ring at that moment) and the stream (slot 9 logs
 // each word as data, slot 3 flushes). The writer's ring is a real std::deque (the game's layout) on both sides,
 // optionally holding older elements; after the call the ring's words, the group field, the log, every fake's reference
 // count and the call's heap balance are compared.
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistBinaryWriter.h"
+#include "gz/cIGZOStream.h"
+#include "gz/cIGZPersistResource.h"
 
 #include <cstring>
 #include <memory>
@@ -47,7 +50,6 @@ enum : unsigned {
 };
 
 constexpr uint32_t kWriterTag = 0x7e000000;
-constexpr uint32_t kBlockTag = 0x7b000000;
 constexpr uint32_t kGroupContextIid = 0xad095a01;
 constexpr uint32_t evKey = 0x71;
 constexpr uint32_t evState = 0x70;
@@ -68,7 +70,6 @@ struct World {
     uint32_t oldGroup = 0;
 };
 World gWorld;
-alignas(16) uint32_t gBlocks[4][2];
 
 uint32_t ContextQuery(Obj *, uint32_t *args)
 {
@@ -106,20 +107,22 @@ uint32_t ContextObject(Obj *, uint32_t *args) { return svcfx::P(&F(kObject + arg
 uint32_t ResourceKey(Obj *self, uint32_t *args)
 {
     std::memcpy(reinterpret_cast<void *>(uintptr_t(args[0])), gWorld.keys[(self->id - 200 - kResource) % 3], 16);
-    return 0;
+    return args[0];
 }
 
 uint32_t ObjectInfo(Obj *self, uint32_t *args)
 {
     const unsigned k = (self->id - 200 - kObject) % 4;
-    auto *out = reinterpret_cast<void **>(uintptr_t(args[0]));
+    auto *out = reinterpret_cast<uint32_t *>(uintptr_t(args[0]));
     if (gWorld.infoMask >> k & 1) {
-        *out = nullptr;
+        out[0] = 0;
     } else {
-        *out = &F(kInfo + k % 2);
+        out[0] = svcfx::P(&F(kInfo + k % 2));
         ++F(kInfo + k % 2).refs;
     }
-    return svcfx::P(gBlocks[k]);
+    out[1] = gWorld.classIds[k];
+    out[2] = 0xb10c0000u + k;
+    return args[0];
 }
 
 // An object's Write: logs the writer's ring while WriteRoot runs.
@@ -127,8 +130,8 @@ uint32_t ObjectWrite(Obj *, uint32_t *args)
 {
     auto *w = reinterpret_cast<Writer *>(uintptr_t(args[0]));
     Ev(evState);
-    Ev(uint32_t(w->Ring().size()));
-    if (!w->Ring().empty()) Ev(Norm(svcfx::P(w->Ring().back().Get())));
+    Ev(uint32_t(w->mElements.size()));
+    if (!w->mElements.empty()) Ev(Norm(svcfx::P(w->mElements.back().Get())));
     Ev(w->mGroup);
     return 1;
 }
@@ -163,17 +166,23 @@ void BuildFakes()
     F(kStream).Set(3, 0);
     F(kOld).Set(29, 0, svcfx::P(&F(kOldStream)));
     svcfx::AddRange(gWriterStorage, sizeof(gWriterStorage), kWriterTag);
-    svcfx::AddRange(gBlocks, sizeof(gBlocks), kBlockTag);
+}
+
+// Both sides' writer carries the game's table; ours are called qualified.
+void UseGameTable(Writer *w)
+{
+    const void *table = GameAddress<void>(Writer::kVTable);
+    std::memcpy(static_cast<void *>(w), &table, sizeof(table));
 }
 
 Writer *BuildWriter(unsigned old, uint32_t group)
 {
     std::memset(gWriterStorage, 0, sizeof(gWriterStorage));
     auto *w = reinterpret_cast<Writer *>(gWriterStorage);
-    w->mVTable = GameAddress<void>(Writer::kVTable);
-    *reinterpret_cast<uint32_t *>(w->mUnknown4) = 1; // reference count
-    new (&w->Ring()) Writer::ElementRing();
-    for (unsigned i = 0; i < old; ++i) w->Ring().emplace_back(&F(kOld));
+    ::new (static_cast<void *>(w)) Writer;
+    UseGameTable(w);
+    w->mRefCount = 1;
+    for (unsigned i = 0; i < old; ++i) w->mElements.emplace_back(&F(kOld));
     w->mGroup = group;
     return w;
 }
@@ -194,10 +203,6 @@ void RandomWorld(std::mt19937 &rng)
     w.oldElements = unsigned(rng() % 3);
     w.oldGroup = uint32_t(rng());
     gWorld = w;
-    for (unsigned k = 0; k < 4; ++k) {
-        gBlocks[k][0] = 0xb10c0000u + k;
-        gBlocks[k][1] = w.classIds[k];
-    }
 }
 
 Blob RunWriteRoot(difftest::Context &ctx, bool original)
@@ -209,7 +214,8 @@ Blob RunWriteRoot(difftest::Context &ctx, bool original)
     if (original)
         ctx.Original<void(__thiscall *)(void *, void *, void *, void *)>(0x9c0d50)(w, &F(kRoot), &F(kStream), context);
     else
-        w->WriteRoot(&F(kRoot), &F(kStream), context);
+        w->Writer::WriteRoot(reinterpret_cast<cIGZPersistResource2 *>(&F(kRoot)),
+                             reinterpret_cast<cIGZOStream *>(&F(kStream)), static_cast<cIGZUnknown *>(context));
     heap.Stop();
     Blob b = svcfx::gEv;
     b.push_back(0xa110c);
@@ -218,9 +224,9 @@ Blob RunWriteRoot(difftest::Context &ctx, bool original)
     const auto *words = reinterpret_cast<const uint32_t *>(w);
     b.push_back(words[1]);                         // reference count
     for (int i = 4; i < 8; ++i) b.push_back(words[i]); // map size, offset, count, group
-    for (const Ref &r : w->Ring()) b.push_back(Norm(svcfx::P(r.Get())));
+    for (const Ref &r : w->mElements) b.push_back(Norm(svcfx::P(r.Get())));
     svcfx::CaptureFakes(b);
-    std::destroy_at(&w->Ring());
+    std::destroy_at(&w->mElements);
     return b;
 }
 
@@ -255,17 +261,18 @@ DIFF_TEST(cGZPersistBinaryWriter_DeletingDestructor, 0x9bfc50)
             // A writer on the heap (flags & 1 frees it), with a ring whose offset has moved (pops from the front).
             auto *w = static_cast<Writer *>(::operator new(sizeof(Writer)));
             std::memset(static_cast<void *>(w), 0, sizeof(Writer));
-            w->mVTable = GameAddress<void>(Writer::kVTable);
-            *reinterpret_cast<uint32_t *>(w->mUnknown4) = 1;
+            ::new (static_cast<void *>(w)) Writer;
+            if (side == 0) UseGameTable(w);
+            w->mRefCount = 1;
             w->mGroup = 0x600d + seed;
-            new (&w->Ring()) Writer::ElementRing();
             for (unsigned i = 0; i < elements; ++i)
-                w->Ring().emplace_back(nullMask >> i & 1 ? nullptr : static_cast<void *>(&F(kObject + i % 4)));
-            for (unsigned i = 0; i < pops; ++i) w->Ring().pop_front();
+                w->mElements.emplace_back(nullMask >> i & 1 ? nullptr : static_cast<void *>(&F(kObject + i % 4)));
+            for (unsigned i = 0; i < pops; ++i) w->mElements.pop_front();
             svcfx::gEv.reserve(1024); // the log's own growth would free its old buffer inside the recording
             difftest::FreeRecorder frees;
             Writer *result = side == 0 ? ctx.Original<Writer *(__thiscall *)(void *, uint32_t)>(0x9bfc50)(w, flags)
-                                       : w->DeletingDestructor(flags);
+                                       : reinterpret_cast<Writer *(__thiscall *)(void *, uint32_t)>(
+                                             static_cast<void *const *>(Writer::OwnVTable())[31])(w, flags);
             frees.Stop();
             Blob &b = sides[side];
             b = svcfx::gEv;
@@ -277,7 +284,7 @@ DIFF_TEST(cGZPersistBinaryWriter_DeletingDestructor, 0x9bfc50)
             b.push_back(frees.Freed(w));
             if ((flags & 1) == 0) {
                 const auto *words = reinterpret_cast<const uint32_t *>(w);
-                b.push_back(words[0] - svcfx::P(GameAddress<void>(Writer::kVTable)));
+                b.push_back((side == 0 ? words[0] : vtpair::ToGame(words[0])) - svcfx::P(GameAddress<void>(Writer::kVTable)));
                 for (int i = 1; i < 8; ++i) b.push_back(words[i]); // the ring's words are all cleared
                 ::operator delete(w);
             }

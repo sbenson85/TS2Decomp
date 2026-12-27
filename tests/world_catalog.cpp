@@ -26,28 +26,29 @@ template <class R, R(__cdecl *F)(const uint32_t *)> uint32_t Adapt(const uint32_
 using namespace worldcatalog;
 
 const Accessor kAccessors[] = {
-    {0x7ef660, &Adapt<uint8_t, FlagSlot94OrTrue>, 0xff, "FlagSlot94OrTrue"},
-    {0x7ef680, &Adapt<uint8_t, FlagSlot98OrTrue>, 0xff, "FlagSlot98OrTrue"},
-    {0x7ef6a0, &Adapt<uint8_t, FlagSlot8cOrTrue>, 0xff, "FlagSlot8cOrTrue"},
-    {0x7ef6c0, &Adapt<uint8_t, FlagSlot90OrTrue>, 0xff, "FlagSlot90OrTrue"},
+    {0x7ef660, &Adapt<uint8_t, DividesRoomKind1>, 0xff, "DividesRoomKind1"},
+    {0x7ef680, &Adapt<uint8_t, DividesRoomKind0>, 0xff, "DividesRoomKind0"},
+    {0x7ef6a0, &Adapt<uint8_t, IsSolidWall>, 0xff, "IsSolidWall"},
+    {0x7ef6c0, &Adapt<uint8_t, DividesRoomKind2>, 0xff, "DividesRoomKind2"},
     {0x7ef6e0, &Adapt<bool, Exists>, 0xff, "Exists"},
-    {0x7ef700, &Adapt<bool, IsKind1Or3AndSlot94>, 0xff, "IsKind1Or3AndSlot94"},
+    {0x7ef700, &Adapt<bool, IsKind1Or3DividingRooms>, 0xff, "IsKind1Or3DividingRooms"},
     {0x7ef760, &Adapt<bool, IsKind1Or3>, 0xff, "IsKind1Or3"},
     {0x7ef790, &Adapt<bool, IsKind2>, 0xff, "IsKind2"},
     {0x7ef7b0, &Adapt<bool, IsKind3>, 0xff, "IsKind3"},
-    {0x7ef7d0, &Adapt<bool, IdIs1d>, 0xff, "IdIs1d"},
-    {0x7ef7e0, &Adapt<uint8_t, FlagSlotA0>, 0xff, "FlagSlotA0"},
-    {0x7ef800, &Adapt<bool, IdIs12d>, 0xff, "IdIs12d"},
+    {0x7ef7d0, &Adapt<bool, IsUnidentifiedWallId>, 0xff, "IsUnidentifiedWallId"},
+    {0x7ef7e0, &Adapt<uint8_t, UsesRoleGraphs>, 0xff, "UsesRoleGraphs"},
+    {0x7ef800, &Adapt<bool, IsFenceId>, 0xff, "IsFenceId"},
     {0x7ef810, &Adapt<bool, IsKind0Or3>, 0xff, "IsKind0Or3"},
-    {0x7ef840, &Adapt<uint8_t, FlagSlot70>, 0xff, "FlagSlot70"},
-    {0x7ef860, &Adapt<uint8_t, FlagSlot74>, 0xff, "FlagSlot74"},
-    {0x7ef8a0, &Adapt<bool, Slot80Is1>, 0xff, "Slot80Is1"},
-    {0x7ef8c0, &Adapt<bool, Slot80Is4>, 0xff, "Slot80Is4"},
-    {0x7ef8e0, &Adapt<bool, Slot80Is2>, 0xff, "Slot80Is2"},
-    {0x7ef920, &Adapt<uint8_t, FlagSlot68>, 0xff, "FlagSlot68"},
-    {0x7ef940, &Adapt<uint8_t, FlagSlot6c>, 0xff, "FlagSlot6c"},
-    {0x7ef990, &Adapt<uint8_t, FlagSlot64>, 0xff, "FlagSlot64"},
-    {0x7ef9b0, &Adapt<int32_t, Slot80>, 0xffffffffu, "Slot80"},
+    {0x7ef840, &Adapt<uint8_t, UnidentifiedQueryD>, 0xff, "UnidentifiedQueryD"},
+    {0x7ef860, &Adapt<uint8_t, UnidentifiedQueryE>, 0xff, "UnidentifiedQueryE"},
+    {0x7ef8a0, &Adapt<bool, HasGraphRole1>, 0xff, "HasGraphRole1"},
+    {0x7ef900, &Adapt<uint8_t, IsSubmersible>, 0xff, "IsSubmersible"},
+    {0x7ef8c0, &Adapt<bool, HasGraphRole4>, 0xff, "HasGraphRole4"},
+    {0x7ef8e0, &Adapt<bool, HasGraphRole2>, 0xff, "HasGraphRole2"},
+    {0x7ef920, &Adapt<uint8_t, UnidentifiedQueryB>, 0xff, "UnidentifiedQueryB"},
+    {0x7ef940, &Adapt<uint8_t, UnidentifiedQueryC>, 0xff, "UnidentifiedQueryC"},
+    {0x7ef990, &Adapt<uint8_t, UnidentifiedQueryA>, 0xff, "UnidentifiedQueryA"},
+    {0x7ef9b0, &Adapt<int32_t, GraphRole>, 0xffffffffu, "GraphRole"},
     {0x7ef9d0, &Adapt<int32_t, Kind>, 0xffffffffu, "Kind"},
 };
 
@@ -173,10 +174,10 @@ DIFF_TEST(WorldCatalog_ProductHelpers, 0x7ef510)
         const char *name;
     };
     const IntCase kInts[] = {
-        {0x7ef3f0, &Adapt<uint8_t, ProductFlag10>, 0xff, "ProductFlag10"},
-        {0x7ef430, &Adapt<uint8_t, ProductFlag11>, 0xff, "ProductFlag11"},
-        {0x7ef510, &Adapt<uint32_t, ProductResource>, 0xffffffffu, "ProductResource"},
-        {0x7ef590, &Adapt<bool, AnyPartitionHas>, 0xff, "AnyPartitionHas"},
+        {0x7ef3f0, &Adapt<uint8_t, FenceHasNoSunHeight>, 0xff, "FenceHasNoSunHeight"},
+        {0x7ef430, &Adapt<uint8_t, FenceDividesRoomKind1>, 0xff, "FenceDividesRoomKind1"},
+        {0x7ef510, &Adapt<uint32_t, FenceResource>, 0xffffffffu, "FenceResource"},
+        {0x7ef590, &Adapt<bool, AnyWallUses>, 0xff, "AnyWallUses"},
     };
 
     for (int i = 0; i < 4000; ++i) {
@@ -224,9 +225,69 @@ DIFF_TEST(WorldCatalog_ProductHelpers, 0x7ef510)
         const float fa = ctx.Original<float(__cdecl *)(const uint32_t *)>(0x7ef470)(&id);
         const std::vector<uint32_t> logA = worldfx::gLog;
         worldfx::gLog.clear();
-        const float fb = PartitionValue(&id);
+        const float fb = FenceRegionHeight(&id);
         ++ctx.cases;
-        if (std::memcmp(&fa, &fb, sizeof(fa)) != 0) ctx.Fail("case %d: PartitionValue id %#x: %g vs %g", i, id, fa, fb);
-        if (logA != worldfx::gLog) ctx.Fail("case %d: PartitionValue id %#x: slot calls differ", i, id);
+        if (std::memcmp(&fa, &fb, sizeof(fa)) != 0) ctx.Fail("case %d: FenceRegionHeight id %#x: %g vs %g", i, id, fa, fb);
+        if (logA != worldfx::gLog) ctx.Fail("case %d: FenceRegionHeight id %#x: slot calls differ", i, id);
+    }
+}
+
+// ---- lane 261209n: the deck-foundation predicates 0x7e1760 and 0x7e24f0 ----
+
+namespace {
+
+// The catalog's slot 39 answers the entry fake registered for the key (slot 12 of it is the deck kind), or none.
+uint32_t gDeckEntry[3];
+uint32_t FindDeck(worldfx::Fake *, const uint32_t *args) { return gDeckEntry[args[0] % 3]; }
+
+} // namespace
+
+DIFF_TEST(WorldCatalog_DeckFoundation, 0x7e1760)
+{
+    // Also reached: 0x7e24f0 (kinds 3 and 5 through 0x7e1760) and 0x7e2520 (kind 4 through 0x7e1760).
+    worldfx::Scope scope;
+    worldfx::Catalog catalog;
+    catalog.Plug(scope);
+    std::mt19937 r(0x7e1760);
+
+    for (int i = 0; i < 4000; ++i) {
+        catalog.Rebuild();
+        worldfx::Fake &cat = catalog.CatalogFake();
+        cat.Set(39, 1, 0, &FindDeck);
+        for (unsigned e = 0; e < 3; ++e) {
+            worldfx::Fake &entry = catalog.Entry(e);
+            const uint32_t kinds[] = {3, 5, 0, 4, 6, 0xffffffffu, r() % 8, r()};
+            entry.Set(12, 0, kinds[r() % 8]);
+            gDeckEntry[e] = r() % 4 ? uint32_t(uintptr_t(&entry)) : 0;
+        }
+        const uint32_t key = r() % 3 ? r() % 3 : r();
+        const uint32_t kind = r() % 2 ? (r() % 2 ? 3 : 5) : (r() % 2 ? r() % 8 : r());
+
+        worldfx::gLog.clear();
+        const bool ha = ctx.Original<bool(__cdecl *)(const uint32_t *, uint32_t)>(0x7e1760)(&key, kind);
+        const std::vector<uint32_t> logHas = worldfx::gLog;
+        worldfx::gLog.clear();
+        const bool hb = worldcatalog::DeckFoundationHasKind(&key, kind);
+        ++ctx.cases;
+        if (ha != hb) ctx.Fail("case %d: HasKind key %#x kind %#x: %d vs %d", i, key, kind, ha, hb);
+        if (logHas != worldfx::gLog) ctx.Fail("case %d: HasKind key %#x: slot calls differ", i, key);
+
+        worldfx::gLog.clear();
+        const bool da = ctx.Original<bool(__cdecl *)(const uint32_t *)>(0x7e24f0)(&key);
+        const std::vector<uint32_t> logDeck = worldfx::gLog;
+        worldfx::gLog.clear();
+        const bool db = worldcatalog::IsDeckFoundation(&key);
+        ++ctx.cases;
+        if (da != db) ctx.Fail("case %d: IsDeckFoundation key %#x: %d vs %d", i, key, da, db);
+        if (logDeck != worldfx::gLog) ctx.Fail("case %d: IsDeckFoundation key %#x: slot calls differ", i, key);
+
+        worldfx::gLog.clear();
+        const bool d4a = ctx.Original<bool(__cdecl *)(const uint32_t *)>(0x7e2520)(&key);
+        const std::vector<uint32_t> logDeck4 = worldfx::gLog;
+        worldfx::gLog.clear();
+        const bool d4b = worldcatalog::IsDeckFoundationKind4(&key);
+        ++ctx.cases;
+        if (d4a != d4b) ctx.Fail("case %d: IsDeckFoundationKind4 key %#x: %d vs %d", i, key, d4a, d4b);
+        if (logDeck4 != worldfx::gLog) ctx.Fail("case %d: IsDeckFoundationKind4 key %#x: slot calls differ", i, key);
     }
 }

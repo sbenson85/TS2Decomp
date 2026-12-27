@@ -18,7 +18,7 @@
 
 namespace nGZSceneGraph {
 
-template <typename T> class cIndexedIterator final : public cIGeometryIterator<T> {
+template <typename T> class cIndexedIterator : public cIGeometryIterator<T> {
 public:
     // Counts both (each when not null), the values first.
     cIndexedIterator(cIGeometryIterator<T> *values, cIGeometryIterator<uint16_t> *index) : mValues(values)

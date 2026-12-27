@@ -2,22 +2,39 @@
 // the game's.
 #include "gz/cGZLegacyScriptWriter.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "gz/cGZLegacyControl.h" // cGZLegacyTextList
 #include "gz/cGZLegacyScriptWriterInternal.h"
 #include "ifaces/cIGZWin.h"
+#include "rz/cIGZVariant.h"
 
 #include <cstdint>
 
 namespace {
 
-using legacy_script::AsWin;
 using legacy_script::Of;
 using legacy_script::Text;
 
 constexpr uint32_t kCaptionResourceProperty = 0x0b31771a;
 constexpr uint32_t kTooltipProperty = 0xbaca6879;
-constexpr uint32_t kTooltipSourceHasTexts = 0x10;
+constexpr uint32_t kTooltipSourceHasTexts = 0x10; // in the variant's type tag
+constexpr uint32_t kWParamPropertyFirst = 0x03000000;
+constexpr uint32_t kWParamPropertyLast = 0x0300ffff;
+
+enum VariantTag : uint32_t {
+    kTagBool = 1,
+    kTagUint8 = 2,
+    kTagSint8 = 3,
+    kTagUint16 = 4,
+    kTagSint16 = 5,
+    kTagUint32 = 6,
+    kTagSint32 = 7,
+    kTagUint64 = 8,
+    kTagSint64 = 9,
+    kTagFloat32 = 10,
+    kTagFloat64 = 11,
+    kTagCharArray = 0x800c,
+    kTagRZCharArray = 0x800e,
+};
 
 // A copy of a counted text, the way the original builds it (0x144f2a), destroyed at the end of the scope.
 struct CopiedText {
@@ -28,13 +45,6 @@ struct CopiedText {
     CopiedText(const CopiedText &) = delete;
     CopiedText &operator=(const CopiedText &) = delete;
     ~CopiedText() { mText.Destruct(); }
-};
-
-// What the window's tooltip property answers (iid 0xbaca6879): a counted source whose slot 3 gives flags (0x10: has
-// texts) and whose slot 62 (1, &set) gives a counted set; the set holds, at +4, eight cRZStrings 0x20 bytes apart.
-struct TooltipSet {
-    void *vtable;
-    cRZString *texts; // +4
 };
 
 // The tooltip texts' attribute names, in the order of the texts.
@@ -59,12 +69,63 @@ constexpr WindowFlag kChangedFlags[] = {
     {0x800000, "winflag_relativebottom"}, {0x1000000, "winflag_relativeheight"},
 };
 
-// Slot 128: calls `visitor(window, id, value, context)` for each property of the window until one answers false.
-using PropertyVisitor = bool(__cdecl *)(void *window, uint32_t id, void *value, void *context);
-
 } // namespace
 
-static_assert(sizeof(cRZString) == 0x20, "the tooltip texts are 0x20 bytes apart");
+bool __cdecl WriteWindowPropertyVisitor(ifaces::cIGZWin *, uint32_t id, cIGZVariant *value, cRZString *out)
+{
+    if (id < kWParamPropertyFirst || id > kWParamPropertyLast) return true;
+
+    LegacyText formatted;
+    switch (value->GetType()) {
+    case kTagBool:
+        // ORIGINAL-BUG: 0x86e80d reads AsUint32Ref (slot 78, 0x138) as a 32-bit int with %d rather than
+        // AsBoolRef (slot 68).
+        formatted.mText.Sprintf("0x%08x,bool,%d", id, *value->AsUint32Ref());
+        break;
+    case kTagUint8:
+        formatted.mText.Sprintf("0x%08x,uint8,%u", id, static_cast<uint32_t>(*value->AsUint8Ref()));
+        break;
+    case kTagSint8:
+        formatted.mText.Sprintf("0x%08x,sint8,%d", id, static_cast<int32_t>(*value->AsSint8Ref()));
+        break;
+    case kTagUint16:
+        formatted.mText.Sprintf("0x%08x,uint16,%u", id, static_cast<uint32_t>(*value->AsUint16Ref()));
+        break;
+    case kTagSint16:
+        formatted.mText.Sprintf("0x%08x,sint16,%d", id, static_cast<int32_t>(*value->AsSint16Ref()));
+        break;
+    case kTagUint32:
+        formatted.mText.Sprintf("0x%08x,uint32,%u", id, *value->AsUint32Ref());
+        break;
+    case kTagSint32:
+        formatted.mText.Sprintf("0x%08x,sint32,%d", id, *value->AsSint32Ref());
+        break;
+    case kTagUint64:
+        formatted.mText.Sprintf("0x%08x,uint64,%llu", id, *value->AsUint64Ref());
+        break;
+    case kTagSint64:
+        formatted.mText.Sprintf("0x%08x,sint64,%lld", id, *value->AsSint64Ref());
+        break;
+    case kTagFloat32:
+        formatted.mText.Sprintf("0x%08x,float32,%f", id, static_cast<double>(*value->AsFloat32Ref()));
+        break;
+    case kTagFloat64:
+        formatted.mText.Sprintf("0x%08x,float64,%f", id, *value->AsFloat64Ref());
+        break;
+    case kTagCharArray:
+    case kTagRZCharArray: {
+        LegacyText text;
+        value->GetValString(text.mText, 0, ' ');
+        formatted.mText.Sprintf("0x%08x,string,%s", id, text.mText.ToChar());
+        break;
+    }
+    default:
+        return true;
+    }
+
+    AppendQuotedAttribute(out, Of(Text("wparam")), &formatted.mText);
+    return true;
+}
 
 void __cdecl WriteWindowAttributes(ifaces::cIGZWin *window, cRZString *out)
 {
@@ -77,13 +138,13 @@ void __cdecl WriteWindowAttributes(ifaces::cIGZWin *window, cRZString *out)
     const int32_t left = window->GetLeft();
     AppendRectAttribute(out, Of(Text("area")), left, top, right, bottom);
 
-    // Slot 117 gives three bytes (the fill colour) and its answer is none.
+    // The fill colour.
     uint8_t red, green, blue;
-    RawSlot<117, void>(window, &red, &green, &blue);
+    window->GetBackgroundRGB(&red, &green, &blue);
     AppendColorAttribute(out, Of(Text("fillcolor")), red, green, blue);
 
-    if (RawSlot<89, cIGZString *>(window)->Strlen() != 0) {
-        CopiedText caption(*RawSlot<89, cIGZString *>(window));
+    if (static_cast<cIGZString *>(window->GetCaption())->Strlen() != 0) {
+        CopiedText caption(*static_cast<cIGZString *>(window->GetCaption()));
         AppendQuotedAttribute(out, Of(Text("caption")), &caption.mText);
     }
 
@@ -91,23 +152,24 @@ void __cdecl WriteWindowAttributes(ifaces::cIGZWin *window, cRZString *out)
     if (GetKeyProperty(window, kCaptionResourceProperty, resource) && (resource[2] != 0 || resource[1] != 0))
         AppendKeyAttribute(out, Of(Text("captionres")), resource[1], resource[2]);
 
-    // The tooltip texts: the property's source, when it has texts, gives a set of eight; each non-empty one is written.
-    void *source = nullptr;
-    if (window->GetProperty(kTooltipProperty, &source)) {
-        if (RawSlot<3>(source) & kTooltipSourceHasTexts) {
-            TooltipSet *set = nullptr;
-            if (RawSlot<62, bool>(source, uint32_t(1), &set)) {
+    // The tooltip texts: the property's variant, when it has texts, gives a list of eight; each non-empty one is written.
+    cIGZVariant *value = nullptr;
+    if (window->GetProperty(kTooltipProperty, &value)) {
+        if (value->GetType() & kTooltipSourceHasTexts) {
+            void *rawList = nullptr;
+            if (value->GetValUnknown(1, &rawList)) {
+                auto *const list = static_cast<cGZLegacyTextList *>(rawList);
                 for (int i = 0; i < 8; ++i) {
-                    cRZString *tooltipText = reinterpret_cast<cRZString *>(reinterpret_cast<uint8_t *>(set->texts) + 0x20 * i);
+                    cRZString *tooltipText = &list->mTexts.mFirst[i];
                     if (tooltipText->Strlen() != 0) AppendQuotedAttribute(out, Of(Text(kTooltipNames[i])), tooltipText);
                 }
-                static_cast<cIGZUnknown *>(static_cast<void *>(set))->Release();
+                list->Release();
             }
         }
-        static_cast<cIGZUnknown *>(source)->Release();
+        value->Release();
     }
 
-    RawSlot<128, bool>(window, OriginalAddress<PropertyVisitor, 0x86e7aa>(), out);
+    window->VisitProperties(reinterpret_cast<void *>(&WriteWindowPropertyVisitor), out);
 
     for (const WindowFlag &flag : kAlwaysFlags) {
         Text name(flag.name);

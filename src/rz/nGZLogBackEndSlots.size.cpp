@@ -2,97 +2,107 @@
 // reimplemented as src/gz/GZLog.size.cpp, merged here by lane LZ).
 #include "rz/nGZLog.h"
 
-#include "game/vtable.h"
-
 namespace nGZLog {
 
 namespace {
-
-constexpr uint32_t kIdUnknown = 1;
-constexpr uint32_t kIdOutputBackEnd = 0x49b84afb;
-
+constexpr uint32_t kIdUnknown = 1; // cIGZUnknown
 } // namespace
 
-bool cLogOutputBackEnd::QueryInterface(uint32_t riid, void **out)
+bool cOutputBackEnd::QueryInterface(uint32_t riid, void **out)
 {
     switch (riid) {
     case kIdUnknown:
-    case kIdOutputBackEnd:
-        *out = this;
-        VirtualCall<void(__thiscall *)(void *), kSlotAddRef>(this);
+    case cIOutputBackEnd::kIid:
+        *out = static_cast<cIOutputBackEnd *>(this);
+        AddRef();
         return true;
     default:
         return false;
     }
 }
 
-uint32_t cLogOutputBackEnd::Release()
+uint32_t cOutputBackEnd::Release()
 {
     // A signed compare: a count with the top bit set takes the delete path.
-    if (static_cast<int32_t>(mRefCount) > 1) {
-        --mRefCount;
-        return mRefCount;
-    }
-    VirtualCall<void(__thiscall *)(void *, uint32_t), kSlotDelete>(this, 1);
+    if (static_cast<int32_t>(mRefCount) > 1) return --mRefCount;
+    delete this;
     return 0;
 }
 
-bool cLogOutputBackEnd::AcceptFirst(uint32_t arg)
+bool cOutputBackEnd::AcceptFirst(cIGZLogRecord *record)
 {
     if (!mEnabled || !mFormatter) return false;
-    if (mFilter && !VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), kFilterSlotAcceptFirst>(mFilter, arg)) return false;
+    if (mFilter && !mFilter->AcceptFirst(record)) return false;
     return true;
 }
 
-bool cLogOutputBackEnd::Accept(uint32_t record)
+bool cOutputBackEnd::Accept(cIGZLogRecord *record)
 {
     if (!mEnabled || !mFormatter) return false;
-    if (mFilter && !VirtualCall<uint8_t(__thiscall *)(void *, uint32_t), kFilterSlotAccept>(mFilter, record)) return false;
+    if (mFilter && !mFilter->Accept(record)) return false;
     return true;
 }
 
-std::string *cLogOutputBackEnd::SetName(const char *name)
-{
-    return &mText.mString.assign(name);
-}
+std::string *cOutputBackEnd::SetName(const char *name) { return &mText.mString.assign(name); }
 
-const char *cLogOutputBackEnd::Name() const
-{
-    return mText.mString.c_str();
-}
+const char *cOutputBackEnd::Name() { return mText.mString.c_str(); }
 
-void cLogOutputBackEnd::SetSynchronous(uint8_t value)
-{
-    mFlag = value;
-}
+void cOutputBackEnd::SetSynchronous(uint8_t synchronous) { mSynchronous = synchronous; }
 
-bool cLogOutputBackEnd::FlushDue()
+bool cOutputBackEnd::FlushDue()
 {
-    // The count goes up before the division, so a trapping division (interval 0) leaves it advanced. Only al
-    // (remainder == 0) is defined.
+    // ORIGINAL-BUG: the division by mInterval is unguarded (0xc9f446 idiv), so SetFlushInterval(0) makes the next
+    // record raise a divide fault. The count goes up before the division, so the fault leaves it advanced.
     const uint32_t old = mCounter;
     mCounter = old + 1;
     return static_cast<int32_t>(old) % mInterval == 0;
 }
 
-uint32_t cLogOutputBackEnd::GroupLevel(uint32_t group)
+int32_t cOutputBackEnd::GroupLevel(const char *group)
 {
-    void *filter = mFilter;
-    if (!filter) return 0;
-    void *levels = nullptr;
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, void **), 0>(filter, kGroupLevelsIid, &levels);
-    // ORIGINAL-BUG: the face is not checked: a filter without it faults here.
-    const uint32_t result = VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), kGroupLevelsSlotGroupLevel>(levels, group);
-    if (levels) VirtualCall<void(__thiscall *)(void *), 2>(levels);
-    return result;
+    if (!mFilter) return 0;
+    cRZAutoRefCount<cIGZLogFilterGroupLevels> levels;
+    mFilter->QueryInterface(cIGZLogFilterGroupLevels::kIid, levels.AsPPVoid());
+    // ORIGINAL-BUG: the answer is not checked: a filter without the group-levels face faults here.
+    return levels->GroupLevel(group);
 }
 
-std::string *cLogFormatterText::SetName(const char *name)
+// ---- the hook rows' entry points for the base's slots (the rest are in nGZLogOutput.cpp) ----
+
+bool __fastcall cOutputBackEndAdapters::QueryInterface(cOutputBackEnd *self, void *, uint32_t riid, void **out)
+{
+    return self->cOutputBackEnd::QueryInterface(riid, out);
+}
+uint32_t __fastcall cOutputBackEndAdapters::Release(cOutputBackEnd *self) { return self->cOutputBackEnd::Release(); }
+bool __fastcall cOutputBackEndAdapters::AcceptFirst(cOutputBackEnd *self, void *, cIGZLogRecord *record)
+{
+    return self->cOutputBackEnd::AcceptFirst(record);
+}
+bool __fastcall cOutputBackEndAdapters::Accept(cOutputBackEnd *self, void *, cIGZLogRecord *record)
+{
+    return self->cOutputBackEnd::Accept(record);
+}
+std::string *__fastcall cOutputBackEndAdapters::SetName(cOutputBackEnd *self, void *, const char *name)
+{
+    return self->cOutputBackEnd::SetName(name);
+}
+const char *__fastcall cOutputBackEndAdapters::Name(cOutputBackEnd *self) { return self->cOutputBackEnd::Name(); }
+void __fastcall cOutputBackEndAdapters::SetSynchronous(cOutputBackEnd *self, void *, uint8_t synchronous)
+{
+    self->cOutputBackEnd::SetSynchronous(synchronous);
+}
+bool __fastcall cOutputBackEndAdapters::FlushDue(cOutputBackEnd *self) { return self->cOutputBackEnd::FlushDue(); }
+int32_t __fastcall cOutputBackEndAdapters::GroupLevel(cOutputBackEnd *self, void *, const char *group)
+{
+    return self->cOutputBackEnd::GroupLevel(group);
+}
+
+std::string *cGZLogFormatterText::SetName(const char *name)
 {
     return &mName.mString.assign(name);
 }
 
-bool cLogService::OnTick(uint32_t arg)
+bool cService::OnTick(uint32_t arg)
 {
     // Through the cIService face (slots 26 and 29), as the game dispatches them.
     cIService *service = this;

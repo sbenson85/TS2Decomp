@@ -1,18 +1,20 @@
 #include "cas/cTSMaterialCatalog.h"
 
-#include "app/AppInit.h"     // CommonImplSlot5 (0x1d0c60): the content directories
+#include "app/AppInit.h"      // GetAppOptionList (0x1d0c60): the content directories
 #include "app/AppServices2.h" // DirectoryExists
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "cas/cTSModelMaterialEntry.h"
+#include "cas/cTSModelMaterialEntryFactory.h"
+#include "gz/cGZMessageServer2.h"
+#include "gz/cGZRESIDtoExtensionMap.h"
+#include "gz/cIGZMessage2Standard.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZPersistResourceFactory.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZCOM.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "ifaces/cIGZMessage2Standard.h"
-#include "ifaces/cIGZPersistDBSegment.h"
-#include "ifaces/cIGZPersistResource.h"
-#include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cITSPersistSystem.h"
-#include "ifaces/PersistResourceManager.h"
 #include "misc/UtilitiesC.h" // ServiceHolder (the message server)
 #include "rz/MiscHelpersB.h"
 #include "rz/ServiceGetters.h"
@@ -32,60 +34,34 @@ namespace {
 // The persist system (service 0x056b906e, cITSPersistSystem 0x9af5e924), from the cache 0x10faf6c or the framework.
 constexpr uint32_t kPersistService = 0x056b906e;
 constexpr uint32_t kPersistSystemIid = 0x9af5e924;
-void *PersistSystem() { return CachedServiceGetter<0x10faf6c, kPersistService, kPersistSystemIid>(); }
-ifaces::cIGZPersistResourceManager *ResourceManager()
+void *PersistSystem() { return CachedServiceGetter<ts2_rva_10faf6c, kPersistService, kPersistSystemIid>(); }
+cIGZPersistResourceManager *ResourceManager()
 {
-    return reinterpret_cast<ifaces::cIGZPersistResourceManager *>(As<ifaces::cITSPersistSystem>(PersistSystem())->GetResourceManager());
+    return reinterpret_cast<cIGZPersistResourceManager *>(As<ifaces::cITSPersistSystem>(PersistSystem())->GetResourceManager());
 }
 
-constexpr uint32_t kMaterialType = 0x4c697e5a;     // the material entries' resource type (the filter's, the factory's)
+constexpr uint32_t kMaterialType = 0x4c697e5a;        // the material entries' resource type (the filter's, the factory's)
 constexpr uint32_t kMaterialResourceIid = 0x2c696643; // what LoadKey asks the resource manager for
-constexpr uint32_t kMaterialEntryIid = 0x4c697e55;  // the entry face AddEntry takes
-constexpr uint32_t kDefaultGroup = 0x8c6965ac;      // AddMaterial's group for a key without one
-constexpr uint32_t kMessageIid = 0x65297976;        // what DoMessage asks the message for (and does not use)
-constexpr uint32_t kSegmentIid = 0x656b8f0c;        // the segment face slots 11 / 12 hand out
-constexpr uint32_t kContentDirectories = 0x6c69ac4a; // the app's option for the "Materials/" directories
-constexpr const char *kNameSuffix = "_cres";        // the global 0x108a418 points at it
+constexpr uint32_t kMaterialEntryIid = 0x4c697e55;    // the entry face AddEntry takes
+constexpr uint32_t kDefaultGroup = 0x8c6965ac;        // AddMaterial's group for a key without one
+constexpr uint32_t kMessageIid = 0x65297976;          // what DoMessage asks the message for (and does not use)
+constexpr uint32_t kSegmentIid = 0x656b8f0c;          // the segment face slots 11 / 12 hand out
+constexpr uint32_t kContentDirectories = 0x6c69ac4a;  // the app's option for the "Materials/" directories
+constexpr const char *kNameSuffix = "_cres";          // the global 0x108a418 points at it
 constexpr const char *kPackageName = "materials.package";
-constexpr const char *kPackageLabel = "matle";      // CreateSegment's label for the material type (0xebac44)
-
-// The material entry factory as Init builds it inline (12 bytes, not ours): the cIGZPersistResourceFactory vtable (a dead
-// store), the cRZUnknown part at +4 (0x1b9052: vtable, zero count), then cTSModelMaterialEntryFactory's two game vtables.
-struct EntryFactoryLayout {
-    const void *mVTable;      // +0x0 0xebabf4
-    RZUnknownLayout mUnknown; // +0x4 0xebac14, count +8
-};
-static_assert(sizeof(EntryFactoryLayout) == 0xc, "EntryFactoryLayout layout");
-constexpr uint32_t kPersistResourceFactoryVTable = 0xda6718;
-constexpr uint32_t kEntryFactoryVTable = 0xebabf4;
-constexpr uint32_t kEntryFactoryVTable4 = 0xebac14;
+constexpr const char *kPackageLabel = "matle";        // CreateSegment's label for the material type (0xebac44)
 constexpr uint32_t kFactoryKind = 0xac9124d3;
 
-// CreateSegment's segment (COM class 0xa079ce1b, interface 0x856c8cf7); its slots are not named yet.
+// CreateSegment's directory-files segment (COM class 0xa079ce1b, interface cIGZPersistDBSegmentDirectoryFiles 0x856c8cf7).
 constexpr uint32_t kSegmentClass = 0xa079ce1b;
-constexpr uint32_t kSegmentClassIid = 0x856c8cf7;
 
 // The resource manager's keys (Load's list), from the allocator service.
 using KeyList = std::vector<MaterialKey, GZServiceAllocator<MaterialKey>>;
 
-const ::cGZPersistResourceKey *AsResourceKey(const MaterialKey *key)
+const cGZPersistResourceKey *AsResourceKey(const MaterialKey *key)
 {
-    return reinterpret_cast<const ::cGZPersistResourceKey *>(key);
+    return reinterpret_cast<const cGZPersistResourceKey *>(key);
 }
-
-void AddRefObject(void *object) { static_cast<cIGZUnknown *>(object)->AddRef(); }
-void ReleaseObject(void *object) { static_cast<cIGZUnknown *>(object)->Release(); }
-
-// An entry's parts (its 0x4c697e55 face): the resource (slot 3), the group (4), the name (5) and second name (6), the names
-// as allocator-service strings by value.
-void *EntryResource(void *entry) { return RawSlot<3, void *>(entry); }
-uint32_t EntryGroup(void *entry) { return RawSlot<4>(entry); }
-GZString *EntryName(void *entry, GZString *out) { return RawSlot<5, GZString *>(entry, out); }
-GZString *EntrySecondName(void *entry, GZString *out) { return RawSlot<6, GZString *>(entry, out); }
-// A resource's kind (slot 12), its file name (slot 13, a C string) and its 16-byte key (slot 14).
-uint32_t ResourceKind(void *resource) { return RawSlot<12>(resource); }
-const char *ResourceText(void *resource) { return RawSlot<13, const char *>(resource); }
-const uint32_t *ResourceKeyWords(void *resource) { return RawSlot<14, const uint32_t *>(resource); }
 
 // The catalog's key for a name: lowercased, "_cres" appended unless it already ends so (the original builds it in a
 // cRZString and copies its text, up to the first NUL, into a std::string). The callers hand the name's whole std::string
@@ -93,31 +69,29 @@ const uint32_t *ResourceKeyWords(void *resource) { return RawSlot<14, const uint
 std::string MaterialName(const char *text, size_t length)
 {
     cRZString name;
-    name.Construct();
     name.mString.assign(text, length);
     auto *helpers = reinterpret_cast<cRZStringHelpers *>(&name);
     helpers->LowerCase();
     if (!helpers->EndsWith(kNameSuffix, 5, 1)) name.mString.append(kNameSuffix, std::strlen(kNameSuffix));
     std::string key(name.ToChar());
-    name.Destruct();
     return key;
 }
 
 // The list's push_back as the callers write it out: the entry held (counted) around the push, which counts it again.
-void PushBackHeld(MaterialList *list, void *entry)
+void PushBackHeld(MaterialList *list, cIGZUnknown *entry)
 {
-    if (entry) AddRefObject(entry);
+    if (entry) entry->AddRef();
     list->PushBack(entry);
-    if (entry) ReleaseObject(entry);
+    if (entry) entry->Release();
 }
 
 // The message server (ServiceHolder, ids 0x04fa845b / 0x652294c7), as the key walkers 0x1c0458 / 0x1c081e get it: queried
 // and released again at once.
-void *MessageServer()
+cIGZMessageServer2 *MessageServer()
 {
     ServiceHolder holder{nullptr};
     holder.QueryFromService();
-    void *const server = holder.mObject;
+    auto *const server = static_cast<cIGZMessageServer2 *>(holder.mObject);
     ReleaseHeldObject(holder.mObject);
     return server;
 }
@@ -190,21 +164,16 @@ uint32_t cTSMaterialCatalog::Release() { return rz::cRZSystemService::Release();
 bool cTSMaterialCatalog::Init()
 {
     if (!rz::cRZSystemService::Init()) return false;
-    auto *const manager = ResourceManager();
+    cIGZPersistResourceManager *const manager = ResourceManager();
     if (!manager) return false;
-    auto *factory = static_cast<EntryFactoryLayout *>(::operator new(sizeof(EntryFactoryLayout)));
-    factory->mVTable = GameAddress<void>(kPersistResourceFactoryVTable);
-    factory->mUnknown.Construct();
-    factory->mVTable = GameAddress<void>(kEntryFactoryVTable);
-    factory->mUnknown.mVTable = GameAddress<void>(kEntryFactoryVTable4);
-    auto *counted = reinterpret_cast<cIGZUnknown *>(factory);
-    counted->AddRef();
-    RawSlot<20, bool>(manager, kFactoryKind, kMaterialType, static_cast<void *>(factory));
+    cIGZPersistResourceFactory *const factory = new cTSModelMaterialEntryFactory;
+    factory->AddRef();
+    manager->RegisterFactory(kFactoryKind, kMaterialType, factory);
     OpenDefaultSegments();
     // ORIGINAL-BUG (0x1c0458): no check that the message server exists; with none, the walk calls through null.
-    void *const server = MessageServer();
-    for (uint32_t id : mMessages) RawSlot<5, void>(server, static_cast<cIGZMessageTarget2 *>(this), id);
-    counted->Release();
+    cIGZMessageServer2 *const server = MessageServer();
+    for (uint32_t id : mMessages) server->AddNotification(this, id);
+    factory->Release();
     return true;
 }
 
@@ -213,8 +182,8 @@ bool cTSMaterialCatalog::Init()
 bool cTSMaterialCatalog::Shutdown()
 {
     static_cast<cITSMaterialCatalog *>(this)->ClearAll();
-    if (void *const server = MessageServer()) {
-        for (uint32_t id : mMessages) RawSlot<6, void>(server, static_cast<cIGZMessageTarget2 *>(this), id);
+    if (cIGZMessageServer2 *const server = MessageServer()) {
+        for (uint32_t id : mMessages) server->RemoveNotification(this, id);
     }
     return rz::cRZSystemService::Shutdown();
 }
@@ -224,9 +193,10 @@ bool cTSMaterialCatalog::Shutdown()
 bool cTSMaterialCatalog::DoMessage(void *message)
 {
     if (!message) return false;
+    auto *const msg = static_cast<cIGZMessage2Standard *>(message);
     MaterialRef held;
-    As<ifaces::cIGZMessage2Standard>(message)->QueryInterface(kMessageIid, held.AsPPVoid());
-    const uint32_t type = As<ifaces::cIGZMessage2Standard>(message)->GetType();
+    msg->QueryInterface(kMessageIid, held.AsPPVoid());
+    const uint32_t type = msg->GetType();
     if (type == kReloadMessage) static_cast<cITSMaterialCatalog *>(this)->Load();
     return type == kReloadMessage;
 }
@@ -240,28 +210,28 @@ bool cTSMaterialCatalog::DoMessage(void *message)
 // set on the resource, the manager caches it and files it in the segment (its slot 13, the answer).
 bool cTSMaterialCatalog::AddMaterial(void *resource, void *segment)
 {
-    auto *const manager = ResourceManager();
-    MaterialKey key;
-    As<ifaces::cIGZPersistResource>(resource)->GetKey(&key);
+    cIGZPersistResourceManager *const manager = ResourceManager();
+    auto *const res = static_cast<cITSModelMaterialEntryBase *>(resource);
+    cGZPersistResourceKey key = res->GetKey();
     if (!key.instance) {
         uint32_t instance;
-        As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->CreateGuid(&instance);
+        GZCOM()->CreateGuid(&instance);
         key.instance = instance;
     }
     if (!key.group) key.group = kDefaultGroup;
-    if (ResourceKind(resource) == 1) key.type = kMaterialType;
+    if (res->GetMaterialType() == 1) key.type = kMaterialType;
     else if (!key.type) return false;
-    void *target = segment;
+    auto *target = static_cast<cIGZPersistDBSegment *>(segment);
     if (!target) {
         // ORIGINAL-BUG: the segment FindSegmentWithKey counts for the caller is never released.
-        manager->FindSegmentWithKey(AsResourceKey(&key), &target);
-        if (!target) target = mDefaultSegment.Get();
+        manager->FindSegmentWithKey(key, &target);
+        if (!target) target = static_cast<cIGZPersistDBSegment *>(mDefaultSegment.Get());
     }
     if (!target) return false;
-    if (manager->IsResourceCached(AsResourceKey(&key))) manager->ForgetResource(AsResourceKey(&key));
-    As<ifaces::cIGZPersistResource>(resource)->SetKey(&key);
-    manager->CacheResource(static_cast<ifaces::cIGZPersistResource *>(resource));
-    return RawSlot<13, bool>(manager, &key, target);
+    if (manager->IsResourceCached(key)) manager->ForgetResource(key);
+    res->SetKey(key);
+    manager->CacheResource(res);
+    return manager->SaveResource(key, target) != 0;
 }
 
 // 0xd05ec0: the entry taken out of the list filed under its group and name (the first element that is the entry; the ones
@@ -271,9 +241,10 @@ bool cTSMaterialCatalog::AddMaterial(void *resource, void *segment)
 // ones (operator[]).
 bool cTSMaterialCatalog::RemoveEntry(void *entry)
 {
-    if (MaterialNameMap *const names = mGroups[EntryGroup(entry)]) {
-        GZString text;
-        EntryName(entry, &text);
+    // Catalog "groups" (mGroups) are keyed by the entry's objectGUID (cITSModelMaterialEntry slot 4).
+    auto *const matEntry = static_cast<cITSModelMaterialEntry *>(entry);
+    if (MaterialNameMap *const names = mGroups[matEntry->GetObjectGuid()]) {
+        GZString text = matEntry->GetModelName();
         const std::string name = MaterialName(text.c_str(), std::strlen(text.c_str()));
         text = GZString();
         if (MaterialList *const list = (*names)[name]) {
@@ -284,37 +255,36 @@ bool cTSMaterialCatalog::RemoveEntry(void *entry)
                     void *const next = at[1];
                     void *const old = at[0];
                     if (next == old) continue;
-                    if (next) AddRefObject(next);
+                    if (next) static_cast<cIGZUnknown *>(next)->AddRef();
                     at[0] = next;
-                    if (old) ReleaseObject(old);
+                    if (old) static_cast<cIGZUnknown *>(old)->Release();
                 }
-                if (void *const last = list->mLast[-1]) ReleaseObject(last);
+                if (void *const last = list->mLast[-1]) static_cast<cIGZUnknown *>(last)->Release();
                 --list->mLast;
             }
             mNames[name] = list;
         }
     }
-    MaterialKey key;
-    As<ifaces::cIGZPersistResource>(EntryResource(entry))->GetKey(&key);
+    const cGZPersistResourceKey key = matEntry->GetMaterialBase()->GetKey();
     if (!key.instance || !key.group) return false;
-    auto *const manager = ResourceManager();
-    if (manager->IsResourceCached(AsResourceKey(&key))) manager->ForgetResource(AsResourceKey(&key));
-    void *segment = nullptr;
-    manager->FindSegmentWithKey(AsResourceKey(&key), &segment);
+    cIGZPersistResourceManager *const manager = ResourceManager();
+    if (manager->IsResourceCached(key)) manager->ForgetResource(key);
+    cIGZPersistDBSegment *segment = nullptr;
+    manager->FindSegmentWithKey(key, &segment);
     if (!segment) return false;
-    return RawSlot<26, bool>(segment, &key);
+    return segment->DeleteRecord(key);
 }
 
 // 0xd06ba0: every entry the resource manager has a key for (type 0x4c697e5a, through a cTSMaterialFilter) filed: mCount
 // zeroed, each key loaded (0xd06d00); answers mCount.
 uint32_t cTSMaterialCatalog::Load()
 {
-    auto *const manager = ResourceManager();
+    cIGZPersistResourceManager *const manager = ResourceManager();
     mCount = 0;
     auto *filter = new cTSMaterialFilter;
     filter->AddRef();
     KeyList keys;
-    manager->GetResourceKeyList(&keys, reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter));
+    manager->GetResourceKeyList(reinterpret_cast<cIGZPersistResourceKeyList *>(&keys), filter);
     for (const MaterialKey &key : keys) LoadKey(&key);
     const uint32_t count = mCount;
     keys = KeyList();
@@ -333,7 +303,8 @@ uint32_t cTSMaterialCatalog::LoadSegment(void *segment)
         auto *filter = new cTSMaterialFilter;
         filter->AddRef();
         KeyList keys;
-        As<ifaces::cIGZPersistDBSegment>(segment)->GetResourceKeyList(&keys, reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter));
+        static_cast<cIGZPersistDBSegment *>(segment)->GetResourceKeyList(
+            reinterpret_cast<cIGZPersistResourceKeyList *>(&keys), filter);
         for (const MaterialKey &key : keys) LoadKey(&key);
         keys = KeyList();
         filter->Release();
@@ -390,13 +361,13 @@ void cTSMaterialCatalog::GetByGroup(MaterialList *out, uint32_t group, const std
 void cTSMaterialCatalog::AddEntry(void *entry)
 {
     if (!entry) return;
-    MaterialNameMap *names = mGroups[EntryGroup(entry)];
+    auto *const matEntry = static_cast<cITSModelMaterialEntry *>(entry);
+    MaterialNameMap *names = mGroups[matEntry->GetObjectGuid()];
     if (!names) {
         names = new MaterialNameMap;
-        mGroups[EntryGroup(entry)] = names;
+        mGroups[matEntry->GetObjectGuid()] = names;
     }
-    GZString text;
-    EntryName(entry, &text);
+    GZString text = matEntry->GetModelName();
     const std::string name = MaterialName(text.c_str(), std::strlen(text.c_str()));
     text = GZString();
     MaterialList *list = (*names)[name];
@@ -406,24 +377,23 @@ void cTSMaterialCatalog::AddEntry(void *entry)
     }
     bool found = false;
     for (void **at = list->mFirst; at != list->mLast; ++at) {
-        void *const other = *at;
-        if (other == entry) {
+        auto *const other = static_cast<cITSModelMaterialEntry *>(*at);
+        if (other == matEntry) {
             found = true;
             break;
         }
-        GZString mine, theirs;
-        EntrySecondName(entry, &mine);
-        EntrySecondName(other, &theirs);
+        const GZString mine = matEntry->GetSubsetName();
+        const GZString theirs = other->GetSubsetName();
         if (_stricmp(theirs.c_str(), mine.c_str()) == 0) {
-            void *const myResource = EntryResource(entry);
-            void *const theirResource = EntryResource(other);
-            const char *const myText = ResourceText(myResource);
-            if (_stricmp(ResourceText(theirResource), myText) == 0) found = true;
+            cITSModelMaterialEntryBase *const myResource = matEntry->GetMaterialBase();
+            cITSModelMaterialEntryBase *const theirResource = other->GetMaterialBase();
+            const char *const myText = myResource->GetName();
+            if (_stricmp(theirResource->GetName(), myText) == 0) found = true;
         }
         if (found) break;
     }
     if (!found) {
-        PushBackHeld(list, entry);
+        PushBackHeld(list, matEntry);
         ++mCount;
     }
     mNames[name] = list;
@@ -434,32 +404,26 @@ void cTSMaterialCatalog::AddEntry(void *entry)
 // not exist. The persist system comes from the framework, unchecked.
 bool cTSMaterialCatalog::OpenSegment(const char *path, void **out)
 {
-    cRZString file;
-    file.Construct(path);
+    cRZString file(path);
     bool opened = false;
     if (cRZFile::PathExists(*file.AsInterface())) {
         MaterialRef persist;
-        if (void *const framework = GetServiceObject()) {
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kPersistService, kPersistSystemIid, persist.AsPPVoid());
+        if (cIGZFrameWork *const framework = RZFramework()) {
+            framework->GetSystemService(kPersistService, kPersistSystemIid, persist.AsPPVoid());
         }
-        cRZFileName parts;
-        parts.Construct(&file);
+        cRZFileName parts(file);
         cRZString directory;
         parts.GetDrivePath(&directory);
-        // 0x1c8674 (cRZFileName, not ours yet): the name part, split from the full path when it is still empty.
-        cRZString *const name = OriginalFunction<cRZString *(__thiscall *)(cRZFileName *), 0x1c8674>()(&parts);
+        cRZString *const name = parts.GetNameSplit();
         opened = uint8_t(As<ifaces::cITSPersistSystem>(persist.Get())->OpenSegment(kSegmentIid, out, 2, &directory, name, 1, 1)) != 0;
-        directory.Destruct();
-        parts.Destruct();
     }
-    file.Destruct();
     return opened;
 }
 
-// 0xd05900: a new packed-file segment (COM class 0xa079ce1b) set up in the existing directory `directory` (its numbered
-// slots with the original's arguments; the material type labelled "matle"), added to the resource manager, loaded
-// (LoadSegment through the vtable) and handed out as interface 0x656b8f0c (the answer); false when the directory does not
-// exist or the class cannot be made.
+// 0xd05900: a new directory-files segment (COM class 0xa079ce1b, cIGZPersistDBSegmentDirectoryFiles) set up in the existing
+// directory `directory` (the material type labelled "matle"), added to the resource manager, loaded (LoadSegment through
+// the vtable) and handed out as interface 0x656b8f0c (the answer); false when the directory does not exist or the class
+// cannot be made.
 bool cTSMaterialCatalog::CreateSegment(const char *directory, void **out)
 {
     cRZString path;
@@ -467,26 +431,26 @@ bool cTSMaterialCatalog::CreateSegment(const char *directory, void **out)
     bool created = false;
     if (as2::DirectoryExists(&path)) {
         MaterialRef segment;
-        auto *const com = As<ifaces::cIGZCOM>(GetDirectorFrameworkObject());
-        if (uint8_t(com->GetClassObject(kSegmentClass, kSegmentClassIid, segment.AsPPVoid()))) {
-            void *const s = segment.Get();
-            RawSlot<15>(s, 1u, 1u);
-            RawSlot<16>(s, 1u);
-            void *const labels = RawSlot<12, void *>(s);
+        cIGZCOM *const com = GZCOM();
+        if (uint8_t(com->GetClassObject(kSegmentClass, cIGZPersistDBSegmentDirectoryFiles::kIid, segment.AsPPVoid()))) {
+            auto *const s = static_cast<cIGZPersistDBSegmentDirectoryFiles *>(segment.Get());
+            s->SetHexInstanceDigits(true, true);
+            s->SetHashNameInstances(true);
+            cIGZPersistRESIDtoExtensionMap *const labels = s->GetExtensionMap();
             cRZString label;
             label.Construct(kPackageLabel);
-            RawSlot<3>(labels, kMaterialType, &label);
+            labels->AddExtension(kMaterialType, *label.AsInterface());
             label.Destruct();
-            RawSlot<4>(s);
-            RawSlot<9>(s, &path);
-            RawSlot<6>(s, 1u, 1u);
-            RawSlot<18>(RawSlot<3, void *>(s), 0u);
-            RawSlot<29>(s, 1u);
-            RawSlot<28>(s, 1u);
-            auto *const manager = ResourceManager();
-            manager->AddSegment(RawSlot<3, ifaces::cIGZPersistDBSegment *>(s));
-            static_cast<cITSMaterialCatalog *>(this)->LoadSegment(RawSlot<3, void *>(s));
-            created = static_cast<cIGZUnknown *>(s)->QueryInterface(kSegmentIid, out);
+            s->Init();
+            s->SetPath(*path.AsInterface());
+            s->Open(true, true);
+            s->AsPersistDBSegment()->GetRecordCount(nullptr);
+            s->SetMatchResourceZero(true);
+            s->SetMatchInstanceOnly(true);
+            cIGZPersistResourceManager *const manager = ResourceManager();
+            manager->AddSegment(s->AsPersistDBSegment());
+            static_cast<cITSMaterialCatalog *>(this)->LoadSegment(s->AsPersistDBSegment());
+            created = s->QueryInterface(kSegmentIid, out);
         }
     }
     path.Destruct();
@@ -497,10 +461,10 @@ bool cTSMaterialCatalog::CreateSegment(const char *directory, void **out)
 
 void cTSMaterialCatalog::LoadKey(const MaterialKey *key)
 {
-    auto *const manager = ResourceManager();
+    cIGZPersistResourceManager *const manager = ResourceManager();
     MaterialRef resource;
-    if (!manager->GetResource(key, kMaterialResourceIid, resource.AsPPVoid(), 0, 0)) return;
-    if (ResourceKind(resource.Get()) != 1) return;
+    if (!static_cast<uint8_t>(manager->GetResource(*AsResourceKey(key), kMaterialResourceIid, resource.AsPPVoid(), 0, 0))) return;
+    if (static_cast<cITSModelMaterialEntryBase *>(resource.Get())->GetMaterialType() != 1) return;
     MaterialRef entry;
     resource->QueryInterface(kMaterialEntryIid, entry.AsPPVoid());
     static_cast<cITSMaterialCatalog *>(this)->AddEntry(entry.Get());
@@ -509,12 +473,12 @@ void cTSMaterialCatalog::LoadKey(const MaterialKey *key)
 bool cTSMaterialCatalog::OpenDefaultSegments()
 {
     MaterialRef persist; // asked for and not used
-    if (void *const framework = GetServiceObject()) {
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kPersistService, kPersistSystemIid, persist.AsPPVoid());
+    if (cIGZFrameWork *const framework = RZFramework()) {
+        framework->GetSystemService(kPersistService, kPersistSystemIid, persist.AsPPVoid());
     }
     bool any = false;
     GZStringList directories;
-    appinit::CommonImplSlot5(kContentDirectories, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&directories)), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionList(kContentDirectories, &directories, 1, 0, 0xffffffffu);
     for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
         const std::string folder(it->c_str());
         std::string package(it->c_str());
@@ -533,14 +497,13 @@ void cTSMaterialCatalog::AppendMatching(MaterialList *out, const MaterialList *l
 {
     if (!list) return;
     for (void **at = list->mFirst; at != list->mLast; ++at) {
-        void *const entry = *at;
+        auto *const entry = static_cast<cITSModelMaterialEntry *>(*at);
         bool match = true;
         if (nameFilter) {
-            GZString second;
-            EntrySecondName(entry, &second);
+            const GZString second = entry->GetSubsetName();
             match = _stricmp(nameFilter->c_str(), second.c_str()) == 0;
         }
-        if (match && keyFilter) match = std::memcmp(keyFilter, ResourceKeyWords(EntryResource(entry)), 16) == 0;
+        if (match && keyFilter) match = std::memcmp(keyFilter, entry->GetMaterialBase()->GetCreator(), 16) == 0;
         if (match) PushBackHeld(out, entry);
     }
 }

@@ -8,15 +8,15 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGraphicSystemDX.h"
 #include "ifaces/cIPixelFormat.h"
+#include "ifaces/cIPixelFormatDXT.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 namespace nRZGraphic4 {
 
 namespace {
 
 constexpr uint32_t kGraphicServiceId = 0x85522803, kGraphicServiceIid = 0xc55289ba;
-constexpr uint32_t kSlotGetBlockBytes = 16; // the DXT formats' bytes per 4 x 4 block
 
 ifaces::cIPixelFormat *Format(void *format) { return As<ifaces::cIPixelFormat>(format); }
 
@@ -25,27 +25,28 @@ ifaces::cIPixelFormat *Format(void *format) { return As<ifaces::cIPixelFormat>(f
 // anything draws.
 IDirect3DDevice9 *NullDevice(RZAutoRef &holder)
 {
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &holder.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kGraphicServiceId, kGraphicServiceIid, &holder.mObject);
     return static_cast<IDirect3DDevice9 *>(As<ifaces::cIGraphicSystemDX>(holder.mObject)->GetNullDevice());
 }
 
 // The swap both lockable faces do: the lock holds the surface (counted), the one it held before let go.
 void Hold(cSurfaceLock *lock, cMemBlockAsSurface *self)
 {
-    if (lock->surface == static_cast<nGZGraphic4::cILockableSurface *>(self)) return;
+    cILockableSurface *const surface = self;
+    if (lock->surface == surface) return;
     self->AddRef();
-    void *const held = lock->surface;
-    lock->surface = static_cast<nGZGraphic4::cILockableSurface *>(self);
-    if (held) static_cast<cIGZUnknown *>(held)->Release();
+    cILockableSurface *const held = lock->surface;
+    lock->surface = surface;
+    if (held) held->Release();
 }
 
 // The lock emptied (an empty rectangle, or Unlock): the surface let go, nothing locked.
 void Empty(cSurfaceLock *lock)
 {
-    if (void *const held = lock->surface) {
+    if (cILockableSurface *const held = lock->surface) {
         lock->surface = nullptr;
-        static_cast<cIGZUnknown *>(held)->Release();
+        held->Release();
     }
     lock->rect = RECT{}; // ORIGINAL-BUG: the original copies an uninitialised local rectangle here
     lock->bits = nullptr;
@@ -66,7 +67,7 @@ cMemBlockAsSurfaceImpl::cMemBlockAsSurfaceImpl(void *bits, void *format, uint32_
 {
     void *dxt = nullptr;
     if (static_cast<cIGZUnknown *>(format)->QueryInterface(nGZGraphic4::kIidDXT, &dxt))
-        mBlockBytes = VirtualCall<uint32_t(__thiscall *)(void *), kSlotGetBlockBytes>(dxt);
+        mBlockBytes = As<ifaces::cIPixelFormatDXT>(dxt)->GetBlockBytes();
     if (dxt) static_cast<cIGZUnknown *>(dxt)->Release();
 }
 
@@ -182,6 +183,8 @@ bool cMemBlockAsSurface::QueryInterface(uint32_t riid, void **out)
         return true;
     case nGZGraphic4::kIidD3DSurface:
     case nGZGraphic4::kIidD3DResource:
+        // ORIGINAL-BUG: the D3D face is handed out borrowed, not counted (a QueryInterface should AddRef; the original
+        // and cSurfaceDX do not, and every caller relies on that).
         *out = static_cast<IDirect3DSurface9 *>(mImpl);
         return mImpl != nullptr;
     default:
@@ -340,6 +343,8 @@ bool cMemBlockAsTexture::QueryInterface(uint32_t riid, void **out)
     case nGZGraphic4::kIidD3DBaseTexture:
     case nGZGraphic4::kIidD3DTexture:
     case nGZGraphic4::kIidD3DResource:
+        // ORIGINAL-BUG: the D3D face is handed out borrowed, not counted (a QueryInterface should AddRef; the original
+        // and cTextureDX do not, and every caller relies on that).
         *out = static_cast<IDirect3DTexture9 *>(mImpl);
         return mImpl != nullptr;
     default:

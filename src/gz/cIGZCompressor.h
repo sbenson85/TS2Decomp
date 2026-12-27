@@ -5,8 +5,8 @@
 #include <cstdint>
 
 // The game's compression interface (RTTI cIGZCompressor; db/interface-slots.jsonl, checked against cRZFastCompression3's
-// vtable 0xe61b48 and the member list in rz/cRZFastCompression3.h). Implemented by rzface::cRZFastCompression3
-// (cRZFastCompression3's own vtable), which adds the deleting destructor at slot 9.
+// vtable 0xe61b48 and the member list in rz/cRZFastCompression3.h). Implemented by cRZFastCompression3, which adds its
+// virtual destructor at slot 9 (the interface declares none).
 class cIGZCompressor : public cIGZUnknown {
 public:
     virtual bool CompressData(const void *src, uint32_t srcLength, void *dst, uint32_t *dstLength) = 0; // slot 3

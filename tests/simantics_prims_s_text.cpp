@@ -1,7 +1,9 @@
 // Cinematic (0x585590), UIEffect (0x5a7c60), MakeActionString (0x59d740) and the text copy helper (0x26be10).
 // Fixture: tests/simantics_prims_s_text.h. The string loaders (0x1d0fb0, 0x1d0df0, 0x1d0e90, 0x1d1000: ours on one side, the original on the other, both against the
-// fixture's fake string service), the cached service getters and the UI manager helpers run on both sides.
+// fixture's fake string service), the cached service getters and the checked-interaction helpers run on both sides.
 #include "simantics_prims_s_text.h"
+#include "code_patch.h"
+#include "simantics/ActionStringInteraction.h"
 #include "simantics/AutonomyHelpers.h"
 
 #include <string>
@@ -45,8 +47,9 @@ DIFF_TEST(PrimS_AssignText, 0x26be10)
 
 namespace {
 
-// The cinematic service's slot 27: (text, target, flag, flag, flag, flag, int *error). Logs the text, answers from the
-// script and writes the error code.
+// The cinematic service's slot 27 (cITSSGSystem::SetUpCinematic, 0x2530c0): (text, target, uint8_t f1..f4, int *error).
+// Narrowing (lane 261213zb): SetUpCinematic takes 1-byte uint8_t flags, so log only the low byte of f1..f4
+// (MSVC leaves the upper 24 bits of pushed uint8_t stack slots undefined).
 uint32_t __fastcall Svc27(void *self, void *, const char *text, uint32_t target, uint32_t f1, uint32_t f2, uint32_t f3, uint32_t f4, int32_t *error)
 {
     Tick();
@@ -54,7 +57,7 @@ uint32_t __fastcall Svc27(void *self, void *, const char *text, uint32_t target,
     gTrace.push_back(27u << 8 | 7u);
     gTrace.push_back(static_cast<uint32_t>(std::strlen(text)));
     for (const char *p = text; *p; ++p) gTrace.push_back(static_cast<uint8_t>(*p));
-    gTrace.insert(gTrace.end(), {Norm(target), f1, f2, f3, f4, error ? 1u : 0u});
+    gTrace.insert(gTrace.end(), {Norm(target), f1 & 0xffu, f2 & 0xffu, f3 & 0xffu, f4 & 0xffu, error ? 1u : 0u});
     if (error) *error = static_cast<int32_t>(Scripted(self, 1027));
     return Scripted(self, 27);
 }
@@ -65,7 +68,7 @@ void Build7B(World &w, uint32_t seed)
     Base(w, seed, r);
     SetParam(w, r);
     gNullUi = false;
-    gManagerOn = false;
+    gCheckRunning = false;
     BuildLocale(w, r);
     BuildStrings(w, r, 1);
     Fake &ctx = w.fk[0], &table = w.fk[3], &object = w.fk[8], &target = w.fk[9], &service = w.fk[12];
@@ -110,7 +113,7 @@ void Build22(World &w, uint32_t seed)
     Base(w, seed, r);
     SetParam(w, r);
     gNullUi = false; // a null cache would make the getter (0x20e031) look the service up
-    gManagerOn = false;
+    gCheckRunning = false;
     BuildLocale(w, r);
     BuildStrings(w, r, 2);
     Fake &ui = w.fk[12], &t = w.fk[9], &target = w.fk[8], &director = w.fk[13], &registry = w.fk[6], &outer = w.fk[7];
@@ -196,7 +199,7 @@ void Build32(World &w, uint32_t seed)
     Base(w, seed, r);
     SetParam(w, r);
     gNullUi = false;
-    gManagerOn = (r() % 3 == 0);
+    gCheckRunning = (r() % 3 == 0);
     BuildLocale(w, r);
     BuildStrings(w, r, 4);
     Fake &ctx = w.fk[0], &frame = w.fk[1], &table = w.fk[3], &iface = w.fk[6], &display = w.fk[7], &object = w.fk[8], &manager = w.fk[13];
@@ -221,8 +224,8 @@ void Build32(World &w, uint32_t seed)
     Use(w.vtThis, 19, 1);
     RetValue(&w.obj, 19, (r() % 4 == 0) ? 0u : static_cast<uint32_t>(r()), w);
 
-    // this slot 0: QueryInterface, the answer from a separate script. With the UI manager present and the answer yes,
-    // the handler calls the display code 0x4526a0, which the test redirects to a recording stub.
+    // this slot 0: QueryInterface, the answer from a separate script. With a check running (the checked interaction
+    // set) and the answer yes, the handler calls the display code 0x4526a0, which the test redirects to a recording stub.
     w.vtThis[0] = reinterpret_cast<void *>(&QiS);
     // (the handlers use the object whenever the answer is yes: the original crashes on a yes without an object)
     const bool haveIface = r() % 6 != 0;
@@ -247,11 +250,12 @@ void Build32(World &w, uint32_t seed)
     Use(manager.vt, 72, 2);
 }
 
-// The display call 0x4526a0 (__cdecl: text, block*, interface object, flag, flag), reached when the UI manager exists
-// and this answers the interface query: a recording stub takes its place in the mapped image for the test, so the
-// original handler and ours both call it. The flags are dwords with only the low byte meaningful; the upper bytes are
-// leftovers of the frame slots the compiler reused (the table pointer or the entry, and the param pointer): the
-// stub records them against what the world makes of them.
+// The display call 0x4526a0 (__cdecl: text, block*, interface object, flag, flag), reached while an interaction is checked
+// and this answers the interface query: a recording stub takes its place and our AddActionStringInteraction's for the test, so
+// the original handler and ours both call it.
+// Narrowing (lane 261213zb): 0x4526a0 only forwards flagA/flagB to cTSInteraction::SetFlag12 (slot 58) and SetFlag13
+// (slot 60), both 1-byte bool setters; the upper 24 bits in the original were reused stack-slot leftovers never read by
+// 0x4526a0, so only the low byte (flagA & 0xff, flagB & 0xff) is compared.
 void __cdecl Stub4526a0(const char *text, const uint16_t *block, void *object, uint32_t flagA, uint32_t flagB)
 {
     Tick();
@@ -259,10 +263,6 @@ void __cdecl Stub4526a0(const char *text, const uint16_t *block, void *object, u
     gTrace.push_back(static_cast<uint32_t>(std::strlen(text)));
     for (const char *p = text; *p; ++p) gTrace.push_back(static_cast<uint8_t>(*p));
     gTrace.insert(gTrace.end(), {block[0], block[1], block[2], block[3], Norm(reinterpret_cast<uint32_t>(object)), flagA & 0xff, flagB & 0xff});
-    const uint32_t tableHigh = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gW->fk[3])) & ~0xffu;
-    const uint32_t paramHigh = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gW->param)) & ~0xffu;
-    gTrace.push_back((flagA & ~0xffu) == tableHigh ? 0xA0001u : (flagA & ~0xffu));
-    gTrace.push_back((flagB & ~0xffu) == paramHigh ? 0xB0001u : (flagB & ~0xffu));
 }
 
 // 0x4529b0 (__cdecl, one argument) stores the argument in a game global; redirected too so the call is observable.
@@ -295,7 +295,7 @@ struct Redirect {
 DIFF_TEST(PrimS_Prim32, 0x59d740)
 {
     TextFixture fixture(ctx);
-    Redirect display(ctx, 0x4526a0, reinterpret_cast<void *>(&Stub4526a0));
+    shape::StandIn display(0x4526a0, &AddActionStringInteraction, &Stub4526a0);
     Redirect shown(ctx, 0x4529b0, reinterpret_cast<void *>(&Stub4529b0));
     Redirect shownOurs(reinterpret_cast<void *>(&SetActionStringShown), reinterpret_cast<void *>(&Stub4529b0));
     Stats st = RunHandler(ctx, "Prim32", 0x59d740, 60000, Build32, [](PrimMidObject *o, void *f, const PrimParamView *p) { return Self(o)->Prim32(f, p); });

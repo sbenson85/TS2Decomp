@@ -17,7 +17,7 @@ namespace {
 // The persist system (service 0x056b906e, cITSPersistSystem 0x9af5e924) from its cached getter (0xb390c0).
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 ifaces::cIGZPersistResourceManager *ResourceManager(ifaces::cITSPersistSystem *persist)
@@ -172,7 +172,7 @@ uint8_t cTSGameTipService::SetTipTexts(cITSGameTip *tip, const cIGZString *text0
     if (!tip || !mStrings) return 0;
     // The table's string `id` replaced by `text` unless it already holds that text.
     auto update = [this](ContentString &current, uint32_t id, const cIGZString *text) {
-        if (mStrings->GetStringInto(current.Interface(), id, -1) && current.s.IsEqualForward(*text, true)) return false;
+        if (mStrings->GetStringInto(current.Interface(), id, -1) && current.s.IsEqual(*text, true)) return false;
         mStrings->SetString(const_cast<cIGZString *>(text), id, -1);
         return true;
     };
@@ -301,5 +301,5 @@ void cTSGameTipService::CreateDefaultTips()
 // 0xb39020
 cITSGameTipService *GetGameTipService()
 {
-    return static_cast<cITSGameTipService *>(CachedServiceGetter<0x10faf8c, cTSGameTipService::kServiceId, cTSGameTipService::kIid>());
+    return CachedService<cITSGameTipService, ts2_rva_10faf8c, cTSGameTipService::kServiceId, cTSGameTipService::kIid>();
 }

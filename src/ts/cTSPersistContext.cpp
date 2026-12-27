@@ -1,29 +1,23 @@
 #include "ts/cTSPersistContext.h"
-#include "game/game.h"
 #include "game/vtable.h"
-#include "rz/cRZRefCount.h"
-#include "rz/RZFrameworkHelpers.h"
+#include "ts/cTSPersistSystem.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cITSPersistSystem.h"
 #include "rz/ServiceGetters.h"
+#include "simantics/PrimGenericSimCall.h" // Key16
 
 #include <algorithm>
-#include <cstdint>
-#include <memory>
+#include <bit>
 #include <new>
 #include <vector>
 
-namespace {
+cTSPersistContext::cTSPersistContext() = default;
+cTSPersistContext::~cTSPersistContext() = default;
 
-template <typename T> T &At(const void *base, intptr_t offset)
-{
-    return *reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(base) + offset);
-}
-
-} // namespace
-
-bool cTSPersistContext::vf9(const uint32_t *group)
+bool cTSPersistContext::RemoveGroup(const uint32_t *group)
 {
     bool removed = false;
-    Index &index = Map();
+    Index &index = mIndex;
     for (auto it = index.begin(); it != index.end();) {
         if (it->first.mWords[1] == *group) {
             it = index.erase(it);
@@ -35,91 +29,62 @@ bool cTSPersistContext::vf9(const uint32_t *group)
     return removed;
 }
 
-// ---- The resource index (lane NN) ---------------------------------------------------------------------------
-
 namespace {
 
 using Key = PersistKey;
 using Entry = cTSPersistContext::Entry;
 
-constexpr uint32_t kSelfIid = 0x105231cf;
 constexpr uint32_t kStateIid = 0x456b8543;
 constexpr uint32_t kLoadIid = 0x456b8f1d;
 
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-using NoArgRet8 = uint8_t(__thiscall *)(void *);
-using QueryFn = bool(__thiscall *)(void *, uint32_t, void **);
-
-// The resource manager: the cached service at 0x10faf6c (0xb390c0).
-void *Manager()
+// The persist system: the cached service at 0x10faf6c (0xb390c0).
+ifaces::cITSPersistSystem *PersistSystem()
 {
-    return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-}
-
-bool StateDirty(void *state)
-{
-    return VirtualCall<NoArgRet8, 14>(state) != 0;
+    return static_cast<ifaces::cITSPersistSystem *>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 } // namespace
 
-cTSPersistContext::Counted::~Counted() noexcept(false)
-{
-    if (mObject != nullptr) VirtualCall<NoArgRet32, 2>(mObject);
-}
-
-void cTSPersistContext::Counted::Hold(void *object)
-{
-    mObject = object;
-    VirtualCall<NoArgRet32, 1>(object);
-}
-
 bool cTSPersistContext::QueryInterface(uint32_t iid, void **out)
 {
     if (out == nullptr) return false;
-    if (iid != kSelfIid)
-        return reinterpret_cast<RZUnknownQueryInterface *>(reinterpret_cast<uintptr_t>(this) + 4)->QueryInterfaceUnknown(iid, out);
+    if (iid != kIdContext) return cRZUnknown::QueryInterface(iid, out);
     *out = this;
-    ++At<uint32_t>(this, 8); // the cRZUnknown base's count (folded AddRef 0x148fb0 on +4)
+    cRZUnknown::AddRef();
     return true;
 }
 
 uint8_t cTSPersistContext::GetResource(const Key *key, uint32_t iid, void **out)
 {
-    if (VirtualCall<uint8_t(__thiscall *)(void *, const Key *, uint32_t, void **), 7>(this, key, iid, out) != 0) return 1;
-    Counted loaded;
-    void *manager = Manager();
+    if (FindIndexedResource(key, iid, out) != 0) return 1;
+    cRZAutoRefCount<cIGZPersistResource> loaded;
     uint8_t found = 0;
-    if (VirtualCall<bool(__thiscall *)(void *, const Key *, uint32_t, void **, uint32_t, uint32_t), 5>(
-            manager, key, kLoadIid, loaded.Out(), 0, 0)) {
-        found = VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(loaded.Get(), iid, out);
-        if (found != 0)
-            VirtualCall<bool(__thiscall *)(void *, void *, uint32_t, uint32_t, uint32_t), 4>(this, loaded.Get(), 0, 0, 0xffffffffu);
+    if (PersistSystem()->GetResource(As<const Key16>(key), kLoadIid, loaded.AsPPVoid(), 0, 0)) {
+        found = loaded->QueryInterface(iid, out);
+        if (found != 0) AddResource(loaded.Get(), 0, 0, 0xffffffffu);
     }
     return found;
 }
 
-bool cTSPersistContext::AddResource(void *resource, uint8_t dirty, uint32_t priority, uint32_t mask)
+bool cTSPersistContext::AddResource(cIGZPersistResource *resource, uint8_t dirty, uint32_t priority, uint32_t mask)
 {
     if (resource == nullptr) return false;
-    Key key;
-    VirtualCall<void *(__thiscall *)(void *, Key *), 3>(resource, &key);
-    if (VirtualCall<bool(__thiscall *)(void *, Key *), 8>(this, &key)) return false;
-    Entry &entry = Map().try_emplace(key).first->second;
+    const Key key = std::bit_cast<Key>(resource->GetKey());
+    if (HasResource(&key)) return false;
+    Entry &entry = mIndex.try_emplace(key).first->second;
     entry.mDirty = dirty;
     entry.mPriority = priority;
     entry.mMask = mask;
     // The entry is new (the key was not indexed), so both references are empty: the original's assignment of the
     // resource and reset of the state face release nothing.
-    entry.mResource.Hold(resource);
-    if (VirtualCall<QueryFn, 0>(resource, kStateIid, entry.mState.Out()))
-        entry.mDirty |= VirtualCall<NoArgRet8, 14>(entry.mState.Get());
+    entry.mResource = resource;
+    if (resource->QueryInterface(kStateIid, entry.mState.AsPPVoid())) entry.mDirty |= entry.mState->IsDirty();
     return true;
 }
 
 bool cTSPersistContext::RemoveResource(const Key *key)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return false;
     index.erase(found);
@@ -128,49 +93,49 @@ bool cTSPersistContext::RemoveResource(const Key *key)
 
 uint8_t cTSPersistContext::DeleteResource(const Key *key)
 {
-    const uint8_t removed = VirtualCall<uint8_t(__thiscall *)(void *, const Key *), 5>(this, key);
-    const uint8_t deleted = VirtualCall<uint8_t(__thiscall *)(void *, const Key *), 17>(Manager(), key);
+    const uint8_t removed = RemoveResource(key);
+    const uint8_t deleted = As<cITSPersistSystem>(PersistSystem())->DeleteResource(As<const cGZPersistResourceKey>(key));
     return deleted | removed;
 }
 
 uint8_t cTSPersistContext::FindIndexedResource(const Key *key, uint32_t iid, void **out)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return 0;
-    return VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(found->second.mResource.Get(), iid, out);
+    return found->second.mResource->QueryInterface(iid, out);
 }
 
 bool cTSPersistContext::HasResource(const Key *key)
 {
-    return Map().find(*key) != Map().end();
+    return mIndex.find(*key) != mIndex.end();
 }
 
 bool cTSPersistContext::SetDirty(const Key *key, uint32_t dirty)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return false;
     Entry &entry = found->second;
     entry.mDirty = static_cast<uint8_t>(dirty);
-    if (entry.mState.Get() != nullptr) VirtualCall<void(__thiscall *)(void *, uint32_t), 15>(entry.mState.Get(), dirty);
+    if (entry.mState) entry.mState->SetDirty(dirty);
     return true;
 }
 
 bool cTSPersistContext::GetDirty(const Key *key, uint8_t *out)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return false;
     const Entry &entry = found->second;
     *out = entry.mDirty;
-    if (entry.mState.Get() != nullptr) *out = VirtualCall<NoArgRet8, 14>(entry.mState.Get());
+    if (entry.mState) *out = entry.mState->IsDirty();
     return true;
 }
 
 bool cTSPersistContext::SetMask(const Key *key, uint32_t mask)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return false;
     found->second.mMask = mask;
@@ -179,7 +144,7 @@ bool cTSPersistContext::SetMask(const Key *key, uint32_t mask)
 
 bool cTSPersistContext::GetMask(const Key *key, uint32_t *out)
 {
-    Index &index = Map();
+    Index &index = mIndex;
     const auto found = index.find(*key);
     if (found == index.end()) return false;
     *out = found->second.mMask;
@@ -189,41 +154,39 @@ bool cTSPersistContext::GetMask(const Key *key, uint32_t *out)
 uint8_t cTSPersistContext::Save(uint8_t force, uint32_t mask)
 {
     uint8_t all = 1; // and'ed bitwise with each save's al, as the original does
-    void *manager = Manager();
-    VirtualCall<NoArgRet32, 3>(manager); // its result is not used
+    ifaces::cITSPersistSystem *system = PersistSystem();
+    system->GetResourceManager(); // its result is not used
     std::vector<Entry *> chosen;
-    Index &index = Map();
+    Index &index = mIndex;
     if (index.size() != 0) chosen.reserve(index.size());
     for (auto &item : index) {
         Entry &entry = item.second;
         if ((entry.mMask & mask) != entry.mMask) continue;
-        if (force || entry.mDirty || (entry.mState.Get() != nullptr && StateDirty(entry.mState.Get()))) chosen.push_back(&entry);
+        if (force || entry.mDirty || (entry.mState && entry.mState->IsDirty() != 0)) chosen.push_back(&entry);
     }
     std::sort(chosen.begin(), chosen.end(), [](const Entry *a, const Entry *b) {
-        return a != nullptr && b != nullptr && static_cast<int32_t>(a->mPriority) < static_cast<int32_t>(b->mPriority);
+        return static_cast<int32_t>(a->mPriority) < static_cast<int32_t>(b->mPriority);
     });
     for (Entry *entry : chosen) {
-        const uint8_t saved =
-            VirtualCall<uint8_t(__thiscall *)(void *, void *, uint32_t), 16>(manager, entry->mResource.Get(), 0);
+        const uint8_t saved = system->SaveResource(As<ifaces::cIGZPersistResource>(entry->mResource.Get()), nullptr);
         all &= saved;
         entry->mDirty = saved == 0;
-        if (entry->mState.Get() != nullptr)
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 15>(entry->mState.Get(), saved == 0 ? 1u : 0u);
+        if (entry->mState) entry->mState->SetDirty(saved == 0 ? 1u : 0u);
     }
     return all;
 }
 
 bool cTSPersistContext::Clear()
 {
-    Map().clear();
+    mIndex.clear();
     return true;
 }
 
 uint8_t cTSPersistContext::ReleaseResources(uint32_t mask)
 {
     uint8_t all = 1; // and'ed bitwise with each hand-over's al
-    void *target = reinterpret_cast<void *>(static_cast<uintptr_t>(VirtualCall<NoArgRet32, 3>(Manager())));
-    Index &index = Map();
+    ifaces::PersistResourceManager *target = PersistSystem()->GetResourceManager();
+    Index &index = mIndex;
     for (auto it = index.begin(); it != index.end();) {
         Key copy = it->first;
         const Entry &entry = it->second;
@@ -231,18 +194,90 @@ uint8_t cTSPersistContext::ReleaseResources(uint32_t mask)
             ++it;
             continue;
         }
-        all &= VirtualCall<uint8_t(__thiscall *)(void *, Key *), 10>(target, &copy);
+        all &= target->ForgetResource(&copy);
         it = index.erase(it);
     }
     return all;
 }
 
-cTSPersistContext *cTSPersistContext::DeletingDestructor(uint32_t flags)
+bool __fastcall cTSPersistContextAdapters::QueryInterface(Self *self, void *, uint32_t iid, void **out)
 {
-    At<const void *>(this, 0) = GameAddress(kVTable);
-    At<const void *>(this, 4) = GameAddress(kSubVTable);
-    std::destroy_at(&Map());
-    reinterpret_cast<cRZUnknown *>(reinterpret_cast<uintptr_t>(this) + 4)->Destruct();
-    if (flags & 1) ::operator delete(this, kObjectSize);
-    return this;
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::QueryInterface(iid, out);
+}
+
+uint8_t __fastcall cTSPersistContextAdapters::GetResource(Self *self, void *, const PersistKey *key, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::GetResource(key, iid, out);
+}
+
+bool __fastcall cTSPersistContextAdapters::AddResource(Self *self, void *, cIGZPersistResource *resource, uint8_t dirty, uint32_t priority, uint32_t mask)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::AddResource(resource, dirty, priority, mask);
+}
+
+bool __fastcall cTSPersistContextAdapters::RemoveResource(Self *self, void *, const PersistKey *key)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::RemoveResource(key);
+}
+
+uint8_t __fastcall cTSPersistContextAdapters::DeleteResource(Self *self, void *, const PersistKey *key)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::DeleteResource(key);
+}
+
+uint8_t __fastcall cTSPersistContextAdapters::FindIndexedResource(Self *self, void *, const PersistKey *key, uint32_t iid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::FindIndexedResource(key, iid, out);
+}
+
+bool __fastcall cTSPersistContextAdapters::HasResource(Self *self, void *, const PersistKey *key)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::HasResource(key);
+}
+
+bool __fastcall cTSPersistContextAdapters::RemoveGroup(Self *self, void *, const uint32_t *group)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::RemoveGroup(group);
+}
+
+bool __fastcall cTSPersistContextAdapters::SetDirty(Self *self, void *, const PersistKey *key, uint32_t dirty)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::SetDirty(key, dirty);
+}
+
+bool __fastcall cTSPersistContextAdapters::GetDirty(Self *self, void *, const PersistKey *key, uint8_t *out)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::GetDirty(key, out);
+}
+
+bool __fastcall cTSPersistContextAdapters::SetMask(Self *self, void *, const PersistKey *key, uint32_t mask)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::SetMask(key, mask);
+}
+
+bool __fastcall cTSPersistContextAdapters::GetMask(Self *self, void *, const PersistKey *key, uint32_t *out)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::GetMask(key, out);
+}
+
+uint8_t __fastcall cTSPersistContextAdapters::Save(Self *self, void *, uint8_t force, uint32_t mask)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::Save(force, mask);
+}
+
+bool __fastcall cTSPersistContextAdapters::Clear(Self *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::Clear();
+}
+
+uint8_t __fastcall cTSPersistContextAdapters::ReleaseResources(Self *self, void *, uint32_t mask)
+{
+    [[msvc::forceinline_calls]] return self->cTSPersistContext::ReleaseResources(mask);
+}
+
+cTSPersistContext *__fastcall cTSPersistContextAdapters::DeletingDestructor(Self *self, void *, uint32_t flags)
+{
+    self->cTSPersistContext::~cTSPersistContext();
+    if (flags & 1) ::operator delete(self, sizeof(cTSPersistContext));
+    return self;
 }

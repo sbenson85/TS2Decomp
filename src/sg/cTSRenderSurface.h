@@ -80,7 +80,6 @@ public:
 // The render-targets command at +0x2c: the state's constructor and destructor as the original's inline code has them.
 struct cTargetsCommand : nGZGraphic4::cRenderTargetsState {
     cTargetsCommand();
-    ~cTargetsCommand();
     cTargetsCommand(const cTargetsCommand &) = delete;
     cTargetsCommand &operator=(const cTargetsCommand &) = delete;
 };
@@ -145,7 +144,7 @@ static_assert(offsetof(cTSRenderSurfaceImpl, mHasDepth) == 0x28);
 static_assert(offsetof(cTSRenderSurfaceImpl, mTargets) == 0x2c);
 static_assert(sizeof(cTSRenderSurfaceImpl) == 0x48);
 
-class cTSRenderBackbufferSurface final : public cTSRenderSurfaceImpl {
+class cTSRenderBackbufferSurface : public cTSRenderSurfaceImpl {
 public:
     cTSRenderBackbufferSurface() = default; // 0x36eb10
     ~cTSRenderBackbufferSurface() override = default; // 0x36f7f0 (slot 21: 0x36fbd0)
@@ -201,7 +200,7 @@ public:
 static_assert(offsetof(cTSRenderTargetSurface, mTarget) == 0x6c);
 static_assert(sizeof(cTSRenderTargetSurface) == 0x74);
 
-class cTSRenderTextureSurface final : public cTSRenderTargetSurface {
+class cTSRenderTextureSurface : public cTSRenderTargetSurface {
 public:
     cTSRenderTextureSurface() = default; // 0x36ec70
     ~cTSRenderTextureSurface() override = default; // 0x36f930 (slot 21: 0x36fc10)

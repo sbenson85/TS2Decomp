@@ -84,7 +84,7 @@ All CRT or CRT-adjacent; none is game logic except the 9th:
 Entry 1 is CRT (0x824715: `_set_new_mode`, onexit setup). Entries 2..800 are the game's own and sit
 in one compiler-generated block, **0x136e60..0x1409ff** (798 of the 800). Only 23 of the 800 have a
 function record in `db/functions.jsonl` (Ghidra did not create the small stubs), so
-`candidates.py`/reachability cannot see them today (see "Tool and brief notes"). What they build,
+`tools/archive/candidates.py`/reachability cannot see them today (see "Tool and brief notes"). What they build,
 by shape (my classification of the initialiser bodies; counts are initialisers):
 
 | Count | Initialiser shape | What it is | Status of the called code |
@@ -184,9 +184,9 @@ Single-instance and the crash handler are in the *app constructor* (0xc26147), n
 | app director | `cTSAppFWCOMDirector` | static 0x10fdf60, getter 0xc2be73, ctor 0xc2bba4 | on first use |
 | globals | `g_Framework` 0x10c9378 and 0x10c937c, `g_App` (cIGZApp interface) 0x10c9380, `g_ExitCode` 0x10c9384, `g_AppForMsgHook` 0x10fdfe8 | | set by 0xc2d0a8 |
 
-Framework accessors that the rest of the code uses everywhere: `GetFramework()` is 0x1427b5 (V,
-returns g_Framework; reached through the thunk 0x14323f), `GetDirectorFrameworkObject()` is
-0x1ae18d (V). Service lookup is framework slot 5 `GetSystemService(id, iid, void**)` (0x1428e2: find
+Framework accessors that the rest of the code uses everywhere: `RZFramework()` is 0x1427b5 (V,
+returns g_Framework as `cIGZFrameWork *`; reached through the thunk 0x14323f), `GZCOM()` is
+0x1ae18d (V, `cIGZCOM *`), `TSGlobals()` is 0x20ddfb (V, `cITSGlobals *`). Service lookup is framework slot 5 `GetSystemService(id, iid, void**)` (0x1428e2: find
 by id in the service map at fw+0x8c, then QueryInterface); the cached-getter templates
 `CachedServiceGetter<...>` (0xb390c0 and 7 more, V), `ScopedRef::AcquireFromService` (0x20dc91, V)
 and the `GetCachedSingleton*` helpers (0x20ddfb, 0x20de51, 0x20dde0, V) wrap it.
@@ -291,7 +291,7 @@ priority down, flag 1 (shutdown) from the lowest up. (Settled by the verified Bu
 ### 4.4 COM directors: how systems register their factories
 
 The engine is a set of statically linked "DLLs", each with a `cRZCOMDllDirector` subclass (43
-classes with RTTI vtables; `db/classes.jsonl` lists them all). A director's constructor (base ctor `cRZCOMDllDirector::Construct`
+classes with RTTI vtables; `db/classes.jsonl` lists them all). A director's constructor (base ctor `rz::cRZCOMDllDirector::cRZCOMDllDirector`
 0x1adffa, V; destructor 0x1ae048, V) registers its class factories with `AddCls(clsid, factory)`
 (0x1ae080; 0x1ae0ad is the variant with kind 2) and pulls in the directors it depends on with
 `AddDirector(sub)` (0x1ae0da: calls `sub->InitializeCOM(com, path)` with this director's cGZCOM, recurses into the sub's
@@ -430,34 +430,9 @@ code in `g_ExitCode` and returns. `AbortiveQuit` (slot 20, 0x142270) logs throug
 runs 0x142957 (the hooks' AbortiveQuit) and calls `exit()`. `RunApp` returns the exit code, WinMain runs `SteamAPI_Shutdown` and returns it, and the
 CRT runs the `atexit` list (static destructors in reverse registration order).
 
-## 6. What is already verified on this path
+## 6. Current status
 
-Refreshed by lane EC (2026-10-18), from `db/status` (hook shape: the original's vtables, our
-functions hooked onto their entries). Per group, verified / total:
-
-| Group | V / total | What is left |
-|---|---|---|
-| Framework (cGZFramework, cCTGFramework, Startup/Run/Shutdown, hook runners, band loops, MainLoop) | 70 / 76 | AbortiveQuit 0x142270 (calls `exit`), StdOut/StdErr/StdIn 0x143887/0x1437e7/0x143837 (stream classes 0x1b4dbe/0x1b4da6 not mapped), the command-line pair 0x143660/0x1427a7 (mapped; their callees are now verified) |
-| GZCOM (cGZCOM, cGZCOMLibrary) | 38 / 38 | CreateGuid/CreateGuids 0x145325/0x1453ab are not in the group (time-zone helpers) |
-| cRZCmdLine / cRZString | 34 / 34, 38 / 38 | |
-| COMDirectors (41 directors, data-driven) | 196 / 197 | the remaining OnStarts: nTSSG 0x2454c0, cTSAppFW 0xc2beec, cTSCAS 0xcb54a0, cTSCommon 0xcb5110, cTSPersist 0x1d3e20, cTSSim 0x416370, cTSUI 0x5b72e7; hooks-face overrides of cGZSound, cHitMan, cTSUI |
-| AppCtor / AppInit | 10 / 10, 14 / 14 | |
-| TSApp (cTSAppFW slots, cTSAppCommonImpl) | 30 / 46 | mapped (16): Init 0xc27c3e, Shutdown 0xc2a1e3, OnTick 0xc28fcc, PreFrameworkInit 0xc290d8, AddDynamicLibrariesHere 0xc26c30, AddApplicationServicesHere 0xc267fb, DoMessage 0xc27605, PreTranslateMessage 0xc296b4, SetupUserDataDirectories 0xc2a7de, and the cTSAppCommonImpl workers 0xca7230, 0xca5e80, 0xca69f0, 0xca5ed0, 0xca6200, 0xca75c0, 0xca6c10 |
-| WinMain / WinMainInfra | 21 / 23 + 4 replaced | WinMain 0xc2b87c (M; the CRT seam), RunApp 0xc2d23b (R) |
-| App services (12 constructors) | all V | the classes behind them are separate subsystems |
-
-Also verified: `cRZSystemService` ctor/dtor (0x1b9584, 0x1b95fe), `cGZAllocatorService`,
-`cRZCOMDllDirector` Construct/Destruct and slots, `GetCOMDirector`/`ConstructDirector`,
-`GetDirectorFrameworkObject`, `GetFramework`, `RZUnknownSlot::Assign`, `cRZCriticalSection`,
-`cRZRandom`. No status yet: the cGZFramework base slots 40..48 (0x142207, 0x14307f, 0x1425c7,
-0x142f87, 0x143133, 0x142662, 0x142ffb, 0x140fe0, 0x1435c2: never run, as the live object is a
-cCTGFramework, but a C++ base class needs them), the forwards and thunks of the three framework faces,
-the second cRZSystemService constructor 0x1b95bf (id, priority, tickPriority), 0x14107c
-(StartEngineDirectors), `entry` and `__scrt_common_main_seh`.
-
-None of it is in the standalone shape yet: every class above still installs the game's vtables. The
-headers for the shape and the split into lanes are in `docs/subsystems/startup.md` and
-`notes/feedback/EC.md`.
+Sections 0–5 remain the binary reference for the original startup sequence. The startup path itself is now owned and standalone: Milestones E (own startup + `cGZFramework`), G (zero hooks on startup), and H (standalone exe reaching the main menu without `Sims2EP9.exe`) are complete — see `docs/roadmap.md`, `docs/subsystems/startup.md`, and `tools/status.py` for live status.
 
 ## 7. Open questions
 
@@ -474,80 +449,3 @@ headers for the shape and the split into lanes are in `docs/subsystems/startup.m
   replace them (made absolute, created), unless `-userDataMode:develop`. Instances use these: host/instance.h.)
 * Exact class of the director at 0x5b6847, 0x1ab2c3, 0x1cb89d (added by 0x140ff3).
 * `0xc2d121`'s exception class to message mapping (four classes -> four strings at 0x10fda54..).
-
-## 8. Suggested order to own startup
-
-The startup path is shallow in code but wide in data: a small number of framework functions (a few
-KB) drive 43 directors, ~40 services and 800 static objects. The cheapest, most isolated pieces
-first:
-
-1. **The framework core (about 4 KB, high leverage).** `GZFrameWork_Startup/Run/Shutdown`
-   (0x144514, 0x1446ba, 0x14472b; ~700 B), the six hook runners (0x142b97, 0x142ad7, 0x1429b7,
-   0x142b37, 0x142a17, 0x142a77; ~100 B each, identical shape: a table-driven test), `MainLoop`
-   (0xc2d9c5, 149 B), `OnIdle` (0x142dbb) and `OnTick` (0xc2d427), the six band loops (slots 41..46,
-   ~300 B each, shared shape), `GetSystemService` (0x1428e2), `AddSystemService` (0x14234f),
-   `AddHook`/`AddToTick`/`AddToOnIdle` and the removes. Everything they call is already verified or
-   library (`cRZCriticalSection`, `RZUnknownSlot`, `std::list`/`map`) apart from the framework state
-   itself, so this is class-lane work for `cGZFramework`/`cCTGFramework` (49 slots; done in the hook
-   shape since: 70 of 76 functions verified, section 6; next is the standalone shape, handoff in
-   `notes/feedback/EC.md`).
-   The exit code, state field, and global pointers are plain data.
-2. **The cRZSystemService family and the director base.** `cRZSystemService` is done; finish
-   `cRZCOMDllDirector` (QI, `InitializeCOM`, `EnumClassObjects`, `GetClassObject`, `CanUnloadNow`,
-   `AddCls` 0x1ae080/0x1ae0ad, `AddDirector` 0x1ae0da; 17 slots, mostly stubs shared with other
-   classes), then the 43 director classes as a **generator**: each director's constructor is "base
-   ctor, install vtables, N x `AddCls(clsid, factory)`, M x `AddDirector`", plus a small `OnStart`.
-   A table-driven test that diffs the registered (id, factory) pairs against the original's covers
-   them in bulk, in the spirit of the vtordisp approach.
-3. **WinMain and the CRT seam.** Reimplement `WinMain` (0xc2b87c) and `RunApp`/`RunFramework`
-   (0xc2d23b, 0xc2d0a8, 0xc2d121) around a decision about the crash reporter, the analytics POST
-   (0xc2df67) and Steam: crashpad (0xc2b206) and the analytics call are optional in a standalone
-   build, the Steam init (0xc2a358) is three import calls. `cRZCmdLine` (17 slots; the wide-to-narrow
-   conversion 0x1afc9d) is the dependency that matters here; `cRZMutex` (0xc6c85e) for
-   single-instance. `entry`/`__scrt_common_main_seh` are replaced by our own CRT start, which
-   removes the `_initterm` tables as the entry point and makes stage 3 (static data) concrete.
-4. **Static data (stage 3 seam).** Define the ~300 static objects whose constructors are already
-   verified in our source (pixel formats, CRC keys as `constexpr`, block pools, locks, RNGs, the
-   allocator) and drop their initialisers; the ~220 destructor-only initialisers disappear with them.
-   The static `cGZMadCowCOMDirector` is the first director to own.
-5. **The application services (0xc267fb).** A flat list of 12 constructors; each needs its class:
-   `nGZLog::cService` (with `cRZStdAdapter` / caption back-ends), `cGZTimerService`, `cGZRegistry`,
-   `cGZClipboardManager`, `cRZCallbackSystemService`, `cGZFileSystem`, `cRZNetManager` (low value),
-   `cTSGlobals`, `nTSWorld::cWorldDB` (large). Do the small ones as classes; keep the large ones
-   (world DB, file system) as `reimplemented` shells that construct the original object until their
-   classes are done.
-6. **`cTSAppFW` last.** Its `Init` (0xc27c3e), `PreFrameworkInit` (0xc290d8), `OnTick`, shutdown and
-   the 4.4 KB `cTSAppCommonImpl::vf14` pull in config, paths, registry and the exception reporter;
-   it is where the game-specific policy lives.
-
-**What the startup path depends on most** (so these classes pay back first): `cRZString` and the
-std string/list/map/vector instantiations (library), the refcount/`cRZUnknown` bases and
-`RZUnknownSlot`, `cRZCriticalSection`, the service getter helpers (`GetFramework`,
-`ScopedRef::AcquireFromService`, `CachedServiceGetter`), `cRZCmdLine` (every `IsSwitchPresent` call
-in sections 3-4), the log service (`nGZLog::cService`: nearly every subsystem logs through it),
-`cGZAllocatorService`, `cRZMessage2Standard` + the message servers (framework, app and many
-services register message targets), and `cRZFile`/`cGZFileSystem` for the first config reads.
-Graphics (`nGZGraphic4`), persist (`cTSPersistSystem`) and the Sim system are leaves of the
-startup path from this chart's point of view: they are created and started by directors but nothing
-in section 3 or 4 needs their internals.
-
-## 9. Tool and brief notes
-
-* `db/functions.jsonl` has records for only 23 of the 800 static initialisers (and none for most
-  of 0x136e60..0x1409ff). Add function records for the initialiser table entries so
-  `candidates.py` and the planned reachability metric ("coverage of code reachable from the entry
-  point") can see them; the tables are 0xd9b3ac..0xd9b3d8 (10) and 0xd9a724..0xd9b3a8 (800).
-* `db/` has no record of static objects (address, class, constructor, destructor, guard variable).
-  The stage 3 milestone (own the data) needs one; the initialiser bodies above give it almost for
-  free (each is `mov ecx, <object>; call <ctor>; push <dtor>; call atexit`).
-* `xrefs.py` shows direct calls and absolute references only. The startup path is mostly indirect
-  (`call [reg+off]` on interfaces); a helper that lists vtable-slot calls per function with the
-  receiver's likely interface would have saved a lot here. `db/interface-slots.jsonl` was
-  essential (it names `cIGZApp`, `cIGZFrameWork`, `cIGZFrameWorkHooks`, `cIGZSystemService`
-  slots); more interfaces in it (`cIGZMessageServer2`, `cIGZMessageTarget2`) would help the next map.
-* `classinfo.py` prints names for the first vtable only for classes that use multiple inheritance;
-  `cIGZSystemService`'s Init/OnTick sit in the subobject at the base's offset (+4 or +12), which is
-  easy to misread. A `--iface cIGZSystemService` flag that picks the right subobject would help.
-* `library-matches` names `exit` (0x82f6bf) as `_loaddll`; `set_terminate` (0x8444d7) and
-  `_set_purecall_handler` (0x8261d6) are unnamed. These are CRT, so they belong in
-  `crt-equivalents` with the right names.

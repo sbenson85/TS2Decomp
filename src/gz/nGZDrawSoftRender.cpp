@@ -256,7 +256,7 @@ void cSpanRender1555::Blend(const uint32_t *spans, uint32_t count, const cGZDraw
         const uint32_t green = pixel & 0x3e0;
         const uint32_t redBlue = pixel & 0x7c1f;
         return static_cast<uint16_t>(
-            (static_cast<uint16_t>(((colorGreen - green) * alpha + (green + 0x10) * 0x20) >> 5) | 0xfc1f) &
+            (static_cast<uint16_t>(((colorGreen - green) * alpha + (0x10 + green) * 0x20) >> 5) | 0xfc1f) &
             (static_cast<uint16_t>(((colorRedBlue - redBlue) * alpha + 0x4010 + redBlue * 0x20) >> 5) | 0x83e0));
     });
 }
@@ -316,7 +316,7 @@ void cSpanRender565::Blend(const uint32_t *spans, uint32_t count, const cGZDrawS
         const uint32_t green = pixel & 0x7e0;
         const uint32_t redBlue = pixel & 0xf81f;
         return static_cast<uint16_t>(
-            ((((colorGreen - green) * alpha + (green + 0x10) * 0x20) & 0xfc00) +
+            ((((colorGreen - green) * alpha + (0x10 + green) * 0x20) & 0xfc00) +
              (((colorRedBlue - redBlue) * alpha + 0x8010 + redBlue * 0x20) & 0x1f03e0)) >> 5);
     });
 }

@@ -77,7 +77,7 @@ bool NonZero(float x) { return !(x == 0.0f); }
 void __cdecl ExpectChar(const char **cursor, char expected)
 {
     SkipBlanks(cursor);
-    if (**cursor != expected) ThrowFormatted(kExpectedChar, static_cast<int>(expected));
+    if (**cursor != expected) throw cError(kExpectedChar, static_cast<int>(expected));
     ++*cursor;
 }
 
@@ -97,7 +97,7 @@ bool __cdecl IsNearZero(float x) { return kNearZero >= std::fabs(x); }
 
 bool __cdecl IsTrue(const Value *value)
 {
-    if (value->type != 1) ThrowFormatted(kNotScalar);
+    if (value->type != 1) throw cError(kNotScalar);
     return NonZero(value->v[0]);
 }
 
@@ -109,7 +109,7 @@ float *__cdecl ScaleRange(const float *first, const float *last, float *dest, Sc
 Value *ExpressionEvaluator::Evaluate(Value *out, const char *text)
 {
     ParseExpression(out, &text);
-    if (*text != '\0') ThrowFormatted(kGarbageAtEnd, text);
+    if (*text != '\0') throw cError(kGarbageAtEnd, text);
     return out;
 }
 
@@ -118,7 +118,7 @@ Value *ExpressionEvaluator::ParseExpression(Value *out, const char **cursor)
     SkipBlanks(cursor);
     const char c = **cursor;
     if (c == '\0' || (!IsWordChar(static_cast<unsigned char>(c)) && std::strchr(kExpressionStarts, c) == nullptr))
-        ThrowFormatted(kBadExpression, *cursor);
+        throw cError(kBadExpression, *cursor);
     return ParseSequence(out, cursor);
 }
 
@@ -131,7 +131,7 @@ Value *ExpressionEvaluator::ParseSequence(Value *out, const char **cursor)
         ++*cursor;
         Value element;
         ParseLogical(&element, cursor);
-        if (out->type + element.type > 4) ThrowFormatted(kTooManyElements);
+        if (out->type + element.type > 4) throw cError(kTooManyElements);
         for (int32_t i = 0; i < element.type; ++i) out->v[out->type + i] = element.v[i];
         out->type += element.type;
     }
@@ -156,11 +156,11 @@ Value *ExpressionEvaluator::ParseLogical(Value *out, const char **cursor)
         else if (TakeKeyword(cursor, kOr)) isAnd = false;
         else return out;
         // Both sides are evaluated whatever the left one is.
-        if (out->type != 1) ThrowFormatted(kNotScalar);
+        if (out->type != 1) throw cError(kNotScalar);
         const bool left = NonZero(out->v[0]);
         Value rhs;
         ParseComparison(&rhs, cursor);
-        if (rhs.type != 1) ThrowFormatted(kNotScalar);
+        if (rhs.type != 1) throw cError(kNotScalar);
         const bool right = NonZero(rhs.v[0]);
         SetScalar(out, (isAnd ? left && right : left || right) ? 1.0f : 0.0f);
     }
@@ -175,7 +175,7 @@ Value *ExpressionEvaluator::ParseComparison(Value *out, const char **cursor)
         switch (**cursor) {
         case '!':
             ++*cursor;
-            if (**cursor != '=') ThrowFormatted(kExpectedEquals);
+            if (**cursor != '=') throw cError(kExpectedEquals);
             ++*cursor;
             op = NotEqual;
             break;
@@ -249,7 +249,7 @@ Value *ExpressionEvaluator::ParseProduct(Value *out, const char **cursor)
             continue;
         }
         for (int32_t i = 0; i < rhs.type; ++i)
-            if (IsNearZero(rhs.v[i])) ThrowFormatted(kDivisionByZero);
+            if (IsNearZero(rhs.v[i])) throw cError(kDivisionByZero);
         out->type = std::max(out->type, rhs.type);
         for (int32_t i = 0; i < out->type; ++i) {
             if (op == '/') out->v[i] /= rhs.v[i];
@@ -296,7 +296,7 @@ Value *ExpressionEvaluator::ParseUnary(Value *out, const char **cursor)
         case 'w': lane = 3; break;
         default: return out;
         }
-        if (out->type >= 4) ThrowFormatted(kTooManyElements);
+        if (out->type >= 4) throw cError(kTooManyElements);
         ++*cursor;
         out->v[out->type++] = source.v[lane];
     }
@@ -310,7 +310,7 @@ Value *ExpressionEvaluator::ParsePrimary(Value *out, const char **cursor)
         SetScalar(out, 0.0f);
         const char *end = nullptr;
         out->v[0] = static_cast<float>(rztext::ReadDouble(*cursor, &end));
-        if (end == *cursor) ThrowFormatted(kInvalidConstant);
+        if (end == *cursor) throw cError(kInvalidConstant);
         *cursor = end;
         return out;
     }
@@ -332,7 +332,7 @@ Value *ExpressionEvaluator::ParsePrimary(Value *out, const char **cursor)
         // The message is the format, with no arguments (the name holds only letters and digits).
         std::string message(kUnknownOperand);
         message.append(name, length);
-        ThrowFormatted(message.c_str());
+        throw cError(message.c_str());
     }
     reinterpret_cast<cIEvalFunction *>(range.first->second)->Evaluate(out, cursor, this);
     return out;
@@ -347,7 +347,7 @@ QuotedName *ExpressionEvaluator::ReadQuotedName(QuotedName *out, const char **cu
         ++*cursor;
         ++out->length;
     }
-    if (**cursor == '\0') ThrowFormatted(kMissingQuote);
+    if (**cursor == '\0') throw cError(kMissingQuote);
     ++*cursor;
     return out;
 }

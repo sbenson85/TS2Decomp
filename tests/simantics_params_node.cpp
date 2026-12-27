@@ -1,21 +1,24 @@
-// Differential tests for cTSBehaviorNode (src/simantics/cTSBehaviorNode.*): QueryInterface 0x46d0b0, Release
-// 0x46dbc0, the opcode accessors 0x46c100/0x46c110, SetOpcode 0x46e300, the target accessors (0x432e30, 0x4328e0,
-// 0x46bff0, 0x4351b0, 0x4350e0), the operand accessors 0x46bc80/0x46e180, the parameter copies 0x46c330/0x46e3c0,
-// the flag bit 0x46a270/0x46de60, Write 0x46ef30, Read 0x46d2b0, the class-id constant 0x46a110 and the deleting
-// destructor 0x469680.
+// Differential tests for cTSBehaviorNode (src/simantics/cTSBehaviorNode.*): Create 0x469fe0, QueryInterface
+// 0x46d0b0, Release 0x46dbc0, the opcode accessors 0x46c100/0x46c110, SetOpcode 0x46e300, the target accessors
+// (0x432e30, 0x4328e0, 0x46bff0, 0x4351b0, 0x4350e0), the operand accessors 0x46bc80/0x46e180, the parameter copies
+// 0x46c330/0x46e3c0, the flag bit 0x46a270/0x46de60, Write 0x46ef30, Read 0x46d2b0, the class-id constant 0x46a110,
+// the deleting destructor 0x469680, plus standalone-shape vtable slots (0xdc8fb4, all 26 slots) and trap-vtable
+// adapter checks.
 //
 // Both sides run on the same node buffer and the same pool state: the buffers (and the pools, see
 // simantics_params_fixture.h) are restored from a snapshot between the original and ours, so every address
 // (the node, the operand object, pool blocks) is identical on both sides and the results compare byte for
-// byte. The node's vtable is a copy of the game's with fakes in the slots the node calls itself (1 AddRef,
-// 12 operand count, 18/19 flag, 25 deleting destructor) that record their arguments; the stream is a fake
-// whose slots 5, 6, 7 and 18 record every call (pointers normalised) and fill read destinations from a
-// generator reseeded for each side.
+// byte (with vtable words paired via REGISTER_VT_PAIRS). The node's vtable is a copy of the game's with fakes
+// in the slots the node calls itself (1 AddRef, 12 operand count, 18/19 flag, 25 deleting destructor) that record
+// their arguments; the stream is a fake whose slots 5, 6, 7 and 18 record every call (pointers normalised) and
+// fill read destinations from a generator reseeded for each side.
 #include "difftest.h"
 #include "game/game.h"
 #include "game/vtable.h"
+#include "shape.h"
 #include "simantics/cTSBehaviorNode.h"
 #include "simantics_params_fixture.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 
@@ -26,6 +29,29 @@
 namespace {
 
 using namespace simfix;
+
+const void *OurNodeVTable()
+{
+    static const uint32_t kOff[1] = {0};
+    return shape::Ours<cTSBehaviorNode>(kOff).face[0];
+}
+
+const vtpair::Entry kNodeVtPairs[] = {
+    {"cTSBehaviorNode", cTSBehaviorNode::kOriginalVTable, &OurNodeVTable},
+};
+REGISTER_VT_PAIRS(kNodeVtPairs);
+
+bool SamePools(const Snapshot &orig, const Snapshot &ours)
+{
+    if (orig.size() != ours.size()) return false;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        if (orig[i].region.size() != ours[i].region.size()) return false;
+        if (!vtpair::SameBytes(orig[i].region.data(), ours[i].region.data(), orig[i].region.size())) return false;
+        if (std::memcmp(orig[i].alloc, ours[i].alloc, sizeof(orig[i].alloc)) != 0) return false;
+        if (orig[i].nextPage != ours[i].nextPage || orig[i].freed != ours[i].freed) return false;
+    }
+    return true;
+}
 
 struct alignas(8) NodeBuf {
     uint8_t b[0x20];
@@ -65,14 +91,18 @@ uint32_t Norm(const void *p)
     return 0x3000;
 }
 
+bool gSilentRdByte = false;
+
 void __fastcall RdByte(void *, void *, void *out)
 {
     gTrace.push_back(5);
     gTrace.push_back(Norm(out));
-    uint32_t r = NextRand();
-    // Mostly the special target bytes 0xfd..0xff and small values, some full range.
-    uint8_t v = r % 3 == 0 ? static_cast<uint8_t>(r >> 8) : static_cast<uint8_t>(0xf8 + (r >> 8) % 8);
-    *static_cast<uint8_t *>(out) = v;
+    if (!gSilentRdByte) {
+        uint32_t r = NextRand();
+        // Mostly the special target bytes 0xfd..0xff and small values, some full range.
+        uint8_t v = r % 3 == 0 ? static_cast<uint8_t>(r >> 8) : static_cast<uint8_t>(0xf8 + (r >> 8) % 8);
+        *static_cast<uint8_t *>(out) = v;
+    }
 }
 
 void __fastcall RdWord(void *, void *, void *out)
@@ -96,22 +126,24 @@ void __fastcall RdWord7(void *, void *, void *out)
     std::memcpy(out, &v, sizeof(v));
 }
 
+// Narrowed to the defined parameter widths of cIGZOStream::SetUint8 (8 bits) and SetSint16/SetUint16 (16 bits):
+// the upper bits on the stack are caller-chosen sign/zero extension junk never read by cRZOStream (docs/verification.md).
 void __fastcall WrByte(void *, void *, uint32_t v)
 {
     gTrace.push_back(5);
-    gTrace.push_back(v);
+    gTrace.push_back(v & 0xffu);
 }
 
 void __fastcall WrWord6(void *, void *, uint32_t v)
 {
     gTrace.push_back(6);
-    gTrace.push_back(v);
+    gTrace.push_back(v & 0xffffu);
 }
 
 void __fastcall WrWord7(void *, void *, uint32_t v)
 {
     gTrace.push_back(7);
-    gTrace.push_back(v);
+    gTrace.push_back(v & 0xffffu);
 }
 
 uint8_t __fastcall StreamErr(void *, void *)
@@ -138,11 +170,13 @@ uint8_t __fastcall NodeGetFlag(void *, void *)
     return gFlagResult;
 }
 
+// Narrowed to low byte (bool): SetFlag (0x46de60) only tests byte [esp+4]; original SetOpcode (0x46e300) pushed a
+// reused `push ecx` stack slot whose upper 3 bytes are unreferenced pointer junk (docs/lane/checklist.md).
 void __fastcall NodeSetFlag(void *self, void *, uint32_t value)
 {
     gTrace.push_back(119);
     gTrace.push_back(Norm(self));
-    gTrace.push_back(value);
+    gTrace.push_back(value & 0xffu);
 }
 
 void *__fastcall NodeDelete(void *self, void *, uint32_t flags)
@@ -155,7 +189,7 @@ void *__fastcall NodeDelete(void *self, void *, uint32_t flags)
 
 void InitVTables(const difftest::Context &ctx, bool reading)
 {
-    std::memcpy(gNodeVT, ctx.image.At(cTSBehaviorNode::kVTable), sizeof(gNodeVT));
+    std::memcpy(gNodeVT, ctx.image.At(cTSBehaviorNode::kOriginalVTable), sizeof(gNodeVT));
     gNodeVT[1] = reinterpret_cast<void *>(&NodeAddRef);
     gNodeVT[12] = reinterpret_cast<void *>(&NodeCount);
     gNodeVT[18] = reinterpret_cast<void *>(&NodeGetFlag);
@@ -206,13 +240,13 @@ void Compare(difftest::Context &ctx, const char *what, uint32_t seed, NodeBuf &n
     std::vector<uint32_t> tb = gTrace;
     ++ctx.cases;
     if ((ra & retMask) != (rb & retMask)) ctx.Fail("%s seed %u: original returned %08x, ours %08x", what, seed, ra, rb);
-    if (std::memcmp(afterA.b, node.b, sizeof(node.b)) != 0) {
+    if (!vtpair::SameBytes(afterA.b, node.b, sizeof(node.b))) {
         int at = 0;
         while (afterA.b[at] == node.b[at]) ++at;
         ctx.Fail("%s seed %u: node bytes differ at +0x%x (original %02x, ours %02x)", what, seed, at, afterA.b[at], node.b[at]);
     }
     if (ta != tb) ctx.Fail("%s seed %u: recorded calls differ (%zu vs %zu words)", what, seed, ta.size(), tb.size());
-    if (!(poolA == Take())) ctx.Fail("%s seed %u: pool state differs", what, seed);
+    if (!SamePools(poolA, Take())) ctx.Fail("%s seed %u: pool state differs", what, seed);
     gExtraBase = nullptr;
 }
 
@@ -227,7 +261,8 @@ DIFF_TEST(cTSBehaviorNode_GetOpcode, 0x46c100)
     for (uint32_t seed = 0; seed < 200; ++seed) {
         NodeBuf n;
         FillNode(n, seed, nullptr);
-        Compare(ctx, "GetOpcode", seed, n, [&] { return orig(n.b); }, [&] { return N(n)->GetOpcode(); }, 0xffff);
+        Compare(ctx, "GetOpcode", seed, n, [&] { return orig(n.b); },
+                [&] { return static_cast<uint32_t>(cTSBehaviorNodeAdapters::GetOpcode(N(n), nullptr)); }, 0xffff);
     }
 }
 
@@ -238,7 +273,9 @@ DIFF_TEST(cTSBehaviorNode_GetOpcodeWord, 0x46c110)
     NodeBuf n;
     FillNode(n, 1, nullptr);
     ++ctx.cases;
-    if (orig(n.b) != N(n)->GetOpcodeWord() || N(n)->GetOpcodeWord() != reinterpret_cast<uint16_t *>(n.b + 6)) ctx.Fail("GetOpcodeWord differs");
+    if (orig(n.b) != N(n)->cTSBehaviorNode::GetOpcodeWord() ||
+        N(n)->cTSBehaviorNode::GetOpcodeWord() != reinterpret_cast<uint16_t *>(n.b + 6))
+        ctx.Fail("GetOpcodeWord differs");
 }
 
 DIFF_TEST(cTSBehaviorNode_GetTrueTarget, 0x432e30)
@@ -248,7 +285,8 @@ DIFF_TEST(cTSBehaviorNode_GetTrueTarget, 0x432e30)
     for (uint32_t seed = 0; seed < 100; ++seed) {
         NodeBuf n;
         FillNode(n, seed, nullptr);
-        Compare(ctx, "GetTrueTarget", seed, n, [&] { return orig(n.b); }, [&] { return N(n)->GetTrueTarget(); }, 0xffff);
+        Compare(ctx, "GetTrueTarget", seed, n, [&] { return orig(n.b); },
+                [&] { return static_cast<uint32_t>(N(n)->cTSBehaviorNode::GetTrueTarget()); }, 0xffff);
     }
 }
 
@@ -259,7 +297,8 @@ DIFF_TEST(cTSBehaviorNode_GetFalseTarget, 0x4328e0)
     for (uint32_t seed = 0; seed < 100; ++seed) {
         NodeBuf n;
         FillNode(n, seed, nullptr);
-        Compare(ctx, "GetFalseTarget", seed, n, [&] { return orig(n.b); }, [&] { return N(n)->GetFalseTarget(); }, 0xffff);
+        Compare(ctx, "GetFalseTarget", seed, n, [&] { return orig(n.b); },
+                [&] { return static_cast<uint32_t>(N(n)->cTSBehaviorNode::GetFalseTarget()); }, 0xffff);
     }
 }
 
@@ -270,7 +309,8 @@ DIFF_TEST(cTSBehaviorNode_GetFalseTargetPtr, 0x46bff0)
     NodeBuf n;
     FillNode(n, 1, nullptr);
     ++ctx.cases;
-    if (orig(n.b) != N(n)->GetFalseTargetPtr() || N(n)->GetFalseTargetPtr() != reinterpret_cast<uint16_t *>(n.b + 0xa))
+    if (orig(n.b) != N(n)->cTSBehaviorNode::GetFalseTargetPtr() ||
+        N(n)->cTSBehaviorNode::GetFalseTargetPtr() != reinterpret_cast<uint16_t *>(n.b + 0xa))
         ctx.Fail("GetFalseTargetPtr differs");
 }
 
@@ -282,7 +322,8 @@ DIFF_TEST(cTSBehaviorNode_SetTrueTarget, 0x4351b0)
         NodeBuf n;
         FillNode(n, seed, nullptr);
         uint32_t v = seed * 2654435761u;
-        Compare(ctx, "SetTrueTarget", seed, n, [&] { orig(n.b, v); return 0u; }, [&] { N(n)->SetTrueTarget(v); return 0u; });
+        Compare(ctx, "SetTrueTarget", seed, n, [&] { orig(n.b, v); return 0u; },
+                [&] { N(n)->cTSBehaviorNode::SetTrueTarget(v); return 0u; });
     }
 }
 
@@ -294,7 +335,8 @@ DIFF_TEST(cTSBehaviorNode_SetFalseTarget, 0x4350e0)
         NodeBuf n;
         FillNode(n, seed, nullptr);
         uint32_t v = seed * 2654435761u;
-        Compare(ctx, "SetFalseTarget", seed, n, [&] { orig(n.b, v); return 0u; }, [&] { N(n)->SetFalseTarget(v); return 0u; });
+        Compare(ctx, "SetFalseTarget", seed, n, [&] { orig(n.b, v); return 0u; },
+                [&] { N(n)->cTSBehaviorNode::SetFalseTarget(v); return 0u; });
     }
 }
 
@@ -306,7 +348,8 @@ DIFF_TEST(cTSBehaviorNode_GetFlag, 0x46a270)
         NodeBuf n;
         FillNode(n, seed, nullptr);
         // Only al is defined (the original leaves the shifted sign bits above it).
-        Compare(ctx, "GetFlag", seed, n, [&] { return orig(n.b); }, [&] { return N(n)->GetFlag(); }, 0xff);
+        Compare(ctx, "GetFlag", seed, n, [&] { return orig(n.b); },
+                [&] { return static_cast<uint32_t>(cTSBehaviorNodeAdapters::GetFlag(N(n), nullptr)); }, 0xff);
     }
 }
 
@@ -321,7 +364,8 @@ DIFF_TEST(cTSBehaviorNode_SetFlag, 0x46de60)
         // Only the low byte counts: random upper bytes with a zero or nonzero low byte.
         uint32_t v = (static_cast<uint32_t>(rng()) & ~0xffu) | (seed % 3 == 0 ? 0u : static_cast<uint32_t>(rng() % 255 + 1));
         if (seed % 5 == 0) v = seed % 2;
-        Compare(ctx, "SetFlag", seed, n, [&] { orig(n.b, v); return 0u; }, [&] { N(n)->SetFlag(v); return 0u; });
+        Compare(ctx, "SetFlag", seed, n, [&] { orig(n.b, v); return 0u; },
+                [&] { cTSBehaviorNodeAdapters::SetFlag(N(n), nullptr, v); return 0u; });
     }
 }
 
@@ -331,7 +375,7 @@ DIFF_TEST(cTSBehaviorNode_GetClassId, 0x46a110)
     NodeBuf n;
     FillNode(n, 1, nullptr);
     ++ctx.cases;
-    if (orig(n.b) != N(n)->GetClassId()) ctx.Fail("GetClassId differs");
+    if (orig(n.b) != cTSBehaviorNodeAdapters::GetClassId(N(n), nullptr)) ctx.Fail("GetClassId differs");
 }
 
 DIFF_TEST(cTSBehaviorNode_QueryInterface, 0x46d0b0)
@@ -352,7 +396,7 @@ DIFF_TEST(cTSBehaviorNode_QueryInterface, 0x46d0b0)
         uint8_t ra = orig(n.b, iid, &outA);
         std::vector<uint32_t> ta = gTrace;
         gTrace.clear();
-        uint8_t rb = N(n)->QueryInterface(iid, &outB);
+        uint8_t rb = cTSBehaviorNodeAdapters::QueryInterface(N(n), nullptr, iid, &outB);
         ++ctx.cases;
         if (ra != rb || ta != gTrace || outA != outB || std::memcmp(saved.b, n.b, sizeof(n.b)) != 0)
             ctx.Fail("QueryInterface iid %08x: original %u/%p, ours %u/%p, or calls/bytes differ", iid, ra, outA, rb, outB);
@@ -366,8 +410,12 @@ DIFF_TEST(cTSBehaviorNode_Release, 0x46dbc0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         NodeBuf n;
         FillNode(n, seed, nullptr);
-        if (seed % 4 == 0) n.b[4] = 1, n.b[5] = 0;
-        Compare(ctx, "Release", seed, n, [&] { return orig(n.b); }, [&] { return N(n)->Release(); });
+        if (seed % 4 == 0) {
+            constexpr uint16_t kOne = 1;
+            std::memcpy(n.b + 4, &kOne, sizeof(kOne));
+        }
+        Compare(ctx, "Release", seed, n, [&] { return orig(n.b); },
+                [&] { return cTSBehaviorNodeAdapters::Release(N(n), nullptr); });
     }
 }
 
@@ -397,7 +445,8 @@ DIFF_TEST(cTSBehaviorNode_GetOperand, 0x46bc80)
             gCount = count;
             gExtraBase = p.b;
             // Bytes: the 16-bit result only (the original leaves the pointer's upper half above it).
-            Compare(ctx, "GetOperand", seed, n, [&] { return orig(n.b, index); }, [&] { return N(n)->GetOperand(index); }, 0xffff);
+            Compare(ctx, "GetOperand", seed, n, [&] { return orig(n.b, index); },
+                    [&] { return static_cast<uint32_t>(cTSBehaviorNodeAdapters::GetOperand(N(n), nullptr, index)); }, 0xffff);
         }
     }
     gCount = 8;
@@ -419,8 +468,6 @@ DIFF_TEST(cTSBehaviorNode_SetOperand, 0x46e180)
             gCount = count;
             gExtraBase = p.b;
             uint32_t v = static_cast<uint32_t>(rng());
-            // The operand object is a second watched buffer: compare it after each run by folding it into the node
-            // comparison (restored between the sides like the node).
             ParamBuf savedParam = p;
             NodeBuf savedNode = n;
             gNodeBase = n.b;
@@ -428,7 +475,7 @@ DIFF_TEST(cTSBehaviorNode_SetOperand, 0x46e180)
             ParamBuf afterA = p;
             p = savedParam;
             n = savedNode;
-            N(n)->SetOperand(index, v);
+            cTSBehaviorNodeAdapters::SetOperand(N(n), nullptr, index, v);
             ++ctx.cases;
             if (std::memcmp(afterA.b, p.b, sizeof(p.b)) != 0) ctx.Fail("SetOperand count %d index %d: operand bytes differ", count, index);
         }
@@ -450,11 +497,11 @@ DIFF_TEST(cTSBehaviorNode_CopyParamTo, 0x46c330)
         NodeBuf n;
         FillNode(n, seed, src.b);
         XPrimParam *ra = orig(n.b, destA.b);
-        XPrimParam *rb = N(n)->CopyParamTo(reinterpret_cast<XPrimParam *>(destB.b));
+        XPrimParam *rb = cTSBehaviorNodeAdapters::CopyParamTo(N(n), nullptr, reinterpret_cast<XPrimParam *>(destB.b));
         ++ctx.cases;
         if (ra != reinterpret_cast<XPrimParam *>(destA.b) || rb != reinterpret_cast<XPrimParam *>(destB.b))
             ctx.Fail("CopyParamTo returned the wrong pointer");
-        if (std::memcmp(destA.b, destB.b, sizeof(destA.b)) != 0) ctx.Fail("CopyParamTo seed %u: bytes differ", seed);
+        if (!vtpair::SameBytes(destA.b, destB.b, sizeof(destA.b))) ctx.Fail("CopyParamTo seed %u: bytes differ", seed);
     }
 }
 
@@ -476,7 +523,7 @@ DIFF_TEST(cTSBehaviorNode_CopyParamFrom, 0x46e3c0)
             uint32_t pb = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b.b + 0x10));
             std::memcpy(nb.b + 0xc, &pb, 4);
             orig(n.b, a.b + 0x10 + delta);
-            N(nb)->CopyParamFrom(reinterpret_cast<const XPrimParam *>(b.b + 0x10 + delta));
+            cTSBehaviorNodeAdapters::CopyParamFrom(N(nb), nullptr, reinterpret_cast<const XPrimParam *>(b.b + 0x10 + delta));
             ++ctx.cases;
             if (std::memcmp(a.b, b.b, sizeof(a.b)) != 0) ctx.Fail("CopyParamFrom delta %d seed %u: bytes differ", delta, seed);
         }
@@ -500,6 +547,32 @@ void *PickParam(PoolBase &pool, std::mt19937 &rng)
 
 } // namespace
 
+DIFF_TEST(cTSBehaviorNode_Create, 0x469fe0)
+{
+    InitVTables(ctx, true);
+    NodePoolFixture nodes(ctx);
+    auto orig = ctx.Original<cTSBehaviorNode *(__cdecl *)()>(0x469fe0);
+    const std::vector<PoolCase> cases = PoolCases(60, 127);
+    uint32_t seed = 0;
+    for (const PoolCase &nc : cases) {
+        nodes.Randomize(nc.seed, nc.steps, nc.allocOnly, nc.postFrees);
+        for (int rep = 0; rep < 3; ++rep, ++seed) {
+            Snapshot start = Take();
+            cTSBehaviorNode *ra = orig();
+            Snapshot afterA = Take();
+            Restore(start);
+            cTSBehaviorNode *rb = cTSBehaviorNode::Create();
+            Snapshot afterB = Take();
+            ++ctx.cases;
+            if (ra != rb || !ra) ctx.Fail("Create seed %u: pointer mismatch (%p vs %p)", seed, ra, rb);
+            if (!vtpair::IsTableOf(vtpair::WordAt(rb, 0), vtpair::Side::Ours, cTSBehaviorNode::kOriginalVTable))
+                ctx.Fail("Create seed %u: our node does not carry our vtable", seed);
+            if (!SamePools(afterA, afterB)) ctx.Fail("Create seed %u: pool or node bytes differ", seed);
+            Restore(afterA);
+        }
+    }
+}
+
 DIFF_TEST(cTSBehaviorNode_SetOpcode, 0x46e300)
 {
     InitVTables(ctx, true);
@@ -516,7 +589,8 @@ DIFF_TEST(cTSBehaviorNode_SetOpcode, 0x46e300)
             gFlagResult = seed % 3 == 0 ? 0 : static_cast<uint8_t>(rng());
             uint32_t op = seed % 4 == 0 ? static_cast<uint32_t>(rng()) : (seed % 4 == 1 ? 0x7e + rng() % 4 : rng() % 0x7e);
             if (seed % 9 == 0) op |= 0x8000;
-            Compare(ctx, "SetOpcode", seed, n, [&] { orig(n.b, op); return 0u; }, [&] { N(n)->SetOpcode(op); return 0u; });
+            Compare(ctx, "SetOpcode", seed, n, [&] { orig(n.b, op); return 0u; },
+                    [&] { cTSBehaviorNodeAdapters::SetOpcode(N(n), nullptr, op); return 0u; });
         }
     }
 }
@@ -546,18 +620,16 @@ DIFF_TEST(cTSBehaviorNode_DeletingDestructor, 0x469680)
             // Run both sides on the pool block itself: copy the node's 16 bytes into the block.
             std::memcpy(block, n.b, 0x10);
             Snapshot start = Take();
-            uint8_t before[0x10];
-            std::memcpy(before, block, 0x10);
             gNodeBase = block;
             gTrace.clear();
             cTSBehaviorNode *ra = orig(block, flags);
             Snapshot afterA = Take();
             Restore(start);
-            cTSBehaviorNode *rb = reinterpret_cast<cTSBehaviorNode *>(block)->DeletingDestructor(flags);
+            cTSBehaviorNode *rb = cTSBehaviorNodeAdapters::DeletingDestructor(reinterpret_cast<cTSBehaviorNode *>(block), nullptr, flags);
             Snapshot afterB = Take();
             ++ctx.cases;
             if (ra != rb || ra != reinterpret_cast<cTSBehaviorNode *>(block)) ctx.Fail("DeletingDestructor flags %x: wrong return", flags);
-            if (!(afterA == afterB)) ctx.Fail("DeletingDestructor seed %u flags %x: pool or node bytes differ", seed, flags);
+            if (!SamePools(afterA, afterB)) ctx.Fail("DeletingDestructor seed %u flags %x: pool or node bytes differ", seed, flags);
             // Continue from the original's state, and drop the node from the held list when it was freed.
             Restore(afterA);
             if ((flags & 1) && !(flags & 4)) nodes.held.erase(nodes.held.begin() + static_cast<long>(k));
@@ -586,7 +658,8 @@ DIFF_TEST(cTSBehaviorNode_Write, 0x46ef30)
         NodeBuf n;
         FillNode(n, seed, p.b);
         gError = seed % 3 == 0 ? 0 : static_cast<uint8_t>(rng());
-        Compare(ctx, "Write", seed, n, [&] { return orig(n.b, &stream); }, [&] { return N(n)->Write(&stream); }, 0xff);
+        Compare(ctx, "Write", seed, n, [&] { return orig(n.b, &stream); },
+                [&] { return static_cast<uint32_t>(cTSBehaviorNodeAdapters::Write(N(n), nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&stream))); }, 0xff);
     }
 }
 
@@ -627,7 +700,232 @@ DIFF_TEST(cTSBehaviorNode_Read, 0x46d2b0)
             // Reseeds the generator identically for each side: the Compare lambdas set it.
             uint32_t gen = seed * 2654435761u + 1;
             Compare(ctx, "Node Read", seed, n, [&] { gRand = gen; return orig(n.b, &stream, version); },
-                    [&] { gRand = gen; return N(n)->Read(&stream, version); }, 0xff);
+                    [&] { gRand = gen; return static_cast<uint32_t>(cTSBehaviorNodeAdapters::Read(N(n), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&stream), version)); }, 0xff);
         }
     }
+    // Documented narrowing (0x46d2b0): when GetUint8 writes nothing (failed/short read), the original reused the
+    // stream argument's stack slot; our Read initializes targetByte = 0 cleanly. Verify both byte-target versions.
+    gSilentRdByte = true;
+    gError = 1;
+    for (int32_t v : {static_cast<int32_t>(0xffff8001), static_cast<int32_t>(0xffff8004)}) {
+        cTSBehaviorNode node;
+        node.mTrue = 0x1234;
+        node.mFalse = 0x5678;
+        gNodeBase = reinterpret_cast<uint8_t *>(&node);
+        gRand = 0x77u;
+        bool ok = node.Read(reinterpret_cast<ifaces::cIGZIStream *>(&stream), v);
+        ++ctx.cases;
+        if (ok || node.mTrue != 0 || node.mFalse != 0)
+            ctx.Fail("Node Read silent-byte narrowing v=%d: ok=%d true=%u false=%u", v, ok, node.mTrue, node.mFalse);
+    }
+    gSilentRdByte = false;
+    gError = 0;
+}
+
+// ===== standalone-shape vtable slots & trap-vtable adapter tests ==============================================
+
+namespace {
+
+uint32_t gAdapterTrapHits = 0;
+
+template <typename Fn, typename... Args>
+auto CallSlot(void *obj, unsigned slot, Args... args)
+{
+    void *const *vt = nullptr;
+    std::memcpy(&vt, obj, sizeof(vt));
+    return reinterpret_cast<Fn>(vt[slot])(obj, args...);
+}
+
+} // namespace
+
+// Exercises ALL 26 slots (0..25) of cTSBehaviorNode through both the game's vtable (0xdc8fb4, object created by
+// 0x469fe0) and our compiler-emitted vtable (object created by cTSBehaviorNode::Create()).
+DIFF_TEST(cTSBehaviorNode_Slots, 0xdc8fb4)
+{
+    InitVTables(ctx, false);
+    PoolFixture params(ctx);
+    NodePoolFixture nodes(ctx);
+    auto origCreate = ctx.Original<cTSBehaviorNode *(__cdecl *)()>(0x469fe0);
+
+    params.Randomize(0x111, 20, true, 0);
+    nodes.Randomize(0x222, 10, true, 0);
+    Snapshot start = Take();
+
+    struct Result {
+        uint32_t qiOk = 0, qiBad = 0, qiOutDiff = 0;
+        uint32_t addRef1 = 0, addRef2 = 0, rel1 = 0, rel0 = 0;
+        uint16_t opcode = 0, trueT = 0, falseT = 0, op0 = 0, op3 = 0;
+        ptrdiff_t opcodePtrOff = 0, truePtrOff = 0, falsePtrOff = 0;
+        uint32_t opCount = 0, classId = 0;
+        bool hasParam = false, flag0 = false, flag1 = false;
+        ptrdiff_t asNode0 = 0, asNode1 = 0;
+        uint8_t copyToBytes[0x18] = {};
+        uint8_t writeOk = 0, readOk = 0;
+        std::vector<uint32_t> writeTrace, readTrace;
+        Snapshot finalPools;
+    } res[2];
+
+    for (int side = 0; side < 2; ++side) {
+        Restore(start);
+        cTSBehaviorNode *obj = side == 0 ? origCreate() : cTSBehaviorNode::Create();
+        gNodeBase = reinterpret_cast<const uint8_t *>(obj);
+        gExtraBase = nullptr;
+        auto &r = res[side];
+
+        // Slot 1 (AddRef), Slot 0 (QueryInterface), Slot 2 (Release)
+        r.addRef1 = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 1);
+        void *out = reinterpret_cast<void *>(0xdeadbeef);
+        r.qiOk = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(obj, 0, cTSBehaviorNode::kIidBehaviorNode, &out);
+        r.qiOutDiff = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out) - reinterpret_cast<uintptr_t>(obj));
+        void *outBad = reinterpret_cast<void *>(0xdeadbeef);
+        r.qiBad = CallSlot<uint8_t(__thiscall *)(void *, uint32_t, void **)>(obj, 0, 0x12345678u, &outBad);
+        if (outBad != reinterpret_cast<void *>(0xdeadbeef)) ctx.Fail("Slots side %d: QI bad wrote out", side);
+        r.addRef2 = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 1);
+
+        // Slots 5 (SetOpcode), 3 (GetOpcode), 4 (GetOpcodeWord), 18 (GetFlag), 19 (SetFlag)
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(obj, 5, 0x0002u);
+        r.opcode = static_cast<uint16_t>(CallSlot<uint32_t(__thiscall *)(void *)>(obj, 3) & 0xffffu);
+        r.opcodePtrOff = reinterpret_cast<uint8_t *>(CallSlot<uint16_t *(__thiscall *)(void *)>(obj, 4)) - reinterpret_cast<uint8_t *>(obj);
+        r.flag0 = CallSlot<uint8_t(__thiscall *)(void *)>(obj, 18) != 0;
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(obj, 19, 1u);
+        r.flag1 = CallSlot<uint8_t(__thiscall *)(void *)>(obj, 18) != 0;
+
+        // Slots 10/11 (SetTrueTarget/SetFalseTarget), 6/7/8/9 (Get*Target / Ptr)
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(obj, 10, 0x1234u);
+        CallSlot<void(__thiscall *)(void *, uint32_t)>(obj, 11, 0x5678u);
+        r.trueT = static_cast<uint16_t>(CallSlot<uint32_t(__thiscall *)(void *)>(obj, 6) & 0xffffu);
+        r.truePtrOff = reinterpret_cast<uint8_t *>(CallSlot<uint16_t *(__thiscall *)(void *)>(obj, 7)) - reinterpret_cast<uint8_t *>(obj);
+        r.falseT = static_cast<uint16_t>(CallSlot<uint32_t(__thiscall *)(void *)>(obj, 8) & 0xffffu);
+        r.falsePtrOff = reinterpret_cast<uint8_t *>(CallSlot<uint16_t *(__thiscall *)(void *)>(obj, 9)) - reinterpret_cast<uint8_t *>(obj);
+
+        // Slots 12 (GetOperandCount), 13/14 (GetOperand/SetOperand), 15/16/17 (CopyParamTo/GetParam/CopyParamFrom)
+        r.opCount = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 12);
+        CallSlot<void(__thiscall *)(void *, int32_t, uint32_t)>(obj, 14, 0, 0xaaaa);
+        CallSlot<void(__thiscall *)(void *, int32_t, uint32_t)>(obj, 14, 3, 0xbbbb);
+        r.op0 = static_cast<uint16_t>(CallSlot<uint32_t(__thiscall *)(void *, int32_t)>(obj, 13, 0) & 0xffffu);
+        r.op3 = static_cast<uint16_t>(CallSlot<uint32_t(__thiscall *)(void *, int32_t)>(obj, 13, 3) & 0xffffu);
+        XPrimParam *paramPtr = CallSlot<XPrimParam *(__thiscall *)(void *)>(obj, 16);
+        r.hasParam = paramPtr != nullptr;
+        alignas(4) uint8_t srcParam[0x18];
+        for (int i = 0; i < 0x18; ++i) srcParam[i] = static_cast<uint8_t>(0x30 + i);
+        CallSlot<void(__thiscall *)(void *, const void *)>(obj, 17, srcParam);
+        CallSlot<XPrimParam *(__thiscall *)(void *, void *)>(obj, 15, r.copyToBytes);
+
+        // Slots 20 (Write) and 21 (Read)
+        struct Stream {
+            const void *vt;
+        };
+        InitVTables(ctx, false);
+        Stream wrStream{gStreamVT};
+        gError = 0;
+        gTrace.clear();
+        r.writeOk = CallSlot<uint8_t(__thiscall *)(void *, void *)>(obj, 20, &wrStream);
+        r.writeTrace = gTrace;
+
+        InitVTables(ctx, true);
+        Stream rdStream{gStreamVT};
+        gError = 0;
+        gRand = 0x9999u;
+        gTrace.clear();
+        r.readOk = CallSlot<uint8_t(__thiscall *)(void *, void *, int32_t)>(obj, 21, &rdStream, static_cast<int32_t>(0xffff8007));
+        r.readTrace = gTrace;
+
+        // Slots 22, 23 (AsBehaviorNode), 24 (GetClassId)
+        r.asNode0 = reinterpret_cast<uint8_t *>(CallSlot<void *(__thiscall *)(void *)>(obj, 22)) - reinterpret_cast<uint8_t *>(obj);
+        r.asNode1 = reinterpret_cast<uint8_t *>(CallSlot<void *(__thiscall *)(void *)>(obj, 23)) - reinterpret_cast<uint8_t *>(obj);
+        r.classId = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 24);
+
+        // Slot 2 (Release) down to 0 -> triggers slot 25 (DeletingDestructor) through the object's vtable!
+        r.rel1 = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 2); // 3 -> 2
+        CallSlot<uint32_t(__thiscall *)(void *)>(obj, 2);          // 2 -> 1
+        r.rel0 = CallSlot<uint32_t(__thiscall *)(void *)>(obj, 2); // 1 -> delete (0)
+        r.finalPools = Take();
+    }
+
+    ++ctx.cases;
+    const auto &a = res[0];
+    const auto &b = res[1];
+    if (a.qiOk != b.qiOk || a.qiBad != b.qiBad || a.qiOutDiff != b.qiOutDiff ||
+        a.addRef1 != b.addRef1 || a.addRef2 != b.addRef2 || a.rel1 != b.rel1 || a.rel0 != b.rel0 ||
+        a.opcode != b.opcode || a.trueT != b.trueT || a.falseT != b.falseT || a.op0 != b.op0 || a.op3 != b.op3 ||
+        a.opcodePtrOff != b.opcodePtrOff || a.truePtrOff != b.truePtrOff || a.falsePtrOff != b.falsePtrOff ||
+        a.opCount != b.opCount || a.classId != b.classId || a.hasParam != b.hasParam ||
+        a.flag0 != b.flag0 || a.flag1 != b.flag1 || a.asNode0 != b.asNode0 || a.asNode1 != b.asNode1 ||
+        a.writeOk != b.writeOk || a.readOk != b.readOk || a.writeTrace != b.writeTrace || a.readTrace != b.readTrace ||
+        !vtpair::SameBytes(a.copyToBytes, b.copyToBytes, sizeof(a.copyToBytes)) ||
+        !SamePools(a.finalPools, b.finalPools)) {
+        ctx.Fail("cTSBehaviorNode_Slots: game vtable vs our vtable diverged");
+    }
+}
+
+// Calls every kept cTSBehaviorNodeAdapters::* entry on an original-built node whose own slot is replaced by an
+// arity-matched trap, proving adapters invoke qualified members and never dispatch back into their own slot.
+DIFF_TEST(cTSBehaviorNode_Adapters, 0x46d0b0)
+{
+    InitVTables(ctx, false);
+    PoolFixture params(ctx);
+    NodePoolFixture nodes(ctx);
+    params.Randomize(0x333, 20, true, 0);
+    nodes.Randomize(0x444, 10, true, 0);
+    auto origCreate = ctx.Original<cTSBehaviorNode *(__cdecl *)()>(0x469fe0);
+    cTSBehaviorNode *obj = origCreate();
+    gNodeBase = reinterpret_cast<const uint8_t *>(obj);
+
+    void *trapVT[26];
+    std::memcpy(trapVT, ctx.image.At(cTSBehaviorNode::kOriginalVTable), sizeof(trapVT));
+    auto trap = [](unsigned words) { return shape::TrapFor<shape::Count<gAdapterTrapHits>>(words); };
+    trapVT[0] = trap(2);  // QueryInterface
+    trapVT[2] = trap(0);  // Release
+    trapVT[3] = trap(0);  // GetOpcode
+    trapVT[5] = trap(1);  // SetOpcode
+    trapVT[13] = trap(1); // GetOperand
+    trapVT[14] = trap(2); // SetOperand
+    trapVT[15] = trap(1); // CopyParamTo
+    trapVT[17] = trap(1); // CopyParamFrom
+    trapVT[18] = trap(0); // GetFlag
+    trapVT[19] = trap(1); // SetFlag
+    trapVT[20] = trap(1); // Write
+    trapVT[21] = trap(2); // Read
+    trapVT[24] = trap(0); // GetClassId
+    trapVT[25] = trap(1); // DeletingDestructor
+    shape::VTableAt(obj, 0) = trapVT;
+
+    gAdapterTrapHits = 0;
+    void *out = nullptr;
+    cTSBehaviorNodeAdapters::QueryInterface(obj, nullptr, cTSBehaviorNode::kIidBehaviorNode, &out);
+    if (out != obj) ctx.Fail("Adapters: QueryInterface wrong out");
+    if (cTSBehaviorNodeAdapters::GetClassId(obj, nullptr) != cTSBehaviorNode::kClassId) ctx.Fail("Adapters: GetClassId");
+    // SetOpcode legitimately calls GetFlag (18) and SetFlag (19), so restore 18/19 to real slots during SetOpcode, then re-trap.
+    trapVT[18] = ctx.image.At(0x46a270);
+    trapVT[19] = ctx.image.At(0x46de60);
+    cTSBehaviorNodeAdapters::SetOpcode(obj, nullptr, 2);
+    trapVT[18] = trap(0);
+    trapVT[19] = trap(1);
+    if (cTSBehaviorNodeAdapters::GetOpcode(obj, nullptr) != 2) ctx.Fail("Adapters: GetOpcode");
+    cTSBehaviorNodeAdapters::SetFlag(obj, nullptr, 1);
+    if (!cTSBehaviorNodeAdapters::GetFlag(obj, nullptr)) ctx.Fail("Adapters: GetFlag");
+    cTSBehaviorNodeAdapters::SetOperand(obj, nullptr, 0, 0x1234);
+    if (cTSBehaviorNodeAdapters::GetOperand(obj, nullptr, 0) != 0x1234) ctx.Fail("Adapters: GetOperand");
+    alignas(4) uint8_t paramCopy[0x18] = {};
+    cTSBehaviorNodeAdapters::CopyParamTo(obj, nullptr, reinterpret_cast<XPrimParam *>(paramCopy));
+    cTSBehaviorNodeAdapters::CopyParamFrom(obj, nullptr, reinterpret_cast<const XPrimParam *>(paramCopy));
+
+    struct Stream {
+        const void *vt;
+    };
+    InitVTables(ctx, false);
+    Stream wr{gStreamVT};
+    gError = 0;
+    cTSBehaviorNodeAdapters::Write(obj, nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&wr));
+    InitVTables(ctx, true);
+    Stream rd{gStreamVT};
+    gRand = 1234;
+    cTSBehaviorNodeAdapters::Read(obj, nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&rd), static_cast<int32_t>(0xffff8007));
+
+    // Release with count > 1 (currently 1 from QI -> bump to 2 so Release decrements without calling slot 25)
+    obj->mRefCount = 2;
+    if (cTSBehaviorNodeAdapters::Release(obj, nullptr) != 1) ctx.Fail("Adapters: Release");
+    cTSBehaviorNodeAdapters::DeletingDestructor(obj, nullptr, 1);
+    ++ctx.cases;
+    if (gAdapterTrapHits != 0) ctx.Fail("cTSBehaviorNode_Adapters: %u trap hit(s) (virtual dispatch inside adapter)", gAdapterTrapHits);
 }

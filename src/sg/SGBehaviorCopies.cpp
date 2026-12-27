@@ -2,6 +2,7 @@
 #include "sg/cShapeRefNode.h"
 #include "gz/cAbstractBehaviorTypeMT.h" // behavior_mt::DefaultAttribute
 #include "sg/SGEventRecords.h"         // kCurrentDeviceEvent
+#include "sg/cLightRefNode.h"
 #include "sg/cViewerRefNode.h"
 
 #include <optional>
@@ -18,7 +19,7 @@ Map *__cdecl ShapeRefRegistryFor(uint32_t id, const Attribute *attribute)
 
 Map *__cdecl LightRefRegistryFor(uint32_t id, const Attribute *attribute)
 {
-    return OriginalFunction<Map *(__cdecl *)(uint32_t, const Attribute *), 0xa633d0>()(id, attribute);
+    return cLightRefNodeBehaviorTraits::RegistryFor(id, attribute); // 0xa633d0 (src/sg/cLightRefNode.cpp)
 }
 
 Map *__cdecl ViewerRefRegistryFor(uint32_t id, const Attribute *attribute)
@@ -41,7 +42,7 @@ Map *__cdecl DisplayListRegistryFor(uint32_t id, const Attribute *attribute)
         const Attribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
         gDisplayListRegistry.emplace(*nGZEvent::cAbstractBehaviorType::RegistryFor(0, &defaults));
         Attribute record = sgevents::kCurrentDeviceEvent;
-        record.mWord14 = 4;
+        record.mDataSize = 4;
         (*gDisplayListRegistry)[record.mId] = record;
     }
     if (id != 0) (*gDisplayListRegistry)[id] = *attribute;
@@ -50,9 +51,29 @@ Map *__cdecl DisplayListRegistryFor(uint32_t id, const Attribute *attribute)
 
 void ResetDisplayListRegistryForTest() { gDisplayListRegistry.reset(); }
 
+namespace {
+std::optional<Map> gCameraEffectsRegistry;
+} // namespace
+
+// Lane 261123g. nTSSG::cCameraEffectsSupport's registry, built on first use like the display list's: the original's holder
+// 0x3602a0 (once byte 0x10d9c80) registers the base events (0x1464f0), then the mouse, key and render scene events (records
+// 0x10080b0, 0x10080c8, 0x1008140) with their last word 4 through this function, whose map (0x10d9c70) that first call makes
+// as a copy of the base registry (0x1480d0). (The holder's object, the static 0x10d9c88, is read by nothing.)
 Map *__cdecl CameraEffectsRegistryFor(uint32_t id, const Attribute *attribute)
 {
-    return OriginalFunction<Map *(__cdecl *)(uint32_t, const Attribute *), 0x361720>()(id, attribute);
+    if (!gCameraEffectsRegistry) {
+        nGZEvent::cAbstractBehaviorType::RegisterBaseEvents();
+        const Attribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
+        gCameraEffectsRegistry.emplace(*nGZEvent::cAbstractBehaviorType::RegistryFor(0, &defaults));
+        for (Attribute record : {sgevents::kMouseEvent, sgevents::kKeyEvent, sgevents::kCurrentDeviceRenderSceneEvent}) {
+            record.mDataSize = 4;
+            (*gCameraEffectsRegistry)[record.mId] = record;
+        }
+    }
+    if (id != 0) (*gCameraEffectsRegistry)[id] = *attribute;
+    return &*gCameraEffectsRegistry;
 }
+
+void ResetCameraEffectsRegistryForTest() { gCameraEffectsRegistry.reset(); }
 
 } // namespace nGZSceneGraph::behavior_copies

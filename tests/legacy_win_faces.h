@@ -395,7 +395,7 @@ constexpr std::array<Slot, 13> MakeTextTickerSlots()
     std::array<Slot, 13> slots{};
     for (Slot &s : slots) s = {0, Ret::Int, true, "", ""};
     slots[0].words = 2;
-    slots[3] = {5, Ret::Int, true, "SetMessage", "Suuii"}; // the text, the two colours, two words
+    slots[3] = {5, Ret::Int, true, "AddMessage", "Suuuu"}; // the text, the two colours, the flags, the message to post
     slots[7] = {1, Ret::Int, true, "SetFont", "u"};
     slots[8] = {1, Ret::Int, true, "SetSpeed", "u"};
     slots[9] = {1, Ret::Int, true, "SetFrequency", "u"};
@@ -548,57 +548,57 @@ constexpr std::array<Slot, 108> MakeBrowserSlots()
     std::array<Slot, 108> slots{};
     for (Slot &s : slots) s = {0, Ret::Int, true, "", ""};
     slots[0].words = 2;
-    slots[15] = {1, Ret::Int, true, "SetCaption", "S"};
-    slots[22] = {4, Ret::Int, true, "AddEntry", "Siuu"};
-    slots[30] = {3, Ret::Int, true, "SetModeTexts", "uSS"};
-    slots[36] = {2, Ret::Int, true, "GetCorners", "aa"};
-    slots[37] = {2, Ret::Int, true, "SetCorners", "uu"};
-    slots[39] = {1, Ret::Int, true, "SetFilter", "u"};
-    slots[40] = {3, Ret::Int, true, "GetBars", "aaa"};
-    slots[42] = {3, Ret::Int, true, "SetBars", "uuu"};
-    slots[49] = {1, Ret::Int, true, "SetFontA", "u"};
-    slots[52] = {2, Ret::Int, true, "SetColorA", "uu"};
-    slots[53] = {1, Ret::Int, true, "SetModeA", "u"};
-    slots[59] = {1, Ret::Int, true, "SetFontB", "u"};
-    slots[62] = {2, Ret::Int, true, "SetColorB", "uu"};
-    slots[63] = {1, Ret::Int, true, "SetModeB", "u"};
-    slots[69] = {1, Ret::Int, true, "SetFontC", "u"};
-    slots[72] = {2, Ret::Int, true, "SetColorC", "uu"};
-    slots[73] = {1, Ret::Int, true, "SetModeC", "u"};
-    slots[75] = {1, Ret::Int, true, "SetValueA", "u"};
-    slots[77] = {1, Ret::Int, true, "SetValueB", "u"};
-    slots[79] = {1, Ret::Int, true, "SetValueC", "u"};
-    slots[80] = {2, Ret::Int, true, "GetSelection", "aa"};
-    slots[81] = {2, Ret::Int, true, "SetSelection", "bu"};
-    slots[84] = {2, Ret::Int, true, "GetCursor", "aa"};
-    slots[85] = {2, Ret::Int, true, "SetCursor", "bu"};
-    slots[88] = {2, Ret::Int, true, "GetBorder", "aa"};
-    slots[89] = {2, Ret::Int, true, "SetBorder", "uu"};
-    slots[95] = {1, Ret::Int, true, "SetPath", "S"};
+    slots[15] = {1, Ret::Int, true, "SetDefaultPath", "S"};
+    slots[22] = {4, Ret::Int, true, "AddFilter", "Siuu"};
+    slots[30] = {3, Ret::Int, true, "SetDefaultSelection", "uSS"};
+    slots[36] = {2, Ret::Int, true, "GetFileSort", "aa"};
+    slots[37] = {2, Ret::Int, true, "SetFileSort", "uu"};
+    slots[39] = {1, Ret::Int, true, "SetFolderSort", "u"};
+    slots[40] = {3, Ret::Int, true, "GetColumns", "aaa"};
+    slots[42] = {3, Ret::Int, true, "SetColumns", "uuu"};
+    slots[49] = {1, Ret::Int, true, "SetNameFont", "u"};
+    slots[52] = {2, Ret::Int, true, "SetNameColor", "uu"};
+    slots[53] = {1, Ret::Int, true, "SetNameAlign", "u"};
+    slots[59] = {1, Ret::Int, true, "SetExtensionFont", "u"};
+    slots[62] = {2, Ret::Int, true, "SetExtensionColor", "uu"};
+    slots[63] = {1, Ret::Int, true, "SetExtensionAlign", "u"};
+    slots[69] = {1, Ret::Int, true, "SetDriveFont", "u"};
+    slots[72] = {2, Ret::Int, true, "SetDriveColor", "uu"};
+    slots[73] = {1, Ret::Int, true, "SetDriveAlign", "u"};
+    slots[75] = {1, Ret::Int, true, "SetIconColumnWidth", "u"};
+    slots[77] = {1, Ret::Int, true, "SetExtensionColumnWidth", "u"};
+    slots[79] = {1, Ret::Int, true, "SetRowHeight", "u"};
+    slots[80] = {2, Ret::Int, true, "GetRowLines", "aa"};
+    slots[81] = {2, Ret::Int, true, "SetRowLines", "bu"};
+    slots[84] = {2, Ret::Int, true, "GetColumnLines", "aa"};
+    slots[85] = {2, Ret::Int, true, "SetColumnLines", "bu"};
+    slots[88] = {2, Ret::Int, true, "GetSelectedColors", "aa"};
+    slots[89] = {2, Ret::Int, true, "SetSelectedColors", "uu"};
+    slots[95] = {1, Ret::Int, true, "SetUpFolderText", "S"};
     slots[97] = {1, Ret::Int, true, "SetOutline", "b"};
-    slots[99] = {1, Ret::Int, true, "SetValueD", "u"};
-    slots[103] = {1, Ret::Int, true, "SetColorD", "u"};
+    slots[99] = {1, Ret::Int, true, "SetVisibleDrives", "u"};
+    slots[103] = {1, Ret::Int, true, "SetBackColor", "u"};
     slots[105] = {1, Ret::Int, true, "SetBackImage", "i"};
-    slots[107] = {1, Ret::Int, true, "SetFlagE", "b"};
+    slots[107] = {1, Ret::Int, true, "SetBackgroundTransparent", "b"};
     // The script writer's getters (lane WF, 0x87117a).
     slots[3] = {0, Ret::Int, true, "GetWindow", ""};
     slots[14] = {1, Ret::Int, true, "GetDefaultPath", "a"};
-    slots[21] = {5, Ret::Int, true, "GetEntry", "uaaau"};
+    slots[21] = {5, Ret::Int, true, "GetFilter", "uaaau"};
     slots[29] = {3, Ret::Int, true, "GetDefaultSelection", "aaa"};
-    slots[38] = {1, Ret::Int, true, "GetDirectorySort", "a"};
-    slots[47] = {1, Ret::Int, true, "GetFileNameColor", "u"};
-    slots[48] = {0, Ret::Int, true, "GetFileNameAlignment", ""};
-    slots[57] = {1, Ret::Int, true, "GetFileExtensionColor", "u"};
-    slots[58] = {0, Ret::Int, true, "GetFileExtensionAlignment", ""};
-    slots[67] = {1, Ret::Int, true, "GetDriveNameColor", "u"};
-    slots[68] = {0, Ret::Int, true, "GetDriveNameAlignment", ""};
+    slots[38] = {1, Ret::Int, true, "GetFolderSort", "a"};
+    slots[47] = {1, Ret::Int, true, "GetNameColor", "u"};
+    slots[48] = {0, Ret::Int, true, "GetNameAlign", ""};
+    slots[57] = {1, Ret::Int, true, "GetExtensionColor", "u"};
+    slots[58] = {0, Ret::Int, true, "GetExtensionAlign", ""};
+    slots[67] = {1, Ret::Int, true, "GetDriveColor", "u"};
+    slots[68] = {0, Ret::Int, true, "GetDriveAlign", ""};
     slots[74] = {0, Ret::Int, true, "GetIconColumnWidth", ""};
     slots[76] = {0, Ret::Int, true, "GetExtensionColumnWidth", ""};
     slots[78] = {0, Ret::Int, true, "GetRowHeight", ""};
-    slots[94] = {1, Ret::Int, true, "GetBackDirText", "a"};
-    slots[96] = {0, Ret::Int, true, "IsOutline", ""};
-    slots[98] = {0, Ret::Int, true, "GetDriveListSize", ""};
-    slots[101] = {0, Ret::Int, true, "GetBackgroundColor", ""};
+    slots[94] = {1, Ret::Int, true, "GetUpFolderText", "a"};
+    slots[96] = {0, Ret::Int, true, "HasOutline", ""};
+    slots[98] = {0, Ret::Int, true, "GetVisibleDrives", ""};
+    slots[101] = {0, Ret::Int, true, "GetBackColor", ""};
     slots[106] = {0, Ret::Int, true, "IsBackgroundTransparent", ""};
     return slots;
 }
@@ -858,7 +858,7 @@ inline uint32_t FlBrowserGetDefaultPath(drawfx::Fake &, const uint32_t *a)
     WriteGzString(a[0], gFlBrowserState.path);
     return 0;
 }
-inline uint32_t FlBrowserGetEntry(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetFilter(drawfx::Fake &, const uint32_t *a)
 {
     const FlBrowserState &s = gFlBrowserState;
     const uint32_t i = a[0];
@@ -875,18 +875,18 @@ inline uint32_t FlBrowserGetDefaultSelection(drawfx::Fake &, const uint32_t *a)
     WriteGzString(a[2], gFlBrowserState.selExt);
     return 0;
 }
-inline uint32_t FlBrowserGetCorners(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetFileSort(drawfx::Fake &, const uint32_t *a)
 {
     *reinterpret_cast<uint32_t *>(uintptr_t(a[0])) = gFlBrowserState.sorts[0];
     *reinterpret_cast<uint32_t *>(uintptr_t(a[1])) = gFlBrowserState.sorts[1];
     return 0;
 }
-inline uint32_t FlBrowserGetDirectorySort(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetFolderSort(drawfx::Fake &, const uint32_t *a)
 {
     *reinterpret_cast<uint32_t *>(uintptr_t(a[0])) = gFlBrowserState.directorySort;
     return 0;
 }
-inline uint32_t FlBrowserGetBars(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetColumns(drawfx::Fake &, const uint32_t *a)
 {
     for (int i = 0; i < 3; ++i) *reinterpret_cast<uint32_t *>(uintptr_t(a[i])) = gFlBrowserState.columns[i];
     return 0;
@@ -897,43 +897,43 @@ inline uint32_t FlBrowserGetIconWidth(drawfx::Fake &, const uint32_t *) { return
 inline uint32_t FlBrowserGetExtensionWidth(drawfx::Fake &, const uint32_t *) { return uint32_t(gFlBrowserState.extensionWidth); }
 inline uint32_t FlBrowserGetRowHeight(drawfx::Fake &, const uint32_t *) { return uint32_t(gFlBrowserState.rowHeight); }
 // The two grids and the highlight: a byte and a colour (the byte as the low byte of a word: only exactly 1 is yes).
-inline uint32_t FlBrowserGetLineGrid(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetRowLines(drawfx::Fake &, const uint32_t *a)
 {
     *reinterpret_cast<uint8_t *>(uintptr_t(a[0])) = uint8_t(gFlBrowserState.lineEnabled);
     *reinterpret_cast<uint32_t *>(uintptr_t(a[1])) = gFlBrowserState.lineColor;
     return 0;
 }
-inline uint32_t FlBrowserGetColumnGrid(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetColumnLines(drawfx::Fake &, const uint32_t *a)
 {
     *reinterpret_cast<uint8_t *>(uintptr_t(a[0])) = uint8_t(gFlBrowserState.columnEnabled);
     *reinterpret_cast<uint32_t *>(uintptr_t(a[1])) = gFlBrowserState.columnColor;
     return 0;
 }
-inline uint32_t FlBrowserGetHighlight(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetSelectedColors(drawfx::Fake &, const uint32_t *a)
 {
     *reinterpret_cast<uint32_t *>(uintptr_t(a[0])) = gFlBrowserState.highlight[0];
     *reinterpret_cast<uint32_t *>(uintptr_t(a[1])) = gFlBrowserState.highlight[1];
     return 0;
 }
-inline uint32_t FlBrowserGetBackDirText(drawfx::Fake &, const uint32_t *a)
+inline uint32_t FlBrowserGetUpFolderText(drawfx::Fake &, const uint32_t *a)
 {
     WriteGzString(a[0], gFlBrowserState.backText);
     return 0;
 }
-inline uint32_t FlBrowserIsOutline(drawfx::Fake &, const uint32_t *) { return gFlBrowserState.outline; }
-inline uint32_t FlBrowserGetDriveListSize(drawfx::Fake &, const uint32_t *) { return uint32_t(gFlBrowserState.driveListSize); }
-inline uint32_t FlBrowserGetBackground(drawfx::Fake &, const uint32_t *) { return gFlBrowserState.background; }
+inline uint32_t FlBrowserHasOutline(drawfx::Fake &, const uint32_t *) { return gFlBrowserState.outline; }
+inline uint32_t FlBrowserGetVisibleDrives(drawfx::Fake &, const uint32_t *) { return uint32_t(gFlBrowserState.driveListSize); }
+inline uint32_t FlBrowserGetBackColor(drawfx::Fake &, const uint32_t *) { return gFlBrowserState.background; }
 inline uint32_t FlBrowserIsTransparent(drawfx::Fake &, const uint32_t *) { return gFlBrowserState.transparent; }
 // Installs the getters on a face Reset to kBrowserFace.
 inline void InstallFlBrowserGetters(drawfx::Fake &f)
 {
     f.On(3, &FlBrowserGetWindow);
     f.On(14, &FlBrowserGetDefaultPath);
-    f.On(21, &FlBrowserGetEntry);
+    f.On(21, &FlBrowserGetFilter);
     f.On(29, &FlBrowserGetDefaultSelection);
-    f.On(36, &FlBrowserGetCorners);
-    f.On(38, &FlBrowserGetDirectorySort);
-    f.On(40, &FlBrowserGetBars);
+    f.On(36, &FlBrowserGetFileSort);
+    f.On(38, &FlBrowserGetFolderSort);
+    f.On(40, &FlBrowserGetColumns);
     f.On(47, &FlBrowserGetColor<0>);
     f.On(48, &FlBrowserGetAlignment<0>);
     f.On(57, &FlBrowserGetColor<1>);
@@ -943,13 +943,13 @@ inline void InstallFlBrowserGetters(drawfx::Fake &f)
     f.On(74, &FlBrowserGetIconWidth);
     f.On(76, &FlBrowserGetExtensionWidth);
     f.On(78, &FlBrowserGetRowHeight);
-    f.On(80, &FlBrowserGetLineGrid);
-    f.On(84, &FlBrowserGetColumnGrid);
-    f.On(88, &FlBrowserGetHighlight);
-    f.On(94, &FlBrowserGetBackDirText);
-    f.On(96, &FlBrowserIsOutline);
-    f.On(98, &FlBrowserGetDriveListSize);
-    f.On(101, &FlBrowserGetBackground);
+    f.On(80, &FlBrowserGetRowLines);
+    f.On(84, &FlBrowserGetColumnLines);
+    f.On(88, &FlBrowserGetSelectedColors);
+    f.On(94, &FlBrowserGetUpFolderText);
+    f.On(96, &FlBrowserHasOutline);
+    f.On(98, &FlBrowserGetVisibleDrives);
+    f.On(101, &FlBrowserGetBackColor);
     f.On(106, &FlBrowserIsTransparent);
 }
 

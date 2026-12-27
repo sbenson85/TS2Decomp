@@ -3,6 +3,10 @@
 // formatter and the group level filter (constructors), the alias-table insert, the formatter's two
 // setters, and the output thread start. Win32 imports are faked through the game's import slots;
 // calls the code makes through vtables go to recording fakes, so the call sequences are compared.
+// Narrowing (documented, docs/verification.md): StartOutputThread (0xc9e880) hands the thread its routine; the
+// original's is its own entry 0xc9e8ab, ours cService::ThreadEntry, so the fake records the routine by name
+// (ThreadRoutineName, gzlog_support.h): either counts as "ThreadEntry", any other routine is printed by address and
+// differs. The game relies only on what the routine runs (GZLog_ServiceOutputThread checks that).
 #include "difftest.h"
 #include "game/vtable.h"
 #include "gzlog_support.h"
@@ -17,6 +21,21 @@
 
 using namespace gzlog_test;
 using namespace nGZLog;
+
+// The record's, formatter's and filter's tables (both faces), for every gzlog test (tests/vt_pairs.h).
+const vtpair::Entry kGZLogPairs[] = {
+    {"nGZLog::cGZLogRecord", cGZLogRecord::kVTable, &cGZLogRecord::OwnVTable},
+    {"nGZLog::cGZLogRecord (cRZUnknown face)", cGZLogRecord::kUnknownVTable, &cGZLogRecord::OwnUnknownVTable},
+    {"nGZLog::cGZLogFormatterText", cGZLogFormatterText::kVTable, &cGZLogFormatterText::OwnVTable},
+    {"nGZLog::cGZLogFormatterText (cRZUnknown face)", cGZLogFormatterText::kUnknownVTable, &cGZLogFormatterText::OwnUnknownVTable},
+    {"nGZLog::cGZLogFilterGroupLevels", cGZLogFilterGroupLevels::kVTable, &cGZLogFilterGroupLevels::OwnVTable},
+    {"nGZLog::cGZLogFilterGroupLevels (cRZUnknown face)", cGZLogFilterGroupLevels::kUnknownVTable, &cGZLogFilterGroupLevels::OwnUnknownVTable},
+    {"nGZLog::cOutputBackEnd", cOutputBackEnd::kVTable, &cOutputBackEnd::OwnVTable},
+    {"nGZLog::cDefaultOutputBackEnd", cDefaultOutputBackEnd::kVTable, &cDefaultOutputBackEnd::OwnVTable},
+    {"nGZLog::cGZLogFileOutputBackEnd", cGZLogFileOutputBackEnd::kVTable, &cGZLogFileOutputBackEnd::OwnVTable},
+    {"nGZLog::cW32CaptionOutputBackEnd", cW32CaptionOutputBackEnd::kVTable, &cW32CaptionOutputBackEnd::OwnVTable},
+};
+REGISTER_VT_PAIRS(kGZLogPairs);
 
 namespace {
 
@@ -104,7 +123,7 @@ void __fastcall FakeThreadSetName(void *self, void *, const char *name)
 
 void __fastcall FakeThreadStart(void *self, void *, void *callback, void *param)
 {
-    Log("Start(this+%x,%p,this+%x)", Rel(self), callback, Rel(param));
+    Log("Start(this+%x,%s,this+%x)", Rel(self), ThreadRoutineName(callback).c_str(), Rel(param));
 }
 
 // ---- hash container dumps ------------------------------------------------------------------------
@@ -145,7 +164,7 @@ DIFF_TEST(GZLog_TimestampCtor, kTimestampCtor)
         auto *ra = original(p.a);
         int calls = clocks.fileTimeCalls;
         clocks.Rewind();
-        auto *rb = reinterpret_cast<cLogTimestamp *>(p.b)->Construct();
+        auto *rb = cLogTimestampAdapters::Construct(p.b, nullptr);
         ++ctx.cases;
         auto *a = reinterpret_cast<cLogTimestamp *>(p.a);
         auto *b = reinterpret_cast<cLogTimestamp *>(p.b);
@@ -180,7 +199,7 @@ DIFF_TEST(GZLog_ProcessInfoCtor, kProcessInfoCtor)
         auto *ra = original(p.a);
         std::string logA = Joined();
         gLog.clear();
-        auto *rb = reinterpret_cast<cLogProcessInfo *>(p.b)->Construct();
+        auto *rb = cLogProcessInfoAdapters::Construct(p.b, nullptr);
         std::string logB = Joined();
         ++ctx.cases;
         auto *a = reinterpret_cast<cLogProcessInfo *>(p.a);
@@ -199,45 +218,48 @@ DIFF_TEST(GZLog_ProcessInfoCtor, kProcessInfoCtor)
 
 DIFF_TEST(GZLog_OutputBackEndCtor, 0xc9f372)
 {
-    auto original = ctx.Original<cLogOutputBackEnd *(__thiscall *)(void *)>(0xc9f372);
+    // Ours through the hook row's entry point (the constructor under its C name): the base is abstract.
+    auto original = ctx.Original<cOutputBackEnd *(__thiscall *)(void *)>(0xc9f372);
+    auto ours = EntryPoint<cOutputBackEnd *(__thiscall *)(void *)>(nGZLog_cOutputBackEnd_Constructor);
     std::mt19937 rng(0xc9f372);
     for (int i = 0; i < 60; ++i) {
-        Pair p(cLogOutputBackEnd::kSize, rng);
+        Pair p(cOutputBackEnd::kSize, rng);
         auto *ra = original(p.a);
-        auto *rb = reinterpret_cast<cLogOutputBackEnd *>(p.b)->Construct();
+        auto *rb = ours(p.b);
         ++ctx.cases;
-        if (ra != reinterpret_cast<cLogOutputBackEnd *>(p.a) || rb != reinterpret_cast<cLogOutputBackEnd *>(p.b)) ctx.Fail("returns this");
-        int at = FirstDifference(p.a, p.b, cLogOutputBackEnd::kSize);
+        if (ra != reinterpret_cast<cOutputBackEnd *>(p.a) || rb != reinterpret_cast<cOutputBackEnd *>(p.b)) ctx.Fail("returns this");
+        int at = FirstDifference(p.a, p.b, cOutputBackEnd::kSize);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        auto *b = reinterpret_cast<cLogOutputBackEnd *>(p.b);
-        if (b->mVTable != ctx.image.At(cLogOutputBackEnd::kVTable) || b->mInterval != 1 || b->mEnabled != 0 || b->mFlag != 0) ctx.Fail("fields");
+        auto *b = reinterpret_cast<cOutputBackEnd *>(p.b);
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cOutputBackEnd::kVTable) || b->mInterval != 1 || b->mEnabled != 0 || b->mSynchronous != 0) ctx.Fail("fields");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }
 }
 
 DIFF_TEST(GZLog_CaptionOutputBackEndCtor, 0xc9b998)
 {
-    auto original = ctx.Original<cLogCaptionOutputBackEnd *(__thiscall *)(void *, const char *)>(0xc9b998);
+    auto original = ctx.Original<cW32CaptionOutputBackEnd *(__thiscall *)(void *, const char *)>(0xc9b998);
+    auto ours = EntryPoint<cW32CaptionOutputBackEnd *(__thiscall *)(void *, const char *)>(nGZLog_cW32CaptionOutputBackEnd_Constructor);
     std::mt19937 rng(0xc9b998);
     for (int i = 0; i < 100; ++i) {
         std::string text(i % 7 == 0 ? 0 : rng() % 40, 'a');
         for (char &c : text) c = static_cast<char>('A' + rng() % 50);
-        Pair p(cLogCaptionOutputBackEnd::kSize, rng);
+        Pair p(cW32CaptionOutputBackEnd::kSize, rng);
         auto *ra = original(p.a, text.c_str());
-        auto *rb = reinterpret_cast<cLogCaptionOutputBackEnd *>(p.b)->Construct(text.c_str());
+        auto *rb = ours(p.b, text.c_str());
         ++ctx.cases;
-        auto *a = reinterpret_cast<cLogCaptionOutputBackEnd *>(p.a);
-        auto *b = reinterpret_cast<cLogCaptionOutputBackEnd *>(p.b);
+        auto *a = reinterpret_cast<cW32CaptionOutputBackEnd *>(p.a);
+        auto *b = reinterpret_cast<cW32CaptionOutputBackEnd *>(p.b);
         std::string why;
         if (ra != a || rb != b) ctx.Fail("returns this");
         // A long text is on the heap: its pointer differs, the content is compared instead.
-        std::vector<std::pair<size_t, size_t>> skip = {{offsetof(cLogCaptionOutputBackEnd, mLock) + 4, 4}};
+        std::vector<std::pair<size_t, size_t>> skip = {{offsetof(cW32CaptionOutputBackEnd, mLock) + 4, 4}};
         if (text.size() > 15) skip.push_back({0x18, 4});
-        int at = FirstDifference(p.a, p.b, cLogCaptionOutputBackEnd::kSize, skip);
+        int at = FirstDifference(p.a, p.b, cW32CaptionOutputBackEnd::kSize, skip);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        if (a->mBase.mText.mString != text || b->mBase.mText.mString != text) ctx.Fail("text '%s' / '%s'", a->mBase.mText.mString.c_str(), b->mBase.mText.mString.c_str());
+        if (a->mText.mString != text || b->mText.mString != text) ctx.Fail("text '%s' / '%s'", a->mText.mString.c_str(), b->mText.mString.c_str());
         if (!SameLock(a->mLock, b->mLock, why)) ctx.Fail("lock: %s", why.c_str());
-        if (b->mBase.mVTable != ctx.image.At(cLogCaptionOutputBackEnd::kVTable)) ctx.Fail("vtable");
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cW32CaptionOutputBackEnd::kVTable)) ctx.Fail("vtable");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
         a->mLock.Destruct();
         b->mLock.Destruct();
@@ -246,64 +268,66 @@ DIFF_TEST(GZLog_CaptionOutputBackEndCtor, 0xc9b998)
 
 DIFF_TEST(GZLog_StdAdapterCtor, 0xc9c2e2)
 {
-    auto original = ctx.Original<cLogStdAdapter *(__thiscall *)(void *, uint32_t, const char *)>(0xc9c2e2);
+    // Ours through the hook row's entry point (the constructor under its C name), on the same bytes.
+    auto original = ctx.Original<void *(__thiscall *)(void *, uint32_t, const char *)>(0xc9c2e2);
+    auto ours = reinterpret_cast<void *(__thiscall *)(void *, uint32_t, const char *)>(const_cast<uint8_t *>(&nGZLog_cRZStdAdapter_Constructor));
     std::mt19937 rng(0xc9c2e2);
     for (int i = 0; i < 100; ++i) {
         std::string text(i % 7 == 0 ? 0 : rng() % 40, 'a');
         for (char &c : text) c = static_cast<char>('A' + rng() % 50);
         uint32_t target = rng();
-        Pair p(cLogStdAdapter::kSize, rng);
-        auto *ra = original(p.a, target, text.c_str());
-        auto *rb = reinterpret_cast<cLogStdAdapter *>(p.b)->Construct(target, text.c_str());
+        Pair p(sizeof(cRZStdAdapter), rng);
+        void *ra = original(p.a, target, text.c_str());
+        void *rb = ours(p.b, target, text.c_str());
         ++ctx.cases;
-        auto *a = reinterpret_cast<cLogStdAdapter *>(p.a);
-        auto *b = reinterpret_cast<cLogStdAdapter *>(p.b);
+        auto *a = reinterpret_cast<cRZStdAdapter *>(p.a);
+        auto *b = reinterpret_cast<cRZStdAdapter *>(p.b);
         if (ra != a || rb != b) ctx.Fail("returns this");
         std::vector<std::pair<size_t, size_t>> skip;
         if (text.size() > 15) skip.push_back({0x18, 4});
-        int at = FirstDifference(p.a, p.b, cLogStdAdapter::kSize, skip);
+        int at = FirstDifference(p.a, p.b, sizeof(cRZStdAdapter), skip);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        if (a->mName.mString != text || b->mName.mString != text || b->mTarget != target) ctx.Fail("name or target");
-        if (b->mVTable != ctx.image.At(cLogStdAdapter::kVTable) || b->mField8 != 1) ctx.Fail("vtable or flag");
+        if (a->Name().mString != text || b->Name().mString != text || b->Target() != target) ctx.Fail("name or target");
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cRZStdAdapter::kVTable) || p.b[8] != 1) ctx.Fail("vtable or flag");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }
 }
 
 DIFF_TEST(GZLog_RecordCtor, kRecordCtor)
 {
-    auto original = ctx.Original<cLogRecord *(__thiscall *)(void *)>(kRecordCtor);
+    auto original = ctx.Original<cGZLogRecord *(__thiscall *)(void *)>(kRecordCtor);
     std::mt19937 rng(kRecordCtor);
     for (int i = 0; i < 40; ++i) {
-        Pair p(cLogRecord::kSize, rng);
+        Pair p(cGZLogRecord::kSize, rng);
         auto *ra = original(p.a);
-        auto *rb = reinterpret_cast<cLogRecord *>(p.b)->Construct();
+        auto *rb = cGZLogRecordAdapters::Construct(p.b);
         ++ctx.cases;
-        if (ra != reinterpret_cast<cLogRecord *>(p.a) || rb != reinterpret_cast<cLogRecord *>(p.b)) ctx.Fail("returns this");
-        int at = FirstDifference(p.a, p.b, cLogRecord::kSize);
+        if (ra != reinterpret_cast<cGZLogRecord *>(p.a) || rb != reinterpret_cast<cGZLogRecord *>(p.b)) ctx.Fail("returns this");
+        int at = FirstDifference(p.a, p.b, cGZLogRecord::kSize);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        auto *b = reinterpret_cast<cLogRecord *>(p.b);
-        if (b->mVTable != ctx.image.At(cLogRecord::kVTable) || b->mUnknown.mVTable != ctx.image.At(cLogRecord::kUnknownVTable) || b->mUnknown.mRefCount != 0) ctx.Fail("vtables or count");
+        auto *b = reinterpret_cast<cGZLogRecord *>(p.b);
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cGZLogRecord::kVTable) || !vtpair::IsTableOf(vtpair::WordAt(b, 4), vtpair::Side::Ours, cGZLogRecord::kUnknownVTable) || b->mRefCount != 0) ctx.Fail("vtables or count");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }
 }
 
 DIFF_TEST(GZLog_FormatterCtor, kFormatterCtor)
 {
-    auto original = ctx.Original<cLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor);
+    auto original = ctx.Original<cGZLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor);
     std::mt19937 rng(kFormatterCtor);
     for (int i = 0; i < 40; ++i) {
-        Pair p(cLogFormatterText::kSize, rng);
+        Pair p(cGZLogFormatterText::kSize, rng);
         auto *ra = original(p.a);
-        auto *rb = reinterpret_cast<cLogFormatterText *>(p.b)->Construct();
+        auto *rb = cGZLogFormatterTextAdapters::Construct(p.b);
         ++ctx.cases;
-        auto *a = reinterpret_cast<cLogFormatterText *>(p.a);
-        auto *b = reinterpret_cast<cLogFormatterText *>(p.b);
+        auto *a = reinterpret_cast<cGZLogFormatterText *>(p.a);
+        auto *b = reinterpret_cast<cGZLogFormatterText *>(p.b);
         std::string why;
         if (ra != a || rb != b) ctx.Fail("returns this");
-        int at = FirstDifference(p.a, p.b, cLogFormatterText::kSize, {{offsetof(cLogFormatterText, mLock) + 4, 4}});
+        int at = FirstDifference(p.a, p.b, cGZLogFormatterText::kSize, {{offsetof(cGZLogFormatterText, mLock) + 4, 4}});
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
         if (!SameLock(a->mLock, b->mLock, why)) ctx.Fail("lock: %s", why.c_str());
-        if (b->mVTable != ctx.image.At(cLogFormatterText::kVTable) || b->mUnknown.mVTable != ctx.image.At(cLogFormatterText::kUnknownVTable)) ctx.Fail("vtables");
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cGZLogFormatterText::kVTable) || !vtpair::IsTableOf(vtpair::WordAt(b, 4), vtpair::Side::Ours, cGZLogFormatterText::kUnknownVTable)) ctx.Fail("vtables");
         if (b->mTimestamp != nullptr || b->mAliases != nullptr) ctx.Fail("pointers not cleared");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
         a->mLock.Destruct();
@@ -313,22 +337,22 @@ DIFF_TEST(GZLog_FormatterCtor, kFormatterCtor)
 
 DIFF_TEST(GZLog_FilterCtor, kFilterCtor)
 {
-    auto original = ctx.Original<cLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor);
+    auto original = ctx.Original<cGZLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor);
     std::mt19937 rng(kFilterCtor);
     for (int i = 0; i < 40; ++i) {
-        Pair p(cLogFilterGroupLevels::kSize, rng);
+        Pair p(cGZLogFilterGroupLevels::kSize, rng);
         auto *ra = original(p.a);
-        auto *rb = reinterpret_cast<cLogFilterGroupLevels *>(p.b)->Construct();
+        auto *rb = cGZLogFilterGroupLevelsAdapters::Construct(p.b);
         ++ctx.cases;
-        auto *a = reinterpret_cast<cLogFilterGroupLevels *>(p.a);
-        auto *b = reinterpret_cast<cLogFilterGroupLevels *>(p.b);
+        auto *a = reinterpret_cast<cGZLogFilterGroupLevels *>(p.a);
+        auto *b = reinterpret_cast<cGZLogFilterGroupLevels *>(p.b);
         if (ra != a || rb != b) ctx.Fail("returns this");
         // The level map's pointers (list head, bucket vector) differ; the rest is byte for byte.
-        int at = FirstDifference(p.a, p.b, cLogFilterGroupLevels::kSize, {{0x34 + 4, 4}, {0x34 + 0xc, 12}});
+        int at = FirstDifference(p.a, p.b, cGZLogFilterGroupLevels::kSize, {{0x34 + 4, 4}, {0x34 + 0xc, 12}});
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
         HashShape sa = Inspect(p.a + 0x34), sb = Inspect(p.b + 0x34);
         if (!sa.linksOk || !sb.linksOk || !sa.bucketsOk || !sb.bucketsOk || sa.mask != 7 || sb.mask != 7 || sa.headBlock != sb.headBlock) ctx.Fail("level map shape");
-        if (b->mVTable != ctx.image.At(cLogFilterGroupLevels::kVTable) || b->mUnknown.mVTable != ctx.image.At(cLogFilterGroupLevels::kUnknownVTable)) ctx.Fail("vtables");
+        if (!vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, cGZLogFilterGroupLevels::kVTable) || !vtpair::IsTableOf(vtpair::WordAt(b, 4), vtpair::Side::Ours, cGZLogFilterGroupLevels::kUnknownVTable)) ctx.Fail("vtables");
         if (b->mNoGroupLevel != 0 || b->mAnyGroupLevel != 7) ctx.Fail("fields");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
         FreeHash(p.a + 0x34);
@@ -358,7 +382,7 @@ DIFF_TEST(GZLog_AddAlias, kAddAlias)
             }
             hist += std::string("[") + key + "=" + (value ? value : "NULL") + "]";
             original(a.get(), key, value);
-            AddAliasText(b.get(), nullptr, key, value);
+            b.get()->Add(key, value);
             ++ctx.cases;
             std::string da = Dump(*a), db = Dump(*b);
             if (da != db) {
@@ -380,7 +404,7 @@ DIFF_TEST(GZLog_FormatterSetAliasMap, kSetAliasMap)
     uint32_t savedGlobal = *global;
     for (int i = 0; i < 100; ++i) {
         *global = rng();
-        Pair p(cLogFormatterText::kSize, rng);
+        Pair p(cGZLogFormatterText::kSize, rng);
         *reinterpret_cast<void **>(p.a) = fakeVTable;
         *reinterpret_cast<void **>(p.b) = fakeVTable;
         auto *map = reinterpret_cast<AliasMap *>(static_cast<uintptr_t>(rng() | 1));
@@ -390,13 +414,13 @@ DIFF_TEST(GZLog_FormatterSetAliasMap, kSetAliasMap)
         std::string logA = Joined();
         gBase = p.b;
         gLog.clear();
-        reinterpret_cast<cLogFormatterText *>(p.b)->SetAliasMap(map);
+        reinterpret_cast<cGZLogFormatterText *>(p.b)->SetAliasMap(map);
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB || gLog.size() != 1) ctx.Fail("calls differ: %s / %s", logA.c_str(), logB.c_str());
-        int at = FirstDifference(p.a, p.b, cLogFormatterText::kSize);
+        int at = FirstDifference(p.a, p.b, cGZLogFormatterText::kSize);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        if (reinterpret_cast<cLogFormatterText *>(p.b)->mAliases != map) ctx.Fail("map not stored");
+        if (reinterpret_cast<cGZLogFormatterText *>(p.b)->mAliases != map) ctx.Fail("map not stored");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }
     *global = savedGlobal;
@@ -407,14 +431,14 @@ DIFF_TEST(GZLog_FormatterSetTimestamp, kSetTimestamp)
     auto original = ctx.Original<void(__thiscall *)(void *, cLogTimestamp *)>(kSetTimestamp);
     std::mt19937 rng(kSetTimestamp);
     for (int i = 0; i < 100; ++i) {
-        Pair p(cLogFormatterText::kSize, rng);
+        Pair p(cGZLogFormatterText::kSize, rng);
         auto *ts = reinterpret_cast<cLogTimestamp *>(static_cast<uintptr_t>(rng()));
         original(p.a, ts);
-        reinterpret_cast<cLogFormatterText *>(p.b)->SetTimestamp(ts);
+        reinterpret_cast<cGZLogFormatterText *>(p.b)->SetTimestamp(ts);
         ++ctx.cases;
-        int at = FirstDifference(p.a, p.b, cLogFormatterText::kSize);
+        int at = FirstDifference(p.a, p.b, cGZLogFormatterText::kSize);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
-        if (reinterpret_cast<cLogFormatterText *>(p.b)->mTimestamp != ts) ctx.Fail("timestamp not stored");
+        if (reinterpret_cast<cGZLogFormatterText *>(p.b)->mTimestamp != ts) ctx.Fail("timestamp not stored");
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }
 }
@@ -427,12 +451,13 @@ DIFF_TEST(GZLog_StartOutputThread, kStartThread)
     serviceVTable[1] = reinterpret_cast<void *>(&FakeServiceAddRef);
     void *threadVTable[17] = {};
     threadVTable[2] = reinterpret_cast<void *>(&FakeThreadStart);
+    gImageThreadEntry = ctx.image.At(kThreadEntryRva);
     threadVTable[12] = reinterpret_cast<void *>(&FakeThreadSetName);
     for (int i = 0; i < 60; ++i) {
-        Pair p(cLogService::kSize, rng);
+        Pair p(cService::kSize, rng);
         for (uint8_t *obj : {p.a, p.b}) {
             *reinterpret_cast<void **>(obj) = serviceVTable;
-            *reinterpret_cast<void **>(obj + offsetof(cLogService, mThread)) = threadVTable;
+            *reinterpret_cast<void **>(obj + offsetof(cService, mThread)) = threadVTable;
         }
         gBase = p.a;
         gLog.clear();
@@ -440,11 +465,11 @@ DIFF_TEST(GZLog_StartOutputThread, kStartThread)
         std::string logA = Joined();
         gBase = p.b;
         gLog.clear();
-        reinterpret_cast<cLogService *>(p.b)->StartOutputThread();
+        reinterpret_cast<cService *>(p.b)->StartOutputThread();
         std::string logB = Joined();
         ++ctx.cases;
         if (logA != logB || gLog.size() != 3) ctx.Fail("calls differ: %s / %s", logA.c_str(), logB.c_str());
-        int at = FirstDifference(p.a, p.b, cLogService::kSize);
+        int at = FirstDifference(p.a, p.b, cService::kSize);
         if (at >= 0) ctx.Fail("bytes differ at 0x%x", at);
         if (!p.CanariesIntact()) ctx.Fail("wrote past the object");
     }

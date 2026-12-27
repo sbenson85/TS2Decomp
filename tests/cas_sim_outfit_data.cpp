@@ -2,12 +2,11 @@
 //
 // Each trial builds one random object three times with the same bytes and the same vtable pointer: the original runs
 // on the first side, ours on the second. The vtable is a copy of the original's with two recording fakes: slot 16
-// (called by LowWordIsZero, which returns a random dword) and slot 53 (called by SetDword50Notify). Results, recorded
+// (called by IsBaseGameProduct, which returns a random dword) and slot 53 (called by SetSpecies). Results, recorded
 // calls, the object bytes and canaries around the object are compared. Pointer results are compared as offsets from
 // their side's object.
-#include "difftest.h"
-#include "cas/cTSSimOutfitData.h"
-#include "game/vtable.h"
+#include "cas_sim_outfit_data_fixture.h"
+#include "vt_pairs.h"
 
 #include <array>
 #include <cstring>
@@ -17,6 +16,7 @@
 namespace {
 
 using Obj = nTSCASCore::cTSSimOutfitData;
+using outfitfx::Body;
 
 constexpr int kSlots = 116;
 constexpr int kObjectSize = 0x200; // covers the fields up to +0x188
@@ -126,7 +126,7 @@ template <typename Run> void Compare(difftest::Context &ctx, const char *name, c
                  static_cast<unsigned long long>(rb));
     }
     if (ea != eb) ctx.Fail("%s: calls made differ (original %zu, ours %zu)", name, ea.size(), eb.size());
-    if (std::memcmp(a.body, b.body, sizeof(a.body)) != 0) ctx.Fail("%s: object state differs", name);
+    if (vtpair::FirstDiffBytes(a.body, b.body, sizeof(a.body)) != sizeof(a.body)) ctx.Fail("%s: object state differs", name);
     if (!CanariesIntact(a) || !CanariesIntact(b)) ctx.Fail("%s: canaries overwritten", name);
 }
 
@@ -147,11 +147,7 @@ void CheckBlock(difftest::Context &ctx, const char *name, uint32_t rva, intptr_t
         const int k = static_cast<int>(rng() % 31) - 15;
         Compare(ctx, name, init, [&](Side &s, bool original) -> uint64_t {
             const uint8_t *src = overlap ? s.body + offset + k : external;
-            if (original) {
-                orig(s.body, src);
-            } else {
-                (reinterpret_cast<Obj *>(s.body)->*ours)(src);
-            }
+            (original ? orig : reinterpret_cast<decltype(orig)>(ours))(s.body, src);
             return 0;
         });
     }
@@ -159,42 +155,34 @@ void CheckBlock(difftest::Context &ctx, const char *name, uint32_t rva, intptr_t
 
 // ---- Single-value stores (slots 15, 109, 54) ---------------------------------------------------------------------
 
-void CheckByte14C(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckSetWearOverrides(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xba6f60);
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         const uint8_t value = static_cast<uint8_t>(rng());
-        Compare(ctx, "StoreByte14C", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, value);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->StoreByte14C(value);
-            }
+        Compare(ctx, "SetWearOverrides", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetWearOverrides)))(s.body, value);
             return 0;
         });
     }
 }
 
-void CheckDword134(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckContentGroup(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xba6f00);
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         const uint32_t value = static_cast<uint32_t>(rng());
-        Compare(ctx, "StoreDword134", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, value);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->StoreDword134(value);
-            }
+        Compare(ctx, "SetContentGroup", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetContentGroup)))(s.body, value);
             return 0;
         });
     }
 }
 
-// The argument is passed as its bits (see StoreFloatBits58): random bit patterns, NaNs and infinities included.
-void CheckFloatBits58(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+// The argument is passed as its bits (see SetStretch): random bit patterns, NaNs and infinities included.
+void CheckStretch(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xba6f30);
     static const uint32_t kSpecial[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0x7f800000u, 0xff800000u,
@@ -202,12 +190,8 @@ void CheckFloatBits58(difftest::Context &ctx, std::mt19937 &rng, int trials, con
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         const uint32_t value = rng() % 3 == 0 ? kSpecial[rng() % 8] : static_cast<uint32_t>(rng());
-        Compare(ctx, "StoreFloatBits58", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, value);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->StoreFloatBits58(value);
-            }
+        Compare(ctx, "SetStretch", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetStretch)))(s.body, value);
             return 0;
         });
     }
@@ -215,14 +199,15 @@ void CheckFloatBits58(difftest::Context &ctx, std::mt19937 &rng, int trials, con
 
 // ---- Address getters (slots 17, 37) ------------------------------------------------------------------------------
 
-void CheckAddress(difftest::Context &ctx, const char *name, uint32_t rva, void *(Obj::*ours)(), std::mt19937 &rng,
-                  int trials, const void *vt)
+template <typename Ours>
+void CheckAddress(difftest::Context &ctx, const char *name, uint32_t rva, Ours ours, std::mt19937 &rng, int trials,
+                  const void *vt)
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(rva);
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         Compare(ctx, name, init, [&](Side &s, bool original) -> uint64_t {
-            void *p = original ? orig(s.body) : (reinterpret_cast<Obj *>(s.body)->*ours)();
+            void *p = (original ? orig : reinterpret_cast<decltype(orig)>(ours))(s.body);
             return Rel(p, s.body);
         });
     }
@@ -230,22 +215,21 @@ void CheckAddress(difftest::Context &ctx, const char *name, uint32_t rva, void *
 
 // ---- Dword at +0x50 (slot 24) ------------------------------------------------------------------------------------
 
-void CheckDword50OrOne(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckGetSpecies(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0xba9f80);
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         Put<uint32_t>(init, 0x50, rng() % 3 == 0 ? 0 : static_cast<uint32_t>(rng()));
-        Compare(ctx, "Dword50OrOne", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) return orig(s.body);
-            return reinterpret_cast<Obj *>(s.body)->Dword50OrOne();
+        Compare(ctx, "GetSpecies", init, [&](Side &s, bool original) -> uint64_t {
+            return (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::GetSpecies)))(s.body);
         });
     }
 }
 
 // ---- Lowest-bit table lookup (slot 46) ---------------------------------------------------------------------------
 
-void CheckSlotForLowestBit(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckGetPartValue(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(0xb99410);
     for (int i = 0; i < trials; ++i) {
@@ -257,16 +241,15 @@ void CheckSlotForLowestBit(difftest::Context &ctx, std::mt19937 &rng, int trials
         case 2: mask = static_cast<uint32_t>(rng()) & static_cast<uint32_t>(rng()); break;
         default: mask = static_cast<uint32_t>(rng()); break;
         }
-        Compare(ctx, "SlotForLowestBit", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) return orig(s.body, mask);
-            return reinterpret_cast<Obj *>(s.body)->SlotForLowestBit(mask);
+        Compare(ctx, "GetPartValue", init, [&](Side &s, bool original) -> uint64_t {
+            return (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::GetPartValue)))(s.body, mask);
         });
     }
 }
 
 // ---- Flag test (slot 47) -----------------------------------------------------------------------------------------
 
-void CheckFlagsContain(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckHasPartFlags(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t)>(0xbaa250);
     for (int i = 0; i < trials; ++i) {
@@ -278,17 +261,16 @@ void CheckFlagsContain(difftest::Context &ctx, std::mt19937 &rng, int trials, co
         case 1: mask = static_cast<uint32_t>(rng()) & 0x3f; break;
         default: mask = static_cast<uint32_t>(rng()); break;
         }
-        Compare(ctx, "FlagsContain", init, [&](Side &s, bool original) -> uint64_t {
+        Compare(ctx, "HasPartFlags", init, [&](Side &s, bool original) -> uint64_t {
             // Only al is the result (sete al): compared as a byte.
-            if (original) return static_cast<uint8_t>(orig(s.body, mask));
-            return static_cast<uint8_t>(reinterpret_cast<Obj *>(s.body)->FlagsContain(mask));
+            return static_cast<uint8_t>((original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::HasPartFlags)))(s.body, mask));
         });
     }
 }
 
 // ---- Bit set and clear (slot 111) --------------------------------------------------------------------------------
 
-void CheckSetMaskBits150(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckSetPartFlags(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0xba6a20);
     static const uint32_t kSets[] = {0, 1, 0x100, 0xff, 0x80, 0x10000, 0x7f, 0xffffff00u};
@@ -296,12 +278,8 @@ void CheckSetMaskBits150(difftest::Context &ctx, std::mt19937 &rng, int trials, 
         Init init = RandomInit(rng, vt);
         const uint32_t bits = rng() % 4 == 0 ? 0 : static_cast<uint32_t>(rng());
         const uint32_t set = kSets[rng() % 8];
-        Compare(ctx, "SetMaskBits150", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, bits, set);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->SetMaskBits150(bits, set);
-            }
+        Compare(ctx, "SetPartFlags", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetPartFlags)))(s.body, bits, set);
             return 0;
         });
     }
@@ -309,7 +287,7 @@ void CheckSetMaskBits150(difftest::Context &ctx, std::mt19937 &rng, int trials, 
 
 // ---- Table fill (slot 110) ---------------------------------------------------------------------------------------
 
-void CheckFillSlots154(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckSetPartValues(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0xba6b50);
     for (int i = 0; i < trials; ++i) {
@@ -327,12 +305,8 @@ void CheckFillSlots154(difftest::Context &ctx, std::mt19937 &rng, int trials, co
         case 1: value = 0; break;
         default: value = static_cast<uint32_t>(rng()); break;
         }
-        Compare(ctx, "FillSlots154", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, mask, value);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->FillSlots154(mask, value);
-            }
+        Compare(ctx, "SetPartValues", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetPartValues)))(s.body, mask, value);
             return 0;
         });
     }
@@ -340,7 +314,7 @@ void CheckFillSlots154(difftest::Context &ctx, std::mt19937 &rng, int trials, co
 
 // ---- Notifying store (slot 52) -----------------------------------------------------------------------------------
 
-void CheckSetDword50Notify(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckSetSpecies(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xba6f10);
     for (int i = 0; i < trials; ++i) {
@@ -354,12 +328,8 @@ void CheckSetDword50Notify(difftest::Context &ctx, std::mt19937 &rng, int trials
         case 1: value = static_cast<uint32_t>(rng() % 4); break;
         default: value = static_cast<uint32_t>(rng()); break;
         }
-        Compare(ctx, "SetDword50Notify", init, [&](Side &s, bool original) -> uint64_t {
-            if (original) {
-                orig(s.body, value);
-            } else {
-                reinterpret_cast<Obj *>(s.body)->SetDword50Notify(value);
-            }
+        Compare(ctx, "SetSpecies", init, [&](Side &s, bool original) -> uint64_t {
+            (original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::SetSpecies)))(s.body, value);
             return 0;
         });
     }
@@ -367,17 +337,16 @@ void CheckSetDword50Notify(difftest::Context &ctx, std::mt19937 &rng, int trials
 
 // ---- Low word of slot 16 (slot 18) -------------------------------------------------------------------------------
 
-void CheckLowWordIsZero(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
+void CheckIsBaseGameProduct(difftest::Context &ctx, std::mt19937 &rng, int trials, const void *vt)
 {
     auto orig = ctx.Original<bool(__thiscall *)(void *)>(0xb9aa80);
     static const uint32_t kResults[] = {0, 1, 0x10000, 0x20000, 0xffff0000u, 0x0000ffffu, 0x00010001u, 0x8000u};
     for (int i = 0; i < trials; ++i) {
         Init init = RandomInit(rng, vt);
         gRet16 = rng() % 2 == 0 ? kResults[rng() % 8] : static_cast<uint32_t>(rng());
-        Compare(ctx, "LowWordIsZero", init, [&](Side &s, bool original) -> uint64_t {
+        Compare(ctx, "IsBaseGameProduct", init, [&](Side &s, bool original) -> uint64_t {
             // Only al is the result (sete al): compared as a byte.
-            if (original) return static_cast<uint8_t>(orig(s.body));
-            return static_cast<uint8_t>(reinterpret_cast<Obj *>(s.body)->LowWordIsZero());
+            return static_cast<uint8_t>((original ? orig : reinterpret_cast<decltype(orig)>(Body(&Obj::IsBaseGameProduct)))(s.body));
         });
     }
 }
@@ -385,107 +354,107 @@ void CheckLowWordIsZero(difftest::Context &ctx, std::mt19937 &rng, int trials, c
 } // namespace
 
 // The three block copies. Offsets are the fields they write (+0x6c, +0x7c, +0x8c).
-DIFF_TEST(cTSSimOutfitData_StoreBlock6C, 0xba6be0)
+DIFF_TEST(cTSSimOutfitData_SetHairTone, 0xba6be0)
 {
     std::mt19937 rng(0x3a01);
     VTable vt = MakeVTable(ctx);
-    CheckBlock(ctx, "StoreBlock6C", 0xba6be0, 0x6c, &Obj::StoreBlock6C, rng, 4000, vt.slots);
+    CheckBlock(ctx, "SetHairTone", 0xba6be0, 0x6c, Body(&Obj::SetHairTone), rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_StoreBlock7C, 0xb81c80)
+DIFF_TEST(cTSSimOutfitData_SetEyeColor, 0xb81c80)
 {
     std::mt19937 rng(0x3a57);
     VTable vt = MakeVTable(ctx);
-    CheckBlock(ctx, "StoreBlock7C", 0xb81c80, 0x7c, &Obj::StoreBlock7C, rng, 4000, vt.slots);
+    CheckBlock(ctx, "SetEyeColor", 0xb81c80, 0x7c, Body(&Obj::SetEyeColor), rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_StoreBlock8C, 0xb81970)
+DIFF_TEST(cTSSimOutfitData_SetAltEyeColor, 0xb81970)
 {
     std::mt19937 rng(0x3a58);
     VTable vt = MakeVTable(ctx);
-    CheckBlock(ctx, "StoreBlock8C", 0xb81970, 0x8c, &Obj::StoreBlock8C, rng, 4000, vt.slots);
+    CheckBlock(ctx, "SetAltEyeColor", 0xb81970, 0x8c, Body(&Obj::SetAltEyeColor), rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_StoreByte14C, 0xba6f60)
+DIFF_TEST(cTSSimOutfitData_SetWearOverrides, 0xba6f60)
 {
     std::mt19937 rng(0x3a15);
     VTable vt = MakeVTable(ctx);
-    CheckByte14C(ctx, rng, 4000, vt.slots);
+    CheckSetWearOverrides(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_StoreDword134, 0xba6f00)
+DIFF_TEST(cTSSimOutfitData_SetContentGroup, 0xba6f00)
 {
     std::mt19937 rng(0x3a6d);
     VTable vt = MakeVTable(ctx);
-    CheckDword134(ctx, rng, 4000, vt.slots);
+    CheckContentGroup(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_StoreFloatBits58, 0xba6f30)
+DIFF_TEST(cTSSimOutfitData_SetStretch, 0xba6f30)
 {
     std::mt19937 rng(0x3a54);
     VTable vt = MakeVTable(ctx);
-    CheckFloatBits58(ctx, rng, 4000, vt.slots);
+    CheckStretch(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_Address138, 0xb94ce0)
+DIFF_TEST(cTSSimOutfitData_GetCreator, 0xb94ce0)
 {
     std::mt19937 rng(0x3a17);
     VTable vt = MakeVTable(ctx);
-    CheckAddress(ctx, "Address138", 0xb94ce0, &Obj::Address138, rng, 4000, vt.slots);
+    CheckAddress(ctx, "GetCreator", 0xb94ce0, Body(&Obj::GetCreator), rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_Address0E4, 0xb9be90)
+DIFF_TEST(cTSSimOutfitData_GetPaccNames, 0xb9be90)
 {
     std::mt19937 rng(0x3a37);
     VTable vt = MakeVTable(ctx);
-    CheckAddress(ctx, "Address0E4", 0xb9be90, &Obj::Address0E4, rng, 4000, vt.slots);
+    CheckAddress(ctx, "GetPaccNames", 0xb9be90, Body(&Obj::GetPaccNames), rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_Dword50OrOne, 0xba9f80)
+DIFF_TEST(cTSSimOutfitData_GetSpecies, 0xba9f80)
 {
     std::mt19937 rng(0x3a24);
     VTable vt = MakeVTable(ctx);
-    CheckDword50OrOne(ctx, rng, 4000, vt.slots);
+    CheckGetSpecies(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_SlotForLowestBit, 0xb99410)
+DIFF_TEST(cTSSimOutfitData_GetPartValue, 0xb99410)
 {
     std::mt19937 rng(0x3a46);
     VTable vt = MakeVTable(ctx);
-    CheckSlotForLowestBit(ctx, rng, 4000, vt.slots);
+    CheckGetPartValue(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_FlagsContain, 0xbaa250)
+DIFF_TEST(cTSSimOutfitData_HasPartFlags, 0xbaa250)
 {
     std::mt19937 rng(0x3a47);
     VTable vt = MakeVTable(ctx);
-    CheckFlagsContain(ctx, rng, 4000, vt.slots);
+    CheckHasPartFlags(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_SetMaskBits150, 0xba6a20)
+DIFF_TEST(cTSSimOutfitData_SetPartFlags, 0xba6a20)
 {
     std::mt19937 rng(0x3a6f);
     VTable vt = MakeVTable(ctx);
-    CheckSetMaskBits150(ctx, rng, 4000, vt.slots);
+    CheckSetPartFlags(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_FillSlots154, 0xba6b50)
+DIFF_TEST(cTSSimOutfitData_SetPartValues, 0xba6b50)
 {
     std::mt19937 rng(0x3a6e);
     VTable vt = MakeVTable(ctx);
-    CheckFillSlots154(ctx, rng, 4000, vt.slots);
+    CheckSetPartValues(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_SetDword50Notify, 0xba6f10)
+DIFF_TEST(cTSSimOutfitData_SetSpecies, 0xba6f10)
 {
     std::mt19937 rng(0x3a34);
     VTable vt = MakeVTable(ctx);
-    CheckSetDword50Notify(ctx, rng, 4000, vt.slots);
+    CheckSetSpecies(ctx, rng, 4000, vt.slots);
 }
 
-DIFF_TEST(cTSSimOutfitData_LowWordIsZero, 0xb9aa80)
+DIFF_TEST(cTSSimOutfitData_IsBaseGameProduct, 0xb9aa80)
 {
     std::mt19937 rng(0x3a12);
     VTable vt = MakeVTable(ctx);
-    CheckLowWordIsZero(ctx, rng, 4000, vt.slots);
+    CheckIsBaseGameProduct(ctx, rng, 4000, vt.slots);
 }

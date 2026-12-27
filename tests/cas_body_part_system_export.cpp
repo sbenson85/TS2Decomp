@@ -8,11 +8,8 @@
 namespace bpt_export {
 
 using namespace bpt;
-using nTSCASCore::PartMeshEntry;
-using nTSCASCore::PartMeshGroup;
 using nTSCASCore::PartMeshVertex;
 using nTSCASCore::PartPoint;
-using nTSCASCore::PartPoints;
 
 // ---- The source ----------------------------------------------------------------------------------------------------
 
@@ -25,7 +22,7 @@ bool gIdsNull;
 
 constexpr int kPointSets = 4;
 PartPoint gPointStore[kPointSets][40];
-PartPoints gPoints[kPointSets];
+PointsView gPoints[kPointSets];
 int gPointsFor[8]; // per id (id % 8): which point set, -1 for none
 
 struct PartKeyWords {
@@ -43,7 +40,7 @@ const IdList *__fastcall SourceIds(Fake *, void *)
     gEvents.push_back({0x5014});
     return gIdsNull ? nullptr : &gIds;
 }
-const PartPoints *__fastcall SourcePoints(Fake *, void *, uint32_t id)
+const PointsView *__fastcall SourcePoints(Fake *, void *, uint32_t id)
 {
     gEvents.push_back({0x5013, id});
     const int set = gPointsFor[id % 8];
@@ -104,12 +101,12 @@ void __fastcall Slot71(void *self, void *, uint32_t code) { gEvents.push_back({7
 
 struct Mesh {
     PartMeshVertex vertices[4][5];
-    PartMeshGroup groups[4];
-    PartMeshEntry entry;
+    MeshGroupView groups[4];
+    MeshEntryView entry;
     int count; // vertices over all groups
 } gMesh[2];
 
-PartMeshEntry *__fastcall F_cf04b0(void *self, void *, uint32_t a, uint32_t b, uint32_t id, uint32_t partId)
+MeshEntryView *__fastcall F_cf04b0(void *self, void *, uint32_t a, uint32_t b, uint32_t id, uint32_t partId)
 {
     gEvents.push_back({0xcf04b0, Rel(self), a, b, id, partId});
     return &gMesh[(a ^ b ^ id ^ partId) & 1].entry;
@@ -202,9 +199,9 @@ void BuildSource(std::mt19937 &rng, const int *sizes, bool uvPairs)
 struct Fixture {
     VTable vt;
     Env env;
-    Redirect entry;
+    EntryLookup<decltype(&F_cf04b0)> entry;
     explicit Fixture(difftest::Context &ctx)
-        : vt(CopyVTable(ctx)), env(ctx), entry(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0))
+        : vt(CopyVTable(ctx)), env(ctx), entry(&F_cf04b0)
     {
         vt.slots[72] = reinterpret_cast<const void *>(&Slot72);
         vt.slots[12] = reinterpret_cast<const void *>(&Slot12);

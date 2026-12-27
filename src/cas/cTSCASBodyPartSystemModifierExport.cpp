@@ -3,8 +3,7 @@
 // cTSCASBodyPartSystem.h.
 #include "cas/cTSCASBodyPartSystem.h"
 
-#include "game/original.h"
-#include "game/vtable.h"
+#include "cas/ModifierText.h"
 
 #include <string>
 #include <utility>
@@ -26,30 +25,22 @@ struct ModifierText {
     float mWeight;
 };
 
-// The game vector's strings destroyed in place (their slot 33, flags 0) and the vector emptied.
-void ClearStrings(StringVector *strings)
-{
-    if (strings->mFirst == strings->mLast) return;
-    for (cRZString *s = strings->mFirst; s != strings->mLast; ++s) VirtualCall<void(__thiscall *)(void *, uint32_t), 33>(s, 0);
-    strings->mLast = strings->mFirst;
-}
-
 } // namespace
 
-void BodyPartSystemIface::ExportModifierTexts(StringVector *out)
+void BodyPartSystemIface::ExportModifierTexts(NameVector *out)
 {
-    ClearStrings(out);
+    out->clear();
     std::vector<ModifierText> texts;
     std::string group; // the last group's name: a group equal to it is not repeated
-    for (const BodyPartEntry *e = mStack->mFirst; e != mStack->mLast; ++e) {
-        if (e->mWeight == 0.0f && e->mKind != 0) continue;
-        std::string name(e->Name());
+    for (const BodyPartEntry &e : *mStack) {
+        if (e.mWeight == 0.0f && e.mKind != 0) continue;
+        std::string name(e.Name());
         int32_t code;
-        switch (e->mKind) {
+        switch (e.mKind) {
         case 1:
             code = kCodeMorph;
             // A full-weight morph before any group starts the list again.
-            if (e->mWeight >= 1.0f && group.empty()) texts.clear();
+            if (e.mWeight >= 1.0f && group.empty()) texts.clear();
             break;
         case 7: code = kCodeMergedWeight; break;
         case 2: code = kCodeWeight; break;
@@ -60,15 +51,12 @@ void BodyPartSystemIface::ExportModifierTexts(StringVector *out)
             break;
         default: continue;
         }
-        texts.push_back({std::move(name), code, e->mWeight});
+        texts.push_back({std::move(name), code, e.mWeight});
     }
     for (const ModifierText &t : texts) {
-        LocalRZString name(t.mName.c_str());
-        LocalRZString text;
-        // "%s:%d:%f" through the text's Sprintf; always true.
-        if (OriginalFunction<bool(__cdecl *)(const cRZString *, const int32_t *, const float *, cRZString *), 0xb5f0b0>()(
-                &name.mText, &t.mCode, &t.mWeight, &text.mText))
-            OriginalFunction<void(__thiscall *)(StringVector *, const cRZString *), 0x3a05e0>()(out, &text.mText);
+        cRZString name(t.mName.c_str());
+        cRZString text;
+        if (FormatModifierText(&name, &t.mCode, &t.mWeight, &text)) out->push_back(text);
     }
 }
 

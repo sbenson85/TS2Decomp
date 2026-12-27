@@ -1,13 +1,16 @@
 // cTSCommonSystem (lane LC). Layout and slots: src/ts/cTSCommonSystem.h.
 #include "ts/cTSCommonSystem.h"
+#include "app/FileSystemService.h"
+#include "sg/cTSSGSystemHelpers.h"
 
-#include "app/AppInit.h" // CommonImplSlot5
+#include "app/AppInit.h" // GetAppOptionList
+#include "app/AppServices.h" // cIGZFileSystem
 #include "app/ProductInfo.h"
-#include "game/game.h"
-#include "game/import.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
+#include "game/owned.h"
 #include "gz/cGZAny.h"        // GZString, gz::AnyBoolean
+#include "gz/cGZPropertyManager.h" // cIGZPropertyManagerString
+#include "gz/cIBaseParser.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
 #include "gz/cIGZMessage2Standard.h"
@@ -15,11 +18,17 @@
 #include "ifaces/cIGZPropertySetString.h"
 #include "misc/HexParse.h"
 #include "rz/ServiceGetters.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/StaticGetters2.h"   // ServiceCell
 #include "rz/cRZFile.h"
 #include "sg/SGUtilities.h"           // CollectTextureNames
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cMaterialParser.h"
+#include "sg/cSceneGraphFactory.h"
+#include "sg/cTSRenderTargetTextureManager.h"
+#include "sg/cTSTextureRecipeImageData.h"
+#include "ts/cITSStringPool.h"
 #include "ts/cTSCatalog.h"           // GZStringList
 #include "ts/cTSContentRegistry.h"    // cITSContentRegistry
 #include "ts/cTSCommonSystemObjects.h"
@@ -29,37 +38,30 @@
 
 #include <cstring>
 #include <new>
+#include "ifaces/cISceneGraphSystemPrivate.h"
+
+// Owned statics (standalone/owned_statics.cpp).
+TS2_OWNED_STATIC(const char *, 1087510);    // "Sims2EP9.exe"
 
 namespace {
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+inline const char *AppProduct() { return ts2_rva_1087510; }
+inline gz::AnyBoolean &FloorCollisions() { return ts2_rva_1087514; }
+inline gz::AnyBoolean &WallCollisions() { return ts2_rva_108751c; }
 
 // The four COM objects Init makes (class, interface).
 constexpr uint32_t kCameraControllersClass = 0x6afa13be, kCameraControllersIid = 0x8afa11d4;
 constexpr uint32_t kEffectsClass = 0x49822f75, kEffectsIid = 0xc97cf5cd;
 constexpr uint32_t kRenderTargetsClass = 0xed0e4590, kRenderTargetsIid = 0xed0e458a;
 constexpr uint32_t kStringPoolClass = 0xf074e038, kStringPoolIid = 0xf074e02a;
-// The camera controller manager's start and stop (slots 15 and 16); the render target texture manager's (3 and 4); the
-// string pool's start (4, with 1).
-constexpr int kCameraStart = 15, kCameraStop = 16;
-constexpr int kRenderTargetsStart = 3, kRenderTargetsStop = 4;
-constexpr int kStringPoolStart = 4;
 
 // The framework's services Init and the constructor ask for: the settings (as the property set, and as the notifier
 // whose slot 4 watches a setting: target, message id, name, default value), and the holder Init tells about 0x6aede879.
 constexpr uint32_t kSettingsService = 0x0ac1887e, kSettingsIid = 0x4bb0d269, kNotifierIid = 0x6bb22f38;
-constexpr int kNotifierWatch = 4;
 constexpr uint32_t kHolderService = 0xe5074b6b, kHolderIid = 0x25074b4d;
-constexpr int kHolderObject = 4, kHolderObjectAdd = 0;
 
-// The app's path option of the effects directories (CommonImplSlot5).
+// The app's path option of the effects directories (GetAppOptionList).
 constexpr uint32_t kEffectsPathOption = 0xac9f786b;
-
-// The settings' values: the game's two static AnyBoolean objects (their value bytes at +4), which other code reads.
-constexpr uint32_t kFloorCollisions = 0x1087514;
-constexpr uint32_t kWallCollisions = 0x108751c;
-// The product the App slots use (the game's static pointer to "Sims2EP9.exe").
-constexpr uint32_t kAppProduct = 0x1087510;
 
 // The interface CollectTextureKeys asks its object for.
 constexpr uint32_t kSceneNodeIid = 0x4512dd13;
@@ -79,13 +81,13 @@ using CoCreateGuid = long(__stdcall *)(void *);
 HKey CurrentUser() { return reinterpret_cast<HKey>(kCurrentUser); }
 long OpenKey(const char *key, HKey *out)
 {
-    return ImportFunction<RegOpenKeyExA, 0xd9a028>()(CurrentUser(), key, 0, kReadAccess, out);
+    return ImportSlot<RegOpenKeyExA, &ts2_rva_d9a028>()(CurrentUser(), key, 0, kReadAccess, out);
 }
 long QueryValue(HKey key, const char *name, uint32_t *type, void *data, uint32_t *size)
 {
-    return ImportFunction<RegQueryValueExA, 0xd9a054>()(key, name, nullptr, type, data, size);
+    return ImportSlot<RegQueryValueExA, &ts2_rva_d9a054>()(key, name, nullptr, type, data, size);
 }
-void CloseKey(HKey key) { ImportFunction<RegCloseKey, 0xd9a02c>()(key); }
+void CloseKey(HKey key) { ImportSlot<RegCloseKey, &ts2_rva_d9a02c>()(key); }
 
 // A key path's buffer (0x104 characters) and its limit.
 constexpr uint32_t kKeySize = 0x104;
@@ -135,24 +137,11 @@ bool ReadString(const char *key, const char *name, cIGZString *out, bool anyType
     return read;
 }
 
-// A virtual base of an object built with virtual inheritance: the virtual-base table pointer at +vbptr, entry `entry`.
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
-
 // 0xae8980 (GetMaterialParserCached): the expression-function registry, the scene graph system's material parser (service
-// 0xe5074b6b, its slot 11); its virtual base (table at +4, entry 2) is the parser's cIBaseParser face: slot 7
-// (cBaseParser::RegisterMetaCommand 0xb05b50) files a function (its cIExpressionFunction face) in the function table under
-// the name its slot 5 gives, slot 5 (cBaseParser::UnregisterCommand 0xb072f0) removes a command by name, matched by content.
-void *ExpressionRegistry()
-{
-    void *registry = GetMaterialParserCached();
-    return VirtualBase(registry, 4, 2);
-}
-constexpr int kRegistryUnregister = 5, kRegistryRegister = 7;
+// 0xe5074b6b, its slot 11); its virtual base cIBaseParser: slot 7 (cBaseParser::RegisterMetaCommand 0xb05b50) files a
+// function in the function table under the name its slot 5 gives, slot 5 (cBaseParser::UnregisterCommand 0xb072f0) removes
+// a command by name, matched by content.
+nGZCommandParser::cIBaseParser *ExpressionRegistry() { return GetMaterialParserCached(); }
 
 const char kIsDayName[] = "tsIsDay";
 const char kIsLightMaterialName[] = "tsIsLightMaterial";
@@ -185,13 +174,13 @@ void Drop(cIGZUnknown *&ref)
 // The framework's service `id` as `iid` into `out` (left null without a framework).
 void FrameworkService(uint32_t id, uint32_t iid, void **out)
 {
-    if (auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject())) framework->GetSystemService(id, iid, out);
+    if (cIGZFrameWork *framework = RZFramework()) framework->GetSystemService(id, iid, out);
 }
 
 // The COM director's object of `cls` as `iid` into `field` (released first, the field cleared before the release).
 bool MakeObject(cIGZUnknown *&field, uint32_t cls, uint32_t iid)
 {
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *com = GZCOM();
     Drop(field);
     return static_cast<uint8_t>(com->GetClassObject(cls, iid, reinterpret_cast<void **>(&field))) != 0;
 }
@@ -204,9 +193,9 @@ namespace common_system {
 void RegisterExpressionFunctions()
 {
     gzexpr::cIExpressionFunction *isDay = NewExpressionFunction<cIsDayFunction>();
-    RawSlot<kRegistryRegister, void>(ExpressionRegistry(), isDay);
+    ExpressionRegistry()->RegisterMetaCommand(isDay);
     gzexpr::cIExpressionFunction *isLightMaterial = NewExpressionFunction<cIsLightMaterialFunction>();
-    RawSlot<kRegistryRegister, void>(ExpressionRegistry(), isLightMaterial);
+    ExpressionRegistry()->RegisterMetaCommand(isLightMaterial);
     if (isLightMaterial) isLightMaterial->Release();
     if (isDay) isDay->Release();
 }
@@ -217,8 +206,8 @@ void RegisterExpressionFunctions()
 // nothing is removed and both stay registered.
 void UnregisterExpressionFunctions()
 {
-    RawSlot<kRegistryUnregister, void>(ExpressionRegistry(), kIsDayName);
-    RawSlot<kRegistryUnregister, void>(ExpressionRegistry(), kIsLightMaterialName);
+    ExpressionRegistry()->UnregisterCommand(kIsDayName);
+    ExpressionRegistry()->UnregisterCommand(kIsLightMaterialName);
 }
 
 // 0xcb9e40
@@ -229,7 +218,7 @@ bool NewGuid(uint32_t *out)
         uint16_t data2, data3;
         uint8_t data4[8];
     } guid;
-    if (ImportFunction<CoCreateGuid, 0xd9a6d0>()(&guid) != 0) return false;
+    if (ImportSlot<CoCreateGuid, &ts2_rva_d9a6d0>()(&guid) != 0) return false;
     const auto bytes = [&guid](int at) {
         return uint32_t(guid.data4[at]) | uint32_t(guid.data4[at + 1]) << 8 | uint32_t(guid.data4[at + 2]) << 16 |
                uint32_t(guid.data4[at + 3]) << 24;
@@ -239,11 +228,10 @@ bool NewGuid(uint32_t *out)
     return true;
 }
 
-// 0x9c5ae0: the file-system service's cIGZFileSystem face (0x9c59d9, not ours yet), its slot 8.
+// 0x9c5ae0: the file-system service's plug-in directory.
 void EffectsDirectory(void *out)
 {
-    void *fileSystem = OriginalFunction<void *(__cdecl *)(), 0x9c59d9>()();
-    static_cast<cRZString *>(out)->mString.assign(RawSlot<8, const char *>(fileSystem));
+    static_cast<cRZString *>(out)->mString.assign(CachedFileSystem()->PlugInDirectory());
 }
 
 } // namespace common_system
@@ -307,17 +295,19 @@ bool cTSCommonSystem::Init()
         ScopedRef holder{nullptr};
         FrameworkService(kHolderService, kHolderIid, &holder.mObject);
         // ORIGINAL-BUG: the holder is used without a null test.
-        void *object = RawSlot<kHolderObject, void *>(holder.mObject);
-        RawSlot<kHolderObjectAdd, void>(object, OriginalFunction<uint32_t(__cdecl *)(), 0xcc4350>()());
+        void *object = As<ifaces::cISceneGraphSystemPrivate>(holder.mObject)->GetFactory();
+        As<nGZSceneGraph::cISceneGraphFactory>(object)->RegisterClass(cTSTextureRecipeImageData::GetClassId());
         holder.ReleaseObject();
     }
-    if (MakeObject(mCameraControllers, kCameraControllersClass, kCameraControllersIid)) RawSlot<kCameraStart, void>(mCameraControllers);
+    if (MakeObject(mCameraControllers, kCameraControllersClass, kCameraControllersIid))
+        As<cITSCameraControllerManager>(mCameraControllers)->Init();
     if (MakeObject(mEffects, kEffectsClass, kEffectsIid)) InitEffects();
     common_system::RegisterExpressionFunctions();
-    if (MakeObject(mRenderTargets, kRenderTargetsClass, kRenderTargetsIid)) RawSlot<kRenderTargetsStart, void>(mRenderTargets);
+    if (MakeObject(mRenderTargets, kRenderTargetsClass, kRenderTargetsIid))
+        As<nTSSG::cITSRenderTargetTextureManager>(mRenderTargets)->Init();
     MakeObject(mStringPool, kStringPoolClass, kStringPoolIid);
     // ORIGINAL-BUG: the string pool is started whether or not it was made (a null one is called).
-    RawSlot<kStringPoolStart, void>(mStringPool, 1u);
+    As<cITSStringPool>(mStringPool)->SetFlags(1u);
 
     ScopedRef notifier{nullptr};
     FrameworkService(kSettingsService, kNotifierIid, &notifier.mObject);
@@ -326,12 +316,14 @@ bool cTSCommonSystem::Init()
         GZString name("floorCollisions");
         gz::AnyBoolean value(1);
         // ORIGINAL-BUG: the notifier is used without a null test.
-        RawSlot<kNotifierWatch, void>(notifier.mObject, Word(target), kFloorCollisionsMessage, &name, static_cast<cIGZAny *>(&value));
+        As<cIGZPropertyManagerString>(notifier.mObject)
+            ->AddNotification(target, kFloorCollisionsMessage, &name, static_cast<cIGZAny *>(&value));
     }
     {
         GZString name("wallCollisions");
         gz::AnyBoolean value(1);
-        RawSlot<kNotifierWatch, void>(notifier.mObject, Word(target), kWallCollisionsMessage, &name, static_cast<cIGZAny *>(&value));
+        As<cIGZPropertyManagerString>(notifier.mObject)
+            ->AddNotification(target, kWallCollisionsMessage, &name, static_cast<cIGZAny *>(&value));
     }
     notifier.ReleaseObject();
     return true;
@@ -343,7 +335,7 @@ void cTSCommonSystem::InitEffects()
 {
     As<cITSEffectsManager>(mEffects)->Init();
     GZStringList directories;
-    appinit::CommonImplSlot5(kEffectsPathOption, Word(&directories), 1, 0, 0xffffffffu);
+    appinit::GetAppOptionList(kEffectsPathOption, &directories, 1, 0, 0xffffffffu);
     for (const GZString &directory : directories) {
         ContentString path(directory.c_str());
         if (cRZFile::PathExists(*path.Interface())) As<cITSEffectsManager>(mEffects)->AddPaths(path.s.mString.c_str(), nullptr);
@@ -358,7 +350,7 @@ void cTSCommonSystem::InitEffects()
     As<cITSEffectsManager>(mEffects)->SetNamedA("wallsAndFloors", NewEffectsObject<cWallsAndFloorsCollider, cITSEffectsCollider>());
     As<cITSEffectsManager>(mEffects)->SetNamedA("walls", NewEffectsObject<cWallsCollider, cITSEffectsCollider>());
     As<cITSEffectsManager>(mEffects)->SetNamedA("floors", NewEffectsObject<cFloorsCollider, cITSEffectsCollider>());
-    OriginalFunction<void(__cdecl *)(void *), 0xb3bbd0>()(As<cITSEffectsManager>(mEffects)->GetRendererBase());
+    nTSSG::RegisterMaterialSettingsProperties(As<cITSEffectsManager>(mEffects)->GetRendererBase());
 }
 
 // 0xcbb560
@@ -366,7 +358,7 @@ bool cTSCommonSystem::Shutdown()
 {
     if (!rz::cRZSystemService::Shutdown()) return false;
     if (mCameraControllers) {
-        RawSlot<kCameraStop, void>(mCameraControllers);
+        As<cITSCameraControllerManager>(mCameraControllers)->Shutdown();
         Drop(mCameraControllers);
     }
     common_system::UnregisterExpressionFunctions();
@@ -376,7 +368,7 @@ bool cTSCommonSystem::Shutdown()
         mEffects = nullptr;
     }
     if (mRenderTargets) {
-        RawSlot<kRenderTargetsStop, void>(mRenderTargets);
+        As<nTSSG::cITSRenderTargetTextureManager>(mRenderTargets)->Shutdown();
         if (mRenderTargets) mRenderTargets->Release();
         mRenderTargets = nullptr;
     }
@@ -392,11 +384,11 @@ bool cTSCommonSystem::OnTick(uint32_t)
     auto *settings = As<ifaces::cIGZPropertySetString>(mSettings);
     {
         GZString name("floorCollisions");
-        settings->GetPropertyValue(&name, GameAddress<void>(kFloorCollisions));
+        settings->GetPropertyValue(&name, &FloorCollisions());
     }
     {
         GZString name("wallCollisions");
-        settings->GetPropertyValue(&name, GameAddress<void>(kWallCollisions));
+        settings->GetPropertyValue(&name, &WallCollisions());
     }
     return true;
 }
@@ -414,7 +406,7 @@ bool cTSCommonSystem::CollectTextureKeys(cIGZUnknown *object, CommonTextureKeys 
         nGZSceneGraph::CollectTextureNames(&names, reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node));
         for (nGZSceneGraph::CountedServiceCell &cell : names) {
             StringKeyParser::Result key{};
-            ContentString name(reinterpret_cast<const char *>(static_cast<uintptr_t>(Dispatch8(&cell))));
+            ContentString name(cell.GetText());
             name.s.mString.append("_txtr", 5);
             StringKeyParser::ParseKey(&key, name.Interface()->ToChar(), 0, nullptr);
             out->push_back(key);
@@ -447,19 +439,19 @@ bool cTSCommonSystem::ReadAppDword(const char *name, uint32_t *out, const char *
 // 0xcbb3e0
 bool cTSCommonSystem::ReadAppString(const char *name, cIGZString *out, const char *subkey)
 {
-    return Common()->ReadProductString(*GameAddress<const char *>(kAppProduct), name, out, subkey);
+    return Common()->ReadProductString(AppProduct(), name, out, subkey);
 }
 
 // 0xcbb400
 bool cTSCommonSystem::ReadAppStringAny(const char *name, cIGZString *out, const char *subkey)
 {
-    return Common()->ReadProductStringAny(*GameAddress<const char *>(kAppProduct), name, out, subkey);
+    return Common()->ReadProductStringAny(AppProduct(), name, out, subkey);
 }
 
 // 0xcbb7a0
 bool cTSCommonSystem::WriteAppString(const char *name, cIGZString *value, const char *subkey)
 {
-    return Common()->WriteProductString(*GameAddress<const char *>(kAppProduct), name, value, subkey);
+    return Common()->WriteProductString(AppProduct(), name, value, subkey);
 }
 
 // 0xcbaf20
@@ -505,10 +497,12 @@ bool cTSCommonSystem::WriteProductString(const char *product, const char *name, 
     if (!ProductKey(product, subkey, true, key)) return false;
     HKey handle;
     uint32_t disposition;
-    if (ImportFunction<RegCreateKeyExA, 0xd9a030>()(CurrentUser(), key, 0, nullptr, 0, kAllAccess, nullptr, &handle, &disposition) != 0)
+    if (ImportSlot<RegCreateKeyExA, &ts2_rva_d9a030>()(
+            CurrentUser(), key, 0, nullptr, 0, kAllAccess, nullptr, &handle, &disposition) != 0)
         return false;
     const uint32_t length = value->Strlen();
-    const long set = ImportFunction<RegSetValueExA, 0xd9a024>()(handle, name, 0, kRegString, value->ToChar(), length);
+    const long set = ImportSlot<RegSetValueExA, &ts2_rva_d9a024>()(handle, name, 0, kRegString, value->ToChar(),
+                                                                   length);
     CloseKey(handle);
     return set == 0;
 }
@@ -543,7 +537,7 @@ uint32_t cTSCommonSystem::GetRegion()
 // 0xcba140: the content registry (cached getter 0xb38fb0).
 bool cTSCommonSystem::GetContentVersions(cIGZString *out)
 {
-    auto *registry = static_cast<cITSContentRegistry *>(CachedServiceGetter<0x10faf80, 0x0dc7057a, 0xcdb467ae>());
+    auto *registry = CachedService<cITSContentRegistry, ts2_rva_10faf80, 0x0dc7057a, 0xcdb467ae>();
     if (!registry) return false;
     const uint32_t count = registry->EntryCount();
     if (!count) return false;
@@ -589,14 +583,14 @@ bool cTSCommonSystem::DoMessage(void *message)
     bool handled = false;
     if (static_cast<cIGZUnknown *>(message)->QueryInterface(::cIGZMessage2Standard::kIid, reinterpret_cast<void **>(&standard)) &&
         standard->HasData2()) {
-        uint32_t flag = 0;
+        gz::AnyBoolean *flag = nullptr;
         switch (standard->GetType()) {
-        case kFloorCollisionsMessage: flag = kFloorCollisions; break;
-        case kWallCollisionsMessage: flag = kWallCollisions; break;
+        case kFloorCollisionsMessage: flag = &FloorCollisions(); break;
+        case kWallCollisionsMessage: flag = &WallCollisions(); break;
         default: break;
         }
         if (flag) {
-            *GameAddress<uint8_t>(flag + 4) = static_cast<const gz::AnyBoolean *>(standard->GetVoid2())->mValue;
+            flag->mValue = static_cast<const gz::AnyBoolean *>(standard->GetVoid2())->mValue;
             handled = true;
         }
     }

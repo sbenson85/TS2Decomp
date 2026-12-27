@@ -13,6 +13,7 @@
 //
 // Uninitialised memory (the cause of lane MP's nondeterminism, found by lane MS): see GimexFshColourBlock.size.cpp. Ours starts every
 // local table at zero, which is what the original sees when its stack is zero (the tests clear it).
+#include "game/owned.h"
 #include "gz/Gimex.h"
 
 #include <cstdint>
@@ -77,6 +78,13 @@ void __cdecl FitColours(ColourFit *fit);
 // 5-6-5 tables at 0x105dea0..) of the nearest representable pairs. Returns the error (x87 st0).
 double __cdecl FitSingleColour(int32_t *levels, int32_t count, const double *colours, const double *weights, int32_t *endpoints,
                                int32_t *indices);
+// One of its three interpolation positions: the 8-bit value (low * lowEnd + high * highEnd + bias) / divisor.
+struct SingleColourMix {
+    int32_t low;
+    int32_t high;
+    int32_t bias;
+    int32_t divisor;
+};
 
 // 0x8988f3: encodes `width` x `rows` pixels (B, G, R, A; rows `pitch` bytes apart) into 4 x 4 blocks at `dest`; flags 0x100 / 0x200 /
 // 0x10000 / 0x20000 / low byte 0..2 choose the alpha form and the colour search mode (see the source). Returns the bytes written.
@@ -85,3 +93,12 @@ int32_t __cdecl EncodeBlocks(int32_t width, int32_t rows, uint32_t pitch, const 
 
 } // namespace fsh
 } // namespace gimex
+
+// FitSingleColour's image globals (owned statics, game/owned.h): the bits of each channel (5, 6, 5), the three positions, the
+// error scratch, the end-point table ([value][channel][position] of {present, low end, high end}) and its built flag.
+TS2_OWNED_STATIC(const int32_t, 105dea0)[3];
+TS2_OWNED_STATIC(const gimex::fsh::SingleColourMix, 105deac)[3];
+TS2_OWNED_STATIC(double, 10e9840)[3];
+TS2_OWNED_STATIC(uint8_t, 10e9858)[256 * 27];
+TS2_OWNED_STATIC(int32_t, 10eb358);
+TS2_OWNED_STATIC(double, 10eb360)[2];

@@ -1,15 +1,18 @@
 #include "ts/cTSWantSimulator.h"
+#include "ts/cTSWantInstance.h"
+#include "ts/cTSWantDefinition.h"
+#include "ts/cTSWantTreeManager.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
 #include "ifaces/GscContext.h"
 #include "ifaces/GscObjectTable.h"
 #include "ifaces/cITSNeighbor.h"
 #include "ifaces/cITSNeighborManager.h"
-#include "ifaces/cITSNeighborhood.h"
+#include "ts/cTSNeighborhood.h"
 #include "ifaces/cITSPerson.h"
+#include "ifaces/cITSPiecewiseFunction.h"
+#include "ifaces/SimServiceC.h"
 #include "ifaces/TokenCurrentHood.h"
 #include "ifaces/TokenHoodGroupSource.h"
 #include "ifaces/TokenKeyHolder.h"
@@ -26,6 +29,8 @@
 #include "ifaces/cITSPersistSystem.h"
 #include "ifaces/cITSWantInstance.h"
 #include "ifaces/cITSWantSimulator.h"
+#include "rz/CountedRefVector.h"
+#include "rz/GameAllocator.h"
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters2.h"
@@ -33,28 +38,29 @@
 #include "simantics/ServiceRefVector.h"
 #include "simantics/cTSBehaviorTree.h"
 
-#include <emmintrin.h>
+#include <algorithm>
+#include <cmath>
 #include <new>
 
 namespace {
 
-// The person-like argument's slots (thiscall).
-int16_t Attribute(void *person, uint32_t id, uint32_t flag) // slot 10 (+0x28)
+using namespace wantsim;
+
+int16_t PersonData(void *person, PersonDataField field)
 {
-    return VirtualCall<int16_t(__thiscall *)(void *, uint32_t, uint32_t), 10>(person, id, flag);
+    return static_cast<int16_t>(As<ifaces::cITSPerson>(person)->GetPersonData(field, 1));
 }
-int16_t Motive(void *person, uint32_t id) // slot 16 (+0x40)
+int16_t NeighborData(void *neighbor, PersonDataField field)
 {
-    return VirtualCall<int16_t(__thiscall *)(void *, uint32_t), 16>(person, id);
+    return static_cast<int16_t>(As<ifaces::cITSNeighbor>(neighbor)->GetAttribute(field));
 }
-uint32_t PersonKey(void *person) // slot 18 (+0x48)
+int32_t AgeStage(void *neighbor)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 18>(person);
+    const int16_t age = NeighborData(neighbor, kPersonAge);
+    return static_cast<int32_t>(As<ifaces::SimServiceC>(GetCachedSingletonC())->MapAgeStage(age));
 }
-uint16_t PersonId(void *person) // slot 57 (+0xe4)
-{
-    return VirtualCall<uint16_t(__thiscall *)(void *), 57>(person);
-}
+int32_t PersonAgeStage(void *person) { return static_cast<int32_t>(As<ifaces::cITSPerson>(person)->GetMappedAgeStage()); }
+uint16_t PersonId(void *person) { return As<ifaces::cITSPerson>(person)->GetSimRow(); }
 
 // The level (0..5) of `value` against thresholds [1]..[5]: each threshold reached sets its own
 // level independently (the original's cmovge chain), so a later one wins even past a gap.
@@ -74,32 +80,36 @@ WantRefList::~WantRefList()
 {
     if (!mFirst) return;
     for (void **it = mFirst; it != mLast; ++it)
-        if (*it) VirtualCall<void(__thiscall *)(void *), 2>(*it);
+        if (*it) As<ifaces::cITSWantInstance>(*it)->Release();
     FreeThroughAllocatorService(mFirst, uint32_t(mEnd - mFirst));
     mFirst = mLast = mEnd = nullptr;
 }
 
+WantRefList &WantRefList::operator=(const WantRefList &other)
+{
+    if (this != &other) Assign(other.mFirst, other.Size());
+    return *this;
+}
+
 WantRef::~WantRef()
 {
-    if (object) VirtualCall<void(__thiscall *)(void *), 2>(object);
+    if (object) static_cast<cIGZUnknown *>(object)->Release();
 }
 
 cTSWantSimulator::cTSWantSimulator()
 {
-    // The containers and the counted pointers (WantRef) are members; 0xb4, 0xbe and 0xcc are left as they were.
+    // The containers and the counted pointers (WantRef) are members; 0xb4, 0xcc and the padding are left as they were.
     mRefCount = 0;
     mInitialized = 0;
     mTick = 0;
     mOptionMask = 1;
     mUpdateState = 0;
-    mCurrentSim = 0;
-    mC8 = 0;
-    mD0 = 0;
-    mF8 = 0;
-    m104 = 1;
+    mUpdateClock = 0;
+    mDebugOptions = {1, 0, 0, 0};
     mPaused = 0;
-    m10C = 0;
-    m110 = 0;
+    mHistoryStore = nullptr;
+    mUnidentified110 = 0;
+    mUpdating = 0;
     for (uint32_t id : {0xb3u, 0xb4u, 0xb5u, 0x9du, 0x9eu, 0x82u}) mMessageIds.insert(id);
 }
 
@@ -128,79 +138,68 @@ uint32_t cTSWantSimulator::Release()
     return 0;
 }
 
-uint32_t cTSWantSimulator::LevelForObject(void *person)
+// Slot 9: the level of a neighbour, slot 10: of a live person.
+uint32_t cTSWantSimulator::LevelForObject(void *neighbor)
 {
-    void *service = GetCachedSingletonC();
-    const int32_t attribute = Motive(person, 0x3a);
-    const int32_t key = int32_t(VirtualCall<uint32_t(__thiscall *)(void *, int32_t), 74>(service, attribute));
-    const std::vector<int32_t> &table = mLevelTables[key];
+    const std::vector<int32_t> &table = mLevelTables[AgeStage(neighbor)];
     if (table.size() < 7) return 2;
-    return LevelOf(Motive(person, 0xa2) * 10, table);
+    return LevelOf(NeighborData(neighbor, kPersonAspirationValue) * kStoredUnit, table);
 }
 
 uint32_t cTSWantSimulator::LevelForKey(void *person)
 {
-    const int32_t key = int32_t(PersonKey(person));
-    const std::vector<int32_t> &table = mLevelTables[key];
+    const std::vector<int32_t> &table = mLevelTables[PersonAgeStage(person)];
     if (table.size() < 7) return 2;
-    return LevelOf(Attribute(person, 0xa2, 1) * 10, table);
+    return LevelOf(PersonData(person, kPersonAspirationValue) * kStoredUnit, table);
 }
 
-uint32_t cTSWantSimulator::ScoreMotiveA2(void *person, uint8_t apply)
+uint32_t cTSWantSimulator::ScoreMotiveA2(void *neighbor, uint8_t apply)
 {
-    const int32_t value = Motive(person, 0xa2) * 10;
+    const int32_t value = NeighborData(neighbor, kPersonAspirationValue) * kStoredUnit;
     if (!apply) return uint32_t(value);
-    void *service = GetCachedSingletonC();
-    const int32_t attribute = Motive(person, 0x3a);
-    const uint32_t key = VirtualCall<uint32_t(__thiscall *)(void *, int32_t), 74>(service, attribute);
-    return uint32_t(ScoreForValue(int32_t(key), value));
+    return uint32_t(ScoreForValue(AgeStage(neighbor), value));
 }
 
 uint32_t cTSWantSimulator::ScoreAttributeA2(void *person, uint8_t apply)
 {
-    const int32_t value = Attribute(person, 0xa2, 1) * 10;
+    const int32_t value = PersonData(person, kPersonAspirationValue) * kStoredUnit;
     if (!apply) return uint32_t(value);
-    const uint32_t key = PersonKey(person);
-    return uint32_t(ScoreForValue(int32_t(key), value));
+    return uint32_t(ScoreForValue(PersonAgeStage(person), value));
 }
 
+// An influence as it is, or as the percentage of the most a sim can have: the inverse curve gives the level (up to 5) it is
+// worth; without a curve the most is 75.
 int32_t cTSWantSimulator::ScaleToRange(int32_t raw, uint8_t scale)
 {
+    constexpr float kHighestLevel = 5.0f;     // 0xda8654
+    constexpr float kHighestInfluence = 75.0f; // 0xdcb608
     if (!scale) return raw;
-    float value = float(raw);
-    if (mRef20.object) {
-        const float mapped = VirtualCall<float(__thiscall *)(void *, float), 8>(mRef20.object, value);
-        value = mapped / *GameAddress<const float>(0xda8654);
-    } else {
-        value = value / *GameAddress<const float>(0xdcb608);
-    }
-    // maxss / minss keep their operand order (NaN handling).
-    __m128 x = _mm_max_ss(_mm_setzero_ps(), _mm_set_ss(value));
-    x = _mm_min_ss(_mm_set_ss(*GameAddress<const float>(0xd9c698)), x);
-    x = _mm_mul_ss(x, _mm_set_ss(*GameAddress<const float>(0xd9fac4)));
-    return _mm_cvtt_ss2si(x);
+    const float influence = static_cast<float>(raw);
+    auto *const curve = As<ifaces::cITSPiecewiseFunction>(mInverseInfluenceCurve.object);
+    const float share = curve ? curve->Evaluate(influence) / kHighestLevel : influence / kHighestInfluence;
+    return static_cast<int32_t>(std::clamp(share, 0.0f, 1.0f) * 100.0f);
 }
 
 int32_t cTSWantSimulator::ScaledAttributeB2(void *person, uint8_t scale)
 {
-    return ScaleToRange(Attribute(person, 0xb2, 1), scale);
+    return ScaleToRange(PersonData(person, kPersonInfluence), scale);
 }
 
-int32_t cTSWantSimulator::ScaledMotiveB2(void *person, uint8_t scale)
+int32_t cTSWantSimulator::ScaledMotiveB2(void *neighbor, uint8_t scale)
 {
-    return ScaleToRange(Motive(person, 0xb2), scale);
+    return ScaleToRange(NeighborData(neighbor, kPersonInfluence), scale);
 }
 
 int32_t cTSWantSimulator::ClampedAttributeB0(void *person)
 {
-    int32_t value = Attribute(person, 0xb0, 1);
+    int32_t value = PersonData(person, kPersonInfluenceLevel);
     if (value < 0) value = 0;
     return value > 4 ? 4 : value;
 }
 
 int32_t cTSWantSimulator::PositiveAttributeA1(void *person)
 {
-    const int32_t value = Attribute(person, 0xa1, 1) * 10;
+    const int32_t value = PersonData(person, kPersonRewardPoints) * kStoredUnit;
     return value > 0 ? value : 0;
 }
 
@@ -275,46 +274,38 @@ uint8_t cTSWantSimulator::Find84(int16_t key, int32_t *out)
     return 1;
 }
 
-namespace {
-uint32_t SourceSlot13(void *source) { return VirtualCall<uint32_t(__thiscall *)(void *), 13>(source); }
-uint32_t SourceSlot14(void *source) { return VirtualCall<uint32_t(__thiscall *)(void *), 14>(source); }
-} // namespace
-
-uint32_t cTSWantSimulator::ForwardToSlot34(uint32_t a, void *source)
+uint32_t cTSWantSimulator::RecordWant(uint32_t simId, cITSWantInstance *want)
 {
-    const uint32_t b = SourceSlot14(source);
-    const uint32_t c = SourceSlot13(source);
-    return ForEachWantOf(a, c, b, 0);
+    const WantInstanceParam *const param = want->GetParam();
+    return ForEachWantOf(simId, want->GetGuid(), param, 0);
 }
 
-uint32_t cTSWantSimulator::ForwardPersonToSlot34(void *person, void *source)
+uint32_t cTSWantSimulator::RecordPersonWant(void *person, cITSWantInstance *want)
 {
-    const uint32_t b = SourceSlot14(source);
-    const uint32_t c = SourceSlot13(source);
-    const uint32_t id = PersonId(person);
-    return ForEachWantOf(id, c, b, 0);
+    const WantInstanceParam *const param = want->GetParam();
+    const uint32_t guid = want->GetGuid();
+    return ForEachWantOf(PersonId(person), guid, param, 0);
 }
 
-uint32_t cTSWantSimulator::ForwardPersonToSlot50(void *person, uint32_t a, uint32_t b)
+uint32_t cTSWantSimulator::SetPersonSlotCounts(void *person, uint32_t wantSlots, uint32_t fearSlots)
 {
     // With no person the original returns eax as it found it (undefined).
     if (!person) return 0;
-    const uint32_t id = PersonId(person);
-    return Slot50(id, a, b);
+    return SetSlotCounts(PersonId(person), wantSlots, fearSlots);
 }
 
 uint32_t cTSWantSimulator::MidpointScoreForPerson(void *person, int32_t level)
 {
     // With no person the original returns eax as it found it (undefined).
     if (!person) return 0;
-    const int32_t key = int32_t(PersonKey(person));
+    const int32_t key = PersonAgeStage(person);
     const std::vector<int32_t> &table = mLevelTables[key];
     const uint32_t count = uint32_t(table.size());
     if (count < 7) return count; // eax still holds the element count
     if (level < 0) level = 0;
     if (level > 5) level = 5;
     const int32_t midpoint = int32_t(uint32_t(table[level + 1]) + uint32_t(table[level])) / 2;
-    return Slot40(person, midpoint, 0);
+    return SetAspirationScore(person, midpoint, 0);
 }
 
 int32_t cTSWantSimulator::ScoreForValue(int32_t key, int32_t value)
@@ -324,34 +315,26 @@ int32_t cTSWantSimulator::ScoreForValue(int32_t key, int32_t value)
     const std::vector<int32_t> &table = mLevelTables[key];
     if (table.size() < 7) return 0;
     const uint32_t level = LevelOf(value, table);
-    // Position within the level's band, mapped onto the level's score band (game table 0xdcab20).
-    const int32_t *scores = GameAddress<const int32_t>(0xdcab20);
-    const int32_t span = int32_t(uint32_t(table[level + 1]) - uint32_t(table[level]));
-    const int32_t offset = int32_t(uint32_t(value) - uint32_t(table[level]));
-    const int32_t low = scores[level];
-    const int32_t range = int32_t(uint32_t(scores[level + 1]) - uint32_t(low));
-    __m128 x = _mm_div_ss(_mm_cvtsi32_ss(_mm_setzero_ps(), offset), _mm_cvtsi32_ss(_mm_setzero_ps(), span));
-    x = _mm_max_ss(_mm_setzero_ps(), x);
-    x = _mm_min_ss(_mm_set_ss(*GameAddress<const float>(0xd9c698)), x);
-    x = _mm_mul_ss(x, _mm_cvtsi32_ss(_mm_setzero_ps(), range));
-    x = _mm_add_ss(x, _mm_cvtsi32_ss(_mm_setzero_ps(), low));
-    // Adding 1.5 * 2^23 (game constant 0xd9ff00) rounds to an integer held in the low mantissa bits.
-    x = _mm_add_ss(x, _mm_set_ss(*GameAddress<const float>(0xd9ff00)));
-    const int32_t rounded = int32_t(uint32_t(_mm_cvtsi128_si32(_mm_castps_si128(x))) + 0xb4c00000u);
-    if (rounded < -100) return -100;
-    return rounded > 100 ? 100 : rounded;
+    // Position within the level's band, mapped onto the level's score band and rounded.
+    const float position = static_cast<float>(int32_t(uint32_t(value) - uint32_t(table[level])));
+    const float span = static_cast<float>(int32_t(uint32_t(table[level + 1]) - uint32_t(table[level])));
+    // ORIGINAL-BUG: a value on a band without width (0 / 0) gets the lowest score of all, not the band's.
+    if (position == 0.0f && span == 0.0f) return kBandScores[0];
+    const float low = static_cast<float>(kBandScores[level]);
+    const float range = static_cast<float>(kBandScores[level + 1] - kBandScores[level]);
+    return static_cast<int32_t>(std::lrintf(std::clamp(position / span, 0.0f, 1.0f) * range + low));
 }
 
-// The want tree manager at +0x24 (cTSWantTreeManager, built by Init): its slot 5 looks a definition up by guid, its
-// slot 7 returns its definition table (+0x3c). Both slots are tail jumps in the original.
-uint32_t cTSWantSimulator::GetWantDefinition(uint32_t guid)
+// The want tree manager at +0x24 (built by Init) looks a definition up by guid and has the table of all of them. Both slots
+// are tail jumps in the original.
+cITSWantDefinition *cTSWantSimulator::GetWantDefinition(uint32_t guid)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 5>(mDefinitions.object, guid);
+    return static_cast<cITSWantDefinition *>(As<cITSWantTreeManager>(mDefinitions.object)->GetDefinition(guid));
 }
 
-uint32_t cTSWantSimulator::DefinitionsSlot7()
+WantResourceMap *cTSWantSimulator::GetWantDefinitions()
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 7>(mDefinitions.object);
+    return As<cITSWantTreeManager>(mDefinitions.object)->GetDefinitions();
 }
 
 void cTSWantSimulator::TogglePaused()
@@ -372,7 +355,6 @@ uint8_t cTSWantSimulator::IsPaused()
 namespace {
 
 constexpr uint32_t kMaxMemoryListSize = 0x15555555; // std::list<> max_size for 0xc-byte nodes
-constexpr uint32_t kMaxVectorSize = 0x3fffffff;
 constexpr uint32_t kDefaultWantSlots = 4;
 constexpr uint32_t kDefaultFearSlots = 3;
 constexpr uint32_t kRecordModeRead = 1;
@@ -419,49 +401,29 @@ private:
 // the QI temporary's Release frees one nobody kept.
 ifaces::cITSWantInstance *NewWantInstance()
 {
-    void *block = OriginalFunction<void *(__cdecl *)(uint32_t), 0x54e570>()(kWantInstanceSize);
+    void *block = cTSWantInstanceAdapters::Allocate(kWantInstanceSize);
     if (!block) return nullptr;
-    return OriginalFunction<ifaces::cITSWantInstance *(__thiscall *)(void *), 0x54e490>()(block);
+    return As<ifaces::cITSWantInstance>(cTSWantInstanceAdapters::ConstructDefault(block, nullptr));
 }
 
-// A list node or list head from the allocator service (0x3b1d10, __thiscall, ret 8: count, hint).
-MemoryNode *NewMemoryNode(void *self)
+// A list node or list head from the allocator service (GZServiceAllocator<MemoryNode>, matching 0x3b1d10).
+MemoryNode *NewMemoryNode()
 {
-    return static_cast<MemoryNode *>(OriginalFunction<void *(__thiscall *)(void *, uint32_t, uint32_t), 0x3b1d10>()(self, 1, 0));
+    return GZServiceAllocator<MemoryNode>{}.allocate(1);
 }
 
-void ClearRefs(WantRefList &list) { reinterpret_cast<RefPtrVector *>(&list)->Clear(); }
-
-// vector::reserve (0x41f7f0, takes the count by address) with the max_size test inline (0x1443b0 is the "vector too long" throw).
-void ReserveRefs(WantRefList &list, uint32_t slots)
-{
-    if (slots > uint32_t(list.mEnd - list.mFirst)) {
-        if (slots > kMaxVectorSize) std::_Xlength_error("vector too long");
-        OriginalFunction<void(__thiscall *)(WantRefList *, const uint32_t *), 0x41f7f0>()(&list, &slots);
-    }
-}
-
-// Appends a counted pointer: in place with its own count when there is room, else the reallocating insert (0x1d57e0).
-void PushCounted(WantRefList &list, ifaces::cITSWantInstance *want)
-{
-    reinterpret_cast<ServiceRefVector *>(&list)->PushBack(want);
-}
-
-// vector::resize(slots, null) (0x4992c0, ret 8) when the list is shorter.
+// vector::resize(slots, null) (library code 0x4992c0) when the list is shorter.
 void PadRefs(WantRefList &list, uint32_t slots)
 {
-    if (list.Size() < slots) {
-        void *null = nullptr;
-        OriginalFunction<void(__thiscall *)(WantRefList *, uint32_t, void *const *), 0x4992c0>()(&list, slots, &null);
-    }
+    if (list.Size() < slots) ResizeCounted(&list, slots);
 }
 
-// The persist group of the current neighbourhood: GetCachedSlot23 -> current hood -> key holder -> key, looked up in
+// The persist group of the current neighbourhood: GetGameStateController -> current hood -> key holder -> key, looked up in
 // the neighbourhood table of the globals object (StoreSimWants, RestoreSimWants and DeleteSim repeat this inline).
 uint32_t CurrentHoodGroup()
 {
-    auto *context = As<ifaces::GscContext>(GetCachedSingleton());
-    auto *holder = As<ifaces::TokenService23>(GetCachedSlot23())->GetCurrentNeighborhood()->GetKeyHolder();
+    auto *context = As<ifaces::GscContext>(TSGlobals());
+    auto *holder = As<ifaces::TokenService23>(GetGameStateController())->GetCurrentNeighborhood()->GetKeyHolder();
     auto *table = context->GetNeighborhoodTable();
     return table->FindNeighborhoodByKey(holder->GetKey())->GetGroupSource()->GetGroup();
 }
@@ -474,12 +436,12 @@ WantResourceKey MemoriesKey(int16_t simId)
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 uint32_t CurrentTick()
 {
-    return As<ifaces::cITSGlobals>(GetCachedSingleton())->GetWantFearService()->GetTick();
+    return TSGlobals()->GetWantFearService()->GetTick();
 }
 
 // Removes the memories whose flag-0x10 test is set (std::list::remove_if): all unlinked first, in order, onto a chain,
@@ -515,7 +477,7 @@ void DropFlaggedMemories(MemoryList &list)
 
 MemoryList::MemoryList() : head(nullptr), size(0)
 {
-    head = NewMemoryNode(this);
+    head = NewMemoryNode();
     head->next = head;
     head->prev = head;
 }
@@ -536,7 +498,7 @@ void MemoryList::Append(ifaces::cITSWantInstance *memory)
 {
     // ORIGINAL-BUG (unreachable): the length check throws after the caller's temporary count, which then leaks.
     if (size == kMaxMemoryListSize) std::_Xlength_error("list too long");
-    MemoryNode *node = NewMemoryNode(this);
+    MemoryNode *node = NewMemoryNode();
     node->memory = memory;
     if (memory) memory->AddRef();
     ++size;
@@ -641,6 +603,20 @@ bool WantMemoryStore::Write(ifaces::cIGZOStream *stream)
     return !stream->GetError();
 }
 
+// 0x550ff0: appends counted non-hidden memories of `guid` to `out` (inserting an empty list when `guid` is absent).
+void WantMemoryStore::CollectMemoriesForGuid(uint32_t guid, MemoryList *out)
+{
+    MemoryList &list = byGuid[guid];
+    for (MemoryNode *node = list.head->next; node != list.head; node = node->next) {
+        ifaces::cITSWantInstance *const memory = node->memory;
+        if (!memory->IsFlag10Set()) {
+            memory->AddRef();
+            out->Append(memory);
+            memory->Release();
+        }
+    }
+}
+
 // ---- cTSWantSimulator persistence ----
 
 // 0x48d650: the sim's store; a missing one is made (with the current tick) and gets its default memory.
@@ -661,14 +637,14 @@ void cTSWantSimulator::AddDefaultMemory(int16_t simId)
 {
     WantMemoryStore *store = GetMemoryStore(simId);
     MemoryList existing;
-    OriginalFunction<void(__thiscall *)(WantMemoryStore *, uint32_t, MemoryList *), 0x550ff0>()(store, kDefaultMemoryGuid, &existing);
+    store->CollectMemoriesForGuid(kDefaultMemoryGuid, &existing);
     if (existing.size == 0) {
         ifaces::cITSWantInstance *want = nullptr;
-        if (void *block = OriginalFunction<void *(__cdecl *)(uint32_t), 0x54e570>()(kWantInstanceSize)) {
+        if (void *block = cTSWantInstanceAdapters::Allocate(kWantInstanceSize)) {
             WantInstanceParam param;
-            OriginalFunction<WantInstanceParam *(__thiscall *)(WantInstanceParam *), 0x54e500>()(&param);
-            want = OriginalFunction<ifaces::cITSWantInstance *(__thiscall *)(void *, int32_t, uint32_t, WantInstanceParam *, void *, void *),
-                                    0x54e2b0>()(block, simId, kDefaultMemoryGuid, &param, nullptr, nullptr);
+            param.Construct();
+            want = As<ifaces::cITSWantInstance>(
+                cTSWantInstanceAdapters::ConstructParams(block, nullptr, simId, kDefaultMemoryGuid, &param, nullptr, nullptr));
         }
         store->AddMemory(want);
     }
@@ -749,19 +725,19 @@ bool cTSWantSimulator::ReadSimWants(int16_t simId, ifaces::cIGZIStream *stream)
     }
 
     auto readSlots = [&](WantRefList &list, uint32_t defaultSlots) {
-        ClearRefs(list);
+        list.Clear();
         uint32_t slots = defaultSlots;
         if (version >= 2) stream->GetUint32(&slots);
         uint32_t count = 0; // uninitialised stack in the original when the read fails
         stream->GetUint32(&count);
-        ReserveRefs(list, slots);
+        list.Reserve(slots);
         for (uint32_t i = 0; i < count; ++i) {
             ifaces::cITSWantInstance *want = NewWantInstance();
             SerialFace face(want);
             face->Read(stream);
             if (i < slots && IsWantAllowed(want)) {
                 want->AddRef();
-                PushCounted(list, want);
+                list.PushBack(want);
                 want->Release();
             }
         }
@@ -829,16 +805,10 @@ uint8_t cTSWantSimulator::StoreSimWants(int16_t simId)
 
 // ---- sim lifecycle (lane DR) ----
 
-// RunUpdate (0x4880b0, the per-sim update state machine; not replaced yet).
-void cTSWantSimulator::RunUpdate(int32_t steps, int16_t simId)
-{
-    OriginalFunction<void(__thiscall *)(cTSWantSimulator *, int32_t, int32_t), 0x4880b0>()(this, steps, simId);
-}
-
 // Inlined by StoreSimWants, DeleteSim and ResetMemories: runs updates until the sim is neither queued nor in progress.
 void cTSWantSimulator::FinishPendingUpdate(int16_t simId)
 {
-    while (mPendingSims.find(simId) != mPendingSims.end() || int16_t(mCurrentSim) == simId) RunUpdate(100, simId);
+    while (mPendingSims.find(simId) != mPendingSims.end() || mUpdateContext.simId == simId) RunUpdate(kFlushBudgetMs, simId);
 }
 
 // Inlined by DeleteSim and ResetMemories: takes the sim's store out of the table and destroys it.
@@ -866,7 +836,6 @@ template <typename T> void AssignCounted(T *&slot, T *value)
     if (old) As<::cIGZUnknown>(old)->Release();
 }
 
-constexpr uint32_t kAttributeNotLoadable = 0xba; // neighbour attribute: set when the sim's wants must not be loaded
 constexpr int32_t kRequeuePriority = 3;          // queue priority after a load that left slots empty
 } // namespace
 
@@ -876,23 +845,24 @@ WantSimContext *WantSimContext::Construct(int16_t sim)
     simId = 0;
     person = nullptr;
     neighbor = nullptr;
-    attributes = 0;
+    attributes = nullptr;
     if (sim == 0) return this;
     simId = sim;
-    auto *globals = As<ifaces::cITSGlobals>(GetCachedSingleton());
+    cITSGlobals *globals = TSGlobals();
     void *live = nullptr;
     if (ifaces::cITSNeighbor *found = globals->GetNeighborManager()->GetNeighbor(sim, 1)) {
         const uint32_t handle = found->GetPersonDataId();
         live = globals->GetObjectTable()->FindObjectByHandle(handle);
     }
     AssignCounted(person, live);
-    AssignCounted(neighbor, As<ifaces::cITSGlobals>(GetCachedSingleton())->GetNeighborManager()->GetNeighbor(simId, 1));
-    attributes = 0;
-    if (person) attributes = VirtualCall<uint32_t(__thiscall *)(void *), 12>(person); // slot not named yet
-    else if (neighbor) attributes = reinterpret_cast<uint32_t>(neighbor->GetAttributeBlock(1));
+    AssignCounted(neighbor, TSGlobals()->GetNeighborManager()->GetNeighbor(simId, 1));
+    attributes = nullptr;
+    if (person) attributes = reinterpret_cast<const int16_t *>(As<ifaces::cITSPerson>(person)->GetPersonDataTable());
+    else if (neighbor) attributes = reinterpret_cast<const int16_t *>(neighbor->GetAttributeBlock(1));
     return this;
 }
 
+// 0x257a90: also the destructor.
 void WantSimContext::Destruct()
 {
     if (neighbor) As<::cIGZUnknown>(neighbor)->Release();
@@ -906,18 +876,17 @@ uint8_t cTSWantSimulator::RestoreSimWants(uint32_t simIdWord)
 {
     const int16_t simId = int16_t(simIdWord); // Counts passes its whole type dword through
     if (simId == 0) {
-        ClearRefs(mWants[simId]);
-        ClearRefs(mFears[simId]);
+        mWants[simId].Clear();
+        mFears[simId].Clear();
         return 0;
     }
-    WantSimContext context;
-    context.Construct(simId);
+    const WantSimContext context(simId);
     uint8_t result = 0;
-    if (context.neighbor && context.neighbor->GetAttribute(kAttributeNotLoadable) == 0) {
-        if (int16_t(mCurrentSim) == simId) { // abandon the update in progress and queue it again
+    if (context.neighbor && NeighborData(context.neighbor, kPersonWantsNotLoadable) == 0) {
+        if (mUpdateContext.simId == simId) { // abandon the update in progress and queue it again
             mUpdateState = 0;
-            mCurrentSim = 0;
-            ClearRefs(mVecEC);
+            mUpdateContext.simId = 0;
+            mCandidates.Clear();
             QueueSimUpdate(simId, int32_t(mPendingPriority));
         }
         WantResourceKey key = MemoriesKey(simId);
@@ -936,7 +905,6 @@ uint8_t cTSWantSimulator::RestoreSimWants(uint32_t simIdWord)
         if (requeue) QueueSimUpdate(simId, kRequeuePriority);
         AddDefaultMemory(simId);
     }
-    context.Destruct();
     return result;
 }
 
@@ -944,10 +912,10 @@ uint8_t cTSWantSimulator::RestoreSimWants(uint32_t simIdWord)
 // CopyPersonToNeighbor (which ends in StoreSimWants) when `copyLivePersons` is set. Always 1.
 uint8_t cTSWantSimulator::SaveAllSims(uint8_t copyLivePersons)
 {
-    ifaces::cITSNeighborhood *hood = As<ifaces::cITSGlobals>(GetCachedSingleton())->GetNeighborhood();
+    cITSNeighborhood *hood = TSGlobals()->GetNeighborhood();
     for (auto entry = mMemoryStores.begin(); entry != mMemoryStores.end(); ++entry) {
         const int16_t simId = entry->first;
-        auto *globals = As<ifaces::cITSGlobals>(GetCachedSingleton());
+        cITSGlobals *globals = TSGlobals();
         void *person = nullptr;
         if (ifaces::cITSNeighbor *neighbor = globals->GetNeighborManager()->GetNeighbor(simId, 1)) {
             const uint32_t handle = neighbor->GetPersonDataId();
@@ -992,7 +960,7 @@ void cTSWantSimulator::ResetMemories(int16_t simId)
 // 0x48d1e0 (slot 55): runs updates until nothing is queued or in progress.
 void cTSWantSimulator::FlushUpdates()
 {
-    while (mPendingSims.size() != 0 || mUpdateState != 0) RunUpdate(100, 0);
+    while (mPendingSims.size() != 0 || mUpdateState != 0) RunUpdate(kFlushBudgetMs, 0);
 }
 
 // 0x494870 (slot 35): queues the sim for an update. A queued sim only takes a lower (more urgent) priority; a newly
@@ -1007,78 +975,9 @@ void cTSWantSimulator::QueueSimUpdate(int16_t simId, int32_t priority)
     }
     mPendingSims[simId] = priority;
     if (priority != 0 && priority != 1) return;
-    auto copy = [](WantRefList &to, WantRefList &from) { // vector assignment of counted pointers (0x483930)
-        if (&to == &from) return;
-        OriginalFunction<void(__thiscall *)(WantRefList *, void **, uint32_t), 0x483930>()(&to, from.mFirst, from.Size());
-    };
-    WantRefList &wants = mWants[simId];
-    copy(mMap50[simId], wants);
-    WantRefList &fears = mFears[simId];
-    copy(mMap58[simId], fears);
+    mMap50[simId] = mWants[simId];
+    mMap58[simId] = mFears[simId];
 }
-
-// ======================================================================================================
-// Game slots (lane GA): slots whose bodies are not reimplemented yet run the original body on our object (handoff D2:
-// the layout is the same and the original dispatches through our vtables). Every argument and the result pass through
-// as whole dwords. Listed in the constructor entry's original_calls; tests: WantSimulator_GameSlots.
-// ======================================================================================================
-
-namespace {
-using Self = cTSWantSimulator;
-} // namespace
-
-// Init (slot 3), Shutdown (slot 4) and AddCategoryWant (slot 5): ours since lane IV (src/ts/cTSWantSimulatorIV.cpp).
-uint32_t cTSWantSimulator::GetCategoryWants(uint32_t category)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x48d840>()(this, category);
-}
-uint32_t cTSWantSimulator::GetWantText(uint32_t key, uint32_t index, uint32_t out)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t, uint32_t), 0x48dad0>()(this, key, index, out);
-}
-uint32_t cTSWantSimulator::AdjustPersonA1(uint32_t person, uint32_t amount)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t), 0x496930>()(this, person, amount);
-}
-uint32_t cTSWantSimulator::ForEachWantOf(uint32_t a, uint32_t guid, uint32_t c, uint32_t d)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t, uint32_t, uint32_t), 0x491960>()(this, a, guid, c, d);
-}
-uint32_t cTSWantSimulator::Slot36(uint32_t simId) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x494540>()(this, simId); }
-uint32_t cTSWantSimulator::Slot37(uint32_t simId, uint32_t a, uint32_t b)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t, uint32_t), 0x4944c0>()(this, simId, a, b);
-}
-uint32_t cTSWantSimulator::Slot39(uint32_t person, uint32_t value, uint32_t flag)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t, uint32_t), 0x495d00>()(this, person, value, flag);
-}
-uint32_t cTSWantSimulator::Slot40(void *person, int32_t value, uint32_t flag)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, void *, int32_t, uint32_t), 0x495e30>()(this, person, value, flag);
-}
-uint32_t cTSWantSimulator::Slot43(uint32_t a, uint32_t value)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t), 0x492840>()(this, a, value);
-}
-uint32_t cTSWantSimulator::Slot44(uint32_t person) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x48ec20>()(this, person); }
-uint32_t cTSWantSimulator::Slot46(uint32_t simId) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x497480>()(this, simId); }
-uint32_t cTSWantSimulator::Slot50(uint32_t simId, uint32_t a, uint32_t b)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t, uint32_t), 0x496010>()(this, simId, a, b);
-}
-uint32_t cTSWantSimulator::Slot51(uint32_t simId, uint32_t a)
-{
-    return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t, uint32_t), 0x4962c0>()(this, simId, a);
-}
-uint32_t cTSWantSimulator::Slot54(uint32_t a) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x497590>()(this, a); }
-uint32_t cTSWantSimulator::Slot58() { return OriginalFunction<uint32_t(__thiscall *)(Self *), 0x4908e0>()(this); }
-uint32_t cTSWantSimulator::Slot59() { return OriginalFunction<uint32_t(__thiscall *)(Self *), 0x494a70>()(this); }
-uint32_t cTSWantSimulator::Slot60(uint32_t a) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x490300>()(this, a); }
-uint32_t cTSWantSimulator::Slot61(uint32_t a) { return OriginalFunction<uint32_t(__thiscall *)(Self *, uint32_t), 0x48ca60>()(this, a); }
-
-// The +4 and +8 faces' game slots take `this` as their face, as the original bodies were compiled.
-// DoMessage (0x487dd0) and Import (0x492fd0): lane GG, src/ts/cTSWantSimulatorGG.cpp.
 
 // ======================================================================================================
 // Adapters: the old RVA hooks (qualified calls, forced inline: no virtual dispatch).
@@ -1102,13 +1001,13 @@ int32_t __fastcall Adapters::PositiveAttributeA1(cTSWantSimulator *self, void *,
 {
     [[msvc::forceinline_calls]] return self->cTSWantSimulator::PositiveAttributeA1(person);
 }
-uint32_t __fastcall Adapters::GetWantDefinition(cTSWantSimulator *self, void *, uint32_t guid)
+cITSWantDefinition *__fastcall Adapters::GetWantDefinition(cTSWantSimulator *self, void *, uint32_t guid)
 {
     [[msvc::forceinline_calls]] return self->cTSWantSimulator::GetWantDefinition(guid);
 }
-uint32_t __fastcall Adapters::DefinitionsSlot7(cTSWantSimulator *self, void *)
+WantResourceMap *__fastcall Adapters::GetWantDefinitions(cTSWantSimulator *self, void *)
 {
-    [[msvc::forceinline_calls]] return self->cTSWantSimulator::DefinitionsSlot7();
+    [[msvc::forceinline_calls]] return self->cTSWantSimulator::GetWantDefinitions();
 }
 void __fastcall Adapters::TogglePaused(cTSWantSimulator *self, void *)
 {

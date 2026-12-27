@@ -12,11 +12,12 @@
 // (Data / Ptr can declare some): an undeclared argument that is not zero fails the test with what to declare. Norm(word) is the pointer kind for a
 // test's own logging; Values("...") declares the fake's value[] words for CaptureFakes.
 //
-// Globals plugs the fakes into the game: the app singleton (0x10cc288, GetCachedSingleton), the persist system cache
+// Globals plugs the fakes into the game: the app singleton (0x10cc288, TSGlobals), the persist system cache
 // (0x10faf6c), the director static (0x10c9390; its slot 12, the framework, answers a chosen fake and its slot 3 is the
 // framework's CreateInstance), and any other cell a test sets (saved and restored). AllocatorScope builds the game's allocator service.
 
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "game_allocator.h"
 #include "difftest.h"
 #include "free_recorder.h"
@@ -650,9 +651,8 @@ inline void UseAsMessageServer(Obj &server, uint32_t result = 0)
 inline bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    if (a == b) return true;
-    size_t i = 0;
-    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+    if (vtpair::SameWords(a, b)) return true;
+    size_t i = vtpair::FirstDiff(a, b);
     ctx.Fail("%s seed %u: differs at word %u of %u/%u (orig %08x ours %08x)", what, seed, unsigned(i), unsigned(a.size()),
              unsigned(b.size()), i < a.size() ? a[i] : 0, i < b.size() ? b[i] : 0);
     if (std::getenv("TS2_SAME_DUMP")) // the words around the difference, both sides (debugging aid)

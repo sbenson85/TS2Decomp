@@ -37,15 +37,16 @@ public:
     uint32_t AddRef() override;                              // 0x8c25a0
     uint32_t Release() override;                             // 0x8c25b0: the deleting destructor at 0
     // cIGZFontRenderer
-    bool vf3(uint32_t font) override;         // 0x8c25d0: true
-    bool ReleaseFont(uint32_t font) override; // 0x8c25e0: the font's atlas places forgotten
-    bool BeginDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) override; // 0x8c2670
-    bool EndDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) override;   // 0x8c27e0
-    bool DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count, uint32_t mode,
+    bool UnidentifiedSlot3(cIGZFont *font) override; // 0x8c25d0: true
+    bool ReleaseFont(cIGZFont *font) override;       // 0x8c25e0: the font's atlas places forgotten
+    bool BeginDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) override; // 0x8c2670
+    bool EndDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) override;   // 0x8c27e0
+    bool DrawGlyphs(cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count, uint32_t mode,
                     const uint32_t *colours, const cGZRect *clip) override; // 0x8c2840
     // Its own slots: 8 the deleting destructor 0x8c3810 (the destructor 0x8c2530), 9 and 10.
     virtual ~cGZDrawFontRenderer();
-    virtual bool vf9(uint32_t, uint32_t, uint32_t, uint32_t); // 0x8c2ce0: true
+    // Slot 9 reads none of its four words and answers true; nothing calls it.
+    virtual bool UnidentifiedSlot9(uint32_t, uint32_t, uint32_t, uint32_t); // 0x8c2ce0
     // 0x8c2cf0: a new atlas of that size. No value: the original leaves BuildAtlas's last eax (a leftover).
     virtual void SetAtlasSize(uint32_t width, uint32_t height);
 
@@ -54,7 +55,7 @@ public:
         int32_t x, y;
     };
     using Font = std::unordered_map<uint32_t, Place>; // by character
-    using Fonts = std::unordered_map<uint32_t, Font>; // by font
+    using Fonts = std::unordered_map<cIGZFont *, Font>; // by font
 
     // 0x8c2d10: a new atlas from the COM director (Init to the size, cleared) and the colour table for its native colour
     // type, then Reset.
@@ -63,7 +64,7 @@ public:
     void Reset();
     // 0x8c2f80: places `glyph` of `font` at the packing cursor (next row when it does not fit; when the rows run out,
     // Reset if `allowReset`, else null) and copies its bitmap into the atlas through the colour table.
-    Place *AddGlyph(uint32_t font, const cGZFontGlyph *glyph, bool allowReset);
+    Place *AddGlyph(cIGZFont *font, const cGZFontGlyph *glyph, bool allowReset);
 
     int32_t mRefCount;              // +4
     uint32_t mAtlasWidth;           // +8 what BuildAtlas Inits the atlas to

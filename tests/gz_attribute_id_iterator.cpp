@@ -1,26 +1,29 @@
-// Differential tests for nGZEvent::cAttributeIDIterator (lane VX, src/gz/cAttributeIDIterator.cpp) against the image's
-// functions: the constructors 0x1a9942 / 0x1a8434, the destructor 0x1a8462 and the slots 0x1468b0, 0x1a849d, 0x148fb0,
-// 0x1a84c0, 0x1a8475, 0x178550, 0x1a8492, 0x1a8498.
+// Differential tests for nGZEvent::cAttributeIDIterator (src/gz/cAttributeIDIterator.cpp, a real class with a compiler
+// vtable) against the image's functions: the constructors 0x1a9942 / 0x1a8434, the destructor 0x1a8462 and the slots
+// 0x1468b0, 0x1a849d, 0x148fb0, 0x1a84c0, 0x1a8475, 0x178550, 0x1a8492, 0x1a8498.
 //
 // Each side gets the same random 16-byte object (and the same fakes): the id vector is a recording fake (slot 1 AddRef,
 // slot 2 Release), the iterator's own vtable a recording fake where the code calls through it (QueryInterface's AddRef,
 // Release's deleting destructor). Compared: the result, the whole object after the call, the calls made (in order, with
-// their this and arguments) and the frees. The vtable word the constructors store is the owned static 0xd9bd10, the
-// image's table in this build: compared as is. GZAttributeIDIterator_OwnTable checks the image-free program's table.
+// their this and arguments) and the frees. Our side runs the class's hook adapters (what the image's callers reach) or, for
+// the folded slots, the member called qualified. The vtable word the constructors store is our table on our side and the
+// game's 0xd9bd10 on the original's: the pair registered in tests/vt_pairs.cpp, normalised by vtpair. _Slots checks the
+// table itself.
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "gz/cAttributeIDIterator.h"
 #include "hook/hooks.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
 #include <random>
 #include <vector>
 
-extern "C" const void *ts2_own_vt_d9bd10[8];
-
 using nGZEvent::cAttributeIDIterator;
+using nGZEvent::cAttributeIDIteratorAdapters;
+using A = cAttributeIDIteratorAdapters;
 
 namespace {
 
@@ -85,13 +88,15 @@ void Fill(std::mt19937 &rng, void *p)
     for (int i = 0; i < 4; ++i) w[i] = rng();
 }
 
-// Compare the two sides' calls, words and result; `what` names the function.
+cAttributeIDIterator *Iter(void *p) { return static_cast<cAttributeIDIterator *>(p); }
+
+// Compare the two sides' calls, words and result (the original's first); `what` names the function.
 void Compare(difftest::Context &ctx, const char *what, int i, const std::vector<uint32_t> calls[2], const Words words[2],
              uint32_t result0, uint32_t result1)
 {
     ++ctx.cases;
     if (calls[0] != calls[1]) ctx.Fail("%s case %d: calls differ (%zu / %zu words)", what, i, calls[0].size(), calls[1].size());
-    if (std::memcmp(&words[0], &words[1], sizeof(Words)) != 0)
+    if (vtpair::FirstDiffBytes(&words[0], &words[1], sizeof(Words)) != sizeof(Words))
         ctx.Fail("%s case %d: object %08x %08x %08x %08x / %08x %08x %08x %08x", what, i, words[0].w[0], words[0].w[1],
                  words[0].w[2], words[0].w[3], words[1].w[0], words[1].w[1], words[1].w[2], words[1].w[3]);
     if (result0 != result1) ctx.Fail("%s case %d: result %08x / %08x", what, i, result0, result1);
@@ -111,13 +116,6 @@ const HookSpec *HookAt(uint32_t rva)
     for (const HookSpec *h : RegisteredHooks())
         if (h->rva == rva) return h;
     return nullptr;
-}
-
-template <typename T> const void *Member(T pmf)
-{
-    const void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
 }
 
 } // namespace
@@ -141,14 +139,15 @@ DIFF_TEST(GZAttributeIDIterator_Construct, 0x1a9942)
             Fill(fill, obj);
             gCalls.clear();
             void *ret = side == 0 ? orig(obj, withIds ? &ids : nullptr, &cursor)
-                                  : reinterpret_cast<cAttributeIDIterator *>(obj)->Construct(
-                                        withIds ? reinterpret_cast<cIGZUnknown *>(&ids) : nullptr, &cursor);
+                                  : A::Construct(Iter(obj), nullptr, withIds ? reinterpret_cast<cIGZUnknown *>(&ids) : nullptr,
+                                                 &cursor);
             result[side] = ret == obj ? 1 : P(ret);
             calls[side] = Normalised(P(obj));
             words[side] = Read(obj);
         }
         Compare(ctx, "Construct", i, calls, words, result[0], result[1]);
-        if (words[0].w[0] != P(GameAddress<void>(0xd9bd10))) ctx.Fail("Construct: the vtable word is not 0xd9bd10");
+        if (!vtpair::IsTableOf(words[0].w[0], vtpair::Side::Original, 0xd9bd10)) ctx.Fail("Construct: the original's word is not 0xd9bd10");
+        if (!vtpair::IsTableOf(words[1].w[0], vtpair::Side::Ours, 0xd9bd10)) ctx.Fail("Construct: our word is not our table");
     }
 }
 
@@ -175,9 +174,7 @@ DIFF_TEST(GZAttributeIDIterator_CopyConstruct, 0x1a8434)
             std::mt19937 fill(seed);
             Fill(fill, obj);
             gCalls.clear();
-            void *ret = side == 0 ? orig(obj, source)
-                                  : reinterpret_cast<cAttributeIDIterator *>(obj)->CopyConstruct(
-                                        *reinterpret_cast<const cAttributeIDIterator *>(source));
+            void *ret = side == 0 ? orig(obj, source) : A::CopyConstruct(Iter(obj), nullptr, Iter(source));
             result[side] = ret == obj ? 1 : P(ret);
             calls[side] = Normalised(P(obj));
             words[side] = Read(obj);
@@ -205,7 +202,7 @@ DIFF_TEST(GZAttributeIDIterator_Destruct, 0x1a8462)
             obj[2] = withIds ? P(&ids) : 0;
             gCalls.clear();
             if (side == 0) orig(obj);
-            else reinterpret_cast<cAttributeIDIterator *>(obj)->Destruct();
+            else A::Destructor(Iter(obj));
             calls[side] = Normalised(P(obj));
             words[side] = Read(obj);
         }
@@ -234,7 +231,7 @@ DIFF_TEST(GZAttributeIDIterator_DeletingDestructor, 0x1468b0)
             gCalls.clear();
             gCalls.reserve(64); // the fakes' log must not reallocate (a free) inside the recorder's window
             difftest::FreeRecorder rec;
-            void *ret = side == 0 ? orig(obj, flags) : reinterpret_cast<cAttributeIDIterator *>(obj)->DeletingDestructor(flags);
+            void *ret = side == 0 ? orig(obj, flags) : A::DeletingDestructor(Iter(obj), nullptr, flags);
             rec.Stop();
             const bool freed = rec.Freed(obj);
             result[side] = ret == obj ? 1 : P(ret);
@@ -250,6 +247,8 @@ DIFF_TEST(GZAttributeIDIterator_DeletingDestructor, 0x1468b0)
     }
 }
 
+// The folded slots (not hooked: the image's table entries are shared bodies) run our members qualified; the object's
+// vtable word is the recording fake, so AddRef is reached through it as the image's body reaches it.
 DIFF_TEST(GZAttributeIDIterator_QueryInterface, 0x1a849d)
 {
     using Fn = bool(__thiscall *)(void *, uint32_t, void **);
@@ -272,7 +271,7 @@ DIFF_TEST(GZAttributeIDIterator_QueryInterface, 0x1a849d)
             void *out = reinterpret_cast<void *>(static_cast<uintptr_t>(seed));
             gCalls.clear();
             const bool ret = side == 0 ? orig(obj, riid, withOut ? &out : nullptr)
-                                       : reinterpret_cast<cAttributeIDIterator *>(obj)->QueryInterface(riid, withOut ? &out : nullptr);
+                                       : Iter(obj)->cAttributeIDIterator::QueryInterface(riid, withOut ? &out : nullptr);
             result[side] = ret;
             outs[side] = out == obj ? 1 : P(out);
             calls[side] = Normalised(P(obj));
@@ -304,9 +303,9 @@ DIFF_TEST(GZAttributeIDIterator_RefCount, 0x1a84c0)
             obj[0] = P(kFakeVTable);
             obj[1] = count;
             gCalls.clear();
-            auto *it = reinterpret_cast<cAttributeIDIterator *>(obj);
-            if (isRelease) result[side] = side == 0 ? release(obj) : it->Release();
-            else result[side] = side == 0 ? addRef(obj) : it->AddRef();
+            cAttributeIDIterator *it = Iter(obj);
+            if (isRelease) result[side] = side == 0 ? release(obj) : it->cAttributeIDIterator::Release();
+            else result[side] = side == 0 ? addRef(obj) : it->cAttributeIDIterator::AddRef();
             calls[side] = Normalised(P(obj));
             words[side] = Read(obj);
         }
@@ -329,7 +328,7 @@ DIFF_TEST(GZAttributeIDIterator_Clone, 0x1a8475)
         Words words[2];
         for (int side = 0; side < 2; ++side) {
             gCalls.clear();
-            void *copy = side == 0 ? orig(source) : reinterpret_cast<const cAttributeIDIterator *>(source)->Clone();
+            void *copy = side == 0 ? orig(source) : A::Clone(Iter(source), nullptr);
             if (!copy) {
                 ctx.Fail("Clone side %d: null", side);
                 return;
@@ -361,19 +360,18 @@ DIFF_TEST(GZAttributeIDIterator_Cursor, 0x178550)
         a[3] = P(&ids[rng() % 63]);
         b[3] = rng() % 3 == 0 ? a[3] : (rng() % 2 ? P(&ids[rng() % 63]) : a[3] ^ (1u << (rng() % 32)));
         const Words wa = Read(a), wb = Read(b);
-        auto *ia = reinterpret_cast<cAttributeIDIterator *>(a);
+        cAttributeIDIterator *ia = Iter(a);
         ++ctx.cases;
-        if (isEqual(a, b) != ia->IsEqual(reinterpret_cast<cAttributeIDIterator *>(b)))
-            ctx.Fail("IsEqual case %d differs", i);
+        if (isEqual(a, b) != ia->cAttributeIDIterator::IsEqual(Iter(b))) ctx.Fail("IsEqual case %d differs", i);
         ++ctx.cases;
-        if (get(a) != ia->Get()) ctx.Fail("Get case %d differs", i);
+        if (get(a) != A::Get(ia, nullptr)) ctx.Fail("Get case %d differs", i);
         if (std::memcmp(&wa, a, 16) != 0 || std::memcmp(&wb, b, 16) != 0) ctx.Fail("IsEqual / Get case %d wrote", i);
         Words after[2];
         for (int side = 0; side < 2; ++side) {
             alignas(4) uint32_t c[4];
             std::memcpy(c, &wa, 16);
             if (side == 0) next(c);
-            else reinterpret_cast<cAttributeIDIterator *>(c)->Next();
+            else A::Next(Iter(c), nullptr);
             after[side] = Read(c);
         }
         ++ctx.cases;
@@ -381,31 +379,56 @@ DIFF_TEST(GZAttributeIDIterator_Cursor, 0x178550)
     }
 }
 
-// The image-free program's table: slot for slot the image's entry's hook where it is hooked, else (the folded bodies)
-// our member; the owned static is the image's table in this build.
-DIFF_TEST(GZAttributeIDIterator_OwnTable, 0xd9bd10)
+// The image-free program's table: the image's entries are the expected bodies; the hooked slots are installed from the
+// class's adapters, the folded ones are not hooked; an object our constructor builds holds our table, whose slots run the
+// class's members.
+DIFF_TEST(GZAttributeIDIterator_Slots, 0xd9bd10)
 {
     const uint32_t base = P(GameAddress<void>(0));
     const uint32_t *image = GameAddress<uint32_t>(0xd9bd10);
-    ++ctx.cases;
-    if (static_cast<const void *>(&ts2_rva_d9bd10) != image) ctx.Fail("the owned static is not the image's table");
-    const void *const folded[8] = {
-        Member(&cAttributeIDIterator::QueryInterface), Member(&cAttributeIDIterator::AddRef),
-        Member(&cAttributeIDIterator::Release),        nullptr,
-        Member(&cAttributeIDIterator::IsEqual),        nullptr,
-        nullptr,                                       nullptr,
-    };
     const uint32_t expect[8] = {0x1a849d, 0x148fb0, 0x1a84c0, 0x1a8475, 0x178550, 0x1a8492, 0x1a8498, 0x1468b0};
+    const void *const adapters[8] = {nullptr, nullptr, nullptr, reinterpret_cast<const void *>(&A::Clone), nullptr,
+                                     reinterpret_cast<const void *>(&A::Get), reinterpret_cast<const void *>(&A::Next),
+                                     reinterpret_cast<const void *>(&A::DeletingDestructor)};
     for (int i = 0; i < 8; ++i) {
         ++ctx.cases;
         if (image[i] - base != expect[i]) ctx.Fail("slot %d: the image's entry is %x", i, image[i] - base);
-        if (folded[i]) {
-            if (ts2_own_vt_d9bd10[i] != folded[i]) ctx.Fail("slot %d: not our member", i);
-            if (HookAt(expect[i])) ctx.Fail("slot %d: the folded body %x is hooked", i, expect[i]);
-            continue;
-        }
         const HookSpec *h = HookAt(expect[i]);
-        if (!h) ctx.Fail("slot %d: %x is not hooked", i, expect[i]);
-        else if (h->replacement != ts2_own_vt_d9bd10[i]) ctx.Fail("slot %d: ours is not what the hook of %x installs", i, expect[i]);
+        if (!adapters[i]) {
+            if (h) ctx.Fail("slot %d: the folded body %x is hooked", i, expect[i]);
+        } else if (!h) ctx.Fail("slot %d: %x is not hooked", i, expect[i]);
+        else if (h->replacement != adapters[i]) ctx.Fail("slot %d: the hook of %x is not the adapter", i, expect[i]);
     }
+
+    // Our object: our table, and every slot through it runs our member.
+    void **ours = vtpair::OurTable(0xd9bd10);
+    ++ctx.cases;
+    if (!ours) {
+        ctx.Fail("the class is not a registered vtable pair");
+        return;
+    }
+    uint32_t ids[3] = {7, 8, 9};
+    const uint32_t *cursor = ids;
+    auto *it = new cAttributeIDIterator(nullptr, cursor);
+    if (!vtpair::IsTableOf(vtpair::WordAt(it), vtpair::Side::Ours, 0xd9bd10)) ctx.Fail("our object does not hold our table");
+    using Call = uint32_t(__thiscall *)(void *);
+    auto slot = [&](int i) { return reinterpret_cast<Call>(ours[i]); };
+    ++ctx.cases;
+    if (slot(1)(it) != 1 || slot(1)(it) != 2) ctx.Fail("slot 1 does not count up");
+    ++ctx.cases;
+    if (slot(5)(it) != 7) ctx.Fail("slot 5 does not read the cursor");
+    slot(6)(it);
+    ++ctx.cases;
+    if (slot(5)(it) != 8) ctx.Fail("slot 6 does not advance the cursor");
+    auto *clone = reinterpret_cast<cAttributeIDIterator *(__thiscall *)(void *)>(ours[3])(it);
+    ++ctx.cases;
+    if (!clone || vtpair::WordAt(clone) != vtpair::WordAt(it) || slot(5)(clone) != 8) ctx.Fail("slot 3 does not clone");
+    using IsEqual = bool(__thiscall *)(void *, void *);
+    ++ctx.cases;
+    if (!reinterpret_cast<IsEqual>(ours[4])(it, clone)) ctx.Fail("slot 4: a clone is not equal");
+    slot(6)(clone);
+    if (reinterpret_cast<IsEqual>(ours[4])(it, clone)) ctx.Fail("slot 4: the moved clone is equal");
+    using Destroy = void *(__thiscall *)(void *, uint32_t);
+    reinterpret_cast<Destroy>(ours[7])(clone, 1);
+    reinterpret_cast<Destroy>(ours[7])(it, 1);
 }

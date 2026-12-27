@@ -1,15 +1,24 @@
 // Opcode 0x2a, CreateObject (0x585a60). Framework: tests/simantics_prims_s.h.
 //
-// The pure helpers (0x45c160, 0x5795f0, 0x7dcb60, 0x7dcc50, 0x7dcde0), the cached service getters (0x20e0b2, 0x9c5a89)
-// and the message constructor (0x1c033d) are original code that runs on both sides. The placement helpers that need
-// a world of their own (0x7e3690, 0x546af0, 0x7e8aa0, 0x7e8c10, 0x5416a0) are redirected to recording stubs in the
-// mapped image, as are the allocator (0x1be3b0) and the message object's AddRef/Release/SetId/slot-12 slots.
+// The pure helpers (0x45c160, 0x5795f0: original on image, primspatial:: on ours; 0x7dcb60, 0x7dcc50, 0x7dcde0),
+// cached service getters (0x20e0b2, 0x9c5a89) and message constructor (0x1c033d) run on both sides. The placement
+// helpers that need a world of their own (0x7e3690, 0x546af0, 0x7e8aa0, 0x7e8c10, 0x5416a0) use shape::StandIn over
+// both sides (image and ours), while the allocator (0x1be3b0) and message slots are redirected/mirrored.
+// 0x7e3690 and 0x7e8c10 are ours since lane 261126e: their stubs stand in for both sides (the image's and ours).
 #include "game_allocator.h"
 #include "simantics_prims_s.h"
 #include "game/game.h"
+#include "simantics/PrimSpatialHelpers.h"
+#include "world/ObjectPlacement.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZMessage2Standard.h"
+#include "vt_pairs.h"
+#include "code_patch.h"
+#include "world/WorldObjectQueries.h"
+#include "world/WorldSupportChange.h"
+#include "world/cWorldDB.h"
+#include "scoped_restore.h"
 
 #include <windows.h>
 
@@ -57,10 +66,13 @@ uint8_t __cdecl Stub7e8c10(void *object, const uint32_t *position, uint32_t a, u
     return static_cast<uint8_t>(NextBool());
 }
 
-void __stdcall Stub5416a0(void *object, const uint32_t *position, uint32_t one)
+void __stdcall StandPostObjectSupportChange(ifaces::cTSObject *object, const nTSWorld::WorldPoint *position, bool added)
 {
     Tick();
-    gTrace.insert(gTrace.end(), {0x5416a0u, Norm(reinterpret_cast<uint32_t>(object)), position[0], position[1], position[2], one});
+    uint32_t words[3];
+    std::memcpy(words, position, sizeof(words));
+    gTrace.insert(gTrace.end(),
+                  {0x5416a0u, Norm(reinterpret_cast<uint32_t>(object)), words[0], words[1], words[2], uint32_t(added)});
 }
 
 void *__cdecl TestMalloc(uint32_t size)
@@ -165,7 +177,7 @@ uint32_t __fastcall Dispatch3(void *self, void *, const cRZMessage2Standard *mes
 {
     Tick();
     gTrace.push_back(Off(self));
-    gTrace.insert(gTrace.end(), {3u << 8 | 1u, message->mRefCount, message->mFlags, message->mId, message->mValue[0]});
+    gTrace.insert(gTrace.end(), {3u << 8 | 1u, message->mRefCount, message->mFlags, message->mType, message->mData[0]});
     return Scripted(self, 3);
 }
 
@@ -351,7 +363,9 @@ void Build2A(World &w, uint32_t seed)
 DIFF_TEST(PrimS_Prim2A, 0x585a60)
 {
     // The game globals and code the test redirects.
-    const uint32_t savedGlobals[3] = {*ctx.image.At<uint32_t>(0x10cc8ec), *ctx.image.At<uint32_t>(0x10cc298), *ctx.image.At<uint32_t>(0x10f519c)};
+    const ScopedRestore global10cc8ec(*ctx.image.At<uint32_t>(0x10cc8ec));
+    const ScopedRestore global10cc298(*ctx.image.At<uint32_t>(0x10cc298));
+    const ScopedRestore global10f519c(*ctx.image.At<uint32_t>(0x10f519c));
     struct CodeRedirect {
         uint8_t *site;
         uint8_t saved[5];
@@ -366,39 +380,36 @@ DIFF_TEST(PrimS_Prim2A, 0x585a60)
         }
         ~CodeRedirect() { std::memcpy(site, saved, 5); }
     };
-    CodeRedirect r1(ctx, 0x7e3690, reinterpret_cast<void *>(&Stub7e3690));
-    CodeRedirect r2(ctx, 0x546af0, reinterpret_cast<void *>(&Stub546af0));
-    CodeRedirect r3(ctx, 0x7e8aa0, reinterpret_cast<void *>(&Stub7e8aa0));
-    CodeRedirect r4(ctx, 0x7e8c10, reinterpret_cast<void *>(&Stub7e8c10));
-    CodeRedirect r5(ctx, 0x5416a0, reinterpret_cast<void *>(&Stub5416a0));
+    shape::StandIn r1(0x7e3690, &worldobjects::TileObject, &Stub7e3690); // ours since lane 261126e: both sides
+    shape::StandIn r2(0x546af0, &primspatial::SpatialChecks::GetTileWallMask, &Stub546af0);
+    shape::StandIn r3(0x7e8aa0, &primspatial::SpatialChecks::CanSnapIntoSlot, &Stub7e8aa0);
+    shape::StandIn r4(0x7e8c10, &ObjectPlacement::ValidatePosition, &Stub7e8c10); // ours since lane 261126e: both sides
+    shape::StandIn r5(0x5416a0, &nTSWorld::PostObjectSupportChange, &StandPostObjectSupportChange); // ours: both sides
     CodeRedirect r6(ctx, 0x1be3b0, reinterpret_cast<void *>(&TestMalloc));
     // Ours allocates through the global allocator pointer: aim it at one on our own arena.
     auto *allocator = static_cast<GeneralAllocator *>(::operator new(sizeof(GeneralAllocator)));
     allocator->Construct(nullptr, 0, 0, 0, nullptr, nullptr);
+    const ScopedRestore allocatorPointer(RZMemory::testGlobalAllocator);
     RZMemory::testGlobalAllocator = allocator;
     // The message object's AddRef, Release, SetId and slot 12 in the game's vtable.
     void **vtable = ctx.image.At<void *>(cRZMessage2Standard::kVTable);
-    void *savedSlots[4] = {vtable[1], vtable[2], vtable[5], vtable[12]};
+    const ScopedRestore slot1(vtable[1]);
+    const ScopedRestore slot2(vtable[2]);
+    const ScopedRestore slot5(vtable[5]);
+    const ScopedRestore slot12(vtable[12]);
     DWORD old;
     VirtualProtect(vtable, 64, PAGE_READWRITE, &old);
     vtable[1] = reinterpret_cast<void *>(&MsgAddRef);
     vtable[2] = reinterpret_cast<void *>(&MsgRelease);
     vtable[5] = reinterpret_cast<void *>(&MsgSetId);
     vtable[12] = reinterpret_cast<void *>(&MsgSlot12);
+    vtpair::MirrorSlots ourMessageSlots(cRZMessage2Standard::kVTable, vtable, {1, 2, 5, 12}); // our messages reach the same stand-ins through our table
 
-    gBeforeRun = SetCreateGlobals;
+    const ScopedBeforeRun beforeRun(gBeforeRun, SetCreateGlobals);
     Stats st = RunHandler(ctx, "Prim2A", 0x585a60, 60000, Build2A, [](PrimMidObject *o, void *f, const PrimParamView *p) { return Self(o)->Prim2A(f, p); });
-    gBeforeRun = nullptr;
 
-    vtable[1] = savedSlots[0];
-    vtable[2] = savedSlots[1];
-    vtable[5] = savedSlots[2];
-    vtable[12] = savedSlots[3];
     RZMemory::testGlobalAllocator = nullptr;
     difftest_alloc::ShutdownAndRelease(allocator);
     ::operator delete(allocator);
-    *ctx.image.At<uint32_t>(0x10cc8ec) = savedGlobals[0];
-    *ctx.image.At<uint32_t>(0x10cc298) = savedGlobals[1];
-    *ctx.image.At<uint32_t>(0x10f519c) = savedGlobals[2];
     if (st.throws < 500 || st.byRet[0] < 3000 || st.byRet[1] < 3000) ctx.Fail("coverage: %u throws, %u/%u", st.throws, st.byRet[0], st.byRet[1]);
 }

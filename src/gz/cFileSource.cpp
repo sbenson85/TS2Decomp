@@ -24,28 +24,6 @@ struct LocalString {
     LocalString &operator=(const LocalString &) = delete;
 };
 
-// A cRZFileName local made empty (0x1c7f30) and destroyed (0x1c0eb2).
-struct LocalFileName {
-    union {
-        cRZFileName value;
-    };
-    LocalFileName() { value.ConstructEmpty(); }
-    ~LocalFileName() { value.Destruct(); }
-    LocalFileName(const LocalFileName &) = delete;
-    LocalFileName &operator=(const LocalFileName &) = delete;
-};
-
-// A cRZFile local on a path (0x1c0c8b), destroyed by 0x1c0e6d (which closes it if still open).
-struct LocalFile {
-    union {
-        cRZFile value;
-    };
-    explicit LocalFile(const char *path) { value.Construct(path); }
-    ~LocalFile() { value.Destruct(); }
-    LocalFile(const LocalFile &) = delete;
-    LocalFile &operator=(const LocalFile &) = delete;
-};
-
 } // namespace
 
 // The compiler's destructor stores the class's vtables (then cRZRefCount's), as 0xaff0a0 does before its sized delete.
@@ -89,11 +67,11 @@ bool cFileSource::Exists(const char *path)
 // as std::vector::resize), the file is read over all but the last, and the read's result is returned.
 bool cFileSource::ReadFile(const char *path, FileData *out)
 {
-    LocalFile file(path);
-    if (!file.value.Open(1, 2, 7)) return false;
-    out->resize(static_cast<uint32_t>(file.value.Length() + 1));
-    const bool read = file.value.Read(out->data(), static_cast<uint32_t>(out->size()) - 1);
-    file.value.Close();
+    cRZFile file(path); // 0x1c0c8b; its destructor 0x1c0e6d closes it if still open
+    if (!file.Open(1, 2, 7)) return false;
+    out->resize(static_cast<uint32_t>(file.Length() + 1));
+    const bool read = file.Read(out->data(), static_cast<uint32_t>(out->size()) - 1);
+    file.Close();
     return read;
 }
 
@@ -101,15 +79,15 @@ bool cFileSource::ReadFile(const char *path, FileData *out)
 // appended as it is.
 void cFileSource::ResolvePath(const char *path, const char *relativeTo, cIGZString *out)
 {
-    LocalFileName name;
+    cRZFileName name;
     {
         LocalString base(relativeTo);
-        SetFileNamePath(&name.value, &base.value);
+        SetFileNamePath(&name, &base.value);
     }
     std::string joined;
     {
         LocalString drivePath;
-        name.value.GetDrivePath(&drivePath.value);
+        name.GetDrivePath(&drivePath.value);
         joined = std::move(drivePath.value.mString.append(path));
     }
     LocalString text(joined.c_str());

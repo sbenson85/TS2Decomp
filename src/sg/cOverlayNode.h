@@ -25,19 +25,23 @@
 
 namespace nGZSceneGraph {
 class cIGeometryRender;
+struct cGeometryRenderContext;
 }
 
 namespace nTSSG {
 
-// One overlay (0xb8 bytes): what the generator writes; the node reads the material and the enabled flag.
+// One overlay (0xb8 bytes): a cTSOverlayRecord (ts/cTSOverlayManager.h) as the overlay manager writes it; the node reads
+// only the material and the enabled flag.
 struct OverlayEntry {
-    uint32_t mWords[41];   // +0x00 the generator's and the geometry's
-    int32_t mWordA4 = -1;  // +0xa4
+    // +0x00 the record's cells, rectangle, two matrices and colour. The terrain overlay geometries read them through
+    // Record() (sg/cTerrainOverlayGeometry.cpp).
+    uint32_t mPlacementAndColor[41];
+    int32_t mTexture = -1; // +0xa4 the record's texture
     uint8_t mMaterial;     // +0xa8 which of the node's materials (no bound check where it is read)
-    uint8_t mPadA9[11];
+    uint8_t mFlagsLayerAndKey[11]; // +0xa9 the record's flags (+0xaa), layer (+0xac) and draw id (+0xb0)
     uint8_t mEnabled;      // +0xb4 drawn with its material, else none (-1)
-    uint8_t mPadB5[3];
-    OverlayEntry() : mWords{}, mMaterial(0), mPadA9{}, mEnabled(0), mPadB5{} {}
+    uint8_t mPaddingB5[3];  // +0xb5
+    OverlayEntry() : mPlacementAndColor{}, mMaterial(0), mFlagsLayerAndKey{}, mEnabled(0), mPaddingB5{} {}
 };
 static_assert(sizeof(OverlayEntry) == 0xb8 && offsetof(OverlayEntry, mMaterial) == 0xa8 &&
                   offsetof(OverlayEntry, mEnabled) == 0xb4,
@@ -48,17 +52,25 @@ using OverlayEntries = std::vector<OverlayEntry, GZServiceAllocator<OverlayEntry
 
 class cIOverlayNode;
 
-// What fills the entries (slot 11; true when it changed them). No class of the game's is known by name yet.
+// The overlay geometry's info block (GetFlags' answer): the geometry's info with a bound after it.
+struct OverlayGeometryInfo : nGZSceneGraph::GeometryInfo {
+    uint32_t mUnidentified10; // UNKNOWN: +0x10, cleared by the terrain geometry's constructor; no reader in src
+    nGZCompGeom::BoundBox mBound; // +0x14
+};
+
+// What fills the entries (slot 11; true when it changed them): the scene graph system's overlay managers
+// (cITSOverlayManager, ts/cTSOverlayManager.h) as the node uses them, its slot 11 the manager's Update.
 class cIOverlayGenerator : public cIGZUnknown {
 public:
-    virtual void Slot3() = 0;
-    virtual void Slot4() = 0;
-    virtual void Slot5() = 0;
-    virtual void Slot6() = 0;
-    virtual void Slot7() = 0;
-    virtual void Slot8() = 0;
-    virtual void Slot9() = 0;
-    virtual void Slot10() = 0;
+    // Slots 3..10 are the manager's own (Init, Shutdown, CreateDecal ... GetStatus), which the node never calls.
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void UnidentifiedSlot9() = 0;
+    virtual void UnidentifiedSlot10() = 0;
     virtual bool Generate(OverlayEntries *entries) = 0; // 11
 };
 
@@ -70,11 +82,14 @@ public:
     virtual const uint32_t *GetFlags() = 0;                // 4: its info block; the bound is at +0x14 (six floats)
     virtual uint32_t *GetDrawInfo(uint32_t what) = 0;      // 5
     virtual uint32_t Prepare(uint32_t a, uint32_t b, uint32_t c, uint32_t d) = 0; // 6
-    virtual void Begin(uint32_t index, void *context, uint32_t first) = 0;                     // 7 (cIGeometryRender's)
-    virtual uint32_t Render(uint32_t unused0, void *context, uint8_t flag, uint32_t unused3) = 0; // 8 (cIGeometryRender's)
-    virtual void Attach(cIOverlayNode *node) = 0;          // 9
-    virtual void Detach() = 0;                             // 10
+    // 7 / 8: cIGeometryRender's (sg/cIGeometryRender.h).
+    virtual void Begin(uint32_t index, nGZSceneGraph::cGeometryRenderContext *context, uint32_t first) = 0;
+    virtual uint32_t Render(uint32_t index, nGZSceneGraph::cGeometryRenderContext *context, uint8_t flag,
+                            uint32_t unused) = 0;
+    virtual bool Attach(cIOverlayNode *node) = 0;          // 9
+    virtual bool Detach() = 0;                             // 10
     virtual void Build(OverlayEntries *entries) = 0;       // 11
+    virtual ~cIOverlayGeometry() = default;                // 12 (the deleting destructor; src/sg/cTerrainOverlayGeometry.h)
 };
 
 // The face (vtable 0xdbe218 at +0x7c).
@@ -84,12 +99,14 @@ public:
     virtual bool Shutdown() = 0;                                    // 4 (0x3b16f0)
     virtual void SetGenerator(cIOverlayGenerator *generator) = 0;   // 5 (0x3afdf0)
     virtual void SetGeometry(cIOverlayGeometry *geometry) = 0;      // 6 (0x3afdb0)
-    virtual void SetWord84(uint32_t value) = 0;                     // 7 (shared_vf_14a260)
+    // UNKNOWN: slots 7 / 12 set and get the word at +0x84. cNHoodTerrain sets 1 on its second overlay node; no reader of
+    // the word and no caller of slot 12 found.
+    virtual void UnidentifiedSlot7(uint32_t value) = 0;             // 7 (shared_vf_14a260)
     virtual bool Update() = 0;                                      // 8 (0x3b1820)
     virtual void SetMaterial(uint32_t index, const char *name) = 0; // 9 (0x3afd50)
     virtual int32_t GetEntryCount() = 0;                            // 10 (0x3af420)
     virtual const OverlayEntry *GetEntry(int32_t index, uint8_t *built) = 0; // 11 (0x3af440)
-    virtual uint32_t GetWord84() = 0;                               // 12 (shared_vf_46390)
+    virtual uint32_t UnidentifiedSlot12() = 0;                      // 12 (shared_vf_46390)
     virtual void *GetNode() = 0;                                    // 13 (0x3aeff0)
     virtual uint32_t GetMode() = 0;                                 // 14 (shared_vf_1cc660)
 };
@@ -128,15 +145,15 @@ public:
 
     // 15 (shared 0xa3a3b0) and the rest of the shared node slots, as the particles node has them.
     void Clone(uint32_t mode, uint32_t iid, void **out, nGZSceneGraph::cINodeCloneContext *context) override;
-    uint32_t Accept(nGZSceneGraph::cICompositionTreeTraversal *traversal) override { return traversal->TraversalSlot7(this); }
+    uint32_t Accept(nGZSceneGraph::cICompositionTreeTraversal *traversal) override { return traversal->VisitRenderable(this); }
     uint32_t AcceptReadOnly(nGZSceneGraph::cICompositionTreeTraversal *traversal) override
     {
-        return traversal->TraversalSlot7(this);
+        return traversal->VisitRenderable(this);
     }
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override;
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override;
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override;
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override;
     void *MakeIterator51(void *out, uint32_t a) override;
-    void OnContentChanged(uint32_t transform, uint32_t b, uint32_t c) override;
+    void OnContentChanged(const nGZSceneGraph::cRigidTransform *transform, const nGZSceneGraph::cLimitTransform *limits, uint32_t count) override;
     // 71 (0x3af3a0) / 72 (0x3af3c0): the geometry's bound (in `frame`, or as it is); with no geometry an empty box (the
     // largest float as the minimum, its negation as the maximum).
     nGZSceneGraph::cBoundBox GetBoundBoxIn(const nGZSceneGraph::cTransform34 *frame) override;
@@ -147,13 +164,13 @@ public:
     void Draw(void *viewer, uint32_t planeMask) override;
     // 83 (0x3aec90): with a generator and a geometry, the geometry's subsets go to the display list (flags 0x81) with the
     // per-entry materials, from the node's first item slot.
-    void Slot83(void *viewer, void *unused) override;
+    void DrawInPass(void *viewer, uint32_t unused) override;
 
     // 87..90 (shared).
     uint8_t GetRenderableKind() override { return 2; }
     uint32_t GetDetailLimit() override { return mImpl.mDetailLimit; }
-    uint32_t GetWord6c() override { return mImpl.mZero6c; }
-    void SetWord6c(uint32_t value) override { mImpl.mZero6c = value; }
+    uint32_t GetDrawFrame() override { return mImpl.mDrawFrame; }
+    void SetDrawFrame(uint32_t value) override { mImpl.mDrawFrame = value; }
 
     // ---- cIOverlayNode ----
     // 3: once (until Shutdown), the eight materials by name.
@@ -163,7 +180,7 @@ public:
     void SetGenerator(cIOverlayGenerator *generator) override;
     // ORIGINAL-BUG: the geometry is attached (its slot 9) unconditionally, so a null geometry is dereferenced (0x3afdb0).
     void SetGeometry(cIOverlayGeometry *geometry) override;
-    void SetWord84(uint32_t value) override { mWord84 = value; }
+    void UnidentifiedSlot7(uint32_t value) override { mUnidentified84 = value; }
     // 8: the generator fills the entries; when it reports a change the geometry rebuilds from them.
     bool Update() override;
     // 9: materials 0..6 by name (the debug material, 7, is Init's only).
@@ -171,13 +188,12 @@ public:
     int32_t GetEntryCount() override { return static_cast<int32_t>(mEntries.size()); }
     // 11: an entry (the default one out of range); `built` gets whether this frame's materials are built.
     const OverlayEntry *GetEntry(int32_t index, uint8_t *built) override;
-    uint32_t GetWord84() override { return mWord84; }
+    uint32_t UnidentifiedSlot12() override { return mUnidentified84; }
     void *GetNode() override { return this; }
     uint32_t GetMode() override { return mMode; }
 
     bool mInitialised = false;                      // +0x80
-    uint8_t mPad81[3];                              // (not written)
-    uint32_t mWord84 = 0;                           // +0x84 (face slots 7 / 12)
+    uint32_t mUnidentified84 = 0;                   // +0x84 slots 7 / 12 (above)
     Held<cIOverlayGenerator> mGenerator;            // +0x88
     Held<cIOverlayGeometry> mGeometry;              // +0x8c
     nGZSceneGraph::ShapeMaterialHandle mHandles[kMaterialCount]; // +0x90 decal, additive, modulate, decal inverse depth, draw no
@@ -186,7 +202,6 @@ public:
     std::list<uint32_t, GZServiceAllocator<uint32_t>> mList; // +0xbc (only emptied here)
     OverlayEntry mDefault;                          // +0xc4 what GetEntry answers out of range
     bool mMaterialsBuilt = false;                   // +0x17c
-    uint8_t mPad17d[3];                             // (not written)
     std::vector<int32_t> mMaterials;                // +0x180 one material index per entry, -1 for none
     uint32_t mFrame = 0;                            // +0x18c the display list's frame the materials were built in
     nGZSceneGraph::cTSParticlesRenderable::SlotRuns mSlots; // +0x190 one item slot per entry, grown as needed

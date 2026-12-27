@@ -1,0 +1,26 @@
+{"iface": "cITSCatalogTerrainPaint", "slot": 4, "name": "Name", "ret": "char*", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogTerrainBrush", "slot": 6, "name": "Name", "ret": "char*", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogRoof", "slot": 4, "name": "Key", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogFireplace", "slot": 6, "name": "Key", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogFireplace", "slot": 7, "name": "DefinitionId", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSProductAwning", "slot": 13, "name": "Key", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogUserTool", "slot": 1, "name": "Key", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogExtra", "slot": 7, "name": "ParentId", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogHalfWall", "slot": 0, "name": "Init", "ret": "void", "params": [{"type": "void*", "name": "fenceWallPart"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogObject", "slot": 0, "name": "SetDefinition", "ret": "void", "params": [{"type": "void*", "name": "definition"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogObject", "slot": 1, "name": "GetDefinition", "ret": "void*", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinitionTable", "slot": 10, "name": "Count", "ret": "i32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinitionTable", "slot": 13, "name": "At", "ret": "void*", "params": [{"type": "i32", "name": "index"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinitionTable", "slot": 16, "name": "Find", "ret": "void*", "params": [{"type": "u32", "name": "id"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinition", "slot": 4, "name": "GetResource", "ret": "void*", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinition", "slot": 37, "name": "IsExcluded37", "ret": "u8", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinition", "slot": 38, "name": "IsExcluded38", "ret": "u8", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinition", "slot": 76, "name": "CatalogValue", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogDefinitionResource", "slot": 3, "name": "GetValue", "ret": "u32", "params": [{"type": "u32", "name": "which"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParser", "slot": 5, "name": "GetResource", "ret": "void", "params": [{"type": "i32", "name": "index"}, {"type": "u32", "name": "type"}, {"type": "void*", "name": "out", "cpp": "void **"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParser", "slot": 6, "name": "GetCount", "ret": "i32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParser", "slot": 9, "name": "GetDefault", "ret": "u8", "params": [{"type": "u32", "name": "type"}, {"type": "void*", "name": "out", "cpp": "void **"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParser", "slot": 10, "name": "GetMaterialValue", "ret": "u32", "params": [{"type": "u32", "name": "which"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParserSession", "slot": 0, "name": "Begin", "ret": "void", "params": [{"type": "u32", "name": "mode"}], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSCatalogParserSession", "slot": 1, "name": "End", "ret": "void", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}
+{"iface": "cITSPersistDBSegment", "slot": 6, "name": "GetKind", "ret": "u32", "params": [], "source": "lane 261211f (annotate)", "tentative": true, "lane": "261211f"}

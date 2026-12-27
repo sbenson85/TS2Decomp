@@ -1,0 +1,1 @@
+{"iface": "cIApplyFFLightStates", "class": "nGZSceneGraph::cApplyFFLightStates", "vtable": 0, "slot": 11, "name": "Apply", "ret": "void", "params": [{"type": "void*", "name": "ctx"}, {"type": "void*", "name": "item"}], "source": "factgen: cApplyFFLightStates::Apply 0xabee20 (verified), 1 of 3 implementers ours and agreeing", "tentative": true, "lane": "261121k"}

@@ -4,41 +4,30 @@
 #include <cstring>
 
 #include "game/game.h"
-#include "game/vtable.h"
+#include "gz/cDeviceDX.h"
 #include "gz/cDeviceStateDX.h"
-#include "ifaces/cIDevice.h"
-#include "ifaces/cIDeviceResourceManager.h"
+#include "gz/cDeviceResourceManagerDX.h"
 #include "rz/RZFastFixedAllocators.h"
 
 namespace nGZGraphic4 {
+
+using namespace stateblock;
 
 namespace {
 
 // The record, field by field (the layout is in cStateBlockDX.h).
 constexpr size_t kGroupsAt = 2, kOffsetAAt = 4, kOffsetBAt = 6;
 
-uint16_t Half(const uint8_t *p)
+// Releases a Direct3D object the record names (null is skipped).
+void ReleaseObject(const uint8_t *p)
 {
-    uint16_t v;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-uint32_t Word(const uint8_t *p)
-{
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-// Releases a Direct3D object the record names (a raw word; null is skipped).
-void ReleaseWord(const uint8_t *p)
-{
-    if (auto *object = reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(Word(p)))) object->Release();
+    if (auto *object = stateblock::ReadObject<IUnknown>(p)) object->Release();
 }
 
 } // namespace
 
-void *cStateBlockDX::operator new(size_t) { return reinterpret_cast<RZFixedAllocatorBase *>(&Pool())->Alloc(); }
-void cStateBlockDX::operator delete(void *block, size_t) { reinterpret_cast<RZFastFixed0x18 *>(&Pool())->Free(block); }
+void *cStateBlockDX::operator new(size_t) { return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); } // called directly
+void cStateBlockDX::operator delete(void *block, size_t) { Pool().rz::cRZFastFixedAllocator2<0x18>::Free(block); }
 
 cStateBlockDX::cStateBlockDX() : mRefCount(0), mOwner(nullptr) {}
 
@@ -66,8 +55,8 @@ uint32_t cStateBlockDX::Release()
 void cStateBlockDX::ReleaseResource() { Detach(); }
 
 // The owner's device (the cache's slot 4); both slots tail-call it.
-cIDeviceDX *cStateBlockDX::GetDevice() { return reinterpret_cast<cIDeviceDX *>(mOwner->GetDeviceConst()); }
-cIDeviceDX *cStateBlockDX::GetDeviceConst() { return reinterpret_cast<cIDeviceDX *>(mOwner->GetDeviceConst()); }
+cIDeviceDX *cStateBlockDX::GetDevice() { return mOwner->GetDeviceConst(); }
+cIDeviceDX *cStateBlockDX::GetDeviceConst() { return mOwner->GetDeviceConst(); }
 bool cStateBlockDX::IsCreated() { return mOwner != nullptr; }
 uint32_t cStateBlockDX::GetMemorySize() { return static_cast<uint32_t>(mRecord.size()) + sizeof(cStateBlockDX); }
 bool cStateBlockDX::SurvivesReset() { return false; }
@@ -95,9 +84,7 @@ void cStateBlockDX::Detach()
                 break;
             }
         }
-        auto *manager = As<ifaces::cIDeviceResourceManager>(
-            As<ifaces::cIDevice>(mOwner->GetDeviceConst())->GetResourceManager());
-        manager->Erase(this);
+        mOwner->GetDeviceConst()->GetResourceManager()->Erase(this);
         mOwner = nullptr;
     }
     if (!mRecord.empty()) {
@@ -112,22 +99,22 @@ void cStateBlockDX::ReleaseRecord()
     uint8_t *record = mRecord.data();
     const uint8_t groups = record[kGroupsAt];
     if (groups & 1) {
-        const uint8_t *p = record + Half(record + kOffsetAAt) + 0x54; // past the change record
-        for (uint8_t n = *p++; n != 0; --n, p += 5) ReleaseWord(p + 1); // textures
-        if (*p++ != 0) {                                               // vertex shader (and the software flag)
-            ReleaseWord(p + 1);
-            p += 5;
+        const uint8_t *p = record + ReadU16(record + kOffsetAAt) + 0x54; // past the change record
+        for (uint8_t n = *p++; n != 0; --n, p += 1 + kObjectBytes) ReleaseObject(p + 1); // textures (index, texture)
+        if (*p++ != 0) { // vertex shader (the software flag, then the shader)
+            ReleaseObject(p + 1);
+            p += 1 + kObjectBytes;
         }
-        if (*p++ != 0) ReleaseWord(p); // pixel shader
+        if (*p++ != 0) ReleaseObject(p); // pixel shader
     }
     if (groups & 2) {
-        const uint8_t *p = record + Half(record + kOffsetBAt) + 4; // past the change bits
-        if (*p++ != 0) {                                           // declaration
-            ReleaseWord(p);
-            p += 4;
+        const uint8_t *p = record + ReadU16(record + kOffsetBAt) + 4; // past the change bits
+        if (*p++ != 0) {                                              // declaration
+            ReleaseObject(p);
+            p += kObjectBytes;
         }
-        for (uint8_t n = *p++; n != 0; --n, p += 13) ReleaseWord(p + 1); // stream buffers
-        if (*p != 0) ReleaseWord(p + 1);                                  // indices
+        for (uint8_t n = *p++; n != 0; --n, p += 1 + kObjectBytes + 8) ReleaseObject(p + 1); // streams (index, buffer, stride, offset)
+        if (*p != 0) ReleaseObject(p + 1);                                                 // indices
     }
     std::memset(record, 0, kOffsetAAt);
     std::memset(record + kOffsetAAt, 0xff, 4);

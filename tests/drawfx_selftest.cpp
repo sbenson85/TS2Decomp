@@ -366,6 +366,72 @@ DIFF_TEST(DrawFx_StrictWords, 0)
 // LotInfo_AddConnection and Particles_Renderable_Pilot_*, 2026-11-08: a data word inside one side's block) compares as
 // data; every real difference (another offset, a pointer against other data, a record equal to the other side's data, a
 // different word next to a forgiven one, another order) still fails.
+// Narrow answers, critical slots and the count of default answers ("Honest answers", tests/drawfx_core.h).
+namespace {
+inline constexpr drawfx::Slot kHonestSlots[] = {
+    {2, Ret::Int, true, "QueryInterface", "ua"},
+    {0, Ret::Int, true, "AddRef", ""},
+    {0, Ret::Int, true, "Release", ""},
+    {1, Ret::Byte, true, "IsIt", "u"},     // 3
+    {1, Ret::Int, true, "HowMany", "u"},   // 4
+    {1, Ret::Int, false, "Unsure", "u"},   // 5
+};
+inline constexpr drawfx::Iface kHonest{"Honest", 6, kHonestSlots, false, drawfx::kTestTable};
+drawfx::Fake gHonest, gMgr;
+} // namespace
+
+DIFF_TEST(DrawFx_HonestAnswers, 0)
+{
+    const auto ask = [](drawfx::Fake &fake, unsigned slot) { return Slot<OneFn>(fake, slot, 7u); };
+
+    // A Byte slot answers in al, with the bytes above busy, whether defaulted, programmed or handled; an Int slot in all of eax.
+    drawfx::Side([] { gHonest.Reset<kHonest>(1); }, [&] {
+        Expect(ctx, ask(gHonest, 3) == fuzz::DirtyBool(false, 3), "a default narrow answer is clean");
+        gHonest.Returns(3, 1u);
+        Expect(ctx, ask(gHonest, 3) == fuzz::DirtyBool(true, 3), "a programmed narrow answer is clean");
+        gHonest.On(3, [](drawfx::Fake &, const uint32_t *) { return 0x12345600u; }); // al is 0: false, as a bool's reader sees it
+        Expect(ctx, ask(gHonest, 3) == fuzz::DirtyBool(false, 3), "a handler's narrow answer is not its al");
+        gHonest.Returns(4, 0x12345600u);
+        Expect(ctx, ask(gHonest, 4) == 0x12345600u, "a 32-bit answer was changed");
+        gHonest.Settle<5, 1, Ret::Byte>("u");
+        Expect(ctx, ask(gHonest, 5) == fuzz::DirtyBool(false, 5), "Settle to Byte answers clean");
+        gHonest.Settle<3, 1>("u"); // settles the arguments only: the table's narrow answer stays
+        Expect(ctx, ask(gHonest, 3) >> 8 == 0x3ab, "Settle made a narrow slot wide");
+    });
+
+    // Default answers are counted; programmed, handled and allowed ones are not.
+    const uint64_t before = drawfx::DefaultAnswers(kHonest, 4);
+    drawfx::Side([] { gHonest.Reset<kHonest>(1); }, [&] {
+        ask(gHonest, 4), ask(gHonest, 4);
+        Expect(ctx, drawfx::DefaultAnswers(kHonest, 4) == before + 2, "default answers are not counted");
+        gHonest.Returns(4, 0u), ask(gHonest, 4); // a programmed 0 is an answer
+        gHonest.Reset<kHonest>(1), gHonest.AllowDefault(4, "the self-test"), ask(gHonest, 4);
+        gHonest.Reset<kHonest>(1), gHonest.On(4, [](drawfx::Fake &, const uint32_t *) { return 0u; }), ask(gHonest, 4);
+        Expect(ctx, drawfx::DefaultAnswers(kHonest, 4) == before + 2, "an answer of the test's was counted as a default");
+        gHonest.Reset<kHonest>(1), ask(gHonest, 4); // Reset forgets what was allowed
+        Expect(ctx, drawfx::DefaultAnswers(kHonest, 4) == before + 3, "Reset kept an allowed default");
+    });
+
+    // A critical slot fails the test when nobody programmed it, even if the test drops its sides' errors, on every table
+    // that carries the interface's name.
+    for (const drawfx::Critical &critical : drawfx::kCriticalSlots)
+        Expect(ctx, drawfx::CriticalSlot(critical.iface, critical.slot) == &critical, "a critical slot is listed twice");
+    constexpr unsigned kIsRegistered = 22;
+    const auto errorsOf = [&](auto &&program) {
+        normwords::TakeErrors();
+        drawfx::Side([&] { gMgr.Reset<fx_slots::cIGZWinMgr>(2), program(); },
+                     [&] { Slot<OneFn>(gMgr, kIsRegistered, 0u), Slot<OneFn>(gMgr, kIsRegistered, 0u); });
+        return normwords::TakeErrors();
+    };
+    const std::vector<std::string> unasked = errorsOf([] {});
+    Expect(ctx, unasked.size() == 1 && unasked[0].find("cIGZWinMgr.IsWindowRegistered (slot 22)") != std::string::npos,
+           "an unprogrammed critical slot does not fail the test once:", unasked.empty() ? "" : unasked[0]);
+    Expect(ctx, errorsOf([] { gMgr.Returns(kIsRegistered, 0u); }).empty(), "a programmed critical slot fails the test");
+    Expect(ctx, errorsOf([] { gMgr.AllowDefault(kIsRegistered, "the self-test"); }).empty(), "an allowed one fails the test");
+    Expect(ctx, errorsOf([] { gMgr.On(kIsRegistered, [](drawfx::Fake &, const uint32_t *) { return 1u; }); }).empty(),
+           "a handled one fails the test");
+}
+
 DIFF_TEST(DrawFx_SymmetricGuess, 0)
 {
     normwords::TakeErrors();
@@ -454,7 +520,7 @@ DIFF_TEST(WinFx_SelfTest, 0)
                      Slot<uint32_t(__thiscall *)(void *, uint32_t, uint32_t)>(*root, 83, 0x40u, 0x100u);
                      Expect(ctx, (w[0].flags & 0x40) == 0, "SetFlag with a zero low byte set the flag", "");
                      Slot<uint32_t(__thiscall *)(void *, uint32_t, uint32_t)>(*root, 83, 0x40u, 0x101u);
-                     Expect(ctx, Slot<uint32_t(__thiscall *)(void *, uint32_t)>(*root, 82, 0x40u) == 1, "IsFlagSet", "");
+                     Expect(ctx, Slot<bool(__thiscall *)(void *, uint32_t)>(*root, 82, 0x40u) == true, "IsFlagSet", "");
                      Slot<void(__thiscall *)(void *, int32_t, int32_t, int32_t, int32_t)>(*root, 64, 10, 20, 110, 70);
                      int32_t area[4] = {};
                      Slot<void(__thiscall *)(void *, int32_t *)>(*root, 55, area);

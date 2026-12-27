@@ -7,7 +7,7 @@
 #include "gz/cIGZFrameWork.h"
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZWin.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/cIGZVariant.h"
 #include "rz/cRZIniFile.h" // cRZIniStringHelpers::SplitOff
 #include "rz/cRZVariant.h"
@@ -206,7 +206,7 @@ bool __cdecl HasAttribute(const cGZScriptAttributes *attributes, uint32_t id)
 bool __cdecl LoadLocalizedText(uint32_t group, uint32_t instance, cIGZString *out)
 {
     const cGZPersistResourceKey key{kTextResourceType, group, instance, 0};
-    auto *const framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+    cIGZFrameWork *const framework = RZFramework();
     cIGZUIScriptService *service = nullptr;
     if (framework)
         framework->GetSystemService(cGZUIScriptService::kServiceId, cIGZUIScriptService::kIID,

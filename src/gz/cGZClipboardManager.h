@@ -25,8 +25,8 @@ static_assert(sizeof(cGZClipboardMap) == 8, "the map is a head pointer and a siz
 
 // The manager's interface (game vtable 0xe9ed2c, the one the constructor stores first; RTTI cIGZClipboardManager, id
 // 0x7ec0010). Init and Shutdown are declared here as well as on cIGZSystemService: the class's one Init / Shutdown fills
-// both, and the +4 face's slots 8 / 9 are the compiler's thunks (0xc6db78, 0xc6e681). Slots 11..20 forward a clipboard
-// slot of unknown meaning (the number is the manager's slot; the clipboard's is in the comment) to the clipboard with the
+// both, and the +4 face's slots 8 / 9 are the compiler's thunks (0xc6db78, 0xc6e681). Slots 11..20 forward one clipboard
+// operation (the clipboard's slot is in the comment) to the clipboard with the
 // given id, to all of them (kAll: the result is false) or to the first that returns true (kAny).
 class cIGZClipboardManager : public cIGZUnknown {
 public:
@@ -42,16 +42,19 @@ public:
     virtual bool AddClipboard(cIGZClipboard *clipboard) = 0;         // slot 8 (ret 4)
     virtual bool RemoveClipboard(uint32_t id) = 0;                                  // slot 9 (ret 4; kAll: every one)
     virtual bool DetachClipboard(cIGZClipboard *clipboard) = 0;      // slot 10 (ret 4)
-    virtual bool Slot11(uint32_t a1, uint32_t id) = 0;                              // -> clip 10 (kAny)
-    virtual uint32_t Slot12(void *array, uint32_t *count, uint32_t id) = 0;         // -> clip 11 (kAll)
-    virtual uint32_t Slot13(uint32_t a1) = 0;                                       // -> clip 10, returns the id
-    virtual bool Slot14(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) = 0;    // -> clip 12 (kAny)
-    virtual bool Slot15(uint32_t a1, uint32_t a2, uint32_t id) = 0;                 // -> clip 14 (kAll)
-    virtual bool Slot16(uint32_t a1, uint32_t id) = 0;                              // -> clip 15 (kAll)
-    virtual bool Slot17(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) = 0;    // -> clip 16 (kAny)
-    virtual bool Slot18(uint32_t a1, uint32_t id) = 0;                              // -> clip 17 (kAny)
-    virtual bool Slot19(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t unused, uint32_t id) = 0; // -> clip 18, fourth argument 1 (kAll)
-    virtual bool Slot20(uint32_t a1, uint32_t a2, uint32_t id) = 0;                 // -> clip 19 (kAll)
+    virtual bool HasFormat(uint32_t format, uint32_t id) = 0;                              // -> clip 10 (kAny)
+    virtual uint32_t GetFormats(uint32_t *formats, uint32_t *count, uint32_t id) = 0;         // -> clip 11 (kAll)
+    virtual uint32_t FindClipboardWithFormat(uint32_t format) = 0;                                       // -> clip 10, returns the id
+    virtual bool QueryData(uint32_t format, uint32_t iid, void **out, uint32_t id) = 0;    // -> clip 12 (kAny)
+    virtual bool SetData(cIGZClipboardData *data, bool clear, uint32_t id) = 0;                 // -> clip 14 (kAll)
+    virtual bool RemoveData(uint32_t format, uint32_t id) = 0;                              // -> clip 15 (kAll)
+    // Forwards three words to cIGZClipboard slot 16, a stub answering false (0xc6da06); nothing calls it.
+    virtual bool UnidentifiedClipboardSlot16(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) = 0;    // -> clip 16 (kAny)
+    virtual bool GetText(cIGZString *out, uint32_t id) = 0;                              // -> clip 17 (kAny)
+    // Forwards three words and 1 to cIGZClipboard slot 18, a stub answering false (0xc6e61c); the fourth argument is
+    // not read. Nothing calls it.
+    virtual bool UnidentifiedClipboardSlot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t unused, uint32_t id) = 0; // -> clip 18, fourth argument 1 (kAll)
+    virtual bool SetText(const cIGZString *text, bool clear, uint32_t id) = 0;                 // -> clip 19 (kAll)
 };
 
 // The manager in the standalone shape (docs/standalone-shape.md): the compiler emits the three vtables and the adjustor
@@ -68,7 +71,7 @@ public:
     static constexpr uint32_t kInterfaceId = cIGZClipboardManager::kIid;
     static constexpr uint32_t kAll = 0xffffffff;  // id: every clipboard
     static constexpr uint32_t kAny = 0xfffffffe;  // id: the first clipboard that accepts
-    static constexpr uint32_t kNone = 0xfffffffd; // returned by Slot13 when none accepts
+    static constexpr uint32_t kNone = 0xfffffffd; // returned by FindClipboardWithFormat when none accepts
 
     cGZClipboardManager();            // 0xc6d222
     ~cGZClipboardManager() override;  // 0xc6d38e; deleting 0xc6d418 (+8 slot 3, thunk 0xc6d410)
@@ -90,16 +93,16 @@ public:
     bool AddClipboard(cIGZClipboard *clipboard) override;    // 0xc6d475
     bool RemoveClipboard(uint32_t id) override;                             // 0xc6e1df
     bool DetachClipboard(cIGZClipboard *clipboard) override; // 0xc6e271
-    bool Slot11(uint32_t a1, uint32_t id) override;                                         // 0xc6dbf0
-    uint32_t Slot12(void *array, uint32_t *count, uint32_t id) override;                    // 0xc6d646
-    uint32_t Slot13(uint32_t a1) override;                                                  // 0xc6da1e
-    bool Slot14(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) override;               // 0xc6d7b4
-    bool Slot15(uint32_t a1, uint32_t a2, uint32_t id) override;                            // 0xc6e329
-    bool Slot16(uint32_t a1, uint32_t id) override;                                         // 0xc6d5dc
-    bool Slot17(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) override;               // 0xc6d91e
-    bool Slot18(uint32_t a1, uint32_t id) override;                                         // 0xc6d8ac
-    bool Slot19(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t unused, uint32_t id) override; // 0xc6e51c
-    bool Slot20(uint32_t a1, uint32_t a2, uint32_t id) override;                            // 0xc6e4ac
+    bool HasFormat(uint32_t format, uint32_t id) override;                                         // 0xc6dbf0
+    uint32_t GetFormats(uint32_t *formats, uint32_t *count, uint32_t id) override;                    // 0xc6d646
+    uint32_t FindClipboardWithFormat(uint32_t format) override;                                                  // 0xc6da1e
+    bool QueryData(uint32_t format, uint32_t iid, void **out, uint32_t id) override;               // 0xc6d7b4
+    bool SetData(cIGZClipboardData *data, bool clear, uint32_t id) override;                            // 0xc6e329
+    bool RemoveData(uint32_t format, uint32_t id) override;                                         // 0xc6d5dc
+    bool UnidentifiedClipboardSlot16(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id) override;               // 0xc6d91e
+    bool GetText(cIGZString *out, uint32_t id) override;                                         // 0xc6d8ac
+    bool UnidentifiedClipboardSlot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t unused, uint32_t id) override; // 0xc6e51c
+    bool SetText(const cIGZString *text, bool clear, uint32_t id) override;                            // 0xc6e4ac
 
     bool mInitialised;                 // 0x20 (Init creates clipboard 0 once; Shutdown removes every clipboard)
     volatile uint32_t mLockedRefCount; // 0x24 the manager's own count, changed under the lock

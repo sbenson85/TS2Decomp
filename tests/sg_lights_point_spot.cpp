@@ -35,12 +35,19 @@
 // the resource-face thunks, the adjustor thunks): 0xa46be4, 0xa47e96, 0xa48092, 0xa4812d, 0xa481c7, 0xa48a5d,
 // 0xa48fb2, 0xa49202, 0xa49477, 0xa49a52, 0xa49a94, 0xa49acb, 0xa49f2b, 0xa4a1e2, 0xa4a28e, 0xa4a2c5, 0xa4ab9e,
 // 0xa4b172.
+//
+// Lane 261124l: the point light's game bodies, in effect through the factory and the halfspace point light's hooked
+// constructor 0x3c7de0 (lane 261108n), and run on the original side: those listed above, plus the resource-face thunks
+// 0xa48a4f, 0xa46bd6, 0xa49469, 0xa48f1b, 0xa4aad6, 0xa4b0ce, 0xa49a47, 0xa46c16, 0xa49a10, 0xa49f15, 0xa48045, 0xa4a2af,
+// 0xa4a1cc, 0xa4a278, 0xa4a4fb, 0xa4a14b, 0xa48117, 0xa481bc, 0xa48186, 0xa49ab5, 0xa47e8b, 0xa49a7e, 0xa4807c, 0xa491ec.
 #include "difftest.h"
 #include "game/game.h"
 #include "misc/SmallVirtuals.h" // nGZEvent::cNullEvent::kVTable
 #include "sgfx.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
+#include "gz/cIGZPropertySet.h" // GZServiceString
 #include "sg/cPointLight.h"
 #include "sg/cSpotLight.h"
 
@@ -49,7 +56,24 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <new>
 #include <random>
+
+// The lights' embedded bound shapes are the real compgeom classes on our side (docs/lane/test/shape-classes.md).
+template <class Shape> const void *OurShapeTable()
+{
+    alignas(8) static unsigned char buffer[sizeof(Shape)];
+    Shape *const shape = ::new (buffer) Shape;
+    const void *table;
+    std::memcpy(&table, shape, sizeof table);
+    shape->~Shape();
+    return table;
+}
+static const vtpair::Entry kLightShapePairs[] = {
+    {"nGZCompGeom::cTranslatedSphereShape", 0xda1970u, &OurShapeTable<nGZCompGeom::cTranslatedSphereShape>},
+    {"nGZCompGeom::cTranslatedConeShape", 0xda1b00u, &OurShapeTable<nGZCompGeom::cTranslatedConeShape>},
+};
+REGISTER_VT_PAIRS(kLightShapePairs);
 
 namespace {
 
@@ -104,7 +128,8 @@ cIGZPersistSerializableReferent *PersistFace(cIStandardLight *n) { return n->Get
 uint32_t CountOf(cIStandardLight *n) { return reinterpret_cast<const uint32_t *>(n)[1]; }
 
 // The configuration service's settings object, the one slot OnLightChanged uses: 9 reads a property into an any (value at
-// +4); the fake answers a programmed cutoff (value[0], while value[1]) or leaves the any alone (the default 0.5).
+// +4); the fake answers a programmed cutoff (value[0], while value[1]) for the key lightRadianceRangeCutoff only, and
+// otherwise leaves the any alone (the default 0.5).
 constexpr Slot kSettingsSlots[] = {
     {2, drawfx::Ret::Int, true, "QueryInterface", "ui"}, {0, drawfx::Ret::Int, true, "AddRef", ""},
     {0, drawfx::Ret::Int, true, "Release", ""},          {0, drawfx::Ret::Int, false, "", ""},
@@ -120,6 +145,7 @@ unsigned settingsAsked = 0;
 uint32_t SettingsGet(Fake &self, const uint32_t *a)
 {
     if (!self.value[1]) return 0;
+    if (*reinterpret_cast<const GZServiceString *>(uintptr_t(a[0])) != "lightRadianceRangeCutoff") return 0;
     *reinterpret_cast<uint32_t *>(uintptr_t(a[1]) + 4) = self.value[0];
     return 1;
 }
@@ -320,7 +346,7 @@ AffineTransform3 RandomTransform(std::mt19937 &rng)
     const bool identity = rng() % 3 == 0;
     for (unsigned i = 0; i < 9; ++i) t.mMatrix[i] = identity ? float(i % 4 == 0) : values[rng() % 7];
     for (float &o : t.mOffset) o = identity ? 0.0f : Coord(rng);
-    t.mUnknown0 = rng();
+    t.mFlags = rng();
     return t;
 }
 
@@ -430,7 +456,7 @@ void Operate(difftest::Context &ctx, const Makers &m, int k, std::mt19937 &rng)
     case 7: { // the parameters and the constant slots
         float params[9];
         for (float &p : params) p = -7.0f;
-        n->GetParams(params, rng());
+        n->GetParams(params, reinterpret_cast<const ShaderFrame *>(rng()));
         NoteFloats("params", params, 9);
         NoteFloats("getters", {n->GetFalloff(), n->GetRange(), n->GetConeAngle(), n->GetConeFalloffAngle(), n->GetIntensity()});
         drawfx::Note("light", {n->GetLightType(), drawfx::Norm(P(n->GetBoundShape())), drawfx::Norm(P(n->GetStandardLight())),
@@ -764,7 +790,7 @@ DIFF_TEST(SG_PointSpotLights_Events, kPointFactory)
             default: {
                 drawfx::Note("event count", n->GetEventCount());
                 const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 3 ? event : 0x5678u);
-                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
                 break;
             }
             }

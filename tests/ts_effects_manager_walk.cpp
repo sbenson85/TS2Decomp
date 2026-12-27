@@ -99,16 +99,16 @@ template <typename Base> struct Logged : Base {
         Note(evUpdate | id, ParentWord(parent));
         NoteTransform(local);
     }
-    bool HandleEvent(uint32_t kind, void *values, void *count) override
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override
     {
         Note(evEvent | id, kind);
-        const auto n = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(count));
+        const uint32_t n = count;
         Note(n);
         for (uint32_t i = 0; i < n && i < 6; ++i) Note(static_cast<const uint32_t *>(values)[i]);
         return false;
     }
     void SetFlagged(bool value) override { Note(evFlagged | id, value); }
-    void Slot10(uint32_t a) override { Note(evSlot10 | id, IdOf(reinterpret_cast<cITSComponentEffect *>(uintptr_t(a)))); }
+    void SetFollower(cITSComponentEffect *follower) override { Note(evSlot10 | id, IdOf(follower)); }
     uint32_t AddRef() override
     {
         Note(evAddRef | id);
@@ -123,17 +123,17 @@ template <typename Base> struct Logged : Base {
 
 struct ChildBase : cITSComponentEffect {
     void AddToScene(void *, void *) override {}
-    bool Query(void *, void *) override { return false; }
-    void Slot11(uint32_t) override {}
+    bool Query(uint32_t, cIGZUnknown *) override { return false; }
+    void SetDescription(cITSComponentDescription *) override {}
     void Attach(cIGZUnknown *) override {}
     void Detach() override {}
     void Start(uint32_t) override {}
     void Stop(uint32_t) override {}
     bool IsRunning() override { return false; }
     void Update(const EffectsTransform *, const EffectsTransform *) override {}
-    bool HandleEvent(uint32_t, void *, void *) override { return false; }
+    bool HandleEvent(uint32_t, const void *, uint32_t) override { return false; }
     void SetFlagged(bool) override {}
-    void Slot10(uint32_t) override {}
+    void SetFollower(cITSComponentEffect *) override {}
     uint32_t AddRef() override { return 0; }
     uint32_t Release() override { return 0; }
 };
@@ -152,8 +152,8 @@ struct Description : cITSComponentDescription {
     }
     void CopyTo(cITSComponentDescription *) override {}
     void *GetDescription() override { return nullptr; }
-    void Read(void *) override {}
-    void Write(void *) override {}
+    void Read(cIGZIStream *) override {}
+    void Write(cIGZOStream *) override {}
     uint32_t GetSize() override { return 0; }
     uint32_t AddRef() override { return ++refs; }
     uint32_t Release() override { return --refs; }
@@ -275,29 +275,28 @@ void FillComponent(EffectComponent &c, std::mt19937 &r, bool anchor)
     c.mName = (r() % 2 ? "fx" : "c") + std::to_string(r() % 2);
     static const int32_t kTypes[] = {1, 1, 2, 3, 3, 2, 0, -1};
     c.mType = kTypes[r() % 8];
-    c.mWord1c = r() & 0x37;
-    if (r() % 3 == 0) c.mWord1c |= 8;
+    c.mComponentFlags = r() & 0x37;
+    if (r() % 3 == 0 && !anchor) c.mComponentFlags |= 8;
     EffectsTransform t;
     FillTransform(t, r);
-    std::memcpy(static_cast<void *>(&c.mFlags20), &t, sizeof(t));
-    c.mByte58 = uint8_t(r() % 4);
-    c.mByte59 = uint8_t(r() % 7);
-    for (uint32_t i = 0; i < 6; ++i) c.mWords5c[i] = std::bit_cast<uint32_t>(Small(r));
-    c.mWords5c[7] = r() % 3 ? 0 : (r() % 2 ? 1u : 3u);
-    c.mWords5c[6] = c.mWords5c[7] ? (r() & c.mWords5c[7]) : 0;
-    c.mHalf7c = uint16_t(r() % 2 ? 0 : 1 + r() % 3);
+    static_cast<fx::EffectsTransform &>(c.mPlacement) = t;
+    c.mMinDetail = uint8_t(r() % 4);
+    c.mMaxDetail = uint8_t(r() % 7);
+    for (uint32_t i = 0; i < 6; ++i) c.mBlend[i] = Small(r);
+    c.mDebugMask = r() % 3 ? 0 : (r() % 2 ? 1u : 3u);
+    c.mDebugValue = c.mDebugMask ? (r() & c.mDebugMask) : 0;
+    c.mChoiceGroup = uint16_t(r() % 2 ? 0 : 1 + r() % 3);
     static const uint16_t kWeights[] = {0, 0x4000, 0x8000, 0xc000, 0xffff, 1};
-    c.mHalf7e = kWeights[r() % 6];
-    c.mWord80 = std::bit_cast<uint32_t>(Small(r));
+    c.mChoiceWeight = kWeights[r() % 6];
+    c.mWeight = Small(r);
     c.mIndex = int32_t(r() % 7) - 1; // -1, or past the tables' four
     if (anchor) {
         c.mType = 1;
         c.mIndex = 0;
-        c.mWord1c &= ~8u;
-        c.mByte58 = 0;
-        c.mByte59 = 200;
-        c.mWords5c[6] = c.mWords5c[7] = 0;
-        c.mHalf7c = 0;
+        c.mMinDetail = 0;
+        c.mMaxDetail = 200;
+        c.mDebugValue = c.mDebugMask = 0;
+        c.mChoiceGroup = 0;
     }
 }
 
@@ -311,7 +310,7 @@ Scenario Build(World &w, std::mt19937 &r)
     Mgr *m = w.m;
     Scenario s{r() % 3 == 0, r() % 4 == 0 ? (r() % 2 ? 0x800u : 0x80000u) : uint32_t(r() % 2)};
     m->mReloading = r() % 4 == 0;
-    m->mWordA64 = r() % 3 == 0;
+    m->mStopImmediately = r() % 3 == 0;
     m->mDetail = int32_t(r() % 6);
     m->mPreviousDetail = int32_t(r() % 6);
     m->mDetailIsMax = r() % 2;
@@ -340,10 +339,10 @@ Scenario Build(World &w, std::mt19937 &r)
     }
     effect.mEffectIndex = r() % 6 == 0 ? -1 : int32_t(r() % entries);
     effect.mName = r() % 3 == 0 ? "" : (r() % 5 == 0 ? "none" : "fx" + std::to_string(r() % entries));
-    effect.mUnknown2c = r();
-    effect.mUnknown30 = r();
+    effect.mFirstAlias = r();
+    effect.mSecondAlias = r();
     w.aliasIndex = r() % 4 == 0 ? -1 : int32_t(r() % entries);
-    effect.mFlag3a = uint8_t(r() % 2); // the constructor leaves it alone
+    effect.mPendingSceneAdd = uint8_t(r() % 2); // the constructor leaves it alone
     effect.mRunning = r() % 4 != 0;
     effect.mStopping = r() % 4 == 0;
     effect.mFlags = r() & 3;
@@ -364,7 +363,7 @@ Scenario Build(World &w, std::mt19937 &r)
             FillTransform(child.placement, r);
             child.effect = &fake;
             fake.refs = 1;
-            child.unknown3c = i == 0 ? 0 : uint32_t(r() % components.size());
+            child.componentIndex = i == 0 ? 0 : uint32_t(r() % components.size());
             child.weight = Small(r);
             child.flags = r() & 0x3f;
             for (uint32_t k = r() % 3; k > 0; --k) child.indexes.push_back(int32_t(r() % 9));
@@ -392,7 +391,7 @@ void Push(Log &b, World &w)
     b.push_back(0x0b000001);
     b.push_back(uint32_t(effect.mEffectIndex));
     b.push_back(uint32_t(reinterpret_cast<const uint8_t *>(effect.mDescription) ? reinterpret_cast<const uint8_t *>(effect.mDescription) - reinterpret_cast<const uint8_t *>(m->mEffects.data()) : 0xffffffffu));
-    b.push_back(effect.mFlag3a);
+    b.push_back(effect.mPendingSceneAdd);
     b.push_back(uint32_t(effect.mChildren.size()));
     b.push_back(uint32_t(effect.mChildren.capacity()));
     for (const cTSVisualChild &c : effect.mChildren) {
@@ -400,7 +399,7 @@ void Push(Log &b, World &w)
         b.push_back(words[0] & 0xffff00ffu);
         for (int i = 1; i < 14; ++i) b.push_back(words[i]);
         b.push_back(IdOf(c.effect));
-        b.push_back(c.unknown3c);
+        b.push_back(c.componentIndex);
         b.push_back(std::bit_cast<uint32_t>(c.weight));
         b.push_back(c.flags);
         b.push_back(uint32_t(c.indexes.size()));
@@ -412,7 +411,7 @@ void Push(Log &b, World &w)
         const FakeEffect &e = w.effects[i];
         b.push_back(e.refs);
         b.push_back(uint32_t(e.mEffectIndex));
-        b.push_back(e.mUnknown38);
+        b.push_back(e.mIsChild);
         b.push_back(uint32_t(e.mName.size()));
         b.push_back(e.mParameter48);
         b.push_back(e.mParameter4c);
@@ -486,7 +485,7 @@ void FillChild(Child &c, FakeChild *fake, std::mt19937 &r)
     FillTransform(c.placement, r);
     c.placement.pad[0] = uint8_t(r());
     c.effect = fake;
-    c.unknown3c = r();
+    c.componentIndex = r();
     c.weight = Small(r);
     c.flags = r();
     c.indexes.clear();
@@ -499,7 +498,7 @@ void PushChild(Log &b, const Child &c, const std::vector<FakeChild> &fakes, uint
     b.push_back(words[0] & firstMask); // a copy leaves the byte at +1 as it was
     for (int i = 1; i < 14; ++i) b.push_back(words[i]);
     b.push_back(c.effect ? uint32_t(static_cast<const FakeChild *>(c.effect) - fakes.data()) : 0xffffffffu);
-    b.push_back(c.unknown3c);
+    b.push_back(c.componentIndex);
     b.push_back(std::bit_cast<uint32_t>(c.weight));
     b.push_back(c.flags);
     b.push_back(uint32_t(c.indexes.size()));

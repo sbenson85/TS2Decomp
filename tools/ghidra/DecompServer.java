@@ -27,7 +27,7 @@
 //              pseudo-code before and after, and "roles" (named / caller / user of a changed type)
 //   /ledger    -> {"version", "files"}
 //   /snapshot {"zip": "path under local/"}  saves and zips the annotated project
-//   /reload {"facts", "ledger"}  rebuild the annotated project from facts (drops the cache)
+//   /reload {"facts", "ledger", "base_version"}  rebuild the annotated project from facts (drops the cache)
 //   /vars {"rva"}  the decompiler's local variables of a function: name, type, storage, first use (for locals by name)
 //   /cancel    cancels the running work request (not /reload or /snapshot); waits up to 30 s for it to stop
 //   /status (with the running request and the queue length), /shutdown (cancels the running request)
@@ -399,12 +399,14 @@ public class DecompServer extends GhidraScript {
         for (JsonElement e : arr(revert, "functions")) direct.add(e.getAsString());
         for (JsonElement e : arr(revert, "locals")) direct.add(e.getAsJsonObject().get("rva").getAsString());
         for (JsonElement e : arr(revert, "callsites")) direct.add(e.getAsString());
+        for (JsonElement e : arr(revert, "calltargets")) direct.add(e.getAsString());
+        for (JsonElement e : arr(revert, "callnotes")) direct.add(e.getAsString());
         for (JsonElement e : arr(revert, "equates")) direct.add(e.getAsJsonObject().get("rva").getAsString());
         if (delta.has("annotations")) { // call-site overrides and equates sit inside a function: that one changes
             for (JsonElement e : delta.getAsJsonArray("annotations")) {
                 JsonObject o = e.getAsJsonObject();
                 String k = o.get("kind").getAsString();
-                if ((k.equals("callsite") || k.equals("equate") || k.equals("local") || k.equals("flags")) && o.has("rva")) direct.add(o.get("rva").getAsString());
+                if ((k.equals("callsite") || k.equals("calltarget") || k.equals("callnote") || k.equals("equate") || k.equals("local") || k.equals("flags")) && o.has("rva")) direct.add(o.get("rva").getAsString());
             }
         }
         Set<Function> out = new LinkedHashSet<>();
@@ -590,6 +592,18 @@ public class DecompServer extends GhidraScript {
                 if (s.getParentNamespace().getName().equals("override")) s.delete(); // HighFunctionDBUtil.writeOverride's symbol
             }
         }
+        for (JsonElement e : arr(rv, "calltargets")) { // ApplyDb.applyCallTarget's reference
+            Address a = base.add(Long.decode(e.getAsString()));
+            ghidra.program.model.symbol.ReferenceManager rm = annotated.getReferenceManager();
+            for (ghidra.program.model.symbol.Reference r : rm.getReferencesFrom(a)) {
+                if (r.getReferenceType() == ghidra.program.model.symbol.RefType.CALL_OVERRIDE_UNCONDITIONAL) rm.delete(r);
+            }
+        }
+        for (JsonElement e : arr(rv, "callnotes")) { // ApplyDb.applyCallNote's pre-comment (one of another kind stays)
+            Address a = base.add(Long.decode(e.getAsString()));
+            String old = annotated.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a);
+            if (old != null && old.startsWith(ApplyDb.TRACED)) annotated.getListing().setComment(a, ghidra.program.model.listing.CommentType.PRE, null);
+        }
         for (JsonElement e : arr(rv, "equates")) {
             JsonObject q = e.getAsJsonObject();
             Address a = base.add(Long.decode(q.get("rva").getAsString()));
@@ -706,6 +720,386 @@ public class DecompServer extends GhidraScript {
         return o;
     }
 
+    // What callers pass: for each call site of a function (in up to `max` callers, the smallest first), the decompiler's
+    // type of each argument and of the value the result goes to. A caller that already knows a value's class (a typed
+    // getter's result, a typed member) says so here: a suggestion for the callee's parameters, never a fact by itself.
+    // Calls through a thunk of the function are not followed.
+    private JsonObject argTypes(String rva, int max) throws Exception {
+        Function f = functionAt(rva);
+        if (f == null) throw new IllegalArgumentException("no function at " + rva);
+        Address base = annotated.getImageBase();
+        Map<Function, Integer> callers = new LinkedHashMap<>();
+        for (Reference ref : annotated.getReferenceManager().getReferencesTo(f.getEntryPoint())) {
+            if (!ref.getReferenceType().isCall()) continue;
+            Function c = annotated.getFunctionManager().getFunctionContaining(ref.getFromAddress());
+            if (c != null) callers.merge(c, 1, Integer::sum);
+        }
+        List<Function> order = new ArrayList<>(callers.keySet());
+        order.sort(java.util.Comparator.comparingLong(c -> c.getBody().getNumAddresses()));
+        JsonArray sites = new JsonArray();
+        int asked = 0;
+        annDecomp.flushCache();
+        for (Function c : order) {
+            if (asked >= max) break;
+            asked++;
+            checkCancelled();
+            DecompileResults res = annDecomp.decompileFunction(c, 60, reqMon);
+            checkCancelled();
+            if (!res.decompileCompleted() || res.getHighFunction() == null) continue;
+            java.util.Iterator<ghidra.program.model.pcode.PcodeOpAST> ops = res.getHighFunction().getPcodeOps();
+            while (ops.hasNext()) {
+                ghidra.program.model.pcode.PcodeOpAST op = ops.next();
+                if (op.getOpcode() != ghidra.program.model.pcode.PcodeOp.CALL || !f.getEntryPoint().equals(op.getInput(0).getAddress())) continue;
+                JsonObject o = new JsonObject();
+                o.addProperty("caller", c.getName(true));
+                o.addProperty("caller_rva", String.format("0x%x", c.getEntryPoint().subtract(base)));
+                o.addProperty("at", String.format("0x%x", op.getSeqnum().getTarget().subtract(base)));
+                JsonArray args = new JsonArray();
+                for (int i = 1; i < op.getNumInputs(); i++) {
+                    ghidra.program.model.pcode.HighVariable h = op.getInput(i).getHigh();
+                    args.add(h == null || h.getDataType() == null ? "?" : h.getDataType().getDisplayName());
+                }
+                o.add("args", args);
+                ghidra.program.model.pcode.Varnode result = op.getOutput();
+                if (result != null && result.getHigh() != null && result.getHigh().getDataType() != null)
+                    o.addProperty("result", result.getHigh().getDataType().getDisplayName());
+                sites.add(o);
+            }
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("rva", String.format("0x%x", f.getEntryPoint().subtract(base)));
+        o.addProperty("function", f.getName(true));
+        o.addProperty("signature", f.getPrototypeString(true, true));
+        o.addProperty("callers", callers.size());
+        o.addProperty("asked", asked);
+        o.add("sites", sites);
+        return o;
+    }
+
+    // A structure pointer's type as tools/typeflow.py records it ("cFoo*"), or null for anything that says nothing
+    // about a class (scalars, undefined, void*, code, the vtable structures).
+    private static String classPointer(DataType dt) {
+        int stars = 0;
+        while (dt instanceof ghidra.program.model.data.TypeDef) dt = ((ghidra.program.model.data.TypeDef) dt).getBaseDataType();
+        while (dt instanceof ghidra.program.model.data.Pointer) {
+            dt = ((ghidra.program.model.data.Pointer) dt).getDataType();
+            stars++;
+            while (dt instanceof ghidra.program.model.data.TypeDef) dt = ((ghidra.program.model.data.TypeDef) dt).getBaseDataType();
+        }
+        if (stars != 1 || !(dt instanceof ghidra.program.model.data.Structure)) return null;
+        String name = dt.getName();
+        if (name.endsWith("_vtbl") || name.startsWith("astruct") || name.contains(" ")) return null;
+        ghidra.program.model.data.CategoryPath cp = dt.getCategoryPath();
+        if (cp != null && !cp.isRoot()) name = cp.getPath().substring(1).replace("/", "::") + "::" + name; // our build's namespaces
+        return name + "*";
+    }
+
+    // Every direct call the given functions make, with the decompiler's type of each argument where it is a class
+    // pointer (null otherwise): the votes tools/typeflow.py counts per callee parameter. The arguments are in the
+    // callee's parameter order as the program has it (`this` first for __thiscall).
+    private JsonObject callTypes(JsonArray rvas) throws Exception {
+        Address base = annotated.getImageBase();
+        JsonArray sites = new JsonArray();
+        int done = 0, failed = 0;
+        annDecomp.flushCache();
+        for (JsonElement re : rvas) {
+            Function c = functionAt(re.getAsString());
+            if (c == null) continue;
+            checkCancelled();
+            DecompileResults res = annDecomp.decompileFunction(c, 60, reqMon);
+            checkCancelled();
+            if (!res.decompileCompleted() || res.getHighFunction() == null) { failed++; continue; }
+            done++;
+            String from = String.format("0x%x", c.getEntryPoint().subtract(base));
+            java.util.Iterator<ghidra.program.model.pcode.PcodeOpAST> ops = res.getHighFunction().getPcodeOps();
+            while (ops.hasNext()) {
+                ghidra.program.model.pcode.PcodeOpAST op = ops.next();
+                if (op.getOpcode() != ghidra.program.model.pcode.PcodeOp.CALL) continue;
+                Address target = op.getInput(0).getAddress();
+                if (target == null || !target.isMemoryAddress()) continue;
+                Function callee = annotated.getFunctionManager().getFunctionAt(target);
+                if (callee == null) continue;
+                if (callee.isThunk()) callee = callee.getThunkedFunction(true);
+                JsonArray args = new JsonArray();
+                boolean any = false;
+                for (int i = 1; i < op.getNumInputs(); i++) {
+                    ghidra.program.model.pcode.HighVariable h = op.getInput(i).getHigh();
+                    String t = h == null || h.getDataType() == null ? null : classPointer(h.getDataType());
+                    if (t == null) args.add(com.google.gson.JsonNull.INSTANCE); else { args.add(t); any = true; }
+                }
+                if (!any) continue;
+                JsonObject o = new JsonObject();
+                o.addProperty("from", from);
+                o.addProperty("to", String.format("0x%x", callee.getEntryPoint().subtract(base)));
+                o.addProperty("this", "__thiscall".equals(callee.getCallingConventionName()));
+                o.add("args", args);
+                sites.add(o);
+            }
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("decompiled", done);
+        o.addProperty("failed", failed);
+        o.add("sites", sites);
+        return o;
+    }
+
+    // --- /receivers: where the object of each virtual call comes from (tools/slotcover.py --origins) ---
+
+    private static ghidra.program.model.pcode.Varnode strip(ghidra.program.model.pcode.Varnode v) {
+        for (int i = 0; i < 32 && v != null; i++) {
+            ghidra.program.model.pcode.PcodeOp d = v.getDef();
+            if (d == null) break;
+            int oc = d.getOpcode();
+            if (oc == ghidra.program.model.pcode.PcodeOp.CAST || oc == ghidra.program.model.pcode.PcodeOp.COPY) v = d.getInput(0);
+            else break;
+        }
+        return v;
+    }
+
+    // v as base + constant: {base, offset}. Follows constant additions and structure-field steps.
+    private static Object[] splitAdd(ghidra.program.model.pcode.Varnode v) {
+        long off = 0;
+        for (int i = 0; i < 32; i++) {
+            v = strip(v);
+            ghidra.program.model.pcode.PcodeOp d = v == null ? null : v.getDef();
+            if (d == null) break;
+            int oc = d.getOpcode();
+            if ((oc == ghidra.program.model.pcode.PcodeOp.INT_ADD || oc == ghidra.program.model.pcode.PcodeOp.PTRSUB)
+                    && d.getInput(1).isConstant()) {
+                off += d.getInput(1).getOffset();
+                v = d.getInput(0);
+            } else if (oc == ghidra.program.model.pcode.PcodeOp.PTRADD && d.getInput(1).isConstant() && d.getInput(2).isConstant()) {
+                off += d.getInput(1).getOffset() * d.getInput(2).getOffset();
+                v = d.getInput(0);
+            } else break;
+        }
+        return new Object[] {v, off};
+    }
+
+    private static boolean stackAddress(ghidra.program.model.pcode.Varnode v) {
+        Object[] s = splitAdd(v);
+        ghidra.program.model.pcode.Varnode b = (ghidra.program.model.pcode.Varnode) s[0];
+        return b != null && b != strip(v) && b.isRegister() && b.getDef() == null && b.getOffset() == 0x10; // ESP
+    }
+
+    private String typeOf(ghidra.program.model.pcode.Varnode v) {
+        ghidra.program.model.pcode.HighVariable h = v == null ? null : v.getHigh();
+        return h == null || h.getDataType() == null ? null : classPointer(h.getDataType());
+    }
+
+    // The source of a pointer value, as a short kind; details (callee, offset, base type, constants) go into o.
+    private String origin(ghidra.program.model.pcode.Varnode v, ghidra.program.model.pcode.HighFunction hf, int depth,
+                          java.util.Set<ghidra.program.model.pcode.PcodeOp> seen, JsonObject o) {
+        Address base = annotated.getImageBase();
+        v = strip(v);
+        if (v == null || depth > 16) return "untraced";
+        if (v.isConstant()) return "constant";
+        ghidra.program.model.pcode.PcodeOp d = v.getDef();
+        if (d == null) {
+            if (v.isAddress()) { o.addProperty("global", String.format("0x%x", v.getAddress().subtract(base))); return "a global"; }
+            ghidra.program.model.pcode.HighVariable h = v.getHigh();
+            if (h instanceof ghidra.program.model.pcode.HighParam) {
+                if ("this".equals(h.getName())) return "this";
+                o.addProperty("param", ((ghidra.program.model.pcode.HighParam) h).getSlot());
+                return "a parameter";
+            }
+            return "a register the decompiler lost";
+        }
+        if (!seen.add(d)) return "constant"; // a loop back to a value already followed adds no source
+        int oc = d.getOpcode();
+        switch (oc) {
+            case ghidra.program.model.pcode.PcodeOp.LOAD: {
+                ghidra.program.model.pcode.Varnode ptr = d.getInput(1);
+                if (stackAddress(ptr)) return "a stack slot";
+                Object[] s = splitAdd(ptr);
+                ghidra.program.model.pcode.Varnode b = (ghidra.program.model.pcode.Varnode) s[0];
+                JsonObject inner = new JsonObject();
+                String bk = origin(b, hf, depth + 1, seen, inner);
+                o.addProperty("off", (Long) s[1]);
+                String bt = typeOf(b);
+                if (bt != null) o.addProperty("of", bt);
+                if (bk.equals("this")) return "a field of this";
+                if (bk.equals("a parameter")) return "a field of a parameter";
+                if (bk.equals("a global") || bk.equals("constant")) {
+                    if (b.isConstant()) o.addProperty("global", String.format("0x%x", b.getOffset() + (Long) s[1] - base.getOffset()));
+                    return "a global";
+                }
+                o.addProperty("via", bk);
+                return "a field of another object";
+            }
+            case ghidra.program.model.pcode.PcodeOp.CALL: {
+                Address t = d.getInput(0).getAddress();
+                Function callee = t == null ? null : annotated.getFunctionManager().getFunctionAt(t);
+                if (callee != null && callee.isThunk()) callee = callee.getThunkedFunction(true);
+                if (callee != null) o.addProperty("callee", String.format("0x%x", callee.getEntryPoint().subtract(base)));
+                return "the result of a direct call";
+            }
+            case ghidra.program.model.pcode.PcodeOp.CALLIND:
+                return "the result of a virtual call";
+            case ghidra.program.model.pcode.PcodeOp.MULTIEQUAL: {
+                java.util.Set<String> kinds = new java.util.TreeSet<>();
+                JsonObject keep = null;
+                for (int i = 0; i < d.getNumInputs(); i++) {
+                    JsonObject inner = new JsonObject();
+                    String k = origin(d.getInput(i), hf, depth + 1, seen, inner);
+                    if (k.equals("constant")) continue;
+                    if (kinds.add(k)) keep = inner;
+                }
+                if (kinds.isEmpty()) return "constant";
+                if (kinds.size() == 1) { for (String key : keep.keySet()) o.add(key, keep.get(key)); return kinds.iterator().next(); }
+                o.addProperty("sources", String.join(" | ", kinds));
+                return "several sources";
+            }
+            case ghidra.program.model.pcode.PcodeOp.INDIRECT: {
+                // A variable in memory, as it is after a call. Written by that call if the call was given a stack address.
+                java.util.Iterator<ghidra.program.model.pcode.PcodeOpAST> at = hf.getPcodeOps(d.getSeqnum().getTarget());
+                while (at.hasNext()) {
+                    ghidra.program.model.pcode.PcodeOpAST c = at.next();
+                    int co = c.getOpcode();
+                    if (co != ghidra.program.model.pcode.PcodeOp.CALL && co != ghidra.program.model.pcode.PcodeOp.CALLIND) continue;
+                    boolean passed = false;
+                    JsonArray consts = new JsonArray();
+                    for (int i = 1; i < c.getNumInputs(); i++) {
+                        if (stackAddress(c.getInput(i))) passed = true;
+                        ghidra.program.model.pcode.Varnode a = strip(c.getInput(i));
+                        if (a != null && a.isConstant() && a.getOffset() > 0xFFFFFL) consts.add(String.format("0x%x", a.getOffset()));
+                    }
+                    if (!passed) continue;
+                    o.add("consts", consts);
+                    if (co == ghidra.program.model.pcode.PcodeOp.CALL) {
+                        Address t = c.getInput(0).getAddress();
+                        Function callee = t == null ? null : annotated.getFunctionManager().getFunctionAt(t);
+                        if (callee != null && callee.isThunk()) callee = callee.getThunkedFunction(true);
+                        if (callee != null) o.addProperty("callee", String.format("0x%x", callee.getEntryPoint().subtract(base)));
+                        return "an out-pointer filled by a direct call";
+                    }
+                    return "an out-pointer filled by a virtual call";
+                }
+                return origin(d.getInput(0), hf, depth + 1, seen, o);
+            }
+            case ghidra.program.model.pcode.PcodeOp.INT_ADD:
+            case ghidra.program.model.pcode.PcodeOp.PTRSUB:
+            case ghidra.program.model.pcode.PcodeOp.PTRADD: {
+                if (stackAddress(v)) return "an object on the stack";
+                Object[] s = splitAdd(v);
+                ghidra.program.model.pcode.Varnode b = (ghidra.program.model.pcode.Varnode) s[0];
+                if (b == v) return "pointer arithmetic";
+                JsonObject inner = new JsonObject();
+                String bk = origin(b, hf, depth + 1, seen, inner);
+                o.addProperty("off", (Long) s[1]);
+                String bt = typeOf(b);
+                if (bt != null) o.addProperty("of", bt);
+                if (bk.equals("constant") || bk.equals("a global")) return "a global object";
+                o.addProperty("via", bk);
+                return bk.equals("this") ? "an object embedded in this" : "an object embedded in another";
+            }
+            default:
+                return "other (" + d.getMnemonic() + ")";
+        }
+    }
+
+    // What each of the given functions says of itself: the class pointer every return path returns (null returns
+    // aside), and the vtables it stores at `this` + 0 (a constructor or destructor: tools/typeflow.py picks the class).
+    private JsonObject retTypes(JsonArray rvas) throws Exception {
+        Address base = annotated.getImageBase();
+        JsonArray rows = new JsonArray();
+        int done = 0, failed = 0;
+        annDecomp.flushCache();
+        for (JsonElement re : rvas) {
+            Function c = functionAt(re.getAsString());
+            if (c == null) continue;
+            checkCancelled();
+            DecompileResults res = annDecomp.decompileFunction(c, 60, reqMon);
+            checkCancelled();
+            if (!res.decompileCompleted() || res.getHighFunction() == null) { failed++; continue; }
+            done++;
+            java.util.Set<String> rets = new java.util.TreeSet<>();
+            boolean unknown = false;
+            JsonArray vts = new JsonArray();
+            java.util.Iterator<ghidra.program.model.pcode.PcodeOpAST> ops = res.getHighFunction().getPcodeOps();
+            while (ops.hasNext()) {
+                ghidra.program.model.pcode.PcodeOpAST op = ops.next();
+                int oc = op.getOpcode();
+                if (oc == ghidra.program.model.pcode.PcodeOp.RETURN && op.getNumInputs() > 1) {
+                    ghidra.program.model.pcode.Varnode v = strip(op.getInput(1));
+                    if (v != null && v.isConstant()) continue;
+                    String t = typeOf(op.getInput(1));
+                    if (t == null) t = typeOf(v);
+                    if (t == null) unknown = true; else rets.add(t);
+                } else if (oc == ghidra.program.model.pcode.PcodeOp.STORE) {
+                    Object[] p = splitAdd(op.getInput(1));
+                    ghidra.program.model.pcode.Varnode b = (ghidra.program.model.pcode.Varnode) p[0];
+                    if (b == null || (Long) p[1] != 0 || b.getDef() != null) continue;
+                    ghidra.program.model.pcode.HighVariable h = b.getHigh();
+                    if (!(h instanceof ghidra.program.model.pcode.HighParam) || !"this".equals(h.getName())) continue;
+                    Object[] q = splitAdd(op.getInput(2));
+                    ghidra.program.model.pcode.Varnode a = (ghidra.program.model.pcode.Varnode) q[0];
+                    if (a == null || !(a.isConstant() || a.isAddress())) continue;
+                    long rva = a.getOffset() + (Long) q[1] - base.getOffset();
+                    if (rva > 0 && rva < 0x4000000L) vts.add(String.format("0x%x", rva));
+                }
+            }
+            if ((unknown || rets.size() != 1) && vts.size() == 0) continue;
+            JsonObject o = new JsonObject();
+            o.addProperty("rva", String.format("0x%x", c.getEntryPoint().subtract(base)));
+            if (!unknown && rets.size() == 1) o.addProperty("ret", rets.iterator().next());
+            if (vts.size() > 0) o.add("vts", vts);
+            rows.add(o);
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("decompiled", done);
+        o.addProperty("failed", failed);
+        o.add("rows", rows);
+        return o;
+    }
+
+    // Every virtual call of the given functions: the slot offset, the receiver's class where the program knows one,
+    // and where the receiver's value comes from.
+    private JsonObject receivers(JsonArray rvas) throws Exception {
+        Address base = annotated.getImageBase();
+        JsonArray sites = new JsonArray();
+        int done = 0, failed = 0, other = 0;
+        annDecomp.flushCache();
+        for (JsonElement re : rvas) {
+            Function c = functionAt(re.getAsString());
+            if (c == null) continue;
+            checkCancelled();
+            DecompileResults res = annDecomp.decompileFunction(c, 60, reqMon);
+            checkCancelled();
+            if (!res.decompileCompleted() || res.getHighFunction() == null) { failed++; continue; }
+            done++;
+            ghidra.program.model.pcode.HighFunction hf = res.getHighFunction();
+            String from = String.format("0x%x", c.getEntryPoint().subtract(base));
+            java.util.Iterator<ghidra.program.model.pcode.PcodeOpAST> ops = hf.getPcodeOps();
+            while (ops.hasNext()) {
+                ghidra.program.model.pcode.PcodeOpAST op = ops.next();
+                if (op.getOpcode() != ghidra.program.model.pcode.PcodeOp.CALLIND) continue;
+                ghidra.program.model.pcode.Varnode t = strip(op.getInput(0));
+                ghidra.program.model.pcode.PcodeOp ld = t == null ? null : t.getDef();
+                if (ld == null || ld.getOpcode() != ghidra.program.model.pcode.PcodeOp.LOAD) { other++; continue; }
+                Object[] slot = splitAdd(ld.getInput(1));
+                ghidra.program.model.pcode.Varnode vt = (ghidra.program.model.pcode.Varnode) slot[0];
+                ghidra.program.model.pcode.PcodeOp ld2 = vt == null ? null : vt.getDef();
+                if (ld2 == null || ld2.getOpcode() != ghidra.program.model.pcode.PcodeOp.LOAD) { other++; continue; }
+                ghidra.program.model.pcode.Varnode recv = ld2.getInput(1);
+                JsonObject o = new JsonObject();
+                o.addProperty("from", from);
+                o.addProperty("slot", (Long) slot[1]);
+                String ty = typeOf(strip(recv));
+                if (ty == null) { Object[] r = splitAdd(recv); if ((Long) r[1] == 0) ty = typeOf((ghidra.program.model.pcode.Varnode) r[0]); }
+                if (ty != null) o.addProperty("type", ty);
+                o.addProperty("origin", origin(recv, hf, 0, new java.util.HashSet<>(), o));
+                sites.add(o);
+            }
+        }
+        JsonObject o = new JsonObject();
+        o.addProperty("decompiled", done);
+        o.addProperty("failed", failed);
+        o.addProperty("not_slot_calls", other);
+        o.add("sites", sites);
+        return o;
+    }
+
     private JsonObject snapshot(File zip) throws Exception {
         underLocal(zip.getParentFile());
         annotated.getDomainFile().save(monitor);
@@ -772,6 +1166,12 @@ public class DecompServer extends GhidraScript {
             case "/snapshot":
                 return snapshot(new File(q.get("zip").getAsString()));
             case "/reload": {
+                // base_version: the ledger version the client's start ledger was derived from (its mirror). An annotate
+                // that committed after the client read the mirror would be lost by the rebuild: refuse, the client retries.
+                if (q.has("base_version") && q.get("base_version").getAsLong() != ledgerVersion) {
+                    throw new IllegalStateException("the ledger changed since you read it (version " + ledgerVersion + ", you had "
+                                                    + q.get("base_version").getAsLong() + "); run the command again");
+                }
                 if (q.has("facts")) factsPath = q.get("facts").getAsString();
                 build(factsPath, q.get("ledger").getAsString());
                 JsonObject o = new JsonObject();
@@ -781,6 +1181,14 @@ public class DecompServer extends GhidraScript {
             }
             case "/vars":
                 return vars(q.get("rva").getAsString());
+            case "/rettypes":
+                return retTypes(q.getAsJsonArray("rvas"));
+            case "/receivers":
+                return receivers(q.getAsJsonArray("rvas"));
+            case "/calltypes":
+                return callTypes(q.getAsJsonArray("rvas"));
+            case "/argtypes":
+                return argTypes(q.get("rva").getAsString(), q.has("max") ? q.get("max").getAsInt() : 12);
             default:
                 throw new IllegalArgumentException("unknown request " + path);
         }

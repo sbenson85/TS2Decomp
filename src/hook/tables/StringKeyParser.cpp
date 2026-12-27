@@ -11,6 +11,7 @@ const HookSpec kHooks[] = {
     {"StringKeyParser_ParseNumber", 0x1b10f3, 32, 0x1ebb343b, reinterpret_cast<void *>(&StringKeyParser::ParseNumber)},
     {"StringKeyParser_EnsureServiceObject", 0xae7300, 32, 0x835d04bc, reinterpret_cast<void *>(&StringKeyParser::EnsureServiceObject)},
     {"cRZString_LowerCase_Helper", 0x1ad167, 19, 0xbd7614ec, MemberAddress(&cRZStringHelpers::LowerCase)},
+    {"cRZString_UpperCase_Helper", 0x1ad17a, 19, 0x7840b41b, MemberAddress(&cRZStringHelpers::UpperCase)},
     {"cRZString_EndsWithObject_Helper", 0x1acd5b, 32, 0xab1426e6, MemberAddress(&cRZStringHelpers::EndsWithObject)},
     {"cRZString_EndsWith_Helper", 0x1acd83, 32, 0x0e9c5251, MemberAddress(&cRZStringHelpers::EndsWith)},
     {"StringKeyParser_ParseKey", 0xae6e60, 32, 0xa3cb43b1, reinterpret_cast<void *>(&StringKeyParser::ParseKey)},

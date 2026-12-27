@@ -1,11 +1,12 @@
 #include "ts/cTSParticleEffectDescriptor.h"
 
-#include "game/vtable.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZSerializable.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cIGZVariant.h"
+#include "rz/cRZVariant.h"
 
+#include <bit>
 #include <new>
 
 // 0x4db0c0's body
@@ -42,8 +43,7 @@ uint32_t cTSParticleEffectDescriptor::Release()
 
 bool cTSParticleEffectDescriptor::Write(ifaces::cIGZOStream *stream)
 {
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(kWriteVersion);
+    auto *metadata = new cRZVariant(uint32_t(kWriteVersion));
     stream->SetMetadata(metadata);
     stream->SetUint32(mId);
     stream->SetUint32(mInstance);
@@ -56,10 +56,10 @@ bool cTSParticleEffectDescriptor::Write(ifaces::cIGZOStream *stream)
 // the original is the stream argument itself, so a read that fails leaves the flag set.
 bool cTSParticleEffectDescriptor::Read(ifaces::cIGZIStream *stream)
 {
-    RawSlot<78, const uint32_t *>(RawSlot<20, void *>(stream));
+    static_cast<cIGZVariant *>(stream->GetMetadata())->AsUint32Ref(); // the call is made, its result unused
     stream->GetUint32(&mId);
     stream->GetUint32(&mInstance);
-    uint32_t flag = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stream)); // ORIGINAL-BUG: unread flag reads as true
+    uint32_t flag = std::bit_cast<uint32_t>(stream); // ORIGINAL-BUG: unread flag reads as true
     stream->GetUint32(&flag);
     mFlag = flag != 0;
     stream->GetGZStr(&mName);

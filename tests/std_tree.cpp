@@ -97,22 +97,22 @@ std::vector<uint32_t> RandomKeys(std::mt19937 &rng, int count, uint32_t range)
 
 // Where a new key goes in a binary search tree: the last node visited, and whether the key goes to
 // its left. An empty tree puts the node under the head.
-void InsertionPoint(StdTreeNode *head, uint32_t key, StdTreeNode **where, uint32_t *addLeft)
+void InsertionPoint(StdTreeNode *head, uint32_t key, StdTreeNode **where, StdTreeChild *addLeft)
 {
     if (head->parent->isNil) {
         *where = head;
-        *addLeft = 0;
+        *addLeft = kStdTreeRight;
         return;
     }
     StdTreeNode *cur = head->parent;
     for (;;) {
         *where = cur;
         if (key < cur->key) {
-            *addLeft = 1;
+            *addLeft = kStdTreeLeft;
             if (cur->left->isNil) return;
             cur = cur->left;
         } else {
-            *addLeft = 0;
+            *addLeft = kStdTreeRight;
             if (cur->right->isNil) return;
             cur = cur->right;
         }
@@ -233,10 +233,10 @@ DIFF_TEST(StdTree_FindLowerBound, 0x1463b0)
             uint32_t key = (q == 0 && count > 0) ? keys[rng() % count] : static_cast<uint32_t>(rng() % 130);
             StdTreeBound outOrig, outNew;
             outOrig.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outOrig.wentLeft = rng();
+            outOrig.wentLeft = static_cast<StdTreeChild>(rng());
             outOrig.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             outNew.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outNew.wentLeft = rng();
+            outNew.wentLeft = static_cast<StdTreeChild>(rng());
             outNew.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             StdTreeBound *ro = orig(&mapOrig, &outOrig, &key);
             StdTreeBound *rn = mapNew.FindLowerBound(&outNew, &key);
@@ -273,14 +273,14 @@ DIFF_TEST(StdTree_InsertAt, 0x148bb0)
             StdTreeNode *node = NodeAt(mem, kTreeStride, i + 1);
             InitNode(node, head, keys[i]);
             StdTreeNode *where;
-            uint32_t addLeft;
+            StdTreeChild addLeft;
             InsertionPoint(head, keys[i], &where, &addLeft);
             orig(&map, where, addLeft, node);
         }
         StdTreeNode *node = NodeAt(mem, kTreeStride, count + 1);
         InitNode(node, head, keys[count]);
         StdTreeNode *where;
-        uint32_t addLeft;
+        StdTreeChild addLeft;
         InsertionPoint(head, keys[count], &where, &addLeft);
 
         std::vector<uint8_t> snapshot = mem;
@@ -482,10 +482,10 @@ DIFF_TEST(StdTree_FindLowerBoundSigned, 0x1d5d80)
             int32_t key = (q == 0 && count > 0) ? keys[rng() % count] : static_cast<int32_t>(rng() % 130) - 65;
             StdTreeBound outOrig, outNew;
             outOrig.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outOrig.wentLeft = rng();
+            outOrig.wentLeft = static_cast<StdTreeChild>(rng());
             outOrig.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             outNew.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outNew.wentLeft = rng();
+            outNew.wentLeft = static_cast<StdTreeChild>(rng());
             outNew.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             StdTreeBound *ro = orig(&mapOrig, &outOrig, &key);
             StdTreeBound *rn = mapNew.FindLowerBoundSigned(&outNew, &key);
@@ -534,10 +534,10 @@ DIFF_TEST(StdTree_FindLowerBoundKey4, 0x1d5d10)
             if (q == 1 && count > 0) key[2] = keys[rng() % count][2] + 1; // a near miss on the last word
             StdTreeBound outOrig, outNew;
             outOrig.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outOrig.wentLeft = rng();
+            outOrig.wentLeft = static_cast<StdTreeChild>(rng());
             outOrig.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             outNew.node = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
-            outNew.wentLeft = rng();
+            outNew.wentLeft = static_cast<StdTreeChild>(rng());
             outNew.bound = reinterpret_cast<StdTreeNode *>(static_cast<uintptr_t>(rng()));
             StdTreeBound *ro = orig(&mapOrig, &outOrig, key.data());
             StdTreeBound *rn = mapNew.FindLowerBoundKey4(&outNew, key.data());

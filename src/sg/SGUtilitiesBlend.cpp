@@ -3,9 +3,19 @@
 #include "sg/SGUtilities.h"
 
 #include "compgeom/ConvexMath.h" // the SSE operations in operand order, the x87 helpers
-#include "game/vtable.h"
+#include "game/vtable.h" // As
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZUnknown.h"
+#include "sg/cBlendFunction2.h"
+#include "sg/cAnimResourceConst.h" // cIAnimResource
+#include "sg/cBoneDataExtension.h"  // cIBoneDataExtension
+#include "sg/cFindBonesTraversal.h"
+#include "sg/cIChoreoQueue.h"
+#include "sg/cIChoreoRequest.h"
+#include "sg/cIChoreoRequestLoco.h"
+#include "sg/cIChoreoRequestLookAt.h"
 #include "misc/X87.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 
 #include <bit>
 #include <cmath>
@@ -40,57 +50,23 @@ constexpr float kShrink = std::bit_cast<float>(0x3f7ff972u);  // 0.9999
 constexpr float kPhaseShrink = std::bit_cast<float>(0x3f7ae148u); // 0.98
 constexpr float kMilli = std::bit_cast<float>(0x3a83126fu);   // 0.001
 constexpr float kHoldPad = std::bit_cast<float>(0x3c23d70au); // 0.01
-constexpr int kFrameworkCreate = 3;
 
-// The blend's own slots (class 0x8b969d64; arguments from the pushes).
-constexpr int kBlendSetup = 2;                     // (13 words), see MakeAnimationBlend
-constexpr int kBlendTime = 10;                     // (): an x87 float
-constexpr int kBlendElapsed = 11;                  // (): an x87 float
-constexpr int kBlendLength = 14;                   // (): an x87 float
-constexpr int kBlendFadeIn = 15, kBlendFadeOut = 16; // (): x87 floats
-constexpr int kBlendParam20 = 20, kBlendParam21 = 21, kBlendParam22 = 22; // (): x87 floats, set-up words 3-5
-constexpr int kBlendSpan = 24;                     // (from, to): an x87 float
-constexpr int kBlendCurve = 26;                    // (0): an object whose slot 7 is an x87 float, or null
-constexpr int kCurveLead = 7;
-// The controller's slots (class not settled).
-constexpr int kCtrlAnnounce = 7;     // (a1, state, 1)
-constexpr int kCtrlSetState = 13;    // (state)
-constexpr int kCtrlSetFade = 15;     // (float)
-constexpr int kCtrlSetBlend = 16;    // (blend face or null)
-constexpr int kCtrlSetFlag18 = 18;   // (1)
-constexpr int kCtrlSetRate = 19;     // (rate)
-constexpr int kCtrlState = 30;       // (): the state word
-constexpr int kCtrlPending = 32;     // (): a byte
-constexpr int kCtrlLinked = 34;      // (): an object whose slot 36 is an x87 float, or null
-constexpr int kCtrlStartTick = 35;   // (): a tick
-constexpr int kCtrlTicksFrom = 38;   // (1): a tick count
-constexpr int kCtrlNowTick = 39;     // (): a tick, kNoTick when unknown
-constexpr int kCtrlFadeTime = 44;    // (): an x87 float
-constexpr int kCtrlBlend = 45;       // (): the controller's blend, or null
-constexpr int kCtrlBlendIndex = 47;  // (): -1 when it has none
-constexpr int kCtrlLinkedFirst = 48; // (): a byte
-constexpr int kCtrlRateScale = 49;   // (): an x87 float
-constexpr int kCtrlCanFade = 56;     // (): a byte
-constexpr int kCtrlBusy = 60;        // (): a byte
-constexpr int kLinkedLevel = 36;
-constexpr int kQueuedBlend = 25;     // the queued-blend face's (): a blend, or null
-constexpr int kQueuedClear = 7;      // (0)
+using nGZSceneDBAnim::cIBlendFunction2;
+using nGZSceneDBAnim::cIBlendInterval;
+using nGZSceneDBAnim::cIChoreoQueue;
+using nGZSceneDBAnim::cIChoreoRequestLoco;
+using nGZSceneDBAnim::cIChoreoRequestLookAt;
+using nGZSceneDBAnim::cIChoreoRequest;
+
+// The blend (a cIBlendFunction2 face) and the controller (a cIChoreoRequest: its callers pass the request) as typed.
+cIBlendFunction2 *BlendFace(void *blend) { return static_cast<cIBlendFunction2 *>(blend); }
+cIChoreoRequest *Controller(void *controller) { return static_cast<cIChoreoRequest *>(controller); }
 
 bool Create(uint32_t classId, uint32_t iid, void **out)
 {
-    // receiver: the framework (cIGZFrameworkW32's slot 3, CreateInstance).
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), kFrameworkCreate>(
-        GetDirectorFrameworkObject(), classId, iid, out);
+    // receiver: the COM registry (its slot 3: the class object, created, for the class id)
+    return static_cast<uint8_t>(GZCOM()->GetClassObject(classId, iid, out)) != 0;
 }
-
-// A face's virtual base number `index`, the vbptr at `vbptrOffset`.
-void *VirtualBaseAt(void *face, int vbptrOffset, int index)
-{
-    char *p = static_cast<char *>(face) + vbptrOffset;
-    return p + (*reinterpret_cast<int32_t **>(p))[index];
-}
-void AddRefAt4(void *face) { RawSlot<1>(VirtualBaseAt(face, 4, 1)); }  // receiver: its cIGZUnknown
-void ReleaseAt4(void *face) { RawSlot<2>(VirtualBaseAt(face, 4, 1)); } // receiver: its cIGZUnknown
 
 float CountAsFloat(uint32_t count) { return float(double(count)); } // unsigned, through a double
 float MaxZero(float x) { return 0.0f > x ? 0.0f : x; }              // maxss 0, x: a NaN x stays
@@ -110,26 +86,25 @@ double SubRMem87(float mem, double reg) { return WithNaNs87(reg, mem, mem - reg)
 double DivMem87(double reg, float mem) { return WithNaNs87(reg, mem, reg / mem); }  // fdiv m32
 double DivRMem87(float mem, double reg) { return WithNaNs87(reg, mem, mem / reg); } // fdivr m32
 
-using FloatGetter = float(__thiscall *)(void *);
-template <int kSlot> float GetFloat(void *object) { return VirtualCall<FloatGetter, kSlot>(object); }
-
 // The controller's ticks since its start, as a float not under 0 (the difference converted as an int).
 float ElapsedTicks(void *controller)
 {
-    const uint32_t now = RawSlot<kCtrlNowTick>(controller);
-    const uint32_t start = RawSlot<kCtrlStartTick>(controller);
+    const uint32_t now = Controller(controller)->CurrentTick();
+    const uint32_t start = Controller(controller)->StartTick();
     return MaxZero(static_cast<float>(static_cast<int32_t>(now - start)));
 }
 
 // A blend's slot 2 with the fade words read from it in the original's order (16, 15, 22, 21, 20).
 bool SetupFromOwn(void *blend, uint32_t a, uint32_t b, float length)
 {
-    const float fadeOut = GetFloat<kBlendFadeOut>(blend);
-    const float fadeIn = GetFloat<kBlendFadeIn>(blend);
-    const float p22 = GetFloat<kBlendParam22>(blend);
-    const float p21 = GetFloat<kBlendParam21>(blend);
-    const float p20 = GetFloat<kBlendParam20>(blend);
-    return 0 != RawSlot<kBlendSetup, uint8_t>(blend, a, b, p20, p21, p22, fadeIn, fadeOut, length, 0u, 0u, 0u, 0u, 0u);
+    cIBlendFunction2 *const face = BlendFace(blend);
+    const float fadeOut = face->FadeOut();
+    const float fadeIn = face->FadeIn();
+    const float lastEnd = face->LastEnd();
+    const float peak = face->Peak();
+    const float firstStart = face->FirstStart();
+    return face->Build(a, static_cast<int32_t>(b), firstStart, peak, lastEnd, fadeIn, fadeOut, length, false, 0.0f, 0.0f,
+                       0.0f, 0.0f);
 }
 
 } // namespace
@@ -137,11 +112,11 @@ bool SetupFromOwn(void *blend, uint32_t a, uint32_t b, float length)
 // 0xae50e0
 int32_t BlendOverlapMode(void *blend)
 {
-    const float time = GetFloat<kBlendTime>(blend); // receiver: the blend
-    void *const curve = RawSlot<kBlendCurve, void *>(blend, 0u);
+    const float time = BlendFace(blend)->GetStart();
+    cIBlendInterval *const curve = BlendFace(blend)->FindMode(0);
     if (!curve || !(-kFitSlack > time)) return 0;
-    // receiver: the curve object. fsubr: 1e-6 minus its value, on the x87.
-    const float lead = Stored(x87::Rounded(static_cast<double>(kFitSlack) - GetFloat<kCurveLead>(curve)));
+    // fsubr: 1e-6 minus the curve's duration, on the x87.
+    const float lead = Stored(x87::Rounded(static_cast<double>(kFitSlack) - curve->Duration()));
     return lead > time ? 2 : 1;
 }
 
@@ -154,7 +129,7 @@ bool MakeBlendForSource(void **out, float rate, void *source, float a4, float a5
     float length = kForever;
     if (loops != -1 && rate > 0.0f) {
         if (source) {
-            length = GetFloat<kBlendLength>(source); // receiver: the source (its slot 14)
+            length = BlendFace(source)->Length(); // the source is a blend
         } else {
             const float sum =
                 AddS(MulS(SubS(end, start), rate), MulS(CountAsFloat(static_cast<uint32_t>(loops) - 1u), rate));
@@ -178,8 +153,8 @@ bool MakeBlendForSource(void **out, float rate, void *source, float a4, float a5
             mode = 2;
         }
     }
-    // receiver: the new blend (its own slot 2). ORIGINAL-BUG: a failed creation is called through null.
-    RawSlot<kBlendSetup>(*out, 1u, mode, a12, a13, a14, blendIn, blendOut, length, 0u, 0u, 0u, 0u, 0u);
+    // ORIGINAL-BUG: a failed creation is called through null.
+    BlendFace(*out)->Build(1u, mode, a12, a13, a14, blendIn, blendOut, length, false, 0.0f, 0.0f, 0.0f, 0.0f);
     return fits;
 }
 
@@ -237,45 +212,45 @@ bool MakeTransitionBlend(void **out, float rate, int32_t loops, float start, flo
         const float rest = SubS(SubS(SubS(SubS(length, p1), p2), p3), p4);
         hold = DivS(AddS(AddS(AddS(AddS(Magnitude(DivS(AddS(rest, kHoldPad), a10)), a7), a8), a13), a14), a6);
     }
-    // receiver: the new blend (its own slot 2). ORIGINAL-BUG: a failed creation is called through null.
-    RawSlot<kBlendSetup>(*out, 2u, 0u, a9, a10, a11, DivS(a7, a6), DivS(a8, a6), hold, a12, DivS(a13, a6),
-                         DivS(a14, a6), a15, a16);
+    // ORIGINAL-BUG: a failed creation is called through null.
+    BlendFace(*out)->Build(2u, 0, a9, a10, a11, DivS(a7, a6), DivS(a8, a6), hold, a12, DivS(a13, a6),
+                           DivS(a14, a6), a15, a16);
     return fits;
 }
 
 // 0xae5140
 bool StartControllerBlend(uint32_t a1, void *controller, int32_t mode, float a4, uint32_t a5, float a6)
 {
-    // receiver: the controller throughout (its own slots), unless noted.
-    if (RawSlot<kCtrlBusy, uint8_t>(controller)) return false;
-    if (RawSlot<kCtrlPending, uint8_t>(controller)) {
-        RawSlot<kCtrlAnnounce>(controller, a1, RawSlot<kCtrlState>(controller), 1u);
+    cIChoreoRequest *const request = Controller(controller);
+    if (request->IsDone()) return false;
+    if (request->IsRunning()) {
+        request->SetState(static_cast<int32_t>(a1), request->State(), true);
         return false;
     }
-    const uint8_t linkedFirst = RawSlot<kCtrlLinkedFirst, uint8_t>(controller);
-    RawSlot<kCtrlSetFlag18>(controller, 1u);
+    const bool linkedFirst = request->Repeats();
+    request->SetLoopCount(1);
     const bool counted = (a5 & 0xff) != 0;
     if (!counted && 0.0f >= a6) {
-        if (!RawSlot<kCtrlCanFade, uint8_t>(controller) || kMilli >= GetFloat<kCtrlFadeTime>(controller)) {
-            RawSlot<kCtrlSetState>(controller, 2u);
-            RawSlot<kCtrlSetFade>(controller, kMilli);
-            RawSlot<kCtrlSetBlend>(controller, 0u);
-            RawSlot<kCtrlAnnounce>(controller, a1, 3u, 1u);
+        if (!request->HasStarted() || kMilli >= request->Weight()) {
+            request->SetEndMode(2);
+            request->SetWeight(kMilli);
+            request->SetBlend(nullptr);
+            request->SetState(static_cast<int32_t>(a1), 3, true);
             return true;
         }
     }
-    void *blend = RawSlot<kCtrlBlend, void *>(controller);
+    void *blend = request->Blend();
     if (blend)
-        AddRefAt4(blend);
+        BlendFace(blend)->AddRef();
     else
         Create(kBlendClass, kBlendIid, &blend);
     const float elapsed = ElapsedTicks(controller);
     float lead;
     if (counted) {
-        RawSlot<kCtrlSetState>(controller, 5u);
-        lead = AddS(a6, static_cast<float>(static_cast<int32_t>(RawSlot<kCtrlTicksFrom>(controller, 1u))));
+        request->SetEndMode(5);
+        lead = AddS(a6, static_cast<float>(request->DurationTicks(true)));
     } else {
-        RawSlot<kCtrlSetState>(controller, 4u);
+        request->SetEndMode(4);
         lead = a6;
     }
     if (mode == 0)
@@ -289,59 +264,52 @@ bool StartControllerBlend(uint32_t a1, void *controller, int32_t mode, float a4,
     }
     lead = AddS(lead, elapsed);
     float width = fade;
-    if (linkedFirst && RawSlot<kCtrlLinked, void *>(controller)) {
-        void *const linked = RawSlot<kCtrlLinked, void *>(controller);
-        if (0.0f >= GetFloat<kLinkedLevel>(linked)) width = a4; // receiver: the linked object
+    if (linkedFirst && request->Animation()) {
+        auto *const animation = static_cast<nGZSceneDBAnim::cIAnimResource *>(request->Animation());
+        if (0.0f >= animation->Word0AsFloat()) width = a4;
     }
-    const float first = GetFloat<kCtrlFadeTime>(controller);
-    const float second = GetFloat<kCtrlFadeTime>(controller);
-    // receiver: the blend (its own slot 2). ORIGINAL-BUG: a failed creation is called through null.
-    RawSlot<kBlendSetup>(blend, 1u, 2u, second, first, kMilli, 0u, width, lead, 0u, 0u, 0u, 0u, 0u);
-    RawSlot<kCtrlSetBlend>(controller, blend);
-    RawSlot<kCtrlAnnounce>(controller, a1, RawSlot<kCtrlState>(controller), 1u);
-    if (blend) ReleaseAt4(blend);
+    const float first = request->Weight();
+    const float second = request->Weight();
+    // ORIGINAL-BUG: a failed creation is called through null.
+    BlendFace(blend)->Build(1u, 2, second, first, kMilli, 0.0f, width, lead, false, 0.0f, 0.0f, 0.0f, 0.0f);
+    request->SetBlend(BlendFace(blend));
+    request->SetState(static_cast<int32_t>(a1), request->State(), true);
+    if (blend) BlendFace(blend)->Release();
     return true;
 }
 
 // 0xae5470
 bool RetimeControllerBlends(void *controller, float a2)
 {
-    // receiver: the controller (its own slots), unless noted.
-    if (RawSlot<kCtrlNowTick>(controller) == kNoTick) return false;
+    cIChoreoRequest *const request = Controller(controller);
+    if (static_cast<uint32_t>(request->CurrentTick()) == kNoTick) return false;
     void *queued = nullptr;
-    // receiver: the controller's cIGZUnknown (QueryInterface).
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(VirtualBaseAt(controller, 4, 1), kQueuedBlendIid,
-                                                                   &queued);
+    request->QueryInterface(kQueuedBlendIid, &queued);
     const float elapsed = ElapsedTicks(controller);
-    if (queued) {
-        void *const blend = RawSlot<kQueuedBlend, void *>(queued); // receiver: the queued-blend face
-        // receiver: that face's second virtual base.
-        if (blend && RawSlot<kCtrlBlendIndex, int32_t>(VirtualBaseAt(queued, 4, 2)) != -1) {
-            using Span = float(__thiscall *)(void *, float, float);
-            // receiver: the queued blend.
-            const float before = VirtualCall<float(__thiscall *)(void *, uint32_t, float), kBlendSpan>(blend, 0u, elapsed);
-            const float length = GetFloat<kBlendLength>(blend);
-            const float after = VirtualCall<Span, kBlendSpan>(blend, elapsed, length);
+    auto *const loco = static_cast<cIChoreoRequestLoco *>(queued);
+    if (loco) {
+        cIBlendFunction2 *const queuedBlend = loco->SpeedBlend();
+        if (queuedBlend && static_cast<cIChoreoRequest *>(loco)->LoopCount() != -1) {
+            const float before = queuedBlend->Integral(0.0f, elapsed);
+            const float length = queuedBlend->Length();
+            const float after = queuedBlend->Integral(elapsed, length);
             float span = after;
-            if (GetFloat<kCtrlRateScale>(controller) != 0.0f && a2 != 0.0f)
-                span = Stored(DivMem87(Mul87(GetFloat<kCtrlRateScale>(controller), after), a2));
-            if (!SetupFromOwn(blend, 2u, 0u, AddS(span, before))) RawSlot<kQueuedClear>(queued, 0u);
+            if (request->Rate() != 0.0f && a2 != 0.0f) span = Stored(DivMem87(Mul87(request->Rate(), after), a2));
+            if (!SetupFromOwn(queuedBlend, 2u, 0u, AddS(span, before))) loco->SetSpeedBlend(nullptr);
         }
     }
-    void *const own = RawSlot<kCtrlBlend, void *>(controller);
-    if (own && RawSlot<kCtrlBlendIndex, int32_t>(controller) != -1) {
-        // receiver: the controller's blend.
-        const float fadeOut = GetFloat<kBlendFadeOut>(own);
-        const float fades = Stored(Add87(GetFloat<kBlendFadeIn>(own), fadeOut));
-        float left = Stored(SubMem87(GetFloat<kBlendElapsed>(own), elapsed));
+    cIBlendFunction2 *const own = request->Blend();
+    if (own && request->LoopCount() != -1) {
+        const float fadeOut = own->FadeOut();
+        const float fades = Stored(Add87(own->FadeIn(), fadeOut));
+        float left = Stored(SubMem87(static_cast<float>(own->End()), elapsed));
         int32_t overlap = BlendOverlapMode(own);
         if (overlap == 1)
-            left = Stored(SubRMem87(left, Mul87(GetFloat<kBlendFadeOut>(own), 0.5f)));
+            left = Stored(SubRMem87(left, Mul87(own->FadeOut(), 0.5f)));
         else if (overlap == 2)
-            left = Stored(SubRMem87(left, GetFloat<kBlendFadeOut>(own)));
+            left = Stored(SubRMem87(left, own->FadeOut()));
         float at = elapsed;
-        if (GetFloat<kCtrlRateScale>(controller) != 0.0f && a2 != 0.0f)
-            at = AddS(elapsed, DivS(MulS(GetFloat<kCtrlRateScale>(controller), left), a2));
+        if (request->Rate() != 0.0f && a2 != 0.0f) at = AddS(elapsed, DivS(MulS(request->Rate(), left), a2));
         if (overlap == 0) {
             if (fades > AddS(at, kFitSlack)) {
                 overlap = 1;
@@ -352,92 +320,90 @@ bool RetimeControllerBlends(void *controller, float a2)
         }
         SetupFromOwn(own, 1u, static_cast<uint32_t>(overlap), at);
     }
-    RawSlot<kCtrlSetRate>(controller, a2);
-    if (queued) ReleaseAt4(queued);
+    request->SetRate(a2);
+    if (loco) loco->Release();
     return true;
 }
 
 // 0xae2b50
-bool MakeControllerInstance(void **out, void *a2, uint32_t a3, uint32_t a4, const float *a5, float a6, float a7,
-                            uint32_t a8, uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12, uint32_t a13,
-                            uint32_t a14, uint32_t a15)
+bool MakeControllerInstance(void **out, void *a2, const char *name, cIGZUnknown *target, const float *a5, float a6,
+                            float a7, uint32_t a8, uint32_t a9, uint32_t a10, uint32_t a11, void *handler,
+                            uint32_t a13, uint32_t a14, uint32_t a15)
 {
     void *instance = nullptr;
     Create(kInstanceClass, kInstanceIid, &instance);
-    // receiver: the instance's own face, unless noted. ORIGINAL-BUG: a failed creation is called through null.
-    RawSlot<0>(instance, a3);
-    float frame[7]; // a5's position, no rotation (0, 0, 0, 1)
-    std::memcpy(frame, a5, 3 * sizeof(float));
-    frame[3] = frame[4] = frame[5] = 0.0f;
-    frame[6] = 1.0f;
-    RawSlot<0>(VirtualBaseAt(instance, 4, 3), a4, static_cast<const float *>(frame)); // receiver: its third virtual base
-    RawSlot<1>(instance, a6);
-    RawSlot<2>(instance, a7);
-    RawSlot<3>(instance, a8);
-    RawSlot<6>(instance, a8);
-    RawSlot<4>(instance, a9);
-    void *const settings = VirtualBaseAt(instance, 4, 2); // receiver: its second virtual base (the settings)
-    RawSlot<10>(settings, a10);
-    RawSlot<11>(settings, 0.0f);
-    RawSlot<12>(settings, 1.0f);
-    RawSlot<13>(settings, a11);
-    RawSlot<14>(settings, 8u);
-    RawSlot<15>(settings, 1.0f);
-    RawSlot<17>(settings, 0u);
-    RawSlot<18>(settings, 1u);
-    RawSlot<19>(settings, 1.0f);
-    RawSlot<24>(settings, a12);
-    RawSlot<7>(instance, a13);
-    RawSlot<8>(instance, a14);
-    RawSlot<25>(settings, a15);
-    if (a2) RawSlot<10>(a2, settings); // receiver: a2
+    // ORIGINAL-BUG: a failed creation is called through null.
+    auto *const request = static_cast<cIChoreoRequestLookAt *>(instance);
+    request->SetName(name);
+    nGZCompGeom::RigidTransform3 frame; // a5's position, no rotation
+    std::memcpy(&frame.translation, a5, sizeof frame.translation);
+    frame.rotation[0] = frame.rotation[1] = frame.rotation[2] = 0.0f;
+    frame.rotation[3] = 1.0f;
+    request->AddTarget(target, &frame);
+    request->SetLookSpeed(a6);
+    request->SetReturnSpeed(a7);
+    request->SetLookHoldTime(a8);
+    request->SetLookHoldTimeLeft(a8);
+    request->SetKeepLooking(static_cast<uint8_t>(a9));
+    cIChoreoRequest *const settings = request;
+    settings->SetStartTick(static_cast<int32_t>(a10));
+    settings->SetProgress(0.0f);
+    settings->SetProgressEnd(1.0f);
+    settings->SetEndMode(static_cast<int32_t>(a11));
+    settings->SetRank(8u);
+    settings->SetWeight(1.0f);
+    settings->SetMirrored(false);
+    settings->SetLoopCount(1);
+    settings->SetRate(1.0f);
+    settings->SetEventHandler(handler);
+    request->SetTurnBody(static_cast<uint8_t>(a13));
+    request->SetShowBoxes(static_cast<uint8_t>(a14));
+    settings->SetTopLevel(LowByteFlag(a15));
+    if (a2) static_cast<cIChoreoQueue *>(a2)->AddRequest(settings);
     *out = instance;
-    AddRefAt4(instance);
-    ReleaseAt4(instance);
+    request->AddRef();
+    request->Release();
     return true;
 }
 
 // 0xae3cd0
 bool ScaleSkeleton(void *skeleton, float scale, uint32_t skipModel)
 {
-    // receiver: the skeleton's cIExtension (slot 18, GetOwner), asked twice.
-    void *const extension = VirtualBaseAt(skeleton, 4, 1);
-    if (!RawSlot<18, void *>(extension)) return false;
-    void *const owner = RawSlot<18, void *>(extension);
+    auto *const queue = static_cast<cIChoreoQueue *>(skeleton);
+    cIExtension *const extension = queue; // asked for its owner twice
+    if (!extension->GetOwner()) return false;
+    void *const owner = extension->GetOwner();
     void *model = nullptr;
     bool result = false;
-    // receiver: the owner (QueryInterface).
-    if (VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(owner, kModelIid, &model)) {
+    if (As<cIGZUnknown>(owner)->QueryInterface(kModelIid, &model)) {
         void *traversal = nullptr;
         Create(kTraversalClass, kTraversalIid, &traversal);
-        // receiver: the traversal (its own slots: 16 filter, 17 (0), 3 traverse, 22 count, 21 (i) a node), but slot 66.
         // ORIGINAL-BUG: a failed creation is called through null.
-        RawSlot<16>(traversal, RawSlot<66>(skeleton));
-        RawSlot<17>(traversal, 0u);
-        RawSlot<3>(traversal, model);
-        const uint32_t count = RawSlot<22>(traversal);
+        auto *const bones = static_cast<cIFindBonesTraversal *>(traversal);
+        bones->SetFilter(queue->SkipFlag());
+        bones->SetCollectUntagged(false);
+        bones->Traverse(static_cast<cICompositionTreeNode *>(model));
+        const uint32_t count = bones->Count();
         if (count) {
-            const float ratio = Stored(DivRMem87(scale, GetFloat<67>(skeleton))); // receiver: the skeleton
+            const float ratio = Stored(DivRMem87(scale, queue->Scale()));
             for (uint32_t i = 0; i < count; ++i) {
-                void *const node = RawSlot<21, void *>(traversal, i);
+                auto *const node = static_cast<cITransformNode *>(bones->At(i));
                 if ((skipModel & 0xff) && node == model) continue;
                 float factor = ratio;
                 int32_t axis = 1;
-                void *bone = nullptr;
-                // receiver: the node (FindExtension), then the extension found (its own slots 7 axis, 8 weight).
-                if (RawSlot<24, uint8_t>(node, kBoneScaleIid, &bone, 0u)) {
-                    axis = RawSlot<7, int32_t>(bone);
-                    const float weight = GetFloat<8>(bone);
+                void *found = nullptr;
+                const bool scaled = node->FindExtension(kBoneScaleIid, &found, nullptr);
+                auto *const bone = static_cast<cIBoneDataExtension *>(found);
+                if (scaled) {
+                    axis = bone->GetAxisS();
+                    const float weight = bone->GetScale();
                     const float numerator = AddS(MulS(SubS(scale, 1.0f), weight), 1.0f);
-                    const float denominator = AddS(MulS(SubS(GetFloat<67>(skeleton), 1.0f), weight), 1.0f);
+                    const float denominator = AddS(MulS(SubS(queue->Scale(), 1.0f), weight), 1.0f);
                     factor = DivS(numerator, denominator);
                 }
                 if (axis != 3) {
-                    float local[7];
-                    // receiver: the node (slot 53, GetLocalTransform: the transform's address back in eax).
-                    const float *const transform = RawSlot<53, const float *>(node, local);
                     float position[3];
-                    std::memcpy(position, transform, sizeof position);
+                    std::memcpy(position, node->GetLocalTransform().mValues, sizeof position);
                     if (axis == 4) {
                         for (float &p : position) p = MulS(p, factor);
                     } else if (axis >= 0 && axis < 3) {
@@ -445,16 +411,16 @@ bool ScaleSkeleton(void *skeleton, float scale, uint32_t skipModel)
                     }
                     // ORIGINAL-BUG: any other axis writes outside the three floats (the original's own frame); not
                     // reproduced.
-                    RawSlot<64>(node, static_cast<const float *>(position)); // SetTranslation
+                    node->SetTranslation(position);
                 }
-                if (bone) ReleaseAt4(bone);
+                if (bone) bone->Release();
             }
-            RawSlot<31>(skeleton, scale);
+            queue->SetScale(scale);
             result = true;
         }
-        if (traversal) RawSlot<2>(traversal);
+        if (traversal) As<cIGZUnknown>(traversal)->Release();
     }
-    if (model) RawSlot<2>(model);
+    if (model) As<cIGZUnknown>(model)->Release();
     return result;
 }
 

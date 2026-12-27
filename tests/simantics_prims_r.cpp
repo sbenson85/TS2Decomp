@@ -116,11 +116,10 @@ void Build1A(World &w, uint32_t seed)
 
 DIFF_TEST(PrimR_Prim1A, 0x59e6e0)
 {
-    gBeforeRun = [](World &) { ResetQueues(); };
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &) { ResetQueues(); });
     Stats st = RunHandler(ctx, "Prim1A", 0x59e6e0, 40000, Build1A,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim1A(f, p);
                           });
-    gBeforeRun = nullptr;
     if (st.throws < 2000 || st.byRet[1] < 3000 || st.byRet[0] < 2000) ctx.Fail("coverage: %u throws, %u/%u returns", st.throws, st.byRet[0], st.byRet[1]);
 }

@@ -20,16 +20,19 @@
 #include "gz/cIGZDrawContextEngine.h"
 #include "gz/cIGZUnknown.h"
 
-struct cGZPoint {
-    int32_t x;
-    int32_t y;
-};
-
 // cIGZDrawContext (49 slots). Rectangles and points are ints in the context's coordinates (the origin added) unless
 // the slot says "absolute"; the primitive slots take float (x, y) pairs.
 class cIGZDrawContext : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x2ae63219;
+
+    // How drawing combines with the target (slot 22; the engines read it: 0x8b8ab0, 0x8c84e0).
+    enum BlendMode : uint32_t {
+        kBlendNone = 0,      // opaque
+        kBlendDefault = 1,   // blended where the draw system allows it, else cut out at half alpha
+        kBlendCutOut = 2,    // not blended; pixels under half alpha are dropped
+        kBlendAlpha = 3,     // always blended
+    };
 
     virtual void PushTransform() = 0;                                   // slot 3: origin and clip
     virtual void ResetClip() = 0;                                       // slot 4: the clip back to the bounds
@@ -51,10 +54,10 @@ public:
     virtual void ResetState() = 0;                                      // slot 19
     virtual void SetColorAt(uint32_t index, uint32_t argb) = 0;         // slot 20
     virtual void SetColor(uint32_t argb) = 0;                           // slot 21
-    virtual void vf22(uint32_t value) = 0;                              // slot 22: the state word
-    virtual void vf23(uint8_t value) = 0;                               // slot 23: state byte 2
-    virtual void vf24(uint8_t value) = 0;                               // slot 24: state byte 1
-    virtual void vf25(uint8_t value) = 0;                               // slot 25: state byte 0
+    virtual void SetBlendMode(uint32_t mode) = 0;                       // slot 22: a BlendMode
+    virtual void SetPremultipliedAlpha(uint8_t on) = 0;                 // slot 23: blended sources carry premultiplied alpha
+    virtual void SetTextureModulate(uint8_t on) = 0;                    // slot 24: textures are tinted by the colour
+    virtual void SetAntialias(uint8_t on) = 0;                          // slot 25: lines and outlines antialiased
     virtual void SetLineWidth(float width) = 0;                         // slot 26
     virtual void ClearGradient() = 0;                                   // slot 27
     virtual void SetGradient(const float *coefficients, float x, float y) = 0; // slot 28
@@ -66,14 +69,15 @@ public:
     virtual void DrawPoint(int32_t x, int32_t y) = 0;                   // slot 34
     virtual void DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1) = 0; // slot 35
     virtual void FillRect(const cGZRect *rect) = 0;                     // slot 36
-    virtual void vf37(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0; // slot 37: kind 5
-    virtual void vf38(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0; // slot 38: kind 5 too
+    virtual void FillEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0; // slot 37: kind 5
+    // slot 38: the outline twin of slot 37, but it draws the same filled kind 5 (ORIGINAL-BUG: cGZDrawContext.cpp)
+    virtual void DrawEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
     // slot 39: the texture's `source` rectangle stretched over `target`
     virtual void DrawTextureStretched(cIGZUnknown *texture, const cGZRect *source, const cGZRect *target) = 0;
     // slot 40: `target` filled with the texture drawn at (x, y) from target's corner, clipped to `clip`
     virtual void DrawTextureClipped(cIGZUnknown *texture, const cGZRect *clip, const cGZRect *target, int32_t x,
                                     int32_t y) = 0;
-    virtual void vf41() = 0;                                            // slot 41: engine slot 17
+    virtual void Flush() = 0;                                           // slot 41: the engine's Flush
     virtual bool InBatch() = 0;                                         // slot 42
     virtual void BeginBatch() = 0;                                      // slot 43
     virtual void EndBatch() = 0;                                        // slot 44
@@ -89,12 +93,14 @@ public:
 
     // The state PushState saves and the flush compares with what the engine was last sent (16 bytes, copied whole).
     struct State {
-        uint8_t byte0;   // +0 slot 25, engine slot 11
-        uint8_t byte1;   // +1 slot 24, engine slot 10
-        uint8_t byte2;   // +2 slot 23, engine slot 9
-        uint8_t pad;     // +3 never written (copied along)
-        uint32_t word;   // +4 slot 22, engine slot 8
-        float lineWidth; // +8 slot 26
+        uint8_t antialias;        // +0 slot 25, engine slot 11
+        uint8_t modulate;         // +1 slot 24, engine slot 10
+        uint8_t premultiplied;    // +2 slot 23, engine slot 9
+        // Padding: nothing reads or writes +3; the constructor (inside Create, 0x8bf7d0) leaves it as allocated and
+        // PushState (0x8bb510) and the flush copy it along with the 16-byte state.
+        uint8_t mPadding3;
+        uint32_t blendMode;       // +4 slot 22, engine slot 8
+        float lineWidth;          // +8 slot 26
         int32_t lineWidthRounded; // +0xc 1 at construction; in the sent copy, the width rounded (at least 1)
     };
     // What PushTransform saves (24 bytes).
@@ -129,10 +135,10 @@ public:
     void ResetState() override;                                 // slot 19 (0x8bb7e0)
     void SetColorAt(uint32_t index, uint32_t argb) override;    // slot 20 (0x8bb840)
     void SetColor(uint32_t argb) override;                      // slot 21 (0x8bb830)
-    void vf22(uint32_t value) override;                         // slot 22 (0x8bb870)
-    void vf23(uint8_t value) override;                          // slot 23 (0x8bb880)
-    void vf24(uint8_t value) override;                          // slot 24 (0x8bb890)
-    void vf25(uint8_t value) override;                          // slot 25 (0x8bb8a0)
+    void SetBlendMode(uint32_t mode) override;                  // slot 22 (0x8bb870)
+    void SetPremultipliedAlpha(uint8_t on) override;            // slot 23 (0x8bb880)
+    void SetTextureModulate(uint8_t on) override;               // slot 24 (0x8bb890)
+    void SetAntialias(uint8_t on) override;                  // slot 25 (0x8bb8a0)
     void SetLineWidth(float width) override;                    // slot 26 (0x8bb8b0)
     void ClearGradient() override;                              // slot 27 (0x8bb8d0)
     void SetGradient(const float *coefficients, float x, float y) override; // slot 28 (0x8bb8f0)
@@ -144,12 +150,12 @@ public:
     void DrawPoint(int32_t x, int32_t y) override;              // slot 34 (0x8bbaf0)
     void DrawLine(int32_t x0, int32_t y0, int32_t x1, int32_t y1) override; // slot 35 (0x8bbb40)
     void FillRect(const cGZRect *rect) override;                // slot 36 (0x8bbbb0)
-    void vf37(int32_t left, int32_t top, int32_t right, int32_t bottom) override; // slot 37 (0x8bbbe0)
-    void vf38(int32_t left, int32_t top, int32_t right, int32_t bottom) override; // slot 38 (0x8bbc40)
+    void FillEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom) override; // slot 37 (0x8bbbe0)
+    void DrawEllipse(int32_t left, int32_t top, int32_t right, int32_t bottom) override; // slot 38 (0x8bbc40)
     void DrawTextureStretched(cIGZUnknown *texture, const cGZRect *source, const cGZRect *target) override; // 39 (0x8bbca0)
     void DrawTextureClipped(cIGZUnknown *texture, const cGZRect *clip, const cGZRect *target, int32_t x,
                             int32_t y) override;            // slot 40 (0x8bbd90)
-    void vf41() override;                                   // slot 41 (0x8bba60)
+    void Flush() override;                                  // slot 41 (0x8bba60)
     bool InBatch() override;                                // slot 42 (0x8bba70)
     void BeginBatch() override;                             // slot 43 (0x8bba80)
     void EndBatch() override;                               // slot 44 (0x8bbaa0)
@@ -209,12 +215,10 @@ public:
     State mSent;                           // +0x54 what the engine was last sent
     bool mStateDirty;                      // +0x64
     bool mClipDirty;                       // +0x65 (not set by the constructor)
-    uint8_t mPad66[2];                     // +0x66
     cGZRect mBounds;                       // +0x68 the target's, from the engine
     cGZRect mTextureArea;                  // +0x78 what the texture covers (engine slot 14)
     bool mTextured;                        // +0x88
     bool mTextureClipped;                  // +0x89
-    uint8_t mPad8a[2];                     // +0x8a
     int32_t mBatchDepth;                   // +0x8c
     std::vector<Transform> mTransforms;    // +0x90
     std::vector<State> mStates;            // +0x9c

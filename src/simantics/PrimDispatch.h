@@ -14,7 +14,7 @@
 // `frame` is the stack frame (cTSTreeStackElem, a vtable object); `node` is the behaviour node (16 bytes):
 // its slot 3 gives the 16-bit opcode (sign-extended), slot 16 the node's param object.
 
-using PrimHandlerFn = uint32_t (*)(void *self, void *frame, void *param);
+using PrimHandlerFn = uint32_t (*)(void *subject, void *frame, void *param);
 
 constexpr int kPrimOpcodeCount = 0x7f; // opcodes 0..0x7e have a switch entry; anything else is the default case
 
@@ -27,12 +27,12 @@ struct PrimHandlerTable {
 // The game's table: our handlers where they exist, OriginalFunction wrappers for the six that nobody has replaced.
 const PrimHandlerTable &DefaultPrimHandlers();
 
-using ObjectDispatchFn = uint8_t (*)(void *self, void *frame, void *node, int32_t *result);
+using ObjectDispatchFn = uint8_t (*)(void *subject, void *frame, void *node, int32_t *result);
 
 // 0x534650 with the handler table passed in (the entry point below passes the game's).
 // Returns 1 when the opcode was handled (the handler's eax is in *result), 0 for the default case (result -1).
 // The original leaves the upper bits of eax undefined; callers use al.
-uint8_t DispatchPrimitive(void *self, void *frame, void *node, int32_t *result, const PrimHandlerTable &table);
+uint8_t DispatchPrimitive(void *subject, void *frame, void *node, int32_t *result, const PrimHandlerTable &table);
 
 // The person's own handlers for opcodes 3, 0x11 and 0x1e selector 0 (lane Y's, src/simantics/PrimPerson*.cpp).
 struct PersonPrimHandlers {
@@ -44,7 +44,7 @@ const PersonPrimHandlers &DefaultPersonPrimHandlers();
 
 // 0x51e4c0 with the base dispatch and the person's handlers passed in (the entry point passes
 // DispatchPrimitive with the game's table and DefaultPersonPrimHandlers()).
-uint8_t DispatchPersonPrimitive(void *self, void *frame, void *node, int32_t *result, ObjectDispatchFn base,
+uint8_t DispatchPersonPrimitive(void *subject, void *frame, void *node, int32_t *result, ObjectDispatchFn base,
                                 const PersonPrimHandlers &handlers);
 
 // 0x534650 and 0x51e4c0 as members of the object (the hook entries).

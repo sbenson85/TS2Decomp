@@ -13,6 +13,7 @@
 // either name to reach the "already running" branches. The application built by the original
 // constructor for the destructor tests has its real mutex replaced by a recording double.
 #include "rz/RZMessageServer.h"
+#include "vt_pairs.h"
 #include "app_fixture.h"
 #include "gz/cGZPropertyManager.h"
 #include "rz/cRZNetSSLManager.h"
@@ -78,7 +79,9 @@ DIFF_TEST(AppCtor_Construct, kAppCtor)
             std::string state = codes + (r == raw ? " this " : " other ") + Hex(copy, sizeof(copy)) + " name [" + app->mApp.mName.mString + "] ids " + ids + " idsize " + std::to_string(app->mServiceIds.size()) + " list " +
                                 std::to_string(app->mList.size()) + " mutex ";
             cRZMutex *mutex = app->mMutex;
-            state += std::string(mutex->mData->mValid ? "valid " : "invalid ") + "[" + mutex->mData->mName.mString + "] open " + std::to_string(HandleOpen(mutex->mData->mHandle)) + " vt " + std::to_string(mutex->mVTable == ctx.image.At<void>(kMutexVTable));
+            const void *mutexVptr = nullptr;
+            std::memcpy(&mutexVptr, mutex, sizeof(mutexVptr)); // object-representation read of vptr
+            state += std::string(mutex->mData->mValid ? "valid " : "invalid ") + "[" + mutex->mData->mName.mString + "] open " + std::to_string(HandleOpen(mutex->mData->mHandle)) + " vt " + std::to_string(vtpair::IsTable(mutexVptr, kMutexVTable));
             state += "\n" + log;
             // Clean up with the original's own code: the kept mutex, the reporter, the containers.
             gLog.clear();
@@ -257,7 +260,7 @@ DIFF_TEST(AppCtor_EraseSubtree, kEraseSubtree)
             void *container = &results; // never dereferenced
             difftest::FreeRecorder rec;
             if (side == 0) orig(container, container, root);
-            else appctor::EraseSubtree(container, nullptr, container, root);
+            else reinterpret_cast<appctor::OptionTree *>(container)->EraseSubtree(container, root);
             rec.Stop();
             blocks.Measure(rec);
             uint8_t nilCopy[TreeNode::kSize];
@@ -337,7 +340,7 @@ std::string RunDestructor(difftest::Context &ctx, Entry entry, bool original, in
     if (run % 5 != 0) headB->mParent = MakeTree(rng, blocks, headB, 2 + run % 3);
     app->mCommonImpl.mSizeA = run;
     app->mCommonImpl.mSizeB = run * 3;
-    for (uint32_t i = 0; i < rng() % 6; ++i) appbase::InsertId(&app->mServiceIds, nullptr, rng());
+    for (uint32_t i = 0; i < rng() % 6; ++i) app->mServiceIds.insert(rng());
     for (uint32_t i = 0; i < rng() % 5; ++i) app->mList.emplace_back(rng() % 3 == 0 ? nullptr : &gElements[rng() % 4]);
     std::string longText(200 + run, 'q');
     app->mString244.mString = run % 2 ? longText : "short";
@@ -648,6 +651,7 @@ DIFF_TEST(cTSAppFW_PreTranslateMessage, 0xc296b4)
     messageVt[2] = reinterpret_cast<void *>(&FakeMessageRelease);
     messageVt[5] = reinterpret_cast<void *>(&FakeMessageSlot5);
     messageVt[11] = reinterpret_cast<void *>(&FakeMessageSlot11);
+    vtpair::MirrorSlots ourMessageSlots(0xda4064, messageVt, {1, 2, 5, 11}); // our messages reach the same stand-ins through our table
     for (Route route : {Route::OwnVTable, Route::Adapter}) {
         for (int run = 0; run < 300; ++run) {
             std::string results[2];
@@ -681,7 +685,7 @@ DIFF_TEST(cTSAppFW_PreTranslateMessage, 0xc296b4)
                 }
                 uint8_t block[0x2c];
                 std::memcpy(block, gMessageBlock, sizeof(block));
-                bool gameVt = *reinterpret_cast<void **>(block) == static_cast<void *>(messageVt);
+                const bool gameVt = vtpair::IsTableOf(*reinterpret_cast<void **>(block), original ? vtpair::Side::Original : vtpair::Side::Ours, 0xda4064);
                 std::memset(block, 0, 4);
                 results[side] = Outcome(result, app.Digest()) + (gameVt ? "msgvt " : "other ") + Hex(block, sizeof(block));
             }
@@ -840,7 +844,7 @@ DIFF_TEST(cTSAppFW_DoMessage, 0xc27605)
                              std::to_string(a.interfaceId) + " " + std::to_string(a.loadFlags) + "]";
                 for (int i = 0; i < 6; ++i) {
                     auto *g = reinterpret_cast<cRZString *>(ctx.image.At<uint8_t>(kTextGlobals + 0x20 * i));
-                    state += " g" + std::to_string(i) + " [" + g->mString + "] rc " + std::to_string(g->mRefCount) + (g->mVTable == ctx.image.At<void>(cRZString::kVTable) ? " rzvt" : " other");
+                    state += " g" + std::to_string(i) + " [" + g->mString + "] rc " + std::to_string(g->mRefCount) + (vtpair::IsTable(g->mVTable, 0xd9b470) ? " rzvt" : " other");
                     g->Destruct();
                 }
                 results[side] = state;
@@ -953,9 +957,10 @@ void __cdecl FakeSetupLogging()
 {
     Log("SetupLogging");
 }
-void __fastcall FakeReadOptions(void *face, void *)
+// The original is reached with ecx = the application's face, which it never reads; ours is a plain function (no face to log).
+void __cdecl FakeReadOptions()
 {
-    Log("ReadApplicationOptions@%d", AppOff(face));
+    Log("ReadApplicationOptions");
 }
 void *__cdecl FakeNew(size_t size)
 {
@@ -986,7 +991,7 @@ DIFF_TEST(cTSAppFW_AddApplicationServicesHere, 0xc267fb)
         reinterpret_cast<void *>(&FakeServiceCtor<9>), reinterpret_cast<void *>(&FakeServiceCtor<10>), reinterpret_cast<void *>(&FakeServiceCtor<11>),
     };
     void *const ours[kServiceCount] = {
-        reinterpret_cast<void *>(&cGZAllocatorServiceAdapters::Construct), reinterpret_cast<void *>(&nGZLog::cLogServiceAdapters::Construct),   reinterpret_cast<void *>(&cGZPropertyManagerStringAdapters::Construct),
+        reinterpret_cast<void *>(&cGZAllocatorServiceAdapters::Construct), reinterpret_cast<void *>(&nGZLog::cServiceAdapters::Construct),   reinterpret_cast<void *>(&cGZPropertyManagerStringAdapters::Construct),
         reinterpret_cast<void *>(&cRZNetManagerAdapters::Construct), reinterpret_cast<void *>(&cRZNetSSLManagerAdapters::Construct), reinterpret_cast<void *>(&cGZFileSystemAdapters::Construct),
         reinterpret_cast<void *>(&cGZTimerServiceAdapters::Construct),        reinterpret_cast<void *>(&cGZRegistryAdapters::Construct),           reinterpret_cast<void *>(&cGZClipboardManagerAdapters::Construct),
         reinterpret_cast<void *>(&cRZCallbackSystemServiceAdapters::Construct), reinterpret_cast<void *>(&cTSGlobalsAdapters::Construct), reinterpret_cast<void *>(&nTSWorld::cWorldDBAdapters::Construct),

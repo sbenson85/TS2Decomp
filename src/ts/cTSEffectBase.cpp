@@ -1,11 +1,11 @@
 #include "ts/cTSEffectBase.h"
 
 #include "compgeom/SeparatingAxes.h"
-#include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "hook/hooks.h"
 #include "rz/StaticGetters.h"
 #include "sg/cIndexedMeshBuilder.h"
+#include "ts/cTSEffectsManager.h" // cITSEffectsManager
 
 using fx::Add;
 using fx::EffectsTransform;
@@ -30,7 +30,8 @@ void cTSNodeEffectBase::Stop(uint32_t)
 void cTSNodeEffectBase::AddToScene(void *, void *)
 {
     if (mNode->GetParent()) return;
-    auto *parent = VirtualCall<nGZSceneGraph::cICompositionTreeNode *(__thiscall *)(void *), 42>(mOwner.Get());
+    auto *parent = static_cast<nGZSceneGraph::cICompositionTreeNode *>(
+        static_cast<cITSEffectsManager *>(mOwner.Get())->GetScene());
     if (parent) parent->AddChild(mNode.Get());
 }
 
@@ -53,7 +54,7 @@ void cTSNodeEffectBase::Update(const EffectsTransform *local, const EffectsTrans
 void cTSNodeEffectBase::AttachNode(cIGZUnknown *owner, uint32_t classId, uint32_t iid)
 {
     mOwner.Assign(owner);
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *com = GZCOM();
     mNode.Reset();
     com->GetClassObject(classId, iid, reinterpret_cast<void **>(mNode.Address()));
 }

@@ -42,7 +42,7 @@ constexpr uint32_t kDecodeGm = 0x89662e;
 // Two copies of one buffer, both noise.
 struct Twin {
     Buf a, b;
-    Twin(std::mt19937 &rng, size_t size) : a(size)
+    Twin(fastrandom::FastMt19937 &rng, size_t size) : a(size)
     {
         RandomFill(rng, a.data(), size);
         b = a;
@@ -66,7 +66,7 @@ DIFF_TEST(GimexFshPixels_CopyRows, 0x88584d)
 {
     using Fn = void(__cdecl *)(const uint8_t *, uint8_t *, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kCopyRows);
-    std::mt19937 rng(0x88584d);
+    fastrandom::FastMt19937 rng(0x88584d);
     for (int round = 0; round < 3000; ++round) {
         const int32_t width = static_cast<int32_t>(rng() % 24);
         const int32_t rows = static_cast<int32_t>(Pick(rng, {0, 1, 2, 5, 17, 0xffffffff, 0x80000000, rng() % 12}));
@@ -89,7 +89,7 @@ DIFF_TEST(GimexFshPixels_BlockIndex, 0x88828f)
 {
     using Fn = int32_t(__cdecl *)(int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kBlockIndex);
-    std::mt19937 rng(0x88828f);
+    fastrandom::FastMt19937 rng(0x88828f);
     for (int x = -3; x < 70; ++x)
         for (int y = -3; y < 70; ++y)
             for (int width = -2; width < 40; ++width) {
@@ -116,7 +116,7 @@ void ReorderCases(difftest::Context &ctx, uint32_t rva, void(__cdecl *ours)(int3
 {
     using Fn = void(__cdecl *)(int32_t, int32_t, int32_t, const uint8_t *, uint8_t *);
     const Fn original = ctx.Original<Fn>(rva);
-    std::mt19937 rng(seed);
+    fastrandom::FastMt19937 rng(seed);
     for (int round = 0; round < 4000; ++round) {
         const int32_t width = static_cast<int32_t>(round < 400 ? round % 20 : rng() % 48);
         const int32_t height = static_cast<int32_t>(round < 400 ? round / 20 % 20 : rng() % 48);
@@ -150,7 +150,7 @@ DIFF_TEST(GimexFshPixels_DecodeBlockImage, 0x88588e)
     using Fn = void(__cdecl *)(uint8_t *, int32_t, uint8_t *, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kDecodeBlockImage);
     HeapFakes heap;
-    std::mt19937 rng(0x88588e);
+    fastrandom::FastMt19937 rng(0x88588e);
     for (int round = 0; round < 5000; ++round) {
         const int32_t type = static_cast<int32_t>(Pick(rng, {0x60, 0x61, 0x62, 0x1e, 0x60, 0x61, 0x62, 0x1e, 0x1c, 0x7d, 0x20, rng() & 0xff}));
         const int32_t copyHeader = rng() % 5 != 0 ? ((type >= 0x60 && type <= 0x62) || type == 0x1e ? 1 : 0) : static_cast<int32_t>(rng() % 2);
@@ -199,7 +199,7 @@ DIFF_TEST(GimexFshPixels_Untile, 0x8882bc)
     using Fn = uint8_t *(__cdecl *)(const uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kUntile);
     HeapFakes heap;
-    std::mt19937 rng(0x8882bc);
+    fastrandom::FastMt19937 rng(0x8882bc);
     static const int32_t kBits[] = {4, 8, 0xc, 0xf, 0x10, 0x18, 0x20, 1, 2, 24, 0x21, 0x30, 0, 0xffffffff};
     static const int32_t kKinds[] = {0x40, 0x79, 0x7a, 0x16, 0x1e, 0x7b, 0x02, 0x7d, 0x60, 0x5e, 0x13, 0, 0x41};
     for (int round = 0; round < 30000; ++round) {
@@ -247,7 +247,7 @@ DIFF_TEST(GimexFshPixels_AssemblePlanes, 0x885add)
     using Fn = uint8_t *(__cdecl *)(const uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kAssemblePlanes);
     HeapFakes heap;
-    std::mt19937 rng(0x885add);
+    fastrandom::FastMt19937 rng(0x885add);
     static const int32_t kKinds[] = {0x1c, 0x6c, 0x40, 0x7b, 0x02, 0x16, 0x79};
     for (int round = 0; round < 10000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
@@ -296,7 +296,7 @@ DIFF_TEST(GimexFshPixels_YuvPixel, 0x88855e)
 {
     using Fn = void(__cdecl *)(uint8_t *, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kYuvPixel);
-    std::mt19937 rng(0x88855e);
+    fastrandom::FastMt19937 rng(0x88855e);
     for (int round = 0; round < 60000; ++round) {
         int32_t luma = static_cast<int32_t>(round < 256 * 4 ? round % 256 : static_cast<int32_t>(rng() % 700) - 220);
         int32_t u = static_cast<int32_t>(round % 3 ? rng() % 256 : static_cast<int32_t>(rng() % 700) - 220);
@@ -317,7 +317,7 @@ DIFF_TEST(GimexFshPixels_YuvFloats, 0x8885a1)
 {
     using Fn = void(__cdecl *)(float *, float *, float *, float, float, float);
     const Fn original = ctx.Original<Fn>(kYuvFloats);
-    std::mt19937 rng(0x8885a1);
+    fastrandom::FastMt19937 rng(0x8885a1);
     for (int round = 0; round < 100000; ++round) {
         float in[3];
         for (float &f : in) {
@@ -347,7 +347,7 @@ DIFF_TEST(GimexFshPixels_YuvToRgba, 0x888623)
     using Fn = void(__cdecl *)(uint8_t *, int32_t, const uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kYuvToRgba);
     HeapFakes heap;
-    std::mt19937 rng(0x888623);
+    fastrandom::FastMt19937 rng(0x888623);
     static const int32_t kKinds[] = {0x1c, 0x6c, 0x40, 0x7b, 0x02, 0x16, 0x79};
     for (int round = 0; round < 6000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
@@ -390,7 +390,7 @@ DIFF_TEST(GimexFshPixels_YuvPairs, 0x888826)
 {
     using Fn = void(__cdecl *)(uint8_t *, int32_t, const uint8_t *, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kYuvPairs);
-    std::mt19937 rng(0x888826);
+    fastrandom::FastMt19937 rng(0x888826);
     for (int round = 0; round < 4000; ++round) {
         const int32_t width = static_cast<int32_t>(round < 200 ? round % 20 : rng() % 40);
         const int32_t rows = static_cast<int32_t>(Pick(rng, {0, 1, 2, 3, 0xffffffff, rng() % 12}));
@@ -412,7 +412,7 @@ DIFF_TEST(GimexFshPixels_UnpackPixel, 0x887507)
 {
     using Fn = void(__cdecl *)(uint32_t, int32_t *, int32_t *, uint8_t *, const uint8_t *, uint32_t *);
     const Fn original = ctx.Original<Fn>(kUnpackPixel);
-    std::mt19937 rng(0x887507);
+    fastrandom::FastMt19937 rng(0x887507);
     for (int round = 0; round < 60000; ++round) {
         const uint32_t type = round < 256 * 40 ? static_cast<uint32_t>(round % 256) : (rng() & 0xff) | (rng() % 16 == 0 ? rng() & 0xffffff00 : 0);
         Buf source(64);
@@ -444,7 +444,7 @@ DIFF_TEST(GimexFshPixels_DecodeShape, 0x886e83)
     HeapFakes heap;
     shape::CodePatch gmOriginal{kDecodeGm, reinterpret_cast<const void *>(&FakeDecodeGm)};
     shape::CodePatch gmOurs{reinterpret_cast<void *>(&DecodeGm), reinterpret_cast<const void *>(&FakeDecodeGm)};
-    std::mt19937 rng(0x886e83);
+    fastrandom::FastMt19937 rng(0x886e83);
     int gmRounds = 0, blockRounds = 0, yuvRounds = 0, pairRounds = 0, tiledRounds = 0;
     for (int round = 0; round < 40000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];

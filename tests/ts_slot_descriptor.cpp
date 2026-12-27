@@ -1,17 +1,30 @@
 #include "difftest.h"
 #include "ts/cTSSlotDescriptor.h"
+#include "vt_pairs.h"
 #include <array>
 #include <cstring>
 #include <random>
 #include <vector>
 
 namespace {
+// The object's bytes, between guard bytes. Word 0 holds our compiler's vtable on our side and the game's table on
+// the original side (vtpair), the rest is the same random state on both.
 struct Guarded {
     uint8_t before[16];
-    cTSSlotDescriptor slot;
+    alignas(cTSSlotDescriptor) uint8_t slot[sizeof(cTSSlotDescriptor)];
     uint8_t after[16];
 };
 Guarded gWork;
+cTSSlotDescriptor *Slot() { return reinterpret_cast<cTSSlotDescriptor *>(gWork.slot); }
+const void *OwnVTable()
+{
+    static cTSSlotDescriptor sample;
+    const void *vt = nullptr;
+    std::memcpy(&vt, &sample, sizeof(vt)); // object-representation read of vptr
+    return vt;
+}
+const vtpair::Entry kPairs[] = {{"cTSSlotDescriptor", cTSSlotDescriptor::kVTable, &OwnVTable}};
+REGISTER_VT_PAIRS(kPairs);
 struct FakeObject { void **vtable; };
 void *gStreamVTable[21]{};
 void *gOwnerVTable[79]{};
@@ -34,7 +47,7 @@ constexpr unsigned kFloatOffsets[] = {0x0c, 0x10, 0x14, 0x40, 0x44, 0x48, 0x4c, 
 uint32_t Destination(const void *out)
 {
     const uintptr_t address = reinterpret_cast<uintptr_t>(out);
-    const uintptr_t base = reinterpret_cast<uintptr_t>(&gWork.slot);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(gWork.slot);
     if (address >= base && address < base + sizeof(gWork.slot))
         return 0x100 + static_cast<uint32_t>(address - base);
     // All legacy conversions share one local. Its physical stack address is immaterial;
@@ -97,7 +110,7 @@ Guarded Initial(std::mt19937 &rng, unsigned iteration)
     if (iteration % 2 == 0) {
         for (unsigned i = 0; i < std::size(kFloatOffsets); ++i) {
             const uint32_t bits = kFloatEdges[(iteration / 2 + i) % std::size(kFloatEdges)];
-            std::memcpy(reinterpret_cast<uint8_t *>(&initial.slot) + kFloatOffsets[i], &bits, 4);
+            std::memcpy(initial.slot + kFloatOffsets[i], &bits, 4);
         }
     }
     for (unsigned i = 0; i < gInput.size(); ++i)
@@ -105,6 +118,8 @@ Guarded Initial(std::mt19937 &rng, unsigned iteration)
     // Exhaust the four combinations of the two old migration flags, also preserving other bits.
     gInput[7] = (rng() & ~0x600u) | ((iteration % 4) << 9);
     gError = std::array<uint8_t, 4>{0, 1, 0x80, 0xff}[iteration % 4];
+    const void *vtable = OwnVTable();
+    std::memcpy(initial.slot, &vtable, sizeof(vtable));
     return initial;
 }
 
@@ -123,19 +138,22 @@ void RunPair(difftest::Context &ctx, bool reading, uint32_t rva, const Guarded &
     // Use identical object AND stream addresses on both runs: failed legacy integer reads
     // can consume the stream argument's bits. No undefined stack bytes are excluded.
     gWork = initial;
+    const uint32_t gameTable = vtpair::ToGame(vtpair::WordAt(gWork.slot));
+    std::memcpy(gWork.slot, &gameTable, sizeof(gameTable));
     gTrace.clear();
     gTransfers = 0;
-    const bool originalResult = ctx.Original<Fn>(rva)(&gWork.slot, &gStream);
+    const bool originalResult = ctx.Original<Fn>(rva)(Slot(), &gStream);
     const Guarded originalState = gWork;
     const auto originalTrace = gTrace;
     const unsigned originalTransfers = gTransfers;
     gWork = initial;
     gTrace.clear();
     gTransfers = 0;
-    const bool ourResult = reading ? gWork.slot.Read(&gStream) : gWork.slot.Write(&gStream);
+    const bool ourResult = reading ? Slot()->Read(reinterpret_cast<ifaces::cIGZIStream *>(&gStream))
+                                   : Slot()->Write(reinterpret_cast<ifaces::cIGZOStream *>(&gStream));
     ++ctx.cases;
     if (originalResult != ourResult || originalResult != (gError == 0) ||
-        std::memcmp(&originalState, &gWork, sizeof(gWork)) != 0 || originalTrace != gTrace)
+        !vtpair::SameBytes(&originalState, &gWork, sizeof(gWork)) || originalTrace != gTrace)
         ctx.Fail("%s version %08x iteration %u mask %08x differs (return/object/trace)",
             reading ? "Read" : "Write", gVersion, iteration, gFailureMask);
     const unsigned expected = reading ? ReadTransferCount(gVersion) : 20;

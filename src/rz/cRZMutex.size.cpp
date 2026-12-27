@@ -1,8 +1,5 @@
 #include "rz/cRZMutex.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-
 #include <windows.h>
 
 #include <new>
@@ -18,39 +15,26 @@ cRZMutexData *cRZMutexData::DeletingDestructor(uint32_t flags)
 
 // cRZMutex: construction ------------------------------------------------------------------------
 
-cRZMutex *cRZMutex::Construct(const cIGZString &name)
+cRZMutex::cRZMutex(const cIGZString &name) : mData(nullptr)
 {
-    mVTable = GameAddress(kVTable);
-    mData = nullptr;
     // The original tests the result of operator new for null (the allocator throws instead).
     auto *data = static_cast<cRZMutexData *>(::operator new(sizeof(cRZMutexData)));
     data->mValid = 0;
     data->mName.Construct();
     data->mHandle = nullptr;
     mData = data;
-    // The copy of the name goes through the string's own vtable (slot 16, operator=), the characters
-    // for CreateMutexA come from the argument's (slot 5, ToChar).
-    VirtualSlot<void *(__thiscall *)(void *, const cIGZString *)>(&data->mName, kNameSlotAssign)(&data->mName, &name);
+    data->mName = name;
     const char *text = name.ToChar();
     HANDLE handle = CreateMutexA(nullptr, FALSE, text);
     data->mHandle = handle;
     data->mValid = handle != nullptr ? 1 : 0;
-    return this;
 }
 
-void cRZMutex::Destruct()
+cRZMutex::~cRZMutex()
 {
-    mVTable = GameAddress(kVTable);
     cRZMutexData *data = mData;
     CloseHandle(data->mHandle);
     data->DeletingDestructor(1);
-}
-
-cRZMutex *cRZMutex::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
 }
 
 // cRZMutex: slots -------------------------------------------------------------------------------
@@ -60,7 +44,7 @@ uint32_t cRZMutex::Delete()
     // The original tests `this` for null (a static helper taking the object in ecx); callers do
     // reach it with a null pointer, so the member has to cope.
     if (reinterpret_cast<uintptr_t>(this) != 0) {
-        VirtualCall<void *(__thiscall *)(void *, uint32_t), kSlotDeletingDestructor>(this, 1);
+        delete this;
     }
     return 0;
 }
@@ -91,3 +75,27 @@ uint32_t cRZMutex::GetHandle(void **out)
     *out = mData->mHandle;
     return 1;
 }
+
+// cRZMutex: adapters ----------------------------------------------------------------------------
+
+cRZMutex *__fastcall cRZMutexAdapters::Construct(void *memory, void *, const cIGZString &name)
+{
+    return ::new (memory) cRZMutex(name);
+}
+
+void __fastcall cRZMutexAdapters::Destruct(cRZMutex *self, void *)
+{
+    self->cRZMutex::~cRZMutex();
+}
+
+cRZMutex *__fastcall cRZMutexAdapters::DeletingDestructor(cRZMutex *self, void *, uint32_t flags)
+{
+    self->cRZMutex::~cRZMutex();
+    if (flags & 1) ::operator delete(self, cRZMutex::kSize);
+    return self;
+}
+
+uint32_t __fastcall cRZMutexAdapters::Lock(cRZMutex *self, void *) { return self->cRZMutex::Lock(); }
+uint32_t __fastcall cRZMutexAdapters::Unlock(cRZMutex *self, void *) { return self->cRZMutex::Unlock(); }
+uint32_t __fastcall cRZMutexAdapters::TryLock(cRZMutex *self, void *) { return self->cRZMutex::TryLock(); }
+uint32_t __fastcall cRZMutexAdapters::IsValid(cRZMutex *self, void *) { return self->cRZMutex::IsValid(); }

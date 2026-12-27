@@ -13,6 +13,7 @@
 #include "free_recorder.h" // difftest::AllocationCounter
 
 #include "game/game.h"
+#include "gz/cConnectionManager.h"
 #include "gz/cEventFaces.h"
 
 #include <cstdint>
@@ -57,7 +58,7 @@ void MakeOurs(const Face &f, const uint8_t *fields, uint8_t *memory)
     std::memset(memory, 0, kRoom);
     if (f.size == 4) ::new (memory) rzface::cNullEvent;
     else if (f.size == 8) ::new (memory) rzface::cScalarEvent<unsigned long>(0);
-    else ::new (memory) rzface::cConnectionChangedEvent;
+    else ::new (memory) nGZEvent::cConnectionChangedEvent;
     std::memcpy(memory + 4, fields + 4, kRoom - 4);
 }
 
@@ -181,5 +182,38 @@ DIFF_TEST(EventFaces_ScalarEvent, 0x1576c0)
 // The connection event's table against 0xda239c (slots 0x1aa749, 0x1aa849, 0x1aafc5, 0x1aac22, 0x1aadf2, 0x1aaab0).
 DIFF_TEST(EventFaces_ConnectionChangedEvent, 0x1aafc5)
 {
-    Run(ctx, Face{"cConnectionChangedEvent", 0xda239c, 0x18, nGZEvent::OwnConnectionChangedEventVTable(), true}, 0x1aafc5);
+    Run(ctx, Face{"cConnectionChangedEvent", 0xda239c, 0x18, nGZEvent::cConnectionChangedEvent::OwnVTable(), true}, 0x1aafc5);
+}
+
+// The hook entry points of the connection event (cConnectionChangedEventAdapters, run on the game's memory): the deleting
+// destructor frees exactly sizeof(event) when bit 0 of the flags is set and never otherwise, answers the object, and
+// the other entry points copy the five words (Assign, CloneInto and the copy constructor build the same object as the
+// original's would).
+DIFF_TEST(EventFaces_ConnectionChangedEventAdapters, 0x1aa749)
+{
+    using nGZEvent::cConnectionChangedEvent;
+    using Adapters = nGZEvent::cConnectionChangedEventAdapters;
+    shape::DeleteRecorder deletes;
+    for (uint32_t flags : {0u, 1u, 2u, 3u}) {
+        ++ctx.cases;
+        void *const memory = ::operator new(sizeof(cConnectionChangedEvent));
+        auto *const event = ::new (memory) cConnectionChangedEvent(1, nullptr, nullptr, 7, 9);
+        deletes.Begin();
+        void *const answer = Adapters::DeletingDestructor(event, nullptr, flags);
+        deletes.End();
+        const bool freed = deletes.Count() == 1 && deletes.Is(0, memory, sizeof(cConnectionChangedEvent));
+        if (answer != memory) ctx.Fail("adapter deleting destructor flags %u: answered another object", flags);
+        if ((flags & 1) != 0 ? !freed : deletes.Count() != 0)
+            ctx.Fail("adapter deleting destructor flags %u: %d deletes (freed size right: %d)", flags, deletes.Count(), freed);
+        deletes.Release();
+        if ((flags & 1) == 0) ::operator delete(memory, sizeof(cConnectionChangedEvent));
+    }
+    cConnectionChangedEvent source(1, nullptr, nullptr, 7, 9);
+    alignas(8) uint8_t room[sizeof(cConnectionChangedEvent)];
+    auto *const cloned = static_cast<cConnectionChangedEvent *>(Adapters::CloneInto(&source, nullptr, room));
+    auto *const copied = Adapters::CopyConstruct(reinterpret_cast<cConnectionChangedEvent *>(room), nullptr, &source);
+    ++ctx.cases;
+    if (cloned != static_cast<void *>(room) || copied != static_cast<void *>(room) || cloned->mSourceEvent != 7 ||
+        cloned->mTargetEvent != 9 || cloned->mDisconnected != 1)
+        ctx.Fail("adapter CloneInto / CopyConstruct: wrong object or fields");
 }

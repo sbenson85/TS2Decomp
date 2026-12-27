@@ -207,10 +207,16 @@ struct AllocatorServiceScope {
 
 // The manager's own slots that the members call through `this` and the persist face (gPatch: over each route's own copies).
 uint32_t __fastcall MgrAddRef(Mgr *m, void *) { Ev({evMgr, 1}); return ++m->mRefCount; }
+uint32_t CursorTag(const Mgr *m)
+{
+    if (!m->mCursor._Ptr) return 0xc001u;
+    if (m->mCursor == m->mHoodsById.end()) return 0xc002u;
+    return m->mCursor->first;
+}
+
 void *__fastcall MgrNext(Mgr *m, void *)
 {
-    auto *cursor = m->mCursor; // a heap node: logged as its id (or a marker)
-    Ev({evMgr, 8, cursor == nullptr ? 0xc001 : cursor->mIsNil ? 0xc002 : *reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(cursor) + 0x10)});
+    Ev({evMgr, 8, CursorTag(m)});
     return &S(kHood0);
 }
 uint32_t __fastcall MgrLoad(Mgr *, void *) { Ev({evMgr, 3}); return 1; }
@@ -219,19 +225,6 @@ uint32_t __fastcall FaceSetKey(void *face, void *, const uint32_t *key)
 {
     Ev({evMgr, 0x104, Norm(uint32_t(uintptr_t(face))), key[0], key[1], key[2], key[3]});
     return 1;
-}
-
-// The in-order successor of a map node (the test's own oracle for placing the cursor).
-NeighborhoodTreeNode *TreeNext(NeighborhoodTreeNode *node)
-{
-    if (!node->mRight->mIsNil) {
-        node = node->mRight;
-        while (!node->mLeft->mIsNil) node = node->mLeft;
-        return node;
-    }
-    NeighborhoodTreeNode *parent;
-    while (!(parent = node->mParent)->mIsNil && node == parent->mRight) node = parent;
-    return parent;
 }
 
 const char *const kNames[] ={"alpha", "Bravo", "charlie", "DELTA", "a name longer than fifteen chars", "echo", "foxtrot"};
@@ -281,7 +274,7 @@ void Build(uint32_t seed, uint32_t fill)
     gW.alive = true;
     m->mRefCount = r() % 4;
     m->mNextId = r();
-    m->mCursor = nullptr;
+    m->mCursor = HoodIdMap::iterator{};
     auto hood = [&]() -> void * { return &w.fakes[kHood0 + r() % kHoods]; };
     if (fill & fIds) {
         const unsigned count = r() % 8;
@@ -348,8 +341,7 @@ void Capture(Blob &b, bool alive = true)
         b.push_back(0xc0e0);
         CaptureList(b, m->mHoods);
         // The cursor: the id of its node, or a marker for the head.
-        auto *cursor = m->mCursor;
-        b.push_back(cursor == nullptr ? 0xc001 : cursor->mIsNil ? 0xc002 : *reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(cursor) + 0x10));
+        b.push_back(CursorTag(m));
     } else {
         for (unsigned f = 0; f < kFaces; ++f) b.push_back(VtCode(f, shape::Word(w.work.bytes, kFaceOffset[f])));
         b.push_back(shape::Word(w.work.bytes, 0xc));
@@ -461,8 +453,8 @@ DIFF_TEST(NeighborhoodManager_Create, 0x4a3f20)
             out.push_back(m->mHoodsById.begin() == m->mHoodsById.end());
             out.push_back(uint32_t(m->mHoodsByName.size()));
             out.push_back(m->mHoodsByName.begin() == m->mHoodsByName.end());
-            out.push_back(m->IdHead()->mIsNil);
-            out.push_back(m->IdHead()->mColor);
+            out.push_back(m->mHoodsById.end()._Ptr->_Isnil);
+            out.push_back(m->mHoodsById.end()._Ptr->_Color);
         }
         Same(ctx, blobs[0], blobs[1], "Create", seed);
         // Bit 0 of the flags frees the block: a by the original deleting destructor, b through slot 20 of its own vtable, c by
@@ -626,12 +618,12 @@ DIFF_TEST(NeighborhoodManager_IdLookups, 0x4a5140)
             [&](std::mt19937 &rng) {
                 Mgr *m = M();
                 const unsigned pick = rng() % 4;
-                if (pick == 0) m->mCursor = m->IdHead();
-                else if (pick == 1) m->mCursor = m->IdHead()->mLeft;
+                if (pick == 0) m->mCursor = m->mHoodsById.end();
+                else if (pick == 1) m->mCursor = m->mHoodsById.begin();
                 else if (!m->mHoodsById.empty()) {
-                    m->mCursor = m->IdHead()->mLeft;
-                    for (unsigned steps = rng() % m->mHoodsById.size(); steps; --steps) m->mCursor = TreeNext(m->mCursor);
-                } else m->mCursor = m->IdHead();
+                    m->mCursor = m->mHoodsById.begin();
+                    for (unsigned steps = rng() % m->mHoodsById.size(); steps; --steps) ++m->mCursor;
+                } else m->mCursor = m->mHoodsById.end();
             },
             [&]() {
                 void *r = Run<void *(__thiscall *)(Mgr *)>(ctx, 0x4a5300, 0, NO_ADAPTER);

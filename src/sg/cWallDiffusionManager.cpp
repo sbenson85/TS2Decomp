@@ -2,11 +2,17 @@
 // constructor and destructors, the settings, the run's and segment's accessors, the Fixed16 helpers and the angle tests.
 // Row LD2h (lane 261110d): packed colours, neighbours, the simple passes. Row LD2i (lane 261110e): the propagation under
 // DiffuseMarked 0x40f0f0 (the MMX word spread a byte at a time, the segment's three spreads, the run's recursive walks).
+#include "sg/RoofFaces.h"
 #include "sg/cWallDiffusionManager.h"
 
+#include "compgeom/Dot2.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZUnknown.h"
+#include "ifaces/cIPartitionManager.h"
+#include "ifaces/cITSSGSystem.h"
+#include "world/WorldStructureQueries.h"
+#include "world/cWallGraph.h"
 #include "rz/GameAllocator.h"
 #include "sg/cDiffusionManager.h"
 #include "sg/cImageData.h"
@@ -19,6 +25,7 @@
 #include "world/cWallSection.h"
 #include "world/cWallVertex.h"
 #include "world/cWorldDB.h"
+#include "rz/StaticGetters.h"
 
 #include <cmath>
 #include <cstring>
@@ -391,7 +398,7 @@ bool WallDiffusionSegment::SpreadWithin(float distance)
 
 // ---- the run ----------------------------------------------------------------------------------------------------------
 
-WallDiffusionRun::WallDiffusionRun() : mPrev(-1), mNext(-1), mAngle(0.0f), mDiagonal(0), mFlag19(0), mFlag1A(0), mFlag1B(0)
+WallDiffusionRun::WallDiffusionRun() : mPrev(-1), mNext(-1), mAngle(0.0f), mDiagonal(0), mBright(0), mVisited(0), mNextDone(0)
 {
 }
 
@@ -408,7 +415,7 @@ uint32_t *WallDiffusionRun::BackLocation() { return (mSegments.data() + mSegment
 uint32_t WallDiffusionRun::FrontCellQuery()
 {
     // The world's cell query (__cdecl: the location, 0).
-    return OriginalFunction<uint32_t(__cdecl *)(const uint32_t *, uint32_t), 0x7f2260>()(mSegments.data()->mLocation, 0);
+    return worldstructure::RoomAtWallSide(mSegments.data()->mLocation, 0);
 }
 
 uint32_t *WallDiffusionRun::LocationAt(uint32_t i) { return mSegments.data()[i].mLocation; }
@@ -548,19 +555,19 @@ void WallDiffusionRun::Neighbours(std::vector<WallDiffusionRun> *runs, uint32_t 
 
 void WallDiffusionRun::Walk(std::vector<WallDiffusionRun> *runs, uint8_t flag, uint8_t up)
 {
-    SetFlag19(flag);
+    SetBright(flag);
     for (uint32_t i = 0; i < static_cast<uint32_t>(SegmentCount()); ++i) {
         const WallSegmentRef *ref = up ? AboveAt(i) : BelowAt(i);
-        if (ref->IsValid()) RunAt(runs, ref->mRun)->SetFlag1A(0);
+        if (ref->IsValid()) RunAt(runs, ref->mRun)->SetVisited(0);
     }
     // Nothing here stops a cycle; the references above (below) name segments a level up (down), so there is none.
     for (uint32_t i = 0; i < static_cast<uint32_t>(SegmentCount()); ++i) {
         const WallSegmentRef *ref = up ? AboveAt(i) : BelowAt(i);
         if (!ref->IsValid()) continue;
         WallDiffusionRun *run = RunAt(runs, ref->mRun);
-        if (run->mFlag1A == 0) {
+        if (run->mVisited == 0) {
             run->Walk(runs, flag, up);
-            run->SetFlag1A(1);
+            run->SetVisited(1);
         }
     }
 }
@@ -568,12 +575,12 @@ void WallDiffusionRun::Walk(std::vector<WallDiffusionRun> *runs, uint8_t flag, u
 // ---- row LD2i: the propagation over the references --------------------------------------------------------------------
 
 namespace {
-// Both walks' first loop: every referenced run's mFlag1A cleared.
+// Both walks' first loop: every referenced run's mVisited cleared.
 void ClearReferenced(WallDiffusionRun &run, std::vector<WallDiffusionRun> *runs, uint8_t up)
 {
     for (uint32_t i = 0; i < static_cast<uint32_t>(run.SegmentCount()); ++i) {
         const WallSegmentRef *ref = RefAt(run, i, up);
-        if (ref->IsValid()) RunAt(runs, ref->mRun)->SetFlag1A(0);
+        if (ref->IsValid()) RunAt(runs, ref->mRun)->SetVisited(0);
     }
 }
 } // namespace
@@ -588,9 +595,9 @@ bool WallDiffusionRun::DiffuseWithin(std::vector<WallDiffusionRun> *runs, float 
         const WallSegmentRef *ref = RefAt(*this, i, up);
         if (!ref->IsValid()) continue;
         WallDiffusionRun *run = RunAt(runs, ref->mRun);
-        if (run->mFlag1A == 0) {
+        if (run->mVisited == 0) {
             rose |= run->DiffuseWithin(runs, distance, up, 1);
-            run->SetFlag1A(1);
+            run->SetVisited(1);
         }
     }
     return rose;
@@ -621,9 +628,9 @@ bool WallDiffusionRun::DiffuseBetween(std::vector<WallDiffusionRun> *runs, float
         const WallSegmentRef *ref = RefAt(*this, i, up);
         if (!ref->IsValid()) continue;
         WallDiffusionRun *run = RunAt(runs, ref->mRun);
-        if (run->mFlag1A == 0) {
+        if (run->mVisited == 0) {
             rose |= run->DiffuseBetween(runs, distance, up, 1);
-            run->SetFlag1A(1);
+            run->SetVisited(1);
         }
     }
     return rose;
@@ -648,9 +655,9 @@ bool WallDiffusionRun::Diffuse(std::vector<WallDiffusionRun> *runs, uint32_t ste
     return rose;
 }
 
-void WallDiffusionRun::SetFlag19Hook(uint8_t value) { SetFlag19(value); }
+void WallDiffusionRun::SetFlag19Hook(uint8_t value) { SetBright(value); }
 
-void WallDiffusionRun::SetFlag1AHook(uint8_t value) { SetFlag1A(value); }
+void WallDiffusionRun::SetFlag1AHook(uint8_t value) { SetVisited(value); }
 
 // ---- the manager ------------------------------------------------------------------------------------------------------
 
@@ -712,7 +719,7 @@ __declspec(noinline) void cWallDiffusionManager::AmbientPass()
         float ambient[3];
         WallDiffusionRun *run = mRuns.data() + i;
         run->SetPacked(AmbientFor(ambient, run));
-        mRuns.data()[i].SetFlag19(0);
+        mRuns.data()[i].SetBright(0);
     }
 }
 
@@ -948,11 +955,11 @@ uint32_t *SideWords(WallDiffusionRun &run, uint32_t segment, uint32_t half)
     return SegmentAt(run, static_cast<int32_t>(segment))->mPacked + half * 6;
 }
 
-// 0x19d250 (__cdecl, still the game's; also cLightingManagerEdges.cpp): a.y * b.y + a.x * b.x on the x87, at its
+// 0x19d250 (ours, compgeom/Dot2.cpp): a.y * b.y + a.x * b.x on the x87, at its
 // precision, in st0.
 double Dot2D87(const float *a, const float *b)
 {
-    return OriginalFunction<double(__cdecl *)(const float *, const float *), 0x19d250>()(a, b);
+    return nGZCompGeom::Dot2X87(a, b);
 }
 
 constexpr float kLightNear = 0x1.a36e2ep-14f; // 1e-4 (0xda74e0)
@@ -1082,16 +1089,16 @@ __declspec(noinline) bool WallDiffusionRun::Light(float intensity, float spread,
 
 namespace {
 
-// The partitions' service (0x20de97: cached in 0x10cc2b0, else the world's slot 39; cPartitionManager, not ours).
-void *Partitions() { return OriginalFunction<void *(__cdecl *)(), 0x20de97>()(); }
+// The partitions' service (0x20de97: cached in 0x10cc2b0, else the world's slot 39; rz/StaticGetters.h).
+void *Partitions() { return GetWallPartitions(); }
 
 // The world's cell query (__cdecl: the location, a flag).
 uint32_t CellQuery(const uint32_t *location, uint32_t flag)
 {
-    return OriginalFunction<uint32_t(__cdecl *)(const uint32_t *, uint32_t), 0x7f2260>()(location, flag);
+    return worldstructure::RoomAtWallSide(location, static_cast<int32_t>(flag));
 }
 
-nTSWorld::cIWorldDB *World() { return static_cast<nTSWorld::cIWorldDB *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()()); }
+nTSWorld::cIWorldDB *World() { return static_cast<nTSWorld::cIWorldDB *>(GetWorldDB()); }
 
 // The partitions' catalog id of the wall segments BuildAll looks for.
 constexpr uint32_t kWallSegmentId = 0x1d;
@@ -1188,30 +1195,29 @@ __declspec(noinline) void cWallDiffusionManager::BuildRuns(nTSWorld::cIWallSecti
 
 __declspec(noinline) void cWallDiffusionManager::BuildAll()
 {
-    void *const partitions = Partitions();
+    ifaces::cIPartitionManager *const partitions = As<ifaces::cIPartitionManager>(Partitions());
     for (const uint32_t kind : kLayerKinds) {
-        // receiver: the partitions (the layer of a kind, counted)
-        cIGZUnknown *const layer = RawSlot<40, cIGZUnknown *>(partitions, kind);
+        // The wall graph of a kind, counted.
+        nTSWorld::cIWallGraph *const layer = static_cast<nTSWorld::cIWallGraph *>(partitions->GraphForKind(kind));
         if (layer) layer->AddRef();
-        RawSlot<14, uint32_t>(layer); // receiver: the layer (null not checked: the original's)
-        const int32_t count = static_cast<int32_t>(RawSlot<15, uint32_t>(layer)); // receiver: the layer (its sections)
+        layer->ClearFlags(); // ORIGINAL-BUG: 0x4120d0 (BuildAll) does not check the graph for null after the counted test
+        const int32_t count = static_cast<int32_t>(layer->SectionCount());
         for (int32_t i = 0; i < count; ++i)
-            BuildRuns(RawSlot<11, nTSWorld::cIWallSection *>(layer, i)); // receiver: the layer (section i)
+            BuildRuns(layer->SectionAt(i));
         if (layer) layer->Release();
     }
-    cIGZUnknown *const layer = RawSlot<40, cIGZUnknown *>(partitions, 0u); // receiver: the partitions
+    nTSWorld::cIWallGraph *const layer = static_cast<nTSWorld::cIWallGraph *>(partitions->GraphForKind(0));
     if (layer) layer->AddRef();
-    RawSlot<14, uint32_t>(layer); // receiver: the layer
-    for (uint32_t i = 0; i < RawSlot<55, uint32_t>(partitions); ++i) { // receiver: the partitions (the segment count)
+    layer->ClearFlags(); // ORIGINAL-BUG: 0x4120d0 (BuildAll) does not check the graph of kind 0 for null
+    for (uint32_t i = 0; i < partitions->SegmentCount(); ++i) {
         // The record slot 56 fills: 0x18 bytes (0x81a130 writes six words, two positions). The original's frame shows
         // only 8 bytes before the next local it writes, but that local (the kinds) is dead by then: the size is the
         // callee's, not the frame's (an 8-byte buffer here let the game's slot 56 overwrite our return address).
-        uint32_t segment[6];
-        RawSlot<56, uint32_t>(partitions, segment, i); // receiver: the partitions (segment i)
-        if (RawSlot<50, uint32_t>(partitions, static_cast<const uint32_t *>(segment)) != kWallSegmentId)
-            continue; // receiver: the partitions (the segment's catalog id)
-        // receiver: the layer (the segment's section)
-        if (nTSWorld::cIWallSection *const section = RawSlot<12, nTSWorld::cIWallSection *>(layer, segment))
+        float segment[6];
+        partitions->GetSegment(segment, i); // segment i
+        if (partitions->GetWallId(segment) != kWallSegmentId)
+            continue; // the segment's catalog id
+        if (nTSWorld::cIWallSection *const section = layer->FindWall(segment)) // the segment's section
             BuildRuns(section);
     }
     if (layer) layer->Release();
@@ -1372,12 +1378,12 @@ __declspec(noinline) void cWallDiffusionManager::BlobPass()
 {
     for (uint32_t i = 0; i < static_cast<uint32_t>(mRuns.size()); ++i) {
         WallDiffusionRun *const run = RunAt(&mRuns, static_cast<int32_t>(i));
-        if (!run->mFlag19) continue;
+        if (!run->mBright) continue;
         float ambient[3];
         AmbientFor(ambient, run);
         if (run->mPrev >= 0) {
             WallDiffusionRun *const prev = RunAt(&mRuns, run->mPrev);
-            if (prev->mFlag19 != run->mFlag19 && WallAnglesQuarterApart(prev->mAngle, run->mAngle)) {
+            if (prev->mBright != run->mBright && WallAnglesQuarterApart(prev->mAngle, run->mAngle)) {
                 run->BlendRowAt(ambient, kBlendNear, 0);
                 run->BlendRowAt(ambient, kBlendNear, 1);
                 run->BlendRowAt(ambient, kBlendFar, 2);
@@ -1386,7 +1392,7 @@ __declspec(noinline) void cWallDiffusionManager::BlobPass()
         }
         if (run->mNext >= 0) {
             WallDiffusionRun *const next = RunAt(&mRuns, run->mNext);
-            if (next->mFlag19 != run->mFlag19 && WallAnglesQuarterApart(run->mAngle, next->mAngle)) {
+            if (next->mBright != run->mBright && WallAnglesQuarterApart(run->mAngle, next->mAngle)) {
                 const uint32_t last = static_cast<uint32_t>(run->SegmentCount()) * 4u - 1u;
                 run->BlendRowAt(ambient, kBlendNear, last);
                 run->BlendRowAt(ambient, kBlendNear, last - 1u);
@@ -1402,24 +1408,24 @@ __declspec(noinline) void cWallDiffusionManager::CollectBlobs(std::vector<Diffus
     out->clear();
     for (uint32_t i = 0; i < static_cast<uint32_t>(mRuns.size()); ++i) {
         WallDiffusionRun *const run = RunAt(&mRuns, static_cast<int32_t>(i));
-        run->SetFlag1A(0);
-        run->SetFlag1B(0);
+        run->SetVisited(0);
+        run->SetNextDone(0);
     }
     for (uint32_t i = 0; i < static_cast<uint32_t>(mRuns.size()); ++i) {
         WallDiffusionRun *const run = RunAt(&mRuns, static_cast<int32_t>(i));
         if (run->mNext >= 0) {
             WallDiffusionRun *const next = RunAt(&mRuns, run->mNext);
-            if (!run->mFlag1B && !(run->mFlag19 && next->mFlag19) && WallAnglesQuarterApart(run->mAngle, next->mAngle)) {
-                run->SetFlag1B(1);
-                next->SetFlag1A(1);
+            if (!run->mNextDone && !(run->mBright && next->mBright) && WallAnglesQuarterApart(run->mAngle, next->mAngle)) {
+                run->SetNextDone(1);
+                next->SetVisited(1);
                 AppendBlob(out, MakeBlob(run, next));
             }
         }
         if (run->mPrev >= 0) {
             WallDiffusionRun *const prev = RunAt(&mRuns, run->mPrev);
-            if (!run->mFlag1A && !(prev->mFlag19 && run->mFlag19) && WallAnglesQuarterApart(prev->mAngle, run->mAngle)) {
-                prev->SetFlag1B(1);
-                run->SetFlag1A(1);
+            if (!run->mVisited && !(prev->mBright && run->mBright) && WallAnglesQuarterApart(prev->mAngle, run->mAngle)) {
+                prev->SetNextDone(1);
+                run->SetVisited(1);
                 AppendBlob(out, MakeBlob(prev, run));
             }
         }
@@ -1434,7 +1440,7 @@ constexpr float kWeightHalf = 0.5f;   // 0xd9c694
 constexpr double kHalfStep = 0.5;     // 0xda1870
 constexpr float kFloorOffset = 0.125f; // PointAlong's offset, pushed as 0x3e000000
 
-void *SceneGraphSystem() { return OriginalFunction<void *(__cdecl *)(), 0x20defb>()(); }
+void *SceneGraphSystem() { return nTSSG::GetCachedSgSystem(); }
 
 // BlendLightMap 0x40f390 and BlendFloors 0x40f1c0 alike: `sample(out, position)` is the light map's slot 16 or the floor
 // colours' slot 23. Both write exactly the 12-byte colour at out (the image's bodies store out+0, +4, +8 and nothing
@@ -1473,7 +1479,7 @@ template <class Sample> bool BlendHalves(WallDiffusionRun *run, float weight, Sa
 __declspec(noinline) bool WallDiffusionRun::BlendLightMap(float weight)
 {
     cILightMapManager *const lights =
-        static_cast<cILightMapManager *>(RawSlot<48, void *>(SceneGraphSystem())); // receiver: nTSSG::cTSSGSystem
+        static_cast<cILightMapManager *>(As<ifaces::cITSSGSystem>(SceneGraphSystem())->GetLightMapManager());
     if (lights) lights->AddRef();
     // ORIGINAL-BUG: a null light map is not checked before its slot 16 (0x40f4d7): a run with a segment to blend crashes.
     const bool changed =
@@ -1492,7 +1498,7 @@ __declspec(noinline) void cWallDiffusionManager::Blend(float bright, float dark)
 {
     for (uint32_t r = 0; r < static_cast<uint32_t>(mRuns.size()); ++r) {
         WallDiffusionRun *const run = mRuns.data() + r;
-        const float weight = run->mFlag19 ? bright : dark;
+        const float weight = run->mBright ? bright : dark;
         if (weight != 0.0f && run->BlendLightMap(weight)) mMarkedRuns.insert(static_cast<int32_t>(r));
     }
 }
@@ -1501,7 +1507,7 @@ __declspec(noinline) void cWallDiffusionManager::BlendUnlit(float bright, float 
 {
     for (uint32_t r = 0; r < static_cast<uint32_t>(mRuns.size()); ++r) {
         WallDiffusionRun *const run = mRuns.data() + r;
-        const float weight = run->mFlag19 ? bright : dark;
+        const float weight = run->mBright ? bright : dark;
         if (weight != 0.0f && run->BlendFloors(floors, weight)) mMarkedRuns.insert(static_cast<int32_t>(r));
     }
 }
@@ -1720,7 +1726,7 @@ __declspec(noinline) void cWallDiffusionManager::ApplyLights(cILightMapManager *
                 const int32_t rest = h % w;
                 if (static_cast<int32_t>(static_cast<uint32_t>(h) - static_cast<uint32_t>(rest)) != h) continue;
                 // receiver: the partitions service (0x20de97's object): the catalog id of the piece.
-                const uint32_t kind = RawSlot<50, uint32_t>(partitions, key.v);
+                const uint32_t kind = As<ifaces::cIPartitionManager>(partitions)->GetWallId(key.v);
                 const float uStep = DivSs(kSpanU, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(w) - 1u)));
                 const float vStep = DivSs(kSpanV, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(w3) - 1u)));
                 const int32_t rows = h < w3 ? h : w3;

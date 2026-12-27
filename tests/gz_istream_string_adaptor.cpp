@@ -1,10 +1,9 @@
 // Differential tests for cIStreamStringBehaviourAdaptor (src/gz/cIStreamStringBehaviourAdaptor.cpp, lane QQ): the
 // cRZIStream the scene-graph factory's Read (0xa4d750) wraps a record's cIGZIStream in. The constructor is inlined into
 // that Read, so the original side builds its object as Read does: cRZIStream's base constructor 0x1b4d6d, the image's
-// table 0xe6c648, the inner stream at +0x10 and its AddRef. Ours runs Construct (whose stored table word is checked
-// against the image's), then takes our own table (OwnVTable, the face an image-free program stores) so every slot runs
-// our members. Both sides then run the same random script through the object's table, slot by slot, over the test's own
-// fakes:
+// table 0xe6c648, the inner stream at +0x10 and its AddRef. Ours constructs the real class in the same block (its table
+// is ours, paired with 0xe6c648 in tests/vt_pairs.cpp, so every slot runs our members). Both sides then run the same
+// random script through the object's table, slot by slot, over the test's own fakes:
 // - an inner stream (24 slots, every call logged with its arguments): QueryInterface answers by a rule and gives a
 //   sentinel, AddRef / Release count, Skip answers a scripted word, the raw read (17) serves bytes from a script or
 //   refuses (filling the target with a fixed byte: what a target holds when nothing wrote it is per side),
@@ -20,9 +19,11 @@
 #include "game/vtable.h"
 
 #include "gz/cIStreamStringBehaviourAdaptor.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -141,8 +142,14 @@ uint32_t Tag(const void *p)
 
 void LogObject()
 {
-    const A *a = reinterpret_cast<const A *>(gObject);
-    Log({0x40, Tag(a->mVTable), a->mRefCount, a->mSkipByteSwap, Tag(a->mOwner), Tag(a->mInner),
+    // The cRZIStream part's words (table, count, byte-order flag, owner), then the inner stream.
+    const void *table, *owner, *inner;
+    uint32_t refs;
+    std::memcpy(&table, gObject, sizeof(table));
+    std::memcpy(&refs, gObject + 4, sizeof(refs));
+    std::memcpy(&owner, gObject + 0xc, sizeof(owner));
+    std::memcpy(&inner, gObject + 0x10, sizeof(inner));
+    Log({0x40, Tag(table), refs, gObject[8], Tag(owner), Tag(inner),
          uint32_t(gInner.refs), uint32_t(gOwner.refs)});
 }
 
@@ -182,18 +189,17 @@ std::vector<uint32_t> RunSide(bool original, difftest::Context &ctx, uint32_t se
         ctx.Original<void *(__thiscall *)(void *)>(kBaseCtor)(gObject);
         gBaseTable = *reinterpret_cast<void **>(gObject);
         *reinterpret_cast<const void **>(gObject) = ctx.image.At(A::kVTable);
-        reinterpret_cast<A *>(gObject)->mInner = &gInner;
+        const void *inner = &gInner;
+        std::memcpy(gObject + 0x10, &inner, sizeof(inner));
         gInner.AddRef();
         gOwnTable = ctx.image.At(A::kVTable);
     } else {
-        A *a = reinterpret_cast<A *>(gObject);
-        const void *ret = a->Construct(&gInner);
-        Log({0x41, ret == gObject ? 1u : 0u, a->mVTable == ctx.image.At(A::kVTable) ? 1u : 0u});
-        gOwnTable = A::OwnVTable();
-        gBaseTable = cRZIStream::VTable();
-        a->mVTable = gOwnTable;
+        A *a = new (gObject) A(reinterpret_cast<cIGZIStream *>(&gInner));
+        Log({0x41, static_cast<void *>(a) == gObject ? 1u : 0u});
+        gOwnTable = vtpair::OurTable(A::kVTable);
+        gBaseTable = cRZIStream::OwnVTable();
     }
-    if (original) Log({0x41, 1u, 1u}); // the original's "constructor" is the factory's inline sequence above
+    if (original) Log({0x41, 1u}); // the original's "constructor" is the factory's inline sequence above
     LogObject();
     Log({Slot<U32>(1)}); // the reference the factory's holder takes
 

@@ -395,7 +395,7 @@ void Operate(difftest::Context &ctx, const Makers &m, int k, std::mt19937 &rng)
         float params[9];
         for (float &p : params) p = -7.0f;
         const uint32_t unused = rng();
-        if (KindOf(n) != kAmbientFromLightMap) n->GetParams(params, unused); // its own reads the light map (none here)
+        if (KindOf(n) != kAmbientFromLightMap) n->GetParams(params, reinterpret_cast<const ShaderFrame *>(unused)); // its own reads the light map (none here)
         NoteFloats("params", params, 9);
         sgfx::NoteText("name", n->GetLightName()); // null until op 4 names the light
         NoteFloats("constants", {n->GetFalloff(), n->GetRange(), n->GetConeAngle(), n->GetConeFalloffAngle()});
@@ -700,7 +700,7 @@ DIFF_TEST(SG_StandardLights_Events, kAmbientFactory)
             default: {
                 drawfx::Note("event count", n->GetEventCount());
                 const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 3 ? event : 0x5678u);
-                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+                drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
                 break;
             }
             }

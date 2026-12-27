@@ -1,52 +1,44 @@
 // nTSSG::cTSSGSystem: resource lookups and the save state (lane IR). See src/sg/cTSSGSystem.h.
-#include "sg/cTSSGSystem.h"
-
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cGZPersistResourceManager.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZPersistDBRecord.h"
+#include "ifaces/cIGZPersistDBSegment.h"
+#include "ifaces/cIGZPersistResourceManager.h"
+#include "ts/cTSObjectFileRef.h"
+#include "ifaces/cITSPersistDBRecord.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cTSSimulator.h"
+#include "rz/StaticGetters2.h"
 #include "rz/StringKeyParser.h"
 #include "rz/cRZString.h"
+#include "sg/cAnimResourceConst.h"
+#include "sg/cICustomAnimTimer2.h"
+#include "sg/cITSCameraControllerManager.h"
+#include "sg/cSceneDBAnimSystem.h"
+#include "sg/cTSCameraGenericController.h"
+#include "sg/cTSSGSystem.h"
+#include "sg/cTSSGSystemRefs.h"
 
 #include <cstring>
-#include <new>
-#include <string>
 
 namespace {
 
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
-
-void *VirtualBase(void *object, uint32_t vbptr, int entry)
-{
-    auto *at = static_cast<uint8_t *>(object) + vbptr;
-    const int32_t *table = *reinterpret_cast<int32_t *const *>(at);
-    return at + table[entry];
-}
-
-// The object's own slots the code below reaches through its vtable.
-enum : int {
-    kSelfFindAnim = 25,
-    kSelfClockTarget = 52,
-    kSelfLoadEntry = 76,
-    kSelfSaveEntry = 77,
-    kSelfReadState = 96,
-    kSelfWriteState = 97,
-    kSelfFindPersist = 98,
-};
+using nGZSceneDBAnim::cIAnimResource;
+using nGZSceneDBAnim::AnimKey;
 
 // The save state's interface id and the stream type the persist service stores it as.
 constexpr uint32_t kStateIid = 0xba353ce1;
 constexpr uint32_t kStateStreamType = 0x3b2271c0;
 constexpr uint32_t kStateVersion = 4;
 // The class name written into the state (game text, 11 characters).
-constexpr uint32_t kClassName = 0xdaf02c;
+constexpr char kClassName[] = "cTSSGSystem";
 constexpr uint32_t kClassNameLength = 11;
 // The three entries Save and Load handle, in order (game text).
-constexpr uint32_t kEntryNames[] = {0xdae79c, 0xda62fc, 0xdae7a4};
+constexpr const char *kEntryNames[] = {"live", "build", "CameraMan"};
 // The neighbourhood animation record: the name the group comes from (game text, 19 characters) and the key type.
-constexpr uint32_t kNeighborhoodName = 0xdaefdc;
+constexpr char kNeighborhoodName[] = "NeighborhoodManager";
 constexpr uint32_t kNeighborhoodNameLength = 19;
 constexpr uint32_t kNeighborhoodKeyType = 0x8cc0a14b;
 // Entry records: the group-key type, the record type, the interfaces the entries read and write.
@@ -59,12 +51,6 @@ constexpr uint32_t kResourceKey0 = 0xfb00791e;
 constexpr uint32_t kResourceKey1 = 0x1c0532fa;
 constexpr uint32_t kResourceType = 0x7b007916;
 
-// Stream slots: 8 and 9 read or write a dword (by address when reading), 15 a cIGZString.
-constexpr int kStreamDword8 = 8;
-constexpr int kStreamDword = 9;
-constexpr int kStreamGroup = 11;
-constexpr int kStreamString = 15;
-
 // An interface reference released (slot 2) when it goes.
 struct Held {
     void *object = nullptr;
@@ -73,42 +59,9 @@ struct Held {
     Held &operator=(const Held &) = delete;
     ~Held()
     {
-        if (object) Call<2>(object);
+        if (object) As<cIGZUnknown>(object)->Release();
     }
 };
-
-// A cRZString on the stack, as the original builds one (game vtable, reference count 0).
-struct LocalString {
-    cRZString value;
-    explicit LocalString(const char *text = "", size_t length = 0)
-    {
-        value.mVTable = cRZString::VTable();
-        ::new (&value.mString) std::string(text, length);
-        value.mRefCount = 0;
-    }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { value.mString.~basic_string(); }
-};
-
-// The entry `name` of the object list (mRefB4: slot 35 its index, slot 36 the entry), and its record key.
-void *FindEntry(void *list, const char *name)
-{
-    return Call<36, void *>(list, Call<35>(list, name));
-}
-void EntryKey(uint32_t key[4], void *entry, uint32_t group)
-{
-    key[0] = kEntryKeyType;
-    key[1] = group;
-    key[2] = StringKeyParser::Crc24(Call<12, const char *>(entry), 1) & 0xffff;
-    key[3] = 0;
-}
-
-// The object slot 52 gives: its virtual base (table at +4, entry 2) takes the animation clock.
-void *ClockTarget(void *self) { return VirtualBase(Call<kSelfClockTarget, void *>(self), 4, 2); }
-
-// Releases a resource held through its virtual base (table at +4, entry 1).
-void ReleaseResource(void *object) { Call<2>(VirtualBase(object, 4, 1)); }
 
 } // namespace
 
@@ -116,26 +69,30 @@ namespace nTSSG {
 
 bool cTSSGSystem::FindAnimResource(const uint32_t *key, const char *name, uint32_t arg3, void **out, uint8_t force)
 {
-    const bool looked = Call<17, uint8_t>(mAnimSystem.mObject, key, name, out) != 0;
+    const AnimKey resourceKey{key[0], key[1]};
+    auto *resource = As<cIAnimResource>(*out);
+    const bool looked = mAnimSystem->FindResource(&resourceKey, name, &resource);
+    *out = resource;
     if (*out) {
-        if (Call<59, uint8_t>(*out)) ++mCacheHitsSlot59[mStatBucket];
+        if (resource->FlagBit1()) ++mCacheHitsFlagged[mStatBucket];
         else ++mCacheHits[mStatBucket];
     } else if (!looked || force) {
-        if (!Call<kSelfFindPersist, uint8_t>(this, key, name, out)) Call<14>(mAnimSystem.mObject, key);
+        if (!FindPersistResource(key, name, out)) mAnimSystem->AddKey(&resourceKey);
     }
-    if (*out) Call<15>(mAnimSystem.mObject, *out, arg3);
+    if (*out) mAnimSystem->AddCached(As<cIAnimResource>(*out), arg3);
     return *out != nullptr;
 }
 
 bool cTSSGSystem::FindPersistResource(const uint32_t *key, const char *name, void **out)
 {
     const uint32_t start = mStartupWatch.Elapsed();
-    uint32_t fullKey[4] = {kResourceKey0, kResourceKey1, key[0], key[1]};
+    const cGZPersistResourceKey fullKey = {kResourceKey0, kResourceKey1, key[0], key[1]};
     uint8_t flagged;
-    Call<7>(mPersistService.mObject, fullKey, kResourceType, out, &flagged);
+    As<ifaces::cITSPersistSystem>(mPersistService.mObject)->GetResourceSpeculative(&fullKey, kResourceType, out, &flagged);
     const uint32_t spent = mStartupWatch.Elapsed() - start;
     if (!*out) return false;
-    if (name && _stricmp(name, Call<17, const char *>(VirtualBase(*out, 4, 1))) != 0) {
+    if (name && _stricmp(name, As<cIAnimResource>(*out)->GetName()) != 0) {
+        // ORIGINAL-BUG: 0x24b4a2 drops the mismatched resource without Release.
         *out = nullptr;
         return false;
     }
@@ -151,19 +108,19 @@ bool cTSSGSystem::FindPersistResource(const uint32_t *key, const char *name, voi
 
 bool cTSSGSystem::LoadEntry(uint32_t group, const char *name)
 {
-    if (!mRefB4.mObject) return false;
-    void *entry = FindEntry(mRefB4.mObject, name);
+    if (!mViewService.mObject) return false;
+    auto *controllers = As<cITSCameraControllerManager>(mViewService.mObject);
+    auto *entry = controllers->GetController(controllers->FindController(name));
     if (!entry) return false;
-    uint32_t key[4];
-    EntryKey(key, entry, group);
+    const cGZPersistResourceKey key{kEntryKeyType, group, StringKeyParser::Crc24(entry->GetName(), 1) & 0xffffu, 0};
     bool loaded = false;
     Held record;
-    void *persist = Call<3, void *>(mPersistService.mObject);
-    if (Call<39, uint8_t>(persist, key, &record.object, 0u)) {
+    void *persist = As<ifaces::cITSPersistSystem>(mPersistService.mObject)->GetResourceManager();
+    if (As<ifaces::cIGZPersistResourceManager>(persist)->OpenRecord(&key, &record.object, 0u)) {
         Held data;
-        if (Call<0, uint8_t>(record.object, kEntryReadIid, &data.object)) {
-            const uint8_t read = Call<11, uint8_t>(entry, data.object);
-            loaded = (read & Call<6, uint8_t>(record.object)) != 0;
+        if (As<cIGZUnknown>(record.object)->QueryInterface(kEntryReadIid, &data.object)) {
+            const uint8_t read = entry->LoadState(As<ifaces::cIGZIStream>(data.object));
+            loaded = (read & As<ifaces::cIGZPersistDBRecord>(record.object)->Close()) != 0;
         }
     }
     return loaded;
@@ -171,21 +128,21 @@ bool cTSSGSystem::LoadEntry(uint32_t group, const char *name)
 
 bool cTSSGSystem::SaveEntry(uint32_t group, const char *name)
 {
-    if (!mRefB4.mObject) return false;
-    void *entry = FindEntry(mRefB4.mObject, name);
+    if (!mViewService.mObject) return false;
+    auto *controllers = As<cITSCameraControllerManager>(mViewService.mObject);
+    auto *entry = controllers->GetController(controllers->FindController(name));
     if (!entry) return false;
-    uint32_t key[4];
-    EntryKey(key, entry, group);
+    const cGZPersistResourceKey key{kEntryKeyType, group, StringKeyParser::Crc24(entry->GetName(), 1) & 0xffffu, 0};
     bool saved = false;
     Held holder;
-    if (Call<34, uint8_t>(mPersistService.mObject, key, kEntryRecordType, &holder.object)) {
+    if (As<ifaces::cITSPersistSystem>(mPersistService.mObject)->FindSegment(&key, kEntryRecordType, &holder.object)) {
         Held record;
-        if (Call<22, uint8_t>(holder.object, key, &record.object, 2u)) {
+        if (As<ifaces::cIGZPersistDBSegment>(holder.object)->OpenRecord(&key, &record.object, 2u)) {
             Held data;
-            if (Call<0, uint8_t>(record.object, kEntryWriteIid, &data.object))
-                saved = Call<10, uint8_t>(entry, data.object) != 0;
-            Call<24>(holder.object, record.object);
-            Call<10>(holder.object);
+            if (As<cIGZUnknown>(record.object)->QueryInterface(kEntryWriteIid, &data.object))
+                saved = entry->SaveState(As<ifaces::cIGZOStream>(data.object));
+            As<ifaces::cIGZPersistDBSegment>(holder.object)->CloseRecord(As<ifaces::cIGZPersistDBRecord>(record.object));
+            As<ifaces::cIGZPersistDBSegment>(holder.object)->Flush();
         }
     }
     return saved;
@@ -193,27 +150,31 @@ bool cTSSGSystem::SaveEntry(uint32_t group, const char *name)
 
 bool cTSSGSystem::Save(void *stream)
 {
-    for (uint32_t name : kEntryNames)
-        Call<kSelfSaveEntry>(this, Call<kStreamGroup>(stream), GameAddress<const char>(name));
+    auto *file = As<cITSObjectFileRef>(stream);
+    for (const char *name : kEntryNames)
+        SaveEntry(file->GetGroup(), name);
     Held state;
-    Call<70>(mPersistService.mObject, kStateStreamType, &state.object);
-    const bool written = Call<kSelfWriteState, uint8_t>(this, Call<3, void *>(state.object)) != 0;
-    Call<71>(mPersistService.mObject, stream, state.object, kStateIid, 0u, 0u);
+    As<ifaces::cITSPersistSystem>(mPersistService.mObject)->CreateRecord(kStateStreamType, &state.object);
+    const bool written = WriteState(As<ifaces::cITSPersistDBRecord>(state.object)->GetOStream());
+    As<ifaces::cITSPersistSystem>(mPersistService.mObject)->CommitRecordToFileRef(
+        file, As<ifaces::cITSPersistDBRecord>(state.object), kStateIid, 0u, nullptr);
     return written;
 }
 
 bool cTSSGSystem::Load(void *stream)
 {
-    for (uint32_t name : kEntryNames)
-        Call<kSelfLoadEntry>(this, Call<kStreamGroup>(stream), GameAddress<const char>(name));
+    auto *file = As<cITSObjectFileRef>(stream);
+    for (const char *name : kEntryNames)
+        LoadEntry(file->GetGroup(), name);
     Held state;
-    if (Call<69, uint8_t>(mPersistService.mObject, stream, kStateIid, 0u, kStateStreamType, &state.object, 0u)) {
-        Call<kSelfReadState>(this, Call<4, void *>(state.object));
+    if (As<ifaces::cITSPersistSystem>(mPersistService.mObject)->OpenRecordFromFileRef(
+            file, kStateIid, 0u, kStateStreamType, &state.object, nullptr)) {
+        ReadState(As<ifaces::cITSPersistDBRecord>(state.object)->GetIStream());
     } else {
-        void *household = OriginalFunction<void *(__cdecl *)(), 0x20df9a>()();
-        const int32_t counter = Call<18, int32_t>(household) * 50;
+        void *simulator = GetCachedSimulator();
+        const int32_t counter = int32_t(As<ifaces::cTSSimulator>(simulator)->GetSimulationTicks() * 50u);
         mCounter194 = counter;
-        Call<2>(ClockTarget(this), counter);
+        As<cICustomAnimTimer2>(GetAnimTimer())->Reset(counter);
         mCounter198 = 0;
     }
     return true;
@@ -221,58 +182,61 @@ bool cTSSGSystem::Load(void *stream)
 
 bool cTSSGSystem::ReadState(void *stream)
 {
-    uint32_t iid, version;
-    Call<kStreamDword>(stream, &iid);
-    Call<kStreamDword>(stream, &version);
-    LocalString name;
-    Call<kStreamString>(stream, &name.value);
-    int32_t counter;
-    Call<kStreamDword8>(stream, &counter);
+    auto *input = As<ifaces::cIGZIStream>(stream);
+    uint32_t iid = 0;
+    uint32_t version = 0;
+    input->GetUint32(&iid);
+    input->GetUint32(&version);
+    cRZString name;
+    input->GetGZStr(&name);
+    int32_t counter = 0;
+    input->GetSint32(&counter);
     mCounter194 = counter;
-    Call<2>(ClockTarget(this), counter);
+    As<cICustomAnimTimer2>(GetAnimTimer())->Reset(counter);
     mCounter198 = 0;
     if (version < 3) return true;
 
-    int32_t offset;
-    Call<kStreamDword>(stream, &offset);
-    const int32_t clock = Call<33, int32_t>(mAnimSystem.mObject);
-    Call<20>(mAnimSystem.mObject, offset + clock);
+    uint32_t offset = 0;
+    input->GetUint32(&offset);
+    const uint32_t clock = mAnimSystem->CacheLimit();
+    mAnimSystem->SetCacheLimit(offset + clock);
     void *resource = nullptr;
     uint32_t key[2] = {0, 0};
-    uint32_t count;
-    Call<kStreamDword>(stream, &count);
+    uint32_t count = 0;
+    input->GetUint32(&count);
     if (version < 4) {
-        for (uint32_t i = 0; i < count; ++i) Call<kStreamDword>(stream, &key[0]);
+        for (uint32_t i = 0; i < count; ++i) input->GetUint32(&key[0]);
     } else {
         for (uint32_t i = 0; i < count; ++i) {
-            Call<kStreamDword>(stream, &key[0]);
-            Call<kStreamDword>(stream, &key[1]);
+            input->GetUint32(&key[0]);
+            input->GetUint32(&key[1]);
             if (void *old = resource) {
                 resource = nullptr;
-                ReleaseResource(old);
+                ReleaseVirtual(old, 4);
             }
-            Call<kSelfFindAnim>(this, key, static_cast<const char *>(nullptr), 0u, &resource, 0u);
+            FindAnimResource(key, nullptr, 0u, &resource, 0u);
         }
     }
-    Call<20>(mAnimSystem.mObject, clock);
-    if (resource) ReleaseResource(resource);
+    mAnimSystem->SetCacheLimit(clock);
+    if (resource) ReleaseVirtual(resource, 4);
     return true;
 }
 
 bool cTSSGSystem::WriteState(void *stream)
 {
-    Call<kStreamDword>(stream, kStateIid);
-    Call<kStreamDword>(stream, kStateVersion);
-    LocalString name(GameAddress<const char>(kClassName), kClassNameLength);
-    Call<kStreamString>(stream, &name.value);
-    Call<kStreamDword8>(stream, Call<11>(ClockTarget(this)));
-    Call<kStreamDword>(stream, Call<34>(mAnimSystem.mObject));
-    Call<kStreamDword>(stream, Call<36>(mAnimSystem.mObject));
-    for (void *item = Call<19, void *>(mAnimSystem.mObject); item; item = Call<61, void *>(item)) {
+    auto *output = As<ifaces::cIGZOStream>(stream);
+    output->SetUint32(kStateIid);
+    output->SetUint32(kStateVersion);
+    cRZString name(kClassName, kClassNameLength);
+    output->SetGZStr(&name);
+    output->SetSint32(As<cICustomAnimTimer2>(GetAnimTimer())->GetTicks());
+    output->SetUint32(mAnimSystem->CachedBytes());
+    output->SetUint32(mAnimSystem->CachedCount());
+    for (auto *item = mAnimSystem->CachedTail(); item; item = item->PreviousLink()) {
         uint32_t key[2];
-        Call<32>(item, key);
-        Call<kStreamDword>(stream, key[0]);
-        Call<kStreamDword>(stream, key[1]);
+        item->InstanceAndResource(key);
+        output->SetUint32(key[0]);
+        output->SetUint32(key[1]);
     }
     return true;
 }
@@ -281,52 +245,53 @@ void cTSSGSystem::LoadNeighborhoodAnimation()
 {
     uint32_t group;
     {
-        LocalString name(GameAddress<const char>(kNeighborhoodName), kNeighborhoodNameLength);
-        group = Call<11>(mPersistService.mObject, &name.value);
+        cRZString name(kNeighborhoodName, kNeighborhoodNameLength);
+        group = As<ifaces::cITSPersistSystem>(mPersistService.mObject)->GetGroupIdForPath(&name);
     }
-    uint32_t key[4] = {kNeighborhoodKeyType, group, kNeighborhoodKeyType, 0};
+    const cGZPersistResourceKey key = {kNeighborhoodKeyType, group, kNeighborhoodKeyType, 0};
     Held holder;
-    if (Call<34, uint8_t>(mPersistService.mObject, key, kEntryRecordType, &holder.object)) {
+    if (As<ifaces::cITSPersistSystem>(mPersistService.mObject)->FindSegment(&key, kEntryRecordType, &holder.object)) {
         Held record;
-        void *persist = Call<3, void *>(mPersistService.mObject);
-        if (Call<39, uint8_t>(persist, key, &record.object, 0u)) {
+        void *persist = As<ifaces::cITSPersistSystem>(mPersistService.mObject)->GetResourceManager();
+        if (As<ifaces::cIGZPersistResourceManager>(persist)->OpenRecord(&key, &record.object, 0u)) {
             Held data;
-            if (Call<0, uint8_t>(record.object, kEntryReadIid, &data.object)) Call<27>(mAnimSystem.mObject, data.object);
-            Call<6>(record.object);
+            if (As<cIGZUnknown>(record.object)->QueryInterface(kEntryReadIid, &data.object))
+                mAnimSystem->Read(As<ifaces::cIGZIStream>(data.object));
+            As<ifaces::cIGZPersistDBRecord>(record.object)->Close();
         }
     }
-    uint8_t scratch[32];
-    Call<40>(mAnimSystem.mObject, scratch);
+    int32_t scratch[8];
+    mAnimSystem->PredictiveHistogram(scratch);
 }
 
 void cTSSGSystem::SaveNeighborhoodAnimation()
 {
     uint32_t group;
     {
-        LocalString name(GameAddress<const char>(kNeighborhoodName), kNeighborhoodNameLength);
-        group = Call<11>(mPersistService.mObject, &name.value);
+        cRZString name(kNeighborhoodName, kNeighborhoodNameLength);
+        group = As<ifaces::cITSPersistSystem>(mPersistService.mObject)->GetGroupIdForPath(&name);
     }
-    uint32_t key[4] = {kNeighborhoodKeyType, group, kNeighborhoodKeyType, 0};
+    const cGZPersistResourceKey key = {kNeighborhoodKeyType, group, kNeighborhoodKeyType, 0};
     Held holder;
-    if (!Call<34, uint8_t>(mPersistService.mObject, key, kEntryRecordType, &holder.object)) return;
+    if (!As<ifaces::cITSPersistSystem>(mPersistService.mObject)->FindSegment(&key, kEntryRecordType, &holder.object)) return;
     Held record;
-    if (!Call<22, uint8_t>(holder.object, key, &record.object, 2u)) {
+    if (!As<ifaces::cIGZPersistDBSegment>(holder.object)->OpenRecord(&key, &record.object, 2u)) {
         if (void *old = record.object) {
             record.object = nullptr;
-            Call<2>(old);
+            As<cIGZUnknown>(old)->Release();
         }
-        Call<23>(holder.object, key, &record.object);
+        As<ifaces::cIGZPersistDBSegment>(holder.object)->CreateNewRecord(&key, &record.object);
     }
     if (record.object) {
         Held data;
-        if (Call<0, uint8_t>(record.object, kEntryWriteIid, &data.object)) {
-            Call<28>(mAnimSystem.mObject, data.object);
-            uint8_t scratch[32];
-            Call<40>(mAnimSystem.mObject, scratch);
+        if (As<cIGZUnknown>(record.object)->QueryInterface(kEntryWriteIid, &data.object)) {
+            mAnimSystem->Write(As<ifaces::cIGZOStream>(data.object));
+            int32_t scratch[8];
+            mAnimSystem->PredictiveHistogram(scratch);
         }
-        Call<24>(holder.object, record.object);
+        As<ifaces::cIGZPersistDBSegment>(holder.object)->CloseRecord(As<ifaces::cIGZPersistDBRecord>(record.object));
     }
-    Call<10>(holder.object);
+    As<ifaces::cIGZPersistDBSegment>(holder.object)->Flush();
 }
 
 } // namespace nTSSG

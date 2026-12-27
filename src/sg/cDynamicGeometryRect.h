@@ -27,7 +27,7 @@ struct cBounds {
     float mMax[3];
 };
 
-class cDynamicGeometryRect final : public cIGeometryRender {
+class cDynamicGeometryRect : public cIGeometryRender {
 public:
     cDynamicGeometryRect(); // 0xa43ec0
     ~cDynamicGeometryRect() override; // 0xa440f0 (slot 9: deleting 0xa44150)
@@ -38,7 +38,7 @@ public:
     bool IsSupported(uint32_t) override { return true; }    // 3 (folded 0x148260)
     uint32_t *GetFlags() override { return &mFlags; }       // 4 (folded 0x142840)
     uint32_t *GetDrawInfo(uint32_t) override { return mDrawInfo; } // 5 (folded 0xa441a0)
-    uint32_t Prepare(uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; } // 6 (folded 0x18a5b0)
+    uint32_t Prepare(uint32_t, nGZSceneGraph::cGeometryRenderContext *, nGZGraphic4::cIVertexDeclarationDX *, uint32_t) override { return 0; } // 6 (folded 0x18a5b0)
     void Begin(uint32_t index, cGeometryRenderContext *context, uint32_t first) override; // 7: 0xa44180
     uint32_t Render(uint32_t unused0, cGeometryRenderContext *context, uint8_t flag, uint32_t unused3) override; // 8: 0xa441b0
 

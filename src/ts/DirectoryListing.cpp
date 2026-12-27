@@ -1,9 +1,12 @@
 #include "rz/PathFileOps.h"
 #include "ts/DirectoryListing.h"
 
-#include "game/game.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
+#include "gz/cGZPersistResourceManager.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZString.h"
 #include "rz/DirectoryScan.h"
 #include "rz/StringKeyParser.h"
 #include "rz/cRZFileName.h"
@@ -13,51 +16,11 @@
 #include <string>
 
 #include <windows.h>
+#include "ifaces/cIGZPersistResourceManager.h"
 
 namespace {
 
-constexpr uint32_t kIatGetVolumeInformationA = 0xd9a220;
-
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-
-// The cache record's key: type, group, instance, resource.
-struct CacheKey {
-    uint32_t type, group, instance, resource;
-};
-
-// The default segment's slot 22 (OpenRecord) and the record's slots (2 Release, 6 Close, 7 Abort, 8 Read, 9 Write, 10
-// GetSize).
-uint8_t OpenRecord(void *store, const CacheKey *key, void **record, uint32_t mode)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, const CacheKey *, void **, uint32_t), 22>(store, key, record, mode);
-}
-uint8_t ReadRecord(void *record, void *out, uint32_t size)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, void *, uint32_t), 8>(record, out, size);
-}
-uint8_t WriteRecord(void *record, const void *data, uint32_t size)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, const void *, uint32_t), 9>(record, data, size);
-}
-uint32_t RecordSize(void *record)
-{
-    return VirtualCall<uint32_t(__thiscall *)(void *), 10>(record);
-}
-void CloseRecord(void *record)
-{
-    VirtualCall<uint8_t(__thiscall *)(void *), 6>(record);
-}
-void AbortRecord(void *record)
-{
-    VirtualCall<uint8_t(__thiscall *)(void *), 7>(record);
-}
-void ReleaseRecord(void *record)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(record);
-}
+constexpr IatSlot kIatGetVolumeInformationA = &ts2_rva_d9a220;
 
 void Append(std::vector<char> &block, const char *text, size_t size)
 {
@@ -66,35 +29,34 @@ void Append(std::vector<char> &block, const char *text, size_t size)
 
 } // namespace
 
-DirectoryListing::DirectoryListing(const cRZString *path, void *system) : mCursor(nullptr)
+DirectoryListing::DirectoryListing(const cRZString *path, ifaces::cIGZPersistResourceManager *system)
+    : mCursor(nullptr)
 {
-    mPath.Construct();
     // The persist system's default segment (primary slot 47) holds the cache.
-    void *store = system ? VirtualCall<void *(__thiscall *)(void *), 47>(system) : nullptr;
+    cIGZPersistDBSegment *store = system ? As<cIGZPersistDBSegment>(system->GetDefaultSegment()) : nullptr;
     mPath.mString = path->mString;
     if (!mPath.mString.empty()) {
         const char last = mPath.mString.back();
         if (last != '\\' && last != '/') mPath.mString.push_back('\\');
     }
 
-    CacheKey key{kCacheType, 0, StringKeyParser::Crc32(mPath.mString.c_str(), 1), 0};
+    const cGZPersistResourceKey key{kCacheType, 0, StringKeyParser::Crc32(mPath.mString.c_str(), 1), 0};
     uint32_t stamp = FolderStamp(&mPath);
     bool cached = false;
     if (store && stamp) {
-        void *record = nullptr;
-        if (OpenRecord(store, &key, &record, 1)) {
+        cIGZPersistDBRecord *record = nullptr;
+        if (store->OpenRecord(key, &record, 1)) {
             uint32_t stored = 0;
-            if (ReadRecord(record, &stored, 4) && stamp == stored) {
-                const uint32_t size = RecordSize(record) - 4;
+            if (static_cast<uint8_t>(record->ReadBytes(&stored, 4)) && stamp == stored) {
+                const uint32_t size = record->GetSize() - 4;
                 // Two bytes more than the record holds: zeros that end the last string and the block.
                 mBuffer.resize(size + 2);
-                if (mBuffer.empty() || ReadRecord(record, mBuffer.data(), size))
-                    cached = VirtualCall<uint8_t(__thiscall *)(void *, const char *, uint32_t, uint8_t), 9>(&mPath,
-                                 mBuffer.data(), 0xffffffffu, 0) != 0;
+                if (static_cast<uint8_t>(record->ReadBytes(mBuffer.data(), size)))
+                    cached = mPath.AsInterface()->IsEqual(mBuffer.data(), 0xffffffffu, false);
             }
-            CloseRecord(record);
+            record->Close();
         }
-        if (record) ReleaseRecord(record);
+        if (record) record->Release();
     }
 
     if (!cached) {
@@ -128,21 +90,19 @@ DirectoryListing::DirectoryListing(const cRZString *path, void *system) : mCurso
     }
 
     if (store && !cached && stamp) {
-        void *record = nullptr;
-        if (OpenRecord(store, &key, &record, 2)) {
-            if (WriteRecord(record, &stamp, 4) && WriteRecord(record, mBuffer.data(), static_cast<uint32_t>(mBuffer.size())))
-                CloseRecord(record);
+        cIGZPersistDBRecord *record = nullptr;
+        if (store->OpenRecord(key, &record, 2)) {
+            if (static_cast<uint8_t>(record->WriteBytes(&stamp, 4)) &&
+                static_cast<uint8_t>(record->WriteBytes(mBuffer.data(), static_cast<uint32_t>(mBuffer.size()))))
+                record->Close();
             else
-                AbortRecord(record);
+                record->Abort();
         }
-        if (record) ReleaseRecord(record);
+        if (record) record->Release();
     }
 }
 
-DirectoryListing::~DirectoryListing()
-{
-    mPath.Destruct(); // the vectors follow as members
-}
+DirectoryListing::~DirectoryListing() = default;
 
 bool DirectoryListing::First()
 {
@@ -156,33 +116,29 @@ bool DirectoryListing::Next()
     return mCursor != mEntries.data() + mEntries.size();
 }
 
-cRZString *DirectoryListing::EntryPath(cRZString *out) const
+cRZString DirectoryListing::EntryPath() const
 {
-    new (&out->mString) std::string(mPath.mString.data(), mPath.mString.size());
-    out->mVTable = GameAddress<void>(cRZString::kVTable);
-    out->mRefCount = 0;
+    cRZString path(mPath.mString.data(), static_cast<uint32_t>(mPath.mString.size()));
     const char *name = *mCursor + 1;
-    out->mString.append(name, std::strlen(name));
-    return out;
+    path.mString.append(name, std::strlen(name));
+    return path;
 }
 
 uint32_t DirectoryListing::EntryKind() const
 {
-    return static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(**mCursor))) & 0x7f;
+    return static_cast<uint8_t>(**mCursor) & 0x7f;
 }
 
 uint32_t __cdecl DirectoryListing::FolderStamp(const cRZString *folder)
 {
     cRZString path;
-    path.Construct();
     path.mString.assign(folder->mString.data(), folder->mString.size());
     if (!path.mString.empty()) {
         const char last = path.mString.back();
         if (last == '\\' || last == '/') path.mString.pop_back();
     }
 
-    cRZFileName name;
-    name.Construct(&path);
+    cRZFileName name(path);
     const cRZString *drive = name.GetDrive();
     BOOL answered;
     char fileSystem[MAX_PATH];
@@ -194,7 +150,7 @@ uint32_t __cdecl DirectoryListing::FolderStamp(const cRZString *folder)
             root = drive->mString + '\\';
             rootName = root.c_str();
         }
-        answered = Import<decltype(&GetVolumeInformationA)>(kIatGetVolumeInformationA)(rootName, nullptr, 0, nullptr,
+        answered = ImportSlot<decltype(&GetVolumeInformationA), kIatGetVolumeInformationA>()(rootName, nullptr, 0, nullptr,
             &maxComponent, &flags, fileSystem, MAX_PATH);
     }
     uint32_t stamp;
@@ -202,12 +158,11 @@ uint32_t __cdecl DirectoryListing::FolderStamp(const cRZString *folder)
         stamp = 0;
     else
         stamp = PathFileTime(path.AsInterface(), 2);
-    name.Destruct();
-    path.Destruct();
     return stamp;
 }
 
-DirectoryListing *__fastcall DirectoryListingAdapters::Construct(DirectoryListing *self, void *, const cRZString *path, void *system)
+DirectoryListing *__fastcall DirectoryListingAdapters::Construct(DirectoryListing *self, void *, const cRZString *path,
+                                                             ifaces::cIGZPersistResourceManager *system)
 {
     return new (self) DirectoryListing(path, system);
 }

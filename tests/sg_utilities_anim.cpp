@@ -115,6 +115,8 @@ constexpr Slots<27> ControllerSlots()
     for (unsigned i = 9; i <= 26; ++i) r[i] = {1, Ret::Int, true, "Set", "u"};
     r[9].args = r[16].args = r[24].args = "i";
     r[21] = {2, Ret::Int, true, "SetEvent", "uu"};
+    // Narrowed: the two bool setters read their argument's low byte, so only that byte is compared.
+    r[17].args = r[25].args = "b";
     return r;
 }
 constexpr auto kControllerSlots = ControllerSlots();
@@ -223,7 +225,7 @@ DIFF_TEST(SG_Utilities_MakeAnimationBlend, 0xae4ef0)
     using Fn = uint32_t(__cdecl *)(void **, void *, uint32_t, int32_t, uint32_t, uint32_t, int32_t, uint32_t, uint32_t,
                                    uint32_t, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae4ef0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakeAnimationBlend", kSeeds, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          for (unsigned k = 0; k < 4; ++k) {
@@ -255,13 +257,16 @@ DIFF_TEST(SG_Utilities_MakeAnimationBlend, 0xae4ef0)
                      });
 }
 
+// A flag argument as the game passes it: low byte 0 or 1 (the bytes above are whatever the caller had).
+uint32_t FlagWord(uint32_t word) { return word & 0xffffff01u; }
+
 DIFF_TEST(SG_Utilities_AttachAnimation, 0xae1f50)
 {
     using Fn = uint32_t(__cdecl *)(void **, void *, void *, const void *, void *, int32_t, int32_t, uint32_t, uint32_t,
                                    uint32_t, uint32_t, uint32_t, void *, uint32_t, uint32_t, uint32_t, uint32_t,
                                    uint32_t, uint32_t, void *, uint32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(0xae1f50);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(
         ctx, "AttachAnimation", kSeeds, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
         [&](bool isOriginal, std::mt19937 &rng) {
@@ -277,8 +282,8 @@ DIFF_TEST(SG_Utilities_AttachAnimation, 0xae1f50)
                                                      0x7fffffff, 16777217};
                 const int32_t now = kTimes[rng() % std::size(kTimes)], start = kTimes[rng() % std::size(kTimes)];
                 const uint32_t a7 = PickWord(rng), a8 = PickWord(rng), a9 = rng(), a10 = rng(), a11 = PickWord(rng);
-                const uint32_t a13 = rng(), a14 = rng(), a15 = PickWord(rng), a16 = PickWord(rng);
-                const uint32_t a17 = rng() % 3 ? 0 : rng(), a18 = rng(), a20 = rng(), a21 = rng();
+                const uint32_t a13 = FlagWord(rng()), a14 = rng(), a15 = PickWord(rng), a16 = PickWord(rng);
+                const uint32_t a17 = rng() % 3 ? 0 : rng(), a18 = rng(), a20 = rng(), a21 = FlagWord(rng());
                 drawfx::Note("args", {uint32_t(now), uint32_t(start), a7, a11, a15, a17});
                 void *made = reinterpret_cast<void *>(uintptr_t(0x5a5a5a5a));
                 uint8_t ok;
@@ -290,7 +295,9 @@ DIFF_TEST(SG_Utilities_AttachAnimation, 0xae1f50)
                     ok = AttachAnimation(&made, target, scene, placement, &gw.animation, now, start,
                                          std::bit_cast<float>(a7), std::bit_cast<float>(a8), a9, a10,
                                          std::bit_cast<float>(a11), blend, a13, a14, std::bit_cast<float>(a15),
-                                         std::bit_cast<float>(a16), a17, a18, events, a20, a21);
+                                         std::bit_cast<float>(a16),
+                                         reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(uintptr_t(a17)),
+                                         reinterpret_cast<cIGZUnknown *>(uintptr_t(a18)), events, a20, a21);
                 gResultCell = nullptr;
                 drawfx::Note("ok", ok);
                 NoteState(made);

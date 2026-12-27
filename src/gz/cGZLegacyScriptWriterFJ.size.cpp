@@ -34,10 +34,10 @@ void __cdecl WriteTextAttributes(cIGZWinText *face, cRZString *out)
 {
     LegacyText font;
     uint32_t fontId;
-    if (face->GetFont(&fontId) && FormatFontId(fontId, font.mText.AsInterface()))
+    if (face->GetFontID(&fontId) && FormatFontId(fontId, font.mText.AsInterface()))
         AppendTextAttribute(out, Of(Text("font")), &font.mText);
     uint32_t align;
-    if (face->GetAlign(&align)) {
+    if (face->GetAlignment(&align)) {
         static const char *const kAligns[] = {"lefttop",      "leftcenter", "leftbottom",  "centertop",   "center",
                                               "centerbottom", "righttop",   "rightcenter", "rightbottom"};
         if (align <= 8)
@@ -45,9 +45,9 @@ void __cdecl WriteTextAttributes(cIGZWinText *face, cRZString *out)
         else
             AppendHexAttribute(out, Of(Text("align")), align);
     }
-    FlagAttribute(out, "notify", face->IsFlagSet(cIGZWinText::kFlagNotify));
-    FlagAttribute(out, "wrapped", face->IsFlagSet(cIGZWinText::kFlagWrapped));
-    FlagAttribute(out, "opaque", face->IsFlagSet(cIGZWinText::kFlagOpaque));
+    FlagAttribute(out, "notify", face->IsStyleSet(cIGZWinText::kStyleNotify));
+    FlagAttribute(out, "wrapped", face->IsStyleSet(cIGZWinText::kStyleWrap));
+    FlagAttribute(out, "opaque", face->IsStyleSet(cIGZWinText::kStyleFill));
     // One native colour and one set of bytes for both colours: a getter that answers without writing repeats them.
     uint32_t native;
     uint8_t red, green, blue;
@@ -55,8 +55,8 @@ void __cdecl WriteTextAttributes(cIGZWinText *face, cRZString *out)
     if (face->GetColor(1, &native)) NativeColorAttribute(out, "bkgcolor", native, &red, &green, &blue);
     // One pair of signed bytes for the gutters and the text offsets.
     int8_t x, y;
-    if (face->GetGutters(&x, &y)) AppendPairAttribute(out, Of(Text("gutters")), x, y);
-    if (face->GetTextOffsets(&x, &y)) AppendPairAttribute(out, Of(Text("textoffsets")), x, y);
+    if (face->GetMargins(&x, &y)) AppendPairAttribute(out, Of(Text("gutters")), x, y);
+    if (face->GetExtra(&x, &y)) AppendPairAttribute(out, Of(Text("textoffsets")), x, y);
     cIGZVariant *autofit = nullptr;
     if (AsWin(face->GetWindow())->GetProperty(kTextAutofitProperty, &autofit)) {
         if (*autofit->AsBoolRef()) AppendWordAttribute(out, Of(Text("autofit")));
@@ -271,9 +271,10 @@ void __cdecl WriteGenAttributes(cIGZWinGen *face, cRZString *out)
     uint32_t key[4] = {};
     if (GetKeyProperty(AsWin(face->GetWindow()), kGenImageProperty, key))
         AppendKeyAttribute(out, Of(Text("image")), key[1], key[2]);
-    // The type is read only when the face answers; the second word is a scratch the original passes.
-    int32_t type = 0, other = 0;
-    if (face->GetBackImageType(&type, &other)) {
+    // The type is read only when the face answers; the image is not used.
+    int32_t type = 0;
+    cIGZLegacyImage *image = nullptr;
+    if (face->GetBackImageInfo(&type, &image)) {
         if (type == 0)
             AppendTextAttribute(out, Of(Text("blttype")), Of(Text("tiled")));
         else if (type == 1)
@@ -281,22 +282,22 @@ void __cdecl WriteGenAttributes(cIGZWinGen *face, cRZString *out)
         else if (type == 2)
             AppendTextAttribute(out, Of(Text("blttype")), Of(Text("edge")));
     }
-    AppendIntAttribute(out, Of(Text("userdata")), int32_t(face->GetUserData()));
-    FlagAttribute(out, "moveable", face->IsFlagSet(cIGZWinGen::kFlagMoveable));
-    FlagAttribute(out, "sizeable", face->IsFlagSet(cIGZWinGen::kFlagSizeable));
-    FlagAttribute(out, "defaultkeys", face->IsFlagSet(cIGZWinGen::kFlagDefaultKeys));
-    FlagAttribute(out, "closevisible", face->IsFlagSet(cIGZWinGen::kFlagCloseVisible));
-    FlagAttribute(out, "gobackvisible", face->IsFlagSet(cIGZWinGen::kFlagGoBackVisible));
-    FlagAttribute(out, "minmaxvisible", face->IsFlagSet(cIGZWinGen::kFlagMinMaxVisible));
-    FlagAttribute(out, "closedisabled", face->IsFlagSet(cIGZWinGen::kFlagCloseDisabled));
-    FlagAttribute(out, "gobackdisabled", face->IsFlagSet(cIGZWinGen::kFlagGoBackDisabled));
-    FlagAttribute(out, "minmaxdisabled", face->IsFlagSet(cIGZWinGen::kFlagMinMaxDisabled));
+    AppendIntAttribute(out, Of(Text("userdata")), int32_t(face->GetGenUserData()));
+    FlagAttribute(out, "moveable", face->IsGenFlagSet(cIGZWinGen::kFlagMoveable));
+    FlagAttribute(out, "sizeable", face->IsGenFlagSet(cIGZWinGen::kFlagSizeable));
+    FlagAttribute(out, "defaultkeys", face->IsGenFlagSet(cIGZWinGen::kFlagDefaultKeys));
+    FlagAttribute(out, "closevisible", face->IsGenFlagSet(cIGZWinGen::kFlagCloseVisible));
+    FlagAttribute(out, "gobackvisible", face->IsGenFlagSet(cIGZWinGen::kFlagGoBackVisible));
+    FlagAttribute(out, "minmaxvisible", face->IsGenFlagSet(cIGZWinGen::kFlagMinMaxVisible));
+    FlagAttribute(out, "closedisabled", face->IsGenFlagSet(cIGZWinGen::kFlagCloseDisabled));
+    FlagAttribute(out, "gobackdisabled", face->IsGenFlagSet(cIGZWinGen::kFlagGoBackDisabled));
+    FlagAttribute(out, "minmaxdisabled", face->IsGenFlagSet(cIGZWinGen::kFlagMinMaxDisabled));
     // The four "no" flags are set to hide the part: they are written inverted.
-    FlagAttribute(out, "titlebar", !face->IsFlagSet(cIGZWinGen::kFlagNoTitleBar));
-    FlagAttribute(out, "fill", !face->IsFlagSet(cIGZWinGen::kFlagNoFill));
-    FlagAttribute(out, "outline", !face->IsFlagSet(cIGZWinGen::kFlagNoOutline));
-    FlagAttribute(out, "paint", !face->IsFlagSet(cIGZWinGen::kFlagNoPaint));
-    FlagAttribute(out, "sidebar", face->IsFlagSet(cIGZWinGen::kFlagSideBar));
+    FlagAttribute(out, "titlebar", !face->IsGenFlagSet(cIGZWinGen::kFlagNoTitleBar));
+    FlagAttribute(out, "fill", !face->IsGenFlagSet(cIGZWinGen::kFlagNoFill));
+    FlagAttribute(out, "outline", !face->IsGenFlagSet(cIGZWinGen::kFlagNoOutline));
+    FlagAttribute(out, "paint", !face->IsGenFlagSet(cIGZWinGen::kFlagNoPaint));
+    FlagAttribute(out, "sidebar", face->IsGenFlagSet(cIGZWinGen::kFlagSideBar));
     // The answer is ignored: the two words are taken to be written.
     int32_t x = 0, y = 0;
     face->GetGutters(&x, &y);

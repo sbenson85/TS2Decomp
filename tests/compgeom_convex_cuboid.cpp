@@ -145,6 +145,14 @@ void *gServiceVTable[5] = {reinterpret_cast<void *>(&ServiceNop), reinterpret_ca
 void *gServiceObject = gServiceVTable;
 
 struct Fixture {
+    // Gives the logs' reservations back when the test ends (declared first, so after the new/delete patches are
+    // removed): kept in the statics, every CompGeom test's logs stayed reserved for the rest of the run.
+    struct ReleaseLogs {
+        ~ReleaseLogs()
+        {
+            for (SideLog &s : gSides) s = SideLog{};
+        }
+    } releaseLogs;
     void **cache;
     int32_t *guard;
     void *savedCache;
@@ -354,7 +362,7 @@ float Extent(std::mt19937 &rng)
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     // Rotations stay rotations most of the time (the scale is the first column's length: a scale flag makes it).
     for (float &o : f.mOffset) o = Num(rng);
@@ -695,7 +703,7 @@ void NearIdentityFrame(AffineTransform3 &f, std::mt19937 &rng)
         RandomFrame(f, rng);
         return;
     }
-    f.mUnknown0 = kFlags[rng() % std::size(kFlags)];
+    f.mFlags = kFlags[rng() % std::size(kFlags)];
     for (float &m : f.mMatrix) m = 0.0f;
     f.mMatrix[0] = std::fabs(Extent(rng)) + 0.25f;
     f.mMatrix[4] = std::fabs(Extent(rng)) + 0.25f;

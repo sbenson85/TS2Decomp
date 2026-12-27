@@ -109,11 +109,11 @@ struct Stands {
     shape::CodePatch imageDelete{0x824624, reinterpret_cast<const void *>(&HostDelete)};
     shape::CodePatch imageTime{0x82fbf6, reinterpret_cast<const void *>(&StandTime)};
     shape::CodePatch hostTime{reinterpret_cast<void *>(&_time64), reinterpret_cast<const void *>(&StandTime)};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
-    shape::StandIn fileCtor{0x1c0c07, static_cast<cRZFile *(cRZFile::*)(const cIGZString &)>(&cRZFile::Construct), &StandFileCtor};
-    shape::StandIn fileOpen{0x1c285d, &cRZFile::Open, &StandFileOpen};
-    shape::StandIn fileClose{0x1c0faa, &cRZFile::Close, &StandFileClose};
-    shape::StandIn fileDestruct{0x1c0e6d, &cRZFile::Destruct, &StandFileDestruct};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
+    shape::StandIn fileCtor{0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), &StandFileCtor};
+    shape::StandIn fileOpen{0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandFileOpen};
+    shape::StandIn fileClose{0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandFileClose};
+    shape::StandIn fileDestruct{0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), &StandFileDestruct};
 };
 
 struct Str {

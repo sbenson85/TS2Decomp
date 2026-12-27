@@ -182,29 +182,41 @@ inline void Begin(const std::vector<Item> &script, int failAt, bool keepOnFail =
 inline ifaces::cIGZIStream *InStream() { return reinterpret_cast<ifaces::cIGZIStream *>(&gIn); }
 inline ifaces::cIGZOStream *OutStream() { return reinterpret_cast<ifaces::cIGZOStream *>(&gOut); }
 
+// Silent-stream runs: our readers start their locals at 0 where the original's are uninitialised. Ours runs in mode B
+// (a failed read writes nothing) right after this fills the stack it will use, against the original in mode A (a failed
+// read writes 0 into a local): a local ours forgets to start reads as `word`.
+__declspec(noinline) inline void PoisonStack(uint32_t word)
+{
+    volatile uint32_t pad[1024];
+    for (size_t i = 0; i < 1024; ++i) pad[i] = word;
+}
+inline constexpr uint32_t kPoisons[] = {2u, 0xa5a5a5a5u};
+
 // ---- the copies ----
 
-// Per copy: write, read and slot 6 (every copy), the Resize member and the destructor body where the image has them.
+// Per copy: write, read and slot 6 (every copy), the Resize member, the destructor body and the ShiftLevels member where
+// the image has them.
 template <class T> struct Copy;
 
-#define GRIDFX_COPY(Type, Name, write_, read_, vf6_, resize_, body_)                                                       \
+#define GRIDFX_COPY(Type, Name, write_, read_, vf6_, resize_, body_, shift_)                                               \
     template <> struct Copy<Type> {                                                                                        \
         static constexpr const char *name = Name;                                                                          \
-        static constexpr uint32_t write = write_, read = read_, vf6 = vf6_, resize = resize_, body = body_;                \
+        static constexpr uint32_t write = write_, read = read_, vf6 = vf6_, resize = resize_, body = body_,                \
+                                  shift = shift_;                                                                          \
         static Type Value(std::mt19937 &rng);                                                                              \
         static void Items(std::vector<Item> &out, const Type &v);                                                          \
         static void Bytes(Blob &out, const Type &v);                                                                       \
     }
-GRIDFX_COPY(FloorPatternTile, "Pattern", 0xd14160, 0xd11a70, 0xd0bf50, 0xd12260, 0);
-GRIDFX_COPY(FloorRotationTile, "Rotation", 0xd14040, 0xd11930, 0xd0bee0, 0, 0);
-GRIDFX_COPY(float, "Float", 0xd13b30, 0xd113e0, 0xd0bd60, 0, 0);
-GRIDFX_COPY(FloorVisibilityTile, "Visibility", 0xd142a0, 0xd11ba0, 0xd0bfc0, 0xd122e0, 0);
-GRIDFX_COPY(uint8_t, "Byte", 0x81e6e0, 0x81df60, 0x81d3d0, 0x81e070, 0x81d2f0);
-GRIDFX_COPY(ObjectList, "Objects", 0xd13c60, 0xd11520, 0xd0bdd0, 0, 0);
-GRIDFX_COPY(DeckFoundationTile, "Deck", 0xd13f00, 0xd117d0, 0xd0be70, 0, 0);
-GRIDFX_COPY(AwningTile, "Awning", 0xd13dc0, 0xd116a0, 0xd0be00, 0xd121e0, 0);
-GRIDFX_COPY(WallTile, "Wall", 0x8099b0, 0x806cd0, 0x805910, 0x8072b0, 0);
-GRIDFX_COPY(RoomIDTile, "RoomID", 0x80c490, 0x80bc90, 0x80a700, 0, 0);
+GRIDFX_COPY(FloorPatternTile, "Pattern", 0xd14160, 0xd11a70, 0xd0bf50, 0xd12260, 0, 0xd0cc40);
+GRIDFX_COPY(FloorRotationTile, "Rotation", 0xd14040, 0xd11930, 0xd0bee0, 0, 0, 0xd0ca70);
+GRIDFX_COPY(float, "Float", 0xd13b30, 0xd113e0, 0xd0bd60, 0, 0, 0xd0c250);
+GRIDFX_COPY(FloorVisibilityTile, "Visibility", 0xd142a0, 0xd11ba0, 0xd0bfc0, 0xd122e0, 0, 0xd0ce50);
+GRIDFX_COPY(uint8_t, "Byte", 0x81e6e0, 0x81df60, 0x81d3d0, 0x81e070, 0x81d2f0, 0xd0c060);
+GRIDFX_COPY(ObjectList, "Objects", 0xd13c60, 0xd11520, 0xd0bdd0, 0, 0, 0xd0c420);
+GRIDFX_COPY(DeckFoundationTile, "Deck", 0xd13f00, 0xd117d0, 0xd0be70, 0, 0, 0xd0c890);
+GRIDFX_COPY(AwningTile, "Awning", 0xd13dc0, 0xd116a0, 0xd0be00, 0xd121e0, 0, 0xd0c680);
+GRIDFX_COPY(WallTile, "Wall", 0x8099b0, 0x806cd0, 0x805910, 0x8072b0, 0, 0);
+GRIDFX_COPY(RoomIDTile, "RoomID", 0x80c490, 0x80bc90, 0x80a700, 0, 0, 0);
 #undef GRIDFX_COPY
 
 constexpr uint32_t kGetGZCLSID = 0x806aa0; // slot 5 of every copy

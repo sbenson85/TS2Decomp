@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -103,6 +104,42 @@ template <class T> void ResizeCases(difftest::Context &ctx)
             FreeGrid(grid);
         }
         Compare(ctx, blobs, Copy<T>::name, "Resize", from.x * 100 + from.y * 10 + from.z, to.x * 100 + to.y * 10 + to.z, int(extra));
+    }
+}
+
+// ---- ShiftLevels ----
+
+// The member is not in the vtables (cWorldDB::ShiftLevels calls it directly), so there are two sides: the original on a
+// grid with the game's vtable, ours on ours. Every shape against level changes down to zero levels and up by three, at
+// the top and at the bottom, with spare capacity or none. The float and byte copies fill the new bottom levels with a
+// stack word the original never sets (the level counter's slot: what reaches the grid is an artifact of the frame), and
+// their only caller overwrites those levels straight after; both sides have those levels reset to the default before
+// the capture (test narrowing, docs/verification.md). Every other element, size, capacity and the frees are compared.
+template <class T> void ShiftCases(difftest::Context &ctx)
+{
+    using Fn = void(__thiscall *)(void *, int32_t, bool);
+    constexpr bool kUnsetFill = std::is_same_v<T, float> || std::is_same_v<T, uint8_t>;
+    for (const Shape3 &s : kShapes) for (int32_t delta : {-3, -2, -1, 0, 1, 2, 3}) for (bool top : {false, true})
+    for (uint32_t extra : {0u, 7u}) {
+        if (s.z + delta < 0) continue;
+        Blob blobs[3];
+        for (int side = 0; side < 2; ++side) {
+            c3DArray<T> *grid = side == 1 ? NewGrid<T>() : NewGrid<T>(GameGridVTable<T>());
+            Plant(grid, uint32_t(s.x * 31 + s.y * 7 + s.z + delta * 3 + top + extra), s.x, s.y, s.z, extra);
+            difftest::FreeRecorder rec;
+            if (side == 0) ctx.Original<Fn>(Copy<T>::shift)(grid, delta, top);
+            else grid->ShiftLevels(delta, top);
+            rec.Stop();
+            if (kUnsetFill && !top && delta > 0)
+                for (int32_t z = 0; z < delta && z < grid->mSizeZ; ++z)
+                    for (int32_t x = 0; x < grid->mSizeX; ++x)
+                        for (int32_t y = 0; y < grid->mSizeY; ++y) grid->At(x, y, z) = c3DArrayElement<T>::Default();
+            blobs[side] = {uint32_t(rec.Count())};
+            CaptureSide(blobs[side], grid, 6);
+            FreeGrid(grid);
+        }
+        blobs[2] = blobs[1];
+        Compare(ctx, blobs, Copy<T>::name, "ShiftLevels", s.x * 100 + s.y * 10 + s.z, delta * 2 + top, int(extra));
     }
 }
 
@@ -236,7 +273,15 @@ template <class T> void ReadCases(difftest::Context &ctx)
         // count is then past the vector's max_size and the resize throws (a count of 0 would not). A copy of the input
         // stub there, header whole, no elements.
         static Stub *high = nullptr;
-        for (uintptr_t at = 0x50000000u; at >= 0x40000000u && !high; at -= 0x10000)
+        if (!high) {
+            void *const top = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
+            if (top && reinterpret_cast<uintptr_t>(top) >= 0x40000000u) {
+                high = static_cast<Stub *>(top);
+            } else if (top) {
+                VirtualFree(top, 0, MEM_RELEASE);
+            }
+        }
+        for (uintptr_t at = 0x7e000000u; at >= 0x40000000u && !high; at -= 0x10000)
             high = static_cast<Stub *>(VirtualAlloc(reinterpret_cast<void *>(at), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!high) {
             ctx.Fail("no address at 0x40000000 or above for the stream stub");
@@ -415,3 +460,11 @@ DIFF_TEST(C3DArray_AwningResize, 0xd121e0) { ResizeCases<AwningTile>(ctx); }
 DIFF_TEST(C3DArray_WallResize, 0x8072b0) { ResizeCases<WallTile>(ctx); }
 DIFF_TEST(C3DArray_ByteDestruct, 0x81d2f0) { DestructCases(ctx); }
 DIFF_TEST(C3DArray_GetGZCLSID, 0x806aa0) { ClassIdCases<WallTile>(ctx); ClassIdCases<uint8_t>(ctx); }
+DIFF_TEST(C3DArray_PatternShiftLevels, 0xd0cc40) { ShiftCases<FloorPatternTile>(ctx); }
+DIFF_TEST(C3DArray_RotationShiftLevels, 0xd0ca70) { ShiftCases<FloorRotationTile>(ctx); }
+DIFF_TEST(C3DArray_FloatShiftLevels, 0xd0c250) { ShiftCases<float>(ctx); }
+DIFF_TEST(C3DArray_VisibilityShiftLevels, 0xd0ce50) { ShiftCases<FloorVisibilityTile>(ctx); }
+DIFF_TEST(C3DArray_ByteShiftLevels, 0xd0c060) { ShiftCases<uint8_t>(ctx); }
+DIFF_TEST(C3DArray_ObjectsShiftLevels, 0xd0c420) { ShiftCases<ObjectList>(ctx); }
+DIFF_TEST(C3DArray_DeckShiftLevels, 0xd0c890) { ShiftCases<DeckFoundationTile>(ctx); }
+DIFF_TEST(C3DArray_AwningShiftLevels, 0xd0c680) { ShiftCases<AwningTile>(ctx); }

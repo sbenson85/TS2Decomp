@@ -1,6 +1,8 @@
 // Differential tests of the graphics classes' cached connection-manager getters (lane WI): cGraphicSystemDX's
 // 0x159390 (the behaviour template's static, src/gz/cAbstractBehaviorTypeMT.h, cell 0x10c9774) and cDeviceDX's 0x167e00
-// (src/gz/cDeviceDX.cpp, cell 0x10ca22c). Both are cdecl with no arguments: the cell's manager, or, with the cell null,
+// (src/gz/cDeviceDX.cpp, cell 0x10ca22c); lane 261203q added cCanvasW32's 0x1557e0 (the template's static, cell 0x10c9708);
+// lane 261205d cGZGraphicSystem's 0x1471f0 (cell 0x10c9500, shared with cGZCanvas) and cGeometryBuilder's 0xa45010 (cell
+// 0x10f60f4), both the template's static. All five are cdecl with no arguments: the cell's manager, or, with the cell null,
 // the event system service's (0x5b1e896f as 0x1b1e895a, asked of the framework's slot 5; its slot 3 answers the
 // manager, stored in the cell when there is a service; the service released either way).
 //
@@ -11,8 +13,11 @@
 #include "difftest.h"
 #include "drawfx_core.h"
 
+#include "gz/cCanvasW32.h"
 #include "gz/cDeviceDX.h"
+#include "gz/cGZGraphicSystem.h"
 #include "gz/cGraphicSystemDX.h"
+#include "sg/cGeometryBuilder.h"
 
 #include <cstdint>
 
@@ -21,6 +26,9 @@ namespace {
 constexpr uint32_t kFrameworkCell = 0x10c9378;
 constexpr uint32_t kGraphicCell = 0x10c9774;
 constexpr uint32_t kDeviceCell = 0x10ca22c;
+constexpr uint32_t kCanvasCell = 0x10c9708;
+constexpr uint32_t kGZGraphicCell = 0x10c9500;
+constexpr uint32_t kGeometryBuilderCell = 0x10f60f4;
 constexpr uint32_t kManagerTag = 0x7b000000;
 constexpr uint32_t kOtherTag = 0x7c000000;
 
@@ -127,4 +135,28 @@ DIFF_TEST(GraphicEventManager_DeviceDX, 0x167e00)
 {
     RunGetter(ctx, "device getter", 0x167e00, kDeviceCell,
               [] { return static_cast<void *>(nGZGraphic4::cDeviceDX::GetEventManager()); });
+}
+
+// 0x1557e0 cCanvasW32's getter (the template's static for cCanvasW32Traits; lane 261203q).
+DIFF_TEST(GraphicEventManager_CanvasW32, 0x1557e0)
+{
+    using Behavior = nGZEvent::cAbstractBehaviorTypeMT<nGZGraphic4::cICanvasW32Behavior, nGZGraphic4::cCanvasW32Traits>;
+    RunGetter(ctx, "canvas getter", 0x1557e0, kCanvasCell, [] { return static_cast<void *>(Behavior::GetEventManager()); });
+}
+
+// 0x1471f0 cGZGraphicSystem's getter (the template's static for cGZGraphicSystemBehaviorTraits; cGZCanvas calls the same
+// body; lane 261205d).
+DIFF_TEST(GraphicEventManager_GZGraphicSystem, 0x1471f0)
+{
+    using Behavior = nGZEvent::cAbstractBehaviorTypeMT<nGZGraphic4::cGZGraphicSystemBehavior,
+                                                       nGZGraphic4::cGZGraphicSystemBehaviorTraits>;
+    RunGetter(ctx, "GZ graphic system getter", 0x1471f0, kGZGraphicCell,
+              [] { return static_cast<void *>(Behavior::GetEventManager()); });
+}
+
+// 0xa45010 cGeometryBuilder's getter (the template's static for cGeometryBuilderBehaviorTraits; lane 261205d).
+DIFF_TEST(GraphicEventManager_GeometryBuilder, 0xa45010)
+{
+    RunGetter(ctx, "geometry builder getter", 0xa45010, kGeometryBuilderCell,
+              [] { return static_cast<void *>(nGZSceneGraph::cGeometryBuilderBehavior::GetEventManager()); });
 }

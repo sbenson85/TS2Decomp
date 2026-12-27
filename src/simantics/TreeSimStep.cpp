@@ -3,6 +3,8 @@
 #include "simantics/StepObserver.h"
 #include "simantics/TreeSimInternal.h"
 
+#include <cstring>
+
 using namespace treesim;
 
 // The interpreter step, cTSTreeSim slot 13 (0x5762d0, 2,847 bytes): runs the node a frame is on and moves the frame to
@@ -25,8 +27,6 @@ using namespace treesim;
 
 namespace {
 
-constexpr uint32_t kStepReturned = 1;
-
 // How the arguments of a tree call are built, chosen by the node's parameter flag byte (+0x10 of the parameter block).
 constexpr uint8_t kParamArgsFromOperands = 1; // bit 0: operand descriptors (kind byte + id word) read through ReadOperand
 constexpr uint8_t kParamArgsFromFrame = 2;    // bit 1: the calling frame's own arguments, passed on
@@ -39,31 +39,28 @@ uint16_t ReadArgumentOperand(cTSTreeSim *sim, const uint8_t *param, uint32_t i)
     const uint8_t kind = param[4 + 3 * i];
     uint16_t id;
     std::memcpy(&id, param + 5 + 3 * i, sizeof(id));
-    return static_cast<uint16_t>(AsSim(sim)->ReadOperand(kind, id, nullptr, nullptr, nullptr, 0, 0));
+    return static_cast<uint16_t>(sim->ReadOperand(kind, id, nullptr, nullptr, nullptr, 0, 0));
 }
 
 } // namespace
 
-uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
+uint32_t cTSTreeSim::DoNodeAction(Frame *frame, uint32_t)
 {
-    Sim *sim = AsSim(this);
-    Frame *frame = As<Frame>(frameArg);
     SimTraceLog *log = SimTraceLog::Get();
 
-    if (!frame || !frame->GetOwner()) {
+    if (!frame || !OwnerOf(frame)) {
         // Nothing to run in this frame: drop the top one.
         if (AsStack(this)->Count() < 2) Raise(kErrorStackTooSmall);
-        AsStack(this)->Pop(mDebugService != nullptr, mContext);
-        sim->OnFramePopped();
+        AsStack(this)->Pop(static_cast<bool>(mDebugService), mContext.Get());
+        OnFramePopped();
         return kStepContinue;
     }
 
     TreeHeld<Frame> hold(frame);
     Frame *self = frame->Self();
-    if (self->IsPaused()) return sim->ResumeFrame(frame, nullptr);
+    if (self->IsPaused()) return ResumeFrame(frame, nullptr);
 
-    cTSTreeStackElem *selfFields = Fields(self);
-    const uint32_t nodeWord = selfFields->mNodeIndex;
+    const uint32_t nodeWord = self->mNodeIndex;
     int32_t recorded = -1; // the result a replayed tree call delivers
 
     if (static_cast<uint16_t>(nodeWord) >= 0xfffb) {
@@ -74,24 +71,24 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
         if (log->IsActive()) log->LogNode(self, 1);
         TreeHeld<Frame> hold2(frame);
         if (AsStack(this)->Count() < 2) Raise(kErrorStackTooSmall);
-        AsStack(this)->Pop(mDebugService != nullptr, mContext);
-        sim->OnFramePopped();
+        AsStack(this)->Pop(static_cast<bool>(mDebugService), mContext.Get());
+        OnFramePopped();
         Frame *caller = TopFrameChecked(this);
         mLastBranch = nodeWord == kTargetTrue;
         if (caller->GetResumeState() != 0) return kStepContinue; // the caller is waiting on something else
-        Owner *callerOwner = caller->GetOwner();
+        Owner *callerOwner = OwnerOf(caller);
         if (!callerOwner) Raise(kErrorNoOwner);
         Tree *callerTree = callerOwner->GetTree(static_cast<uint16_t>(caller->GetTreeId()));
         if (!callerTree) Raise(kErrorNoCalledTree);
         if (static_cast<uint16_t>(callerTree->GetNodeCount()) == 0) {
-            if (((mStack.mFrames.size() * 4) & ~3u) > 4) {
+            if (mStack.mFrames.size() > 1) {
                 caller->SetNodeIndex(kTargetTrue);
                 mNextNode = kTargetTrue;
                 return kStepContinue;
             }
             return kStepStackEmpty;
         }
-        Node *callerNode = callerTree->GetNode(Fields(caller)->mNodeIndex);
+        Node *callerNode = callerTree->GetNode(caller->mNodeIndex);
         if (!callerNode) Raise(kErrorNoCalledTree);
         Tree *calledTree = callerOwner->GetTree(callerNode->GetOpcode());
         if (mRecording && calledTree && (calledTree->GetFlags() & 8)) {
@@ -112,17 +109,17 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
         return kStepContinue;
     }
 
-    Owner *owner = self->GetOwner();
+    Owner *owner = OwnerOf(self);
     if (!owner) Raise(kErrorNoOwner);
-    const uint32_t treeWord = selfFields->mTreeWord;
+    const uint32_t treeWord = self->mTreeWord;
     Tree *curTree = owner->GetTree(treeWord == 0xffff ? 0xffffffffu : (treeWord & 0x7fff));
     if (!curTree) Raise(kErrorNoNode);
 
     if (static_cast<uint16_t>(curTree->GetNodeCount()) == 0) {
         // An empty tree ends at once.
-        if (((mStack.mFrames.size() * 4) & ~3u) > 4) {
-            AsStack(this)->Pop(mDebugService != nullptr, mContext);
-            sim->OnFramePopped();
+        if (mStack.mFrames.size() > 1) {
+            AsStack(this)->Pop(static_cast<bool>(mDebugService), mContext.Get());
+            OnFramePopped();
             TopFrameChecked(this)->SetNodeIndex(kTargetTrue);
             mNextNode = kTargetTrue;
             return kStepContinue;
@@ -130,14 +127,14 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
         return kStepStackEmpty;
     }
 
-    Node *node = curTree->GetNode(selfFields->mNodeIndex);
+    Node *node = curTree->GetNode(self->mNodeIndex);
     if (!node) Raise(kErrorNoCalledTree);
-    if (node->GetFlag()) return sim->ResumeFrame(frame, node);
+    if (node->GetFlag()) return ResumeFrame(frame, node);
 
     // One more node executed; the limit (and which of the two the context's option selects) is checked first.
     ++mStepCount;
-    Gate *gate = As<Gate>(As<Context>(mContext)->GetGate());
-    int32_t &limit = *GameAddress<int32_t>(kStepLimitGlobal);
+    Gate *gate = As<Gate>(mContext->GetSimulator());
+    int32_t &limit = StepLimit();
     if (gate->GetWord(kGateOptionSlowLimit) & 1) {
         if (limit < kStepLimitRaised) {
             limit = kStepLimitRaised;
@@ -151,10 +148,11 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
 
     int32_t result;
     // The host's trace, when installed, observes the opcode read and the primitive call (StepObserver.h).
-    const int16_t kindOpcode = stepobserver::gOpcodeRead ? static_cast<int16_t>(stepobserver::gOpcodeRead(sim, frame, node))
-                                                         : static_cast<int16_t>(node->GetOpcode());
+    const int16_t kindOpcode = stepobserver::gOpcodeRead
+                                   ? static_cast<int16_t>(stepobserver::gOpcodeRead(this, frame, node))
+                                   : static_cast<int16_t>(node->GetOpcode());
     if (kindOpcode < 0x100) {
-        result = stepobserver::gRunPrimitive ? stepobserver::gRunPrimitive(sim, frame, node) : sim->RunNode(frame, node);
+        result = stepobserver::gRunPrimitive ? stepobserver::gRunPrimitive(this, frame, node) : RunNode(frame, node);
     } else {
         // A call of another tree: build its arguments and push it.
         uint16_t arguments[8] = {};
@@ -178,7 +176,8 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
             if (!paramBlock->HasNoOperands() && argCount != 0 && argCount - 1 <= 7) {
                 // The calling frame's own arguments, highest first (each tested against the frame's count).
                 for (uint32_t i = argCount - 1; i >= 1; --i) {
-                    if (self->GetArgCount() > i) arguments[i] = static_cast<uint16_t>(self->GetArg(static_cast<int32_t>(i)));
+                    if (self->GetArgCount() > i)
+                        arguments[i] = static_cast<uint16_t>(self->GetArg(static_cast<int32_t>(i)));
                 }
                 if (self->GetArgCount() != 0) arguments[0] = static_cast<uint16_t>(self->GetArg(0));
             }
@@ -198,13 +197,14 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
         if (replayed) {
             result = recorded;
         } else {
-            const uint32_t word1c = self->GetWord1c();
-            const uint32_t word1a = self->GetWord1a();
-            const uint32_t word18 = self->GetWord18();
-            const uint32_t flag16 = self->GetFlag16();
-            if (!sim->PushTree(nullptr, argumentPointer, opcode, flag16, word18, word1a, word1c)) {
+            const uint32_t callMode = self->GetWord1c();
+            const uint32_t stackObjectId = self->GetWord1a();
+            const uint32_t runObjectId = self->GetWord18();
+            const uint32_t readOnlyData = self->GetFlag16();
+            if (!PushTree(nullptr, argumentPointer, opcode, readOnlyData, runObjectId, stackObjectId,
+                          callMode)) {
                 // The push failed: 0x3e8 when the tree exists, 0x450 when it is gone.
-                Owner *failOwner = self->GetOwner();
+                Owner *failOwner = OwnerOf(self);
                 if (!failOwner) Raise(kErrorNoOwner);
                 Tree *again = failOwner->GetTree(node->GetOpcode());
                 Raise(again ? kErrorNoTreeEnd : kErrorNoCalledTree);
@@ -231,7 +231,7 @@ uint32_t cTSTreeSim::DoNodeAction(void *frameArg, uint32_t)
         self->SetResumeState(0);
         return kStepContinue;
     case 2:
-        return kStepReturned;
+        return kStepStackEmpty; // the tree ended
     case 3:
         return kStepContinue;
     default: // -1 and anything else: yield

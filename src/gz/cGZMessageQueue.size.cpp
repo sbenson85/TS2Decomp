@@ -1,30 +1,18 @@
 // cGZMessageQueue in the standalone shape (lane LR). Built for size, as the game's (0xc74c32..0xc759c1).
 #include "gz/cGZMessageQueue.h"
 
-#include "game/vtable.h"
-#include "ifaces/cIGZCriticalSection.h"
 #include "ifaces/cIGZThreadSignal.h"
 
 #include <new>
 
 namespace {
 
-// Every slot but the Wait* ones runs under the queue's lock, taken and released through its vtable.
-class Locked {
-public:
-    explicit Locked(cRZCriticalSection *lock) : mLock(As<ifaces::cIGZCriticalSection>(lock)) { mLock->Lock(); }
-    ~Locked() { mLock->Unlock(); }
-    Locked(const Locked &) = delete;
-    Locked &operator=(const Locked &) = delete;
-
-private:
-    ifaces::cIGZCriticalSection *mLock;
-};
+using gzqueue::Locked;
 
 // The four words compared in order (the game's 0x2144da).
 bool SameMessage(const cGZMessage &a, const cGZMessage &b)
 {
-    return a.mId == b.mId && a.mWord4 == b.mWord4 && a.mObject == b.mObject && a.mWordC == b.mWordC;
+    return a.mId == b.mId && a.mData1 == b.mData1 && a.mObject == b.mObject && a.mData3 == b.mData3;
 }
 
 } // namespace
@@ -50,17 +38,18 @@ uint32_t cGZMessageQueue::Release()
     return 0;
 }
 
-void cGZMessageQueue::Insert(std::list<cGZMessage>::iterator where, const cGZMessage &message)
+// The insertion point is read under the lock: a begin() taken before it could name a node another thread is erasing.
+void cGZMessageQueue::Insert(bool atFront, const cGZMessage &message)
 {
     Locked lock(&mLock);
     const size_t before = mMessages.size();
-    mMessages.insert(where, message);
+    mMessages.insert(atFront ? mMessages.begin() : mMessages.end(), message);
     if (before == 0) As<ifaces::cIGZThreadSignal>(&mSignal)->Signal();
 }
 
-void cGZMessageQueue::PushBack(const cGZMessage *message) { Insert(mMessages.end(), *message); }
+void cGZMessageQueue::PushBack(const cGZMessage *message) { Insert(false, *message); }
 
-void cGZMessageQueue::PushFront(const cGZMessage *message) { Insert(mMessages.begin(), *message); }
+void cGZMessageQueue::PushFront(const cGZMessage *message) { Insert(true, *message); }
 
 bool cGZMessageQueue::RemoveFirstWithId(uint32_t id)
 {
@@ -217,7 +206,8 @@ bool cGZMessageQueue::PopBack(cGZMessage *out)
 bool cGZMessageQueue::RemoveFirstAgain(const cGZMessage *message) { return cGZMessageQueue::RemoveFirst(message); }
 
 // The Wait* slots try their non-waiting slot through the vtable until it yields a message, waiting on the signal
-// between tries (no lock of their own). An id of 0 counts as no message.
+// between tries (no lock of their own). An id of 0 counts as no message, as in the original: a queued message whose id
+// is 0 is popped (and lost) and the wait goes on.
 uint32_t cGZMessageQueue::WaitPopFrontId()
 {
     uint32_t id;

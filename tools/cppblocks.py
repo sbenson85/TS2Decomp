@@ -6,91 +6,51 @@ mutant edits; a DIFF_TEST's body) and tools/testweaken.py (what each test block 
 `kind` is "test" for `DIFF_TEST(Name, rva) { ... }` (name = Name), else "function"; `qual` is the qualified name
 (`cShaderCommand::EndBlock`, a method defined in its class body gets the class: `cFoo::Bar`); `start` the offset where
 the definition's header starts, `open`/`close` the offsets of its braces. Namespaces, classes, structs and
-`extern "C"` are containers; other brace blocks at container level (initialisers, enums) are not functions. Comments,
-strings and preprocessor lines are ignored (tools/arity.py's blank()).
+`extern "C"` are containers; other brace blocks at container level (initialisers, enums) are not functions. A macro call
+with a block after it (`OCC_TEST(Name, rva) { ... }`) counts as a function named after the macro, a lambda at namespace
+scope as one named after its variable. Comments, strings and preprocessor lines are ignored.
+
+What a header opens is the parser's word (tools/cpp_ast.py's outline()).
 """
 import re
 import sys
 from collections import namedtuple
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from arity import blank  # noqa: E402
+import cpp_ast  # noqa: E402
 
 Block = namedtuple("Block", "name qual kind start open close")
 
-NOT_NAMES = {"__declspec", "alignas", "decltype", "__attribute__", "if", "for", "while", "switch", "return", "sizeof",
-             "noexcept", "throw", "static_assert", "catch"}
-CLASS_RE = re.compile(r"(?:.*[^\w])?(?:class|struct|union)\s+(?:(?:__declspec|alignas)\s*\([^)]*\)\s*)*(\w+)[^(){};=]*$",
-                      re.S)  # the last class-key of the header (template <class T> struct Foo: Foo)
-IDENT_BEFORE_PAREN = re.compile(r"((?:[A-Za-z_~]\w*\s*::\s*)*(?:operator\s*(?:\(\)|[^\s(]+)|~?[A-Za-z_]\w*))\s*(?:<[^<>()]*>)?\s*\(")
+DIFF_TEST_NAME = re.compile(r"\bDIFF_TEST\s*\(\s*(\w+)")
 
 
-def _container(header):
-    """The class name ("" for a namespace or extern block) if `header` opens a container, else None."""
-    h = header.strip()
-    if re.search(r"\bnamespace\b", h) and "(" not in h:
-        return ""
-    if re.fullmatch(r"extern\s*", h):  # extern "C" { (the string is blanked)
-        return ""
-    m = CLASS_RE.match(h)
-    if m and "(" not in h[m.start(1):]:
-        return m.group(1)
-    return None
-
-
-def _header_name(header):
-    """(name, kind) of a function definition's header, or None if it doesn't look like one."""
-    m = re.search(r"\bDIFF_TEST\s*\(\s*(\w+)", header)
-    if m:
-        return m.group(1), "test"
-    if "(" not in header:
-        return None
-    for m in IDENT_BEFORE_PAREN.finditer(header):
-        name = re.sub(r"\s+", "", m.group(1))
-        if name.split("::")[-1] in NOT_NAMES:
-            continue
-        return name, "function"
-    m = re.search(r"\b(\w+)\s*=\s*\[", header)  # a lambda at namespace scope: `static auto f = [](...) {`
-    return (m.group(1), "function") if m else None
+@lru_cache(maxsize=20000)
+def blank(text):
+    """`text` with comments, the insides of string and character literals and preprocessor lines turned to spaces
+    (newlines kept), so offsets still match the original text (memoised: the callers blank every file more than once)."""
+    return cpp_ast.blank_code(text)
 
 
 def blocks(text):
-    b = blank(text)
+    code = blank(text)
+    scopes = cpp_ast.outline(text, code)
     out = []
-    stack = []  # (kind, name, open offset); kind: container, function, other
-    seg = 0  # start of the current statement / header at this level
-    for i, c in enumerate(b):
-        if c == "{":
-            header = b[seg:i]
-            inside_function = any(k in ("function", "other") for k, _, _ in stack)
-            if inside_function:
-                stack.append(("other", None, i))
-            else:
-                container = _container(header)
-                if container is not None:
-                    stack.append(("container", container or None, i))
-                else:
-                    hn = _header_name(header)
-                    if hn and not re.search(r"=\s*$", header.rstrip()):
-                        name, kind = hn
-                        classes = [n for k, n, _ in stack if k == "container" and n]
-                        qual = name if "::" in name or not classes or kind == "test" else f"{classes[-1]}::{name}"
-                        start = seg + len(header) - len(header.lstrip())
-                        stack.append(("function", (name, qual, kind, start), i))
-                    else:
-                        stack.append(("other", None, i))
-            seg = i + 1
-        elif c == "}":
-            if stack:
-                kind, info, at = stack.pop()
-                if kind == "function":
-                    name, qual, k, start = info
-                    out.append(Block(name, qual, k, start, at, i))
-            seg = i + 1
-        elif c == ";" and not any(k in ("function", "other") for k, _, _ in stack):
-            seg = i + 1
-    out.sort(key=lambda x: x.open)
+    for s in scopes:
+        if s.kind not in ("function", "macro", "lambda") or not s.name:
+            continue
+        name, kind = cpp_ast.without_template_args(s.name), "function"
+        if name == "DIFF_TEST":
+            m = DIFF_TEST_NAME.search(code, s.start, s.open)
+            if m:
+                name, kind = m.group(1), "test"
+        cls, up = "", s.parent
+        while up is not None and not cls:
+            cls = scopes[up].name if scopes[up].kind in ("class", "union") else ""
+            up = scopes[up].parent
+        qual = name if "::" in name or not cls or kind == "test" else f"{cls.split('::')[-1]}::{name}"
+        out.append(Block(name, qual, kind, s.start, s.open, s.close))
     return out
 
 

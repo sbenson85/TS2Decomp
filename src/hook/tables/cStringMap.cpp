@@ -14,6 +14,8 @@ const HookSpec kHooks[] = {
     {"nTSWorld::cStringMap<G>::Read", 0x816d90, 32, 0x56f09fe2, reinterpret_cast<void *>(&cStringMapAdapters::Read)},
     {"nTSWorld::cStringMap<G>::vf7", 0x819d20, 32, 0x5b7a8aab, reinterpret_cast<void *>(&cStringMapAdapters::IdOf)},
     {"nTSWorld::cStringMap<G>::Write", 0x81a740, 32, 0x29a7cf78, reinterpret_cast<void *>(&cStringMapAdapters::Write)},
+    {"nTSWorld::cStringMap<G>::AddUse", 0x814b40, 32, 0x659c80d6, reinterpret_cast<void *>(&cStringMapAdapters::AddUse)},
+    {"nTSWorld::cStringMap<G>::RemoveUse", 0x8176e0, 32, 0x6951e1c4, reinterpret_cast<void *>(&cStringMapAdapters::RemoveUse)},
 };
 REGISTER_HOOKS(kHooks);
 

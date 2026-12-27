@@ -1,0 +1,1 @@
+{"iface": "cITSObjectGroup", "class": "cTSObjectGroup", "slot": 5, "name": "AddMember", "ret": "void", "params": [{"name": "objectId", "type": "i16"}], "source": "lane 261224v: 0x549a50 (verified as cTSObjectGroup::AddMember); 0x6bd6c4 adds the id of every object of the stairs", "lane": "261224v"}

@@ -12,6 +12,8 @@
 // service object and persist system Commit talks to, and the allocator service for the key vector. A run compares the result,
 // the object's words and key list (capacity too: growth is the library's policy), and the event log (every fake call with its
 // arguments, key contents instead of addresses).
+//
+// Commit passes the segment's Flush byte (al) through unchanged, so the stand-in answers 0, 1 or 2.
 #include "game_allocator.h"
 #include "difftest.h"
 #include "free_recorder.h"
@@ -637,7 +639,7 @@ DIFF_TEST(PersistResKeyList_Commit, 0x1f5130)
 
 // ===== Every other slot through the object's own vtable =====
 // The slots no test above calls: the main face's AddRef 0x15e520 (library), Release 0x1f5100, Clear 0x1f5280,
-// GetPersistResource 0x1c04e0, GetKeys / GetKeys2 0x147780; the +4 / +8 faces' QueryInterface / AddRef / Release thunks
+// GetPersistResource 0x1c04e0, GetKeys / UnidentifiedSlot7 0x147780; the +4 / +8 faces' QueryInterface / AddRef / Release thunks
 // (0x1f4eb7 / 0x1f4daf / 0x1f5117, 0x1f4ebf / 0x1f4db7 / 0x1f511f); and the whole persist face (GetKey 0x1f4e50, SetKey 0x1f5260,
 // GetType 0x148ba0, GetGroup 0x147d00, GetInstance 0x15e550, SetType 0x1f5270, SetGroup 0x1f5240, SetInstance 0x1f5250,
 // GetRefCount 0x46390). Same seeded state on both sides; compared: the result, what an out-parameter received, the object's
@@ -681,7 +683,7 @@ DIFF_TEST(PersistResKeyList_Slots, 0x1f4eb7)
                     b.push_back(CallSlot<uint32_t>(face, c.slot));
                 } else if (c.face == 0 && c.slot == 3) { // Clear (no result: the original leaves begin in eax)
                     CallSlot<void>(face, 3);
-                } else if (c.face == 0) { // GetPersistResource, GetKeys, GetKeys2: pointers into the object
+                } else if (c.face == 0) { // GetPersistResource, GetKeys, UnidentifiedSlot7: pointers into the object
                     void *r = CallSlot<void *>(face, c.slot);
                     b.push_back(uint32_t(static_cast<uint8_t *>(r) - base));
                 } else if (c.slot == 3) { // GetKey: the key by value (hidden pointer, returned)

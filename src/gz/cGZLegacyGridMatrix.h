@@ -101,6 +101,9 @@ public:
         mCount = 0;
         mFlag = 0;
     }
+    // 0x85d3bc (the hook's adapter; thiscall, no stack arguments): constructs the matrix in `memory` and returns it. Both
+    // kinds share the original's constructor (and its 0x20-byte head node); the cell kind is built.
+    static void *__fastcall Construct(GridMatrix *memory, void *);
     // The hooks' adapter (thiscall, the deleting destructor's flag on the stack): destroys the matrix, frees it when bit 0
     // of `flags` is set, and returns it.
     static void *__fastcall Destroy(GridMatrix *self, void *, uint32_t flags);
@@ -123,9 +126,5 @@ using CellMatrix = GridMatrix<GridCell>;
 using LineMatrix = GridMatrix<GridLineData>;
 static_assert(sizeof(CellMatrix) == 0x20 && sizeof(LineMatrix) == 0x20, "matrix layout");
 static_assert(offsetof(CellMatrix, mCount) == 8 && offsetof(CellMatrix, mFlag) == 0x1c, "matrix layout");
-
-// 0x85d3bc (the hook's adapter; thiscall, no stack arguments): constructs the matrix in `memory` and returns it. Both kinds
-// share the original's constructor (and its 0x20-byte head node); the cell kind is built.
-void *__fastcall ConstructGridMatrix(void *memory, void *);
 
 } // namespace legacygrid

@@ -330,7 +330,10 @@ void RunReadWrite(difftest::Context &ctx, uint32_t rva, int slot, const char *wh
             gCfg.resAnswer = seed % 3 == 0 ? 0 : seed % 3 == 1 ? 1 : 0x81;
             // A failed query may or may not write the out-parameter; a successful one always does (the original dereferences it).
             gCfg.resSetsOut = gCfg.resAnswer == 0 ? (seed / 3) % 2 != 0 : true;
-            gCfg.rwAnswer = (seed / 4) % 3 == 2 ? 0x80 : (seed / 4) % 3; // 0x80: a byte that is neither 0 nor 1 goes out as is
+            // ReadFrom / WriteTo answer 0 or 1 in al (noise above it). Narrowed (lane 261204v): a byte that is neither 0 nor 1
+            // was dropped; the game's only array (cTSFamilyRelationshipArray, 0x4f3b10) returns its stream's bool unchanged,
+            // and a C++ bool holding another byte is undefined in ours.
+            gCfg.rwAnswer = (seed / 4) % 2;
             gRng.seed(seed);
             gEv.clear();
             const uint8_t r = side == 0 ? ctx.Original<uint8_t(__thiscall *)(void *, void *, void *)>(rva)(f, &gRes, &gRec)

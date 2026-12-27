@@ -12,13 +12,13 @@ static_assert(sizeof(cExplicitBoundNode) == cExplicitBoundNode::kSize, "cExplici
 // (The original's operator new throws on failure, so its null branch is dead.)
 cExplicitBoundNode *__cdecl cExplicitBoundNode::Create() { return new cExplicitBoundNode; }
 
-void *cExplicitBoundNode::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cExplicitBoundNode::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cExplicitBoundNode::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cExplicitBoundNode::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cExplicitBoundNode::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
@@ -32,8 +32,8 @@ void cExplicitBoundNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCl
         clone->AddRef();
     }
     if (mode != 2) {
-        auto *const cloneImpl = reinterpret_cast<cTransformNodeImpl *>(reinterpret_cast<uint8_t *>(clone) + 0xc);
-        mImpl.CloneInto(this, clone, cloneImpl, mode, context);
+        // `clone` is a cExplicitBoundNode: made above, or what FindClone holds for one under its interface id.
+        mImpl.CloneInto(this, clone, &static_cast<cExplicitBoundNode *>(clone)->mImpl, mode, context);
     }
     clone->QueryInterface(iid, out);
     if (clone) clone->Release();

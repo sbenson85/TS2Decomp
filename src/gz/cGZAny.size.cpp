@@ -2,59 +2,44 @@
 // (0x236xxx-0x238xxx): /O1 code. See gz/cGZAny.h.
 #include "gz/cGZAny.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cIGZString.h"
-#include "ifaces/cIGZAny.h"
-#include "rz/RZFrameworkHelpers.h"
 #include "rz/cRZString.h"
 #include "rz/nGZLog.h"
 
 #include <new>
 
-namespace {
-// The type id of any cIGZAny, through its own vtable (slot 4).
-uint32_t TypeOf(const void *any)
-{
-    return As<ifaces::cIGZAny>(any)->GetType();
-}
-} // namespace
+// Our compiler's tables under the C names gz/cGZAny.h declares.
+#pragma comment(linker, "/alternatename:_ts2_AnySint32_vftable=??_7AnySint32@gz@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyFloat32_vftable=??_7AnyFloat32@gz@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyAny_vftable=??_7AnyAny@gz@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyString_vftable=??_7AnyString@gz@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyStringSet_vftable=??_7AnyStringSet@gz@@6B@")
 
-// ---- AnySint32, and the bodies AnyFloat32 and AnyAny share with it ----
+namespace gz {
 
-void *AnySint32::DeletingDestructor(uint32_t flags)
-{
-    mVTable = gzany::AnyVTable();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
+// ---- AnySint32 ----
 
-bool AnySint32::Assign(const void *source)
+// The folded body 0x1bf068 (AnyFloat32's and AnyAny's slot 1 too): the dword copied from a value of the same type.
+bool AnySint32::Assign(const cIGZAny &source)
 {
-    const uint32_t sourceType = TypeOf(source);
-    if (sourceType == TypeOf(this)) {
-        mValue = static_cast<const AnySint32 *>(source)->mValue;
+    const uint32_t sourceType = source.GetType();
+    if (sourceType == GetType()) {
+        mValue = static_cast<const AnySint32 &>(source).mValue;
         return true;
     }
     return false;
 }
 
-int32_t AnySint32::Compare(const void *other) const
+int32_t AnySint32::Compare(const cIGZAny &other) const
 {
-    const int32_t value = static_cast<const AnySint32 *>(other)->mValue;
+    const int32_t value = static_cast<const AnySint32 &>(other).mValue;
     if (mValue < value) return -1;
     return mValue > value ? 1 : 0;
 }
 
-AnySint32 *AnySint32::Clone() const
+cIGZAny *AnySint32::Clone() const
 {
-    auto *copy = static_cast<AnySint32 *>(::operator new(sizeof(AnySint32)));
-    if (copy) {
-        copy->mVTable = gzany::Sint32VTable();
-        copy->mValue = mValue;
-        return copy;
-    }
-    return nullptr;
+    return new AnySint32(*this);
 }
 
 uint32_t AnySint32::GetType() const
@@ -64,14 +49,11 @@ uint32_t AnySint32::GetType() const
 
 const char *AnySint32::GetTypeName() const
 {
-    return ts2_rva_da3d60;
+    return "AnySint32";
 }
 
-// ---- AnyFloat32 (lane GZ: the standalone shape) ----
+// ---- AnyFloat32 ----
 
-namespace gz {
-
-// The folded body 0x1bf068 (AnySint32's and AnyAny's slot 1 too): the dword copied from a value of the same type.
 bool AnyFloat32::Assign(const cIGZAny &source)
 {
     const uint32_t sourceType = source.GetType();
@@ -104,29 +86,29 @@ const char *AnyFloat32::GetTypeName() const
     return "AnyFloat32";
 }
 
-template struct AnyAdapters<AnyFloat32>;
-
-} // namespace gz
-
 // ---- AnyAny ----
 
-int32_t AnyAny::Compare(const void *other) const
+bool AnyAny::Assign(const cIGZAny &source)
 {
-    const uintptr_t value = reinterpret_cast<uintptr_t>(static_cast<const AnyAny *>(other)->mValue);
-    const uintptr_t mine = reinterpret_cast<uintptr_t>(mValue);
+    const uint32_t sourceType = source.GetType();
+    if (sourceType == GetType()) {
+        mHeld = static_cast<const AnyAny &>(source).mHeld;
+        return true;
+    }
+    return false;
+}
+
+int32_t AnyAny::Compare(const cIGZAny &other) const
+{
+    const uintptr_t value = reinterpret_cast<uintptr_t>(static_cast<const AnyAny &>(other).mHeld);
+    const uintptr_t mine = reinterpret_cast<uintptr_t>(mHeld);
     if (value > mine) return -1;
     return value < mine ? 1 : 0;
 }
 
-AnyAny *AnyAny::Clone() const
+cIGZAny *AnyAny::Clone() const
 {
-    auto *copy = static_cast<AnyAny *>(::operator new(sizeof(AnyAny)));
-    if (copy) {
-        copy->mVTable = gzany::AnyAnyVTable();
-        copy->mValue = mValue;
-        return copy;
-    }
-    return nullptr;
+    return new AnyAny(*this);
 }
 
 uint32_t AnyAny::GetType() const
@@ -136,78 +118,62 @@ uint32_t AnyAny::GetType() const
 
 const char *AnyAny::GetTypeName() const
 {
-    return ts2_rva_da3e18;
+    return "AnyAny";
 }
 
 // ---- AnyString ----
 
-AnyString *AnyString::Construct(const AnyString &source)
+AnyString::AnyString(const AnyString &source) : mString(source.mString)
 {
-    mVTable = gzany::StringVTable();
-    mString = source.mString;
     if (mString) mString->AddRef();
-    return this;
 }
 
-// The new string is stored through RZUnknownSlot::Assign (AddRef, store, Release of the null before it). If the
-// string's constructor throws, the original's frame frees the block and resets the vtable (the destructor of the
-// half-built Any); ours lets the exception through with the block freed by nobody: a bad_alloc from a 0x20-byte
-// copy, which the game does not survive either way.
-AnyString *AnyString::Construct(const cIGZString &text)
+// If the string's constructor throws, the new-expression frees its block and the half-built Any's base destructor
+// leaves cIGZAny's vtable, as the original's frame does.
+AnyString::AnyString(const cIGZString &text) : mString(nullptr)
 {
-    mVTable = gzany::StringVTable();
-    mString = nullptr;
-    auto *block = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    cIGZString *made = block ? reinterpret_cast<cIGZString *>(block->Construct(text)) : nullptr;
-    reinterpret_cast<RZUnknownSlot *>(&mString)->Assign(made);
-    return this;
+    Share(new cRZString(text));
 }
 
-AnyString *AnyString::Construct(const char *text)
+AnyString::AnyString(const char *text) : mString(nullptr)
 {
-    mVTable = gzany::StringVTable();
-    mString = nullptr;
-    auto *block = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    cIGZString *made = block ? reinterpret_cast<cIGZString *>(block->Construct(text)) : nullptr;
-    reinterpret_cast<RZUnknownSlot *>(&mString)->Assign(made);
-    return this;
+    Share(new cRZString(text));
 }
 
-void AnyString::Destruct()
+AnyString::~AnyString()
 {
     if (mString) mString->Release();
-    mVTable = gzany::AnyVTable();
 }
 
-void *AnyString::DeletingDestructor(uint32_t flags)
+void AnyString::Share(cIGZString *string)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
+    if (string == mString) return;
+    if (string) string->AddRef();
+    cIGZString *old = mString;
+    mString = string;
+    if (old) old->Release();
 }
 
-bool AnyString::Assign(const void *source)
+bool AnyString::Assign(const cIGZAny &source)
 {
-    const uint32_t sourceType = TypeOf(source);
-    if (sourceType == TypeOf(this)) {
-        auto *from = static_cast<const AnyString *>(source);
-        if (&from->mString != &mString) reinterpret_cast<RZUnknownSlot *>(&mString)->Assign(from->mString);
+    const uint32_t sourceType = source.GetType();
+    if (sourceType == GetType()) {
+        Share(static_cast<const AnyString &>(source).mString);
         return true;
     }
     return false;
 }
 
-int32_t AnyString::Compare(const void *other) const
+// Neither string is checked for null, as in the original (0x1befeb calls slot 15 straight through both): comparing a
+// value that holds no string, such as a default-constructed AnyString, crashes there too.
+int32_t AnyString::Compare(const cIGZAny &other) const
 {
-    // Not a byte match either way: MSVC loads the slot into a register, the original calls through memory.
-    return mString->CompareTo(*static_cast<const AnyString *>(other)->mString, true);
+    return mString->CompareTo(*static_cast<const AnyString &>(other).mString, true);
 }
 
-AnyString *AnyString::Clone() const
+cIGZAny *AnyString::Clone() const
 {
-    auto *copy = static_cast<AnyString *>(::operator new(sizeof(AnyString)));
-    if (copy) return copy->Construct(*this);
-    return nullptr;
+    return new AnyString(*this);
 }
 
 uint32_t AnyString::GetType() const
@@ -217,8 +183,105 @@ uint32_t AnyString::GetType() const
 
 const char *AnyString::GetTypeName() const
 {
-    return ts2_rva_da3db0;
+    return "AnyString";
 }
+
+// ---- AnyStringSet ----
+
+// The set is built from source's strings in source's list order (the range constructor: default buckets, then one
+// insert per string), not copied bucket for bucket.
+AnyStringSet::AnyStringSet(const AnyStringSet &source) : mSet(source.mSet.begin(), source.mSet.end()) {}
+
+bool AnyStringSet::Contains(const GZString &text) const
+{
+    return mSet.find(text) != mSet.end();
+}
+
+bool AnyStringSet::Assign(const cIGZAny &source)
+{
+    const uint32_t sourceType = source.GetType();
+    if (sourceType == GetType()) {
+        mSet = static_cast<const AnyStringSet &>(source).mSet;
+        return true;
+    }
+    return false;
+}
+
+// Not an ordering: 1 when every string of each set is in the other, 0 otherwise or when other is null (a reference
+// formed from a null pointer by a caller: the original tests it). other is taken to be an AnyStringSet without looking
+// at its type.
+int32_t AnyStringSet::Compare(const cIGZAny &other) const
+{
+    auto *set = static_cast<const AnyStringSet *>(&other);
+    if (set) {
+        for (const GZString &text : mSet)
+            if (!set->Contains(text)) return 0;
+        for (const GZString &text : set->mSet)
+            if (!Contains(text)) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+cIGZAny *AnyStringSet::Clone() const
+{
+    return new AnyStringSet(*this);
+}
+
+uint32_t AnyStringSet::GetType() const
+{
+    return gzany::kTypeStringSet;
+}
+
+const char *AnyStringSet::GetTypeName() const
+{
+    return "AnyStringSet";
+}
+
+template struct AnyAdapters<AnySint32>;
+template struct AnyAdapters<AnyFloat32>;
+template struct AnyAdapters<AnyAny>;
+template struct AnyAdapters<AnyString>;
+template struct AnyAdapters<AnyStringSet>;
+
+// ---- the hooked constructors and destructors ----
+
+AnyString *__fastcall AnyStringAdapters::CopyConstruct(void *memory, void *, const AnyString *source)
+{
+    return ::new (memory) AnyString(*source);
+}
+
+AnyString *__fastcall AnyStringAdapters::ConstructFromString(void *memory, void *, const cIGZString *text)
+{
+    return ::new (memory) AnyString(*text);
+}
+
+AnyString *__fastcall AnyStringAdapters::ConstructFromChar(void *memory, void *, const char *text)
+{
+    return ::new (memory) AnyString(text);
+}
+
+void __fastcall AnyStringAdapters::Destruct(AnyString *self, void *)
+{
+    self->AnyString::~AnyString();
+}
+
+AnyStringSet *__fastcall AnyStringSetAdapters::CopyConstruct(void *memory, void *, const AnyStringSet *source)
+{
+    return ::new (memory) AnyStringSet(*source);
+}
+
+void __fastcall AnyStringSetAdapters::Destruct(AnyStringSet *self, void *)
+{
+    self->AnyStringSet::~AnyStringSet();
+}
+
+bool __fastcall AnyStringSetAdapters::Contains(const AnyStringSet *self, void *, const GZString *text)
+{
+    [[msvc::forceinline_calls]] return self->AnyStringSet::Contains(*text);
+}
+
+} // namespace gz
 
 // ---- the string set ----
 
@@ -235,80 +298,4 @@ std::pair<GZStringSet::iterator, bool> GZStringSetOps::InsertSize(const GZString
 GZStringSet::iterator GZStringSetOps::Find(const GZString &text)
 {
     return mSet.find(text);
-}
-
-// ---- AnyStringSet ----
-
-// The set is built from source's strings in source's list order (the range constructor: default buckets, then one
-// insert per string), not copied bucket for bucket.
-AnyStringSet *AnyStringSet::Construct(const AnyStringSet &source)
-{
-    mVTable = GameAddress(gzany::kStringSetVTable);
-    new (&mSet) GZStringSet(source.mSet.begin(), source.mSet.end());
-    return this;
-}
-
-void AnyStringSet::Destruct()
-{
-    mSet.~GZStringSet();
-    mVTable = gzany::AnyVTable();
-}
-
-bool AnyStringSet::Contains(const GZString &text) const
-{
-    return const_cast<GZStringSetOps *>(reinterpret_cast<const GZStringSetOps *>(&mSet))->Find(text) != mSet.end();
-}
-
-void *AnyStringSet::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
-bool AnyStringSet::Assign(const void *source)
-{
-    const uint32_t sourceType = TypeOf(source);
-    if (sourceType == TypeOf(this)) {
-        mSet = static_cast<const AnyStringSet *>(source)->mSet;
-        return true;
-    }
-    return false;
-}
-
-// Not an ordering: 1 when every string of each set is in the other, 0 otherwise or when other is null. other is
-// taken to be an AnyStringSet without looking at its type.
-int32_t AnyStringSet::Compare(const void *other) const
-{
-    auto *set = static_cast<const AnyStringSet *>(other);
-    if (set) {
-        for (auto it = mSet.begin(); it != mSet.end(); ++it)
-            if (!set->Contains(*it)) return 0;
-        for (auto it = set->mSet.begin(); it != set->mSet.end(); ++it)
-            if (!Contains(*it)) return 0;
-        return 1;
-    }
-    return 0;
-}
-
-AnyStringSet *AnyStringSet::Clone() const
-{
-    auto *copy = static_cast<AnyStringSet *>(::operator new(sizeof(AnyStringSet)));
-    if (!copy) return nullptr;
-    try {
-        return copy->Construct(*this);
-    } catch (...) { // the original's frame frees the block when the copy throws
-        ::operator delete(copy, sizeof(AnyStringSet));
-        throw;
-    }
-}
-
-uint32_t AnyStringSet::GetType() const
-{
-    return gzany::kTypeStringSet;
-}
-
-const char *AnyStringSet::GetTypeName() const
-{
-    return GameAddress<const char>(gzany::kStringSetVTable + 0x18);
 }

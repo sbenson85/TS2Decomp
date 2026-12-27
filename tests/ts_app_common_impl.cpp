@@ -11,6 +11,7 @@
 #define NOMINMAX
 #include "app_debugger_fakes.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/cRZString.h"
 #include "ts/cTSAppCommonImpl.h"
@@ -116,7 +117,8 @@ std::string DumpList(const RawEntryNode *head, uint32_t size)
     std::string out = Fmt("[%u:", size);
     const RawEntryNode *node = head->next, *previous = head;
     for (uint32_t i = 0; node != head && i <= size + 1; ++i, previous = node, node = node->next) {
-        out += Fmt("{vt+%x%s '%s' %u/%u n%u m%x}", unsigned(reinterpret_cast<uintptr_t>(node->vt) - gBase), node->prev == previous ? "" : " BADPREV",
+        // A vtable pair's table of ours shows as the game's (tests/vt_pairs.h).
+        out += Fmt("{vt+%x%s '%s' %u/%u n%u m%x}", unsigned(vtpair::ToGame(vtpair::WordAt(&node->vt)) - gBase), node->prev == previous ? "" : " BADPREV",
                    node->text.c_str(), unsigned(node->text.size()), unsigned(node->text.capacity()), node->refCount, node->mask);
     }
     if (node != head) out += " UNTERMINATED";
@@ -551,9 +553,9 @@ std::string HandlerName(void *callback)
     if (callback == reinterpret_cast<void *>(&ts::cTSAppCommonImplAdapters::OnPathRegistryEntry)) return "fn+ca5170";
     return Fmt("fn+%x", unsigned(reinterpret_cast<uintptr_t>(callback) - gBase));
 }
-uint32_t __fastcall SvcRegister(void *, void *, uint32_t word, void *callback, void *face)
+uint32_t __fastcall SvcRegister(void *, void *, const char *scheme, void *callback, void *face)
 {
-    gLog += Fmt("svc.slot7(%x, %s, face+%d)|", word, HandlerName(callback).c_str(),
+    gLog += Fmt("svc.slot7(%s, %s, face+%d)|", scheme ? scheme : "<null>", HandlerName(callback).c_str(),
                 int(static_cast<const uint8_t *>(face) - static_cast<const uint8_t *>(gWatched)));
     return gRegisterResult;
 }

@@ -1,4 +1,4 @@
-// ObjectSaveTypeTable and GUIDTranslation::Resolve (lane MB): ts/ObjectSaveTypeTable.h.
+// ObjectSaveTypeTable (lane MB) and GUIDTranslation: ts/ObjectSaveTypeTable.h.
 #include "ts/ObjectSaveTypeTable.h"
 
 #include "game/game.h"
@@ -11,15 +11,16 @@
 #include "ifaces/cITSCatalogResource.h"
 #include "ifaces/cITSMissingObject.h"
 #include "ifaces/cITSObjectDefinition.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ifaces/cITSObjectSelector.h"
 #include "ifaces/cITSPersistDBRecord.h"
 #include "ifaces/cITSPersistSystem.h"
 #include "ifaces/cITSStringSet.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
+#include "simantics/PrimGenericSimCall.h"
 
 #include <new>
 
@@ -36,7 +37,9 @@ constexpr int32_t kNotRead = -1;                        // a value the entry's v
 constexpr uint32_t kFieldObjectType = 9;                // OBJD fields (OpenTS2's names)
 constexpr uint32_t kFieldNumAttributes = 0x3a;
 constexpr uint32_t kFieldNumObjArrays = 0x3b;
-constexpr uint32_t kFieldD0 = 0xd0;                     // unnamed in OpenTS2; written and read back as is
+// The object's proxy: the GUID of what stands in for it where its content is missing. WriteEntry (0x4d7180) saves it;
+// Read (0x4d4c30) hands it to cITSMissingObject::Init.
+constexpr uint32_t kFieldProxyGuid = 0xd0;
 constexpr int32_t kSingleTile = 0;                      // the tile flag
 constexpr int32_t kOtherTile = 1;
 constexpr int32_t kMultiTileLead = 3;
@@ -48,57 +51,142 @@ constexpr int32_t kDefaultLanguage = 0;                 // GetStringCount's lang
 constexpr uint32_t kRecordIid = 0x3b2271c0;             // cITSPersistDBRecord, asked of an old record's stream
 constexpr uint32_t kMissingObjectClass = 0x5b7ebdb1;    // cTSMissingObject (COM class), as cITSMissingObject
 constexpr uint32_t kMissingObjectIid = 0x5b7ebdb0;
+constexpr uint32_t kTranslationInstance = 1;            // the instance a file's GUIDTranslation is read and written under
 constexpr uint32_t kTileMismatchValue = 0x3c08965f;     // a missing object's value when only its tile flag disagreed
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 
 // The stream metadata object both directions hand to the stream (slot 19), which takes it over.
-UtilObjectB *NewMetadata(uint32_t version)
+cRZVariant *NewMetadata(uint32_t version)
 {
-    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-    if (metadata) metadata = metadata->Construct(version);
+    auto *metadata = new cRZVariant(uint32_t(version));
     return metadata;
 }
 
-void ReleaseIf(void *object)
+template <class T> void ReleaseIf(T *target)
 {
-    if (object) As<cIGZUnknown>(object)->Release();
+    if (target) As<cIGZUnknown>(target)->Release();
 }
 
-// A cRZString on the stack, built and torn down by its own (hook-shaped) members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-    ~LocalString() { s.Destruct(); }
-    cIGZString *Face() { return s.AsInterface(); }
-};
+} // namespace
 
 // The number of catalog strings of the object's file (STR# of its group, instance 0x100, the default language), 0 without a
 // file or without that resource. The persist service is asked for after the key is built, as Write's original does;
 // Read's asks it first and passes it in.
-uint32_t CatalogStringCount(ifaces::cITSObjectSelector *object, ifaces::cITSPersistSystem *persist)
+uint32_t ObjectSaveTypeTable::CatalogStringCount(ifaces::cITSObjectSelector *selector, ifaces::cITSPersistSystem *persist)
 {
     uint32_t count = 0;
-    if (!object->GetFileRef()) return count;
-    const uint32_t key[4] = {kStringSetType, object->GetFileRef()->GetGroup(), kCatalogStringsInstance, 0};
+    if (!selector->GetFileRef()) return count;
+    const Key16 key = {
+        {kStringSetType, As<cITSObjectFileRef>(selector->GetFileRef())->GetGroup(), kCatalogStringsInstance, 0}};
     if (!persist) persist = PersistSystem();
     void *set = nullptr;
-    if (persist->GetResource(reinterpret_cast<const struct Key16 *>(key), kStringSetIid, &set, 0, 0))
+    if (persist->GetResource(&key, kStringSetIid, &set, 0, 0))
         count = As<ifaces::cITSStringSet>(set)->GetStringCount(kDefaultLanguage);
     ReleaseIf(set);
     return count;
 }
 
-} // namespace
-
 // ---- GUIDTranslation
+
+bool GUIDPair::Write(ifaces::cIGZOStream *stream)
+{
+    stream->SetSint32(static_cast<int32_t>(from));
+    stream->SetSint32(static_cast<int32_t>(to));
+    return !stream->GetError();
+}
+
+bool GUIDPair::Read(ifaces::cIGZIStream *stream)
+{
+    int32_t fromValue = static_cast<int32_t>(from);
+    int32_t toValue = static_cast<int32_t>(to);
+    stream->GetSint32(&fromValue);
+    stream->GetSint32(&toValue);
+    from = static_cast<uint32_t>(fromValue);
+    to = static_cast<uint32_t>(toValue);
+    return !stream->GetError();
+}
+
+bool GUIDTranslation::QueryInterface(uint32_t riid, void **out)
+{
+    if (riid != 1 && riid != kSerializableId) return false;
+    *out = this;
+    AddRef();
+    return true;
+}
+
+uint32_t GUIDTranslation::Release()
+{
+    if (mRefCount <= 1) {
+        delete this;
+        return 0;
+    }
+    return --mRefCount;
+}
+
+bool GUIDTranslation::Write(ifaces::cIGZOStream *stream)
+{
+    stream->SetMetadata(NewMetadata(kRecordVersion));
+    stream->SetUint32(GetGZCLSID());
+    stream->SetUint32(kRecordVersion);
+    stream->SetUint32(0);
+    const uint32_t count = static_cast<uint32_t>(mPairs.size());
+    stream->SetUint32(count);
+    for (uint32_t i = 0; i < count; ++i) mPairs[i].Write(stream);
+    return !stream->GetError();
+}
+
+bool GUIDTranslation::Read(ifaces::cIGZIStream *stream)
+{
+    uint32_t classId = 0;
+    uint32_t version = 0;
+    uint32_t zero = 0;
+    stream->GetUint32(&classId);
+    stream->GetUint32(&version);
+    stream->GetUint32(&zero);
+    stream->SetMetadata(NewMetadata(version));
+    uint32_t count = 0;
+    stream->GetUint32(&count);
+    mPairs.clear();
+    for (uint32_t i = 0; i < count; ++i) {
+        mPairs.push_back(GUIDPair{0, 0, 0});
+        mPairs.back().Read(stream);
+    }
+    return !stream->GetError();
+}
+
+uint32_t GUIDTranslation::GetGZCLSID()
+{
+    return kClassId;
+}
+
+bool __fastcall GUIDTranslationAdapters::QueryInterface(GUIDTranslation *self, void *, uint32_t riid, void **out)
+{
+    return self->GUIDTranslation::QueryInterface(riid, out);
+}
+
+uint32_t __fastcall GUIDTranslationAdapters::Release(GUIDTranslation *self, void *)
+{
+    return self->GUIDTranslation::Release();
+}
+
+bool __fastcall GUIDTranslationAdapters::Write(GUIDTranslation *self, void *, ifaces::cIGZOStream *stream)
+{
+    return self->GUIDTranslation::Write(stream);
+}
+
+bool __fastcall GUIDTranslationAdapters::Read(GUIDTranslation *self, void *, ifaces::cIGZIStream *stream)
+{
+    return self->GUIDTranslation::Read(stream);
+}
+
+uint32_t __fastcall GUIDTranslationAdapters::GetGZCLSID(GUIDTranslation *self, void *)
+{
+    return self->GUIDTranslation::GetGZCLSID();
+}
 
 uint32_t GUIDTranslation::Resolve(uint32_t id)
 {
@@ -113,6 +201,17 @@ uint32_t GUIDTranslation::Resolve(uint32_t id)
         }
     }
     return id;
+}
+
+void GUIDTranslation::ReadFrom(cITSObjectFileRef *file)
+{
+    PersistSystem()->ReadResourceFromSegment(static_cast<cIGZSerializable *>(this), file, kTranslationInstance, 0);
+}
+
+void GUIDTranslation::WriteTo(cITSObjectFileRef *file)
+{
+    PersistSystem()->WriteResourceToFileRef(As<ifaces::cIGZSerializable>(static_cast<cIGZSerializable *>(this)), file,
+                                            kTranslationInstance);
 }
 
 // ---- ObjectSaveTypeTable
@@ -181,18 +280,18 @@ void ObjectSaveTypeTable::WriteEntry(ifaces::cIGZOStream *stream, ifaces::cITSOb
     stream->SetSint16(static_cast<int16_t>(index));
     stream->SetSint16(static_cast<int16_t>(definition->GetField(kFieldObjectType)));
 
-    LocalString name;
+    cRZString name;
     if (definition->IsSingleTile() || definition->IsMultiTileLead()) {
-        // (no null test on the catalog resource, as the original)
+        // ORIGINAL-BUG: 0x4d7180 dereferences GetCatalogResource() without a null check.
         cIGZString *catalogName = nullptr;
-        if (object->GetCatalogResource()->GetName(&catalogName)) name.s.Copy(*catalogName);
+        if (object->GetCatalogResource()->GetName(&catalogName)) name.Copy(*catalogName);
         ReleaseIf(catalogName);
     }
-    stream->SetGZStr(name.Face());
+    stream->SetGZStr(name.AsInterface());
     int32_t tile = kSingleTile;
     if (!definition->IsSingleTile()) tile = definition->IsMultiTileLead() ? kMultiTileLead : kOtherTile;
     stream->SetSint32(tile);
-    stream->SetSint32(definition->GetField(kFieldD0));
+    stream->SetSint32(definition->GetField(kFieldProxyGuid));
 }
 
 bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
@@ -206,10 +305,10 @@ bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
     stream->GetUint32(&zero);
     stream->SetMetadata(NewMetadata(version));
 
-    LocalString name; // one for every entry: an entry without a name keeps the last one's
-    // The tile flag and field 0xd0 are only in records from 0x49 on; older entries' missing objects get 0.
+    cRZString name; // one for every entry: an entry without a name keeps the last one's
+    // The proxy is in records from 0x49 on only; the missing objects of older ones get 0.
     int32_t tileFlag = 0;
-    int32_t fieldD0 = 0;
+    int32_t proxyGuid = 0;
     int32_t treeCheckA = 0;
     int32_t treeCheckB = 0;
     int32_t guid = 0;
@@ -232,10 +331,10 @@ bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
         int16_t objectType = static_cast<int16_t>(kNotRead);
         if (version > kObjectTypeAfterVersion) stream->GetSint16(&objectType);
         if (version >= kGZStringVersion) {
-            stream->GetGZStr(name.Face());
+            stream->GetGZStr(name.AsInterface());
         } else {
             void *record = nullptr;
-            if (stream->QueryInterface(kRecordIid, &record)) As<ifaces::cITSPersistDBRecord>(record)->GetPaddedCString(name.Face());
+            if (stream->QueryInterface(kRecordIid, &record)) As<ifaces::cITSPersistDBRecord>(record)->GetPaddedCString(name.AsInterface());
             ReleaseIf(record);
         }
 
@@ -245,15 +344,15 @@ bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
         bool found = object != nullptr;
         if (version >= kTileFlagVersion) {
             stream->GetSint32(&tileFlag);
-            stream->GetSint32(&fieldD0);
+            stream->GetSint32(&proxyGuid);
             if (object) {
                 ifaces::cITSObjectDefinition *definition = object->GetDefinition();
                 const bool singleTile = definition->IsSingleTile();
                 if (static_cast<uint32_t>(singleTile) != (~static_cast<uint32_t>(tileFlag) & kTileFlagSingleBit)) {
                     tileMismatch = true;
                     // The original reads the object's name and asks the definition again here, using neither.
-                    LocalString unused;
-                    object->GetName(unused.Face());
+                    cRZString unused;
+                    object->GetName(unused.AsInterface());
                     definition->IsSingleTile();
                     found = false;
                 }
@@ -269,8 +368,8 @@ bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
                 changed |= object->GetTreeCheckB() != treeCheckB;
                 ifaces::cITSObjectDefinition *definition = object->GetDefinition();
                 const uint32_t strings = CatalogStringCount(object, persist);
-                LocalString unused; // the original reads the object's name here, not using it
-                object->GetName(unused.Face());
+                cRZString unused; // the original reads the object's name here, not using it
+                object->GetName(unused.AsInterface());
                 if (static_cast<uint32_t>(stringCount) != strings) changed = true;
                 if (numAttributes != kNotRead) {
                     changed |= definition->GetField(kFieldNumAttributes) != numAttributes;
@@ -282,11 +381,11 @@ bool ObjectSaveTypeTable::Read(ifaces::cIGZIStream *stream)
             }
         } else if (mMissing) {
             void *missing = nullptr;
-            static_cast<cIGZCOM *>(GetDirectorFrameworkObject())->GetClassObject(kMissingObjectClass, kMissingObjectIid, &missing);
-            // (no null test on the missing object, as the original)
-            As<ifaces::cITSMissingObject>(missing)->Init(name.Face(), static_cast<uint32_t>(guid), objectType, saveIndex,
+            GZCOM()->GetClassObject(kMissingObjectClass, kMissingObjectIid, &missing);
+            // ORIGINAL-BUG: 0x4d4c30 calls Init() on GetClassObject()'s out-pointer without a null check.
+            As<ifaces::cITSMissingObject>(missing)->Init(name.AsInterface(), static_cast<uint32_t>(guid), objectType, saveIndex,
                                                          static_cast<uint32_t>(tileFlag),
-                                                         tileMismatch ? kTileMismatchValue : static_cast<uint32_t>(fieldD0));
+                                                         tileMismatch ? kTileMismatchValue : static_cast<uint32_t>(proxyGuid));
             mMissing->emplace_back(missing);
             ReleaseIf(missing);
         }

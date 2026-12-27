@@ -14,6 +14,15 @@
 namespace gimex {
 namespace fsh {
 
+// The FSH back end's info block: a Gimex Info and the FSH words after it (0x2a7c bytes).
+struct FshInfo : Info {
+    uint32_t frameDepth;      // 0x2a70
+    uint32_t mUnused2A74; // +0x2a74, unused: cleared with the block when it is allocated, and nothing else touches it
+    uint32_t userDataBytes;   // 0x2a78
+};
+static_assert(sizeof(FshInfo) == 0x2a7c, "the FSH info block");
+static_assert(offsetof(FshInfo, frameDepth) == 0x2a70 && offsetof(FshInfo, userDataBytes) == 0x2a78, "the FSH words");
+
 // One shape of the directory (0x4c bytes), for the decode side (MX) and the encode side (MY, MZ) alike. Every block an entry owns was made
 // by the codecs' allocator (gimex::Allocate) and is freed with gimex::FreeMemory. On the encode side each block's byte count is the word
 // after its pointer (the name has none); the decode side fills them in only where a record was copied (shapeBytes, paletteBytes).
@@ -36,7 +45,7 @@ struct Entry {
     uint32_t kind;          // 0x3c the info's jpegFlag word (the compression kind, tentative)
     uint32_t imageBytes;    // 0x40 the bytes the entry's records took in the file
     uint32_t frameDepth;    // 0x44 the encoder: the info's word at +0x2a70 less one, for an info of the FSH row's size (else 0)
-    uint32_t unknown48;     // 0x48
+    uint32_t mUnused48; // +0x48, unused: the last word of the 0x4c-byte entry, read and written by nothing
 };
 static_assert(sizeof(Entry) == 0x4c, "FSH directory entry: 0x4c bytes");
 static_assert(offsetof(Entry, name) == 0x34, "Entry::name");
@@ -113,13 +122,13 @@ int32_t __cdecl RecordSize(const uint8_t *record, int32_t platform);
 
 // ---- the attachments, read into an info block (the FSH row's info) ----
 // 0x886652: copies the text record's string (at +0x10) to info + 0x65c (an empty string for none).
-void __cdecl ReadShapeText(const Directory *directory, int32_t frame, uint8_t *info);
+void __cdecl ReadShapeText(const Directory *directory, int32_t frame, FshInfo *info);
 // 0x886680 (speed-built): info + 0x2a78 = the extra record's word at +0xc, when there is one.
-void __cdecl ReadShapeExtra(const Directory *directory, int32_t frame, uint8_t *info, int32_t platform);
-// 0x8866ae: the block of pairs into info + 0x448 / 0x44c / 0x458 and the pairs from info + 0xa5c; 0 when the count is above 0x400.
-int32_t __cdecl ReadShapePairs(const Directory *directory, int32_t frame, uint8_t *info, int32_t platform);
+void __cdecl ReadShapeExtra(const Directory *directory, int32_t frame, FshInfo *info, int32_t platform);
+// 0x8866ae: the block of pairs into info->centerX / centerY / numHotspots and info->hotspots; 0 when the count is above 0x400.
+int32_t __cdecl ReadShapePairs(const Directory *directory, int32_t frame, FshInfo *info, int32_t platform);
 // 0x88675f: sets info flag 0x200000 (at +0x428) when the entry has a marker record.
-void __cdecl ReadShapeMarker(const Directory *directory, int32_t frame, uint8_t *info);
+void __cdecl ReadShapeMarker(const Directory *directory, int32_t frame, FshInfo *info);
 
 // ---- mipmaps stored face by face (six faces of `levelCount` levels) ----
 // 0x885d54: the offset of face `face` at level `level` in the six-face layout (levels one after the other, each 6 faces, aligned

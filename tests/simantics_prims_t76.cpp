@@ -170,10 +170,10 @@ DIFF_TEST(PrimT_Prim76, 0x57f2b0)
 {
     auto original = ctx.Original<OrigFn>(0x57f2b0);
     FakeAllocatorService allocator(ctx);
-    gBeforeRun = [](World &) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &) {
         ResetQueues();
         InitVec(gSeed);
-    };
+    });
     auto wrap = [](auto call) {
         return [call](PrimMidObject *o, void *f, const void *p) -> uint32_t {
             uint32_t result;
@@ -193,6 +193,5 @@ DIFF_TEST(PrimT_Prim76, 0x57f2b0)
     Stats st;
     Compare(ctx, "Prim76", 60000, Build76, wrap([&](PrimMidObject *o, void *f, const void *p) { return original(o, f, p); }),
             wrap([&](PrimMidObject *o, void *f, const void *p) { return SelfT(o)->Prim76(f, static_cast<const PrimParamView *>(p)); }), st);
-    gBeforeRun = nullptr;
     if (st.throws < 3000 || st.byRet[1] < 20000 || st.byRet[0] < 300) ctx.Fail("coverage: %u throws, %u/%u returns", st.throws, st.byRet[0], st.byRet[1]);
 }

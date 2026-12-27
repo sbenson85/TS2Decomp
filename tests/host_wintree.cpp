@@ -5,6 +5,13 @@
 #include "difftest.h"
 
 #include "../host/shared/wintree.h"
+#include "game/game.h"
+#include "rz/cRZString.h"
+#include "ui/cGZWinBtn.h"
+#include "ui/cGZWinScrollbar2.h"
+#include "ui/cGZWinText.h"
+
+#include <windows.h>
 
 #include <cstdint>
 #include <cstring>
@@ -199,5 +206,104 @@ DIFF_TEST(HostWinTree_Odd, 0)
     const uint32_t m = wintree::Dump(&chain[0], kProbe, deep);
     if (m != static_cast<uint32_t>(wintree::kMaxDepth) || deep.find("... (deeper than the dump's limit)") == std::string::npos)
         ctx.Fail("depth limit: %u windows", m);
+    ++ctx.cases;
+}
+
+// VisiblePath (the "whenstate" load states' window chains, host/shared/loadstate.h): each id a visible child of the one
+// before; a hidden window, a wrong id, a non-window or a faulting child list breaks the chain; where two children share an
+// id, a visible one later in the list still continues it.
+DIFF_TEST(HostWinTree_VisiblePath, 0)
+{
+    FillVTables();
+    FakeWin top, panel, hiddenTwin, puck, other, odd;
+    top.id = 0x47a799ae;
+    panel.id = 0xc9615a3f, panel.flags = 1;
+    hiddenTwin.id = 0xc9615a3f, hiddenTwin.flags = 0; // same id, hidden, listed first
+    puck.id = 0x4be6ed7d, puck.flags = 3;
+    other.id = 0x4be6ed7d, other.flags = 1;
+    odd.vtable = gOtherVTable;
+    odd.id = 0xc9615a3f;
+    Add(top, odd);
+    Add(top, hiddenTwin);
+    Add(top, panel);
+    Add(panel, puck);
+    Add(hiddenTwin, other); // reachable only through the hidden twin
+    const uint32_t path[] = {0xc9615a3f, 0x4be6ed7d};
+    if (!wintree::VisiblePath(&top, kProbe, path, 2)) ctx.Fail("visible chain not found");
+    if (!wintree::VisiblePath(&top, kProbe, path, 1)) ctx.Fail("first link not found");
+    if (!wintree::VisiblePath(&top, kProbe, path, 0)) ctx.Fail("an empty chain is found");
+    ++ctx.cases;
+
+    puck.flags = 2; // enabled, not visible: the chain through the visible panel breaks, the hidden twin's doesn't count
+    if (wintree::VisiblePath(&top, kProbe, path, 2)) ctx.Fail("hidden leaf counted");
+    puck.flags = 1;
+    panel.flags = 0;
+    if (wintree::VisiblePath(&top, kProbe, path, 2)) ctx.Fail("hidden middle counted");
+    panel.flags = 1;
+    const uint32_t wrong[] = {0xc9615a3f, 0x4be6ed7e};
+    if (wintree::VisiblePath(&top, kProbe, wrong, 2)) ctx.Fail("wrong id counted");
+    const uint32_t reversed[] = {0x4be6ed7d, 0xc9615a3f};
+    if (wintree::VisiblePath(&top, kProbe, reversed, 2)) ctx.Fail("a grandchild counted as a child");
+    if (wintree::VisiblePath(nullptr, kProbe, path, 2) || wintree::VisiblePath(&odd, kProbe, path, 0)) ctx.Fail("non-window root");
+    ++ctx.cases;
+
+    panel.faultEnum = true;
+    if (wintree::VisiblePath(&top, kProbe, path, 2)) ctx.Fail("faulting child list counted");
+    if (!wintree::VisiblePath(&top, kProbe, path, 1)) ctx.Fail("fault below the first link broke it");
+    ++ctx.cases;
+}
+
+// Guarded RTTI probes (wintree::IsWindow, ClassName, FaceOf) on both the game image's vtables and our own real C++
+// window classes: cGZWinBtn has cIGZWinBtn at +0 and cGZWin (cIGZWin) at +4; cGZWinText and cGZWinScrollbar2 have
+// cGZWin at +0. Both modules' objects must be recognized and face-adjusted identically.
+DIFF_TEST(HostWinTree_RttiBothModules, 0)
+{
+    const wintree::Modules modules{
+        wintree::ModuleAt(GameAddress<void>(0)),
+        wintree::ModuleAt(GetModuleHandleW(nullptr)),
+    };
+    if (modules.image.size == 0 || modules.ours.size == 0) ctx.Fail("ModuleAt failed");
+
+    // Our real cGZWinBtn: +0 is cIGZWinBtn, +4 is cGZWin (the cIGZWin face).
+    const void *ownBtn[2] = {cGZWinBtn::OwnVTable(), cGZWinBtn::OwnWinVTable()};
+    if (wintree::IsWindow(&ownBtn[0], modules)) ctx.Fail("own cGZWinBtn +0 accepted as cIGZWin face");
+    if (!wintree::IsWindow(&ownBtn[1], modules)) ctx.Fail("own cGZWinBtn +4 rejected as window");
+    if (wintree::ClassName(&ownBtn[1], modules) != "cGZWinBtn")
+        ctx.Fail("own cGZWinBtn name: %s", wintree::ClassName(&ownBtn[1], modules).c_str());
+    if (wintree::FaceOf(&ownBtn[1], ".?AVcIGZWinBtn@@", modules) != &ownBtn[0])
+        ctx.Fail("own cGZWinBtn +4 -> cIGZWinBtn face wrong");
+    if (wintree::FaceOf(&ownBtn[0], ".?AVcIGZWin@@", modules) != &ownBtn[1])
+        ctx.Fail("own cGZWinBtn +0 -> cIGZWin face wrong");
+    ++ctx.cases;
+
+    // Our real cGZWinText and cGZWinScrollbar2 (cGZWin at +0).
+    const void *ownText[1] = {cGZWinText::OwnVTable()};
+    const void *ownBar[1] = {cGZWinScrollbar2::OwnVTable()};
+    if (!wintree::IsWindow(&ownText[0], modules) || wintree::ClassName(&ownText[0], modules) != "cGZWinText")
+        ctx.Fail("own cGZWinText: %s", wintree::ClassName(&ownText[0], modules).c_str());
+    if (wintree::FaceOf(&ownText[0], ".?AVcIGZWinBtn@@", modules) != nullptr)
+        ctx.Fail("own cGZWinText matched cIGZWinBtn");
+    if (!wintree::IsWindow(&ownBar[0], modules) || wintree::ClassName(&ownBar[0], modules) != "cGZWinScrollbar2")
+        ctx.Fail("own cGZWinScrollbar2: %s", wintree::ClassName(&ownBar[0], modules).c_str());
+    ++ctx.cases;
+
+    // The game image's cGZWinBtn (+0 is 0xe53e14, +4 is 0xe53eec).
+    const void *imgBtn[2] = {GameAddress<const void>(cGZWinBtn::kVTable), GameAddress<const void>(cGZWinBtn::kWinVTable)};
+    if (wintree::IsWindow(&imgBtn[0], modules)) ctx.Fail("image cGZWinBtn +0 accepted as cIGZWin face");
+    if (!wintree::IsWindow(&imgBtn[1], modules)) ctx.Fail("image cGZWinBtn +4 rejected as window");
+    if (wintree::ClassName(&imgBtn[1], modules) != "cGZWinBtn")
+        ctx.Fail("image cGZWinBtn name: %s", wintree::ClassName(&imgBtn[1], modules).c_str());
+    if (wintree::FaceOf(&imgBtn[1], ".?AVcIGZWinBtn@@", modules) != &imgBtn[0])
+        ctx.Fail("image cGZWinBtn +4 -> cIGZWinBtn face wrong");
+    ++ctx.cases;
+
+    // Non-window object in our module and a vtable outside both modules.
+    cRZString nonWin;
+    if (wintree::IsWindow(&nonWin, modules)) ctx.Fail("cRZString accepted as window");
+    if (wintree::FaceOf(&nonWin, ".?AVcIGZWin@@", modules) != nullptr) ctx.Fail("cRZString matched cIGZWin");
+    void *heapVt[2] = {nullptr, nullptr};
+    void *badObj = &heapVt[1];
+    if (wintree::IsWindow(&badObj, modules) || wintree::ClassName(&badObj, modules) != "?")
+        ctx.Fail("out-of-module vtable accepted");
     ++ctx.cases;
 }

@@ -10,27 +10,10 @@
 #include <stdexcept>
 #include <string>
 
+// Our vtable under a plain name (cRZCmdLine.h: ts2_cRZCmdLine_vftable).
+#pragma comment(linker, "/alternatename:_ts2_cRZCmdLine_vftable=??_7cRZCmdLine@@6B@")
+
 namespace {
-
-// A cRZString local: constructed and destroyed like the original's stack objects (vtable set,
-// std::string constructed; destruction = vtable reset + string release, no virtual call).
-class Str {
-public:
-    Str() { S().Construct(); }
-    explicit Str(const char *text) { S().Construct(text); }
-    explicit Str(const cIGZString &other) { S().Construct(other); }
-    Str(const cRZString &other, uint32_t pos, uint32_t count) { S().Construct(other, pos, count); }
-    ~Str() { S().Destruct(); }
-    Str(const Str &) = delete;
-    Str &operator=(const Str &) = delete;
-
-    cRZString &S() { return *reinterpret_cast<cRZString *>(mRaw); }
-    std::string &Text() { return S().mString; }
-    void Lower() { reinterpret_cast<cRZStringHelpers *>(mRaw)->LowerCase(); } // 0x1ad167
-
-private:
-    alignas(cRZString) unsigned char mRaw[sizeof(cRZString)];
-};
 
 // The characters the switch parsers treat as switch prefixes: slash, hyphen, backslash (the
 // string at 0xda26d4).
@@ -53,11 +36,11 @@ bool IsPrefix(const std::string &prefixes, char c)
     return prefixes.find(c, 0) < prefixes.size();
 }
 
-// The original reads `dest->mVTable[33]` on elements it destroys: the deleting destructor with
+// The original calls slot 33 of the elements it destroys: the deleting destructor with
 // flags 0 (destroy without freeing).
 void DestroyElement(cRZString *p)
 {
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), cRZStringVector::kSlotDeletingDestructor>(p, 0);
+    p->~cRZString();
 }
 
 // A character variant pair for the single-letter switches: lower and upper case of letters, the
@@ -69,8 +52,9 @@ struct CaseVariants {
 
 CaseVariants VariantsOf(char c)
 {
-    if (static_cast<uint8_t>(c - 0x41) <= 0x19) return {static_cast<char>(c + 0x20), c};
-    if (static_cast<uint8_t>(c - 0x61) <= 0x19) return {c, static_cast<char>(c - 0x20)};
+    constexpr char kCaseOffset = 'a' - 'A';
+    if (c >= 'A' && c <= 'Z') return {static_cast<char>(c + kCaseOffset), c};
+    if (c >= 'a' && c <= 'z') return {c, static_cast<char>(c - kCaseOffset)};
     return {c, c};
 }
 
@@ -96,7 +80,7 @@ void cRZStringVector::DestroyRange(cRZString *first, cRZString *last, const void
 
 cRZString *cRZStringVector::UninitializedCopy(const cRZString *first, const cRZString *last, cRZString *dest, const void *)
 {
-    // The original has no frame here: a throwing copy leaks the elements built so far.
+    // ORIGINAL-BUG: 0x1ac987 has no unwind frame: a copy that throws leaks the elements built so far.
     for (const cRZString *p = first; p != last; ++p, ++dest) dest->Construct(*p, 0, 0xffffffff);
     return dest;
 }
@@ -125,7 +109,7 @@ cRZString *cRZStringVector::CopyN(const cRZString *first, uint32_t count, cRZStr
 
 cRZString *cRZStringVector::UninitializedCopyN(const cRZString *first, uint32_t count, cRZString *dest, const void *)
 {
-    // No frame, as in UninitializedCopy: a throwing copy leaks the elements built so far.
+    // ORIGINAL-BUG: 0x141a91 has no unwind frame either: a copy that throws leaks the elements built so far.
     for (; count != 0; --count, ++first, ++dest) dest->Construct(*first, 0, 0xffffffff);
     return dest;
 }
@@ -208,8 +192,7 @@ cRZString *cRZStringVector::EmplaceReallocate(cRZString *where, const cRZString 
     uint32_t newSize = size + 1;
     uint32_t newCapacity = CalculateGrowth(newSize);
     cRZString *newFirst = std::allocator<cRZString>().allocate(newCapacity);
-    // The element's offset is taken in whole elements (`and 0xffffffe0`), like the original.
-    cRZString *newElem = reinterpret_cast<cRZString *>(reinterpret_cast<char *>(newFirst) + ((reinterpret_cast<char *>(where) - reinterpret_cast<char *>(mFirst)) & ~0x1fu));
+    cRZString *newElem = newFirst + (where - mFirst);
     cRZString *builtFirst = newElem + 1; // [builtFirst, newElem + 1) is what the unwinder destroys
     try {
         newElem->Construct(value, 0, 0xffffffff);
@@ -273,74 +256,41 @@ cRZString **cRZStringVector::Erase(cRZString **out, cRZString *where)
 
 // cRZCmdLine: construction ----------------------------------------------------------------------
 
-cRZCmdLine *cRZCmdLine::Construct()
+cRZCmdLine::cRZCmdLine() : mRefCount(0), mArgs{nullptr, nullptr, nullptr}
 {
-    mVTable = GameAddress(kVTable);
-    mRefCount = 0;
-    mArgs.mFirst = nullptr;
-    mArgs.mLast = nullptr;
-    mArgs.mEnd = nullptr;
-    mText.Construct();
-    mEmpty.Construct();
-    return this;
 }
 
-cRZCmdLine *cRZCmdLine::Construct(const char *text)
+cRZCmdLine::cRZCmdLine(const char *text) : mRefCount(0), mArgs{nullptr, nullptr, nullptr}, mText(text)
 {
-    mVTable = GameAddress(kVTable);
-    mRefCount = 0;
-    mArgs.mFirst = nullptr;
-    mArgs.mLast = nullptr;
-    mArgs.mEnd = nullptr;
-    mText.Construct(text);
-    mEmpty.Construct();
     Parse(mText, mArgs);
-    return this;
 }
 
-cRZCmdLine *cRZCmdLine::Construct(cIGZCmdLine *other)
+cRZCmdLine::cRZCmdLine(cIGZCmdLine *other) : mRefCount(0), mArgs{nullptr, nullptr, nullptr}
 {
-    mVTable = GameAddress(kVTable);
-    mRefCount = 0;
-    mArgs.mFirst = nullptr;
-    mArgs.mLast = nullptr;
-    mArgs.mEnd = nullptr;
-    mText.Construct();
-    mEmpty.Construct();
     // The calls go through other's vtable: GetCommandLineText (slot 5), ArgC (3), ArgV (4).
-    VirtualCall<bool(__thiscall *)(void *, cIGZString *), 5>(other, mText.AsInterface());
-    int32_t count = VirtualCall<int32_t(__thiscall *)(void *), 3>(other);
+    other->GetCommandLineText(mText);
+    int32_t count = other->ArgC();
     for (int32_t i = 0; i < count; ++i) {
-        const char *arg = VirtualCall<const char *(__thiscall *)(void *, int32_t), 4>(other, i);
-        Str temp(arg);
-        mArgs.PushBackAny(temp.S());
+        cRZString temp(other->ArgV(i));
+        mArgs.PushBackAny(temp);
     }
-    return this;
 }
 
-void cRZCmdLine::Destruct()
+// The original destroys mEmpty and mText before freeing the arguments; here the arguments go first (the body) and the
+// two strings after (members). Separate blocks: the same end state.
+cRZCmdLine::~cRZCmdLine()
 {
-    mVTable = GameAddress(kVTable);
-    mEmpty.Destruct();
-    mText.Destruct();
     mArgs.Tidy();
-}
-
-cRZCmdLine *cRZCmdLine::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
 }
 
 // cRZCmdLine: parsing ---------------------------------------------------------------------------
 
 void cRZCmdLine::Parse(const cRZString &text, cRZStringVector &out)
 {
-    Str tok;
-    Str copy(text, 0, 0xffffffff);
+    cRZString tok;
+    cRZString copy(text, 0, 0xffffffff);
     out.Clear();
-    std::string &s = copy.Text();
+    std::string &s = copy.mString;
     if (s.size() == 0) return;
 
     // Trim whitespace at both ends.
@@ -361,16 +311,16 @@ void cRZCmdLine::Parse(const cRZString &text, cRZStringVector &out)
         }
         if (quotes & 1) continue;
         quotes = 0;
-        tok.Text().assign(s.c_str() + tokenStart, i - tokenStart);
-        StripQuotes(tok.Text());
-        out.PushBackAny(tok.S());
+        tok.mString.assign(s.c_str() + tokenStart, i - tokenStart);
+        StripQuotes(tok.mString);
+        out.PushBackAny(tok);
         // Skip the rest of the whitespace run (the trimmed end guarantees a non-space follows).
         while (IsSpace(s.c_str()[i + 1])) ++i;
         tokenStart = i + 1;
     }
-    tok.Text().assign(s.c_str() + tokenStart, i - tokenStart);
-    StripQuotes(tok.Text());
-    out.PushBackAny(tok.S());
+    tok.mString.assign(s.c_str() + tokenStart, i - tokenStart);
+    StripQuotes(tok.mString);
+    out.PushBackAny(tok);
 }
 
 void cRZCmdLine::RebuildText(cRZStringVector &args, cRZString &text)
@@ -404,7 +354,7 @@ bool cRZCmdLine::QueryInterface(uint32_t riid, void **ppvObj)
 {
     if (riid != 1 && riid != kGZIID_cIGZCmdLine) return false;
     *ppvObj = this;
-    VirtualCall<uint32_t(__thiscall *)(void *), kSlotAddRef>(this);
+    AddRef();
     return true;
 }
 
@@ -416,7 +366,7 @@ uint32_t cRZCmdLine::AddRef()
 uint32_t cRZCmdLine::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), kSlotDeletingDestructor>(this, 1);
+    delete this;
     return 0;
 }
 
@@ -427,7 +377,7 @@ int32_t cRZCmdLine::ArgC() const
 
 const char *cRZCmdLine::ArgV(int32_t index) const
 {
-    // No lower bound check: a negative index reads before the array.
+    // ORIGINAL-BUG: 0x1af541 has no lower bound check: a negative index reads before the array.
     const cRZString *arg = index < mArgs.Count() ? mArgs.mFirst + index : nullptr;
     const std::string &s = arg ? arg->mString : mEmpty.mString;
     return s.c_str();
@@ -448,19 +398,19 @@ bool cRZCmdLine::GetCommandLineText(cIGZString &out) const
 int32_t cRZCmdLine::Find(const cIGZString &text, bool caseSensitive) const
 {
     uint32_t count = static_cast<uint32_t>(mArgs.Count());
-    Str needle(text);
-    Str temp;
-    if (!caseSensitive) needle.Lower();
+    cRZString needle(text);
+    cRZString temp;
+    if (!caseSensitive) rzstring::LowerCase(needle);
     if (count == 0) return -1;
     for (uint32_t i = 0; i < count; ++i) {
         const std::string &arg = mArgs.mFirst[i].mString;
         bool equal;
         if (caseSensitive) {
-            equal = needle.Text() == arg;
+            equal = needle.mString == arg;
         } else {
-            AssignString(temp.Text(), arg);
-            temp.Lower();
-            equal = needle.Text() == temp.Text();
+            AssignString(temp.mString, arg);
+            rzstring::LowerCase(temp);
+            equal = needle.mString == temp.mString;
         }
         if (equal) return static_cast<int32_t>(i);
     }
@@ -470,9 +420,9 @@ int32_t cRZCmdLine::Find(const cIGZString &text, bool caseSensitive) const
 int32_t cRZCmdLine::FindSubString(const cIGZString &text, bool caseSensitive) const
 {
     uint32_t count = static_cast<uint32_t>(mArgs.Count());
-    Str needle(text);
-    Str temp;
-    if (!caseSensitive) needle.Lower();
+    cRZString needle(text);
+    cRZString temp;
+    if (!caseSensitive) rzstring::LowerCase(needle);
     if (count == 0) return -1;
     for (uint32_t i = 0; i < count; ++i) {
         const std::string &arg = mArgs.mFirst[i].mString;
@@ -481,13 +431,13 @@ int32_t cRZCmdLine::FindSubString(const cIGZString &text, bool caseSensitive) co
         size_t position;
         size_t length;
         if (caseSensitive) {
-            position = arg.find(needle.Text(), 0);
+            position = arg.find(needle.mString, 0);
             length = arg.size();
         } else {
-            AssignString(temp.Text(), arg);
-            temp.Lower();
-            position = temp.Text().find(needle.Text(), 0);
-            length = temp.Text().size();
+            AssignString(temp.mString, arg);
+            rzstring::LowerCase(temp);
+            position = temp.mString.find(needle.mString, 0);
+            length = temp.mString.size();
         }
         if (position < length) return static_cast<int32_t>(i);
     }
@@ -497,26 +447,26 @@ int32_t cRZCmdLine::FindSubString(const cIGZString &text, bool caseSensitive) co
 bool cRZCmdLine::IsSwitchPresent(const cIGZString &sw, cIGZString &param, bool trimQuotes) const
 {
     if (sw.Strlen() == 0) return false;
-    Str name(sw);
-    name.Lower();
+    cRZString name(sw);
+    rzstring::LowerCase(name);
     std::string prefixes(kSwitchPrefixes);
-    size_t nameLength = name.Text().size();
+    size_t nameLength = name.mString.size();
     for (const cRZString *arg = mArgs.mFirst; arg != mArgs.mLast; ++arg) {
         const std::string &s = arg->mString;
         // "<prefix>name:value": a prefix, the name, a colon and at least one character.
         if (!IsPrefix(prefixes, s.c_str()[0])) continue;
         if (s.size() < nameLength + 3) continue;
         if (s.c_str()[nameLength + 1] != ':') continue;
-        Str lowered(*arg, 0, 0xffffffff);
-        lowered.Lower();
+        cRZString lowered(*arg, 0, 0xffffffff);
+        rzstring::LowerCase(lowered);
         size_t k = 0;
-        while (k < nameLength && name.Text().c_str()[k] == lowered.Text().c_str()[k + 1]) ++k;
+        while (k < nameLength && name.mString.c_str()[k] == lowered.mString.c_str()[k + 1]) ++k;
         if (k != nameLength) continue;
 
-        Str value;
-        value.Text().append(s, nameLength + 2, std::string::npos);
+        cRZString value;
+        value.mString.append(s, nameLength + 2, std::string::npos);
         if (trimQuotes) {
-            std::string &v = value.Text();
+            std::string &v = value.mString;
             char first = v.c_str()[0];
             char last = v.c_str()[v.size() - 1];
             if ((first == '"' || first == '\'') && (last == '"' || last == '\'')) {
@@ -527,7 +477,7 @@ bool cRZCmdLine::IsSwitchPresent(const cIGZString &sw, cIGZString &param, bool t
                 v.erase(v.size() - 1, 1);
             }
         }
-        param.Copy(*value.S().AsInterface());
+        param.Copy(*value.AsInterface());
         return true;
     }
     return false;
@@ -535,20 +485,16 @@ bool cRZCmdLine::IsSwitchPresent(const cIGZString &sw, cIGZString &param, bool t
 
 bool cRZCmdLine::IsSwitchPresent(const cIGZString &sw) const
 {
-    Str param;
     // GetIndexOfSwitch and IsSwitchPresent are called through this's vtable, like the original.
-    if (VirtualCall<int32_t(__thiscall *)(const void *, const cIGZString *, int32_t), 11>(this, &sw, 0) < 0) {
-        // The original returns 1 when the slot's al is non-zero, whatever the byte is.
-        uint8_t present = VirtualCall<uint8_t(__thiscall *)(const void *, const cIGZString *, cIGZString *, bool), 8>(this, &sw, param.S().AsInterface(), true);
-        return present != 0;
-    }
+    cRZString param;
+    if (GetIndexOfSwitch(sw, 0) < 0) return IsSwitchPresent(sw, param, true);
     return true;
 }
 
 bool cRZCmdLine::IsSwitchPresent(char sw, cIGZString &param, bool trimQuotes) const
 {
     std::string prefixes(kSwitchPrefixes);
-    Str value;
+    cRZString value;
     CaseVariants v = VariantsOf(sw);
     bool found = false;
     for (const cRZString *arg = mArgs.mFirst; arg != mArgs.mLast; ++arg) {
@@ -559,16 +505,16 @@ bool cRZCmdLine::IsSwitchPresent(char sw, cIGZString &param, bool trimQuotes) co
         char second = s.c_str()[1];
         if (second != v.lower && second != v.upper) continue;
         if (length == 2) {
-            value.Text().resize(0, '\0');
+            value.mString.resize(0, '\0');
         } else {
             const char *data = s.c_str();
             if (trimQuotes && length >= 4 && data[2] == '"' && data[length - 1] == '"') {
-                if (length == 4) value.Text().resize(0, '\0');
-                else value.Text().append(s, 3, length - 4);
+                if (length == 4) value.mString.resize(0, '\0');
+                else value.mString.append(s, 3, length - 4);
             } else {
-                value.Text().append(s, 2, length - 2);
+                value.mString.append(s, 2, length - 2);
             }
-            param.Copy(*value.S().AsInterface());
+            param.Copy(*value.AsInterface());
         }
         found = true;
         break;
@@ -588,12 +534,12 @@ int32_t cRZCmdLine::GetIndexOfSwitch(const cIGZString &sw, int32_t start) const
         if (length < 2) continue;
         if (!IsPrefix(prefixes, arg->mString.c_str()[0])) continue;
         if (sw.Strlen() != length - 1) continue;
-        Str name(sw);
-        name.Lower();
-        Str rest(*arg, 0, 0xffffffff);
-        rest.Text().erase(0, 1);
-        rest.Lower();
-        if (rest.Text().find(name.Text(), 0) == 0) return static_cast<int32_t>(i);
+        cRZString name(sw);
+        rzstring::LowerCase(name);
+        cRZString rest(*arg, 0, 0xffffffff);
+        rest.mString.erase(0, 1);
+        rzstring::LowerCase(rest);
+        if (rest.mString.find(name.mString, 0) == 0) return static_cast<int32_t>(i);
     }
     return -1;
 }
@@ -628,10 +574,10 @@ bool cRZCmdLine::InsertArgument(const cIGZString &arg, int32_t index)
     }
     cRZString *begin = mArgs.mFirst;
     {
-        Str value(arg);
+        cRZString value(arg);
         cRZString *where = begin + at;
         cRZString *result;
-        mArgs.Insert(&result, where, value.S());
+        mArgs.Insert(&result, where, value);
     }
     RebuildText(mArgs, mText);
     return true;
@@ -648,4 +594,82 @@ bool cRZCmdLine::EraseArgument(int32_t index)
     mArgs.Erase(&result, mArgs.mFirst + index);
     RebuildText(mArgs, mText);
     return true;
+}
+
+// cRZCmdLine: the game's RVAs --------------------------------------------------------------------
+
+void *__fastcall cRZCmdLineAdapters::DeletingDestructor(cRZCmdLine *self, void *, uint32_t flags)
+{
+    self->cRZCmdLine::~cRZCmdLine();
+    if (flags & 1) ::operator delete(self, cRZCmdLine::kSize);
+    return self;
+}
+
+bool __fastcall cRZCmdLineAdapters::QueryInterface(cRZCmdLine *self, void *, uint32_t riid, void **ppvObj)
+{
+    return self->cRZCmdLine::QueryInterface(riid, ppvObj);
+}
+
+int32_t __fastcall cRZCmdLineAdapters::ArgC(const cRZCmdLine *self)
+{
+    return self->cRZCmdLine::ArgC();
+}
+
+const char *__fastcall cRZCmdLineAdapters::ArgV(const cRZCmdLine *self, void *, int32_t index)
+{
+    return self->cRZCmdLine::ArgV(index);
+}
+
+int32_t __fastcall cRZCmdLineAdapters::Find(const cRZCmdLine *self, void *, const cIGZString &text, bool caseSensitive)
+{
+    return self->cRZCmdLine::Find(text, caseSensitive);
+}
+
+int32_t __fastcall cRZCmdLineAdapters::FindSubString(const cRZCmdLine *self, void *, const cIGZString &text,
+                                                     bool caseSensitive)
+{
+    return self->cRZCmdLine::FindSubString(text, caseSensitive);
+}
+
+bool __fastcall cRZCmdLineAdapters::IsSwitchPresentValue(const cRZCmdLine *self, void *, const cIGZString &sw,
+                                                         cIGZString &param, bool trimQuotes)
+{
+    return self->cRZCmdLine::IsSwitchPresent(sw, param, trimQuotes);
+}
+
+bool __fastcall cRZCmdLineAdapters::IsSwitchPresentName(const cRZCmdLine *self, void *, const cIGZString &sw)
+{
+    return self->cRZCmdLine::IsSwitchPresent(sw);
+}
+
+bool __fastcall cRZCmdLineAdapters::IsSwitchPresentChar(const cRZCmdLine *self, void *, char sw, cIGZString &param,
+                                                        bool trimQuotes)
+{
+    return self->cRZCmdLine::IsSwitchPresent(sw, param, trimQuotes);
+}
+
+int32_t __fastcall cRZCmdLineAdapters::GetIndexOfSwitchName(const cRZCmdLine *self, void *, const cIGZString &sw,
+                                                            int32_t start)
+{
+    return self->cRZCmdLine::GetIndexOfSwitch(sw, start);
+}
+
+int32_t __fastcall cRZCmdLineAdapters::GetIndexOfSwitchChar(const cRZCmdLine *self, void *, char sw, int32_t start)
+{
+    return self->cRZCmdLine::GetIndexOfSwitch(sw, start);
+}
+
+bool __fastcall cRZCmdLineAdapters::InsertArgument(cRZCmdLine *self, void *, const cIGZString &arg, int32_t index)
+{
+    return self->cRZCmdLine::InsertArgument(arg, index);
+}
+
+bool __fastcall cRZCmdLineAdapters::EraseArgument(cRZCmdLine *self, void *, int32_t index)
+{
+    return self->cRZCmdLine::EraseArgument(index);
+}
+
+cRZString *__fastcall cRZCmdLineAdapters::GetArgument(const cRZCmdLine *self, void *, int32_t index)
+{
+    return self->cRZCmdLine::GetArgument(index);
 }

@@ -1,7 +1,11 @@
 // cTSEffectsExtension's constructor/destructor and object shape, compared to the image.
 #include "code_patch.h"
 #include "difftest.h"
+#include <bit>
+#include <span>
+#include "vt_pairs.h"
 #include "free_recorder.h"
+#include "sgfx.h"
 #include "shape.h"
 
 #include "game/game.h"
@@ -22,6 +26,29 @@
 
 using nGZSceneGraph::cTSEffectsExtension;
 using nGZSceneGraph::TSEffectRecord;
+
+extern "C" const char fxTableExtensionBehavior;
+#pragma comment(linker, "/alternatename:_fxTableExtensionBehavior=??_7cTSEffectsExtension@nGZSceneGraph@@6B?$cAbstractBehaviorTypeST@VcExtensionV@nGZSceneGraph@@UcExtensionBehaviorTraits@2@@nGZEvent@@@")
+extern "C" const char fxTableExtensionReferent;
+#pragma comment(linker, "/alternatename:_fxTableExtensionReferent=??_7cTSEffectsExtension@nGZSceneGraph@@6B@")
+extern "C" const char fxTableEffectsExtension;
+#pragma comment(linker, "/alternatename:_fxTableEffectsExtension=??_7cTSEffectsExtension@nGZSceneGraph@@6BcITSEffectsExtension@1@@")
+extern "C" const char fxTableExtensionVirtual;
+#pragma comment(linker, "/alternatename:_fxTableExtensionVirtual=??_7cTSEffectsExtension@nGZSceneGraph@@6B?$cAbstractBehaviorTypeMT@VcExtensionV@nGZSceneGraph@@UcExtensionBehaviorTraits@2@@nGZEvent@@@")
+extern "C" const char fxTableExtensionVB;
+#pragma comment(linker, "/alternatename:_fxTableExtensionVB=??_8cTSEffectsExtension@nGZSceneGraph@@7BcExtension@1@@")
+extern "C" const char fxTableEffectsVB;
+#pragma comment(linker, "/alternatename:_fxTableEffectsVB=??_8cTSEffectsExtension@nGZSceneGraph@@7BcITSEffectsExtension@1@@")
+
+static const vtpair::Entry kEffectsExtensionPairs[] = {
+    {"ExtensionBehavior", 0xeb8d4c, []() -> const void * { return &fxTableExtensionBehavior; }},
+    {"ExtensionReferent", 0xeb8d54, []() -> const void * { return &fxTableExtensionReferent; }},
+    {"EffectsExtension", 0xeb8d74, []() -> const void * { return &fxTableEffectsExtension; }},
+    {"ExtensionVirtual", 0xeb8dd4, []() -> const void * { return &fxTableExtensionVirtual; }},
+    {"ExtensionVB", 0xeb8e40, []() -> const void * { return &fxTableExtensionVB; }},
+    {"EffectsVB", 0xeb8e48, []() -> const void * { return &fxTableEffectsVB; }},
+};
+REGISTER_VT_PAIRS(kEffectsExtensionPairs);
 
 namespace {
 
@@ -207,7 +234,7 @@ ShapeResult Inspect(void *object)
     for (uint32_t i = 0; i < 8; ++i)
         empty = empty && buckets[2 * i] == reinterpret_cast<uint32_t>(sentinel) &&
                 buckets[2 * i + 1] == reinterpret_cast<uint32_t>(sentinel);
-    return {registry->unknown0, registry->count, registry->bucketMask,
+    return {std::bit_cast<uint32_t>(registry->maxLoadFactor), registry->count, registry->bucketMask,
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(registry->buckets)),
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(registry->bucketEnd)),
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(registry->bucketCapacityEnd)), registry->bucketCount,
@@ -263,11 +290,12 @@ DIFF_TEST(EffectsExtension_ConstructDestruct, 0xcc50c0)
             ctx.Fail("round %u: our effects face kept the game's vtable", round);
         // Every vtable word of the object (cExtension, referent, effects face, virtual base) is set on both
         // sides, and ours are our own tables, not the image's.
-        for (const size_t at : {size_t{0}, size_t{0xc}, size_t{0x18}, size_t{0x6c}}) {
+        for (const size_t at : {size_t{0}, size_t{4}, size_t{0xc}, size_t{0x18}, size_t{0x1c}, size_t{0x6c}}) {
             const void *const imageWord = *reinterpret_cast<void **>(image + at);
             const void *const ourWord = *reinterpret_cast<void **>(ours + at);
             ++ctx.cases;
-            if (!imageWord || !ourWord || imageWord == ourWord)
+            if (!imageWord || !ourWord || imageWord == ourWord ||
+                !vtpair::SameByteVectors(std::span(image + at, 4), std::span(ours + at, 4)))
                 ctx.Fail("round %u: vtable word at +0x%x: image %p, ours %p", round,
                          static_cast<unsigned>(at), imageWord, ourWord);
         }
@@ -567,7 +595,7 @@ DIFF_TEST(EffectsExtension_BindEffects, 0xcc6550)
     void *const node = reinterpret_cast<void *>(0x87654321u);
     void *answers[] = {nullptr, node};
     for (void *answer : answers) {
-        image.mUnknown40 = ours.mUnknown40 = 0;
+        image.mState = ours.mState = {};
         gNodeLookupResult = answer;
         gNodeLookup = {};
         ctx.Original<Fn>(0xcc6550)(imageFace);
@@ -576,7 +604,7 @@ DIFF_TEST(EffectsExtension_BindEffects, 0xcc6550)
         reinterpret_cast<Fn>(oursVtable[15])(oursFace);
         const NodeLookupCall oursLookup = gNodeLookup;
         ++ctx.cases;
-        if (image.mUnknown40 != ours.mUnknown40 || static_cast<uint8_t>(image.mUnknown40) != 1 ||
+        if (vtpair::WordAt(&image.mState) != vtpair::WordAt(&ours.mState) || static_cast<uint8_t>(vtpair::WordAt(&image.mState)) != 1 ||
             imageFake.calls3 != oursFake.calls3 || imageFake.value3 != oursFake.value3 ||
             imageFake.calls14 != oursFake.calls14 || imageFake.args14[0] != oursFake.args14[0] ||
             imageFake.args14[1] != oursFake.args14[1] || imageLookup.calls != oursLookup.calls ||
@@ -585,7 +613,7 @@ DIFF_TEST(EffectsExtension_BindEffects, 0xcc6550)
             imageFake.calls3 != (answer ? 1u : 0u) || imageFake.calls14 != (answer ? 1u : 0u) ||
             (answer && (imageFake.args14[0] != 2 || imageFake.args14[1] != reinterpret_cast<uint32_t>(node) || imageFake.value3 != 1)))
             ctx.Fail("node %p: state %x/%x slot3 %u:%u/%u:%u slot14 %u:%u,%x/%u:%u,%x find %u/%u '%s' %p/%p",
-                     answer, image.mUnknown40, ours.mUnknown40, imageFake.calls3, imageFake.value3,
+                     answer, vtpair::WordAt(&image.mState), vtpair::WordAt(&ours.mState), imageFake.calls3, imageFake.value3,
                      oursFake.calls3, oursFake.value3, imageFake.calls14, imageFake.args14[0], imageFake.args14[1],
                      oursFake.calls14, oursFake.args14[0], oursFake.args14[1], imageLookup.calls, oursLookup.calls,
                      imageLookup.name ? imageLookup.name : "<null>", imageLookup.node, oursLookup.node);
@@ -593,14 +621,14 @@ DIFF_TEST(EffectsExtension_BindEffects, 0xcc6550)
         imageFake.value3 = oursFake.value3 = 0;
         imageFake.args14[0] = imageFake.args14[1] = oursFake.args14[0] = oursFake.args14[1] = 0;
     }
-    image.mUnknown40 = ours.mUnknown40 = 1;
+    image.mState = ours.mState = {1};
     gNodeLookup = {};
     ctx.Original<Fn>(0xcc6550)(imageFace);
     const NodeLookupCall gatedImage = gNodeLookup;
     gNodeLookup = {};
     reinterpret_cast<Fn>(oursVtable[15])(oursFace);
     ++ctx.cases;
-    if (gNodeLookup.calls != 0 || gatedImage.calls != 0 || image.mUnknown40 != ours.mUnknown40)
+    if (gNodeLookup.calls != 0 || gatedImage.calls != 0 || vtpair::WordAt(&image.mState) != vtpair::WordAt(&ours.mState))
         ctx.Fail("already-bound pass was not gated");
     for (auto *extension : {&image, &ours}) {
         auto *sentinel = static_cast<nGZSceneGraph::TSEffectRecord *>(extension->mRegistry.sentinel);
@@ -1230,9 +1258,9 @@ DIFF_TEST(EffectsExtension_GetStateByte, 0x3730d0)
     using Fn = uint8_t(__thiscall *)(void *);
     const uint32_t values[] = {0, 0x100, 0x12345678, 0xff, 0xffffff80};
     for (uint32_t value : values) {
-        extension.mUnknown40 = value;
+        std::memcpy(&extension.mState, &value, sizeof(value));
         const uint8_t image = ctx.Original<Fn>(0x3730d0)(face);
-        const uint8_t ours = extension.vf16();
+        const uint8_t ours = extension.IsBound();
         ++ctx.cases;
         if (image != ours || ours != static_cast<uint8_t>(value))
             ctx.Fail("state %08x: shared getter returned %02x / %02x", value, image, ours);
@@ -1267,7 +1295,7 @@ DIFF_TEST(EffectsExtension_BroadcastSettings, 0xcc67e0)
     struct Side { FakeRef a, b; uint32_t state; } got[2]{};
     for (int side = 0; side != 2; ++side) {
         a = FakeRef{}; b = FakeRef{}; a.vtable = b.vtable = fakeVtable;
-        extension.mUnknown40 = 0;
+        extension.mState = {};
         using Setter = void(__thiscall *)(void *, uint32_t);
         for (uint32_t value : {0x100u, 1u, 1u, 0x100u}) {
             if (side == 0) ctx.Original<Setter>(0xcc67e0)(face, value);
@@ -1351,7 +1379,7 @@ DIFF_TEST(EffectsExtension_RemoveActive, 0xcc6760)
                     ctx.Original<void(__thiscall *)(void *, uint32_t)>(0xcc6760)(
                         reinterpret_cast<uint8_t *>(&extension) + 0x18, 1);
                 else
-                    extension.vf8(1);
+                    extension.RemoveByKind(1);
                 frees.Stop();
                 got[side][scenario].freed = frees.Freed(record);
                 got[side][scenario].freeCount = frees.SortedSizes(got[side][scenario].sizes, 8);
@@ -1512,9 +1540,9 @@ DIFF_TEST(EffectsExtension_Unbind, 0xcc6990)
             r->secondText = "bound texture";
             r->hashValue = 0x47;
         }
-        record->kind = 1; // vf9(0) skips this item, then unbind notifies it.
+        record->kind = 1; // ReleaseUnused(0) skips this item, then unbind notifies it.
         record->instance = instance;
-        removed->kind = 0; // vf9(0) removes an uninstantiated item before notifications.
+        removed->kind = 0; // ReleaseUnused(0) removes an uninstantiated item before notifications.
         removed->instance = nullptr;
         record->next = removed; record->previous = sentinel;
         removed->next = sentinel; removed->previous = record;
@@ -2307,11 +2335,10 @@ DIFF_TEST(EffectsExtension_QueryInterface, 0xcc6170)
                                      : static_cast<uint8_t>(ext.QueryInterface(iid, &out));
             got[side].offset = out ? static_cast<int32_t>(static_cast<uint8_t *>(out) - object) : -1;
             std::memcpy(got[side].words, object, sizeof got[side].words);
-            got[side].words[0] = 0; // the vtable word differs by side's object only through the original's vtable choice
         }
         ++ctx.cases;
         // ours and the image's results agree, counted references included
-        if (std::memcmp(&got[0], &got[1], sizeof(Result)) != 0)
+        if (!vtpair::SameByteVectors(std::as_bytes(std::span(&got[0], 1)), std::as_bytes(std::span(&got[1], 1))))
             ctx.Fail("QueryInterface(%08x): image %u at %d, ours %u at %d (words %08x %08x %08x / %08x %08x %08x)", iid,
                      got[0].ok, got[0].offset, got[1].ok, got[1].offset, got[0].words[1], got[0].words[2], got[0].words[3],
                      got[1].words[1], got[1].words[2], got[1].words[3]);
@@ -2390,10 +2417,8 @@ DIFF_TEST(EffectsExtension_InheritedVirtuals, 0xcc5b30)
 
 // Every slot of the cIExtension face (the +0x6c vtable: vtordisp thunks into cExtension's bodies and the class's own
 // overrides) and of the referent face (+0xc) through the interface, on the image's object (built by the original
-// constructor) and ours. The thunks exist only in our vtables once the constructor is ours. Not called: the event
-// slots (OnEvent, OnQuery, Notify/AskListeners, Connect/Disconnect, GetEventIds, GetEventAttribute, GetEventCount) walk
-// the game's event registry, which the harness does not initialise (the image's heap is corrupted by them), and
-// SetOwner/Set/GetAttribute (the original binds the effects to the owner node: FindEffectNode on a null owner).
+// constructor) and ours. The thunks exist only in our vtables once the constructor is ours. The owner, attribute and event
+// slots: EffectsExtension_EventSlots below, which has the event registry they need.
 // Original thunks this covers: 0xcc6160 QueryInterface, 0xcc65bf Release, 0xcc5e73 IsActive, 0xcc57d7
 // GetPersistReferent, 0xcc5ed6 GetNextConst, 0xcc68a7 SetNext, 0xcc695e IsKindOf, 0xcc5b25 GetDescription.
 DIFF_TEST(EffectsExtension_InterfaceSlots, 0xcc57cc)
@@ -2450,7 +2475,7 @@ DIFF_TEST(EffectsExtension_InterfaceSlots, 0xcc57cc)
         const uint32_t referentRelease = referent->Release();
         add("ref addref %u release %u owner %u;", referentAdd, referentRelease, referent->GetOwnerInfo());
         cPersistTypeInfo info =referent->GetTypeInfo();
-        add("typeinfo %s %u %u;", info.mName ? reinterpret_cast<cRZString *>(info.mName)->mString.c_str() : "-", info.mWord4, info.mVersion);
+        add("typeinfo %s %u %u;", info.mName ? reinterpret_cast<cRZString *>(info.mName)->mString.c_str() : "-", info.mTypeId, info.mVersion);
         // info.mName->Release() omitted
         }
         add("count %08x;", count());
@@ -2466,4 +2491,134 @@ DIFF_TEST(EffectsExtension_InterfaceSlots, 0xcc57cc)
     const std::string image = run(true), ours = run(false);
     ++ctx.cases;
     if (image != ours) ctx.Fail("interface slots differ:\n  image %s\n  ours  %s", image.c_str(), ours.c_str());
+}
+
+// The class factory (0xcc5db0), and the slots of the cIExtension face that need an owner node or the event registry: the
+// vtordisp thunks into cExtension's bodies 0xcc685a SetOwner, 0xcc5e26 OnEvent, 0xcc5e31 OnQuery, 0xcc67d4 NotifyListeners,
+// 0xcc5da1 AskListeners, 0xcc6540 SetAttribute and GetAttribute (to 0x377e0, which does nothing), 0xcc57f8 Connect, 0xcc5803
+// Disconnect, 0xcc5ee1 GetEventCount, 0xcc57e2 GetEventIds, 0xcc57ed GetEventAttribute. Random calls on each side's object,
+// with our connection manager and the registry of tests/sg_diffusion_light_extension.cpp.
+namespace {
+
+struct EventWorld {
+    drawfx::Fake owner, ownerReferent, listener[2];
+    sgfx::Manager manager;
+};
+EventWorld gEvents;
+constexpr sgfx::RegistryStatics kEffectsRegistry{0x10c94f4, 0x10c94fc, 0x10c9510, 0x10c9518};
+const uint32_t kEventIds[] = {sgfx::kRegistryIds[0], sgfx::kRegistryIds[1], sgfx::kRegistryIds[2], 0x5678};
+constexpr uint32_t kExtensionConnectionChanged = 0x5b51e806;
+
+// The record GetEventAttribute copies for an unknown event: zeros in the unstarted image, so a pattern on both sides.
+struct MissingEventRecord {
+    static constexpr uint32_t kAt = 0x106a48c;
+    uint32_t saved[6];
+    nGZEvent::cEventAttribute savedOurs = nGZEvent::behavior_mt::gMissingRecord;
+    MissingEventRecord()
+    {
+        std::memcpy(saved, GameAddress<void>(kAt), sizeof saved);
+        for (uint32_t i = 0; i < 6; ++i)
+            GameAddress<uint32_t>(kAt)[i] = reinterpret_cast<uint32_t *>(&nGZEvent::behavior_mt::gMissingRecord)[i] = 0x5ec0de00 + i;
+    }
+    ~MissingEventRecord()
+    {
+        std::memcpy(GameAddress<void>(kAt), saved, sizeof saved);
+        nGZEvent::behavior_mt::gMissingRecord = savedOurs;
+    }
+};
+
+void BuildEventWorld(uint32_t seed, drawfx::Cells &cells)
+{
+    sgfx::MakeNode(gEvents.owner, 300);
+    gEvents.ownerReferent.Reset<sgfx::kReferent>(310);
+    gEvents.ownerReferent.Returns(6, 0x600u + seed);
+    sgfx::SetWord(gEvents.owner, sgfx::kReferentWord, &gEvents.ownerReferent);
+    sgfx::MakeListener(gEvents.listener[0], 500, true);
+    sgfx::MakeListener(gEvents.listener[1], 501, seed % 2 != 0);
+    gEvents.manager.Drop(); // the other side's
+    gEvents.manager.Use(cells, nGZSceneGraph::cExtensionBehaviorTraits::kEventManagerCell);
+}
+
+void CallEventSlot(nGZSceneGraph::cIExtension *e, unsigned op, std::mt19937 &rng)
+{
+    const uint32_t event = kEventIds[rng() % 4];
+    auto *const listener = reinterpret_cast<cIGZUnknown *>(&gEvents.listener[rng() % 2]);
+    switch (op) {
+    case 0: {
+        auto *const owner = rng() % 3 ? reinterpret_cast<nGZSceneGraph::cIObjectGraphNode *>(&gEvents.owner) : nullptr;
+        drawfx::Note("set owner", drawfx::Norm(drawfx::P(e->SetOwner(owner))));
+        drawfx::Note("owner", {drawfx::Norm(drawfx::P(e->GetOwner())), drawfx::Norm(drawfx::P(e->GetOwnerConst())),
+                               drawfx::Norm(e->GetPersistReferent()->GetOwnerInfo())});
+        break;
+    }
+    case 1:
+        e->OnEvent(rng() % 2 ? kExtensionConnectionChanged : 0x1234, rng(), nullptr, nullptr);
+        drawfx::Note("active", {e->IsActive(), e->GetEventCount()});
+        break;
+    case 2: drawfx::Note("on query", uint32_t(e->OnQuery(event, rng(), nullptr))); break;
+    case 3: e->NotifyListeners(event, rng(), nullptr); break;
+    case 4: drawfx::Note("asked", uint32_t(e->AskListeners(event, rng(), nullptr))); break;
+    case 5:
+        e->SetAttribute(rng(), rng(), nullptr);
+        e->GetAttribute(nullptr, rng(), rng());
+        break;
+    case 6:
+    case 7: e->Connect(event, listener, 0x500 + rng() % 2); break;
+    case 8: e->Disconnect(event, listener, 0x500 + rng() % 2); break;
+    case 9: {
+        drawfx::Note("event count", e->GetEventCount());
+        nGZEvent::cAttributeIDRange ids = e->GetEventIds();
+        for (unsigned steps = 0; steps < 20 && !ids.mCurrent->IsEqual(ids.mEnd); ++steps) {
+            drawfx::Note("event id", ids.mCurrent->Get());
+            ids.mCurrent->Next();
+        }
+        drawfx::Note("event ids", {ids.mCurrent->Release(), ids.mBegin->Release(), ids.mEnd->Release()});
+        break;
+    }
+    default: {
+        const nGZEvent::cEventAttribute a = e->GetEventAttribute(event);
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(drawfx::P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
+    }
+    }
+}
+
+} // namespace
+
+namespace {
+// The heap's free blocks of `size` bytes, filled with other bytes on each side: a factory's new object shows what its
+// constructor leaves unwritten as a difference every time, not by the luck of what was freed before.
+void DirtyHeap(size_t size, int side)
+{
+    void *blocks[64];
+    for (void *&block : blocks) block = std::memset(::operator new(size), side ? 0x5a : 0xa5, size);
+    for (void *const block : blocks) ::operator delete(block);
+}
+} // namespace
+
+DIFF_TEST(EffectsExtension_EventSlots, 0xcc5db0)
+{
+    const sgfx::RegistryScope registry(kEffectsRegistry);
+    const shape::StandIn registryStand{0x1485f0, &nGZEvent::cAbstractBehaviorType::RegistryFor,
+                                       &pdfx::StandRegistry<pdfx::kBaseRegistryMap>};
+    const MissingEventRecord missing;
+    sgfx::CheckSides(ctx, "event slots", 100, BuildEventWorld, [&](bool original, std::mt19937 &rng) {
+        using Factory = nGZSceneGraph::cIExtension *(__cdecl *)();
+        DirtyHeap(cTSEffectsExtension::kSize, original);
+        auto *const e = original ? ctx.Original<Factory>(0xcc5db0)() : cTSEffectsExtension::Create();
+        auto *const object = reinterpret_cast<uint8_t *>(e) - 0x6c;
+        drawfx::AddRange(object, cTSEffectsExtension::kSize, 0x7b000000);
+        const ShapeResult made = Inspect(object);
+        drawfx::Note("made", {made.unknown0, made.count, made.mask, made.bucketCount, made.state40, made.state44, made.textLength,
+                              uint32_t(made.sentinelSelfLinked), uint32_t(made.allBucketsEmpty)});
+        drawfx::Note("first count", e->AddRef());
+        for (unsigned step = 0; step < 40; ++step) {
+            const unsigned op = rng() % 11;
+            drawfx::Note("op", op);
+            CallEventSlot(e, op, rng);
+        }
+        e->SetOwner(nullptr);
+        drawfx::Note("last release", e->Release());
+        drawfx::Note("references", {uint32_t(gEvents.owner.refs), uint32_t(gEvents.listener[0].refs), uint32_t(gEvents.listener[1].refs)});
+    });
+    gEvents.manager.Drop();
 }

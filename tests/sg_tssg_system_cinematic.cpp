@@ -2,7 +2,7 @@
 // Hook shape: the original runs on the same object image as ours.
 //
 // The world (tests/ts_services_fixture.h): the object starts as random bytes. Objects the code calls directly and also
-// releases through their virtual base (the controller mRef124, mRefB0, the actors) are "duals": a logging vtable of their
+// releases through their virtual base (the controller mCinematicController, mAnimTimer, the actors) are "duals": a logging vtable of their
 // own and a virtual-base table whose entries reach recording fakes. References only released (the cinematic, +0x128, the
 // third vector's elements) are blocks whose virtual-base table reaches fakes. The three vectors point into test arrays
 // (clearing never frees). The getters' cells (sound probe 0x10f51b4, GetCachedSingletonB 0x10cc28c) hold fakes or are
@@ -15,7 +15,7 @@
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZStopwatch.h"
 #include "sg/SGUtilities.h"
 #include "sg/cTSSGSystem.h"
@@ -80,7 +80,7 @@ template <int S> uint32_t __fastcall Dual1(Dual *self, void *, uint32_t a)
     return self->ret[S];
 }
 void *gDualVT[128];
-// 0: controller, 1: mRefB0, 2..4: actors, 5..7: extras.
+// 0: controller, 1: mAnimTimer, 2..4: actors, 5..7: extras.
 Dual gDuals[8];
 void PointDual(Dual &d, unsigned index, Obj *entry1, Obj *entry2)
 {
@@ -125,6 +125,13 @@ uint32_t __fastcall StandElapsed(const cRZStopwatch *watch, void *)
     Ev(evStand), Ev(0x1c9256), Ev(Norm(P(watch)));
     return 77;
 }
+uint32_t LogOptionName(Obj *, uint32_t *args)
+{
+    const auto *name = reinterpret_cast<const char *>(uintptr_t(args[0]));
+    for (; *name; ++name) Ev(uint8_t(*name));
+    Ev(0);
+    return 0;
+}
 void __cdecl StandCleanUp(void *object, uint32_t a, uint32_t b, const char *name, uint32_t flags)
 {
     Ev(evStand), Ev(0xaeb0e0), Ev(Norm(P(object))), Ev(a), Ev(b), Ev(flags);
@@ -156,7 +163,7 @@ uint32_t FrameworkMessage(Obj *, uint32_t *args) // framework slot 3 (class, iid
 struct Fixture {
     AllocatorScope allocator;
     Globals globals;
-    shape::StandIn stop{0x1c9842, &stopwatch_more::Stop, &StandStop};
+    shape::StandIn stop{0x1c9842, &cRZStopwatch::Stop, &StandStop};
     shape::StandIn elapsed{0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed};
     shape::StandIn cleanUp{0xaeb0e0, &nGZSceneGraph::SetLayersByFlag, &StandCleanUp};
     Fixture()
@@ -185,15 +192,16 @@ void Wire()
     F(fSettings).Set(25, "dd");
     F(fApp).Set(21, 0, gD.properties ? P(&F(fProperties)) : 0u);
     F(fApp).Set(26, 0, &F(fAppObject));
-    F(fAppObject).Set(18, "d");
-    F(fProperties).Set(13, "pd");
+    F(fAppObject).Set(18, "dd");
+    // x skips the address compared by text via LogOptionName; d keeps the full value.
+    F(fProperties).Set(13, "xd", 0u, &LogOptionName);
     F(fCamera).Set(60, 0, gD.finished);
-    F(fCamera).Set(7, "d");
+    F(fCamera).Set(7, "ddd");
     F(fCamera).Set(6, 0);
-    F(fView).Set(11, "d-", 0x7e7e);
+    F(fView).Set(11, 0, 0x7e7e);
     F(fWall).Set(21, 1);
     F(fWall).Set(16, 0);
-    F(fSlot120).Set(47, "d", 0xabcd1234u);
+    F(fSlot120).Set(47, 0, 0xabcd1234u);
 
     for (unsigned i = 0; i < 8; ++i) PointDual(gDuals[i], i, &F(fRelease0 + i % kReleaseFakes), &F(fView));
     std::memset(gDuals[0].ret, 0, sizeof(gDuals[0].ret));
@@ -279,9 +287,9 @@ DIFF_TEST(sg_tssg_system_end_cinematic, 0x255250)
             ResetAll();
             Wire();
             FillArrays();
-            *GameAddress<void *>(kProbeCell) = gD.probeCached ? &F(fProbe) : nullptr;
-            *GameAddress<void *>(kSettingsCell) = gD.settingsCached ? &F(fSettings) : nullptr;
-            *GameAddress<void *>(kAppCell) = &F(fApp);
+            fixture.globals.Set(kProbeCell, gD.probeCached ? &F(fProbe) : nullptr);
+            fixture.globals.Set(kSettingsCell, gD.settingsCached ? &F(fSettings) : nullptr);
+            fixture.globals.Set(kAppCell, &F(fApp));
             std::memcpy(gObject, start, kObjectSize);
             AddRange(gObject, kObjectSize, kObjectTag);
             AddRange(gBlocks, sizeof(gBlocks), kBlockTag);
@@ -291,7 +299,7 @@ DIFF_TEST(sg_tssg_system_end_cinematic, 0x255250)
             AddRange(gRefs, sizeof(gRefs), kArrayTag | 0x200);
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) original(gObject, abortArg);
-            else Ours()->EndCinematic(abortArg);
+            else Ours()->cTSSGSystem::EndCinematic(abortArg);
             outcome[side] = Outcome();
         }
         Same(ctx, outcome[0], outcome[1], "end_cinematic", seed);

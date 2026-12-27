@@ -38,11 +38,11 @@ cStoredEvent::cStoredEvent(const cStoredEvent &other) : mType(other.mType)
 // 0x1a8b5a.
 cStoredEvent::~cStoredEvent()
 {
-    if (mBody.size() != 0) const_cast<cIEventBody *>(Body())->~cIEventBody();
+    if (mBody.size() != 0) const_cast<cIEventHeader *>(Body())->~cIEventHeader();
 }
 
 // 0x1a8d03.
-void cStoredEvent::Assign(const cIEventBody *event)
+void cStoredEvent::Assign(const cIEventHeader *event)
 {
     mBody.resize(event->GetSize());
     event->CloneInto(mBody.data());
@@ -93,7 +93,7 @@ bool cInputDeviceMap::Translate(const cInputRecord *record, cIAbstractBehavior *
 }
 
 // 0x1a8bd1.
-void cInputDeviceMap::MapButton(uint32_t device, uint32_t control, uint32_t button, uint32_t type, const cIEventBody *event)
+void cInputDeviceMap::MapButton(uint32_t device, uint32_t control, uint32_t button, uint32_t type, const cIEventHeader *event)
 {
     MapButtonKey(cButtonKey{device, control, button, button + (device * 9 + control) * 8}, type, event);
 }
@@ -101,7 +101,7 @@ void cInputDeviceMap::MapButton(uint32_t device, uint32_t control, uint32_t butt
 // 0x1a8c13: the stored event is built (the body cloned into it), then copied into the map's node (a second clone), which
 // is dropped again when the code is mapped already (piecewise: MSVC 14.40's emplace(key, value) would look the key up
 // before building the node, and so skip that clone).
-void cInputDeviceMap::MapButtonKey(cButtonKey key, uint32_t type, const cIEventBody *event)
+void cInputDeviceMap::MapButtonKey(cButtonKey key, uint32_t type, const cIEventHeader *event)
 {
     cStoredEvent stored(type);
     stored.Assign(event);
@@ -140,7 +140,7 @@ bool cInputDeviceMap::SendButton(cIAbstractBehavior *target, cButtonKey key)
 {
     const auto it = mButtons.find(key);
     if (it == mButtons.end()) return false;
-    return target->OnQuery(it->second.mType, 0, const_cast<cIEventBody *>(it->second.Body()));
+    return target->OnQuery(it->second.mType, 0, const_cast<cIEventHeader *>(it->second.Body()));
 }
 
 // 0x1a935a.
@@ -149,7 +149,7 @@ bool cInputDeviceMap::SendMotion(cIAbstractBehavior *target, cMotionKey key, int
     const auto it = mMotions.find(key);
     if (it == mMotions.end()) return false;
     const float scale = it->first.mScale;
-    cVectorEvent event{GameAddress<const void>(cVectorEvent::kVTable), static_cast<int32_t>(static_cast<float>(x) * scale),
+    cVectorEvent event{static_cast<int32_t>(static_cast<float>(x) * scale),
                        static_cast<int32_t>(static_cast<float>(y) * scale)};
     return target->OnQuery(it->second, 0, &event);
 }

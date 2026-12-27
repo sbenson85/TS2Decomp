@@ -182,7 +182,7 @@ BoundedTerms TermsOf(double q, double s, double k)
 // One channel: the two end points (before scaling) with the bounds low and high folded in by the (x + y) - |y - x| minimum and maximum,
 // whose rounding is part of the result. `v` is the channel of the group sum V.
 struct BoundedChannel {
-    double m2c;       // the second clamped value times c
+    double scaledSecond;       // the second clamped value times c
     double m3;        // the third clamped value
     double u;
     double r;
@@ -205,11 +205,11 @@ BoundedChannel ChannelOf(const BoundedTerms &t, double q, double v, double low, 
     const double p2d = p2 * t.d;
     const double m1 = (((p1 - std::fabs(p1 - kZero)) + (std::fabs(p2 - kZero) + p2)) * kHalf) * t.b;
     const double m2 = ((p3a - std::fabs(p3a - m1)) + (std::fabs(p4a - m1) + p4a)) * kHalf;
-    ch.m2c = m2 * t.c;
-    const double m2b = m2 * t.b;
-    ch.m3 = ((p1d - std::fabs(p1d - m2b)) + (std::fabs(p2d - m2b) + p2d)) * kHalf;
-    ch.r = ch.m3 - ch.m2c;
-    ch.u = ch.m2c * t.negS - ch.m3 * t.e;
+    ch.scaledSecond = m2 * t.c;
+    const double secondTimesB = m2 * t.b;
+    ch.m3 = ((p1d - std::fabs(p1d - secondTimesB)) + (std::fabs(p2d - secondTimesB) + p2d)) * kHalf;
+    ch.r = ch.m3 - ch.scaledSecond;
+    ch.u = ch.scaledSecond * t.negS - ch.m3 * t.e;
     return ch;
 }
 
@@ -325,7 +325,7 @@ double __cdecl BoundedClusterFit(int32_t *levels, int32_t count, const double *a
         const BoundedChannel bc = ChannelOf(t, spread, v, lower[ch], upper[ch]);
         error = ((bc.u * bc.u + (bc.r * spread) * bc.r) - (v * v) * t.z) + error;
         endpoints[ch] = (bc.m3 / t.d + bc.vNegS) / spread;
-        endpoints[kChannels + ch] = (bc.m2c / t.d + bc.vE) / spread;
+        endpoints[kChannels + ch] = (bc.scaledSecond / t.d + bc.vE) / spread;
         axis[ch] = v;
     }
     *levels = distinct == 1 ? 1 : used;

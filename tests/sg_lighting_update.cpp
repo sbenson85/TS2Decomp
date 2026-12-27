@@ -9,8 +9,8 @@
 // slot 5 the text). The base parsers have a virtual base like the game's (primary slot 12 runs the file; the cIGZUnknown
 // face through the vbptr counts). The state bytes +0x80 / +0x81 / +0x84 / +0x85 / +0x87 are each 0, 1 or another
 // nonzero byte, +0x88 0, 1 or a wide word; the refresh watch's start (+0x4f0, 64 bits: what 0x1c95cf, run on both sides,
-// tests) zero or nonzero in either half; mField500 / mField504 and the elapsed time (ElapsedAsFloat 0x1c9368, stood in)
-// drawn so the elapsed is below, equal to and past mField500, NaN, infinite, with mField504 equal to mField500 (a 0/0 or
+// tests) zero or nonzero in either half; mFadeDuration / mFadeElapsed and the elapsed time (ElapsedAsFloat 0x1c9368, stood in)
+// drawn so the elapsed is below, equal to and past mFadeDuration, NaN, infinite, with mFadeElapsed equal to mFadeDuration (a 0/0 or
 // x/0 fade), above it (reversed bounds) and NaN. Stood in on both sides: Stop 0x1c9842, RebuildAll 0x2d4010, RebuildStep
 // 0x2d3a50, EvaluateLerpLights 0x2dfc80, ReadLightingResources 0x2d0ae0 (logs the key vector), cRZFile::PathExists
 // 0x1c1242, GetCachedMessageServer 0x9c5a89 (null on some draws; the server's slot 3 logs the message's words),
@@ -31,7 +31,7 @@
 
 #include "rz/RZMemory.h"
 #include "rz/RZMessageServer.h"
-#include "rz/StopwatchMore.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZStopwatch.h"
 #include "sg/SGUtilities.h"
@@ -47,7 +47,11 @@
 namespace {
 
 using nTSSG::cLightingKey;
-using nTSSG::cLightingKeyList;
+// The words of the key vector, so that the fakes can fill and log them.
+struct cLightingKeyList {
+    cLightingKey *mBegin, *mEnd, *mCapacity;
+};
+static_assert(sizeof(cLightingKeyList) == sizeof(nTSSG::cLightingKeyList));
 using nTSSG::cLightingManager;
 
 constexpr uint32_t kManagerSize = 0x548;
@@ -282,7 +286,7 @@ uint32_t __fastcall MgrKeys(Obj *self, void *, cLightingKeyList *keys, uint32_t 
 void __fastcall StandRead(cLightingManager *self, void *, cLightingKeyList *keys)
 {
     L(Id(self)), L(BlockId(keys->mBegin)), L(uint32_t(keys->mEnd - keys->mBegin)), L(uint32_t(keys->mCapacity - keys->mBegin));
-    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->mType), L(k->mWord4), L(k->mWord8), L(k->mWordC);
+    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->type), L(k->group), L(k->instance), L(k->resource);
     Fake(0x2d0a);
     if (gS.throwAt == kThrowRead) throw 0x2d0a;
 }
@@ -417,8 +421,8 @@ void Draw(uint32_t draw)
 struct Scope {
     svcfx::AllocatorScope allocator;
     SavedGlobals globals;
-    shape::StandIn stop{0x1c9842u, &stopwatch_more::Stop, &updfx::StandStop};
-    shape::StandIn elapsed{0x1c9368u, &stopwatch_more::ElapsedAsFloat, &updfx::StandElapsed};
+    shape::StandIn stop{0x1c9842u, &cRZStopwatch::Stop, &updfx::StandStop};
+    shape::StandIn elapsed{0x1c9368u, &cRZStopwatch::ElapsedAsFloat, &updfx::StandElapsed};
     shape::StandIn rebuildAll{0x2d4010u, &cLightingManager::RebuildAll, &updfx::StandRebuildAll};
     shape::StandIn rebuildStep{0x2d3a50u, &cLightingManager::RebuildStep, &updfx::StandRebuildStep};
     shape::StandIn evaluate{0x2dfc80u, &cLightingManager::EvaluateLerpLights, &updfx::StandEvaluate};
@@ -463,7 +467,7 @@ Blob Snapshot(const SavedGlobals &globals, uint32_t threw, long long blocks, lon
 } // namespace
 
 // 0x2df430: the reload when the file parser is dirty (the path's file run under a catch, the message posted, the scripts in
-// the resources read, the scene passed on), the rebuild choice from mDirty / mFlag81 / mField87, the incremental step, and
+// the resources read, the scene passed on), the rebuild choice from mDirty / mBuilt / mIncrementalUpdates, the incremental step, and
 // the fade while the refresh watch runs.
 DIFF_TEST(sg_lighting_update, 0x2df430)
 {
@@ -477,7 +481,7 @@ DIFF_TEST(sg_lighting_update, 0x2df430)
         difftest::AllocationCounter heap;
         try {
             if (side == 0) original(gManager);
-            else reinterpret_cast<cLightingManager *>(gManager)->Update();
+            else reinterpret_cast<cLightingManager *>(gManager)->cLightingManager::Update();
         } catch (int what) {
             threw = uint32_t(what);
         }

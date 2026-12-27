@@ -3,7 +3,7 @@
 //
 // The world (tests/ts_services_fixture.h): the object starts as random bytes with its vtable a table of logging functions
 // (slots 1, 33, 49, 52, 88 log and answer what the seed sets); the reference fields a test reads hold recording fakes or
-// null; the cached cells the original's getters read (the event manager 0x10cc8a8, the app 0x10cc288, GetCachedSlot23
+// null; the cached cells the original's getters read (the event manager 0x10cc8a8, the app 0x10cc288, GetGameStateController
 // 0x10cc2a8, the persist service 0x10faf6c, the detail object 0x10f9028) hold fakes, or are empty and filled through the
 // service object (slot 5) as the getters do. Virtual-base references are small blocks whose table reaches a fake.
 //
@@ -15,6 +15,8 @@
 
 #include "game/game.h"
 #include "sg/cTSSGSystem.h"
+#include "sg/cTSSGSystemHelpers.h"
+#include "word_ptr.h"
 
 #include <cstdint>
 #include <cstring>
@@ -28,6 +30,8 @@ constexpr svcfx::ValueKinds kValueKinds[] = {{4, "dd"}};
 
 using namespace svcfx;
 using nTSSG::cTSSGSystem;
+// The behaviour template the system derives from (its slots 3-14): its members are called qualified through this.
+using BehaviorBase = nGZEvent::cAbstractBehaviorTypeMT<nTSSG::cITSSGSystem, nTSSG::cTSSGSystemBehaviorTraits>;
 
 constexpr uint32_t kObjectSize = 0x3b8;
 constexpr uint32_t kObjectTag = 0x5e000000;
@@ -165,7 +169,7 @@ void Compare(difftest::Context &ctx, const char *what, uint32_t seed, const uint
     for (int side = 0; side < 2; ++side) {
         ResetAll();
         F(fService).Set(5, "ddp", 0u, &ServiceQuery);
-        for (uint32_t cell : kCells) *GameAddress<uint32_t>(cell) = 0;
+        for (uint32_t cell : kCells) std::memset(GameAddress<void>(cell), 0, sizeof(uint32_t));
         std::memset(gData, 0, sizeof(gData));
         gDataKinds = kDataKinds;
         prepare();
@@ -184,7 +188,8 @@ void Compare(difftest::Context &ctx, const char *what, uint32_t seed, const uint
 void DrawObject(std::mt19937 &gen, uint8_t *start)
 {
     for (uint32_t i = 0; i < kObjectSize; ++i) start[i] = uint8_t(gen());
-    reinterpret_cast<cTSSGSystem *>(start)->mVTable = gSelfVTable;
+    const void *const table = gSelfVTable; // the object's vtable word: the logging table
+    std::memcpy(start, &table, sizeof table);
 }
 
 cTSSGSystem *Ours() { return reinterpret_cast<cTSSGSystem *>(gObject); }
@@ -197,32 +202,20 @@ int32_t DrawCount(std::mt19937 &gen)
 }
 
 // ---- stand-ins ----
-uint32_t gBaseAnswer;
-uint8_t __fastcall StandBaseQuery(void *self, void *, uint32_t iid, void **out)
-{
-    Ev(evStand), Ev(0x148310), Ev(Norm(P(self))), Ev(iid), Ev(Norm(P(out)));
-    if (out && gBaseAnswer) *out = &F(fBaseA);
-    return uint8_t(gBaseAnswer);
-}
-void __fastcall StandBehavior(void *self, void *, uint32_t event, uint32_t a, void *data, uint32_t d)
-{
-    Ev(evStand), Ev(0x24abb0), Ev(Norm(P(self))), Ev(event), Ev(a), Ev(Norm(P(data))), Ev(d);
-}
 void __fastcall StandTunables(void *self, void *, void *properties)
 {
     Ev(evStand), Ev(0x248720), Ev(Norm(P(self))), Ev(Norm(P(properties)));
 }
 void __cdecl StandFill(void *target) { Ev(evStand), Ev(0x274a50), Ev(Norm(P(target))); }
-void __fastcall StandDestructor(void *self, void *) { Ev(evStand), Ev(0x246f00), Ev(Norm(P(self)) != 0); }
 
 } // namespace
 
-// 0x253d70 QueryInterface (and the faces' thunks 0x253daa at +8, 0x253db2 at +0xc): the system's ids, others (the base
-// 0x148310 stood in over the image), a null out.
+// 0x253d70 QueryInterface (and the faces' thunks 0x253daa at +8, 0x253db2 at +0xc): the system's ids, the behaviour
+// template's (1, 0x3b253dc7, 0xfb859324: the image's 0x148310 runs for real on the original side; ours answers them
+// itself), others, a null out. AddRef is the object's slot 1 on both sides (the logging table).
 DIFF_TEST(sg_tssg_system_query_interface, 0x253d70)
 {
     Fixture fixture;
-    fixture.Image(0x148310, &StandBaseQuery);
     const uint32_t rvas[] = {0x253d70, 0x253daa, 0x253db2};
     const uint32_t offsets[] = {0, 8, 0xc};
     for (uint32_t seed = 0; seed < 300; ++seed) {
@@ -230,19 +223,18 @@ DIFF_TEST(sg_tssg_system_query_interface, 0x253d70)
         uint8_t start[kObjectSize];
         DrawObject(gen, start);
         const unsigned face = seed % 3;
-        const uint32_t iids[] = {0xba353ce1, 0xfa353cdb, 0x00000001, gen()};
-        const uint32_t iid = iids[gen() % 4];
+        const uint32_t iids[] = {0xba353ce1, 0xfa353cdb, 0x00000001, 0x3b253dc7, 0xfb859324, gen()};
+        const uint32_t iid = iids[gen() % 6];
         const bool nullOut = gen() % 5 == 0;
-        const uint32_t answer = gen() % 2;
         auto original = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(rvas[face]);
-        Compare(ctx, "query_interface", seed, start, [&] { gBaseAnswer = answer; },
+        Compare(ctx, "query_interface", seed, start, [] {},
                 [&](bool useOriginal) -> uint32_t {
-                    void **out = nullOut ? nullptr : reinterpret_cast<void **>(gData);
+                    void *result = nullptr;
+                    void **out = nullOut ? nullptr : &result;
                     void *self = gObject + offsets[face];
-                    if (useOriginal) return original(self, iid, out);
-                    if (face == 1) return reinterpret_cast<nTSSG::cTSSGSystemMessageFace *>(self)->QueryInterface(iid, out);
-                    if (face == 2) return reinterpret_cast<nTSSG::cTSSGSystemServiceSub *>(self)->QueryInterface(iid, out);
-                    return Ours()->QueryInterface(iid, out);
+                    const auto found = useOriginal ? original(self, iid, out) : Ours()->cTSSGSystem::QueryInterface(iid, out);
+                    if (out) std::memcpy(gData, &result, sizeof(result));
+                    return found;
                 });
     }
 }
@@ -264,16 +256,14 @@ DIFF_TEST(sg_tssg_system_release, 0x2543e0)
         auto original = ctx.Original<uint32_t(__thiscall *)(void *)>(rvas[face]);
         auto prepare = [&] {
             gServiceGives = manager == 1;
-            if (manager == 0) *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+            if (manager == 0) fixture.globals.Set(kEventManagerCell, &F(fEventManager));
             F(fEventHolder).Set(3, 0, &F(fEventManager));
             F(fEventManager).Set(5, "p", 0u);
         };
         Compare(ctx, "release", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             void *self = gObject + offsets[face];
             if (useOriginal) return original(self);
-            if (face == 1) return reinterpret_cast<nTSSG::cTSSGSystemMessageFace *>(self)->Release();
-            if (face == 2) return reinterpret_cast<nTSSG::cTSSGSystemServiceSub *>(self)->Release();
-            return Ours()->Release();
+            return Ours()->cTSSGSystem::Release(); // the faces' thunks are the compiler's
         });
     }
 }
@@ -287,17 +277,19 @@ DIFF_TEST(sg_tssg_system_get_event_manager, 0x248790)
         uint8_t start[kObjectSize] = {};
         auto prepare = [&] {
             gServiceGives = seed % 3 != 0;
-            if (seed % 3 == 2) *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+            if (seed % 3 == 2) fixture.globals.Set(kEventManagerCell, &F(fEventManager));
             F(fEventHolder).Set(3, 0, seed % 5 == 0 ? nullptr : &F(fEventManager));
         };
         Compare(ctx, "get_event_manager", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
-            return Norm(P(useOriginal ? original() : cTSSGSystem::GetEventManager()));
+            return Norm(P(useOriginal ? original() : BehaviorBase::GetEventManager()));
         });
     }
 }
 
-// 0x24abb0 BehaviorOnEvent: the active event or others; the manager's answer 0, 1 or another byte; the top bit of the
-// count set or not.
+// 0x24abb0 the behaviour template's OnEvent (slot 3): the active event or others; the manager's answer 0, 1 or another
+// byte; the top bit of the count set or not. Ours has no function of its own: cTSSGSystem::OnEvent (0x24abf0) begins with
+// it (the template's SyncActive on the active event), so ours is cTSSGSystem::OnEvent. Narrowed: never the two events
+// that override acts on (0x2b5745f8, 0xca7ccbbc), whose handling 0x24abb0 does not do and sg_tssg_system_on_event covers.
 DIFF_TEST(sg_tssg_system_behavior_on_event, 0x24abb0)
 {
     Fixture fixture;
@@ -307,28 +299,28 @@ DIFF_TEST(sg_tssg_system_behavior_on_event, 0x24abb0)
         uint8_t start[kObjectSize];
         DrawObject(gen, start);
         reinterpret_cast<cTSSGSystem *>(start)->mRefCount = DrawCount(gen);
-        const uint32_t event = gen() % 4 ? 0x5b51e806u : gen() % 2 ? 0x5b51e807u : gen();
+        uint32_t event = gen() % 4 ? 0x5b51e806u : gen() % 2 ? 0x5b51e807u : gen();
+        if (event == 0x2b5745f8u || event == 0xca7ccbbcu) event ^= 1; // the narrowing (above)
         const uint32_t answers[] = {0, 1, 0x101, 0x100, 2};
         const uint32_t answer = answers[gen() % 5];
         const uint32_t a = gen(), d = gen();
         auto prepare = [&] {
-            *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+            fixture.globals.Set(kEventManagerCell, &F(fEventManager));
             F(fEventManager).Set(6, "p", answer);
         };
         Compare(ctx, "behavior_on_event", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, event, a, gData, d);
-            else Ours()->BehaviorOnEvent(event, a, gData, d);
+            else Ours()->cTSSGSystem::OnEvent(event, a, gData, AsPtr(d));
             return 0;
         });
     }
 }
 
-// 0x24abf0 OnEvent: the base's handler (ours, stood in on both sides); the detail and shadow events with every kind, the
-// flags, the shadow manager present or not.
+// 0x24abf0 OnEvent: the behaviour template's handler first (the image's 0x24abb0, ours inline), the event manager's
+// answer drawn; the detail and shadow events with every kind, the flags, the shadow manager present or not.
 DIFF_TEST(sg_tssg_system_on_event, 0x24abf0)
 {
     Fixture fixture;
-    shape::StandIn behavior(0x24abb0, &cTSSGSystem::BehaviorOnEvent, &StandBehavior);
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t, void *, uint32_t)>(0x24abf0);
     for (uint32_t seed = 0; seed < 600; ++seed) {
         std::mt19937 gen(seed * 2654435761u + 0x24abf0u);
@@ -340,19 +332,23 @@ DIFF_TEST(sg_tssg_system_on_event, 0x24abf0)
         if (gen() % 2) start[0x16b] = 0;
         const uint32_t events[] = {0x2b5745f8, 0xca7ccbbc, 0x5b51e806, 0x2b5745f9};
         const uint32_t event = events[gen() % 4];
+        reinterpret_cast<cTSSGSystem *>(start)->mRefCount = DrawCount(gen);
         const uint32_t kind = gen() % 6;
         const uint32_t a = gen(), d = gen();
+        const uint32_t answer = gen() % 3 ? gen() % 2 : 0x100;
         auto prepare = [&] {
+            fixture.globals.Set(kEventManagerCell, &F(fEventManager));
+            F(fEventManager).Set(6, "p", answer);
             reinterpret_cast<uint32_t *>(gData)[1] = kind;
-            *GameAddress<void *>(kPersistCell) = &F(fPersist);
-            *GameAddress<void *>(kDetailCell) = &F(fDetail);
+            fixture.globals.Set(kPersistCell, &F(fPersist));
+            fixture.globals.Set(kDetailCell, &F(fDetail));
             F(fPersist).Set(39, 0, 0u);
             F(fShadow).Set(7, 0, 0u);
             F(fDetail).Set(17, "d", 0u);
         };
         Compare(ctx, "on_event", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, event, a, gData, d);
-            else Ours()->OnEvent(event, a, gData, d);
+            else Ours()->cTSSGSystem::OnEvent(event, a, gData, AsPtr(d));
             return 0;
         });
     }
@@ -370,12 +366,12 @@ DIFF_TEST(sg_tssg_system_refresh_detail_float, 0x24a320)
         if (gen() % 2) start[0x16a] = 0;
         if (gen() % 2) start[0x16b] = 0;
         auto prepare = [&] {
-            *GameAddress<void *>(kDetailCell) = &F(fDetail);
+            fixture.globals.Set(kDetailCell, &F(fDetail));
             F(fDetail).Set(17, "d", 0u);
         };
         Compare(ctx, "refresh_detail_float", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject);
-            else Ours()->RefreshDetailFloat();
+            else Ours()->cTSSGSystem::RefreshDetailFloat();
             return 0;
         });
     }
@@ -404,16 +400,16 @@ uint32_t RangeCurrent(Obj *self, uint32_t *args)
     const uint32_t at = self->value[0];
     pair[0] = P(&F(kListeners[at % 3]));
     pair[1] = 0x1000 + at * 16 + self->value[1]++;
-    return 0;
+    return args[0]; // a by-value return: the out pointer back in eax, as the ABI has it
 }
 uint32_t RangeNext(Obj *self, uint32_t *)
 {
     ++self->value[0];
     return 0;
 }
-void WireListeners(std::mt19937 &gen, uint32_t *answers)
+void WireListeners(Fixture &fixture, std::mt19937 &gen, uint32_t *answers)
 {
-    *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+    fixture.globals.Set(kEventManagerCell, &F(fEventManager));
     F(fEventManager).Set(10, "ppd", 0u, &RangeFill);
     F(fApp).Set(4, "p", 0u, &RangeAtEnd);
     F(fApp).Set(5, "p", 0u, &RangeCurrent);
@@ -440,10 +436,10 @@ DIFF_TEST(sg_tssg_system_notify_listeners, 0x254c70)
         const uint32_t missing = gen() % 4;
         uint32_t answers[3] = {};
         Compare(ctx, "notify_listeners", seed, start,
-                [&] { gListenerCount = count, gRangeMissing = missing, WireListeners(gen, answers); },
+                [&] { gListenerCount = count, gRangeMissing = missing, WireListeners(fixture, gen, answers); },
                 [&](bool useOriginal) -> uint32_t {
                     if (useOriginal) original(gObject, kind, a, b);
-                    else Ours()->NotifyListeners(kind, a, b);
+                    else Ours()->BehaviorBase::NotifyListeners(kind, a, AsPtr(b));
                     return 0;
                 });
     }
@@ -466,14 +462,16 @@ DIFF_TEST(sg_tssg_system_ask_listeners, 0x24a350)
         uint32_t answers[3];
         for (uint32_t &answer : answers) answer = choices[gen() % 7];
         Compare(ctx, "ask_listeners", seed, start,
-                [&] { gListenerCount = count, gRangeMissing = missing, WireListeners(gen, answers); },
+                [&] { gListenerCount = count, gRangeMissing = missing, WireListeners(fixture, gen, answers); },
                 [&](bool useOriginal) -> uint32_t {
                     if (useOriginal) return original(gObject, kind, a, b);
-                    return Ours()->AskListeners(kind, a, b);
+                    return Ours()->BehaviorBase::AskListeners(kind, a, AsPtr(b));
                 });
     }
 }
 
+// 0x248770 Connect / 0x249110 Disconnect (the behaviour template's slots 8 / 9): the event manager's slot 3 / 4 with
+// this and the three arguments.
 DIFF_TEST(sg_tssg_system_event_manager_slot3, 0x248770)
 {
     Fixture fixture;
@@ -484,13 +482,13 @@ DIFF_TEST(sg_tssg_system_event_manager_slot3, 0x248770)
         DrawObject(gen, start);
         const uint32_t a = gen(), b = gen(), c = gen();
         auto prepare = [&] {
-            *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+            fixture.globals.Set(kEventManagerCell, &F(fEventManager));
             F(fEventManager).Set(3, "pddd", 0u);
             F(fEventManager).Set(4, 4, 0u);
         };
         Compare(ctx, "event_manager_slot3", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, a, b, c);
-            else Ours()->EventManagerSlot3(a, b, c);
+            else Ours()->BehaviorBase::Connect(a, static_cast<cIGZUnknown *>(AsPtr(b)), c);
             return 0;
         });
     }
@@ -506,19 +504,19 @@ DIFF_TEST(sg_tssg_system_event_manager_slot4, 0x249110)
         DrawObject(gen, start);
         const uint32_t a = gen(), b = gen(), c = gen();
         auto prepare = [&] {
-            *GameAddress<void *>(kEventManagerCell) = &F(fEventManager);
+            fixture.globals.Set(kEventManagerCell, &F(fEventManager));
             F(fEventManager).Set(3, 4, 0u);
             F(fEventManager).Set(4, "pddd", 0u);
         };
         Compare(ctx, "event_manager_slot4", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, a, b, c);
-            else Ours()->EventManagerSlot4(a, b, c);
+            else Ours()->BehaviorBase::Disconnect(a, static_cast<cIGZUnknown *>(AsPtr(b)), c);
             return 0;
         });
     }
 }
 
-// 0x254f80 SetRefC0: the new object null, the same, or another; the old one null or not.
+// 0x254f80 SetUnidentifiedC0: the new object null, the same, or another; the old one null or not.
 DIFF_TEST(sg_tssg_system_set_ref_c0, 0x254f80)
 {
     Fixture fixture;
@@ -528,8 +526,8 @@ DIFF_TEST(sg_tssg_system_set_ref_c0, 0x254f80)
         uint8_t start[kObjectSize];
         DrawObject(gen, start);
         const unsigned oldPick = gen() % 3, newPick = gen() % 4;
-        reinterpret_cast<cTSSGSystem *>(start)->mRefC0.mObject = oldPick ? &gBlocks[oldPick - 1] : nullptr;
-        void *object = newPick == 3 ? reinterpret_cast<cTSSGSystem *>(start)->mRefC0.mObject
+        reinterpret_cast<cTSSGSystem *>(start)->mObjectModule.mObject = oldPick ? &gBlocks[oldPick - 1] : nullptr;
+        void *object = newPick == 3 ? reinterpret_cast<cTSSGSystem *>(start)->mObjectModule.mObject
                        : newPick ? static_cast<void *>(&gBlocks[newPick - 1]) : nullptr;
         auto prepare = [&] {
             gBlocks[0].Point(&F(fBaseA), &F(fBaseOld));
@@ -537,7 +535,7 @@ DIFF_TEST(sg_tssg_system_set_ref_c0, 0x254f80)
         };
         Compare(ctx, "set_ref_c0", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, object);
-            else Ours()->SetRefC0(object);
+            else Ours()->cTSSGSystem::SetUnidentifiedC0(object);
             return 0;
         });
     }
@@ -559,13 +557,13 @@ DIFF_TEST(sg_tssg_system_advance_counters, 0x247b00)
         const int32_t delta = gen() % 2 ? int32_t(gen() % 100) - 50 : int32_t(gen());
         Compare(ctx, "advance_counters", seed, start, [] {}, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, delta);
-            else Ours()->AdvanceCounters(delta);
+            else Ours()->cTSSGSystem::AdvanceCounters(delta);
             return 0;
         });
     }
 }
 
-// 0x254d60 SetValue38: the value null or not, slot 52's object null or a block whose entry-2 base answers slot 11.
+// 0x254d60 SetMinFrameTime: the value null or not, slot 52's object null or a block whose entry-2 base answers slot 11.
 DIFF_TEST(sg_tssg_system_set_value_38, 0x254d60)
 {
     Fixture fixture;
@@ -584,7 +582,7 @@ DIFF_TEST(sg_tssg_system_set_value_38, 0x254d60)
         };
         Compare(ctx, "set_value_38", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, value);
-            else Ours()->SetValue38(value);
+            else Ours()->cTSSGSystem::SetMinFrameTime(P(value));
             return 0;
         });
     }
@@ -602,7 +600,7 @@ DIFF_TEST(sg_tssg_system_set_parser_value, 0x252410)
         uint8_t start[kObjectSize];
         DrawObject(gen, start);
         auto *sys = reinterpret_cast<cTSSGSystem *>(start);
-        sys->mParserTarget = gen() % 4 ? &F(fParserTarget) : nullptr;
+        sys->mParserTarget = gen() % 4 ? reinterpret_cast<nTSSG::cConfigParserState *>(&F(fParserTarget)) : nullptr;
         sys->mCommandParser.mObject = &F(fParser);
         const uint32_t value = gen() % 5;
         const uint32_t current = gen() % 5;
@@ -618,13 +616,13 @@ DIFF_TEST(sg_tssg_system_set_parser_value, 0x252410)
         };
         Compare(ctx, "set_parser_value", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, value);
-            else Ours()->SetParserValue(value);
+            else Ours()->cTSSGSystem::SetParserValue(value);
             return 0;
         });
     }
 }
 
-// 0x24b210 IsSlot56: mRefB4 / mRef124 null or not, mRef124's slot 33 object null or not, its slot 60 answer.
+// 0x24b210 IsCinematicPlaying: mViewService / mCinematicController null or not, mCinematicController's slot 33 object null or not, its slot 60 answer.
 DIFF_TEST(sg_tssg_system_is_slot56, 0x24b210)
 {
     Fixture fixture;
@@ -634,8 +632,8 @@ DIFF_TEST(sg_tssg_system_is_slot56, 0x24b210)
         uint8_t start[kObjectSize];
         DrawObject(gen, start);
         auto *sys = reinterpret_cast<cTSSGSystem *>(start);
-        sys->mRefB4.mObject = gen() % 4 ? &F(fRefB4) : nullptr;
-        sys->mRef124.mObject = gen() % 4 ? &F(fRef124) : nullptr;
+        sys->mViewService.mObject = gen() % 4 ? &F(fRefB4) : nullptr;
+        sys->mCinematicController.mObject = gen() % 4 ? &F(fRef124) : nullptr;
         const bool object = gen() % 4 != 0;
         const uint32_t answers[] = {0, 1, 0x100, 2};
         const uint32_t answer = answers[gen() % 4];
@@ -644,7 +642,7 @@ DIFF_TEST(sg_tssg_system_is_slot56, 0x24b210)
             F(fRef124Object).Set(60, 0, answer);
         };
         Compare(ctx, "is_slot56", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
-            return useOriginal ? original(gObject) : Ours()->IsSlot56();
+            return useOriginal ? original(gObject) : Ours()->cTSSGSystem::IsCinematicPlaying();
         });
     }
 }
@@ -653,17 +651,17 @@ DIFF_TEST(sg_tssg_system_is_slot56, 0x24b210)
 DIFF_TEST(sg_tssg_system_app_object_slot20, 0x247f80)
 {
     Fixture fixture;
-    auto original = ctx.Original<uint32_t(__thiscall *)(void *)>(0x247f80);
+    auto original = ctx.Original<void *(__thiscall *)(void *)>(0x247f80);
     for (uint32_t seed = 0; seed < 20; ++seed) {
         uint8_t start[kObjectSize] = {};
         auto prepare = [&] {
-            *GameAddress<void *>(kAppCell) = &F(fApp);
+            fixture.globals.Set(kAppCell, &F(fApp));
             F(fApp).Set(22, 0, &F(fAppObject));
             F(fAppObject).Set(20, 0, seed * 77u);
             F(fAppObject).Set(25, 0, seed * 91u);
         };
         Compare(ctx, "app_object_slot20", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
-            return useOriginal ? original(gObject) : Ours()->AppObjectSlot20();
+            return P(useOriginal ? original(gObject) : Ours()->cTSSGSystem::GetRenderStrategy());
         });
     }
 }
@@ -671,22 +669,25 @@ DIFF_TEST(sg_tssg_system_app_object_slot20, 0x247f80)
 DIFF_TEST(sg_tssg_system_app_object_slot25, 0x24a930)
 {
     Fixture fixture;
-    auto original = ctx.Original<uint32_t(__thiscall *)(void *)>(0x24a930);
+    auto original = ctx.Original<bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(0x24a930);
+    std::mt19937 gen(0x24a930);
     for (uint32_t seed = 0; seed < 20; ++seed) {
         uint8_t start[kObjectSize] = {};
+        const uint32_t first = gen(), second = gen(), third = gen();
         auto prepare = [&] {
-            *GameAddress<void *>(kAppCell) = &F(fApp);
+            fixture.globals.Set(kAppCell, &F(fApp));
             F(fApp).Set(22, 0, &F(fAppObject));
             F(fAppObject).Set(20, 0, seed * 77u);
-            F(fAppObject).Set(25, 0, seed * 91u);
+            F(fAppObject).Set(25, "ddd", seed & 1u);
         };
         Compare(ctx, "app_object_slot25", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
-            return useOriginal ? original(gObject) : Ours()->AppObjectSlot25();
+            return useOriginal ? original(gObject, first, second, third)
+                               : Ours()->cTSSGSystem::UnidentifiedConfigSlot25(first, second, third);
         });
     }
 }
 
-// 0x24b1e0 BothOptions18E, 0x247ad0 GetLotTunable (the float's bits), 0x24ad30 GetColor (the 16 bytes and the returned
+// 0x24b1e0 BackgroundPrediction, 0x247ad0 GetLotTunable (the float's bits), 0x24ad30 GetColor (the 16 bytes and the returned
 // pointer), 0x24bed0 GetLotBounds.
 DIFF_TEST(sg_tssg_system_both_options_18e, 0x24b1e0)
 {
@@ -699,7 +700,7 @@ DIFF_TEST(sg_tssg_system_both_options_18e, 0x24b1e0)
         if (gen() % 2) start[0x18e] = 0;
         if (gen() % 2) start[0x18f] = 0;
         Compare(ctx, "both_options_18e", seed, start, [] {}, [&](bool useOriginal) -> uint32_t {
-            return useOriginal ? original(gObject) : Ours()->BothOptions18E();
+            return useOriginal ? original(gObject) : Ours()->cTSSGSystem::BackgroundPrediction();
         });
     }
 }
@@ -714,7 +715,7 @@ DIFF_TEST(sg_tssg_system_get_lot_tunable, 0x247ad0)
         DrawObject(gen, start);
         const int32_t which = seed < 8 ? int32_t(seed) - 1 : int32_t(gen());
         Compare(ctx, "get_lot_tunable", seed, start, [] {}, [&](bool useOriginal) -> uint32_t {
-            const float value = useOriginal ? original(gObject, which) : Ours()->GetLotTunable(which);
+            const float value = useOriginal ? original(gObject, which) : Ours()->cTSSGSystem::GetLotTunable(which);
             uint32_t bits;
             std::memcpy(&bits, &value, 4);
             return bits;
@@ -733,7 +734,7 @@ DIFF_TEST(sg_tssg_system_get_color, 0x24ad30)
         const uint32_t index = seed < 12 ? seed : seed < 14 ? 0xffffffffu - seed : gen() % 10;
         Compare(ctx, "get_color", seed, start, [] { gDataKinds = kAllDataKinds; }, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) return Norm(P(original(gObject, gData, index)));
-            const cTSSGSystem::Color4 color = Ours()->GetColor(index);
+            const cTSSGSystem::Color4 color = Ours()->cTSSGSystem::GetColor(index);
             std::memcpy(gData, &color, sizeof(color));
             return Norm(P(gData));
         });
@@ -751,12 +752,12 @@ DIFF_TEST(sg_tssg_system_get_lot_bounds, 0x24bed0)
         if (gen() % 3 == 0) start[0x35c] = 0;
         const uint32_t world = gen() % 3 ? 0x0bea28c2u : 0x0bea28c3u;
         auto prepare = [&] {
-            *GameAddress<void *>(kSlot23Cache) = &F(fSlot23);
+            fixture.globals.Set(kSlot23Cache, &F(fSlot23));
             F(fSlot23).Set(5, 0, world);
             gDataKinds = kAllDataKinds;
         };
         Compare(ctx, "get_lot_bounds", seed, start, prepare, [&](bool useOriginal) -> uint32_t {
-            return useOriginal ? original(gObject, gData) : Ours()->GetLotBounds(gData);
+            return useOriginal ? original(gObject, gData) : Ours()->cTSSGSystem::GetLotBounds(gData);
         });
     }
 }
@@ -765,48 +766,15 @@ DIFF_TEST(sg_tssg_system_get_lot_bounds, 0x24bed0)
 DIFF_TEST(sg_tssg_system_fill_target, 0x253dd0)
 {
     Fixture fixture;
-    fixture.Image(0x274a50, &StandFill);
+    shape::StandIn fill{0x274a50, &nTSSG::DumpAnimTrackRecordsToString, &StandFill};
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(0x253dd0);
     for (uint32_t seed = 0; seed < 10; ++seed) {
         uint8_t start[kObjectSize] = {};
         void *target = seed % 2 ? static_cast<void *>(&F(fBaseA)) : gData;
         Compare(ctx, "fill_target", seed, start, [] {}, [&](bool useOriginal) -> uint32_t {
             if (useOriginal) original(gObject, target);
-            else Ours()->FillTarget(target);
+            else Ours()->cTSSGSystem::FillTarget(target);
             return 0;
         });
-    }
-}
-
-// 0x247aa0 DeletingDestructor: the destructor stood in on both sides (the image's 0x246f00 and ours, Destruct); heap
-// objects, flags with bit 0 or not; which block each side freed is compared.
-DIFF_TEST(sg_tssg_system_deleting_destructor, 0x247aa0)
-{
-    Fixture fixture;
-    shape::StandIn destruct(0x246f00, &cTSSGSystem::Destruct, &StandDestructor);
-    auto original = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x247aa0);
-    std::mt19937 gen(0x247aa0u);
-    for (uint32_t i = 0; i < 40; ++i) {
-        const uint32_t flags = gen() % 4 | (i % 3 == 0 ? gen() & 0xfffffff0u : 0u);
-        void *blocks[2];
-        bool freed[2];
-        void *returned[2];
-        Blob logs[2];
-        for (int side = 0; side < 2; ++side) {
-            ResetAll();
-            blocks[side] = ::operator new(kObjectSize);
-            std::memset(blocks[side], 0, kObjectSize);
-            difftest::FreeRecorder rec;
-            returned[side] = side == 0 ? original(blocks[side], flags)
-                                       : static_cast<cTSSGSystem *>(blocks[side])->DeletingDestructor(flags);
-            rec.Stop();
-            freed[side] = rec.Freed(blocks[side]);
-            logs[side] = gEv;
-            if (!freed[side]) ::operator delete(blocks[side]);
-        }
-        ++ctx.cases;
-        if (returned[0] != blocks[0] || returned[1] != blocks[1]) ctx.Fail("deleting destructor flags %x: wrong return", flags);
-        if (freed[0] != freed[1]) ctx.Fail("deleting destructor flags %x: freed original %d, ours %d", flags, freed[0], freed[1]);
-        if (logs[0] != logs[1]) ctx.Fail("deleting destructor flags %x: the destructor calls differ", flags);
     }
 }

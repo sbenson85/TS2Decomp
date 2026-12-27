@@ -8,7 +8,7 @@
 // pixel scratch vector's size and bytes, the dither rows' size and words), the cells it caches in (0x10e6924 resource
 // manager, 0x10e6928 graphics system, 0x10e692c / 0x10e6930 the IJL load), every fake's calls and counts, and the fake
 // buffers' surfaces. The world is fakes on both sides:
-//   * GetDirectorFrameworkObject (0x1ae18d) answers a COM double: GetClassObject hands out fake readers, writers and
+//   * GZCOM (0x1ae18d) answers a COM double: GetClassObject hands out fake readers, writers and
 //     buffers by class (or fails, with junk above al) from a script;
 //   * the fake reader (cIGZGimexReader) opens with a scripted frame count and describes frames from a pool of Gimex
 //     infos (32-, 24- and 8-bit, palettes random), Read fills the factory's scratch rows with a pattern; the fake writer
@@ -20,7 +20,7 @@
 //     ours): the director answers its buffer requests; Read / ReadRecord are given fake resources (GetType, QueryInterface, its +0x1c face's GetBuffer, the colour format at +0x28);
 //   * the resource manager (OpenRecord, slot 39), a segment (OpenRecord, slot 22), records (QueryInterface for the
 //     serial record, GetKey, Close), the graphics system (CreateBuffer, slot 3) and the framework at 0x10c9378
-//     (GetSystemService, slot 5) for empty cells; LoadLibraryA (impfx) answers a fake module.
+//     (GetSystemService, slot 5) for empty cells; LoadLibraryA (impfx) logs the name and answers a fake module.
 #include "code_patch.h"
 #include "difftest.h"
 #include "game/game.h"
@@ -32,6 +32,7 @@
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
 #include "shape.h"
+#include "vt_pairs.h"
 
 #include <cstdarg>
 #include <algorithm>
@@ -714,13 +715,13 @@ struct Cells {
 };
 
 struct World {
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
     // The resource the original builds is the real class: the game's allocator functions are ours here.
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDelete)};
     shape::CodePatch gameMalloc{0x8252b1, reinterpret_cast<const void *>(&GameMalloc)};
     shape::CodePatch gameFree{0x6c4b50, reinterpret_cast<const void *>(&GameFree)};
-    shape::StandIn file{0x1c0c07, static_cast<cRZFile *(cRZFile::*)(const cIGZString &)>(&cRZFile::Construct),
+    shape::StandIn file{0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor),
                         &FileConstruct};
     impfx::Imports imp;
     Cells saved = Cells::Read();
@@ -730,7 +731,10 @@ struct World {
     explicit World(difftest::Context &ctx) : imp(ctx)
     {
         BuildWorldVts();
-        IMPFX_ADD(imp, LoadLibraryA, "s").Returns(kIjlModule);
+        IMPFX_ADD(imp, LoadLibraryA, "s").On([](drawfx::Fake &, const uint32_t *words) {
+            Log("LoadLibraryA %s", impfx::Ptr<const char>(words[0]));
+            return kIjlModule;
+        });
         static const char *const kPaths[] = {"c:\\pics\\a.png", "b.jpg", "noext", "d:/x/y.tga"};
         for (int i = 0; i < 4; ++i) Path(i)->Construct(kPaths[i]);
     }
@@ -950,7 +954,7 @@ DIFF_TEST(GimexFactory_Script, 0x87c3a0)
         "reader0.Read(", "writer0.Write(", ".Init(", "GetNativeColorType", "GetBitsPerPixel", "resource0(",
         ".GetBuffer -> ", ".GetType -> ", "file0.Close", "file0.IsOpen", "gfx.CreateBuffer",
         "framework.GetSystemService", "manager.OpenRecord", "segment.OpenRecord", "record0.Close",
-        "record0.QueryInterface(c56b8f08)", "Release -> 0", "Shutdown", "Unlock(8040)", "Unlock(8080)", "size ",
+        "record0.QueryInterface(c56b8f08)", "Release -> 0", "Shutdown", "LoadLibraryA ", "Unlock(8040)", "Unlock(8080)", "size ",
         "new 000000", "errors 0 "};
     std::vector<int> seen(sizeof(kMarkers) / sizeof(*kMarkers), 0);
     int dithered = 0;
@@ -1105,7 +1109,7 @@ DIFF_TEST(GimexFactory_Construct, 0x87bcdc)
             ctx.Fail("fill %02x: the original's vtables", fill);
         const auto *la = reinterpret_cast<const cRZCriticalSection *>(a + 0xc);
         const auto *lb = reinterpret_cast<const cRZCriticalSection *>(b + 0xc);
-        if (Word(a, 8) != Word(b, 8) || la->mVTable != lb->mVTable || la->mBlock->lockCount != lb->mBlock->lockCount ||
+        if (Word(a, 8) != Word(b, 8) || !vtpair::Same(vtpair::WordAt(la), vtpair::WordAt(lb)) || la->mBlock->lockCount != lb->mBlock->lockCount ||
             std::memcmp(a + 0x14, b + 0x14, 9) != 0 || std::memcmp(a + 0x20, b + 0x20, sizeof(a) - 0x20) != 0)
             ctx.Fail("fill %02x: objects differ", fill);
         // The destructors (0x87bd22 the original's): the lock destroyed.

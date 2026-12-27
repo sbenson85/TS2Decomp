@@ -30,21 +30,37 @@
 #include <unordered_map>
 
 class cIGZString;
+struct cGZPersistResourceKey;
+
+// Sound data-source creator interface (iid 0x9b75709e; db/interface-ids.jsonl): slot 3 creates an object by 64-bit id.
+// Note: AddCreator (slot 15) queries 0x3af9866f, which shares the same slot 3 signature.
+class cIGZSndDataSourceCreator : public cIGZUnknown {
+public:
+    static constexpr uint32_t kIid = 0x9b75709e;
+    virtual bool CreateObject(uint64_t id, uint32_t a, uint32_t b, uint32_t iid, void **out) = 0; // slot 3
+    // Slot 4 (0xb26947): a resource type, and a class id as text; tentative.
+    virtual bool AddType(uint32_t type, const cIGZString *classId) = 0;
+    // Slot 5: what it keeps of a resource group; tentative (cTSAudioMusicDirectory calls it before the group's files go).
+    virtual void ForgetGroup(uint32_t group) = 0;
+};
 
 // cIGZSndMgr (iid 0x3af85bb7): slots 3-31. Ids are 64 bits (two words on the stack); "iid, out" pairs are QueryInterface
 // arguments handed to the object found.
 class cIGZSndMgr : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0x3af85bb7;
-    virtual bool OpenThroughResources(uint32_t a, uint32_t b, uint32_t c) = 0; // 3 (0xb25980): the resource manager's slot 3
+    virtual bool OpenThroughResources(const cGZPersistResourceKey &key, uint32_t iid, void **out) = 0; // 3 (0xb25980): the resource manager's GetResource
     virtual void SetDefaultFlags(uint32_t flags) = 0;                    // 4 (folded 0x20daf0): +0x30
     virtual uint32_t GetDefaultFlags() = 0;                              // 5 (folded 0x149d00)
     virtual uint32_t GetAlias(uint32_t name) = 0;                        // 6 (0xb262e2): the id's low word, 0 when none
     virtual void SetAlias(uint32_t name, uint64_t id) = 0;               // 7 (0xb2606d)
-    virtual bool SetWordB4(uint32_t value) = 0;                          // 8 (0xb2604f)
-    virtual bool GetWordB4(uint32_t *out) = 0;                           // 9 (0xb2595e)
-    virtual bool SetWordB8(uint32_t value) = 0;                          // 10 (0xb2605e)
-    virtual bool GetWordB8(uint32_t *out) = 0;                           // 11 (0xb2596f)
+    // Slots 8-11: the classes of the players a HIT channel makes its 2D and 3D sounds with (cHitChannel::CreateSound).
+    // The sound settings' DefaultSndDataSourcePlayer2DClassId and ...3DClassId set them
+    // (cHitIniFile::LoadSoundDefaults).
+    virtual bool SetDefault2DPlayerClassId(uint32_t value) = 0;                  // 8 (0xb2604f)
+    virtual bool GetDefault2DPlayerClassId(uint32_t *out) = 0;                   // 9 (0xb2595e)
+    virtual bool SetDefault3DPlayerClassId(uint32_t value) = 0;                  // 10 (0xb2605e)
+    virtual bool GetDefault3DPlayerClassId(uint32_t *out) = 0;                   // 11 (0xb2596f)
     virtual void RegisterObject(cIGZUnknown *object, uint64_t id) = 0;   // 12 (0xb25cce): unless the id has one
     virtual void UnregisterObject(uint64_t id) = 0;                      // 13 (0xb26322)
     virtual void UnregisterObjectByPointer(cIGZUnknown *object) = 0;     // 14 (0xb2637c): the first entry holding it
@@ -98,15 +114,15 @@ public:
     bool Shutdown() override; // 0xb260d0
 
     // ---- cIGZSndMgr (+0x1c) ----
-    bool OpenThroughResources(uint32_t a, uint32_t b, uint32_t c) override;
+    bool OpenThroughResources(const cGZPersistResourceKey &key, uint32_t iid, void **out) override;
     void SetDefaultFlags(uint32_t flags) override { mDefaultFlags = flags; }
     uint32_t GetDefaultFlags() override { return mDefaultFlags; }
     uint32_t GetAlias(uint32_t name) override;
     void SetAlias(uint32_t name, uint64_t id) override;
-    bool SetWordB4(uint32_t value) override;
-    bool GetWordB4(uint32_t *out) override;
-    bool SetWordB8(uint32_t value) override;
-    bool GetWordB8(uint32_t *out) override;
+    bool SetDefault2DPlayerClassId(uint32_t value) override;
+    bool GetDefault2DPlayerClassId(uint32_t *out) override;
+    bool SetDefault3DPlayerClassId(uint32_t value) override;
+    bool GetDefault3DPlayerClassId(uint32_t *out) override;
     void RegisterObject(cIGZUnknown *object, uint64_t id) override;
     void UnregisterObject(uint64_t id) override;
     void UnregisterObjectByPointer(cIGZUnknown *object) override;
@@ -133,7 +149,8 @@ public:
 
     // +0x00 .. +0x1b: cRZSystemService; +0x1c, +0x20: the two faces
     uint8_t mInitialized = 0;          // 0x24
-    uint8_t mUnknown25[3];             // 0x25 never written
+    // +0x25..+0x27: padding, neither read nor written.
+    uint8_t mPadding25[3];        // 0x25
     AudioRef mRenderer;                // 0x28 the sound renderer (the probe 0x9c5b7e), from Init
     AudioRef mResources;               // 0x2c the persist resource manager (0x56b906e / 0x656b8efc), from Init
     uint32_t mDefaultFlags = 0x400;    // 0x30 slots 4 / 5; Play / PlayAlias pass it
@@ -149,9 +166,11 @@ public:
     uint32_t mCreators2Busy = 0;       // 0x9c
     std::map<uint64_t, AudioRef> mObjects2;  // 0xa0
     uint32_t mObjects2Busy = 0;        // 0xa8
-    std::map<uint32_t, uint32_t> mMapAC; // 0xac never filled; Shutdown walks and clears it
-    uint32_t mWordB4 = 0;              // 0xb4 slots 8 / 9
-    uint32_t mWordB8 = 0;              // 0xb8 slots 10 / 11
+    // +0xac, unused: nothing fills this map; Shutdown (0xb260d0) clears it.
+    std::map<uint32_t, uint32_t> mUnusedAC; // 0xac
+    // 0 until the sound settings are read.
+    uint32_t mDefault2DPlayerClassId = 0;      // 0xb4 slots 8 / 9
+    uint32_t mDefault3DPlayerClassId = 0;      // 0xb8 slots 10 / 11
 };
 
 static_assert(sizeof(cGZSndMgr) == cGZSndMgr::kSize, "cGZSndMgr size");
@@ -166,8 +185,8 @@ static_assert(offsetof(cGZSndMgr, mCreators) == 0x7c, "mCreators");
 static_assert(offsetof(cGZSndMgr, mPlaying) == 0x88, "mPlaying");
 static_assert(offsetof(cGZSndMgr, mCreators2) == 0x94, "mCreators2");
 static_assert(offsetof(cGZSndMgr, mObjects2) == 0xa0, "mObjects2");
-static_assert(offsetof(cGZSndMgr, mMapAC) == 0xac, "mMapAC");
-static_assert(offsetof(cGZSndMgr, mWordB8) == 0xb8, "mWordB8");
+static_assert(offsetof(cGZSndMgr, mUnusedAC) == 0xac, "mUnusedAC");
+static_assert(offsetof(cGZSndMgr, mDefault3DPlayerClassId) == 0xb8, "mDefault3DPlayerClassId");
 
 // The hooks' entry points.
 struct cGZSndMgrAdapters {

@@ -122,7 +122,7 @@ uint32_t FloorOrGround(worldfx::Fake *, const uint32_t *a)
 struct StepRig {
     Fixture fixture;
     worldfx::Scope scope;
-    shape::CodePatch level{0x7f2260u, shape::CodeOf(&StandLevelId)};
+    shape::StandIn level{0x7f2260u, &worldstructure::RoomAtWallSide, &StandLevelId};
     bool logging;
     StepRig()
     {
@@ -225,7 +225,7 @@ DIFF_TEST(sg_wall_passes_blend_row_at, 0x4104a0)
 
 // ---- the blob pass ----------------------------------------------------------------------------------------------------
 
-// BlobPass 0x40edb0 (thiscall, plain ret; void) on CornerShape's managers (mFlag19 drawn 0, 1, 2, 0x80, 0xff: equal and
+// BlobPass 0x40edb0 (thiscall, plain ret; void) on CornerShape's managers (mBright drawn 0, 1, 2, 0x80, 0xff: equal and
 // unequal neighbours; 1-segment and longer runs): the log (AmbientFor's level queries) and the manager whole.
 DIFF_TEST(sg_wall_passes_blob_pass, 0x40edb0)
 {
@@ -251,7 +251,7 @@ DIFF_TEST(sg_wall_passes_blob_pass, 0x40edb0)
 
 // ---- CollectBlobs -----------------------------------------------------------------------------------------------------
 
-// CollectBlobs 0x40fa40 (thiscall, ret 4; void) on CornerShape's managers (mFlag1A / mFlag1B drawn: the pass clears
+// CollectBlobs 0x40fa40 (thiscall, ret 4; void) on CornerShape's managers (mVisited / mNextDone drawn: the pass clears
 // them first) into a vector of 0-3 junk records, spare capacity now and then (the pass clears it; its appends grow it or
 // not): the vector (size, capacity, each record less its padding) and the manager whole.
 DIFF_TEST(sg_wall_passes_collect_blobs, 0x40fa40)

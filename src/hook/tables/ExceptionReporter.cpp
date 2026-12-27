@@ -1,4 +1,5 @@
 #include "app/ExceptionReporter.h"
+#include "app/SplitPath.h"
 #include "hook/hooks.h"
 
 namespace {
@@ -10,8 +11,6 @@ const HookSpec kHooks[] = {
     {"ExceptionReporter_Destruct", 0x1baae3, 32, 0x48936c1f, MemberAddress(&ExceptionReporterObject::Destruct)},
     {"ExceptionReporter_SplitPath", 0x1c3a97, 32, 0x94ade437, reinterpret_cast<void *>(&appbase::SplitPath)},
     {"ExceptionReporter_GetModuleDirectory", 0x1c1c8c, 32, 0x98638722, reinterpret_cast<void *>(&appbase::GetModuleDirectory)},
-    {"cRZTextFile_ConstructDefault", 0x1c3f3e, 32, 0xa7015efc, reinterpret_cast<void *>(&appbase::ConstructTextFile)},
-    {"cRZTextFile_WriteLine", 0x1c4347, 32, 0x893ecf0b, reinterpret_cast<void *>(&appbase::WriteLine)},
     {"ExceptionReporter_RemoveFilterAndTerminate", 0x1bd001, 24, 0xc8188e61, reinterpret_cast<void *>(&appbase::RemoveFilterAndTerminate)},
     {"ExceptionReporter_SetDirectory", 0x1bd42a, 32, 0x57de9b88, MemberAddress(&ExceptionReporterObject::SetDirectory)},
     {"ExceptionReporter_AddListener", 0x1bac86, 32, 0xc4c90a6d, MemberAddress(&ExceptionReporterObject::AddListener)},

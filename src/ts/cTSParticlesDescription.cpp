@@ -18,10 +18,6 @@ using namespace fxdesc;
 
 namespace {
 
-uint32_t Bits(const void *p)
-{
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
-}
 float FloatOf(uint32_t bits)
 {
     float f;
@@ -30,24 +26,24 @@ float FloatOf(uint32_t bits)
 }
 
 // A vector read with a count: the count into `count` (the caller's temporary, kept), the vector resized, then each element.
-template <class T, class ReadOne> void ReadCounted(void *stream, std::vector<T> *v, uint32_t &count, ReadOne readOne)
+template <class T, class ReadOne> void ReadCounted(cIGZIStream *stream, std::vector<T> *v, uint32_t &count, ReadOne readOne)
 {
     GetUint32(stream, &count);
     v->resize(count);
     for (uint32_t i = 0; i < count; ++i) readOne(&(*v)[i]);
 }
-template <class T, class WriteOne> void WriteCounted(void *stream, const std::vector<T> &v, WriteOne writeOne)
+template <class T, class WriteOne> void WriteCounted(cIGZOStream *stream, const std::vector<T> &v, WriteOne writeOne)
 {
     const uint32_t count = static_cast<uint32_t>(v.size());
     PutUint32(stream, count);
     for (uint32_t i = 0; i < count; ++i) writeOne(&v[i]);
 }
 
-void ReadWarps(void *stream, std::vector<cTSParticleWarp> *v, uint32_t &count)
+void ReadWarps(cIGZIStream *stream, std::vector<cTSParticleWarp> *v, uint32_t &count)
 {
     ReadCounted(stream, v, count, [stream](cTSParticleWarp *w) { cTSParticleWarp::Read(stream, w); });
 }
-void ReadColliders(void *stream, std::vector<cTSParticleCollider> *v, uint32_t &count)
+void ReadColliders(cIGZIStream *stream, std::vector<cTSParticleCollider> *v, uint32_t &count)
 {
     ReadCounted(stream, v, count, [stream](cTSParticleCollider *c) { cTSParticleCollider::Read(stream, c); });
 }
@@ -55,7 +51,7 @@ void ReadColliders(void *stream, std::vector<cTSParticleCollider> *v, uint32_t &
 // The versions before attractor lists (particles before 8, meta before 4): one attractor, its centre read always and kept
 // when `hasCentre` (a flag bit), then its curve and strength. The strength is read over `strengthSlot` (the original reads it
 // into one of its arguments' stack slots). The list gets room for one first when it has none.
-void ReadOldAttractor(void *stream, cTSBaseParticlesDescription *d, bool hasCentre, uint32_t strengthSlot)
+void ReadOldAttractor(cIGZIStream *stream, cTSBaseParticlesDescription *d, bool hasCentre)
 {
     cTSParticleAttractor attractor;
     Vector3 centre{0.0f, 0.0f, 0.0f}; // unset in the original: a failing read there is undefined
@@ -67,14 +63,14 @@ void ReadOldAttractor(void *stream, cTSBaseParticlesDescription *d, bool hasCent
     cTSEffectCurve curve;
     curve.Read(stream);
     attractor.SetCurve(curve);
-    float strength = FloatOf(strengthSlot);
+    float strength = 0.0f; // original leaves an argument pointer word here; tests never fail GetFloat
     GetFloat(stream, &strength);
     attractor.SetStrength(strength);
     if (d->mAttractors.capacity() == 0) d->mAttractors.reserve(1); // as the original (push_back alone grows to 1 too)
     d->mAttractors.push_back(attractor);
 }
 
-void PutColors(void *stream, const std::vector<Color> &v)
+void PutColors(cIGZOStream *stream, const std::vector<Color> &v)
 {
     WriteCounted(stream, v, [stream](const Color *c) { PutColor(stream, *c); });
 }
@@ -84,7 +80,7 @@ void PutColors(void *stream, const std::vector<Color> &v)
 // ---- the parts ----
 
 // 0xbde880. The flags' bit 1 announces a byte; the byte announces +0x48.
-void __cdecl cTSParticleCollider::Read(void *stream, cTSParticleCollider *c)
+void __cdecl cTSParticleCollider::Read(cIGZIStream *stream, cTSParticleCollider *c)
 {
     uint32_t flags = 0;
     GetUint32(stream, &flags);
@@ -97,15 +93,15 @@ void __cdecl cTSParticleCollider::Read(void *stream, cTSParticleCollider *c)
     GetVector3(stream, &c->mPlane[2]);
     GetFloat(stream, &c->m40);
     GetFloat(stream, &c->m44);
-    if (extra) GetFloat(stream, &c->m48);
+    if (extra) GetFloat(stream, &c->mDrag);
     GetFloat(stream, &c->mBounce);
-    GetFloat(stream, &c->m50);
-    GetText(stream, &c->m54);
-    GetText(stream, &c->m6C);
+    GetFloat(stream, &c->mKillChance);
+    GetText(stream, &c->mHitEffect);
+    GetText(stream, &c->mKillEffect);
 }
 
 // 0xbde940. Bit 1 always set, and the byte it announces always 1.
-void __cdecl cTSParticleCollider::Write(void *stream, const cTSParticleCollider *c)
+void __cdecl cTSParticleCollider::Write(cIGZOStream *stream, const cTSParticleCollider *c)
 {
     PutUint32(stream, c->mFlags | 2);
     PutUint8(stream, 1);
@@ -115,11 +111,11 @@ void __cdecl cTSParticleCollider::Write(void *stream, const cTSParticleCollider 
     PutVector3(stream, c->mPlane[2]);
     PutFloat(stream, c->m40);
     PutFloat(stream, c->m44);
-    PutFloat(stream, c->m48);
+    PutFloat(stream, c->mDrag);
     PutFloat(stream, c->mBounce);
-    PutFloat(stream, c->m50);
-    PutText(stream, c->m54);
-    PutText(stream, c->m6C);
+    PutFloat(stream, c->mKillChance);
+    PutText(stream, c->mHitEffect);
+    PutText(stream, c->mKillEffect);
 }
 
 // 0xbde600
@@ -136,9 +132,9 @@ void cTSParticleAttractor::SetCurve(const cTSEffectCurve &curve)
 }
 
 // 0xbde550. A version word first (read over the stream argument's slot, not kept).
-void cTSParticleAttractor::Read(void *stream)
+void cTSParticleAttractor::Read(cIGZIStream *stream)
 {
-    uint16_t version = static_cast<uint16_t>(Bits(stream));
+    uint16_t version = 0; // original leaves a stream pointer word here; tests never fail GetUint16
     GetUint16(stream, &version);
     GetUint8(stream, &mHasCentre);
     GetVector3(stream, &mCentre);
@@ -148,7 +144,7 @@ void cTSParticleAttractor::Read(void *stream)
 }
 
 // 0xbde750
-void cTSParticleAttractor::Write(void *stream) const
+void cTSParticleAttractor::Write(cIGZOStream *stream) const
 {
     PutUint16(stream, 1);
     PutUint8(stream, mHasCentre);
@@ -159,7 +155,7 @@ void cTSParticleAttractor::Write(void *stream) const
 }
 
 // 0xbfa580
-void __cdecl cTSParticleWarp::Read(void *stream, cTSParticleWarp *w)
+void __cdecl cTSParticleWarp::Read(cIGZIStream *stream, cTSParticleWarp *w)
 {
     GetFloat(stream, &w->mValue);
     GetVector3(stream, &w->mFirst);
@@ -167,7 +163,7 @@ void __cdecl cTSParticleWarp::Read(void *stream, cTSParticleWarp *w)
 }
 
 // 0xbfa660
-void __cdecl cTSParticleWarp::Write(void *stream, const cTSParticleWarp *w)
+void __cdecl cTSParticleWarp::Write(cIGZOStream *stream, const cTSParticleWarp *w)
 {
     PutFloat(stream, w->mValue);
     PutVector3(stream, w->mFirst);
@@ -175,7 +171,7 @@ void __cdecl cTSParticleWarp::Write(void *stream, const cTSParticleWarp *w)
 }
 
 // 0xbfa550
-void __cdecl cTSParticlePathPoint::Read(void *stream, cTSParticlePathPoint *p)
+void __cdecl cTSParticlePathPoint::Read(cIGZIStream *stream, cTSParticlePathPoint *p)
 {
     GetVector3(stream, &p->mPosition);
     GetVector3(stream, &p->mVelocity);
@@ -183,7 +179,7 @@ void __cdecl cTSParticlePathPoint::Read(void *stream, cTSParticlePathPoint *p)
 }
 
 // 0xbfa620
-void __cdecl cTSParticlePathPoint::Write(void *stream, const cTSParticlePathPoint *p)
+void __cdecl cTSParticlePathPoint::Write(cIGZOStream *stream, const cTSParticlePathPoint *p)
 {
     PutVector3(stream, p->mPosition);
     PutVector3(stream, p->mVelocity);
@@ -191,7 +187,7 @@ void __cdecl cTSParticlePathPoint::Write(void *stream, const cTSParticlePathPoin
 }
 
 // 0xbfb430. A version word first (not kept), the points, the flags.
-void cTSParticlePath::Read(void *stream)
+void cTSParticlePath::Read(cIGZIStream *stream)
 {
     uint32_t version = 0;
     GetUint32(stream, &version);
@@ -201,7 +197,7 @@ void cTSParticlePath::Read(void *stream)
 }
 
 // 0xbfb510
-void cTSParticlePath::Write(void *stream) const
+void cTSParticlePath::Write(cIGZOStream *stream) const
 {
     PutUint32(stream, 1);
     WriteCounted(stream, mPoints, [stream](const cTSParticlePathPoint *p) { cTSParticlePathPoint::Write(stream, p); });
@@ -209,7 +205,7 @@ void cTSParticlePath::Write(void *stream) const
 }
 
 // 0xbfa500
-void __cdecl cTSParticleWalk::Read(void *stream, cTSParticleWalk *w)
+void __cdecl cTSParticleWalk::Read(cIGZIStream *stream, cTSParticleWalk *w)
 {
     GetVector2(stream, &w->mDelay);
     GetVector2(stream, &w->mStrength);
@@ -219,7 +215,7 @@ void __cdecl cTSParticleWalk::Read(void *stream, cTSParticleWalk *w)
 }
 
 // 0xbfa5c0
-void __cdecl cTSParticleWalk::Write(void *stream, const cTSParticleWalk *w)
+void __cdecl cTSParticleWalk::Write(cIGZOStream *stream, const cTSParticleWalk *w)
 {
     PutVector2(stream, w->mDelay);
     PutVector2(stream, w->mStrength);
@@ -229,7 +225,7 @@ void __cdecl cTSParticleWalk::Write(void *stream, const cTSParticleWalk *w)
 }
 
 // 0xbe02f0
-void *__cdecl ReadParticleTriples(void *stream, std::vector<Color> *v)
+void *__cdecl ReadParticleTriples(cIGZIStream *stream, std::vector<Color> *v)
 {
     uint32_t count = 0;
     ReadCounted(stream, v, count, [stream](Color *c) { GetColor(stream, c); });
@@ -237,7 +233,7 @@ void *__cdecl ReadParticleTriples(void *stream, std::vector<Color> *v)
 }
 
 // 0xbde7b0
-void *__cdecl ReadParticleText(void *stream, std::string *text)
+void *__cdecl ReadParticleText(cIGZIStream *stream, std::string *text)
 {
     GetText(stream, text);
     return stream;
@@ -267,7 +263,7 @@ cITSComponentEffect *cTSParticlesDescription::CreateEffect()
 }
 
 // 0xbe72e0. Versions 1..11; older ones lack fields (and the attractor list: one attractor then).
-void __cdecl cTSParticlesDescription::Read(void *stream, uint32_t version, cTSParticlesDescription *d)
+void __cdecl cTSParticlesDescription::Read(cIGZIStream *stream, uint32_t version, cTSParticlesDescription *d)
 {
     const int32_t v = static_cast<int32_t>(version);
     uint32_t scratch = 0; // the original's one temporary for the flags, the old rotate values and the warp / collider counts
@@ -283,10 +279,10 @@ void __cdecl cTSParticlesDescription::Read(void *stream, uint32_t version, cTSPa
     }
     GetVector2(stream, &d->mLife);
     GetFloat(stream, &d->mPreroll);
-    GetVector2(stream, &d->m28);
+    GetVector2(stream, &d->mDelayRange);
     GetVector2(stream, &d->m30);
-    GetVector3(stream, &d->m38);
-    GetVector3(stream, &d->m44);
+    GetVector3(stream, &d->mDirectionMin);
+    GetVector3(stream, &d->mDirectionMax);
     GetVector2(stream, &d->mEmitVolume);
     GetVector3(stream, &d->mSourceMin);
     GetVector3(stream, &d->mSourceMax);
@@ -294,7 +290,7 @@ void __cdecl cTSParticlesDescription::Read(void *stream, uint32_t version, cTSPa
     d->mRate.Read(stream);
     GetFloat(stream, &d->mRateVary);
     GetUint16(stream, reinterpret_cast<uint16_t *>(&d->mRateMode));
-    GetFloat(stream, &d->m160);
+    GetFloat(stream, &d->mRateBySpeed);
     d->mSize.Read(stream);
     GetFloat(stream, &d->mSizeVary);
     d->mAlpha.Read(stream);
@@ -362,8 +358,7 @@ void __cdecl cTSParticlesDescription::Read(void *stream, uint32_t version, cTSPa
     GetFloat(stream, &d->mWalkTurn.x);
     GetFloat(stream, &d->mWalkTurn.y);
     if (v < 8) {
-        // The strength over the description argument's slot.
-        ReadOldAttractor(stream, d, (d->mFlags & (1u << 27)) != 0, Bits(d));
+        ReadOldAttractor(stream, d, (d->mFlags & (1u << 27)) != 0);
         if (v >= 7)
             cTSParticlePartsAdapters::ReadPathOf(stream, &d->mPath);
         else if (v < 4)
@@ -386,16 +381,16 @@ void __cdecl cTSParticlesDescription::Read(void *stream, uint32_t version, cTSPa
 }
 
 // 0xbe7db0 (version 11)
-void __cdecl cTSParticlesDescription::Write(void *stream, const cTSParticlesDescription *d)
+void __cdecl cTSParticlesDescription::Write(cIGZOStream *stream, const cTSParticlesDescription *d)
 {
     PutUint32(stream, static_cast<uint32_t>(d->mFlags >> 32));
     PutUint32(stream, static_cast<uint32_t>(d->mFlags));
     PutVector2(stream, d->mLife);
     PutFloat(stream, d->mPreroll);
-    PutVector2(stream, d->m28);
+    PutVector2(stream, d->mDelayRange);
     PutVector2(stream, d->m30);
-    PutVector3(stream, d->m38);
-    PutVector3(stream, d->m44);
+    PutVector3(stream, d->mDirectionMin);
+    PutVector3(stream, d->mDirectionMax);
     PutVector2(stream, d->mEmitVolume);
     PutVector3(stream, d->mSourceMin);
     PutVector3(stream, d->mSourceMax);
@@ -403,7 +398,7 @@ void __cdecl cTSParticlesDescription::Write(void *stream, const cTSParticlesDesc
     d->mRate.Write(stream);
     PutFloat(stream, d->mRateVary);
     PutUint16(stream, static_cast<uint16_t>(d->mRateMode));
-    PutFloat(stream, d->m160);
+    PutFloat(stream, d->mRateBySpeed);
     d->mSize.Write(stream);
     PutFloat(stream, d->mSizeVary);
     d->mAlpha.Write(stream);
@@ -484,7 +479,7 @@ cITSComponentEffect *cTSMetaParticlesDescription::CreateEffect()
 }
 
 // 0xbf1100. Versions 1..4.
-void __cdecl cTSMetaParticlesDescription::Read(void *stream, uint32_t version, cTSMetaParticlesDescription *d)
+void __cdecl cTSMetaParticlesDescription::Read(cIGZIStream *stream, uint32_t version, cTSMetaParticlesDescription *d)
 {
     const int32_t v = static_cast<int32_t>(version);
     uint32_t scratch = 0; // the original's one temporary for the flags and the colour, warp and collider counts
@@ -494,10 +489,10 @@ void __cdecl cTSMetaParticlesDescription::Read(void *stream, uint32_t version, c
     d->mFlags = static_cast<uint64_t>(high) << 32 | scratch;
     GetVector2(stream, &d->mLife);
     GetFloat(stream, &d->mPreroll);
-    GetVector2(stream, &d->m28);
+    GetVector2(stream, &d->mDelayRange);
     GetVector2(stream, &d->m30);
-    GetVector3(stream, &d->m38);
-    GetVector3(stream, &d->m44);
+    GetVector3(stream, &d->mDirectionMin);
+    GetVector3(stream, &d->mDirectionMax);
     GetVector2(stream, &d->mEmitVolume);
     GetVector3(stream, &d->mSourceMin);
     GetVector3(stream, &d->mSourceMax);
@@ -538,8 +533,7 @@ void __cdecl cTSMetaParticlesDescription::Read(void *stream, uint32_t version, c
     GetFloat(stream, &d->mBank.x);
     GetFloat(stream, &d->mBank.y);
     if (v < 4) {
-        // The strength over the stream argument's slot, which the walks' loop counted down to 0.
-        ReadOldAttractor(stream, d, (d->mFlags & (1u << 28)) != 0, 0);
+        ReadOldAttractor(stream, d, (d->mFlags & (1u << 28)) != 0);
         if (v < 3) {
             // Before version 3 the path is its points alone (no version word, no flags). The count's temporary is a slot that
             // last held the collider list's end: a failing read there is undefined in the original.
@@ -557,16 +551,16 @@ void __cdecl cTSMetaParticlesDescription::Read(void *stream, uint32_t version, c
 }
 
 // 0xbf1c80 (version 4)
-void __cdecl cTSMetaParticlesDescription::Write(void *stream, const cTSMetaParticlesDescription *d)
+void __cdecl cTSMetaParticlesDescription::Write(cIGZOStream *stream, const cTSMetaParticlesDescription *d)
 {
     PutUint32(stream, static_cast<uint32_t>(d->mFlags >> 32));
     PutUint32(stream, static_cast<uint32_t>(d->mFlags));
     PutVector2(stream, d->mLife);
     PutFloat(stream, d->mPreroll);
-    PutVector2(stream, d->m28);
+    PutVector2(stream, d->mDelayRange);
     PutVector2(stream, d->m30);
-    PutVector3(stream, d->m38);
-    PutVector3(stream, d->m44);
+    PutVector3(stream, d->mDirectionMin);
+    PutVector3(stream, d->mDirectionMax);
     PutVector2(stream, d->mEmitVolume);
     PutVector3(stream, d->mSourceMin);
     PutVector3(stream, d->mSourceMax);
@@ -713,24 +707,24 @@ void __fastcall cTSParticlePartsAdapters::SetCurve(cTSParticleAttractor *self, v
 {
     self->SetCurve(*curve);
 }
-void __fastcall cTSParticlePartsAdapters::ReadAttractor(cTSParticleAttractor *self, void *, void *stream)
+void __fastcall cTSParticlePartsAdapters::ReadAttractor(cTSParticleAttractor *self, void *, cIGZIStream *stream)
 {
     self->Read(stream);
 }
-void __fastcall cTSParticlePartsAdapters::WriteAttractor(const cTSParticleAttractor *self, void *, void *stream)
+void __fastcall cTSParticlePartsAdapters::WriteAttractor(const cTSParticleAttractor *self, void *, cIGZOStream *stream)
 {
     self->Write(stream);
 }
-void __cdecl cTSParticlePartsAdapters::ReadAttractorOf(void *stream, cTSParticleAttractor *a)
+void __cdecl cTSParticlePartsAdapters::ReadAttractorOf(cIGZIStream *stream, cTSParticleAttractor *a)
 {
     a->Read(stream);
 }
-void __cdecl cTSParticlePartsAdapters::WriteAttractorOf(void *stream, const cTSParticleAttractor *a)
+void __cdecl cTSParticlePartsAdapters::WriteAttractorOf(cIGZOStream *stream, const cTSParticleAttractor *a)
 {
     a->Write(stream);
 }
 // 0xbddd90: a version word (not kept), the count, the vector resized, then each attractor.
-void __cdecl cTSParticlePartsAdapters::ReadAttractors(void *stream, std::vector<cTSParticleAttractor> *v)
+void __cdecl cTSParticlePartsAdapters::ReadAttractors(cIGZIStream *stream, std::vector<cTSParticleAttractor> *v)
 {
     uint16_t version = 0;
     GetUint16(stream, &version);
@@ -738,24 +732,24 @@ void __cdecl cTSParticlePartsAdapters::ReadAttractors(void *stream, std::vector<
     ReadCounted(stream, v, count, [stream](cTSParticleAttractor *a) { ReadAttractorOf(stream, a); });
 }
 // 0xbdde70
-void __cdecl cTSParticlePartsAdapters::WriteAttractors(void *stream, const std::vector<cTSParticleAttractor> *v)
+void __cdecl cTSParticlePartsAdapters::WriteAttractors(cIGZOStream *stream, const std::vector<cTSParticleAttractor> *v)
 {
     PutUint16(stream, 1);
     WriteCounted(stream, *v, [stream](const cTSParticleAttractor *a) { WriteAttractorOf(stream, a); });
 }
-void __fastcall cTSParticlePartsAdapters::ReadPath(cTSParticlePath *self, void *, void *stream)
+void __fastcall cTSParticlePartsAdapters::ReadPath(cTSParticlePath *self, void *, cIGZIStream *stream)
 {
     self->Read(stream);
 }
-void __fastcall cTSParticlePartsAdapters::WritePath(const cTSParticlePath *self, void *, void *stream)
+void __fastcall cTSParticlePartsAdapters::WritePath(const cTSParticlePath *self, void *, cIGZOStream *stream)
 {
     self->Write(stream);
 }
-void __cdecl cTSParticlePartsAdapters::ReadPathOf(void *stream, cTSParticlePath *p)
+void __cdecl cTSParticlePartsAdapters::ReadPathOf(cIGZIStream *stream, cTSParticlePath *p)
 {
     p->Read(stream);
 }
-void __cdecl cTSParticlePartsAdapters::WritePathOf(void *stream, const cTSParticlePath *p)
+void __cdecl cTSParticlePartsAdapters::WritePathOf(cIGZOStream *stream, const cTSParticlePath *p)
 {
     p->Write(stream);
 }

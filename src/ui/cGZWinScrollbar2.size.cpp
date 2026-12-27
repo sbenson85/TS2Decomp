@@ -1,78 +1,44 @@
+#include <new>
+
 #include "ui/cGZWinScrollbar2.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "gz/cGZWin.h"
-#include "rz/cRZCallbackTimer.h"
+#include "gz/cGZDrawContext.h"
 #include "ui/GZWinHelpers.h"
 
-// cGZWinScrollbar2 (src/ui/cGZWinScrollbar2.h). Calls the original makes through a vtable go through the object's own
-// vtables (VirtualCall), so subclasses and the tests' recording vtables see them.
+#include <bit>
+
+// cGZWinScrollbar2 (src/ui/cGZWinScrollbar2.h). A body that calls another slot on its own object calls it virtually,
+// as the original does, so a derived window's override runs; a call to cGZWin's own body is qualified.
+
+#pragma comment(linker, "/alternatename:_ts2_cGZWinScrollbar2_vftable=??_7cGZWinScrollbar2@@6BcGZWin@@@")
+#pragma comment(linker, \
+                "/alternatename:_ts2_cGZWinScrollbar2_cIGZWinScrollbar2_vftable=??_7cGZWinScrollbar2@@6BcIGZWinScrollbar2@@@")
+#pragma comment(linker, "/alternatename:_cGZWinScrollbar2_Constructor=??0cGZWinScrollbar2@@QAE@XZ")
 
 namespace {
-
-using Fn0 = uint32_t(__thiscall *)(void *);
-using Fn1 = uint32_t(__thiscall *)(void *, uint32_t);
-using Fn2 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using Fn3 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using Fn4 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
-using Fn5 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using Bool0 = bool(__thiscall *)(void *);
-
-// cIGZWin slots (the cGZWin face at +0).
-enum WinSlot : int {
-    kWinAddRef = 1,
-    kWinGetID = 78,
-    kWinInvalidate = 105,
-    kWinNotify = 166,       // (target, message, window, id, data)
-    kWinPost = 168,         // (target, message, 0, 0, 0)
-};
-
-// cIGZWinScrollbar2 slots (the face at +0xf8).
-enum BarSlot : int {
-    kBarWindow = 3, // the object (shared lea eax, [ecx - 0xf8])
-    kBarSetValue = 6,
-};
-
-// cRZCallbackTimer slots (the timer at +0x14c).
-enum TimerSlot : int {
-    kTimerSetInterval = 3,
-    kTimerStart = 5,
-    kTimerStop = 7,
-    kTimerIsRunning = 8,
-    kTimerSetCallback = 9,
-};
-
-// Image slots (the three images).
-enum ImageSlot : int {
-    kImageWidth = 9,
-    kImageHeight = 10,
-};
 
 constexpr uint32_t kFirstRepeat = 300; // ms before an arrow or the track starts repeating
 constexpr uint32_t kRepeat = 70;       // ms between repeats
 
-uint32_t U(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-template <typename T> T &At(void *base, uint32_t offset)
-{
-    return *reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
-}
-
-cGZWin *AsGZWin(void *win) { return static_cast<cGZWin *>(win); }
-
 // 32-bit wrapping arithmetic, as the original's imul.
 int32_t Mul(int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b)); }
 
-bool HasCapture(void *win) { return OriginalFunction<bool(__thiscall *)(void *), 0x930f07>()(win); }
-void ReleaseCapture(void *win) { OriginalFunction<void(__thiscall *)(void *), 0x930f61>()(win); }
-bool SetCapture(void *win) { return OriginalFunction<bool(__thiscall *)(void *), 0x930f6d>()(win); }
-
 // Stops the repeat timer if it runs.
-void StopRepeat(void *timer)
+void StopRepeat(cRZCallbackTimer &timer)
 {
-    if (VirtualCall<Bool0, kTimerIsRunning>(timer)) VirtualCall<Fn0, kTimerStop>(timer);
+    if (timer.IsActive()) timer.Stop();
+}
+
+const cGZRect *AsRect(const int32_t *rect) { return reinterpret_cast<const cGZRect *>(rect); }
+
+// An image's size along and across the bar, unsigned as the original halves and quarters them.
+uint32_t Along(cIGZLegacyImage *image, bool vertical)
+{
+    return static_cast<uint32_t>(vertical ? image->GetHeight() : image->GetWidth());
+}
+uint32_t Across(cIGZLegacyImage *image, bool vertical)
+{
+    return static_cast<uint32_t>(vertical ? image->GetWidth() : image->GetHeight());
 }
 
 } // namespace
@@ -80,76 +46,35 @@ void StopRepeat(void *timer)
 // ---------------------------------------------------------------------------------------------------------
 // Construction and destruction
 
-cGZWinScrollbar2 *cGZWinScrollbar2::Construct()
+cGZWinScrollbar2::cGZWinScrollbar2()
 {
-    OriginalFunction<void *(__thiscall *)(void *), 0x92ff2a>()(this); // cGZWin constructor
-    At<const void *>(this, 0) = GameAddress(kVTable);
-    mBarVTable = GameAddress(kBarVTable);
-    mValue = 0;
-    mMin = 0;
-    mMax = 0x100;
-    mPageSize = 0x10;
-    mPageOverlap = 1;
-    mLineStep = 1;
-    for (RZUnknownSlot &image : mImage) image.mObject = nullptr;
-    mArrowLength = 0;
-    mTrackEnd = 0;
-    mTrackMiddle = 0;
-    mThumbEnd = 0;
-    mThumbMiddle = 0;
-    mThumbPos = 0;
-    mThumbLength = 1;
-    mDirty = 0;
-    mVertical = 1;
-    mHotPart = kNone;
-    mPressedPart = kNone;
-    reinterpret_cast<cRZCallbackTimer *>(mTimer)->Construct();
-    At<uint32_t>(this, 0xe8) &= ~0x8000u;
-    mMinWidth = 0;
-    mMinHeight = 0;
+    mFlags &= ~kFlagCanFocus;
     SetArea(0, 0, 0x20, 0x60);
-    return this;
 }
 
-void cGZWinScrollbar2::Destruct()
-{
-    At<const void *>(this, 0) = GameAddress(kVTable);
-    mBarVTable = GameAddress(kBarVTable);
-    reinterpret_cast<cRZCallbackTimer *>(mTimer)->Destruct();
-    for (int i = 2; i >= 0; --i)
-        if (mImage[i].mObject) VirtualCall<Fn0, 2>(mImage[i].mObject);
-    OriginalFunction<void(__thiscall *)(void *), 0x930094>()(this); // cGZWin destructor
-}
-
-cGZWinScrollbar2 *cGZWinScrollbar2::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
-}
+cGZWinScrollbar2::~cGZWinScrollbar2() noexcept = default;
 
 // ---------------------------------------------------------------------------------------------------------
 // cIGZWin slots
 
 bool cGZWinScrollbar2::QueryInterface(uint32_t riid, void **ppv)
 {
-    if (riid == kIid) {
-        *ppv = this ? Bar() : nullptr;
-    } else if (riid == 1 || riid == 0x22ba0121 || riid == 0xe98b2f57) {
-        *ppv = this;
-    } else {
-        return false;
-    }
-    VirtualCall<Fn0, kWinAddRef>(this);
+    if (riid != cIGZWinScrollbar2::kIID) return cGZWin::QueryInterface(riid, ppv);
+    *ppv = static_cast<cIGZWinScrollbar2 *>(this);
+    AddRef();
     return true;
 }
 
-bool cGZWinScrollbar2::DoMessage(const uint32_t *message)
+int32_t cGZWinScrollbar2::PageStep() const
 {
-    int32_t page = mPageSize - mPageOverlap;
-    if (page < 1) page = 1;
-    if (message[0] != kRepeatMessage)
-        return OriginalFunction<bool(__thiscall *)(void *, const uint32_t *), 0x930c91>()(this, message); // cGZWin's
+    const int32_t page = mPageSize - mPageOverlap;
+    return page < 1 ? 1 : page;
+}
+
+bool cGZWinScrollbar2::DoMessage(cGZMessage *message)
+{
+    const int32_t page = PageStep();
+    if (reinterpret_cast<WindowMessage *>(message)->id != kRepeatMessage) return cGZWin::DoMessage(message);
     // Repeat the pressed part while the pointer is still on it (the part is cleared during the call, so the
     // redraw it causes shows it released).
     int32_t value;
@@ -160,54 +85,52 @@ bool cGZWinScrollbar2::DoMessage(const uint32_t *message)
     case kForwardArrow: value = mLineStep + mValue; break;
     default: return true;
     }
-    const uint8_t part = mPressedPart;
+    const Part part = mPressedPart;
     if (mHotPart != part) return true;
     mHotPart = kNone;
-    VirtualCall<Fn2, kBarSetValue>(Bar(), static_cast<uint32_t>(value), 1);
+    SetValue(value, true);
     mHotPart = part;
     return true;
 }
 
 bool cGZWinScrollbar2::Activate()
 {
-    cGZWin *win = AsGZWin(this);
-    if (!win->TestFlag4000()) {
-        VirtualCall<Fn2, kTimerSetCallback>(mTimer, U(reinterpret_cast<void *>(&RepeatTick)), U(this));
+    if (!IsActivated()) {
+        mTimer.SetCallback(&RepeatTick, this);
         MeasureParts();
     }
-    return win->Activate();
+    return cGZWin::Activate();
 }
 
 bool cGZWinScrollbar2::Teardown()
 {
-    VirtualCall<Fn0, kTimerStop>(mTimer);
-    VirtualCall<Fn2, kTimerSetCallback>(mTimer, 0, U(this));
-    for (RZUnknownSlot &image : mImage) image.Assign(nullptr);
-    return AsGZWin(this)->Teardown();
+    mTimer.Stop();
+    mTimer.SetCallback(nullptr, this);
+    mArrowsImage.Assign(nullptr);
+    mTrackImage.Assign(nullptr);
+    mThumbImage.Assign(nullptr);
+    return cGZWin::Teardown();
 }
 
-uint32_t cGZWinScrollbar2::SetArea(int32_t left, int32_t top, int32_t right, int32_t bottom)
+void cGZWinScrollbar2::SetArea(int32_t left, int32_t top, int32_t right, int32_t bottom)
 {
-    if (mDirty & 1) MeasureParts();
+    if (mDirty & kMeasureDirty) MeasureParts();
     // A bar keeps its thickness: the minimum across it, when there is one.
     if (!mVertical) {
         if (mMinHeight != 0) bottom = mMinHeight + top;
     } else if (mMinWidth != 0) {
         right = mMinWidth + left;
     }
-    const uint32_t result = OriginalFunction<uint32_t(__thiscall *)(void *, int32_t, int32_t, int32_t, int32_t), 0x932914>()(
-        this, left, top, right, bottom); // cGZWin's
-    mDirty |= 2;
-    return result;
+    cGZWin::SetArea(left, top, right, bottom);
+    mDirty |= kThumbDirty;
 }
 
 bool cGZWinScrollbar2::OnMouseDown(int32_t x, int32_t y, uint32_t)
 {
-    const uint8_t part = HitTest(x, y);
-    int32_t page = mPageSize - mPageOverlap;
-    if (page < 1) page = 1;
+    const Part part = HitTest(x, y);
+    const int32_t page = PageStep();
     StopRepeat(mTimer);
-    if (!SetCapture(this)) return false;
+    if (!cGZWin::SetCapture()) return false;
     int32_t value;
     switch (part) {
     case kBackArrow: value = mValue - mLineStep; break;
@@ -219,28 +142,25 @@ bool cGZWinScrollbar2::OnMouseDown(int32_t x, int32_t y, uint32_t)
         [[fallthrough]];
     default:
         mPressedPart = part;
-        VirtualCall<Fn0, kWinInvalidate>(this);
+        Invalidate();
         return false;
     }
-    VirtualCall<Fn2, kBarSetValue>(Bar(), static_cast<uint32_t>(value), 1);
-    const uint32_t window = VirtualCall<Fn0, kBarWindow>(Bar());
-    VirtualCall<Fn2, kTimerStart>(mTimer, kFirstRepeat, window);
+    SetValue(value, true);
+    mTimer.StartRepeating(kFirstRepeat, GetWindow());
     mPressedPart = part;
-    VirtualCall<Fn0, kWinInvalidate>(this);
+    Invalidate();
     return false;
 }
 
 bool cGZWinScrollbar2::OnMouseUp(int32_t x, int32_t y, uint32_t)
 {
-    if (HasCapture(this)) {
-        ReleaseCapture(this);
+    if (HasCapture()) {
+        ReleaseCapture();
         mPressedPart = kNone;
         mHotPart = HitTest(x, y);
-        VirtualCall<Fn0, kWinInvalidate>(this);
+        Invalidate();
         const int32_t value = mValue;
-        const uint32_t id = VirtualCall<Fn0, kWinGetID>(this);
-        VirtualCall<Fn5, kWinNotify>(this, At<uint32_t>(this, 0x5c), kNotifyRelease, U(this), id,
-                                     static_cast<uint32_t>(value));
+        SendWindowMessage(FocusFallback(), kNotifyRelease, std::bit_cast<uint32_t>(this), GetID(), static_cast<uint32_t>(value));
     }
     StopRepeat(mTimer);
     return false;
@@ -248,13 +168,13 @@ bool cGZWinScrollbar2::OnMouseUp(int32_t x, int32_t y, uint32_t)
 
 bool cGZWinScrollbar2::OnMouseMove(int32_t x, int32_t y, uint32_t)
 {
-    const bool dragging = HasCapture(this) && mPressedPart != kBackArrow && mPressedPart != kPageBack &&
+    const bool dragging = HasCapture() && mPressedPart != kBackArrow && mPressedPart != kPageBack &&
                           mPressedPart != kPageForward && mPressedPart != kForwardArrow;
     if (!dragging) {
-        const uint8_t part = HitTest(x, y);
+        const Part part = HitTest(x, y);
         if (mHotPart != part) {
             mHotPart = part;
-            VirtualCall<Fn0, kWinInvalidate>(this);
+            Invalidate();
         }
         return false;
     }
@@ -274,31 +194,24 @@ bool cGZWinScrollbar2::OnMouseMove(int32_t x, int32_t y, uint32_t)
         track = Height();
     }
     track = track - 2 * mArrowLength - mThumbLength;
+    // ORIGINAL-BUG: the value is the offset along the track scaled to the span, without mMin added, so dragging the
+    // thumb of a bar whose minimum isn't 0 lands mMin short (SetValue then clamps it into range).
     const int32_t value = track < 1 ? 0 : Mul(pos, span) / track;
-    VirtualCall<Fn2, kBarSetValue>(Bar(), static_cast<uint32_t>(value), 1);
+    SetValue(value, true);
     return false;
 }
 
 bool cGZWinScrollbar2::OnMouseExit(uint32_t)
 {
-    if (!HasCapture(this) && mHotPart != kNone) {
+    if (!HasCapture() && mHotPart != kNone) {
         mHotPart = kNone;
-        VirtualCall<Fn0, kWinInvalidate>(this);
+        Invalidate();
     }
     StopRepeat(mTimer);
     return false;
 }
 
 namespace {
-
-// cIGZDrawContext slots.
-enum DrawSlot : int {
-    kDrawSetColor = 21,
-    kDrawFillRect = 36,
-    kDrawImage = 39,          // (image, source rect, target rect)
-    kDrawImageStretched = 40, // (image, source rect, target rect, 0, 0)
-    kDrawPrimitives = 45,     // (6: a triangle, float points, 3)
-};
 
 constexpr uint32_t kFaceDisabled = 0xff808080;
 constexpr uint32_t kFace = 0xffc8c8ff;
@@ -307,6 +220,8 @@ constexpr uint32_t kFacePressed = 0xffb4b4ff;
 constexpr uint32_t kArrowColor = 0xff646482;
 constexpr uint32_t kTrackColor = 0xff9696be;
 constexpr uint32_t kThumbDisabled = 0xffbebebe;
+
+constexpr uint32_t kTriangles = 6; // DrawPrimitives' kind: a triangle list
 
 using Rect = int32_t[4];
 
@@ -329,61 +244,64 @@ struct Axis {
     }
 };
 
+enum Direction { kLeft, kRight, kUp, kDown };
+
 // A triangle in the middle of `r` pointing left, right, up or down (the points as the original orders them).
-void Triangle(void *dc, const Rect &r, int direction)
+void Triangle(cIGZDrawContext *dc, const Rect &r, Direction direction)
 {
     const int32_t w = r[2] - r[0];
     const int32_t h = r[3] - r[1];
     float p[6];
     const auto F = [](int32_t v) { return static_cast<float>(v); };
     switch (direction) {
-    case 0: // left
+    case kLeft:
         p[0] = F(r[0] + w / 4), p[1] = F(r[1] + h / 2);
         p[2] = F(r[2] - w / 4), p[3] = F(r[3] - h / 4);
         p[4] = F(r[2] - w / 4), p[5] = F(r[1] + h / 4);
         break;
-    case 1: // right
+    case kRight:
         p[0] = F(r[2] - w / 4), p[1] = F(r[1] + h / 2);
         p[2] = F(r[0] + w / 4), p[3] = F(r[1] + h / 4);
         p[4] = F(r[0] + w / 4), p[5] = F(r[3] - h / 4);
         break;
-    case 2: // up
+    case kUp:
         p[0] = F(r[0] + w / 2), p[1] = F(r[1] + h / 4);
         p[2] = F(r[0] + w / 4), p[3] = F(r[3] - h / 4);
         p[4] = F(r[2] - w / 4), p[5] = F(r[3] - h / 4);
         break;
-    default: // down
+    default:
         p[0] = F(r[0] + w / 2), p[1] = F(r[3] - h / 4);
         p[2] = F(r[2] - w / 4), p[3] = F(r[1] + h / 4);
         p[4] = F(r[0] + w / 4), p[5] = F(r[1] + h / 4);
         break;
     }
-    VirtualCall<Fn3, kDrawPrimitives>(dc, 6, U(p), 3);
+    dc->DrawPrimitives(kTriangles, p, 3);
 }
 
-void Blit(void *dc, void *image, const Rect &source, const Rect &target)
+// An end cap (drawn at its size) and the middle (stretched).
+void Blit(cIGZDrawContext *dc, cIGZLegacyImage *image, const Rect &source, const Rect &target)
 {
-    VirtualCall<Fn3, kDrawImage>(dc, U(image), U(source), U(target));
+    dc->DrawTextureStretched(image, AsRect(source), AsRect(target));
 }
 
-void Stretch(void *dc, void *image, const Rect &source, const Rect &target)
+void Stretch(cIGZDrawContext *dc, cIGZLegacyImage *image, const Rect &source, const Rect &target)
 {
-    VirtualCall<Fn5, kDrawImageStretched>(dc, U(image), U(source), U(target), 0, 0);
+    dc->DrawTextureClipped(image, AsRect(source), AsRect(target), 0, 0);
 }
 
 } // namespace
 
 bool cGZWinScrollbar2::Draw()
 {
-    if (mDirty & 2) PlaceThumb();
-    void *dc = At<void *>(this, 0x88);
-    const bool enabled = (At<uint32_t>(this, 0xe8) & 2) != 0;
+    if (mDirty & kThumbDirty) PlaceThumb();
+    cIGZDrawContext *dc = mDrawContext;
+    const bool enabled = (mFlags & kFlagEnabled) != 0;
     const Axis axis{mVertical != 0};
     const int32_t length = mVertical ? Height() : Width(); // along the bar
     const int32_t thickness = mVertical ? Width() : Height();
     const int32_t a = mArrowLength;
 
-    if (!mImage[0].mObject && !mImage[1].mObject && !mImage[2].mObject) {
+    if (!HasImages()) {
         // Drawn: bevelled arrows with triangles, a flat track and a bevelled thumb.
         Rect back, forward, thumb, track;
         axis.Set(back, 0, 0, a, thickness);
@@ -405,19 +323,19 @@ bool cGZWinScrollbar2::Draw()
             GZWinDrawBevel(dc, forward, kFace, 1);
             GZWinDrawBevel(dc, back, kFace, 1);
         }
-        VirtualCall<Fn1, kDrawSetColor>(dc, kArrowColor);
+        dc->SetColor(kArrowColor);
         if (!mVertical) {
-            Triangle(dc, forward, 1);
-            Triangle(dc, back, 0);
+            Triangle(dc, forward, kRight);
+            Triangle(dc, back, kLeft);
         } else {
-            Triangle(dc, back, 2);
-            Triangle(dc, forward, 3);
+            Triangle(dc, back, kUp);
+            Triangle(dc, forward, kDown);
         }
-        VirtualCall<Fn1, kDrawSetColor>(dc, kTrackColor);
-        VirtualCall<Fn1, kDrawFillRect>(dc, U(track));
+        dc->SetColor(kTrackColor);
+        dc->FillRect(AsRect(track));
         if (!enabled) {
-            VirtualCall<Fn1, kDrawSetColor>(dc, kThumbDisabled);
-            VirtualCall<Fn1, kDrawFillRect>(dc, U(thumb));
+            dc->SetColor(kThumbDisabled);
+            dc->FillRect(AsRect(thumb));
         } else if (mPressedPart == kThumb) {
             GZWinDrawBevel(dc, thumb, kFacePressed, 0);
         } else {
@@ -429,15 +347,9 @@ bool cGZWinScrollbar2::Draw()
     // From the images. Each has four states side by side across the bar: disabled, normal, under the pointer,
     // pressed. The arrows image holds the back arrow then the forward arrow along it; the track and the thumb are
     // drawn as two end caps and a stretched middle.
-    const auto Along = [&](void *image) {
-        return static_cast<int32_t>(mVertical ? VirtualCall<Fn0, kImageHeight>(image) : VirtualCall<Fn0, kImageWidth>(image));
-    };
-    const auto Across = [&](void *image) {
-        return static_cast<int32_t>(mVertical ? VirtualCall<Fn0, kImageWidth>(image) : VirtualCall<Fn0, kImageHeight>(image));
-    };
     Rect source, target;
-    if (void *arrows = mImage[0].mObject) {
-        const int32_t q = static_cast<int32_t>(static_cast<uint32_t>(Across(arrows)) >> 2);
+    if (cIGZLegacyImage *arrows = mArrowsImage.Get()) {
+        const int32_t q = static_cast<int32_t>(Across(arrows, mVertical) >> 2);
         int32_t backState = 0;
         int32_t forwardState = 0;
         if (enabled) {
@@ -453,10 +365,10 @@ bool cGZWinScrollbar2::Draw()
         axis.Set(target, length - a, 0, length, q);
         Blit(dc, arrows, source, target);
     }
-    if (void *track = mImage[1].mObject) {
+    if (cIGZLegacyImage *track = mTrackImage.Get()) {
         // Width then height, whichever is along the bar.
-        const int32_t width = static_cast<int32_t>(VirtualCall<Fn0, kImageWidth>(track));
-        const int32_t height = static_cast<int32_t>(VirtualCall<Fn0, kImageHeight>(track));
+        const int32_t width = track->GetWidth();
+        const int32_t height = track->GetHeight();
         const int32_t along = mVertical ? height : width;
         const int32_t across = mVertical ? width : height;
         const int32_t end = mTrackEnd;
@@ -470,9 +382,9 @@ bool cGZWinScrollbar2::Draw()
         axis.Set(target, a + end, 0, length - a - end, across);
         Stretch(dc, track, source, target);
     }
-    if (void *thumbImage = mImage[2].mObject) {
-        const uint32_t width = VirtualCall<Fn0, kImageWidth>(thumbImage);
-        const uint32_t height = VirtualCall<Fn0, kImageHeight>(thumbImage);
+    if (cIGZLegacyImage *thumbImage = mThumbImage.Get()) {
+        const uint32_t width = static_cast<uint32_t>(thumbImage->GetWidth());
+        const uint32_t height = static_cast<uint32_t>(thumbImage->GetHeight());
         const int32_t along = static_cast<int32_t>(mVertical ? height : width);
         const int32_t q = static_cast<int32_t>((mVertical ? width : height) >> 2);
         int32_t state = 0;
@@ -498,10 +410,10 @@ bool cGZWinScrollbar2::Draw()
 
 void cGZWinScrollbar2::MeasureParts()
 {
-    mDirty &= ~1;
+    mDirty &= ~kMeasureDirty;
     mMinWidth = 0;
     mMinHeight = 0;
-    if (!mImage[0].mObject && !mImage[1].mObject && !mImage[2].mObject) {
+    if (!HasImages()) {
         // Drawn: 18-pixel arrows, an 8-pixel minimum thumb.
         mArrowLength = 0x12;
         mThumbEnd = 4;
@@ -509,35 +421,30 @@ void cGZWinScrollbar2::MeasureParts()
         mMinHeight = mVertical ? 0x36 : 0x12;
         return;
     }
-    // From the images: `along` is the image's size along the bar, `across` across it. The minimum across the bar
-    // is the largest image's.
-    const int along = mVertical ? kImageHeight : kImageWidth;
-    const int across = mVertical ? kImageWidth : kImageHeight;
+    // From the images. The minimum across the bar is the largest image's.
+    const bool vertical = mVertical != 0;
     int32_t &minAcross = mVertical ? mMinWidth : mMinHeight;
-    const auto Size = [](void *image, int slot) {
-        return slot == kImageWidth ? VirtualCall<Fn0, kImageWidth>(image) : VirtualCall<Fn0, kImageHeight>(image);
-    };
-    if (mImage[0].mObject) {
-        const int32_t a = static_cast<int32_t>(Size(mImage[0].mObject, across) >> 2); // four arrow states
-        if (minAcross < a) minAcross = a;
-        mArrowLength = static_cast<int32_t>(Size(mImage[0].mObject, along) >> 1);  // two arrows
+    if (cIGZLegacyImage *arrows = mArrowsImage.Get()) {
+        const int32_t across = static_cast<int32_t>(Across(arrows, vertical) >> 2); // four arrow states
+        if (minAcross < across) minAcross = across;
+        mArrowLength = static_cast<int32_t>(Along(arrows, vertical) >> 1);         // two arrows
     } else {
         mArrowLength = 0;
     }
-    if (mImage[1].mObject) {
-        const int32_t a = static_cast<int32_t>(Size(mImage[1].mObject, across));
-        if (minAcross < a) minAcross = a;
-        mTrackMiddle = static_cast<int32_t>(Size(mImage[1].mObject, along) >> 1);
-        mTrackEnd = static_cast<int32_t>(Size(mImage[1].mObject, along) >> 2);
+    if (cIGZLegacyImage *track = mTrackImage.Get()) {
+        const int32_t across = static_cast<int32_t>(Across(track, vertical));
+        if (minAcross < across) minAcross = across;
+        mTrackMiddle = static_cast<int32_t>(Along(track, vertical) >> 1);
+        mTrackEnd = static_cast<int32_t>(Along(track, vertical) >> 2);
     } else {
         mTrackMiddle = 0;
         mTrackEnd = 0;
     }
-    if (mImage[2].mObject) {
-        const int32_t a = static_cast<int32_t>(Size(mImage[2].mObject, across) >> 2);
-        if (minAcross < a) minAcross = a;
-        mThumbMiddle = static_cast<int32_t>(Size(mImage[2].mObject, along) >> 1);
-        mThumbEnd = static_cast<int32_t>(Size(mImage[2].mObject, along) >> 2);
+    if (cIGZLegacyImage *thumb = mThumbImage.Get()) {
+        const int32_t across = static_cast<int32_t>(Across(thumb, vertical) >> 2);
+        if (minAcross < across) minAcross = across;
+        mThumbMiddle = static_cast<int32_t>(Along(thumb, vertical) >> 1);
+        mThumbEnd = static_cast<int32_t>(Along(thumb, vertical) >> 2);
     } else {
         mThumbMiddle = 0;
         mThumbEnd = 0;
@@ -548,8 +455,8 @@ void cGZWinScrollbar2::MeasureParts()
 
 void cGZWinScrollbar2::PlaceThumb()
 {
-    if (mDirty & 1) MeasureParts();
-    mDirty &= ~2;
+    if (mDirty & kMeasureDirty) MeasureParts();
+    mDirty &= ~kThumbDirty;
     const int32_t track = (mVertical ? Height() : Width()) - Mul(mArrowLength, 2);
     int32_t range = mMax - mMin;
     if (range < 0) range = 0;
@@ -572,9 +479,9 @@ void cGZWinScrollbar2::PlaceThumb()
     mThumbPos = pos;
 }
 
-uint8_t cGZWinScrollbar2::HitTest(int32_t x, int32_t y)
+cGZWinScrollbar2::Part cGZWinScrollbar2::HitTest(int32_t x, int32_t y)
 {
-    if (mDirty & 2) PlaceThumb();
+    if (mDirty & kThumbDirty) PlaceThumb();
     if (x < 0 || x >= Width() || y < 0 || y >= Height()) return kNone;
     const int32_t at = mVertical ? y : x;
     const int32_t length = mVertical ? Height() : Width();
@@ -584,10 +491,11 @@ uint8_t cGZWinScrollbar2::HitTest(int32_t x, int32_t y)
     return at < length - mArrowLength ? kPageForward : kForwardArrow;
 }
 
-void __cdecl cGZWinScrollbar2::RepeatTick(cGZWinScrollbar2 *self)
+void __cdecl cGZWinScrollbar2::RepeatTick(void *data)
 {
-    VirtualCall<Fn1, kTimerSetInterval>(self->mTimer, kRepeat);
-    VirtualCall<Fn5, kWinPost>(self, U(self), kRepeatMessage, 0, 0, 0);
+    cGZWinScrollbar2 *bar = static_cast<cGZWinScrollbar2 *>(data);
+    bar->mTimer.SetPeriod(kRepeat);
+    bar->PostWindowMessage(bar->Self(), kRepeatMessage, 0, 0, 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -595,118 +503,274 @@ void __cdecl cGZWinScrollbar2::RepeatTick(cGZWinScrollbar2 *self)
 
 // ORIGINAL-BUG: 1 (vertical) is refused, so a bar made horizontal can't be made vertical again; any other value is
 // stored as the orientation byte (0 horizontal, anything else vertical).
-bool cGZWinScrollbar2Face::SetOrientation(uint32_t vertical)
+bool cGZWinScrollbar2::SetVertical(uint32_t vertical)
 {
-    cGZWinScrollbar2 *bar = Obj();
-    if (vertical != 0 && vertical == 1) return true;
-    if (vertical == bar->mVertical) return true;
-    bar->mDirty |= 3;
-    bar->mVertical = static_cast<uint8_t>(vertical);
+    if (vertical == 1) return true;
+    if (vertical == mVertical) return true;
+    mDirty |= kMeasureDirty | kThumbDirty;
+    mVertical = static_cast<uint8_t>(vertical);
     return true;
 }
 
-bool cGZWinScrollbar2Face::GetOrientation(uint32_t *out)
+bool cGZWinScrollbar2::GetVertical(uint32_t *vertical)
 {
-    *out = Obj()->mVertical;
+    *vertical = mVertical;
     return true;
 }
 
-bool cGZWinScrollbar2Face::SetValue(int32_t value, uint32_t notify)
+bool cGZWinScrollbar2::SetValue(int32_t value, bool notify)
 {
-    cGZWinScrollbar2 *bar = Obj();
-    const int32_t last = bar->mMax - bar->mPageSize;
+    const int32_t last = mMax - mPageSize;
     if (value > last) value = last;
-    if (value < bar->mMin) value = bar->mMin;
-    if (value == bar->mValue) return true;
-    bar->mDirty |= 2;
-    VirtualCall<Fn0, kWinInvalidate>(bar);
-    bar->mValue = value;
-    if (static_cast<uint8_t>(notify) && AsGZWin(bar)->TestFlag4000()) {
-        const uint32_t id = VirtualCall<Fn0, kWinGetID>(bar);
-        VirtualCall<Fn5, kWinNotify>(bar, At<uint32_t>(bar, 0x5c), cGZWinScrollbar2::kNotifyValue, U(bar), id,
-                                     static_cast<uint32_t>(value));
-    }
+    if (value < mMin) value = mMin;
+    if (value == mValue) return true;
+    mDirty |= kThumbDirty;
+    Invalidate();
+    mValue = value;
+    if (notify && IsActivated())
+        SendWindowMessage(FocusFallback(), kNotifyValue, std::bit_cast<uint32_t>(this), GetID(), static_cast<uint32_t>(value));
     return true;
 }
 
-bool cGZWinScrollbar2Face::GetValue(int32_t *out)
+bool cGZWinScrollbar2::GetValue(int32_t *value)
 {
-    *out = Obj()->mValue;
+    *value = mValue;
     return true;
 }
 
-// SetMin, SetMax and SetPageSize clamp the value again (SetValue through the face's vtable) and redraw.
-bool cGZWinScrollbar2Face::SetMin(int32_t value, uint32_t notify)
+// SetMinValue, SetMaxValue and SetVisibleRange clamp the value again (SetValue, virtually) and redraw.
+bool cGZWinScrollbar2::SetMinValue(int32_t value, bool notify)
 {
-    cGZWinScrollbar2 *bar = Obj();
-    if (bar->mMin == value) return true;
-    bar->mMin = value;
-    VirtualCall<Fn2, kBarSetValue>(this, static_cast<uint32_t>(bar->mValue), notify);
-    bar->mDirty |= 2;
-    VirtualCall<Fn0, kWinInvalidate>(bar);
+    if (mMin == value) return true;
+    mMin = value;
+    SetValue(mValue, notify);
+    mDirty |= kThumbDirty;
+    Invalidate();
     return true;
 }
 
-bool cGZWinScrollbar2Face::SetMax(int32_t value, uint32_t notify)
+bool cGZWinScrollbar2::SetMaxValue(int32_t value, bool notify)
 {
-    cGZWinScrollbar2 *bar = Obj();
-    if (bar->mMax == value) return true;
-    bar->mMax = value;
-    VirtualCall<Fn2, kBarSetValue>(this, static_cast<uint32_t>(bar->mValue), notify);
-    bar->mDirty |= 2;
-    VirtualCall<Fn0, kWinInvalidate>(bar);
+    if (mMax == value) return true;
+    mMax = value;
+    SetValue(mValue, notify);
+    mDirty |= kThumbDirty;
+    Invalidate();
     return true;
 }
 
-bool cGZWinScrollbar2Face::GetMax(int32_t *out)
+bool cGZWinScrollbar2::GetMaxValue(int32_t *value)
 {
-    *out = Obj()->mMax;
+    *value = mMax;
     return true;
 }
 
-bool cGZWinScrollbar2Face::SetPageSize(int32_t value, uint32_t notify)
+bool cGZWinScrollbar2::SetVisibleRange(int32_t value, bool notify)
 {
-    cGZWinScrollbar2 *bar = Obj();
     if (value < 0) value = 0;
-    if (bar->mPageSize == value) return true;
-    bar->mPageSize = value;
-    VirtualCall<Fn2, kBarSetValue>(this, static_cast<uint32_t>(bar->mValue), notify);
-    bar->mDirty |= 2;
-    VirtualCall<Fn0, kWinInvalidate>(bar);
+    if (mPageSize == value) return true;
+    mPageSize = value;
+    SetValue(mValue, notify);
+    mDirty |= kThumbDirty;
+    Invalidate();
     return true;
 }
 
-bool cGZWinScrollbar2Face::SetPageOverlap(int32_t value)
+bool cGZWinScrollbar2::SetPageOverlap(int32_t value)
 {
-    Obj()->mPageOverlap = value > 0 ? value : 0;
+    mPageOverlap = value > 0 ? value : 0;
     return true;
 }
 
-bool cGZWinScrollbar2Face::SetLineStep(int32_t value)
+bool cGZWinScrollbar2::SetIncrement(int32_t value)
 {
-    Obj()->mLineStep = value > 0 ? value : 0;
+    mLineStep = value > 0 ? value : 0;
     return true;
+}
+
+bool cGZWinScrollbar2::SetImage(cRZAutoRefCount<cIGZLegacyImage> &slot, cIGZLegacyImage *image)
+{
+    mDirty |= kMeasureDirty | kThumbDirty;
+    slot.Assign(image);
+    Invalidate();
+    return true;
+}
+
+bool cGZWinScrollbar2::SetArrowsImage(cIGZLegacyImage *image) { return SetImage(mArrowsImage, image); }
+bool cGZWinScrollbar2::SetContainerImage(cIGZLegacyImage *image) { return SetImage(mTrackImage, image); }
+bool cGZWinScrollbar2::SetThumbImage(cIGZLegacyImage *image) { return SetImage(mThumbImage, image); }
+
+bool cGZWinScrollbar2::GetMinSize(int32_t *size)
+{
+    if (mDirty & kMeasureDirty) MeasureParts();
+    size[0] = mMinWidth;
+    size[1] = mMinHeight;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Hook adapters
+
+cGZWinScrollbar2 *__fastcall cGZWinScrollbar2Adapters::Construct(void *memory, void *)
+{
+    return ::new (memory) cGZWinScrollbar2;
+}
+
+void __fastcall cGZWinScrollbar2Adapters::Destruct(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] self->cGZWinScrollbar2::~cGZWinScrollbar2();
+}
+
+cGZWinScrollbar2 *__fastcall cGZWinScrollbar2Adapters::DeletingDestructor(cGZWinScrollbar2 *self, void *,
+                                                                          uint32_t flags)
+{
+    self->cGZWinScrollbar2::~cGZWinScrollbar2();
+    if (flags & 1u) ::operator delete(self, sizeof(cGZWinScrollbar2));
+    return self;
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::QueryInterface(cGZWinScrollbar2 *self, void *, uint32_t riid, void **ppv)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::QueryInterface(riid, ppv);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::DoMessage(cGZWinScrollbar2 *self, void *, cGZMessage *message)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::DoMessage(message);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::Activate(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::Activate();
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::Teardown(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::Teardown();
+}
+
+void __fastcall cGZWinScrollbar2Adapters::SetArea(cGZWinScrollbar2 *self, void *, int32_t left, int32_t top,
+                                                  int32_t right, int32_t bottom)
+{
+    [[msvc::forceinline_calls]] self->cGZWinScrollbar2::SetArea(left, top, right, bottom);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::Draw(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::Draw();
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::OnMouseDown(cGZWinScrollbar2 *self, void *, int32_t x, int32_t y,
+                                                      uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::OnMouseDown(x, y, keys);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::OnMouseUp(cGZWinScrollbar2 *self, void *, int32_t x, int32_t y,
+                                                    uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::OnMouseUp(x, y, keys);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::OnMouseMove(cGZWinScrollbar2 *self, void *, int32_t x, int32_t y,
+                                                      uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::OnMouseMove(x, y, keys);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::OnMouseExit(cGZWinScrollbar2 *self, void *, uint32_t keys)
+{
+    [[msvc::forceinline_calls]] return self->cGZWinScrollbar2::OnMouseExit(keys);
+}
+
+void __fastcall cGZWinScrollbar2Adapters::MeasureParts(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] self->MeasureParts();
+}
+
+void __fastcall cGZWinScrollbar2Adapters::PlaceThumb(cGZWinScrollbar2 *self, void *)
+{
+    [[msvc::forceinline_calls]] self->PlaceThumb();
+}
+
+cGZWinScrollbar2::Part __fastcall cGZWinScrollbar2Adapters::HitTest(cGZWinScrollbar2 *self, void *, int32_t x,
+                                                                     int32_t y)
+{
+    [[msvc::forceinline_calls]] return self->HitTest(x, y);
 }
 
 namespace {
-bool SetImage(cGZWinScrollbar2 *bar, int index, void *image)
-{
-    bar->mDirty |= 3;
-    bar->mImage[index].Assign(image);
-    VirtualCall<Fn0, kWinInvalidate>(bar);
-    return true;
-}
+cGZWinScrollbar2 *Bar(cIGZWinScrollbar2 *face) { return static_cast<cGZWinScrollbar2 *>(face); }
 } // namespace
 
-bool cGZWinScrollbar2Face::SetArrowImage(void *image) { return SetImage(Obj(), 0, image); }
-bool cGZWinScrollbar2Face::SetTrackImage(void *image) { return SetImage(Obj(), 1, image); }
-bool cGZWinScrollbar2Face::SetThumbImage(void *image) { return SetImage(Obj(), 2, image); }
-
-bool cGZWinScrollbar2Face::GetMinSize(int32_t *out)
+bool __fastcall cGZWinScrollbar2Adapters::SetVertical(cIGZWinScrollbar2 *face, void *, uint32_t vertical)
 {
-    cGZWinScrollbar2 *bar = Obj();
-    if (bar->mDirty & 1) bar->MeasureParts();
-    out[0] = bar->mMinWidth;
-    out[1] = bar->mMinHeight;
-    return true;
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetVertical(vertical);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::GetVertical(cIGZWinScrollbar2 *face, void *, uint32_t *vertical)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::GetVertical(vertical);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetValue(cIGZWinScrollbar2 *face, void *, int32_t value, bool notify)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetValue(value, notify);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::GetValue(cIGZWinScrollbar2 *face, void *, int32_t *value)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::GetValue(value);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetMinValue(cIGZWinScrollbar2 *face, void *, int32_t value, bool notify)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetMinValue(value, notify);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetMaxValue(cIGZWinScrollbar2 *face, void *, int32_t value, bool notify)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetMaxValue(value, notify);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::GetMaxValue(cIGZWinScrollbar2 *face, void *, int32_t *value)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::GetMaxValue(value);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetVisibleRange(cIGZWinScrollbar2 *face, void *, int32_t value,
+                                                          bool notify)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetVisibleRange(value, notify);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetPageOverlap(cIGZWinScrollbar2 *face, void *, int32_t value)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetPageOverlap(value);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetIncrement(cIGZWinScrollbar2 *face, void *, int32_t value)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetIncrement(value);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetArrowsImage(cIGZWinScrollbar2 *face, void *, cIGZLegacyImage *image)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetArrowsImage(image);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetContainerImage(cIGZWinScrollbar2 *face, void *,
+                                                            cIGZLegacyImage *image)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetContainerImage(image);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::SetThumbImage(cIGZWinScrollbar2 *face, void *, cIGZLegacyImage *image)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::SetThumbImage(image);
+}
+
+bool __fastcall cGZWinScrollbar2Adapters::GetMinSize(cIGZWinScrollbar2 *face, void *, int32_t *size)
+{
+    [[msvc::forceinline_calls]] return Bar(face)->cGZWinScrollbar2::GetMinSize(size);
 }

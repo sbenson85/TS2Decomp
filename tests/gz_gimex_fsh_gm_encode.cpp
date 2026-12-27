@@ -15,6 +15,7 @@
 // for which it warned).
 #define NOMINMAX
 #include "difftest.h"
+#include "fast_random.h"
 #include "game/game.h"
 #include "gz/GimexFshGm.h"
 #include "gz/GimexFshGmEncode.h"
@@ -47,7 +48,7 @@ constexpr uint32_t kInitTables = 0x89de18;
 constexpr uint32_t kWriteRunLevel = 0x89dfd7;
 constexpr uint32_t kWriteDc = 0x89e098;
 constexpr uint32_t kWriteAddress = 0x89e102;
-constexpr uint32_t kWriteHeaderCode = 0x89e14a;
+constexpr uint32_t kWriteMacroblockType = 0x89e14a;
 constexpr uint32_t kQuantiseBlock = 0x89e16f;
 constexpr uint32_t kConvert = 0x89e20d;
 constexpr uint32_t kPutBits = 0x89e3d7;
@@ -60,8 +61,8 @@ constexpr uint32_t kQuantMatrix = 0x105e238;
 
 __declspec(noinline) void ClearStack(uint8_t value = 0)
 {
-    volatile uint8_t buffer[0x4000];
-    for (size_t i = 0; i < sizeof(buffer); ++i) buffer[i] = value;
+    volatile uint32_t buffer[0x1000];
+    for (volatile uint32_t &word : buffer) word = value * 0x01010101u;
 }
 
 struct Fill {
@@ -143,8 +144,10 @@ void PrimeState(Fill &fill, GmEncodeState &s)
 
 void PrimeBuffers(Fill &fill, Start &start)
 {
-    for (uint8_t &b : start.buffer) b = static_cast<uint8_t>(fill.Next());
-    for (uint8_t &b : start.extra) b = static_cast<uint8_t>(fill.Next());
+    // Noise, and the generator moved on by the draw a byte the buffers used to take: what a case draws next is unchanged.
+    fastrandom::FillNoise(start.buffer, sizeof start.buffer, fill.state);
+    fastrandom::FillNoise(start.extra, sizeof start.extra, ~fill.state);
+    fill.state = fastrandom::XorshiftSkip(fill.state, sizeof start.buffer + sizeof start.extra);
 }
 
 template <class Call> void RunOriginal(const Start &start, Side &side, Call &&call)
@@ -402,7 +405,7 @@ DIFF_TEST(GimexFshGmEncode_WriteDc, kWriteDc)
                 return uint64_t{0};
             });
             RunOurs(start, b, [&](uint8_t *, uint8_t *) {
-                gimex::fsh::WriteDc(table, difference);
+                gimex::fsh::WriteDc(static_cast<const gimex::fsh::gm::PrefixCode *>(table), difference);
                 return uint64_t{0};
             });
             VERIFY_SIDES(ctx, "WriteDc", iter, a, b, true);
@@ -411,7 +414,7 @@ DIFF_TEST(GimexFshGmEncode_WriteDc, kWriteDc)
     // The tables in the image have no code wider than 8 bits for the sizes a difference can reach (0..8), so the code's high byte never
     // matters there. A table of the caller's own does: 9 entries of a 16-bit code, a length and a spare byte.
     for (int tableIter = 0; tableIter < 400; ++tableIter) {
-        uint8_t table[9 * 4];
+        alignas(gimex::fsh::gm::PrefixCode) uint8_t table[9 * 4];
         for (int32_t size = 0; size < 9; ++size) {
             const int32_t length = fill.Range(1, 16);
             const uint32_t code = fill.Next() & ((1u << length) - 1);
@@ -431,7 +434,7 @@ DIFF_TEST(GimexFshGmEncode_WriteDc, kWriteDc)
                 return uint64_t{0};
             });
             RunOurs(start, b, [&](uint8_t *, uint8_t *) {
-                gimex::fsh::WriteDc(table, difference);
+                gimex::fsh::WriteDc(reinterpret_cast<const gimex::fsh::gm::PrefixCode *>(table), difference);
                 return uint64_t{0};
             });
             VERIFY_SIDES(ctx, "WriteDc own table", iter, a, b, true);
@@ -490,28 +493,30 @@ DIFF_TEST(GimexFshGmEncode_WriteAddress, kWriteAddress)
     }
 }
 
-DIFF_TEST(GimexFshGmEncode_WriteHeaderCode, kWriteHeaderCode)
+DIFF_TEST(GimexFshGmEncode_WriteMacroblockType, kWriteMacroblockType)
 {
     using Fn = void(__cdecl *)(int32_t, int32_t);
-    const Fn original = ctx.Original<Fn>(kWriteHeaderCode);
+    const Fn original = ctx.Original<Fn>(kWriteMacroblockType);
     Fill fill(0x7009);
     int iter = 0;
-    for (int32_t group = 0; group <= 1; ++group) {
-        for (int32_t index = 0; index < 32; ++index, ++iter) {
+    // The picture types that have codes (1 to 3). The original's table is indexed from type 1: type 0 reads the table before it (the
+    // address increments), and WriteMacroblock, the only caller, passes 1.
+    for (int32_t picture = 1; picture <= 3; ++picture) {
+        for (int32_t flags = 0; flags < 32; ++flags, ++iter) {
             Start start;
             PrimeState(fill, start.state);
             PrimeBuffers(fill, start);
             Side a;
             Side b;
             RunOriginal(start, a, [&](uint8_t *, uint8_t *) {
-                original(group, index);
+                original(picture, flags);
                 return uint64_t{0};
             });
             RunOurs(start, b, [&](uint8_t *, uint8_t *) {
-                gimex::fsh::WriteHeaderCode(group, index);
+                gimex::fsh::WriteMacroblockType(picture, flags);
                 return uint64_t{0};
             });
-            VERIFY_SIDES(ctx, "WriteHeaderCode", iter, a, b, true);
+            VERIFY_SIDES(ctx, "WriteMacroblockType", iter, a, b, true);
         }
     }
 }
@@ -973,7 +978,7 @@ DIFF_TEST(GimexFshGmEncode_WriteDcRange, kWriteDc)
     Fill fill(0x7015);
     int iter = 0;
     for (const uint32_t tableRva : {kLumaDcCodes, kChromaDcCodes}) {
-        const uint8_t *table = GameAddress<const uint8_t>(tableRva);
+        const auto *table = GameAddress<const gimex::fsh::gm::PrefixCode>(tableRva);
         for (int32_t difference = -3000; difference <= 3000; difference += 7, ++iter) {
             if (difference >= -255 && difference <= 255) continue;
             Start start;
@@ -986,8 +991,7 @@ DIFF_TEST(GimexFshGmEncode_WriteDcRange, kWriteDc)
                 return uint64_t{0};
             });
             RunOurs(start, b, [&](uint8_t *, uint8_t *) {
-                const uint8_t *entry = table + 8 * 4;
-                gimex::fsh::PutBits(static_cast<uint32_t>(entry[0] | (entry[1] << 8)), static_cast<int8_t>(entry[2]));
+                gimex::fsh::PutBits(table[8].code, table[8].bits);
                 gimex::fsh::PutBits(static_cast<uint32_t>(difference < 0 ? difference - 1 + 256 : difference), 8);
                 return uint64_t{0};
             });

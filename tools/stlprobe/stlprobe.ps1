@@ -30,6 +30,9 @@
 #                    of the game's units only inline as they do under /Ob3 (0xbd76f0, the collider's special members).
 #   probe_lmm.cpp    the light map manager's two unordered_maps over the game's keys and functors (lane 261108q), three
 #                    single units with their own flags.
+#   probe_cleancore.cpp  library callees of the strict clean core (lane 261203p): the event reflector's attribute
+#                    map, a vector of counted pointers through a virtual base, operator+(string &&, const char *);
+#                    five single units, C++14.
 # -Only SOURCE,... rebuilds only those sources' objects and keeps the rest of -Out (to try a probe change quickly);
 # -Only14 keeps only the C++14 copies (probe14*.obj) of the sources selected.
 # -Missing builds only the objects -Out lacks (a flag set added at the end of a list, or an interrupted build).
@@ -197,12 +200,95 @@ foreach ($flags in $Rl2FlagSets) {
 }
 # probe_lmm.cpp: cLightMapManager's two hash maps over the game's keys and functors (lane 261108q). Three units, each what
 # library rows need ('family TI op flags', found by diffing): the floor map's _Find_last and _Forced_rehash (no /EH), the
-# wall map's _Find_last and clear, the wall map's _Forced_rehash. scenegraph.md, LG6 notes (the emplaces match no unit).
+# wall map's _Find_last and clear, the wall map's _Forced_rehash. scenegraph/ntssg-lighting.md, LG6 notes (the emplaces match no unit).
 foreach ($row in @('0 5 99 /O2', '1 0 99 /EHsc /O2', '1 37 99 /EHsc /O2')) {
     $fam, $t, $op, $flags = $row -split ' ', 4
     $tag = $flags -replace '[ /]', ''
     $jobs_ += @{ src = 'probe_lmm.cpp'; obj = "probe_lmm${fam}_${t}_${op}_$tag.obj"; flags = $flags
                  def = "/DFAM=$fam /DTI=$t /DOP=$op"; batch = $true; std = 'c++14' }
+}
+# probe_cleancore.cpp: one unit per 'family flags' row (lane 261203p), each what library rows need, found by diffing:
+# the map's copy constructor (0) and operator[] (3) (/O2 /GS-), the vector's destroy and copy loops (/O2 /GS-) and
+# its reallocation (/O2 /Ob1 /GS-), operator+ (/O2); the pool key set's clear (4) and the
+# material definition's equal_range (5), both /O2 /GS- (lane 261204c); the property set's lower_bound (6; lane 261204g);
+# the connection manager's table (8, /O1; lane 261204ak); the _stricmp-ordered string sets' lower bound (9) and the
+# composition tree iterators' entry vector (11; lane 261204ap); the counted-pointer vector's insert helpers (14, /O2 /GS-
+# and /O1 /GS-), operator+(string, string) (15, /O1 without /EH) and the RZ-text set's lower bound (16; lane 261205e).
+# Families 12 and 13 match no unit (the game inlines differently; notes/feedback/261205e.md).
+# Lane 261205h: the allocator-service vector's resize (17) and list _Tidy (18), and the vector insert helpers (19, 20:
+# /EHa); 21 and 22 match no target (only incidental functions), and neither does 17's reallocation (the probe's header).
+# Lane 261205j: the DBPF static index's 28-byte entry vector (23: resize /O2, its reallocation only /EHa /O2 /GS-) and
+# the counted-pointer list's _Free_non_head (24, /O2 without /EH).
+# Lane 261206k: the texture manager's record map's _Tree::_Erase_tree and erase(key) (25, /EHsc /O2 /GS-; the record
+# holds its texture through a counted pointer, or the EH state order differs) and the 16-byte-key hash's
+# erase(iterator) (26, /EHsc /O2). /O1, /O2, /EHa and no-/EH variants of both were tried; only these match.
+# Lane 261206s: the counted-pointer vector's resize (27), the footprint rects' reallocation (28, ServiceAlloc with a
+# construct member), the 0xa4-byte entry vector (29), the 0xcc-byte entry vector's construct loop (30, /O2 /GS-) and the
+# DBPF index's pointer sort (31); 27-30 keep the over-aligned allocation out of line, as the game's units do.
+# Lane 261214q: the 8-byte vector's reallocation (97) and a 16-byte service-allocator one (98).
+# Lane 261215q: containers whose callers are otherwise clean (99-123, 128) and framework-gz's /O1 ones (124-127, 129);
+# the probe says what each matches. 105 is 117's second instantiation.
+foreach ($row in @('0 /EHsc /O2 /GS-', '3 /EHsc /O2 /GS-', '1 /EHsc /O2 /GS-', '1 /EHsc /O2 /Ob1 /GS-', '2 /EHsc /O2', '4 /EHsc /O2 /GS-', '5 /EHsc /O2 /GS-',
+                  '6 /EHsc /O1', '6 /EHsc /O2', '6 /EHsc /O1 /GS-',
+                  '7 /EHsc /O2', '7 /EHsc /O1', '7 /O2', '7 /EHsc /O2 /GS-', '8 /O1',
+                  '9 /EHsc /O2', '9 /EHsc /O2 /GS-', '9 /O2',
+                  '11 /EHsc /O2 /GS-', '11 /EHsc /O2 /Ob1 /GS-', '11 /EHsc /O2',
+                  '14 /EHsc /O2 /GS-', '14 /EHsc /O1 /GS-', '15 /O1', '16 /EHsc /O2 /GS-',
+                  '17 /EHsc /O2', '17 /EHsc /O2 /GS-', '17 /EHsc /O1', '17 /EHsc /O1 /GS-', '18 /EHsc /O2', '18 /EHsc /O2 /GS-', '18 /EHsc /O1', '18 /EHsc /O1 /GS-',
+                  '19 /EHsc /O2', '19 /EHsc /O2 /GS-', '19 /EHsc /O1', '19 /EHsc /O1 /GS-', '20 /EHsc /O2', '20 /EHsc /O2 /GS-', '20 /EHsc /O1', '20 /EHsc /O1 /GS-',
+                  '19 /EHa /O2', '19 /EHa /O2 /GS-', '19 /EHa /O1', '19 /EHa /O1 /GS-', '20 /EHa /O2', '20 /EHa /O2 /GS-', '20 /EHa /O1', '20 /EHa /O1 /GS-', '21 /EHsc /O2 /Ob1 /GS-',
+                  '17 /EHsc /O1 /Ob2 /GS-', '17 /EHsc /O1 /Ob2', '17 /EHsc /O2 /Os /GS-', '21 /EHsc /O1 /Ob2 /GS-', '21 /EHsc /O1 /Ob2', '21 /EHsc /O2 /Os /GS-',
+                  '21 /EHsc /O2', '21 /EHsc /O2 /GS-', '21 /EHsc /O1', '21 /EHsc /O1 /GS-', '22 /EHsc /O2', '22 /EHsc /O2 /GS-', '22 /EHsc /O1', '22 /O2',
+                  '23 /EHsc /O2', '23 /EHa /O2 /GS-', '24 /O2',
+                  '25 /EHsc /O2 /GS-', '26 /EHsc /O2',
+                  '27 /EHsc /O2 /GS-', '27 /O2 /GS-', '28 /EHsc /O2 /GS-', '29 /EHsc /O2 /GS-', '30 /O2 /GS-', '31 /EHsc /O2 /GS-',
+                  '32 /EHsc /O2 /GS-', '33 /EHsc /O2 /GS-', '33 /EHsc /O2', '33 /EHsc /O1 /GS-',
+                  '34 /EHsc /O2 /GS-', '35 /EHa /O2 /GS-', '36 /EHa /O2 /GS-',
+                  '38 /EHsc /O1 /GS-', '38 /EHsc /O2 /Ob1 /GS-',
+                  '39 /EHsc /O2 /GS-', '40 /EHa /O2 /GS-',
+                  '41 /EHsc /O2 /GS-', '42 /EHsc /O2 /GS-',
+                  '43 /EHsc /O2 /GS-', '44 /EHsc /O2 /GS-',
+                  '46 /EHa /O2 /GS-', '48 /EHsc /O2 /GS-', '49 /O2 /GS-', '50 /O2 /GS-',
+                  '51 /EHsc /O2 /GS-', '52 /EHsc /O2 /Ob1 /GS-', '53 /O2 /GS-', '55 /O2 /GS-',
+                  '56 /O2 /GS-', '57 /O2 /GS-', '59 /O2 /GS-', '60 /O2 /GS-',
+                  '61 /EHsc /O1 /Oi',
+                  '62 /O2', '62 /O2 /D_HAS_EXCEPTIONS=0',
+                  '63 /EHsc /Od',
+                  '67 /EHa /O2 /GS-', '69 /EHa /O2 /GS-',
+                  '70 /EHsc /O2 /GS-', '71 /O2 /GS-', '72 /EHsc /O2 /GS-',
+                  '73 /EHsc /O1 /GS-', '73 /EHa /O1 /GS-',
+                  '75 /EHsc /O2 /GS-', '76 /EHsc /O2 /GS-',
+                  '78 /EHsc /O2 /GS-',
+                  '81 /EHsc /O2 /GS-', '82 /EHsc /O2 /GS-',
+                  '84 /EHsc /O2 /GS-', '84 /O2 /GS-',
+                  '85 /EHsc /O2 /GS-',
+                  '86 /EHsc /O2 /GS-',
+                  '88 /O2 /GS- /D_HAS_EXCEPTIONS=0',
+                  '89 /O2 /GS- /D_HAS_EXCEPTIONS=0',
+                  '90 /EHsc /O2 /GS-',
+                  '91 /EHsc /O2 /GS- /Ob3',
+                  '92 /EHsc /O2 /GS-',
+                  '93 /O2 /D_HAS_EXCEPTIONS=0',
+                  '94 /EHsc /O1 /GS-',
+                  '95 /EHsc /O2 /GS-',
+                  '96 /O2 /GS- /D_HAS_EXCEPTIONS=0',
+                  '97 /EHa /O2 /GS-', '98 /EHsc /O2 /GS-',
+                  '99 /EHsc /O2 /GS-', '100 /EHsc /O2 /GS-', '101 /EHsc /O2 /GS-', '102 /EHsc /O2 /GS-',
+                  '103 /EHsc /O2 /GS-', '104 /EHsc /O2 /GS-', '105 /EHsc /O2 /GS-', '111 /EHsc /O2 /GS-',
+                  '112 /EHsc /O2 /GS-', '113 /EHsc /O2 /GS-', '115 /EHsc /O2 /GS-', '117 /EHsc /O2 /GS-',
+                  '118 /EHsc /O2 /GS-', '121 /EHsc /O2 /GS-', '122 /EHsc /O2 /GS-', '123 /EHsc /O2 /GS-', '128 /EHsc /O2 /GS-',
+                  '124 /EHsc /O1 /GS-', '125 /O1 /GS-', '126 /O1 /GS- /Oy-', '127 /O1 /GS-', '129 /O1 /GS-',
+                  '131 /EHsc /O2 /GS-', '132 /EHsc /O2 /Ob1 /GS- /DV=2', '133 /EHsc /O2 /Ob1 /GS-', '134 /EHsc /O2 /GS-',
+                  '135 /EHsc /O2 /GS-', '136 /EHsc /O2 /GS-', '137 /EHsc /O1 /GS-', '138 /EHsc /O1 /GS-',
+                  '139 /EHsc /O2 /GS-', '140 /EHsc /O2 /Ob1 /GS-', '140 /O2 /D_HAS_EXCEPTIONS=0',
+                  '141 /EHsc /O2 /GS-', '142 /EHsc /O2 /GS-', '143 /EHsc /O2', '144 /EHsc /O2 /GS-', '145 /EHsc /O1 /Oi /GS-',
+                  '146 /EHsc /O2 /Ob1 /GS-', '147 /EHsc /O2 /Ob1 /GS-', '148 /EHsc /O2 /Ob1 /GS-',
+                  '149 /EHsc /O2 /GS- /Ob3', '149 /EHsc /O2 /Ob1 /GS-',
+                  '150 /EHsc /O2 /GS- /Ob3', '151 /EHsc /O2 /GS-')) {
+    $fam, $flags = $row -split ' ', 2
+    $tag = $flags -replace '[ /]', ''
+    $jobs_ += @{ src = 'probe_cleancore.cpp'; obj = "probe_cleancore${fam}_$tag.obj"; flags = $flags
+                 def = "/DFAM=$fam"; batch = $true; std = 'c++14' }
 }
 # Single units that needed their own shape (lane XI): 'probe family TI KN op flag-index', index into $RenderFlagSets for
 # probe_render, else $Rl2FlagSets. KN > 0 forces probe_knobs.h in. Each row below is what a library row needs, found by

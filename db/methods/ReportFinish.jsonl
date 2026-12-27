@@ -1,0 +1,1 @@
+{"iface": "cRZVersion", "class": "cRZVersion", "vtable": 0, "slot": 0, "name": "DeletingDestructor", "ret": "cRZVersion*", "params": [{"type": "u32", "name": "flags"}], "source": "factgen: cRZVersion::DeletingDestructor 0x1c992d (verified), 1 of 1 implementers ours and agreeing", "tentative": true, "lane": "261121k"}

@@ -46,8 +46,10 @@ namespace nGZLog {
 // 0xc9bff9 (__thiscall on the table, ret 8): unordered_map<LogString, ...>::find(key) of the log tables (the level
 // table and the alias table share it: find does not touch the mapped value). The key's text (slot 5) is hashed with
 // HashChars (0x9cbcdb), the bucket searched (0x97b024), and *out set to the node, or to end() (the list head, +4)
-// when the key is absent. Returns out. Callers: cLogFilterGroupLevels::GroupLevel (0xc9d322), LookupAlias (0xc9d452).
-LevelMap::iterator *__fastcall FindLogTableEntry(LevelMap *self, void *edx, LevelMap::iterator *out, const LogString &key);
+// when the key is absent. Returns out. Callers: cGZLogFilterGroupLevels::GroupLevel (0xc9d322), LookupAlias (0xc9d452).
+struct LogTableAdapters {
+    static LevelMap::iterator *__fastcall FindLogTableEntry(LevelMap *self, void *edx, LevelMap::iterator *out, const LogString &key);
+};
 
 } // namespace nGZLog
 

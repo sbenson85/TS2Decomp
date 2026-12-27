@@ -292,9 +292,9 @@ protected:
     void Destroy();
 };
 
-class cVertexShaderDX final : public cShaderProgramT<cIVertexShaderDX, IDirect3DVertexShader9> {
+class cVertexShaderDX : public cShaderProgramT<cIVertexShaderDX, IDirect3DVertexShader9> {
 public:
-    static constexpr uint32_t kPoolRva = 0x10ca2fc; // RZFastFixed0x28
+    static constexpr uint32_t kPoolRva = 0x10ca2fc; // the class's cRZFastFixedAllocator2<0x28>
     static rz::cRZFastFixedAllocator2<0x28> &Pool() { return ts2_rva_10ca2fc; }
     bool QueryInterface(uint32_t riid, void **out) override;
     void ReleaseResource() override;
@@ -305,9 +305,9 @@ public:
 };
 static_assert(sizeof(cVertexShaderDX) == 0x28, "cVertexShaderDX size");
 
-class cPixelShaderDX final : public cShaderProgramT<cIPixelShaderDX, IDirect3DPixelShader9> {
+class cPixelShaderDX : public cShaderProgramT<cIPixelShaderDX, IDirect3DPixelShader9> {
 public:
-    static constexpr uint32_t kPoolRva = 0x10ca308; // RZFastFixed0x28
+    static constexpr uint32_t kPoolRva = 0x10ca308; // the class's cRZFastFixedAllocator2<0x28>
     static rz::cRZFastFixedAllocator2<0x28> &Pool() { return ts2_rva_10ca308; }
     bool QueryInterface(uint32_t riid, void **out) override;
     void ReleaseResource() override;
@@ -332,7 +332,7 @@ struct cShaderSamplerRecord {
 };
 static_assert(sizeof(cShaderSamplerRecord) == 100, "sampler record");
 
-class cShaderProgramInputsDX final : public cIShaderProgramInputs {
+class cShaderProgramInputsDX : public cIShaderProgramInputs {
 public:
     // 0x173950: the constants and samplers of the program `function` (its constant table), sorted by name.
     cShaderProgramInputsDX(const DWORD *function, uint32_t words);
@@ -354,7 +354,7 @@ public:
 };
 static_assert(sizeof(cShaderProgramInputsDX) == 0x20, "cShaderProgramInputsDX size");
 
-class cShaderProgramsManagerDX final : public cIShaderProgramsManager {
+class cShaderProgramsManagerDX : public cIShaderProgramsManager {
 public:
     static constexpr uint32_t kGetterRva = 0x1758c0;
     static cShaderProgramsManagerDX *Instance(); // the getter (hooked)

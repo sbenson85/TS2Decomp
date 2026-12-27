@@ -56,6 +56,7 @@
 #include "sg_transform_pilot.h"
 
 #include "sg/cSceneNode.h"
+#include "word_ptr.h"
 
 #include <algorithm>
 #include <array>
@@ -295,7 +296,7 @@ void OperateResource(difftest::Context &ctx, sgfx::Factory make, int k, std::mt1
         break;
     }
     default: { // the scene answers 31 / 32 with itself, for every node below it too
-        drawfx::Note("scene", {drawfx::Norm(n->GetFromParent31()), drawfx::Norm(n->GetFromParent32())});
+        drawfx::Note("scene", {drawfx::Norm(n->GetSceneConst()), drawfx::Norm(n->GetScene())});
         break;
     }
     }
@@ -346,7 +347,7 @@ DIFF_TEST(SG_SceneNode_EventRecord, kFactory)
         drawfx::Note("event count", n->GetEventCount());
         for (int k = 0; k < 4; ++k) {
             const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 2 ? cGraphConnChanged::kEventId : 0x5678u);
-            drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+            drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         }
         PilotP::ReleaseAll();
     });
@@ -622,7 +623,7 @@ void ContentStep(difftest::Context &ctx, int k, std::mt19937 &rng)
     case 5:
         if (rng() % 3 == 0) o->Clear();
         break;
-    case 6: drawfx::Note("query shape", o->QueryShape(strategy, shape, rng() % 4)); break;
+    case 6: drawfx::Note("query shape", o->QueryShape(strategy, shape, AsPtr(rng() % 4))); break;
     case 7: drawfx::Note("query linear", o->QueryLinear(strategy, linear)); break;
     case 8: {
         float t = float(rng() % 64) / 4.0f;
@@ -635,7 +636,7 @@ void ContentStep(difftest::Context &ctx, int k, std::mt19937 &rng)
     case 11: // the scene's own queries: the queues flushed first, the in-query flag around the query
         if (!good) break;
         switch (rng() % 4) {
-        case 0: drawfx::Note("scene shape", o->SceneQueryShape(strategy, shape, rng() % 4)); break;
+        case 0: drawfx::Note("scene shape", o->SceneQueryShape(strategy, shape, AsPtr(rng() % 4))); break;
         case 1: drawfx::Note("scene linear", o->SceneQueryLinear(strategy, linear)); break;
         case 2: {
             float t = float(rng() % 64) / 4.0f;
@@ -660,14 +661,14 @@ void ContentStep(difftest::Context &ctx, int k, std::mt19937 &rng)
         const cTransform34 frame = sgtx::RandomFrame(rng);
         sgtx::NoteFloats("box in", o->GetBoundBoxIn(&frame).mMin, 6);
         drawfx::Note("70", uint8_t(o->IsEverywhere()));
-        drawfx::Note("73", uint8_t(o->IntersectsBound(P(shape), rng() % 4)));
+        drawfx::Note("73", uint8_t(o->IntersectsBound(AsPtr(shape), AsPtr(rng() % 4))));
         drawfx::Note("74", uint8_t(o->IntersectsLinear(linear)));
         float t = float(rng() % 64) / 4.0f;
         const bool hit = o->FirstHitLinear(&t, linear);
         drawfx::Note("75", {uint8_t(hit), std::bit_cast<uint32_t>(t)});
         o->SetHolder(rng() % 2 ? &s : nullptr, rng());
         drawfx::Note("scene", {drawfx::Norm(P(o->GetResource())), drawfx::Norm(P(o->GetResourceConst())),
-                               drawfx::Norm(o->GetFromParent31()), drawfx::Norm(o->GetFromParent32()),
+                               drawfx::Norm(o->GetSceneConst()), drawfx::Norm(o->GetScene()),
                                drawfx::Norm(P(o->GetHolder())), o->GetHolderData()});
         break;
     }

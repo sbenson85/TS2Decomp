@@ -17,7 +17,7 @@
 // result's low byte, the vector, the fakes' counts.
 // LotImposterServices_Command (0x366f10): a command whose state is a real cImposterDefinitions; the arguments fake's slot 10
 // logs the count word it finds, writes a scripted count (0, 1, 2, 3, 5, 6, 7, -1, 0x102, 0x106) and answers a vector of
-// texts, or throws a cError (cp::ThrowFormatted) or another exception (caught by the test on both sides). The definitions
+// texts, or throws a cError or another exception (caught by the test on both sides). The definitions
 // commands run for real: the original's 0x3f7890 / 0x3f76e0 on its side, ours (lane 261111u) on ours, so this also checks
 // them in their caller; compared: what escaped, the definitions (every key, name and entry text), the heap blocks.
 // LotImposterServices_Apply (0x365410, 0x362950): ApplyDefinition with its four callees stood in on both sides (the
@@ -242,7 +242,7 @@ uint32_t Arguments(Obj *, uint32_t *args)
 {
     auto *count = reinterpret_cast<int32_t *>(uintptr_t(args[0]));
     Ev(uint32_t(*count));
-    if (gK.kind == 1) cp::ThrowFormatted("bad arguments (%d)", gK.count);
+    if (gK.kind == 1) throw cp::cError("bad arguments (%d)", gK.count);
     if (gK.kind == 2) throw OtherFailure{7};
     *count = gK.count;
     for (int i = 0; i < 6; ++i) gArgv[i] = kWords[gK.words[i]];
@@ -348,7 +348,7 @@ DIFF_TEST(LotImposterServices_Create, 0x364940)
     PointBox(gBoxNew, gTableNew, fVNew);
     PointBox(gBoxBounds, gTableBounds, fBounds);
     using Fn = void(__thiscall *)(void *);
-    const Fn orig = ctx.Original<Fn>(0x364940), ours = reinterpret_cast<Fn>(MemberAddress(&Mgr::CreateGenerationServices));
+    const Fn orig = ctx.Original<Fn>(0x364940), ours = reinterpret_cast<Fn>(MemberAddress<&Mgr::CreateGenerationServices>());
     int swapped = 0, vnull = 0, bnull = 0, oldNull = 0;
 
     for (uint32_t seed = 0; seed < 1500; ++seed) {
@@ -468,7 +468,7 @@ DIFF_TEST(LotImposterServices_Command, 0x366f10)
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     using Fn = void(__thiscall *)(void *, void *);
     const Fn orig = ctx.Original<Fn>(0x366f10),
-             ours = reinterpret_cast<Fn>(MemberAddress(&nTSSG::cObjectImposterCommand::Execute));
+             ours = reinterpret_cast<Fn>(&nTSSG::cObjectImposterCommandAdapters::Execute);
     static const int32_t kCounts[] = {0, 1, 2, 3, 5, 6, 7, -1, 0x102, 0x106, 2, 6};
     int ran[3] = {}, filled = 0;
 
@@ -538,7 +538,7 @@ DIFF_TEST(LotImposterServices_Apply, 0x365410)
     shape::StandIn take(0x3f7c80, &nTSSG::cDesignModeNode::Take, &Stand7c80);
     using ApplyFn = uint32_t(__thiscall *)(void *, void *, void *);
     const ApplyFn orig = ctx.Original<ApplyFn>(0x365410),
-                  ours = reinterpret_cast<ApplyFn>(MemberAddress(&Mgr::ApplyDefinition));
+                  ours = reinterpret_cast<ApplyFn>(MemberAddress<&Mgr::ApplyDefinition>());
     using CtorFn = void *(__thiscall *)(void *);
     const CtorFn ctorO = ctx.Original<CtorFn>(0x362950), ctorU = reinterpret_cast<CtorFn>(&nTSSG::ConstructDesignModes);
     using DtorFn = void(__thiscall *)(void *);

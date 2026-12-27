@@ -5,22 +5,26 @@
 // lives in is zero-initialised: the key's count word +0x40, which every new entry copies, is never written), ours by our
 // constructor; the same seeded sequence of slot calls through each object's own vtable, every answer noted and compared:
 // Init / Shutdown, Intern (case kept or not, null, empty, texts that collide once lowercased, texts past the 15-character
-// inline buffer), AddRefHandle / ReleaseHandle (live, released, -1, out of range; counts going below zero), GetText (the
+// inline buffer, two pairs of texts with equal hashes and lengths: one differing in bytes, one only in case), AddRefHandle / ReleaseHandle (live, released, -1, out of range; counts going below zero), GetText (the
 // text; for no entry, whether the answer is the image's empty string 0xd9b9d0), GetLength, GetHash, GetCrc, GetHandles
 // (the cursor walked to the end, a clone, QueryInterface and IsEqual on the iterators, every iterator released), and
 // QueryInterface on the pool. Enough texts are interned in long runs that the game's hash table rehashes (0xadfc00) many
-// times. Each side is destroyed through its slot 13 at the end (0xadf600, the destructor 0xadf460).
+// times. Each side is destroyed through its slot 13 at the end (0xadf600, the destructor 0xadf460). ReleaseHandle,
+// Shutdown and the destruction are each counted on the heap (difftest::AllocationCounter: blocks and bytes allocated
+// minus freed), so a key whose text (0xadf3f0) or node is not freed, or freed twice, shows.
 //
 // RVAs this file verifies: 0x98bff0 (JenkinsHash); the pool 0xadf8b0 (the getter: SG_StringPool_Instance), 0xadf120,
 // 0xadf460, 0xadf600, 0xadf940, 0xadf8a0, 0xadfab0, 0xadf740, 0xadf710, 0xadf970, 0xadfae0, 0xadfbd0, 0xadfba0, 0xadfb20,
-// 0xadf620; the game's hash-table code the pool alone calls (our std::unordered_map stands for it): 0xaded50 (find),
-// 0xadede0 (emplace), 0xadfc00 (rehash); the handle iterator 0xadf0e0, 0xadf0b0, 0xadf6e0, 0xadf5c0, 0xadf450 and its
+// 0xadf620; the game's hash-table code the pool alone calls (our std::unordered_set stands for it): 0xaded50 (find),
+// 0xadede0 (emplace), 0xadfc00 (rehash); the key's destructor 0xadf3f0 (ReleaseHandle's erase, and the destructor's and
+// Shutdown's clear 0xadfda0, a library match, call it); the handle iterator 0xadf0e0, 0xadf0b0, 0xadf6e0, 0xadf5c0, 0xadf450 and its
 // pool's 0xadf510 / 0xadf540 (operator new / delete on 0x10f8c60).
 //
 // The iterators of both sides come from the game's fixed-size pool at 0x10f8c60 (ours through RZFastFixed0x10, the
 // game's through 0xadf510): the test gives it pages of its own through a fake vtable (NewPage / FreePage) and restores its
 // three words after.
 #include "difftest.h"
+#include "free_recorder.h"
 #include "game/game.h"
 #include "rz/RZFixedAllocator.h"
 #include "rz/StringKeyParser.h"
@@ -30,6 +34,7 @@
 
 #include <cstring>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -111,7 +116,8 @@ struct IteratorPool {
     }
 };
 
-// One side's pool: the game's (its constructor on a zeroed block) or ours.
+// One side's pool: the game's (its constructor on a zeroed block) or ours (our constructor in the same block, so that
+// destroying either side frees the same blocks: the pool's own storage is the test's on both).
 struct Side {
     bool game;
     alignas(8) uint8_t block[kGameSize + 16];
@@ -127,7 +133,8 @@ struct Side {
             if (self != block) ctx.Fail("game constructor returned %p, not its block %p", self, block);
             pool = reinterpret_cast<cIStringPool *>(block);
         } else {
-            ours = new cStringPool();
+            static_assert(sizeof(cStringPool) <= sizeof(block), "our pool fits the side's block");
+            ours = ::new (static_cast<void *>(block)) cStringPool();
             pool = ours;
         }
     }
@@ -139,7 +146,7 @@ struct Side {
             Fn dtor = reinterpret_cast<Fn>((*reinterpret_cast<void ***>(block))[13]);
             dtor(block, 0);
         } else {
-            delete ours;
+            ours->~cStringPool();
         }
     }
     Side(const Side &) = delete;
@@ -245,13 +252,30 @@ void WalkHandles(difftest::Context &ctx, cIStringPool *pool, Run &run, Gen &g)
 Run RunSide(difftest::Context &ctx, bool game, uint32_t seed)
 {
     Run run;
-    Side side(ctx, game);
-    cIStringPool *pool = side.pool;
+    auto side = std::make_unique<Side>(ctx, game);
+    cIStringPool *pool = side->pool;
     const char *empty = ctx.image.At<const char>(kEmptyText);
     Gen g(seed);
     std::vector<std::string> vocab = Vocabulary(g);
     std::vector<uint32_t> seen;
     if (g.Below(8) != 0) pool->Init();
+    // Texts whose Jenkins hashes and lengths are equal (found offline): the set's equality must still tell them apart by
+    // their bytes (the first pair) and, with case kept, by case (the second). Interned first, case kept then folded, so
+    // both members are live in the same pool; the random run that follows releases and reuses them like any other.
+    static const char *const kCollisions[][2] = {
+        {"pjcyybqtwh", "fejgvvsjjl"},
+        {"MaterialSHAderPROpERtytEXTUrenamesaMplE", "MateRIAlSHaDerPRopertYTeXTuRENAMeSample"}};
+    for (const auto &pair : kCollisions) {
+        for (const bool keepCase : {true, false}) {
+            const uint32_t first = pool->Intern(pair[0], keepCase);
+            const uint32_t second = pool->Intern(pair[1], keepCase);
+            if (first != kNoHandle && second != kNoHandle && keepCase && pool->GetHash(first) != pool->GetHash(second))
+                ctx.Fail("'%s' and '%s' no longer share a hash", pair[0], pair[1]);
+            if (first != kNoHandle) seen.push_back(first);
+            if (second != kNoHandle) seen.push_back(second);
+            run.Add("collide", {first, second, keepCase});
+        }
+    }
     const int ops = 150 + static_cast<int>(g.Below(450));
     for (int i = 0; i < ops; ++i) {
         const uint32_t op = g.Below(100);
@@ -259,8 +283,10 @@ Run RunSide(difftest::Context &ctx, bool game, uint32_t seed)
             pool->Init();
             run.Add("init", {});
         } else if (op < 4) {
+            difftest::AllocationCounter heap;
             pool->Shutdown();
-            run.Add("shutdown", {});
+            heap.Stop();
+            run.Add("shutdown", {static_cast<uint32_t>(heap.Blocks()), static_cast<uint32_t>(heap.Bytes())});
             if (g.Coin()) pool->Init();
         } else if (op < 40) {
             const char *text = nullptr;
@@ -282,8 +308,10 @@ Run RunSide(difftest::Context &ctx, bool game, uint32_t seed)
             run.Add("addref", {h});
         } else if (op < 72) {
             const uint32_t h = PickHandle(g, seen);
+            difftest::AllocationCounter heap;
             pool->ReleaseHandle(h);
-            run.Add("release", {h});
+            heap.Stop();
+            run.Add("release", {h, static_cast<uint32_t>(heap.Blocks()), static_cast<uint32_t>(heap.Bytes())});
         } else if (op < 80) {
             const uint32_t h = PickHandle(g, seen);
             const char *text = pool->GetText(h);
@@ -307,11 +335,51 @@ Run RunSide(difftest::Context &ctx, bool game, uint32_t seed)
             run.Add("qi", {iid, nullOut, ok, out == pool, pool->AddRef(), pool->Release()});
         }
     }
+    // A bulk phase: 150 new texts taken and dropped again, so the free list grows past the 100 indices both constructors
+    // reserve (its growth counted on the heap), then taken again from the free list, last released first.
+    if (g.Below(3) == 0) {
+        pool->Init();
+        std::vector<uint32_t> bulk;
+        char text[32];
+        for (int k = 0; k < 150; ++k) {
+            std::snprintf(text, sizeof(text), "bulk_%u_%d", seed, k);
+            const uint32_t h = pool->Intern(text, true);
+            pool->AddRefHandle(h);
+            bulk.push_back(h);
+        }
+        for (const uint32_t h : bulk) {
+            difftest::AllocationCounter heap;
+            pool->ReleaseHandle(h);
+            heap.Stop();
+            run.Add("release", {h, static_cast<uint32_t>(heap.Blocks()), static_cast<uint32_t>(heap.Bytes())});
+        }
+        for (int k = 0; k < 20; ++k) {
+            std::snprintf(text, sizeof(text), "again_%d", k);
+            run.Add("reuse", {pool->Intern(text, false)});
+        }
+    }
     // Every live handle's text, length, hash and crc at the end.
     for (uint32_t h = 0; h < 64; ++h) {
         const char *text = pool->GetText(h);
         run.Add("final", {h, text == empty, pool->GetLength(h), pool->GetHash(h), pool->GetCrc(h)}, text ? text : "");
     }
+    // The destructor frees every node, key text past the inline buffer, bucket and table block, and nothing more. The
+    // game's object also frees its scratch key's text (+0x40: Intern fills it and empties it again, keeping the longest
+    // text's buffer, std::string capacity at +0x68); ours has no scratch key, so that one block is left out of the game's
+    // count (a documented narrowing: memory held between calls, never an answer).
+    long long scratchBlocks = 0, scratchBytes = 0;
+    if (game) {
+        const uint32_t capacity = *reinterpret_cast<const uint32_t *>(side->block + 0x68);
+        if (capacity > 15) {
+            if (capacity + 1 >= 0x1000) ctx.Fail("the game's scratch key holds a %u-byte buffer", capacity + 1);
+            scratchBlocks = 1;
+            scratchBytes = capacity + 1;
+        }
+    }
+    difftest::AllocationCounter heap;
+    side.reset();
+    heap.Stop();
+    run.Add("destroy", {static_cast<uint32_t>(heap.Blocks() + scratchBlocks), static_cast<uint32_t>(heap.Bytes() + scratchBytes)});
     return run;
 }
 
@@ -355,6 +423,7 @@ DIFF_TEST(SG_StringPool_Slots, 0xadf740)
 {
     BuildCrcTables();
     IteratorPool iterators;
+    uint32_t drops = 0; // releases that dropped an entry (freed its node) on the game's side
     for (uint32_t seed = 1; seed <= 120; ++seed) {
         IteratorPool::Reset();
         ctx.Mark("game side");
@@ -363,6 +432,8 @@ DIFF_TEST(SG_StringPool_Slots, 0xadf740)
         ctx.Mark("our side");
         Run b = RunSide(ctx, false, seed);
         ++ctx.cases;
+        for (const Note &n : a.notes)
+            if (n.what == "release" && static_cast<int32_t>(n.words[1]) < 0) ++drops;
         if (a.notes.size() != b.notes.size()) {
             ctx.Fail("seed %u: %zu answers from the original, %zu from ours", seed, a.notes.size(), b.notes.size());
             continue;
@@ -374,6 +445,7 @@ DIFF_TEST(SG_StringPool_Slots, 0xadf740)
             }
         }
     }
+    if (drops < 1000) ctx.Fail("only %u releases dropped an entry", drops);
     if (IteratorPool::failures) ctx.Fail("the iterator pool ran out of pages %d times", IteratorPool::failures);
 }
 

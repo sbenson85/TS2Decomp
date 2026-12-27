@@ -20,7 +20,7 @@ using namespace legacyhandlers;
 
 uint32_t WindowNativeColor(ifaces::cIGZWin *window, uint8_t red, uint8_t green, uint8_t blue)
 {
-    return VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(window, 121)(window, red, green, blue);
+    return window->ConvertRGBToNative(red, green, blue);
 }
 
 namespace {

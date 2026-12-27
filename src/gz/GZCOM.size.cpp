@@ -1,11 +1,11 @@
 #include "gz/GZCOM.h"
 
 #include "app/ReportText.h"
-#include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZCOMDirector.h"
+#include "gz/cIGZFrameWork.h"
 #include "rz/RZTextConvert.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
@@ -18,30 +18,32 @@
 #include <new>
 #include <time.h>
 #include <vector>
+#include "ifaces/cIGZCriticalSection.h"
+#include "rz/RZCOMDllDirectorShape.h"
 
 namespace {
 
-// Imports the game binds in its import address table, called through the table's slot (game/import.h), so a test can
-// substitute the calls that load libraries or sleep.
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114;
-constexpr uint32_t kIatGetVersion = 0xd9a11c;
-constexpr uint32_t kIatGetLastError = 0xd9a118;
-constexpr uint32_t kIatFreeLibrary = 0xd9a120;
-constexpr uint32_t kIatGetProcAddress = 0xd9a124;
-constexpr uint32_t kIatLoadLibraryA = 0xd9a128;
-constexpr uint32_t kIatLoadLibraryW = 0xd9a12c;
-constexpr uint32_t kIatLocalFree = 0xd9a130;
-constexpr uint32_t kIatFormatMessageA = 0xd9a134;
-constexpr uint32_t kIatGetModuleFileNameA = 0xd9a16c;
+// Imports the game binds in its import address table, called through owned slots (game/import_slots.h), so a test can
+// substitute the calls that load libraries or sleep and image-free builds link their own import table.
+constexpr IatSlot kIatGetModuleHandleA = &ts2_rva_d9a114;
+constexpr IatSlot kIatGetLastError = &ts2_rva_d9a118;
+constexpr IatSlot kIatGetVersion = &ts2_rva_d9a11c;
+constexpr IatSlot kIatFreeLibrary = &ts2_rva_d9a120;
+constexpr IatSlot kIatGetProcAddress = &ts2_rva_d9a124;
+constexpr IatSlot kIatLoadLibraryA = &ts2_rva_d9a128;
+constexpr IatSlot kIatLoadLibraryW = &ts2_rva_d9a12c;
+constexpr IatSlot kIatLocalFree = &ts2_rva_d9a130;
+constexpr IatSlot kIatFormatMessageA = &ts2_rva_d9a134;
+constexpr IatSlot kIatGetModuleFileNameA = &ts2_rva_d9a16c;
 
-constexpr uint32_t kLoadFailedFormat = 0xd9b8d8;     // "Failed to load the requested dll ..."
-constexpr uint32_t kNoDirectorFormat = 0xd9b920;     // "... Failed to aquire GZCOM director ..."
-constexpr uint32_t kDirectorFailedFormat = 0xd9b970; // "... GZCOM Director failed initialization ..."
-constexpr uint32_t kExportName = 0xd9b7d0;           // "GZDllGetGZCOMDirector"
-constexpr uint32_t kKernel32Name = 0xda26dc;         // "Kernel32.dll"
-constexpr uint32_t kGetModuleFileNameWName = 0xda2744;
-constexpr uint32_t kModuleFileNameWResolved = 0x10caeb5; // byte: the lookup was done
-constexpr uint32_t kModuleFileNameWPointer = 0x10caeb8;  // the resolved GetModuleFileNameW
+// The loader's failure reports (formatted and dropped) and the names it looks up.
+constexpr char kLoadFailedFormat[] = "Failed to load the requested dll \"%s\"\nWindows error message - \"%s\"";
+constexpr char kNoDirectorFormat[] = "cGZCOMLibrary::Load: Failed to aquire GZCOM director from library: \"%s\"\n";
+constexpr char kDirectorFailedFormat[] =
+    "cGZCOMLibrary::Load: GZCOM Director failed initialization in library: \"%s\"\n";
+constexpr char kExportName[] = "GZDllGetGZCOMDirector";
+constexpr char kKernel32Name[] = "Kernel32.dll";
+constexpr char kGetModuleFileNameWName[] = "GetModuleFileNameW";
 
 // 0x1b9f95 (__cdecl): SleepEx((microseconds + 999) / 1000, TRUE), through the import slot.
 void SleepMicroseconds(uint32_t microseconds) { cRZThread::SleepMicroseconds(microseconds); }
@@ -61,51 +63,57 @@ uint32_t GuidSeconds()
 // the cRZThreadSafeObject pointer.
 void Lock(cRZCriticalSection &section)
 {
-    VirtualCall<int32_t(__thiscall *)(cRZCriticalSection *), 1>(&section);
+    As<ifaces::cIGZCriticalSection>(&section)->Lock();
 }
 void Unlock(cRZCriticalSection &section)
 {
-    VirtualCall<int32_t(__thiscall *)(cRZCriticalSection *), 2>(&section);
-}
-
-// The SEH wrappers around the library APIs (0x145602, 0x145637, 0x14567e, 0x1456c0): the call runs
-// under a handler that swallows any exception (the filter returns 1). They keep no C++ objects.
-void GuardedFreeLibrary(void *module)
-{
-    __try {
-        ImportFunction<BOOL(WINAPI *)(void *), kIatFreeLibrary>()(module);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void GuardedGetProcAddress(void **out, void *const *module, const char *name)
-{
-    __try {
-        *out = ImportFunction<void *(WINAPI *)(void *, const char *), kIatGetProcAddress>()(*module, name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void GuardedLoadLibraryA(void **out, const char *name)
-{
-    __try {
-        *out = ImportFunction<void *(WINAPI *)(const char *), kIatLoadLibraryA>()(name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void GuardedLoadLibraryW(void **out, const wchar_t *name)
-{
-    __try {
-        *out = ImportFunction<void *(WINAPI *)(const wchar_t *), kIatLoadLibraryW>()(name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    As<ifaces::cIGZCriticalSection>(&section)->Unlock();
 }
 
 } // namespace
 
 int64_t (__cdecl *gGZCOMGuidTimeOverride)(int64_t *) = nullptr;
 uint32_t (__cdecl *gGZCOMGuidSecondsOverride)() = nullptr;
+
+// ---- the guarded library calls ----
+
+void __cdecl GuardedFreeLibrary(void *module)
+{
+    __try {
+        ImportSlot<BOOL(WINAPI *)(void *), kIatFreeLibrary>()(module);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool __cdecl GuardedGetProcAddress(void **out, void *const *module, const char *name)
+{
+    __try {
+        *out = ImportSlot<void *(WINAPI *)(void *, const char *), kIatGetProcAddress>()(*module, name);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool __cdecl GuardedLoadLibraryA(void **out, const char *name)
+{
+    __try {
+        *out = ImportSlot<void *(WINAPI *)(const char *), kIatLoadLibraryA>()(name);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool __cdecl GuardedLoadLibraryW(void **out, const wchar_t *name)
+{
+    __try {
+        *out = ImportSlot<void *(WINAPI *)(const wchar_t *), kIatLoadLibraryW>()(name);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 // ---- text helpers ----
 
@@ -120,7 +128,10 @@ uint32_t ConvertBytesToString(const void *src, uint32_t srcLength, int32_t srcEn
             char stackBuffer[0x200];
             char *heapBuffer = capacity < 0x200 ? nullptr : static_cast<char *>(std::malloc(capacity));
             char *buffer = heapBuffer ? heapBuffer : stackBuffer;
+            // ORIGINAL-BUG: when the allocation fails the original converts into the stack buffer with the full
+            // capacity as its size, overrunning it; ours tells the converter the stack buffer's real size.
             uint32_t length = capacity;
+            if (!heapBuffer && capacity >= sizeof(stackBuffer)) length = sizeof(stackBuffer);
             buffer[0] = 0;
             uint32_t consumed = RZText::Convert(src, srcLength, srcEncoding, buffer, &length, native);
             dst->FromChar(buffer, length);
@@ -134,29 +145,31 @@ uint32_t ConvertBytesToString(const void *src, uint32_t srcLength, int32_t srcEn
 
 uint32_t GetModulePath(cIGZString *str)
 {
-    void *function;
-    uint8_t *resolved = GameAddress<uint8_t>(kModuleFileNameWResolved);
-    void **cached = GameAddress<void *>(kModuleFileNameWPointer);
-    if (!*resolved) {
-        HMODULE kernel = ImportFunction<HMODULE(WINAPI *)(const char *), kIatGetModuleHandleA>()(GameAddress<const char>(kKernel32Name));
+    // GetModuleFileNameW, looked up in Kernel32 once (the DLL may lack it) and cached
+    bool &lookedUp = ts2_rva_10caeb5;
+    GetModuleFileNameWFunction &cached = ts2_rva_10caeb8;
+    GetModuleFileNameWFunction function;
+    if (!lookedUp) {
+        HMODULE kernel = ImportSlot<HMODULE(WINAPI *)(const char *), kIatGetModuleHandleA>()(kKernel32Name);
         if (kernel) {
-            function = ImportFunction<void *(WINAPI *)(void *, const char *), kIatGetProcAddress>()(kernel, GameAddress<const char>(kGetModuleFileNameWName));
-            *cached = function;
+            function = reinterpret_cast<GetModuleFileNameWFunction>(
+                ImportSlot<void *(WINAPI *)(void *, const char *), kIatGetProcAddress>()(kernel, kGetModuleFileNameWName));
+            cached = function;
         } else {
-            function = *cached;
+            function = cached;
         }
-        *resolved = 1;
+        lookedUp = true;
     } else {
-        function = *cached;
+        function = cached;
     }
     if (function) {
         wchar_t wide[0x104];
-        uint32_t length = reinterpret_cast<DWORD(WINAPI *)(void *, wchar_t *, DWORD)>(function)(nullptr, wide, 0x104);
+        uint32_t length = function(nullptr, wide, 0x104);
         if (length) ConvertBytesToString(wide, length, RZText::kUtf16, str);
     }
     if (str->Strlen() == 0) {
         char narrow[0x104];
-        uint32_t length = ImportFunction<DWORD(WINAPI *)(void *, char *, DWORD), kIatGetModuleFileNameA>()(nullptr, narrow, 0x104);
+        uint32_t length = ImportSlot<DWORD(WINAPI *)(void *, char *, DWORD), kIatGetModuleFileNameA>()(nullptr, narrow, 0x104);
         if (length) ConvertBytesToString(narrow, length, RZText::kSystemCodePage, str);
     }
     return str->Strlen();
@@ -164,23 +177,18 @@ uint32_t GetModulePath(cIGZString *str)
 
 // ---- cGZCOMLibrary ----
 
-cGZCOMLibrary::cGZCOMLibrary(const cIGZString &path) : mInitialized(false), mRefCount(0), mDirector(nullptr)
+cGZCOMLibrary::cGZCOMLibrary(const cIGZString &path)
+    : mInitialized(false), mRefCount(0), mDirector(nullptr), mPath(path), mModule(nullptr)
 {
-    mPath.Construct(path);
-    mModule = nullptr;
 }
 
 cGZCOMLibrary::cGZCOMLibrary(const cGZCOMLibrary &other)
-    : mInitialized(other.mInitialized), mRefCount(other.mRefCount), mDirector(other.mDirector)
+    : mInitialized(other.mInitialized), mRefCount(other.mRefCount), mDirector(other.mDirector), mPath(other.mPath),
+      mModule(other.mModule)
 {
-    mPath.Construct(other.mPath, 0, 0xffffffff);
-    mModule = other.mModule;
 }
 
-cGZCOMLibrary::~cGZCOMLibrary()
-{
-    mPath.Destruct();
-}
+cGZCOMLibrary::~cGZCOMLibrary() = default; // the path goes as a member
 
 bool cGZCOMLibrary::QueryInterface(uint32_t riid, void **ppv)
 {
@@ -224,10 +232,8 @@ bool cGZCOMLibrary::operator<(const cGZCOMLibrary &other) const
 {
     // other is asked for its path through its vtable (slot 3) into a temporary string.
     cRZString path;
-    path.Construct();
     const_cast<cGZCOMLibrary &>(other).GetPath(path.AsInterface());
     bool less = mPath.mString < path.mString;
-    path.Destruct();
     return less;
 }
 
@@ -249,60 +255,53 @@ bool cGZCOMLibrary::Initialize()
     if (mInitialized) return true;
 
     cRZString converted;
-    converted.Construct();
     RZText::ConvertStringToString(*mPath.AsInterface(), *converted.AsInterface(), -1);
 
-    if (static_cast<int32_t>(ImportFunction<DWORD(WINAPI *)(), kIatGetVersion>()()) < 0) {
+    if (static_cast<int32_t>(ImportSlot<DWORD(WINAPI *)(), kIatGetVersion>()()) < 0) {
         // Windows 9x: the ANSI loader.
         GuardedLoadLibraryA(&mModule, converted.mString.c_str());
     } else {
         // The UTF-16 loader (the path converted into len + 1 zeroed units).
         uint32_t length = static_cast<uint32_t>(mPath.mString.size());
         uint32_t units = length;
-        std::vector<short> wide(length + 1);
+        std::vector<wchar_t> wide(length + 1);
         RZText::ConvertString(*mPath.AsInterface(), wide.data(), &units, RZText::kUtf16);
         wide[units] = 0;
-        GuardedLoadLibraryW(&mModule, reinterpret_cast<const wchar_t *>(wide.data()));
+        GuardedLoadLibraryW(&mModule, wide.data());
     }
 
     cRZString message;
     bool result;
     if (mModule == nullptr) {
         // The failure text is formatted and then dropped (the original keeps it in a local only).
-        message.Construct();
         void *buffer = nullptr;
-        DWORD error = ImportFunction<DWORD(WINAPI *)(), kIatGetLastError>()();
-        ImportFunction<DWORD(WINAPI *)(DWORD, const void *, DWORD, DWORD, void *, DWORD, void *), kIatFormatMessageA>()(
+        DWORD error = ImportSlot<DWORD(WINAPI *)(), kIatGetLastError>()();
+        ImportSlot<DWORD(WINAPI *)(DWORD, const void *, DWORD, DWORD, void *, DWORD, void *), kIatFormatMessageA>()(
             0x1300, nullptr, error, 0x400, &buffer, 0, nullptr);
         if (buffer) {
-            message.Sprintf(GameAddress<const char>(kLoadFailedFormat), converted.mString.c_str(), static_cast<const char *>(buffer));
-            ImportFunction<void *(WINAPI *)(void *), kIatLocalFree>()(buffer);
+            message.Sprintf(kLoadFailedFormat, converted.mString.c_str(), static_cast<const char *>(buffer));
+            ImportSlot<void *(WINAPI *)(void *), kIatLocalFree>()(buffer);
         }
-        message.Destruct();
         result = false;
     } else {
         mInitialized = true;
         void *exportFunction = nullptr;
-        GuardedGetProcAddress(&exportFunction, &mModule, GameAddress<const char>(kExportName));
+        GuardedGetProcAddress(&exportFunction, &mModule, kExportName);
         if (exportFunction == nullptr) {
             Unload();
             result = false;
         } else {
             auto *director = reinterpret_cast<cIGZCOMDirector *(__cdecl *)()>(exportFunction)();
             if (director == nullptr) {
-                message.Construct();
-                message.Sprintf(GameAddress<const char>(kNoDirectorFormat), mPath.mString.c_str());
+                message.Sprintf(kNoDirectorFormat, mPath.mString.c_str());
                 Unload();
-                message.Destruct();
                 result = false;
             } else {
                 mDirector = director;
-                auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+                cIGZCOM *com = GZCOM();
                 if (!director->InitializeCOM(com, *mPath.AsInterface())) {
-                    message.Construct();
-                    message.Sprintf(GameAddress<const char>(kDirectorFailedFormat), mPath.mString.c_str());
+                    message.Sprintf(kDirectorFailedFormat, mPath.mString.c_str());
                     Unload();
-                    message.Destruct();
                     result = false;
                 } else {
                     result = true;
@@ -310,7 +309,6 @@ bool cGZCOMLibrary::Initialize()
             }
         }
     }
-    converted.Destruct();
     return result;
 }
 
@@ -319,9 +317,8 @@ bool cGZCOMLibrary::Initialize()
 cGZCOM::cGZCOM() : rz::cRZSystemService(kServiceId, kPriority)
 {
     mLock = &mCritSect;
-    mCritSect.Construct();
     mInitialized = false;
-    mField30 = 0;
+    mUnused30 = 0;
     mCurrentLibrary = nullptr;
     mFramework = nullptr;
     mDirector = nullptr;
@@ -329,12 +326,9 @@ cGZCOM::cGZCOM() : rz::cRZSystemService(kServiceId, kPriority)
     mLastGuidTime = 0;
 }
 
-cGZCOM::~cGZCOM()
-{
-    // The containers go with the members; the section is destroyed here, before the system service base (the
-    // original destroys it after: separate memory, the same end state).
-    mCritSect.Destruct();
-}
+// The members (the containers, then the section) go before the system service base (the original destroys the section
+// after it: separate memory, the same end state).
+cGZCOM::~cGZCOM() = default;
 
 bool cGZCOM::QueryInterface(uint32_t riid, void **out)
 {
@@ -373,7 +367,7 @@ uint32_t cGZCOM::GetClassObject(uint32_t classId, uint32_t iid, void **ppv)
     auto it = mClasses.find(classId);
     if (it == mClasses.end()) {
         Unlock(mCritSect);
-        if (classId == kFrameworkClassId) return reinterpret_cast<cIGZUnknown *>(mFramework)->QueryInterface(iid, ppv);
+        if (classId == kFrameworkClassId) return mFramework->QueryInterface(iid, ppv);
         return mDirector->GetClassObject(classId, iid, ppv);
     }
     cGZCOMLibrary *library = it->second.mLibrary;
@@ -457,14 +451,12 @@ void cGZCOM::UnloadLibraries()
 bool cGZCOM::RealInit()
 {
     if (mInitialized) return true;
-    mFramework = static_cast<cIGZFrameWork *>(GetServiceObject());
-    mDirector = reinterpret_cast<cIGZCOMDirector *>(GetCOMDirector());
+    mFramework = RZFramework();
+    mDirector = GetCOMDirector();
     cRZString path;
-    path.Construct();
     GetModulePath(path.AsInterface());
     bool ok = mDirector->InitializeCOM(this, *path.AsInterface());
     if (ok) mInitialized = true;
-    path.Destruct();
     return ok;
 }
 
@@ -477,14 +469,13 @@ void cGZCOM::RealShutdown()
     }
 }
 
-uint32_t cGZCOM::EnumerateLibraries(void *callback, void *context)
+uint32_t cGZCOM::EnumerateLibraries(LibraryCallback callback, void *context)
 {
     // Not locked. The result register is whatever the last step left; the original ends with eax
     // holding the callback's last return or a stack slot, so nothing is returned.
-    auto *each = reinterpret_cast<bool(__cdecl *)(cIGZCOMLibrary *, void *)>(callback);
-    if (each) {
+    if (callback) {
         for (auto it = mLibraries.begin(); it != mLibraries.end(); ++it) {
-            if (!each(const_cast<cGZCOMLibrary *>(&*it), context)) break;
+            if (!callback(const_cast<cGZCOMLibrary *>(&*it), context)) break;
         }
     }
     return 0;
@@ -543,7 +534,7 @@ bool cGZCOM::CreateGuids(uint32_t *out, uint32_t count)
             now = GuidTime();
         }
         uint32_t seconds = GuidSeconds();
-        for (uint32_t i = 0; i < count; ++i) out[i] = ((i >> 3) + seconds & 0x1fffffff) | i << 29;
+        for (uint32_t i = 0; i < count; ++i) out[i] = (((i >> 3) + seconds) & 0x1fffffff) | (i << 29);
         mLastGuidTime = static_cast<uint32_t>(GuidTime()) + ((count + 7) >> 3);
     }
     Unlock(mCritSect);
@@ -606,7 +597,8 @@ void __fastcall cGZCOMAdapters::SetServiceRunning(cIGZCOM *self, void *, bool ru
 {
     [[msvc::forceinline_calls]] return static_cast<cGZCOM *>(self)->cGZCOM::SetServiceRunning(running);
 }
-uint32_t __fastcall cGZCOMAdapters::EnumerateLibraries(cIGZCOM *self, void *, void *callback, void *context)
+uint32_t __fastcall cGZCOMAdapters::EnumerateLibraries(cIGZCOM *self, void *, cIGZCOM::LibraryCallback callback,
+                                                       void *context)
 {
     [[msvc::forceinline_calls]] return static_cast<cGZCOM *>(self)->cGZCOM::EnumerateLibraries(callback, context);
 }

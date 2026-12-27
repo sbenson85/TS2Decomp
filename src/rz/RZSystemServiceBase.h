@@ -1,42 +1,21 @@
 #pragma once
 #include "gz/cIGZSystemService.h"
 #include "gz/cIGZUnknown.h"
+#include "rz/cRZRefCount.h" // cRZUnknownMT
 
 #include <cstddef>
 #include <cstdint>
 
-// cRZUnknownMT and cRZSystemService as real base classes, for classes in the standalone shape (docs/standalone-shape.md).
-// Declarations by lane EC's structure pass (docs/subsystems/startup.md); bodies and adapters by lane EI
-// (RZSystemServiceBase.size.cpp, QueryInterface in RZSystemServiceBase.cpp: the game built that one for speed). The
-// hook-shaped struct `cRZSystemService` (rz/cGZAllocatorService.h, `mVTable` members, used by ~60 service constructors of
-// our own hook-shaped services) holds the global name, so these live in namespace rz, as rz::cRZUnknown
-// (rz/RZUnknownBase.h) does.
+// cRZSystemService as a real base class, for classes in the standalone shape (docs/standalone-shape.md); its base
+// cRZUnknownMT is in rz/cRZRefCount.h. Declarations by lane EC's structure pass (docs/subsystems/startup.md); bodies and
+// adapters by lane EI (RZSystemServiceBase.size.cpp, QueryInterface in RZSystemServiceBase.cpp: the game built that one
+// for speed).
 //
 // Creation: the game builds cRZSystemService subobjects only through the two constructors (0x1b9584, 0x1b95bf) and the
 // cRZUnknownMT part only through 0x1b9078 (called by those two); the vtables 0xda3058 / 0xda3090 / 0xda2fec are referenced
 // by nothing else than those and the destructors 0x1b95fe / 0x1b90ab. With the constructor hooks on, the base part of
 // every service the game constructs is built by our constructor (then the derived constructor stores its own vtables).
 namespace rz {
-
-// cRZUnknownMT: cRZUnknown with an interlocked count (game vtable 0xda2fec; 6 slots, the same order as
-// rz::cRZUnknown). 8 bytes: vtable, count at +4.
-class cRZUnknownMT : public cIGZUnknown {
-public:
-    cRZUnknownMT() : mRefCount(0) {} // 0x1b9078 (the vtable, a zero count)
-
-    bool QueryInterface(uint32_t riid, void **out) override; // slot 0, folded 0x1b945c (id 1 -> this)
-    uint32_t AddRef() override;                              // slot 1, 0x1b914d (interlocked +1, 0x1bdbad)
-    uint32_t Release() override;                             // slot 2, 0x1b9517: delete at a count of 1 or below
-    virtual ~cRZUnknownMT();                                 // slot 3, deleting destructor 0x1b912e
-    virtual uint32_t RemoveRef();                            // slot 4, 0x1b9544
-    virtual uint32_t RefCount();                             // slot 5, folded 0x147a30 (+4)
-
-    cRZUnknownMT(const cRZUnknownMT &) = delete;
-    cRZUnknownMT &operator=(const cRZUnknownMT &) = delete;
-
-    volatile uint32_t mRefCount; // +4
-};
-static_assert(sizeof(cRZUnknownMT) == 8, "cRZUnknownMT: vtable, count");
 
 // cRZSystemService: the base of every system service (RTTI bases cIGZSystemService at +0, cRZUnknownMT at +4; game
 // vtables 0xda3058 (13 slots) and 0xda3090 (6)). 0x1c bytes. The +4 face's cIGZUnknown slots are the compiler's
@@ -81,14 +60,6 @@ static_assert(offsetof(cRZSystemService, mRunning) == 0x18, "cRZSystemService la
 // The RVA hooks' entry points (docs/standalone-shape.md, step 6): `this` in ecx (the face the slot is called on), the dummy
 // edx, the stack arguments. Reached by the game's direct calls (the derived services' constructors and destructors, the
 // cRZUnknownMT slot bodies other classes' vtables hold) and by objects that still carry the game's vtables.
-struct cRZUnknownMTAdapters {
-    static cRZUnknownMT *__fastcall Construct(void *memory, void *edx);                     // 0x1b9078
-    static void __fastcall Destruct(cRZUnknownMT *self, void *edx);                         // 0x1b90ab
-    static cRZUnknownMT *__fastcall DeletingDestructor(cRZUnknownMT *self, void *edx, uint32_t flags); // 0x1b912e
-    static uint32_t __fastcall Release(cRZUnknownMT *self, void *edx);                      // 0x1b9517
-    static uint32_t __fastcall RemoveRef(cRZUnknownMT *self, void *edx);                    // 0x1b9544
-};
-
 struct cRZSystemServiceAdapters {
     static cRZSystemService *__fastcall Construct(void *memory, void *edx, uint32_t id, int32_t priority); // 0x1b9584
     static cRZSystemService *__fastcall ConstructWithTickPriority(void *memory, void *edx, uint32_t id, int32_t priority,

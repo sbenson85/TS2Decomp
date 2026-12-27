@@ -3,11 +3,12 @@
 // our vtables), each side building its own nodes with its own factory. The tests drive whole trees through the slots
 // and the +8 persist face and compare the calls the nodes make on the fakes (sgfx.h), the notes, every node's words but
 // its two vtable words (the game's vtables on one side, ours on the other: the words at +0 and +8), and the blocks
-// freed when the test lets go of the nodes.
+// freed when the test lets go of the nodes. SetFlag's adjustor 0xa38f50 (slot 29) runs on the game side only (op 2).
 #include "difftest.h"
 #include "sgfx.h"
 
 #include "sg/cCompositionTreeNode.h"
+#include "word_ptr.h"
 
 #include <algorithm>
 #include <bit>
@@ -169,6 +170,10 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
             n->SetLink(cICompositionTreeNode::kParentLink, reinterpret_cast<cICompositionTreeNode *>(&w.parent));
             NoteTransform("world under a fake", n->GetWorldTransform());
             n->SetLink(cICompositionTreeNode::kParentLink, old);
+            // Any other link kind leaves every link alone.
+            n->SetLink(3, reinterpret_cast<cICompositionTreeNode *>(&w.parent));
+            drawfx::Note("other kind", {drawfx::Norm(P(n->GetParentConst())), drawfx::Norm(P(n->GetPrevSiblingConst())),
+                                        drawfx::Norm(P(n->GetNextSiblingConst()))});
         }
         cRigidTransform in{}, out{};
         for (float &f : in.mValues) f = float(int(rng() % 200) - 100) / 8.0f;
@@ -187,7 +192,7 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
         break;
     }
     case 7: // the parent's answers, the limit, the behaviour's
-        drawfx::Note("misc", {n->GetFromParent31(), n->GetFromParent32(), n->GetLimit55(), n->IsActive(),
+        drawfx::Note("misc", {drawfx::P(n->GetSceneConst()), drawfx::P(n->GetScene()), n->GetLimit55(), n->IsActive(),
                               n->GetEventCount()});
         break;
     case 8: { // traversals
@@ -210,12 +215,12 @@ void Operate(difftest::Context &ctx, int k, std::mt19937 &rng)
         break;
     }
     case 10: // content changed
-        n->OnContentChanged(rng(), rng(), rng());
+        n->OnContentChanged(AsPtr(rng()), AsPtr(rng()), rng());
         drawfx::Note("flags", n->GetFlags());
         break;
     case 11: { // the +8 face
         drawfx::Note("referent", {drawfx::Norm(P(n->GetReferent())), drawfx::Norm(P(n->GetReferentConst())),
-                                  n->GetReferent()->GetOwnerInfo()});
+                                  P(n->GetReferent()->GetOwnerInfo())});
         break;
     }
     case 12: { // events up the tree: a connection change heard by the parent, then the node's listeners
@@ -272,6 +277,8 @@ DIFF_TEST(SG_CompositionTreeNode_Factory, kFactory)
     w.manager.Drop();
 }
 
+// Also the verification of the folded SetLink body 0xa38f60 (slot 47, shared by the node template family, never hooked):
+// run on the game's nodes and ours through the table slot.
 DIFF_TEST(SG_CompositionTreeNode_Slots, kFactory)
 {
     sgfx::RegistryScope registry(sgfx::kNodeRegistry);

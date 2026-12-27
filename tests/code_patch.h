@@ -78,7 +78,8 @@ struct DeleteRecorder {
         uint32_t size; // as passed to the sized form; 0 for the unsized one
         bool image;    // the image's delete (0x824624 / 0x82540f), not ours
     };
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 1024; // (32 until lane 261120k, then 128: mode 1's key lists delete up to ~70 blocks a side, the
+                                      // directed lists of over 255 keys about 300)
 
     DeleteRecorder()
         : imageSized(0x824624u, reinterpret_cast<const void *>(&ImageSized)),
@@ -103,6 +104,12 @@ struct DeleteRecorder {
     DeleteRecorder(const DeleteRecorder &) = delete;
     DeleteRecorder &operator=(const DeleteRecorder &) = delete;
 
+    // A fixture whose allocator hands out blocks that are not the heap's (evfx's side buffer): `release` takes such a
+    // block (true) where a delete or Release would std::free it, and answers false for any other.
+    void Keep(bool (*release)(void *)) { St().keep = release; }
+    // An ordered view: `hook` (if set) runs at every recorded delete, in call order, with the block (the test logs it among its
+    // fakes' calls). Null clears it.
+    void Hook(void (*hook)(void *)) { St().hook = hook; }
     void Begin() { St().recording = true; }
     void End() { St().recording = false; }
     int Count() const { return St().count; }     // deletes recorded (more than kMax: Overflowed)
@@ -132,7 +139,7 @@ struct DeleteRecorder {
         for (int i = 0; i < s.count; ++i) {
             bool seen = false;
             for (int j = 0; j < i; ++j) seen |= s.calls[j].block == s.calls[i].block;
-            if (!seen) std::free(s.calls[i].block);
+            if (!seen) Free(s.calls[i].block);
         }
         s.count = 0;
         s.overflow = false;
@@ -144,7 +151,13 @@ private:
         DWORD thread = 0;
         int count = 0;
         Call calls[kMax] = {};
+        bool (*keep)(void *) = nullptr;
+        void (*hook)(void *) = nullptr;
     };
+    static void Free(void *block)
+    {
+        if (!St().keep || !St().keep(block)) std::free(block);
+    }
     static State &St()
     {
         static State s;
@@ -155,13 +168,14 @@ private:
         if (!block) return;
         State &s = St();
         if (s.recording && GetCurrentThreadId() == s.thread) {
+            if (s.hook) s.hook(block);
             if (s.count < kMax) {
                 s.calls[s.count++] = Call{block, uint32_t(size), image};
                 return; // kept until Release
             }
             s.overflow = true;
         }
-        std::free(block);
+        Free(block);
     }
     static void __cdecl ImageSized(void *block, size_t size) { Take(block, size, true); }
     static void __cdecl ImageUnsized(void *block) { Take(block, 0, true); }

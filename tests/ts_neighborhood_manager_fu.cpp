@@ -18,6 +18,8 @@
 
 #include "rz/cRZFile.h"
 #include "rz/PathFileOps.h"
+#include "ts/TSNeighborhoodHelpers.h"
+#include "ts/TSNeighborhoodPaths.h"
 #include "rz/cRZString.h"
 #include "ts/cTSNeighborhoodManager.h"
 #include "ts_neighborhood_manager_shape.h"
@@ -265,14 +267,19 @@ void Capture(Blob &b)
 // The scope of a test: globals and patches.
 struct World {
     Globals globals;
-    CodePatch path1, path2, path3, path4;
+    StandIn path1, path2, path3, path4;
     dirscan::Patches scan;
-    CodePatch prepare, deleteTree, forget;
-    StandIn deleteFile, exists;
+    StandIn prepare, forget;
+    StandIn deleteTree, deleteFile, exists;
     explicit World(difftest::Context &)
-        : path1(0xc0b29b, Code(&StandPath<0>)), path2(0xc0b1b9, Code(&StandPath<1>)), path3(0xc0b492, Code(&StandPath<2>)),
-          path4(0xc0b362, Code(&StandPath<3>)), prepare(0x1c628f, Code(&StandPrepare)), deleteTree(0x1c5fa0, Code(&StandDeleteTree)),
-          forget(0x4a5570, Code(&StandForget)), deleteFile(0x1c2e25, &PathDelete, &StandDeleteFile), exists(0x1c1242, &cRZFile::PathExists, &StandPathExists)
+        : path1(0xc0b29b, &BuildNeighborhoodLotsPathFromChars, &StandPath<0>),
+          path2(0xc0b1b9, &BuildNeighborhoodCharactersPathFromChars, &StandPath<1>),
+          path3(0xc0b492, &BuildNeighborhoodThumbnailsPathFromChars, &StandPath<2>),
+          path4(0xc0b362, &BuildNeighborhoodPathFromChars, &StandPath<3>),
+          prepare(0x1c628f, &PrepareTreeForDelete, &StandPrepare),
+          forget(0x4a5570, &ForgetVisitedNeighborhood, &StandForget),
+          deleteTree(0x1c5fa0, &RemoveDirectoryPath, &StandDeleteTree), deleteFile(0x1c2e25, &PathDelete, &StandDeleteFile),
+          exists(0x1c1242, &cRZFile::PathExists, &StandPathExists)
     {
         dirscan::gEvBase = evScanNew;
         dirscan::gCount = &ScanCount;

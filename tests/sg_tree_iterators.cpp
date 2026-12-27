@@ -25,11 +25,13 @@
 // notes); the shared slots IsEqual 0xa37760, Get 0xa37700, Next 0xa38a80 (preorder) and 0xa38840 (postorder); the
 // entry vector's helpers 0xa36ef0 (an entry's assignment), 0xa39250 (push_back), 0xa35110 (the reallocating insert)
 // and the entry's constructor 0xa36990 (the deep trees reach them).
+#include "sg_tree_iterator_pools.h"
 #include "sgfx.h"
 
 #include "game/game.h"
 #include "rz/RZFixedAllocator.h"
 #include "sg/cCompositionTreeIterators.h"
+#include "sg/cCompositionTreeNodeImpl.h"
 
 #include <windows.h>
 
@@ -47,137 +49,9 @@ using drawfx::P;
 using drawfx::Ret;
 using drawfx::Slot;
 
-// ---- the pools (the octree test's pattern: a test region, page fakes for slots 2 / 3) ----
-constexpr uint32_t kPoolTag = 0x76000000;
-constexpr uint32_t kDefaultFilter = 0xdef0f117; // either side's default filter, noted alike
-template <uint32_t Rva, uint32_t Index> struct Pool {
-    static constexpr uint32_t kLog2 = 14;
-    static constexpr uint32_t kBlockBytes = 0x9c;
-    static constexpr uint32_t kPage = 1u << kLog2;
-    static constexpr uint32_t kBlocks = (kPage - 16) / kBlockBytes;
-    static constexpr int kPages = 3;
-    static inline uint8_t *region = nullptr;
-    static inline int next = 0;
-    static inline std::vector<uint32_t> freed;
-    static inline void *vt[4] = {};
-    static inline uint32_t saved[3] = {};
-
-    static uint32_t *Words() { return GameAddress<uint32_t>(Rva); }
-    static RZFixedPage *Page(int i) { return reinterpret_cast<RZFixedPage *>(region + uint32_t(i) * kPage); }
-    static uint32_t IndexOf(uint32_t p)
-    {
-        if (!p) return 0xff;
-        const uint32_t d = p - P(region);
-        return d < kPages * kPage && d % kPage == 0 ? d / kPage : 0xfe;
-    }
-    static void InitPage(RZFixedPage *p)
-    {
-        p->next = p;
-        p->prev = p;
-        p->used = 0;
-        uint8_t *base = reinterpret_cast<uint8_t *>(p);
-        for (uint32_t k = 0; k < kBlocks; ++k) {
-            void **block = reinterpret_cast<void **>(base + 16 + k * kBlockBytes);
-            *block = k + 1 < kBlocks ? base + 16 + (k + 1) * kBlockBytes : nullptr;
-        }
-        p->freeList = base + 16;
-    }
-    static RZFixedPage *__fastcall NewPage(void *, void *)
-    {
-        if (next >= kPages) {
-            drawfx::gErrors.emplace_back("iterator pool: out of pages");
-            return nullptr;
-        }
-        RZFixedPage *p = Page(next++);
-        InitPage(p);
-        return p;
-    }
-    static void __fastcall FreePage(void *, void *, RZFixedPage *p) { freed.push_back(IndexOf(P(p))); }
-
-    static void Open()
-    {
-        std::memcpy(saved, Words(), sizeof(saved));
-        region = static_cast<uint8_t *>(VirtualAlloc(nullptr, kPages * kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        vt[2] = reinterpret_cast<void *>(&NewPage);
-        vt[3] = reinterpret_cast<void *>(&FreePage);
-    }
-    static void Close()
-    {
-        std::memcpy(Words(), saved, sizeof(saved));
-        VirtualFree(region, 0, MEM_RELEASE);
-        region = nullptr;
-    }
-    // Random bytes everywhere, then page 0 the current ring of one (its blocks chained), no full ring; the region named.
-    static void Reset(uint32_t seed)
-    {
-        std::mt19937 rng(seed ^ Rva);
-        for (uint32_t i = 0; i < kPages * kPage; i += 4) *reinterpret_cast<uint32_t *>(region + i) = rng();
-        next = 1;
-        freed.clear();
-        InitPage(Page(0));
-        Words()[0] = P(vt);
-        Words()[1] = P(Page(0));
-        Words()[2] = 0;
-        drawfx::AddRange(region, kPages * kPage, kPoolTag | (Index << 20));
-    }
-    // The rings, the pages handed out and freed, and every word of the pages handed out (pointers normalised; a freed
-    // block keeps its iterator's words past the link, so this side's default filter is noted as kDefaultFilter).
-    static void Note(const char *label, uint32_t defaultFilter)
-    {
-        drawfx::Call c;
-        c.note = label;
-        c.words = {IndexOf(Words()[1]), IndexOf(Words()[2]), uint32_t(next), uint32_t(freed.size())};
-        for (uint32_t f : freed) c.words.push_back(f);
-        for (int i = 0; i < next; ++i) {
-            const uint32_t *page = reinterpret_cast<const uint32_t *>(Page(i));
-            c.words.push_back(IndexOf(page[0]));
-            c.words.push_back(IndexOf(page[1]));
-            c.words.push_back(page[2] ? page[2] - P(region) : 0xffffffffu);
-            c.words.push_back(page[3]);
-            for (uint32_t k = 4; k < kPage / 4; ++k)
-                c.words.push_back(page[k] == defaultFilter ? kDefaultFilter : drawfx::Norm(page[k]));
-        }
-        drawfx::gLog.push_back(std::move(c));
-    }
-};
-using PrePool = Pool<cCompositionTreePreorderIterator::kPool, 0>;
-using ConstPrePool = Pool<cConstCompositionTreePreorderIterator::kPool, 1>;
-using PostPool = Pool<cCompositionTreePostorderIterator::kPool, 2>;
-using ConstPostPool = Pool<cConstCompositionTreePostorderIterator::kPool, 3>;
-static_assert(PrePool::kBlocks == 104);
-
-struct Pools {
-    Pools()
-    {
-        PrePool::Open();
-        ConstPrePool::Open();
-        PostPool::Open();
-        ConstPostPool::Open();
-    }
-    ~Pools()
-    {
-        ConstPostPool::Close();
-        PostPool::Close();
-        ConstPrePool::Close();
-        PrePool::Close();
-    }
-    Pools(const Pools &) = delete;
-    Pools &operator=(const Pools &) = delete;
-    static void Reset(uint32_t seed)
-    {
-        PrePool::Reset(seed);
-        ConstPrePool::Reset(seed);
-        PostPool::Reset(seed);
-        ConstPostPool::Reset(seed);
-    }
-    static void Note(uint32_t defaultFilter)
-    {
-        PrePool::Note("pre pool", defaultFilter);
-        ConstPrePool::Note("const pre pool", defaultFilter);
-        PostPool::Note("post pool", defaultFilter);
-        ConstPostPool::Note("const post pool", defaultFilter);
-    }
-};
+// ---- the pools: tests/sg_tree_iterator_pools.h ----
+using sgpools::kDefaultFilter;
+using sgpools::Pools;
 
 // ---- the world ----
 constexpr unsigned kMaxNodes = 40;
@@ -315,14 +189,15 @@ DIFF_TEST(SG_TreeIterators, 0xa37fd0)
                 const unsigned at = rng() % 3 == 0 ? rng() % gw.count : 0;
                 auto *const node = reinterpret_cast<cICompositionTreeNode *>(&gw.nodes[at]);
                 void *const impl = reinterpret_cast<void *>(uintptr_t(0x5a5a0000u | (rng() & 0xfff0)));
+                auto *const ourImpl = static_cast<cCompositionTreeNodeImpl *>(impl); // not read by either side
                 drawfx::Note("build", {uint32_t(isConst), order, at});
                 cCompositionTreeNodeRange range{};
                 cCompositionTreeNodeRange *result;
                 if (isOriginal)
                     result = (isConst ? originalConst : original)(impl, &range, node, order, filter);
                 else
-                    result = isConst ? MakeConstTreeIterators(impl, nullptr, &range, node, order, filter)
-                                     : MakeTreeIterators(impl, nullptr, &range, node, order, filter);
+                    result = isConst ? ourImpl->MakeConstTreeIterators(&range, node, order, filter)
+                                     : ourImpl->MakeTreeIterators(&range, node, order, filter);
                 NoteRange(range, result);
                 NoteIterator("current", range.mCurrent, isOriginal);
                 NoteIterator("begin", range.mBegin, isOriginal);

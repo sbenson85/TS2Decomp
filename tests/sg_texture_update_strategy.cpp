@@ -18,6 +18,7 @@
 #include "sgfx.h"
 
 #include "code_patch.h"
+#include "sg_deleting_destructor.h"
 
 #include "gz/cSurfaceDX.h"
 #include "sg/DrawMissingTextureName.h"
@@ -81,7 +82,8 @@ uint32_t Lock(Fake &self, const uint32_t *a)
     if (r % 6 == 0) return 0;
     const bool held = (r >> 3) % 4 != 0;
     if (held) ++self.refs;
-    lock->surface = held ? &self : nullptr;
+    // the fake stands in for the surface
+    lock->surface = held ? reinterpret_cast<nGZGraphic4::cILockableSurface *>(&self) : nullptr;
     lock->rect = {0, 0, 0, 0};
     const uint32_t pitch = 16 + (r >> 5) % 64;
     lock->pitch = int32_t(pitch);
@@ -94,7 +96,7 @@ uint32_t Lock(Fake &self, const uint32_t *a)
 uint32_t Unlock(Fake &self, const uint32_t *a)
 {
     auto *const lock = reinterpret_cast<cSurfaceLock *>(uintptr_t(a[0]));
-    if (gw.Next() % 3 == 0 && lock->surface == &self) {
+    if (gw.Next() % 3 == 0 && lock->surface == reinterpret_cast<nGZGraphic4::cILockableSurface *>(&self)) {
         --self.refs;
         lock->surface = nullptr;
     }
@@ -231,8 +233,7 @@ void Life(difftest::Context &ctx, bool original, std::mt19937 &rng)
 // Verifies: the plain strategy's Update 0xaed030; the missing strategy's constructor 0xadd030, Update 0xadeb90 and
 // deleting destructor 0xadd620; the folded slots shared_vf_178b20 (QueryInterface), shared_vf_148fb0 (AddRef),
 // shared_vf_4b1d00 (Release), shared_vf_147110 (GetDescription) and shared_vf_140fe0 (Finish) as these vtables have
-// them. The plain strategy's deleting destructor 0xaebd50 is compared too but not claimed: the game's derived
-// strategies still run the base constructor 0xaebd30, which stores the vtable holding it.
+// them.
 DIFF_TEST(SG_TextureUpdateStrategies, 0xadd030)
 {
     Stands stands;
@@ -263,4 +264,55 @@ DIFF_TEST(SG_TextureUpdateStrategy_FillWhite, 0xaed030)
             drawfx::Note("surface refs", uint32_t(gw.surface.refs));
             ++ctx.cases;
         });
+}
+
+// Verifies: the base constructor 0xaebd30 (its hook's target, our compiler's constructor) and destructor 0xaebd40 (the
+// Destruct adapter), as the game's derived strategies call them: on a buffer of random words, the answer and both words
+// after construction (the vtable as which side's plain-strategy vtable it is), then after a random count and the
+// destructor.
+DIFF_TEST(SG_TextureUpdateStrategy_Lifecycle, 0xaebd30)
+{
+    using CtorFn = void *(__thiscall *)(void *);
+    using DtorFn = void(__thiscall *)(void *);
+    const CtorFn ctor[2] = {ctx.Original<CtorFn>(0xaebd30),
+                            reinterpret_cast<CtorFn>(const_cast<uint8_t *>(&cTextureUpdateStrategy_Constructor))};
+    const DtorFn dtor[2] = {ctx.Original<DtorFn>(0xaebd40),
+                            reinterpret_cast<DtorFn>(&cTextureUpdateStrategy::Destruct)}; // fastcall, edx unused
+    uint32_t ourVTable;
+    {
+        cTextureUpdateStrategy probe;
+        std::memcpy(&ourVTable, &probe, 4);
+    }
+    const uint32_t vtables[2] = {uint32_t(uintptr_t(GameAddress<void>(0xe7d084))), ourVTable};
+    for (uint32_t seed = 1; seed <= 64 && ctx.failures.size() < 8; ++seed) {
+        uint32_t out[2][5];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 g(seed);
+            alignas(4) uint32_t words[3] = {g(), g(), g()};
+            const uint32_t past = words[2];
+            void *const r = ctor[side](words);
+            out[side][0] = r == words;
+            out[side][1] = words[0] == vtables[side] ? 0xd0000000u : words[0];
+            out[side][2] = words[1];
+            words[1] = g() % 8;
+            words[0] = 0xa0000000u | (g() & 0xffffff0u); // a derived strategy's vtable, as its destructor leaves it
+            dtor[side](words);
+            out[side][3] = words[0] == vtables[side] ? 0xd0000000u : words[0];
+            out[side][4] = words[1] ^ (words[2] == past ? 0 : 0x80000000u);
+        }
+        ++ctx.cases;
+        if (std::memcmp(out[0], out[1], sizeof(out[0])) != 0)
+            ctx.Fail("seed %u: original %08x %08x %08x %08x %08x, ours %08x %08x %08x %08x %08x", seed, out[0][0],
+                     out[0][1], out[0][2], out[0][3], out[0][4], out[1][0], out[1][1], out[1][2], out[1][3], out[1][4]);
+    }
+}
+
+// Verifies: the plain strategy's deleting destructor 0xaebd50 (slot 6).
+DIFF_TEST(SG_TextureUpdateStrategy_Deleting, 0xaebd50)
+{
+    static_assert(sizeof(cTextureUpdateStrategy) == 8);
+    sgdelete::Compare(
+        ctx, {0xaebd50, 8, 6, {4}},
+        [&](void *block) { ctx.Original<void *(__thiscall *)(void *)>(0xaebd30)(block); },
+        [] { return static_cast<void *>(new cTextureUpdateStrategy); });
 }

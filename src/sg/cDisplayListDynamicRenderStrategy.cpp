@@ -19,15 +19,21 @@
 #include "ifaces/cIPixelFormatDepthStencil.h"
 #include "ifaces/cIPixelFormatsManager.h"
 #include "gz/cDraw2D.h"          // cIDraw2D
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
+#include "misc/X87.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
 #include "rz/cRZVariant.h"
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h"    // GZCOM
 #include "compgeom/Frames.h"  // AsFrame (ToMatrix4)
 #include "compgeom/Matrix4.h" // Matrix4Multiply
 #include "sg/SGUtilities.h"      // ProjectBox
 #include "sg/cDisplayList.h"     // Pass
 #include "sg/cIGeometryRender.h" // GeometrySubset
 #include "sg/cIViewerRefNode.h"
+#include "gz/PadSlots.h"
+#include "gz/cIPixelFormatsManager.h"
+#include "sg/cPoolManager.h"    // cIPoolManager
+#include "sg/cRenderTargetTexture.h"
+#include "sg/SgSystemService.h"
 #include "sg/cTSRenderSurface.h"
 
 #include <algorithm>
@@ -35,6 +41,8 @@
 #include <climits>
 #include <cstring>
 #include <new>
+#include "ifaces/cIGZWin.h"
+#include "ifaces/cIDisplayList.h"
 
 namespace nTSSG {
 
@@ -46,18 +54,22 @@ using nGZGraphic4::cIPixelFormat;
 
 constexpr uint32_t kStrategyIid = 0x0bf077fd; // nGZSceneGraph::cIDisplayListRenderStrategy
 
+// Slot 37 takes its callback as a word; each of ours differs only in what its context points at.
+template <class Context>
+void *ChildVisitorWord(bool(__cdecl *visitor)(cIGZUnknown *, uint32_t, cIGZUnknown *, Context *))
+{
+    return reinterpret_cast<void *>(visitor);
+}
+
 // The COM classes the constructor asks for, with their interfaces.
-constexpr uint32_t kDirector10Class = 0xdc012582, kDirector10Iid = 0x9c012573;
-constexpr uint32_t kDirector14Class = 0x9c1d3c77, kDirector14Iid = 0xfc1d3c6b;
+constexpr uint32_t kColorBrushClass = 0xdc012582, kColorBrushIid = 0x9c012573;
+constexpr uint32_t kOutlineBrushClass = 0x9c1d3c77, kOutlineBrushIid = 0xfc1d3c6b;
 
 // The settings service (class, interface) and the scene-graph system's cache (0x211da3's cell and ids).
 constexpr uint32_t kSettingsId = 0x0ac1887e, kSettingsIid = 0x4bb0d269;
-constexpr uint32_t kSgSystemCell = 0x10cc458, kSgSystemId = 0x9a353ce8, kSgSystemIid = 0xfa353cdb;
 
-// The render states' ids and the 1.0 their right / bottom (width / height) words hold.
+// The render states' ids.
 constexpr uint8_t kScissorId = 0x20, kViewportId = 1;
-constexpr uint32_t kOneBits = 0x3f800000u;
-constexpr uint32_t kScissorVTable = 0xd9ff60;
 
 // antialiasingSupport's values: which surfaces the antialiasing quality goes to.
 constexpr uint32_t kSupportBackbuffer = 1;  // the back buffer's multisample count
@@ -74,7 +86,6 @@ constexpr float kCensorScale = 0.1f;
 constexpr uint32_t kDepthUsage = 0xb;
 constexpr uint32_t kTurboSide = 16;
 
-cIGZCOM *Com() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
 // One settings read: the key's value, `fallback` when the service leaves it.
 uint32_t ReadUint32(void *settings, const char *name, uint32_t fallback)
@@ -103,27 +114,22 @@ float ReadFloat(void *settings, const char *name, float fallback)
 void AcquireSettings(ScopedRef &holder)
 {
     holder.mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kSettingsId, kSettingsIid, &holder.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kSettingsId, kSettingsIid, &holder.mObject);
 }
 
-// 0x211da3's logic: the scene-graph system, cached in its game cell (asked for once, not kept counted).
-void *SgSystem()
+// The scene-graph system's slot 36 (0x251bf0): the pool manager at +0x74.
+class cITSSGSystemPools : public vtable_detail::Pad<36> {
+public:
+    virtual cIPoolManager *GetPoolManager() = 0;
+};
+
+// Whether the pool and ocean reflections are in use: the pool manager's CausticsEnabled (0x30c0d0, its byte at +0x42);
+// neither the system nor the manager is checked.
+bool WaterReflections()
 {
-    void **const cell = GameAddress<void *>(kSgSystemCell);
-    if (!*cell) {
-        ScopedRef held{nullptr};
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kSgSystemId, kSgSystemIid, &held.mObject);
-        *cell = held.mObject;
-        held.ReleaseObject();
-    }
-    return *cell;
+    return static_cast<cITSSGSystemPools *>(GetCachedStateService())->GetPoolManager()->CausticsEnabled();
 }
-
-// Whether the pool and ocean reflections are in use: the scene-graph system's slot 36 (0x251bf0, the pool manager at
-// +0x74), the pool manager's slot 9 (0x30c0d0, its byte at +0x42); both take no arguments (ret 0), both unchecked.
-bool WaterReflections() { return RawSlot<9, bool>(RawSlot<36, void *>(SgSystem())); }
 
 // The quality the settings give each kind of surface: the back buffer's (a), the dirty-rect targets' (b) and the
 // supersampling one's (c); one of them at most is non-zero.
@@ -193,25 +199,17 @@ constexpr float kClearColor[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 constexpr uint8_t kDepthRangeId = 2;
 
 // The empty rectangle the frame's bounds start from (a game global).
-constexpr uint32_t kEmptyRectCell = 0x10091b4;
+// The image's two constant rectangles (0x10091b4 and 0x10091cc).
+constexpr int32_t kEmptyRect[4] = {-1, -1, -1, -1};
 
 // The main window's children walk Clear's callback goes through (cGZWin slot 37, with this window id filter).
 constexpr uint32_t kWinMgrId = 0xa417445e;
 constexpr uint32_t kOpaqueUIWindowId = 0x22ba0121;
 
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
-
 // Through the interface: the pass's device state may be any implementation.
 void Apply(nGZGraphic4::cIDeviceState *state, const void *command)
 {
-    state->ApplyStateCommand(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(command)));
+    state->ApplyStateCommand(command);
 }
 
 // A colour channel as a byte: adding 1.5 * 2^15 leaves round(value * 256) in the mantissa's low bits (their unit is
@@ -233,7 +231,7 @@ struct HeldState {
     DynamicStrategyState *mState;
     ~HeldState()
     {
-        if (mState) mState->Unknown()->Release();
+        if (mState) mState->Release();
     }
 };
 
@@ -243,30 +241,30 @@ struct HeldState {
 
 DynamicStrategyHelper::DynamicStrategyHelper()
 {
-    mMap10 = new Map(kMapBuckets);
-    mMap14 = new Map(kMapBuckets);
+    mLastWindows = new Map(kMapBuckets);
+    mWindows = new Map(kMapBuckets);
 }
 
 DynamicStrategyHelper::~DynamicStrategyHelper()
 {
-    delete mMap10;
-    delete mMap14;
+    delete mLastWindows;
+    delete mWindows;
 }
 
 void DynamicStrategyHelper::FrameStep(uint32_t frame)
 {
     if (mFrame == frame) return;
-    std::swap(mMap10, mMap14);
-    mMap14->clear();
+    std::swap(mLastWindows, mWindows);
+    mWindows->clear();
     if (mFrame + 1 != frame) Reset();
     mFrame = frame;
 }
 
 void DynamicStrategyHelper::Reset()
 {
-    mMap14->clear();
-    mMap10->clear();
-    mByte24 = 0;
+    mWindows->clear();
+    mLastWindows->clear();
+    mCollected = 0;
 }
 
 void DynamicStrategyTable::FrameStep(uint32_t frame)
@@ -285,15 +283,40 @@ void DynamicStrategyTable::Reset()
     mFilled = 0;
 }
 
-DynamicStrategyState::DynamicStrategyState() : mVTable(GameAddress<void>(kVTable))
+DynamicStrategyState::DynamicStrategyState()
 {
     mTable = new (std::nothrow) DynamicStrategyTable;
 }
 
 DynamicStrategyState::~DynamicStrategyState()
 {
-    mVTable = GameAddress<void>(kVTable);
     delete mTable;
+}
+
+bool DynamicStrategyState::QueryInterface(uint32_t iid, void **out)
+{
+    if (!out) return false;
+    switch (iid) {
+    case 1:
+    case kIid:
+        *out = this;
+        AddRef();
+        return true;
+    }
+    return false;
+}
+
+uint32_t DynamicStrategyState::AddRef() { return ++mRefCount; }
+
+uint32_t DynamicStrategyState::Release()
+{
+    uint32_t count = mRefCount;
+    if (count > 1) {
+        mRefCount = --count;
+        return count;
+    }
+    delete this;
+    return 0;
 }
 
 DynamicStrategyState *DynamicStrategyState::Create() { return new (std::nothrow) DynamicStrategyState; }
@@ -362,25 +385,23 @@ bool HitsShareRectangle(cIntervalTree::NodeSet::const_iterator first1, cInterval
 
 DynamicScissor::DynamicScissor()
 {
-    mVTable = GameAddress<void>(kScissorVTable);
     mId = kScissorId;
     mSize = sizeof(nGZGraphic4::cScissorTestState);
     mLeft = 0;
     mTop = 0;
-    mRight = static_cast<int32_t>(kOneBits);
-    mBottom = static_cast<int32_t>(kOneBits);
+    mRight = 1.0f;
+    mBottom = 1.0f;
     mEnabled = 0;
 }
 
 DynamicViewport::DynamicViewport()
 {
-    mVTable = VTable();
     mId = kViewportId;
     mSize = sizeof(nGZGraphic4::cViewportState);
     mX = 0;
     mY = 0;
-    mWidth = kOneBits;
-    mHeight = kOneBits;
+    mWidth = 1.0f;
+    mHeight = 1.0f;
 }
 
 // ---- construction -----------------------------------------------------------------------------------------------------
@@ -389,13 +410,13 @@ DynamicViewport::DynamicViewport()
 // two COM objects (the first one's slot 5 called with 1, unchecked), the helper and a new censor strategy (counted).
 cDisplayListDynamicRenderStrategy::cDisplayListDynamicRenderStrategy()
 {
-    cIGZCOM *com = Com();
-    mDirector10.Reset();
-    com->GetClassObject(kDirector10Class, kDirector10Iid, reinterpret_cast<void **>(mDirector10.Address()));
-    RawSlot<5>(mDirector10.Get(), 1u); // receiver: nGZGraphic4::cColorBrush (Resize 0x153fe0, ret 4)
-    com = Com();
-    mDirector14.Reset();
-    com->GetClassObject(kDirector14Class, kDirector14Iid, reinterpret_cast<void **>(mDirector14.Address()));
+    cIGZCOM *com = GZCOM();
+    mColorBrush.Reset();
+    com->GetClassObject(kColorBrushClass, kColorBrushIid, reinterpret_cast<void **>(mColorBrush.Address()));
+    static_cast<nGZGraphic4::cIColorBrush *>(mColorBrush.Get())->Resize(1);
+    com = GZCOM();
+    mOutlineBrush.Reset();
+    com->GetClassObject(kOutlineBrushClass, kOutlineBrushIid, reinterpret_cast<void **>(mOutlineBrush.Address()));
     mHelper = new (std::nothrow) DynamicStrategyHelper;
     mCensor.Assign(new (std::nothrow) cDisplayListCensorRenderStrategy);
 }
@@ -412,7 +433,7 @@ cDisplayListDynamicRenderStrategy::~cDisplayListDynamicRenderStrategy()
     delete mOceanReflection;
     delete mCensorTexture;
     delete mPostEffects;
-    delete mTexture130;
+    delete mExternalTexture;
     delete mBackbuffer;
     delete mHelper;
     mCensor.Reset();
@@ -483,7 +504,7 @@ void cDisplayListDynamicRenderStrategy::SetUpTarget(nGZSceneGraph::Pass *pass)
 
     const uint32_t packed = ColorByte(clear.mColor[0]) << 24 | ColorByte(clear.mColor[1]) << 16 |
                             ColorByte(clear.mColor[2]) << 8 | ColorByte(clear.mColor[3]);
-    static_cast<nGZGraphic4::cIColorBrush *>(mDirector10.Get())->SetColor(0, &packed);
+    static_cast<nGZGraphic4::cIColorBrush *>(mColorBrush.Get())->SetColor(0, &packed);
 
     cITSRenderSurface *final;
     if (IsReflection(type)) {
@@ -492,9 +513,9 @@ void cDisplayListDynamicRenderStrategy::SetUpTarget(nGZSceneGraph::Pass *pass)
                                                               : static_cast<cITSRenderSurface *>(mScreenReflection);
         mTarget = mTargetSecond = mTargetPost = final = texture;
     } else if (pass->mHandleTexture) {
-        mTexture130->SetExternal(reinterpret_cast<nGZSceneGraph::cIRenderTargetTexture *>(pass->mHandleTexture));
-        mTarget = mTargetSecond = mTargetPost = mTexture130;
-        final = mPostProcessing ? static_cast<cITSRenderSurface *>(mBackbuffer) : mTexture130;
+        mExternalTexture->SetExternal(static_cast<nGZSceneGraph::cIRenderTargetTexture *>(pass->mHandleTexture));
+        mTarget = mTargetSecond = mTargetPost = mExternalTexture;
+        final = mPostProcessing ? static_cast<cITSRenderSurface *>(mBackbuffer) : mExternalTexture;
     } else if (mState->mMode == DynamicStrategyState::kDirtySurfaces) {
         mTarget = mCurrent;
         mTargetSecond = mState->mFrames != 0 && mTurbo ? mCurrentSecond : mCurrent;
@@ -513,12 +534,12 @@ void cDisplayListDynamicRenderStrategy::SetUpTarget(nGZSceneGraph::Pass *pass)
     nGZGraphic4::cIDeviceState *const state = pass->mDeviceState;
     state->SetProjection(reinterpret_cast<const D3DMATRIX *>(pass->mMatrices[0]));
     nGZGraphic4::cViewportState viewport =
-        Command<nGZGraphic4::cViewportState>(kViewportId, nGZGraphic4::cViewportState::VTable());
+        nGZGraphic4::cStateHeader::Make<nGZGraphic4::cViewportState>(kViewportId);
     std::memcpy(&viewport.mX, pass->mViewportMin, sizeof(pass->mViewportMin));
     std::memcpy(&viewport.mWidth, pass->mViewportMax, sizeof(pass->mViewportMax));
     Apply(state, &viewport);
     nGZGraphic4::cDepthRangeState depth =
-        Command<nGZGraphic4::cDepthRangeState>(kDepthRangeId, nGZGraphic4::cDepthRangeState::VTable());
+        nGZGraphic4::cStateHeader::Make<nGZGraphic4::cDepthRangeState>(kDepthRangeId);
     depth.mMin = pass->mDepthRange[0];
     depth.mMax = pass->mDepthRange[1];
     Apply(state, &depth);
@@ -538,21 +559,23 @@ void cDisplayListDynamicRenderStrategy::BeginPass(nGZSceneGraph::Pass *pass)
 void cDisplayListDynamicRenderStrategy::Render(nGZSceneGraph::Pass *pass, nGZSceneGraph::DrawItem *items, uint32_t count)
 {
     nGZSceneGraph::cIViewerRefNodeBase *const viewer = pass->mViewer;
-    cIGZUnknown *made = viewer->Slot116();
+    cIGZUnknown *made = viewer->GetStrategyState();
     if (made) {
         made->AddRef();
     } else {
-        Com()->GetClassObject(kStateClass, kUnknownIid, reinterpret_cast<void **>(&made));
-        viewer->Slot99(made);
+        GZCOM()->GetClassObject(kStateClass, kUnknownIid, reinterpret_cast<void **>(&made));
+        viewer->SetStrategyState(made);
     }
     made->AddRef(); // unchecked, as the original
-    HeldState held{reinterpret_cast<DynamicStrategyState *>(made)};
+    HeldState held{static_cast<DynamicStrategyState *>(made)};
     if (made) made->Release();
 
     DynamicStrategyState *const state = held.mState;
     mState = state;
     const float *const projection = pass->mMatrices[4];
-    const bool changed = MatricesDiffer(reinterpret_cast<const uint32_t *>(projection), state->mProjection);
+    uint32_t projectionBits[16];
+    std::memcpy(projectionBits, projection, sizeof projectionBits);
+    const bool changed = MatricesDiffer(projectionBits, state->mProjection);
     if (changed) std::memcpy(state->mProjection, projection, sizeof(state->mProjection));
     try {
         Prepare(pass, changed);
@@ -605,7 +628,7 @@ void cDisplayListDynamicRenderStrategy::Prepare(nGZSceneGraph::Pass *pass, bool 
     mDisableIntervalTrees = ReadBool(values, "dirtyRectsDisableIntervalTrees", 0);
     mMergeThreshold = ReadUint32(values, "dirtyRectsMergeThreshold", kDefaultMergeThreshold);
     mUseScissoring = ReadBool(values, "useScissoring", 1);
-    mByte79 = 0;
+    mScissorApplied = 0;
     mTurbo = ReadBool(values, "useTurboRect", 0);
     const uint8_t split = ReadBool(values, "useSplitRect", 1);
     mPostProcessing = ReadBool(values, "enablePostProcessing", 0);
@@ -677,9 +700,9 @@ void cDisplayListDynamicRenderStrategy::Draw(nGZSceneGraph::Pass *pass, nGZScene
     mItems.clear();
     mItemRecords.clear();
     mRects.clear();
-    CopyRect(mBounds, GameAddress<int32_t>(kEmptyRectCell));
+    CopyRect(mBounds, kEmptyRect);
     mTurboRects.clear();
-    CopyRect(mTurboBounds, GameAddress<int32_t>(kEmptyRectCell));
+    CopyRect(mTurboBounds, kEmptyRect);
     if (pass->mRenderType == kTypeScreenOwn) DrawOwnPath(pass, items, count);
     else DrawPath(pass, items, count);
     Finish(pass);
@@ -771,7 +794,7 @@ void cDisplayListDynamicRenderStrategy::DisableScissor(nGZSceneGraph::Pass *pass
 // ---- the drawing paths' per-frame helpers (row TS1e) ----
 
 namespace {
-constexpr uint32_t kUnboundedRectCell = 0x10091cc; // ComputeBounds' start: a rectangle every real one widens
+constexpr int32_t kUnboundedRect[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}; // ComputeBounds' start
 
 // 0x373520 (src/gz/cGZRect.h, ours and hooked): `*out` = a & b when they overlap (true), else all zero (false);
 // `out` may be `a`.
@@ -784,7 +807,6 @@ bool IntersectRect(int32_t *out, const int32_t *a, const int32_t *b)
 // A uint32 pass size as a float, through a double as the original converts it (exact, so rounded once).
 float SizeAsFloat(uint32_t value) { return static_cast<float>(static_cast<double>(value)); }
 
-void StoreFloat(int32_t *word, float value) { std::memcpy(word, &value, sizeof value); }
 } // namespace
 
 // 0x3724a0: each table record's +0x1d flag set for this frame. Without `which` the flags are first reset (cleared
@@ -801,7 +823,7 @@ void cDisplayListDynamicRenderStrategy::MarkRecords(const std::list<DynamicWords
     const uint32_t count = static_cast<uint32_t>(mItems.size());
     DynamicRectRecord *const *const records = mItemRecords.data();
     if (!which) {
-        for (uint32_t i = 0; i < count; ++i) records[i]->mFlag1d = turbo ? 0 : records[i]->mDrawn;
+        for (uint32_t i = 0; i < count; ++i) records[i]->mMarked = turbo ? 0 : records[i]->mDrawn;
     }
     if (!test || rects->empty()) return;
     if (!mDisableIntervalTrees) mTrees.Build(rects);
@@ -814,7 +836,7 @@ void cDisplayListDynamicRenderStrategy::MarkRecords(const std::list<DynamicWords
         if (turbo) {
             if (record->mSecond != which) continue;
             if (!IntersectRect(rect, rect, bounds)) {
-                record->mFlag1d = 0;
+                record->mMarked = 0;
                 continue;
             }
         }
@@ -830,7 +852,7 @@ void cDisplayListDynamicRenderStrategy::MarkRecords(const std::list<DynamicWords
                 }
             }
         }
-        record->mFlag1d = hit;
+        record->mMarked = hit;
     }
 }
 
@@ -839,7 +861,7 @@ void cDisplayListDynamicRenderStrategy::MarkRecords(const std::list<DynamicWords
 void cDisplayListDynamicRenderStrategy::ComputeBounds(const std::list<DynamicWords16> *rects, uint8_t which)
 {
     int32_t *const bounds = which ? mTurboBounds : mBounds;
-    CopyRect(bounds, GameAddress<int32_t>(kUnboundedRectCell));
+    CopyRect(bounds, kUnboundedRect);
     for (const DynamicWords16 &r : *rects) {
         const int32_t *const w = reinterpret_cast<const int32_t *>(r.w);
         if (w[2] <= w[0] || w[3] <= w[1]) continue;
@@ -850,9 +872,9 @@ void cDisplayListDynamicRenderStrategy::ComputeBounds(const std::list<DynamicWor
     }
     cGZRect *const out = reinterpret_cast<cGZRect *>(bounds);
     if (bounds[0] <= bounds[2] &&
-        nGZGraphic4::cDraw2D::Intersect(out, nullptr, out, reinterpret_cast<const cGZRect *>(mPixelRect)))
+        nGZGraphic4::cDraw2D::Intersect(out, out, reinterpret_cast<const cGZRect *>(mPixelRect)))
         return;
-    CopyRect(bounds, GameAddress<int32_t>(kEmptyRectCell));
+    CopyRect(bounds, kEmptyRect);
 }
 
 // 0x3719a0: with useScissoring, the side's bounds non-empty and dirtyRectsDebug not 3, the kept scissor state set to
@@ -862,15 +884,15 @@ bool cDisplayListDynamicRenderStrategy::SetUpScissor(nGZSceneGraph::Pass *pass, 
 {
     const int32_t *const bounds = which ? mTurboBounds : mBounds;
     if (mUseScissoring && bounds[2] > bounds[0] && bounds[3] > bounds[1] && mDebugMode != kDebugModeClears) {
-        StoreFloat(&mScissor.mLeft, static_cast<float>(bounds[0]) / SizeAsFloat(pass->mWidth));
-        StoreFloat(&mScissor.mTop, static_cast<float>(bounds[1]) / SizeAsFloat(pass->mHeight));
-        StoreFloat(&mScissor.mRight, static_cast<float>(bounds[2]) / SizeAsFloat(pass->mWidth));
-        StoreFloat(&mScissor.mBottom, static_cast<float>(bounds[3]) / SizeAsFloat(pass->mHeight));
+        mScissor.mLeft = static_cast<float>(bounds[0]) / SizeAsFloat(pass->mWidth);
+        mScissor.mTop = static_cast<float>(bounds[1]) / SizeAsFloat(pass->mHeight);
+        mScissor.mRight = static_cast<float>(bounds[2]) / SizeAsFloat(pass->mWidth);
+        mScissor.mBottom = static_cast<float>(bounds[3]) / SizeAsFloat(pass->mHeight);
         mScissor.mEnabled = 1;
         nGZGraphic4::cIDeviceState *const state = pass->mDeviceState;
         if (state->ValidateCommand(&mScissor, true, false)) { // receiver: cIDeviceState (slot 29)
             Apply(state, &mScissor); // receiver: cIDeviceState (slot 12, ApplyStateCommand)
-            mByte79 = 1;
+            mScissorApplied = 1;
             return true;
         }
     }
@@ -884,27 +906,18 @@ namespace {
 
 // The byte DrawOneItem tests with useScissoring: in .data's zero-filled tail, and nothing in the image refers to it but
 // that read (tools/xrefs.py), so in the game the kept scissor state is never applied per item.
-constexpr uint32_t kItemScissorCell = 0x10d9d24;
 // Sort keys from 11000 on are drawn late (DrawItemRun's `late`, DrawItemsBy's mode 7); -9998 is the screen
 // reflection's (DrawReflectionItems).
 constexpr int32_t kLateSortKey = 11000;
 constexpr int32_t kReflectionSortKey = -9998;
-// The frame-state modes in which a dirty-rect frame draws only the marked records (mFlag1d): DrawReflectionItems' 2,
+// The frame-state modes in which a dirty-rect frame draws only the marked records (mMarked): DrawReflectionItems' 2,
 // DrawItemsBy's 1 and 2; either way only from the second dirty-rect frame in a row.
 constexpr uint32_t kStateModeMarked = 2, kStateModeMarkedToo = 1;
 constexpr uint32_t kMarkedFrames = 2;
 
 // An item's material variant (the material manager's): slot 11 draws the item in the pass.
-class cIDrawItemVariant : public cIGZUnknown {
+class cIDrawItemVariant : public padslots::PurePadAfter<cIGZUnknown, 8> {
 public:
-    virtual void Slot3() = 0;
-    virtual void Slot4() = 0;
-    virtual void Slot5() = 0;
-    virtual void Slot6() = 0;
-    virtual void Slot7() = 0;
-    virtual void Slot8() = 0;
-    virtual void Slot9() = 0;
-    virtual void Slot10() = 0;
     virtual void Draw(nGZSceneGraph::Pass *pass, nGZSceneGraph::DrawItem *item) = 0; // 11
 };
 
@@ -914,7 +927,7 @@ public:
 // variant, the pass's draw count 0 up.
 void cDisplayListDynamicRenderStrategy::DrawOneItem(nGZSceneGraph::Pass *pass, nGZSceneGraph::DrawItem *item)
 {
-    if (*GameAddress<const uint8_t>(kItemScissorCell) && mUseScissoring)
+    if (ItemScissorSwitch() && mUseScissoring)
         Apply(pass->mDeviceState, &mScissor); // receiver: cIDeviceState (slot 12, ApplyStateCommand)
     static_cast<cIDrawItemVariant *>(item->mMaterial)->Draw(pass, item); // receiver: nGZSceneGraph::cShader (0xaa69e0, ret 8)
     ++pass->mDrawStats[0];
@@ -940,7 +953,7 @@ void cDisplayListDynamicRenderStrategy::DrawReflectionItems(nGZSceneGraph::Pass 
         if (reflection != static_cast<uint8_t>(item->mSortKey == kReflectionSortKey)) continue;
         const DynamicRectRecord *const record = mItemRecords[i];
         if (!record->mDrawn) continue;
-        if (markedOnly && !record->mFlag1d) continue;
+        if (markedOnly && !record->mMarked) continue;
         DrawOneItem(pass, item);
     }
 }
@@ -965,14 +978,14 @@ void cDisplayListDynamicRenderStrategy::DrawItemsBy(nGZSceneGraph::Pass *pass, u
         case 0: picked = early; break;
         case 1: picked = early && record->mSecond == 0; break;
         case 2: picked = early && record->mSecond != 0; break;
-        case 3: picked = early && record->mUnknown21 == 0; break;
-        case 4: picked = early && record->mUnknown21 != 0; break;
-        case 5: picked = early && record->mFlag20 != 0 && record->mFlag1f != 0; break;
-        case 6: picked = early && record->mFlag20 == 0; break;
+        case 3: picked = early && record->mSortedUnchanged == 0; break;
+        case 4: picked = early && record->mSortedUnchanged != 0; break;
+        case 5: picked = early && record->mMaterialSorted != 0 && record->mRectRecomputed != 0; break;
+        case 6: picked = early && record->mMaterialSorted == 0; break;
         case 7: picked = !early; break;
         default: picked = false; break;
         }
-        if (marked && early) picked = picked && record->mFlag1d != 0;
+        if (marked && early) picked = picked && record->mMarked != 0;
         if (picked) DrawOneItem(pass, item);
     }
 }
@@ -986,7 +999,7 @@ void cDisplayListDynamicRenderStrategy::DrawCensor(nGZSceneGraph::Pass *pass)
         MarkRecords(&rects, pass, false, true, 0);
         mCensor->RenderTexture(pass, &mItems, &mItemRecords);
     } else {
-        mState->mRects54.clear();
+        mState->mFrameRects.clear();
     }
 }
 
@@ -1001,8 +1014,8 @@ void cDisplayListDynamicRenderStrategy::ClearRects(nGZSceneGraph::Pass *pass, co
     cITSRenderSurface *const target = second ? mTargetSecond : mTarget;
     const float aspect = target->GetAspect();     // receiver: cITSRenderSurface (folded 0x18c7a0 / 0x372660)
     const float targetScale = target->GetScale(); // receiver: cITSRenderSurface (folded 0x153f90)
-    // One rounding: the product of two floats is exact in a double.
-    const float scale = static_cast<float>(static_cast<double>(targetScale) * static_cast<double>(aspect));
+    // Multiplied on the x87 and stored, as the original's (lane 261121c; it was narrowed under MXCSR).
+    const float scale = x87::MulStoredFromRegister(targetScale, aspect);
     if (scale == 1.0f) {
         for (const DynamicWords16 &r : *rects)
             target->ClearRect(pass, reinterpret_cast<const int32_t *>(r.w), flags); // receiver: cTSRenderSurfaceImpl (0x370fe0, ret 0xc)
@@ -1025,10 +1038,10 @@ void cDisplayListDynamicRenderStrategy::MarkOpaqueUI(uint8_t *flag, uint8_t valu
         ScopedRef mRef{nullptr};
         ~HeldManager() { mRef.ReleaseObject(); }
     } manager;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kWinMgrId, cIGZWinMgr::kIid, &manager.mRef.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kWinMgrId, cIGZWinMgr::kIid, &manager.mRef.mObject);
     cIGZUnknown *const window = static_cast<cIGZWinMgr *>(manager.mRef.mObject)->GetMainWindow();
-    RawSlot<37, bool>(window, kOpaqueUIWindowId, reinterpret_cast<void *>(&OpaqueUICallback), flag); // receiver: cGZWin::vf37 0x930cff (ret 0xc)
+    As<ifaces::cIGZWin>(window)->VisitChildren(kOpaqueUIWindowId, ChildVisitorWord(&OpaqueUICallback), flag);
 }
 
 // ---- the window callback and the window's uint32 properties (row TS1d) ----
@@ -1054,8 +1067,8 @@ constexpr uint32_t kFlagVisible = 1, kFlagTracked = 4, kFlagOpaque = 0x20, kFlag
 
 // The window's slots (cGZWin; the callback's windows are the main window's children): 15 the child count, 37 the
 // children walk, 82 a flag test, 83 a flag set, 126 a property get (the variant counted for the caller, ret 8), 127 a
-// property set (ret 8). The flag test's byte is used as the window returns it.
-uint8_t WindowFlag(cIGZUnknown *window, uint32_t mask) { return RawSlot<82, uint8_t>(window, mask); }
+// property set (ret 8).
+bool WindowFlag(cIGZUnknown *window, uint32_t mask) { return As<ifaces::cIGZWin>(window)->IsFlagSet(mask); }
 
 } // namespace
 
@@ -1064,7 +1077,7 @@ uint32_t WindowPropertyUint32(cIGZUnknown *window, uint32_t id)
 {
     uint32_t value = 0;
     HeldVariant held;
-    if (RawSlot<126, bool>(window, id, &held.mVariant)) held.mVariant->GetValUint32(&value);
+    if (As<ifaces::cIGZWin>(window)->GetProperty(id, &held.mVariant)) held.mVariant->GetValUint32(&value);
     return value;
 }
 
@@ -1073,7 +1086,7 @@ uint32_t WindowPropertyUint32(cIGZUnknown *window, uint32_t id)
 void SetWindowPropertyUint32(cIGZUnknown *window, uint32_t id, uint32_t value)
 {
     HeldVariant held;
-    if (!RawSlot<126, bool>(window, id, &held.mVariant)) {
+    if (!As<ifaces::cIGZWin>(window)->GetProperty(id, &held.mVariant)) {
         cIGZVariant *const made = new (std::nothrow) cRZVariant;
         if (made != held.mVariant) {
             if (made) made->AddRef();
@@ -1083,7 +1096,7 @@ void SetWindowPropertyUint32(cIGZUnknown *window, uint32_t id, uint32_t value)
         }
         // ORIGINAL-BUG: a failed allocation leaves no variant, and the store goes through the null pointer.
         held.mVariant->SetValUint32(value);
-        RawSlot<127>(window, id, held.mVariant);
+        As<ifaces::cIGZWin>(window)->SetProperty(id, held.mVariant);
     } else {
         held.mVariant->SetValUint32(value);
     }
@@ -1100,18 +1113,18 @@ bool __cdecl cDisplayListDynamicRenderStrategy::OpaqueUICallback(cIGZUnknown *, 
     const uint8_t flag = *flagPtr;
     if (!WindowFlag(window, kFlagVisible)) return true;
     const uint32_t state = WindowPropertyUint32(window, kOpaqueProperty);
-    if (WindowFlag(window, kFlagTracked) & static_cast<uint8_t>(state) & 1u)
-        RawSlot<83>(window, kFlagOpaqueUI, static_cast<uint32_t>(flag)); // the flag's byte as the bool
+    if (WindowFlag(window, kFlagTracked) & ((state & 1u) != 0))
+        As<ifaces::cIGZWin>(window)->SetFlag(kFlagOpaqueUI, static_cast<uint32_t>(flag)); // the flag's byte as the bool
     if (WindowFlag(window, kFlagOpaque)) {
         if (flag) {
-            RawSlot<83>(window, kFlagOpaque, 0u);
+            As<ifaces::cIGZWin>(window)->SetFlag(kFlagOpaque, 0u);
             SetWindowPropertyUint32(window, kOpaqueProperty, state | 4u);
         }
     } else if (!flag && (state & 4u)) {
-        RawSlot<83>(window, kFlagOpaque, 1u);
+        As<ifaces::cIGZWin>(window)->SetFlag(kFlagOpaque, 1u);
     }
-    if (RawSlot<15, uint32_t>(window) != 0 &&
-        !RawSlot<37, uint8_t>(window, kOpaqueUIWindowId, reinterpret_cast<void *>(&OpaqueUICallback), flagPtr))
+    if (As<ifaces::cIGZWin>(window)->GetChildCount() != 0 &&
+        !As<ifaces::cIGZWin>(window)->VisitChildren(kOpaqueUIWindowId, ChildVisitorWord(&OpaqueUICallback), flagPtr))
         return false;
     return true;
 }
@@ -1190,8 +1203,7 @@ bool DrawItemPixelRect(int32_t *out, const int32_t *pixelRect, nGZSceneGraph::Pa
         placement = &record->mPlacement;
     } else {
         auto *const geometry = static_cast<nGZSceneGraph::cIGeometryRender *>(item->mGeometry);
-        const uint32_t *const info = geometry->GetDrawInfo(static_cast<uint16_t>(item->mSubKey)); // receiver: cIGeometryRender
-        box = &reinterpret_cast<const nGZSceneGraph::GeometrySubset *>(info)->mBounds;
+        box = &geometry->GetSubset(static_cast<uint16_t>(item->mSubKey))->mBounds; // receiver: cIGeometryRender
         placement = static_cast<const AffineTransform3 *>(item->mPlacement);
     }
     float frame[16], matrix[16], lo[3], hi[3];
@@ -1205,7 +1217,7 @@ bool DrawItemPixelRect(int32_t *out, const int32_t *pixelRect, nGZSceneGraph::Pa
         out[3] = Ceil(hi[1]);
         return IntersectRect(out, out, pixelRect);
     }
-    CopyRect(out, GameAddress<int32_t>(kEmptyRectCell));
+    CopyRect(out, kEmptyRect);
     return false;
 }
 
@@ -1249,7 +1261,7 @@ void DynamicStrategyTable::Collect(nGZSceneGraph::Pass *pass, const nGZSceneGrap
                                    bool gather, uint32_t clearMode, const int32_t *pixelRect, bool useRecords)
 {
     const uint32_t last = mFrame - 1;
-    const uint32_t slots = RawSlot<41, uint32_t>(pass->mOwner); // receiver: cIDisplayList (GetSlotCount)
+    const uint32_t slots = As<ifaces::cIDisplayList>(pass->mOwner)->GetSlotCount(); // receiver: cIDisplayList (GetSlotCount)
     mRecords.resize(slots);
     mVisible.clear();
     mVisible.resize(std::max<size_t>(mLastVisible.size(), (slots + 31u) >> 5), 0u);
@@ -1314,7 +1326,7 @@ void DynamicStrategyTable::Collect(nGZSceneGraph::Pass *pass, const nGZSceneGrap
                 if (changed) {
                     if (record.mDrawn) Push(record.mRect);
                     if (visible) Push(rect);
-                } else if (record.mDrawn && mDebug && record.mFlag1c) {
+                } else if (record.mDrawn && mDebug && record.mChanged) {
                     Push(record.mRect);
                 }
             }
@@ -1324,11 +1336,11 @@ void DynamicStrategyTable::Collect(nGZSceneGraph::Pass *pass, const nGZSceneGrap
         record.mSortKey = item->mSortKey;
         record.mDrawn = visible;
         record.mFrame = mFrame;
-        record.mFlag1c = changed;
-        record.mFlag1d = 0;
-        record.mFlag20 = even;
-        record.mFlag1f = changed;
-        record.mUnknown21 = even && !changed;
+        record.mChanged = changed;
+        record.mMarked = 0;
+        record.mMaterialSorted = even;
+        record.mRectRecomputed = changed;
+        record.mSortedUnchanged = even && !changed;
         record.mSecond = side;
         mRecordArea += RectArea(rect);
     }
@@ -1377,7 +1389,7 @@ void DynamicStrategyHelper::Add(const int32_t *rect)
 
 // 0x375a20: the entry (inserted when new) of this frame's map rewritten whole. The game stores its two pad bytes from
 // its stack; ours are zero (nothing reads them).
-void DynamicStrategyHelper::Record(uint32_t id, const int32_t *rect, uint8_t dirty, uint8_t opaque)
+void DynamicStrategyHelper::Record(uint32_t style, const int32_t *rect, uint8_t dirty, uint8_t opaque)
 {
     DynamicWindowEntry entry{};
     CopyRect(entry.mRect, rect);
@@ -1385,10 +1397,10 @@ void DynamicStrategyHelper::Record(uint32_t id, const int32_t *rect, uint8_t dir
     entry.mDirty = dirty;
     entry.mOpaque = opaque;
     mRecordedArea += RectArea(rect);
-    std::memcpy(&(*mMap14)[id], &entry, sizeof entry);
+    (*mWindows)[style] = entry;
 }
 
-// 0x370cd0: the window's screen rectangle, id and opacity. A window last frame's map does not have is added and
+// 0x370cd0: the window's screen rectangle, style (the maps' key) and opacity. A window last frame's map does not have is added and
 // recorded dirty. One it has gets its entry's frame set to this one (in last frame's map), then is added when its
 // property's bit 1 is set or it moved (its old rectangle too when it differs), or else when its opacity changed or it
 // is transparent and renderOpaqueUI is off or its property's bit 0 set (with the debug drawing on, its old rectangle
@@ -1397,21 +1409,21 @@ void DynamicStrategyHelper::Window(cIGZUnknown *window)
 {
     int32_t rect[4];
     WindowScreenRect(window, rect);
-    const uint32_t id = WindowId(window);
+    const uint32_t style = WindowStyle(window);
     const uint8_t opaque = WindowOpaque(window);
-    const Map::iterator found = mMap10->find(id);
-    if (found == mMap10->end()) {
+    const Map::iterator found = mLastWindows->find(style);
+    if (found == mLastWindows->end()) {
         Add(rect);
-        Record(id, rect, 1, opaque);
+        Record(style, rect, 1, opaque);
         return;
     }
-    DynamicWindowEntry &entry = reinterpret_cast<DynamicWindowEntry &>(found->second);
+    DynamicWindowEntry &entry = found->second;
     entry.mFrame = mFrame;
     const uint8_t wasDirty = entry.mDirty;
     const uint8_t wasOpaque = entry.mOpaque;
     const bool moved = !SameRect(rect, entry.mRect);
     const uint32_t property = WindowPropertyUint32(window, kOpaqueProperty);
-    const bool redrawTransparent = !mFlagC || (property & kPropertyRedrawTransparent);
+    const bool redrawTransparent = !mRenderOpaqueUI || (property & kPropertyRedrawTransparent);
     uint8_t dirty = 0;
     if ((property & kPropertyRedraw) || moved) {
         if (!SameRect(entry.mRect, rect)) Add(entry.mRect);
@@ -1424,7 +1436,7 @@ void DynamicStrategyHelper::Window(cIGZUnknown *window)
             dirty = 1;
         }
     }
-    Record(id, rect, dirty, opaque);
+    Record(style, rect, dirty, opaque);
 }
 
 // 0x3702c0: the area sums zeroed; the window manager (from the framework) asked for its main window, whose slot 37
@@ -1438,13 +1450,13 @@ void DynamicStrategyHelper::CollectWindows()
         ScopedRef mRef{nullptr};
         ~HeldManager() { mRef.ReleaseObject(); }
     } manager;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kWinMgrId, cIGZWinMgr::kIid, &manager.mRef.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kWinMgrId, cIGZWinMgr::kIid, &manager.mRef.mObject);
     // ORIGINAL-BUG: no window manager (no framework, or no such service) is not checked: the call goes through null.
     cIGZUnknown *const window = static_cast<cIGZWinMgr *>(manager.mRef.mObject)->GetMainWindow();
-    RawSlot<37, bool>(window, kOpaqueUIWindowId, reinterpret_cast<void *>(&WindowCallback), this); // receiver: cGZWin::vf37 0x930cff (ret 0xc)
-    for (const auto &seen : *mMap10) {
-        const DynamicWindowEntry &entry = reinterpret_cast<const DynamicWindowEntry &>(seen.second);
+    As<ifaces::cIGZWin>(window)->VisitChildren(kOpaqueUIWindowId, ChildVisitorWord(&WindowCallback), this);
+    for (const auto &seen : *mLastWindows) {
+        const DynamicWindowEntry &entry = seen.second;
         if (entry.mFrame != mFrame) Add(entry.mRect);
     }
 }
@@ -1452,7 +1464,7 @@ void DynamicStrategyHelper::CollectWindows()
 // 0x372480.
 std::vector<DynamicWords16> *DynamicStrategyHelper::Collect()
 {
-    mByte24 = 1;
+    mCollected = 1;
     mItems.clear();
     CollectWindows();
     return &mItems;
@@ -1464,8 +1476,8 @@ bool __cdecl DynamicStrategyHelper::WindowCallback(cIGZUnknown *, uint32_t, cIGZ
 {
     if (!WindowFlag(window, kFlagVisible)) return true;
     if (!WindowFlag(window, kFlagUnrecorded)) helper->Window(window);
-    if (RawSlot<15, uint32_t>(window) != 0 && // receiver: cGZWin (slot 15, the child count)
-        !RawSlot<37, uint8_t>(window, kOpaqueUIWindowId, reinterpret_cast<void *>(&WindowCallback), helper)) // receiver: cGZWin::vf37 0x930cff (ret 0xc)
+    if (As<ifaces::cIGZWin>(window)->GetChildCount() != 0 && // receiver: cGZWin (slot 15, the child count)
+        !As<ifaces::cIGZWin>(window)->VisitChildren(kOpaqueUIWindowId, ChildVisitorWord(&WindowCallback), helper))
         return false;
     return true;
 }
@@ -1474,11 +1486,11 @@ bool __cdecl DynamicStrategyHelper::WindowCallback(cIGZUnknown *, uint32_t, cIGZ
 // its x, asked in that order).
 void WindowScreenRect(cIGZUnknown *window, int32_t *out)
 {
-    RawSlot<55>(window, out); // receiver: cGZWin (slot 55, the window's rectangle)
-    for (cIGZUnknown *parent = RawSlot<11, cIGZUnknown *>(window); parent; // receiver: cGZWin (slot 11, the parent)
-         parent = RawSlot<11, cIGZUnknown *>(parent)) {                    // receiver: cGZWin (slot 11, the parent)
-        const int32_t dy = RawSlot<52, int32_t>(parent); // receiver: cGZWin (slot 52, y)
-        const int32_t dx = RawSlot<51, int32_t>(parent); // receiver: cGZWin (slot 51, x)
+    As<ifaces::cIGZWin>(window)->GetArea(out); // receiver: cGZWin (slot 55, the window's rectangle)
+    for (cIGZUnknown *parent = static_cast<cIGZUnknown *>(As<ifaces::cIGZWin>(window)->GetParent()); parent; // receiver: cGZWin (slot 11, the parent)
+         parent = static_cast<cIGZUnknown *>(As<ifaces::cIGZWin>(parent)->GetParent())) {                    // receiver: cGZWin (slot 11, the parent)
+        const int32_t dy = As<ifaces::cIGZWin>(parent)->GetTop(); // receiver: cGZWin (slot 52, y)
+        const int32_t dx = As<ifaces::cIGZWin>(parent)->GetLeft(); // receiver: cGZWin (slot 51, x)
         out[0] = static_cast<int32_t>(uint32_t(out[0]) + uint32_t(dx));
         out[2] = static_cast<int32_t>(uint32_t(out[2]) + uint32_t(dx));
         out[1] = static_cast<int32_t>(uint32_t(out[1]) + uint32_t(dy));
@@ -1487,9 +1499,9 @@ void WindowScreenRect(cIGZUnknown *window, int32_t *out)
 }
 
 // 0x3726f0: the game's body is a tail jump to the window's slot 80 (jmp [eax+0x140]).
-uint32_t WindowId(cIGZUnknown *window)
+uint32_t WindowStyle(cIGZUnknown *window)
 {
-    return RawSlot<80, uint32_t>(window); // receiver: cGZWin (slot 80, the id)
+    return As<ifaces::cIGZWin>(window)->GetStyle();
 }
 
 // 0x3738b0: opaque unless flagged 0x20 with a fill colour (slot 125, asked with opaque black) not fully opaque; a
@@ -1499,7 +1511,7 @@ bool WindowOpaque(cIGZUnknown *window)
     bool opaque = true;
     if (WindowFlag(window, kFlagOpaque)) {
         uint32_t color = kOpaqueBlack;
-        RawSlot<125>(window, &color); // receiver: cGZWin (slot 125, the fill colour)
+        As<ifaces::cIGZWin>(window)->GetTag(&color); // receiver: cGZWin (slot 125, the fill colour)
         opaque = (color >> 24) == 0xffu;
     }
     if (WindowFlag(window, kFlagOpaqueUI)) return opaque;
@@ -1507,19 +1519,9 @@ bool WindowOpaque(cIGZUnknown *window)
 }
 
 namespace {
-// std::list's node (MSVC): AddRect may write the union into the sentinel's value storage, which only the raw layout
-// reaches (the storage is allocated with the sentinel and never constructed).
-struct RectListNode {
-    RectListNode *mNext;
-    RectListNode *mPrev;
-    DynamicWords16 mValue;
-};
-static_assert(sizeof(RectListNode) == 0x18, "the game's list node (new 0x18)");
-
-DynamicWords16 *SentinelValue(std::list<DynamicWords16> *list)
-{
-    return &(*reinterpret_cast<RectListNode **>(list))->mValue;
-}
+// AddRect may write the union into the sentinel's value storage (allocated with the sentinel, never constructed),
+// reached through MSVC's end iterator: dereferencing end() is not allowed.
+DynamicWords16 *SentinelValue(std::list<DynamicWords16> *list) { return &list->end()._Ptr->_Myval; }
 } // namespace
 
 // 0x370470: for each element, the score = the rectangle's area + the element's - their union's (the least wasted
@@ -1568,7 +1570,7 @@ void cDisplayListDynamicRenderStrategy::AddRect(std::list<DynamicWords16> *list,
 // more dirty-rect frames (mFrames). In the dirty-rect mode with the dirty-rect drawing allowed, the helper's UI
 // rectangles are collected (renderOpaqueUI handed to it) and, gathering, each clipped to the pass's pixels merged into
 // mRects. The table's rectangles (Update) follow, gathering, by side (modes 0 and 1: the table's bit per rectangle,
-// set for mTurboRects; mode 2 all mRects), then the censor's (0x377f50, with the frame state's mRects54) that meet
+// set for mTurboRects; mode 2 all mRects), then the censor's (0x377f50, with the frame state's mFrameRects) that meet
 // the pass's pixels, clipped to them, into mTurboRects in mode 1 and mRects otherwise.
 void cDisplayListDynamicRenderStrategy::UpdateDirtyRects(nGZSceneGraph::Pass *pass,
                                                          const nGZSceneGraph::DrawItem *items, uint32_t count,
@@ -1577,7 +1579,7 @@ void cDisplayListDynamicRenderStrategy::UpdateDirtyRects(nGZSceneGraph::Pass *pa
     const DynamicStrategyState *const state = mState;
     const bool gather = state->mFrames >= 2;
     if (mDirtyRects && state->mMode == DynamicStrategyState::kDirtyRects) {
-        mHelper->mFlagC = mRenderOpaqueUI;
+        mHelper->mRenderOpaqueUI = mRenderOpaqueUI;
         const std::vector<DynamicWords16> *const ui = mHelper->Collect();
         if (gather) {
             for (const DynamicWords16 &r : *ui) {
@@ -1633,21 +1635,18 @@ using nGZGraphic4::cIDraw2D;
 
 // The outlines' colours: the brush's outline colour (slot 5) and fill colour (slot 6) per kind, from game cells; the
 // kinds 1, 2, 4 and 0x10 build their fill colours from a byte cell (the alpha) and a constant.
-constexpr uint32_t kOutlineAllCell = 0x100902c, kOutlineFillCell = 0x10d9cd4;
-constexpr uint32_t kOutlineKind2Cell = 0x1009024, kOutlineKind4Cell = 0x1009034;
-constexpr uint32_t kOutlineRectsCell = 0x1009014, kOutlineBoundsCell = 0x100901c;
-constexpr uint32_t kAlphaKind2Cell = 0x10091dc, kAlphaKind4Cell = 0x10091e0, kAlphaKind1Cell = 0x10091e4,
-                   kAlphaKind10Cell = 0x10091e8;
+// The outlines' colours (ARGB; 0x100902c, 0x10d9cd4, 0x1009024, 0x1009034, 0x1009014, 0x100901c) and the fills' alphas
+// (0x10091dc, 0x10091e0, 0x10091e4, 0x10091e8), constants of the image.
+constexpr uint32_t kColourAll = 0xff00ff00u, kColourNoFill = 0, kColourChanged = 0xffff0000u,
+                   kColourMarked = 0xff0000ffu, kColourRects = 0xffffffffu, kColourBounds = 0xffff00ffu;
+constexpr uint32_t kAlphaChanged = 0x0c, kAlphaMarked = 0x08, kAlphaLast = 0x0c, kAlphaNew = 0x18;
 constexpr uint32_t kOutlinePixelsColor = 0xffffff00;
 // dirtyRectsDebug 2's flags: when the byte cell is set, the mode's flags are stored in the two cells (first sweep,
 // second sweep) the drawing then uses; otherwise whatever they held.
-constexpr uint32_t kOutlineCellsEnabled = 0x10091c8, kOutlineFlags0Cell = 0x10d9d1c, kOutlineFlags1Cell = 0x10d9d20;
 
 // The outline kinds (bits of a sweep's flags).
-constexpr uint32_t kOutlineLast = 1, kOutlineFlag1c = 2, kOutlineFlag1d = 4, kOutlineFlag20 = 8, kOutlineNew = 0x10;
+constexpr uint32_t kOutlineLast = 1, kOutlineChanged = 2, kOutlineMarked = 4, kOutlineMaterialSorted = 8, kOutlineNew = 0x10;
 constexpr uint32_t kOutlineRects = 0x100, kOutlineBounds = 0x200, kOutlinePixels = 0x400, kOutlineAll = 0x40000000;
-
-uint8_t GameByte(uint32_t rva) { return *GameAddress<uint8_t>(rva); }
 
 // The outline drawer (the original's is a stack object): the Draw2D, the brush, the rectangles' scale, the frame
 // state's table, the helper's maps (none in the dirty-rect surfaces' mode), the frame's rectangle list, bounds and
@@ -1682,45 +1681,44 @@ struct OutlineDrawer {
     // 0x3753c0: the brush's colours for a kind (nothing for other kinds).
     void Colour(uint32_t kind) const
     {
-        const auto cell = [](uint32_t rva) { return GameAddress<uint32_t>(rva); };
         uint32_t word;
         switch (kind) {
         case kOutlineAll:
-            mBrush->SetOutlineColor(cell(kOutlineAllCell));
-            mBrush->SetFillColor(cell(kOutlineFillCell));
+            mBrush->SetOutlineColor(&kColourAll);
+            mBrush->SetFillColor(&kColourNoFill);
             break;
-        case kOutlineFlag1c:
-            mBrush->SetOutlineColor(cell(kOutlineKind2Cell));
-            word = static_cast<uint32_t>(GameByte(kAlphaKind2Cell)) << 24 | 0x400000u;
+        case kOutlineChanged:
+            mBrush->SetOutlineColor(&kColourChanged);
+            word = kAlphaChanged << 24 | 0x400000u;
             mBrush->SetFillColor(&word);
             break;
         case kOutlineLast:
-            mBrush->SetOutlineColor(cell(kOutlineKind2Cell));
-            word = static_cast<uint32_t>(GameByte(kAlphaKind1Cell)) << 24 | 0x400000u;
+            mBrush->SetOutlineColor(&kColourChanged);
+            word = kAlphaLast << 24 | 0x400000u;
             mBrush->SetFillColor(&word);
             break;
-        case kOutlineFlag1d:
-            mBrush->SetOutlineColor(cell(kOutlineKind4Cell));
-            word = static_cast<uint32_t>(GameByte(kAlphaKind4Cell)) << 24 | 0x40u;
+        case kOutlineMarked:
+            mBrush->SetOutlineColor(&kColourMarked);
+            word = kAlphaMarked << 24 | 0x40u;
             mBrush->SetFillColor(&word);
             break;
         case kOutlineRects:
-            mBrush->SetOutlineColor(cell(kOutlineRectsCell));
-            mBrush->SetFillColor(cell(kOutlineFillCell));
+            mBrush->SetOutlineColor(&kColourRects);
+            mBrush->SetFillColor(&kColourNoFill);
             break;
         case kOutlineBounds:
-            mBrush->SetOutlineColor(cell(kOutlineBoundsCell));
-            mBrush->SetFillColor(cell(kOutlineFillCell));
+            mBrush->SetOutlineColor(&kColourBounds);
+            mBrush->SetFillColor(&kColourNoFill);
             break;
         case kOutlinePixels:
             word = kOutlinePixelsColor;
             mBrush->SetOutlineColor(&word);
-            mBrush->SetFillColor(cell(kOutlineFillCell));
+            mBrush->SetFillColor(&kColourNoFill);
             break;
         case kOutlineNew: // the same word for both, its alpha read again for the fill
-            word = static_cast<uint32_t>(GameByte(kAlphaKind10Cell)) << 24 | 0x400040u;
+            word = kAlphaNew << 24 | 0x400040u;
             mBrush->SetOutlineColor(&word);
-            word = static_cast<uint32_t>(GameByte(kAlphaKind10Cell)) << 24 | 0x400040u;
+            word = kAlphaNew << 24 | 0x400040u;
             mBrush->SetFillColor(&word);
             break;
         default: break;
@@ -1736,11 +1734,11 @@ struct OutlineDrawer {
         if (!record.mDrawn) return;
         bool value;
         switch (kind) {
-        case kOutlineFlag20: value = record.mFlag20 != 0; break;
+        case kOutlineMaterialSorted: value = record.mMaterialSorted != 0; break;
         case kOutlineLast: value = record.mFrame == mFrame - 1; break;
-        case kOutlineFlag1c: value = record.mFlag1c != 0; break;
-        case kOutlineFlag1d: value = record.mFlag1d != 0; break;
-        case kOutlineNew: value = record.mFlag20 && !record.mFlag1f; break;
+        case kOutlineChanged: value = record.mChanged != 0; break;
+        case kOutlineMarked: value = record.mMarked != 0; break;
+        case kOutlineNew: value = record.mMaterialSorted && !record.mRectRecomputed; break;
         default: return;
         }
         if (Choose(value, pass) && record.mSecond == mSecond) Rect(record.mRect);
@@ -1753,20 +1751,20 @@ struct OutlineDrawer {
             if (mFrame - record.mFrame <= 1) Record(record, kind, pass);
     }
 
-    // 0x3715b0: a helper map's value filled: kind 1 when not seen this frame (its word 4), kind 2 by its byte at +0x14.
-    void MapValue(const DynamicWords24 &value, uint32_t kind, uint32_t pass) const
+    // 0x3715b0: a helper map's value filled: kind 1 when not seen this frame (its mFrame), kind 2 by its mDirty.
+    void MapValue(const DynamicWindowEntry &value, uint32_t kind, uint32_t pass) const
     {
         bool chosen;
-        if (kind == kOutlineLast) chosen = value.w[4] != mFrame;
-        else if (kind == kOutlineFlag1c) chosen = static_cast<uint8_t>(value.w[5]) != 0;
+        if (kind == kOutlineLast) chosen = value.mFrame != mFrame;
+        else if (kind == kOutlineChanged) chosen = value.mDirty != 0;
         else return;
-        if (Choose(chosen, pass)) Rect(value.w);
+        if (Choose(chosen, pass)) Rect(value.mRect);
     }
 
     // 0x371930: kind 1 through the last frame's map, the others through the frame's (in the maps' list order).
     void Map(uint32_t kind, uint32_t pass) const
     {
-        const DynamicStrategyHelper::Map &map = *(kind == kOutlineLast ? mHelper->mMap10 : mHelper->mMap14);
+        const DynamicStrategyHelper::Map &map = *(kind == kOutlineLast ? mHelper->mLastWindows : mHelper->mWindows);
         for (const auto &entry : map) MapValue(entry.second, kind, pass);
     }
 
@@ -1784,11 +1782,11 @@ struct OutlineDrawer {
         if (flags & kOutlineAll) {
             Colour(kOutlineAll);
             if (mTable) {
-                Records(kOutlineFlag1c, pass == 0 ? 1u : 0u);
-                Records(kOutlineFlag1c, pass);
+                Records(kOutlineChanged, pass == 0 ? 1u : 0u);
+                Records(kOutlineChanged, pass);
             }
         }
-        for (const uint32_t kind : {kOutlineFlag1c, kOutlineFlag1d, kOutlineLast, kOutlineFlag20, kOutlineNew})
+        for (const uint32_t kind : {kOutlineChanged, kOutlineMarked, kOutlineLast, kOutlineMaterialSorted, kOutlineNew})
             if (flags & kind) Kind(kind, pass);
         if (flags & kOutlineRects) {
             Colour(kOutlineRects);
@@ -1821,26 +1819,26 @@ void cDisplayListDynamicRenderStrategy::DrawOutlines(DynamicStrategyState *state
     if (state->mFrames == 0 || state->mFrames == 1) return;
     cIDraw2D *const draw = Draw2D();
     draw->PushClipOrigin(0, 0, false, 0.5f);
-    auto *const brush = static_cast<nGZGraphic4::cIOutlineColorBrush *>(mDirector14.Get());
+    auto *const brush = static_cast<nGZGraphic4::cIOutlineColorBrush *>(mOutlineBrush.Get());
     draw->SetMaterial(brush);
     OutlineDrawer drawer{draw, brush, 1.0f, 1.0f, table, helper, rects, {}, {}, mFrame, static_cast<uint8_t>(second)};
     CopyRect(drawer.mBounds, bounds);
     CopyRect(drawer.mPixels, pixels);
     if (mDebugMode == 1) {
         uint32_t flags = 0;
-        if (state->mMode == DynamicStrategyState::kDirtyRects) flags = kOutlineFlag1c;
+        if (state->mMode == DynamicStrategyState::kDirtyRects) flags = kOutlineChanged;
         else if (state->mMode == DynamicStrategyState::kDirtySurfaces)
-            flags = mByte79 ? 0x703u : 0x503u; // kinds 1 and 2, the rectangles, pixels (and bounds)
+            flags = mScissorApplied ? 0x703u : 0x503u; // kinds 1 and 2, the rectangles, pixels (and bounds)
         drawer.Draw(flags, 0);
         drawer.Draw(0, 1);
     } else if (mDebugMode == 2 && (state->mMode == DynamicStrategyState::kDirtyRects ||
                                    state->mMode == DynamicStrategyState::kDirtySurfaces)) {
-        uint32_t *const flags0 = GameAddress<uint32_t>(kOutlineFlags0Cell);
-        uint32_t *const flags1 = GameAddress<uint32_t>(kOutlineFlags1Cell);
-        if (GameByte(kOutlineCellsEnabled)) {
+        uint32_t *const flags0 = &SweepOutlineKinds(0);
+        uint32_t *const flags1 = &SweepOutlineKinds(1);
+        if (OutlineKindsSwitch()) {
             *flags1 = 0;
-            *flags0 = state->mMode == DynamicStrategyState::kDirtyRects ? kOutlineFlag1c
-                                                                         : 0x40000507u | (mByte79 ? 0x200u : 0u);
+            *flags0 = state->mMode == DynamicStrategyState::kDirtyRects ? kOutlineChanged
+                                                                         : 0x40000507u | (mScissorApplied ? 0x200u : 0u);
         }
         drawer.Draw(*flags0, 0);
         drawer.Draw(*flags1, 1);
@@ -1857,18 +1855,18 @@ namespace {
 void RestoreOverlayStates(nGZSceneGraph::Pass *pass)
 {
     using namespace nGZGraphic4;
-    auto stencil = Command<cStencilState>(0x16, GameAddress<void>(cStencilState::kVTable));
+    auto stencil = nGZGraphic4::cStateHeader::Make<cStencilState>(0x16);
     stencil.mEnabled = 0;
-    stencil.mReference = 0xffffffffu;
+    stencil.mWriteMask = 0xffffffffu;
     Apply(pass->mDeviceState, &stencil);
-    auto operation = Command<cStencilOperationState>(0x18, GameAddress<void>(cStencilOperationState::kVTable));
+    auto operation = nGZGraphic4::cStateHeader::Make<cStencilOperationState>(0x18);
     Apply(pass->mDeviceState, &operation);
-    auto depth = Command<cDepthTestState>(0x14, GameAddress<void>(cDepthTestState::kVTable));
+    auto depth = nGZGraphic4::cStateHeader::Make<cDepthTestState>(0x14);
     depth.mTestEnabled = 1;
     depth.mWriteEnabled = 1;
     Apply(pass->mDeviceState, &depth);
-    auto colour = Command<cColorWriteEnableState>(7, GameAddress<void>(cColorWriteEnableState::kVTable));
-    colour.mMask = 0x0f0f0f0fu;
+    auto colour = nGZGraphic4::cStateHeader::Make<cColorWriteEnableState>(7);
+    colour.mMasks = {{0x0f, 0x0f, 0x0f, 0x0f}};
     Apply(pass->mDeviceState, &colour);
 }
 
@@ -1893,35 +1891,35 @@ void cDisplayListDynamicRenderStrategy::DrawDebugOverlay(nGZSceneGraph::Pass *pa
     cIDraw2D *const draw = Draw2D();
     draw->PushClipOrigin(0, 0, false, 1.0f);
     const uint32_t colour = kOverlayColor;
-    static_cast<cIColorBrush *>(mDirector10.Get())->SetColor(0, &colour);
-    draw->SetMaterial(static_cast<cIColorBrush *>(mDirector10.Get()));
+    static_cast<cIColorBrush *>(mColorBrush.Get())->SetColor(0, &colour);
+    draw->SetMaterial(static_cast<cIColorBrush *>(mColorBrush.Get()));
 
     cISurface *const depthSurface = surface->GetDepthSurface();
-    auto targets = Command<cRenderTargetsState>(0, cRenderTargetsState::VTable());
+    auto targets = nGZGraphic4::cStateHeader::Make<cRenderTargetsState>(0);
     targets.mTargets.surface[0] = backbuffer->GetColorSurface();
     targets.mDepthTarget = depthSurface;
     Apply(pass->mDeviceState, &targets);
     pass->mTextureCount = 1;
     pass->mTextures[0] = backbuffer->GetColorSurface();
-    pass->mTextureRef94 = surface->GetDepthSurface();
+    pass->mTextureDepthSurface = surface->GetDepthSurface();
 
-    auto write = Command<cColorWriteEnableState>(7, GameAddress<void>(cColorWriteEnableState::kVTable));
-    write.mMask = 0x0f0f0f0fu;
+    auto write = nGZGraphic4::cStateHeader::Make<cColorWriteEnableState>(7);
+    write.mMasks = {{0x0f, 0x0f, 0x0f, 0x0f}};
     Apply(pass->mDeviceState, &write);
-    auto stencil = Command<cStencilState>(0x16, GameAddress<void>(cStencilState::kVTable));
+    auto stencil = nGZGraphic4::cStateHeader::Make<cStencilState>(0x16);
     stencil.mEnabled = 1;
-    stencil.mReference = 0xffffffffu;
+    stencil.mWriteMask = 0xffffffffu;
     Apply(pass->mDeviceState, &stencil);
-    auto function = Command<cStencilFunctionState>(0x17, GameAddress<void>(cStencilFunctionState::kVTable));
+    auto function = nGZGraphic4::cStateHeader::Make<cStencilFunctionState>(0x17);
     function.mFunction = 2;
     function.mReference = 0;
     function.mMask = 0xffffffffu;
     Apply(pass->mDeviceState, &function);
-    auto operation = Command<cStencilOperationState>(0x18, GameAddress<void>(cStencilOperationState::kVTable));
+    auto operation = nGZGraphic4::cStateHeader::Make<cStencilOperationState>(0x18);
     Apply(pass->mDeviceState, &operation);
-    auto depth = Command<cDepthTestState>(0x14, GameAddress<void>(cDepthTestState::kVTable));
+    auto depth = nGZGraphic4::cStateHeader::Make<cDepthTestState>(0x14);
     Apply(pass->mDeviceState, &depth);
-    auto depthFunction = Command<cDepthTestFunction>(0x15, GameAddress<void>(cDepthTestFunction::kVTable));
+    auto depthFunction = nGZGraphic4::cStateHeader::Make<cDepthTestFunction>(0x15);
     depthFunction.mFunction = 7;
     Apply(pass->mDeviceState, &depthFunction);
 
@@ -1936,7 +1934,6 @@ namespace {
 
 // .data bytes (zero-filled; nothing in the image writes them) that send a dirty-rect frame from the third on back to
 // the second: 0x374670's and 0x3743e0's.
-constexpr uint32_t kPathRestartCell = 0x10d9d18, kOwnPathRestartCell = 0x10d9d19;
 // The frame counts the paths test: the first frame (draw everything), the second, and from the third on.
 constexpr uint32_t kFirstFrame = 0, kSecondFrame = 1, kDirtyFrames = 2;
 // The clears' flags (D3DCLEAR_ZBUFFER, D3DCLEAR_STENCIL; with D3DCLEAR_TARGET's neighbour 2 the colour-less pair).
@@ -1944,10 +1941,10 @@ constexpr uint32_t kClearDepth = 2, kClearStencil = 4;
 // The modes of DrawItemsBy Present draws with: the late items (post-processing).
 constexpr uint32_t kModeLate = 7;
 
-// The frame's restart: with the cell set, a frame count of two or more set back to one (the second frame).
-void RestartFrames(uint32_t cell, DynamicStrategyState *state)
+// The frame's restart: with its switch set, a frame count of two or more set back to one (the second frame).
+void RestartFrames(uint8_t restart, DynamicStrategyState *state)
 {
-    if (*GameAddress<const uint8_t>(cell) && state->mFrames >= kDirtyFrames) state->mFrames = kSecondFrame;
+    if (restart && state->mFrames >= kDirtyFrames) state->mFrames = kSecondFrame;
 }
 
 } // namespace
@@ -1981,8 +1978,7 @@ void cDisplayListDynamicRenderStrategy::PresentRegistered()
     const uint32_t width = mFinal->GetWidth();   // receiver: cTSRenderSurfaceImpl (0x147d00, ret 0)
     const RECT whole{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     nGZGraphic4::cISurface *const colour = mFinal->GetColorSurface(); // receiver: cTSRenderSurfaceImpl (0x149cf0, ret 0)
-    for (void *const entry : mRegistered) {
-        DynamicRegisteredItem *const item = static_cast<DynamicRegisteredItem *>(entry);
+    for (DynamicRegisteredItem *const item : mRegistered) {
         if (!item->mSurface->IsCreated()) continue; // receiver: cISurface (shared_vf_1624f0, slot 6, ret 0)
         if (!item->mPending) continue;
         // receiver: cISurface (shared_vf_161120, slot 17, ret 0xc)
@@ -2047,7 +2043,7 @@ void cDisplayListDynamicRenderStrategy::Present(nGZSceneGraph::Pass *pass)
             cIDraw2D *const draw = Draw2D();
             nGZGraphic4::cIColorBrush *brush = nullptr;
             // receiver: cIGZCOM (slot 3); the result is not checked, as the original's
-            Com()->GetClassObject(kDirector10Class, kDirector10Iid, reinterpret_cast<void **>(&brush));
+            GZCOM()->GetClassObject(kColorBrushClass, kColorBrushIid, reinterpret_cast<void **>(&brush));
             brush->Resize(1);               // receiver: nGZGraphic4::cColorBrush (0x153fe0, ret 4)
             draw->SetMaterial(brush);       // receiver: nGZGraphic4::cDraw2D (0x151ad0)
             draw->PushClipOrigin(0, 0, false, 0.5f); // receiver: nGZGraphic4::cDraw2D (0x151350)
@@ -2098,7 +2094,7 @@ void cDisplayListDynamicRenderStrategy::DrawSide(nGZSceneGraph::Pass *pass, uint
 void cDisplayListDynamicRenderStrategy::DrawPath(nGZSceneGraph::Pass *pass, nGZSceneGraph::DrawItem *items,
                                                  uint32_t count)
 {
-    RestartFrames(kPathRestartCell, mState);
+    RestartFrames(PathRestartSwitch(), mState);
     HeldSettings settings;
     const bool zeroFrame = ReadBool(settings.Get(), "zeroFrameRectUpdate", 0) != 0;
     bool whole = false;
@@ -2155,17 +2151,18 @@ void cDisplayListDynamicRenderStrategy::DrawOwnPath(nGZSceneGraph::Pass *pass, n
                                                     uint32_t count)
 {
     using nGZGraphic4::cViewportState;
-    RestartFrames(kOwnPathRestartCell, mState);
+    RestartFrames(OwnPathRestartSwitch(), mState);
     // ORIGINAL-BUG: the original leaves the whole viewport's depth range (+0x18 / +0x1c) as the stack held it, so the
     // device gets (and mViewport keeps) leftover words there; ours are 0.
-    cViewportState whole = Command<cViewportState>(kViewportId, cViewportState::VTable());
+    cViewportState whole = nGZGraphic4::cStateHeader::Make<cViewportState>(kViewportId);
     whole.mX = 0;
     whole.mY = 0;
-    whole.mWidth = kOneBits;
-    whole.mHeight = kOneBits;
+    whole.mWidth = 1.0f;
+    whole.mHeight = 1.0f;
     mViewport.mId = kViewportId;
     mViewport.mSize = static_cast<uint16_t>(sizeof(cViewportState));
-    std::memcpy(&mViewport.mX, pass->mViewportMin, 4 * sizeof(uint32_t)); // the corners, +0x84 / +0x8c, as one copy
+    std::memcpy(&mViewport.mX, pass->mViewportMin, sizeof(pass->mViewportMin));
+    std::memcpy(&mViewport.mWidth, pass->mViewportMax, sizeof(pass->mViewportMax));
     mViewport.mMinZ = whole.mMinZ;
     mViewport.mMaxZ = whole.mMaxZ;
 
@@ -2178,7 +2175,7 @@ void cDisplayListDynamicRenderStrategy::DrawOwnPath(nGZSceneGraph::Pass *pass, n
     if (early) {
         MarkRecords(&mRects, pass, false, false, 0);
     } else {
-        nGZGraphic4::cDraw2D::Intersect(reinterpret_cast<cGZRect *>(mBounds), nullptr,
+        nGZGraphic4::cDraw2D::Intersect(reinterpret_cast<cGZRect *>(mBounds),
                                         reinterpret_cast<const cGZRect *>(mBounds),
                                         reinterpret_cast<const cGZRect *>(mPixelRect));
         // The bounds tested again after the marks, as the original reads them.
@@ -2211,13 +2208,15 @@ void cDisplayListDynamicRenderStrategy::AddBox(const nGZCompGeom::BoundBox *box)
     static_cast<cITSDisplayListRenderStrategy *>(mCensor.Get())->AddBox(box);
 }
 
-void cDisplayListDynamicRenderStrategy::Register(void *item)
+void cDisplayListDynamicRenderStrategy::Register(void *registered)
 {
+    auto *const item = static_cast<DynamicRegisteredItem *>(registered);
     if (std::find(mRegistered.begin(), mRegistered.end(), item) == mRegistered.end()) mRegistered.push_back(item);
 }
 
-void cDisplayListDynamicRenderStrategy::Unregister(void *item)
+void cDisplayListDynamicRenderStrategy::Unregister(void *registered)
 {
+    auto *const item = static_cast<DynamicRegisteredItem *>(registered);
     const auto found = std::find(mRegistered.begin(), mRegistered.end(), item);
     if (found != mRegistered.end()) mRegistered.erase(found);
 }
@@ -2228,7 +2227,7 @@ void cDisplayListDynamicRenderStrategy::Unregister(void *item)
 // the debugRenderRes scale (1 with any antialiasing of the back buffer or the targets; the default is 2 with
 // supersampling) and the targets the antialiasing quality, the reflection and post-effects textures the size times the
 // scale when it shrinks, the censor texture a tenth of that, the last texture nothing; then UpdateSurfaces.
-void cDisplayListDynamicRenderStrategy::Slot8()
+void cDisplayListDynamicRenderStrategy::EnsureSurfaces()
 {
     cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
     if (!device || !device->IsDeviceReady()) return;
@@ -2254,7 +2253,7 @@ void cDisplayListDynamicRenderStrategy::Slot8()
         mOceanReflection->Init("", "OceanReflection", true, true, false);
         mPostEffects->Init("postprocessingmaterial", "@@PostEffectsTexture@@", false, true, true);
         mCensorTexture->Init("CensorMaterial", "CensorTexture", false, true, false);
-        mTexture130 = new cTSRenderTextureSurface;
+        mExternalTexture = new cTSRenderTextureSurface;
         mCensor->mTexture = mCensorTexture;
     }
     if (mBackbuffer->InMultisampleChange()) return;
@@ -2305,7 +2304,7 @@ void cDisplayListDynamicRenderStrategy::Slot8()
             ToUnsigned(static_cast<float>(static_cast<int32_t>(otherHeight)) * kCensorScale);
         const uint32_t censorWidth = ToUnsigned(static_cast<float>(static_cast<int32_t>(otherWidth)) * kCensorScale);
         SizeAndScale(mCensorTexture, device, censorWidth, censorHeight, otherScale * kCensorScale);
-        mTexture130->Configure(device, 0, 0);
+        mExternalTexture->Configure(device, 0, 0);
         UpdateSurfaces(device);
     }
     settings.ReleaseObject();
@@ -2419,11 +2418,11 @@ void cDisplayListDynamicRenderStrategy::UpdateSurfaces(cIDeviceDX *device)
 
 bool cDisplayListDynamicRenderStrategy::TurboRectSupported(cIDeviceDX *device)
 {
-    // receiver: nGZGraphic4::cPixelFormatsManagerDX (GetDepthStencil 0x15f720, ret 0x10)
     auto *const depthFormat = static_cast<cIPixelFormat *>(
-        RawSlot<11, void *>(nGZGraphic4::GetPixelFormatsManagerCached(), 0x20u, 0x18u, 8u, 0u));
+        static_cast<nGZGraphic4::cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached())
+            ->GetDepthStencil(32, 24, 8, 0));
     auto *const colorFormat = static_cast<cIPixelFormat *>(
-        static_cast<ifaces::cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached())->GetARGB(0x20, 0, 8, 8, 8));
+        static_cast<nGZGraphic4::cIPixelFormatsManager *>(nGZGraphic4::GetPixelFormatsManagerCached())->GetARGB(0x20, 0, 8, 8, 8));
     const bool depthOk = static_cast<cIDeviceEnum *>(device->GetDeviceEnumConst())
                              ->IsDepthFormatSupportedForDisplay(depthFormat, kDepthUsage, colorFormat);
     const bool stencil = As<ifaces::cIPixelFormatDepthStencil>(depthFormat)->GetStencilBits() != 0;
@@ -2510,14 +2509,14 @@ DynamicStrategyState *__cdecl cDisplayListDynamicRenderStrategyAdapters::CreateS
 
 void __fastcall cDisplayListDynamicRenderStrategyAdapters::DestroyState(DynamicStrategyState *self, void *)
 {
-    self->~DynamicStrategyState();
+    self->DynamicStrategyState::~DynamicStrategyState();
 }
 
 // 0x36f5c0's hooked entry (one argument in ecx, the original's thiscall shape), so ClassesRound3's deleting destructor
 // 0x36fbb0 (its own type for the same object) calls the hooked replacement directly.
-void __fastcall DestroyDynamicStrategyState(void *state)
+void __fastcall DestroyDynamicStrategyState(DynamicStrategyState *state)
 {
-    cDisplayListDynamicRenderStrategyAdapters::DestroyState(static_cast<DynamicStrategyState *>(state), nullptr);
+    cDisplayListDynamicRenderStrategyAdapters::DestroyState(state, nullptr);
 }
 
 } // namespace nTSSG

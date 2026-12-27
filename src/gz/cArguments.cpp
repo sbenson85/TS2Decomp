@@ -1,7 +1,7 @@
 // nGZCommandParser::cArguments (src/gz/cArguments.h). RVAs are 1.18.0.187.
 #include "gz/cArguments.h"
 
-#include "gz/CommandParser.h" // ThrowFormatted
+#include "gz/CommandParser.h" // cError
 
 #include <algorithm>
 #include <cstring>
@@ -80,20 +80,20 @@ void cArguments::Parse(const char *text, uint8_t skipFirst, uint8_t caseSensitiv
             if (c == '"') {
                 if (depth == 0 && start != scan) break;
                 do {
-                    if (*++scan == 0) ThrowFormatted("missing end quote");
+                    if (*++scan == 0) throw cError("missing end quote");
                 } while (*scan != '"');
                 if (depth == 0) break;
             } else if (c == '(') {
                 if (depth == 0 && start != scan) break;
                 ++depth;
             } else if (c == ')') {
-                if (depth == 0) ThrowFormatted("unexpected ')'");
+                if (depth == 0) throw cError("unexpected ')'");
                 if (--depth == 0) break;
             } else if (depth == 0 && IsBlank(c)) {
                 break;
             }
         }
-        if (*scan == 0 && depth != 0) ThrowFormatted("missing ')'");
+        if (*scan == 0 && depth != 0) throw cError("missing ')'");
         size_t length = static_cast<size_t>(scan - start);
         if (first == '"' || first == '(') {
             // The quotes or parentheses are not part of the word.
@@ -101,7 +101,7 @@ void cArguments::Parse(const char *text, uint8_t skipFirst, uint8_t caseSensitiv
             ++scan;
             --length;
         }
-        if (first == '-' && length == 1) ThrowFormatted("illegal switch string");
+        if (first == '-' && length == 1) throw cError("illegal switch string");
         char *word = mBuffer.data() + used;
         mArguments.push_back(word);
         if (first == '-' && IsLetter(start[1])) {
@@ -129,7 +129,7 @@ bool cArguments::TakeSwitch(const char *name)
 {
     auto range = std::equal_range(mSwitches.begin(), mSwitches.end(), name, SwitchOrder{mCaseSensitive != 0});
     if (range.first == range.second) return false;
-    if (range.first->count != 0) ThrowFormatted("Not expecting any arguments for switch '%s'", name);
+    if (range.first->count != 0) throw cError("Not expecting any arguments for switch '%s'", name);
     range.first->used = 1;
     return true;
 }
@@ -139,8 +139,8 @@ const char *const *cArguments::TakeSwitchArguments(const char *name, uint32_t *c
     auto range = std::equal_range(mSwitches.begin(), mSwitches.end(), name, SwitchOrder{mCaseSensitive != 0});
     if (range.first == range.second) return nullptr;
     uint32_t given = range.first->count;
-    if (given < least) ThrowFormatted("Expecting at least %d arguments for switch '%s'", least, name);
-    if (given > most) ThrowFormatted("Expecting at most %d arguments for switch '%s'", most, name);
+    if (given < least) throw cError("Expecting at least %d arguments for switch '%s'", least, name);
+    if (given > most) throw cError("Expecting at most %d arguments for switch '%s'", most, name);
     if (count) *count = given;
     range.first->used = 1;
     return mArguments.data() + range.first->first;
@@ -173,8 +173,8 @@ int32_t cArguments::SwitchCount() { return static_cast<int32_t>(mSwitches.size()
 const char *const *cArguments::Positional(uint32_t *count, uint32_t least, uint32_t most)
 {
     uint32_t given = mPositional;
-    if (given < least) ThrowFormatted("Expecting at least %d arguments", least);
-    if (given > most) ThrowFormatted("Expecting at most %d arguments", most);
+    if (given < least) throw cError("Expecting at least %d arguments", least);
+    if (given > most) throw cError("Expecting at most %d arguments", most);
     if (count) *count = given;
     if (mPositional == 0) return nullptr;
     return mArguments.data() + (mSkipFirst != 0 ? 1 : 0);
@@ -210,7 +210,7 @@ void cArguments::CheckSwitchesUsed()
     std::string list;
     for (const Switch &s : mSwitches)
         if (!s.used) list += std::string(" ") + s.name;
-    ThrowFormatted("Unhandled switches: %s", list.c_str());
+    throw cError("Unhandled switches: %s", list.c_str());
 }
 
 // ---- adapters ----

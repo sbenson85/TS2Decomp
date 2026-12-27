@@ -1,6 +1,18 @@
 #include "ts/cTSNeighborhoodInfo.h"
 #include "game/game.h"
 #include "game/vtable.h"
+#include "gz/PadSlots.h"
+#include "gz/cIGZCOM.h"
+#include "gz/cIGZString.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/TokenLanguageService.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
+#include "ifaces/cIGZPersistResource.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSPersistContext.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSStringSet.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
@@ -21,44 +33,18 @@ constexpr uint32_t kResourceInterface = 0xfb4cb0de;
 constexpr uint32_t kResourceClassId = 0xdb4cb0f9;  // what the framework creates for the string table
 constexpr uint32_t kRecordInterface = 0xd21be2b7;
 constexpr uint32_t kRecordManagerId = 0xd0590041;  // asked of the slot-23 service
-constexpr uint32_t kNameFormatRva = 0xdcbe5c;      // the format the record's description is made with (game text)
+constexpr char kRecordNameFormat[] = "WeatherInfo for neighborhood %s"; // the record's own name, never shown
 
-// Slots of the persist system (the service behind 0xb390c0).
-namespace persist {
-constexpr int kGetResource = 5;     // (key, interface, out, 0, 0) -> found
-constexpr int kGetRecords = 3;      // the object whose slot 10 takes a key
-constexpr int kIsLoaded = 16;       // (face, 0)
-} // namespace persist
+// cITSWeatherInfo (0xd21be2b7), created in GetRecord (0x4a6960): slots 4 (SetKey) and 13 (SetName).
+class cIWeatherInfoRecord : public padslots::PadAfter<ifaces::cIGZPersistResource, 2> {
+public:
+    virtual void SetName(cRZString *name) = 0; // slot 13
+};
 
-// The string table resource's slots.
-namespace table {
-constexpr int kGetText = 7;       // (text, index, language)
-constexpr int kSetText = 10;      // (text, index, language)
-constexpr int kSerializable = 3;  // answers the object whose slot 4 takes a key
-constexpr int kFlush = 21;
-} // namespace table
-
-// The serialization streams by slot (reads take a pointer, writes the value).
-namespace io {
-constexpr int kByte = 4;
-constexpr int kInt32 = 8;
-constexpr int kUint32 = 9;
-constexpr int kText = 15;
-constexpr int kErrorState = 18;
-} // namespace io
-
-template <typename R, typename... A> R Call(const void *object, int slot, A... args)
+ifaces::cITSPersistSystem *PersistService()
 {
-    return VirtualSlot<R(__thiscall *)(const void *, A...)>(object, slot)(object, args...);
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-
-void *PersistService()
-{
-    return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-}
-
-void AddRefObject(void *object) { Call<uint32_t>(object, 1); }
-void ReleaseObject(void *object) { Call<uint32_t>(object, 2); }
 
 using ResourceKey = cGZPersistResourceKey;
 
@@ -69,7 +55,7 @@ using ResourceKey = cGZPersistResourceKey;
 // 0x4a6350 (and inline in Create 0x4a6720): the compiler installs our five vtables after cRZUnknown's constructor; the texts
 // are built by cRZString's (the game's string vtable, an empty string, a zero count).
 cTSNeighborhoodInfo::cTSNeighborhoodInfo()
-    : mNumber(-1), mFlags(0), mVersion(kVersion), mCategory(0), mKind(1), mFieldAC(0), mKey{}, mRecord(nullptr),
+    : mNumber(-1), mFlags(0), mVersion(kVersion), mCategory(0), mKind(1), mShownAtNight(0), mKey{}, mRecord(nullptr),
       mSlotValues{1, 2, 3, 0}
 {
     mName.Construct();
@@ -81,7 +67,7 @@ cTSNeighborhoodInfo::cTSNeighborhoodInfo()
 // 0x4a6500: the record object released, the texts destroyed in reverse order, then cRZUnknown's destructor (the compiler's).
 cTSNeighborhoodInfo::~cTSNeighborhoodInfo()
 {
-    if (mRecord) ReleaseObject(mRecord);
+    if (mRecord) As<::cIGZUnknown>(mRecord)->Release();
     mTextD.Destruct();
     mFilePrefix.Destruct();
     mDescription.Destruct();
@@ -205,9 +191,8 @@ bool cTSNeighborhoodInfo::IsNumber(int32_t number)
 
 bool cTSNeighborhoodInfo::MatchesName(const char *text)
 {
-    using Compare = int32_t(__thiscall *)(void *, const char *, uint32_t, uint32_t);
-    if (VirtualCall<Compare, 13>(&mName, text, 0xffffffffu, 0) != 0 &&
-        VirtualCall<Compare, 13>(&mFilePrefix, text, 0xffffffffu, 0) != 0)
+    if (As<::cIGZString>(&mName)->CompareTo(text, 0xffffffffu, false) != 0 &&
+        As<::cIGZString>(&mFilePrefix)->CompareTo(text, 0xffffffffu, false) != 0)
         return false;
     return true;
 }
@@ -224,12 +209,12 @@ uint32_t cTSNeighborhoodInfo::GetKind()
 
 void cTSNeighborhoodInfo::SetFieldAC(uint32_t value)
 {
-    mFieldAC = value;
+    mShownAtNight = value;
 }
 
 uint32_t cTSNeighborhoodInfo::GetFieldAC()
 {
-    return mFieldAC;
+    return mShownAtNight;
 }
 
 void cTSNeighborhoodInfo::SetCategory(int32_t category)
@@ -254,32 +239,33 @@ cIGZPersistResource *cTSNeighborhoodInfo::AsPersistResource()
 
 void cTSNeighborhoodInfo::LoadTexts()
 {
-    void *service = PersistService();
+    ifaces::cITSPersistSystem *service = PersistService();
     if (mVersion >= 3) {
         const ResourceKey key = {kTextTableType, GetGroup(), 1, 0};
         void *resource = nullptr;
-        if (Call<uint8_t>(service, persist::kGetResource, &key, kResourceInterface, &resource, 0, 0)) {
-            Call<void>(resource, table::kGetText, &mName, 1, -1);
-            Call<void>(resource, table::kGetText, &mDescription, 2, -1);
+        if (service->GetResource(reinterpret_cast<const ::Key16 *>(&key), kResourceInterface, &resource, 0, 0)) {
+            As<ifaces::cITSStringSet>(resource)->GetStringInto(&mName, 1, -1);
+            As<ifaces::cITSStringSet>(resource)->GetStringInto(&mDescription, 2, -1);
         }
-        if (resource) ReleaseObject(resource);
+        if (resource) As<::cIGZUnknown>(resource)->Release();
     } else if (mVersion >= 2) {
         const uint32_t instance = GetInstance();
         const uint32_t group = GetGroup();
         const ResourceKey key = {kOldTextTableType, group, instance, 0};
         void *resource = nullptr;
-        Call<uint8_t>(service, persist::kGetResource, &key, kResourceInterface, &resource, 0, 0);
+        service->GetResource(reinterpret_cast<const ::Key16 *>(&key), kResourceInterface, &resource, 0, 0);
         if (resource) {
-            Call<void>(resource, table::kGetText, &mName, 1, -1);
-            Call<void>(resource, table::kGetText, &mDescription, 2, -1);
-            ReleaseObject(resource);
+            auto *const strings = As<ifaces::cITSStringSet>(resource);
+            strings->GetStringInto(&mName, 1, -1);
+            strings->GetStringInto(&mDescription, 2, -1);
+            strings->Release();
         }
     }
 }
 
 void cTSNeighborhoodInfo::Unload()
 {
-    void *service = PersistService();
+    ifaces::cITSPersistSystem *service = PersistService();
     const ResourceKey current = GetKey();
     if (current.type == 0 && current.group == 0 && current.instance == 0 && current.resource == 0) return;
     ResourceKey keyA;
@@ -287,58 +273,57 @@ void cTSNeighborhoodInfo::Unload()
     keyA.group = GetGroup();
     keyA.instance = 1;
     keyA.resource = 1;
-    const ResourceKey keyX = keyA;
-    void *records = Call<void *>(service, persist::kGetRecords);
-    Call<void>(records, 10, &keyX);
+    ResourceKey keyX = keyA;
+    ifaces::PersistResourceManager *records = service->GetResourceManager();
+    records->ForgetResource(&keyX);
     if (mRecord) {
         void *record = mRecord;
         mRecord = nullptr;
-        ReleaseObject(record);
+        As<::cIGZUnknown>(record)->Release();
     }
     ResourceKey keyB;
     keyB.type = kTextTableType;
     keyB.group = GetGroup();
     keyB.instance = 1;
     keyB.resource = 0;
-    records = Call<void *>(service, persist::kGetRecords);
-    Call<void>(records, 10, &keyB);
-    records = Call<void *>(service, persist::kGetRecords);
-    const auto recordsVTable = *static_cast<void *const *const *>(records); // read before the key getter runs
-    const ResourceKey key = GetKey();
-    reinterpret_cast<void(__thiscall *)(void *, const void *)>(recordsVTable[10])(records, &key);
+    records = service->GetResourceManager();
+    records->ForgetResource(&keyB);
+    records = service->GetResourceManager();
+    ResourceKey key = GetKey();
+    records->ForgetResource(&key);
 }
 
 bool cTSNeighborhoodInfo::StoreTexts()
 {
-    void *service = PersistService();
-    bool ok = Call<uint8_t>(service, persist::kIsLoaded, static_cast<cIGZPersistResource *>(this), uint32_t(0)) & 1;
+    ifaces::cITSPersistSystem *service = PersistService();
+    bool ok = service->SaveResource(reinterpret_cast<ifaces::cIGZPersistResource *>(static_cast<cIGZPersistResource *>(this)), nullptr) & 1;
     ResourceKey key = {kTextTableType, 0, 1, 0};
     key.group = GetGroup();
     void *resource = nullptr;
-    if (!Call<uint8_t>(service, persist::kGetResource, &key, kResourceInterface, &resource, 0, 0)) {
-        void *framework = GetDirectorFrameworkObject();
+    if (!service->GetResource(reinterpret_cast<const ::Key16 *>(&key), kResourceInterface, &resource, 0, 0)) {
+        cIGZCOM *framework = GZCOM();
         if (resource) {
             void *old = resource;
             resource = nullptr;
-            ReleaseObject(old);
+            As<::cIGZUnknown>(old)->Release();
         }
-        Call<void>(framework, 3, kResourceClassId, kResourceInterface, &resource);
+        framework->GetClassObject(kResourceClassId, kResourceInterface, &resource);
         // ORIGINAL-BUG: the created resource is used without a null check; a framework that can't create it crashes here.
-        void *serializable = Call<void *>(resource, table::kSerializable);
-        Call<void>(serializable, 4, &key);
-        Call<void>(resource, table::kSetText, &mName, 1, 0);
-        Call<void>(resource, table::kSetText, &mDescription, 2, 0);
+        auto *const strings = As<ifaces::cITSStringSet>(resource);
+        strings->GetPersistResource()->SetKey(&key);
+        strings->SetString(&mName, 1, 0);
+        strings->SetString(&mDescription, 2, 0);
     }
     if (resource) {
-        Call<void>(resource, table::kSetText, &mName, 1, -1);
-        Call<void>(resource, table::kSetText, &mDescription, 2, -1);
-        void *language = tokens::GetSecondLanguageService();
-        if (Call<uint32_t>(language, 7) != 1) {
-            Call<void>(resource, table::kSetText, &mName, 1, 0);
-            Call<void>(resource, table::kSetText, &mDescription, 2, 0);
+        auto *const strings = As<ifaces::cITSStringSet>(resource);
+        strings->SetString(&mName, 1, -1);
+        strings->SetString(&mDescription, 2, -1);
+        if (As<ifaces::TokenLanguageService>(tokens::GetSecondLanguageService())->GetLanguageId() != 1) {
+            strings->SetString(&mName, 1, 0);
+            strings->SetString(&mDescription, 2, 0);
         }
-        if (Call<uint32_t>(resource, table::kFlush) != 0) ok = false;
-        ReleaseObject(resource);
+        if (strings->Commit() != 0) ok = false;
+        strings->Release();
     }
     return ok;
 }
@@ -346,33 +331,31 @@ bool cTSNeighborhoodInfo::StoreTexts()
 bool cTSNeighborhoodInfo::GetRecord(void **out)
 {
     if (!mRecord) {
-        const ResourceKey key = {kRecordKeyType, GetGroup(), 1, 1};
-        void *service = GetCachedSlot23();
-        void *manager = Call<void *>(service, 34, kRecordManagerId);
+        ResourceKey key = {kRecordKeyType, GetGroup(), 1, 1};
+        void *service = GetGameStateController();
+        ifaces::cITSPersistContext *manager = As<ifaces::cITSGameStateController>(service)->GetPersistContext(kRecordManagerId);
         if (!manager) return false;
         if (mRecord) {
             void *old = mRecord;
             mRecord = nullptr;
-            ReleaseObject(old);
+            As<::cIGZUnknown>(old)->Release();
         }
-        Call<void>(manager, 3, &key, kRecordInterface, &mRecord);
+        manager->GetResource(&key, kRecordInterface, &mRecord);
         if (!mRecord) {
-            void *framework = GetDirectorFrameworkObject();
-            Call<void>(framework, 3, kRecordKeyType, kRecordInterface, &mRecord);
+            cIGZCOM *framework = GZCOM();
+            framework->GetClassObject(kRecordKeyType, kRecordInterface, &mRecord);
             if (!mRecord) return false;
             cRZString text;
-            text.Construct();
-            cRZString *name = GetName();
-            const char *nameText = Call<const char *>(name, 5);
-            text.Sprintf(GameAddress<const char>(kNameFormatRva), nameText);
-            Call<void>(mRecord, 13, &text);
-            Call<void>(mRecord, 4, &key);
-            Call<void>(manager, 4, mRecord, 0, 0, -1);
-            text.Destruct();
+            const char *nameText = As<::cIGZString>(GetName())->ToChar();
+            text.Sprintf(kRecordNameFormat, nameText);
+            auto *const record = As<cIWeatherInfoRecord>(mRecord);
+            record->SetName(&text);
+            record->SetKey(&key);
+            manager->AddResource(mRecord, 0, 0, static_cast<uint32_t>(-1));
         }
     }
     *out = mRecord;
-    AddRefObject(mRecord);
+    As<::cIGZUnknown>(mRecord)->AddRef();
     return true;
 }
 
@@ -406,48 +389,46 @@ bool cTSNeighborhoodInfo::IsCategory16WithFlag4()
 
 bool cTSNeighborhoodInfo::Write(ifaces::cIGZOStream *stream)
 {
-    const void *out = stream;
-    Call<void>(out, io::kUint32, kVersion);
-    Call<void>(out, io::kText, &mFilePrefix);
-    Call<void>(out, io::kInt32, mNumber);
-    Call<void>(out, io::kUint32, mKind);
-    Call<void>(out, io::kText, &mTextD);
-    Call<void>(out, io::kUint32, mFieldAC);
-    Call<void>(out, io::kUint32, kMaxStoredValue);
-    Call<void>(out, io::kUint32, uint32_t(mCategory));
-    Call<void>(out, io::kUint32, mFlags);
-    for (int i = 0; i < 4; ++i) Call<void>(out, io::kByte, uint32_t(uint8_t(mSlotValues[i])));
-    return Call<uint8_t>(out, io::kErrorState) == 0;
+    stream->SetUint32(kVersion);
+    stream->SetGZStr(&mFilePrefix);
+    stream->SetSint32(mNumber);
+    stream->SetUint32(mKind);
+    stream->SetGZStr(&mTextD);
+    stream->SetUint32(mShownAtNight);
+    stream->SetUint32(kMaxStoredValue);
+    stream->SetUint32(uint32_t(mCategory));
+    stream->SetUint32(mFlags);
+    for (int i = 0; i < 4; ++i) stream->SetSint8(int8_t(mSlotValues[i]));
+    return stream->GetError() == 0;
 }
 
 bool cTSNeighborhoodInfo::Read(ifaces::cIGZIStream *stream)
 {
-    const void *in = stream;
-    Call<void>(in, io::kUint32, &mVersion);
-    if (mVersion < 2) Call<void>(in, io::kText, &mName);
-    Call<void>(in, io::kText, &mFilePrefix);
-    Call<void>(in, io::kInt32, &mNumber);
+    stream->GetUint32(&mVersion);
+    if (mVersion < 2) stream->GetGZStr(&mName);
+    stream->GetGZStr(&mFilePrefix);
+    stream->GetSint32(&mNumber);
     // The original reads these words through one stack local that later byte reads reuse: a failed read leaves the previous value.
     uint32_t scratch = 0;
     if (mVersion >= 4) {
         scratch = mKind;
-        Call<void>(in, io::kUint32, &scratch);
+        stream->GetUint32(&scratch);
         mKind = scratch;
     }
-    if (mVersion >= 5) Call<void>(in, io::kText, &mTextD);
+    if (mVersion >= 5) stream->GetGZStr(&mTextD);
     if (mVersion >= 6) {
-        scratch = mFieldAC;
-        Call<void>(in, io::kUint32, &scratch);
-        mFieldAC = scratch;
+        scratch = mShownAtNight;
+        stream->GetUint32(&scratch);
+        mShownAtNight = scratch;
     } else if (mKind == 3) {
-        mFieldAC = 1;
+        mShownAtNight = 1;
     }
     if (mVersion >= 7) {
-        Call<void>(in, io::kUint32, &scratch);
+        stream->GetUint32(&scratch);
         if (scratch > kMaxStoredValue) return false;
     }
     if (mVersion >= 8) {
-        Call<void>(in, io::kUint32, &mCategory);
+        stream->GetUint32(reinterpret_cast<uint32_t *>(&mCategory));
     } else {
         switch (mKind) {
         case 2: mCategory = 1; break;
@@ -458,10 +439,10 @@ bool cTSNeighborhoodInfo::Read(ifaces::cIGZIStream *stream)
         default: mCategory = 0; break; // including kind 4
         }
     }
-    if (mVersion >= 9) Call<void>(in, io::kUint32, &mFlags);
+    if (mVersion >= 9) stream->GetUint32(&mFlags);
     if (mVersion >= 10) {
         for (int i = 0; i < 4; ++i) {
-            Call<void>(in, io::kByte, &scratch);
+            stream->GetSint8(&scratch);
             mSlotValues[i] = int8_t(scratch);
         }
     } else {
@@ -470,7 +451,7 @@ bool cTSNeighborhoodInfo::Read(ifaces::cIGZIStream *stream)
         mSlotValues[2] = 3;
         mSlotValues[3] = 0;
     }
-    return Call<uint8_t>(in, io::kErrorState) == 0;
+    return stream->GetError() == 0;
 }
 
 uint32_t cTSNeighborhoodInfo::GetGZCLSID()
@@ -533,7 +514,7 @@ uint32_t cTSNeighborhoodInfo::GetRefCount()
 
 bool cTSNeighborhoodInfo::Describe(void *target)
 {
-    VirtualCall<void(__thiscall *)(void *, cRZString *), 16>(target, GetName());
+    As<::cIGZString>(target)->operator=(*GetName());
     return true;
 }
 

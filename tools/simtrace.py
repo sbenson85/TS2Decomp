@@ -5,7 +5,7 @@ command, host/control_simtrace.cpp; scenario tools/scenarios/lot-simtrace.txt).
 Usage:
   python -I tools/simtrace.py summary TRACE
   python -I tools/simtrace.py diff A B [--context 5]
-  python -I tools/simtrace.py verify --ref R1 R2 [R3...] --repl P1 [P2...]
+  python -I tools/simtrace.py verify --ref R1 R2 [R3...] --repl P1 [P2...] [--op OPCODE ...] [--regimes]
 
 A trace line is one primitive run (or, marked "call", one subroutine call: the called BHAV and the
 calling node): tick, object (pointer and vtable RVA), opcode, result, BHAV
@@ -21,7 +21,10 @@ compared past an earlier difference.
 
 verify is the trace check behind the `trace-verified` status (CLAUDE.md): the objects that differ
 between any two reference runs are the noise; each replacement run is compared with the reference
-run it matches best, and passes when every object that differs from it is noise. Call lines are
+run it matches best, and passes when every object that differs from it is noise. An object that
+runs fewer or more primitives than the reference before the shorter run's last tick differs too
+(excused when the references vary in its length); a run that ends before every reference fails;
+--op names the promoted primitive, which must run before the noise fork. Call lines are
 compared without operands when only one side recorded them (older traces).
 """
 import argparse
@@ -85,28 +88,52 @@ def fmt(entry):
     return f"obj#{n} (vt {vt}) op {op} -> {result} {extra}  [tick {tick}]"
 
 
+def last_tick(entries):
+    return max((e[3] for e in entries), default=None)
+
+
 def object_differences(ea, eb):
-    """The objects whose own streams differ (over their common length) or appear in one run only."""
+    """The objects whose own streams differ, run more or fewer primitives inside the compared window, or
+    appear in one run only."""
     return set(first_differences(ea, eb))
 
 
 def first_differences(ea, eb):
-    """{object: tick of its first difference} for the objects object_differences reports. An object
-    in one run only counts from its first primitive there."""
+    """{object: tick of its first difference} for the objects object_differences reports."""
+    return {o: t for o, (t, _) in differences(ea, eb).items()}
+
+
+def differences(ea, eb):
+    """{object: (tick of its first difference, kind)}. Kinds:
+    "only": the object runs in one run only (from its first primitive there);
+    "content": its streams differ over their common length;
+    "suffix": one stream is a prefix of the other and they run a different number of primitives before the
+    compared window's end, the last tick of the run that ends first (excluded: the host flushes the trace per
+    tick and its buffer when full, so a run's last tick may be cut short). The tick is that of the first
+    primitive one run has and the other has not: an object that stops running (or keeps running) where the
+    other run does not."""
     per_a, per_b = collections.defaultdict(list), collections.defaultdict(list)
     for e in ea:
         per_a[e[0]].append(e[1:4])
     for e in eb:
         per_b[e[0]].append(e[1:4])
+    ends = [t for t in (last_tick(ea), last_tick(eb)) if t is not None]
+    end = min(ends) if ends else None
     out = {}
     for obj in set(per_a) ^ set(per_b):
-        out[obj] = (per_a.get(obj) or per_b[obj])[0][2]
+        out[obj] = ((per_a.get(obj) or per_b[obj])[0][2], "only")
     for obj in set(per_a) & set(per_b):
         sa, sb = per_a[obj], per_b[obj]
         k = min(len(sa), len(sb))
         j = next((i for i in range(k) if sa[i][:2] != sb[i][:2]), None)
         if j is not None:
-            out[obj] = min(sa[j][2], sb[j][2])
+            out[obj] = (min(sa[j][2], sb[j][2]), "content")
+            continue
+        na = sum(1 for e in sa if e[2] < end)
+        nb = sum(1 for e in sb if e[2] < end)
+        if na != nb:
+            longer = sa if na > nb else sb
+            out[obj] = (longer[min(na, nb)][2], "suffix")
     return out
 
 
@@ -158,7 +185,7 @@ def regime(path):
     return tuple(sorted(seen.items()))
 
 
-def verify(refs, repls, regimes=False):
+def verify(refs, repls, regimes=False, ops=()):
     """With `regimes`, each replacement run is checked against the references that started in its regime (same
     first-tick globals) when at least two did: their noise is smaller, so the check goes further."""
     if regimes:
@@ -177,17 +204,17 @@ def verify(refs, repls, regimes=False):
                 print(f"regime {dict(key)}: {len(mine)} runs but only {len(members)} reference; checked against all references")
                 members = refs
             print(f"== regime {dict(key)}")
-            st, ps = verify_group(members, mine)
+            st, ps = verify_group(members, mine, ops)
             status |= st
             passed += ps
         unmatched = [p for p in repls if keys[p] not in groups]
         if unmatched:
             print(f"== {len(unmatched)} runs in no reference regime; checked against all references")
-            st, ps = verify_group(refs, unmatched)
+            st, ps = verify_group(refs, unmatched, ops)
             status |= st
             passed += ps
     else:
-        status, passed = verify_group(refs, repls)
+        status, passed = verify_group(refs, repls, ops)
     if status == 0 and passed < 2:
         print(f"only {passed} passing runs; need 2")
         status = 1
@@ -195,36 +222,86 @@ def verify(refs, repls, regimes=False):
     return status
 
 
-def verify_group(refs, repls):
+def _names(objs):
+    return ', '.join(sorted(map(str, objs))[:20])
+
+
+def verify_group(refs, repls, ops=()):
     traces = comparable({p: normalised(p)[0] for p in refs + repls})
-    noise = set()
+    ends = {p: last_tick(t) for p, t in traces.items()}
+    # Two kinds of reference variation: an object whose streams differ (or that runs in one reference only) is
+    # noise; an object that only runs longer in one reference than another inside their common window is length
+    # noise from the tick where the shorter one first lacks a primitive. A replacement's difference is excused by
+    # the variation of its own kind: a content difference by the noise, a length difference by the noise or by
+    # length noise from that tick or earlier (references that only drift apart late do not excuse an object that
+    # stops early).
+    noise, length_noise = set(), {}
     for i, a in enumerate(refs):
         for b in refs[i + 1:]:
-            d = object_differences(traces[a], traces[b])
-            print(f"ref {a} vs {b}: {len(d)} objects differ")
-            noise |= d
-    print(f"noise: {len(noise)} objects ({', '.join(sorted(map(str, noise))[:20])})")
+            d = differences(traces[a], traces[b])
+            content = {o for o, (_, kind) in d.items() if kind != "suffix"}
+            length = {o: t for o, (t, kind) in d.items() if kind == "suffix"}
+            print(f"ref {a} vs {b}: {len(content)} objects differ"
+                  + (f", {len(length)} more run longer in one" if length else ""))
+            noise |= content
+            for o, t in length.items():
+                length_noise[o] = min(t, length_noise.get(o, t))
+    only_length = set(length_noise) - noise
+    print(f"noise: {len(noise)} objects ({_names(noise)})"
+          + (f"; length noise also {len(only_length)} ({_names(only_length)})" if only_length else ""))
+    ref_end = min((ends[r] for r in refs if ends[r] is not None), default=None)
     # The noise objects share the game's random generator with everything else, so once a run's noise
     # objects go another way than its reference's, later draws (and whatever depends on them) can differ
     # anywhere. With the closest reference, a difference beyond the noise fails the run if it starts
-    # before the run's first noise difference; later ones are reported as not attributable.
+    # before the run's first noise difference (the fork: a content difference of a noise object, as the noise
+    # is); later ones are reported as not attributable.
     status, passed = 0, 0
     for p in repls:
+        if ends[p] is None:
+            print(f"repl {p}: no primitives")
+            status = 1
+            continue
         best = None
         for r in refs:
-            d = first_differences(traces[r], traces[p])
-            fork = min((t for o, t in d.items() if o in noise), default=None)
-            early = {o for o, t in d.items() if o not in noise and (fork is None or t < fork)}
-            late = {o for o, t in d.items() if o not in noise} - early
-            key = (len(early), -(fork if fork is not None else 1 << 62), len(late))
+            d = differences(traces[r], traces[p])
+            fork = min((t for o, (t, kind) in d.items() if kind != "suffix" and o in noise), default=None)
+            beyond = {o: t for o, (t, kind) in d.items()
+                      if o not in noise and not (kind == "suffix" and length_noise.get(o, t + 1) <= t)}
+            early = {o for o, t in beyond.items() if fork is None or t < fork}
+            late = set(beyond) - early
+            end = min(ends[r], ends[p])
+            key = (len(early), -(fork if fork is not None else 1 << 62), -end, len(late))
             if best is None or key < best[0]:
-                best = (key, r, early, late, fork)
-        _, r, early, late, fork = best
-        checked = "the whole run" if fork is None else f"up to tick {fork}"
+                best = (key, r, early, late, fork, end, {o: beyond[o] for o in early})
+        _, r, early, late, fork, end, early_ticks = best
+        if fork is not None:
+            checked = f"up to tick {fork}"
+        elif ends[r] == ends[p]:
+            checked = f"the whole run (both end at tick {end})"
+        else:
+            shorter, other = ("the replacement", ends[r]) if ends[p] < ends[r] else ("the reference", ends[p])
+            checked = f"up to tick {end}, where {shorter} ends (the other goes on to tick {other})"
         print(f"repl {p}: closest {r}, checked {checked}; {len(early)} objects differ beyond the noise"
-              + (f": {', '.join(sorted(map(str, early))[:20])}" if early else "")
-              + (f"; {len(late)} more after the noise fork ({', '.join(sorted(map(str, late))[:20])})" if late else ""))
-        if early:
+              + (f": {', '.join(f'{o} (tick {early_ticks[o]})' for o in sorted(early, key=str)[:20])}" if early else "")
+              + (f"; {len(late)} more after the noise fork ({_names(late)})" if late else ""))
+        failed = bool(early)
+        # Comparable completion: a replacement run that stops before every reference did was not checked over
+        # the run the references cover (the references' own end ticks are the variation allowed).
+        if ref_end is not None and ends[p] < ref_end:
+            print(f"repl {p}: ends at tick {ends[p]}, before every reference (the earliest ends at tick {ref_end})")
+            failed = True
+        # Where the promoted code ran: its primitives inside the attributable interval (before the fork, or up to
+        # the window's end) are the ones this check speaks for.
+        for op in ops:
+            ticks = [e[3] for e in traces[p] if e[2][0] != "call" and int(e[2][0], 16) == op]
+            inside = sum(1 for t in ticks if (t < fork if fork is not None else t <= end))
+            limit = f"before tick {fork}" if fork is not None else f"to tick {end}"
+            print(f"repl {p}: opcode {op:#x} ran {inside} times in the attributable interval ({limit}), "
+                  f"{len(ticks) - inside} after")
+            if not inside:
+                print(f"repl {p}: opcode {op:#x} never ran where the check can attribute differences")
+                failed = True
+        if failed:
             status = 1
         else:
             passed += 1
@@ -344,6 +421,9 @@ def main():
     v.add_argument("--repl", nargs="+", required=True)
     v.add_argument("--regimes", action="store_true",
                    help="check each run against the references that started from the same first-tick globals")
+    v.add_argument("--op", action="append", default=[], metavar="OPCODE",
+                   help="the promoted primitive's opcode (repeatable): fail a run where it never ran inside the "
+                        "attributable interval")
     c = sub.add_parser("cases", help="selector values a primitive ran with (e.g. GenericSimCall's cases)")
     c.add_argument("traces", nargs="+")
     c.add_argument("--op", default="0x01", help="opcode (default 0x01, GenericSimCall)")
@@ -357,7 +437,7 @@ def main():
     if args.cmd == "verify":
         if len(args.ref) < 2:
             ap.error("verify needs at least two reference traces (the noise is what they disagree on)")
-        return verify(args.ref, args.repl, args.regimes)
+        return verify(args.ref, args.repl, args.regimes, [int(o, 16) for o in args.op])
     return diff(args.a, args.b, args.context)
 
 

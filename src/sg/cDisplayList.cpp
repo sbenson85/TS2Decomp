@@ -7,15 +7,15 @@
 #include "gz/cGZPropertyManager.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZMessage2Standard.h"
-#include "gz/cGZPropertySet.h"  // gzany:: the value vtables
+#include "gz/cGZAny.h"
 #include "gz/cIGZPropertySet.h" // GZServiceString
 #include "gz/cVertexArrayDX.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "misc/UtilitiesE.h"     // GetCachedQueriedObject
 #include "rz/RZAutoRef.h"
 #include "rz/RZFileStreams.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "sg/cDefaultDisplayListRenderStrategy.h"
 #include "sg/cDisplayListLog.h"
 #include "sg/cDynamicGeometryRect.h"
@@ -42,36 +42,27 @@ constexpr uint32_t kDefaultIndexKB = 150;
 constexpr uint32_t kEndSceneStateReset = 8;       // EndScene's device state reset flags
 constexpr uint32_t kNewPlacementWord = 0x1f;      // a new pass's viewer record: the placement's first word
 
-// The five switches' setting names (the game's strings), in the order of kSwitchMessages.
-constexpr uint32_t kSwitchNames[5] = {0xe752c8, 0xe752d8, 0xe752e8, 0xe752fc, 0xe75310};
+// The five switches' setting names (the game's strings at 0xe752c8, 0xe752d8, 0xe752e8, 0xe752fc and 0xe75310), in the
+// order of kSwitchMessages.
+constexpr const char *kSwitchNames[5] = {"perfAddLights", "perfRenderParts", "perfLightCaching", "perfEnableSkinning",
+                                         "perfEnableMorphing"};
 
-ifaces::cIGZFrameWork *Framework() { return static_cast<ifaces::cIGZFrameWork *>(GetServiceObject()); }
 
 // The settings service (the framework's 0x0ac1887e / 0x6bb22f38), a counted local.
 ScopedRef Settings()
 {
     ScopedRef settings{nullptr};
-    if (ifaces::cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(cDisplayList::kSettingsId, cDisplayList::kSettingsIid, &settings.mObject);
     return settings;
 }
 
-// The settings service's boolean default value (cAnyBoolean): the destructor stores the base's vtable.
-struct AnyBoolean {
-    const void *mVTable;
-    bool mValue;
-    explicit AnyBoolean(bool value) : mVTable(gzany::BooleanVTable()), mValue(value) {}
-    AnyBoolean(const AnyBoolean &) = delete;
-    AnyBoolean &operator=(const AnyBoolean &) = delete;
-    ~AnyBoolean() { *static_cast<const void *volatile *>(&mVTable) = gzany::AnyVTable(); }
-};
-
 // A new dynamic array of class `classId` in `ref`, the old one released first.
-void MakeArray(cDisplayList::Ref<nGZGraphic4::cIDynamicVertexArray> &ref, uint32_t classId, uint32_t iid)
+void MakeArray(fx::CountedRef<nGZGraphic4::cIDynamicVertexArray> &ref, uint32_t classId, uint32_t iid)
 {
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     ref.Reset();
-    com->GetClassObject(classId, iid, reinterpret_cast<void **>(&ref.p));
+    com->GetClassObject(classId, iid, ref.Address());
 }
 
 
@@ -81,17 +72,18 @@ void MakeArray(cDisplayList::Ref<nGZGraphic4::cIDynamicVertexArray> &ref, uint32
 
 Pass::Pass()
     : mOwner(nullptr), mFrame(0), mTime(0.0f), mViewer(nullptr), mRenderType(0), mLayerState{}, mLayerTagMatch(0),
-      mPad1d{}, mTextureMode(0), mFrustum{}, mViewportMin{}, mViewportMax{}, mDepthRange{}, mColorSurface(nullptr),
-      mDepthSurface(nullptr), mTextureCount(0), mTextures{}, mTextureRef94(nullptr), mHandleTexture(nullptr),
+      mLayerTagPadding{}, mVisibilityFilter(nullptr), mFrustum{}, mViewportMin{}, mViewportMax{}, mDepthRange{},
+      mColorSurface(nullptr),
+      mDepthSurface(nullptr), mTextureCount(0), mTextures{}, mTextureDepthSurface(nullptr), mHandleTexture(nullptr),
       mWidth(0), mHeight(0), mScale(0.0f), mPixelRect{}, mView{}, mViewInverse{}, mMatrices{}, mPrevious(nullptr),
-      mRecord(nullptr), mLastShader(nullptr), mWords290{}, mDrawStats{}, mDevice(nullptr), mDeviceState(nullptr),
+      mRecord(nullptr), mLastShader(nullptr), mLastDrawn{}, mDrawStats{}, mDevice(nullptr), mDeviceState(nullptr),
       mVertices1(nullptr), mVertices2(nullptr), mIndices1(nullptr), mIndices2(nullptr), mFrameCache(nullptr),
       mEntryCountA(0), mEntryCountB(0), mNodeCount(0), mViewerRecord{}
 {
     for (int i = 0; i < 3; ++i) mView.mMatrix[i * 4] = mViewInverse.mMatrix[i * 4] = 1.0f;
     for (float(&matrix)[16] : mMatrices)
         for (int i = 0; i < 4; ++i) matrix[i * 5] = 1.0f;
-    mViewerRecord.mPlacement.mUnknown0 = kNewPlacementWord;
+    mViewerRecord.mPlacement.mFlags = kNewPlacementWord;
 }
 
 // ---- construction -------------------------------------------------------------------------------------------------
@@ -113,7 +105,7 @@ cDisplayList::cDisplayList()
 
     // The graphics system's device event (no null check on the system in the original).
     RZAutoRef graphics{nullptr};
-    if (ifaces::cIGZFrameWork *const framework = Framework())
+    if (cIGZFrameWork *const framework = RZFramework())
         framework->GetSystemService(kGraphicSystemId, kGraphicSystemIid, &graphics.mObject);
     static_cast<nGZEvent::cIAbstractBehavior *>(graphics.mObject)->Connect(kDeviceEvent, static_cast<cIDisplayList *>(this), kDeviceEvent);
     graphics.ReleaseObject();
@@ -145,7 +137,7 @@ uint32_t cDisplayList::Release() { return Behavior::Release(); }
 
 // ---- the device ---------------------------------------------------------------------------------------------------
 
-void cDisplayList::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void cDisplayList::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     Behavior::OnEvent(type, arg1, data, arg3);
     if (type == kDeviceEvent) DeviceChanged(static_cast<const uint32_t *>(data));
@@ -164,12 +156,12 @@ void cDisplayList::RecreateBuffers()
     nGZGraphic4::cIDeviceDX *const device = nGZGraphic4::GetCurrentDeviceCached();
     if (!device || !device->IsDeviceReady()) return;
     // No null checks: the arrays exist whenever there is a device.
-    mVertices1.p->ReleaseResource();
-    mVertices2.p->ReleaseResource();
-    mIndices1.p->ReleaseResource();
-    mIndices2.p->ReleaseResource();
-    if (mVertices1.p->Create(device, mVertexBytes, 1) && mVertices2.p->Create(device, mVertexBytes, 2) &&
-        mIndices1.p->Create(device, mIndexBytes, 1) && mIndices2.p->Create(device, mIndexBytes, 2))
+    mVertices1->ReleaseResource();
+    mVertices2->ReleaseResource();
+    mIndices1->ReleaseResource();
+    mIndices2->ReleaseResource();
+    if (mVertices1->Create(device, mVertexBytes, 1) && mVertices2->Create(device, mVertexBytes, 2) &&
+        mIndices1->Create(device, mIndexBytes, 1) && mIndices2->Create(device, mIndexBytes, 2))
         mBuffersReady = 1;
 }
 
@@ -182,8 +174,8 @@ void cDisplayList::Init()
     auto *const manager = static_cast<cIGZPropertyManagerString *>(settings.mObject);
     cIGZMessageTarget2 *const target = this;
     for (int i = 0; i < 5; ++i) {
-        GZServiceString key(GameAddress<const char>(kSwitchNames[i]));
-        AnyBoolean value(true);
+        GZServiceString key(kSwitchNames[i]);
+        gz::AnyBoolean value(true);
         // ORIGINAL-BUG: the settings service is used without a null check.
         manager->AddNotification(target, kSwitchMessages[i], &key, &value);
     }
@@ -276,8 +268,8 @@ void cDisplayList::BeginScene()
     nGZGraphic4::GetCurrentDeviceCached()->BeginScene();
     mDrawing = 1;
     mPassStack.clear();
-    if (!mLog.p) return;
-    cIDisplayListLog *const log = static_cast<cIDisplayListLog *>(mLog.p);
+    if (!mLog.Get()) return;
+    cIDisplayListLog *const log = static_cast<cIDisplayListLog *>(mLog.Get());
     log->SetRZCharStr("-----Scene-----\n");
     log->SetRZCharStr("Frame number: ");
     log->SetUint32(mFrame);
@@ -306,7 +298,7 @@ void cDisplayList::DrawNode(cICompositionTreeNode *node, const AffineTransform3 
     uint32_t layerState[2];
     shape->GetLayerState(layerState);
     const uint32_t lastFrame = shape->GetDetailLimit();
-    shape->SetWord6c(mFrame);
+    shape->SetDrawFrame(mFrame);
     NodeRecord &record = pass->mNodes[pass->mNodeCount];
     record.mNode = shape;
     record.mLayerState[0] = layerState[0];
@@ -376,9 +368,7 @@ void cDisplayList::SetBufferSizes(uint32_t vertexKB, uint32_t indexKB)
 void cDisplayList::OpenLog(const char *path, uint32_t frames)
 {
     mLogFrames = frames;
-    auto *const stream = static_cast<cRZOFStream *>(::operator new(sizeof(cRZOFStream)))->Construct(path, 0, 0, 0, 0);
-    // cRZOFStream's slots 1 and 2 are AddRef and Release.
-    mLog.Assign(reinterpret_cast<cIGZUnknown *>(stream));
+    mLog.Assign(new cRZOFStream(path, 0, 0, 0, 0));
 }
 
 uint32_t *cDisplayList::TakeStats(uint32_t *out, uint8_t reset)
@@ -402,7 +392,7 @@ bool cDisplayList::HasPass() { return !mPassStack.empty(); }
 
 uint32_t cDisplayList::GetSlotCount() { return static_cast<uint32_t>(mSlots.size()); }
 
-cIDisplayListRenderStrategy *cDisplayList::GetRenderStrategy() { return mStrategy.p; }
+cIDisplayListRenderStrategy *cDisplayList::GetRenderStrategy() { return mStrategy.Get(); }
 
 uint32_t cDisplayList::GetFrame() { return mFrame; }
 

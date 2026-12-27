@@ -5,11 +5,15 @@
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZIStream.h"
+#include "gz/cIGZOStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "rz/StaticGetters2.h"
 
 #include <map>
 #include <new>
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cIGZVariant.h"
+#include "ifaces/SimServiceC.h"
 
 // cTSTreeTableEntry (src/simantics/cTSTreeTableEntry.h). Every body was compiled /O2 in the original (tools/flagprofile.py).
 
@@ -23,17 +27,24 @@ bool IsUnadvertised(uint32_t motive)
     return motive == 2 || motive == 10 || motive == 12 || motive == 11 || motive >= 0x10;
 }
 
-// One row of the motive table (0xdc4314, constant data): the person data index an ad's type reads (valid below 0xe7) and
-// whether the score inverts it.
+// What an advertisement's personality type reads from a person: the person data index (none when past 0xe6) and whether the
+// score inverts it. Indexed by the ad's type (0: no personality; the game's constant table has one row per type).
 struct MotiveTableRow {
     uint32_t personDataIndex;
     int32_t inverted;
-    uint32_t unused;
+};
+const MotiveTableRow kMotiveRows[] = {
+    {0xffffffffu, 0}, {2, 0},  {2, 1},  {3, 0},  {3, 1},  {0xffffffffu, 0}, {0xffffffffu, 1}, {5, 0},
+    {5, 1},           {6, 0},  {6, 1},  {7, 0},  {7, 1},  {9, 0},           {10, 0},           {11, 0},
+    {12, 0},          {13, 0}, {14, 0}, {15, 0}, {16, 0}, {17, 0},          {18, 0},
 };
 const MotiveTableRow &MotiveRow(int16_t type)
 {
-    return GameAddress<const MotiveTableRow>(Self::kMotiveTable)[type];
+    return kMotiveRows[type];
 }
+
+// The person data index of the trait-advertisement mask (two bits per element pick which value of the three applies).
+constexpr uint32_t kTraitPickMaskData = 199;
 
 // The value `which` (0..2) of a triple: +4 + which * 2.
 int16_t &Value(cTSTriple<int16_t> &triple, int32_t which)
@@ -41,22 +52,22 @@ int16_t &Value(cTSTriple<int16_t> &triple, int32_t which)
     return (&triple.mFirst)[which];
 }
 
-// The person calls (cITSPerson-like slots of the object handed in).
-uint32_t PersonUsesMotiveAds(void *person) // slot 38 (the low byte is the answer)
+// The person calls.
+uint32_t PersonUsesMotiveAds(void *person)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 38>(person);
+    return As<ifaces::cITSPerson>(person)->IsHuman();
 }
-uint32_t PersonStageA(void *person) // slot 19
+uint32_t PersonStageA(void *person)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 19>(person);
+    return As<ifaces::cITSPerson>(person)->GetAgeCategory();
 }
-uint32_t PersonStageB(void *person) // slot 20
+uint32_t PersonStageB(void *person)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *), 20>(person);
+    return As<ifaces::cITSPerson>(person)->GetLifeStage();
 }
-int16_t PersonData(void *person, uint32_t index, uint32_t flag) // slot 10
+int16_t PersonData(void *person, uint32_t index, uint32_t flag)
 {
-    return VirtualCall<int16_t(__thiscall *)(void *, uint32_t, uint32_t), 10>(person, index, flag);
+    return static_cast<int16_t>(As<ifaces::cITSPerson>(person)->GetPersonData(index, flag));
 }
 
 // The sum of the trait value of each element picked by two bits of `mask` (bit 2j: the first, bit 2j+1: the second, else
@@ -196,8 +207,8 @@ bool cTSTreeTableEntry::WriteBody(ifaces::cIGZOStream *stream, bool trim)
 // type, set through slot 59 (so empty ones are skipped); from 0x54 the whole vectors.
 bool cTSTreeTableEntry::Read(ifaces::cIGZIStream *stream)
 {
-    void *const owner = VirtualCall<void *(__thiscall *)(void *), 20>(stream);
-    uint32_t version = *VirtualCall<uint32_t *(__thiscall *)(void *), 78>(owner);
+    void *const owner = As<ifaces::cIGZIStream>(stream)->GetMetadata();
+    uint32_t version = *As<ifaces::cIGZVariant>(owner)->AsUint32Ref();
     if (version < 0x44) {
         stream->GetSint16(reinterpret_cast<int16_t *>(&mActionTreeId));
         stream->GetSint16(reinterpret_cast<int16_t *>(&mCheckTreeId));
@@ -431,7 +442,7 @@ float cTSTreeTableEntry::GetAttenuationValue(bool alternate)
         return mCustomAttenuation;
     }
     float value = 0.0f;
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, float *), 4>(tuning, id, &value);
+    As<ifaces::SimServiceC>(tuning)->GetTuningValue(id, &value);
     return value;
 }
 
@@ -446,10 +457,111 @@ cIGZString *cTSTreeTableEntry::SetName(const cIGZString &name)
     return &(reinterpret_cast<cIGZString &>(mName.mString) = name);
 }
 
-// The tab-separated debug dump (1.9 KB of stream writes) is still the game's: a forwarder, not hooked.
-void cTSTreeTableEntry::DumpText(void *stream, uint32_t unused)
+namespace {
+
+void DumpBool(cIGZOStream *stream, bool value)
 {
-    OriginalFunction<uint32_t(__thiscall *)(void *, void *, uint32_t), 0x432060>()(this, stream, unused);
+    stream->SetRZCharStr(value ? "true" : "false");
+}
+
+// One availability line: whether the entry is available at an age, then the flag of the right-hand column.
+void DumpAgeLine(cIGZOStream *stream, const char *age, bool available, const char *flagLabel, bool flag)
+{
+    stream->SetRZCharStr(age);
+    DumpBool(stream, available);
+    stream->SetRZCharStr(flagLabel);
+    DumpBool(stream, flag);
+    stream->SetRZCharStr("\n");
+}
+
+// The life stages the dump lists advertisements for, by their index in mMotiveAds.
+const char *const kDumpedStageLabels[] = {"Adult\t", "Child\t", "Toddler\t", "Teen\t", "Elder\t"};
+
+} // namespace
+
+// The tab-separated debug dump from line `row`: the entry's fields, its availability by age, then the motive advertisements
+// of each of the five life stages that has any. Returns the next free line (the fixed lines plus one per stage listed).
+uint32_t cTSTreeTableEntry::DumpText(cIGZOStream *stream, uint32_t row)
+{
+    stream->SetRZCharStr("Index\t");
+    stream->SetSint32(static_cast<int32_t>(mIndex));
+    stream->SetRZCharStr("\tName\t");
+    stream->SetRZCharStr(GetNameString()->ToChar());
+    stream->SetRZCharStr("\tCheck Tree\t");
+    stream->SetSint16(static_cast<int16_t>(GetCheckTreeId()));
+    stream->SetRZCharStr("\tAction Tree\t");
+    stream->SetSint16(static_cast<int16_t>(GetActionTreeId()));
+    stream->SetRZCharStr("\n");
+    stream->SetRZCharStr("Attenuation\t");
+    stream->SetSint32(static_cast<int32_t>(GetAttenuation()));
+    stream->SetRZCharStr("\tCustom Attenuation\t");
+    stream->SetFloat32(GetCustomAttenuation());
+    stream->SetRZCharStr("\tAutonomy Threshold\t");
+    stream->SetSint32(static_cast<int32_t>(GetAutonomyThreshold()));
+    stream->SetRZCharStr("\tMem Iterative Mult\t");
+    stream->SetFloat32(GetMemoryIterativeMultiplier());
+    stream->SetRZCharStr("\tFacial Anim Type\t");
+    stream->SetSint32(static_cast<int32_t>(GetFacialAnimType()));
+    stream->SetRZCharStr("\tAffects Ownership\t");
+    DumpBool(stream, GetAffectsOwnership());
+    stream->SetRZCharStr("\n");
+    stream->SetRZCharStr("UI Display type\t");
+    stream->SetSint16(GetUIDisplayType());
+    stream->SetRZCharStr("\tCan Join\t");
+    DumpBool(stream, GetCanJoin());
+    stream->SetRZCharStr("\tJoin Index\t");
+    stream->SetSint32(static_cast<int32_t>(GetJoinIndex()));
+    stream->SetRZCharStr("\tIcon table Index\t");
+    stream->SetSint32(static_cast<int32_t>(GetIconTableIndex()));
+    stream->SetRZCharStr("\tIcon GUID\t");
+    stream->SetSint32(static_cast<int32_t>(GetIconGuid()));
+    stream->SetRZCharStr("\tPreferred by Furious\t");
+    DumpBool(stream, GetPreferredByFurious());
+    stream->SetRZCharStr("\n");
+
+    stream->SetRZCharStr("Avail to:\t\t\tFlags\n");
+    DumpAgeLine(stream, "Visitors\t", HasFlags(0x1), "\t\tAllow SubQueue\t", GetAllowSubQueue());
+    DumpAgeLine(stream, "Teens\t", HasFlags(0x800), "\t\tType SubQueue\t", GetTypeSubQueue());
+    DumpAgeLine(stream, "Elders\t", HasFlags(0x400), "\t\tAllow On Self\t", GetAllowOnSelf());
+    DumpAgeLine(stream, "Toddlers\t", HasFlags(0x200), "\t\tOverride Disable\t", GetOverrideDisable());
+    DumpAgeLine(stream, "Children\t", HasFlags(0x10), "\t\tReset Motive Decay\t", GetResetMotiveDecay());
+    DumpAgeLine(stream, "Adults\t", HasFlags(0x40), "\t\tParental Control\t", GetParentalControl());
+    DumpAgeLine(stream, "Babies\t", HasFlags(0x10000), "\t\tRun Immediate\t", GetRunImmediately());
+    stream->SetRZCharStr("\t");
+    stream->SetRZCharStr("\t\tDebug Only\t");
+    DumpBool(stream, GetDebugOnly());
+    stream->SetRZCharStr("\n");
+    stream->SetRZCharStr("\t");
+    stream->SetRZCharStr("\t\tAuto First Select\t");
+    DumpBool(stream, GetAutoFirstSelect());
+    stream->SetRZCharStr("\n");
+
+    stream->SetRZCharStr("Ad Values\tShopping\t\t\tMood\t\t\tEnergy\t\t\tComfort\t\t\tHunger\t\t\tHygiene\t\t\tBladder\t\t\tEnvironment\t\t\tSocial\t\t\tFun\n");
+    stream->SetRZCharStr("\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\tMin\tRange\tPersonality\t\n");
+
+    uint32_t nextRow = row + 15;
+    for (uint32_t stage = 0; stage < 5; ++stage) {
+        if (stage >= mMotiveAds.size() || mMotiveAds[stage].empty()) {
+            continue;
+        }
+        const cTSTreeTableAdVector &ads = mMotiveAds[stage];
+        stream->SetRZCharStr(kDumpedStageLabels[stage]);
+        for (uint32_t motive = 0; motive < ads.size(); ++motive) {
+            if (IsUnadvertised(motive) || motive == 4) {
+                continue;
+            }
+            stream->SetSint16(ads[motive].mSecond);
+            stream->SetRZCharStr("\t");
+            stream->SetSint16(ads[motive].mThird);
+            stream->SetRZCharStr("\t");
+            stream->SetSint16(ads[motive].mFirst);
+            stream->SetRZCharStr("\t");
+        }
+        stream->SetRZCharStr("\n");
+        ++nextRow;
+    }
+    stream->SetRZCharStr("\n");
+    return nextRow + 1;
 }
 
 // ---- motive advertisements (+0x10) ----
@@ -700,7 +812,7 @@ void cTSTreeTableEntry::ScaleTraitAds(void *person, float factor, int32_t trait)
     if (trait >= static_cast<int32_t>(list.size()) || list[trait].empty()) {
         return;
     }
-    const int32_t mask = PersonData(person, 0xc7, 1);
+    const int32_t mask = PersonData(person, kTraitPickMaskData, 1);
     for (uint32_t element = 0, bit = 0; static_cast<int32_t>(bit) < 10; ++element, bit += 2) {
         cTSTraitAdVector &values = list[trait];
         if (element < values.size()) {
@@ -735,7 +847,7 @@ float cTSTreeTableEntry::GetAdValue(void *person, uint32_t motive)
         if (static_cast<int32_t>(motive) >= static_cast<int32_t>(list.size())) {
             return 0.0f;
         }
-        const int32_t mask = PersonData(person, 0xc7, 1);
+        const int32_t mask = PersonData(person, kTraitPickMaskData, 1);
         return SumPicked(list[motive], static_cast<uint32_t>(mask)) * 0.001f;
     }
     if (motive == 1) {
@@ -1094,6 +1206,7 @@ TS_TREE_TABLE_ADAPTER(bool, QueryInterface, (Self *self, void *, uint32_t riid, 
 TS_TREE_TABLE_ADAPTER(uint32_t, Release, (Self *self, void *), ())
 TS_TREE_TABLE_ADAPTER(bool, Write, (Self *self, void *, ifaces::cIGZOStream *stream), (stream))
 TS_TREE_TABLE_ADAPTER(bool, Read, (Self *self, void *, ifaces::cIGZIStream *stream), (stream))
+TS_TREE_TABLE_ADAPTER(uint32_t, DumpText, (Self *self, void *, cIGZOStream *stream, uint32_t row), (stream, row))
 TS_TREE_TABLE_ADAPTER(bool, ResetToDefaults, (Self *self, void *, uint32_t unused), (unused))
 TS_TREE_TABLE_ADAPTER(void, CopyFrom, (Self *self, void *, cITSTreeTableEntry *other), (other))
 TS_TREE_TABLE_ADAPTER(bool, HasFlags, (Self *self, void *, uint32_t mask), (mask))

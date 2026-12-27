@@ -44,7 +44,7 @@ OUT = ROOT / "build/digest"
 
 
 def msvc_env():
-    """The MSVC 14.40 x86 environment (vcvarsall, as tools/matchcheck.py), cached in build/digest/env.json."""
+    """The MSVC 14.40 x86 environment (vcvarsall, as tools/archive/matchcheck.py), cached in build/digest/env.json."""
     cache = OUT / "env.json"
     if cache.exists():
         return json.loads(cache.read_text())
@@ -271,7 +271,7 @@ def find_class(arg, index):
             if t[0] == "type" and t[1] == name and (not want or t[2].endswith(want)):
                 hits.append((rel, t))
     if not hits:
-        raise SystemExit(f"{arg}: no class or struct of that name in src/ or tests/ headers (tools/symfind.py?)")
+        raise SystemExit(f"{arg}: no class or struct of that name in src/ or tests/ headers (a file's outline, or a free function: tools/symfind.py <path or words>)")
     # Prefer src/, then a header named after the class, then the longest body.
     hits.sort(key=lambda h: (not h[0].startswith("src/"), not h[0].endswith(f"/{name}.h"),
                              h[0].endswith(".cpp")))

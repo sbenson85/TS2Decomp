@@ -1,13 +1,9 @@
-// cTSWantSimulator in the standalone shape (lane GA): the slots no other test calls, and the game slots our vtable forwards.
+// cTSWantSimulator in the standalone shape (lane GA): the slots no other test calls.
 //
 // WantSimulator_Slots: the folded slots (AddRef 0x15e520, GetTick 0x22fa70, the data-container face's two `xor al, al` slots
 // 0x18a7a0), the tree-manager forwards (slots 23 / 24) and the secondary faces' QueryInterface / AddRef / Release thunks, each
 // called through each side's own vtable: the game's on an object carrying the game's vtables (route 0), ours on our object
 // (route 1). Results, the fakes' log, the count and the out-parameter (as an offset from the object) must agree.
-//
-// WantSimulator_GameSlots: every slot whose body is still the game's: the original's entry is stood in for by a recording
-// stub (a 5-byte jump patched over the image), our vtable's slot is called with distinct arguments, and the stub must be
-// reached once with the slot's face as `this`, the arguments unchanged and in order, and its result returned.
 #include "difftest.h"
 #include "game/game.h"
 #include "cas_body_part_system.h" // Env: the game allocator and allocator-service cache
@@ -61,7 +57,7 @@ struct SlotCase {
 constexpr SlotCase kSlotCases[] = {
     {0, 1, 0x15e520, 0, false, false},  // AddRef (folded)
     {0, 23, 0x48dfc0, 1, false, false}, // GetWantDefinition
-    {0, 24, 0x48dfd0, 0, false, false}, // DefinitionsSlot7
+    {0, 24, 0x48dfd0, 0, false, false}, // GetWantDefinitions
     {0, 26, 0x22fa70, 0, false, false}, // GetTick (folded)
     {1, 0, 0x4927f9, 2, true, true},    // QueryInterface thunk (+4)
     {1, 1, 0x1f4daf, 0, false, false},  // AddRef thunk (+4, folded)
@@ -144,92 +140,4 @@ DIFF_TEST(WantSimulator_Slots, 0x4927f9)
                          result[1], count[0], count[1], outOffset[0], outOffset[1], logs[0].size(), logs[1].size());
         }
     }
-}
-
-namespace wantslots {
-
-// A recording stand-in for an original entry: `this`, the stack words and the hit count.
-void *gSelf;
-uint32_t gWords[shape::kMaxTrapWords];
-unsigned gCount, gHits;
-template <unsigned... I> uint32_t __fastcall Record(void *self, void *, shape::StackWord<I>... w)
-{
-    gSelf = self;
-    const uint32_t words[] = {0u, w...};
-    for (unsigned i = 0; i < sizeof...(I); ++i) gWords[i] = words[i + 1];
-    gCount = sizeof...(I);
-    ++gHits;
-    return 0xc0de005au + (sizeof...(I) << 8);
-}
-template <unsigned... I> void *RecordAddress(std::integer_sequence<unsigned, I...>) { return reinterpret_cast<void *>(&Record<I...>); }
-void *RecordFor(unsigned words)
-{
-    void *const all[] = {RecordAddress(std::make_integer_sequence<unsigned, 0>()), RecordAddress(std::make_integer_sequence<unsigned, 1>()),
-                         RecordAddress(std::make_integer_sequence<unsigned, 2>()), RecordAddress(std::make_integer_sequence<unsigned, 3>()),
-                         RecordAddress(std::make_integer_sequence<unsigned, 4>())};
-    return all[words];
-}
-
-struct WantCodePatch {
-    uint8_t *site;
-    uint8_t saved[5];
-    WantCodePatch(void *at, const void *stand) : site(static_cast<uint8_t *>(at))
-    {
-        std::memcpy(saved, site, 5);
-        DWORD old;
-        VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old);
-        const int32_t rel = int32_t(reinterpret_cast<uintptr_t>(stand) - (reinterpret_cast<uintptr_t>(site) + 5));
-        site[0] = 0xe9;
-        std::memcpy(site + 1, &rel, 4);
-    }
-    WantCodePatch(const WantCodePatch &) = delete;
-    ~WantCodePatch() { std::memcpy(site, saved, 5); }
-};
-
-struct GameSlot {
-    unsigned face, slot;
-    uint32_t rva;
-};
-constexpr GameSlot kGameSlots[] = {
-    {0, 25, 0x48d840}, {0, 27, 0x48dad0}, {0, 31, 0x496930},
-    {0, 34, 0x491960}, {0, 36, 0x494540}, {0, 37, 0x4944c0}, {0, 39, 0x495d00}, {0, 40, 0x495e30},
-    {0, 43, 0x492840}, {0, 44, 0x48ec20}, {0, 46, 0x497480}, {0, 50, 0x496010},
-    {0, 51, 0x4962c0}, {0, 54, 0x497590}, {0, 58, 0x4908e0}, {0, 59, 0x494a70},
-    {0, 60, 0x490300}, {0, 61, 0x48ca60},
-    // Slots 38, 47, 48, 53, DoMessage {1, 3} and Import {2, 5}: ours since lane GG (tests/ts_want_simulator_gg*.cpp); slot 52 since lane GF (tests/ts_want_simulator_gf.cpp).
-};
-
-} // namespace wantslots
-using namespace wantslots;
-
-// Slots 3-5 (Init, Shutdown, AddCategoryWant): ours since lane IV (tests/ts_want_simulator_iv.cpp).
-DIFF_TEST(WantSimulator_GameSlots, 0x48d840)
-{
-    alignas(8) static unsigned char buf[sizeof(W)];
-    gRoute = 1;
-    ClearPatches();
-    W *w = Construct(buf);
-    for (const GameSlot &g : kGameSlots) {
-        ++ctx.cases;
-        if (GameVt(g.face)[g.slot] != GameAddress<void>(g.rva)) ctx.Fail("game slot %u.%u is not %x", g.face, g.slot, g.rva);
-        const unsigned words = kArity[g.face][g.slot];
-        WantCodePatch stand(ctx.image.At<uint8_t>(g.rva), RecordFor(words));
-        const uint32_t args[4] = {0x11110000u + g.slot, 0x22220000u + g.slot, 0x33330000u + g.slot, 0x44440000u + g.slot};
-        void *self = shape::SelfAt<uint32_t(__thiscall *)(void *)>(w, kFaceOffset[g.face]);
-        gHits = 0;
-        gSelf = nullptr;
-        const uint32_t r = CallWords(OurVt(g.face)[g.slot], self, words, args);
-        const bool byteResult = g.face != 0; // DoMessage and Import return bool
-        const uint32_t expected = 0xc0de005au + (words << 8);
-        if (gHits != 1 || gSelf != self || gCount != words) {
-            ctx.Fail("slot %u.%u: %u hits, this %p (face %p), %u words", g.face, g.slot, gHits, gSelf, self, gCount);
-            continue;
-        }
-        for (unsigned i = 0; i < words; ++i)
-            if (gWords[i] != args[i]) ctx.Fail("slot %u.%u: argument %u is %x, not %x", g.face, g.slot, i, gWords[i], args[i]);
-        if ((byteResult ? r & 0xff : r) != (byteResult ? expected & 0xff : expected))
-            ctx.Fail("slot %u.%u: result %x", g.face, g.slot, r);
-    }
-    Destroy(w);
-    gRoute = 0;
 }

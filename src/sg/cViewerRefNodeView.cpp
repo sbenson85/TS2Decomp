@@ -12,9 +12,11 @@
 #include "gz/cIGZPropertySet.h" // cIGZPropertySetString, GZServiceString
 #include "rz/RZAutoRef.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <cmath>
 #include <cstring>
+#include <xmmintrin.h>
 
 namespace nGZSceneGraph {
 
@@ -30,7 +32,7 @@ float UnsignedToFloat(uint32_t value) { return static_cast<float>(static_cast<do
 bool UsePixelAspectRatio()
 {
     RZAutoRef settings{nullptr};
-    auto *const framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+    cIGZFrameWork *const framework = RZFramework();
     if (framework != nullptr)
         framework->GetSystemService(cViewerRefNodeImpl::kSettingsService, cViewerRefNodeImpl::kSettingsIid,
                                     &settings.mObject);
@@ -53,11 +55,15 @@ float Row(const float *m, int r, float x, float y, float z)
     return AddS(AddS(AddS(MulS(y, m[r + 1]), MulS(x, m[r])), MulS(z, m[r + 2])), m[r + 3]);
 }
 
+// divss: the quotient on SSE under MXCSR, as the original. (A plain `/` of a float returned in st0 by a call compiles
+// to the x87's fdivr under the x87 control word: lane 261121c, tools/x87diff.py.)
+float DivSse(float a, float b) { return _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+
 // The point through a 4x4 with the perspective divide (the fourth row's result).
 float *Project(float *out, const float *m, const float *point)
 {
     const float x = point[0], y = point[1], z = point[2];
-    const float inverse = kOne / Row(m, 12, x, y, z);
+    const float inverse = DivSse(kOne, Row(m, 12, x, y, z));
     out[0] = MulS(Row(m, 0, x, y, z), inverse);
     out[1] = MulS(Row(m, 4, x, y, z), inverse);
     out[2] = MulS(Row(m, 8, x, y, z), inverse);
@@ -257,7 +263,7 @@ float *cViewerRefNodeImpl::WorldToScreen(float *out, cICompositionTreeNode *oute
     auto apply = [&c, v](int r) {
         return AddS(AddS(AddS(MulS(c[1], v[r + 1]), MulS(c[0], v[r])), MulS(c[2], v[r + 2])), MulS(c[3], v[r + 3]));
     };
-    const float inverse = kOne / apply(12);
+    const float inverse = DivSse(kOne, apply(12));
     out[0] = MulS(apply(0), inverse);
     out[1] = MulS(apply(4), inverse);
     out[2] = MulS(apply(8), inverse);

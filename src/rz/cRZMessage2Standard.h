@@ -1,125 +1,174 @@
 #pragma once
 #include "game/owned.h"
+#include "gz/cIGZMessage2Standard.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
-// cRZMessage2Standard: the framework's standard message object (cIGZMessage2Standard, cIGZMessage2,
-// cIGZUnknown). An id plus data fields; the message server keeps these in ordered containers, so
-// the id comparisons are part of its contract. Original vtable: RVA 0xda4064 (38 slots). RVAs are
-// 1.18.0.187. Object size 0x2c. Layout as the original uses it:
-//   +0x00  vtable pointer
-//   +0x04  uint32 reference count (AddRef is slot 1, shared code; Release is slot 2 here)
-//   +0x08  uint8 flags: bit 0 = the id has been set (SetId); bits 1-4 = mValue[0..3] set
-//          (SetValueN); bit 5 = mPtr28 set; bit 6 = mPtr20 set; bit 7 = mPtr24 set. The getters
-//          read the bits; the setters only ever set them, and SetId clears bit 0 for a zero id.
-//   +0x0C  uint32 id
-//   +0x10  uint32 mValue[4] (+0x10, +0x14, +0x18, +0x1C)
-//   +0x20  pointer mPtr20 (the string, cIGZMessage2Standard slots 28-30), +0x24 pointer mPtr24 (the
-//          counted object, slots 31-33), +0x28 pointer mPtr28 (the extra object, slots 34-36): owned
-//          references, set through RZUnknownSlot::Assign (0x142080) and released by the destructor.
-// The class keeps the game's vtable (the hook shape): every slot is hooked at its RVA, and so are the
-// constructor and destructor, which other code calls directly (the constructor from about 400 places).
-// Slots 19 and 20 (0x148ba0, a 4-byte getter of +0x18 folded with other classes) are not hookable.
-class cRZMessage2Standard {
+class cIGZString;
+
+// cRZMessage2Standard: the framework's standard message object (cIGZMessage2Standard, cIGZMessage2, cIGZUnknown). A
+// type plus data fields; the message server keeps these in ordered containers, so the type comparisons are part of its
+// contract. The game's vtable: RVA 0xda4064 (38 slots: the interface's 37, then the deleting destructor). RVAs are
+// 1.18.0.187. Object size 0x2c.
+//
+// A real class (lane 261201r): the compiler lays its vtable (`??_7cRZMessage2Standard@@6B@`, ours in every build) and
+// its constructor and destructor store it; the game's table and ours are a vtable pair to the differential tests
+// (tests/vt_pairs.h). The game's constructor (0x1c033d, called from about 400 places) and destructor (0x1c0388) are
+// hooked to ours by C names (below), the slots to cRZMessage2StandardAdapters, which run the members qualified on
+// messages built with either table. The data getters (slots 9-10, 14-15, 19-20, 24-25 and 32) and AddRef (slot 1) are
+// folded with other classes in the image and never hooked.
+class cRZMessage2Standard : public cIGZMessage2Standard {
 public:
-    static constexpr uint32_t kVTable = 0xda4064;
+    static constexpr uint32_t kVTable = 0xda4064; // the game's
+    static const void *OwnVTable();               // ours: the word our constructor stores
     static constexpr uint32_t kSize = 0x2c;
 
-    static constexpr uint8_t kFlagId = 0x01;
-    static constexpr uint8_t kFlagValue0 = 0x02;
-    static constexpr uint8_t kFlagValue1 = 0x04;
-    static constexpr uint8_t kFlagValue2 = 0x08;
-    static constexpr uint8_t kFlagValue3 = 0x10;
-    static constexpr uint8_t kFlagPtr28 = 0x20;
-    static constexpr uint8_t kFlagPtr20 = 0x40;
-    static constexpr uint8_t kFlagPtr24 = 0x80;
+    // The flag byte: which fields have been set. The setters set their bit (the pointer setters clear it for null);
+    // SetType clears kFlagType for a zero type.
+    static constexpr uint8_t kFlagType = 0x01;
+    static constexpr uint8_t kFlagData1 = 0x02;
+    static constexpr uint8_t kFlagData2 = 0x04;
+    static constexpr uint8_t kFlagData3 = 0x08;
+    static constexpr uint8_t kFlagData4 = 0x10;
+    static constexpr uint8_t kFlagExtra = 0x20;
+    static constexpr uint8_t kFlagString = 0x40;
+    static constexpr uint8_t kFlagObject = 0x80;
 
-    // Slot 0 (cIGZUnknown::QueryInterface), 0x1c0660. Accepts IIDs 1, 0x65297976 and 0xa52294b4,
-    // storing this in *out and taking a reference; other IIDs return false and leave *out alone.
-    bool QueryInterface(uint32_t riid, void **out);
-    // Slot 2 (cIGZUnknown::Release), 0x1c0804. Decrements the count; at one or less it calls the
-    // deleting destructor (slot 37) with the delete flag and returns 0.
-    uint32_t Release();
-    // Slot 5, 0x1c0915: stores the id and sets or clears kFlagId (set when the id is nonzero).
-    void SetId(uint32_t id);
-    // Slot 6, 0x1c03c8: true when this id equals other's id (other's slot 4, its GetId).
-    bool IdEquals(const void *other);
-    // Slot 7, 0x1c03de: true when this id is below other's id (unsigned compare).
-    bool IdLess(const void *other);
-    // Slots 8, 13, 18, 23: whether mValue[0..3] has been set (flag bits 1-4).
-    bool HasValue0() const;
-    bool HasValue1() const;
-    bool HasValue2() const;
-    bool HasValue3() const;
-    // Slots 11, 16, 21, 26: store the value and set the flag (never clear it).
-    void SetValue0(uint32_t value);
-    void SetValue1(uint32_t value);
-    void SetValue2(uint32_t value);
-    void SetValue3(uint32_t value);
-    // Slots 28 and 31: whether mPtr20 (flag bit 6) and mPtr24 (flag bit 7) are set.
-    bool HasPtr20() const;
-    bool HasPtr24() const;
+    // Messages live in RZMemory blocks (0x1be3b0 / 0x1be3a1). A failed allocation yields null and no object, as the
+    // game's call sites check the block before constructing.
+    static void *operator new(size_t size) noexcept;
+    static void operator delete(void *block);
+    static void *operator new(size_t, void *where) noexcept { return where; }
+    static void operator delete(void *, void *) noexcept {}
 
-    // 0x1c033d: the game's vtable, every field zero (the flag byte only: bytes 9-11 are left alone);
-    // returns this.
+    // 0x1c033d: no reference, no flags, every field zero (bytes 9-11, the flag byte's padding, are left as they were).
+    cRZMessage2Standard();
+    // 0x1c0388: the extra object, the counted object and the string released, each when set. Virtual: the deleting
+    // destructor is slot 37 (0x1c042a), after the interface's 37 slots.
+    virtual ~cRZMessage2Standard();
+    cRZMessage2Standard(const cRZMessage2Standard &) = delete;
+    cRZMessage2Standard &operator=(const cRZMessage2Standard &) = delete;
+
+    // 0x1c0560: a new message, not counted (the COM director's class 0x46df45e7). Null when the allocation fails.
+    static cRZMessage2Standard *__cdecl Create();
+
+    // Construction on raw storage, for call sites still built by hand: placement new and an explicit destructor call.
+    // Construct is out of line (one function, not inlined into each caller), so a test can stand in for it.
     cRZMessage2Standard *Construct();
-    // 0x1c0388: the game's vtable again, then mPtr28, mPtr24 and mPtr20 released (slot 2), each
-    // when set.
-    void Destruct();
-    // Slot 3, 0x1c04ea (Create): a new message from RZMemory::Malloc (0x2c bytes), constructed, asked
-    // for `iid` (its slot 0) into *out. When it answers, it takes this message's type (this slot 4 into
-    // its slot 5) and the result is true; otherwise it is deleted (its slot 37 with 1) and the result
-    // is false. A failed allocation is not checked (the null object is called, as the original).
-    bool Create(uint32_t iid, void **out);
-    // Slot 29, 0x1c05f4: when this has a string (its slot 28), the string's QueryInterface(iid, out)
-    // and its result; false otherwise.
-    bool GetString(uint32_t iid, void **out);
-    // Slot 30, 0x1c08f2: kFlagPtr20 set for a non-null string, cleared for null; the string counted
-    // into mPtr20 (RZUnknownSlot::Assign). Returns the field (what Assign returns).
-    void *SetString(void *string);
-    // Slot 33, 0x1c08cf: the same for the counted object, kFlagPtr24 and mPtr24.
-    void *SetObject(void *object);
-    // Slot 34, 0x1c05c3: whether mPtr28 is set (flag bit 5).
-    bool HasExtra() const;
-    // Slot 35, 0x1c0582: slot 29 for the extra object (this slot 34, mPtr28).
-    bool GetExtra(uint32_t iid, void **out);
-    // Slot 36, 0x1c08ac: the same as slot 30 for the extra object, kFlagPtr28 and mPtr28.
-    void *SetExtra(void *object);
-    // Slot 37, 0x1c042a (deleting destructor): Destruct, then with flag 1 the block freed through
-    // RZMemory::Free unless flag 4 is also set (then nothing: the original calls an empty function
-    // with the size); returns this.
-    cRZMessage2Standard *DeletingDestructor(uint32_t flags);
+    void Destruct() { this->cRZMessage2Standard::~cRZMessage2Standard(); }
 
-    // Slots of our table (rz/cRZMessage2StandardTable.cpp) doing what the image's folded getters do (each shared with
-    // other classes, never hooked).
-    uint32_t AddRef();            // slot 1, 0x148fb0: the count plus one, returned
-    uint32_t GetId() const;       // slot 4, 0x145770: +0x0c
-    uint32_t GetValue0() const;   // slots 9 and 10, 0x149cf0: +0x10
-    uint32_t GetValue1() const;   // slots 14 and 15, 0x149d00: +0x14
-    uint32_t GetValue2() const;   // slots 19 and 20, 0x148ba0: +0x18
-    uint32_t GetValue3() const;   // slots 24 and 25, 0x147d00: +0x1c
-    void *GetObjectField() const; // slot 32, 0x15e970: +0x24, as it is (no reference taken)
+    // Slot 0, 0x1c0660: accepts IIDs 1, cIGZMessage2Standard and cIGZMessage2, storing this in *out and taking a
+    // reference; other IIDs return false and leave *out alone.
+    bool QueryInterface(uint32_t riid, void **out) override;
+    uint32_t AddRef() override;  // slot 1 (folded 0x148fb0): the count plus one, returned
+    // Slot 2, 0x1c0804: the count less one; at one or less the message is deleted (slot 37 with 1) and 0 returned.
+    uint32_t Release() override;
+    // Slot 3, 0x1c04ea: a new message asked for `iid` (its slot 0) into *out. When it answers, it takes this message's
+    // type (this slot 4 into its slot 5) and the result is true; otherwise it is deleted (its slot 37 with 1) and the
+    // result is false. A failed allocation returns false and leaves *out alone (the original calls the null object).
+    bool Create(uint32_t iid, void **out) override;
+    uint32_t GetType() override;                   // slot 4 (folded 0x145770)
+    uint32_t SetType(uint32_t type) override;      // slot 5, 0x1c0915: kFlagType set for a nonzero type, cleared for 0
+    bool IsEqual(cIGZMessage2 *other) override;    // slot 6, 0x1c03c8: this type equals other's (its slot 4)
+    bool IsLess(cIGZMessage2 *other) override;     // slot 7, 0x1c03de: this type below other's (unsigned)
 
-    const void *mVTable;     // +0x00
-    uint32_t mRefCount;      // +0x04
-    uint8_t mFlags;          // +0x08
-    uint32_t mId;            // +0x0C
-    uint32_t mValue[4];      // +0x10
-    void *mPtr20;            // +0x20
-    void *mPtr24;            // +0x24
-    void *mPtr28;            // +0x28
+    // The four data words (slots 8-27, five each): whether set, the word as a number and as a pointer (one folded
+    // getter each), and the setters (one body each: 0x1c0874, 0x1c0882, 0x1c0890, 0x1c089e), which set the flag.
+    bool HasData1() override;                      // slot 8, 0x1c05a0
+    uint32_t GetData1() override;                  // slot 9 (folded 0x149cf0)
+    void *GetVoid1() override;                     // slot 10 (the same body)
+    void SetData1(uint32_t value) override;        // slot 11, 0x1c0874
+    void SetVoid1(void *value) override;           // slot 12 (the same body)
+    bool HasData2() override;                      // slot 13, 0x1c05a8
+    uint32_t GetData2() override;                  // slot 14 (folded 0x149d00)
+    void *GetVoid2() override;                     // slot 15
+    void SetData2(uint32_t value) override;        // slot 16, 0x1c0882
+    void SetVoid2(void *value) override;           // slot 17
+    bool HasData3() override;                      // slot 18, 0x1c05b1
+    uint32_t GetData3() override;                  // slot 19 (folded 0x148ba0, 4 bytes)
+    void *GetVoid3() override;                     // slot 20
+    void SetData3(uint32_t value) override;        // slot 21, 0x1c0890
+    void SetVoid3(void *value) override;           // slot 22
+    bool HasData4() override;                      // slot 23, 0x1c05ba
+    uint32_t GetData4() override;                  // slot 24 (folded 0x147d00)
+    void *GetVoid4() override;                     // slot 25
+    void SetData4(uint32_t value) override;        // slot 26, 0x1c089e
+    void SetVoid4(void *value) override;           // slot 27
+
+    // The string, the counted object and the extra object: owned references (RZUnknownSlot::Assign, 0x142080, counts
+    // the new one and releases the old one), each flag set for non-null and cleared for null.
+    bool HasString() override;                              // slot 28, 0x1c05e0
+    // Slot 29, 0x1c05f4: when this has a string (this slot 28), the string's QueryInterface(iid, out); false otherwise.
+    bool GetString(uint32_t iid, void **out) override;
+    void SetString(const cIGZString *text) override;        // slot 30, 0x1c08f2
+    bool HasIGZUnknown() override;                          // slot 31, 0x1c05cc
+    cIGZUnknown *GetIGZUnknown() override;                  // slot 32 (folded 0x15e970): no reference taken
+    void SetIGZUnknown(cIGZUnknown *object) override;       // slot 33, 0x1c08cf
+    bool HasExtra() override;                               // slot 34, 0x1c05c3
+    bool GetExtra(uint32_t iid, void **out) override;       // slot 35, 0x1c0582: slot 29 for the extra object
+    void SetExtra(cIGZUnknown *object) override;            // slot 36, 0x1c08ac
+
+    uint32_t mRefCount = 0;   // +0x04
+    uint8_t mFlags = 0;       // +0x08 the kFlag bits
+    uint32_t mType = 0;       // +0x0C
+    // The four data words. The interface has a number face (SetData1 / GetData1 ...) and a pointer face (SetVoid1 /
+    // GetVoid1 ...) over the same slot, and senders and receivers mix them: a word stored as a number may be read back as
+    // a pointer and the other way round (the game has one 4-byte field per slot). The field is the word; the pointer
+    // face is the same 32 bits (std::bit_cast, Win32).
+    static_assert(sizeof(void *) == sizeof(uint32_t), "cRZMessage2Standard: a data word holds a pointer (Win32)");
+    uint32_t mData[4] = {}; // +0x10
+    cIGZString *mString = nullptr;  // +0x20
+    cIGZUnknown *mObject = nullptr; // +0x24
+    cIGZUnknown *mExtra = nullptr;  // +0x28
 };
 
 static_assert(sizeof(cRZMessage2Standard) == cRZMessage2Standard::kSize, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mRefCount) == 0x04, "cRZMessage2Standard layout: the count after the vptr");
 static_assert(offsetof(cRZMessage2Standard, mFlags) == 0x08, "cRZMessage2Standard layout");
-static_assert(offsetof(cRZMessage2Standard, mId) == 0x0C, "cRZMessage2Standard layout");
-static_assert(offsetof(cRZMessage2Standard, mValue) == 0x10, "cRZMessage2Standard layout");
-static_assert(offsetof(cRZMessage2Standard, mPtr20) == 0x20, "cRZMessage2Standard layout");
-static_assert(offsetof(cRZMessage2Standard, mPtr24) == 0x24, "cRZMessage2Standard layout");
-static_assert(offsetof(cRZMessage2Standard, mPtr28) == 0x28, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mType) == 0x0C, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mData) == 0x10, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mString) == 0x20, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mObject) == 0x24, "cRZMessage2Standard layout");
+static_assert(offsetof(cRZMessage2Standard, mExtra) == 0x28, "cRZMessage2Standard layout");
 
-// The word our constructor and destructor store (lane RU): the image's table in a hooked build; an image-free
-// program's is ours (rz/cRZMessage2StandardTable.cpp; standalone/owned_statics.cpp aliases it).
-TS2_OWNED_STATIC(const OwnedVTable, da4064);
-extern "C" const void *ts2_own_vt_da4064[38];
+// The constructor and destructor as C names for their hook rows (`??0` / `??1`, cRZMessage2Standard.cpp,
+// /alternatename): the game's RVAs are these functions themselves.
+extern "C" const uint8_t cRZMessage2Standard_Constructor; // 0x1c033d
+extern "C" const uint8_t cRZMessage2Standard_Destructor;  // 0x1c0388
+
+// The game's slot RVAs (src/hook/tables/cRZMessage2Standard.cpp): `this` in ecx (a message built with the game's table
+// or ours), each running the member qualified, never through the message's vtable.
+struct cRZMessage2StandardAdapters {
+    using Self = cRZMessage2Standard;
+    static bool __fastcall QueryInterface(Self *self, void *, uint32_t riid, void **out); // 0x1c0660
+    static uint32_t __fastcall Release(Self *self);                                        // 0x1c0804
+    static bool __fastcall Create(Self *self, void *, uint32_t iid, void **out);           // 0x1c04ea
+    static uint32_t __fastcall SetType(Self *self, void *, uint32_t type);                 // 0x1c0915
+    static bool __fastcall IsEqual(Self *self, void *, cIGZMessage2 *other);               // 0x1c03c8
+    static bool __fastcall IsLess(Self *self, void *, cIGZMessage2 *other);                // 0x1c03de
+    static bool __fastcall HasData1(Self *self);                                           // 0x1c05a0
+    static void __fastcall SetData1(Self *self, void *, uint32_t value);                   // 0x1c0874
+    static bool __fastcall HasData2(Self *self);                                           // 0x1c05a8
+    static void __fastcall SetData2(Self *self, void *, uint32_t value);                   // 0x1c0882
+    static bool __fastcall HasData3(Self *self);                                           // 0x1c05b1
+    static void __fastcall SetData3(Self *self, void *, uint32_t value);                   // 0x1c0890
+    static bool __fastcall HasData4(Self *self);                                           // 0x1c05ba
+    static void __fastcall SetData4(Self *self, void *, uint32_t value);                   // 0x1c089e
+    static bool __fastcall HasString(Self *self);                                          // 0x1c05e0
+    static bool __fastcall GetString(Self *self, void *, uint32_t iid, void **out);        // 0x1c05f4
+    static void __fastcall SetString(Self *self, void *, const cIGZString *text);          // 0x1c08f2
+    static bool __fastcall HasIGZUnknown(Self *self);                                      // 0x1c05cc
+    static void __fastcall SetIGZUnknown(Self *self, void *, cIGZUnknown *object);         // 0x1c08cf
+    static bool __fastcall HasExtra(Self *self);                                           // 0x1c05c3
+    static bool __fastcall GetExtra(Self *self, void *, uint32_t iid, void **out);         // 0x1c0582
+    static void __fastcall SetExtra(Self *self, void *, cIGZUnknown *object);              // 0x1c08ac
+    // 0x1c042a: the destructor, then with flag 1 the block freed through RZMemory::Free unless flag 4 is also set (the
+    // compiler's `::delete` form: the original hands the block to the image's global sized delete, an empty function).
+    static Self *__fastcall DeletingDestructor(Self *self, void *, uint32_t flags);
+};
+
+// Our vtable's address as a link-time constant: a name for `??_7cRZMessage2Standard@@6B@` (cRZMessage2Standard.cpp).
+extern "C" const OwnedVTable ts2_cRZMessage2Standard_vftable;
+inline const void *cRZMessage2Standard::OwnVTable() { return &ts2_cRZMessage2Standard_vftable; }

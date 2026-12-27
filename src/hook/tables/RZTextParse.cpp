@@ -9,6 +9,7 @@ const HookSpec kHooks[] = {
     {"rztext::PowerOf", 0x1afaa3, 32, 0x7eb0ab77, reinterpret_cast<void *>(&rztext::PowerOf)},
     {"rztext::ReadDouble", 0x1b1ab5, 32, 0xb1769eca, reinterpret_cast<void *>(&rztext::ReadDouble)},
     {"rztext::ParseDouble", 0x1b1008, 20, 0x495a4bcb, reinterpret_cast<void *>(&rztext::ParseDouble)},
+    {"rztext::ParseStrtod", 0x1b0ff4, 20, 0xd856976c, reinterpret_cast<void *>(&rztext::ParseStrtod)},
     {"rztext::SplitText", 0x1b1557, 32, 0x407cce07, reinterpret_cast<void *>(&rztext::SplitText)},
 };
 REGISTER_HOOKS(kHooks);

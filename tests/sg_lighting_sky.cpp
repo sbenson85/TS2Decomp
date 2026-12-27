@@ -257,7 +257,7 @@ DIFF_TEST(sg_lighting_sky_send, 0x2d2420)
             Put(0, P(gSelfVT)), Put(0x18, P(&gTarget));
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) send(gObject, gLights, c.count);
-            else Ours()->SendSkyLight(gLights, c.count);
+            else Ours()->cLightingManager::SendSkyLight(gLights, c.count);
             Blob o = End(nullptr, 0);
             o.push_back(0xcccc);
             for (uint32_t i = 0; i < total; ++i) o.push_back(U(base[i]));

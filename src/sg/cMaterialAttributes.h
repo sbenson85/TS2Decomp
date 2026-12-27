@@ -75,6 +75,11 @@ public:
 class cMaterialAttributes : public cIMaterialAttributes {
 public:
     static constexpr uint32_t kIidAttributes = 0x0ace5c2b;
+    static constexpr uint32_t kDirectorClassId = 0xaad7c8cf; // the class the COM director makes with 0xaaa3c0
+
+    // 0xaaa420 (cdecl, no arguments): the director's class id. Its one caller is the director's constructor 0xa33bf0
+    // (ours, whose table src/rz/COMDirectorData.cpp holds the id), so ours is in effect through that caller.
+    static uint32_t __cdecl GetClassId();
 
     // One attribute (0x28): sorted by name within its group.
     struct Attribute {
@@ -122,6 +127,6 @@ cIMaterialAttributes *CreateMaterialAttributes();
 
 // 0xae87d0 (cdecl): the cell of a name: `cell` opened on `name` (a word the cell's service understands; the callers pass the text's address) with
 // flag 0, or set to the invalid index (0xffffffff) for handle 0; returns `cell`.
-ServiceCell *OpenNameCell(ServiceCell *cell, uint32_t name);
+ServiceCell *OpenNameCell(ServiceCell *cell, const char *name);
 
 } // namespace nGZSceneGraph

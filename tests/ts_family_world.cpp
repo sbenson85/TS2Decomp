@@ -1,5 +1,6 @@
 // The fake world of the cTSFamily difftests (see ts_family.h).
 #include "ts_family.h"
+#include "vt_pairs.h"
 
 namespace tsfam {
 namespace {
@@ -228,22 +229,22 @@ void Build(World &w, uint32_t seed, uint32_t fill)
     Reconstruct();
     InstallFakes(f);
     f->mRefCount = rng() % 4;
-    f->mField0C = rng();
+    f->mNeighborhoodType = rng();
     f->mIdCount = rng();
     f->mFamilyId = rng() % 3 ? rng() % 32001 : rng();
     f->mHomeLot = rng() % 3 ? rng() % 5 : rng();
     f->mVacationLot = rng() % 3 ? rng() % 5 : rng();
     f->mBusinessLot = rng();
     f->mUniqueId = rng() % 2 ? 0 : rng();
-    f->mField68 = rng();
+    f->mCreationOrder = rng();
     f->mFunds = int32_t(rng());
-    f->mField70 = rng();
+    f->mLastSavedFunds = rng();
     f->mModified = uint8_t(rng() % 2);
     f->mGroup1Dirty = uint8_t(rng() % 2);
     f->mGroup1Loaded = uint8_t(rng() % 2);
     f->mGroup2Dirty = uint8_t(rng() % 2);
     f->mGroup2Loaded = uint8_t(rng() % 2);
-    f->mFlag79 = uint8_t(rng());
+    f->mFriendsStale = uint8_t(rng());
     f->mFlags = rng();
     for (auto &v : f->mRecordKey) v = rng();
     if (fill & 1) {
@@ -357,9 +358,8 @@ void Capture(Blob &b, bool zeroTextBuffers)
 bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    if (a == b) return true;
-    size_t at = 0;
-    while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+    if (vtpair::SameWords(a, b)) return true;
+    size_t at = vtpair::FirstDiff(a, b);
     ctx.Fail("%s seed %u: differs at word %zu (original %08x, ours %08x; sizes %zu/%zu)", what, seed, at,
         at < a.size() ? a[at] : 0u, at < b.size() ? b[at] : 0u, a.size(), b.size());
     return false;

@@ -1,21 +1,26 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/cRZString.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 // The command-line object: the process command line split into arguments, plus the switch lookups
 // ("/name:value", "-x", "\name") the startup code uses everywhere. Original vtable: RVA 0xd9b4fc
 // (1.18.0.187), 17 slots: cIGZCmdLine's 15, the scalar deleting destructor (15) and a
-// GetArgument-style accessor (16) that is not part of the interface. Methods are non-virtual here
-// so they can be hooked onto the game's vtable entries; calls the original makes through a vtable
-// (this's or another object's) are made the same way, in the same order.
+// GetArgument-style accessor (16) that is not part of the interface.
+//
+// A real class: the compiler lays its vtable (`??_7cRZCmdLine@@6B@`) and its constructors store it. The game's table
+// and ours are a vtable pair to the differential tests (tests/vt_pairs.cpp). The game's constructor, destructor and
+// slot RVAs are hooked to the Construct forms and cRZCmdLineAdapters (below), which run these members on objects built
+// with either table.
 
 // The interface (slot order is ABI; MSVC puts an overload group at the first declaration's position
 // in reverse declaration order, so the three IsSwitchPresent and two GetIndexOfSwitch overloads are
-// declared in the opposite order to their slots). Only used to call through other objects' vtables.
+// declared in the opposite order to their slots).
 class cIGZCmdLine : public cIGZUnknown {
 public:
     virtual int32_t ArgC() const = 0;                                       // slot 3
@@ -73,47 +78,52 @@ struct cRZStringVector {
 
 static_assert(sizeof(cRZStringVector) == 12, "cRZStringVector layout");
 
-class cRZCmdLine {
+class cRZCmdLine : public cIGZCmdLine {
 public:
-    static constexpr uint32_t kVTable = 0xd9b4fc;
+    static constexpr uint32_t kVTable = 0xd9b4fc; // the game's
+    static const void *OwnVTable();               // ours: the word our constructors store
     static constexpr uint32_t kSize = 0x54;
     static constexpr uint32_t kGZIID_cIGZCmdLine = 0xa31e539c;
-    static constexpr int kSlotAddRef = 1;
-    static constexpr int kSlotDeletingDestructor = 15;
-    // Slots of the cIGZString arguments the original calls through their vtables.
-    static constexpr int kStringSlotStrlen = 7;
-    static constexpr int kStringSlotCopy = 17;
 
     // Constructors (all leave the refcount 0) ------------------------------------------------
-    cRZCmdLine *Construct();                          // 0x1ae5e5: empty command line
-    cRZCmdLine *Construct(const char *text);          // 0x1ae5a3: copy of the text, parsed into arguments
-    cRZCmdLine *Construct(cIGZCmdLine *other);        // 0x1ae4e8: text and arguments taken from another command line
-    void Destruct();                                  // 0x14201d
-    cRZCmdLine *DeletingDestructor(uint32_t flags);   // slot 15, 0x142229
+    cRZCmdLine();                                     // 0x1ae5e5: empty command line
+    explicit cRZCmdLine(const char *text);            // 0x1ae5a3: copy of the text, parsed into arguments
+    explicit cRZCmdLine(cIGZCmdLine *other);          // 0x1ae4e8: text and arguments taken from another command line
+    cRZCmdLine(const cRZCmdLine &) = delete;
+    cRZCmdLine &operator=(const cRZCmdLine &) = delete; // the game's assignment (0x1420d2) is fw_startup::AssignCmdLine
+
+    // Construction on raw storage (placement new, explicit destructor call): what the game's constructor and
+    // destructor RVAs are hooked to (thiscall, `this` returned), and what the holders that build one in place use.
+    cRZCmdLine *Construct() { return ::new (this) cRZCmdLine(); }
+    cRZCmdLine *Construct(const char *text) { return ::new (this) cRZCmdLine(text); }
+    cRZCmdLine *Construct(cIGZCmdLine *other) { return ::new (this) cRZCmdLine(other); }
+    void Destruct() { this->cRZCmdLine::~cRZCmdLine(); } // 0x14201d
 
     // cIGZCmdLine slots --------------------------------------------------------------------
-    bool QueryInterface(uint32_t riid, void **ppvObj);   // slot 0, 0x1af4a0
-    uint32_t AddRef();                                   // slot 1 (0x148fb0, shared with every refcounted class)
-    uint32_t Release();                                  // slot 2, 0x1af4d8 (folded with two other classes' Release)
-    int32_t ArgC() const;                                // slot 3, 0x1af537
-    const char *ArgV(int32_t index) const;               // slot 4, 0x1af541
-    bool GetCommandLineText(cIGZString &out) const;      // slot 5, 0x1aedba (folded with two other classes)
-    int32_t Find(const cIGZString &text, bool caseSensitive) const;          // slot 6, 0x1ae9d3
-    int32_t FindSubString(const cIGZString &text, bool caseSensitive) const; // slot 7, 0x1aea85
-    bool IsSwitchPresent(const cIGZString &sw, cIGZString &param, bool trimQuotes) const; // slot 8, 0x1af0ee
-    bool IsSwitchPresent(const cIGZString &sw) const;                                     // slot 9, 0x1af09e
-    bool IsSwitchPresent(char sw, cIGZString &param, bool trimQuotes) const;              // slot 10, 0x1af321
-    int32_t GetIndexOfSwitch(const cIGZString &sw, int32_t start) const;     // slot 11, 0x1aedd0
-    int32_t GetIndexOfSwitch(char sw, int32_t start) const;                  // slot 12, 0x1aef39
-    bool InsertArgument(const cIGZString &arg, int32_t index);               // slot 13, 0x1af02a
-    bool EraseArgument(int32_t index);                                       // slot 14, 0x1ae992
-    cRZString *GetArgument(int32_t index) const;                             // slot 16, 0x1ae610 (empty string when out of range)
+    bool QueryInterface(uint32_t riid, void **ppvObj) override;   // slot 0, 0x1af4a0
+    uint32_t AddRef() override;                                   // slot 1 (0x148fb0, shared with every refcounted class)
+    uint32_t Release() override;                                  // slot 2, 0x1af4d8 (folded with two other classes' Release)
+    int32_t ArgC() const override;                                // slot 3, 0x1af537
+    const char *ArgV(int32_t index) const override;               // slot 4, 0x1af541
+    bool GetCommandLineText(cIGZString &out) const override;      // slot 5, 0x1aedba (folded with two other classes)
+    int32_t Find(const cIGZString &text, bool caseSensitive) const override;          // slot 6, 0x1ae9d3
+    int32_t FindSubString(const cIGZString &text, bool caseSensitive) const override; // slot 7, 0x1aea85
+    bool IsSwitchPresent(char sw, cIGZString &param, bool trimQuotes) const override;              // slot 10, 0x1af321
+    bool IsSwitchPresent(const cIGZString &sw) const override;                                     // slot 9, 0x1af09e
+    bool IsSwitchPresent(const cIGZString &sw, cIGZString &param, bool trimQuotes) const override; // slot 8, 0x1af0ee
+    int32_t GetIndexOfSwitch(char sw, int32_t start) const override;                               // slot 12, 0x1aef39
+    int32_t GetIndexOfSwitch(const cIGZString &sw, int32_t start) const override;                  // slot 11, 0x1aedd0
+    bool InsertArgument(const cIGZString &arg, int32_t index) override;  // slot 13, 0x1af02a
+    bool EraseArgument(int32_t index) override;                          // slot 14, 0x1ae992
+
+    // Not part of the interface: the scalar deleting destructor (slot 15, 0x142229) and an argument accessor.
+    virtual ~cRZCmdLine();                                               // 0x14201d
+    virtual cRZString *GetArgument(int32_t index) const;                 // slot 16, 0x1ae610 (empty string when out of range)
 
     // Helpers (__thiscall, `this` unused) -----------------------------------------------------
     void Parse(const cRZString &text, cRZStringVector &out);     // 0x1ae6fe: split the text into arguments
     void RebuildText(cRZStringVector &args, cRZString &text);    // 0x1ae632: join the arguments back into text
 
-    const void *mVTable;     // 0x00
     uint32_t mRefCount;      // 0x04
     cRZStringVector mArgs;   // 0x08: the arguments (each a cRZString)
     cRZString mText;         // 0x14: the whole command line as text
@@ -125,3 +135,28 @@ static_assert(offsetof(cRZCmdLine, mRefCount) == 0x04, "cRZCmdLine layout");
 static_assert(offsetof(cRZCmdLine, mArgs) == 0x08, "cRZCmdLine layout");
 static_assert(offsetof(cRZCmdLine, mText) == 0x14, "cRZCmdLine layout");
 static_assert(offsetof(cRZCmdLine, mEmpty) == 0x34, "cRZCmdLine layout");
+
+// The game's cRZCmdLine slot RVAs (src/hook/tables/cRZCmdLine.cpp): `this` in ecx (an object built with the game's
+// table or ours), each running the member qualified, never through the object's vtable.
+struct cRZCmdLineAdapters {
+    static void *__fastcall DeletingDestructor(cRZCmdLine *self, void *, uint32_t flags); // 0x142229
+    static bool __fastcall QueryInterface(cRZCmdLine *self, void *, uint32_t riid, void **ppvObj);
+    static int32_t __fastcall ArgC(const cRZCmdLine *self);
+    static const char *__fastcall ArgV(const cRZCmdLine *self, void *, int32_t index);
+    static int32_t __fastcall Find(const cRZCmdLine *self, void *, const cIGZString &text, bool caseSensitive);
+    static int32_t __fastcall FindSubString(const cRZCmdLine *self, void *, const cIGZString &text, bool caseSensitive);
+    static bool __fastcall IsSwitchPresentValue(const cRZCmdLine *self, void *, const cIGZString &sw, cIGZString &param,
+                                                bool trimQuotes);                                       // slot 8
+    static bool __fastcall IsSwitchPresentName(const cRZCmdLine *self, void *, const cIGZString &sw); // slot 9
+    static bool __fastcall IsSwitchPresentChar(const cRZCmdLine *self, void *, char sw, cIGZString &param,
+                                               bool trimQuotes);                                        // slot 10
+    static int32_t __fastcall GetIndexOfSwitchName(const cRZCmdLine *self, void *, const cIGZString &sw, int32_t start);
+    static int32_t __fastcall GetIndexOfSwitchChar(const cRZCmdLine *self, void *, char sw, int32_t start);
+    static bool __fastcall InsertArgument(cRZCmdLine *self, void *, const cIGZString &arg, int32_t index);
+    static bool __fastcall EraseArgument(cRZCmdLine *self, void *, int32_t index);
+    static cRZString *__fastcall GetArgument(const cRZCmdLine *self, void *, int32_t index);
+};
+
+// Our vtable's address as a link-time constant: a name for `??_7cRZCmdLine@@6B@` (cRZCmdLine.size.cpp, /alternatename).
+extern "C" const OwnedVTable ts2_cRZCmdLine_vftable;
+inline const void *cRZCmdLine::OwnVTable() { return &ts2_cRZCmdLine_vftable; }

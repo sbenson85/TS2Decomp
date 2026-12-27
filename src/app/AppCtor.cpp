@@ -24,10 +24,10 @@ void __cdecl DestroyListNodes(void *, ListNode *head)
 
 // ---- 0xca49f0 ----
 
-void __fastcall EraseSubtree(void *container, void *, void *unused, TreeNode *node)
+void OptionTree::EraseSubtree(void *unused, TreeNode *node)
 {
     while (!node->mIsNil) {
-        EraseSubtree(container, nullptr, unused, node->mRight);
+        EraseSubtree(unused, node->mRight);
         TreeNode *left = node->mLeft;
         DestroyListNodes(&node->mList, node->mList);
         ::operator delete(node->mList, ListNode::kSize);

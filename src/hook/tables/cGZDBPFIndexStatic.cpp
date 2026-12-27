@@ -20,6 +20,7 @@ const HookSpec kHooks[] = {
     {"cGZDBPFIndexStatic_vf9", 0x9abfa0, 32, 0xc555c06c, reinterpret_cast<void *>(&A::CollectGroups)},
     {"cGZDBPFIndexStatic_vf10", 0x9ac4e0, 32, 0x3a797bdb, reinterpret_cast<void *>(&A::GetResourceKeyList)},
     {"cGZDBPFIndexStatic_vf12", 0x9ab430, 32, 0x1e6207e7, reinterpret_cast<void *>(&A::FindRecordForWrite)},
+    {"cGZDBPFIndexStatic_vf15", 0x9afdb0, 32, 0xf4b44883, reinterpret_cast<void *>(&A::SetRecordMemSize)},
     {"cGZDBPFIndexStatic_vf16", 0x9b0b10, 32, 0x5f093c66, reinterpret_cast<void *>(&A::AllEntriesWithin)},
     {"cGZDBPFIndexStatic_vf17", 0x9b0c20, 32, 0xe275a087, reinterpret_cast<void *>(&A::IsRangeFree)},
     {"cGZDBPFIndexStatic_vf18", 0x9ae410, 32, 0x33730f59, reinterpret_cast<void *>(&A::SetEntries)},

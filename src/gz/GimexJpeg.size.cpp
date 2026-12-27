@@ -1,18 +1,17 @@
-// Gimex's JPEG codec through the libjpeg in the image (row 2 of the codec table, lane MO): about, is, open, info, read,
-// write and close, the row converters, the Photoshop-marker handler and the two error exits. The library's own functions
-// (jpeg_std_error, jpeg_read_scanlines, ...) stay the original's: this is the glue the game wrote around them.
+// Gimex's JPEG codec through libjpeg 6a (row 2 of the codec table, lane MO): about, is, open, info, read, write and close,
+// the row converters, the Photoshop-marker handler and the two error exits: the glue the game wrote around the library.
+// The library is our build of the one the game links (the target ts2libjpeg, CMakeLists.txt; db/third-party.jsonl).
 //
-// The library's structures are handled as raw bytes at the offsets the glue uses (the image's libjpeg is an old 6a-style
-// build whose structures differ from a current one's).
+// This software is based in part on the work of the Independent JPEG Group.
 #include "gz/GimexFormats.h"
+#include "gz/GimexJpegStream.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "ifaces/cIGZFile.h"
 
 #include <xmmintrin.h>
 
 #include <csetjmp>
+#include <cstddef>
 #include <cstring>
 
 namespace gimex {
@@ -40,50 +39,6 @@ constexpr uint32_t kMarkerPhotoshop = 0xffd8ffed;
 constexpr int32_t kAlphaMarker = 0xed;
 constexpr char kAlphaTag[10] = "GIMEXARGB";
 constexpr uint32_t kAlphaTagBytes = 9;
-constexpr uint32_t kAlphaCell = 0x10e6944; // set to 1 by the marker handler when it sees the tag
-
-// The library's version and structure sizes the glue creates its objects with.
-constexpr int32_t kLibraryVersion = 0x3d;
-constexpr uint32_t kDecompressBytes = 0x1d0;
-constexpr uint32_t kCompressBytes = 0x168;
-constexpr uint32_t kErrorManagerBytes = 0x84;
-constexpr int32_t kPoolImage = 1;
-
-// Offsets in the library's structures (jpeg_common_struct, then the decompress and compress structures).
-constexpr uint32_t kCommonErr = 0x00;
-constexpr uint32_t kCommonMem = 0x04;
-constexpr uint32_t kMemAllocSarray = 8;
-constexpr uint32_t kErrorExit = 0;
-constexpr uint32_t kErrorOutputMessage = 8;
-constexpr uint32_t kDecompressSource = 0x14; // the source manager
-constexpr uint32_t kDecompressColorSpace = 0x24;
-constexpr uint32_t kDecompressOutColorSpace = 0x28;
-constexpr uint32_t kDecompressOutWidth = 0x70;
-constexpr uint32_t kDecompressOutHeight = 0x74;
-constexpr uint32_t kDecompressOutComponents = 0x7c;
-constexpr uint32_t kDecompressOutScanline = 0x8c;
-constexpr uint32_t kDecompressDensityUnit = 0x11c; // a byte
-constexpr uint32_t kDecompressDensityX = 0x11e;    // a word
-constexpr uint32_t kCompressWidth = 0x18;
-constexpr uint32_t kCompressHeight = 0x1c;
-constexpr uint32_t kCompressComponents = 0x20;
-constexpr uint32_t kCompressColorSpace = 0x24;
-constexpr uint32_t kCompressDensityUnit = 0xcc; // a byte
-constexpr uint32_t kCompressDensityX = 0xce;    // a word
-constexpr uint32_t kCompressDensityY = 0xd0;    // a word
-// The source manager: next byte, bytes left, then the fill and skip callbacks.
-constexpr uint32_t kSourceNext = 0;
-constexpr uint32_t kSourceLeft = 4;
-constexpr uint32_t kSourceFill = 0xc;
-constexpr uint32_t kSourceSkip = 0x10;
-
-// The library's colour spaces.
-constexpr uint32_t kJcsUnknown = 0;
-constexpr uint32_t kJcsGrayscale = 1;
-constexpr uint32_t kJcsRgb = 2;
-constexpr uint32_t kJcsYcbcr = 3;
-constexpr uint32_t kJcsCmyk = 4;
-constexpr uint32_t kJcsYcck = 5;
 
 constexpr int32_t kDefaultWriteQuality = 100;
 constexpr uint32_t kInfoQuality = 0x46; // what info reports
@@ -93,110 +48,29 @@ constexpr int32_t kWriteOk = 1;
 // The offsets of the Info fields the glue reads through the structure's palette (4 bytes an index, from 0x28).
 constexpr uint32_t kPaletteEntries = 256;
 
-using StdErrorFn = void *(__cdecl *)(void *err);
-using CreateFn = void(__cdecl *)(void *cinfo, int32_t version, uint32_t size);
-using SetMarkerProcessorFn = void(__cdecl *)(void *cinfo, int32_t marker, void *handler);
-using StdioFn = void(__cdecl *)(void *cinfo, void *stream);
-using ReadHeaderFn = int32_t(__cdecl *)(void *cinfo, int32_t requireImage);
-using CinfoFn = int32_t(__cdecl *)(void *cinfo);
-using ReadScanlinesFn = uint32_t(__cdecl *)(void *cinfo, uint8_t **rows, uint32_t count);
-using AllocSarrayFn = uint8_t **(__cdecl *)(void *cinfo, int32_t pool, uint32_t samples, uint32_t rows);
-using SetQualityFn = void(__cdecl *)(void *cinfo, int32_t quality, int32_t forceBaseline);
-using StartCompressFn = void(__cdecl *)(void *cinfo, int32_t writeAllTables);
-using WriteMarkerFn = void(__cdecl *)(void *cinfo, int32_t marker, const void *data, uint32_t length);
-using WriteScanlinesFn = uint32_t(__cdecl *)(void *cinfo, uint8_t **rows, uint32_t count);
-using FillFn = int32_t(__cdecl *)(void *cinfo);
-using SkipFn = void(__cdecl *)(void *cinfo, int32_t bytes);
-using OutputMessageFn = void(__cdecl *)(void *cinfo);
+// The library's structures are the ones the game's code was compiled with.
+static_assert(JPEG_LIB_VERSION == 61, "libjpeg 6a");
+static_assert(sizeof(jpeg_error_mgr) == 0x84);
+static_assert(sizeof(jpeg_decompress_struct) == 0x1d0);
+static_assert(sizeof(jpeg_compress_struct) == 0x168);
+static_assert(offsetof(jpeg_decompress_struct, src) == 0x14);
+static_assert(offsetof(jpeg_decompress_struct, output_scanline) == 0x8c);
+static_assert(offsetof(jpeg_decompress_struct, X_density) == 0x11e);
+static_assert(offsetof(jpeg_compress_struct, X_density) == 0xce);
 
-// The stream and memory helpers are Gimex's shared ones (src/gz/Gimex.h).
+using ErrorExitFn = decltype(jpeg_error_mgr::error_exit);
 
-// The library (original calls).
-__declspec(noinline) void *StdError(void *err)
-{
-    return OriginalFunction<StdErrorFn, 0x88d77d>()(err);
-}
-__declspec(noinline) void CreateDecompress(void *cinfo)
-{
-    OriginalFunction<CreateFn, 0x88d961>()(cinfo, kLibraryVersion, kDecompressBytes);
-}
-__declspec(noinline) void CreateCompress(void *cinfo)
-{
-    OriginalFunction<CreateFn, 0x88df34>()(cinfo, kLibraryVersion, kCompressBytes);
-}
-__declspec(noinline) void SetMarkerProcessor(void *cinfo, int32_t marker, void *handler)
-{
-    OriginalFunction<SetMarkerProcessorFn, 0x88dbd2>()(cinfo, marker, handler);
-}
-__declspec(noinline) void StdioSource(void *cinfo, void *stream)
-{
-    OriginalFunction<StdioFn, 0x88dca3>()(cinfo, stream);
-}
-__declspec(noinline) void StdioDestination(void *cinfo, void *stream)
-{
-    OriginalFunction<StdioFn, 0x88e1c9>()(cinfo, stream);
-}
-__declspec(noinline) void ReadHeader(void *cinfo)
-{
-    OriginalFunction<ReadHeaderFn, 0x88db6b>()(cinfo, 1);
-}
-__declspec(noinline) void StartDecompress(void *cinfo)
-{
-    OriginalFunction<CinfoFn, 0x88ddc0>()(cinfo);
-}
-__declspec(noinline) void ReadScanline(void *cinfo, uint8_t **rows)
-{
-    OriginalFunction<ReadScanlinesFn, 0x88dd36>()(cinfo, rows, 1);
-}
-__declspec(noinline) void FinishDecompress(void *cinfo)
-{
-    OriginalFunction<CinfoFn, 0x88dac6>()(cinfo);
-}
-__declspec(noinline) void Destroy(void *cinfo)
-{
-    OriginalFunction<void(__cdecl *)(void *), 0x88dac1>()(cinfo);
-}
-__declspec(noinline) void SetDefaults(void *cinfo)
-{
-    OriginalFunction<void(__cdecl *)(void *), 0x88e614>()(cinfo);
-}
-__declspec(noinline) void SetQuality(void *cinfo, int32_t quality)
-{
-    OriginalFunction<SetQualityFn, 0x88e71d>()(cinfo, quality, 1);
-}
-__declspec(noinline) void StartCompress(void *cinfo)
-{
-    OriginalFunction<StartCompressFn, 0x88e793>()(cinfo, 1);
-}
-__declspec(noinline) void WriteMarker(void *cinfo, int32_t marker, const void *data, uint32_t length)
-{
-    OriginalFunction<WriteMarkerFn, 0x88e117>()(cinfo, marker, data, length);
-}
-__declspec(noinline) void WriteScanline(void *cinfo, uint8_t **rows)
-{
-    OriginalFunction<WriteScanlinesFn, 0x88e7ff>()(cinfo, rows, 1);
-}
-__declspec(noinline) void FinishCompress(void *cinfo)
-{
-    OriginalFunction<CinfoFn, 0x88dfde>()(cinfo);
-}
-
-template <class T> T &Field(void *base, uint32_t offset)
-{
-    return *reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
-}
-
-// The library's error manager and the jump buffer its error exit lands in, in one block (the exits find the buffer 0x84
-// bytes after the manager).
+// The library's error manager and the jump buffer its error exit lands in, in one block (the exits find the buffer
+// immediately after the 0x84-byte manager).
 struct ErrorFrame {
-    uint8_t manager[kErrorManagerBytes];
+    jpeg_error_mgr manager;
     std::jmp_buf env;
 };
+static_assert(offsetof(ErrorFrame, env) == sizeof(jpeg_error_mgr));
 
-[[noreturn]] void Jump(void *cinfo)
+[[noreturn]] void Jump(j_common_ptr cinfo)
 {
-    uint8_t *const manager = Field<uint8_t *>(cinfo, kCommonErr);
-    std::longjmp(*reinterpret_cast<std::jmp_buf *>(manager + kErrorManagerBytes), 1);
+    std::longjmp(reinterpret_cast<ErrorFrame *>(cinfo->err)->env, 1);
 }
 
 } // namespace
@@ -204,15 +78,15 @@ struct ErrorFrame {
 // 0x87f3b5 (__cdecl): a decompress error leaves the call quietly.
 void __cdecl DecompressErrorExit(void *cinfo)
 {
-    Jump(cinfo);
+    Jump(static_cast<j_common_ptr>(cinfo));
 }
 
 // 0x87f3c9 (__cdecl): a compress error is reported through the manager's output_message first.
 void __cdecl CompressErrorExit(void *cinfo)
 {
-    uint8_t *const manager = Field<uint8_t *>(cinfo, kCommonErr);
-    Field<OutputMessageFn>(manager, kErrorOutputMessage)(cinfo);
-    Jump(cinfo);
+    auto *const common = static_cast<j_common_ptr>(cinfo);
+    common->err->output_message(common);
+    Jump(common);
 }
 
 // 0x87f761 (__cdecl): 1 when every palette entry is gray (red = green = blue), or the count is not positive.
@@ -236,10 +110,11 @@ int32_t __cdecl IsGrayPalette(const uint8_t *palette, int32_t count)
 // 0x87f333 (__cdecl): a YCbCr stream is read as RGB, a YCCK one as CMYK.
 void __cdecl FixColorSpace(void *cinfo)
 {
-    if (Field<uint32_t>(cinfo, kDecompressColorSpace) == kJcsYcbcr) {
-        Field<uint32_t>(cinfo, kDecompressOutColorSpace) = kJcsRgb;
-    } else if (Field<uint32_t>(cinfo, kDecompressColorSpace) == kJcsYcck) {
-        Field<uint32_t>(cinfo, kDecompressOutColorSpace) = kJcsCmyk;
+    auto *const decompress = static_cast<j_decompress_ptr>(cinfo);
+    if (decompress->jpeg_color_space == JCS_YCbCr) {
+        decompress->out_color_space = JCS_RGB;
+    } else if (decompress->jpeg_color_space == JCS_YCCK) {
+        decompress->out_color_space = JCS_CMYK;
     }
 }
 
@@ -269,9 +144,9 @@ void __cdecl ConvertReadRow(const uint8_t *source, uint8_t *dest, int32_t count,
         }
         return;
     }
-    if (colorSpace == kJcsGrayscale) {
+    if (colorSpace == JCS_GRAYSCALE) {
         std::memcpy(dest, source, static_cast<size_t>(count));
-    } else if (colorSpace == kJcsCmyk) {
+    } else if (colorSpace == JCS_CMYK) {
         for (int32_t i = 0; i < count; ++i) {
             uint8_t rgb[3];
             CmykToRgb(source + 4 * i, rgb);
@@ -295,7 +170,7 @@ void __cdecl ConvertWriteRow(const uint8_t *source, uint8_t *dest, int32_t count
 {
     const bool direct = info->bitsPerPixel == static_cast<int32_t>(kInfoBits);
     const uint8_t *const palette = &info->palette[0][0];
-    if (colorSpace == kJcsUnknown) {
+    if (colorSpace == JCS_UNKNOWN) {
         for (int32_t i = 0; i < count; ++i) {
             if (direct) {
                 dest[4 * i] = source[4 * i + 3];
@@ -310,11 +185,11 @@ void __cdecl ConvertWriteRow(const uint8_t *source, uint8_t *dest, int32_t count
                 dest[4 * i + 3] = entry[0];
             }
         }
-    } else if (colorSpace == kJcsGrayscale) {
+    } else if (colorSpace == JCS_GRAYSCALE) {
         for (int32_t i = 0; i < count; ++i) {
             dest[i] = direct ? source[4 * i + 1] : palette[source[i] * 4 + 1];
         }
-    } else if (colorSpace == kJcsRgb) {
+    } else if (colorSpace == JCS_RGB) {
         for (int32_t i = 0; i < count; ++i) {
             if (direct) {
                 dest[3 * i] = source[4 * i + 2];
@@ -334,20 +209,21 @@ void __cdecl ConvertWriteRow(const uint8_t *source, uint8_t *dest, int32_t count
 // whether it starts with "GIMEXARGB", skips the rest. 0 when the source has to wait for more bytes.
 int32_t __cdecl AlphaMarkerHandler(void *cinfo)
 {
-    uint8_t *const source = Field<uint8_t *>(cinfo, kDecompressSource);
-    const FillFn fill = Field<FillFn>(source, kSourceFill);
-    uint32_t left = Field<uint32_t>(source, kSourceLeft);
+    auto *const decompress = static_cast<j_decompress_ptr>(cinfo);
+    jpeg_source_mgr *const source = decompress->src;
+    const auto fill = source->fill_input_buffer;
+    size_t left = source->bytes_in_buffer;
     if (left == 0) {
-        if (fill(cinfo) == 0) return 0;
-        left = Field<uint32_t>(source, kSourceLeft);
+        if (fill(decompress) == 0) return 0;
+        left = source->bytes_in_buffer;
     }
-    const uint8_t *cursor = Field<const uint8_t *>(source, kSourceNext);
+    const uint8_t *cursor = source->next_input_byte;
     int32_t length = static_cast<int32_t>(*cursor++) << 8;
     --left;
     if (left == 0) {
-        if (fill(cinfo) == 0) return 0;
-        cursor = Field<const uint8_t *>(source, kSourceNext);
-        left = Field<uint32_t>(source, kSourceLeft);
+        if (fill(decompress) == 0) return 0;
+        cursor = source->next_input_byte;
+        left = source->bytes_in_buffer;
     }
     length = length - 2 + *cursor++;
     --left;
@@ -357,19 +233,19 @@ int32_t __cdecl AlphaMarkerHandler(void *cinfo)
         uint32_t index = 0;
         do {
             if (left == 0) {
-                if (fill(cinfo) == 0) return 0;
-                cursor = Field<const uint8_t *>(source, kSourceNext);
-                left = Field<uint32_t>(source, kSourceLeft);
+                if (fill(decompress) == 0) return 0;
+                cursor = source->next_input_byte;
+                left = source->bytes_in_buffer;
             }
             tag[index++] = static_cast<char>(*cursor++);
             --left;
         } while (index < kAlphaTagBytes);
         length -= static_cast<int32_t>(kAlphaTagBytes);
     }
-    if (std::strncmp(tag, kAlphaTag, kAlphaTagBytes) == 0) *GameAddress<uint32_t>(kAlphaCell) = 1;
-    Field<const uint8_t *>(source, kSourceNext) = cursor;
-    Field<uint32_t>(source, kSourceLeft) = left;
-    if (length > 0) Field<SkipFn>(source, kSourceSkip)(cinfo, length);
+    if (std::strncmp(tag, kAlphaTag, kAlphaTagBytes) == 0) AlphaMarkerSeen() = 1;
+    source->next_input_byte = cursor;
+    source->bytes_in_buffer = left;
+    if (length > 0) source->skip_input_data(decompress, length);
     return 1;
 }
 
@@ -383,7 +259,7 @@ About *__stdcall NewAbout()
     about->version = kInfoVersion;
     about->flags = kAboutFlags;
     about->defaultQuality = kAboutDefaultQuality;
-    about->unknown1c = kFourcc;
+    about->tag = kFourcc;
     about->fourcc = kFourcc;
     std::strcpy(about->extensions[0], ".jpg");
     std::strcpy(about->extensions[1], ".jpeg");
@@ -414,8 +290,8 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *, i
 {
     Instance *instance = static_cast<Instance *>(Allocate(kInstanceBytes));
     if (instance == nullptr) return 0;
-    instance->unknownC = 0;
-    instance->unknown14 = 0;
+    instance->frameIndex = 0;
+    instance->codecData = nullptr;
     instance->stream = stream;
     instance->frameCount = 1;
     instance->fourcc = kFourcc;
@@ -435,35 +311,35 @@ int32_t __stdcall Close(Instance *instance)
 Info *__stdcall GetInfo(Instance *instance, int32_t)
 {
     ErrorFrame frame;
-    alignas(8) uint8_t cinfo[kDecompressBytes];
-    Field<void *>(cinfo, kCommonErr) = StdError(frame.manager);
-    Field<void *>(frame.manager, kErrorExit) = reinterpret_cast<void *>(&DecompressErrorExit);
+    jpeg_decompress_struct cinfo;
+    cinfo.err = jpeg_std_error(&frame.manager);
+    frame.manager.error_exit = reinterpret_cast<ErrorExitFn>(&DecompressErrorExit);
     // What a failed call answers is read back from memory: a register the compiler holds it in would not survive the jump.
     Info *volatile answer = nullptr;
     if (setjmp(frame.env) != 0) {
-        Destroy(cinfo);
+        jpeg_destroy_decompress(&cinfo);
         return answer;
     }
-    CreateDecompress(cinfo);
-    SetMarkerProcessor(cinfo, kAlphaMarker, reinterpret_cast<void *>(&AlphaMarkerHandler));
+    jpeg_create_decompress(&cinfo);
+    jpeg_set_marker_processor(&cinfo, kAlphaMarker, reinterpret_cast<jpeg_marker_parser_method>(&AlphaMarkerHandler));
     StreamSeek(instance->stream, 0, 0);
-    StdioSource(cinfo, instance->stream);
-    *GameAddress<uint32_t>(kAlphaCell) = 0;
-    ReadHeader(cinfo);
-    const uint32_t alphaFirst = *GameAddress<uint32_t>(kAlphaCell);
-    StartDecompress(cinfo);
-    const uint32_t components = Field<uint32_t>(cinfo, kDecompressOutComponents);
-    const int32_t width = Field<int32_t>(cinfo, kDecompressOutWidth);
-    const int32_t height = Field<int32_t>(cinfo, kDecompressOutHeight);
+    SetStreamSource(&cinfo, instance->stream);
+    AlphaMarkerSeen() = 0;
+    jpeg_read_header(&cinfo, TRUE);
+    const uint32_t alphaFirst = AlphaMarkerSeen();
+    jpeg_start_decompress(&cinfo);
+    const uint32_t components = static_cast<uint32_t>(cinfo.output_components);
+    const int32_t width = static_cast<int32_t>(cinfo.output_width);
+    const int32_t height = static_cast<int32_t>(cinfo.output_height);
     uint32_t dotsPerInch = 0;
-    if (Field<uint8_t>(cinfo, kDecompressDensityUnit) != 0) dotsPerInch = Field<uint16_t>(cinfo, kDecompressDensityX);
-    uint8_t **const rows = Field<AllocSarrayFn>(Field<uint8_t *>(cinfo, kCommonMem), kMemAllocSarray)(
-        cinfo, kPoolImage, components * static_cast<uint32_t>(width), 1);
-    while (Field<uint32_t>(cinfo, kDecompressOutScanline) < Field<uint32_t>(cinfo, kDecompressOutHeight)) {
-        ReadScanline(cinfo, rows);
+    if (cinfo.density_unit != 0) dotsPerInch = cinfo.X_density;
+    const JSAMPARRAY rows = cinfo.mem->alloc_sarray(reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE,
+                                                    components * static_cast<uint32_t>(width), 1);
+    while (cinfo.output_scanline < cinfo.output_height) {
+        jpeg_read_scanlines(&cinfo, rows, 1);
     }
-    FinishDecompress(cinfo);
-    Destroy(cinfo);
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
     const int32_t bits = components == 1 ? 8 : 0x18;
     Info *const info = static_cast<Info *>(Allocate(kWriteInfoSize));
     if (info == nullptr) return nullptr;
@@ -503,39 +379,38 @@ Info *__stdcall GetInfo(Instance *instance, int32_t)
 int32_t __stdcall ReadFrame(Instance *instance, Info *info, void *pixels, int32_t pitch)
 {
     ErrorFrame frame;
-    alignas(8) uint8_t cinfo[kDecompressBytes];
-    Field<void *>(cinfo, kCommonErr) = StdError(frame.manager);
-    Field<void *>(frame.manager, kErrorExit) = reinterpret_cast<void *>(&DecompressErrorExit);
+    jpeg_decompress_struct cinfo;
+    cinfo.err = jpeg_std_error(&frame.manager);
+    frame.manager.error_exit = reinterpret_cast<ErrorExitFn>(&DecompressErrorExit);
     volatile int32_t failed = 0; // what a failed call answers, read back from memory (a register would not survive the jump)
     if (setjmp(frame.env) != 0) {
-        Destroy(cinfo);
+        jpeg_destroy_decompress(&cinfo);
         return failed;
     }
-    CreateDecompress(cinfo);
-    SetMarkerProcessor(cinfo, kAlphaMarker, reinterpret_cast<void *>(&AlphaMarkerHandler));
+    jpeg_create_decompress(&cinfo);
+    jpeg_set_marker_processor(&cinfo, kAlphaMarker, reinterpret_cast<jpeg_marker_parser_method>(&AlphaMarkerHandler));
     StreamSeek(instance->stream, 0, 0);
-    StdioSource(cinfo, instance->stream);
-    *GameAddress<uint32_t>(kAlphaCell) = 0;
-    ReadHeader(cinfo);
-    const uint32_t alphaFirst = *GameAddress<uint32_t>(kAlphaCell);
-    FixColorSpace(cinfo);
-    StartDecompress(cinfo);
-    const int32_t components = Field<int32_t>(cinfo, kDecompressOutComponents);
-    const int32_t width = Field<int32_t>(cinfo, kDecompressOutWidth);
-    uint8_t **const rows = Field<AllocSarrayFn>(Field<uint8_t *>(cinfo, kCommonMem), kMemAllocSarray)(
-        cinfo, kPoolImage, static_cast<uint32_t>(components * width), 1);
+    SetStreamSource(&cinfo, instance->stream);
+    AlphaMarkerSeen() = 0;
+    jpeg_read_header(&cinfo, TRUE);
+    const uint32_t alphaFirst = AlphaMarkerSeen();
+    FixColorSpace(&cinfo);
+    jpeg_start_decompress(&cinfo);
+    const int32_t components = cinfo.output_components;
+    const int32_t width = static_cast<int32_t>(cinfo.output_width);
+    const JSAMPARRAY rows = cinfo.mem->alloc_sarray(reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE,
+                                                    static_cast<uint32_t>(components * width), 1);
     uint8_t *destination = static_cast<uint8_t *>(pixels);
-    const int32_t height = Field<int32_t>(cinfo, kDecompressOutHeight);
+    const int32_t height = static_cast<int32_t>(cinfo.output_height);
     for (int32_t row = 0; row < height; ++row) {
-        ReadScanline(cinfo, rows);
+        jpeg_read_scanlines(&cinfo, rows, 1);
         if (row < info->height) {
-            ConvertReadRow(rows[0], destination, width, components, Field<uint32_t>(cinfo, kDecompressOutColorSpace),
-                           static_cast<int32_t>(alphaFirst));
+            ConvertReadRow(rows[0], destination, width, components, cinfo.out_color_space, static_cast<int32_t>(alphaFirst));
             destination += pitch;
         }
     }
-    FinishDecompress(cinfo);
-    Destroy(cinfo);
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
     return kWriteOk;
 }
 
@@ -545,64 +420,66 @@ int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *p
     const int32_t quality = info->jpegFlag != 0 ? static_cast<int32_t>(info->quality) : kDefaultWriteQuality;
     const int32_t width = info->width;
     const int32_t height = info->height;
-    uint32_t components = 3;
-    uint32_t colorSpace = kJcsRgb;
+    int32_t components = 3;
+    J_COLOR_SPACE colorSpace = JCS_RGB;
     if ((info->variant & 1) != 0) {
         components = 4;
-        colorSpace = kJcsUnknown;
+        colorSpace = JCS_UNKNOWN;
     } else if (info->bitsPerPixel == 8 && IsGrayPalette(&info->palette[0][0], static_cast<int32_t>(info->paletteCount)) != 0) {
         components = 1;
-        colorSpace = kJcsGrayscale;
+        colorSpace = JCS_GRAYSCALE;
     }
     ErrorFrame frame;
-    alignas(8) uint8_t cinfo[kCompressBytes];
+    jpeg_compress_struct cinfo;
     uint8_t *volatile buffer = nullptr;
     volatile int32_t result = 0; // set once the whole stream is written; read back from memory after a jump
-    Field<void *>(cinfo, kCommonErr) = StdError(frame.manager);
-    Field<void *>(frame.manager, kErrorExit) = reinterpret_cast<void *>(&CompressErrorExit);
+    cinfo.err = jpeg_std_error(&frame.manager);
+    frame.manager.error_exit = reinterpret_cast<ErrorExitFn>(&CompressErrorExit);
     if (setjmp(frame.env) != 0) {
         if (buffer != nullptr) FreeMemory(buffer);
-        Destroy(cinfo);
+        jpeg_destroy_compress(&cinfo);
         return result;
     }
-    CreateCompress(cinfo);
-    StdioDestination(cinfo, instance->stream);
-    Field<int32_t>(cinfo, kCompressWidth) = width;
-    Field<int32_t>(cinfo, kCompressHeight) = height;
-    Field<uint32_t>(cinfo, kCompressColorSpace) = colorSpace;
-    Field<uint32_t>(cinfo, kCompressComponents) = components;
-    SetDefaults(cinfo);
-    SetQuality(cinfo, quality);
+    jpeg_create_compress(&cinfo);
+    SetStreamDestination(&cinfo, instance->stream);
+    cinfo.image_width = static_cast<JDIMENSION>(width);
+    cinfo.image_height = static_cast<JDIMENSION>(height);
+    cinfo.in_color_space = colorSpace;
+    cinfo.input_components = components;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, quality, TRUE);
     const float dotsPerInch = info->dotsPerInch;
     uint16_t density;
     if (dotsPerInch == 0.0f) {
-        Field<uint8_t>(cinfo, kCompressDensityUnit) = 0;
+        cinfo.density_unit = 0;
         density = 1;
     } else {
-        Field<uint8_t>(cinfo, kCompressDensityUnit) = 1;
+        cinfo.density_unit = 1;
         density = static_cast<uint16_t>(_mm_cvttss_si32(_mm_set_ss(dotsPerInch)));
     }
-    Field<uint16_t>(cinfo, kCompressDensityX) = density;
-    Field<uint16_t>(cinfo, kCompressDensityY) = density;
-    StartCompress(cinfo);
-    if ((info->variant & 1) != 0) WriteMarker(cinfo, kAlphaMarker, kAlphaTag, kAlphaTagBytes);
-    buffer = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(static_cast<int32_t>(components) * width)));
+    cinfo.X_density = density;
+    cinfo.Y_density = density;
+    jpeg_start_compress(&cinfo, TRUE);
+    if ((info->variant & 1) != 0) {
+        jpeg_write_marker(&cinfo, kAlphaMarker, reinterpret_cast<const JOCTET *>(kAlphaTag), kAlphaTagBytes);
+    }
+    buffer = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(components * width)));
     if (buffer == nullptr) {
-        Destroy(cinfo);
+        jpeg_destroy_compress(&cinfo);
         return 0;
     }
     const uint8_t *source = static_cast<const uint8_t *>(pixels);
     uint8_t *rowPointer = buffer;
-    for (int32_t row = 0; row < Field<int32_t>(cinfo, kCompressHeight); ++row) {
+    for (int32_t row = 0; row < static_cast<int32_t>(cinfo.image_height); ++row) {
         ConvertWriteRow(source, buffer, width, colorSpace, info);
         rowPointer = buffer;
-        WriteScanline(cinfo, &rowPointer);
+        jpeg_write_scanlines(&cinfo, &rowPointer, 1);
         source += pitch;
     }
-    FinishCompress(cinfo);
+    jpeg_finish_compress(&cinfo);
     result = kWriteOk;
     FreeMemory(buffer);
-    Destroy(cinfo);
+    jpeg_destroy_compress(&cinfo);
     return result;
 }
 

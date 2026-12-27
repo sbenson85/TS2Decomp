@@ -24,9 +24,9 @@ uint32_t CharLength(const void *text, uint32_t length, int32_t encoding)
     if (encoding == kAscii || encoding == kUtf16) return 1;
     const uint8_t *const bytes = static_cast<const uint8_t *>(text);
     if (encoding == kUtf8) {
+        // A multi-byte character: a lead of 0xc0 to 0xfd followed by a continuation byte (0x80 to 0xbf).
         const uint8_t lead = bytes[0];
-        if (lead < 0x80 || static_cast<uint8_t>(lead + 0x40) > 0x3d || length <= 1 || static_cast<uint8_t>(bytes[1] + 0x80) > 0x3f)
-            return 1;
+        if (lead < 0xc0 || lead > 0xfd || length <= 1 || bytes[1] < 0x80 || bytes[1] > 0xbf) return 1;
         uint32_t units;
         if (lead < 0xe0) units = 2;
         else if (lead < 0xf0) units = 3;
@@ -35,6 +35,33 @@ uint32_t CharLength(const void *text, uint32_t length, int32_t encoding)
         return units > length ? length : units;
     }
     return length > 1 && IsLeadByte(bytes[0], encoding) ? 2 : 1;
+}
+
+uint32_t PrevCharLength(const void *end, uint32_t maxUnits, int32_t encoding)
+{
+    if (maxUnits == 0) return 0;
+    if (encoding == kDefault) encoding = DefaultEncoding();
+    else if (encoding == kSystemCodePage) encoding = SystemCodePage();
+    if (encoding == kAscii || encoding == kUtf16) return 1;
+    const uint8_t *const cursor = static_cast<const uint8_t *>(end);
+    if (encoding == kUtf8) {
+        uint32_t units = 1;
+        const uint8_t *p = cursor - 1;
+        uint32_t remaining = maxUnits;
+        while (static_cast<uint8_t>(*p + 0x80u) <= 0x3fu) {
+            ++units;
+            --p;
+            if (--remaining == 0) break;
+        }
+        return units;
+    }
+    const uint8_t *const start = cursor - maxUnits;
+    uint32_t state = 0; // 0 = single/start, 1 = lead byte, 2 = trail byte
+    for (uint32_t i = 0; i < maxUnits; ++i) {
+        if (state == 1) state = 2;
+        else state = IsLeadByte(start[i], encoding) ? 1u : 0u;
+    }
+    return state == 2 ? 2u : 1u;
 }
 
 uint32_t CharsLength(const void *text, uint32_t count, int32_t encoding)

@@ -38,6 +38,13 @@ std::string Join(const std::vector<uint32_t> &v)
 using QiFn = uint8_t(__thiscall *)(void *, uint32_t, void **);
 using QiOurs = bool(__fastcall *)(void *, void *, uint32_t, void **);
 
+// Our adapters take the object (or its cRZUnknown face) typed; the cases hand them the random block as that object.
+template <class Self, bool(__fastcall *Fn)(Self *, void *, uint32_t, void **)>
+bool __fastcall Qi(void *self, void *edx, uint32_t riid, void **ppv)
+{
+    return Fn(static_cast<Self *>(self), edx, riid, ppv);
+}
+
 // One object's worth of cases: ids that match, ids that fall through (1, the system service id, random).
 void RunQiTests(difftest::Context &ctx, uint32_t rva, QiOurs ours, size_t objectSize, size_t thisOffset, std::initializer_list<uint32_t> special, const char *what)
 {
@@ -83,45 +90,45 @@ void RunQiTests(difftest::Context &ctx, uint32_t rva, QiOurs ours, size_t object
 
 DIFF_TEST(GZLog_RecordQI, kRecordQI)
 {
-    RunQiTests(ctx, kRecordQI, &RecordQueryInterface, cLogRecord::kSize, 0, {0xcca124a1, 0xcca124b6, 0x2ca92615}, "record");
+    RunQiTests(ctx, kRecordQI, &Qi<cGZLogRecord, &cGZLogRecordAdapters::QueryInterface>, cGZLogRecord::kSize, 0, {0xcca124a1, 0xcca124b6, 0x2ca92615}, "record");
 }
 
 DIFF_TEST(GZLog_FormatterQI, kFormatterQI)
 {
-    RunQiTests(ctx, kFormatterQI, &FormatterQueryInterface, cLogFormatterText::kSize, 0, {0xcca124b6, 0xcca124a1, 0xaca92697}, "formatter");
+    RunQiTests(ctx, kFormatterQI, &Qi<cGZLogFormatterText, &cGZLogFormatterTextAdapters::QueryInterface>, cGZLogFormatterText::kSize, 0, {0xcca124b6, 0xcca124a1, 0xaca92697}, "formatter");
 }
 
 DIFF_TEST(GZLog_FilterQI, kFilterQI)
 {
-    RunQiTests(ctx, kFilterQI, &FilterQueryInterface, cLogFilterGroupLevels::kSize, 0, {0x2ca92615, 0xaca92697, 0xcca124a1}, "filter");
+    RunQiTests(ctx, kFilterQI, &Qi<cGZLogFilterGroupLevels, &cGZLogFilterGroupLevelsAdapters::QueryInterface>, cGZLogFilterGroupLevels::kSize, 0, {0x2ca92615, 0xaca92697, 0xcca124a1}, "filter");
 }
 
 DIFF_TEST(GZLog_ServiceQI, kServiceQI)
 {
-    RunQiTests(ctx, kServiceQI, &ServiceQueryInterface, cLogService::kSize, 0, {0x09b69c46, 0x287fb697, 0x09b69c47}, "service");
+    RunQiTests(ctx, kServiceQI, &Qi<cService, &cServiceAdapters::QueryInterface>, cService::kSize, 0, {0x09b69c46, 0x287fb697, 0x09b69c47}, "service");
 }
 
 DIFF_TEST(GZLog_RecordQIThunk, kRecordThunk)
 {
-    RunQiTests(ctx, kRecordThunk, &thunks::RecordQueryInterfaceFromUnknown, cLogRecord::kSize, 4, {0xcca124a1}, "record thunk");
+    RunQiTests(ctx, kRecordThunk, &Qi<cRZUnknown, &cGZLogRecordAdapters::QueryInterfaceThunk>, cGZLogRecord::kSize, 4, {0xcca124a1}, "record thunk");
 }
 
 DIFF_TEST(GZLog_FormatterQIThunk, kFormatterThunk)
 {
-    RunQiTests(ctx, kFormatterThunk, &thunks::FormatterQueryInterfaceFromUnknown, cLogFormatterText::kSize, 4, {0xcca124b6}, "formatter thunk");
+    RunQiTests(ctx, kFormatterThunk, &Qi<cRZUnknown, &cGZLogFormatterTextAdapters::QueryInterfaceThunk>, cGZLogFormatterText::kSize, 4, {0xcca124b6}, "formatter thunk");
 }
 
 DIFF_TEST(GZLog_FilterQIThunk, kFilterThunk)
 {
-    RunQiTests(ctx, kFilterThunk, &thunks::FilterQueryInterfaceFromUnknown, cLogFilterGroupLevels::kSize, 4, {0x2ca92615, 0xaca92697}, "filter thunk");
+    RunQiTests(ctx, kFilterThunk, &Qi<cRZUnknown, &cGZLogFilterGroupLevelsAdapters::QueryInterfaceThunk>, cGZLogFilterGroupLevels::kSize, 4, {0x2ca92615, 0xaca92697}, "filter thunk");
 }
 
 DIFF_TEST(GZLog_ServiceQIThunk4, kServiceThunk4)
 {
-    RunQiTests(ctx, kServiceThunk4, &thunks::ServiceQueryInterfaceFromUnknown, cLogService::kSize, 4, {0x09b69c46, 0x287fb697}, "service thunk +4");
+    RunQiTests(ctx, kServiceThunk4, &Qi<rz::cRZUnknownMT, &cServiceAdapters::QueryInterfaceFromUnknown>, cService::kSize, 4, {0x09b69c46, 0x287fb697}, "service thunk +4");
 }
 
 DIFF_TEST(GZLog_ServiceQIThunk1c, kServiceThunk1c)
 {
-    RunQiTests(ctx, kServiceThunk1c, &thunks::ServiceQueryInterfaceFromService, cLogService::kSize, 0x1c, {0x09b69c46, 0x287fb697}, "service thunk +1c");
+    RunQiTests(ctx, kServiceThunk1c, &Qi<cIService, &cServiceAdapters::QueryInterfaceFromService>, cService::kSize, 0x1c, {0x09b69c46, 0x287fb697}, "service thunk +1c");
 }

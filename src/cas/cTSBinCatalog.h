@@ -9,9 +9,12 @@
 // the fragments by the bin they belong to (+0x7c: bin key -> fragments, kept in fragment order). With sort mode 1 (+0x88)
 // the positions of the bins in the display order are kept by key (+0x8c).
 //
-// Loading is lazy: most slots first call EnsureLoaded (0xb88e10, 1,282 B, a non-slot member still game code: it reads the
-// custom collections folder and the fragments package, then the bin types). Sources are loaded by LoadSource (0xb8d6b0,
-// 1,436 B, also game code), which files a source's bins under +0x4c.
+// Loading is lazy: most slots first call EnsureLoaded (the custom collections folder with the game's bin types, the
+// fragments package, then the packages of the content folders). LoadSource files a source's bins under +0x4c.
+//
+// The code is in cTSBinCatalog.cpp (the slots), cTSBinCatalogLoad.cpp (the sources and what they hold),
+// cTSBinCatalogIndex.cpp (the fragment index, the gathers and the searches) and cTSBinCatalogPending.cpp (the outfits
+// prepared a step per tick); cTSBinCatalogParts.h has what those share.
 //
 // Faces (RTTI order): +0 cRZSystemService / cIGZSystemService (vtable 0xe8ae0c, 13 slots), +4 cRZUnknownMT (0xe8ae44, 6),
 // +0x1c cITSBinCatalog (0xe8ae60, 47). The original's interface slot bodies take `this` as the +0x1c face; ours are members
@@ -24,6 +27,7 @@
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "gz/cIGZUnknown.h"
 #include "rz/RZSystemServiceBase.h"
+#include "ts/cTSCatalog.h"              // GZStringList
 #include "ts/cTSCustomContentSupport.h" // ContentServiceStrings
 #include "ts/cTSFamilyRelationshipArray.h" // cRZAutoRefCount
 
@@ -32,7 +36,20 @@
 #include <map>
 #include <vector>
 
+class cIGZPersistDBSegment;
+class cITSPersistDBSegment;
+struct cGZPersistResourceKey;
+namespace nGZSceneGraph {
+class cIShape;
+}
+
 namespace nTSCASCore {
+
+class cISegmentFilter;
+class cITSBinFilter;
+class cITSBinInfo;
+class cITSSimFragment;
+class cITSSimFragmentFilter;
 
 using BinKey = SkinKey;
 using BinKeyLess = SkinKeyLess;
@@ -48,28 +65,27 @@ using BinList = std::vector<BinRef, GZServiceAllocator<BinRef>>;
 using BinInstanceMap = std::map<uint32_t, BinRef>;
 // group -> its bins (node 0x1c: the group at +0x10, the inner map at +0x14; _Erase 0xb84110).
 using BinGroupMap = std::map<uint32_t, BinInstanceMap>;
-// A pending object (+0x60): its id and its state (low byte the step OnTick's worker 0xb8cbe0 is at; -1 done).
+// A pending outfit (+0x60): its id and its state: the step WorkPending is at (low byte), the outfit category it is prepared
+// for (the next two bytes) and how often the step was tried (high byte); -1 once done.
 struct PendingEntry {
     uint32_t id;
     uint32_t state;
 };
 static_assert(sizeof(PendingEntry) == 8, "pending entry");
 using PendingVector = std::vector<PendingEntry>;
-// id -> words (node 0x20: the id at +0x10, a std::allocator vector of 4-byte elements at +0x14; _Erase 0x483b90). Only the
-// constructor and the destructor of the class touch it.
-using IdWordsMap = std::map<uint32_t, std::vector<uint32_t>>;
+// id -> the shapes of a pending outfit's model that WorkPending goes through, not counted (node 0x20: the id at +0x10, a
+// std::allocator vector at +0x14; _Erase 0x483b90).
+using PendingShapeMap = std::map<uint32_t, std::vector<nGZSceneGraph::cIShape *>>;
 // bin key -> its fragments in fragment order (node 0x2c: the key at +0x10, a BinList at +0x20; _Erase 0x71fd97).
 using FragmentIndex = std::map<BinKey, BinList, BinKeyLess>;
 // bin key -> its position in the display order (node 0x24: the key at +0x10, the index at +0x20).
 using BinPositionMap = std::map<BinKey, int32_t, BinKeyLess>;
-static_assert(sizeof(BinGroupMap) == 8 && sizeof(FragmentIndex) == 8 && sizeof(IdWordsMap) == 8, "MSVC 14.40 map");
+static_assert(sizeof(BinGroupMap) == 8 && sizeof(FragmentIndex) == 8 && sizeof(PendingShapeMap) == 8, "MSVC 14.40 map");
 static_assert(sizeof(BinList) == 0xc && sizeof(PendingVector) == 0xc, "MSVC 14.40 vector");
 
-// cITSBinCatalog (iid 0x2c4f2954): slots 3-46. "bin" is a cTSBinInfo (its slot 3 writes its key into the caller's buffer
-// and answers the buffer, slot 4 sets the key, slot 12 its type mask, slot 22 / 23 get / set its sort index); "fragment" a
-// cTSSimFragment (slot 3 its key, 4 sets it, 19 the bin key it belongs to, 21 its outfit key, 24 / 25 set / get its sort
-// index, 26 sets its layer, 27 its layer); "list" a caller's BinList, null for the display order; "filter" an object
-// whose slot 3 answers whether it takes the object it is handed.
+// cITSBinCatalog (iid 0x2c4f2954): slots 3-46. "source" is a package (cIGZPersistDBSegment); "bin" a cITSBinInfo
+// (cas/cTSBinInfo.h); "fragment" a cITSSimFragment (cas/cTSSimFragment.h), whose product the catalogue files it under as its
+// layer; "list" a caller's BinList, null for the display order.
 class cITSBinCatalog : public cIGZUnknown {
 public:
     virtual uint32_t LoadSources() = 0;                                              // 3 (0xb8d5a0)
@@ -83,7 +99,7 @@ public:
     virtual bool RemoveBin(void *bin) = 0;                                           // 11 (0xb89630)
     virtual uint32_t BinCount() = 0;                                                 // 12 (0xb8d4e0)
     virtual void GetBinsOfType(BinList *out, uint32_t mask) = 0;                     // 13 (0xb8be30)
-    virtual void GetBins(BinList *out, void *filter) = 0;                            // 14 (0xb8beb0)
+    virtual void GetBins(BinList *out, cITSBinFilter *filter) = 0;                   // 14 (0xb8beb0)
     virtual void SortBins() = 0;                                                     // 15 (0xb90940)
     virtual bool MoveBin(void *bin, uint32_t direction) = 0;                         // 16 (0xb8c600)
     virtual uint32_t MoveBinAt(uint32_t index, uint32_t direction, BinList *list) = 0; // 17 (0xb8c240)
@@ -98,13 +114,13 @@ public:
     virtual bool RemoveFragment(void *fragment) = 0;                                 // 26 (0xb89820)
     virtual bool RemoveFragmentFor(const BinKey *outfit, const BinKey *bin) = 0;     // 27 (0xb897e0)
     virtual uint32_t FragmentCount(void *bin) = 0;                                   // 28 (0xb8b540)
-    virtual void GetFragments(BinList *out, void *bin, void *filter, bool append) = 0; // 29 (0xb8b640)
-    virtual void GetAllFragments(BinList *out, void *filter, uint32_t a3) = 0;       // 30 (0xb8c010)
-    virtual void GetFragmentsOfType(BinList *out, int32_t type, uint32_t a3) = 0;    // 31 (0xb8bfc0)
-    virtual void GetBinFragments(void *bin, BinList *out, void *filter) = 0;         // 32 (0xb8c030)
+    virtual void GetFragments(BinList *out, void *bin, cITSSimFragmentFilter *filter, bool append) = 0; // 29 (0xb8b640)
+    virtual void GetAllFragments(BinList *out, cITSBinFilter *binFilter, cITSSimFragmentFilter *filter) = 0; // 30 (0xb8c010)
+    virtual void GetFragmentsOfType(BinList *out, int32_t type, cITSSimFragmentFilter *filter) = 0; // 31 (0xb8bfc0)
+    virtual void GetBinFragments(void *bin, BinList *out, cITSSimFragmentFilter *filter) = 0; // 32 (0xb8c030)
     virtual bool HasFragmentFor(const BinKey *outfit, const BinKey *bin) = 0;        // 33 (0xb90a50)
-    virtual bool BinHasFragment(void *filter, void *bin) = 0;                        // 34 (0xb90ad0)
-    virtual bool AnyBinHasFragment(void *filter, uint32_t mask) = 0;                 // 35 (0xb90a70)
+    virtual bool BinHasFragment(cITSSimFragmentFilter *filter, void *bin) = 0;       // 34 (0xb90ad0)
+    virtual bool AnyBinHasFragment(cITSSimFragmentFilter *filter, uint32_t mask) = 0; // 35 (0xb90a70)
     virtual void SetIndexed(bool indexed) = 0;                                       // 36 (0xb89a20)
     virtual void SetSortMode(uint32_t mode) = 0;                                     // 37 (0xb907b0)
     virtual bool RenumberLayer(uint32_t layer, void *bin) = 0;                       // 38 (0xb8aee0)
@@ -114,7 +130,7 @@ public:
     virtual bool TakePending(uint32_t id, void **out, bool wait) = 0;                // 42 (0xb89380)
     virtual bool TakeFinished(uint32_t id, void **out, bool wait) = 0;               // 43 (0xb8bbe0)
     virtual bool IsPendingDone(uint32_t id) = 0;                                     // 44 (0xb8d530)
-    virtual void QueuePending(uint32_t id, void *object, uint32_t step) = 0;         // 45 (0xb88860)
+    virtual void QueuePending(uint32_t id, void *object, uint32_t category) = 0;         // 45 (0xb88860)
     virtual bool RemoveOutfit(const BinKey *key) = 0;                                // 46 (0xb89910)
 };
 
@@ -159,7 +175,7 @@ public:
     bool RemoveBin(void *bin) override;
     uint32_t BinCount() override;
     void GetBinsOfType(BinList *out, uint32_t mask) override;
-    void GetBins(BinList *out, void *filter) override;
+    void GetBins(BinList *out, cITSBinFilter *filter) override;
     void SortBins() override;
     bool MoveBin(void *bin, uint32_t direction) override;
     uint32_t MoveBinAt(uint32_t index, uint32_t direction, BinList *list) override;
@@ -174,13 +190,13 @@ public:
     bool RemoveFragment(void *fragment) override;
     bool RemoveFragmentFor(const BinKey *outfit, const BinKey *bin) override;
     uint32_t FragmentCount(void *bin) override;
-    void GetFragments(BinList *out, void *bin, void *filter, bool append) override;
-    void GetAllFragments(BinList *out, void *filter, uint32_t a3) override;
-    void GetFragmentsOfType(BinList *out, int32_t type, uint32_t a3) override;
-    void GetBinFragments(void *bin, BinList *out, void *filter) override;
+    void GetFragments(BinList *out, void *bin, cITSSimFragmentFilter *filter, bool append) override;
+    void GetAllFragments(BinList *out, cITSBinFilter *binFilter, cITSSimFragmentFilter *filter) override;
+    void GetFragmentsOfType(BinList *out, int32_t type, cITSSimFragmentFilter *filter) override;
+    void GetBinFragments(void *bin, BinList *out, cITSSimFragmentFilter *filter) override;
     bool HasFragmentFor(const BinKey *outfit, const BinKey *bin) override;
-    bool BinHasFragment(void *filter, void *bin) override;
-    bool AnyBinHasFragment(void *filter, uint32_t mask) override;
+    bool BinHasFragment(cITSSimFragmentFilter *filter, void *bin) override;
+    bool AnyBinHasFragment(cITSSimFragmentFilter *filter, uint32_t mask) override;
     void SetIndexed(bool indexed) override;
     void SetSortMode(uint32_t mode) override;
     bool RenumberLayer(uint32_t layer, void *bin) override;
@@ -190,7 +206,7 @@ public:
     bool TakePending(uint32_t id, void **out, bool wait) override;
     bool TakeFinished(uint32_t id, void **out, bool wait) override;
     bool IsPendingDone(uint32_t id) override;
-    void QueuePending(uint32_t id, void *object, uint32_t step) override;
+    void QueuePending(uint32_t id, void *object, uint32_t category) override;
     bool RemoveOutfit(const BinKey *key) override;
 
     // 0xb8a850: the bin filed under the key's group and instance (null when none).
@@ -200,32 +216,90 @@ public:
     // 0xb89320: the fragment index emptied.
     void ClearIndex();
 
+    // ---- loading (cTSBinCatalogLoad.cpp) ----
+    // 0xb88e10: the first call opens the catalog's own packages and adds the content folders' as sources, then loads them.
+    __declspec(noinline) void EnsureLoaded();
+    // 0xb889f0: the game's eight bin types into mBinTypes; one the persist system doesn't have is made and saved in `segment`.
+    __declspec(noinline) void LoadBinTypes(cITSPersistDBSegment *segment);
+    // 0xb8fc20: AddSourcesUnder the folders of the application option `option`: its application-wide ones when it has some,
+    // then all, each list last folder first.
+    __declspec(noinline) void AddOptionSources(uint32_t option, bool withSubfolders, cISegmentFilter *filter);
+    // 0xb8f450: every open package in one of the folders that exist (or below it) that `filter` (null: any) takes becomes a
+    // source.
+    __declspec(noinline) void AddSourcesUnder(const GZStringList &folders, bool withSubfolders, cISegmentFilter *filter);
+    // 0xb8d6b0: files the source's bins; with `index` (and an index kept) its fragments are indexed. Whether the source has
+    // bins or fragments.
+    __declspec(noinline) bool LoadSource(cIGZPersistDBSegment *source, bool index);
+
+    // ---- the fragment index (cTSBinCatalogIndex.cpp); nothing without one unless said otherwise ----
+    __declspec(noinline) void RebuildIndex();                              // 0xb8f3d0
+    __declspec(noinline) void IndexBinFragments(cITSBinInfo *bin);         // 0xb8f370: whether one is kept is not asked
+    __declspec(noinline) void IndexBin(cITSBinInfo *bin);                  // 0xb87a40
+    __declspec(noinline) void UnindexBin(cITSBinInfo *bin);                // 0xb90150
+    __declspec(noinline) void IndexFragment(cITSSimFragment *fragment);    // 0xb87eb0
+    __declspec(noinline) void IndexFragments(BinList *fragments);          // 0xb88380
+    __declspec(noinline) void UnindexFragment(cITSSimFragment *fragment);  // 0xb90210
+    __declspec(noinline) void UnindexFragments(BinList *fragments);        // 0xb903a0
+    // 0xb8f420: the bin's fragments put in order again; whether an index is kept is not asked.
+    __declspec(noinline) void SortIndexedBin(const cGZPersistResourceKey &bin);
+    // 0xb90b80: mPositions rebuilt from the display order (sort mode 1), or emptied.
+    __declspec(noinline) void UpdatePositions();
+
+    // ---- gathering: the fragments of a bin (null: of all) that a filter (null: any) takes, into `out` ----
+    // 0xb8ba90: read from the sources: the bin's own when its fragments live with it, else all.
+    __declspec(noinline) void GatherFragments(BinList *out, cITSBinInfo *bin, cITSSimFragmentFilter *filter, bool append);
+    // 0xb87f70 (__cdecl): those of one source; answers the number of fragments the source has.
+    __declspec(noinline) static uint32_t __cdecl GatherFromSource(cIGZPersistDBSegment *source, BinList *out, cITSBinInfo *bin,
+                                                                  cITSSimFragmentFilter *filter);
+    // 0xb8b4a0: from the index.
+    __declspec(noinline) void GetIndexedFragments(BinList *out, cITSBinInfo *bin, cITSSimFragmentFilter *filter, bool append);
+    // 0xb8bf50: GetFragments, with what it added in order.
+    __declspec(noinline) void GetSortedFragments(BinList *out, cITSBinInfo *bin, cITSSimFragmentFilter *filter, bool append);
+    // 0xb8b660: bin after bin in display order (sort mode 0).
+    __declspec(noinline) void GetFragmentsByBin(BinList *out, cITSBinFilter *binFilter, cITSSimFragmentFilter *filter);
+    // 0xb8b6c0: layer after layer, the bins in display order within each (sort mode 1).
+    __declspec(noinline) void GetFragmentsByLayer(BinList *out, cITSBinFilter *binFilter, cITSSimFragmentFilter *filter);
+    // 0xb8aba0: every fragment of an object; whether there is one.
+    __declspec(noinline) bool GetFragmentsOf(const BinKey &object, BinList *out);
+
+    // ---- finding and ordering ----
+    // 0xb8a8d0: the fragment filing `object` in the bin (not counted), null when none.
+    __declspec(noinline) cITSSimFragment *FindFragment(const BinKey &object, const BinKey &bin);
+    // 0xb8b770 / 0xb8b340: the first / last fragment of the bin of `fragment` in its layer, counted into *out; without one,
+    // the first of the layers after / the last of those before. False (null) when there is no such fragment.
+    __declspec(noinline) bool GetFirstOfLayer(cITSSimFragment *fragment, void **out);
+    __declspec(noinline) bool GetLastOfLayer(cITSSimFragment *fragment, void **out);
+    // 0xb8adc0: gives the fragments [first, last) of a sorted list sort indexes that differ, saving each one changed; false
+    // (and the range sorted again) once one isn't saved.
+    __declspec(noinline) bool RenumberFragmentRange(BinRef *first, BinRef *last);
+
+    // 0xb8cbe0 (cTSBinCatalogPending.cpp): one step of a pending outfit's preparation.
+    __declspec(noinline) void WorkPending(PendingEntry *entry);
+
     // +0x00 .. +0x1b: cRZSystemService; +0x1c: the cITSBinCatalog vtable
-    uint32_t mLoaded;              // 0x20 set by EnsureLoaded (0xb88e10) when it runs; cleared by ClearAll
+    uint32_t mLoaded;              // 0x20 set by EnsureLoaded when it runs; cleared by ClearAll
     uint32_t mBinCount;            // 0x24 LoadSources' answer: bins the loads filed (LoadSource counts them)
     BinRefVector mSources;         // 0x28 the catalog's sources
     BinRef mCustomSource;          // 0x34 the custom collections source (set by EnsureLoaded), counted
     bool mDirty;                   // 0x38 the display order needs sorting (slot 15)
     bool mSourcesLoaded;           // 0x39 every source loaded (LoadSources); cleared by AddSource without a load
-    uint8_t mPad3A[2];             // 0x3a never written
     uint32_t mNextInstance;        // 0x3c the last instance AddBin / AddFragment handed out
     BinList mOrder;                // 0x40 the bins in display order
     BinGroupMap mBins;             // 0x4c group -> instance -> bin
     BinRefVector mBinTypes;        // 0x54 the bin types (slot 19 finds one by its slot 12)
     PendingVector mPending;        // 0x60 the pending objects' ids and states, in queue order
     BinInstanceMap mPendingObjects; // 0x6c id -> pending object
-    IdWordsMap mIdWords;           // 0x74 only built and destroyed here
+    PendingShapeMap mPendingShapes; // 0x74 id -> the shapes of the pending outfit's model
     FragmentIndex mIndex;          // 0x7c bin key -> its fragments (when mIndexed)
     bool mIndexed;                 // 0x84 the fragment index is kept (slot 36)
-    uint8_t mPad85[3];             // 0x85 never written
     uint32_t mSortMode;            // 0x88 1: the positions (+0x8c) are kept (slot 37)
     BinPositionMap mPositions;     // 0x8c bin key -> its index in mOrder
-    uint32_t mUnused94;            // 0x94 never written
+    uint32_t mUnidentified94;      // 0x94 never written
 };
 
 static_assert(sizeof(BinPositionMap) == 8 && sizeof(BinRefVector) == 0xc, "MSVC 14.40 containers");
 static_assert(alignof(cTSBinCatalog) == 4, "cTSBinCatalog alignment");
-static_assert(offsetof(cTSBinCatalog, mUnused94) == 0x94, "mUnused94");
+static_assert(offsetof(cTSBinCatalog, mUnidentified94) == 0x94, "mUnidentified94");
 static_assert(sizeof(cTSBinCatalog) == cTSBinCatalog::kSize, "cTSBinCatalog size");
 static_assert(offsetof(cTSBinCatalog, mLoaded) == 0x20, "mLoaded");
 static_assert(offsetof(cTSBinCatalog, mSources) == 0x28, "mSources");
@@ -238,7 +312,7 @@ static_assert(offsetof(cTSBinCatalog, mBins) == 0x4c, "mBins");
 static_assert(offsetof(cTSBinCatalog, mBinTypes) == 0x54, "mBinTypes");
 static_assert(offsetof(cTSBinCatalog, mPending) == 0x60, "mPending");
 static_assert(offsetof(cTSBinCatalog, mPendingObjects) == 0x6c, "mPendingObjects");
-static_assert(offsetof(cTSBinCatalog, mIdWords) == 0x74, "mIdWords");
+static_assert(offsetof(cTSBinCatalog, mPendingShapes) == 0x74, "mPendingShapes");
 static_assert(offsetof(cTSBinCatalog, mIndex) == 0x7c, "mIndex");
 static_assert(offsetof(cTSBinCatalog, mIndexed) == 0x84, "mIndexed");
 static_assert(offsetof(cTSBinCatalog, mSortMode) == 0x88, "mSortMode");

@@ -5,14 +5,15 @@
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "ifaces/cIGZPersistResourceManager.h"
 #include "gz/cFileParser.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
 #include "rz/RZAutoRef.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFixedAllocator.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject: the framework
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject: the COM
+#include "rz/Singleton_20ddfb.h" // RZFramework: the framework
+#include "rz/StaticGetters.h"    // GZCOM: the COM
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cMaterialManager.h"
 #include "sg/cMaterialParser.h"
@@ -27,11 +28,11 @@ namespace nGZSceneGraph {
 
 namespace {
 
-// The faces these classes reach through a virtual base table: the vbptr at `vbptrOffset` in `object` points at a table of
+// The faces these classes reach through a virtual base table: the vbptr at `vbptrOffset` in `face` points at a table of
 // 32-bit offsets (relative to the vbptr) to the virtual bases, `entry` picks one.
-template <class Face> Face *ThroughVbptr(const void *object, uint32_t vbptrOffset, uint32_t entry)
+template <class Face> Face *ThroughVbptr(const void *face, uint32_t vbptrOffset, uint32_t entry)
 {
-    auto *const vbptr = static_cast<const uint8_t *>(object) + vbptrOffset;
+    auto *const vbptr = static_cast<const uint8_t *>(face) + vbptrOffset;
     const int32_t *const table = *reinterpret_cast<const int32_t *const *>(vbptr);
     return reinterpret_cast<Face *>(const_cast<uint8_t *>(vbptr) + table[entry]);
 }
@@ -67,7 +68,7 @@ uint32_t RegisteredClassId(uint32_t index)
     case 12: return cSceneGraphClassIds::BoundingVolumeBuilder();
     case 13: return cSceneGraphClassIds::TangentSpaceBuilder();
     case 14: return cSceneGraphClassIds::OldPart();
-    case 15: return cSceneGraphClassIds::Unknown925d0();
+    case 15: return cSceneGraphClassIds::AlphaSortBuilder();
     case 16: return cSceneGraphClassIds::MaterialDefinition();
     case 17: return cSceneGraphClassIds::Texture();
     default: return cSceneGraphClassIds::LevelOfDetail();
@@ -75,22 +76,17 @@ uint32_t RegisteredClassId(uint32_t index)
 }
 constexpr uint32_t kRegisteredClasses = 19;
 
-// The material parser Init builds: 0x304 bytes, the game's constructor (1: build the virtual bases), its cIMaterialParser
-// face through the vbptr at +8 (entry 3); a failed allocation gives no parser.
-constexpr uint32_t kMaterialParserSize = 0x304;
+// The material parser Init builds (0x304 bytes, the constructor 0xacec90 made ours by lane 261202a), as its
+// cIMaterialParser face; a failed allocation gives no parser.
 cIMaterialParser *NewMaterialParser()
 {
-    void *const memory = ::operator new(kMaterialParserSize);
+    void *const memory = ::operator new(sizeof(cMaterialParser));
     if (!memory) return nullptr;
-    void *const parser = static_cast<cMaterialParser *>(memory)->Construct(1);
-    return parser ? ThroughVbptr<cIMaterialParser>(parser, 8, 3) : nullptr;
+    return new (memory) cMaterialParser();
 }
 
-// The parser's cIBaseParser face, what the file parser parses with: entry 2 of the face's vbtable at +4.
-nGZCommandParser::cIBaseParser *BaseParserOf(cIMaterialParser *parser)
-{
-    return parser ? ThroughVbptr<nGZCommandParser::cIBaseParser>(parser, 4, 2) : nullptr;
-}
+// The parser's cIBaseParser face, what the file parser parses with.
+nGZCommandParser::cIBaseParser *BaseParserOf(cIMaterialParser *parser) { return parser; }
 
 // A member the COM fills: released (and cleared) first, then asked for.
 template <class T> void GetClassObject(cIGZCOM *com, uint32_t classId, uint32_t iid, T *&slot)
@@ -228,9 +224,9 @@ bool cSceneGraphSystem::Init()
         cISceneGraphFactory *const factory = SceneGraphFactory();
         factory->RegisterClass(RegisteredClassId(index));
     }
-    RawSlot<3>(StringPool());
+    StringPool()->Init();
 
-    GetClassObject(static_cast<cIGZCOM *>(GetDirectorFrameworkObject()), 0x4973819d, 0xc9737f2c, mRenderGroups);
+    GetClassObject(GZCOM(), 0x4973819d, 0xc9737f2c, mRenderGroups);
 
     cIMaterialParser *const parser = NewMaterialParser();
     if (parser != mMaterialParser) {
@@ -240,37 +236,37 @@ bool cSceneGraphSystem::Init()
         if (old) UnknownOf(old)->Release();
     }
 
-    GetClassObject(static_cast<cIGZCOM *>(GetDirectorFrameworkObject()), nGZCommandParser::cFileParser::kClassId,
+    GetClassObject(GZCOM(), nGZCommandParser::cFileParser::kClassId,
                    nGZCommandParser::cFileParser::kInterfaceId, mFileParser);
-    RawSlot<15>(cTextureManager::Get());
+    cTextureManager::Get()->Start();
     MaterialManager()->Start();
-    GetClassObject(static_cast<cIGZCOM *>(GetDirectorFrameworkObject()), 0x49d02f15, 0x49d02f0b, mDisplayList);
+    GetClassObject(GZCOM(), 0x49d02f15, 0x49d02f0b, mDisplayList);
     mDisplayList->Init();      // no null check in the original
     mFileParser->Init();       // nor here
     mFileParser->SetParser(BaseParserOf(mMaterialParser), 1);
-    GetClassObject(static_cast<cIGZCOM *>(GetDirectorFrameworkObject()), 0x2c674b2c, 0x2c674b25, mLODLevels);
-    RawSlot<5>(mLODLevels);
+    GetClassObject(GZCOM(), 0x2c674b2c, 0x2c674b25, mLODLevels);
+    mLODLevels->Init();
 
-    static_cast<cIGZFrameWork *>(GetServiceObject())->AddToTick(this);
+    RZFramework()->AddToTick(this);
     return true;
 }
 
 bool cSceneGraphSystem::Shutdown()
 {
     // The framework's checked only before the service lookup, not before RemoveFromTick (it outlives its services).
-    static_cast<cIGZFrameWork *>(GetServiceObject())->RemoveFromTick(this);
+    RZFramework()->RemoveFromTick(this);
     RZAutoRef resources{};
-    if (auto *const framework = static_cast<cIGZFrameWork *>(GetServiceObject())) {
+    if (cIGZFrameWork *const framework = RZFramework()) {
         framework->GetSystemService(0x056b906e, 0x656b8efc, &resources.mObject);
     }
-    RawSlot<45>(resources.mObject); // AdvanceCacheGenerations, without a null check
+    As<ifaces::cIGZPersistResourceManager>(resources.mObject)->AdvanceCacheGenerations(); // without a null check
 
     if (mDisplayList) {
         mDisplayList->Shutdown();
         ReleasePlain(mDisplayList);
     }
     MaterialManager()->Shutdown();
-    RawSlot<16>(cTextureManager::Get());
+    cTextureManager::Get()->Shutdown();
     ReleaseFace(mFactory);
     ReleasePlain(mRenderGroups);
     if (mFileParser) {
@@ -279,10 +275,10 @@ bool cSceneGraphSystem::Shutdown()
     }
     ReleaseFace(mMaterialParser);
     if (mLODLevels) {
-        RawSlot<6>(mLODLevels);
+        mLODLevels->Shutdown();
         ReleasePlain(mLODLevels);
     }
-    RawSlot<4>(StringPool());
+    StringPool()->Shutdown();
     resources.ReleaseObject();
     return true;
 }

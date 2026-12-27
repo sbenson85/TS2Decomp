@@ -34,18 +34,20 @@ template <class C> void SetContextTest(difftest::Context &ctx, uint32_t rva, con
         std::snprintf(what, sizeof(what), "%s case %d", name, i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.parser, iface); },
-            [&] { reinterpret_cast<C *>(w.cmd)->SetContext(w.parser, iface); });
+            [&] { reinterpret_cast<C *>(w.cmd)->C::SetContext(reinterpret_cast<nGZCommandParser::cIBaseParser *>(w.parser), iface); });
     }
 }
 
-template <class C> void NameTest(difftest::Context &ctx, uint32_t rva, const char *expected)
+// As in gz_material_commands.cpp: a class Initialise builds (`ownText`) returns its own literal, compared by text.
+template <class C> void NameTest(difftest::Context &ctx, uint32_t rva, const char *expected, bool ownText = false)
 {
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(rva);
     uint8_t object[0x50] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<C *>(object)->GetName();
+    const char *b = reinterpret_cast<C *>(object)->C::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
+    if ((!ownText && a != b) || std::strcmp(a, expected) != 0 || std::strcmp(b, expected) != 0)
+        ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
 }
 
 // The argument list with switches answered by name.
@@ -71,9 +73,9 @@ DIFF_TEST(MaterialCommands_SetContext2, 0xadab40)
 
 DIFF_TEST(MaterialCommands_Names2, 0xad95e0)
 {
-    NameTest<sg::cDefaultStateCommand>(ctx, 0xad95e0, "defaultState");
-    NameTest<sg::cPassCommand>(ctx, 0xad9780, "pass");
-    NameTest<sg::cShaderProgramCommand>(ctx, 0xad98f0, "shaderProgram");
+    NameTest<sg::cDefaultStateCommand>(ctx, 0xad95e0, "defaultState", true);
+    NameTest<sg::cPassCommand>(ctx, 0xad9780, "pass", true);
+    NameTest<sg::cShaderProgramCommand>(ctx, 0xad98f0, "shaderProgram", true);
 }
 
 // ---- defaultState ------------------------------------------------------------------------------------------------------
@@ -100,7 +102,7 @@ DIFF_TEST(DefaultStateCommand_Execute, 0xad27f0)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cDefaultStateCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cDefaultStateCommand *>(w.cmd)->sg::cDefaultStateCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -120,7 +122,7 @@ DIFF_TEST(DefaultStateCommand_EndBlock, 0xad9a60)
         gClassObject = w.Object(kFallback, false);
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cDefaultStateCommand *>(w.cmd)->EndBlock(); });
+        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cDefaultStateCommand *>(w.cmd)->sg::cDefaultStateCommand::EndBlock(); });
     }
 }
 
@@ -167,7 +169,7 @@ DIFF_TEST(PassCommand_Execute, 0xad4bc0)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cPassCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cPassCommand *>(w.cmd)->sg::cPassCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -190,7 +192,7 @@ DIFF_TEST(PassCommand_EndBlock, 0xad9bc0)
         gFormatOut = w.Object(kFormat);
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cPassCommand *>(w.cmd)->EndBlock(); });
+        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cPassCommand *>(w.cmd)->sg::cPassCommand::EndBlock(); });
     }
 }
 
@@ -264,7 +266,7 @@ DIFF_TEST(ShaderProgramCommand_Execute, 0xad5c80)
         std::snprintf(what, sizeof(what), "Execute case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<sg::cShaderProgramCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<sg::cShaderProgramCommand *>(w.cmd)->sg::cShaderProgramCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -279,27 +281,26 @@ void RandomDescs(difftest::Context &ctx, World &w)
     size_t n = w.gen() % 6;
     for (size_t k = 0; k < n; ++k) {
         const sg::AutoBoundConstant &e = table[w.gen() % 9];
-        sg::ProgramConstantDesc d{};
+        nGZGraphic4::cShaderConstant d{};
         d.name = e.name;
         d.registerSet = e.registerSet;
         d.registerIndex = w.gen() % 64;
         d.registerCount = 1 + w.gen() % 4;
-        d.parameterClass = e.parameterClass;
         d.type = e.type;
-        d.rows = e.rows;
-        d.columns = e.columns;
-        d.elements = e.elements;
+        d.shape = e.shape;
+        d.vectorColumns = e.vectorColumns;
+        d.matrixRows = e.matrixRows;
+        d.matrixColumns = e.matrixColumns;
         d.structMembers = w.gen() % 2;
-        d.bytes = e.bytes;
-        d.defaultValue = nullptr;
+        d.elements = e.elements;
         switch (w.gen() % 12) {
         case 0: d.registerSet ^= 1; break;
-        case 1: d.parameterClass ^= 1; break;
-        case 2: d.type ^= 1; break;
-        case 3: d.rows ^= 1; break;
-        case 4: d.columns ^= 1; break;
-        case 5: d.elements ^= 1; break;
-        case 6: d.bytes ^= 1; break;
+        case 1: d.type ^= 1; break;
+        case 2: d.shape ^= 1; break;
+        case 3: d.vectorColumns ^= 1; break;
+        case 4: d.matrixRows ^= 1; break;
+        case 5: d.matrixColumns ^= 1; break;
+        case 6: d.elements ^= 1; break;
         case 7: d.name = others[w.gen() % std::size(others)]; break;
         default: break;
         }
@@ -360,7 +361,7 @@ DIFF_TEST(ShaderProgramCommand_EndBlock, 0xad9fb0)
         gClassObject = w.Object(kBinder, false);
         char what[64];
         std::snprintf(what, sizeof(what), "EndBlock case %d", i);
-        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cShaderProgramCommand *>(w.cmd)->EndBlock(); });
+        Compare(ctx, w, what, [&] { orig(w.cmd); }, [&] { reinterpret_cast<sg::cShaderProgramCommand *>(w.cmd)->sg::cShaderProgramCommand::EndBlock(); });
     }
 }
 
@@ -386,8 +387,18 @@ DIFF_TEST(MaterialCommands_ThrowIfNull, 0xace700)
             for (int b = 0; b < 0x800; ++b) buffer[b] = static_cast<uint8_t>(0x41 + b % 26);
             char what[96];
             std::snprintf(what, sizeof(what), "ThrowIfNull %x '%s'", word, c.fmt);
+            // Narrowed as command_parser_error's ThrowUnless (docs/verification.md): where the message formatted once
+            // holds a '%', the original formats it again from its own stack words; ours keeps the message, so the
+            // original's outcome is compared carrying the message as text. The buffer is compared in every case.
+            char once[0x800];
+            std::snprintf(once, sizeof(once), c.fmt, c.a, c.b);
+            const bool reformatted = std::strchr(once, '%') != nullptr;
             cptest::Differential(
-                ctx, what, {{buffer, 0x800}}, [&] { return cptest::RunGuarded([&] { orig(word, c.fmt, c.a, c.b); }); },
+                ctx, what, {{buffer, 0x800}},
+                [&] {
+                    cptest::Outcome o = cptest::RunGuarded([&] { orig(word, c.fmt, c.a, c.b); });
+                    return reformatted ? cptest::WithText(o, once) : o;
+                },
                 [&] { return cptest::RunGuarded([&] { reinterpret_cast<Fn>(&sg::ThrowIfNullMaterial)(word, c.fmt, c.a, c.b); }); });
         }
 }

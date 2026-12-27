@@ -23,6 +23,7 @@
 // counted by the record.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "gz/cSurfaceDX.h" // cIDeviceResource
@@ -36,6 +37,30 @@ TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x18>, fee35c);
 namespace nGZGraphic4 {
 
 class cDeviceStateDX;
+
+// Reading the record: its fields sit unaligned, so each is copied out. A Direct3D object is recorded as its pointer.
+namespace stateblock {
+inline uint16_t ReadU16(const uint8_t *p)
+{
+    uint16_t v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+inline uint32_t ReadU32(const uint8_t *p)
+{
+    uint32_t v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+template <class T> T *ReadObject(const uint8_t *p)
+{
+    T *object;
+    std::memcpy(&object, p, sizeof(object));
+    return object;
+}
+constexpr size_t kObjectBytes = sizeof(IUnknown *); // a recorded object's bytes (4 in the original)
+static_assert(kObjectBytes == 4, "the records hold 32-bit object pointers");
+} // namespace stateblock
 
 // nGZGraphic4::cIStateBlock: the resource interface and slot 10.
 class cIStateBlock : public cIDeviceResource {

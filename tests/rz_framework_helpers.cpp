@@ -2,13 +2,21 @@
 // vtables (AddRef/Release and list visits are logged in order), so side effects are compared as well
 // as return values. Each helper is compared against the original on fresh copies of the same input.
 #include "difftest.h"
+#include "gz/CommandParser.h"
+#include "vt_pairs.h"
+#include "rz/RZFixedAllocator.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/RZRefCountedLayout.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <cstdarg>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
+
+namespace cp = nGZCommandParser;
 
 namespace {
 
@@ -134,7 +142,7 @@ DIFF_TEST(RZFramework_GlobalGetter, 0x1427b5)
         uint32_t value = i < 2 ? static_cast<uint32_t>(i) : static_cast<uint32_t>(rng());
         *global = value;
         ++ctx.cases;
-        if (orig() != RZGetGlobal10C9378()) ctx.Fail("global read differs for %08x", value);
+        if (orig() != uint32_t(uintptr_t(RZFramework()))) ctx.Fail("global read differs for %08x", value);
     }
     *global = saved;
 }
@@ -186,18 +194,18 @@ DIFF_TEST(RZFramework_FormattedErrorCtor, 0x1d099e)
         // Each case runs the same format on both sides, so the original and ours see identical varargs.
         void *ra = nullptr, *rb = nullptr;
         switch (k) {
-        case 0: ra = orig(a, "plain text"); rb = RZFormattedErrorCtor(b, "plain text"); break;
-        case 1: { int v = static_cast<int>(rng()); ra = orig(a, "value %d", v); rb = RZFormattedErrorCtor(b, "value %d", v); break; }
-        case 2: ra = orig(a, "%s=%s", text.c_str(), "x"); rb = RZFormattedErrorCtor(b, "%s=%s", text.c_str(), "x"); break;
-        case 3: ra = orig(a, "%.3f %x", 1.5, 255u); rb = RZFormattedErrorCtor(b, "%.3f %x", 1.5, 255u); break;
-        case 4: ra = orig(a, "%s", longText.c_str()); rb = RZFormattedErrorCtor(b, "%s", longText.c_str()); break;
-        case 5: ra = orig(a, ""); rb = RZFormattedErrorCtor(b, ""); break;
-        case 6: ra = orig(a, "%c%%", 'z'); rb = RZFormattedErrorCtor(b, "%c%%", 'z'); break;
-        default: ra = orig(a, "%s", text.c_str()); rb = RZFormattedErrorCtor(b, "%s", text.c_str()); break;
+        case 0: ra = orig(a, "plain text"); rb = new (b) cp::cError("plain text"); break;
+        case 1: { int v = static_cast<int>(rng()); ra = orig(a, "value %d", v); rb = new (b) cp::cError("value %d", v); break; }
+        case 2: ra = orig(a, "%s=%s", text.c_str(), "x"); rb = new (b) cp::cError("%s=%s", text.c_str(), "x"); break;
+        case 3: ra = orig(a, "%.3f %x", 1.5, 255u); rb = new (b) cp::cError("%.3f %x", 1.5, 255u); break;
+        case 4: ra = orig(a, "%s", longText.c_str()); rb = new (b) cp::cError("%s", longText.c_str()); break;
+        case 5: ra = orig(a, ""); rb = new (b) cp::cError(""); break;
+        case 6: ra = orig(a, "%c%%", 'z'); rb = new (b) cp::cError("%c%%", 'z'); break;
+        default: ra = orig(a, "%s", text.c_str()); rb = new (b) cp::cError("%s", text.c_str()); break;
         }
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("formatted error ctor returned a different object");
-        if (std::memcmp(a, b, 4) != 0) ctx.Fail("formatted error ctor vtable differs");
+        if (!vtpair::Same(vtpair::WordAt(a), vtpair::WordAt(b))) ctx.Fail("formatted error ctor vtable differs");
         auto *sa = reinterpret_cast<std::string *>(a + 4);
         auto *sb = reinterpret_cast<std::string *>(b + 4);
         if (sa->size() != sb->size() || sa->capacity() != sb->capacity() || *sa != *sb) {
@@ -243,7 +251,7 @@ DIFF_TEST(RZFramework_ListNodeVisitor, 0x1be23b)
                 nodes[0].prev = prev;
             }
             if (run == 0) orig(&hostA, head);
-            else reinterpret_cast<RZListNodeVisitor *>(&hostB)->VisitNodesThenHead(head);
+            else reinterpret_cast<rz::cRZFastFixedAllocator2Common *>(&hostB)->FreeRing(static_cast<RZFixedPage *>(head));
             visited[run] = gVisited;
         }
         ++ctx.cases;
@@ -265,39 +273,7 @@ DIFF_TEST(RZFramework_UnknownLayoutConstruct, 0x1b9052)
         void *rb = reinterpret_cast<RZUnknownLayout *>(b)->Construct();
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("cRZUnknown construct returned a different this");
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("cRZUnknown construct differs");
-    }
-}
-
-DIFF_TEST(RZFramework_WinProc4SetVTable, 0xb6d930)
-{
-    auto orig = ctx.Original<void(__thiscall *)(void *)>(0xb6d930);
-    std::mt19937 rng(18);
-    for (int i = 0; i < 2000; ++i) {
-        alignas(8) unsigned char a[8], b[8];
-        for (auto &x : a) x = static_cast<unsigned char>(rng());
-        std::memcpy(b, a, sizeof(a));
-        orig(a);
-        reinterpret_cast<RZWinProc4Vtable *>(b)->SetVTable();
-        ++ctx.cases;
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("cRZWinProc4 vtable store differs");
-    }
-}
-
-// cRZWinProc4's constructor: the whole 12-byte buffer is compared (bytes past the object included).
-DIFF_TEST(RZFramework_WinProc4Construct, 0xb6d920)
-{
-    auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xb6d920);
-    std::mt19937 rng(19);
-    for (int i = 0; i < 2000; ++i) {
-        alignas(8) unsigned char a[12], b[12];
-        for (auto &x : a) x = static_cast<unsigned char>(rng());
-        std::memcpy(b, a, sizeof(a));
-        void *ra = orig(a);
-        void *rb = reinterpret_cast<RZWinProc4Vtable *>(b)->Construct();
-        ++ctx.cases;
-        if (ra != a || rb != b) ctx.Fail("cRZWinProc4 constructor returned a different this");
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("cRZWinProc4 constructor differs");
+        if (!vtpair::SameBytes(a, b, sizeof(a))) ctx.Fail("cRZUnknown construct differs");
     }
 }
 

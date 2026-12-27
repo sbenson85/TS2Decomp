@@ -24,6 +24,7 @@
 // the settings object's releases, the key's heap block freed or not, and the heap blocks and bytes each side
 // allocated.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "sg_lighting_common.h"
 
@@ -167,7 +168,7 @@ uint32_t __fastcall SettingsSet(Obj *self, void *, const GZServiceString *key, c
     uint32_t type;
     float number;
     std::memcpy(&type, value, 4), std::memcpy(&number, static_cast<const uint8_t *>(value) + 4, 4);
-    L(type == P(GameAddress<const void>(gzany::kFloat32VTable))), L(U(number));
+    L(vtpair::IsTable(type, gzany::kFloat32VTable)), L(U(number));
     return gSetResult;
 }
 
@@ -206,7 +207,7 @@ struct Scope {
     shape::StandIn readBool{0xaf7110u, &nGZSceneGraph::ReadBoolProperty, &ReadBool};
     shape::StandIn readFloat{0xaf7190u, &nGZSceneGraph::ReadFloatProperty, &ReadFloat};
     shape::StandIn readInt{0xaf7210u, &nGZSceneGraph::ReadIntProperty, &ReadInt};
-    shape::StandIn service{0x14323fu, &GetServiceObject, &StandService};
+    shape::StandIn service{0x14323fu, &RZFramework, &StandService};
     Scope()
     {
         gParserVT[20] = reinterpret_cast<void *>(&Enter);

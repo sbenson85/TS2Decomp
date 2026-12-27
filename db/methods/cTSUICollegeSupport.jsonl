@@ -1,0 +1,2 @@
+{"iface": "cITSUICollegeSupport", "class": "cTSUICollegeSupport", "vtable": 8, "slot": 3, "name": "GetMajorById", "ret": "void*", "params": [{"type": "u32", "name": "majorId"}], "source": "lane 261225v: 0x72262f (ret 4)", "lane": "261225v"}
+{"iface": "cITSUICollegeSupport", "class": "cTSUICollegeSupport", "vtable": 8, "slot": 4, "name": "GetMajorByGuid", "ret": "void*", "params": [{"type": "u32", "name": "guid"}], "source": "lane 261225v: 0x722603 (ret 4)", "lane": "261225v"}

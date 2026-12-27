@@ -42,8 +42,9 @@ void MoveOffScreen(HWND hwnd)
     Log("quiet: moved the game window off-screen");
 }
 
-// Mutes this process's default audio session on the default output device.
-bool MuteSession()
+// Mutes (or unmutes) this process's default audio session on the default output device. Windows keeps a session's
+// mute per executable, so a visible run after a quiet one starts muted unless it is undone (VisibleWorker).
+bool MuteSession(bool mute = true)
 {
     IMMDeviceEnumerator *enumerator = nullptr;
     IMMDevice *device = nullptr;
@@ -53,7 +54,7 @@ bool MuteSession()
                                          reinterpret_cast<void **>(&enumerator))) &&
               SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
               SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&manager))) &&
-              SUCCEEDED(manager->GetSimpleAudioVolume(nullptr, FALSE, &volume)) && SUCCEEDED(volume->SetMute(TRUE, nullptr));
+              SUCCEEDED(manager->GetSimpleAudioVolume(nullptr, FALSE, &volume)) && SUCCEEDED(volume->SetMute(mute ? TRUE : FALSE, nullptr));
     if (volume) volume->Release();
     if (manager) manager->Release();
     if (device) device->Release();
@@ -86,13 +87,40 @@ DWORD WINAPI QuietWorker(LPVOID)
     }
 }
 
+// A visible run (no TS2REIMPL_QUIET): undo what earlier quiet runs left behind for the first minute. The audio session
+// is unmuted (the mute persists per executable), and the game window, which comes up minimized when a background
+// process started the host, is restored once and brought to the front.
+DWORD WINAPI VisibleWorker(LPVOID)
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool restored = false;
+    for (int tick = 0; tick < 120; ++tick) {
+        if (!restored) {
+            FindState state{GetCurrentProcessId(), nullptr};
+            EnumWindows(FindGameWindow, reinterpret_cast<LPARAM>(&state));
+            if (state.found) {
+                if (IsIconic(state.found)) ShowWindow(state.found, SW_RESTORE);
+                SetForegroundWindow(state.found);
+                restored = true;
+                Log("visible: game window restored");
+            }
+        }
+        if (tick % 10 == 0) MuteSession(false);
+        Sleep(500);
+    }
+    return 0;
+}
+
 } // namespace
 
 void StartQuietModeIfRequested()
 {
     char value[8];
     size_t len = 0;
-    if (getenv_s(&len, value, "TS2REIMPL_QUIET") != 0 || len == 0) return;
+    if (getenv_s(&len, value, "TS2REIMPL_QUIET") != 0 || len == 0) {
+        if (HANDLE t = CreateThread(nullptr, 0, VisibleWorker, nullptr, 0, nullptr)) CloseHandle(t);
+        return;
+    }
     gUserWindow = GetForegroundWindow();
     Log("quiet mode on");
     if (HANDLE t = CreateThread(nullptr, 0, QuietWorker, nullptr, 0, nullptr)) CloseHandle(t);

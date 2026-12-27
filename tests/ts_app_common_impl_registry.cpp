@@ -2,7 +2,7 @@
 // resource factory entry 0xca5db0, the data-base segment entry 0xca5170 and its segment builder 0xca4f70.
 //
 // Nothing real is reached: the framework global 0x10c9378 is a fake whose GetSystemService (slot 5) hands out a logging
-// resource manager; GetDirectorFrameworkObject 0x1ae18d (both sides call it at that address or as ours) is a stand-in
+// resource manager; GZCOM 0x1ae18d (both sides call it at that address or as ours) is a stand-in
 // returning a logging COM director whose GetClassObject (slot 3) hands out scripted segments; the language service
 // (cache 0x10f51c8) is a fake whose HasLanguageName (slot 15) writes the case's name or nothing; the cached
 // cITSAppCommon (0x10cc040) is an application-common object built by the original constructor and seeded with the
@@ -300,7 +300,7 @@ DIFF_TEST(CommonImplRegistry_AddPathSegment, kAddPathSegment)
 {
     InitFakes();
     adt::GlobalOverride<uint32_t> framework(ctx, kFrameworkGlobal, Address(&gFramework));
-    shape::StandIn director{kDirectorObject, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{kDirectorObject, &GZCOM, &FakeDirectorObject};
     auto original = ctx.Original<Builder>(kAddPathSegment);
     const char *const paths[] = {"C:\\TS2\\TSData\\Res\\Objects\\objects.package", "", "D:/x/y/", "relative\\dir\\"};
     for (unsigned i = 0; i < 2 * 128 * 4; ++i) {
@@ -367,7 +367,7 @@ DIFF_TEST(CommonImplRegistry_OnPathRegistryEntry, kOnPathRegistry)
     adt::GlobalOverride<uint32_t> framework(ctx, kFrameworkGlobal, Address(&gFramework));
     adt::GlobalOverride<uint32_t> languages(ctx, kLanguageCache, Address(&gLanguages));
     adt::GlobalOverride<uint32_t> cache(ctx, kCommonImplCache);
-    shape::StandIn director{kDirectorObject, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{kDirectorObject, &GZCOM, &FakeDirectorObject};
     shape::StandIn exists{kPathExists, &cRZFile::PathExists, &FakePathExists};
     shape::StandIn builder{kAddPathSegment, &Adapters::AddPathSegment, &FakeAddPathSegment};
     // The image's statics registration and its ParseHex32 (the CRT's locale through imports) are not usable unmapped:

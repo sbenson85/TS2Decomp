@@ -5,6 +5,14 @@ namespace {
 
 using nGZSceneGraph::cShaderInit;
 
+struct cShaderInitHookAdapters {
+    // 0xaa75e0 (thiscall, ret 8) pops a second unused argument that DescriptorVec::Reallocate drops.
+    static void __fastcall Reallocate(nGZSceneGraph::DescriptorVec *self, int, uint32_t count, const void *)
+    {
+        self->Reallocate(count);
+    }
+};
+
 const HookSpec kHooks[] = {
     {"FUN_a0aa7b90", 0xaa7b90, 32, 0x8a4eacb5, MemberAddress(&cShaderInit::Construct)},
     {"FUN_a0aa7bc0", 0xaa7bc0, 32, 0x0a3f9345, MemberAddress(&nGZSceneGraph::ShaderInitData::Construct)},
@@ -49,7 +57,7 @@ const HookSpec kHooks[] = {
     {"FUN_a0aa77c0", 0xaa77c0, 32, 0x452fda8b, &nGZSceneGraph::DescriptorVec::CopyRange},
     {"FUN_a0aa7930", 0xaa7930, 32, 0x3228ea1d, &nGZSceneGraph::DescriptorVec::CopyCount},
     {"FUN_a0aa72f0", 0xaa72f0, 32, 0xe40d03a4, &nGZSceneGraph::DescriptorVec::AssignCount},
-    {"FUN_a0aa75e0", 0xaa75e0, 32, 0xa2379f7d, MemberAddress(&nGZSceneGraph::DescriptorVec::Reallocate)},
+    {"FUN_a0aa75e0", 0xaa75e0, 32, 0xa2379f7d, &cShaderInitHookAdapters::Reallocate},
     {"FUN_a0aa7130", 0xaa7130, 32, 0x7347fa06, MemberAddress(&nGZSceneGraph::DescriptorVec::Assign)},
 };
 

@@ -1,366 +1,311 @@
-// cTSEffectsParser (lane WU): see ts/cTSEffectsParser.h.
+// cTSEffectsParser (lanes WU, 261202a): see ts/cTSEffectsParser.h.
 #include "ts/cTSEffectsParser.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/CommandParser.h"
-#include "gz/cBaseParser.h"
-#include "gz/cParserThunks.h"
 #include "gz/EffectCommands.h"
+#include "gz/ParticleCommands.h"
+#include "gz/cBaseParser.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "ts/cTSEffectCurve.h"
+#include "ts/cTSEffectsManager.h"
+#include "ts/cTSEffectsParserCommands.h"
+#include "ts/cTSEffectsResource.h"
 
-#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <new>
+#include <vector>
 
 using nGZCommandParser::cBaseParser;
 
-namespace {
-
-using ReleaseFn = uint32_t(__thiscall *)(void *);
-using AddRefFn = uint32_t(__thiscall *)(void *);
-using SetVersionRangeFn = void(__thiscall *)(void *, int32_t, int32_t); // cIBaseParser slot 2
-using RegisterCommandFn = void(__thiscall *)(void *, void *);           // cIBaseParser slot 4
-using ReleaseWithFlagFn = void(__thiscall *)(void *, uint32_t);         // a counted object's slot 4 (the reset's)
-using ApplyFn = void(__thiscall *)(void *, void *);                     // a counted object's slot 3
-
-void ReleaseObject(void *object)
-{
-    if (object) VirtualCall<ReleaseFn, 2>(object);
-}
-
-// A counted pointer replaced: the new one counted (slot 1) when not null, stored, the old one released (slot 2).
-void ReplaceCounted(void *&slot, void *object)
-{
-    void *const old = slot;
-    if (object == old) return;
-    if (object) VirtualCall<AddRefFn, 1>(object);
-    slot = object;
-    if (old) VirtualCall<ReleaseFn, 2>(old);
-}
-
-// The 14 commands Initialise registers, in the original's order: the object's size, which base constructor runs (the plain
-// command's, with the name a string at +0x10, or the block command's, with the name a pointer at +0x44), the vtable; the
-// resource block also clears the word at +0x48. The names are the game's pointers at kCommandNames + 4 * index.
-struct CommandRow {
-    uint32_t size;
-    bool block;
-    uint32_t vtable;
-    bool clearWord48;
-};
-constexpr CommandRow kCommands[14] = {
-    {0x28, false, 0xe8dcc8, false}, // textureID
-    {0x28, false, 0xe8dcf4, false}, // modelID
-    {0x28, false, 0xe8dd20, false}, // soundID
-    {0x28, false, 0xe8dd4c, false}, // brushID
-    {0x28, false, 0xe8dd78, false}, // effectID
-    {0x48, true, 0xe8ddd0, false},  // effectGroup
-    {0x28, false, 0xe8dda4, false}, // instance
-    {0x28, false, 0xe8e194, false}, // testEffect
-    {0x28, false, 0xe8e1d4, false}, // messageTrigger
-    {0x28, false, 0xe8e200, false}, // setPriority
-    {0x4c, true, 0xe8de08, true},   // resource
-    {0x28, false, 0xe8dee4, false}, // loadResource
-    {0x4c, true, 0xe8df34, false},  // timeline
-    {0x48, true, 0xe8e05c, false},  // effect
-};
-
-} // namespace
-
-// ---- the vtables -----------------------------------------------------------------------------------------------------
-// Slot order as the game's (tools/classinfo.py cTSEffectsParser). A slot is a thunk's forwarder: the face's pointer less its
-// vtordisp (VtordispThunk, the bodies of this class's own faces) or less the vtordisp and the 0xf4 that separates this class's
-// faces from cBaseParser's own (EffectsShiftedThunk, cBaseParser's bodies). The cIBaseParser face's slot 33 shares slot 32's
-// (EvalInt); slots 2 and 3 of the primary vtable are the folded setter/getter.
-
-#define SLOT(fn) reinterpret_cast<const void *>(fn)
-#define OWN_THUNK(adapter) SLOT(&nGZCommandParser::VtordispThunk<&cTSEffectsParserAdapters::adapter>::Call)
-#define BASE_THUNK(adapter) SLOT(&EffectsShiftedThunk<&nGZCommandParser::cBaseParserAdapters::adapter>::Call)
-
-const void *const cTSEffectsParser::kOwnVTable[5] = {
-    SLOT(&cTSEffectsParserAdapters::DeletingDestructor),
-    SLOT(&nGZCommandParser::cBaseParserAdapters::SetVariable),
-    SLOT(&cTSEffectsParserAdapters::SetField158),
-    SLOT(&cTSEffectsParserAdapters::GetField158),
-    SLOT(&nGZCommandParser::cBaseParserAdapters::DropDefinitionsOfLevel),
-};
-const void *const cTSEffectsParser::kOwnUnknownVTable[3] = {
-    OWN_THUNK(QueryInterface),
-    BASE_THUNK(AddRef),
-    BASE_THUNK(Release),
-};
-const void *const cTSEffectsParser::kOwnParserVTable[51] = {
-    OWN_THUNK(Initialise),               // 0
-    BASE_THUNK(Shutdown),                // 1
-    BASE_THUNK(SetVersionRange),         // 2
-    BASE_THUNK(SetContextState),         // 3
-    BASE_THUNK(RegisterCommand),         // 4
-    BASE_THUNK(UnregisterCommand),       // 5
-    BASE_THUNK(UnregisterCommandObject), // 6
-    BASE_THUNK(RegisterMetaCommand),     // 7
-    BASE_THUNK(RestartViaReset),         // 8
-    OWN_THUNK(Reset),                    // 9
-    BASE_THUNK(ResetBlocks),             // 10
-    BASE_THUNK(NoOp),                    // 11
-    BASE_THUNK(RunFile),                 // 12
-    BASE_THUNK(RunFiles),                // 13
-    BASE_THUNK(RunText),                 // 14
-    BASE_THUNK(RunLine),                 // 15
-    BASE_THUNK(PushOpenBlock),           // 16
-    BASE_THUNK(PushMetaBlock),           // 17
-    BASE_THUNK(PopMetaBlock),            // 18
-    BASE_THUNK(RunExpandedText),         // 19
-    BASE_THUNK(PushNamespace),           // 20
-    BASE_THUNK(PopNamespace),            // 21
-    BASE_THUNK(PurgeNamespace),          // 22
-    BASE_THUNK(GetFunctions),            // 23
-    BASE_THUNK(SetOutput),               // 24
-    BASE_THUNK(SetHandler),              // 25
-    BASE_THUNK(SetSource),               // 26
-    BASE_THUNK(FindVariable),            // 27
-    BASE_THUNK(GetNamespacePath),        // 28
-    BASE_THUNK(ExpandVariables),         // 29
-    BASE_THUNK(EvalBool),                // 30
-    BASE_THUNK(EvalFloat),               // 31
-    BASE_THUNK(EvalInt),                 // 32
-    BASE_THUNK(EvalInt),                 // 33
-    BASE_THUNK(EvalVector2),             // 34
-    BASE_THUNK(EvalVector3),             // 35
-    BASE_THUNK(EvalVector4),             // 36
-    BASE_THUNK(EvalColorRGBA),           // 37
-    BASE_THUNK(EvalColorARGB),           // 38
-    BASE_THUNK(EvalColorRGB),            // 39
-    BASE_THUNK(CommandCount),            // 40
-    BASE_THUNK(CommandAt),               // 41
-    BASE_THUNK(IsInitialised),           // 42
-    BASE_THUNK(IsCaseSensitive),         // 43
-    BASE_THUNK(GetText),                 // 44
-    BASE_THUNK(GetVersion),              // 45
-    BASE_THUNK(GetFileName),             // 46
-    BASE_THUNK(GetLine),                 // 47
-    BASE_THUNK(HasDefinition),           // 48
-    BASE_THUNK(HasCommand),              // 49
-    BASE_THUNK(GetSource),               // 50
-};
-const void *const cTSEffectsParser::kOwnEffectsVTable[7] = {
-    OWN_THUNK(SetPointer1ac), OWN_THUNK(SetPointer1b0), OWN_THUNK(SetPointer1b4), OWN_THUNK(SetPointer1bc),
-    OWN_THUNK(SetFlag1d0),    OWN_THUNK(Lookup),        OWN_THUNK(Apply),
-};
-const int32_t cTSEffectsParser::kOwnVbTable[4] = {-8, 0x29c, 0x2a4, 0x2b0};
-const int32_t cTSEffectsParser::kOwnFace2VbTable[2] = {-4, -0xc};
-const int32_t cTSEffectsParser::kOwnEffectsFaceVbTable[3] = {-4, -0x18, -0x10};
-
-#undef SLOT
-#undef OWN_THUNK
-#undef BASE_THUNK
-
 // ---- construction and destruction ------------------------------------------------------------------------------------
+// The members' initializers are the constructor's stores; the destructor is the members' own, in reverse order.
 
-cTSEffectsParser *cTSEffectsParser::Construct(uint32_t mostDerived)
-{
-    if (mostDerived) {
-        // The virtual bases' own constructors would store their vtables here; the stores below overwrite every one of them
-        // before anything reads, so they are not made.
-        *reinterpret_cast<const void **>(mBase + 8) = kOwnVbTable;
-        mFace2VbTable = kOwnFace2VbTable;
-        mEffectsFaceVbTable = kOwnEffectsFaceVbTable;
-    }
-    Parser()->Construct(0);
-    *reinterpret_cast<const void *const **>(mBase) = kOwnVTable;
-    *static_cast<const void *const **>(UnknownFace()) = kOwnUnknownVTable;
-    *static_cast<const void *const **>(ParserFace()) = kOwnParserVTable;
-    *static_cast<const void *const **>(EffectsFace()) = kOwnEffectsVTable;
-    const int32_t *const vb = VbTable();
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[1] - 4) = vb[1] - 0x29c;
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[2] - 4) = vb[2] - 0x2a4;
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[3] - 4) = vb[3] - 0x2b0;
-    mObject1ac = mDescriptions = mObject1b4 = mObject1b8 = mObject1bc = nullptr;
-    std::memset(mZero1c0, 0, sizeof(mZero1c0));
-    ::new (&mMap1d4) std::map<std::string, uint32_t>();
-    ::new (&mMap1dc) std::map<std::string, uint32_t>();
-    ::new (&mMap1e4) std::map<std::string, uint32_t>();
-    ::new (&mMap1ec) std::map<std::string, uint32_t>();
-    mText1f4.Construct();
-    mZero214 = 0;
-    mWord218 = 1;
-    std::memset(mZero21c, 0, sizeof(mZero21c));
-    ::new (&mList230) std::vector<EffectsRecord88>();
-    mText23c.Construct();
-    ::new (&mSet278) std::set<EffectsBlob56, EffectsBlob56Less>();
-    ::new (&mMap280) std::map<std::string, std::string>();
-    mRefs288.mFirst = mRefs288.mLast = mRefs288.mEnd = nullptr;
-    ::new (&mValues294) std::vector<void *>();
-    return this;
-}
+cTSEffectsParser::cTSEffectsParser() = default;
+cTSEffectsParser::~cTSEffectsParser() noexcept = default;
 
-void cTSEffectsParser::Destruct()
+cIGZUnknown *__cdecl cTSEffectsParser::Create()
 {
-    *reinterpret_cast<const void *const **>(mBase) = kOwnVTable;
-    *static_cast<const void *const **>(UnknownFace()) = kOwnUnknownVTable;
-    *static_cast<const void *const **>(ParserFace()) = kOwnParserVTable;
-    *static_cast<const void *const **>(EffectsFace()) = kOwnEffectsVTable;
-    const int32_t *const vb = VbTable();
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[1] - 4) = vb[1] - 0x29c;
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[2] - 4) = vb[2] - 0x2a4;
-    *reinterpret_cast<int32_t *>(mBase + 8 + vb[3] - 4) = vb[3] - 0x2b0;
-    std::destroy_at(&mValues294);
-    mRefs288.Destroy();
-    std::destroy_at(&mMap280);
-    std::destroy_at(&mSet278);
-    mText23c.Destruct();
-    std::destroy_at(&mList230);
-    mText1f4.Destruct();
-    std::destroy_at(&mMap1ec);
-    std::destroy_at(&mMap1e4);
-    std::destroy_at(&mMap1dc);
-    std::destroy_at(&mMap1d4);
-    ReleaseObject(mObject1bc);
-    ReleaseObject(mObject1b8);
-    ReleaseObject(mObject1b4);
-    ReleaseObject(mDescriptions);
-    ReleaseObject(mObject1ac);
-    Parser()->Destruct();
-}
-
-cTSEffectsParser *cTSEffectsParser::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    void *const memory = ::operator new(sizeof(cTSEffectsParser));
+    if (!memory) return nullptr;
+    return static_cast<cIGZUnknown *>(::new (memory) cTSEffectsParser());
 }
 
 // ---- the bodies ------------------------------------------------------------------------------------------------------
 
 bool cTSEffectsParser::Initialise(uint8_t caseSensitive)
 {
-    if (!Parser()->Initialise(caseSensitive)) return false;
-    void *const face = ParserFace();
-    VirtualCall<SetVersionRangeFn, 2>(face, 1, 0x16);
-    int index = 0;
-    for (const CommandRow &row : kCommands) {
-        const char *const name = *GameAddress<const char *const>(kCommandNames + 4 * index++);
-        void *const memory = ::operator new(row.size);
-        if (memory) {
-            if (row.block) {
-                static_cast<nGZCommandParser::cBlockCommandBase *>(memory)->Construct();
-                *static_cast<const void **>(memory) = GameAddress<void>(row.vtable);
-                if (row.clearWord48) *reinterpret_cast<uint32_t *>(static_cast<char *>(memory) + 0x48) = 0;
-                *reinterpret_cast<const char **>(static_cast<char *>(memory) + 0x44) = name;
-            } else {
-                static_cast<nGZCommandParser::cCommand *>(memory)->Construct();
-                std::string *const text = ::new (static_cast<char *>(memory) + 0x10) std::string();
-                *static_cast<const void **>(memory) = GameAddress<void>(row.vtable);
-                text->assign(name, std::strlen(name));
-            }
-        }
-        VirtualCall<RegisterCommandFn, 4>(face, memory);
-    }
-    OriginalFunction<void(__cdecl *)(void *), 0xbe7c30>()(face);
-    OriginalFunction<void(__cdecl *)(void *), 0xbecba0>()(face);
-    OriginalFunction<void(__cdecl *)(void *), 0xbf1b00>()(face);
-    OriginalFunction<void(__cdecl *)(void *), 0xbf30b0>()(face);
-    OriginalFunction<void(__cdecl *)(void *), 0xbf43f0>()(face);
+    if (!cBaseParser::Initialise(caseSensitive)) return false;
+    SetVersionRange(1, 0x16);
+    // The registrars of the command files take the parser by its cIBaseParser face.
+    nGZCommandParser::cIBaseParser *const face = this;
+    RegisterEffectsParserCommands(face);
+    RegisterParticleEffectBlock(face);
+    RegisterDecalEffectBlock(face);
+    RegisterMetaParticleEffectBlock(face);
+    RegisterModelEffectBlock(face);
+    RegisterSequenceEffectBlock(face);
     RegisterCameraEffectBlocks(face);
     RegisterWaterEffectBlock(face);
     RegisterScreenEffectBlock(face);
-    OriginalFunction<void(__cdecl *)(void *), 0xbf93d0>()(face);
+    RegisterLightEffectBlock(face);
     return true;
 }
 
 void cTSEffectsParser::Reset()
 {
-    Parser()->Reset();
-    mSet278.clear();
-    // The counted objects of the list at +0x288 told to let go (slot 4, 1), then released; the list emptied.
-    {
-        void **const first = mRefs288.mFirst;
-        for (void **it = first; it != mRefs288.mLast; ++it)
-            if (*it) VirtualCall<ReleaseWithFlagFn, 4>(*it, 1);
-        const auto last = mRefs288.mLast;
-        for (void **it = first; it != last; ++it)
-            if (*it) VirtualCall<ReleaseFn, 2>(*it);
-        mRefs288.mLast = mRefs288.mFirst;
-    }
-    mValues294.clear();
-    mText1f4.mString.clear();
-    if (void *const object = mObject1b8) {
-        mObject1b8 = nullptr;
-        VirtualCall<ReleaseFn, 2>(object);
-    }
-    mWord276 = 0;
-    mMap280.clear();
+    cBaseParser::Reset();
+    mRemaps.clear();
+    for (const fx::CountedRef<cITSVisualEffect> &effect : mTestEffects)
+        if (effect.Get()) effect->StopEffect(1);
+    mTestEffects.clear();
+    mTestEffectStarts.clear();
+    mEffectName.mString.clear();
+    mOpenResource = nullptr;
+    mGameTime = mRealTime = 0;
+    mLocations.clear();
 }
 
 bool cTSEffectsParser::QueryInterface(uint32_t iid, void **out)
 {
     if (!out) return false;
     if (iid == kEffectsIID) {
-        *out = EffectsFace();
-        VirtualCall<AddRefFn, 1>(UnknownFace());
+        *out = static_cast<cITSEffectsParser *>(this);
+        AddRef();
         return true;
     }
-    return Parser()->QueryInterface(iid, out);
+    return cBaseParser::QueryInterface(iid, out);
 }
 
-void cTSEffectsParser::SetPointer1ac(void *object)
+void cTSEffectsParser::SetManager(cIGZUnknown *manager)
 {
-    ReplaceCounted(mObject1ac, object);
-    mFlag1d0 = 0;
+    mManager.Assign(static_cast<cITSEffectsManager *>(manager));
+    mTrackLocations = 0;
 }
-void cTSEffectsParser::SetPointer1b0(void *object) { ReplaceCounted(mDescriptions, object); }
-void cTSEffectsParser::SetPointer1b4(void *object) { ReplaceCounted(mObject1b4, object); }
-void cTSEffectsParser::SetPointer1bc(void *object) { ReplaceCounted(mObject1bc, object); }
-void cTSEffectsParser::SetFlag1d0(uint8_t value) { mFlag1d0 = value; }
+void cTSEffectsParser::SetDescriptions(cIGZUnknown *descriptions)
+{
+    mDescriptions.Assign(static_cast<cITSEffectsCollection *>(descriptions));
+}
+void cTSEffectsParser::SetResourceManager(cIGZUnknown *resources)
+{
+    mResourceManager.Assign(static_cast<cIGZPersistResourceManager *>(resources));
+}
+void cTSEffectsParser::SetTargetSegment(cIGZUnknown *segment) { mTargetSegment.Assign(static_cast<cIGZPersistDBSegment *>(segment)); }
 
-const char *cTSEffectsParser::Lookup(const char *name, int32_t number)
+const char *cTSEffectsParser::FindLocation(const char *name, int32_t variant)
 {
     cRZString key;
-    key.Construct();
-    key.Sprintf(GameAddress<char>(kLookupFormat), name, number);
+    key.Sprintf("%s:%d", name, variant);
     for (char &c : key.mString) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     const char *result = nullptr;
-    const auto found = mMap280.find(key.mString);
-    if (found != mMap280.end()) result = found->second.c_str();
-    key.Destruct();
+    const auto found = mLocations.find(key.mString);
+    if (found != mLocations.end()) result = found->second.c_str();
     return result;
 }
 
 void cTSEffectsParser::Apply()
 {
-    for (uint32_t i = 0; i < static_cast<uint32_t>(mRefs288.mLast - mRefs288.mFirst); ++i)
-        VirtualCall<ApplyFn, 3>(mRefs288.mFirst[i], mValues294.data()[i]);
+    for (size_t i = 0; i < mTestEffects.size(); ++i) mTestEffects[i]->StartEffect(mTestEffectStarts[i]);
 }
 
-// ---- the adapters --------------------------------------------------------------------------------------------------------
+// ---- the group commands' components ----------------------------------------------------------------------------------
 
-cTSEffectsParser *__fastcall cTSEffectsParserAdapters::Construct(cTSEffectsParser *self, void *, uint32_t mostDerived) { return self->Construct(mostDerived); }
-void __fastcall cTSEffectsParserAdapters::Destruct(cTSEffectsParser *self, void *) { self->Destruct(); }
-cTSEffectsParser *__fastcall cTSEffectsParserAdapters::DeletingDestructor(cTSEffectsParser *self, void *, uint32_t flags) { return self->DeletingDestructor(flags); }
-void __fastcall cTSEffectsParserAdapters::SetField158(cTSEffectsParser *self, void *, uint32_t value)
+namespace {
+
+using nGZCommandParser::cError;
+using nGZCommandParser::cIArguments;
+
+constexpr double kTwoPi = 6.2831855f; // the game's float constant, widened
+
+// The three angles of a rotation command: the argument turned to radians in double, then the sine and cosine of the double.
+struct Turn {
+    float sine, cosine;
+};
+Turn TurnOf(float turns)
 {
-    nGZCommandParser::cBaseParserAdapters::SetField158(self->Parser(), nullptr, value);
+    const double angle = static_cast<double>(turns) * kTwoPi;
+    return {static_cast<float>(std::sin(angle)), static_cast<float>(std::cos(angle))};
 }
-uint32_t __fastcall cTSEffectsParserAdapters::GetField158(cTSEffectsParser *self, void *)
+
+// "-flag index bool": the debug flags' bit `index` is part of the mask, and part of the value when the bool is true.
+constexpr uint32_t kLastDebugFlag = 0x1f;
+
+} // namespace
+
+void cTSEffectsParser::ParseComponent(cIArguments *args, EffectComponent &component)
 {
-    return nGZCommandParser::cBaseParserAdapters::GetField158(self->Parser(), nullptr);
+    fx::EffectsTransform &place = component.mPlacement;
+    // `-switch` arguments are evaluated in the order the switches are taken: the placement first.
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("offset", 1)) {
+        float offset[3];
+        EvalVector3(offset, argv[0], 1);
+        place.Translate({offset[0], offset[1], offset[2]});
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("rotateZ", 1)) {
+        const Turn turn = TurnOf(EvalFloat(argv[0]));
+        place.TurnZ(turn.sine, turn.cosine);
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("rotateY", 1)) {
+        place.RotateY(static_cast<float>(static_cast<double>(EvalFloat(argv[0])) * kTwoPi));
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("rotateX", 1)) {
+        place.RotateX(static_cast<float>(static_cast<double>(EvalFloat(argv[0])) * kTwoPi));
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("rotateXYZ", 3)) {
+        // The turns about z, y and x, in that order.
+        const Turn z = TurnOf(EvalFloat(argv[2]));
+        place.TurnZ(z.sine, z.cosine);
+        const Turn y = TurnOf(EvalFloat(argv[1]));
+        place.TurnY(y.sine, y.cosine);
+        const Turn x = TurnOf(EvalFloat(argv[0]));
+        place.TurnX(x.sine, x.cosine);
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("rotateZXY", 3)) {
+        const Turn y = TurnOf(EvalFloat(argv[2]));
+        place.TurnY(y.sine, y.cosine);
+        const Turn x = TurnOf(EvalFloat(argv[1]));
+        place.TurnX(x.sine, x.cosine);
+        const Turn z = TurnOf(EvalFloat(argv[0]));
+        place.TurnZ(z.sine, z.cosine);
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("scale", 1)) place.ScaleBy(EvalFloat(argv[0]));
+
+    // The detail range: lodRange gives both ends, lod one value for both, and neither gives 1..5. A select's members share
+    // their group's range, so no LOD there.
+    if (const char *const *range = args->TakeSwitchArgumentsExactly("lodRange", 2)) {
+        if (mSelectGroup != 0) throw cError("Can't specify LOD in a select");
+        component.mMinDetail = static_cast<uint8_t>(EvalUint(range[0]));
+        component.mMaxDetail = static_cast<uint8_t>(EvalUint(range[1]));
+    } else if (const char *const *lod = args->TakeSwitchArgumentsExactly("lod", 1)) {
+        if (mSelectGroup != 0) throw cError("Can't specify LOD in a select");
+        component.mMinDetail = component.mMaxDetail = static_cast<uint8_t>(EvalUint(lod[0]));
+    } else {
+        component.mMinDetail = 1;
+        component.mMaxDetail = 5;
+    }
+
+    // Each scale: one value for both ends, or the two.
+    static const char *const kScaleNames[3] = {"emitScale", "sizeScale", "alphaScale"};
+    for (int i = 0; i < 3; ++i) {
+        uint32_t count;
+        if (const char *const *argv = args->TakeSwitchArguments(kScaleNames[i], &count, 1, 2)) {
+            const float first = EvalFloat(argv[0]);
+            component.mBlend[2 * i] = first;
+            component.mBlend[2 * i + 1] = static_cast<int32_t>(count) < 2 ? first : EvalFloat(argv[1]);
+        }
+    }
+
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("prob", 1)) {
+        if (mSelectGroup == 0) throw cError("-prob only valid inside a select group");
+        // The weight in 0..65535: the value scaled and rounded to nearest even (the magic 1.5 * 2^23 sum), the low 16 bits.
+        const float weight = static_cast<float>(static_cast<double>(EvalFloat(argv[0])) * 65535.0 + 12582912.0);
+        int32_t bits;
+        std::memcpy(&bits, &weight, sizeof(bits));
+        component.mChoiceWeight = static_cast<uint16_t>(bits);
+    }
+    if (const char *const *argv = args->TakeSwitchArgumentsExactly("timeScale", 1)) component.mWeight = EvalFloat(argv[0]);
+
+    if (args->TakeSwitch("ignoreLength")) component.mComponentFlags |= 1;
+    if (args->TakeSwitch("respectLength")) component.mComponentFlags &= ~1u;
+    if (args->TakeSwitch("ignoreParams")) component.mComponentFlags |= 0x20;
+    while (const char *const *argv = args->TakeSwitchArgumentsExactly("flag", 2)) {
+        const int32_t index = EvalInt(argv[0]);
+        const bool value = EvalBool(argv[1]);
+        if (static_cast<uint32_t>(index) > kLastDebugFlag) throw cError("invalid flag");
+        component.mDebugMask |= 1u << index;
+        if (value) component.mDebugValue |= 1u << index;
+    }
 }
-bool __fastcall cTSEffectsParserAdapters::Initialise(void *face, void *, uint8_t caseSensitive)
+
+namespace {
+// The flags every group component starts with: from the parser's two flag bytes, and the command's own.
+void SetFlag(uint32_t &flags, uint32_t bit, bool on)
 {
-    return cTSEffectsParser::FromParserFace(face)->Initialise(caseSensitive);
+    if (on) flags |= bit;
+    else flags &= ~bit;
 }
-void __fastcall cTSEffectsParserAdapters::Reset(void *face, void *) { cTSEffectsParser::FromParserFace(face)->Reset(); }
-bool __fastcall cTSEffectsParserAdapters::QueryInterface(void *face, void *, uint32_t iid, void **out)
+} // namespace
+
+void cTSEffectsParser::AddGroupEffect(cIArguments *args, const char *name, int32_t kind, bool ignoreLength)
 {
-    return cTSEffectsParser::FromUnknownFace(face)->QueryInterface(iid, out);
+    EffectComponent component;
+    if (mDescriptions.Get() && !mDescriptions->GetDescription(name, kind, nullptr)) throw cError("No such description: '%s'", name);
+    component.mName.assign(GetNamespacePath());
+    component.mName.append(name);
+    component.mChoiceGroup = static_cast<uint16_t>(mSelectGroup);
+    component.mType = kind;
+    SetFlag(component.mComponentFlags, 2, mChainFollowers != 0);
+    SetFlag(component.mComponentFlags, 8, mAttachEvents != 0);
+    SetFlag(component.mComponentFlags, 1, ignoreLength);
+    AddComponent(args, component);
 }
-void __fastcall cTSEffectsParserAdapters::SetPointer1ac(void *face, void *, void *object) { cTSEffectsParser::FromEffectsFace(face)->SetPointer1ac(object); }
-void __fastcall cTSEffectsParserAdapters::SetPointer1b0(void *face, void *, void *object) { cTSEffectsParser::FromEffectsFace(face)->SetPointer1b0(object); }
-void __fastcall cTSEffectsParserAdapters::SetPointer1b4(void *face, void *, void *object) { cTSEffectsParser::FromEffectsFace(face)->SetPointer1b4(object); }
-void __fastcall cTSEffectsParserAdapters::SetPointer1bc(void *face, void *, void *object) { cTSEffectsParser::FromEffectsFace(face)->SetPointer1bc(object); }
-void __fastcall cTSEffectsParserAdapters::SetFlag1d0(void *face, void *, uint8_t value) { cTSEffectsParser::FromEffectsFace(face)->SetFlag1d0(value); }
-const char *__fastcall cTSEffectsParserAdapters::Lookup(void *face, void *, const char *name, int32_t number)
+
+void cTSEffectsParser::AddGroupObject(cIArguments *args, cITSComponentDescription *description, bool ignoreLength)
 {
-    return cTSEffectsParser::FromEffectsFace(face)->Lookup(name, number);
+    EffectComponent component;
+    if (mDescriptions.Get()) component.mIndex = static_cast<int32_t>(mDescriptions->AddDescription(nullptr, description));
+    component.mType = description->GetType();
+    component.mChoiceGroup = static_cast<uint16_t>(mSelectGroup);
+    SetFlag(component.mComponentFlags, 1, ignoreLength);
+    AddComponent(args, component);
 }
-void __fastcall cTSEffectsParserAdapters::Apply(void *face, void *) { cTSEffectsParser::FromEffectsFace(face)->Apply(); }
+
+void cTSEffectsParser::AddComponent(cIArguments *args, EffectComponent &component)
+{
+    ParseComponent(args, component);
+    mEffect.mComponents.push_back(component);
+    mEffect.mParams[0] |= component.mDebugMask;
+}
+
+// ---- the curve ---------------------------------------------------------------------------------------------------------
+
+void __cdecl ParseEffectCurve(cTSEffectCurve *curve, cIArguments *args, nGZCommandParser::cIBaseParser *face, uint32_t least)
+{
+    uint32_t kind = cTSEffectCurve::kList;
+    uint32_t count = 0;
+    const char *const *items;
+    if (args->HasSwitch("sin")) {
+        kind = cTSEffectCurve::kWave;
+        items = args->TakeSwitchArguments("sin", &count, least, 0x7fffffff);
+    } else {
+        items = args->Positional(&count, least, 0x7fffffff);
+    }
+    curve->SetKind(kind);
+    std::vector<float> values;
+    for (uint32_t i = 0; i < count; ++i) values.push_back(face->EvalFloat(items[i]));
+    curve->SetValues(values);
+}
+
+void ParseEffectCurveOr(cTSEffectCurve *curve, cIArguments *args, nGZCommandParser::cIBaseParser *face, float fallback)
+{
+    uint32_t count = 0;
+    const char *const *words;
+    if (args->HasSwitch("sin")) {
+        words = args->TakeSwitchArguments("sin", &count, 0, 0x7fffffff);
+        curve->SetKind(cTSEffectCurve::kWave);
+    } else {
+        words = args->Positional(&count, 0, 0x7fffffff);
+        curve->SetKind(cTSEffectCurve::kList);
+    }
+    SetEffectCurve(curve, words, count, face, fallback);
+}
+
+void SetEffectCurve(cTSEffectCurve *curve, const char *const *words, uint32_t count, nGZCommandParser::cIBaseParser *face, float fallback)
+{
+    if (static_cast<int32_t>(count) < 1) {
+        curve->SetConstant(fallback);
+        return;
+    }
+    std::vector<float> values;
+    for (uint32_t i = 0; i < count; ++i) values.push_back(face->EvalFloat(words[i]));
+    curve->SetValues(values);
+}
+
+void ParseEffectConstantOr(cTSEffectCurve *curve, cIArguments *args, nGZCommandParser::cIBaseParser *face, float fallback)
+{
+    uint32_t count;
+    const char *const *const words = args->Positional(&count, 0, 0x7fffffff);
+    curve->SetConstant(static_cast<int32_t>(count) > 0 ? face->EvalFloat(words[0]) : fallback);
+}

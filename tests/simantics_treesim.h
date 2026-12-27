@@ -330,12 +330,12 @@ TSW_FN0(ReleaseFake)
 
 // ---- frames
 #define FRAME_FIELDS(self) reinterpret_cast<cTSTreeStackElem *>(self)
-TSW_FN0(FrGetW18) { Rec(self, 3, {}); return FRAME_FIELDS(self)->mWord18; }
-TSW_FN1(FrSetW18, v) { Rec(self, 4, {v}); FRAME_FIELDS(self)->mWord18 = static_cast<uint16_t>(v); return 0; }
-TSW_FN0(FrGetW1a) { Rec(self, 5, {}); return FRAME_FIELDS(self)->mWord1a; }
-TSW_FN1(FrSetW1a, v) { Rec(self, 6, {v}); FRAME_FIELDS(self)->mWord1a = static_cast<uint16_t>(v); return 0; }
-TSW_FN0(FrGetW1c) { Rec(self, 7, {}); return FRAME_FIELDS(self)->mWord1c; }
-TSW_FN1(FrSetW1c, v) { Rec(self, 8, {v}); FRAME_FIELDS(self)->mWord1c = static_cast<uint16_t>(v); return 0; }
+TSW_FN0(FrGetW18) { Rec(self, 3, {}); return FRAME_FIELDS(self)->mRunObjectId; }
+TSW_FN1(FrSetW18, v) { Rec(self, 4, {v}); FRAME_FIELDS(self)->mRunObjectId = static_cast<uint16_t>(v); return 0; }
+TSW_FN0(FrGetW1a) { Rec(self, 5, {}); return FRAME_FIELDS(self)->mRunningOnObjectId; }
+TSW_FN1(FrSetW1a, v) { Rec(self, 6, {v}); FRAME_FIELDS(self)->mRunningOnObjectId = static_cast<uint16_t>(v); return 0; }
+TSW_FN0(FrGetW1c) { Rec(self, 7, {}); return FRAME_FIELDS(self)->mCallMode; }
+TSW_FN1(FrSetW1c, v) { Rec(self, 8, {v}); FRAME_FIELDS(self)->mCallMode = static_cast<uint16_t>(v); return 0; }
 TSW_FN0(FrGetTreeId)
 {
     Rec(self, 9, {});
@@ -353,8 +353,8 @@ TSW_FN0(FrGetStackObject) { Rec(self, 12, {}); return FRAME_FIELDS(self)->mStack
 TSW_FN1(FrSetStackObject, v) { Rec(self, 13, {v}); FRAME_FIELDS(self)->mStackObjectId = static_cast<uint16_t>(v); return 0; }
 TSW_FN0(FrGetNode) { Rec(self, 14, {}); return FRAME_FIELDS(self)->mNodeIndex; }
 TSW_FN1(FrSetNode, v) { Rec(self, 15, {v}); FRAME_FIELDS(self)->mNodeIndex = static_cast<uint16_t>(v); return 0; }
-TSW_FN0(FrGetFlag16) { Rec(self, 16, {}); return FRAME_FIELDS(self)->mByte16; }
-TSW_FN1(FrSetFlag16, v) { Rec(self, 17, {v}); FRAME_FIELDS(self)->mByte16 = static_cast<uint8_t>(v); return 0; }
+TSW_FN0(FrGetFlag16) { Rec(self, 16, {}); return FRAME_FIELDS(self)->mReadOnlyData; }
+TSW_FN1(FrSetFlag16, v) { Rec(self, 17, {v}); FRAME_FIELDS(self)->mReadOnlyData = static_cast<uint8_t>(v); return 0; }
 TSW_FN0(FrGetResume) { Rec(self, 18, {}); return FRAME_FIELDS(self)->mResumeState; }
 TSW_FN1(FrSetResume, v) { Rec(self, 19, {v}); FRAME_FIELDS(self)->mResumeState = v; return 0; }
 TSW_FN0(FrGetOwner) { Rec(self, 20, {}); return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(FRAME_FIELDS(self)->mOwner)); }

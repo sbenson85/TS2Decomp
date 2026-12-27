@@ -1,4 +1,5 @@
 #include "ts/EffectsTransform.h"
+#include "ts/ParticleCurve.h"
 
 namespace fx {
 
@@ -48,6 +49,47 @@ void EffectsTransform::Apply(Vector3 *point) const
     Rotate(point);
     const Vector3 scaled = {Mul(scale, point->x), Mul(scale, point->y), Mul(scale, point->z)};
     *point = {Add(scaled.x, translation.x), Add(scaled.y, translation.y), Add(scaled.z, translation.z)};
+}
+
+} // namespace fx
+
+namespace fx {
+
+// The columns a turn mixes: with `first` and `second` the two columns, every row r gets
+//   first' = second * sine + first * cosine,   second' = second * cosine + first * -sine.
+void EffectsTransform::Turn(int first, int second, float sine, float cosine)
+{
+    const float negated = -sine;
+    for (int row = 0; row < 3; ++row) {
+        const float a = m[row][first];
+        const float b = m[row][second];
+        m[row][first] = Add(Mul(b, sine), Mul(a, cosine));
+        m[row][second] = Add(Mul(b, cosine), Mul(a, negated));
+    }
+    flags |= kRotated;
+    ++Version();
+}
+
+// 0xbd1760.
+void EffectsTransform::RotateX(float angle) { TurnX(SinF(angle), CosF(angle)); }
+
+// 0xbd1870.
+void EffectsTransform::RotateY(float angle) { TurnY(SinF(angle), CosF(angle)); }
+
+void EffectsTransform::Translate(const Vector3 &offset)
+{
+    translation.x = Add(translation.x, offset.x);
+    translation.y = Add(offset.y, translation.y);
+    translation.z = Add(offset.z, translation.z);
+    flags |= kTranslated;
+    ++Version();
+}
+
+void EffectsTransform::ScaleBy(float factor)
+{
+    flags |= kScaled;
+    ++Version();
+    scale = Mul(factor, scale);
 }
 
 } // namespace fx

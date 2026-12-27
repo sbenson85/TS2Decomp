@@ -17,8 +17,10 @@
 #include "sg_wall_diffusion.h"
 #include "worldgrid.h"
 
+#include "world/WorldStructureQueries.h"
 #include "world/cWallSection.h"
 #include "world/cWallVertex.h"
+#include "rz/StaticGetters.h"
 
 #include <cmath>
 #include <memory>
@@ -293,9 +295,9 @@ uint32_t FloorOrGround(Fake *, const uint32_t *a)
 struct Rig {
     Fixture fixture;
     worldfx::Scope scope;
-    shape::CodePatch parts{0x20de97u, shape::CodeOf(&StandPartitions)};
-    shape::CodePatch level{0x7f2260u, shape::CodeOf(&StandLevel)};
-    shape::CodePatch world{0x20e0b2u, shape::CodeOf(&StandWorld)};
+    shape::StandIn parts{0x20de97u, &GetWallPartitions, &StandPartitions};
+    shape::StandIn level{0x7f2260u, &worldstructure::RoomAtWallSide, &StandLevel};
+    shape::StandIn world{0x20e0b2u, &GetWorldDB, &StandWorld};
     bool logging;
     Rig()
     {

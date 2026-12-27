@@ -630,6 +630,7 @@ struct GameEntry { void *vt[3]; uint32_t refCount; Key key; uint32_t *begin, *en
 static_assert(sizeof(GameEntry) == 0x2c);
 std::vector<uint32_t> callLog;
 int failAt = -1, tick;
+bool silentOurs = false; // our side's failed reads write nothing (the silent-stream pass)
 uint64_t thrown;
 std::vector<uint32_t> script;
 size_t cursor;
@@ -654,7 +655,8 @@ uint8_t __fastcall Close(Stub *self, void *) { Note(6, self->id); Step(); return
 template <uint32_t Slot> uint8_t __fastcall Get(Stub *self, void *, uint32_t *out) {
     Note(Slot, self->id, uint32_t(cursor)); Step();
     if (cursor < script.size()) { *out = script[cursor++]; return 1; }
-    *out = 0; return 0; // a short stream reads zeros
+    if (!(silentOurs && gSide)) *out = 0; // a short stream reads zeros (ours in the silent pass: nothing)
+    return 0;
 }
 uint8_t __fastcall FindSegmentWithKey(Stub *self, void *, Key *key, void **out) {
     Note(34, self->id); NoteKey(key); Step();
@@ -749,6 +751,11 @@ void Finish() {
     if (Object()->mStorage == &segment || Object()->mStorage == &oldStorage) Object()->mStorage = nullptr;
     Teardown();
 }
+// Fills the stack the next call will use with `word`, so a local ours forgets to start reads as garbage.
+__declspec(noinline) void PoisonStack(uint32_t word) {
+    volatile uint32_t pad[1024];
+    for (size_t i = 0; i < 1024; ++i) pad[i] = word;
+}
 std::vector<std::vector<uint32_t>> ReadScripts() {
     const uint32_t m1 = 0xffffffff, m2 = 0xfffffffe;
     std::vector<std::vector<uint32_t>> scripts = {
@@ -800,6 +807,34 @@ DIFF_TEST(RelationshipTable_Read, 0x55b420) {
             ++ctx.cases;
         }
     }
+    // Silent streams: each script cut to its version and count, so every failed read is into a local not yet written.
+    // Ours reads nothing on a failure, on a stack poisoned with 2, 3 (both valid versions), 0xa5a5a5a5 and -1 (the
+    // inline form); the original reads zeros. Ours must start its locals at 0 (a missing version reads as 0, a missing
+    // count as none, a missing entry as absent). Every mode the main pass runs is run here too.
+    for (size_t s = 0; s < scripts.size(); ++s) for (size_t cut = 0; cut <= 2 && cut <= scripts[s].size(); ++cut)
+        for (mode = 0; mode < 32; ++mode) for (uint32_t poison : {2u, 3u, 0xa5a5a5a5u, 0xffffffffu}) {
+            if (mode & 4) continue; // record opening is not used by Read
+            Outcome results[2];
+            silentOurs = true;
+            for (gSide = 0; gSide < 2; ++gSide) {
+                script.assign(scripts[s].begin(), scripts[s].begin() + cut); Prepare(ctx, uint32_t(s * 64 + mode));
+                callLog.clear(); cursor = 0; tick = 0; failAt = -1;
+                uint8_t returned = 0; bool threw = false;
+                try {
+                    void *target = &stream;
+                    if (gSide) PoisonStack(poison);
+                    returned = gSide ? CallSlot<uint8_t>(Face4(), 4, target) :
+                        ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x55b420)(Face4(), target);
+                } catch (int) { threw = true; }
+                results[gSide] = {State(), callLog, returned, threw, cursor};
+                Finish();
+            }
+            silentOurs = false;
+            if (results[0] != results[1])
+                ctx.Fail("silent Read script %zu cut %zu mode %u poison 0x%x: state/calls/return differ", s, cut, mode,
+                    poison);
+            ++ctx.cases;
+        }
     *managerCache = oldManager; *persistCache = oldPersist;
     std::printf("  Read coverage: inline=%llu keys=%llu badVersion=%llu returned0=%llu injected=%llu\n",
         versions[0], versions[1], versions[2], failures, thrown);

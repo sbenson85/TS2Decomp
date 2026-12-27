@@ -2,7 +2,7 @@
 //
 // The function only goes through virtual slots of the neighbour, so `this` is a recording fake. The person data, its slot 54
 // object, the second-language service (cache 0x10cc2dc) and its formatter, the sink, the app singleton chain of the helper
-// 0x54ac40 (run as original code on both sides) are fakes; the string table 0x336 is the resource-manager fake of
+// 0x54ac40 (ours: PersonOfNeighbor) are fakes; the string table 0x336 is the resource-manager fake of
 // tests/ts_string_fake.h (cache 0x10f51a8), so the original and our cTSString constructors load from it.
 #include "ts_services_fixture.h"
 #include "ts_string_fake.h"

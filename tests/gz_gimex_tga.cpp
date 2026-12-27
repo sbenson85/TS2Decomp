@@ -452,7 +452,7 @@ DIFF_TEST(Gimex_TgaWrite, 0x8833ac)
         info.bitsPerPixel = indexed ? 8 : 32;
         info.sourceBits = indexed ? static_cast<int32_t>(Roll(r, 14)) - 1 : 32;
         if (!indexed && Roll(r, 8) == 0) info.sourceBits = 9 + static_cast<int32_t>(Roll(r, 20));
-        info.unknown20 = Roll(r, 3) == 0 ? Roll(r, 256) : 0;
+        info.paletteFirst = Roll(r, 3) == 0 ? Roll(r, 256) : 0;
         info.paletteCount = Roll(r, 4) == 0 ? Roll(r, 257) : 1u << Roll(r, 9);
         if (info.paletteCount > 256) info.paletteCount = 256;
         if (indexed && info.paletteCount == 0) info.paletteCount = 1 + Roll(r, 256);

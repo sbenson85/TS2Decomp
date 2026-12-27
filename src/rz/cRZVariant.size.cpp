@@ -7,57 +7,78 @@
 #include "gz/CommandParser.h"   // nGZCommandParser::FormatDecimal
 #include "gz/cIGZString.h"
 #include "misc/HexParse.h"      // hexparse::ParseHex32
+#include "rz/RZStringConvert.h" // rzstring::CopyText, CopyWidened
 #include "rz/RZTextParse.h"     // rztext::ParseHex64, ParseInt64, ParseDouble, SplitText
 #include "rz/StringKeyParser.h" // StringKeyParser::ParseNumber
-#include "rz/cRZIniFile.h"      // cRZIniStringHelpers::TrimBoth
+#include "rz/cRZIniFile.h"      // rzini::TrimBoth
 #include "rz/cRZString.h"
 
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
+#include <vector>
+
+// Our vtable under a C name (cRZVariant::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZVariant_vftable=??_7cRZVariant@@6B@")
+#pragma comment(linker, "/alternatename:_cRZVariant_ConstructorUint32=??0cRZVariant@@QAE@I@Z")
 
 namespace {
 
 constexpr uint32_t kIIDString = 0x089b7dc8; // cIGZString
 
 // The game's texts (owned statics, cRZVariant.h).
-constexpr const char *kTextT = ts2_rva_df42c4;          // "t"
-constexpr const char *kTextF = ts2_rva_db137c;          // "f"
-constexpr const char *kTextTrue = ts2_rva_da2d44;       // "true"
-constexpr const char *kTextFalse = ts2_rva_da2d3c;      // "false"
-constexpr const char *kTextZero = ts2_rva_da4af4;       // "0"
-constexpr const char *kTextOne = ts2_rva_da4fac;        // "1"
-constexpr const char *kTextTrueWord = ts2_rva_dd41a0;   // the bool as a word, true
-constexpr const char *kTextFalseWord = ts2_rva_dd41a8;  // false
-constexpr const char *kTextHexPrefix = ts2_rva_da9bd8;  // "0x"
-constexpr const char *kFormatHex8 = ts2_rva_e61a20;     // two hexadecimal digits
-constexpr const char *kFormatHex16 = ts2_rva_e61a2c;    // four
-constexpr const char *kFormatHex32 = ts2_rva_dacd24;    // eight
-constexpr const char *kFormatUnsigned = ts2_rva_d9d510; // decimal, unsigned
-constexpr const char *kFormatSigned = ts2_rva_d9b648;   // decimal, signed
-constexpr const char *kFormatUint64 = ts2_rva_da2994;   // 64-bit decimal (used for both 64-bit kinds)
-constexpr const char *kFormatFloat = ts2_rva_dce3c8;    // the arrays' floats
-constexpr const char *kFormatPointer = ts2_rva_da3e60;  // a pointer, eight hexadecimal digits
-
-inline const char *Text(const char *text) { return text; }
+inline const char *TextT() { return ts2_rva_df42c4; }              // "t"
+inline const char *TextF() { return ts2_rva_db137c; }              // "f"
+inline const char *TextTrue() { return ts2_rva_da2d44; }           // "true"
+inline const char *TextFalse() { return ts2_rva_da2d3c; }          // "false"
+inline const char *TextZero() { return ts2_rva_da4af4; }           // "0"
+inline const char *TextOne() { return ts2_rva_da4fac; }            // "1"
+inline const char *TextTrueWord() { return ts2_rva_dd41a0; }       // the bool as a word, true
+inline const char *TextFalseWord() { return ts2_rva_dd41a8; }      // false
+inline const char *TextHexPrefix() { return ts2_rva_da9bd8; }      // "0x"
+inline const char *FormatHex8() { return ts2_rva_e61a20; }         // two hexadecimal digits
+inline const char *FormatHex16() { return ts2_rva_e61a2c; }        // four
+inline const char *FormatHex32() { return ts2_rva_dacd24; }        // eight
+inline const char *FormatUnsigned() { return ts2_rva_d9d510; }     // decimal, unsigned
+inline const char *FormatSigned() { return ts2_rva_d9b648; }       // decimal, signed
+inline const char *FormatUint64() { return ts2_rva_da2994; }       // 64-bit decimal (used for both 64-bit kinds)
+inline const char *FormatFloat() { return ts2_rva_dce3c8; }        // the arrays' floats
+inline const char *PointerFormat() { return ts2_rva_da3e60; }      // a pointer, eight hexadecimal digits
 
 // The shared text parsers (rz/RZTextParse.h).
 using rztext::ParseDouble;
 using rztext::ParseHex64;
 using rztext::ParseInt64;
+using rztext::ParseStrtod;
 bool Split(const char *text, uint32_t size, char separator, cRZString *parts, uint32_t *count)
 {
     return rztext::SplitText(text, size, separator, parts, count);
 }
 
-// 0x1b0ff4: strtod with an end pointer nobody reads.
-double ParseStrtod(const char *text)
+// atoi (UCRT; the original's 0x830972): strtol clamped to the int range, which on Win32 is strtol itself.
+int32_t ParseInt32(const char *text)
 {
-    char *end;
-    return std::strtod(text, &end);
+    return static_cast<int32_t>(std::strtol(text, nullptr, 10));
+}
+
+// The x86 truncating conversions the original's code relies on (cvttsd2si, and the CRT's 64-bit one): a value out of
+// range, NaN included, gives the "integer indefinite", the type's minimum. (A C++ cast of such a value is undefined.)
+int32_t TruncateToInt32(double value)
+{
+    if (value > -2147483649.0 && value < 2147483648.0) return static_cast<int32_t>(value);
+    return INT32_MIN;
+}
+
+int64_t TruncateToInt64(double value)
+{
+    if (value >= -9223372036854775808.0 && value < 9223372036854775808.0) return static_cast<int64_t>(value);
+    return INT64_MIN;
 }
 
 // The double to uint64 conversion the original inlines: values from 2^63 on are converted less 2^63 and get the top bit
@@ -70,45 +91,16 @@ uint64_t DoubleToUint64(double value)
         value -= kTop;
         if (value < kTop) adjust = 0x8000000000000000ull;
     }
-    return static_cast<uint64_t>(static_cast<int64_t>(value)) + adjust;
+    return static_cast<uint64_t>(TruncateToInt64(value)) + adjust;
 }
 
-// A local cRZString (the game's layout, our members), built and destroyed by its Construct / Destruct only.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    explicit LocalString(const cIGZString &text) { s.Construct(text); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
-// The array formatter (0x9c7659 floats, 0x9c76d1 doubles, 0x9c7746 64-bit, 0x9c77b6 sint8, 0x9c7824 uint8, 0x9c7892
-// sint16, 0x9c7900 uint16, 0x9c796e 32-bit): each element through a temporary string's Sprintf (widened as `Wide`), the
-// texts appended, `separator` between them.
-template <class T, class Wide> void FormatElements(const cRZVariant *from, const char *format, char separator, cRZString *text)
+// ParseArray's element loop: `count` elements from `parse(i)`, handed to the array setter `set`.
+template <class T, class Parse>
+void StoreParsed(cRZVariant *variant, void (cRZVariant::*set)(const T *, uint32_t), uint32_t count, Parse parse)
 {
-    const T *values = static_cast<const T *>(from->mArray);
-    for (uint32_t i = 0; i < from->mCount; ++i) {
-        LocalString piece;
-        piece.s.Sprintf(format, static_cast<Wide>(values[i]));
-        text->mString.append(piece.s.mString);
-        if (i < from->mCount - 1) text->mString.push_back(separator);
-    }
-}
-
-// Byte sizes of the array kinds (tag & 0x7fff), as IsEqual compares them.
-uint32_t ElementSize(uint32_t kind)
-{
-    switch (kind) {
-    case 1: case 2: case 3: case 0xc: return 1;
-    case 4: case 5: case 0xd: return 2;
-    case 6: case 7: case 0xa: case 0xf: return 4;
-    case 8: case 9: case 0xb: return 8;
-    default: return 0;
-    }
+    std::vector<T> values(count);
+    for (uint32_t i = 0; i < count; ++i) values[i] = static_cast<T>(parse(i));
+    (variant->*set)(values.data(), count);
 }
 
 } // namespace
@@ -179,22 +171,22 @@ cRZVariant &cRZVariant::Assign(const cRZVariant &other)
     case kTypeRZChar: StoreRZChar(other.mRZChar); break;
     case kTypeVoidPtr: StoreVoidPtr(other.mVoidPtr); break;
     case kTypeUnknown: StoreUnknown(other.mUnknown); break;
-    case 0x8000: SetVoidArray(other.mArray, other.mCount); break;
-    case 0x8001: SetBoolArray(static_cast<const uint8_t *>(other.mArray), other.mCount); break;
-    case 0x8002: SetUint8Array(static_cast<const uint8_t *>(other.mArray), other.mCount); break;
-    case 0x8003: SetSint8Array(static_cast<const int8_t *>(other.mArray), other.mCount); break;
-    case 0x8004: SetUint16Array(static_cast<const uint16_t *>(other.mArray), other.mCount); break;
-    case 0x8005: SetSint16Array(static_cast<const int16_t *>(other.mArray), other.mCount); break;
-    case 0x8006: SetUint32Array(static_cast<const uint32_t *>(other.mArray), other.mCount); break;
-    case 0x8007: SetSint32Array(static_cast<const int32_t *>(other.mArray), other.mCount); break;
-    case 0x8008: SetUint64Array(static_cast<const uint64_t *>(other.mArray), other.mCount); break;
-    case 0x8009: SetSint64Array(static_cast<const int64_t *>(other.mArray), other.mCount); break;
-    case 0x800a: SetFloat32Array(static_cast<const float *>(other.mArray), other.mCount); break;
-    case 0x800b: SetFloat64Array(static_cast<const double *>(other.mArray), other.mCount); break;
-    case 0x800c: SetCharArray(static_cast<const char *>(other.mArray), other.mCount); break;
-    case 0x800d: SetRZUnicodeCharArray(static_cast<const uint16_t *>(other.mArray), other.mCount); break;
-    case 0x800e: SetRZCharArray(static_cast<const char *>(other.mArray), other.mCount); break;
-    case 0x800f: SetVoidPtrArray(static_cast<void *const *>(other.mArray), other.mCount); break;
+    case kTypeArray: SetVoidArray(other.mArray, other.mCount); break;
+    case kTypeBoolArray: SetBoolArray(static_cast<const uint8_t *>(other.mArray), other.mCount); break;
+    case kTypeUint8Array: SetUint8Array(static_cast<const uint8_t *>(other.mArray), other.mCount); break;
+    case kTypeSint8Array: SetSint8Array(static_cast<const int8_t *>(other.mArray), other.mCount); break;
+    case kTypeUint16Array: SetUint16Array(static_cast<const uint16_t *>(other.mArray), other.mCount); break;
+    case kTypeSint16Array: SetSint16Array(static_cast<const int16_t *>(other.mArray), other.mCount); break;
+    case kTypeUint32Array: SetUint32Array(static_cast<const uint32_t *>(other.mArray), other.mCount); break;
+    case kTypeSint32Array: SetSint32Array(static_cast<const int32_t *>(other.mArray), other.mCount); break;
+    case kTypeUint64Array: SetUint64Array(static_cast<const uint64_t *>(other.mArray), other.mCount); break;
+    case kTypeSint64Array: SetSint64Array(static_cast<const int64_t *>(other.mArray), other.mCount); break;
+    case kTypeFloat32Array: SetFloat32Array(static_cast<const float *>(other.mArray), other.mCount); break;
+    case kTypeFloat64Array: SetFloat64Array(static_cast<const double *>(other.mArray), other.mCount); break;
+    case kTypeCharArray: SetCharArray(static_cast<const char *>(other.mArray), other.mCount); break;
+    case kTypeRZUnicodeCharArray: SetRZUnicodeCharArray(static_cast<const uint16_t *>(other.mArray), other.mCount); break;
+    case kTypeRZCharArray: SetRZCharArray(static_cast<const char *>(other.mArray), other.mCount); break;
+    case kTypeVoidPtrArray: SetVoidPtrArray(static_cast<void *const *>(other.mArray), other.mCount); break;
     default: Clear(); break; // empty, and the tags with no kind
     }
     return *this;
@@ -269,21 +261,21 @@ bool cRZVariant::CopyFrom(const cIGZVariant &other)
     }
     // Arrays: the count first, then the other's buffer, then this variant's setter.
     switch (type) {
-    case 0x8000: { uint32_t n = other.GetCount(); SetVoidArray(source.GetVoidArray(), n); return true; }
-    case 0x8001: { uint32_t n = other.GetCount(); SetBoolArray(source.GetBoolArray(), n); return true; }
-    case 0x8002: { uint32_t n = other.GetCount(); SetUint8Array(source.GetUint8Array(), n); return true; }
-    case 0x8003: { uint32_t n = other.GetCount(); SetSint8Array(source.GetSint8Array(), n); return true; }
-    case 0x8004: { uint32_t n = other.GetCount(); SetUint16Array(source.GetUint16Array(), n); return true; }
-    case 0x8005: { uint32_t n = other.GetCount(); SetSint16Array(source.GetSint16Array(), n); return true; }
-    case 0x8006: { uint32_t n = other.GetCount(); SetUint32Array(source.GetUint32Array(), n); return true; }
-    case 0x8007: { uint32_t n = other.GetCount(); SetSint32Array(source.GetSint32Array(), n); return true; }
-    case 0x8008: { uint32_t n = other.GetCount(); SetUint64Array(source.GetUint64Array(), n); return true; }
-    case 0x8009: { uint32_t n = other.GetCount(); SetSint64Array(source.GetSint64Array(), n); return true; }
-    case 0x800a: { uint32_t n = other.GetCount(); SetFloat32Array(source.GetFloat32Array(), n); return true; }
-    case 0x800b: { uint32_t n = other.GetCount(); SetFloat64Array(source.GetFloat64Array(), n); return true; }
-    case 0x800c: { uint32_t n = other.GetCount(); SetCharArray(source.GetCharArray(), n); return true; }
-    case 0x800d: { uint32_t n = other.GetCount(); SetRZUnicodeCharArray(source.GetRZUnicodeCharArray(), n); return true; }
-    case 0x800e: { uint32_t n = other.GetCount(); SetRZCharArray(source.GetRZCharArray(), n); return true; }
+    case kTypeArray: { uint32_t n = other.GetCount(); SetVoidArray(source.GetVoidArray(), n); return true; }
+    case kTypeBoolArray: { uint32_t n = other.GetCount(); SetBoolArray(source.GetBoolArray(), n); return true; }
+    case kTypeUint8Array: { uint32_t n = other.GetCount(); SetUint8Array(source.GetUint8Array(), n); return true; }
+    case kTypeSint8Array: { uint32_t n = other.GetCount(); SetSint8Array(source.GetSint8Array(), n); return true; }
+    case kTypeUint16Array: { uint32_t n = other.GetCount(); SetUint16Array(source.GetUint16Array(), n); return true; }
+    case kTypeSint16Array: { uint32_t n = other.GetCount(); SetSint16Array(source.GetSint16Array(), n); return true; }
+    case kTypeUint32Array: { uint32_t n = other.GetCount(); SetUint32Array(source.GetUint32Array(), n); return true; }
+    case kTypeSint32Array: { uint32_t n = other.GetCount(); SetSint32Array(source.GetSint32Array(), n); return true; }
+    case kTypeUint64Array: { uint32_t n = other.GetCount(); SetUint64Array(source.GetUint64Array(), n); return true; }
+    case kTypeSint64Array: { uint32_t n = other.GetCount(); SetSint64Array(source.GetSint64Array(), n); return true; }
+    case kTypeFloat32Array: { uint32_t n = other.GetCount(); SetFloat32Array(source.GetFloat32Array(), n); return true; }
+    case kTypeFloat64Array: { uint32_t n = other.GetCount(); SetFloat64Array(source.GetFloat64Array(), n); return true; }
+    case kTypeCharArray: { uint32_t n = other.GetCount(); SetCharArray(source.GetCharArray(), n); return true; }
+    case kTypeRZUnicodeCharArray: { uint32_t n = other.GetCount(); SetRZUnicodeCharArray(source.GetRZUnicodeCharArray(), n); return true; }
+    case kTypeRZCharArray: { uint32_t n = other.GetCount(); SetRZCharArray(source.GetRZCharArray(), n); return true; }
     }
     // A pointer array (0x800f) and the tags with no kind: this variant is erased and the copy fails.
     Clear();
@@ -406,8 +398,7 @@ void cRZVariant::SetValVoidPtr(void *value) { StoreVoidPtr(value); }
 
 bool cRZVariant::CreateValString(cIGZString **out, uint32_t flags, char separator)
 {
-    cRZString *text = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    text->Construct();
+    cRZString *text = new cRZString();
     cIGZString *face = text->AsInterface();
     face->AddRef();
     if (TextOf(*face, flags, separator)) {
@@ -423,14 +414,16 @@ bool cRZVariant::GetValString(cIGZString &text, uint32_t flags, char separator) 
 
 bool cRZVariant::TextOf(cIGZString &text, uint32_t flags, char separator)
 {
-    if (mType == 0x800e) {
+    if (mType == kTypeRZCharArray) {
         text.FromChar(static_cast<const char *>(mArray), mCount);
         return true;
     }
     if (mType == kTypeUnknown) {
-        // No null test: an unknown variant holding null crashes here, as the original.
-        cIGZString *string;
-        if (mUnknown->QueryInterface(kIIDString, reinterpret_cast<void **>(&string))) {
+        // ORIGINAL-BUG: no null test, so an unknown variant holding null (StoreUnknown accepts one) crashes here when
+        // its text is asked for (0x9cb791).
+        void *raw = nullptr;
+        if (mUnknown->QueryInterface(kIIDString, &raw)) {
+            cIGZString *string = static_cast<cIGZString *>(raw);
             const uint32_t size = string->Strlen();
             text.FromChar(string->Data(), size);
             string->Release();
@@ -438,9 +431,9 @@ bool cRZVariant::TextOf(cIGZString &text, uint32_t flags, char separator)
         }
     }
     // ORIGINAL-BUG: the text is written, but the result is false for every other kind (CreateValString then frees it).
-    LocalString formatted;
-    ToString(this, &formatted.s, flags, separator);
-    text.FromChar(formatted.s.mString.c_str(), static_cast<uint32_t>(formatted.s.mString.size()));
+    cRZString formatted;
+    ToString(this, &formatted, flags, separator);
+    text.FromChar(formatted.mString.c_str(), static_cast<uint32_t>(formatted.mString.size()));
     return false;
 }
 
@@ -454,7 +447,7 @@ void cRZVariant::StoreText(const cIGZString &text)
 
 bool cRZVariant::SetFromString(const cIGZString &text, uint32_t type, uint32_t count, char separator)
 {
-    if (type == 0x800e) {
+    if (type == kTypeRZCharArray) {
         Erase();
         SetValString(text);
         return true;
@@ -466,35 +459,35 @@ bool cRZVariant::SetFromString(const cIGZString &text, uint32_t type, uint32_t c
 bool cRZVariant::IsTrueText(const cRZString *text)
 {
     const cIGZString *face = text->AsInterface();
-    return !(face->IsEqual(Text(kTextF), 1, false) || face->IsEqual(Text(kTextFalse), 5, false) ||
-             face->IsEqual(Text(kTextZero), 1, false));
+    return !(face->IsEqual(TextF(), 1, false) || face->IsEqual(TextFalse(), 5, false) ||
+             face->IsEqual(TextZero(), 1, false));
 }
 
-void cRZVariant::ParsePointer(const cRZString *text, void *out)
+void cRZVariant::ParsePointer(const cRZString *text, void **out)
 {
-    *static_cast<uint32_t *>(out) = hexparse::ParseHex32(text->mString.c_str());
+    *out = std::bit_cast<void *>(hexparse::ParseHex32(text->mString.c_str())); // the text is the address (Win32: 32 bits)
 }
 
 void cRZVariant::FormatPointer(const void *pointer, cRZString *text)
 {
-    text->AsInterface()->Sprintf(Text(kFormatPointer), pointer);
+    text->AsInterface()->Sprintf(PointerFormat(), pointer);
 }
 
 bool cRZVariant::ParseScalar(const cIGZString &text, uint32_t type)
 {
     Erase();
-    if (type == 0x800e) {
+    if (type == kTypeRZCharArray) {
         SetValString(text);
         return true;
     }
     if (type & kTypeArray) return false;
-    LocalString trimmed(text);
-    reinterpret_cast<cRZIniStringHelpers *>(&trimmed.s)->TrimBoth();
+    cRZString trimmed(text);
+    rzini::TrimBoth(trimmed);
     if (text.Strlen() == 0 || type > kTypeUnknown) return false;
-    const char *chars = trimmed.s.mString.c_str();
+    const char *chars = trimmed.mString.c_str();
     switch (type) {
     case kTypeEmpty: break;
-    case kTypeBool: StoreBool(IsTrueText(&trimmed.s)); break;
+    case kTypeBool: StoreBool(IsTrueText(&trimmed)); break;
     case kTypeUint8: StoreUint8(static_cast<uint8_t>(StringKeyParser::ParseNumber(chars))); break;
     case kTypeSint8: StoreSint8(static_cast<int8_t>(StringKeyParser::ParseNumber(chars))); break;
     case kTypeUint16: StoreUint16(static_cast<uint16_t>(StringKeyParser::ParseNumber(chars))); break;
@@ -509,14 +502,14 @@ bool cRZVariant::ParseScalar(const cIGZString &text, uint32_t type)
     case kTypeRZUnicodeChar: StoreRZUnicodeChar(static_cast<uint16_t>(static_cast<int16_t>(chars[0]))); break;
     case kTypeRZChar: StoreRZChar(chars[0]); break;
     case kTypeVoidPtr:
-        ParsePointer(&trimmed.s, &mVoidPtr);
+        ParsePointer(&trimmed, &mVoidPtr);
         mType = kTypeVoidPtr;
         break;
     case kTypeUnknown: {
         // The parsed number is taken for an object and AddRef'd.
-        cIGZUnknown *pointer = nullptr;
-        ParsePointer(&trimmed.s, &pointer);
-        StoreUnknown(pointer);
+        void *pointer = nullptr;
+        ParsePointer(&trimmed, &pointer);
+        StoreUnknown(static_cast<cIGZUnknown *>(pointer));
         break;
     }
     }
@@ -526,10 +519,10 @@ bool cRZVariant::ParseScalar(const cIGZString &text, uint32_t type)
 bool cRZVariant::ParseArray(const cIGZString &text, uint32_t type, uint32_t count, char separator)
 {
     Erase();
-    if (type == 0x800e || !(type & kTypeArray)) return false;
-    LocalString trimmed(text);
-    reinterpret_cast<cRZIniStringHelpers *>(&trimmed.s)->TrimBoth();
-    const std::string &whole = trimmed.s.mString;
+    if (type == kTypeRZCharArray || !(type & kTypeArray)) return false;
+    cRZString trimmed(text);
+    rzini::TrimBoth(trimmed);
+    const std::string &whole = trimmed.mString;
     if (whole.empty()) {
         if (count != 0) return false;
         mCount = 0;
@@ -540,104 +533,41 @@ bool cRZVariant::ParseArray(const cIGZString &text, uint32_t type, uint32_t coun
     const uint32_t parts = separators + 1;
     const uint32_t wanted = count ? count : parts;
 
-    // The pieces: a new[] array of cRZStrings (a count word before them), as the compiler builds one.
-    uint32_t bytes = parts > 0xffffffffu / sizeof(cRZString) ? 0xffffffffu : parts * uint32_t(sizeof(cRZString));
-    bytes = bytes > 0xffffffffu - 4 ? 0xffffffffu : bytes + 4;
-    uint32_t *block = static_cast<uint32_t *>(::operator new[](bytes));
-    *block = parts;
-    cRZString *pieces = reinterpret_cast<cRZString *>(block + 1);
-    for (uint32_t i = 0; i < parts; ++i) pieces[i].Construct();
+    // The pieces: a new[] array of cRZStrings (the compiler's count word before them; a size past 4 GB saturates), freed
+    // with delete[] on the way out (slot 33 with flags 3: every piece destroyed, the block freed).
+    const std::unique_ptr<cRZString[]> pieces(new cRZString[parts]);
 
     uint32_t found = parts;
     const uint32_t size = static_cast<uint32_t>(whole.size());
     bool result = false;
-    if (Split(whole.c_str(), size, separator, pieces, &found)) {
+    if (Split(whole.c_str(), size, separator, pieces.get(), &found)) {
         // Element i comes from piece i, or the last piece when there are fewer.
         auto piece = [&](uint32_t i) -> cRZString & { return pieces[i < parts ? i : separators]; };
         auto chars = [&](uint32_t i) { return piece(i).AsInterface()->ToChar(); };
         result = true;
         switch (type) {
-        case 0x8001: {
-            uint8_t *values = new uint8_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = IsTrueText(&piece(i));
-            SetBoolArray(values, wanted);
-            delete[] values;
+        case kTypeBoolArray:
+            StoreParsed(this, &cRZVariant::SetBoolArray, wanted, [&](uint32_t i) { return IsTrueText(&piece(i)); });
             break;
-        }
-        case 0x8002: {
-            uint8_t *values = new uint8_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<uint8_t>(std::atoi(chars(i)));
-            SetUint8Array(values, wanted);
-            delete[] values;
+        case kTypeUint8Array: StoreParsed(this, &cRZVariant::SetUint8Array, wanted, [&](uint32_t i) { return ParseInt32(chars(i)); }); break;
+        case kTypeSint8Array: StoreParsed(this, &cRZVariant::SetSint8Array, wanted, [&](uint32_t i) { return ParseInt32(chars(i)); }); break;
+        case kTypeUint16Array: StoreParsed(this, &cRZVariant::SetUint16Array, wanted, [&](uint32_t i) { return ParseInt32(chars(i)); }); break;
+        case kTypeSint16Array: StoreParsed(this, &cRZVariant::SetSint16Array, wanted, [&](uint32_t i) { return ParseInt32(chars(i)); }); break;
+        case kTypeUint32Array:
+            StoreParsed(this, &cRZVariant::SetUint32Array, wanted, [&](uint32_t i) { return StringKeyParser::ParseNumber(chars(i)); });
             break;
-        }
-        case 0x8003: {
-            int8_t *values = new int8_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<int8_t>(std::atoi(chars(i)));
-            SetSint8Array(values, wanted);
-            delete[] values;
+        case kTypeSint32Array: StoreParsed(this, &cRZVariant::SetSint32Array, wanted, [&](uint32_t i) { return ParseInt32(chars(i)); }); break;
+        case kTypeUint64Array: StoreParsed(this, &cRZVariant::SetUint64Array, wanted, [&](uint32_t i) { return ParseInt64(chars(i)); }); break;
+        case kTypeSint64Array: StoreParsed(this, &cRZVariant::SetSint64Array, wanted, [&](uint32_t i) { return ParseInt64(chars(i)); }); break;
+        case kTypeFloat32Array:
+            StoreParsed(this, &cRZVariant::SetFloat32Array, wanted, [&](uint32_t i) { return ParseStrtod(chars(i)); });
             break;
-        }
-        case 0x8004: {
-            uint16_t *values = new uint16_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<uint16_t>(std::atoi(chars(i)));
-            SetUint16Array(values, wanted);
-            delete[] values;
+        case kTypeFloat64Array:
+            StoreParsed(this, &cRZVariant::SetFloat64Array, wanted, [&](uint32_t i) { return ParseStrtod(chars(i)); });
             break;
-        }
-        case 0x8005: {
-            int16_t *values = new int16_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<int16_t>(std::atoi(chars(i)));
-            SetSint16Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x8006: {
-            uint32_t *values = new uint32_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = StringKeyParser::ParseNumber(chars(i));
-            SetUint32Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x8007: {
-            int32_t *values = new int32_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = std::atoi(chars(i));
-            SetSint32Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x8008: {
-            uint64_t *values = new uint64_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = ParseInt64(chars(i));
-            SetUint64Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x8009: {
-            int64_t *values = new int64_t[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<int64_t>(ParseInt64(chars(i)));
-            SetSint64Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x800a: {
-            float *values = new float[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = static_cast<float>(ParseStrtod(chars(i)));
-            SetFloat32Array(values, wanted);
-            delete[] values;
-            break;
-        }
-        case 0x800b: {
-            double *values = new double[wanted];
-            for (uint32_t i = 0; i < wanted; ++i) values[i] = ParseStrtod(chars(i));
-            SetFloat64Array(values, wanted);
-            delete[] values;
-            break;
-        }
         default: result = false; break; // the untyped, character and pointer arrays
         }
     }
-    pieces->DeletingDestruct(3); // every piece destroyed, the block freed
     return result;
 }
 
@@ -677,12 +607,12 @@ bool cRZVariant::IsEqual(const cIGZVariant &other)
     cIGZVariant &source = const_cast<cIGZVariant &>(other);
     const uint32_t otherType = other.GetType();
     if (GetType() != otherType) return false;
-    if (GetType() == 0x800e) {
+    if (GetType() == kTypeRZCharArray) {
         // Both as text (slot 56, no flags, ' ' between elements), compared as strings.
-        LocalString mine, theirs;
-        GetValString(*mine.s.AsInterface(), 0, ' ');
-        source.GetValString(*theirs.s.AsInterface(), 0, ' ');
-        return mine.s.mString == theirs.s.mString;
+        cRZString mine, theirs;
+        GetValString(*mine.AsInterface(), 0, ' ');
+        source.GetValString(*theirs.AsInterface(), 0, ' ');
+        return mine.mString == theirs.mString;
     }
     if (GetType() & kTypeArray) {
         const uint32_t otherCount = other.GetCount();
@@ -780,47 +710,55 @@ cIGZUnknown *cRZVariant::AsUnknown() const { return mUnknown; }
 
 void cRZVariant::StoreArray(const void *values, uint32_t count, uint16_t tag, uint32_t size, bool needValues)
 {
-    const uint32_t bytes = count * size; // wraps, as the original's shift
+    // The original's byte count is a shift that wraps for a count no buffer can hold, leaving a short buffer under a
+    // huge count; we refuse such a count instead (no caller passes one).
+    if (count > UINT32_MAX / size) throw std::bad_array_new_length();
+    const uint32_t bytes = count * size;
     if (mType == tag && mCount == count && mArray && (values || !needValues)) {
-        std::memcpy(mArray, values, bytes);
+        // The buffer is kept. A null `values` (SetValVoid's) leaves it as it is; the original copies from null, a
+        // crash on any non-empty buffer.
+        if (values) std::memcpy(mArray, values, bytes);
         return;
     }
     Clear();
     mArray = ::operator new[](bytes);
+    // Without values the original leaves the new buffer uninitialised; we zero it (no reader can rely on the old
+    // heap bytes).
     if (values) std::memcpy(mArray, values, bytes);
+    else std::memset(mArray, 0, bytes);
     mCount = count;
     mType = tag;
 }
 
-void cRZVariant::SetBoolArray(const uint8_t *values, uint32_t count) { StoreArray(values, count, 0x8001, 1); }
+void cRZVariant::SetBoolArray(const uint8_t *values, uint32_t count) { StoreArray(values, count, kTypeBoolArray, 1); }
 uint8_t *cRZVariant::GetBoolArray() { return static_cast<uint8_t *>(mArray); }
-void cRZVariant::SetUint8Array(const uint8_t *values, uint32_t count) { StoreArray(values, count, 0x8002, 1); }
+void cRZVariant::SetUint8Array(const uint8_t *values, uint32_t count) { StoreArray(values, count, kTypeUint8Array, 1); }
 uint8_t *cRZVariant::GetUint8Array() { return static_cast<uint8_t *>(mArray); }
-void cRZVariant::SetSint8Array(const int8_t *values, uint32_t count) { StoreArray(values, count, 0x8003, 1); }
+void cRZVariant::SetSint8Array(const int8_t *values, uint32_t count) { StoreArray(values, count, kTypeSint8Array, 1); }
 int8_t *cRZVariant::GetSint8Array() { return static_cast<int8_t *>(mArray); }
-void cRZVariant::SetUint16Array(const uint16_t *values, uint32_t count) { StoreArray(values, count, 0x8004, 2); }
+void cRZVariant::SetUint16Array(const uint16_t *values, uint32_t count) { StoreArray(values, count, kTypeUint16Array, 2); }
 uint16_t *cRZVariant::GetUint16Array() { return static_cast<uint16_t *>(mArray); }
-void cRZVariant::SetSint16Array(const int16_t *values, uint32_t count) { StoreArray(values, count, 0x8005, 2); }
+void cRZVariant::SetSint16Array(const int16_t *values, uint32_t count) { StoreArray(values, count, kTypeSint16Array, 2); }
 int16_t *cRZVariant::GetSint16Array() { return static_cast<int16_t *>(mArray); }
-void cRZVariant::SetUint32Array(const uint32_t *values, uint32_t count) { StoreArray(values, count, 0x8006, 4); }
+void cRZVariant::SetUint32Array(const uint32_t *values, uint32_t count) { StoreArray(values, count, kTypeUint32Array, 4); }
 uint32_t *cRZVariant::GetUint32Array() { return static_cast<uint32_t *>(mArray); }
-void cRZVariant::SetSint32Array(const int32_t *values, uint32_t count) { StoreArray(values, count, 0x8007, 4); }
+void cRZVariant::SetSint32Array(const int32_t *values, uint32_t count) { StoreArray(values, count, kTypeSint32Array, 4); }
 int32_t *cRZVariant::GetSint32Array() { return static_cast<int32_t *>(mArray); }
-void cRZVariant::SetUint64Array(const uint64_t *values, uint32_t count) { StoreArray(values, count, 0x8008, 8); }
+void cRZVariant::SetUint64Array(const uint64_t *values, uint32_t count) { StoreArray(values, count, kTypeUint64Array, 8); }
 uint64_t *cRZVariant::GetUint64Array() { return static_cast<uint64_t *>(mArray); }
-void cRZVariant::SetSint64Array(const int64_t *values, uint32_t count) { StoreArray(values, count, 0x8009, 8); }
+void cRZVariant::SetSint64Array(const int64_t *values, uint32_t count) { StoreArray(values, count, kTypeSint64Array, 8); }
 int64_t *cRZVariant::GetSint64Array() { return static_cast<int64_t *>(mArray); }
-void cRZVariant::SetFloat32Array(const float *values, uint32_t count) { StoreArray(values, count, 0x800a, 4); }
+void cRZVariant::SetFloat32Array(const float *values, uint32_t count) { StoreArray(values, count, kTypeFloat32Array, 4); }
 float *cRZVariant::GetFloat32Array() { return static_cast<float *>(mArray); }
-void cRZVariant::SetFloat64Array(const double *values, uint32_t count) { StoreArray(values, count, 0x800b, 8); }
+void cRZVariant::SetFloat64Array(const double *values, uint32_t count) { StoreArray(values, count, kTypeFloat64Array, 8); }
 double *cRZVariant::GetFloat64Array() { return static_cast<double *>(mArray); }
-void cRZVariant::SetCharArray(const char *values, uint32_t count) { StoreArray(values, count, 0x800c, 1); }
+void cRZVariant::SetCharArray(const char *values, uint32_t count) { StoreArray(values, count, kTypeCharArray, 1); }
 char *cRZVariant::GetCharArray() { return static_cast<char *>(mArray); }
-void cRZVariant::SetRZUnicodeCharArray(const uint16_t *values, uint32_t count) { StoreArray(values, count, 0x800d, 2); }
+void cRZVariant::SetRZUnicodeCharArray(const uint16_t *values, uint32_t count) { StoreArray(values, count, kTypeRZUnicodeCharArray, 2); }
 uint16_t *cRZVariant::GetRZUnicodeCharArray() { return static_cast<uint16_t *>(mArray); }
-void cRZVariant::SetRZCharArray(const char *values, uint32_t count) { StoreArray(values, count, 0x800e, 1); }
+void cRZVariant::SetRZCharArray(const char *values, uint32_t count) { StoreArray(values, count, kTypeRZCharArray, 1); }
 char *cRZVariant::GetRZCharArray() { return static_cast<char *>(mArray); }
-void cRZVariant::SetVoidPtrArray(void *const *values, uint32_t count) { StoreArray(values, count, 0x800f, 4); }
+void cRZVariant::SetVoidPtrArray(void *const *values, uint32_t count) { StoreArray(values, count, kTypeVoidPtrArray, 4); }
 void **cRZVariant::GetVoidPtrArray() { return static_cast<void **>(mArray); }
 void cRZVariant::SetVoidArray(const void *data, uint32_t size) { StoreArray(data, size, kTypeArray, 1); }
 void *cRZVariant::GetVoidArray() { return mArray; }
@@ -832,8 +770,8 @@ bool cRZVariant::Convert(const cRZVariant *from, cRZVariant *to)
     const auto numeric = [](uint16_t tag) { return static_cast<uint16_t>(tag - 1) <= 0xd; };
     if (!numeric(from->mType) || !numeric(to->mType)) {
         // As text: ToString with no flags, then FromString's parse into `to`'s kind.
-        LocalString text;
-        return ToString(from, &text.s, 0, ' ') && FromString(&text.s, to);
+        cRZString text;
+        return ToString(from, &text, 0, ' ') && FromString(&text, to);
     }
     const uint16_t kind = to->mType;
     if (kind == kTypeFloat64) return ToFloat64(from, to);
@@ -898,8 +836,8 @@ bool cRZVariant::ToInt64(const cRZVariant *from, cRZVariant *to)
     case kTypeUint32: value = from->mUint32; kind = kTypeUint64; break;
     case kTypeUint64: value = from->mSint64; kind = kTypeUint64; break;
     case kTypeSint64: value = from->mSint64; break;
-    case kTypeFloat32: value = static_cast<int64_t>(from->mFloat32); break;
-    case kTypeFloat64: value = static_cast<int64_t>(from->mFloat64); break;
+    case kTypeFloat32: value = TruncateToInt64(from->mFloat32); break;
+    case kTypeFloat64: value = TruncateToInt64(from->mFloat64); break;
     case kTypeRZUnicodeChar: value = from->mUint16; break;
     default: value = from->mSint32; break; // sint32, and the kinds with no integer (read as one anyway)
     }
@@ -908,23 +846,45 @@ bool cRZVariant::ToInt64(const cRZVariant *from, cRZVariant *to)
     return true;
 }
 
+template <class T, class Wide>
+void cRZVariant::FormatElements(const cRZVariant *from, const char *format, char separator, cRZString *text)
+{
+    const T *values = static_cast<const T *>(from->mArray);
+    for (uint32_t i = 0; i < from->mCount; ++i) {
+        cRZString piece;
+        piece.Sprintf(format, static_cast<Wide>(values[i]));
+        text->mString.append(piece.mString);
+        if (i < from->mCount - 1) text->mString.push_back(separator);
+    }
+}
+
+// The instantiations the game has (the hook table and the tests take their addresses).
+template void cRZVariant::FormatElements<uint8_t, uint32_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<int8_t, int32_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<uint16_t, uint32_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<int16_t, int32_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<uint32_t, uint32_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<uint64_t, uint64_t>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<float, double>(const cRZVariant *, const char *, char, cRZString *);
+template void cRZVariant::FormatElements<double, double>(const cRZVariant *, const char *, char, cRZString *);
+
 bool cRZVariant::ToString(const cRZVariant *from, cRZString *text, uint32_t flags, char separator)
 {
     const bool hex = (flags & 1) != 0;
-    const char *formatU8 = Text(hex ? kFormatHex8 : kFormatUnsigned);
-    const char *formatS8 = Text(hex ? kFormatHex8 : kFormatSigned);
-    const char *formatU16 = Text(hex ? kFormatHex16 : kFormatUnsigned);
-    const char *formatS16 = Text(hex ? kFormatHex16 : kFormatSigned);
-    const char *formatU32 = Text(hex ? kFormatHex32 : kFormatUnsigned);
-    const char *formatS32 = Text(hex ? kFormatHex32 : kFormatSigned);
+    const char *formatU8 = hex ? FormatHex8() : FormatUnsigned();
+    const char *formatS8 = hex ? FormatHex8() : FormatSigned();
+    const char *formatU16 = hex ? FormatHex16() : FormatUnsigned();
+    const char *formatS16 = hex ? FormatHex16() : FormatSigned();
+    const char *formatU32 = hex ? FormatHex32() : FormatUnsigned();
+    const char *formatS32 = hex ? FormatHex32() : FormatSigned();
     cIGZString *face = text->AsInterface();
     std::string &out = text->mString;
     out.clear();
     switch (from->mType) {
     case kTypeEmpty: break;
     case kTypeBool:
-        if (flags & 2) out.assign(Text(from->mBool ? kTextTrueWord : kTextFalseWord));
-        else out.assign(Text(from->mBool ? kTextOne : kTextZero));
+        if (flags & 2) out.assign(from->mBool ? TextTrueWord() : TextFalseWord());
+        else out.assign(from->mBool ? TextOne() : TextZero());
         break;
     case kTypeUint8: face->Sprintf(formatU8, uint32_t(from->mUint8)); break;
     case kTypeSint8: face->Sprintf(formatS8, int32_t(from->mSint8)); break;
@@ -932,7 +892,8 @@ bool cRZVariant::ToString(const cRZVariant *from, cRZString *text, uint32_t flag
     case kTypeSint16: face->Sprintf(formatS16, int32_t(from->mSint16)); break;
     case kTypeUint32: face->Sprintf(formatU32, from->mUint32); break;
     case kTypeSint32: face->Sprintf(formatS32, from->mSint32); break;
-    case kTypeUint64: case kTypeSint64: face->Sprintf(Text(kFormatUint64), from->mUint64); break;
+    // ORIGINAL-BUG: both 64-bit kinds print through "%llu", so a negative sint64 shows as a huge unsigned number.
+    case kTypeUint64: case kTypeSint64: face->Sprintf(FormatUint64(), from->mUint64); break;
     case kTypeFloat32: case kTypeFloat64: {
         char digits[0x40];
         const double value = from->mType == kTypeFloat32 ? double(from->mFloat32) : from->mFloat64;
@@ -944,15 +905,17 @@ bool cRZVariant::ToString(const cRZVariant *from, cRZString *text, uint32_t flag
     case kTypeRZUnicodeChar: out = from->mRZUnicodeChar <= 0xff ? char(from->mRZUnicodeChar) : '?'; break;
     case kTypeVoidPtr: FormatPointer(from->mVoidPtr, text); break;
     case kTypeUnknown: {
-        cIGZString *string = nullptr;
-        if (from->mUnknown && from->mUnknown->QueryInterface(kIIDString, reinterpret_cast<void **>(&string)))
+        void *raw = nullptr;
+        const bool isString = from->mUnknown && from->mUnknown->QueryInterface(kIIDString, &raw);
+        cIGZString *string = static_cast<cIGZString *>(raw);
+        if (isString)
             *face = *string;
         else
             FormatPointer(from->mUnknown, text);
         if (string) string->Release();
         break;
     }
-    case 0x8001: {
+    case kTypeBoolArray: {
         const uint8_t *values = static_cast<const uint8_t *>(from->mArray);
         for (uint32_t i = 0; i < from->mCount; ++i) {
             out.push_back(values[i] != 0 ? '1' : '0');
@@ -960,35 +923,39 @@ bool cRZVariant::ToString(const cRZVariant *from, cRZString *text, uint32_t flag
         }
         break;
     }
-    case 0x8002: FormatElements<uint8_t, uint32_t>(from, formatU8, separator, text); break;
-    case 0x8003: FormatElements<int8_t, int32_t>(from, formatS8, separator, text); break;
-    case 0x8004: FormatElements<uint16_t, uint32_t>(from, formatU16, separator, text); break;
-    case 0x8005: FormatElements<int16_t, int32_t>(from, formatS16, separator, text); break;
-    case 0x8006: FormatElements<uint32_t, uint32_t>(from, formatU32, separator, text); break;
-    case 0x8007: FormatElements<uint32_t, uint32_t>(from, formatS32, separator, text); break;
-    case 0x8008: case 0x8009: FormatElements<uint64_t, uint64_t>(from, Text(kFormatUint64), separator, text); break;
-    case 0x800a: FormatElements<float, double>(from, Text(kFormatFloat), separator, text); break;
-    case 0x800b: FormatElements<double, double>(from, Text(kFormatFloat), separator, text); break;
-    case 0x800c: case 0x800e:
+    case kTypeUint8Array: FormatElements<uint8_t, uint32_t>(from, formatU8, separator, text); break;
+    case kTypeSint8Array: FormatElements<int8_t, int32_t>(from, formatS8, separator, text); break;
+    case kTypeUint16Array: FormatElements<uint16_t, uint32_t>(from, formatU16, separator, text); break;
+    case kTypeSint16Array: FormatElements<int16_t, int32_t>(from, formatS16, separator, text); break;
+    case kTypeUint32Array: FormatElements<uint32_t, uint32_t>(from, formatU32, separator, text); break;
+    case kTypeSint32Array: FormatElements<uint32_t, uint32_t>(from, formatS32, separator, text); break;
+    // ORIGINAL-BUG: as the scalars, a sint64 array's negative elements print unsigned ("%llu").
+    case kTypeUint64Array: case kTypeSint64Array: FormatElements<uint64_t, uint64_t>(from, FormatUint64(), separator, text); break;
+    case kTypeFloat32Array: FormatElements<float, double>(from, FormatFloat(), separator, text); break;
+    case kTypeFloat64Array: FormatElements<double, double>(from, FormatFloat(), separator, text); break;
+    case kTypeCharArray: case kTypeRZCharArray:
         if (from->mArray) out.assign(static_cast<const char *>(from->mArray), from->mCount);
         else out.clear();
         break;
-    case 0x800d:
+    case kTypeRZUnicodeCharArray:
         if (from->mArray) {
-            const std::u16string wide(static_cast<const char16_t *>(from->mArray), from->mCount);
+            const uint16_t *units = static_cast<const uint16_t *>(from->mArray); // the setter's unit type
+            const std::u16string wide(units, units + from->mCount);
             appbase::AssignNarrowed(&wide, text);
         } else {
             out.clear();
         }
         break;
-    case 0x800f: out.resize(0); break;
-    case 0x8010: {
+    case kTypeVoidPtrArray: out.resize(0); break;
+    case kTypeUnknownArray: {
         // A pointer "array" (only the bytes constructor makes one): its first pointer, as for an unknown.
         void *const *values = static_cast<void *const *>(from->mArray);
         if (values && from->mCount != 0) {
             cIGZUnknown *first = static_cast<cIGZUnknown *>(values[0]);
-            cIGZString *string = nullptr;
-            if (first && first->QueryInterface(kIIDString, reinterpret_cast<void **>(&string)))
+            void *raw = nullptr;
+            const bool isString = first && first->QueryInterface(kIIDString, &raw);
+            cIGZString *string = static_cast<cIGZString *>(raw);
+            if (isString)
                 *face = *string;
             else
                 FormatPointer(values[0], text);
@@ -1008,23 +975,23 @@ bool cRZVariant::FromString(const cRZString *text, cRZVariant *to)
     enum Kind { kSigned = 1, kUnsigned = 2, kDouble = 3 };
     const cIGZString *face = text->AsInterface();
     const std::string &chars = text->mString;
-    const auto startsWith = [&](const char *literal) { return face->Find(Text(literal), 0, true) == 0; };
+    const auto startsWith = [&](const char *literal) { return face->Find(literal, 0, true) == 0; };
     Kind kind;
     uint64_t u = 0;
     int64_t s = 0;
     double d = 0.0;
     const size_t size = chars.size();
-    if (size == 1 && startsWith(kTextT)) {
+    if (size == 1 && startsWith(TextT())) {
         kind = kUnsigned;
         u = 1;
-    } else if (size == 1 && startsWith(kTextF)) {
+    } else if (size == 1 && startsWith(TextF())) {
         kind = kUnsigned;
-    } else if (size == 4 && startsWith(kTextTrue)) {
+    } else if (size == 4 && startsWith(TextTrue())) {
         kind = kUnsigned;
         u = 1;
-    } else if (size == 5 && startsWith(kTextFalse)) {
+    } else if (size == 5 && startsWith(TextFalse())) {
         kind = kUnsigned;
-    } else if (size >= 3 && std::isxdigit(static_cast<int>(chars[2])) && startsWith(kTextHexPrefix)) {
+    } else if (size >= 3 && std::isxdigit(static_cast<unsigned char>(chars[2])) && startsWith(TextHexPrefix())) {
         kind = kUnsigned;
         u = ParseHex64(chars.c_str());
     } else {
@@ -1034,7 +1001,7 @@ bool cRZVariant::FromString(const cRZString *text, cRZVariant *to)
         const int length = static_cast<int>(size);
         for (int i = 0; i < length; ++i) {
             const char c = chars[i];
-            if (std::isdigit(static_cast<int>(c))) digit = true;
+            if (std::isdigit(static_cast<unsigned char>(c))) digit = true;
             if (c == '.') {
                 if (exponent) {
                     if (dotAfter) break;
@@ -1089,9 +1056,9 @@ bool cRZVariant::FromString(const cRZString *text, cRZVariant *to)
     const auto isTrue = [&]() -> uint8_t {
         return kind == kUnsigned ? u != 0 : kind == kSigned ? s != 0 : d != 0.0; // NaN is true
     };
-    // cvttsd2si (out of range: 0x80000000) and the CRT's 64-bit truncation.
-    const int32_t truncated = static_cast<int32_t>(d);
-    const uint32_t truncated64 = static_cast<uint32_t>(static_cast<int64_t>(d));
+    // cvttsd2si (out of range: 0x80000000) and the CRT's 64-bit truncation (the uint32 target's).
+    const int32_t truncated = TruncateToInt32(d);
+    const uint32_t truncated64 = static_cast<uint32_t>(TruncateToInt64(d));
 
     switch (to->mType) {
     case kTypeBool: to->SetValBool(isTrue()); break;
@@ -1102,7 +1069,7 @@ bool cRZVariant::FromString(const cRZString *text, cRZVariant *to)
     case kTypeUint32: to->SetValUint32(low32(static_cast<int32_t>(truncated64))); break;
     case kTypeSint32: to->SetValSint32(static_cast<int32_t>(low32(truncated))); break;
     case kTypeUint64: to->SetValUint64(all64(kind == kDouble ? DoubleToUint64(d) : 0)); break;
-    case kTypeSint64: to->SetValSint64(static_cast<int64_t>(all64(kind == kDouble ? uint64_t(static_cast<int64_t>(d)) : 0))); break;
+    case kTypeSint64: to->SetValSint64(static_cast<int64_t>(all64(kind == kDouble ? uint64_t(TruncateToInt64(d)) : 0))); break;
     case kTypeFloat32: to->SetValFloat32(asFloat()); break;
     case kTypeFloat64: to->SetValFloat64(asDouble()); break;
     // ORIGINAL-BUG: the character kinds get 0, not the parsed value.
@@ -1111,45 +1078,53 @@ bool cRZVariant::FromString(const cRZString *text, cRZVariant *to)
     case kTypeRZChar: to->SetValRZChar(0); break;
     case kTypeVoidPtr: ParsePointer(text, &to->mVoidPtr); break;
     case kTypeUnknown: {
-        cIGZString *string = nullptr;
-        if (to->mUnknown && to->mUnknown->QueryInterface(kIIDString, reinterpret_cast<void **>(&string)))
+        void *raw = nullptr;
+        const bool isString = to->mUnknown && to->mUnknown->QueryInterface(kIIDString, &raw);
+        cIGZString *string = static_cast<cIGZString *>(raw);
+        if (isString)
             *string = *face;
         else
-            ParsePointer(text, &to->mUnknown); // ORIGINAL-BUG: the old unknown is not released (nor the new AddRef'd)
+        {
+            void *pointer = nullptr;
+            ParsePointer(text, &pointer);
+            to->mUnknown = static_cast<cIGZUnknown *>(pointer); // ORIGINAL-BUG: the old unknown is not released (nor the new AddRef'd)
+        }
         if (string) string->Release();
         break;
     }
-    case 0x8001: { uint8_t v = isTrue(); to->SetBoolArray(&v, 1); break; }
-    case 0x8002: { uint8_t v = static_cast<uint8_t>(low32(truncated)); to->SetUint8Array(&v, 1); break; }
-    case 0x8003: { int8_t v = static_cast<int8_t>(low32(truncated)); to->SetSint8Array(&v, 1); break; }
-    case 0x8004: { uint16_t v = static_cast<uint16_t>(low32(truncated)); to->SetUint16Array(&v, 1); break; }
-    case 0x8005: { int16_t v = static_cast<int16_t>(low32(truncated)); to->SetSint16Array(&v, 1); break; }
-    case 0x8006: { uint32_t v = low32(static_cast<int32_t>(truncated64)); to->SetUint32Array(&v, 1); break; }
-    case 0x8007: { int32_t v = static_cast<int32_t>(low32(truncated)); to->SetSint32Array(&v, 1); break; }
-    case 0x8008: { uint64_t v = all64(kind == kDouble ? DoubleToUint64(d) : 0); to->SetUint64Array(&v, 1); break; }
-    case 0x8009: {
-        int64_t v = static_cast<int64_t>(all64(kind == kDouble ? uint64_t(static_cast<int64_t>(d)) : 0));
+    case kTypeBoolArray: { uint8_t v = isTrue(); to->SetBoolArray(&v, 1); break; }
+    case kTypeUint8Array: { uint8_t v = static_cast<uint8_t>(low32(truncated)); to->SetUint8Array(&v, 1); break; }
+    case kTypeSint8Array: { int8_t v = static_cast<int8_t>(low32(truncated)); to->SetSint8Array(&v, 1); break; }
+    case kTypeUint16Array: { uint16_t v = static_cast<uint16_t>(low32(truncated)); to->SetUint16Array(&v, 1); break; }
+    case kTypeSint16Array: { int16_t v = static_cast<int16_t>(low32(truncated)); to->SetSint16Array(&v, 1); break; }
+    case kTypeUint32Array: { uint32_t v = low32(static_cast<int32_t>(truncated64)); to->SetUint32Array(&v, 1); break; }
+    case kTypeSint32Array: { int32_t v = static_cast<int32_t>(low32(truncated)); to->SetSint32Array(&v, 1); break; }
+    case kTypeUint64Array: { uint64_t v = all64(kind == kDouble ? DoubleToUint64(d) : 0); to->SetUint64Array(&v, 1); break; }
+    case kTypeSint64Array: {
+        int64_t v = static_cast<int64_t>(all64(kind == kDouble ? uint64_t(TruncateToInt64(d)) : 0));
         to->SetSint64Array(&v, 1);
         break;
     }
-    case 0x800a: { float v = asFloat(); to->SetFloat32Array(&v, 1); break; }
-    case 0x800b: { double v = asDouble(); to->SetFloat64Array(&v, 1); break; }
-    case 0x800c: {
-        const std::string copy = chars;
+    case kTypeFloat32Array: { float v = asFloat(); to->SetFloat32Array(&v, 1); break; }
+    case kTypeFloat64Array: { double v = asDouble(); to->SetFloat64Array(&v, 1); break; }
+    case kTypeCharArray: {
+        std::string copy;
+        rzstring::CopyText(text, &copy);
         to->SetCharArray(copy.c_str(), static_cast<uint32_t>(copy.size()));
         break;
     }
-    case 0x800d: {
-        // Each character widened with its sign (0x80..0xff become 0xff80..0xffff).
-        std::u16string wide;
-        for (int i = 0; i < static_cast<int>(chars.size()); ++i)
-            wide.push_back(static_cast<char16_t>(static_cast<int16_t>(chars[i])));
-        to->SetRZUnicodeCharArray(reinterpret_cast<const uint16_t *>(wide.c_str()), static_cast<uint32_t>(wide.size()));
+    case kTypeRZUnicodeCharArray: {
+        std::u16string wide; // each character widened with its sign
+        rzstring::CopyWidened(text, &wide);
+        // As the setter's unit type; the copied terminator keeps data() non-null for an empty string, as the original's
+        // c_str() was (StoreArray tells a null source from an empty one).
+        std::vector<uint16_t> units(wide.c_str(), wide.c_str() + wide.size() + 1);
+        to->SetRZUnicodeCharArray(units.data(), static_cast<uint32_t>(wide.size()));
         break;
     }
-    case 0x800e: to->SetRZCharArray(chars.c_str(), static_cast<uint32_t>(chars.size())); break;
-    case 0x800f: to->SetValVoidPtr(nullptr); break;
-    case 0x8010: to->SetValUnknown(nullptr); break;
+    case kTypeRZCharArray: to->SetRZCharArray(chars.c_str(), static_cast<uint32_t>(chars.size())); break;
+    case kTypeVoidPtrArray: to->SetValVoidPtr(nullptr); break;
+    case kTypeUnknownArray: to->SetValUnknown(nullptr); break;
     default:
         to->SetValSint32(0); // empty, and the tags with no kind
         return false;

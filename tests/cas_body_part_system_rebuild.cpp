@@ -5,7 +5,9 @@
 // linked objects are fake objects (slot 34 records the names, slot 56 hands out ids). The image's operator new / sized
 // delete (0x824632 / 0x824624) stand in for ours (the original's string assign allocates with them). Compared: the
 // result, every call, and the table afterwards (keys, sizes, every material name).
+#include "cas/cTSSkinBase.h"
 #include "cas_body_part_system.h"
+#include "code_patch.h"
 
 #include <map>
 #include <set>
@@ -185,7 +187,7 @@ Entry *__fastcall F_cf04b0(void *self, void *, uint32_t a, uint32_t b, uint32_t 
 }
 
 const char *gBuilt[6];
-const char *__fastcall F_cfb1d0(void *self, void *, const TMat *mat, uint32_t kind, uint32_t key, uint32_t age, uint32_t arg)
+const char *__fastcall F_cfb1d0(void *self, void *, const TMat *mat, uint32_t kind, uint32_t key, uint32_t age, uint8_t arg)
 {
     gEvents.push_back({0xcfb1d0, Rel(self), mat->tag, kind, key, age, arg, TextHash(mat->name.s.c_str())});
     return gBuilt[Pick() % 6];
@@ -222,10 +224,10 @@ DIFF_TEST(cTSCASBodyPartSystem_RebuildPartMaterials, 0xcfb830)
     vt.slots[52] = reinterpret_cast<const void *>(&Slot52);
     Env env(ctx);
     gStringVt = ctx.image.At<void>(0xd9b470);
-    Redirect r1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect r2(ctx, 0xcfb1d0, reinterpret_cast<const void *>(&F_cfb1d0));
-    Redirect r3(ctx, 0xcff0c0, reinterpret_cast<const void *>(&F_cff0c0));
-    Redirect r4(ctx, 0x4f8e50, reinterpret_cast<const void *>(&F_4f8e50));
+    EntryLookup r1(&F_cf04b0);
+    shape::StandIn r2(0xcfb1d0, &nTSCASCore::cTSCASBodyPartSystem::BuildPartMaterial, &F_cfb1d0);
+    shape::StandIn r3(0xcff0c0, &nTSCASCore::cTSCASLockedObject::Family, &F_cff0c0);
+    shape::StandIn r4{0x4f8e50, &nTSCASCore::GetZeroResourceKey, &F_4f8e50};
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
     gObjVt = {};

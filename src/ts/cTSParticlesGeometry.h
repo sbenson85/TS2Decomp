@@ -22,7 +22,7 @@ class cTSParticlesDescription;
 class cTSEffectCurve;
 class cTSParticlesEffect;
 
-class cTSParticlesGeometry final : public nGZSceneGraph::cIGeometryRender {
+class cTSParticlesGeometry : public nGZSceneGraph::cIGeometryRender {
 public:
     using cGeometryRenderContext = nGZSceneGraph::cGeometryRenderContext;
 
@@ -35,7 +35,7 @@ public:
     bool IsSupported(uint32_t what) override;               // 3: 0xbb9460, the declaration exists
     uint32_t *GetFlags() override { return &mFlags; }       // 4 (folded 0x142840)
     uint32_t *GetDrawInfo(uint32_t) override { return mDrawInfo; } // 5 (folded 0xa441a0)
-    uint32_t Prepare(uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; } // 6 (folded 0x18a5b0)
+    uint32_t Prepare(uint32_t, nGZSceneGraph::cGeometryRenderContext *, nGZGraphic4::cIVertexDeclarationDX *, uint32_t) override { return 0; } // 6 (folded 0x18a5b0)
     void Begin(uint32_t, cGeometryRenderContext *, uint32_t) override {}            // 7 (folded 0x377e0)
     uint32_t Render(uint32_t unused0, cGeometryRenderContext *context, uint8_t flag, uint32_t unused3) override; // 8: 0xbbdd50
 
@@ -51,7 +51,8 @@ public:
     nGZGraphic4::cIVertexFormat *mFormatRaw; // +0x40
     uint32_t mZeros2[3];                     // +0x44
     float mBoundsB[6];                       // +0x50
-    uint8_t mByte68;                         // +0x68 (1)
+    // UNKNOWN: +0x68 in cTSParticlesGeometry; set to 1 in constructor (0xbb4f30), never read in checked cTSParticlesGeometry methods
+    uint8_t mUnidentified68;                 // +0x68 (1)
     uint8_t mUnset69[3];                     // +0x69 (not written)
     nGZGraphic4::cIVertexFormat *mFormat;    // +0x6c counted
     nGZGraphic4::cIVertexDeclarationDX *mDeclaration; // +0x70 counted

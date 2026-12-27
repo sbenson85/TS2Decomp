@@ -1,7 +1,7 @@
 #pragma once
 // The composition Impl's CloneInto and its clone context (lane OR, scenegraph N0 part 3 step 4).
 //
-// CloneCompositionInto (0xa384f0) is the composition level's share of a node's Clone (slot 15): the object-graph part
+// cCompositionTreeNodeImpl::CloneInto (0xa384f0) is the composition level's share of a node's Clone (slot 15): the object-graph part
 // (extensions, tag) and the flags copied into the clone's Impl, the clone marked as not queued (flag 13) and stale (flag
 // 12), and under a deep clone (mode 1) each child cloned in turn and added to the clone. A deep clone shares one
 // cNodeCloneContext across the whole subtree: the caller's, or one made here that maps the source to the clone.
@@ -53,10 +53,7 @@ private:
     cICompositionTreeNode *mRoot;                                                               // +0x2c the root source
 };
 
-// 0xa384f0 (thiscall on the source's composition Impl, ret 0x14): the composition part of `source` cloned into `clone`
-// (whose Impl is `cloneImpl`); with mode 1 the children too, through `context` or a context of its own.
-void __fastcall CloneCompositionInto(cCompositionTreeNodeImpl *impl, void *edx, cICompositionTreeNode *source,
-                                     cICompositionTreeNode *clone, cCompositionTreeNodeImpl *cloneImpl, uint32_t mode,
-                                     cINodeCloneContext *context);
+// cCompositionTreeNodeImpl::CloneInto (0xa384f0) is declared with its class (sg/cCompositionTreeNodeImpl.h) and
+// defined in sg/cNodeCloneContext.cpp beside the context it makes.
 
 } // namespace nGZSceneGraph

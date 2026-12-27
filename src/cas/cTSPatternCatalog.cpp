@@ -1,20 +1,18 @@
-#include "rz/PathFileOps.h"
 #include "cas/cTSPatternCatalog.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
+#include "cas/cTSProductPatternFactory.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZPersistResourceFactory.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "ifaces/cIGZCOM.h"
 #include "ifaces/cIGZFrameWork.h"
-#include "ifaces/cIGZPersistDBSegment.h"
-#include "ifaces/cIGZPersistResource.h"
-#include "ifaces/cIGZPersistResourceManager.h"
-#include "ifaces/cITSPersistSystem.h"
-#include "ifaces/PersistResourceManager.h"
+#include "rz/PathFileOps.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
+#include "ts/cTSPersistSystem.h"
 
 #include <new>
 #include <vector>
@@ -41,45 +39,42 @@ constexpr uint32_t kKind6Iid = 0x4dcadb79;
 constexpr uint32_t kPatternResourceIid = 0xac8ce8f0; // what the loader asks the resource manager for
 constexpr uint32_t kDefaultGroup = 0x4c8cc5c0;       // AddPattern's group for a key without one
 
-// cTSProductPatternFactory as Init builds it inline (12 bytes, not ours): the cIGZPersistResourceFactory vtable (a dead
-// store), the cRZUnknown part at +4 (0x1b9052: vtable, zero count), then the class's two game vtables.
-struct PatternFactoryLayout {
-    const void *mVTable;      // +0x0 0xe91d0c
-    RZUnknownLayout mUnknown; // +0x4 0xe91d2c, count +8
-};
-static_assert(sizeof(PatternFactoryLayout) == 0xc, "PatternFactoryLayout layout");
-constexpr uint32_t kPersistResourceFactoryVTable = 0xda6718;
-constexpr uint32_t kPatternFactoryVTable = 0xe91d0c;
-constexpr uint32_t kPatternFactoryVTable4 = 0xe91d2c;
 constexpr uint32_t kFactoryKind = 0xaca74f79;
 constexpr uint32_t kFactoryTypes[] = {kFabricType, kKind3Type, kKind4Type, kKind5Type, kKind6Type};
+
+// cITSPatternEntryBase (vtable 0xeb4e84 on cTSProductPatternEntry): extends cIGZPersistResource with slot 12 (0xb7a6f0:
+// 16-byte GUID at +0x68) and slot 13 (0x46390: pattern kind 0..6).
+class cITSPatternEntryBase : public cIGZPersistResource {
+public:
+    virtual void *GetGuid(void *out) = 0;  // slot 12
+    virtual uint32_t GetPatternKind() = 0; // slot 13
+};
+
+// Typed face of a pattern entry (0xcca8e918 / 0xaca8ea02 / 0x2cb230aa / 0x6d619371 / 0x4dcadb79; vtable 0xeb4ef8):
+// slot 3 (0x2b6ed0) returns its underlying cITSPatternEntryBase resource.
+class cITSPatternEntry : public cIGZUnknown {
+public:
+    virtual cITSPatternEntryBase *GetResource() = 0; // slot 3
+};
 
 // The resource manager's keys (Load's list), from the allocator service.
 using KeyList = std::vector<PatternKey, GZServiceAllocator<PatternKey>>;
 
-const ::cGZPersistResourceKey *AsResourceKey(const PatternKey *key)
+const cGZPersistResourceKey *AsResourceKey(const PatternKey *key)
 {
-    return reinterpret_cast<const ::cGZPersistResourceKey *>(key);
+    return reinterpret_cast<const cGZPersistResourceKey *>(key);
 }
 
 // The framework's service `iid` (service 0x056b906e) into `held` (left empty without a framework).
 void GetPersistService(uint32_t iid, PatternRef &held)
 {
-    void *const framework = GetServiceObject();
-    if (framework) As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kPersistService, iid, held.AsPPVoid());
-}
-
-// A pattern's kind (its slot 13: 0..6), and the resource behind a pattern's typed face (that face's slot 3).
-uint32_t KindOf(void *pattern) { return RawSlot<13>(pattern); }
-void *ResourceOf(void *typed) { return RawSlot<3, void *>(typed); }
-const PatternKey *KeyOf(void *resource, PatternKey *buffer)
-{
-    return static_cast<const PatternKey *>(As<ifaces::cIGZPersistResource>(resource)->GetKey(buffer));
+    cIGZFrameWork *const framework = RZFramework();
+    if (framework) framework->GetSystemService(kPersistService, iid, held.AsPPVoid());
 }
 
 // The file operations RemovePattern makes on a segment's path (cdecl, a cIGZString): whether the file can be written
 // (0x1c2182), and its deletion (0x1c2e25).
-bool CanWriteFile(cRZString *path) { return OriginalFunction<bool(__cdecl *)(cRZString *), 0x1c2182>()(path); }
+bool CanWriteFile(cRZString *path) { return PathIsWritable(path->AsInterface()); }
 bool DeleteFileAt(cRZString *path) { return PathDelete(path->AsInterface()); }
 
 // The values of one kind's map appended to `out` (in instance order).
@@ -170,21 +165,17 @@ bool cTSPatternCatalog::Init()
     PatternRef manager;
     GetPersistService(kResourceManagerIid, manager);
     if (!manager.Get()) return false;
-    auto *factory = static_cast<PatternFactoryLayout *>(::operator new(sizeof(PatternFactoryLayout)));
-    factory->mVTable = GameAddress<void>(kPersistResourceFactoryVTable);
-    factory->mUnknown.Construct();
-    factory->mVTable = GameAddress<void>(kPatternFactoryVTable);
-    factory->mUnknown.mVTable = GameAddress<void>(kPatternFactoryVTable4);
-    auto *counted = reinterpret_cast<cIGZUnknown *>(factory);
-    counted->AddRef();
+    cIGZPersistResourceFactory *const factory = new cTSProductPatternFactory;
+    factory->AddRef();
     bool registered = true;
+    auto *const resources = static_cast<cIGZPersistResourceManager *>(manager.Get());
     for (uint32_t type : kFactoryTypes) {
-        if (!RawSlot<20, bool>(manager.Get(), kFactoryKind, type, static_cast<void *>(factory))) {
+        if (!resources->RegisterFactory(kFactoryKind, type, factory)) {
             registered = false;
             break;
         }
     }
-    counted->Release();
+    factory->Release();
     return registered;
 }
 
@@ -206,14 +197,14 @@ bool cTSPatternCatalog::AddPattern(void *pattern, void *segment)
 {
     PatternRef manager;
     GetPersistService(kResourceManagerIid, manager);
-    auto *resources = As<ifaces::cIGZPersistResourceManager>(manager.Get());
-    PatternKey key;
-    As<ifaces::cIGZPersistResource>(pattern)->GetKey(&key);
+    auto *const resources = static_cast<cIGZPersistResourceManager *>(manager.Get());
+    auto *const res = static_cast<cITSPatternEntryBase *>(pattern);
+    cGZPersistResourceKey key = res->GetKey();
     uint32_t instance = key.instance;
-    if (!instance) As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->CreateGuid(&instance);
+    if (!instance) GZCOM()->CreateGuid(&instance);
     key.instance = instance;
     if (!key.group) key.group = kDefaultGroup;
-    switch (KindOf(pattern)) {
+    switch (res->GetPatternKind()) {
     case 0:
     case 1:
     case 2: key.type = kFabricType; break;
@@ -225,16 +216,14 @@ bool cTSPatternCatalog::AddPattern(void *pattern, void *segment)
         if (!key.type) return false;
         break;
     }
-    void *target = segment;
-    if (!target) resources->FindSegmentWithKey(AsResourceKey(&key), &target);
-    if (!target) target = mDefaultSegment.Get();
-    if (As<ifaces::cIGZPersistDBSegment>(target)->TestForRecord(AsResourceKey(&key))) {
-        resources->ForgetResource(AsResourceKey(&key));
-    }
-    As<ifaces::cIGZPersistResource>(pattern)->SetKey(&key);
-    resources->CacheResource(static_cast<ifaces::cIGZPersistResource *>(pattern));
-    if (!RawSlot<13, bool>(manager.Get(), &key, target)) return false;
-    As<ifaces::cIGZPersistDBSegment>(target)->Flush();
+    auto *target = static_cast<cIGZPersistDBSegment *>(segment);
+    if (!target) resources->FindSegmentWithKey(key, &target);
+    if (!target) target = static_cast<cIGZPersistDBSegment *>(mDefaultSegment.Get());
+    if (target->TestForRecord(key)) resources->ForgetResource(key);
+    res->SetKey(key);
+    resources->CacheResource(res);
+    if (!resources->SaveResource(key, target)) return false;
+    target->Flush();
     return true;
 }
 
@@ -246,27 +235,25 @@ bool cTSPatternCatalog::RemovePattern(void *pattern)
 {
     PatternRef system;
     GetPersistService(kPersistSystemIid, system);
-    PatternKey key;
-    As<ifaces::cIGZPersistResource>(pattern)->GetKey(&key);
+    const cGZPersistResourceKey key = static_cast<cIGZPersistResource *>(pattern)->GetKey();
     if (!key.instance || !key.group) return false;
     PatternRef manager;
     GetPersistService(kResourceManagerIid, manager);
-    void *segment = nullptr;
-    As<ifaces::cIGZPersistResourceManager>(manager.Get())->FindSegmentWithKey(AsResourceKey(&key), &segment);
+    cIGZPersistDBSegment *segment = nullptr;
+    static_cast<cIGZPersistResourceManager *>(manager.Get())->FindSegmentWithKey(key, &segment);
     if (!segment) return false;
-    auto *file = As<ifaces::cIGZPersistDBSegment>(segment);
     cRZString path;
-    file->GetPath(&path);
-    if (file->IsOpen()) {
-        file->Close();
+    segment->GetPath(*path.AsInterface());
+    if (segment->IsOpen()) {
+        segment->Close();
         if (!CanWriteFile(&path)) return false;
-        file->Open(1, 0);
+        segment->Open(true, false);
     }
-    auto *persist = As<ifaces::cITSPersistSystem>(system.Get());
+    auto *const persist = static_cast<cITSPersistSystem *>(system.Get());
     persist->DeleteResource(&key);
-    persist->RegisterSegment(static_cast<ifaces::cIGZPersistDBSegment *>(segment));
-    persist->GetResourceManager()->RemoveSegment(segment);
-    file->Close();
+    persist->RegisterSegment(segment);
+    static_cast<cIGZPersistResourceManager *>(persist->GetResourceManager())->RemoveSegment(segment);
+    segment->Close();
     return DeleteFileAt(&path);
 }
 
@@ -281,7 +268,8 @@ uint32_t cTSPatternCatalog::Load()
     auto *filter = new cPatternFilter;
     filter->AddRef();
     KeyList keys;
-    As<ifaces::cIGZPersistResourceManager>(manager.Get())->GetResourceKeyList(&keys, reinterpret_cast<ifaces::cIGZPersistResourceKeyFilter *>(filter));
+    static_cast<cIGZPersistResourceManager *>(manager.Get())
+        ->GetResourceKeyList(reinterpret_cast<cIGZPersistResourceKeyList *>(&keys), filter);
     for (const PatternKey &key : keys) LoadKey(&key);
     const uint32_t count = mCount;
     mLoaded = true;
@@ -351,11 +339,12 @@ void cTSPatternCatalog::LoadKey(const PatternKey *key)
     PatternRef manager;
     GetPersistService(kResourceManagerIid, manager);
     PatternRef resource;
-    if (!As<ifaces::cIGZPersistResourceManager>(manager.Get())->GetResource(key, kPatternResourceIid, resource.AsPPVoid(), 0, 0)) {
+    if (!static_cast<uint8_t>(static_cast<cIGZPersistResourceManager *>(manager.Get())
+                                  ->GetResource(*AsResourceKey(key), kPatternResourceIid, resource.AsPPVoid(), 0, 0))) {
         return;
     }
     uint32_t iid;
-    const uint32_t kind = KindOf(resource.Get());
+    const uint32_t kind = static_cast<cITSPatternEntryBase *>(resource.Get())->GetPatternKind();
     switch (kind) {
     case 0:
     case 1:
@@ -380,19 +369,19 @@ void cTSPatternCatalog::LoadKey(const PatternKey *key)
 // 0xca0a60: the resource's slot 13 picks the map (1 or 2; any other files nothing); the count goes up either way.
 void cTSPatternCatalog::InsertKind12(void *typed)
 {
-    const uint32_t kind = KindOf(ResourceOf(typed));
+    auto *const entry = static_cast<cITSPatternEntry *>(typed);
+    const uint32_t kind = entry->GetResource()->GetPatternKind();
     if (kind == 1 || kind == 2) {
-        PatternKey buffer;
-        const uint32_t instance = KeyOf(ResourceOf(typed), &buffer)->instance;
-        (kind == 1 ? mKind1 : mKind2)[instance].Assign(static_cast<cIGZUnknown *>(typed));
+        const uint32_t instance = entry->GetResource()->GetKey().instance;
+        (kind == 1 ? mKind1 : mKind2)[instance].Assign(entry);
     }
     ++mCount;
 }
 
 void cTSPatternCatalog::InsertInto(PatternMap &map, void *typed)
 {
-    PatternKey buffer;
-    const uint32_t instance = KeyOf(ResourceOf(typed), &buffer)->instance;
-    map[instance].Assign(static_cast<cIGZUnknown *>(typed));
+    auto *const entry = static_cast<cITSPatternEntry *>(typed);
+    const uint32_t instance = entry->GetResource()->GetKey().instance;
+    map[instance].Assign(entry);
     ++mCount;
 }

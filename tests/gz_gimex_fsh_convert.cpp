@@ -8,8 +8,10 @@
 // pixel copies into a destination too small for the original's tile offsets (the reorderers get dimensions the tilings and the
 // interleave hold: multiples of the tile sizes, powers of two, whole swizzle pages); dimensions that make the original read past a buffer.
 #define NOMINMAX
+#include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
+#include "fuzz_helpers.h"
 #include "gz/Gimex.h"
 #include "gz/GimexFshConvert.h"
 
@@ -730,7 +732,7 @@ DIFF_TEST(GimexFshConvert_ReorderPlanes, kReorderPlanes)
 {
     using Fn = void(__cdecl *)(uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t);
     const Fn original = ctx.Original<Fn>(kReorderPlanes);
-    Fill fill(0x9113);
+    Fill fill(0x9113 + fuzz::SeedOffset());
     const int32_t formats[] = {0x17, 0x1f, 0x40, 0x79, 0x7a, 0x01, 0x00, 0x2a};
     const int32_t pow2[] = {2, 4, 8, 16, 32};
     for (int iter = 0; iter < 1500; ++iter) {
@@ -762,6 +764,55 @@ DIFF_TEST(GimexFshConvert_ReorderPlanes, kReorderPlanes)
         CHECK(ctx, a == b && blocks[0] == blocks[1] && frees[0] == frees[1],
               "ReorderPlanes iter %d (%d x %d, mode %d, format %#x): bytes %s (%lld/%zu vs %lld/%zu blocks/frees)", iter, width, height, mode, format,
               a == b ? "equal" : "differ", blocks[0], frees[0], blocks[1], frees[1]);
+    }
+}
+
+// The codecs' allocator (0x87da65) answering null for one plane of three. The game's throws instead, so its callers' null checks
+// never act there; they are the original's all the same: what was allocated is freed, and the planes are left as they were.
+namespace {
+
+int32_t gPlaneAllocations, gFailedAllocation;
+void *__stdcall AllocateOrFail(uint32_t size)
+{
+    return ++gPlaneAllocations == gFailedAllocation ? nullptr : ::operator new[](size);
+}
+
+} // namespace
+
+DIFF_TEST(GimexFshConvert_ReorderPlanesNoMemory, kReorderPlanes)
+{
+    using Fn = void(__cdecl *)(uint8_t *, int32_t, int32_t, int32_t, int32_t, int32_t);
+    const Fn original = ctx.Original<Fn>(kReorderPlanes);
+    shape::StandIn allocate(0x87da65, &gimex::Allocate, &AllocateOrFail);
+    Fill fill(0x9115 + fuzz::SeedOffset());
+    for (int iter = 0; iter < 200; ++iter) {
+        const int32_t width = 16 * fill.Range(1, 4), height = 8 * fill.Range(1, 6);
+        const int32_t failed = 1 + iter % 4; // the fourth never comes: every plane has its memory
+        std::vector<uint8_t> before(static_cast<size_t>(width) * height * 2 + 4096);
+        fill.Bytes(before);
+        std::vector<uint8_t> planes[2] = {before, before};
+        long long blocks[2];
+        size_t frees[2];
+        int32_t allocations[2];
+        for (int side = 0; side < 2; ++side) {
+            gPlaneAllocations = 0;
+            gFailedAllocation = failed;
+            difftest::AllocationCounter counter;
+            difftest::FreeRecorder recorder;
+            if (side == 0) original(planes[0].data() + 16, width, height, 0x17, 5, 0x5a5a5a5a);
+            else ReorderPlanes(planes[1].data() + 16, width, height, 0x17, 5);
+            recorder.Stop();
+            counter.Stop();
+            blocks[side] = counter.Blocks();
+            frees[side] = recorder.Count();
+            allocations[side] = gPlaneAllocations;
+        }
+        const int32_t made = failed < 4 ? failed : 3;
+        CHECK(ctx, planes[0] == planes[1] && blocks[0] == 0 && blocks[1] == 0 && frees[0] == frees[1] && allocations[0] == made &&
+                       allocations[1] == made && (failed == 4 || planes[0] == before),
+              "ReorderPlanes without memory for plane %d (iter %d, %d x %d): bytes %s, %lld / %lld blocks left, %zu / %zu frees, %d / %d allocations",
+              failed, iter, width, height, planes[0] == planes[1] ? "equal" : "differ", blocks[0], blocks[1], frees[0], frees[1],
+              allocations[0], allocations[1]);
     }
 }
 

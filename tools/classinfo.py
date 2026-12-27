@@ -7,7 +7,13 @@ Usage: python -I tools/classinfo.py cRZCriticalSection [--todo]   (unqualified n
        python -I tools/classinfo.py [cRZCriticalSection] --disasm SLOT|RVA [SLOT|RVA ...]
   --todo    list only functions not done yet (done: verified, trace-verified, replaced, library)
   --disasm  disassemble slots (by number, primary vtable: needs the class) or functions (by RVA),
-            without the class listing
+            without the class listing (tools/disasm.py RVA ... is the same)
+       python -I tools/classinfo.py --consts ADDR [COUNT] [--as f32|f64|u32|i32|u16|i16|u8]
+  --consts  COUNT values (default 1) of the type (default f32) read from the unpacked image at ADDR: an RVA, or a VA
+            as the disassembly shows it in an operand (`fld dword ptr [0xa0c1d2e4]`). One line each: RVA, VA, section,
+            the raw bytes as a little-endian hex word, and the value (floats: the shortest decimal that round-trips at
+            that width, a C literal for it, and the exact value). Facts for reading only: nothing from the image is
+            committed.
 """
 import argparse
 import json
@@ -26,9 +32,24 @@ def main():
     ap.add_argument("cls", nargs="?")
     ap.add_argument("--disasm", nargs="+")
     ap.add_argument("--todo", action="store_true")
+    ap.add_argument("--consts", nargs="+", metavar=("ADDR", "COUNT"),
+                    help="read constants from the image: ADDR (RVA or VA) [COUNT]")
+    ap.add_argument("--as", dest="kind", default="f32", choices=sorted(KINDS),
+                    help="type of the values --consts reads (default f32)")
     args = ap.parse_args()
+    if args.consts:
+        if args.cls or args.disasm or len(args.consts) > 2:
+            ap.error("--consts ADDR [COUNT] [--as TYPE], on its own")
+        try:
+            addr = int(args.consts[0], 0)
+            count = int(args.consts[1], 0) if len(args.consts) > 1 else 1
+        except ValueError:
+            ap.error("--consts ADDR [COUNT]: numbers (hex with 0x)")
+        for line in consts(addr, count, args.kind):
+            print(line)
+        return
     if not args.cls and not args.disasm:
-        ap.error("give a class, or --disasm with RVAs")
+        ap.error("give a class, or --disasm with RVAs, or --consts ADDR")
 
     classes = {c["name"]: c for c in map(json.loads, open(ROOT / "db/classes.jsonl"))}
     funcs = {f["rva"]: f for f in tsdb.functions()}
@@ -86,6 +107,71 @@ def main():
 
 
 _pe = []
+
+# --consts types: struct format, width in bytes.
+KINDS = {"f32": ("<f", 4), "f64": ("<d", 8), "u32": ("<I", 4), "i32": ("<i", 4), "u16": ("<H", 2), "i16": ("<h", 2),
+         "u8": ("<B", 1)}
+
+
+def shortest_float(value, kind):
+    """The shortest decimal string that reads back as the same `kind` (f32 or f64) value."""
+    import math
+    import struct
+    if math.isnan(value) or math.isinf(value):
+        return repr(value)
+    if kind == "f64":
+        return repr(value)
+    for digits in range(1, 10):
+        s = f"{value:.{digits}g}"
+        if struct.unpack("<f", struct.pack("<f", float(s)))[0] == value:
+            return s
+    return repr(value)
+
+
+def consts(addr, count, kind):
+    """Lines for --consts: `count` values of `kind` from the unpacked image at `addr` (an RVA, or a VA at or above the
+    image base)."""
+    import struct
+    from decimal import Decimal
+    import pefile
+    pe = pefile.PE(str(tsdb.unpacked_exe()), fast_load=True)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    rva = addr - base if addr >= base else addr
+    fmt, width = KINDS[kind]
+    out = []
+    if addr >= base:
+        out.append(f"{addr:#x} is a VA (image base {base:#x}): RVA {rva:#x}")
+    for i in range(count):
+        at = rva + i * width
+        sec = next((s for s in pe.sections if s.VirtualAddress <= at < s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData)), None)
+        if sec is None:
+            out.append(f"{at:#010x}: outside the image's sections")
+            break
+        name = sec.Name.rstrip(b"\0").decode("ascii", "replace")
+        if at + width > sec.VirtualAddress + sec.SizeOfRawData:
+            out.append(f"{at:#010x} (va {base + at:#x}, {name}): past the section's file data (uninitialised: zero in "
+                       "the image, written at run time)")
+            continue
+        raw = pe.get_data(at, width)
+        word = int.from_bytes(raw, "little")
+        value = struct.unpack(fmt, raw)[0]
+        text = f"{at:#010x} (va {base + at:#x}, {name}) {kind} 0x{word:0{width * 2}x} = "
+        if kind in ("f32", "f64"):
+            short = shortest_float(value, kind)
+            text += short
+            if kind == "f32" and short not in ("nan", "inf", "-inf"):
+                literal = short if any(c in short for c in ".e") else short + ".0"
+                text += f" ({literal}f)"
+            if short not in ("nan", "inf", "-inf"):
+                exact = str(Decimal(value))
+                if exact != short:
+                    text += f"; exactly {exact}" if len(exact) <= 80 else f"; about {value:.20e} (the exact value has {len(exact)} characters)"
+        else:
+            text += f"{value}" + (f" ({value:#x})" if value >= 10 or value < 0 else "")
+        if sec.Characteristics & 0x80000000:  # IMAGE_SCN_MEM_WRITE
+            text += f"   [{name} is writable: the value at load, the game may change it]"
+        out.append(text)
+    return out
 
 
 def one_line(rva, funcs, limit=10):

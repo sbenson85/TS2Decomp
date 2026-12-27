@@ -140,7 +140,7 @@ void DumpSet(Blob &b, void *face)
         if (type == gzany::kTypeString) {
             PushText(b, payload ? Slot<const char *>(reinterpret_cast<void *>(uintptr_t(payload)), 5) : "<null>");
         } else if (type == gzany::kTypeStringSet) {
-            const auto *set = static_cast<AnyStringSet *>(value);
+            const auto *set = static_cast<gz::AnyStringSet *>(value);
             b.push_back(uint32_t(set->mSet.size()));
             for (const GZString &member : set->mSet) PushText(b, member.c_str());
         } else if (type == gzany::kTypeBoolean) {
@@ -668,8 +668,8 @@ void CompareObject(difftest::Context &ctx)
                 alignas(8) uint8_t memory[sizeof(Xml)] = {};
                 Xml *x = reinterpret_cast<Xml *>(memory);
                 const uint32_t r = s == 0                ? ctx.Original<uint8_t(__thiscall *)(void *, void *, void *)>(gKind->keyFromString)(x, source.AsInterface(), keyOut)
-                                 : gKind->uint32Keys ? reinterpret_cast<Xml32 *>(x)->KeyFromString(source.AsInterface(), keyOut)
-                                                     : x->KeyFromString(source.AsInterface(), keyOut);
+                                 : gKind->uint32Keys ? reinterpret_cast<Xml32 *>(x)->KeyFromString(source.AsInterface(), &key32)
+                                                     : x->KeyFromString(source.AsInterface(), &key);
                 result[s] = {r & 0xff};
                 PushKey(result[s], key, key32);
                 source.Destruct();
@@ -763,7 +763,7 @@ void CompareAdapters(difftest::Context &ctx)
                 if (route == 0)
                     ctx.Original<void(__thiscall *)(void *, cRZString *, const void *)>(0x24204a)(x, &text, &key);
                 else if (route == 1)
-                    x->AssignRootName(&text, &key);
+                    x->AssignRootName(&text);
                 else
                     reinterpret_cast<ARoot>(&cGZPropertySetSerializerXmlUint32Adapters::AssignRootName)(x, nullptr, &text, &key);
                 PushString(result[route], text);

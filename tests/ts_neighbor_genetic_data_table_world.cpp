@@ -1,7 +1,8 @@
 #include "game_allocator.h"
 #include "ts_neighbor_genetic_data_table.h"
 #include "game/game.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
+#include "vt_pairs.h"
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include <algorithm>
@@ -261,12 +262,12 @@ uint8_t __fastcall WriterPut(Obj *, void *, uint32_t value)
     w.written.push_back(value);
     return !(w.cfg.streamFail >> n & 1);
 }
-void __fastcall WriterMetadata(Obj *, void *, UtilObjectB *meta)
+void __fastcall WriterMetadata(Obj *, void *, cRZVariant *meta)
 {
     Tick();
     const auto *words = reinterpret_cast<const uint32_t *>(meta);
-    Ev({evMetadata, words[0], words[1], words[2], words[3], words[4]});
-    ::operator delete(meta, sizeof(UtilObjectB));
+    Ev({evMetadata, vtpair::ToGame(words[0]), words[1], words[2], words[3], words[4]});
+    ::operator delete(meta, sizeof(cRZVariant));
 }
 
 // ---- holder / container / id source ----
@@ -451,12 +452,11 @@ void Reset(const Seeded &s, const Config &cfg)
     w.idSource = {idSourceVT, kIdSourceId, 1}; w.framework = {frameworkVT, kFrameworkId, 1};
 
     Table *t = T();
-    t->mVTable = tableVT;
-    t->mContainer.mVTable = containerVT;
-    t->mPersistVTable = persistFaceVT;
+    void *faceTables[3] = {tableVT, containerVT, persistFaceVT}; // the three faces' words: recording fakes
+    std::memcpy(static_cast<void *>(t), faceTables, sizeof(faceTables));
     t->mRefCount = s.refCount;
     t->mModified = s.modified;
-    new (&t->mData) NeighborDataMap;
+    new (&t->mData) NeighborGeneticDataMap;
     tableAlive = true;
     std::vector<uint32_t> ids;
     for (uint32_t i = 0; i < 16; ++i) ids.push_back(i);
@@ -464,7 +464,7 @@ void Reset(const Seeded &s, const Config &cfg)
     std::shuffle(ids.begin(), ids.end(), rng);
     for (unsigned i = 0; i < s.entries && i < ids.size(); ++i) {
         Obj *object = &w.data[ids[i] % 24];
-        t->mData.emplace(ids[i], NeighborDataRef(object));
+        t->mData.emplace(ids[i], NeighborGeneticDataRef(reinterpret_cast<ifaces::cIGZPropertySetString *>(object)));
     }
     w.recording = true;
 }
@@ -474,7 +474,7 @@ void Cleanup()
     auto &w = W();
     const bool was = w.recording;
     w.recording = false;
-    if (tableAlive) T()->mData.~NeighborDataMap();
+    if (tableAlive) T()->mData.~NeighborGeneticDataMap();
     tableAlive = false;
     w.recording = was;
 }

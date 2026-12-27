@@ -13,13 +13,6 @@ namespace nGZGraphic4 {
 
 namespace {
 
-// The draw system, cached at 0x10c95dc (uncounted, as the original's getters leave it).
-cIGZDrawSystem *DrawSystem()
-{
-    return static_cast<cIGZDrawSystem *>(
-        CachedServiceGetter<cDraw2D::kDrawSystemCell, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>());
-}
-
 // The draw system's view of a cache: the same vtable layout (slots 3 to 12 are named by what the draw system does with
 // them there).
 cIGZBufferHardwareCache *AsDrawSystemCache(cDraw2DBufferHardwareCache *cache)
@@ -59,12 +52,18 @@ void cDraw2DRecordRef::Release()
 // ---- cDraw2DBufferHardwareCache ---------------------------------------------------------------------------------
 
 cDraw2DBufferHardwareCache::cDraw2DBufferHardwareCache(cDraw2D *owner)
-    : mRefCount(0), mOwner(owner), mBuffer(nullptr), mTick(0), mChangeCounter(0), mDirty(false), mPad1d{}
+    : mRefCount(0), mOwner(owner), mBuffer(nullptr), mTick(0), mChangeCounter(0), mDirty(false)
 {
 }
 
-void *cDraw2DBufferHardwareCache::operator new(size_t) { return GameAddress<RZFixedAllocatorBase>(kPoolRva)->Alloc(); }
-void cDraw2DBufferHardwareCache::operator delete(void *block) { GameAddress<RZFastFixed0x20>(kPoolRva)->Free(block); }
+void *cDraw2DBufferHardwareCache::operator new(size_t)
+{
+    return Pool().rz::cRZFastFixedAllocator2Common::Alloc(); // called directly, as the original does
+}
+void cDraw2DBufferHardwareCache::operator delete(void *block)
+{
+    Pool().rz::cRZFastFixedAllocator2<kSize>::Free(block);
+}
 
 bool cDraw2DBufferHardwareCache::QueryInterface(uint32_t riid, void **out)
 {
@@ -126,7 +125,7 @@ bool cDraw2DBufferHardwareCache::Load(uint32_t tick)
         record.height = mBuffer->GetHeight();
         record.bufferUncounted = 1;
         record.buffer = mBuffer;
-        record.word1c = 0;
+        record.colorKey = 0;
         switch (mBuffer->GetNativeColorType().format) {
         case 2:
             record.c = 8;
@@ -168,14 +167,14 @@ bool cDraw2DBufferHardwareCache::Load(uint32_t tick)
     }
     if (IsStale()) {
         cDraw2D::Record &record = mOwner->mRecords[mRecord.mIndex];
-        record.word1c = 0;
+        record.colorKey = 0;
         uint32_t key;
         if (mBuffer->GetTransparentColor(&key)) {
             // ORIGINAL-BUG: the alpha byte starts as the top byte of the tick argument (a stack slot it shares), so a
             // buffer format whose conversion leaves alpha alone gets that byte; the other bytes are stack leftovers (0 here).
             uint8_t r = 0, g = 0, b = 0, a = static_cast<uint8_t>(tick >> 24);
             mBuffer->ConvertNativeValueToRGBA(key, &r, &g, &b, &a);
-            record.word1c = static_cast<uint32_t>(a) << 24 | static_cast<uint32_t>(r) << 16 | static_cast<uint32_t>(g) << 8 | b;
+            record.colorKey = static_cast<uint32_t>(a) << 24 | static_cast<uint32_t>(r) << 16 | static_cast<uint32_t>(g) << 8 | b;
         }
         mOwner->UploadRecord(record);
         mChangeCounter = mBuffer->GetChangeCounter();

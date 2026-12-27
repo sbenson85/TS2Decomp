@@ -21,8 +21,8 @@ class cIGZString;
 // Users: every property-set record (cGZPropertySetFactory, 0xebfee33f genetic data / 0xebfee342 save-game info),
 // the CAS records built through a temporary property set (cTSBinInfoFactory: BINX, collections, outfits; skin
 // entries, product patterns, model materials, the want tree manager), the application's property manager service
-// (0x0ac1887e, src/gz/cGZPropertyManager.h, derived from cGZPropertySetString; src/app/AppInit.h still has
-// construct-only copies of these two classes: appinit::cGZPropertySetBase / cGZPropertySetString), SimAntics prims (NewPropertySet), tuning lookups (cTSFamily), cTSSimDNA.
+// (0x0ac1887e, src/gz/cGZPropertyManager.h, derived from cGZPropertySetString;
+// the base constructor 0x1bec45 builds this class too), SimAntics prims (NewPropertySet), tuning lookups (cTSFamily), cTSSimDNA.
 
 // ---------------------------------------------------------------------------------------------------------------
 // cIGZAny (abstract, vtable 0xd9c654: slot 0 is the deleting destructor 0x14c840, the rest _purecall).
@@ -51,54 +51,42 @@ constexpr uint32_t kStringSetVTable = 0xdac644;
 constexpr uint32_t kAnyAnyVTable = 0xda3e00;
 } // namespace gzany
 
-// The family's vtables and type names as owned statics (game/owned.h; lane VX): in hooked builds the image's (every
-// slot hooked, src/hook/tables/cGZAny.cpp), in an image-free program our tables (gz/cGZAnyTables.cpp) and texts
-// (standalone/owned_statics.cpp). The type names are the texts right after each 6-slot vtable (vtable + 0x18).
+// The vtables code of ours still stores by hand into Anys it builds inline (src/sg's property-set arguments) as owned
+// statics (game/owned.h; lane VX): in hooked builds the image's (every slot hooked, src/hook/tables/cGZAny.cpp), in
+// an image-free program our compiler's (standalone/owned_statics.cpp).
 TS2_OWNED_STATIC(const OwnedVTable, d9c654); // cIGZAny
 TS2_OWNED_STATIC(const OwnedVTable, d9f534); // AnyUint32
-TS2_OWNED_STATIC(const OwnedVTable, da3d48); // AnySint32
-TS2_OWNED_STATIC(const OwnedVTable, da3d70); // AnyFloat32
 TS2_OWNED_STATIC(const OwnedVTable, d9c670); // AnyBoolean
-TS2_OWNED_STATIC(const OwnedVTable, da3d98); // AnyString
-TS2_OWNED_STATIC(const OwnedVTable, da3e00); // AnyAny
-TS2_OWNED_STATIC(const char, da3d60)[];      // "AnySint32"
-TS2_OWNED_STATIC(const char, da3db0)[];      // "AnyString"
-TS2_OWNED_STATIC(const char, da3e18)[];      // "AnyAny"
 
 namespace gzany {
 inline const void *AnyVTable() { return &ts2_rva_d9c654; }
 inline const void *Uint32VTable() { return &ts2_rva_d9f534; }
-inline const void *Sint32VTable() { return &ts2_rva_da3d48; }
-inline const void *Float32VTable() { return &ts2_rva_da3d70; }
 inline const void *BooleanVTable() { return &ts2_rva_d9c670; }
-inline const void *StringVTable() { return &ts2_rva_da3d98; }
-inline const void *AnyAnyVTable() { return &ts2_rva_da3e00; }
 } // namespace gzany
-
-// An entry's inline cIGZAny: one of the 8-byte value classes of src/gz/cGZAny.h (AnyUint32, AnySint32, AnyFloat32,
-// AnyBoolean, AnyString, AnyAny), held as its common shape: vtable + one payload dword.
-struct InlineAny {
-    const void *mVTable; // +0
-    uint32_t mValue;     // +4 (AnyBoolean: low byte; AnyString: cIGZString*; AnyAny: the held clone)
-};
-static_assert(sizeof(InlineAny) == 8);
 
 // ---------------------------------------------------------------------------------------------------------------
 // One property: key + an inline cIGZAny. Plain data: the set copies entries as 16 raw bytes (the library vector
-// emplace 0x1beb5b, erase's memmove), so it has no constructor or destructor of its own; Construct / Destroy are
-// called explicitly, as in the original.
-struct cGZPropertyEntry {
-    // 0x1bec9b (ret 8): key, then a copy of value by type: the five built-in types inline (AnyString through its
-    // copy constructor 0x1bec79, which shares the text object), anything else as AnyAny {0xda3e00, value->Clone()}.
-    cGZPropertyEntry *Construct(uint32_t key, void *value);
-    void *Value();   // 0x1bee0a: the stored cIGZAny (&mValue, or the clone an AnyAny holds)
-    void Destroy();  // 0x1bf210: an AnyAny's clone is deleted (slot 0, flag 1), then the inline value destroyed (slot 0, 0)
+// emplace 0x1beb5b, erase's memmove), so the value lives in raw storage, built and destroyed by Construct / Destroy,
+// which are called explicitly, as in the original.
+class cIGZAny;
 
-    uint32_t mKey;         // +0 (string sets: the offset of the key text)
-    InlineAny mValue;      // +4 inline cIGZAny (vtable + payload; AnyAny: payload is the cIGZAny* clone)
-    uint32_t mValueExtra;  // +0xc never written: whatever the stack held where the original built the entry
+struct cGZPropertyEntry {
+    // 0x1bec9b (ret 8): key, then a copy of value (a cIGZAny) by type: the five built-in types inline (AnyString
+    // through its copy constructor 0x1bec79, which shares the text object), anything else as an AnyAny holding
+    // value->Clone().
+    cGZPropertyEntry *Construct(uint32_t key, void *value);
+    void *Value();   // 0x1bee0a: the stored cIGZAny (the inline one, or the clone an AnyAny holds)
+    void Destroy();  // 0x1bf210: an AnyAny's clone is deleted, then the inline value destroyed
+
+    uint32_t mKey;                    // +0 (string sets: the offset of the key text)
+    alignas(4) std::byte mValue[8];   // +4 inline cIGZAny: one of the 8-byte value classes of src/gz/cGZAny.h
+    uint32_t mValueExtra;             // +0xc never written: whatever the stack held where the original built the entry
+
+private:
+    cIGZAny *Stored() { return std::launder(reinterpret_cast<cIGZAny *>(mValue)); }
 };
 static_assert(sizeof(cGZPropertyEntry) == 16);
+static_assert(offsetof(cGZPropertyEntry, mValue) == 4);
 static_assert(std::is_trivially_copyable_v<cGZPropertyEntry>);
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -194,61 +182,75 @@ struct cGZPropertySetUint32Adapters {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// cGZPropertySetString (RTTI base cGZPropertySetT<cKeyStringTraitsT<ibasic_string<char>, 0x4bb0d269, 0x6bb22f38>>,
-// iid 0x4bb0d269), 0x24 bytes. Each distinct key's text is kept NUL-terminated in a vector<char>, and the entries
-// (the uint32 set's bodies, called directly) are keyed by the text's byte offset. Lookups compare length then
-// _memicmp: keys are case-insensitive, and the first spelling set is the one kept.
-// vtable 0xd9f718 (interface cIGZPropertySetString; the RTTI base's own, 0xda3dc0, has _purecall in 3-10; its QI
-// 0x1bf429, dtor 0x1bed22, deleting dtor 0x1bed8d): 0 QI 0x1bf429, 1 AddRef 0x148fb0, 2 Release 0x1bf485,
-// 3 SetProperty 0x1bf515, 4 RemoveProperty 0x1bee9c, 5 Clear 0x1bee23 (leaves the key text), 6 GetFirst 0x1bf26d,
-// 7 GetNext 0x1bf3c0, 8 GetProperty 0x1bf670, 9 GetPropertyValue 0x1bf69a, 10 HasProperty 0x1bf306, 11 GetCount
-// 0x1bf41f, 12 CopyFrom 0x1bf0d1, 13 DeletingDestructor 0x177a70, 14 KeyToString 0x1bf36a.
+// cGZPropertySetT<cKeyStringTraitsT<ibasic_string<char>, 0x4bb0d269, 0x6bb22f38>> (iid 0x4bb0d269), 0x18 bytes: the string
+// set's abstract base. vtable 0xda3dc0: 0 QI 0x1bf429, 1 AddRef 0x148fb0, 2 Release 0x1bf485, 3-4 and 6-10 _purecall,
+// 5 Clear 0x1bee23, 11 GetCount 0x1bf41f, 12 CopyFrom 0x1bf0d1, 13 deleting destructor 0x1bed8d (0x18), 14 KeyToString
+// 0x1bf336 (the uint32 set's: the key as hex). Constructor 0x1bec45 (the table zeroed), destructor 0x1bed22.
+// The game builds it only as the first step of a string set (or a class derived from one) built inline; the hooked
+// constructor builds it alone (cGZPropertySetStringBaseShell in the .cpp: the abstract slots call _purecall, as the
+// original's table) and the caller then stores its own table and builds the key text.
+class cGZPropertySetStringBase : public cIGZPropertySetString, public gz::cGZPropertyTable {
+public:
+    static constexpr uint32_t kOriginalVTable = 0xda3dc0;
+    static constexpr uint32_t kIid = 0x4bb0d269;
+
+    cGZPropertySetStringBase() = default;                // 0x1bec45
+    ~cGZPropertySetStringBase() override { ClearEntries(); } // 0x1bed22 (then the entries' storage); deleting 0x1bed8d
+    cGZPropertySetStringBase(const cGZPropertySetStringBase &) = delete;
+    cGZPropertySetStringBase &operator=(const cGZPropertySetStringBase &) = delete;
+
+    bool QueryInterface(uint32_t riid, void **out) override;                // slot 0, 0x1bf429
+    uint32_t AddRef() override;                                             // slot 1, folded 0x148fb0
+    uint32_t Release() override;                                            // slot 2, folded 0x1bf485
+    void Clear() override;                                                  // slot 5, folded 0x1bee23
+    uint32_t GetCount() override;                                           // slot 11, folded 0x1bf41f
+    void CopyFrom(cIGZPropertySetString *other) override;                   // slot 12, 0x1bf0d1
+    const char *KeyToString(uint32_t key, cIGZString *out) override;        // slot 14, folded 0x1bf336
+
+    // 0x1bed22's body for the game's inline-built sets (their own destructors call it): Clear, then the entries' storage
+    // freed, without the vtable store a destructor call makes.
+    void DestroyEntries();
+};
+static_assert(sizeof(cGZPropertySetStringBase) == 0x18);
+
+// ---------------------------------------------------------------------------------------------------------------
+// cGZPropertySetString (iid 0x4bb0d269), 0x24 bytes. Each distinct key's text is kept NUL-terminated in a vector<char>,
+// and the entries (the uint32 set's bodies, called directly) are keyed by the text's byte offset. Lookups compare length
+// then _memicmp: keys are case-insensitive, and the first spelling set is the one kept.
+// vtable 0xd9f718 (interface cIGZPropertySetString): 0-2, 5, 11 and 12 the base's; 3 SetProperty 0x1bf515, 4 RemoveProperty
+// 0x1bee9c, 6 GetFirst 0x1bf26d, 7 GetNext 0x1bf3c0, 8 GetProperty 0x1bf670, 9 GetPropertyValue 0x1bf69a, 10 HasProperty
+// 0x1bf306, 13 DeletingDestructor 0x177a70, 14 KeyToString 0x1bf36a (the key's text).
 //
-// Standalone shape (docs/standalone-shape.md, lane EQ): a real C++ class (the abstract RTTI base cGZPropertySetT<string traits>
-// is not a class of ours: nothing is ever built as one, and its destructor 0x1bed22 is DestroyEntries below). Creation sites:
-// the constructor 0x22b157 (hooked in src/hook/tables/AppInit.cpp: placement new), our resource (a base) and our SimAntics
-// NewPropertySet; the game's sites that build the set inline (the base constructor 0x1bec45, then the vtable 0xd9f718 stored by
-// the caller: Prim6D's original, cTSConfigurationManager, 0x1774a0, 0xcb1790 / 0xcb18a0 / 0xcb1cf0 / 0xcb1e60 / 0xcb28b0,
-// 0xccdf90) keep the game's vtable, served by the slot adapters.
-class cGZPropertySetString : public cIGZPropertySetString, public gz::cGZPropertyTable {
+// Standalone shape (docs/standalone-shape.md, lane EQ): a real C++ class. Creation sites: the constructor 0x22b157 (hooked:
+// placement new), our resource (a base) and our SimAntics NewPropertySet; the game's sites that build the set inline (the base
+// constructor 0x1bec45, then the vtable 0xd9f718 stored by the caller: Prim6D's original, cTSConfigurationManager, 0x1774a0,
+// 0xcb1790 / 0xcb18a0 / 0xcb1cf0 / 0xcb1e60 / 0xcb28b0, 0xccdf90) keep the game's vtable, served by the slot adapters.
+class cGZPropertySetString : public cGZPropertySetStringBase {
 public:
     static constexpr uint32_t kOriginalVTable = 0xd9f718;
-    static constexpr uint32_t kOriginalBaseVTable = 0xda3dc0;
-    static constexpr uint32_t kIid = 0x4bb0d269;
+    static constexpr uint32_t kOriginalBaseVTable = cGZPropertySetStringBase::kOriginalVTable;
     static constexpr uint32_t kNoKey = 0xffffffff;
 
-    cGZPropertySetString() { new (&mKeyText) std::vector<char>(); } // 0x22b157 (the base part 0x1bec45)
-    // 0x1777e0: the key text first, then DestroyEntries (0x1bed22); slot 13 the scalar deleting destructor 0x177a70 (0x24)
+    cGZPropertySetString() = default; // 0x22b157 (the base part 0x1bec45)
+    // 0x1777e0: the key text first, then the base (0x1bed22); slot 13 the scalar deleting destructor 0x177a70 (0x24)
     ~cGZPropertySetString() override;
-    cGZPropertySetString(const cGZPropertySetString &) = delete;
-    cGZPropertySetString &operator=(const cGZPropertySetString &) = delete;
 
-    bool QueryInterface(uint32_t riid, void **out) override;                 // slot 0, 0x1bf429
-    uint32_t AddRef() override;                                              // slot 1, folded 0x148fb0
-    uint32_t Release() override;                                             // slot 2, folded 0x1bf485
     bool SetProperty(const GZServiceString *key, void *value) override;     // slot 3, 0x1bf515 (ret 8)
     bool RemoveProperty(const GZServiceString *key) override;               // slot 4, 0x1bee9c
-    void Clear() override;                                                   // slot 5, folded 0x1bee23
     bool GetFirst(GZServiceString *key, void **value) override;             // slot 6, 0x1bf26d
     bool GetNext(GZServiceString *key, void **value) override;              // slot 7, 0x1bf3c0
     void *GetProperty(const GZServiceString *key) override;                 // slot 8, 0x1bf670
     bool GetPropertyValue(const GZServiceString *key, void *out) override;  // slot 9, 0x1bf69a
     bool HasProperty(const GZServiceString *key) override;                  // slot 10, 0x1bf306
-    uint32_t GetCount() override;                                           // slot 11, folded 0x1bf41f
-    void CopyFrom(cIGZPropertySetString *other) override;                   // slot 12, 0x1bf0d1
     const char *KeyToString(uint32_t keyOffset, cIGZString *out) override;  // slot 14, 0x1bf36a (ret 8)
 
     uint32_t InternKey(const GZServiceString *key);                   // 0x1bf191: offset, appending the text if new
     uint32_t FindKey(const GZServiceString *key);                     // 0x1befff: offset or kNoKey
-    // 0x1bed22, the RTTI base's destructor: Clear, then the entries' storage freed (the key text is left).
-    void DestroyEntries();
 
     // GetFirst / GetNext after the base call: the key text at offset into *key.
     void CopyKeyText(uint32_t offset, GZServiceString *key);
 
-    // +0x18 the keys, NUL-terminated, in the order first set. A union member: the destructor frees it first, then clears the
-    // entries (the original's order), which plain member destruction would reverse.
-    union { std::vector<char> mKeyText; };
+    std::vector<char> mKeyText; // +0x18 the keys, NUL-terminated, in the order first set
 };
 static_assert(sizeof(cGZPropertySetString) == 0x24);
 static_assert(offsetof(cGZPropertySetString, mRefCount) == 4);
@@ -257,15 +259,18 @@ static_assert(offsetof(cGZPropertySetString, mCursor) == 0x14);
 static_assert(offsetof(cGZPropertySetString, mKeyText) == 0x18);
 
 // The string set's RVA hooks' entry points (src/hook/tables/cGZPropertySet.cpp): sets the game builds inline keep the game's
-// vtable and reach our code through these; the constructor 0x22b157 is AppInit's entry (it builds ours).
+// vtable and reach our code through these; the constructors 0x22b157 and 0x1bec45 are AppInit's entries.
 struct cGZPropertySetStringAdapters {
     using Self = cGZPropertySetString;
+    using Base = cGZPropertySetStringBase;
     static Self *__fastcall Construct(void *memory, void *);                                          // 0x22b157
+    static Base *__fastcall ConstructBase(void *memory, void *);                                      // 0x1bec45
     static void __fastcall Destruct(Self *self, void *);                                              // 0x1777e0
     static Self *__fastcall DeletingDestructor(Self *self, void *, uint32_t flags);                   // 0x177a70
-    static void __fastcall DestroyEntries(Self *self, void *);                                        // 0x1bed22
-    // 0x1bed8d, the RTTI base's slot 13: DestroyEntries, then (flags & 1) the base's 0x18 bytes freed; the key text is left.
-    static Self *__fastcall DeletingDestructorBase(Self *self, void *, uint32_t flags);
+    static void __fastcall DestroyEntries(Base *self, void *);                                        // 0x1bed22
+    // 0x1bed8d, the base's slot 13: DestroyEntries, then (flags & 1) the base's 0x18 bytes freed; a derived set's key text
+    // is left.
+    static Base *__fastcall DeletingDestructorBase(Base *self, void *, uint32_t flags);
     static bool __fastcall QueryInterface(Self *self, void *, uint32_t riid, void **out);             // 0x1bf429
     static bool __fastcall SetProperty(Self *self, void *, const GZServiceString *key, void *value);   // 0x1bf515
     static bool __fastcall RemoveProperty(Self *self, void *, const GZServiceString *key);            // 0x1bee9c

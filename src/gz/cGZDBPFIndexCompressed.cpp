@@ -1,6 +1,7 @@
 #include "gz/cGZDBPFIndexCompressed.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZPersistDBSegmentNamespace.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
 
 #include <algorithm>
 #include <cstring>
@@ -16,14 +17,8 @@ using Entry = Self::Entry;
 using Record = Self::Record;
 using Block = Self::Block;
 
-// The key map's slots 3 (file form -> caller's) and 4 (back), the filter's slot 3.
-using KeyMapFn = void(__thiscall *)(void *, cGZPersistResourceKey *, cGZPersistResourceKey *);
-using FilterFn = bool(__thiscall *)(void *, const cGZPersistResourceKey *);
-
-void MapKey(void *keyMap, cGZPersistResourceKey *key)
-{
-    VirtualCall<KeyMapFn, 3>(keyMap, key, key);
-}
+// The key map is the segment's namespace: keys are mapped in place and the answer ignored.
+void MapKey(cIGZPersistDBSegmentNamespace *keyMap, cGZPersistResourceKey *key) { keyMap->MapKeyForSave(key, key); }
 
 // SetEntries' grouping: a hash map from (type, group) to the group's entries, hashed by type + group (the game's
 // hash_map instantiation, MSVC 14.40's unordered_map: its list order decides which block a group gets).
@@ -134,7 +129,7 @@ void cGZDBPFIndexCompressed::CollectGroups(std::set<uint32_t> *groups)
     for (const Block &b : mBlocks) groups->insert(b.mGroup);
 }
 
-uint32_t cGZDBPFIndexCompressed::GetResourceKeyList(cGZDBPFResourceKeyList *list, void *filter)
+uint32_t cGZDBPFIndexCompressed::GetResourceKeyList(cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     std::vector<std::pair<const Entry *, const Block *>> found;
     uint32_t count = 0;
@@ -150,7 +145,7 @@ uint32_t cGZDBPFIndexCompressed::GetResourceKeyList(cGZDBPFResourceKeyList *list
         for (; e != end; ++e) {
             if (filter != nullptr) {
                 const cGZPersistResourceKey key = KeyOf(block, *e);
-                if (!VirtualCall<FilterFn, 3>(filter, &key)) continue;
+                if (!filter->IsKeyIncluded(&key.type)) continue;
             }
             if (list != nullptr) found.push_back({e, &block});
             ++count;
@@ -285,7 +280,7 @@ bool cGZDBPFIndexCompressed::IsRangeFree(uint32_t start, uint32_t length)
     return true;
 }
 
-bool cGZDBPFIndexCompressed::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap)
+bool cGZDBPFIndexCompressed::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap)
 {
     mRecords.clear();
     mBlocks.clear();
@@ -296,7 +291,7 @@ bool cGZDBPFIndexCompressed::SetEntries(const cGZDBPFIndexEntry *entries, uint32
     for (uint32_t i = 0; i < count; ++i) {
         const cGZDBPFIndexEntry &in = entries[i];
         cGZPersistResourceKey key{in.type, in.group, in.instance, in.resource};
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 4>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyOnLoad(&key, &key);
         std::vector<Entry> &group = groups[TypeGroup{key.type, key.group}];
         Entry e;
         e.mInstance = key.instance;
@@ -352,7 +347,7 @@ bool cGZDBPFIndexCompressed::SetEntries(const cGZDBPFIndexEntry *entries, uint32
     return true;
 }
 
-void cGZDBPFIndexCompressed::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
+void cGZDBPFIndexCompressed::CopyEntries(cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap)
 {
     for (uint32_t i = 0; i < mBlockCount; ++i) {
         const Block &block = mBlocks.data()[i];
@@ -378,7 +373,7 @@ void cGZDBPFIndexCompressed::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
     }
 }
 
-bool cGZDBPFIndexCompressed::SetEntriesFromIndex(const uint32_t *words, uint32_t count, void *keyMap, uint32_t minorVersion)
+bool cGZDBPFIndexCompressed::SetEntriesFromIndex(const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     // The file's index: type, group, instance, [resource for minor version 2], offset, size. The memory size starts as the
     // stored size, flagged.
@@ -404,7 +399,7 @@ bool cGZDBPFIndexCompressed::SetEntriesFromIndex(const uint32_t *words, uint32_t
     return SetEntries(entries.data(), count, keyMap);
 }
 
-void cGZDBPFIndexCompressed::WriteIndexEntries(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexCompressed::WriteIndexEntries(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     const uint32_t count = static_cast<uint32_t>(mEntries.size());
     std::vector<cGZDBPFIndexEntry> entries(count);
@@ -428,7 +423,7 @@ void cGZDBPFIndexCompressed::WriteIndexEntries(std::vector<uint32_t> *out, void 
     }
 }
 
-void cGZDBPFIndexCompressed::WriteCompressionDirectory(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexCompressed::WriteCompressionDirectory(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     out->reserve(0x40);
     for (uint32_t i = 0; i < mBlockCount; ++i) {
@@ -473,8 +468,7 @@ Adapters::Self *__fastcall Adapters::Construct(Self *memory, void *)
     return ::new (memory) Self;
 }
 
-// The deleting destructor has no name to call without dispatch: its two steps by hand. (The destructor stores our
-// interface's vtable into an object the game built: only seen if it were used after destruction with flags 0.)
+// The deleting destructor spelled out (a qualified call cannot name it): destroy, then free when bit 0 of flags is set.
 Adapters::Self *__fastcall Adapters::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
     [[msvc::forceinline_calls]] self->Self::~Self();
@@ -517,7 +511,7 @@ void __fastcall Adapters::CollectGroups(Self *self, void *, std::set<uint32_t> *
     [[msvc::forceinline_calls]] self->Self::CollectGroups(groups);
 }
 
-uint32_t __fastcall Adapters::GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, void *filter)
+uint32_t __fastcall Adapters::GetResourceKeyList(Self *self, void *, cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     [[msvc::forceinline_calls]] return self->Self::GetResourceKeyList(list, filter);
 }
@@ -543,29 +537,29 @@ bool __fastcall Adapters::IsRangeFree(Self *self, void *, uint32_t start, uint32
     [[msvc::forceinline_calls]] return self->Self::IsRangeFree(start, length);
 }
 
-bool __fastcall Adapters::SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap)
+bool __fastcall Adapters::SetEntries(Self *self, void *, const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap)
 {
     [[msvc::forceinline_calls]] return self->Self::SetEntries(entries, count, keyMap);
 }
 
-void __fastcall Adapters::CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, void *keyMap)
+void __fastcall Adapters::CopyEntries(Self *self, void *, cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap)
 {
     [[msvc::forceinline_calls]] self->Self::CopyEntries(out, keyMap);
 }
 
-bool __fastcall Adapters::SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, void *keyMap,
+bool __fastcall Adapters::SetEntriesFromIndex(Self *self, void *, const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                                               uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] return self->Self::SetEntriesFromIndex(words, count, keyMap, minorVersion);
 }
 
-void __fastcall Adapters::WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+void __fastcall Adapters::WriteIndexEntries(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                             uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] self->Self::WriteIndexEntries(out, keyMap, minorVersion);
 }
 
-void __fastcall Adapters::WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, void *keyMap,
+void __fastcall Adapters::WriteCompressionDirectory(Self *self, void *, std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap,
                                                     uint32_t minorVersion)
 {
     [[msvc::forceinline_calls]] self->Self::WriteCompressionDirectory(out, keyMap, minorVersion);

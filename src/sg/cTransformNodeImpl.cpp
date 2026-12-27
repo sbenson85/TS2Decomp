@@ -16,11 +16,11 @@ namespace nGZSceneGraph {
 
 namespace game_code {
 
-cRigidTransform *ComposeRigid(cRigidTransform *self, const cRigidTransform *rhs)
+cRigidTransform *ComposeRigid(cRigidTransform *lhs, const cRigidTransform *rhs)
 {
     // 0x19c080, ours (src/compgeom/Rigid.h)
-    reinterpret_cast<nGZCompGeom::RigidTransform3 *>(self)->Compose(reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(rhs));
-    return self;
+    reinterpret_cast<nGZCompGeom::RigidTransform3 *>(lhs)->Compose(reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(rhs));
+    return lhs;
 }
 
 void ComposeFrameWithRigid(AffineTransform3 *frame, const cRigidTransform *rigid)
@@ -35,10 +35,10 @@ AffineTransform3 *SetFrameRotation(AffineTransform3 *frame, const float *quatern
     return frame;
 }
 
-AffineTransform3 *ComposeFrames(AffineTransform3 *self, const AffineTransform3 *rhs)
+AffineTransform3 *ComposeFrames(AffineTransform3 *lhs, const AffineTransform3 *rhs)
 {
     // 0x19be20 (ours)
-    return static_cast<nGZCompGeom::FramePlacement *>(self)->Compose(static_cast<const nGZCompGeom::FramePlacement *>(rhs));
+    return static_cast<nGZCompGeom::FramePlacement *>(lhs)->Compose(static_cast<const nGZCompGeom::FramePlacement *>(rhs));
 }
 
 } // namespace game_code
@@ -88,7 +88,7 @@ void cTransformNodeImpl::FromParent1c(cRigidTransform *out, const cRigidTransfor
 void cTransformNodeImpl::ToParent34(cTransform34 *out, const cTransform34 *in)
 {
     AffineTransform3 frame;
-    frame.mUnknown0 = 1;
+    frame.mFlags = 1;
     game_code::SetFrameRotation(&frame, mTransform.Rotation());
     std::memcpy(frame.mOffset, mTransform.Translation(), sizeof frame.mOffset);
     const AffineTransform3 *result = game_code::ComposeFrames(&frame, reinterpret_cast<const AffineTransform3 *>(in));
@@ -166,7 +166,7 @@ bool cTransformNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cComposi
 cPersistTypeInfo *cTransformNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cTransformNode");
-    out->mWord4 = kTypeWord4;
+    out->mTypeId = kTypeWord4;
     out->mVersion = kVersion;
     return out;
 }
@@ -184,7 +184,7 @@ void cTransformNodeImpl::Write(cICompositionTreeNode *outer, ifaces::cIGZPersist
 void cTransformNodeImpl::CloneInto(cICompositionTreeNode *source, cICompositionTreeNode *clone,
                                    cTransformNodeImpl *cloneImpl, uint32_t mode, cINodeCloneContext *context)
 {
-    CloneCompositionInto(this, nullptr, source, clone, cloneImpl, mode, context);
+    cCompositionTreeNodeImpl::CloneInto(source, clone, cloneImpl, mode, context);
     cloneImpl->mLimit = mLimit;
     cloneImpl->mTransform = mTransform;
 }

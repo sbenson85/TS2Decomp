@@ -2,38 +2,29 @@
 #include "rz/nGZLog.h"
 
 #include "app/AppDebugger.h"
-#include "game/game.h"
-#include "game/vtable.h"
-#include "ifaces/cIGZCriticalSection.h"
-#include "ifaces/cIGZSystemService.h"
-#include "ifaces/cIGZThreadSignal.h"
-#include "rz/RZFileStreams.h"
-#include "rz/StopwatchMore.h"
+#include "game/import_slots.h"
+#include "gz/cIGZCriticalSection.h"
+#include "gz/cIGZThreadSignal.h"
+#include "gz/cIGZUnknown.h"
+#include "rz/cRZStopwatch.h"
 #include "rz/cRZStringSub.h"
-#include "rz/cRZThreadRelease.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <windows.h>
 
+// cRZStdAdapter's table and constructor / destructor under C names (the header's externs).
+#pragma comment(linker, "/alternatename:_ts2_nGZLog_cRZStdAdapter_vftable=??_7cRZStdAdapter@nGZLog@@6B@")
+#pragma comment(linker, "/alternatename:_nGZLog_cRZStdAdapter_Constructor=??0cRZStdAdapter@nGZLog@@QAE@IPBD@Z")
+#pragma comment(linker, "/alternatename:_nGZLog_cRZStdAdapter_Destructor=??1cRZStdAdapter@nGZLog@@UAE@XZ")
+
 namespace nGZLog {
 namespace {
 
-constexpr uint32_t kIatGetProcessTimes = 0xd9a42c;
+constexpr IatSlot kIatGetProcessTimes = &ts2_rva_d9a42c;
 using GetProcessTimesFn = BOOL(WINAPI *)(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
 
-// The record and output slots the write path and the output thread call (no method facts for these vtables).
-constexpr int kSlotRelease = 2;
-constexpr int kSlotAddRef = 1;
-constexpr int kOutputSlotAccept = 4;       // (record): nonzero when the output takes it
-constexpr int kOutputSlotOutput = 5;       // (record)
-constexpr int kOutputSlotSynchronous = 15; // the "synch" byte: written by the write path itself
-constexpr int kOutputSlotLastTime = 22;    // the time of the last record it was given
-constexpr int kOutputSlotSetLastTime = 23; // (time)
-constexpr int kServiceSlotEnabled = 27;    // ServiceLog (group, level)
-constexpr int kServiceSlotFlush = 29;      // ServiceFlushOutputs
-constexpr int kServiceSlotWrite = 28;      // ServiceWrite
 constexpr uint32_t kTextBufferSize = 0x400;
 constexpr int32_t kMaxTextSize = 100000;
 constexpr uint32_t kLevelForTarget0 = 4;
@@ -43,35 +34,12 @@ constexpr char kClockSeparator = ':';
 constexpr char kDot = '.';
 constexpr uint32_t kWhole = 0xffffffffu;
 
-using UnknownFn = uint32_t(__thiscall *)(void *);
-using RecordFn = uint8_t(__thiscall *)(void *, void *);
-using OutputFn = void(__thiscall *)(void *, void *);
-using ByteFn = uint8_t(__thiscall *)(void *);
-using WordFn = uint32_t(__thiscall *)(void *);
-using SetWordFn = void(__thiscall *)(void *, uint32_t);
-using EnabledFn = uint8_t(__thiscall *)(void *, const char *, int32_t);
-using WriteFn = void(__thiscall *)(void *, const char *, uint32_t, const char *, int32_t, const char *, va_list);
-
-cLogService *ServiceOf(void *sub)
-{
-    return reinterpret_cast<cLogService *>(static_cast<char *>(sub) - cLogService::kServiceSubobjectOffset);
-}
-
-void Release(void *object)
-{
-    VirtualCall<UnknownFn, kSlotRelease>(object);
-}
-
-ifaces::cIGZCriticalSection *Lock(cRZCriticalSection &lock)
-{
-    return As<ifaces::cIGZCriticalSection>(&lock);
-}
-
-// A cRZString built from a cIGZString (0x144f2a) and destroyed with the scope.
-struct StringCopy : cRZString {
-    explicit StringCopy(const cIGZString &text) { Construct(text); }
-    ~StringCopy() { Destruct(); }
-};
+// The service's locks and signal are called through their interfaces, as the original does (a reference, so the
+// compiler cannot bind the call to the member's own type).
+void Lock(cIGZCriticalSection &lock) { lock.Lock(); }
+void Unlock(cIGZCriticalSection &lock) { lock.Unlock(); }
+uint32_t Wait(cIGZThreadSignal &signal, uint32_t timeout) { return signal.Wait(timeout); }
+void Reset(cIGZThreadSignal &signal) { signal.Reset(); }
 
 // Replaces every `from` in `text` with `to`.
 void ReplaceAll(std::string &text, char from, char to)
@@ -82,57 +50,60 @@ void ReplaceAll(std::string &text, char from, char to)
 
 // The write path's output step for one output, inside the original's catch(...) (built /EHa, so it also takes
 // structured exceptions; here __except, in a function with nothing to unwind).
-void OfferRecord(void *output, cLogRecord *record, uint32_t time)
+void OfferRecord(cIOutputBackEnd *output, cGZLogRecord *record, uint32_t time)
 {
     __try {
-        if (VirtualCall<RecordFn, kOutputSlotAccept>(output, record)) {
-            const uint32_t last = VirtualCall<WordFn, kOutputSlotLastTime>(output);
-            record->mSinceLast = last != 0 ? time - last : 0;
-            VirtualCall<SetWordFn, kOutputSlotSetLastTime>(output, time);
-            VirtualCall<OutputFn, kOutputSlotOutput>(output, record);
+        if (output->Accept(record)) {
+            const uint32_t last = output->LastTime();
+            record->mSinceLast = last != 0 ? static_cast<int32_t>(time - last) : 0;
+            output->SetLastTime(time);
+            output->Output(record);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 // The output thread's step for one output, also inside catch(...).
-void DeliverRecord(void *output, void *record)
+void DeliverRecord(cIOutputBackEnd *output, cGZLogRecord *record)
 {
     __try {
-        if (VirtualCall<RecordFn, kOutputSlotAccept>(output, record)) VirtualCall<OutputFn, kOutputSlotOutput>(output, record);
+        if (output->Accept(record)) output->Output(record);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-// The body of the write path once the nesting count allows it.
-void WriteRecord(cLogService *service, void *sub, const char *file, uint32_t line, const char *group, int32_t level,
-                 const char *format, va_list args, uint32_t threadId)
-{
-    const uint32_t number = ++service->mRecordNumber;
-    char buffer[kTextBufferSize] = {};
-    const char *text = args ? FormatText(buffer, kTextBufferSize, format, args) : format;
-    service->mProcessInfo->Sample();
-    const uint32_t cpuTime = service->mProcessInfo->CpuTime();
-    const uint32_t frame = service->mFrame;
-    const uint32_t time = service->mTimestamp->ElapsedMilliseconds();
-
-    alignas(4) uint8_t storage[cLogRecord::kSize];
-    cLogRecord *record = reinterpret_cast<cLogRecord *>(storage)->Construct();
-    record->Set(static_cast<uint32_t>(level), reinterpret_cast<uintptr_t>(group), reinterpret_cast<uintptr_t>(text),
-                threadId, number, time, cpuTime, 0, frame, reinterpret_cast<uintptr_t>(file), line);
-
-    Lock(service->mLock90)->Lock();
-    // The end is read again on every pass.
-    for (RefHolder *it = service->mOutputs.data(); it != service->mOutputs.data() + service->mOutputs.size(); ++it)
-        OfferRecord(it->mObject, record, time);
-    Lock(service->mLock90)->Unlock();
-
-    if (text != buffer && text != format) std::free(const_cast<char *>(text));
-    if (threadId == service->mThreadId) VirtualCall<UnknownFn, kServiceSlotFlush>(sub);
-    record->Destruct();
-}
+// A cRZString the substring helpers build in place (they construct `out` themselves); destroyed with the scope.
+union StringResult {
+    cRZString s;
+    StringResult() {}
+    ~StringResult() { s.Destruct(); }
+};
 
 } // namespace
+
+// The body of the write path once the nesting count allows it.
+void cService::WriteRecord(const char *file, uint32_t line, const char *group, int32_t level, const char *format,
+                              va_list args, uint32_t threadId)
+{
+    const uint32_t number = ++mRecordNumber;
+    char buffer[kTextBufferSize] = {};
+    const char *text = args ? FormatText(buffer, kTextBufferSize, format, args) : format;
+    mProcessInfo->Sample();
+    const uint32_t cpuTime = mProcessInfo->CpuTime();
+    const uint32_t frame = mFrame;
+    const uint32_t time = mTimestamp->ElapsedMilliseconds();
+
+    cGZLogRecord record;
+    record.Set(level, group, text, threadId, static_cast<int32_t>(number), static_cast<int32_t>(time),
+               static_cast<int32_t>(cpuTime), 0, static_cast<int32_t>(frame), file, static_cast<int32_t>(line));
+
+    Lock(mOutputsLock);
+    for (const auto &output : mOutputs) OfferRecord(output.Get(), &record, time);
+    Unlock(mOutputsLock);
+
+    if (text != buffer && text != format) std::free(const_cast<char *>(text));
+    if (threadId == mThreadId) FlushOutputs();
+}
 
 // ---- helpers ----------------------------------------------------------------------------------------------------
 
@@ -146,7 +117,7 @@ void cLogTimestamp::CopyFrom(const cLogTimestamp *other)
 uint32_t cLogTimestamp::ElapsedMilliseconds()
 {
     uint64_t elapsed = 0;
-    stopwatch_more::ElapsedAs64(&mStopwatch, nullptr, &elapsed);
+    mStopwatch.ElapsedAs64(&elapsed);
     return static_cast<uint32_t>(elapsed);
 }
 
@@ -154,13 +125,14 @@ void cLogProcessInfo::Sample()
 {
     if (!mHasProcessTimes) return;
     FILETIME creation, exit, kernel, user;
-    (*GameAddress<GetProcessTimesFn>(kIatGetProcessTimes))(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(mProcess)), &creation, &exit,
-                                                         &kernel, &user);
+    ImportSlot<GetProcessTimesFn, kIatGetProcessTimes>()(static_cast<HANDLE>(mProcess), &creation, &exit, &kernel,
+                                                         &user);
     mKernelTimeLow = kernel.dwLowDateTime;
     mKernelTimeHigh = kernel.dwHighDateTime;
     mUserTimeLow = user.dwLowDateTime;
     mUserTimeHigh = user.dwHighDateTime;
 }
+
 
 uint32_t cLogProcessInfo::CpuTime() const
 {
@@ -169,19 +141,19 @@ uint32_t cLogProcessInfo::CpuTime() const
     return static_cast<uint32_t>((kernel + user) / static_cast<uint64_t>(mScaled));
 }
 
-void cLogRecord::Set(uint32_t level, uint32_t group, uint32_t message, uint32_t threadId, uint32_t number, uint32_t time,
-                     uint32_t cpuTime, uint32_t field60, uint32_t frame, uint32_t file, uint32_t line)
+void cGZLogRecord::Set(int32_t level, const char *group, const char *message, uint32_t threadId, int32_t number,
+                     int32_t time, int32_t cpuTime, int32_t extraNumber, int32_t frame, const char *file, int32_t line)
 {
     mFrame = frame;
     mTime = time;
     mCpuTime = cpuTime;
-    mField60 = field60;
+    mExtraNumber = extraNumber;
     mLevel = level;
     mNumber = number;
     mMessage = message;
     mGroup = group;
-    mText2.mString.clear();
-    mText.mString.clear();
+    mUnidentified34.mString.clear();
+    mUnidentified10.mString.clear();
     mFile = file;
     mLine = line;
     mThreadId = threadId;
@@ -211,47 +183,43 @@ char *__cdecl FormatText(char *buffer, uint32_t size, const char *format, va_lis
     return text;
 }
 
-void cLogService::ReturnRecord(void *record)
+void cService::ReturnRecord(cGZLogRecord *record)
 {
-    Lock(mLockE0)->Lock();
+    Lock(mPoolLock);
     mRecords.push_back(record);
-    Lock(mLockE0)->Unlock();
+    Unlock(mPoolLock);
 }
 
 // ---- cIService slots 23 and 28 --------------------------------------------------------------------------------
 
-void __fastcall ServiceTimestampedName(void *sub, void *, cIGZString *name)
+void cService::TimestampedName(cIGZString *name)
 {
-    cLogService *service = ServiceOf(sub);
-    alignas(8) uint8_t stampStorage[cLogTimestamp::kSize];
-    cLogTimestamp *stamp = reinterpret_cast<cLogTimestamp *>(stampStorage)->Construct();
-    stamp->CopyFrom(service->mTimestamp);
+    cLogTimestamp stamp;
+    stamp.CopyFrom(mTimestamp);
     LogString date;
     LogString clock;
-    stamp->Update(static_cast<int32_t>(stamp->mElapsedLow));
-    date.mString.append(stamp->mDate);
-    stamp->Update(static_cast<int32_t>(stamp->mElapsedLow));
-    clock.mString.append(stamp->mClock);
+    stamp.Update(static_cast<int32_t>(stamp.mElapsedLow));
+    date.mString.append(stamp.mDate);
+    stamp.Update(static_cast<int32_t>(stamp.mElapsedLow));
+    clock.mString.append(stamp.mClock);
     ReplaceAll(date.mString, kDateSeparator, kDot);
     ReplaceAll(clock.mString, kClockSeparator, kDot);
 
-    StringCopy stem(*name);
+    cRZString stem(*name);
     LogString extension;
     const uint32_t dot = static_cast<uint32_t>(stem.mString.rfind(kDot, kWhole));
     if (dot != kWhole) {
-        alignas(4) uint8_t pieceStorage[sizeof(cRZString)];
-        cRZString *piece = reinterpret_cast<cRZString *>(pieceStorage);
         if (dot < stem.Strlen()) {
             // From the dot on, counted with the argument's own length.
-            Sub(stem).Right(piece, name->Strlen() - dot);
-            extension.mString = piece->mString;
-            piece->Destruct();
+            StringResult piece;
+            Sub(stem).Right(&piece.s, name->Strlen() - dot);
+            extension.mString = piece.s.mString;
         }
         if (dot != 0) {
             // ORIGINAL-BUG: the stem stops one character short of the dot.
-            Sub(stem).Left(piece, dot - 1);
-            stem.mString = piece->mString;
-            piece->Destruct();
+            StringResult piece;
+            Sub(stem).Left(&piece.s, dot - 1);
+            stem.mString = piece.s.mString;
         }
     }
     stem.mString.append(" ", 1);
@@ -261,127 +229,116 @@ void __fastcall ServiceTimestampedName(void *sub, void *, cIGZString *name)
     stem.mString.append(".", 1);
     stem.mString.append(extension.mString);
     *name = *stem.AsInterface();
-    // The stopwatch's destructor does nothing.
 }
 
-void __fastcall ServiceWrite(void *sub, void *, const char *file, uint32_t line, const char *group, int32_t level, const char *format,
-                             va_list args)
+void cService::Write(const char *file, uint32_t line, const char *group, int32_t level, const char *format, va_list args)
 {
-    cLogService *service = ServiceOf(sub);
-    if (!As<ifaces::cIGZSystemService>(service)->IsServiceRunning()) return;
-    if (service->mCollectGroups) {
-        Lock(service->mLock28)->Lock();
+    if (!IsServiceRunning()) return;
+    if (mCollectGroups) {
+        Lock(mNamesLock);
         {
             LogString key(group);
-            service->mNames.insert(key);
+            mNames.insert(key);
         }
-        Lock(service->mLock28)->Unlock();
+        Unlock(mNamesLock);
     }
-    if (!VirtualCall<EnabledFn, kServiceSlotEnabled>(sub, group, level)) return;
+    if (!Log(group, level)) return;
     uint32_t threadId = 0;
     StoreCurrentThreadId(&threadId);
-    if (threadId == service->mOutputThreadId) return;
+    if (threadId == mOutputThreadId) return;
 
-    Lock(service->mLockCC)->Lock();
-    uint32_t &depth = service->mNesting[threadId];
-    Lock(service->mLockCC)->Unlock();
-    if (depth++ < *GameAddress<uint32_t>(cLogService::kMaxNestingRva))
-        WriteRecord(service, sub, file, line, group, level, format, args, threadId);
+    Lock(mNestingLock);
+    uint32_t &depth = mNesting[threadId];
+    Unlock(mNestingLock);
+    if (depth++ < MaxWriteNesting()) WriteRecord(file, line, group, level, format, args, threadId);
     --depth;
 }
 
 // ---- the output thread ------------------------------------------------------------------------------------------
 
-void cLogService::OutputThread()
+void cService::OutputThread()
 {
     StoreCurrentThreadId(&mOutputThreadId);
     bool more = false;
     while (mOutputRunning || more) {
-        if (As<ifaces::cIGZThreadSignal>(&mSignal)->Wait(kWhole) != 1) continue;
-        Lock(mLockA0)->Lock();
+        if (Wait(mSignal, kWhole) != 1) continue;
+        Lock(mQueueLock);
         // As many records as were queued when the pass started, each from the front.
         for (int32_t left = static_cast<int32_t>(mQueueCount); left > 0; --left) {
-            void *record = mQueue[0];
-            if (record) VirtualCall<UnknownFn, kSlotAddRef>(record);
+            cRZAutoRefCount<cGZLogRecord> record(mQueue[0]);
             for (int32_t i = 1; i < static_cast<int32_t>(mQueueCount); ++i) mQueue[i - 1] = mQueue[i];
             mQueue.pop_back();
             --mQueueCount;
-            Lock(mLock90)->Lock();
-            for (RefHolder *it = mOutputs.data(); it != mOutputs.data() + mOutputs.size(); ++it)
-                if (!VirtualCall<ByteFn, kOutputSlotSynchronous>(it->mObject)) DeliverRecord(it->mObject, record);
-            Lock(mLock90)->Unlock();
-            ReturnRecord(record);
-            if (record) nGZLog::Release(record);
+            Lock(mOutputsLock);
+            for (const auto &output : mOutputs)
+                if (!output->Synchronous()) DeliverRecord(output.Get(), record.Get());
+            Unlock(mOutputsLock);
+            ReturnRecord(record.Get());
         }
         more = mQueueCount != 0;
-        if (!more) As<ifaces::cIGZThreadSignal>(&mSignal)->Reset();
-        Lock(mLockA0)->Unlock();
+        if (!more) Reset(mSignal);
+        Unlock(mQueueLock);
     }
 }
 
-uint32_t __stdcall cLogService::ThreadEntry(void *service)
+uint32_t __stdcall cService::ThreadEntry(void *service)
 {
-    static_cast<cLogService *>(service)->OutputThread();
+    static_cast<cService *>(service)->OutputThread();
     return 0;
 }
 
 // ---- destruction ------------------------------------------------------------------------------------------------
 
-// The members (the cleanup ones are in nGZLog.h) and the base go after the body, back to front.
-cLogService::~cLogService()
+// The members and the bases go after the body, back to front.
+cService::~cService() noexcept
 {
-    mFormatter.Assign(nullptr);
-    for (void *record : mQueue) nGZLog::Release(record);
-    for (void *record : mRecords) nGZLog::Release(record);
-    if (mAliases) DeleteAliasMap(mAliases, nullptr, 1);
-    ::operator delete(mProcessInfo, cLogProcessInfo::kSize);
+    mFormatter = nullptr;
+    for (cGZLogRecord *record : mQueue) record->Release();
+    for (cGZLogRecord *record : mRecords) record->Release();
+    delete mAliases;
+    ::operator delete(mProcessInfo, cLogProcessInfo::kSize); // no null check: the constructor always makes one
     if (mTimestamp) ::operator delete(mTimestamp, cLogTimestamp::kSize); // the stopwatch's destructor does nothing
 }
 
-cLogService::OwnedThread::~OwnedThread() { appdebugger::DestroyThread(this, nullptr); }
-cLogService::HeldObject::~HeldObject()
-{
-    if (mObject) nGZLog::Release(mObject);
-}
-cLogService::HeldWord::~HeldWord()
-{
-    if (mValue) nGZLog::Release(reinterpret_cast<void *>(static_cast<uintptr_t>(mValue)));
-}
-
-namespace thunks {
-cLogService *__fastcall ServiceDeletingFromUnknown(void *self, void *, uint32_t flags)
-{
-    return cLogServiceAdapters::DeletingDestructor(reinterpret_cast<cLogService *>(static_cast<char *>(self) - 4), nullptr, flags);
-}
-} // namespace thunks
-
 // ---- the std adapter --------------------------------------------------------------------------------------------
 
-void cLogStdAdapter::Destruct()
+cRZStdAdapter::cRZStdAdapter(uint32_t target, const char *name) : mTarget(target), mName(name)
 {
-    mName.Destruct();
-    reinterpret_cast<cRZTextOStream *>(this)->Destruct();
+    static_assert(offsetof(cRZStdAdapter, mTarget) == 0x10 && offsetof(cRZStdAdapter, mName) == 0x14,
+                  "cRZStdAdapter layout");
 }
 
-cLogStdAdapter *cLogStdAdapter::DeletingDestructor(uint32_t flags)
+cRZStdAdapter::~cRZStdAdapter() noexcept(false) = default;
+
+uint32_t cRZStdAdapter::Flush()
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    return 0;
 }
 
-uint8_t cLogStdAdapter::WriteText(const char *text)
+uint8_t cRZStdAdapter::SetRZCharStr(const char *text)
 {
     appdebugger::LogServiceHolder holder;
     holder.Acquire();
     uint8_t written = 0;
     if (holder.mService) {
         const uint32_t level = mTarget == 0 ? kLevelForTarget0 : kLevelForOtherTargets;
-        VirtualCall<WriteFn, kServiceSlotWrite>(holder.mService, nullptr, 0u, mName.ToChar(), static_cast<int32_t>(level), text, nullptr);
+        holder.mService->Write(nullptr, 0u, mName.ToChar(), static_cast<int32_t>(level), text, nullptr);
         written = 1;
     }
     holder.Release();
     return written;
+}
+
+cRZStdAdapter *__fastcall cRZStdAdapterAdapters::DeletingDestructor(cRZStdAdapter *self, void *, uint32_t flags)
+{
+    self->cRZStdAdapter::~cRZStdAdapter();
+    if (flags & 1) ::operator delete(self, sizeof(cRZStdAdapter));
+    return self;
+}
+
+uint8_t __fastcall cRZStdAdapterAdapters::SetRZCharStr(cRZStdAdapter *self, void *, const char *text)
+{
+    return self->cRZStdAdapter::SetRZCharStr(text);
 }
 
 } // namespace nGZLog

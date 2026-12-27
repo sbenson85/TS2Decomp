@@ -15,6 +15,13 @@ const HookSpec kHooks[] = {
     {"SimDNA_QueryInterface", 0x4fb6a0, 32, 0xb2aa39b6, reinterpret_cast<void *>(&A::QueryInterface)},
     {"SimDNA_Release", 0x4fb6f0, 23, 0x03822fe0, reinterpret_cast<void *>(&A::Release)},
     {"SimDNA_WeightedInsertReallocate", 0x4f50e0, 32, 0x17ff495f, MemberAddress(&nTSGenetics::DNAWeightedVector::InsertReallocate)},
+    {"SimDNA_WeightedClear", 0x4f5cc0, 32, 0x0825b633, MemberAddress(&nTSGenetics::DNAWeightedVector::Clear)},
+    {"SimDNA_WeightedCopyConstruct", 0x4f5a10, 32, 0xd2d82918, MemberAddress(&nTSGenetics::DNAWeightedGene::ConstructCopy)},
+    {"FUN_a0257860", 0x257860, 32, 0xaa0249a4, reinterpret_cast<void *>(&nTSGenetics::DNAWeightedGeneAdapters::Destruct)},
+    {"nTSCASCore_SkinKeyToText", 0x4fdd30, 32, 0x0e084c43, reinterpret_cast<void *>(&nTSCASCore::SkinKeyFormatAdapters::ToText)},
+    {"nTSCASCore_SkinKeyToGZString", 0x4fdcf0, 32, 0x0ab0a69c, reinterpret_cast<void *>(&nTSCASCore::SkinKeyFormatAdapters::ToGZString)},
+    {"nTSGenetics_GetGeneticsRandom", 0xb5e910, 32, 0x95ad13a2, reinterpret_cast<void *>(&nTSGenetics::GetGeneticsRandom)},
+    {"nTSGenetics_ValidateOrPickSkinKey", 0xb5e590, 32, 0xed0827e6, reinterpret_cast<void *>(&nTSGenetics::ValidateOrPickSkinKey)},
 };
 // Folded slots 1, 7 and 8 belong to their defining groups and are never hooked here (ours now fill our vtable).
 REGISTER_HOOKS(kHooks);

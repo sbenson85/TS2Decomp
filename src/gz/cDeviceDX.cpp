@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 #include "app/WinMain.h" // nGZGraphic4::cError, nRZGraphic4::cD3DException
@@ -17,7 +18,12 @@
 #include "gz/cAttributeIDIterator.h"
 #include "gz/cConnectionManager.h"
 #include "gz/GraphicModeSearch.h"
+#include "gz/cCanvasW32.h"
+#include "gz/cGraphicSystemDX.h"
+#include "gz/cIPixelFormatsManager.h"
+#include "gz/cSurfaceDX.h"
 #include "gz/GraphicServices.h"
+#include "gz/RenderStates.h" // cRenderTargetsState
 #include "gz/cDeviceEnumDX.h"
 #include "gz/cDeviceResourceManagerDX.h"
 #include "gz/cDeviceStateDX.h"
@@ -32,8 +38,8 @@
 #include "rz/MiscHelpersA.h" // LogD3DError
 #include "rz/RZAutoRef.h"
 #include "rz/RZFileStreams.h" // cRZTextODSStream
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZRefCount.h"      // RZAtomicAdd
 #include "rz/cRZString.h"        // the shared empty text
 
@@ -107,20 +113,20 @@ constexpr DWORD kProcessVerticesFlags = 0x1800; // as the original passes them
 constexpr DWORD kSyncLockFlags = D3DLOCK_NOSYSLOCK;
 constexpr uint32_t kSyncSurfaceSize = 16;
 
-// A framework service held for a scope: asked for when there is a framework, released through 0x1466e0's
-// guarded release at the end (or earlier, by Release()).
-class HeldService {
+// A framework service held for a scope as `Interface` (the face the iid answers): asked for when there is a framework,
+// released through 0x1466e0's guarded release at the end (or earlier, by Release()).
+template <class Interface> class HeldService {
 public:
     HeldService(uint32_t id, uint32_t iid)
     {
         mRef.mObject = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &mRef.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(id, iid, &mRef.mObject);
     }
     ~HeldService() { Release(); }
     HeldService(const HeldService &) = delete;
     HeldService &operator=(const HeldService &) = delete;
-    void *Get() const { return mRef.mObject; }
+    Interface *Get() const { return static_cast<Interface *>(mRef.mObject); }
     void Release()
     {
         mRef.ReleaseObject();
@@ -132,13 +138,13 @@ private:
 };
 
 // Stores a counted reference: the new one counted, then the old one released (nothing when they are the same).
-template <class T> void AssignCounted(T *&field, T *value)
+template <class T> void AssignCounted(T *&field, std::type_identity_t<T> *value)
 {
     T *const old = field;
     if (value == old) return;
-    if (value) reinterpret_cast<cIGZUnknown *>(value)->AddRef();
+    if (value) value->AddRef();
     field = value;
-    if (old) reinterpret_cast<cIGZUnknown *>(old)->Release();
+    if (old) old->Release();
 }
 
 // `new T(...)` through a constructor called as a function (one still game code, or ours through its hook adapter): the
@@ -162,9 +168,9 @@ template <class T> void ReleaseCom(T *&object)
 }
 
 // An engine reference released and cleared (the clear first, as the original's holder reset does).
-void ResetCounted(cIGZUnknown *&object)
+template <class Counted> void ResetCounted(Counted *&object)
 {
-    if (cIGZUnknown *const old = object) {
+    if (Counted *const old = object) {
         object = nullptr;
         old->Release();
     }
@@ -189,25 +195,16 @@ D3DCOLOR PackColor(const float *color)
 }
 
 // A pixel format's stencil bits, through its cIPixelFormatDepthStencil face.
-uint32_t StencilBits(void *format)
+uint32_t StencilBits(cIPixelFormat *format)
 {
     void *face = nullptr;
-    static_cast<cIGZUnknown *>(format)->QueryInterface(kDepthStencilFormatIid, &face);
+    format->QueryInterface(kDepthStencilFormatIid, &face);
     // ORIGINAL-BUG: the face is released before it is asked, and asked even when the format has none (a null call).
     if (face) static_cast<cIGZUnknown *>(face)->Release();
     return As<ifaces::cIPixelFormatDepthStencil>(face)->GetStencilBits();
 }
 
-bool HasStencilBits(void *format) { return StencilBits(format) != 0; }
-
-// What ClearTargets is given (an nGZGraphic4::cRenderTargetsState): a state header, four colour targets, the depth
-// surface.
-struct RenderTargets {
-    uint32_t mHeader[2];
-    cIGZUnknown *mColors[4]; // +0x08
-    cIGZUnknown *mDepth;     // +0x18
-};
-static_assert(offsetof(RenderTargets, mDepth) == 0x18, "layout");
+bool HasStencilBits(cIPixelFormat *format) { return StencilBits(format) != 0; }
 
 // The id list GetEventIds hands out (cRZRefCountedT<std::vector<unsigned long>>, game vtable 0xd9bcfc): counted at
 // +0x10, deleted at the last Release. The iterators (nGZEvent::cAttributeIDIterator, constructor 0x1a9942) hold a
@@ -244,7 +241,8 @@ nGZEvent::cIAttributeIDIterator *NewIdIterator(EventIdList *ids, const uint32_t 
 // its own file, so the class's tests can stand it in on both sides).
 nGZEvent::cEventAttributeMap *Registry()
 {
-    const nGZEvent::cEventAttribute defaults{0, ts2_rva_d9b9d0, 0, 0, 0, 0};
+    const char *const emptyName = ts2_rva_d9b9d0; // the shared empty text
+    const nGZEvent::cEventAttribute defaults{0, emptyName, 0, 0, 0, 0};
     return cDeviceDX::EventRegistryFor(0, &defaults);
 }
 
@@ -257,7 +255,11 @@ struct ListenerRange {
     }
     ListenerRange(const ListenerRange &) = delete;
     ListenerRange &operator=(const ListenerRange &) = delete;
-    ~ListenerRange() { nGZEvent::ReleaseIteratorRange(reinterpret_cast<cIGZUnknown *const *>(&r)); }
+    ~ListenerRange()
+    {
+        cIGZUnknown *const parts[3] = {r.mCurrent, r.mBegin, r.mEnd};
+        nGZEvent::ReleaseIteratorRange(parts);
+    }
     bool AtEnd() const { return r.mCurrent->IsEqual(r.mEnd); }
     // The listener and the event it listens with (the original reads the cursor twice: once for each).
     nGZEvent::cIAbstractBehavior *Listener() const
@@ -270,28 +272,20 @@ struct ListenerRange {
 
 void SleepBriefly() { ImportSlot<void(WINAPI *)(DWORD), kSleepIat>()(100); }
 
-[[noreturn]] void ThrowGraphicsError()
-{
-    cError error;
-    error.mVTable = &ts2_rva_d9cd70; // cError's vtable (owned static, app/WinMain.h)
-    error.mCode = 0;
-    throw error;
-}
-
 // ProcessVertices' driver call under the original's __try (handler: everything): a structured exception in the call
 // or in its report ends it quietly.
 void GuardedProcessVertices(IDirect3DDevice9 *device, uint32_t srcStartIndex, uint32_t destIndex, uint32_t vertexCount,
-                            IDirect3DVertexBuffer9 *buffer, IDirect3DVertexDeclaration9 *declaration, uint32_t file)
+                            IDirect3DVertexBuffer9 *buffer, IDirect3DVertexDeclaration9 *declaration, const char *file)
 {
     __try {
         const HRESULT hr =
             device->ProcessVertices(srcStartIndex, destIndex, vertexCount, buffer, declaration, kProcessVerticesFlags);
-        if (FAILED(hr)) LogD3DError(static_cast<uint32_t>(hr), file, kLineProcessVertices);
+        if (FAILED(hr)) LogD3DError(hr, file, kLineProcessVertices);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-uint32_t SourceFile() { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9e540)); }
+const char *SourceFile() { return ts2_rva_d9e540; }
 
 // A counted copy of a range (0x167180, inline in CreateDevice): the cursor cloned, then the ends counted.
 template <class Iterator> cIteratorRange<Iterator> CopyRange(const cIteratorRange<Iterator> &range)
@@ -308,7 +302,8 @@ template <class Iterator> cIteratorRange<Iterator> CopyRange(const cIteratorRang
 
 template <class Iterator> void ReleaseRange(cIteratorRange<Iterator> &range)
 {
-    nGZEvent::ReleaseIteratorRange(reinterpret_cast<cIGZUnknown *const *>(&range));
+    cIGZUnknown *const parts[3] = {range.mCurrent, range.mBegin, range.mEnd};
+    nGZEvent::ReleaseIteratorRange(parts);
 }
 
 bool SameMode(const cDisplayMode &a, const cDisplayMode &b)
@@ -345,9 +340,9 @@ cIPixelFormat *ArgbFace(cIPixelFormat *format)
 
 // 0x178b80 (ours: gz/cDeviceEnumDX.h): the enumeration refreshed for `device` (null: none yet) and the flags; gives
 // the device type to create.
-uint32_t RefreshDeviceEnum(cIGZUnknown *devices, IDirect3DDevice9 *device, uint32_t flags)
+uint32_t RefreshDeviceEnum(cIDeviceEnum *devices, IDirect3DDevice9 *device, uint32_t flags)
 {
-    return static_cast<cDeviceEnumDX *>(As<cIDeviceEnum>(devices))->Refresh(device, flags);
+    return static_cast<cDeviceEnumDX *>(devices)->Refresh(device, flags);
 }
 
 // The budget check before every draw: the resource manager's ManageTextureMemory once either delta passes its limit.
@@ -392,9 +387,9 @@ cDeviceDX::cDeviceDX()
     : mRefCount(0), mAdapter(0), mDevice(nullptr), mDeviceEnum(nullptr), mResourceManager(nullptr), mState(nullptr),
       mDisplayMonitor(nullptr), mSwapChainCount(0), mSwapChains{}, mTargetProvider(nullptr), mGpuQuery(nullptr),
       mSyncSurface(nullptr), mProbeTexture(nullptr), mSceneDepth(0), mFullscreen(false), mDeviceLost(false),
-      mDeviceFailed(false), mReleased(false), mByte74(false), mCreationBlocked(false)
+      mDeviceFailed(false), mReleased(false), mDriverErrorRetried(false), mCreationBlocked(false)
 {
-    std::memcpy(&mSettings, &ts2_rva_10ca208, offsetof(cDeviceSettings, mColorFormat));
+    std::memcpy(&mSettings, &DefaultMode(), offsetof(cDeviceSettings, mColorFormat));
     mSettings.mColorFormat = nullptr;
     mSettings.mDepthFormat = nullptr;
     mSettings.mBackBufferCount = 1;
@@ -415,7 +410,7 @@ cDeviceDX::~cDeviceDX()
         if (mSwapChains[i]) mSwapChains[i]->Release();
     if (mDisplayMonitor) mDisplayMonitor->Release();
     if (mState) mState->Release();
-    if (mResourceManager) reinterpret_cast<cIGZUnknown *>(mResourceManager)->Release();
+    if (mResourceManager) mResourceManager->Release();
     if (mDeviceEnum) mDeviceEnum->Release();
     ReleaseCom(mDevice);
 }
@@ -426,18 +421,18 @@ bool cDeviceDX::Init(uint32_t adapter)
     try {
         IDirect3D9 *direct3d;
         {
-            HeldService graphics(kGraphicServiceId, kGraphicServiceIid);
-            direct3d = RawSlot<25, IDirect3D9 *>(graphics.Get(), 1u);
+            HeldService<cIGraphicSystemDX> graphics(kGraphicServiceId, kGraphicServiceIid);
+            direct3d = graphics.Get()->GetDirect3D(1);
         }
         HMONITOR const monitor = direct3d->GetAdapterMonitor(adapter);
-        void *const com = GetDirectorFrameworkObject();
+        cIGZCOM *const com = GZCOM();
         ResetCounted(mDisplayMonitor);
-        As<ifaces::cIGZCOM>(com)->GetClassObject(kDisplayMonitorClass, kDisplayMonitorIid, &mDisplayMonitor);
+        com->GetClassObject(kDisplayMonitorClass, kDisplayMonitorIid, &mDisplayMonitor);
         As<ifaces::cIDisplayMonitor>(mDisplayMonitor)->SetMonitor(monitor);
         mAdapter = adapter;
 
         AssignCounted(mDeviceEnum, NewObject(sizeof(cDeviceEnumDX), [&](void *memory) {
-                          return static_cast<cIGZUnknown *>(cDeviceEnumDXAdapters::Construct(memory, nullptr, adapter, this));
+                          return cDeviceEnumDXAdapters::Construct(memory, nullptr, adapter, this);
                       }));
         AssignCounted(mResourceManager, NewObject(cDeviceResourceManagerDX::kSize, [&](void *memory) {
                           return cDeviceResourceManagerAdapters::Construct(memory, nullptr, this);
@@ -449,7 +444,7 @@ bool cDeviceDX::Init(uint32_t adapter)
         return false;
     }
     RefreshDeviceEnum(mDeviceEnum, nullptr, mSettings.mFlags);
-    As<cIDeviceEnum>(mDeviceEnum)->GetAdapterIdentifier(); // copied out and dropped
+    mDeviceEnum->GetAdapterIdentifier(); // copied out and dropped
     return true;
 }
 
@@ -457,7 +452,7 @@ cDeviceDX *__fastcall cDeviceDXAdapters::Construct(void *memory, void *) { retur
 
 bool __fastcall cDeviceDXAdapters::Init(cDeviceDX *device, void *, uint32_t adapter) { return device->Init(adapter); }
 
-void cDeviceDX::ReportFailure(long hr, uint32_t line) { LogD3DError(static_cast<uint32_t>(hr), SourceFile(), line); }
+void cDeviceDX::ReportFailure(long hr, uint32_t line) { LogD3DError(hr, SourceFile(), line); }
 
 // ---- CreateDevice ----
 
@@ -467,7 +462,7 @@ bool cDeviceDX::IsDefaultMode(const cDisplayMode &mode) { return SameMode(mode, 
 
 // What CreateDevice chooses on the way (its locals in the original).
 struct cDeviceRequest {
-    void *window;                   // the window owner service (held by CreateDevice)
+    cICanvasW32Behavior *window;    // the window owner service (held by CreateDevice)
     cDisplayMode mode;              // the display mode (the settings', or the closest listed one)
     cIPixelFormat *displayFormat;   // the format colour and depth are checked against
     cIPixelFormat *color;           // the back buffer format
@@ -504,7 +499,7 @@ bool cDeviceDX::ChooseDisplayMode(cDeviceRequest &request)
 // settings' stencil bits, or with any. False (the device released) when either is missing.
 bool cDeviceDX::ChooseFormats(cDeviceRequest &request)
 {
-    cIDeviceEnum *const devices = As<cIDeviceEnum>(mDeviceEnum);
+    cIDeviceEnum *const devices = mDeviceEnum;
     cIPixelFormat *color = mSettings.mColorFormat;
     cIPixelFormat *depth = mSettings.mDepthFormat;
     request.deviceType = RefreshDeviceEnum(mDeviceEnum, nullptr, mSettings.mFlags);
@@ -567,12 +562,12 @@ void cDeviceDX::ReleaseForRecreate(const cDeviceRequest &request)
     mDeviceFailed = false;
     mReleased = true;
     mDeviceLost = false;
-    RawSlot<38>(request.window, 1u);
-    RawSlot<22>(request.window, 1u);
+    request.window->SetInputOff(true);
+    request.window->SetActive(true);
     mState->ReleaseDeviceObjects();
     ReleaseFrameObjects();
     mResourceManager->ReleaseNonSurvivors();
-    if (!IsDefaultMode(request.mode)) RawSlot<37>(request.window, 1u);
+    if (!IsDefaultMode(request.mode)) request.window->SetFullscreen(true);
 }
 
 // Swapping, multisampling and back buffers from the flags and the enumeration (flip when discarding and the device can,
@@ -611,7 +606,7 @@ void __cdecl ClampMultisample(uint32_t *type, uint32_t *quality, cIDeviceEnum *d
 
 void cDeviceDX::BuildPresentParameters(cDeviceRequest &request)
 {
-    cIDeviceEnum *const devices = As<cIDeviceEnum>(mDeviceEnum);
+    cIDeviceEnum *const devices = mDeviceEnum;
     const uint32_t flags = mSettings.mFlags;
     D3DSWAPEFFECT swap = (flags & kFlagCopySwap) ? D3DSWAPEFFECT_COPY : D3DSWAPEFFECT_DISCARD;
     uint32_t multisampleType = 0, multisampleQuality = 0;
@@ -640,7 +635,7 @@ void cDeviceDX::BuildPresentParameters(cDeviceRequest &request)
     pp.MultiSampleType = static_cast<D3DMULTISAMPLE_TYPE>(multisampleType);
     pp.MultiSampleQuality = multisampleQuality;
     pp.SwapEffect = swap;
-    pp.hDeviceWindow = RawSlot<40, HWND>(request.window);
+    pp.hDeviceWindow = request.window->GetHwnd();
     pp.Windowed = IsDefaultMode(request.mode);
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = static_cast<D3DFORMAT>(request.depth->GetFormatId());
@@ -674,7 +669,7 @@ long cDeviceDX::ResetD3DDevice(cDeviceRequest &request)
         if (hr == D3D_OK) {
             if (!IsDefaultMode(request.mode) || !mFullscreen) break;
             mFullscreen = false;
-            RawSlot<37>(request.window, 0u);
+            request.window->SetFullscreen(false);
             continue;
         }
         bool giveUp = false;
@@ -713,23 +708,23 @@ long cDeviceDX::ResetD3DDevice(cDeviceRequest &request)
 long cDeviceDX::CreateD3DDevice(cDeviceRequest &request)
 {
     D3DPRESENT_PARAMETERS &pp = request.present;
-    HeldService graphics(kGraphicServiceId, kGraphicServiceIid);
-    IDirect3D9 *const direct3d = RawSlot<25, IDirect3D9 *>(graphics.Get(), request.deviceType);
+    HeldService<cIGraphicSystemDX> graphics(kGraphicServiceId, kGraphicServiceIid);
+    IDirect3D9 *const direct3d = graphics.Get()->GetDirect3D(request.deviceType);
     IDirect3DDevice9 *created = nullptr;
     const auto create = [&] {
         D3DPRESENT_PARAMETERS copy = pp;
-        HWND const window = RawSlot<40, HWND>(request.window);
+        HWND const window = request.window->GetHwnd();
         return direct3d->CreateDevice(mAdapter, static_cast<D3DDEVTYPE>(request.deviceType), window, request.behavior,
                                       &copy, &created);
     };
     HRESULT hr;
     for (;;) {
         hr = create();
-        if (hr != D3D_OK && RawSlot<39, bool>(request.window)) {
-            RawSlot<37>(request.window, 0u);
+        if (hr != D3D_OK && request.window->IsFullscreen()) {
+            request.window->SetFullscreen(false);
             mSettings.mMode = DefaultMode();
             request.mode = DefaultMode();
-            RawSlot<18>(request.window, request.mode.mWidth, request.mode.mHeight);
+            request.window->SetSize(static_cast<int32_t>(request.mode.mWidth), static_cast<int32_t>(request.mode.mHeight));
             pp.BackBufferWidth = 0;
             pp.BackBufferHeight = 0;
             pp.Windowed = IsDefaultMode(request.mode);
@@ -765,7 +760,7 @@ long cDeviceDX::CreateD3DDevice(cDeviceRequest &request)
 // once per swap chain, plus once.
 void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *before)
 {
-    cIDeviceEnum *const devices = As<cIDeviceEnum>(mDeviceEnum);
+    cIDeviceEnum *const devices = mDeviceEnum;
     mDeviceLost = false;
     mDeviceFailed = false;
     mFullscreen = !IsDefaultMode(request.mode);
@@ -773,13 +768,13 @@ void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *b
     mResourceManager->ReleaseOnModeChange(); // the original is passed the device and the mode, and reads neither
     mSwapChainCount = request.present.BackBufferCount;
     for (uint32_t i = 0; i < mSwapChainCount; ++i) {
-        cIGZUnknown *chain = nullptr;
-        As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(kSwapChainClass, kDeviceSurfaceIid,
+        cISurfaceDX *chain = nullptr;
+        GZCOM()->GetClassObject(kSwapChainClass, kDeviceSurfaceIid,
                                                                           reinterpret_cast<void **>(&chain));
         IDirect3DSurface9 *backBuffer = nullptr;
         const HRESULT hr = mDevice->GetBackBuffer(0, i, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
         if (FAILED(hr)) ReportFailure(hr, kLineGetBackBuffer);
-        RawSlot<5>(chain, this, backBuffer);
+        chain->Init(this, backBuffer);
         backBuffer->Release();
         AssignCounted(mSwapChains[i], chain);
         if (chain) chain->Release();
@@ -787,11 +782,11 @@ void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *b
     IDirect3DSurface9 *depth = nullptr;
     HRESULT hr = mDevice->GetDepthStencilSurface(&depth);
     if (FAILED(hr)) ReportFailure(hr, kLineGetDepthStencil);
-    void *const com = GetDirectorFrameworkObject();
+    cIGZCOM *const com = GZCOM();
     ResetCounted(mTargetProvider);
-    As<ifaces::cIGZCOM>(com)->GetClassObject(kTargetProviderClass, kDeviceSurfaceIid,
+    com->GetClassObject(kTargetProviderClass, kDeviceSurfaceIid,
                                              reinterpret_cast<void **>(&mTargetProvider));
-    RawSlot<5>(mTargetProvider, this, depth);
+    mTargetProvider->Init(this, depth);
     depth->Release();
 
     if (request.deviceType != kSoftwareDevice) {
@@ -826,7 +821,7 @@ void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *b
         OnDeviceLost();
         return;
     }
-    if (valid == D3DERR_DRIVERINTERNALERROR) ThrowGraphicsError();
+    if (valid == D3DERR_DRIVERINTERNALERROR) throw cError(0);
     hr = mDevice->SetVertexDeclaration(nullptr);
     if (FAILED(hr)) ReportFailure(hr, valid == D3D_OK ? kLineClearDeclaration : kLineClearDeclarationInvalid);
     if (FAILED(valid)) return;
@@ -842,7 +837,7 @@ void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *b
     if (presented == D3DERR_DEVICELOST)
         OnDeviceLost();
     else if (presented == D3DERR_DRIVERINTERNALERROR)
-        ThrowGraphicsError();
+        throw cError(0);
     else if (FAILED(presented))
         ReportFailure(presented, kLineFirstPresent);
 }
@@ -850,11 +845,11 @@ void cDeviceDX::TakeNewDevice(const cDeviceRequest &request, IDirect3DDevice9 *b
 bool cDeviceDX::CreateDevice()
 {
     if (mCreationBlocked) return true;
-    cIDeviceEnum *const devices = As<cIDeviceEnum>(mDeviceEnum);
+    cIDeviceEnum *const devices = mDeviceEnum;
     devices->GetAdapterIdentifier(); // copied out and dropped
     if (IsDefaultMode(mSettings.mMode)) devices->GetAdapterDisplayMode(); // dropped too
 
-    HeldService window(kWindowServiceId, kWindowServiceIid);
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowServiceIid);
     cDeviceRequest request{};
     request.window = window.Get();
     request.mode = mSettings.mMode;
@@ -865,7 +860,7 @@ bool cDeviceDX::CreateDevice()
     }
     // The default mode (also when the search came back to it) is shown in the desktop's format.
     if (IsDefaultMode(request.mode))
-        request.displayFormat = RawSlot<5, cIPixelFormat *>(GetPixelFormatsManagerCached());
+        request.displayFormat = static_cast<cIPixelFormatsManager *>(GetPixelFormatsManagerCached())->GetUnknownFormat();
     if (!ChooseFormats(request)) return false;
 
     ReleaseForRecreate(request);
@@ -876,10 +871,10 @@ bool cDeviceDX::CreateDevice()
     mReleased = false;
     if (SUCCEEDED(hr)) TakeNewDevice(request, before);
 
-    RawSlot<22>(request.window, 1u);
-    RawSlot<38>(request.window, 0u);
+    request.window->SetActive(true);
+    request.window->SetInputOff(false);
     if (!IsDeviceReady() || mDeviceLost) {
-        RawSlot<26>(request.window);
+        request.window->FillBackground();
         return false;
     }
     cDeviceEvent created(cDeviceEvent::kCreated);
@@ -950,7 +945,7 @@ nGZEvent::cIConnectionManager *cDeviceDX::GetEventManager()
 
 // 0x169bf0: a connection change keeps the active bit in step; a canvas message is a frame; a window resize recreates
 // the device when the back buffer no longer has the client size (and reports the device lost when that fails).
-void cDeviceDX::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
+void cDeviceDX::OnEvent(uint32_t type, uint32_t, void *data, cIGZUnknown *)
 {
     if (type == nGZEvent::cConnectionChangedEvent::kType) {
         const bool listened = GetEventManager()->HasConnectionsFrom(this);
@@ -980,7 +975,7 @@ void cDeviceDX::NotifyListeners(uint32_t type, uint32_t arg1, void *data)
     ListenerRange range(GetEventManager(), this, type);
     while (!range.AtEnd()) {
         nGZEvent::cIAbstractBehavior *const listener = range.Listener();
-        listener->OnEvent(range.ListenerEvent(), arg1, data, reinterpret_cast<uintptr_t>(static_cast<cIGZUnknown *>(this)));
+        listener->OnEvent(range.ListenerEvent(), arg1, data, static_cast<cIGZUnknown *>(this));
         range.Next();
     }
 }
@@ -1039,15 +1034,16 @@ nGZEvent::cAttributeIDRange cDeviceDX::GetEventIds()
 nGZEvent::cEventAttribute cDeviceDX::GetEventAttribute(uint32_t event)
 {
     const auto found = Registry()->find(event);
-    return found != Registry()->end() ? found->second : ts2_rva_fecaf8;
+    const nGZEvent::cEventAttribute &unknownEvent = ts2_rva_fecaf8;
+    return found != Registry()->end() ? found->second : unknownEvent;
 }
 
 // ---- cIDeviceDX: getters ----
 
 cIGZUnknown *cDeviceDX::GetDeviceEnum() { return mDeviceEnum; }
 cIGZUnknown *cDeviceDX::GetDeviceEnumConst() { return mDeviceEnum; }
-cIGZUnknown *cDeviceDX::GetDeviceEnum44() { return mDeviceEnum; }
-cIGZUnknown *cDeviceDX::GetDeviceEnum45() { return mDeviceEnum; }
+cIDeviceEnum *cDeviceDX::GetDeviceEnumDX() { return mDeviceEnum; }
+cIDeviceEnum *cDeviceDX::GetDeviceEnumDXConst() { return mDeviceEnum; }
 cDeviceResourceManagerDX *cDeviceDX::GetResourceManagerConst() { return mResourceManager; }
 cDeviceResourceManagerDX *cDeviceDX::GetResourceManager() { return mResourceManager; }
 cDeviceStateDX *cDeviceDX::GetState() { return mState; }
@@ -1072,11 +1068,11 @@ bool cDeviceDX::InScene() { return IsDeviceReady() ? mSceneDepth != 0 : false; }
 // 0x169eb0.
 bool cDeviceDX::IsFullscreen() { return IsDeviceReady() ? mFullscreen : false; }
 
-// 0x167830: the swap chain's back buffer (its slot 4).
-cIGZUnknown *cDeviceDX::GetBackBuffer(uint32_t swapChain) { return RawSlot<4, cIGZUnknown *>(mSwapChains[swapChain]); }
+// 0x167830: the swap chain's back buffer surface.
+cIGZUnknown *cDeviceDX::GetBackBuffer(uint32_t swapChain) { return mSwapChains[swapChain]->GetSurfaceConst(); }
 
 // 0x167840.
-cIGZUnknown *cDeviceDX::GetTargetProviderSurface() { return RawSlot<4, cIGZUnknown *>(mTargetProvider); }
+cIGZUnknown *cDeviceDX::GetTargetProviderSurface() { return mTargetProvider->GetSurfaceConst(); }
 
 // 0x16a410: the size of the render target the state cache holds.
 cDeviceTargetSize cDeviceDX::GetTargetSize() { return {mState->mWanted.targetWidth, mState->mWanted.targetHeight}; }
@@ -1116,7 +1112,7 @@ bool cDeviceDX::ApplySettings(const cDeviceSettings *settings)
     return false;
 }
 
-// 0x169690: once per loss: listeners told (event code 4), then the window owner service's slot 26.
+// 0x169690: once per loss: listeners told (event code 4), then the window's background filled.
 void cDeviceDX::OnDeviceLost()
 {
     if (mDeviceLost) return;
@@ -1125,15 +1121,15 @@ void cDeviceDX::OnDeviceLost()
         cDeviceEvent event(cDeviceEvent::kLost);
         NotifyListeners(cDeviceEvent::kEventId, 0, &event);
     }
-    HeldService window(kWindowServiceId, kWindowServiceIid);
-    RawSlot<26>(window.Get()); // the service is assumed
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowServiceIid);
+    window.Get()->FillBackground(); // the service is assumed
 }
 
 // 0x16a5c0.
 void cDeviceDX::ReleaseDevice()
 {
-    HeldService window(kWindowServiceId, kWindowServiceIid);
-    if (HasDeviceOrLost()) RawSlot<38>(window.Get(), 1u);
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowServiceIid);
+    if (HasDeviceOrLost()) window.Get()->SetInputOff(true);
     if (IsDeviceReady()) {
         if (mSceneDepth) {
             const HRESULT hr = mDevice->EndScene();
@@ -1155,8 +1151,8 @@ void cDeviceDX::ReleaseDevice()
     mDeviceLost = false;
     mDeviceFailed = false;
     mReleased = false;
-    RawSlot<37>(window.Get(), 0u);
-    RawSlot<26>(window.Get());
+    window.Get()->SetFullscreen(false);
+    window.Get()->FillBackground();
 }
 
 void cDeviceDX::ReleaseFrameObjects()
@@ -1186,8 +1182,10 @@ void cDeviceDX::ProcessVertices(uint32_t srcStartIndex, uint32_t destIndex, uint
                                 cIGZUnknown *declaration)
 {
     mState->ResetTexCoordStates();
-    // The answers are not released, as in the original. The original leaves them uninitialised, so a failed query
-    // passes a stale stack word to the driver; ours passes null (not reproduced: the value is indeterminate).
+    // The answers are not counted (the buffer's: cVertexArrayDX.h; the declaration's: kIidD3DVertexDeclaration in
+    // cVertexFormat.h), so they are not released. The original leaves them uninitialised,
+    // so a failed query passes a stale stack word to the driver; ours passes null (not reproduced: the value is
+    // indeterminate).
     IDirect3DVertexBuffer9 *buffer = nullptr;
     IDirect3DVertexDeclaration9 *d3dDeclaration = nullptr;
     destBuffer->QueryInterface(kVertexBufferIid, reinterpret_cast<void **>(&buffer));
@@ -1207,8 +1205,8 @@ void cDeviceDX::Clear(uint32_t flags, const float *color, float z, uint32_t sten
         D3DSURFACE_DESC desc{};
         const HRESULT hr = mState->mWanted.depth->GetDesc(&desc);
         if (FAILED(hr)) ReportFailure(hr, kLineDepthDesc);
-        void *const formats = GetPixelFormatsManagerCached();
-        if (HasStencilBits(As<ifaces::cIPixelFormatsManager>(formats)->GetFormat(desc.Format))) clear |= D3DCLEAR_STENCIL;
+        auto *const formats = static_cast<cIPixelFormatsManager *>(GetPixelFormatsManagerCached());
+        if (HasStencilBits(formats->GetFormat(desc.Format))) clear |= D3DCLEAR_STENCIL;
     }
     if (!clear) return;
     const HRESULT hr = mDevice->Clear(0, nullptr, clear, PackColor(color), z, stencil);
@@ -1217,30 +1215,33 @@ void cDeviceDX::Clear(uint32_t flags, const float *color, float z, uint32_t sten
 
 // 0x167a60: each colour target in turn becomes the render target and is cleared over `rect`; the depth and stencil
 // with the first only.
-void cDeviceDX::ClearTargets(const void *targets, const int32_t *rect, uint32_t flags, const float *color, float z,
-                             uint32_t stencil)
+void cDeviceDX::ClearTargets(const cRenderTargetsState *targets, const int32_t *rect, uint32_t flags, const float *color,
+                             float z, uint32_t stencil)
 {
-    const RenderTargets *const state = static_cast<const RenderTargets *>(targets);
+    cIGZUnknown *const depthTarget = targets->mDepthTarget;
     uint32_t clear = flags & D3DCLEAR_TARGET;
-    if ((flags & D3DCLEAR_ZBUFFER) && state->mDepth) clear |= D3DCLEAR_ZBUFFER;
-    if ((flags & D3DCLEAR_STENCIL) && state->mDepth &&
-        HasStencilBits(As<ifaces::cISurface>(state->mDepth)->GetPixelFormat()))
+    if ((flags & D3DCLEAR_ZBUFFER) && depthTarget) clear |= D3DCLEAR_ZBUFFER;
+    if ((flags & D3DCLEAR_STENCIL) && depthTarget &&
+        HasStencilBits(static_cast<cIPixelFormat *>(As<ifaces::cISurface>(depthTarget)->GetPixelFormat())))
         clear |= D3DCLEAR_STENCIL;
     if (!clear) return;
+    // The surfaces' IDirect3DSurface9 answers are not counted (cSurfaceDX.h), so none is released.
     IDirect3DSurface9 *depth = nullptr;
-    if (state->mDepth) state->mDepth->QueryInterface(kD3DSurfaceIid, reinterpret_cast<void **>(&depth));
+    if (depthTarget) depthTarget->QueryInterface(kD3DSurfaceIid, reinterpret_cast<void **>(&depth));
     D3DRECT area;
     std::memcpy(&area, rect, sizeof area);
     const D3DCOLOR packed = PackColor(color);
     // ORIGINAL-BUG: the targets' answers go into the colour argument's stack slot, so a target that does not answer
-    // is cleared through the previous answer (the first time, the colour pointer itself).
-    void *surface = const_cast<float *>(color);
-    for (cIGZUnknown *const target : state->mColors) {
+    // is cleared through the previous answer, and the first time through the colour pointer itself, handed to the
+    // driver as a surface. Ours keeps the previous answer but starts from null; the game's targets (cSurfaceDX) always
+    // answer, so the first one never reaches the colour pointer in play.
+    IDirect3DSurface9 *surface = nullptr;
+    for (cIGZUnknown *const target : targets->mTargets.surface) {
         if (!target) continue;
-        target->QueryInterface(kD3DSurfaceIid, &surface);
+        target->QueryInterface(kD3DSurfaceIid, reinterpret_cast<void **>(&surface));
         const uint32_t height = As<ifaces::cISurface>(target)->GetHeight();
         const uint32_t width = As<ifaces::cISurface>(target)->GetWidth();
-        mState->SetBackBufferTarget(static_cast<IDirect3DSurface9 *>(surface), depth, width, height);
+        mState->SetBackBufferTarget(surface, depth, width, height);
         const HRESULT hr = mDevice->Clear(1, &area, clear, packed, z, stencil);
         if (FAILED(hr)) ReportFailure(hr, kLineClearTargets);
         clear &= ~(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
@@ -1308,10 +1309,14 @@ void cDeviceDX::WaitForGpu()
     HRESULT hr = mDevice->Clear(0, nullptr, D3DCLEAR_TARGET, clearColor, 0.0f, 0);
     if (FAILED(hr)) ReportFailure(hr, kLineSyncClear);
     clearColor += 0x08080808;
-    D3DLOCKED_RECT locked;
+    D3DLOCKED_RECT locked{};
     hr = mSyncSurface->LockRect(&locked, nullptr, kSyncLockFlags);
-    if (FAILED(hr)) ReportFailure(hr, kLineSyncLock);
-    *static_cast<uint8_t *>(locked.pBits) ^= 0x88;
+    // ORIGINAL-BUG: the original touches the byte even when the lock failed (the report does not throw), through an
+    // uninitialised pointer; ours touches it only when the lock answered.
+    if (FAILED(hr))
+        ReportFailure(hr, kLineSyncLock);
+    else
+        *static_cast<uint8_t *>(locked.pBits) ^= 0x88;
     hr = mSyncSurface->UnlockRect();
     if (FAILED(hr)) ReportFailure(hr, kLineSyncUnlock);
     mState->MarkTargetsDirty();
@@ -1320,15 +1325,16 @@ void cDeviceDX::WaitForGpu()
 // 0x169f70: a banner, the enumeration's and the state cache's dumps, to `stream` or a new debugger stream.
 void cDeviceDX::DumpInfo(cIGZUnknown *stream)
 {
-    if (!stream) stream = reinterpret_cast<cIGZUnknown *>(static_cast<cRZTextODSStream *>(::operator new(0x10))->Construct());
+    if (!stream) stream = new cRZTextODSStream;
     if (stream) stream->AddRef();
     ifaces::cIGZOStream *const out = As<ifaces::cIGZOStream>(stream);
-    out->SetRZCharStr(ts2_rva_d9e598); // a rule
-    out->SetRZCharStr(ts2_rva_d9e5f0); // "Device info"
-    out->SetRZCharStr(ts2_rva_d9e598);
-    static_cast<cDeviceEnumDX *>(As<cIDeviceEnum>(mDeviceEnum))->DumpInfo(stream);
+    const char *const rule = ts2_rva_d9e598, *const title = ts2_rva_d9e5f0, *const newline = ts2_rva_d9e644;
+    out->SetRZCharStr(rule);
+    out->SetRZCharStr(title); // "Device info"
+    out->SetRZCharStr(rule);
+    static_cast<cDeviceEnumDX *>(mDeviceEnum)->DumpInfo(stream);
     mState->DumpInfo(stream);
-    out->SetRZCharStr(ts2_rva_d9e644); // a newline
+    out->SetRZCharStr(newline);
     stream->Release();
 }
 
@@ -1345,10 +1351,10 @@ void cDeviceDX::HandleCanvasEvent(const uint32_t *message)
     HRESULT hr = mDevice->TestCooperativeLevel();
     if (kind == kCanvasPaint && hr == D3D_OK && !mDeviceLost) hr = PresentFrame();
     if (hr == D3DERR_DRIVERINTERNALERROR) {
-        if (mByte74 || !CreateDevice()) ThrowGraphicsError();
+        if (mDriverErrorRetried || !CreateDevice()) throw cError(0);
         return;
     }
-    mByte74 = false;
+    mDriverErrorRetried = false;
     if (hr == D3DERR_DEVICELOST) {
         OnDeviceLost();
         SleepBriefly();
@@ -1376,7 +1382,7 @@ int32_t cDeviceDX::PresentFrame()
             mSceneDepth = 0;
             mDevice->EndScene();
         }
-        return reinterpret_cast<const int32_t *>(&error)[1]; // the HRESULT at +4
+        return error.mResult;
     }
 }
 

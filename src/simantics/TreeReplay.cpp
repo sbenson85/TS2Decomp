@@ -44,19 +44,14 @@ TreeReplayNode *AsNode(StdHashNode *node)
 
 } // namespace
 
-void TreeReplayMap::Construct()
+TreeReplayMap::TreeReplayMap() : mMaxLoadFactor(0), mList{nullptr, 0}, mMask(kInitialBuckets - 1), mBucketCount(kInitialBuckets)
 {
-    mMaxLoadFactor = 0;
-    mList.mHead = nullptr;
-    mList.mSize = 0;
     TreeReplayNode *head = static_cast<TreeReplayNode *>(::operator new(TreeReplayNode::kSize));
     head->next = head;
     head->prev = head;
     mList.mHead = head;
-    mMask = kInitialBuckets - 1;
-    mBucketCount = kInitialBuckets;
     mMaxLoadFactor = 1.0f;
-    new (&mBuckets) std::vector<TreeReplayNode *>(2 * kInitialBuckets, head);
+    mBuckets.assign(kInitialBuckets, {head, head});
 }
 
 TreeReplayNode *TreeReplayMap::Find(const TreeReplayKey &key)
@@ -86,9 +81,9 @@ void TreeReplayList::FreeNodes()
 }
 
 // 0x5757a0.
-void TreeReplayMap::Destroy()
+TreeReplayMap::~TreeReplayMap()
 {
-    std::vector<TreeReplayNode *>().swap(mBuckets);
+    std::vector<TreeReplayBucket>().swap(mBuckets);
     mList.FreeNodes();
 }
 
@@ -100,7 +95,7 @@ void TreeReplayMap::Clear()
     mList.mHead->next = mList.mHead;
     mList.mHead->prev = mList.mHead;
     mList.mSize = 0;
-    std::fill(mBuckets.begin(), mBuckets.end(), mList.mHead);
+    std::fill(mBuckets.begin(), mBuckets.end(), TreeReplayBucket{mList.mHead, mList.mHead});
 }
 
 // 0x575280.
@@ -148,14 +143,8 @@ TreeReplayMap::InsertResult *TreeReplayMap::Insert(InsertResult *result, const T
     where->prev = node;
 
     TreeReplayBucket *bucket = BucketFor(hash);
-    if (bucket->mFirst == mList.mHead) {
-        bucket->mFirst = node;
-        bucket->mLast = node;
-    } else if (bucket->mFirst == where) {
-        bucket->mFirst = node;
-    } else if (bucket->mLast == before) {
-        bucket->mLast = node;
-    }
+    if (bucket->mFirst == mList.mHead) bucket->mLast = node; // it was empty
+    bucket->mFirst = node;
     result->mNode = node;
     result->mInserted = 1;
     return result;
@@ -174,10 +163,11 @@ void TreeReplayMap::Rehash(uint32_t buckets)
 
     TreeReplayNode *head = mList.mHead;
     // The bucket vector only grows: a smaller table keeps the vector it has (all entries reset to the sentinel).
-    if (mBuckets.size() >= newCount * 2) {
-        std::fill(mBuckets.begin(), mBuckets.end(), head);
+    const TreeReplayBucket empty{head, head};
+    if (mBuckets.size() >= newCount) {
+        std::fill(mBuckets.begin(), mBuckets.end(), empty);
     } else {
-        std::vector<TreeReplayNode *> grown(newCount * 2, head);
+        std::vector<TreeReplayBucket> grown(newCount, empty);
         mBuckets.swap(grown);
     }
     mMask = newCount - 1;

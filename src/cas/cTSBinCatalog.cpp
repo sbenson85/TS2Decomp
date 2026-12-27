@@ -1,173 +1,87 @@
 #include "cas/cTSBinCatalog.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "rz/RZFrameworkHelpers.h"
+#include "cas/cTSBinCatalogFilters.h"
+#include "cas/cTSBinCatalogParts.h"
+#include "cas/cTSBinInfoFactory.h"
+#include "gz/cGZPersistResourceKeyFilterByType.h"
+#include "gz/cIGZFrameWork.h"
+#include "gz/cIGZPersistResourceKeyList.h"
 #include "rz/ServiceGetters.h"
 #include "rz/Singleton_20ddfb.h"
+#include "ts/cTSPersistDBSegmentT.h"
 
 #include <algorithm>
-#include <bit>
 #include <new>
 
 namespace nTSCASCore {
 
+using namespace bincat;
+
 namespace {
 
-// nTSCASCore::cTSBinInfoFactory as Init builds it inline (12 bytes, not ours): the cIGZPersistResourceFactory vtable (a
-// dead store), the cRZUnknown part at +4 (0x1b9052: vtable, zero count), then the class's two game vtables.
-struct BinInfoFactoryLayout {
-    const void *mVTable;      // +0x0 0xe8af20
-    RZUnknownLayout mUnknown; // +0x4 0xe8af40, count +8
-};
-static_assert(sizeof(BinInfoFactoryLayout) == 0xc, "BinInfoFactoryLayout layout");
-constexpr uint32_t kPersistResourceFactoryVTable = 0xda6718;
-constexpr uint32_t kBinInfoFactoryVTable = 0xe8af20;
-constexpr uint32_t kBinInfoFactoryVTable4 = 0xe8af40;
-constexpr uint32_t kFactoryKind = 0x8c4f2caa;
-constexpr uint32_t kFactoryTypes[] = {0xac598eac, 0x6c4f359d, 0x0c560f39}; // outfit data, bin info, sim fragment
+constexpr uint32_t kFactoryId = 0x8c4f2caa;
+constexpr uint32_t kDefaultGroup = 0x4f184aa9; // where a new bin or fragment without a group goes
+constexpr uint32_t kPersistServiceId = 0x056b906e;
+constexpr uint32_t kPersistSystemIid = 0x9af5e924;
 
-constexpr uint32_t kBinType = 0x6c4f359d;      // cTSBinInfo's resource type
-constexpr uint32_t kBinIid = 0x6c4f3599;       // cTSBinInfo's interface
-constexpr uint32_t kFragmentType = 0x0c560f39; // cTSSimFragment's resource type
-constexpr uint32_t kOutfitType = 0xac598eac;   // the outfit data a collection lists (slot 46)
-constexpr uint32_t kDefaultGroup = 0x4f184aa9;
-constexpr uint32_t kGroupIid = 0x3b2271bb;     // what a source answers with its group (slot 4) and its state (slot 6)
-constexpr uint32_t kFragmentSize = 0x74;
-constexpr uint32_t kTypeFilterVTable = 0xda5cf0; // cGZPersistResourceKeyFilterByType (the persist code's)
-
-// cGZPersistResourceKeyFilterByType as slot 5 builds it (12 bytes, not ours: the game's vtable, its count, the type).
-struct KeyFilterByType {
-    const void *mVTable;
-    uint32_t mRefCount;
-    uint32_t mType;
-};
-static_assert(sizeof(KeyFilterByType) == 0xc, "KeyFilterByType layout");
-
-// cTSBinTypeFilter as slot 31 builds it on its stack (12 bytes; its constructor 0xb644a0 is still game code).
-struct BinTypeFilter {
-    const void *mVTable;
-    uint32_t mRefCount;
-    int32_t mType;
-};
-static_assert(sizeof(BinTypeFilter) == 0xc, "BinTypeFilter layout");
-
-// A source's resource keys (slot 19's out-parameter), from the allocator service.
-using KeyList = std::vector<BinKey, GZServiceAllocator<BinKey>>;
-
-// ---- the image's code this class still calls (`this` the catalog) ----
-
-void EnsureLoaded(cTSBinCatalog *self)
+// The source holding that key, null when none does.
+// ORIGINAL-BUG: the reference the manager hands out with it is never released, so the package stays open for good.
+cIGZPersistDBSegment *FindSource(cIGZPersistResourceManager *manager, const BinKey &key)
 {
-    OriginalFunction<void(__thiscall *)(cTSBinCatalog *), 0xb88e10>()(self);
-}
-bool LoadSource(cTSBinCatalog *self, void *source, uint32_t flag)
-{
-    return OriginalFunction<bool(__thiscall *)(cTSBinCatalog *, void *, uint32_t), 0xb8d6b0>()(self, source, flag);
-}
-void RebuildIndex(cTSBinCatalog *self) { OriginalFunction<void(__thiscall *)(cTSBinCatalog *), 0xb8f3d0>()(self); }
-void UpdatePositions(cTSBinCatalog *self) { OriginalFunction<void(__thiscall *)(cTSBinCatalog *), 0xb90b80>()(self); }
-// 0xb8cbe0: one step of a pending object's work (its state's low byte the step; -1 when done).
-void WorkPending(cTSBinCatalog *self, PendingEntry *entry)
-{
-    OriginalFunction<void(__thiscall *)(cTSBinCatalog *, PendingEntry *), 0xb8cbe0>()(self, entry);
-}
-// 0xb8a8d0: the fragment filing `outfit` in the bin `bin` (null when none).
-void *FindFragment(cTSBinCatalog *self, const BinKey *outfit, const BinKey *bin)
-{
-    return OriginalFunction<void *(__thiscall *)(cTSBinCatalog *, const BinKey *, const BinKey *), 0xb8a8d0>()(self, outfit,
-                                                                                                                 bin);
-}
-// 0xb8adc0: renumbers the fragments in [first, last) one apart; whether every save went through.
-bool RenumberRange(cTSBinCatalog *self, BinRef *first, BinRef *last)
-{
-    return OriginalFunction<bool(__thiscall *)(cTSBinCatalog *, BinRef *, BinRef *), 0xb8adc0>()(self, first, last);
-}
-// 0xb8feb0 (cdecl): tells a source a key left it.
-void SourceDropped(void *source, const BinKey *key)
-{
-    OriginalFunction<uint8_t(__cdecl *)(void *, const BinKey *), 0xb8feb0>()(source, key);
-}
-using GatherFn = void(__thiscall *)(cTSBinCatalog *, BinList *, void *, void *, bool);
-
-void *PersistService() { return CachedServiceGetter<0x10fc684, 0x056b906e, 0x9af5e924>(); } // 0xb8bcb0
-void *PersistServiceDirect() { return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); } // 0xb390c0
-
-// ---- the slots of the objects the catalog holds ----
-
-void *Call3(void *object) { return VirtualCall<void *(__thiscall *)(void *), 3>(object); }
-// A resource's key (slot 3: written into `buffer`, which is answered).
-const BinKey *KeyOf(void *object, BinKey *buffer)
-{
-    return VirtualCall<const BinKey *(__thiscall *)(void *, BinKey *), 3>(object, buffer);
-}
-void SetKey(void *object, const BinKey *key) { VirtualCall<void(__thiscall *)(void *, const BinKey *), 4>(object, key); }
-template <int Slot> uint32_t WordAt(void *object) { return VirtualCall<uint32_t(__thiscall *)(void *), Slot>(object); }
-template <int Slot> uint8_t ByteAt(void *object) { return VirtualCall<uint8_t(__thiscall *)(void *), Slot>(object); }
-// A bin's sort index (slots 22 / 23).
-int32_t BinIndex(void *bin) { return VirtualCall<int32_t(__thiscall *)(void *), 22>(bin); }
-void SetBinIndex(void *bin, int32_t index) { VirtualCall<void(__thiscall *)(void *, int32_t), 23>(bin, index); }
-// A fragment's bin key (19), outfit key (21), sort index (24 / 25) and layer (26 / 27).
-const BinKey *BinKeyOf(void *fragment) { return VirtualCall<const BinKey *(__thiscall *)(void *), 19>(fragment); }
-const BinKey *OutfitKeyOf(void *fragment) { return VirtualCall<const BinKey *(__thiscall *)(void *), 21>(fragment); }
-void SetFragmentIndex(void *fragment, int32_t index)
-{
-    VirtualCall<void(__thiscall *)(void *, int32_t), 24>(fragment, index);
-}
-int32_t FragmentIndexOf(void *fragment) { return VirtualCall<int32_t(__thiscall *)(void *), 25>(fragment); }
-uint16_t LayerOf(void *fragment) { return VirtualCall<uint16_t(__thiscall *)(void *), 27>(fragment); }
-uint32_t SourceId(void *source) { return WordAt<15>(source); }
-bool Query(void *object, uint32_t iid, void **out)
-{
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(object, iid, out);
-}
-void Grab(void *object) { VirtualCall<uint32_t(__thiscall *)(void *), 1>(object); }
-void Drop(void *object) { VirtualCall<uint32_t(__thiscall *)(void *), 2>(object); }
-
-// The persist manager (the service's slot 3): 15 whether a key is taken, 34 the source holding a key (raw), 13 files a
-// key in a source, 10 forgets a key, 8 takes a resource.
-bool KeyTaken(void *manager, const BinKey *key)
-{
-    return VirtualCall<bool(__thiscall *)(void *, const BinKey *), 15>(manager, key);
-}
-void SourceOf(void *manager, const BinKey *key, void **out)
-{
-    VirtualCall<void(__thiscall *)(void *, const BinKey *, void **), 34>(manager, key, out);
-}
-void ForgetKey(void *manager, const BinKey *key) { VirtualCall<void(__thiscall *)(void *, const BinKey *), 10>(manager, key); }
-// The service's slot 16: saves a resource (into `source`, or where it lives).
-uint8_t Save(void *service, void *resource, void *source)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, void *, void *), 16>(service, resource, source);
-}
-// A source's slot 26 (drops a key), 10 (marks itself changed).
-uint8_t SourceRemove(void *source, const BinKey *key)
-{
-    return VirtualCall<uint8_t(__thiscall *)(void *, const BinKey *), 26>(source, key);
-}
-uint8_t SourceTouch(void *source) { return VirtualCall<uint8_t(__thiscall *)(void *), 10>(source); }
-
-bool SameKey(const BinKey *a, const BinKey *b)
-{
-    return a->type == b->type && a->group == b->group && a->instance == b->instance && a->resource == b->resource;
+    cIGZPersistDBSegment *source = nullptr;
+    manager->FindSegmentWithKey(ResourceKey(key), &source);
+    return source;
 }
 
-// The display order: by sort index (slot 22, signed); a null bin sorts last (0xb86470's and 0xb8ad20's predicate; the
+// The display order: by sort index (signed); a null bin sorts last (0xb86470's and 0xb8ad20's predicate; the
 // left operand's index is read first).
-bool BinBefore(void *a, void *b)
+bool BinBefore(cITSBinInfo *a, cITSBinInfo *b)
 {
     if (!a) return false;
     if (!b) return true;
-    const int32_t left = BinIndex(a);
-    return left < BinIndex(b);
+    const int32_t left = a->GetSortIndex();
+    return left < b->GetSortIndex();
 }
 struct BinLess {
-    bool operator()(const BinRef &a, const BinRef &b) const { return BinBefore(a.Get(), b.Get()); }
-    bool operator()(const BinRef &a, void *b) const { return BinBefore(a.Get(), b); }
+    bool operator()(const BinRef &a, const BinRef &b) const { return BinBefore(Bin(a), Bin(b)); }
+    bool operator()(const BinRef &a, cITSBinInfo *b) const { return BinBefore(Bin(a), b); }
 };
 
-// The fragments' order by layer (slot 27, 16 bits): 0 first, 0xffff last, the others from the highest down.
+// 0xb8aaf0: in the run of `list` with `fragment`'s layer, the entry with its key (each entry's key read before the
+// fragment's), else the list's end.
+BinRef *FindSameFragment(BinList *list, cITSSimFragment *fragment)
+{
+    auto [first, last] = std::equal_range(list->data(), list->data() + list->size(), fragment, FragmentLess{});
+    for (BinRef *it = first; it != last; ++it) {
+        const BinKey entry = KeyOf(Fragment(*it));
+        if (SameKey(KeyOf(fragment), entry)) return it;
+    }
+    return list->data() + list->size();
+}
+
+// The bins' list a slot works on: the caller's, or the display order.
+BinList &ListOr(BinList *list, BinList &order) { return list ? *list : order; }
+
+} // namespace
+
+// ---- what the catalog's files share (cTSBinCatalogParts.h) ----
+
+namespace bincat {
+
+cITSPersistSystem *PersistSystem()
+{
+    return CachedService<cITSPersistSystem, ts2_rva_10fc684, kPersistServiceId, kPersistSystemIid>();
+}
+cITSPersistSystem *PersistSystemUncached()
+{
+    return CachedService<cITSPersistSystem, ts2_rva_10faf6c, kPersistServiceId, kPersistSystemIid>();
+}
+
+bool LoadBin(const cGZPersistResourceKey &key, BinRef &out)
+{
+    return uint8_t(PersistSystem()->GetResource(&key.type, cITSBinInfo::kInterfaceId, out.AsPPVoid(), 0, 0)) != 0;
+}
+
 int32_t CompareLayers(uint16_t a, uint16_t b)
 {
     if (a == b) return 0;
@@ -177,51 +91,30 @@ int32_t CompareLayers(uint16_t a, uint16_t b)
     if (b == 0xffff) return -1;
     return b < a ? -1 : 1;
 }
-bool FragmentBefore(void *a, void *b)
-{
-    const uint16_t left = LayerOf(a);
-    return CompareLayers(left, LayerOf(b)) < 0;
-}
-struct FragmentLess {
-    bool operator()(const BinRef &a, const BinRef &b) const { return FragmentBefore(a.Get(), b.Get()); }
-    bool operator()(const BinRef &a, void *b) const { return FragmentBefore(a.Get(), b); }
-    bool operator()(void *a, const BinRef &b) const { return FragmentBefore(a, b.Get()); }
-};
 
-// The fragments' full order (0x72079e, MoveFragment's sort): by layer, then by sort index (slot 25, the right operand's
-// read first): descending in layer 0, ascending in the others.
-bool FragmentSortBefore(void *a, void *b)
+bool FragmentLess::Before(cITSSimFragment *a, cITSSimFragment *b)
 {
-    const uint16_t left = LayerOf(a);
-    const uint16_t right = LayerOf(b);
+    const uint16_t left = a->GetProduct();
+    return CompareLayers(left, b->GetProduct()) < 0;
+}
+
+// The right operand's index is read first.
+bool IsBeforeInLayer(cITSSimFragment *a, cITSSimFragment *b, uint16_t layer)
+{
+    const int32_t theirs = b->GetSortIndex();
+    const int32_t own = a->GetSortIndex();
+    return layer == 0 ? own > theirs : own < theirs;
+}
+
+bool FragmentSortLess::operator()(const BinRef &a, const BinRef &b) const
+{
+    const uint16_t left = Fragment(a)->GetProduct();
+    const uint16_t right = Fragment(b)->GetProduct();
     if (left != right) return CompareLayers(left, right) < 0;
-    const int32_t theirs = FragmentIndexOf(b);
-    const int32_t own = FragmentIndexOf(a);
-    return left == 0 ? own > theirs : own < theirs;
-}
-struct FragmentSortLess {
-    bool operator()(const BinRef &a, const BinRef &b) const { return FragmentSortBefore(a.Get(), b.Get()); }
-};
-
-// 0xb8aaf0: in the run of `list` with `fragment`'s layer, the entry with its key (each entry's key read before the
-// fragment's), else the list's end.
-BinRef *FindSameFragment(BinList *list, void *fragment)
-{
-    auto [first, last] = std::equal_range(list->data(), list->data() + list->size(), fragment, FragmentLess{});
-    for (BinRef *it = first; it != last; ++it) {
-        BinKey a;
-        BinKey b;
-        const BinKey *entry = KeyOf(it->Get(), &a);
-        const BinKey *own = KeyOf(fragment, &b);
-        if (SameKey(own, entry)) return it;
-    }
-    return list->data() + list->size();
+    return IsBeforeInLayer(Fragment(a), Fragment(b), left);
 }
 
-// The bins' list a slot works on: the caller's, or the display order.
-BinList &ListOr(BinList *list, BinList &order) { return list ? *list : order; }
-
-} // namespace
+} // namespace bincat
 
 // ---- construction ----
 
@@ -259,21 +152,14 @@ uint32_t cTSBinCatalog::Release() { return rz::cRZSystemService::Release(); }
 bool cTSBinCatalog::Init()
 {
     // The base's Init (shared 0x144910) answers true without side effects: the original's early return is dead.
-    void *manager = Call3(PersistService());
-    auto *factory = static_cast<BinInfoFactoryLayout *>(::operator new(sizeof(BinInfoFactoryLayout)));
-    factory->mVTable = GameAddress<void>(kPersistResourceFactoryVTable);
-    factory->mUnknown.Construct();
-    factory->mVTable = GameAddress<void>(kBinInfoFactoryVTable);
-    factory->mUnknown.mVTable = GameAddress<void>(kBinInfoFactoryVTable4);
-    Grab(factory);
-    for (uint32_t type : kFactoryTypes) {
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *), 20>(manager, kFactoryKind, type, factory);
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
+    const cRZAutoRefCount<cTSBinInfoFactory> factory(new cTSBinInfoFactory);
+    for (const uint32_t type :
+         {cTSBinInfoFactory::kTypeOutfitData, cTSBinInfoFactory::kTypeBinInfo, cTSBinInfoFactory::kTypeSimFragment}) {
+        manager->RegisterFactory(kFactoryId, type, factory.Get());
     }
-    // The framework, cached in a global the first time (as the original does); its slot 9 takes the system.
-    void *&framework = *GameAddress<void *>(0x10f5194);
-    if (!framework) framework = GetServiceObject();
-    VirtualCall<uint32_t(__thiscall *)(void *, void *), 9>(framework, this);
-    Drop(factory);
+    if (!CachedFrameworkService()) CachedFrameworkService() = RZFramework();
+    static_cast<cIGZFrameWork *>(CachedFrameworkService())->AddToTick(this);
     return true;
 }
 
@@ -291,10 +177,10 @@ bool cTSBinCatalog::OnTick(uint32_t counter)
 {
     for (size_t i = 0; i < mPending.size(); ++i) {
         PendingEntry &entry = mPending[i];
-        if (entry.state != 0xffffffffu) {
+        if (entry.state != kDone) {
             const uint8_t step = static_cast<uint8_t>(entry.state);
-            WorkPending(this, &entry);
-            if (entry.state != 0xffffffffu) {
+            WorkPending(&entry);
+            if (entry.state != kDone) {
                 if (static_cast<uint8_t>(entry.state) != step) return rz::cRZSystemService::OnTick(counter);
                 continue;
             }
@@ -309,23 +195,23 @@ bool cTSBinCatalog::OnTick(uint32_t counter)
 
 // 0xb8d5a0: loads every source not loaded yet. Before the first EnsureLoaded that is EnsureLoaded itself. Otherwise each
 // source is loaded again (LoadSource 0xb8d6b0, counting its bins into mBinCount); one that fails leaves the catalog when
-// it has no 0x3b2271bb interface or that interface's slot 6 answers 1. Then a count marks the order dirty, the index is
+// it isn't a TS segment (cITSPersistDBSegment) or is one of kind 1. Then a count marks the order dirty, the index is
 // rebuilt (0xb8f3d0) when kept, and the sources count as loaded.
 uint32_t cTSBinCatalog::LoadSources()
 {
     if (!mLoaded) {
-        EnsureLoaded(this);
+        EnsureLoaded();
         return mBinCount;
     }
     if (mSourcesLoaded) return mBinCount;
     mBinCount = 0;
-    BinRef held;
+    cRZAutoRefCount<cITSPersistDBSegment> segment;
     for (auto it = mSources.begin(); it != mSources.end();) {
-        void *source = it->Get();
+        cIGZPersistDBSegment *const source = Source(*it);
         // ORIGINAL-BUG: a null source is neither loaded nor skipped: the loop never ends.
         if (!source) continue;
-        if (!LoadSource(this, source, 0)) {
-            if (!Query(source, kGroupIid, held.AsPPVoid()) || WordAt<6>(held.Get()) == 1) {
+        if (!LoadSource(source, false)) {
+            if (!source->QueryInterface(cITSPersistDBSegment::kIid, segment.AsPPVoid()) || segment->GetKind() == 1) {
                 it = mSources.erase(it);
                 continue;
             }
@@ -333,7 +219,7 @@ uint32_t cTSBinCatalog::LoadSources()
         ++it;
     }
     if (mBinCount) mDirty = true;
-    if (mIndexed) RebuildIndex(this);
+    if (mIndexed) RebuildIndex();
     mSourcesLoaded = true;
     return mBinCount;
 }
@@ -347,7 +233,7 @@ bool cTSBinCatalog::AddSource(void *source, bool load)
         mSources.push_back(held);
         held = BinRef();
         if (load) {
-            LoadSource(this, source, 1);
+            LoadSource(Source(source), true);
         } else {
             mSourcesLoaded = false;
         }
@@ -362,46 +248,35 @@ bool cTSBinCatalog::RemoveSource(void *source)
 {
     if (!source) return false;
     bool removed = false;
-    const uint32_t id = SourceId(source);
+    const uint32_t id = Source(source)->GetSegmentID();
     for (auto it = mSources.begin(); it != mSources.end(); ++it) {
-        if (SourceId(it->Get()) != id) continue;
+        if (Source(*it)->GetSegmentID() != id) continue;
         if (mIndexed) {
             BinList fragments;
-            OriginalFunction<void(__cdecl *)(void *, BinList *, uint32_t, uint32_t), 0xb87f70>()(it->Get(), &fragments, 0, 0);
-            OriginalFunction<void(__thiscall *)(cTSBinCatalog *, BinList *), 0xb903a0>()(this, &fragments);
+            GatherFromSource(Source(*it), &fragments, nullptr, nullptr);
+            UnindexFragments(&fragments);
         }
         mSources.erase(it);
         removed = true;
         break;
     }
-    auto *filter = static_cast<KeyFilterByType *>(::operator new(sizeof(KeyFilterByType)));
-    if (filter) {
-        filter->mRefCount = 0;
-        filter->mVTable = GameAddress<void>(kTypeFilterVTable);
-        filter->mType = kBinType;
-        Grab(filter);
-    }
-    KeyList keys;
-    const uint32_t count = VirtualCall<uint32_t(__thiscall *)(void *, KeyList *, void *), 19>(source, &keys, filter);
+    cRZAutoRefCount<cGZPersistResourceKeyFilterByType> filter(new cGZPersistResourceKeyFilterByType(kBinType));
+    cIGZPersistResourceKeyList keys;
+    const uint32_t count = Source(source)->GetResourceKeyList(&keys, filter.Get());
     for (uint32_t i = 0; i < count; ++i) {
-        auto group = mBins.find(keys.data()[i].group);
+        auto group = mBins.find(keys[i].group);
         if (group == mBins.end()) continue;
         BinInstanceMap &bins = group->second;
         for (auto it = bins.begin(); it != bins.end();) {
             BinRef bin = it->second;
             auto current = it++;
-            if (bin) {
-                BinKey key;
-                if (VirtualCall<bool(__thiscall *)(void *, const BinKey *), 20>(source, KeyOf(bin.Get(), &key))) {
-                    bins.erase(current);
-                    mDirty = true;
-                }
+            if (bin && Source(source)->TestForRecord(Bin(bin)->GetKey())) {
+                bins.erase(current);
+                mDirty = true;
             }
         }
         if (bins.empty()) mBins.erase(group);
     }
-    keys = KeyList();
-    if (filter) Drop(filter);
     return removed;
 }
 
@@ -409,9 +284,9 @@ bool cTSBinCatalog::RemoveSource(void *source)
 bool cTSBinCatalog::HasSource(void *source)
 {
     if (!source) return false;
-    const uint32_t id = SourceId(source);
+    const uint32_t id = Source(source)->GetSegmentID();
     for (auto &held : mSources) {
-        if (SourceId(held.Get()) == id) return true;
+        if (Source(held)->GetSegmentID() == id) return true;
     }
     return false;
 }
@@ -421,7 +296,7 @@ void cTSBinCatalog::GetSourceNames(ContentServiceStrings *out)
 {
     for (auto it = mSources.begin(); it != mSources.end(); ++it) {
         ContentString name;
-        VirtualCall<void(__thiscall *)(void *, cIGZString *), 11>(it->Get(), name.s.AsInterface());
+        Source(*it)->GetPath(name.s);
         out->push_back(name);
     }
 }
@@ -435,40 +310,34 @@ void cTSBinCatalog::GetSourceNames(ContentServiceStrings *out)
 // (made when new) under its instance, and the source is marked changed.
 bool cTSBinCatalog::AddBin(void *bin, void *source)
 {
-    EnsureLoaded(this);
-    void *manager = Call3(PersistService());
-    BinKey key;
-    KeyOf(bin, &key);
+    EnsureLoaded();
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
+    BinKey key = KeyOf(Bin(bin));
     if (key.group == 0) key.group = kDefaultGroup;
     key.type = kBinType;
     if (key.instance == 0) {
         do {
             key.instance = ++mNextInstance;
-        } while (KeyTaken(manager, &key));
+        } while (manager->TestForKey(ResourceKey(key)));
     }
-    void *target = source;
+    cIGZPersistDBSegment *target = Source(source);
     if (!target) {
-        SourceOf(manager, &key, &target);
+        target = FindSource(manager, key);
         if (!target) {
             if (mSources.empty()) return false;
-            target = mSources.front().Get();
+            target = Source(mSources.front());
         }
     }
-    if (VirtualCall<bool(__thiscall *)(void *, const BinKey *), 20>(target, &key)) ForgetKey(manager, &key);
-    SetKey(bin, &key);
-    VirtualCall<void(__thiscall *)(void *, void *), 8>(manager, bin);
-    if (!VirtualCall<bool(__thiscall *)(void *, const BinKey *, void *), 13>(manager, &key, target)) return false;
+    if (target->TestForRecord(ResourceKey(key))) manager->ForgetResource(ResourceKey(key));
+    Bin(bin)->SetKey(ResourceKey(key));
+    manager->CacheResource(Bin(bin));
+    if (!manager->SaveResource(ResourceKey(key), target)) return false;
     if (source) AddSource(source, true);
-    BinKey scratch;
-    auto group = mBins.find(KeyOf(bin, &scratch)->group);
-    if (group == mBins.end()) {
-        mBins.emplace(KeyOf(bin, &scratch)->group, BinInstanceMap{});
-        group = mBins.find(KeyOf(bin, &scratch)->group);
-    }
-    group->second[KeyOf(bin, &scratch)->instance].Assign(static_cast<cIGZUnknown *>(bin));
+    const BinKey filed = KeyOf(Bin(bin));
+    mBins[filed.group][filed.instance].Assign(Bin(bin));
     mDirty = true;
-    SourceTouch(target);
-    if (mIndexed) OriginalFunction<void(__thiscall *)(cTSBinCatalog *, void *), 0xb87a40>()(this, bin);
+    target->Flush();
+    if (mIndexed) IndexBin(Bin(bin));
     return true;
 }
 
@@ -476,20 +345,14 @@ bool cTSBinCatalog::AddBin(void *bin, void *source)
 // source or a filing fails (the rest are still filed).
 bool cTSBinCatalog::SaveBins(uint32_t)
 {
-    EnsureLoaded(this);
+    EnsureLoaded();
     bool ok = true;
-    void *manager = Call3(PersistService());
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
     for (auto &[group, bins] : mBins) {
         for (auto &[instance, bin] : bins) {
-            BinKey key;
-            KeyOf(bin.Get(), &key);
-            void *source = nullptr;
-            SourceOf(manager, &key, &source);
-            if (!source) {
-                ok = false;
-            } else {
-                ok &= VirtualCall<bool(__thiscall *)(void *, const BinKey *, void *), 13>(manager, &key, source);
-            }
+            const BinKey key = KeyOf(Bin(bin));
+            cIGZPersistDBSegment *const source = FindSource(manager, key);
+            if (!source || !manager->SaveResource(ResourceKey(key), source)) ok = false;
         }
     }
     return ok;
@@ -517,35 +380,32 @@ void cTSBinCatalog::ClearIndex() { mIndex.clear(); }
 // slot 26; 0xb8feb0 told), and the manager forgets the key. False without a source; else the source's answer.
 bool cTSBinCatalog::RemoveBin(void *bin)
 {
-    EnsureLoaded(this);
-    void *manager = Call3(PersistService());
-    BinKey key;
-    KeyOf(bin, &key);
-    BinKey scratch;
-    auto group = mBins.find(KeyOf(bin, &scratch)->group);
+    EnsureLoaded();
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
+    const BinKey key = KeyOf(Bin(bin));
+    auto group = mBins.find(key.group);
     if (group != mBins.end()) {
         BinInstanceMap &bins = group->second;
-        auto it = bins.find(KeyOf(bin, &scratch)->instance);
+        auto it = bins.find(key.instance);
         if (it != bins.end()) {
             bins.erase(it);
             mDirty = true;
         }
         if (bins.empty()) mBins.erase(group);
     }
-    void *source = nullptr;
-    SourceOf(manager, &key, &source);
+    cIGZPersistDBSegment *const source = FindSource(manager, key);
     if (!source) return false;
-    const uint8_t removed = SourceRemove(source, &key);
-    SourceDropped(source, &key);
-    ForgetKey(manager, &key);
-    if (mIndexed && removed) OriginalFunction<void(__thiscall *)(cTSBinCatalog *, void *), 0xb90150>()(this, bin);
-    return std::bit_cast<bool>(removed);
+    const bool removed = source->DeleteRecord(ResourceKey(key));
+    DeleteUnusedKeyList(source, key);
+    manager->ForgetResource(ResourceKey(key));
+    if (mIndexed && removed) UnindexBin(Bin(bin));
+    return removed;
 }
 
 // 0xb8d4e0: the number of bins in the display order (sorted first when dirty).
 uint32_t cTSBinCatalog::BinCount()
 {
-    EnsureLoaded(this);
+    EnsureLoaded();
     if (mDirty) SortBins();
     return static_cast<uint32_t>(mOrder.size());
 }
@@ -553,23 +413,23 @@ uint32_t cTSBinCatalog::BinCount()
 // 0xb8be30: the bins (display order) whose type mask (slot 12) shares a bit with `mask`.
 void cTSBinCatalog::GetBinsOfType(BinList *out, uint32_t mask)
 {
-    EnsureLoaded(this);
+    EnsureLoaded();
     out->clear();
     if (mDirty) SortBins();
     for (auto &bin : mOrder) {
-        if (mask & WordAt<12>(bin.Get())) out->push_back(bin);
+        if (mask & Bin(bin)->GetTypeMask()) out->push_back(bin);
     }
 }
 
 // 0xb8beb0: the bins (display order) `filter` takes (its slot 3); without a filter, all of them.
-void cTSBinCatalog::GetBins(BinList *out, void *filter)
+void cTSBinCatalog::GetBins(BinList *out, cITSBinFilter *filter)
 {
-    EnsureLoaded(this);
+    EnsureLoaded();
     out->clear();
     if (mDirty) SortBins();
     if (filter) {
         for (auto &bin : mOrder) {
-            if (VirtualCall<bool(__thiscall *)(void *, void *), 3>(filter, bin.Get())) out->push_back(bin);
+            if (filter->Accept(bin.Get())) out->push_back(bin);
         }
     } else if (out != &mOrder) {
         *out = mOrder;
@@ -580,7 +440,7 @@ void cTSBinCatalog::GetBins(BinList *out, void *filter)
 // (0xb90b80, which keeps them in sort mode 1).
 void cTSBinCatalog::SortBins()
 {
-    EnsureLoaded(this);
+    EnsureLoaded();
     mOrder.clear();
     for (auto &[group, bins] : mBins) {
         for (auto &[instance, ref] : bins) {
@@ -591,13 +451,13 @@ void cTSBinCatalog::SortBins()
     }
     std::sort(mOrder.begin(), mOrder.end(), BinLess{});
     mDirty = false;
-    UpdatePositions(this);
+    UpdatePositions();
 }
 
 // 0xb8ad20: where `bin` goes in the display order by its sort index (the first entry not before it), -1 past the end.
 int32_t cTSBinCatalog::IndexOfBin(void *bin)
 {
-    auto it = std::lower_bound(mOrder.begin(), mOrder.end(), bin, BinLess{});
+    auto it = std::lower_bound(mOrder.begin(), mOrder.end(), Bin(bin), BinLess{});
     if (it == mOrder.end()) return -1;
     return static_cast<int32_t>(it - mOrder.begin());
 }
@@ -622,7 +482,7 @@ uint32_t cTSBinCatalog::MoveBinAt(uint32_t index, uint32_t direction, BinList *l
     if (count < 2) return index;
     BinRef bin = bins.at(index);
     if (!bin) return index;
-    const int32_t oldIndex = BinIndex(bin.Get());
+    const int32_t oldIndex = Bin(bin)->GetSortIndex();
     uint32_t target = index;
     BinRef other;
     int32_t newIndex = 0;
@@ -632,7 +492,7 @@ uint32_t cTSBinCatalog::MoveBinAt(uint32_t index, uint32_t direction, BinList *l
         target = index - 1;
         other = bins.at(target);
         if (!other) return index;
-        newIndex = BinIndex(other.Get());
+        newIndex = Bin(other)->GetSortIndex();
         if (target == index) return index;
         break;
     case 1:
@@ -640,23 +500,23 @@ uint32_t cTSBinCatalog::MoveBinAt(uint32_t index, uint32_t direction, BinList *l
         if (target >= count) return index;
         other = bins.at(target);
         if (!other) return index;
-        newIndex = BinIndex(other.Get());
+        newIndex = Bin(other)->GetSortIndex();
         if (target == index) return index;
         break;
     case 2: {
         if (index == 0) return index;
-        void *first = bins.at(0).Get();
+        cITSBinInfo *const first = Bin(bins.at(0));
         if (!first) return index;
-        newIndex = BinIndex(first) - 1;
+        newIndex = first->GetSortIndex() - 1;
         target = 0;
         break;
     }
     case 3: {
         if (index + 1 >= count) return index;
         const uint32_t last = count - 1;
-        void *tail = bins.at(last).Get();
+        cITSBinInfo *const tail = Bin(bins.at(last));
         if (!tail) return index;
-        newIndex = BinIndex(tail) + 1;
+        newIndex = tail->GetSortIndex() + 1;
         target = last;
         if (target == index) return index;
         break;
@@ -664,18 +524,18 @@ uint32_t cTSBinCatalog::MoveBinAt(uint32_t index, uint32_t direction, BinList *l
     default:
         return index;
     }
-    void *service = PersistServiceDirect();
-    SetBinIndex(bin.Get(), newIndex);
-    if (!Save(service, bin.Get(), nullptr)) {
-        SetBinIndex(bin.Get(), oldIndex);
+    cITSPersistSystem *const persist = PersistSystemUncached();
+    Bin(bin)->SetSortIndex(newIndex);
+    if (!persist->SaveResource(bin.Get(), nullptr)) {
+        Bin(bin)->SetSortIndex(oldIndex);
         return index;
     }
     if (other) {
-        SetBinIndex(other.Get(), oldIndex);
-        if (!Save(service, other.Get(), nullptr)) {
-            SetBinIndex(bin.Get(), oldIndex);
-            Save(service, bin.Get(), nullptr);
-            SetBinIndex(other.Get(), newIndex);
+        Bin(other)->SetSortIndex(oldIndex);
+        if (!persist->SaveResource(other.Get(), nullptr)) {
+            Bin(bin)->SetSortIndex(oldIndex);
+            persist->SaveResource(bin.Get(), nullptr);
+            Bin(other)->SetSortIndex(newIndex);
             return index;
         }
     }
@@ -710,19 +570,19 @@ bool cTSBinCatalog::RenumberBins(BinList *list)
     } else if (mDirty) {
         SortBins();
     }
-    void *service = PersistServiceDirect();
+    cITSPersistSystem *const persist = PersistSystemUncached();
     // The count was taken before the sort: a display order the sort shortened throws out_of_range, as the original's.
-    void *first = bins.at(0).Get();
+    cITSBinInfo *const first = Bin(bins.at(0));
     if (!first) return false;
-    int32_t previous = BinIndex(first);
+    int32_t previous = first->GetSortIndex();
     for (uint32_t i = 1; i < count; ++i) {
-        void *bin = bins.at(i).Get();
+        cITSBinInfo *const bin = Bin(bins.at(i));
         if (!bin) return false;
-        int32_t current = BinIndex(bin);
+        int32_t current = bin->GetSortIndex();
         if (previous >= current) {
-            SetBinIndex(bin, previous + 1);
-            if (!Save(service, bin, nullptr)) {
-                SetBinIndex(bin, current);
+            bin->SetSortIndex(previous + 1);
+            if (!persist->SaveResource(bin, nullptr)) {
+                bin->SetSortIndex(current);
                 return false;
             }
             current = previous + 1;
@@ -736,7 +596,7 @@ bool cTSBinCatalog::RenumberBins(BinList *list)
 void *cTSBinCatalog::FindBinType(uint32_t id)
 {
     for (auto &type : mBinTypes) {
-        if (WordAt<12>(type.Get()) == id) return type.Get();
+        if (Bin(type)->GetTypeMask() == id) return type.Get();
     }
     return nullptr;
 }
@@ -754,150 +614,127 @@ void *cTSBinCatalog::FindBin(const BinKey *key)
 // ---- fragments ----
 
 // 0xb87bd0: files `fragment`. A fragment key with a group and an instance is kept (whether the manager knows it is
-// "existing"); otherwise the fragment already filing the same outfit in the same bin (0xb8a8d0) lends its key and sort
-// index ("existing"), or the key gets type 0x0c560f39, the bin's group (or 0x4f184aa9) and a fresh instance, and the
-// fragment is keyed. An existing fragment fails unless allowed. It is saved (the service's slot 16) into `source` (which
-// then joins), or into the source holding its key (existing) or its bin's key; failing that, a new fragment is saved
-// once more after taking the custom source's group (its 0x3b2271bb interface's slot 4) as its slot 9. Then the index
-// learns it (0xb8f420 for the bin of an existing one, 0xb87eb0 for a new one) and it moves to its place by layer (slot
-// 25 for layer 0, else 24).
+// "existing"); otherwise the fragment already filing the same outfit in the same bin lends its key and sort index
+// ("existing"), or the key gets the fragments' type, the bin's group (or 0x4f184aa9) and a fresh instance, and the fragment
+// is keyed. An existing fragment fails unless allowed. It is saved into `source` (which then joins), or into the source
+// holding its key (existing) or its bin's key; failing that, a new fragment is saved once more in the custom source's group.
+// Then the index learns it and it moves to its place in its layer.
 bool cTSBinCatalog::AddFragment(void *fragment, void *source, bool allowExisting)
 {
-    EnsureLoaded(this);
-    void *service = PersistService();
-    BinKey key;
-    KeyOf(fragment, &key);
+    EnsureLoaded();
+    cITSSimFragment *const added = Fragment(fragment);
+    cITSPersistSystem *const persist = PersistSystem();
+    BinKey key = KeyOf(added);
     bool existing;
     if (key.type == kFragmentType && key.group != 0 && key.instance != 0) {
-        existing = KeyTaken(Call3(service), &key);
+        existing = ResourceManager(persist)->TestForKey(ResourceKey(key)) != 0;
     } else {
-        const BinKey *bin = BinKeyOf(fragment);
-        void *found = FindFragment(this, OutfitKeyOf(fragment), bin);
+        const BinKey bin = MapKey(added->GetBinKey());
+        cITSSimFragment *const found = FindFragment(MapKey(added->GetObjectKey()), bin);
         existing = found != nullptr;
         if (found) {
-            BinKey scratch;
-            key = *KeyOf(found, &scratch);
-            SetFragmentIndex(fragment, FragmentIndexOf(found));
+            key = KeyOf(found);
+            added->SetSortIndex(found->GetSortIndex());
         } else {
             key.type = kFragmentType;
             if (key.group == 0) {
-                const uint32_t group = BinKeyOf(fragment)->group;
+                const uint32_t group = added->GetBinKey().group;
                 key.group = group ? group : kDefaultGroup;
             }
             if (key.instance == 0) {
                 do {
                     key.instance = ++mNextInstance;
-                } while (KeyTaken(Call3(service), &key));
+                } while (ResourceManager(persist)->TestForKey(ResourceKey(key)));
             }
         }
-        SetKey(fragment, &key);
+        added->SetKey(ResourceKey(key));
     }
     if (existing && !allowExisting) return false;
-    uint8_t ok;
     if (source) {
-        ok = Save(service, fragment, source);
-        if (!ok) return false;
+        if (!persist->SaveResource(added, source)) return false;
         AddSource(source, true);
     } else {
-        BinRef holder;
-        BinKey where;
-        if (existing) {
-            BinKey scratch;
-            where = *KeyOf(fragment, &scratch);
-        } else {
-            where = *BinKeyOf(fragment);
-        }
-        void *manager = Call3(service);
-        SourceOf(manager, &where, holder.AsPPVoid());
-        ok = Save(service, fragment, holder.Get());
-        if (!ok && !existing && mCustomSource) {
-            BinRef grouped;
-            if (Query(mCustomSource.Get(), kGroupIid, grouped.AsPPVoid())) {
-                VirtualCall<void(__thiscall *)(void *, uint32_t), 9>(fragment, WordAt<4>(grouped.Get()));
-                ok = Save(service, fragment, nullptr);
+        cRZAutoRefCount<cIGZPersistDBSegment> holder;
+        const cGZPersistResourceKey where = existing ? added->GetKey() : added->GetBinKey();
+        ResourceManager(persist)->FindSegmentWithKey(where, holder.AsOut());
+        bool saved = persist->SaveResource(added, holder.Get()) != 0;
+        if (!saved && !existing && mCustomSource) {
+            cRZAutoRefCount<cITSPersistDBSegment> custom;
+            if (Source(mCustomSource)->QueryInterface(cITSPersistDBSegment::kIid, custom.AsPPVoid())) {
+                added->SetGroup(custom->GetSegmentGroup());
+                saved = persist->SaveResource(added, nullptr) != 0;
             }
         }
-        if (!ok) return false;
+        if (!saved) return false;
     }
     if (mIndexed) {
         if (existing) {
-            OriginalFunction<void(__thiscall *)(cTSBinCatalog *, const BinKey *), 0xb8f420>()(this, BinKeyOf(fragment));
+            SortIndexedBin(added->GetBinKey());
         } else {
-            OriginalFunction<void(__thiscall *)(cTSBinCatalog *, void *), 0xb87eb0>()(this, fragment);
+            IndexFragment(added);
         }
     }
-    if (LayerOf(fragment) == 0) {
+    if (added->GetProduct() == 0) {
         MoveFragmentAfter(fragment);
     } else {
         MoveFragmentBefore(fragment);
     }
-    return std::bit_cast<bool>(ok);
+    return true;
 }
 
-// 0xb90cd0: saves a fragment the manager knows (the service's slot 16); the index learns its bin again (0xb8f420).
+// 0xb90cd0: saves a fragment the manager knows; its bin's fragments in the index are put in order again.
 bool cTSBinCatalog::SaveFragment(void *fragment)
 {
-    EnsureLoaded(this);
-    void *manager = Call3(PersistService());
-    BinKey key;
-    if (!KeyTaken(manager, KeyOf(fragment, &key))) return false;
-    const uint8_t saved = Save(PersistService(), fragment, nullptr);
-    if (saved && mIndexed) {
-        OriginalFunction<void(__thiscall *)(cTSBinCatalog *, const BinKey *), 0xb8f420>()(this, BinKeyOf(fragment));
-    }
-    return std::bit_cast<bool>(saved);
+    EnsureLoaded();
+    if (!ResourceManager(PersistSystem())->TestForKey(Fragment(fragment)->GetKey())) return false;
+    if (!PersistSystem()->SaveResource(fragment, nullptr)) return false;
+    if (mIndexed) SortIndexedBin(Fragment(fragment)->GetBinKey());
+    return true;
 }
 
+namespace {
+
+// Gives `fragment` the sort index of the entry at `target`, and shifts that one and each from there to the fragment's old
+// place `from` one index (`shift`) towards it, saving them while the saves succeed.
+bool TakePlace(cITSSimFragment *fragment, BinRef *target, BinRef *from, int32_t shift)
+{
+    cITSPersistSystem *const persist = PersistSystem();
+    fragment->SetSortIndex(Fragment(*target)->GetSortIndex());
+    bool saved = persist->SaveResource(fragment, nullptr) != 0;
+    for (BinRef *it = target; it != from && saved; it += shift) {
+        cITSSimFragment *const entry = Fragment(*it);
+        entry->SetSortIndex(entry->GetSortIndex() + shift);
+        saved = persist->SaveResource(entry, nullptr) != 0;
+    }
+    return saved;
+}
+
+} // namespace
+
 // 0xb8c640: moves `fragment` `delta` places within its layer's run of `list` (sorted by layer): past the run's start
-// (delta < 0) or end it goes to the run's edge (slots 25 / 24). Otherwise it takes the sort index of the entry `delta`
-// away, and every entry from there to its old place shifts one index the other way, each saved (the service's slot
-// 16) while the saves succeed. The run is sorted again (by layer and sort index) after.
+// (delta < 0) or end it goes to the run's edge (MoveFragmentAfter / MoveFragmentBefore). The run is sorted again (by layer
+// and sort index) after.
 bool cTSBinCatalog::MoveFragment(BinList *list, void *fragment, int32_t delta)
 {
     if (delta == 0) return true;
     BinRef *begin = list->data();
-    auto [first, last] = std::equal_range(begin, begin + list->size(), fragment, FragmentLess{});
-    BinRef *it = FindSameFragment(list, fragment);
-    uint8_t ok;
-    if (delta < 0) {
-        if (delta < first - it) return MoveFragmentAfter(fragment);
-        void *service = PersistService();
-        BinRef *p = it + delta;
-        SetFragmentIndex(fragment, FragmentIndexOf(p->Get()));
-        ok = Save(service, fragment, nullptr);
-        for (; p != it && ok; ++p) {
-            void *entry = p->Get();
-            SetFragmentIndex(entry, FragmentIndexOf(entry) + 1);
-            ok = Save(service, entry, nullptr);
-        }
-    } else {
-        if (delta > (last - it) - 1) return MoveFragmentBefore(fragment);
-        void *service = PersistService();
-        BinRef *p = it + delta;
-        SetFragmentIndex(fragment, FragmentIndexOf(p->Get()));
-        ok = Save(service, fragment, nullptr);
-        for (; p != it && ok; --p) {
-            void *entry = p->Get();
-            SetFragmentIndex(entry, FragmentIndexOf(entry) - 1);
-            ok = Save(service, entry, nullptr);
-        }
-    }
+    auto [first, last] = std::equal_range(begin, begin + list->size(), Fragment(fragment), FragmentLess{});
+    BinRef *it = FindSameFragment(list, Fragment(fragment));
+    if (delta < 0 && delta < first - it) return MoveFragmentAfter(fragment);
+    if (delta > 0 && delta > (last - it) - 1) return MoveFragmentBefore(fragment);
+    const bool saved = TakePlace(Fragment(fragment), it + delta, it, delta < 0 ? 1 : -1);
     std::sort(first, last, FragmentSortLess{});
-    return std::bit_cast<bool>(ok);
+    return saved;
 }
 
-// 0xb8c7f0: MoveFragment within the fragments of `fragment`'s bin: the index's list when kept, else the bin's fragments
-// (the bin got from the service's slot 5, its fragments from slot 32). False when the bin is not found.
+// 0xb8c7f0: MoveFragment within the fragments of `fragment`'s bin: the index's list when kept, else the bin's fragments.
+// False when the bin is not found.
 bool cTSBinCatalog::MoveFragmentBy(void *fragment, int32_t delta)
 {
     if (delta == 0) return true;
-    if (mIndexed) return MoveFragment(&mIndex[*BinKeyOf(fragment)], fragment, delta);
+    if (mIndexed) return MoveFragment(&mIndex[MapKey(Fragment(fragment)->GetBinKey())], fragment, delta);
     BinRef bin;
-    const BinKey *key = BinKeyOf(fragment);
-    if (!VirtualCall<bool(__thiscall *)(void *, const BinKey *, uint32_t, void **, uint32_t, uint32_t), 5>(
-            PersistService(), key, kBinIid, bin.AsPPVoid(), 0, 0)) {
-        return false;
-    }
+    if (!LoadBin(Fragment(fragment)->GetBinKey(), bin)) return false;
     BinList fragments;
     GetBinFragments(bin.Get(), &fragments, nullptr);
     return MoveFragment(&fragments, fragment, delta);
@@ -905,129 +742,122 @@ bool cTSBinCatalog::MoveFragmentBy(void *fragment, int32_t delta)
 
 namespace {
 
-// Slots 24 / 25: `fragment` placed one index past (`step` +1) or before (-1) its neighbour (0xb8b340 / 0xb8b770 find
-// it), the direction flipped for layer 0; nothing when it is already there or is that neighbour.
-bool StepFragment(cTSBinCatalog *self, void *fragment, int32_t step, uint32_t finder)
+// Slots 24 / 25: `fragment` placed one index past (`step` +1) or before (-1) `neighbour`, the direction flipped for layer 0;
+// nothing when it is already there or is that neighbour.
+bool PlaceBeside(cTSBinCatalog *catalog, cITSSimFragment *fragment, cITSSimFragment *neighbour, int32_t step)
 {
-    BinRef neighbour;
-    using Finder = bool(__thiscall *)(cTSBinCatalog *, void *, void **);
-    const bool found = finder == 0xb8b340
-        ? OriginalFunction<Finder, 0xb8b340>()(self, fragment, neighbour.AsPPVoid())
-        : OriginalFunction<Finder, 0xb8b770>()(self, fragment, neighbour.AsPPVoid());
-    if (!found) return false;
-    const int32_t own = FragmentIndexOf(fragment);
-    const int32_t other = FragmentIndexOf(neighbour.Get());
-    const int32_t direction = LayerOf(fragment) != 0 ? step : -step;
-    const bool clear = direction > 0 ? own < other : own > other;
-    if (!clear) {
-        BinKey a;
-        BinKey b;
-        const BinKey *theirs = KeyOf(neighbour.Get(), &a);
-        if (SameKey(KeyOf(fragment, &b), theirs)) return true;
-    }
+    const int32_t own = fragment->GetSortIndex();
+    const int32_t other = neighbour->GetSortIndex();
+    const int32_t direction = fragment->GetProduct() != 0 ? step : -step;
+    const bool isInOrder = direction > 0 ? own >= other : own <= other;
+    if (isInOrder && SameKey(KeyOf(neighbour), KeyOf(fragment))) return true;
     const int32_t target = other + direction;
     if (own == target) return true;
-    SetFragmentIndex(fragment, target);
-    return self->SaveFragment(fragment);
+    fragment->SetSortIndex(target);
+    return catalog->SaveFragment(fragment);
 }
 
 } // namespace
 
-// 0xb8c960
-bool cTSBinCatalog::MoveFragmentBefore(void *fragment) { return StepFragment(this, fragment, 1, 0xb8b340); }
+// 0xb8c960: past the last of its layer.
+bool cTSBinCatalog::MoveFragmentBefore(void *fragment)
+{
+    BinRef neighbour;
+    return GetLastOfLayer(Fragment(fragment), neighbour.AsPPVoid()) &&
+           PlaceBeside(this, Fragment(fragment), Fragment(neighbour), 1);
+}
 
-// 0xb8caa0
-bool cTSBinCatalog::MoveFragmentAfter(void *fragment) { return StepFragment(this, fragment, -1, 0xb8b770); }
+// 0xb8caa0: before the first of its layer.
+bool cTSBinCatalog::MoveFragmentAfter(void *fragment)
+{
+    BinRef neighbour;
+    return GetFirstOfLayer(Fragment(fragment), neighbour.AsPPVoid()) &&
+           PlaceBeside(this, Fragment(fragment), Fragment(neighbour), -1);
+}
 
-// 0xb89820: takes `fragment` out of the source holding its key (its slots 26 and 10; 0xb8feb0 told), the manager
-// forgetting the key; refused without a source or when its bin is locked (the bin's slot 27 has bit 0x20). The index
-// drops it (0xb90210) when that worked.
+// 0xb89820: takes `fragment` out of the source holding its key, the manager forgetting the key; refused without a source or
+// when its bin is locked. The index drops it when that worked.
 bool cTSBinCatalog::RemoveFragment(void *fragment)
 {
-    EnsureLoaded(this);
-    void *manager = Call3(PersistService());
-    BinKey key;
-    KeyOf(fragment, &key);
-    void *source = nullptr;
-    SourceOf(manager, &key, &source);
+    constexpr uint32_t kBinIsLocked = 0x20;
+    EnsureLoaded();
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
+    const BinKey key = KeyOf(Fragment(fragment));
+    cIGZPersistDBSegment *const source = FindSource(manager, key);
     if (!source) return false;
-    if (void *bin = FindBin(BinKeyOf(fragment))) {
-        if (ByteAt<27>(bin) & 0x20) return false;
+    const BinKey binKey = MapKey(Fragment(fragment)->GetBinKey());
+    if (void *bin = FindBin(&binKey)) {
+        if (Bin(bin)->GetFlags() & kBinIsLocked) return false;
     }
-    const bool removed = SourceRemove(source, &key) && SourceTouch(source);
-    SourceDropped(source, &key);
-    ForgetKey(manager, &key);
-    if (mIndexed && removed) OriginalFunction<void(__thiscall *)(cTSBinCatalog *, void *), 0xb90210>()(this, fragment);
+    const bool removed = source->DeleteRecord(ResourceKey(key)) && source->Flush();
+    DeleteUnusedKeyList(source, key);
+    manager->ForgetResource(ResourceKey(key));
+    if (mIndexed && removed) UnindexFragment(Fragment(fragment));
     return removed;
 }
 
 // 0xb897e0: removes the fragment filing `outfit` in `bin`; false when there is none.
 bool cTSBinCatalog::RemoveFragmentFor(const BinKey *outfit, const BinKey *bin)
 {
-    void *fragment = FindFragment(this, outfit, bin);
+    cITSSimFragment *const fragment = FindFragment(*outfit, *bin);
     return fragment && RemoveFragment(fragment);
 }
 
-// 0xb8b540: the number of fragments in `bin`: the index's list when kept (the order sorted first when dirty), else
-// gathered (0xb8ba90).
+// 0xb8b540: the number of fragments in `bin`: the index's list when kept (the order sorted first when dirty), else gathered.
 uint32_t cTSBinCatalog::FragmentCount(void *bin)
 {
     if (!mIndexed) {
         BinList fragments;
-        OriginalFunction<GatherFn, 0xb8ba90>()(this, &fragments, bin, nullptr, false);
+        GatherFragments(&fragments, Bin(bin), nullptr, false);
         return static_cast<uint32_t>(fragments.size());
     }
-    EnsureLoaded(this);
+    EnsureLoaded();
     if (mDirty) SortBins();
-    BinKey key;
-    return static_cast<uint32_t>(mIndex[*KeyOf(bin, &key)].size());
+    return static_cast<uint32_t>(mIndex[KeyOf(Bin(bin))].size());
 }
 
-// 0xb8b640: `bin`'s fragments `filter` takes: from the index when kept (0xb8b4a0), else gathered (0xb8ba90).
-void cTSBinCatalog::GetFragments(BinList *out, void *bin, void *filter, bool append)
+// 0xb8b640: `bin`'s fragments `filter` takes: from the index when kept, else gathered.
+void cTSBinCatalog::GetFragments(BinList *out, void *bin, cITSSimFragmentFilter *filter, bool append)
 {
     if (mIndexed) {
-        OriginalFunction<GatherFn, 0xb8b4a0>()(this, out, bin, filter, append);
+        GetIndexedFragments(out, Bin(bin), filter, append);
     } else {
-        OriginalFunction<GatherFn, 0xb8ba90>()(this, out, bin, filter, append);
+        GatherFragments(out, Bin(bin), filter, append);
     }
 }
 
-// 0xb8c010: every fragment `filter` takes, in display order (sort mode 1: 0xb8b6c0; else 0xb8b660).
-void cTSBinCatalog::GetAllFragments(BinList *out, void *filter, uint32_t a3)
+// 0xb8c010: the fragments `filter` takes of the bins `binFilter` takes, appended in the sort mode's order.
+void cTSBinCatalog::GetAllFragments(BinList *out, cITSBinFilter *binFilter, cITSSimFragmentFilter *filter)
 {
-    using Fn = void(__thiscall *)(cTSBinCatalog *, BinList *, void *, uint32_t);
     if (mSortMode == 1) {
-        OriginalFunction<Fn, 0xb8b6c0>()(this, out, filter, a3);
+        GetFragmentsByLayer(out, binFilter, filter);
     } else {
-        OriginalFunction<Fn, 0xb8b660>()(this, out, filter, a3);
+        GetFragmentsByBin(out, binFilter, filter);
     }
 }
 
-// 0xb8bfc0: GetAllFragments through a bin type filter (cTSBinTypeFilter, made by 0xb644a0); type -1 takes all.
-void cTSBinCatalog::GetFragmentsOfType(BinList *out, int32_t type, uint32_t a3)
+// 0xb8bfc0: GetAllFragments of the bins of a type (BinType bits); -1 takes all.
+void cTSBinCatalog::GetFragmentsOfType(BinList *out, int32_t type, cITSSimFragmentFilter *filter)
 {
     if (type == -1) {
-        GetAllFragments(out, nullptr, a3);
+        GetAllFragments(out, nullptr, filter);
         return;
     }
-    BinTypeFilter filter;
-    OriginalFunction<BinTypeFilter *(__thiscall *)(BinTypeFilter *, int32_t), 0xb644a0>()(&filter, type);
-    GetAllFragments(out, &filter, a3);
+    cTSBinTypeFilter bins(static_cast<uint32_t>(type));
+    GetAllFragments(out, &bins, filter);
 }
 
-// 0xb8c030: `bin`'s fragments `filter` takes (0xb8bf50).
-void cTSBinCatalog::GetBinFragments(void *bin, BinList *out, void *filter)
+// 0xb8c030: `bin`'s fragments `filter` takes, in order.
+void cTSBinCatalog::GetBinFragments(void *bin, BinList *out, cITSSimFragmentFilter *filter)
 {
-    OriginalFunction<void(__thiscall *)(cTSBinCatalog *, BinList *, void *, void *, uint32_t), 0xb8bf50>()(this, out, bin,
-                                                                                                           filter, 0);
+    GetSortedFragments(out, Bin(bin), filter, false);
 }
 
 // 0xb90a50: whether a fragment files `outfit` in `bin`.
-bool cTSBinCatalog::HasFragmentFor(const BinKey *outfit, const BinKey *bin) { return FindFragment(this, outfit, bin) != nullptr; }
+bool cTSBinCatalog::HasFragmentFor(const BinKey *outfit, const BinKey *bin) { return FindFragment(*outfit, *bin) != nullptr; }
 
 // 0xb90ad0: whether `bin` has a fragment `filter` takes.
-bool cTSBinCatalog::BinHasFragment(void *filter, void *bin)
+bool cTSBinCatalog::BinHasFragment(cITSSimFragmentFilter *filter, void *bin)
 {
     BinList fragments;
     GetFragments(&fragments, bin, filter, false);
@@ -1035,16 +865,16 @@ bool cTSBinCatalog::BinHasFragment(void *filter, void *bin)
 }
 
 // 0xb90a70: whether a bin of the display order with a type in `mask` (-1: any) has a fragment `filter` takes.
-bool cTSBinCatalog::AnyBinHasFragment(void *filter, uint32_t mask)
+bool cTSBinCatalog::AnyBinHasFragment(cITSSimFragmentFilter *filter, uint32_t mask)
 {
     for (auto &bin : mOrder) {
-        if (mask != 0xffffffffu && (mask & WordAt<12>(bin.Get())) == 0) continue;
+        if (mask != 0xffffffffu && (mask & Bin(bin)->GetTypeMask()) == 0) continue;
         if (BinHasFragment(filter, bin.Get())) return true;
     }
     return false;
 }
 
-// 0xb89a20: keeps the fragment index or drops it; turned on after loading, it is built (0xb8f3d0).
+// 0xb89a20: keeps the fragment index or drops it; turned on after loading, it is built.
 void cTSBinCatalog::SetIndexed(bool indexed)
 {
     if (mIndexed == indexed) return;
@@ -1052,75 +882,62 @@ void cTSBinCatalog::SetIndexed(bool indexed)
     if (!indexed) {
         ClearIndex();
     } else if (mLoaded) {
-        RebuildIndex(this);
+        RebuildIndex();
     }
 }
 
-// 0xb907b0: sort mode 0 or 1; the positions are brought up to date (0xb90b80) unless the order is dirty.
+// 0xb907b0: sort mode 0 or 1; the positions are brought up to date unless the order is dirty.
 void cTSBinCatalog::SetSortMode(uint32_t mode)
 {
     if (mSortMode == mode || mode >= 2) return;
     mSortMode = mode;
-    if (!mDirty) UpdatePositions(this);
+    if (!mDirty) UpdatePositions();
 }
 
-// 0xb8aee0: renumbers (0xb8adc0) the fragments of layer `layer` (found with a probe fragment): in `bin` (from the index,
-// or gathered by slot 32), or in every indexed bin (false when not indexed).
+// 0xb8aee0: renumbers the fragments of product `layer` (found with a probe fragment): in `bin` (from the index, or gathered),
+// or in every indexed bin (false when not indexed).
 bool cTSBinCatalog::RenumberLayer(uint32_t layer, void *bin)
 {
-    void *memory = ::operator new(kFragmentSize);
-    void *probe = memory ? OriginalFunction<void *(__thiscall *)(void *), 0xb86ea0>()(memory) : nullptr;
-    BinRef held(static_cast<cIGZUnknown *>(probe));
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 26>(probe, layer);
-    bool ok = true;
+    const cRZAutoRefCount<cTSSimFragment> probe(new cTSSimFragment);
+    probe->SetProduct(static_cast<uint16_t>(layer));
+    const auto renumber = [this, &probe](BinList &fragments) {
+        cITSSimFragment *const wanted = probe.Get();
+        auto [first, last] =
+            std::equal_range(fragments.data(), fragments.data() + fragments.size(), wanted, FragmentLess{});
+        return RenumberFragmentRange(first, last);
+    };
     if (bin) {
-        if (mIndexed) {
-            BinKey key;
-            BinList &fragments = mIndex[*KeyOf(bin, &key)];
-            auto [first, last] = std::equal_range(fragments.data(), fragments.data() + fragments.size(), probe,
-                                                  FragmentLess{});
-            ok = RenumberRange(this, first, last);
-        } else {
-            BinList fragments;
-            GetBinFragments(bin, &fragments, nullptr);
-            auto [first, last] = std::equal_range(fragments.data(), fragments.data() + fragments.size(), probe,
-                                                  FragmentLess{});
-            ok = RenumberRange(this, first, last);
-        }
-    } else if (mIndexed) {
-        for (auto &[key, fragments] : mIndex) {
-            auto [first, last] = std::equal_range(fragments.data(), fragments.data() + fragments.size(), probe,
-                                                  FragmentLess{});
-            ok &= RenumberRange(this, first, last);
-        }
-    } else {
-        ok = false;
+        if (mIndexed) return renumber(mIndex[KeyOf(Bin(bin))]);
+        BinList fragments;
+        GetBinFragments(bin, &fragments, nullptr);
+        return renumber(fragments);
     }
+    if (!mIndexed) return false;
+    bool ok = true;
+    for (auto &[key, fragments] : mIndex) ok &= renumber(fragments);
     return ok;
 }
 
-// 0xb8b0c0: renumbers (0xb8adc0) all the fragments of `bin` (the index's list, or slot 32's), or of every bin (each
-// indexed list, or slot 30's list of all).
+// 0xb8b0c0: renumbers all the fragments of `bin` (the index's list, or gathered), or of every bin (each indexed list, or the
+// list of all).
 bool cTSBinCatalog::RenumberFragments(void *bin)
 {
-    if (bin) {
-        if (mIndexed) {
-            BinKey key;
-            BinList &fragments = mIndex[*KeyOf(bin, &key)];
-            return RenumberRange(this, fragments.data(), fragments.data() + fragments.size());
-        }
-        BinList fragments;
-        GetBinFragments(bin, &fragments, nullptr);
-        return RenumberRange(this, fragments.data(), fragments.data() + fragments.size());
-    }
+    const auto renumber = [this](BinList &fragments) {
+        return RenumberFragmentRange(fragments.data(), fragments.data() + fragments.size());
+    };
     if (mIndexed) {
+        if (bin) return renumber(mIndex[KeyOf(Bin(bin))]);
         bool ok = true;
-        for (auto &[key, fragments] : mIndex) ok &= RenumberRange(this, fragments.data(), fragments.data() + fragments.size());
+        for (auto &[key, fragments] : mIndex) ok &= renumber(fragments);
         return ok;
     }
     BinList fragments;
-    GetAllFragments(&fragments, nullptr, 0);
-    return RenumberRange(this, fragments.data(), fragments.data() + fragments.size());
+    if (bin) {
+        GetBinFragments(bin, &fragments, nullptr);
+    } else {
+        GetAllFragments(&fragments, nullptr, nullptr);
+    }
+    return renumber(fragments);
 }
 
 namespace {
@@ -1131,15 +948,15 @@ int32_t NextIndexOf(const BinList &fragments)
 {
     if (fragments.empty()) return 0;
     int32_t top = 0;
-    if (void *front = fragments.front().Get()) top = FragmentIndexOf(front);
-    if (void *back = fragments.back().Get()) top = std::max(top, FragmentIndexOf(back));
+    if (cITSSimFragment *const front = Fragment(fragments.front())) top = front->GetSortIndex();
+    if (cITSSimFragment *const back = Fragment(fragments.back())) top = std::max(top, back->GetSortIndex());
     return top + 1;
 }
 
 } // namespace
 
 // 0xb8b8d0: the next sort index for a fragment of the bin keyed `bin` (from the index when kept; else the bin from the
-// service's slot 5 and its fragments from slot 32); 0 when the bin is unknown or has none.
+// persist system and its fragments gathered); 0 when the bin is unknown or has none.
 int32_t cTSBinCatalog::NextFragmentIndex(const BinKey *bin)
 {
     if (mIndexed) {
@@ -1148,114 +965,27 @@ int32_t cTSBinCatalog::NextFragmentIndex(const BinKey *bin)
         return NextIndexOf(it->second);
     }
     BinRef held;
-    if (!VirtualCall<bool(__thiscall *)(void *, const BinKey *, uint32_t, void **, uint32_t, uint32_t), 5>(
-            PersistService(), bin, kBinIid, held.AsPPVoid(), 0, 0)) {
-        return 0;
-    }
+    if (!LoadBin(ResourceKey(*bin), held)) return 0;
     BinList fragments;
     GetBinFragments(held.Get(), &fragments, nullptr);
     return NextIndexOf(fragments);
 }
 
-// ---- pending objects ----
-
-// 0xb89350: the queue and the objects emptied.
-void cTSBinCatalog::ClearPending()
-{
-    mPending.clear();
-    mPendingObjects.clear();
-}
-
-// 0xb89380: hands out the object pending under `id` (counted; null and false when none) and forgets it. A queue entry
-// still working is finished first when `wait` (the global 0x107c3e0 cleared meanwhile, then set to 9) and leaves the
-// queue; without `wait` it leaves unfinished and the answer is false. A finished entry stays queued.
-bool cTSBinCatalog::TakePending(uint32_t id, void **out, bool wait)
-{
-    *out = nullptr;
-    auto object = mPendingObjects.find(id);
-    if (object == mPendingObjects.end()) return false;
-    *out = object->second.Get();
-    Grab(*out);
-    auto entry = std::find_if(mPending.begin(), mPending.end(), [id](const PendingEntry &e) { return e.id == id; });
-    if (entry == mPending.end() || entry->state == 0xffffffffu) {
-        mPendingObjects.erase(object);
-        return true;
-    }
-    bool done = false;
-    if (wait) {
-        uint32_t &busy = *GameAddress<uint32_t>(0x107c3e0);
-        busy = 0;
-        do {
-            WorkPending(this, &*entry);
-        } while (entry->state != 0xffffffffu);
-        busy = 9;
-        done = true;
-    }
-    mPending.erase(entry);
-    mPendingObjects.erase(object);
-    return done;
-}
-
-// 0xb8bbe0: hands out the object pending under `id` (counted; false when none) once its queue entry is finished
-// (worked to the end when `wait`; else false, the object still handed out); the entry leaves the queue, the object stays.
-bool cTSBinCatalog::TakeFinished(uint32_t id, void **out, bool wait)
-{
-    *out = nullptr;
-    auto object = mPendingObjects.find(id);
-    if (object == mPendingObjects.end()) return false;
-    *out = object->second.Get();
-    Grab(*out);
-    auto entry = std::find_if(mPending.begin(), mPending.end(), [id](const PendingEntry &e) { return e.id == id; });
-    if (entry == mPending.end()) return true;
-    if (entry->state != 0xffffffffu) {
-        if (!wait) return false;
-        do {
-            WorkPending(this, &*entry);
-        } while (entry->state != 0xffffffffu);
-    }
-    mPending.erase(entry);
-    return true;
-}
-
-// 0xb8d530: whether `id`'s queue entry is finished; without one, whether an object is pending under it.
-bool cTSBinCatalog::IsPendingDone(uint32_t id)
-{
-    for (auto &entry : mPending) {
-        if (entry.id == id) return entry.state == 0xffffffffu;
-    }
-    return mPendingObjects.find(id) != mPendingObjects.end();
-}
-
-// 0xb88860: queues `object` under `id` at step `step` (the state's second byte). The same object already pending
-// changes nothing; another one is replaced, its first queue entry dropped.
-void cTSBinCatalog::QueuePending(uint32_t id, void *object, uint32_t step)
-{
-    auto it = mPendingObjects.find(id);
-    if (it != mPendingObjects.end()) {
-        if (it->second.Get() == object) return;
-        auto entry = std::find_if(mPending.begin(), mPending.end(), [id](const PendingEntry &e) { return e.id == id; });
-        if (entry != mPending.end()) mPending.erase(entry);
-    }
-    mPendingObjects[id].Assign(static_cast<cIGZUnknown *>(object));
-    mPending.push_back({id, step << 8});
-}
-
-// 0xb89910: removes an outfit (type 0xac598eac): first every fragment filing it (listed by 0xb8aba0; all must go),
-// then its key from the source holding it (its slots 26 and 10; 0xb8feb0 told), the manager forgetting the key.
+// 0xb89910: removes an outfit: first every fragment filing it (all must go), then its key from the source holding it, the
+// manager forgetting the key.
 bool cTSBinCatalog::RemoveOutfit(const BinKey *key)
 {
-    if (key->type != kOutfitType) return false;
+    if (key->type != cTSBinInfoFactory::kTypeOutfitData) return false;
     BinList fragments;
-    OriginalFunction<void(__thiscall *)(cTSBinCatalog *, const BinKey *, BinList *), 0xb8aba0>()(this, key, &fragments);
+    GetFragmentsOf(*key, &fragments);
     for (auto &fragment : fragments) {
         if (!RemoveFragment(fragment.Get())) return false;
     }
-    void *manager = Call3(PersistService());
-    void *source = nullptr;
-    SourceOf(manager, key, &source);
-    if (!source || !SourceRemove(source, key) || !SourceTouch(source)) return false;
-    SourceDropped(source, key);
-    ForgetKey(manager, key);
+    cIGZPersistResourceManager *const manager = ResourceManager(PersistSystem());
+    cIGZPersistDBSegment *const source = FindSource(manager, *key);
+    if (!source || !source->DeleteRecord(ResourceKey(*key)) || !source->Flush()) return false;
+    DeleteUnusedKeyList(source, *key);
+    manager->ForgetResource(ResourceKey(*key));
     return true;
 }
 

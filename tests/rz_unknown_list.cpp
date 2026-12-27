@@ -140,9 +140,9 @@ struct FakeList : cIGZUnknownList {
 
 struct Visitor : cIGZUnknownList::Visitor {
     const Pool *pool = nullptr;
-    void vf0() override {}
-    void vf1() override {}
-    void vf2() override {}
+    bool QueryInterface(uint32_t, void **) override { return false; }
+    uint32_t AddRef() override { return 1; }
+    uint32_t Release() override { return 1; }
     void Visit(cIGZUnknown *element, uint32_t a, uint32_t b) override
     {
         gLog.push_back(Fmt("visit %s 0x%x 0x%x", pool->IdOf(element).c_str(), a, b));
@@ -338,7 +338,6 @@ DIFF_TEST(cRZUnknownList_Slots, 0x1b9166)
             const std::string rb = Run(b, op);
             ++ctx.cases;
             if (ra != rb) {
-            {
                 size_t at = 0;
                 while (at < ra.size() && at < rb.size() && ra[at] == rb[at]) ++at;
                 const size_t from = at > 150 ? at - 150 : 0;
@@ -346,7 +345,6 @@ DIFF_TEST(cRZUnknownList_Slots, 0x1b9166)
                          sequence, step, int(op.kind), op.element, op.index, op.iid, at, ra.substr(from, 300).c_str(),
                          rb.substr(from, 300).c_str());
                 differed = true;
-            }
             }
         }
         // The end: the last Release deletes the list (its elements released), or the deleting destructor directly.
@@ -362,7 +360,7 @@ DIFF_TEST(cRZUnknownList_Slots, 0x1b9166)
             if (ending == 0) {
                 const uint32_t one = 1;
                 std::memcpy(static_cast<uint8_t *>(s.list) + 0xc, &one, 4);
-                r =Fmt("release %u", Slot<WordFn>(s.list, 2)(s.list));
+                r = Fmt("release %u", Slot<WordFn>(s.list, 2)(s.list));
             } else if (ending == 1) {
                 const void *back = Slot<DeletingFn>(s.list, 18)(s.list, 1);
                 r = Fmt("deleting %d", back == s.list);

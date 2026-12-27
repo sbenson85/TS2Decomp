@@ -3,7 +3,9 @@
 #include "gz/cGZGimexFactory.h"
 
 #include "game/game.h"
+#include "game/import_slots.h"
 #include "game/original.h"
+#include "game/owned.h"
 #include "game/vtable.h"
 #include "gz/cGZGimexReader.h"
 #include "gz/cGZPersistBufferResource.h"
@@ -19,8 +21,8 @@
 #include "ifaces/cIGZPersistDBSegment.h"
 #include "ifaces/cIGZPersistResourceManager.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject, ScopedRef
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework, ScopedRef
+#include "rz/StaticGetters.h"    // GZCOM
 #include "rz/cRZFile.h"
 
 #include <windows.h>
@@ -28,6 +30,13 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+
+// The factory's cached services and the IJL module (owned statics, game/owned.h): the resource manager, the graphic system,
+// whether the load was tried (a byte), the module handle, and the DLL name (the game's string).
+TS2_OWNED_STATIC(void *, 10e6924);
+TS2_OWNED_STATIC(void *, 10e6928);
+TS2_OWNED_STATIC(uint8_t, 10e692c);
+TS2_OWNED_STATIC(HMODULE, 10e6930);
 
 namespace {
 
@@ -39,12 +48,7 @@ constexpr int32_t kWriteOpenFlag = 1; // the writer's Open flag (the codec's wop
 
 // The resource manager service (the getter 0x20db69) and the statics the factory caches in the game's cells.
 constexpr uint32_t kResourceManagerId = 0x056b906e, kResourceManagerIid = 0x656b8efc;
-constexpr uint32_t kResourceManagerCell = 0x10e6924;
-constexpr uint32_t kFactoryGraphicSystemCell = 0x10e6928;
-constexpr uint32_t kIjlTriedCell = 0x10e692c;  // a byte: the load was tried
-constexpr uint32_t kIjlModuleCell = 0x10e6930; // the module handle
-constexpr uint32_t kIjlName = 0xe4a4ec;        // the DLL name (the game's string)
-constexpr uint32_t kIatLoadLibraryA = 0xd9a128;
+constexpr IatSlot kIatLoadLibraryA = &ts2_rva_d9a128; // game/import_slots.h
 using LoadLibraryFn = HMODULE(WINAPI *)(const char *);
 
 constexpr uint32_t kBufferIid = 0x20732180;  // cIGZBuffer (asked of the framework's buffer class)
@@ -59,10 +63,6 @@ int32_t BytesPerPixel(const gimex::Info *info)
     return info->bitsPerPixel / 8;
 }
 
-cIGZCOM *GZCOM()
-{
-    return static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-}
 
 // A framework object asked for by class and interface; null (the local stays null) when the framework has none.
 template <typename T> T *NewObject(uint32_t classId, uint32_t iid)
@@ -76,7 +76,7 @@ template <typename T> T *NewObject(uint32_t classId, uint32_t iid)
 ifaces::cIGZFile *NewFile(const cIGZString &path)
 {
     void *const memory = ::operator new(kFileSize, std::nothrow);
-    return memory ? As<ifaces::cIGZFile>(static_cast<cRZFile *>(memory)->Construct(path)) : nullptr;
+    return memory ? As<ifaces::cIGZFile>(::new (memory) cRZFile(path)) : nullptr;
 }
 
 cGZPersistResourceFactory *Base(cGZGimexResourceFactory *face)
@@ -105,15 +105,9 @@ template <typename Use> bool WithSerialRecord(bool opened, ifaces::cIGZPersistDB
 
 // ---- construction ----
 
-cGZGimexResourceFactory::cGZGimexResourceFactory()
-{
-    mLock.Construct();
-}
+cGZGimexResourceFactory::cGZGimexResourceFactory() = default;
 
-cGZGimexResourceFactory::~cGZGimexResourceFactory()
-{
-    mLock.Destruct();
-}
+cGZGimexResourceFactory::~cGZGimexResourceFactory() = default;
 
 cGZGimexFactory::cGZGimexFactory() = default;
 
@@ -128,7 +122,7 @@ bool cGZGimexFactory::QueryInterface(uint32_t riid, void **ppv)
         AddRef();
         return true;
     }
-    return Base(this)->QueryInterface(riid, ppv);
+    return Base(this)->cGZPersistResourceFactory::QueryInterface(riid, ppv);
 }
 
 uint32_t cGZGimexFactory::AddRef()
@@ -351,7 +345,7 @@ bool cGZGimexFactory::WriteDBRecordRect(cIGZUnknown *record, uint32_t format, cI
 bool cGZGimexFactory::CreateInstance(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out, uint32_t a4,
                                      uint32_t a5)
 {
-    return Base(this)->CreateInstance(record, riid, out, a4, a5);
+    return Base(this)->cGZPersistResourceFactory::CreateInstance(record, riid, out, a4, a5);
 }
 
 bool cGZGimexFactory::CreateInstanceByType(uint32_t type, uint32_t riid, void **out, uint32_t a4, uint32_t)
@@ -369,12 +363,12 @@ bool cGZGimexFactory::CreateInstanceByType(uint32_t type, uint32_t riid, void **
 
 bool cGZGimexFactory::Read(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    return Base(this)->Read(resource, record);
+    return Base(this)->cGZPersistResourceFactory::Read(resource, record);
 }
 
 bool cGZGimexFactory::Write(cIGZUnknown *resource, cIGZUnknown *record)
 {
-    return Base(this)->Write(resource, record);
+    return Base(this)->cGZPersistResourceFactory::Write(resource, record);
 }
 
 bool cGZGimexFactory::CreateInstance3(ifaces::cIGZPersistDBRecord *record, uint32_t riid, void **out)
@@ -713,21 +707,21 @@ bool cGZGimexFactory::HasAlpha(cIGZBuffer *buffer, bool scan)
 
 void cGZGimexFactory::LoadIjl()
 {
-    auto *const module = GameAddress<HMODULE>(kIjlModuleCell);
-    auto *const tried = GameAddress<uint8_t>(kIjlTriedCell);
-    if (*module || *tried) return;
-    *module = (*GameAddress<LoadLibraryFn>(kIatLoadLibraryA))(GameAddress<const char>(kIjlName));
-    *tried = 1;
+    HMODULE &module = ts2_rva_10e6930;
+    uint8_t &tried = ts2_rva_10e692c;
+    if (module || tried) return;
+    module = ImportSlot<LoadLibraryFn, kIatLoadLibraryA>()("ijl15.dll");
+    tried = 1;
 }
 
 void *cGZGimexFactory::GetResourceManager()
 {
-    auto *const cell = GameAddress<void *>(kResourceManagerCell);
+    void **const cell = &ts2_rva_10e6924;
     if (!*cell) {
         // The getter 0x20db69 into a local reference, released by 0x1466e0 (try / catch(...)): the cell keeps no count.
         RZAutoRef ref{nullptr};
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kResourceManagerId, kResourceManagerIid, &ref.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(kResourceManagerId, kResourceManagerIid, &ref.mObject);
         if (ref.mObject) *cell = ref.mObject;
         ref.ReleaseObject();
     }
@@ -736,7 +730,7 @@ void *cGZGimexFactory::GetResourceManager()
 
 void *cGZGimexFactory::GetGraphicSystem()
 {
-    auto *const cell = GameAddress<void *>(kFactoryGraphicSystemCell);
+    void **const cell = &ts2_rva_10e6928;
     if (!*cell) {
         ScopedRef ref;
         AcquireGraphicSystem(&ref);

@@ -1,7 +1,7 @@
 #include "misc/UtilitiesB.h"
 
-void *__fastcall UtilitiesB_SetInvalidIndex(void *self, void * /*unusedEdx*/)
+InvalidIndex *InvalidIndex::SetInvalid()
 {
-    *static_cast<int32_t *>(self) = -1;
-    return self;
+    mIndex = -1;
+    return this;
 }

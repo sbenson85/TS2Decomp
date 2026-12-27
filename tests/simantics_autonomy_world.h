@@ -30,8 +30,12 @@ struct AutonomyGlobals {
             ranges.push_back(std::move(range));
         }
     }
+    AutonomyGlobals(const AutonomyGlobals &) = delete;
+    AutonomyGlobals &operator=(const AutonomyGlobals &) = delete;
+    // Also drops the before-run hook the world builders leave set, which points these globals at a world.
     ~AutonomyGlobals()
     {
+        gBeforeRun = nullptr;
         for (const Range &range : ranges) std::memcpy(GameAddress<uint8_t>(range.rva), range.saved.data(), range.size);
     }
 };

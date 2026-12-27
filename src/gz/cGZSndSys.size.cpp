@@ -1,20 +1,23 @@
 // cGZSndSys (lane KK): the whole class in the standalone shape (src/gz/cGZSndSys.h).
 #include "gz/cGZSndSys.h"
 
+#include "app/AppServices.h" // cIGZFileSystem
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZMessageQueue.h"
+#include "gz/cGZSndEventStd.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZMessage2Standard.h"
+#include "gz/cIGZSnd.h"
+#include "gz/cIGZSndEventStd.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZCriticalSection.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZMessageServer.h"
 #include "rz/cRZStringSub.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
-#include "rz/StopwatchMore.h"
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
+#include "rz/cRZStopwatch.h"
 #include "rz/StringKeyParser.h"  // cRZStringHelpers::LowerCase
 #include "rz/cRZCallbackTimer.h"
 #include "rz/cRZIniFile.h"       // cRZIniStringHelpers::TrimBoth
@@ -23,35 +26,39 @@
 #include <new>
 #include <tuple>
 #include <utility>
+#include "ifaces/cIGZMessageQueue2.h"
+#include "gz/cGZMessageServer2.h" // cIGZMessageServer2
 
 namespace {
 
 constexpr uint32_t kEventType = 0xdb53383b; // the sound event message: its notifications and its type
-constexpr uint32_t kEventIid = 0x5b523ba4;  // the sound event's own interface (slot 6: its data)
-constexpr uint32_t kSoundIid = 0x206077d2;  // a sound, asked of the update targets
+constexpr uint32_t kEventIid = cIGZSndEventStd::kIid; // the sound event's own interface
+constexpr uint32_t kSoundIid = cIGZSnd::kIid; // a sound, asked of the update targets
 constexpr uint32_t kFastPeriod = 0x14;      // AddUpdateTarget's 20 ms list; anything else is the 250 ms list
 constexpr uint32_t kSlowPeriod = 0xfa;
 constexpr uint32_t kSlowInterval = 0xfa;    // the 250 ms list runs once the clock passed this
-constexpr uint32_t kLastTickRva = 0x10fad88; // TimerTick's last time
+
+inline uint32_t &LastTimerTickTime() { return ts2_rva_10fad88; }
 
 // The cached message server (0x9c5a89, rz/RZMessageServer.h).
-cIGZUnknown *MessageServer() { return static_cast<cIGZUnknown *>(GetCachedMessageServer()); }
+cIGZMessageServer2 *MessageServer() { return static_cast<cIGZMessageServer2 *>(GetCachedMessageServer()); }
 
-// The framework's slot 5 into a reference released at scope end (0x20dafa, the ScopedRef the original uses).
-struct ServiceRef {
-    void *p = nullptr;
-    ServiceRef(uint32_t id, uint32_t iid)
+// The file system service (the framework's slot 5) in a reference released at scope end (0x20dafa, the ScopedRef the
+// original uses): its data directory is the default name.
+struct FileSystemRef {
+    cIGZFileSystem *p = nullptr;
+    FileSystemRef()
     {
-        if (void *const service = GetServiceObject()) As<ifaces::cIGZFrameWork>(service)->GetSystemService(id, iid, &p);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(cGZFileSystem::kServiceId, cIGZFileSystem::kIid, reinterpret_cast<void **>(&p));
     }
-    ServiceRef(const ServiceRef &) = delete;
-    ServiceRef &operator=(const ServiceRef &) = delete;
-    ~ServiceRef()
+    FileSystemRef(const FileSystemRef &) = delete;
+    FileSystemRef &operator=(const FileSystemRef &) = delete;
+    ~FileSystemRef()
     {
-        if (p) static_cast<cIGZUnknown *>(p)->Release();
+        if (p) p->Release();
     }
 };
-constexpr uint32_t kNameServiceId = 0x2073215d, kNameServiceIid = 0xe0203660; // its slot 7 is the default name
 
 // Holds a lock (its slots 1 / 2) for the scope.
 struct Locked {
@@ -71,37 +78,12 @@ struct Busy {
     ~Busy() { _InterlockedDecrement(&count); }
 };
 
-// The sound event (0xb286d4 / 0xb28731, 0x38 bytes from the fixed allocator 0xb2878d): original callees.
-void *NewEventMemory() { return OriginalFunction<void *(__cdecl *)(uint32_t), 0xb2878d>()(0x38); }
-cIGZUnknown *ConstructEvent(void *memory, uint32_t type, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4)
-{
-    using Fn = cIGZUnknown *(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return OriginalFunction<Fn, 0xb286d4>()(memory, type, d1, d2, d3, d4);
-}
-uint8_t *ConstructEmptyEvent(void *memory) { return OriginalFunction<uint8_t *(__thiscall *)(void *), 0xb28731>()(memory); }
-constexpr uint32_t kEventMessageFace = 0x2c; // the empty event's face CreateEmptyEvent asks
-
-// The event interface's slot 6: its message data.
-cIGZMessage2Standard *EventData(cIGZUnknown *event) { return RawSlot<6, cIGZMessage2Standard *>(event); }
+// The message an event (asked for kEventIid) carries.
+cIGZMessage2Standard *EventData(cIGZUnknown *event) { return As<cIGZSndEventStd>(event)->AsMessage(); }
 
 // The message queue (0xc66b0d, 0x20 bytes): slot 3 queues a message, slot 18 takes the next one (false when empty).
-void Enqueue(cIGZUnknown *queue, cIGZMessage2Standard *message) { RawSlot<3, void>(queue, message); }
-bool Dequeue(cIGZUnknown *queue, cIGZUnknown **out) { return RawSlot<18, bool>(queue, out); }
-
-// The callback timer (cRZCallbackTimer, 0x9ccf32, 0x28 bytes; slot 0 its deleting destructor).
-void *ConstructTimer(void *memory) { return static_cast<cRZCallbackTimer *>(memory)->Construct(); }
-
-// A sound's slot 9 (stop) and slot 12 (its id).
-void StopSound(cIGZUnknown *sound) { RawSlot<9, void>(sound); }
-uint32_t SoundId(cIGZUnknown *sound) { return RawSlot<12, uint32_t>(sound); }
-
-// The cRZString's Right(count) (0x1ad3ed, the result built in `out`).
-void RightOf(cRZString *self, cRZString *out, uint32_t count)
-{
-    Sub(*self).Right(out, count);
-}
-// The stopwatch's restart (0x1c95ec: start = now, the count cleared): an original callee.
-void Restart(cRZStopwatch *clock) { OriginalFunction<void(__thiscall *)(cRZStopwatch *), 0x1c95ec>()(clock); }
+void Enqueue(cIGZUnknown *queue, cIGZMessage2Standard *message) { As<ifaces::cIGZMessageQueue2>(queue)->PushBack(message); }
+bool Dequeue(cIGZUnknown *queue, cIGZUnknown **out) { return As<ifaces::cIGZMessageQueue2>(queue)->PopFront(out); }
 
 // A name as slots 23 / 24 key it: lowercased, trimmed, a leading '.' dropped.
 void NormaliseName(SndSysString &key, const cIGZString *name)
@@ -115,7 +97,7 @@ void NormaliseName(SndSysString &key, const cIGZString *name)
             Result() {}
             ~Result() { s.Destruct(); }
         } right;
-        RightOf(&key.s, &right.s, static_cast<uint32_t>(key.s.mString.size()) - 1);
+        Sub(key.s).Right(&right.s, static_cast<uint32_t>(key.s.mString.size()) - 1); // 0x1ad3ed
         key.s.mString = right.s.mString;
     }
 }
@@ -124,12 +106,12 @@ void NormaliseName(SndSysString &key, const cIGZString *name)
 
 // ---- construction ----
 
-// 0xb22fd5: the members in order, then the default name (the name service's slot 7) through SetName.
+// 0xb22fd5: the members in order, then the default name (the file system's data directory) through SetName.
 cGZSndSys::cGZSndSys()
 {
-    ServiceRef service(kNameServiceId, kNameServiceIid);
+    FileSystemRef service;
     if (service.p) {
-        SndSysString text(RawSlot<7, const char *>(service.p));
+        SndSysString text(service.p->DataDirectory());
         cGZSndSys::SetName(*text.s.AsInterface());
     }
 }
@@ -325,12 +307,9 @@ bool cGZSndSys::QueueEvent(cIGZUnknown *event)
 // 0xb23846: a new event (type, four words) asked for `iid`. The event is used unchecked (a failed allocation crashes).
 bool cGZSndSys::CreateEvent(uint32_t type, uint32_t iid, void **out, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4)
 {
-    void *const memory = NewEventMemory();
-    cIGZUnknown *event = nullptr;
-    if (memory) {
-        event = ConstructEvent(memory, type, d1, d2, d3, d4);
-        if (event) event->AddRef();
-    }
+    cGZSndEventStd *const raw = new cGZSndEventStd(type, d1, d2, d3, d4);
+    cIGZUnknown *const event = raw ? static_cast<cRZMessage2Standard *>(raw) : nullptr;
+    if (event) event->AddRef();
     const bool ok = event->QueryInterface(iid, out);
     if (event) event->Release();
     return ok;
@@ -339,9 +318,8 @@ bool cGZSndSys::CreateEvent(uint32_t type, uint32_t iid, void **out, uint32_t d1
 // 0xb2389f: a new empty event; its +0x2c face is asked for `iid` (unchecked, as CreateEvent).
 bool cGZSndSys::CreateEmptyEvent(uint32_t iid, void **out)
 {
-    void *const memory = NewEventMemory();
-    uint8_t *const event = memory ? ConstructEmptyEvent(memory) : nullptr;
-    auto *const face = event ? reinterpret_cast<cIGZUnknown *>(event + kEventMessageFace) : nullptr;
+    cGZSndEventStd *const event = new cGZSndEventStd();
+    cIGZUnknown *const face = event ? static_cast<cIGZSndEventStd *>(event) : nullptr;
     if (face) face->AddRef();
     const bool ok = face->QueryInterface(iid, out);
     if (face) face->Release();
@@ -392,7 +370,7 @@ bool cGZSndSys::Update(uint32_t elapsed)
         message->Release();
     }
     uint32_t unused;
-    CallUpdateTargets(&UpdateOne, elapsed, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&unused)));
+    CallUpdateTargets(&UpdateOne, elapsed, &unused);
     return true;
 }
 
@@ -507,17 +485,17 @@ bool cGZSndSys::RemoveUpdateTarget(cIGZSndUpdateTarget *target)
 
 // 0xb237b5: fn on each 20 ms target until one answers false, then the same on the 250 ms ones; the last answer (true for
 // none).
-bool cGZSndSys::ForEachUpdateTarget(UpdateTargetFn fn, uint32_t a, uint32_t b)
+bool cGZSndSys::ForEachUpdateTarget(UpdateTargetFn fn, uint32_t value, void *context)
 {
     Locked hold(mTargetsLock);
     Busy busy(mTargetsBusy);
     bool result = true;
     for (const AudioRef &target : mFastTargets) {
-        result = fn(target.Get(), a, b);
+        result = fn(target.Get(), value, context);
         if (!result) break;
     }
     for (const AudioRef &target : mSlowTargets) {
-        result = fn(target.Get(), a, b);
+        result = fn(target.Get(), value, context);
         if (!result) break;
     }
     return result;
@@ -576,8 +554,8 @@ bool cGZSndSys::HasRenderer(cIGZSndRenderer *renderer)
 // 0xb238ee: the update target's sound with the id (FindSound) asked for `iid`.
 bool cGZSndSys::QuerySound(uint32_t id, uint32_t iid, void **out)
 {
-    cIGZUnknown *sound = nullptr;
-    ForEachUpdateTarget(&FindSound, id, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sound)));
+    cIGZSnd *sound = nullptr;
+    ForEachUpdateTarget(&FindSound, id, &sound);
     if (!sound) return false;
     return sound->QueryInterface(iid, out);
 }
@@ -585,26 +563,26 @@ bool cGZSndSys::QuerySound(uint32_t id, uint32_t iid, void **out)
 // 0xb23eb5.
 bool cGZSndSys::HasSound(uint32_t id)
 {
-    cIGZUnknown *sound = nullptr;
-    ForEachUpdateTarget(&FindSound, id, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sound)));
+    cIGZSnd *sound = nullptr;
+    ForEachUpdateTarget(&FindSound, id, &sound);
     return sound != nullptr;
 }
 
 // 0xb23a08: used unchecked (only Init makes the stopwatch; Shutdown frees it).
 uint32_t cGZSndSys::GetTime() { return mUptime->Elapsed(); }
 
-// 0xb23c31 / 0xb23c05: the object, counted; whether there is one.
-bool cGZSndSys::GetObject104Ref(cIGZUnknown **out)
+// 0xb23c31 / 0xb23c05: the cache object, counted; whether there is one.
+bool cGZSndSys::GetPropertyCacheRef(cIGZUnknown **out)
 {
-    *out = mObject104.Get();
-    if (mObject104) mObject104->AddRef();
-    return mObject104.Get() != nullptr;
+    *out = mPropertyCache.Get();
+    if (mPropertyCache) mPropertyCache->AddRef();
+    return mPropertyCache.Get() != nullptr;
 }
-bool cGZSndSys::GetObject108Ref(cIGZUnknown **out)
+bool cGZSndSys::GetInstanceCacheRef(cIGZUnknown **out)
 {
-    *out = mObject108.Get();
-    if (mObject108) mObject108->AddRef();
-    return mObject108.Get() != nullptr;
+    *out = mInstanceCache.Get();
+    if (mInstanceCache) mInstanceCache->AddRef();
+    return mInstanceCache.Get() != nullptr;
 }
 
 // 0xb2331b: kept (counted) until the end of the next dispatch. The object is used unchecked. Always true.
@@ -628,16 +606,16 @@ void cGZSndSys::StopAllSounds()
     Locked holdTargets(mTargetsLock);
     _InterlockedIncrement(&mTargetsBusy);
     {
-        std::list<cIGZUnknown *> sounds;
+        std::list<cIGZSnd *> sounds;
         for (const RefList *list : {&mFastTargets, &mSlowTargets}) {
             for (const AudioRef &target : *list) {
-                cIGZUnknown *sound = nullptr;
+                cIGZSnd *sound = nullptr;
                 if (target->QueryInterface(kSoundIid, reinterpret_cast<void **>(&sound))) sounds.push_back(sound);
                 if (sound) sound->Release();
             }
         }
         while (!sounds.empty()) {
-            StopSound(sounds.front());
+            sounds.front()->Finish();
             sounds.pop_front();
         }
         _InterlockedDecrement(&mTargetsBusy);
@@ -645,21 +623,21 @@ void cGZSndSys::StopAllSounds()
 }
 
 // 0xb24b35 / 0xb23c73.
-void cGZSndSys::SetFlag14d(bool value) { mFlag14d = value; }
-bool cGZSndSys::GetFlag14d() { return mFlag14d; }
+void cGZSndSys::SetFreshnessSuspended(bool value) { mFreshnessSuspended = value; }
+bool cGZSndSys::IsFreshnessSuspended() { return mFreshnessSuspended; }
 
-// 0xb23c5d: the timer's slot 12 object's slot 7; 0 without a timer.
-uint32_t cGZSndSys::GetTimerThreadSlot7()
+// 0xb23c5d: the timer's service's thread ID; 0 without a timer.
+uint32_t cGZSndSys::GetTimerThreadId()
 {
     if (!mTimer) return 0;
-    return RawSlot<7, uint32_t>(RawSlot<12, void *>(mTimer));
+    return mTimer->GetService()->GetThreadId();
 }
 
-// 0xb24b42: the timer's slot 3. Without a timer the original returns eax as it was (undefined): 0 here.
-uint32_t cGZSndSys::TimerSlot3(uint32_t value)
+// 0xb24b42: the timer's SetPeriod. Without a timer the original returns eax as it was (undefined): false here.
+bool cGZSndSys::SetTimerPeriod(uint32_t value)
 {
-    if (!mTimer) return 0;
-    return RawSlot<3, uint32_t>(mTimer, value);
+    if (!mTimer) return false;
+    return mTimer->SetPeriod(value);
 }
 
 // 0xb2485b.
@@ -678,36 +656,35 @@ bool cGZSndSys::Init()
 {
     Locked hold(mLock);
     if (!mNameSet) {
-        ServiceRef service(kNameServiceId, kNameServiceIid);
+        FileSystemRef service;
         if (service.p) {
-            SndSysString text(RawSlot<7, const char *>(service.p));
+            SndSysString text(service.p->DataDirectory());
             SetName(*text.s.AsInterface());
         }
     }
-    RawSlot<5, void>(MessageServer(), static_cast<cIGZMessageTarget2 *>(this), kEventType);
+    MessageServer()->AddNotification(static_cast<cIGZMessageTarget2 *>(this), kEventType);
     if (IsEnabled() && !IsRunning()) {
         void *const memory = ::operator new(0x20);
         mQueue.Assign(memory ? static_cast<cIGZUnknown *>(cGZMessageQueueAdapters::Construct2(memory, nullptr)) : nullptr);
         {
-            auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-            void **const slot = mObject104.AsPPVoid();
+            cIGZCOM *const com = GZCOM();
+            void **const slot = mPropertyCache.AsPPVoid();
             com->GetClassObject(0x9d4c6b95, 0x5d4c6b90, slot);
         }
         {
-            auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
-            void **const slot = mObject108.AsPPVoid();
+            cIGZCOM *const com = GZCOM();
+            void **const slot = mInstanceCache.AsPPVoid();
             com->GetClassObject(0xbdf613b4, 0x3df613a1, slot);
         }
         auto *const uptime = static_cast<cRZStopwatch *>(::operator new(sizeof(cRZStopwatch)));
         mUptime = uptime ? uptime->Construct(4) : nullptr;
         mUptime->Start();
         mClock.Start();
-        void *const timerMemory = ::operator new(0x28);
-        mTimer = timerMemory ? ConstructTimer(timerMemory) : nullptr;
-        RawSlot<1, void>(mTimer, kFastPeriod);                                 // the period
-        RawSlot<9, void>(mTimer, &TimerTick, static_cast<cIGZSndSys *>(this)); // the callback and its argument
-        const bool started = RawSlot<5, bool>(mTimer, kFastPeriod, 0u);
-        RawSlot<5, void>(RawSlot<12, void *>(mTimer), 4u);                     // the timer thread's priority
+        mTimer = new cRZCallbackTimer;
+        mTimer->SetUnidentified10(kFastPeriod);
+        mTimer->SetCallback(&TimerTick, static_cast<cIGZSndSys *>(this));
+        const bool started = mTimer->StartRepeating(kFastPeriod, nullptr);
+        mTimer->GetService()->SetPriority(4); // the timer thread's priority
         SetRunning(started);
     }
     return true;
@@ -720,18 +697,18 @@ bool cGZSndSys::Shutdown()
     mShuttingDown = true;
     {
         Locked hold(mLock);
-        if (mTimer) RawSlot<7, void>(mTimer);
-        if (mUptime) stopwatch_more::Stop(mUptime, nullptr);
+        if (mTimer) mTimer->Stop();
+        if (mUptime) mUptime->Stop();
     }
     Locked hold(mLock);
-    RawSlot<6, void>(MessageServer(), static_cast<cIGZMessageTarget2 *>(this), kEventType);
+    MessageServer()->RemoveNotification(static_cast<cIGZMessageTarget2 *>(this), kEventType);
     if (mTimer) {
-        RawSlot<7, void>(mTimer);
-        if (mTimer) RawSlot<0, void>(mTimer, 1u);
+        mTimer->Stop();
+        delete mTimer;
         mTimer = nullptr;
     }
     if (mUptime) {
-        stopwatch_more::Stop(mUptime, nullptr);
+        mUptime->Stop();
         if (cRZStopwatch *const uptime = mUptime) ::operator delete(uptime, sizeof(cRZStopwatch));
         mUptime = nullptr;
     }
@@ -744,17 +721,17 @@ bool cGZSndSys::Shutdown()
     }
     {
         Locked holdTargets(mTargetsLock);
-        cIGZUnknown *sound = nullptr;
+        cIGZSnd *sound = nullptr;
         {
             Busy busy(mTargetsBusy);
             for (const RefList *list : {&mFastTargets, &mSlowTargets}) {
                 for (const AudioRef &target : *list) {
                     if (sound) {
-                        cIGZUnknown *const old = sound;
+                        cIGZSnd *const old = sound;
                         sound = nullptr;
                         old->Release();
                     }
-                    if (target->QueryInterface(kSoundIid, reinterpret_cast<void **>(&sound))) StopSound(sound);
+                    if (target->QueryInterface(kSoundIid, reinterpret_cast<void **>(&sound))) sound->Finish();
                 }
             }
         }
@@ -777,8 +754,8 @@ bool cGZSndSys::Shutdown()
     mPendingHandlerRemovals.clear();
     mNamedValues.clear();
     mHeld.clear();
-    mObject104.Assign(nullptr);
-    mObject108.Assign(nullptr);
+    mPropertyCache.Assign(nullptr);
+    mInstanceCache.Assign(nullptr);
     mQueue.Assign(nullptr);
     return true;
 }
@@ -820,10 +797,10 @@ template <class Iface, class Fn> void ForEachRendererFace(cGZSndSys &sys, uint32
 } // namespace
 
 // 0xb23390.
-void cGZSndSys::ListenerSlot5()
+void cGZSndSys::UnidentifiedListenerSlot5()
 {
     ForEachRendererFace<cIGZSnd3DListener>(*this, cIGZSnd3DListener::kIid,
-                                           [](cIGZSnd3DListener *l) { l->ListenerSlot5(); });
+                                           [](cIGZSnd3DListener *l) { l->UnidentifiedListenerSlot5(); });
 }
 
 // 0xb23bc9.
@@ -957,29 +934,29 @@ bool cGZSndSys::SetAllFactors(float value)
 }
 
 // 0xb239ea / 0xb2468f.
-void cGZSndSys::GetValueB0(float *out) { *out = mValueB0; }
-bool cGZSndSys::SetValueB0(float value)
+void cGZSndSys::GetUnidentifiedB0(float *out) { *out = mUnidentifiedB0; }
+bool cGZSndSys::SetUnidentifiedB0(float value)
 {
-    mValueB0 = value;
+    mUnidentifiedB0 = value;
     ForEachRendererFace<cIGZSnd3DListenerEx>(*this, cIGZSnd3DListenerEx::kIid,
-                                             [&](cIGZSnd3DListenerEx *l) { l->SetValueB0(value); });
+                                             [&](cIGZSnd3DListenerEx *l) { l->SetUnidentifiedB0(value); });
     return true;
 }
 
 // ---- non-virtual ----
 
 // 0xb250f0.
-bool cGZSndSys::CallUpdateTargets(UpdateTargetFn fn, uint32_t a, uint32_t b)
+bool cGZSndSys::CallUpdateTargets(UpdateTargetFn fn, uint32_t value, void *context)
 {
     if (!mUpdatesEnabled) return true;
     Locked hold(mTargetsLock);
     _InterlockedIncrement(&mTargetsBusy);
     for (const AudioRef &target : mFastTargets)
-        if (!fn(target.Get(), a, b)) break;
+        if (!fn(target.Get(), value, context)) break;
     if (mClock.Elapsed() > kSlowInterval) {
-        Restart(&mClock);
+        mClock.Restart();
         for (const AudioRef &target : mSlowTargets)
-            if (!fn(target.Get(), a, b)) break;
+            if (!fn(target.Get(), value, context)) break;
     }
     if (_InterlockedDecrement(&mTargetsBusy), mTargetsBusy == 0) {
         Busy flushing(mTargetsFlushing);
@@ -1000,20 +977,20 @@ bool cGZSndSys::CallUpdateTargets(UpdateTargetFn fn, uint32_t a, uint32_t b)
 }
 
 // 0xb250e0.
-bool __cdecl cGZSndSys::UpdateOne(cIGZUnknown *target, uint32_t elapsed, uint32_t)
+bool __cdecl cGZSndSys::UpdateOne(cIGZUnknown *target, uint32_t elapsed, void *)
 {
     static_cast<cIGZSndUpdateTarget *>(target)->Update(elapsed);
     return true;
 }
 
-// 0xb2376d. `out` is a cIGZUnknown ** (ForEachUpdateTarget's second word).
+// 0xb2376d. `out` is a cIGZSnd ** (ForEachUpdateTarget's context).
 // ORIGINAL-BUG: the sound is handed out after its reference is released (QuerySound then asks it unchecked).
-bool __cdecl cGZSndSys::FindSound(cIGZUnknown *target, uint32_t id, uint32_t out)
+bool __cdecl cGZSndSys::FindSound(cIGZUnknown *target, uint32_t id, void *out)
 {
     bool more = false;
-    cIGZUnknown *sound = nullptr;
-    if (target->QueryInterface(kSoundIid, reinterpret_cast<void **>(&sound)) && SoundId(sound) == id)
-        *reinterpret_cast<cIGZUnknown **>(static_cast<uintptr_t>(out)) = sound;
+    cIGZSnd *sound = nullptr;
+    if (target->QueryInterface(kSoundIid, reinterpret_cast<void **>(&sound)) && sound->GetId() == id)
+        *static_cast<cIGZSnd **>(out) = sound;
     else
         more = true;
     if (sound) sound->Release();
@@ -1021,10 +998,11 @@ bool __cdecl cGZSndSys::FindSound(cIGZUnknown *target, uint32_t id, uint32_t out
 }
 
 // 0xb23923.
-void __cdecl cGZSndSys::TimerTick(cGZSndSys *self)
+void __cdecl cGZSndSys::TimerTick(void *system)
 {
+    cGZSndSys *const self = static_cast<cGZSndSys *>(static_cast<cIGZSndSys *>(system));
     const uint32_t now = self->GetTime();
-    uint32_t &last = *GameAddress<uint32_t>(kLastTickRva);
+    uint32_t &last = LastTimerTickTime();
     const uint32_t elapsed = now < last ? 0 : now - last;
     self->Update(elapsed);
     last = now;

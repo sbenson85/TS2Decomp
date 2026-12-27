@@ -179,7 +179,7 @@ DIFF_TEST(sg_display_list_insert_draw_item, 0xaa1290)
         auto make = [&](uint32_t tag) {
             DrawItem item;
             std::memset(&item, 0, sizeof(item));
-            item.mWord00 = tag;
+            item.mMaterialName = reinterpret_cast<const char *>(uintptr_t(tag));
             item.mUserData = gen();
             item.mSortKey = kKeys[gen() % (seed % 2 ? 2 : 6)];
             item.mMaterial = reinterpret_cast<void *>(kPointers[gen() % 4]);
@@ -518,7 +518,7 @@ DIFF_TEST(sg_display_list_scene, 0xa9fae0)
                 self->mFrame = gen() % 4;
                 self->mSwitches[0] = static_cast<uint8_t>(gen() % 2);
                 self->mLogFrames = gen() % 3;
-                self->mLog.p = gen() % 3 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr;
+                self->mLog.Adopt(gen() % 3 ? reinterpret_cast<cIGZUnknown *>(&svcfx::F(kLog)) : nullptr);
             };
             configure();
             Blob &o = outcome[side];
@@ -564,7 +564,7 @@ DIFF_TEST(sg_display_list_scene, 0xa9fae0)
             }
             o.insert(o.end(), svcfx::gEv.begin(), svcfx::gEv.end());
             o.push_back(static_cast<uint32_t>(svcfx::F(kLog).refs));
-            self->mLog.p = nullptr;
+            self->mLog.Adopt(nullptr);
             FreeAll();
         }
         Same(ctx, outcome[0], outcome[1], "scene", seed);

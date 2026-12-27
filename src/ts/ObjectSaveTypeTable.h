@@ -26,10 +26,12 @@
 //     v >= 0x49: i32 tile flag (0 single tile, 3 multi-tile lead, 1 other part), i32 definition field 0xd0.
 //   i32 0
 
+class cITSObjectFileRef; // ts/cTSObjectFileRef.h
 namespace ifaces {
 class cIGZIStream;
 class cIGZOStream;
 class cITSObjectSelector;
+class cITSPersistSystem;
 } // namespace ifaces
 
 // One GUID mapping of the package's translation table: `from` stands for `to`. 12 bytes.
@@ -37,24 +39,63 @@ struct GUIDPair {
     uint32_t from;
     uint32_t to;
     uint8_t visited; // Resolve's mark: each pair is followed once per call
+
+    // 0xc0b801 (thiscall, ret 4): writes `from` and `to` as sint32; true when the stream has no error.
+    bool Write(ifaces::cIGZOStream *stream);
+    // 0xc0b6c0 (thiscall, ret 4): reads `from` and `to` as sint32; true when the stream has no error.
+    bool Read(ifaces::cIGZIStream *stream);
 };
 static_assert(sizeof(GUIDPair) == 12);
 
 // GUIDTranslation (RTTI bases cIGZSerializable at +0, std::vector<GUIDPair> at +4; vtable 0xdcc87c, 6 slots): the package's
-// GUID translation table, built and filled by the folder (NewGuidTranslation, then 0xc0b669). Its slots are still the
-// game's; this declares the layout and the member the save table calls.
-struct GUIDTranslation {
-    const void *mVTable;          // +0x00 the game's 0xdcc87c
-    std::vector<GUIDPair> mPairs; // +0x04
-    uint32_t mRefCount;           // +0x10
+// GUID translation table, built and filled by the folder (NewGuidTranslation, then ReadFrom) and by cTSLotCatalog.
+class GUIDTranslation : public cIGZSerializable {
+public:
+    static constexpr uint32_t kClassId = 0x47746162;        // 'Gtab', GetGZCLSID
+    static constexpr uint32_t kSerializableId = 0xe4fda3d4; // cIGZSerializable
+    static constexpr uint32_t kRecordVersion = 0x55;
+
+    // 0xc0b688 (slot 0, ret 8): 1 and cIGZSerializable give this, counted through slot 1; false otherwise.
+    bool QueryInterface(uint32_t riid, void **out) override;
+    uint32_t AddRef() override { return ++mRefCount; } // slot 1, shared 0x146a40
+    // 0xc0b7bd (slot 2): at a count of 1 or less, destroys mPairs, deletes this (shares the host CRT heap with the game's
+    // 0xc375ae operator new(0x14)) and returns 0; else decrements mRefCount.
+    uint32_t Release() override;
+    // 0xc0b82e (slot 3, ret 4): writes metadata (0x55), class id, version 0x55, 0, pair count, and each pair; true when no error.
+    bool Write(ifaces::cIGZOStream *stream) override;
+    // 0xc0b6ed (slot 4, ret 4): reads class id, version, 0, sets metadata (version), reads count and pairs; true when no error.
+    bool Read(ifaces::cIGZIStream *stream) override;
+    // 0xc0b663 (slot 5, 6 bytes): 'Gtab'.
+    uint32_t GetGZCLSID() override;
 
     // 0xc0b617 (thiscall, ret 4): the id `id` translates to: every visited mark cleared, then, from the first pair on,
     // an unvisited pair from the current id is followed (marked, its `to` the new id) and the search starts over, until
     // no pair matches. A chain is followed to its end, and a cycle stops when it comes back to a used pair.
     uint32_t Resolve(uint32_t id);
+
+    // 0xc0b669 (thiscall, ret 4): reads the table from `file`, where it is instance 1 of its type.
+    void ReadFrom(cITSObjectFileRef *file);
+    // 0xc0b7e4 (thiscall, ret 4): writes it there.
+    void WriteTo(cITSObjectFileRef *file);
+
+    std::vector<GUIDPair> mPairs; // +0x04
+    uint32_t mRefCount = 0;       // +0x10
 };
 static_assert(sizeof(GUIDTranslation) == 0x14);
 static_assert(offsetof(GUIDTranslation, mPairs) == 4 && offsetof(GUIDTranslation, mRefCount) == 0x10);
+
+// A new GUID translation table, empty and counted once; null when the allocation failed.
+GUIDTranslation *NewGuidTranslation();
+
+// Non-virtual hook adapters for GUIDTranslation's virtual slots (original code at 0xc375ae still constructs objects with
+// vtable 0xdcc87c, so its five own virtual slots are hooked at their RVAs without re-dispatching through the vtable).
+struct GUIDTranslationAdapters {
+    static bool __fastcall QueryInterface(GUIDTranslation *self, void *, uint32_t riid, void **out);
+    static uint32_t __fastcall Release(GUIDTranslation *self, void *);
+    static bool __fastcall Write(GUIDTranslation *self, void *, ifaces::cIGZOStream *stream);
+    static bool __fastcall Read(GUIDTranslation *self, void *, ifaces::cIGZIStream *stream);
+    static uint32_t __fastcall GetGZCLSID(GUIDTranslation *self, void *);
+};
 
 class ObjectSaveTypeTable : public cIGZSerializable {
 public:
@@ -91,6 +132,7 @@ public:
     void WriteEntry(ifaces::cIGZOStream *stream, ifaces::cITSObjectSelector *object);
 
 private:
+    static uint32_t CatalogStringCount(ifaces::cITSObjectSelector *selector, ifaces::cITSPersistSystem *persist);
     cTSObjectFolder *mFolder;       // +0x04 (the folder's cITSBehaviorFinder face, its address)
     FolderObjects *mMissing;        // +0x08 the folder's missing objects (mLotScripts)
     GUIDTranslation *mTranslation;  // +0x0c counted

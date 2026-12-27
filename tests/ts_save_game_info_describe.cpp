@@ -14,6 +14,8 @@
 #include "gz/cGZPropertySet.h"
 #include "rz/cRZString.h"
 #include "ts/cTSSaveGameInfo.h"
+#include "game/vtable.h"
+#include "shape.h"
 
 #include <cstring>
 #include <random>
@@ -156,14 +158,20 @@ DIFF_TEST(SaveGameInfo_Describe, 0xcd8140)
             F(1).Set(7, "pp", 0, &SetGetNext);
             F(1).value[1] = firstFails;
             F(1).value[2] = nextEnd;
-            cTSSaveGameInfo info{GameAddress<const void>(cTSSaveGameInfo::kVTable), 1,
-                                 noSet ? nullptr : reinterpret_cast<cGZPropertySetString *>(&F(1))};
+            alignas(4) uint8_t raw[sizeof(cTSSaveGameInfo)]{};
+            auto *info = reinterpret_cast<cTSSaveGameInfo *>(raw);
+            if (s == 0)
+                ctx.Original<void *(__thiscall *)(void *)>(0xcd7a10)(info);
+            else
+                ::new (info) cTSSaveGameInfo();
+            info->mProperties = noSet ? nullptr : reinterpret_cast<cGZPropertySetString *>(&F(1));
             cRZString out;
             out.Construct(previous);
             if (s == 0)
-                ctx.Original<void(__thiscall *)(void *, void *)>(0xcd8140)(&info, out.AsInterface());
+                ctx.Original<void(__thiscall *)(void *, void *)>(0xcd8140)(info, out.AsInterface());
             else
-                info.Describe(out.AsInterface());
+                VirtualCall<void(__thiscall *)(void *, void *), 9>(info, out.AsInterface());
+            info->mProperties = nullptr;
             result[s].push_back(uint32_t(out.mString.size()));
             for (char c : out.mString) result[s].push_back(uint8_t(c));
             result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());

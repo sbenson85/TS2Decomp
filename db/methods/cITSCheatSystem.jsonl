@@ -1,0 +1,1 @@
+{"iface": "cITSCheatSystem", "class": "cTSCheatSystem", "vtable": 456, "slot": 5, "name": "UnregisterCommand", "ret": "bool", "params": [{"type": "char*", "cpp": "const char *", "name": "name"}], "source": "lane 261222zd: 0xcbe6f0 tail-calls cIBaseParser slot 5 (UnregisterCommand by name) on the system's parser base; called by 0xb397b0 with the cheat's name", "lane": "261222zd"}

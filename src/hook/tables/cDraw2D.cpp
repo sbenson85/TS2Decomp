@@ -13,10 +13,10 @@ namespace {
 
 const HookSpec kHooks[] = {
     {"cDraw2DSystemService_Create", 0x14f2b0, 32, 0x554a0b33, reinterpret_cast<void *>(&nGZGraphic4::cDraw2DSystemService::Create)},
-    {"cDraw2D_Intersect", 0x150e20, 32, 0x341f895d, reinterpret_cast<void *>(&nGZGraphic4::cDraw2D::Intersect)},
+    {"cDraw2D_Intersect", 0x150e20, 32, 0x341f895d, reinterpret_cast<void *>(&nGZGraphic4::cDraw2DAdapters::Intersect)},
     {"FUN_a014f330", 0x14f330, 32, 0x76d28e5a,
-     reinterpret_cast<void *>(&CachedServiceGetter<nGZGraphic4::cDraw2D::kDrawSystemCell, cIGZDrawSystem::kServiceId,
-                                                   cIGZDrawSystem::kIid>)},
+     reinterpret_cast<void *>(static_cast<CachedServiceGetterFn>(
+         &CachedServiceGetter<ts2_rva_10c95dc, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>))},
     {"FUN_a01516f0", 0x1516f0, 32, 0xaee4a954, reinterpret_cast<void *>(&nGZGraphic4::cDraw2DBehaviorTraits::RegistryFor)},
     {"nGZGraphic4_cDraw2D_UploadRecord", 0x152410, 32, 0x3e9b03da, MemberAddress<&nGZGraphic4::cDraw2D::UploadRecord>()},
     {"nGZGraphic4_cDraw2D_UploadKeyed32", 0x14dfa0, 32, 0x8010aafd, reinterpret_cast<void *>(&nGZGraphic4::cDraw2D::UploadKeyed32)},

@@ -860,7 +860,7 @@ struct World {
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDelete)};
     shape::StandIn formats{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandFormats};
-    shape::StandIn framework{0x1ae18d, &::GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &::GZCOM, &StandFramework};
     shape::StandIn convert{0x1afd58, &RZText::Convert, &StandConvert};
     uint32_t savedPool[3];
     cDisplayMode savedDefault;
@@ -1123,7 +1123,11 @@ void Op(void *o, std::mt19937 &r, std::vector<uint32_t> &out, bool hasDevice,
         for (uint32_t i = 0; i < 0xc; ++i) out.push_back(Call<uint8_t>(o, 20, i));
         for (uint32_t i = 0; i < 0x1b; ++i) out.push_back(Call<uint32_t>(o, 21, i));
         for (uint32_t i = 0; i < 8; ++i) out.push_back(Call<uint8_t>(o, 25, i));
-        for (uint32_t i = 0; i < 3; ++i) out.push_back(Call<uint32_t>(o, 26, i));
+        // Slot 26 (GetSetting): the game asks only for 0. Narrowed: setting 2 is the dword at +0x780, whose upper three
+        // bytes are the object's tail padding (never written), so only its low byte (the texture-projection flag) is
+        // compared; ours builds settings 1 and 2 from the fields rather than reading past +0x778.
+        for (uint32_t i = 0; i < 2; ++i) out.push_back(Call<uint32_t>(o, 26, i));
+        out.push_back(Call<uint32_t>(o, 26, 2u) & 0xff);
         break;
     case 19: out.push_back(N(Call<void *>(o, 22))); break;
     case 20:
@@ -1387,3 +1391,58 @@ DIFF_TEST(cDeviceEnumDX_DumpInfo, 0x1788f0)
 }
 
 DIFF_TEST(cDeviceEnumDX_ClampCaps, 0x178560) { ClampSweep(ctx); }
+
+namespace {
+// The graphic service holder's framework (game global 0x10c9378): slot 5 is GetSystemService(id, iid, out). The stand-in logs
+// its receiver and arguments and, when the case says the service exists, writes a marker to the out word (the
+// framework's real slot answers through the out word the same way).
+struct HoldFramework {
+    void **vtable;
+    void *slots[6];
+    bool found;
+    std::vector<uint32_t> log;
+};
+HoldFramework *gHoldFramework = nullptr;
+uint32_t __fastcall HoldGetSystemService(HoldFramework *self, void *, uint32_t id, uint32_t iid, void **out)
+{
+    self->log.insert(self->log.end(), {id, iid, uint32_t(uintptr_t(out)), uint32_t(uintptr_t(*out))});
+    if (self->found) *out = reinterpret_cast<void *>(uintptr_t(0x5e7c1ce0u));
+    return self->found;
+}
+} // namespace
+
+// cGraphicServiceHolder's constructor (0x1773b0): the holder cleared, then filled through the framework's GetSystemService with the
+// graphic service's ids when there is a framework; the holder returned. No framework, a framework without the service,
+// and one with it; the holder starts as garbage.
+DIFF_TEST(gz_hold_graphic_service, 0x1773b0)
+{
+    using Fn = void **(__fastcall *)(void **, void *);
+    auto orig = ctx.Original<Fn>(0x1773b0);
+    void *&global = *ctx.image.At<void *>(0x10c9378);
+    void *const saved = global;
+    HoldFramework framework{};
+    framework.vtable = framework.slots;
+    framework.slots[5] = reinterpret_cast<void *>(&HoldGetSystemService);
+    for (int i = 0; i < 6; ++i) {
+        const bool present = i % 3 != 0;
+        framework.found = i % 3 == 2;
+        void *holders[2];
+        void **results[2];
+        std::vector<uint32_t> logs[2];
+        for (int side = 0; side < 2; ++side) {
+            global = present ? &framework : nullptr;
+            framework.log.clear();
+            holders[side] = reinterpret_cast<void *>(uintptr_t(0xdead0000u + i));
+            results[side] = side == 0 ? orig(&holders[side], nullptr)
+                                       : reinterpret_cast<void **>(nGZGraphic4::cGraphicServiceHolderAdapters::Construct(
+                                             reinterpret_cast<nGZGraphic4::cGraphicServiceHolder *>(&holders[side]), nullptr));
+            logs[side] = framework.log;
+            if (!logs[side].empty()) logs[side][2] -= uint32_t(uintptr_t(&holders[side])); // the out word: which holder
+        }
+        global = saved;
+        ++ctx.cases;
+        if (results[0] != &holders[0] || results[1] != &holders[1] || holders[0] != holders[1] || logs[0] != logs[1])
+            ctx.Fail("cGraphicServiceHolder (framework %d, found %d): original holder %p (%zu log words), ours %p (%zu)", present,
+                     framework.found, holders[0], logs[0].size(), holders[1], logs[1].size());
+    }
+}

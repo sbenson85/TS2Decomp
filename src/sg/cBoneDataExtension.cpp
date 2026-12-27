@@ -70,7 +70,7 @@ cPersistTypeInfo cBoneDataExtension::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cBoneDataExtension");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -136,14 +136,12 @@ void cBoneDataExtension::GetDescription(cIGZString *text)
     default: break;
     }
     cRZString description;
-    description.Construct();
     const float scale = GetScale();
     if (scale == 1.0f)
         description.Sprintf("(H%c M%c S%c)", h, m, s);
     else
         description.Sprintf("(H%c M%c S%c%c%3.2f)", h, m, s, ':', double(GetScale()));
     text->FromChar(description.ToChar());
-    description.Destruct();
 }
 
 // ---- cIBoneDataExtension (the game's bodies are folded accessors, except SetQuaternion's) ----

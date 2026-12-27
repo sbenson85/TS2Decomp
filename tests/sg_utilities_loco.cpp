@@ -243,7 +243,7 @@ DIFF_TEST(SG_UtilitiesLoco_MakePathRibbonMesh, 0xae6990)
 {
     using Fn = void(__cdecl *)(void *, void **);
     const Fn original = ctx.Original<Fn>(0xae6990);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     sgfx::CheckSides(ctx, "MakePathRibbonMesh", 400, [](uint32_t seed, drawfx::Cells &) { Build(seed); },
                      [&](bool isOriginal, std::mt19937 &rng) {
                          // Knot counts: none, one (no segment), negative, a few, and twelve (knot names past 9 and 10).
@@ -324,12 +324,12 @@ constexpr Slots<52> SettingsSlots()
     r[14] = {1, Ret::Int, true, "SetA18", "u"};
     r[15] = {1, Ret::Int, true, "SetA19", "f"};
     r[16] = {1, Ret::Int, true, "SetA20", "a"};
-    r[17] = {1, Ret::Int, true, "SetA22", "u"};
+    r[17] = {1, Ret::Int, true, "SetA22", "b"}; // cIChoreoRequest::SetMirrored(bool) reads the low byte
     r[18] = {1, Ret::Int, true, "SetA23", "u"};
     r[19] = {1, Ret::Int, true, "SetA24", "f"};
     r[21] = {2, Ret::Int, true, "SetA25", "au"};
     r[24] = {1, Ret::Int, true, "SetA28", "u"};
-    r[25] = {1, Ret::Int, true, "SetA30", "u"};
+    r[25] = {1, Ret::Int, true, "SetA30", "b"}; // cIChoreoRequest::SetFlagBC(bool) reads the low byte
     r[26] = {1, Ret::Int, true, "SetBlend", "f"};
     r[51] = {0, Ret::Int, true, "Transform", ""};
     return r;
@@ -601,7 +601,7 @@ DIFF_TEST(SG_UtilitiesLoco_MakeLocomotionRequest, 0xae2280)
     using Fn = uint32_t(__cdecl *)(W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W, W,
                                    W, W, W, W);
     const Fn original = ctx.Original<Fn>(0xae2280);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &req::StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &req::StandFramework};
     shape::StandIn ribbon{0xae6990, &MakePathRibbonMesh, &req::StandRibbon};
     shape::StandIn box{0xaef5b0, &MakeBoxMesh, &req::StandBox};
     shape::StandIn quat{0xc63510, &QuatFromAxisAngle, &req::StandQuat};
@@ -659,7 +659,7 @@ DIFF_TEST(SG_UtilitiesLoco_MakeLocomotionRequest, 0xae2280)
             w[18] = rng();
             w[20] = W(uintptr_t(a20));
             w[21] = W(uintptr_t(a21));
-            w[22] = rng();
+            w[22] = rng() & 1u; // bool (cIChoreoRequest::SetMirrored)
             w[23] = rng();
             w[24] = a24;
             w[25] = W(uintptr_t(a25));
@@ -667,7 +667,7 @@ DIFF_TEST(SG_UtilitiesLoco_MakeLocomotionRequest, 0xae2280)
             w[27] = rng();
             w[28] = rng();
             w[29] = display;
-            w[30] = rng();
+            w[30] = rng() & 1u; // bool (cIChoreoRequest::SetFlagBC)
             w[31] = W(uintptr_t(ref1));
             w[32] = W(uintptr_t(ref2));
             drawfx::Note("args", {mode, gr.counts[0] < 0 ? 0u : W(gr.counts[0]), W(gr.counts[1]), W(gr.counts[2]), a9,
@@ -684,7 +684,7 @@ DIFF_TEST(SG_UtilitiesLoco_MakeLocomotionRequest, 0xae2280)
                                                p(8), int32_t(w[9]), int32_t(w[10]), f(11), f(12), f(13), f(14), f(15),
                                                f(16), w[17], w[18], f(19), p(20),
                                                reinterpret_cast<const float *>(p(21)), w[22], w[23], f(24), p(25),
-                                               w[26], w[27], w[28], w[29], w[30], p(31), p(32));
+                                               w[26], p(27), p(28), w[29], w[30], p(31), p(32));
             }
             drawfx::Note("result", result & 0xff);
             drawfx::Note("out", drawfx::Norm(drawfx::P(out)));

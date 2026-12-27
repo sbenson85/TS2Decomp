@@ -13,30 +13,16 @@ const uint8_t *gBase = nullptr;
 
 namespace {
 
-using Ctor5 = void(__thiscall *)(BodyPartEntry *, const char *, int32_t, int32_t, float, float);
-using CopyCtor = void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *);
-using Dtor = void(__thiscall *)(BodyPartEntry *);
-
-// Builds the items of a record: n items of two (empty or short) strings and a dword, laid out as the game's 0x44-byte items.
-// The record's own vector storage comes from the game's allocator service (the record's destructor frees it there), so the
-// items are built in a scratch vector of ours and copied into the record by the game's vector copy (0xcddae0, which the
-// record's copy constructor uses too). The scratch vector and its strings are left to leak.
-void BuildItems(difftest::Context &ctx, BodyPartEntry &e, int n, std::mt19937 &rng)
+// n items of two pool names and a number.
+nTSCASCore::BodyPartItemVector BuildItems(int n, std::mt19937 &rng)
 {
-    e.mItemsFirst = e.mItemsLast = e.mItemsEnd = nullptr;
-    if (n == 0) return;
-    uint8_t *buf = static_cast<uint8_t *>(operator new(static_cast<size_t>(n) * 0x44));
-    std::memset(buf, 0, static_cast<size_t>(n) * 0x44);
-    for (int i = 0; i < n; ++i) {
-        uint8_t *item = buf + i * 0x44;
-        auto *s1 = reinterpret_cast<cRZString *>(item);
-        auto *s2 = reinterpret_cast<cRZString *>(item + 0x20);
-        s1->Construct(RandomName(rng));
-        s2->Construct(RandomName(rng));
-        *reinterpret_cast<uint32_t *>(item + 0x40) = static_cast<uint32_t>(rng());
+    nTSCASCore::BodyPartItemVector items(static_cast<size_t>(n));
+    for (nTSCASCore::BodyPartItem &item : items) {
+        item.mFirst.mString = RandomName(rng);
+        item.mSecond.mString = RandomName(rng);
+        item.mValue = static_cast<decltype(item.mValue)>(rng());
     }
-    uint8_t *scratch[3] = {buf, buf + static_cast<size_t>(n) * 0x44, buf + static_cast<size_t>(n) * 0x44};
-    ctx.Original<void(__thiscall *)(void *, const void *)>(0xcddae0)(&e.mItemsFirst, scratch);
+    return items;
 }
 
 const char *const kNames[] = {"alpha", "ALPHA", "Alpha", "beta", "gamma", "", "a_rather_long_name_over_fifteen",
@@ -83,40 +69,30 @@ Scenario RandomScenario(std::mt19937 &rng)
     return sc;
 }
 
-BodyPartEntryVector *BuildStack(difftest::Context &ctx, const std::vector<Spec> &specs, int spare)
+BodyPartEntryVector *BuildStack(const std::vector<Spec> &specs, int spare)
 {
-    auto ctor = ctx.Original<Ctor5>(0xcddd40);
-    auto copy = ctx.Original<CopyCtor>(0xcddbc0);
-    auto dtor = ctx.Original<Dtor>(0xcdf820);
-    auto *hdr = new BodyPartEntryVector{nullptr, nullptr, nullptr};
-    const size_t n = specs.size(), cap = n + static_cast<size_t>(spare);
-    if (cap == 0) return hdr;
-    auto *buf = static_cast<BodyPartEntry *>(ServiceAlloc(cap * sizeof(BodyPartEntry)));
-    std::mt19937 itemRng(static_cast<uint32_t>(n * 977 + spare));
-    for (size_t i = 0; i < n; ++i) {
-        BodyPartEntry tmp;
-        ctor(&tmp, specs[i].name.c_str(), specs[i].kind, specs[i].value, specs[i].weight, specs[i].extra);
-        tmp.mShortA = specs[i].a;
-        tmp.mShortB = specs[i].b;
-        BuildItems(ctx, tmp, specs[i].items, itemRng);
-        copy(&buf[i], &tmp);
-        dtor(&tmp);
+    auto *const stack = new BodyPartEntryVector;
+    stack->reserve(specs.size() + static_cast<size_t>(spare));
+    std::mt19937 itemRng(static_cast<uint32_t>(specs.size() * 977 + spare));
+    for (const Spec &spec : specs) {
+        BodyPartEntry &entry = stack->emplace_back(spec.name.c_str(), spec.kind, spec.weight, spec.extra);
+        entry.mValue = spec.value;
+        entry.mShortA = spec.a;
+        entry.mShortB = spec.b;
+        entry.mItems = BuildItems(spec.items, itemRng);
     }
-    hdr->mFirst = buf;
-    hdr->mLast = buf + n;
-    hdr->mEnd = buf + cap;
-    return hdr;
+    return stack;
 }
 
-void Setup(difftest::Context &ctx, World &w, const Scenario &sc, const void *vtable)
+void Setup(difftest::Context &, World &w, const Scenario &sc, const void *vtable)
 {
     std::memset(w.front, 0xA5, sizeof(w.front));
     std::memset(w.back, 0x5A, sizeof(w.back));
     std::memcpy(w.full, sc.bytes, sizeof(w.full));
-    w.stack = BuildStack(ctx, sc.stack, sc.stackSpare);
-    w.redo = BuildStack(ctx, sc.redo, sc.redoSpare);
+    w.stack = BuildStack(sc.stack, sc.stackSpare);
+    w.redo = BuildStack(sc.redo, sc.redoSpare);
     Iface *s = w.S();
-    s->mVTable = vtable;
+    std::memcpy(static_cast<void *>(s), &vtable, sizeof(vtable)); // the vtable word
     s->mStack = w.stack;
     s->mRedoStack = w.redo;
 }
@@ -128,31 +104,28 @@ std::vector<uint8_t> Snapshot(const BodyPartEntryVector *v)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    for (const BodyPartEntry *e = v->mFirst; e != v->mLast; ++e) {
-        put(&e->mKind, 4);
-        put(&e->mShortA, 2);
-        put(&e->mShortB, 2);
-        put(&e->mValue, 4);
-        put(&e->mWeight, 4);
-        const uint32_t itemBytes = static_cast<uint32_t>(e->mItemsLast - e->mItemsFirst);
-        put(&itemBytes, 4);
-        for (const uint8_t *it = e->mItemsFirst; it != e->mItemsLast; it += 0x44) {
-            const auto *n1 = reinterpret_cast<const cRZString *>(it);
-            const auto *n2 = reinterpret_cast<const cRZString *>(it + 0x20);
-            put(n1->mString.c_str(), n1->mString.size() + 1);
-            put(n2->mString.c_str(), n2->mString.size() + 1);
-            put(it + 0x40, 4);
+    for (const BodyPartEntry &e : *v) {
+        put(&e.mKind, 4);
+        put(&e.mShortA, 2);
+        put(&e.mShortB, 2);
+        put(&e.mValue, 4);
+        put(&e.mWeight, 4);
+        const auto text = [&](const cRZString &s) {
+            put(s.mString.c_str(), s.mString.size() + 1);
+            put(&s.mRefCount, 4);
+        };
+        const uint32_t items = static_cast<uint32_t>(e.mItems.size());
+        put(&items, 4);
+        for (const nTSCASCore::BodyPartItem &item : e.mItems) {
+            text(item.mFirst);
+            text(item.mSecond);
+            put(&item.mValue, 4);
         }
-        put(&e->mExtra, 4);
-        put(&e->mNameVTable, 4);
-        const char *name = e->Name();
-        put(name, e->mNameSize + 1);
-        put(&e->mNameSize, 4);
-        put(&e->mNameCap, 4);
-        put(&e->mNameRef, 4);
+        put(&e.mExtra, 4);
+        text(e.mName);
     }
-    const uint32_t count = static_cast<uint32_t>(v->mLast - v->mFirst);
-    const uint32_t spare = static_cast<uint32_t>(v->mEnd - v->mLast);
+    const uint32_t count = static_cast<uint32_t>(v->size());
+    const uint32_t spare = static_cast<uint32_t>(v->capacity() - v->size());
     put(&count, 4);
     put(&spare, 4);
     return out;
@@ -358,11 +331,11 @@ DIFF_TEST(cTSCASBodyPartSystem_PushKind5, 0xcf5ce0)
         Spec holder;
         holder.items = static_cast<int>(rng() % 4);
         std::vector<Spec> one{holder};
-        BodyPartEntryVector *src = BuildStack(ctx, one, 0);
-        const BodyPartEntry &record = src->mFirst[0];
+        BodyPartEntryVector *src = BuildStack(one, 0);
+        const BodyPartEntry &record = src->front();
         Compare(ctx, "PushKind5", sc, vt, [&](World &w, bool original) -> uint64_t {
-            if (original) orig(w.S(), &record.mItemsFirst);
-            else w.S()->PushKind5(&record.mItemsFirst);
+            if (original) orig(w.S(), &record.mItems);
+            else w.S()->PushKind5(&record.mItems);
             return 0;
         });
     }

@@ -5,11 +5,21 @@
 #include "game/vtable.h"
 #include "misc/UtilitiesE.h"      // GetCachedQueriedObject
 #include "rz/ServiceGetters.h"    // CachedServiceGetter
-#include "rz/Singleton_20ddfb.h"  // GetCachedSingleton
-#include "rz/StaticGetters.h"     // GetDirectorFrameworkObject
-#include "rz/StaticGetters2.h"    // GetCachedSlot23
+#include "rz/Singleton_20ddfb.h"  // TSGlobals
+#include "rz/StaticGetters.h"     // GZCOM
+#include "rz/StaticGetters2.h"    // GetGameStateController
 #include "sg/cTextureManager.h"   // TextureManager, ResolveResourceName
 #include "sg/cLotImposterDesignModes.h" // cMapString (nTSWorld::cMapString)
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSNeighborhood.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cImageData.h"
+#include "gz/cIGZString.h"
+#include "ifaces/cIMaterialDefinition.h"
+#include "ifaces/cITextureImage.h"
+#include "ifaces/cTSGameStateController.h"
 
 namespace {
 
@@ -24,7 +34,7 @@ constexpr uint32_t kTextureIfaceIid = 0x2a956da8;  // the texture object's face 
 constexpr uint32_t kTextureClass = 0x2a956dad;     // the texture class made for an image
 constexpr uint32_t kCubeTextureClass = 0x4a956dd2; // ... for an image of kind 6
 
-void *PersistService() { return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); }
+void *PersistService() { return CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>(); }
 
 template <class T> void ReleaseAndNull(T *&p)
 {
@@ -38,7 +48,7 @@ template <class T> void ReleaseAndNull(T *&p)
 bool GetResource(void *database, const void *key, uint32_t iid, void **out)
 {
     // cTSPersistSystem 0x1e0890 or cGZPersistResourceManager 0x9b4d70, both ret 20
-    return RawSlot<3, bool>(database, key, iid, out, 0u, 0u); // receiver: cIGZPersistResourceManager
+    return As<ifaces::PersistResourceManager>(database)->GetResource(key, iid, out, 0u, 0u); // receiver: cIGZPersistResourceManager
 }
 
 // The resource of `key` as `iid`; when it is not there, the same key in the global group (unless that is its group).
@@ -59,20 +69,20 @@ namespace nTSSG {
 bool __cdecl GetLotGroup(uint32_t lot, uint32_t *group)
 {
     void *lotObject = nullptr;
-    void *nhood = RawSlot<6, void *>(GetCachedSingleton()); // receiver: cITSGlobals (0x1457d0, ret 0)
+    void *nhood = reinterpret_cast<void *>(TSGlobals()->GetNeighborhood()); // receiver: cITSGlobals (0x1457d0, ret 0)
     if (nhood)
-        lotObject = RawSlot<57, void *>(nhood, lot); // receiver: cTSNeighborhood (0x475000, ret 4)
+        lotObject = reinterpret_cast<void *>(As<ifaces::cITSNeighborhood>(nhood)->GetLot(lot)); // receiver: cTSNeighborhood (0x475000, ret 4)
     else
-        lotObject = RawSlot<9, void *>(GetCachedSlot23()); // receiver: cTSGameStateController (0x148ba0, ret 0)
+        lotObject = As<ifaces::cTSGameStateController>(GetGameStateController())->CurrentLot();
     if (!lotObject) return false;
-    void *name = RawSlot<8, void *>(lotObject); // receiver: cTSLot (0x158f90, ret 0)
+    void *name = As<ifaces::cITSLotInfo>(lotObject)->GetFileName(); // receiver: cTSLot (0x158f90, ret 0)
     // cIGZString: slot 7 is 0x149d00 in every implementation; slot 6 is 0x1acd4f, or 0x149cf0 in cRZStringResource's
     // face at +32; all three ret 0
-    const uint32_t length = RawSlot<7>(name); // receiver: cIGZString
-    const char *data = RawSlot<6, const char *>(name); // receiver: cIGZString
+    const uint32_t length = static_cast<cIGZString *>(name)->Strlen();
+    const char *data = static_cast<cIGZString *>(name)->Data();
     cMapString text;
     text.mString.assign(data, length);
-    *group = RawSlot<11>(PersistService(), &text); // receiver: cITSPersistSystem (0x1dff90, ret 4)
+    *group = As<ifaces::cITSPersistSystem>(PersistService())->GetGroupIdForPath(&text); // receiver: cITSPersistSystem (0x1dff90, ret 4)
     return true;
 }
 
@@ -81,7 +91,7 @@ bool __cdecl LoadImposterResources(const ImposterKeyRange *keys, nGZSceneGraph::
     bool result = true;
     GetCachedQueriedObject();
     nGZSceneGraph::cITextureManager *textures = nGZSceneGraph::TextureManager();
-    void *database = RawSlot<3, void *>(PersistService()); // receiver: cITSPersistSystem (0x1dae50, ret 0)
+    void *database = reinterpret_cast<void *>(As<ifaces::cITSPersistSystem>(PersistService())->GetResourceManager()); // receiver: cITSPersistSystem (0x1dae50, ret 0)
     for (uint32_t i = 0; i < static_cast<uint32_t>(keys->mEnd - keys->mBegin); ++i) {
         bool loaded = false;
         const uint32_t type = keys->mBegin[i].mType;
@@ -92,8 +102,8 @@ bool __cdecl LoadImposterResources(const ImposterKeyRange *keys, nGZSceneGraph::
             if (GetResourceOrGlobal(database, &key, kMaterialIid, &material)) {
                 cMapString name;
                 nGZSceneGraph::ResolveResourceName(reinterpret_cast<cIGZString *>(&name),
-                                                   RawSlot<19, const char *>(material), key.mGroup, nullptr);
-                RawSlot<10>(material, name.mString.c_str());
+                                                   As<ifaces::cIMaterialDefinition>(material)->GetMaterialName(), key.mGroup, nullptr);
+                As<ifaces::cIMaterialDefinition>(material)->SetMaterialName(const_cast<char *>(name.mString.c_str()));
                 loaded = true;
             }
             if (material) material->Release();
@@ -102,20 +112,20 @@ bool __cdecl LoadImposterResources(const ImposterKeyRange *keys, nGZSceneGraph::
             // cImageData, cTSTextureRecipeImageData: slot 37 0xab1870 in both, slot 25 0xab1c40 or 0x15e510; all ret 0
             cIGZUnknown *image = nullptr; // receiver: nGZSceneGraph::cIImageData
             if (GetResourceOrGlobal(database, &key, kTextureIid, &image)) {
-                if (const char *name = RawSlot<37, const char *>(image)) {
+                if (const char *name = As<ifaces::cImageData>(image)->NameData()) {
                     // kTextureIfaceIid is cTextureImage's face (both class ids make one): slot 9 0xab5d20, ret 8
                     cIGZUnknown *texture = nullptr; // receiver: nGZSceneGraph::cITextureImage
                     if (!textures->Has(name)) {
-                        const uint32_t clsid = RawSlot<25>(image) == 6 ? kCubeTextureClass : kTextureClass;
-                        void *framework = GetDirectorFrameworkObject(); // receiver: cIGZCOM (0x145702, ret 12)
-                        RawSlot<3>(framework, clsid, kTextureIfaceIid, reinterpret_cast<void **>(&texture));
-                        RawSlot<9>(texture, image, 0u);
+                        const uint32_t clsid = As<ifaces::cImageData>(image)->EntryCount() == 6 ? kCubeTextureClass : kTextureClass;
+                        cIGZCOM *framework = GZCOM(); // receiver: cIGZCOM (0x145702, ret 12)
+                        framework->GetClassObject(clsid, kTextureIfaceIid, reinterpret_cast<void **>(&texture));
+                        As<ifaces::cITextureImage>(texture)->SetImage(image, 0u);
                         textures->Add(texture, name, 2);
                     } else {
                         cIGZUnknown *existing = textures->GetTexture(textures->FindOrLoad(name));
                         if (existing) existing->AddRef();
                         if (existing->QueryInterface(kTextureIfaceIid, reinterpret_cast<void **>(&texture)))
-                            RawSlot<9>(texture, image, 0u);
+                            As<ifaces::cITextureImage>(texture)->SetImage(image, 0u);
                         if (existing) existing->Release();
                     }
                     if (texture) texture->Release();

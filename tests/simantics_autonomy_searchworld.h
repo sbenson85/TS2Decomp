@@ -22,7 +22,7 @@ constexpr int kSearchSink = kSink;
 constexpr uint32_t kGlobalRecentLimit = 0x1014524;
 constexpr uint32_t kGlobalWidth = 0x1014518;
 constexpr uint32_t kGlobalCheckLimit = 0x1014520;
-constexpr uint32_t kGlobalInput = 0x101451c;
+constexpr uint32_t kGlobalRandomWorstMotiveCount = 0x101451c;
 constexpr uint32_t kGlobalMinimumScore = 0x1014514;
 constexpr uint32_t kGlobalTicks = 0x1014528;
 
@@ -140,8 +140,8 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
     Use(w.vtPerson, 31, 0);
     Use(w.vtPerson, 56, 0);
     Use(w.vtPerson, 59, 1);
-    for (int slot : {31, 56}) RetValue(&self->mPersonVTable, slot, NoiseAl(r, chance(70)), w);
-    OverrideValue(w, &self->mPersonVTable, 30, NoiseAl(r, chance(25)));
+    for (int slot : {31, 56}) RetValue(self->mPersonFace, slot, NoiseAl(r, chance(70)), w);
+    OverrideValue(w, self->mPersonFace, 30, NoiseAl(r, chance(25)));
     Use(Fk(w, kActorObject).vt, 15, 1);
     Use(Fk(w, kActorObject).vt, 36, 0);
     RetValue(&Fk(w, kActorObject), 15, chance(80) ? 0u : Edge16(r), w);
@@ -166,7 +166,7 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
     // heap the original's one-record vector covered that address).
     self->mChosen = reinterpret_cast<ActionRecord *>(w.scratch + 1 + 2 * (r() % 32));
     self->mLifeStageAtSearch = 999;
-    self->mSearchFlag18 = r();
+    self->mUnidentified18 = r();
     Fresh(self->mCandidates);
     Fresh(self->mCandidateScores);
     Fresh(self->mChoices);
@@ -216,7 +216,7 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
         a.mStackObjectId = static_cast<uint16_t>(r() % 6);
         a.mEntryIndex = static_cast<uint16_t>(r() % 6);
         a.mExpiryTick = (r() % 4 == 0) ? tick : tick + static_cast<int32_t>(r() % 21) - 10;
-        a.mName.mText = (r() % 2) ? "x" : "a longer remembered action name";
+        a.mName.Text() = (r() % 2) ? "x" : "a longer remembered action name";
         recent.push_back(a);
     }
 
@@ -230,13 +230,13 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
 
     // The start: the action fields, the tree frame (the fake the handler is given), the person's minimum-score mode.
     new (&self->mActionName) EmbeddedString();
-    self->mActionName.mText = (r() % 2) ? "old name" : "";
+    self->mActionName.Text() = (r() % 2) ? "old name" : "";
     self->mActionParameterA = r();
     self->mActionParameterB = r();
     self->mActionParameterC = static_cast<int32_t>(r());
     FillRandom(reinterpret_cast<uint8_t *>(self->mActionArguments), sizeof(self->mActionArguments), r);
     Use(w.vtPerson, 50, 0);
-    RetValue(&self->mPersonVTable, 50, (r() % 3 == 0) ? 0u : (r() % 2000) + 1, w);
+    RetValue(self->mPersonFace, 50, (r() % 3 == 0) ? 0u : (r() % 2000) + 1, w);
     Use(w.vtFk[kFrame], 13, 1);
 
     // The primitive: the holder and what it hands out, the singleton's lookup, the post-state call, the inputs.
@@ -258,7 +258,7 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
 
     // The tuning globals and the trace log.
     const uint32_t recentLimit = r() % 9, width = (r() % 6 == 0) ? 100 : 1 + r() % 10;
-    const uint32_t checkLimit = (r() % 3 == 0) ? 0 : 1 + r() % 3, inputGlobal = r();
+    const uint32_t checkLimit = (r() % 3 == 0) ? 0 : 1 + r() % 3, worstMotiveCount = r();
     const uint32_t ticks = r() % 7000;
     const uint32_t minimumBits = Bits((r() % 3 == 0) ? 0.1f : 0.1f + static_cast<float>(static_cast<int32_t>(r() % 7) - 3) * 0.05f);
     const uint32_t logEnabled = r() % 2, logSink = r() % 2;
@@ -269,7 +269,7 @@ void BuildSearchWorld(WorldP &w, uint32_t seed)
         *GameAddress<uint32_t>(kGlobalRecentLimit) = recentLimit;
         *GameAddress<uint32_t>(kGlobalWidth) = width;
         *GameAddress<uint32_t>(kGlobalCheckLimit) = checkLimit;
-        *GameAddress<uint32_t>(kGlobalInput) = inputGlobal;
+        *GameAddress<uint32_t>(kGlobalRandomWorstMotiveCount) = worstMotiveCount;
         *GameAddress<uint32_t>(kGlobalMinimumScore) = minimumBits;
         *GameAddress<uint32_t>(kGlobalTicks) = ticks;
         uint8_t *log = GameAddress<uint8_t>(SimTraceLog::kGlobal);
@@ -318,15 +318,17 @@ void FinishSearchWorld(WorldP &w)
     d.push_back(self->mHasChoice);
     d.push_back(static_cast<uint32_t>(self->mChosenInput));
     d.push_back(static_cast<uint32_t>(self->mLifeStageAtSearch));
-    d.push_back(self->mSearchFlag18);
+    d.push_back(self->mUnidentified18);
     d.push_back(self->mCheckTreeRuns);
     d.push_back(self->mAcceptedCount);
     d.push_back(static_cast<uint32_t>(self->mCheckedCount));
-    d.push_back(TextCode(self->mActionName.mText));
+    d.push_back(TextCode(self->mActionName.Text()));
     d.push_back(self->mActionParameterA);
     d.push_back(self->mActionParameterB);
     d.push_back(static_cast<uint32_t>(self->mActionParameterC));
-    for (int i = 0; i < 8; i += 2) d.push_back(self->mActionArguments[i] | (static_cast<uint32_t>(self->mActionArguments[i + 1]) << 16));
+    for (int i = 0; i < 8; i += 2)
+        d.push_back(static_cast<uint16_t>(self->mActionArguments[i]) |
+                    (static_cast<uint32_t>(static_cast<uint16_t>(self->mActionArguments[i + 1])) << 16));
     for (uint32_t word : self->mSnapshotA.mData) d.push_back(word);
     d.push_back(Norm(reinterpret_cast<uint32_t>(self->mSnapshotA.mReference)));
     const uint32_t *b = reinterpret_cast<const uint32_t *>(&self->mSnapshotB);

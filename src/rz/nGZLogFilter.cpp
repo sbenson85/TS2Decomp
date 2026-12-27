@@ -7,13 +7,10 @@
 
 #include <cstring>
 #include <new>
+#include "gz/cIGZOStream.h"
 
 namespace nGZLog {
 namespace {
-
-// The game's pointers to the two reserved group names ("AnyGroup", "NoGroup").
-constexpr uint32_t kAnyGroupPointerRva = 0x1085d9c;
-constexpr uint32_t kNoGroupPointerRva = 0x1085d98;
 
 // The configuration text's words.
 constexpr char kFilterWord[] = "logFilter";
@@ -21,38 +18,29 @@ constexpr char kLevelWord[] = "logFilterLevel";
 constexpr char kSeparator[] = " ";
 constexpr char kNewline[] = "\n";
 
-// The record's slots: its level and its group's name.
-constexpr int kRecordSlotLevel = 3;
-constexpr int kRecordSlotGroup = 5;
-using RecordLevelFn = int32_t(__thiscall *)(void *);
-using RecordGroupFn = const char *(__thiscall *)(void *);
-
-// The output stream's slots: a C string and a cIGZString.
-constexpr int kStreamSlotText = 14;
-constexpr int kStreamSlotString = 15;
-using StreamTextFn = uint32_t(__thiscall *)(void *, const char *);
-using StreamStringFn = uint32_t(__thiscall *)(void *, const void *);
-
-using GroupLevelFn = int32_t(__thiscall *)(void *, const char *);
-
-const char *AnyGroup() { return *GameAddress<const char *>(kAnyGroupPointerRva); }
-const char *NoGroup() { return *GameAddress<const char *>(kNoGroupPointerRva); }
-
-uint32_t WriteText(void *stream, const char *text) { return VirtualCall<StreamTextFn, kStreamSlotText>(stream, text); }
-uint32_t WriteString(void *stream, const cRZString &text) { return VirtualCall<StreamStringFn, kStreamSlotString>(stream, &text); }
+// The output stream's C string and cIGZString writes (their results are not looked at).
+void WriteText(cIGZOStream *stream, const char *text) { stream->SetRZCharStr(text); }
+void WriteString(cIGZOStream *stream, const cRZString &text)
+{
+    stream->SetGZStr(text.AsInterface());
+}
 
 } // namespace
 
-uint8_t cLogFilterGroupLevels::Accept(void *record)
+bool cGZLogFilterGroupLevels::AcceptFirst(cIGZLogRecord *record)
 {
-    if (VirtualCall<RecordLevelFn, kRecordSlotLevel>(record) > mAnyGroupLevel) return 0;
-    const char *group = VirtualCall<RecordGroupFn, kRecordSlotGroup>(record);
-    const int32_t groupLevel = VirtualCall<GroupLevelFn, kSlotGroupLevel>(this, group);
-    if (VirtualCall<RecordLevelFn, kRecordSlotLevel>(record) > groupLevel) return 0;
-    return 1;
+    return Accept(record);
 }
 
-void cLogFilterGroupLevels::Write(void *stream)
+bool cGZLogFilterGroupLevels::Accept(cIGZLogRecord *record)
+{
+    // The record's level is read through its vtable before each comparison, like the original.
+    if (record->Level() > mAnyGroupLevel) return false;
+    const int32_t groupLevel = GroupLevel(record->Group());
+    return record->Level() <= groupLevel;
+}
+
+void cGZLogFilterGroupLevels::Write(cIGZOStream *stream)
 {
     WriteText(stream, kFilterWord);
     WriteText(stream, kSeparator);
@@ -63,18 +51,18 @@ void cLogFilterGroupLevels::Write(void *stream)
     WriteText(stream, kSeparator);
     WriteString(stream, mName);
     WriteText(stream, kSeparator);
-    WriteText(stream, AnyGroup());
+    WriteText(stream, AnyGroupName());
     WriteText(stream, kSeparator);
-    WriteText(stream, LevelName(mAnyGroupLevel));
+    WriteText(stream, cService::LevelText(mAnyGroupLevel));
     WriteText(stream, kNewline);
 
     WriteText(stream, kLevelWord);
     WriteText(stream, kSeparator);
     WriteString(stream, mName);
     WriteText(stream, kSeparator);
-    WriteText(stream, NoGroup());
+    WriteText(stream, NoGroupName());
     WriteText(stream, kSeparator);
-    WriteText(stream, LevelName(mNoGroupLevel));
+    WriteText(stream, cService::LevelText(mNoGroupLevel));
     WriteText(stream, kNewline);
 
     for (const auto &entry : mLevels) {
@@ -84,16 +72,24 @@ void cLogFilterGroupLevels::Write(void *stream)
         WriteText(stream, kSeparator);
         WriteString(stream, entry.first);
         WriteText(stream, kSeparator);
-        WriteText(stream, LevelName(static_cast<int32_t>(entry.second)));
+        WriteText(stream, cService::LevelText(static_cast<int32_t>(entry.second)));
         WriteText(stream, kNewline);
     }
 }
 
-cLogFilterGroupLevels *cLogFilterGroupLevels::Clone()
+std::string *cGZLogFilterGroupLevels::SetName(const char *name)
 {
-    void *memory = ::operator new(kSize);
-    cLogFilterGroupLevels *clone = memory ? static_cast<cLogFilterGroupLevels *>(memory)->Construct() : nullptr;
-    // ORIGINAL-BUG: a failed allocation is not checked here; the copy writes through null.
+    return &mName.mString.assign(name);
+}
+
+const char *cGZLogFilterGroupLevels::Name()
+{
+    return mName.mString.c_str();
+}
+
+cGZLogFilterGroupLevels *cGZLogFilterGroupLevels::Clone()
+{
+    cGZLogFilterGroupLevels *clone = new cGZLogFilterGroupLevels;
     clone->mAnyGroupLevel = mAnyGroupLevel;
     clone->mNoGroupLevel = mNoGroupLevel;
     // A copy moved in: the table's key type has no copy assignment (a fresh table never reuses nodes).
@@ -101,20 +97,20 @@ cLogFilterGroupLevels *cLogFilterGroupLevels::Clone()
     return clone;
 }
 
-void cLogFilterGroupLevels::SetGroupLevel(const char *group, int32_t level)
+void cGZLogFilterGroupLevels::SetGroupLevel(const char *group, int32_t level)
 {
-    if (_stricmp(group, AnyGroup()) == 0) {
+    if (_stricmp(group, AnyGroupName()) == 0) {
         mAnyGroupLevel = level;
         return;
     }
-    if (_stricmp(group, NoGroup()) == 0) {
+    if (_stricmp(group, NoGroupName()) == 0) {
         mNoGroupLevel = level;
         return;
     }
     mLevels[LogString(group)] = static_cast<uint32_t>(level);
 }
 
-int32_t cLogFilterGroupLevels::GroupLevel(const char *group)
+int32_t cGZLogFilterGroupLevels::GroupLevel(const char *group)
 {
     const auto found = mLevels.find(LogString(group));
     if (found == mLevels.end()) return mNoGroupLevel;

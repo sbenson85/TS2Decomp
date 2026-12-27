@@ -128,6 +128,14 @@ void __cdecl HookDelete(void *p)
 void __cdecl HookSizedDelete(void *p, size_t) { HookDelete(p); }
 
 struct Fixture {
+    // Gives the logs' reservations back when the test ends (declared first, so after the new/delete patches are
+    // removed): kept in the statics, every CompGeom test's logs stayed reserved for the rest of the run.
+    struct ReleaseLogs {
+        ~ReleaseLogs()
+        {
+            for (SideLog &s : gSides) s = SideLog{};
+        }
+    } releaseLogs;
     shape::CodePatch gameNew, gameDelete, ourNew, ourDelete, ourSizedDelete;
     explicit Fixture(difftest::Context &)
         : gameNew(0x824632, reinterpret_cast<void *>(&HookNew)), gameDelete(0x824624, reinterpret_cast<void *>(&HookDelete)),
@@ -312,7 +320,7 @@ float Extent(std::mt19937 &rng)
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
     static const uint32_t kFlags[] = {0, 1, 2, 4, 6, 8, 0x10, 0x12, 0x14, 0x1e, 0x1f};
-    f.mUnknown0 = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
+    f.mFlags = rng() % 8 ? kFlags[rng() % std::size(kFlags)] : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     // Rotations stay rotations most of the time (the scale is the first column's length: a scale flag makes it).
     for (float &o : f.mOffset) o = Num(rng);
@@ -586,7 +594,7 @@ void RandomHelperBuf(HelperBuf &b, std::mt19937 &rng)
     gNaNBudget = rng() % 2 == 0 ? 1 + rng() % 5 : 0; // several NaNs: which payload an operation keeps shows
     b.radius = Extent(rng);
     RandomFrame(b.frame, rng);
-    if (rng() % 3 == 0) b.frame.mUnknown0 &= ~0x18u; // the axis-aligned branch is the common one in the game
+    if (rng() % 3 == 0) b.frame.mFlags &= ~0x18u; // the axis-aligned branch is the common one in the game
     b.a = {Num(rng), Num(rng), Num(rng)};
     b.b = {Num(rng), Num(rng), Num(rng)};
     for (float &h : b.half) h = Extent(rng);

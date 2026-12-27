@@ -21,10 +21,9 @@ constexpr uint32_t kUnknownIid = 1;
 constexpr uint32_t kUint32Variant = 6;
 
 ifaces::cIGZWin *Win(cIGZUnknown *window) { return As<ifaces::cIGZWin>(window); }
-cIGZCOM *GZCOM() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
-cIGZScriptVocab *&SharedVocab() { return *GameAddress<cIGZScriptVocab *>(cGZLegacyControl::kVocabCell); }
-LegacyTypeMap &Types() { return *GameAddress<LegacyTypeMap>(cGZLegacyControl::kTypesCell); }
-LegacyHandlerMap &Handlers() { return *GameAddress<LegacyHandlerMap>(cGZLegacyControl::kHandlersCell); }
+cIGZScriptVocab *&SharedVocab() { return ts2_rva_10e6890; }
+LegacyTypeMap &Types() { return ts2_rva_10e689c; }
+LegacyHandlerMap &Handlers() { return ts2_rva_10e6894; }
 
 // GetClassObject for a window: the original tests the low byte of the result.
 bool MakeWindow(uint32_t classId, cIGZUnknown **out)

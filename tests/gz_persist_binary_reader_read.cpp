@@ -1,5 +1,5 @@
 // Differential tests for cGZPersistBinaryReader's object-level slots: ReadRoot (slot 3, 0x9bfd10), ReadObject (slot 24,
-// 0x9c0630), ReadStringRecord (slot 26, 0x9c0490) and the deleting destructor (slot 29, 0x9bfc20).
+// 0x9c0630), ReadTypeInfo (slot 26, 0x9c0490) and the deleting destructor (slot 29, 0x9bfc20).
 //
 // Every collaborator is an svcfx fake (tests/ts_services_fixture.h): the root and its persist resource, the context and
 // its group face, the stream (slot 9 reads words from a script; slot 0 answers the serial record face), the service in
@@ -11,6 +11,7 @@
 // reader's fields, the log, every fake's reference count and the call's heap balance (blocks, bytes) are compared.
 #include "ts_services_fixture.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistBinaryReader.h"
@@ -57,6 +58,13 @@ constexpr uint32_t evKey = 0x71;
 alignas(16) unsigned char gReaderStorage[sizeof(Reader)];
 Reader *gReader = nullptr;
 
+// Our readers carry the game's table, so the originals' self-calls reach the original slots.
+void UseGameTable(Reader *r)
+{
+    const void *table = GameAddress<void>(Reader::kVTable);
+    std::memcpy(static_cast<void *>(r), &table, sizeof(table));
+}
+
 // ---- the stream's word script ----
 std::vector<uint32_t> gWords;
 size_t gPos = 0;
@@ -88,7 +96,7 @@ World gWorld;
 uint32_t ResourceKey(Obj *, uint32_t *args)
 {
     std::memcpy(reinterpret_cast<void *>(uintptr_t(args[0])), gWorld.key, 16);
-    return 0;
+    return args[0]; // GetKey returns the key by value: eax is the result pointer
 }
 
 uint32_t ContextQuery(Obj *, uint32_t *args)
@@ -117,7 +125,7 @@ uint32_t GroupRemap(Obj *, uint32_t *args)
 uint32_t StreamQuery(Obj *, uint32_t *args)
 {
     // The out pointer is the new back entry's record slot (heap): logged as whether it is that slot.
-    svcfx::gEv.back() = args[1] == svcfx::P(gReader->Ring().back().mRecord.Out()) ? 0x0e0e0e0eu : 0xbad0bad0u;
+    svcfx::gEv.back() = args[1] == svcfx::P(gReader->mEntries.back().mRecord.Out()) ? 0x0e0e0e0eu : 0xbad0bad0u;
     if (args[0] != Reader::kSerialRecordIid || !gWorld.recordAnswers) return 0;
     *reinterpret_cast<void **>(uintptr_t(args[1])) = &F(kRecord);
     ++F(kRecord).refs;
@@ -177,9 +185,9 @@ uint32_t ObjectRead(Obj *, uint32_t *args)
     Ev(Norm(svcfx::P(r->mStream)));
     Ev(Norm(svcfx::P(r->mDelegate)));
     Ev(r->mGroup);
-    Ev(r->mCount);
-    if (r->mCount != 0) {
-        const Reader::Entry &back = r->Ring().back();
+    Ev(uint32_t(r->mEntries.size()));
+    if (!r->mEntries.empty()) {
+        const Reader::Entry &back = r->mEntries.back();
         LogRefs(back.mResources);
         LogRefs(back.mObjects);
         Ev(Norm(svcfx::P(back.mStream.Get())));
@@ -219,21 +227,20 @@ void BuildFakes()
 Reader *BuildReader(unsigned old, uint32_t group)
 {
     std::memset(gReaderStorage, 0, sizeof(gReaderStorage));
-    auto *r = reinterpret_cast<Reader *>(gReaderStorage);
-    r->mVTable = GameAddress<void>(Reader::kVTable);
+    auto *r = new (gReaderStorage) Reader;
+    UseGameTable(r);
     r->mRefCount = 1;
-    new (&r->Ring()) Reader::EntryRing();
     for (unsigned i = 0; i < old; ++i) {
-        r->Ring().emplace_back(Reader::Ref(&F(kOldStream)));
-        Reader::Entry &e = r->Ring().back();
+        r->mEntries.emplace_back(Reader::Ref(&F(kOldStream)));
+        Reader::Entry &e = r->mEntries.back();
         *e.mRecord.Out() = &F(kOldRecord);
         ++F(kOldRecord).refs;
         e.mResources.push_back(Reader::Ref(&F(kFound + i % 4)));
         e.mObjects.push_back(Reader::Ref(&F(kCreated + i % 4)));
     }
     if (old != 0) {
-        r->mStream = r->Ring().back().mStream.Get();
-        r->mDelegate = r->Ring().back().mRecord.Get();
+        r->mStream = static_cast<cIGZIStream *>(r->mEntries.back().mStream.Get());
+        r->mDelegate = static_cast<cIGZPersistDBSerialRecord *>(r->mEntries.back().mRecord.Get());
     }
     r->mGroup = group;
     return r;
@@ -249,8 +256,8 @@ void CaptureReader(Blob &b, Reader *r)
     b.push_back(Norm(w[7]));              // stream
     b.push_back(Norm(w[8]));              // delegate
     b.push_back(w[9]);                    // group
-    b.push_back(r->Ring().size());
-    for (const Reader::Entry &e : r->Ring()) {
+    b.push_back(r->mEntries.size());
+    for (const Reader::Entry &e : r->mEntries) {
         b.push_back(Norm(svcfx::P(e.mStream.Get())));
         b.push_back(Norm(svcfx::P(e.mRecord.Get())));
         b.push_back(uint32_t(e.mResources.size()));
@@ -312,7 +319,8 @@ Blob RunReadRoot(difftest::Context &ctx, bool original, const std::vector<uint32
     if (original)
         ctx.Original<void(__thiscall *)(void *, void *, void *, void *)>(0x9bfd10)(r, &F(kRoot), &F(kStream), context);
     else
-        r->ReadRoot(&F(kRoot), &F(kStream), context);
+        r->Reader::ReadRoot(reinterpret_cast<cIGZPersistResource2 *>(&F(kRoot)), reinterpret_cast<cIGZIStream *>(&F(kStream)),
+                            static_cast<cIGZUnknown *>(context));
     heap.Stop();
     Blob b = svcfx::gEv;
     b.push_back(0xa110c);
@@ -321,7 +329,7 @@ Blob RunReadRoot(difftest::Context &ctx, bool original, const std::vector<uint32
     b.push_back(uint32_t(gPos));
     CaptureReader(b, r);
     svcfx::CaptureFakes(b);
-    std::destroy_at(&r->Ring());
+    std::destroy_at(&r->mEntries);
     return b;
 }
 
@@ -382,18 +390,19 @@ DIFF_TEST(cGZPersistBinaryReader_ReadObject, 0x9c0630)
             gWords = std::vector<uint32_t>{classId};
             gPos = 0;
             Reader *r = BuildReader(0, 0);
-            r->mStream = &F(kStream);
+            r->mStream = reinterpret_cast<cIGZIStream *>(&F(kStream));
             out[0] = 0x5eed0000u + seed;
             uint32_t result = side == 0
                 ? ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **)>(0x9c0630)(r, iid, reinterpret_cast<void **>(out))
-                : r->ReadObject(iid, reinterpret_cast<void **>(out));
+                : r->Reader::ReadObject(iid, reinterpret_cast<void **>(out));
             Blob &b = sides[side];
             b = svcfx::gEv;
-            // The result: the out pointer for class id 0, else the created object's Release count.
-            b.push_back(classId == 0 ? Norm(result) : result);
+            // The result is the created object's Release count. For class id 0 it is not compared: the original leaves
+            // the out pointer in eax and ours returns 1; every caller ignores it.
+            b.push_back(classId == 0 ? 0u : result);
             b.push_back(svcfx::NormOut(out[0], 0x5eed0000u + seed));
             svcfx::CaptureFakes(b);
-            std::destroy_at(&r->Ring());
+            std::destroy_at(&r->mEntries);
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "ReadObject", seed)) break;
     }
@@ -430,14 +439,14 @@ DIFF_TEST(cGZPersistBinaryReader_ReadStringRecord, 0x9c0490)
             gWords = words;
             gPos = 0;
             Reader *r = BuildReader(0, 0);
-            r->mStream = &F(kStream);
+            r->mStream = reinterpret_cast<cIGZIStream *>(&F(kStream));
             record[0] = svcfx::P(&F(kHolder)); // overwritten without a release
             record[1] = 0x01010101u;
             record[2] = 0x02020202u;
             record[3] = 0x03030303u;
             difftest::AllocationCounter heap;
             void *result = side == 0 ? ctx.Original<void *(__thiscall *)(void *, void *)>(0x9c0490)(r, record)
-                                     : r->ReadStringRecord(record);
+                                     : r->Reader::ReadTypeInfo(reinterpret_cast<cPersistTypeInfo *>(record));
             heap.Stop();
             Blob &b = sides[side];
             b = svcfx::gEv;
@@ -446,12 +455,12 @@ DIFF_TEST(cGZPersistBinaryReader_ReadStringRecord, 0x9c0490)
             b.push_back(uint32_t(heap.Bytes()));
             const auto *text = reinterpret_cast<const cRZString *>(uintptr_t(record[0]));
             b.push_back(text->mRefCount);
-            b.push_back(svcfx::P(text->mVTable) - svcfx::P(GameAddress<void>(cRZString::kVTable)));
+            b.push_back(vtpair::ToGame(svcfx::P(text->mVTable)) - svcfx::P(GameAddress<void>(cRZString::kVTable)));
             for (char ch : text->mString) b.push_back(uint8_t(ch));
             for (int i = 1; i < 4; ++i) b.push_back(record[i]);
             svcfx::CaptureFakes(b);
             VirtualCall<uint32_t(__thiscall *)(void *), 2>(text); // the test's release: frees the string
-            std::destroy_at(&r->Ring());
+            std::destroy_at(&r->mEntries);
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "ReadStringRecord", seed)) break;
     }
@@ -472,13 +481,13 @@ DIFF_TEST(cGZPersistBinaryReader_DeletingDestructor, 0x9bfc20)
             // A reader on the heap (flags & 1 frees it), with a ring whose offset has moved (pops from the front).
             auto *r = static_cast<Reader *>(::operator new(sizeof(Reader)));
             std::memset(static_cast<void *>(r), 0, sizeof(Reader));
-            r->mVTable = GameAddress<void>(Reader::kVTable);
+            ::new (static_cast<void *>(r)) Reader;
+            UseGameTable(r);
             r->mRefCount = 1;
             r->mGroup = 0x600d + seed;
-            new (&r->Ring()) Reader::EntryRing();
             for (unsigned i = 0; i < entries; ++i) {
-                r->Ring().emplace_back(Reader::Ref(&F(kOldStream)));
-                Reader::Entry &e = r->Ring().back();
+                r->mEntries.emplace_back(Reader::Ref(&F(kOldStream)));
+                Reader::Entry &e = r->mEntries.back();
                 if (i % 2) {
                     *e.mRecord.Out() = &F(kOldRecord);
                     ++F(kOldRecord).refs;
@@ -486,11 +495,11 @@ DIFF_TEST(cGZPersistBinaryReader_DeletingDestructor, 0x9bfc20)
                 for (unsigned k = 0; k < i; ++k) e.mResources.push_back(Reader::Ref(&F(kFound + k % 4)));
                 for (unsigned k = 0; k <= i % 3; ++k) e.mObjects.push_back(Reader::Ref(&F(kCreated + (k + i) % 4)));
             }
-            for (unsigned i = 0; i < pops; ++i) r->Ring().pop_front();
+            for (unsigned i = 0; i < pops; ++i) r->mEntries.pop_front();
             svcfx::gEv.reserve(1024); // the log's own growth would free its old buffer inside the recording
             difftest::FreeRecorder frees;
             Reader *result = side == 0 ? ctx.Original<Reader *(__thiscall *)(void *, uint32_t)>(0x9bfc20)(r, flags)
-                                       : r->DeletingDestructor(flags);
+                                       : reinterpret_cast<Reader *(__thiscall *)(void *, uint32_t)>(static_cast<void *const *>(Reader::OwnVTable())[29])(r, flags);
             frees.Stop();
             Blob &b = sides[side];
             b = svcfx::gEv;
@@ -502,7 +511,7 @@ DIFF_TEST(cGZPersistBinaryReader_DeletingDestructor, 0x9bfc20)
             b.push_back(frees.Freed(r));
             if ((flags & 1) == 0) {
                 const auto *w = reinterpret_cast<const uint32_t *>(r);
-                b.push_back(w[0] - svcfx::P(GameAddress<void>(Reader::kVTable)));
+                b.push_back(vtpair::ToGame(w[0]) - svcfx::P(GameAddress<void>(Reader::kVTable)));
                 for (int i = 1; i < 10; ++i) b.push_back(w[i]); // the ring's words are all cleared
                 ::operator delete(r);
             }

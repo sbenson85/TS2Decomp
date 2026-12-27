@@ -1,25 +1,27 @@
 #include "ts/cTSGlobals.h"
 
 #include "app/AppServices2.h" // as2::TestingCheatsEnabled, as2::SetTestingCheatsEnabled
-#include "game/vtable.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "game/vtable.h"      // As<>
+#include "rz/StaticGetters.h" // GZCOM
 
 #include <new>
+#include "ifaces/cIGZCOM.h"
+#include "ifaces/cITSConfigurationChangeManager.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSUIBridge.h"
 
 namespace {
-
-using ThisFn0 = uint32_t(__thiscall *)(void *);
 
 // Releases what a field holds, clears it, then asks the framework (the director's framework object, fetched first, as the
 // original does) to fill it through its slot 3 with the id pair and the field's address.
 void Fetch(cTSGlobalsRef &field, uint32_t first, uint32_t second)
 {
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     if (void *old = field.mObject) {
         field.mObject = nullptr;
         static_cast<cIGZUnknown *>(old)->Release();
     }
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t, void *), 3>(framework, first, second, &field);
+    framework->GetClassObject(first, second, &field.mObject);
 }
 
 } // namespace
@@ -29,7 +31,7 @@ cTSGlobalsRef::~cTSGlobalsRef()
     if (mObject) static_cast<cIGZUnknown *>(mObject)->Release();
 }
 
-cTSGlobals::cTSGlobals() : rz::cRZSystemService(kServiceId, kPriority), mFlag90(false) {}
+cTSGlobals::cTSGlobals() : rz::cRZSystemService(kServiceId, kPriority), mTextDebugging(false) {}
 
 cTSGlobals::~cTSGlobals()
 {
@@ -50,53 +52,53 @@ uint32_t cTSGlobals::Release() { return rz::cRZSystemService::Release(); }
 
 bool cTSGlobals::Init()
 {
-    Fetch(mField44, 0x1ab66100, 0x1ab66099);
-    if (mField44.mObject) VirtualCall<ThisFn0, 3>(mField44.mObject);
+    Fetch(mUIBridge, 0x1ab66100, 0x1ab66099);
+    if (mUIBridge.mObject) As<ifaces::cITSUIBridge>(mUIBridge.mObject)->Init();
 
     Fetch(mCatalog, 0xaa565060, 0xdadba5f9);
-    Fetch(mField7C, 0xac4761c4, 0xac4761be);
+    Fetch(mGeneticsManager, 0xac4761c4, 0xac4761be);
 
-    Fetch(mField58, 0x2d1a2550, 0xed1a2513);
-    if (mField58.mObject) {
-        VirtualCall<ThisFn0, 15>(mField58.mObject);
+    Fetch(mConfigurationChangeManager, 0x2d1a2550, 0xed1a2513);
+    if (mConfigurationChangeManager.mObject) {
+        auto *changeManager = As<ifaces::cITSConfigurationChangeManager>(mConfigurationChangeManager.mObject);
+        changeManager->Init();
         // Read again after the call.
-        void *result = reinterpret_cast<void *>(static_cast<uintptr_t>(VirtualCall<ThisFn0, 17>(mField58.mObject)));
-        mField54.Assign(result);
+        mConfigurationManager.Assign(changeManager->GetConfigurationManager());
     }
 
     Fetch(mGameStateController, 0x0bea1c24, 0xabea1c19);
-    if (mGameStateController.mObject) VirtualCall<ThisFn0, 3>(mGameStateController.mObject);
+    if (mGameStateController.mObject) As<ifaces::cITSGameStateController>(mGameStateController.mObject)->Init();
     return true;
 }
 
 bool cTSGlobals::Shutdown()
 {
-    mField20.Assign(nullptr);
+    mSimulator.Assign(nullptr);
     mWantFearService.Assign(nullptr);
-    mField28.Assign(nullptr);
-    mField2C.Assign(nullptr);
+    mMemorySimulator.Assign(nullptr);
+    mLot.Assign(nullptr);
     mNeighborhood.Assign(nullptr);
-    mField34.Assign(nullptr);
-    mField48.Assign(nullptr);
-    mField4C.Assign(nullptr);
-    mField50.Assign(nullptr);
-    mField94.Assign(nullptr);
+    mNeighborhoodGroupData.Assign(nullptr);
+    mRouteManager.Assign(nullptr);
+    mAttractionManager.Assign(nullptr);
+    mEnvironmentScoreManager.Assign(nullptr);
+    mWeatherInfo.Assign(nullptr);
     if (void *controller = mGameStateController.mObject) {
-        VirtualCall<ThisFn0, 4>(controller);
+        As<ifaces::cITSGameStateController>(controller)->Shutdown();
         mGameStateController.Assign(nullptr);
     }
-    if (mField58.mObject) {
-        mField54.Assign(nullptr);
-        VirtualCall<ThisFn0, 16>(mField58.mObject);
-        mField58.Assign(nullptr);
+    if (mConfigurationChangeManager.mObject) {
+        mConfigurationManager.Assign(nullptr);
+        As<ifaces::cITSConfigurationChangeManager>(mConfigurationChangeManager.mObject)->Shutdown();
+        mConfigurationChangeManager.Assign(nullptr);
     }
-    mField3C.Assign(nullptr);
+    mLotCatalog.Assign(nullptr);
     mCatalog.Assign(nullptr);
-    if (void *object = mField44.mObject) {
-        VirtualCall<ThisFn0, 4>(object);
-        mField44.Assign(nullptr);
+    if (void *object = mUIBridge.mObject) {
+        As<ifaces::cITSUIBridge>(object)->Shutdown();
+        mUIBridge.Assign(nullptr);
     }
-    mField7C.Assign(nullptr);
+    mGeneticsManager.Assign(nullptr);
     mGlobalInventory.Assign(nullptr);
     return true;
 }

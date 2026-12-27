@@ -44,7 +44,7 @@
 //            key 0x2b343bec, five font colours and the outline colours (the shared native colour and bytes as the
 //            others; three own natives whose conversions are forced written), the initial selection, the autofill (type 0,
 //            other or any; answering or not; always written), autofit 0xdacf8f9c, and the window's slot 37 option walk
-//            (logged; its callback is the original 0x86ea36 on both sides, never run).
+//            (logged; its callback is not run here: tests/gz_legacy_option_item.cpp runs it).
 //   0x878762 GZWinTextEdit (lane WA): the flag word (the default 0x11ff with one bit flipped, or any), the font (answered
 //            or not), the initial value text, the six font colours, caret colour and outline colour (answering or not,
 //            writing or not: one shared native colour and bytes; the highlight colour is the getter's value and always
@@ -1087,7 +1087,7 @@ DIFF_TEST(LegacyScriptWriter_Classes, 0x86fc7d)
                 gFace.On(30, &GetOptOutline);
                 gFace.On(37, &GetOptAutofill);
                 w.f.On(126, &GetOptProperty);
-                w.f.Settle<37, 3>("uua");
+                w.f.Settle<37, 3>("uW0a"); // the callback is the original 0x86ea36 or ours: only that it is given
                 gFlags = gRng();
                 for (int32_t &g : gGenGutters) g = DrawInt();
                 for (int i = 0; i < 2; ++i) gOptValues[i] = Draw(3) ? FontValue() : nullptr;

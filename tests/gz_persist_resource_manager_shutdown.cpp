@@ -6,7 +6,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
-#include "gz/cGZPersistResourceManager.h"
+#include "gz_persist_resource_manager_ours.h"
 
 #include <cstring>
 #include <deque>
@@ -113,7 +113,7 @@ void Build(uint32_t seed, Before &before)
     uint32_t size = 0;
     for (uint32_t n = rng() % 5; n > 0; --n, ++size) {
         auto *node = static_cast<cGZPersistValueNode *>(::operator new(sizeof(cGZPersistValueNode)));
-        node->value = &gObjs[rng() % kObjects]; // the original calls slot 4 on every value unchecked
+        node->value = reinterpret_cast<cIGZPersistCacheStrategy *>(&gObjs[rng() % kObjects]); // the original calls slot 4 on every value unchecked
         node->next = head;
         node->prev = head->prev;
         head->prev->next = node;
@@ -227,7 +227,7 @@ DIFF_TEST(GZPersistResourceManager_Shutdown, 0x9b57e0)
     for (uint32_t seed = 0; seed < 3000; ++seed) {
         auto a = Run(seed, [&](uint8_t *face) { return static_cast<uint32_t>(orig(face)); });
         auto b = Run(seed, [&](uint8_t *face) {
-            return static_cast<uint32_t>(reinterpret_cast<cGZPersistResourceManager *>(face)->Shutdown());
+            return static_cast<uint32_t>(Ours(&cGZPersistResourceManagerAdapters::Shutdown, face));
         });
         ++ctx.cases;
         if (a.result != b.result) ctx.Fail("Shutdown seed %u: result original %u, ours %u", seed, a.result, b.result);

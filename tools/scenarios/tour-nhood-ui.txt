@@ -1,0 +1,149 @@
+# Neighbourhood dialogs, for the hooks no other scenario runs (docs/ui-testing.md, "UI coverage tours"): Belladonna Cove -> the
+# lot info card (family details, its rename and package dialogs, both cancelled) -> family bin -> lots and houses bin
+# (all three tabs) -> decorations -> story album (viewer, editor, blog) -> options (every page, audio toggles) ->
+# every sub-neighbourhood chooser and its create dialog, cancelled -> the seasons dialog, cancelled -> the main menu
+# over the neighbourhood, closed -> the game's own quit. Nothing is created and nothing saved. Every input is a press on a
+# window id (press: fails the run when its window never shows) except one click on a lot with the camera pinned.
+# Run with -Quiet -ResetUserData [-Seed N].
+start; wait:5
+ctl:whenstate menu mark phase-menu
+until:control: mark phase-menu \(,300
+press:cda360ce/cda360ce/0/a2
+press:a001/b2
+# the two start-up notices, then the neighbourhood is up
+ctl:whenwin 0/a dismiss a
+ctl:whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+# the lot info card: 218 Bay View Drive under the pinned camera
+ctl:mark phase-lotinfo
+ctl:camera pin 600 700 312.5 1 0
+until:control: camera pinned,30
+wait:2
+ctl:click 2370 600
+press:cdc02de3/a000/a003
+press:cdc02de3/a000/a004
+press:cdc02de3/c000/c100/c102
+ctl:frameshot lotinfo
+press:cdc02de3/c000/cfff
+press:0/a001
+press:cdc02de3/c000/c00b
+press:0/2
+press:0/a001
+press:cdc02de3/c000/c00a
+ctl:camera unpin
+# the family bin, then the lots and houses bin: houses, specialty lots, empty lots, the bin's filters
+ctl:mark phase-bins
+press:c9615a3f/4be6ed7d/2be6f563
+press:c9615a3f/0/b/1/3
+press:c9615a3f/0/b/0/3
+press:c9615a3f/4be6ed7d/4be6f571
+press:c9615a3f/0/f100
+press:c9615a3f/0/f000/c300/0/3
+press:c9615a3f/0/d100
+press:c9615a3f/0/d000/d400/d001
+press:c9615a3f/0/d000/d700
+press:c9615a3f/0/c100
+press:c9615a3f/0/c000/c500
+press:c9615a3f/0/c000/c600
+press:c9615a3f/0/c000/c400
+press:c9615a3f/0/c000/c300/0/3
+press:c9615a3f/0/b000
+press:c9615a3f/0/a000
+press:c9615a3f/0/e000
+press:c9615a3f/0/a000
+ctl:frameshot bins
+# decorations: two categories, an item picked up and put away
+ctl:mark phase-deco
+press:c9615a3f/4be6ed7d/2d51756d
+press:c9615a3f/0/a000/a300
+press:c9615a3f/0/a000/a100
+press:c9615a3f/0/2d51756d/51756d01/3
+press:c9615a3f/4be6ed7d/2d51756d
+# the story album: the viewer's next page, the editor (organize, more pictures, edit, blog and album), both closed
+ctl:mark phase-story
+press:c9615a3f/4be6ed7d/acd99323
+press:0/2d0a8f55
+press:0/cb23b3c
+press:6cdb0060/acb252c1/6c92793c/4debc7e1/0/4c916d2b
+press:6cdb0060/acb252c1/0/2d6be6d2
+press:6cdb0060/acb252c1/0/2d6be6d1
+press:6cdb0060/acb252c1/0/4c86a436
+press:6cdb0060/6d4898dd
+press:6cdb0060/2c8006bc
+press:6cdb0060/2c8006b9
+press:6cdb0060/cb23b3c
+press:6cdb0060/cc800571
+ctl:whengone 6cdb0060 mark story-editor-closed
+until:control: mark story-editor-closed \(,30
+press:0/cc800571
+# options: every page
+ctl:mark phase-options
+press:c9615a3f/4be6ed7d/2bf08bec
+press:c9615a3f/0/a200/a240/a241
+# audio: ambience, music, effects and voices off and on, a radio station, the build, buy and neighbourhood playlists
+press:c9615a3f/0/a200/a240/a242
+press:c9615a3f/0/0/0/13
+press:c9615a3f/0/0/0/12
+press:c9615a3f/0/0/0/11
+press:c9615a3f/0/0/0/10
+press:c9615a3f/0/0/0/13
+press:c9615a3f/0/0/0/12
+press:c9615a3f/0/0/0/11
+press:c9615a3f/0/0/0/10
+press:c9615a3f/0/0/400/203
+press:c9615a3f/0/0/400/207
+press:c9615a3f/0/0/d03
+press:c9615a3f/0/0/d02
+press:c9615a3f/0/0/d04
+press:c9615a3f/0/0/d06
+# game options, camera options, the game tip encyclopedia (a tip, two expansions), credits
+press:c9615a3f/0/a200/a240/a243
+press:c9615a3f/0/0/a5/2
+press:c9615a3f/0/0/a5/1
+press:c9615a3f/0/a200/a240/a245
+press:c9615a3f/0/0/0/42
+press:c9615a3f/0/0/0/41
+press:c9615a3f/0/a200/a240/a247
+press:c9615a3f/0/0/d001/3/3
+press:c9615a3f/0/0/e007
+press:c9615a3f/0/0/e010
+press:c9615a3f/0/a200/a240/a246
+press:c9615a3f/4be6ed7d/2bf08bec
+# the sub-neighbourhood choosers. With none attached yet the create dialog (c3 closes it) comes up over the chooser (a3);
+# the three expansions without a sub-neighbourhood of their own show the chooser only
+ctl:mark phase-choosers
+press:c9615a3f/4be6ed7e/4
+press:0/ea85d7d
+press:0/c3
+press:0/c3
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/6
+press:0/c3
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/10000003
+press:0/c3
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/8
+press:0/c3
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/10000006
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/1000000d
+press:cda360ce/a3
+press:c9615a3f/4be6ed7e/10000010
+press:cda360ce/a3
+# the seasons dialog
+press:c9615a3f/4be6ed7e/10000007
+press:a001/40008/11000
+press:a001/22222222
+# the main menu over the neighbourhood, and back
+ctl:mark phase-chooser
+press:c9615a3f/4be6ed7e/2
+press:cda360ce/1005
+press:cda360ce/3000/a3
+ctl:whengone cda360ce mark phase-end
+until:control: mark phase-end \(,30
+# (the host logs hook counts every 5 s: let the last ones in)
+wait:6
+quit:300

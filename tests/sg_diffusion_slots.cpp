@@ -1,7 +1,9 @@
 // Differential tests for cDiffusionManager's portal lights (lane 261110l, scenegraph LD1b; src/sg/cLightingManagerPortalLight.cpp,
 // src/sg/cDiffusionManager.cpp): the helpers 0x3c3a70 (the light's corners), 0x3c5c30, 0x3c5a60 and 0x3c3870 and slots
 // 8-11 (0x3c4f20, 0x3c5050, 0x3c48a0, 0x3c4b30). Hook shape: the original runs on the same image as ours.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "sg_lighting_common.h"
 
@@ -300,7 +302,7 @@ DIFF_TEST(sg_diffusion_lot_value, 0x3c5c30)
     gSysVT[49] = reinterpret_cast<void *>(&SysLighting);
     gLightVT[36] = reinterpret_cast<void *>(&LightLotValue);
     gThing.vt = gThingVT, gPart.vt = gPartVT, gSys.vt = gSysVT, gLightMgr.vt = gLightVT;
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
     alignas(16) uint8_t manager[sizeof(cDiffusionManager)];
     SidesAtBothPrecisions(ctx, "lot value below 100", 4000, false, [&](uint32_t draw, int side) {
         std::mt19937 gen(draw * 2654435761u + 0x3c5c30u);
@@ -370,7 +372,7 @@ void __fastcall SceneAddRef(Thing *, void *) { L(0x101); }
 void __fastcall SceneRelease(Thing *, void *) { L(0x102); }
 void __fastcall SceneRange(Thing *, void *, void **range, uint32_t a, const uint32_t *filter)
 {
-    L(0x12c), L(a), L(filter[0] == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesIIDFilter::kVTable))), L(filter[1]);
+    L(0x12c), L(a), L(vtpair::ToGame(filter[0]) == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesIIDFilter::kVTable))), L(filter[1]);
     for (int i = 0; i < 3; ++i) gSIters[i].pos = 0, range[i] = &gSIters[i];
 }
 uint32_t __fastcall IterEqualTo(SIter *self, void *, const SIter *other)
@@ -442,7 +444,7 @@ template <typename Ours> void RunSlot(difftest::Context &ctx, const char *name, 
     static_assert(sizeof(std::vector<cPortalLight>) == 12, "the game's vector is three pointers");
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(rva);
     FillSlotFakes();
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
     alignas(16) uint8_t manager[sizeof(cDiffusionManager)];
     SidesAtBothPrecisions(ctx, name, draws, false, [&](uint32_t draw, int side) {
         std::mt19937 gen(draw * 2654435761u + rva);
@@ -504,7 +506,7 @@ void *__fastcall FaceObject(Face *self, void *) { return L(0x78), L(Id(self)), &
 void __fastcall FaceRelease(Face *self, void *) { L(0x2002), L(Id(self)); }
 void __fastcall PortalRange(Face *self, void *, void **range, uint32_t a, const uint32_t *filter)
 {
-    L(0x2c), L(Id(self)), L(a), L(filter[0] == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable)));
+    L(0x2c), L(Id(self)), L(a), L(vtpair::ToGame(filter[0]) == P(GameAddress<const void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable)));
     L(filter[1]), L(filter[2]);
     for (int i = 0; i < 3; ++i) gSIters[i].pos = 0, range[i] = &gSIters[i];
 }
@@ -628,8 +630,8 @@ namespace {
 // a tile), the partitions (+0x24) slot 80 (PartLevel above). 0x7ddd90 (the level of the ground under a point) is stood
 // in on both sides: all twelve bytes written, the point logged after the write, and now and then another buffer
 // answered (the original reads the level through what it answers). RotateVector 0x19c800 and the CRT's atan2 and fmod
-// run as they are. The three .data vectors (the preset colour, the y and z axes) are drawn and restored.
-constexpr uint32_t kPreset = 0x10da3d0, kYAxis = 0x100e7cc, kZAxis = 0x100e7d8;
+// run as they are. The three .data vectors (the preset colour, the y and z axes) are what the image loads with: ours are literals,
+// so they are not drawn (a narrowing: the game never writes them).
 struct PNode {
     void **vt;
     uint32_t id;
@@ -718,12 +720,10 @@ void DrawRigid(std::mt19937 &gen, float *out)
 // the reference's placement and the ground's level under it, the world's tile test, the facing (the turned down vector,
 // or the node's turned y axis near vertical), its angle (x87 atan2 and fmod), the box's reach along the facing and the
 // partitions' level there, the corners. Compared: the log (every call and what it is given, in order), the answer's low
-// byte, the light's words (the padding masked), the three .data vectors.
+// byte, the light's words (the padding masked).
 DIFF_TEST(sg_diffusion_slot11, 0x3c4b30)
 {
     auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, void *, void *)>(0x3c4b30);
-    SavedGlobals globals;
-    globals.Save(kPreset, 12), globals.Save(kYAxis, 12), globals.Save(kZAxis, 12);
     shape::StandIn ground{0x7ddd90, &worldheights::WithLevelOfGround, &StandGround};
     alignas(16) uint8_t manager[sizeof(cDiffusionManager)];
     alignas(16) uint8_t light[sizeof(cPortalLight)];
@@ -744,18 +744,8 @@ DIFF_TEST(sg_diffusion_slot11, 0x3c4b30)
         void *const partitions = &gPart, *const world = &gWorldThing;
         std::memcpy(manager + 0x20, &world, 4);
         std::memcpy(manager + 0x24, &partitions, 4);
-        // The .data vectors: the preset zero (as loaded) or drawn; the axes as loaded or drawn.
-        float preset[3] = {0.0f, 0.0f, 0.0f};
-        if (gen() % 3 == 0)
-            for (float &v : preset) v = pick(2.0f);
-        float yAxis[3] = {0.0f, 1.0f, 0.0f}, zAxis[3] = {0.0f, 0.0f, 1.0f};
-        if (gen() % 8 == 0)
-            for (float &v : yAxis) v = pick(1.0f);
-        if (gen() % 8 == 0)
-            for (float &v : zAxis) v = pick(1.0f);
-        std::memcpy(GameAddress<uint8_t>(kPreset), preset, 12);
-        std::memcpy(GameAddress<uint8_t>(kYAxis), yAxis, 12);
-        std::memcpy(GameAddress<uint8_t>(kZAxis), zAxis, 12);
+        // The .data vectors are the values the file loads with (nothing writes them; ours are literals).
+        const float preset[3] = {0.0f, 0.0f, 0.0f};
         // Now and then every face's colour within a few ulps of the preset (intensity 1), across the 32-ulp edge.
         if (gen() % 3 == 0)
             for (Face &f : gFaces) {
@@ -786,7 +776,6 @@ DIFF_TEST(sg_diffusion_slot11, 0x3c4b30)
         Blob outcome = gLog;
         outcome.push_back(made);
         for (uint32_t k = 0; k < sizeof light; k += 4) outcome.push_back(PaddedWord(int(k / 4), Word<uint32_t>(light, k)));
-        globals.Append(outcome);
         return outcome;
     });
 }

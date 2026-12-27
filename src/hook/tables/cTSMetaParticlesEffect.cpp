@@ -36,7 +36,7 @@ const HookSpec kHooks[] = {
     {"fx_BasisFromDirection2", 0xbdce90, 32, 0xa7c921c8, reinterpret_cast<void *>(&fx::MetaBasisA)},
     {"fx_BasisFromDirection3", 0xbdcfd0, 32, 0x624f2b86, reinterpret_cast<void *>(&fx::MetaBasisB)},
     {"fx_BasisFromDirection4", 0xbdd110, 32, 0xc98f8ebc, reinterpret_cast<void *>(&fx::MetaBasisC)},
-    {"cTSMetaParticlesEffect_RotateZ", 0xc017e0, 32, 0x322e590f, reinterpret_cast<void *>(&fx::MetaRotateZ)},
+    {"cTSMetaParticlesEffect_RotateZ", 0xc017e0, 32, 0x322e590f, MemberAddress<&fx::EffectsTransform::RotateZ>()},
     {"cTSMetaParticlesEffect_BuildParticlePlace", 0xc018f0, 32, 0xafcb9ad5, MemberAddress<&cTSMetaParticlesEffect::BuildParticlePlace>()},
     {"cTSMetaParticlesEffect_TickParticleEffect", 0xc03ea0, 32, 0xdfe955b8, MemberAddress<&cTSMetaParticlesEffect::TickParticles>()},
     {"cTSMetaParticlesEffect_EmitOnce", 0xc01590, 32, 0xa78f0acd, MemberAddress<&cTSMetaParticlesEffect::EmitOnce>()},

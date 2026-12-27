@@ -1,14 +1,13 @@
 // The objects cTSCommonSystem::Init makes (lane LF). Layout and slots: src/ts/cTSCommonSystemObjects.h.
 #include "ts/cTSCommonSystemObjects.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/ExpressionEvaluator.h"
 #include "ts/cTSCommonSystem.h"   // cITSCommonSystem
 #include "ts/cTSEffectsManager.h" // cITSEffectsManager
+#include "ts/cTSParticlesDescription.h" // cTSParticleCollider
 
 #include <cstring>
+#include "rz/ServiceGetters.h" // GetCachedCommonSystem (0xb38f60)
 
 namespace common_system {
 
@@ -17,8 +16,8 @@ namespace {
 // The value of a test: 1 or 0 as a number.
 gzexpr::Value Truth(bool on) { return gzexpr::Value{{static_cast<float>(on ? 1 : 0), 0.0f, 0.0f, 0.0f}, 1}; }
 
-// 0xb38f60 (__cdecl, not ours yet): the common system service as cITSCommonSystem (cached in a game static).
-cITSCommonSystem *CommonSystem() { return OriginalFunction<cITSCommonSystem *(__cdecl *)(), 0xb38f60>()(); }
+// 0xb38f60 (ours, GetCachedCommonSystem): the common system service as cITSCommonSystem (cached in a game static).
+cITSCommonSystem *CommonSystem() { return GetCachedCommonSystem(); }
 
 using nGZCommandParser::QuotedName;
 
@@ -33,10 +32,9 @@ void ReadQuotedName(void *parser, QuotedName *out, const char **cursor)
     reinterpret_cast<nGZCommandParser::ExpressionEvaluator *>(parser)->ReadQuotedName(out, cursor);
 }
 
-// The two collision settings' values: the value bytes (+4) of the game's AnyBoolean statics 0x1087514 / 0x108751c, which
-// cTSCommonSystem keeps.
-bool FloorCollisions() { return *GameAddress<uint8_t>(0x1087518) != 0; }
-bool WallCollisions() { return *GameAddress<uint8_t>(0x1087520) != 0; }
+// The two collision settings' values, which cTSCommonSystem keeps.
+bool FloorCollisions() { return ts2_rva_1087514.mValue != 0; }
+bool WallCollisions() { return ts2_rva_108751c.mValue != 0; }
 
 // The axes the colliders answer as normals (the game's .data 0x1086ef8, 0x1086f04, 0x1086f10, which only they read).
 constexpr Vector3 kXAxis{1.0f, 0.0f, 0.0f};
@@ -108,12 +106,13 @@ gzexpr::Value cIsDayFunction::Evaluate(const char **, void *)
 {
     bool day = true;
     if (CommonSystem() && CommonSystem()->GetEffectsManager())
-        day = As<cITSEffectsManager>(CommonSystem()->GetEffectsManager())->GetDebugBit(0);
+        day = static_cast<cITSEffectsManager *>(CommonSystem()->GetEffectsManager())->GetDebugBit(0);
     return Truth(day);
 }
 
 // 0xcb9ce0
-const char *cIsDayFunction::GetHelp() { return "Returns whether its day or not"; }
+// DEVIATION(prose): 0xcb9ce0 our wording
+const char *cIsDayFunction::GetHelp() { return "Tells whether it is daytime"; }
 
 // 0xcbadf0
 const char *cIsDayFunction::GetName() { return "tsIsDay"; }
@@ -130,7 +129,8 @@ gzexpr::Value cIsLightMaterialFunction::Evaluate(const char **cursor, void *pars
 }
 
 // 0xcb9cf0
-const char *cIsLightMaterialFunction::GetHelp() { return "Returns whether the material passed is lighting material or not"; }
+// DEVIATION(prose): 0xcb9cf0 our wording
+const char *cIsLightMaterialFunction::GetHelp() { return "Tells whether a material is a lighting one"; }
 
 // 0xcbae00
 const char *cIsLightMaterialFunction::GetName() { return "tsIsLightMaterial"; }
@@ -179,9 +179,10 @@ uint32_t cTSWorldSpaceColliderBase::GetStateSize() { return sizeof(EffectsTransf
 void cTSWorldSpaceColliderBase::CopyState(void *, void *, const EffectsTransform *from, EffectsTransform *to) { *to = *from; }
 
 // 0xcb97a0
-bool cTSWorldSpaceColliderBase::Collide(const void *context, const EffectsTransform *transform, float radius, const Vector3 *from,
+bool cTSWorldSpaceColliderBase::Collide(const void *context, const void *state, float radius, const Vector3 *from,
                                         Vector3 *to, Vector3 *normal)
 {
+    const auto *const transform = static_cast<const EffectsTransform *>(state);
     const EffectsTransform &t = *transform;
     Vector3 start = *from;
     Vector3 end = *to;
@@ -193,7 +194,7 @@ bool cTSWorldSpaceColliderBase::Collide(const void *context, const EffectsTransf
         end = {RowFromX(end.x, end.y, end.z, t.m[0][0], t.m[0][1], t.m[0][2]), turned.y, turned.z};
     }
     end = Place(t, end);
-    const float distance = Mul(radius, *reinterpret_cast<const float *>(static_cast<const uint8_t *>(context) + 0x4c));
+    const float distance = Mul(radius, static_cast<const cTSParticleCollider *>(context)->mBounce);
     Vector3 hit;
     if (!CollideWorld(&start, &end, distance, &hit)) return false;
     transform->ToLocal(&end);

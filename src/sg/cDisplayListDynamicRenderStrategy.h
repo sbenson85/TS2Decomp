@@ -35,6 +35,7 @@
 // (lane 261108r) the item drawers and clears and row TS1i (lane 261108s) the two drawing paths 0x3743e0 / 0x374670,
 // the side drawer 0x374bb0, the item list 0x373a70, the copies 0x371240 / 0x373f00 and the registered items' present
 // 0x371150: reached only from Draw (ours), so in effect through it. The rectangle lists stay typed by layout here.
+#include "game/owned.h"
 #include "gz/RenderStates.h"
 #include "rz/GameAllocator.h"
 #include "rz/RZUnknownBase.h"
@@ -58,6 +59,23 @@ class cISurface;
 }
 struct cGZRect;
 
+// The strategy's debug switches (read only: nothing in the game writes them) and the outline kinds debug mode 2 keeps
+// for its two sweeps (written by 0x371670).
+TS2_OWNED_STATIC(uint8_t, 10091c8);  // debug mode 2 sets the sweeps' kinds each frame (1 in the image)
+TS2_OWNED_STATIC(uint8_t, 10d9d18);  // the first drawing path restarts the frame count
+TS2_OWNED_STATIC(uint8_t, 10d9d19);  // the own-surface path does
+TS2_OWNED_STATIC(uint8_t, 10d9d24);  // items drawn one by one get the kept scissor
+TS2_OWNED_STATIC(uint32_t, 10d9d1c); // sweep 0's outline kinds
+TS2_OWNED_STATIC(uint32_t, 10d9d20); // sweep 1's
+
+namespace nTSSG {
+inline uint8_t &OutlineKindsSwitch() { return ts2_rva_10091c8; }
+inline uint8_t &PathRestartSwitch() { return ts2_rva_10d9d18; }
+inline uint8_t &OwnPathRestartSwitch() { return ts2_rva_10d9d19; }
+inline uint8_t &ItemScissorSwitch() { return ts2_rva_10d9d24; }
+inline uint32_t &SweepOutlineKinds(int sweep) { return sweep == 0 ? ts2_rva_10d9d1c : ts2_rva_10d9d20; }
+} // namespace nTSSG
+
 namespace nTSSG {
 
 class cITSRenderSurface;
@@ -70,9 +88,6 @@ class cTSRenderTextureSurface;
 // anything on the elements.
 struct DynamicWords16 {
     uint32_t w[4];
-};
-struct DynamicWords24 {
-    uint32_t w[6];
 };
 struct DynamicWords32 {
     uint32_t w[8];
@@ -92,16 +107,16 @@ static_assert(offsetof(DynamicRegisteredItem, mRect) == 4);
 static_assert(offsetof(DynamicRegisteredItem, mKeep) == 0x14);
 static_assert(offsetof(DynamicRegisteredItem, mFailed) == 0x17);
 
-// A window the helper saw (the maps' values, keyed by the window's id; 0x18 bytes): its screen rectangle, the helper's
+// A window the helper saw (the maps' values, keyed by the window's style, slot 80; 0x18 bytes): its screen rectangle, the helper's
 // frame it was last seen in, whether it was added to the dirty rectangles that frame and whether it was opaque.
 struct DynamicWindowEntry {
     int32_t mRect[4];  // +0 min x, min y, max x, max y
     uint32_t mFrame;   // +0x10
     uint8_t mDirty;    // +0x14
     uint8_t mOpaque;   // +0x15
-    uint8_t mPad16[2]; // +0x16 (Record stores whatever its stack held; ours zero)
+    uint8_t mPadding16[2]; // +0x16 Record 0x375a20 copies its stack's two bytes here (ours zero)
 };
-static_assert(sizeof(DynamicWindowEntry) == sizeof(DynamicWords24));
+static_assert(sizeof(DynamicWindowEntry) == 0x18);
 
 // The helper (+0x18, 0x28 bytes; constructor 0x36ed40, destructor 0x36fa10): the dirty rectangles of the UI windows
 // over the view (Collect, the dirty-rect drawing's), two hash maps of the windows seen, this frame's and the last (the
@@ -113,12 +128,12 @@ struct DynamicStrategyHelper {
     struct UnusedHash {
         size_t operator()(uint32_t key) const { return key; } // not noexcept, on purpose (see above)
     };
-    using Map = std::unordered_map<uint32_t, DynamicWords24, UnusedHash, std::equal_to<uint32_t>,
-                                   GameAllocator<std::pair<const uint32_t, DynamicWords24>>>;
+    using Map = std::unordered_map<uint32_t, DynamicWindowEntry, UnusedHash, std::equal_to<uint32_t>,
+                                   GameAllocator<std::pair<const uint32_t, DynamicWindowEntry>>>;
     static constexpr size_t kMapBuckets = 100;
 
     // The dirty-rect frame's UI rectangles (row TS1f).
-    // 0x372480: mByte24 set, mItems emptied, CollectWindows; returns mItems.
+    // 0x372480: mCollected set, mItems emptied, CollectWindows; returns mItems.
     std::vector<DynamicWords16> *Collect();
     // 0x3702c0: the area sums zeroed, the main window's children walked (WindowCallback, 0x370e40, with this), then the
     // rectangles of the last frame's windows not seen this frame added.
@@ -128,8 +143,8 @@ struct DynamicStrategyHelper {
     // 0x370cd0 (ret 4): a visible window's rectangle added when it is new, moved, asked for (its property's bit 1) or
     // changed opacity (see the .cpp), and its entry recorded for this frame.
     void Window(cIGZUnknown *window);
-    // 0x375a20 (ret 0x10): this frame's entry for window `id`, its area summed in mRecordedArea.
-    void Record(uint32_t id, const int32_t *rect, uint8_t dirty, uint8_t opaque);
+    // 0x375a20 (ret 0x10): this frame's entry for the window of style `style`, its area summed in mRecordedArea.
+    void Record(uint32_t style, const int32_t *rect, uint8_t dirty, uint8_t opaque);
     // 0x370e40 (__cdecl, the window walk's callback, held as data by CollectWindows and itself): a visible window not
     // flagged 0x80 handed to Window, then its children walked the same way; false (stop the walk) when that walk says so.
     static bool __cdecl WindowCallback(cIGZUnknown *parent, uint32_t value, cIGZUnknown *window,
@@ -149,22 +164,22 @@ struct DynamicStrategyHelper {
     void Reset();
 
     std::vector<DynamicWords16> mItems; // +0 the UI's dirty rectangles (Collect)
-    uint8_t mFlagC = 0;                 // +0xc renderOpaqueUI (UpdateDirtyRects): unchanged transparent windows only
+    uint8_t mRenderOpaqueUI = 0;                 // +0xc renderOpaqueUI (UpdateDirtyRects): unchanged transparent windows only
                                         // redrawn when their property's bit 0 is set
-    Map *mMap10;                        // +0x10 the last frame's (FrameStep)
-    Map *mMap14;                        // +0x14 the frame's (FrameStep empties it)
+    Map *mLastWindows;                        // +0x10 the last frame's (FrameStep)
+    Map *mWindows;                        // +0x14 the frame's (FrameStep empties it)
     uint32_t mFrame = 0;                // +0x18 the frame of FrameStep
-    // ORIGINAL-BUG: two area sums nothing reads (the constructor leaves them; CollectWindows zeroes them).
+    // Two area sums nothing reads (the constructor leaves them; CollectWindows zeroes them).
     uint32_t mRecordedArea;             // +0x1c Record's
     uint32_t mAddedArea;                // +0x20 Add's
-    uint8_t mByte24 = 0;                // +0x24 set by Collect, cleared by Reset
+    uint8_t mCollected = 0;                // +0x24 set by Collect, cleared by Reset
     uint8_t mDebug = 0;                 // +0x25 Prepare: the dirty-rect debug drawing is on (mode 1, dirtyRectsDebug)
 };
 static_assert(sizeof(DynamicStrategyHelper::Map) == 0x20, "the game's map (new 0x20)");
-static_assert(offsetof(DynamicStrategyHelper, mFlagC) == 0xc);
-static_assert(offsetof(DynamicStrategyHelper, mMap10) == 0x10);
+static_assert(offsetof(DynamicStrategyHelper, mRenderOpaqueUI) == 0xc);
+static_assert(offsetof(DynamicStrategyHelper, mLastWindows) == 0x10);
 static_assert(offsetof(DynamicStrategyHelper, mFrame) == 0x18);
-static_assert(offsetof(DynamicStrategyHelper, mByte24) == 0x24);
+static_assert(offsetof(DynamicStrategyHelper, mCollected) == 0x24);
 static_assert(offsetof(DynamicStrategyHelper, mDebug) == 0x25);
 static_assert(sizeof(DynamicStrategyHelper) == 0x28);
 
@@ -178,18 +193,18 @@ struct DynamicRectRecord {
     int32_t mRect[4];       // +0 min x, min y, max x, max y: the item's pixel rectangle (DrawItemPixelRect)
     uint32_t mFrame;        // +0x10 the table's frame it was last drawn in (the outlines: within one frame of it)
     int32_t mSortKey;       // +0x14 the item's sort key
-    uint32_t mUnknown18;    // +0x18 (never written)
-    uint8_t mFlag1c;        // +0x1c the item changed (its rectangle recomputed); the outlines' kind 2
-    uint8_t mFlag1d;        // +0x1d kind 4 (MarkRecords; Collect clears it)
+    uint32_t mUnidentified18; // +0x18 UNKNOWN: Collect 0x36fc40 writes every other field but never this; no reader found
+    uint8_t mChanged;        // +0x1c the item changed (its rectangle recomputed); the outlines' kind 2
+    uint8_t mMarked;        // +0x1d kind 4 (MarkRecords; Collect clears it)
     uint8_t mDrawn;         // +0x1e the rectangle is on screen; never outlined without it
-    uint8_t mFlag1f;        // +0x1f as mFlag1c; kind 0x10 only without it
-    uint8_t mFlag20;        // +0x20 an even sort key (sorted by material); kind 8 (and 0x10)
-    uint8_t mUnknown21;     // +0x21 an even sort key and unchanged
+    uint8_t mRectRecomputed; // +0x1f stored with mChanged (Collect); the outlines' kind 0x10 only without it
+    uint8_t mMaterialSorted;        // +0x20 an even sort key (sorted by material); kind 8 (and 0x10)
+    uint8_t mSortedUnchanged;     // +0x21 an even sort key and unchanged
     uint8_t mSecond;        // +0x22 the turbo-rect side; outlined only by the drawer of the same side
-    uint8_t mUnknown23;     // +0x23 (never written)
+    uint8_t mPadding23; // +0x23
 };
 static_assert(offsetof(DynamicRectRecord, mFrame) == 0x10);
-static_assert(offsetof(DynamicRectRecord, mFlag1c) == 0x1c);
+static_assert(offsetof(DynamicRectRecord, mChanged) == 0x1c);
 static_assert(offsetof(DynamicRectRecord, mSecond) == 0x22);
 static_assert(sizeof(DynamicRectRecord) == 0x24);
 
@@ -241,7 +256,7 @@ struct DynamicStrategyTable {
     std::vector<uint32_t> mVisible;           // +0x34 a bit per record (index i: 0x80000000 >> (i & 31) of word i >> 5)
                                               // whose rectangle is on screen this frame
     uint32_t mFrame = 0;                      // +0x40 the frame of FrameStep
-    // ORIGINAL-BUG: two area sums nothing reads or resets (not constructed; they wrap).
+    // Two area sums nothing reads or resets (not constructed; they wrap).
     uint32_t mRecordArea;                     // +0x44 Collect's: the records' rectangles
     uint32_t mDirtyArea;                      // +0x48 Push's
     uint8_t mFilled = 0;                      // +0x4c Prepare counts dirty-rect frames only while it is set (Reset clears it)
@@ -259,39 +274,41 @@ static_assert(offsetof(DynamicStrategyTable, mDebug) == 0x4d);
 static_assert(sizeof(DynamicStrategyTable) == 0x50);
 
 // The frame state the viewer keeps for the strategy (its +0xa8 reference, the viewer's slots 99 / 116; class 0x6d548978,
-// a counted COM object of 0x64 bytes). Its slots are src/misc/ClassesRound3's (on the game's vtable 0xdbbac8, which the
-// constructor stores; the deleting destructor 0x36fbb0 there reaches the destructor below through its hook). The
-// factory, constructor and destructor are ours.
-struct DynamicStrategyState {
+// a counted COM object of 0x64 bytes; the game's vtable 0xdbbac8, 4 slots). Its COM slots are hooked from
+// src/hook/tables/ClassesRound3.cpp, the factory and the destructor from this class's table.
+class DynamicStrategyState : public cIGZUnknown {
+public:
     // The drawing modes (dynamicRenderStrategy): everything each frame, dirty rectangles only, and dirty rectangles kept
     // in the dirty-rect surfaces (mCurrent / mCurrentSecond; the only mode with the turbo rect).
     static constexpr uint32_t kFull = 0, kDirtyRects = 1, kDirtySurfaces = 2;
-    static constexpr uint32_t kVTable = 0xdbbac8;
+    static constexpr uint32_t kIid = 0x6d548978;
 
-    // 0x36e790: the game's vtable, every word zeroed, a new table (none when the allocation fails).
+    // 0x36e790: every word zeroed, a new table (none when the allocation fails).
     DynamicStrategyState();
-    // 0x36f5c0 (hooked): the game's vtable stored, the table deleted, then the vector.
-    ~DynamicStrategyState();
     DynamicStrategyState(const DynamicStrategyState &) = delete;
     DynamicStrategyState &operator=(const DynamicStrategyState &) = delete;
     // 0x3721f0 (__cdecl; hooked, the COM director's class 0x6d548978): a new state, its count 0 (null when the
     // allocation fails).
     static DynamicStrategyState *Create();
 
-    cIGZUnknown *Unknown() { return reinterpret_cast<cIGZUnknown *>(this); }
+    bool QueryInterface(uint32_t iid, void **out) override; // slot 0, 0x373d20 (ret 8): 1 and kIid, null out refused
+    uint32_t AddRef() override;                             // slot 1, 0x370cc0
+    uint32_t Release() override;                            // slot 2, 0x373d50: above 1 decrements, else delete
+    // slot 3 (deleting, 0x36fbb0); 0x36f5c0 (hooked): the table deleted, then the vector.
+    virtual ~DynamicStrategyState();
 
-    const void *mVTable;                  // +0 cIGZUnknown
-    uint32_t mMode = 0;                   // +4 this frame's
-    uint32_t mLastMode = 0;               // +8 the last frame's (Prepare)
-    uint32_t mProjection[16] = {};        // +0xc the matrix the last frame drew with (Render; the pass's mMatrices[4] bits)
-    DynamicStrategyTable *mTable;         // +0x4c
-    uint32_t mFrames = 0;                 // +0x50 dirty-rect frames in a row with an unchanged view (0: draw everything)
-    std::vector<DynamicWords16> mRects54; // +0x54 (filled by the drawing paths, row TS1e)
-    uint32_t mRefCount = 0;               // +0x60 (ClassesRound3's AddRef / Release)
+    uint32_t mMode = 0;                    // +4 this frame's
+    uint32_t mLastMode = 0;                // +8 the last frame's (Prepare)
+    uint32_t mProjection[16] = {};         // +0xc the matrix the last frame drew with (Render; the pass's mMatrices[4] bits)
+    DynamicStrategyTable *mTable;          // +0x4c
+    uint32_t mFrames = 0;                  // +0x50 dirty-rect frames in a row with an unchanged view (0: draw everything)
+    std::vector<DynamicWords16> mFrameRects; // +0x54 (filled by the drawing paths, row TS1e)
+    uint32_t mRefCount = 0;                // +0x60
 };
+static_assert(offsetof(DynamicStrategyState, mMode) == 4);
 static_assert(offsetof(DynamicStrategyState, mProjection) == 0xc);
 static_assert(offsetof(DynamicStrategyState, mTable) == 0x4c);
-static_assert(offsetof(DynamicStrategyState, mRects54) == 0x54);
+static_assert(offsetof(DynamicStrategyState, mFrameRects) == 0x54);
 static_assert(offsetof(DynamicStrategyState, mRefCount) == 0x60);
 static_assert(sizeof(DynamicStrategyState) == 0x64);
 
@@ -344,24 +361,22 @@ static_assert(sizeof(DynamicStrategyTrees) == 0x28);
 bool HitsShareRectangle(cIntervalTree::NodeSet::const_iterator first1, cIntervalTree::NodeSet::const_iterator last1,
                         cIntervalTree::NodeSet::const_iterator first2, cIntervalTree::NodeSet::const_iterator last2);
 
-// The two render states the strategy keeps (constructed inline by 0x36e400; their destructors store cStateHeader's
+// The two render states the strategy keeps (constructed inline by 0x36e400; their destructors leave cStateHeader's
 // vtable): a scissor test (id 0x20) and a viewport (id 1), both over the whole view in the fractions the scene graph's
 // viewports use: left / top 0, right / bottom 1.0 (the float's bits in the integer words). The viewport's depth words
 // are left as they were.
 struct DynamicScissor : nGZGraphic4::cScissorTestState {
     DynamicScissor();
-    ~DynamicScissor() { mVTable = cStateHeader::VTable(); }
     DynamicScissor(const DynamicScissor &) = delete;
     DynamicScissor &operator=(const DynamicScissor &) = delete;
 };
 struct DynamicViewport : nGZGraphic4::cViewportState {
     DynamicViewport();
-    ~DynamicViewport() { mVTable = cStateHeader::VTable(); }
     DynamicViewport(const DynamicViewport &) = delete;
     DynamicViewport &operator=(const DynamicViewport &) = delete;
 };
 
-class cDisplayListDynamicRenderStrategy final : public rz::cRZUnknown, public cITSDisplayListRenderStrategy {
+class cDisplayListDynamicRenderStrategy : public rz::cRZUnknown, public cITSDisplayListRenderStrategy {
 public:
     static constexpr uint32_t kSize = 0x194;
     static constexpr uint32_t kClassId = 0x0bf07804; // the COM director's class (factory 0x372190)
@@ -390,7 +405,7 @@ public:
     // 0x3703d0 (+8 slot 7): the censor strategy's AddBox.
     void AddBox(const nGZCompGeom::BoundBox *box) override;
     // 0x375b00 (+8 slot 8): the surfaces built (the first time), sized and updated; see the .cpp.
-    void Slot8() override;
+    void EnsureSurfaces() override;
     // 0x370380 (+8 slot 9): the item appended unless it is registered already.
     void Register(void *item) override;
     // 0x373de0 (+8 slot 10): the item's first registration removed, if any.
@@ -494,13 +509,15 @@ public:
     void DrawDebugOverlay(nGZSceneGraph::Pass *pass, cITSRenderSurface *surface);
 
     fx::CountedRef<cDisplayListCensorRenderStrategy> mCensor; // +0xc
-    fx::CountedRef<cIGZUnknown> mDirector10;  // +0x10 a colour brush (class 0xdc012582, cIColorBrush), Resize(1)
-    fx::CountedRef<cIGZUnknown> mDirector14;  // +0x14 an outline colour brush (class 0x9c1d3c77)
+    fx::CountedRef<cIGZUnknown> mColorBrush;  // +0x10 a colour brush (class 0xdc012582, cIColorBrush), Resize(1)
+    fx::CountedRef<cIGZUnknown> mOutlineBrush;  // +0x14 an outline colour brush (class 0x9c1d3c77)
     DynamicStrategyHelper *mHelper;           // +0x18
-    nGZSceneGraph::ShapeMaterialHandle mMaterial1c; // +0x1c
-    nGZSceneGraph::cTextureHandle mTexture20;               // +0x20
-    nGZSceneGraph::ShapeMaterialHandle mMaterial24; // +0x24
-    nGZSceneGraph::ShapeMaterialHandle mMaterial28; // +0x28
+    // UNKNOWN: a material, a texture and two material handles that only the constructor 0x36e400 (empty) and the
+    // destructor 0x36f220 touch; no other method of the class reads or writes them.
+    nGZSceneGraph::ShapeMaterialHandle mUnidentified1C; // +0x1c
+    nGZSceneGraph::cTextureHandle mUnidentified20;       // +0x20
+    nGZSceneGraph::ShapeMaterialHandle mUnidentified24; // +0x24
+    nGZSceneGraph::ShapeMaterialHandle mUnidentified28; // +0x28
     uint32_t mInvalidated = 0;                // +0x2c set by Invalidate (slot 6)
     std::vector<nGZSceneGraph::DrawItem *> mItems;   // +0x30 the items the drawing paths drew (row TS1g fills it)
     std::vector<DynamicRectRecord *> mItemRecords;   // +0x3c each item's record, at the same index
@@ -509,23 +526,23 @@ public:
     int32_t mBounds[4];                       // +0x58 mRects' bounds (Draw: the empty rectangle; not constructed)
     int32_t mTurboBounds[4];                  // +0x68 mTurboRects'
     uint8_t mUseScissoring = 0;               // +0x78 useScissoring (Prepare; off unless the turbo rect may run)
-    uint8_t mByte79;                          // +0x79 cleared by Prepare (not constructed)
-    uint8_t mUnset7a[2];                      // +0x7a
+    uint8_t mScissorApplied;                          // +0x79 cleared by Prepare (not constructed)
+    uint8_t mPadding7A[2];                      // +0x7a
     DynamicScissor mScissor;                  // +0x7c
     DynamicStrategyTrees mTrees;              // +0x98
     uint32_t mDebugMode = 0;                  // +0xc0 dirtyRectsDebug (Prepare; 0 outside the dirty-rect drawing)
     uint8_t mRenderOpaqueUI = 0;              // +0xc4 renderOpaqueUI (Clear)
     uint8_t mDisableIntervalTrees;            // +0xc5 dirtyRectsDisableIntervalTrees (Prepare; not constructed)
-    uint8_t mUnsetC6[2];                      // +0xc6
+    uint8_t mPaddingC6[2];                      // +0xc6
     uint32_t mMergeThreshold;                 // +0xc8 dirtyRectsMergeThreshold (Prepare)
     uint8_t mTurbo = 0;                       // +0xcc useTurboRect, cleared when the turbo rect cannot run (Prepare)
-    uint8_t mUnsetCD;                         // +0xcd
+    uint8_t mPaddingCD;                         // +0xcd
     uint8_t mDirtyRects;                      // +0xce the dirty-rect drawing may run (Prepare: the main view's type 0)
-    uint8_t mUnsetCF;                         // +0xcf
+    uint8_t mPaddingCF;                         // +0xcf
     uint8_t mRedraw;                          // +0xd0 the view is drawn whole this frame (Prepare)
     uint8_t mPostProcessing;                  // +0xd1 enablePostProcessing (Prepare)
     uint8_t mReducedResolution = 0;           // +0xd2 debugRenderRes shrank the dirty-rect surfaces (slot 8)
-    uint8_t mUnsetD3;                         // +0xd3
+    uint8_t mPaddingD3;                         // +0xd3
     DynamicStrategyState *mState = nullptr;   // +0xd4 the viewer's frame state, during Render (not counted here)
     uint32_t mFrame = 0;                      // +0xd8 counted by Clear
     int32_t mPixelRect[4];                    // +0xdc the pass's (Prepare)
@@ -533,7 +550,7 @@ public:
     cITSRenderSurface *mTarget;               // +0xf0 SetUpTarget's choices: the surface drawn into
     cITSRenderSurface *mTargetSecond;         // +0xf4 the turbo rect's
     cITSRenderSurface *mTargetPost;           // +0xf8 the post-processing one, or none
-    uint32_t mUnsetFC;                        // +0xfc
+    uint32_t mUnidentifiedFC;                        // +0xfc UNKNOWN: not written by the constructor or any method
     cITSRenderSurface *mFinal;                // +0x100 the surface the frame ends in
     cTSRenderTargetSurface *mDirtyTarget1 = nullptr;    // +0x104 "DirtyRectTarget1"
     cTSRenderTargetSurface *mDirtyTarget2 = nullptr;    // +0x108 "DirtyRectTarget2"
@@ -546,9 +563,9 @@ public:
     cTSRenderTextureSurface *mOceanReflection = nullptr;  // +0x124
     cTSRenderTextureSurface *mCensorTexture = nullptr;    // +0x128 "CensorTexture" (CensorMaterial)
     cTSRenderTextureSurface *mPostEffects = nullptr;      // +0x12c "@@PostEffectsTexture@@" (postprocessingmaterial)
-    cTSRenderTextureSurface *mTexture130 = nullptr;       // +0x130 never named (sized 0 x 0 by slot 8)
+    cTSRenderTextureSurface *mExternalTexture = nullptr;       // +0x130 holds a pass's own target (SetUpTarget); sized 0 x 0 by slot 8
     cTSRenderBackbufferSurface *mBackbuffer = nullptr;    // +0x134 "BackbufferTarget"
-    std::vector<void *> mRegistered;          // +0x138 slots 9 / 10 (DynamicRegisteredItem pointers)
+    std::vector<DynamicRegisteredItem *> mRegistered; // +0x138 slots 9 / 10
     uint32_t mClearMode;                      // +0x144 Prepare: 0 the turbo rect with useSplitRect, 1 without, 2 no turbo
     // A reflection pass's results, kept by Finish for debugRenderBuffer 4 (the screen reflection shown).
     DynamicStrategyState *mLastState = nullptr; // +0x148
@@ -559,7 +576,7 @@ public:
 };
 static_assert(offsetof(cDisplayListDynamicRenderStrategy, mCensor) == 0xc);
 static_assert(offsetof(cDisplayListDynamicRenderStrategy, mHelper) == 0x18);
-static_assert(offsetof(cDisplayListDynamicRenderStrategy, mMaterial1c) == 0x1c);
+static_assert(offsetof(cDisplayListDynamicRenderStrategy, mUnidentified1C) == 0x1c);
 static_assert(offsetof(cDisplayListDynamicRenderStrategy, mInvalidated) == 0x2c);
 static_assert(offsetof(cDisplayListDynamicRenderStrategy, mItems) == 0x30);
 static_assert(offsetof(cDisplayListDynamicRenderStrategy, mItemRecords) == 0x3c);
@@ -627,7 +644,7 @@ struct cDisplayListDynamicRenderStrategyAdapters {
     static void __fastcall DestroyState(DynamicStrategyState *self, void *);
 };
 // 0x36f5c0's hooked entry: DestroyState with the state in ecx (ClassesRound3's 0x36fbb0 calls it).
-void __fastcall DestroyDynamicStrategyState(void *state);
+void __fastcall DestroyDynamicStrategyState(DynamicStrategyState *state);
 
 // The dirty rectangles' free helpers (row TS1f, __cdecl; reached only from our code).
 // 0x372270: the item's pixel rectangle (its bounds, by its placement and the pass's view-projection, rounded out),
@@ -636,8 +653,8 @@ bool DrawItemPixelRect(int32_t *out, const int32_t *pixelRect, nGZSceneGraph::Pa
                        const nGZSceneGraph::DrawItem *item);
 // 0x372600: the window's rectangle in screen pixels (its own, offset by each parent's position).
 void WindowScreenRect(cIGZUnknown *window, int32_t *out);
-// 0x3726f0: the window's id (slot 80).
-uint32_t WindowId(cIGZUnknown *window);
+// 0x3726f0: the window's style (slot 80, cGZWin's mStyle +0xec).
+uint32_t WindowStyle(cIGZUnknown *window);
 // 0x3738b0: whether the window covers what is under it (opaque fill colour, or its flags; see the .cpp).
 bool WindowOpaque(cIGZUnknown *window);
 

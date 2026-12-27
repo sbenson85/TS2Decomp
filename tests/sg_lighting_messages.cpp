@@ -1,9 +1,16 @@
 // nTSSG::cLightingManager's DoMessage 0x2d44b0 (the +4 message-target face; scenegraph LG3e, lane 261110s) against the
 // original. The manager is a raw block both sides run on, entered at +4. Its callees are stood in on both sides
 // (SelectTimeOfDayLightSet, SelectHoodLightSet, ReadRoomSettings, ApplyLightSet, ReadLightingResources, CurrentSet, the
-// cached getters, the ambient map loader 0xb409f0 since lane 261111n); the state service 0x211da3, still the game's, is
-// patched in the image, which both sides call. The key list's block goes through the allocator service (ServiceBlockVector's
-// FreeBlock, ours on our side, the image's on the original's) and the type filter through the game's own vtable.
+// cached getters, the ambient map loader 0xb409f0 since lane 261111n, the state service 0x211da3 since lane 261112j:
+// ours on our side, the image's on the original's, both logged). The key list's block goes through the allocator service (ServiceBlockVector's
+// FreeBlock, ours on our side, the image's on the original's). The objects filter and the key type filter are each side's own
+// (ours: the real classes), asked the same questions by the fakes they are handed to; the key filter's type word
+// (filter[2]) and reference count (filter[1]) are logged too.
+//
+// Narrowed (lane 261209i): the neighbourhood set names DoMessage passes ("neighbourhood" 0xdae884, "neighborhoodnight"
+// 0xdae894) are logged by their text, not their address. Each side passes its own image's literal, and the game reads
+// them only as text: SelectLightSet 0x2e1020 compares with strcmp, SelectHoodLightSet 0x2e10a0 tests the name and copies
+// it into strings to look the set up.
 //
 // Each draw picks a message id: every id the code handles, the ids one off each, the gap between the fade option and
 // the first option row, the row past the last, 0, all ones and random words. Its data (data word 1, HasData2's answer
@@ -14,6 +21,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "sg_lighting_common.h"
+#include "sg/SgSystemService.h"
 
 #include "misc/UtilitiesE.h"
 #include "rz/RZMemory.h"
@@ -30,7 +38,11 @@
 namespace {
 
 using nTSSG::cLightingKey;
-using nTSSG::cLightingKeyList;
+// The words of the key vector, so that the fakes can fill and log them.
+struct cLightingKeyList {
+    cLightingKey *mBegin, *mEnd, *mCapacity;
+};
+static_assert(sizeof(cLightingKeyList) == sizeof(nTSSG::cLightingKeyList));
 using nTSSG::cLightingManager;
 using nTSSG::cLightSet;
 
@@ -134,8 +146,6 @@ uint32_t Id(const void *p)
     if (at >= gManager && at < gManager + kManagerSize) return 0x50000 + uint32_t(at - gManager);
     if (at >= gOwnSets && at < gOwnSets + sizeof gOwnSets) return 0x60000 + uint32_t(at - gOwnSets);
     if (at >= gSrcSets && at < gSrcSets + sizeof gSrcSets) return 0x70000 + uint32_t(at - gSrcSets);
-    if (p == GameAddress<void>(0xdae884)) return 0xa884;
-    if (p == GameAddress<void>(0xdae894)) return 0xa894;
     return 0xdead;
 }
 
@@ -194,6 +204,8 @@ void Fake(uint32_t tag)
     Disturb();
 }
 
+// A name the code passes: its text unless it is one of the fixture's own objects (the set names are each side's literals,
+// the original's in its .rdata and ours in our image, so they are compared by their text).
 uint32_t Text(const char *s) { return Id(s) == 0xdead ? Hash(s) : Id(s); }
 
 // ---- the message ----
@@ -219,9 +231,9 @@ void __fastcall Lit5(Obj *self, void *) { L(Id(self)), Fake(0x1105); }
 void __fastcall Lit6(Obj *self, void *) { L(Id(self)), Fake(0x1106); }
 void *__fastcall SceneOf(Obj *self, void *) { return L(Id(self)), Fake(0x3117), &gScene; }
 
-void *__fastcall SceneRange(Obj *self, void *, void **out, uint32_t a, const void *const *filter)
+void *__fastcall SceneRange(Obj *self, void *, void **out, uint32_t a, const void *filter)
 {
-    L(Id(self)), L(Id(out)), L(a), L(*filter == GameAddress<void>(0xdb608c)), Fake(0x5c44);
+    L(Id(self)), L(Id(out)), L(a), L(AskFilter(filter, 0)), L(AskFilter(filter, 1)), Fake(0x5c44);
     gIterPos = 0;
     out[0] = &gIters[0];
     out[1] = gS.iterNulls & 1 ? nullptr : &gIters[1];
@@ -315,10 +327,18 @@ void *gAllocVT[8];
 void *__fastcall SvcAllocate(Svc *, void *, uint32_t bytes) { return RzMalloc(bytes); }
 void __fastcall SvcFree(Svc *, void *, void *p) { RzFree(p); }
 
+// The key filter is asked about a lighting script's key and keys of two other types (its slot 3), and its count read.
+uint32_t AskKeyFilter(const uint32_t *filter, uint32_t type)
+{
+    const uint32_t key[4] = {type, 0x1234, 0x5678, 0};
+    using Included = bool(__thiscall *)(const void *, const uint32_t *);
+    return reinterpret_cast<Included>((*reinterpret_cast<void *const *const *>(filter))[3])(filter, key);
+}
 uint32_t __fastcall ResKeys(Obj *self, void *, cLightingKeyList *keys, const uint32_t *filter)
 {
     L(Id(self)), L(P(keys->mBegin)), L(P(keys->mEnd)), L(P(keys->mCapacity));
-    L(filter[0] == P(GameAddress<void>(0xda5cf0))), L(filter[1]), L(filter[2]), Fake(0x4519);
+    L(AskKeyFilter(filter, 0xadee8d84)), L(AskKeyFilter(filter, 0xadee8d85)), L(AskKeyFilter(filter, 0)), L(filter[1]), L(filter[2]);
+    Fake(0x4519);
     if (!gS.keysFail) {
         auto *const mem = static_cast<cLightingKey *>(KeyBlock(gS.keyCount * 16 + 16));
         for (uint32_t i = 0; i < gS.keyCount; ++i) mem[i] = gKeyRows[i];
@@ -332,7 +352,7 @@ uint32_t __fastcall ResKeys(Obj *self, void *, cLightingKeyList *keys, const uin
 void __fastcall StandRead(cLightingManager *self, void *, cLightingKeyList *keys)
 {
     L(Id(self)), L(BlockId(keys->mBegin)), L(uint32_t(keys->mEnd - keys->mBegin)), L(uint32_t(keys->mCapacity - keys->mBegin));
-    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->mType), L(k->mWord4), L(k->mWord8), L(k->mWordC);
+    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->type), L(k->group), L(k->instance), L(k->resource);
     Fake(0x2d0a);
     if (gS.throwAt == kThrowRead) throw 0x2d0a;
 }
@@ -366,9 +386,10 @@ uint32_t MapSlot(const void *slot)
     const uint8_t *const begin = Word<uint8_t *>(gManager, 0xa4);
     return uint32_t(static_cast<const uint8_t *>(slot) - begin) / 4;
 }
-uint8_t __cdecl StandLoad(uint32_t type, const void *key, const void **slot)
+uint8_t __cdecl StandLoad(uint32_t type, uint32_t instance, const void **slot)
 {
-    L(type), L(Id(key)), L(MapSlot(slot)), L(Id(*slot)), Fake(0xb409);
+    // The fixture's instances are the addresses of its key cells (gKeys).
+    L(type), L(Id(reinterpret_cast<const void *>(uintptr_t(instance)))), L(MapSlot(slot)), L(Id(*slot)), Fake(0xb409);
     if (gS.throwAt == kThrowLoad && gLoads == 1) throw 0xb409;
     *slot = gS.loadNull >> (gLoads & 31) & 1 ? nullptr : &gMaps[(gLoads + 5) % 8];
     ++gLoads;
@@ -574,8 +595,8 @@ struct Scope {
     shape::StandIn parser{0xae8980u, &GetMaterialParserCached, &msgfx::StandParser};
     shape::StandIn material{0xae8900u, &GetCachedQueriedObject, &msgfx::StandMaterialMgr};
     shape::StandIn server{0x9c5a89u, &GetCachedMessageServer, &msgfx::StandServer};
-    shape::StandIn singleton{0x20ddfbu, &GetCachedSingleton, &msgfx::StandSingleton};
-    shape::CodePatch state{0x211da3u, shape::CodeOf(&msgfx::StandState)};
+    shape::StandIn singleton{0x20ddfbu, &TSGlobals, &msgfx::StandSingleton};
+    shape::StandIn state{0x211da3u, &nTSSG::GetCachedStateService, &msgfx::StandState};
     shape::StandIn load{0xb409f0u, &nTSSG::LoadAmbientMapImage, &msgfx::StandLoad};
     Scope()
     {
@@ -633,7 +654,7 @@ DIFF_TEST(sg_lighting_messages, 0x2d44b0)
         difftest::AllocationCounter heap;
         try {
             if (side == 0) result = original(gManager + 4, &msgfx::gMsg);
-            else result = reinterpret_cast<cLightingManager::MessageFace *>(gManager + 4)->DoMessage(&msgfx::gMsg);
+            else result = reinterpret_cast<cLightingManager *>(gManager)->cLightingManager::DoMessage(&msgfx::gMsg);
         } catch (int what) {
             threw = uint32_t(what);
         }

@@ -21,6 +21,8 @@
 // 0xae8710 / 0xae8730 and the manager 0xae8750, shared by many classes; the device's render-target size 0x18aea0. The
 // transform's plane carrier 0x19ca50 is ours (nGZCompGeom::RigidTransform3::TransformPlane, lane VS).
 #include "compgeom/Frustum.h"
+#include "compgeom/SeparatingAxes.h" // FramePlacement
+#include "sg/cRenderTargetTexture.h" // cIRenderTargetTexture
 #include "sg/cRenderableNodeImpl.h"
 
 #include <cstddef>
@@ -36,23 +38,47 @@ struct cViewerTargetSize {
 };
 static_assert(sizeof(cViewerTargetSize) == 12, "cViewerTargetSize size");
 
-// The viewer a reference node draws for, as far as the cull walk reads it (names ours, tentative): the object that draws
-// a node (+0: its slot 27 draws `node` with a plane mask), the node being drawn (+0xc), the view frustum (+0x24), the
-// eye position (+0x104) and the frame the bounds are taken in (+0x110, a 0x34-byte transform).
+// The viewer a reference node draws for: the head of a display-list pass (sg/cDisplayList.h, Pass), as far as the
+// viewer, light and shape nodes read it, with their names: the object that draws a node (+0, the pass's display list:
+// its slot 27 adds `node` with a plane mask), the node being drawn (+0xc), the view frustum (+0x24), its rectangle on
+// the target (+0x84, fractions, y down) and depth range (+0x94), the view frame (+0xdc: its offset is the eye), the frame
+// the bounds are taken in (+0x110, a 0x34-byte transform) and the projection (+0x144; the recursive viewer's cull reads
+// these last and the rectangle and depth range). The members between are the pass's.
 struct cViewerView {
-    void *mDrawer; // +0
-    uint8_t mPad4[0xc - 4];
-    const void *mNode; // +0xc
-    uint8_t mPad10[0x24 - 0x10];
+    void *mDrawer;          // +0x00
+    uint32_t mPassFrame;    // +0x04 the display list's frame and time
+    float mPassTime;        // +0x08
+    const void *mNode;      // +0x0c
+    uint32_t mRenderType;   // +0x10
+    uint32_t mLayerState[2]; // +0x14
+    uint8_t mLayerTagMatch; // +0x1c
+    cIGZUnknown *mVisibilityFilter; // +0x20 the viewer's slot 122 (the pass's mTextureMode, an older name)
     nGZCompGeom::Frustum mFrustum; // +0x24
-    uint8_t mPad84[0x104 - 0x84];
-    float mEye[3];       // +0x104
-    cTransform34 mFrame; // +0x110
+    float mRect[4];       // +0x84: min x, min y, max x, max y
+    float mDepthRange[2]; // +0x94
+    cIGZUnknown *mColorSurface;  // +0x9c
+    cIGZUnknown *mDepthSurface;  // +0xa0
+    uint32_t mTextureCount;      // +0xa4
+    cIGZUnknown *mTextures[4];   // +0xa8
+    cIGZUnknown *mTextureDepthSurface;  // +0xb8
+    cIGZUnknown *mHandleTexture; // +0xbc
+    uint32_t mWidth;             // +0xc0
+    uint32_t mHeight;            // +0xc4
+    float mScale;                // +0xc8
+    int32_t mPixelRect[4];       // +0xcc
+    nGZCompGeom::FramePlacement mView; // +0xdc (its offset, +0x104, the eye)
+    cTransform34 mFrame;   // +0x110
+    float mProjection[16]; // +0x144
 };
 static_assert(offsetof(cViewerView, mNode) == 0xc, "cViewerView layout");
+static_assert(offsetof(cViewerView, mVisibilityFilter) == 0x20, "cViewerView layout");
 static_assert(offsetof(cViewerView, mFrustum) == 0x24, "cViewerView layout");
-static_assert(offsetof(cViewerView, mEye) == 0x104, "cViewerView layout");
+static_assert(offsetof(cViewerView, mColorSurface) == 0x9c, "cViewerView layout");
+static_assert(offsetof(cViewerView, mView) == 0xdc, "cViewerView layout");
+static_assert(offsetof(cViewerView, mView.mOffset) == 0x104, "cViewerView layout");
 static_assert(offsetof(cViewerView, mFrame) == 0x110, "cViewerView layout");
+static_assert(offsetof(cViewerView, mRect) == 0x84 && offsetof(cViewerView, mDepthRange) == 0x94, "cViewerView layout");
+static_assert(offsetof(cViewerView, mProjection) == 0x144, "cViewerView layout");
 
 class cViewerRefNodeBaseImpl : public cRenderableNodeImpl {
 public:
@@ -76,8 +102,8 @@ public:
 
     // 0xae0ce0 / 0xae0d00 / 0xae0d20 / 0xae0d40 (cIBoundedNode slots 70 / 73 / 74 / 75 of the held bound node; false
     // without one) and 0xae0d60 / 0xae0db0 (slots 72 / 71: the held node's box, else the bounded node's own).
-    bool BoundSlot70();
-    bool BoundSlot73(uint32_t a, uint32_t b);
+    bool IsEverywhere();
+    bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame);
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear);
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear);
     cBoundBox *GetBoundBox(cBoundBox *out, cICompositionTreeNode *node);
@@ -88,42 +114,44 @@ public:
     void SetBound(cIBoundedNode *outer, cIBoundedNode *bound);
     void SetBoundAndPlane(cIBoundedNode *outer, cIBoundedNode *bound, const float *plane, uint32_t flags);
 
-    // 0xae0e00: with the mode 0 (a texture-manager texture) the texture's slot 7 is called and answers; otherwise the
-    // mode is returned unchanged (non-zero).
-    uint32_t CallTextureSlot7();
+    // 0xae0e00: how many targets the view renders into: with the mode 0 (a texture-manager texture) the texture's
+    // GetDeviceTextureCount (cITexture slot 7); otherwise the mode (non-zero).
+    uint32_t GetTextureCount();
     // 0xae1320: the mode is 1 and no texture is held (the device's targets are the view's).
     bool IsDeviceViewMode();
 
     // 0xae1470: the colour and depth surfaces (counted, assigned when they differ).
     void SetSurfaces(cIGZUnknown *color, cIGZUnknown *depth);
-    void SetRefA8(cIGZUnknown *ref); // 0xae14d0
-    void SetRefA4(cIGZUnknown *ref); // 0xae1510
-    // 0xae1550: mode 1, the scale, the first texture and the +0x94 reference assigned, the other three textures and
+    void SetStrategyState(cIGZUnknown *ref); // 0xae14d0
+    void SetRenderStrategy(cIGZUnknown *ref); // 0xae1510
+    // 0xae1550: mode 1, the scale, the first texture and the texture depth surface assigned, the other three textures and
     // the manager handle released.
-    void SetExplicit(cIGZUnknown *texture, cIGZUnknown *ref94, float scale);
+    void SetExplicit(cIGZUnknown *texture, cIGZUnknown *textureDepth, float scale);
     // 0xae1600: mode `count`, the scale, the first `count` textures assigned from the array (not clamped to 4: as
-    // the original), the +0x94 reference, the rest released and the handle released.
-    void SetTextures(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *ref94, float scale);
+    // the original), the texture depth surface, the rest released and the handle released.
+    void SetTextures(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *textureDepth, float scale);
     // 0xae16e0: a texture-manager texture by id (the handle counted into +0x98); an invalid one falls back to
     // SetExplicit(0, 0, 1.0), a valid one gives mode 0 and drops the four textures.
     void SetTexture(uint32_t id);
-    // 0xae17a0: a null name = SetExplicit(0, 0, 1.0); otherwise the texture of the name (through the manager's slot 20
-    // when `group` is non-zero, else by name: 0xae8280) then SetTexture of its id.
-    void SetTextureByName(const char *name, uint32_t group);
+    // 0xae17a0: a null name = SetExplicit(0, 0, 1.0); otherwise the texture of the name (`texture` added to the manager
+    // under the name with flags 5 when given (cITextureManager::Add), else looked up by name: 0xae8280), then SetTexture
+    // of its id.
+    void SetTextureByName(const char *name, cIGZUnknown *texture);
 
-    // 0xae1340: the texture object the manager's handle (+0x98) names, queried for iid 0xb96cc22 and tested through its
-    // slot 6 (null when the handle is invalid, the query fails or the test does). Not counted for the caller.
-    cIGZUnknown *GetHandleTexture();
-    // 0xae1000: {1, 1, 1.0} unless a texture answers: the held texture's slots 20 / 21 and the scale (mode 1 with a
-    // held texture, or mode >= 2), else (mode 1, none held) the device's render-target size (0x18aea0), else (mode 0)
-    // the handle texture's slot 17(0) slots 20 / 21 and its slot 16 (a float). Returns `out`.
+    // 0xae1340: the render target texture the manager's handle (+0x98) names (its object queried for
+    // cIRenderTargetTexture), when it is created (null when the handle is invalid, the query fails or the texture is not
+    // created). Not counted for the caller.
+    cIRenderTargetTexture *GetHandleTexture();
+    // 0xae1000: {1, 1, 1.0} unless a target answers: the held surface's width / height and the scale (mode 1 with a held
+    // surface, or mode >= 2), else (mode 1, none held) the device's render-target size (0x18aea0), else (mode 0) the
+    // handle texture's target surface 0's width / height and its aspect. Returns `out`.
     cViewerTargetSize *GetTargetSize(cViewerTargetSize *out);
-    // 0xae10f0: mode 1 with no held texture: the device's depth surface when it is ready (else null); mode 0: slot 18 of
-    // the texture the handle object's query answers, when that object's own slot 6 passes (0xae1340 tests the answer's);
-    // otherwise +0x94.
-    cIGZUnknown *GetTextureRef94();
-    // 0xae1200: the same for texture `index`: the device's colour surface 0 when ready, slot 17(index) of the handle
-    // texture, or the held texture `index` (not range-checked).
+    // 0xae10f0: mode 1 with no held surface: the device's depth surface when it is ready (else null); mode 0: the depth
+    // surface of the render target the handle object's query answers, when that object is created (0xae1340 tests the
+    // answer instead); otherwise +0x94.
+    cIGZUnknown *GetTextureDepthSurface();
+    // 0xae1200: the same for target `index`: the device's colour surface 0 when ready, the handle texture's target
+    // surface `index`, or the held surface `index` (not range-checked).
     cIGZUnknown *GetTextureN(int32_t index);
 
     // 0xae09e0 (ret 0xc): the node `outer` drawn for `view` with the plane mask `mask`: nothing for the view's own node;
@@ -134,7 +162,7 @@ public:
     // 0xae0c20 (ret 0x14): the composition node's handling first; a removal of the held bound clears +0xac; the held
     // bound as `sender` then forwards its flags 0xd (NodeBoundFlagChanged) and 0xb (SetBoundFlag) as events 0xa884a15 /
     // 0xcc6c9992 announce.
-    void OnEvent(cIBoundedNode *outer, uint32_t type, uint32_t arg1, void *data, uint32_t sender);
+    void OnEvent(cIBoundedNode *outer, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *sender);
 
     // 0xae0e20 (Read: the renderable part, then the texture name (version >= 2), the bound with its plane (3), the
     // words and floats (4)), 0xae1ad0 (Write), 0xae19e0 (IsKindOf), 0xae1a00 (GetTypeInfo "cViewerRefNodeBase", 5).
@@ -149,30 +177,31 @@ public:
     void CloneInto(cICompositionTreeNode *source, cICompositionTreeNode *clone, cViewerRefNodeBaseImpl *cloneImpl,
                    uint32_t mode, cINodeCloneContext *context);
 
-    cIGZUnknown *mRef70;        // +0x70
+    cIGZUnknown *mVisibilityFilter; // +0x70 (counted; slots 103 / 122)
     cIGZUnknown *mEvent74;      // +0x74 (the director framework's answer to slot 3(0xbcf4e33, 1))
-    uint32_t mWord78;           // +0x78 (-1)
+    uint32_t mLastFrame;        // +0x78: the display list frame last drawn (-1: none; drawn once a frame)
     uint32_t mMode;             // +0x7c (1)
     float mScale;               // +0x80 (1.0)
-    cIGZUnknown *mTextures[4];  // +0x84: the held textures (the first is the one a mode 1 view draws into)
-    cIGZUnknown *mRef94;        // +0x94
+    cIGZUnknown *mTextures[4];  // +0x84: the held target surfaces (cISurface; the first is the one a mode 1 view draws into)
+    cIGZUnknown *mTextureDepthSurface;        // +0x94
     uint32_t mTextureHandle;    // +0x98: a texture-manager handle (-1: none)
     cIGZUnknown *mColorSurface; // +0x9c
     cIGZUnknown *mDepthSurface; // +0xa0
-    cIGZUnknown *mRefA4;        // +0xa4
-    cIGZUnknown *mRefA8;        // +0xa8
+    cIGZUnknown *mRenderStrategy;        // +0xa4
+    cIGZUnknown *mStrategyState;        // +0xa8
     cIBoundedNode *mBound;      // +0xac: the held bound node (weak)
     float mPlane[4];            // +0xb0
     uint32_t mPlaneFlags;            // +0xc0
-    uint32_t mWordC4;           // +0xc4 (persisted)
+    uint32_t mRenderType;       // +0xc4 (persisted; slots 114 / 115)
     uint8_t mLayerTagMatch;     // +0xc8 (persisted; 2): how a pass matches node tags to ours (Pass::Shows)
-    uint32_t mWordCC;           // +0xcc (persisted; 3)
-    float mVec[4];              // +0xd0 (persisted; the constructor copies the game's global at 0x10f8d1c)
-    float mScaleE0;             // +0xe0 (persisted; 1.0)
-    uint32_t mWordE4;           // +0xe4 (persisted)
+    // +0xcc..+0xe8: how the view's target is cleared (cViewerClearInfo: slots 91 / 92).
+    uint32_t mClearFlags;       // +0xcc (persisted; 3: colour, depth and stencil)
+    float mClearColor[4];       // +0xd0 (persisted; the constructor copies the game's global at 0x10f8d1c)
+    float mClearDepth;          // +0xe0 (persisted; 1.0)
+    uint32_t mClearStencil;     // +0xe4 (persisted)
 };
 static_assert(sizeof(cViewerRefNodeBaseImpl) == 0xe8, "cViewerRefNodeBaseImpl size");
 static_assert(offsetof(cViewerRefNodeBaseImpl, mBound) == 0xac, "cViewerRefNodeBaseImpl layout");
-static_assert(offsetof(cViewerRefNodeBaseImpl, mVec) == 0xd0, "cViewerRefNodeBaseImpl layout");
+static_assert(offsetof(cViewerRefNodeBaseImpl, mClearColor) == 0xd0, "cViewerRefNodeBaseImpl layout");
 
 } // namespace nGZSceneGraph

@@ -69,7 +69,7 @@ DIFF_TEST(PixelFormatReport_Reference, 0x15fc70)
 
     // The id list of the exercise is the manager's: every id resolves to a format in the original, in
     // table order, and none to the unknown format.
-    std::vector<cPixelFormat *> table = pftest::OriginalTable(ctx);
+    std::vector<cIPixelFormat *> table = pftest::OriginalTable(ctx);
     for (int i = 0; i < pfreport::kIdCount; ++i) {
         ++ctx.cases;
         uint32_t id;
@@ -82,7 +82,7 @@ DIFF_TEST(PixelFormatReport_Reference, 0x15fc70)
     std::memset(orig, 0, cPixelFormatsManagerDX::kSize);
     ctx.Original<void *(__thiscall *)(void *)>(0x15d4b0)(orig);
     std::string original = pfreport::BuildReport(orig);
-    reinterpret_cast<cPixelFormatsManagerDX *>(orig)->Destruct();
+    pftest::DestroyManagerAt(orig);
     ::operator delete(orig);
 
     // Ours, in this process, over our own formats and vtables.
@@ -91,16 +91,17 @@ DIFF_TEST(PixelFormatReport_Reference, 0x15fc70)
         StoreScope scope(&StandaloneStore);
         uint8_t *mine = static_cast<uint8_t *>(::operator new(cPixelFormatsManagerDX::kSize));
         std::memset(mine, 0, cPixelFormatsManagerDX::kSize);
-        reinterpret_cast<cPixelFormatsManagerDX *>(mine)->Construct();
+        pftest::ConstructManagerAt(mine);
         oursText = pfreport::BuildReport(mine);
-        reinterpret_cast<cPixelFormatsManagerDX *>(mine)->Destruct();
+        pftest::DestroyManagerAt(mine);
         ::operator delete(mine);
     }
     ++ctx.cases;
     if (original != oursText) ctx.Fail("the exercise differs between the original's objects and ours: %s", FirstDifference(original, oursText).c_str());
 
-    // The committed reference is the original's text.
-    std::filesystem::path fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "pixelformat_report.txt";
+    // The committed reference is the original's text. TS2_TESTS_DIR: this checkout's tests/ folder (CMakeLists.txt), since
+    // __FILE__ is relative where the compile cache trims paths.
+    std::filesystem::path fixture = std::filesystem::path(TS2_TESTS_DIR) / "fixtures" / "pixelformat_report.txt";
     const char *update = std::getenv("TS2_UPDATE_FIXTURES");
     if (update && update[0] == '1') {
         std::filesystem::create_directories(fixture.parent_path());

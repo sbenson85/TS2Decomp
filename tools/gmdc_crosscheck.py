@@ -1,6 +1,6 @@
 """Checks every GMDC the hooked game decoded (TS2HOST_GMDC=1 host log) against the standalone decoder.
 
-Milestone N-f (docs/subsystems/scenegraph.md, "Milestone N", N-f). For each (instance, group, resource) in the host log's
+Milestone N-f (docs/subsystems/scenegraph/milestones-n-o.md, "Milestone N", N-f). For each (instance, group, resource) in the host log's
 `gmdc-expected - ...` lines, finds the packages that hold that GMDC by reading their DBPF indexes (local/game, without
 UserData and NeighborhoodTemplate, plus the save folder), runs build/Release/gmdc_decode.exe on the key in each, and counts
 the key as matching when the game's summary equals the standalone decoder's for at least one of them (an expansion

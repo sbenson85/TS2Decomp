@@ -3,53 +3,45 @@
 #include "game/import_slots.h"
 
 #include <new>
+#define NOMINMAX
 #include <windows.h>
 
+// Our vtable under a C name (cRZThreadSignal::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZThreadSignal_vftable=??_7cRZThreadSignal@@6B@")
+// The constructors and destructors under C names, for their hook rows (the header).
+#pragma comment(linker, "/alternatename:_cRZThreadSignalState_Constructor=??0cRZThreadSignalState@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZThreadSignalState_Destructor=??1cRZThreadSignalState@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZThreadSignal_Constructor=??0cRZThreadSignal@@QAE@I@Z")
+#pragma comment(linker, "/alternatename:_cRZThreadSignal_Destructor=??1cRZThreadSignal@@UAE@XZ")
+
 namespace {
-using CreateEventFn = HANDLE(WINAPI *)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR);
-using CloseHandleFn = BOOL(WINAPI *)(HANDLE);
-}
+// The game's own import slots, so a harness that fakes imports sees the same call on both sides.
+constexpr IatSlot kCreateEventSlot = &ts2_rva_d9a244, kCloseHandleSlot = &ts2_rva_d9a17c;
+} // namespace
 
-cRZThreadSignalState *cRZThreadSignalState::Construct()
+cRZThreadSignalState::cRZThreadSignalState() : mManualReset(0)
 {
-    mManualReset = 0;
-    mName.Construct();
-    mLock.Construct();
     mEvent = nullptr;
-    return this;
 }
 
-void cRZThreadSignalState::Destruct()
+cRZThreadSignalState::~cRZThreadSignalState() = default;
+
+cRZThreadSignal::cRZThreadSignal(uint32_t manualReset) : mState(nullptr)
 {
-    mLock.Destruct();
-    mName.Destruct();
+    mState = new cRZThreadSignalState;
+    mState->mManualReset = manualReset;
+    mState->mEvent = ImportSlot<decltype(&::CreateEventA), kCreateEventSlot>()(nullptr, manualReset != 0, FALSE, nullptr);
 }
 
-void cRZThreadSignal::Destruct()
+cRZThreadSignal::~cRZThreadSignal()
 {
-    cRZThreadSignalState *state = mState;
-    mVTable = &ts2_rva_e61b7c;
-    reinterpret_cast<CloseHandleFn>(ts2_rva_d9a17c)(state->mEvent);
-    state->Destruct();
-    ::operator delete(state, sizeof(cRZThreadSignalState));
+    ImportSlot<decltype(&::CloseHandle), kCloseHandleSlot>()(mState->mEvent);
+    delete mState;
 }
 
-cRZThreadSignal *cRZThreadSignal::DeletingDestructor(uint32_t flags)
+cRZThreadSignal *__fastcall cRZThreadSignalAdapters::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZThreadSignal));
-    return this;
-}
-
-cRZThreadSignal *cRZThreadSignal::Construct(uint32_t manualReset)
-{
-    mVTable = &ts2_rva_e61b7c;
-    mState = nullptr;
-    auto *state = static_cast<cRZThreadSignalState *>(::operator new(sizeof(cRZThreadSignalState)));
-    state->Construct();
-    mState = state;
-    state->mManualReset = manualReset;
-    // The game's own import slot, so a harness that fakes imports sees the same call on both sides.
-    state->mEvent = reinterpret_cast<CreateEventFn>(ts2_rva_d9a244)(nullptr, manualReset != 0, FALSE, nullptr);
-    return this;
+    self->cRZThreadSignal::~cRZThreadSignal();
+    if (flags & 1) ::operator delete(self, sizeof(cRZThreadSignal));
+    return self;
 }

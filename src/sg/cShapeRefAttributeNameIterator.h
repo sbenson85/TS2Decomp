@@ -25,7 +25,7 @@
 namespace nGZSceneGraph {
 
 // The counted name list. Not reached by game code: only our builder and iterators hold one.
-class cShapeRefAttributeNameList final : public cIGZUnknown {
+class cShapeRefAttributeNameList : public cIGZUnknown {
 public:
     cShapeRefAttributeNameList() = default;
     cShapeRefAttributeNameList(const cShapeRefAttributeNameList &) = delete;
@@ -41,7 +41,7 @@ public:
 };
 
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x10>, 10f625c); // cShapeRefAttributeNameIterator's pool (operator new / delete)
-class cShapeRefAttributeNameIterator final : public cIArrayAttributeEntryIterator {
+class cShapeRefAttributeNameIterator : public cIArrayAttributeEntryIterator {
 public:
     static constexpr uint32_t kPool = 0x10f625c; // cRZFastFixedAllocator2<0x10> (0xa545e0 / 0xa54610)
 

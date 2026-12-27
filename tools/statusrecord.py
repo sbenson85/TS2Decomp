@@ -42,25 +42,42 @@ import tsdb  # noqa: E402
 FIELDS = ("rva", "name", "status", "src", "test", "notes", "original_calls", "in_effect", "callers_check", "trap")
 REFRESH = ("in_effect", "trap")  # existing values the merge replaces (callers_check follows them)
 REPLACEMENT = re.compile(r"&\s*([A-Za-z_][\w:]*)\s*\)")
-MUTANT_LINE = re.compile(r"^\s*(\d+)\. (?:\[json \d+\] )?(killed|SURVIVED|INVALID)\s+\(([^,]*), \d+s\) (.*?)(?: <- (.*))?$")
+# A mutant's line in a tools/mutate.py log: `N. [json i] killed   (failed, 6s: build 3s, test 3s, schemata, 5 of 147 tests)
+# label <- Test_A`. With several json files `[<file name> i]`; before the time split the outcome was `(failed, 3s)`, and
+# before the index `[json i]` was missing.
+MUTANT_LINE = re.compile(r"^\s*(\d+)\. (?:\[(.+?) (\d+)\] )?(killed|SURVIVED|INVALID|INFRA|NO TEST)\s+\(([^,]*), \d+s(?:: [^)]*)?\) (.*)$")
+CLEAN_RUN = re.compile(r"^(?:\[.*\] )?clean run passed")  # `[<filter>] ` first when the run has several filters
 
 
 def _rel(p):
     return str(p).replace("\\", "/")
 
 
-def split_name(name):
-    """(class, method) of a function name: templates, parenthesised notes and ` / ` alternatives dropped."""
+def name_parts(name):
+    """The `::` parts of a function name: templates, parenthesised notes and ` / ` alternatives dropped."""
     n = re.split(r"\s+/\s+|\s+\(", name or "", maxsplit=1)[0].strip()
     while True:
         m = re.sub(r"<[^<>]*>", "", n)
         if m == n:
             break
         n = m
-    parts = [p for p in n.split("::") if p]
+    return [p for p in n.split("::") if p]
+
+
+def split_name(name):
+    """(class, method) of a function name: templates, parenthesised notes and ` / ` alternatives dropped."""
+    parts = name_parts(name)
     if not parts:
         return "", ""
     return (parts[-2] if len(parts) > 1 else ""), parts[-1]
+
+
+def same_scopes(a, b):
+    """Whether two names' enclosing scopes agree as far as both spell them (one chain ends the other: a definition
+    inside a namespace block omits the namespace): cAABBTreeBuilder::Node is not cIntervalTree::Node."""
+    sa, sb = name_parts(a)[:-1], name_parts(b)[:-1]
+    n = min(len(sa), len(sb))
+    return sa[len(sa) - n:] == sb[len(sb) - n:]
 
 
 def hook_rows(group, root=None):
@@ -79,25 +96,34 @@ def hook_rows(group, root=None):
 
 
 def parse_mutate_log(text):
-    """The last run's mutant lines of a tools/mutate.py log: [{index (0-based), verdict, outcome, label, by}]."""
-    lines = text.splitlines()
-    start = max((i for i, l in enumerate(lines) if l.startswith("clean run passed")), default=-1) + 1
+    """The last run's mutant lines of a tools/mutate.py log: [{index (0-based, in its json file), json (that file's name;
+    None when the run had one), verdict, outcome, label, by}]."""
     out = []
-    for l in lines[start:]:
+    for l in text.splitlines():
+        if CLEAN_RUN.match(l):  # a new run (all its clean runs come before its first mutant)
+            out = []
         m = MUTANT_LINE.match(l)
-        if m:
-            out.append({"index": int(m.group(1)) - 1, "verdict": m.group(2), "outcome": m.group(3),
-                        "label": m.group(4), "by": m.group(5)})
+        if not m:
+            continue
+        number, source, index, verdict, outcome, rest = m.groups()
+        # The json's own index: mutate.py numbers the mutants it runs, which leaves out repeats.
+        label, _, by = rest.partition(" <- " if verdict in ("killed", "SURVIVED") else " :: ")
+        out.append({"index": int(number) - 1 if index is None else int(index),
+                    "json": None if source in (None, "json") else source, "verdict": verdict, "outcome": outcome,
+                    "label": label, "by": by if by and verdict == "killed" else None})
     return out
 
 
 def mutant_summary(results):
-    """`Mutants: 4 killed, 1 survived (label)` for a list of parsed log lines."""
+    """`Mutants: 4 killed (1 timed out), 1 survived (label)` for a list of parsed log lines. A run that failed without
+    naming a test is no kill (mutate.py)."""
     if not results:
         return ""
     killed = sum(r["verdict"] == "killed" for r in results)
-    parts = [f"{killed} killed"] if killed else []
-    for verdict, word in (("SURVIVED", "survived"), ("INVALID", "invalid")):
+    hung = sum(r["verdict"] == "killed" and r["outcome"] == "timeout" for r in results)
+    parts = [f"{killed} killed" + (f" ({hung} timed out)" if hung else "")] if killed else []
+    for verdict, word in (("SURVIVED", "survived"), ("INVALID", "invalid"), ("NO TEST", "failed without naming a test"),
+                          ("INFRA", "not run for a runner error")):
         rs = [r for r in results if r["verdict"] == verdict]
         if rs:
             parts.append(f"{len(rs)} {word} ({'; '.join(r['label'] for r in rs)})")
@@ -238,7 +264,8 @@ class Recorder:
         same, any_ = [], []
         for f in files:
             text = self.sources.get(f, "")
-            if not f.endswith(".cpp") or (exact and cls not in text) or not pat.search(text):
+            if (not f.endswith(".cpp") or method not in text or (exact and cls not in text)
+                    or not pat.search(text)):
                 continue
             for b in self.blocks_of(f):
                 if b.kind == "test":
@@ -246,7 +273,7 @@ class Recorder:
                 bc, bm = split_name(b.qual)
                 if bm == method:
                     any_.append((f, b))
-                    if bc == cls:
+                    if bc == cls and same_scopes(b.qual, qual):
                         same.append((f, b))
         if len(same) == 1:
             return same[0]
@@ -375,7 +402,10 @@ class Recorder:
                 cur = queue.pop(0)
                 for line, rva in self.sites[f]:
                     at = _offset(text, line)
-                    if rva and cur.open <= at <= cur.close and rva not in calls:
+                    line_end = text.find("\n", at)
+                    if line_end == -1:
+                        line_end = len(text)
+                    if rva and cur.open < line_end and at <= cur.close and rva not in calls:
                         calls.append(rva)
                         used.add((f, line))
                 body = blank[cur.open:cur.close]
@@ -433,7 +463,7 @@ class Recorder:
                 continue
             ms = json.loads(Path(self.mutants[i]).read_text(encoding="utf-8"))
             for res in results:
-                if res["index"] >= len(ms):
+                if res["index"] >= len(ms) or res["json"] not in (None, Path(self.mutants[i]).name):
                     continue
                 for f, qual in testselect.targets_of([ms[res["index"]]], self.root):
                     for r, (bf, b) in where.items():

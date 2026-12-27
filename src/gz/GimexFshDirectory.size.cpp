@@ -3,7 +3,6 @@
 // reader that finds the entries in the stream. Size-built in the original.
 #include "gz/GimexFshDecode.h"
 
-#include "game/game.h"
 #include "gz/GimexFshBlocks.h"
 #include "gz/GimexFshLeaves.h"
 
@@ -21,6 +20,8 @@ constexpr uint32_t kFlagNoPalette = 1;       // the entry's flags: no palette ca
 constexpr uint32_t kFlagFilledShape = 2;     // ... the shape was made up (a palette-only entry)
 constexpr uint32_t kFlagPaletteBlocks = 0x100000;
 constexpr uint32_t kEntryDwords = 0x13;
+constexpr int32_t kShapeHeaderBytes = 0x10; // a made-up shape: the header, then one index byte per colour
+constexpr const char kMipLevelName[] = "%s_mm%02d"; // a mip level's name: the image's, then the level
 
 inline size_t Length(const char *text) { return std::strlen(text); }
 
@@ -167,7 +168,7 @@ int32_t __cdecl ParseEntry(const uint8_t *start, const uint8_t *base, const uint
         int32_t unused;
         if (palette != nullptr) entries = PaletteEntries(palette, &unused, 8, platform);
         entry->flags |= kFlagFilledShape;
-        shape = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(entries + 0x10)));
+        shape = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(entries + kShapeHeaderBytes)));
         int32_t type = -1;
         switch (platform) {
         case 1: type = 0x41; break;
@@ -190,7 +191,7 @@ int32_t __cdecl ParseEntry(const uint8_t *start, const uint8_t *base, const uint
         PutWord(shape + 0x1c, 1, 4, platform);
         PutWord(shape + 0x10, 0, 4, platform);
         PutWord(shape + 0x14, 0, 4, platform);
-        for (int32_t i = 0; i < entries; ++i) shape[0x10 + i] = static_cast<uint8_t>(i);
+        for (int32_t i = 0; i < entries; ++i) shape[kShapeHeaderBytes + i] = static_cast<uint8_t>(i);
         entry->shape = shape;
     }
     const int8_t first = static_cast<int8_t>(*shape);
@@ -243,7 +244,7 @@ Directory *__cdecl BuildDirectory(Directory *directory, int32_t platform, uint32
                 std::memcpy(nameCopy, source.name, Length(source.name) + 1);
             } else {
                 out.name = static_cast<char *>(Allocate(static_cast<uint32_t>(Length(nameCopy) + 6)));
-                std::sprintf(out.name, GameAddress<char>(0xe4a6b8), nameCopy, level);
+                std::sprintf(out.name, kMipLevelName, nameCopy, level);
                 if (source.palette != nullptr && source.paletteBytes != 0) {
                     out.palette = static_cast<uint8_t *>(Allocate(source.paletteBytes));
                     std::memcpy(out.palette, source.palette, source.paletteBytes);

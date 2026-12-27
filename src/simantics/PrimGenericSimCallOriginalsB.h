@@ -17,11 +17,8 @@ const int32_t *FirstTileOfBox(int32_t *scratch, const float *box);
 const int32_t *SecondTileOfBox(int32_t *scratch, const float *box);
 // 0x7deff0 (__cdecl): the object standing on a tile (null when none).
 void *ObjectOnTile(const int32_t *tile, int32_t mode);
-// 0x7e7e00 (__cdecl, result in al): is the position (3 floats) blocked within the radius (flags a, b).
+// 0x7e7e00 (__cdecl, result in al; replaced by ObjectPlacement::PositionBlocked): is the position (3 floats) blocked within the radius (flags a, b).
 bool PositionBlocked(const float *position, float radius, int32_t flagA, int32_t flagB);
-// 0x7e8c60 with a mode word (the placement worker; PlaceObject in PrimGenericSimCallOriginals.h passes 0). Case 43 passes the
-// object's reported position as `second` and the address of its direction handle as `third` (that order matters).
-bool PlaceObjectMode(void *object, void *second, void *third, int32_t mode);
 // 0x5a9de0 / 0x5a9a90 (__cdecl, st0 result): sine and cosine of an angle (the game's wrappers of the CRT's).
 float SineOf(float angle);
 float CosineOf(float angle);

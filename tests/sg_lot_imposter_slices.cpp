@@ -15,6 +15,7 @@
 // the tile size +0x14c and the border +0x150 varied; the record's row count comes from a stand-in for 0x3f6a30, which
 // logs the record's texture word when called. Compared: the log, the record's 20 words, the whole atlas vector (every
 // node and free list) and each side's heap blocks.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
@@ -248,7 +249,7 @@ DIFF_TEST(ImposterSlices_Scale, 0x36c690)
     gSourceVT[23] = reinterpret_cast<void *>(&SourceValue);
     gSystem.vt = gSystemVT;
     gSource.vt = gSourceVT;
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
     static const int32_t kWhich[] = {0, 1, 2, -1, 0x7fffffff, int32_t(0x80000000), 0x101};
     int painted = 0, empty = 0;
     for (uint32_t seed = 0; seed < 1500; ++seed) {
@@ -334,7 +335,7 @@ DIFF_TEST(ImposterSlices_Borders, 0x366fe0)
     gLog.reserve(1u << 22);
     SetupImages();
     const auto bordersO = ctx.Original<BordersFn>(0x366fe0);
-    const auto bordersU = reinterpret_cast<BordersFn>(MemberAddress(&Mgr::CopySliceBorders));
+    const auto bordersU = reinterpret_cast<BordersFn>(MemberAddress<&Mgr::CopySliceBorders>());
     static const int32_t kRings[] = {0, 1, 2, 3, 1, 2, -1, int32_t(0x80000000)};
     int drawn = 0, skipped = 0, clipped = 0;
     for (uint32_t seed = 0; seed < 2500; ++seed) {
@@ -437,7 +438,7 @@ DIFF_TEST(ImposterSlices_Place, 0x3632b0)
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::StandIn rows{0x3f6a30u, &nTSSG::cImposterSliceRecord::RowCount, &StandRows};
     const auto placeO = ctx.Original<PlaceFn>(0x3632b0);
-    const auto placeU = reinterpret_cast<PlaceFn>(MemberAddress(&Mgr::PlaceSlice));
+    const auto placeU = reinterpret_cast<PlaceFn>(MemberAddress<&Mgr::PlaceSlice>());
     static const int32_t kSizes[] = {0x80, 0x40, 0x100, 16, 32, 0x80, 0, 24};
     static const int32_t kTiles[] = {8, 4, 1, 0, 16, 8, 3};
     static const int32_t kBorders[] = {1, 0, 2, 3, 1};

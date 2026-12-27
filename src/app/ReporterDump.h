@@ -1,6 +1,7 @@
 #pragma once
 // The exception reporter's crash-dump path: the DbgHelp loader and its table, the DLL version query
 // the loader uses, and the minidump writer. The reporter object itself is in app/ExceptionReporter.h.
+#include "game/owned.h"
 #include "app/ExceptionReporter.h"
 
 #include <cstddef>
@@ -64,6 +65,10 @@ struct DbgHelpTable {
     void *getModuleBaseNameA; // 0x6c
     void *getModuleInformation; // 0x70
 };
+TS2_OWNED_STATIC(DbgHelpTable, 10cb000); // the global table
+TS2_OWNED_STATIC(uint8_t, 10caffc);      // DbgHelpTable::kDoneFlag
+inline DbgHelpTable &GlobalDbgHelpTable() { return ts2_rva_10cb000; }
+inline uint8_t &DbgHelpDoneFlag() { return ts2_rva_10caffc; }
 
 static_assert(sizeof(DbgHelpTable) == 0x74, "DbgHelp table size");
 static_assert(offsetof(DbgHelpTable, dbghelp) == 0x0c, "DbgHelp table layout");
@@ -72,16 +77,12 @@ static_assert(offsetof(DbgHelpTable, miniDumpWriteDump) == 0x48, "DbgHelp table 
 static_assert(offsetof(DbgHelpTable, createToolhelp32Snapshot) == 0x50, "DbgHelp table layout");
 static_assert(offsetof(DbgHelpTable, getModuleInformation) == 0x70, "DbgHelp table layout");
 
-// 0x1bc8a7 as a hook target.
-uint8_t __fastcall LoadDbgHelp(DbgHelpTable *table, void *edx);
-
-// 0x1bd87a (__thiscall on the reporter, ret 4): loads the DbgHelp table; if it is ready and has
-// MiniDumpWriteDump, writes a minidump to the reporter's dump file (+0x80, converted to the system
-// code page): CreateFileA (write, always open), SetFilePointer to the end, MiniDumpWriteDump with
-// this process and thread and the exception pointers (client pointers), CloseHandle. Does nothing
-// otherwise. No return value.
-// ORIGINAL-BUG: only a null handle is treated as a failed CreateFileA; INVALID_HANDLE_VALUE goes on
-// to SetFilePointer, MiniDumpWriteDump and CloseHandle.
-void __fastcall WriteMiniDump(ExceptionReporterObject *self, void *edx, _EXCEPTION_POINTERS *info);
+// 0x1bc8a7 / 0x1bd87a as hook targets.
+struct ReporterDumpAdapters {
+    static uint8_t __fastcall LoadDbgHelp(DbgHelpTable *table, void *edx);
+    static void __fastcall WriteMiniDump(ExceptionReporterObject *self, void *edx, _EXCEPTION_POINTERS *info);
+};
+inline constexpr auto LoadDbgHelp = &ReporterDumpAdapters::LoadDbgHelp;
+inline constexpr auto WriteMiniDump = &ReporterDumpAdapters::WriteMiniDump;
 
 } // namespace appbase

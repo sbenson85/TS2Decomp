@@ -32,6 +32,7 @@
 #include "misc/UtilitiesC.h"
 #include "rz/RZFixedAllocator.h"
 #include "sg/cLooseOctreePartitionNode.h"
+#include "word_ptr.h"
 
 #include <Windows.h>
 
@@ -146,8 +147,8 @@ template <uint32_t Rva, uint32_t Log2, uint32_t BlockBytes> struct Pool {
         drawfx::gLog.push_back(std::move(c));
     }
 };
-using CellPool = Pool<cLooseOctreePartitionNode::kCellPool, 12, 0x3c>;
-using ItemPool = Pool<cLooseOctreePartitionNode::kItemPool, 11, 0x10>;
+using CellPool = Pool<0x10f620c, 12, 0x3c>;
+using ItemPool = Pool<0x10f6218, 11, 0x10>;
 static_assert(CellPool::kBlocks == 68 && ItemPool::kBlocks == 127);
 
 struct Pools {
@@ -665,7 +666,7 @@ void Step(difftest::Context &ctx, int k, std::mt19937 &rng)
     case 6:
     case 7:
         drawfx::Note("query shape", o->QueryShape(reinterpret_cast<cIIntersectionQueryStrategy *>(&gw.strategy), shape,
-                                                  rng() % 4));
+                                                  AsPtr(rng() % 4)));
         break;
     case 8:
         drawfx::Note("query linear",
@@ -688,7 +689,7 @@ void Step(difftest::Context &ctx, int k, std::mt19937 &rng)
         sgtx::NoteFloats("box", o->GetBoundBox().mMin, 6);
         const cTransform34 frame = sgtx::RandomFrame(rng);
         sgtx::NoteFloats("box in", o->GetBoundBoxIn(&frame).mMin, 6);
-        drawfx::Note("73", uint8_t(o->IntersectsBound(P(shape), rng() % 4)));
+        drawfx::Note("73", uint8_t(o->IntersectsBound(AsPtr(shape), AsPtr(rng() % 4))));
         drawfx::Note("74", uint8_t(o->IntersectsLinear(linear)));
         float t = float(rng() % 64) / 4.0f;
         const bool hit = o->FirstHitLinear(&t, linear);
@@ -701,7 +702,7 @@ void Step(difftest::Context &ctx, int k, std::mt19937 &rng)
         o->SetTransform(&t);
         if (rng() % 2) {
             cRigidTransform u = PlacedRigid(rng, gw.size);
-            o->OnContentChanged(P(&u), rng(), rng());
+            o->OnContentChanged(&u, AsPtr(rng()), rng());
         }
         break;
     }
@@ -792,7 +793,7 @@ DIFF_TEST(SG_LooseOctree_EventRecord, Cfg::kFactory)
         drawfx::Note("event count", n->GetEventCount());
         for (int k = 0; k < 4; ++k) {
             const nGZEvent::cEventAttribute a = n->GetEventAttribute(rng() % 2 ? cGraphConnChanged::kEventId : 0x5678u);
-            drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+            drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         }
         PilotP::ReleaseAll();
     });

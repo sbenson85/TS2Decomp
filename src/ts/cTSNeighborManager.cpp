@@ -7,6 +7,7 @@
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
+#include "gz/PadSlots.h"
 #include "ifaces/GscObjectDefTable.h"
 #include "ifaces/NeighborhoodImportSource.h"
 #include "ifaces/GscObjectTable.h"
@@ -26,7 +27,7 @@
 #include "ifaces/cITSFamily.h"
 #include "ifaces/cITSFamilyManager.h"
 #include "ifaces/cITSGameStateController.h"
-#include "ifaces/cITSGlobals.h"
+#include "ts/cTSNeighborhood.h"
 #include "ifaces/cITSInventory.h"
 #include "ifaces/cITSInventoryToken.h"
 #include "ifaces/cITSNeighbor.h"
@@ -34,12 +35,13 @@
 #include "ifaces/cITSNeighborManager.h"
 #include "ifaces/cITSNeighborhood.h"
 #include "ifaces/cITSNeighborhoodInfo.h"
-#include "ifaces/cITSObjectFileRef.h"
+#include "ts/cTSObjectFileRef.h"
 #include "ifaces/cITSPersistSystem.h"
 #include "ifaces/cITSRelationshipTable.h"
 #include "ifaces/cITSSaveGameInfo.h"
 #include "ifaces/cTSObject.h"
 #include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "rz/MiscHelpersB.h"
 #include "rz/RZMemory.h"
 #include "rz/ServiceGetters.h"
@@ -49,8 +51,10 @@
 #include "rz/cRZString.h"
 #include "simantics/ServiceRefVector.h"
 
+#include <bit>
 #include <cstring>
 #include <new>
+#include "ifaces/cITSPersistDBSegment.h"
 
 namespace {
 // The objects the manager holds, seen through the interfaces whose facts name their slots.
@@ -59,37 +63,65 @@ ifaces::cITSRelationshipTable *TableOf(ifaces::cITSNeighbor *neighbor)
 {
     return As<ifaces::cITSRelationshipTable>(neighbor->GetRelationshipTable());
 }
-// The manager's own persist face as the persist system takes it.
-__forceinline ifaces::cIGZPersistResource *PersistFace(cTSNeighborManager *self)
-{
-    return As<ifaces::cIGZPersistResource>(static_cast<cIGZPersistResource *>(self));
-}
-// Slots of this that hand out neighbours (virtual calls, as the original makes them), typed for the callers.
-__forceinline ifaces::cITSNeighbor *NeighborAt(cTSNeighborManager *self, int32_t id, uint8_t includeAll)
-{
-    return As<ifaces::cITSNeighbor>(self->GetNeighbor(id, includeAll));
-}
-__forceinline ifaces::cITSNeighbor *NeighborByKey(cTSNeighborManager *self, uint32_t key)
-{
-    return As<ifaces::cITSNeighbor>(self->FindNeighborByKey(key));
-}
 __forceinline ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-__forceinline ifaces::cITSGlobals *Globals() { return As<ifaces::cITSGlobals>(GetCachedSingleton()); }
 
-// cTSObject::GetObjectId (slot 47). The fact says u16; the original hands its eax on as it is (to DeleteObject, or as
-// QueryNeighbor's answer), which a u16 return would narrow.
-__forceinline uint32_t ObjectIdOf(ifaces::cTSObject *object)
-{
-    return VirtualCall<uint32_t(__thiscall *)(void *), 47>(object);
-}
+// Faces for the calls whose full eax the original hands on, where the recorded facts give a narrower (or no) return type,
+// and for slots that have no name yet. Each method sits at the slot noted.
+struct ObjectIdFace : padslots::PadAfter<cIGZUnknown, 44> {
+    virtual uint32_t GetObjectIdWord() = 0; // slot 47: cTSObject::GetObjectId (fact: u16)
+};
+struct NeighborWordFace : padslots::PadAfter<cIGZUnknown, 13> {
+    virtual uint32_t GetAttributeWord(uint32_t attribute) = 0;              // slot 16: cITSNeighbor::GetAttribute
+    virtual void SetAttributeWord(uint32_t attribute, uint32_t value) = 0; // slot 17: SetAttribute, the value unmasked
+};
+struct FamilyChangedFace : padslots::PadAfter<cIGZUnknown, 20> {
+    virtual uint32_t SetFlag79Word(uint32_t value) = 0; // slot 23: cITSFamily::SetFlag79 (fact: void)
+};
+struct FamilyFlagFace : padslots::PadAfter<cIGZUnknown, 64> {
+    virtual uint32_t GetFlagBit0Word() = 0; // slot 67: cITSFamily::GetFlagBit0 (fact: u8)
+};
+struct FamilyFlagFace69 : padslots::PadAfter<FamilyFlagFace, 1> {
+    virtual uint32_t GetFlagBit1Word() = 0; // slot 69
+};
+struct FamilyFlagFace71 : padslots::PadAfter<FamilyFlagFace69, 1> {
+    virtual uint32_t GetFlagBit2Word() = 0; // slot 71
+};
+struct SelectorSaveFace : cIGZUnknown {
+    virtual uint32_t Save() = 0; // slot 3 // cITSObjectSelector::Save: the record's kind was changed
+};
+struct FamilyRelationshipsForgetFace : padslots::PadAfter<cIGZUnknown, 1> {
+    virtual uint32_t RemoveRelationship(uint32_t id) = 0; // slot 4 // cITSFamilyRelationshipArray::RemoveRelationship
+};
+struct GeneticsForgetFace : padslots::PadAfter<cIGZUnknown, 2> {
+    virtual uint32_t RemoveDNA(uint32_t id) = 0; // slot 5 // cITSGeneticsManager::RemoveDNA
+};
+
+// The person kind a retired neighbour is given.
+constexpr uint32_t kRetiredKind = 0x11;
 
 template <typename K> const K *KeyArg(const uint32_t *key) { return reinterpret_cast<const K *>(key); }
 } // namespace
 
 // ---- construction ----
+
+// The manager's own persist face as the persist system takes it.
+__forceinline ifaces::cIGZPersistResource *cTSNeighborManager::PersistFace()
+{
+    return As<ifaces::cIGZPersistResource>(static_cast<cIGZPersistResource *>(this));
+}
+
+__forceinline ifaces::cITSNeighbor *cTSNeighborManager::NeighborAt(int32_t id, uint8_t includeAll)
+{
+    return As<ifaces::cITSNeighbor>(GetNeighbor(id, includeAll));
+}
+
+__forceinline ifaces::cITSNeighbor *cTSNeighborManager::NeighborByKey(uint32_t key)
+{
+    return As<ifaces::cITSNeighbor>(FindNeighborByKey(key));
+}
 
 cTSNeighborManager *cTSNeighborManager::Create() { return new (std::nothrow) cTSNeighborManager; }
 
@@ -157,16 +189,14 @@ bool cTSNeighborManager::Read(ifaces::cIGZIStream *in)
 
 uint8_t cTSNeighborManager::RegisterMessages()
 {
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))),
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this),
                               nullptr);
     return 1;
 }
 
 uint8_t cTSNeighborManager::UnregisterMessages()
 {
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-        ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))),
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this),
                               nullptr);
     return 1;
 }
@@ -199,7 +229,7 @@ uint8_t cTSNeighborManager::Save(uint8_t all)
     const cGZPersistResourceKey ownKey = GetKey();
     uint8_t result = 0;
     if (persist->FindSegment(&ownKey, neighbor_ids::kSegmentIid, reinterpret_cast<void **>(&holder))) {
-        const uint8_t stored = persist->SaveResource(PersistFace(this), holder);
+        const uint8_t stored = persist->SaveResource(PersistFace(), holder);
         result = uint8_t(SaveNeighbors(all) & stored);
         holder->Flush();
         mDirty = 0;
@@ -320,13 +350,13 @@ uint32_t cTSNeighborManager::MarkFamilyChanged(void *neighborObject)
 {
     auto *neighbor = As<ifaces::cITSNeighbor>(neighborObject);
     neighbor->SetFlag20(1);
-    ifaces::cITSFamilyManager *families = Globals()->GetFamilyManager();
+    ifaces::cITSFamilyManager *families = TSGlobals()->GetFamilyManager();
     const int32_t familyId = int16_t(neighbor->GetAttribute(0x3d));
     ifaces::cITSFamily *family = families->GetFamily(familyId);
     if (!family) return 0;
     // cITSFamily::SetFlag79(1) (slot 23). The original tail-jumps to it and returns its eax, which the fact (void) does not
     // express, so this stays a slot call returning the register.
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 23>(family, uint32_t(1));
+    return As<FamilyChangedFace>(family)->SetFlag79Word(1);
 }
 
 void cTSNeighborManager::RemoveNeighborsWithAttribute43(int32_t value)
@@ -350,7 +380,7 @@ void cTSNeighborManager::AddRelatedIdsToFamily(void *familyObject)
 
 void cTSNeighborManager::EnsureSimInventories()
 {
-    ifaces::cITSNeighborhood *neighborhood = Globals()->GetNeighborhood();
+    cITSNeighborhood *neighborhood = TSGlobals()->GetNeighborhood();
     for (auto &entry : mNeighbors) {
         ifaces::cITSNeighbor *neighbor = NeighborOf(entry.second);
         if (!neighbor) continue;
@@ -486,9 +516,9 @@ int32_t cTSNeighborManager::CollectRelatedIds(void *familyObject, NeighborIdVect
 
 uint32_t cTSNeighborManager::QueryNeighbor(int16_t id, int16_t query, uint32_t *out)
 {
-    ifaces::cITSGlobals *app = Globals();
+    cITSGlobals *app = TSGlobals();
     ifaces::cITSFamilyManager *families = app->GetFamilyManager();
-    ifaces::cITSNeighbor *neighbor = NeighborAt(this, int32_t(id), 1);
+    ifaces::cITSNeighbor *neighbor = NeighborAt(int32_t(id), 1);
     ifaces::GscObjectTable *objects = app->GetObjectTable();
     uint32_t discarded;
     *(out ? out : &discarded) = 0;
@@ -507,7 +537,7 @@ uint32_t cTSNeighborManager::QueryNeighbor(int16_t id, int16_t query, uint32_t *
             if (record->ObjectKind() != 2) continue;
             if (record->TestFlags(0x40)) continue;
             if (record->TestFlags(0x10000)) continue;
-            return ObjectIdOf(record);
+            return As<ObjectIdFace>(record)->GetObjectIdWord();
         }
         return 0;
     }
@@ -519,8 +549,8 @@ uint32_t cTSNeighborManager::QueryNeighbor(int16_t id, int16_t query, uint32_t *
         return service->HasMemberId(key);
     }
     case 2:
-        // cITSNeighbor::GetAttribute(0x3a) (slot 16): the original returns the callee's eax, not the u16 the fact has.
-        return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 16>(neighbor, uint32_t(0x3a));
+        // GetAttribute(0x3a): the original returns the callee's eax, not the u16 the fact has.
+        return As<NeighborWordFace>(neighbor)->GetAttributeWord(0x3a);
     case 5:
         CountRelatedNeighbors(neighbor);
         return neighbor->GetRelatedCount();
@@ -537,12 +567,12 @@ uint32_t cTSNeighborManager::QueryNeighbor(int16_t id, int16_t query, uint32_t *
         if (!familyId) return 0;
         ifaces::cITSFamily *found = families->GetFamily(familyId);
         if (!found || !found->GetHomeLot()) return 0;
-        // GetFlagBit0 (slot 67), GetFlagBit2 (71), GetFlagBit1 (69): only the low word is turned into 0 / 1; the upper half
+        // GetFlagBit0, GetFlagBit2, GetFlagBit1: only the low word is turned into 0 / 1; the upper half
         // of eax stays as the callee left it, which the u8 the facts give would drop.
         uint32_t answer;
-        if (query == 7) answer = VirtualCall<uint32_t(__thiscall *)(void *), 67>(found);
-        else if (query == 8) answer = VirtualCall<uint32_t(__thiscall *)(void *), 71>(found);
-        else answer = VirtualCall<uint32_t(__thiscall *)(void *), 69>(found);
+        if (query == 7) answer = As<FamilyFlagFace>(found)->GetFlagBit0Word();
+        else if (query == 8) answer = As<FamilyFlagFace71>(found)->GetFlagBit2Word();
+        else answer = As<FamilyFlagFace69>(found)->GetFlagBit1Word();
         return (answer & 0xffff0000u) | (uint8_t(answer) != 0);
     }
     case 9: {
@@ -563,18 +593,17 @@ void cTSNeighborManager::RebuildFamilyAssignments()
 {
     std::set<int32_t> assigned;
     std::vector<int16_t, GZServiceAllocator<int16_t>> familyIds;
-    ifaces::cITSFamilyManager *families = Globals()->GetFamilyManager();
+    ifaces::cITSFamilyManager *families = TSGlobals()->GetFamilyManager();
     families->GetFamilyIds(&familyIds);
     for (auto id = familyIds.begin(); id != familyIds.end(); ++id) {
         ifaces::cITSFamily *family = families->GetFamily(int32_t(*id));
         if (!family) continue;
         for (int32_t i = 0; i < int32_t(family->CountMembers(3)); ++i) {
             const uint32_t *key = family->GetMemberIdSlot(i);
-            ifaces::cITSNeighbor *member = NeighborByKey(this, *key);
+            ifaces::cITSNeighbor *member = NeighborByKey(*key);
             if (!member) continue;
-            // cITSNeighbor::SetAttribute (slot 17): the original hands the family id on as it is, unmasked (the fact's u16
-            // would narrow it).
-            VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 17>(member, uint32_t(0x3d), family->GetFamilyId());
+            // SetAttribute: the original hands the family id on as it is, unmasked (the fact's u16 would narrow it).
+            As<NeighborWordFace>(member)->SetAttributeWord(0x3d, family->GetFamilyId());
             assigned.insert(int32_t(int16_t(member->GetId())));
         }
     }
@@ -587,19 +616,11 @@ void cTSNeighborManager::RebuildFamilyAssignments()
 // ---- adding, removing and loading neighbours ----
 
 namespace {
-// Builds a framework message (cRZMessage2Standard, as 0x1c033d does) holding one reference and sets its id.
+// Builds a framework message (a new cRZMessage2Standard) holding one reference and sets its id.
 ifaces::cIGZMessage2Standard *NewMessage(uint32_t id)
 {
-    auto *message = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (message) {
-        message->mVTable = GameAddress(cRZMessage2Standard::kVTable);
-        message->mRefCount = 0;
-        message->mFlags = 0;
-        message->mId = 0;
-        for (uint32_t &value : message->mValue) value = 0;
-        message->mPtr20 = message->mPtr24 = message->mPtr28 = nullptr;
-        As<cIGZUnknown>(message)->AddRef();
-    }
+    auto *message = new cRZMessage2Standard; // null when the allocation failed
+    if (message) As<cIGZUnknown>(message)->AddRef();
     auto *typed = As<ifaces::cIGZMessage2Standard>(message);
     typed->SetType(id);
     return typed;
@@ -648,14 +669,13 @@ void cTSNeighborManager::RemoveNeighborEffects(void *neighborObject)
     }
     ifaces::cITSRelationshipTable *table = TableOf(neighbor);
     if (table) table->Clear(1);
-    ifaces::cITSGlobals *app = Globals();
+    cITSGlobals *app = TSGlobals();
     if (app) {
-        // Two getters of cITSGlobals (slots 29 and 27) and their objects' slots 4 / 5 have no name yet; the objects are told
-        // the neighbour's id.
-        void *first = VirtualCall<void *(__thiscall *)(void *), 29>(app);
-        if (first) VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 4>(first, uint32_t(id));
-        void *second = VirtualCall<void *(__thiscall *)(void *), 27>(app);
-        if (second) VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 5>(second, uint32_t(id));
+        // An unidentified object of the globals and the genetics manager are told the neighbour's id.
+        void *first = app->GetUnidentified84();
+        if (first) As<FamilyRelationshipsForgetFace>(first)->RemoveRelationship(uint32_t(id));
+        void *genetics = app->GetGeneticsManager();
+        if (genetics) As<GeneticsForgetFace>(genetics)->RemoveDNA(uint32_t(id));
     }
     neighbor->Shutdown();
     ifaces::cITSPersistSystem *persist = PersistSystem();
@@ -723,9 +743,9 @@ int32_t cTSNeighborManager::RemoveNeighbor(void *neighborObject)
     ifaces::NbrPersonData *data = neighbor->GetPersonData();
     const uint32_t dataKey = data->GetDataId();
     const uint32_t word = neighbor->GetId();
-    ifaces::cITSGlobals *app = Globals();
+    cITSGlobals *app = TSGlobals();
     ifaces::GscObjectTable *entries = app->GetObjectTable();
-    while (ifaces::cTSObject *entry = entries->FindObjectWithGuid(dataKey)) entries->DeleteObject(ObjectIdOf(entry));
+    while (ifaces::cTSObject *entry = entries->FindObjectWithGuid(dataKey)) entries->DeleteObject(As<ObjectIdFace>(entry)->GetObjectIdWord());
     NeighborShortList familyIds;
     ifaces::cITSFamilyManager *families = app->GetFamilyManager();
     families->GetFamilyIds(&familyIds);
@@ -740,7 +760,7 @@ int32_t cTSNeighborManager::RemoveNeighbor(void *neighborObject)
     As<cIGZUnknown>(neighbor)->AddRef();
     RemoveNeighborEffects(neighbor);
     mDirty = 1;
-    auto *held = As<ifaces::cITSObjectFileRef>(data->GetOwnerInfo());
+    auto *held = As<cITSObjectFileRef>(data->GetOwnerInfo());
     if (held) As<cIGZUnknown>(held)->AddRef();
     int32_t result;
     if (!app->GetObjectDefTable()->RemoveDefinition(data)) {
@@ -760,7 +780,7 @@ int32_t cTSNeighborManager::RetireNeighbor(void *neighborObject, uint32_t unused
     auto *neighbor = As<ifaces::cITSNeighbor>(neighborObject);
     if (!neighbor->IsFlagged()) return -1;
     if (neighbor->GetAttribute(0xa5) != 0) return -1;
-    ifaces::cITSGlobals *app = Globals();
+    cITSGlobals *app = TSGlobals();
     ifaces::GscObjectTable *entries = app->GetObjectTable();
     ifaces::GscObjectDefTable *records = app->GetObjectDefTable();
     auto *person = static_cast<ifaces::NbrPersonData *>(records->FindRecord(neighbor->GetPersonDataId()));
@@ -770,7 +790,7 @@ int32_t cTSNeighborManager::RetireNeighbor(void *neighborObject, uint32_t unused
     ifaces::cIGZMessage2Standard *message = NewMessage(0x9e);
     message->SetData1(uint32_t(id));
     server->MessageSend(message);
-    while (ifaces::cTSObject *entry = entries->FindObjectWithGuid(dataKey)) entries->DeleteObject(ObjectIdOf(entry));
+    while (ifaces::cTSObject *entry = entries->FindObjectWithGuid(dataKey)) entries->DeleteObject(As<ObjectIdFace>(entry)->GetObjectIdWord());
     for (auto it = mNeighbors.begin(); it != mNeighbors.end(); ++it) {
         ifaces::cITSNeighbor *other = NeighborOf(it->second);
         if (other) TableOf(other)->RemovePerson(uint32_t(id));
@@ -779,12 +799,11 @@ int32_t cTSNeighborManager::RetireNeighbor(void *neighborObject, uint32_t unused
     if (table) table->Clear(1);
     neighbor->SetAttribute(0xa5, 1);
     neighbor->SetAttribute(0x3d, 0);
-    auto *held = As<ifaces::cITSObjectFileRef>(person->GetOwnerInfo());
+    auto *held = As<cITSObjectFileRef>(person->GetOwnerInfo());
     if (held) As<cIGZUnknown>(held)->AddRef();
     if (person->GetKindInfo()) {
-        person->GetKindInfo()->SetKind(9, 0x11);
-        // NbrPersonData slot 3 has no name yet; it is called after the kind change.
-        VirtualCall<uint32_t(__thiscall *)(void *), 3>(person);
+        person->GetKindInfo()->SetKind(9, kRetiredKind);
+        As<SelectorSaveFace>(person)->Save();
     }
     mDirty = 1;
     const uint32_t group = held->GetGroup();
@@ -793,11 +812,11 @@ int32_t cTSNeighborManager::RetireNeighbor(void *neighborObject, uint32_t unused
     persist->GetSegmentsForGroup(group, &found);
     int32_t result = -1;
     {
-        NeighborIdVector resources;
-        for (void **p = found.mFirst; p != found.mLast; ++p) resources.push_back(uint32_t(uintptr_t(*p)));
-        if (DeleteNeighborResources(&resources, unused)) {
+        NeighborSegmentVector segments;
+        for (void **p = found.mFirst; p != found.mLast; ++p) segments.push_back(static_cast<cIGZUnknown *>(*p));
+        if (DeleteNeighborResources(&segments, unused)) {
             ifaces::cITSSaveGameInfo *created = nullptr;
-            As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())
+            GZCOM()
                 ->GetClassObject(neighbor_ids::kSaveGameInfoClass, neighbor_ids::kSaveGameInfoIid, &created);
             if (created) {
                 created->Fill();
@@ -813,15 +832,14 @@ int32_t cTSNeighborManager::RetireNeighbor(void *neighborObject, uint32_t unused
     return result;
 }
 
-uint8_t cTSNeighborManager::DeleteNeighborResources(const NeighborIdVector *resources, uint32_t)
+uint8_t cTSNeighborManager::DeleteNeighborResources(const NeighborSegmentVector *segments, uint32_t)
 {
     std::set<uint32_t> skipTypes;
     for (uint32_t type : {0x43545353u, 0x856ddbacu, 0x4f424a44u, 0x5b12bf90u, 0x4f424a66u}) skipTypes.insert(type);
     (void)PersistSystem();
-    for (auto element = resources->begin(); element != resources->end(); ++element) {
+    for (cIGZUnknown *const segment : *segments) {
         ifaces::cIGZPersistDBSegment *holder = nullptr;
-        As<cIGZUnknown>(reinterpret_cast<void *>(uintptr_t(*element)))
-            ->QueryInterface(neighbor_ids::kSegmentIid, reinterpret_cast<void **>(&holder));
+        segment->QueryInterface(neighbor_ids::kSegmentIid, reinterpret_cast<void **>(&holder));
         if (holder) {
             NeighborKeyList keys;
             holder->GetResourceKeyList(&keys, nullptr);
@@ -851,7 +869,7 @@ void *cTSNeighborManager::CreateNeighbor(void *data)
         if (id >= want) mNextNeighborId = uint16_t(id + 1);
     }
     ifaces::cITSNeighbor *neighbor = nullptr;
-    ifaces::cIGZCOM *framework = As<ifaces::cIGZCOM>(GetDirectorFrameworkObject());
+    cIGZCOM *framework = GZCOM();
     // Only the low byte of the answer counts (the original tests al).
     if (uint8_t(framework->GetClassObject(neighbor_ids::kNeighborClass, neighbor_ids::kNeighborIid, &neighbor))) {
         mNeighbors[id].Assign(neighbor);
@@ -888,7 +906,7 @@ bool cTSNeighborManager::Export(ifaces::cITSDataImportExportContext *container)
         ifaces::cIGZPersistDBSegment *segment = nullptr;
         if (container->QueryHeld(neighbor_ids::kSegmentIid, &segment)) {
             result = 1;
-            ifaces::cITSGlobals *app = Globals();
+            cITSGlobals *app = TSGlobals();
             ifaces::cITSPersistSystem *persist = PersistSystem();
             ifaces::cIGZPersistDBSegment *source = nullptr;
             ResourceManager(persist)->FindSegmentWithKey(&mResourceKey, reinterpret_cast<void **>(&source));
@@ -896,7 +914,7 @@ bool cTSNeighborManager::Export(ifaces::cITSDataImportExportContext *container)
             context->CopyAll(&ids);
             for (const uint32_t *it = static_cast<const uint32_t *>(ids.mFirst); it != ids.mLast; ++it) {
                 const uint32_t id = *it;
-                ifaces::cITSNeighbor *neighbor = NeighborAt(this, int32_t(id), 1);
+                ifaces::cITSNeighbor *neighbor = NeighborAt(int32_t(id), 1);
                 if (!neighbor) continue;
                 ifaces::cITSRelationshipTable *table = TableOf(neighbor);
                 if (table) {
@@ -934,8 +952,7 @@ bool cTSNeighborManager::Export(ifaces::cITSDataImportExportContext *container)
                             ifaces::cIGZOStream *writer = nullptr;
                             if (record->QueryInterface(neighbor_ids::kOStreamIid, &writer)) {
                                 writer->SetUint32(kInventoryRecordVersion);
-                                auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-                                if (metadata) metadata = metadata->Construct(kInventoryRecordVersion);
+                                auto *metadata = new cRZVariant(uint32_t(kInventoryRecordVersion));
                                 writer->SetMetadata(metadata);
                                 result &= inventory->Write(writer);
                             }
@@ -969,7 +986,7 @@ bool cTSNeighborManager::CollectReferenced(ifaces::cITSDataImportExportContext *
     uint8_t changed = 0;
     if (container && container->QueryInterface(neighbor_ids::kNeighborContextIid, &context)) {
         cTSNeighborManager *manager = this;
-        ifaces::cITSGlobals *app = Globals();
+        cITSGlobals *app = TSGlobals();
         std::set<int32_t> referenced;
         ServiceBlockVector families{};
         context->CopyListedIds(&families);
@@ -1018,7 +1035,7 @@ bool cTSNeighborManager::CollectReferenced(ifaces::cITSDataImportExportContext *
                 if (!object || !(object->GetFlags() & 2) || int16_t(object->GetPropertyCount()) < 12) continue;
                 const int16_t high = int16_t(object->GetProperty(6));
                 const uint16_t low = object->GetProperty(5);
-                ifaces::cITSNeighbor *other = NeighborByKey(manager, uint32_t(high) << 16 | low);
+                ifaces::cITSNeighbor *other = manager->NeighborByKey(uint32_t(high) << 16 | low);
                 if (other) referenced.insert(int16_t(other->GetId()));
             }
         }
@@ -1032,7 +1049,7 @@ bool cTSNeighborManager::CollectReferenced(ifaces::cITSDataImportExportContext *
         context->CopyAll(&neighbors);
         for (const uint32_t *it = static_cast<const uint32_t *>(neighbors.mFirst); it != neighbors.mLast; ++it) {
             const uint32_t id = *it;
-            ifaces::cITSNeighbor *neighbor = NeighborAt(manager, int32_t(id), 1);
+            ifaces::cITSNeighbor *neighbor = manager->NeighborAt(int32_t(id), 1);
             if (!neighbor) continue;
             const uint32_t key = neighbor->GetPersonDataId();
             changed |= context->AddSourceKey(int32_t(id), key);
@@ -1056,13 +1073,13 @@ using DataSet = std::set<void *, std::less<void *>, GZServiceAllocator<void *>>;
 int32_t cTSNeighborManager::CreateUserNeighbor(void **out, uint32_t templateId, uint32_t a3, uint32_t a4, uint32_t a5)
 {
     ifaces::cITSPersistSystem *persist = PersistSystem();
-    ifaces::cITSGlobals *app = Globals();
+    cITSGlobals *app = TSGlobals();
     auto *characters = app->GetObjectDefTable();
     if (templateId == 0 || templateId == 0xffffffffu) templateId = kDefaultTemplate;
     void *characterTemplate = characters->FindRecord(templateId);
     if (!characterTemplate) return -1;
-    cRZString name{GameAddress<void>(cRZString::kVTable), std::string(), 0};
-    appinit::CommonImplSlot4(kDefaultNameString, uint32_t(uintptr_t(&name)), 1, 0, 0xffffffffu);
+    cRZString name;
+    appinit::GetAppOptionText(kDefaultNameString, &name, 1, 0, 0xffffffffu);
     ifaces::cITSGameStateController *game = app->GetGameStateController();
     int32_t counter = mUserFileCounter;
     if (counter >= kUserCounterLimit) {
@@ -1074,7 +1091,7 @@ int32_t cTSNeighborManager::CreateUserNeighbor(void **out, uint32_t templateId, 
     int32_t result = -1;
     for (;;) {
         // The file name: the neighbourhood's file prefix, then _UserNNNNN.
-        cRZString file{GameAddress<void>(cRZString::kVTable), std::string(), 0};
+        cRZString file;
         file.Sprintf("_User%05d", counter);
         auto *prefix = static_cast<cIGZString *>(game->GetNeighborhoodInfo()->GetFilePrefix());
         const uint32_t size = prefix->Strlen();
@@ -1098,8 +1115,8 @@ int32_t cTSNeighborManager::CreateUserNeighbor(void **out, uint32_t templateId, 
     }
     {
         DataSet data;
-        // The character's slot 4 (fills the set with its data objects; undetermined, no fact names it).
-        characters->AdoptCharacterData(VirtualCall<void *(__thiscall *)(void *, DataSet *, uint32_t), 4>(character, &data, 1));
+        // The table's slot 25 fills the set from what the character's slot 4 (a getter, no argument) returns.
+        characters->AdoptCharacterData(As<ifaces::cITSPersistDBSegment>(character)->GetGroup(), &data, 1);
         void *held = nullptr;
         if (data.size() && *data.begin()) {
             held = *data.begin();
@@ -1143,7 +1160,7 @@ bool cTSNeighborManager::Import(ifaces::cITSDataImportExportContext *container)
         if (container->QueryHeld(neighbor_ids::kSegmentIid, &segment)) {
             result = 1;
             cTSNeighborManager *manager = this;
-            ifaces::cITSGlobals *app = Globals();
+            cITSGlobals *app = TSGlobals();
             ifaces::cITSPersistSystem *persist = PersistSystem();
             const uint32_t group = container->GetGroup();
             const uint32_t ourGroup = GetGroup();
@@ -1167,7 +1184,7 @@ bool cTSNeighborManager::Import(ifaces::cITSDataImportExportContext *container)
                 const uint32_t id = *it;
                 uint32_t ourId = 0;
                 if (!context->MapId(id, &ourId)) continue;
-                ifaces::cITSNeighbor *neighbor = NeighborAt(manager, int32_t(ourId), 1);
+                ifaces::cITSNeighbor *neighbor = manager->NeighborAt(int32_t(ourId), 1);
                 const uint32_t sourceKey = context->GetSourceKey(id);
                 ifaces::cITSNeighbor *from = nullptr;
                 if (!characterSet) {
@@ -1244,11 +1261,10 @@ bool cTSNeighborManager::Import(ifaces::cITSDataImportExportContext *container)
                                 if (record->QueryInterface(neighbor_ids::kIStreamIid, &reader)) {
                                     uint32_t version = kInventoryRecordVersion;
                                     reader->GetUint32(&version);
-                                    auto *metadata = static_cast<UtilObjectB *>(::operator new(sizeof(UtilObjectB)));
-                                    if (metadata) metadata = metadata->Construct(version);
+                                    auto *metadata = new cRZVariant(uint32_t(version));
                                     reader->SetMetadata(metadata);
                                     ifaces::cITSInventory *data = nullptr;
-                                    As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())
+                                    GZCOM()
                                         ->GetClassObject(neighbor_ids::kInventoryClass, neighbor_ids::kInventoryIid, &data);
                                     result &= data->Read(reader); // not null-checked (as the original)
                                     if (data) {

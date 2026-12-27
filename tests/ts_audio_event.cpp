@@ -22,6 +22,9 @@
 // blocks start as 0xc5), the properties by content (key, value type, payload, string text, vector floats), the cursor as an
 // index, the pool's rings and pages.
 //
+// AudioEvent_Create: the class factory (0x210300), a new event of the default constructor's from the same pool: its answer,
+// every field, the pool and the lock's log, then the last Release.
+//
 // AudioEvent_Allocator: operator new (0x210087) and operator delete (0x2100f1) alone, for the pool size and others (the heap),
 // with null, through a pool whose current page has 0..3 free blocks (so the allocation takes the next page).
 //
@@ -31,6 +34,8 @@
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
+#include "inline_any.h"
 #include "gz/cGZPropertySet.h"
 
 #include "audio/cTSAudioEvent.h"
@@ -247,7 +252,8 @@ void Dump(Blob &b, void *object, bool ours)
     b.push_back(!cursor ? 0xffffffffu : cursor >= begin && cursor <= end ? uint32_t((cursor - begin) / 16) : 0xeeeeeeeeu);
     for (const uint8_t *e = begin; e != end; e += 16) {
         b.push_back(Word(e, 0));
-        const uint32_t vt = Word(e, 4);
+        // The value's vtable: values our code builds carry our tables, the pair's game table stands for them.
+        const uint32_t vt = ours ? vtpair::ToGame(Word(e, 4)) : Word(e, 4);
         b.push_back(vt);
         if (vt == P(GameAddress<void>(gzany::kAnyAnyVTable))) DumpAny(b, reinterpret_cast<void *>(uintptr_t(Word(e, 8))));
         else DumpAny(b, const_cast<uint8_t *>(e + 4));
@@ -387,8 +393,8 @@ void RunOp(Blob &b, void *object, uint32_t kind)
     }
     case 17: { // SetProperty through either face, a uint32 or a boolean value
         const bool viaSet = Draw(2);
-        AnyUint32 u{GameAddress<const void>(gzany::kUint32VTable), gRng()};
-        AnyBoolean bo{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(gRng())};
+        InlineAny u{GameAddress<const void>(gzany::kUint32VTable), gRng()};
+        InlineAny bo{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(gRng())};
         const bool boolean = Draw(2);
         b.push_back(Slot<bool>(viaSet ? set : ev, viaSet ? 3 : 24, &key, boolean ? static_cast<void *>(&bo) : &u));
         NoteKey(key, boolean ? kBool : kU32);
@@ -396,7 +402,7 @@ void RunOp(Blob &b, void *object, uint32_t kind)
     }
     case 18: { // GetPropertyValue into a uint32 (either face)
         const bool viaSet = Draw(2);
-        AnyUint32 u{GameAddress<const void>(gzany::kUint32VTable), 0x5555};
+        InlineAny u{GameAddress<const void>(gzany::kUint32VTable), 0x5555};
         b.push_back(Slot<bool>(viaSet ? set : ev, viaSet ? 9 : 25, &key, &u));
         b.push_back(u.mValue);
         break;
@@ -581,6 +587,40 @@ DIFF_TEST(AudioEvent_Run, 0x20ff24)
     }
 }
 
+DIFF_TEST(AudioEvent_Create, 0x210300)
+{
+    svcfx::AllocatorScope allocator;
+    svcfx::Globals globals;
+    for (const uint32_t cell : {Event::kPool, Event::kPool + 4, Event::kPool + 8, Event::kPoolLock}) globals.SetWord(cell, 0);
+    shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
+    shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
+    shape::CodePatch gameFree(0x82540f, shape::CodeOf(&GameFree));
+    using Factory = cITSAudioEvent *(__cdecl *)();
+    for (uint32_t seed = 1; seed <= 16; ++seed) {
+        Blob results[2];
+        for (int side = 0; side < 2; ++side) {
+            BuildFakes(seed);
+            BuildPool(seed, 1 + seed % 3);
+            svcfx::AddRange(gPages, kPageSize * 3, kPageTag);
+            const Factory create = side ? static_cast<Factory>(&Event::Create) : ctx.Original<Factory>(0x210300);
+            cITSAudioEvent *const event = create();
+            if (!event) return ctx.Fail("no event (ours %d)", side);
+            Blob &b = results[side];
+            b.push_back(svcfx::Norm(P(event)));
+            Dump(b, event, side == 1);
+            DumpPool(b);
+            b.push_back(Slot<uint32_t>(event, 1));
+            b.push_back(Slot<uint32_t>(event, 2));
+            DumpPool(b);
+            b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+            svcfx::gEv.clear();
+            FreeTexts();
+            svcfx::gRanges.clear();
+        }
+        if (!svcfx::Same(ctx, results[0], results[1], "AudioEvent_Create", seed)) return;
+    }
+}
+
 DIFF_TEST(AudioEvent_Allocator, 0x210087)
 {
     // Also reached: 0x2100f1 (operator delete).
@@ -681,7 +721,7 @@ DIFF_TEST(AnyVector3_Run, 0x210232)
             for (int i = 0; i < 3; ++i) c[i] = r() % 2 ? a[i] : pool[r() % 8];
             void *x = MakeVector(ours, a);
             void *y = MakeVector(ours, c);
-            AnyFloat32 other{GameAddress<const void>(gzany::kFloat32VTable), 4.0f};
+            InlineAny other{GameAddress<const void>(gzany::kFloat32VTable), 0x40800000u}; // 4.0f
             for (int n = 0; n < 6; ++n) {
                 switch (r() % 6) {
                 case 0: b.push_back(uint32_t(Slot<int32_t>(x, 2, y))); b.push_back(uint32_t(Slot<int32_t>(y, 2, x))); break;

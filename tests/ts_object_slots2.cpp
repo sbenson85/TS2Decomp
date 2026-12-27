@@ -1,7 +1,11 @@
 // Differential tests of cTSObject primary-vtable slots (src/ts/cTSObjectSlots2.cpp) in the person primitives' recording world
 // (tests/simantics_prims_person.h: an object with recording vtables for itself and its tree sim subobject at +4).
+// The fake route manager of FormatTreeError's test writes its answers (slot 37, RouteData) as 16-bit words, the type
+// cITSRouteManager::GetRouteBounds gives them: the original reads no more of them.
 #include "simantics_prims_person.h"
+#include "code_patch.h"
 #include "hook/hooks.h"
+#include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
 #include "rz/cGZAllocatorService.h"
@@ -32,6 +36,59 @@ void __fastcall ServiceFree(void *self, void *, void *mem)
     gTrace.push_back(Off(self));
     gTrace.push_back(4u << 8 | 1u);
     gTrace.push_back(Norm(reinterpret_cast<uint32_t>(mem)));
+}
+
+// The allocator service's allocate (slot 3, size): logged without ticking, the block cut from the scratch bytes from
+// gPoolStart on (reset before each side runs; the footprint tests give it room for every growth one call can make).
+uint32_t gPoolStart = 0, gPoolNext = 0;
+void *__fastcall ServiceAllocate(void *self, void *, uint32_t size)
+{
+    gTrace.push_back(Off(self));
+    gTrace.push_back(3u << 8 | 1u);
+    gTrace.push_back(size);
+    if (gPoolNext + size > kScratch) {
+        gTrace.push_back(0xdead0001u); // out of room: fails the case rather than writing past the world
+        return nullptr;
+    }
+    void *const block = gW->scratch + gPoolNext;
+    gPoolNext += (size + 15) & ~15u;
+    return block;
+}
+
+// The allocator service the image's cache cell (0x10c95d4, guard 0x10c95d8) gives both sides while the test runs:
+// kAllocatorFake, with the logging allocate and free above, its pool from `poolStart`.
+struct FootprintServiceScope {
+    void **cache;
+    int *guard;
+    void *cacheValue;
+    int guardValue;
+    FootprintServiceScope(difftest::Context &ctx, uint32_t poolStart)
+        : cache(ctx.image.At<void *>(0x10c95d4)), guard(ctx.image.At<int>(0x10c95d8)), cacheValue(*cache), guardValue(*guard)
+    {
+        gPoolStart = poolStart;
+        gBeforeRun = [this](WorldP &w) {
+            w.vtFk[kAllocatorFake][3] = reinterpret_cast<void *>(&ServiceAllocate);
+            w.vtFk[kAllocatorFake][4] = reinterpret_cast<void *>(&ServiceFree);
+            *cache = &w.fk[kAllocatorFake];
+            *guard = INT32_MIN;
+            gPoolNext = gPoolStart;
+        };
+    }
+    ~FootprintServiceScope()
+    {
+        *cache = cacheValue;
+        *guard = guardValue;
+        gBeforeRun = nullptr;
+    }
+};
+
+// Counts the allocator fake's allocations in a trace.
+uint32_t CountAllocations(WorldP &w, const std::vector<uint32_t> &trace)
+{
+    uint32_t n = 0;
+    for (size_t i = 0; i + 1 < trace.size(); ++i)
+        if (trace[i] == OffsetIn(&w.fk[kAllocatorFake], w) && trace[i + 1] == (3u << 8 | 1u)) ++n;
+    return n;
 }
 
 } // namespace
@@ -132,7 +189,7 @@ DIFF_TEST(TSObject_vf325, 0x540fc0)
     RunSeeds(
         ctx, 30000, BuildHelperAsk,
         [&](uint8_t *o, void *, const void *p) { return original(o, *static_cast<const uint32_t *>(p)); },
-        [&](uint8_t *o, void *, const void *p) { return reinterpret_cast<cTSObject *>(o)->vf325(*static_cast<const uint32_t *>(p)); },
+        [&](uint8_t *o, void *, const void *p) { return reinterpret_cast<cTSObject *>(o)->cTSObject::QuerySpatialFacingNotch(*static_cast<const uint32_t *>(p)); },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) {
                 ++injected;
@@ -268,7 +325,7 @@ void BuildFillTarget(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf195, 0x543ae0)
 {
     CodePatch director(ctx, 0x1ae18d, reinterpret_cast<void *>(&DirectorStandIn));
-    CodePatch directorOurs(reinterpret_cast<void *>(&GetDirectorFrameworkObject), reinterpret_cast<void *>(&DirectorStandIn));
+    CodePatch directorOurs(reinterpret_cast<void *>(&GZCOM), reinterpret_cast<void *>(&DirectorStandIn));
     CodePatch cached(ctx, 0x20df6f, reinterpret_cast<void *>(&CachedServiceStandIn));
     CodePatch cachedOurs(reinterpret_cast<void *>(&GetCachedSingletonC), reinterpret_cast<void *>(&CachedServiceStandIn));
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x543ae0);
@@ -283,7 +340,8 @@ DIFF_TEST(TSObject_vf195, 0x543ae0)
         },
         [&](uint8_t *o, void *, const void *p) {
             const bool isNull = (static_cast<const uint8_t *>(p)[0] % 13) == 0;
-            return static_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->vf195(isNull ? nullptr : reinterpret_cast<void **>(gW->scratch + 0x180)));
+            void *targetPtr = isNull ? nullptr : static_cast<void *>(gW->scratch + 0x180);
+            return static_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->cTSObject::CollectSelectedTargets(static_cast<void **>(targetPtr)));
         },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) ++injected;
@@ -378,16 +436,16 @@ void __cdecl OutSprintf(void *self, const char *fmt, const char *first, const ch
     PushText(second, std::strlen(second));
 }
 
-// The routing service's slot 37 (kind, four out words): written with noise above the low word, sometimes with a zero low word or not at all.
-uint32_t __fastcall RouteData(void *self, void *, uint32_t which, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
+// The routing service's slot 37 (kind, four out words): sometimes with a zero element or not written at all.
+uint32_t __fastcall RouteData(void *self, void *, uint32_t which, uint16_t *a, uint16_t *b, uint16_t *c, uint16_t *d)
 {
     const uint32_t args[] = {which, reinterpret_cast<uint32_t>(a), reinterpret_cast<uint32_t>(b), reinterpret_cast<uint32_t>(c),
                              reinterpret_cast<uint32_t>(d)};
     const uint32_t h = Hit(self, 37, 5, args);
     if (((h >> 8) & 7) == 0) return 0;
-    uint32_t *const out[] = {a, b, c, d};
-    for (int i = 0; i < 4; ++i) *out[i] = Mix(h, which, static_cast<uint32_t>(i));
-    if (((h >> (which * 2)) & 3) == 0) *a &= 0xffff0000u;
+    uint16_t *const out[] = {a, b, c, d};
+    for (int i = 0; i < 4; ++i) *out[i] = static_cast<uint16_t>(Mix(h, which, static_cast<uint32_t>(i)));
+    if (((h >> (which * 2)) & 3) == 0) *a = 0;
     return 0;
 }
 
@@ -437,7 +495,7 @@ DIFF_TEST(TSObject_vf261, 0x5290e0)
 {
     CodePatch cached(ctx, 0x20df6f, reinterpret_cast<void *>(&CachedServiceStandIn));
     CodePatch cachedOurs(reinterpret_cast<void *>(&GetCachedSingletonC), reinterpret_cast<void *>(&CachedServiceStandIn));
-    CodePatch routing(ctx, 0x20dee0, reinterpret_cast<void *>(&RoutingServiceStandIn));
+    shape::StandIn routing(0x20dee0, &CachedRouteManager, &RoutingServiceStandIn);
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(0x5290e0);
     uint32_t formatted = 0, serviceText = 0, appended = 0, located = 0, injected = 0;
     RunSeeds(
@@ -447,7 +505,7 @@ DIFF_TEST(TSObject_vf261, 0x5290e0)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            reinterpret_cast<cTSObject *>(o)->vf261(reinterpret_cast<cIGZString *>(&gW->fk[kF6]));
+            reinterpret_cast<cTSObject *>(o)->cTSObject::FormatTreeError(reinterpret_cast<cIGZString *>(&gW->fk[kF6]));
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -654,7 +712,7 @@ DIFF_TEST(TSObject_vf330, 0x53fbb0)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            reinterpret_cast<cTSObject *>(o)->vf330();
+            reinterpret_cast<cTSObject *>(o)->cTSObject::PlaceFootprintRects();
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -735,7 +793,9 @@ DIFF_TEST(TSObject_PlacementEventCheck, 0x545f90)
 namespace {
 
 // Scratch layout: the position (2 floats) at 0x20, the notch at 0x30, the base rectangles at 0x100 (up to 8), the cache's first
-// storage at 0x180 (room for 2 rectangles), the grown storage at 0x200 (room for 16).
+// storage at 0x180 (room for 2 rectangles), the allocator fake's pool from 0x200 (room for 32: growing from nothing to 8
+// rectangles takes blocks of 1, 2, 3, 4, 6 and 9). The vector's growth (the library's insert, 0x255f70 in the image, the
+// std::vector's on our side) runs on both sides through the fake service.
 constexpr uint32_t kBaseRects = 0x100, kCacheFirst = 0x180, kCacheGrown = 0x200;
 uint32_t gBaseCount = 0;
 struct CacheLayout {
@@ -750,23 +810,6 @@ void __cdecl BuilderStandIn(void *self, uint32_t *extent, uint32_t *count, uint3
     HelperHit(0x7eaf50, self, 7, a);
     list[0] = reinterpret_cast<uint32_t>(gW->scratch + kBaseRects);
     list[1] = reinterpret_cast<uint32_t>(gW->scratch + kBaseRects + gBaseCount * 16);
-}
-
-// 0x255f70 (thiscall: vector, where, value): the vector's growing insert; the stand-in moves the rectangles to the grown storage.
-void __fastcall GrowStandIn(CacheLayout *vec, void *, float *where, const float *value)
-{
-    uint32_t bits[4];
-    std::memcpy(bits, value, 16);
-    const uint32_t a[] = {reinterpret_cast<uint32_t>(where), bits[0], bits[1], bits[2], bits[3],
-                          static_cast<uint32_t>(vec->mEnd - vec->mBegin), static_cast<uint32_t>(vec->mCapacity - vec->mBegin)};
-    HelperHit(0x255f70, vec, 7, a);
-    float *const grown = reinterpret_cast<float *>(gW->scratch + kCacheGrown);
-    const size_t used = vec->mBegin ? static_cast<size_t>(vec->mEnd - vec->mBegin) : 0;
-    if (vec->mBegin && vec->mBegin != grown) std::memmove(grown, vec->mBegin, used * sizeof(float));
-    std::memcpy(grown + used, bits, 16);
-    vec->mBegin = grown;
-    vec->mEnd = grown + used + 4;
-    vec->mCapacity = grown + 64;
 }
 
 float PoolFloat(std::mt19937 &r)
@@ -823,8 +866,8 @@ void BuildFootprintWorld(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf65, 0x5426a0)
 {
     CodePatch builder(ctx, 0x7eaf50, reinterpret_cast<void *>(&BuilderStandIn));
-    CodePatch builderOurs(reinterpret_cast<void *>(&BuildFootprint), reinterpret_cast<void *>(&BuilderStandIn));
-    CodePatch grow(ctx, 0x255f70, reinterpret_cast<void *>(&GrowStandIn));
+    CodePatch builderOurs(reinterpret_cast<void *>(&cTSObjectFootprintAdapters::BuildFootprint), reinterpret_cast<void *>(&BuilderStandIn));
+    FootprintServiceScope service(ctx, kCacheGrown);
     auto original = ctx.Original<void *(__thiscall *)(void *, const float *, const uint32_t *)>(0x5426a0);
     uint32_t built = 0, grown = 0, notches[8] = {}, injected = 0, empty = 0;
     RunSeeds(
@@ -834,15 +877,15 @@ DIFF_TEST(TSObject_vf65, 0x5426a0)
                                                             reinterpret_cast<uint32_t *>(gW->scratch + 0x30))));
         },
         [&](uint8_t *o, void *, const void *) {
-            return Norm(reinterpret_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->vf65(
-                reinterpret_cast<float *>(gW->scratch + 0x20), reinterpret_cast<uint32_t *>(gW->scratch + 0x30))));
+            return Norm(reinterpret_cast<uint32_t>(cTSObjectFootprintAdapters::GetFootprint(
+                reinterpret_cast<cTSObject *>(o), nullptr, reinterpret_cast<float *>(gW->scratch + 0x20),
+                reinterpret_cast<uint32_t *>(gW->scratch + 0x30))));
         },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) ++injected;
-            for (size_t i = 0; i < t.oa.trace.size(); ++i) {
+            for (size_t i = 0; i < t.oa.trace.size(); ++i)
                 if (t.oa.trace[i] == (0x80000000u | 0x7eaf50)) ++built;
-                if (t.oa.trace[i] == (0x80000000u | 0x255f70)) ++grown;
-            }
+            grown += CountAllocations(w, t.oa.trace); // one per growth, as the insert's calls were counted
             ++notches[*reinterpret_cast<uint32_t *>(w.scratch + 0x30) & 7];
             if (gBaseCount == 0) ++empty;
         });
@@ -900,7 +943,7 @@ DIFF_TEST(TSObject_FootprintSize, 0x7e86e0)
             return bits;
         },
         [&](uint8_t *o, void *, const void *) {
-            const float f = FootprintSize(reinterpret_cast<cTSObject *>(o));
+            const float f = cTSObjectFootprintAdapters::FootprintSize(reinterpret_cast<cTSObject *>(o));
             uint32_t bits;
             std::memcpy(&bits, &f, 4);
             return bits;
@@ -1034,25 +1077,9 @@ void BuildBuildFootprint(WorldP &w, uint32_t seed)
 
 DIFF_TEST(TSObject_BuildFootprint, 0x7eaf50)
 {
-    void **const cacheSlot = ctx.image.At<void *>(0x10c95d4);
-    int *const guard = ctx.image.At<int>(0x10c95d8);
-    const struct Saved {
-        void **cache;
-        int *guard;
-        void *cacheValue;
-        int guardValue;
-        ~Saved()
-        {
-            *cache = cacheValue;
-            *guard = guardValue;
-            gBeforeRun = nullptr;
-        }
-    } saved{cacheSlot, guard, *cacheSlot, *guard};
-    gBeforeRun = [&](WorldP &w) {
-        *cacheSlot = &w.fk[kAllocatorFake];
-        *guard = INT32_MIN;
-    };
-    CodePatch grow(ctx, 0x255f70, reinterpret_cast<void *>(&GrowStandIn));
+    // The vector's growth runs on both sides through the fake service, its pool in the free scratch bytes 0x180..0x380
+    // (at most 6 rectangles are added: blocks of 1, 2, 3, 4, 6 and 9 fit).
+    FootprintServiceScope service(ctx, 0x180);
     auto original = ctx.Original<void(__cdecl *)(void *, const float *, const uint32_t *, void *)>(0x7eaf50);
     uint32_t viaRects = 0, square = 0, withMargins = 0, personHelper = 0, freed = 0, grown = 0, injected = 0, noRects = 0;
     RunSeeds(
@@ -1062,8 +1089,9 @@ DIFF_TEST(TSObject_BuildFootprint, 0x7eaf50)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            BuildFootprint(reinterpret_cast<cTSObject *>(o), reinterpret_cast<float *>(gW->scratch + 0x20),
-                           reinterpret_cast<uint32_t *>(gW->scratch + 0x30), reinterpret_cast<FootprintCache *>(gW->scratch + 0x380));
+            cTSObjectFootprintAdapters::BuildFootprint(
+                reinterpret_cast<cTSObject *>(o), reinterpret_cast<float *>(gW->scratch + 0x20),
+                reinterpret_cast<uint32_t *>(gW->scratch + 0x30), reinterpret_cast<FootprintCache *>(gW->scratch + 0x380));
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -1073,8 +1101,8 @@ DIFF_TEST(TSObject_BuildFootprint, 0x7eaf50)
                 if (t.oa.trace[i + 1] == (183u << 8 | 9u)) asked = true;
                 if (t.oa.trace[i + 1] == (10u << 8 | 2u)) entry = true;
                 if (t.oa.trace[i] == OffsetIn(&w.fk[kAllocatorFake], w) && t.oa.trace[i + 1] == (4u << 8 | 1u)) ++freed;
-                if (t.oa.trace[i] == (0x80000000u | 0x255f70)) ++grown;
             }
+            grown += CountAllocations(w, t.oa.trace); // one per growth, as the insert's calls were counted
             if (asked) ++viaRects;
             if (entry) ++personHelper;
             if (!asked && t.oa.thrown < 0) ++square;

@@ -1,0 +1,1 @@
+{"iface": "cIMaterialManager", "class": "nGZSceneGraph::cMaterialManager", "vtable": 0, "slot": 30, "name": "ReloadMaterialType", "ret": "void", "params": [{"type": "char*", "name": "type"}], "source": "0xaccce0 reloads the materials of the named type (lane 261208m)", "tentative": true, "lane": "261208m"}

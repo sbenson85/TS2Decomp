@@ -7,6 +7,7 @@
 // directly, and our function called through a vtable slot.
 #include "game_allocator.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "gz/cGZDBSegmentPackedFile.h"
@@ -40,17 +41,6 @@ using VoidFloatFn = void(__thiscall *)(void *, float);
 using VoidPtrsFn = void(__thiscall *)(void *, uint32_t *, uint32_t *);
 using VoidPtrFn = void(__thiscall *)(void *, void *);
 
-using QueryMember = bool (cGZDBSegmentPackedFile::*)(uint32_t, void **);
-using ReleaseMember = uint32_t (cGZDBSegmentPackedFile::*)();
-using BoolU32Member = bool (cGZDBSegmentPackedFile::*)(uint32_t);
-using VoidU32Member = void (cGZDBSegmentPackedFile::*)(uint32_t);
-using VoidU8Member = void (cGZDBSegmentPackedFile::*)(uint8_t);
-using BoolU8Member = bool (cGZDBSegmentPackedFile::*)(uint8_t);
-using VoidU32U32Member = void (cGZDBSegmentPackedFile::*)(uint32_t, uint32_t);
-using VoidFloatMember = void (cGZDBSegmentPackedFile::*)(float);
-using BoolBoolMember = bool (cGZDBSegmentPackedFile::*)();
-using VoidPtrsMember = void (cGZDBSegmentPackedFile::*)(uint32_t *, uint32_t *);
-using VoidStrMember = void (cGZDBSegmentPackedFile::*)(cIGZString *);
 
 constexpr size_t kBytes = 0x300;
 constexpr size_t kStr = 0x1c0;   // fake output string object (vtable at +0)
@@ -61,12 +51,37 @@ constexpr size_t kRecIn = 0x2c0; // the record the caller passes (16 bytes)
 constexpr size_t kHeapCap = 64;
 constexpr uint32_t kUnchangedOut = 0xfeedf00d;
 
-template <typename T> void *Addr(T pmf)
+void *AsPointer(uint32_t v)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    return reinterpret_cast<void *>(static_cast<uintptr_t>(v));
+}
+
+using A = cGZDBSegmentPackedFileAdapters;
+
+// Runs a hook row's entry the way the game reaches the slot: `self` is the face the slot is on (the object, or the
+// object + 4 for the cIGZPersistDBSegment face), the arguments as the game passes them (keys and records as pointers).
+template <typename R, typename S, typename... P, typename... Args>
+R Hooked(R(__fastcall *entry)(S *, void *, P...), void *self, Args... args)
+{
+    static_assert(sizeof...(P) == sizeof...(Args), "one argument per parameter");
+    return reinterpret_cast<R(__thiscall *)(void *, Args...)>(entry)(self, args...);
+}
+
+// Our +4 table's slot `slot`: for the functions both bases declare (QueryInterface, AddRef, Release, Init, Shutdown,
+// GetPath, SetPath) the adjustor thunk the compiler makes, which moves `this` back by 4 and runs our override. Not
+// hooked: the test reaches it through our own table.
+void *SegmentSlot(int slot)
+{
+    return static_cast<void *const *>(cGZDBSegmentPackedFile::OwnSegmentVTable())[slot];
+}
+
+// Runs our +4 table's slot `slot` with the argument types of the adapter `entry` (the primary-face entry the thunk
+// forwards to).
+template <typename R, typename S, typename... P, typename... Args>
+R ViaThunk(R(__fastcall *)(S *, void *, P...), int slot, void *self, Args... args)
+{
+    static_assert(sizeof...(P) == sizeof...(Args), "one argument per parameter");
+    return reinterpret_cast<R(__thiscall *)(void *, Args...)>(SegmentSlot(slot))(self, args...);
 }
 
 cGZDBSegmentPackedFile *Obj(void *p)
@@ -140,7 +155,7 @@ Tables MakeTables(const difftest::Context &ctx)
     std::memcpy(t.sub, ctx.image.At(cGZDBSegmentPackedFile::kSubVTable), sizeof(t.sub));
     t.primary[1] = reinterpret_cast<void *>(&RecordAddRef);
     t.sub[1] = reinterpret_cast<void *>(&RecordAddRef);
-    t.sub[cGZDBSegmentPackedFile::kDeleteSlot] = reinterpret_cast<void *>(&RecordDelete);
+    t.sub[34] = reinterpret_cast<void *>(&RecordDelete); // Destroy (what Release runs at zero)
     return t;
 }
 
@@ -242,7 +257,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_QueryInterface, 0x9adaa0)
     auto orig = ctx.Original<QueryFn>(0x9adaa0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[0] = Addr(static_cast<QueryMember>(&cGZDBSegmentPackedFile::QueryInterface));
+    routed.primary[0] = reinterpret_cast<void *>(&A::QueryInterface);
     static const uint32_t ids[] = {0x286d4a6a, 0x656b8f0c, 1, 0, 2, 0x286d4a6b, 0x656b8f0d, 0xffffffff};
     std::mt19937 rng(0x01a);
     for (int i = 0; i < 400; ++i) {
@@ -251,13 +266,22 @@ DIFF_TEST(cGZDBSegmentPackedFile_QueryInterface, 0x9adaa0)
         // The out pointer starts as a known value, so a refused id must leave it alone.
         SetWord(s, kDst, kUnchangedOut);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return orig(self, id, reinterpret_cast<void **>(self + kDst));
+            void *out = AsPointer(kUnchangedOut);
+            uint64_t ret = orig(self, id, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
+            return ret;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return Obj(self)->QueryInterface(id, reinterpret_cast<void **>(self + kDst));
+            void *out = AsPointer(kUnchangedOut);
+            uint64_t ret = Obj(self)->cGZDBSegmentPackedFile::QueryInterface(id, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
+            return ret;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            return VirtualSlot<QueryFn>(self, 0)(self, id, reinterpret_cast<void **>(self + kDst));
+            void *out = AsPointer(kUnchangedOut);
+            uint64_t ret = VirtualSlot<QueryFn>(self, 0)(self, id, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
+            return ret;
         });
         Compare(ctx, "QueryInterface", a, b, c);
     }
@@ -269,14 +293,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_Release, 0x9af980)
     auto orig = ctx.Original<ReleaseFn>(0x9af980);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[2] = Addr(static_cast<ReleaseMember>(&cGZDBSegmentPackedFile::Release));
+    routed.primary[2] = reinterpret_cast<void *>(&A::Release);
     std::mt19937 rng(0x2e1);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
         // Counts 0, 1 and 2 are the interesting ones: 0 underflows, 1 deletes.
         SetWord(s, 8, rng() % 2 ? PickWord(rng) : static_cast<uint32_t>(rng() % 3));
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->Release(); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::Release(); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<ReleaseFn>(self, 2)(self); });
         Compare(ctx, "Release", a, b, c);
     }
@@ -288,14 +312,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetField0F4, 0x9b0160)
     auto orig = ctx.Original<BoolU32Fn>(0x9b0160);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[7] = Addr(static_cast<BoolU32Member>(&cGZDBSegmentPackedFile::SetBaseOffset));
+    routed.primary[7] = reinterpret_cast<void *>(&A::SetBaseOffset);
     std::mt19937 rng(0xf4);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
         s.image[0x24] = PickFlag(rng);
         uint32_t v = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, v); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SetBaseOffset(v); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SetBaseOffset(v); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolU32Fn>(self, 7)(self, v); });
         Compare(ctx, "SetBaseOffset", a, b, c);
     }
@@ -307,7 +331,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetPath, 0x9ac850)
     auto orig = ctx.Original<VoidPtrFn>(0x9ac850);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[8] = Addr(static_cast<VoidStrMember>(&cGZDBSegmentPackedFile::GetPath));
+    routed.primary[8] = reinterpret_cast<void *>(&A::GetPath);
     std::mt19937 rng(0x9a8);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -327,7 +351,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetPath, 0x9ac850)
             return 0;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            Obj(self)->GetPath(reinterpret_cast<cIGZString *>(gArena + kStr));
+            Obj(self)->cGZDBSegmentPackedFile::GetPath(*reinterpret_cast<cIGZString *>(gArena + kStr));
             return 0;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -344,7 +368,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields124, 0x9ab940)
     auto orig = ctx.Original<VoidPtrsFn>(0x9ab940);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[10] = Addr(static_cast<VoidPtrsMember>(&cGZDBSegmentPackedFile::GetFileUserVersion));
+    routed.primary[10] = reinterpret_cast<void *>(&A::GetFileUserVersion);
     std::mt19937 rng(0x124);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -353,7 +377,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields124, 0x9ab940)
             return 0;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            Obj(self)->GetFileUserVersion(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
+            Obj(self)->cGZDBSegmentPackedFile::GetFileUserVersion(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
             return 0;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -371,7 +395,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields104, 0x9ac7c0)
     auto orig = ctx.Original<VoidPtrsFn>(0x9ac7c0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[11] = Addr(static_cast<VoidPtrsMember>(&cGZDBSegmentPackedFile::GetUserVersion));
+    routed.primary[11] = reinterpret_cast<void *>(&A::GetUserVersion);
     std::mt19937 rng(0x104);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -380,7 +404,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields104, 0x9ac7c0)
             return 0;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            Obj(self)->GetUserVersion(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
+            Obj(self)->cGZDBSegmentPackedFile::GetUserVersion(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
             return 0;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -398,13 +422,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetFields104, 0x9b0200)
     auto orig = ctx.Original<VoidU32U32Fn>(0x9b0200);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[12] = Addr(static_cast<VoidU32U32Member>(&cGZDBSegmentPackedFile::SetUserVersion));
+    routed.primary[12] = reinterpret_cast<void *>(&A::SetUserVersion);
     std::mt19937 rng(0x1040);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t a1 = PickWord(rng), a2 = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, a1, a2); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetUserVersion(a1, a2); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetUserVersion(a1, a2); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32U32Fn>(self, 12)(self, a1, a2);
             return 0;
@@ -419,13 +443,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetField17C, 0x9b01b0)
     auto orig = ctx.Original<BoolU32Fn>(0x9b01b0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[15] = Addr(static_cast<BoolU32Member>(&cGZDBSegmentPackedFile::SetOptions));
+    routed.primary[15] = reinterpret_cast<void *>(&A::SetOptions);
     std::mt19937 rng(0x17c);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t v = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, v); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SetOptions(v); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SetOptions(v); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolU32Fn>(self, 15)(self, v); });
         Compare(ctx, "SetOptions", a, b, c);
     }
@@ -437,7 +461,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetFloat180, 0x9b0190)
     auto orig = ctx.Original<VoidFloatFn>(0x9b0190);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[16] = Addr(static_cast<VoidFloatMember>(&cGZDBSegmentPackedFile::SetCompactRatio));
+    routed.primary[16] = reinterpret_cast<void *>(&A::SetCompactRatio);
     std::mt19937 rng(0x180);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -445,7 +469,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetFloat180, 0x9b0190)
         float v;
         std::memcpy(&v, &bits, sizeof(v));
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, v); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetCompactRatio(v); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetCompactRatio(v); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidFloatFn>(self, 16)(self, v);
             return 0;
@@ -460,13 +484,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetByte2A, 0x9b0180)
     auto orig = ctx.Original<VoidU32Fn>(0x9b0180);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[17] = Addr(static_cast<VoidU8Member>(&cGZDBSegmentPackedFile::SetFlag2A));
+    routed.primary[17] = reinterpret_cast<void *>(&A::SetAcceptBadHoles);
     std::mt19937 rng(0x2a);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t v = PickWord(rng); // only the low byte is stored, by both
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, v); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetFlag2A(static_cast<uint8_t>(v)); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetAcceptBadHoles(static_cast<uint8_t>(v)); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 17)(self, v);
             return 0;
@@ -481,7 +505,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_AnyFlagSet, 0x1d3dd0)
     auto orig = ctx.Original<BoolFn>(0x1d3dd0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[24] = Addr(static_cast<BoolBoolMember>(&cGZDBSegmentPackedFile::IsDirty));
+    routed.primary[24] = reinterpret_cast<void *>(&A::IsDirty);
     std::mt19937 rng(0x24);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -490,7 +514,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_AnyFlagSet, 0x1d3dd0)
             s.image[at] = (rng() % 2) ? 0 : static_cast<uint8_t>(rng() % 256);
         }
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->IsDirty(); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::IsDirty(); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self, 24)(self); });
         Compare(ctx, "IsDirty", a, b, c);
     }
@@ -502,7 +526,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetField158, 0x9b0280)
     auto orig = ctx.Original<VoidU32Fn>(0x9b0280);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[26] = Addr(static_cast<VoidU32Member>(&cGZDBSegmentPackedFile::SetGroupInfo));
+    routed.primary[26] = reinterpret_cast<void *>(&A::SetGroupInfo);
     std::mt19937 rng(0x158);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -511,7 +535,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetField158, 0x9b0280)
         // Half the trials store the value already held, which must not set the flag.
         if (rng() % 2) SetWord(s, 0x158, v);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, v); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetGroupInfo(v); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetGroupInfo(v); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 26)(self, v);
             return 0;
@@ -526,13 +550,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetByte1AA, 0x9aacc0)
     auto orig = ctx.Original<BoolU32Fn>(0x9aacc0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[38] = Addr(static_cast<BoolU8Member>(&cGZDBSegmentPackedFile::SetCompressAll));
+    routed.primary[38] = reinterpret_cast<void *>(&A::SetCompressAll);
     std::mt19937 rng(0x1aa);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t v = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, v); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SetCompressAll(static_cast<uint8_t>(v)); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SetCompressAll(static_cast<uint8_t>(v)); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32Fn>(self, 38)(self, v);
         });
@@ -546,13 +570,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetByte1A8, 0x1d3ad0)
     auto orig = ctx.Original<VoidU32Fn>(0x1d3ad0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[49] = Addr(static_cast<VoidU8Member>(&cGZDBSegmentPackedFile::SetMatchFlagA));
+    routed.primary[49] = reinterpret_cast<void *>(&A::SetMatchFlagA);
     std::mt19937 rng(0x1a8);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t v = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, v); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetMatchFlagA(static_cast<uint8_t>(v)); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetMatchFlagA(static_cast<uint8_t>(v)); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 49)(self, v);
             return 0;
@@ -567,13 +591,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetByte1A9, 0x1d3ab0)
     auto orig = ctx.Original<VoidU32Fn>(0x1d3ab0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[50] = Addr(static_cast<VoidU8Member>(&cGZDBSegmentPackedFile::SetMatchFlagB));
+    routed.primary[50] = reinterpret_cast<void *>(&A::SetMatchFlagB);
     std::mt19937 rng(0x1a9);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t v = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { orig(self, v); return 0; });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->SetMatchFlagB(static_cast<uint8_t>(v)); return 0; });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetMatchFlagB(static_cast<uint8_t>(v)); return 0; });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             VirtualSlot<VoidU32Fn>(self, 50)(self, v);
             return 0;
@@ -592,16 +616,7 @@ using BoolRecFn = bool(__thiscall *)(void *, const void *);
 using U32RecFn = uint32_t(__thiscall *)(void *, const void *);
 using VoidRecFn = void(__thiscall *)(void *, const void *, uint32_t, uint32_t);
 
-using BoolPtrMember = bool (cGZDBSegmentPackedFile::*)(void *);
-using BoolU32U32Member = bool (cGZDBSegmentPackedFile::*)(uint32_t, uint32_t);
-using BoolRecMember = bool (cGZDBSegmentPackedFile::*)(const uint32_t *);
-using U32RecMember = uint32_t (cGZDBSegmentPackedFile::*)(const uint32_t *);
-using VoidRecMember = void (cGZDBSegmentPackedFile::*)(const uint32_t *, uint8_t, uint32_t);
 
-using ViewBoolMember = bool (SegmentView::*)() const;
-using ViewAutoOpenMember = bool (SegmentView::*)(uint8_t, uint8_t);
-using ViewIdMember = bool (SegmentView::*)(const uint32_t *);
-using ViewQueryMember = bool (SegmentView::*)(void *, uint32_t *);
 
 // Record kinds in the call log (after the object offset and the argument).
 constexpr int64_t kFind11 = 7, kFind12 = 8, kSink16 = 9, kSlot32 = 10, kSub35 = 11, kSub46 = 12;
@@ -683,11 +698,6 @@ void SetPointer(Scene &s, size_t at, const void *p)
     SetWord(s, at, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)));
 }
 
-void *AsPointer(uint32_t v)
-{
-    return reinterpret_cast<void *>(static_cast<uintptr_t>(v));
-}
-
 // The record the store answers with: the record at kHit, or none (a quarter of the trials). Its +8 word
 // is random and its +4 word equals the masked +8 a third of the time, the edge of the ">" comparisons.
 void PickFind(Scene &s, std::mt19937 &rng)
@@ -714,7 +724,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetPath, 0x9b0230)
     auto orig = ctx.Original<BoolPtrFn>(0x9b0230);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[9] = Addr(static_cast<BoolPtrMember>(&cGZDBSegmentPackedFile::SetPath));
+    routed.primary[9] = reinterpret_cast<void *>(&A::SetPath);
     std::mt19937 rng(0x9b0);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -722,7 +732,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetPath, 0x9b0230)
         SetPointer(s, 0x38, gSink38Tab);
         void *path = AsPointer(PickWord(rng));
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, path); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SetPath(path); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SetPath(*static_cast<const cIGZString *>(path)); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrFn>(self, 9)(self, path);
         });
@@ -736,7 +746,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetPair, 0x9b0100)
     auto orig = ctx.Original<BoolU32U32Fn>(0x9b0100);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[14] = Addr(static_cast<BoolU32U32Member>(&cGZDBSegmentPackedFile::SetBuffering));
+    routed.primary[14] = reinterpret_cast<void *>(&A::SetBuffering);
     std::mt19937 rng(0x9b1);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -744,7 +754,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetPair, 0x9b0100)
         gSlot32Ret = rng() % 2;
         uint32_t a1 = PickWord(rng), a2 = PickWord(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, a1, a2); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->SetBuffering(a1, a2); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SetBuffering(a1, a2); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32U32Fn>(self, 14)(self, a1, a2);
         });
@@ -758,14 +768,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_CompareRecord, 0x9ac9b0)
     auto orig = ctx.Original<BoolRecFn>(0x9ac9b0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[41] = Addr(static_cast<BoolRecMember>(&cGZDBSegmentPackedFile::IsRecordCompressed));
+    routed.primary[41] = reinterpret_cast<void *>(&A::IsRecordCompressed);
     std::mt19937 rng(0x41);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetupStore(s);
         PickFind(s, rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kRecIn); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->IsRecordCompressed(reinterpret_cast<uint32_t *>(self + kRecIn)); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::IsRecordCompressed(reinterpret_cast<uint32_t *>(self + kRecIn)); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolRecFn>(self, 41)(self, self + kRecIn);
         });
@@ -779,7 +789,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_StoreRecord, 0x9b02c0)
     auto orig = ctx.Original<VoidRecFn>(0x9b02c0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[42] = Addr(static_cast<VoidRecMember>(&cGZDBSegmentPackedFile::SetRecordFullSize));
+    routed.primary[42] = reinterpret_cast<void *>(&A::SetRecordFullSize);
     std::mt19937 rng(0x42);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -791,7 +801,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_StoreRecord, 0x9b02c0)
             return 0;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            Obj(self)->SetRecordFullSize(reinterpret_cast<uint32_t *>(self + kRecIn), static_cast<uint8_t>(useArg), value);
+            Obj(self)->cGZDBSegmentPackedFile::SetRecordFullSize(reinterpret_cast<uint32_t *>(self + kRecIn), static_cast<uint8_t>(useArg), value);
             return 0;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
@@ -808,7 +818,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_LookupRecord, 0x9ab8c0)
     auto orig = ctx.Original<U32RecFn>(0x9ab8c0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[43] = Addr(static_cast<U32RecMember>(&cGZDBSegmentPackedFile::GetCompressedStoredSize));
+    routed.primary[43] = reinterpret_cast<void *>(&A::GetCompressedStoredSize);
     std::mt19937 rng(0x43);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -816,7 +826,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_LookupRecord, 0x9ab8c0)
         PickFind(s, rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kRecIn); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return Obj(self)->GetCompressedStoredSize(reinterpret_cast<uint32_t *>(self + kRecIn));
+            return Obj(self)->cGZDBSegmentPackedFile::GetCompressedStoredSize(reinterpret_cast<uint32_t *>(self + kRecIn));
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<U32RecFn>(self, 43)(self, self + kRecIn);
@@ -831,7 +841,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_RecordFlag, 0x9ad660)
     auto orig = ctx.Original<BoolRecFn>(0x9ad660);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[52] = Addr(static_cast<BoolRecMember>(&cGZDBSegmentPackedFile::GetRecordFlag));
+    routed.primary[52] = reinterpret_cast<void *>(&A::GetRecordFlag);
     std::mt19937 rng(0x52);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -839,7 +849,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_RecordFlag, 0x9ad660)
         PickFind(s, rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kRecIn); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return Obj(self)->GetRecordFlag(reinterpret_cast<uint32_t *>(self + kRecIn));
+            return Obj(self)->cGZDBSegmentPackedFile::GetRecordFlag(reinterpret_cast<uint32_t *>(self + kRecIn));
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolRecFn>(self, 52)(self, self + kRecIn);
@@ -856,14 +866,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_IsOpen, 0x9ad650)
     auto orig = ctx.Original<BoolFn>(0x9ad650);
     Tables plain = WithSubFakes(MakeTables(ctx));
     Tables routed = WithSubFakes(MakeTables(ctx));
-    routed.sub[7] = Addr(static_cast<ViewBoolMember>(&SegmentView::IsOpen));
+    routed.sub[7] = reinterpret_cast<void *>(&A::IsOpen);
     std::mt19937 rng(0x7e);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         s.image[0x24] = PickFlag(rng);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<SegmentView *>(self + 4)->IsOpen();
+            return Hooked(&A::IsOpen, self + 4);
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self + 4, 7)(self + 4); });
         Compare(ctx, "IsOpen", a, b, c);
@@ -876,14 +886,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_IsWritable, 0x1d3e10)
     auto orig = ctx.Original<BoolFn>(0x1d3e10);
     Tables plain = WithSubFakes(MakeTables(ctx));
     Tables routed = WithSubFakes(MakeTables(ctx));
-    routed.sub[8] = Addr(static_cast<ViewBoolMember>(&SegmentView::IsWritable));
+    routed.sub[8] = reinterpret_cast<void *>(&A::IsWritable);
     std::mt19937 rng(0x8e);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         // The dword at +0x24 (sub +0x20): bit 1 decides, and the bytes above it must not matter.
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<SegmentView *>(self + 4)->IsWritable();
+            return Hooked(&A::IsWritable, self + 4);
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolFn>(self + 4, 8)(self + 4); });
         Compare(ctx, "IsWritable", a, b, c);
@@ -896,14 +906,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_AutoOpen, 0x9a8030)
     auto orig = ctx.Original<BoolU32U32Fn>(0x9a8030);
     Tables plain = WithSubFakes(MakeTables(ctx));
     Tables routed = WithSubFakes(MakeTables(ctx));
-    routed.sub[6] = Addr(static_cast<ViewAutoOpenMember>(&SegmentView::AutoOpen));
+    routed.sub[6] = reinterpret_cast<void *>(&A::AutoOpen);
     std::mt19937 rng(0x6a);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         uint32_t state = PickWord(rng), flag = PickWord(rng); // only the low bytes are stored
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, state, flag); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<SegmentView *>(self + 4)->AutoOpen(static_cast<uint8_t>(state), static_cast<uint8_t>(flag));
+            return Hooked(&A::AutoOpen, self + 4, static_cast<uint8_t>(state), static_cast<uint8_t>(flag));
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolU32U32Fn>(self + 4, 6)(self + 4, state, flag);
@@ -918,14 +928,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_SetSegmentID, 0x9b0350)
     auto orig = ctx.Original<BoolPtrFn>(0x9b0350);
     Tables plain = WithSubFakes(MakeTables(ctx));
     Tables routed = WithSubFakes(MakeTables(ctx));
-    routed.sub[16] = Addr(static_cast<ViewIdMember>(&SegmentView::SetSegmentID));
+    routed.sub[16] = reinterpret_cast<void *>(&A::SetSegmentID);
     std::mt19937 rng(0x1d);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetWord(s, kDst, PickWord(rng)); // the ID the caller points at
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4, self + kDst); });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<SegmentView *>(self + 4)->SetSegmentID(reinterpret_cast<uint32_t *>(self + kDst));
+            return Hooked(&A::SetSegmentID, self + 4, reinterpret_cast<uint32_t *>(self + kDst));
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrFn>(self + 4, 16)(self + 4, self + kDst);
@@ -940,7 +950,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Query47, 0x9a9850)
     auto orig = ctx.Original<BoolPtrOutFn>(0x9a9850);
     Tables plain = WithSubFakes(MakeTables(ctx));
     Tables routed = WithSubFakes(MakeTables(ctx));
-    routed.sub[47] = Addr(static_cast<ViewQueryMember>(&SegmentView::DoGetRecordChangeID));
+    routed.sub[47] = reinterpret_cast<void *>(&A::DoGetRecordChangeID);
     std::mt19937 rng(0x47);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -952,7 +962,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Query47, 0x9a9850)
             return orig(self + 4, arg, reinterpret_cast<uint32_t *>(self + kDst));
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            return reinterpret_cast<SegmentView *>(self + 4)->DoGetRecordChangeID(arg, reinterpret_cast<uint32_t *>(self + kDst));
+            return Hooked(&A::DoGetRecordChangeID, self + 4, arg, reinterpret_cast<uint32_t *>(self + kDst));
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
             return VirtualSlot<BoolPtrOutFn>(self + 4, 47)(self + 4, arg, reinterpret_cast<uint32_t *>(self + kDst));
@@ -968,7 +978,6 @@ constexpr size_t kNew = 0x2f0;   // the 12 bytes at the returned pointer (kBytes
 constexpr int64_t kOwnerRef = 13;
 
 using BoolPtrPtrFn = bool(__thiscall *)(void *, void *, void **);
-using CreateMember = bool (cGZDBSegmentPackedFile::*)(void *, void **);
 
 void *gOwnerTab[64];
 
@@ -988,7 +997,10 @@ void CaptureObject(uint8_t *self)
     void *r;
     std::memcpy(&r, self + kDst, sizeof(r));
     uint32_t flag = r != nullptr ? 1 : 0;
-    if (r != nullptr) std::memcpy(self + kNew, r, 12);
+    if (r != nullptr) {
+        std::memcpy(self + kNew, r, 12);
+        vtpair::ToGameWords(self + kNew, 12); // our file table word reads as the game's
+    }
     std::memcpy(self + kDst, &flag, sizeof(flag));
 }
 
@@ -1001,7 +1013,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_CreateRecordFile, 0x9ac940)
     auto orig = ctx.Original<BoolPtrPtrFn>(0x9ac940);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[20] = Addr(static_cast<CreateMember>(&cGZDBSegmentPackedFile::CreateRecordFile));
+    routed.primary[20] = reinterpret_cast<void *>(&A::CreateRecordFile);
     std::mt19937 rng(0x14);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1013,17 +1025,23 @@ DIFF_TEST(cGZDBSegmentPackedFile_CreateRecordFile, 0x9ac940)
                       : pick == 1 ? AsPointer(4)
                                   : static_cast<void *>(gArena + kOwner + 4);
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            bool ok = orig(self, owner, reinterpret_cast<void **>(self + kDst));
+            void *out = nullptr;
+            bool ok = orig(self, owner, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
             CaptureObject(self);
             return ok;
         });
         auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t {
-            bool ok = Obj(self)->CreateRecordFile(owner, reinterpret_cast<void **>(self + kDst));
+            void *out = nullptr;
+            bool ok = Obj(self)->cGZDBSegmentPackedFile::CreateRecordFile(owner, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
             CaptureObject(self);
             return ok;
         });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t {
-            bool ok = VirtualSlot<BoolPtrPtrFn>(self, 20)(self, owner, reinterpret_cast<void **>(self + kDst));
+            void *out = nullptr;
+            bool ok = VirtualSlot<BoolPtrPtrFn>(self, 20)(self, owner, &out);
+            std::memcpy(self + kDst, &out, sizeof(out));
             CaptureObject(self);
             return ok;
         });
@@ -1043,19 +1061,6 @@ using TreeFindFn = void **(__thiscall *)(void *, void **, const uint32_t *);
 using CtorFn = void *(__thiscall *)(void *);
 using BoolU32U32U32Fn = bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
 
-using GetPtrsMember = bool (cGZDBSegmentPackedFile::*)(uint32_t *, uint32_t *);
-using KeyMember = bool (cGZDBSegmentPackedFile::*)(const uint32_t *);
-using IoMember = bool (cGZDBSegmentPackedFile::*)(void *, uint32_t, uint32_t);
-using WriteMember = bool (cGZDBSegmentPackedFile::*)(const void *, uint32_t, uint32_t);
-using SeekMember = bool (cGZDBSegmentPackedFile::*)(uint32_t);
-using RecU32Member = uint32_t (cGZDBSegmentPackedFile::*)(const uint32_t *);
-using ViewQiMember = bool (SegmentView::*)(uint32_t, void **);
-using ViewU32Member = uint32_t (SegmentView::*)();
-using ViewBoolMember2 = bool (SegmentView::*)();
-using ViewPathMember = void (SegmentView::*)(cIGZString *);
-using ViewSetPathMember = bool (SegmentView::*)(void *);
-using ViewGetIdMember = uint32_t (SegmentView::*)() const;
-using ViewVoidMember = void (SegmentView::*)();
 
 constexpr int64_t kOpen = 20, kSeek = 21, kRead14 = 22, kRead15 = 23, kWrite16 = 24, kClose9 = 25, kShutdown5 = 26,
                   kSub33 = 27;
@@ -1207,7 +1212,7 @@ void BuildTree(std::mt19937 &rng, uint32_t n)
         node->isNil = 0;
         node->color = 0;
         for (int k = 0; k < 4; ++k) node->key[k] = KeyWord(rng);
-        node->value = rng();
+        node->record = reinterpret_cast<cGZDBRecordPackedFile *>(static_cast<uintptr_t>(rng()));
         if (head->parent == head) {
             head->parent = node;
             node->parent = head;
@@ -1259,7 +1264,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields130, 0x9ac770)
     auto orig = ctx.Original<BoolPtrsFn>(0x9ac770);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.primary[13] = Addr(static_cast<GetPtrsMember>(&cGZDBSegmentPackedFile::GetDates));
+    routed.primary[13] = reinterpret_cast<void *>(&A::GetDates);
     std::mt19937 rng(0x13);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -1269,7 +1274,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_GetFields130, 0x9ac770)
                  return orig(self, reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
              },
              [&](uint8_t *self) -> uint64_t {
-                 return Obj(self)->GetDates(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
+                 return Obj(self)->cGZDBSegmentPackedFile::GetDates(reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
              },
              [&](uint8_t *self) -> uint64_t {
                  return VirtualSlot<BoolPtrsFn>(self, 13)(self, reinterpret_cast<uint32_t *>(self + kDst), reinterpret_cast<uint32_t *>(self + kDst + 4));
@@ -1283,14 +1288,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_LookupWord1, 0x9acac0)
     auto orig = ctx.Original<U32RecFn>(0x9acac0);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.primary[27] = Addr(static_cast<RecU32Member>(&cGZDBSegmentPackedFile::GetRecordStoredSize));
+    routed.primary[27] = reinterpret_cast<void *>(&A::GetRecordStoredSize);
     std::mt19937 rng(0x27);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
         PickBehaviour(s, rng);
         Trio(ctx, "GetRecordStoredSize", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self, self + kRecIn); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->GetRecordStoredSize(reinterpret_cast<uint32_t *>(self + kRecIn)); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::GetRecordStoredSize(reinterpret_cast<uint32_t *>(self + kRecIn)); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<U32RecFn>(self, 27)(self, self + kRecIn); });
     }
 }
@@ -1301,14 +1306,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_LookupWord0, 0x9aca40)
     auto orig = ctx.Original<U32RecFn>(0x9aca40);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.primary[30] = Addr(static_cast<RecU32Member>(&cGZDBSegmentPackedFile::GetRecordOffset));
+    routed.primary[30] = reinterpret_cast<void *>(&A::GetRecordOffset);
     std::mt19937 rng(0x30);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
         PickBehaviour(s, rng);
         Trio(ctx, "GetRecordOffset", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self, self + kRecIn); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->GetRecordOffset(reinterpret_cast<uint32_t *>(self + kRecIn)); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::GetRecordOffset(reinterpret_cast<uint32_t *>(self + kRecIn)); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<U32RecFn>(self, 30)(self, self + kRecIn); });
     }
 }
@@ -1319,7 +1324,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SeekTo, 0x9afa50)
     auto orig = ctx.Original<BoolU32Fn>(0x9afa50);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.primary[55] = Addr(static_cast<SeekMember>(&cGZDBSegmentPackedFile::SeekTo));
+    routed.primary[55] = reinterpret_cast<void *>(&A::SeekTo);
     std::mt19937 rng(0x55);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -1327,7 +1332,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SeekTo, 0x9afa50)
         uint32_t offset = PickWord(rng);
         Trio(ctx, "SeekTo", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self, offset); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->SeekTo(offset); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::SeekTo(offset); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolU32Fn>(self, 55)(self, offset); });
     }
 }
@@ -1335,13 +1340,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SeekTo, 0x9afa50)
 namespace {
 
 // The three read/write slots differ in the file slot they use and the state they need.
-template <int Slot, typename Member, typename Call>
-void IoTest(difftest::Context &ctx, const char *name, uint32_t rva, Member member, uint32_t seed, Call callOurs)
+template <int Slot, typename Call>
+void IoTest(difftest::Context &ctx, const char *name, uint32_t rva, void *adapter, uint32_t seed, Call callOurs)
 {
     auto orig = ctx.Original<IoFn>(rva);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.primary[Slot] = Addr(member);
+    routed.primary[Slot] = adapter;
     std::mt19937 rng(seed);
     for (int i = 0; i < 400; ++i) {
         Scene s = MakeScene(rng);
@@ -1360,22 +1365,22 @@ void IoTest(difftest::Context &ctx, const char *name, uint32_t rva, Member membe
 DIFF_TEST(cGZDBSegmentPackedFile_ReadAt, 0x9af1a0)
 {
     InitFileFakes();
-    IoTest<56>(ctx, "ReadAt", 0x9af1a0, &cGZDBSegmentPackedFile::ReadAt, 0x56,
-               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->ReadAt(b, o, l); });
+    IoTest<56>(ctx, "ReadAt", 0x9af1a0, reinterpret_cast<void *>(&A::ReadAt), 0x56,
+               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->cGZDBSegmentPackedFile::ReadAt(b, o, l); });
 }
 
 DIFF_TEST(cGZDBSegmentPackedFile_ReadCountedAt, 0x9af220)
 {
     InitFileFakes();
-    IoTest<57>(ctx, "ReadCountedAt", 0x9af220, &cGZDBSegmentPackedFile::ReadCountedAt, 0x57,
-               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->ReadCountedAt(b, o, reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(l))); });
+    IoTest<57>(ctx, "ReadCountedAt", 0x9af220, reinterpret_cast<void *>(&A::ReadCountedAt), 0x57,
+               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->cGZDBSegmentPackedFile::ReadCountedAt(b, o, reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(l))); });
 }
 
 DIFF_TEST(cGZDBSegmentPackedFile_WriteAt, 0x9b18d0)
 {
     InitFileFakes();
-    IoTest<58>(ctx, "WriteAt", 0x9b18d0, &cGZDBSegmentPackedFile::WriteAt, 0x58,
-               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->WriteAt(b, o, l); });
+    IoTest<58>(ctx, "WriteAt", 0x9b18d0, reinterpret_cast<void *>(&A::WriteAt), 0x58,
+               [](cGZDBSegmentPackedFile *f, void *b, uint32_t o, uint32_t l) { return f->cGZDBSegmentPackedFile::WriteAt(b, o, l); });
 }
 
 DIFF_TEST(cGZDBSegmentPackedFile_KeyTreeFind, 0x9b2bf0)
@@ -1387,18 +1392,15 @@ DIFF_TEST(cGZDBSegmentPackedFile_KeyTreeFind, 0x9b2bf0)
         BuildTree(rng, n);
         uint32_t key[4];
         PickSearchKey(rng, n, key);
-        void *outA[1], *outB[1];
-        outA[0] = outB[0] = nullptr;
+        void *outA[1] = {nullptr};
+        KeyTreeNode *outB[1] = {nullptr};
         // The tree is the head pointer and the count; `this` is the address of the head pointer.
-        struct {
-            KeyTreeNode *head;
-            uint32_t size;
-        } tree = {TreeNode(0), n};
+        KeyTree tree = {TreeNode(0), n};
         void **ra = orig(&tree, outA, key);
-        KeyTreeNode **rb = reinterpret_cast<KeyTree *>(&tree)->Find(reinterpret_cast<KeyTreeNode **>(outB), key);
+        KeyTreeNode **rb = tree.Find(outB, key);
         ++ctx.cases;
         if (ra != outA) ctx.Fail("KeyTreeFind trial %d: the original does not return out", i);
-        if (rb != reinterpret_cast<KeyTreeNode **>(outB)) ctx.Fail("KeyTreeFind trial %d: ours does not return out", i);
+        if (rb != outB) ctx.Fail("KeyTreeFind trial %d: ours does not return out", i);
         if (outA[0] != outB[0]) ctx.Fail("KeyTreeFind trial %d (n=%u): original found %p, ours %p", i, n, outA[0], outB[0]);
     }
 }
@@ -1409,7 +1411,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ContainsKey, 0x9ad6f0)
     auto orig = ctx.Original<BoolKeyFn>(0x9ad6f0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[19] = Addr(static_cast<KeyMember>(&cGZDBSegmentPackedFile::IsRecordOpen));
+    routed.primary[19] = reinterpret_cast<void *>(&A::IsRecordOpen);
     std::mt19937 rng(0x19);
     for (int i = 0; i < 600; ++i) {
         Scene s = MakeScene(rng);
@@ -1420,7 +1422,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_ContainsKey, 0x9ad6f0)
         PickSearchKey(rng, n, key);
         Trio(ctx, "IsRecordOpen", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self, key); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->IsRecordOpen(key); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::IsRecordOpen(key); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolKeyFn>(self, 19)(self, key); });
     }
 }
@@ -1433,7 +1435,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubQueryInterface, 0x9adac7)
     auto orig = ctx.Original<QueryFn>(0x9adac7);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[0] = Addr(static_cast<ViewQiMember>(&SegmentView::QueryInterface));
+    routed.sub[0] = SegmentSlot(0);
     static const uint32_t ids[] = {0x286d4a6a, 0x656b8f0c, 1, 0, 2, 0xffffffff};
     std::mt19937 rng(0xadac7);
     for (int i = 0; i < 300; ++i) {
@@ -1441,12 +1443,23 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubQueryInterface, 0x9adac7)
         uint32_t id = (rng() % 4 == 0) ? PickWord(rng) : ids[rng() % 6];
         SetWord(s, kDst, kUnchangedOut);
         Trio(ctx, "SubQueryInterface", plain, routed, s,
-             [&](uint8_t *self) -> uint64_t { return orig(self + 4, id, reinterpret_cast<void **>(self + kDst)); },
              [&](uint8_t *self) -> uint64_t {
-                 return reinterpret_cast<SegmentView *>(self + 4)->QueryInterface(id, reinterpret_cast<void **>(self + kDst));
+                 void *out = AsPointer(kUnchangedOut);
+                 uint64_t ret = orig(self + 4, id, &out);
+                 std::memcpy(self + kDst, &out, sizeof(out));
+                 return ret;
              },
              [&](uint8_t *self) -> uint64_t {
-                 return VirtualSlot<QueryFn>(self + 4, 0)(self + 4, id, reinterpret_cast<void **>(self + kDst));
+                 void *out = AsPointer(kUnchangedOut);
+                 uint64_t ret = ViaThunk(&A::QueryInterface, 0, self + 4, id, &out);
+                 std::memcpy(self + kDst, &out, sizeof(out));
+                 return ret;
+             },
+             [&](uint8_t *self) -> uint64_t {
+                 void *out = AsPointer(kUnchangedOut);
+                 uint64_t ret = VirtualSlot<QueryFn>(self + 4, 0)(self + 4, id, &out);
+                 std::memcpy(self + kDst, &out, sizeof(out));
+                 return ret;
              });
     }
 }
@@ -1457,14 +1470,14 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubRelease, 0x9af988)
     auto orig = ctx.Original<ReleaseFn>(0x9af988);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[2] = Addr(static_cast<ViewU32Member>(&SegmentView::Release));
+    routed.sub[2] = SegmentSlot(2);
     std::mt19937 rng(0xaf988);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
         SetWord(s, 8, rng() % 2 ? PickWord(rng) : static_cast<uint32_t>(rng() % 3));
         Trio(ctx, "SubRelease", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self + 4); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->Release(); },
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::Release, 2, self + 4); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<ReleaseFn>(self + 4, 2)(self + 4); });
     }
 }
@@ -1482,12 +1495,12 @@ DIFF_TEST(cGZDBSegmentPackedFile_AddRef, 0x9a7d10)
         // Primary slot 1 (0x9a7d10), then the subobject's (0x9a7d18): both add one to the count at +8.
         Trio(ctx, "AddRef", plain, plain, s,
              [&](uint8_t *self) -> uint64_t { return orig(self); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->AddRef(); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->AddRef(); });
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::AddRef(); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::AddRef(); });
         Trio(ctx, "SubAddRef", plain, plain, s,
              [&](uint8_t *self) -> uint64_t { return origSub(self + 4); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->AddRef(); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->AddRef(); });
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::AddRef, 1, self + 4); },
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::AddRef, 1, self + 4); });
     }
 }
 
@@ -1503,12 +1516,12 @@ DIFF_TEST(cGZDBSegmentPackedFile_Init, 0x9ad210)
         s.image[0x1c] = (rng() % 2) ? 0 : static_cast<uint8_t>(rng());
         Trio(ctx, "Init", plain, plain, s,
              [&](uint8_t *self) -> uint64_t { return orig(self); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->Init(); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->Init(); });
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::Init(); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::Init(); });
         Trio(ctx, "SubInit", plain, plain, s,
              [&](uint8_t *self) -> uint64_t { return origSub(self + 4); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->Init(); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->Init(); });
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::Init, 3, self + 4); },
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::Init, 3, self + 4); });
     }
 }
 
@@ -1518,7 +1531,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubGetPath, 0x1d3b5e)
     auto orig = ctx.Original<VoidPtrFn>(0x1d3b5e);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[11] = Addr(static_cast<ViewPathMember>(&SegmentView::GetPath));
+    routed.sub[11] = SegmentSlot(11);
     std::mt19937 rng(0x1d3b5e);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1533,7 +1546,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubGetPath, 0x1d3b5e)
         }
         Trio(ctx, "SubGetPath", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { orig(self + 4, self + kStr); return 0; },
-             [&](uint8_t *self) -> uint64_t { reinterpret_cast<SegmentView *>(self + 4)->GetPath(reinterpret_cast<cIGZString *>(self + kStr)); return 0; },
+             [&](uint8_t *self) -> uint64_t { ViaThunk(&A::GetPath, 11, self + 4, reinterpret_cast<cIGZString *>(self + kStr)); return 0; },
              [&](uint8_t *self) -> uint64_t { VirtualSlot<VoidPtrFn>(self + 4, 11)(self + 4, self + kStr); return 0; });
     }
 }
@@ -1544,7 +1557,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubSetPath, 0x1d450d)
     auto orig = ctx.Original<BoolPtrFn>(0x1d450d);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[12] = Addr(static_cast<ViewSetPathMember>(&SegmentView::SetPath));
+    routed.sub[12] = SegmentSlot(12);
     std::mt19937 rng(0x1d450d);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1553,7 +1566,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubSetPath, 0x1d450d)
         void *path = AsPointer(PickWord(rng));
         Trio(ctx, "SubSetPath", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self + 4, path); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->SetPath(path); },
+             [&](uint8_t *self) -> uint64_t { return ViaThunk(&A::SetPath, 12, self + 4, path); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolPtrFn>(self + 4, 12)(self + 4, path); });
     }
 }
@@ -1564,13 +1577,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubGetSegmentID, 0x147d00)
     auto orig = ctx.Original<RefFn>(0x147d00);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.sub[15] = Addr(static_cast<ViewGetIdMember>(&SegmentView::GetSegmentID));
+    routed.sub[15] = reinterpret_cast<void *>(&A::GetSegmentID);
     std::mt19937 rng(0x147d00);
     for (int i = 0; i < 100; ++i) {
         Scene s = MakeScene(rng);
         Trio(ctx, "SubGetSegmentID", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return orig(self + 4); },
-             [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->GetSegmentID(); },
+             [&](uint8_t *self) -> uint64_t { return Hooked(&A::GetSegmentID, self + 4); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self + 4, 15)(self + 4); });
     }
 }
@@ -1581,7 +1594,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubDelete, 0x9aadc0)
     auto orig = ctx.Original<VoidFn>(0x9aadc0);
     Tables plain = WithOpenFakes(MakeTables(ctx));
     Tables routed = WithOpenFakes(MakeTables(ctx));
-    routed.sub[34] = Addr(static_cast<ViewVoidMember>(&SegmentView::Delete));
+    routed.sub[34] = reinterpret_cast<void *>(&A::Destroy);
     std::mt19937 rng(0xaadc0);
     for (int i = 0; i < 300; ++i) {
         Scene s = MakeScene(rng);
@@ -1589,7 +1602,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_SubDelete, 0x9aadc0)
         s.image[0x1c] = (rng() % 2) ? 0 : static_cast<uint8_t>(rng());
         Trio(ctx, "SubDelete", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { orig(self + 4); return 0; },
-             [&](uint8_t *self) -> uint64_t { reinterpret_cast<SegmentView *>(self + 4)->Delete(); return 0; },
+             [&](uint8_t *self) -> uint64_t { Hooked(&A::Destroy, self + 4); return 0; },
              [&](uint8_t *self) -> uint64_t { VirtualSlot<VoidFn>(self + 4, 34)(self + 4); return 0; });
     }
 }
@@ -1605,12 +1618,12 @@ DIFF_TEST(cGZDBSegmentPackedFile_SmallSlots, 0x254bc0)
     auto no46 = ctx.Original<BoolU32U32U32Fn>(0x1474a0);
     Tables plain = MakeTables(ctx);
     Tables routed = MakeTables(ctx);
-    routed.primary[3] = Addr(static_cast<void *(cGZDBSegmentPackedFile::*)()>(&cGZDBSegmentPackedFile::AsPersistDBSegment));
-    routed.primary[6] = Addr(static_cast<uint32_t (cGZDBSegmentPackedFile::*)()>(&cGZDBSegmentPackedFile::GetBaseOffset));
-    routed.primary[18] = Addr(static_cast<VoidU8Member>(&cGZDBSegmentPackedFile::SetCreateIfMissing));
-    routed.primary[22] = Addr(static_cast<void *(cGZDBSegmentPackedFile::*)()>(&cGZDBSegmentPackedFile::GetFile));
-    routed.primary[25] = Addr(static_cast<uint32_t (cGZDBSegmentPackedFile::*)()>(&cGZDBSegmentPackedFile::GetGroupInfo));
-    routed.primary[46] = Addr(static_cast<bool (cGZDBSegmentPackedFile::*)(uint32_t, uint32_t, uint32_t)>(&cGZDBSegmentPackedFile::Reserved46));
+    routed.primary[3] = reinterpret_cast<void *>(&A::AsPersistDBSegment);
+    routed.primary[6] = reinterpret_cast<void *>(&A::GetBaseOffset);
+    routed.primary[18] = reinterpret_cast<void *>(&A::SetCreateIfMissing);
+    routed.primary[22] = reinterpret_cast<void *>(&A::GetFile);
+    routed.primary[25] = reinterpret_cast<void *>(&A::GetGroupInfo);
+    routed.primary[46] = static_cast<void *const *>(cGZDBSegmentPackedFile::OwnVTable())[46]; // shared 0x1474a0, not hooked: ours from our table
     std::mt19937 rng(0x254);
     for (int i = 0; i < 200; ++i) {
         Scene s = MakeScene(rng);
@@ -1618,28 +1631,28 @@ DIFF_TEST(cGZDBSegmentPackedFile_SmallSlots, 0x254bc0)
         auto off = [](uintptr_t p) -> uint64_t { return static_cast<uint64_t>(p) - reinterpret_cast<uintptr_t>(gArena); };
         Trio(ctx, "AsPersistDBSegment", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return off(getSub(self)); },
-             [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(Obj(self)->AsPersistDBSegment())); },
+             [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(Obj(self)->cGZDBSegmentPackedFile::AsPersistDBSegment())); },
              [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(VirtualSlot<void *(__thiscall *)(void *)>(self, 3)(self))); });
         Trio(ctx, "GetBaseOffset", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return getF4(self); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->GetBaseOffset(); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::GetBaseOffset(); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self, 6)(self); });
         Trio(ctx, "SetCreateIfMissing", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { setB(self, v); return 0; },
-             [&](uint8_t *self) -> uint64_t { Obj(self)->SetCreateIfMissing(static_cast<uint8_t>(v)); return 0; },
+             [&](uint8_t *self) -> uint64_t { Obj(self)->cGZDBSegmentPackedFile::SetCreateIfMissing(static_cast<uint8_t>(v)); return 0; },
              [&](uint8_t *self) -> uint64_t { VirtualSlot<VoidU32Fn>(self, 18)(self, v); return 0; });
         Trio(ctx, "GetFile", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return off(getFile(self)); },
-             [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(Obj(self)->GetFile())); },
+             [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(Obj(self)->cGZDBSegmentPackedFile::GetFile())); },
              [&](uint8_t *self) -> uint64_t { return off(reinterpret_cast<uintptr_t>(VirtualSlot<void *(__thiscall *)(void *)>(self, 22)(self))); });
         Trio(ctx, "GetGroupInfo", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return get158(self); },
-             [&](uint8_t *self) -> uint64_t { return Obj(self)->GetGroupInfo(); },
+             [&](uint8_t *self) -> uint64_t { return Obj(self)->cGZDBSegmentPackedFile::GetGroupInfo(); },
              [&](uint8_t *self) -> uint64_t { return VirtualSlot<RefFn>(self, 25)(self); });
         // The original clears al only; the rest of eax is not part of the result.
         Trio(ctx, "Reserved46", plain, routed, s,
              [&](uint8_t *self) -> uint64_t { return static_cast<uint8_t>(no46(self, v, v + 1, v + 2)); },
-             [&](uint8_t *self) -> uint64_t { return static_cast<uint8_t>(Obj(self)->Reserved46(v, v + 1, v + 2)); },
+             [&](uint8_t *self) -> uint64_t { return static_cast<uint8_t>(Obj(self)->cGZDBSegmentPackedFile::Reserved46(v, v + 1, v + 2)); },
              [&](uint8_t *self) -> uint64_t { return static_cast<uint8_t>(VirtualSlot<BoolU32U32U32Fn>(self, 46)(self, v, v + 1, v + 2)); });
     }
 }
@@ -1718,7 +1731,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Construct, 0x9a6ed0)
         gMallocSizes.clear();
         void *ra = orig(a);
         std::vector<uint32_t> requested = gMallocSizes;
-        void *rb = reinterpret_cast<cGZDBSegmentPackedFile *>(b)->Construct();
+        void *rb = new (b) cGZDBSegmentPackedFile();
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct seed %u: does not return this", seed);
         if (requested != std::vector<uint32_t>{0x24, 0x18, 0x18, 0x18}) ctx.Fail("Construct seed %u: unexpected requests from the original", seed);
@@ -1752,9 +1765,8 @@ DIFF_TEST(cGZDBSegmentPackedFile_Construct, 0x9a6ed0)
             da.push_back(ChunkSize(requested[k]));
             db.push_back(Word(nb, static_cast<size_t>(-4)) & ~7u);
         }
-        if (da != db) {
-            size_t at = 0;
-            while (at < da.size() && da[at] == db[at]) ++at;
+        if (!vtpair::SameWords(da, db)) { // a vtable pair's two tables count as the same word
+            const size_t at = vtpair::FirstDiff(da, db);
             ctx.Fail("Construct seed %u: word %zu differs (original %08x, ours %08x)", seed, at, da[at], db[at]);
         }
         for (uint8_t *o : {a, b}) {
@@ -1916,9 +1928,8 @@ DIFF_TEST(cGZDBSegmentPackedFile_HashMap32Construct, 0x9a6ad0)
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("HashMap32 Construct seed %u: does not return this", seed);
         std::vector<uint32_t> da = dump(a), db = dump(b);
-        if (da != db) {
-            size_t at = 0;
-            while (at < da.size() && da[at] == db[at]) ++at;
+        if (!vtpair::SameWords(da, db)) { // a vtable pair's two tables count as the same word
+            const size_t at = vtpair::FirstDiff(da, db);
             ctx.Fail("HashMap32 Construct seed %u: word %zu differs (original %08x, ours %08x)", seed, at, da[at], db[at]);
         }
         // Both are destroyed by the library's destructor.
@@ -1998,8 +2009,8 @@ DIFF_TEST(cGZDBSegmentPackedFile_Shutdown, 0x9b0530)
     Tables plain = MakeTables(ctx);
     plain.sub[9] = reinterpret_cast<void *>(&RecClose9);
     Tables routed = plain;
-    routed.primary[5] = Addr(static_cast<BoolBoolMember>(&cGZDBSegmentPackedFile::Shutdown));
-    routed.sub[4] = Addr(static_cast<ViewBoolMember2>(&SegmentView::Shutdown));
+    routed.primary[5] = reinterpret_cast<void *>(&A::Shutdown);
+    routed.sub[4] = SegmentSlot(4);
     std::mt19937 rng(0xb0530);
     for (int i = 0; i < 500; ++i) {
         Scene s = MakeScene(rng);
@@ -2042,7 +2053,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Shutdown, 0x9b0530)
                  void *x, *y;
                  prepare(self, &x, &y);
                  difftest::FreeRecorder rec;
-                 uint64_t r = Obj(self)->Shutdown();
+                 uint64_t r = Obj(self)->cGZDBSegmentPackedFile::Shutdown();
                  return r | freedMask(rec, x, y);
              },
              [&](uint8_t *self) -> uint64_t {
@@ -2127,7 +2138,7 @@ void BuildDtorObject(difftest::Context &ctx, bool original, uint32_t seed, DtorO
     o.mem = static_cast<uint8_t *>(::operator new(0x400)); // too big for the low-fragmentation heap
     std::memset(o.mem, 0xa5, 0x400);
     if (original) ctx.Original<Ctor>(0x9a6ed0)(o.mem);
-    else reinterpret_cast<cGZDBSegmentPackedFile *>(o.mem)->Construct();
+    else new (o.mem) cGZDBSegmentPackedFile();
     auto allocate = [&](uint32_t bytes) -> void * {
         return original ? HeapAlloc(GetProcessHeap(), 0, bytes) : RZMemory::Malloc(bytes);
     };
@@ -2142,30 +2153,74 @@ void BuildDtorObject(difftest::Context &ctx, bool original, uint32_t seed, DtorO
     }
     o.initialized = (rng() % 3) != 0;
     o.mem[0x1c] = o.initialized ? static_cast<uint8_t>(1 + rng() % 255) : 0;
+    auto *fileObj = reinterpret_cast<cGZDBSegmentPackedFile *>(o.mem);
     uint32_t cache = (rng() % 3 == 0) ? 0u : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gFakeCache));
     uint32_t ns = (rng() % 3 == 0) ? 0u : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gFakeNs));
-    std::memcpy(o.mem + 0x14, &cache, 4);
-    std::memcpy(o.mem + 0x18, &ns, 4);
+    SetWordArena(o.mem, 0x14, cache);
+    SetWordArena(o.mem, 0x18, ns);
     if (o.initialized) {
         std::mt19937 ra(rng()), rb(rng());
         o.setA = (rng() % 3 == 0) ? nullptr : MakeSetBlock(ra);
         o.setB = (rng() % 3 == 0) ? nullptr : MakeSetBlock(rb);
-        uint32_t pa = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o.setA));
-        uint32_t pb = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o.setB));
-        std::memcpy(o.mem + 0x1ac, &pa, 4);
-        std::memcpy(o.mem + 0x1b0, &pb, 4);
+        fileObj->mCompressedTypes = static_cast<IdSet *>(o.setA);
+        fileObj->mCompressedGroups = static_cast<IdSet *>(o.setB);
     }
     uint32_t len = rng() % 41;
     o.large = len > 15;
-    if (len > 0) new (o.mem + 0x3c) std::string(len, 'x');
-    // The cRZFile at +0x58 keeps its read and write buffers in vectors (at +0x70 and +0x88 of the file); the
-    // destructor frees them.
+    if (len > 0) new (&fileObj->mPath.mString) std::string(len, 'x');
+    // The cRZFile keeps its read and write buffers in vectors (at +0x70 and +0x88 of the file); the destructor frees them.
     for (int k = 0; k < 2; ++k) {
         if (rng() % 2) {
-            auto *v = new (o.mem + 0x58 + (k == 0 ? 0x70 : 0x88)) std::vector<char>(0x400);
+            auto *fileBytes = reinterpret_cast<uint8_t *>(&fileObj->mFile);
+            auto *v = new (fileBytes + (k == 0 ? 0x70 : 0x88)) std::vector<char>(0x400);
             o.fileBuffers[k] = v->data();
         }
     }
+}
+
+// ORIGINAL-BUG: DestroyTree in the original dereferences keyTree->head->parent before checking head != nullptr.
+// A null head is unreachable from normal construction (NewHeadNode dereferences its Malloc result unchecked), so
+// this checks the defensive guard across all four trees and asserts the other three heads + the object are freed
+// without crashing or double-freeing the cleared head.
+template <typename Tree>
+void CheckNullTreeHead(difftest::Context &ctx, const char *name, Tree cGZDBSegmentPackedFile::*member, uint32_t clearedSize)
+{
+    auto *obj = new cGZDBSegmentPackedFile();
+    void *allHeads[4] = {obj->mOpenRecords.head, obj->mFreeRanges.head, obj->mPendingFreeRanges.head, obj->mSpareFreeRanges.head};
+    uint32_t allSizes[4] = {0x24u, 0x18u, 0x18u, 0x18u};
+    auto &tree = obj->*member;
+    void *clearedHead = tree.head;
+    RZMemory::Free(clearedHead);
+    tree.head = nullptr;
+    // Reclaim the cleared head slot so a double-free cannot look like a missing free of another head.
+    void *holdCleared = RZMemory::Malloc(clearedSize);
+    if (holdCleared != clearedHead) ctx.Fail("NullTreeHead(%s): test setup did not reclaim cleared head", name);
+
+    std::vector<void *> expect18, expect24;
+    for (int i = 0; i < 4; ++i) {
+        if (allHeads[i] == clearedHead) continue;
+        if (allSizes[i] == 0x24u) expect24.push_back(allHeads[i]);
+        else expect18.push_back(allHeads[i]);
+    }
+
+    difftest::FreeRecorder rec;
+    delete obj;
+    rec.Stop();
+    ++ctx.cases;
+    if (rec.Overflowed() || !rec.Freed(obj))
+        ctx.Fail("NullTreeHead(%s): object was not freed (overflow=%d, freed=%d)", name, rec.Overflowed(), rec.Freed(obj));
+
+    auto checkPool = [&](uint32_t size, std::vector<void *> expect) {
+        std::vector<void *> got;
+        for (size_t k = 0; k < expect.size(); ++k) got.push_back(RZMemory::Malloc(size));
+        std::sort(expect.begin(), expect.end());
+        std::sort(got.begin(), got.end());
+        if (got != expect) ctx.Fail("NullTreeHead(%s): expected exact %u-byte head nodes to be freed", name, size);
+        for (void *p : got) RZMemory::Free(p);
+    };
+    checkPool(0x18u, expect18);
+    checkPool(0x24u, expect24);
+    RZMemory::Free(holdCleared);
 }
 
 } // namespace
@@ -2192,11 +2247,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_DeletingDestructor, 0x9a7a00)
         DtorObject a, b;
         BuildDtorObject(ctx, true, seed, a);
         BuildDtorObject(ctx, false, seed, b);
+        auto *subA = static_cast<cGZPersistDBSegment *>(reinterpret_cast<cGZDBSegmentPackedFile *>(a.mem));
+        auto *subB = static_cast<cGZPersistDBSegment *>(reinterpret_cast<cGZDBSegmentPackedFile *>(b.mem));
         // Original.
         gFreed.clear();
         gLog.clear();
         difftest::FreeRecorder recA;
-        void *ra = viaThunk ? origThunk(a.mem + 4, flags) : orig(a.mem, flags);
+        void *ra = viaThunk ? origThunk(subA, flags) : orig(a.mem, flags);
         recA.Stop();
         std::vector<void *> freedByOriginal = gFreed;
         std::vector<int64_t> logA = gLog;
@@ -2207,8 +2264,9 @@ DIFF_TEST(cGZDBSegmentPackedFile_DeletingDestructor, 0x9a7a00)
         // Ours.
         gLog.clear();
         difftest::FreeRecorder recB;
-        void *rb = viaThunk ? static_cast<void *>(reinterpret_cast<SegmentView *>(b.mem + 4)->DeletingDestructor(flags))
-                            : static_cast<void *>(reinterpret_cast<cGZDBSegmentPackedFile *>(b.mem)->DeletingDestructor(flags));
+        // Ours through the thunk: our +4 table's slot 33, the adjustor thunk the compiler makes (not hooked).
+        void *rb = viaThunk ? VirtualSlot<DtorFn>(subB, 33)(subB, flags)
+                            : static_cast<void *>(Hooked(&A::DeletingDestructor, b.mem, flags));
         recB.Stop();
         std::vector<int64_t> logB = gLog;
         bool freedB = (flags & 1) && recB.Freed(b.mem);
@@ -2237,9 +2295,8 @@ DIFF_TEST(cGZDBSegmentPackedFile_DeletingDestructor, 0x9a7a00)
                 da.push_back(va);
                 db.push_back(vb);
             }
-            if (da != db) {
-                size_t at = 0;
-                while (at < da.size() && da[at] == db[at]) ++at;
+            if (!vtpair::SameWords(da, db)) { // a vtable pair's two tables count as the same word
+                const size_t at = vtpair::FirstDiff(da, db);
                 ctx.Fail("Destructor trial %d: word at +0x%zx differs (original %08x, ours %08x)", i, at * 4, da[at], db[at]);
             }
         }
@@ -2265,6 +2322,10 @@ DIFF_TEST(cGZDBSegmentPackedFile_DeletingDestructor, 0x9a7a00)
             ::operator delete(b.mem);
         }
     }
+    CheckNullTreeHead(ctx, "mOpenRecords", &cGZDBSegmentPackedFile::mOpenRecords, 0x24u);
+    CheckNullTreeHead(ctx, "mFreeRanges", &cGZDBSegmentPackedFile::mFreeRanges, 0x18u);
+    CheckNullTreeHead(ctx, "mPendingFreeRanges", &cGZDBSegmentPackedFile::mPendingFreeRanges, 0x18u);
+    CheckNullTreeHead(ctx, "mSpareFreeRanges", &cGZDBSegmentPackedFile::mSpareFreeRanges, 0x18u);
     RZMemory::testGlobalAllocator = nullptr;
     difftest_alloc::ShutdownAndRelease(allocator);
     ::operator delete(allocator);

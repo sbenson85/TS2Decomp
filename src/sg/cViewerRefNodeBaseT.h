@@ -33,22 +33,25 @@ public:
     }
 
     // 43 / 44 (the composition family's iterators, on the Impl's composition part).
-    void *MakeIterator43(void *out, uint32_t a, uint32_t b) override
+    void *MakeIterator43(void *out, uint32_t a, const void *filter) override
     {
-        return node_family::BuildIterator43(static_cast<cCompositionTreeNodeImpl *>(&Base()), out, this, a, b);
+        return node_family::BuildIterator43(static_cast<cCompositionTreeNodeImpl *>(&Base()), out, this, a, filter);
     }
-    void *MakeIterator44(void *out, uint32_t a, uint32_t b) override
+    void *MakeIterator44(void *out, uint32_t a, const void *filter) override
     {
-        return node_family::BuildIterator44(static_cast<cCompositionTreeNodeImpl *>(&Base()), out, this, a, b);
+        return node_family::BuildIterator44(static_cast<cCompositionTreeNodeImpl *>(&Base()), out, this, a, filter);
     }
     // 60: the renderable Impl's SetWorldTransform.
-    void OnContentChanged(uint32_t transform, uint32_t b, uint32_t c) override
+    void OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count) override
     {
-        Base().SetWorldTransform(reinterpret_cast<const cRigidTransform *>(uintptr_t(transform)), b, c);
+        Base().SetWorldTransform(transform, limits, count);
     }
     // 70 / 73-75: the held bound node's; 71 / 72 go to the Impl through the bounded template.
-    bool IsEverywhere() override { return Base().BoundSlot70(); }
-    bool IntersectsBound(uint32_t bound, uint32_t frame) override { return Base().BoundSlot73(bound, frame); }
+    bool IsEverywhere() override { return Base().IsEverywhere(); }
+    bool IntersectsBound(nGZCompGeom::cIBound *bound, const AffineTransform3 *boundFrame) override
+    {
+        return Base().IntersectsBound(bound, boundFrame);
+    }
     bool IntersectsLinear(nGZCompGeom::cILinear3 *linear) override { return Base().IntersectsLinear(linear); }
     bool FirstHitLinear(float *t, nGZCompGeom::cILinear3 *linear) override { return Base().FirstHitLinear(t, linear); }
     // 82: the cull walk (the base Impl's CullAndDraw).
@@ -59,57 +62,57 @@ public:
 
     // ---- the viewer base level (87-122) ----
     uint8_t GetLayerTagMatch() override { return Base().mLayerTagMatch; }
-    uint32_t Slot88() override { return Base().mDetailLimit; }
-    uint32_t Slot89() override { return Base().mZero6c; }
-    void Slot90(uint32_t value) override { Base().mZero6c = value; }
+    uint32_t GetDetailLimit() override { return Base().mDetailLimit; }
+    uint32_t GetDrawFrame() override { return Base().mDrawFrame; }
+    void SetDrawFrame(uint32_t value) override { Base().mDrawFrame = value; }
     // 91: the clear description stored (the base Impl's +0xcc..+0xe8).
-    void Slot91(const cViewerClearInfo *info) override
+    void SetClearInfo(const cViewerClearInfo *info) override
     {
         cViewerRefNodeBaseImpl &b = Base();
-        b.mWordCC = info->mFlags;
-        for (int i = 0; i < 4; ++i) b.mVec[i] = info->mColor[i];
-        b.mScaleE0 = info->mDepth;
-        b.mWordE4 = info->mStencil;
+        b.mClearFlags = info->mFlags;
+        for (int i = 0; i < 4; ++i) b.mClearColor[i] = info->mColor[i];
+        b.mClearDepth = info->mDepth;
+        b.mClearStencil = info->mStencil;
     }
-    void Slot92(cIGZUnknown *texture, cIGZUnknown *ref94, float scale) override { Base().SetExplicit(texture, ref94, scale); }
-    void Slot93(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *ref94, float scale) override
+    void SetExplicitTexture(cIGZUnknown *texture, cIGZUnknown *textureDepth, float scale) override { Base().SetExplicit(texture, textureDepth, scale); }
+    void SetTextures(uint32_t count, cIGZUnknown *const *textures, cIGZUnknown *textureDepth, float scale) override
     {
-        Base().SetTextures(count, textures, ref94, scale);
+        Base().SetTextures(count, textures, textureDepth, scale);
     }
-    void Slot94(uint32_t id) override { Base().SetTexture(id); }
-    void Slot95(const char *name, uint32_t group) override { Base().SetTextureByName(name, group); }
-    void Slot96(cIGZUnknown *color, cIGZUnknown *depth) override { Base().SetSurfaces(color, depth); }
-    void Slot97(uint32_t value) override { Base().mWordC4 = value; }
+    void SetTexture(uint32_t id) override { Base().SetTexture(id); }
+    void SetTextureByName(const char *name, cIGZUnknown *texture) override { Base().SetTextureByName(name, texture); }
+    void SetSurfaces(cIGZUnknown *color, cIGZUnknown *depth) override { Base().SetSurfaces(color, depth); }
+    void SetRenderType(uint32_t value) override { Base().mRenderType = value; }
     void SetLayerTagMatch(uint32_t value) override { Base().mLayerTagMatch = static_cast<uint8_t>(value); }
-    void Slot99(cIGZUnknown *ref) override { Base().SetRefA8(ref); }
-    void Slot100(cIGZUnknown *ref) override { Base().SetRefA4(ref); }
-    void Slot101(cIBoundedNode *bound, const float *plane, uint32_t flags) override
+    void SetStrategyState(cIGZUnknown *ref) override { Base().SetStrategyState(ref); }
+    void SetRenderStrategy(cIGZUnknown *ref) override { Base().SetRenderStrategy(ref); }
+    void SetBoundAndPlane(cIBoundedNode *bound, const float *plane, uint32_t flags) override
     {
         Base().SetBoundAndPlane(this, bound, plane, flags);
     }
-    void Slot102(cIBoundedNode *bound) override { Base().SetBound(this, bound); }
+    void SetBound(cIBoundedNode *bound) override { Base().SetBound(this, bound); }
     // 103: the +0x70 reference, counted (nothing when it is the same).
-    void Slot103(cIGZUnknown *ref) override
+    void SetVisibilityFilter(cIGZUnknown *ref) override
     {
-        cIGZUnknown *const old = Base().mRef70;
+        cIGZUnknown *const old = Base().mVisibilityFilter;
         if (ref == old) return;
         if (ref) ref->AddRef();
-        Base().mRef70 = ref;
+        Base().mVisibilityFilter = ref;
         if (old) old->Release();
     }
     // 104: slot 91's description read back.
     void GetClearInfo(cViewerClearInfo *out) override
     {
         cViewerRefNodeBaseImpl &b = Base();
-        out->mFlags = b.mWordCC;
-        for (int i = 0; i < 4; ++i) out->mColor[i] = b.mVec[i];
-        out->mDepth = b.mScaleE0;
-        out->mStencil = b.mWordE4;
+        out->mFlags = b.mClearFlags;
+        for (int i = 0; i < 4; ++i) out->mColor[i] = b.mClearColor[i];
+        out->mDepth = b.mClearDepth;
+        out->mStencil = b.mClearStencil;
     }
-    uint32_t GetTextureCount() override { return Base().CallTextureSlot7(); }
+    uint32_t GetTextureCount() override { return Base().GetTextureCount(); }
     cIGZUnknown *GetTexture(int32_t index) override { return Base().GetTextureN(index); }
-    cIGZUnknown *GetTextureRef94() override { return Base().GetTextureRef94(); }
-    uint32_t Slot108() override { return Base().mTextureHandle; }
+    cIGZUnknown *GetTextureDepthSurface() override { return Base().GetTextureDepthSurface(); }
+    uint32_t GetTextureHandle() override { return Base().mTextureHandle; }
     cIGZUnknown *GetHandleTexture() override { return Base().GetHandleTexture(); }
     cViewerTargetSize *GetTargetSize(cViewerTargetSize *out) override
     {
@@ -118,20 +121,20 @@ public:
     }
     cIGZUnknown *GetColorSurface() override { return Base().GetColorSurface(); }
     cIGZUnknown *GetDepthSurface() override { return Base().GetDepthSurface(); }
-    bool Slot113() override { return Base().IsDeviceViewMode(); }
-    bool Slot114() override { return Base().UsesDeviceTargets(); }
-    uint32_t GetRenderType() override { return Base().mWordC4; }
-    cIGZUnknown *Slot116() override { return Base().mRefA8; }
+    bool IsDeviceViewMode() override { return Base().IsDeviceViewMode(); }
+    bool UsesDeviceTargets() override { return Base().UsesDeviceTargets(); }
+    uint32_t GetRenderType() override { return Base().mRenderType; }
+    cIGZUnknown *GetStrategyState() override { return Base().mStrategyState; }
     cIDisplayListRenderStrategy *GetRenderStrategy() override
     {
-        return reinterpret_cast<cIDisplayListRenderStrategy *>(Base().mRefA4);
+        return reinterpret_cast<cIDisplayListRenderStrategy *>(Base().mRenderStrategy);
     }
-    cIBoundedNode *Slot118() override { return Base().mBound; }
-    float *Slot119() override { return Base().mPlane; }
-    uint32_t Slot120() override { return Base().mPlaneFlags; }
+    cIBoundedNode *GetBound() override { return Base().mBound; }
+    float *GetPlane() override { return Base().mPlane; }
+    uint32_t GetPlaneFlags() override { return Base().mPlaneFlags; }
     cIGZUnknown *GetFrameCacheHolder() override { return Base().mEvent74; }
     // 122: the +0x70 reference (the interface's name for it is older than this reading).
-    uint32_t GetTextureMode() override { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Base().mRef70)); }
+    cIGZUnknown *GetVisibilityFilter() override { return Base().mVisibilityFilter; }
 };
 
 } // namespace nGZSceneGraph

@@ -1,212 +1,148 @@
+// The element, linkage, group, transform and name slots of nGZSceneGraph::cGeometryDataContainer's
+// cIGeometryDataContainer face, and the virtual base's thunks. Indices are not range checked, as in the game.
 #include "sg/cGeometryDataContainer.h"
 
-#include "game/vtable.h"
 #include "gz/cSGResource.h"
-#include "rz/RZFrameworkHelpers.h"
 
 #include <cstring>
-#include <initializer_list>
 
 namespace nGZSceneGraph {
 
-namespace {
+// ---- elements ----
 
-// Reads or writes a field at `off` bytes from the subobject.
-template <typename T> T &Field(const void *self, uint32_t off)
+uint32_t cGeometryDataContainer::CountElements() { return static_cast<uint32_t>(mElements.size()); } // 0xa70e10
+
+// 0xa708d0: the element's six leading words.
+cGeometryElementHeader *cGeometryDataContainer::GetElementHeader(cGeometryElementHeader *out, uint32_t index)
 {
-    return *reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(const_cast<void *>(self)) + off);
-}
-
-// The record at `index` of a vector whose begin pointer is at `beginOff` and whose element size is `stride`.
-uint8_t *Record(const void *self, uint32_t beginOff, uint32_t index, uint32_t stride)
-{
-    return reinterpret_cast<uint8_t *>(Field<uint32_t>(self, beginOff)) + index * stride;
-}
-
-// (end - begin) of a vector, as the original's 32-bit signed value (the subtraction wraps).
-int32_t Span(const void *self, uint32_t beginOff, uint32_t endOff)
-{
-    return static_cast<int32_t>(Field<uint32_t>(self, endOff) - Field<uint32_t>(self, beginOff));
-}
-
-// The c_str() of the MSVC std::string at `s`: the inline buffer when the capacity (dword at +0x14) is at most 15,
-// otherwise the heap pointer stored in the string's first dword. Same code the game inlines.
-const char *CStr(uint8_t *s)
-{
-    if (*reinterpret_cast<uint32_t *>(s + 0x14) > 15) return *reinterpret_cast<const char *const *>(s);
-    return reinterpret_cast<const char *>(s);
-}
-
-} // namespace
-
-int32_t cIGeometryDataContainerSub::CountRecordsA()
-{
-    // The original divides by 48 with a magic multiply (0x2aaaaaab, shift 3, no dividend add).
-    return Span(this, 0x04, 0x08) / 48;
-}
-
-int32_t cIGeometryDataContainerSub::CountRecordsB()
-{
-    return Span(this, 0x10, 0x14) / 60;
-}
-
-int32_t cIGeometryDataContainerSub::CountRecordsD()
-{
-    return Span(this, 0x34, 0x38) / 48;
-}
-
-int32_t cIGeometryDataContainerSub::CountElements28()
-{
-    return Span(this, 0x28, 0x2c) / 28;
-}
-
-int32_t cIGeometryDataContainerSub::CountRecordsC()
-{
-    return Span(this, 0x1c, 0x20) / 76;
-}
-
-uint8_t cIGeometryDataContainerSub::RecordHasWords(uint32_t index, uint32_t which)
-{
-    uint8_t *rec = Record(this, 0x10, index, 60);
-    if (which > 3) return 0;
-    if (which == 3) return Field<uint32_t>(rec, 0x08) > 0 ? 1 : 0;
-    uint32_t off = which == 0 ? 0x18 : which == 1 ? 0x24 : 0x30;
-    if (Field<uint32_t>(rec, off) == Field<uint32_t>(rec, off + 4)) return 0;
-    return (Span(rec, off, off + 4) >> 1) != 0 ? 1 : 0;
-}
-
-const char *cIGeometryDataContainerSub::RecordStringAt18(uint32_t index)
-{
-    return CStr(Record(this, 0x34, index, 48) + 0x18);
-}
-
-const char *cIGeometryDataContainerSub::RecordStringAt00(uint32_t index)
-{
-    return CStr(Record(this, 0x34, index, 48));
-}
-
-void *cIGeometryDataContainerSub::CopyHeaderB(void *out, uint32_t index)
-{
-    uint8_t *rec = Record(this, 0x10, index, 60);
-    std::memcpy(out, rec, 8);
-    std::memcpy(static_cast<uint8_t *>(out) + 8, rec + 8, 4);
+    const cGeometryElement &element = mElements[index];
+    *out = {element.mIndex,      element.mNumber,      element.mIdentity,
+            element.mRepetition, element.mBlockFormat, element.mSetFormat};
     return out;
 }
 
-void *cIGeometryDataContainerSub::CopyRecordC(void *out, uint32_t index)
+void cGeometryDataContainer::SetElementSetFormat(uint32_t index, uint32_t value) // 0xa72d20
 {
-    uint8_t *rec = Record(this, 0x1c, index, 76);
-    uint8_t *o = static_cast<uint8_t *>(out);
-    std::memcpy(o, rec, 16);
-    std::memcpy(o + 0x10, rec + 0x10, 8);
-    std::memcpy(o + 0x18, rec + 0x18, 4);
-    // Written last, after the copies above, so it replaces the copied bytes at out+0x14.
-    const char *s = CStr(rec + 0x1c);
-    std::memcpy(o + 0x14, &s, 4);
+    mElements[index].mSetFormat = value;
+}
+
+// ---- linkages ----
+
+uint32_t cGeometryDataContainer::CountLinkages() { return static_cast<uint32_t>(mLinkages.size()); } // 0xa70e30
+
+// 0xa70d50
+cGeometryLinkageHeader *cGeometryDataContainer::GetLinkageHeader(cGeometryLinkageHeader *out, uint32_t index)
+{
+    const cGeometryLinkage &linkage = mLinkages[index];
+    *out = {linkage.mIndex, linkage.mActiveCount, linkage.mReferencedSize};
     return out;
 }
 
-void *cIGeometryDataContainerSub::CopyRecordA24(void *out, uint32_t index)
+// 0xa70b30: `which` 0 to 2 asks whether that alias list has entries, 3 whether the referenced size is above zero.
+bool cGeometryDataContainer::LinkageHas(uint32_t index, uint32_t which)
 {
-    std::memcpy(out, Record(this, 0x04, index, 48), 24);
-    return out;
+    const cGeometryLinkage &linkage = mLinkages[index];
+    if (which > 3) return false;
+    if (which == 3) return linkage.mReferencedSize > 0;
+    return linkage.mAliases[which].size() != 0;
 }
 
-void cIGeometryDataContainerSub::SetRecordADword(uint32_t index, uint32_t value)
+// 0xa72fb0 eax-ignored: eax is the position argument loaded as the store's index, not a result
+void cGeometryDataContainer::SetLinkageElement(uint32_t index, uint32_t position, uint16_t element)
 {
-    Field<uint32_t>(Record(this, 0x04, index, 48), 0x14) = value;
+    mLinkages[index].mElementIndices[position] = element;
 }
 
-void cIGeometryDataContainerSub::SetRecordBWord(uint32_t index, uint32_t element, uint16_t value)
+// 0xa72dd0: a new referenced size empties the three alias lists.
+void cGeometryDataContainer::SetLinkageReferencedSize(uint32_t index, uint32_t value)
 {
-    uint8_t *words = reinterpret_cast<uint8_t *>(Field<uint32_t>(Record(this, 0x10, index, 60), 0x0c));
-    reinterpret_cast<uint16_t *>(words)[element] = value;
+    cGeometryLinkage &linkage = mLinkages[index];
+    linkage.mReferencedSize = value;
+    for (std::vector<uint16_t> &aliases : linkage.mAliases) aliases.clear();
 }
 
-void cIGeometryDataContainerSub::SetRecordBAndTrim(uint32_t index, uint32_t value)
+// 0xa700b0: any other `which` does nothing.
+void cGeometryDataContainer::ClearLinkageAliases(uint32_t index, uint32_t which)
 {
-    uint8_t *rec = Record(this, 0x10, index, 60);
-    Field<uint32_t>(rec, 0x08) = value;
-    // Each uint16 vector's end is set to its begin when they differ (an equal pair is left alone).
-    for (uint32_t off : {0x18u, 0x24u, 0x30u}) {
-        uint32_t begin = Field<uint32_t>(rec, off);
-        if (begin != Field<uint32_t>(rec, off + 4)) Field<uint32_t>(rec, off + 4) = begin;
-    }
-}
-
-void *cIGeometryDataContainerSub::CopyElement28(void *out, uint32_t index)
-{
-    std::memcpy(out, Record(this, 0x28, index, 28), 28);
-    return out;
-}
-
-namespace {
-
-// Sets the end of the word vector whose begin pointer is at `off` of record `index` back to its begin.
-__forceinline void TrimEnd(const void *self, uint32_t index, uint32_t off)
-{
-    uint8_t *rec = Record(self, 0x10, index, 60);
-    uint32_t begin = Field<uint32_t>(rec, off);
-    if (begin != Field<uint32_t>(rec, off + 4)) Field<uint32_t>(rec, off + 4) = begin;
-}
-
-} // namespace
-
-void cIGeometryDataContainerSub::TrimWordVector(uint32_t index, uint32_t which)
-{
-    // Only 0, 1 and 2 store anything; the original's default path (which > 2) returns without a write.
-    // Each case carries its own copy of the code, with its offset as a constant.
     switch (which) {
-    case 0: TrimEnd(this, index, 0x18); break;
-    case 1: TrimEnd(this, index, 0x24); break;
-    case 2: TrimEnd(this, index, 0x30); break;
+    case 0: mLinkages[index].mAliases[0].clear(); break;
+    case 1: mLinkages[index].mAliases[1].clear(); break;
+    case 2: mLinkages[index].mAliases[2].clear(); break;
     default: break;
     }
 }
 
-void cIGeometryDataContainerSub::SetRecordCDword(uint32_t index, uint32_t a, uint32_t b, uint32_t value)
+// ---- groups ----
+
+uint32_t cGeometryDataContainer::CountGroups() { return static_cast<uint32_t>(mGroups.size()); } // 0xa70e90
+
+// 0xa71000
+cGeometryGroupInfo *cGeometryDataContainer::GetGroupInfo(cGeometryGroupInfo *out, uint32_t index)
 {
-    // The original calls slot 21 of [this] first; the record is read after the call, as the original does.
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 21>(this, index, a, b);
-    Field<uint32_t>(Record(this, 0x1c, index, 76), 0x10) = value;
+    const cGeometryGroup &group = mGroups[index];
+    *out = {group.mIndex,     group.mPrimType,     group.mIndexCount, group.mLinkIndex,
+            group.mDrawOrder, group.mName.c_str(), group.mBoneCount};
+    return out;
 }
+
+// 0xa72e70: slot 21, then the draw order.
+void cGeometryDataContainer::SetGroupVertexIndicesAndDrawOrder(uint32_t index, const uint16_t *data, uint32_t count,
+                                                          int32_t drawOrder)
+{
+    SetGroupVertexIndices(index, data, count);
+    mGroups[index].mDrawOrder = drawOrder;
+}
+
+// ---- transforms and names ----
+
+uint32_t cGeometryDataContainer::CountTransforms() { return static_cast<uint32_t>(mTransforms.size()); } // 0xa70e70
+
+cGeometryTransform *cGeometryDataContainer::GetTransform(cGeometryTransform *out, uint32_t index) // 0xa70eb0
+{
+    *out = mTransforms[index];
+    return out;
+}
+
+uint32_t cGeometryDataContainer::CountNamePairs() { return static_cast<uint32_t>(mNamePairs.size()); } // 0xa70e50
+const char *cGeometryDataContainer::GetNameFirst(uint32_t index) { return mNamePairs[index].first.c_str(); } // 0xa70da0
+const char *cGeometryDataContainer::GetNameSecond(uint32_t index) { return mNamePairs[index].second.c_str(); } // 0xa70d80
+
+// ---- the virtual base's thunks ----
 
 namespace {
 
-// The cSGResource secondary subobject that a subobject thunk passes to its body: `sub ecx,[ecx-4]; sub ecx,0x50`.
-nGZSceneGraph::cSGResourceSubobject *ThunkBody(void *self)
+cSGResourceSubobject *ThunkTarget(uint8_t *thunkThis)
 {
-    uintptr_t p = reinterpret_cast<uintptr_t>(self);
-    p -= *reinterpret_cast<const uint32_t *>(p - 4);
-    p -= 0x50;
-    return reinterpret_cast<cSGResourceSubobject *>(p);
+    int32_t displacement;
+    std::memcpy(&displacement, thunkThis - sizeof(displacement), sizeof(displacement));
+    return reinterpret_cast<cSGResourceSubobject *>(thunkThis - displacement - 0x50);
 }
 
 } // namespace
 
-int32_t __fastcall VbThunkCompareIdentity(void *self, void *, void *other)
+int32_t __fastcall cGeometryDataContainerAdapters::CompareIdentity(uint8_t *thunkThis, void *, void *other)
 {
-    return ThunkBody(self)->CompareIdentity(other);
+    return ThunkTarget(thunkThis)->CompareIdentity(other);
 }
 
-void *__fastcall VbThunkGetVirtualBase(void *self, void *, void *arg)
+void *__fastcall cGeometryDataContainerAdapters::GetVirtualBase(uint8_t *thunkThis, void *, void *arg)
 {
-    return ThunkBody(self)->GetVirtualBase(arg);
+    return ThunkTarget(thunkThis)->GetVirtualBase(arg);
 }
 
-void *__fastcall VbThunkCopyKeyTo(void *self, void *, void *out)
+void *__fastcall cGeometryDataContainerAdapters::CopyKeyTo(uint8_t *thunkThis, void *, void *out)
 {
-    return ThunkBody(self)->CopyKeyTo(out);
+    return ThunkTarget(thunkThis)->CopyKeyTo(out);
 }
 
-void __fastcall VbThunkSetFlag(void *self, void *, uint8_t value)
+void __fastcall cGeometryDataContainerAdapters::SetFlag(uint8_t *thunkThis, void *, uint8_t value)
 {
-    ThunkBody(self)->SetFlag(value);
+    ThunkTarget(thunkThis)->SetFlag(value);
 }
 
-uint8_t __fastcall VbThunkSetResource(void *self, void *, void *resource)
+uint8_t __fastcall cGeometryDataContainerAdapters::SetResource(uint8_t *thunkThis, void *, void *resource)
 {
-    return ThunkBody(self)->SetResource(resource) ? 1 : 0;
+    return ThunkTarget(thunkThis)->SetResource(resource) ? 1 : 0;
 }
 
 } // namespace nGZSceneGraph

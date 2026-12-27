@@ -20,6 +20,7 @@
 
 #include <cstdarg>
 #include <string>
+#include "vt_pairs.h"
 
 namespace {
 
@@ -45,8 +46,8 @@ int32_t __cdecl StandReport(cRZStd *self, const char *group, int32_t level, cons
     va_start(args, format);
     std::vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
-    Note({0x77, self->mSecond, static_cast<uint32_t>(level), self->mFlags});
-    NoteText(0x78, std::string(self->File()) + "|" + group + "|" + buf);
+    Note({0x77, self->mLine, static_cast<uint32_t>(level), self->mFlags});
+    NoteText(0x78, std::string(self->mFile) + "|" + group + "|" + buf);
     return 0;
 }
 
@@ -57,6 +58,7 @@ void __fastcall RecordCommand(State *, void *, uint32_t command)
     uint32_t vt;
     uint16_t size;
     std::memcpy(&vt, p, 4);
+    vt = vtpair::ToGame(vt); // the state's table: ours or the game's
     std::memcpy(&size, p + 6, 2);
     const uint32_t rva = vt - static_cast<uint32_t>(gImageBase);
     std::vector<uint32_t> w{12, rva, p[4], size};
@@ -207,9 +209,11 @@ struct World {
     void **cache;
     void *saved;
     shape::CodePatch report;
+    vtpair::MirrorSlots ourReport; // our cRZStd objects reach the stand-in through our table
     explicit World(difftest::Context &ctx)
         : cache(ctx.image.At<void *>(kTextureManagerCache)), saved(*cache),
-          report(0x1bfb92, reinterpret_cast<const void *>(&StandReport))
+          report(0x1bfb92, reinterpret_cast<const void *>(&StandReport)),
+          ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2})
     {
         gImageBase = ctx.image.Base();
         gWorldExtra = &RenderTargetWorld;

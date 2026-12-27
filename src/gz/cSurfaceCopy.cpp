@@ -36,8 +36,7 @@ static_assert(offsetof(D3DCAPS9, StretchRectFilterCaps) == 0xf4, "D3DCAPS9::Stre
 
 void Report(HRESULT hr, uint32_t line)
 {
-    LogD3DError(static_cast<uint32_t>(hr), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9dab0)),
-                line);
+    LogD3DError(hr, ts2_rva_d9dab0, line);
 }
 void Check(HRESULT hr, uint32_t line)
 {
@@ -169,7 +168,7 @@ bool CanStretchRectDX(cISurfaceDX *source, const D3DSURFACE_DESC *sourceDesc, co
     if ((sourceFlags & 6) == 6 || (targetFlags & 6) == 6) return false;
     cIPixelFormat *sourceFormat = FormatOf(sourceDesc->Format);
     cIPixelFormat *targetFormat = FormatOf(targetDesc->Format);
-    auto *devices = static_cast<cIDeviceEnum *>(source->GetDevice()->GetDeviceEnum45());
+    cIDeviceEnum *const devices = source->GetDevice()->GetDeviceEnumDXConst();
     const cSurfaceExtent sourceSize{sourceDesc->Width, sourceDesc->Height};
     const cSurfaceExtent targetSize{targetDesc->Width, targetDesc->Height};
     const uint32_t *const kinds = ts2_rva_d9db08;

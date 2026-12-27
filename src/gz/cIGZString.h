@@ -8,7 +8,7 @@
 // order. The slot comments are the resulting layout, checked against the game's cRZString vtable
 // (argument counts from each slot's `ret N`, and which slots call through the other string's
 // vtable) and against `cl /d1reportSingleClassLayoutcIGZString`.
-// Implemented by rzface::cRZString (cRZString's own vtable, src/rz/cRZString.h).
+// Implemented by cRZString (src/rz/cRZString.h).
 class cIGZString : public cIGZUnknown {
 public:
     virtual void FromChar(const char *src) = 0;                           // slot 4

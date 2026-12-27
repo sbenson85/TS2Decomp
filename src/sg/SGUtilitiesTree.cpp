@@ -4,7 +4,7 @@
 #include "game/vtable.h"
 #include <string.h>
 
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "misc/UtilitiesE.h"   // GetCachedQueriedObject
 #include "rz/StringKeyParser.h"
 #include "rz/cRZString.h"
@@ -14,6 +14,13 @@
 #include "sg/cMaterialManager.h"
 #include "sg/cShape.h"
 #include "sg/cShapeRefNode.h"
+#include "sg/cSubsetBindingIterator.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cGeometryNodeIterators.h"
+#include "sg/cFindAttributeNodesTraversal.h"
+#include "sg/cNullArrayAttributeEntryIterator.h"
+#include "ifaces/cIGZCOM.h"
+#include "sg/cIChoreoQueue.h"
 
 namespace nGZSceneGraph {
 
@@ -29,13 +36,7 @@ cIExtension *ExtensionOf(void *face)
 }
 
 constexpr uint32_t kBoundedFlag = 1, kShapeRefFlag = 4, kRenderableFlag = 5;
-constexpr int kSetBoundFlag = 66;      // the bounded node's slot 66, passed the raw word
-constexpr int kShapeSlot45 = 45;       // a shape's slot 45 (argument 0)
-constexpr int kSlot77 = 77;
-constexpr uint32_t kSlot77Value = 0x2fa18737;
-constexpr int kSlot50 = 50, kSlot39 = 39;                                  // 0xaebc70: a node's slot 50 object, its slot 39
-constexpr int kSlot42 = 42, kIsEqualSlot = 4, kGetSlot = 5, kNextSlot = 6; // 0xaed340: the builder's range, its iterator
-constexpr int kBindSlot = 34;                                              // 0xaed340: the part's slot 34 (name, item)
+constexpr uint32_t kDefaultLookAtClass = 0x2fa18737; // the queue's look-at animation class unless set otherwise
 
 } // namespace
 
@@ -47,7 +48,7 @@ uint32_t NameCrc(const char *name)
 }
 
 // 0xae4470
-bool Slot77IsNotDefault(void *object) { return RawSlot<kSlot77, uint32_t>(object) != kSlot77Value; }
+bool LookAtClassIsNotDefault(nGZSceneDBAnim::cIChoreoQueue *queue) { return queue->LookAtClassId() != kDefaultLookAtClass; }
 
 // 0xaeb6a0
 void RemoveDataLists(cICompositionTreeNode *node, const char *name)
@@ -95,15 +96,15 @@ void SetLayerBitsInTree(cICompositionTreeNode *node, uint32_t add, uint32_t remo
 }
 
 // 0xaeb210
-void SetBoundFlagInTree(cICompositionTreeNode *node, uint32_t value, uint32_t maskA, uint32_t maskB, uint32_t maskC,
-                        uint32_t maskD)
+void SetBoundFlagInTree(cICompositionTreeNode *node, uint32_t value, uint32_t skipMask, uint32_t pruneMask,
+                        uint32_t requireMask, uint32_t keepMask)
 {
     const uint32_t flags = node->GetFlags();
-    if ((maskB & flags) && !(maskD & flags)) return;
-    if (!(maskA & flags) && (maskC & flags) && node->TestFlag(kBoundedFlag)) RawSlot<kSetBoundFlag, uint32_t>(node, value);
+    if ((pruneMask & flags) && !(keepMask & flags)) return;
+    if (!(skipMask & flags) && (requireMask & flags) && node->TestFlag(kBoundedFlag)) static_cast<cIBoundedNode *>(node)->SetBoundFlag(static_cast<uint8_t>(value) != 0); // the word's low byte is the bool
     const cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
-        SetBoundFlagInTree(child, value, maskA, maskB, maskC, maskD);
+        SetBoundFlagInTree(child, value, skipMask, pruneMask, requireMask, keepMask);
 }
 
 // 0xae7e60
@@ -111,7 +112,7 @@ void ResetShapesInTree(cICompositionTreeNode *node)
 {
     if (node->TestFlag(kShapeRefFlag)) {
         const cShapeRange range = static_cast<cIShapeRefNode *>(node)->GetShapes();
-        for (cIShape **shape = range.mCurrent; shape != range.mEnd; ++shape) RawSlot<kShapeSlot45, uint32_t>(*shape, 0);
+        for (cIShape **shape = range.mCurrent; shape != range.mEnd; ++shape) (*shape)->PrepareSubsetVariants(nullptr);
     }
     const cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
@@ -219,14 +220,15 @@ cIGZUnknown *ShapeRefOfNodeOrSubtree(cICompositionTreeNode *node)
 }
 
 // 0xaebc70
-bool PassToSlot50Object(cICompositionTreeNode *node, uint32_t argument)
+bool FillGeometryContainer(cICompositionTreeNode *node, void *out)
 {
     if (!node) return false;
-    cIGZUnknown *const target = RawSlot<kSlot50, cIGZUnknown *>(node);
+    // Every caller hands a shape: its first part's geometry node.
+    auto *const target = static_cast<cIGeometryNode *>(As<cIShape>(node)->FirstPartObject2());
     if (target) target->AddRef();
     bool done = false;
     if (target) {
-        RawSlot<kSlot39, uint32_t>(target, argument);
+        target->GetContainer(static_cast<cIGeometryDataContainer **>(out));
         done = true;
     }
     if (target) target->Release();
@@ -234,28 +236,23 @@ bool PassToSlot50Object(cICompositionTreeNode *node, uint32_t argument)
 }
 
 // 0xaed340
-namespace {
-struct cBuilderRange {
-    cIGZUnknown *mCurrent, *mMiddle, *mEnd; // counted iterators
-};
-} // namespace
 void BindNamedBuilderItems(const char *name, cIGZUnknown *builder, cIGZUnknown *part)
 {
     if (!builder || !part) return;
-    cBuilderRange range;
-    RawSlot<kSlot42, cBuilderRange *>(builder, &range);
-    while (!RawSlot<kIsEqualSlot, bool>(range.mCurrent, range.mEnd)) {
-        const uint32_t item = RawSlot<kGetSlot, uint32_t>(range.mCurrent);
-        RawSlot<kBindSlot, uint32_t>(part, name, item);
-        RawSlot<kNextSlot, uint32_t>(range.mCurrent);
+    cGeometrySubsetRange range; // builder: a geometry node
+    As<cIGeometryNode>(builder)->GetSubsetNames(&range);
+    auto *const cursor = static_cast<cIGeometryNameIterator *>(range.mCursor);
+    while (!cursor->IsEqual(static_cast<cIGeometryNameIterator *>(range.mEnd))) {
+        As<cIShape>(part)->BindMaterial(name, cursor->Get()); // part: a shape
+        cursor->Next();
     }
     if (range.mEnd) range.mEnd->Release();
-    if (range.mMiddle) range.mMiddle->Release();
-    if (range.mCurrent) range.mCurrent->Release();
+    if (range.mBegin) range.mBegin->Release();
+    if (range.mCursor) range.mCursor->Release();
 }
 
 // 0xaea980
-void CollectNodes(cICompositionTreeNode *node, std::vector<void *> &out)
+void CollectNodes(cICompositionTreeNode *node, std::vector<cICompositionTreeNode *> &out)
 {
     if (!node) return;
     out.push_back(node);
@@ -265,7 +262,7 @@ void CollectNodes(cICompositionTreeNode *node, std::vector<void *> &out)
 }
 
 // 0xaea9f0
-void CollectShapes(cICompositionTreeNode *node, std::vector<void *> &out)
+void CollectShapes(cICompositionTreeNode *node, std::vector<cIShape *> &out)
 {
     if (!node) return;
     cIGZUnknown *held = nullptr;
@@ -283,7 +280,7 @@ void CollectShapes(cICompositionTreeNode *node, std::vector<void *> &out)
 // 0xae6900
 void AppendSideSwappedName(const char *name, cIGZUnknown *builder)
 {
-    constexpr int kAppend = 4, kAppendN = 20; // the builder's slot 4 (a string), 20 (a string and its length)
+    auto *const string = As<cIGZString>(builder);
     const char *const kLeft = "l_", *const kRight = "r_";
     size_t length = 0;
     while (name[length]) ++length;
@@ -291,71 +288,60 @@ void AppendSideSwappedName(const char *name, cIGZUnknown *builder)
         const bool left = name[0] == kLeft[0] && name[1] == kLeft[1];
         const bool right = name[0] == kRight[0] && name[1] == kRight[1];
         if (left || right) {
-            RawSlot<kAppend, uint32_t>(builder, left ? kRight : kLeft);
-            RawSlot<kAppendN, uint32_t>(builder, name + 2, static_cast<uint32_t>(length - 2));
+            string->FromChar(left ? kRight : kLeft);
+            string->Append(name + 2, static_cast<uint32_t>(length - 2));
             return;
         }
     }
-    RawSlot<kAppend, uint32_t>(builder, name);
+    string->FromChar(name);
 }
-
-namespace {
-struct cNamePair {
-    const char *mFirst;
-    const char *mSecond;
-};
-} // namespace
 
 // 0xaea840
 int32_t IndexOfNamedPair(cIGZUnknown *owner, uint32_t key, const char *first, const char *second)
 {
-    constexpr int kRangeSlot = 51;
-    cBuilderRange range;
-    RawSlot<kRangeSlot, cBuilderRange *>(owner, &range, key);
+    cArrayAttributeEntryRange range; // owner: a node; the entries are {group, name} text pairs
+    As<cICompositionTreeNode>(owner)->MakeIterator51(&range, key);
     int32_t index = 0;
     int32_t result = -1;
-    while (!RawSlot<kIsEqualSlot, bool>(range.mCurrent, range.mEnd)) {
-        char scratch[16];
-        const cNamePair *item = RawSlot<kGetSlot, const cNamePair *>(range.mCurrent, scratch);
-        if (_stricmp(second, item->mSecond) == 0) {
-            item = RawSlot<kGetSlot, const cNamePair *>(range.mCurrent, scratch);
-            if (_stricmp(first, item->mFirst) == 0) {
+    while (!range.mCurrent->IsEqual(range.mEnd)) {
+        if (_stricmp(second, range.mCurrent->Get().mName) == 0) {
+            if (_stricmp(first, range.mCurrent->Get().mGroup) == 0) {
                 result = index;
                 break;
             }
         }
-        RawSlot<kNextSlot, uint32_t>(range.mCurrent);
+        range.mCurrent->Next();
         ++index;
     }
     if (range.mEnd) range.mEnd->Release();
-    if (range.mMiddle) range.mMiddle->Release();
+    if (range.mBegin) range.mBegin->Release();
     if (range.mCurrent) range.mCurrent->Release();
     return result;
 }
 
 // 0xaeab90
-bool ApplyNamedPairs(uint32_t classArg, uint32_t setupArg, uint32_t mode, const char *first, const char *second,
-                     uint32_t value, cIGZUnknown **cell)
+bool ApplyNamedPairs(cICompositionTreeNode *root, uint32_t filter, uint32_t mode, const char *first, const char *second,
+                     const nGZEvent::cAttributeValue *value, cIGZUnknown **cell)
 {
     constexpr uint32_t kClass = 0x9d054f52, kIid = 0xfd054f4b;
-    constexpr int kCreate = 3, kSetup = 16, kGetMode = 19, kClear = 18, kSetMode = 17, kReload = 3, kCount = 20, kEntry = 21,
-                  kApply = 7;
     if (!*cell) {
-        RawSlot<kCreate, uint32_t>(GetDirectorFrameworkObject(), kClass, kIid, cell);
-        RawSlot<kSetup, uint32_t>(*cell, setupArg);
+        GZCOM()->GetClassObject(kClass, kIid, cell);
+        As<cIFindAttributeNodesTraversal>(*cell)->SetFilter(static_cast<int32_t>(filter));
     }
-    if (RawSlot<kGetMode, uint32_t>(*cell) != mode) {
-        RawSlot<kClear, uint32_t>(*cell);
-        RawSlot<kSetMode, uint32_t>(*cell, mode);
-        RawSlot<kReload, uint32_t>(*cell, classArg);
+    // Re-read from the cell at each use, as the original does.
+    const auto traversal = [cell] { return As<cIFindAttributeNodesTraversal>(*cell); };
+    if (traversal()->GetAttributeId() != mode) {
+        traversal()->Clear();
+        traversal()->SetAttributeId(mode);
+        traversal()->Traverse(root);
     }
     bool applied = false;
-    const uint32_t count = RawSlot<kCount, uint32_t>(*cell);
+    const uint32_t count = traversal()->Count();
     for (uint32_t i = 0; i < count; ++i) {
-        cIGZUnknown *entry = RawSlot<kEntry, cIGZUnknown *>(*cell, i);
-        const int32_t index = IndexOfNamedPair(entry, mode, first, second);
+        cICompositionTreeNode *const entry = traversal()->At(i);
+        const int32_t index = IndexOfNamedPair(reinterpret_cast<cIGZUnknown *>(entry), mode, first, second);
         if (index != -1) {
-            RawSlot<kApply, uint32_t>(entry, mode, static_cast<uint32_t>(index), value);
+            entry->SetAttribute(mode, static_cast<uint32_t>(index), value);
             applied = true;
         }
     }
@@ -367,14 +353,12 @@ bool ApplyNamedPairs(uint32_t classArg, uint32_t setupArg, uint32_t mode, const 
 // 0xae68a0
 void SwapSidePrefix(cRZString *name)
 {
-    constexpr int kReplace = 25; // cIGZString's Replace(pos, text, count)
-    using Replace = void *(__thiscall *)(void *, uint32_t, const char *, uint32_t);
     const char *const kLeft = "l_", *const kRight = "r_";
     if (name->mString.size() < 2) return;
     if (name->StartsWith(kLeft, 2, true))
-        VirtualCall<Replace, kReplace>(name, 0u, kRight, 2u);
+        As<cIGZString>(name)->Replace(0u, kRight, 2u);
     else if (name->StartsWith(kRight, 2, true))
-        VirtualCall<Replace, kReplace>(name, 0u, kLeft, 2u);
+        As<cIGZString>(name)->Replace(0u, kLeft, 2u);
 }
 
 // 0xaeaae0
@@ -384,6 +368,22 @@ bool IsAncestorOf(cICompositionTreeNode *ancestor, cICompositionTreeNode *node)
     do parent = parent->GetParentConst();
     while (parent && parent != ancestor);
     return parent == ancestor;
+}
+
+// 0x256d10. The original also releases a held pointer before the QueryInterface, which never runs: the holder was
+// just emptied.
+NodeInterfaceRef *NodeInterfaceRef::AssignNearestOfKind(cICompositionTreeNode *node, uint32_t iid)
+{
+    pointer = nullptr;
+    if (!node) return this;
+    cICompositionTreeNode *current;
+    do {
+        current = node;
+        node = current->GetParent();
+        if (current->IsKindOf(iid)) break;
+    } while (node);
+    current->QueryInterface(iid, &pointer);
+    return this;
 }
 
 // 0xaeab10
@@ -398,8 +398,7 @@ const char *NodeKindName(uint32_t kind)
 // 0xaeac50
 void SetFlagInTree(cICompositionTreeNode *node, uint32_t bit, uint32_t value)
 {
-    constexpr int kSetFlag = 29; // SetFlag(bit, value), given the caller's whole word
-    RawSlot<kSetFlag, void>(node, bit, value);
+    node->SetFlag(bit, static_cast<uint8_t>(value) != 0); // the word's low byte is the bool
     const cChildRange children = node->GetChildren();
     for (cICompositionTreeNode *child = children.mCurrent; child != children.mEnd; child = child->GetNextSibling())
         SetFlagInTree(child, bit, value);
@@ -407,29 +406,14 @@ void SetFlagInTree(cICompositionTreeNode *node, uint32_t bit, uint32_t value)
 
 CountedServiceCell::CountedServiceCell(const char *text)
 {
-    Open(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text)), 0);
+    Open(text, 0);
 }
 
 namespace {
 
-// A shape's binding range (its slot 54 with no subset): three counted cursors (first, a middle one, end). Cursor slots:
-// 2 Release, 4 at the given end, 5 the current binding, 6 next (as cShapeRefNode.cpp reads them).
-struct cBindingRange {
-    void *mCursor;
-    void *mMiddle;
-    void *mEnd;
-};
-struct cBinding {
-    uint32_t mWord0;
-    uint32_t mMaterialIndex; // +0x04
-    uint32_t mRest[2];
-};
-bool CursorAtEnd(void *cursor, void *end) { return VirtualCall<bool(__thiscall *)(void *, void *), 4>(cursor, end); }
-void CursorGet(void *cursor, cBinding *out) { VirtualCall<void(__thiscall *)(void *, cBinding *), 5>(cursor, out); }
-void CursorNext(void *cursor) { VirtualCall<void(__thiscall *)(void *), 6>(cursor); }
-void ReleaseCursor(void *cursor)
+void ReleaseCursor(cISubsetBindingIterator *cursor)
 {
-    if (cursor) VirtualCall<void(__thiscall *)(void *), 2>(cursor);
+    if (cursor) cursor->Release();
 }
 
 } // namespace
@@ -440,13 +424,13 @@ void CollectTextureNames(std::vector<CountedServiceCell> *out, cICompositionTree
     if (node->TestFlag(kShapeRefFlag)) {
         const cShapeRange shapes = static_cast<cIShapeRefNode *>(node)->GetShapesConst();
         for (cIShape **shape = shapes.mFirst; shape != shapes.mEnd; ++shape) {
-            cBindingRange range;
+            SubsetBindingRange range;
             (*shape)->GetSubsetBindings(&range, nullptr);
-            while (!CursorAtEnd(range.mCursor, range.mEnd)) {
+            while (!range.mCursor->IsEqual(range.mEnd)) {
                 cIMaterialManager *manager = static_cast<cIMaterialManager *>(GetCachedQueriedObject());
-                cBinding binding;
-                CursorGet(range.mCursor, &binding);
-                const MaterialInfo info = manager->GetInfo(static_cast<int32_t>(binding.mMaterialIndex));
+                cSubsetBinding binding;
+                range.mCursor->Get(&binding);
+                const MaterialInfo info = manager->GetInfo(static_cast<int32_t>(binding.mMaterial));
                 // ORIGINAL-BUG: a binding whose index has no material (GetInfo's null) is read through.
                 cIMaterialDefinition *material = static_cast<cIMaterialDefinition *>(info.material);
                 const uint32_t count = material->CountTextures();
@@ -454,10 +438,10 @@ void CollectTextureNames(std::vector<CountedServiceCell> *out, cICompositionTree
                     const CountedServiceCell name(material->GetTextureName(i));
                     out->push_back(name);
                 }
-                CursorNext(range.mCursor);
+                range.mCursor->Next();
             }
             ReleaseCursor(range.mEnd);
-            ReleaseCursor(range.mMiddle);
+            ReleaseCursor(range.mBegin);
             ReleaseCursor(range.mCursor);
         }
     }

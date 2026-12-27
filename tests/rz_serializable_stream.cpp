@@ -10,6 +10,7 @@
 #include "difftest.h"
 #include "game/game.h"
 #include "rz/cRZSerializableStream.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <random>
@@ -33,11 +34,7 @@ uint32_t gNoise = 0;
 uint32_t gReadSize = 0;
 bool gReadFail = false;
 uint8_t *gStash = nullptr; // data pointer hidden by FakeOutSint32, restored so the world can free it
-
-uint32_t Addr32(uint32_t rva)
-{
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(rva)));
-}
+vtpair::Side gSide = vtpair::Side::Original; // the side the current Run is on
 
 struct IdEntry {
     const void *p;
@@ -94,8 +91,9 @@ uint32_t __fastcall FakeOwnerRelease(void *self, void *)
     uint32_t vt0, vt1;
     std::memcpy(&vt0, reinterpret_cast<void *>(gBase), 4);
     std::memcpy(&vt1, reinterpret_cast<void *>(gBase + 0x10), 4);
-    gTrace.push_back(vt0 == Addr32(0xda29bc));
-    gTrace.push_back(vt1 == Addr32(0xda2a20));
+    // Our destructor stores our base tables, the original the game's (tests/vt_pairs.h).
+    gTrace.push_back(vtpair::IsTableOf(vt0, gSide, 0xda29bc));
+    gTrace.push_back(vtpair::IsTableOf(vt1, gSide, 0xda2a20));
     return gNoise;
 }
 
@@ -275,7 +273,8 @@ template <typename Call> Outcome Run(World &w, Call call)
         // The data pointer differs between worlds: keep only whether it is set.
         std::memset(out.object.data() + 0x34, 0, 4);
         // The fake vtables are per-world copies: a pointer to one becomes a marker, anything else
-        // (the game's vtables, after a constructor or destructor) is compared as it is.
+        // (the game's vtables after the original's constructor or destructor, ours after ours: the same word, see
+        // tests/vt_pairs.h) is compared as the game's word.
         const void *fakes[3] = {w.vtP, w.vtIS, w.vtSS};
         for (int k = 0; k < 3; ++k) {
             size_t off = size_t(k) * 0x10;
@@ -284,6 +283,9 @@ template <typename Call> Outcome Run(World &w, Call call)
             if (p == Addr(fakes[k])) {
                 uint32_t marker = 0xfa4e0000u + k;
                 std::memcpy(out.object.data() + off, &marker, 4);
+            } else if (gSide == vtpair::Side::Ours) {
+                uint32_t word = vtpair::ToGame(uint32_t(p));
+                std::memcpy(out.object.data() + off, &word, 4);
             }
         }
         // The owner pointers are per-world, too.
@@ -307,9 +309,11 @@ void Compare(difftest::Context &ctx, const char *name, uint32_t seed, const Shap
     Build(a, ctx, seed, shape);
     Build(b, ctx, seed, shape);
     gStash = nullptr;
+    gSide = vtpair::Side::Original;
     Outcome oa = Run(a, origCall);
     if (gStash) Put(a.obj, 0x34, Addr(gStash));
     gStash = nullptr;
+    gSide = vtpair::Side::Ours;
     Outcome ob = Run(b, oursCall);
     if (gStash) Put(b.obj, 0x34, Addr(gStash));
     gStash = nullptr;
@@ -330,14 +334,27 @@ cRZSerializableStream *Ours(World &w)
 {
     return reinterpret_cast<cRZSerializableStream *>(w.obj);
 }
-cRZSerializableStreamIS *OursIS(World &w)
+// The game-shaped object's faces, for the hook rows' entry points (cRZSerializableStreamAdapters).
+cRZIStream *OursIS(World &w)
 {
-    return reinterpret_cast<cRZSerializableStreamIS *>(w.obj + 0x10);
+    return reinterpret_cast<cRZIStream *>(w.obj + 0x10);
 }
-cRZSerializableStreamSS *OursSS(World &w)
+cIGZSerializableStream *OursSS(World &w)
 {
-    return reinterpret_cast<cRZSerializableStreamSS *>(w.obj + 0x20);
+    return reinterpret_cast<cIGZSerializableStream *>(w.obj + 0x20);
 }
+ifaces::cIGZOStream *OutStream(World &w)
+{
+    return reinterpret_cast<ifaces::cIGZOStream *>(w.outS);
+}
+ifaces::cIGZIStream *InStream(World &w)
+{
+    return reinterpret_cast<ifaces::cIGZIStream *>(w.inS);
+}
+
+using A = cRZSerializableStreamAdapters;
+using Ctor = void *(__thiscall *)(void *, uint32_t);
+using Dtor = void(__thiscall *)(void *);
 
 // Interesting values for sizes and counts around a buffer.
 uint32_t PickCount(std::mt19937 &rng, const World &w)
@@ -376,7 +393,8 @@ DIFF_TEST(cRZSerializableStream_Construct, 0x9cbcf3)
                     uint32_t r = orig(w.obj, order);
                     return uint64_t(r - Addr(w.obj));
                 },
-                [&](World &w) { return uint64_t(Addr(Ours(w)->Construct(order)) - Addr(w.obj)); });
+                [&](World &w) { auto ctor = reinterpret_cast<Ctor>(const_cast<uint8_t *>(&cRZSerializableStream_Constructor));
+                    return uint64_t(Addr(ctor(w.obj, order)) - Addr(w.obj)); });
     }
 }
 
@@ -386,7 +404,7 @@ DIFF_TEST(cRZSerializableStream_Destruct, 0x9cbd43)
     for (int i = 0; i < kCases; ++i) {
         Shape shape;
         Compare(ctx, "Destruct", i, shape, [&](World &w) { orig(w.obj); return uint64_t(0); },
-                [&](World &w) { Ours(w)->Destruct(); return uint64_t(0); });
+                [&](World &w) { reinterpret_cast<Dtor>(const_cast<uint8_t *>(&cRZSerializableStream_Destructor))(w.obj); return uint64_t(0); });
     }
 }
 
@@ -404,7 +422,7 @@ DIFF_TEST(cRZSerializableStream_DeletingDestructor, 0x9cbd79)
                     return uint64_t(r == Addr(w.obj));
                 },
                 [&](World &w) {
-                    cRZSerializableStream *r = Ours(w)->DeletingDestructor(flags);
+                    cRZSerializableStream *r = A::DeletingDestructor(Ours(w), nullptr, flags);
                     if (flags & 1) w.freed = true;
                     return uint64_t(Addr(r) == Addr(w.obj));
                 });
@@ -416,7 +434,7 @@ DIFF_TEST(cRZSerializableStream_DeletingDestructor, 0x9cbd79)
                     return uint64_t(r == Addr(w.obj));
                 },
                 [&](World &w) {
-                    cRZSerializableStream *r = OursIS(w)->vf16_21(flags);
+                    cRZSerializableStream *r = A::DeletingDestructorIS(OursIS(w), nullptr, flags);
                     if (flags & 1) w.freed = true;
                     return uint64_t(Addr(r) == Addr(w.obj));
                 });
@@ -445,9 +463,10 @@ DIFF_TEST(cRZSerializableStream_QueryInterface, 0x9cbe22)
                     },
                     [&](World &w) {
                         void *self = w.obj + (which == 0 ? 0 : which == 1 ? 0x10 : 0x20);
-                        bool r = which == 0 ? Ours(w)->QueryInterface(riid, reinterpret_cast<void **>(outB))
-                                 : which == 1 ? reinterpret_cast<cRZSerializableStreamIS *>(self)->QueryInterface(riid, reinterpret_cast<void **>(outB))
-                                              : reinterpret_cast<cRZSerializableStreamSS *>(self)->QueryInterface(riid, reinterpret_cast<void **>(outB));
+                        void **outPtr = reinterpret_cast<void **>(outB);
+                        bool r = which == 0   ? A::QueryInterface(static_cast<cRZSerializableStream *>(self), nullptr, riid, outPtr)
+                                 : which == 1 ? A::QueryInterfaceIS(static_cast<cRZIStream *>(self), nullptr, riid, outPtr)
+                                              : A::QueryInterfaceSS(static_cast<cIGZSerializableStream *>(self), nullptr, riid, outPtr);
                         markB = outB[0] == 0xdeadbeefu ? 1u : outB[0] == 0 ? 2u : static_cast<uint32_t>(outB[0] - Addr(w.obj));
                         return uint64_t(r);
                     });
@@ -481,7 +500,7 @@ DIFF_TEST(cRZSerializableStream_Release, 0x9cbed8)
                     },
                     [&](World &w) {
                         prep(w);
-                        return uint64_t(which == 0 ? Ours(w)->Release() : which == 1 ? OursIS(w)->Release() : OursSS(w)->Release());
+                        return uint64_t(which == 0 ? Ours(w)->cRZSerializableStream::Release() : which == 1 ? A::ReleaseIS(OursIS(w), nullptr) : A::ReleaseSS(OursSS(w), nullptr));
                     });
         };
         compare("Release", 0);
@@ -508,7 +527,7 @@ DIFF_TEST(cRZSerializableStream_SetVoid, 0x9cbeed)
         const void *s = nullSrc ? nullptr : src.data();
         Compare(ctx, "SetVoid", i, shape,
                 [&](World &w) { return uint64_t(orig(w.obj, s, n) & 0xff); },
-                [&](World &w) { return uint64_t(Ours(w)->SetVoid(s, n)); });
+                [&](World &w) { return uint64_t(A::SetVoid(Ours(w), nullptr, s, n)); });
     }
 }
 
@@ -522,11 +541,11 @@ DIFF_TEST(cRZSerializableStream_SetByteOrder, 0x9cbdee)
         Shape shape;
         uint32_t order = i % 5 == 0 ? 0 : i % 5 == 1 ? 1 : uint32_t(rng());
         Compare(ctx, "SetByteOrder", i, shape, [&](World &w) { return uint64_t(orig(w.obj, order) & 0xff); },
-                [&](World &w) { return uint64_t(Ours(w)->SetByteOrder(order)); });
+                [&](World &w) { return uint64_t(A::SetByteOrder(Ours(w), nullptr, order)); });
         Compare(ctx, "SetByteOrderIS", i, shape, [&](World &w) { return uint64_t(origIS(w.obj + 0x10, order) & 0xff); },
-                [&](World &w) { return uint64_t(OursIS(w)->vf16_22(order)); });
+                [&](World &w) { return uint64_t(A::SetByteOrderIS(OursIS(w), nullptr, order)); });
         Compare(ctx, "SetByteOrderSS", i, shape, [&](World &w) { return uint64_t(origSS(w.obj + 0x20, order) & 0xff); },
-                [&](World &w) { return uint64_t(OursSS(w)->vf32_8(order)); });
+                [&](World &w) { return uint64_t(A::SetByteOrderSS(OursSS(w), nullptr, order)); });
     }
 }
 
@@ -538,20 +557,29 @@ DIFF_TEST(cRZSerializableStream_Reset, 0x9cbf2f)
     for (int i = 0; i < kCases; ++i) {
         Shape shape;
         Compare(ctx, "Reset", i, shape, [&](World &w) { return uint64_t(orig(w.obj) & 0xff); },
-                [&](World &w) { return uint64_t(Ours(w)->Reset()); });
+                [&](World &w) { return uint64_t(A::Reset(Ours(w), nullptr)); });
         Compare(ctx, "ResetIS", i, shape, [&](World &w) { return uint64_t(origIS(w.obj + 0x10) & 0xff); },
-                [&](World &w) { return uint64_t(OursIS(w)->vf16_23()); });
+                [&](World &w) { return uint64_t(A::ResetIS(OursIS(w), nullptr)); });
         Compare(ctx, "ResetSS", i, shape, [&](World &w) { return uint64_t(origSS(w.obj + 0x20) & 0xff); },
-                [&](World &w) { return uint64_t(OursSS(w)->vf32_9()); });
+                [&](World &w) { return uint64_t(A::ResetSS(OursSS(w), nullptr)); });
     }
 }
 
 DIFF_TEST(cRZSerializableStream_Remaining, 0x9cbff6)
 {
+    // Narrowed (docs/verification.md): with the position past the size the original's subtraction wraps (a count that
+    // runs off the buffer); ours answers 0 there, checked on ours alone. Valid states (position within size) compare.
     auto orig = ctx.Original<Th0>(0x9cbff6);
     for (int i = 0; i < kCases; ++i) {
         Shape shape;
         shape.allowPosPastSize = true;
+        World probe;
+        Build(probe, ctx, i, shape);
+        if (*reinterpret_cast<uint32_t *>(probe.obj + 0x2c) > *reinterpret_cast<uint32_t *>(probe.obj + 0x24)) {
+            ++ctx.cases;
+            if (Ours(probe)->Remaining() != 0) ctx.Fail("Remaining seed %d: position past the size, ours not 0", i);
+            continue;
+        }
         Compare(ctx, "Remaining", i, shape, [&](World &w) { return uint64_t(orig(w.obj)); },
                 [&](World &w) { return uint64_t(Ours(w)->Remaining()); });
     }
@@ -562,7 +590,7 @@ DIFF_TEST(cRZSerializableStream_Remaining, 0x9cbff6)
             Build(a, ctx, 1, Shape());
             Put(a.obj, 0x24, size);
             Put(a.obj, 0x2c, pos);
-            uint32_t want = orig(a.obj), got = Ours(a)->Remaining();
+            uint32_t want = pos > size ? 0 : orig(a.obj), got = Ours(a)->Remaining();
             ++ctx.cases;
             if (want != got) ctx.Fail("Remaining(size 0x%x, pos 0x%x): original 0x%x, ours 0x%x", size, pos, want, got);
             // Keep the destructor from freeing a data pointer the test never owned.
@@ -616,8 +644,18 @@ DIFF_TEST(cRZSerializableStream_Skip, 0x9cbf71)
         uint32_t pos = *reinterpret_cast<uint32_t *>(probe.obj + 0x2c);
         uint32_t left = size - pos;
         uint32_t n = i % 5 == 0 ? left : i % 5 == 1 ? left + 1 : i % 5 == 2 ? 0 : i % 5 == 3 ? uint32_t(rng()) : left - 1;
+        if (pos > size) {
+            // Narrowed as Remaining's: nothing is left, so only a zero-byte skip clears the error flag (any other sets
+            // it), and the position stays.
+            ++ctx.cases;
+            Run(probe, [&](World &w) { return uint64_t(A::Skip(OursIS(w), nullptr, n)); });
+            uint8_t error = probe.obj[0x30];
+            if (error != (n != 0) || *reinterpret_cast<uint32_t *>(probe.obj + 0x2c) != pos)
+                ctx.Fail("Skip seed %d: position past the size, n 0x%x: ours left error %u", i, n, error);
+            continue;
+        }
         Compare(ctx, "Skip", i, shape, [&](World &w) { return uint64_t(orig(w.obj + 0x10, n) & 0xff); },
-                [&](World &w) { return uint64_t(OursIS(w)->Skip(n)); });
+                [&](World &w) { return uint64_t(A::Skip(OursIS(w), nullptr, n)); });
     }
 }
 
@@ -646,7 +684,7 @@ DIFF_TEST(cRZSerializableStream_GetVoid, 0x9cbda0)
                     return r;
                 },
                 [&](World &w) {
-                    uint64_t r = OursIS(w)->GetVoid(bufB, n);
+                    uint64_t r = A::GetVoid(OursIS(w), nullptr, bufB, n);
                     gotB.assign(bufB, bufB + sizeof(bufB));
                     return r;
                 });
@@ -662,7 +700,7 @@ DIFF_TEST(cRZSerializableStream_Write, 0x9cbfab)
         Shape shape;
         shape.dataNullWithSize = true;
         Compare(ctx, "Write", i, shape, [&](World &w) { return uint64_t(orig(w.obj + 0x20, w.outS) & 0xff); },
-                [&](World &w) { return uint64_t(OursSS(w)->Write(w.outS)); });
+                [&](World &w) { return uint64_t(A::Write(OursSS(w), nullptr, OutStream(w))); });
     }
 }
 
@@ -687,7 +725,7 @@ DIFF_TEST(cRZSerializableStream_Read, 0x9cbe85)
                 },
                 [&](World &w) {
                     gReadSize = scripted;
-                    return uint64_t(OursSS(w)->Read(w.inS));
+                    return uint64_t(A::Read(OursSS(w), nullptr, InStream(w)));
                 });
     }
     gReadFail = false;

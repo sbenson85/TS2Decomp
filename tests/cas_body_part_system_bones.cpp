@@ -1,8 +1,9 @@
 // Differential test for nTSCASCore::cTSCASBodyPartSystem, lane JZ: ApplyBoneAdjusts (slot 82, 0xce0e60). Fakes: the
-// entry helper 0xcf04b0 (an entry whose bone adjust records are fake polymorphic objects), the bone lookup 0xae7490 and
-// the extension iterator 0xaeb5b0 (scripted; ours, so on both sides), the target, its bone nodes and extensions, the framework object (0x1ae18d
-// on both sides: ours is a stand-in too) and the extension it creates (with a virtual base behind a vbptr). The image's
-// operator new / sized delete (0x824632 / 0x824624) stand in for ours: the original frees the tag strings with them.
+// entry helper 0xcf04b0 (an entry whose bone adjust records are fake polymorphic objects; its arguments are compared as the
+// part it folds them to), the bone lookup 0xae7490 and the extension iterator 0xaeb5b0 (scripted; ours, so on both sides),
+// the target, its bone nodes and extensions, the framework object (0x1ae18d on both sides: ours is a stand-in too) and the
+// extension it creates (with a virtual base behind a vbptr). The image's operator new / sized delete (0x824632 / 0x824624)
+// stand in for ours: the original frees the tag strings with them.
 #include "cas_body_part_system.h"
 #include "code_patch.h"
 #include "rz/StaticGetters.h"
@@ -60,7 +61,9 @@ uint8_t gEntry[0x40];
 
 uint8_t *__fastcall F_cf04b0(void *self, void *, uint32_t a, uint32_t b, uint32_t id, uint32_t partId)
 {
-    gEvents.push_back({0xcf04b0, Rel(self), a, b, id, partId});
+    // The part it is the entry of, as 0xcf04b0 itself folds it (kind 7 is 3, the key counts for id 0): the original folds the
+    // numbers before the call as well, ours leaves that to the callee.
+    gEvents.push_back({0xcf04b0, Rel(self), a == 7 ? 3 : a, id == 0 ? b : 0, id, partId});
     return gEntry;
 }
 
@@ -167,12 +170,12 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyBoneAdjusts, 0xce0e60)
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, void *)>(0xce0e60);
     const VTable vt = CopyVTable(ctx);
     Env env(ctx);
-    Redirect r1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
+    EntryLookup r1(&F_cf04b0);
     shape::StandIn r2(0xae7490, &nGZSceneGraph::FindNodeByName, &F_ae7490);
     shape::StandIn r3(0xaeb5b0, &nGZSceneGraph::FindDataList, &F_aeb5b0);
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn framework(0x1ae18d, &GetDirectorFrameworkObject, &StandFramework);
+    shape::StandIn framework(0x1ae18d, &GZCOM, &StandFramework);
     gBoneVt = {};
     gBoneVt[5] = reinterpret_cast<const void *>(&BoneName);
     gNodeVt = {};

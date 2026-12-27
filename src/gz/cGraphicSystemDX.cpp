@@ -14,9 +14,9 @@
 #include <new>
 
 #include "app/WinMain.h" // nGZGraphic4::cError
+#include "game/d3dx9.h"
 #include "game/game.h"
 #include "game/import_slots.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cDeviceEnum.h"
 #include "gz/cEventFaces.h" // the null event's vtable
@@ -29,7 +29,7 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/MiscHelpersA.h"     // LogD3DError
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 // LogD3DError's source file for this class's report.
 TS2_OWNED_STATIC(const char, d9cf08)[];
@@ -61,8 +61,8 @@ public:
     HeldService(uint32_t id, uint32_t iid)
     {
         mRef.mObject = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &mRef.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(id, iid, &mRef.mObject);
     }
     ~HeldService() { mRef.ReleaseObject(); }
     HeldService(const HeldService &) = delete;
@@ -91,14 +91,6 @@ private:
 };
 
 IDirect3D9 *CreateDirect3D() { return ImportSlot<IDirect3D9 *(WINAPI *)(UINT), kDirect3DCreate9Iat>()(kD3DSdkVersion); }
-
-[[noreturn]] void ThrowGraphicsError(uint32_t code)
-{
-    cError error;
-    error.mVTable = &ts2_rva_d9cd70; // cError's vtable (owned static, app/WinMain.h)
-    error.mCode = code;
-    throw error;
-}
 
 ifaces::cIDisplayMonitor *MonitorOf(cDeviceDX *device) { return As<ifaces::cIDisplayMonitor>(device->GetDisplayMonitorConst()); }
 
@@ -201,7 +193,7 @@ uint32_t cGraphicSystemDX::Release() { return Behavior::Release(); }
 
 // ---- the behaviour ----
 
-void cGraphicSystemDX::OnEvent(uint32_t type, uint32_t, void *data, uint32_t arg3)
+void cGraphicSystemDX::OnEvent(uint32_t type, uint32_t, void *data, cIGZUnknown *sender)
 {
     const uint32_t *const words = static_cast<const uint32_t *>(data);
     if (type == kConnectionChangedEvent) {
@@ -216,7 +208,7 @@ void cGraphicSystemDX::OnEvent(uint32_t type, uint32_t, void *data, uint32_t arg
         }
         const int32_t current = mCurrentDevice;
         if (current >= 0 && static_cast<uint32_t>(current) < mDevices.size() &&
-            arg3 == reinterpret_cast<uintptr_t>(mDevices[current].Get()))
+            sender == static_cast<cIGZUnknown *>(mDevices[current].Get()))
             NotifyListeners(kCurrentDeviceStateEvent, 0, data);
     } else if (type == kCanvasEvent) {
         HandleCanvasEvent(words);
@@ -234,7 +226,7 @@ void cGraphicSystemDX::OnEvent(uint32_t type, uint32_t, void *data, uint32_t arg
     } else if (type == kDeviceFrameEvent) {
         const int32_t current = mCurrentDevice;
         if (current >= 0 && static_cast<uint32_t>(current) < mDevices.size() &&
-            arg3 == reinterpret_cast<uintptr_t>(mDevices[current].Get()))
+            sender == static_cast<cIGZUnknown *>(mDevices[current].Get()))
             NotifyListeners(kCurrentDeviceFrameEvent, 0, data);
     }
 }
@@ -254,7 +246,7 @@ int32_t cGraphicSystemDX::GetCurrentDevice() { return mCurrentDevice; }
 int32_t cGraphicSystemDX::FindWindowDevice()
 {
     HeldService window(kWindowServiceId, kWindowCanvasIid);
-    if (window.Window()->GetFlag18()) return -1;
+    if (window.Window()->IsFullscreen()) return -1;
     void *const monitor = window.Window()->GetMonitor();
     if (!monitor) return -1;
     for (uint32_t i = 0; i < mDevices.size(); ++i)
@@ -279,35 +271,32 @@ bool cGraphicSystemDX::HasDirect3D(uint32_t kind)
     return false;
 }
 
-void *cGraphicSystemDX::GetVertexDeclarationsManager27() { return cVertexDeclarationsManagerDX::Instance(); }
+void *cGraphicSystemDX::UnidentifiedDeclarationsManagerGetter() { return cVertexDeclarationsManagerDX::Instance(); }
 cPaletteEntry *cGraphicSystemDX::GetPalette() { return mPalette; }
 IDirect3DDevice9 *cGraphicSystemDX::GetNullDevice() { return &gNullDevice; }
 
-// Slots 30-33 hand straight on to the statically linked D3DX / DXErr library (its code, kept in the image).
+// Slots 30-33 hand straight on to the statically linked D3DX / DXErr library (external-imports seam: game/d3dx9.h).
 const char *cGraphicSystemDX::GetErrorString(long hr)
 {
-    return OriginalFunction<const char *(__stdcall *)(long), 0xd5663>()(hr);
+    return d3dx9::GetErrorString9A(hr);
 }
 
 long cGraphicSystemDX::CreateMeshFVF(uint32_t faces, uint32_t vertices, uint32_t options, uint32_t fvf,
                                      IDirect3DDevice9 *device, void **mesh)
 {
-    return OriginalFunction<long(__stdcall *)(uint32_t, uint32_t, uint32_t, uint32_t, IDirect3DDevice9 *, void **),
-                            0x1c087>()(faces, vertices, options, fvf, device, mesh);
+    return d3dx9::CreateMeshFVF(faces, vertices, options, fvf, device, mesh);
 }
 
 long cGraphicSystemDX::OptimizeFaces(const void *indices, uint32_t faces, uint32_t vertices, int32_t indices32,
                                      uint32_t *remap)
 {
-    return OriginalFunction<long(__stdcall *)(const void *, uint32_t, uint32_t, int32_t, uint32_t *), 0x1c0e1>()(
-        indices, faces, vertices, indices32, remap);
+    return d3dx9::OptimizeFaces(indices, faces, vertices, indices32, remap);
 }
 
 long cGraphicSystemDX::OptimizeVertices(const void *indices, uint32_t faces, uint32_t vertices, int32_t indices32,
                                         uint32_t *remap)
 {
-    return OriginalFunction<long(__stdcall *)(const void *, uint32_t, uint32_t, int32_t, uint32_t *), 0x1546d>()(
-        indices, faces, vertices, indices32, remap);
+    return d3dx9::OptimizeVertices(indices, faces, vertices, indices32, remap);
 }
 
 // ---- cIGZSystemService ----
@@ -330,8 +319,8 @@ bool cGraphicSystemDX::Init()
     window.Window()->Connect(kResizeEvent, self, kResizeEvent);
     window.Window()->Connect(kCanvasEvent, self, kCanvasEvent);
     BuildDevices();
-    if (!mDirect3D.mObject) ThrowGraphicsError(1);
-    if (mDirect3D.mObject->GetAdapterCount() == 0 || mDevices.empty() || mCurrentDevice < 0) ThrowGraphicsError(2);
+    if (!mDirect3D.mObject) throw cError(1);
+    if (mDirect3D.mObject->GetAdapterCount() == 0 || mDevices.empty() || mCurrentDevice < 0) throw cError(2);
     return true;
 }
 
@@ -440,11 +429,9 @@ void cGraphicSystemDX::HandleCanvasEvent(const uint32_t *message)
             D3DADAPTER_IDENTIFIER9 identifier;
             const HRESULT hr = fresh->GetAdapterIdentifier(i, 0, &identifier);
             if (FAILED(hr))
-                LogD3DError(static_cast<uint32_t>(hr),
-                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_rva_d9cf08)),
-                            kLineAdapterIdentifier);
+                LogD3DError(hr, ts2_rva_d9cf08, kLineAdapterIdentifier);
             const D3DADAPTER_IDENTIFIER9 known =
-                static_cast<cIDeviceEnum *>(mDevices[i]->GetDeviceEnum45())->GetAdapterIdentifier();
+                mDevices[i]->GetDeviceEnumDXConst()->GetAdapterIdentifier();
             if (std::memcmp(&identifier.DeviceIdentifier, &known.DeviceIdentifier, sizeof(GUID)) != 0) {
                 same = false;
                 break;
@@ -467,7 +454,7 @@ void cGraphicSystemDX::HandleCanvasEvent(const uint32_t *message)
         TearDown();
         BuildDevices();
         HeldService window(kWindowServiceId, kWindowCanvasIid);
-        window.Window()->SetFlag19(true);
+        window.Window()->SetInputOff(true);
         if (mRestorePending && mCurrentDevice >= 0 && !mDevices.empty()) {
             mRestorePending = false;
             RestoreDeviceSettings(mDevices[mCurrentDevice].Get(), mSavedSettings);

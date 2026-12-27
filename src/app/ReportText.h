@@ -3,8 +3,8 @@
 // calendar date and time-of-day classes (the time stamp in the report and dump file names), the
 // time-zone / daylight-saving rules they apply, and the report's helpers.
 //
-// Both classes are tiny value objects. cRZDate carries the game's vtable (0xda311c; slots 0 and 1 are
-// `ret 8` stubs, slot 2 is Format) and a Julian day number; cRZTime is a bare count of seconds since
+// Both classes are tiny value objects. cRZDate is a Julian day number with a three-slot vtable (the game's
+// 0xda311c; slots 0 and 1 are `ret 8` stubs, slot 2 is Format); cRZTime is a bare count of seconds since
 // the Unix epoch (UTC), with local-time views derived from the C runtime's time zone variables.
 #include "gz/cIGZString.h"
 #include "rz/cRZString.h"
@@ -13,8 +13,6 @@
 #include <cstdint>
 
 namespace appbase {
-
-struct cRZTime;
 
 struct cRZDate {
     static constexpr uint32_t kVTable = 0xda311c;
@@ -30,20 +28,31 @@ struct cRZDate {
     // 0x1b98e2 (__cdecl): the Julian day number of a date, 0 for an invalid one.
     static uint32_t __cdecl ToJulianDay(uint32_t month, uint32_t day, uint32_t year);
 
-    // 0x1b969a (__thiscall, ret 4): copy constructor. Returns this.
-    cRZDate *Copy(const cRZDate *other);
-    // 0x1b96af (__thiscall, ret 8): `days` after the start of `year`, or after the epoch when the
-    // year is 0 (through Set). Returns this.
-    cRZDate *ConstructDays(uint32_t days, uint32_t year);
-    // 0x1b96cb (__thiscall, ret 0xc): the date; an invalid one becomes Julian day 0. Returns this.
-    cRZDate *ConstructDate(uint32_t month, uint32_t day, uint32_t year);
-    // 0x1b96f1 (__thiscall): today's local date. Returns this.
-    // ORIGINAL-BUG: the time value handed to localtime is read as 64 bits from a 32-bit stack slot,
-    // so its upper half is the caller's saved frame pointer. That is never a valid time_t, the
-    // conversion fails and leaves every field -1, and the date becomes month 0, which is invalid:
-    // Julian day 0 (the report and dump names get a nonsense year/month/day, the time of day is
-    // right because it comes from cRZTime).
-    cRZDate *ConstructToday();
+    // 0x1b969a
+    cRZDate(const cRZDate &other);
+    // 0x1b96af: `days` after the start of `year`, or after the epoch when the year is 0 (through Set).
+    cRZDate(uint32_t days, uint32_t year);
+    // 0x1b96cb: the date; an invalid one becomes Julian day 0.
+    cRZDate(uint32_t month, uint32_t day, uint32_t year);
+    // 0x1b96f1: today's local date.
+    // ORIGINAL-BUG: 0x1b96f1 keeps time(0) in a 32-bit stack slot and gives localtime its address, which reads
+    // 64 bits: the upper half is the saved frame pointer. That is never a valid time_t, the conversion fails and
+    // leaves every field -1, and the date becomes month 0, which is invalid: Julian day 0 (the report and dump
+    // names get a nonsense year/month/day, the time of day is right because it comes from cRZTime).
+    // Disassembly: 0x1b9702 calls _time64, 0x1b9707 stores eax alone at [ebp-4] (the top of the frame, so [ebp] is the
+    // upper half), 0x1b970a..0x1b9712 pass that address to the localtime call.
+    cRZDate();
+    cRZDate &operator=(const cRZDate &) = default;
+
+    // Slots 0 and 1 of 0xda311c are `ret 8` stubs. Nothing in the game calls them (src/, tests/ and standalone/ searched by
+    // class and slot name).
+    virtual void UnidentifiedSlot0(uint32_t a1, uint32_t a2);
+    virtual void UnidentifiedSlot1(uint32_t a1, uint32_t a2);
+    // 0x1b9738 (slot 2): writes the date into `out` through its Sprintf slot (31) in one of several layouts:
+    // 1 and -1 (and 0): M/D/Y; 3, 4, 10, 11: D.M.Y; 7, 8, 14: D-M-Y; 9: Y.M.D; 15: Y/M/D; every other
+    // value: D/M/Y.
+    virtual void Format(cIGZString *out, int32_t format) const;
+
     // 0x1b9a8b (__thiscall, ret 8): Julian day = days + (year == 0 ? kEpochDay : day 31 December of
     // year - 1).
     void Set(uint32_t days, uint32_t year);
@@ -55,37 +64,34 @@ struct cRZDate {
     uint32_t GetYear() const;
     // 0x1b9aba (__thiscall): the day of the week, 1..7 (7 is Sunday).
     uint32_t GetWeekday() const;
-    // 0x1b9a53 (__thiscall, ret 8): `out` becomes the latest date on or before this one that falls on
-    // the given weekday (1..7; the argument is compared as an unsigned zero-based index). Returns out.
-    cRZDate *GetPreviousWeekday(cRZDate *out, uint32_t weekday) const;
-    // 0x1b9738 (__thiscall, ret 8, vtable slot 2): writes the date into `out` through its Sprintf slot
-    // (31) in one of several layouts: 1 and -1 (and 0): M/D/Y; 3, 4, 10, 11: D.M.Y; 7, 8, 14: D-M-Y;
-    // 9: Y.M.D; 15: Y/M/D; every other value: D/M/Y.
-    void Format(cIGZString *out, int32_t format) const;
+    // 0x1b9a53 (__thiscall, ret 8): the latest date on or before this one that falls on the given weekday
+    // (1..7; the argument is compared as an unsigned zero-based index).
+    cRZDate GetPreviousWeekday(uint32_t weekday) const;
 
-    const void *vtable;   // 0x00: the game's vtable
-    uint32_t julianDay;   // 0x04
+    uint32_t julianDay; // 0x04
 };
 
 static_assert(sizeof(cRZDate) == 8, "cRZDate size");
-static_assert(offsetof(cRZDate, julianDay) == 4, "cRZDate layout");
 
+// The three static factories return by value: with user-declared constructors MSVC returns the class through a hidden
+// first argument, which is also the value left in eax: the original's `cRZTime *out` convention.
 struct cRZTime {
-    // 0x1452d5 (__cdecl): out = ((day - epoch) * 24 + hours) * 3600 + the C runtime's time zone
-    // offset (seconds west of UTC). Returns out.
-    static cRZTime *__cdecl FromDate(cRZTime *out, const cRZDate *date, uint32_t hours);
-    // 0x145268 (__cdecl): the moment daylight saving starts in `year`: 2:00 on 6 Jan 1974 / 23 Feb
-    // 1975, otherwise on the Sunday on or before 8 April. Returns out.
-    static cRZTime *__cdecl DaylightStart(cRZTime *out, uint32_t year);
-    // 0x145455 (__cdecl): the moment it ends: 1:00 on the Sunday on or before 31 October. Returns out.
-    static cRZTime *__cdecl DaylightEnd(cRZTime *out, uint32_t year);
+    // 0x1452d5 (__cdecl): ((day - epoch) * 24 + hours) * 3600 + the C runtime's time zone offset (seconds
+    // west of UTC).
+    static cRZTime __cdecl FromDate(const cRZDate &date, uint32_t hours);
+    // 0x145268 (__cdecl): the moment daylight saving starts in `year`: 2:00 on 6 Jan 1974 / 23 Feb 1975,
+    // otherwise on the Sunday on or before 8 April.
+    static cRZTime __cdecl DaylightStart(uint32_t year);
+    // 0x145455 (__cdecl): the moment it ends: 1:00 on the Sunday on or before 31 October.
+    static cRZTime __cdecl DaylightEnd(uint32_t year);
 
-    // 0x144f81 (__thiscall, ret 0x10): the time of day on a date as UTC seconds. A date with Julian
-    // day 0 gives 0; otherwise the local time is converted with the time zone and the daylight
-    // saving rule (two checks, one hour either side; a time inside the spring gap gives 0). Returns this.
-    cRZTime *Construct(const cRZDate *date, uint32_t hour, uint32_t minute, uint32_t second);
-    // 0x144ff4 (__thiscall): the current time. Returns this.
-    cRZTime *ConstructNow();
+    explicit cRZTime(uint32_t utcSeconds) : seconds(utcSeconds) {}
+    // 0x144f81: the time of day on a date as UTC seconds. A date with Julian day 0 gives 0; otherwise the local
+    // time is converted with the time zone and the daylight saving rule (two checks, one hour either side; a
+    // time inside the spring gap gives 0).
+    cRZTime(const cRZDate &date, uint32_t hour, uint32_t minute, uint32_t second);
+    // 0x144ff4: the current time.
+    cRZTime();
     // 0x14583b (__thiscall): whether daylight saving applies at this moment (0 or 1): the C runtime's
     // daylight flag is set and the moment lies in [start, end) of its year.
     uint32_t IsDaylightSaving() const;
@@ -100,6 +106,21 @@ struct cRZTime {
 };
 
 static_assert(sizeof(cRZTime) == 4, "cRZTime size");
+
+// The hooks' entry points for the constructors and the virtual (docs/standalone-shape.md): `this` in ecx.
+struct cRZDateAdapters {
+    static cRZDate *__fastcall Copy(void *memory, void *edx, const cRZDate &other);                       // 0x1b969a
+    static cRZDate *__fastcall FromDays(void *memory, void *edx, uint32_t days, uint32_t year);           // 0x1b96af
+    static cRZDate *__fastcall FromDate(void *memory, void *edx, uint32_t month, uint32_t day, uint32_t year); // 0x1b96cb
+    static cRZDate *__fastcall Today(void *memory, void *edx);                                            // 0x1b96f1
+    static void __fastcall Format(const cRZDate *date, void *edx, cIGZString *out, int32_t format);       // 0x1b9738
+};
+
+struct cRZTimeAdapters {
+    static cRZTime *__fastcall FromParts(void *memory, void *edx, const cRZDate &date, uint32_t hour, uint32_t minute,
+                                         uint32_t second);           // 0x144f81
+    static cRZTime *__fastcall Now(void *memory, void *edx);         // 0x144ff4
+};
 
 // 0x145774 (__cdecl): the current local time as seconds since 2 February 1997 (the GUID generator's
 // epoch): days between that date and today, plus the local hour, minute and second.

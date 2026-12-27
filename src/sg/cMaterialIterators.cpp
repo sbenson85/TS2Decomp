@@ -7,19 +7,8 @@
 
 namespace nGZSceneGraph {
 
-namespace {
-
-// QueryInterface, AddRef and Release of every one of the three (the bodies 0x178b20, 0x148fb0 and 0x1a84c0 the game's
-// vtables share with unrelated classes): only cIGZUnknown (id 1) is answered, counted; the last Release deletes.
-template <class T> bool QueryUnknown(T *self, uint32_t riid, void **out)
-{
-    if (out == nullptr || riid != 1) return false;
-    *out = self;
-    self->AddRef();
-    return true;
-}
-
-} // namespace
+// QueryInterface, AddRef and Release of every one of the three are the bodies 0x178b20, 0x148fb0 and 0x1a84c0 the game's
+// vtables share with unrelated classes: only cIGZUnknown (id 1) is answered, counted; the last Release deletes.
 
 // ---- cMaterialHandleIterator ----
 
@@ -38,7 +27,13 @@ cMaterialHandleIterator::cMaterialHandleIterator(const cMaterialHandleIterator &
 {
 }
 
-bool cMaterialHandleIterator::QueryInterface(uint32_t riid, void **out) { return QueryUnknown(this, riid, out); }
+bool cMaterialHandleIterator::QueryInterface(uint32_t riid, void **out)
+{
+    if (out == nullptr || riid != 1) return false;
+    *out = this;
+    AddRef();
+    return true;
+}
 
 uint32_t cMaterialHandleIterator::AddRef() { return ++mCount; }
 
@@ -72,14 +67,20 @@ void *cRenderShaderContextIterator::operator new(size_t) noexcept { return reint
 
 void cRenderShaderContextIterator::operator delete(void *block) noexcept { reinterpret_cast<RZFastFixed0xc *>(&ts2_rva_10f6824)->Free(block); }
 
-cRenderShaderContextIterator::cRenderShaderContextIterator(const MaterialListNode *node) : mCount(0), mNode(node) {}
+cRenderShaderContextIterator::cRenderShaderContextIterator(const MaterialVariantNode *node) : mCount(0), mNode(node) {}
 
 cRenderShaderContextIterator::cRenderShaderContextIterator(const cRenderShaderContextIterator &other)
     : mCount(0), mNode(other.mNode)
 {
 }
 
-bool cRenderShaderContextIterator::QueryInterface(uint32_t riid, void **out) { return QueryUnknown(this, riid, out); }
+bool cRenderShaderContextIterator::QueryInterface(uint32_t riid, void **out)
+{
+    if (out == nullptr || riid != 1) return false;
+    *out = this;
+    AddRef();
+    return true;
+}
 
 uint32_t cRenderShaderContextIterator::AddRef() { return ++mCount; }
 
@@ -97,15 +98,7 @@ bool cRenderShaderContextIterator::IsEqual(const cIRenderShaderContextIterator *
     return mNode == static_cast<const cRenderShaderContextIterator *>(other)->mNode;
 }
 
-MaterialVariantValue cRenderShaderContextIterator::Get()
-{
-    MaterialVariantValue value;
-    value.key[0] = mNode->value[0];
-    value.key[1] = mNode->value[1];
-    value.key[2] = mNode->value[2];
-    value.material = reinterpret_cast<cIGZUnknown *>(static_cast<uintptr_t>(mNode->value[3]));
-    return value;
-}
+MaterialVariantValue cRenderShaderContextIterator::Get() { return mNode->value; }
 
 void cRenderShaderContextIterator::Next() { mNode = mNode->next; }
 
@@ -115,11 +108,17 @@ void *cShaderIterator::operator new(size_t) noexcept { return reinterpret_cast<R
 
 void cShaderIterator::operator delete(void *block) noexcept { reinterpret_cast<RZFastFixed0xc *>(&ts2_rva_10f6830)->Free(block); }
 
-cShaderIterator::cShaderIterator(const MaterialListNode *node) : mCount(0), mNode(node) {}
+cShaderIterator::cShaderIterator(const MaterialListenerNode *node) : mCount(0), mNode(node) {}
 
 cShaderIterator::cShaderIterator(const cShaderIterator &other) : mCount(0), mNode(other.mNode) {}
 
-bool cShaderIterator::QueryInterface(uint32_t riid, void **out) { return QueryUnknown(this, riid, out); }
+bool cShaderIterator::QueryInterface(uint32_t riid, void **out)
+{
+    if (out == nullptr || riid != 1) return false;
+    *out = this;
+    AddRef();
+    return true;
+}
 
 uint32_t cShaderIterator::AddRef() { return ++mCount; }
 
@@ -142,7 +141,7 @@ void *cShaderIterator::Get()
     // The node's value starts with the listener; it is asked for the shader interface and the answer is returned as is
     // (when the query fails the original returns the uninitialised stack word it passed; ours returns null).
     void *shader = nullptr;
-    reinterpret_cast<cIGZUnknown *>(static_cast<uintptr_t>(mNode->value[0]))->QueryInterface(kShaderIid, &shader);
+    mNode->value->QueryInterface(kShaderIid, &shader);
     return shader;
 }
 

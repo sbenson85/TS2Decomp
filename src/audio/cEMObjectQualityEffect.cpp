@@ -1,62 +1,49 @@
 #include "audio/cEMObjectQualityEffect.h"
 
-#include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "rz/Singleton_20ddfb.h"
+#include "audio/cEventModifierSupport.h"
 #include "rz/cRZString.h"
+
+using namespace eventmodifier;
 
 namespace {
 
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
-// A curve's text: 0 maps to `start`, 1 to `end`.
-void LoadCurve(void *curve, double start, double end)
+// A curve from `start` at 0 to `end` at 1.
+void LoadCurve(startupobj::ZeroedVector20 &curve, double start, double end)
 {
-    LocalString text;
-    text.s.Sprintf(GameAddress<const char>(cEMObjectQualityEffect::kCurveText), start, end);
-    OriginalFunction<bool(__thiscall *)(void *, void *), 0xc0a86a>()(curve, &text.s);
+    cRZString text;
+    text.Sprintf("0.0, %.2f, 1.0, %.2f", start, end);
+    curve.ParseFromString(text);
 }
 
 // The value a curve gives, through a float and a 64-bit truncation.
-uint32_t CurveValue(void *curve, float x)
+uint32_t CurveValue(const startupobj::ZeroedVector20 &curve, float x)
 {
-    const float value = static_cast<float>(OriginalFunction<double(__thiscall *)(void *, float), 0xc0a6a1>()(curve, x));
+    const float value = curve.Evaluate(x);
     return static_cast<uint32_t>(static_cast<int64_t>(value));
 }
 
 } // namespace
 
+cEMObjectQualityEffect::cEMObjectQualityEffect() = default;
+cEMObjectQualityEffect::~cEMObjectQualityEffect() noexcept = default;
+
 bool cEMObjectQualityEffect::Init()
 {
-    if (!OriginalFunction<bool(__thiscall *)(void *), 0x240684>()(this)) return false;
-    LoadCurve(mLowCurve, kLowCurveStart, kCurveEnd);
-    LoadCurve(mHighCurve, kHighCurveStart, 0.0);
+    if (!cEventModifierBase::Init()) return false;
+    LoadCurve(mLowCurve, 900.0, 20000.0);
+    LoadCurve(mHighCurve, 700.0, 0.0);
     return true;
 }
 
-bool cEMObjectQualityEffect::Apply(void *event, void *)
+bool cEMObjectQualityEffect::ModifyEvent(cITSAudioEvent *event, uint32_t *)
 {
-    const uint32_t key = VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 11>(event, kQualityFilterId);
-    void *registry = VirtualCall<void *(__thiscall *)(void *), 26>(GetCachedSingleton());
-    void *found = VirtualCall<void *(__thiscall *)(void *, uint32_t), 29>(registry, key);
-    if (!found) return false;
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(found);
-    uint32_t &toggle = *GameAddress<uint32_t>(kQualityToggle);
-    toggle = toggle == 0;
-    const float quality = static_cast<float>(toggle);
+    const ObjectRef object = FindEventObject(*event);
+    if (!object) return false;
+    ts2_rva_ff6cb0 = ts2_rva_ff6cb0 == 0;
+    const float quality = static_cast<float>(ts2_rva_ff6cb0);
     const uint32_t low = CurveValue(mLowCurve, quality);
     const uint32_t high = CurveValue(mHighCurve, quality);
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 12>(event, kLowValueId, low);
-    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 12>(event, kHighValueId, high);
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(found);
+    event->SetUint32(soundevent::kLowFilter, low);
+    event->SetUint32(soundevent::kHighFilter, high);
     return true;
 }

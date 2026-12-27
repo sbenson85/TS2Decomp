@@ -8,7 +8,7 @@
 #include "compgeom/Rigid.h"      // Dot87
 #include "gz/cIGZCOM.h"
 #include "numerics/PerlinNoise.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/cImageData.h"
 #include "sg/cTextureImage.h"
 #include "sg/cTextureManager.h" // TextureManager (0xae8750, ours)
@@ -46,7 +46,7 @@ template <class T> struct Held {
 // The COM director's object of class `classId` through interface `iid` into `held` (null when it has none).
 template <class T> void Make(Held<T> &held, uint32_t classId, uint32_t iid)
 {
-    auto *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     void *made = nullptr;
     com->GetClassObject(classId, iid, &made); // receiver: cIGZCOM (ret 12)
     held.p = static_cast<T *>(made);

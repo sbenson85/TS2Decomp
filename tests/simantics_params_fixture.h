@@ -10,6 +10,7 @@
 #include "difftest.h"
 #include "game/game.h"
 #include "rz/RZFixedAllocator.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 
@@ -158,7 +159,8 @@ struct PoolSnap {
     std::vector<uint32_t> freed;
     bool operator==(const PoolSnap &o) const
     {
-        return region == o.region && std::memcmp(alloc, o.alloc, sizeof(alloc)) == 0 && nextPage == o.nextPage && freed == o.freed;
+        return vtpair::SameByteVectors(region, o.region) && std::memcmp(alloc, o.alloc, sizeof(alloc)) == 0 &&
+               nextPage == o.nextPage && freed == o.freed;
     }
 };
 

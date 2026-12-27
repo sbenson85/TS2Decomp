@@ -5,10 +5,12 @@
 namespace {
 
 const HookSpec kHooks[] = {
-    {"nTSSG_cFloorColorGrid_cFloorColorGrid", 0x4056d0, 32, 0xcc7adc6a, &nTSSG::cFloorColorGrid::Construct},
-    {"nTSSG_cFloorColorGrid_CopyConstruct", 0x3c42c0, 32, 0x6b62109a, &nTSSG::cFloorColorGrid::CopyConstruct},
-    {"nTSSG_cFloorColorGrid_Destroy", 0x4058e0, 32, 0xad223a97, &nTSSG::cFloorColorGrid::Destroy},
-    {"nTSSG_cFloorColorGrid_vf0", 0x3c4870, 32, 0x7aa96af2, MemberAddress(&nTSSG::cFloorColorGrid::DeletingDestructor)},
+    {"nTSSG_cFloorColorGrid_cFloorColorGrid", 0x4056d0, 32, 0xcc7adc6a,
+     const_cast<uint8_t *>(&nTSSG::AN_cFloorColorGrid_Constructor)},
+    {"nTSSG_cFloorColorGrid_CopyConstruct", 0x3c42c0, 32, 0x6b62109a,
+     const_cast<uint8_t *>(&nTSSG::AN_cFloorColorGrid_CopyConstructor)},
+    {"nTSSG_cFloorColorGrid_Destroy", 0x4058e0, 32, 0xad223a97, &nTSSG::cFloorColorGridAdapters::Destroy},
+    {"nTSSG_cFloorColorGrid_vf0", 0x3c4870, 32, 0x7aa96af2, &nTSSG::cFloorColorGridAdapters::DeletingDestructor},
     {"nTSSG_cFloorColorGrid_SetSize", 0x4098d0, 32, 0xcd17da1f, MemberAddress(&nTSSG::cFloorColorGrid::SetSize)},
     {"nTSSG_cFloorColorGrid_Cell", 0x409880, 16, 0x83ccf392, MemberAddress(&nTSSG::cFloorColorGrid::Cell)},
     {"nTSSG_cFloorColorGrid_Link", 0x40abd0, 16, 0xa26990e7, MemberAddress(&nTSSG::cFloorColorGrid::Link)},

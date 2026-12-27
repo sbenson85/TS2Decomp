@@ -6,9 +6,10 @@
 
 #include "compgeom/Frames.h"
 #include "compgeom/Rigid.h"
-#include "game/vtable.h"
+#include "sg/cIViewerRefNode.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
+#include "ts/cTSCommonSystemObjects.h"
 
 #include <cmath>
 
@@ -79,7 +80,7 @@ void cTSParticlesEffect::InitParticle(cTSParticle *p)
                 p->mVelocity = p->mPosition;
             } else {
                 Vector3 v;
-                fx::RandomInBox(&v, &d->m38.x);
+                fx::RandomInBox(&v, &d->mDirectionMin.x);
                 p->mVelocity = v;
             }
             speed = Mul(RandomIn(d->mEmitVolume.x, d->mEmitVolume.y), mSpeedScale);
@@ -111,9 +112,9 @@ void cTSParticlesEffect::InitParticle(cTSParticle *p)
 
     if (highFlags & kFlagFacingAxis) {
         Vector3 raw;
-        raw.x = RandomIn(d->m38.x, d->m44.x);
-        raw.y = RandomIn(d->m38.y, d->m44.y);
-        raw.z = RandomIn(d->m38.z, d->m44.z);
+        raw.x = RandomIn(d->mDirectionMin.x, d->mDirectionMax.x);
+        raw.y = RandomIn(d->mDirectionMin.y, d->mDirectionMax.y);
+        raw.z = RandomIn(d->mDirectionMin.z, d->mDirectionMax.z);
         Vector3 axis;
         fx::Normalize(&axis, &raw);
         p->mAxis = axis;
@@ -125,12 +126,12 @@ void cTSParticlesEffect::InitParticle(cTSParticle *p)
     // Stretched along the view: the position moves along the velocity by the size curve and the velocity's length in the view's
     // axes (its first and third columns) over the stretch.
     if ((lowFlags & kFlagStretch) && mScene.Get()) {
-        float view[7]; // slot 140 (the view's transform, 0x1c bytes: position, then the rotation quaternion) fills this
-        const float *const transform =
-            VirtualCall<const float *(__thiscall *)(void *, float *, int), 140>(mScene.Get(), view, 0);
+        nGZSceneGraph::cRigidTransform view; // slot 140 (the view's transform, 0x1c bytes: position, then the rotation quaternion) fills this
+        const nGZSceneGraph::cRigidTransform *const transform =
+            static_cast<nGZSceneGraph::cIViewerRefNode *>(mScene.Get())->GetView(&view, 0);
         nGZCompGeom::FrameMath frame{};
-        frame.mUnknown0 = 1;
-        frame.SetRotation(transform + 3);
+        frame.mFlags = 1;
+        frame.SetRotation(transform->Rotation());
         const float across[3] = {frame.mMatrix[2], frame.mMatrix[5], frame.mMatrix[8]};
         const float along[3] = {frame.mMatrix[0], frame.mMatrix[3], frame.mMatrix[6]};
         const float velocity[3] = {p->mVelocity.x, p->mVelocity.y, p->mVelocity.z};
@@ -158,15 +159,15 @@ void cTSParticlesEffect::InitParticle(cTSParticle *p)
     // The rotations: at least one, a pair of bounds each (a range gives a random, otherwise the lower bound), written from +0x50
     // on for as many as the description counts (the count is a byte: more than the two the description holds read on past them).
     const unsigned count = d->mRotateCount > 1 ? d->mRotateCount : 1u;
-    const float *const bounds = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(d) + 0x180);
-    float *const rotations = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(p) + 0x50);
+    const float *const bounds = &d->mRotateVary[0].x;
+    float *const rotations = &p->mRotation;
     for (unsigned i = 0; i < count; ++i) {
         const float low = bounds[2 * i], high = bounds[2 * i + 1];
         rotations[i] = high > low ? RandomIn(low, high) : low;
     }
 
     if (mConstrain.Get()) {
-        VirtualCall<void(__thiscall *)(void *, fx::EffectsTransform *, fx::EffectsTransform *, Vector3 *, const void *), 3>(
-            mConstrain.Get(), &mLocal, &mWorld, &p->mPosition, &d->mConstrainOffset);
+        const Vector3 offset{d->mConstrainOffset.x, d->mConstrainOffset.y, d->mConstrainOffset.z};
+        static_cast<common_system::cITSEffectsConstraint *>(mConstrain.Get())->Apply(&mLocal, &mWorld, &p->mPosition, &offset);
     }
 }

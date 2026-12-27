@@ -15,14 +15,18 @@
 // for 0x1e95c0 adds a node to the table when the world says so, so the second lookup of vf34 and vf15 finds it. The
 // vector insert 0x1d6520 is library code: the image's runs on one side and the toolchain's on ours, counting the fakes.
 // Its growth meets the game's heap in tests/ts_want_simulator_gf.cpp (the same helper, rz/CountedRefVector.h).
+#include "gz_persist_resource_manager_ours.h"
 #include "difftest.h"
 #include "gz/cGZPersistResourceManager.h"
+#include "rz/GameAllocator.h"
 #include "rz/cRZFileName.h"
 #include "rz/cRZString.h"
 #include "std/StdHash.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSPersistResourceKeyFilterIgnoreDuplicates.h"
 #include "ts_persist_system_shape.h"
 #include "shape.h"
+#include "ts_services_fixture.h"
 
 #include <cstdio>
 #include <cstring>
@@ -226,13 +230,15 @@ uint32_t __fastcall SeqValue(void *self, void *)
 }
 
 // Slot 19 (fill `out` with the filter): records the filter's fields by value, and appends 0..2 elements to out.
+uint32_t gOurFilterVT = 0;
+
 uint32_t __fastcall FillOut(void *self, void *, ByteVec *out, const uint8_t *filter)
 {
     Note(19, self);
     RecPtr(out);
     uint32_t w[7];
     std::memcpy(w, filter, sizeof(w));
-    Rec(w[0]); // the game's vtable
+    Rec(w[0] == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0xda62d4))) || w[0] == gOurFilterVT);
     Rec(w[1]); // reference count
     const auto *head = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(w[2]));
     Rec(head[0] == w[2] && head[1] == w[2] && head[2] == w[2]);
@@ -598,7 +604,7 @@ PS_TEST(TSPersistSystem3_vf34, 0x1dea30)
                 },
                 [&](World &w) {
                     void *out = w.obj[11];
-                    uint32_t r = psshape::Call(PSX(vf34), w.primary, w.keyBlock, &out);
+                    uint32_t r = psshape::Call(PSX(FindSegmentWithKey), w.primary, w.keyBlock, &out);
                     RecPtr(out);
                     return r & 0xff;
                 });
@@ -614,7 +620,7 @@ PS_TEST(TSPersistSystem3_vf15, 0x1e5670)
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf15", seed, &Vf34Setup,
                 [&](World &w) { return uint32_t(orig(w.primary, w.keyBlock)) & 0xff; },
-                [&](World &w) { return uint32_t(psshape::Call(PSX(vf15), w.primary, w.keyBlock)) & 0xff; });
+                [&](World &w) { return uint32_t(psshape::Call(PSX(TestForKey), w.primary, w.keyBlock)) & 0xff; });
     }
 }
 
@@ -757,6 +763,10 @@ template <typename Call> uint32_t RecordFrees(Call call)
 
 PS_TEST(TSPersistSystem3_vf168_35, 0x1df880)
 {
+    if (!gOurFilterVT) {
+        cTSPersistResourceKeyFilterIgnoreDuplicates sample;
+        gOurFilterVT = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shape::VTableAt(&sample, 0)));
+    }
     using F = uint32_t(__thiscall *)(void *, void *, uint32_t);
     auto orig = ctx.Original<F>(0x1df880);
     CodePatch fill(ctx.image.At(0x1e95c0), reinterpret_cast<void *>(&FillInStandIn));
@@ -777,6 +787,10 @@ PS_TEST(TSPersistSystem3_vf168_35, 0x1df880)
 
 PS_TEST(TSPersistSystem3_vf168_36, 0x1df740)
 {
+    if (!gOurFilterVT) {
+        cTSPersistResourceKeyFilterIgnoreDuplicates sample;
+        gOurFilterVT = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shape::VTableAt(&sample, 0)));
+    }
     using F = uint32_t(__thiscall *)(void *, void *, uint32_t, uint32_t);
     auto orig = ctx.Original<F>(0x1df740);
     CodePatch fill(ctx.image.At(0x1e95c0), reinterpret_cast<void *>(&FillInStandIn));
@@ -973,6 +987,7 @@ PS_TEST(TSPersistSystem3_vf168_18, 0x1df300)
     CodePatch fill(ctx.image.At(0x1e95c0), reinterpret_cast<void *>(&FillInStandIn));
     CodePatch fillOurs(shape::MemberCode(&cTSPersistSystem::FillInSegments), reinterpret_cast<void *>(&FillInStandIn));
     CodePatch compare(ctx.image.At(0x1c8151), reinterpret_cast<void *>(&FileNameCompareStandIn));
+    CodePatch compareOurs(shape::MemberCode(&cRZFileName::CompareDrivePath), reinterpret_cast<void *>(&FileNameCompareStandIn));
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf168_18", seed, &Vf18Setup,
                 [&](World &w) {
@@ -1094,14 +1109,14 @@ PS_TEST(TSPersistSystem3_vf53, 0x1e2f00)
     using F = uint8_t(__thiscall *)(void *, uint32_t, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t);
     auto orig = ctx.Original<F>(0x1e2f00);
     CodePatch base(ctx.image.At(0x9b5140), reinterpret_cast<void *>(&BaseVf53StandIn));
-    CodePatch baseOurs(MemberCode(&cGZPersistResourceManager::vf53), reinterpret_cast<void *>(&BaseVf53StandIn));
+    CodePatch baseOurs(OurManagerBody(53), reinterpret_cast<void *>(&BaseVf53StandIn));
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf53", seed, &Vf53Setup,
                 [&](World &w) {
                     return uint32_t(orig(w.primary, w.keyBlock[2], w.obj[9], w.obj[8], w.args[0], w.args[1], w.args[2], w.args[3])) & 0xff;
                 },
                 [&](World &w) {
-                    return uint32_t(psshape::Call(PSX(vf53), w.primary, w.keyBlock[2], w.obj[9], w.obj[8], w.args[0], w.args[1],
+                    return uint32_t(psshape::Call(PSX(LoadResourceFromSegment), w.primary, w.keyBlock[2], w.obj[9], w.obj[8], w.args[0], w.args[1],
                                                                                               w.args[2], w.args[3])) &
                            0xff;
                 });
@@ -1153,8 +1168,11 @@ void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void MakeGroupTable(World &w)
 {
     auto *table = new (w.primary + 0x114) GroupTable();
-    for (uint32_t g = 0; g < w.args[3]; ++g)
-        table->emplace(0x100u + g * 7, GroupValue{w.segs + g, w.segs + g + 1, w.segs + g + 2});
+    for (uint32_t g = 0; g < w.args[3]; ++g) {
+        auto **segSlot = static_cast<void **>(as2::AllocateViaAllocatorService(sizeof(void *), 0));
+        segSlot[0] = w.segs[g];
+        table->emplace(0x100u + g * 7, GroupValue{segSlot, &segSlot[1], &segSlot[1]});
+    }
 }
 
 void NoteGroupTable(World &w)
@@ -1217,10 +1235,9 @@ PS_TEST(TSPersistSystem3_vf57, 0x1dcd80)
 {
     using F = void(__thiscall *)(void *, void *);
     auto orig = ctx.Original<F>(0x1dcd80);
+    svcfx::AllocatorScope alloc;
     CodePatch gameNew(ctx.image.At(0x824632), reinterpret_cast<void *>(&GameNew));
     CodePatch gameDelete(ctx.image.At(0x824624), reinterpret_cast<void *>(&GameDelete));
-    CodePatch copy(ctx.image.At(0x1d89b0), reinterpret_cast<void *>(&CopyVectorStandIn));
-    CodePatch destroy(ctx.image.At(0x1e6a40), reinterpret_cast<void *>(&DestroyVectorStandIn));
     for (uint32_t seed = 0; seed < kSeeds; ++seed) {
         Compare(ctx, "vf57", seed, &Vf57Setup,
                 [&](World &w) {

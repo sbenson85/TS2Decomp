@@ -21,6 +21,8 @@
 
 #include "gz/cIGZUnknown.h"
 
+struct AffineTransform3; // misc/UtilitiesC.h
+
 #include "game/owned.h"
 TS2_OWNED_STATIC(const char, d9fba8)[]; // the source file of the class's reports (kSourceFileRva)
 
@@ -28,6 +30,7 @@ namespace nGZGraphic4 {
 
 class cDeviceDX;
 class cStateBlockDX;
+class cIStaticVertexArray;
 
 // nGZGraphic4::cIDeviceState (RTTI 0x10984ac's base; 32 slots). Only cDeviceStateDX implements it.
 class cIDeviceState : public cIGZUnknown {
@@ -40,12 +43,20 @@ public:
     virtual void *GetResourceManagerConst() = 0;   // slot 8 (the same body)
     virtual void Reset(uint32_t flags) = 0;        // slot 9 (0x17e070; src/gz/cDeviceStateDXReset.cpp)
     // Slot 10 (0x17cc00; src/gz/cDeviceStateDXBlocks.cpp): a state block of the groups (1 and 2) made from what differs
-    // from the defaults, shared with an equal one the cache made before; `out` is the address of the caller's pointer
-    // (cDraw2D passes it as a word), which takes a reference. Returns the block's count after the cache's own
-    // reference is dropped: 1, or 0 where the new block was dropped for an equal one.
-    virtual uint32_t CreateStateBlock(uint32_t groups, uint32_t out) = 0;
-    virtual void ApplyStateBlock(uint32_t block) = 0; // slot 11 (0x17fc00): the block's address
-    virtual void ApplyStateCommand(uint32_t command) = 0;          // slot 12 (0x17fd40: the command's address; src/gz/cDeviceStateDXCommands.cpp)
+    // from the defaults, shared with an equal one the cache made before, into the caller's pointer at `out`, which takes
+    // a reference. Returns the block's count after the cache's own reference is dropped: 1, or 0 where the new block was
+    // dropped for an equal one.
+    virtual uint32_t CreateStateBlock(uint32_t groups, cIGZUnknown **out) = 0;
+    virtual void ApplyStateBlock(cIGZUnknown *block) = 0;    // slot 11 (0x17fc00): a block CreateStateBlock made
+    virtual void ApplyStateCommand(const void *command) = 0; // slot 12 (0x17fd40: a state command, RenderStates.h; src/gz/cDeviceStateDXCommands.cpp)
+    // Slot 10 into a caller's pointer of another type: a block's class, an untyped pointer, or a holder typed as some
+    // other interface (ShaderPass's mStateBlock). The device is handed the caller's own slot, as the original does (and as COM's
+    // IID_PPV_ARGS does): which address slot 10 writes is part of what callers and their tests observe, so a local
+    // copied back afterwards would not do. MSVC does no type-based alias analysis, so the write is seen.
+    template <class Block> uint32_t CreateStateBlock(uint32_t groups, Block **out)
+    {
+        return CreateStateBlock(groups, reinterpret_cast<cIGZUnknown **>(out));
+    }
     virtual void SetTexture(uint32_t stage, cIGZUnknown *texture) = 0;                                   // slot 13
     virtual void SetVertexShader(cIGZUnknown *shader) = 0;                                               // slot 14
     virtual void SetPixelShader(cIGZUnknown *shader) = 0;                                                // slot 15
@@ -59,7 +70,7 @@ public:
     virtual int32_t *LockPixelIntConstants(uint32_t start, uint32_t count) = 0;                          // slot 23
     virtual BOOL *LockPixelBoolConstants(uint32_t start, uint32_t count) = 0;                            // slot 24
     virtual void SetProjection(const D3DMATRIX *matrix) = 0;                                             // slot 25
-    virtual void SetWorld(const void *transform) = 0;                                                    // slot 26
+    virtual void SetWorld(const AffineTransform3 *transform) = 0;                                                    // slot 26
     // Slots 27-29 (src/gz/cDeviceStateDXValidate.cpp): the shader-validation debug drivers; each reports what failed
     // only when `log` is set.
     virtual bool CheckVertexProcessing(cIGZUnknown *declaration, bool log) = 0;       // slot 27 (0x181f00)
@@ -174,14 +185,15 @@ struct StateDelta {
     uint32_t changeCount;             // +0x4
     uint32_t textureCount;            // +0x8
     uint32_t textureMask;             // +0xc
-    IndexValue textures[16];          // +0x10
+    struct {
+        uint32_t index;
+        IDirect3DBaseTexture9 *texture;
+    } textures[16];                   // +0x10
     uint8_t softwareVertexProcessing; // +0x90
     uint8_t vertexShaderChanged;      // +0x91
-    uint8_t pad92[2];
-    uint32_t vertexShader;            // +0x94
+    IDirect3DVertexShader9 *vertexShader; // +0x94
     uint8_t pixelShaderChanged;       // +0x98
-    uint8_t pad99[3];
-    uint32_t pixelShader;             // +0x9c
+    IDirect3DPixelShader9 *pixelShader; // +0x9c
     uint32_t renderStateCount;        // +0xa0
     uint32_t renderStateMask[3];      // +0xa4
     IndexValue renderStates[0x59];    // +0xb0
@@ -200,19 +212,18 @@ struct StateDelta {
         D3DMATRIX matrix;
     } transforms[8];                  // +0xf48
     uint8_t materialChanged;          // +0x1168
-    uint8_t pad1169[3];
     D3DMATERIAL9 material;            // +0x116c
     uint8_t declarationChanged;       // +0x11b0
-    uint8_t pad11b1[3];
-    uint32_t declaration;             // +0x11b4
+    IDirect3DVertexDeclaration9 *declaration; // +0x11b4
     uint32_t streamCount;             // +0x11b8
     uint32_t streamMask;              // +0x11bc
     struct {
-        uint32_t index, buffer, stride, offset;
+        uint32_t index;
+        IDirect3DVertexBuffer9 *buffer;
+        uint32_t stride, offset;
     } streams[16];                    // +0x11c0
     uint8_t indicesChanged;           // +0x12c0
-    uint8_t pad12c1[3];
-    uint32_t indices;                 // +0x12c4
+    IDirect3DIndexBuffer9 *indices;   // +0x12c4
 };
 static_assert(offsetof(StateDelta, stageMask) == 0x378 && offsetof(StateDelta, samplerMask) == 0x83c, "layout");
 static_assert(offsetof(StateDelta, transformCount) == 0xf40 && offsetof(StateDelta, materialChanged) == 0x1168, "layout");
@@ -235,7 +246,7 @@ public:
     // Flush's group bits.
     static constexpr uint32_t kFlushConstants = 4, kFlushTargets = 8, kFlushViewport = 0x10, kFlushAll = 0x7f;
 
-    cDeviceStateDX(cDeviceDX *device, void *deviceEnum); // 0x17c490 (hook: cDeviceStateDXAdapters::Construct)
+    cDeviceStateDX(cDeviceDX *device, cIGZUnknown *deviceEnum); // 0x17c490 (hook: cDeviceStateDXAdapters::Construct)
     ~cDeviceStateDX() override;                          // 0x17c950 is the deleting destructor (slot 31)
     cDeviceStateDX(const cDeviceStateDX &) = delete;
     cDeviceStateDX &operator=(const cDeviceStateDX &) = delete;
@@ -252,9 +263,10 @@ public:
     void *GetResourceManager() override;      // 0x17cbf0
     void *GetResourceManagerConst() override; // 0x17cbf0
     void Reset(uint32_t flags) override;
-    uint32_t CreateStateBlock(uint32_t groups, uint32_t out) override; // src/gz/cDeviceStateDXBlocks.cpp
-    void ApplyStateBlock(uint32_t block) override;
-    void ApplyStateCommand(uint32_t command) override;          // 0x17fd40
+    uint32_t CreateStateBlock(uint32_t groups, cIGZUnknown **out) override; // src/gz/cDeviceStateDXBlocks.cpp
+    void ApplyStateBlock(cIGZUnknown *block) override;
+    void ApplyStateCommand(const void *command) override;    // 0x17fd40
+    using cIDeviceState::CreateStateBlock; // the typed overload, not hidden by the override
     void SetTexture(uint32_t stage, cIGZUnknown *texture) override;                                   // 0x1801b0
     void SetVertexShader(cIGZUnknown *shader) override;                                               // 0x180550
     void SetPixelShader(cIGZUnknown *shader) override;                                                // 0x17f770
@@ -268,7 +280,7 @@ public:
     int32_t *LockPixelIntConstants(uint32_t start, uint32_t count) override;                          // 0x17f880
     BOOL *LockPixelBoolConstants(uint32_t start, uint32_t count) override;                            // 0x17f7e0
     void SetProjection(const D3DMATRIX *matrix) override;                                             // 0x17ede0
-    void SetWorld(const void *transform) override;                                                    // 0x17ecf0
+    void SetWorld(const AffineTransform3 *transform) override;                                                    // 0x17ecf0
     bool CheckVertexProcessing(cIGZUnknown *declaration, bool log) override;
     bool Validate(bool log) override;
     bool ValidateCommand(const void *command, bool hardware, bool log) override;
@@ -299,7 +311,7 @@ public:
     void SetScissor(float left, float top, float right, float bottom, uint8_t enable); // 0x17fb60
     void SetRenderTargets(cIGZUnknown *const *targets, cIGZUnknown *depth); // 0x17f9e0
     // The state block code (src/gz/cDeviceStateDXBlocks.cpp). The first two apply the record of the block last applied
-    // (mStateBlock98 / mStateBlock9c) and clear the change bits it covers; the others send the defaults for the state
+    // (mAppliedStatesBlock / mAppliedStreamsBlock) and clear the change bits it covers; the others send the defaults for the state
     // the previous block changed and the new one does not.
     void ApplyRecordStates();     // 0x17f180: textures, shaders, render, stage, sampler states, transforms, material
     void ApplyRecordStreams();    // 0x17ee30: declaration, streams, indices
@@ -314,15 +326,26 @@ public:
     void ApplyDefaultCommand(uint32_t id, const D3DCAPS9 *caps);
     // 0x17d980 (cdecl): copies `src` transposed into `dst`; true if any word changed.
     static bool CopyMatrixTransposed(D3DMATRIX *dst, const D3DMATRIX *src);
+    // The stream changes (+0x70..0x73: the stream mask, the declaration and index flags) as the one word the block
+    // code tests, merges and clears them as.
+    uint32_t StreamChangeWord() const
+    {
+        return mStreamChanges | uint32_t(mDeclarationChanged) << 16 | uint32_t(mIndicesChanged) << 24;
+    }
+    void SetStreamChangeWord(uint32_t changes)
+    {
+        mStreamChanges = static_cast<uint16_t>(changes);
+        mDeclarationChanged = static_cast<uint8_t>(changes >> 16);
+        mIndicesChanged = static_cast<uint8_t>(changes >> 24);
+    }
 
     uint32_t mRefCount;                          // +0x4
     cDeviceDX *mDevice;                          // +0x8: the owner
-    void *mDeviceEnum;                           // +0xc: the device's cDeviceEnumDX (its +0x3c)
+    cIGZUnknown *mDeviceEnum;                    // +0xc: the device's cDeviceEnumDX (its +0x3c)
     IDirect3DDevice9 *mD3D;                      // +0x10
     uint8_t mDefaultsBuilt;                      // +0x14: SetUpDevice has built the defaults (once per object)
     uint8_t mHardwareVertexProcessing;           // +0x15: what a null vertex shader runs with
     uint8_t mRenderTargetCount;                  // +0x16: simultaneous render targets the device has
-    uint8_t mPad17;                              // never written
     uint32_t mChangeCount;                       // +0x18
     devstate::ChangeRecord mChanges;             // +0x1c
     uint16_t mStreamChanges;                     // +0x70
@@ -335,8 +358,8 @@ public:
     uint32_t mPixelFloatStart;                   // +0x8c
     uint32_t mPixelIntStart;                     // +0x90
     uint32_t mPixelBoolStart;                    // +0x94
-    cStateBlockDX *mStateBlock98;                // +0x98: the block of group 1 last applied (counted; released by ReleaseDeviceObjects)
-    cStateBlockDX *mStateBlock9c;                // +0x9c: the block of group 2 last applied (counted)
+    cStateBlockDX *mAppliedStatesBlock;          // +0x98: the block of group 1 last applied (counted; released by ReleaseDeviceObjects)
+    cStateBlockDX *mAppliedStreamsBlock;         // +0x9c: the block of group 2 last applied (counted)
     devstate::DeviceState mWanted;               // +0xa0
     float mVertexFloats[0x400][4];               // +0x1230
     int32_t mVertexInts[0x100][4];               // +0x5230
@@ -352,13 +375,13 @@ public:
     devstate::DeviceState mDefaults;             // +0x75b0
     devstate::StateDelta mDelta;                 // +0x8740
     std::vector<cStateBlockDX *> mList;          // +0x9a08: the blocks made here, by record (size, then bytes); no references held
-    cIGZUnknown *mHeld9a14;                      // +0x9a14 (released by ReleaseDeviceObjects)
-    cIGZUnknown *mHeld9a18;                      // +0x9a18
+    cIStaticVertexArray *mValidationVertices;    // +0x9a14: CheckVertexProcessing's vertex buffer (class 0x3bffec52), made on first use; released by ReleaseDeviceObjects
+    cIStaticVertexArray *mValidationIndices;     // +0x9a18: Validate's 0x400-byte index buffer of zeros (class 0x9bfff0ea), made on first use
 };
 
 // Old entry points (docs/standalone-shape.md, adapters).
 struct cDeviceStateDXAdapters {
-    static cDeviceStateDX *__fastcall Construct(void *memory, void *, cDeviceDX *device, void *deviceEnum);
+    static cDeviceStateDX *__fastcall Construct(void *memory, void *, cDeviceDX *device, cIGZUnknown *deviceEnum);
 };
 
 } // namespace nGZGraphic4
@@ -368,12 +391,12 @@ using nGZGraphic4::cDeviceStateDX;
 static_assert(offsetof(cDeviceStateDX, mRefCount) == 0x4 && offsetof(cDeviceStateDX, mD3D) == 0x10, "layout");
 static_assert(offsetof(cDeviceStateDX, mChangeCount) == 0x18 && offsetof(cDeviceStateDX, mChanges) == 0x1c, "layout");
 static_assert(offsetof(cDeviceStateDX, mStreamChanges) == 0x70 && offsetof(cDeviceStateDX, mPending) == 0x74, "layout");
-static_assert(offsetof(cDeviceStateDX, mVertexFloatStart) == 0x80 && offsetof(cDeviceStateDX, mStateBlock98) == 0x98, "layout");
+static_assert(offsetof(cDeviceStateDX, mVertexFloatStart) == 0x80 && offsetof(cDeviceStateDX, mAppliedStatesBlock) == 0x98, "layout");
 static_assert(offsetof(cDeviceStateDX, mWanted) == 0xa0 && offsetof(cDeviceStateDX, mVertexFloats) == 0x1230, "layout");
 static_assert(offsetof(cDeviceStateDX, mVertexBools) == 0x6230 && offsetof(cDeviceStateDX, mPixelFloats) == 0x6630, "layout");
 static_assert(offsetof(cDeviceStateDX, mPixelBools) == 0x7530 && offsetof(cDeviceStateDX, mSentTargets) == 0x7570, "layout");
 static_assert(offsetof(cDeviceStateDX, mSentViewport) == 0x7584 && offsetof(cDeviceStateDX, mSentScissor) == 0x759c, "layout");
 static_assert(offsetof(cDeviceStateDX, mDefaults) == 0x75b0 && offsetof(cDeviceStateDX, mDelta) == 0x8740, "layout");
-static_assert(offsetof(cDeviceStateDX, mList) == 0x9a08 && offsetof(cDeviceStateDX, mHeld9a18) == 0x9a18, "layout");
+static_assert(offsetof(cDeviceStateDX, mList) == 0x9a08 && offsetof(cDeviceStateDX, mValidationIndices) == 0x9a18, "layout");
 static_assert(sizeof(cDeviceStateDX) == 0x9a1c, "layout");
 } // namespace devstate_layout

@@ -1,15 +1,24 @@
 #include "difftest.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
 #include "ts/cTSTreeProperties.h"
-#include "misc/UtilitiesC.h"
+#include "rz/cRZVariant.h"
 #include "game/vtable.h"
 #include <Windows.h>
 #include <array>
 #include <cstring>
+#include <new>
 #include <random>
 #include <intrin.h>
 
 namespace {
+constexpr uint32_t kTreePropFaceOffsets[2] = {0, 4};
+const vtpair::Entry kTreePropertiesPairs[] = {
+    {"cTSTreeProperties", cTSTreeProperties::kVTable, &cTSTreeProperties::OwnVTable},
+    {"cTSTreeProperties_Persist", cTSTreeProperties::kPersistVTable, &cTSTreeProperties::OwnPersistVTable},
+};
+REGISTER_VT_PAIRS(kTreePropertiesPairs);
 struct Fake { void **vt; uint32_t id; };
 void *tableVT[21]{}, *streamVT[21]{}, *ownerVT[18]{}, *selfVT[34]{}, *directorVT[13]{}, *frameworkVT[4]{};
 Fake parameter{tableVT, 1}, local{tableVT, 2}, owner{ownerVT, 3}, oldOwner{ownerVT, 4};
@@ -99,13 +108,14 @@ uint32_t __fastcall Create(Fake *, void *, uint32_t cls, uint32_t iid, void **ou
     return 1;
 }
 void *__fastcall Framework(void *, void *) { Tick(); trace.push_back(112); return &framework; }
-bool __fastcall Attach(Fake *, void *, UtilObjectB *meta)
+bool __fastcall Attach(Fake *, void *, cRZVariant *meta)
 {
     // Compare every byte of the allocated metadata before transferring ownership.
     const auto *words = reinterpret_cast<uint32_t *>(meta);
     trace.push_back(19);
-    trace.insert(trace.end(), words, words + 5);
-    ::operator delete(meta, sizeof(UtilObjectB));
+    trace.push_back(vtpair::ToGame(words[0])); // the table word as the game's (a pair)
+    trace.insert(trace.end(), words + 1, words + 5);
+    ::operator delete(meta, sizeof(cRZVariant));
     Tick();
     return true;
 }
@@ -233,7 +243,7 @@ void Seed(unsigned seed, size_t length = 8, size_t capacity = 16, size_t descrip
     std::mt19937 rng(seed);
     for (auto &byte : reinterpret_cast<std::array<uint8_t, sizeof(work)> &>(work)) byte = uint8_t(rng());
     auto *o = Object();
-    o->mVTable = selfVT; o->mOwner = &owner; o->mLocalNames = &local; o->mParameterNames = &parameter;
+    shape::VTableAt(o, 0) = selfVT; o->mOwner = &owner; o->mLocalNames = &local; o->mParameterNames = &parameter;
     // Keep the initial string's unused bytes identical, including its SSO storage.
     std::memset(&o->mDescription.mString, 0, sizeof(std::string)); o->mDescription.Construct();
     o->mDescription.mString.assign(description, 'x');
@@ -250,8 +260,9 @@ struct Snapshot {
     std::string description;
     std::vector<uint32_t> calls;
     std::vector<std::string> strings;
+    // `*this` the original side's, `sample` ours: the description's vtable word a pair (tests/vt_pairs.h).
     bool operator==(const Snapshot &sample) const {
-        return std::memcmp(&object, &sample.object, sizeof(object)) == 0 && flags == sample.flags &&
+        return vtpair::SameBytes(&object, &sample.object, sizeof(object)) && flags == sample.flags &&
             description == sample.description && calls == sample.calls && strings == sample.strings;
     }
 };
@@ -305,11 +316,41 @@ DIFF_TEST(TreeProperties_Construct, 0x41bcd0)
         work = initial; ResetTrace();
         using Fn = cTSTreeProperties *(__thiscall *)(cTSTreeProperties *, void *, uint16_t);
         auto *a = ctx.Original<Fn>(0x41bcd0)(Object(), inputOwner, uint16_t(i * 997)); auto left = Snap(); Cleanup();
-        work = initial; ResetTrace(); auto *b = Object()->Construct(inputOwner, uint16_t(i * 997)); auto right = Snap(); Cleanup();
+        work = initial; ResetTrace(); auto *b = ::new (Object()) cTSTreeProperties(inputOwner, uint16_t(i * 997)); auto right = Snap(); Cleanup();
+        // Narrowed: +0x23 is zero-initialized by our ctor to avoid indeterminate-read UB (original 0x41bcd0 leaves it untouched).
+        // Unused SSO tail bytes +0x35..+0x43 past mDescription size 0 are not observable; writing past size() via data() is UB.
+        left.object.bytes[offsetof(cTSTreeProperties, mUnidentified23)] = 0;
+        right.object.bytes[offsetof(cTSTreeProperties, mUnidentified23)] = 0;
+        for (size_t off = offsetof(cTSTreeProperties, mDescription) + 5; off < offsetof(cTSTreeProperties, mDescription) + 20; ++off)
+            left.object.bytes[off] = right.object.bytes[off] = 0;
         ++ctx.cases;
         if (a != Object() || b != Object() || !(left == right)) ctx.Fail("constructor seed %u", i);
     }
-    std::printf("  Construct: 32 null, 32 nonnull owners, randomized padding/flag23\n");
+    std::printf("  Construct: 32 null, 32 nonnull owners, randomized padding (flag23 & SSO tail narrowed)\n");
+}
+DIFF_TEST(TreeProperties_Create, 0x41c320)
+{
+    Setup(false); DirectorFixture fixture(ctx);
+    using Fn = cTSTreeProperties *(__cdecl *)();
+    const auto make = [&](Fn create, size_t &size) {
+        ResetTrace();
+        difftest::AllocationCounter heap;
+        cTSTreeProperties *const made = create();
+        size = heap.Bytes();
+        std::memcpy(work.bytes, static_cast<const void *>(made), sizeof(work.bytes)); // looked at, and ended, in the usual place
+        ::operator delete(static_cast<void *>(made));
+        // Narrowed as in TreeProperties_Construct: +0x23 and the empty description's unused tail.
+        work.bytes[offsetof(cTSTreeProperties, mUnidentified23)] = 0;
+        std::memset(work.bytes + offsetof(cTSTreeProperties, mDescription) + 5, 0, 15);
+        Snapshot state = Snap();
+        Cleanup();
+        return state;
+    };
+    size_t originalSize = 0, ourSize = 0;
+    const Snapshot original = make(ctx.Original<Fn>(0x41c320), originalSize);
+    const Snapshot ours = make(&cTSTreeProperties::Create, ourSize);
+    ++ctx.cases;
+    if (!(original == ours) || originalSize != ourSize) ctx.Fail("Create: %u/%u bytes", unsigned(originalSize), unsigned(ourSize));
 }
 DIFF_TEST(TreeProperties_Initialize, 0x41c620)
 {
@@ -321,7 +362,7 @@ DIFF_TEST(TreeProperties_Initialize, 0x41c620)
             if (i % 5 == 0) Object()->mLocalNames = nullptr;
             if (i % 7 == 0) Object()->mParameterNames = nullptr;
             using Fn = uint8_t(__thiscall *)(cTSTreeProperties *, void *, uint16_t);
-            return original ? ctx.Original<Fn>(0x41c620)(Object(), input, uint16_t(i * 1001)) : Object()->Initialize(input, uint16_t(i * 1001));
+            return original ? ctx.Original<Fn>(0x41c620)(Object(), input, uint16_t(i * 1001)) : cTSTreePropertiesAdapters::Initialize(Object(), nullptr, input, uint16_t(i * 1001));
         });
     }
     std::printf("  Initialize: 96 owner same/different/null and table release cases\n");
@@ -346,7 +387,7 @@ DIFF_TEST(TreeProperties_DeletingDestructor, 0x41be70)
             if (stringBlock && o->mDescription.mString.capacity() + 1 >= 4096) stringBlock = reinterpret_cast<void **>(stringBlock)[-1];
             using Fn = cTSTreeProperties *(__thiscall *)(cTSTreeProperties *, uint8_t);
             difftest::BeginFrees();
-            auto *result = side == 0 ? ctx.Original<Fn>(0x41be70)(o, uint8_t(i & 0xfe)) : o->DeletingDestructor(uint8_t(i & 0xfe));
+            auto *result = side == 0 ? ctx.Original<Fn>(0x41be70)(o, uint8_t(i & 0xfe)) : cTSTreePropertiesAdapters::DeletingDestructor(o, nullptr, uint8_t(i & 0xfe));
             const bool vectorFreed = vectorBlock && difftest::FreedSinceBegin(vectorBlock), stringFreed = stringBlock && difftest::FreedSinceBegin(stringBlock);
             if (result != o) ctx.Fail("destructor return");
             if (vectorBlock && !vectorFreed) ctx.Fail("vector not freed");
@@ -367,7 +408,7 @@ DIFF_TEST(TreeProperties_DeletingDestructor, 0x41be70)
         std::memcpy(heap, Object(), 0x60); ResetTrace();
         using Fn = cTSTreeProperties *(__thiscall *)(cTSTreeProperties *, uint8_t);
         difftest::BeginFrees();
-        auto *result = side == 0 ? ctx.Original<Fn>(0x41be70)(heap, 0xff) : heap->DeletingDestructor(0xff);
+        auto *result = side == 0 ? ctx.Original<Fn>(0x41be70)(heap, 0xff) : cTSTreePropertiesAdapters::DeletingDestructor(heap, nullptr, 0xff);
         if (result != heap || !difftest::FreedSinceBegin(heap)) ctx.Fail("object not deleted");
         // Empty members were transferred to heap and destroyed there; don't destroy them twice.
         ++ctx.cases;
@@ -386,7 +427,7 @@ DIFF_TEST(TreeProperties_Write, 0x41d0b0)
         injected += failures != 0;
         Pair(ctx, i, [&](bool original) {
             using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-            return uint32_t(original ? ctx.Original<Fn>(0x41d0b0)(Object(), &stream) : Object()->Write(&stream));
+            return uint32_t(original ? ctx.Original<Fn>(0x41d0b0)(Object(), &stream) : cTSTreePropertiesAdapters::Write(Object(), nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&stream)));
         });
     }
     std::printf("  Write: empty %u/nonempty %u, injected failures %u, four error bytes\n", empty, nonempty, injected);
@@ -407,7 +448,7 @@ DIFF_TEST(TreeProperties_Read, 0x41c7a0)
             errorByte = std::array<uint32_t, 4>{0, 1, 0x80, 0xff}[i % 4];
             Pair(ctx, i, [&](bool original) {
                 using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-                return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : Object()->Read(&stream));
+                return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : cTSTreePropertiesAdapters::Read(Object(), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&stream)));
             }, i % 9, i % 3 == 0 ? 0 : i % 9 + 4);
         }
         parameterCount = 6; localCount = 3; querySuccess = queryOutput = true;
@@ -418,7 +459,7 @@ DIFF_TEST(TreeProperties_Read, 0x41c7a0)
             errorByte = std::array<uint32_t, 4>{0, 1, 0x80, 0xff}[mode % 4];
             Pair(ctx, 1000 + mode, [&](bool original) {
                 using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-                return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : Object()->Read(&stream));
+                return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : cTSTreePropertiesAdapters::Read(Object(), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&stream)));
             });
             if (transfers != expectedTransfers) ctx.Fail("version %u fixed-schema transfer count %u/%u", v, transfers, expectedTransfers);
             failedPositions |= failures & ((1u << transfers) - 1);
@@ -434,7 +475,7 @@ DIFF_TEST(TreeProperties_Read, 0x41c7a0)
         parameterCount = 5; localCount = 4; failures = 0; errorByte = i % 2;
         Pair(ctx, i, [&](bool original) {
             using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-            return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : Object()->Read(&stream));
+            return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : cTSTreePropertiesAdapters::Read(Object(), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&stream)));
         });
     }
 }
@@ -443,7 +484,7 @@ DIFF_TEST(TreeProperties_InitializeParameters, 0x41cc30)
     Setup(false);
     for (unsigned i = 0; i < 128; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = void(__thiscall *)(cTSTreeProperties *);
-        if (original) ctx.Original<Fn>(0x41cc30)(Object()); else Object()->InitializeParameters();
+        if (original) ctx.Original<Fn>(0x41cc30)(Object()); else cTSTreePropertiesAdapters::InitializeParameters(Object(), nullptr);
         return 0u;
     }, i % 12, i % 2 ? i % 12 : 32);
     std::printf("  Defaults: 128 cases, insertion with/without allocation, empty/nonempty vector\n");
@@ -456,7 +497,7 @@ DIFF_TEST(TreeProperties_QueryInterface, 0x41c740)
         struct Output { uint32_t before; void *value; uint32_t after; } out{0x98ab76cd, reinterpret_cast<void *>(0x1234abcd), 0xcdef4321};
         // The original writes AL only; upper EAX contains the IID arithmetic or AddRef result.
         using Fn = uint8_t(__thiscall *)(cTSTreeProperties *, uint32_t, void **);
-        uint32_t result = original ? ctx.Original<Fn>(0x41c740)(Object(), ids[i % 8], &out.value) : Object()->QueryInterface(ids[i % 8], &out.value);
+        uint32_t result = original ? ctx.Original<Fn>(0x41c740)(Object(), ids[i % 8], &out.value) : cTSTreePropertiesAdapters::QueryInterface(Object(), nullptr, ids[i % 8], &out.value);
         trace.insert(trace.end(), {out.before, uint32_t(reinterpret_cast<uintptr_t>(out.value)), out.after}); return result;
     });
     std::printf("  QueryInterface: 48 primary/16 secondary/64 unsupported IIDs, guarded out pointer and AddRef\n");
@@ -467,7 +508,7 @@ DIFF_TEST(TreeProperties_Release, 0x41ca70)
     for (unsigned i = 0; i < 96; ++i) Pair(ctx, i, [&](bool original) {
         Object()->mRefCount = counts[i % 6];
         using Fn = uint32_t(__thiscall *)(cTSTreeProperties *);
-        return original ? ctx.Original<Fn>(0x41ca70)(Object()) : Object()->Release();
+        return original ? ctx.Original<Fn>(0x41ca70)(Object()) : cTSTreePropertiesAdapters::Release(Object(), nullptr);
     });
     std::printf("  Release: 32 deleting/64 decrement cases, zero/one/two and unsigned extremes\n");
 }
@@ -476,7 +517,7 @@ DIFF_TEST(TreeProperties_GetGZCLSID, 0x41c3d0)
     Setup(false);
     for (unsigned i = 0; i < 32; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = uint32_t(__thiscall *)(cTSTreeProperties *);
-        return original ? ctx.Original<Fn>(0x41c3d0)(Object()) : Object()->GetGZCLSID();
+        return original ? ctx.Original<Fn>(0x41c3d0)(Object()) : cTSTreePropertiesAdapters::GetGZCLSID(Object(), nullptr);
     });
 }
 DIFF_TEST(TreeProperties_GetTree, 0x41c3b0)
@@ -484,7 +525,7 @@ DIFF_TEST(TreeProperties_GetTree, 0x41c3b0)
     Setup(false);
     for (unsigned i = 0; i < 128; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = uint32_t(__thiscall *)(cTSTreeProperties *);
-        return original ? ctx.Original<Fn>(0x41c3b0)(Object()) : uint32_t(reinterpret_cast<uintptr_t>(Object()->GetTree()));
+        return original ? ctx.Original<Fn>(0x41c3b0)(Object()) : uint32_t(reinterpret_cast<uintptr_t>(cTSTreePropertiesAdapters::GetTree(Object(), nullptr)));
     });
 }
 DIFF_TEST(TreeProperties_GetScopeName, 0x41c570)
@@ -494,7 +535,7 @@ DIFF_TEST(TreeProperties_GetScopeName, 0x41c570)
         int32_t scope = i % 5 - 1;
         using Fn = void(__thiscall *)(cTSTreeProperties *, int32_t, cIGZString *);
         if (original) ctx.Original<Fn>(0x41c570)(Object(), scope, reinterpret_cast<cIGZString *>(&sink));
-        else Object()->GetScopeName(scope, reinterpret_cast<cIGZString *>(&sink));
+        else cTSTreePropertiesAdapters::GetScopeName(Object(), nullptr, scope, reinterpret_cast<cIGZString *>(&sink));
         return 0u;
     });
     std::printf("  Scope name: 26 parameter/26 local/76 fallback cases\n");
@@ -506,7 +547,7 @@ DIFF_TEST(TreeProperties_GetNameCount, 0x41c0b0)
         parameterCount = i * 0x91837; localCount = ~parameterCount;
         Pair(ctx, i, [&](bool original) {
             using Fn = int32_t(__thiscall *)(cTSTreeProperties *, int32_t);
-            return uint32_t(original ? ctx.Original<Fn>(0x41c0b0)(Object(), i % 5 - 1) : Object()->GetNameCount(i % 5 - 1));
+            return uint32_t(original ? ctx.Original<Fn>(0x41c0b0)(Object(), i % 5 - 1) : cTSTreePropertiesAdapters::GetNameCount(Object(), nullptr, i % 5 - 1));
         });
     }
     std::printf("  Count: 52 table/76 null-table dispatches\n");
@@ -520,7 +561,7 @@ DIFF_TEST(TreeProperties_GetParameterFlag, 0x41c5b0)
         if (index < 0) ++negative; else if (index < 8) ++inside; else ++outside;
         const uint32_t value = Pair(ctx, i, [&](bool original) {
             using Fn = uint8_t(__thiscall *)(cTSTreeProperties *, int16_t);
-            return uint32_t(original ? ctx.Original<Fn>(0x41c5b0)(Object(), index) : Object()->GetParameterFlag(index));
+            return uint32_t(original ? ctx.Original<Fn>(0x41c5b0)(Object(), index) : cTSTreePropertiesAdapters::GetParameterFlag(Object(), nullptr, index));
         });
         if (index >= 0 && index < 8) value ? ++nonzero : ++zero;
     }
@@ -535,7 +576,7 @@ DIFF_TEST(TreeProperties_SetParameterFlag, 0x41d070)
     for (unsigned i = 0; i < 256; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = void(__thiscall *)(cTSTreeProperties *, int16_t, uint8_t);
         if (original) ctx.Original<Fn>(0x41d070)(Object(), int16_t(i % 20 - 5), uint8_t(i));
-        else Object()->SetParameterFlag(int16_t(i % 20 - 5), uint8_t(i));
+        else cTSTreePropertiesAdapters::SetParameterFlag(Object(), nullptr, int16_t(i % 20 - 5), uint8_t(i));
         return 0u;
     });
     std::printf("  Flag setter: 65 negative/104 in-range/87 outside cases\n");
@@ -545,7 +586,7 @@ DIFF_TEST(TreeProperties_ClearFlag23, 0x41d0a0)
     Setup(false);
     for (unsigned i = 0; i < 128; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = void(__thiscall *)(cTSTreeProperties *);
-        if (original) ctx.Original<Fn>(0x41d0a0)(Object()); else Object()->ClearFlag23(); return 0u;
+        if (original) ctx.Original<Fn>(0x41d0a0)(Object()); else cTSTreePropertiesAdapters::ClearUnidentified23(Object(), nullptr); return 0u;
     });
 }
 DIFF_TEST(TreeProperties_SetDescription, 0x41cf00)
@@ -555,7 +596,7 @@ DIFF_TEST(TreeProperties_SetDescription, 0x41cf00)
         Object()->mDescription.mVTable = stringVT.data();
         auto *text = reinterpret_cast<const cIGZString *>(&stream);
         using Fn = void(__thiscall *)(cTSTreeProperties *, const cIGZString *);
-        if (original) ctx.Original<Fn>(0x41cf00)(Object(), text); else Object()->SetDescription(text); return 0u;
+        if (original) ctx.Original<Fn>(0x41cf00)(Object(), text); else cTSTreePropertiesAdapters::SetDescription(Object(), nullptr, text); return 0u;
     });
 }
 DIFF_TEST(TreeProperties_GetNameTable, 0x41c5e0)
@@ -563,7 +604,7 @@ DIFF_TEST(TreeProperties_GetNameTable, 0x41c5e0)
     Setup(false);
     for (unsigned i = 0; i < 128; ++i) Pair(ctx, i, [&](bool original) {
         using Fn = void *(__thiscall *)(cTSTreeProperties *, int32_t);
-        return uint32_t(reinterpret_cast<uintptr_t>(original ? ctx.Original<Fn>(0x41c5e0)(Object(), i % 5 - 1) : Object()->GetNameTable(i % 5 - 1)));
+        return uint32_t(reinterpret_cast<uintptr_t>(original ? ctx.Original<Fn>(0x41c5e0)(Object(), i % 5 - 1) : cTSTreePropertiesAdapters::GetNameTable(Object(), nullptr, i % 5 - 1)));
     });
     std::printf("  Table selection: 26 parameter/26 local/76 null cases\n");
 }
@@ -574,10 +615,10 @@ DIFF_TEST(TreeProperties_CopyFrom, 0x41bfb0)
     unsigned success = 0, failed = 0, self = 0;
     for (unsigned i = 0; i < 128; ++i) {
         std::memset(sourceBytes, 0, sizeof(sourceBytes)); auto *s = Source();
-        s->mVTable = sourceVT; s->mLocalNames = &sourceLocal; s->mParameterNames = &sourceParameter;
+        shape::VTableAt(s, 0) = sourceVT; s->mLocalNames = &sourceLocal; s->mParameterNames = &sourceParameter;
         s->mDescription.Construct(); s->mDescription.mString.assign(i % 5 == 0 ? 5000 : i % 40, 'a');
         new (&s->mParameterFlags) TreeParameterFlags; s->mParameterFlags.assign(i % 20, uint8_t(i));
-        s->mFlag23 = uint8_t(i); s->mField24 = i * 0x391781; s->mField5C = i * 0x718391;
+        s->mUnidentified23 = uint8_t(i); s->mUnidentified24 = i * 0x391781; s->mUnidentified5C = i * 0x718391;
         querySuccess = i % 3 != 0; queryOutput = i % 3 != 0 || i % 2 != 0;
         querySelf = i % 7 == 0;
         if (querySuccess) ++success; else ++failed;
@@ -588,7 +629,7 @@ DIFF_TEST(TreeProperties_CopyFrom, 0x41bfb0)
             const auto beforeFlags = s->mParameterFlags;
             const auto beforeText = s->mDescription.mString;
             using Fn = void(__thiscall *)(cTSTreeProperties *, void *);
-            if (original) ctx.Original<Fn>(0x41bfb0)(Object(), &other); else Object()->CopyFrom(&other);
+            if (original) ctx.Original<Fn>(0x41bfb0)(Object(), &other); else cTSTreePropertiesAdapters::CopyFrom(Object(), nullptr, &other);
             if (std::memcmp(before.data(), sourceBytes, before.size()) != 0 || beforeFlags != s->mParameterFlags || beforeText != s->mDescription.mString)
                 ctx.Fail("CopyFrom changed source %u", i);
             return 0u;
@@ -612,21 +653,21 @@ DIFF_TEST(TreeProperties_Equals, 0x41c0e0)
         querySelf = false;
         Pair(ctx, i, [&](bool original) {
             auto *o = Object(); auto *s = Source(); std::memcpy(sourceBytes, work.bytes, 0x60);
-            s->mVTable = sourceVT; s->mLocalNames = &sourceLocal; s->mParameterNames = &sourceParameter;
+            shape::VTableAt(s, 0) = sourceVT; s->mLocalNames = &sourceLocal; s->mParameterNames = &sourceParameter;
             new (&s->mDescription.mString) std::string(o->mDescription.mString);
             new (&s->mParameterFlags) TreeParameterFlags; s->mParameterFlags.assign(o->mParameterFlags.begin(), o->mParameterFlags.end());
-            if (branch == 1) ++s->mFlag23;
-            if (branch == 2) ++s->mField24;
+            if (branch == 1) ++s->mUnidentified23;
+            if (branch == 2) ++s->mUnidentified24;
             if (branch == 3) s->mDescription.mString += "x";
             if (branch == 4) s->mParameterFlags.push_back(1);
             if (branch == 5) s->mParameterFlags[3] ^= 0x80;
-            if (branch == 10) s->mField5C ^= 0xffffffffu; // serialized, but intentionally ignored by equality
+            if (branch == 10) s->mUnidentified5C ^= 0xffffffffu; // serialized, but intentionally ignored by equality
             std::array<uint8_t, sizeof(sourceBytes)> before;
             std::memcpy(before.data(), sourceBytes, before.size());
             const auto beforeFlags = s->mParameterFlags;
             const auto beforeText = s->mDescription.mString;
             using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-            const uint32_t result = original ? ctx.Original<Fn>(0x41c0e0)(o, &other) : o->Equals(&other);
+            const uint32_t result = original ? ctx.Original<Fn>(0x41c0e0)(o, &other) : cTSTreePropertiesAdapters::Equals(o, nullptr, &other);
             if (std::memcmp(before.data(), sourceBytes, before.size()) != 0 || beforeFlags != s->mParameterFlags || beforeText != s->mDescription.mString)
                 ctx.Fail("Equals changed source %u", i);
             s->mParameterFlags.~TreeParameterFlags(); s->mDescription.Destruct(); return result;
@@ -637,7 +678,7 @@ DIFF_TEST(TreeProperties_Equals, 0x41c0e0)
     for (unsigned i = 0; i < 32; ++i) Pair(ctx, i, [&](bool original) {
         parameterCount = i % 5; localCount = i % 4;
         using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-        return uint32_t(original ? ctx.Original<Fn>(0x41c0e0)(Object(), &other) : Object()->Equals(&other));
+        return uint32_t(original ? ctx.Original<Fn>(0x41c0e0)(Object(), &other) : cTSTreePropertiesAdapters::Equals(Object(), nullptr, &other));
     });
     querySelf = false;
     std::printf("  Equals: 20 cases per each of 10 early-outs, 20 ignored-field5C/32 self-equal cases\n");
@@ -652,7 +693,7 @@ DIFF_TEST(TreeProperties_GetName, 0x41c3e0)
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *, int32_t, int16_t, cIGZString *);
             if (original) ctx.Original<Fn>(0x41c3e0)(Object(), i % 5 - 1, int16_t(i % 6 - 1), reinterpret_cast<cIGZString *>(&textObject));
-            else Object()->GetName(i % 5 - 1, int16_t(i % 6 - 1), reinterpret_cast<cIGZString *>(&textObject));
+            else cTSTreePropertiesAdapters::GetName(Object(), nullptr, i % 5 - 1, int16_t(i % 6 - 1), reinterpret_cast<cIGZString *>(&textObject));
             return 0u;
         });
     }
@@ -673,7 +714,7 @@ DIFF_TEST(TreeProperties_SetName, 0x41cf20)
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *, int32_t, int16_t, cIGZString *);
             if (original) ctx.Original<Fn>(0x41cf20)(Object(), scope, index, reinterpret_cast<cIGZString *>(&textObject));
-            else Object()->SetName(scope, index, reinterpret_cast<cIGZString *>(&textObject));
+            else cTSTreePropertiesAdapters::SetName(Object(), nullptr, scope, index, reinterpret_cast<cIGZString *>(&textObject));
             return 0u;
         }, 8, capacity);
     }
@@ -697,7 +738,7 @@ DIFF_TEST(TreeProperties_RemoveName, 0x41caa0)
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *, int32_t, int16_t);
             if (original) ctx.Original<Fn>(0x41caa0)(Object(), scope, index);
-            else Object()->RemoveName(scope, index);
+            else cTSTreePropertiesAdapters::RemoveName(Object(), nullptr, scope, index);
             return 0u;
         });
     }
@@ -706,7 +747,7 @@ DIFF_TEST(TreeProperties_RemoveName, 0x41caa0)
         parameterCount = 0x8000 + i; localCount = 0x10002;
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *, int32_t, int16_t);
-            if (original) ctx.Original<Fn>(0x41caa0)(Object(), i % 2, 0); else Object()->RemoveName(i % 2, 0);
+            if (original) ctx.Original<Fn>(0x41caa0)(Object(), i % 2, 0); else cTSTreePropertiesAdapters::RemoveName(Object(), nullptr, i % 2, 0);
             return 0u;
         });
     }
@@ -720,7 +761,7 @@ DIFF_TEST(TreeProperties_LoadFromService, 0x41c6f0)
         resourcePresent = i % 3 != 0; storageResult = i % 3 == 1 ? -98 : -1;
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *);
-            if (original) ctx.Original<Fn>(0x41c6f0)(Object()); else Object()->LoadFromService(); return 0u;
+            if (original) ctx.Original<Fn>(0x41c6f0)(Object()); else cTSTreePropertiesAdapters::LoadFromService(Object(), nullptr); return 0u;
         });
     }
     *cache = saved;
@@ -733,7 +774,7 @@ DIFF_TEST(TreeProperties_SaveToService, 0x41cb90)
         resourcePresent = i % 3 != 0; storageResult = i % 3 == 1 ? 0 : -1;
         Pair(ctx, i, [&](bool original) {
             using Fn = void(__thiscall *)(cTSTreeProperties *);
-            if (original) ctx.Original<Fn>(0x41cb90)(Object()); else Object()->SaveToService(); return 0u;
+            if (original) ctx.Original<Fn>(0x41cb90)(Object()); else cTSTreePropertiesAdapters::SaveToService(Object(), nullptr); return 0u;
         });
     }
     *cache = saved;
@@ -751,12 +792,17 @@ DIFF_TEST(TreeProperties_ConstructExceptions, 0x41bcd0)
             try {
                 using Fn = cTSTreeProperties *(__thiscall *)(cTSTreeProperties *, void *, uint16_t);
                 if (side == 0) ctx.Original<Fn>(0x41bcd0)(Object(), &owner, 0x8123);
-                else Object()->Construct(&owner, 0x8123);
+                else ::new (Object()) cTSTreeProperties(&owner, 0x8123);
             } catch (int) { result[side] = true; }
             throwAt = -1;
             (side == 0 ? left : right) = Snap(true);
             if (!result[side]) Cleanup();
         }
+        // Narrowed: +0x23 (indeterminate-read UB) and unused SSO tail +0x35..+0x43 past size 0 (see TreeProperties_Construct).
+        left.object.bytes[offsetof(cTSTreeProperties, mUnidentified23)] = 0;
+        right.object.bytes[offsetof(cTSTreeProperties, mUnidentified23)] = 0;
+        for (size_t off = offsetof(cTSTreeProperties, mDescription) + 5; off < offsetof(cTSTreeProperties, mDescription) + 20; ++off)
+            left.object.bytes[off] = right.object.bytes[off] = 0;
         ++ctx.cases; result[0] ? ++thrown : ++completed;
         if (result[0] != result[1] || !(left == right)) ctx.Fail("constructor exception at call %d", point);
     }
@@ -778,7 +824,7 @@ DIFF_TEST(TreeProperties_ReadExceptions, 0x41c7a0)
             Pair(ctx, point, [&](bool original) {
                 try {
                     using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-                    return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : Object()->Read(&stream));
+                    return uint32_t(original ? ctx.Original<Fn>(0x41c7a0)(Object(), &stream) : cTSTreePropertiesAdapters::Read(Object(), nullptr, reinterpret_cast<ifaces::cIGZIStream *>(&stream)));
                 } catch (int) { if (original) ++thrown; return 0x100u; }
             });
         }
@@ -796,7 +842,7 @@ DIFF_TEST(TreeProperties_WriteExceptions, 0x41d0b0)
         Pair(ctx, point, [&](bool original) {
             try {
                 using Fn = bool(__thiscall *)(cTSTreeProperties *, void *);
-                return uint32_t(original ? ctx.Original<Fn>(0x41d0b0)(Object(), &stream) : Object()->Write(&stream));
+                return uint32_t(original ? ctx.Original<Fn>(0x41d0b0)(Object(), &stream) : cTSTreePropertiesAdapters::Write(Object(), nullptr, reinterpret_cast<ifaces::cIGZOStream *>(&stream)));
             } catch (int) { if (original) ++thrown; return 0x100u; }
         });
     }
@@ -811,11 +857,201 @@ DIFF_TEST(TreeProperties_DefaultExceptions, 0x41cc30)
         Pair(ctx, point, [&](bool original) {
             try {
                 using Fn = void(__thiscall *)(cTSTreeProperties *);
-                if (original) ctx.Original<Fn>(0x41cc30)(Object()); else Object()->InitializeParameters();
+                if (original) ctx.Original<Fn>(0x41cc30)(Object()); else cTSTreePropertiesAdapters::InitializeParameters(Object(), nullptr);
                 return 0u;
             } catch (int) { if (original) ++thrown; return 0x100u; }
         });
     }
     throwAt = -1;
     std::printf("  Default exceptions: %u/6 throws\n", thrown);
+}
+
+namespace {
+unsigned gTreePropTrapHits = 0;
+uint32_t TreePropTrapHit(void *, unsigned) { ++gTreePropTrapHits; return 0; }
+} // namespace
+
+// Standalone shape: exercise every folded/secondary vtable slot through our compiler-emitted tables vs the game's.
+DIFF_TEST(TreeProperties_StandaloneSlots, 0x41bfa0)
+{
+    Setup(false);
+    void *const *gameVt[2] = {shape::GameVTable(cTSTreeProperties::kVTable),
+                              shape::GameVTable(cTSTreeProperties::kPersistVTable)};
+    void *const *ourVt[2] = {ts2_cTSTreeProperties_vftable, ts2_cTSTreeProperties_persist_vftable};
+
+    struct SlotCase { unsigned face, slot, words; bool byteRet; };
+    static const SlotCase kCases[] = {
+        {0, 1, 0, false},  // AddRef
+        {0, 11, 0, true},  // IsModified
+        {0, 12, 0, false}, // GetOwner
+        {0, 13, 0, false}, // GetTreeId
+        {0, 22, 0, true},  // GetUnidentified23
+        {0, 25, 1, false}, // GetDescription
+        {0, 27, 0, false}, // GetUnidentified24
+        {0, 28, 1, false}, // SetUnidentified24
+        {0, 29, 0, false}, // GetUnidentified5C
+        {0, 30, 1, false}, // SetUnidentified5C
+        {0, 32, 0, false}, // AsPersistResource
+        {1, 1, 0, false},  // Persist::AddRef (thunk)
+        {1, 3, 1, false},  // Persist::GetKey
+        {1, 4, 1, true},   // Persist::SetKey
+        {1, 5, 0, false},  // Persist::GetType
+        {1, 6, 0, false},  // Persist::GetGroup
+        {1, 7, 0, false},  // Persist::GetInstance
+        {1, 8, 1, true},   // Persist::SetType
+        {1, 9, 1, true},   // Persist::SetGroup
+        {1, 10, 1, true},  // Persist::SetInstance
+        {1, 11, 0, false}, // Persist::GetRefCount
+    };
+
+    void *descVt[18]{};
+    descVt[17] = reinterpret_cast<void *>(&CopyDescription);
+    Fake descSink{descVt, 21};
+
+    for (unsigned seed = 0; seed < 32; ++seed) {
+        for (const SlotCase &c : kCases) {
+            Snapshot snaps[2];
+            uint32_t results[2]{};
+            uint32_t outs[2][4]{};
+            for (unsigned side = 0; side < 2; ++side) {
+                Seed(seed, 4, 8, 10);
+                ResetTrace();
+                auto *o = Object();
+                shape::VTableAt(o, 0) = const_cast<void **>(side == 0 ? gameVt[0] : ourVt[0]);
+                shape::VTableAt(o, 4) = const_cast<void **>(side == 0 ? gameVt[1] : ourVt[1]);
+                std::mt19937 rng(seed * 197 + c.slot + c.face * 31);
+                o->mKey = {rng(), rng(), rng(), rng()};
+                o->mRefCount = rng() % 5;
+                o->mModified = uint8_t(rng());
+                o->mTreeId = uint16_t(rng());
+                o->mUnidentified23 = uint8_t(rng());
+                o->mUnidentified24 = rng();
+                o->mUnidentified5C = rng();
+                uint32_t inKey[4] = {rng(), rng(), rng(), rng()};
+                uint32_t outKey[4] = {0x5e5e5e5e, 0x5e5e5e5e, 0x5e5e5e5e, 0x5e5e5e5e};
+                void *self = work.bytes + kTreePropFaceOffsets[c.face];
+                void *fn = (side == 0 ? gameVt[c.face] : ourVt[c.face])[c.slot];
+                uint32_t r = 0;
+                if (c.words == 0) {
+                    r = reinterpret_cast<uint32_t(__thiscall *)(void *)>(fn)(self);
+                } else {
+                    const uint32_t arg = (c.face == 0 && c.slot == 25) ? uint32_t(uintptr_t(&descSink))
+                        : (c.face == 1 && c.slot == 3) ? uint32_t(uintptr_t(outKey))
+                        : (c.face == 1 && c.slot == 4) ? uint32_t(uintptr_t(inKey))
+                        : inKey[seed % 4];
+                    r = reinterpret_cast<uint32_t(__thiscall *)(void *, uint32_t)>(fn)(self, arg);
+                }
+                if (c.face == 0 && c.slot == 13) r &= 0xffffu;
+                else if (c.face == 0 && c.slot == 32) r = r ? uint32_t(r - uint32_t(uintptr_t(o))) : 0;
+                else if (c.face == 1 && c.slot == 3) r = r == uint32_t(uintptr_t(outKey)) ? 0xbeefu : r;
+                else if (c.byteRet) r &= 0xffu;
+                results[side] = r;
+                std::memcpy(outs[side], outKey, sizeof(outKey));
+                snaps[side] = Snap();
+                Cleanup();
+            }
+            ++ctx.cases;
+            if (results[0] != results[1] || std::memcmp(outs[0], outs[1], sizeof(outs[0])) != 0 || !(snaps[0] == snaps[1]))
+                ctx.Fail("StandaloneSlots face %u slot %u seed %u differs (%x/%x)", c.face, c.slot, seed, results[0], results[1]);
+        }
+    }
+
+    // Secondary-face QueryInterface and Release adjustor thunks.
+    constexpr uint32_t kIds[] = {1, 0x1b36c800, 0x1b36c827, 0x456b8f1d, 0, 0xffffffff};
+    for (uint32_t id : kIds) {
+        void *outs[2]{};
+        uint32_t rets[2]{};
+        Snapshot snaps[2];
+        for (unsigned side = 0; side < 2; ++side) {
+            Seed(99, 2, 4, 0);
+            ResetTrace();
+            auto *o = Object();
+            shape::VTableAt(o, 0) = const_cast<void **>(side == 0 ? gameVt[0] : ourVt[0]);
+            shape::VTableAt(o, 4) = const_cast<void **>(side == 0 ? gameVt[1] : ourVt[1]);
+            o->mRefCount = 3;
+            void *face = static_cast<cIGZPersistResource *>(o);
+            using QiFn = uint8_t(__thiscall *)(void *, uint32_t, void **);
+            void *out = reinterpret_cast<void *>(0x5a5a5a5a);
+            rets[side] = reinterpret_cast<QiFn>((side == 0 ? gameVt[1] : ourVt[1])[0])(face, id, &out);
+            outs[side] = out == reinterpret_cast<void *>(0x5a5a5a5a) ? out
+                : reinterpret_cast<void *>(uint32_t(uintptr_t(out)) - uint32_t(uintptr_t(o)) + 0x100);
+            snaps[side] = Snap();
+            Cleanup();
+        }
+        ++ctx.cases;
+        if (rets[0] != rets[1] || outs[0] != outs[1] || !(snaps[0] == snaps[1]))
+            ctx.Fail("Persist::QueryInterface thunk id %x differs", id);
+    }
+
+    for (uint32_t count : {2u, 5u, 1u}) {
+        uint32_t rets[2]{};
+        Snapshot snaps[2];
+        void *deleteVt[34]{};
+        for (unsigned side = 0; side < 2; ++side) {
+            Seed(101, 2, 4, 0);
+            ResetTrace();
+            auto *o = Object();
+            shape::VTableAt(o, 0) = const_cast<void **>(side == 0 ? gameVt[0] : ourVt[0]);
+            shape::VTableAt(o, 4) = const_cast<void **>(side == 0 ? gameVt[1] : ourVt[1]);
+            o->mRefCount = count;
+            if (count == 1) {
+                std::memcpy(deleteVt, side == 0 ? gameVt[0] : ourVt[0], sizeof(deleteVt));
+                deleteVt[33] = reinterpret_cast<void *>(&DeleteFake);
+                shape::VTableAt(o, 0) = deleteVt;
+            }
+            void *face = static_cast<cIGZPersistResource *>(o);
+            using RelFn = uint32_t(__thiscall *)(void *);
+            rets[side] = reinterpret_cast<RelFn>((side == 0 ? gameVt[1] : ourVt[1])[2])(face);
+            snaps[side] = Snap();
+            Cleanup();
+        }
+        ++ctx.cases;
+        if (rets[0] != rets[1] || !(snaps[0] == snaps[1]))
+            ctx.Fail("Persist::Release thunk count %u differs", count);
+    }
+}
+
+// Prove RVA hook adapters dispatch qualified (never back through a patched vtable slot).
+DIFF_TEST(TreeProperties_Adapters, 0x41c3d0)
+{
+    Setup(false);
+    gTreePropTrapHits = 0;
+    void *trapVt[34]{};
+    for (unsigned s = 0; s < 34; ++s) trapVt[s] = shape::TrapFor<TreePropTrapHit>(0);
+    trapVt[0] = shape::TrapFor<TreePropTrapHit>(2);
+    trapVt[3] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[4] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[6] = shape::TrapFor<TreePropTrapHit>(2);
+    trapVt[7] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[8] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[15] = shape::TrapFor<TreePropTrapHit>(2);
+    trapVt[16] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[17] = shape::TrapFor<TreePropTrapHit>(3);
+    trapVt[18] = shape::TrapFor<TreePropTrapHit>(3);
+    trapVt[19] = shape::TrapFor<TreePropTrapHit>(2);
+    trapVt[20] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[21] = shape::TrapFor<TreePropTrapHit>(2);
+    trapVt[26] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[31] = shape::TrapFor<TreePropTrapHit>(1);
+    trapVt[33] = shape::TrapFor<TreePropTrapHit>(1);
+
+    Seed(77, 4, 8, 4);
+    ResetTrace();
+    auto *o = Object();
+    shape::VTableAt(o, 0) = trapVt;
+    o->mRefCount = 3;
+    void *out = nullptr;
+    // Note: QueryInterface(id=0) avoids slot 1 AddRef() because the original (verified by TreeProperties_QueryInterface)
+    // dispatches AddRef() virtually through slot 1 rather than qualified.
+    (void)cTSTreePropertiesAdapters::QueryInterface(o, nullptr, 0, &out);
+    (void)cTSTreePropertiesAdapters::Release(o, nullptr);
+    (void)cTSTreePropertiesAdapters::GetGZCLSID(o, nullptr);
+    (void)cTSTreePropertiesAdapters::GetTree(o, nullptr);
+    (void)cTSTreePropertiesAdapters::GetNameTable(o, nullptr, 0);
+    (void)cTSTreePropertiesAdapters::GetParameterFlag(o, nullptr, 0);
+    cTSTreePropertiesAdapters::SetParameterFlag(o, nullptr, 0, 1);
+    cTSTreePropertiesAdapters::ClearUnidentified23(o, nullptr);
+    Cleanup();
+    ++ctx.cases;
+    if (gTreePropTrapHits != 0) ctx.Fail("adapter dispatched virtually (%u trap hits)", gTreePropTrapHits);
 }

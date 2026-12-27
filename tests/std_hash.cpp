@@ -224,12 +224,13 @@ std::unique_ptr<Built> Build(const std::vector<typename Traits::Key> &pool, cons
     }
 
     StdHashTable *t = b->table.get();
-    t->mUnknown00 = static_cast<uint32_t>(rng());
+    const uint32_t factorBits = static_cast<uint32_t>(rng());
+    std::memcpy(&t->mMaxLoadFactor, &factorBits, sizeof(factorBits));
     t->mHead = head;
-    t->mUnknown08 = static_cast<uint32_t>(rng());
+    t->mSize = static_cast<uint32_t>(rng());
     t->mBuckets = b->buckets.get();
-    t->mUnknown10[0] = static_cast<uint32_t>(rng());
-    t->mUnknown10[1] = static_cast<uint32_t>(rng());
+    t->mBucketsEnd = reinterpret_cast<StdHashBucket *>(static_cast<uintptr_t>(rng()));
+    t->mBucketsCapEnd = reinterpret_cast<StdHashBucket *>(static_cast<uintptr_t>(rng()));
     t->mMask = mask;
     return b;
 }
@@ -249,11 +250,13 @@ std::vector<long long> Snapshot(const Built &b)
 {
     std::vector<long long> s;
     const StdHashTable *t = b.table.get();
-    s.push_back(t->mUnknown00);
+    uint32_t factorBits;
+    std::memcpy(&factorBits, &t->mMaxLoadFactor, sizeof(factorBits));
+    s.push_back(factorBits);
     s.push_back(IndexOf(b, t->mHead));
-    s.push_back(t->mUnknown08);
-    s.push_back(t->mUnknown10[0]);
-    s.push_back(t->mUnknown10[1]);
+    s.push_back(t->mSize);
+    s.push_back(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(t->mBucketsEnd)));
+    s.push_back(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(t->mBucketsCapEnd)));
     s.push_back(t->mMask);
     s.push_back(IndexOf(b, b.head->next));
     s.push_back(IndexOf(b, b.head->prev));
@@ -352,7 +355,12 @@ HASH_TRAITS(Find32Traits, FixedTraits<4>, Find32);
 HASH_TRAITS(Find64Traits, FixedTraits<8>, Find64);
 HASH_TRAITS(Find96Traits, FixedTraits<12>, Find96);
 HASH_TRAITS(Find128Traits, FixedTraits<16>, Find128);
-HASH_TRAITS(StringAt12Traits, StringAt12Base, FindStringAt12);
+struct StringAt12Traits : StringAt12Base {
+    static StdHashFindResult *Ours(StdHashTable *t, StdHashFindResult *o, const void *k, uint32_t h)
+    {
+        return t->FindString(o, static_cast<const cRZString *>(k), h); // the argument has its string at +4
+    }
+};
 HASH_TRAITS(CStringTraitsCall, CStringTraits, FindCString);
 
 } // namespace

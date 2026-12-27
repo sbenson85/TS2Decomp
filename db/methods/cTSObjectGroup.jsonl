@@ -1,0 +1,2 @@
+{"iface": "cITSObjectGroup", "class": "cTSObjectGroup", "vtable": 0, "slot": 7, "name": "GetMemberId", "ret": "u32", "params": [{"name": "index", "type": "u32"}], "source": "lane 261213zc: returns member object id in cTSObject::FindGroupSibling (0x5ae3a0)", "lane": "261213zc"}
+{"iface": "cITSObjectGroup", "class": "cTSObjectGroup", "vtable": 0, "slot": 8, "name": "GetMemberCount", "ret": "i32", "params": [], "source": "lane 261213zc: returns member count in cTSObject::FindGroupSibling (0x5ae3a0)", "lane": "261213zc"}

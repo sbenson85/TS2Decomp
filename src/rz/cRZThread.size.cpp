@@ -1,42 +1,54 @@
 #include "rz/cRZThread.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 
 #include <windows.h>
 
 #include <new>
 #include <string>
+#include "ifaces/cIGZCriticalSection.h"
+#include "ifaces/cIGZThread.h"
 
-cRZThreadState *cRZThreadState::Construct()
+cRZThreadState::cRZThreadState() = default;
+
+cRZThreadState::~cRZThreadState()
 {
-    mField0 = 0;
-    mField4 = 0;
-    mThreadId = 0;
-    mMagic = 0x12345678;
-    mName.Construct();
-    mRefCount = 0;
-    mLock.Construct();
-    return this;
+    if (mHandle) CloseHandle(mHandle);
 }
 
 uint32_t cRZThreadState::AddRef()
 {
-    VirtualCall<int32_t(__thiscall *)(void *), 1>(&mLock); // lock
+    As<ifaces::cIGZCriticalSection>(&mLock)->Lock();
     uint32_t count = mRefCount + 1;
     mRefCount = count;
-    VirtualCall<int32_t(__thiscall *)(void *), 2>(&mLock); // unlock
+    As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
     return count;
 }
 
-cRZThread *cRZThread::Construct()
+uint32_t cRZThreadState::Release()
 {
-    mVTable = GameAddress(kVTable);
-    auto *state = static_cast<cRZThreadState *>(::operator new(sizeof(cRZThreadState)));
-    state->Construct();
-    mState = state;
-    state->AddRef();
-    return this;
+    As<ifaces::cIGZCriticalSection>(&mLock)->Lock();
+    uint32_t count = mRefCount;
+    if (count > 1) {
+        --count;
+        mRefCount = count;
+        As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
+        return count;
+    }
+    // The last reference (or none left to count): the lock is released before it is destroyed with the block.
+    As<ifaces::cIGZCriticalSection>(&mLock)->Unlock();
+    delete this;
+    return 0;
+}
+
+cRZThread::cRZThread() : mState(new cRZThreadState)
+{
+    mState->AddRef();
+}
+
+cRZThread::~cRZThread()
+{
+    mState->Release();
 }
 
 void __cdecl cRZThread::AnnounceThreadName(const char *name, uint32_t threadId)
@@ -63,22 +75,10 @@ bool cRZThread::SetName(const char *name)
     return true;
 }
 
-cRZCallbackThread *cRZCallbackThread::Construct()
+cRZCallbackThread::cRZCallbackThread()
 {
-    mStartableVTable = GameAddress(kStartableVTable);
-    mRunning = 0;
-    mOwnedByCaller = 0;
-    mVTable = GameAddress(kVTable);
-    mField0c = 0;
-    mField10 = 0;
-    mField14 = 0;
-    mField18 = 0;
     mStopwatch.Construct(4);
-    mThread.Construct();
-    mField40 = 1;
-    mLock.Construct();
     mStopwatch.Start();
     mRunning = 1;
-    VirtualCall<bool(__thiscall *)(void *, const char *), cRZThread::kSlotSetName>(&mThread, GameAddress<const char>(kNameRva));
-    return this;
+    mThread.SetName("cRZCallbackThread");
 }

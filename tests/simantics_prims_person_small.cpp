@@ -1,8 +1,11 @@
 // Differential tests for the small person primitive handlers of src/simantics/PrimPerson.h: opcode 0x25 (0x522300, vtable
 // slot 362) and opcode 0x1d (0x522110, vtable slot 361). Framework: tests/simantics_prims_person.h.
 #include "simantics_prims_person.h"
+#include "hook/hooks.h"
 
 namespace {
+
+// cTSPerson::cMotiveInc (0xdced28) vtable pair is registered in tests/simantics_motive_insert.cpp.
 
 // ---- opcode 0x25 -------------------------------------------------------------------------------------------------------
 
@@ -64,10 +67,11 @@ void Build1D(WorldP &w, uint32_t seed)
 
     auto *self = reinterpret_cast<PrimPersonObject *>(w.obj);
     const uint32_t count = r() % 4;
-    self->mMotiveBegin = w.scratch + 0x10;
-    self->mMotiveEnd = w.scratch + 0x10 + 16 * count;
-    self->mMotiveLimit = (r() % 3 == 0) ? self->mMotiveEnd : self->mMotiveEnd + 16 * (1 + r() % 2);
-    if (r() % 10 == 0) self->mMotiveLimit = self->mMotiveEnd + 4; // a limit that is not a whole element away
+    self->mMotives.mFirst = reinterpret_cast<MotiveInc *>(w.scratch + 0x10);
+    self->mMotives.mLast = self->mMotives.mFirst + count;
+    self->mMotives.mEnd = (r() % 3 == 0) ? self->mMotives.mLast : self->mMotives.mLast + (1 + r() % 2);
+    if (r() % 10 == 0)
+        self->mMotives.mEnd = reinterpret_cast<MotiveInc *>(reinterpret_cast<uint8_t *>(self->mMotives.mLast) + 4); // a limit that is not a whole element away
 
     // The two operand reads: the answer is the low 16 bits, the upper half noise.
     Use(w.vtTree, 7, 7);
@@ -98,7 +102,7 @@ DIFF_TEST(PrimPerson_Prim1D, 0x522110)
     // Both sides' reallocating insert (0x50da10 and ours, which Prim1D calls directly) go to the logging stand-in:
     // the vector lives in scratch memory, and the insert has its own test (tests/simantics_motive_insert.cpp).
     CodePatch insert(ctx, 0x50da10, reinterpret_cast<void *>(&MotiveInsert));
-    CodePatch insertOurs(reinterpret_cast<void *>(&MotiveEmplaceReallocate), reinterpret_cast<void *>(&MotiveInsert));
+    CodePatch insertOurs(MemberAddress(&MotiveIncVector::EmplaceReallocate), reinterpret_cast<void *>(&MotiveInsert));
     auto original = ctx.Original<OrigFn>(0x522110);
     uint32_t clears = 0, badMotive = 0, injected = 0, slot11 = 0, inPlace = 0, grown = 0;
     RunSeeds(

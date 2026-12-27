@@ -1,17 +1,19 @@
 // cTSParticlesEffect (lane WR, rendering row E4). Layout, shape and what is still the game's: src/ts/cTSParticlesEffect.h.
 #include "ts/cTSParticlesEffect.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "rz/cRZRandom.h"
 #include "sg/SGNodeInterfaces.h"
 #include "ts/ParticleCurve.h"
+#include "ts/ParticleMath.h"
+#include "ts/cTSCommonSystemObjects.h"
+#include "ts/cTSEffectsManager.h"
 #include "ts/cTSParticlesDescription.h"
 #include "ts/cTSParticlesRenderable.h"
 
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <new>
 
 using fx::Add;
@@ -26,11 +28,8 @@ using fx::Vector3;
 namespace {
 
 // The game's random generator, the one cRZRandom's static initialiser (slot 703) makes.
-cRZRandom &Random() { return *GameAddress<cRZRandom>(0x10fd138); }
-float RandomIn(float low, float high)
-{
-    return static_cast<float>(Random().RandomDoubleRangeUniform(static_cast<double>(low), static_cast<double>(high)));
-}
+cRZRandom &Random() { return fx::GameRandom(); }
+float RandomIn(float low, float high) { return fx::RandomIn(low, high); }
 
 constexpr uint32_t kFlagRespawnFirst = 0x4; // Start's restart check: a limited-rate effect only restarts with this flag
 constexpr uint32_t kFlagAtBoxCentre = 0x200;
@@ -41,26 +40,27 @@ constexpr uint32_t kFlagAlwaysHandOn = 0x40000000;
 uint32_t LowFlags(const cTSParticlesDescription *d) { return static_cast<uint32_t>(d->mFlags); }
 
 // The owner: the effects world's slots this class uses.
+cITSEffectsManager *ManagerOf(cIGZUnknown *owner) { return static_cast<cITSEffectsManager *>(owner); }
 const cTSParticlesSettings *SettingsOf(cIGZUnknown *owner)
 {
-    return VirtualCall<const cTSParticlesSettings *(__thiscall *)(void *), 21>(owner);
+    return reinterpret_cast<const cTSParticlesSettings *>(ManagerOf(owner)->GetParams());
 }
-cIGZUnknown *SurfaceOf(cIGZUnknown *owner)
+cITSParticleSurface *SurfaceOf(cIGZUnknown *owner)
 {
-    void *const source = VirtualCall<void *(__thiscall *)(void *), 24>(owner);
-    return VirtualCall<cIGZUnknown *(__thiscall *)(void *, uint32_t), 7>(source, 0);
+    auto *const source = static_cast<cITSParticleSurfaceProvider *>(ManagerOf(owner)->GetBCC());
+    return source->GetSurface(0);
 }
 cIGZUnknown *FindCollider(cIGZUnknown *owner, const char *name)
 {
-    return VirtualCall<cIGZUnknown *(__thiscall *)(void *, const char *), 28>(owner, name);
+    return ManagerOf(owner)->GetNamedA(name);
 }
 cIGZUnknown *FindConstraint(cIGZUnknown *owner, const char *name)
 {
-    return VirtualCall<cIGZUnknown *(__thiscall *)(void *, const char *), 30>(owner, name);
+    return ManagerOf(owner)->GetNamedB(name);
 }
-bool MakeEffect(cIGZUnknown *owner, const char *name, cIGZUnknown **effect)
+bool MakeEffect(cIGZUnknown *owner, const char *name, cITSVisualEffect **effect)
 {
-    return VirtualCall<bool(__thiscall *)(void *, const char *, cIGZUnknown **), 14>(owner, name, effect);
+    return ManagerOf(owner)->CreateVisualEffect(name, effect);
 }
 
 } // namespace
@@ -162,10 +162,10 @@ cTSParticlesEffect::cTSParticlesEffect(cTSParticlesDescription *description)
     : mAttached(false), mRunning(false), mStopping(false), mVisible(true), mStopMode(1), mCount(0), mDescription(description),
       mSettings(nullptr), mTime(0.0), mPrerollPending(false), mEmitClock(0.0), mEmitted(0), mEmitPeriod(-1.0),
       mEmitRemainder(0.0f), mGravity{0.0f, 0.0f, 0.0f}, mWindClock(0.0f), mWindAngle{0.0f, 0.0f}, mWind{0.0f, 0.0f, 0.0f},
-      mDelay(0.0f), mBound{}, mMaxSize(0.0f), mMaxAlpha(1.0f), mPreviousPosition{0.0f, 0.0f, 0.0f}, mFramesDrawn(0), mWord142(0),
+      mDelay(0.0f), mBound{}, mMaxSize(0.0f), mMaxAlpha(1.0f), mPreviousPosition{0.0f, 0.0f, 0.0f}, mFramesDrawn(0), mLastCountedFrame(0),
       mSpeedScale(1.0f), mRange{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, mRateScale(1.0f), mLifeScale(1.0f), mEvent3(0.0f),
       mEvent4{1.0f, 1.0f, 1.0f}, mFirstFrame(0), mScale17c(1.0f), mSpawnSize(1.0f), mSizeScale(1.0f), mAlphaScale(1.0f),
-      mColorScale{1.0f, 1.0f, 1.0f}, mSurfaceRange{0.0f, 0.0f}, mWord1a4(0.0f), mSource{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}},
+      mColorScale{1.0f, 1.0f, 1.0f}, mSurfaceRange{0.0f, 0.0f}, mUnidentified1a4(0.0f), mSource{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}},
       mCollidersPlaced(false), mFollowerSet(false)
 {
     mLocal.Reset();
@@ -205,8 +205,7 @@ void cTSParticlesEffect::Attach(cIGZUnknown *owner)
     mSurface.Assign(SurfaceOf(owner));
     if (mSurface.Get()) {
         float low, high;
-        VirtualCall<void(__thiscall *)(void *, float *, float *, float *, float *), 3>(mSurface.Get(), &low, &high, &mSurfaceRange[0],
-                                                                                      &mSurfaceRange[1]);
+        static_cast<cITSParticleSurface *>(mSurface.Get())->GetBounds(&low, &high, &mSurfaceRange[0], &mSurfaceRange[1]);
         mSurfaceRange[0] = Sub(mSurfaceRange[0], low);
         mSurfaceRange[1] = Sub(mSurfaceRange[1], high);
     }
@@ -259,8 +258,8 @@ void cTSParticlesEffect::Start(uint32_t a)
         StepWind(0.0f);
     }
     float delay = 0.0f;
-    if (d->m28.x >= 0.0f) {
-        delay = RandomIn(d->m28.x, d->m28.y);
+    if (d->mDelayRange.x >= 0.0f) {
+        delay = RandomIn(d->mDelayRange.x, d->mDelayRange.y);
     } else if (d->m30.x >= 0.0f) {
         delay = RandomIn(d->m30.x, d->m30.y);
     }
@@ -311,18 +310,18 @@ void cTSParticlesEffect::Update(const EffectsTransform *local, const EffectsTran
 }
 
 // 0xbbd0e0.
-bool cTSParticlesEffect::HandleEvent(uint32_t kind, void *a, void *)
+bool cTSParticlesEffect::HandleEvent(uint32_t kind, const void *data, uint32_t)
 {
-    const float *const values = static_cast<const float *>(a);
+    const float *const values = static_cast<const float *>(data);
     switch (kind) {
     case 0: mSpeedScale = *values; return true;
     case 1: mLifeScale = *values; return true;
     case 2: mRateScale = *values; return true;
     case 3: mEvent3 = *values; return true;
-    case 4: mEvent4 = *static_cast<const Vector3 *>(a); return true;
-    case 5: Aim(static_cast<const Vector3 *>(a)); return true;
+    case 4: mEvent4 = *static_cast<const Vector3 *>(data); return true;
+    case 5: Aim(static_cast<const Vector3 *>(data)); return true;
     case 7:
-        if (!mAttractors.empty()) mAttractors[0].SetCentre(static_cast<const Vector3 *>(a));
+        if (!mAttractors.empty()) mAttractors[0].SetCentre(static_cast<const Vector3 *>(data));
         return true;
     case 8:
         if (!mAttractors.empty()) mAttractors[0].mStrength = *values;
@@ -354,11 +353,12 @@ bool cTSParticlesEffect::HandleEvent(uint32_t kind, void *a, void *)
 }
 
 // 0xbbdc90.
-bool cTSParticlesEffect::Query(void *a, void *b)
+bool cTSParticlesEffect::Query(uint32_t kind, cIGZUnknown *resource)
 {
-    if (a != nullptr) return false;
-    cIGZString *name = nullptr;
-    static_cast<cIGZUnknown *>(b)->QueryInterface(cRZString::kGZIID_cIGZString, reinterpret_cast<void **>(&name));
+    if (kind != 0) return false;
+    void *raw = nullptr;
+    resource->QueryInterface(cRZString::kGZIID_cIGZString, &raw);
+    auto *const name = static_cast<cIGZString *>(raw);
     if (name) {
         cIGZString &text = *mTextureOverride.mString.AsInterface();
         if (!name->IsEqual(text, true)) {
@@ -383,16 +383,16 @@ void cTSParticlesEffect::SetFlagged(bool value)
 }
 
 // 0xbbd0a0.
-void cTSParticlesEffect::Slot10(uint32_t follower)
+void cTSParticlesEffect::SetFollower(cITSComponentEffect *follower)
 {
-    mFollower.Assign(reinterpret_cast<cITSComponentEffect *>(static_cast<uintptr_t>(follower)));
+    mFollower.Assign(follower);
     static_cast<cTSParticlesEffect *>(mFollower.Get())->MarkFollowerSet(); // the follower's flag (a null follower: as in the game, no check)
 }
 
 // 0xbc0c20.
-void cTSParticlesEffect::Slot11(uint32_t description)
+void cTSParticlesEffect::SetDescription(cITSComponentDescription *description)
 {
-    mDescription = VirtualCall<cTSParticlesDescription *(__thiscall *)(void *), 3>(reinterpret_cast<void *>(static_cast<uintptr_t>(description)));
+    mDescription = static_cast<cTSParticlesDescription *>(description->GetDescription());
     Prepare();
     mRenderable->Setup(mDescription);
     ResetLives();
@@ -419,7 +419,7 @@ void cTSParticlesEffect::Prepare()
     for (const cTSParticleCollider &collider : d->mColliders) {
         cIGZUnknown *const object = FindCollider(mOwner.Get(), collider.mName.c_str());
         if (!object) continue;
-        const uint32_t wanted = VirtualCall<uint32_t(__thiscall *)(void *), 3>(object);
+        const uint32_t wanted = static_cast<common_system::cITSEffectsCollider *>(object)->GetStateSize();
         mColliders.push_back({object, &collider, state});
         state += wanted;
     }
@@ -495,23 +495,23 @@ void cTSParticlesEffect::RetireParticle(cTSParticle *particle)
         return;
     }
     if (mStopMode == 0 && !mDescription->mDeathEffect.empty()) {
-        cIGZUnknown *effect = nullptr;
+        cITSVisualEffect *effect = nullptr;
         if (MakeEffect(mOwner.Get(), mDescription->mDeathEffect.c_str(), &effect)) {
             EffectsTransform place;
             place.Reset();
             place.translation = particle->mPosition;
             place.flags |= EffectsTransform::kTranslated;
             ++place.Version();
-            VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 10>(effect, &place);
-            VirtualCall<void(__thiscall *)(void *, EffectsTransform *), 9>(effect, &mWorld);
-            VirtualCall<void(__thiscall *)(void *, uint32_t), 3>(effect, 0);
+            effect->UpdateFrom(&place);
+            effect->UpdateInside(&mWorld);
+            effect->StartEffect(0);
         }
         if (effect) effect->Release();
     }
     if (particle) { // back to the pool
-        void **const freeList = GameAddress<void *>(kPoolFreeCell);
-        *reinterpret_cast<void **>(particle) = *freeList;
-        *freeList = particle;
+        void *&freeList = fx::particle_pool::FreeList();
+        std::memcpy(particle, &freeList, sizeof(freeList));
+        freeList = particle;
     }
 }
 

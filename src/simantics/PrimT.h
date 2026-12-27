@@ -20,6 +20,9 @@ struct PrimTObject {
     uint8_t mPad2[4];       // +0x44
     void *mOwner;           // +0x48
 
+    // Operand read: slot 7 of the secondary subobject (this + 4), defined inline in PrimTCommon.h.
+    inline int16_t Read(uint32_t scope, uint32_t id, SimDataRef *dest = nullptr);
+
     // 0x57f2b0 (opcode 0x76, ArrayOperation). Works on an array of 16-bit values that an object keeps: the
     // object is this (param byte +6 == 0) or the one the table finds for the id the secondary slot 20 object's
     // slot 12 gives (error 8 when none); the array is number (signed word at param +7) of its slot 265, checked
@@ -45,7 +48,7 @@ struct PrimTObject {
     // walks the objects involved (interface 0x5a69d3d5 names and ids, whose text it formats and throws away).
     uint32_t Prim71(void *frame, const PrimParamView *param);
 
-    // 0x5879a0 (opcode 0x24, Dialog). Param byte +9 picks the action. 9: asks the dialog service's (0x20e031, slot 3)
+    // 0x5879a0 (opcode 0x24, Dialog). Param byte +9 picks the action. 9: asks the UI service manager's (slot 3)
     // dialog list whether the dialog numbered this's slot 19(selector) is up; 8, 0x0a and 0x1c create a dialog:
     // the text comes from string table 0x12d (the entry from the stack object's slot 19(0) + 1 or param word +0x11;
     // the group object from the locale or the context list), the stack object's slot 262 fills in an extra,

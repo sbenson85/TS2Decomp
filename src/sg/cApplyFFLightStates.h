@@ -7,7 +7,7 @@
 // are in effect through the factory hook (db/status/cApplyFFLightStates.jsonl).
 //
 // The light counts come from a key word, nibble t the end of light type t's run in the item's light table (ambient 0,
-// directional 1, point 2, spot 3; the ranges as cValidateRenderShaderContext reads them): word 0 of Init's and Slot12's
+// directional 1, point 2, spot 3; the ranges as cValidateRenderShaderContext reads them): word 0 of Init's and PrepareDevice's
 // key, the item's +0x30 in Apply.
 #include "sg/SGShaderAttributes.h"
 
@@ -28,12 +28,12 @@ public:
 
     // 8 (0xac3b70): with `check`'s low byte set, the device must do fixed-function vertex processing in hardware and
     // allow as many enabled lights as the key's directional, point and spot lights (a report line for each failure
-    // when `report`'s low byte is set; false); then the template's hash.
-    bool Init(void *caps, void *key, void *check, void *report) override;
-    uint32_t Slot10() override { return 1; }    // 10 (shared ReturnOne 0x15e510)
-    void Apply(void *ctx, void *item) override; // 11 (0xabee20): the item's lights
+    // when `report` is set; false); then the template's hash.
+    bool Init(nGZGraphic4::cIDeviceEnum *caps, const nGZSceneGraph::ShaderKey *key, bool hardware, bool report) override;
+    uint32_t GetDynamicStateFlags() override { return 1; }    // 10 (shared ReturnOne 0x15e510)
+    void Apply(cGeometryRenderContext *ctx, ShaderFrame *item) override; // 11 (0xabee20): the item's lights
     // 12 (0xac16a0): the same commands for the key's light counts, every light a white default.
-    void Slot12(void *state, const void *key) override;
+    void PrepareDevice(nGZGraphic4::cIDeviceState *state, const ShaderKey *key) override;
     uint32_t HashParams() override { return 0; }                         // 15 (shared ReturnZero 0x6c6b0)
     bool EqualParams(cIApplyFFLightStates *) override { return true; } // 16 (shared 0x148260)
 };

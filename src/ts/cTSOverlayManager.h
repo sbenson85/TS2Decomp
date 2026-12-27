@@ -88,19 +88,23 @@ struct cTSOverlayRecord {
     uint32_t mTexture = 0xffffffffu; // +0xa4
     uint8_t mDraw = 0;     // +0xa8
     uint16_t mFlags = 0;   // +0xaa: 1 the overlay's flag, 2 changed since the last pass
-    uint16_t mLayer;       // +0xac
+    uint16_t mLayer = 0;   // +0xac
     uint32_t mKey = 0;     // +0xb0: the overlay's draw id
     uint8_t mActive = 0;   // +0xb4
 };
 static_assert(sizeof(cTSOverlayRecord) == 0xb8, "cTSOverlayRecord layout");
 
-// A renderer's records by overlay. The object is the renderer's; 0x3afe70, which marks a record active or not, is shared
-// with nTSSG::cLotSkirtOverlayGeometry and stays the original's.
+// A renderer's records by overlay. The object is the renderer's (and an overlay node's entries, +0xb0, with the free list
+// at +0xbc: nTSSG::cLotSkirtOverlayGeometry's Build marks records through it).
 struct cTSOverlayTable {
     std::vector<cTSOverlayRecord, GZServiceAllocator<cTSOverlayRecord>> mRecords; // +0x0
     std::list<uint32_t, GZServiceAllocator<uint32_t>> mFree;                      // +0xc: the unused records' indices
 
     cTSOverlayRecord *Acquire(uint32_t key); // 0xbdafc0: the key's record, active; a free or a new one when it has none
+    // 0x3afe70 (ret 8; src/sg/cTerrainOverlayGeometry.cpp): a record marked active or not; an index out of range or a
+    // record already so is left alone. Active takes the index off the free list (every copy), inactive appends it.
+    // The active byte is the record's as given (the image's callers pass 0 / 1).
+    void SetRecordActive(int32_t index, uint8_t active);
 };
 static_assert(sizeof(cTSOverlayTable) == 0x14, "cTSOverlayTable layout");
 
@@ -149,14 +153,16 @@ public:
     uint32_t mDrawId = 0;              // +0x0c: the common system's, taken when the manager first sees the overlay
     uint32_t mFlags = 0;               // +0x10
     uint8_t mDraw = 0;                 // +0x14
-    uint8_t mPad15;                    // +0x15
-    uint16_t mPad16 = 0;               // +0x16
+    // UNKNOWN: +0x15..+0x17 are alignment bytes between mDraw (+0x14) and mRect (+0x18); +0x16 is zeroed in
+    // cTSOverlay::cTSOverlay (0xbda3e0) and neither is read or written by any cTSOverlay / cTSOverlayManager method.
+    uint8_t mUnidentified15;           // +0x15
+    uint16_t mUnidentified16 = 0;      // +0x16
     float mRect[4];                    // +0x18: min x, max x, min y, max y
     float mMatrix[16];                 // +0x28
     float mTextureMatrix[16];          // +0x68
     float mAlpha = 1.0f;               // +0xa8
     fx::Vector3 mColor;                // +0xac
-    uint16_t mLayer;                   // +0xb8
+    uint16_t mLayer = 0;               // +0xb8
     int32_t mCells[4];                 // +0xbc: the rectangle on the manager's grid, clamped; zeros off the grid
     nGZSceneGraph::cTextureHandle mTexture; // +0xcc
     // +0xd0: this overlay's node in the manager's list, valid while kInManager.
@@ -239,20 +245,25 @@ public:
 
     bool mInitialised = false;  // +0x10
     bool mChanged = true;       // +0x11
-    uint8_t mPad12 = 0;         // +0x12 read by 0xbdbef0 only, never set
-    uint8_t mPad13 = 1;         // +0x13
+    // UNKNOWN: +0x12 is zeroed in cTSOverlayManager::cTSOverlayManager (0xbd9fd0) and read by 0xbdbef0 (ComputeCells
+    // bounds-test wrapper) only, never set; +0x13 is initialized to 1 in 0xbd9fd0 with no other reader/writer found.
+    uint8_t mUnidentified12 = 0; // +0x12
+    uint8_t mUnidentified13 = 1; // +0x13
     float mOriginX = 0, mOriginY = 0; // +0x14
     int32_t mWidth = 0, mHeight = 0;  // +0x1c
     float mCellSize = 0;        // +0x24
     float mInverseCellSize = 0; // +0x28
-    int32_t mCellMinX, mCellMinY, mCellMaxX, mCellMaxY; // +0x2c: unset until SetGrid
+    int32_t mCellMinX = 0, mCellMinY = 0, mCellMaxX = 0, mCellMaxY = 0; // +0x2c: zeroed at construction; overwritten by SetGrid
     fx::CountedRef<cITSOverlayGround> mGround;          // +0x3c
     std::list<fx::CountedRef<cTSOverlay>> mOverlays;    // +0x40
     int32_t mOverlayCount = 0;  // +0x48: overlays brought up to date by the last Update
     int32_t mDecalCount = 0;    // +0x4c: of those, decals
     std::vector<cTSOverlay *> mVisible; // +0x50: the last Update's
-    uint32_t mUnused5c[4];      // +0x5c
-    std::vector<std::list<void *>> mUnused6c; // +0x6c: 0xbda150 destroys it; nothing fills it
+    // UNKNOWN: +0x5c..+0x6b; 4 dwords in cTSOverlayManager (0xbd9fd0 ctor leaves them uninitialized, 0xbda200 dtor
+    // does not touch them); no reader or writer found.
+    uint32_t mUnidentified5c[4]; // +0x5c
+    // UNKNOWN: +0x6c; 0xbd9fd0 zeroes the vector pointers and 0xbda150 destroys it; nothing fills it.
+    std::vector<std::list<void *>> mUnidentified6c; // +0x6c
 };
 static_assert(sizeof(cTSOverlayManager) == 0x78, "cTSOverlayManager layout");
 

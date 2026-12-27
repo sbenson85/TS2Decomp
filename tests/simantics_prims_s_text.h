@@ -4,6 +4,8 @@
 // at a fake whose slot 3 answers "found" or "not found" and hands out a provider object whose text comes from a
 // sequence. The loader's find/replace pass uses two static cRZString objects and thread-safe-static guards; the
 // fixture builds them so the guards read as initialised and the needle never matches.
+#include "game/vtable.h"
+#include "simantics/ActionStringInteraction.h"
 #include "simantics_prims_s.h"
 #include "rz/cRZString.h"
 
@@ -98,10 +100,10 @@ void BuildLocale(World &w, std::mt19937 &r)
     RetValue(&group18, 11, (r() % 2) ? keys[r() % 5] : static_cast<uint32_t>(r()), w);
 }
 // Points the cached globals at this world's fakes (run before each run): the string service (0x10f51a8), the cached
-// UI/cinematic service (0x10cc458 and 0x10cc2a0; null when gNullUi), the cached director (0x10f51ac) and the UI
-// manager (0x10da968; present when gManagerOn). The flags are set by the world builder, per seed.
+// UI/cinematic service (0x10cc458 and 0x10cc2a0; null when gNullUi), the cached director (0x10f51ac) and the
+// interaction whose check tree is running (0x10da968; present when gCheckRunning). The flags are set by the world builder, per seed.
 bool gNullUi = false;
-bool gManagerOn = false;
+bool gCheckRunning = false;
 
 void SetTextGlobals(World &w)
 {
@@ -109,7 +111,7 @@ void SetTextGlobals(World &w)
     *GameAddress<void *>(0x10cc458) = &w.fk[12];
     *GameAddress<void *>(0x10cc2a0) = gNullUi ? nullptr : &w.fk[12];
     *GameAddress<void *>(0x10f51ac) = &w.fk[13];
-    *GameAddress<void *>(0x10da968) = gManagerOn ? &w.fk[13] : nullptr;
+    CheckedInteraction() = gCheckRunning ? As<cITSInteraction>(&w.fk[13]) : nullptr;
     gReadPos = 0;
     gTextPos = 0;
     gCurrentText = "";

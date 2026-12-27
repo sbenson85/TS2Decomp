@@ -1,5 +1,6 @@
 #pragma once
 #include "gz/cIGZUnknown.h"
+#include "ts/cITSGlobals.h"
 #include "rz/RZFrameworkHelpers.h" // RZUnknownSlot
 #include "rz/RZSystemServiceBase.h"
 
@@ -9,73 +10,6 @@
 // cTSGlobals (RVAs 1.18.0.187; docs/startup-map.md 4.5): the application service that holds the game's global interface
 // pointers (the current neighbourhood, the managers, the catalog, the object tables...) behind getters and setters.
 // Service id 0x7a3e667d, priority 0xfff0bdc0. Lane KE took it to the standalone shape (docs/standalone-shape.md, stage A).
-
-// cITSGlobals (interface id 0x7a3e566d): the getters and setters (game vtable 0xe9944c, 59 slots; the interface's own
-// purecall vtable 0xe9935c is what the original constructor stores first). cTSGlobals is its only implementer. The
-// getters return the held pointer (folded `mov eax, [ecx + N]; ret` bodies), the setters assign it with RZUnknownSlot's
-// Assign (0x142080: AddRef of the new one, Release of the old one) and return the field's address (`add ecx, N; jmp
-// 0x142080`, ret 4). Names come from db/methods facts where the object is known; the others name the field.
-class cITSGlobals : public cIGZUnknown {
-public:
-    static constexpr uint32_t kIid = 0x7a3e566d;
-
-    virtual void *GetField20() = 0;              // slot 3
-    virtual void *GetWantFearService() = 0;      // slot 4 (+0x24, cTSWantSimulator; tentative)
-    virtual void *GetField28() = 0;              // slot 5
-    virtual void *GetNeighborhood() = 0;         // slot 6 (+0x30)
-    virtual void *GetField34() = 0;              // slot 7
-    virtual void *GetNeighborhoodManager() = 0;  // slot 8 (+0x38; tentative)
-    virtual void *GetFamilyManager() = 0;        // slot 9 (+0x60)
-    virtual void *GetNeighborManager() = 0;      // slot 10 (+0x64)
-    virtual void *GetNeighborhoodTerrain() = 0;  // slot 11 (+0x68)
-    virtual void *GetField6C() = 0;              // slot 12
-    virtual void *GetField2C() = 0;              // slot 13
-    virtual void *GetField3C() = 0;              // slot 14
-    virtual void *GetField44() = 0;              // slot 15
-    virtual void *GetCatalog() = 0;              // slot 16 (+0x40)
-    virtual void *GetGlobalInventory() = 0;      // slot 17 (+0x8c)
-    virtual void *GetField48() = 0;              // slot 18
-    virtual void *GetField4C() = 0;              // slot 19
-    virtual void *GetField50() = 0;              // slot 20
-    virtual void *GetField54() = 0;              // slot 21
-    virtual void *GetField58() = 0;              // slot 22
-    virtual void *GetGameStateController() = 0;  // slot 23 (+0x5c)
-    virtual void *GetObjectDefTable() = 0;       // slot 24 (+0x70)
-    virtual void *GetField74() = 0;              // slot 25
-    virtual void *GetObjectTable() = 0;          // slot 26 (+0x78)
-    virtual void *GetField7C() = 0;              // slot 27
-    virtual void *GetField80() = 0;              // slot 28
-    virtual void *GetField84() = 0;              // slot 29
-    virtual void *GetField88() = 0;              // slot 30
-    virtual bool TestingCheatsEnabled() = 0;     // slot 31 (0xc2cba3)
-    virtual bool GetFlag90() = 0;                // slot 32 (the byte at +0x90, raw)
-    virtual void *GetField94() = 0;              // slot 33
-    virtual void *SetField20(void *object) = 0;             // slot 34
-    virtual void *SetWantFearService(void *object) = 0;     // slot 35
-    virtual void *SetField28(void *object) = 0;             // slot 36
-    virtual void *SetNeighborhood(void *object) = 0;        // slot 37
-    virtual void *SetField34(void *object) = 0;             // slot 38
-    virtual void *SetNeighborhoodManager(void *object) = 0; // slot 39
-    virtual void *SetNeighborhoodTerrain(void *object) = 0; // slot 40
-    virtual void *SetField6C(void *object) = 0;             // slot 41
-    virtual void *SetFamilyManager(void *object) = 0;       // slot 42
-    virtual void *SetNeighborManager(void *object) = 0;     // slot 43
-    virtual void *SetField3C(void *object) = 0;             // slot 44
-    virtual void *SetField2C(void *object) = 0;             // slot 45
-    virtual void *SetGlobalInventory(void *object) = 0;     // slot 46
-    virtual void *SetField48(void *object) = 0;             // slot 47
-    virtual void *SetField4C(void *object) = 0;             // slot 48
-    virtual void *SetField50(void *object) = 0;             // slot 49
-    virtual void *SetObjectDefTable(void *object) = 0;      // slot 50
-    virtual void *SetField74(void *object) = 0;             // slot 51
-    virtual void *SetObjectTable(void *object) = 0;         // slot 52
-    virtual void *SetField80(void *object) = 0;             // slot 53
-    virtual void *SetField84(void *object) = 0;             // slot 54
-    virtual void *SetField88(void *object) = 0;             // slot 55
-    virtual void SetTestingCheatsEnabled(uint32_t value) = 0; // slot 56 (0xc2c9f6, the low byte is the flag)
-    virtual void SetFlag90(bool value) = 0;                 // slot 57 (stores the byte as given)
-    virtual void *SetField94(void *object) = 0;             // slot 58
-};
 
 // A held interface pointer: null when built, assigned through RZUnknownSlot::Assign, Released (slot 2) when destroyed if
 // set (the original's destructor releases the fields from the last one down without clearing them).
@@ -127,103 +61,105 @@ public:
     bool Shutdown() override;
 
     // cITSGlobals: the getters (folded bodies, ours through our vtable)
-    void *GetField20() override { return mField20.mObject; }
-    void *GetWantFearService() override { return mWantFearService.mObject; }
-    void *GetField28() override { return mField28.mObject; }
-    void *GetNeighborhood() override { return mNeighborhood.mObject; }
-    void *GetField34() override { return mField34.mObject; }
-    void *GetNeighborhoodManager() override { return mNeighborhoodManager.mObject; }
-    void *GetFamilyManager() override { return mFamilyManager.mObject; }
-    void *GetNeighborManager() override { return mNeighborManager.mObject; }
-    void *GetNeighborhoodTerrain() override { return mNeighborhoodTerrain.mObject; }
-    void *GetField6C() override { return mField6C.mObject; }
-    void *GetField2C() override { return mField2C.mObject; }
-    void *GetField3C() override { return mField3C.mObject; }
-    void *GetField44() override { return mField44.mObject; }
-    void *GetCatalog() override { return mCatalog.mObject; }
-    void *GetGlobalInventory() override { return mGlobalInventory.mObject; }
-    void *GetField48() override { return mField48.mObject; }
-    void *GetField4C() override { return mField4C.mObject; }
-    void *GetField50() override { return mField50.mObject; }
-    void *GetField54() override { return mField54.mObject; }
-    void *GetField58() override { return mField58.mObject; }
-    void *GetGameStateController() override { return mGameStateController.mObject; }
-    void *GetObjectDefTable() override { return mObjectDefTable.mObject; }
-    void *GetField74() override { return mField74.mObject; }
-    void *GetObjectTable() override { return mObjectTable.mObject; }
-    void *GetField7C() override { return mField7C.mObject; }
-    void *GetField80() override { return mField80.mObject; }
-    void *GetField84() override { return mField84.mObject; }
-    void *GetField88() override { return mField88.mObject; }
+    void *GetSimulator() override { return mSimulator.mObject; }
+    cITSWantSimulator *GetWantFearService() override { return static_cast<cITSWantSimulator *>(mWantFearService.mObject); }
+    void *GetMemorySimulator() override { return mMemorySimulator.mObject; }
+    cITSNeighborhood *GetNeighborhood() override { return static_cast<cITSNeighborhood *>(mNeighborhood.mObject); }
+    void *GetUnidentified34() override { return mNeighborhoodGroupData.mObject; }
+    ifaces::cITSNeighborhoodManager *GetNeighborhoodManager() override { return static_cast<ifaces::cITSNeighborhoodManager *>(mNeighborhoodManager.mObject); }
+    ifaces::cITSFamilyManager *GetFamilyManager() override { return static_cast<ifaces::cITSFamilyManager *>(mFamilyManager.mObject); }
+    ifaces::cITSNeighborManager *GetNeighborManager() override { return static_cast<ifaces::cITSNeighborManager *>(mNeighborManager.mObject); }
+    cITSNHoodTerrain *GetNeighborhoodTerrain() override { return static_cast<cITSNHoodTerrain *>(mNeighborhoodTerrain.mObject); }
+    void *GetOccupantManager() override { return mUnidentified6C.mObject; }
+    void *GetLot() override { return mLot.mObject; }
+    void *GetLotCatalog() override { return mLotCatalog.mObject; }
+    void *GetUIBridge() override { return mUIBridge.mObject; }
+    cITSCatalog *GetCatalog() override { return static_cast<cITSCatalog *>(mCatalog.mObject); }
+    ifaces::cITSInventory *GetGlobalInventory() override { return static_cast<ifaces::cITSInventory *>(mGlobalInventory.mObject); }
+    void *GetRouteManager() override { return mRouteManager.mObject; }
+    void *GetAttractionManager() override { return mAttractionManager.mObject; }
+    void *GetEnvironmentScoreManager() override { return mEnvironmentScoreManager.mObject; }
+    void *GetConfigurationManager() override { return mConfigurationManager.mObject; }
+    void *GetConfigurationChangeManager() override { return mConfigurationChangeManager.mObject; }
+    ifaces::cITSGameStateController *GetGameStateController() override { return static_cast<ifaces::cITSGameStateController *>(mGameStateController.mObject); }
+    ifaces::GscObjectDefTable *GetObjectDefTable() override { return static_cast<ifaces::GscObjectDefTable *>(mObjectDefTable.mObject); }
+    cITSObjectTypeAttributeManager *GetObjectTypeAttributes() override { return static_cast<cITSObjectTypeAttributeManager *>(mObjectTypeAttributes.mObject); }
+    ifaces::GscObjectTable *GetObjectTable() override { return static_cast<ifaces::GscObjectTable *>(mObjectTable.mObject); }
+    void *GetGeneticsManager() override { return mGeneticsManager.mObject; }
+    void *GetNeighborGeneticDataTable() override { return mNeighborGeneticDataTable.mObject; }
+    void *GetUnidentified84() override { return mFamilyRelationships.mObject; }
+    void *GetCameraEffectsSupport() override { return mCameraEffectsSupport.mObject; }
     bool TestingCheatsEnabled() override; // forwards to as2::TestingCheatsEnabled (0xc2cba3, group AppServices2)
-    bool GetFlag90() override { return mFlag90; }
-    void *GetField94() override { return mField94.mObject; }
+    bool TextDebuggingEnabled() override { return mTextDebugging; }
+    void *GetWeatherInfo() override { return mWeatherInfo.mObject; }
 
     // cITSGlobals: the setters (0xc2c9ee and the other cTSGlobals::vfNN bodies, plus the folded ones)
-    void *SetField20(void *object) override { return mField20.Assign(object); }
+    void *SetSimulator(void *object) override { return mSimulator.Assign(object); }
     void *SetWantFearService(void *object) override { return mWantFearService.Assign(object); }
-    void *SetField28(void *object) override { return mField28.Assign(object); }
+    void *SetMemorySimulator(void *object) override { return mMemorySimulator.Assign(object); }
     void *SetNeighborhood(void *object) override { return mNeighborhood.Assign(object); }
-    void *SetField34(void *object) override { return mField34.Assign(object); }
+    void *SetUnidentified34(void *object) override { return mNeighborhoodGroupData.Assign(object); }
     void *SetNeighborhoodManager(void *object) override { return mNeighborhoodManager.Assign(object); }
     void *SetNeighborhoodTerrain(void *object) override { return mNeighborhoodTerrain.Assign(object); }
-    void *SetField6C(void *object) override { return mField6C.Assign(object); }
+    void *SetUnidentified6C(void *object) override { return mUnidentified6C.Assign(object); }
     void *SetFamilyManager(void *object) override { return mFamilyManager.Assign(object); }
     void *SetNeighborManager(void *object) override { return mNeighborManager.Assign(object); }
-    void *SetField3C(void *object) override { return mField3C.Assign(object); }
-    void *SetField2C(void *object) override { return mField2C.Assign(object); }
+    void *SetLotCatalog(void *object) override { return mLotCatalog.Assign(object); }
+    void *SetLot(void *object) override { return mLot.Assign(object); }
     void *SetGlobalInventory(void *object) override { return mGlobalInventory.Assign(object); }
-    void *SetField48(void *object) override { return mField48.Assign(object); }
-    void *SetField4C(void *object) override { return mField4C.Assign(object); }
-    void *SetField50(void *object) override { return mField50.Assign(object); }
+    void *SetRouteManager(void *object) override { return mRouteManager.Assign(object); }
+    void *SetAttractionManager(void *object) override { return mAttractionManager.Assign(object); }
+    void *SetEnvironmentScoreManager(void *object) override { return mEnvironmentScoreManager.Assign(object); }
     void *SetObjectDefTable(void *object) override { return mObjectDefTable.Assign(object); }
-    void *SetField74(void *object) override { return mField74.Assign(object); }
+    void *SetObjectTypeAttributes(void *object) override { return mObjectTypeAttributes.Assign(object); }
     void *SetObjectTable(void *object) override { return mObjectTable.Assign(object); }
-    void *SetField80(void *object) override { return mField80.Assign(object); }
-    void *SetField84(void *object) override { return mField84.Assign(object); }
-    void *SetField88(void *object) override { return mField88.Assign(object); }
+    void *SetNeighborGeneticDataTable(void *object) override { return mNeighborGeneticDataTable.Assign(object); }
+    void *SetUnidentified84(void *object) override { return mFamilyRelationships.Assign(object); }
+    void *SetCameraEffectsSupport(void *object) override { return mCameraEffectsSupport.Assign(object); }
     void SetTestingCheatsEnabled(uint32_t value) override; // forwards to as2::SetTestingCheatsEnabled (0xc2c9f6)
-    void SetFlag90(bool value) override { mFlag90 = value; }
-    void *SetField94(void *object) override { return mField94.Assign(object); }
+    void SetTextDebuggingEnabled(bool value) override { mTextDebugging = value; }
+    void *SetWeatherInfo(void *object) override { return mWeatherInfo.Assign(object); }
 
-    cTSGlobalsRef mField20;              // +0x20
+    cTSGlobalsRef mSimulator;            // +0x20 (cTSSimulator: the game's teardown 0xc3a866 calls its slot 7 first)
     cTSGlobalsRef mWantFearService;      // +0x24
-    cTSGlobalsRef mField28;              // +0x28
-    cTSGlobalsRef mField2C;              // +0x2c
+    cTSGlobalsRef mMemorySimulator;      // +0x28 (cTSMemorySimulator, by the teardown's slot 4 call)
+    cTSGlobalsRef mLot;                  // +0x2c (cTSLot, by the teardown's slot 7 call)
     cTSGlobalsRef mNeighborhood;         // +0x30
-    cTSGlobalsRef mField34;              // +0x34
+    cTSGlobalsRef mNeighborhoodGroupData; // +0x34 cITSNeighborhoodGroupData: the lots of every neighbourhood by number (its slot 18 as
+                                         // used by BusinessLotQueries.cpp and cTSArchiver.cpp)
     cTSGlobalsRef mNeighborhoodManager;  // +0x38
-    cTSGlobalsRef mField3C;              // +0x3c
+    cTSGlobalsRef mLotCatalog;           // +0x3c (cTSLotCatalog, by the teardown's slot 4 call)
     cTSGlobalsRef mCatalog;              // +0x40 (Init: ids 0xaa565060, 0xdadba5f9)
-    cTSGlobalsRef mField44;              // +0x44 (Init: ids 0x1ab66100, 0x1ab66099)
-    cTSGlobalsRef mField48;              // +0x48
-    cTSGlobalsRef mField4C;              // +0x4c
-    cTSGlobalsRef mField50;              // +0x50
-    cTSGlobalsRef mField54;              // +0x54 (Init: slot 17 of +0x58's object)
-    cTSGlobalsRef mField58;              // +0x58 (Init: ids 0x2d1a2550, 0xed1a2513)
+    cTSGlobalsRef mUIBridge;             // +0x44 (Init: ids 0x1ab66100, 0x1ab66099; the class factory 0x61757c builds a cTSUIBridge)
+    cTSGlobalsRef mRouteManager;         // +0x48 (cTSRouteManager, by the teardown's slot 4 call)
+    cTSGlobalsRef mAttractionManager;    // +0x4c (cTSAttractionManager, by the teardown's slot 4 call)
+    cTSGlobalsRef mEnvironmentScoreManager; // +0x50 (cTSEnvironmentScoreManager, by the teardown's slot 5 call)
+    cTSGlobalsRef mConfigurationManager; // +0x54 (Init: slot 17 of +0x58's object; callers reach cTSConfigurationManager)
+    cTSGlobalsRef mConfigurationChangeManager; // +0x58 (Init: ids 0x2d1a2550, 0xed1a2513: cITSConfigurationChangeManager)
     cTSGlobalsRef mGameStateController;  // +0x5c (Init: ids 0x0bea1c24, 0xabea1c19)
     cTSGlobalsRef mFamilyManager;        // +0x60
     cTSGlobalsRef mNeighborManager;      // +0x64
     cTSGlobalsRef mNeighborhoodTerrain;  // +0x68
-    cTSGlobalsRef mField6C;              // +0x6c
+    cTSGlobalsRef mUnidentified6C;       // +0x6c cITSNHoodOccupantManager (its slot 12 is GetOccupantManager)
     cTSGlobalsRef mObjectDefTable;       // +0x70
-    cTSGlobalsRef mField74;              // +0x74
+    cTSGlobalsRef mObjectTypeAttributes;  // +0x74
     cTSGlobalsRef mObjectTable;          // +0x78
-    cTSGlobalsRef mField7C;              // +0x7c (Init: ids 0xac4761c4, 0xac4761be)
-    cTSGlobalsRef mField80;              // +0x80
-    cTSGlobalsRef mField84;              // +0x84
-    cTSGlobalsRef mField88;              // +0x88
+    cTSGlobalsRef mGeneticsManager;      // +0x7c (Init: ids 0xac4761c4, 0xac4761be: nTSGenetics::cITSGeneticsManager)
+    cTSGlobalsRef mNeighborGeneticDataTable; // +0x80 (cTSGeneticsManager calls its CreateData 0x4f0ea0 and Remove 0x4f16c0)
+    cTSGlobalsRef mFamilyRelationships;  // +0x84 cITSFamilyRelationshipArray: cTSNeighborManager and cTSCASSystem tell its
+                                         // slot 4 (RemoveRelationship) a removed neighbour's id
+    cTSGlobalsRef mCameraEffectsSupport; // +0x88 (nTSSG::cCameraEffectsSupport, by the teardown's slot 16 Shutdown call)
     cTSGlobalsRef mGlobalInventory;      // +0x8c
-    bool mFlag90;                        // +0x90 (a byte handed out raw by slot 32)
-    cTSGlobalsRef mField94;              // +0x94
+    bool mTextDebugging;                 // +0x90 (set by cTextDebuggingCheat 0x771865 from its argument; read back raw by slot 32)
+    cTSGlobalsRef mWeatherInfo;          // +0x94 (cITSWeatherInfo, by its callers' slots)
 };
 static_assert(sizeof(cTSGlobals) == cTSGlobals::kSize, "cTSGlobals size");
 static_assert(offsetof(cTSGlobals, mServiceId) == 0x10, "cTSGlobals layout: the service part at +4");
-static_assert(offsetof(cTSGlobals, mField20) == 0x20, "cTSGlobals layout");
+static_assert(offsetof(cTSGlobals, mSimulator) == 0x20, "cTSGlobals layout");
 static_assert(offsetof(cTSGlobals, mGameStateController) == 0x5c, "cTSGlobals layout");
 static_assert(offsetof(cTSGlobals, mGlobalInventory) == 0x8c, "cTSGlobals layout");
-static_assert(offsetof(cTSGlobals, mFlag90) == 0x90, "cTSGlobals layout");
-static_assert(offsetof(cTSGlobals, mField94) == 0x94, "cTSGlobals layout");
+static_assert(offsetof(cTSGlobals, mTextDebugging) == 0x90, "cTSGlobals layout");
+static_assert(offsetof(cTSGlobals, mWeatherInfo) == 0x94, "cTSGlobals layout");
 
 // The hooks' entry points (docs/standalone-shape.md, step 6). The other slots, destructors and thunks have no adapter: only
 // the game's vtables reach their RVAs (in effect through callers).

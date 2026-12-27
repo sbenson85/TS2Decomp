@@ -1,0 +1,31 @@
+# Load times by game state (docs/coverage.md "Where the time goes"): the profile-load flow, but each phase ends when the
+# game says it is ready ("whenstate", host/shared/loadstate.h) instead of at a frame count, and each click is issued
+# when its state is reached, after a wall-clock pause (aftertime: the same with fast present) (the neighbourhood's notices are clicked away on `hoodview`: the puck `hood` waits for is
+# hidden while they are up). Marks: menu-ready, hood-view, hood-ready, lot-ready (the "control: mark" lines carry the frame; the
+# log's timestamps give the seconds). Run with -ResetUserData; TS2HOST_PROFILE=1 for a profile of the phases.
+# The fast-present option: -FastPresent 10 (scenario.ps1/game.ps1) or the commented line below (from the first command
+# on, instead of from the device's creation).
+start; wait:5
+#ctl:presentevery 10
+ctl:whenstate menu mark menu-ready
+ctl:whenstate menu frameshot menu-ready
+ctl:whenstate menu aftertime 2000 click 1004 660     # Belladonna Cove thumbnail
+ctl:whenstate menu aftertime 8000 mark hood-load
+ctl:whenstate menu aftertime 8000 click 1216 1022   # Play
+ctl:whenstate menu aftertime 8000 whenstate hoodview mark hood-view
+ctl:whenstate menu aftertime 8000 whenstate hoodview frameshot hood-view
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 2000 click 1272 858    # OK on the "expansion packs have no neighbourhood" notice
+ctl:whenstate menu aftertime 8000 whenstate hoodview aftertime 10000 click 1280 962   # close the welcome album
+ctl:whenstate menu aftertime 8000 whenstate hood mark hood-ready
+ctl:whenstate menu aftertime 8000 whenstate hood frameshot hood-ready
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 mark lot-load
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 loadlot 6
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot mark lot-ready
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot frameshot lot-ready
+ctl:whenstate menu aftertime 8000 whenstate hood aftertime 4000 whenstate lot aftersimframes 300 mark lot-running
+until:control: mark menu-ready,300
+until:control: mark hood-ready,420
+until:control: mark lot-ready,420
+until:control: mark lot-running,300
+wait:12                            # one more 10 s write of the profile after the last mark
+stop

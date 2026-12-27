@@ -1,35 +1,35 @@
 #include "ts/cPreloadedRecord.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cGZPersistResourceManager.h"
 #include "rz/RZMemory.h"
 
 #include <cstring>
 #include <new>
 
+#pragma comment(linker, "/alternatename:_ts2_cPreloadedRecord_vftable=??_7cPreloadedRecord@@6BcIGZPersistDBSerialRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cPreloadedRecord_record_vftable=??_7cPreloadedRecord@@6BcGZPersistDBRecord@@@")
+#pragma comment(linker, "/alternatename:_ts2_cPreloadedRecord_ostream_vftable=??_7cPreloadedRecord@@6BcRZOStream@@@")
+#pragma comment(linker, "/alternatename:_ts2_cPreloadedRecord_istream_vftable=??_7cPreloadedRecord@@6BcRZIStream@@@")
+
 // The speculative loader's record (see the header). The original's translation unit has C++ EH; nothing here can throw.
 
-// Not a function in the original (inlined in Process and Update).
-void cPreloadedRecord::Construct(const cGZPersistResourceKey &key)
+cPreloadedRecord::cPreloadedRecord(const cGZPersistResourceKey &key)
+    : cGZPersistDBSerialRecord(&key, nullptr, 1), mPosition(0), mData(nullptr), mSize(0), mError(0), mCompressed(0)
 {
-    cGZPersistDBSerialRecord::Construct(&key, nullptr, 1);
-    mVTable = GameAddress(kVTable);
-    mRecordVTable = GameAddress(kRecordVTable);
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x20) = GameAddress(kOStreamVTable);
-    *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(this) + 0x30) = GameAddress(kIStreamVTable);
-    mPosition = 0;
-    mData = nullptr;
-    mSize = 0;
-    mError = 0;
-    mCompressed = 0;
+}
+
+// The destructor body: the data block; the base class's destructor runs after it, and as the unwind action (the
+// original's one-state EH frame) if the body throws.
+cPreloadedRecord::~cPreloadedRecord() noexcept(false)
+{
+    if (mData) RZMemory::Free(mData);
 }
 
 // Slot 0, 0x1f82b0.
 bool cPreloadedRecord::QueryInterface(uint32_t riid, void **out)
 {
     if (riid == kInterfaceId) {
-        VirtualCall<uint32_t(__thiscall *)(void *), 1>(this); // AddRef first
+        AddRef(); // AddRef first
         *out = this;
         return true;
     }
@@ -47,6 +47,22 @@ bool cPreloadedRecord::GetFieldVoid(void *dst, uint32_t n)
     mPosition += n;
     return true;
 }
+
+bool cPreloadedRecord::SetFieldVoid(const void *, uint32_t)
+{
+    mError = 1;
+    return false;
+}
+
+uint32_t cPreloadedRecord::GetSize() { return mSize; }
+
+bool cPreloadedRecord::SetSize(uint32_t)
+{
+    mError = 1;
+    return false;
+}
+
+uint32_t cPreloadedRecord::GetPosition() { return mPosition; }
 
 // Slot 55, 0x1f8c00.
 bool cPreloadedRecord::SeekAbsolute(uint32_t pos)
@@ -72,22 +88,49 @@ bool cPreloadedRecord::SeekRelative(int32_t delta)
     return true;
 }
 
-// 0x1f74b0 (+4 slot 19 reaches it through a thunk).
-// The destructor body; the base class's destructor (cGZPersistDBSerialRecord::DestructMembers) runs after it, and as the
-// unwind action (the original's one-state EH frame) if the body throws.
-cPreloadedRecord::~cPreloadedRecord()
+uint32_t cPreloadedRecord::GetError() { return mError; }
+
+bool cPreloadedRecord::Close()
 {
-    uint8_t *self = reinterpret_cast<uint8_t *>(this);
-    mVTable = GameAddress(kVTable);
-    mRecordVTable = GameAddress(kRecordVTable);
-    *reinterpret_cast<const void **>(self + 0x20) = GameAddress(kOStreamVTable);
-    *reinterpret_cast<const void **>(self + 0x30) = GameAddress(kIStreamVTable);
-    if (mData) RZMemory::Free(mData);
+    SetChild(nullptr);
+    return cGZPersistDBRecord::Close();
 }
 
-cPreloadedRecord *cPreloadedRecord::DeletingDestructor(uint32_t flags)
+bool cPreloadedRecord::Abort()
 {
-    this->~cPreloadedRecord();
-    if (flags & 1) ::operator delete(this, kSize);
-    return this;
+    SetChild(nullptr);
+    return cGZPersistDBRecord::Abort();
+}
+
+// ---- Hook-row adapters ----------------------------------------------------------------------------------------------------
+
+using A = cPreloadedRecordAdapters;
+using P = cPreloadedRecord;
+
+// 0x1f74b0: the sized operator delete when bit 0 of the flags is set.
+P *__fastcall A::DeletingDestructor(P *self, void *, uint32_t flags)
+{
+    self->P::~P();
+    if (flags & 1) ::operator delete(self, sizeof(P));
+    return self;
+}
+
+bool __fastcall A::QueryInterface(P *self, void *, uint32_t riid, void **out)
+{
+    [[msvc::forceinline_calls]] return self->P::QueryInterface(riid, out);
+}
+
+bool __fastcall A::GetFieldVoid(P *self, void *, void *dst, uint32_t n)
+{
+    [[msvc::forceinline_calls]] return self->P::GetFieldVoid(dst, n);
+}
+
+bool __fastcall A::SeekAbsolute(P *self, void *, uint32_t pos)
+{
+    [[msvc::forceinline_calls]] return self->P::SeekAbsolute(pos);
+}
+
+bool __fastcall A::SeekRelative(P *self, void *, int32_t delta)
+{
+    [[msvc::forceinline_calls]] return self->P::SeekRelative(delta);
 }

@@ -18,6 +18,7 @@
 // StaticInitHF_OnImageTable: the runner over a copy of the XC table with only these slots: counts, registrations, and
 // after each side's exit list run LIFO the same frees and the same values.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "app/StaticInit.h"
 #include "app/StaticInitContainers.h"
@@ -109,10 +110,14 @@ const HFStatic *Entries(size_t *n) { return staticinit::HFStatics(n); }
 
 size_t WindowSize(const HFStatic &e) { return staticinit::HFObjectSize(e) + 2 * kMargin; }
 
+// The window's bytes, a vtable pair's table of ours as the game's it stands for (tests/vt_pairs.h; a saved window put
+// back then holds the game's table, which runs the same members).
 std::vector<uint8_t> Window(const difftest::Context &ctx, const HFStatic &e)
 {
     const uint8_t *p = ctx.image.At<uint8_t>(e.storage - kMargin);
-    return std::vector<uint8_t>(p, p + WindowSize(e));
+    std::vector<uint8_t> w(p, p + WindowSize(e));
+    vtpair::ToGameWords(w.data(), w.size());
+    return w;
 }
 
 void Put(const difftest::Context &ctx, const HFStatic &e, const std::vector<uint8_t> &w)

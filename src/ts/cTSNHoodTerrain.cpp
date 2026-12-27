@@ -2,8 +2,6 @@
 #include "rz/RZMessageServer.h"
 #include "ts/cTSNHoodTerrain.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
@@ -13,7 +11,6 @@
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZPersistDBSegment.h"
 #include "ifaces/cIGZPersistResource.h"
-#include "ifaces/cIGZSerializable.h"
 #include "ifaces/cITSGlobals.h"
 #include "ifaces/cITSNHoodTerrain.h"
 #include "ifaces/cITSNeighborhood.h"
@@ -26,21 +23,20 @@
 #include "rz/Singleton_20ddfb.h"
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
+#include "gz/cArguments.h"
+#include "ts/cITSCheatSystem.h"
 
 #include <algorithm>
 #include <cstring>
 #include <new>
 
 namespace {
-constexpr uint32_t kTypesLoadedFlag = 0x10daad4;      // byte: LoadTerrainTypes has run
-constexpr uint32_t kMaxTypeIdByte = 0x10daad5;
-constexpr uint32_t kTypeListHead = 0x10dab04;         // the sentinel node of the type list
-constexpr uint32_t kDefaultTypeName = 0x1013234;      // a std::string global: what Read starts the type name from
-constexpr uint32_t kDefaultNormal = 0x10131e0;        // three floats: what GetVertexNormal answers outside the grid
+uint8_t &TypesLoaded() { return ts2_rva_10daad4; }
+uint8_t &MaxTypeId() { return ts2_rva_10daad5; }
+cRZString &DefaultTypeName() { return ts2_rva_1013230; }
+cTSNHoodTerrainVec3 &DefaultNormal() { return ts2_rva_10131e0; }
+
 constexpr uint32_t kSegmentIid = 0x656b8f0c;
-constexpr uint32_t kCheatQueryA = 0x2a4915ea;         // the cheat service, asked of the service object (slot 5)
-constexpr uint32_t kCheatQueryB = 0x4a490e00;
-constexpr uint32_t kCheatVTable = 0xdcc280;           // cTerrainTypeChangeCheat
 constexpr uint32_t kMessageHeightChanged = 0x6c09445c;
 constexpr float kDefaultHeight = 45.0f;
 constexpr uint32_t kOldestVersionWithCellSize = 1;
@@ -48,7 +44,6 @@ constexpr uint32_t kOldestVersionWithTypeName = 2;
 constexpr uint32_t kOldestVersionWithHeights = 3;
 constexpr uint32_t kDefaultCells = 0x80;
 
-using TerrainTypeLoader = void(__cdecl *)();
 using MessageServerGetter = void *(__cdecl *)();
 
 // An object held by a local of the original: released when the scope ends, also when a call throws.
@@ -63,32 +58,13 @@ struct Held {
     }
 };
 
-// The type name of Read: a local cRZString built from the default-name global.
-struct LocalName {
-    cRZString mString;
-    LocalName()
-    {
-        mString.mVTable = GameAddress<void>(cRZString::kVTable);
-        new (&mString.mString) std::string(*GameAddress<std::string>(kDefaultTypeName));
-        mString.mRefCount = 0;
-    }
-    ~LocalName() { mString.Destruct(); }
-};
-
-// A message made the way the game does (0x1c03b7 allocates 0x2c bytes, 0x1c033d builds a cRZMessage2Standard) and counted once.
+// A new cRZMessage2Standard (RZMemory), counted once.
 // When the allocation fails the pointer stays null and the caller's first virtual call dereferences it, as in the original.
 struct Message {
     void *object = nullptr;
     Message()
     {
-        auto *raw = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-        if (raw) {
-            *reinterpret_cast<const void **>(raw) = GameAddress<void>(cRZMessage2Standard::kVTable);
-            *reinterpret_cast<uint32_t *>(raw + 4) = 0;
-            raw[8] = 0;
-            for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(raw + offset) = 0;
-        }
-        object = raw;
+        object = new cRZMessage2Standard; // null when the allocation failed
         if (object) As<ifaces::cIGZMessage2Standard>(object)->AddRef();
     }
     Message(const Message &) = delete;
@@ -114,7 +90,7 @@ ifaces::cIGZMessageServer *MessageServer()
 
 ifaces::cITSNeighborhood *Neighborhood()
 {
-    return As<ifaces::cITSNeighborhood>(As<ifaces::cITSGlobals>(GetCachedSingleton())->GetNeighborhood());
+    return As<ifaces::cITSNeighborhood>(TSGlobals()->GetNeighborhood());
 }
 
 // Both the cell size and its inverse come from the neighbourhood (slot 50); read as 1.0 / size.
@@ -127,7 +103,7 @@ void TakeCellSize(cTSNHoodTerrain *terrain)
 
 ifaces::cITSPersistSystem *PersistSystem()
 {
-    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
 } // namespace
 
@@ -152,9 +128,9 @@ cITSNHoodTerrain *__cdecl cTSNHoodTerrain::Create()
 // the vectors give their blocks back and are left empty (as 0x29b310 / 0x4ad070 do), and cRZUnknown's destructor.
 cTSNHoodTerrain::~cTSNHoodTerrain()
 {
-    mMessageIds.~set();
-    if (mVertexFlags) As<cIGZUnknown>(mVertexFlags)->Release();
-    if (mHeights) As<cIGZUnknown>(mHeights)->Release();
+    mMessageIds.~MessageIdSet();
+    if (mVertexFlags) mVertexFlags->Release();
+    if (mHeights) mHeights->Release();
 }
 
 // 0x4b05b0 (primary slot 0). The persist-resource id answers the +0xc face, the terrain and serializable ids the +8 face;
@@ -167,7 +143,7 @@ bool cTSNHoodTerrain::QueryInterface(uint32_t riid, void **out)
         AddRef();
         return true;
     }
-    if (riid == kTerrainIid || riid == 0xe4fda3d4) {
+    if (riid == kTerrainIid || riid == kSerializableIid) {
         *out = static_cast<cITSNHoodTerrain *>(this);
         AddRef();
         return true;
@@ -212,8 +188,9 @@ bool cTSNHoodTerrain::SetType(uint32_t type)
 // ---- helpers shared by Read and Initialize ----
 
 // 0x4b2200 (ret 8): sizes everything that follows the grid. The grid is cells + 1 vertices each way; the world size is the
-// cell count times the cell size. Row buffers, paint and normals restart zeroed; every terrain type's weight map is resized
-// to the vertex grid and cleared.
+// cell count times the cell size. The normals and paint (one per vertex), the two face rows (two per cell across) and the
+// shore and lot rows (one row per vertex row, one entry per vertex) restart cleared and resized; every terrain type's weight
+// map is resized to the vertex grid and zeroed.
 void cTSNHoodTerrain::SetSize(uint32_t width, uint32_t height)
 {
     mWidth = width;
@@ -240,10 +217,10 @@ void cTSNHoodTerrain::SetSize(uint32_t width, uint32_t height)
     mLotRows.clear();
     mLotRows.resize(mVertsY);
     for (uint32_t row = 0; row < mVertsY; ++row) mLotRows[row].resize(mVertsX);
-    cTSNHoodTerrainTypeNode *head = *GameAddress<cTSNHoodTerrainTypeNode *>(kTypeListHead);
-    for (cTSNHoodTerrainTypeNode *node = head->mNext; node != head; node = node->mNext) {
-        node->mWeightMap.Resize(mVertsX, mVertsY);
-        std::fill(node->mWeightMap.mData.begin(), node->mWeightMap.mData.end(), uint8_t(0));
+    for (auto &[id, info] : NHoodPaintInfos()) {
+        (void)id;
+        info.mWeightMap.Resize(mVertsX, mVertsY);
+        std::fill(info.mWeightMap.mData.begin(), info.mWeightMap.mData.end(), uint8_t(0));
     }
 }
 
@@ -251,18 +228,8 @@ void cTSNHoodTerrain::SetSize(uint32_t width, uint32_t height)
 void cTSNHoodTerrain::ResetHeights()
 {
     if (!mHeights) {
-        auto *heights = static_cast<nTSWorld::c2DArray<float> *>(::operator new(sizeof(nTSWorld::c2DArray<float>)));
-        heights->mVTable = GameAddress<void>(nTSWorld::c2DArray<float>::kVTable);
-        heights->mRefCount = 0;
-        heights->mWidth = 0;
-        heights->mHeight = 0;
-        new (&heights->mData) std::vector<float>();
-        nTSWorld::c2DArray<float> *old = mHeights;
-        if (heights != old) {
-            if (heights) As<cIGZUnknown>(heights)->AddRef();
-            mHeights = heights;
-            if (old) As<cIGZUnknown>(old)->Release();
-        }
+        mHeights = new nTSWorld::c2DArray<float>;
+        mHeights->AddRef();
     }
     mHeights->Resize(mVertsX, mVertsY);
     std::fill(mHeights->mData.begin(), mHeights->mData.end(), kDefaultHeight);
@@ -272,38 +239,22 @@ void cTSNHoodTerrain::ResetHeights()
 void cTSNHoodTerrain::ResetVertexFlags()
 {
     if (!mVertexFlags) {
-        auto *flags = static_cast<nTSWorld::c2DArray<uint8_t> *>(::operator new(sizeof(nTSWorld::c2DArray<uint8_t>)));
-        flags->mVTable = GameAddress<void>(nTSWorld::c2DArray<uint8_t>::kVTable);
-        flags->mRefCount = 0;
-        flags->mWidth = 0;
-        flags->mHeight = 0;
-        new (&flags->mData) std::vector<uint8_t>();
-        nTSWorld::c2DArray<uint8_t> *old = mVertexFlags;
-        if (flags != old) {
-            if (flags) As<cIGZUnknown>(flags)->AddRef();
-            mVertexFlags = flags;
-            if (old) As<cIGZUnknown>(old)->Release();
-        }
+        mVertexFlags = new nTSWorld::c2DArray<uint8_t>;
+        mVertexFlags->AddRef();
     }
     mVertexFlags->Resize(mVertsX, mVertsY);
     std::fill(mVertexFlags->mData.begin(), mVertexFlags->mData.end(), uint8_t(0));
 }
 
-// 0x4afcd0: a new terrain-type-change cheat goes to the cheat service (not freed here when there is none), and the
-// terrain asks for its two messages.
+// 0x4afcd0: a new terrain-type-change cheat goes to the cheat service, and the terrain asks for its two messages.
 void cTSNHoodTerrain::RegisterCheatAndMessages()
 {
-    auto *cheat = static_cast<uint32_t *>(::operator new(0xc));
-    if (cheat) {
-        cheat[1] = 0;
-        cheat[2] = 0;
-        *reinterpret_cast<const void **>(cheat) = GameAddress<void>(kCheatVTable);
-    }
+    // ORIGINAL-BUG: 0x4afd49 skips AddCommand when there is no cheat service, and nothing frees the new cheat (made at
+    // 0x4afcef, 0xc bytes): it leaks. Kept: the cheat system is always present in a running game.
+    auto *const cheat = new cTerrainTypeChangeCheat;
     void *held = nullptr;
-    if (void *service = GetServiceObject()) {
-        using Query = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-        VirtualCall<Query, 5>(service, kCheatQueryA, kCheatQueryB, &held);
-    }
+    if (cIGZFrameWork *service = RZFramework())
+        service->GetSystemService(cITSCheatSystem::kClsid, cITSCheatSystem::kIid, &held);
     // The local is released when the registration throws (the original's EH state 0); on the normal path it is released
     // explicitly, outside that state.
     struct OnThrow {
@@ -314,12 +265,30 @@ void cTSNHoodTerrain::RegisterCheatAndMessages()
             if (armed) ReleaseHeldObject(object);
         }
     } onThrow{held};
-    if (held) VirtualCall<uint32_t(__thiscall *)(void *, void *), 4>(held, cheat);
+    if (held) static_cast<cITSCheatSystem *>(held)->AddCommand(cheat);
     onThrow.armed = false;
     ReleaseHeldObject(held);
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))), nullptr);
+    mMessageIds.AddNotifications(
+        static_cast<cIGZMessageTarget2 *>(this), nullptr);
 }
+
+// 0x4aed70 (178 B): `terrainType <name>`: with a name given (more than one word), the neighbourhood terrain, when there
+// is one, takes the type of that name.
+void cTerrainTypeChangeCheat::Execute(nGZCommandParser::cIArguments *args)
+{
+    if (args->Count() <= 1) return;
+    cRZString name(*args->PositionalExactly(1));
+    if (cITSNHoodTerrain *const terrain = TSGlobals()->GetNeighborhoodTerrain()) terrain->SetTerrainType(&name);
+}
+
+// The deleting destructor (slot 9, 0x3a0650, folded): nothing of its own to release.
+cTerrainTypeChangeCheat::~cTerrainTypeChangeCheat() = default;
+
+// 0x4b0490 (6 B)
+const char *cTerrainTypeChangeCheat::GetName() { return "terrainType"; }
+
+// 0x4aecb0 (6 B)
+const char *cTerrainTypeChangeCheat::GetDescription() { return "Changes terrain type (Temperate/Desert/Dirt/Concrete)"; }
 
 // 0x4b04f0 (stdcall, ret 0x10): a message of this type with three data words, posted.
 void __stdcall cTSNHoodTerrain::PostTerrainMessage(uint32_t type, uint32_t a, uint32_t b, uint32_t c)
@@ -348,16 +317,15 @@ uint32_t cTSNHoodTerrain::GetGZCLSID() { return cTSNHoodTerrain::kClassId; }
 // ORIGINAL-BUG: the flags array is written but Read never reads it back (it resets the flags instead).
 bool cTSNHoodTerrain::Write(ifaces::cIGZOStream *stream)
 {
-    cTSNHoodTerrain *terrain = this;
     bool ok = true;
     stream->SetUint32(GetGZCLSID());
     stream->SetUint32(cTSNHoodTerrain::kRecordVersion);
-    stream->SetUint32(terrain->mWidth);
-    stream->SetUint32(terrain->mHeight);
-    stream->SetFloat32(terrain->mWaterLevel);
-    stream->SetGZStr(const_cast<void *>(terrain->mTerrainType));
-    if (terrain->mHeights) ok = As<ifaces::cIGZSerializable>(terrain->mHeights)->Write(stream) & 1;
-    if (terrain->mVertexFlags) ok &= As<ifaces::cIGZSerializable>(terrain->mVertexFlags)->Write(stream);
+    stream->SetUint32(mWidth);
+    stream->SetUint32(mHeight);
+    stream->SetFloat32(mWaterLevel);
+    stream->SetGZStr(mTerrainType ? const_cast<cIGZString *>(mTerrainType->mName.AsInterface()) : nullptr);
+    if (mHeights) ok = mHeights->Write(stream) & 1;
+    if (mVertexFlags) ok &= mVertexFlags->Write(stream);
     return !stream->GetError() ? ok : false;
 }
 
@@ -367,13 +335,13 @@ bool cTSNHoodTerrain::Write(ifaces::cIGZOStream *stream)
 bool cTSNHoodTerrain::Read(ifaces::cIGZIStream *stream)
 {
     cTSNHoodTerrain *terrain = this;
-    uint32_t classId; // an uninitialised stack local in the original
+    uint32_t classId = 0; // uninitialised in the original; a silent stream fails the class id
     stream->GetUint32(&classId);
     if (classId != GetGZCLSID()) return false;
-    uint32_t version; // as above
+    uint32_t version = 0; // likewise
     stream->GetUint32(&version);
     if (version != 0) {
-        if (*GameAddress<uint8_t>(kTypesLoadedFlag) == 0) OriginalFunction<TerrainTypeLoader, 0x4b0c00>()();
+        if (TypesLoaded() == 0) LoadTerrainTypes();
         TakeCellSize(terrain);
     }
     uint32_t width = kDefaultCells, height = kDefaultCells;
@@ -381,26 +349,17 @@ bool cTSNHoodTerrain::Read(ifaces::cIGZIStream *stream)
     stream->GetUint32(&height);
     terrain->SetSize(width, height);
     stream->GetFloat32(&terrain->mWaterLevel);
-    LocalName name;
-    if (version >= kOldestVersionWithTypeName) stream->GetGZStr(&name.mString);
-    SetTerrainType(name.mString.AsInterface());
+    cRZString name(DefaultTypeName().mString); // the default type name when the stream has none
+    if (version >= kOldestVersionWithTypeName) stream->GetGZStr(&name);
+    SetTerrainType(name.AsInterface());
     if (version >= kOldestVersionWithHeights) {
         TakeCellSize(terrain);
-        CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+        // 0x4b0b23 fetches (and caches) the persist system and discards the result; kept for the cache side effect.
+        CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
         if (!terrain->mHeights) {
-            auto *heights = static_cast<nTSWorld::c2DArray<float> *>(::operator new(sizeof(nTSWorld::c2DArray<float>)));
-            heights->mVTable = GameAddress<void>(nTSWorld::c2DArray<float>::kVTable);
-            heights->mRefCount = 0;
-            heights->mWidth = 0;
-            heights->mHeight = 0;
-            new (&heights->mData) std::vector<float>();
-            nTSWorld::c2DArray<float> *old = terrain->mHeights;
-            if (heights != old) {
-                if (heights) As<cIGZUnknown>(heights)->AddRef();
-                terrain->mHeights = heights;
-                if (old) As<cIGZUnknown>(old)->Release();
-            }
-            if (!As<ifaces::cIGZSerializable>(terrain->mHeights)->Read(stream)) terrain->ResetHeights();
+            terrain->mHeights = new nTSWorld::c2DArray<float>;
+            terrain->mHeights->AddRef();
+            if (!terrain->mHeights->Read(stream)) terrain->ResetHeights();
         }
         terrain->ResetVertexFlags();
         terrain->RegisterCheatAndMessages();
@@ -412,11 +371,11 @@ bool cTSNHoodTerrain::Read(ifaces::cIGZIStream *stream)
 bool cTSNHoodTerrain::Initialize()
 {
     cTSNHoodTerrain *terrain = this;
-    if (*GameAddress<uint8_t>(kTypesLoadedFlag) == 0) OriginalFunction<TerrainTypeLoader, 0x4b0c00>()();
+    if (TypesLoaded() == 0) LoadTerrainTypes();
     ifaces::cITSNeighborhood *neighborhood = Neighborhood();
     TakeCellSize(terrain);
-    const uint32_t width = VirtualCall<uint32_t(__thiscall *)(void *), 52>(neighborhood);
-    const uint32_t height = VirtualCall<uint32_t(__thiscall *)(void *), 53>(neighborhood);
+    const uint32_t width = As<ifaces::cITSNeighborhood>(neighborhood)->GetTerrainWidth();
+    const uint32_t height = As<ifaces::cITSNeighborhood>(neighborhood)->GetTerrainHeight();
     terrain->SetSize(width, height);
     terrain->ResetHeights();
     terrain->ResetVertexFlags();
@@ -428,8 +387,8 @@ bool cTSNHoodTerrain::Initialize()
 bool cTSNHoodTerrain::Shutdown()
 {
     cTSNHoodTerrain *terrain = this;
-    reinterpret_cast<KeyMapWalker *>(&terrain->mMessageIds)->CallSlot6ForEachKey(
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(terrain))), nullptr);
+    terrain->mMessageIds.RemoveNotifications(
+        static_cast<cIGZMessageTarget2 *>(terrain), nullptr);
     terrain->mShoreRows.clear();
     terrain->mLotRows.clear();
     terrain->mPaint.clear();
@@ -437,11 +396,11 @@ bool cTSNHoodTerrain::Shutdown()
     terrain->mFaceRowB.clear();
     if (nTSWorld::c2DArray<uint8_t> *flags = terrain->mVertexFlags) {
         terrain->mVertexFlags = nullptr;
-        As<cIGZUnknown>(flags)->Release();
+        flags->Release();
     }
     if (nTSWorld::c2DArray<float> *heights = terrain->mHeights) {
         terrain->mHeights = nullptr;
-        As<cIGZUnknown>(heights)->Release();
+        heights->Release();
     }
     return true;
 }
@@ -467,9 +426,8 @@ uint8_t cTSNHoodTerrain::Save()
         As<ifaces::cIGZPersistResource>(AsPersistResource()), nullptr);
     Held segment;
     cGZPersistResourceKey key = static_cast<cIGZPersistResource *>(this)->GetKey();
-    const cGZPersistResourceKey *found = &key;
     uint8_t result;
-    if (persist->FindSegment(static_cast<const ::cGZPersistResourceKey *>(found), kSegmentIid, &segment.object)) {
+    if (persist->FindSegment(&key, kSegmentIid, &segment.object)) {
         result = saved & As<ifaces::cIGZPersistDBSegment>(segment.object)->Flush();
     } else {
         result = 0;
@@ -564,21 +522,21 @@ void cTSNHoodTerrain::GetVertexNormal(uint32_t x, uint32_t y, cTSNHoodTerrainVec
     if (x < terrain->mVertsX && y < terrain->mVertsY) {
         *out = terrain->mNormals.data()[terrain->mVertsX * y + x];
     } else {
-        *out = *GameAddress<cTSNHoodTerrainVec3>(kDefaultNormal);
+        *out = DefaultNormal();
     }
 }
 
 // 0x4afbf0: false without a type; otherwise the type entry's name is copied out.
 bool cTSNHoodTerrain::GetTerrainTypeName(cIGZString *out)
 {
-    const void *type = this->mTerrainType;
+    const cTSNHoodTerrainTypeEntry *const type = mTerrainType;
     if (!type) return false;
-    out->Copy(*static_cast<const cIGZString *>(type));
+    out->Copy(*type->mName.AsInterface());
     return true;
 }
 
 // 0x4b0290
-uint8_t cTSNHoodTerrain::GetMaxTypeId() { return *GameAddress<uint8_t>(kMaxTypeIdByte); }
+uint8_t cTSNHoodTerrain::GetMaxTypeId() { return MaxTypeId(); }
 
 // ---- adapters (the RVA hooks): bodies of this file ----
 

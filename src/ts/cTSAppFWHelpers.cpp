@@ -2,9 +2,10 @@
 #include "ts/cTSAppFWHelpers.h"
 
 #include "app/AppInit.h"
-#include "game/game.h"
-#include "game/vtable.h"
+#include "game/import_slots.h"
 #include "gz/cIGZString.h"
+#include "rz/PathFileOps.h"
+#include "rz/cRZLanguageManager.h"
 #include "rz/cRZString.h"
 
 #define NOMINMAX
@@ -18,38 +19,31 @@ namespace appfw {
 namespace {
 
 // Imports, called through the game's import table (the tests point these slots at fakes).
-constexpr uint32_t kIatGetVersion = 0xd9a11c;
-constexpr uint32_t kIatLoadLibraryA = 0xd9a128;
-constexpr uint32_t kIatGetProcAddress = 0xd9a124;
-constexpr uint32_t kIatGetCurrentProcess = 0xd9a1b8;
-constexpr uint32_t kIatGetCurrentThread = 0xd9a190;
-constexpr uint32_t kIatGetLastError = 0xd9a118;
-constexpr uint32_t kIatOpenThreadToken = 0xd9a04c;
-constexpr uint32_t kIatOpenProcessToken = 0xd9a05c;
-constexpr uint32_t kIatDuplicateToken = 0xd9a014;
-constexpr uint32_t kIatAllocateAndInitializeSid = 0xd9a018;
-constexpr uint32_t kIatLocalAlloc = 0xd9a3e8;
-constexpr uint32_t kIatLocalFree = 0xd9a130;
-constexpr uint32_t kIatInitializeSecurityDescriptor = 0xd9a004;
-constexpr uint32_t kIatGetLengthSid = 0xd9a00c;
-constexpr uint32_t kIatInitializeAcl = 0xd9a008;
-constexpr uint32_t kIatAddAccessAllowedAce = 0xd9a01c;
-constexpr uint32_t kIatSetSecurityDescriptorDacl = 0xd9a050;
-constexpr uint32_t kIatSetSecurityDescriptorGroup = 0xd9a038;
-constexpr uint32_t kIatSetSecurityDescriptorOwner = 0xd9a034;
-constexpr uint32_t kIatIsValidSecurityDescriptor = 0xd9a060;
-constexpr uint32_t kIatAccessCheck = 0xd9a020;
-constexpr uint32_t kIatFreeSid = 0xd9a010;
-constexpr uint32_t kIatCloseHandle = 0xd9a17c;
+constexpr IatSlot kIatGetVersion = &ts2_rva_d9a11c;
+constexpr IatSlot kIatLoadLibraryA = &ts2_rva_d9a128;
+constexpr IatSlot kIatGetProcAddress = &ts2_rva_d9a124;
+constexpr IatSlot kIatGetCurrentProcess = &ts2_rva_d9a1b8;
+constexpr IatSlot kIatGetCurrentThread = &ts2_rva_d9a190;
+constexpr IatSlot kIatGetLastError = &ts2_rva_d9a118;
+constexpr IatSlot kIatOpenThreadToken = &ts2_rva_d9a04c;
+constexpr IatSlot kIatOpenProcessToken = &ts2_rva_d9a05c;
+constexpr IatSlot kIatDuplicateToken = &ts2_rva_d9a014;
+constexpr IatSlot kIatAllocateAndInitializeSid = &ts2_rva_d9a018;
+constexpr IatSlot kIatLocalAlloc = &ts2_rva_d9a3e8;
+constexpr IatSlot kIatLocalFree = &ts2_rva_d9a130;
+constexpr IatSlot kIatInitializeSecurityDescriptor = &ts2_rva_d9a004;
+constexpr IatSlot kIatGetLengthSid = &ts2_rva_d9a00c;
+constexpr IatSlot kIatInitializeAcl = &ts2_rva_d9a008;
+constexpr IatSlot kIatAddAccessAllowedAce = &ts2_rva_d9a01c;
+constexpr IatSlot kIatSetSecurityDescriptorDacl = &ts2_rva_d9a050;
+constexpr IatSlot kIatSetSecurityDescriptorGroup = &ts2_rva_d9a038;
+constexpr IatSlot kIatSetSecurityDescriptorOwner = &ts2_rva_d9a034;
+constexpr IatSlot kIatIsValidSecurityDescriptor = &ts2_rva_d9a060;
+constexpr IatSlot kIatAccessCheck = &ts2_rva_d9a020;
+constexpr IatSlot kIatFreeSid = &ts2_rva_d9a010;
+constexpr IatSlot kIatCloseHandle = &ts2_rva_d9a17c;
 
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
-
-constexpr int kLanguageSlotId = 7;              // the language service's current language id
-constexpr uint32_t kBodyShopNames = 0x10fb08c;  // twenty cRZString globals (the game's)
-constexpr uint32_t kBodyShopNameStride = 0x20;
+inline const cRZString *BodyShopNames() { return ts2_rva_10fb08c; }
 
 // The Body Shop name globals' index for a language id: 3..11 and 14..20 in order after the first, then 26, 28, 35;
 // every other id has the first one.
@@ -94,11 +88,11 @@ struct AccessCheckResources {
     AccessCheckResources &operator=(const AccessCheckResources &) = delete;
     ~AccessCheckResources()
     {
-        if (acl) Import<HLOCAL(WINAPI *)(HLOCAL)>(kIatLocalFree)(acl);
-        if (descriptor) Import<HLOCAL(WINAPI *)(HLOCAL)>(kIatLocalFree)(descriptor);
-        if (administrators) Import<PVOID(WINAPI *)(PSID)>(kIatFreeSid)(administrators);
-        if (impersonation) Import<BOOL(WINAPI *)(HANDLE)>(kIatCloseHandle)(impersonation);
-        if (token) Import<BOOL(WINAPI *)(HANDLE)>(kIatCloseHandle)(token);
+        if (acl) ImportSlot<HLOCAL(WINAPI *)(HLOCAL), kIatLocalFree>()(acl);
+        if (descriptor) ImportSlot<HLOCAL(WINAPI *)(HLOCAL), kIatLocalFree>()(descriptor);
+        if (administrators) ImportSlot<PVOID(WINAPI *)(PSID), kIatFreeSid>()(administrators);
+        if (impersonation) ImportSlot<BOOL(WINAPI *)(HANDLE), kIatCloseHandle>()(impersonation);
+        if (token) ImportSlot<BOOL(WINAPI *)(HANDLE), kIatCloseHandle>()(token);
     }
 };
 
@@ -123,12 +117,10 @@ void __cdecl AppendEditionSuffix(const cIGZString *source, cIGZString *out, uint
 
 bool __cdecl BodyShopProductName(cIGZString *out)
 {
-    const uint32_t language = VirtualCall<uint32_t(__thiscall *)(void *), kLanguageSlotId>(appinit::GetLanguageService());
-    const auto *name = GameAddress<cRZString>(kBodyShopNames + kBodyShopNameStride * BodyShopNameIndex(language));
-    cRZString copy;
-    copy.Construct(*name, 0, 0xffffffffu);
+    const uint32_t language = appinit::LanguageManager()->GetLanguage();
+    const cRZString &name = BodyShopNames()[BodyShopNameIndex(language)];
+    cRZString copy(name);
     *out = *copy.AsInterface();
-    copy.Destruct();
     return true;
 }
 
@@ -137,16 +129,17 @@ bool __cdecl BodyShopProductName(cIGZString *out)
 uint32_t __cdecl ProcessPagefileUsage()
 {
     using GetProcessMemoryInfoFn = BOOL(WINAPI *)(HANDLE, PROCESS_MEMORY_COUNTERS *, DWORD);
-    static const HMODULE psapi = static_cast<int32_t>(Import<DWORD(WINAPI *)()>(kIatGetVersion)()) < 0
+    static const HMODULE psapi = static_cast<int32_t>(ImportSlot<DWORD(WINAPI *)(), kIatGetVersion>()()) < 0
                                      ? nullptr
-                                     : Import<HMODULE(WINAPI *)(const char *)>(kIatLoadLibraryA)("psapi.dll");
+                                     : ImportSlot<HMODULE(WINAPI *)(const char *), kIatLoadLibraryA>()("psapi.dll");
     static const auto getProcessMemoryInfo =
-        psapi ? reinterpret_cast<GetProcessMemoryInfoFn>(Import<FARPROC(WINAPI *)(HMODULE, const char *)>(kIatGetProcAddress)(psapi, "GetProcessMemoryInfo"))
+        psapi ? reinterpret_cast<GetProcessMemoryInfoFn>(
+                    ImportSlot<FARPROC(WINAPI *)(HMODULE, const char *), kIatGetProcAddress>()(psapi, "GetProcessMemoryInfo"))
               : nullptr;
     PROCESS_MEMORY_COUNTERS counters{};
     counters.cb = sizeof(counters);
     if (!getProcessMemoryInfo) return 0;
-    HANDLE process = Import<HANDLE(WINAPI *)()>(kIatGetCurrentProcess)();
+    HANDLE process = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentProcess>()();
     if (!getProcessMemoryInfo(process, &counters, counters.cb)) return 0;
     return static_cast<uint32_t>(counters.PagefileUsage);
 }
@@ -163,44 +156,47 @@ intptr_t __cdecl SpawnAndWait(const char *path, const char *const *argv)
 uint32_t __cdecl IsUserAdministrator()
 {
     BOOL status = FALSE;
-    if (static_cast<int32_t>(Import<DWORD(WINAPI *)()>(kIatGetVersion)()) < 0) return TRUE;
+    if (static_cast<int32_t>(ImportSlot<DWORD(WINAPI *)(), kIatGetVersion>()()) < 0) return TRUE;
 
     AccessCheckResources held;
-    HANDLE thread = Import<HANDLE(WINAPI *)()>(kIatGetCurrentThread)();
-    if (!Import<BOOL(WINAPI *)(HANDLE, DWORD, BOOL, PHANDLE)>(kIatOpenThreadToken)(thread, kTokenAccess, TRUE, &held.token)) {
-        if (Import<DWORD(WINAPI *)()>(kIatGetLastError)() != ERROR_NO_TOKEN) return status;
-        HANDLE process = Import<HANDLE(WINAPI *)()>(kIatGetCurrentProcess)();
-        if (!Import<BOOL(WINAPI *)(HANDLE, DWORD, PHANDLE)>(kIatOpenProcessToken)(process, kTokenAccess, &held.token)) return status;
+    HANDLE thread = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentThread>()();
+    if (!ImportSlot<BOOL(WINAPI *)(HANDLE, DWORD, BOOL, PHANDLE), kIatOpenThreadToken>()(thread, kTokenAccess, TRUE, &held.token)) {
+        if (ImportSlot<DWORD(WINAPI *)(), kIatGetLastError>()() != ERROR_NO_TOKEN) return status;
+        HANDLE process = ImportSlot<HANDLE(WINAPI *)(), kIatGetCurrentProcess>()();
+        if (!ImportSlot<BOOL(WINAPI *)(HANDLE, DWORD, PHANDLE), kIatOpenProcessToken>()(process, kTokenAccess, &held.token)) return status;
     }
-    if (!Import<BOOL(WINAPI *)(HANDLE, SECURITY_IMPERSONATION_LEVEL, PHANDLE)>(kIatDuplicateToken)(held.token, SecurityImpersonation,
-                                                                                                    &held.impersonation))
+    if (!ImportSlot<BOOL(WINAPI *)(HANDLE, SECURITY_IMPERSONATION_LEVEL, PHANDLE), kIatDuplicateToken>()(
+            held.token, SecurityImpersonation, &held.impersonation))
         return status;
 
     SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
     using AllocateSidFn = BOOL(WINAPI *)(PSID_IDENTIFIER_AUTHORITY, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, PSID *);
-    if (!Import<AllocateSidFn>(kIatAllocateAndInitializeSid)(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0,
-                                                             0, &held.administrators))
+    if (!ImportSlot<AllocateSidFn, kIatAllocateAndInitializeSid>()(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0,
+                                                                  0, 0, 0, 0, 0, &held.administrators))
         return status;
 
     using LocalAllocFn = HLOCAL(WINAPI *)(UINT, SIZE_T);
-    held.descriptor = Import<LocalAllocFn>(kIatLocalAlloc)(LPTR, SECURITY_DESCRIPTOR_MIN_LENGTH);
+    held.descriptor = ImportSlot<LocalAllocFn, kIatLocalAlloc>()(LPTR, SECURITY_DESCRIPTOR_MIN_LENGTH);
     if (!held.descriptor) return status;
-    if (!Import<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, DWORD)>(kIatInitializeSecurityDescriptor)(held.descriptor, SECURITY_DESCRIPTOR_REVISION))
+    if (!ImportSlot<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, DWORD), kIatInitializeSecurityDescriptor>()(held.descriptor,
+                                                                                                    SECURITY_DESCRIPTOR_REVISION))
         return status;
 
-    const DWORD aclSize = Import<DWORD(WINAPI *)(PSID)>(kIatGetLengthSid)(held.administrators) + sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) -
-                          sizeof(DWORD);
-    held.acl = static_cast<PACL>(Import<LocalAllocFn>(kIatLocalAlloc)(LPTR, aclSize));
+    const DWORD aclSize = ImportSlot<DWORD(WINAPI *)(PSID), kIatGetLengthSid>()(held.administrators) + sizeof(ACL) +
+                          sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD);
+    held.acl = static_cast<PACL>(ImportSlot<LocalAllocFn, kIatLocalAlloc>()(LPTR, aclSize));
     if (!held.acl) return status;
-    if (!Import<BOOL(WINAPI *)(PACL, DWORD, DWORD)>(kIatInitializeAcl)(held.acl, aclSize, ACL_REVISION2)) return status;
-    if (!Import<BOOL(WINAPI *)(PACL, DWORD, DWORD, PSID)>(kIatAddAccessAllowedAce)(held.acl, ACL_REVISION2, kGrantedAccess, held.administrators))
+    if (!ImportSlot<BOOL(WINAPI *)(PACL, DWORD, DWORD), kIatInitializeAcl>()(held.acl, aclSize, ACL_REVISION2)) return status;
+    if (!ImportSlot<BOOL(WINAPI *)(PACL, DWORD, DWORD, PSID), kIatAddAccessAllowedAce>()(held.acl, ACL_REVISION2, kGrantedAccess,
+                                                                                         held.administrators))
         return status;
-    if (!Import<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, BOOL, PACL, BOOL)>(kIatSetSecurityDescriptorDacl)(held.descriptor, TRUE, held.acl, FALSE))
+    if (!ImportSlot<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, BOOL, PACL, BOOL), kIatSetSecurityDescriptorDacl>()(held.descriptor, TRUE, held.acl,
+                                                                                                             FALSE))
         return status;
     // The group and the owner: their answers are not looked at.
-    Import<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, PSID, BOOL)>(kIatSetSecurityDescriptorGroup)(held.descriptor, held.administrators, FALSE);
-    Import<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, PSID, BOOL)>(kIatSetSecurityDescriptorOwner)(held.descriptor, held.administrators, FALSE);
-    if (!Import<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR)>(kIatIsValidSecurityDescriptor)(held.descriptor)) return status;
+    ImportSlot<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, PSID, BOOL), kIatSetSecurityDescriptorGroup>()(held.descriptor, held.administrators, FALSE);
+    ImportSlot<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, PSID, BOOL), kIatSetSecurityDescriptorOwner>()(held.descriptor, held.administrators, FALSE);
+    if (!ImportSlot<BOOL(WINAPI *)(PSECURITY_DESCRIPTOR), kIatIsValidSecurityDescriptor>()(held.descriptor)) return status;
 
     GENERIC_MAPPING mapping{};
     mapping.GenericRead = 1;
@@ -211,8 +207,8 @@ uint32_t __cdecl IsUserAdministrator()
     DWORD privilegesSize = kPrivilegeSetSize;
     DWORD granted = 0;
     using AccessCheckFn = BOOL(WINAPI *)(PSECURITY_DESCRIPTOR, HANDLE, DWORD, PGENERIC_MAPPING, PPRIVILEGE_SET, LPDWORD, LPDWORD, LPBOOL);
-    if (!Import<AccessCheckFn>(kIatAccessCheck)(held.descriptor, held.impersonation, kCheckedAccess, &mapping,
-                                                reinterpret_cast<PPRIVILEGE_SET>(privileges), &privilegesSize, &granted, &status))
+    if (!ImportSlot<AccessCheckFn, kIatAccessCheck>()(held.descriptor, held.impersonation, kCheckedAccess, &mapping,
+                                                      reinterpret_cast<PPRIVILEGE_SET>(privileges), &privilegesSize, &granted, &status))
         status = FALSE;
     return status;
 }

@@ -14,6 +14,7 @@
 // three words and the last. Sequences of calls with ids that are 0, base events, the class's events, planted records, new ids.
 #include "difftest.h"
 
+#include "audio/cTSAudioSoundManager.h"
 #include "gz/cCanvasW32.h"
 #include "gz/cGZCanvas.h"
 #include "gz/cGZEventReflector.h"
@@ -84,8 +85,8 @@ std::string Snapshot(const cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;
@@ -102,6 +103,7 @@ struct Spec {
     Fn ours;
     void (*reset)();
     std::vector<uint32_t> tables;
+    uint32_t dataSize = 0; // not 0: the registrar stores this in the record, not the table's word
 };
 
 void ResetBase() { cAbstractBehaviorType::ResetRegistryForTest(); }
@@ -133,7 +135,7 @@ std::vector<std::string> Run(difftest::Context &ctx, const Spec &spec, uint32_t 
             for (const uint32_t table : spec.tables) {
                 const auto *record = GameAddress<uint32_t>(table);
                 (*mine->Map())[record[0]] = {record[0], reinterpret_cast<const char *>(uintptr_t(record[1])), record[2],
-                                             record[3], record[4], record[5]};
+                                             record[3], record[4], spec.dataSize ? spec.dataSize : record[5]};
             }
         }
     }
@@ -270,4 +272,34 @@ DIFF_TEST(GZBehaviorRegistry_RegisterConnectionChanged, 0x1465d0)
 DIFF_TEST(GZBehaviorRegistry_RegisterAttributeInfosUpdated, 0x146580)
 {
     CheckRegistration(ctx, 0x146580, &cAbstractBehaviorType::RegisterAttributeInfosUpdatedAdapter);
+}
+
+// The sound manager's: its one event's record says 4 data bytes, not 8. Then the registrar's body on its own
+// (0x21886d, the constructor of the holder 0x21805c makes, and 0x218889): the base events, then the class's own.
+DIFF_TEST(GZBehaviorRegistry_AudioSoundManager, 0x21b370)
+{
+    const Statics statics{0x10cc51c, 0x10cc524, 0x10cc52c, 0x10cc534};
+    std::string original, ours;
+    {
+        Planted base(kBase), mine(statics);
+        uint8_t holder[3] = {};
+        ctx.Original<void *(__thiscall *)(void *)>(0x21886d)(holder);
+        original = Snapshot(base.Map()) + "/" + Snapshot(mine.Map());
+    }
+    cAbstractBehaviorType::ResetRegistryForTest();
+    cTSAudioSoundManager::ResetRegistryForTest();
+    const cEventAttribute none{0, "", 0, 0, 0, 0};
+    const cEventAttributeMap *const map = cTSAudioSoundManager::RegistryFor(0, &none);
+    const cEventAttributeMap *const base = cAbstractBehaviorType::Registry();
+    std::string own;
+    for (const auto &[key, a] : *map) // ours starts as a copy of the base, as 0x21b370's first use makes it
+        if (!base->contains(key)) own += Snapshot(&(const cEventAttributeMap &)cEventAttributeMap{{key, a}});
+    ours = Snapshot(base) + "/" + own;
+    ++ctx.cases;
+    if (original != ours) ctx.Fail("the registrar:\n  original %s\n  ours     %s", original.c_str(), ours.c_str());
+    if (map->size() != base->size() + 1) ctx.Fail("%zu events over the base's %zu", map->size(), base->size());
+    cAbstractBehaviorType::ResetRegistryForTest();
+    cTSAudioSoundManager::ResetRegistryForTest();
+    Compare(ctx, {"cTSAudioSoundManager", 0x21b370, statics, &cTSAudioSoundManager::RegistryFor,
+                  &cTSAudioSoundManager::ResetRegistryForTest, {0xff4614}, 4}, 600);
 }

@@ -85,9 +85,9 @@ template <class C> void NameTest(difftest::Context &ctx, uint32_t rva, const cha
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(rva);
     uint8_t object[0x50] = {};
     const char *a = orig(object);
-    const char *b = reinterpret_cast<C *>(object)->GetName();
+    const char *b = reinterpret_cast<C *>(object)->C::GetName();
     ++ctx.cases;
-    if (a != b || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
+    if (std::strcmp(a, b) != 0 || std::strcmp(b, expected) != 0) ctx.Fail("GetName %08x: %p '%s' vs %p '%s'", rva, a, a, b, b);
 }
 
 } // namespace
@@ -105,7 +105,7 @@ DIFF_TEST(sg_lighting_commands_override, 0x2d4e80)
         std::snprintf(what, sizeof(what), "lightAttribOverride case %d", i);
         CompareLight(
             ctx, lw, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<nTSSG::cLightAttribOverrideCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<nTSSG::cLightAttribOverrideCommand *>(w.cmd)->nTSSG::cLightAttribOverrideCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -122,7 +122,7 @@ DIFF_TEST(sg_lighting_commands_attribute, 0x2d4f90)
         std::snprintf(what, sizeof(what), "attribute case %d", i);
         CompareLight(
             ctx, lw, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<nTSSG::cLightAttributeCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<nTSSG::cLightAttributeCommand *>(w.cmd)->nTSSG::cLightAttributeCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -143,7 +143,7 @@ DIFF_TEST(sg_lighting_commands_attributes, 0x2d4fd0)
         std::snprintf(what, sizeof(what), "lightAttributes case %d", i);
         CompareLight(
             ctx, lw, what, [&] { orig(w.cmd, w.args); },
-            [&] { reinterpret_cast<nTSSG::cLightAttributesCommand *>(w.cmd)->Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
+            [&] { reinterpret_cast<nTSSG::cLightAttributesCommand *>(w.cmd)->nTSSG::cLightAttributesCommand::Execute(reinterpret_cast<cp::cIArguments *>(w.args)); });
     }
 }
 
@@ -161,7 +161,7 @@ DIFF_TEST(sg_lighting_commands_context, 0x2df3b0)
         std::snprintf(what, sizeof(what), "lightAttributes SetContext case %d", i);
         Compare(
             ctx, w, what, [&] { orig(w.cmd, w.parser, iface); },
-            [&] { reinterpret_cast<nTSSG::cLightAttributesCommand *>(w.cmd)->SetContext(w.parser, iface); });
+            [&] { reinterpret_cast<nTSSG::cLightAttributesCommand *>(w.cmd)->nTSSG::cLightAttributesCommand::SetContext(reinterpret_cast<nGZCommandParser::cIBaseParser *>(w.parser), iface); });
     }
 }
 

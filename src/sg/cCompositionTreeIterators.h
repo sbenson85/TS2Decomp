@@ -59,6 +59,12 @@ public:
 // The filter an iterator keeps when it is given none (ours; the game's is its static 0x1069ffc).
 cIBranchNodesStrategy *DefaultBranchFilter();
 
+// The hook entry point for the game's own default filter (src/hook/tables/DeletingDestructors.cpp).
+struct cBranchNodesNoFilterAdapters {
+    // 0xa35070 (slot 1, ret 4): the filter's destructor, then with flags & 1 its 4 bytes freed; returns the filter.
+    static cIBranchNodesStrategy *__fastcall DeletingDestructor(cIBranchNodesStrategy *filter, void *edx, uint32_t flags);
+};
+
 // cIGZIterator / cIGZForwardIterator<(const) cICompositionTreeNode *, cGZElementByValue<...>>: slots 3-6 (the deleting
 // destructor is slot 7). The const and non-const interfaces have the same slots.
 class cICompositionTreeNodeIterator : public cIGZUnknown {
@@ -156,7 +162,7 @@ protected:
 
 // The pooled level (the builders' objects): the same walk, the block from and back to the class's pool.
 template <cTreeOrder Order, bool kConst>
-class cCompositionTreeIterator final : public cCompositionTreeIteratorT<Order, kConst> {
+class cCompositionTreeIterator : public cCompositionTreeIteratorT<Order, kConst> {
 public:
     static constexpr uint32_t kPool = Order == cTreeOrder::kPreorder ? (kConst ? 0x10f5f60 : 0x10f5f54)
                                                                      : (kConst ? 0x10f5f78 : 0x10f5f6c);
@@ -170,13 +176,7 @@ using cConstCompositionTreePreorderIterator = cCompositionTreeIterator<cTreeOrde
 using cCompositionTreePostorderIterator = cCompositionTreeIterator<cTreeOrder::kPostorder, false>;
 using cConstCompositionTreePostorderIterator = cCompositionTreeIterator<cTreeOrder::kPostorder, true>;
 
-// 0xa37fd0 (slot 43, the const iterators) and 0xa37e40 (slot 44): thiscall on the composition Impl (not read), ret 0x10;
-// returns out. The hooks' entry points.
-cCompositionTreeNodeRange *__fastcall MakeConstTreeIterators(void *impl, void *edx, cCompositionTreeNodeRange *out,
-                                                             cICompositionTreeNode *node, uint32_t order,
-                                                             cIBranchNodesStrategy *filter);
-cCompositionTreeNodeRange *__fastcall MakeTreeIterators(void *impl, void *edx, cCompositionTreeNodeRange *out,
-                                                        cICompositionTreeNode *node, uint32_t order,
-                                                        cIBranchNodesStrategy *filter);
+// 0xa37fd0 / 0xa37e40 (slots 43 / 44's work) are cCompositionTreeNodeImpl::MakeConstTreeIterators / MakeTreeIterators
+// (sg/cCompositionTreeNodeImpl.h), defined in this header's .cpp.
 
 } // namespace nGZSceneGraph

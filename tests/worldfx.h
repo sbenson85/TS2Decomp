@@ -8,7 +8,7 @@
 //                        appended to the log as {slot, argc, args...}. A slot that was not set aborts the process (a
 //                        test bug: the code under test called something the test did not expect).
 //   worldfx::Scope       plugs fakes into the game globals for its lifetime and restores the cells after: the app
-//                        singleton (0x10cc288, GetCachedSingleton), the world DB cache (0x10cc45c, the cIWorldDB face).
+//                        singleton (0x10cc288, TSGlobals), the world DB cache (0x10cc45c, the cIWorldDB face).
 //   worldfx::Catalog     a cITSGlobals fake whose slot 16 answers a catalog fake whose slot 19 finds an entry fake by id;
 //                        entries answer the 0x60..0xa0 slots with programmed values (kind, flags...).
 //
@@ -189,7 +189,7 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> saved_;
 };
 
-constexpr uint32_t kAppCell = 0x10cc288;     // GetCachedSingleton's cache
+constexpr uint32_t kAppCell = 0x10cc288;     // TSGlobals's cache
 constexpr uint32_t kWorldDbCell = 0x10cc45c; // the cIWorldDB face (CachedServiceGetter 0x4a037ee3 / 0x49ff7d6f)
 
 // The world DB fake: every slot an nTSWorld helper may call must be Set by the test before it runs.

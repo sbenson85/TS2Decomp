@@ -3,20 +3,27 @@
 // lighting commands (gz/LightingCommands.h) run on, and nTSSG::cLightingParserState, the lighting manager's (its +0x2c, made
 // by cLightingManager::Init). RVAs are 1.18.0.187.
 //
-// Layout (MSVC, virtual inheritance as cBaseParser's): the cBaseParser part at +0 (its vbptr at +8), then the parser's
-// own fields; the virtual bases follow the most derived class's fields, each after its vtordisp word: in a whole
-// cTSLightingParserState cIGZUnknown at +0x408 and cIBaseParser at +0x410 (its own vbptr at +0x414; 0x418 bytes); in a
-// nTSSG::cLightingParserState cIGZUnknown at +0x42c and cIBaseParser at +0x434 (its vbptr at +0x438; 0x43c bytes).
+// Real classes since lane 261202a, shaped as cConfigParserState (src/sg/cConfigParserState.h): cBaseParser parts whose two
+// virtual faces the compiler puts after the most derived class's members, each after its vtordisp word; the layouts and
+// tables are the original's.
+//   cTSLightingParserState alone: the cBaseParser part 0..0x1ac (its vbptr at +8, the vbtable 0xe842f8 {-8, 0x400, 0x408}),
+//     the members 0x1ac..0x404, the cIGZUnknown face's vtordisp at +0x404 and vtable at +0x408 (0xe8421c), the cIBaseParser
+//     face's vtordisp at +0x40c, vtable at +0x410 (0xe8422c) and vbptr at +0x414 (0xe84304 {-4, -0xc}); 0x418 bytes.
+//   nTSSG::cLightingParserState: that part's 0..0x404, its own members 0x404..0x428, then the faces at +0x42c / +0x434
+//     (vtordisps at +0x428 / +0x430, the vbptr at +0x438; the vbtable 0xdb6058 {-8, 0x424, 0x42c}); 0x43c bytes.
+// The primary vtables (0xe84200, 0xdb5f60) are cBaseParser's five slots and FindState. The faces' slots in the game are the
+// compiler's vtordisp thunks: `sub ecx, [ecx-4]; sub ecx, 0x258; jmp body` (0x27c in the derived class) into cBaseParser's
+// bodies, `sub ecx, [ecx-4]; jmp body` into the class's own overrides, and in the derived class `sub ecx, [ecx-4]; sub ecx,
+// 0x24; jmp body` into cTSLightingParserState's (its QueryInterface and ResetBlocks). The thunks are not hook points: the
+// constructor and destructor of cTSLightingParserState are hooked (src/hook/tables/cLightingManager.cpp,
+// src/hook/tables/cLightingParserState.cpp) and the derived class's constructor is inline in cLightingManager::Init (ours),
+// so every live parser carries our tables; the image's bodies are trapped.
 //
-// The standalone shape, as cLightRigAndCameraParserState's (sg/cLightRigAndCameraParserState.h): the vtables and vbtables
-// are ours (the .cpp), installed by the constructors; the game's are kept as constants for the tests. The faces' slots
-// in the game are thunks: `sub ecx, [ecx-4]; sub ecx, 0x258; jmp body` (cTSLightingParserState; 0x27c in the derived
-// class) into cBaseParser's bodies, `sub ecx, [ecx-4]; jmp body` into the class's own bodies, and in the derived class
-// `sub ecx, [ecx-4]; sub ecx, 0x24; jmp body` into cTSLightingParserState's bodies (its unknown face's QueryInterface, its
-// parser face's ResetBlocks). Every thunk and body is hooked to ours (src/hook/tables/cLightingParserState.cpp).
-#include "game/owned.h"
+// The commands (gz/LightingCommands.h, sg/LightAttributeCommands.h, and timeOfDay below) are real classes on gzcmd's bases that
+// Initialise builds with `new`; the manager still holds the parser as bytes (cLightingManager::mParserState).
 #include "gz/LightingCommands.h" // LightingState
-#include "gz/cBaseParser.h"      // the d9b428 / db574c / db581c virtual-base tables
+#include "gz/cBaseParser.h"
+#include "gz/cRZAutoRefCount.h"
 #include "rz/cRZString.h"
 #include "sg/cLightingManager.h" // cLightSettingsBlock
 
@@ -28,6 +35,10 @@
 namespace nTSSG {
 class cILightSettings;
 }
+
+// The compiler's constructor and destructor of cTSLightingParserState under C names (the hooks of 0xb3ce70 and 0xb3d3e0;
+// a member pointer of a class with virtual bases carries no plain address).
+extern "C" const uint8_t AN_cTSLightingParserState_Constructor, AN_cTSLightingParserState_Destructor;
 
 // One `timeOfDay name time [value]` entry of the lighting script (0x20 bytes): the two numbers, then the name.
 struct LightingTimeOfDay {
@@ -41,134 +52,84 @@ static_assert(sizeof(LightingTimeOfDay) == 0x20 && offsetof(LightingTimeOfDay, m
 // and its destructor (0x2cbbb0).
 struct LightingSettingsEntry {
     nTSSG::cLightSettingsBlock mBlock;
-    LightingSettingsEntry() { mBlock.Construct(); }
-    LightingSettingsEntry(const LightingSettingsEntry &other) { CopyConstruct(other); }
+    LightingSettingsEntry() = default;
+    // 0xb3d190: the twelve config words, then the text copied (its characters, a count of 0).
+    LightingSettingsEntry(const LightingSettingsEntry &other)
+        : mBlock(other.mBlock)
+    {
+    }
     LightingSettingsEntry &operator=(const LightingSettingsEntry &) = delete;
-    ~LightingSettingsEntry() { mBlock.Destruct(); }
-    // 0xb3d190 (__thiscall, ret 4, returns this): the twelve config words, then the text copied (its characters; a new
-    // vtable word and a count of 0).
+    // 0xb3d190 on raw memory (__thiscall, ret 4, returns this): the copy constructor; the hook's entry point.
     LightingSettingsEntry *CopyConstruct(const LightingSettingsEntry &other);
 };
 static_assert(sizeof(LightingSettingsEntry) == 0x50, "LightingSettingsEntry layout");
 
-class cTSLightingParserState {
+class cTSLightingParserState : public nGZCommandParser::cBaseParser {
 public:
     static constexpr uint32_t kSize = 0x418;
-    static constexpr uint32_t kVTable = 0xe84200;           // primary (6 slots; 0 the deleting destructor 0xb3d860)
-    static constexpr uint32_t kUnknownVTable = 0xe8421c;    // the cIGZUnknown face (3 slots)
-    static constexpr uint32_t kParserVTable = 0xe8422c;     // the cIBaseParser face (51 slots)
-    static constexpr uint32_t kVbTable = 0xe842f8;          // {-8, 0x400, 0x408} for the whole object
-    static constexpr uint32_t kParserFaceVbTable = 0xe84304; // cIBaseParser's own
-    // The two virtual bases' offsets from the vbptr at +8 when this is the most derived class.
-    static constexpr int32_t kUnknownOffset = 0x400, kParserOffset = 0x408;
+    static constexpr uint32_t kVTable = 0xe84200;            // primary (6 slots; 0 the deleting destructor 0xb3d860)
+    static constexpr uint32_t kUnknownVTable = 0xe8421c;     // the cIGZUnknown face (3 slots)
+    static constexpr uint32_t kParserVTable = 0xe8422c;      // the cIBaseParser face (51 slots)
+    static constexpr uint32_t kVbTable = 0xe842f8;           // {-8, 0x400, 0x408} for the whole object
+    static constexpr uint32_t kParserFaceVbTable = 0xe84304; // cIBaseParser's own {-4, -0xc}
     // The interface id QueryInterface answers with the object itself.
     static constexpr uint32_t kIID = 0xab7cc174;
-    // Our tables (the .cpp), the same shape as the game's above.
-    static const void *const kOwnVTable[6];
-    static const void *const kOwnUnknownVTable[3];
-    static const void *const kOwnParserVTable[51];
-    static const int32_t kOwnVbTable[3];
-    static const int32_t kOwnParserFaceVbTable[2];
 
-    // 0xb3ce70 (__thiscall, ret 4, returns this). mostDerived != 0: the whole object, so the vbptrs are stored first (the
-    // virtual bases' own vtable stores are overwritten before anything reads them, so they are not made). Then the
-    // cBaseParser part (cBaseParser::Construct(0): the vbptrs are this class's), this class's three vtables, the vtordisps
-    // (the virtual base's displacement beyond the one it has in a whole cTSLightingParserState) and the fields.
-    cTSLightingParserState *Construct(uint32_t mostDerived);
-    // 0xb3d3e0 (__thiscall, plain ret): the vtables and vtordisps again, the members in reverse, cBaseParser's destructor.
-    void Destruct();
-    // 0xb3d860, primary slot 0 (ret 4): Destruct, then the memory (0x418 bytes) when bit 0 of `flags` is set.
-    cTSLightingParserState *DeletingDestructor(uint32_t flags);
+    // 0xb3ce70 (ret 4: the most-derived flag): cBaseParser's constructor, then the members (the states, the current state,
+    // the room settings, an empty text, the times). (The original also stores the virtual bases' own vtables when most
+    // derived, which the stores after cBaseParser's constructor overwrite before anything reads them; ours does not.)
+    cTSLightingParserState();
+    // 0xb3d3e0 (0xb3d860 the deleting form, primary slot 0, 0x418 bytes): the members in reverse, then cBaseParser's.
+    ~cTSLightingParserState() override;
+
     // 0xb3eda0, primary slot 5 (ret 0xc): the first state named `name` (same length, same bytes): copied to *out (its
     // assignment, 0xb3d510), its index to *index; true. False (nothing written) when there is none.
-    bool FindState(const char *name, LightingState *out, uint32_t *index);
+    virtual bool FindState(const char *name, LightingState *out, uint32_t *index);
 
-    // The bodies of the faces' own slots (`this` the face at +0x408 / +0x410 of the cTSLightingParserState part; the
-    // derived class's thunks move its faces there).
-    // 0xb3f640 (unknown face slot 0, ret 8): kIID gives the object itself (AddRef through the unknown face); other ids
-    // cBaseParser's.
-    bool QueryInterface(uint32_t iid, void **out);
-    // 0xb3eea0 (parser face slot 0, ret 4): the parser's (its result ignored), versions 4..10, the lightingState and
-    // timeOfDay commands registered; true.
-    bool Initialise(uint8_t caseSensitive);
-    // 0xb3f720 (parser face slot 1): the parser's.
-    bool Shutdown();
-    // 0xb3d8a0 (parser face slot 9): the parser's, then the states, room settings and times emptied; one room settings
-    // block of the defaults appended.
-    void Reset();
-    // 0xb3f140 (parser face slot 10): the parser's.
-    void ResetBlocks();
+    // ---- cIGZUnknown (+0x408 when whole). ----
+    // 0, 0xb3f640: kIID gives the object itself (counted); other ids cBaseParser's.
+    bool QueryInterface(uint32_t iid, void **out) override;
 
-    nGZCommandParser::cBaseParser *Base() { return reinterpret_cast<nGZCommandParser::cBaseParser *>(this); }
-    const int32_t *VbTable() const { return *reinterpret_cast<const int32_t *const *>(mBaseParser + 8); }
-    void *UnknownFace() { return mBaseParser + 8 + VbTable()[1]; }
-    void *ParserFace() { return mBaseParser + 8 + VbTable()[2]; }
-    static cTSLightingParserState *FromUnknownFace(void *face)
-    {
-        return reinterpret_cast<cTSLightingParserState *>(static_cast<char *>(face) - 0x408);
-    }
-    static cTSLightingParserState *FromParserFace(void *face)
-    {
-        return reinterpret_cast<cTSLightingParserState *>(static_cast<char *>(face) - 0x410);
-    }
+    // ---- cIBaseParser (+0x410 when whole). ----
+    bool Initialise(uint8_t caseSensitive) override; // 0, 0xb3eea0: the parser's (result ignored), versions 4..10, the
+                                                     // lightingState and timeOfDay commands registered; true
+    bool Shutdown() override;                        // 1, 0xb3f720: the parser's
+    // 9, 0xb3d8a0: the parser's, then the states, room settings and times emptied; one room settings block of the
+    // defaults appended.
+    void Reset() override;
+    void ResetBlocks() override; // 10, 0xb3f140: the parser's
 
-    alignas(4) uint8_t mBaseParser[0x1ac];           // +0x000 the cBaseParser's own part (vtable +0, vbptr +8)
-    std::vector<LightingState> mStates;              // +0x1ac the named states (FindState)
-    LightingState mCurrent;                          // +0x1b8 the state the open lightingState block fills
+    std::vector<LightingState> mStates;               // +0x1ac the named states (FindState)
+    LightingState mCurrent;                           // +0x1b8 the state the open lightingState block fills
     std::vector<LightingSettingsEntry> mRoomSettings; // +0x3cc (Reset leaves one block of the defaults)
-    cRZString m3D8;                                  // +0x3d8 empty (only built and destroyed here)
-    std::vector<LightingTimeOfDay> mTimesOfDay;      // +0x3f8 the timeOfDay commands' entries
-    uint32_t m404;                                   // +0x404 (whole object: cIGZUnknown's vtordisp; derived: its first field)
+    // UNKNOWN: +0x3d8: constructed by 0xb3ce70 and destroyed by 0xb3d3e0; no reader known.
+    cRZString mUnidentified3d8;                                   // +0x3d8 empty (only built and destroyed here)
+    std::vector<LightingTimeOfDay> mTimesOfDay;       // +0x3f8 the timeOfDay commands' entries
 };
 static_assert(offsetof(cTSLightingParserState, mStates) == 0x1ac && offsetof(cTSLightingParserState, mCurrent) == 0x1b8 &&
-                  offsetof(cTSLightingParserState, mRoomSettings) == 0x3cc && offsetof(cTSLightingParserState, m3D8) == 0x3d8 &&
-                  offsetof(cTSLightingParserState, mTimesOfDay) == 0x3f8 && sizeof(cTSLightingParserState) == 0x408,
+                  offsetof(cTSLightingParserState, mRoomSettings) == 0x3cc && offsetof(cTSLightingParserState, mUnidentified3d8) == 0x3d8 &&
+                  offsetof(cTSLightingParserState, mTimesOfDay) == 0x3f8 &&
+                  sizeof(cTSLightingParserState) == cTSLightingParserState::kSize,
               "cTSLightingParserState layout");
-
-// The vtables' entries (ecx the object or the face the slot was called on: __fastcall with an unused edx).
-struct cTSLightingParserStateAdapters {
-    static cTSLightingParserState *__fastcall Construct(cTSLightingParserState *self, void *, uint32_t mostDerived);
-    static void __fastcall Destruct(cTSLightingParserState *self, void *);
-    static cTSLightingParserState *__fastcall DeletingDestructor(cTSLightingParserState *self, void *, uint32_t flags);
-    static bool __fastcall FindState(cTSLightingParserState *self, void *, const char *name, LightingState *out, uint32_t *index);
-    static bool __fastcall QueryInterface(void *unknownFace, void *, uint32_t iid, void **out); // the body: face +0x408
-    static bool __fastcall Initialise(void *face, void *, uint8_t caseSensitive);               // the bodies: face +0x410
-    static bool __fastcall Shutdown(void *face, void *);
-    static void __fastcall Reset(void *face, void *);
-    static void __fastcall ResetBlocks(void *face, void *);
-    static LightingSettingsEntry *__fastcall CopySettings(LightingSettingsEntry *self, void *, const LightingSettingsEntry *other);
-    static LightingState *__fastcall AssignState(LightingState *self, void *, const LightingState *other); // 0xb3d510
-};
-
-// A face's thunk into a body compiled for faces `Shift` bytes lower: the face less its vtordisp, less `Shift`, handed to
-// the body's adapter (0x258: cTSLightingParserState's faces to cBaseParser's own; 0x27c: nTSSG::cLightingParserState's to
-// cBaseParser's; 0x24: nTSSG::cLightingParserState's to cTSLightingParserState's).
-template <int32_t Shift, auto Adapter> struct LightingShiftedThunk;
-template <int32_t Shift, class R, class... A, R(__fastcall *Adapter)(void *, void *, A...)>
-struct LightingShiftedThunk<Shift, Adapter> {
-    static R __fastcall Call(void *face, void *, A... args)
-    {
-        char *const at = static_cast<char *>(face);
-        return Adapter(at - *reinterpret_cast<const int32_t *>(at - 4) - Shift, nullptr, args...);
-    }
-};
 
 namespace nTSSG {
 
 // `timeOfDay name time [value]` (vtable 0xe849c8, cBlockCommandT, 0x44 bytes; registered by cTSLightingParserState's
 // Initialise): appends {time, value (0 without a third word), name} to the parser's times (the parser face's slot 31
 // evaluates the numbers). Slots other than 4..6 are cBlockCommand's.
-class cTimeOfDayCommand : public nGZCommandParser::cBlockCommandT {
+class cTimeOfDayCommand : public gzcmd::cBlockCommandT {
 public:
     static constexpr uint32_t kVTable = 0xe849c8;
     cTSLightingParserState *State() const { return static_cast<cTSLightingParserState *>(mState); }
-    void Execute(nGZCommandParser::cIArguments *args); // slot 4, 0xb3ea80
-    const char *GetName() const;                       // slot 5, 0xb3f080: "timeOfDay"
-    const char *GetHelp(uint32_t index) const;         // slot 6, 0xb3da50: one text, whatever the index
+    void Execute(nGZCommandParser::cIArguments *args) override; // slot 4, 0xb3ea80
+    const char *GetName() override;                             // slot 5, 0xb3f080: "timeOfDay"
+    const char *GetHelp(uint32_t index) override;               // slot 6, 0xb3da50: one text, whatever the index
+    // Slot 3 (0x2c3c40) and the deleting destructor, slot 12 (0x2c2160), are gzcmd::cBlockCommandT's; slot 7 (0x144910) is
+    // cBlockCommand's (0x147480).
 };
 
 // The lighting manager's parser (0x43c bytes). Its constructor is inline in cLightingManager::Init (no RVA of its own).
-class cLightingParserState {
+class cLightingParserState : public cTSLightingParserState {
 public:
     static constexpr uint32_t kSize = 0x43c;
     static constexpr uint32_t kVTable = 0xdb5f60;        // primary (6 slots; 0 the deleting destructor 0x2cbc70)
@@ -176,58 +137,30 @@ public:
     static constexpr uint32_t kParserVTable = 0xdb5f8c;  // the cIBaseParser face
     static constexpr uint32_t kVbTable = 0xdb6058;       // {-8, 0x424, 0x42c}
     static constexpr uint32_t kParserFaceVbTable = 0xdb6064;
-    static const void *const kOwnVTable[6];
-    static const void *const kOwnUnknownVTable[3];
-    static const void *const kOwnParserVTable[51];
-    static const int32_t kOwnVbTable[3];
-    static const int32_t kOwnParserFaceVbTable[2];
 
-    // The constructor as Init has it inline: the vbptrs, the base (cTSLightingParserState::Construct(0)), this class's
-    // vtables, the vtordisps 0 (the whole object), the light settings pointer 0 and an empty cRZString at +0x408.
-    cLightingParserState *Construct();
-    // 0x2cbc70, primary slot 0 (ret 4): the text's destructor, the light settings released, the base's destructor; the
-    // memory (0x43c bytes) freed when bit 0 of `flags` is set.
-    cLightingParserState *DeletingDestructor(uint32_t flags);
+    // As Init has it inline: the base's constructor, no light settings, an empty text.
+    cLightingParserState();
+    // 0x2cbc70 (primary slot 0, the deleting form): the text, the light settings released, the base's destructor.
+    ~cLightingParserState() noexcept override; // noexcept as the base's (cRZAutoRefCount's is noexcept(false))
 
-    // The bodies of the parser face's own slots (`this` the face at +0x434).
-    // 0x2da270 (slot 0, ret 4): the base's (false: false); a new cLightSettings held at +0x404 (counted), its Init; the
-    // lightAttribOverride and lightAttributes commands registered; true.
-    bool Initialise(uint8_t caseSensitive);
-    // 0x2e30e0 (slot 1): the light settings' Shutdown and the reference dropped; the parser's.
-    bool Shutdown();
-    // 0x2e02e0 (slot 8): the parser's, then 0xb41a80 on the parser face (not ours: runs the app's lighting text through
-    // the face's slot 19 when the app has one).
-    void RestartViaReset();
-    // 0x2d2810 (slot 9): the base's, then the light settings' Clear.
-    void Reset();
+    // ---- cIBaseParser (+0x434). ----
+    // 0, 0x2da270: the base's (false: false); a new cLightSettings held (counted), its Init; the lightAttribOverride and
+    // lightAttributes commands registered; true.
+    bool Initialise(uint8_t caseSensitive) override;
+    bool Shutdown() override; // 1, 0x2e30e0: the light settings' Shutdown and the reference dropped; the parser's
+    // 8, 0x2e02e0: the parser's, then RunAppLightingOption on the parser face.
+    void RestartViaReset() override;
 
-    // The faces, through the vbtable at +8 as the original's code finds them.
-    void *UnknownFace() { return reinterpret_cast<uint8_t *>(this) + 8 + mBase.VbTable()[1]; }
-    void *ParserFace() { return reinterpret_cast<uint8_t *>(this) + 8 + mBase.VbTable()[2]; }
-    cILightSettings *&Settings() { return *reinterpret_cast<cILightSettings **>(&mBase.m404); }
-    static cLightingParserState *FromParserFace(void *face)
-    {
-        return reinterpret_cast<cLightingParserState *>(static_cast<char *>(face) - 0x434);
-    }
+    // 0xb41a80 (__cdecl, the parser face): when the app option 0x2bcfce83 (GetAppOptionText) has text, runs it through
+    // the parser's RunExpandedText (slot 19) under the name "USER_DATA". Not inlined into RestartViaReset: tests stand in for it there.
+    __declspec(noinline) static void __cdecl RunAppLightingOption(nGZCommandParser::cIBaseParser *parser);
+    void Reset() override; // 9, 0x2d2810: the base's, then the light settings' Clear
 
-    cTSLightingParserState mBase;      // +0x000..+0x404 (m404, the light settings, is this class's first word)
-    cRZString mText;                   // +0x408
-    int32_t mUnknownVtorDisp;          // +0x428
-    const void *mUnknownVTableWord;    // +0x42c cIGZUnknown
-    int32_t mParserVtorDisp;           // +0x430
-    const void *mParserFaceVTable;     // +0x434 cIBaseParser
-    const int32_t *mParserFaceVbTable; // +0x438
+    cRZAutoRefCount<cILightSettings> mSettings; // +0x404 (cLightingManager slot 25 reads it)
+    cRZString mText;                            // +0x408
 };
-static_assert(offsetof(cLightingParserState, mText) == 0x408 && offsetof(cLightingParserState, mUnknownVTableWord) == 0x42c &&
-                  offsetof(cLightingParserState, mParserFaceVbTable) == 0x438 && sizeof(cLightingParserState) == 0x43c,
+static_assert(offsetof(cLightingParserState, mSettings) == 0x404 && offsetof(cLightingParserState, mText) == 0x408 &&
+                  sizeof(cLightingParserState) == cLightingParserState::kSize,
               "nTSSG::cLightingParserState layout");
-
-struct cLightingParserStateAdapters {
-    static cLightingParserState *__fastcall DeletingDestructor(cLightingParserState *self, void *, uint32_t flags);
-    static bool __fastcall Initialise(void *face, void *, uint8_t caseSensitive); // the bodies: face +0x434
-    static bool __fastcall Shutdown(void *face, void *);
-    static void __fastcall RestartViaReset(void *face, void *);
-    static void __fastcall Reset(void *face, void *);
-};
 
 } // namespace nTSSG

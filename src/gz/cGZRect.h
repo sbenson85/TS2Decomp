@@ -1,8 +1,7 @@
 #pragma once
 // cGZRect's intersection (lane 261108s, scenegraph TS1i): a free helper the game keeps among the dynamic render
 // strategy's code (0x373520) and calls from the scene graph's dirty rectangles, the gz draw contexts and the window
-// code (0x92c6b0, 0x97d406). cGZRect itself is defined by gz/cIGZBuffer.h (and, for the window scripts,
-// gz/cGZScriptableControlSet.h): four int32 words, left, top, right, bottom, right and bottom exclusive.
+// code (0x92c6b0, 0x97d406). cGZRect itself is defined by gz/cIGZBuffer.h: four int32 words, left, top, right, bottom, right and bottom exclusive.
 #include <cstdint>
 
 struct cGZRect;

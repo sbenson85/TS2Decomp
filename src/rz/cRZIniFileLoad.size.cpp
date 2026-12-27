@@ -4,8 +4,6 @@
 #include "rz/cRZIniFile.h"
 
 #include "app/ReportBlockers.h" // AssignText
-#include "game/vtable.h"
-#include "ifaces/cIGZFile.h"
 #include "rz/StringKeyParser.h" // cRZStringHelpers::LowerCase
 #include "rz/cRZIniFileTables.h"
 #include "rz/cRZStringSub.h"
@@ -23,20 +21,6 @@ namespace {
 using rzini::IniKey;
 using rzini::SecondTable;
 using rzini::SectionTable;
-
-// This object's own slots, called through its vtable like the original (subclasses override some).
-constexpr int kSlotClear = 5;
-constexpr int kSlotGetString = 6;
-constexpr int kSlotSetString = 10;
-constexpr int kSlotLoad = 17;
-constexpr int kSlotReadLine = 18;
-constexpr int kSlotOpen = 19;
-using ClearFn = bool(__thiscall *)(void *);
-using GetStringFn = bool(__thiscall *)(void *, const cIGZString *, const cIGZString *, cIGZString *);
-using SetStringFn = bool(__thiscall *)(void *, const cIGZString *, const cIGZString *, const cIGZString *);
-using LoadFn = bool(__thiscall *)(void *, bool);
-using ReadLineFn = bool(__thiscall *)(void *, cIGZString *);
-using OpenFn = bool(__thiscall *)(void *, bool);
 
 // cIGZFile open modes: read, or read and write (access); open existing, or open always (creation); reading
 // shares, writing does not.
@@ -56,39 +40,6 @@ constexpr size_t kLineBufferSize = 0x2a;
 const cRZString &AsRZ(const cIGZString &s)
 {
     return *reinterpret_cast<const cRZString *>(&s);
-}
-
-ifaces::cIGZFile *File(const cRZIniFile *self)
-{
-    return As<ifaces::cIGZFile>(self->mFile);
-}
-
-SectionTable &Sections(cRZIniFile *self)
-{
-    return *reinterpret_cast<SectionTable *>(self->mEntries);
-}
-
-SecondTable &Names(cRZIniFile *self)
-{
-    return *reinterpret_cast<SecondTable *>(self->mSecondTable);
-}
-
-void ClearIfDisabled(cRZIniFile *self)
-{
-    if (!self->mEnabled) VirtualCall<ClearFn, kSlotClear>(self);
-}
-
-// Loaded already, or loads now (slot 17, for reading); a failed load clears a disabled object.
-bool EnsureLoaded(cRZIniFile *self)
-{
-    if (self->mLoaded || VirtualCall<LoadFn, kSlotLoad>(self, false)) return true;
-    ClearIfDisabled(self);
-    return false;
-}
-
-bool NextLine(cRZIniFile *self, cRZString &line)
-{
-    return VirtualCall<ReadLineFn, kSlotReadLine>(self, line.AsInterface());
 }
 
 bool IsLineBreak(char c)
@@ -152,8 +103,8 @@ void __cdecl IniHexEncode(const uint8_t *data, uint32_t length, char *out)
 // 0x9c5ecb. The second table is left as it is.
 bool cRZIniFile::Clear()
 {
-    if (File(this)->IsOpen()) File(this)->Close();
-    Sections(this).clear();
+    if (mFile->IsOpen()) mFile->Close();
+    mSections.clear();
     mLoaded = false;
     return true;
 }
@@ -164,20 +115,20 @@ bool cRZIniFile::Open(bool write)
     const uint32_t access = write ? kAccessReadWrite : kAccessRead;
     const uint32_t creation = write ? kCreationOpenAlways : kCreationOpenExisting;
     const uint32_t sharing = write ? kShareNone : kShareWhenReading;
-    if (File(this)->IsOpen()) {
+    if (mFile->IsOpen()) {
         uint32_t openAccess = 0;
         uint32_t openCreation = 0;
         uint32_t openSharing = 0;
-        File(this)->GetOpenModes(&openAccess, &openCreation, &openSharing);
+        mFile->GetOpenModes(&openAccess, &openCreation, &openSharing);
         if (openAccess == access) return true;
     }
     const uint32_t start = static_cast<uint32_t>(_time64(nullptr));
     for (;;) {
-        if (File(this)->Open(access, creation, sharing)) {
+        if (mFile->Open(access, creation, sharing)) {
             mOpenForWrite = write;
             return true;
         }
-        if (!File(this)->Exists()) return false;
+        if (!mFile->Exists()) return false;
         const uint32_t now = static_cast<uint32_t>(_time64(nullptr));
         cRZThread::SleepMicroseconds(kOpenRetrySleep);
         if (static_cast<int32_t>(now - start) > kOpenRetrySeconds) return false;
@@ -191,14 +142,14 @@ bool cRZIniFile::ReadLine(cIGZString *outArg)
     std::string text;
     bool readAny = false;
     bool ended = false;
-    int32_t start = File(this)->Position();
-    uint32_t remaining = File(this)->Length() - static_cast<uint32_t>(start);
+    int32_t start = mFile->Position();
+    uint32_t remaining = mFile->Length() - static_cast<uint32_t>(start);
     out->mString.resize(0);
     char chunk[kLineBufferSize];
     std::memset(chunk, 0, sizeof(chunk));
     while (remaining != 0) {
         const uint32_t count = remaining < kLineChunk ? remaining : kLineChunk;
-        if (!File(this)->Read(chunk, count)) break;
+        if (!mFile->Read(chunk, count)) break;
         remaining -= count;
         readAny = true;
         uint32_t i = 0;
@@ -209,11 +160,11 @@ bool cRZIniFile::ReadLine(cIGZString *outArg)
                 chunk[i] = 0;
                 ended = true;
                 // Back to the break, then past it and every break after it (blank lines are skipped).
-                File(this)->SeekToPosition(start + static_cast<int32_t>(i));
+                mFile->SeekToPosition(start + static_cast<int32_t>(i));
                 char next;
-                while (File(this)->Read(&next, 1)) {
+                while (mFile->Read(&next, 1)) {
                     if (!IsLineBreak(next)) {
-                        File(this)->SeekToRelativePosition(-1);
+                        mFile->SeekToRelativePosition(-1);
                         break;
                     }
                 }
@@ -223,7 +174,7 @@ bool cRZIniFile::ReadLine(cIGZString *outArg)
         chunk[i] = 0;
         text.append(chunk, std::strlen(chunk));
         if (ended) break;
-        start = File(this)->Position();
+        start = mFile->Position();
     }
     appbase::AssignText(&text, out);
     return readAny;
@@ -232,20 +183,17 @@ bool cRZIniFile::ReadLine(cIGZString *outArg)
 // 0x9c63da.
 bool cRZIniFile::Load(bool write)
 {
-    Sections(this).clear();
-    if (!File(this)->IsOpen()) {
-        File(this)->SetPath(mPath.AsInterface());
-        if (!VirtualCall<OpenFn, kSlotOpen>(this, write)) return false;
+    mSections.clear();
+    if (!mFile->IsOpen()) {
+        mFile->SetPath(mPath);
+        if (!Open(write)) return false;
     }
     cRZString line;
-    line.Construct();
     cRZString written;
-    written.Construct();
     cRZString name;
-    name.Construct();
-    File(this)->SeekToBegin();
-    uint32_t position = static_cast<uint32_t>(File(this)->Position());
-    while (NextLine(this, line)) {
+    mFile->SeekToBegin();
+    uint32_t position = static_cast<uint32_t>(mFile->Position());
+    while (ReadLine(&line)) {
         reinterpret_cast<cRZIniStringHelpers *>(&line)->TrimLeading();
         const std::string &text = line.mString;
         if (!text.empty() && text[0] == '[') {
@@ -261,22 +209,19 @@ bool cRZIniFile::Load(bool write)
                     reinterpret_cast<cRZStringHelpers *>(&name)->LowerCase();
                     {
                         std::pair<IniKey, uint32_t> entry{IniKey(name), position};
-                        Sections(this).emplace(std::move(entry));
+                        mSections.emplace(std::move(entry));
                     }
                     {
                         std::pair<IniKey, IniKey> entry{IniKey(name), IniKey(written)};
-                        Names(this).emplace(std::move(entry));
+                        mNames.emplace(std::move(entry));
                     }
                 }
                 break;
             }
         }
-        position = static_cast<uint32_t>(File(this)->Position());
+        position = static_cast<uint32_t>(mFile->Position());
     }
     mLoaded = true;
-    name.Destruct();
-    written.Destruct();
-    line.Destruct();
     return true;
 }
 
@@ -285,14 +230,12 @@ bool cRZIniFile::Load(bool write)
 uint32_t cRZIniFile::GetBinary(const cIGZString &section, const cIGZString &key, void *out, uint32_t size)
 {
     cRZString text;
-    text.Construct();
     uint32_t result = 0;
-    if (VirtualCall<GetStringFn, kSlotGetString>(this, &section, &key, text.AsInterface())) {
+    if (GetString(section, key, text.AsInterface())) {
         uint32_t length = size + size;
         if (length > text.mString.size()) length = static_cast<uint32_t>(text.mString.size());
         if (IniHexDecode(text.ToChar(), length, static_cast<uint8_t *>(out))) result = length >> 1;
     }
-    text.Destruct();
     return result;
 }
 
@@ -300,9 +243,8 @@ uint32_t cRZIniFile::GetBinary(const cIGZString &section, const cIGZString &key,
 uint32_t cRZIniFile::GetBinaryAlloc(const cIGZString &section, const cIGZString &key, void **out)
 {
     cRZString text;
-    text.Construct();
     uint32_t result;
-    if (VirtualCall<GetStringFn, kSlotGetString>(this, &section, &key, text.AsInterface())) {
+    if (GetString(section, key, text.AsInterface())) {
         const uint32_t length = static_cast<uint32_t>(text.mString.size());
         auto *block = static_cast<uint8_t *>(::operator new[](length >> 1));
         *out = block;
@@ -318,7 +260,6 @@ uint32_t cRZIniFile::GetBinaryAlloc(const cIGZString &section, const cIGZString 
     } else {
         result = static_cast<uint32_t>(text.mString.size()) >> 1;
     }
-    text.Destruct();
     return result;
 }
 
@@ -329,39 +270,44 @@ bool cRZIniFile::SetBinary(const cIGZString &section, const cIGZString &key, con
     char *hex = static_cast<char *>(::operator new[](size * 2 + 1));
     IniHexEncode(static_cast<const uint8_t *>(data), size, hex);
     hex[size * 2] = 0;
-    cRZString text;
-    text.Construct(hex);
-    const bool result = VirtualCall<SetStringFn, kSlotSetString>(this, &section, &key, text.AsInterface());
-    text.Destruct();
+    cRZString text(hex);
+    const bool result = SetString(section, key, text);
     ::operator delete[](hex);
     return result;
+}
+
+// 0x9c6a0e. The name is copied through cRZString(const cIGZString &), like the original.
+bool cRZIniFile::HasSection(const cIGZString &section)
+{
+    if (!mLoaded && !Load(false)) return false;
+    cRZString lower(section);
+    reinterpret_cast<cRZStringHelpers *>(&lower)->LowerCase();
+    ClearIfDisabled();
+    return mSections.find(*reinterpret_cast<const IniKey *>(&lower)) != mSections.end();
 }
 
 // 0x9c5ef2. Keys keep their case; lines without a key or a value are skipped. A section whose header line cannot
 // be read gives false.
 bool cRZIniFile::ForEachKey(const cIGZString &section, KeyCallback callback, void *context)
 {
-    if (!EnsureLoaded(this)) return false;
-    cRZString lower;
-    lower.Construct(AsRZ(section), 0, 0xffffffff);
+    if (!EnsureLoaded()) return false;
+    cRZString lower(AsRZ(section), 0, 0xffffffff);
     reinterpret_cast<cRZStringHelpers *>(&lower)->LowerCase();
     bool result = false;
-    SectionTable &sections = Sections(this);
+    SectionTable &sections = mSections;
     auto found = sections.find(*reinterpret_cast<const IniKey *>(&lower));
     if (found == sections.end() ||
-        static_cast<uint32_t>(File(this)->SeekToPosition(static_cast<int32_t>(found->second))) >= File(this)->Length()) {
-        ClearIfDisabled(this);
+        static_cast<uint32_t>(mFile->SeekToPosition(static_cast<int32_t>(found->second))) >= mFile->Length()) {
+        ClearIfDisabled();
     } else {
         cRZString key;
-        key.Construct();
         cRZString line;
-        line.Construct();
-        if (!NextLine(this, line)) { // the section's own header line
-            ClearIfDisabled(this);
+        if (!ReadLine(&line)) { // the section's own header line
+            ClearIfDisabled();
         } else {
             std::vector<KeyValue> pairs;
             auto *helpers = reinterpret_cast<cRZIniStringHelpers *>(&line);
-            while (NextLine(this, line)) {
+            while (ReadLine(&line)) {
                 helpers->TrimLeading();
                 if (line.mString.empty() || line.mString[0] == ';') continue;
                 if (line.mString[0] == '[') break;
@@ -376,32 +322,27 @@ bool cRZIniFile::ForEachKey(const cIGZString &section, KeyCallback callback, voi
                 pairs.push_back(entry);
             }
             for (const KeyValue &entry : pairs) callback(entry.key.key.AsInterface(), entry.value.key.AsInterface(), context);
-            ClearIfDisabled(this);
+            ClearIfDisabled();
             result = true;
         }
-        line.Destruct();
-        key.Destruct();
     }
-    lower.Destruct();
     return result;
 }
 
 // 0x9c615f. Each name is the one as written when the second table has it (it always does after a load).
 bool cRZIniFile::ForEachSection(SectionCallback callback, void *context)
 {
-    if (!EnsureLoaded(this)) return false;
+    if (!EnsureLoaded()) return false;
     cRZString unused;
-    unused.Construct();
     {
         std::list<IniKey> names;
-        SecondTable &written = Names(this);
-        for (const auto &entry : Sections(this)) {
+        SecondTable &written = mNames;
+        for (const auto &entry : mSections) {
             auto found = written.find(entry.first);
             names.push_back(found == written.end() ? entry.first : found->second);
         }
         for (const IniKey &name : names) callback(name.key.AsInterface(), unused.AsInterface(), context);
-        ClearIfDisabled(this);
+        ClearIfDisabled();
     }
-    unused.Destruct();
     return true;
 }

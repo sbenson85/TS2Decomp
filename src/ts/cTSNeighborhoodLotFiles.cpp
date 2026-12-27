@@ -1,4 +1,4 @@
-// cTSNeighborhood: adding and removing lots (AddLot slot 61, RemoveLot slot 62; lane CQ).
+// cTSNeighborhood: adding and removing lots (AddLot slot 61, RemoveLot slot 62).
 #include "rz/RZMessageServer.h"
 #include "app/AppInit.h"
 #include "game/game.h"
@@ -21,6 +21,7 @@
 #include "rz/StaticGetters2.h"
 #include "rz/cRZMessage2Standard.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/TSNeighborhoodPaths.h"
 #include "ts/cTSNeighborhood.h"
 #include "ts/cTSNeighborhoodInternal.h"
 
@@ -40,20 +41,13 @@ constexpr uint32_t kLotFlagNotPlaced = 0x20;
 constexpr uint32_t kLotFileOptionQuery = 0x6ced477c;
 constexpr uint32_t kLotFileSegmentType = 0x3b2271bb;
 
-// A message made the way the game does (0x1c03b7 allocates 0x2c bytes, 0x1c033d builds a cRZMessage2Standard) and counted once.
+// A new cRZMessage2Standard (RZMemory), counted once.
 // When the allocation fails the pointer stays null and the caller's first virtual call dereferences it, as in the original.
 struct Message {
     void *object = nullptr;
     Message()
     {
-        auto *raw = static_cast<uint8_t *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-        if (raw) {
-            *reinterpret_cast<const void **>(raw) = GameAddress(cRZMessage2Standard::kVTable);
-            *reinterpret_cast<uint32_t *>(raw + 4) = 0;
-            raw[8] = 0;
-            for (uint32_t offset = 0x0c; offset <= 0x28; offset += 4) *reinterpret_cast<uint32_t *>(raw + offset) = 0;
-        }
-        object = raw;
+        object = new cRZMessage2Standard; // null when the allocation failed
         if (object) As<ifaces::cIGZMessage2Standard>(object)->AddRef();
     }
     Message(const Message &) = delete;
@@ -80,20 +74,19 @@ void NameOf(cRZString &out, ifaces::cITSLotInfo *lot)
 bool LotFileExists(void *owner, ifaces::cITSLotInfo *lot)
 {
     if (!lot || !owner) return false;
-    cRZString directory{GameAddress<void>(cRZString::kVTable), std::string(), 0};
-    // The path of the lot files' directory, from the neighbourhood's file prefix (an original function that only builds strings).
-    OriginalFunction<void(__cdecl *)(void *, cRZString *, uint32_t, uint32_t), 0xc0b232>()(
-        As<ifaces::cITSNeighborhoodInfo>(owner)->GetFilePrefix(), &directory, 1, 0xffffffffu);
+    cRZString directory;
+    BuildNeighborhoodLotsPath(static_cast<const cIGZString *>(As<ifaces::cITSNeighborhoodInfo>(owner)->GetFilePrefix()),
+                              directory.AsInterface(), true, -1);
     return PersistSystem()->HasSegmentForFile(&directory, lot->GetFileName(), 0);
 }
 } // namespace
 
 uint8_t cTSNeighborhood::LoadLots()
 {
-    if (mByteC8) return 1;
+    if (mLotsLoaded) return 1;
     auto *info = As<ifaces::cITSNeighborhoodInfo>(mOwner);
     const uint32_t group = info->AsPersistResource()->GetGroup();
-    mByteC8 = 1;
+    mLotsLoaded = 1;
     ifaces::cITSPersistSystem *persist = PersistSystem();
     struct KeyList : ServiceBlockVector {
         KeyList() { mFirst = mLast = mEnd = nullptr; }
@@ -102,22 +95,22 @@ uint8_t cTSNeighborhood::LoadLots()
     const uint32_t count = persist->ListKeys(&keys, group, kLotRecordType);
     for (uint32_t index = 0; index < count; ++index) {
         Ref loaded;
-        const auto *key = reinterpret_cast<const ::Key16 *>(static_cast<const uint8_t *>(keys.mFirst) + index * 16);
+        const auto *key = reinterpret_cast<const ::Key16 *>(static_cast<const uint8_t *>(keys.mFirst) + index * sizeof(BusinessKey));
         if (!persist->GetResource(key, kLotResourceType, &loaded.object, 0, 0)) continue;
         auto *lot = As<ifaces::cITSLotInfo>(loaded.object);
         const int32_t number = lot->GetLotNumber();
         if (number == 0) continue;
-        if (static_cast<int32_t>(mField6C) <= number) mField6C = static_cast<uint32_t>(number) + 1;
+        if (static_cast<int32_t>(mNextLotNumber) <= number) mNextLotNumber = static_cast<uint32_t>(number) + 1;
         lot->LoadTextsFromResource(number, group);
         auto *baseName = static_cast<cIGZString *>(lot->GetBaseLotInfo()->GetName());
-        cRZString path{GameAddress<void>(cRZString::kVTable), std::string(), 0};
+        cRZString path;
         FormatNumberOf(&path, lot, info); // the lot file name (slot 70)
         lot->SetFileName(&path);
         bool exists = LotFileExists(mOwner, lot);
         if (!exists) {
             // Without a file under that name, the lot's file is "<prefix>_<name>".
-            path.Assign(*static_cast<cIGZString *>(info->GetFilePrefix()));
-            cRZString separator{GameAddress<void>(cRZString::kVTable), std::string("_"), 0};
+            path = *static_cast<cIGZString *>(info->GetFilePrefix());
+            cRZString separator("_");
             path.Append(*separator.AsInterface());
             path.Append(*baseName);
             lot->SetFileName(&path);
@@ -158,7 +151,7 @@ uint8_t cTSNeighborhood::AddLot(void *lotObject)
                                                         std::forward_as_tuple(lotObject));
         mLots.insert(entry);
     }
-    cRZString name{GameAddress<void>(cRZString::kVTable), std::string(), 0};
+    cRZString name;
     NameOf(name, lot);
     {
         NeighborhoodTextEntry entry(*name.AsInterface(), lotObject);
@@ -166,11 +159,11 @@ uint8_t cTSNeighborhood::AddLot(void *lotObject)
     }
     ifaces::cITSGameStateController *gsc = StateController();
     gsc->GetNeighborhoodInfo();   // the answer is not used
-    cRZString path{GameAddress<void>(cRZString::kVTable), std::string(), 0};
+    cRZString path;
     FormatNumberOf(&path, lot, mOwner); // the lot file name (slot 70)
     lot->SetFileName(&path);
-    cRZString option{GameAddress<void>(cRZString::kVTable), std::string(), 0};
-    appinit::CommonImplSlot4(kLotFileOptionQuery, reinterpret_cast<uint32_t>(&option), 1, 0, 0xffffffffu);
+    cRZString option;
+    appinit::GetAppOptionText(kLotFileOptionQuery, &option, 1, 0, 0xffffffffu);
     ifaces::cITSPersistSystem *persist = PersistSystem();
     Ref segment;
     persist->OpenSegment(kLotFileSegmentType, &segment.object, 1, &option, lot->GetFileName(), 1, 1);
@@ -178,9 +171,9 @@ uint8_t cTSNeighborhood::AddLot(void *lotObject)
     Message added;
     added->SetType(kMessageLotAdded);
     added->SetData1(static_cast<uint32_t>(number));
-    // The message holds a new copy of the neighbourhood's file prefix.
+    // The message holds a new copy of the neighbourhood's file prefix (cRZString is hook-shaped, built on operator new).
     cRZString *prefix = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
-    if (prefix) prefix->Construct(*static_cast<cIGZString *>(gsc->GetNeighborhoodInfo()->GetFilePrefix()));
+    prefix->Construct(*static_cast<cIGZString *>(gsc->GetNeighborhoodInfo()->GetFilePrefix()));
     added->SetExtra(prefix);
     server->MessagePost(added.object, 0);
     ifaces::cITSPersistContext *context = gsc->GetPersistContext(kPersistContextBusiness);
@@ -191,7 +184,7 @@ uint8_t cTSNeighborhood::AddLot(void *lotObject)
     key.zero = 0;
     context->DeleteResource(&key);
     As<ifaces::cITSNeighborhoodGroupData>(mSecondOwner)->IndexLot(number);
-    mByteC8 = 1;
+    mLotsLoaded = 1;
     return 1;
 }
 
@@ -212,7 +205,7 @@ uint8_t cTSNeighborhood::RemoveLot(int32_t lotNumber)
     PersistSystem()->ReleaseSegmentsForFile(lot->GetFileName(), 1);
     mLots.erase(found);
     {
-        cRZString name{GameAddress<void>(cRZString::kVTable), std::string(), 0};
+        cRZString name;
         NameOf(name, lot);
         auto indexed = mTexts.find(name);
         if (indexed != mTexts.end()) mTexts.erase(indexed);

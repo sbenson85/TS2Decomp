@@ -12,8 +12,12 @@ int32_t __stdcall OpenWriter(Instance **out, ifaces::cIGZFile *stream, const cha
 // free's answer (1).
 int32_t __stdcall FreeInstance(Instance *instance);
 
-// FSH, EA's shape files (row 1, 0x87dbad..0x87ec26, lane MP; src/gz/GimexFsh.size.cpp). The instance's unknownC is the
-// next frame to write, unknown14 the shape directory the back end reads or fills (still the original's code).
+// 0x87d9d2 (about of the null codec, row 0 and rows 7..49): a description with no file extensions, so that no file name
+// picks the row. Null when the allocation fails.
+About *__stdcall NullAbout();
+
+// FSH, EA's shape files (row 1, 0x87dbad..0x87ec26, lane MP; src/gz/GimexFsh.size.cpp). The instance's frameIndex is the
+// next frame to write, codecData the shape directory the back end reads or fills (still the original's code).
 namespace fsh {
 About *__stdcall NewAbout();                                                      // 0x87dbad
 int32_t __stdcall Probe(ifaces::cIGZFile *stream);                                // 0x87ea4e (is): 100 'ShpF', 0x62 'FntF'
@@ -28,7 +32,10 @@ int32_t __stdcall CloseWriter(Instance *instance);                              
 
 // JPEG through the libjpeg in the image (row 2, 0x87ec26..0x87f790: the glue around the library, which stays the
 // original's).
+TS2_OWNED_STATIC(uint32_t, 10e6944); // set to 1 by the APP13 marker handler when it sees "GIMEXARGB"
+
 namespace jpeg {
+inline uint32_t &AlphaMarkerSeen() { return ts2_rva_10e6944; }
 About *__stdcall NewAbout();                                                      // 0x87ec26
 int32_t __stdcall Probe(ifaces::cIGZFile *stream);                                // 0x87ef8c (is)
 int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *path, int32_t flag); // 0x87efdb
@@ -67,6 +74,14 @@ void __cdecl WriteCallback(void *png, const void *buffer, int32_t count);       
 int32_t __cdecl WriteRows(const Info *info, void *pngInfo, void *png, const uint8_t *pixels, int32_t pitch); // 0x880a68
 int32_t __cdecl IsGrayPalette(const uint8_t *palette, int32_t count);             // 0x880c5d
 } // namespace png
+
+// IJL DLL loader state cells (owned statics, game/owned.h).
+TS2_OWNED_STATIC(void *, 10e6948);  // HMODULE
+TS2_OWNED_STATIC(void *, 10e694c);  // ijlInit
+TS2_OWNED_STATIC(void *, 10e6950);  // ijlRead
+TS2_OWNED_STATIC(void *, 10e6954);  // ijlWrite
+TS2_OWNED_STATIC(void *, 10e6958);  // ijlFree
+TS2_OWNED_STATIC(int32_t, 10e695c); // load state: 0 untried, 1 loaded, -1 failed
 
 // JPEG through Intel's IJL (row 3, 0x87f790..0x880168): the DLL load, about, is, open, info, read, write and close.
 namespace ijl {

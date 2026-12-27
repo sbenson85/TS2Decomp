@@ -7,7 +7,7 @@
 // through its own vtables by the same random sequence of operations, then destroyed by the last Release (cRZUnknownMT's
 // Release through the +4 face's slot 3: the thunk 0xb72f37, the deleting destructor 0xb730f0, the destructor 0xb72b40).
 // Operations (every slot of every face): QueryInterface (0xb7bc70; through the +4 and +0x1c faces the thunks 0xb7bca1 /
-// 0xb7bca9) / AddRef / Release, Init (0xb7aaf0; the factory's last Release seen at the game's operator delete), Shutdown
+// 0xb7bca9) / AddRef / Release, Init (0xb7aaf0; the factory's last Release seen as the free of its 16-byte block), Shutdown
 // (folded 0xb82190), and the cITSSkinCatalog slots 3..47: CountOfType 0xb7a620, TotalCount 0xb7a6a0, MappedId1 / 2 0xb7a7c0 /
 // 0xb7a5a0, AddResource 0xb731d0, RemoveResource 0xb76bb0, Reload 0xb7aff0, ClearAll 0xb81530, FindType1 0xb7d700,
 // FindType1Matching 0xb7da90, FindPropsMatching 0xb7dbf0, FindType2 0xb7d510, FindType2Matching 0xb7d650, HasType2
@@ -21,11 +21,17 @@
 //
 // Every object the catalog reaches is a recording fake (tests/ts_services_fixture.h): entries, their property objects,
 // predicates, sources, resources, the persist manager (cell 0x10faf6c) and the framework's services. Stood in for on both
-// sides (the image's functions, which our code calls through OriginalFunction): EnsureLoaded 0xb74910, LoadSource
+// sides (their own tests: cas_skin_catalog_load.cpp, cas_skin_catalog_helpers.cpp): EnsureLoaded 0xb74910, LoadSource
 // 0xb7b2d0, the ten insert helpers, IndexOfSourceNamed 0xb79f50, SelectSourceAt 0xb81820, IsSourceOpen(index) 0xb7ae10,
 // the global 0xb8feb0; each logs its arguments (the catalog as an offset into it) and returns a drawn value. The game's
 // operator new / delete (0x824632 / 0x824624) are ours, so map nodes either side allocates may be freed by the other's
 // code. The zero GUID (0x4f8e50) is the real one: its static (0x10d9f54) is set per seed, its guard to "built".
+//
+// Narrowed to what the game relies on (AddResource's product): the content registry's FindEntryForResource (slot 13,
+// 0xb58460 -> FindEntryForPath 0xb58540, which stores a word at 0xb58653 before every `al = 1`) answers with a 16-bit
+// index, and the entry's SetProduct (slot 27, 0xb81c10) keeps 16 bits. So the fake registry writes an int16 whenever it
+// and of SetProduct's argument the low half is compared: the original pushes the dword its local holds, whose upper half
+// nobody sets or reads.
 //
 // Left out of the comparison: the seed the constructor hands to cRZRandom::Construct. It is the C runtime's clock()
 // (0xb72612: `call 0x1ba00b`, the image's, which the harness never initialises: it stands in with a constant), and each side
@@ -37,6 +43,7 @@
 // slots that skip null entries); at the end the counts after the destruction.
 #include "code_patch.h"
 #include "difftest.h"
+#include "free_recorder.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -99,10 +106,12 @@ uint32_t LogKeyBool(Obj *, uint32_t *a)
     LogKeyAt(a[0]);
     return 0x100u | Draw(2);
 }
-uint32_t LogKeyResult(Obj *, uint32_t *a) // the persist manager's slot 17: a byte the caller keeps raw
+// The persist manager's slot 17 (0x1e2d60, its only implementer) returns 1 in al. Narrowed from {0, 1, 2, 0x301}: the
+// low byte is 0 or 1 (the caller returns it as its bool); the high bytes stay noise.
+uint32_t LogKeyResult(Obj *, uint32_t *a)
 {
     LogKeyAt(a[0]);
-    static const uint32_t kResults[] = {0, 1, 2, 0x301};
+    static const uint32_t kResults[] = {0, 1, 0x200, 0x301};
     return kResults[Draw(4)];
 }
 uint32_t InstanceTaken(Obj *, uint32_t *a)
@@ -124,11 +133,19 @@ uint32_t FrameworkSlot5(Obj *, uint32_t *a)
     *reinterpret_cast<void **>(uintptr_t(a[2])) = &F(kHolder);
     return 1;
 }
-uint32_t HolderValue(Obj *, uint32_t *a) // slot 13: (key, &value)
+uint32_t HolderValue(Obj *, uint32_t *a) // slot 13: (key, &index), the index written whenever the answer is true
 {
     LogKeyAt(a[0]);
-    if (Draw(2)) *reinterpret_cast<void **>(uintptr_t(a[1])) = &F(kTarget);
-    return 0x100u | Draw(2);
+    static const int16_t kIndexes[] = {0, 1, 0x1234, -1};
+    const int16_t index = kIndexes[Draw(4)];
+    if (Draw(3) == 0) return 0x100;
+    *reinterpret_cast<int16_t *>(uintptr_t(a[1])) = index;
+    return 0x101;
+}
+uint32_t LogProduct(Obj *, uint32_t *a) // slot 27: 16 bits
+{
+    Ev(a[0] & 0xffff);
+    return 0;
 }
 uint32_t ResourceQuery(Obj *, uint32_t *a)
 {
@@ -166,15 +183,16 @@ uint32_t PropsKey(Obj *self, uint32_t *a) // slot 3 of a property object: its ke
 // The manager's slot 20, (kind, id, factory): logged like a generic slot, but the factory (a heap block) by its contents
 // and whether it is the one the previous call got.
 const void *gLastFactory;
-const void *gFactory; // the last factory registered, until freed
-// The game's operator delete: a factory freed (its last Release, game code) is logged.
-void __cdecl GameDelete(void *p, size_t size)
+const void *gFactory; // the last factory registered
+const difftest::FreeRecorder *gInitFrees; // the frees of the Init under way
+size_t gFreesAtRegister; // how many of them came before the last registration
+void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
+// The sizes of the frees of the registered factory's block since its last registration (its last Release): one, 16 bytes.
+void LogFactoryFrees(Blob &b, const difftest::FreeRecorder &frees)
 {
-    if (p && p == gFactory) {
-        Ev(0xdead0000u | uint32_t(size));
-        gFactory = nullptr;
-    }
-    ::operator delete(p);
+    b.push_back(frees.Overflowed());
+    for (size_t i = gFreesAtRegister; i < frees.Count(); ++i)
+        if (gFactory && frees.Pointer(i) == gFactory) b.push_back(0xdead0000u | uint32_t(frees.Size(i)));
 }
 uint32_t __fastcall RegisterFactory(Obj *self, void *, uint32_t kind, uint32_t id, const uint32_t *factory)
 {
@@ -187,8 +205,9 @@ uint32_t __fastcall RegisterFactory(Obj *self, void *, uint32_t kind, uint32_t i
     Ev(factory == gLastFactory);
     gLastFactory = factory;
     gFactory = factory;
-    Ev(factory[0] - P(GameAddress<void>(0)));
-    Ev(factory[1] - P(GameAddress<void>(0)));
+    if (gInitFrees) gFreesAtRegister = gInitFrees->Count();
+    Ev(vtpair::ToGame(factory[0]) - P(GameAddress<void>(0))); // our factory carries our tables (cas_skin_factory.cpp's pairs)
+    Ev(vtpair::ToGame(factory[1]) - P(GameAddress<void>(0)));
     Ev(factory[2]);
     Ev(factory[3] & 0xff);
     return 1;
@@ -295,13 +314,13 @@ void ConfigureFakes(uint32_t seed)
     gLastFactory = nullptr;
     gFactory = nullptr;
     F(kHolder).Set(13, "pp", 0, &HolderValue);
-    F(kHolder).Set(5, "ppd--", 0, &DrawBool);
+    F(kHolder).Set(5, "pdp--", 0, &DrawBool);
     F(kResource).Set(0, "dp", 0, &ResourceQuery);
     F(kResource).Set(3, "p", 0, &ResourceKey);
     F(kResource).Set(4, "p", 0, &LogKeyBool);
     F(kResource).Set(12, 0, 0u);
     F(kResource).Set(15, 0, 0u);
-    F(kResource).Set(27, "p", 0u);
+    F(kResource).Set(27, "x", 0, &LogProduct); // logged by its low half: the upper one is not set (above)
     F(kGrouped).Set(4, 0, r() % 2 ? 0x2c17b74a : r());
     F(kGrouped).Set(6, 0, 0, [](Obj *, uint32_t *) -> uint32_t {
         static const uint32_t kAnswers[] = {1, 0, 2, 0x101};
@@ -324,7 +343,7 @@ void ConfigureFakes(uint32_t seed)
     auto key = [&] { return &gKeys[r() % 8]; };
     for (unsigned e = 0; e < kEntries; ++e) {
         Obj &o = F(kEntry0 + e);
-        o.Set(0, "pd", 0, &DrawBool);
+        o.Set(0, "dp", 0, &DrawBool);
         o.Set(3, 0, &F(kProps0 + e % kProps));
         o.Set(4, 0, key());
         o.Set(5, 0, key());
@@ -519,10 +538,16 @@ void RunOp(Blob &b, Sys *s, unsigned slot, std::mt19937 &r)
         if (ok) b.push_back(Slot<uint32_t>(q, 2));
         break;
     }
-    case 1: // Init
-        gLastFactory = nullptr;
+    case 1: { // Init
+        gLastFactory = gFactory = nullptr;
+        difftest::FreeRecorder frees;
+        gInitFrees = &frees;
         b.push_back(Slot<uint32_t>(primary, 8) & 0xff);
+        frees.Stop();
+        gInitFrees = nullptr;
+        LogFactoryFrees(b, frees);
         break;
+    }
     case 2: b.push_back(Slot<uint32_t>(primary, 9) & 0xff); break; // Shutdown
     case 3: {
         static const uint32_t kTypes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xffffffff};
@@ -589,7 +614,7 @@ void RunOp(Blob &b, Sys *s, unsigned slot, std::mt19937 &r)
         break;
     case 37: { // ApplyEntry: a key of the maps, now and then
         SkinKey key = RandomKey(r, r() % 5 ? kResType[r() % 10] : 0x12345678u);
-        b.push_back(Slot<uint32_t>(face, 37, &key, static_cast<void *>(&F(kTarget)), uint32_t(r())) & 0xff);
+        b.push_back(Slot<uint32_t>(face, 37, &key, uint32_t(r()), static_cast<void *>(&F(kTarget))) & 0xff);
         break;
     }
     case 38:
@@ -686,7 +711,7 @@ Blob RunSide(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals &g
         const unsigned type = 1 + unsigned(r() % 3);
         SkinKey key = RandomKey(r, kResType[type - 1]);
         MapOf(s, type)[key].Assign(nullptr);
-        b.push_back(Slot<uint32_t>(face, 37, &key, static_cast<void *>(&F(kTarget)), 7u) & 0xff);
+        b.push_back(Slot<uint32_t>(face, 37, &key, 7u, static_cast<void *>(&F(kTarget))) & 0xff);
         b.push_back(Slot<uint32_t>(face, 16, &key) & 0xff);
         b.push_back(Slot<uint32_t>(face, 19, &key) & 0xff);
         b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
@@ -710,28 +735,28 @@ DIFF_TEST(SkinCatalog_Run, 0xb72310)
     svcfx::AllocatorScope allocator;
     svcfx::Globals globals;
     globals.Set(svcfx::kPersistCell, &F(kPersist));
-    globals.Set(0x10c9378, &F(kFw)); // the framework (GetServiceObject, src/rz/Singleton_20ddfb.h)
+    globals.Set(0x10c9378, &F(kFw)); // the framework (RZFramework, src/rz/Singleton_20ddfb.h)
     globals.SetWord(0x10d9f64, uint32_t(INT32_MIN)); // the zero GUID's guard: built
     shape::CodePatch gameNew(0x824632, reinterpret_cast<const void *>(&GameNew));
     shape::CodePatch gameDelete(0x824624, reinterpret_cast<const void *>(&GameDelete));
     shape::CodePatch clock(0x1ba00b, reinterpret_cast<const void *>(&ImageClock));
     shape::StandIn random(0x1b8bc8, &cRZRandom::Construct, &StandRandom);
-    shape::CodePatch ensure(0xb74910, reinterpret_cast<const void *>(&StandEnsureLoaded));
-    shape::CodePatch load(0xb7b2d0, reinterpret_cast<const void *>(&StandLoadSource));
-    shape::CodePatch indexOf(0xb79f50, reinterpret_cast<const void *>(&StandIndexOf));
-    shape::CodePatch selectAt(0xb81820, reinterpret_cast<const void *>(&StandSelectAt));
-    shape::CodePatch openAt(0xb7ae10, reinterpret_cast<const void *>(&StandOpenAt));
-    shape::CodePatch forget(0xb8feb0, reinterpret_cast<const void *>(&StandForget));
-    shape::CodePatch insert1(0xb742b0, reinterpret_cast<const void *>(&StandInsert<0xb742b0>));
-    shape::CodePatch insert2(0xb74690, reinterpret_cast<const void *>(&StandInsert<0xb74690>));
-    shape::CodePatch insert3(0xb73ba0, reinterpret_cast<const void *>(&StandInsert<0xb73ba0>));
-    shape::CodePatch insert4(0xb747c0, reinterpret_cast<const void *>(&StandInsert<0xb747c0>));
-    shape::CodePatch insert5(0xb73cd0, reinterpret_cast<const void *>(&StandInsert<0xb73cd0>));
-    shape::CodePatch insert6(0xb73e00, reinterpret_cast<const void *>(&StandInsert<0xb73e00>));
-    shape::CodePatch insert7(0xb73a70, reinterpret_cast<const void *>(&StandInsert<0xb73a70>));
-    shape::CodePatch insert8(0xb736e0, reinterpret_cast<const void *>(&StandInsert<0xb736e0>));
-    shape::CodePatch insert9(0xb73940, reinterpret_cast<const void *>(&StandInsert<0xb73940>));
-    shape::CodePatch insert10(0xb73810, reinterpret_cast<const void *>(&StandInsert<0xb73810>));
+    shape::StandIn ensure(0xb74910, &cTSSkinCatalog::EnsureLoaded, &StandEnsureLoaded);
+    shape::StandIn load(0xb7b2d0, &cTSSkinCatalog::LoadSource, &StandLoadSource);
+    shape::StandIn indexOf(0xb79f50, &cTSSkinCatalog::IndexOfSourceNamed, &StandIndexOf);
+    shape::StandIn selectAt(0xb81820, &cTSSkinCatalog::SelectSourceAt, &StandSelectAt);
+    shape::StandIn openAt(0xb7ae10, &cTSSkinCatalog::IsSourceOpenAt, &StandOpenAt);
+    shape::StandIn forget(0xb8feb0, &DeleteUnusedKeyList, &StandForget);
+    shape::StandIn insert1(0xb742b0, &cTSSkinCatalog::InsertType1, &StandInsert<0xb742b0>);
+    shape::StandIn insert2(0xb74690, &cTSSkinCatalog::InsertType2, &StandInsert<0xb74690>);
+    shape::StandIn insert3(0xb73ba0, &cTSSkinCatalog::InsertType3, &StandInsert<0xb73ba0>);
+    shape::StandIn insert4(0xb747c0, &cTSSkinCatalog::InsertType4, &StandInsert<0xb747c0>);
+    shape::StandIn insert5(0xb73cd0, &cTSSkinCatalog::InsertType5, &StandInsert<0xb73cd0>);
+    shape::StandIn insert6(0xb73e00, &cTSSkinCatalog::InsertType6, &StandInsert<0xb73e00>);
+    shape::StandIn insert7(0xb73a70, &cTSSkinCatalog::InsertType7, &StandInsert<0xb73a70>);
+    shape::StandIn insert8(0xb736e0, &cTSSkinCatalog::InsertType8, &StandInsert<0xb736e0>);
+    shape::StandIn insert9(0xb73940, &cTSSkinCatalog::InsertType9, &StandInsert<0xb73940>);
+    shape::StandIn insert10(0xb73810, &cTSSkinCatalog::InsertType10, &StandInsert<0xb73810>);
     char traceFlag[4];
     svcfx::gTrace = GetEnvironmentVariableA("TS2_TEST_TRACE", traceFlag, sizeof(traceFlag)) != 0;
     for (uint32_t seed = 0; seed < 1500; ++seed) {

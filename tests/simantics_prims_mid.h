@@ -10,6 +10,7 @@
 #include "game/game.h"
 #include "rz/RZAutoRef.h"
 #include "simantics/PrimMid.h"
+#include "scoped_before_run.h"
 
 #include <cmath>
 #include <cstdio>
@@ -367,7 +368,7 @@ void Base(World &w, uint32_t seed, std::mt19937 &r)
     std::memset(w.vtFk, 0, sizeof(w.vtFk));
     std::memset(w.vtSub, 0, sizeof(w.vtSub));
     for (int i = 0; i < 4; ++i) w.sub[i].vt = w.vtSub[i];
-    w.obj.mVTable = w.vtThis;
+    w.obj.mPrimaryFace = w.vtThis;
     w.obj.mSecondary = w.vtSec;
     for (int i = 0; i < kFakes; ++i) w.fk[i].vt = w.vtFk[i];
     w.obj.mContext = &w.fk[0];

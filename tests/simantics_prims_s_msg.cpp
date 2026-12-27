@@ -1,8 +1,9 @@
 // Opcode 0x77, Message (0x59de90). Framework: tests/simantics_prims_s.h.
 //
-// The helper 0x57ea20 (the object filter) is an original callee that runs on both sides. Its kinds 3 and 4 compare
-// positions through cached services the world does not have, so the param byte +4 stays off them; kinds 0 and 1
-// (slots 131 and 36 of the object) and the matching default are covered.
+// The object filter runs as original 0x57ea20 on the image side and as primspatial::SpatialChecks::MatchesMessageFilter
+// on ours. Its kinds 3 and 4 compare positions through cached services the world does not have, so param byte +4 stays
+// off them here; kinds 0 and 1 (slots 131 and 36 of the object) and the matching default are covered (kinds 3 and 4 are
+// covered directly in tests/simantics_spatial_helpers.cpp).
 #include "simantics_prims_s.h"
 
 namespace {
@@ -118,9 +119,8 @@ DIFF_TEST(PrimS_Prim77, 0x59de90)
             return;
         }
     }
-    gBeforeRun = [](World &) { gReadPos = 0; };
+    const ScopedBeforeRun beforeRun(gBeforeRun, [](World &) { gReadPos = 0; });
     Stats st = RunHandler(ctx, "Prim77", 0x59de90, 60000, Build77,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return Self(o)->Prim77(f, p); });
-    gBeforeRun = nullptr;
     if (st.throws < 1000 || st.byRet[0] < 3000 || st.byRet[1] < 3000) ctx.Fail("coverage: %u throws, %u/%u", st.throws, st.byRet[0], st.byRet[1]);
 }

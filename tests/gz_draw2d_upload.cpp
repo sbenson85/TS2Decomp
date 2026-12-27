@@ -137,7 +137,7 @@ uint32_t __fastcall SurfaceLockRect(Surface *self, void *, cSurfaceLock *lock, i
 {
     Log({0x21, Norm(self), uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h), readOnly & 0xff});
     ++self->refs;
-    lock->surface = self;
+    lock->surface = reinterpret_cast<nGZGraphic4::cILockableSurface *>(self); // the fake stands in for the surface
     lock->rect = {x, y, x + w, y + h};
     lock->bits = self->mem.data() + size_t(y) * size_t(self->pitch) + size_t(x) * size_t(self->bpp);
     lock->pitch = self->pitch;
@@ -332,10 +332,10 @@ void Build(World &w, uint32_t seed)
     // the key and the mask the keyed copies work out (so the source pixels can hold the key)
     const uint32_t colourBits = w.argb.red + w.argb.green + w.argb.blue;
     const uint32_t mask = colourBits ? 0xffffffffu >> ((32 - colourBits) & 31) : 0;
-    uint32_t word1c = rng() % 4 == 0 ? 0u : (rng() | 1u);
-    if (rng() % 8 == 0) word1c = 1u << (24 + rng() % 8); // a key set only in the unused byte
-    const uint32_t keyNative = ((((word1c >> 16) & 0xff) * 0x01010101u) ^ (((word1c >> 8) & 0xff) * 0x00010203u) ^
-                                ((word1c & 0xff) * 0x05040302u)) &
+    uint32_t colorKey = rng() % 4 == 0 ? 0u : (rng() | 1u);
+    if (rng() % 8 == 0) colorKey = 1u << (24 + rng() % 8); // a key set only in the unused byte
+    const uint32_t keyNative = ((((colorKey >> 16) & 0xff) * 0x01010101u) ^ (((colorKey >> 8) & 0xff) * 0x00010203u) ^
+                                ((colorKey & 0xff) * 0x05040302u)) &
                                mask;
 
     // the source image: 200 x 220 texels of the buffer's size
@@ -392,7 +392,7 @@ void Build(World &w, uint32_t seed)
     r.width = 200;
     r.height = 200;
     r.buffer = reinterpret_cast<cIGZBuffer *>(&w.buffer);
-    r.word1c = word1c;
+    r.colorKey = colorKey;
     r.columns = columns;
     r.rows = rows;
     r.pool = w.pool;
@@ -408,7 +408,7 @@ void Build(World &w, uint32_t seed)
     AddRange(&w.manip, sizeof w.manip, 0x05000000);
     AddRange(&r, sizeof r, 0x06000000);
     AddRange(w.source.data(), w.source.size(), 0x10000000);
-    AddRange(&w.record.word1c, 4, 0x07000000);
+    AddRange(&w.record.colorKey, 4, 0x07000000);
     for (uint32_t a = 0; a < atlasCount; ++a) {
         AddRange(&w.textures[a], sizeof(Texture), 0x08000000 + a * 0x100);
         AddRange(&w.surfaces[a], sizeof(Surface), 0x09000000 + a * 0x100);
@@ -520,8 +520,9 @@ std::vector<uint32_t> RunKeyed(difftest::Context &ctx, uint32_t seed, bool ours)
     AddRange(s.mem.data(), s.mem.size(), 0x20000000);
     AddRange(own.data(), own.size(), 0x10000000);
     Log({0xe0, width, height, stride, Norm(source)});
+    auto *const lockable = reinterpret_cast<nGZGraphic4::cILockableSurface *>(&s); // the fake's slot layout
     if (ours)
-        D::UploadKeyed32(source, width, height, stride, &s, &rect, key, mask);
+        D::UploadKeyed32(source, width, height, stride, lockable, &rect, key, mask);
     else
         ctx.Original<Keyed32Fn>(0x14dfa0)(source, width, height, stride, &s, &rect, key, mask);
     Log({0xf1, uint32_t(s.refs), Fnv(s.mem)});

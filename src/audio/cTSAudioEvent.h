@@ -19,6 +19,9 @@
 #include "gz/cGZPropertySet.h"
 #include "gz/cIGZAny.h"
 #include "gz/cIGZMessage2Standard.h"
+#include "game/owned.h"
+#include "rz/RZFastFixedAllocators.h"
+#include "rz/cRZCriticalSection.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -82,12 +85,17 @@ static_assert(sizeof(AnyVector3) == 0x10);
 
 } // namespace nGZNumerics
 
+// cTSAudioEvent's pool (operator new / delete) and the lock its operator new and delete hold around it; both built in
+// game by XC static initialisers (app/StaticInitAllocators.cpp).
+TS2_OWNED_STATIC(rz::cRZFastAllocator<rz::pooled::cTSAudioEvent>, 10cc3e8);
+TS2_OWNED_STATIC(cRZCriticalSection, 10cc3f4);
+
 class cTSAudioEvent : public cITSAudioEvent, public cIGZMessage2Standard, public cGZPropertySetUint32 {
 public:
     static constexpr uint32_t kSize = 0x34;
     static constexpr uint32_t kMessageType = 0xdb53383b;
-    static constexpr uint32_t kPool = 0x10cc3e8; // cRZFastAllocator<cTSAudioEvent>
-    static constexpr uint32_t kPoolLock = 0x10cc3f4;
+    static constexpr uint32_t kPool = 0x10cc3e8;     // ts2_rva_10cc3e8's RVA, for tests
+    static constexpr uint32_t kPoolLock = 0x10cc3f4; // ts2_rva_10cc3f4's RVA, for tests
     // The message face's property keys.
     static constexpr uint32_t kData1Key = 0xebd5d033;
     static constexpr uint32_t kData2Key = 0x4bd5d036;
@@ -95,6 +103,8 @@ public:
     static constexpr uint32_t kData4Key = 0x8bd5d03c;
     static constexpr uint32_t kStringKey = 0xebcb7385;
     static constexpr uint32_t kExtraKey = 0x8bcb738c;
+
+    static cITSAudioEvent *__cdecl Create();  // 0x210300: the factory of class 0xcbc79579
 
     explicit cTSAudioEvent(uint32_t eventId); // 0x20ff24
     cTSAudioEvent();                          // 0x20ff8d: event id 0
@@ -185,6 +195,8 @@ private:
     bool HasKey(uint32_t key);
     uint32_t GetWord(uint32_t key);
     void SetWord(uint32_t key, uint32_t value);
+    void *GetPointer(uint32_t key);
+    void SetPointer(uint32_t key, void *value);
 };
 static_assert(sizeof(cTSAudioEvent) == 0x34);
 

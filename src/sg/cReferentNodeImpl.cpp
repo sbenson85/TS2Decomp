@@ -34,8 +34,7 @@ bool cReferentNodeImpl::Ask(uint32_t type, uint32_t arg1, void *data)
 
 void cReferentNodeImpl::Notify(cIObjectGraphNode *outer, uint32_t type, uint32_t arg1, void *data)
 {
-    const uint32_t sender = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(outer));
-    for (auto it = mReferrers.begin(); it != mReferrers.end(); ++it) (*it)->OnEvent(type, arg1, data, sender);
+    for (auto it = mReferrers.begin(); it != mReferrers.end(); ++it) (*it)->OnEvent(type, arg1, data, outer);
 }
 
 void cReferentNodeImpl::Read(cIObjectGraphNode *outer, ifaces::cIGZPersistReader *reader)
@@ -59,7 +58,7 @@ bool cReferentNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cObjectGr
 cPersistTypeInfo *cReferentNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cReferentNode");
-    out->mWord4 = 0;
+    out->mTypeId = 0;
     out->mVersion = kVersion;
     return out;
 }

@@ -5,8 +5,6 @@
 #include "ts/cTSMetaParticlesEffect.h"
 
 #include "compgeom/Rigid.h"
-#include "game/game.h"
-#include "game/vtable.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
 #include "ts/cTSParticlesDescription.h"
@@ -34,12 +32,6 @@ constexpr float kTurn = 0.15915494f; // 1 / 2 pi
 float Around1(float x) { return RandomIn(fx::Sub(1.0f, x), Add(x, 1.0f)); }
 // A subtraction that keeps the first operand's NaN, as subss does.
 float Minus(float a, float b) { return fx::FirstNaN(a, a - b); }
-
-// The visual-effect face of what the owner made (its own slots, as cTSMetaParticlesEffect.cpp's).
-bool Make(void *owner, const char *name, void *effect)
-{
-    return VirtualCall<bool(__thiscall *)(void *, const char *, void *), 14>(owner, name, effect);
-}
 
 } // namespace
 
@@ -100,9 +92,9 @@ void cTSMetaParticlesEffect::InitParticle(cTSMetaParticle *particle)
         else fx::RandomInBox(&at, box);
         *position = at;
 
-        direction.x = RandomIn(d->m38.x, d->m44.x);
-        direction.y = RandomIn(d->m38.y, d->m44.y);
-        direction.z = RandomIn(d->m38.z, d->m44.z);
+        direction.x = RandomIn(d->mDirectionMin.x, d->mDirectionMax.x);
+        direction.y = RandomIn(d->mDirectionMin.y, d->mDirectionMax.y);
+        direction.z = RandomIn(d->mDirectionMin.z, d->mDirectionMax.z);
         speed = Mul(RandomIn(d->mEmitVolume.x, d->mEmitVolume.y), mSpeedScale);
         *velocity = direction;
         const float length2 = Add(Add(Mul(direction.x, direction.x), Mul(direction.y, direction.y)), Mul(direction.z, direction.z));
@@ -141,7 +133,7 @@ void cTSMetaParticlesEffect::InitParticle(cTSMetaParticle *particle)
     }
 
     particle->mSizeVary = Mul(Mul(Around1(d->mSizeVary), mLifeScale), mEvent101[1]);
-    particle->mWord28 = Around1(d->mAlphaVary);
+    particle->mAlphaVary = Around1(d->mAlphaVary);
     particle->mAlpha = Around1(d->mAspectVary);
     particle->mColor.x = Around1(d->mColorVary.x);
     particle->mColor.y = Around1(d->mColorVary.y);
@@ -159,26 +151,26 @@ void cTSMetaParticlesEffect::InitParticle(cTSMetaParticle *particle)
     // The particle's own effect: the description's name, made by the owner, put where the particle is.
     const std::string name = d->mEffect;
     particle->mEffect.Reset();
-    if (Make(mOwner.Get(), name.c_str(), particle->mEffect.Address())) {
-        void *const effect = particle->mEffect.Get();
-        if (mHasSpawnArgument) VirtualCall<void(__thiscall *)(void *, uint32_t, void *), 14>(effect, 1, mSpawnArgument.Get());
+    if (Manager()->CreateVisualEffect(name.c_str(), particle->mEffect.Address())) {
+        nTSSG::cITSVisualEffectFull *const effect = Visual(particle->mEffect);
+        if (mHasSpawnArgument) effect->SetResource(1, mSpawnArgument.Get());
         if (!mNameOverride.mString.mString.empty()) {
             // A string of its own for the effect to keep (nobody here releases it).
             cRZString *const text = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
             text->Construct(mNameOverride.mString, 0, 0xffffffffu);
             text->mRefCount = 0;
-            VirtualCall<void(__thiscall *)(void *, uint32_t, void *), 14>(effect, 0, text);
+            effect->SetResource(0, text);
         }
-        if (mFirstFrame >= 0.0f) VirtualCall<bool(__thiscall *)(void *, uint32_t, void *, void *), 13>(effect, 0xd, &mFirstFrame, reinterpret_cast<void *>(1));
-        VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 9>(effect, &mWorld);
+        if (mFirstFrame >= 0.0f) effect->Event(0xd, &mFirstFrame, 1);
+        effect->UpdateInside(&mWorld);
         EffectsTransform place;
         place.Reset();
         place.translation = *position;
         place.flags |= EffectsTransform::kTranslated;
         ++place.Version();
-        VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 10>(effect, &place);
-        if (!mVisible) VirtualCall<void(__thiscall *)(void *, bool), 8>(effect, true);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 3>(effect, 0);
+        effect->UpdateFrom(&place);
+        if (!mVisible) effect->SetHidden(true);
+        effect->StartEffect(0);
     }
 
     if (!fromPath && (low & kLowWalks)) {

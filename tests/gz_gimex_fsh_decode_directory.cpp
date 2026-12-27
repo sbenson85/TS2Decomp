@@ -63,14 +63,14 @@ bool IsBig(int32_t platform)
     return platform == 5 || platform == 7 || platform == 0xf || platform == 0x11;
 }
 
-uint8_t PickType(std::mt19937 &rng, const std::vector<uint8_t> &list)
+uint8_t PickType(fastrandom::FastMt19937 &rng, const std::vector<uint8_t> &list)
 {
     return list[rng() % list.size()];
 }
 
 // One record of the class `kind` (1 shape, 2 palette, 3 pairs, 4 text, 8 marker); empty when the platform has no type for it or the
 // size the header gives is not reasonable. `pad` extra bytes follow, counted in the length word.
-Buf MakeFshRecord(std::mt19937 &rng, int32_t platform, const Types &types, int kind, bool coded)
+Buf MakeFshRecord(fastrandom::FastMt19937 &rng, int32_t platform, const Types &types, int kind, bool coded)
 {
     if (types.byClass[kind].empty()) return {};
     const bool big = IsBig(platform);
@@ -161,7 +161,7 @@ Buf MakeFshRecord(std::mt19937 &rng, int32_t platform, const Types &types, int k
 }
 
 // A chain of 1..5 records (the last ended by a zero length or by a record of no known class), with a margin of noise after it.
-Buf MakeChain(std::mt19937 &rng, int32_t platform, const Types &types, bool coded, bool plain)
+Buf MakeChain(fastrandom::FastMt19937 &rng, int32_t platform, const Types &types, bool coded, bool plain)
 {
     const bool big = IsBig(platform);
     Buf chain;
@@ -215,7 +215,7 @@ DIFF_TEST(GimexFshDirectory_ExtractRecord, 0x887967)
     using Fn = uint8_t *(__cdecl *)(const uint8_t *, const uint8_t *, int32_t *, int32_t);
     const Fn original = ctx.Original<Fn>(kExtractRecord);
     HeapFakes heap;
-    std::mt19937 rng(0x887967);
+    fastrandom::FastMt19937 rng(0x887967);
     int refpack = 0, blocks = 0, tiny = 0, one = 0;
     for (int round = 0; round < 6000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
@@ -283,7 +283,7 @@ DIFF_TEST(GimexFshDirectory_ParseEntry, 0x8871b5)
     using Fn = int32_t(__cdecl *)(const uint8_t *, const uint8_t *, const uint8_t *, int32_t, const uint8_t *, Entry *, int32_t);
     const Fn original = ctx.Original<Fn>(kParseEntry);
     HeapFakes heap;
-    std::mt19937 rng(0x8871b5);
+    fastrandom::FastMt19937 rng(0x8871b5);
     int successes = 0, palettes = 0, shapes = 0;
     for (int round = 0; round < 12000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
@@ -342,14 +342,14 @@ DIFF_TEST(GimexFshDirectory_ParseEntry, 0x8871b5)
 
 namespace {
 
-uint8_t *AllocFilled(std::mt19937 &rng, uint32_t size)
+uint8_t *AllocFilled(fastrandom::FastMt19937 &rng, uint32_t size)
 {
     uint8_t *block = static_cast<uint8_t *>(FakeAllocate(size));
     RandomFill(rng, block, size);
     return block;
 }
 
-char *AllocName(std::mt19937 &rng)
+char *AllocName(fastrandom::FastMt19937 &rng)
 {
     static const char kChars[] = "abcXYZ019_ ";
     const uint32_t length = rng() % 12;
@@ -360,7 +360,7 @@ char *AllocName(std::mt19937 &rng)
 }
 
 // A directory of 1..4 entries with shapes of 1..4 mipmap levels, all blocks from the recording allocator.
-Directory *MakeDirectory(std::mt19937 &rng, int32_t platform, const Types &types)
+Directory *MakeDirectory(fastrandom::FastMt19937 &rng, int32_t platform, const Types &types)
 {
     const bool big = IsBig(platform);
     const int count = 1 + static_cast<int>(rng() % 4);
@@ -411,7 +411,7 @@ DIFF_TEST(GimexFshDirectory_BuildDirectory, 0x885f9b)
     using Fn = Directory *(__cdecl *)(Directory *, int32_t, uint32_t);
     const Fn original = ctx.Original<Fn>(kBuildDirectory);
     HeapFakes heap;
-    std::mt19937 rng(0x885f9b);
+    fastrandom::FastMt19937 rng(0x885f9b);
     int expanded = 0;
     for (int round = 0; round < 12000; ++round) {
         const int32_t platform = kPlatforms[rng() % (sizeof(kPlatforms) / 4)];
@@ -425,7 +425,7 @@ DIFF_TEST(GimexFshDirectory_BuildDirectory, 0x885f9b)
         std::vector<uint32_t> snap[2], logs[2], raw[2], where[2];
         uint32_t ordinals[2];
         for (int side = 0; side < 2; ++side) {
-            std::mt19937 local(seed);
+            fastrandom::FastMt19937 local(seed);
             ResetHeap(-1);
             Directory *directory = MakeDirectory(local, platform, types);
             gFailAt = failAt;
@@ -492,7 +492,7 @@ void PutLe32(Buf &b, size_t at, uint32_t v)
 }
 
 // A chain that does not come out empty (a platform with no usable shape type gives none).
-Buf MakePlainChain(std::mt19937 &rng, int32_t platform, const Types &types)
+Buf MakePlainChain(fastrandom::FastMt19937 &rng, int32_t platform, const Types &types)
 {
     for (int attempt = 0; attempt < 20; ++attempt) {
         Buf chain = MakeChain(rng, platform, types, true, true);
@@ -502,7 +502,7 @@ Buf MakePlainChain(std::mt19937 &rng, int32_t platform, const Types &types)
 }
 
 // A file of `layout` for `platform`, every entry's records parsing.
-Buf MakeFile(std::mt19937 &rng, int32_t platform, const Types &types, Layout layout, int &entries)
+Buf MakeFile(fastrandom::FastMt19937 &rng, int32_t platform, const Types &types, Layout layout, int &entries)
 {
     const bool big = IsBig(platform);
     entries = 1 + static_cast<int>(rng() % 4);
@@ -581,7 +581,7 @@ DIFF_TEST(GimexFshDirectory_ReadDirectoryStream, 0x887a06)
     HeapFakes heap;
     gGuard = 0x10000; // the builder copies whole padded images out of records that hold less
     struct Restore { ~Restore() { gGuard = kSlack; } } restore;
-    std::mt19937 rng(0x887a06);
+    fastrandom::FastMt19937 rng(0x887a06);
     int perLayout[4] = {0, 0, 0, 0};
     for (int round = 0; round < 6000; ++round) {
         const Layout layout = static_cast<Layout>(rng() % 4);

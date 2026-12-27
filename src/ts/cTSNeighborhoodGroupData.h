@@ -70,8 +70,8 @@ public:
     virtual void MarkDirtyByKey(int32_t key) = 0;              // slot 14
     virtual void *GetByKey(int32_t key) = 0;                   // slot 15
     virtual void *GetById(uint32_t id) = 0;                    // slot 16
-    virtual uint32_t MarkAndQuery(int32_t key) = 0;            // slot 17 (GetLotInventory)
-    virtual uint32_t QueryByKey(int32_t key) = 0;              // slot 18
+    virtual void *MarkAndQuery(int32_t key) = 0;               // slot 17 (GetLotInventory)
+    virtual void *QueryByKey(int32_t key) = 0;                 // slot 18
     virtual uint32_t BeginIteration() = 0;                     // slot 19
     virtual uint32_t Next() = 0;                               // slot 20
     virtual uint32_t NextKey(int32_t key) = 0;                 // slot 21
@@ -137,9 +137,9 @@ public:
     // 0x475340 (slot 16, ret 4): the neighbourhood stored under the id, or null.
     void *GetById(uint32_t id) override;
     // 0x474790 (slot 17, ret 4): marks the key's entry dirty and returns its neighbourhood's slot 37 for the key; 0 when absent.
-    uint32_t MarkAndQuery(int32_t key) override;
+    void *MarkAndQuery(int32_t key) override;
     // 0x475050 (slot 18, ret 4): the key's neighbourhood's slot 57 for the key; 0 when absent.
-    uint32_t QueryByKey(int32_t key) override;
+    void *QueryByKey(int32_t key) override;
     // 0x473b70 (slot 19): points the cursor at the first element of the ordered map and answers Next() (slot 20).
     uint32_t BeginIteration() override;
     // 0x476f70 (slot 20): the value at the cursor (raw pointer), moving on; 0 at the end.
@@ -174,7 +174,7 @@ static_assert(offsetof(cTSNeighborhoodGroupData, mOrdered) == 0x54);
 static_assert(offsetof(cTSNeighborhoodGroupData, mCursor) == 0x5c);
 
 namespace nbgroup {
-constexpr uint32_t kUnknownFace = 4; // the cRZUnknown face's offset
+constexpr uint32_t kRZUnknownOffset = 4; // the cRZUnknown face's offset
 }
 
 // The RVA hooks' targets: old entry points for direct calls and for objects carrying the game's vtables. Each forwards with a
@@ -197,8 +197,8 @@ struct cTSNeighborhoodGroupDataAdapters {
     static void __fastcall MarkDirtyByKey(Self *self, void *, int32_t key);                               // 0x476df0
     static void *__fastcall GetByKey(Self *self, void *, int32_t key);                                    // 0x4753c0
     static void *__fastcall GetById(Self *self, void *, uint32_t id);                                     // 0x475340
-    static uint32_t __fastcall MarkAndQuery(Self *self, void *, int32_t key);                             // 0x474790
-    static uint32_t __fastcall QueryByKey(Self *self, void *, int32_t key);                               // 0x475050
+    static void *__fastcall MarkAndQuery(Self *self, void *, int32_t key);                                // 0x474790
+    static void *__fastcall QueryByKey(Self *self, void *, int32_t key);                                  // 0x475050
     static uint32_t __fastcall BeginIteration(Self *self, void *);                                        // 0x473b70
     static uint32_t __fastcall Next(Self *self, void *);                                                  // 0x476f70
     static uint32_t __fastcall NextKey(Self *self, void *, int32_t key);                                  // 0x475460

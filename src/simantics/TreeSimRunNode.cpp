@@ -2,6 +2,7 @@
 
 #include "game/game.h"
 #include "game/vtable.h"
+#include "gz/cGZAny.h"
 #include "ifaces/GscGate.h"
 #include "ifaces/cIGZPropertySetString.h"
 #include "ifaces/SimServiceHub.h"
@@ -22,15 +23,6 @@ constexpr uint32_t kGateConfigWord = 0x35;     // the gate word the editor's con
 constexpr uint32_t kOpcodeRunTreeByName = 0x1c; // the only opcode with no dispatch entry that RunNode still handles
 constexpr int16_t kErrorUnknownOpcode = 5;
 constexpr uint32_t kNotifyFirstId = 0xac1887e, kNotifySecondId = 0x4bb0d269;
-
-// The value argument of the property notification: a cGZAny<AnyUint32> object (a vtable and the number).
-struct AnyUint32Arg {
-    const void *mVTable;
-    int32_t mValue;
-};
-
-constexpr uint32_t kAnyUint32VTable = 0xd9f534;
-constexpr uint32_t kAnyBaseVTable = 0xd9c654;
 
 // The object that holds a reference from the service until it goes out of scope; the release swallows C++ exceptions
 // like the game's ScopedRef holder does.
@@ -60,18 +52,20 @@ int32_t TreeRunNodeObject::RunNode(void *frame, void *node)
     if (!handled) {
         // Nothing handles the node: only "run tree by name" is left.
         if (nodeIface->GetOpcode() != kOpcodeRunTreeByName) throw kErrorUnknownOpcode;
-        result = static_cast<int32_t>(reinterpret_cast<PrimRObject *>(this)->Prim1C(frame, reinterpret_cast<const PrimParamView *>(param)));
+        result = static_cast<int32_t>(reinterpret_cast<PrimRObject *>(this)->Prim1C(frame,
+                                                                                    reinterpret_cast<const PrimParamView *>(param)));
     }
 
     if (static_cast<uint16_t>(gate->GetWord(kGateConfigWord)) != configBefore) {
         // The configuration flags changed while the node ran: publish them.
         HeldService held;
-        if (void *hub = GetServiceObject()) As<ifaces::SimServiceHub>(hub)->GetSystemService(kNotifyFirstId, kNotifySecondId, &held.mRef.mObject);
+        if (cIGZFrameWork *hub = RZFramework()) As<ifaces::SimServiceHub>(hub)->GetSystemService(kNotifyFirstId,
+                                                                                                 kNotifySecondId, &held.mRef.mObject);
         std::string name("edithConfigFlags");
-        AnyUint32Arg value{GameAddress<void>(kAnyUint32VTable), static_cast<int16_t>(gate->GetWord(kGateConfigWord))};
+        // sign-extended
+        gz::AnyUint32 value{static_cast<uint32_t>(static_cast<int16_t>(gate->GetWord(kGateConfigWord)))};
         // ORIGINAL-BUG: the interface the hub gave is used without a null test.
         As<ifaces::cIGZPropertySetString>(held.mRef.mObject)->SetProperty(&name, &value);
-        value.mVTable = GameAddress<void>(kAnyBaseVTable);
     }
     return result;
 }

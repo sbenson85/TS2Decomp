@@ -10,7 +10,10 @@
 //
 // SG_ImageData_Init: objects from each side's factory (0xab1590, ours Create), random Init 0xab1890 (slot 6) and
 // BuildLevels 0xab1960 on the side's own entries; the object after each, Clone 0xab1390 (slot 3), PixelFormat (slot 33),
-// QueryInterface; then the last Release.
+// QueryInterface; then the count drained through Release until it answers 0, deleting the object (heap blocks left
+// compared). That reaches the image's AddRef 0xab0230 and Release 0xab32b0 (slots 1 and 2; through them cSGResource's
+// 0x5522b0 / 0x556090) on every seed; SG_ImageData_Construct's probe reaches them too (QueryInterface's count before and
+// after), but deletes through the deleting destructor, not Release.
 //
 // SG_ImageData_ReadWrite: Read 0xab23d0 (with ReadLevels 0xab2da0) through the persist reader on generated streams: every
 // version 0-12 and 0xffffffff, sizes and formats, level counts, entry counts, the config's size reduction (found or not,
@@ -721,7 +724,7 @@ void Probe(Run &run, uint8_t *o, std::mt19937 &rng, bool adapters)
         info.mName->Release();
         info.mName->Release();
     }
-    run.Add("type info", {info.mWord4, info.mVersion, count}, name);
+    run.Add("type info", {info.mTypeId, info.mVersion, count}, name);
     run.Add("owner info", {Slot<uint32_t>(vb, 6) - P(o)});
     if (Entries(o) != 0)
         run.Add("pixel format",
@@ -864,7 +867,15 @@ Run RunInit(difftest::Context &ctx, Fakes &fakes, bool game, uint32_t seed)
         }
         Probe(run, o, rng, false);
     }
-    run.Add("released", {Slot<uint32_t>(o, 2)});
+    // Drain the count through slot 2 (Release 0xab32b0) until it answers 0: that Release deletes the object on every
+    // seed, and the heap blocks left after it are compared (each answer on the way too).
+    uint32_t count = Slot<uint32_t>(o, 2);
+    run.Add("released", {count});
+    for (int k = 0; count != 0 && k < 8; ++k) {
+        count = Slot<uint32_t>(o, 2);
+        run.Add("drained", {count});
+    }
+    if (count != 0) ctx.Fail("%s side, seed %u: Release never reached 0 (count %u)", game ? "game" : "our", seed, count);
     counter.Stop();
     run.Add("heap blocks left", {static_cast<uint32_t>(counter.Blocks())});
     EndCounts(run);

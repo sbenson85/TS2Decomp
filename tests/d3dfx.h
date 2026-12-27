@@ -27,6 +27,8 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "vt_pairs.h"
+#include <optional>
 
 namespace d3dfx {
 
@@ -119,7 +121,7 @@ inline uint32_t __fastcall HeldSlot30(void *, void *, uint32_t a)
 // cRZStd's slot 2 (the varargs report LogD3DError makes): the line's fields.
 inline void __cdecl Report(cRZStd *self, const char *category, uint32_t number, const char *format, void *value)
 {
-    drawfx::Note("LogD3DError", {self->mFlags, self->mFirst, self->mSecond, drawfx::P(category), number,
+    drawfx::Note("LogD3DError", {self->mFlags, drawfx::P(self->mFile), self->mLine, drawfx::P(category), number,
                                  drawfx::P(format), drawfx::Norm(drawfx::P(value))});
 }
 } // namespace detail
@@ -141,6 +143,7 @@ public:
         *slot_ = reinterpret_cast<void *>(&detail::Report);
         *service_ = &detail::gService;
         detail::gServiceAnswers.clear();
+        ourSlot_.emplace(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), std::initializer_list<unsigned>{2});
     }
     ~ErrorLog()
     {
@@ -163,6 +166,7 @@ public:
     }
 
     static constexpr uint32_t kServiceRva = 0x10c9378;
+    std::optional<vtpair::MirrorSlots> ourSlot_; // our cRZStd objects reach the same slot 2 through our table
 
 private:
     void **slot_;

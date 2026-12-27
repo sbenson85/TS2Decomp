@@ -1,4 +1,5 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZCOMLibrary.h"
 #include "gz/cIGZString.h"
@@ -54,12 +55,9 @@ public:
     bool Initialize();                                // 0x1458b4: load the module and get its director
 
     bool mInitialized;          // +0x04 (a byte handed out raw by slot 6)
-    uint8_t pad05[3];
     int32_t mRefCount;          // +0x08
     cIGZCOMDirector *mDirector; // +0x0c from the module's export
-    union {
-        cRZString mPath;        // +0x10 (hook-shaped: built and destroyed by hand; std::string at +0x14)
-    };
+    cRZString mPath;            // +0x10 (std::string at +0x14)
     void *mModule;              // +0x30 HMODULE
 };
 static_assert(sizeof(cGZCOMLibrary) == 0x34, "cGZCOMLibrary size");
@@ -105,7 +103,7 @@ public:
     void RealShutdown() override;                                                // slot 10, 0x145be4
     void SetServiceRunning(bool running) override;                               // slot 11, 0x145c1c
     // slot 12, 0x1454e7: callback is bool (__cdecl *)(cIGZCOMLibrary *, void *context); false stops.
-    uint32_t EnumerateLibraries(void *callback, void *context) override;
+    uint32_t EnumerateLibraries(LibraryCallback callback, void *context) override;
     uint32_t EnumerateLibrariesToArray(void **out, uint32_t *count) override;    // slot 13, 0x14548b
 
     // Non-virtual helpers.
@@ -119,17 +117,19 @@ public:
 
     cRZCriticalSection mCritSect;                         // +0x24 (mLock, +0x20, points here)
     bool mInitialized;                                    // +0x2c set by RealInit
-    uint8_t pad2d[3];
-    uint32_t mField30;                                    // +0x30 zero, otherwise unused
+    // Unused: the constructor (0x144e52) zeroes it and nothing in cGZCOM reads or writes it again.
+    uint32_t mUnused30;                             // +0x30
     std::map<uint32_t, cGZCOMClassEntry> mClasses;        // +0x34
     std::set<cGZCOMLibrary> mLibraries;                   // +0x3c ordered by cGZCOMLibrary::operator<
     cGZCOMLibrary *mCurrentLibrary;                       // +0x44 the library InitLibrary is working on
     cIGZFrameWork *mFramework;                            // +0x48 set by RealInit
     cIGZCOMDirector *mDirector;                           // +0x4c GetCOMDirector(), set by RealInit
     cRZRandom mRandom;                                    // +0x50
-    uint8_t pad5c[12];                                    // +0x5c never written
+    // Unused: nothing in cGZCOM touches +0x5c..+0x67, the constructor included.
+    uint8_t mUnused5C[12];                          // +0x5c
     uint32_t mLastGuidTime;                               // +0x68 (time + 1 of the last GUID batch)
-    uint8_t pad6c[4];                                     // +0x6c never written
+    // Unused: nothing in cGZCOM touches +0x6c, the last word of the 0x70-byte allocation.
+    uint8_t mUnused6C[4];                           // +0x6c
 };
 static_assert(sizeof(cGZCOM) == 0x70, "cGZCOM size");
 static_assert(offsetof(cGZCOM, mServiceId) == 0x10, "cGZCOM layout: cRZSystemService at +4");
@@ -169,7 +169,9 @@ struct cGZCOMAdapters {
     static bool __fastcall RealInit(cIGZCOM *self, void *edx);                                        // 0x145b7e
     static void __fastcall RealShutdown(cIGZCOM *self, void *edx);                                    // 0x145be4
     static void __fastcall SetServiceRunning(cIGZCOM *self, void *edx, bool running);                 // 0x145c1c
-    static uint32_t __fastcall EnumerateLibraries(cIGZCOM *self, void *edx, void *callback, void *context); // 0x1454e7
+    // 0x1454e7
+    static uint32_t __fastcall EnumerateLibraries(cIGZCOM *self, void *edx, cIGZCOM::LibraryCallback callback,
+                                                  void *context);
     static uint32_t __fastcall EnumerateLibrariesToArray(cIGZCOM *self, void *edx, void **out, uint32_t *count); // 0x14548b
     static bool __fastcall CanUnloadLibrary(cGZCOM *self, void *edx, cGZCOMLibrary *library);         // 0x1452ff
     static void __fastcall UnloadLibraries(cGZCOM *self, void *edx);                                  // 0x145556
@@ -191,6 +193,13 @@ struct cGZCOMLibraryAdapters {
     static bool __fastcall Initialize(cGZCOMLibrary *self, void *edx);                                // 0x1458b4
 };
 
+// The library APIs under a handler that swallows any exception (0x145602, 0x145637, 0x14567e, 0x1456c0). The three
+// that answer a pointer return false when the call faulted, leaving *out alone.
+void __cdecl GuardedFreeLibrary(void *module);
+bool __cdecl GuardedGetProcAddress(void **out, void *const *module, const char *name);
+bool __cdecl GuardedLoadLibraryA(void **out, const char *name);
+bool __cdecl GuardedLoadLibraryW(void **out, const wchar_t *name);
+
 // 0x1afc9d (__cdecl): converts srcLength units of src (encoding srcEncoding) to the string's own
 // UTF-8 and stores them with the string's FromChar (slot 3). Returns the source units consumed.
 // The same encoding (or -2) is stored as is.
@@ -199,3 +208,9 @@ uint32_t ConvertBytesToString(const void *src, uint32_t srcLength, int32_t srcEn
 // 0x1b139f (__cdecl): the path of the running executable into *str (GetModuleFileNameW looked up
 // once in Kernel32, else the ANSI call); returns the string's length (slot 7).
 uint32_t GetModulePath(cIGZString *str);
+
+// GetModulePath's lookup of GetModuleFileNameW: set once the lookup has run, and the function it found (null when
+// Kernel32 was not loaded). Zero in the image's .bss until the first call.
+using GetModuleFileNameWFunction = uint32_t(__stdcall *)(void *module, wchar_t *path, uint32_t capacity);
+TS2_OWNED_STATIC(bool, 10caeb5);
+TS2_OWNED_STATIC(GetModuleFileNameWFunction, 10caeb8);

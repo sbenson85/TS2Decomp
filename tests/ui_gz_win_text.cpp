@@ -11,6 +11,7 @@
 #include "drawfx.h"
 #include "game/game.h"
 #include "ui/cGZWinText.h"
+#include "vt_pairs.h" // our cGZWin and cRZString tables (vtable pairs) in the byte compares
 
 #include <array>
 #include <cstring>
@@ -83,7 +84,7 @@ uint32_t gChildHead[3];
 uint32_t gChildren[3];
 
 cGZWinText *Obj() { return reinterpret_cast<cGZWinText *>(gBlock); }
-cGZWinTextFace *Face() { return reinterpret_cast<cGZWinTextFace *>(gBlock + 0xf8); }
+cIGZWinText *Face() { return reinterpret_cast<cIGZWinText *>(gBlock + 0xf8); }
 void Set32(uint32_t offset, uint32_t value) { std::memcpy(gBlock + offset, &value, 4); }
 uint32_t Get32(uint32_t offset)
 {
@@ -305,6 +306,13 @@ template <class... A> uint32_t Orig(difftest::Context &ctx, uint32_t rva, void *
     return ctx.Original<uint32_t(__thiscall *)(void *, A...)>(rva)(self, a...);
 }
 
+// Ours as the hook calls it: every argument a caller's whole word, so a bool argument arrives with the caller's upper
+// bytes (and the bytes past 1 Bool() makes), as it does in the game.
+template <class Fn, class... A> uint32_t Hooked(Fn adapter, void *self, A... a)
+{
+    return reinterpret_cast<uint32_t(__fastcall *)(void *, void *, A...)>(adapter)(self, nullptr, a...);
+}
+
 uint32_t Pick(std::mt19937 &rng, std::initializer_list<uint32_t> values)
 {
     if (rng() % 6 == 0) return rng();
@@ -320,9 +328,9 @@ uint32_t Bool(std::mt19937 &rng) { return (rng() & 0xffffff00u) | (rng() % 3 == 
 DIFF_TEST(cGZWinText_QueryInterface, 0x94a382)
 {
     Check(ctx, "QueryInterface", 300, 0xff, [&](bool o, std::mt19937 &r) {
-        const uint32_t riid = Pick(r, {cGZWinText::kIid, 1, 0x212cdc1e});
+        const uint32_t riid = Pick(r, {cIGZWinText::kIID, 1, 0x212cdc1e});
         void *out = nullptr;
-        const uint32_t res = o ? Orig(ctx, 0x94a382, Obj(), riid, &out) : uint32_t(Obj()->QueryInterface(riid, &out));
+        const uint32_t res = o ? Orig(ctx, 0x94a382, Obj(), riid, &out) : uint32_t(cGZWinTextAdapters::QueryInterface(Obj(), nullptr, riid, &out));
         drawfx::Note("out", drawfx::Norm(P(out)));
         return res;
     });
@@ -332,7 +340,7 @@ DIFF_TEST(cGZWinText_DoMessage, 0x949ffd)
 {
     Check(ctx, "DoMessage", 1000, 0xff, [&](bool o, std::mt19937 &r) {
         uint32_t message[4] = {Pick(r, {5, 6, 7, 10, 14, 15, 6000}), r(), r(), r()};
-        const uint32_t res = o ? Orig(ctx, 0x949ffd, Obj(), message) : uint32_t(Obj()->DoMessage(message));
+        const uint32_t res = o ? Orig(ctx, 0x949ffd, Obj(), message) : uint32_t(cGZWinTextAdapters::DoMessage(Obj(), nullptr, reinterpret_cast<cGZMessage *>(message)));
         for (uint32_t w : message) drawfx::Note("message", w);
         return res;
     });
@@ -341,14 +349,14 @@ DIFF_TEST(cGZWinText_DoMessage, 0x949ffd)
 DIFF_TEST(cGZWinText_Activate, 0x94a315)
 {
     Check(ctx, "Activate", 1000, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x94a315, Obj()) : uint32_t(Obj()->Activate());
+        return o ? Orig(ctx, 0x94a315, Obj()) : uint32_t(cGZWinTextAdapters::Activate(Obj(), nullptr));
     });
 }
 
 DIFF_TEST(cGZWinText_Teardown, 0x94a784)
 {
     Check(ctx, "Teardown", 600, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x94a784, Obj()) : uint32_t(Obj()->Teardown());
+        return o ? Orig(ctx, 0x94a784, Obj()) : uint32_t(cGZWinTextAdapters::Teardown(Obj(), nullptr));
     });
 }
 
@@ -379,30 +387,36 @@ DIFF_TEST(cGZWinText_SetArea, 0x94a428)
             break;
         }
         if (o) return Orig(ctx, 0x94a428, Obj(), a[0], a[1], a[2], a[3]);
-        Obj()->SetArea(a[0], a[1], a[2], a[3]);
+        cGZWinTextAdapters::SetArea(Obj(), nullptr, a[0], a[1], a[2], a[3]);
         return 0u;
     });
 }
 
+// SetCaption and SetBackgroundColor end on a tail of cIGZWin slot 105 (Invalidate, 0x93186a), which returns nothing:
+// the original's eax is whatever Invalidate left (IsFlagSet's bool or InvalidateParents' last value). Ours answers
+// true (SetCaption) or nothing (SetBackgroundColor, a void slot), so the result is not compared (narrowed,
+// docs/verification.md); the calls, arguments and bytes are.
 DIFF_TEST(cGZWinText_SetCaption, 0x94a4a0)
 {
-    Check(ctx, "SetCaption", 600, ~0u, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x94a4a0, Obj(), &gStr) : Obj()->SetCaption(&gStr);
+    Check(ctx, "SetCaption", 600, 0, [&](bool o, std::mt19937 &) {
+        return o ? Orig(ctx, 0x94a4a0, Obj(), &gStr) : uint32_t(cGZWinTextAdapters::SetCaption(Obj(), nullptr, reinterpret_cast<const cIGZString *>(&gStr)));
     });
 }
 
 DIFF_TEST(cGZWinText_Draw, 0x94a0bb)
 {
     Check(ctx, "Draw", 2000, 0xff, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x94a0bb, Obj()) : uint32_t(Obj()->Draw());
+        return o ? Orig(ctx, 0x94a0bb, Obj()) : uint32_t(cGZWinTextAdapters::Draw(Obj(), nullptr));
     });
 }
 
 DIFF_TEST(cGZWinText_SetBackgroundColor, 0x94a4cc)
 {
-    Check(ctx, "SetBackgroundColor", 300, ~0u, [&](bool o, std::mt19937 &r) {
+    Check(ctx, "SetBackgroundColor", 300, 0, [&](bool o, std::mt19937 &r) {
         const uint32_t v = r();
-        return o ? Orig(ctx, 0x94a4cc, Obj(), v) : Obj()->SetBackgroundColor(v);
+        if (o) return Orig(ctx, 0x94a4cc, Obj(), v);
+        cGZWinTextAdapters::SetNativeBackgroundColor(Obj(), nullptr, v);
+        return 0u;
     });
 }
 
@@ -410,7 +424,7 @@ DIFF_TEST(cGZWinText_Layout, 0x94a7a9)
 {
     Check(ctx, "Layout", 4000, 0, [&](bool o, std::mt19937 &) {
         if (o) return Orig(ctx, 0x94a7a9, Obj());
-        Obj()->Layout();
+        cGZWinTextAdapters::Layout(Obj(), nullptr);
         return 0u;
     });
 }
@@ -421,7 +435,7 @@ DIFF_TEST(cGZWinText_Measure, 0x94a916)
         int32_t out[4] = {0x5555, 0x5555, 0x5555, 0x5555};
         const uint32_t a = Bool(r), b = Bool(r);
         if (o) Orig(ctx, 0x94a916, Obj(), out, a, b);
-        else Obj()->Measure(out, a, b);
+        else Hooked(&cGZWinTextAdapters::Measure, Obj(), out, a, b);
         NoteRect("out", P(out));
         return 0u;
     });
@@ -434,7 +448,7 @@ DIFF_TEST(cGZWinText_SizeToText, 0x94a064)
 {
     Check(ctx, "SizeToText", 2000, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t a = Bool(r), b = Bool(r);
-        return o ? Orig(ctx, 0x94a064, Face(), a, b) : uint32_t(Face()->SizeToText(a, b));
+        return o ? Orig(ctx, 0x94a064, Face(), a, b) : Hooked(&cGZWinTextAdapters::SizeToText, Face(), a, b);
     });
 }
 
@@ -442,7 +456,7 @@ DIFF_TEST(cGZWinText_SetStyle, 0x94a6ed)
 {
     Check(ctx, "SetStyle", 1000, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t mask = Pick(r, {2, 4, 8, 1, 0x10000000}), on = Bool(r);
-        return o ? Orig(ctx, 0x94a6ed, Face(), mask, on) : uint32_t(Face()->SetStyle(mask, on));
+        return o ? Orig(ctx, 0x94a6ed, Face(), mask, on) : Hooked(&cGZWinTextAdapters::SetStyle, Face(), mask, on);
     });
 }
 
@@ -453,23 +467,26 @@ DIFF_TEST(cGZWinText_SetColorRGB, 0x94a632)
         const uint32_t fontColor = r() % 2 && Get32(0xfc) ? P(&gFont) : 0;
         uint32_t rgb = r() & 0xffffff;
         if (fontColor && r() % 2) rgb = gFont.ret[12 + (index & 1)] ^ 0xff00ff; // the font's own colour
-        return o ? Orig(ctx, 0x94a632, Face(), index, rgb) : uint32_t(Face()->SetColorRGB(index, rgb));
+        return o ? Orig(ctx, 0x94a632, Face(), index, rgb) : uint32_t(cGZWinTextAdapters::SetColorRGB(Face(), nullptr, index, rgb));
     });
 }
 
+// The forwarding slots below (SetColor, SetTextColor, GetTextColor, ResetTextColor, SetFill, IsFilled) are bool slots
+// whose original tail-jumps to the slot it forwards to, so its eax is that slot's whole word; ours answers the bool.
+// Only the low byte is compared (narrowed, docs/verification.md: callers test al).
 DIFF_TEST(cGZWinText_SetColor, 0x94a609)
 {
-    Check(ctx, "SetColor", 300, ~0u, [&](bool o, std::mt19937 &r) {
+    Check(ctx, "SetColor", 300, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t index = Pick(r, {0, 1, 2}), color = r();
-        return o ? Orig(ctx, 0x94a609, Face(), index, color) : Face()->SetColor(index, color);
+        return o ? Orig(ctx, 0x94a609, Face(), index, color) : cGZWinTextAdapters::SetColor(Face(), nullptr, index, color);
     });
 }
 
 DIFF_TEST(cGZWinText_SetTextColor, 0x94a5fb)
 {
-    Check(ctx, "SetTextColor", 200, ~0u, [&](bool o, std::mt19937 &r) {
+    Check(ctx, "SetTextColor", 200, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t color = r();
-        return o ? Orig(ctx, 0x94a5fb, Face(), color) : Face()->SetTextColor(color);
+        return o ? Orig(ctx, 0x94a5fb, Face(), color) : cGZWinTextAdapters::SetTextColor(Face(), nullptr, color);
     });
 }
 
@@ -478,7 +495,7 @@ DIFF_TEST(cGZWinText_GetColorRGB, 0x94a2d1)
     Check(ctx, "GetColorRGB", 400, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t index = Pick(r, {0, 1, 2});
         uint32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x94a2d1, Face(), index, &out) : uint32_t(Face()->GetColorRGB(index, &out));
+        const uint32_t res = o ? Orig(ctx, 0x94a2d1, Face(), index, &out) : uint32_t(cGZWinTextAdapters::GetColorRGB(Face(), nullptr, index, &out));
         drawfx::Note("out", out);
         return res;
     });
@@ -489,7 +506,7 @@ DIFF_TEST(cGZWinText_GetColor, 0x94a292)
     Check(ctx, "GetColor", 400, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t index = Pick(r, {0, 1, 2});
         uint32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x94a292, Face(), index, &out) : uint32_t(Face()->GetColor(index, &out));
+        const uint32_t res = o ? Orig(ctx, 0x94a292, Face(), index, &out) : uint32_t(cGZWinTextAdapters::GetColor(Face(), nullptr, index, &out));
         drawfx::Note("out", out);
         return res;
     });
@@ -497,9 +514,9 @@ DIFF_TEST(cGZWinText_GetColor, 0x94a292)
 
 DIFF_TEST(cGZWinText_GetTextColor, 0x94a284)
 {
-    Check(ctx, "GetTextColor", 200, ~0u, [&](bool o, std::mt19937 &) {
+    Check(ctx, "GetTextColor", 200, 0xff, [&](bool o, std::mt19937 &) {
         uint32_t out = 0x5555;
-        return o ? Orig(ctx, 0x94a284, Face(), &out) : Face()->GetTextColor(&out);
+        return o ? Orig(ctx, 0x94a284, Face(), &out) : cGZWinTextAdapters::GetTextColor(Face(), nullptr, &out);
     });
 }
 
@@ -509,29 +526,29 @@ DIFF_TEST(cGZWinText_ResetColor, 0x949fb9)
         // The original reads the font without a null check: only called with one.
         Set32(0xfc, P(&gFont));
         const uint32_t index = Pick(r, {0, 1, 2});
-        return o ? Orig(ctx, 0x949fb9, Face(), index) : Face()->ResetColor(index);
+        return o ? Orig(ctx, 0x949fb9, Face(), index) : cGZWinTextAdapters::ResetColor(Face(), nullptr, index);
     });
 }
 
 DIFF_TEST(cGZWinText_ResetTextColor, 0x949ff5)
 {
-    Check(ctx, "ResetTextColor", 200, ~0u, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x949ff5, Face()) : Face()->ResetTextColor();
+    Check(ctx, "ResetTextColor", 200, 0xff, [&](bool o, std::mt19937 &) {
+        return o ? Orig(ctx, 0x949ff5, Face()) : cGZWinTextAdapters::ResetTextColor(Face(), nullptr);
     });
 }
 
 DIFF_TEST(cGZWinText_SetFill, 0x94a492)
 {
-    Check(ctx, "SetFill", 200, ~0u, [&](bool o, std::mt19937 &r) {
+    Check(ctx, "SetFill", 200, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t on = r();
-        return o ? Orig(ctx, 0x94a492, Face(), on) : Face()->SetFill(on);
+        return o ? Orig(ctx, 0x94a492, Face(), on) : Hooked(&cGZWinTextAdapters::SetFill, Face(), on);
     });
 }
 
 DIFF_TEST(cGZWinText_IsFilled, 0x94a37a)
 {
-    Check(ctx, "IsFilled", 200, ~0u, [&](bool o, std::mt19937 &) {
-        return o ? Orig(ctx, 0x94a37a, Face()) : Face()->IsFilled();
+    Check(ctx, "IsFilled", 200, 0xff, [&](bool o, std::mt19937 &) {
+        return o ? Orig(ctx, 0x94a37a, Face()) : cGZWinTextAdapters::IsFilled(Face(), nullptr);
     });
 }
 
@@ -539,7 +556,7 @@ DIFF_TEST(cGZWinText_SetFont, 0x94a4e6)
 {
     Check(ctx, "SetFont", 1500, 0xff, [&](bool o, std::mt19937 &r) {
         void *font = r() % 3 == 0 ? nullptr : r() % 2 ? static_cast<void *>(&gFont) : &gOtherFont;
-        return o ? Orig(ctx, 0x94a4e6, Face(), font) : uint32_t(Face()->SetFont(font));
+        return o ? Orig(ctx, 0x94a4e6, Face(), font) : uint32_t(cGZWinTextAdapters::SetFont(Face(), nullptr, static_cast<cIGZFont *>(font)));
     });
 }
 
@@ -547,7 +564,7 @@ DIFF_TEST(cGZWinText_SetFontID, 0x94a576)
 {
     Check(ctx, "SetFontID", 600, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t id = r() % 3 ? r() : 0;
-        return o ? Orig(ctx, 0x94a576, Face(), id) : uint32_t(Face()->SetFontID(id));
+        return o ? Orig(ctx, 0x94a576, Face(), id) : uint32_t(cGZWinTextAdapters::SetFontID(Face(), nullptr, id));
     });
 }
 
@@ -555,7 +572,7 @@ DIFF_TEST(cGZWinText_GetFontID, 0x94a23c)
 {
     Check(ctx, "GetFontID", 200, 0xff, [&](bool o, std::mt19937 &) {
         uint32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x94a23c, Face(), &out) : uint32_t(Face()->GetFontID(&out));
+        const uint32_t res = o ? Orig(ctx, 0x94a23c, Face(), &out) : uint32_t(cGZWinTextAdapters::GetFontID(Face(), nullptr, &out));
         drawfx::Note("out", out);
         return res;
     });
@@ -565,7 +582,7 @@ DIFF_TEST(cGZWinText_SetAlignment, 0x94a3bb)
 {
     Check(ctx, "SetAlignment", 1500, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t a = r() % 4 == 0 ? Get32(0x124) : Pick(r, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
-        return o ? Orig(ctx, 0x94a3bb, Face(), a) : uint32_t(Face()->SetAlignment(a));
+        return o ? Orig(ctx, 0x94a3bb, Face(), a) : uint32_t(cGZWinTextAdapters::SetAlignment(Face(), nullptr, a));
     });
 }
 
@@ -573,7 +590,7 @@ DIFF_TEST(cGZWinText_GetAlignment, 0x94a22e)
 {
     Check(ctx, "GetAlignment", 200, 0xff, [&](bool o, std::mt19937 &) {
         uint32_t out = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x94a22e, Face(), &out) : uint32_t(Face()->GetAlignment(&out));
+        const uint32_t res = o ? Orig(ctx, 0x94a22e, Face(), &out) : uint32_t(cGZWinTextAdapters::GetAlignment(Face(), nullptr, &out));
         drawfx::Note("out", out);
         return res;
     });
@@ -583,7 +600,7 @@ DIFF_TEST(cGZWinText_SetMargins, 0x94a5bd)
 {
     Check(ctx, "SetMargins", 1000, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t x = r(), y = r();
-        return o ? Orig(ctx, 0x94a5bd, Face(), x, y) : uint32_t(Face()->SetMargins(int8_t(x), int8_t(y)));
+        return o ? Orig(ctx, 0x94a5bd, Face(), x, y) : Hooked(&cGZWinTextAdapters::SetMargins, Face(), int32_t(x), int32_t(y));
     });
 }
 
@@ -591,7 +608,7 @@ DIFF_TEST(cGZWinText_GetMargins, 0x94a252)
 {
     Check(ctx, "GetMargins", 200, 0xff, [&](bool o, std::mt19937 &) {
         int8_t x = 0x55, y = 0x55;
-        const uint32_t res = o ? Orig(ctx, 0x94a252, Face(), &x, &y) : uint32_t(Face()->GetMargins(&x, &y));
+        const uint32_t res = o ? Orig(ctx, 0x94a252, Face(), &x, &y) : uint32_t(cGZWinTextAdapters::GetMargins(Face(), nullptr, &x, &y));
         drawfx::Note("x", uint32_t(x));
         drawfx::Note("y", uint32_t(y));
         return res;
@@ -602,7 +619,7 @@ DIFF_TEST(cGZWinText_SetExtra, 0x94a6da)
 {
     Check(ctx, "SetExtra", 200, 0xff, [&](bool o, std::mt19937 &r) {
         const uint32_t a = r(), b = r();
-        return o ? Orig(ctx, 0x94a6da, Face(), a, b) : uint32_t(Face()->SetExtra(int8_t(a), int8_t(b)));
+        return o ? Orig(ctx, 0x94a6da, Face(), a, b) : Hooked(&cGZWinTextAdapters::SetExtra, Face(), int32_t(a), int32_t(b));
     });
 }
 
@@ -610,7 +627,7 @@ DIFF_TEST(cGZWinText_GetExtra, 0x94a2fe)
 {
     Check(ctx, "GetExtra", 200, 0xff, [&](bool o, std::mt19937 &) {
         int8_t a = 0x55, b = 0x55;
-        const uint32_t res = o ? Orig(ctx, 0x94a2fe, Face(), &a, &b) : uint32_t(Face()->GetExtra(&a, &b));
+        const uint32_t res = o ? Orig(ctx, 0x94a2fe, Face(), &a, &b) : uint32_t(cGZWinTextAdapters::GetExtra(Face(), nullptr, &a, &b));
         drawfx::Note("a", uint32_t(a));
         drawfx::Note("b", uint32_t(b));
         return res;
@@ -621,7 +638,7 @@ DIFF_TEST(cGZWinText_SetFrame, 0x94a5db)
 {
     Check(ctx, "SetFrame", 300, ~0u, [&](bool o, std::mt19937 &r) {
         const uint32_t on = Bool(r), color = r();
-        return o ? Orig(ctx, 0x94a5db, Face(), on, color) : Face()->SetFrame(on, color);
+        return o ? Orig(ctx, 0x94a5db, Face(), on, color) : Hooked(&cGZWinTextAdapters::SetFrame, Face(), on, color);
     });
 }
 
@@ -630,7 +647,7 @@ DIFF_TEST(cGZWinText_GetFrame, 0x94a269)
     Check(ctx, "GetFrame", 300, ~0u, [&](bool o, std::mt19937 &) {
         uint8_t on = 0x55;
         uint32_t color = 0x5555;
-        const uint32_t res = o ? Orig(ctx, 0x94a269, Face(), &on, &color) : P(Face()->GetFrame(&on, &color));
+        const uint32_t res = o ? Orig(ctx, 0x94a269, Face(), &on, &color) : P(cGZWinTextAdapters::GetFrame(Face(), nullptr, &on, &color));
         drawfx::Note("on", on);
         drawfx::Note("color", color);
         return drawfx::Norm(res);
@@ -675,7 +692,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
                 [&] { Build(seed); },
                 [&] {
                     std::mt19937 rng(seed * 2654435761u + 7);
-                    const uint32_t result = origCtor ? Orig(ctx, 0x949ed1, Obj()) : P(Obj()->Construct());
+                    const uint32_t result = origCtor ? Orig(ctx, 0x949ed1, Obj()) : P(cGZWinTextAdapters::Construct(Obj(), nullptr));
                     drawfx::Note("result", drawfx::Norm(result));
                     std::memcpy(afterCtor[side], gBlock, kBlock);
                     Set32(0xfc, rng() % 2 ? P(&gFont) : 0);
@@ -684,7 +701,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
                     // cGZWin SetFlag (0x932c88) reaches it through 0x931743 without a null check.
                     Set32(0x04, P(&gWm));
                     if (origDtor) Orig(ctx, 0x949f68, Obj());
-                    else Obj()->Destruct();
+                    else cGZWinTextAdapters::Destruct(Obj(), nullptr);
                     drawfx::Note("font.refs", uint32_t(gFont.refs));
                     std::memcpy(afterDtor[side], gBlock, kBlock);
                 });
@@ -696,7 +713,7 @@ void Lifetime(difftest::Context &ctx, const char *what, bool ctor0, bool ctor1, 
         for (int pass = 0; pass < 2 && !failed; ++pass) {
             const uint8_t(*a)[kBlock] = pass == 0 ? afterCtor : afterDtor;
             for (uint32_t i = 0; i < kBlock; ++i)
-                if (!HeapWord(i) && a[0][i] != a[1][i]) {
+                if (!HeapWord(i) && a[0][i] != a[1][i] && !vtpair::Same(vtpair::WordAt(a[0], i & ~3u), vtpair::WordAt(a[1], i & ~3u))) {
                     ctx.Fail("%s seed %u: after the %s, object byte +%#x differs: orig %02x ours %02x", what, seed,
                              pass == 0 ? "constructor" : "destructor", i, a[0][i], a[1][i]);
                     failed = true;
@@ -731,9 +748,9 @@ DIFF_TEST(cGZWinText_DeletingDestructor, 0x949f97)
                         std::memcpy(static_cast<void *>(text), gBlock, cGZWinText::kSize);
                         drawfx::AddRange(text, cGZWinText::kSize, kBlockTag);
                     }
-                    text->Construct();
+                    cGZWinTextAdapters::Construct(text, nullptr);
                     const uint32_t result =
-                        side == 0 ? Orig(ctx, 0x949f97, text, flags) : P(text->DeletingDestructor(flags));
+                        side == 0 ? Orig(ctx, 0x949f97, text, flags) : P(cGZWinTextAdapters::DeletingDestructor(text, nullptr, flags));
                     drawfx::Note("result is this", result == P(text));
                 });
             logs[side] = std::move(out.first);

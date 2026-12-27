@@ -12,7 +12,7 @@ using namespace convex;
 
 BoundBox *Sphere::BoxInFrame(BoundBox *out, const AffineTransform3 *frame) const
 {
-    if (!(frame->mUnknown0 & 0x18)) {
+    if (!(frame->mFlags & 0x18)) {
         const float s = Stored(Mul87(ScaleOf(*frame), radius));
         const Vec3 centre = OffsetOf(*frame);
         out->max = {AddS(centre.x, s), AddS(centre.y, s), AddS(centre.z, s)};
@@ -54,6 +54,11 @@ Vec3 *Sphere::SupportAlong(Vec3 *out, const Vec3 *vector) const
 
 // ---- the cone (lane PR) ----
 
+double Cone::Height() const
+{
+    return Add87(static_cast<double>(height), static_cast<double>(height));
+}
+
 BoundBox *Cone::BoxInFrame(BoundBox *out, const AffineTransform3 *frame) const
 {
     BoundBox box;
@@ -90,7 +95,7 @@ Vec3 *Cone::SupportAlong(Vec3 *out, const Vec3 *vector) const
     const float s = AddS(MulS(v.x, v.x), MulS(v.y, v.y));
     const float zz = MulS(v.z, v.z);
     if (v.z > 0.0f) { // comiss v.z, 0; jbe skips on <= or unordered
-        const float twice = Stored(Add87(static_cast<double>(height), static_cast<double>(height)));
+        const float twice = Stored(Height());
         const float q = DivS(MulS(AddS(zz, s), r2), AddS(MulS(twice, twice), r2));
         if (zz > q) { // the direction is steep enough to land on the apex
             *out = {0.0f, 0.0f, height};

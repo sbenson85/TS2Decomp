@@ -27,13 +27,15 @@ struct FwRefList : std::list<FwRef> {
     using Node = std::_List_node<FwRef, void *>;
     using NodeAlloc = std::allocator<Node>;
     using EmplaceOp = std::_List_node_emplace_op2<NodeAlloc>;
+    // The emplace guard, reached through its out-of-line constructor and destructor.
+    struct EmplaceOpAccess : EmplaceOp {
+        // 0x141503 (ret 8): the constructor: a 12-byte node from `alloc`, its value a copy of `value` (AddRef on a
+        // non-null object); the links are left unset. Called on raw storage; returns the guard.
+        EmplaceOpAccess *Construct(NodeAlloc &alloc, const FwRef &value);
+        // 0x141f0c: the destructor: a node still held has its value destroyed (Release) and is freed.
+        void Destroy();
+    };
 };
-// 0x141503 (ret 8): the emplace guard's constructor: a 12-byte node from `alloc`, its value a copy of `value`
-// (AddRef on a non-null object); the links are left unset. Returns the guard.
-FwRefList::EmplaceOp *__fastcall ConstructFwRefEmplaceOp(FwRefList::EmplaceOp *self, void *edx, FwRefList::NodeAlloc &alloc,
-                                                        const FwRef &value);
-// 0x141f0c: the guard's destructor: a node still held has its value destroyed (Release) and is freed.
-void __fastcall DestroyFwRefEmplaceOp(FwRefList::EmplaceOp *self);
 
 using FwServiceMap = std::unordered_map<uint32_t, FwRef>;
 // ---- the block pools' region map (RZRegionMap) ----------------------------------------------------------------------
@@ -47,12 +49,13 @@ struct RegionMapAccess : RZRegionMap {
     // 0x1bdc30 (ret 4 plus the hidden result): insert(value): {the node holding value's key, whether it was inserted};
     // length_error at max_size() (0xaaaaaaa). The only caller is the library's 35-byte insert wrapper 0x1bdcc2.
     std::pair<Node *, bool> Emplace(const value_type &value);
+    // The insert's temporary-node guard.
+    struct TempNodeAccess : TempNode {
+        // 0x1bdbc9 (ret 0xc): the constructor, on raw storage: a 24-byte node from the process heap holding a copy of
+        // value, its three links set to `head`, red, not the nil node. Returns the guard.
+        TempNodeAccess *Construct(NodeAlloc &alloc, Node *head, const value_type &value);
+    };
 };
-// 0x1bdbc9 (ret 0xc): the insert's temporary node: a 24-byte node from the process heap holding a copy of value, its
-// three links set to `head`, red, not the nil node. Returns the guard.
-RegionMapAccess::TempNode *__fastcall ConstructRegionMapTempNode(RegionMapAccess::TempNode *self, void *edx,
-                                                                RegionMapAccess::NodeAlloc &alloc, RegionMapAccess::Node *head,
-                                                                const RegionMapAccess::value_type &value);
 // 0x1be421 (__cdecl): ProcessHeapAllocator::allocate as the containers call it, with the byte count:
 // HeapAlloc(GetProcessHeap(), 0, bytes).
 void *__cdecl ProcessHeapAllocate(size_t bytes);
@@ -70,8 +73,12 @@ using FwPriorityMap = std::multimap<int32_t, FwServiceEntry>;          // cGZFra
 using FwPriorityPair = FwPriorityMap::value_type;                       // std::pair<const int32_t, FwServiceEntry>, 12 bytes
 // 0x1421bb / 0x1421e1 (ret 4): the elements' destructors as the node frees call them, in the scalar-deleting form:
 // the reference released (slot 2, when non-null), then with flags & 1 the 8 / 12 bytes freed. Return the element.
-FwServicePair *__fastcall DeleteFwServicePair(FwServicePair *self, void *edx, uint32_t flags);
-FwPriorityPair *__fastcall DeleteFwPriorityPair(FwPriorityPair *self, void *edx, uint32_t flags);
+struct FwServicePairAccess : FwServicePair {
+    FwServicePairAccess *Delete(uint32_t flags);
+};
+struct FwPriorityPairAccess : FwPriorityPair {
+    FwPriorityPairAccess *Delete(uint32_t flags);
+};
 // The node frees (__cdecl (node allocator, node)): the element destroyed, then the node freed.
 // 0x1419c3: unordered_map<uint32_t, FwRef>'s 16-byte list node.
 void __cdecl FreeFwServiceMapNode(std::allocator<FwServiceMapAccess::Node> &alloc, FwServiceMapAccess::Node *node);

@@ -394,7 +394,8 @@ DIFF_TEST(StringSet_WriteStrings, 0x1ef4e0)
                         set->mStrings[5].PushBackAny(extra);
                         set->mComments[9].PushBackAny(extra);
                     }
-                    const bool result = ours ? set->WriteStrings(&gOut) : ctx.Original<bool(__thiscall *)(cTSStringSet *, void *)>(0x1ef4e0)(set, &gOut);
+                    const bool result = ours ? set->WriteStrings(reinterpret_cast<ifaces::cIGZOStream *>(&gOut))
+                                             : ctx.Original<bool(__thiscall *)(cTSStringSet *, void *)>(0x1ef4e0)(set, &gOut);
                     return std::string(result ? "true" : "false");
                 });
             }
@@ -423,7 +424,7 @@ DIFF_TEST(StringSet_Commit, 0x1ee510)
 DIFF_TEST(StringSet_OpenResourceRecord, 0x1ec1c0)
 {
     Fixture fixture(ctx);
-    using Fn = bool(__cdecl *)(const uint32_t *, void **);
+    using Fn = bool(__cdecl *)(const uint32_t *, cITSPersistDBRecord **);
     int scenario = 0;
     const Bytes record = MakeRecord("resource", PayloadFFFD({{1, "x", "y"}}));
     for (bool manager : {true, false})
@@ -441,10 +442,10 @@ DIFF_TEST(StringSet_OpenResourceRecord, 0x1ec1c0)
                             config.record = record;
                             config.serialPayload.assign(payloadSize, 0x7c);
                             Compare(ctx, fixture, "OpenResourceRecord", scenario++, config, Key(), [&](cTSStringSet *, bool ours) {
-                                void *out = reinterpret_cast<void *>(uintptr_t(0x5555aaaa));
+                                cITSPersistDBRecord *out = reinterpret_cast<cITSPersistDBRecord *>(uintptr_t(0x5555aaaa));
                                 const uint32_t key[4] = {1, 2, 3, 4};
                                 const bool result = ours ? cTSStringSet::OpenResourceRecord(key, &out) : ctx.Original<Fn>(0x1ec1c0)(key, &out);
-                                const char *which = out == &gRecord ? "record" : out == &gNewRecord ? "new" : uintptr_t(out) == 0x5555aaaa ? "unchanged" : "other";
+                                const char *which = static_cast<void *>(out) == &gRecord ? "record" : static_cast<void *>(out) == &gNewRecord ? "new" : uintptr_t(out) == 0x5555aaaa ? "unchanged" : "other";
                                 return std::string(result ? "true " : "false ") + which;
                             });
                         }

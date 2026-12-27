@@ -20,6 +20,7 @@ NamePoolStorage &Storage(NamePool *pool) { return *reinterpret_cast<NamePoolStor
 const NamePoolStorage &Storage(const NamePool *pool) { return *reinterpret_cast<const NamePoolStorage *>(pool); }
 
 cIShaderName *EntryAt(char *base, uint32_t offset) { return reinterpret_cast<cIShaderName *>(base + offset); }
+const cIShaderName *EntryAt(const char *base, uint32_t offset) { return reinterpret_cast<const cIShaderName *>(base + offset); }
 
 } // namespace
 
@@ -69,7 +70,7 @@ void NamePool::Assign(const NamePool *src)
     const NamePoolStorage &from = Storage(src);
     s.chars.reserve(from.chars.size());
     s.offsets.reserve(from.offsets.size());
-    for (uint32_t i = 0; i < src->Count(); ++i) Add(reinterpret_cast<const cIShaderName *>(static_cast<uintptr_t>(src->At(i))));
+    for (const uint32_t offset : from.offsets) Add(EntryAt(from.chars.data(), offset));
 }
 
 // 0xc63120

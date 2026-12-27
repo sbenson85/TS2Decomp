@@ -25,7 +25,7 @@
 // texture and string pool singletons 0xacc040 / 0xade2e0 / 0xadf8b0 (the material manager's getter ours since lane RD,
 // the pool's since lane OX), the material parser's constructor 0xacec90 (ours since lane RH; both are stood in; lays
 // out the parser's vbptrs and faces in the block Init allocates), and the COM getter 0x1ae18d (ours,
-// GetDirectorFrameworkObject; a COM fake answering the four class ids). The framework and the resource manager are
+// GZCOM; a COM fake answering the four class ids). The framework and the resource manager are
 // sgfx's (gResources; the framework's AddToTick / RemoveFromTick and the manager's slot 45 log).
 //
 // Left out of the word comparison (NoteSystem): words 0-2 (the vtables, each side's own) and word 8, the set's head (a
@@ -279,8 +279,8 @@ struct Stands {
     shape::StandIn textures{0xade2e0, &nGZSceneGraph::cTextureManager::Get, &StandTextures}; // ours since lane SE
     shape::StandIn strings{0xadf8b0, &cStringPool::Instance, &StandStrings}; // ours since lane OX
     shape::CodePatch parser{0xacec90, shape::CodeOf(&StandParser)};
-    shape::CodePatch ourParser{shape::MemberCode(&nGZSceneGraph::cMaterialParser::Construct), shape::CodeOf(&StandParser)};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::CodePatch ourParser{const_cast<uint8_t *>(&AN_cMaterialParser_Constructor), shape::CodeOf(&StandParser)};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
 };
 
 void Build(uint32_t seed, drawfx::Cells &cells)

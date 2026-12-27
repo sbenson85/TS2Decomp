@@ -24,13 +24,44 @@ constexpr int kMaxDepth = 40;
 constexpr uint32_t kMaxWindows = 20000;
 constexpr size_t kMaxCaption = 80;
 
-// What the dump may assume about an object: the host checks the vtable lies in the image and has RTTI, the tests that
-// it is one of their fakes. Both only read memory.
+// What the dump may assume about an object: the host checks the vtable lies in either the game image or our module and
+// has MSVC x86 RTTI, the tests that it is one of their fakes. Both only read memory.
 struct Probe {
     bool (*isWindow)(const void *object);     // safe to call the slots above on it
     std::string (*className)(const void *object);
     std::string (*caption)(const void *object) = nullptr; // the window's caption, "" if none; null: not dumped
 };
+
+// A mapped module's [base, base + size) address range for guarded RTTI checks (both the game image and our host
+// executable carry MSVC x86 RTTI once a window class becomes a real C++ class in ts2core).
+struct Module {
+    uintptr_t base = 0;
+    uint32_t size = 0;
+
+    bool Contains(const void *p, uint32_t minOffset = 0) const
+    {
+        if (size == 0) return false;
+        const uintptr_t offset = reinterpret_cast<uintptr_t>(p) - base;
+        return offset >= minOffset && offset < size;
+    }
+};
+
+struct Modules {
+    Module image;
+    Module ours;
+};
+
+// Reads a mapped PE image's [base, base + SizeOfImage) from its headers (guarded; empty Module on fault).
+Module ModuleAt(const void *base);
+
+// Guarded MSVC x86 RTTI probes accepting vtables in either `modules.image` or `modules.ours` (all pointers in one
+// object's RTTI graph must stay within the module that owns its vtable):
+// - IsWindow: object's class derives from cIGZWin and the seen vtable is that cIGZWin face (mdisp == locator offset).
+// - ClassName: class name from RTTI ("cGZWinBtn", or "?" when unknown).
+// - FaceOf: face pointer of the complete object for a non-virtual base with this decorated name (".?AVcIGZWinBtn@@").
+bool IsWindow(const void *object, const Modules &modules);
+std::string ClassName(const void *object, const Modules &modules);
+void *FaceOf(void *object, const char *decorated, const Modules &modules);
 
 // The topmost window above `window` by GetParent (the window itself if it has none); null if `window` isn't one.
 void *Root(void *window, const Probe &probe);
@@ -41,5 +72,11 @@ void *Root(void *window, const Probe &probe);
 // written as \xNN). A child that isn't a window is written as "<indent>? (not a window)"; a slot that faults ends that window's line in
 // " (fault)" and skips its children. Returns the number of windows written.
 uint32_t Dump(void *root, const Probe &probe, std::string &out);
+
+// Whether a chain of visible windows with these ids hangs below `root`: ids[0] a child of root, ids[1] a child of that,
+// and so on (where several children share an id, any visible one may continue the chain). Every window on the chain must
+// be visible (flag 1); root itself isn't checked. Only reads; a faulting slot counts as not found. For the "whenstate"
+// control command's load-finished states (host/shared/loadstate.h).
+bool VisiblePath(void *root, const Probe &probe, const uint32_t *ids, size_t count);
 
 } // namespace wintree

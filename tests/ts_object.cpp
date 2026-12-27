@@ -377,7 +377,7 @@ DIFF_TEST(TSObject_vf31, 0x53d780)
         uint32_t a = (seed & 3) == 0 ? ((flags & 0x1f) | (r() & ~0x1fu)) : PickWord(r);
         Compare(ctx, "vf31", seed, true,
                 [&](World &w) { return orig(w.data, a); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf31(a); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetLowStateFlags(a); });
     }
 }
 
@@ -389,7 +389,7 @@ DIFF_TEST(TSObject_vf37, 0x5456b0)
         uint32_t a = PickWord(r);
         Compare(ctx, "vf37", seed, true,
                 [&](World &w) { return orig(w.data, a); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf37(a); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetLevel(a); });
     }
 }
 
@@ -405,7 +405,7 @@ DIFF_TEST(TSObject_vf314, 0x545b80)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf314(f);
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetPortalPointOffset(f);
                     return uint64_t(0);
                 });
     }
@@ -417,7 +417,7 @@ DIFF_TEST(TSObject_vf119, 0x541690)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf119", seed, true,
                 [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf119(); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasStateFlags14(); });
     }
 }
 
@@ -425,9 +425,10 @@ DIFF_TEST(TSObject_vf124, 0x533bd0)
 {
     auto orig = ctx.Original<NoArgRet32>(0x533bd0);
     for (uint32_t seed = 0; seed < 300; ++seed) {
+        // Only al is defined (0x533bda `setne al` after GetAttribute -> uint16_t); upper 24 bits are callee leftovers.
         Compare(ctx, "vf124", seed, true,
-                [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf124(); });
+                [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::IsSlotBlocked1B() & 0xff); });
     }
 }
 
@@ -437,7 +438,7 @@ DIFF_TEST(TSObject_vf125, 0x531250)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf125", seed, true,
                 [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf125(); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::IsMultiSlotSeat(); });
     }
 }
 
@@ -445,9 +446,10 @@ DIFF_TEST(TSObject_vf127, 0x53dc00)
 {
     auto orig = ctx.Original<NoArgRet32>(0x53dc00);
     for (uint32_t seed = 0; seed < 300; ++seed) {
+        // Only al is defined (0x53dc0a `setne al` after GetPlacementFlags -> uint16_t); upper 24 bits are callee leftovers.
         Compare(ctx, "vf127", seed, true,
-                [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf127(); });
+                [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasPlacementQuadFlags() & 0xff); });
     }
 }
 
@@ -463,7 +465,7 @@ DIFF_TEST(TSObject_vf177, 0x546810)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf177(a);
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetFacingAndNotify(a);
                     return uint64_t(0);
                 });
     }
@@ -482,7 +484,7 @@ DIFF_TEST(TSObject_vf178, 0x546890)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf178(a, f);
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::NoteWorldPosition(a, f);
                     return uint64_t(0);
                 });
     }
@@ -498,7 +500,7 @@ DIFF_TEST(TSObject_vf221, 0x543050)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf221();
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::MarkPlacementDirty();
                     return uint64_t(0);
                 });
     }
@@ -512,7 +514,7 @@ DIFF_TEST(TSObject_vf245, 0x52f060)
         uint32_t a = PickWord(r);
         Compare(ctx, "vf245", seed, true,
                 [&](World &w) { return orig(w.data, a); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf245(a); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::HandleError(a); });
     }
 }
 
@@ -522,7 +524,7 @@ DIFF_TEST(TSObject_vf346, 0x5aacd0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf346", seed, true,
                 [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf346(); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasCleanupTree(); });
     }
 }
 
@@ -534,7 +536,7 @@ DIFF_TEST(TSObject_vf121, 0x533c20)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf121", seed, true,
                 [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
-                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->vf121() & 0xff); });
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasActiveAnimationState() & 0xff); });
     }
 }
 
@@ -544,7 +546,7 @@ DIFF_TEST(TSObject_vf214, 0x52df50)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf214", seed, true,
                 [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
-                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->vf214() & 0xff); });
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::GetUnidentified2E8() & 0xff); });
     }
 }
 
@@ -554,7 +556,7 @@ DIFF_TEST(TSObject_vf219, 0x542fa0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         Compare(ctx, "vf219", seed, true,
                 [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
-                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->vf219() & 0xff); });
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasPendingRouteWait() & 0xff); });
     }
 }
 
@@ -570,7 +572,7 @@ DIFF_TEST(TSObject_vf213, 0x53d6e0)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf213(a);
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetUnidentified2E8(a);
                     return uint64_t(0);
                 });
     }
@@ -588,7 +590,7 @@ DIFF_TEST(TSObject_vf222, 0x5456c0)
                     return uint64_t(0);
                 },
                 [&](World &w) {
-                    reinterpret_cast<cTSObject *>(w.data)->vf222(a);
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetBaseFootprintBuilt(a);
                     return uint64_t(0);
                 });
     }
@@ -599,9 +601,10 @@ DIFF_TEST(TSObject_vf211, 0x5343d0)
 {
     auto orig = ctx.Original<NoArgRet32>(0x5343d0);
     for (uint32_t seed = 0; seed < 300; ++seed) {
+        // Only al is defined (NotifyObjectEvent slot 238 returns uint8_t).
         Compare(ctx, "vf211", seed, true,
-                [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf211(); });
+                [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::NotifyObjectEventA() & 0xff); });
     }
 }
 
@@ -609,9 +612,10 @@ DIFF_TEST(TSObject_vf212, 0x534160)
 {
     auto orig = ctx.Original<NoArgRet32>(0x534160);
     for (uint32_t seed = 0; seed < 300; ++seed) {
+        // Only al is defined (NotifyObjectEvent slot 238 returns uint8_t).
         Compare(ctx, "vf212", seed, true,
-                [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf212(); });
+                [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::NotifyObjectEventB() & 0xff); });
     }
 }
 
@@ -621,9 +625,16 @@ DIFF_TEST(TSObject_vf224, 0x5455d0)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         std::mt19937 r(seed * 2654435761u + 10);
         uint32_t a = PickWord(r);
-        Compare(ctx, "vf224", seed, true,
-                [&](World &w) { return orig(w.data, a); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf224(a); });
+        // SetAttribute (slot 14) is void; eax is not a defined return value.
+        Compare(ctx, "vf224", seed, false,
+                [&](World &w) {
+                    orig(w.data, a);
+                    return uint64_t(0);
+                },
+                [&](World &w) {
+                    reinterpret_cast<cTSObject *>(w.data)->cTSObject::SetGraphicState(a);
+                    return uint64_t(0);
+                });
     }
 }
 
@@ -636,7 +647,7 @@ DIFF_TEST(TSObject_vf315, 0x545f60)
         float a3 = PickFloat(r);
         Compare(ctx, "vf315", seed, true,
                 [&](World &w) { return orig(w.data, a1, a2, a3); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf315(a1, a2, a3); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::QueryNodePositionInto(a1, a2, a3); });
     }
 }
 
@@ -648,7 +659,7 @@ DIFF_TEST(TSObject_vf316, 0x545cd0)
         uint32_t a = PickWord(r);
         Compare(ctx, "vf316", seed, true,
                 [&](World &w) { return orig(w.data, a); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf316(a); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::QueryNodeFacingNotch(a); });
     }
 }
 
@@ -656,10 +667,10 @@ DIFF_TEST(TSObject_vf328, 0x5ac9e0)
 {
     auto orig = ctx.Original<NoArgRet32>(0x5ac9e0);
     for (uint32_t seed = 0; seed < 300; ++seed) {
-        // Only al is defined on the flag path, but the callee's eax is returned in full, so compare it all.
+        // Only al is defined (0x5ac9ea `setne al` after GetPlacementFlags -> uint16_t); upper 24 bits are callee leftovers.
         Compare(ctx, "vf328", seed, true,
-                [&](World &w) { return orig(w.data); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf328(); });
+                [&](World &w) { return uint64_t(orig(w.data) & 0xff); },
+                [&](World &w) { return uint64_t(reinterpret_cast<cTSObject *>(w.data)->cTSObject::HasPlacementWallFlags() & 0xff); });
     }
 }
 
@@ -671,6 +682,6 @@ DIFF_TEST(TSObject_vf183, 0x5406f0)
         uint32_t a1 = PickWord(r), a2 = PickWord(r), a3 = PickWord(r), a4 = PickWord(r), a5 = PickWord(r);
         Compare(ctx, "vf183", seed, true,
                 [&](World &w) { return orig(w.data, a1, a2, a3, a4, a5); },
-                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->vf183(a1, a2, a3, a4, a5); });
+                [&](World &w) { return reinterpret_cast<cTSObject *>(w.data)->cTSObject::GetTileFootprintRects(a1, a2, a3, a4, a5); });
     }
 }

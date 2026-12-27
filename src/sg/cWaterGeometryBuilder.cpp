@@ -10,10 +10,12 @@
 #include "ifaces/TerrainPainter.h"
 #include "ifaces/cIGZPersistReader.h"
 #include "ifaces/cIGZPersistWriter.h"
-#include "ifaces/cITerrain.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject: the COM
+#include "misc/X87.h"
+#include "rz/StaticGetters.h" // GZCOM: the COM
 #include "sg/cGeometryDataContainerClass.h"
 #include "sg/cObjectGraphNodeImpl.h" // NewTypeName
+#include "sg/cTerrain.h"
+#include "sg/cTerrainGeometryData.h"
 
 #include <algorithm>
 #include <climits>
@@ -69,38 +71,26 @@ constexpr uint32_t kInitialColour = 0x7f0000ff;
 constexpr float kInitialDepth = -2000000.0f;        // 0xc9f42400
 constexpr float kDepthChange = 0.01f;               // 0xda74e8: TileDepthChanged's threshold
 
-// The layer names (cRZStrings in the image's .bss, built by its static initialisers; not ours).
-constexpr uint32_t kShallowLayerName = 0x10da1f8; // "terrain-seabed-shallow"
-constexpr uint32_t kDeepLayerName = 0x10da218;    // "terrain-seabed-deep"
-constexpr uint32_t kBeachLayerName = 0x100d414;   // "terrain-beach"
-constexpr uint32_t kDepthCurve = 0x10da238;       // the curve that turns a depth into the colour's alpha (not ours)
-
 // The paint thresholds (owned statics, src/sg/cWaterGeometryBuilder.h).
-float &kShallowMin = ts2_rva_10da1b8;
-float &kShallowRamp = ts2_rva_10da1bc;
-float &kShallowFade = ts2_rva_10da1c0;
-float &kDeepRamp = ts2_rva_10da1c4;
-float &kBeachMin = ts2_rva_10da1c8;
-float &kBeachPeak = ts2_rva_10da1cc;
-float &kBeachMax = ts2_rva_10da1d0;
-float &kBeachUp = ts2_rva_10da1d4;
-float &kBeachDown = ts2_rva_10da1d8;
-float &kWetLimit = ts2_rva_10da1dc;
-float &kWetScale = ts2_rva_10da1e0;
-int32_t &kWetRadius = ts2_rva_10da1e4;
-float &kWetAlpha = ts2_rva_10da1e8;
-float &kShallowMax = ts2_rva_100d138;
-float &kFadeStart = ts2_rva_100d13c;
-float &kDeepFull = ts2_rva_100d140;
+inline float &ShallowMin() { return ts2_rva_10da1b8; }
+inline float &ShallowRamp() { return ts2_rva_10da1bc; }
+inline float &ShallowFade() { return ts2_rva_10da1c0; }
+inline float &DeepRamp() { return ts2_rva_10da1c4; }
+inline float &BeachMin() { return ts2_rva_10da1c8; }
+inline float &BeachPeak() { return ts2_rva_10da1cc; }
+inline float &BeachMax() { return ts2_rva_10da1d0; }
+inline float &BeachUp() { return ts2_rva_10da1d4; }
+inline float &BeachDown() { return ts2_rva_10da1d8; }
+inline float &WetLimit() { return ts2_rva_10da1dc; }
+inline float &WetScale() { return ts2_rva_10da1e0; }
+inline int32_t &WetRadius() { return ts2_rva_10da1e4; }
+inline float &WetAlpha() { return ts2_rva_10da1e8; }
+inline float &ShallowMax() { return ts2_rva_100d138; }
+inline float &FadeStart() { return ts2_rva_100d13c; }
+inline float &DeepFull() { return ts2_rva_100d140; }
 
 // 0x20e0b2 (__cdecl): the placement service (cached in 0x10cc298; made on first use). Borrowed.
-cIGZUnknown *PlacementService() { return static_cast<cIGZUnknown *>(OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()()); }
-
-// 0x3b58c0 (cTerrainGeometryData, __thiscall, ret 4): the z of the grid's vertex `index`.
-float GridHeight(cIGZUnknown *grid, int32_t index)
-{
-    return OriginalFunction<float(__thiscall *)(void *, int32_t), 0x3b58c0>()(grid, index);
-}
+cIGZUnknown *PlacementService() { return static_cast<cIGZUnknown *>(GetWorldDB()); }
 
 // The counted assignment the original inlines: the new one counted, stored, then the old one released.
 template <typename T> void Assign(T *&member, T *value)
@@ -159,7 +149,7 @@ cPersistTypeInfo cWaterGeometryBuilder::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = nGZSceneGraph::NewTypeName("cWaterGeometryBuilder");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }
@@ -214,12 +204,13 @@ void cWaterGeometryBuilder::Setup(uint32_t width, uint32_t height, void *terrain
     auto *const painter = As<ifaces::TerrainPainter>(mPainter);
     mPaintSubdivisions = painter->GetSubdivisions();
     mPaintStep = 1.0f / static_cast<float>(static_cast<double>(mPaintSubdivisions));
-    mShallowLayer = painter->GetLayerIndex(GameAddress<void>(kShallowLayerName));
-    mDeepLayer = painter->GetLayerIndex(GameAddress<void>(kDeepLayerName));
-    mBeachLayer = painter->GetLayerIndex(GameAddress<void>(kBeachLayerName));
+    cRZString shallowName("terrain-seabed-shallow"), deepName("terrain-seabed-deep"), beachName("terrain-beach");
+    mShallowLayer = painter->GetLayerIndex(&shallowName);
+    mDeepLayer = painter->GetLayerIndex(&deepName);
+    mBeachLayer = painter->GetLayerIndex(&beachName);
     Assign(mTerrain, static_cast<cIGZUnknown *>(terrain));
     // cTerrain +0x3c: its cTerrainGeometryData.
-    Assign(mGrid, *reinterpret_cast<cIGZUnknown **>(static_cast<uint8_t *>(terrain) + 0x3c));
+    Assign(mGrid, As<cTerrain>(terrain)->mGeometry.Get());
 
     mWidth = width;
     mHeight = height;
@@ -254,7 +245,7 @@ void cWaterGeometryBuilder::Setup(uint32_t width, uint32_t height, void *terrain
     }
 
     Drop(mShape);
-    static_cast<cIGZCOM *>(GetDirectorFrameworkObject())
+    GZCOM()
         ->GetClassObject(cITriangleSetShape::kClassId, cITriangleSetShape::kClassId, reinterpret_cast<void **>(&mShape));
     BuildCollision();
     mDirty = 0;
@@ -358,11 +349,11 @@ void cWaterGeometryBuilder::SetVertexZ(int32_t index, float z)
     TriangleSetOf(mShape)->SetVertex(static_cast<uint16_t>(index), &v);
 }
 
-// 0x3b90f0 (ret 8): the depth, and the colour's alpha from the depth curve (0xc0a6a1 on the curve 0x10da238).
+// 0x3b90f0 (ret 8): the depth, and the colour's alpha from the depth curve (startupobj::ZeroedVector20::Evaluate, 0xc0a6a1, on the curve 0x10da238).
 void cWaterGeometryBuilder::SetDepth(int32_t index, float depth)
 {
     mDepths[index] = depth;
-    const float alpha = OriginalFunction<float(__thiscall *)(void *, float), 0xc0a6a1>()(GameAddress<void>(kDepthCurve), depth);
+    const float alpha = DepthCurve().Evaluate(depth);
     mColours[index] = 0x00ffffffu | (static_cast<uint32_t>(LowByte(static_cast<int32_t>(alpha))) << 24);
 }
 
@@ -372,7 +363,8 @@ void cWaterGeometryBuilder::TileDepths(int32_t x, int32_t y, float *out)
 {
     const int32_t y2 = 2 * y;
     const int32_t at[4] = {mStride * x + y2, y2 + 2 + mStride * x, y2 + 2 + mStride * (x + 1), mStride * (x + 1) + y2};
-    for (int c = 0; c < 4; ++c) out[c] = mPositions[at[c]].z - GridHeight(mGrid, at[c]);
+    // Each depth is subtracted on the x87, as the original's (x87::SubStored; lane 261121c).
+    for (int c = 0; c < 4; ++c) out[c] = x87::SubStored(mPositions[at[c]].z, mGrid->GetVertexHeight(at[c]));
 }
 
 // 0x3b67e0 (ret 0xc): the bilinear blend of the four depths (TileDepths' order) at (u, v) in the tile.
@@ -399,7 +391,7 @@ void cWaterGeometryBuilder::CollectWetCorners(const Rect *rect, std::vector<Vec2
     for (int32_t x = rect->xmin; x <= rect->xmax; ++x) {
         for (int32_t y = rect->ymin; y <= rect->ymax; ++y) {
             const int32_t i = mStride * x + 2 * y;
-            if (GridHeight(mGrid, i) < mPositions[i].z) out->push_back(Vec2{static_cast<float>(x), static_cast<float>(y)});
+            if (mGrid->GetVertexHeight(i) < mPositions[i].z) out->push_back(Vec2{static_cast<float>(x), static_cast<float>(y)});
         }
     }
 }
@@ -410,7 +402,7 @@ bool cWaterGeometryBuilder::TileDepthChanged(uint32_t x, int32_t y)
     const int32_t base = mStride * static_cast<int32_t>(x) + 2 * y;
     for (int c = 0; c < 4; ++c) {
         const int32_t i = mTileCorners[c] + base;
-        const float depth = mPositions[i].z - GridHeight(mGrid, i);
+        const float depth = x87::SubStored(mPositions[i].z, mGrid->GetVertexHeight(i)); // on the x87, as TileDepths
         if (std::fabs(depth - mDepths[i]) > kDepthChange) return true;
     }
     return false;
@@ -448,7 +440,7 @@ bool cWaterGeometryBuilder::IsTriangleDry(TriangleCoord coord)
     const int32_t base = mStride * static_cast<int32_t>(coord.x) + 2 * static_cast<int32_t>(coord.y);
     for (int c = 0; c < 3; ++c) {
         const int32_t i = mCornerTable[coord.k * 3 + c] + base;
-        if (GridHeight(mGrid, i) < mPositions[i].z) return false;
+        if (mGrid->GetVertexHeight(i) < mPositions[i].z) return false;
     }
     return true;
 }
@@ -516,35 +508,35 @@ void cWaterGeometryBuilder::PaintTile(int32_t x, int32_t y)
             painter->SetLayerValue(mDeepLayer, px, py, 0xff);
             painter->SetLayerValue(mBeachLayer, px, py, 0xff);
             const float d = Bilerp(depths, u, v);
-            if (kShallowMin < d) {
-                if (d < kShallowMax) {
-                    const uint8_t alpha = kFadeStart <= d
-                                              ? static_cast<uint8_t>(~LowByte(static_cast<int32_t>((d - kFadeStart) * kShallowFade)))
-                                              : LowByte(static_cast<int32_t>(d * kShallowRamp));
+            if (ShallowMin() < d) {
+                if (d < ShallowMax()) {
+                    const uint8_t alpha = FadeStart() <= d
+                                              ? static_cast<uint8_t>(~LowByte(static_cast<int32_t>((d - FadeStart()) * ShallowFade())))
+                                              : LowByte(static_cast<int32_t>(d * ShallowRamp()));
                     if (alpha != 0) painter->BlendLayer(mShallowLayer, px, py, alpha, 0);
                 }
-                if (kFadeStart < d) {
+                if (FadeStart() < d) {
                     uint8_t alpha = 0xff;
-                    if (d < kDeepFull) alpha = LowByte(static_cast<int32_t>((d - kFadeStart) * kDeepRamp));
+                    if (d < DeepFull()) alpha = LowByte(static_cast<int32_t>((d - FadeStart()) * DeepRamp()));
                     if (alpha != 0) painter->BlendLayer(mDeepLayer, px, py, alpha, 0);
                 }
             }
-            if (kBeachMin < d && d < kBeachMax) {
+            if (BeachMin() < d && d < BeachMax()) {
                 if (!collected) {
                     Rect around{x, y, x + 1, y + 1};
-                    GrowClampRectToSize(&around, kWetRadius);
+                    GrowClampRectToSize(&around, WetRadius());
                     CollectWetCorners(&around, &wet);
                     collected = true;
                 }
-                const float level = kBeachPeak < d ? 255.0f - (d - kBeachPeak) * kBeachDown : (d - kBeachMin) * kBeachUp;
+                const float level = BeachPeak() < d ? 255.0f - (d - BeachPeak()) * BeachDown() : (d - BeachMin()) * BeachUp();
                 if (0.0f <= d) {
                     const uint8_t alpha = LowByte(static_cast<int32_t>(level));
                     if (alpha != 0) painter->BlendLayer(mBeachLayer, px, py, alpha, 0);
                 } else if (!wet.empty()) {
                     const Vec2 point{u + static_cast<float>(x), v + static_cast<float>(y)};
                     const float distance = NearestDistance(&point, &wet);
-                    if (distance < kWetLimit) {
-                        const float faded = (1.0f - distance * kWetScale) * level * kWetAlpha;
+                    if (distance < WetLimit()) {
+                        const float faded = (1.0f - distance * WetScale()) * level * WetAlpha();
                         const uint8_t alpha = faded < 255.0f ? LowByte(static_cast<int32_t>(faded)) : 0xff;
                         if (alpha != 0) painter->BlendLayer(mBeachLayer, px, py, alpha, 0);
                     }
@@ -567,10 +559,9 @@ void cWaterGeometryBuilder::Update()
         mDirty = 0;
         GrowClampRect(&grown, 1);
         SGLocalString name;
-        // 0x298710 (cTerrain, ret 4): the base name of the lot subsets, "waterOnTerrain".
-        OriginalFunction<void(__thiscall *)(void *, cRZString *), 0x298710>()(mTerrain, &name.value);
+        cTerrain *const terrain = As<cTerrain>(mTerrain);
+        terrain->GetLotSubsetBaseName(&name.value);
         Rect painted{INT_MAX, INT_MAX, INT_MIN, INT_MIN};
-        const uint32_t *const lot = reinterpret_cast<const uint32_t *>(reinterpret_cast<uint8_t *>(mTerrain) + 0x68);
         for (uint32_t x = static_cast<uint32_t>(grown.xmin); x <= static_cast<uint32_t>(grown.xmax); ++x) {
             for (uint32_t y = static_cast<uint32_t>(grown.ymin); y <= static_cast<uint32_t>(grown.ymax); ++y) {
                 if (!TileDepthChanged(x, static_cast<int32_t>(y))) continue;
@@ -582,16 +573,14 @@ void cWaterGeometryBuilder::Update()
                     if (sy < painted.ymin) painted.ymin = sy;
                     if (painted.ymax < sy) painted.ymax = sy;
                 }
-                if (x < lot[0] || y < lot[1] || x > lot[2] || y > lot[3]) continue;
+                if (x < terrain->mLotMinX || y < terrain->mLotMinY || x > terrain->mLotMaxX || y > terrain->mLotMaxY) continue;
                 for (uint32_t k = 0; k < 4; ++k) {
                     const TriangleCoord coord{x, y, k};
                     const uint8_t current = SubsetOfTriangle(&coord);
                     if (IsTriangleDry(coord)) {
                         if (current != kNoSubset) RemoveTriangleFromSubset(current, (mHeight * x + y) * 4 + k);
                     } else if (current == kNoSubset) {
-                        // 0x297ad0 (cTerrain, ret 8): the lot's subset name for the triangle, then SetTriangleSubset.
-                        OriginalFunction<void(__thiscall *)(void *, const TriangleCoord *, const char *), 0x297ad0>()(
-                            mTerrain, &coord, name.Text());
+                        terrain->AssignLotSubset(&coord, name.Text());
                     }
                 }
             }
@@ -599,14 +588,14 @@ void cWaterGeometryBuilder::Update()
         for (int32_t x = mDirtyRect.xmin; x <= mDirtyRect.xmax; ++x) {
             const uint32_t last = static_cast<uint32_t>(CentreIndex(x, mDirtyRect.ymax));
             for (uint32_t i = static_cast<uint32_t>(mStride * x + 2 * mDirtyRect.ymin); i <= last; ++i)
-                SetDepth(static_cast<int32_t>(i), mPositions[i].z - GridHeight(mGrid, static_cast<int32_t>(i)));
+                SetDepth(static_cast<int32_t>(i), x87::SubStored(mPositions[i].z, mGrid->GetVertexHeight(static_cast<int32_t>(i))));
         }
         if (painted.xmin <= painted.xmax && painted.ymin <= painted.ymax) {
-            const int32_t tiles[4] = {painted.xmin, painted.ymin, std::min(painted.xmax + 1, mSizeX),
-                                      std::min(painted.ymax + 1, mSizeY)};
+            const nTSSG::TerrainTileRect tiles{painted.xmin, painted.ymin, std::min(painted.xmax + 1, mSizeX),
+                                               std::min(painted.ymax + 1, mSizeY)};
             const int32_t n = static_cast<int32_t>(mPaintSubdivisions);
-            const int32_t texels[4] = {n * tiles[0], n * tiles[1], n * tiles[2], n * tiles[3]};
-            As<ifaces::cITerrain>(mTerrain)->RedrawRegion(tiles, texels);
+            const nTSWorld::TerrainRect texels{n * tiles.minX, n * tiles.minY, n * tiles.maxX, n * tiles.maxY};
+            As<nTSSG::cITerrain>(mTerrain)->RedrawRegion(&tiles, &texels);
         }
     }
     mSkipPaint = 0;
@@ -621,8 +610,8 @@ void cWaterGeometryBuilder::Build(nGZSceneGraph::cIGeometryDataContainer *contai
             TriangleSetOf(mShape)->Build();
             mRebuildAll = 0;
         } else if (!mChangedTriangles.empty()) {
-            // The argument is unused by the refit; the original passes the set.
-            TriangleSetOf(mShape)->Refit(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&mChangedTriangles)));
+            // The refit ignores its argument (0x1970f0).
+            TriangleSetOf(mShape)->Refit(0);
             mChangedTriangles.clear();
         }
     }

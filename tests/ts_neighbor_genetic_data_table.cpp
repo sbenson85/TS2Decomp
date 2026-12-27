@@ -2,6 +2,7 @@
 // resource manager members). The fake world is in ts_neighbor_genetic_data_table_world.cpp; the stream, persist-system and
 // container members are tested in ts_neighbor_genetic_data_table_io.cpp.
 #include "ts_neighbor_genetic_data_table.h"
+#include "vt_pairs.h"
 #include <cstdio>
 
 using namespace ngdt;
@@ -30,6 +31,14 @@ std::vector<uint32_t> IdsOf(const Seeded &s)
     Cleanup();
     return ids;
 }
+
+// Whether a table's three faces hold its class's vtables of that side.
+bool HasTables(const Table *t, vtpair::Side side)
+{
+    return vtpair::IsTableOf(vtpair::WordAt(t, 0), side, Table::kVTable) &&
+           vtpair::IsTableOf(vtpair::WordAt(t, 4), side, Table::kContainerVTable) &&
+           vtpair::IsTableOf(vtpair::WordAt(t, 8), side, Table::kPersistVTable);
+}
 } // namespace
 
 DIFF_TEST(NeighborGeneticDataTable_Construct, 0x4f0ac0)
@@ -44,7 +53,7 @@ DIFF_TEST(NeighborGeneticDataTable_Construct, 0x4f0ac0)
         auto *right = reinterpret_cast<Table *>(b.bytes);
         using Fn = Table *(__thiscall *)(Table *);
         auto *ra = ctx.Original<Fn>(0x4f0ac0)(left);
-        auto *rb = right->Construct();
+        auto *rb = cTSNeighborGeneticDataTableAdapters::Construct(b.bytes, nullptr);
         ++ctx.cases;
         if (ra != left || rb != right) ctx.Fail("construct seed %u return", seed);
         // The head nodes are separate heap blocks: compare their links (all self-referencing) and flags, not their payload.
@@ -60,11 +69,11 @@ DIFF_TEST(NeighborGeneticDataTable_Construct, 0x4f0ac0)
         const bool okA = check(a, left), okB = check(b, right);
         if (!okA || !okB) ctx.Fail("construct seed %u head node", seed); else ++heads;
         if (sizeA != 0 || sizeB != 0) ctx.Fail("construct seed %u size", seed);
+        // Each side's constructor stores its own side's vtable in all three places; the rest is compared byte by byte.
+        if (!HasTables(left, vtpair::Side::Original) || !HasTables(right, vtpair::Side::Ours)) ctx.Fail("construct seed %u vtables", seed);
+        std::memset(a.bytes, 0, 12);
+        std::memset(b.bytes, 0, 12);
         if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("construct seed %u bytes differ", seed);
-        // Vtables are the game's, installed in all three places.
-        if (left->mVTable != ctx.image.At(0xdcdf6c) || left->mContainer.mVTable != ctx.image.At(0xdcdfc8) ||
-            left->mPersistVTable != ctx.image.At(0xdcdfe4))
-            ctx.Fail("construct seed %u vtables", seed);
         ::operator delete(headA, 0x18);
         ::operator delete(headB, 0x18);
     }
@@ -87,13 +96,11 @@ DIFF_TEST(NeighborGeneticDataTable_Create, 0x4f0f30)
             auto *head = *reinterpret_cast<RawNode **>(&t->mData);
             if (!head || head->left != head || head->parent != head || head->right != head || head->color != 1 || head->isNil != 1)
                 ctx.Fail("create head");
-            if (t->mRefCount != 0 || t->mModified != 0 || t->mKey[0] | t->mKey[1] | t->mKey[2] | t->mKey[3]) ctx.Fail("create fields");
-            if (t->mVTable != ctx.image.At(0xdcdf6c) || t->mContainer.mVTable != ctx.image.At(0xdcdfc8) ||
-                t->mPersistVTable != ctx.image.At(0xdcdfe4))
-                ctx.Fail("create vtables");
+            if (t->mRefCount != 0 || t->mModified != 0 || t->mKey.type | t->mKey.group | t->mKey.instance | t->mKey.resource) ctx.Fail("create fields");
+            if (!HasTables(t, t == a ? vtpair::Side::Original : vtpair::Side::Ours)) ctx.Fail("create vtables");
             if (reinterpret_cast<uint32_t *>(t)[0x28 / 4] != 0) ctx.Fail("create size");
         }
-        // Destroyed through Release with the game's own code on both sides: one replacement, one original.
+        // Destroyed through each side's own vtable: the game's Release for one, ours for the other.
         a->Release();
         b->Release();
     }
@@ -113,7 +120,7 @@ DIFF_TEST(NeighborGeneticDataTable_QueryInterface, 0x4f10c0)
             struct Output { uint32_t before; void *value; uint32_t after; } out{0x98ab76cd, reinterpret_cast<void *>(0x1234abcd), 0xcdef4321};
             // The original writes AL only; the upper bits of EAX are the id arithmetic or the AddRef result.
             using Fn = uint8_t(__thiscall *)(Table *, uint32_t, void **);
-            const uint8_t r = original ? ctx.Original<Fn>(0x4f10c0)(T(), id, &out.value) : T()->QueryInterface(id, &out.value);
+            const uint8_t r = original ? ctx.Original<Fn>(0x4f10c0)(T(), id, &out.value) : T()->Table::QueryInterface(id, &out.value);
             b.Mark("result");
             b.Add(r); b.Add(out.before); b.Add(out.after);
             const auto offset = static_cast<uint8_t *>(out.value) - W().work.bytes;
@@ -134,7 +141,7 @@ DIFF_TEST(NeighborGeneticDataTable_Release, 0x4f1660)
         Pair(ctx, "Release", i, s, Config{}, [&](bool original, Blob &b) {
             using Fn = uint32_t(__thiscall *)(Table *);
             b.Mark("result");
-            b.Add(original ? ctx.Original<Fn>(0x4f1660)(T()) : T()->Release());
+            b.Add(original ? ctx.Original<Fn>(0x4f1660)(T()) : T()->Table::Release());
         });
     }
     // The last reference: the table frees itself and releases each data object, highest id first.
@@ -160,7 +167,7 @@ DIFF_TEST(NeighborGeneticDataTable_Release, 0x4f1660)
             Walk::Run(head->parent, blocks, count);
             using Fn = uint32_t(__thiscall *)(Table *);
             difftest::FreeRecorder rec; // exact: records the frees, whatever the heap does with the blocks afterwards
-            const uint32_t r = side == 0 ? ctx.Original<Fn>(0x4f1660)(heap) : heap->Release();
+            const uint32_t r = side == 0 ? ctx.Original<Fn>(0x4f1660)(heap) : heap->Table::Release();
             rec.Stop();
             bool live[26];
             for (unsigned k = 0; k < count; ++k) live[k] = !rec.Freed(blocks[k]);
@@ -188,7 +195,10 @@ DIFF_TEST(NeighborGeneticDataTable_GetGZCLSID, 0x4f0fc0)
         Pair(ctx, "GetGZCLSID", i, Plain(i, i % 4), Config{}, [&](bool original, Blob &b) {
             using Fn = uint32_t(__thiscall *)(Table *);
             b.Mark("result");
-            b.Add(original ? ctx.Original<Fn>(0x4f0fc0)(T()) : T()->GetGZCLSID());
+            // Ours: the member for even cases, the hook's adapter for odd ones.
+            b.Add(original   ? ctx.Original<Fn>(0x4f0fc0)(T())
+                  : i % 2 != 0 ? cTSNeighborGeneticDataTableAdapters::GetGZCLSID(T(), nullptr)
+                               : T()->Table::GetGZCLSID());
         });
 }
 
@@ -201,7 +211,7 @@ DIFF_TEST(NeighborGeneticDataTable_Clear, 0x4f1920)
         Pair(ctx, "Clear", i, s, Config{}, [&](bool original, Blob &b) {
             using Fn = uint8_t(__thiscall *)(Table *);
             b.Mark("result");
-            b.Add(original ? ctx.Original<Fn>(0x4f1920)(T()) : T()->Clear());
+            b.Add(original ? ctx.Original<Fn>(0x4f1920)(T()) : T()->Table::Clear());
         });
     }
     std::printf("  Clear: 84 cases (0..20 entries, modified flag both ways), release order, empty map links\n");
@@ -223,12 +233,12 @@ DIFF_TEST(NeighborGeneticDataTable_Set, 0x4f0b80)
         Pair(ctx, "Set", i, s, Config{}, [&](bool original, Blob &b) {
             void *data;
             if (mode % 3 == 2) data = nullptr;
-            else if (mode % 3 == 1) { auto *existing = T()->Get(id); data = existing ? existing : &W().data[i % 24]; }
+            else if (mode % 3 == 1) { void *existing = T()->Table::Get(id); data = existing ? existing : &W().data[i % 24]; }
             else data = &W().data[(i / 3) % 24];
             if (original && W().cfg.throwAt < 0) { if (mode >= 3) ++added; else if (mode % 3 == 1) ++same; else ++replaced; if (!data) ++nulls; }
             using Fn = uint8_t(__thiscall *)(Table *, uint32_t, void *);
             b.Mark("result");
-            b.Add(original ? ctx.Original<Fn>(0x4f0b80)(T(), id, data) : T()->Set(id, data));
+            b.Add(original ? ctx.Original<Fn>(0x4f0b80)(T(), id, data) : T()->Table::Set(id, static_cast<ifaces::cIGZPropertySetString *>(data)));
         });
     }
     std::printf("  Set: 384 cases: %u replace, %u same pointer, %u add, %u null data; counts and order of AddRef/Release\n", replaced, same, added, nulls);
@@ -255,7 +265,7 @@ DIFF_TEST(NeighborGeneticDataTable_Remove, 0x4f16c0)
                 node = reinterpret_cast<RawNode *>(reinterpret_cast<char *>(&*it) - 0x10);
             using Fn = uint8_t(__thiscall *)(Table *, uint32_t);
             difftest::FreeRecorder rec;
-            const uint8_t r = side == 0 ? ctx.Original<Fn>(0x4f16c0)(T(), id) : T()->Remove(id);
+            const uint8_t r = side == 0 ? ctx.Original<Fn>(0x4f16c0)(T(), id) : T()->Table::Remove(id);
             rec.Stop();
             const bool live = node && !rec.Freed(node);
             b.Mark("result");
@@ -277,7 +287,7 @@ DIFF_TEST(NeighborGeneticDataTable_SetModified, 0x4f10b0)
     for (unsigned i = 0; i < 16; ++i)
         Pair(ctx, "SetModified", i, Plain(i, i % 3), Config{}, [&](bool original, Blob &b) {
             using Fn = void(__thiscall *)(Table *);
-            if (original) ctx.Original<Fn>(0x4f10b0)(T()); else T()->SetModified();
+            if (original) ctx.Original<Fn>(0x4f10b0)(T()); else T()->Table::SetModified();
             b.Mark("result");
         });
 }
@@ -296,7 +306,7 @@ DIFF_TEST(NeighborGeneticDataTable_Get, 0x4f1000)
         const uint32_t id = present ? ids[i / 3 % ids.size()] : probes[i % 8];
         Pair(ctx, "Get", i, s, Config{}, [&](bool original, Blob &b) {
             using Fn = void *(__thiscall *)(Table *, uint32_t);
-            void *r = original ? ctx.Original<Fn>(0x4f1000)(T(), id) : T()->Get(id);
+            void *r = original ? ctx.Original<Fn>(0x4f1000)(T(), id) : T()->Table::Get(id);
             b.Mark("result");
             b.Add(IdOf(r));
             if (original && W().cfg.throwAt < 0) (r ? ++found : ++absent);
@@ -313,7 +323,7 @@ DIFF_TEST(NeighborGeneticDataTable_FirstId, 0x4f0fe0)
     for (unsigned i = 0; i < 100; ++i)
         Pair(ctx, "FirstId", i, Plain(i, i % 10), Config{}, [&](bool original, Blob &b) {
             using Fn = uint32_t(__thiscall *)(Table *);
-            const uint32_t r = original ? ctx.Original<Fn>(0x4f0fe0)(T()) : T()->FirstId();
+            const uint32_t r = original ? ctx.Original<Fn>(0x4f0fe0)(T()) : T()->Table::FirstId();
             b.Mark("result");
             b.Add(r);
             if (original && W().cfg.throwAt < 0 && r == 0xffffffff) ++empty;
@@ -334,7 +344,7 @@ DIFF_TEST(NeighborGeneticDataTable_NextId, 0x4f1050)
         const uint32_t id = present ? ids[i / 4 % ids.size()] : (i % 8 == 3 ? 0xffffffffu : 700 + i);
         Pair(ctx, "NextId", i, s, Config{}, [&](bool original, Blob &b) {
             using Fn = uint32_t(__thiscall *)(Table *, uint32_t);
-            const uint32_t r = original ? ctx.Original<Fn>(0x4f1050)(T(), id) : T()->NextId(id);
+            const uint32_t r = original ? ctx.Original<Fn>(0x4f1050)(T(), id) : T()->Table::NextId(id);
             b.Mark("result");
             b.Add(r);
             if (original && W().cfg.throwAt < 0) { if (!present) ++missing; else if (r == 0xffffffff) ++last; else ++middle; }
@@ -355,7 +365,7 @@ DIFF_TEST(NeighborGeneticDataTable_CreateData, 0x4f0ea0)
         globals.SetManager(noManager);
         Pair(ctx, "CreateData", i, Plain(i, i % 3), cfg, [&](bool original, Blob &b) {
             using Fn = void *(__thiscall *)(Table *);
-            void *r = original ? ctx.Original<Fn>(0x4f0ea0)(T()) : T()->CreateData();
+            void *r = original ? ctx.Original<Fn>(0x4f0ea0)(T()) : T()->Table::CreateData();
             b.Mark("result");
             b.Add(IdOf(r));
             if (original && W().cfg.throwAt < 0 && !r) ++nulls;
@@ -382,7 +392,7 @@ DIFF_TEST(NeighborGeneticDataTable_LoadOrCreate, 0x4f0d00)
         globals.SetManager(i % 16 == 15);
         Pair(ctx, "LoadOrCreate", i, s, cfg, [&](bool original, Blob &b) {
             using Fn = void *(__thiscall *)(Table *, uint32_t);
-            void *r = original ? ctx.Original<Fn>(0x4f0d00)(T(), id) : T()->LoadOrCreate(id);
+            void *r = original ? ctx.Original<Fn>(0x4f0d00)(T(), id) : T()->Table::LoadOrCreate(id);
             b.Mark("result");
             b.Add(IdOf(r));
             if (original && W().cfg.throwAt < 0) { if (!r) ++nulls; else if (present) { ++replaced; if (r == &W().data[id % 24]) ++same; } else ++inserted; }

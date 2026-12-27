@@ -46,6 +46,7 @@
 
 #include "rz/cRZString.h"
 #include "sg/cDiffusionLightExtension.h"
+#include "word_ptr.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -126,7 +127,7 @@ struct TapeWriter {
     SGDLE_BAD(21) SGDLE_BAD(22) SGDLE_BAD(23) SGDLE_BAD(24) SGDLE_BAD(25) SGDLE_BAD(26) SGDLE_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -164,7 +165,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -555,12 +556,12 @@ void Operate(const Extension &e, unsigned op, std::mt19937 &rng)
         }
         break;
     case 34:
-        e.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        e.base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {e.base->IsActive(), e.base->GetEventCount()});
         break;
     case 35: {
         const nGZEvent::cEventAttribute a = e.base->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         break;
     }
     case 36:
@@ -568,8 +569,8 @@ void Operate(const Extension &e, unsigned op, std::mt19937 &rng)
         NoteIdRange(e.base->GetEventIds());
         break;
     default: // 37: the empty slots 7 and 10
-        e.base->SetAttribute(rng(), rng(), rng());
-        e.base->GetAttribute(rng(), rng(), rng());
+        e.base->SetAttribute(rng(), rng(), AsPtr(rng()));
+        e.base->GetAttribute(AsPtr(rng()), rng(), rng());
         break;
     }
 }

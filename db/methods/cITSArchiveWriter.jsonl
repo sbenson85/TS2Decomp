@@ -1,0 +1,10 @@
+{"iface": "cITSArchiveWriter", "slot": 3, "name": "SetFileName", "ret": "bool", "params": [{"name": "fileName", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 4, "name": "GetFileName", "ret": "void*", "params": [], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 5, "name": "SetType", "ret": "bool", "params": [{"name": "type", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 6, "name": "GetType", "ret": "void*", "params": [], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 7, "name": "AddFile", "ret": "bool", "params": [{"name": "type", "type": "void*"}, {"name": "fileName", "type": "void*"}, {"name": "guid", "type": "u32*"}, {"name": "version", "type": "void*"}, {"name": "description", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 8, "name": "AddFileInfo", "ret": "bool", "params": [{"name": "info", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 9, "name": "AddLocaleDescription", "ret": "bool", "params": [{"name": "guid", "type": "u32*"}, {"name": "language", "type": "void*"}, {"name": "text", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 10, "name": "AddRequiredPack", "ret": "bool", "params": [{"name": "packName", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 11, "name": "SetGameVersion", "ret": "bool", "params": [{"name": "version", "type": "void*"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}
+{"iface": "cITSArchiveWriter", "slot": 12, "name": "Write", "ret": "bool", "params": [{"name": "createMode", "type": "u8"}], "source": "lane 261214zd (annotate)", "lane": "261214zd"}

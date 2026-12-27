@@ -15,7 +15,6 @@
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZPersistDBRecord.h"
-#include "ifaces/cIGZPropertySetSerializer.h"
 #include "ifaces/cIGZPropertySetString.h"
 #include "rz/cRZString.h"
 
@@ -23,8 +22,6 @@
 #include <new>
 
 namespace {
-
-ifaces::cIGZPropertySetSerializer *Serializer(void *object) { return As<ifaces::cIGZPropertySetSerializer>(object); }
 
 // A counted pointer the original keeps in a local and releases on the way out (also on failure).
 struct ReleaseOnExit {
@@ -79,7 +76,7 @@ bool cGZPropertySetSerializerString::Read(void *stream, cGZPropertySetString *se
 
 // The delegate for the format, created on first use (counted: one reference held here). Both classes are in the standalone
 // shape: these are their creation sites (the original builds both inline).
-static void *Delegate(void **slot, bool binary)
+static cIGZPropertySetSerializerString *Delegate(cIGZPropertySetSerializerString **slot, bool binary)
 {
     if (*slot == nullptr) {
         cIGZPropertySetSerializerString *made;
@@ -95,21 +92,21 @@ static void *Delegate(void **slot, bool binary)
 
 bool cGZPropertySetSerializerString::ReadWith(void *stream, cGZPropertySetString *set, uint8_t binary)
 {
-    return Serializer(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Read(stream, set);
+    return Delegate(binary != 0 ? &mBinary : &mXml, binary != 0)->Read(stream, set);
 }
 
 // The delegates ignore the flag: the original passes 0 on (it tail-jumps with the argument slot cleared).
 bool cGZPropertySetSerializerString::Write(void *stream, cGZPropertySetString *set, uint8_t binary)
 {
-    return Serializer(Delegate(binary != 0 ? &mBinary : &mXml, binary != 0))->Write(stream, set, false);
+    return Delegate(binary != 0 ? &mBinary : &mXml, binary != 0)->Write(stream, set, false);
 }
 
 // 0x552190 is the compiler's scalar deleting destructor around this one (the vtable store, the two releases, then
 // operator delete(this, 0x10) on bit 0).
 cGZPropertySetSerializerString::~cGZPropertySetSerializerT()
 {
-    if (mBinary) Serializer(mBinary)->Release();
-    if (mXml) Serializer(mXml)->Release();
+    if (mBinary) mBinary->Release();
+    if (mXml) mXml->Release();
 }
 
 // The binary delegate: one template with the uint32 one (cGZPropertySetSerializerDelegates.h), this the string instantiation.

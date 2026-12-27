@@ -15,9 +15,11 @@
 #include "gz_registry_fx.h"
 #include "drawfx_core.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "gz/cGZEventReflector.h"
 #include "rz/cRZMessage2Standard.h"
+#include "word_ptr.h"
 
 #include <climits>
 #include <cstdint>
@@ -140,7 +142,7 @@ uint32_t ListenerOnEvent(drawfx::Fake &, const uint32_t *args)
     const uint32_t data = args[2];
     if (args[0] == cConnectionChangedEvent::kType && OnStack(data)) {
         const auto *e = reinterpret_cast<const cConnectionChangedEvent *>(uintptr_t(data));
-        drawfx::Note("change", {Word(e->mVTable) == Word(GameAddress<void>(cConnectionChangedEvent::kVTable)) ? 1u : 0u,
+        drawfx::Note("change", {vtpair::IsTable(vtpair::WordAt(e), cConnectionChangedEvent::kVTable) ? 1u : 0u,
                                 e->mDisconnected, drawfx::Norm(Word(e->mSource)), drawfx::Norm(Word(e->mTarget)),
                                 e->mSourceEvent, e->mTargetEvent});
     } else if (OnStack(data)) {
@@ -160,10 +162,10 @@ uint32_t SourceAttribute(drawfx::Fake &self, const uint32_t *args)
     const uint32_t event = args[1];
     out->mId = event % 3 == 0 ? 0 : event % 5 == 4 ? event + 0x20 : event;
     out->mName = gNames[event % 3];
-    out->mWord08 = event * 3 + self.id;
-    out->mWord0C = 0x0c0c0000 | event;
-    out->mWord10 = self.id;
-    out->mWord14 = 0x99;
+    out->mCount = event * 3 + self.id;
+    out->mTypeId = 0x0c0c0000 | event;
+    out->mKind = self.id;
+    out->mDataSize = 0x99;
     return args[0];
 }
 uint32_t SourceConnect(drawfx::Fake &self, const uint32_t *args)
@@ -173,12 +175,12 @@ uint32_t SourceConnect(drawfx::Fake &self, const uint32_t *args)
     return 0;
 }
 
-// The target: every message's fields (the game's vtable, count, flags, type, three data words).
+// The target: every message's fields (the class's vtable, either side's; count, flags, type, three data words).
 uint32_t TargetDoMessage(drawfx::Fake &self, const uint32_t *args)
 {
     const auto *m = reinterpret_cast<const cRZMessage2Standard *>(uintptr_t(args[0]));
-    drawfx::Note("message", {Word(m->mVTable) == Word(GameAddress<void>(cRZMessage2Standard::kVTable)) ? 1u : 0u,
-                             m->mRefCount, m->mFlags, m->mId, m->mValue[0], m->mValue[1], drawfx::Norm(m->mValue[2])});
+    drawfx::Note("message", {vtpair::IsTable(vtpair::WordAt(m), cRZMessage2Standard::kVTable) ? 1u : 0u,
+                             m->mRefCount, m->mFlags, m->mType, m->mData[0], m->mData[1], drawfx::Norm(m->mData[2])});
     return self.value[0];
 }
 
@@ -319,7 +321,7 @@ void NoteState(void *r)
     const auto *last = reinterpret_cast<const cEventAttribute *>(uintptr_t(w[5]));
     drawfx::Note("records", uint32_t(last - first));
     for (const cEventAttribute *a = first; a != last; ++a)
-        drawfx::Note("record", {a->mId, drawfx::Norm(Word(a->mName)), a->mWord08, a->mWord0C, a->mWord10, a->mWord14});
+        drawfx::Note("record", {a->mId, drawfx::Norm(Word(a->mName)), a->mCount, a->mTypeId, a->mKind, a->mDataSize});
 }
 
 // Walks an id range (Get / Next / IsEqual, a clone), then releases it: the frees by size.
@@ -351,7 +353,7 @@ void NoteIdRange(cAttributeIDRange range)
 
 void NoteAttribute(const cEventAttribute &a)
 {
-    drawfx::Note("attribute", {a.mId, drawfx::Norm(Word(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+    drawfx::Note("attribute", {a.mId, drawfx::Norm(Word(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
 }
 
 // One random script on the reflector at r. The model keeps the target set (a reflected event with no target is the
@@ -399,7 +401,7 @@ void RunScript(void *r, uint32_t seed, int steps)
         case 3:
         case 4: {
             const uint32_t type = targetSet ? e : kUnreflected;
-            self->OnEvent(type, a, data, rng() % 9);
+            self->OnEvent(type, a, data, AsPtr(rng() % 9));
             drawfx::Note("on event", type);
             break;
         }
@@ -420,8 +422,8 @@ void RunScript(void *r, uint32_t seed, int steps)
             break;
         }
         case 9:
-            self->SetAttribute(e, a, 3);
-            self->GetAttribute(e, a, 4);
+            self->SetAttribute(e, a, AsPtr(3u));
+            self->GetAttribute(AsPtr(e), a, 4);
             break;
         case 10: drawfx::Note("active", {self->IsActive(), self->GetEventCount()}); break;
         case 11: NoteIdRange(self->GetEventIds()); break;

@@ -85,10 +85,25 @@ const char *const kModulePaths[] = {
     "C:\\mixed/separators\\in/the\\path/Sims2.exe",
 };
 
+// For ProductInfo_LongModulePaths (ours only): -1 the paths above; 0 a failed call (0, nothing written); 1 a path of
+// 0x18b characters (longer than MAX_PATH, as a long-path-aware process can get); 2 a path filling the whole buffer
+// without a NUL, the size returned (a truncated path, as Windows XP reports it).
+int gModuleMode = -1;
+constexpr size_t kLongModulePath = 0x18b;
+
 uint32_t OnModuleFileName(drawfx::Fake &, const uint32_t *args)
 {
     Log("GetModuleFileNameA(0x%x, %u)", args[0], args[2]);
     char *buffer = reinterpret_cast<char *>(static_cast<uintptr_t>(args[1]));
+    if (gModuleMode == 0) return 0;
+    if (gModuleMode > 0) {
+        const std::string tail = "\\TSBin\\Sub\\Sims2EP9.exe";
+        const size_t total = gModuleMode == 1 ? kLongModulePath : args[2];
+        std::string path = "C:\\" + std::string(total - 3 - tail.size(), 'p') + tail;
+        std::memcpy(buffer, path.data(), total);
+        if (gModuleMode == 1) buffer[total] = 0;
+        return static_cast<uint32_t>(total);
+    }
     const char *path = kModulePaths[gR() % (sizeof(kModulePaths) / sizeof(kModulePaths[0]))];
     std::strcpy(buffer, path);
     return static_cast<uint32_t>(std::strlen(path));
@@ -267,6 +282,59 @@ DIFF_TEST(ProductInfo_InstalledProductDirectories, 0xcb4bb0)
             if (results[1] != results[2])
                 Differ(ctx, "fake " + std::to_string(fake) + " script " + std::to_string(script), results[1], results[2]);
         }
+    }
+}
+
+// ---- Ours only: module paths the original mishandles (no game install reaches them; see ProductInfo.h). A failed
+// GetModuleFileNameA leaves the original's buffer uninitialised, a truncated one unterminated, and a directory of 0x104
+// characters or more overruns InstalledProductDirectories' 0x104-byte block (ORIGINAL-BUG 0xcb4bb0). Ours: an empty or
+// cut-off path, and such a directory counted as not existing.
+
+DIFF_TEST(ProductInfo_LongModulePaths, 0xcb4bb0)
+{
+    // Also: GetProductPaths 0xcb4690.
+    World world(ctx);
+    struct Reset {
+        ~Reset() { gModuleMode = -1; }
+    } reset;
+    for (int mode = 0; mode < 3; ++mode) {
+        world.BeginSide(static_cast<uint32_t>(mode) + 1);
+        gModuleMode = mode;
+        char directory[0x400], module[0x400];
+        std::memset(directory, kPattern, sizeof(directory));
+        std::memset(module, kPattern, sizeof(module));
+        uint32_t directoryLength = 0, moduleLength = 0, exists = 0;
+        product::GetProductPaths("Sims2EP9.exe", nullptr, nullptr, directory, &directoryLength, module, &moduleLength, &exists);
+        const size_t wantModule = mode == 0 ? 0 : mode == 1 ? kLongModulePath : 0x1ff;
+        ctx.cases += 2;
+        if (moduleLength != wantModule || std::strlen(module) != wantModule)
+            ctx.Fail("mode %d: module path length %u (strlen %zu), want 0x%zx", mode, moduleLength, std::strlen(module), wantModule);
+        const bool directoryOk = mode == 0 ? std::strcmp(directory, "\\EP9") == 0
+                                           : directoryLength < 0x200 && std::strlen(directory) == directoryLength &&
+                                                 directoryLength >= 0x104 && std::memcmp(directory, "C:\\pp", 5) == 0;
+        if (!directoryOk) ctx.Fail("mode %d: directory \"%.40s\" length %u", mode, directory, directoryLength);
+
+        // Every product: a long directory is not kept, whatever _access says; the short ones fit their blocks.
+        world.BeginSide(static_cast<uint32_t>(mode) + 11);
+        char **directories = nullptr;
+        int32_t count = 0;
+        ++ctx.cases;
+        if (!product::InstalledProductDirectories("Software\\key\\", &directories, &count) || count != 16 || !directories) {
+            ctx.Fail("mode %d: InstalledProductDirectories failed (count %d)", mode, count);
+            continue;
+        }
+        int kept = 0;
+        for (int32_t i = 0; i < count; ++i) {
+            if (directories[i]) {
+                ++kept;
+                if (mode != 0 || std::strlen(directories[i]) >= 0x104)
+                    ctx.Fail("mode %d: product %d kept \"%.40s\"", mode, i, directories[i]);
+            }
+            std::free(directories[i]);
+        }
+        std::free(directories);
+        ++ctx.cases;
+        if (mode == 0 && kept == 0) ctx.Fail("mode 0: no directory kept (the fake's _access never answered 0)");
     }
 }
 

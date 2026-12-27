@@ -1,12 +1,12 @@
 // cTSAudioEvent and nGZNumerics::AnyVector3 (lane IY): src/audio/cTSAudioEvent.h. /O1 code in the original (_EH_prolog).
 #include "audio/cTSAudioEvent.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFrameworkHelpers.h" // RZUnknownSlot
 
+#include <bit>
 #include <intrin.h>
 #include <new>
 
@@ -57,14 +57,19 @@ const char *AnyVector3::GetTypeName() const
 
 namespace {
 
-// The pool's lock (a cRZCriticalSection): slot 1 Lock, slot 2 Unlock, through its vtable as the original.
+// Holds the pool's lock: slot 1 Lock, slot 2 Unlock, through its interface (the vtable) as the original calls them.
 struct PoolLock {
-    void *lock = GameAddress<void>(cTSAudioEvent::kPoolLock);
-    PoolLock() { VirtualCall<int32_t(__thiscall *)(void *), 1>(lock); }
-    ~PoolLock() { VirtualCall<int32_t(__thiscall *)(void *), 2>(lock); }
+    cIGZCriticalSection *lock = &ts2_rva_10cc3f4;
+    PoolLock() { lock->Lock(); }
+    ~PoolLock() { lock->Unlock(); }
 };
 
 } // namespace
+
+cITSAudioEvent *__cdecl cTSAudioEvent::Create()
+{
+    return new cTSAudioEvent;
+}
 
 cTSAudioEvent::cTSAudioEvent(uint32_t eventId) : mEventId(eventId) {}
 
@@ -79,7 +84,7 @@ void *cTSAudioEvent::operator new(size_t size)
 {
     if (size != kSize) return ::operator new(size);
     PoolLock lock;
-    return GameAddress<RZFixedAllocatorBase>(kPool)->Alloc();
+    return ts2_rva_10cc3e8.Alloc();
 }
 
 void cTSAudioEvent::operator delete(void *block, size_t size)
@@ -90,7 +95,7 @@ void cTSAudioEvent::operator delete(void *block, size_t size)
         return;
     }
     PoolLock lock;
-    GameAddress<RZFastFixed0x34>(kPool)->Free(block);
+    ts2_rva_10cc3e8.Free(block);
 }
 
 bool cTSAudioEvent::QueryInterface(uint32_t riid, void **out)
@@ -202,17 +207,16 @@ void cTSAudioEvent::SetUint32(uint32_t key, uint32_t value)
     SetProperty(&key, &any);
 }
 
-// AnySint32 is still the game's class: a value with its vtable.
 int32_t cTSAudioEvent::GetSint32(uint32_t key)
 {
-    AnySint32 value{GameAddress<const void>(gzany::kSint32VTable), 0};
+    gz::AnySint32 value(0);
     GetPropertyValue(&key, &value);
     return value.mValue;
 }
 
 void cTSAudioEvent::SetSint32(uint32_t key, int32_t value)
 {
-    AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), value};
+    gz::AnySint32 any(value);
     SetProperty(&key, &any);
 }
 
@@ -236,19 +240,16 @@ void cTSAudioEvent::SetVector3(uint32_t key, const float *value)
 
 bool cTSAudioEvent::GetText(uint32_t key, cIGZString *out)
 {
-    AnyString value{GameAddress<const void>(gzany::kStringVTable), nullptr};
+    gz::AnyString value;
     const bool found = GetPropertyValue(&key, &value);
     if (found) out->Copy(*value.mString);
-    value.Destruct();
     return found;
 }
 
 void cTSAudioEvent::SetText(uint32_t key, const cIGZString *text)
 {
-    AnyString any;
-    any.Construct(*text);
+    gz::AnyString any(*text);
     SetProperty(&key, &any);
-    any.Destruct();
 }
 
 bool cTSAudioEvent::GetFirst(uint32_t *key, void **value)
@@ -342,26 +343,40 @@ void cTSAudioEvent::SetWord(uint32_t key, uint32_t value)
     static_cast<cITSAudioEvent *>(this)->SetProperty(&key, &any);
 }
 
+// The Void accessors and the extra object keep a pointer in the same uint32 properties: the game is 32-bit, so the
+// property's word is the pointer's bits.
+static_assert(sizeof(void *) == sizeof(uint32_t), "pointers stored in uint32 properties");
+
+void *cTSAudioEvent::GetPointer(uint32_t key)
+{
+    return std::bit_cast<void *>(GetWord(key));
+}
+
+void cTSAudioEvent::SetPointer(uint32_t key, void *value)
+{
+    SetWord(key, std::bit_cast<uint32_t>(value));
+}
+
 bool cTSAudioEvent::HasData1() { return HasKey(kData1Key); }
 uint32_t cTSAudioEvent::GetData1() { return GetWord(kData1Key); }
-void *cTSAudioEvent::GetVoid1() { return reinterpret_cast<void *>(uintptr_t(GetWord(kData1Key))); }
+void *cTSAudioEvent::GetVoid1() { return GetPointer(kData1Key); }
 void cTSAudioEvent::SetData1(uint32_t value) { SetWord(kData1Key, value); }
-void cTSAudioEvent::SetVoid1(void *value) { SetWord(kData1Key, uint32_t(uintptr_t(value))); }
+void cTSAudioEvent::SetVoid1(void *value) { SetPointer(kData1Key, value); }
 bool cTSAudioEvent::HasData2() { return HasKey(kData2Key); }
 uint32_t cTSAudioEvent::GetData2() { return GetWord(kData2Key); }
-void *cTSAudioEvent::GetVoid2() { return reinterpret_cast<void *>(uintptr_t(GetWord(kData2Key))); }
+void *cTSAudioEvent::GetVoid2() { return GetPointer(kData2Key); }
 void cTSAudioEvent::SetData2(uint32_t value) { SetWord(kData2Key, value); }
-void cTSAudioEvent::SetVoid2(void *value) { SetWord(kData2Key, uint32_t(uintptr_t(value))); }
+void cTSAudioEvent::SetVoid2(void *value) { SetPointer(kData2Key, value); }
 bool cTSAudioEvent::HasData3() { return HasKey(kData3Key); }
 uint32_t cTSAudioEvent::GetData3() { return GetWord(kData3Key); }
-void *cTSAudioEvent::GetVoid3() { return reinterpret_cast<void *>(uintptr_t(GetWord(kData3Key))); }
+void *cTSAudioEvent::GetVoid3() { return GetPointer(kData3Key); }
 void cTSAudioEvent::SetData3(uint32_t value) { SetWord(kData3Key, value); }
-void cTSAudioEvent::SetVoid3(void *value) { SetWord(kData3Key, uint32_t(uintptr_t(value))); }
+void cTSAudioEvent::SetVoid3(void *value) { SetPointer(kData3Key, value); }
 bool cTSAudioEvent::HasData4() { return HasKey(kData4Key); }
 uint32_t cTSAudioEvent::GetData4() { return GetWord(kData4Key); }
-void *cTSAudioEvent::GetVoid4() { return reinterpret_cast<void *>(uintptr_t(GetWord(kData4Key))); }
+void *cTSAudioEvent::GetVoid4() { return GetPointer(kData4Key); }
 void cTSAudioEvent::SetData4(uint32_t value) { SetWord(kData4Key, value); }
-void cTSAudioEvent::SetVoid4(void *value) { SetWord(kData4Key, uint32_t(uintptr_t(value))); }
+void cTSAudioEvent::SetVoid4(void *value) { SetPointer(kData4Key, value); }
 
 bool cTSAudioEvent::HasString()
 {
@@ -372,21 +387,17 @@ bool cTSAudioEvent::HasString()
 bool cTSAudioEvent::GetString(uint32_t iid, void **out)
 {
     const uint32_t key = kStringKey;
-    AnyString value{GameAddress<const void>(gzany::kStringVTable), nullptr};
+    gz::AnyString value;
     static_cast<cITSAudioEvent *>(this)->GetPropertyValue(&key, &value);
-    const bool result = value.mString->QueryInterface(iid, out);
-    value.Destruct();
-    return result;
+    return value.mString->QueryInterface(iid, out);
 }
 
 void cTSAudioEvent::SetString(const cIGZString *text)
 {
     if (!text) return;
     const uint32_t key = kStringKey;
-    AnyString any;
-    any.Construct(*text);
+    gz::AnyString any(*text);
     static_cast<cITSAudioEvent *>(this)->SetProperty(&key, &any);
-    any.Destruct();
 }
 
 bool cTSAudioEvent::HasIGZUnknown()
@@ -413,14 +424,14 @@ bool cTSAudioEvent::HasExtra()
 // ORIGINAL-BUG: the address is used unchecked; with nothing under the key this calls through null.
 bool cTSAudioEvent::GetExtra(uint32_t iid, void **out)
 {
-    auto *object = reinterpret_cast<cIGZUnknown *>(uintptr_t(GetWord(kExtraKey)));
+    auto *object = static_cast<cIGZUnknown *>(GetPointer(kExtraKey));
     return object->QueryInterface(iid, out);
 }
 
 void cTSAudioEvent::SetExtra(cIGZUnknown *object)
 {
     cIGZUnknown *unknown = nullptr;
-    if (object->QueryInterface(1, reinterpret_cast<void **>(&unknown))) SetWord(kExtraKey, uint32_t(uintptr_t(unknown)));
+    if (object->QueryInterface(1, reinterpret_cast<void **>(&unknown))) SetPointer(kExtraKey, unknown);
     if (unknown) unknown->Release();
 }
 

@@ -1,9 +1,14 @@
 #include "simantics/PrimExpression.h"
 
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscObjectDefTable.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
 #include "rz/RZFrameworkHelpers.h"
-
-#include <immintrin.h>
 
 // ---------------------------------------------------------------------------------------------------------
 // SimDataRef
@@ -78,21 +83,70 @@ void *ParamIdentity(void *p)
 
 namespace {
 
-// The secondary vtable's slot 7 (cTSObject::vf4_7 0x531700, ret 0x1c): reads one data value. Fills `ref` with
-// where the value lives; `fpOut` (may be null) gets the owner's float for float-backed data (else null), `out5`
-// (may be null) is zeroed. Returns the value read.
-using ReadDataFn = int16_t(__thiscall *)(void *self, uint32_t owner, uint32_t data, SimDataRef *ref, float **fpOut,
-                                         uint32_t *out5, uint32_t byteArg, uint32_t flagArg);
-constexpr int kReadDataSlot = 7;
-constexpr int kSecondaryNewestSlot = 20; // secondary slot 20: returns an object whose slot 12 gives a 16-bit id
-constexpr int kFrameByteSlot = 16;       // the stack frame's slot 16: a byte for the read
-constexpr int kContextSlotPeople = 26;   // object at +0x40, slot 26: returns the table object
-constexpr int kContextSlotCurrent = 24;  // object at +0x40, slot 24: returns the object whose slot 56 is polled
-constexpr int kTableLookupSlot = 29;     // table object, slot 29(id): returns the object to notify
-constexpr int kNotifySlot = 56;          // the slot called on the notified object / polled object
+// Matches x86 cvttss2si: NaN, infinity, and out-of-range floats produce INT32_MIN (0x80000000) without C++ UB.
+inline int32_t TruncateFloatToInt32(float f)
+{
+    return (f >= -2147483648.0f && f < 2147483648.0f) ? static_cast<int32_t>(f) : INT32_MIN;
+}
 
-// Operators that store into the left operand (1) or only compare/test (0); the table the original switches on.
-constexpr uint8_t kStoresResult[0x16] = {0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1};
+// Special lhs values observed in Prim02 (0x5890c0); their exact SimAntics field names are not yet identified.
+constexpr int16_t kPollTriggerValue = 0x89;   // kExprLess triggers GscObjectDefTable::GetMessageCount when lhs == 0x89
+constexpr int16_t kNotifyLhsDataIndex = 0x56; // owners 3 and 4 notify the object after storing to data index 0x56
+
+// First and last owner ids covered by kPostStoreActions (inclusive: owners 3..17).
+constexpr uint32_t kFirstPostStoreOwner = 3;
+constexpr uint32_t kPostStoreActionCount = 15;
+
+// Operators that store into the left operand (true) or only compare/test (false).
+constexpr bool kOpStoresResult[kExprCount] = {
+    false, // kExprGreater
+    false, // kExprLess
+    false, // kExprEqual
+    true,  // kExprAdd
+    true,  // kExprSubtract
+    true,  // kExprAssign
+    true,  // kExprMultiply
+    true,  // kExprDivide
+    false, // kExprTestBit
+    true,  // kExprSetBit
+    true,  // kExprClearBit
+    true,  // kExprIncrementLess
+    true,  // kExprModulo
+    true,  // kExprAnd
+    false, // kExprGreaterEqual
+    false, // kExprLessEqual
+    false, // kExprNotEqual
+    true,  // kExprDecrementGreater
+    true,  // kExprOr
+    true,  // kExprXor
+    true,  // kExprAssignAbs
+    true,  // kExprCopyTwo
+};
+
+// Post-store side effect by left operand owner (indexed by mLhsOwner - kFirstPostStoreOwner).
+enum class PostStoreAction : uint8_t {
+    NotifyObject = 0, // owners 3 and 4 with mLhsData == kNotifyLhsDataIndex
+    ClampFloat = 1,   // owners 14, 15 and 17 clamp their float to [-100, 100]
+    None = 2,
+};
+
+constexpr PostStoreAction kPostStoreActions[kPostStoreActionCount] = {
+    PostStoreAction::NotifyObject, // 3 (self)
+    PostStoreAction::NotifyObject, // 4 (stack object)
+    PostStoreAction::None,         // 5
+    PostStoreAction::None,         // 6
+    PostStoreAction::None,         // 7
+    PostStoreAction::None,         // 8
+    PostStoreAction::None,         // 9
+    PostStoreAction::None,         // 10
+    PostStoreAction::None,         // 11
+    PostStoreAction::None,         // 12
+    PostStoreAction::None,         // 13
+    PostStoreAction::ClampFloat,   // 14
+    PostStoreAction::ClampFloat,   // 15
+    PostStoreAction::None,         // 16
+    PostStoreAction::ClampFloat,   // 17
+};
 
 // The original's error throw: a C++ exception of type `short` (RTTI name ".F").
 [[noreturn]] void Raise(int16_t code)
@@ -106,7 +160,7 @@ struct HeldObject {
     RZUnknownSlot slot{nullptr};
     ~HeldObject()
     {
-        if (slot.mObject) VirtualCall<uint32_t(__thiscall *)(void *), 2>(slot.mObject);
+        if (slot.mObject) static_cast<cIGZUnknown *>(slot.mObject)->Release();
     }
 };
 
@@ -128,33 +182,29 @@ int32_t Abs32(int32_t v)
 
 int32_t ExpressionPrimitive::Execute(void *frame, ExpressionParam *param)
 {
-    uint8_t *const self = reinterpret_cast<uint8_t *>(this);
-    void *const secondary = self + 4;
-
     SimDataRef lhsRef;
     SimDataRef rhsRef;
     lhsRef.Reset();
     rhsRef.Reset();
 
-    const uint8_t frameByte = VirtualCall<uint8_t(__thiscall *)(void *), kFrameByteSlot>(frame);
-    bool lessCheck = false; // set only by operator 1 (see the end)
-    const uint32_t op = *param->OperatorPtr();
-    const bool stores = op < 0x16 && kStoresResult[op] != 0;
+    const uint8_t frameByte = As<ifaces::cTSTreeStackElem>(frame)->GetFlag16();
+    bool shouldPollAfterCompare = false; // set only by kExprLess (checked at the end when lhs == kPollTriggerValue)
+    const uint32_t op = param->mOperator;
+    const bool stores = op < kExprCount && kOpStoresResult[op];
 
+    auto *const treeSim = As<ifaces::cTSTreeSim>(mTreeSim);
     // Right operand first, then the left (its call also gets the float slot and the frame byte).
-    int16_t rhs = VirtualCall<ReadDataFn, kReadDataSlot>(secondary, *param->RhsOwnerPtr(), param->mRhsData,
-                                                                    &rhsRef, nullptr, nullptr, 0, 1);
+    int16_t rhs = static_cast<int16_t>(treeSim->ReadOperand(param->mRhsOwner, param->mRhsData, &rhsRef, nullptr, nullptr, 0, 1));
     // The float pointer and the scratch word are written by the callee (it zeroes both when it has no float).
     float *fp = nullptr;
     uint32_t scratch = 0;
-    int16_t lhs = VirtualCall<ReadDataFn, kReadDataSlot>(secondary, param->mLhsOwner, param->mLhsData,
-                                                                    &lhsRef, &fp, &scratch, frameByte, stores ? 0 : 1);
+    int16_t lhs = static_cast<int16_t>(treeSim->ReadOperand(param->mLhsOwner, param->mLhsData, &lhsRef, &fp, &scratch, frameByte, stores ? 0 : 1));
 
     int32_t result = -1;
     switch (op) {
     case kExprGreater: result = lhs > rhs; break;
     case kExprLess:
-        lessCheck = true;
+        shouldPollAfterCompare = true;
         result = lhs < rhs;
         break;
     case kExprEqual: result = lhs == rhs; break;
@@ -167,7 +217,7 @@ int32_t ExpressionPrimitive::Execute(void *frame, ExpressionParam *param)
             lhs = static_cast<int16_t>(lhsRef.Get());
         } else if (fp) {
             *fp = *fp + 1.0f;
-            lhs = static_cast<int16_t>(_mm_cvttss_si32(_mm_set_ss(*fp)));
+            lhs = static_cast<int16_t>(TruncateFloatToInt32(*fp));
         } else {
             Raise(0x13);
         }
@@ -179,7 +229,7 @@ int32_t ExpressionPrimitive::Execute(void *frame, ExpressionParam *param)
             lhs = static_cast<int16_t>(lhsRef.Get());
         } else if (fp) {
             *fp = *fp - 1.0f;
-            lhs = static_cast<int16_t>(_mm_cvttss_si32(_mm_set_ss(*fp)));
+            lhs = static_cast<int16_t>(TruncateFloatToInt32(*fp));
         } else {
             Raise(0x13);
         }
@@ -304,36 +354,28 @@ int32_t ExpressionPrimitive::Execute(void *frame, ExpressionParam *param)
         Raise(1);
     }
 
-    // Operator 1 asks the object when the left value is 0x89 (the flag is dropped for any other value).
-    if (lessCheck && lhs != 0x89) lessCheck = false;
+    if (shouldPollAfterCompare && lhs != kPollTriggerValue) shouldPollAfterCompare = false;
 
     if (stores) {
-        // After a store, by the left operand's owner: owners 3 and 4 with data index 0x56 notify an object;
-        // owners 14, 15 and 17 keep their float within +-100.
-        const uint32_t kind = static_cast<uint32_t>(param->mLhsOwner) - 3;
-        int action = 2;
-        if (kind <= 14) {
-            static const uint8_t kActions[15] = {0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 2, 1};
-            action = kActions[kind];
-        }
-        if (action == 0) {
-            if (static_cast<int16_t>(param->mLhsData) == 0x56) {
-                void *const context = *reinterpret_cast<void **>(self + 0x40);
-                void *const table = VirtualCall<void *(__thiscall *)(void *), kContextSlotPeople>(context);
+        const uint32_t ownerIndex = static_cast<uint32_t>(param->mLhsOwner) - kFirstPostStoreOwner;
+        const PostStoreAction action =
+            (ownerIndex < kPostStoreActionCount) ? kPostStoreActions[ownerIndex] : PostStoreAction::None;
+        if (action == PostStoreAction::NotifyObject) {
+            if (static_cast<int16_t>(param->mLhsData) == kNotifyLhsDataIndex) {
+                ifaces::GscObjectTable *const table = As<ifaces::cITSGlobals>(mGlobals)->GetObjectTable();
                 HeldObject held;
-                if (param->mLhsOwner == 3) {
+                if (param->mLhsOwner == kFirstPostStoreOwner) {
                     held.slot.Assign(this);
                 } else {
-                    void *const newest = VirtualCall<void *(__thiscall *)(void *), kSecondaryNewestSlot>(secondary);
-                    const int16_t id = VirtualCall<int16_t(__thiscall *)(void *), 12>(newest);
-                    void *const target = VirtualCall<void *(__thiscall *)(void *, int32_t), kTableLookupSlot>(table, id);
+                    void *const newest = reinterpret_cast<void *>(treeSim->GetTopFrame());
+                    const int16_t id = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(newest)->GetStackObjectId());
+                    void *const target = table->FindObject(id);
                     held.slot.Assign(target);
                     if (!held.slot.mObject) Raise(8);
                 }
-                if (held.slot.mObject)
-                    VirtualCall<uint32_t(__thiscall *)(void *), kNotifySlot>(held.slot.mObject);
+                if (held.slot.mObject) As<ifaces::cTSObject>(held.slot.mObject)->NotifyStateChanged();
             }
-        } else if (action == 1) {
+        } else if (action == PostStoreAction::ClampFloat) {
             if (fp) {
                 if (-100.0f > *fp)
                     *fp = -100.0f;
@@ -343,10 +385,9 @@ int32_t ExpressionPrimitive::Execute(void *frame, ExpressionParam *param)
         }
     }
 
-    if (lessCheck) {
-        void *const context = *reinterpret_cast<void **>(self + 0x40);
-        void *const polled = VirtualCall<void *(__thiscall *)(void *), kContextSlotCurrent>(context);
-        if (VirtualCall<uint32_t(__thiscall *)(void *), kNotifySlot>(polled)) result = 0;
+    if (shouldPollAfterCompare) {
+        ifaces::GscObjectDefTable *const defs = As<ifaces::cITSGlobals>(mGlobals)->GetObjectDefTable();
+        if (defs->GetMessageCount()) result = 0;
     }
     return result;
 }

@@ -32,6 +32,7 @@
 #include "gz/cConnectionManager.h"
 #include "gz/cGZGraphicSystem.h"
 #include "rz/StaticGetters.h"
+#include "word_ptr.h"
 
 #include <climits>
 #include <cstdint>
@@ -134,10 +135,10 @@ inline constexpr drawfx::Slot kWinSlots[] = {
     {1, drawfx::Ret::Int, true, "win.SetTitle", "s"},
     {2, drawfx::Ret::Int, true, "win.SetSize", "uu"}, U,
     {1, drawfx::Ret::Int, true, "win.SetMonitor", "i"}, U, U,
-    {0, drawfx::Ret::Int, true, "win.Slot23", ""},
-    {0, drawfx::Ret::Int, true, "win.Slot24", ""},
+    {0, drawfx::Ret::Int, true, "win.LockPaint", ""},
+    {0, drawfx::Ret::Int, true, "win.UnlockPaint", ""},
     U, U, U, U, U, U, U, U, U, U, U,
-    {0, drawfx::Ret::Int, true, "win.Slot36", ""},
+    {0, drawfx::Ret::Int, true, "win.IsPaintUnlocked", ""},
 };
 inline constexpr drawfx::Iface kWindowIface{"cIGZWin(0x5b637209)", 37, kWinSlots};
 inline constexpr drawfx::Slot kWindowCanvasSlots[] = {
@@ -158,8 +159,8 @@ inline constexpr drawfx::Iface kDrawBufferIface{"cIGZDrawContextAsBuffer", 9, kD
 inline constexpr drawfx::Slot kContextSlots[] = {
     kQI, kAddRefSlot, kReleaseSlot, U, U, U, U, U, U, U, U, U, U, U, U, U, U,
     {1, drawfx::Ret::Int, true, "ctx.SetTarget", "i"}, U, U, U, U,
-    {1, drawfx::Ret::Int, true, "ctx.Slot22", "u"}, U,
-    {1, drawfx::Ret::Int, true, "ctx.Slot24", "u"},
+    {1, drawfx::Ret::Int, true, "ctx.SetBlendMode", "u"}, U,
+    {1, drawfx::Ret::Int, true, "ctx.SetTextureModulate", "u"},
 };
 inline constexpr drawfx::Iface kContextIface{"cIGZDrawContext", 25, kContextSlots};
 
@@ -440,7 +441,7 @@ private:
 struct StandIns {
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDelete)};
-    shape::StandIn framework{0x1ae18d, &::GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &::GZCOM, &StandFramework};
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
     shape::StandIn devices{0x18b470, &nGZGraphic4::GetCurrentDeviceEnum, &StandEnum};
     shape::StandIn formats{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandFormats};
@@ -717,23 +718,23 @@ void RunStubsOurs(cIGZGraphicSystem *s, const uint32_t *a)
     Note("3", s->CreateBuffer(&out));
     Note("3 out", Norm(out));
     Note("4", s->CreateBufferAs(a[0] % 2 ? 0x20732180 : a[1], &out));
-    Note("5", s->Slot5());
-    s->Slot6(a[2]);
-    Note("7", s->Slot7());
-    Note("11", Norm(s->GetZeroMetrics(reinterpret_cast<cGZGraphicSystemMetrics *>(gData.words))));
+    Note("5", s->IsForceSystemRAMSurfaces());
+    s->SetForceSystemRAMSurfaces(a[2] != 0);
+    Note("7", static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s->ScreenBuffer())));
+    Note("11", Norm(s->GetGameMetrics(reinterpret_cast<cGZGraphicSystemMetrics *>(gData.words))));
     Note("12", s->IsFullscreen());
     Note("14", Norm(s->GetCanvas()));
-    Note("15", s->Slot15(a[1], a[2]));
-    Note("16", s->Slot16(a[3]));
-    Note("22", s->Slot22(a[3]));
-    Note("24", s->Slot24(a[3], a[4]));
-    s->Slot25();
+    Note("15", s->Unused15(a[1], a[2]));
+    Note("16", s->Unused16(a[3]));
+    Note("22", s->Unused22(a[3]));
+    Note("24", s->Unused24(a[3], a[4]));
+    s->Unused25();
     Note("26", s->GetScale(&gData.words[0], &gData.words[1]));
-    Note("28", s->Slot28(a[1], a[2], a[3]));
+    Note("28", s->Unused28(a[1], a[2], a[3]));
     Note("32", s->UseSystemCursor());
     s->SetCursor(reinterpret_cast<void *>(uintptr_t(a[1])), int32_t(a[2]), int32_t(a[3]));
-    s->Slot37(1, 2, 3, 4, 5, 6);
-    s->Slot47(1, 2, 3, 4, 5, 6, 7);
+    s->Unused37(1, 2, 3, 4, 5, 6);
+    s->Unused47(1, 2, 3, 4, 5, 6, 7);
     Note("50", s->GetRate50(reinterpret_cast<float *>(&gData.words[2])) == reinterpret_cast<float *>(&gData.words[2])); // returns out
     s->SetSettings(reinterpret_cast<const cGZGraphicSystemSettings *>(gData.settings));
     s->SetFullscreen(a[4] % 2 != 0);
@@ -760,40 +761,40 @@ void RunMoreStubsOriginal(difftest::Context &ctx, void *f, const uint32_t *a)
 
 void RunMoreStubsOurs(cIGZGraphicSystem *s, const uint32_t *a)
 {
-    Note("13", s->Slot13());
-    Note("17", s->Slot17());
-    Note("23", s->Slot23(a[3]));
-    Note("27", s->Slot27());
-    Note("29", s->Slot29(a[1], a[2]));
+    Note("13", s->Unused13());
+    Note("17", s->Unused17());
+    Note("23", s->Unused23(a[3]));
+    Note("27", s->Unused27());
+    Note("29", s->Unused29(a[1], a[2]));
     Note("30", s->ShowCursor(a[3]));
-    s->Slot38(1, 2, 3, 4, 5, 6);
-    s->Slot39(1, 2, 3, 4, 5, 6);
-    s->Slot40(1, 2, 3, 4, 5, 6);
-    s->Slot41(1, 2, 3, 4, 5, 6);
-    s->Slot42(1, 2, 3, 4, 5, 6);
-    s->Slot43(1, 2, 3, 4, 5, 6);
-    s->Slot44(1, 2, 3, 4, 5, 6);
-    s->Slot45(1, 2, 3, 4, 5, 6);
-    s->Slot46(1, 2, 3, 4, 5, 6);
-    s->Slot48(1, 2, 3, 4, 5, 6, 7);
-    s->Slot49(a[0]);
-    s->Slot54(a[1]);
-    s->Slot56(a[2]);
-    s->Slot57(a[3]);
-    s->Slot61(a[4]);
-    s->Slot62(a[5]);
-    s->Slot63(a[6]);
-    s->Slot64(a[7]);
-    s->Slot6(a[0]);
+    s->Unused38(1, 2, 3, 4, 5, 6);
+    s->Unused39(1, 2, 3, 4, 5, 6);
+    s->Unused40(1, 2, 3, 4, 5, 6);
+    s->Unused41(1, 2, 3, 4, 5, 6);
+    s->Unused42(1, 2, 3, 4, 5, 6);
+    s->Unused43(1, 2, 3, 4, 5, 6);
+    s->Unused44(1, 2, 3, 4, 5, 6);
+    s->Unused45(1, 2, 3, 4, 5, 6);
+    s->Unused46(1, 2, 3, 4, 5, 6);
+    s->Unused48(1, 2, 3, 4, 5, 6, 7);
+    s->Unused49(a[0]);
+    s->Unused54(a[1]);
+    s->Unused56(a[2]);
+    s->Unused57(a[3]);
+    s->Unused61(a[4]);
+    s->Unused62(a[5]);
+    s->Unused63(a[6]);
+    s->Unused64(a[7]);
+    s->SetForceSystemRAMSurfaces(a[0] != 0);
     Note("51", s->GetRate51(reinterpret_cast<float *>(&gData.words[3])) == reinterpret_cast<float *>(&gData.words[3])); // returns out
     Note("52", s->GetRate52(reinterpret_cast<float *>(&gData.words[4])) == reinterpret_cast<float *>(&gData.words[4])); // returns out
-    Note("58", s->Slot58());
-    Note("58", s->Slot59());
-    Note("58", s->Slot60());
-    s->Slot65();
-    s->Slot66();
-    s->Slot67();
-    s->Slot68();
+    Note("58", s->Unused58());
+    Note("58", s->Unused59());
+    Note("58", s->Unused60());
+    s->Unused65();
+    s->Unused66();
+    s->Unused67();
+    s->Unused68();
 }
 
 void RunOriginal(difftest::Context &ctx, const Case &c)
@@ -835,7 +836,7 @@ void RunOriginal(difftest::Context &ctx, const Case &c)
         nGZEvent::cEventAttribute r;
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         At<void *(__thiscall *)(void *, nGZEvent::cEventAttribute *, uint32_t)>(ctx, 0x147030)(self, &r, ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots: At<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t)>(ctx, 0x377e0)(self, a[0], a[1], a[2]); break;
@@ -984,7 +985,7 @@ void RunOurs(const Case &c)
     case kRelease: Note("ret", self->Release()); break;
     case kOnConnection:
     case kOnState:
-    case kOnOther: self->OnEvent(EventType(c), a[1], gData.message, a[2]); break;
+    case kOnOther: self->OnEvent(EventType(c), a[1], gData.message, AsPtr(a[2])); break;
     case kOnQuery: Note("ret", self->OnQuery(kListenEvents[a[0] % 3], a[1], gData.words)); break;
     case kNotify: self->NotifyListeners(kListenEvents[a[0] % 3], a[1], gData.words); break;
     case kAsk: Note("ret", self->AskListeners(kListenEvents[a[0] % 3], a[1], gData.words)); break;
@@ -996,12 +997,12 @@ void RunOurs(const Case &c)
     case kEventAttribute: {
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         const nGZEvent::cEventAttribute r = self->GetEventAttribute(ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots:
-        self->SetAttribute(a[0], a[1], a[2]);
-        self->GetAttribute(a[0], a[1], a[2]);
+        self->SetAttribute(a[0], a[1], AsPtr(a[2]));
+        self->GetAttribute(AsPtr(a[0]), a[1], a[2]);
         break;
     case kStubs:
         if (a[7] % 2) RunStubsOurs(face, a);
@@ -1115,7 +1116,7 @@ void RunOurs(const Case &c)
         void *out = nullptr;
         Note("surface", raw->QuerySurface(a[1], &out));
         Note("surface out", Norm(out));
-        Note("raw4", raw->Slot4());
+        Note("raw4", raw->IsHardwareTarget());
         break;
     }
     case kBufTake: break;
@@ -1352,8 +1353,8 @@ DIFF_TEST(cGZGraphicSystem_Behaviour, 0x1474c0)
 DIFF_TEST(cGZGraphicSystem_DeviceState, 0x147ae0)
 {
     Sweep(ctx, 0x147ae0, {kOnState}, 400,
-          {"current device", "GetBackBuffer", "GetWidth", "GetHeight", "GetClassObject", "ctx.SetTarget", "ctx.Slot22",
-           "ctx.Slot24", "db.Init", "db.Refresh", "Release"});
+          {"current device", "GetBackBuffer", "GetWidth", "GetHeight", "GetClassObject", "ctx.SetTarget", "ctx.SetBlendMode",
+           "ctx.SetTextureModulate", "db.Init", "db.Refresh", "Release"});
 }
 
 // The +8 face's slots.
@@ -1362,7 +1363,7 @@ DIFF_TEST(cGZGraphicSystem_Slots, 0x147930)
     Sweep(ctx, 0x147930, {kStubs, kDrawBuffer, kColour, kMetrics, kWindowSlots, kServiceSlots}, 160,
           {"GetClassObject", "IsFullscreen", "db.GetBuffer", "buf.GetNativeColorType", "buf.ToNative", "buf.ToRGB",
            "dx.GetDeviceCount", "GetDC", "GetDeviceCaps", "ReleaseDC", "desktop size", "GetAdapterDisplayMode",
-           "GetBitsPerPixel", "win.Slot23", "win.Slot24", "win.Slot36", "win.GetHwnd", "str.ToChar", "MessageBoxA",
+           "GetBitsPerPixel", "win.LockPaint", "win.UnlockPaint", "win.IsPaintUnlocked", "win.GetHwnd", "str.ToChar", "MessageBoxA",
            "GetCursorPos", "ScreenToClient"});
 }
 

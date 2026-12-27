@@ -29,6 +29,7 @@
 #include "sg_wall_diffusion.h"
 #include "stack_out.h"
 #include "ts_services_fixture.h"
+#include "rz/StaticGetters.h"
 
 #include <array>
 #include <memory>
@@ -171,7 +172,7 @@ struct Fakes {
     Fixture fixture;
     svcfx::AllocatorScope allocator; // the local set's nodes and head (the allocator service, both sides)
     QueryModes modes;
-    shape::CodePatch parts{0x20de97u, shape::CodeOf(&StandPartitions)};
+    shape::StandIn parts{0x20de97u, &GetWallPartitions, &StandPartitions};
     Fakes()
     {
         gImageVT[9] = reinterpret_cast<void *>(&LevelData);

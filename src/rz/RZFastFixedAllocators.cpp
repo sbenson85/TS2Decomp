@@ -43,23 +43,23 @@ template <uint32_t BlockSize> void cRZFastFixedAllocator2<BlockSize>::Free(void 
 
 template <uint32_t BlockSize> RZFixedPage *cRZFastFixedAllocator2<BlockSize>::NewPage()
 {
-    auto page = static_cast<uintptr_t>(RZBlockPoolAlloc(kLog2));
+    auto *fresh = static_cast<RZFixedPage *>(RZBlockPoolAlloc(kLog2));
+    char *blocks = reinterpret_cast<char *>(fresh) + kHeader;
     // Chain from the last block down, so the list runs upwards from the first block.
-    uint32_t next = 0;
+    void *next = nullptr;
     for (uint32_t k = kBlocks; k-- > 0;) {
-        auto *block = reinterpret_cast<uint32_t *>(page + kHeader + static_cast<uintptr_t>(k) * BlockSize);
-        *block = next;
-        next = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(block));
+        void *block = blocks + k * BlockSize;
+        *static_cast<void **>(block) = next;
+        next = block;
     }
-    auto *fresh = reinterpret_cast<RZFixedPage *>(page);
-    fresh->freeList = reinterpret_cast<void *>(static_cast<uintptr_t>(next));
+    fresh->freeList = next;
     fresh->used = 0;
     return fresh;
 }
 
 template <uint32_t BlockSize> void cRZFastFixedAllocator2<BlockSize>::FreePage(RZFixedPage *page)
 {
-    RZBlockPoolFree(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(page)), kLog2);
+    RZBlockPoolFree(page, kLog2);
 }
 
 template <class X> X *__fastcall FastAllocatorAdapters<X>::Construct(X *self)

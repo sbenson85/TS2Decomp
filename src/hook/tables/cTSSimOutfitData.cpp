@@ -1,27 +1,39 @@
-#include "hook/hooks.h"
+#include "cas/BodyPartIds.h"
+#include "cas/OutfitHelpers.h"
 #include "cas/cTSSimOutfitData.h"
+#include "cas/cTSSimOutfitDataBreeds.h"
+#include "hook/hooks.h"
 
+// nTSCASCore::cTSSimOutfitData's class object makes our class (COMDirectorData's table holds its address), so every outfit
+// carries our vtables and none of its slots is hooked. The free functions beside it (src/cas/OutfitHelpers.h,
+// src/cas/BodyPartIds.h, src/cas/cTSSimOutfitDataBreeds.h) are hooked at their RVAs. The game's own 0xb5e100 still builds a
+// cBreedFilter, so its Accept is hooked too.
 namespace {
 
-using Obj = nTSCASCore::cTSSimOutfitData;
-
 const HookSpec kHooks[] = {
-    {"nTSCASCore_cTSSimOutfitData_vf56", 0xba6be0, 14, 0x4a07c3b3, MemberAddress(&Obj::StoreBlock6C)},
-    {"nTSCASCore_cTSSimOutfitData_vf57", 0xb81c80, 14, 0x1a1e942c, MemberAddress(&Obj::StoreBlock7C)},
-    {"nTSCASCore_cTSSimOutfitData_vf58", 0xb81970, 17, 0x600bf74a, MemberAddress(&Obj::StoreBlock8C)},
-    {"nTSCASCore_cTSSimOutfitData_vf15", 0xba6f60, 13, 0x6526b982, MemberAddress(&Obj::StoreByte14C)},
-    {"nTSCASCore_cTSSimOutfitData_vf109", 0xba6f00, 13, 0x704cea08, MemberAddress(&Obj::StoreDword134)},
-    {"nTSCASCore_cTSSimOutfitData_vf54", 0xba6f30, 14, 0x402ec359, MemberAddress(&Obj::StoreFloatBits58)},
-    {"nTSCASCore_cTSSimOutfitData_vf17", 0xb94ce0, 7, 0x8ac19419, MemberAddress(&Obj::Address138)},
-    {"nTSCASCore_cTSSimOutfitData_vf37", 0xb9be90, 7, 0x7e786124, MemberAddress(&Obj::Address0E4)},
-    {"nTSCASCore_cTSSimOutfitData_vf24", 0xba9f80, 14, 0xe8881e81, MemberAddress(&Obj::Dword50OrOne)},
-    {"nTSCASCore_cTSSimOutfitData_vf46", 0xb99410, 32, 0xf8e1454d, MemberAddress(&Obj::SlotForLowestBit)},
-    {"nTSCASCore_cTSSimOutfitData_vf47", 0xbaa250, 20, 0x484c9f73, MemberAddress(&Obj::FlagsContain)},
-    {"nTSCASCore_cTSSimOutfitData_vf111", 0xba6a20, 32, 0x00f8cfd7, MemberAddress(&Obj::SetMaskBits150)},
-    {"nTSCASCore_cTSSimOutfitData_vf110", 0xba6b50, 32, 0x00fc6374, MemberAddress(&Obj::FillSlots154)},
-    {"nTSCASCore_cTSSimOutfitData_vf52", 0xba6f10, 23, 0x0242603b, MemberAddress(&Obj::SetDword50Notify)},
-    {"nTSCASCore_cTSSimOutfitData_vf18", 0xb9aa80, 12, 0x3566d69f, MemberAddress(&Obj::LowWordIsZero)},
-    {"nTSCASCore_cTSSimOutfitData_vf104", 0xb9c110, 32, 0x2260c73a, MemberAddress(&Obj::PreloadParts)},
+    {"cTSSimOutfitData_Create", 0xb98ce0, 32, 0x4e6b852a,
+     reinterpret_cast<void *>(&nTSCASCore::cTSSimOutfitData::Create)},
+    {"nTSCASCore_PartsOfSpecies", 0xb605c0, 32, 0x339f8f19, reinterpret_cast<void *>(&nTSCASCore::PartsOfSpecies)},
+    {"nTSCASCore_AddKeyToParts", 0xb931c0, 32, 0x849fdbad, reinterpret_cast<void *>(&nTSCASCore::AddKeyToParts)},
+    {"nTSCASCore_BuildLayeredMaterial", 0xbab1e0, 32, 0xdce78df8,
+     reinterpret_cast<void *>(&nTSCASCore::BuildLayeredMaterial)},
+    {"nTSCASCore_FindShapeWithSubset", 0xb98120, 32, 0xb6182d79,
+     reinterpret_cast<void *>(&nTSCASCore::FindShapeWithSubset)},
+    {"nTSCASCore_RemoveExtensionsOfKind", 0xc76be0, 32, 0xfa5a99b9,
+     reinterpret_cast<void *>(&nTSCASCore::RemoveExtensionsOfKind)},
+    {"nTSCASCore_RemoveExtensionsOfKindInTree", 0xc76c30, 32, 0xade65973,
+     reinterpret_cast<void *>(&nTSCASCore::RemoveExtensionsOfKindInTree)},
+    {"nTSCASCore_PreloadMaterialTextures", 0xb9bec0, 32, 0x9e6ab600,
+     reinterpret_cast<void *>(&nTSCASCore::PreloadMaterialTextures)},
+    {"nTSCASCore_BodyPartOf", 0xb5b6b0, 32, 0x7cd4c121, reinterpret_cast<void *>(&nTSCASCore::BodyPartOf)},
+    {"nTSCASCore_SkinWordOf", 0xb5fce0, 32, 0x37374387, reinterpret_cast<void *>(&nTSCASCore::SkinWordOf)},
+    {"nTSCASCore_SkinNameOf", 0xb5fd70, 32, 0x5b93a3ab, reinterpret_cast<void *>(&nTSCASCore::SkinNameOf)},
+    {"nTSCASCore_FindBreedOutfits", 0xb5df00, 32, 0x977b58db, reinterpret_cast<void *>(&nTSCASCore::FindBreedOutfits)},
+    {"nTSCASCore_GetBreedBin", 0xb5dea0, 32, 0x47e8ddc3, reinterpret_cast<void *>(&nTSCASCore::GetBreedBin)},
+    {"nTSCASCore_GetBreedBinKey", 0xb5e0a0, 32, 0x5f930628, reinterpret_cast<void *>(&nTSCASCore::GetBreedBinKey)},
+    {"nTSCASCore_CreatePetBin", 0xb5ca30, 32, 0x93b3326c, reinterpret_cast<void *>(&nTSCASCore::CreatePetBin)},
+    {"nTSCASCore_cBreedFilter_Accept", 0xb5e830, 32, 0x5d36576b,
+     reinterpret_cast<void *>(&nTSCASCore::cBreedFilterAdapters::Accept)},
 };
 REGISTER_HOOKS(kHooks);
 

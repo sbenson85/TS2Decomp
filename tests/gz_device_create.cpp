@@ -25,6 +25,7 @@
 #include "code_patch.h"
 #include "d3dfx.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "gz_registry_fx.h"
 #include "gz/GraphicModeSearch.h"
 #include "gz/GraphicServices.h"
@@ -643,7 +644,7 @@ struct StandIns {
     shape::StandIn releaseAll{0x17bb80, &cDeviceResourceManagerDX::ReleaseAll, &StandReleaseAll};
     shape::StandIn stateSetUp{0x1807b0, &cDeviceStateDX::SetUpDevice, &StandStateSetUp};
     shape::StandIn formats{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandFormats};
-    shape::StandIn framework{0x1ae18d, &::GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &::GZCOM, &StandFramework};
     shape::StandIn flush{0x17cdf0, &cDeviceStateDX::Flush, &StandFlush};
     shape::StandIn markTargets{0x17ec40, &cDeviceStateDX::MarkTargetsDirty, &StandMarkTargets};
     shape::StandIn setTarget{0x180050, &cDeviceStateDX::SetBackBufferTarget, &StandSetTarget};
@@ -763,15 +764,15 @@ void SeedCase(std::mt19937 &gen, Case &c, uint32_t op)
     SeedSettings(gen, c, d->mSettings);
     d->mDevice = Pick(gen, 3) ? nullptr : reinterpret_cast<IDirect3DDevice9 *>(&gDevice);
     if (op == kResize) d->mDevice = reinterpret_cast<IDirect3DDevice9 *>(&gDevice);
-    d->mDeviceEnum = reinterpret_cast<cIGZUnknown *>(&gEnum);
+    d->mDeviceEnum = reinterpret_cast<cIDeviceEnum *>(&gEnum);
     d->mResourceManager = reinterpret_cast<cDeviceResourceManagerDX *>(gManagerBlock);
     d->mState = reinterpret_cast<cDeviceStateDX *>(gStateBlock);
     d->mDisplayMonitor = nullptr;
     d->mSwapChainCount = gen() % 4;
     for (unsigned i = 0; i < kChains; ++i)
-        d->mSwapChains[i] = i < d->mSwapChainCount || Pick(gen, 3) ? reinterpret_cast<cIGZUnknown *>(&gChain[i]) : nullptr;
-    if (op == kResize) d->mSwapChains[0] = reinterpret_cast<cIGZUnknown *>(&gChain[0]);
-    d->mTargetProvider = Pick(gen, 3) ? nullptr : reinterpret_cast<cIGZUnknown *>(&gProvider);
+        d->mSwapChains[i] = i < d->mSwapChainCount || Pick(gen, 3) ? reinterpret_cast<cISurfaceDX *>(&gChain[i]) : nullptr;
+    if (op == kResize) d->mSwapChains[0] = reinterpret_cast<cISurfaceDX *>(&gChain[0]);
+    d->mTargetProvider = Pick(gen, 3) ? nullptr : reinterpret_cast<cISurfaceDX *>(&gProvider);
     d->mGpuQuery = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DQuery9 *>(&gQuery);
     d->mSyncSurface = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DSurface9 *>(&gSync);
     d->mProbeTexture = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DTexture9 *>(&gProbe);
@@ -781,7 +782,7 @@ void SeedCase(std::mt19937 &gen, Case &c, uint32_t op)
     d->mDeviceLost = Pick(gen, 4);
     d->mDeviceFailed = Pick(gen, 6);
     d->mReleased = Pick(gen, 8);
-    d->mByte74 = Pick(gen, 3);
+    d->mDriverErrorRetried = Pick(gen, 3);
     d->mCreationBlocked = Pick(gen, 10);
     if (op == kResize) d->mDeviceLost = d->mDeviceFailed = d->mReleased = false;
     if (op == kCanvas) d->mReleased = Pick(gen, 16);
@@ -1016,7 +1017,7 @@ template <class Run> Result Side(const Case &c, d3dfx::ErrorLog &errors, impfx::
             run();
         } catch (const cError &e) {
             char text[48];
-            std::snprintf(text, sizeof(text), "cError vt %d code %d", e.mVTable == GameAddress<void>(0xd9cd70), e.mCode);
+            std::snprintf(text, sizeof(text), "cError vt %d code %d", vtpair::IsTable(vtpair::WordAt(&e), cError::kVTable), e.mCode);
             thrown = text;
         }
         counter.Stop();

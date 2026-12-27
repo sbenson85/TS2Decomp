@@ -110,7 +110,7 @@ void Build(Rig &r, Kind kind, uint32_t seed, int trapSlot = -1)
         edge->mIndex = i % 4;
         edge->mOnext = &r.e[rng() % kEdges];
         edge->mVertex = reinterpret_cast<cIWallVertex *>(&r.v[rng() % kVerts]);
-        edge->mOwner = reinterpret_cast<void *>(uintptr_t(0x1000 + rng() % 8));
+        edge->mOwner = reinterpret_cast<nTSWorld::cIWallSection *>(uintptr_t(0x1000 + rng() % 8));
     }
     if (kind != kOurs) {
         void **vt = shape::GameVTable(kVTable);
@@ -330,7 +330,7 @@ void FoldedCases(difftest::Context &ctx)
         if (one.kind == 0) {
             a = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(one.rva)(&game.e[i], word(game, one.slot));
             switch (one.slot) {
-            case 0: b = shape::P(p->SetOwner(reinterpret_cast<void *>(uintptr_t(word(ours, 0))))); break;
+            case 0: b = shape::P(p->SetOwner(reinterpret_cast<nTSWorld::cIWallSection *>(uintptr_t(word(ours, 0))))); break;
             case 1: b = uint32_t(p->SetIndex(int32_t(word(ours, 1)))); break;
             case 2: b = shape::P(p->SetVertex(reinterpret_cast<cIWallVertex *>(uintptr_t(word(ours, 2))))); break;
             default: b = shape::P(p->SetOnext(reinterpret_cast<cIWallEdge *>(uintptr_t(word(ours, 4))))); break;

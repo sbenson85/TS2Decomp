@@ -203,7 +203,7 @@ uint32_t DecodeRow(ifaces::cIGZFile *stream, uint8_t *dst, uint8_t *buffer, int3
                 }
                 // An absolute run of `length` pixels, padded to a whole number of words.
                 placed += length;
-                const int32_t bytes = static_cast<int32_t>(length * bits + 0xf) >> 3 & ~1;
+                const int32_t bytes = static_cast<int32_t>(length * bits + 15) >> 3 & ~1;
                 result = StreamRead(stream, buffer, bytes);
                 next += bytes;
                 const uint8_t *src = buffer;
@@ -269,7 +269,7 @@ int32_t RunLength(const uint8_t *bytes, int32_t limit)
 // (x * (2^n - 1) + 128) / 255 shifted into place: a channel of `bits` bits.
 int32_t Scaled(uint8_t value, uint8_t bits)
 {
-    return static_cast<int32_t>(((static_cast<uint32_t>(value) << (bits & 31)) - value) + 0x80) / 0xff;
+    return static_cast<int32_t>(((static_cast<uint32_t>(value) << (bits & 31)) - value) + 128) / 255;
 }
 
 // 0x881a04 (__cdecl): one row of B, G, R, A pixels (or indices) as the file stores it into `dst`; the bytes written
@@ -392,10 +392,10 @@ About *__stdcall NewAbout()
     if (about != nullptr) {
         std::memset(about, 0, sizeof(About));
         about->size = sizeof(About);
-        about->unknown1c = kAboutTag;
+        about->tag = kAboutTag;
         about->version = kInfoVersion;
         about->flags = (about->flags & kAboutFlagsMask) | kAboutFlags;
-        about->unknown20 = kFourcc;
+        about->reserved20 = kFourcc;
         about->fourcc = kFourcc;
         about->defaultQuality = 100;
         std::strcpy(about->extensions[0], ".bmp");
@@ -422,8 +422,8 @@ int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *, i
 {
     Instance *instance = static_cast<Instance *>(Allocate(kInstanceBytes));
     if (instance == nullptr) return 0;
-    instance->unknownC = 0;
-    instance->unknown14 = 0;
+    instance->frameIndex = 0;
+    instance->codecData = nullptr;
     instance->stream = stream;
     instance->frameCount = 1;
     instance->fourcc = kFourcc;
@@ -745,7 +745,7 @@ int32_t __stdcall WriteFrame(Instance *instance, const Info *info, const void *p
     Store32(header, kOffsetBlueMask, blueMask);
     Store32(header, kOffsetAlphaMask, alphaMask);
     int32_t pixelBytes = 0;
-    const uint32_t fullRow = static_cast<uint32_t>(bits * width + 0x1f);
+    const uint32_t fullRow = static_cast<uint32_t>(bits * width + 31); // rounded up to whole dwords below
     int32_t rowLength = static_cast<int32_t>((fullRow & 0xffffffe0u) + (static_cast<int32_t>(fullRow) >> 31 & 7u)) >> 3;
     const int32_t bufferBytes = rowLength * 3 + 0x1c;
     uint8_t *const buffer = static_cast<uint8_t *>(Allocate(static_cast<uint32_t>(bufferBytes)));

@@ -167,7 +167,9 @@ DIFF_TEST(RZText_Strings, 0x1afc1f)
         std::memset(ua, 0xCD, sizeof(ua));
         std::memset(ub, 0xCD, sizeof(ub));
         auto *pa = toUtf16(reinterpret_cast<std::u16string *>(ua), *s.AsInterface());
-        auto *pb = RZText::ToUtf16(reinterpret_cast<std::u16string *>(ub), *s.AsInterface());
+        // Ours through the hook row's view of it: the result's address first, returned (RZTextConvert.h).
+        using ToUtf16Raw = std::u16string *(__cdecl *)(void *, const cIGZString &);
+        auto *pb = reinterpret_cast<ToUtf16Raw>(&RZText::ToUtf16)(ub, *s.AsInterface());
         ++ctx.cases;
         if (pa != reinterpret_cast<std::u16string *>(ua) || pb != reinterpret_cast<std::u16string *>(ub) || *pa != *pb || pa->capacity() != pb->capacity()) {
             ctx.Fail("ToUtf16(%zu bytes): %zu/%zu units", input.size(), pa->size(), pb->size());

@@ -23,7 +23,7 @@ using BuildFn = cArrayAttributeEntryRange *(__thiscall *)(void *, cArrayAttribut
 
 uint32_t Count(const cIArrayAttributeEntryIterator *it) { return reinterpret_cast<const uint32_t *>(it)[1]; }
 
-void NoteEntry(const char *label, const cArrayAttributeEntryName &e) { drawfx::Note(label, {e.mWord0, e.mWord1}); }
+void NoteEntry(const char *label, const cArrayAttributeEntryName &e) { drawfx::Note(label, {uint32_t(uintptr_t(e.mGroup)), uint32_t(uintptr_t(e.mName))}); }
 
 } // namespace
 

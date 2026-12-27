@@ -3,10 +3,4 @@
 
 #include "game/game.h"
 
-cTSAudioAmbienceGlobalPrimitiveBase *cTSAudioAmbienceGlobalPrimitiveBase::ConstructWithArg(uint32_t arg)
-{
-    mField4 = 0;
-    mArg = arg;
-    mVTable = GameAddress(kVTable);
-    return this;
-}
+cTSAudioAmbienceGlobalPrimitiveBase::cTSAudioAmbienceGlobalPrimitiveBase(uint32_t id) : mId(id) {}

@@ -23,7 +23,21 @@ cOverlayCheat *__fastcall ConstructOverlayCheat(void *self, void *, cITSEffectsM
 // 0x1d0b4a (__thiscall, ret 8): the cheat family's QueryInterface; `self` is any cheat command (the game's or ours).
 bool __fastcall CheatQueryInterfaceHook(nGZCommandParser::cICommand *self, void *, uint32_t iid, void **out)
 {
-    return CheatQueryInterface(self, iid, out);
+    return static_cast<cCheatCommand *>(self)->cCheatCommand::QueryInterface(iid, out);
+}
+
+// Two more of the family's own slots, for the game's commands that are not written yet.
+// 0x1d0a53 (__thiscall, ret 4)
+const char *__fastcall CheatGetHelpHook(cCheatCommand *self, void *, uint32_t level)
+{
+    return self->cCheatCommand::GetHelp(level);
+}
+// 0x1d0a33 (__thiscall, ret 4): the deleting destructor of every command without fields of its own.
+cCheatCommand *__fastcall CheatDeletingDestructorHook(cCheatCommand *self, void *, uint32_t flags)
+{
+    self->cCheatCommand::~cCheatCommand();
+    if (flags & 1) ::operator delete(self, sizeof(cCheatCommand));
+    return self;
 }
 
 const HookSpec kHooks[] = {
@@ -34,6 +48,8 @@ const HookSpec kHooks[] = {
     {"cOverlayCheat_ctor", 0xbd9da0, 32, 0xd2b636bc, reinterpret_cast<void *>(&ConstructOverlayCheat)},
     {"cTSEffectsManager_KillOrphans", 0xbc97f0, 32, 0x43ec00ab, MemberAddress<&cTSEffectsManager::KillOrphans>()},
     {"CheatQueryInterface", 0x1d0b4a, 32, 0xed983a7b, reinterpret_cast<void *>(&CheatQueryInterfaceHook)},
+    {"CheatGetHelp", 0x1d0a53, 8, 0x821229ad, reinterpret_cast<void *>(&CheatGetHelpHook)},
+    {"CheatDeletingDestructor", 0x1d0a33, 32, 0xd9bc5c64, reinterpret_cast<void *>(&CheatDeletingDestructorHook)},
 };
 REGISTER_HOOKS(kHooks);
 

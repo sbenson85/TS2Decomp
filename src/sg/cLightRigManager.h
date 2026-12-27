@@ -47,6 +47,10 @@ template <unsigned kVbPtr> struct VirtualBaseRef {
     VirtualBaseRef(const VirtualBaseRef &) = delete;
     VirtualBaseRef &operator=(const VirtualBaseRef &) = delete;
     ~VirtualBaseRef();
+
+    static uint8_t *Base(void *object, unsigned entry);
+    static void AddRef(void *object);
+    static void Release(void *object);
 };
 
 // A counted node pointer (plain slot 2 release when non-null): a rig's root.
@@ -108,7 +112,7 @@ public:
     virtual ~cILightRigManager() = default;           // 19 (deleting 0x2c2180)
 };
 
-class cLightRigManager final : public cILightRigManager {
+class cLightRigManager : public cILightRigManager {
 public:
     using RigMap = std::map<std::string, LightRig>;
 

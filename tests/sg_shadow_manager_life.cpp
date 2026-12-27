@@ -25,9 +25,9 @@
 // items, the light holder (class 0x253d2018), the graphic system in cell 0x10ca87c (device, state), the texture
 // manager's GetTexture (textures ready or not, or none).
 // Stood in on both sides (code patches over the image's functions, which ours reach through OriginalFunction): the
-// drawing's callees nobody has replaced (noted): the subset binder 0x3ad4a0, the brush's two draws 0x3ca190 / 0x3ca030,
+// drawing's callees nobody has replaced (noted): the subset binder 0x3ad4a0, the brush's two draws 0x3ca190 / 0x3ca030 (ours too since lane 261124l: the patch covers ours),
 // the animated face 0xae1ed0, the named node 0xae7490, the relative transform 0xaeb2c0 (its out, or another), the
-// light's constructor 0x3a40d0 (the memory freed; the next of a pool of lights handed back), the getters 0x20dfb5 (the texture
+// light's constructor 0x3a40d0 (ours too since lane 261124r: the patch covers ours; the memory freed, the next of a pool of lights handed back), the getters 0x20dfb5 (the texture
 // service), 0x20e0b2 (placement), 0x20de97 (wall partitions), 0x20defb (the camera's owner), 0xb38f60 (the common
 // system), the director 0x1ae18d (it makes the images, the three resources), the block vector's FreeBlock 0x195720
 // (the level message's rectangles: the original reaches it at its address, ours directly), RZMemory's Malloc / Free
@@ -36,16 +36,22 @@
 // cache 0x10f519c, the allocator service 0x10c95d4 / guard 0x10c95d8 (the settings keys' strings), the texture manager
 // 0x10f8f94 (the same fake as the texture service: AddRefId / ReleaseId noted), the cached singleton 0x10cc288 (its
 // object table and the found objects' faces, a holder with a virtual base).
+#include "rz/StaticGetters2.h"
+#include "sg/RoofFaces.h"
 #include "sgfx.h"
 
 #include "code_patch.h"
 
 #include "gz/cIGZPropertySet.h"
+#include "rz/GameAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/StaticGetters.h"
 #include "sg/SGUtilities.h"
+#include "sg/cBlurredRenderTarget.h"
+#include "sg/cProjectiveTextureLight.h"
 #include "sg/cShadowManager.h"
 #include "simantics/ServiceRefVector.h"
+#include "rz/ServiceGetters.h"
 
 #include <array>
 #include <bit>
@@ -135,7 +141,7 @@ constexpr At kBcAt[] = {{54, {1, Ret::Int, true, "GetWorldTransform", "a"}},
 constexpr auto kBcSlots = Table<141>(kBcAt);
 constexpr drawfx::Iface kBc{"ClassBC", 141, kBcSlots.data(), false, drawfx::kTestTable};
 
-// A tree node (the shadowed nodes, their children and old parent, class 0x65246462 mRefC4, the shape holders): the
+// A tree node (the shadowed nodes, their children and old parent, class 0x65246462 mCasterHolder, the shape holders): the
 // composition-tree slots the drawing calls, cITransformNode's setters, cIBoundedNode's 70 / 72, cIShapeRefNode's
 // 93-97, and 124 the name.
 constexpr At kTreeAt[] = {{34, {0, Ret::Int, true, "GetParent", ""}},
@@ -183,8 +189,8 @@ constexpr At kLightAt[] = {{13, {2, Ret::Int, true, "SetMatrix", "au"}}, {14, {1
 constexpr auto kLightSlots = Table<15>(kLightAt);
 constexpr drawfx::Iface kLight{"Light", 15, kLightSlots.data(), false, drawfx::kTestTable};
 
-// An animated face (0xae1ed0's answer): 52 a bone by id.
-constexpr At kAnimFaceAt[] = {{52, {1, Ret::Int, true, "Bone", "u"}}};
+// An animated face (0xae1ed0's answer, a cIChoreoQueue: sg/cIChoreoQueue.h): 52 IKTargetNode, a bone by id.
+constexpr At kAnimFaceAt[] = {{52, {1, Ret::Int, true, "IKTargetNode", "u"}}};
 constexpr auto kAnimFaceSlots = Table<53>(kAnimFaceAt);
 constexpr drawfx::Iface kAnimFace{"AnimatedFace", 53, kAnimFaceSlots.data(), false, drawfx::kTestTable};
 
@@ -940,11 +946,15 @@ void *__cdecl StandDirector()
     return &gw.director;
 }
 // ServiceBlockVector::FreeBlock (0x195720, verified elsewhere): the original reaches it at its address, ours directly.
+// PrepareNode's list of levels is a vector over the allocator service in ours and this block type in the original,
+// whose body frees with RZMemory::Free; the service forwards to the same heap (rz/GameAllocator.h). So the stand-in
+// frees through the service, and what is compared is which block is freed and when (an empty list frees nothing).
+// The test heap log (header: "RZMemory's Malloc/Free and the game's operator new/delete/free go to ours") counts and
+// normalises that free on both sides.
 void __fastcall StandFreeBlock(ServiceBlockVector *v, void *)
 {
-    drawfx::Note("free block", drawfx::Ptr(v->mFirst));
     if (!v->mFirst) return;
-    ::operator delete(v->mFirst);
+    as2::FreeViaAllocatorService(v->mFirst, 0);
     v->mFirst = v->mLast = v->mEnd = nullptr;
 }
 void *__cdecl TestRzMalloc(uint32_t bytes) { return ::operator new(bytes ? bytes : 1); }
@@ -954,19 +964,21 @@ void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void __cdecl GameFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::CodePatch bindSubset{0x3ad4a0u, shape::CodeOf(&StandBindSubset)};
-    shape::CodePatch brushTexture{0x3ca190u, shape::CodeOf(&StandBrushTexture)};
-    shape::CodePatch brushTarget{0x3ca030u, shape::CodeOf(&StandBrushTarget)};
+    shape::StandIn bindSubset{0x3ad4a0u, &nGZSceneGraph::BindSubsetMaterial, &StandBindSubset}; // ours since lane 261209o: both sides
+    shape::StandIn brushTexture{0x3ca190u, &nTSSG::DrawBlurToTexture, &StandBrushTexture};
+    shape::StandIn brushTarget{0x3ca030u, &nTSSG::DrawBlurToTarget, &StandBrushTarget};
     shape::StandIn animated{0xae1ed0u, &nGZSceneGraph::AnimatedFaceOf, &StandAnimated};
     shape::StandIn named{0xae7490u, &nGZSceneGraph::FindNodeByName, &StandNamed};
     shape::StandIn relative{0xaeb2c0u, &nGZSceneGraph::RelativeTransform, &StandRelative};
     shape::CodePatch light{0x3a40d0u, shape::CodeOf(&StandLight)};
-    shape::CodePatch textures{0x20dfb5u, shape::CodeOf(&StandTextures)};
-    shape::CodePatch placement{0x20e0b2u, shape::CodeOf(&StandPlacement)};
-    shape::CodePatch partitions{0x20de97u, shape::CodeOf(&StandPartitions)};
-    shape::CodePatch cameraOwner{0x20defbu, shape::CodeOf(&StandCameraOwner)};
-    shape::CodePatch common{0xb38f60u, shape::CodeOf(&StandCommon)};
-    shape::StandIn director{0x1ae18du, &GetDirectorFrameworkObject, &StandDirector};
+    // Our side calls ours (sg/cProjectiveTextureLight.h, tested in sg_projective_texture_light): the same pool.
+    shape::CodePatch lightOurs{const_cast<uint8_t *>(&cProjectiveTextureLight_Constructor), shape::CodeOf(&StandLight)};
+    shape::StandIn textures{0x20dfb5u, &GetCachedTextureManager, &StandTextures};
+    shape::StandIn placement{0x20e0b2u, &GetWorldDB, &StandPlacement};
+    shape::StandIn partitions{0x20de97u, &GetWallPartitions, &StandPartitions};
+    shape::StandIn cameraOwner{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandCameraOwner)};
+    shape::StandIn common{0xb38f60u, &GetCachedCommonSystem, &StandCommon}; // ours since lane 261126e: both sides
+    shape::StandIn director{0x1ae18du, &GZCOM, &StandDirector};
     shape::StandIn freeBlock{0x195720u, &ServiceBlockVector::FreeBlock, &StandFreeBlock};
     shape::StandIn rzMalloc{0x1be3b0u, &RZMemory::Malloc, &TestRzMalloc};
     shape::StandIn rzFree{0x1be3a1u, &RZMemory::Free, &TestRzFree};
@@ -1350,7 +1362,7 @@ struct Run {
                 if (W(e, 0) == 1 && int32_t(W(e, 0x34)) >= 0 && !W(o, 0x50)) return; // the null renderer read
             Slot0<9, void>(o, index);
         } else if (what < 21 || what >= 40) {
-            // The original uses mRefBC and mRefC4 without a null test, and writes the handle without one.
+            // The original uses mCameraNode and mCasterHolder without a null test, and writes the handle without one.
             if (!W(o, 0xbc) || !W(o, 0xc4)) return;
             for (float &f : gw.buf.position) f = Coordinate();
             if (rng() % 8 == 0) gw.buf.position[0] = gw.buf.position[1] = gw.buf.position[2] = 0.0f;
@@ -1483,7 +1495,7 @@ void RunHelpers(difftest::Context &ctx, bool original, std::mt19937 &rng)
 {
     difftest::AllocationCounter counter;
     Fake *const trees[] = {&gw.c4, &gw.nodes[0], &gw.nodes[1], &gw.nodes[3], &gw.kids[1], &gw.parent};
-    // Some of the nodes under mRefC4 first, as a drawing leaves them.
+    // Some of the nodes under mCasterHolder first, as a drawing leaves them.
     for (unsigned i = 0; i < kNodes; ++i)
         if (rng() % 3 == 0) Attach(gw.c4, gw.nodes[i]);
     const unsigned steps = 4 + rng() % 24;

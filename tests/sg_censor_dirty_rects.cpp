@@ -14,14 +14,18 @@
 //       another value). After each call: the result, the vector or list (size, capacity, array, contents), each frame
 //       state's rectangles, the pass's draw counts and the block's words. At the end the fakes' counts and the heap.
 //
-// Fakes: the viewer (slots 99, 116), the COM director (GetDirectorFrameworkObject 0x1ae18d stood in; slot 3 answers a
+// Fakes: the viewer (slots 99, 116), the COM director (GZCOM 0x1ae18d stood in; slot 3 answers a
 // counted state), each frame state's cIGZUnknown (embedded; counted), the texture surface (slot 12 Apply), the device
-// (slot 27 Clear: the colour read from the game's cell 0x100933c, which the test fills), the device state (slot 12
+// (slot 27 Clear: the colour, the game's cell 0x100933c, which the test fills with the constant ours holds), the device state (slot 12
 // ApplyStateCommand, the command's header and the words the device reads; slot 25 SetProjection) and the items'
 // material variants (slot 11 Draw). The game's operator new / delete / free are stood in to ours.
+//
+// The item scissor byte 0x10d9d24 is varied although xrefs.py shows no write to it (only 0x3743a0 reads it; zero in the
+// image), to compare both arms; it is put back after.
 #include "sgfx.h"
 
 #include "code_patch.h"
+#include "fp_mode_draw.h"
 #include "heap_poison.h"
 
 #include "rz/StaticGetters.h"
@@ -181,7 +185,7 @@ void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void __cdecl GameFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};
@@ -247,7 +251,7 @@ void PickItems(std::mt19937 &rng)
         DynamicRectRecord &record = gw.records[i];
         for (unsigned b = 0; b < sizeof record; ++b) reinterpret_cast<uint8_t *>(&record)[b] = uint8_t(rng());
         record.mDrawn = PickByte(rng);
-        record.mFlag1d = PickByte(rng);
+        record.mMarked = PickByte(rng);
     }
 }
 void PickViewerState(std::mt19937 &rng)
@@ -283,10 +287,9 @@ void Build(uint32_t seed, drawfx::Cells &cells)
     gw.pass.mDeviceState = reinterpret_cast<nGZGraphic4::cDeviceStateDX *>(&gw.deviceState);
     PickPass(rng);
     PickItems(rng);
-    // The clear colour: four distinct floats.
-    static const float kColors[] = {0.0f, 1.0f, 0.5f, 0.25f, -1.0f, 0.125f, 2.0f, 0.75f};
-    for (unsigned i = 0; i < 4; ++i)
-        cells.Set(kClearColorCell + 4 * i, std::bit_cast<uint32_t>(kColors[(seed + 3 * i) % std::size(kColors)] + float(i)));
+    // The clear colour: the game's constant (1, 0, 0, 0), which only this strategy reads; ours is that constant, so the
+    // cell is not varied (docs/verification.md: narrowing to what the game relies on).
+    for (unsigned i = 0; i < 4; ++i) cells.Set(kClearColorCell + 4 * i, std::bit_cast<uint32_t>(i == 0 ? 1.0f : 0.0f));
 }
 
 DynamicStrategyState *MakeState(unsigned i, std::mt19937 &rng)
@@ -294,14 +297,14 @@ DynamicStrategyState *MakeState(unsigned i, std::mt19937 &rng)
     auto *const s = static_cast<DynamicStrategyState *>(::operator new(sizeof(DynamicStrategyState)));
     for (uint32_t b = 0; b < sizeof(DynamicStrategyState); ++b) reinterpret_cast<uint8_t *>(s)[b] = uint8_t(rng());
     gw.stateFakes[i].Embed(s);
-    new (&s->mRects54) Rects();
-    FillRects(s->mRects54, rng);
+    new (&s->mFrameRects) Rects();
+    FillRects(s->mFrameRects, rng);
     return s;
 }
 void FreeStates()
 {
     for (DynamicStrategyState *&s : gw.states) {
-        std::destroy_at(&s->mRects54);
+        std::destroy_at(&s->mFrameRects);
         ::operator delete(s);
         s = nullptr;
     }
@@ -348,7 +351,7 @@ void NoteWorld()
         c.words.push_back(drawfx::Ptr(gw.viewerState));
         drawfx::gLog.push_back(std::move(c));
     }
-    for (const DynamicStrategyState *s : gw.states) NoteRects("frame state rects", s->mRects54);
+    for (const DynamicStrategyState *s : gw.states) NoteRects("frame state rects", s->mFrameRects);
 }
 void NoteFakes()
 {
@@ -414,7 +417,7 @@ void RunSeed(difftest::Context &ctx, bool original, std::mt19937 &rng)
             else if (change == 2) PickViewerState(rng);
             else if (change == 3) PickPass(rng);
             else if (change == 4) PickItems(rng);
-            else FillRects(gw.states[rng() % kStates]->mRects54, rng);
+            else FillRects(gw.states[rng() % kStates]->mFrameRects, rng);
         }
         NoteWorld();
         drawfx::Note("step heap", {what, uint32_t(counter.Blocks()), uint32_t(counter.Bytes())});
@@ -482,7 +485,7 @@ void PickDrawItems(std::mt19937 &rng)
     for (unsigned i = 0; i < kMaxItems; ++i) {
         gw.items[i].mSortKey = rng() % 8 ? kKeys[rng() % std::size(kKeys)] : int32_t(rng());
         DynamicRectRecord &r = gw.records[i];
-        for (uint8_t *b : {&r.mDrawn, &r.mFlag1d, &r.mFlag1f, &r.mFlag20, &r.mUnknown21, &r.mSecond, &r.mFlag1c})
+        for (uint8_t *b : {&r.mDrawn, &r.mMarked, &r.mRectRecomputed, &r.mMaterialSorted, &r.mSortedUnchanged, &r.mSecond, &r.mChanged})
             *b = PickByte(rng);
         const DynamicWords16 rect = MakeRect(rng);
         std::memcpy(r.mRect, rect.w, sizeof r.mRect);
@@ -643,8 +646,11 @@ void RunDraw(difftest::Context &ctx, bool original, std::mt19937 &rng)
             for (unsigned n = rng() % 4 == 0 ? 0 : rng() % 6; n; --n) rects.push_back(MakeRect(rng));
             const uint32_t second = ByteArg(rng);
             drawfx::Note("clear", second);
+            // The original multiplies the scale by the aspect on the x87: the modes drawn apart for each unit.
+            fpmode::Draw modes(rng);
             if (original) ctx.Original<ClearRectsFn>(0x373b70)(self, pass, &rects, second);
             else A::ClearRects(Strategy(), nullptr, pass, &rects, second);
+            fpmode::Draw::Note();
         } else {
             const unsigned change = rng() % 9;
             drawfx::Note("change", change);

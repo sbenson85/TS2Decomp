@@ -1,0 +1,5 @@
+{"iface": "cITSWinBtn", "class": "cTSWinBtn", "vtable": 0, "slot": 3, "name": "SetStateScale", "ret": "void", "params": [{"type": "u32", "name": "state"}, {"type": "f32", "name": "from"}, {"type": "f32", "name": "to"}], "source": "lane 261226x (annotate)", "lane": "261226x"}
+{"iface": "cITSWinBtn", "class": "cTSWinBtn", "vtable": 0, "slot": 4, "name": "SetScaleSteps", "ret": "void", "params": [{"type": "i32", "name": "steps"}], "source": "lane 261226x (annotate)", "lane": "261226x"}
+{"iface": "cITSWinBtn", "class": "cTSWinBtn", "vtable": 0, "slot": 5, "name": "SetSmallestScaleChange", "ret": "void", "params": [{"type": "f32", "name": "change"}], "source": "lane 261226x (annotate)", "lane": "261226x"}
+{"iface": "cTSWinBtn", "class": "cTSWinBtn", "vtable": 0, "slot": 6, "name": "SetScaled", "ret": "void", "params": [{"type": "bool", "name": "on"}], "source": "lane 261226x (annotate)", "lane": "261226x"}
+{"iface": "cTSWinBtn", "class": "cTSWinBtn", "vtable": 0, "slot": 7, "name": "PrepareScaling", "ret": "void", "params": [], "source": "lane 261226x (annotate)", "lane": "261226x"}

@@ -1,4 +1,4 @@
-// nTSSG::cNHoodOccupantManager (lane GO, src/ts/nTSSGNHoodOccupantManager.*): difftests in the standalone shape
+﻿// nTSSG::cNHoodOccupantManager (lane GO, src/ts/nTSSGNHoodOccupantManager.*): difftests in the standalone shape
 // (docs/standalone-shape.md, "Tests"). Fixture: tests/ts_services_fixture.h (recording fakes for the framework object, the
 // property set and notifier, the message server, the scene-graph system, the scene, the root and every held node).
 //
@@ -12,13 +12,20 @@
 
 #include "app/AppServices2.h"
 #include "code_patch.h"
+#include "vt_pairs.h"
+#include "compgeom/Matrix4.h"
 #include "game/game.h"
 #include "sg/DetailObject.h"
+#include "sg/EffectKeys.h" // EffectManagerOf (0xb3c1d0, stood in)
 #include "sg/SGUtilities.h"
+#include "sg/cObjectModel.h" // FindEffectsExtension (0x267560, stood in)
+#include "sg/SgSystemService.h"
+#include "sg/cLotSkirt.h" // TriangleNormal 0x2a5900
 #include "sg/cRenderGroupNameIterator.h"
 #include "shape.h"
 #include "stack_out.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cNHoodOccupantExtension.h"
 #include "ts/nTSSGNHoodOccupantManager.h"
 #include "world/WorldTileMath.h"
 
@@ -36,6 +43,7 @@
 #include <windows.h>
 
 namespace {
+constexpr uint32_t kSgSystemCell = 0x10cc458; // the game cell caching the scene-graph system (nTSSG::GetCachedStateService)
 
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
 constexpr svcfx::ValueKinds kValueKinds[] = {{1, "dd"}, {8, "dd"}, {9, "dd"}, {10, "dd"}, {11, "dd"}, {12, "dd"}, {16, "dd"}, {17, "dd"}, {18, "dd"}, {21, "dd----d"}, {22, "dd----d"}};
@@ -101,13 +109,13 @@ uint32_t NotifierWatch(Obj *, uint32_t *a)
 void World(Globals &g, std::mt19937 &rng)
 {
     g.Set(kFrameworkCell, &F(kFw));
-    // the director's framework (slot 12 of the fixture's director, GetDirectorFrameworkObject) is fixture fake gFrameworkIndex:
+    // the director's framework (slot 12 of the fixture's director, GZCOM) is fixture fake gFrameworkIndex:
     // other test files set it (e.g. ts_neighbor_manager_services.cpp) and leave it, so set it here (lane GW: BuildScene failed
     // in the full suite only, its framework slot 3 then called an unset slot of another fake)
     gFrameworkIndex = kFw;
     // the game option mask (0x10faf94, read by HasOptionBits; non-zero so nothing queries it): bit 7 set or clear, other bits
     g.SetWord(0x10faf94, (rng() % 2 ? 0x80u : 0u) | 0x100u | (rng() % 2 ? 0x40u : 0u));
-    g.Set(M::kSgSystemCache, rng() % 2 ? &F(kSg) : nullptr);
+    g.Set(kSgSystemCell, rng() % 2 ? &F(kSg) : nullptr);
     F(kFw).Set(5, "ddp", 0u, &FwQuery);
     F(kProps).value[0] = rng() % 3 != 0;
     F(kProps).value[1] = rng() % 3 == 0 ? 0x100 : rng() % 2 ? 1 : 0x80;
@@ -182,11 +190,11 @@ void Seed(M *m, std::mt19937 &rng, bool nodes)
     auto pick = [&](Fake f) -> cIGZUnknown * { return rng() % 4 ? reinterpret_cast<cIGZUnknown *>(&F(f)) : nullptr; };
     m->mInitialized = uint8_t(rng() % 3 ? 1 : 0);
     m->mRefCount = 2 + rng() % 5;
-    m->mAppSlot12.mObject = pick(kApp12);
-    m->mAppSlot11.mObject = pick(kApp11);
+    m->mGridOccupants.mObject = pick(kApp12);
+    m->mNHoodTerrain.mObject = pick(kApp11);
     m->mSgSystem.mObject = pick(kSgMember);
     m->mRoot.mObject = rng() % 5 ? reinterpret_cast<cIGZUnknown *>(&F(kRoot)) : nullptr;
-    m->mRef78.mObject = pick(kRef78);
+    m->mFxCubePart.mObject = pick(kRef78);
     m->mFloraNode.mObject = pick(kFlora);
     for (int i = 0; i < 4; ++i) {
         m->mLayerNodes[i].mObject = pick(Fake(kLayer0 + i));
@@ -764,6 +772,17 @@ uint32_t Ref78Text(Obj *, uint32_t *a)
     return 0;
 }
 
+// ref78's slot 35 (the text of the material set on every subset)
+uint32_t Ref78Text1(Obj *, uint32_t *a)
+{
+    for (const char *p = reinterpret_cast<const char *>(a[0]); *p; ++p) Ev(uint8_t(*p));
+    return 0;
+}
+
+// Test narrowing (docs/verification.md): string arguments of the node setters (BindMaterial, AddRenderGroup,
+// BindMaterialToAllSubsets) are declared 'x' (not logged as a word) and their handlers log the characters instead of the
+// pointer. The literals live at different addresses in our image and the original's, so a 'p' pointer word can never match;
+// the text itself is compared, which is what the game relies on.
 struct MessageStandIns {
     shape::StandIn add{0x2a7500, &M::AddOccupant, &StandAdd};
     shape::StandIn remove{0x2a8e70, &M::RemoveOccupant, &StandRemove};
@@ -821,8 +840,8 @@ DIFF_TEST(NHoodSG_DoMessage, 0x2a7670)
             X(mMode).Set(17, 0, rng() % 3 ? 3u : 2u);
             X(mMode).Set(31, 0, rng() % 2 ? 1u : 0u);
             // the ref78 setting and texts
-            F(kRef78).Set(34, "pp", 0u, &Ref78Text);
-            F(kRef78).Set(35, "p", 0u);
+            F(kRef78).Set(34, "xx", 0u, &Ref78Text); // both texts logged by Ref78Text
+            F(kRef78).Set(35, "x", 0u, &Ref78Text1); // the text logged by Ref78Text1
             // the props' nodes (the fade loop): never null (the original asks every one), each answering its shape or not
             for (unsigned i = 0; i < 3; ++i) {
                 F(Fake(kNode0 + i)).Set(0, "dp", 0u, &MineQuery);
@@ -845,7 +864,7 @@ DIFF_TEST(NHoodSG_DoMessage, 0x2a7670)
 }
 
 // The message helpers called directly (DoMessage reaches each too): RefreshOccupant 0x2a9ba0, HighlightOccupant 0x2a8040,
-// ClearOccupantHighlight 0x2a8e30, ApplyTexts 0x2a9260, ApplyRef78Setting 0x2a8020; the original at its RVA, ours as our
+// ClearOccupantHighlight 0x2a8e30, ApplyTexts 0x2a9260, ApplyFxCubeSetting 0x2a8020; the original at its RVA, ours as our
 // member.
 DIFF_TEST(NHoodSG_MessageHelpers, 0x2a9ba0)
 {
@@ -854,8 +873,8 @@ DIFF_TEST(NHoodSG_MessageHelpers, 0x2a9ba0)
         Run(ctx, "MessageHelpers", seed, 2, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
             ResetMine();
             OccupantWorld(rng);
-            F(kRef78).Set(34, "pp", 0u, &Ref78Text);
-            F(kRef78).Set(35, "p", 0u);
+            F(kRef78).Set(34, "xx", 0u, &Ref78Text); // both texts logged by Ref78Text
+            F(kRef78).Set(35, "x", 0u, &Ref78Text1); // the text logged by Ref78Text1
             FakeTexts fake(m, rng() % 4);
             auto *occupant = reinterpret_cast<cIGZUnknown *>(&X(mOccupant));
             const uint32_t argb = rng() % 4 ? rng() : rng() % 2 ? 0xffffffffu : 0u;
@@ -864,7 +883,7 @@ DIFF_TEST(NHoodSG_MessageHelpers, 0x2a9ba0)
             case 1: Call<void>(ctx, m, route, kNoFace, 0x2a8040, shape::MemberCode(&M::HighlightOccupant), occupant, argb); break;
             case 2: Call<void>(ctx, m, route, kNoFace, 0x2a8e30, shape::MemberCode(&M::ClearOccupantHighlight), occupant); break;
             case 3: Call<void>(ctx, m, route, kNoFace, 0x2a9260, shape::MemberCode(&M::ApplyTexts)); break;
-            default: Call<void>(ctx, m, route, kNoFace, 0x2a8020, shape::MemberCode(&M::ApplyRef78Setting)); break;
+            default: Call<void>(ctx, m, route, kNoFace, 0x2a8020, shape::MemberCode(&M::ApplyFxCubeSetting)); break;
             }
             CaptureMine();
             return 0;
@@ -904,7 +923,7 @@ DIFF_TEST(NHoodSG_SetMergeFlora, 0x2a93c0)
         Run(ctx, "SetMergeFlora", seed, 3, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
             ResetMine();
             m->mRoot.mObject = reinterpret_cast<cIGZUnknown *>(&F(kRoot));
-            m->mAppSlot12.mObject = reinterpret_cast<cIGZUnknown *>(&F(kApp12));
+            m->mGridOccupants.mObject = reinterpret_cast<cIGZUnknown *>(&F(kApp12));
             F(kApp12).Set(11, "p", 0u, &AppOccupants);
             gOccupantCount = rng() % 5;
             for (unsigned i : {mOccupant, mNode, mShape}) X(i).value[2] = rng() % 4;
@@ -974,6 +993,7 @@ uint32_t __fastcall VPosition(VObj *self, void *, float *out, uint32_t arg)
     Ev(0x95);
     Ev(arg);
     for (int i = 0; i < 3; ++i) out[i] = self->val[i];
+    for (int i = 3; i < 7; ++i) out[i] = -7.5e8f; // the rest of the 0x1c-byte transform the real view writes
     return 0;
 }
 float *__cdecl StandGround(float *out, const float *pos)
@@ -1093,6 +1113,9 @@ DIFF_TEST(NHoodSG_UpdateFade, 0x2a9610)
                     for (unsigned k = 0; k < 6; ++k) gV[i].val[k] = box[k];
                 }
             }
+            // The view exactly on a camera bound (min x / min y / max x / max y): the clamp compares are strict.
+            if (rng() % 4 == 0) gV[1].val[0] = gV[0].val[rng() % 2 ? 0 : 2];
+            if (rng() % 4 == 0) gV[1].val[1] = gV[0].val[rng() % 2 ? 1 : 3];
             for (unsigned i = 0; i < 3; ++i) {
                 F(Fake(kNode0 + i)).Set(0, "dp", 0u, &NodeShape);
                 F(Fake(kNode0 + i)).value[0] = rng() % 5 != 0;
@@ -1169,7 +1192,7 @@ uint32_t AppOthers(Obj *, uint32_t *a)
 
 DIFF_TEST(NHoodSG_BuildScene, 0x2a8780)
 {
-    shape::CodePatch state(0x211da3, reinterpret_cast<void *>(&StandState));
+    shape::StandIn state(0x211da3, &nTSSG::GetCachedStateService, &StandState);
     shape::StandIn footprint(0x2a8570, &M::FootprintIn, &StandFootprintIn);
     shape::StandIn prepare(0x2a81f0, &M::PrepareBuildAll, &Stand0);
     shape::StandIn layers(0x2a5a40, &M::BuildFloraNode, &Stand5a40);
@@ -1283,7 +1306,7 @@ uint32_t __fastcall TEvent(TNode *self, void *, uint32_t id, uint32_t arg, const
     Ev(self->id);
     Ev(id);
     Ev(arg);
-    Ev(event[0] == shape::P(GameAddress<void>(0xdb07d4)));
+    Ev(vtpair::ToGame(event[0]) == shape::P(GameAddress<void>(0xdb07d4))); // ours builds our cVector4fEvent (a vtable pair)
     for (int i = 1; i < 5; ++i) Ev(event[i]);
     return 0;
 }
@@ -1375,7 +1398,7 @@ DIFF_TEST(NHoodSG_NodeFlags, 0x2a5560)
             const uint32_t set = rng(), clear = rng() % 3 ? rng() : 0u;
             gEv.clear();
             if (side == 0) ctx.Original<void(__cdecl *)(void *, uint32_t, uint32_t)>(0x2a5560)(root, set, clear);
-            else M::ChangeNodeFlags(root, set, clear);
+            else M::ChangeNodeFlags(reinterpret_cast<nGZSceneGraph::cIRenderableNode *>(root), set, clear);
             b[side] = gEv;
         }
         Same(ctx, b[0], b[1], "NodeFlags", seed);
@@ -1394,7 +1417,7 @@ DIFF_TEST(NHoodSG_NodeColor, 0x2a55e0)
             for (float &f : rgba) f = float(rng() % 256) / 255.0f;
             gEv.clear();
             if (side == 0) ctx.Original<void(__cdecl *)(void *, uint32_t, const float *)>(0x2a55e0)(root, arg, rgba);
-            else M::SetNodeColor(root, arg, rgba);
+            else M::SetNodeColor(reinterpret_cast<nGZSceneGraph::cIRenderableNode *>(root), arg, rgba);
             b[side] = gEv;
         }
         Same(ctx, b[0], b[1], "NodeColor", seed);
@@ -1411,7 +1434,7 @@ DIFF_TEST(NHoodSG_LayerOf, 0x2a7f20)
         Blob b[2];
         for (int side = 0; side < 2; ++side) {
             gEv.clear();
-            const int32_t r = side == 0 ? ctx.Original<int32_t(__cdecl *)(void *)>(0x2a7f20)(occupant) : M::LayerOf(occupant);
+            const int32_t r = side == 0 ? ctx.Original<int32_t(__cdecl *)(void *)>(0x2a7f20)(occupant) : M::LayerOf(static_cast<cIGZUnknown *>(occupant));
             b[side] = gEv;
             b[side].push_back(uint32_t(r));
         }
@@ -1441,7 +1464,7 @@ DIFF_TEST(NHoodSG_FootprintIn, 0x2a8570)
             gEv.clear();
             uint32_t r;
             if (side == 0) r = ctx.Original<uint32_t(__cdecl *)(void *, const int32_t *, uint32_t)>(0x2a8570)(&place, rect, whole);
-            else r = M::FootprintIn(&place, rect, uint8_t(whole));
+            else r = M::FootprintIn(reinterpret_cast<cIGZUnknown *>(&place), rect, uint8_t(whole));
             b[side] = gEv;
             b[side].push_back(r & 0xff); // al only: the original leaves an intersection coordinate in eax's upper bytes
         }
@@ -1611,7 +1634,15 @@ uint32_t TargetNames(Obj *o, uint32_t *a)
         for (const char *p = reinterpret_cast<const char *>(a[k]); *p; ++p) Ev(uint8_t(*p));
     return 0;
 }
-const char *const kPropNames[] = {"", "tree", "fifteen chars!!", "sixteen chars!!!", "a name past fifteen", "another long prop name"};
+// A render-group name (AddLayer, slot 77): the text is logged, not its address (the game and our build keep it apart).
+uint32_t LayerText(Obj *o, uint32_t *a)
+{
+    Ev(0x1c6);
+    Ev(o->id);
+    for (const char *p = reinterpret_cast<const char *>(a[0]); *p; ++p) Ev(uint8_t(*p));
+    return 0;
+}
+const char *const kPropNames[] ={"", "tree", "fifteen chars!!", "sixteen chars!!!", "a name past fifteen", "another long prop name"};
 void FillServiceString(as2::RawString &s, const char *text)
 {
     const uint32_t n = uint32_t(std::strlen(text));
@@ -1699,6 +1730,112 @@ DIFF_TEST(NHoodSG_RemoveOccupant, 0x2a8e70)
         });
 }
 
+// The extension class it builds (cNHoodOccupantExtension) is exercised through the extension's own faces here:
+// deleting destructor 0x2a5280, GetTypeName 0x2a7b40, QueryInterface 0x2a8d50, SetOccupant 0x2a8fd0, IsKindOf 0x2a938a.
+// AttachOccupantNode 0x2a53f0: the occupant taken down first (0x2a8e70, stood in); the node's extension 0xed4a00a8 looked up
+// (slot 24, answered from gHeld) or made and added (slot 22: counted here as the node would, kept in gAdded); the extension
+// told the occupant; the node added under the layer node of the occupant's type (slot 45); the occupant told its node
+// (slot 10). Run twice per seed: first with no extension (each side's own class is made, then inspected through its
+// faces), then with that extension found (the same or another occupant).
+namespace {
+nGZSceneGraph::cIExtension *gAdded;
+nTSSG::cINHoodOccupantExtension *gHeld;
+uint32_t __fastcall NodeAddExtension(void *, void *, nGZSceneGraph::cIExtension *extension)
+{
+    Ev(0xf1);
+    gAdded = extension;
+    extension->AddRef();
+    return 0;
+}
+void *__cdecl ExtensionNew(size_t size) { return ::operator new(size, std::nothrow); }
+void __cdecl ExtensionDelete(void *p, size_t size) { ::operator delete(p, size); }
+uint32_t NodeFindExtension(Obj *, uint32_t *a)
+{
+    if (!gHeld) return 0;
+    gHeld->AddRef();
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(a[1]))) = gHeld;
+    return 1;
+}
+void LogExtension(nGZSceneGraph::cIExtension *extension, uint32_t probe)
+{
+    void *face = nullptr;
+    Ev(extension->QueryInterface(nTSSG::cINHoodOccupantExtension::kIid, nullptr)); // no place to put the face
+    void *other = nullptr;
+    Ev(extension->QueryInterface(probe, &other)); // an id that is not the occupant face goes to the base class
+    if (other) static_cast<cIGZUnknown *>(other)->Release();
+    Ev(extension->QueryInterface(nTSSG::cINHoodOccupantExtension::kIid, &face));
+    auto *held = static_cast<nTSSG::cINHoodOccupantExtension *>(face);
+    Ev(held->AsExtension() == extension);
+    Ev(Norm(shape::P(held->GetOccupant())));
+    held->Release();
+    Ev(extension->IsKindOf(nTSSG::cINHoodOccupantExtension::kIid));
+    Ev(extension->IsKindOf(probe));
+    Ev(extension->IsPersistent());
+    Ev(extension->Clone() == nullptr);
+    for (const char *t = extension->GetTypeName(); *t; ++t) Ev(uint8_t(*t));
+    extension->AddRef();
+    Ev(extension->Release());
+}
+} // namespace
+
+DIFF_TEST(NHoodSG_AttachOccupantNode, 0x2a53f0)
+{
+    shape::StandIn remove{0x2a8e70, &M::RemoveOccupant, &StandRemove};
+    shape::CodePatch gameNew{0x824632, shape::CodeOf(&ExtensionNew)}; // the original constructs the extension with its operator new
+    shape::CodePatch gameDelete{0x824624, shape::CodeOf(&ExtensionDelete)};
+    // The extension's last Release asks for the event manager: no framework and no cached manager, none to tell.
+    void **const frameworkCell = GameAddress<void *>(0x10c9378);
+    void **const managerCell = GameAddress<void *>(0x10f6010);
+    void *const savedFramework = *frameworkCell;
+    void *const savedManager = *managerCell;
+    *frameworkCell = nullptr;
+    *managerCell = nullptr;
+    for (uint32_t seed = 0; seed < 400; ++seed)
+        Run(ctx, "AttachOccupantNode", seed, 2, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
+            ResetMine();
+            *frameworkCell = nullptr;
+            *managerCell = nullptr;
+            gAdded = nullptr;
+            gHeld = nullptr;
+            for (unsigned i : {mOccupant, mOther0}) {
+                X(i).Set(0, "dp", 0u);
+                X(i).Set(4, 0, rng() % 4);
+                X(i).Set(10, "p", 0u);
+            }
+            X(mNode).Set(24, "dp-", 0u, &NodeFindExtension);
+            X(mNode).table[22] = reinterpret_cast<void *>(&NodeAddExtension);
+            for (unsigned t = 0; t < 4; ++t) {
+                F(Fake(kLayer0 + t)).Set(45, "p", 0u);
+                if (!m->mLayerNodes[t].mObject) m->mLayerNodes[t].mObject = reinterpret_cast<cIGZUnknown *>(&F(Fake(kLayer0 + t)));
+            }
+            const uint32_t probe = rng() % 3 ? rng() : nGZSceneGraph::cIExtension::kIid;
+            auto *occupant = reinterpret_cast<cIGZUnknown *>(&X(mOccupant));
+            auto *node = reinterpret_cast<cIGZUnknown *>(&X(mNode));
+            Call<void>(ctx, m, route, kNoFace, 0x2a53f0, shape::MemberCode(&M::AttachOccupantNode), occupant, node);
+            Ev(gAdded != nullptr);
+            if (gAdded) {
+                LogExtension(gAdded, probe);
+                if (rng() % 3) {
+                    void *face = nullptr;
+                    gAdded->QueryInterface(nTSSG::cINHoodOccupantExtension::kIid, &face);
+                    gHeld = static_cast<nTSSG::cINHoodOccupantExtension *>(face);
+                    gAdded->AddRef();
+                    auto *again = reinterpret_cast<cIGZUnknown *>(rng() % 2 ? &X(mOccupant) : &X(mOther0));
+                    Call<void>(ctx, m, route, kNoFace, 0x2a53f0, shape::MemberCode(&M::AttachOccupantNode), again, node);
+                    LogExtension(gAdded, probe);
+                    gHeld->Release();
+                    gHeld = nullptr;
+                    Ev(gAdded->Release());
+                }
+                gAdded->Release(); // the last count: the extension deletes itself and lets the occupant go
+            }
+            CaptureMine();
+            return 0;
+        });
+    *frameworkCell = savedFramework;
+    *managerCell = savedManager;
+}
+
 DIFF_TEST(NHoodSG_HandOnPending, 0x2a9100)
 {
     shape::StandIn layer(0x2a7f20, &M::LayerOf, &StandLayerOf);
@@ -1714,8 +1851,8 @@ DIFF_TEST(NHoodSG_HandOnPending, 0x2a9100)
             const Fake targets[] = {kNode0, kNode1, kNode2, kSpare};
             for (unsigned i = 0; i < 4; ++i) {
                 gTargetTable[i] = rng() % 6 ? static_cast<void *>(&F(targets[i])) : nullptr;
-                F(targets[i]).Set(34, "pp", 0u, &TargetNames);
-                F(targets[i]).Set(36, "pp", 0u, &TargetNames);
+                F(targets[i]).Set(34, "xx", 0u, &TargetNames); // texts logged by TargetNames
+                F(targets[i]).Set(36, "xx", 0u, &TargetNames);
             }
             m->mFloraNode.mObject = reinterpret_cast<cIGZUnknown *>(&gTFlora);
             for (int i = 0; i < 4; ++i)
@@ -1779,7 +1916,7 @@ DIFF_TEST(NHoodSG_RebuildMergedLayers, 0x2a5d70)
         Run(ctx, "RebuildMergedLayers", seed, 2, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
             ResetMine();
             m->mBuildAll = uint8_t(rng() % 4 ? 1 : 0);
-            m->mAppSlot12.mObject = reinterpret_cast<cIGZUnknown *>(&F(kApp12));
+            m->mGridOccupants.mObject = reinterpret_cast<cIGZUnknown *>(&F(kApp12));
             F(kApp12).Set(13, "p", 0u, &AppListB);
             F(kApp12).Set(15, "p", 0u, &AppListC);
             gListCounts[0] = rng() % 4;
@@ -1828,7 +1965,7 @@ uint32_t *__fastcall GTargets(GNode *self, void *, uint32_t *out)
     Ev(0xd5);
     out[0] = shape::P(self->table);
     out[1] = out[2] = 0x66;
-    return self->junk; // the original reads the local, not the returned pointer
+    return out; // 0xa588e0 returns the hidden out pointer in eax
 }
 unsigned gMadeMerge;
 uint32_t FwCreateFlora(Obj *, uint32_t *a)
@@ -1856,12 +1993,24 @@ void __cdecl StandRotation(float *out, const float *angles)
     for (int i = 0; i < 4; ++i) out[i] = angles[2] + float(i);
 }
 void __cdecl StandSetting(void *node, uint32_t a, uint32_t b) { Ev(0xd8); Ev(Norm(shape::P(node))); Ev(a); Ev(b); }
+uint32_t __fastcall MineQueryAnyOut(Obj *o, void *, uint32_t iid, void **out)
+{
+    Ev(svcfx::evCall);
+    Ev(o->id);
+    Ev(0);
+    Ev(2);
+    Ev(iid);
+    Ev(out ? 1u : 0u); // Resolve passes a void * local; original passes &mLayerBuilders[i].mObject
+    if (!o->value[0]) return 0;
+    HandOut(out, X(o->value[1]));
+    return o->value[0] | 0x100; // only al is read
+}
 } // namespace
 
 DIFF_TEST(NHoodSG_BuildFloraNode, 0x2a5a40)
 {
-    shape::CodePatch placement(0x2a8640, reinterpret_cast<void *>(&StandPlacement));
-    shape::CodePatch rotation(0x1a72c0, reinterpret_cast<void *>(&StandRotation));
+    shape::StandIn placement(0x2a8640, &nTSSG::WorldToLotPoint, &StandPlacement);
+    shape::StandIn rotation(0x1a72c0, &nGZCompGeom::EulerAnglesToQuaternion, &StandRotation);
     shape::StandIn setting(0xaeac50, &nGZSceneGraph::SetFlagInTree, &StandSetting);
     gGNodeVT[1] = reinterpret_cast<void *>(&GAddRef);
     gGNodeVT[2] = reinterpret_cast<void *>(&GRelease);
@@ -1885,7 +2034,7 @@ DIFF_TEST(NHoodSG_BuildFloraNode, 0x2a5a40)
                 F(targets[i]).Set(41, "p-", 0u);
             }
             for (Fake f : {kRef98, kRefA8}) {
-                F(f).Set(0, "dp", 0u, &MineQuery);
+                F(f).table[0] = reinterpret_cast<void *>(&MineQueryAnyOut);
                 F(f).value[0] = rng() % 4 != 0;
                 F(f).value[1] = f == kRef98 ? mShape : mNode;
             }
@@ -2007,8 +2156,8 @@ DIFF_TEST(NHoodSG_MergeLayerChildren, 0x2a7be0)
             gListSeed = rng();
             X(mSource11).Set(34, 0, 0u);
             F(kNode0).Set(41, "p-", 0u);
-            F(kNode0).Set(34, "pp", 0u, &TargetNames);
-            F(kNode0).Set(36, "pp", 0u, &TargetNames);
+            F(kNode0).Set(34, "xx", 0u, &TargetNames);
+            F(kNode0).Set(36, "xx", 0u, &TargetNames);
             F(kFlora).Set(0, "dp", 0u, &MineQuery);
             F(kFlora).value[0] = rng() % 3 != 0;
             F(kFlora).value[1] = mLot;
@@ -2111,8 +2260,8 @@ DIFF_TEST(NHoodSG_AddFaceCOccupant, 0x2a7130)
 {
     shape::StandIn modelOf(0xaeb9a0, &nGZSceneGraph::TransformOfChild, &StandModelOf);
     shape::StandIn shapeOf(0xaeb8a0, &nGZSceneGraph::ShapeRefOfNodeOrChild, &StandShapeOf);
-    shape::CodePatch scene(0x211ce1, reinterpret_cast<void *>(&StandScene));
-    shape::CodePatch attach(0x2a53f0, reinterpret_cast<void *>(&StandAttach));
+    shape::StandIn scene(0x211ce1, &nTSSG::GetCachedSceneManager, &StandScene); // ours since lane 261126e: both sides
+    shape::StandIn attach(0x2a53f0, &M::AttachOccupantNode, &StandAttach);
     gVB2GroupVT[34] = reinterpret_cast<void *>(&VB2Group);
     for (uint32_t seed = 0; seed < 600; ++seed)
         Run(ctx, "AddFaceCOccupant", seed, 2, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
@@ -2140,8 +2289,8 @@ DIFF_TEST(NHoodSG_AddFaceCOccupant, 0x2a7130)
             X(mEditor).value[1] = mShape;
             X(mEditor).Set(46, "p", 0u);
             gAltShape = rng() % 2;
-            X(mShape).Set(77, "p", 0u);
-            X(mOwner).Set(77, "p", 0u);
+            X(mShape).Set(77, "x", 0u, &LayerText);
+            X(mOwner).Set(77, "x", 0u, &LayerText);
             F(kScene).Set(11, "pp", 0u);
             F(kFw).Set(3, "ddp", 0u, &FwFaceC);
             X(mOther0).Set(64, "p", 0u, &NodeFloats3);
@@ -2150,7 +2299,7 @@ DIFF_TEST(NHoodSG_AddFaceCOccupant, 0x2a7130)
                 reinterpret_cast<cIGZUnknown *>(&X(mOccupant)));
             CaptureMine();
             Ev(uint32_t(gVB2.refs));
-            Ev(Norm(*GameAddress<uint32_t>(M::kSgSystemCache)));
+            Ev(Norm(*GameAddress<uint32_t>(kSgSystemCell)));
             return result;
         });
 }
@@ -2219,7 +2368,7 @@ DIFF_TEST(NHoodSG_PrepareBuildAll, 0x2a81f0)
         Run(ctx, "PrepareBuildAll", seed, 2, true, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
             ResetMine();
             Globals g;
-            m->mRef78.mObject = rng() % 6 ? nullptr : reinterpret_cast<cIGZUnknown *>(&F(kRef78));
+            m->mFxCubePart.mObject = rng() % 6 ? nullptr : reinterpret_cast<cIGZUnknown *>(&F(kRef78));
             Extend(F(kSg), 3)[23] = reinterpret_cast<void *>(&SgFind);
             gFindHit = rng() % 5 != 0;
             X(mMode).Set(52, 0, rng() % 5 ? 1u : 0x100u);
@@ -2234,7 +2383,7 @@ DIFF_TEST(NHoodSG_PrepareBuildAll, 0x2a81f0)
             gPartsCell = gPartsTable;
             for (Obj *part : {&F(kRef78), &X(mData)}) {
                 part->Set(54, "p-", 0u, &RefEntries);
-                part->Set(35, "p", 0u);
+                part->Set(35, "x", 0u, &Ref78Text1);
             }
             X(mState).Set(4, "p", 0u, &IterAtEnd);
             X(mState).Set(5, "p", 0u, &IterEntry);
@@ -2310,26 +2459,28 @@ uint32_t NextShape(Obj *, uint32_t *a)
     return 1;
 }
 void __fastcall StandTell(void *self, void *, void *occupant) { Ev(0xf5); Ev(Norm(shape::P(self))); Ev(Norm(shape::P(occupant))); }
-void __fastcall StandQueue(void *self, void *, const nTSSG::SGNodeEntry *entry)
+// The fade list after the call (the push is the code under test now): its size and each entry's node and flag.
+void LogQueued(const M *m)
 {
     Ev(0xf6);
-    Ev(Norm(shape::P(self)));
-    Ev(Norm(shape::P(entry->mNode.mObject)));
-    Ev(entry->mFaded);
+    Ev(uint32_t(m->mNodes.size()));
+    for (const nTSSG::SGNodeEntry &entry : m->mNodes) {
+        Ev(Norm(shape::P(entry.mNode.mObject)));
+        Ev(entry.mFaded);
+    }
 }
 } // namespace
 
 DIFF_TEST(NHoodSG_AddFloraOccupant, 0x2a5ef0)
 {
-    shape::CodePatch state(0x211da3, reinterpret_cast<void *>(&StandState));
+    shape::StandIn state(0x211da3, &nTSSG::GetCachedStateService, &StandState);
     shape::StandIn cube(0xaeba70, &nGZSceneGraph::ShapeRefOfNodeOrSubtree, &StandCubeShape);
-    shape::CodePatch scene(0x211ce1, reinterpret_cast<void *>(&StandScene));
-    shape::CodePatch placement(0x2a8640, reinterpret_cast<void *>(&StandPlacement));
-    shape::CodePatch rotation(0x1a72c0, reinterpret_cast<void *>(&StandRotation));
-    shape::CodePatch attach(0x2a53f0, reinterpret_cast<void *>(&StandAttach));
-    shape::CodePatch tell(0x2a9000, reinterpret_cast<void *>(&StandTell));
+    shape::StandIn scene(0x211ce1, &nTSSG::GetCachedSceneManager, &StandScene); // ours since lane 261126e: both sides
+    shape::StandIn placement(0x2a8640, &nTSSG::WorldToLotPoint, &StandPlacement);
+    shape::StandIn rotation(0x1a72c0, &nGZCompGeom::EulerAnglesToQuaternion, &StandRotation);
+    shape::StandIn attach(0x2a53f0, &M::AttachOccupantNode, &StandAttach);
+    shape::StandIn tell(0x2a9000, &M::AddLightingSample, &StandTell);
     shape::StandIn setting(0xaeac50, &nGZSceneGraph::SetFlagInTree, &StandSetting);
-    shape::CodePatch queue(0x2a9c60, reinterpret_cast<void *>(&StandQueue));
     shape::StandIn layer(0x2a7f20, &M::LayerOf, &StandLayerOf);
     gVB2GroupVT[34] = reinterpret_cast<void *>(&VB2Group);
     for (uint32_t seed = 0; seed < 800; ++seed)
@@ -2367,7 +2518,7 @@ DIFF_TEST(NHoodSG_AddFloraOccupant, 0x2a5ef0)
                 Obj &s = X(shapes[k]);
                 s.Set(34, 0, &X(mEditor));
                 s.Set(40, 0, &X(mHood));
-                s.Set(77, "p", 0u);
+                s.Set(77, "x", 0u, &LayerText);
                 s.Set(64, "p", 0u, &NodeFloats3);
                 s.Set(65, "p", 0u, &NodeFloats4);
                 const bool valid = rng() % 4 != 0;
@@ -2378,9 +2529,163 @@ DIFF_TEST(NHoodSG_AddFloraOccupant, 0x2a5ef0)
             }
             Call<void>(ctx, m, route, kNoFace, 0x2a5ef0, shape::MemberCode(&M::AddFloraOccupant),
                 reinterpret_cast<cIGZUnknown *>(&X(mOccupant)));
+            LogQueued(m);
             CaptureMine();
             Ev(uint32_t(gVB2.refs));
             Ev(gNextShape);
+            return 0;
+        });
+}
+
+// AddLightingSample 0x2a9000: the occupant X(mOccupant) (slot 3 its placement X(mLot), whose slot 7 gives the bounds; slot 8
+// its height); the lighting manager X(mState) from the cached system's slot 49 (told the rectangle and the height).
+namespace {
+float gBoundsLo[2], gBoundsHi[2], gHeight;
+uint32_t WriteBounds(Obj *, uint32_t *a)
+{
+    Ev(0xf1);
+    std::memcpy(reinterpret_cast<float *>(a[0]), gBoundsLo, 8);
+    std::memcpy(reinterpret_cast<float *>(a[1]), gBoundsHi, 8);
+    return 0;
+}
+float __fastcall FloraHeight(Obj *, void *) { Ev(0xfa); return gHeight; }
+uint32_t TellLighting(Obj *, uint32_t *a)
+{
+    Ev(0xfb);
+    for (int i = 0; i < 4; ++i) Ev(reinterpret_cast<const uint32_t *>(a[0])[i]);
+    Ev(a[1]);
+    return 0;
+}
+} // namespace
+
+DIFF_TEST(NHoodSG_AddLightingSample, 0x2a9000)
+{
+    for (uint32_t seed = 0; seed < 600; ++seed)
+        Run(ctx, "AddLightingSample", seed, 2, false, [&](M *m, int route, std::mt19937 &rng) -> uint32_t {
+            ResetMine();
+            // centres and sizes in eighths, some sides around the 13-tile edge (0.7 of it truncates to 9), some negative or inverted
+            for (int axis = 0; axis < 2; ++axis) {
+                const float lo = float(int(rng() % 801) - 400) / 8.0f;
+                const float size = rng() % 4 ? float(int(rng() % 400)) / 8.0f : float(int(rng() % 41) + 100) / 8.0f * (rng() % 2 ? 1 : -1);
+                gBoundsLo[axis] = lo;
+                gBoundsHi[axis] = lo + size;
+            }
+            gHeight = float(int(rng() % 2001) - 1000) / 16.0f;
+            X(mOccupant).Set(3, 0, &X(mLot));
+            X(mLot).Set(7, "pp", 0u, &WriteBounds);
+            Extend(X(mOccupant), 4)[8] = reinterpret_cast<void *>(&FloraHeight);
+            m->mSgSystem.mObject = reinterpret_cast<cIGZUnknown *>(&F(kSgMember));
+            F(kSgMember).Set(49, 0, &X(mState));
+            X(mState).Set(21, "pd", 0u, &TellLighting);
+            Call<void>(ctx, m, route, kNoFace, 0x2a9000, shape::MemberCode(&M::AddLightingSample),
+                reinterpret_cast<cIGZUnknown *>(&X(mOccupant)));
+            CaptureMine();
+            return 0;
+        });
+}
+
+// StartSceneTreeEffects 0xb3c070: the tree's "EffectsList" data list (0xaeb520 stood in: none, or a fake counted list whose slot 26
+// count, 22 names, 18 strings answer from the seed, the count read again each pass) and the effects extension (0xb3c1d0 stood in).
+namespace {
+struct FakeList {
+    void **vt;            // slots 18, 22, 26
+    const int32_t *vbptr; // vbtable[1] = 8: the counted base at +0xc
+    uint32_t pad;
+    void **baseVt;        // slots 1, 2
+    int32_t refs;
+};
+struct FakeEffects {
+    void **vt; // slot 1: Dispatch
+};
+int32_t kListTable[2] = {-4, 8};
+FakeList gList;
+FakeEffects gEffects;
+void *gListVT[27] = {}, *gListBaseVT[3] = {}, *gEffectsVT[3] = {};
+bool gNoList;
+uint32_t gListCount, gCountDrift, gCountReads;
+bool gStringOk[8];
+void LogText(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) h = (h ^ uint8_t(*s)) * 16777619u;
+    Ev(h);
+}
+void *__cdecl StandFindList(void *node, const char *name, int32_t skip)
+{
+    Ev(0xe1);
+    Ev(Norm(shape::P(node)));
+    LogText(name);
+    Ev(uint32_t(skip));
+    return gNoList ? nullptr : &gList;
+}
+void *__cdecl StandEffectsOf(void *node)
+{
+    Ev(0xe2);
+    Ev(Norm(shape::P(node)));
+    return &gEffects;
+}
+uint32_t __fastcall ListAddRef(void **base, void *) { Ev(0xe3); return uint32_t(++reinterpret_cast<FakeList *>(base - 3)->refs); }
+uint32_t __fastcall ListRelease(void **base, void *) { Ev(0xe4); return uint32_t(--reinterpret_cast<FakeList *>(base - 3)->refs); }
+uint32_t __fastcall ListCount(FakeList *, void *)
+{
+    Ev(0xe5);
+    return gListCount + (gCountReads++ ? gCountDrift : 0);
+}
+const char *__fastcall ListName(FakeList *, void *, int32_t index)
+{
+    static const char *const names[8] = {"fx0", "fx1", "fx2", "fx3", "fx4", "fx5", "fx6", "fx7"};
+    Ev(0xe6);
+    Ev(uint32_t(index));
+    return names[uint32_t(index) & 7];
+}
+bool __fastcall ListString(FakeList *, void *, const char *name, cIGZString *out)
+{
+    Ev(0xe7);
+    LogText(name);
+    const bool ok = gStringOk[name[2] & 7];
+    if (ok) out->FromChar(name[2] % 2 ? "smoke" : "spark");
+    return ok;
+}
+uint8_t __fastcall EffectsDispatch(FakeEffects *, void *, uint32_t op, const char *name, const char *node, uint32_t kind, uint32_t disc,
+                                   uint32_t flag)
+{
+    Ev(0xe8);
+    Ev(op);
+    LogText(name);
+    LogText(node);
+    Ev(kind);
+    Ev(disc);
+    Ev(flag);
+    return 1;
+}
+} // namespace
+
+DIFF_TEST(NHoodSG_StartSceneTreeEffects, 0xb3c070)
+{
+    shape::StandIn finder(0xaeb520, &nGZSceneGraph::FindDataListInTree, &StandFindList);
+    shape::StandIn manager(0xb3c1d0, &nTSSG::EffectManagerOf, &StandEffectsOf);
+    gListVT[18] = reinterpret_cast<void *>(&ListString);
+    gListVT[22] = reinterpret_cast<void *>(&ListName);
+    gListVT[26] = reinterpret_cast<void *>(&ListCount);
+    gListBaseVT[1] = reinterpret_cast<void *>(&ListAddRef);
+    gListBaseVT[2] = reinterpret_cast<void *>(&ListRelease);
+    gEffectsVT[1] = reinterpret_cast<void *>(&EffectsDispatch);
+    for (uint32_t seed = 0; seed < 300; ++seed)
+        Run(ctx, "StartSceneTreeEffects", seed, 2, false, [&](M *, int route, std::mt19937 &rng) -> uint32_t {
+            ResetMine();
+            gList = FakeList{gListVT, kListTable, 0, gListBaseVT, 0};
+            gEffects = FakeEffects{gEffectsVT};
+            gNoList = rng() % 6 == 0;
+            gListCount = rng() % 4 == 0 ? 0 : rng() % 8;
+            gCountDrift = rng() % 3 == 0 ? uint32_t(rng() % 4) : 0; // later reads of the count: more entries than the first
+            gCountReads = 0;
+            for (bool &ok : gStringOk) ok = rng() % 3 != 0;
+            void *node = &X(mNode);
+            if (route == 0) ctx.Original<void(__cdecl *)(void *)>(0xb3c070)(node);
+            else nTSSG::StartSceneTreeEffects(reinterpret_cast<nGZSceneGraph::cICompositionTreeNode *>(node));
+            Ev(uint32_t(gList.refs));
+            Ev(gCountReads);
+            CaptureMine();
             return 0;
         });
 }
@@ -2431,7 +2736,7 @@ uint32_t ShapeBounds(Obj *, uint32_t *a)
     auto *box = reinterpret_cast<float *>(a[0]);
     for (int i = 0; i < 5; ++i) box[i] = float(i);
     box[5] = gTop;
-    return 0;
+    return a[0]; // a by-value return hands back the address of the result, as the compiler's callers expect
 }
 } // namespace
 
@@ -2439,13 +2744,12 @@ DIFF_TEST(NHoodSG_AddOtherOccupant, 0x2a63a0)
 {
     shape::StandIn modelOf(0xaeb9a0, &nGZSceneGraph::TransformOfChild, &StandModelPick);
     shape::StandIn shapeOf(0xaeb8a0, &nGZSceneGraph::ShapeRefOfNodeOrChild, &StandShapePick);
-    shape::CodePatch prepare(0xb3c070, reinterpret_cast<void *>(&StandPrepareFound));
-    shape::CodePatch extra(0x267560, reinterpret_cast<void *>(&StandExtra));
-    shape::CodePatch placement(0x2a8640, reinterpret_cast<void *>(&StandPlacement));
-    shape::CodePatch rotation(0x1a72c0, reinterpret_cast<void *>(&StandRotation));
-    shape::CodePatch attach(0x2a53f0, reinterpret_cast<void *>(&StandAttach));
+    shape::StandIn prepare(0xb3c070, &nTSSG::StartSceneTreeEffects, &StandPrepareFound);
+    shape::StandIn extra(0x267560, &nTSSG::FindEffectsExtension, &StandExtra);
+    shape::StandIn placement(0x2a8640, &nTSSG::WorldToLotPoint, &StandPlacement);
+    shape::StandIn rotation(0x1a72c0, &nGZCompGeom::EulerAnglesToQuaternion, &StandRotation);
+    shape::StandIn attach(0x2a53f0, &M::AttachOccupantNode, &StandAttach);
     shape::StandIn setting(0xaeac50, &nGZSceneGraph::SetFlagInTree, &StandSetting);
-    shape::CodePatch queue(0x2a9c60, reinterpret_cast<void *>(&StandQueue));
     shape::StandIn footprint(0x2a8570, &M::FootprintIn, &StandFootprintIn);
     gVB2GroupVT[34] = reinterpret_cast<void *>(&VB2Group);
     gVB3VT[15] = reinterpret_cast<void *>(&VB3Done);
@@ -2495,7 +2799,7 @@ DIFF_TEST(NHoodSG_AddOtherOccupant, 0x2a63a0)
             for (unsigned k : {mShape, mOwner}) {
                 Obj &s = X(k);
                 s.Set(22, "p", 0u);
-                s.Set(77, "p", 0u);
+                s.Set(77, "x", 0u, &LayerText);
                 s.Set(64, "p", 0u, &NodeFloats3);
                 s.Set(65, "p", 0u, &NodeFloats4);
                 s.Set(72, "p", 0u, &ShapeBounds);
@@ -2507,6 +2811,7 @@ DIFF_TEST(NHoodSG_AddOtherOccupant, 0x2a63a0)
             X(mState).Set(29, 0, rng() % 2);
             const uint32_t result = Call<bool>(ctx, m, route, kNoFace, 0x2a63a0, shape::MemberCode(&M::AddOtherOccupant),
                 reinterpret_cast<cIGZUnknown *>(&X(mOccupant)));
+            LogQueued(m);
             CaptureMine();
             Ev(uint32_t(gVB2.refs));
             Ev(uint32_t(gVB3.refs));
@@ -2615,10 +2920,10 @@ const char *const kRoadHoodNames[] = {"", "N001", "Pleasantview"};
 
 DIFF_TEST(NHoodSG_AddRoadOccupant, 0x2a69b0)
 {
-    shape::CodePatch normal(0x2a5900, reinterpret_cast<void *>(&StandNormal));
+    shape::StandIn normal(0x2a5900, &nTSSG::TriangleNormal, &StandNormal);
     shape::StandIn names(0xaed340, &nGZSceneGraph::BindNamedBuilderItems, &StandNameBuilder);
     shape::StandIn priority(0xaeb070, &nGZSceneGraph::SetLayerTagInTree, &StandLayerPriority);
-    shape::CodePatch attach(0x2a53f0, reinterpret_cast<void *>(&StandAttach));
+    shape::StandIn attach(0x2a53f0, &M::AttachOccupantNode, &StandAttach);
     gMeshBaseVT[1] = reinterpret_cast<void *>(&MeshAddRef);
     gMeshBaseVT[2] = reinterpret_cast<void *>(&MeshRelease);
     gMeshVT[0] = reinterpret_cast<void *>(&MeshSlot1<0x140>);
@@ -2649,7 +2954,7 @@ DIFF_TEST(NHoodSG_AddRoadOccupant, 0x2a69b0)
             F(kFw).Set(3, "ddp", 0u, &FwRoad);
             F(kNode1).Set(32, "p", 0u);
             F(kNode0).Set(41, "p-", 0u);
-            F(kFlora).Set(77, "p", 0u);
+            F(kFlora).Set(77, "x", 0u, &LayerText);
             Extend(F(kFlora), 2)[94] = reinterpret_cast<void *>(&BigPart);
             X(mOccupant).Set(5, "p", 0u, &RoadQuad);
             X(mOccupant).Set(7, 0, rng());
@@ -2667,4 +2972,114 @@ DIFF_TEST(NHoodSG_AddRoadOccupant, 0x2a69b0)
             Ev(uint32_t(gMade));
             return result;
         });
+}
+
+namespace {
+struct WorldToLotState {
+    void *system = nullptr;
+    void *skirt = nullptr;
+    bool fwReturnsNull = false;
+    bool serviceFound = false;
+    void **systemOut = nullptr;
+    uint32_t releaseCalls = 0;
+    uint32_t queryCalls = 0;
+    uint32_t queryIdA = 0;
+    uint32_t queryIdB = 0;
+    uint32_t getSkirtCalls = 0;
+    uint32_t worldToLotCalls = 0;
+    float receivedPoint[3]{};
+};
+WorldToLotState gWtl;
+void *gWtlFwVT[8];
+void *gWtlSysVT[40];
+void *gWtlSkirtVT[20];
+struct FakeWtlObj {
+    void **vt;
+};
+FakeWtlObj gWtlFw{gWtlFwVT}, gWtlSys{gWtlSysVT}, gWtlSkirt{gWtlSkirtVT};
+
+uint32_t __fastcall WtlGetSystemService(FakeWtlObj *, void *, uint32_t idA, uint32_t idB, void **out)
+{
+    ++gWtl.queryCalls;
+    gWtl.queryIdA = idA;
+    gWtl.queryIdB = idB;
+    gWtl.systemOut = out;
+    if (gWtl.serviceFound) {
+        *out = &gWtlSys;
+        return 1;
+    }
+    return 0;
+}
+uint32_t __fastcall WtlRelease(FakeWtlObj *)
+{
+    ++gWtl.releaseCalls;
+    return 0;
+}
+void *__fastcall WtlGetLotSkirt(FakeWtlObj *)
+{
+    ++gWtl.getSkirtCalls;
+    return gWtl.skirt;
+}
+void __fastcall WtlWorldToLot(FakeWtlObj *, void *, float *pt)
+{
+    ++gWtl.worldToLotCalls;
+    for (int i = 0; i < 3; ++i) {
+        gWtl.receivedPoint[i] = pt[i];
+        pt[i] = pt[i] * 2.0f + float(i + 1);
+    }
+}
+void *__cdecl WtlGetFramework()
+{
+    return gWtl.fwReturnsNull ? nullptr : &gWtlFw;
+}
+} // namespace
+
+DIFF_TEST(NHoodSG_WorldToLotPoint, 0x2a8640)
+{
+    gWtlFwVT[5] = reinterpret_cast<void *>(&WtlGetSystemService);
+    gWtlSysVT[2] = reinterpret_cast<void *>(&WtlRelease);
+    gWtlSysVT[37] = reinterpret_cast<void *>(&WtlGetLotSkirt);
+    gWtlSkirtVT[15] = reinterpret_cast<void *>(&WtlWorldToLot);
+    shape::StandIn fw(0x14323f, &RZFramework, &WtlGetFramework);
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        std::mt19937 rng(seed);
+        const bool cached = (rng() % 2) != 0;
+        const bool hasSkirt = (rng() % 3) != 0;
+        float initPt[3] = {float(int32_t(rng() % 2000) - 1000) / 4.0f,
+                           float(int32_t(rng() % 2000) - 1000) / 4.0f,
+                           float(int32_t(rng() % 2000) - 1000) / 4.0f};
+        auto run = [&](bool original) {
+            gWtl = {};
+            gWtl.skirt = hasSkirt ? &gWtlSkirt : nullptr;
+            gWtl.fwReturnsNull = false;
+            gWtl.serviceFound = true; // original dereferences null cached system if GetSystemService fails
+            void *const savedCell = ts2_rva_10cc458;
+            void *&cell = *GameAddress<void *>(0x10cc458);
+            void *const savedGameCell = cell;
+            if (original) cell = cached ? &gWtlSys : nullptr;
+            else ts2_rva_10cc458 = cached ? &gWtlSys : nullptr;
+            float pt[3] = {initPt[0], initPt[1], initPt[2]};
+            if (original) ctx.Original<void(__cdecl *)(float *)>(0x2a8640)(pt);
+            else nTSSG::WorldToLotPoint(pt);
+            const bool cellNowSet = (original ? cell : ts2_rva_10cc458) == &gWtlSys;
+            cell = savedGameCell;
+            ts2_rva_10cc458 = savedCell;
+            std::vector<uint32_t> out = {
+                uint32_t(cellNowSet), gWtl.queryCalls, gWtl.queryIdA, gWtl.queryIdB,
+                gWtl.releaseCalls, gWtl.getSkirtCalls, gWtl.worldToLotCalls,
+                std::bit_cast<uint32_t>(pt[0]), std::bit_cast<uint32_t>(pt[1]), std::bit_cast<uint32_t>(pt[2]),
+                std::bit_cast<uint32_t>(gWtl.receivedPoint[0]), std::bit_cast<uint32_t>(gWtl.receivedPoint[1]),
+                std::bit_cast<uint32_t>(gWtl.receivedPoint[2]),
+            };
+            return out;
+        };
+        const auto a = run(true);
+        const auto b = run(false);
+        if (a != b) {
+            ctx.Fail("WorldToLotPoint seed %u mismatch (a[0..6]=%u,%u,%x,%x,%u,%u,%u b=%u,%u,%x,%x,%u,%u,%u)",
+                     seed, a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+                     b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+            break;
+        }
+    }
 }

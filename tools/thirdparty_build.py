@@ -45,7 +45,7 @@ TP = tsdb.main_root() / "local" / "thirdparty"
 OBJ = TP / "obj"
 SRC = TP / "src"
 VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
-SEVENZIP = r"C:\Program Files\7-Zip\7z.exe"
+SEVENZIP = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
 
 DDK_URL = "https://download.microsoft.com/download/9/0/f/90f019ac-8243-48d3-91cf-81fc4093ecfd/1830_usa_ddk.iso"
 DDK_ISO = TP / "dl-ddk3790sp1" / "1830_usa_ddk.iso"

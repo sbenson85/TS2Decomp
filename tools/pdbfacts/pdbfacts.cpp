@@ -147,6 +147,8 @@ template <class Fn> void Children(IDiaSymbol *parent, enum SymTagEnum tag, Fn fn
     list->Release();
 }
 
+const char *Convention(DWORD cc);
+
 void Udt(IDiaSymbol *udt, std::set<std::string> &seen)
 {
     const std::string name = Name(udt);
@@ -186,9 +188,36 @@ void Udt(IDiaSymbol *udt, std::set<std::string> &seen)
         hasVtable = TRUE;
         shape->Release();
     }
-    std::printf("{\"udt\":%s,\"kind\":\"%s\",\"size\":%llu,\"vfptr\":%s,\"bases\":[%s],\"fields\":[%s]}\n", Json(name).c_str(),
-                kind == UdtUnion ? "union" : kind == UdtClass ? "class" : "struct", size, hasVtable ? "true" : "false", bases.c_str(),
-                fields.c_str());
+    // Virtual methods with their vtable slot (the offset in the vtable that introduced them): what our interface
+    // classes call each slot of the game's objects. Parameter names are not in a declaration's type.
+    std::string virtuals;
+    Children(udt, SymTagFunction, [&](IDiaSymbol *f) {
+        BOOL isVirtual = FALSE;
+        DWORD slotOffset = 0;
+        IDiaSymbol *type = nullptr;
+        if (f->get_virtual(&isVirtual) != S_OK || !isVirtual || f->get_virtualBaseOffset(&slotOffset) != S_OK ||
+            f->get_type(&type) != S_OK || !type)
+            return;
+        DWORD cc = 0;
+        type->get_callingConvention(&cc);
+        IDiaSymbol *ret = nullptr;
+        type->get_type(&ret);
+        std::string params;
+        Children(type, SymTagFunctionArgType, [&](IDiaSymbol *a) {
+            IDiaSymbol *t = nullptr;
+            a->get_type(&t);
+            params += (params.empty() ? "" : ",") + Json(TypeString(t));
+            if (t) t->Release();
+        });
+        virtuals += (virtuals.empty() ? "" : ",") + std::string("{\"slot\":") + std::to_string(slotOffset / 4) + ",\"name\":" +
+                    Json(Name(f)) + ",\"cc\":\"" + Convention(cc) + "\",\"ret\":" + Json(TypeString(ret)) + ",\"params\":[" +
+                    params + "]}";
+        if (ret) ret->Release();
+        type->Release();
+    });
+    std::printf("{\"udt\":%s,\"kind\":\"%s\",\"size\":%llu,\"vfptr\":%s,\"bases\":[%s],\"fields\":[%s],\"virtuals\":[%s]}\n",
+                Json(name).c_str(), kind == UdtUnion ? "union" : kind == UdtClass ? "class" : "struct", size,
+                hasVtable ? "true" : "false", bases.c_str(), fields.c_str(), virtuals.c_str());
 }
 
 const char *Convention(DWORD cc)

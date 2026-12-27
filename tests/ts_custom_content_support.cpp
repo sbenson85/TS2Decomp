@@ -7,28 +7,31 @@
 // Shutdown (0x39fac0), DoMessage (0x398210), QueryInterface (0x39f030; thunks 0x39f061 / 0x39f069 / 0x39f071) / AddRef /
 // Release on every face, the service accessors, SaveSnapshot (0x39a1d0), InstallFile (0x39eaa0), Reset (folded 0x1ae2f0),
 // WrittenFilesSize (0x39cb10), GetCategoryName / GetTypeName (0x39bed0 / 0x39bf00, indexes around the table ends),
-// FindCategory / FindType (0x39b0f0 / 0x39c470), LotObjectsAllowed (0x390be0), IsRegistered (0x39e6e0), Register
+// FindCategory / FindType (0x39b0f0 / 0x39c470), IsObjectProductUnused (0x390be0), IsRegistered (0x39e6e0), RemoveMaterial
 // (0x3975d0), Install (0x39e820), Commit (0x39cd10), SubmitWrittenFiles (0x39faf0), Cleanup (0x39fd30), ClosePackages
 // (0x391040) with the state they read (records, package file names, +0x58, the state word and current object: the state
-// code 0x39cb80), ResourceInUse (0x390d80), and every slot still game code through each side's vtable.
+// code 0x39cb80), MaterialInUse (0x390d80), and every other slot through each side's vtable.
 //
-// The category and type name tables (static cRZStrings at 0x100a6e8 / 0x100a888, built by the game's initialiser, which
-// the harness does not run) are built by the test from a pool of names per seed: duplicates after lower-casing, "Assets",
-// "PET", long names. Every object the service reaches is a recording fake (tests/ts_services_fixture.h); stood in for on
-// both sides: cRZFile::PathExists / LengthOfPath (0x1c1242 / 0x1c1b8b), CommonImplSlot4 (0x1d0c00), cRZFileName's
+// The category and type name tables (static cRZStrings at 0x100a6e8 / 0x100a888; literals in ours) are the game's, built by
+// its own initialisers (tests/ts_custom_content_names.h). Every object the service reaches is a recording fake (tests/ts_services_fixture.h); stood in for on
+// both sides: cRZFile::PathExists / LengthOfPath (0x1c1242 / 0x1c1b8b), GetAppOptionText (0x1d0c00), cRZFileName's
 // constructor / destructor (0x1c7ef4 / 0x1c0eb2: the real one reaches GetCurrentDirectoryW), and on the image the
 // message server getter 0x9c5a89, the directory maker 0x1c5031, the file deleter 0x1c2e25, the cRZFileName directory
-// compare 0x1c8151 and the entries of the slots still game code (0x39eb80, 0x39f680, 0x39cf70, 0x39d400, 0x391c20,
-// 0x3923f0, 0x39a2f0, 0x390400, 0x397730, 0x396070, 0x398240): each is a recorder logging `this` (the face), its
-// arguments and returning a drawn value, so the original's calls through the game's vtable and ours through the forwarders must meet in the same order with
-// the same arguments. Compared after every operation: the result (the low byte where the original returns a bool in al),
-// the event log, every field (strings by content and capacity, vectors with their capacity, both maps in order; the
-// never-written +0xc9..+0xcb too: blocks start as 0xc5) and every fake's count.
+// compare 0x1c8151 and, on both sides, the slots of
+// tests/ts_custom_content_support_slice1.cpp (0x39f680, 0x39cf70, 0x39a2f0, 0x390400, 0x397730, 0x396070, 0x398240),
+// tests/ts_custom_content_support_slice2.cpp (0x39eb80, 0x39d400), tests/ts_custom_content_support_slice3.cpp (0x3923f0) and
+// tests/ts_custom_content_support_slice4.cpp (0x391c20): each is a recorder logging `this` (the face), its arguments and
+// returning a drawn value, so the original's calls through the game's vtable and ours through the compiler's must meet in the
+// same order with the same arguments. Compared after every operation: the result (the low byte where the original returns a
+// bool in al), the event log, every field (strings by content and capacity, vectors with their capacity, both maps in order;
+// the never-written +0xc9..+0xcb too: blocks start as 0xc5) and every fake's count.
 #include "rz/RZMessageServer.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "rz/PathFileOps.h"
 #include "shape.h"
+#include "ts_custom_content_names.h"
 #include "ts_services_fixture.h"
 
 #include "app/AppInit.h"
@@ -61,8 +64,6 @@ using svcfx::P;
 using Sys = cTSCustomContentSupport;
 
 constexpr uint32_t kTag = 0x7d000000;      // the service under test
-constexpr uint32_t kCategoryTag = 0x7c000000; // the static name tables
-constexpr uint32_t kTypeTag = 0x7b000000;
 
 enum : unsigned {
     kApp = 0, kService, kOptions, kRegistry, kPersist, kManager, kTracker, kImageService, kImages, kPicture, kSource,
@@ -96,7 +97,7 @@ void LogString(uint32_t at) { LogText(reinterpret_cast<const cRZString *>(uintpt
 
 // ---- the world for a seed ----
 struct World {
-    bool framework;     // GetServiceObject answers
+    bool framework;     // RZFramework answers
     bool app;           // the framework's slot 37 object
     bool appPaths;      // it answers the options iid
     bool registry;
@@ -104,7 +105,7 @@ struct World {
     bool tracker;
     bool imageService;
     bool images;
-    bool picture;       // the source hands out a picture
+    bool picture;       // the image service hands out a picture
     bool lot;
     bool installer;
     bool noBlocked;     // the app's slot 26 answers null
@@ -116,7 +117,8 @@ bool PersistUsable() { return gWorld.persist && (gWorld.framework || gWorld.cach
 
 // The name pool for the static tables and the lookups.
 const char *const kNames[] = {"Hair", "hair", "Skin", "A Long Category Name, Over Fifteen", "Assets", "assets", "Pet", "PET",
-                              "Sim", "Part", "Objects", "Walls", "", "Neighborhood Deco", "x", "MakeUp", "makeup"};
+                              "Sim", "Part", "Objects", "Walls", "", "Neighborhood Deco", "x", "MakeUp", "makeup",
+                              "Lot", "CompleteSim", "DesignTexture", "WALLPATTERN", "DesignModeResource", "breed"};
 constexpr unsigned kNameCount = sizeof(kNames) / sizeof(kNames[0]);
 const char *const kPaths[] = {"C:\\Downloads\\a.package", "short", "C:\\Users\\Sim\\Documents\\EA Games\\Downloads\\long file name.package"};
 
@@ -156,7 +158,7 @@ uint32_t __cdecl StandLengthOfPath(const cIGZString &path)
     return Draw(4) == 0 ? 0xffffffffu : 0x1000u + Draw(0x10000);
 }
 
-// ---- the slots still game code: recorders over the originals' entries ----
+// ---- the slots stood in for: recorders over their entries ----
 
 bool gTrackFiles; // slot 13's files vector: what was handed out is released by InstallFile
 
@@ -173,6 +175,7 @@ uint32_t OnSlot(uint32_t rva, void *self, const uint32_t *a)
                 ++f.refs;
                 block[i] = &f;
             }
+            svcfx::gAllocated.push_back(block);
             files->mFirst = block;
             files->mLast = block + n;
             files->mEnd = block + n;
@@ -226,7 +229,8 @@ struct GameSlot {
     uint32_t rva;
     unsigned words;
 };
-// The cITSCustomContentSupport slots still game code (the forwarders).
+// The cITSCustomContentSupport slots this test stands in for: tested by tests/ts_custom_content_support_slice1.cpp,
+// (4, 12) _slice2.cpp, (14) _slice3.cpp and (13) _slice4.cpp.
 constexpr GameSlot kGameSlots[] = {
     {4, 0x39eb80, 3}, {8, 0x39f680, 1}, {11, 0x39cf70, 2}, {12, 0x39d400, 0}, {13, 0x391c20, 3}, {14, 0x3923f0, 5},
     {16, 0x39a2f0, 0}, {22, 0x390400, 1}, {24, 0x397730, 2}, {28, 0x396070, 2}, {29, 0x398240, 2},
@@ -252,24 +256,25 @@ uint32_t QueryOptions(Obj *self, uint32_t *a)
     if (a[0] != 0xebabd35c || !gWorld.appPaths) return 0x200;
     return HandOut(a[1], *self);
 }
-// The source's slot 41 (width, height, iid, out): the picture handed out (or not).
+// The image service's slot 6 (what the source's slot 41 gave, width, height, iid, out): the picture handed out (or not).
 uint32_t MakePicture(Obj *, uint32_t *a)
 {
-    if (gWorld.picture) HandOut(a[3], F(kPicture));
-    return 0x4141;
+    if (gWorld.picture) HandOut(a[4], F(kPicture));
+    return Bool();
 }
-// The key's slot 3 (buffer, entry out): the entry handed out, the buffer pointer returned.
+// The resource's slot 3 GetKey (the key returned through a buffer).
 uint32_t KeyOf(Obj *, uint32_t *a)
 {
     auto *buffer = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
     for (int i = 0; i < 4; ++i) buffer[i] = 0x6b000000u + i;
-    HandOut(a[1], F(kEntry));
     return a[0];
 }
+// The resource manager's slot 34 FindSegmentWithKey(key, out): the package handed out, whatever the answer.
 uint32_t KeyKnown(Obj *, uint32_t *a)
 {
     const auto *key = reinterpret_cast<const uint32_t *>(uintptr_t(a[0]));
     for (int i = 0; i < 4; ++i) Ev(key[i]);
+    HandOut(a[1], F(kEntry));
     return Bool();
 }
 uint32_t EntryPath(Obj *, uint32_t *a)
@@ -283,14 +288,14 @@ uint32_t RegistryHas(Obj *, uint32_t *a)
     return Bool();
 }
 uint32_t LotSourceLot(Obj *, uint32_t *) { return gWorld.lot ? P(&F(kLot)) : 0; }
-// The lot's slot 76 (set): some of the objects (and null) put in.
+// The definitions' slot 55 (group, set): some of the objects (and null) put in.
 using ObjectSet = std::set<void *, std::less<void *>, GZServiceAllocator<void *>>;
-uint32_t LotObjects(Obj *, uint32_t *a)
+uint32_t GroupObjects(Obj *, uint32_t *a)
 {
-    auto *set = reinterpret_cast<ObjectSet *>(uintptr_t(a[0]));
+    auto *set = reinterpret_cast<ObjectSet *>(uintptr_t(a[1]));
     const uint32_t n = Draw(7);
     for (uint32_t i = 0; i < n; ++i) set->insert(Draw(8) == 0 ? nullptr : static_cast<void *>(&M(mObject0 + Draw(6))));
-    return 0x7676;
+    return 0x5555;
 }
 uint32_t DefinitionOf(Obj *, uint32_t *) { return Draw(3) == 0 ? P(&F(kDefinition)) : 0; }
 uint32_t IsBlocked(Obj *self, uint32_t *a) { return (self->value[0] >> (a[0] & 7) & 1) ? 0x10000u : 0u; }
@@ -495,21 +500,21 @@ void BuildFakes(uint32_t seed)
     F(kRegistry).Set(16, "p", 0, &RegistryHas);
     F(kRegistry).Set(22, "p", 0, [](Obj *, uint32_t *) { return Bool(); });
     F(kPersist).Set(3, 0, &F(kManager));
-    F(kManager).Set(34, "p", 0, &KeyKnown);
+    F(kManager).Set(34, "pp", 0, &KeyKnown);
     F(kTracker).Set(4, "p", 0x44);
     F(kImageService).Set(4, 0, gWorld.images ? &F(kImages) : nullptr);
-    F(kImages).Set(6, "d", 0, [](Obj *, uint32_t *) { return Bool(); });
-    F(kSource).Set(41, "dddp", 0, &MakePicture);
+    F(kImages).Set(6, "ddddp", 0, &MakePicture);
+    F(kSource).Set(41, 0, 0x4141u);
     F(kResource).Set(3, 0, &F(kKey));
-    F(kKey).Set(3, "pp", 0, &KeyOf);
+    F(kKey).Set(3, "p", 0, &KeyOf);
     F(kEntry).Set(11, "p", 0, &EntryPath);
     F(kMessage).Set(4, 0, 0u);
     F(kLotSource).Set(1, 0, 0, &LotSourceLot);
-    F(kLot).Set(76, "p", 0, &LotObjects);
+    F(kLot).Set(76, 0, 0x7676u);
     Obj &app = F(kApp);
     app.Set(26, 0, &F(kBlocked));
     app.Set(24, 0, &F(kObjects));
-    F(kObjects).Set(55, "d", 0x5555);
+    F(kObjects).Set(55, "dp", 0, &GroupObjects);
     F(kObjects).Set(21, "p", 0, &DefinitionOf);
     F(kBlocked).Set(42, "d", 0, &IsBlocked);
     F(kBlocked).value[0] = rng() % 3 ? (1u << (rng() % 8)) : 0u;
@@ -521,7 +526,7 @@ void BuildFakes(uint32_t seed)
         M(mObject0 + i).Set(4, 0, r == 0 ? nullptr : r == 1 ? &F(kKindYes) : &F(kKindNo));
         M(mObject0 + i).Set(28, 0, 0x2800u + i);
     }
-    F(kOut).Set(16, "p", 0x1616);
+    F(kOut).Set(16, "x", 0x1616, &LogStringArg); // the name assigned: its text (a static string of the game's, a temporary of ours)
     F(kName).Set(6, 0, gNameText);
     F(kName).Set(7, 0, 0u);
 
@@ -534,7 +539,7 @@ void BuildFakes(uint32_t seed)
     installer.Ptr(3, 1), installer.Data(12, 1);
     installer.Set(5, "p", 0, &LogStringArg);
     installer.Set(11, "p", 0, &LogStringArg);
-    installer.Set(7, "ppppp", 0, &InstallerAdd);
+    installer.Set(7, "xpppp", 0, &InstallerAdd); // the type name by its text: a static string of the game's, a temporary of ours
     M(mTexts).Set(19, "p", 0, &WriteText);
     M(mCommitter).Set(11, "pdd", 0, &CommitNames);
     M(mCommitter).Set(9, "dppd", 0, &SubmitFiles);
@@ -561,16 +566,6 @@ void BuildFakes(uint32_t seed)
     *GameAddress<void *>(0x10faf80) = gWorld.cached[0] && gWorld.registry ? &F(kRegistry) : nullptr;
     *GameAddress<void *>(svcfx::kPersistCell) = gWorld.cached[1] && gWorld.persist ? &F(kPersist) : nullptr;
     *GameAddress<void *>(0x10faf7c) = gWorld.cached[2] && gWorld.tracker ? &F(kTracker) : nullptr;
-}
-
-// The static name tables for a seed (the game's initialiser builds them; the harness doesn't run it).
-void BuildNames(uint32_t seed)
-{
-    std::mt19937 rng(seed * 77 + 1);
-    cRZString *categories = GameAddress<cRZString>(Sys::kCategoryNames);
-    cRZString *types = GameAddress<cRZString>(Sys::kTypeNames);
-    for (uint32_t i = 0; i < Sys::kCategoryCount; ++i) categories[i].mString.assign(kNames[rng() % kNameCount]);
-    for (uint32_t i = 0; i < Sys::kTypeCount; ++i) types[i].mString.assign(kNames[rng() % kNameCount]);
 }
 
 // ---- driving a service ----
@@ -615,7 +610,7 @@ uint32_t Word(const uint8_t *m, uint32_t off) { return *reinterpret_cast<const u
 
 void DumpString(Blob &b, const uint8_t *at)
 {
-    b.push_back(Word(at, 0) - P(GameAddress<void>(0)));
+    b.push_back(vtpair::ToGame(Word(at, 0)) - P(GameAddress<void>(0)));
     const auto *s = reinterpret_cast<const std::string *>(at + 4);
     b.push_back(uint32_t(s->size()));
     b.push_back(uint32_t(s->capacity()));
@@ -745,7 +740,9 @@ void RunOp(Blob &b, void *object, const Op &op)
     case 6: // InstallFile (slot 15 uses the persist system unchecked: 0x391082; slot 5 the text service: 0x39e92f)
         if (!PersistUsable() || !gWorld.framework) break;
         AddRecordsRange(m);
+        svcfx::gAllocated.clear();
         b.push_back(Slot<uint32_t>(content, 3, static_cast<void *>(&F(kResource)), static_cast<void *>(&F(kLot))) & 0xff);
+        svcfx::CaptureAllocated(b); // slot 15 empties the keys' vector; the block is InstallFile's to free
         svcfx::gRanges.pop_back();
         break;
     case 7: { // WrittenFilesSize (files and +0x58 set first)
@@ -785,7 +782,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         if (a % 6 && !PersistUsable()) break;
         b.push_back(Slot<uint32_t>(content, 25, a % 6 ? static_cast<void *>(&F(kResource)) : nullptr) & 0xff); break;
     case 12: b.push_back(Slot<uint32_t>(content, 27, a % 6 ? static_cast<void *>(&F(kResource)) : nullptr) & 0xff); break;
-    case 13: { // a slot still game code, or Reset
+    case 13: { // a slot stood in for, or Reset
         const unsigned which = a % (sizeof(kGameSlots) / sizeof(kGameSlots[0]) + 1);
         if (which == sizeof(kGameSlots) / sizeof(kGameSlots[0])) {
             Slot<uint32_t>(content, 6); // void
@@ -808,8 +805,8 @@ void RunOp(Blob &b, void *object, const Op &op)
             ContentRecord &r = records->emplace_back();
             r.mType = c % 30;
             for (uint32_t i = 0; i < 4; ++i) r.mKey[i] = c * (i + 3) + a;
-            r.mName.s.mString.assign(kNames[(a >> 4) % kNameCount]);
-            if ((a >> 9) % 4) r.mResource.Assign(static_cast<cIGZUnknown *>(static_cast<void *>(&F(kEntry))));
+            r.mVersion.s.mString.assign(kNames[(a >> 4) % kNameCount]);
+            if ((a >> 9) % 4) r.mResource.Assign(static_cast<cIGZPersistDBSegment *>(static_cast<void *>(&F(kEntry))));
             break;
         }
         case 2:
@@ -866,7 +863,7 @@ void RunOp(Blob &b, void *object, const Op &op)
         svcfx::gRanges.pop_back();
         break;
     }
-    case 16: { // ResourceInUse: the persist system (IsRegistered's) and the kept one (+0x48) are used unchecked (0x39e73e, 0x390df2)
+    case 16: { // MaterialInUse: the persist system (IsRegistered's) and the kept one (+0x48) are used unchecked (0x39e73e, 0x390df2)
         void *owner = a % 5 ? static_cast<void *>(&M(mOwner)) : nullptr;
         void *resource = (a >> 3) % 5 ? static_cast<void *>(&F(kResource)) : nullptr;
         if (owner && resource && !(PersistUsable() && Word(m, 0x48))) break;
@@ -903,24 +900,18 @@ DIFF_TEST(CustomContent_Run, 0x38e0a0)
     svcfx::Globals globals;
     for (uint32_t cell : {svcfx::kAppCell, 0x10c9378u, svcfx::kPersistCell, 0x10faf80u, 0x10faf7cu}) globals.SetWord(cell, 0);
 
-    // The static name tables: built here, destroyed and restored at the end.
-    constexpr size_t kCategoryBytes = Sys::kCategoryCount * 0x20, kTypeBytes = Sys::kTypeCount * 0x20;
-    std::vector<uint8_t> savedCategories(kCategoryBytes), savedTypes(kTypeBytes);
-    std::memcpy(savedCategories.data(), GameAddress<void>(Sys::kCategoryNames), kCategoryBytes);
-    std::memcpy(savedTypes.data(), GameAddress<void>(Sys::kTypeNames), kTypeBytes);
-    for (uint32_t i = 0; i < Sys::kCategoryCount; ++i) GameAddress<cRZString>(Sys::kCategoryNames)[i].Construct();
-    for (uint32_t i = 0; i < Sys::kTypeCount; ++i) GameAddress<cRZString>(Sys::kTypeNames)[i].Construct();
+    const CustomContentNames names(ctx);
 
     shape::CodePatch gameNew(0x824632, shape::CodeOf(&GameNew));
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::StandIn server(0x9c5a89, &GetCachedMessageServer, &StandServer);
     shape::StandIn ensure(0x1c5031, &folders::EnsureDirectory, &StandEnsureDirectory); // ours too (lane LY)
     shape::StandIn remove(0x1c2e25, &PathDelete, &StandRemoveFile);
-    shape::CodePatch sameDirectory(0x1c8151, shape::CodeOf(&StandSameDirectory));
-    shape::StandIn fileName(0x1c7ef4, &cRZFileName::Construct, &StandFileName);
-    shape::StandIn fileNameDestruct(0x1c0eb2, &cRZFileName::Destruct, &StandFileNameDestruct);
-    shape::StandIn common(0x1d0c00, &appinit::CommonImplSlot4, &StandCommonSlot4);
-    // The slots still game code are where the game's content vtable has them (a slot-order mistake among the forwarders
+    shape::StandIn sameDirectory(0x1c8151, &cRZFileName::CompareDrivePath, &StandSameDirectory);
+    shape::StandIn fileName(0x1c7ef4, const_cast<uint8_t *>(&cRZFileName_ConstructorPath), &StandFileName);
+    shape::StandIn fileNameDestruct(0x1c0eb2, const_cast<uint8_t *>(&cRZFileName_Destructor), &StandFileNameDestruct);
+    shape::StandIn common(0x1d0c00, &appinit::GetAppOptionText, &StandCommonSlot4);
+    // The slots stood in for are where the game's content vtable has them (a slot-order mistake among the forwarders
     // would otherwise reach another recorder only in game).
     for (const GameSlot &g : kGameSlots) {
         ++ctx.cases;
@@ -929,17 +920,21 @@ DIFF_TEST(CustomContent_Run, 0x38e0a0)
     }
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
     shape::StandIn length(0x1c1b8b, &cRZFile::LengthOfPath, &StandLengthOfPath);
-    shape::CodePatch r4(0x39eb80, RecordFor<0x39eb80, 3>());
-    shape::CodePatch r8(0x39f680, RecordFor<0x39f680, 1>());
-    shape::CodePatch r11(0x39cf70, RecordFor<0x39cf70, 2>());
-    shape::CodePatch r12(0x39d400, RecordFor<0x39d400, 0>());
-    shape::CodePatch r13(0x391c20, RecordFor<0x391c20, 3>());
-    shape::CodePatch r14(0x3923f0, RecordFor<0x3923f0, 5>());
-    shape::CodePatch r16(0x39a2f0, RecordFor<0x39a2f0, 0>());
-    shape::CodePatch r22(0x390400, RecordFor<0x390400, 1>());
-    shape::CodePatch r24(0x397730, RecordFor<0x397730, 2>());
-    shape::CodePatch r28(0x396070, RecordFor<0x396070, 2>());
-    shape::CodePatch r29(0x398240, RecordFor<0x398240, 2>());
+    // The other slots that are ours (tests/ts_custom_content_support_slice1.cpp to _slice3.cpp) are stood in for on both
+    // sides: by name in our table, so a slot out of order meets another recorder.
+    static const uint32_t kFaceOffsets[] = {0, 4, 0x1c, 0x20};
+    void *const *const ourSlots = shape::Ours<Sys>(kFaceOffsets).face[3];
+    shape::StandIn r4(0x39eb80, shape::VirtualMemberCode(&cITSCustomContentSupport::InstallSim, ourSlots), RecordFor<0x39eb80, 3>());
+    shape::StandIn r8(0x39f680, shape::VirtualMemberCode(&cITSCustomContentSupport::KeepRecords, ourSlots), RecordFor<0x39f680, 1>());
+    shape::StandIn r11(0x39cf70, shape::VirtualMemberCode(&cITSCustomContentSupport::ImportFiles, ourSlots), RecordFor<0x39cf70, 2>());
+    shape::StandIn r12(0x39d400, shape::VirtualMemberCode(&cITSCustomContentSupport::ImportDownloads, ourSlots), RecordFor<0x39d400, 0>());
+    shape::StandIn r13(0x391c20, shape::VirtualMemberCode(&cITSCustomContentSupport::PrepareLot, ourSlots), RecordFor<0x391c20, 3>());
+    shape::StandIn r14(0x3923f0, shape::VirtualMemberCode(&cITSCustomContentSupport::PrepareSim, ourSlots), RecordFor<0x3923f0, 5>());
+    shape::StandIn r16(0x39a2f0, shape::VirtualMemberCode(&cITSCustomContentSupport::ExportLotPictures, ourSlots), RecordFor<0x39a2f0, 0>());
+    shape::StandIn r22(0x390400, shape::VirtualMemberCode(&cITSCustomContentSupport::CanRemove, ourSlots), RecordFor<0x390400, 1>());
+    shape::StandIn r24(0x397730, shape::VirtualMemberCode(&cITSCustomContentSupport::Remove, ourSlots), RecordFor<0x397730, 2>());
+    shape::StandIn r28(0x396070, shape::VirtualMemberCode(&cITSCustomContentSupport::WriteFramedPicture, ourSlots), RecordFor<0x396070, 2>());
+    shape::StandIn r29(0x398240, shape::VirtualMemberCode(&cITSCustomContentSupport::IsInstalled, ourSlots), RecordFor<0x398240, 2>());
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
         const std::vector<Op> ops = MakeOps(seed);
@@ -947,12 +942,9 @@ DIFF_TEST(CustomContent_Run, 0x38e0a0)
         std::vector<Blob> results[2];
         for (int side = 0; side < 2; ++side) {
             BuildFakes(seed);
-            BuildNames(seed);
             using StateFn = uint32_t(__fastcall *)(void *, void *);
             gStateCode = side == 1 ? reinterpret_cast<StateFn>(&cTSCustomContentSupportAdapters::StateCode)
                                    : ctx.Original<StateFn>(0x39cb80);
-            svcfx::AddRange(GameAddress<void>(Sys::kCategoryNames), kCategoryBytes, kCategoryTag);
-            svcfx::AddRange(GameAddress<void>(Sys::kTypeNames), kTypeBytes, kTypeTag);
             Blob first;
             void *object = Build(ctx, first, side == 1);
             svcfx::AddRange(object, Sys::kSize, kTag);
@@ -993,9 +985,4 @@ DIFF_TEST(CustomContent_Run, 0x38e0a0)
             }
         }
     }
-
-    for (uint32_t i = 0; i < Sys::kCategoryCount; ++i) GameAddress<cRZString>(Sys::kCategoryNames)[i].Destruct();
-    for (uint32_t i = 0; i < Sys::kTypeCount; ++i) GameAddress<cRZString>(Sys::kTypeNames)[i].Destruct();
-    std::memcpy(GameAddress<void>(Sys::kCategoryNames), savedCategories.data(), kCategoryBytes);
-    std::memcpy(GameAddress<void>(Sys::kTypeNames), savedTypes.data(), kTypeBytes);
 }

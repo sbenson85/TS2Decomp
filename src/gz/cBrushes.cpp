@@ -23,7 +23,7 @@ namespace {
 
 constexpr uint32_t kStride = 5; // floats (words) per vertex: the cursors step 0x14 bytes
 
-uint32_t DefaultColour() { return *GameAddress<uint32_t>(kDefaultColourCell); }
+uint32_t DefaultColour() { return ts2_rva_feb9f4; }
 
 // The triangle fan {0, i + 1, i + 2}, `triangles` of them (the index words are 16 bits wide).
 void WriteFan(uint16_t *out, int32_t triangles)
@@ -85,7 +85,7 @@ uint32_t cColorBrush::Release()
     return 0;
 }
 
-uint32_t cColorBrush::GetStateBlock(cIDraw2D *, cIDeviceDX *) { return 0; }
+cIDeviceResource *cColorBrush::GetStateBlock(cIDraw2D *, cIDeviceDX *) { return nullptr; }
 
 void cColorBrush::Draw(cIDraw2D *draw2d, uint32_t, uint32_t count, const float *points, const float *values)
 {
@@ -147,7 +147,7 @@ uint32_t cOutlineColorBrush::Release()
     return 0;
 }
 
-uint32_t cOutlineColorBrush::GetStateBlock(cIDraw2D *, cIDeviceDX *) { return 0; }
+cIDeviceResource *cOutlineColorBrush::GetStateBlock(cIDraw2D *, cIDeviceDX *) { return nullptr; }
 
 void cOutlineColorBrush::Draw(cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *)
 {
@@ -230,16 +230,6 @@ constexpr uint32_t kUploadPool = 1, kDrawPool = 2; // cITexture::Create's last w
 constexpr uint32_t kStateBlockKind = 3;        // CreateStateBlock's first argument
 constexpr uint8_t kTextureBlendId = 0x19, kTextureFilterId = 0x1e, kTextureMipFilterId = 0x1f;
 
-// A render state command for the state cache (zeroed, the state's game vtable, id and size; cDraw2D's commands).
-template <class State> State Command(uint8_t id, const void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
-
 // The range's copy constructor (0x167180): the cursor cloned and counted, then the ends counted.
 cPixelFormatRange CopyFormats(const cPixelFormatRange &range)
 {
@@ -320,14 +310,14 @@ bool cPatternBrush::MakeTexture(cIDeviceDX *device)
     nGZSceneGraph::AdjustTextureSize(device, chosen, &width, &height, &levels, false);
 
     cITexture *upload = nullptr;
-    As<ifaces::cIGZCOM>(GetDirectorFrameworkObject())->GetClassObject(kTextureClass, kIidTexture, reinterpret_cast<void **>(&upload));
+    GZCOM()->GetClassObject(kTextureClass, kIidTexture, reinterpret_cast<void **>(&upload));
     bool made = upload->Create(device, uint32_t(width), uint32_t(height), chosen, levels, 1.0f, kUploadPool);
     if (made) {
         cIImageManip *const manip = static_cast<cIImageManip *>(GetImageManipCached());
         made = manip->LoadSurfaceFromMemory(mBitmap.data(), mFormat, mWidth, mHeight, mPitch, upload->GetTargetSurface(0));
     }
     if (made) {
-        auto *const com = As<ifaces::cIGZCOM>(GetDirectorFrameworkObject());
+        cIGZCOM *const com = GZCOM();
         if (cITexture *const old = mTexture) {
             mTexture = nullptr;
             old->Release();
@@ -336,7 +326,7 @@ bool cPatternBrush::MakeTexture(cIDeviceDX *device)
         made = mTexture->Create(device, uint32_t(width), uint32_t(height), chosen, levels, 1.0f, kDrawPool);
     }
     if (made) {
-        cIImageSurface *const target = mTexture->GetTargetSurface(0);
+        cISurface *const target = mTexture->GetTargetSurface(0);
         target->Copy(upload->GetTargetSurface(0));
         SetAngle(mAngle);
         SetOffset(mOffsetX, mOffsetY);
@@ -346,35 +336,35 @@ bool cPatternBrush::MakeTexture(cIDeviceDX *device)
     return made;
 }
 
-uint32_t cPatternBrush::GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device)
+cIDeviceResource *cPatternBrush::GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device)
 {
     cIDeviceState *const state = device->GetStateConst();
-    if ((!mTexture || !mTexture->IsCreated()) && !MakeTexture(device)) return 0;
-    if (mStateBlock && mStateBlock->IsCreated()) return uint32_t(uintptr_t(mStateBlock));
+    if ((!mTexture || !mTexture->IsCreated()) && !MakeTexture(device)) return nullptr;
+    if (mStateBlock && mStateBlock->IsCreated()) return mStateBlock;
 
     draw2d->ApplyDrawState();
-    auto filter = Command<cTextureFilterState>(kTextureFilterId, GameAddress<void>(cTextureFilterState::kVTable));
+    auto filter = cStateHeader::Make<cTextureFilterState>(kTextureFilterId);
     filter.mMinFilter = 1;
     filter.mMagFilter = 1;
     filter.mMaxAnisotropy = 1;
-    state->ApplyStateCommand(uint32_t(uintptr_t(&filter)));
-    auto mip = Command<cTextureMipFilterState>(kTextureMipFilterId, GameAddress<void>(cTextureMipFilterState::kVTable));
-    state->ApplyStateCommand(uint32_t(uintptr_t(&mip)));
-    auto blend = Command<cTextureBlendState>(kTextureBlendId, GameAddress<void>(cTextureBlendState::kVTable));
-    blend.mColorArg1 = 1;
-    blend.mColorArg2 = 2;
-    blend.mColorArg0 = 3;
-    blend.mAlphaArg1 = 1;
-    blend.mAlphaArg2 = 2;
-    blend.mAlphaArg0 = 3;
-    state->ApplyStateCommand(uint32_t(uintptr_t(&blend)));
+    state->ApplyStateCommand(&filter);
+    auto mip = cStateHeader::Make<cTextureMipFilterState>(kTextureMipFilterId);
+    state->ApplyStateCommand(&mip);
+    auto blend = cStateHeader::Make<cTextureBlendState>(kTextureBlendId);
+    blend.mColorOp = 1;
+    blend.mColorArg1 = 2;
+    blend.mColorArg2 = 3;
+    blend.mAlphaOp = 1;
+    blend.mAlphaArg1 = 2;
+    blend.mAlphaArg2 = 3;
+    state->ApplyStateCommand(&blend);
     state->SetTexture(0, mTexture);
     if (cIDeviceResource *const old = mStateBlock) {
         mStateBlock = nullptr;
         old->Release();
     }
-    state->CreateStateBlock(kStateBlockKind, uint32_t(uintptr_t(&mStateBlock)));
-    return uint32_t(uintptr_t(mStateBlock));
+    state->CreateStateBlock(kStateBlockKind, &mStateBlock);
+    return mStateBlock;
 }
 
 void cPatternBrush::Draw(cIDraw2D *draw2d, uint32_t, uint32_t count, const float *points, const float *)

@@ -102,14 +102,15 @@ uint32_t __fastcall WriteTextFake(void *self, void *, const char *text)
     return Scripted(Off(self), 14);
 }
 
-// The interaction's SetCheckPassed (slot 40): the low byte, and whether the upper three bytes are the interaction's own address.
+// The interaction's SetCheckPassed (slot 40, verified 0x451ab0 `void SetCheckPassed(bool on)`): compare the low byte
+// only (the setter reads only `bool on`; the original's upper 3 bytes were an unused stack-slot artifact from reusing
+// the interaction-pointer slot in 0x451f00, matching tests/simantics_edith_testsim.cpp per docs/verification.md).
 uint32_t __fastcall SetCheckPassedFake(void *self, void *, uint32_t arg)
 {
     Tick();
     gTrace.push_back(Off(self));
     gTrace.push_back(40u << 8 | 1u);
     gTrace.push_back(arg & 0xffu);
-    gTrace.push_back((arg >> 8) == (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)) >> 8) ? 1u : 0u);
     return Scripted(Off(self), 40);
 }
 
@@ -357,21 +358,6 @@ void SetGlobals(difftest::Context &ctx, WorldP &w)
     *reinterpret_cast<void **>(log + 0x2c) = gLogMode == 2 ? static_cast<void *>(&w.fk[kSink]) : nullptr;
 }
 
-struct SavedGlobals {
-    void *settings;
-    uint8_t log[0x30];
-    explicit SavedGlobals(difftest::Context &ctx)
-    {
-        settings = *ctx.image.At<void *>(0x10cc288);
-        std::memcpy(log, ctx.image.At<uint8_t>(0x10149e8), sizeof(log));
-    }
-    void Restore(difftest::Context &ctx) const
-    {
-        *ctx.image.At<void *>(0x10cc288) = settings;
-        std::memcpy(ctx.image.At<uint8_t>(0x10149e8), log, sizeof(log));
-    }
-};
-
 void BuildPersonWorld(WorldP &w, uint32_t seed, uint32_t salt, const Params &p)
 {
     std::mt19937 r(seed * 2654435761u + salt);
@@ -398,17 +384,17 @@ void BuildPersonWorld(WorldP &w, uint32_t seed, uint32_t salt, const Params &p)
         const uint32_t pops = pushes > minSize && chance(40) ? r() % (pushes - minSize) : 0;
         for (uint32_t i = 0; i < pops; ++i) q->pop_front();
     };
-    queueOf(reinterpret_cast<std::deque<void *> *>(self->mQueueA), p.bigQueue ? 20 : 4, 0);
-    queueOf(reinterpret_cast<std::deque<void *> *>(self->mQueueB), p.bigQueue ? 20 : 4, 0);
-    queueOf(reinterpret_cast<std::deque<void *> *>(self->mHistory), p.historyNotEmpty ? 14 : 2, 0);
+    queueOf(reinterpret_cast<std::deque<void *> *>(&self->mQueueA), p.bigQueue ? 20 : 4, 0);
+    queueOf(reinterpret_cast<std::deque<void *> *>(&self->mQueueB), p.bigQueue ? 20 : 4, 0);
+    queueOf(reinterpret_cast<std::deque<void *> *>(&self->mHistory), p.historyNotEmpty ? 14 : 2, 0);
     self->mCurrentInteraction = interaction();
     self->mPreviousInteraction = p.previousAlways || chance(60) ? static_cast<void *>(interaction()) : nullptr;
     self->mSelectedInteraction = chance(60) ? static_cast<void *>(interaction()) : nullptr;
     self->mReactionBegin = w.scratch + 0x40;
     self->mReactionEnd = w.scratch + 0x40 + (chance(20) ? 0 : 12 * (r() % 30) + (chance(30) ? r() % 12 : 0));
-    self->mMotiveBegin = w.scratch + 0x200;
-    self->mMotiveEnd = chance(50) ? self->mMotiveBegin : self->mMotiveBegin + 16 * (1 + r() % 3);
-    self->mMotiveLimit = self->mMotiveEnd + 16;
+    self->mMotives.mFirst = reinterpret_cast<MotiveInc *>(w.scratch + 0x200);
+    self->mMotives.mLast = chance(50) ? self->mMotives.mFirst : self->mMotives.mFirst + (1 + r() % 3);
+    self->mMotives.mEnd = self->mMotives.mLast + 1;
     self->mReactionCountSelected = static_cast<uint16_t>(r());
     self->mReactionCountCurrent = static_cast<uint16_t>(r());
 

@@ -2,8 +2,8 @@
 // cRZVariant: a tagged value (cIGZVariant), used by properties, messages and serialization. Standalone shape
 // (docs/standalone-shape.md): a C++ class deriving from cIGZVariant (+0) and tagRZVariant (+4), as the original's RTTI;
 // the compiler builds the vtable. The game's constructors, destructor and assignment are hooked to adapters that build or
-// destroy our class, and every slot body and helper the game reaches directly is hooked to an adapter too (objects some
-// other group's code still builds with the game's vtable, such as UtilObjectB::Construct 0x9c7b3d's, reach those).
+// destroy our class, and every slot body and helper the game reaches directly is hooked to an adapter too (for any
+// variant original code still builds with the game's vtable).
 // RVAs are 1.18.0.187; the game's vtable is 0xe6180c (133 slots).
 //
 // Tags (mType): 0 empty; 1 bool (byte); 2 uint8; 3 sint8; 4 uint16; 5 sint16; 6 uint32; 7 sint32; 8 uint64; 9 sint64;
@@ -55,7 +55,8 @@ static_assert(sizeof(tagRZVariant) == 0x10, "tagRZVariant size");
 
 class cRZVariant : public cIGZVariant, public tagRZVariant {
 public:
-    static constexpr uint32_t kVTable = 0xe6180c;
+    static constexpr uint32_t kVTable = 0xe6180c; // the game's
+    static const void *OwnVTable();               // ours: the word our constructors store (a vtable pair, tests/vt_pairs.cpp)
     static constexpr uint16_t kTypeEmpty = 0;
     static constexpr uint16_t kTypeBool = 1;
     static constexpr uint16_t kTypeUint8 = 2;
@@ -75,6 +76,23 @@ public:
     static constexpr uint16_t kTypeUnknown = 0x10;
     static constexpr uint16_t kTypeArray = 0x8000; // flag; alone: untyped bytes
     static constexpr uint16_t kTypeBuffer = 0x8000;
+    // The array tags (0x8001-0x8010); an unknown array (0x8010) has no setter and is only ever a conversion target.
+    static constexpr uint16_t kTypeBoolArray = kTypeArray | kTypeBool;
+    static constexpr uint16_t kTypeUint8Array = kTypeArray | kTypeUint8;
+    static constexpr uint16_t kTypeSint8Array = kTypeArray | kTypeSint8;
+    static constexpr uint16_t kTypeUint16Array = kTypeArray | kTypeUint16;
+    static constexpr uint16_t kTypeSint16Array = kTypeArray | kTypeSint16;
+    static constexpr uint16_t kTypeUint32Array = kTypeArray | kTypeUint32;
+    static constexpr uint16_t kTypeSint32Array = kTypeArray | kTypeSint32;
+    static constexpr uint16_t kTypeUint64Array = kTypeArray | kTypeUint64;
+    static constexpr uint16_t kTypeSint64Array = kTypeArray | kTypeSint64;
+    static constexpr uint16_t kTypeFloat32Array = kTypeArray | kTypeFloat32;
+    static constexpr uint16_t kTypeFloat64Array = kTypeArray | kTypeFloat64;
+    static constexpr uint16_t kTypeCharArray = kTypeArray | kTypeChar;
+    static constexpr uint16_t kTypeRZUnicodeCharArray = kTypeArray | kTypeRZUnicodeChar;
+    static constexpr uint16_t kTypeRZCharArray = kTypeArray | kTypeRZChar;
+    static constexpr uint16_t kTypeVoidPtrArray = kTypeArray | kTypeVoidPtr;
+    static constexpr uint16_t kTypeUnknownArray = kTypeArray | kTypeUnknown;
 
     // Constructors: every field zeroed (reference count 0), then the value.
     cRZVariant();                                        // 0x9c7c75
@@ -86,7 +104,7 @@ public:
     explicit cRZVariant(int16_t value);                  // 0x9c7abe
     explicit cRZVariant(uint16_t value);                 // 0x9c7aea
     explicit cRZVariant(int32_t value);                  // 0x9c7b16
-    explicit cRZVariant(uint32_t value);                 // 0x9c7b3d (the game's is UtilObjectB::Construct's hook)
+    explicit cRZVariant(uint32_t value);                 // 0x9c7b3d (the persist code's stream metadata)
     explicit cRZVariant(float value);                    // 0x9c7b64
     explicit cRZVariant(double value);                   // 0x9c7b8f
     explicit cRZVariant(cIGZUnknown *value);             // 0x9c7bb6: SetValUnknown's helper (AddRef)
@@ -298,10 +316,16 @@ public:
     static bool FromString(const cRZString *text, cRZVariant *to);
     // 0x9c9169 (__cdecl): false for "f", "false" or "0" (any case, slot 9), otherwise true.
     static bool IsTrueText(const cRZString *text);
-    // 0x9c91b3 (__cdecl): *out = the text's hexadecimal value (hexparse::ParseHex32).
-    static void ParsePointer(const cRZString *text, void *out);
+    // 0x9c91b3 (__cdecl): *out = the text's hexadecimal value (hexparse::ParseHex32) as a pointer.
+    static void ParsePointer(const cRZString *text, void **out);
     // 0x9c9152 (__cdecl): text = "0x%08x" of the pointer (through the string's Sprintf slot).
     static void FormatPointer(const void *pointer, cRZString *text);
+    // ToString's array formatter (__cdecl), one instantiation per element type: each of `from`'s elements (stored as
+    // `T`, passed to Sprintf widened to `Wide`) through `format` into a temporary string, appended to `text`, with
+    // `separator` between them. 0x9c7824 uint8, 0x9c77b6 sint8, 0x9c7900 uint16, 0x9c7892 sint16, 0x9c796e 32-bit
+    // (both signs), 0x9c7746 64-bit, 0x9c7659 float32 (widened to double), 0x9c76d1 float64.
+    template <class T, class Wide>
+    static void FormatElements(const cRZVariant *from, const char *format, char separator, cRZString *text);
 
 private:
     template <class T> bool GetValAs(uint16_t tag, T *out, T tagRZVariant::*field);
@@ -431,6 +455,14 @@ struct cRZVariantAdapters {
     static bool __fastcall ParseArray(cRZVariant *self, void *, const cIGZString *text, uint32_t type, uint32_t count,
                                       char separator);
 };
+
+// Our vtable's address as a link-time constant: a name for `??_7cRZVariant@@6B@` (cRZVariant.size.cpp, /alternatename).
+extern "C" const OwnedVTable ts2_cRZVariant_vftable;
+inline const void *cRZVariant::OwnVTable() { return &ts2_cRZVariant_vftable; }
+
+// The uint32 constructor (0x9c7b3d: __thiscall, ret 4, returns this) as a C name for its hook row (`??0`,
+// cRZVariant.size.cpp, /alternatename): the converted callers call it directly, so the hook is the same body.
+extern "C" const uint8_t cRZVariant_ConstructorUint32;
 
 // The texts the conversions use (owned.h): the image's literals in the hooked game, standalone/owned_statics.cpp's
 // otherwise (same characters). Parse side: "t", "f", "true", "false", "0", "1", "0x". Format side: the bool words and the

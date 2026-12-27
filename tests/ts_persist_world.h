@@ -171,13 +171,13 @@ struct Patches {
     void Files(const FileStands &f)
     {
         using CtorString = cRZFile *(cRZFile::*)(const cIGZString &);
-        if (f.construct) Both(0x1c0c07, static_cast<CtorString>(&cRZFile::Construct), f.construct);
-        if (f.destruct) Both(0x1c0e6d, &cRZFile::Destruct, f.destruct);
-        if (f.open) Both(0x1c285d, &cRZFile::Open, f.open);
-        if (f.length) Both(0x1c230b, &cRZFile::Length, f.length);
-        if (f.read) Both(0x1c2c6e, &cRZFile::Read, f.read);
-        if (f.write) Both(0x1c3bec, &cRZFile::Write, f.write);
-        if (f.close) Both(0x1c0faa, &cRZFile::Close, f.close);
+        if (f.construct) Both(0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), f.construct);
+        if (f.destruct) Both(0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), f.destruct);
+        if (f.open) Both(0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), f.open);
+        if (f.length) Both(0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), f.length);
+        if (f.read) Both(0x1c2c6e, shape::OurVirtualBody<cRZFile>(&cRZFile::Read), f.read);
+        if (f.write) Both(0x1c3bec, shape::OurVirtualBody<cRZFile>(&cRZFile::Write), f.write);
+        if (f.close) Both(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), f.close);
     }
 };
 

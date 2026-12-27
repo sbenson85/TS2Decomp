@@ -1,7 +1,7 @@
 // Differential tests of nTSSG::cFloorColorGrid's step and the rebuild's leaves (lane 261109q, scenegraph LD2c;
 // src/sg/cFloorColorGrid.h): Spread, ResetColors, LightReaches, ApplyLight, Propagate, Step, GetColor, LevelAt,
 // MarkFloorTiles, LinkSamples and PruneCorner. Bottom-up, each on grids built alike on both sides (tests/
-// sg_floor_color_grid.h, the light-pass shape: every link's cells in range, no m18 bit pointing off the sub-cell grid).
+// sg_floor_color_grid.h, the light-pass shape: every link's cells in range, no mLinkDirs bit pointing off the sub-cell grid).
 //
 // The world DB 0x20e0b2 stands in (tests/sg_floor_color_world.h): a worldfx::Fake whose slots (39 the partitions, 52 HasFloorOrGround, 53
 // HasAnyFloorOrGround, 55 HasAnyFloorAbove, 71 IsInside; the partitions' 80) answer from a hash of the case's seed and
@@ -10,6 +10,7 @@
 // Restart 0x1c95ec stands in, counted. Byte arguments carry junk upper bytes and ours is called through the original's
 // own signature. Colours, ambients, scales, falloffs and keys carry NaNs of their own payloads; the light boxes and
 // positions stay where the original reads inside its vectors.
+#include "fp_mode_draw.h"
 #include "sg_floor_color_grid.h"
 #include "worldfx.h"
 #include "sg_floor_color_world.h"
@@ -65,7 +66,7 @@ FloorLight Light(std::mt19937 &gen, const cFloorColorGrid &g, int16_t key, bool 
     return l;
 }
 
-// The grid built for the light passes, with the case's sample level key; m40 and the ambients as Ambients makes them.
+// The grid built for the light passes, with the case's sample level key; mTakesOutside and the ambients as Ambients makes them.
 struct Grids : Pair {
     Grids(uint32_t seed, bool nans, int16_t key, std::mt19937 &gen) : Pair(seed, ShapeOf(nans, key))
     {
@@ -113,8 +114,14 @@ DIFF_TEST(sg_floor_color_grid_spread, 0x409080)
         const uint32_t nulls = gen() % 10;
         FloorColorSample *ta = nulls == 0 ? nullptr : &to[0], *tb = nulls == 0 ? nullptr : &to[1];
         const FloorColorSample *fa = nulls == 1 ? nullptr : &from[0], *fb = nulls == 1 ? nullptr : &from[1];
-        const int32_t a = original(ta, fa, dir, rate);
-        const int32_t b = ours(tb, fb, dir, rate);
+        // The x87 precision and the x87 and MXCSR rounding drawn apart (lane 261121c): the original narrows the rate
+        // and divides on SSE.
+        int32_t a, b;
+        {
+            fpmode::Draw modes(gen);
+            a = original(ta, fa, dir, rate);
+            b = ours(tb, fb, dir, rate);
+        }
         ++ctx.cases;
         if (a != b) ctx.Fail("Spread seed %u: %d vs %d", seed, a, b);
         Compare(ctx, "Spread to", seed, Words(&to[0], sizeof to[0]), Words(&to[1], sizeof to[1]));
@@ -373,7 +380,7 @@ DIFF_TEST(sg_floor_color_grid_link_samples, 0x40a610)
         for (FloorColorCell &c : cells[0])
             for (FloorColorSample &s : c.mSamples) {
                 s.mLit = gen() % 4 ? uint8_t(gen() % 2) : Flag(gen);
-                if (gen() % 2) s.m18 = gen() % 2 ? 0xff : 0;
+                if (gen() % 2) s.mLinkDirs = gen() % 2 ? 0xff : 0;
             }
         std::memcpy(cells[1], cells[0], sizeof cells[0]);
         const uint32_t dir = ByteArg(gen, uint8_t(gen() % 4 == 0 ? gen() : gen() % 8));

@@ -7,15 +7,26 @@
 #include "compgeom/Rigid.h"      // QuaternionToMatrix
 #include "compgeom/SeparatingAxes.h" // FramePlacement
 #include "game/game.h"
+#include "game/owned.h"
 #include "game/original.h"
+#include "gz/cVector4fEvent.h"
 #include "sg/DetailObject.h"
-#include "sg/SGLightInterfaces.h" // cIStandardLight
+#include "sg/SGLightInterfaces.h" // cIStandardLight, cILinearFogLight
+#include "sg/SGNodeInterfaces.h"
+#include "sg/ShaderFrame.h"
+#include "sg/cDisplayList.h" // LightRecord
+#include "sg/cIGeometryRender.h"
+#include "sg/cLightRefNode.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <emmintrin.h>
+
+// The global light direction the sources project along (three floats in the image's .data; nothing in the game writes
+// it, every reference reads: these sources and cAttributeFFTextureMatrix's up, sg/cAttributeFFTextureMatrix.cpp).
+TS2_OWNED_STATIC(const float, 106f428)[3];
 
 namespace nGZSceneGraph {
 
@@ -28,167 +39,13 @@ using nGZCompGeom::convex::MulS;
 using nGZCompGeom::convex::SubS;
 using Binding = cApplyShaderProgramConstants::Binding;
 
-// Ten unused slots of an interface (only the numbers matter).
-#define TS2_UNUSED_SLOTS(n)                                                                                            \
-    virtual void Slot##n##0() = 0;                                                                                     \
-    virtual void Slot##n##1() = 0;                                                                                     \
-    virtual void Slot##n##2() = 0;                                                                                     \
-    virtual void Slot##n##3() = 0;                                                                                     \
-    virtual void Slot##n##4() = 0;                                                                                     \
-    virtual void Slot##n##5() = 0;                                                                                     \
-    virtual void Slot##n##6() = 0;                                                                                     \
-    virtual void Slot##n##7() = 0;                                                                                     \
-    virtual void Slot##n##8() = 0;                                                                                     \
-    virtual void Slot##n##9() = 0;
-
-// What the item's +0xc answers (slot 5): the bone set of a number, whose +0x14 is its bones' transform indices.
-struct BoneSet {
-    uint8_t mBefore[0x14];
-    const int32_t *mIndices; // +0x14: each bone's index into the item's transforms
-};
-class cIBoneSource {
-public:
-    virtual void Slot0() = 0;
-    virtual void Slot1() = 0;
-    virtual void Slot2() = 0;
-    virtual void Slot3() = 0;
-    virtual void Slot4() = 0;
-    virtual const BoneSet *GetBoneSet(uint16_t set) = 0; // 5 (ret 4)
-};
-
-// What answers slot 54 (+0xd8, ret 4): the item's event source and a light holder's node. It returns its placement (a
-// rigid transform: 0x19c1c0 makes its 4x4, 0x19c800 turns a vector by its rotation); `scratch` is room for one.
-class cIPlacementSource {
-public:
-    TS2_UNUSED_SLOTS()
-    TS2_UNUSED_SLOTS(1)
-    TS2_UNUSED_SLOTS(2)
-    TS2_UNUSED_SLOTS(3)
-    TS2_UNUSED_SLOTS(4)
-    virtual void Slot50() = 0;
-    virtual void Slot51() = 0;
-    virtual void Slot52() = 0;
-    virtual void Slot53() = 0;
-    virtual const void *GetPlacement(void *scratch) = 0; // 54
-};
-
-// The item's event source (+0x2c): slot 10 fills a colour event (as cIShaderEventSource's), slot 54 its placement.
-class cIItemEventSource {
-public:
-    TS2_UNUSED_SLOTS()
-    virtual void GetEvent(void *event, uint32_t type, int32_t index) = 0; // 10 (ret 0xc)
-    virtual void Slot11() = 0;
-    virtual void Slot12() = 0;
-    virtual void Slot13() = 0;
-    virtual void Slot14() = 0;
-    virtual void Slot15() = 0;
-    virtual void Slot16() = 0;
-    virtual void Slot17() = 0;
-    virtual void Slot18() = 0;
-    virtual void Slot19() = 0;
-    TS2_UNUSED_SLOTS(2)
-    TS2_UNUSED_SLOTS(3)
-    TS2_UNUSED_SLOTS(4)
-    virtual void Slot50() = 0;
-    virtual void Slot51() = 0;
-    virtual void Slot52() = 0;
-    virtual void Slot53() = 0;
-    virtual const void *GetPlacement(void *scratch) = 0; // 54
-};
-
-// The detail object (GetDetailObject): slot 45 a 4x4 matrix, 46 and 47 a vector (tentative names: the texture
-// projection, and two of its vectors).
-class cIDetailSource {
-public:
-    TS2_UNUSED_SLOTS()
-    TS2_UNUSED_SLOTS(1)
-    TS2_UNUSED_SLOTS(2)
-    TS2_UNUSED_SLOTS(3)
-    virtual void Slot40() = 0;
-    virtual void Slot41() = 0;
-    virtual void Slot42() = 0;
-    virtual void Slot43() = 0;
-    virtual void Slot44() = 0;
-    virtual const float *GetMatrix() = 0;  // 45 (+0xb4)
-    virtual const float *GetVectorA() = 0; // 46 (+0xb8)
-    virtual const float *GetVectorB() = 0; // 47 (+0xbc)
-};
-
-// What sits in the item's holder table from nibble 4 to nibble 5 (source 0x1b): slot 42 (+0xa8) is called with no
-// arguments and answers (near, far).
-class cIDepthRange {
-public:
-    TS2_UNUSED_SLOTS()
-    TS2_UNUSED_SLOTS(1)
-    TS2_UNUSED_SLOTS(2)
-    TS2_UNUSED_SLOTS(3)
-    virtual void Slot40() = 0;
-    virtual void Slot41() = 0;
-    virtual const float *GetRange() = 0; // 42
-};
-#undef TS2_UNUSED_SLOTS
-
-// A light's holder in the item's table (as cApplyFFLightStates reads it): the light, its node, and words 2..18 (words
-// 9, 12 and 15 the direction, 16..18 the position).
-struct LightHolder {
-    cIStandardLight *mLight;
-    cIPlacementSource *mNode;
-    float mWords[17];
-    float Word(uint32_t index) const { return mWords[index - 2]; }
-};
-
-// The context's fields the sources read beyond cShaderApplyContext's.
-struct SourceContext {
-    uint8_t mBefore[4];
-    uint32_t mFrameNumber; // +4 (tentative)
-    float mTime;           // +8
-    uint8_t mBeforeFrame[0xdc - 0xc];
-    FramePlacement mFrame;        // +0xdc
-    FramePlacement mFrameInverse; // +0x110 (tentative: the frame's inverse)
-    float mProjection[16];        // +0x144
-    float mView[16];              // +0x184
-    float mMatrix1c4[16];         // +0x1c4
-    uint8_t mBeforeOuter[0x284 - 0x204];
-    const SourceContext *mOuter; // +0x284
-};
-static_assert(offsetof(SourceContext, mTime) == offsetof(cShaderApplyContext, mTime));
-static_assert(offsetof(SourceContext, mFrame) == offsetof(cShaderApplyContext, mFrame));
-static_assert(offsetof(SourceContext, mFrameInverse) == 0x110);
-static_assert(offsetof(SourceContext, mProjection) == offsetof(cShaderApplyContext, mProjection));
-static_assert(offsetof(SourceContext, mView) == 0x184);
-static_assert(offsetof(SourceContext, mMatrix1c4) == 0x1c4);
-static_assert(offsetof(SourceContext, mOuter) == offsetof(cShaderApplyContext, mOuter));
-
-// The item's fields the sources read beyond cShaderApplyItem's.
-struct SourceItem {
-    uint8_t mBefore[0xc];
-    cIBoneSource *mBones; // +0xc
-    uint8_t mBetweenBones[4];
-    uint16_t mBoneSet; // +0x14
-    uint8_t mBeforeValues[0x20 - 0x16];
-    const uint8_t *mValues;            // +0x20
-    const float *mScalars;             // +0x24: source 0x11's values
-    const uint32_t *mTransforms;       // +0x28: 13-word frames (the item's, then its bones' by index)
-    cIItemEventSource *const *mEventSource; // +0x2c
-    uint32_t mHolderRuns;              // +0x30: nibbles 0..5, each the start of a run in the holder table
-    uint8_t mBetweenRuns[4];
-    uint32_t mCounts; // +0x38: bits 15..21 the bones, 22..27 the scalars
-    void *const *mHolders; // +0x3c: the holder table (each entry points at an interface pointer)
-};
-static_assert(offsetof(SourceItem, mValues) == offsetof(cShaderApplyItem, mValues));
-static_assert(offsetof(SourceItem, mTransforms) == offsetof(cShaderApplyItem, mTransform));
-static_assert(offsetof(SourceItem, mEventSource) == offsetof(cShaderApplyItem, mEventSource));
-static_assert(offsetof(SourceItem, mHolderRuns) == offsetof(cShaderApplyItem, mModulatorRange));
-static_assert(offsetof(SourceItem, mCounts) == 0x38);
-static_assert(offsetof(SourceItem, mHolders) == offsetof(cShaderApplyItem, mModulators));
-
 uint32_t Nibble(uint32_t runs, int which) { return runs >> (4 * which) & 0xf; }
 // The image's arithmetic on run lengths is unsigned (a run's end below its start wraps).
 uint32_t RunLength(uint32_t runs, int which) { return Nibble(runs, which + 1) - Nibble(runs, which); }
 
-const LightHolder *Light(const SourceItem *item, int run, uint32_t i)
+const LightRecord *Light(const ShaderFrame *item, int run, uint32_t i)
 {
-    return static_cast<const LightHolder *>(item->mHolders[Nibble(item->mHolderRuns, run) + i]);
+    return item->LightAt(Nibble(item->mModulatorRange, run) + i);
 }
 
 // Light runs: directional (nibbles 0..1), point (1..2), spot (2..3).
@@ -198,13 +55,13 @@ enum : int { kDirectional = 0, kPoint = 1, kSpot = 2 };
 struct LightParams {
     float q[8];
 };
-LightParams Params(const LightHolder *light, const SourceItem *item)
+LightParams Params(const LightRecord *light, const ShaderFrame *item)
 {
     LightParams p;
-    light->mLight->GetParams(p.q, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(item)));
+    static_cast<cIStandardLight *>(light->mLight)->GetParams(p.q, item);
     return p;
 }
-
+// A light's direction (its frame matrix's third column) and position (its frame's offset), w 0.
 // cos of half an angle, in double as the image (the float's half widened, the cosine narrowed).
 float HalfCos(float angle) { return static_cast<float>(std::cos(static_cast<double>(MulS(angle, 0.5f)))); }
 // The spot's two cone cosines: of half the sum (outer: 7 + 6) and of half angle 6.
@@ -232,28 +89,54 @@ template <class T> void Put(T *dst, float a, float b, float c, float d)
 }
 template <class T> void Put(T *dst, const float *v) { Put(dst, v[0], v[1], v[2], v[3]); }
 
-float AsFloat(uint32_t w)
+// A light's direction (its frame matrix's third column) and position (its frame's offset).
+template <class T> void PutDirection(T *dst, const LightRecord *light, float w = 0.0f)
 {
-    float f;
-    std::memcpy(&f, &w, 4);
-    return f;
+    const float *const m = light->mFrame.mMatrix;
+    Put(dst, m[2], m[5], m[8], w);
+}
+template <class T> void PutPosition(T *dst, const LightRecord *light, float w = 0.0f)
+{
+    const float *const o = light->mFrame.mOffset;
+    Put(dst, o[0], o[1], o[2], w);
 }
 
 // A frame's rows as registers: rotation row r's three words as they are, then offset word r. The image loops until
 // `count` runs out after each register.
 // ORIGINAL-BUG: a count of 0 runs on past the frame (Init lets sources 0..5 through with any count up to 3).
-template <class T> T *Rows(T *dst, const uint32_t *frame, uint32_t count)
+template <class T> T *Rows(T *dst, const AffineTransform3 &frame, uint32_t count)
 {
+    // By byte offset: r can pass the arrays' ends (below).
+    const auto *const bytes = reinterpret_cast<const unsigned char *>(&frame);
     uint32_t r = 0;
     do {
-        std::memcpy(dst, frame + 1 + 3 * r, 12);
-        dst[3] = Cvt<T>(AsFloat(frame[10 + r]));
+        std::memcpy(dst, bytes + offsetof(AffineTransform3, mMatrix) + 12 * r, 12);
+        float offset;
+        std::memcpy(&offset, bytes + offsetof(AffineTransform3, mOffset) + 4 * r, 4);
+        dst[3] = Cvt<T>(offset);
         dst += 4;
         ++r;
     } while (--count != 0);
     return dst;
 }
-const uint32_t *Words(const FramePlacement *frame) { return reinterpret_cast<const uint32_t *>(frame); }
+// The item's frames: its own, then its bones' by index (13 words each).
+static_assert(sizeof(AffineTransform3) == 13 * 4);
+const AffineTransform3 *Transforms(const ShaderFrame *item)
+{
+    return static_cast<const AffineTransform3 *>(item->mTransform);
+}
+// A copy of the item's own, to invert or compose in place.
+FramePlacement ItemFrame(const ShaderFrame *item)
+{
+    FramePlacement frame;
+    std::memcpy(&frame, item->mTransform, sizeof frame);
+    return frame;
+}
+// The node the item was drawn for (its node record's first word).
+cICompositionTreeNode *ItemNode(const ShaderFrame *item)
+{
+    return reinterpret_cast<cICompositionTreeNode *>(*item->mNodeRecord);
+}
 
 void Bytes(void *dst, const void *src, uint32_t count) { std::memcpy(dst, src, count * 16); }
 template <class T> void Zero(T *dst, int32_t words)
@@ -266,9 +149,9 @@ float *FrameToMatrix(const void *frame, float *out) // 0x19c0e0 (returns out)
 {
     return static_cast<const nGZCompGeom::FrameMath *>(static_cast<const AffineTransform3 *>(frame))->ToMatrix4(out);
 }
-float *RigidToMatrix(const void *rigid, float *out) // 0x19c1c0 (returns out)
+const nGZCompGeom::RigidTransform3 &AsRigid(const cRigidTransform &rigid)
 {
-    return static_cast<const nGZCompGeom::RigidTransform3 *>(rigid)->ToMatrix4(out);
+    return reinterpret_cast<const nGZCompGeom::RigidTransform3 &>(rigid);
 }
 float *Multiply(float *out, const float *a, const float *b) // 0x1a5eb0 (returns out)
 {
@@ -283,16 +166,9 @@ void Compose4x4(const float *rotation, const float *scale, const float *translat
 {
     nGZCompGeom::Matrix4FromRotationScaleTranslation(rotation, scale, translation, out);
 }
-// 0x19c800: v turned by the rigid transform's rotation (its quaternion at +0xc), in place.
-float *TurnByPlacement(const void *rigid, float *v)
-{
-    return static_cast<const nGZCompGeom::RigidTransform3 *>(rigid)->RotateVector(v);
-}
+cIDisplayList *Detail() { return static_cast<cIDisplayList *>(GetDetailObject()); }
 
-cIDetailSource *Detail() { return static_cast<cIDetailSource *>(GetDetailObject()); }
-
-// The global light direction (0x106f428, three floats).
-const float *LightDirection() { return GameAddress<const float>(0x106f428); }
+const float *LightDirection() { return ts2_rva_106f428; }
 
 // Source 0x13: the detail matrix times the texture matrix projecting along the light direction (the quaternion of a
 // zero angle about it: the identity unless the direction's length is 0 or not finite, which makes it NaN).
@@ -326,37 +202,34 @@ int32_t FloorTrick(float t)
     return static_cast<float>(up) == t ? up : down;
 }
 
-template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx, const SourceItem *item)
+template <class T> void Fill(T *dst, const Binding *b, const cGeometryRenderContext *ctx, const ShaderFrame *item)
 {
     const uint32_t count = b->mCount;
-    const uint32_t runs = item->mHolderRuns;
+    const uint32_t runs = item->mModulatorRange;
     switch (b->mSource) {
     case 0x00:
-        Rows(dst, item->mTransforms, count);
+        Rows(dst, *Transforms(item), count);
         return;
     case 0x01: {
-        FramePlacement frame;
-        std::memcpy(&frame, item->mTransforms, sizeof frame);
-        Rows(dst, Words(frame.Invert()), count);
+        FramePlacement frame = ItemFrame(item);
+        Rows(dst, *frame.Invert(), count);
         return;
     }
     case 0x02:
-        Rows(dst, Words(&ctx->mFrameInverse), count);
+        Rows(dst, ctx->mViewInverse, count);
         return;
     case 0x03:
-        Rows(dst, Words(&ctx->mFrame), count);
+        Rows(dst, ctx->mView, count);
         return;
     case 0x04: {
-        FramePlacement frame;
-        std::memcpy(&frame, item->mTransforms, sizeof frame);
-        Rows(dst, Words(frame.Compose(&ctx->mFrame)), count);
+        FramePlacement frame = ItemFrame(item);
+        Rows(dst, *frame.Compose(static_cast<const FramePlacement *>(&ctx->mView)), count);
         return;
     }
     case 0x05: {
-        FramePlacement frame;
-        std::memcpy(&frame, item->mTransforms, sizeof frame);
-        FramePlacement product = *frame.Compose(&ctx->mFrame);
-        Rows(dst, Words(product.Invert()), count);
+        FramePlacement frame = ItemFrame(item);
+        FramePlacement product = *frame.Compose(static_cast<const FramePlacement *>(&ctx->mView));
+        Rows(dst, *product.Invert(), count);
         return;
     }
     case 0x06: {
@@ -368,33 +241,32 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         Bytes(dst, ctx->mProjection, count);
         return;
     case 0x08:
-        Bytes(dst, ctx->mMatrix1c4, count);
+        Bytes(dst, ctx->mViewerMatrix, count);
         return;
     case 0x09: {
         float frame[16], m[16];
-        Bytes(dst, Multiply(m, FrameToMatrix(item->mTransforms, frame), ctx->mProjection), count);
+        Bytes(dst, Multiply(m, FrameToMatrix(item->mTransform, frame), ctx->mProjection), count);
         return;
     }
     case 0x0a: {
-        const SourceContext *const outer = ctx->mOuter;
-        uint8_t scratch[0x40];
-        const void *const placement = (*item->mEventSource)->GetPlacement(scratch);
-        const SourceContext *const base = outer ? outer : ctx;
+        const cGeometryRenderContext *const outer = ctx->mOuter;
+        const cRigidTransform placement = ItemNode(item)->GetWorldTransform();
+        const cGeometryRenderContext *const base = outer ? outer : ctx;
         float rigid[16], m[16];
-        Bytes(dst, Multiply(m, RigidToMatrix(placement, rigid), base->mView), count);
+        Bytes(dst, Multiply(m, AsRigid(placement).ToMatrix4(rigid), base->mViewMatrix), count);
         return;
     }
     case 0x0b: {
         float frame[16], product[16], m[16];
-        Bytes(dst, Inverse(m, Multiply(product, FrameToMatrix(item->mTransforms, frame), ctx->mProjection)), count);
+        Bytes(dst, Inverse(m, Multiply(product, FrameToMatrix(item->mTransform, frame), ctx->mProjection)), count);
         return;
     }
     case 0x0c:
-        Bytes(dst, ctx->mView, count);
+        Bytes(dst, ctx->mViewMatrix, count);
         return;
     case 0x0d: {
         float m[16];
-        Bytes(dst, Inverse(m, ctx->mView), count);
+        Bytes(dst, Inverse(m, ctx->mViewMatrix), count);
         return;
     }
     case 0x0e: {
@@ -407,24 +279,24 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
     }
     case 0x0f:
     case 0x10: {
-        const BoneSet *const bones = item->mBones->GetBoneSet(item->mBoneSet);
-        const uint32_t n = (std::min)(item->mCounts >> 15 & 0x7f, count / 3);
+        const GeometrySubset *const bones = item->mGeometry->GetSubset(item->mSubset);
+        const uint32_t n = (std::min)(item->mStateBits >> 15 & 0x7f, count / 3);
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t *const f = item->mTransforms + bones->mIndices[i] * 13;
+            const AffineTransform3 &f = Transforms(item)[static_cast<int32_t>(bones->mBoneIndices[i])];
             T *const d = dst + 12 * i;
             if (b->mSource == 0x0f) {
                 Rows(d, f, 3);
             } else {
-                std::memcpy(d, f + 1, 12);
-                std::memcpy(d + 4, f + 4, 12);
-                std::memcpy(d + 8, f + 10, 12);
+                std::memcpy(d, f.mMatrix, 12);
+                std::memcpy(d + 4, f.mMatrix + 3, 12);
+                std::memcpy(d + 8, f.mOffset, 12);
             }
         }
         return;
     }
     case 0x11: {
         T *const d = dst + b->mDimension;
-        const uint32_t n = (std::min)(item->mCounts >> 22 & 0x3f, count);
+        const uint32_t n = (std::min)(item->mStateBits >> 22 & 0x3f, count);
         for (uint32_t i = 0; i < n; ++i) d[4 * i] = Cvt<T>(item->mScalars[i]);
         return;
     }
@@ -447,15 +319,15 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
     }
     case 0x15:
     case 0x17: {
-        cIDetailSource *const detail = Detail();
-        const float *const v = b->mSource == 0x15 ? detail->GetVectorA() : detail->GetVectorB();
+        cIDisplayList *const detail = Detail();
+        const float *const v = b->mSource == 0x15 ? detail->GetVector140() : detail->GetVector14c();
         Put(dst, v[0], v[1], v[2], 0.0f);
         return;
     }
     case 0x16: {
-        const float *const table = reinterpret_cast<const float *>(item->mHolders);
-        if (!table) Put(dst, 0.0f, 0.0f, 0.0f, 0.0f);
-        else Put(dst, table[-3], table[-2], table[-1], 0.0f);
+        const float *const ambient = item->AmbientColor();
+        if (!ambient) Put(dst, 0.0f, 0.0f, 0.0f, 0.0f);
+        else Put(dst, ambient[0], ambient[1], ambient[2], 0.0f);
         return;
     }
     case 0x18:
@@ -466,31 +338,32 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
             Put(dst, b->mValues);
             return;
         }
-        const float *const p = reinterpret_cast<const float *>(item->mValues + b->mOffset);
+        const auto p = [from = item->mValues + b->mOffset](int i) {
+            float value;
+            std::memcpy(&value, from + 4 * i, 4);
+            return value;
+        };
         const uint8_t dim = b->mDimension;
         switch (b->mChannel) {
-        case 4: dst[3] = Cvt<T>(p[3]); [[fallthrough]];
-        case 3: dst[dim + 2] = Cvt<T>(p[2]); [[fallthrough]];
-        case 2: dst[dim + 1] = Cvt<T>(p[1]); [[fallthrough]];
-        case 1: dst[dim] = Cvt<T>(p[0]); break;
+        case 4: dst[3] = Cvt<T>(p(3)); [[fallthrough]];
+        case 3: dst[dim + 2] = Cvt<T>(p(2)); [[fallthrough]];
+        case 2: dst[dim + 1] = Cvt<T>(p(1)); [[fallthrough]];
+        case 1: dst[dim] = Cvt<T>(p(0)); break;
         default: break;
         }
         return;
     }
     case 0x1a: {
-        struct {
-            const void *mVTable; // cVectorEvent<cVector<4, float>>
-            float mScale[4];
-        } event{GameAddress<void>(0xdb07d4), {1.0f, 1.0f, 1.0f, 1.0f}};
-        (*item->mEventSource)->GetEvent(&event, 0x8c798726, 0);
-        Put(dst, event.mScale[1], event.mScale[2], event.mScale[3], event.mScale[0]);
+        nGZEvent::cVector4fEvent event(1.0f, 1.0f, 1.0f, 1.0f);
+        (*item->mNodeRecord)->GetAttribute(nGZEvent::AsAttributeValue(&event), 0x8c798726, 0);
+        Put(dst, event.mValue[1], event.mValue[2], event.mValue[3], event.mValue[0]);
         return;
     }
     case 0x1b: {
         Put(dst, 0.0f, 0.0f, 0.0f, 1.0f);
         const uint32_t at = Nibble(runs, 4);
         if (Nibble(runs, 5) == at) return;
-        const float *const r = (*static_cast<cIDepthRange *const *>(item->mHolders[at]))->GetRange();
+        const float *const r = item->FogLightAt(at)->GetNearFar();
         dst[0] = Cvt<T>(DivS(-1.0f, SubS(r[1], r[0])));
         dst[1] = Cvt<T>(DivS(r[1], SubS(r[1], r[0])));
         return;
@@ -503,7 +376,7 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         uint32_t left = count;
         T *d = dst;
         for (int32_t h = 0; h < holders && left != 0; ++h) {
-            cIColorModulator *const modulator = *static_cast<cIColorModulator *const *>(item->mHolders[first + h]);
+            cITextureLight *const modulator = item->ColorModulatorAt(first + h);
             for (int32_t i = 0; i < 4 && left != 0; ++i) {
                 float colour[4]; // the image passes it unset and reads what the modulator left in it
                 modulator->GetColor(colour, i);
@@ -519,14 +392,13 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         int32_t left = static_cast<int32_t>(count);
         T *d = dst;
         for (uint32_t i = 0, n = RunLength(runs, kDirectional); i < n && left > 0; ++i) {
-            const LightHolder *const light = Light(item, kDirectional, i);
+            const LightRecord *const light = Light(item, kDirectional, i);
             const LightParams p = Params(light, item);
-            const float row0[4] = {light->Word(9), light->Word(12), light->Word(15), 0.0f};
-            const float *const g = LightDirection();
+                        const float *const g = LightDirection();
             float v[3] = {-g[0], -g[1], -g[2]};
-            uint8_t scratch[0x40];
-            TurnByPlacement(light->mNode->GetPlacement(scratch), v);
-            Put(d, row0);
+            const cRigidTransform placement = light->mNode->GetWorldTransform();
+            AsRigid(placement).RotateVector(v); // 0x19c800: turned by the node's rotation, in place
+            PutDirection(d, light);
             Put(d + 4, p.q[0], p.q[1], p.q[2], 1.0f);
             Put(d + 8, MulS(p.q[0], p.q[3]), MulS(p.q[1], p.q[3]), MulS(p.q[2], p.q[3]), 1.0f);
             const float x = -v[0];
@@ -535,24 +407,24 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
             left -= 4;
         }
         for (uint32_t i = 0, n = RunLength(runs, kPoint); i < n && left > 0; ++i) {
-            const LightHolder *const light = Light(item, kPoint, i);
+            const LightRecord *const light = Light(item, kPoint, i);
             const LightParams p = Params(light, item);
             Put(d + 4, p.q[0], p.q[1], p.q[2], 1.0f);
             Put(d + 8, MulS(p.q[0], p.q[3]), MulS(p.q[1], p.q[3]), MulS(p.q[2], p.q[3]), Squared(p.q[5]));
-            Put(d + 12, light->Word(16), light->Word(17), light->Word(18), p.q[4]);
+            PutPosition(d + 12, light, p.q[4]);
             d += 16;
             left -= 4;
         }
         for (uint32_t i = 0, n = RunLength(runs, kSpot); i < n && left > 0; ++i) {
-            const LightHolder *const light = Light(item, kSpot, i);
+            const LightRecord *const light = Light(item, kSpot, i);
             const LightParams p = Params(light, item);
-            Put(d, light->Word(9), light->Word(12), light->Word(15), HalfCos(p.q[7]));
+            PutDirection(d, light, HalfCos(p.q[7]));
             const float outer = OuterCos(p);
             const float inner = InnerCos(p);
             // Outer less inner here (the other layouts take inner less outer).
             Put(d + 4, p.q[0], p.q[1], p.q[2], DivS(1.0f, SubS(outer, inner)));
             Put(d + 8, MulS(p.q[0], p.q[3]), MulS(p.q[1], p.q[3]), MulS(p.q[2], p.q[3]), Squared(p.q[5]));
-            Put(d + 12, light->Word(16), light->Word(17), light->Word(18), p.q[4]);
+            PutPosition(d + 12, light, p.q[4]);
             d += 16;
             left -= 4;
         }
@@ -565,20 +437,20 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         const uint32_t nd = RunLength(runs, kDirectional);
         T *a = dst, *c = dst + 0x20, *pos = dst + 0x40;
         for (uint32_t i = 0; i < nd; ++i) {
-            const LightHolder *const light = Light(item, kDirectional, i);
-            Put(a, light->Word(9), light->Word(12), light->Word(15), 0.0f);
+            const LightRecord *const light = Light(item, kDirectional, i);
+            PutDirection(a, light);
             Put(pos, 0.0f, 0.0f, 0.0f, 0.0f);
             const LightParams p = Params(light, item);
             Put(c, p.q);
             a += 4, pos += 4, c += 4;
         }
-        Zero(dst + 0x60, 0x20);
+        Zero(dst + 0x60, 32); // registers 24..31
         T *s4 = dst + nd + 0x60, *s5 = dst + nd + 0x68;
         const uint32_t np = RunLength(runs, kPoint);
         for (uint32_t i = 0; i < np; ++i) {
-            const LightHolder *const light = Light(item, kPoint, i);
+            const LightRecord *const light = Light(item, kPoint, i);
             Put(a, 0.0f, 0.0f, 0.0f, 0.0f);
-            Put(pos, light->Word(16), light->Word(17), light->Word(18), 0.0f);
+            PutPosition(pos, light);
             const LightParams p = Params(light, item);
             Put(c, p.q);
             *s4++ = Cvt<T>(p.q[4]);
@@ -587,9 +459,9 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         }
         T *outerAt = dst + np + nd + 0x70, *spread = dst + np + nd + 0x78;
         for (uint32_t i = 0, n = RunLength(runs, kSpot); i < n; ++i) {
-            const LightHolder *const light = Light(item, kSpot, i);
-            Put(a, light->Word(9), light->Word(12), light->Word(15), 0.0f);
-            Put(pos, light->Word(16), light->Word(17), light->Word(18), 0.0f);
+            const LightRecord *const light = Light(item, kSpot, i);
+            PutDirection(a, light);
+            PutPosition(pos, light);
             const LightParams p = Params(light, item);
             Put(c, p.q);
             *s4++ = Cvt<T>(p.q[4]);
@@ -610,10 +482,10 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
         T *d = dst;
         for (int run = kDirectional; run <= kSpot; ++run) {
             for (uint32_t i = 0, n = RunLength(runs, run); i < n && left > 0; ++i) {
-                const LightHolder *const light = Light(item, run, i);
+                const LightRecord *const light = Light(item, run, i);
                 if (direction ? run == kPoint : run == kDirectional) Put(d, 0.0f, 0.0f, 0.0f, 0.0f);
-                else if (direction) Put(d, light->Word(9), light->Word(12), light->Word(15), 0.0f);
-                else Put(d, light->Word(16), light->Word(17), light->Word(18), 0.0f);
+                else if (direction) PutDirection(d, light);
+                else PutPosition(d, light);
                 d += 4;
                 --left;
             }
@@ -750,16 +622,16 @@ template <class T> void Fill(T *dst, const Binding *b, const SourceContext *ctx,
 
 } // namespace
 
-void __cdecl FillFloatConstants(float *dst, const Binding *binding, const cShaderApplyContext *ctx,
-                                const cShaderApplyItem *item)
+void __cdecl FillFloatConstants(float *dst, const Binding *binding, const cGeometryRenderContext *ctx,
+                                const ShaderFrame *item)
 {
-    Fill(dst, binding, reinterpret_cast<const SourceContext *>(ctx), reinterpret_cast<const SourceItem *>(item));
+    Fill(dst, binding, ctx, item);
 }
 
-void __cdecl FillIntConstants(int32_t *dst, const Binding *binding, const cShaderApplyContext *ctx,
-                              const cShaderApplyItem *item)
+void __cdecl FillIntConstants(int32_t *dst, const Binding *binding, const cGeometryRenderContext *ctx,
+                              const ShaderFrame *item)
 {
-    Fill(dst, binding, reinterpret_cast<const SourceContext *>(ctx), reinterpret_cast<const SourceItem *>(item));
+    Fill(dst, binding, ctx, item);
 }
 
 } // namespace nGZSceneGraph

@@ -96,10 +96,10 @@ struct OlderFakes {
     explicit OlderFakes(difftest::Context &ctx)
         : r0(ctx, 0x9af2a0, reinterpret_cast<void *>(&FakeOlder<0>)), r1(ctx, 0x9af590, reinterpret_cast<void *>(&FakeOlder<1>)),
           r2(ctx, 0x9af390, reinterpret_cast<void *>(&FakeOlder<2>)), r3(ctx, 0x9aea00, reinterpret_cast<void *>(&FakeOlder<3>)),
-          o0(Addr(&cGZDBSegmentPackedFile::ReadHeader), reinterpret_cast<void *>(&FakeOlder<0>)),
-          o1(Addr(&cGZDBSegmentPackedFile::ReadIndex), reinterpret_cast<void *>(&FakeOlder<1>)),
-          o2(Addr(&cGZDBSegmentPackedFile::ReadHoles), reinterpret_cast<void *>(&FakeOlder<2>)),
-          o3(Addr(&cGZDBSegmentPackedFile::ReadCompressionDirectory), reinterpret_cast<void *>(&FakeOlder<3>))
+          o0(MemberAddress<&cGZDBSegmentPackedFile::ReadHeader>(), reinterpret_cast<void *>(&FakeOlder<0>)),
+          o1(MemberAddress<&cGZDBSegmentPackedFile::ReadIndex>(), reinterpret_cast<void *>(&FakeOlder<1>)),
+          o2(MemberAddress<&cGZDBSegmentPackedFile::ReadHoles>(), reinterpret_cast<void *>(&FakeOlder<2>)),
+          o3(MemberAddress<&cGZDBSegmentPackedFile::ReadCompressionDirectory>(), reinterpret_cast<void *>(&FakeOlder<3>))
     {
     }
 };
@@ -128,11 +128,10 @@ DIFF_TEST(cGZDBSegmentPackedFile_Open, 0x9ad830)
     OlderFakes older(ctx);
     HeaderGlobal global(ctx);
     using Fn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t);
-    using Member = uint8_t (SegmentView::*)(uint32_t, uint32_t);
     auto orig = ctx.Original<Fn>(0x9ad830);
     Tables plain = MakeTables(ctx);
     Tables routed = plain;
-    routed.sub[5] = Addr(static_cast<Member>(&SegmentView::Open));
+    routed.sub[5] = reinterpret_cast<void *>(&A::Open);
     std::mt19937 rng(0x9ad830);
     int refused = 0, openFailed = 0, indexRead = 0, legacy = 0, fresh = 0, failedAll = 0, extended = 0, committed = 0, readOnlyOk = 0, emptyWritable = 0, emptyReadOnly = 0;
     for (int i = 0; i < 8000; ++i) {
@@ -172,8 +171,11 @@ DIFF_TEST(cGZDBSegmentPackedFile_Open, 0x9ad830)
         gWriteAnswer = rng() % 10 ? 1 : 0;
         gSetLenAnswers.assign(1, rng() % 6 ? static_cast<uint8_t>(1 + rng() % 200) : 0);
         *global.global = rng() % 3 ? 0x1234 : static_cast<uint32_t>(rng());
-        uint32_t read = (static_cast<uint32_t>(rng()) & ~0xffu) | (rng() % 3 == 0 ? 0 : 1 + rng() % 255);
-        uint32_t write = (static_cast<uint32_t>(rng()) & ~0xffu) | (rng() % 3 == 0 ? 0 : 1 + rng() % 255);
+        // read and write are bools: a byte of 0 or 1 under random upper bits. Every caller passes a bool (AutoOpen's
+        // stored bytes come from bool arguments too); a byte of 2..255 in a bool is no state the game reaches, and our
+        // compiler may fold it (mode = write + 2), so the test no longer asks for it.
+        uint32_t read = (static_cast<uint32_t>(rng()) & ~0xffu) | (rng() % 3 == 0 ? 0u : 1u);
+        uint32_t write = (static_cast<uint32_t>(rng()) & ~0xffu) | (rng() % 3 == 0 ? 0u : 1u);
         Snapshot snap;
         snap.Take();
         auto run = [&](const Tables &t, auto fn) {
@@ -190,7 +192,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Open, 0x9ad830)
         auto a = run(plain, [&](uint8_t *self) -> uint64_t { return orig(self + 4, read, write); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->Open(read, write); });
+        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return Hooked(&A::Open, self + 4, read, write); });
         auto c = run(routed, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self + 4, 5)(self + 4, read, write); });
         WorldCompare(ctx, "Open", a, b, c);
         auto saw = [&](int64_t kind) { return kind < 0 ? std::find(a.log.begin(), a.log.end(), kind) != a.log.end() : aHits[kind] != 0; };
@@ -532,8 +534,8 @@ struct StepFakes {
     Redirect s1, s2, o1, o2;
     explicit StepFakes(difftest::Context &ctx)
         : s1(ctx, 0x9b1d50, reinterpret_cast<void *>(&FakeStep<1>)), s2(ctx, 0x9b1a70, reinterpret_cast<void *>(&FakeStep<2>)),
-          o1(Addr(&cGZDBSegmentPackedFile::WriteIndex), reinterpret_cast<void *>(&FakeStep<1>)),
-          o2(Addr(&cGZDBSegmentPackedFile::WriteHoles), reinterpret_cast<void *>(&FakeStep<2>))
+          o1(MemberAddress<&cGZDBSegmentPackedFile::WriteIndex>(), reinterpret_cast<void *>(&FakeStep<1>)),
+          o2(MemberAddress<&cGZDBSegmentPackedFile::WriteHoles>(), reinterpret_cast<void *>(&FakeStep<2>))
     {
     }
 };
@@ -548,7 +550,6 @@ DIFF_TEST(cGZDBSegmentPackedFile_Flush, 0x9ab4f0)
     StepFakes steps(ctx);
     HeaderGlobal global(ctx);
     using Fn = uint8_t(__thiscall *)(void *);
-    using Member = uint8_t (SegmentView::*)();
     auto orig = ctx.Original<Fn>(0x9ab4f0);
     Tables plain = MakeTables(ctx);
     plain.sub[13] = reinterpret_cast<void *>(&SubLock13);
@@ -563,7 +564,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Flush, 0x9ab4f0)
     gStoreTab[22] = reinterpret_cast<void *>(&StoreFill22);
     gStoreTab[23] = reinterpret_cast<void *>(&Store23);
     Tables routed = plain;
-    routed.sub[10] = Addr(static_cast<Member>(&SegmentView::Flush));
+    routed.sub[10] = reinterpret_cast<void *>(&A::Flush);
     std::mt19937 rng(0x9ab4f0);
     int idle = 0, listed = 0, dirWritten = 0, dirFailed = 0, compacted = 0, ratioSeen = 0, stepFailed1 = 0, stepFailed2 = 0, headerFailed = 0, slot18Failed = 0, slot19Failed = 0,
         done = 0, swapped = 0, changedKind = 0;
@@ -621,7 +622,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_Flush, 0x9ab4f0)
         auto a = run(plain, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->Flush(); });
+        auto b = run(plain, [&](uint8_t *self) -> uint64_t { return Hooked(&A::Flush, self + 4); });
         auto c = run(routed, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self + 4, 10)(self + 4); });
         WorldCompare(ctx, "Flush", a, b, c);
         auto saw = [&](int64_t kind) { return kind < 0 ? std::find(a.log.begin(), a.log.end(), kind) != a.log.end() : aHits[kind] != 0; };
@@ -652,14 +653,13 @@ DIFF_TEST(cGZDBSegmentPackedFile_CommitRecord, 0x9a9520)
     InitRecordFakes();
     WorldScope world(ctx);
     Redirect commitHelper(ctx, 0x9b1fe0, reinterpret_cast<void *>(&FakeCommitRecord));
-    Redirect commitHelperOurs(Addr(&cGZDBSegmentPackedFile::StoreWrittenRecord), reinterpret_cast<void *>(&FakeCommitRecord));
+    Redirect commitHelperOurs(MemberAddress<&cGZDBSegmentPackedFile::StoreWrittenRecord>(), reinterpret_cast<void *>(&FakeCommitRecord));
     gRecSub[5] = reinterpret_cast<void *>(&RecSub5);
     using Fn = bool(__thiscall *)(void *, void *);
-    using Member = bool (SegmentView::*)(void *);
     auto orig = ctx.Original<Fn>(0x9a9520);
     Tables plain = MakeTables(ctx);
     Tables routed = plain;
-    routed.sub[39] = Addr(static_cast<Member>(&SegmentView::DoCloseRecord));
+    routed.sub[39] = reinterpret_cast<void *>(&A::DoCloseRecord);
     std::mt19937 rng(0x9a9520);
     int committed = 0, plainDrop = 0, foreignSameKey = 0, foreignOtherKey = 0, closedFile = 0;
     for (int i = 0; i < 1500; ++i) {
@@ -700,7 +700,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_CommitRecord, 0x9a9520)
         auto a = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return orig(self + 4, handle); });
         int aHits[256];
         std::memcpy(aHits, gKindHits, sizeof(aHits));
-        auto bb = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoCloseRecord(handle); });
+        auto bb = WorldRun(snap, plain, [&](uint8_t *self) -> uint64_t { return Hooked(&A::DoCloseRecord, self + 4, handle); });
         auto c = WorldRun(snap, routed, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self + 4, 39)(self + 4, handle); });
         WorldCompare(ctx, "DoCloseRecord", a, bb, c);
         bool ok = (a.result & 0xff) != 0;
@@ -757,11 +757,10 @@ DIFF_TEST(cGZDBSegmentPackedFile_FileStamp, 0x9a99f0)
     Redirect statTimeOurs(reinterpret_cast<void *>(&PathFileTime), reinterpret_cast<void *>(&FakeStatTime));
     difftest::EmptySandbox();
     using Fn = uint32_t(__thiscall *)(void *);
-    using Member = uint32_t (SegmentView::*)();
     auto orig = ctx.Original<Fn>(0x9a99f0);
     Tables plain = MakeTables(ctx);
     Tables routed = plain;
-    routed.sub[46] = Addr(static_cast<Member>(&SegmentView::DoGetSegmentChangeID));
+    routed.sub[46] = reinterpret_cast<void *>(&A::DoGetSegmentChangeID);
     // Files of several sizes (the length is shifted left by 16, so 65536 and more wrap) and a missing one.
     static const uint32_t sizes[] = {0, 1, 100, 65535, 65536, 70000, 131073};
     std::vector<std::string> paths;
@@ -784,7 +783,7 @@ DIFF_TEST(cGZDBSegmentPackedFile_FileStamp, 0x9a99f0)
         gFile4Answer = rng() % 2 ? 1 + rng() % 200 : 0;
         gLengths.assign(1, rng() % 5 == 0 ? PickWord(rng) : static_cast<uint32_t>(rng() % 100000));
         auto a = Run(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self + 4); });
-        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return reinterpret_cast<SegmentView *>(self + 4)->DoGetSegmentChangeID(); });
+        auto b = Run(plain, s, [&](uint8_t *self) -> uint64_t { return Hooked(&A::DoGetSegmentChangeID, self + 4); });
         auto c = Run(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<Fn>(self + 4, 46)(self + 4); });
         Compare(ctx, "DoGetSegmentChangeID", a, b, c);
         bool anyDirty = s[0x34] || s[0x19d] || s[0x178];

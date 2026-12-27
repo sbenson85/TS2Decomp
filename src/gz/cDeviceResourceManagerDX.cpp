@@ -25,11 +25,7 @@ constexpr uint32_t kLineEvictInRefresh = 0x27c;
 constexpr uint32_t kPoolManaged = 1;           // D3DPOOL_MANAGED: the pool ManageTextureMemory handles
 constexpr float kPercent = 100.0f;             // 0xd9fac4
 
-uint32_t SourceFile()
-{
-    return static_cast<uint32_t>(
-        reinterpret_cast<uintptr_t>(ts2_rva_d9fa60));
-}
+const char *SourceFile() { return ts2_rva_d9fa60; }
 
 uint32_t Magnitude(int32_t value) { return value < 0 ? 0u - static_cast<uint32_t>(value) : static_cast<uint32_t>(value); }
 
@@ -223,7 +219,7 @@ void cDeviceResourceManagerDX::RefreshAvailableMemory()
     }
     mDevice->WaitForGpu();
     const HRESULT hr = mDevice->GetD3DDevice()->EvictManagedResources();
-    if (hr < 0) LogD3DError(static_cast<uint32_t>(hr), SourceFile(), kLineEvictInRefresh);
+    if (hr < 0) LogD3DError(hr, SourceFile(), kLineEvictInRefresh);
     mAvailable = mDevice->GetD3DDevice()->GetAvailableTextureMem();
 }
 
@@ -260,7 +256,7 @@ void cDeviceResourceManagerDX::ManageTextureMemory()
     if (mAvailable == 0) {
         mDevice->WaitForGpu();
         const HRESULT hr = d3d->EvictManagedResources();
-        if (hr < 0) LogD3DError(static_cast<uint32_t>(hr), SourceFile(), kLineEvictInManage);
+        if (hr < 0) LogD3DError(hr, SourceFile(), kLineEvictInManage);
         mAvailable = d3d->GetAvailableTextureMem();
     }
     const float scaled = static_cast<float>(static_cast<double>(static_cast<uint32_t>(mAvailable - mReserved))) *

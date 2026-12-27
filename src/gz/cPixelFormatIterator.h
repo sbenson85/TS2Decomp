@@ -22,6 +22,11 @@
 
 #include "gz/cDeviceEnum.h"
 #include "gz/cIGZUnknown.h"
+#include "game/owned.h"
+#include "rz/RZFastFixedAllocators.h"
+
+// The iterator's fixed-size pool (operator new / delete).
+TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x14>, fec088);
 
 namespace nGZGraphic4 {
 
@@ -69,7 +74,6 @@ static_assert(sizeof(cCountedPixelFormatSet) == 0x10, "cRZRefCountedT<set<const 
 class cPixelFormatIterator : public cIPixelFormatIterator {
 public:
     static constexpr uint32_t kSize = 0x14;
-    static constexpr uint32_t kPool = 0xfec088;     // cRZFastFixedAllocator2<0x14> instance the original uses
     static constexpr uint32_t kClassId = 0xbb782354; // the COM class (COMDirectorData)
     static constexpr uint32_t kIid = 0x3b6739f5;     // cIPixelFormatIterator
 

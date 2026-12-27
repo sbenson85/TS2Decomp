@@ -1,8 +1,7 @@
-// cTSFamily members that go through the game's services: the singleton cached at 0x10cc288 (GetCachedSingleton), the persist
+// cTSFamily members that go through the game's services: the singleton cached at 0x10cc288 (TSGlobals), the persist
 // system (0xb390c0) and the framework (0x1ae18d). The class layout is in cTSFamily.h.
 #include "ts/cTSFamily.h"
 #include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
@@ -38,8 +37,12 @@
 #include "rz/StaticGetters2.h"
 #include "misc/HexParse.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/NeighborQueries.h"
 
 #include <cstring>
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
 
 namespace {
 constexpr uint32_t kCurrentLotClassId = 0x0bea28c2; // the current-lot object the funds follow (its GZCLSID)
@@ -71,28 +74,15 @@ struct Held {
     }
 };
 
-// A member object's 16-byte resource key (its slot 21).
-const FamilyKey *KeyOf(void *object) { return VirtualCall<const FamilyKey *(__thiscall *)(void *), 0x54 / 4>(object); }
-
-ifaces::FamilyAppSingleton *App() { return As<ifaces::FamilyAppSingleton>(GetCachedSingleton()); }
+ifaces::FamilyAppSingleton *App() { return As<ifaces::FamilyAppSingleton>(TSGlobals()); }
 ifaces::NeighborPersistSystem *PersistSystem()
 {
-    return As<ifaces::NeighborPersistSystem>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>());
+    return As<ifaces::NeighborPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
 }
-// 0x20df9a (not replaced yet): slot 3 of the singleton, cached at 0x10cc2ac.
+// 0x20df9a (GetCachedSimulator): slot 3 of the singleton, cached at 0x10cc2ac.
 ifaces::FamilyLiveHousehold *CachedLiveHousehold()
 {
-    return As<ifaces::FamilyLiveHousehold>(OriginalFunction<void *(__cdecl *)(), 0x20df9a>()());
-}
-
-// Whether `self` is the active family of the current lot object (null allowed).
-bool IsActiveFamily(cITSFamily *self, ifaces::FamilyCurrentLot *lot, bool checkClass)
-{
-    ifaces::cITSFamily *active = lot->GetActiveFamily();
-    if (!active) return false;
-    if (checkClass && lot->GetGZCLSID() != kCurrentLotClassId) return false;
-    const uint32_t activeId = active->GetFamilyId(); // asked before this family (operand order is unspecified)
-    return activeId == self->GetFamilyId();
+    return As<ifaces::FamilyLiveHousehold>(GetCachedSimulator());
 }
 
 void ReleaseInto(void *&slot)
@@ -104,20 +94,27 @@ void ReleaseInto(void *&slot)
 }
 } // namespace
 
+bool cTSFamily::IsActiveOnLot(ifaces::FamilyCurrentLot *lot, bool checkClass)
+{
+    ifaces::cITSFamily *active = lot->GetActiveFamily();
+    if (!active) return false;
+    if (checkClass && lot->GetGZCLSID() != kCurrentLotClassId) return false;
+    const uint32_t activeId = active->GetFamilyId(); // asked before this family (operand order is unspecified)
+    return activeId == GetFamilyId();
+}
+
 int32_t cTSFamily::GetFunds()
 {
-    cITSFamily *self = this;
     ifaces::FamilyAppSingleton *app = App();
-    if (ifaces::FamilyCurrentLot *lot = app->GetCurrentLot(); lot && IsActiveFamily(self, lot, true))
+    if (ifaces::FamilyCurrentLot *lot = app->GetCurrentLot(); lot && IsActiveOnLot(lot, true))
         return app->GetLiveHousehold()->GetFunds();
     return mFunds;
 }
 
 void cTSFamily::SetFunds(int32_t funds)
 {
-    cITSFamily *self = this;
     ifaces::FamilyAppSingleton *app = App();
-    if (ifaces::FamilyCurrentLot *lot = app->GetCurrentLot(); lot && IsActiveFamily(self, lot, true)) {
+    if (ifaces::FamilyCurrentLot *lot = app->GetCurrentLot(); lot && IsActiveOnLot(lot, true)) {
         if (ifaces::FamilyLiveHousehold *household = app->GetLiveHousehold()) household->SetFunds(funds);
     }
     mFunds = funds;
@@ -125,10 +122,9 @@ void cTSFamily::SetFunds(int32_t funds)
 
 uint32_t cTSFamily::GetHomeLotWorth()
 {
-    cITSFamily *self = this;
-    const uint32_t lot = self->GetHomeLot();
+    const uint32_t lot = GetHomeLot();
     if (!lot) return 0;
-    if (IsActiveFamily(self, As<ifaces::FamilyCurrentLot>(GetCachedSlot23()), false))
+    if (IsActiveOnLot(As<ifaces::FamilyCurrentLot>(GetGameStateController()), false))
         return CachedLiveHousehold()->GetLotWorth(1);
     ifaces::FamilyLotManager *manager = App()->GetLotManager();
     // The original's out-buffers: two bytes at +2 and +3 and the worth at +4 of an 8-byte local.
@@ -153,7 +149,7 @@ uint32_t cTSFamily::GetRegistryEntry()
     return registry->GetFamilyEntry(this);
 }
 
-void cTSFamily::FlushChanges()
+uint32_t cTSFamily::FlushChanges()
 {
     cITSFamily *self = this;
     if (self->GetFlag79()) {
@@ -163,6 +159,7 @@ void cTSFamily::FlushChanges()
         self->SetFlag79(0);
     }
     mIdCount = uint32_t(mIdSet.size());
+    return mIdCount;
 }
 
 void cTSFamily::FindMemberLot(uint32_t shortId, uint32_t *out)
@@ -182,9 +179,9 @@ void cTSFamily::FindMemberLot(uint32_t shortId, uint32_t *out)
 uint8_t cTSFamily::HasMemberObject(void *object)
 {
     // Three slots nobody has named yet lead from the object to an id.
-    void *a = VirtualCall<void *(__thiscall *)(void *), 8>(object);
-    void *b = VirtualCall<void *(__thiscall *)(void *), 61>(a);
-    const uint32_t id = VirtualCall<uint32_t(__thiscall *)(void *), 28>(b);
+    void *a = reinterpret_cast<void *>(As<ifaces::cITSPerson>(object)->GetSimObject());
+    void *b = reinterpret_cast<void *>(As<ifaces::cTSObject>(a)->GetObjectInfo());
+    const uint32_t id = As<ifaces::cITSObjectSelector>(b)->GetGUID();
     return HasMemberId(id);
 }
 
@@ -210,7 +207,7 @@ void *cTSFamily::GetRecord()
     ifaces::NeighborPersistSystem *persist = PersistSystem();
     ReleaseInto(mRecord);
     if (!persist->GetResource(const_cast<uint32_t *>(key), kRecordInterface, &mRecord, 0, 0)) {
-        auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+        cIGZCOM *framework = GZCOM();
         ReleaseInto(mRecord);
         framework->GetClassObject(kRecordType, kRecordInterface, &mRecord);
     }
@@ -218,14 +215,13 @@ void *cTSFamily::GetRecord()
 }
 
 namespace {
-// Assigns string table entries 1 and 2 (any language) to the name and description through their own slot 16 (Assign).
+// Assigns string table entries 1 and 2 (any language) to the name and description through their own slot 16 (operator=).
 void AssignTexts(cTSFamily &family, void *table)
 {
-    using AssignFn = void *(__thiscall *)(void *, void *);
     void *name = As<ifaces::FamilyStringTable>(table)->GetString(1, -1);
-    VirtualCall<AssignFn, 16>(&family.mName, name);
+    *family.mName.AsInterface() = *static_cast<const cIGZString *>(name);
     void *description = As<ifaces::FamilyStringTable>(table)->GetString(2, -1);
-    VirtualCall<AssignFn, 16>(&family.mDescription, description);
+    *family.mDescription.AsInterface() = *static_cast<const cIGZString *>(description);
     family.mModified = 0;
 }
 } // namespace
@@ -281,7 +277,7 @@ uint8_t LoadGroup(cTSFamily &family, uint8_t &loaded, FamilyObjectMap &first, Fa
 {
     if (loaded || family.mFamilyId - 1 > cTSFamily::kMaxFamilyId - 2) return 1;
     loaded = 1;
-    auto *store = As<ifaces::FamilyObjectStore>(CachedServiceGetter<0x10faf78, 0x0c4f252f, 0x2c4f2954>());
+    auto *store = As<ifaces::FamilyObjectStore>(CachedServiceGetter<ts2_rva_10faf78, 0x0c4f252f, 0x2c4f2954>());
     Held container;
     if (family.QueryMemberContainer(kMemberContainerInterface, &container.object, kMemberContainerVersion)) {
         first.clear();
@@ -291,7 +287,8 @@ uint8_t LoadGroup(cTSFamily &family, uint8_t &loaded, FamilyObjectMap &first, Fa
         store->CollectObjects(&objects, container.object, 0, 0);
         for (void **it = objects.mFirst, **end = objects.mLast; it != end; ++it) {
             void *object = *it;
-            first[*KeyOf(object)].Assign(object);
+            const auto *key = static_cast<const FamilyKey *>(As<ifaces::FamilyMemberObject>(object)->GetKey());
+            first[*key].Assign(object);
         }
         objects.ReleaseAndFree();
     }
@@ -316,7 +313,7 @@ bool ValidId(const cTSFamily &family) { return family.mFamilyId - 1 <= cTSFamily
 // Makes a member object through the framework into `created` (released first); the framework's answer.
 bool CreateMember(Held &created)
 {
-    auto *framework = As<ifaces::ComFramework>(GetDirectorFrameworkObject());
+    cIGZCOM *framework = GZCOM();
     created.Drop();
     return framework->GetClassObject(kMemberObjectClass, kMemberObjectInterface, &created.object) != 0;
 }
@@ -352,7 +349,7 @@ constexpr uint32_t kSearchAny = 0xff;
 
 ifaces::FamilyResourceService *ResourceService()
 {
-    return As<ifaces::FamilyResourceService>(CachedServiceGetter<0x10faf74, 0x4bcf1bb0, 0x0bcf1b58>());
+    return As<ifaces::FamilyResourceService>(CachedServiceGetter<ts2_rva_10faf74, 0x4bcf1bb0, 0x0bcf1b58>());
 }
 
 // A plain vector of found objects (allocator service), freed when it goes (0x195720).
@@ -408,15 +405,17 @@ void InsertObject(cTSFamily &family, uint8_t loaded, bool firstGroup, FamilyObje
     }
     Held member, lotObjects;
     if (As<cIGZUnknown>(object)->QueryInterface(kMemberObjectInterface, &member.object)) {
-        if (auto found = second.find(*KeyOf(member.object)); found != second.end()) {
+        auto *const memberObj = As<ifaces::FamilyMemberObject>(member.object);
+        if (auto found = second.find(*static_cast<const FamilyKey *>(memberObj->GetKey())); found != second.end()) {
             second.erase(found);
             dirty = 1;
         }
-        if (first.find(*KeyOf(member.object)) == first.end()) {
+        if (first.find(*static_cast<const FamilyKey *>(memberObj->GetKey())) == first.end()) {
             Held created;
             if (CreateMember(created)) {
-                As<ifaces::FamilyMemberObject>(created.object)->SetKey(const_cast<FamilyKey *>(KeyOf(member.object)));
-                first[*KeyOf(created.object)].Assign(created.object);
+                auto *const createdObj = As<ifaces::FamilyMemberObject>(created.object);
+                createdObj->SetKey(const_cast<FamilyKey *>(static_cast<const FamilyKey *>(memberObj->GetKey())));
+                first[*static_cast<const FamilyKey *>(createdObj->GetKey())].Assign(created.object);
                 dirty = 1;
             }
         }
@@ -588,21 +587,17 @@ void cTSFamily::ImportLotObjects(uint32_t lot)
 }
 
 namespace {
-constexpr uint32_t kMemberQueryKind = 0xba; // what CountMembers asks 0x54ab60 about each member
+constexpr uint32_t kMemberQueryKind = 0xba; // the person-data field CountMembers reads for each member
 constexpr uint32_t kFilterInterface = 0x0c1fe23e; // CollectFilteredObjectsOfGroup1 keeps the objects answering it
-
-// 0x54ab60 / 0x54aa00 (__cdecl, not replaced): per-member queries through the singleton.
-uint32_t MemberHas(uint32_t id, uint32_t kind) { return OriginalFunction<uint32_t(__cdecl *)(uint32_t, uint32_t), 0x54ab60>()(id, kind); }
-uint32_t MemberExtra(uint32_t id) { return OriginalFunction<uint32_t(__cdecl *)(uint32_t), 0x54aa00>()(id); }
 } // namespace
 
 uint32_t cTSFamily::CountMembers(uint32_t flags)
 {
     uint32_t count = 0;
     for (uint32_t *id = mMemberIds.data(), *end = id + mMemberIds.size(); id != end; ++id) {
-        const bool has = MemberHas(*id, kMemberQueryKind) != 0;
+        const bool has = PersonAttribute(*id, kMemberQueryKind) != 0;
         const uint32_t counted = (flags & (has ? 2u : 1u)) ? count + 1 : count;
-        count = (flags & (has ? 8u : 4u)) ? counted + MemberExtra(*id) : counted;
+        count = (flags & (has ? 8u : 4u)) ? counted + NeighborExtraMembers(*id) : counted;
         end = mMemberIds.data() + mMemberIds.size(); // the original rereads the end
     }
     return count;
@@ -656,7 +651,7 @@ uint32_t __fastcall Adapters::GetRegistryEntry(Self *self, void *)
     [[msvc::forceinline_calls]] return self->Self::GetRegistryEntry();
 }
 
-void __fastcall Adapters::FlushChanges(Self *self, void *)
+uint32_t __fastcall Adapters::FlushChanges(Self *self, void *)
 {
     [[msvc::forceinline_calls]] return self->Self::FlushChanges();
 }

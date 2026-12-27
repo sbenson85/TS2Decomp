@@ -2,6 +2,7 @@
 #include "gz/cGZApp.h"
 
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <new>
 
@@ -55,7 +56,7 @@ bool cGZApp::PostFrameworkInit() { return true; }
 bool cGZApp::GZRun() { return false; }
 bool cGZApp::PreFrameworkShutdown() { return true; }
 
-cIGZFrameWork *cGZApp::Framework() { return reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378())); }
+cIGZFrameWork *cGZApp::Framework() { return RZFramework(); }
 
 bool cGZApp::AddDynamicLibrariesHere() { return false; }
 bool cGZApp::AddCOMDirectorsHere() { return false; }

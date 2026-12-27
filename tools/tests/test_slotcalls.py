@@ -123,6 +123,26 @@ def check_helpers(tmp, facts):
     check(("V", 3) in byform and byform[("V", 3)]["nargs"] == 1, "the nested V<3, void *>(thing, 0u) is a call of its own")
 
 
+def check_call_methods():
+    """Methods named Call / PCall (cIGZLua5Thread's) are named calls; the free helpers of those names are slot calls."""
+    def slots(text):
+        return [(c["form"], c["slot"], c["obj"], c["nargs"]) for c in slotcalls.find_calls(text, {"kSizeSlot": 5})]
+
+    for text in ("thread->PCall(kNoArguments, kNoResults, kNoErrorFunction, true);", "thread->Call(1, 1);",
+                 "state.Call(1, 1);", "mThread\n    ->PCall(count, 1, 0, true);", "if (PCall(1, 1, 0, true) != LUA_OK) return;",
+                 "PCall(0x1u, 1, 0, true);", "PCall(lua::kNoArguments, 1);",
+                 "thread /* c */ -> /* c */ PCall(count, 1, 0, true);"):
+        check(slots(text) == [], f"a method named Call / PCall is no slot call: {text!r}")
+    check(slots("PCall<uint32_t>(person, 12, a);") == [("Call", 12, "person", 1)], "the free PCall<R>(object, slot, a) is one")
+    check(slots("// The caller drops the result.\nCall<void>(object, 12, 1);") == [("Call", 12, "object", 1)],
+          "a line comment ending in '.' does not mask a free Call<...>(...) on the next line")
+    check(slots("/* ends with -> */ Call<void>(object, 12, 1);") == [("Call", 12, "object", 1)],
+          "a block comment ending in '->' does not mask a free Call<...>(...)")
+    check(slots("Call(thing, 77);") == [("Call", 77, "thing", 0)], "the free Call(object, slot) is one")
+    check(slots("Call<kSizeSlot, void>(object);") == [("Call", 5, "object", 0)], "the slot as a template argument is one")
+    check(slots("return key + Call(thing, 77);") == [("Call", 77, "thing", 0)], "an object that isn't a constant stays one")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="cm-slotcalls-"))
     try:
@@ -164,6 +184,7 @@ def main():
               f"--summary counts: typed / this receivers with one method are nameable, the rest several or unnamed ({n})")
         check([p.name for p in slotcalls.expand([str(tmp)])] == ["cTSWidget.cpp", "cTSWidget.h"],
               "a directory expands to its .cpp / .h files")
+        check_call_methods()
         check_helpers(tmp, (by_slot, by_iface, classes))
         check(slotcalls.slot_value("1u", {}) == 1 and slotcalls.slot_value("0x10UL", {}) == 16
               and slotcalls.slot_value("static_cast<int>(3u)", {}) == 3 and slotcalls.slot_value("kSlot", {"kSlot": 7}) == 7,

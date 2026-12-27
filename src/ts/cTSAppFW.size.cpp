@@ -1,5 +1,7 @@
 // ts::cTSAppFW in the standalone shape (lane FG). Built for size, as the game's (0xc26147..0xc2a7de are packed).
+#include "rz/cRZProcessMemoryInfo.h"
 #include "rz/RZMessageServer.h"
+#include "ts/TSNeighborhoodPaths.h"
 #include "ts/cTSAppFW.h"
 
 #include "app/AppBase.h"
@@ -9,10 +11,13 @@
 #include "world/cWorldDB.h"
 #include "app/AppServices.h"
 #include "app/AppServices3.h"
+#include "app/ReportFinish.h"
 #include "game/game.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
+#include "gz/cCanvasW32.h"
 #include "gz/cGZClipboardManager.h"
+#include "gz/cGZMessageServer2.h"
 #include "gz/cGZPropertyManager.h"
 #include "ifaces/cITSFamily.h"
 #include "ifaces/cITSGameStateController.h"
@@ -23,6 +28,8 @@
 #include "rz/COMDirectors.h"
 #include "rz/DirectoryScan.h"
 #include "rz/RZFrameworkHelpers.h"
+#include "rz/RZWildcard.h"
+#include "rz/cRZLanguageManager.h"
 #include "app/AppServices2.h"
 #include "app/IniFile.h"
 #include "app/ProductInfo.h"
@@ -30,7 +37,7 @@
 #include "app/SpecialFolders.h"
 #include "app/WinMain.h"
 #include "gz/GZCOM.h"
-#include "gz/cGZPropertySet.h"
+#include "gz/cGZAny.h"
 #include "rz/RZTextConvert.h"
 #include "gz/cIGZPropertySet.h"
 #include "misc/UtilitiesC.h"
@@ -49,11 +56,21 @@
 #include "rz/cRZNetManager.h"
 #include "rz/cRZNetSSLManager.h"
 #include "rz/nGZLog.h"
+#include "sg/SGLightingReceivers.h"
+#include "sg/SgSystemService.h" // GetCachedStateService
 #include "ts/DynamicLibraryList.h"
+#include "ts/cITSGlobals.h"
 #include "ts/cTSAppFWHelpers.h"
 #include "ts/cTSAppPropertyFiles.h"
+#include "ts/cTSConfigurationManager.h"
+#include "ts/cTSFamily.h"
 #include "ts/cTSGlobals.h"
+#include "ts/cTSLotInfo.h"
+#include "ts/cTSPersistSystem.h"
+#include "ts/cTSSimulator.h"
 #include "ts/cTSString.h"
+#include "ui/cTSMainToolbar.h"
+#include "ui/cTSUserToolHandler.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -62,43 +79,60 @@
 #include <cstring>
 #include <cwchar>
 #include <new>
+#include "ifaces/cIGZFile.h"
+#include "ifaces/cIGZMessage2Standard.h"
+#include "ifaces/cIGZMutex.h"
+#include "ifaces/cITSSGSystem.h"
+#include "ifaces/cRZMessage2Standard.h"
+#include "ifaces/cGZFramework.h"
+#include "ifaces/cIGZMessageServer2.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "rz/RZCOMDllDirectorShape.h"
 
 namespace ts {
 
 namespace {
 
-// Imports, called through the game's import table (the tests point these slots at fakes).
-constexpr uint32_t kIatRegisterWindowMessageA = 0xd9a4e4, kIatCoInitialize = 0xd9a6d4, kIatCoUninitialize = 0xd9a6e8;
-constexpr uint32_t kIatOpenEventA = 0xd9a3e4, kIatSetEvent = 0xd9a10c, kIatCloseHandle = 0xd9a17c;
+// Imports, called through owned IAT slots (tests point these slots at fakes).
+constexpr IatSlot kIatRegisterWindowMessageA = &ts2_rva_d9a4e4;
+constexpr IatSlot kIatCoInitialize = &ts2_rva_d9a6d4;
+constexpr IatSlot kIatCoUninitialize = &ts2_rva_d9a6e8;
+constexpr IatSlot kIatOpenEventA = &ts2_rva_d9a3e4;
+constexpr IatSlot kIatSetEvent = &ts2_rva_d9a10c;
+constexpr IatSlot kIatCloseHandle = &ts2_rva_d9a17c;
 
-template <typename Fn> Fn Import(uint32_t iatRva)
-{
-    return *GameAddress<Fn>(iatRva);
-}
+// Delegate at +0x80 (service 0x9b3798f7 / iid 0xfb3798e8): slot 3 forwards window messages.
+class cITSPreTranslateDelegate : public cIGZUnknown {
+public:
+    virtual bool PreTranslateMessage(void *msg) = 0; // slot 3
+};
 
-using Slot0 = uint32_t(__thiscall *)(void *);
+// Esper service (0x8d127822 / 0xad127830): slot 4 ends an Esper session on shutdown.
+class cITSEsperSession : public cIGZUnknown {
+public:
+    virtual uint32_t UnusedSlot() = 0; // slot 3 (not called here)
+    virtual void EndSession() = 0;     // slot 4
+};
 
-constexpr int kCmdSlotSwitchWithValue = 8, kCmdSlotSwitchPresent = 9; // cIGZCmdLine::IsSwitchPresent(name, value, trim) / (name)
-constexpr int kMutexSlotDelete = 0, kMutexSlotUnlock = 2, kMutexSlotTryLock = 3;
+// cIGZCmdLine::IsSwitchPresent(name, value, trimQuotes) and IsSwitchPresent(name), preserving the raw al byte returned
+// by the command line (PreFrameworkInit forwards it verbatim to LaunchExceptionUploader). Distinct method names keep
+// MSVC from reversing overloaded virtual slots in the vtable.
+class cICmdLineSwitchView : public padslots::PurePadAfter<cIGZUnknown, 5> {
+public:
+    virtual uint8_t IsSwitchPresentWithValue(const cIGZString *name, cIGZString *value, uint32_t trimQuotes) = 0; // slot 8
+    virtual uint8_t IsSwitchPresent(const cIGZString *name) = 0;                                                 // slot 9
+};
 
-// cIGZCmdLine slot 8: IsSwitchPresent(name, value, trimQuotes) and slot 9: IsSwitchPresent(name), through the command
-// line's own vtable. Only al is read.
 uint8_t SwitchWithValue(cIGZCmdLine *commandLine, const char *name, cRZString *value)
 {
-    cRZString key;
-    key.Construct(name);
-    uint8_t found = VirtualCall<uint8_t(__thiscall *)(void *, const void *, void *, uint32_t), kCmdSlotSwitchWithValue>(commandLine, &key, value, 1);
-    key.Destruct();
-    return found;
+    cRZString key(name);
+    return reinterpret_cast<cICmdLineSwitchView *>(commandLine)->IsSwitchPresentWithValue(&key, value, 1);
 }
 
 uint8_t SwitchPresent(cIGZCmdLine *commandLine, const char *name)
 {
-    cRZString key;
-    key.Construct(name);
-    uint8_t found = VirtualCall<uint8_t(__thiscall *)(void *, const void *), kCmdSlotSwitchPresent>(commandLine, &key);
-    key.Destruct();
-    return found;
+    cRZString key(name);
+    return reinterpret_cast<cICmdLineSwitchView *>(commandLine)->IsSwitchPresent(&key);
 }
 
 // A named mutex made the way the constructor makes them (a null from operator new, which the original tests for, is
@@ -107,32 +141,9 @@ cRZMutex *MakeMutex(const char *name)
 {
     auto *mutex = static_cast<cRZMutex *>(::operator new(cRZMutex::kSize));
     if (!mutex) return nullptr;
-    cRZString text;
-    text.Construct(name);
+    cRZString text(name);
     cRZMutex *made = mutex->Construct(*text.AsInterface());
-    text.Destruct();
     return made;
-}
-
-// cIGZUnknown slots on objects of classes still hook-shaped.
-void AddRefObject(void *object) { VirtualCall<Slot0, 1>(object); }
-void ReleaseObject(void *object) { VirtualCall<Slot0, 2>(object); }
-bool QueryObject(void *object, uint32_t riid, void **out)
-{
-    return VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(object, riid, out);
-}
-
-// A face pointer `offset` bytes into an object, null for a null object (the original's neg / sbb / and).
-void *FaceOf(void *object, uint32_t offset)
-{
-    return object ? static_cast<char *>(object) + offset : nullptr;
-}
-
-// operator new, then the hook-shaped class's constructor member when the allocation worked.
-template <typename T> T *NewObject(uint32_t size)
-{
-    auto *memory = static_cast<T *>(::operator new(size));
-    return memory ? memory->Construct() : nullptr;
 }
 
 constexpr uint32_t kIidLogService = 0x287fb697; // the cIGZSystemService face of the log service and the file system
@@ -144,27 +155,26 @@ constexpr uint32_t kMsgFatal = 0xb627ad3, kMsgCrashData = 0xb627ad4, kMsgIgnored
 constexpr uint32_t kMsgStringTables = 0xce1505fd;
 constexpr uint32_t kStateQueryKey = 0x89b7dc8;
 
-constexpr uint32_t kAppNameText = 0xe99000; // InitOptions's text (a game string constant)
+constexpr const char *kAppNameText = "Sims2.ini"; // InitOptions's text (0xe99000)
 
 // ---- OnTick / Shutdown
 
-constexpr uint32_t kIatSleep = 0xd9a144;
+constexpr IatSlot kIatSleep = &ts2_rva_d9a144;
 constexpr uint32_t kSettingsService = 0x0ac1887e, kSettingsIid = 0x4bb0d269; // the property manager (0x1cbaf3)
 constexpr uint32_t kViewService = 0xfb6372ee, kViewIid = 0x5b637209;         // 0x18ae10
 constexpr uint32_t kEsperService = 0x8d127822, kEsperIid = 0xad127830;       // 0xc260e1
-constexpr uint32_t kAnyUint32VTable = 0xd9f534, kAnyVTable = 0xd9c654;
-constexpr uint32_t kOnTickSleepTimeText = 0xe98c4c, kEsperSessionText = 0xe98c1c;
+constexpr const char *kOnTickSleepTimeText = "onTickSleepTime";              // 0xe98c4c
+constexpr const char *kEsperSessionText = "EsperSession";                    // 0xe98c1c
 constexpr uint32_t kTickStateStep = 0xbea28c2;
 constexpr uint32_t kMsgShutdown = 0xb466ab3;
-constexpr uint32_t kMemorySnapshotVTable = 0xda31e0;
 
 // The framework service's slot 5 (GetSystemService(id, iid, out)) into a fresh reference, null when there is no service
 // object: the 37-byte getters 0x1cbaf3, 0x18ae10, 0xc260e1.
 void *QueryFrameworkService(uint32_t id, uint32_t iid)
 {
     void *out = nullptr;
-    if (void *service = GetServiceObject())
-        VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(service, id, iid, &out);
+    if (cIGZFrameWork *service = RZFramework())
+        As<ifaces::cGZFramework>(service)->GetSystemService(id, iid, &out);
     return out;
 }
 
@@ -176,45 +186,21 @@ struct LocalReference {
     LocalReference &operator=(const LocalReference &) = delete;
     ~LocalReference()
     {
-        if (mObject) ReleaseObject(mObject);
+        if (mObject) static_cast<cIGZUnknown *>(mObject)->Release();
     }
     void Release()
     {
         void *object = mObject;
         mObject = nullptr;
-        if (object) ReleaseObject(object);
+        if (object) static_cast<cIGZUnknown *>(object)->Release();
     }
 };
 
-// A uint32 value as the settings service fills it (cGZAny<uint32>, game vtable).
-struct UintValue {
-    const void *mVTable;
-    uint32_t mValue;
-};
-
-// The memory snapshot Shutdown takes (0x18 bytes, game vtable 0xda31e0; 0x1bbf19 fills it from the process memory
-// counters when psapi answers). Nothing reads it.
-struct MemorySnapshot {
-    const void *mVTable;
-    uint32_t mCounters[5];
-};
-
-// A standard message made as 0x1c033d does, from RZMalloc (0x2c bytes); null when the allocation failed.
+// A new standard message (RZMemory); null when the allocation failed.
 cRZMessage2Standard *NewStandardMessage()
 {
-    auto *raw = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    if (raw) {
-        raw->mVTable = &ts2_rva_da4064;
-        raw->mRefCount = 0;
-        raw->mFlags = 0;
-        raw->mId = 0;
-        for (uint32_t &v : raw->mValue) v = 0;
-        raw->mPtr20 = raw->mPtr24 = raw->mPtr28 = nullptr;
-    }
-    return raw;
+    return new cRZMessage2Standard;
 }
-
-uint32_t Word(const void *pointer) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer)); }
 
 // ---- PreFrameworkInit / SetupUserDataDirectories
 
@@ -241,19 +227,34 @@ constexpr uint32_t kOptionConfig = 0xade2e3ba;
 constexpr uint32_t kOptionLogs = 0x4d4896ba;
 constexpr uint32_t kOptionLocale = 0x6cd89f8d;
 constexpr uint32_t kOptionPackageDirectories = 0xcc9f6e91; // the directories holding eCAS.package / uitext.package
+constexpr uint32_t kOptionLibraryConfiguration = 0x6c253729; // the ini file naming the libraries
+constexpr uint32_t kOptionAppDirectory = 0x6bcfce93;         // where the executable and default libraries live
 constexpr int32_t kProductMask = 0x20000;                  // this executable's product (0xb39360)
 
-// Game string constants.
-constexpr uint32_t kProductNameText = 0xe98108, kEAGamesText = 0xe9900c, kUserDataModeText = 0xe99018;
-constexpr uint32_t kInstallText = 0xe99028, kDevelopText = 0xe99030, kUserDataText = 0xe99038;
-constexpr uint32_t kActiveUserDataDirText = 0xe98b80, kTemplateDevText = 0xda6394, kHoodDevText = 0xda63a0;
-constexpr uint32_t kNeighborhoodTemplateText = 0xe990e0, kNeighborhoodsText = 0xe99044, kLotCatalogText = 0xe990bc;
-constexpr uint32_t kActiveAllUsersDataDirText = 0xe990f8, kAllUsersDataText = 0xe99110, kEmptyText = 0xd9b9d0;
-constexpr uint32_t kCasPackageName = 0xe98f90, kUiTextPackageName = 0xda62f4, kPackageExtension = 0xda62b0;
-constexpr uint32_t kNoExceptionUploadText = 0xe98b44, kLocaleText = 0xe98f98, kImeText = 0xe98fa0;
+// Engine/path/command-line string constants (verified against 1.18.0.187 image).
+constexpr const char *kProductNameText = "The Sims 2";                     // 0xe98108
+constexpr const char *kEAGamesText = "EA Games";                           // 0xe9900c
+constexpr const char *kUserDataModeText = "userDataMode";                  // 0xe99018
+constexpr const char *kInstallText = "install";                            // 0xe99028
+constexpr const char *kDevelopText = "develop";                            // 0xe99030
+constexpr const char *kUserDataText = "UserData/";                         // 0xe99038
+constexpr const char *kActiveUserDataDirText = "activeUserDataDir";        // 0xe98b80
+constexpr const char *kTemplateDevText = "templatedev";                    // 0xda6394
+constexpr const char *kHoodDevText = "nhdev";                              // 0xda63a0
+constexpr const char *kNeighborhoodTemplateText = "NeighborhoodTemplate/"; // 0xe990e0
+constexpr const char *kNeighborhoodsText = "Neighborhoods/";               // 0xe99044
+constexpr const char *kLotCatalogText = "LotCatalog/";                     // 0xe990bc
+constexpr const char *kActiveAllUsersDataDirText = "activeAllUsersDataDir"; // 0xe990f8
+constexpr const char *kAllUsersDataText = "AllUsersData/";                 // 0xe99110
+constexpr const char *kEmptyText = "";                                     // 0xd9b9d0
+constexpr const char *kCasPackageName = "eCAS";                            // 0xe98f90
+constexpr const char *kUiTextPackageName = "uitext";                       // 0xda62f4
+constexpr const char *kPackageExtension = ".package";                      // 0xda62b0
+constexpr const char *kNoExceptionUploadText = "noExceptionUpload";        // 0xe98b44
+constexpr const char *kLocaleText = "Locale";                              // 0xe98f98
+constexpr const char *kImeText = "IME";                                    // 0xe98fa0
 
 constexpr int kFolderDocuments = 8, kFolderAllUsers = 9; // 0x1c50d6's folder kinds
-constexpr uint32_t kFileSize = 0x9c;                     // cRZFile
 constexpr uint32_t kImeServiceA = 0x2ac4516b, kImeServiceB = 0x2ac4516d;
 
 // The user-data folders, relative to kOptionUserDataFolders, in the original's order.
@@ -276,7 +277,7 @@ void UserDataRoot(int folder, Text &path, const Text &product)
 {
     folders::GetSpecialFolderPath(folder, &path.s, 1);
     cRZFileName::NormaliseSeparators(&path.s, '/');
-    path.s.mString.append(GameAddress<const char>(kEAGamesText), 8);
+    path.s.mString.append(kEAGamesText, 8);
     path.s.mString.push_back('/');
     path.s.mString.append(product.s.mString);
     path.s.mString.push_back('/');
@@ -287,12 +288,12 @@ void UserDataRoot(int folder, Text &path, const Text &product)
 // ---- 0xc26147: the bases, the members, then the switches of the process command line
 
 cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLine)
-    : gz::cGZApp(serviceId, name), mPropertyFiles(nullptr), mByte6c(1), mOtherInstance(0), mOtherBodyShop(0), mWord70(0),
-      mMutex(nullptr), mObject80(nullptr), mWord88(0), mWord8c(0), mWord90(0), mShutdownMessage(0)
+    : gz::cGZApp(serviceId, name), mPropertyFiles(nullptr), mSkipFirstTick(1), mOtherInstance(0), mOtherBodyShop(0), mDevelopMode(0),
+      mMutex(nullptr), mPreTranslateDelegate(nullptr), mUnidentified88(0), mUnidentified8c(0), mUnidentified90(0), mShutdownMessage(0)
 {
     mReporter.Construct();
     mString244.Construct();
-    mFlags264 = static_cast<uint8_t>(mFlags264 & 0xf8); // bits 0..2 cleared, the rest as it was
+    mCrashFlags = static_cast<uint8_t>(mCrashFlags & 0xf8); // bits 0..2 cleared, the rest as it was
     appbase::DebuggerPresentCached();                    // the answer is not used
 
     cRZString value;
@@ -302,14 +303,14 @@ cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLin
     // else leave it off).
     bool enableReporter = false;
     if (SwitchWithValue(commandLine, "ExceptionHandling", &value)) {
-        if (appbase::StringEqualsCString(&value.mString, nullptr, "on")) enableReporter = true;
-        else if (appbase::StringEqualsCString(&value.mString, nullptr, "enabled")) enableReporter = true;
-        else if (appbase::StringEqualsCString(&value.mString, nullptr, "off")) enableReporter = false;
-        else if (appbase::StringEqualsCString(&value.mString, nullptr, "disabled")) enableReporter = false;
+        if (value.mString == "on") enableReporter = true;
+        else if (value.mString == "enabled") enableReporter = true;
+        else if (value.mString == "off") enableReporter = false;
+        else if (value.mString == "disabled") enableReporter = false;
     }
-    auto *reporter = reinterpret_cast<appbase::cExceptionReporter *>(&mReporter);
+    appbase::ExceptionReporterObject *const reporter = &mReporter;
     reporter->SetEnabled(enableReporter);
-    mShutdownMessage = Import<uint32_t(WINAPI *)(const char *)>(kIatRegisterWindowMessageA)("EA_LAUNCHER_SHUTDOWN_REQUEST_SIMS2EP");
+    mShutdownMessage = ImportSlot<uint32_t(WINAPI *)(const char *), kIatRegisterWindowMessageA>()("EA_LAUNCHER_SHUTDOWN_REQUEST_SIMS2EP");
 
     {
         cRZString reportName, dumpName;
@@ -320,14 +321,14 @@ cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLin
         reportName.Destruct();
         dumpName.Destruct();
     }
-    reporter->SetFlag19a(1);
+    reporter->SetExecuteHandler(1);
 
     // "quietCrash" and "noExceptionUpload" become bits 0 and 1 of the flag byte; only bit 0 of the answer is used.
     {
         uint8_t quiet = SwitchPresent(commandLine, "quietCrash");
-        mFlags264 = static_cast<uint8_t>((mFlags264 & ~1) | (quiet & 1));
+        mCrashFlags = static_cast<uint8_t>((mCrashFlags & ~1) | (quiet & 1));
         uint8_t noUpload = SwitchPresent(commandLine, "noExceptionUpload");
-        mFlags264 = static_cast<uint8_t>((mFlags264 & ~2) | ((noUpload & 1) << 1));
+        mCrashFlags = static_cast<uint8_t>((mCrashFlags & ~2) | ((noUpload & 1) << 1));
     }
 
     mMessageIds.insert(kMsgStateQuery);
@@ -335,7 +336,7 @@ cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLin
     mMessageIds.insert(kMsgFlag4);
     mMessageIds.insert(kMsgReleaseObject60);
 
-    Import<long(WINAPI *)(void *)>(kIatCoInitialize)(nullptr);
+    ImportSlot<long(WINAPI *)(void *), kIatCoInitialize>()(nullptr);
 
     // The single-instance mutexes: the application's own is kept, the Body Shop's only probed.
     mMutex = MakeMutex("Global\\The Sims 2");
@@ -346,15 +347,15 @@ cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLin
         // ORIGINAL-BUG: ReleaseMutex on a mutex this thread does not own (fails harmlessly).
         mOtherInstance = 0;
         mOtherBodyShop = 0;
-        VirtualCall<Slot0, kMutexSlotUnlock>(bodyShop);
+        As<ifaces::cIGZMutex>(bodyShop)->Unlock();
     } else {
-        uint32_t ours = VirtualCall<Slot0, kMutexSlotTryLock>(mMutex);
+        uint32_t ours = As<ifaces::cIGZMutex>(mMutex)->TryLock();
         mOtherInstance = ours == 0;
-        uint32_t theirs = VirtualCall<Slot0, kMutexSlotTryLock>(bodyShop);
+        uint32_t theirs = As<ifaces::cIGZMutex>(bodyShop)->TryLock();
         mOtherBodyShop = theirs == 0;
-        if (theirs != 0) VirtualCall<Slot0, kMutexSlotUnlock>(bodyShop);
+        if (theirs != 0) As<ifaces::cIGZMutex>(bodyShop)->Unlock();
     }
-    VirtualCall<Slot0, kMutexSlotDelete>(bodyShop);
+    static_cast<cIGZMutex *>(bodyShop)->Delete();
 
     // The switch the developers use to test the crash reporter: a write to address 4.
     if (SwitchPresent(commandLine, "crashTest")) *reinterpret_cast<volatile uint8_t *>(4) = 0x7b;
@@ -367,12 +368,12 @@ cTSAppFW::cTSAppFW(uint32_t serviceId, const char *name, cIGZCmdLine *commandLin
 
 cTSAppFW::~cTSAppFW()
 {
-    VirtualCall<Slot0, kMutexSlotUnlock>(mMutex);
-    VirtualCall<Slot0, kMutexSlotDelete>(mMutex);
-    Import<void(WINAPI *)()>(kIatCoUninitialize)();
+    As<ifaces::cIGZMutex>(mMutex)->Unlock();
+    static_cast<cIGZMutex *>(mMutex)->Delete();
+    ImportSlot<void(WINAPI *)(), kIatCoUninitialize>()();
     mString244.Destruct();
     mReporter.Destruct();
-    if (mObject80) ReleaseObject(mObject80);
+    if (mPreTranslateDelegate) mPreTranslateDelegate->Release();
 }
 
 // ---- 0xc297fa and the folded AddRef / Release
@@ -400,26 +401,26 @@ uint32_t cTSAppFW::Release() { return gz::cGZApp::Release(); }
 
 namespace {
 
-constexpr uint32_t kIatGetCommandLineW = 0xd9a398, kIatGetDiskFreeSpaceExA = 0xd9a3e0;
-constexpr uint32_t kIatRegOpenKeyExA = 0xd9a028, kIatRegQueryValueExA = 0xd9a054, kIatRegCloseKey = 0xd9a02c;
-constexpr uint32_t kIatRegCreateKeyExA = 0xd9a030, kIatRegSetValueExA = 0xd9a024;
+constexpr IatSlot kIatGetCommandLineW = &ts2_rva_d9a398;
+constexpr IatSlot kIatGetDiskFreeSpaceExA = &ts2_rva_d9a3e0;
+constexpr IatSlot kIatRegOpenKeyExA = &ts2_rva_d9a028;
+constexpr IatSlot kIatRegQueryValueExA = &ts2_rva_d9a054;
+constexpr IatSlot kIatRegCloseKey = &ts2_rva_d9a02c;
+constexpr IatSlot kIatRegCreateKeyExA = &ts2_rva_d9a030;
+constexpr IatSlot kIatRegSetValueExA = &ts2_rva_d9a024;
 constexpr uint32_t kRegistryTextSize = 0x104;              // the key and value buffers of 0xc27a16
 
 constexpr uint32_t kOptionControlDirectory = 0x2ce990aa; // where control0.dat / control1.dat are
 constexpr uint32_t kOptionUserDataCheck = 0x4bcfce5e;    // the directory that must exist and have entries
-constexpr uint32_t kExecutableNameGlobal = 0x10819b8;    // const char *: "Sims2EP9.exe"
-constexpr uint32_t kSkinExtensionGlobal = 0x1081a94;     // const char *: ".Sims2Skin"
-constexpr uint32_t kAppCaption = 0x10fda54;              // cRZString: the application's caption (LoadStringTableTexts)
-constexpr uint32_t kInstallUserDataText = 0xe98884;      // "installUserData"
+constexpr const char *kExecutableName = "Sims2EP9.exe";  // 0x10819b8
+constexpr const char *kSkinExtension = ".Sims2Skin";     // 0x1081a94
+constexpr const char *kInstallUserDataText = "installUserData"; // 0xe98884
 constexpr uint32_t kStringGroup = 0x7fa7dc7c;            // the group of the start-up error texts (table 0xb0 / 0xcd / 0xb5)
+constexpr uint16_t kErrTableA = 0xb0, kErrTableB = 0xcd, kStrTableEdition = 0x12;
+constexpr uint16_t kStrEntryB = 0xb, kStrEntryD = 0xd, kStrEntryE = 0xe;
 constexpr uint64_t kMinimumFreeBytes = 2000000000;       // below this on the user-data drive: the disk-space question
 constexpr uint32_t kMsgUserData = 0xebf16aac, kMsgLoadList = 0x2bea2063, kMsgLoadOne = 0xcbea26d7; // the start message's ids
 constexpr uint32_t kSettingsTargetService = 0x9b3798f7, kSettingsTargetIid = 0xfb3798e8;       // 0xc260bc: the +0x80 delegate
-
-constexpr int kGlobalsSlotSkipInstallCheck = 31, kGlobalsSlotPropertyTarget = 21; // GetCachedSingleton()'s slots
-constexpr int kTargetSlotSetProperties = 17;
-constexpr int kMsgSlotSetId = 5, kMsgSlotSetValue0 = 11, kMsgSlotSetValue1 = 16, kMsgSlotSetText = 30;
-constexpr int kServerSlot11 = 11, kServerSlotPost = 4;
 
 using RegOpenKeyExAFn = LONG(WINAPI *)(HKEY, const char *, DWORD, REGSAM, HKEY *);
 using RegQueryValueExAFn = LONG(WINAPI *)(HKEY, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -457,14 +458,14 @@ void RegisterSkinFileType(const char *installDirectory)
     commandKey.s.mString = name.s.mString + "\\Shell\\Open\\Command";
     command.s.mString = program.s.mString + " \"%1\"";
 
-    const auto create = Import<RegCreateKeyExAFn>(kIatRegCreateKeyExA);
-    const auto close = Import<RegCloseKeyFn>(kIatRegCloseKey);
+    const auto create = ImportSlot<RegCreateKeyExAFn, kIatRegCreateKeyExA>();
+    const auto close = ImportSlot<RegCloseKeyFn, kIatRegCloseKey>();
     HKEY key;
     DWORD disposition;
     auto setDefault = [&](Text &value) {
-        return Import<RegSetValueExAFn>(kIatRegSetValueExA)(key, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE *>(value.s.ToChar()), value.s.Strlen() + 1);
+        return ImportSlot<RegSetValueExAFn, kIatRegSetValueExA>()(key, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE *>(value.s.ToChar()), value.s.Strlen() + 1);
     };
-    if (create(HKEY_CLASSES_ROOT, *GameAddress<const char *>(kSkinExtensionGlobal), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, &disposition) != ERROR_SUCCESS)
+    if (create(HKEY_CLASSES_ROOT, kSkinExtension, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, &disposition) != ERROR_SUCCESS)
         return;
     const LONG set = setDefault(name);
     close(key);
@@ -482,66 +483,65 @@ void RegisterSkinFileType(const char *installDirectory)
 // The start-up work after the checks passed (the second half of Init 0xc27c3e).
 void cTSAppFW::StartUp(char *productKey, uint32_t *keyLength, char *installDirectory, uint32_t *directoryLength, const char *newerExecutable)
 {
-    mByte6c = 1;
-    auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+    mSkipFirstTick = 1;
+    cIGZFrameWork *framework = RZFramework();
     cIGZCmdLine *commandLine = framework->CommandLine();
     ProductPaths(newerExecutable, productKey, keyLength, installDirectory, directoryLength);
     if (installDirectory[0]) RegisterSkinFileType(installDirectory);
     framework->AddToTick(static_cast<cIGZSystemService *>(this));
     {
         LocalReference delegate{QueryFrameworkService(kSettingsTargetService, kSettingsTargetIid)}; // 0xc260bc
-        reinterpret_cast<RZUnknownSlot *>(&mObject80)->Assign(delegate.mObject);
+        reinterpret_cast<RZUnknownSlot *>(&mPreTranslateDelegate)->Assign(delegate.mObject);
         delegate.Release();
     }
 
     // The start message: installUserData, or the neighbourhood / lot to load (one, or a ';' list), else the default.
     cRZMessage2Standard *message = NewStandardMessage();
-    if (message) AddRefObject(message);
+    if (message) message->AddRef();
     {
-        using SetWord = void(__thiscall *)(void *, uint32_t);
         Text value;
-        if (SwitchPresent(commandLine, GameAddress<const char>(kInstallUserDataText))) {
-            VirtualCall<SetWord, kMsgSlotSetId>(message, kMsgUserData);
-            VirtualCall<SetWord, kMsgSlotSetValue0>(message, 0x8000);
+        if (SwitchPresent(commandLine, kInstallUserDataText)) {
+            As<ifaces::cIGZMessage2Standard>(message)->SetType(kMsgUserData);
+            As<ifaces::cIGZMessage2Standard>(message)->SetData1(0x8000);
         } else if (SwitchWithValue(commandLine, "load", &value.s)) {
             if (value.s.Find(";", 0, true) != -1) {
-                VirtualCall<SetWord, kMsgSlotSetId>(message, kMsgLoadList);
-                VirtualCall<SetWord, kMsgSlotSetValue0>(message, 0);
-                VirtualCall<SetWord, kMsgSlotSetValue1>(message, 0xffffffff);
+                As<ifaces::cIGZMessage2Standard>(message)->SetType(kMsgLoadList);
+                As<ifaces::cIGZMessage2Standard>(message)->SetData1(0);
+                As<ifaces::cIGZMessage2Standard>(message)->SetData2(0xffffffff);
             } else {
-                VirtualCall<SetWord, kMsgSlotSetId>(message, kMsgLoadOne);
-                VirtualCall<SetWord, kMsgSlotSetValue0>(message, 0);
+                As<ifaces::cIGZMessage2Standard>(message)->SetType(kMsgLoadOne);
+                As<ifaces::cIGZMessage2Standard>(message)->SetData1(0);
             }
             auto *copy = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
             if (copy) copy->Construct(value.s, 0, 0xffffffff);
-            VirtualCall<void(__thiscall *)(void *, void *), kMsgSlotSetText>(message, copy);
+            As<ifaces::cIGZMessage2Standard>(message)->SetExtra(copy);
         } else {
-            VirtualCall<SetWord, kMsgSlotSetId>(message, kMsgUserData);
-            VirtualCall<SetWord, kMsgSlotSetValue0>(message, 0);
+            As<ifaces::cIGZMessage2Standard>(message)->SetType(kMsgUserData);
+            As<ifaces::cIGZMessage2Standard>(message)->SetData1(0);
         }
-        VirtualCall<SetWord, kServerSlot11>(GetCachedMessageServer(), 0);
-        VirtualCall<void(__thiscall *)(void *, void *, uint32_t), kServerSlotPost>(GetCachedMessageServer(), message, 0);
+        static_cast<cIGZMessageServer2 *>(GetCachedMessageServer())->SetAlwaysClearQueueOnTick(false);
+        static_cast<cIGZMessageServer2 *>(GetCachedMessageServer())->MessagePost(message, false);
 
         // sysMem=<megabytes>: what the crash report gives as the memory (cRZVersion::GetMemory's override).
         if (SwitchWithValue(commandLine, "sysMem", &value.s)) {
             const int megabytes = std::atoi(value.s.ToChar());
-            if (megabytes) OriginalFunction<void(__cdecl *)(int, int), 0x1c9e49>()(megabytes, megabytes);
+            if (megabytes) appbase::SetSystemMemoryOverride(static_cast<uint32_t>(megabytes), static_cast<uint32_t>(megabytes));
         }
 
         // A property set for the configuration (+0x60, no null test) and the globals' target.
-        void *target = VirtualCall<void *(__thiscall *)(void *), kGlobalsSlotPropertyTarget>(GetCachedSingleton());
+        auto *target = static_cast<cITSConfigurationManager *>(static_cast<cITSGlobals *>(TSGlobals())->GetConfigurationManager());
         void *memory = ::operator new(sizeof(::cGZPropertySetString));
         ::cGZPropertySetString *properties = nullptr;
         if (memory) {
             std::memset(memory, 0, sizeof(::cGZPropertySetString));
             properties = ::cGZPropertySetStringAdapters::Construct(memory, nullptr); // 0x22b157
         }
-        if (properties) AddRefObject(properties);
+        if (properties) properties->AddRef();
         mPropertyFiles->LoadGlobalInto(properties);
-        VirtualCall<void(__thiscall *)(void *, void *), kTargetSlotSetProperties>(target, properties);
-        if (properties) ReleaseObject(properties);
+        target->SetListener(properties);
+        if (properties) properties->Release();
     }
-    if (message) ReleaseObject(message);
+    if (message) message->Release();
 }
 
 // Before anything else: neither another instance nor the Body Shop running, and no newer product installed (0xcb4cc0),
@@ -561,45 +561,43 @@ bool cTSAppFW::Init()
     char installDirectory[0x104] = {};
     char productKey[0x104] = {};
     uint32_t keyLength = 0x104, directoryLength = 0x104;
-    char newerExecutable[0x104];
+    char newerExecutable[0x104] = {}; // FindNewerProduct leaves it untouched when ListProductExecutables fails
     bool newerProduct = product::FindNewerProduct(newerExecutable, nullptr);
 
     // The process's own command line (not the framework's).
-    const wchar_t *wide = Import<const wchar_t *(WINAPI *)()>(kIatGetCommandLineW)();
+    const wchar_t *wide = ImportSlot<const wchar_t *(WINAPI *)(), kIatGetCommandLineW>()();
     Text commandText;
     ConvertBytesToString(wide, static_cast<uint32_t>(std::wcslen(wide)), 0x10, &commandText.Face());
-    cRZCmdLine processCommandLine;
-    processCommandLine.Construct(commandText.s.ToChar());
+    cRZCmdLine processCommandLine(commandText.s.ToChar());
 
     if (!mOtherInstance && !mOtherBodyShop && !newerProduct) {
         {
             Text path, directory;
-            appinit::CommonImplSlot4(kOptionControlDirectory, Word(&directory.s), 1, 0, 0xffffffff);
+            appinit::GetAppOptionText(kOptionControlDirectory, &directory.s, 1, 0, 0xffffffff);
             bool controlFiles = true;
             for (int i = 0; i < 2 && controlFiles; ++i) {
                 path.s.Sprintf("%scontrol%d.dat", directory.s.ToChar(), i);
-                auto *memory = static_cast<cRZFile *>(::operator new(kFileSize));
-                cRZFile *file = memory ? memory->Construct() : nullptr;
-                if (file) AddRefObject(file);
-                VirtualCall<void(__thiscall *)(void *, const cIGZString *), 29>(file, &path.Face()); // SetPath; no null test
-                if (!VirtualCall<uint8_t(__thiscall *)(void *), 22>(file)) {                       // Exists
+                cRZFile *file = new cRZFile; // the game tests the allocation (dead with a throwing new)
+                file->AddRef();
+                file->SetPath(path.Face());
+                if (!file->Exists()) {
                     installBroken = true;
                     controlFiles = false;
                 }
-                if (file) ReleaseObject(file);
+                file->Release();
             }
             if (controlFiles) {
-                if (VirtualCall<uint8_t(__thiscall *)(void *), kGlobalsSlotSkipInstallCheck>(GetCachedSingleton())) {
+                if (static_cast<cITSGlobals *>(TSGlobals())->TestingCheatsEnabled()) {
                     appfw::IsUserAdministrator();
                 } else {
-                    ProductPaths(*GameAddress<const char *>(kExecutableNameGlobal), productKey, &keyLength, installDirectory, &directoryLength);
+                    ProductPaths(kExecutableName, productKey, &keyLength, installDirectory, &directoryLength);
                     if (!productKey[0] || !installDirectory[0]) installBroken = true;
                     else appfw::IsUserAdministrator();
                 }
             }
         }
         Text userData;
-        userDataOk = static_cast<uint8_t>(appinit::CommonImplSlot4(kOptionUserDataCheck, Word(&userData.s), 1, 0, 0xffffffff)) != 0;
+        userDataOk = static_cast<uint8_t>(appinit::GetAppOptionText(kOptionUserDataCheck, &userData.s, 1, 0, 0xffffffff)) != 0;
         if (userDataOk) {
             userDataOk = as2::DirectoryExists(&userData.s);
             if (userDataOk) {
@@ -613,16 +611,16 @@ bool cTSAppFW::Init()
     }
 
     Text message;
-    if (mOtherInstance) AssignErrorText(message, 0xb0, 2);
+    if (mOtherInstance) AssignErrorText(message, kErrTableA, 2);
     if (mOtherBodyShop) {
-        AssignErrorText(message, 0xcd, 1);
+        AssignErrorText(message, kErrTableB, 1);
         if (message.s.mString.empty()) appfw::BodyShopProductName(&message.Face());
     }
-    if (installBroken) AssignErrorText(message, 0xb0, 3);
-    if (!userDataOk) AssignErrorText(message, 0xcd, 3);
+    if (installBroken) AssignErrorText(message, kErrTableA, 3);
+    if (!userDataOk) AssignErrorText(message, kErrTableB, 3);
     bool accepted = false;
     if (newerProduct) {
-        Text name(GameAddress<const char>(kActiveUserDataDirText));
+        Text name(kActiveUserDataDirText);
         accepted = processCommandLine.IsSwitchPresent(name.Face());
     }
     if (accepted) {
@@ -634,11 +632,11 @@ bool cTSAppFW::Init()
         uint32_t length = 0x104;
         ProductPaths(newerExecutable, key, &length, nullptr, nullptr);
         HKEY handle;
-        if (Import<RegOpenKeyExAFn>(kIatRegOpenKeyExA)(HKEY_CURRENT_USER, key, 0, KEY_READ, &handle) == ERROR_SUCCESS) {
+        if (ImportSlot<RegOpenKeyExAFn, kIatRegOpenKeyExA>()(HKEY_CURRENT_USER, key, 0, KEY_READ, &handle) == ERROR_SUCCESS) {
             DWORD type, size = 0x104;
-            char displayName[0x104];
-            Import<RegQueryValueExAFn>(kIatRegQueryValueExA)(handle, "DisplayName", nullptr, &type, reinterpret_cast<BYTE *>(displayName), &size);
-            Import<RegCloseKeyFn>(kIatRegCloseKey)(handle);
+            char displayName[0x104] = {}; // zeroed so a missing DisplayName value does not read stack garbage
+            ImportSlot<RegQueryValueExAFn, kIatRegQueryValueExA>()(handle, "DisplayName", nullptr, &type, reinterpret_cast<BYTE *>(displayName), &size);
+            ImportSlot<RegCloseKeyFn, kIatRegCloseKey>()(handle);
             Text text(displayName);
             ConvertBytesToString(text.s.ToChar(), text.s.Strlen(), -1, &name.Face());
         }
@@ -652,27 +650,26 @@ bool cTSAppFW::Init()
     ULARGE_INTEGER available{}, total{}, free{};
     {
         Text userData, system;
-        appinit::CommonImplSlot4(kOptionUserData, Word(&userData.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionUserData, &userData.s, 1, 0, 0xffffffff);
         RZText::ConvertStringToString(userData.Face(), system.Face(), -1);
-        Import<BOOL(WINAPI *)(const char *, ULARGE_INTEGER *, ULARGE_INTEGER *, ULARGE_INTEGER *)>(kIatGetDiskFreeSpaceExA)(
+        ImportSlot<BOOL(WINAPI *)(const char *, ULARGE_INTEGER *, ULARGE_INTEGER *, ULARGE_INTEGER *), kIatGetDiskFreeSpaceExA>()(
             system.s.ToChar(), &available, &total, &free);
         if (free.QuadPart < kMinimumFreeBytes) {
             cTSString question;
-            question.Construct(0xb0, 4, kStringGroup, cTSString::kStringTableType);
-            const bool goOn = winmain::AskYesNo(question.mString.ToChar(), GameAddress<cRZString>(kAppCaption)->ToChar());
+            question.Construct(kErrTableA, 4, kStringGroup, cTSString::kStringTableType);
+            const bool goOn = winmain::AskYesNo(question.mString.ToChar(), winmain::AppCaptionString().ToChar());
             question.Destruct();
             if (!goOn) result = false;
         }
         if (result) {
             if (mOtherInstance || mOtherBodyShop || installBroken || !userDataOk || newerProduct) {
-                winmain::ShowFatalMessage(message.s.ToChar(), GameAddress<cRZString>(kAppCaption)->ToChar());
+                winmain::ShowFatalMessage(message.s.ToChar(), winmain::AppCaptionString().ToChar());
                 result = false;
             } else {
                 StartUp(productKey, &keyLength, installDirectory, &directoryLength, newerExecutable);
             }
         }
     }
-    processCommandLine.Destruct();
     return result;
 }
 
@@ -682,30 +679,29 @@ bool cTSAppFW::Init()
 
 bool cTSAppFW::OnTick(uint32_t)
 {
-    if (mByte6c) {
-        mByte6c = 0;
+    if (mSkipFirstTick) {
+        mSkipFirstTick = 0;
     } else {
         // The settings service (0x1cbaf3; used without a null test, as the original).
         LocalReference settings{QueryFrameworkService(kSettingsService, kSettingsIid)};
-        UintValue sleepTime{GameAddress<const void>(kAnyUint32VTable), 0};
+        gz::AnyUint32 sleepTime{0};
         bool haveSleep;
         {
-            GZServiceString name(GameAddress<const char>(kOnTickSleepTimeText));
-            haveSleep = VirtualCall<uint8_t(__thiscall *)(void *, const void *, void *), 9>(settings.mObject, &name, &sleepTime) != 0;
+            GZServiceString name(kOnTickSleepTimeText);
+            haveSleep = static_cast<cIGZPropertySetString *>(settings.mObject)->GetPropertyValue(&name, &sleepTime);
         }
-        if (haveSleep) Import<void(WINAPI *)(DWORD)>(kIatSleep)(sleepTime.mValue);
-        if (VirtualCall<uint32_t(__thiscall *)(void *), 5>(GetCachedSlot23()) == kTickStateStep)
-            VirtualCall<void(__thiscall *)(void *), 10>(OriginalFunction<void *(__cdecl *)(), 0x20df9a>()());
-        if (void *holder = GetCachedSingletonB())
-            if (void *stepper = VirtualCall<void *(__thiscall *)(void *), 36>(holder))
-                VirtualCall<void(__thiscall *)(void *), 10>(stepper);
-        VirtualCall<void(__thiscall *)(void *), 17>(OriginalFunction<void *(__cdecl *)(), 0x211da3>()());
-        sleepTime.mVTable = GameAddress<const void>(kAnyVTable);
+        if (haveSleep) ImportSlot<void(WINAPI *)(DWORD), kIatSleep>()(sleepTime.mValue);
+        if (As<ifaces::cITSGameStateController>(GetGameStateController())->GetModeId() == kTickStateStep)
+            static_cast<cITSSimulator *>(GetCachedSimulator())->Simulate();
+        if (auto *const toolbar = static_cast<cITSMainToolbar *>(GetCachedSingletonB()))
+            if (cITSUserToolHandler *const tools = toolbar->GetToolHandler()) tools->DispatchQueued();
+        As<ifaces::cITSSGSystem>(nTSSG::GetCachedStateService())->Update();
         settings.Release(); // ScopedRef::ReleaseObject 0x1cbd79
     }
     // The view service (0x18ae10; used without a null test).
     LocalReference view{QueryFrameworkService(kViewService, kViewIid)};
-    if (!(VirtualCall<uint8_t(__thiscall *)(void *), 31>(view.mObject) & 8)) VirtualCall<void(__thiscall *)(void *), 25>(view.mObject);
+    auto *window = static_cast<nGZGraphic4::cICanvasW32Behavior *>(view.mObject);
+    if (!(window->GetPowerFlags() & 8)) window->Repaint();
     view.Release(); // RZAutoRef::ReleaseObject 0x1466e0
     return true;
 }
@@ -716,19 +712,19 @@ bool cTSAppFW::OnTick(uint32_t)
 
 bool cTSAppFW::Shutdown()
 {
-    MemorySnapshot snapshot{GameAddress<const void>(kMemorySnapshotVTable), {}}; // 0x1baa57
-    OriginalFunction<bool(__thiscall *)(void *, void *), 0x1bbf19>()(&snapshot, nullptr);
+    rz::cRZProcessMemoryInfo memory; // sampled; nothing reads it
+    memory.Snapshot(nullptr);
 
     // A standard message (RZMalloc 0x1c03b7, 0x1c033d), referenced when the allocation worked, then used untested.
     cRZMessage2Standard *message = NewStandardMessage();
-    if (message) AddRefObject(message);
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 5>(message, kMsgShutdown);
+    if (message) message->AddRef();
+    As<ifaces::cIGZMessage2Standard>(message)->SetType(kMsgShutdown);
     void *server = GetCachedMessageServer();
-    VirtualCall<void(__thiscall *)(void *, void *), 3>(server, message);
+    As<ifaces::cIGZMessageServer2>(server)->MessageSend(message);
 
-    reinterpret_cast<RZUnknownSlot *>(&mObject80)->Assign(nullptr);
-    VirtualCall<void(__thiscall *)(void *, void *), 10>(GetServiceObject(), static_cast<cIGZSystemService *>(this));
-    reinterpret_cast<KeyMapWalker *>(&mMessageIds)->CallSlot6ForEachKey(Word(static_cast<cIGZMessageTarget2 *>(this)), nullptr);
+    reinterpret_cast<RZUnknownSlot *>(&mPreTranslateDelegate)->Assign(nullptr);
+    RZFramework()->RemoveFromTick(static_cast<cIGZSystemService *>(this));
+    mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
 
     // The configuration: saved with no null test (a null +0x60 faults, as in the original), then deleted.
     mPropertyFiles->Save();
@@ -738,15 +734,14 @@ bool cTSAppFW::Shutdown()
     }
     mPropertyFiles = nullptr;
 
-    cIGZCmdLine *commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
-    if (SwitchPresent(commandLine, GameAddress<const char>(kEsperSessionText))) {
+    cIGZCmdLine *commandLine = RZFramework()->CommandLine();
+    if (SwitchPresent(commandLine, kEsperSessionText)) {
         LocalReference session{QueryFrameworkService(kEsperService, kEsperIid)}; // 0xc260e1
-        if (session.mObject) VirtualCall<void(__thiscall *)(void *), 4>(session.mObject);
+        if (session.mObject) static_cast<cITSEsperSession *>(session.mObject)->EndSession();
         LaunchExceptionUploader(0, 1, 1);
         session.Release();
     }
-    if (message) ReleaseObject(message);
-    snapshot.mVTable = GameAddress<const void>(kMemorySnapshotVTable); // 0x1bab4e
+    if (message) message->Release();
     return true;
 }
 // ---- 0xc290d8 (cIGZApp slot 6): the CAS and UI text packages of every package directory opened and kept, the
@@ -756,62 +751,61 @@ bool cTSAppFW::Shutdown()
 
 bool cTSAppFW::PreFrameworkInit()
 {
-    Text cas(GameAddress<const char>(kCasPackageName)), uiText(GameAddress<const char>(kUiTextPackageName));
+    Text cas(kCasPackageName), uiText(kUiTextPackageName);
     {
         OptionStringList directories; // 0x20e147 / 0x20fadb
-        appinit::CommonImplSlot5(kOptionPackageDirectories, Word(&directories), 1, 0, 0xffffffff);
+        appinit::GetAppOptionList(kOptionPackageDirectories, &directories, 1, 0, 0xffffffff);
         // The directories last to first (the original's reverse walk).
         for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
             Text path;
             for (const Text *name : {&cas, &uiText}) {
-                Text extension(GameAddress<const char>(kPackageExtension));
+                Text extension(kPackageExtension);
                 path.s.mString = (it->c_str() + name->s.mString) + std::move(extension.s.mString);
                 if (!cRZFile::PathExists(path.Face())) continue;
-                auto *memory = static_cast<cRZFile *>(::operator new(kFileSize));
-                cRZFile *file = memory ? memory->Construct(path.s.ToChar()) : nullptr;
-                VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 3>(file, 1, 2, 1); // Open; no null test
-                AddRefObject(file);
+                cRZFile *file = new cRZFile(path.s.ToChar());
+                file->Open(1, 2, 1);
+                file->AddRef();
                 LocalReference held{file};
-                AddRefObject(held.mObject); // the list's copy of the reference (0x213c8e)
+                static_cast<cIGZUnknown *>(held.mObject)->AddRef(); // the list's copy of the reference (0x213c8e)
                 mList.emplace_back(held.mObject);
                 held.Release();
             }
         }
-        cIGZFrameWork *framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+        cIGZFrameWork *framework = RZFramework();
         cIGZCmdLine *commandLine = framework->CommandLine();
         {
             Text logs;
-            appinit::CommonImplSlot4(kOptionLogs, Word(&logs.s), 1, 0, 0xffffffff);
+            appinit::GetAppOptionText(kOptionLogs, &logs.s, 1, 0, 0xffffffff);
             mReporter.SetDirectory(&logs.s);
             mReporter.AddListener(static_cast<cIGZMessageTarget2 *>(this));
-            const uint32_t noUpload = SwitchPresent(commandLine, GameAddress<const char>(kNoExceptionUploadText));
+            const uint32_t noUpload = SwitchPresent(commandLine, kNoExceptionUploadText);
             LaunchExceptionUploader(static_cast<uint8_t>(noUpload), 0, 0); // the answer's byte, as the original
             cTSAppCommonImpl::ReadResourceConfiguration();
 
             // The locale option: "Locale/<language name>/" under the resource directory.
-            Text locale(GameAddress<const char>(kLocaleText)), language;
-            VirtualCall<void(__thiscall *)(void *, cRZString *, uint32_t), 15>(appinit::GetLanguageService(), &language.s, 0);
+            Text locale(kLocaleText), language;
+            static_cast<cIGZLanguageManager *>(appinit::GetLanguageService())->HasLanguageName(&language.s, 0);
             locale.s.mString.append("/", 1);
             locale.s.mString.append(language.s.mString);
             locale.s.mString.append("/", 1);
-            appinit::CommonImplSlot3(kOptionLocale, kOptionResources, Word(locale.s.Data()), 0, 0xffffffff);
+            appinit::AddAppOption(kOptionLocale, kOptionResources, locale.s.Data(), 0, 0xffffffff);
             RegisterRegistryHandlers();
 
             // The IME services: on unless the IME switch says "off" or "disabled" (any case).
             Text ime;
             bool imeOn = true;
-            if (SwitchWithValue(commandLine, GameAddress<const char>(kImeText), &ime.s)) {
+            if (SwitchWithValue(commandLine, kImeText, &ime.s)) {
                 reinterpret_cast<cRZStringHelpers *>(&ime.s)->LowerCase();
                 const std::string &v = ime.s.mString;
-                if (v != "on" && v != "enabled" && (v == "off" || v == "disabled")) imeOn = false;
+                if (v == "off" || v == "disabled") imeOn = false;
             }
             if (imeOn) {
-                void *director = GetDirectorFrameworkObject();
+                cIGZCOM *director = GZCOM();
                 LocalReference first{nullptr};
-                if (VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(director, kImeServiceA, kIidLogService, &first.mObject))
+                if (static_cast<uint8_t>(director->GetClassObject(kImeServiceA, kIidLogService, &first.mObject)))
                     framework->AddSystemService(static_cast<cIGZSystemService *>(first.mObject));
                 LocalReference second{nullptr};
-                if (VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(director, kImeServiceB, kIidLogService, &second.mObject))
+                if (static_cast<uint8_t>(director->GetClassObject(kImeServiceB, kIidLogService, &second.mObject)))
                     framework->AddSystemService(static_cast<cIGZSystemService *>(second.mObject));
                 second.Release();
                 first.Release();
@@ -823,7 +817,7 @@ bool cTSAppFW::PreFrameworkInit()
             mPropertyFiles->SetupPaths();
             mPropertyFiles->LoadProperties();
             mPropertyFiles->LoadConfigProperties();
-            reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)->CallSlot5ForEachKey(Word(static_cast<cIGZMessageTarget2 *>(this)), nullptr);
+            mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this), nullptr);
         }
     }
     return true;
@@ -840,11 +834,11 @@ void cTSAppFW::RegisteredProductName(cIGZString *out)
     DWORD type;
     ProductPaths("Sims2.exe", key, &keyLength, nullptr, nullptr);
     HKEY handle;
-    if (Import<RegOpenKeyExAFn>(kIatRegOpenKeyExA)(HKEY_CURRENT_USER, key, 0, KEY_READ, &handle) != ERROR_SUCCESS) return;
+    if (ImportSlot<RegOpenKeyExAFn, kIatRegOpenKeyExA>()(HKEY_CURRENT_USER, key, 0, KEY_READ, &handle) != ERROR_SUCCESS) return;
     // The answer is not checked: a missing value leaves the default text.
-    Import<RegQueryValueExAFn>(kIatRegQueryValueExA)(handle, "DisplayName", nullptr, &type, reinterpret_cast<BYTE *>(name),
-                                                     &nameLength);
-    Import<RegCloseKeyFn>(kIatRegCloseKey)(handle);
+    ImportSlot<RegQueryValueExAFn, kIatRegQueryValueExA>()(handle, "DisplayName", nullptr, &type, reinterpret_cast<BYTE *>(name),
+                                                           &nameLength);
+    ImportSlot<RegCloseKeyFn, kIatRegCloseKey>()(handle);
     out->FromChar(name);
     // The text converted onto itself from the ANSI code page.
     const uint32_t length = out->Strlen();
@@ -862,28 +856,28 @@ void cTSAppFW::RegisteredProductName(cIGZString *out)
 bool cTSAppFW::SetupUserDataDirectories()
 {
     if (!cTSAppCommonImpl::SetupUserDataDirectories()) return false;
-    Text product(GameAddress<const char>(kProductNameText));
+    Text product(kProductNameText);
     RegisteredProductName(&product.Face());
     Text documents;
     UserDataRoot(kFolderDocuments, documents, product);
     Text allUsers;
     UserDataRoot(kFolderAllUsers, allUsers, product);
-    mWord70 = 0;
+    mDevelopMode = 0;
     Text mode;
-    cIGZCmdLine *commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
-    if (SwitchWithValue(commandLine, GameAddress<const char>(kUserDataModeText), &mode.s)) {
-        if (mode.s.IsEqual(GameAddress<const char>(kInstallText), 0xffffffff, false)) mWord70 = 0;
-        else if (mode.s.IsEqual(GameAddress<const char>(kDevelopText), 0xffffffff, false)) mWord70 = 1;
+    cIGZCmdLine *commandLine = RZFramework()->CommandLine();
+    if (SwitchWithValue(commandLine, kUserDataModeText, &mode.s)) {
+        if (mode.s.IsEqual(kInstallText, 0xffffffff, false)) mDevelopMode = 0;
+        else if (mode.s.IsEqual(kDevelopText, 0xffffffff, false)) mDevelopMode = 1;
     }
 
-    if (mWord70 == 0) {
-        AddOption(kOptionUserDataFolders, kOptionResources, GameAddress<const char>(kUserDataText), 0, -1);
+    if (mDevelopMode == 0) {
+        AddOption(kOptionUserDataFolders, kOptionResources, kUserDataText, 0, -1);
         for (const UserDataFolder &f : kUserDataFolders) AddOption(f.key, kOptionUserDataFolders, f.text, 0, -1);
         Text userData;
-        appinit::CommonImplSlot4(kOptionUserDataFolders, Word(&userData.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionUserDataFolders, &userData.s, 1, 0, 0xffffffff);
         Text active;
         bool useDocuments = true;
-        if (SwitchWithValue(commandLine, GameAddress<const char>(kActiveUserDataDirText), &active.s)) {
+        if (SwitchWithValue(commandLine, kActiveUserDataDirText, &active.s)) {
             inifile::AbsolutePathString(&active.s, &active.s);
             cRZFileName::NormaliseSeparators(&active.s, '/');
             useDocuments = active.s.mString == userData.s.mString;
@@ -892,23 +886,23 @@ bool cTSAppFW::SetupUserDataDirectories()
         EnsureDirectory(active);
         AddOption(kOptionUserData, 0, active.s.Data(), 0, -1);
 
-        const bool templateDev = SwitchPresent(commandLine, GameAddress<const char>(kTemplateDevText)) != 0;
-        const bool hoodDev = SwitchPresent(commandLine, GameAddress<const char>(kHoodDevText)) != 0;
+        const bool templateDev = SwitchPresent(commandLine, kTemplateDevText) != 0;
+        const bool hoodDev = SwitchPresent(commandLine, kHoodDevText) != 0;
         if (templateDev || hoodDev) {
             AddOption(0xce9b3252, 0, nullptr, 0, -1);
             AddOption(0x8ce453ed, 0, nullptr, 0, -1);
             AddOption(kOptionNeighborhoods, 0, nullptr, 0, -1);
             if (templateDev)
-                AddOption(kOptionNeighborhoods, kOptionResources, GameAddress<const char>(kNeighborhoodTemplateText), 1, kProductMask);
+                AddOption(kOptionNeighborhoods, kOptionResources, kNeighborhoodTemplateText, 1, kProductMask);
             else
-                AddOption(kOptionNeighborhoods, kOptionUserDataFolders, GameAddress<const char>(kNeighborhoodsText), 1, kProductMask);
+                AddOption(kOptionNeighborhoods, kOptionUserDataFolders, kNeighborhoodsText, 1, kProductMask);
             AddOption(0xdf2a7ca, 0, nullptr, 0, -1);
             AddOption(0x8c5aedd5, 0, nullptr, 0, -1);
-            AddOption(0x8c5aedd5, kOptionUserDataFolders, GameAddress<const char>(kLotCatalogText), 0, -1);
+            AddOption(0x8c5aedd5, kOptionUserDataFolders, kLotCatalogText, 0, -1);
         }
 
         Text activeAllUsers;
-        if (SwitchWithValue(commandLine, GameAddress<const char>(kActiveAllUsersDataDirText), &activeAllUsers.s)) {
+        if (SwitchWithValue(commandLine, kActiveAllUsersDataDirText, &activeAllUsers.s)) {
             inifile::AbsolutePathString(&activeAllUsers.s, &activeAllUsers.s);
             cRZFileName::NormaliseSeparators(&activeAllUsers.s, '/');
         } else {
@@ -917,31 +911,31 @@ bool cTSAppFW::SetupUserDataDirectories()
         EnsureDirectory(activeAllUsers);
         AddOption(kOptionAllUsersData, 0, activeAllUsers.s.Data(), 0, -1);
     } else {
-        AddOption(kOptionUserDataFolders, kOptionUserData, GameAddress<const char>(kEmptyText), 0, -1);
+        AddOption(kOptionUserDataFolders, kOptionUserData, kEmptyText, 0, -1);
         for (const UserDataFolder &f : kUserDataFolders) AddOption(f.key, kOptionUserDataFolders, f.text, 0, -1);
-        AddOption(kOptionUserData, kOptionResources, GameAddress<const char>(kUserDataText), 0, -1);
+        AddOption(kOptionUserData, kOptionResources, kUserDataText, 0, -1);
         Text userData;
-        appinit::CommonImplSlot4(kOptionUserData, Word(&userData.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionUserData, &userData.s, 1, 0, 0xffffffff);
         if (!as2::DirectoryExists(&userData.s)) {
             AddOption(kOptionUserData, kOptionResources, nullptr, 0, -1);
             AddOption(kOptionUserData, 0, documents.s.Data(), 0, -1);
             EnsureDirectory(documents);
         }
-        AddOption(kOptionAllUsersData, kOptionResources, GameAddress<const char>(kAllUsersDataText), 0, -1);
+        AddOption(kOptionAllUsersData, kOptionResources, kAllUsersDataText, 0, -1);
         Text allUsersData;
-        appinit::CommonImplSlot4(kOptionAllUsersData, Word(&allUsersData.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionAllUsersData, &allUsersData.s, 1, 0, 0xffffffff);
         if (!as2::DirectoryExists(&allUsersData.s)) {
             AddOption(kOptionAllUsersData, kOptionResources, nullptr, 0, -1);
             AddOption(kOptionAllUsersData, 0, allUsers.s.Data(), 0, -1);
             EnsureDirectory(allUsers);
         }
         Text config;
-        appinit::CommonImplSlot4(kOptionConfig, Word(&config.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionConfig, &config.s, 1, 0, 0xffffffff);
         EnsureDirectory(config);
     }
 
     Text logs;
-    appinit::CommonImplSlot4(kOptionLogs, Word(&logs.s), 1, 0, 0xffffffff);
+    appinit::GetAppOptionText(kOptionLogs, &logs.s, 1, 0, 0xffffffff);
     EnsureDirectory(logs);
     return true;
 }
@@ -951,11 +945,10 @@ bool cTSAppFW::SetupUserDataDirectories()
 bool cTSAppFW::AddCOMDirectorsHere()
 {
     rz::cRZCOMDllDirector *app = comdir::GetDirector(comdir::kDir_TSAppFW);
-    reinterpret_cast<rz::cRZCOMDllDirector *>(GetCOMDirector())->AddDirector(app);
-    void *director = comdir::GetDirector(comdir::kDir_TSAppFW);
-    auto start = VirtualSlot<bool(__thiscall *)(void *, void *)>(director, 4); // OnStart; the vtable is read first
-    start(director, GetDirectorFrameworkObject());
-    appinit::InitLanguage(this, nullptr);
+    GetCOMDirector()->AddDirector(app);
+    rz::cRZCOMDllDirector *director = comdir::GetDirector(comdir::kDir_TSAppFW);
+    director->OnStart(GZCOM());
+    appinit::InitLanguage();
     appcom::AddAudioDirector();
     return false; // the original's al is whatever the tail-called AddAudioDirector left (no caller reads it)
 }
@@ -964,49 +957,52 @@ bool cTSAppFW::AddCOMDirectorsHere()
 
 bool cTSAppFW::AddApplicationServicesHere()
 {
-    auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+    cIGZFrameWork *framework = RZFramework();
     auto add = [framework](void *service) { framework->AddSystemService(static_cast<cIGZSystemService *>(service)); };
+    auto faceAt = [](void *object, uint32_t offset) -> void * {
+        return object ? static_cast<char *>(object) + offset : nullptr;
+    };
     RZUnknownSlot held{nullptr}; // the original's one smart pointer, reused for three services
 
     // The allocator service: referenced through its +0 face for the whole call, registered through its +4 face.
     void *const allocatorMemory = ::operator new(cGZAllocatorService::kSize);
     auto *allocator = allocatorMemory ? cGZAllocatorServiceAdapters::Construct(allocatorMemory, nullptr) : nullptr;
-    if (allocator) AddRefObject(allocator);
-    add(FaceOf(allocator, 4));
+    if (allocator) reinterpret_cast<cIGZUnknown *>(allocator)->AddRef();
+    add(faceAt(allocator, 4));
 
     // The log service: named first (its +0x1c face, slot 20; no null test), then registered through its own
     // QueryInterface into the smart pointer (emptied first).
-    void *const logMemory = ::operator new(nGZLog::cLogService::kSize);
-    auto *log = logMemory ? nGZLog::cLogServiceAdapters::Construct(logMemory, nullptr) : nullptr;
-    VirtualCall<void(__thiscall *)(void *, const char *, const char *, uint32_t), 20>(reinterpret_cast<char *>(log) + 0x1c, "AppDebugger", "NoGroup", 4);
+    void *const logMemory = ::operator new(nGZLog::cService::kSize);
+    auto *log = logMemory ? nGZLog::cServiceAdapters::Construct(logMemory, nullptr) : nullptr;
+    static_cast<nGZLog::cIService *>(log)->SetOutputGroupLevel("AppDebugger", "NoGroup", 4);
     if (void *old = held.mObject) {
         held.mObject = nullptr;
-        ReleaseObject(old);
+        static_cast<cIGZUnknown *>(old)->Release();
     }
-    QueryObject(log, kIidLogService, &held.mObject);
+    reinterpret_cast<cIGZUnknown *>(log)->QueryInterface(kIidLogService, &held.mObject);
     add(held.mObject);
 
     // The property manager, assigned to the smart pointer (which releases the log service's reference).
     void *const propertiesMemory = ::operator new(cGZPropertyManagerString::kSize);
-    held.Assign(FaceOf(propertiesMemory ? cGZPropertyManagerStringAdapters::Construct(propertiesMemory, nullptr) : nullptr,
+    held.Assign(faceAt(propertiesMemory ? cGZPropertyManagerStringAdapters::Construct(propertiesMemory, nullptr) : nullptr,
                        cGZPropertyManagerString::kSystemFace));
     add(held.mObject);
 
     void *const netMemory = ::operator new(cRZNetManager::kSize);
-    add(FaceOf(netMemory ? cRZNetManagerAdapters::Construct(netMemory, nullptr) : nullptr, cRZNetManager::kSystemFace));
+    add(faceAt(netMemory ? cRZNetManagerAdapters::Construct(netMemory, nullptr) : nullptr, cRZNetManager::kSystemFace));
     void *const sslMemory = ::operator new(cRZNetSSLManager::kSize);
-    add(FaceOf(sslMemory ? cRZNetSSLManagerAdapters::Construct(sslMemory, nullptr) : nullptr, cRZNetSSLManager::kSystemFace));
+    add(faceAt(sslMemory ? cRZNetSSLManagerAdapters::Construct(sslMemory, nullptr) : nullptr, cRZNetSSLManager::kSystemFace));
 
     // The file system: its +0x1c face held for the rest of the call, registered through its QueryInterface when that
     // answers.
     void *const fileSystemMemory = ::operator new(cGZFileSystem::kSize);
-    void *fileSystem = FaceOf(fileSystemMemory ? cGZFileSystemAdapters::Construct(fileSystemMemory, nullptr) : nullptr, cGZFileSystem::kFace);
-    if (fileSystem) AddRefObject(fileSystem);
+    void *fileSystem = faceAt(fileSystemMemory ? cGZFileSystemAdapters::Construct(fileSystemMemory, nullptr) : nullptr, cGZFileSystem::kFace);
+    if (fileSystem) static_cast<cIGZUnknown *>(fileSystem)->AddRef();
     if (void *old = held.mObject) {
         held.mObject = nullptr;
-        ReleaseObject(old);
+        static_cast<cIGZUnknown *>(old)->Release();
     }
-    QueryObject(fileSystem, kIidLogService, &held.mObject);
+    static_cast<cIGZUnknown *>(fileSystem)->QueryInterface(kIidLogService, &held.mObject);
     if (held.mObject) add(held.mObject);
 
     bool result = false;
@@ -1016,31 +1012,31 @@ bool cTSAppFW::AddApplicationServicesHere()
         void *const timerMemory = ::operator new(cGZTimerService::kSize);
         add(timerMemory ? cGZTimerServiceAdapters::Construct(timerMemory, nullptr) : nullptr);
         void *const registryMemory = ::operator new(cGZRegistry::kSize);
-        add(FaceOf(registryMemory ? cGZRegistryAdapters::Construct(registryMemory, nullptr) : nullptr, 4));
+        add(faceAt(registryMemory ? cGZRegistryAdapters::Construct(registryMemory, nullptr) : nullptr, 4));
         void *const clipboardMemory = ::operator new(cGZClipboardManager::kSize);
-        add(FaceOf(clipboardMemory ? cGZClipboardManagerAdapters::Construct(clipboardMemory, nullptr) : nullptr, 4));
+        add(faceAt(clipboardMemory ? cGZClipboardManagerAdapters::Construct(clipboardMemory, nullptr) : nullptr, 4));
         void *const callbacksMemory = ::operator new(cRZCallbackSystemService::kSize);
         cRZCallbackSystemService *const callbackService = callbacksMemory ? cRZCallbackSystemServiceAdapters::Construct(callbacksMemory, nullptr) : nullptr;
-        void *callbacks = FaceOf(callbackService, 4);
-        if (callbacks) AddRefObject(callbacks);
+        void *callbacks = faceAt(callbackService, 4);
+        if (callbacks) static_cast<cIGZUnknown *>(callbacks)->AddRef();
         add(callbacks);
         void *const globalsMemory = ::operator new(cTSGlobals::kSize);
-        void *globals = FaceOf(globalsMemory ? cTSGlobalsAdapters::Construct(globalsMemory, nullptr) : nullptr, 4);
-        if (globals) AddRefObject(globals);
+        void *globals = faceAt(globalsMemory ? cTSGlobalsAdapters::Construct(globalsMemory, nullptr) : nullptr, 4);
+        if (globals) static_cast<cIGZUnknown *>(globals)->AddRef();
         add(globals);
         void *const worldMemory = ::operator new(nTSWorld::cWorldDB::kSize);
         void *world = worldMemory ? nTSWorld::cWorldDBAdapters::Construct(worldMemory, nullptr) : nullptr;
-        if (world) AddRefObject(world);
+        if (world) static_cast<cIGZUnknown *>(world)->AddRef();
         add(world);
-        appinit::ReadApplicationOptions(this, nullptr);
-        if (world) ReleaseObject(world);
-        if (globals) ReleaseObject(globals);
-        if (callbacks) ReleaseObject(callbacks);
+        appinit::ReadApplicationOptions();
+        if (world) static_cast<cIGZUnknown *>(world)->Release();
+        if (globals) static_cast<cIGZUnknown *>(globals)->Release();
+        if (callbacks) static_cast<cIGZUnknown *>(callbacks)->Release();
         result = true;
     }
-    if (fileSystem) ReleaseObject(fileSystem);
-    if (allocator) ReleaseObject(allocator);
-    if (held.mObject) ReleaseObject(held.mObject);
+    if (fileSystem) static_cast<cIGZUnknown *>(fileSystem)->Release();
+    if (allocator) reinterpret_cast<cIGZUnknown *>(allocator)->Release();
+    if (held.mObject) static_cast<cIGZUnknown *>(held.mObject)->Release();
     return result;
 }
 
@@ -1051,10 +1047,6 @@ namespace {
 // The debug builds' libraries, loaded from the library directory when no configuration file names them.
 constexpr const char *kDebugLibraries[] = {"GZLogMFCWinD.dll", "GZPerforceD.dll", "EdithEditorD.dll", "TSDebugD.dll",
                                            "TSTestD.dll",      "TSEsperD.dll",    "TSAutomation.dll"};
-constexpr uint32_t kOptionLibraryConfiguration = 0x6c253729; // the ini file naming the libraries
-constexpr uint32_t kOptionLibraryDirectory = 0x6bcfce93;     // the directory the default libraries are in
-
-constexpr int kCmdSlotArgC = 3, kCmdSlotInsertArgument = 13;
 
 } // namespace
 
@@ -1067,12 +1059,12 @@ constexpr int kCmdSlotArgC = 3, kCmdSlotInsertArgument = 13;
 // and destroyed through its adapters, the entry points tests stand in for; `this` is not used.
 bool cTSAppFW::AddDynamicLibrariesHere()
 {
-    cIGZCmdLine *commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
+    cIGZCmdLine *commandLine = RZFramework()->CommandLine();
     alignas(DynamicLibraryList) uint8_t listMemory[sizeof(DynamicLibraryList)];
     DynamicLibraryList &libraries = *DynamicLibraryListAdapters::Construct(listMemory, nullptr);
     {
-        appbase::cRZVersion version; // the executable's
-        version.Construct();
+        alignas(appbase::cRZVersion) uint8_t versionMemory[sizeof(appbase::cRZVersion)];
+        appbase::cRZVersion &version = *reinterpret_cast<appbase::cRZVersion *>(versionMemory)->Construct(); // the executable's
         {
             Text fileVersion;
             version.GetFileVersion(&fileVersion.s);
@@ -1082,9 +1074,9 @@ bool cTSAppFW::AddDynamicLibrariesHere()
             }
 
             Text configuration;
-            appinit::CommonImplSlot4(kOptionLibraryConfiguration, Word(&configuration.s), 1, 0, 0xffffffff);
+            appinit::GetAppOptionText(kOptionLibraryConfiguration, &configuration.s, 1, 0, 0xffffffff);
             Text path, directory;
-            appinit::CommonImplSlot4(kOptionLibraryDirectory, Word(&directory.s), 1, 0, 0xffffffff);
+            appinit::GetAppOptionText(kOptionAppDirectory, &directory.s, 1, 0, 0xffffffff);
             bool configured = false;
             if (cRZFile::PathExists(configuration.Face())) {
                 Text name("monolithic"); // 0x140fd0
@@ -1100,8 +1092,8 @@ bool cTSAppFW::AddDynamicLibrariesHere()
             const bool bench = SwitchPresent(commandLine, "benchLengthMS") || SwitchPresent(commandLine, "benchLengthSimTicks");
             if (bench) {
                 Text argument("-perfTrackExecution");
-                const int32_t end = VirtualCall<int32_t(__thiscall *)(void *), kCmdSlotArgC>(commandLine);
-                VirtualCall<uint8_t(__thiscall *)(void *, const void *, int32_t), kCmdSlotInsertArgument>(commandLine, &argument.s, end);
+                const int32_t end = commandLine->ArgC();
+                commandLine->InsertArgument(argument.Face(), end);
             } else if (!SwitchPresent(commandLine, "metrics") && !SwitchPresent(commandLine, "perf")) {
                 SwitchPresent(commandLine, "perfTrackExecution");
             }
@@ -1123,43 +1115,36 @@ bool cTSAppFW::PreTranslateMessage(void *msg)
     if (!msg) return false;
     uint32_t message = static_cast<const MSG *>(msg)->message;
     if (message == mShutdownMessage && mShutdownMessage != 0) {
-        // A standard message (0x2c bytes from RZMemory::Malloc, built as 0x1c033d does; referenced when the allocation
-        // worked, then used untested) with the id 0x4beb45bb (slot 5) and the value 0x40000 (slot 11), posted (slot 4).
-        auto *raw = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-        if (raw) {
-            raw->mVTable = &ts2_rva_da4064;
-            raw->mRefCount = 0;
-            raw->mFlags = 0;
-            raw->mId = 0;
-            for (uint32_t &v : raw->mValue) v = 0;
-            raw->mPtr20 = raw->mPtr24 = raw->mPtr28 = nullptr;
-            AddRefObject(raw);
-        }
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 5>(raw, 0x4beb45bb);
-        VirtualCall<void(__thiscall *)(void *, uint32_t), 11>(raw, 0x40000);
+        // A new standard message (RZMemory; referenced when the allocation worked, then used untested) with the id
+        // 0x4beb45bb (slot 5) and the value 0x40000 (slot 11), posted (slot 4).
+        cRZMessage2Standard *raw = NewStandardMessage();
+        if (raw) raw->AddRef();
+        As<ifaces::cIGZMessage2Standard>(raw)->SetType(0x4beb45bb);
+        As<ifaces::cIGZMessage2Standard>(raw)->SetData1(0x40000);
         void *server = GetCachedMessageServer();
-        VirtualCall<void(__thiscall *)(void *, void *, uint32_t), 4>(server, raw, 0);
-        HANDLE event = Import<HANDLE(WINAPI *)(DWORD, BOOL, const char *)>(kIatOpenEventA)(EVENT_MODIFY_STATE, FALSE, "EA_LAUNCHER_SHUTDOWN_REQUEST_SIMS2EP");
+        As<ifaces::cIGZMessageServer2>(server)->MessagePost(raw, false);
+        HANDLE event = ImportSlot<HANDLE(WINAPI *)(DWORD, BOOL, const char *), kIatOpenEventA>()(EVENT_MODIFY_STATE, FALSE, "EA_LAUNCHER_SHUTDOWN_REQUEST_SIMS2EP");
         if (event) {
-            Import<BOOL(WINAPI *)(HANDLE)>(kIatSetEvent)(event);
-            Import<BOOL(WINAPI *)(HANDLE)>(kIatCloseHandle)(event);
+            ImportSlot<BOOL(WINAPI *)(HANDLE), kIatSetEvent>()(event);
+            ImportSlot<BOOL(WINAPI *)(HANDLE), kIatCloseHandle>()(event);
         }
-        if (raw) ReleaseObject(raw);
+        if (raw) raw->Release();
         return true;
     }
-    if (mObject80) return VirtualCall<bool(__thiscall *)(void *, void *), 3>(mObject80, msg);
+    if (mPreTranslateDelegate)
+        return static_cast<cITSPreTranslateDelegate *>(mPreTranslateDelegate)->PreTranslateMessage(msg);
     return false;
 }
 
 // ---- folded 0x1457d0, 0xc299da, 0xc2a7bb
 
-uint32_t cTSAppFW::GetWord70() { return mWord70; }
+uint32_t cTSAppFW::GetWord70() { return mDevelopMode; }
 
 void cTSAppFW::SetAppName(const char *text) { mName.mString.assign(text); }
 
 bool cTSAppFW::InitOptions()
 {
-    AddOption(0x6c253729, 0x6bcfce93, GameAddress<const char>(kAppNameText), 0, -1);
+    AddOption(kOptionLibraryConfiguration, kOptionAppDirectory, kAppNameText, 0, -1);
     return FindProductDirectories();
 }
 
@@ -1170,21 +1155,21 @@ bool cTSAppFW::DoMessage(void *message)
     if (!message) return false;
     void *standard = nullptr;
     bool handled = false;
-    if (QueryObject(message, kIidMessageStandard, &standard)) {
+    if (static_cast<cIGZUnknown *>(message)->QueryInterface(kIidMessageStandard, &standard)) {
         handled = true;
-        switch (VirtualCall<uint32_t(__thiscall *)(void *), 4>(message)) { // GetId
+        switch (As<ifaces::cIGZMessage2Standard>(message)->GetType()) {
         case kMsgStateQuery: {
             void *value = nullptr;
-            if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 29>(standard, kStateQueryKey, &value))
+            if (As<ifaces::cRZMessage2Standard>(standard)->GetString(kStateQueryKey, &value))
                 UnlockNeighborhoodFiles(static_cast<cIGZString *>(value));
-            if (value) ReleaseObject(value);
+            if (value) static_cast<cIGZUnknown *>(value)->Release();
             break;
         }
         case kMsgReleaseObject60:
             if (mPropertyFiles) mPropertyFiles->Save();
             break;
         case kMsgFlag4:
-            mFlags264 |= 4;
+            mCrashFlags |= 4;
             break;
         case kMsgFatal:
             ReportFatal();
@@ -1203,7 +1188,7 @@ bool cTSAppFW::DoMessage(void *message)
             break;
         }
     }
-    if (standard) ReleaseObject(standard);
+    if (standard) static_cast<cIGZUnknown *>(standard)->Release();
     return handled;
 }
 
@@ -1213,32 +1198,33 @@ bool cTSAppFW::DoMessage(void *message)
 void cTSAppFW::LoadStringTableTexts()
 {
     constexpr uint32_t kGroupA = 0x7f2128d7, kGroupB = 0x7fa7dc7c, kType = cTSString::kStringTableType;
-    void *service = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    VirtualCall<void(__thiscall *)(void *, uint32_t), 43>(service, 0xf000);
+    constexpr uint16_t kTableA = 0x99;
+    auto *service = As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
+    service->OpenContentPaths(0xf000);
     {
         cTSString text;
-        text.Construct(0x99, 8, kGroupA, kType);
+        text.Construct(kTableA, 8, kGroupA, kType);
         reinterpret_cast<RZStringSlot *>(&mString244.mString)->Assign(text.mString.mString);
         text.Destruct();
     }
     cTSString texts[6];
-    texts[0].Construct(1, 0x12, kGroupB, kType);
-    texts[1].Construct(0x99, 9, kGroupA, kType);
-    texts[2].Construct(0x99, 10, kGroupA, kType);
-    texts[3].Construct(0x99, 0xb, kGroupA, kType);
-    texts[4].Construct(0x99, 0xd, kGroupA, kType);
-    texts[5].Construct(0x99, 0xe, kGroupA, kType);
+    texts[0].Construct(1, kStrTableEdition, kGroupB, kType);
+    texts[1].Construct(kTableA, 9, kGroupA, kType);
+    texts[2].Construct(kTableA, 10, kGroupA, kType);
+    texts[3].Construct(kTableA, kStrEntryB, kGroupA, kType);
+    texts[4].Construct(kTableA, kStrEntryD, kGroupA, kType);
+    texts[5].Construct(kTableA, kStrEntryE, kGroupA, kType);
     if (texts[0].mLoaded) {
         cTSString expanded;
         expanded.ConstructEmpty();
-        const uint32_t language = VirtualCall<uint32_t(__thiscall *)(void *), 7>(appinit::GetLanguageService());
+        const uint32_t language = static_cast<cIGZLanguageManager *>(appinit::GetLanguageService())->GetLanguage();
         appfw::AppendEditionSuffix(texts[0].mString.AsInterface(), expanded.mString.AsInterface(), language);
-        GameAddress<RZStringSlot>(0x10fda58)->Assign(expanded.mString.mString);
+        reinterpret_cast<RZStringSlot *>(&ts2_rva_10fda54.mString)->Assign(expanded.mString.mString);
         expanded.Destruct();
     }
-    static constexpr uint32_t kGlobals[6] = {0, 0x10fda78, 0x10fda98, 0x10fdab8, 0x10fdad8, 0x10fdaf8};
+    cRZString *const globals[6] = {nullptr, &ts2_rva_10fda74, &ts2_rva_10fda94, &ts2_rva_10fdab4, &ts2_rva_10fdad4, &ts2_rva_10fdaf4};
     for (int i = 1; i < 6; ++i)
-        if (texts[i].mLoaded) GameAddress<RZStringSlot>(kGlobals[i])->Assign(texts[i].mString.mString);
+        if (texts[i].mLoaded) reinterpret_cast<RZStringSlot *>(&globals[i]->mString)->Assign(texts[i].mString.mString);
     for (int i = 5; i >= 0; --i) texts[i].Destruct();
 }
 
@@ -1246,33 +1232,15 @@ void cTSAppFW::LoadStringTableTexts()
 
 namespace {
 
-constexpr uint32_t kOptionAppDirectory = 0x6bcfce93; // where the executable's companions are
-constexpr uint32_t kAnyBoolVTable = 0xd9c670;        // cGZAny<bool>
-constexpr uint32_t kNoIffUnlockingText = 0xdcd0dc;   // "noStupidIFFUnlocking"
-constexpr uint32_t kWildcardText = 0xda33f8;         // "*"
-constexpr int kStateSlotLot = 9;                     // the game state's lot (unnamed slot)
-constexpr int kLotSlotName = 19;
-constexpr int kFamilySlotName = 37;
-constexpr int kPackagesSlotUnlock = 27;              // the package service's slot 27 (path)
-
-// A bool value as the settings service fills it (cGZAny<bool>, game vtable).
-struct BoolValue {
-    const void *mVTable;
-    uint8_t mValue;
-};
-
-// A game object's name: its slot kSlot gives a cIGZString.
-template <int kSlot> const char *NameOf(void *object)
-{
-    return VirtualCall<cIGZString *(__thiscall *)(void *), kSlot>(object)->ToChar();
-}
+constexpr const char *kNoIffUnlockingText = "noStupidIFFUnlocking"; // 0xdcd0dc
+constexpr const char *kWildcardText = "*";                          // 0xda33f8
 
 } // namespace
 
 void cTSAppFW::LaunchExceptionUploader(uint8_t noUpload, uint8_t noLog, uint8_t esper)
 {
     Text path;
-    appinit::CommonImplSlot4(kOptionAppDirectory, Word(&path.s), 1, 0, 0xffffffff);
+    appinit::GetAppOptionText(kOptionAppDirectory, &path.s, 1, 0, 0xffffffff);
     path.s.mString.append("ExceptionUploader.exe");
     if (!cRZFile::PathExists(path.Face())) return;
     RZText::ConvertStringToString(path.Face(), path.Face(), -1);
@@ -1281,7 +1249,7 @@ void cTSAppFW::LaunchExceptionUploader(uint8_t noUpload, uint8_t noLog, uint8_t 
     arguments.s.mString.push_back('"');
     {
         Text logs;
-        appinit::CommonImplSlot4(kOptionLogs, Word(&logs.s), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionLogs, &logs.s, 1, 0, 0xffffffff);
         RZText::ConvertStringToString(logs.Face(), logs.Face(), -1);
         arguments.s.mString.append(logs.s.mString);
     }
@@ -1290,7 +1258,7 @@ void cTSAppFW::LaunchExceptionUploader(uint8_t noUpload, uint8_t noLog, uint8_t 
     // ORIGINAL-BUG: the original places "-noLog" / "-esper" at argv[2 + noUpload] with the raw byte, so a noUpload other
     // than 0 or 1 together with either of them writes past its five-entry argv. No caller does that (PreFrameworkInit
     // passes noLog = esper = 0, the others constants), so ours indexes as for 0 / 1 and stays in bounds.
-    const char *argv[5] = {path.s.ToChar(), arguments.s.ToChar(), noUpload == 1 ? "-noUpload" : nullptr, nullptr, nullptr};
+    const char *argv[6] = {path.s.ToChar(), arguments.s.ToChar(), noUpload == 1 ? "-noUpload" : nullptr, nullptr, nullptr, nullptr};
     int next = noUpload == 1 ? 3 : 2;
     if (noLog == 1) argv[next++] = "-noLog";
     if (esper == 1) argv[next] = "-esper";
@@ -1302,38 +1270,38 @@ void cTSAppFW::LaunchExceptionUploader(uint8_t noUpload, uint8_t noLog, uint8_t 
 
 void cTSAppFW::ReportFatal()
 {
-    static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine(); // asked, not used
-    if (!(mFlags264 & 1)) {
-        const char *caption = GameAddress<cRZString>(kAppCaption)->ToChar();
+    RZFramework()->CommandLine(); // asked, not used
+    if (!(mCrashFlags & 1)) {
+        const char *caption = winmain::AppCaptionString().ToChar();
         winmain::ShowFatalMessage(mString244.AsInterface()->ToChar(), caption);
     }
-    if (!(mFlags264 & 2)) LaunchExceptionUploader(0, 1, 0);
+    if (!(mCrashFlags & 2)) LaunchExceptionUploader(0, 1, 0);
 }
 
 void cTSAppFW::AddCrashData()
 {
-    mReporter.AddExtraData("Shutdown", (mFlags264 & 4) ? "1" : "0", 1);
+    mReporter.AddExtraData("Shutdown", (mCrashFlags & 4) ? "1" : "0", 1);
     alignas(appbase::cRZVersion) uint8_t versionMemory[sizeof(appbase::cRZVersion)];
     appbase::cRZVersion *version = reinterpret_cast<appbase::cRZVersion *>(versionMemory)->Construct();
     {
         Text host;
         // cRZVersion's host name (0x1c99d2, ret 8): GetComputerNameA, "localhost" when it fails and no default is given.
-        OriginalFunction<uint8_t(__thiscall *)(appbase::cRZVersion *, cRZString *, const cRZString *), 0x1c99d2>()(version, &host.s, nullptr);
+        version->GetHostName(&host.s, nullptr);
         mReporter.AddExtraData("HostName", host.s.mString.c_str(), 1);
         if (const uint32_t usage = appfw::ProcessPagefileUsage()) {
             Text memory;
             memory.Face().Sprintf("%uK", usage >> 10);
             mReporter.AddExtraData("MemoryUsage", memory.Face().ToChar(), 1);
         }
-        if (auto *state = As<ifaces::cITSGameStateController>(GetCachedSlot23())) {
+        if (auto *state = As<ifaces::cITSGameStateController>(GetGameStateController())) {
             if (ifaces::cITSNeighborhoodInfo *neighborhood = state->GetNeighborhoodInfo()) {
                 mReporter.AddExtraData("Neighborhood Name", As<cIGZString>(neighborhood->GetName())->ToChar(), 1);
                 mReporter.AddExtraData("Neighborhood Prefix", As<cIGZString>(neighborhood->GetFilePrefix())->ToChar(), 1);
             }
-            if (void *lot = VirtualCall<void *(__thiscall *)(void *), kStateSlotLot>(state))
-                mReporter.AddExtraData("Lot Name", NameOf<kLotSlotName>(lot), 1);
+            if (cITSLotInfo *lot = As<nTSSG::cITSGameStateControllerLots>(state)->GetLotInfo())
+                mReporter.AddExtraData("Lot Name", static_cast<cIGZString *>(lot->GetBaseName())->ToChar(), 1);
             if (ifaces::cITSFamily *family = state->GetActiveFamily())
-                mReporter.AddExtraData("Family Name", NameOf<kFamilySlotName>(family), 1);
+                mReporter.AddExtraData("Family Name", As<cITSFamily>(family)->GetName()->ToChar(), 1);
         }
     }
     version->Destruct();
@@ -1341,52 +1309,50 @@ void cTSAppFW::AddCrashData()
 
 void cTSAppFW::UnlockNeighborhoodFiles(cIGZString *neighborhood)
 {
-    cIGZCmdLine *commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
-    BoolValue setting{GameAddress<const void>(kAnyBoolVTable), 0};
+    cIGZCmdLine *commandLine = RZFramework()->CommandLine();
+    gz::AnyBoolean setting{0};
     bool found;
     {
-        GZServiceString name(GameAddress<const char>(kNoIffUnlockingText));
+        GZServiceString name(kNoIffUnlockingText);
         // The settings service (0x1cbaf3; used without a null test, as the original).
         LocalReference settings{QueryFrameworkService(kSettingsService, kSettingsIid)};
-        found = VirtualCall<uint8_t(__thiscall *)(void *, const void *, void *), 9>(settings.mObject, &name, &setting) != 0;
+        found = static_cast<cIGZPropertySetString *>(settings.mObject)->GetPropertyValue(&name, &setting);
         settings.Release(); // ScopedRef::ReleaseObject 0x1cbd79
     }
     bool noUnlocking = found && setting.mValue;
     // The same globals slot as Init's install-check skip lets the switch say it too.
-    if (VirtualCall<uint8_t(__thiscall *)(void *), kGlobalsSlotSkipInstallCheck>(GetCachedSingleton()) &&
-        SwitchPresent(commandLine, GameAddress<const char>(kNoIffUnlockingText)))
+    if (static_cast<cITSGlobals *>(TSGlobals())->TestingCheatsEnabled() &&
+        SwitchPresent(commandLine, kNoIffUnlockingText))
         noUnlocking = true;
     if (noUnlocking) return;
 
-    void *packages = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
+    auto *packages = As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
     Text directory; // lives to the end, as the original's
     {
         // The neighbourhood's directory (0xc0b314: the neighbourhoods option, the name, a separator).
-        OriginalFunction<uint8_t(__cdecl *)(cIGZString *, cIGZString *, uint32_t, uint32_t), 0xc0b314>()(neighborhood, &directory.Face(), 1,
-                                                                                                        0xffffffff);
+        BuildNeighborhoodPath(static_cast<const cIGZString *>(neighborhood), &directory.Face(), true, -1);
         alignas(::DirectoryScan) uint8_t scanMemory[sizeof(::DirectoryScan)];
         ::DirectoryScan *scan = DirectoryScanAdapters::Construct(scanMemory, nullptr, &directory.s, true, false, false);
         {
-            Text pattern(GameAddress<const char>(kWildcardText));
+            Text pattern(kWildcardText);
             const uint32_t count = scan->mCount;
             for (uint32_t i = 0; i < count; ++i) {
                 dscan::Entry *entry = DirectoryScanAdapters::EntryAt(scan, nullptr, i);
                 if (!entry) continue;
                 // The wildcard match (0x9cce18, case-insensitive).
-                if (!OriginalFunction<uint8_t(__cdecl *)(const cIGZString *, const cIGZString *, uint32_t), 0x9cce18>()(
-                        entry->mName.AsInterface(), &pattern.Face(), 0))
+                if (!RZWildcard::MatchCaseString(entry->mName.AsInterface(), &pattern.Face(), 0))
                     continue;
                 Text path;
                 DirectoryScanAdapters::FullPath(entry, nullptr, &path.s);
-                VirtualCall<uint8_t(__thiscall *)(void *, cIGZString *), kPackagesSlotUnlock>(packages, &path.Face());
+                packages->ReopenSegmentsForPath(&path.Face());
             }
         }
         DirectoryScanAdapters::Destruct(scan, nullptr);
     }
     Text manager;
-    appinit::CommonImplSlot4(kOptionNeighborhoods, Word(&manager.s), 1, 0, 0xffffffff);
+    appinit::GetAppOptionText(kOptionNeighborhoods, &manager.s, 1, 0, 0xffffffff);
     manager.s.mString.append("NeighborhoodManager.package");
-    VirtualCall<uint8_t(__thiscall *)(void *, cIGZString *), kPackagesSlotUnlock>(packages, &manager.Face());
+    packages->ReopenSegmentsForPath(&manager.Face());
 }
 
 // ---- adapters

@@ -20,25 +20,25 @@ constexpr uintptr_t kLightRecordMask = ~static_cast<uintptr_t>(sizeof(LightRecor
 void cDisplayList::GrowLights(uint32_t count)
 {
     // The block the current list points into (none while no light is in use).
-    const uintptr_t oldData = mCount54 ? reinterpret_cast<uintptr_t>(mRecords58.data()) : 0;
-    const size_t oldSize = mRecords58.size();
-    mRecords58.resize(count);
+    const uintptr_t oldData = mLightCount ? reinterpret_cast<uintptr_t>(mLightRecords.data()) : 0;
+    const size_t oldSize = mLightRecords.size();
+    mLightRecords.resize(count);
     // A new record's frames start with every flag (the original's record constructor sets only these two words).
-    for (size_t i = oldSize; i < mRecords58.size(); ++i)
-        mRecords58[i].mFrame.mUnknown0 = mRecords58[i].mInverse.mUnknown0 = kNewFrameFlags;
-    const uintptr_t newData = reinterpret_cast<uintptr_t>(mRecords58.data());
+    for (size_t i = oldSize; i < mLightRecords.size(); ++i)
+        mLightRecords[i].mFrame.mFlags = mLightRecords[i].mInverse.mFlags = kNewFrameFlags;
+    const uintptr_t newData = reinterpret_cast<uintptr_t>(mLightRecords.data());
     if (newData == oldData) return;
     // Each pointer keeps its record's offset, rounded down to a whole record.
-    for (int32_t i = 0; i < static_cast<int32_t>(mCount64); ++i) {
-        const uintptr_t pointer = reinterpret_cast<uintptr_t>(mWords68[i]);
-        mWords68[i] = reinterpret_cast<LightRecord *>(((pointer - oldData) & kLightRecordMask) + newData);
+    for (int32_t i = 0; i < static_cast<int32_t>(mCurrentLightCount); ++i) {
+        const uintptr_t pointer = reinterpret_cast<uintptr_t>(mCurrentLights[i]);
+        mCurrentLights[i] = reinterpret_cast<LightRecord *>(((pointer - oldData) & kLightRecordMask) + newData);
     }
 }
 
 void cDisplayList::AddLight(cILight *light, const AffineTransform3 *frame)
 {
     Pass *const pass = mPassStack.back();
-    cILightRefNode *const node = static_cast<cILightRefNode *>(pass->mEntriesB[mWords84[1]].mObject);
+    cILightRefNode *const node = static_cast<cILightRefNode *>(pass->mEntriesB[mLightEntryIndex].mObject);
     uint32_t layerState[2];
     node->GetLayerState(layerState);
     if (!pass->Shows(layerState)) return;
@@ -49,21 +49,21 @@ void cDisplayList::AddLight(cILight *light, const AffineTransform3 *frame)
 
     if (type == kAmbientLight) {
         // The list only grows: records past the count are kept for reuse.
-        if (mCount74 == mRecords78.size()) mRecords78.resize(mCount74 + 1);
-        AmbientRecord &record = mRecords78[mCount74];
+        if (mAmbientCount == mAmbientRecords.size()) mAmbientRecords.resize(mAmbientCount + 1);
+        AmbientRecord &record = mAmbientRecords[mAmbientCount];
         record.mLight = light;
         record.mLayerState[0] = layerState[0];
         record.mLayerState[1] = layerState[1];
         record.mFlag = flag;
         record.mCurrent = current;
-        ++mCount74;
-        if (current) ++mWords84[0];
+        ++mAmbientCount;
+        if (current) ++mCurrentAmbientCount;
         return;
     }
 
-    if (mRecords58.size() < mCount54 + 1) GrowLights(mCount54 + 1);
-    node->SetWord78(static_cast<int32_t>(mCount54));
-    LightRecord &record = mRecords58[mCount54];
+    if (mLightRecords.size() < mLightCount + 1) GrowLights(mLightCount + 1);
+    node->SetListIndex(static_cast<int32_t>(mLightCount));
+    LightRecord &record = mLightRecords[mLightCount];
     record.mLight = light;
     record.mNode = node;
     record.mType = type;
@@ -75,10 +75,10 @@ void cDisplayList::AddLight(cILight *light, const AffineTransform3 *frame)
     nGZCompGeom::FramePlacement inverse;
     std::memcpy(&inverse, frame, sizeof inverse);
     record.mInverse = *inverse.Invert();
-    ++mCount54;
+    ++mLightCount;
     if (!record.mCurrent) return;
-    if (mWords68.size() < mCount64 + 1) mWords68.resize(mCount64 + 1);
-    mWords68[mCount64++] = &record;
+    if (mCurrentLights.size() < mCurrentLightCount + 1) mCurrentLights.resize(mCurrentLightCount + 1);
+    mCurrentLights[mCurrentLightCount++] = &record;
 }
 
 } // namespace nGZSceneGraph

@@ -2,6 +2,8 @@
 // two that move an object through the original's placement function 0x7e8c60 (49, 68) and the two with single-precision arithmetic
 // (62, 66). Recording-fake world (tests/simantics_gsc_world.h). 0x7e8c60 (cdecl, seven stack words: object, block, position address,
 // two floats, two words) is redirected to a logging stand-in that logs what it is handed (block bytes, position, floats).
+#include "code_patch.h"
+#include "world/ObjectPlacement.h"
 #include "simantics_gsc_world.h"
 
 using namespace gscw;
@@ -91,7 +93,7 @@ std::vector<TypeSpec> Types()
 void RunCase(difftest::Context &ctx, int which, const std::vector<std::vector<int32_t>> &pools)
 {
     Setup(ctx, Types());
-    CodePatch patchPlace(ctx, 0x7e8c60, reinterpret_cast<void *>(&StubPlace));
+    shape::StandIn patchPlace{0x7e8c60u, &ObjectPlacement::Validate, &StubPlace};
     const Summary s = RunSeeds(ctx, which, 8000, "Frame", [&](uint32_t seed) {
         SetObjectFields("Context", nullptr, nullptr);
         RandomArgs(seed, pools);

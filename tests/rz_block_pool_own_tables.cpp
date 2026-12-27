@@ -1,22 +1,18 @@
-// The block pools' owned tables (lane VX, src/rz/RZBlockPool.size.cpp): the image-free program stores ts2_own_vt_da3c68 /
-// da3c74 / da3c80 / da3c8c where the hooked game stores the image's tables 0xda3c68 / 0xda3c74 / 0xda3c80 / 0xda3c8c.
-// Checked here: the owned statics are the image's tables in this build, each image slot is the RVA we name, and our
-// table holds, slot for slot, what the hooked game runs for that slot (the hook's replacement; _purecall for the
-// abstract bases' pure slots, the image's being the library's 0x8261ba). The pools' behaviour through these tables is
-// RZBlockPool_* (tests/rz_block_pool.cpp); RZBlockPool_Constructors below checks the table word each constructor stores.
+// The block pools' tables (src/rz/RZBlockPool.*): our compiler lays the four tables, the game's 0xda3c68 / 0xda3c74 /
+// 0xda3c80 / 0xda3c8c being their pairs (tests/vt_pairs.cpp). Checked here: each image slot is the RVA we name, the
+// hook of that RVA installs our region slot, and our tables hold _purecall for the abstract bases' slots (the image's
+// being the library's 0x8261ba) and our overrides for the pools'. The pools' behaviour is RZBlockPool_*
+// (tests/rz_block_pool.cpp); RZBlockPool_Constructors below checks the table word each constructor stores.
 #include "difftest.h"
 #include "game/game.h"
 #include "hook/hooks.h"
 #include "rz/RZBlockPool.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
 #include <random>
 
-extern "C" const void *ts2_own_vt_da3c68[2];
-extern "C" const void *ts2_own_vt_da3c74[2];
-extern "C" const void *ts2_own_vt_da3c80[2];
-extern "C" const void *ts2_own_vt_da3c8c[2];
 extern "C" int __cdecl _purecall();
 
 namespace {
@@ -30,29 +26,42 @@ const HookSpec *HookAt(uint32_t rva)
     return nullptr;
 }
 
-struct Table {
-    const char *name;
-    const void *owned;      // the owned static (the image's table in this build)
-    uint32_t rva;           // the image's table
-    const void *const *ours; // the image-free program's
-    uint32_t slots[2];      // the image's entries
+// A pool object's leading words, either side's.
+struct PoolWords {
+    const void *vtable;
+    struct {
+        void *head;
+        uint32_t size;
+    } partial, full;
+    uint32_t nextUnit;
+    void *current;
+    void *parent; // the small pool only
 };
 
 } // namespace
 
-DIFF_TEST(RZBlockPool_OwnTables, 0xda3c74)
+DIFF_TEST(RZBlockPool_Tables, 0xda3c74)
 {
+    using A = cRZSlabAllocatorAdapters;
     const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(0)));
-    const Table tables[] = {
-        {"large base", &ts2_rva_da3c68, 0xda3c68, ts2_own_vt_da3c68, {kPurecall, kPurecall}},
-        {"large", &ts2_rva_da3c74, 0xda3c74, ts2_own_vt_da3c74, {0x1be007, 0x1be216}},
-        {"small base", &ts2_rva_da3c80, 0xda3c80, ts2_own_vt_da3c80, {kPurecall, kPurecall}},
-        {"small", &ts2_rva_da3c8c, 0xda3c8c, ts2_own_vt_da3c8c, {0x1be01e, 0x1be22a}},
+    const struct {
+        const char *name;
+        uint32_t rva;            // the image's table
+        const void *const *ours; // ours
+        uint32_t slots[2];       // the image's entries
+        const void *hooks[2];    // what the hooks of those entries install (null: the base's pure slots)
+    } tables[] = {
+        {"large base", kRZSlabAllocatorLargeBaseVTable, static_cast<const void *const *>(A::LargeBaseVTable()), {kPurecall, kPurecall}, {}},
+        {"large", kRZSlabAllocatorLargeVTable, static_cast<const void *const *>(A::LargeVTable()), {0x1be007, 0x1be216},
+         {reinterpret_cast<const void *>(&A::LargeNewRegion), reinterpret_cast<const void *>(&A::LargeReleaseRegion)}},
+        {"small base", kRZSlabAllocatorSmallBaseVTable, static_cast<const void *const *>(A::SmallBaseVTable()), {kPurecall, kPurecall}, {}},
+        {"small", kRZSlabAllocatorSmallVTable, static_cast<const void *const *>(A::SmallVTable()), {0x1be01e, 0x1be22a},
+         {reinterpret_cast<const void *>(&A::SmallNewRegion), reinterpret_cast<const void *>(&A::SmallReleaseRegion)}},
     };
-    for (const Table &t : tables) {
+    for (const auto &t : tables) {
         const uint32_t *image = GameAddress<uint32_t>(t.rva);
         ++ctx.cases;
-        if (t.owned != static_cast<const void *>(image)) ctx.Fail("%s: the owned static is not the image's table", t.name);
+        if (!vtpair::IsTableOf(t.ours, vtpair::Side::Ours, t.rva)) ctx.Fail("%s: our table is not the pair of %x", t.name, t.rva);
         for (int i = 0; i < 2; ++i) {
             ++ctx.cases;
             if (image[i] - base != t.slots[i]) ctx.Fail("%s slot %d: the image's entry is %x", t.name, i, image[i] - base);
@@ -62,7 +71,7 @@ DIFF_TEST(RZBlockPool_OwnTables, 0xda3c74)
             }
             const HookSpec *h = HookAt(t.slots[i]);
             if (!h) ctx.Fail("%s slot %d: %x is not hooked", t.name, i, t.slots[i]);
-            else if (h->replacement != t.ours[i]) ctx.Fail("%s slot %d: ours is not what the hook of %x installs", t.name, i, t.slots[i]);
+            else if (h->replacement != t.hooks[i]) ctx.Fail("%s slot %d: the hook of %x installs another function", t.name, i, t.slots[i]);
         }
     }
     // The pools and their lock are the image's cells in this build.
@@ -77,17 +86,20 @@ DIFF_TEST(RZBlockPool_OwnTables, 0xda3c74)
 }
 
 // The three constructors (0x1bdd0e, 0x1bdce5, 0x1bdd4e) on each side, on the same random 0x20-byte object: the table
-// word each stores (the owned statics, the image's tables in this build), the parent, the search position, and the two
-// maps (empty: size 0, a head whose links point at itself; mCurrent is the partial map's head). The maps' heads are
-// freed afterwards (the process heap, the allocator both sides use).
+// word each stores (paired: the game's on the original side, ours on our side), the parent, the search position, and
+// the two maps (empty: size 0, a head whose links point at itself; mCurrent is the partial map's head). Our side runs
+// the functions the hook rows install. The maps' heads are freed afterwards (the process heap, both sides' allocator).
 DIFF_TEST(RZBlockPool_Constructors, 0x1bdd0e)
 {
     using Ctor0 = void *(__thiscall *)(void *);
     using Ctor1 = void *(__thiscall *)(void *, void *);
     const Ctor0 base = ctx.Original<Ctor0>(0x1bdd0e), smallBase = ctx.Original<Ctor0>(0x1bdce5);
     const Ctor1 smallCtor = ctx.Original<Ctor1>(0x1bdd4e);
-    // The tables each stores: the bases' (0xda3c68, 0xda3c80), and the small pool's 0xda3c8c.
-    const void *const kTables[3] = {&ts2_rva_da3c68, &ts2_rva_da3c80, &ts2_rva_da3c8c};
+    const auto ourBase = reinterpret_cast<Ctor0>(const_cast<uint8_t *>(&cRZSlabAllocatorLargeBase_Constructor));
+    const auto ourSmallBase = reinterpret_cast<Ctor0>(const_cast<uint8_t *>(&cRZSlabAllocatorSmallBase_Constructor));
+    const auto ourSmall = reinterpret_cast<Ctor1>(const_cast<uint8_t *>(&cRZSlabAllocatorSmall_Constructor));
+    // The game tables each stores: the bases' (0xda3c68, 0xda3c80), and the small pool's 0xda3c8c.
+    const uint32_t kTables[3] = {kRZSlabAllocatorLargeBaseVTable, kRZSlabAllocatorSmallBaseVTable, kRZSlabAllocatorSmallVTable};
     std::mt19937 rng(0xb10c);
     for (int run = 0; run < 60; ++run) {
         const int which = run % 3;
@@ -96,21 +108,19 @@ DIFF_TEST(RZBlockPool_Constructors, 0x1bdd0e)
         std::memcpy(b, a, sizeof(a));
         void *parent = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
         void *ra = which == 0 ? base(a) : which == 1 ? smallBase(a) : smallCtor(a, parent);
-        auto *pb = reinterpret_cast<RZBlockPool *>(b);
-        void *rb = which == 0 ? pb->ConstructBase() : which == 1 ? pb->ConstructSmallBase() : pb->ConstructSmall(static_cast<RZBlockPool *>(parent));
+        void *rb = which == 0 ? ourBase(b) : which == 1 ? ourSmallBase(b) : ourSmall(b, parent);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("constructor %d: returns", which);
-        const auto *pa = reinterpret_cast<const RZBlockPool *>(a);
-        if (pa->mVTable != pb->mVTable) ctx.Fail("constructor %d: table word %p / %p", which, pa->mVTable, pb->mVTable);
-        if (pb->mVTable != kTables[which]) ctx.Fail("constructor %d: not table %p", which, kTables[which]);
-        if (pa->mNextUnit != pb->mNextUnit || pa->mParent != pb->mParent) ctx.Fail("constructor %d: next / parent", which);
-        if (pa->mPartial[1] != 0 || pb->mPartial[1] != 0 || pa->mFull[1] != 0 || pb->mFull[1] != 0) ctx.Fail("constructor %d: map sizes", which);
-        if (pa->mCurrent != reinterpret_cast<void *>(static_cast<uintptr_t>(pa->mPartial[0])) ||
-            pb->mCurrent != reinterpret_cast<void *>(static_cast<uintptr_t>(pb->mPartial[0])))
+        const auto *pa = reinterpret_cast<const PoolWords *>(a), *pb = reinterpret_cast<const PoolWords *>(b);
+        if (!vtpair::Same(pa->vtable, pb->vtable)) ctx.Fail("constructor %d: table word %p / %p", which, pa->vtable, pb->vtable);
+        if (!vtpair::IsTableOf(pa->vtable, vtpair::Side::Original, kTables[which])) ctx.Fail("constructor %d: not table %x", which, kTables[which]);
+        if (pa->nextUnit != pb->nextUnit || pa->parent != pb->parent) ctx.Fail("constructor %d: next / parent", which);
+        if (pa->partial.size != 0 || pb->partial.size != 0 || pa->full.size != 0 || pb->full.size != 0) ctx.Fail("constructor %d: map sizes", which);
+        if (pa->current != pa->partial.head || pb->current != pb->partial.head)
             ctx.Fail("constructor %d: the search does not start at the partial map's head", which);
-        for (RZBlockPool *p : {reinterpret_cast<RZBlockPool *>(a), pb}) {
-            p->Partial().~RZRegionMap();
-            p->Full().~RZRegionMap();
+        for (const PoolWords *p : {pa, pb}) {
+            HeapFree(GetProcessHeap(), 0, p->partial.head);
+            HeapFree(GetProcessHeap(), 0, p->full.head);
         }
     }
 }

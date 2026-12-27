@@ -123,7 +123,7 @@ DIFF_TEST(TSPersistSystemIP_MakePathKey, 0x1e6e80)
     gCommon.vtable = gCommonVtable;
     adt::GlobalOverride<void *> common(ctx, appinit::kCommonImplCacheRva, &gCommon);
     adt::GlobalOverride<uint32_t> mask(ctx, appinit::kOptionMaskRva, 0);
-    shape::StandIn format(0x1ad6f7, &cRZString::Sprintf, &SprintfStand);
+    shape::StandIn format(0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &SprintfStand);
     auto original = ctx.Original<void(__thiscall *)(void *, const cRZString *, cRZString *)>(0x1e6e80);
     alignas(16) static uint8_t object[0x300];
     auto *ours = reinterpret_cast<cTSPersistSystem *>(object);
@@ -575,7 +575,7 @@ DIFF_TEST(TSPersistSystemIP_SaveChangeRecords, 0x1dedf0)
             gRecord = Obj{gRecordVTable, 800, 1};
             gStore = Obj{gStoreVTable, 700, 1};
             std::memset(block, 0, sizeof(block));
-            system->mField84 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&gStore));
+            system->mDefaultSegment = reinterpret_cast<cIGZPersistDBSegment *>(&gStore);
             system->mHasChangeRecords = static_cast<uint8_t>(rng() % 6 ? 1 : 0);
             auto *table = new (&system->mChangeRecords) Table();
             std::vector<std::unique_ptr<Obj>> objects;
@@ -584,11 +584,11 @@ DIFF_TEST(TSPersistSystemIP_SaveChangeRecords, 0x1dedf0)
                 ChangeRecordSet &records = table->try_emplace(0x7f000000u + rng() % 40).first->second;
                 const uint32_t entries = rng() % 5;
                 for (uint32_t e = 0; e < entries; ++e) {
-                    ChangeRecordEntry &entry = records.mRecords[ChangeRecordKey{{rng() % 3, 0, rng() % 4, e}}];
+                    ChangeRecordEntry &entry = records.mRecords[cGZPersistResourceKey{rng() % 3, 0, rng() % 4, e}];
                     entry.changeId = rng() % 9;
                     if (!entry.record.object && rng() % 5) {
                         objects.emplace_back(new Obj{gObjVTable, static_cast<uint32_t>(objects.size()), 1});
-                        entry.record.object = objects.back().get();
+                        entry.record.object = reinterpret_cast<cRZVariant *>(objects.back().get());
                     }
                 }
                 records.mChanged = static_cast<uint8_t>(rng() % 3 ? 1 : 0);
@@ -1297,7 +1297,7 @@ void Teardown(uint8_t *block)
 DIFF_TEST(TSPersistSystemIP_ParkOpenSegments, 0x1ea760)
 {
     using namespace groups;
-    static_assert(offsetof(cTSPersistSystem, mSegmentsBegin) == 0xd4 && offsetof(cTSPersistSystem, mNamedMap) == 0xf4 &&
+    static_assert(offsetof(cTSPersistSystem, mSegments) == 0xd4 && offsetof(cTSPersistSystem, mNamedMap) == 0xf4 &&
                       offsetof(cTSPersistSystem, mMap178) == 0x178 && offsetof(cTSPersistSystem, mMap198) == 0x198,
         "fields");
     Setup setup;
@@ -1319,7 +1319,7 @@ DIFF_TEST(TSPersistSystemIP_ParkOpenSegments, 0x1ea760)
             World world;
             groups::Build(block, world, rng, alloc);
             park::Build(block, world, rng, alloc, emplace);
-            const size_t listed = system->mSegmentsEnd - system->mSegmentsBegin;
+            const size_t listed = system->mSegments.size();
             const size_t keptBefore = reinterpret_cast<park::KeptTable *>(block + 0x178)->size();
             const size_t namedBefore = reinterpret_cast<park::NamedTable *>(block + 0xf4)->size();
             const size_t groupsBefore = reinterpret_cast<GroupTable *>(block + 0x114)->size();
@@ -1367,13 +1367,13 @@ DIFF_TEST(TSPersistSystemIP_RelistParkedSegments, 0x1e9eb0)
             World world;
             groups::Build(block, world, rng, alloc);
             park::Build(block, world, rng, alloc, emplace);
-            const size_t listed = system->mSegmentsEnd - system->mSegmentsBegin;
+            const size_t listed = system->mSegments.size();
             const size_t kept = reinterpret_cast<park::KeptTable *>(block + 0x178)->size();
             if (side == 0) original(system);
             else system->RelistParkedSegments();
             results[side] = gCalls + park::Dump(block, world);
             if (side == 0) {
-                const size_t added = (system->mSegmentsEnd - system->mSegmentsBegin) - listed;
+                const size_t added = system->mSegments.size() - listed;
                 relisted += static_cast<uint32_t>(added);
                 skipped += static_cast<uint32_t>(kept - added);
                 if (gCalls.find("grow(") != std::string::npos) ++grown;
@@ -1420,6 +1420,7 @@ struct Obj {
 uint32_t gStep;
 uint32_t gSegId;
 uint32_t gFilterVTable; // the image's 0xda5d08
+uint32_t gOurFilterVTable; // ts::TypeGroupKeyFilter's vtable
 uint32_t __fastcall AddRef(Obj *self, void *)
 {
     gCalls += "+" + std::to_string(self->id) + " ";
@@ -1440,7 +1441,8 @@ uint32_t __fastcall SegId(Obj *, void *)
 }
 uint32_t __fastcall SegKeys(Obj *, void *, ServiceBlockVector *keys, const uint32_t *filter)
 {
-    gCalls += "keys(" + std::to_string(filter[0] == gFilterVTable) +
+    const bool vtOk = filter[0] == gFilterVTable || filter[0] == gOurFilterVTable;
+    gCalls += "keys(" + std::to_string(vtOk) +
               "," + std::to_string(filter[1]) + "," + std::to_string(filter[2]) + "," + std::to_string(filter[3]) + ") ";
     const uint32_t n = Roll(1) % 5;
     if (n) {
@@ -1513,6 +1515,23 @@ void __cdecl LoggingDelete(void *p, size_t n)
 {
     if (n == 0x20 || n == 0x10) gCalls += "del" + std::to_string(n) + " ";
     ::operator delete(p);
+}
+// Our sized ::operator delete, the same log while the function under test runs: a string ours builds carries our own
+// table (a vtable pair, tests/vt_pairs.h), whose Release ends in our delete, not the game's. Frees as our delete does
+// (operator new's blocks are the CRT heap's), so it never re-enters itself.
+bool gLogOurDeletes = false;
+void __cdecl LoggingOurDelete(void *p, size_t n)
+{
+    if (gLogOurDeletes && (n == 0x20 || n == 0x10)) {
+        gLogOurDeletes = false; // the log's own frees are not the call's
+        gCalls += "del" + std::to_string(n) + " ";
+        gLogOurDeletes = true;
+    }
+    std::free(p);
+}
+void *OurSizedDelete()
+{
+    return reinterpret_cast<void *>(static_cast<void (*)(void *, size_t)>(&::operator delete));
 }
 uint32_t __fastcall ItsRegister(void *, void *, Obj *segment)
 {
@@ -1594,11 +1613,16 @@ std::string Dump(const Names &names)
 DIFF_TEST(TSPersistSystemIP_LoadResourceNames, 0x1e8fd0)
 {
     using namespace names;
-    static_assert(offsetof(cTSPersistSystem, mTreeHead) == 0x1b8, "+0x1b8");
+    static_assert(offsetof(cTSPersistSystem, mResourceNames) == 0x1b8, "+0x1b8");
     groups::Setup setup;
     Install();
     shape::CodePatch loggingDelete(0x824624u, reinterpret_cast<const void *>(&LoggingDelete));
+    shape::CodePatch loggingOurDelete(OurSizedDelete(), reinterpret_cast<const void *>(&LoggingOurDelete));
     gFilterVTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(0xda5d08)));
+    {
+        ts::TypeGroupKeyFilter probe(0, 0);
+        gOurFilterVTable = *reinterpret_cast<const uint32_t *>(&probe);
+    }
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x1e8fd0);
     alignas(16) static uint8_t block[sizeof(cTSPersistSystem)];
     auto *system = reinterpret_cast<cTSPersistSystem *>(block);
@@ -1612,7 +1636,9 @@ DIFF_TEST(TSPersistSystemIP_LoadResourceNames, 0x1e8fd0)
             std::mt19937 rng(seed * 2891336453u + 3);
             std::memset(block, 0, sizeof(block));
             Names *table = Build(block, rng);
+            gLogOurDeletes = true;
             const uint8_t r = side == 0 ? original(system, &gSegment) : system->LoadResourceNames(&gSegment);
+            gLogOurDeletes = false;
             results[side] = gCalls + "| " + std::to_string(r) + Dump(*table);
             if (side == 0) {
                 if (gCalls.find("keys(") != std::string::npos && gCalls.find("read(") == std::string::npos && !r) ++unlisted;
@@ -1640,6 +1666,10 @@ DIFF_TEST(TSPersistSystemIP_SaveResourceNames, 0x1ea4f0)
     Install();
     shape::CodePatch loggingDelete(0x824624u, reinterpret_cast<const void *>(&LoggingDelete));
     gFilterVTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(0xda5d08)));
+    {
+        ts::TypeGroupKeyFilter probe(0, 0);
+        gOurFilterVTable = *reinterpret_cast<const uint32_t *>(&probe);
+    }
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, void *)>(0x1ea4f0);
     alignas(16) static uint8_t block[sizeof(cTSPersistSystem)];
     auto *system = reinterpret_cast<cTSPersistSystem *>(block);
@@ -1664,7 +1694,7 @@ DIFF_TEST(TSPersistSystemIP_SaveResourceNames, 0x1ea4f0)
             uint8_t r;
             if (side == 0) r = original(system, &gSegment);
             else if (seed % 2) r = system->SaveResourceNames(&gSegment);
-            else r = system->cTSPersistSystem::vf168_56(&gSegment);
+            else r = system->cTSPersistSystem::SaveSegmentResourceNames(&gSegment);
             results[side] = gCalls + "| " + std::to_string(r) + Dump(*table);
             if (side == 0) {
                 if (!has) ++absent;
@@ -1684,7 +1714,7 @@ DIFF_TEST(TSPersistSystemIP_SaveResourceNames, 0x1ea4f0)
 // SaveGroupMap 0x1ea190. The world: mMap154 (+0x154) as above (0..5 path entries with words and 0..6 values, some
 // tables filled further), the cTSAppCommonImpl fake of the MakePathKey test answering the user folder (or not, or
 // without writing it), the framework global (0x10c9378) a fake whose slot 21 logs, the COM director's framework object
-// (0x1ae18d and ours: GetDirectorFrameworkObject, a stand-in on both sides) a fake whose slot 3 makes a packed-file fake
+// (0x1ae18d and ours: GZCOM, a stand-in on both sides) a fake whose slot 3 makes a packed-file fake
 // or fails, the packed file (slots 3, 5 Open, 9 Close, 12 SetPath, 22 OpenRecord logged; Open and OpenRecord failing
 // for some, OpenRecord handing a record out anyway for some), its record (QueryInterface 0xc56b8f08 always answering:
 // the original faults without a stream) and stream (slots 37 and 48 logged). The cRZFileName setters 0x1c8a65 and
@@ -1816,9 +1846,9 @@ DIFF_TEST(TSPersistSystemIP_SaveGroupMap, 0x1ea190)
     adt::GlobalOverride<void *> common(ctx, appinit::kCommonImplCacheRva, &gCommon);
     adt::GlobalOverride<void *> framework(ctx, 0x10c9378, &gFramework);
     groups::Setup setup;
-    shape::StandIn director(0x1ae18d, &GetDirectorFrameworkObject, &DirectorStand);
-    shape::CodePatch setFolder(0x1c8a65u, reinterpret_cast<const void *>(&SetFolderStand));
-    shape::CodePatch setName(0x1c8b5fu, reinterpret_cast<const void *>(&SetNameStand));
+    shape::StandIn director(0x1ae18d, &GZCOM, &DirectorStand);
+    shape::StandIn setFolder(0x1c8a65u, &cRZFileName::SetDrivePath, &SetFolderStand);
+    shape::StandIn setName(0x1c8b5fu, &cRZFileName::SetFileName, &SetNameStand);
     shape::StandIn fullPath(0x1c882a, &cRZFileName::GetFullPath, &FullPathStand);
     gFrameworkVTable[21] = reinterpret_cast<void *>(&FrameworkCmdLine);
     gDirectorVTable[3] = reinterpret_cast<void *>(&Create);
@@ -1917,8 +1947,10 @@ uintptr_t gTexts[3];
 uint32_t __fastcall Its44(void *, void *, uint32_t mask, const char *text)
 {
     int which = -1;
-    for (int i = 0; i < 3; ++i)
-        if (reinterpret_cast<uintptr_t>(text) == gTexts[i]) which = i;
+    if (text) {
+        for (int i = 0; i < 3; ++i)
+            if (std::strcmp(text, reinterpret_cast<const char *>(gTexts[i])) == 0) which = i;
+    }
     gCalls += "its44(" + std::to_string(mask) + ",#" + std::to_string(which) + ") ";
     return 0x4401;
 }

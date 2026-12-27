@@ -1,0 +1,12 @@
+# Load Belladonna Cove, then post the "lot removing" message (0xaf, data1 = lot 6) at a fixed framework tick:
+# every handler of it runs (neighbourhood, terrain, family manager, sim system, lot imposters) without real
+# input. For the TS2_ESPCHECK and TS2_SLOTTRACE builds (a manual session crashed in one of these handlers).
+start; wait:35
+ctl:atframe 4200 post 0xaf 6
+click:1004,660; wait:5        # Belladonna Cove thumbnail
+click:1216,1022; wait:80      # Play
+click:1272,858; wait:8        # OK on the "expansion packs have no neighbourhood" notice
+click:1280,962                # close the welcome album
+until:control: post done,400
+wait:20
+log; stop

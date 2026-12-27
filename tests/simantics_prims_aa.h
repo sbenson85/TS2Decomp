@@ -14,6 +14,7 @@
 #include "simantics/PrimAA.h"
 #include "simantics/PrimAACommon.h"
 #include "ts_string_fake.h"
+#include "scoped_before_run.h"
 
 #include <windows.h>
 
@@ -199,6 +200,7 @@ constexpr int kTextCount = sizeof(kTexts) / sizeof(kTexts[0]);
 
 // ---- the argument description ------------------------------------------------------------------------------------------
 //   V  a value (pointers into the world are normalised)
+//   8  a uint8_t / bool parameter (low byte logged; Win32 x86 leaves upper 24 stack-slot bits unspecified)
 //   S  const char *: logged by content
 //   s  std::string *: logged by content
 //   C  cRZString *: logged by content
@@ -221,6 +223,7 @@ constexpr int WordsOf(char k)
 }
 
 bool gLive = false;
+bool gRunningOriginal = false;
 
 uint32_t Run(void *self, int slot, const char *kinds, const uint32_t *a, int words)
 {
@@ -248,6 +251,9 @@ uint32_t Run(void *self, int slot, const char *kinds, const uint32_t *a, int wor
         switch (*k) {
         case 'V':
             gTrace.push_back(Norm(a[i++]));
+            break;
+        case '8':
+            gTrace.push_back(a[i++] & 0xffu);
             break;
         case 'S':
             LogString(reinterpret_cast<const char *>(static_cast<uintptr_t>(a[i++])));
@@ -310,15 +316,20 @@ uint32_t Run(void *self, int slot, const char *kinds, const uint32_t *a, int wor
             break;
         }
         case 'v': {
-            // A ShortVec the handler built on its stack: the fake fills it with scripted shorts through our push_back.
-            primAA::ShortVec *shorts = reinterpret_cast<primAA::ShortVec *>(static_cast<uintptr_t>(a[i++]));
-            gTrace.push_back(shorts ? 1u : 0u);
-            if (shorts) {
+            // Mode-7 discriminator output vector: the original 0x5805c0 destroys a ShortVec through the allocator
+            // service, while our PrimAA70 passes std::vector<uint16_t> to match cITSEffectsExtension::CollectDiscriminators.
+            void *vecPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(a[i++]));
+            gTrace.push_back(vecPtr ? 1u : 0u);
+            if (vecPtr) {
                 const uint32_t n = Scripted(self, OutKey(kOutByte, slot, argIndex)) % 6;
                 gTrace.push_back(n);
                 for (uint32_t e = 0; e < n; ++e) {
                     const int16_t v = static_cast<int16_t>(Mix(Scripted(self, OutKey(kOutByte, slot, argIndex)), e, 0x77));
-                    shorts->PushBack(v);
+                    if (gRunningOriginal) {
+                        static_cast<primAA::ShortVec *>(vecPtr)->PushBack(v);
+                    } else {
+                        static_cast<std::vector<uint16_t> *>(vecPtr)->push_back(static_cast<uint16_t>(v));
+                    }
                 }
             }
             break;
@@ -596,8 +607,10 @@ Trial Try(World &w, uint32_t seed, Build build, Orig original, Ours ours, bool c
 {
     Trial t;
     build(w, seed);
+    gRunningOriginal = true;
     t.oa = RunWorld(w, [&](World &x) { return original(x.obj, &x.fk[1], x.param); });
     build(w, seed);
+    gRunningOriginal = false;
     t.ob = RunWorld(w, [&](World &x) { return ours(x.obj, &x.fk[1], x.param); });
     t.bad = t.oa.thrown != t.ob.thrown || t.oa.trace != t.ob.trace || t.oa.state != t.ob.state ||
             (compareRet && t.oa.thrown < 0 && t.oa.ret != t.ob.ret);

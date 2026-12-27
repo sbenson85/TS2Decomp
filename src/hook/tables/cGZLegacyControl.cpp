@@ -59,7 +59,7 @@ const HookSpec kHooks[] = {
     {"cGZLegacyControl_ApplyGridProperties", 0x867920, 32, 0xb5ad3013, &ApplyGridProperties},
     {"cGZLegacyControl_ApplyTreeViewProperties", 0x86c19e, 32, 0x997ad0d4, &ApplyTreeViewProperties},
     {"cGZLegacyControl_ParseGridCell", 0x863ba3, 32, 0xb7f7f0a1, reinterpret_cast<void *>(&ParseGridCell)},
-    {"cGZLegacyControl_ConstructGridMatrix", 0x85d3bc, 32, 0x69f5393a, reinterpret_cast<void *>(&legacygrid::ConstructGridMatrix)},
+    {"cGZLegacyControl_ConstructGridMatrix", 0x85d3bc, 32, 0x69f5393a, reinterpret_cast<void *>(&legacygrid::CellMatrix::Construct)},
     {"cGZLegacyControl_GridMatrixSetCell", 0x8640a4, 32, 0x81211d24, MemberAddress(&legacygrid::CellMatrix::Set)},
     {"cGZLegacyControl_GridMatrixSetEntry", 0x86422c, 32, 0x9502eaf7, MemberAddress(&legacygrid::LineMatrix::Set)},
     {"cGZLegacyControl_CellMatrixDestroy", 0x85d901, 32, 0x63199c11, reinterpret_cast<void *>(&legacygrid::CellMatrix::Destroy)},

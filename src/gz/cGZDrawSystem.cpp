@@ -13,11 +13,10 @@
 #include "gz/cIGZFrameWork.h"
 #include "gz/cRZCursor.h" // GetGraphicSystem
 #include "ifaces/cIGZGraphicSystem.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 
 namespace {
 
-cIGZFrameWork *Framework() { return static_cast<cIGZFrameWork *>(GetServiceObject()); }
 
 // The bytes a buffer's pixels take: bytes per pixel times its bounds' width and height (32-bit wrap, as the original).
 uint32_t BufferBytes(cIGZBuffer *buffer)
@@ -86,13 +85,13 @@ bool cGZDrawSystem::Init()
 {
     const FactoryRef factory(new cGZDrawContextRenderToBufferFactory);
     mFactories.push_back(factory);
-    Framework()->AddToTick(this);
+    RZFramework()->AddToTick(this);
     return true;
 }
 
 bool cGZDrawSystem::Shutdown()
 {
-    Framework()->RemoveFromTick(this);
+    RZFramework()->RemoveFromTick(this);
     return true;
 }
 
@@ -294,7 +293,7 @@ void cGZDrawSystem::GetTransientBufferUsage(uint32_t *count, uint32_t *ready, ui
     mLock.Unlock();
 }
 
-bool cGZDrawSystem::vf18(uint32_t, uint32_t) { return false; }
+bool cGZDrawSystem::UnidentifiedSlot18(uint32_t *, uint32_t *) { return false; }
 void cGZDrawSystem::SetFlag(bool value) { mFlag = value; }
 bool cGZDrawSystem::GetFlag() { return mFlag; }
 

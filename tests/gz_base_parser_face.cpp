@@ -62,12 +62,12 @@ DIFF_TEST(cBaseParser_QueryInterface, 0xb05940)
                 Compare(
                     ctx, what, [&](Side &s) { Put(s, 0xc, count); },
                     [&](Side &s) {
-                        const uint32_t r = CallFace<uint8_t>(ctx.image.At(0xb05940), s.parser->UnknownFace(), iid, withOut ? &outA : nullptr);
+                        const uint32_t r = CallFace<uint8_t>(ctx.image.At(0xb05940), s.parser->GZUnknownFace(), iid, withOut ? &outA : nullptr);
                         s.extra = "out=" + Word(outA);
                         return r;
                     },
                     [&](Side &s) {
-                        const uint32_t r = CallFace<uint8_t>(Ours(&cBaseParserAdapters::QueryInterface), s.parser->UnknownFace(), iid, withOut ? &outB : nullptr);
+                        const uint32_t r = CallFace<uint8_t>(Ours(&cBaseParserAdapters::QueryInterface), s.parser->GZUnknownFace(), iid, withOut ? &outB : nullptr);
                         s.extra = "out=" + Word(outB);
                         return r;
                     });
@@ -81,8 +81,8 @@ DIFF_TEST(cBaseParser_AddRef, 0xaff100)
     for (uint32_t count : {0u, 1u, 41u, 0xffffffffu}) {
         Compare(
             ctx, "AddRef", [&](Side &s) { Put(s, 0xc, count); },
-            [&](Side &s) { return CallFace<uint32_t>(ctx.image.At(0xaff100), s.parser->UnknownFace()); },
-            [&](Side &s) { return CallFace<uint32_t>(Ours(&cBaseParserAdapters::AddRef), s.parser->UnknownFace()); });
+            [&](Side &s) { return CallFace<uint32_t>(ctx.image.At(0xaff100), s.parser->GZUnknownFace()); },
+            [&](Side &s) { return CallFace<uint32_t>(Ours(&cBaseParserAdapters::AddRef), s.parser->GZUnknownFace()); });
     }
 }
 
@@ -101,13 +101,13 @@ DIFF_TEST(cBaseParser_Release, 0xb05c50)
                 Put(s, 0, Addr(primary.slots));
             },
             [&](Side &s) {
-                const uint32_t r = CallFace<uint32_t>(ctx.image.At(0xb05c50), s.parser->UnknownFace());
+                const uint32_t r = CallFace<uint32_t>(ctx.image.At(0xb05c50), s.parser->GZUnknownFace());
                 s.extra = "vt=" + Word(Get(s, 0));
                 Put(s, 0, saved[0]);
                 return r;
             },
             [&](Side &s) {
-                const uint32_t r = CallFace<uint32_t>(Ours(&cBaseParserAdapters::Release), s.parser->UnknownFace());
+                const uint32_t r = CallFace<uint32_t>(Ours(&cBaseParserAdapters::Release), s.parser->GZUnknownFace());
                 s.extra = "vt=" + Word(Get(s, 0));
                 Put(s, 0, saved[0]);
                 return r;
@@ -620,10 +620,12 @@ DIFF_TEST(cBaseParser_MoveCountedPointers, 0xafcc10)
         void **ra = orig(a + from, a + to, a + dest);
         const std::string la = Describe(gCalls);
         gCalls.clear();
-        void **rb = nGZCommandParser::MoveCountedPointers(b + from, b + to, b + dest);
+        // Ours on the same words as held definitions (a DefinitionRef is the pointer).
+        auto *held = reinterpret_cast<nGZCommandParser::DefinitionRef *>(b);
+        nGZCommandParser::DefinitionRef *rb = nGZCommandParser::MoveCountedPointers(held + from, held + to, held + dest);
         const std::string lb = Describe(gCalls);
         ++ctx.cases;
-        if (ra - a != rb - b || la != lb || std::memcmp(a, b, sizeof(a)) != 0)
-            ctx.Fail("round %d: result %d/%d calls\n  %s\n  %s", round, static_cast<int>(ra - a), static_cast<int>(rb - b), la.c_str(), lb.c_str());
+        if (ra - a != rb - held || la != lb || std::memcmp(a, b, sizeof(a)) != 0)
+            ctx.Fail("round %d: result %d/%d calls\n  %s\n  %s", round, static_cast<int>(ra - a), static_cast<int>(rb - held), la.c_str(), lb.c_str());
     }
 }

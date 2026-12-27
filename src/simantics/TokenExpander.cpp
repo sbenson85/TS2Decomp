@@ -21,7 +21,7 @@ cTSObject *TokenObject::FindObject(int16_t id) const
 {
     TokenObjectTableOwner *const owner = mObjectTableOwner;
     if (id <= 0) return nullptr;
-    const int32_t count = static_cast<int32_t>(reinterpret_cast<intptr_t>(owner->mLast) - reinterpret_cast<intptr_t>(owner->mFirst)) >> 2;
+    const int32_t count = static_cast<int32_t>(owner->mLast - owner->mFirst);
     if (static_cast<uint32_t>(id) > static_cast<uint32_t>(count)) return nullptr;
     void *const entry = owner->mFirst[id - 1];
     if (!entry) return nullptr;
@@ -32,7 +32,7 @@ namespace tokens {
 
 void *GetSecondLanguageService()
 {
-    return CachedServiceGetter<kSecondLanguageCacheRva, appinit::kLanguageServiceFirstId, appinit::kLanguageServiceSecondId>();
+    return CachedServiceGetter<ts2_rva_10cc2dc, appinit::kLanguageServiceFirstId, appinit::kLanguageServiceSecondId>();
 }
 
 // ---- the pieces ---------------------------------------------------------------------------------------------------

@@ -23,7 +23,7 @@ bool cPartitionNodeImpl::IsKindOf(uint32_t iid) { return iid == kIid || cBounded
 cPersistTypeInfo *cPartitionNodeImpl::GetTypeInfo(cPersistTypeInfo *out)
 {
     out->mName = NewTypeName("cPartitionNode");
-    out->mWord4 = kTypeWord4;
+    out->mTypeId = kTypeWord4;
     out->mVersion = kVersion;
     return out;
 }

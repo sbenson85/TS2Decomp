@@ -13,8 +13,10 @@
 //   cUnitIterator                 vtable, count, a uint16 value: Get is the value, Next / Previous / Advance / At add to it
 //                                 (16 bits). Vtable 0xe73384, 10 slots: no destructor slot, Release frees it (12 bytes).
 // Only the container stores the vtables of cVector<4>'s (0xe734f0), the null one (0xe73580) and cUnitIterator (0xe73384);
-// the other MemPtr vtables are also stored by game code outside this class (0xa8b6e0, 0xce4590, 0xd005e0, 0xd02610), so
-// their bodies stay the game's, and ours are our own classes with the same slot shapes.
+// the other MemPtr vtables are also stored by game code outside this class (0xa8b6e0, 0xd005e0, 0xd02610), so their bodies
+// stay reachable: Clone is ours for the game's objects too (cRZMemPtrIterator<unsigned short> 0xa70130, <unsigned long>
+// 0xa70170, <cVector<2>> 0xa701f0, <cVector<3>> 0xa70230); the other slots stay the game's, and ours are our own classes
+// with the same slot shapes.
 //
 // Shared slot bodies (folded across unrelated classes, the game's): QueryInterface 0x178b20 (iid 1 only: *out = this,
 // AddRef), AddRef 0x148fb0, Release 0x1aafb0 (the deleting destructor at 0), IsEqual 0x17b680 (the pointers), Next
@@ -56,7 +58,7 @@ template <typename T> struct cGeometryRange {
 static_assert(sizeof(cGeometryRange<float>) == 0xc, "cGeometryRange size");
 
 // cRZMemPtrIterator<T, cGZElementByValue<T>>.
-template <typename T> class cGeometryMemPtrIterator final : public cIGeometryIterator<T> {
+template <typename T> class cGeometryMemPtrIterator : public cIGeometryIterator<T> {
 public:
     cGeometryMemPtrIterator(const uint8_t *pointer, uint32_t stride) : mPointer(pointer), mStride(stride) {}
     virtual ~cGeometryMemPtrIterator() = default; // 10: the deleting destructor (0x10 bytes)
@@ -75,6 +77,7 @@ public:
         delete this;
         return 0;
     }
+    // 0xa70130 (uint16_t), 0xa70170 (uint32_t), 0xa701f0 and 0xa70230 (cGeometryVector<2> and <3>)
     cIGeometryIterator<T> *Clone() override { return new cGeometryMemPtrIterator(mPointer, mStride); }
     bool IsEqual(const cIGeometryIterator<T> *other) override
     {
@@ -92,7 +95,7 @@ public:
 };
 
 // cRZNullRandomAccessIterator<unsigned short, cGZElementByValue<unsigned short>>: both ends of an empty range.
-class cGeometryNullIterator final : public cIGeometryIterator<uint16_t> {
+class cGeometryNullIterator : public cIGeometryIterator<uint16_t> {
 public:
     virtual ~cGeometryNullIterator() = default; // 10: 0xa6f7a0 (8 bytes)
 
@@ -111,7 +114,7 @@ public:
 };
 
 // cUnitIterator: counts 16-bit values; no destructor slot (Release frees it).
-class cGeometryUnitIterator final : public cIGeometryIterator<uint16_t> {
+class cGeometryUnitIterator : public cIGeometryIterator<uint16_t> {
 public:
     explicit cGeometryUnitIterator(uint16_t value) : mValue(value) {}
 

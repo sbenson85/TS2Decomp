@@ -13,12 +13,12 @@
 
 namespace nGZEvent {
 
-// One of a class's own events: the record {id, name, 1, word0C, word10, 8}.
+// One of a class's own events: the record {id, name, 1, typeId, kind, 8}.
 struct ClassEvent {
     uint32_t id;
     const char *name;
-    uint32_t word0C;
-    uint32_t word10;
+    uint32_t typeId; // goes into cEventAttribute::mTypeId, and the next one into mKind (gz/cGZEventReflector.h)
+    uint32_t kind;
 };
 
 inline cEventAttributeMap *ClassRegistryFor(std::optional<cEventAttributeMap> &registry, const ClassEvent *events,
@@ -28,7 +28,7 @@ inline cEventAttributeMap *ClassRegistryFor(std::optional<cEventAttributeMap> &r
         cAbstractBehaviorType::RegisterBaseEvents();
         registry.emplace(*cAbstractBehaviorType::Registry());
         for (size_t i = 0; i < count; ++i)
-            (*registry)[events[i].id] = {events[i].id, events[i].name, 1, events[i].word0C, events[i].word10, 8};
+            (*registry)[events[i].id] = {events[i].id, events[i].name, 1, events[i].typeId, events[i].kind, 8};
     }
     if (id != 0) (*registry)[id] = *attribute;
     return &*registry;

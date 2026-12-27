@@ -15,10 +15,11 @@
 #include "rz/RZTextBreak.h"
 #include "rz/RZTextChars.h"
 #include "rz/RZTextConvert.h"
-#include "rz/StringKeyParser.h" // cRZStringHelpers::LowerCase
+#include "rz/StringKeyParser.h" // rzstring::LowerCase
 #include "rz/cRZCmdLine.h"      // cIGZCmdLine
-#include "rz/cRZIniFile.h"      // cRZIniStringHelpers::TrimBoth
+#include "rz/cRZIniFile.h"      // rzini::TrimBoth
 #include "rz/cRZString.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <cmath>
 #include <cstdio>
@@ -35,132 +36,103 @@ namespace {
 // 10000-based). Names from the engine's API, matched by shape (db/third-party.jsonl).
 namespace ff {
 
-void *NewMemhandler(int32_t *err)
+fontfusion::Memhandler *NewMemhandler(int32_t *err)
 {
     return fontfusion::tsi_NewMemhandler(err);
 }
-void DeleteMemhandler(void *memory)
+void DeleteMemhandler(fontfusion::Memhandler *memory)
 {
-    fontfusion::tsi_DeleteMemhandler(static_cast<fontfusion::Memhandler *>(memory));
+    fontfusion::tsi_DeleteMemhandler(memory);
 }
 // An input stream that reads through `read` (stream, dst, offset, count) as the engine needs the bytes.
-void *NewNonRamInputStream(void *memory, void *stream, void *read, uint32_t length, int32_t *err)
+fontfusion::InputStream *NewNonRamInputStream(fontfusion::Memhandler *memory, cGZFontFileStream *stream, fontfusion::ReadFunction read, uint32_t length, int32_t *err)
 {
-    return fontfusion::New_NonRamInputStream(static_cast<fontfusion::Memhandler *>(memory), stream,
-                                             reinterpret_cast<fontfusion::ReadFunction>(read), length, err);
+    return fontfusion::New_NonRamInputStream(memory, stream, read, length, err);
 }
 // An input stream over `length` bytes in memory.
-void *NewInputStream3(void *memory, void *data, uint32_t length, int32_t *err)
+fontfusion::InputStream *NewInputStream3(fontfusion::Memhandler *memory, void *data, uint32_t length, int32_t *err)
 {
-    return fontfusion::New_InputStream3(static_cast<fontfusion::Memhandler *>(memory), static_cast<uint8_t *>(data), length,
+    return fontfusion::New_InputStream3(memory, static_cast<uint8_t *>(data), length,
                                         err);
 }
-void DeleteInputStream(void *input, int32_t *err)
+void DeleteInputStream(fontfusion::InputStream *input, int32_t *err)
 {
-    fontfusion::Delete_InputStream(static_cast<fontfusion::InputStream *>(input), err);
+    fontfusion::Delete_InputStream(input, err);
 }
 // The font type in the stream's header (16 bits; 1 a PC Type 1 file, 2 TrueType, 7 and 0x16 two other types).
-uint16_t FindFontTypeFromStream(void *input, int32_t *err)
+uint16_t FindFontTypeFromStream(fontfusion::InputStream *input, int32_t *err)
 {
-    return fontfusion::FF_FindFontTypeFromStream(static_cast<fontfusion::InputStream *>(input), err);
+    return fontfusion::FF_FindFontTypeFromStream(input, err);
 }
 // Decodes a PC Type 1 (PFB) file in place to its pure Type 1 form; `length` in and out.
 void ExtractPureT1FromPCType1(void *data, uint32_t *length, int32_t *err)
 {
     fontfusion::ExtractPureT1FromPCType1(static_cast<uint8_t *>(data), length, err);
 }
-void *NewSfntClass(void *memory, uint32_t type, void *input, int32_t *err)
+fontfusion::Sfnt *NewSfntClass(fontfusion::Memhandler *memory, uint32_t type, fontfusion::InputStream *input, int32_t *err)
 {
-    return fontfusion::New_sfntClass(static_cast<fontfusion::Memhandler *>(memory), static_cast<int16_t>(type), 0,
-                                     static_cast<fontfusion::InputStream *>(input), nullptr, nullptr, err);
+    return fontfusion::New_sfntClass(memory, static_cast<int16_t>(type), 0,
+                                     input, nullptr, nullptr, err);
 }
-void DeleteSfntClass(void *sfnt, int32_t *err)
+void DeleteSfntClass(fontfusion::Sfnt *sfnt, int32_t *err)
 {
-    fontfusion::Delete_sfntClass(static_cast<fontfusion::Sfnt *>(sfnt), err);
+    fontfusion::Delete_sfntClass(sfnt, err);
 }
-uint8_t *NewT2K(void *memory, void *sfnt, int32_t *err)
+fontfusion::T2K *NewT2K(fontfusion::Memhandler *memory, fontfusion::Sfnt *sfnt, int32_t *err)
 {
-    return reinterpret_cast<uint8_t *>(
-        fontfusion::NewT2K(static_cast<fontfusion::Memhandler *>(memory), static_cast<fontfusion::Sfnt *>(sfnt), err));
+    return fontfusion::NewT2K(memory, sfnt, err);
 }
-void DeleteT2K(uint8_t *t2k, int32_t *err)
+void DeleteT2K(fontfusion::T2K *t2k, int32_t *err)
 {
-    fontfusion::DeleteT2K(reinterpret_cast<fontfusion::T2K *>(t2k), err);
+    fontfusion::DeleteT2K(t2k, err);
 }
 // The scaler's transform: 72 dpi both ways, the 16.16 matrix (xx, xy, yx, yy).
-void NewTransformationAndGrid(uint8_t *t2k, int32_t *matrix, int32_t *err)
+void NewTransformationAndGrid(fontfusion::T2K *t2k, int32_t *matrix, int32_t *err)
 {
-    fontfusion::T2K_NewTransformation(reinterpret_cast<fontfusion::T2K *>(t2k), 1, 72, 72, matrix, 1, err);
+    fontfusion::T2K_NewTransformation(t2k, 1, 72, 72, matrix, 1, err);
 }
 // The glyph index of a character (16 bits). The argument goes through as given (MakeGlyph passes its whole code).
-uint32_t GetGlyphIndex(uint8_t *t2k, uint32_t code, int32_t *err)
+uint32_t GetGlyphIndex(fontfusion::T2K *t2k, uint32_t code, int32_t *err)
 {
-    return fontfusion::T2K_GetGlyphIndex(reinterpret_cast<fontfusion::T2K *>(t2k), code, err) & 0xffff;
+    return fontfusion::T2K_GetGlyphIndex(t2k, code, err) & 0xffff;
 }
 // Whether the face has a glyph for the code (0 when it has none); the flags argument is always 0 here.
-uint32_t HasGlyph(uint8_t *t2k, uint32_t code, int32_t *err)
+uint32_t HasGlyph(fontfusion::T2K *t2k, uint32_t code, int32_t *err)
 {
-    return fontfusion::T2K_GlyphExists(reinterpret_cast<fontfusion::T2K *>(t2k), code, 0, err);
+    return fontfusion::T2K_GlyphExists(t2k, code, 0, err);
 }
 // The character code the face's Type 1 glyph `name` has (16 bits; 0 when it has none).
-uint32_t GetCharCodeByName(uint8_t *t2k, const char *name, int32_t *err)
+uint32_t GetCharCodeByName(fontfusion::T2K *t2k, const char *name, int32_t *err)
 {
-    return fontfusion::T2K_GetCharCodeByName(reinterpret_cast<fontfusion::T2K *>(t2k), name, err);
+    return fontfusion::T2K_GetCharCodeByName(t2k, name, err);
 }
-// Renders a glyph at the current transform into the T2K object: the bitmap (+0x118; null when the glyph is empty) with
-// its width (+0x10c), height (+0x110), row bytes (+0x114), bearings (+0xe0, +0xe4) and advances (+0x80, +0xd0).
+// Renders a glyph at the current transform into the T2K object: the bitmap (null when the glyph is empty) with its
+// width, height, row bytes, bearings and advances.
 // `mode`: 0 a 1-bit bitmap, 3 an 8-bit one; `flags` the reader's flags (cGZFontFile::flags).
-void RenderGlyph(uint8_t *t2k, uint32_t glyphIndex, uint32_t xFraction, uint32_t yFraction, uint32_t mode, uint32_t flags,
+void RenderGlyph(fontfusion::T2K *t2k, uint32_t glyphIndex, uint32_t xFraction, uint32_t yFraction, uint32_t mode, uint32_t flags,
                  int32_t *err)
 {
-    fontfusion::T2K_RenderGlyph(reinterpret_cast<fontfusion::T2K *>(t2k), glyphIndex, static_cast<int32_t>(xFraction),
+    fontfusion::T2K_RenderGlyph(t2k, glyphIndex, static_cast<int32_t>(xFraction),
                                 static_cast<int32_t>(yFraction), mode, flags, err);
 }
 // Releases what the last render allocated (level 1: the glyph bitmap).
-void PurgeMemory(uint8_t *t2k, uint32_t level, int32_t *err)
+void PurgeMemory(fontfusion::T2K *t2k, uint32_t level, int32_t *err)
 {
-    fontfusion::T2K_PurgeMemory(reinterpret_cast<fontfusion::T2K *>(t2k), static_cast<int32_t>(level), err);
+    fontfusion::T2K_PurgeMemory(t2k, static_cast<int32_t>(level), err);
 }
-// Looks a name up: the result in the T2K object's name strings (+0x50 8-bit, +0x54 16-bit; both null when missing).
-void GetNameString(uint8_t *t2k, uint32_t language, uint32_t nameId, int32_t *err)
+// Looks a name up: the result in the T2K object's name strings (8-bit and 16-bit; both null when missing).
+void GetNameString(fontfusion::T2K *t2k, uint32_t language, uint32_t nameId, int32_t *err)
 {
-    fontfusion::T2K_GetNameString(reinterpret_cast<fontfusion::T2K *>(t2k), language, nameId, err);
+    fontfusion::T2K_GetNameString(t2k, language, nameId, err);
 }
 
 } // namespace ff
 
-// The T2K object's fields the class reads or sets.
-constexpr uint32_t kT2KFlag48 = 0x48;       // set to 1 once open
-constexpr uint32_t kT2KName8 = 0x50;        // const char *
-constexpr uint32_t kT2KName16 = 0x54;       // const char16_t *
-constexpr uint32_t kT2KCharmap = 0x5c;
-constexpr uint32_t kT2KLineGap = 0x6c;      // 16.16 (the three vertical metrics after the transform)
-constexpr uint32_t kT2KDescent = 0x74;
-constexpr uint32_t kT2KAscender = 0x7c;
-constexpr uint32_t kT2KAdvanceCharmap = 0x80; // the rendered glyph's advance (16.16) when the face has a charmap
-constexpr uint32_t kT2KAdvance = 0xd0;      // ... and when it has none
-constexpr uint32_t kT2KBearingY = 0xe0;     // the rendered glyph's vertical offset (26.6)
-constexpr uint32_t kT2KBearingX = 0xe4;     // its horizontal bearing (26.6)
-constexpr uint32_t kT2KBitmapWidth = 0x10c; // the rendered bitmap
-constexpr uint32_t kT2KBitmapHeight = 0x110;
-constexpr uint32_t kT2KBitmapPitch = 0x114;
-constexpr uint32_t kT2KBitmap = 0x118;      // null for an empty glyph
-constexpr uint32_t kT2KFont = 0x180;        // the font object: +0x78 / +0x7a the preferred cmap platform / encoding,
-                                            // +0x40 its OS/2 table (+0x30 the selection bits)
 constexpr uint32_t kLanguageEnglishUS = 0x409;
 
-template <class T> T &Field(uint8_t *object, uint32_t offset)
+bool NoName(const fontfusion::T2K *t2k)
 {
-    return *reinterpret_cast<T *>(object + offset);
-}
-template <class T> T Field(const uint8_t *object, uint32_t offset)
-{
-    return *reinterpret_cast<const T *>(object + offset);
-}
-
-bool NoName(const uint8_t *t2k)
-{
-    return Field<uint32_t>(t2k, kT2KName16) == 0 && Field<uint32_t>(t2k, kT2KName8) == 0;
+    return !t2k->nameString16 && !t2k->nameString8;
 }
 
 // 16.16 to whole pixels, toward zero.
@@ -173,18 +145,13 @@ int32_t Pixels(int32_t fixed)
 
 // ---- cGZFontFileStream ----
 
-cGZFontFileStream::cGZFontFileStream(const cIGZString &path)
+cGZFontFileStream::cGZFontFileStream(const cIGZString &path) : file(path)
 {
-    file.Construct(path);
-    headerLength = 0;
-    obfuscatedLength = 0;
-    key = 0;
-    ifaces::cIGZFile *const f = As<ifaces::cIGZFile>(&file);
+    cRZFile *const f = &file;
     f->SetBuffering(0x1000, 0);
     if (!f->Open(1, 2, 1) || f->Length() <= kHeaderLength) return;
     f->SeekToBegin();
-    // The original reads the magic into a stack slot that holds `this` (a failed Read leaves it there).
-    uint32_t magic = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this));
+    uint32_t magic = 0; // a failed Read leaves no magic
     f->Read(&magic, 4);
     if (_byteswap_ulong(magic) != kMagic) return;
     headerLength = kHeaderLength;
@@ -195,7 +162,7 @@ cGZFontFileStream::cGZFontFileStream(const cIGZString &path)
 
 bool cGZFontFileStream::Read(uint8_t *dst, uint32_t offset, uint32_t count)
 {
-    ifaces::cIGZFile *const f = As<ifaces::cIGZFile>(&file);
+    cRZFile *const f = &file;
     f->SeekToPosition(static_cast<int32_t>(headerLength + offset));
     if (!f->Read(dst, count)) return false;
     if (offset < obfuscatedLength) {
@@ -208,13 +175,13 @@ bool cGZFontFileStream::Read(uint8_t *dst, uint32_t offset, uint32_t count)
 
 uint32_t cGZFontFileStream::DataLength()
 {
-    return As<ifaces::cIGZFile>(&file)->Length() - headerLength;
+    return file.Length() - headerLength;
 }
 
 bool cGZFontFileStream::ReadAll(std::vector<char> &out, uint32_t max)
 {
     out.clear();
-    ifaces::cIGZFile *const f = As<ifaces::cIGZFile>(&file);
+    cRZFile *const f = &file;
     if (!f->IsOpen()) return false;
     uint32_t n = f->Length() - headerLength;
     if (max < n) n = max;
@@ -237,14 +204,14 @@ bool cGZFontFile::Open(const cIGZString *path)
     memory = ff::NewMemhandler(&err);
     if (!memory || err != 0) return t2k != nullptr;
     stream = new cGZFontFileStream(*path);
-    input = ff::NewNonRamInputStream(memory, stream, reinterpret_cast<void *>(&cGZFontFileStream::ReadCallback),
+    input = ff::NewNonRamInputStream(memory, stream, reinterpret_cast<fontfusion::ReadFunction>(&cGZFontFileStream::ReadCallback),
                                      stream->DataLength(), &err);
     if (!input || err != 0) return t2k != nullptr;
     const uint16_t type = ff::FindFontTypeFromStream(input, &err);
     switch (type) {
     case 1: kind = kType1; break;
-    case 0x16: kind = kKind3; break;
-    case 7: kind = kKind4; break;
+    case 0x16: kind = kCff; break;
+    case 7: kind = kOpenType; break;
     case 2: kind = kTrueType; break;
     default: kind = kUnknown; return t2k != nullptr;
     }
@@ -254,7 +221,7 @@ bool cGZFontFile::Open(const cIGZString *path)
         ff::ExtractPureT1FromPCType1(type1.data(), &length, &err);
         if (err == 0) {
             type1.resize(length);
-            void *const pure = ff::NewInputStream3(memory, type1.data(), static_cast<uint32_t>(type1.size()), &err);
+            fontfusion::InputStream *const pure = ff::NewInputStream3(memory, type1.data(), static_cast<uint32_t>(type1.size()), &err);
             ff::DeleteInputStream(input, &err);
             input = pure;
         }
@@ -264,9 +231,9 @@ bool cGZFontFile::Open(const cIGZString *path)
     if (!sfnt || err != 0) return t2k != nullptr;
     t2k = ff::NewT2K(memory, sfnt, &err);
     if (!t2k || err != 0) return t2k != nullptr;
-    Field<uint16_t>(Field<uint8_t *>(t2k, kT2KFont), 0x78) = 3; // Windows,
-    Field<uint16_t>(Field<uint8_t *>(t2k, kT2KFont), 0x7a) = 1; // Unicode BMP
-    Field<uint32_t>(t2k, kT2KFlag48) = 1;
+    t2k->font->preferredPlatform = 3; // Windows,
+    t2k->font->preferredEncoding = 1; // Unicode BMP
+    t2k->mUnidentified48 = 1;
     flags |= (type == 2 || type == 7) ? 0x80 : 1;
     return true;
 }
@@ -299,7 +266,7 @@ bool cGZFontFile::Close()
 
 bool cGZFontFile::Name(cIGZString *out, uint32_t which)
 {
-    cRZString *const name = reinterpret_cast<cRZString *>(out);
+    cRZString *const name = static_cast<cRZString *>(out);
     if (t2k) {
         int32_t err = 0;
         const uint32_t id = which & 0xffff;
@@ -310,14 +277,14 @@ bool cGZFontFile::Name(cIGZString *out, uint32_t which)
             const uint32_t nameId = step < 4 ? id : 4;
             const uint32_t language = (step & 2) ? 0 : kLanguageEnglishUS;
             const bool otherEncoding = (step & 1) != 0;
-            if (otherEncoding) Field<uint16_t>(Field<uint8_t *>(t2k, kT2KFont), 0x7a) = 0;
+            if (otherEncoding) t2k->font->preferredEncoding = 0;
             ff::GetNameString(t2k, language, nameId, &err);
-            if (otherEncoding) Field<uint16_t>(Field<uint8_t *>(t2k, kT2KFont), 0x7a) = 1;
+            if (otherEncoding) t2k->font->preferredEncoding = 1;
         }
-        if (const char16_t *const wide = Field<const char16_t *>(t2k, kT2KName16)) {
+        if (const char16_t *const wide = reinterpret_cast<const char16_t *>(t2k->nameString16)) {
             const std::u16string text(wide);
             ConvertBytesToString(text.data(), static_cast<uint32_t>(text.size()), RZText::kUtf16, out);
-        } else if (const char *const narrow = Field<const char *>(t2k, kT2KName8)) {
+        } else if (const char *const narrow = t2k->nameString8) {
             const std::string text(narrow);
             ConvertBytesToString(text.data(), static_cast<uint32_t>(text.size()), 0x4e4, out); // Windows-1252
         } else {
@@ -336,7 +303,7 @@ bool cGZFontFile::Name(cIGZString *out, uint32_t which)
                 const uint32_t first = italic < bold ? italic : bold;
                 if (first != 0xffffffffu) name->mString.erase(0, first);
             }
-            reinterpret_cast<cRZIniStringHelpers *>(name)->TrimBoth();
+            rzini::TrimBoth(*name);
         }
     }
     return name->mString.size() != 0;
@@ -346,25 +313,25 @@ uint32_t cGZFontFile::Style()
 {
     uint32_t style = 0;
     if (!t2k) return style;
-    if (const uint8_t *const font = Field<const uint8_t *>(t2k, kT2KFont)) {
-        if (const uint8_t *const os2 = Field<const uint8_t *>(font, 0x40)) {
-            if (os2[0x30] & 1) style = 1;
-            if (os2[0x30] & 2) style |= 2;
+    if (const fontfusion::Sfnt *const font = t2k->font) {
+        if (const fontfusion::HeadTable *const head = font->head) {
+            if (head->macStyle & 1) style = 1;
+            if (head->macStyle & 2) style |= 2;
         }
     }
     FontSysString subfamily;
     Name(subfamily.s.AsInterface(), 2);
     if (subfamily.s.mString.size() != 0) {
-        reinterpret_cast<cRZStringHelpers *>(&subfamily.s)->LowerCase();
+        rzstring::LowerCase(subfamily.s);
         if (subfamily.s.mString.find("italic") != std::string::npos) style |= 2;
         if (subfamily.s.mString.find("bold") != std::string::npos) style |= 1;
     }
     return style;
 }
 
-bool cGZFontFile::HasCharmap() const
+bool cGZFontFile::IsFixedPitch() const
 {
-    return Field<uint32_t>(t2k, kT2KCharmap) != 0;
+    return t2k->isFixedPitch != 0;
 }
 
 namespace {
@@ -489,7 +456,7 @@ bool cGZFont::Load()
         file->Name(mFamily.s.AsInterface(), 1);
         const uint32_t kept = mStyle & 0x3c;
         mStyle = file->Style() | kept;
-        mGroup = file->HasCharmap() ? 2 : 1;
+        mGroup = file->IsFixedPitch() ? 2 : 1;
         mDefaultGlyph = ff::GetGlyphIndex(file->T2K(), mDefaultChar & 0xffff, &err);
         if (err != 0) mDefaultGlyph = 0;
         mLoaded = mFamily.s.mString.size() != 0;
@@ -512,7 +479,7 @@ bool cGZFont::Unload()
         SetRenderer(nullptr);
         mCacheMono.Clear();
         mCacheSmooth.Clear();
-        mColourTable = 0;
+        mColourTable = nullptr;
         for (uint8_t *block : mBlocks) ::operator delete[](block);
         mBlocks.clear();
         mFile->Close();
@@ -584,15 +551,15 @@ bool cGZFont::SetSize(uint32_t size)
     if (size == 0 || mCacheMono.glyphs.size() != 0 || mCacheSmooth.glyphs.size() != 0) return false;
     mSize = size <= kMaxSize ? size : kMaxSize;
     const cGZFontFile *const file = mFile;
-    if (!file || !file->T2K()) return true;
+    if (!file->T2K()) return true;
     const int32_t err = ApplyTransform();
-    const uint8_t *const t = file->T2K();
-    mDescentLine = Pixels(Field<int32_t>(t, kT2KAscender));
-    mAscent = Pixels(Field<int32_t>(t, kT2KAscender) + Field<int32_t>(t, kT2KLineGap));
+    const fontfusion::T2K *const t = file->T2K();
+    mDescentLine = Pixels(t->yLineGap);
+    mAscent = Pixels(t->yLineGap + t->yAscender);
     uint32_t line = static_cast<uint32_t>(
-        Pixels(Field<int32_t>(t, kT2KAscender) - Field<int32_t>(t, kT2KDescent) + Field<int32_t>(t, kT2KLineGap)));
+        Pixels(t->yLineGap - t->yDescender + t->yAscender));
     if (line == 0) line = 1;
-    if (file->kind == cGZFontFile::kType1 || file->kind == cGZFontFile::kKind3) {
+    if (file->kind == cGZFontFile::kType1 || file->kind == cGZFontFile::kCff) {
         ++line;
         if (line > 0x1c) ++line;
     }
@@ -733,13 +700,12 @@ void cGZFont::BuildGammaTable()
 void cGZFont::SetRenderer(cIGZFontRenderer *renderer)
 {
     if (renderer == mRenderer) return;
-    const uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZFont *>(this)));
     if (renderer) {
         renderer->AddRef();
-        renderer->vf3(self);
+        renderer->UnidentifiedSlot3(this);
     }
     if (mRenderer) {
-        mRenderer->ReleaseFont(self);
+        mRenderer->ReleaseFont(this);
         mRenderer->Release();
     }
     mRenderer = renderer;
@@ -753,8 +719,7 @@ uint32_t cGZFont::RendererMode(uint32_t quality)
 bool cGZFont::BeginDraw(cIGZBuffer *target)
 {
     if (mDrawDepth == 0)
-        mRenderer->BeginDraw(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZFont *>(this))), target,
-                             RendererMode(mQuality));
+        mRenderer->BeginDraw(this, target, RendererMode(mQuality));
     ++mDrawDepth;
     return true;
 }
@@ -762,8 +727,7 @@ bool cGZFont::BeginDraw(cIGZBuffer *target)
 bool cGZFont::EndDraw(cIGZBuffer *target)
 {
     if (mDrawDepth == 1)
-        mRenderer->EndDraw(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZFont *>(this))), target,
-                           RendererMode(mQuality));
+        mRenderer->EndDraw(this, target, RendererMode(mQuality));
     --mDrawDepth;
     return true;
 }
@@ -778,7 +742,6 @@ cGZFontGlyphCache *cGZFont::GetGlyphCache()
 cGZFontCachedGlyph *cGZFont::FindGlyph(uint32_t code)
 {
     cGZFontGlyphCache *const cache = GetGlyphCache();
-    if (!cache) return nullptr;
     const auto found = cache->glyphs.find(code);
     if (found == cache->glyphs.end()) return MakeGlyph(code, cache);
     return &found->second;
@@ -806,7 +769,7 @@ namespace {
 // in a new block (the caller frees it with free).
 uint8_t *BoxBitmap(int32_t width, int32_t height)
 {
-    uint8_t *const bits = static_cast<uint8_t *>(::operator new(static_cast<size_t>(width) * static_cast<size_t>(height)));
+    uint8_t *const bits = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(width) * static_cast<size_t>(height)));
     for (int32_t column = 0; column < width; ++column) {
         int32_t at = column;
         for (int32_t row = 0; row < height; ++row) {
@@ -826,9 +789,9 @@ cGZFontCachedGlyph *cGZFont::MakeGlyph(uint32_t code, cGZFontGlyphCache *cache)
     cGZFontFile *const file = mFile;
     int32_t err = 1; // the engine sets it on each call it is given
     if (file && file->T2K()) {
-        uint8_t *const t = file->T2K();
+        fontfusion::T2K *const t = file->T2K();
         // Type 1 faces (kinds 2 and 3) are searched by glyph name for the characters their charmap lacks.
-        const bool byName = file->kind == cGZFontFile::kType1 || file->kind == cGZFontFile::kKind3;
+        const bool byName = file->kind == cGZFontFile::kType1 || file->kind == cGZFontFile::kCff;
         uint32_t index = 0;
         bool found = false;
         bool tryName;
@@ -849,18 +812,18 @@ cGZFontCachedGlyph *cGZFont::MakeGlyph(uint32_t code, cGZFontGlyphCache *cache)
             ff::RenderGlyph(t, index, 0, 0, pixelMode, file->flags, &err);
             if (err == 0) {
                 cGZFontCachedGlyph glyph = {};
-                uint8_t *const bitmap = Field<uint8_t *>(t, kT2KBitmap);
-                const uint32_t width = bitmap ? Field<uint32_t>(t, kT2KBitmapWidth) : 0;
-                const uint32_t height = bitmap ? Field<uint32_t>(t, kT2KBitmapHeight) : 0;
+                uint8_t *const bitmap = t->baseAddr;
+                const uint32_t width = bitmap ? t->width : 0;
+                const uint32_t height = bitmap ? t->height : 0;
                 glyph.left = static_cast<int32_t>(cache->cursor);
                 glyph.top = 0;
                 glyph.right = static_cast<int32_t>(width + cache->cursor);
                 glyph.bottom = static_cast<int32_t>(height);
-                glyph.bearingX = static_cast<int16_t>(Field<int32_t>(t, kT2KBearingX) / 64);
+                glyph.bearingX = static_cast<int16_t>(t->fLeft26Dot6 / 64);
                 glyph.bearingY = static_cast<int16_t>(
-                    Pixels(Field<int32_t>(t, kT2KAscender) + Field<int32_t>(t, kT2KLineGap)) - Field<int32_t>(t, kT2KBearingY) / 64);
-                const int32_t fixedAdvance = Field<uint32_t>(t, kT2KCharmap) != 0 ? Field<int32_t>(t, kT2KAdvanceCharmap)
-                                                                                  : Field<int32_t>(t, kT2KAdvance);
+                    Pixels(t->yLineGap + t->yAscender) - t->fTop26Dot6 / 64);
+                const int32_t fixedAdvance = t->isFixedPitch != 0 ? t->xMaxLinearAdvanceWidth
+                                                                                  : t->xAdvanceWidth16Dot16;
                 // The scaled advance in pixels. A scale just under 1 truncates to the unscaled width, except that a space
                 // keeps the scaled value, one less when that would exceed it.
                 const float scale = mAdvanceScale;
@@ -882,7 +845,7 @@ cGZFontCachedGlyph *cGZFont::MakeGlyph(uint32_t code, cGZFontGlyphCache *cache)
                 }
                 glyph.advance = zeroWidth ? 0 : advance;
                 if (bitmap)
-                    PlaceBitmap(cache, &glyph, cache->cursor, 0, bitmap, width, height, Field<uint32_t>(t, kT2KBitmapPitch),
+                    PlaceBitmap(cache, &glyph, cache->cursor, 0, bitmap, width, height, static_cast<uint32_t>(t->rowBytes),
                                 mQuality == 1 ? 2 : 0x100);
                 else
                     PlaceBitmap(cache, &glyph, cache->cursor, 0, nullptr, 0, 0, 0, 2);
@@ -947,7 +910,7 @@ bool cGZFont::PlaceBitmap(cGZFontGlyphCache *cache, cGZFontCachedGlyph *glyph, u
         uint8_t *expanded = nullptr;
         if (mode == 2) {
             // A 1-bit source, most significant bit first, widened to 0xff / 0.
-            expanded = static_cast<uint8_t *>(::operator new(static_cast<size_t>(width) * height));
+            expanded = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(width) * height));
             uint8_t *out = expanded;
             for (uint32_t r = 0; r < height; ++r, out += width)
                 for (uint32_t c = 0; c < width; ++c) out[c] = (source[r * sourcePitch + (c >> 3)] & (0x80 >> (c & 7))) ? 0xff : 0;
@@ -995,7 +958,7 @@ bool cGZFont::GrowCache(cGZFontGlyphCache *cache, uint32_t width, uint32_t heigh
 {
     if (width > cache->width || height > cache->height) {
         const size_t size = static_cast<size_t>(height + 4) * width;
-        uint8_t *const memory = static_cast<uint8_t *>(::operator new(size));
+        uint8_t *const memory = static_cast<uint8_t *>(std::malloc(size));
         std::memset(memory, 0, size);
         uint8_t *const pixels = memory + width * 2; // two blank rows above the bitmap
         if (cache->pixels) {
@@ -1060,19 +1023,19 @@ uint32_t cGZFont::CharAt(const void *text, uint32_t length, uint32_t *advance)
         if (advance) *advance = 1;
         return bytes[0];
     }
-    // ORIGINAL-BUG: the converter writes its one UTF-16 unit over the low half of a stack word that starts as the text's
-    // address, so when it writes nothing the result is the low 16 bits of the address.
-    uint32_t slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text));
+    // ORIGINAL-BUG: when the converter writes nothing the original returns the low 16 bits of the text's address (the
+    // stack word it converts into); no caller can use that, so this returns 0.
+    uint16_t unit = 0;
     uint32_t units = 1;
     if (encoding == RZText::kAscii) {
-        RZText::Convert(text, 1, RZText::kAscii, &slot, &units, RZText::kUtf16);
+        RZText::Convert(text, 1, RZText::kAscii, &unit, &units, RZText::kUtf16);
         if (advance) *advance = 1; // not the count the converter used
     } else {
         const uint32_t take = RZText::CharLength(text, length, encoding);
-        const uint32_t used = RZText::Convert(text, take, encoding, &slot, &units, RZText::kUtf16);
+        const uint32_t used = RZText::Convert(text, take, encoding, &unit, &units, RZText::kUtf16);
         if (advance) *advance = used;
     }
-    return slot & 0xffff;
+    return unit;
 }
 
 bool cGZFont::HasLineBreak(const void *text, uint32_t length)
@@ -1088,35 +1051,30 @@ bool cGZFont::HasLineBreak(const void *text, uint32_t length)
     return false;
 }
 
-namespace {
-
-// The glyph of the text's first character (null for no glyph).
-const cGZFontCachedGlyph *FirstGlyph(cGZFont &font, const void *text, uint32_t length)
+const cGZFontCachedGlyph *cGZFont::FirstGlyph(const void *text, uint32_t length)
 {
-    const uint32_t ch = font.mEncoding == 0x10 ? *static_cast<const uint16_t *>(text) : font.CharAt(text, length, nullptr);
-    return font.FindGlyph(ch);
+    const uint32_t ch = mEncoding == 0x10 ? *static_cast<const uint16_t *>(text) : CharAt(text, length, nullptr);
+    return FindGlyph(ch);
 }
-
-} // namespace
 
 int32_t cGZFont::GetCharWidth(const void *text, uint32_t length)
 {
     if (!mLoaded) return 0;
-    const cGZFontCachedGlyph *const glyph = FirstGlyph(*this, text, length);
+    const cGZFontCachedGlyph *const glyph = FirstGlyph(text, length);
     return glyph ? glyph->right - glyph->left : 0;
 }
 
 int32_t cGZFont::GetCharAdvance(const void *text, uint32_t length)
 {
     if (!mLoaded) return 0;
-    const cGZFontCachedGlyph *const glyph = FirstGlyph(*this, text, length);
+    const cGZFontCachedGlyph *const glyph = FirstGlyph(text, length);
     return glyph ? glyph->advance + mSpacingX : 0;
 }
 
 int32_t cGZFont::GetCharBearing(const void *text, uint32_t length)
 {
     if (!mLoaded) return 0;
-    const cGZFontCachedGlyph *const glyph = FirstGlyph(*this, text, length);
+    const cGZFontCachedGlyph *const glyph = FirstGlyph(text, length);
     return glyph ? glyph->bearingX : 0;
 }
 
@@ -1198,7 +1156,9 @@ bool cGZFont::FitRect(const void *text, uint32_t length, cGZRect *rect, int32_t 
     const int32_t lineHeight = GetLineSpacing();
     if (maxHeight < lineHeight) maxHeight = lineHeight;
     if (lineWidth == -1 || maxWidth == -1) {
-        // The width of an 'a': the character is written into the low byte of the argument's own word.
+        // The width of an 'a'.
+        // ORIGINAL-BUG: the character is written into the low byte of the argument's own word, so the other bytes of the
+        // measured text are those of lineWidth.
         const uint32_t probe = (static_cast<uint32_t>(lineWidth) & ~0xffu) | 0x61;
         const int32_t aWidth = GetCharWidth(&probe, 1);
         if (lineWidth == -1) lineWidth = aWidth * 12;
@@ -1442,10 +1402,8 @@ namespace {
 // Whether the "blackFont" switch is on the command line (the framework's, slot 21; its slot 9 asks).
 bool BlackFontSwitch(cIGZCmdLine *commandLine)
 {
-    cRZString key;
-    key.Construct("blackFont");
+    cRZString key("blackFont");
     const bool present = commandLine->IsSwitchPresent(*key.AsInterface());
-    key.Destruct();
     return present;
 }
 } // namespace
@@ -1508,7 +1466,8 @@ uint32_t cGZFont::ClipText(cIGZString *text, const cIGZString *suffix, const cGZ
     text->Append(suffix->Data(), more);
     return length;
 }
-// 0x90c9b2 (thiscall, ret 0xc; always 1). Dividing by a zero line spacing faults, as the original's idiv does.
+// 0x90c9b2 (thiscall, ret 0xc; always 1).
+// ORIGINAL-BUG: a zero line spacing divides by zero.
 bool cGZFont::WrapText(cIGZString *text, const cIGZString *suffix, const cGZRect *rect)
 {
     const FontSysString source(*text);
@@ -1545,16 +1504,12 @@ bool cGZFont::WrapText(cIGZString *text, const cIGZString *suffix, const cGZRect
 // 0x90e536 (thiscall, ret 8)
 void cGZFont::SetColourRamp(uint32_t first, uint32_t second)
 {
-    const auto table = [](uint32_t address) { return reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(address)); };
-    if (mColourTable) {
-        const uint32_t *const current = table(mColourTable);
-        if (current[127] == first && current[0] == second) return;
-    }
+    if (mColourTable && mColourTable[127] == first && mColourTable[0] == second) return;
     for (auto at = mBlocks.begin(); at != mBlocks.end(); ++at) {
         const uint32_t *const block = reinterpret_cast<const uint32_t *>(*at);
         if (block[127] != first || block[0] != second) continue;
         uint8_t *const found = *at;
-        mColourTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(found));
+        mColourTable = reinterpret_cast<uint32_t *>(found);
         if (at != mBlocks.begin()) {
             mBlocks.erase(at);
             mBlocks.push_front(found);
@@ -1563,7 +1518,7 @@ void cGZFont::SetColourRamp(uint32_t first, uint32_t second)
     }
     uint32_t *const made = reinterpret_cast<uint32_t *>(::operator new[](0x200));
     std::memset(made, 0, 0x200);
-    mColourTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(made));
+    mColourTable = made;
     ifaces::cIGZGraphicSystem *const graphics = GetGraphicSystem();
     uint8_t r1, g1, b1, r2, g2, b2;
     graphics->ConvertNativeToRGB(first & 0xffff, &r1, &g1, &b1);
@@ -1589,17 +1544,16 @@ bool cGZFont::DrawText(cIGZBuffer *buffer, int32_t x, int32_t y, const void *tex
                        uint32_t colour2, const cGZRect *clip, int32_t *pos)
 {
     if (!mLoaded || length == 0) return mLoaded;
-    const uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZFont *>(this)));
     const uint16_t *units;
     uint32_t count;
     Layout(text, length, &units, &count, 1, 0);
     uint32_t mode = mQuality;
-    cIGZCmdLine *const commandLine = static_cast<cIGZFrameWork *>(GetServiceObject())->CommandLine();
+    cIGZCmdLine *const commandLine = RZFramework()->CommandLine();
     if (mQuality == 2) {
         uint32_t second = colour2;
         if (colour2 == 0x8000000) {
-            mode = mUnknown68;
-            if (mUnknown68 == 2) second = colour != 0 ? 0 : 0xffffffffu;
+            mode = mPlainDrawMode;
+            if (mPlainDrawMode == 2) second = colour != 0 ? 0 : 0xffffffffu;
         }
         if (BlackFontSwitch(commandLine))
             if (ifaces::cIGZGraphicSystem *const graphics = GetGraphicSystem()) colour = graphics->ConvertRGBToNative(0, 0, 0);
@@ -1610,7 +1564,7 @@ bool cGZFont::DrawText(cIGZBuffer *buffer, int32_t x, int32_t y, const void *tex
         if (ifaces::cIGZGraphicSystem *const graphics = GetGraphicSystem()) colour = graphics->ConvertRGBToNative(0, 0, 0);
     bool began = false;
     if (buffer && mDrawDepth == 0) {
-        if (!mRenderer->BeginDraw(self, buffer, RendererMode(mode))) return false;
+        if (!mRenderer->BeginDraw(this, buffer, RendererMode(mode))) return false;
         ++mDrawDepth;
         began = true;
     }
@@ -1620,6 +1574,7 @@ bool cGZFont::DrawText(cIGZBuffer *buffer, int32_t x, int32_t y, const void *tex
     }
     if (mGlyphRun.size() < count) mGlyphRun.resize(count);
     cGZFontGlyph *const run = mGlyphRun.data();
+    std::vector<const cGZFontCachedGlyph *> drawn(count); // run[i]'s glyph; its bitmap's place is worked out below
     uint32_t kept = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t code = units[i];
@@ -1634,9 +1589,9 @@ bool cGZFont::DrawText(cIGZBuffer *buffer, int32_t x, int32_t y, const void *tex
             const int32_t left = glyph->bearingX + x, top = glyph->bearingY + mSpacingY + y;
             const int32_t right = left + width, bottom = top + height;
             if (!clip || (left < clip->right && top < clip->bottom && clip->left < right && clip->top < bottom)) {
+                drawn[kept] = glyph;
                 cGZFontGlyph &entry = run[kept++];
                 entry.rect = {left, top, right, bottom};
-                entry.pixels = reinterpret_cast<const uint8_t *>(glyph); // the bitmap's place is worked out below
                 entry.width = width;
                 entry.height = height;
                 entry.code = code;
@@ -1646,21 +1601,21 @@ bool cGZFont::DrawText(cIGZBuffer *buffer, int32_t x, int32_t y, const void *tex
     }
     const cGZFontGlyphCache *const cache = GetGlyphCache();
     for (uint32_t i = 0; i < kept; ++i) {
-        const auto *glyph = reinterpret_cast<const cGZFontCachedGlyph *>(run[i].pixels);
+        const cGZFontCachedGlyph *const glyph = drawn[i];
         run[i].pixels = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(cache->pixels) +
                                                           static_cast<uint32_t>(glyph->top) * cache->pitch + static_cast<uint32_t>(glyph->left));
         run[i].pitch = static_cast<int32_t>(cache->pitch);
     }
     if (buffer && kept != 0) {
-        const uint32_t *const colours = mode == 2 ? reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(mColourTable)) : &colour;
-        mRenderer->DrawGlyphs(self, buffer, run, kept, RendererMode(mode), colours, clip);
+        const uint32_t *const colours = mode == 2 ? mColourTable : &colour;
+        mRenderer->DrawGlyphs(this, buffer, run, kept, RendererMode(mode), colours, clip);
     }
     if (pos) {
         pos[0] = x;
         pos[1] = y;
     }
     if (began) {
-        mRenderer->EndDraw(self, buffer, RendererMode(mode));
+        mRenderer->EndDraw(this, buffer, RendererMode(mode));
         --mDrawDepth;
     }
     return mLoaded;
@@ -1671,7 +1626,6 @@ bool cGZFont::DrawBox(cIGZBuffer *buffer, const cGZRect *rect, const void *text,
                       uint32_t colour2, const cGZRect *clip, int32_t *pos)
 {
     if (!mLoaded || length == 0) return mLoaded;
-    const uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZFont *>(this)));
     const uint16_t *units;
     uint32_t count;
     Layout(text, length, &units, &count, 0, 0);
@@ -1680,7 +1634,7 @@ bool cGZFont::DrawBox(cIGZBuffer *buffer, const cGZRect *rect, const void *text,
     mEncoding = 0x10;
     bool began = false;
     if (buffer && mDrawDepth == 0) {
-        if (!mRenderer->BeginDraw(self, buffer, RendererMode(mQuality))) {
+        if (!mRenderer->BeginDraw(this, buffer, RendererMode(mQuality))) {
             mEncoding = kept;
             return false;
         }
@@ -1696,7 +1650,8 @@ bool cGZFont::DrawBox(cIGZBuffer *buffer, const cGZRect *rect, const void *text,
     if (width > 0) {
         if (pos && pos[0] != rect->left) x = pos[0];
         int32_t where[2];
-        bool drawn = false; // ORIGINAL-BUG: with no line drawn the original writes uninitialised stack words to *pos; this leaves it
+        // ORIGINAL-BUG: when no line is drawn the original copies uninitialised stack words to *pos; here *pos is left alone.
+        bool drawn = false;
         while (y < rect->bottom && at < end) {
             const int32_t line = static_cast<int32_t>(BreakLine(at, remaining, static_cast<uint32_t>(width), nullptr, 2));
             int32_t shown = line;
@@ -1729,7 +1684,7 @@ bool cGZFont::DrawBox(cIGZBuffer *buffer, const cGZRect *rect, const void *text,
         }
     }
     if (began) {
-        mRenderer->EndDraw(self, buffer, RendererMode(mQuality));
+        mRenderer->EndDraw(this, buffer, RendererMode(mQuality));
         --mDrawDepth;
     }
     mEncoding = kept;

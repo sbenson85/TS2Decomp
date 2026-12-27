@@ -11,6 +11,7 @@
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZSerializable.h"
 #include "gz/cIGZUnknown.h"
+#include "gz/cRZAutoRefCount.h"
 #include "ts/cITSDataContainer.h"
 
 // cTSFamilyRelationshipArray: the family ties of every sim of a neighbourhood (the FAMT resource, record class id 0x8c870743):
@@ -55,55 +56,7 @@ public:
     virtual bool Clear() = 0;                                                                // slot 17
 };
 
-// A counted interface pointer (the game's cRZAutoRefCount<T>, inlined everywhere): AddRef when a pointer is taken in,
-// Release when it is dropped. T is a generated interface or ::cIGZUnknown; only slots 1 and 2 are used.
-// (To be shared by the other classes; src/gz/cRZAutoRefCount.h once the coordinator hoists it.)
-template <class T> class cRZAutoRefCount {
-public:
-    cRZAutoRefCount() = default;
-    explicit cRZAutoRefCount(T *object) : mObject(object)
-    {
-        if (mObject) mObject->AddRef();
-    }
-    cRZAutoRefCount(const cRZAutoRefCount &other) : cRZAutoRefCount(other.mObject) {}
-    cRZAutoRefCount &operator=(const cRZAutoRefCount &other)
-    {
-        Assign(other.mObject);
-        return *this;
-    }
-    ~cRZAutoRefCount() noexcept(false) // noexcept(false): as NeighborDataRef (the EH frames of the callers)
-    {
-        if (mObject) mObject->Release();
-    }
-
-    // Counts the new object, stores it, then releases the old one; nothing for the same pointer (NeighborDataRef::Assign's
-    // order, which the SetRelationship difftest checks).
-    void Assign(T *object)
-    {
-        T *old = mObject;
-        if (object == old) return;
-        if (object) object->AddRef();
-        mObject = object;
-        if (old) old->Release();
-    }
-    // For an out-parameter (QueryInterface, GetClassObject, GetResource): releases what is held, the slot nulled first, and
-    // hands out the slot. The original's `if (p) { t = p; p = 0; t->Release(); } f(..., &p)`.
-    void **AsPPVoid()
-    {
-        if (mObject) {
-            T *old = mObject;
-            mObject = nullptr;
-            old->Release();
-        }
-        return reinterpret_cast<void **>(&mObject);
-    }
-    T *Get() const { return mObject; }
-    T *operator->() const { return mObject; }
-    explicit operator bool() const { return mObject != nullptr; }
-
-private:
-    T *mObject = nullptr;
-};
+// cRZAutoRefCount<T>: gz/cRZAutoRefCount.h (hoisted from here by lane 261126f).
 static_assert(sizeof(cRZAutoRefCount<ifaces::cITSFamilyRelationship>) == 4);
 
 using FamilyRelationRef = cRZAutoRefCount<ifaces::cITSFamilyRelationship>;
@@ -113,9 +66,10 @@ using FamilyRelationRef = cRZAutoRefCount<ifaces::cITSFamilyRelationship>;
 using FamilyRelationMap = std::map<uint16_t, FamilyRelationRef>;
 static_assert(sizeof(FamilyRelationMap) == 8);
 
-// The destructor of a SimIdVector (0x4f2110, thiscall): a destructor has no address, so the hook entry points at this shim.
+// The destructor of a SimIdVector (0x4f2110, thiscall: the vector in ecx): a destructor has no address, so the hook entry
+// points at this adapter.
 struct SimIdVectorTidy {
-    void Destroy();
+    static void __fastcall Destroy(SimIdVector *vector);
 };
 
 class cTSFamilyRelationshipArray : public cITSFamilyRelationshipArray,
@@ -190,8 +144,7 @@ public:
 
     // +0x00..+0x0c: the four vtable pointers (the interfaces above, in that order)
     uint32_t mRefCount;         // +0x10
-    uint8_t mDirty;             // +0x14 a bool; kept a byte: the original stores/reads whole bytes and the difftests seed
-    uint8_t mPad15[3];          //       it with other values
+    bool mDirty;                // +0x14 set by the changes, cleared by Save and Clear
     cGZPersistResourceKey mKey; // +0x18 {kClassId, group, instance, 0} once saved; zero after construction
     FamilyRelationMap mRelations; // +0x28 sim -> relationship
 };

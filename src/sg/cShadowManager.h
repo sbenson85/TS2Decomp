@@ -20,12 +20,14 @@
 #include "gz/cIGZUnknown.h"
 #include "rz/nGZLog.h"
 #include "sg/cBlurBrush.h"
+#include "sg/cTSRenderTargetTextureManager.h"
 #include "sg/cTextureManager.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 #include <vector>
 
@@ -83,10 +85,10 @@ public:
     virtual void ResetResources() = 0;                                        // 7
     virtual int32_t AcquireShadow(cIGZUnknown *node, int32_t owner) = 0;      // 8
     virtual void ReleaseShadow(int32_t index) = 0;                            // 9
-    virtual uint8_t MakeStaticShadow(const float *position, cIGZUnknown *node, uint32_t *outHandle) = 0; // 10 (LG6d)
+    virtual uint8_t MakeStaticShadow(const float *position, cIGZUnknown *node, cIGZUnknown **outHandle) = 0; // 10 (LG6d)
     virtual void GetOptionBits(uint32_t *out) = 0;                            // 11
     virtual int32_t *ChangeCount() = 0;                                       // 12
-    virtual uint32_t ShadowTexture(int32_t index) = 0;                        // 13
+    virtual const char *ShadowTexture(int32_t index) = 0;                     // 13: the texture's name (or null)
     virtual bool GetShadowMatrix(int32_t index, float *out, uint32_t *stamp) = 0; // 14
     virtual void GetShadowScale(int32_t index, float *offset, float *scale) = 0;  // 15
     virtual cShadowBox GetShadowBox(int32_t index) = 0;                       // 16
@@ -105,7 +107,7 @@ template <class T> struct ShadowRef {
     }
 };
 
-class cShadowManager final : public cIShadowManager, public cIGZMessageTarget2 {
+class cShadowManager : public cIShadowManager, public cIGZMessageTarget2 {
 public:
     static constexpr uint32_t kClass = 0x0bf9c04f;
     static constexpr uint32_t kIid = 0xcbf9c006;
@@ -138,15 +140,15 @@ public:
     int32_t AcquireShadow(cIGZUnknown *node, int32_t owner) override;
     void ReleaseShadow(int32_t index) override; // 0x2e8a30
     // 0x2e7380 (ret 0xc): `node` lit from `position` and drawn into a new image, which a new light projects (the light
-    // held by a new light-reference node, handed out counted in *outHandle; 1). The node is moved under mRefC4 for the
+    // held by a new light-reference node, handed out counted in *outHandle; 1). The node is moved under mCasterHolder for the
     // pass and back to its old parent afterwards, except when the image cannot be made (then it stays there and the
     // result is 0); 0 as well when the shadow camera finds nothing to fit.
-    uint8_t MakeStaticShadow(const float *position, cIGZUnknown *node, uint32_t *outHandle) override;
-    void GetOptionBits(uint32_t *out) override; // 0x2e7b90 (ret 4)
+    uint8_t MakeStaticShadow(const float *position, cIGZUnknown *node, cIGZUnknown **outHandle) override;
+    void GetOptionBits(uint32_t *out) override; // 0x2e7b90 (ret 4); eax-ignored: the original leaves its scratch in eax
     int32_t *ChangeCount() override;            // shared_vf_1758b0 (4 bytes): &mChangeCount
     // 0x2e9620 (ret 4): the texture of shadow `index` (the service 0x20dfb5's slot 24 on its handle); 0 for a bad index
     // or an unused entry.
-    uint32_t ShadowTexture(int32_t index) override;
+    const char *ShadowTexture(int32_t index) override;
     // 0x2e9480 (ret 0xc): copies shadow `index`'s matrix to `out` and true, unless the index is bad or the entry unused,
     // or `stamp` is given and already equals the entry's stamp (else it gets it).
     bool GetShadowMatrix(int32_t index, float *out, uint32_t *stamp) override;
@@ -163,7 +165,7 @@ public:
     void Unqueue(int32_t index);             // 0x2e8bf0: the first match taken out of the queue
     void DrainQueue();                       // 0x2e8920: up to four drawn (DrawShadow)
     // 0x2e9920 (ret 4): shadow `index` drawn (a used entry only): its node, found by name through the camera's owner,
-    // prepared, placed under mRefC4 turned by the owner's facing, the camera fitted, and the pass drawn into the
+    // prepared, placed under mCasterHolder turned by the owner's facing, the camera fitted, and the pass drawn into the
     // entry's matrix (and box, from the node's root bone), the stamp counted.
     // ORIGINAL-BUG: the entry's mQueued is never cleared, so Queue never queues a drawn shadow again.
     void DrawShadow(int32_t index);
@@ -185,7 +187,7 @@ public:
     uint8_t mStarted = 0;                    // +0x08
     uint32_t mRefCount = 0;                  // +0x0c
     std::set<int32_t> mChangedSegments;      // +0x10 DoMessage 0xcb46c21d adds; the update empties it
-    std::set<uint32_t> mMessageIds;          // +0x18 the six message ids
+    MessageIdSet mMessageIds;          // +0x18 the six message ids
     int32_t mChangeCount = 1;                // +0x20 every option and setting change adds one
     float mShadowSize = 1.0f;                // +0x24 shadowSize
     float mCameraDistance = 10.0f;           // +0x28 shadowCameraDistance
@@ -198,16 +200,16 @@ public:
     float mW1 = 0.7f;                        // +0x44 shadowW1
     float mH1 = 2.0f;                        // +0x48 shadowH1
     uint32_t mOptionBits = 0;                // +0x4c bits 0..9 (slot 6)
-    ShadowRef<cIGZUnknown> mRenderer;        // +0x50 the common system's render-target manager (Init)
+    ShadowRef<cITSRenderTargetTextureManager> mRenderer; // +0x50 the common system's render-target manager (Init)
     std::vector<cShadowEntry> mShadows;      // +0x54
     std::vector<int32_t> mFreeIndices;       // +0x60
     std::unordered_map<ShadowName, int32_t, ShadowKeyHash, nGZLog::LogStringEq> mIndexByName; // +0x6c
     std::deque<uint32_t> mQueue;             // +0x8c the shadows to draw
     float mCamera[3] = {};                   // +0xa0 the camera's negated position when the shadows were last queued
     float mLightDirection[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // +0xac (0x3ad6b0 of the position)
-    ShadowRef<cIGZUnknown> mRefBC;           // +0xbc the director's class 0xdca76dbb
-    ShadowRef<cIGZUnknown> mRefC0;           // +0xc0 class 0x25232b11
-    ShadowRef<cIGZUnknown> mRefC4;           // +0xc4 class 0x65246462 (ReleaseResources leaves it)
+    ShadowRef<cIGZUnknown> mCameraNode;           // +0xbc the director's class 0xdca76dbb
+    ShadowRef<cIGZUnknown> mSceneRoot;           // +0xc0 class 0x25232b11
+    ShadowRef<cIGZUnknown> mCasterHolder;           // +0xc4 class 0x65246462 (ReleaseResources leaves it)
     nGZSceneGraph::cTextureHandle mPass1;    // +0xc8 "staticShadowPass1"
     ShadowRef<cBlurBrush> mBrush;            // +0xcc
     uint8_t mRenderTargets = 0;              // +0xd0 shadows drawn by the renderer
@@ -223,7 +225,7 @@ static_assert(offsetof(cShadowManager, mStarted) == 0x08 && offsetof(cShadowMana
               offsetof(cShadowManager, mShadows) == 0x54 && offsetof(cShadowManager, mFreeIndices) == 0x60 &&
               offsetof(cShadowManager, mIndexByName) == 0x6c && offsetof(cShadowManager, mQueue) == 0x8c &&
               offsetof(cShadowManager, mCamera) == 0xa0 && offsetof(cShadowManager, mLightDirection) == 0xac &&
-              offsetof(cShadowManager, mRefBC) == 0xbc && offsetof(cShadowManager, mPass1) == 0xc8 &&
+              offsetof(cShadowManager, mCameraNode) == 0xbc && offsetof(cShadowManager, mPass1) == 0xc8 &&
               offsetof(cShadowManager, mBrush) == 0xcc && offsetof(cShadowManager, mRenderTargets) == 0xd0 &&
               offsetof(cShadowManager, mEnabled) == 0xd1,
               "cShadowManager layout");

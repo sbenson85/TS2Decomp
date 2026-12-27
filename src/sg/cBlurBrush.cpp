@@ -19,19 +19,8 @@ namespace {
 constexpr uint32_t kStride = 5;          // words per 20-byte vertex
 constexpr uint32_t kStateBlockKind = 3;  // CreateStateBlock's first argument
 constexpr uint32_t kClearAll = 0xffff;   // Clear's flags: every buffer
-constexpr uint32_t kClearColourCell = 0x10da49c; // the game global (four floats) the target is cleared to
 constexpr uint8_t kDepthTestId = 0x14, kDepthFunctionId = 0x15, kMipFilterId = 0x1f, kTextureBlendId = 0x19,
                   kAlphaBlendId = 0x11;
-
-// A render state command for the state cache (zeroed, the state's game vtable, id and size).
-template <class State> State Command(uint8_t id, void *vtable)
-{
-    State state{};
-    state.mVTable = vtable;
-    state.mId = id;
-    state.mSize = static_cast<uint16_t>(sizeof(State));
-    return state;
-}
 
 void ReleaseBlock(cIDeviceResource *&block)
 {
@@ -74,9 +63,9 @@ uint32_t cBlurBrush::Release()
     return 0;
 }
 
-uint32_t cBlurBrush::GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device)
+cIDeviceResource *cBlurBrush::GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device)
 {
-    if (mStateBlock && mStateBlock->IsCreated()) return uint32_t(uintptr_t(mStateBlock));
+    if (mStateBlock && mStateBlock->IsCreated()) return mStateBlock;
     cIDeviceState *const state = device->GetStateConst();
     draw2d->ApplyDrawState();
     if (mTexture.mId != nGZSceneGraph::cTextureHandle::kNone) {
@@ -85,33 +74,33 @@ uint32_t cBlurBrush::GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device)
         if (!texture->IsCreated()) texture->Restore();
         if (!texture->IsCreated()) {
             ReleaseBlock(mStateBlock);
-            return 0;
+            return nullptr;
         }
         state->SetTexture(0, reinterpret_cast<cIGZUnknown *>(texture->GetDeviceTexture(0)));
     }
-    auto depth = Command<cDepthTestState>(kDepthTestId, GameAddress<void>(cDepthTestState::kVTable));
-    state->ApplyStateCommand(uint32_t(uintptr_t(&depth)));
-    auto function = Command<cDepthTestFunction>(kDepthFunctionId, GameAddress<void>(cDepthTestFunction::kVTable));
+    auto depth = cStateHeader::Make<cDepthTestState>(kDepthTestId);
+    state->ApplyStateCommand(&depth);
+    auto function = cStateHeader::Make<cDepthTestFunction>(kDepthFunctionId);
     function.mFunction = 7;
-    state->ApplyStateCommand(uint32_t(uintptr_t(&function)));
-    auto mip = Command<cTextureMipFilterState>(kMipFilterId, GameAddress<void>(cTextureMipFilterState::kVTable));
-    state->ApplyStateCommand(uint32_t(uintptr_t(&mip)));
-    auto blend = Command<cTextureBlendState>(kTextureBlendId, GameAddress<void>(cTextureBlendState::kVTable));
-    blend.mColorArg1 = 3;
-    blend.mColorArg2 = 2;
-    blend.mColorArg0 = 3;
-    blend.mAlphaArg1 = 3;
-    blend.mAlphaArg2 = 2;
-    blend.mAlphaArg0 = 3;
-    state->ApplyStateCommand(uint32_t(uintptr_t(&blend)));
-    auto alpha = Command<cAlphaBlendState>(kAlphaBlendId, GameAddress<void>(cAlphaBlendState::kVTable));
+    state->ApplyStateCommand(&function);
+    auto mip = cStateHeader::Make<cTextureMipFilterState>(kMipFilterId);
+    state->ApplyStateCommand(&mip);
+    auto blend = cStateHeader::Make<cTextureBlendState>(kTextureBlendId);
+    blend.mColorOp = 3;
+    blend.mColorArg1 = 2;
+    blend.mColorArg2 = 3;
+    blend.mAlphaOp = 3;
+    blend.mAlphaArg1 = 2;
+    blend.mAlphaArg2 = 3;
+    state->ApplyStateCommand(&blend);
+    auto alpha = cStateHeader::Make<cAlphaBlendState>(kAlphaBlendId);
     alpha.mEnabled = 1;
     alpha.mSource = 1;
     alpha.mDest = 1;
-    state->ApplyStateCommand(uint32_t(uintptr_t(&alpha)));
+    state->ApplyStateCommand(&alpha);
     ReleaseBlock(mStateBlock);
-    state->CreateStateBlock(kStateBlockKind, uint32_t(uintptr_t(&mStateBlock)));
-    return uint32_t(uintptr_t(mStateBlock));
+    state->CreateStateBlock(kStateBlockKind, &mStateBlock);
+    return mStateBlock;
 }
 
 void cBlurBrush::Draw(cIDraw2D *draw2d, uint32_t, uint32_t count, const float *points, const float *)
@@ -119,7 +108,7 @@ void cBlurBrush::Draw(cIDraw2D *draw2d, uint32_t, uint32_t count, const float *p
     cIDeviceDX *const device = GetCurrentDeviceCached();
     if (!device || !device->IsDeviceReady() || !mStateBlock) return;
     device->GetStateConst();
-    device->Clear(kClearAll, GameAddress<const float>(kClearColourCell), 1.0f, 0);
+    device->Clear(kClearAll, ts2_rva_10da49c, 1.0f, 0);
     const float spanX = points[4] - points[0];
     const float spanY = points[5] - points[1];
     uint32_t width = 0, height = 0;

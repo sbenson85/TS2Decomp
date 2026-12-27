@@ -3,8 +3,8 @@
 
 namespace {
 
-// LoadTree builds ours; the slot adapters serve the loaders cTSWantTreeManager::vf8 0x554a50 still builds inline with the
-// game's vtable 0xdd43c0. cTSWantPropertySetLoader's slots (EndElement 0x5528f0, the deleting destructor 0x552220) have no
+// LoadTree and cTSWantTreeManager::LoadTreesFromFile (0x554a50) both build ours; the slot adapters cover any direct
+// calls to the original RVAs. cTSWantPropertySetLoader's slots (EndElement 0x5528f0, the deleting destructor 0x552220) have no
 // entry: only its vtables 0xdd4370 / 0xdd438c refer to them, stored only by the original StartElement 0x553210 and the
 // destructor itself ("in_effect": "callers" under the hooks callers.py names: cTSWantSimulator_Construct & cTSWantTreeLoader_Construct).
 const HookSpec kHooks[] = {

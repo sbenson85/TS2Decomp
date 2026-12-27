@@ -7,19 +7,17 @@ Run: tools/py -I tools/tests/test_status.py
 """
 import contextlib
 import io
-import json
 import os
 import re
 import subprocess
 import sys
-import tarfile
 import unittest
-from pathlib import Path
 from unittest import mock
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import status as S      # noqa: E402
-import subsystem_progress as P  # noqa: E402
+import imagefree as F   # noqa: E402
 import tsdb             # noqa: E402
 
 
@@ -178,6 +176,23 @@ class ImportThunks(unittest.TestCase):
         self.assertEqual(found, {"0x100"})
 
 
+class AdjustorThunks(unittest.TestCase):
+    def test_vtordisp_and_this_adjustors(self):
+        # sub ecx, [ecx - 4]; jmp +0x10 (rel32)
+        c1 = b"\x2b\x49\xfc\xe9" + (0x10).to_bytes(4, "little", signed=True)
+        self.assertEqual(tsdb.parse_adjustor_thunk(0x1000, c1), 0x1000 + 8 + 0x10)
+        # sub ecx, [ecx - 4]; sub ecx, 0x24c; jmp -0x20 (rel32)
+        c2 = b"\x2b\x49\xfc\x81\xe9" + (0x24C).to_bytes(4, "little") + b"\xe9" + (-0x20).to_bytes(4, "little", signed=True)
+        self.assertEqual(tsdb.parse_adjustor_thunk(0x2000, c2), 0x2000 + 14 - 0x20)
+        # sub ecx, 8; jmp +0x04 (rel8)
+        c3 = b"\x83\xe9\x08\xeb\x04"
+        self.assertEqual(tsdb.parse_adjustor_thunk(0x3000, c3), 0x3000 + 5 + 4)
+        # plain jmp without adjustment is not an adjustor thunk
+        self.assertIsNone(tsdb.parse_adjustor_thunk(0x4000, b"\xe9\x10\x00\x00\x00"))
+        # non-jmp body after adjustment is rejected
+        self.assertIsNone(tsdb.parse_adjustor_thunk(0x5000, b"\x83\xe9\x08\xc3"))
+
+
 class GroupFilter(unittest.TestCase):
     ENTRIES = [("A.jsonl", {"rva": "0x1", "src": "src/a.cpp", "test": "tests/a.cpp"}),
                ("B.jsonl", {"rva": "0x2", "src": "src/b.cpp", "test": "tests/b.cpp"})]
@@ -255,6 +270,19 @@ class Headline(unittest.TestCase):
         self.assertEqual((h["bare_reimplemented"], h["rest"]), (32, 64))
         self.assertEqual((h["library"], h["third_party"]), (128, 256))
 
+    def test_recorded_dead_band(self):
+        # 0x20 and 0x40 have entries (no proof counts), 0x100 is third-party, 0x200 has neither entry nor owner.
+        funcs = {**self.FUNCS, "0x200": fn(512)}
+        h = S.headline(funcs, self.STATUS, {"0x80"}, {"0x100"}, {"0x20", "0x40", "0x100", "0x200", "0x777"})
+        self.assertEqual((h["bands"]["dead"], h["dead_fns"], h["done"]), (512, 1, 31 + 512))
+        self.assertEqual((h["bare_reimplemented"], h["rest"]), (32, 64))
+        for proofs, text in (([], "recorded dead 0 (none recorded)"),
+                             ([{"rva": "0x200"}], "recorded dead 512 (1 functions)")):
+            out = io.StringIO()
+            with mock.patch.object(tsdb, "dead_proofs", return_value=proofs), contextlib.redirect_stdout(out):
+                S.print_headline(funcs, self.STATUS, {"0x80"}, {"0x100"})
+            self.assertIn(text, out.getvalue())
+
     def test_verified_wins_a_band_and_only_status_verified_is_verified(self):
         self.assertEqual(tsdb.headline_band({"status": "verified", "absorbed_by": ["0x1"]}), "verified")
         for status in ("reimplemented", "mapped"):
@@ -271,15 +299,23 @@ class Headline(unittest.TestCase):
         self.assertEqual(pick.search(out[0].getvalue())[1], pick.search(out[1].getvalue())[1])
 
     def test_the_real_measures_are_the_status_field_alone(self):
-        """On the real db: both verified figures are the plain sums of status == verified, computed here apart from
-        status.py, and the headline's verified band is EA's verified figure, not a new number."""
+        """On the real db: both verified figures are the bytes of status == verified records, each byte once (a record
+        the db still fuses with the body after it overlaps that body), computed here apart from status.py, and the
+        headline's verified band is EA's verified figure, not a new number."""
         funcs = tsdb.functions()
         sizes = {f["rva"]: f["size"] for f in funcs}
         library = tsdb.library_rvas()
         third = {e["rva"] for e in tsdb.jsonl("subsystems.jsonl") if e["subsystem"] == "third-party"}
         rvas = {e["rva"] for _, e in tsdb.status_entries() if e["status"] == "verified"} & set(sizes)
-        game = sum(sizes[r] for r in rvas - library)
-        ea = sum(sizes[r] for r in rvas - library - third)
+
+        def covered(chosen):
+            byte_set = set()
+            for r in chosen:
+                byte_set.update(range(int(r, 16), int(r, 16) + sizes[r]))
+            return len(byte_set)
+
+        game = covered(rvas - library)
+        ea = covered(rvas - library - third)
         text = subprocess.run([sys.executable, "-I", str(Path(S.__file__)), "--metrics"], capture_output=True, text=True,
                               check=True).stdout
         number = lambda pattern: int(re.search(pattern, text)[1].replace(",", ""))
@@ -288,28 +324,28 @@ class Headline(unittest.TestCase):
         self.assertEqual(number(r"no longer needs decompiling.*: verified ([\d,]+),"), ea)
 
 
-class ProgressPage(unittest.TestCase):
-    """subsystem_progress.py's snapshot: the bands beside an unchanged verified series."""
+class SharedByteAccounting(unittest.TestCase):
+    """status.py --metrics --json and imagefree.py --json agree on the same database."""
 
-    def test_snapshot(self):
-        lines = [json.dumps(e) for e in ({"rva": "0x1", "status": "verified"},
-                                         {"rva": "0x2", "status": "reimplemented", "absorbed_by": ["0x1"]},
-                                         {"rva": "0x4", "status": "reimplemented"}, {"rva": "0x8", "status": "replaced"},
-                                         {"rva": "0x10", "status": "trace-verified"}, {"rva": "0x20", "status": "mapped"},
-                                         {"rva": "0x40", "status": "verified"})]     # 0x40: library, not in the universe
-        tar = io.BytesIO()
-        with tarfile.open(fileobj=tar, mode="w") as archive:
-            data = "\n".join(lines).encode()
-            info = tarfile.TarInfo("db/status/x.jsonl")
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-        universe = {r: {"size": int(r, 16)} for r in ("0x1", "0x2", "0x4", "0x8", "0x10", "0x20")}
-        subs = {r: {"subsystem": "a"} for r in universe}
-        with mock.patch.object(P, "git", return_value=tar.getvalue()), mock.patch.object(P, "stamp", return_value="t"):
-            got = P.snapshot("c", "d", universe, subs)
-        self.assertEqual(got["verified"], {"a": 1})
-        self.assertEqual(got["bands"], {"verified": 1, "absorbed": 2, "replaced": 8, "trace-verified": 16})
-        self.assertEqual(got["no_decompile"], {"a": 27})
+    def test_metrics_and_imagefree_tally_agree(self):
+        funcs = {"0x100": fn(100), "0x130": fn(100), "0x200": fn(40), "0x300": fn(30), "0x400": fn(10)}
+        entries = [("g", {"rva": r, "status": "verified"}) for r in funcs]
+        with mock.patch.object(tsdb, "library_rvas", return_value={"0x200"}), \
+                mock.patch.object(S, "third_party_entries", return_value={"0x300"}), \
+                mock.patch.object(S, "with_tail_calls"), \
+                mock.patch.object(tsdb, "resolve_done", return_value=set()), \
+                mock.patch.object(S, "class_rows", return_value=[]):
+            metrics = S.metrics_data(funcs, entries)
+        own = tsdb.ea_own_rvas(funcs, {"0x200"}, {"0x300"})
+        verified = {int(r, 16) for r in funcs}
+        cls = F.classify(verified, {r: 0 for r in verified}, {r: 0 for r in verified}, {0x100, 0x200})
+        tally = F.tally(funcs, own, verified, cls, {0x100, 0x200}, verified)
+        self.assertEqual(F.METRIC_VERSION, metrics["metric_version"])
+        self.assertEqual(tally["verified_bytes"], metrics["verified_bytes"])
+        self.assertEqual(tally["clean_image_free_bytes"] + tally["image_free_dirty_dep_bytes"],
+                         tally["image_free_bytes"])
+        self.assertEqual(tally["file_clean_bytes"] + tally["dirty_file_bytes"], metrics["verified_bytes"])
+        self.assertEqual((tally["clean_image_free_bytes"], tally["clean_image_free_fns"]), (100, 1))
 
 
 if __name__ == "__main__":

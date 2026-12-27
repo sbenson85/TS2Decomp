@@ -6,6 +6,8 @@
 // other message target (cTSFamilyManager +8, ...) the same one slot. Lane EC (docs/subsystems/startup.md).
 class cIGZMessageTarget2 : public cIGZUnknown {
 public:
+    static constexpr uint32_t kMessageTarget2Iid = 0x452294aa;
+
     // slot 3 (ret 4): true when the message was handled. cCTGFramework 0xc2d2ca, cTSAppFW 0xc27605.
     virtual bool DoMessage(void *message) = 0;
 };

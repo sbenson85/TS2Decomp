@@ -35,10 +35,10 @@ void AssignNamed(ShapeMaterialHandle &handle, const char *name)
 
 cIDisplayList *SlotList() { return static_cast<cIDisplayList *>(GetDetailObject()); }
 
-// The geometry's bound: six floats at +0x14 of its info block.
+// The geometry's bound.
 const nGZCompGeom::BoundBox *GeometryBound(cIOverlayGeometry *geometry)
 {
-    return reinterpret_cast<const nGZCompGeom::BoundBox *>(reinterpret_cast<const uint8_t *>(geometry->GetFlags()) + 0x14);
+    return &reinterpret_cast<const OverlayGeometryInfo *>(geometry->GetFlags())->mBound;
 }
 
 // A counted setter: the new one counted first, then the old one released.
@@ -60,6 +60,8 @@ template <class T> void Drop(cOverlayNode::Held<T> &held)
     }
 }
 
+constexpr uint32_t kOverlaySubsetFlags = 0x81; // AddGeometrySubsets' flags for the overlays
+
 constexpr const char *kMaterialNames[cOverlayNode::kMaterialCount] = {
     "OverlayDecalMaterial",          "OverlayAdditiveMaterial",      "OverlayModulateMaterial",
     "OverlayDecalInverseDepthMaterial", "OverlayDrawNoOverlapMaterial", "OverlayShadowMaterial",
@@ -79,20 +81,20 @@ void cOverlayNode::Clone(uint32_t mode, uint32_t iid, void **out, cINodeCloneCon
         clone->AddRef();
     }
     if (mode != 2) {
-        auto *const cloneImpl = reinterpret_cast<cTransformNodeImpl *>(reinterpret_cast<uint8_t *>(clone) + 0xc);
+        cTransformNodeImpl *const cloneImpl = &static_cast<cTransformNode *>(clone)->mImpl;
         static_cast<cTransformNodeImpl &>(mImpl).CloneInto(this, clone, cloneImpl, mode, context);
     }
     clone->QueryInterface(iid, out);
     if (clone) clone->Release();
 }
 
-void *cOverlayNode::MakeIterator43(void *out, uint32_t a, uint32_t b) { return node_family::BuildIterator43(&mImpl, out, this, a, b); }
-void *cOverlayNode::MakeIterator44(void *out, uint32_t a, uint32_t b) { return node_family::BuildIterator44(&mImpl, out, this, a, b); }
+void *cOverlayNode::MakeIterator43(void *out, uint32_t a, const void *filter) { return node_family::BuildIterator43(&mImpl, out, this, a, filter); }
+void *cOverlayNode::MakeIterator44(void *out, uint32_t a, const void *filter) { return node_family::BuildIterator44(&mImpl, out, this, a, filter); }
 void *cOverlayNode::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
-void cOverlayNode::OnContentChanged(uint32_t transform, uint32_t b, uint32_t c)
+void cOverlayNode::OnContentChanged(const cRigidTransform *transform, const cLimitTransform *limits, uint32_t count)
 {
-    mImpl.SetWorldTransform(reinterpret_cast<const cRigidTransform *>(uintptr_t(transform)), b, c);
+    mImpl.SetWorldTransform(transform, limits, count);
 }
 
 cBoundBox cOverlayNode::GetBoundBoxIn(const cTransform34 *frame)
@@ -143,7 +145,7 @@ void cOverlayNode::Draw(void *viewer, uint32_t planeMask)
     // The node's world frame, then the view's.
     const cRigidTransform world = GetWorldTransform();
     nGZCompGeom::FrameMath frame;
-    frame.mUnknown0 = 1;
+    frame.mFlags = 1;
     std::memcpy(frame.mOffset, world.Translation(), sizeof frame.mOffset);
     frame.SetRotation(world.Rotation());
     const AffineTransform3 placed = *reinterpret_cast<nGZCompGeom::FramePlacement &>(frame).Compose(
@@ -155,14 +157,14 @@ void cOverlayNode::Draw(void *viewer, uint32_t planeMask)
     list->DrawNode(this, &placed, GeometryBound(mGeometry.mObject), planeMask);
 }
 
-void cOverlayNode::Slot83(void *viewer, void *)
+void cOverlayNode::DrawInPass(void *viewer, uint32_t)
 {
     if (!mGenerator.mObject || !mGeometry.mObject) return;
     auto *const list = static_cast<cIDisplayList *>(static_cast<cViewerView *>(viewer)->mDrawer);
     const uint32_t *subsetWords = nullptr;
-    uint32_t word24 = 0;
-    list->AddGeometrySubsets(reinterpret_cast<cIGeometryRender *>(mGeometry.mObject), 0x81, mMaterials.data(), &subsetWords,
-                             &word24, nullptr, nullptr, mSlots.mStart);
+    const float *blendWeights = nullptr;
+    list->AddGeometrySubsets(reinterpret_cast<cIGeometryRender *>(mGeometry.mObject), kOverlaySubsetFlags, mMaterials.data(), &subsetWords,
+                             &blendWeights, nullptr, nullptr, mSlots.mStart);
 }
 
 bool cOverlayNode::Init()

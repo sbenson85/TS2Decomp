@@ -10,6 +10,7 @@
 // (__fastcall called as the original's __thiscall).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "rz/DirectoryScan.h"
@@ -207,7 +208,7 @@ struct Str {
 std::string Text(const cRZString &s)
 {
     char line[48];
-    std::snprintf(line, sizeof(line), "[vt %08x refs %x cap %u]", shape::P(s.mVTable) - shape::P(GameAddress<void>(cRZString::kVTable)),
+    std::snprintf(line, sizeof(line), "[vt %08x refs %x cap %u]", vtpair::ToGame(shape::P(s.mVTable)) - shape::P(GameAddress<void>(cRZString::kVTable)),
                   s.mRefCount, static_cast<unsigned>(s.mString.capacity() > 15 ? 16 : s.mString.capacity()));
     return s.mString + line;
 }
@@ -232,8 +233,10 @@ std::vector<std::string> State(const DirectoryScan *scan)
 {
     std::vector<std::string> s;
     char line[96];
+    // The two padding bytes after the flags (+0x4e, +0x4f) are compared too: neither side writes them.
+    const uint8_t *const pad = reinterpret_cast<const uint8_t *>(&scan->mKeepDot) + 1;
     std::snprintf(line, sizeof(line), "size %u count %u flags %02x %02x pad %02x %02x depth %d index %d", static_cast<unsigned>(scan->mEntries.size()),
-                  scan->mCount, scan->mKeepDotDot, scan->mKeepDot, scan->mPad4e[0], scan->mPad4e[1], scan->mDepth, scan->mCursorIndex);
+                  scan->mCount, scan->mKeepDotDot, scan->mKeepDot, pad[0], pad[1], scan->mDepth, scan->mCursorIndex);
     s.push_back(line);
     if (scan->mCursorIndex != -1) s.push_back("cursor " + Position(scan, &*scan->mCursor));
     s.push_back("dir " + Text(scan->mDirectory));
@@ -556,8 +559,10 @@ DIFF_TEST(DirectoryScan_FindNext, kFindNext)
                         node->mPattern.Construct("C:\\T\\*");
                         node->mHandle = reinterpret_cast<HANDLE>(0x77);
                         const uint32_t r = (side ? reinterpret_cast<FindNextFn>(&dscan::FindNext) : ctx.Original<FindNextFn>(kFindNext))(node) & 0xff;
+                        // The three padding bytes after mIsDirectory must stay as they were.
+                        const unsigned char *pad = raw + offsetof(as2::FindNode, mIsDirectory) + 1;
                         char line[48];
-                        std::snprintf(line, sizeof(line), "r %x dir %02x pad %02x%02x%02x ", r, node->mIsDirectory, node->pad21[0], node->pad21[1], node->pad21[2]);
+                        std::snprintf(line, sizeof(line), "r %x dir %02x pad %02x%02x%02x ", r, node->mIsDirectory, pad[0], pad[1], pad[2]);
                         got[side] = line + Text(node->mName) + " " + Text(node->mPattern);
                         for (const std::string &l : gLog) got[side] += "|" + l;
                         node->mPattern.Destruct();

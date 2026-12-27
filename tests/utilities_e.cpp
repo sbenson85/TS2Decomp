@@ -1,13 +1,15 @@
 // Differential tests for src/misc/UtilitiesE.h.
 //
-// The constructor and the base destructor body are compared on their object bytes (with canary
+// The wrapper destructor body is compared on their object bytes (with canary
 // words after the object). The service cache (0xae8900) uses the service object in game global
 // 0x10c9378 and the cache global 0xa10f8fcc: the service's slot 5 hands out a fake holder, and the
-// holder's slot 5 gives the cached value. The notify functions (0xb6dfb0, 0xb6dfe0) use fake
+// holder's slot 5 gives the cached value. The window-message functions (0xb6dfb0, 0xb6dfe0) use fake
 // objects whose slot 6 gives a target, and the target's slot 13 records (object, key). Every fake
 // records its call, so the call sequences are compared as well as the results.
 #include "difftest.h"
+#include "gz/cIGZWin.h"
 #include "misc/UtilitiesE.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <random>
@@ -139,23 +141,6 @@ void *GetCache(difftest::Context &ctx)
     return *ctx.image.At<void *>(0x10f8fcc);
 }
 
-// A block of random bytes with canary words after it. Both sides start from the same bytes.
-template <typename T> struct Guarded {
-    T object;
-    uint32_t canary[4];
-};
-
-template <typename T> void Fill(Guarded<T> &g, std::mt19937 &gen)
-{
-    for (auto &w : reinterpret_cast<uint32_t(&)[sizeof(T) / 4]>(g.object)) w = gen();
-    for (auto &c : g.canary) c = gen();
-}
-
-template <typename T> void CopyGuarded(Guarded<T> &dst, const Guarded<T> &src)
-{
-    dst = src;
-}
-
 } // namespace
 
 DIFF_TEST(TSLuaWrapperBase_Destruct, 0xb65860)
@@ -163,15 +148,16 @@ DIFF_TEST(TSLuaWrapperBase_Destruct, 0xb65860)
     auto orig = ctx.Original<DtorFn>(0xb65860);
     std::mt19937 gen(2202);
     for (int i = 0; i < 200; ++i) {
-        Guarded<TSLuaWrapperBase> a, b;
-        Fill(a, gen);
-        CopyGuarded(b, a);
-        orig(&a.object);
-        b.object.Destruct();
+        // The object (the cRZUnknown words), then canary words.
+        alignas(nTSLua::cTSLuaWrapper) uint32_t a[6], b[6];
+        for (uint32_t &w : a) w = gen();
+        std::memcpy(b, a, sizeof(a));
+        orig(a);
+        cTSLuaWrapperAdapters::Destruct(reinterpret_cast<nTSLua::cTSLuaWrapper *>(b), nullptr);
         ++ctx.cases;
-        if (std::memcmp(&a, &b, sizeof(a)) != 0)
-            ctx.Fail("TSLuaWrapper dtor body (case %d): vtable %p / %p, refcount %u / %u", i,
-                     a.object.mVTable, b.object.mVTable, a.object.mRefCount, b.object.mRefCount);
+        // Our cRZUnknown table counts as the game's 0xda2fd0 (tests/vt_pairs.h).
+        if (!vtpair::SameBytes(a, b, sizeof(a)))
+            ctx.Fail("TSLuaWrapper dtor body (case %d): vtable %08x / %08x, refcount %u / %u", i, a[0], b[0], a[1], b[1]);
     }
 }
 
@@ -271,7 +257,7 @@ DIFF_TEST(GetMaterialParserCached, 0xae8980)
     SetService(ctx, nullptr);
 }
 
-DIFF_TEST(NotifySlot6ResultWithKey, 0xb6dfb0)
+DIFF_TEST(PostWindowMessage, 0xb6dfb0)
 {
     SetupFakes();
     auto orig = ctx.Original<NotifyFn>(0xb6dfb0);
@@ -288,17 +274,18 @@ DIFF_TEST(NotifySlot6ResultWithKey, 0xb6dfb0)
         std::vector<Call> callsA = gCalls;
 
         gCalls.clear();
-        bool retB = NotifySlot6ResultWithKey(object, key);
+        bool retB = PostWindowMessage(static_cast<cIGZWin *>(object),
+                                      reinterpret_cast<const cIGZWinMgr::WinMessage *>(key));
         ++ctx.cases;
 
         if (retA != static_cast<uint8_t>(retB ? 1 : 0) || !SameCalls(callsA, gCalls))
-            ctx.Fail("NotifySlot6ResultWithKey (case %d): al %u / %u, %zu / %zu calls", i, retA, retB ? 1u : 0u,
+            ctx.Fail("PostWindowMessage (case %d): al %u / %u, %zu / %zu calls", i, retA, retB ? 1u : 0u,
                      callsA.size(), gCalls.size());
     }
     gNextTarget = nullptr;
 }
 
-DIFF_TEST(NotifySlot6ResultWithKeyWords, 0xb6dfe0)
+DIFF_TEST(PostWindowMessageWords, 0xb6dfe0)
 {
     SetupFakes();
     auto orig = ctx.Original<NotifyWordsFn>(0xb6dfe0);
@@ -315,11 +302,11 @@ DIFF_TEST(NotifySlot6ResultWithKeyWords, 0xb6dfe0)
         std::vector<Call> callsA = gCalls;
 
         gCalls.clear();
-        bool retB = NotifySlot6ResultWithKeyWords(object, k0, k1, k2, k3);
+        bool retB = PostWindowMessageWords(static_cast<cIGZWin *>(object), k0, k1, k2, k3);
         ++ctx.cases;
 
         if (retA != static_cast<uint8_t>(retB ? 1 : 0) || !SameCalls(callsA, gCalls))
-            ctx.Fail("NotifySlot6ResultWithKeyWords (case %d): al %u / %u, %zu / %zu calls", i, retA, retB ? 1u : 0u,
+            ctx.Fail("PostWindowMessageWords (case %d): al %u / %u, %zu / %zu calls", i, retA, retB ? 1u : 0u,
                      callsA.size(), gCalls.size());
     }
     gNextTarget = nullptr;

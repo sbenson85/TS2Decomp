@@ -16,10 +16,9 @@
 // and 0xc5a026 (+0x1c), Release 0xc5a02e (+4) and 0xc5a036 (+0x1c), the deleting destructor 0xc59fbf (+4 slot 3, into
 // 0xc59fc7). The AddRef thunks 0x1cc325 / 0x1cc32d are folded (shared_vf_*): byte-identical across classes.
 //
-// Creation: the constructor 0xc59f5a is called only by cTSAppFW's constructor 0xc26147 (ours, hook-shaped: it builds the
-// base with appbase::cGZApp::Construct and the game's vtables), and the vtables are stored only by 0xc59f5a and the
-// destructor body 0xc59f91. So in game the application object carries the game's vtables (through cTSAppFW's) and the
-// adapters serve it; our vtables are exercised by the tests until cTSAppFW (item A2) takes the shape.
+// Creation: the constructor 0xc59f5a is called only by cTSAppFW's constructor 0xc26147 (ours: a real constructor that runs the cGZApp base
+// constructor), and the vtables are stored only by 0xc59f5a and the destructor body 0xc59f91. So the application object
+// carries our compiler-built vtables and the adapters serve the game's own table entries still reached through it.
 namespace gz {
 
 class cGZApp : public rz::cRZSystemService, public cIGZApp {

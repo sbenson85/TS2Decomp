@@ -1,17 +1,28 @@
 #include "game/game.h"
-#include "simantics/PrimGenericSimCallOriginals.h"
+#include "game/owned.h"
+#include "gz/PadSlots.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/GscContext.h"
+#include "ifaces/GscGate.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/GscPeopleTable.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSPersistSystem.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
 #include "rz/RZAutoRef.h"
 #include "rz/ServiceGetters.h"
 #include "rz/StaticGetters2.h"
 #include "simantics/PrimGenericSimCall.h"
+#include "simantics/PrimGenericSimCallHelpers.h"
+#include "simantics/PrimGenericSimCallOriginals.h"
 #include "simantics/PrimGenericSimCallRefs.h"
 #include "simantics/PrimXCommon.h"
 
-using primX::Call;
 using gscref::KeyService;
 using gscref::PackWords;
 using gscref::PlainRef;
-using gscref::QueryViaVirtualBase;
 using gscref::ResourceService;
 using gscref::VBaseRef;
 
@@ -19,92 +30,159 @@ using gscref::VBaseRef;
 // "virtual base" holders: a reference to an object that is released through its virtual base) and the cases that look keys up
 // in the cached services.
 
+// The GUID text case 41 hands on (a .data cell no code writes; standalone/owned_statics.cpp defines it image-free).
+TS2_OWNED_STATIC(const char *, 10171cc);
+
 namespace {
 constexpr uint32_t kDefaultResult = 1;
+
+// nTSSG::cIPerson (iid 0x1a34f3f4, src/sg/cIPerson.h): ToggleFaceOverlay 0x28e720, PrepareForAge 0x28bb20,
+// PreloadOutfit 0x28dee0 (cases 41, 24 and 30).
+struct PersonModelViewThrough3 : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual void ToggleFaceOverlay(const uint8_t *guid, uint32_t flag) = 0; // slot 3
+};
+struct PersonModelView : padslots::PadAfter<PersonModelViewThrough3, 2> {
+    virtual void PrepareForAge(int32_t a0) = 0; // slot 6
+    virtual void PreloadOutfit(int32_t a0) = 0; // slot 7
+};
+
+// cITSGlobals slot 6: the current neighbourhood, only tested for null here (cases 48, 74 and 75).
+struct GlobalsNeighborhoodView : padslots::PadAfter<cIGZUnknown, 3> {
+    virtual uint32_t GetNeighborhood() = 0; // slot 6
+};
+
+// cITSLotInfo slot 8: the current lot's file name.
+struct LotInfoFileView : padslots::PadAfter<cIGZUnknown, 5> {
+    virtual void *GetFileName() = 0; // slot 8
+};
+
+// cTSPersistSystem's primary face, slot 3 (0x1e0890).
+struct PersistSystemView : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual uint8_t GetResource(const Key16 *key, uint32_t lookupId, void **out, uint32_t a, uint32_t b) = 0; // slot 3
+};
+
+// The data import/export contexts of an installed lot (src/ts/cTSNeighborDataImportExportContext.h and its family and
+// neighbourhood siblings). Slot 32 is the neighbour context's GetMapA (case 48); slot 25 is the neighbourhood
+// context's GetMappedNeighborhoodId (case 74) or the family context's GetMappedFamilyId (case 75).
+struct ImportExportContextViewThrough25 : padslots::PadAfter<cIGZUnknown, 22> {
+    virtual uint32_t GetMappedId(int32_t a0, int32_t *answer) = 0; // slot 25
+};
+struct ImportExportContextView : padslots::PadAfter<ImportExportContextViewThrough25, 6> {
+    virtual uint32_t GetMapA(int32_t a0, int32_t *answer) = 0; // slot 32
+};
+
+// cITSSkinCatalog (0xb39110) slot 37 (src/cas/cTSSkinCatalog.h): the skin entry of a key, asked for iid 0xebcf3e20
+// (cITSSkinEntry).
+struct SkinCatalogView : padslots::PadAfter<cIGZUnknown, 34> {
+    virtual uint8_t ApplyEntry(const Key16 *key, uint32_t typeId, void **out) = 0; // slot 37
+};
+
+// cTSObject slot 9 (FindModelInterface), asked for the routing aggregate in case 67.
+struct ObjectModelQueryView : padslots::PadAfter<cIGZUnknown, 6> {
+    virtual uint8_t FindModelInterface(uint32_t a, uint32_t b, void **out) = 0; // slot 9
+};
+
+// cTSTreeStackElem slot 3: the frame's stack object id (case 67).
+struct FrameStackObjectView : padslots::PadAfter<cIGZUnknown, 0> {
+    virtual uint16_t GetStackObjectId() = 0; // slot 3
+};
+
+// cITSPerson slot 43 (0x51c220): a young adult, for which case 76 uses its own age bit.
+struct PersonAgeView : padslots::PadAfter<cIGZUnknown, 40> {
+    virtual uint8_t IsYoungAdult() = 0; // slot 43
+};
 
 } // namespace
 
 // Asks the object for interface (0xfa1c39f7, 0xfa1c39ed) through its slot 9, holding the answer in `ref`.
-static void QueryGraphInterface(void *self, VBaseRef &ref)
+void GenericSimCall::QueryGraphInterface(void *object, VBaseRef &ref)
 {
-    Call<void>(self, 9, 0xfa1c39f7u, 0xfa1c39edu, ref.Reset());
+    As<ifaces::cTSObject>(object)->FindModelInterface(0xfa1c39f7u, 0xfa1c39edu, ref.Reset());
 }
 
-// Case 24 and 30: when the context's slot-3 object's slot 21 is below 4: asks the object for the interface above and, if that
-// object answers the query 0x1a34f3f4 through its virtual base, calls its slot 6 (case 24) or slot 7 (case 30) with
-// argument 0.
+// Cases 24 and 30: when the gate's busy count is below 4 and the object has a person model: prepares it for the age (case
+// 24) or preloads the outfit (case 30) in argument 0.
 uint32_t GenericSimCall::Case24()
 {
-    void *const gate = ContextSlot(3);
-    if (Call<int32_t>(gate, 21) >= 4) return kDefaultResult;
+    if (ContextView()->GetGate()->GetBusyCount() >= 4) return kDefaultResult;
     const int32_t a0 = Arg(0);
     VBaseRef first;
     QueryGraphInterface(mSelf, first);
     if (first.Get()) {
         VBaseRef second;
-        // ORIGINAL-BUG: the original calls the second interface's slot without checking that the answer filled the holder.
-        if (QueryViaVirtualBase(first.Get(), 0x1a34f3f4u, second.Reset())) Call<void>(second.Get(), 6, a0);
+        // Matches original: checks QueryFrom's bool return without separately null-checking second.Get().
+        if (second.QueryFrom(first.Get(), 0x1a34f3f4u)) {
+            As<PersonModelView>(second.Get())->PrepareForAge(a0);
+        }
     }
     return kDefaultResult;
 }
 
 uint32_t GenericSimCall::Case30()
 {
-    void *const gate = ContextSlot(3);
-    if (Call<int32_t>(gate, 21) >= 4) return kDefaultResult;
+    if (ContextView()->GetGate()->GetBusyCount() >= 4) return kDefaultResult;
     const int32_t a0 = Arg(0);
     VBaseRef first;
     QueryGraphInterface(mSelf, first);
     if (first.Get()) {
         VBaseRef second;
-        // ORIGINAL-BUG: as in case 24, the second interface is not checked.
-        if (QueryViaVirtualBase(first.Get(), 0x1a34f3f4u, second.Reset())) Call<void>(second.Get(), 7, a0);
+        // Matches original: checks QueryFrom's bool return without separately null-checking second.Get().
+        if (second.QueryFrom(first.Get(), 0x1a34f3f4u)) {
+            As<PersonModelView>(second.Get())->PreloadOutfit(a0);
+        }
     }
     return kDefaultResult;
 }
 
-// Case 47: result 0 when the object has no such interface (as case 24). Otherwise the interface is asked for 0x1a34f3f4
-// through its virtual base (its answer is not looked at); with no object in the second holder throws 0x1c, else that object
-// gets slot 1 (AddRef) once and the result is 1.
+// Case 47: result 0 when the object has no scene model. Otherwise that is asked for its person model (the answer is not
+// looked at, but none throws 0x1c), which gets one more reference; the result is 1.
 uint32_t GenericSimCall::Case47()
 {
     VBaseRef first;
     QueryGraphInterface(mSelf, first);
     if (!first.Get()) return 0;
     VBaseRef second;
-    (void)QueryViaVirtualBase(first.Get(), 0x1a34f3f4u, second.Reset());
+    (void)second.QueryFrom(first.Get(), 0x1a34f3f4u);
     if (!second.Get()) Throw(0x1c);
-    Call<uint32_t>(second.Get(), 1);
+    As<cIGZUnknown>(second.Get())->AddRef();
     return 1;
 }
 
-// Cases 48, 74, 75: argument 1 = the low word of the answer. When the context's slot 6 says nonzero and the context's slot-23
-// object (call it G) exists, says nonzero to slot 9 and has the type 0xbea28c2 or 0x2c1805b0 (slot 5): the thing slot 10 of G
-// returns names (slot 8) a key service entry (service 0xb390c0, slot 11); keys {first, entry, 2, 0} are looked up with
-// slot 3 of the service's slot-3 object (id, a holder, 0, 0) until one hits, and the held object then gets `slot` with
-// (argument 0, &answer). The answer starts as -1.
+// Cases 48, 74, 75: argument 1 = the low word of the number that an imported lot's id map gives for argument 0, -1 without
+// one. The map is a resource of the current lot's file (keys {first word, the file's group, 2, 0}, the first that is
+// there), asked for only with a neighborhood, a current lot, and the game mode 0xbea28c2 or 0x2c1805b0. `slot` tells which
+// of the maps: 32 GetMapA, else GetMappedId.
 void GenericSimCall::LookupByKeys(const uint32_t *firstWords, int keyCount, uint32_t lookupId, int slot)
 {
     const int32_t a0 = Arg(0);
     int32_t answer = -1;
-    void *const ctx = Context();
-    void *const g = Call<void *>(ctx, 23);
-    if (Call<uint32_t>(Context(), 6) != 0 && g != nullptr && Call<uint32_t>(g, 9) != 0) {
-        bool typeOk = Call<uint32_t>(g, 5) == 0x0bea28c2u;
-        if (!typeOk) typeOk = Call<uint32_t>(g, 5) == 0x2c1805b0u;
+    ifaces::GscContext *const ctx = ContextView();
+    void *const g = ctx->GetHolder();
+    if (As<GlobalsNeighborhoodView>(Context())->GetNeighborhood() != 0 && g != nullptr &&
+        As<gscview::GameStateControllerView>(g)->HasCurrentLotInfo() != 0) {
+        auto *const controller = As<ifaces::cITSGameStateController>(g);
+        bool typeOk = controller->GetModeId() == 0x0bea28c2u;
+        if (!typeOk) typeOk = controller->GetModeId() == 0x2c1805b0u;
         if (typeOk) {
-            void *const thing = Call<void *>(g, 10);
-            void *const service = KeyService();
-            const uint32_t entry = Call<uint32_t>(service, 11, Call<uint32_t>(thing, 8));
+            void *const thing = As<gscview::GameStateControllerView>(g)->GetCurrentLotInfo();
+            auto *const service = As<ifaces::cITSPersistSystem>(KeyService());
+            const uint32_t entry = service->GetGroupIdForPath(As<LotInfoFileView>(thing)->GetFileName());
             PlainRef held;
             Key16 keys[2];
             for (int i = 0; i < keyCount; ++i) keys[i] = Key16{{firstWords[i], entry, 2u, 0u}};
             bool hit = false;
             for (int i = 0; i < keyCount && !hit; ++i) {
-                void *const lookup = Call<void *>(service, 3);
-                hit = (Call<uint32_t>(lookup, 3, &keys[i], lookupId, held.Reset(), 0u, 0u) & 0xff) != 0;
+                void *const lookup = service->GetResourceManager();
+                hit = As<PersistSystemView>(lookup)->GetResource(&keys[i], lookupId, held.Reset(), 0u, 0u) != 0;
             }
-            if (hit) Call<uint32_t>(held.Get(), slot, a0, &answer);
+            if (hit) {
+                auto *const keyed = As<ImportExportContextView>(held.Get());
+                if (slot == 32) {
+                    keyed->GetMapA(a0, &answer);
+                } else {
+                    keyed->GetMappedId(a0, &answer);
+                }
+            }
         }
     }
     SetArg(1, static_cast<uint16_t>(answer));
@@ -131,8 +209,8 @@ uint32_t GenericSimCall::Case75()
     return kDefaultResult;
 }
 
-// Case 84: key {arg7 | arg6 << 16, arg5 | arg4 << 16, arg3 | arg2 << 16, 0} to slot 37 of the resource service (0xb39110) with
-// 0xebcf3e20 and an empty holder (released afterwards).
+// Case 84: applies the skin catalog's entry with the key {arg7 | arg6 << 16, arg5 | arg4 << 16, arg3 | arg2 << 16, 0}
+// (interface 0xebcf3e20; the entry is not kept). The result is whether it could.
 uint32_t GenericSimCall::Case84()
 {
     // Read in the original's order (see KeyedEntry): the last pair first, each pair low word first.
@@ -148,54 +226,54 @@ uint32_t GenericSimCall::Case84()
     const Key16 key{{first, second, third, 0u}};
     void *const service = ResourceService();
     PlainRef held;
-    // The branch result is the service's answer (1 when its low byte is nonzero, else 0); lane Z4: ours dropped it and always gave 1.
-    return (Call<uint32_t>(service, 37, &key, 0xebcf3e20u, held.Reset()) & 0xff) != 0 ? 1u : 0u;
+    // The branch result is the service's answer (1 when its low byte is nonzero, else 0).
+    return As<SkinCatalogView>(service)->ApplyEntry(&key, 0xebcf3e20u, held.Reset()) != 0 ? 1u : 0u;
 }
 
-// Case 67: the person-list object for argument 0 (none throws 0x37) gives a value (slot 15) the object table turns into an
-// object (slot 43; none throws 0x1c). That object's slot-8 object is asked (slot 9, ids 0xbc66baec / 0x3c66baf1) for an
-// interface held for the call; when it answers nonzero to its slot 0, it gets slot 12 with a block of four words (the frame's
-// slot 3, arguments 1, 2, 3).
+// Case 67: the lot's Sim of the neighbor in argument 0 (throws 0x37 without such a neighbor, 0x1c when their Sim is not on
+// the lot): when its model has a route, the route's target becomes the frame's stack object with arguments 1, 2 and 3. The
+// result is whether it did.
 uint32_t GenericSimCall::Case67()
 {
-    void *const person = Call<void *>(mL24, 16, static_cast<int32_t>(Arg(0)), 1u);
+    void *const person = PeopleTable()->FindPerson(static_cast<int32_t>(Arg(0)), 1u);
     if (!person) Throw(0x37);
-    void *const target = Call<void *>(mL1c, 43, Call<uint32_t>(person, 15));
+    void *const target = ObjectTable()->FindObjectByHandle(As<ifaces::cITSNeighbor>(person)->GetPersonDataId());
     if (!target) Throw(0x1c);
     VBaseRef held;
-    uint32_t result = 0; // (the original sets 0 here; lane Z4: ours had left the default 1)
-    void *const owner = Call<void *>(target, 8);
-    if ((Call<uint32_t>(owner, 9, 0xbc66baecu, 0x3c66baf1u, held.Reset()) & 0xff) != 0) {
-        if ((Call<uint32_t>(held.Get(), 0) & 0xff) != 0) {
+    uint32_t result = 0;
+    void *const owner = As<gscview::PersonSimObjectView>(target)->GetSimObject();
+    if (As<ObjectModelQueryView>(owner)->FindModelInterface(0xbc66baecu, 0x3c66baf1u, held.Reset()) != 0) {
+        auto *const fp = As<gscview::RoutingAggregateView>(held.Get());
+        if (fp->HasRoute() != 0) {
             uint16_t block[4];
-            block[0] = Call<uint16_t>(mFrame, 3);
+            block[0] = As<FrameStackObjectView>(mFrame)->GetStackObjectId();
             block[1] = static_cast<uint16_t>(Arg(1));
             block[2] = static_cast<uint16_t>(Arg(2));
             block[3] = static_cast<uint16_t>(Arg(3));
-            if ((Call<uint32_t>(held.Get(), 12, block) & 0xff) != 0) result = 1; // the answer of the held object is the result
+            if (fp->SetTargetIfRouting(block) != 0) result = 1; // the answer of the held object is the result
         }
     }
     return result;
 }
 
-// Case 76: argument 0 (sign-extended) is an id; the object for argument 1 (object table) is held and asked for the interface
-// 0x5a69d3d5: slot 10 gives two words (0x3a and 0x41, with 1), which become two masks (the first from bands: 0x10 above 0x32, 8
-// above 0x12, 4 above 0xf, 2 above 2, 1 above 1, 0x20 above 0, 0x40 for -1, else all ones; the second 1 for 1, 2 for 0, else all
-// ones); slot 43 forces the first word to -1. Then the key {0xac598eac, <slot 11 of the cached slot-23 object>, id, 0xb0858c5f}
-// is looked up in the key service (slot 5, id 0xac598ea8); the hit is dropped again unless its slot 22 value (when nonzero)
-// intersects the first mask and then its slot 23 value (when nonzero) the second. Result 1 with a hit kept, else 0.
+// Case 76: whether the outfit resource with the instance id in argument 0 (sign-extended) exists in the current lot's group
+// and suits the person in argument 1. Its age mask (slot 22), when nonzero, must have the person's age (person data 0x3a:
+// 0x10 above 0x32, 8 above 0x12, 4 above 0xf, 2 above 2, 1 above 1, 0x20 above 0, 0x40 for -1, which a young adult counts
+// as; else all ones), and its gender mask (slot 23), when nonzero, the person's gender (person data 0x41: 1 for 1, 2 for 0;
+// else all ones).
 uint32_t GenericSimCall::Case76()
 {
     const int32_t id = Arg(0);
     // The holder takes its reference in its constructor (an AddRef that throws leaves nothing to release, as in the original).
-    PlainRef target(Call<void *>(mL1c, 29, static_cast<int32_t>(Arg(1))));
+    PlainRef target(ObjectTable()->FindObject(static_cast<int32_t>(Arg(1))));
     PlainRef iface;
     int32_t mask22 = -1;
     int32_t mask23 = -1;
-    if (target.Get() && (Call<uint32_t>(target.Get(), 0, 0x5a69d3d5u, iface.Reset()) & 0xff) != 0) {
-        int16_t w54 = Call<int16_t>(iface.Get(), 10, 0x3au, 1u);
-        const int16_t w210 = Call<int16_t>(iface.Get(), 10, 0x41u, 1u);
-        if ((Call<uint32_t>(iface.Get(), 43) & 0xff) != 0) w54 = -1;
+    if (target.Get() && As<ifaces::cTSObject>(target.Get())->QueryInterface(0x5a69d3d5u, iface.Reset()) != 0) {
+        auto *const person = As<ifaces::cITSPerson>(iface.Get());
+        int16_t w54 = static_cast<int16_t>(person->GetPersonData(0x3au, 1u));
+        const int16_t w210 = static_cast<int16_t>(person->GetPersonData(0x41u, 1u));
+        if (As<PersonAgeView>(iface.Get())->IsYoungAdult() != 0) w54 = -1;
         if (w54 > 0x32) mask22 = 0x10;
         else if (w54 > 0x12) mask22 = 8;
         else if (w54 > 0xf) mask22 = 4;
@@ -209,29 +287,28 @@ uint32_t GenericSimCall::Case76()
     void *const service = KeyService();
     PlainRef found;
     uint32_t cached = 0;
-    if (void *const slot23 = GetCachedSlot23()) cached = Call<uint32_t>(slot23, 11); // 0x54a380
+    if (void *const gameStateController = GetGameStateController()) {
+        cached = As<gscview::GameStateControllerView>(gameStateController)->GetCurrentLotGroupId(); // 0x54a380
+    }
     const Key16 key{{0xac598eacu, cached, static_cast<uint32_t>(id), 0xb0858c5fu}};
-    if ((Call<uint32_t>(service, 5, &key, 0xac598ea8u, found.Reset(), 0u, 0u) & 0xff) != 0) {
+    if (As<ifaces::cITSPersistSystem>(service)->GetResource(&key, 0xac598ea8u, found.Reset(), 0, 0) != 0) {
+        auto *const res = As<gscview::SimOutfitDataView>(found.Get());
         bool drop = false;
-        if (Call<uint32_t>(found.Get(), 22) != 0) {
-            if ((Call<uint32_t>(found.Get(), 22) & static_cast<uint32_t>(mask22)) == 0) drop = true;
+        // Original evaluates slot 22 and slot 23 twice (once for the nonzero guard, once for the mask test).
+        if (res->GetAges() != 0) {
+            if ((res->GetAges() & static_cast<uint32_t>(mask22)) == 0) drop = true;
         }
-        if (!drop && Call<uint32_t>(found.Get(), 23) != 0) {
-            if ((Call<uint32_t>(found.Get(), 23) & static_cast<uint32_t>(mask23)) == 0) drop = true;
+        if (!drop && res->GetGenders() != 0) {
+            if ((res->GetGenders() & static_cast<uint32_t>(mask23)) == 0) drop = true;
         }
-        if (drop) {
-            // 0x57ca80 with null: clear the holder, releasing what it held.
-            void *old = found.mRef.mObject;
-            found.mRef.mObject = nullptr;
-            if (old) Call<uint32_t>(old, 2);
-        }
+        if (drop) found.Assign(nullptr);
     }
     return found.Get() != nullptr ? 1 : 0;
 }
 
 // Case 41: asks the stack object (none throws 0xa; argument 0 is read first) for the interface (0xfa1c39f7, 0xfa1c39ed) through
 // its slot 9 (none throws 0x1c) and that for 0x1a34f3f4 through its virtual base. If that answers, its slot 3 gets the GUID the
-// string at game global 0x10171cc parses to (0x4f8eb0) and a flag (argument 0 == 1); if it does not answer and the holder is
+// text in the cell 0x10171cc parses to (0x4f8eb0) and a flag (argument 0 == 1); if it does not answer and the holder is
 // empty, throws 0x1c.
 uint32_t GenericSimCall::Case41()
 {
@@ -241,12 +318,11 @@ uint32_t GenericSimCall::Case41()
     QueryGraphInterface(obj, first);
     if (!first.Get()) Throw(0x1c);
     VBaseRef second;
-    if (QueryViaVirtualBase(first.Get(), 0x1a34f3f4u, second.Reset())) {
+    if (second.QueryFrom(first.Get(), 0x1a34f3f4u)) {
         const uint8_t flag = a0 == 1 ? 1 : 0;
         alignas(16) uint8_t guid[16] = {};
-        const char *const text = *GameAddress<const char *>(0x10171cc);
-        gscorig::ParseGuid(guid, text);
-        Call<void>(second.Get(), 3, guid, static_cast<uint32_t>(flag));
+        gscorig::ParseGuid(guid, ts2_rva_10171cc);
+        As<PersonModelView>(second.Get())->ToggleFaceOverlay(guid, static_cast<uint32_t>(flag));
     } else if (!second.Get()) {
         Throw(0x1c);
     }
@@ -260,14 +336,16 @@ uint32_t GenericSimCall::Case42()
 {
     void *const obj = StackObject();
     PlainRef iface;
-    Call<uint32_t>(obj, 0, 0x5a69d3d5u, iface.Reset());
+    As<ifaces::cTSObject>(obj)->QueryInterface(0x5a69d3d5u, iface.Reset());
     if (!iface.Get()) Throw(0x1c);
-    const uint8_t check = gscorig::CheckStackObject(obj);
+    const uint8_t check = gschelpers::GscHelperAdapters::CheckStackObject(obj);
     VBaseRef graph;
     QueryGraphInterface(obj, graph);
     if (graph.Get() && check == 0) {
         VBaseRef second;
-        if (QueryViaVirtualBase(graph.Get(), 0x1a34f3f4u, second.Reset())) Call<uint32_t>(second.Get(), 2);
+        if (second.QueryFrom(graph.Get(), 0x1a34f3f4u)) {
+            As<cIGZUnknown>(second.Get())->Release();
+        }
     }
     return kDefaultResult;
 }

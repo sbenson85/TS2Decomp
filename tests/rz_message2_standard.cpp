@@ -1,7 +1,8 @@
 // Differential tests for cRZMessage2Standard: QueryInterface, Release, the id setter and
 // comparisons, the value setters and the flag getters. Objects carry the original vtable, so the
 // calls the originals make through it (AddRef, the id getter of an argument, the deleting
-// destructor) run original code, except where a recording vtable makes them observable.
+// destructor) run original code, except where a recording vtable makes them observable. Our members are
+// called qualified, so the object's table (the image's) only serves the calls they make virtually.
 #include "difftest.h"
 #include "rz/cRZMessage2Standard.h"
 
@@ -41,7 +42,7 @@ cRZMessage2Standard *Make(const void *vtable, const State &s)
 {
     auto *p = static_cast<cRZMessage2Standard *>(::operator new(sizeof(cRZMessage2Standard)));
     std::memcpy(static_cast<void *>(p), s.bytes, kSize);
-    p->mVTable = vtable;
+    *reinterpret_cast<const void **>(p) = vtable; // the table under test, over our own
     p->mRefCount = s.refs;
     return p;
 }
@@ -105,7 +106,7 @@ void QueryInterfaceTest(difftest::Context &ctx, std::mt19937 &rng)
         cRZMessage2Standard *a = Make(vtable, s), *b = Make(vtable, s);
         void *outA = nullptr, *outB = nullptr;
         uint8_t ra = orig(a, iid, &outA);
-        uint8_t rb = static_cast<uint8_t>(b->QueryInterface(iid, &outB));
+        uint8_t rb = static_cast<uint8_t>(b->cRZMessage2Standard::QueryInterface(iid, &outB));
         ++ctx.cases;
         if (ra != rb) ctx.Fail("QueryInterface(%08x): returned %u, ours %u", iid, ra, rb);
         // The out pointer is written only when accepted, and then points at the object.
@@ -132,7 +133,7 @@ void ReleaseTest(difftest::Context &ctx, std::mt19937 &rng)
         uint32_t flagsA = gDeleteFlags;
         gDeleted = 0;
         gDeleteFlags = 0;
-        uint32_t rb = b->Release();
+        uint32_t rb = b->cRZMessage2Standard::Release();
         int deletedB = gDeleted;
         uint32_t flagsB = gDeleteFlags;
         ++ctx.cases;
@@ -158,7 +159,7 @@ void SetIdTest(difftest::Context &ctx, std::mt19937 &rng)
         uint32_t id = (rng() % 4 == 0) ? 0 : static_cast<uint32_t>(rng());
         cRZMessage2Standard *a = Make(vtable, s), *b = Make(vtable, s);
         orig(a, id);
-        b->SetId(id);
+        b->cRZMessage2Standard::SetType(id);
         ++ctx.cases;
         if (!SameObject(a, b)) ctx.Fail("SetId(%08x): object state differs (flags %02x vs %02x)", id, a->mFlags, b->mFlags);
         ::operator delete(a);
@@ -178,20 +179,21 @@ void IdCompareTest(difftest::Context &ctx, std::mt19937 &rng)
         State s = RandomState(rng, 1);
         cRZMessage2Standard *a = Make(vtable, s), *b = Make(vtable, s);
         uint32_t mine = (rng() % 3 == 0) ? static_cast<uint32_t>(rng()) : rng() % 4;
-        a->mId = b->mId = mine;
+        a->mType = b->mType = mine;
         // The argument is either a counting stand-in or a real message with the original code.
         const bool stand_in = rng() % 2;
         FakeMessage fake(rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : rng() % 4);
         cRZMessage2Standard *real = Make(vtable, s);
-        real->mId = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : rng() % 4;
+        real->mType = rng() % 3 == 0 ? static_cast<uint32_t>(rng()) : rng() % 4;
         const void *arg = stand_in ? static_cast<const void *>(&fake) : static_cast<const void *>(real);
-        const uint32_t argId = stand_in ? fake.id : real->mId;
+        const uint32_t argId = stand_in ? fake.id : real->mType;
         for (int which = 0; which < 2; ++which) {
             gGetIdCalls = 0;
             uint8_t ra = which == 0 ? equals(a, arg) : less(a, arg);
             int callsA = gGetIdCalls;
             gGetIdCalls = 0;
-            bool rb = which == 0 ? b->IdEquals(arg) : b->IdLess(arg);
+            auto *const other = static_cast<cIGZMessage2 *>(const_cast<void *>(arg));
+            bool rb = which == 0 ? b->cRZMessage2Standard::IsEqual(other) : b->cRZMessage2Standard::IsLess(other);
             int callsB = gGetIdCalls;
             ++ctx.cases;
             if (ra != static_cast<uint8_t>(rb) || callsA != callsB)
@@ -218,13 +220,25 @@ void SetValueTest(difftest::Context &ctx, std::mt19937 &rng)
             cRZMessage2Standard *a = Make(vtable, s), *b = Make(vtable, s);
             orig(a, value);
             switch (n) {
-            case 0: b->SetValue0(value); break;
-            case 1: b->SetValue1(value); break;
-            case 2: b->SetValue2(value); break;
-            default: b->SetValue3(value); break;
+            case 0: b->cRZMessage2Standard::SetData1(value); break;
+            case 1: b->cRZMessage2Standard::SetData2(value); break;
+            case 2: b->cRZMessage2Standard::SetData3(value); break;
+            default: b->cRZMessage2Standard::SetData4(value); break;
             }
             ++ctx.cases;
             if (!SameObject(a, b)) ctx.Fail("SetValue%d(%08x): object state differs", n, value);
+            // The pointer form (slots 12, 17, 22, 27) is the same body in the original: the same bytes result.
+            cRZMessage2Standard *c = Make(vtable, s);
+            void *pointer = reinterpret_cast<void *>(static_cast<uintptr_t>(value));
+            switch (n) {
+            case 0: c->cRZMessage2Standard::SetVoid1(pointer); break;
+            case 1: c->cRZMessage2Standard::SetVoid2(pointer); break;
+            case 2: c->cRZMessage2Standard::SetVoid3(pointer); break;
+            default: c->cRZMessage2Standard::SetVoid4(pointer); break;
+            }
+            ++ctx.cases;
+            if (!SameObject(a, c)) ctx.Fail("SetVoid%d(%08x): object state differs", n + 1, value);
+            ::operator delete(c);
             ::operator delete(a);
             ::operator delete(b);
         }
@@ -247,12 +261,12 @@ void FlagGetterTest(difftest::Context &ctx)
             uint8_t ra = orig(a);
             bool rb = false;
             switch (g) {
-            case 0: rb = b->HasValue0(); break;
-            case 1: rb = b->HasValue1(); break;
-            case 2: rb = b->HasValue2(); break;
-            case 3: rb = b->HasValue3(); break;
-            case 4: rb = b->HasPtr20(); break;
-            default: rb = b->HasPtr24(); break;
+            case 0: rb = b->cRZMessage2Standard::HasData1(); break;
+            case 1: rb = b->cRZMessage2Standard::HasData2(); break;
+            case 2: rb = b->cRZMessage2Standard::HasData3(); break;
+            case 3: rb = b->cRZMessage2Standard::HasData4(); break;
+            case 4: rb = b->cRZMessage2Standard::HasString(); break;
+            default: rb = b->cRZMessage2Standard::HasIGZUnknown(); break;
             }
             ++ctx.cases;
             const uint8_t expected = (flags & masks[g]) ? 1 : 0;
@@ -265,6 +279,31 @@ void FlagGetterTest(difftest::Context &ctx)
 }
 
 } // namespace
+
+// The folded getters (never hooked: one body shared by unrelated classes) as our compiler table holds them: slots 4
+// (0x145770), 9/10 (0x149cf0), 14/15 (0x149d00), 19/20 (0x148ba0), 24/25 (0x147d00) and 32 (0x15e970), each run on
+// random objects through the image's table and through ours; the result and the object (untouched) compared.
+DIFF_TEST(RZMessage2Standard_TableGetters, 0x148ba0)
+{
+    static const unsigned kSlots[] = {4, 9, 10, 14, 15, 19, 20, 24, 25, 32};
+    const auto *image = static_cast<void *const *>(ctx.image.At(cRZMessage2Standard::kVTable));
+    const auto *ours = static_cast<void *const *>(cRZMessage2Standard::OwnVTable());
+    std::mt19937 rng(0x148ba0);
+    for (unsigned slot : kSlots) {
+        for (int c = 0; c < 200; ++c) {
+            const State s = RandomState(rng, 1 + rng() % 4);
+            cRZMessage2Standard *a = Make(image, s), *b = Make(ours, s);
+            const uint32_t ra = reinterpret_cast<ReturnU32>(image[slot])(a);
+            const uint32_t rb = reinterpret_cast<ReturnU32>(ours[slot])(b);
+            ++ctx.cases;
+            if (ra != rb) ctx.Fail("slot %u case %d: returned %x, the image's table %x", slot, c, rb, ra);
+            if (std::memcmp(reinterpret_cast<const uint8_t *>(a) + 4, reinterpret_cast<const uint8_t *>(b) + 4, kSize - 4) != 0)
+                ctx.Fail("slot %u case %d: the object differs", slot, c);
+            ::operator delete(a);
+            ::operator delete(b);
+        }
+    }
+}
 
 DIFF_TEST(cRZMessage2Standard_All, 0x1c0660)
 {

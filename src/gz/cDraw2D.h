@@ -30,18 +30,31 @@
 #include "gz/cShaderProgramsDX.h"
 #include "gz/cTextureAtlas.h"
 #include "gz/cVertexFormat.h"
+#include "rz/ServiceGetters.h" // CachedService
+
+TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c95ec); // the behaviour's GetEventManager cache (0x14e670)
 
 namespace nGZGraphic4 {
 
 class cIDeviceDX;
+class cIDeviceResource;
+class cIPixelFormat;
+class cILockableSurface;
 class cIDeviceState;
 class cIDynamicVertexArray;
 class cIDraw2D;
 
-// What cIDraw2D draws with (SetMaterial): slot 3 the state block it applies (0: the default one), slot 4 the shape.
+// The draw system service, as the renderer and its buffer caches reach it: the getter 0x14f330 (hooked) and its cache,
+// the game cell 0x10c95dc (cDraw2D::kDrawSystemCell). Uncounted, as the original's getters leave it.
+inline cIGZDrawSystem *DrawSystem()
+{
+    return CachedService<cIGZDrawSystem, ts2_rva_10c95dc, cIGZDrawSystem::kServiceId, cIGZDrawSystem::kIid>();
+}
+
+// What cIDraw2D draws with (SetMaterial): slot 3 the state block it applies (null: the default one), slot 4 the shape.
 class cIDraw2DMaterial : public cIGZUnknown {
 public:
-    virtual uint32_t GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) = 0; // 3
+    virtual cIDeviceResource *GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) = 0; // 3
     // 4: `count` points (x, y floats) and one value per point (0, 1, 2, 3 around a shape; 0, 1, 1, 0 along a line);
     // kind 0 a filled shape, 1 a line.
     virtual void Draw(cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *values) = 0;
@@ -62,7 +75,7 @@ struct cDraw2DPoint {
 // GetRecordInfo's answer: an image record's size and its buffer's pixel format (0x18a7f0's).
 struct cDraw2DRecordInfo {
     uint32_t width, height;
-    void *pixelFormat;
+    cIPixelFormat *pixelFormat;
 };
 
 // nGZGraphic4::cIDraw2D (slots 15-42 after the behaviour's; the template's deleting destructor is 43).
@@ -93,7 +106,7 @@ public:
     virtual int32_t CreateRecord(uint32_t width, uint32_t height, uint32_t c, uint32_t d) = 0;
     // 30: record `record`'s pixels from a memory image (bits, format, width, height, pitch), copied into the record's
     // buffer and uploaded; nothing for the record -1. `key` (not null) is a word stored at the record's +0x1c.
-    virtual void SetRecordPixels(int32_t record, void *bits, void *format, uint32_t width, uint32_t height,
+    virtual void SetRecordPixels(int32_t record, void *bits, cIPixelFormat *format, uint32_t width, uint32_t height,
                                  uint32_t pitch, const uint32_t *key) = 0;
     virtual void RebuildAtlases() = 0;                                                         // 31
     virtual void Tick() = 0;                                                                   // 32: 31 when due
@@ -114,6 +127,7 @@ public:
 // The behaviour template's cells (cAbstractBehaviorTypeT<cIDraw2D, cRefSingleThreaded>).
 struct cDraw2DBehaviorTraits {
     static constexpr uint32_t kEventManagerCell = 0x10c95ec; // 0x14e670's cache
+    static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10c95ec; }
     // The registry (the template's slots 12-14 read it): RegistryFor(0, ...) without adding a record.
     static nGZEvent::cEventAttributeMap *Registry();
     // 0x1516f0 (cdecl; lane OZ): the registry, built on first use, and `attribute` added under `id` when id is not 0
@@ -160,15 +174,14 @@ public:
             }
         }
         // The new one counted, stored, the old one released (nothing when they are the same).
-        void Assign(T *object)
+        void Assign(T *replacement)
         {
             T *const old = p;
-            if (object == old) return;
-            if (object) object->AddRef();
-            p = object;
+            if (replacement == old) return;
+            if (replacement) replacement->AddRef();
+            p = replacement;
             if (old) old->Release();
         }
-        uint32_t Word() const { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
     };
 
     // The textures of a pool, counted: released (each one there) when the pool goes (0x14c060).
@@ -201,14 +214,12 @@ public:
         uint32_t width = 0, height = 0; // +4
         uint32_t c = 0, d = 0;         // +0xc (CreateRecord's)
         uint8_t bufferUncounted = 0;   // +0x14: the buffer is not released with the record
-        uint8_t pad15[3] = {};
         cIGZBuffer *buffer = nullptr;  // +0x18
-        uint32_t word1c = 0;           // +0x1c
+        uint32_t colorKey = 0;         // +0x1c: the colour key (0x00RRGGBB) of a keyed upload, 0 for none
         uint32_t columns = 0, rows = 0; // +0x20
         uint32_t pool = kUnplaced;     // +0x28
         std::vector<CellRef> cells;    // +0x2c, columns * rows
         uint8_t borderX = 0, borderY = 0; // +0x38: each cell's border texels (2 per side where the texture is smaller)
-        uint8_t pad3a[2] = {};
     };
 
     cDraw2D();           // 0x14ba80
@@ -220,7 +231,7 @@ public:
     uint32_t Release() override { return Behavior::Release(); } // 0x1518a0
 
     // ---- nGZEvent::cIAbstractBehaviorType ----
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x1500e0
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x1500e0
 
     // ---- cIDraw2D ----
     void SetMaterial(cIDraw2DMaterial *material) override;                                   // 0x151ad0
@@ -234,12 +245,13 @@ public:
     void FillQuad(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t x3,
                   int32_t y3) override;                                                      // 0x14efc0
     void SetBlendMode(uint32_t mode, float alpha) override;                                  // 0x151c40
+    using cGZDrawContextRenderToHardware::SetBlendMode; // the engine's one-argument slot 8 stays visible
     void DrawImage(const cGZRect *destination, int32_t record, const cGZRect *source) override; // 0x14d2e0
     void DrawRecord(const cGZRect *destination, int32_t record) override;                    // 0x14d8e0
     void DrawImageAt(int32_t x, int32_t y, int32_t record, const cGZRect *source) override;  // 0x14df20
     void DrawRecordAt(int32_t x, int32_t y, int32_t record) override;                        // 0x14deb0
     int32_t CreateRecord(uint32_t width, uint32_t height, uint32_t c, uint32_t d) override;  // 0x14eb10
-    void SetRecordPixels(int32_t record, void *bits, void *format, uint32_t width, uint32_t height, uint32_t pitch,
+    void SetRecordPixels(int32_t record, void *bits, cIPixelFormat *format, uint32_t width, uint32_t height, uint32_t pitch,
                          const uint32_t *key) override;                                      // 0x1522d0
     void RebuildAtlases() override;                                                          // 0x14e1e0
     void Tick() override;                                                                    // 0x14ee00
@@ -256,7 +268,7 @@ public:
     cDraw2DRecordInfo GetRecordInfo(int32_t record) override;                                // 0x150140
 
     // ---- cGZDrawContextRenderToHardware (+8): its derived part ----
-    void vf19() override;                                                    // 0x151a60: the draw system's flag
+    void EndBatch() override;                                                // 0x151a60: the draw system's flag
     bool OnTargetSet() override;                                             // 0x14f960
     void OnDetach() override {}                                              // shared 0x140fe0
     void ApplyState() override;                                              // 0x14fd00
@@ -294,12 +306,21 @@ public:
     // 0x14dfa0 (cdecl, 8 arguments; lane OZ): the width x height 32-bit pixels at `src` (rows `stride` bytes apart)
     // written into the rectangle `rect` of the lockable `surface`, a pixel whose (value & mask) equals `key` written
     // as 0. Nothing is locked when width or height is 0.
-    static void __cdecl UploadKeyed32(const uint8_t *src, uint32_t width, uint32_t height, uint32_t stride, void *surface,
-                                      const cGZRect *rect, uint32_t key, uint32_t mask);
-    // 0x150e20 (thiscall, this = out; __fastcall with edx unused has its shape, so it is hooked as it is): the overlap
-    // of a and b, or all zeros and false when they don't meet. Written field by field, so out may be a. Slot 25 (game
-    // code) calls it too.
-    static bool __fastcall Intersect(cGZRect *out, void *unusedEdx, const cGZRect *a, const cGZRect *b);
+    static void __cdecl UploadKeyed32(const uint8_t *src, uint32_t width, uint32_t height, uint32_t stride,
+                                      cILockableSurface *surface, const cGZRect *rect, uint32_t key, uint32_t mask);
+    // 0x150e20: the overlap of a and b, or all zeros and false when they don't meet. Written field by field, so out may
+    // be a or b. Callers all over the image use it (windows, terrain, the scene graph's dirty rectangles).
+    static bool Intersect(cGZRect *out, const cGZRect *a, const cGZRect *b);
+    // DrawImage's work, apart from the handler: the part `source` of the image record drawn into `destination`.
+    void DrawImageBody(const cGZRect *destination, int32_t index, const cGZRect *source);
+    // DrawRecord's work, apart from the handler: the whole image record stretched to `destination`.
+    void DrawRecordBody(const cGZRect *destination, int32_t index);
+    // One atlas cell's quad (the corners in target pixels, the texture coordinates) drawn with the cell's texture.
+    struct Quad;
+    void DrawQuad(cIGZUnknown *texture, const Quad &quad);
+    // DrawTriangles / DrawQuads' loop: batches of up to kBatchVertices vertices, two triangles per four vertices for
+    // `quads`, else one index per vertex.
+    void DrawVertexBatches(const Vertex *vertices, int32_t count, bool quads);
 
     Ref<cIDeviceDX> mDevice;                // +0x104
     Ref<cIDeviceState> mState;              // +0x108
@@ -308,8 +329,7 @@ public:
     Ref<cIDeviceResource> mEngineBlock;     // +0x120 ApplyState's
     int32_t mCurrentRecord;                 // +0x124 the engine's texture record (-1 none)
     uint32_t mChangeCount;                  // +0x128 the state cache's count when the engine last set state
-    bool mDrawSystemFlag;                   // +0x12c the draw system's flag (vf19; not set by the constructor)
-    uint8_t mPad12d[3];
+    bool mDrawSystemFlag;                   // +0x12c the draw system's flag (EndBatch; not set by the constructor)
     Ref<cIVertexFormat> mVertexFormat;      // +0x130
     uint32_t mPositionOffset;               // +0x134 in the 20-byte vertex
     uint32_t mColourOffset;                 // +0x138
@@ -325,7 +345,6 @@ public:
     std::vector<cDraw2DClip> mClips;        // +0x1b4
     bool mClipEmpty;                        // +0x1c0 the top clip is empty: nothing draws
     bool mNeedsRebuild;                     // +0x1c1 the atlases want rebuilding (Tick)
-    uint8_t mPad1c2[2];
 };
 static_assert(sizeof(cDraw2D::Pool) == 0x18 && sizeof(cDraw2D::Record) == 0x3c, "element sizes");
 static_assert(offsetof(cDraw2D::Record, buffer) == 0x18 && offsetof(cDraw2D::Record, cells) == 0x2c &&
@@ -379,10 +398,18 @@ public:
     cDraw2D *mDraw2D = nullptr;          // +8 counted
     uint32_t mServiceId = kServiceId;    // +0xc
     bool mRunning = false;               // +0x10
-    uint8_t mPad11[3];
 };
 static_assert(offsetof(cDraw2DSystemService, mDraw2D) == 8 && offsetof(cDraw2DSystemService, mRunning) == 0x10,
               "layout");
 static_assert(sizeof(cDraw2DSystemService) == cDraw2DSystemService::kSize, "cDraw2DSystemService: 0x14 bytes");
+
+// The hook's entry point for cDraw2D::Intersect (src/hook/tables/cDraw2D.cpp): the original is __thiscall with `out` in
+// ecx, which __fastcall with edx unused matches.
+struct cDraw2DAdapters {
+    static bool __fastcall Intersect(cGZRect *out, void *, const cGZRect *a, const cGZRect *b)
+    {
+        return cDraw2D::Intersect(out, a, b);
+    }
+};
 
 } // namespace nGZGraphic4

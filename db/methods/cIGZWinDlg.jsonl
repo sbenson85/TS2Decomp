@@ -1,0 +1,1 @@
+{"iface": "cIGZWinDlg", "slot": 3, "name": "EndDialog", "ret": "bool", "params": [{"name": "result", "type": "u32"}], "note": "lane 261215za: cGZWinDlg::EndDialog (0x970ddd): sends modal-end input event 0xf with window and result", "source": "lane 261215za (annotate)", "lane": "261215za"}

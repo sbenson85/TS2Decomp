@@ -11,6 +11,7 @@
 // record, resource and serializer are recording fakes (tests/ts_services_fixture.h), and CreateInstance2 makes real resources
 // (compared by contents, reference count and whether they were freed). The string resource's original side is the game's
 // constructor (game vtables), ours our constructor through the constructor hook's adapter, every call through its own vtable.
+#include "inline_any.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "shape.h"
@@ -41,6 +42,8 @@ struct Delegate {
     void **vt;
     uint32_t id;
 };
+// The fake as the dispatcher holds its delegates.
+cIGZPropertySetSerializerString *Face(Delegate *d) { return reinterpret_cast<cIGZPropertySetSerializerString *>(d); }
 Blob gLog;
 uint32_t __fastcall DlRelease(Delegate *self, void *) { gLog.push_back(self->id); return 0; }
 void *gDelegateVT[3] = {nullptr, reinterpret_cast<void *>(&DlRelease), reinterpret_cast<void *>(&DlRelease)};
@@ -225,8 +228,8 @@ DIFF_TEST(PropSetRes_StringConstructDestroy, 0x5519c0)
             uint8_t *r = objs[side];
             auto *disp = reinterpret_cast<Disp *>(r + Res::kSerializerFace);
             if (withDelegates) {
-                disp->mXml = side ? &xmlB : &xmlA;
-                disp->mBinary = side ? &binB : &binA;
+                disp->mXml = side ? Face(&xmlB) : Face(&xmlA);
+                disp->mBinary = side ? Face(&binB) : Face(&binA);
             }
             if (withProperty) {
                 InlineAny value{GameAddress<const void>(gzany::kUint32VTable), seed};
@@ -458,7 +461,7 @@ DIFF_TEST(PropSetRes_StringAdapters, 0x5520e0)
                     Game<void *(__thiscall *)(void *, uint32_t)>(0x5520e0)(r, 1);
                 } else {
                     auto *disp = reinterpret_cast<Disp *>(r + Res::kSerializerFace);
-                    if (arg & 1) disp->mXml = &xml, disp->mBinary = &bin;
+                    if (arg & 1) disp->mXml = Face(&xml), disp->mBinary = Face(&bin);
                     if (arg & 2) {
                         InlineAny value{GameAddress<const void>(gzany::kUint32VTable), arg};
                         GZServiceString key("some key longer than sixteen");
@@ -529,8 +532,8 @@ DIFF_TEST(PropSetRes_Uint32ConstructDestroy, 0xc2bb25)
             uint8_t *r = objs[side];
             auto *disp = reinterpret_cast<Disp32 *>(r + Res32::kSerializerFace);
             if (withDelegates) {
-                disp->mXml = side ? &xmlB : &xmlA;
-                disp->mBinary = side ? &binB : &binA;
+                disp->mXml = side ? Face(&xmlB) : Face(&xmlA);
+                disp->mBinary = side ? Face(&binB) : Face(&binA);
             }
             if (withProperty) {
                 InlineAny value{GameAddress<const void>(gzany::kUint32VTable), seed};
@@ -600,7 +603,7 @@ DIFF_TEST(PropSetRes_Uint32Adapters, 0xc2bcf0)
                     Game<void *(__thiscall *)(void *, uint32_t)>(0xc2bcf0)(r, 1);
                 } else {
                     auto *disp = reinterpret_cast<Disp32 *>(r + Res32::kSerializerFace);
-                    if (arg & 1) disp->mXml = &xml, disp->mBinary = &bin;
+                    if (arg & 1) disp->mXml = Face(&xml), disp->mBinary = Face(&bin);
                     if (arg & 2) {
                         InlineAny value{GameAddress<const void>(gzany::kUint32VTable), arg};
                         const uint32_t key = arg;

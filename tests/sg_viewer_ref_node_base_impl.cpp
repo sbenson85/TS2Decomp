@@ -4,6 +4,7 @@
 // the member; the block, every fake's count and the calls made are compared. Not here: the texture getters, the cull walk
 // and the event handler (sg_viewer_ref_node_base_impl_part2.cpp) and CloneInto (docs/subsystems/scenegraph.md).
 #include "sg_viewer_ref_fx.h"
+#include "word_ptr.h"
 
 namespace {
 
@@ -97,26 +98,26 @@ DIFF_TEST(SG_ViewerRef_UsesDeviceTargets, 0xae0c10)
     });
 }
 
-DIFF_TEST(SG_ViewerRef_BoundSlot70, 0xae0ce0)
+DIFF_TEST(SG_ViewerRef_IsEverywhere, 0xae0ce0)
 {
     Stands stands;
     auto orig = ctx.Original<bool(__thiscall *)(void *)>(0xae0ce0);
-    Check(ctx, "BoundSlot70", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "IsEverywhere", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
-        drawfx::Note("answer", {uint8_t(original ? orig(gW.block) : Impl()->BoundSlot70())});
+        drawfx::Note("answer", {uint8_t(original ? orig(gW.block) : Impl()->IsEverywhere())});
     });
 }
 
-DIFF_TEST(SG_ViewerRef_BoundSlot73, 0xae0d00)
+DIFF_TEST(SG_ViewerRef_IntersectsBound, 0xae0d00)
 {
     Stands stands;
     auto orig = ctx.Original<bool(__thiscall *)(void *, uint32_t, uint32_t)>(0xae0d00);
-    Check(ctx, "BoundSlot73", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "IntersectsBound", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
         const uint32_t a = uint32_t(rng()), b = uint32_t(rng());
-        drawfx::Note("answer", {uint8_t(original ? orig(gW.block, a, b) : Impl()->BoundSlot73(a, b))});
+        drawfx::Note("answer", {uint8_t(original ? orig(gW.block, a, b) : Impl()->IntersectsBound(AsPtr(a), AsPtr(b)))});
     });
 }
 
@@ -176,11 +177,11 @@ DIFF_TEST(SG_ViewerRef_GetBoundBoxIn, 0xae0db0)
     });
 }
 
-DIFF_TEST(SG_ViewerRef_CallTextureSlot7, 0xae0e00)
+DIFF_TEST(SG_ViewerRef_GetTextureCount, 0xae0e00)
 {
     Stands stands;
     auto orig = ctx.Original<uint32_t(__thiscall *)(void *)>(0xae0e00);
-    Check(ctx, "CallTextureSlot7", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "GetTextureCount", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
         auto *p = Impl();
@@ -190,7 +191,7 @@ DIFF_TEST(SG_ViewerRef_CallTextureSlot7, 0xae0e00)
         } else if (p->mMode == 0) {
             p->mMode = 1 + rng() % 4;
         }
-        drawfx::Note("answer", {original ? orig(gW.block) : p->CallTextureSlot7()});
+        drawfx::Note("answer", {original ? orig(gW.block) : p->GetTextureCount()});
     });
 }
 
@@ -230,38 +231,38 @@ DIFF_TEST(SG_ViewerRef_SetSurfaces, 0xae1470)
     });
 }
 
-DIFF_TEST(SG_ViewerRef_SetRefA8, 0xae14d0)
+DIFF_TEST(SG_ViewerRef_SetStrategyState, 0xae14d0)
 {
     Stands stands;
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0xae14d0);
-    Check(ctx, "SetRefA8", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "SetStrategyState", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
         for (int k = 0; k < 3; ++k) {
-            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mRefA8 : PickHeld(rng);
+            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mStrategyState : PickHeld(rng);
             if (ref) --reinterpret_cast<Fake *>(ref)->refs;
             if (original)
                 orig(gW.block, ref);
             else
-                Impl()->SetRefA8(ref);
+                Impl()->SetStrategyState(ref);
         }
     });
 }
 
-DIFF_TEST(SG_ViewerRef_SetRefA4, 0xae1510)
+DIFF_TEST(SG_ViewerRef_SetRenderStrategy, 0xae1510)
 {
     Stands stands;
     auto orig = ctx.Original<void(__thiscall *)(void *, void *)>(0xae1510);
-    Check(ctx, "SetRefA4", [&](bool original, std::mt19937 &rng) {
+    Check(ctx, "SetRenderStrategy", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
         for (int k = 0; k < 3; ++k) {
-            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mRefA4 : PickHeld(rng);
+            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mRenderStrategy : PickHeld(rng);
             if (ref) --reinterpret_cast<Fake *>(ref)->refs;
             if (original)
                 orig(gW.block, ref);
             else
-                Impl()->SetRefA4(ref);
+                Impl()->SetRenderStrategy(ref);
         }
     });
 }
@@ -275,7 +276,7 @@ DIFF_TEST(SG_ViewerRef_SetExplicit, 0xae1550)
         SeedState(rng);
         for (int k = 0; k < 3; ++k) {
             cIGZUnknown *texture = rng() % 4 == 0 ? Impl()->mTextures[0] : PickHeld(rng);
-            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mRef94 : PickHeld(rng);
+            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mTextureDepthSurface : PickHeld(rng);
             if (texture) --reinterpret_cast<Fake *>(texture)->refs;
             if (ref) --reinterpret_cast<Fake *>(ref)->refs;
             const float scale = sgtx::RandomFloat(rng);
@@ -301,7 +302,7 @@ DIFF_TEST(SG_ViewerRef_SetTextures, 0xae1600)
                 array[i] = rng() % 4 == 0 ? Impl()->mTextures[i] : PickHeld(rng);
                 if (array[i]) --reinterpret_cast<Fake *>(array[i])->refs;
             }
-            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mRef94 : PickHeld(rng);
+            cIGZUnknown *ref = rng() % 4 == 0 ? Impl()->mTextureDepthSurface : PickHeld(rng);
             if (ref) --reinterpret_cast<Fake *>(ref)->refs;
             const float scale = sgtx::RandomFloat(rng);
             if (original)
@@ -332,17 +333,18 @@ DIFF_TEST(SG_ViewerRef_SetTexture, 0xae16e0)
 DIFF_TEST(SG_ViewerRef_SetTextureByName, 0xae17a0)
 {
     Stands stands;
-    auto orig = ctx.Original<void(__thiscall *)(void *, const char *, uint32_t)>(0xae17a0);
+    auto orig = ctx.Original<void(__thiscall *)(void *, const char *, cIGZUnknown *)>(0xae17a0);
     Check(ctx, "SetTextureByName", [&](bool original, std::mt19937 &rng) {
         SeedBase(rng);
         SeedState(rng);
         for (int k = 0; k < 4; ++k) {
             const char *name = rng() % 5 == 0 ? nullptr : RandomTexture(rng);
-            const uint32_t group = rng() % 2 ? 0 : uint32_t(rng() % 100);
+            // a texture to add: an opaque value the fake manager records (null: looked up by name)
+            cIGZUnknown *const texture = rng() % 2 ? nullptr : reinterpret_cast<cIGZUnknown *>(uintptr_t(rng() % 100));
             if (original)
-                orig(gW.block, name, group);
+                orig(gW.block, name, texture);
             else
-                Impl()->SetTextureByName(name, group);
+                Impl()->SetTextureByName(name, texture);
         }
     });
 }

@@ -78,7 +78,7 @@ cPersistTypeInfo cViewer_LEGACY::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cViewer");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = kVersion;
     return info;
 }

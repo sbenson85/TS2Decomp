@@ -11,25 +11,53 @@
 //
 // Mode table and the operand layout: see PrimSetToNext.cpp.
 
-// The object as this handler sees it: only the fields it touches. Not a complete cTSObject.
+class cITSGlobals;
+namespace ifaces {
+class GscObjectTable;
+}
+
+#pragma pack(push, 1)
+// Operand block of the Set To Next primitive (0x18-byte XPrimParam layout).
+struct SetToNextParam {
+    uint32_t mParamHead;   // +0x00 XPrimParam vptr, not read by the handler
+    uint32_t mKey;         // +0x04 mode 4 / 7: definition GUID key
+    uint8_t mModeAndDest;  // +0x08 bit 7: explicit destination operand; bits 0..6: mode
+    uint8_t mDestScope;    // +0x09 destination operand scope (when bit 7 of mModeAndDest is set)
+    uint8_t mLocalIndex;   // +0x0a frame local index (modes 9 and 0x22)
+    uint8_t mDestId;       // +0x0b destination operand id (when bit 7 of mModeAndDest is set)
+    uint8_t mFilterFlags;  // +0x0c bit 0: allow attr 0x38 bits 0|2; bit 1: attr filter follows; bit 2: skip attr 0x6b
+    uint16_t mFilterAttr;  // +0x0d attribute index when bit 1 of mFilterFlags is set
+    uint16_t mFilterValue; // +0x0f expected attribute value
+    uint8_t mReserved[7];  // +0x11..+0x17 trailing XPrimParam bytes unread by SetToNext
+};
+#pragma pack(pop)
+static_assert(sizeof(SetToNextParam) == 0x18, "SetToNextParam size");
+static_assert(offsetof(SetToNextParam, mKey) == 0x04, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mModeAndDest) == 0x08, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mDestScope) == 0x09, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mLocalIndex) == 0x0a, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mDestId) == 0x0b, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mFilterFlags) == 0x0c, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mFilterAttr) == 0x0d, "SetToNextParam layout");
+static_assert(offsetof(SetToNextParam, mFilterValue) == 0x0f, "SetToNextParam layout");
+
+// The cTSObject prefix this handler touches (layout matches src/ts/cTSObject.h).
 struct SetToNextObject {
-    void **mVTable;                    // +0x00 primary vtable (cTSObject, 0xdd2f0c)
-    void **mTreeSimVTable;             // +0x04 cTSTreeSim subobject: slot 7 reads an operand into a destination
-    uint8_t mPad08[0x40 - 0x08];       // +0x08..+0x3f
-    void *mEnvironment;                // +0x40 holder of the object that vends the lists and lookups (slots 6, 10, 24, 26, 29)
-    uint8_t mPad44[0x96 - 0x44];       // +0x44..+0x95
-    int16_t mField96;                  // +0x96 id of a related object, read by the stack-object modes
-    int16_t mField98;                  // +0x98
-    uint8_t mPad9a[0x9e - 0x9a];       // +0x9a..+0x9d
-    int16_t mField9e;                  // +0x9e written by mode 0x0d
-    int16_t mFieldA0;                  // +0xa0 written by mode 0x0d
-    uint8_t mPadA2[0x1c4 - 0xa2];      // +0xa2..+0x1c3
-    void *mObjectListOwner;            // +0x1c4 object whose slot 31 returns the std::list of all objects
+    uint8_t mPrimaryHeader[4];                   // +0x00 primary cTSObject vptr
+    uint8_t mTreeSimSubobject[0x3c];             // +0x04 cTSTreeSim subobject: slot 7 reads an operand
+    cITSGlobals *mGlobals;                       // +0x40 globals service (slots 6, 10, 24, 26, 29)
+    uint8_t mBeforeTemps[0x96 - 0x44];           // +0x44..+0x95 cTSObject fields unread here (see src/ts/cTSObject.h)
+    int16_t mTemps[8];                           // +0x96..+0xa5 the eight temp words ([0]/[1] inputs, [4]/[5] mode 0x0d outputs)
+    uint8_t mBeforeObjectRegistry[0x1c4 - 0xa6]; // +0xa6..+0x1c3 cTSObject fields unread here (see src/ts/cTSObject.h)
+    ifaces::GscObjectTable *mObjectRegistry;     // +0x1c4 object module (slot 31 returns std::list of all objects)
 
     // 0x5a12c0 (ret 8). Returns 1 when an item was found (or the mode's own success condition holds), else 0.
+    // Keeps (void *, const void *) non-overloaded because PrimDispatch.cpp:87 calls SetToNext(void *, void *) and
+    // hook/tables/SimAnticsPrimSetToNext.cpp:8 takes MemberAddress(&SetToNextObject::SetToNext); immediately narrowed
+    // to (ifaces::cTSTreeStackElem *, const SetToNextParam *) on entry.
     uint32_t SetToNext(void *frame, const void *param);
 };
-static_assert(offsetof(SetToNextObject, mEnvironment) == 0x40, "SetToNextObject layout");
-static_assert(offsetof(SetToNextObject, mField96) == 0x96, "SetToNextObject layout");
-static_assert(offsetof(SetToNextObject, mFieldA0) == 0xa0, "SetToNextObject layout");
-static_assert(offsetof(SetToNextObject, mObjectListOwner) == 0x1c4, "SetToNextObject layout");
+static_assert(offsetof(SetToNextObject, mTreeSimSubobject) == 0x04, "SetToNextObject layout");
+static_assert(offsetof(SetToNextObject, mGlobals) == 0x40, "SetToNextObject layout");
+static_assert(offsetof(SetToNextObject, mTemps) == 0x96, "SetToNextObject layout");
+static_assert(offsetof(SetToNextObject, mObjectRegistry) == 0x1c4, "SetToNextObject layout");

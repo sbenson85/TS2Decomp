@@ -59,15 +59,15 @@ public:
     virtual bool Write(ifaces::cIGZOStream *stream);  // slot 1, 0x4dfa90 (ret 4)
 
     float mValue;                                     // +4
-    union { cRZString mName; };                       // +8
-    union { cRZString mDescription; };                // +0x28
+    cRZString mName;                                  // +8
+    cRZString mDescription;                           // +0x28
 };
 static_assert(sizeof(cTSFloatConstantPair) == 0x48, "float constant entry layout");
 static_assert(offsetof(cTSFloatConstantPair, mValue) == 4, "entry value");
 static_assert(offsetof(cTSFloatConstantPair, mName) == 8, "entry name");
 static_assert(offsetof(cTSFloatConstantPair, mDescription) == 0x28, "entry description");
 
-class cTSFloatConstants final : public cITSFloatConstants {
+class cTSFloatConstants : public cITSFloatConstants {
 public:
     static constexpr uint32_t kClassId = 0x46434e53;         // GetGZCLSID
     static constexpr uint32_t kInterfaceId = 0x7b6faf7e;     // QueryInterface answers this and cIGZUnknown (1)
@@ -107,8 +107,7 @@ public:
     uint32_t DropReference() override;
 
     uint32_t mRefCount;                    // +4
-    uint8_t mDirty;                        // +8 a byte, kept as it is (the slots 16/17 read and store whole bytes)
-    uint8_t mPad9[3];
+    bool mDirty;                           // +8 (stored only as 0 / 1: the class itself and slot 17's bool)
     std::vector<cTSFloatConstantPair> mEntries; // +0xc
 
 private:

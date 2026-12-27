@@ -157,7 +157,6 @@ public:
     int32_t mMemoryDelta;         // +0x0c: bytes added since the last ManageTextureMemory, or kUntracked
     int32_t mPending;             // +0x10: slot 14 adds to it
     uint8_t mEnabled;             // +0x14 (constructor: 1)
-    uint8_t mPad15[3];            // +0x15: never written
     float mQuality;               // +0x18 (constructor: 95.0)
     uint32_t mLimit;              // +0x1c (constructor: 0x200000)
 

@@ -9,9 +9,9 @@
 // thunks 0x50a94d / 0x50a955 / 0x50a95d), AddRef / Release (folded; their thunks), the service slots 3..7, 11, 12 (the base's,
 // folded), Init 0x5049d0, Shutdown 0x50bb10, OnTick 0x506720, DoMessage 0x5015c0, and the cITSCASSystem slots 3..39:
 // GetEditedSimId / SetEditedSimId (folded 0x145770 / 0x149c60), SetEditedSim 0x50b590, RunOutfitJob 0x50b750, IsIdle
-// 0x5008b0, GetResult 0x50b3d0, IsNotDefault 0x504aa0, IsCustomOrNotDefault 0x500cd0, Slot16 0x50a980, ResetCaches
+// 0x5008b0, GetResult 0x50b3d0, IsNotDefault 0x504aa0, IsCustomOrNotDefault 0x500cd0, DeleteContent 0x50a980, ResetCaches
 // 0x500d00, LoadResource (thunk 0x50a970, body 0x502dc0; the body also called directly: the hook's adapter against the
-// original), Slot37 0x501d20; lane JL's: FillTypeCaches (slot 18) 0x506a10, ReloadOutfits (21) 0x500d30, HasFragments
+// original), ExportFace 0x501d20; lane JL's: FillTypeCaches (slot 18) 0x506a10, ReloadOutfits (21) 0x500d30, HasFragments
 // (22) 0x504910, QueryFragments (23) 0x5039b0 (cache hits through replayed queries and near misses), FilterFragments (25)
 // 0x50a590, ApplyParts (33) 0x505de0, and the bodies game code also calls directly, each through its hook's adapter
 // against the original (ops 60..63) as well as from the slots: AllowCustomContent 0x5008e0, GatherByType 0x509b90,
@@ -41,9 +41,9 @@
 // through cRZString::Sprintf's "%s%d" stand-in, GUID texts in four shapes, overlays found by their texture or mesh face) and
 // ApplyMeshOverlay (35) 0x505fb0 (zero and non-zero keys, parts 13 and single bits, meshes of type 8 or not, slot 34 from it).
 // Lane JQ's: RefreshContent (14) 0x50a9f0 (content keys of every sorted type and their neighbours, parts and outfit records,
-// the not-default and type caches, also from Slot16) and FixOutfitParts (9) 0x502490 with FixOutfitPart 0x502120 (both
+// the not-default and type caches, also from DeleteContent) and FixOutfitParts (9) 0x502490 with FixOutfitPart 0x502120 (both
 // pick modes, misfits by each test, the bit 0x100 draw, the dialog); stand-ins for 0x549f80 / 0x54b250 / 0x54a990 /
-// 0x20e031 and the match filter's constructor 0xb64d90. CASSystem_Refresh draws those ops more often.
+// 0x20e031; the match filter (0xb64d90) runs for real. CASSystem_Refresh draws those ops more often.
 // Lane JS's: CreateSim (5) 0x5011d0 and CreateChild (6) 0x500e50 (the app's factory, world and the parents' descriptions as
 // the test's own fakes; kinds by age and by a parent drawn at random; queued, or stepped at once with the outfit job, whose
 // constructor 0x4ff710 and destructor 0x500180 they and OnTick / RunOutfitJob reach, as the queued new sim's copy 0x4ff570);
@@ -64,12 +64,24 @@
 // Compared after every operation: the result (al where the slot returns a bool), the event log, every field (maps and lists
 // in order with their keys and values, vectors with their capacity), the out-parameters and every fake's count and words;
 // at the end the counts after the destruction.
+// Narrowings:
+// - 0x502e40 (FindSkinPart): only the low byte of the ages and genders FindType1 and FindType3 get is compared: they are
+//   uint8_t parameters (0xb7d700 and 0xb7b780 read no more), and the original's push at 0x5032c3 has leftovers in the others.
 #include "code_patch.h"
+#include "rz/StaticGetters2.h"
 #include "sg/SGUtilities.h"
+#include "sg/cGeometryNode.h"
+#include "sg/cShape.h"
+#include "sg/cShapeRefNode.h"
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
+#include "cas/cTSSimOutfitData.h"
+#include "cas/cTSSkinBase.h"
+#include "cas/cTSSkinFilters.h"
+#include "cas/SkinTextureLayers.h"
 #include "cas/cTSCASSystem.h"
 #include "game/game.h"
 #include "gz/cIGZPropertySet.h"
@@ -78,9 +90,17 @@
 #include "rz/cRZRandom.h"
 #include "rz/StaticGetters.h"
 #include "rz/cRZString.h"
+#include "simantics/GscObjectFlags.h"
 #include "simantics/ServiceRefVector.h"
+#include "ts/cTSFamily.h"
+#include "ts/cTSNeighbor.h"
+#include "ts/cTSObjectSelector.h"
 #include "ts/cTSSimDNA.h"
 #include "ts/cTSString.h"
+#include "ui/MotiveSimKinds.h"
+#include "ui/NeighborLookup.h"
+#include "ui/NeighborOutfit.h"
+#include "ui/cTSUICASComponent.h"
 
 #include <cstdarg>
 #include <cstring>
@@ -138,7 +158,7 @@ std::mt19937 gDraw;
 uint32_t Draw(uint32_t n) { return uint32_t(gDraw() % n); }
 cIGZUnknown *U(unsigned i) { return reinterpret_cast<cIGZUnknown *>(&F(i)); }
 uint32_t Self(const void *p, std::source_location where = std::source_location::current()) { return svcfx::Norm(P(p), where); }
-void **RawRef(CASRef &ref) { return reinterpret_cast<void **>(&ref); }
+template <class T> void **RawRef(cRZAutoRefCount<T> &ref) { return static_cast<void **>(static_cast<void *>(&ref)); }
 
 // ---- the wide tables (slots past the fixture's 80) ----
 
@@ -205,11 +225,14 @@ void Widen(unsigned fake, void **table, unsigned slot, const void *fn)
 
 uint32_t DrawBool(Obj *, uint32_t *) { return 0x100u | Draw(2); }
 // No service (the out-parameter stays null), but the settings now and then (kSkin's second role).
+bool gServePersist; // the framework has the persist system (the gathers' ops, which empty its cell)
 uint32_t FrameworkQuery(Obj *, uint32_t *a)
 {
-    if (a[0] != 0x0ac1887eu || a[1] != 0x4bb0d269u || (!gModeOp && Draw(4) == 0)) return 0;
-    ++F(kSkin).refs;
-    *reinterpret_cast<void **>(uintptr_t(a[2])) = &F(kSkin);
+    const bool persist = gServePersist && a[0] == 0x056b906eu && a[1] == 0x9af5e924u;
+    if (!persist && (a[0] != 0x0ac1887eu || a[1] != 0x4bb0d269u || (!gModeOp && Draw(4) == 0))) return 0;
+    Obj &service = F(persist ? kPersist : kSkin);
+    ++service.refs;
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(a[2]))) = &service;
     return 1;
 }
 uint32_t SettingValue(Obj *, uint32_t *a) // slot 9: (name, AnyBoolean): the byte at +4, not always found
@@ -296,7 +319,8 @@ uint32_t BinNameAt(Obj *, uint32_t *a)
 // is logged: slot 32 hands FindType1 one vector again for every type). FindType1 and FindType3 take the masks as bytes
 // (uint8_t in cITSSkinCatalog, src/cas/cTSSkinCatalog.h; the catalog's 0xb7d700 / 0xb7b780 read only those): slot 32
 // pushes registers whose other bytes are left over (0x5032c3 pushes edx after `mov dl, [ebp + 0x14]`; 0x503440 a dword
-// whose low byte alone was written at 0x503418), so only the bytes are compared.
+// whose low byte alone was written at 0x503418), so only the bytes are compared. The same goes for the ages FindType3
+// gets: the original happens to push its whole argument, ours the byte the parameter is.
 constexpr unsigned kCandidates[] = {kOutfit0, kOutfit0 + 1, kAnswer};
 bool gPartMode; // ops 32 / 33: kResource is a skin part whose slot 3 is kInner (its set), not itself (the filters' view)
 uint32_t ResourceSet(Obj *, uint32_t *) { return gPartMode ? P(&F(kInner)) : P(&F(kResource)); }
@@ -318,7 +342,8 @@ uint32_t __fastcall SkinFindType1(Obj *self, void *, void *out, uint32_t ages, u
 uint32_t __fastcall SkinFindType3(Obj *self, void *, void *out, uint32_t ages, uint32_t genders, uint32_t flags, uint32_t mask,
                                   uint32_t key)
 {
-    for (uint32_t w : {uint32_t(svcfx::evCall), self->id, 17u, svcfx::Norm(P(out)), ages, genders & 0xff, flags, mask, key})
+    for (uint32_t w : {uint32_t(svcfx::evCall), self->id, 17u, svcfx::Norm(P(out)), ages & 0xff, genders & 0xff, flags, mask,
+                       key})
         Ev(w);
     AppendCandidates(out);
     return 0;
@@ -519,7 +544,7 @@ uint32_t MakeOptions(Obj *, uint32_t *a) // the factory's slot 9: (class, iid, &
     *reinterpret_cast<void **>(uintptr_t(a[2])) = &gVb;
     return 1;
 }
-// The callees still game code, stood in on both sides: 0x54a130 (the sim object for an id), 0x54ac80 (its outfit) and
+// Callees stood in on both sides: 0x54a130 (the sim object for an id), 0x54ac80 (its outfit) and
 // 0x503e20 (the special-outfit items: 0, 1, 2, 3 or 5, each with an overlay, a part, both or neither).
 uint32_t __cdecl StandSimObject(uint32_t id)
 {
@@ -605,6 +630,8 @@ uint32_t CursorEntry(Obj *, uint32_t *a) // the face cursor's slot 5(&entry): {n
     auto *entry = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
     entry[0] = P(kFaceNames[Draw(6)]);
     entry[1] = 0x500u + Draw(8);
+    entry[2] = 0xb1b1b1b1u; // the rest of the 0x10-byte binding the real cursor writes
+    entry[3] = 0xb2b2b2b2u;
     return 0;
 }
 uint32_t FaceId(Obj *, uint32_t *a) // the name tables' slot 33(buffer, id): a pointer to the id (0 now and then)
@@ -639,10 +666,10 @@ uint32_t __fastcall ModelRange(Obj *self, void *, uint32_t out) // the model's s
     range[2] = P(gParts + kCounts[Draw(4)]);
     return 0;
 }
-uint32_t __cdecl StandNameIdApp() // 0x20df26
+nGZSceneGraph::cISceneGraphSystem *__cdecl StandNameIdApp() // 0x20df26
 {
     Ev(0x20df26);
-    return P(&F(kSkin));
+    return reinterpret_cast<nGZSceneGraph::cISceneGraphSystem *>(&F(kSkin));
 }
 uint32_t __cdecl StandModelOf(void *mesh) // 0xaeba70
 {
@@ -848,8 +875,8 @@ uint32_t PartShort(Obj *, uint32_t *)
 // FixOutfitParts (slot 9, lane JQ): 0x549f80's object kMsgFace (slot 23 now and then true), 0x54b250, 0x54a990's outfit
 // kTarget (counted), 0x20e031's dialog service kInner (slot 4: kOutfit0, whose slots 20 / 15 take the sim id); kTarget's
 // slots 22 / 23 masks during op 9 (0x10 its kind now and then), 29 a key for the resource service's slot 19, 42 its part
-// keys (gFaceKeys), 44 / 76 / 77 / 82 / 56 (the GUID by contents) / 73 / 96 / 101; FixOutfitPart's filter is stood in for
-// (0xb64d90: a counted block that logs its arguments), the resource service's slots 38 / 12 log it and answer a key or
+// keys (gFaceKeys), 44 / 76 / 77 / 82 / 56 (the GUID by contents) / 73 / 96 / 101; FixOutfitPart's filter is
+// real on both sides (0xb64d90 and our cTSOutfitMatchSkinFilter), the resource service's slots 38 / 12 log it and answer a key or
 // candidates (their slot 3 kInner, whose slot 3 writes a key).
 uint32_t TargetMask(Obj *self, uint32_t *a)
 {
@@ -893,52 +920,15 @@ uint32_t __cdecl StandDialogs() // 0x20e031
     Ev(0x20e031);
     return P(&F(kInner));
 }
-struct MatchFilter { // the stand-in's cTSOutfitMatchSkinFilter (0x80 bytes)
-    void **vt;
-    int32_t refs;
-    uint32_t magic, outfit, kind, bit;
-    uint8_t rest[0x54 - 0x18];
-    void **faceVt; // +0x54
-    uint8_t tail[0x7c - 0x58];
-    uint8_t any; // +0x7c
-    uint8_t pad[3];
-};
-static_assert(sizeof(MatchFilter) == 0x80 && offsetof(MatchFilter, faceVt) == 0x54 && offsetof(MatchFilter, any) == 0x7c);
-uint32_t __fastcall FilterAddRef(MatchFilter *self, void *)
+// What the resource service gets: the +0x54 face of the cTSOutfitMatchSkinFilter (0x80 bytes) each side built for real:
+// its own table (the game's or ours), its count, criteria, masks and flags, keys and the byte at +0x7c.
+void LogFilterFace(uint32_t face)
 {
-    Ev(0xf17e0001);
-    return uint32_t(++self->refs);
-}
-uint32_t __fastcall FilterRelease(MatchFilter *self, void *)
-{
-    const int32_t left = --self->refs;
-    Ev(0xf17e0002);
-    Ev(uint32_t(left));
-    if (left == 0) ::operator delete(self);
-    return uint32_t(left);
-}
-void *gFilterVt[3] = {nullptr, reinterpret_cast<void *>(&FilterAddRef), reinterpret_cast<void *>(&FilterRelease)};
-void *gFilterFaceVt[1] = {nullptr};
-MatchFilter *__fastcall StandMatchFilter(MatchFilter *self, void *, void *outfit, uint32_t kind, uint32_t bit) // 0xb64d90
-{
-    for (uint32_t w : {0xb64d90u, Self(outfit), kind, bit}) Ev(w);
-    std::memset(self, 0xee, sizeof(*self));
-    self->vt = gFilterVt;
-    self->refs = 0;
-    self->magic = 0xf17e0000;
-    self->outfit = P(outfit);
-    self->kind = kind;
-    self->bit = bit;
-    self->faceVt = gFilterFaceVt;
-    self->any = 0;
-    return self;
-}
-void LogFilterFace(uint32_t face) // what the resource service gets: the filter's +0x54 face
-{
-    const auto *f = reinterpret_cast<const MatchFilter *>(uintptr_t(face) - 0x54);
-    for (uint32_t w : {f->magic, Self(reinterpret_cast<void *>(uintptr_t(f->outfit))), f->kind, f->bit, uint32_t(f->any),
-                       uint32_t(f->refs)})
-        Ev(w);
+    const auto *const filter = reinterpret_cast<const uint8_t *>(uintptr_t(face) - 0x54);
+    Ev(vtpair::IsTable(shape::Word(filter, 0), nTSCASCore::cTSOutfitMatchSkinFilter::kVTable));
+    for (size_t at = 4; at < 0x34; at += 4) Ev(shape::Word(filter, at));
+    for (size_t at = 0x58; at < 0x7c; at += 4) Ev(shape::Word(filter, at));
+    Ev(filter[0x7c]);
 }
 uint32_t __fastcall ResSlot38(Obj *self, void *, SkinKey *out, uint32_t face) // (&key, filter face): one match
 {
@@ -982,7 +972,7 @@ void LogKey(const SkinKey &k)
 }
 
 uint32_t gStepCalls;
-void GiveRef(CASRef &ref) // a job object (counted) set by a stepper's stand-in
+template <class T> void GiveRef(cRZAutoRefCount<T> &ref) // a job object (counted) set by a stepper's stand-in
 {
     Obj &o = F(kRef0 + Draw(kRefs));
     ++o.refs;
@@ -997,18 +987,18 @@ uint32_t __fastcall StandStepChild(void *self, void *, ChildJob *job) // 0x50760
     Ev(Self(self));
     Ev(Self(job) == 0x5ac00000); // a stack job (RunOutfitJob) or a queued one (a list node)
     Ev(job->state);
-    Ev(Self(job->parentA));
-    Ev(Self(job->parentB));
-    Ev(job->kind);
-    Ev(Self(job->sim.Get()));
-    Ev(Self(job->ref18.Get()));
-    Ev(Self(job->ref1c.Get()));
+    Ev(Self(reinterpret_cast<const void *>(job->parentA)));
+    Ev(Self(reinterpret_cast<const void *>(job->parentB)));
+    Ev(job->species);
+    Ev(Self(job->neighbor.Get()));
+    Ev(Self(job->character.Get()));
+    Ev(Self(job->outfit.Get()));
     if (!StepDone()) {
         ++job->state;
         return 0x101;
     }
     job->done = Draw(3) != 0;
-    if (job->done && !job->ref18) GiveRef(job->ref18); // a new child's job (slot 6, lane JS): OnTick asks its slot 28
+    if (job->done && !job->character) GiveRef(job->character); // a new child's job (slot 6, lane JS): OnTick asks its slot 28
     return 0x100;
 }
 uint32_t __fastcall StandStepNewSim(void *self, void *, NewSimJob *job) // 0x5083b0
@@ -1017,23 +1007,23 @@ uint32_t __fastcall StandStepNewSim(void *self, void *, NewSimJob *job) // 0x508
     Ev(Self(self));
     Ev(Self(job) == 0x5ac00000); // a stack job (RunOutfitJob) or a queued one (a list node)
     Ev(job->state);
-    Ev(uint32_t(job->age));
-    Ev(job->arg2);
-    Ev(job->arg3);
-    Ev(job->arg4);
+    Ev(uint32_t(job->species));
+    Ev(job->ages);
+    Ev(job->genders);
+    Ev(job->skinTone);
     Ev(job->outfitKind);
     Ev(job->done);
-    for (const CASRef &e : job->extras) Ev(Self(e.Get()));
-    Ev(Self(job->sim.Get()));
-    Ev(Self(job->ref20.Get()));
-    Ev(Self(job->ref24.Get()));
+    for (const auto &e : job->extras) Ev(Self(e.Get()));
+    Ev(Self(job->neighbor.Get()));
+    Ev(Self(job->character.Get()));
+    Ev(Self(job->outfit.Get()));
     Ev(uint32_t(job->extras.size()));
     if (!StepDone()) {
         ++job->state;
         return 0x101;
     }
     job->done = Draw(3) != 0;
-    if (job->done && !job->ref20) GiveRef(job->ref20); // a new sim's job (slot 5, lane JS): OnTick asks its slot 28
+    if (job->done && !job->character) GiveRef(job->character); // a new sim's job (slot 5, lane JS): OnTick asks its slot 28
     return 0x100;
 }
 uint32_t __fastcall StandStepOutfit(void *self, void *, OutfitJob *job) // 0x508c60
@@ -1043,30 +1033,30 @@ uint32_t __fastcall StandStepOutfit(void *self, void *, OutfitJob *job) // 0x508
     Ev(Self(job) == 0x5ac00000); // a stack job (RunOutfitJob) or a queued one (a list node)
     Ev(job->state);
     Ev(uint32_t(job->step));
-    Ev(job->source);
+    Ev(job->guid);
     Ev(job->result);
     Ev(job->kind);
     Ev(job->ageIndex);
     Ev(job->genderIndex);
-    Ev(Self(job->sim.Get()));
-    Ev(Self(job->ref20.Get()));
-    Ev(Self(job->ref24.Get()));
-    Ev(job->hasKeyA);
-    Ev(job->hasKeyB);
-    if (job->hasKeyA) LogKey(job->keyA);
-    if (job->hasKeyB) LogKey(job->keyB);
+    Ev(Self(job->neighbor.Get()));
+    Ev(Self(job->character.Get()));
+    Ev(Self(job->outfit.Get()));
+    Ev(job->hasHairTone);
+    Ev(job->hasSkinTone);
+    if (job->hasHairTone) LogKey(job->hairTone);
+    if (job->hasSkinTone) LogKey(job->skinTone);
     Ev(job->reloadRecord);
     if (!StepDone()) {
         ++job->state;
-        if (!job->ref24 && Draw(2)) { // the job takes an object (counted)
+        if (!job->outfit && Draw(2)) { // the job takes an object (counted)
             Obj &o = F(kRef0 + Draw(kRefs));
             ++o.refs;
-            *RawRef(job->ref24) = &o;
+            *RawRef(job->outfit) = &o;
         }
-        if (gCreateOp && !job->sim && Draw(3) == 0) { // slots 5 / 6 (lane JS): the job gets a sim (CreateSim asks its slot 10)
+        if (gCreateOp && !job->neighbor && Draw(3) == 0) { // slots 5 / 6 (lane JS): the job gets a sim (CreateSim asks its slot 10)
             Obj &o = F(kSim0 + Draw(kSims));
             ++o.refs;
-            *RawRef(job->sim) = &o;
+            *RawRef(job->neighbor) = &o;
         }
         return 0x101;
     }
@@ -1176,6 +1166,10 @@ void __fastcall StandKeyName(const SkinKey *key, void *, GZServiceString *out)
     Ev(0x4fdd30);
     Ev(Self(key));
     *out = kPartNames[(key->type + key->instance) % 5];
+}
+void __cdecl StandKeyNameOurs(const uint32_t *words, GZServiceString *out)
+{
+    StandKeyName(reinterpret_cast<const SkinKey *>(words), nullptr, out);
 }
 // FillNames' callees (lane JN), on both sides: the director's framework object (0x1ae18d and ours: kFw), cTSString's loading
 // constructor (0x1d0df0 and ours: a format text from the arguments; the flags are a byte, uint8_t in src/ts/cTSString.h)
@@ -1500,6 +1494,7 @@ void MakeKeys(uint32_t seed)
 }
 
 CASRef Ref(unsigned fake) { return CASRef(U(fake)); }
+template <class T> void Hold(cRZAutoRefCount<T> &ref, unsigned fake) { ref.Assign(reinterpret_cast<T *>(U(fake))); }
 
 void FillItems(CASItemVector &items, std::mt19937 &r)
 {
@@ -1545,54 +1540,54 @@ void Populate(Sys *s, uint32_t seed)
             for (unsigned m = r() % 3, k = 0; k < m; ++k) set.insert(gKeys[r() % 8]);
         }
     }
-    if (r() % 2) s->mEditedSim.Assign(U(kSim0 + r() % kSims));
+    if (r() % 2) Hold(s->mEditedFamily, kSim0 + r() % kSims);
     for (unsigned n = r() % 4, i = 0; i < n; ++i)
-        s->mEditedOutfits.push_back(r() % 3 ? static_cast<void *>(&F(kOutfit0 + r() % 2)) : reinterpret_cast<void *>(uintptr_t(0x0f0f0010 + i)));
+        s->mEditedMembers.push_back(r() % 3 ? P(&F(kOutfit0 + r() % 2)) : 0x0f0f0010 + i);
     for (unsigned n = r() % 4, i = 0; i < n; ++i) s->mNotDefault[gKeys[r() % 8].group] = r() % 2;
     for (unsigned n = r() % 3, i = 0; i < n; ++i) {
         NewSimJob job{};
         job.state = r() % 3;
-        job.age = int32_t(r() % 4) - 1;
-        job.arg2 = uint32_t(r());
-        job.arg3 = uint32_t(r());
-        job.arg4 = uint32_t(r());
+        job.species = int32_t(r() % 4) - 1;
+        job.ages = uint32_t(r());
+        job.genders = uint32_t(r());
+        job.skinTone = uint32_t(r());
         job.outfitKind = r() % 5;
         job.done = r() % 2;
-        job.sim = Ref(kSim0 + r() % kSims);
-        job.ref20 = Ref(kRef0 + r() % kRefs);
-        if (r() % 2) job.ref24 = Ref(kRef0 + r() % kRefs);
-        for (unsigned m = r() % 3, k = 0; k < m; ++k) job.extras.push_back(Ref(kObj0 + r() % 2));
+        Hold(job.neighbor, kSim0 + r() % kSims);
+        Hold(job.character, kRef0 + r() % kRefs);
+        if (r() % 2) Hold(job.outfit, kRef0 + r() % kRefs);
+        for (unsigned m = r() % 3, k = 0; k < m; ++k) Hold(job.extras.emplace_back(), kObj0 + r() % 2);
         s->mNewSims.push_back(job);
     }
     for (unsigned n = r() % 3, i = 0; i < n; ++i) {
         ChildJob job{};
         job.state = r() % 3;
-        job.parentA = &F(kSim0 + r() % kSims);
-        job.parentB = &F(kSim0 + r() % kSims);
-        job.kind = 1u << (r() % 4);
+        job.parentA = int32_t(P(&F(kSim0 + r() % kSims)));
+        job.parentB = int32_t(P(&F(kSim0 + r() % kSims)));
+        job.species = 1u << (r() % 4);
         job.done = r() % 2;
-        job.sim = Ref(kSim0 + r() % kSims);
-        job.ref18 = Ref(kRef0 + r() % kRefs);
-        if (r() % 2) job.ref1c = Ref(kRef0 + r() % kRefs);
+        Hold(job.neighbor, kSim0 + r() % kSims);
+        Hold(job.character, kRef0 + r() % kRefs);
+        if (r() % 2) Hold(job.outfit, kRef0 + r() % kRefs);
         s->mChildren.push_back(job);
     }
     for (unsigned n = r() % 3, i = 0; i < n; ++i) {
         OutfitJob job(uint32_t(r()), r() % 4);
         job.state = r() % 3;
         job.result = r() % 2;
-        job.sim = Ref(kSim0 + r() % kSims);
-        if (r() % 2) job.ref20 = Ref(kRef0 + r() % kRefs);
-        if (r() % 2) job.ref24 = Ref(kRef0 + r() % kRefs);
-        job.hasKeyA = r() % 2;
-        job.keyA = gKeys[r() % 8];
+        Hold(job.neighbor, kSim0 + r() % kSims);
+        if (r() % 2) Hold(job.character, kRef0 + r() % kRefs);
+        if (r() % 2) Hold(job.outfit, kRef0 + r() % kRefs);
+        job.hasHairTone = r() % 2;
+        job.hairTone = gKeys[r() % 8];
         s->mOutfitJobs.push_back(job);
     }
     for (unsigned n = r() % 4, i = 0; i < n; ++i) {
         const uint32_t id = r() % 3 ? uint32_t(int32_t(int16_t(F(kSim0 + r() % kSims).value[0]))) : uint32_t(r() % 9);
         s->mResults[id] = r() % 2;
     }
-    s->mObjectDetail = int32_t(r() % 4);
-    s->mReflection = int32_t(r() % 2);
+    s->mObjectDetail = uint32_t(r() % 4);
+    s->mReflection = uint32_t(r() % 2);
     s->mFreeWill = r() % 2;
     s->mInCASMode = r() % 2;
     s->mSavedOption21 = uint16_t(r() % 3);
@@ -1614,10 +1609,10 @@ void DumpItems(Blob &b, const CASItemVector &items)
 }
 void DumpOutfitJob(Blob &b, const OutfitJob &j)
 {
-    b.insert(b.end(), {j.state, uint32_t(j.step), j.source, uint32_t(j.result), j.kind, j.ageIndex, j.genderIndex,
-                       Self(j.sim.Get()), Self(j.ref20.Get()), Self(j.ref24.Get()), uint32_t(j.hasKeyA), uint32_t(j.hasKeyB)});
-    DumpKey(b, j.keyA);
-    DumpKey(b, j.keyB);
+    b.insert(b.end(), {j.state, uint32_t(j.step), j.guid, uint32_t(j.result), j.kind, j.ageIndex, j.genderIndex,
+                       Self(j.neighbor.Get()), Self(j.character.Get()), Self(j.outfit.Get()), uint32_t(j.hasHairTone), uint32_t(j.hasSkinTone)});
+    DumpKey(b, j.hairTone);
+    DumpKey(b, j.skinTone);
     b.push_back(j.reloadRecord);
 }
 
@@ -1662,9 +1657,9 @@ void Dump(Blob &b, Sys *s, bool ours)
             for (const SkinKey &k : set) DumpKey(b, k);
         }
     }
-    b.push_back(Self(s->mEditedSim.Get()));
-    b.push_back(uint32_t(s->mEditedOutfits.size()));
-    for (void *o : s->mEditedOutfits) b.push_back(Self(o));
+    b.push_back(Self(s->mEditedFamily.Get()));
+    b.push_back(uint32_t(s->mEditedMembers.size()));
+    for (const uint32_t guid : s->mEditedMembers) b.push_back(Self(reinterpret_cast<const void *>(guid)));
     b.insert(b.end(), {s->mRandom.mIntegerSeed, uint32_t(s->mRandom.mRealSeed), s->mRandom.mUnknown});
     b.push_back(uint32_t(s->mMessageIds.size()));
     b.insert(b.end(), s->mMessageIds.begin(), s->mMessageIds.end());
@@ -1674,14 +1669,14 @@ void Dump(Blob &b, Sys *s, bool ours)
     }
     b.push_back(uint32_t(s->mNewSims.size()));
     for (const NewSimJob &j : s->mNewSims) {
-        b.insert(b.end(), {j.state, uint32_t(j.age), j.arg2, j.arg3, j.arg4, j.outfitKind, uint32_t(j.done),
-                           Self(j.sim.Get()), Self(j.ref20.Get()), Self(j.ref24.Get()), uint32_t(j.extras.size())});
-        for (const CASRef &e : j.extras) b.push_back(Self(e.Get()));
+        b.insert(b.end(), {j.state, uint32_t(j.species), j.ages, j.genders, j.skinTone, j.outfitKind, uint32_t(j.done),
+                           Self(j.neighbor.Get()), Self(j.character.Get()), Self(j.outfit.Get()), uint32_t(j.extras.size())});
+        for (const auto &e : j.extras) b.push_back(Self(e.Get()));
     }
     b.push_back(uint32_t(s->mChildren.size()));
     for (const ChildJob &j : s->mChildren)
-        b.insert(b.end(), {j.state, Self(j.parentA), Self(j.parentB), j.kind, uint32_t(j.done), Self(j.sim.Get()),
-                           Self(j.ref18.Get()), Self(j.ref1c.Get())});
+        b.insert(b.end(), {j.state, Self(reinterpret_cast<const void *>(j.parentA)), Self(reinterpret_cast<const void *>(j.parentB)), j.species, uint32_t(j.done), Self(j.neighbor.Get()),
+                           Self(j.character.Get()), Self(j.outfit.Get())});
     b.push_back(uint32_t(s->mOutfitJobs.size()));
     for (const OutfitJob &j : s->mOutfitJobs) DumpOutfitJob(b, j);
     b.insert(b.end(), {uint32_t(s->mObjectDetail), uint32_t(s->mReflection), uint32_t(s->mFreeWill), uint32_t(s->mInCASMode),
@@ -1848,7 +1843,7 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         break;
     }
     case 13: case 15: b.push_back(Slot<uint32_t>(face, op, Key(r)) & 0xff); break;
-    case 16: { // Slot16: no bin catalog now and then (the getter asks the framework, which has none)
+    case 16: { // DeleteContent: no bin catalog now and then (the getter asks the framework, which has none)
         void *&catalog = *GameAddress<void *>(0x10faf78);
         void *const saved = catalog;
         if (r() % 4 == 0) catalog = nullptr;
@@ -2041,7 +2036,7 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         b.push_back(Slot<uint32_t>(face, 38, sim, kFlags[r() % 9]) & 0xff);
         break;
     }
-    case 37: { // Slot37: each age bit alone, none, several; each gender
+    case 37: { // ExportFace: each age bit alone, none, several; each gender
         static const uint32_t kAges[] = {0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x7f, 0x18, 0x48, 0x50, 0x06};
         static const uint32_t kGenders[] = {0, 1, 2, 3, 4};
         void *const sim = r() % 6 ? &F(kTarget) : nullptr; // ShowFace's sim (lane JO; its only use here)
@@ -2079,14 +2074,21 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         b.push_back(svcfx::NormOut(P(got)));
         break;
     }
-    // The gathers, called directly (the forwarded slots and 0x503e20 do): the hooks' adapters against the originals.
+    // The gathers, called directly (the forwarded slots did): the hooks' adapters against the originals. Both ask for the
+    // persist system and don't use it, so its cell is empty now and then: the framework then logs when it is asked, and has it.
     case 60: { // GatherByType 0x509b90
         CASItemVector items;
         if (r() % 3 == 0) FillItems(items, r);
         const uint32_t type = GatherType(r);
         cITSFragEntryFilter *const filter = CallerFilter(r, s);
+        void *&persist = *GameAddress<void *>(0x10faf6c);
+        void *const savedPersist = persist;
+        if (items.size() % 2) persist = nullptr;
+        gServePersist = true;
         b.push_back(gOurs ? uint32_t(cTSCASSystemAdapters::GatherByType(s, nullptr, &items, type, filter))
                           : gOrigGatherType(s, &items, type, filter) & 0xff);
+        gServePersist = false;
+        persist = savedPersist;
         DumpItems(b, items);
         break;
     }
@@ -2095,8 +2097,14 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         if (r() % 3 == 0) FillItems(items, r);
         void *const bin = r() % 6 ? static_cast<void *>(&F(kPool[r() % 5])) : nullptr;
         cITSFragEntryFilter *const filter = r() % 2 ? reinterpret_cast<cITSFragEntryFilter *>(&F(kMapped)) : nullptr;
+        void *&persist = *GameAddress<void *>(0x10faf6c);
+        void *const savedPersist = persist;
+        if (items.size() % 2) persist = nullptr;
+        gServePersist = true;
         b.push_back(gOurs ? uint32_t(cTSCASSystemAdapters::GatherFromBin(s, nullptr, &items, static_cast<cIGZUnknown *>(bin), filter))
                           : gOrigGatherBin(s, &items, bin, filter) & 0xff);
+        gServePersist = false;
+        persist = savedPersist;
         DumpItems(b, items);
         break;
     }
@@ -2116,7 +2124,7 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         for (const CASRef &ref : item.refs) b.push_back(Self(ref.Get()));
         break;
     }
-    case 64: { // cTSAGSFragFilter::AcceptFragment 0x504fa0 called directly (cTSSpecialOutfitFragFilter's Accept, game code,
+    case 64: { // cTSAGSFragFilter::AcceptFragment 0x504fa0 called directly (as cTSSpecialOutfitFragFilter's Accept
                // does): the hook's adapter against the original, on a skin tones filter (its slot 5 ours on both sides),
                // one to four fragments of the pool (a key seen before now and then)
         cTSSkinTonesFragFilter filter(DrawMaskArg(r), DrawMaskArg(r), DrawMaskArg(r), r() % 2 ? 0u : DrawMaskArg(r),
@@ -2222,8 +2230,14 @@ void RunOp(Blob &b, Sys *s, unsigned op, std::mt19937 &r)
         void *const model = r() % 5 ? &F(kObj0) : nullptr;
         const char *const name = kNames[r() % 4];
         void *part = reinterpret_cast<void *>(uintptr_t(0x5e5e0001)), *names = reinterpret_cast<void *>(uintptr_t(0x5e5e0002));
-        if (gOurs) FindNamedPart(model, name, &part, &names);
-        else gOrigFindNamedPart(model, name, &part, &names);
+        if (gOurs) {
+            auto *shape = static_cast<nGZSceneGraph::cIShape *>(part);
+            auto *mesh = static_cast<nGZSceneGraph::cIGeometryNode *>(names);
+            FindNamedPart(static_cast<nGZSceneGraph::cIShapeRefNode *>(model), name, &shape, &mesh);
+            part = shape, names = mesh;
+        } else {
+            gOrigFindNamedPart(model, name, &part, &names);
+        }
         b.push_back(svcfx::NormOut(P(part), 0x5e5e0001));
         b.push_back(svcfx::NormOut(P(names), 0x5e5e0002));
         for (void *p : {part, names})
@@ -2316,42 +2330,43 @@ struct Stage {
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&GameDelete)};
     shape::CodePatch clock{0x1ba00b, reinterpret_cast<const void *>(&ImageClock)};
-    shape::StandIn walk5{0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5};
-    shape::StandIn walk6{0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6};
+    shape::StandIn walk5{0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5};
+    shape::StandIn walk6{0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6};
     shape::StandIn seedStand{0x1b8ecb, &cRZRandom::Seed, &StandSeed};
     shape::StandIn stepChild{0x507600, &cTSCASSystem::StepChildJob, &StandStepChild}; // ours: CASSystem_StepChild (lane JU)
     shape::StandIn stepNewSim{0x5083b0, &cTSCASSystem::StepNewSimJob, &StandStepNewSim}; // ours: CASSystem_StepNewSim (lane JT)
     shape::StandIn stepOutfit{0x508c60, &cTSCASSystem::StepOutfitJob, &StandStepOutfit}; // ours: CASSystem_StepOutfit (lane JV)
-    shape::CodePatch appOptions{0x20df9a, reinterpret_cast<const void *>(&StandAppOptions)}; // CAS mode (lane JS)
-    shape::CodePatch isCustom{0x54d600, reinterpret_cast<const void *>(&StandIsCustom)};
-    shape::CodePatch zeroKey{0x4f8e50, reinterpret_cast<const void *>(&StandZeroKey)};
+    shape::StandIn appOptions{0x20df9a, &GetCachedSimulator, &StandAppOptions}; // CAS mode (lane JS)
+    shape::StandIn isCustom{0x54d600, &nTSUICAS::IsLotOutfitKey, &StandIsCustom};
+    shape::StandIn zeroKey{0x4f8e50, &nTSCASCore::GetZeroResourceKey, &StandZeroKey};
     shape::CodePatch keyName{0x4fdd30, reinterpret_cast<const void *>(&StandKeyName)};
-    shape::CodePatch simObject{0x54a130, reinterpret_cast<const void *>(&StandSimObject)};
-    shape::CodePatch simOutfit{0x54ac80, reinterpret_cast<const void *>(&StandSimOutfit)};
-    shape::CodePatch specialItems{0x503e20, reinterpret_cast<const void *>(&StandSpecialItems)};
-    shape::CodePatch nameIdApp{0x20df26, reinterpret_cast<const void *>(&StandNameIdApp)};
+    shape::CodePatch keyNameOurs{reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText),
+                                 reinterpret_cast<const void *>(&StandKeyNameOurs)};
+    shape::StandIn simObject{0x54a130, &SimObjectOfPersonData, &StandSimObject};
+    shape::StandIn simOutfit{0x54ac80, &gscflags::LoadSimOutfit, &StandSimOutfit};
+    shape::StandIn specialItems{0x503e20, &cTSCASSystem::SpecialOutfitItems, &StandSpecialItems};
+    shape::StandIn nameIdApp{0x20df26, &GetCachedSceneGraphSystem, &StandNameIdApp};
     shape::StandIn modelOf{0xaeba70, &nGZSceneGraph::ShapeRefOfNodeOrSubtree, &StandModelOf};
-    shape::CodePatch objectForId{0x549f80, reinterpret_cast<const void *>(&StandObjectForId)}; // FixOutfitParts (lane JQ)
-    shape::CodePatch outfitFixed{0x54b250, reinterpret_cast<const void *>(&StandOutfitFixed)};
-    shape::CodePatch objectOutfit{0x54a990, reinterpret_cast<const void *>(&StandObjectOutfit)};
-    shape::CodePatch dialogs{0x20e031, reinterpret_cast<const void *>(&StandDialogs)};
-    shape::CodePatch matchFilter{0xb64d90, reinterpret_cast<const void *>(&StandMatchFilter)};
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn objectForId{0x549f80, &NeighborOfPersonData, &StandObjectForId}; // FixOutfitParts (lane JQ)
+    shape::StandIn outfitFixed{0x54b250, &IsServoNeighbor, &StandOutfitFixed};
+    shape::StandIn objectOutfit{0x54a990, &OutfitOfNeighbor, &StandObjectOutfit};
+    shape::StandIn dialogs{0x20e031, &GetUIServiceManager, &StandDialogs};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn formatText{0x1d0df0,
                               static_cast<cTSString *(cTSString::*)(uint16_t, uint16_t, uint32_t, uint8_t, uint32_t)>(
                                   &cTSString::Construct),
                               &StandFormatText};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     decltype(gRZRandomClockSeedOverride) savedClock = gRZRandomClockSeedOverride;
 
     explicit Stage(difftest::Context &)
     {
-        globals.Set(0x10c9378, &F(kFw)); // the framework (GetServiceObject)
+        globals.Set(0x10c9378, &F(kFw)); // the framework (RZFramework)
         globals.Set(0x10faf70, &F(kUI));
         globals.Set(0x10faf74, &F(kRes));
         globals.Set(svcfx::kPersistCell, &F(kPersist));
         globals.Set(0x10faf80, &F(kSkin));
-        globals.Set(svcfx::kAppCell, &F(kRes)); // the app (GetCachedSingleton)
+        globals.Set(svcfx::kAppCell, &F(kRes)); // the app (TSGlobals)
         gRZRandomClockSeedOverride = &ClockSeed;
         char traceFlag[4];
         svcfx::gTrace = GetEnvironmentVariableA("TS2_TEST_TRACE", traceFlag, sizeof(traceFlag)) != 0;
@@ -2460,7 +2475,7 @@ DIFF_TEST(CASSystem_Run, 0x4ff850)
 }
 
 // Lane JQ: RefreshContent (slot 14) 0x50a9f0 and FixOutfitParts (slot 9) 0x502490 with FixOutfitPart 0x502120, more often
-// than the shared run draws them, between the operations that fill and read the caches they touch (IsNotDefault, Slot16,
+// than the shared run draws them, between the operations that fill and read the caches they touch (IsNotDefault, DeleteContent,
 // ResetCaches, FillTypeCaches, FilterFragments, QueryFragments, GatherByType, IsIdle).
 DIFF_TEST(CASSystem_Refresh, 0x50a9f0)
 {
@@ -2652,7 +2667,7 @@ void Configure(FakeSystem &sys)
     sys.face.Set(33, "ppd", 1u);     // ApplyParts
     sys.face.Set(36, "pd", 0, &Shown);
     F(kFw).Set(3, "ddp", 0, &MakeOutfit);
-    F(kFw).Set(5, "ddp", 0u); // GetCachedSingleton's query: no app
+    F(kFw).Set(5, "ddp", 0u); // TSGlobals's query: no app
     F(kApp).Set(10, 0), F(kApp).Set(26, 0), F(kApp).Set(27, 0, &F(kTables));
     // The world (slot 4) and the hook (slot 29) are asked twice: the same answer each time (a seed's draw).
     F(kApp).Set(4, 0, Draw(3) ? &F(kWorld) : nullptr), F(kApp).Set(29, 0, Draw(3) ? &F(kHook) : nullptr);
@@ -2696,12 +2711,12 @@ void Configure(FakeSystem &sys)
 
 void DumpJob(Blob &b, const NewSimJob &job)
 {
-    b.insert(b.end(), {job.state, uint32_t(job.age), job.arg2, job.arg3, job.arg4, job.outfitKind, uint32_t(job.done)});
-    b.push_back(svcfx::Norm(P(job.sim.Get())));
-    b.push_back(svcfx::Norm(P(job.ref20.Get())));
-    b.push_back(svcfx::Norm(P(job.ref24.Get())));
+    b.insert(b.end(), {job.state, uint32_t(job.species), job.ages, job.genders, job.skinTone, job.outfitKind, uint32_t(job.done)});
+    b.push_back(svcfx::Norm(P(job.neighbor.Get())));
+    b.push_back(svcfx::Norm(P(job.character.Get())));
+    b.push_back(svcfx::Norm(P(job.outfit.Get())));
     b.push_back(uint32_t(job.extras.size()));
-    for (const CASRef &x : job.extras) b.push_back(svcfx::Norm(P(x.Get())));
+    for (const auto &x : job.extras) b.push_back(svcfx::Norm(P(x.Get())));
 }
 
 Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals &globals)
@@ -2724,16 +2739,16 @@ Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals
         NewSimJob job{};
         svcfx::AddRange(&job, sizeof(job), kJobTag);
         job.state = r() % 4 ? 0 : uint32_t(r() % 10);
-        job.age = kAges[r() % 6];
-        job.arg2 = kArg2[r() % 10];
-        job.arg3 = kArg3[r() % 4];
-        job.arg4 = kArg4[r() % 7];
+        job.species = kAges[r() % 6];
+        job.ages = kArg2[r() % 10];
+        job.genders = kArg3[r() % 4];
+        job.skinTone = kArg4[r() % 7];
         job.outfitKind = r() % 2 ? 4u | uint32_t(r() % 4) : 0xfbu & uint32_t(r());
-        job.sim.Assign(reinterpret_cast<cIGZUnknown *>(&F(kSim)));
-        if (job.state > 0 || r() % 3 == 0) job.ref20.Assign(reinterpret_cast<cIGZUnknown *>(&F(r() % 2 ? kSource : kSource2)));
-        if (job.state > 0 || r() % 3 == 0) job.ref24.Assign(reinterpret_cast<cIGZUnknown *>(&F(kOutfit)));
+        job.neighbor.Assign(reinterpret_cast<cITSNeighbor *>(&F(kSim)));
+        if (job.state > 0 || r() % 3 == 0) job.character.Assign(reinterpret_cast<cITSObjectSelector *>(&F(r() % 2 ? kSource : kSource2)));
+        if (job.state > 0 || r() % 3 == 0) job.outfit.Assign(reinterpret_cast<cITSSimOutfitData *>(&F(kOutfit)));
         for (unsigned n = unsigned(r() % 4), i = 0; i < n; ++i)
-            job.extras.push_back(CASRef(r() % 4 ? reinterpret_cast<cIGZUnknown *>(&F(kX0 + r() % 3)) : nullptr));
+            job.extras.emplace_back(r() % 4 ? reinterpret_cast<cITSSimOutfitData *>(&F(kX0 + r() % 3)) : nullptr);
         svcfx::gEv.clear();
         const auto original = ctx.Original<uint32_t(__thiscall *)(void *, NewSimJob *)>(0x5083b0);
         for (unsigned step = 0; step < 10; ++step) {
@@ -2983,6 +2998,10 @@ void __fastcall StandKeyName(const SkinKey *key, void *, GZServiceString *out) /
     LogKey(key);
     *out = kTexts[(key->type + key->group + key->instance) % 6];
 }
+void __cdecl StandKeyNameOurs(const uint32_t *words, GZServiceString *out)
+{
+    StandKeyName(reinterpret_cast<const SkinKey *>(words), nullptr, out);
+}
 SkinKey *__cdecl StandHairColor(SkinKey *out, uint32_t ages, uint32_t genders, const SkinKey *key) // 0xb5cce0
 {
     Ev(0xb5cce0), Ev(ages), Ev(genders), Ev(Norm(P(key)));
@@ -3069,10 +3088,10 @@ void Configure(FakeSystem &sys, uint32_t seed)
 
 void DumpJob(Blob &b, const ChildJob &job)
 {
-    b.insert(b.end(), {job.state, Norm(P(job.parentA)), Norm(P(job.parentB)), job.kind, uint32_t(job.done)});
-    b.push_back(Norm(P(job.sim.Get())));
-    b.push_back(Norm(P(job.ref18.Get())));
-    b.push_back(Norm(P(job.ref1c.Get())));
+    b.insert(b.end(), {job.state, Norm(uint32_t(job.parentA)), Norm(uint32_t(job.parentB)), job.species, uint32_t(job.done)});
+    b.push_back(Norm(P(job.neighbor.Get())));
+    b.push_back(Norm(P(job.character.Get())));
+    b.push_back(Norm(P(job.outfit.Get())));
 }
 
 Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals &globals)
@@ -3093,22 +3112,30 @@ Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals
         ChildJob job{};
         svcfx::AddRange(&job, sizeof(job), kJobTag);
         job.state = r() % 4 ? 0 : uint32_t(r() % 9);
-        job.parentA = &gParents[r() % 2];
-        job.parentB = &gParents[r() % 2];
-        job.kind = kKinds[r() % 9];
-        job.sim.Assign(reinterpret_cast<cIGZUnknown *>(&F(kSim)));
-        if (job.state > 0 || r() % 3 == 0) job.ref18.Assign(reinterpret_cast<cIGZUnknown *>(&F(r() % 2 ? kRef18 : kDescSrc)));
-        if (job.state > 1 || r() % 3 == 0) job.ref1c.Assign(reinterpret_cast<cIGZUnknown *>(&F(kOutfit)));
+        job.parentA = int32_t(P(&gParents[r() % 2]));
+        job.parentB = int32_t(P(&gParents[r() % 2]));
+        job.species = kKinds[r() % 9];
+        job.neighbor.Assign(reinterpret_cast<cITSNeighbor *>(&F(kSim)));
+        if (job.state > 0 || r() % 3 == 0) job.character.Assign(reinterpret_cast<cITSObjectSelector *>(&F(r() % 2 ? kRef18 : kDescSrc)));
+        if (job.state > 1 || r() % 3 == 0) job.outfit.Assign(reinterpret_cast<cITSSimOutfitData *>(&F(kOutfit)));
         svcfx::gEv.clear();
+        svcfx::gEv.reserve(4096);
         const auto original = ctx.Original<uint32_t(__thiscall *)(void *, ChildJob *)>(0x507600);
         for (unsigned step = 0; step < 10; ++step) {
             char label[64];
             std::snprintf(label, sizeof(label), "seed %u %s step %u", seed, ours ? "ours" : "orig", step);
             ctx.Mark(label);
-            const uint32_t more = ours ? uint32_t(reinterpret_cast<cTSCASSystem *>(&sys)->StepChildJob(&job))
-                                       : original(&sys, &job) & 0xff;
+            int64_t allocDelta = 0;
+            uint32_t more = 0;
+            {
+                difftest::AllocationCounter counter;
+                more = ours ? uint32_t(reinterpret_cast<cTSCASSystem *>(&sys)->StepChildJob(&job))
+                            : original(&sys, &job) & 0xff;
+                allocDelta = counter.Blocks();
+            }
             b.push_back(0xa0000000u | step);
             b.push_back(more);
+            b.push_back(static_cast<uint32_t>(allocDelta));
             DumpJob(b, job);
             b.push_back(sys.random.mIntegerSeed);
             b.push_back(uint32_t(sys.random.mRealSeed));
@@ -3134,9 +3161,11 @@ DIFF_TEST(CASSystem_StepChild, 0x507600)
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&cassys_test::GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&cassys_test::GameDelete)};
     shape::CodePatch keyName{0x4fdd30, reinterpret_cast<const void *>(&StandKeyName)};
-    shape::CodePatch hairColor{0xb5cce0, reinterpret_cast<const void *>(&StandHairColor)};
-    shape::CodePatch geneGuid{0xb5e990, reinterpret_cast<const void *>(&StandGeneGuid)};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &StandSprintf};
+    shape::CodePatch keyNameOurs{reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText),
+                                 reinterpret_cast<const void *>(&StandKeyNameOurs)};
+    shape::StandIn hairColor{0xb5cce0, &nTSCASCore::HairColorKey, &StandHairColor};
+    shape::StandIn geneGuid{0xb5e990, &nTSCASCore::DefaultGeneGuid, &StandGeneGuid};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     shape::StandIn tableText{0x1d0e90,
                              static_cast<cTSString *(cTSString::*)(uint16_t, uint16_t, uint32_t, uint32_t)>(&cTSString::Construct),
                              &StandTableText};
@@ -3160,7 +3189,7 @@ DIFF_TEST(CASSystem_StepChild, 0x507600)
 // app (always there: the original uses it unchecked; slot 10 the factory), the persist system (GetResource 5, SaveResource
 // 16, DeleteResource 17, FindSegment 34, RegisterSegment 45, the resource manager 3), the CAS UI (0x10faf70), the framework
 // (the director's slot 12; slot 3 the object 0xcdcbe0e3). Stood in on both sides: the key's text 0x4fdd30, the hair colour
-// key 0xb5cce0, the zero key 0x4f8e50, the dialog service 0x20e031 (game code ours calls through OriginalFunction) and
+// key 0xb5cce0, the zero key 0x4f8e50, the UI service manager 0x20e031 and
 // cRZString::Sprintf 0x1ad6f7. The original's own helpers run for real: the map of key vectors by bit (0x500480, 0x1463b0,
 // 0x148bb0, its erase 0x4fe600), the key vector's growth 0x1d1370 and FreeThroughAllocatorService. Keys the stepper hands
 // out from its vectors or its stack are logged by content, texts by content; the bool the outfit's slot 99 gets in its
@@ -3192,10 +3221,10 @@ uint32_t Draw(uint32_t n) { return uint32_t(gDraw() % n); }
 
 struct FakeSystem {
     uint8_t pad[0xac];
-    void *editedSim; // +0xac (mEditedSim)
+    void *editedSim; // +0xac (mEditedFamily)
     uint8_t rest[0x10];
 };
-static_assert(offsetof(FakeSystem, editedSim) == 0xac, "mEditedSim");
+static_assert(offsetof(FakeSystem, editedSim) == 0xac, "mEditedFamily");
 
 SkinKey gKeys[5]; // [4] the zero key
 SkinKey gZero;
@@ -3422,10 +3451,10 @@ void Configure(FakeSystem &sys, uint32_t seed)
     ui.table[5] = reinterpret_cast<void *>(&UiThumbnail);
     F(kDialogSvc).Set(4, 0, &F(kDialogs));
     F(kDialogs).Set(20, "d"), F(kDialogs).Set(15, "ddp");
-    F(kHook).Set(3, 0), F(kHook).Set(10, "d");
+    F(kHook).Set(3, 0), F(kHook).Set(10, "dd");
     F(kEdited).Set(9, "d");
     Obj &o = F(kOutfit);
-    o.Set(3, "p", 0, &OutfitKeyOf), o.Set(6, "d", 0, &Word), o.Set(22, 0, 0, &Ages), o.Set(23, 0, 0, &Genders);
+    o.Set(3, "p", 0, &OutfitKeyOf), o.Set(6, 0, 0, &Word), o.Set(22, 0, 0, &Ages), o.Set(23, 0, 0, &Genders);
     o.Set(24, 0, 0, &AgeKind), o.Set(25, 0, 0, &KindMask), o.Set(34, 0, &F(kGenes)), o.Set(68, "d");
     for (unsigned s : {28u, 29u, 30u}) o.Set(s, 0, 0, &KeyPtr);
     o.table[70] = reinterpret_cast<void *>(&SetPart);
@@ -3441,10 +3470,10 @@ void Configure(FakeSystem &sys, uint32_t seed)
 
 void DumpJob(Blob &b, const OutfitJob &job)
 {
-    b.insert(b.end(), {job.state, uint32_t(job.step), job.source, uint32_t(job.result), job.kind, job.ageIndex,
-                       job.genderIndex, Norm(P(job.sim.Get())), Norm(P(job.ref20.Get())), Norm(P(job.ref24.Get())),
-                       uint32_t(job.hasKeyA), uint32_t(job.hasKeyB), uint32_t(job.reloadRecord)});
-    for (const SkinKey *k : {&job.keyA, &job.keyB}) b.insert(b.end(), {k->type, k->group, k->instance, k->resource});
+    b.insert(b.end(), {job.state, uint32_t(job.step), job.guid, uint32_t(job.result), job.kind, job.ageIndex,
+                       job.genderIndex, Norm(P(job.neighbor.Get())), Norm(P(job.character.Get())), Norm(P(job.outfit.Get())),
+                       uint32_t(job.hasHairTone), uint32_t(job.hasSkinTone), uint32_t(job.reloadRecord)});
+    for (const SkinKey *k : {&job.hairTone, &job.skinTone}) b.insert(b.end(), {k->type, k->group, k->instance, k->resource});
 }
 
 Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals &globals)
@@ -3465,19 +3494,19 @@ Blob RunStepper(difftest::Context &ctx, uint32_t seed, bool ours, svcfx::Globals
         OutfitJob job(kSources[r() % 4], kKinds[r() % std::size(kKinds)]);
         svcfx::AddRange(&job, sizeof(job), kJobTag);
         job.state = r() % 3 ? 0 : uint32_t(r() % 9);
-        job.hasKeyA = r() % 2 != 0;
-        job.hasKeyB = r() % 2 != 0;
-        job.keyA = {0xa0, uint32_t(r() % 3), 1, 0};
-        job.keyB = {0xb0, uint32_t(r() % 3), 2, 0};
+        job.hasHairTone = r() % 2 != 0;
+        job.hasSkinTone = r() % 2 != 0;
+        job.hairTone = {0xa0, uint32_t(r() % 3), 1, 0};
+        job.skinTone = {0xb0, uint32_t(r() % 3), 2, 0};
         static const uint8_t kReload[] = {0, 1, 0x80};
         job.reloadRecord = kReload[r() % 3];
-        // A job past state 0, or with its description, has its source (ref20, used unchecked); the outfit may be missing
+        // A job past state 0, or with its description, has its source (its character, used unchecked); the outfit may be missing
         // in state 0 only (then loaded).
         if (job.state > 0 || r() % 3 == 0) {
-            job.sim.Assign(reinterpret_cast<cIGZUnknown *>(&F(kSim)));
-            job.ref20.Assign(reinterpret_cast<cIGZUnknown *>(&F(kRef20)));
+            job.neighbor.Assign(reinterpret_cast<cITSNeighbor *>(&F(kSim)));
+            job.character.Assign(reinterpret_cast<cITSObjectSelector *>(&F(kRef20)));
         }
-        if (job.state > 0 || r() % 2) job.ref24.Assign(reinterpret_cast<cIGZUnknown *>(&F(kOutfit)));
+        if (job.state > 0 || r() % 2) job.outfit.Assign(reinterpret_cast<cITSSimOutfitData *>(&F(kOutfit)));
         svcfx::gEv.clear();
         const auto original = ctx.Original<uint32_t(__thiscall *)(void *, OutfitJob *)>(0x508c60);
         for (unsigned step = 0; step < 10; ++step) {
@@ -3511,10 +3540,12 @@ DIFF_TEST(CASSystem_StepOutfit, 0x508c60)
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&cassys_test::GameNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&cassys_test::GameDelete)};
     shape::CodePatch keyName{0x4fdd30, reinterpret_cast<const void *>(&child_step::StandKeyName)};
-    shape::CodePatch hairColor{0xb5cce0, reinterpret_cast<const void *>(&StandHairColor)};
-    shape::CodePatch zeroKey{0x4f8e50, reinterpret_cast<const void *>(&StandZeroKey)};
-    shape::CodePatch dialogs{0x20e031, reinterpret_cast<const void *>(&StandDialogs)};
-    shape::StandIn sprintfStand{0x1ad6f7, &cRZString::Sprintf, &child_step::StandSprintf};
+    shape::CodePatch keyNameOurs{reinterpret_cast<void *>(&nTSCASCore::SkinKeyToText),
+                                 reinterpret_cast<const void *>(&child_step::StandKeyNameOurs)};
+    shape::StandIn hairColor{0xb5cce0, &nTSCASCore::HairColorKey, &StandHairColor};
+    shape::StandIn zeroKey{0x4f8e50, &nTSCASCore::GetZeroResourceKey, &StandZeroKey};
+    shape::StandIn dialogs{0x20e031, &GetUIServiceManager, &StandDialogs};
+    shape::StandIn sprintfStand{0x1ad6f7, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &child_step::StandSprintf};
     for (uint32_t seed = 0; seed < 3000; ++seed) {
         const Blob original = RunStepper(ctx, seed, false, globals);
         const Blob ours = RunStepper(ctx, seed, true, globals);

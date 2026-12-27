@@ -114,22 +114,22 @@ void Build(difftest::Context &ctx, ShaderDescriptor *d, uint32_t n, uint32_t see
     std::memset(d, 0, n * sizeof(ShaderDescriptor));
     for (uint32_t k = 0; k < n; ++k) {
         ShaderDescriptor &x = d[k];
-        x.mObject00 = MaybeObj(rng);
+        x.mPartMapper = MaybeObj(rng);
         FillParts(x.mPartsA, rng);
         FillParts(x.mPartsB, rng);
-        x.mObject1c = MaybeObj(rng);
-        x.mObject20 = MaybeObj(rng);
-        x.mObject24 = MaybeObj(rng);
-        x.mObject28 = MaybeObj(rng);
+        x.mPreprocessProgram = MaybeObj(rng);
+        x.mOutputFormat = MaybeObj(rng);
+        x.mVertexProgram = MaybeObj(rng);
+        x.mPixelProgram = MaybeObj(rng);
         for (uint32_t i = 0, names = rng() % 4; i < names; ++i) add(&x.mNames, &gNames[rng() % 3]);
         for (ShaderTextureSlot &t : x.mTextures) {
             t.mHandle = rng() % 3 == 0 ? rng() % 0x40 : 0xffffffffu;
             t.mValue = rng();
         }
-        x.mByteC4 = uint8_t(rng());
-        x.mByteC5 = uint8_t(rng());
-        x.mByteC6 = uint8_t(rng());
-        x.mByteC7 = uint8_t(rng());
+        x.mUseGeomVertexData = uint8_t(rng());
+        x.mModifiedEachFrame = uint8_t(rng());
+        x.mRenderEachFrame = uint8_t(rng());
+        x.mClipAlways = uint8_t(rng());
     }
 }
 
@@ -447,7 +447,7 @@ DIFF_TEST(SG_DescriptorReallocate, 0xaa75e0)
         MakeVec(ctx, b, n, cap, seed);
         const uint32_t scratch = rng();
         cmp.RunA([&] { original(&a, count, &scratch); });
-        cmp.RunB([&] { b.Reallocate(count, &scratch); });
+        cmp.RunB([&] { b.Reallocate(count); });
         cmp.Check(i, "reallocate", VecSnap(a, n), VecSnap(b, n));
         fromEmpty += cap == 0;
         large += uint32_t(a.mCap - a.mBegin) * sizeof(ShaderDescriptor) >= 0x1000;

@@ -12,8 +12,7 @@
 //       and capacity, every node with links as numbers, both roots, both hit sets); at the end the heap. The rectangle
 //       intersection 0x373520 is the game's on its side, ours (SG_GZRectIntersect) on ours; the trees' Build / Overlaps are the original's on its side.
 //   SG_DynamicComputeBounds  ComputeBounds 0x370eb0 on random rectangle lists (empty, inverted, empty-area, over or
-//       outside the pass's pixels), either side, with the start and empty rectangle cells (0x10091cc / 0x10091b4) set
-//       to the usual extremes or random rectangles. Noted: the block's words.
+//       outside the pass's pixels), either side, from the image's start and empty rectangles. Noted: the block's words.
 //   SG_DynamicSetUpScissor  SetUpScissor 0x3719a0: useScissoring 0, 1 or another byte, dirtyRectsDebug 0 to 4 or random,
 //       either side's bounds empty or not, pass sizes small, zero or above 2^31 (the unsigned conversion), and a fake
 //       device state whose ValidateCommand (slot 29) answers from the seed (any other slot is a null entry). Noted: the
@@ -65,7 +64,6 @@ constexpr size_t kBlock = Self::kSize;
 constexpr uint32_t kOffVectors = 0x30, kOffVectorsEnd = 0x48, kOffTrees = 0x98, kOffTreesEnd = 0xc0;
 constexpr uint32_t kOffBounds = 0x58, kOffTurboBounds = 0x68, kOffUseScissoring = 0x78, kOffDebugMode = 0xc0;
 constexpr uint32_t kOffDisableTrees = 0xc5, kOffPixelRect = 0xdc;
-constexpr uint32_t kUnboundedRectCell = 0x10091cc, kEmptyRectCell = 0x10091b4;
 
 using Log = std::vector<uint32_t>;
 
@@ -151,18 +149,6 @@ void FillRandom(std::mt19937 &rng, uint8_t *p, size_t n)
 template <typename T> void Put(uint8_t *block, uint32_t at, T value) { std::memcpy(block + at, &value, sizeof value); }
 
 // A rectangle cell set for the test and restored after it.
-struct CellRect {
-    int32_t *mCell;
-    int32_t mSaved[4];
-    explicit CellRect(uint32_t rva) : mCell(GameAddress<int32_t>(rva)) { std::memcpy(mSaved, mCell, sizeof mSaved); }
-    ~CellRect() { std::memcpy(mCell, mSaved, sizeof mSaved); }
-    void Set(int32_t a, int32_t b, int32_t c, int32_t d)
-    {
-        const int32_t r[4] = {a, b, c, d};
-        std::memcpy(mCell, r, sizeof r);
-    }
-};
-
 // ---- SG_DynamicMarkRecords ----
 
 uint32_t NodeNumber(const DynamicStrategyTrees &t, const Node *p)
@@ -269,27 +255,12 @@ Log MarkSide(difftest::Context &ctx, uint32_t seed, bool original)
 
 // ---- SG_DynamicComputeBounds ----
 
-void SetCells(std::mt19937 &rng, CellRect &unbounded, CellRect &empty)
-{
-    if (rng() % 3) {
-        unbounded.Set(INT_MAX, INT_MAX, INT_MIN, INT_MIN);
-        empty.Set(0, 0, 0, 0);
-    } else {
-        int32_t a[4], b[4];
-        RandomRect(rng, a);
-        RandomRect(rng, b);
-        unbounded.Set(a[0], a[1], a[2], a[3]);
-        empty.Set(b[0], b[1], b[2], b[3]);
-    }
-}
-
-Log BoundsSide(difftest::Context &ctx, uint32_t seed, bool original, CellRect &unbounded, CellRect &empty)
+Log BoundsSide(difftest::Context &ctx, uint32_t seed, bool original)
 {
     std::mt19937 rng(seed);
     Log log;
     alignas(16) uint8_t block[kBlock];
     FillRandom(rng, block, kBlock);
-    SetCells(rng, unbounded, empty);
     int32_t pixels[4];
     RandomRect(rng, pixels);
     if (rng() % 3 == 0) {
@@ -406,10 +377,9 @@ DIFF_TEST(SG_DynamicMarkRecords, 0x3724a0)
 // Verifies: ComputeBounds 0x370eb0.
 DIFF_TEST(SG_DynamicComputeBounds, 0x370eb0)
 {
-    CellRect unbounded(kUnboundedRectCell), empty(kEmptyRectCell);
     for (uint32_t seed = 1; seed <= 3000; ++seed) {
-        const Log original = BoundsSide(ctx, seed, true, unbounded, empty);
-        const Log ours = BoundsSide(ctx, seed, false, unbounded, empty);
+        const Log original = BoundsSide(ctx, seed, true);
+        const Log ours = BoundsSide(ctx, seed, false);
         if (!CompareLogs(ctx, "compute bounds", seed, original, ours)) return;
         ++ctx.cases;
     }

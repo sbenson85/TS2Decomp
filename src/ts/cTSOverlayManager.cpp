@@ -8,8 +8,10 @@
 #include "game/vtable.h"
 #include "gz/cGZCanvas.h"
 #include "gz/cIGZString.h"
+#include "gz/cTextureDX.h"
 #include "rz/Singleton_20ddfb.h"
 #include "sg/cTextureImage.h"
+#include "ts/cTSCommonSystem.h"
 
 #include <cmath>
 #include <cstring>
@@ -21,9 +23,9 @@ TS2_OWNED_STATIC(nGZGraphic4::cGZMessagePool, 107d9b8);
 namespace {
 
 constexpr float kPi = 3.1415927f;
+constexpr int32_t kDefaultGridSize = 64;
 
-using GetSystemServiceFn = uint8_t(__thiscall *)(void *, uint32_t, uint32_t, void **);
-constexpr uint32_t kCommonSystemClass = 0x8af76dc8, kCommonSystemIid = 0x4af76d8c;
+constexpr uint32_t kCommonSystemClass = 0x8af76dc8;
 
 template <class To, class From> To Bits(From value)
 {
@@ -84,20 +86,16 @@ uint32_t ColorByte(float value)
     return (~(scaled >> 31) & scaled | (0xff - scaled) >> 31 & 0xff) & 0xff;
 }
 
-void SetRecordActive(cTSOverlayTable *table, int32_t index, bool active)
-{
-    OriginalFunction<void(__thiscall *)(void *, int32_t, bool), 0x3afe70>()(table, index, active);
-}
-
 // 0xbdb5d0: an overlay's draw id comes from the common system the first time.
 void EnsureDrawId(cTSOverlay *overlay)
 {
     if (!overlay || overlay->mDrawId) return;
-    void *common = nullptr;
-    if (void *const framework = GetServiceObject())
-        VirtualCall<GetSystemServiceFn, 5>(framework, kCommonSystemClass, kCommonSystemIid, &common);
-    overlay->mDrawId = VirtualCall<uint32_t(__thiscall *)(void *), 7>(common);
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(common);
+    void *commonRaw = nullptr;
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kCommonSystemClass, cITSCommonSystem::kIid, &commonRaw);
+    auto *const common = static_cast<cITSCommonSystem *>(commonRaw);
+    overlay->mDrawId = common->NextId();
+    common->Release();
 }
 
 } // namespace
@@ -259,7 +257,7 @@ cTSOverlayRecord *cTSOverlayTable::Acquire(uint32_t key)
     const int32_t count = static_cast<int32_t>(mRecords.size());
     for (int32_t i = 0; i < count; ++i) {
         if (mRecords[i].mKey == key) {
-            SetRecordActive(this, i, true);
+            SetRecordActive(i, true); // 0x3afe70, ours (src/sg/cTerrainOverlayGeometry.cpp)
             return &mRecords[i];
         }
     }
@@ -274,7 +272,7 @@ cTSOverlayRecord *cTSOverlayTable::Acquire(uint32_t key)
     cTSOverlayRecord *const record = &mRecords[index];
     record->mActive = 1;
     record->mKey = key;
-    SetRecordActive(this, index, true);
+    SetRecordActive(index, true);
     return record;
 }
 
@@ -311,7 +309,7 @@ bool cTSOverlayManager::Init()
     if (mInitialised) return false;
     mInitialised = true;
     mChanged = false;
-    SetGridSize(1.0f, 0x40, 0x40);
+    SetGridSize(1.0f, kDefaultGridSize, kDefaultGridSize);
     mOverlayCount = 0;
     mDecalCount = 0;
     return true;
@@ -395,10 +393,10 @@ cITSDecal *cTSOverlayManager::CreateDecal(const char *texture, const fx::Vector3
     decal->mTexture = nGZSceneGraph::cTextureHandle(texture);
     decal->mTextureAspect = 1.0f;
     if (auto *const image = static_cast<nGZSceneGraph::cITexture *>(decal->mTexture.Get())) {
-        void *const device = image->GetDeviceTexture(0);
-        if (device && VirtualCall<bool(__thiscall *)(void *), 6>(device)) {
-            const int32_t height = VirtualCall<int32_t(__thiscall *)(void *, uint32_t), 18>(device, 0);
-            const int32_t width = VirtualCall<int32_t(__thiscall *)(void *, uint32_t), 17>(device, 0);
+        nGZGraphic4::cITextureBase *const device = image->GetDeviceTexture(0);
+        if (device && device->IsCreated()) {
+            const int32_t height = static_cast<int32_t>(device->GetHeight(0));
+            const int32_t width = static_cast<int32_t>(device->GetWidth(0));
             decal->mTextureAspect = static_cast<float>(height) / static_cast<float>(width);
         }
     }

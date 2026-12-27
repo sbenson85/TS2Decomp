@@ -12,8 +12,15 @@
 // The codecs' entry points (0x87da81..0x88374d) are ours (lanes MN, MO, MP; src/gz/GimexFormats.h); the FSH back end
 // below them (0x88374d..0x88d69a and 0x894e0e..0x89e722) is EA code nobody has replaced yet. The rest of
 // 0x88d69a..0x8b7bb6 is libjpeg 6a / libpng 1.0.5 / zlib 1.1.3 (library code, db/library-matches.jsonl).
+#include "game/owned.h"
+
 #include <cstddef>
 #include <cstdint>
+
+class cRZCriticalSection;
+
+// The Gimex lock (the image's static; owned static, game/owned.h).
+TS2_OWNED_STATIC(cRZCriticalSection, 10e6918);
 
 namespace ifaces {
 class cIGZFile;
@@ -28,12 +35,12 @@ struct About {
     uint32_t size;           // 0x04 0x100
     uint32_t version;        // 0x08 0x159
     uint32_t flags;          // 0x0c bit 1: the format's first extension is its own (a match scores higher)
-    uint32_t unknown10;      // 0x10
-    uint32_t unknown14;      // 0x14
+    uint32_t reserved10;     // 0x10
+    uint32_t reserved14;     // 0x14 FSH: 0x1f8; nothing in the game reads it
     uint32_t defaultQuality; // 0x18 (tentative: BMP 100, FSH 75)
-    uint32_t unknown1c;      // 0x1c a four-character code or a tag
-    uint32_t unknown20;      // 0x20
-    uint8_t unknown24[0x18]; // 0x24
+    uint32_t tag;            // 0x1c a four-character code or a tag (each codec its own; nothing in the game reads it)
+    uint32_t reserved20;     // 0x20 BMP: its four-character code again
+    uint8_t reserved24[0x18]; // 0x24
     char extensions[8][8];   // 0x3c ".ext", up to eight
     char author[0x20];       // 0x7c
     char revision[8];        // 0x9c
@@ -49,12 +56,12 @@ struct Info {
     uint32_t signature;      // 0x000
     uint32_t size;           // 0x004 the struct's size (the writer: 0x2a70)
     uint32_t version;        // 0x008 (the writer: 0x157)
-    uint32_t unknownC;       // 0x00c
+    uint32_t frame;          // 0x00c FSH: the frame's index (read reads it back)
     int32_t width;           // 0x010
     int32_t height;          // 0x014
     int32_t bitsPerPixel;    // 0x018 32 (B, G, R, A bytes) or 8 (indices into the palette)
     int32_t sourceBits;      // 0x01c the writer: 32
-    uint32_t unknown20;      // 0x020
+    uint32_t paletteFirst;   // 0x020 TGA: the colour map's first index (FSH colour: the first palette entry used)
     uint32_t paletteCount;   // 0x024 the writer: 0; BMP / TGA: the palette's entries
     uint8_t palette[256][4]; // 0x028 B, G, R, A per index
     uint32_t variant;        // 0x428 the writer: 0; BMP: the header kind, TGA: the image type
@@ -65,16 +72,21 @@ struct Info {
     uint32_t redBits;        // 0x43c the writer: 8
     uint32_t greenBits;      // 0x440 the writer: 8
     uint32_t blueBits;       // 0x444 the writer: 8
-    uint32_t unknown448;     // 0x448
-    uint32_t unknown44c;     // 0x44c
+    uint32_t centerX;        // 0x448 FSH: pairs header word A (GINFO::centerx)
+    uint32_t centerY;        // 0x44c FSH: pairs header word B (GINFO::centery)
     int32_t originX;         // 0x450 TGA: the image origin (x, mirrored with the descriptor's right-to-left bit)
     int32_t originY;         // 0x454 TGA: the image origin (y)
-    uint32_t unknown458;     // 0x458
-    uint8_t unknown45c[0x2a5c - 0x45c];
+    uint32_t numHotspots;    // 0x458 FSH: pair/hotspot count (0 when none)
+    char name[0x200];        // 0x45c FSH: the frame's name (NUL-ended; trailing spaces in the first 4 bytes cut); else unused
+    char comment[0x400];     // 0x65c FSH: attached text record (GINFO::comment)
+    uint32_t hotspots[0x400][2]; // 0xa5c FSH: attached pairs table (GINFO::hotspottbl)
     float dotsPerInch;       // 0x2a5c BMP: pixels per metre / 39.37008 (the writer's ratio back)
-    uint8_t unknown2a60[0x2a70 - 0x2a60];
+    uint8_t reserved2a60[0x2a70 - 0x2a60];
 };
 static_assert(sizeof(Info) == 0x2a70, "Gimex Info: the writer's 0x2a70 bytes");
+static_assert(offsetof(Info, centerX) == 0x448 && offsetof(Info, centerY) == 0x44c, "Gimex Info: center");
+static_assert(offsetof(Info, numHotspots) == 0x458 && offsetof(Info, name) == 0x45c, "Gimex Info: numHotspots/name");
+static_assert(offsetof(Info, comment) == 0x65c && offsetof(Info, hotspots) == 0xa5c, "Gimex Info: comment/hotspots");
 static_assert(offsetof(Info, dotsPerInch) == 0x2a5c, "Gimex Info: dotsPerInch");
 constexpr uint32_t kWriteInfoSize = 0x2a70;
 constexpr uint32_t kWriteInfoVersion = 0x157;
@@ -85,11 +97,28 @@ struct Instance {
     uint32_t fourcc;            // 0x00 the format's code (wopen leaves it 0)
     uint32_t size;              // 0x04 0x18 (wopen: 0)
     uint32_t frameCount;        // 0x08 1 (wopen: 0)
-    uint32_t unknownC;          // 0x0c 0
+    uint32_t frameIndex;        // 0x0c 0 at open; FSH and PNG writers: the frames written so far
     ifaces::cIGZFile *stream;   // 0x10
-    uint32_t unknown14;         // 0x14 0
+    void *codecData;            // 0x14 the codec's own state: FSH the shape directory, IJL the file's bytes,
+                                //      PNG the library state; null for the others
+
+    template <typename T> T *CodecData() const { return static_cast<T *>(codecData); }
+
+    // The current format's codec on this instance (each forwards to its row of the codec table; __stdcall, so `this`
+    // is the first stack argument, as the codecs take the instance). The cGZGimexReader / cGZGimexWriter calls.
+    // 0x87d91f: the codec's info (a tail jump).
+    Info *__stdcall GetInfo(int32_t frame);
+    // 0x87d946: the codec's read; true when it answered non-zero.
+    bool __stdcall Read(Info *info, void *pixels, int32_t pitch);
+    // 0x87d7dd
+    bool __stdcall Close();
+    // 0x87d9ad
+    bool __stdcall Write(const Info *info, const void *pixels, int32_t pitch);
+    // 0x87d987
+    bool __stdcall WClose();
 };
 static_assert(sizeof(Instance) == 0x18, "Gimex Instance: 0x18 bytes");
+static_assert(offsetof(Instance, codecData) == 0x14, "Gimex Instance: codecData");
 
 using AboutFn = About *(__stdcall *)();
 using IsFn = int32_t(__stdcall *)(ifaces::cIGZFile *stream);
@@ -144,18 +173,8 @@ About *__stdcall CurrentAbout();
 int32_t __stdcall Is(ifaces::cIGZFile *stream);
 // 0x87d939: the current codec's open (a tail jump); its frame count.
 int32_t __stdcall Open(Instance **out, ifaces::cIGZFile *stream, const char *path, int32_t flag);
-// 0x87d91f: the current codec's info (a tail jump).
-Info *__stdcall GetInfo(Instance *instance, int32_t frame);
-// 0x87d946: the current codec's read; true when it answered non-zero.
-bool __stdcall Read(Instance *instance, Info *info, void *pixels, int32_t pitch);
-// 0x87d7dd
-bool __stdcall Close(Instance *instance);
 // 0x87d9a0: the current codec's wopen (a tail jump).
 int32_t __stdcall WOpen(Instance **out, ifaces::cIGZFile *stream, const char *path, int32_t flag);
-// 0x87d9ad
-bool __stdcall Write(Instance *instance, const Info *info, const void *pixels, int32_t pitch);
-// 0x87d987
-bool __stdcall WClose(Instance *instance);
 // 0x87d78d (__cdecl): compares two strings ignoring the case of A-Z (others as signed chars); the first difference of
 // the lowered characters, 0 when equal.
 int32_t __cdecl CompareNoCase(const char *a, const char *b);

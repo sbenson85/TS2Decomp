@@ -38,7 +38,7 @@ public:
     virtual uint32_t SetValue(uint32_t value) = 0; // 4 (shared 0x2109b0: stores +0x24, returns the value)
 };
 
-class cLotImposterDesc final : public cILotImposterDesc, public cIGZSerializable, public cGZPersistResource {
+class cLotImposterDesc : public cILotImposterDesc, public cIGZSerializable, public cGZPersistResource {
 public:
     static constexpr uint32_t kType = 0xcd8b6498;            // the persist key's type, GetGZCLSID and the COM class
     static constexpr uint32_t kSerializableIid = 0xe4fda3d4; // cIGZSerializable
@@ -85,7 +85,7 @@ public:
     virtual void AttachToTerrain(void *terrain) = 0;                // 9 (0x36cae0, ret 4)
 };
 
-class cLotImposter final : public rz::cRZUnknown, public cILotImposter {
+class cLotImposter : public rz::cRZUnknown, public cILotImposter {
 public:
     static constexpr uint32_t kClassId = 0x4d892b0b;  // the COM director's class (factory 0x36d0a0)
     static constexpr size_t kSize = 0x14;

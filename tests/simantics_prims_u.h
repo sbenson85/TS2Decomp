@@ -7,6 +7,7 @@
 // the exception thrown and the destination written. World pointers in logged values are normalised to offsets so the
 // two worlds (one per implementation) compare equal.
 #include "difftest.h"
+#include "fast_random.h"
 #include "game/game.h"
 #include "rz/RZAutoRef.h"
 #include "simantics/OperandReader.h"
@@ -217,7 +218,7 @@ void Use(void **vtable, int slot, int args)
     vtable[slot] = gThunk[slot][args];
 }
 
-uint32_t Pick(std::mt19937 &r, std::initializer_list<uint32_t> values)
+uint32_t Pick(fastrandom::FastMt19937 &r, std::initializer_list<uint32_t> values)
 {
     return *(values.begin() + r() % values.size());
 }

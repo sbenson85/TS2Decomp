@@ -1,0 +1,1 @@
+{"iface": "cExtension", "class": "nGZSceneGraph::cExtension", "vtable": 0, "slot": 0, "name": "DeletingDestructor", "ret": "cChannelUberOutlet*", "params": [{"type": "u32", "name": "flags"}], "source": "factgen: cBoneDataExtension::DeletingDestructor 0xa981b0 (verified), 10 of 18 implementers ours and agreeing", "tentative": true, "lane": "261121k"}

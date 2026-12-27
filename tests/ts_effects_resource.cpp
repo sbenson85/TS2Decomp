@@ -4,7 +4,7 @@
 //   mode 0: the original constructor 0xbd2ba0 builds the resource (game vtables); the resource's own slots are called at
 //           their RVAs, the other faces' slots through the game's vtables (the original thunks);
 //   mode 1: our constructor builds it; every slot through our vtables (the compiler's thunks on the other faces);
-//   mode 2: the original constructor builds it; the adapters (the hook entries) are called.
+//   mode 2: the constructor adapter builds it; retained hooks and compiler slots are called.
 // After each operation: the result, the event log (every call into a fake stream, description or stand-in, every AddRef /
 // Release with the fake's id) and the whole resource (the collection with buckets and capacities, the persist resource's
 // count and key, the name, the string list). At the end the destructor: its log and the frees by size.
@@ -33,9 +33,27 @@
 #include "ts/cTSEffectsResource.h"
 #include "ts/cTSEffectsResourceFactory.h"
 #include "ts/cTSParticlesDescription.h"
+#include "vt_pairs.h"
 
 #include <cstddef>
 #include <new>
+
+extern "C" const char fxTableEffectsResource;
+#pragma comment(linker, "/alternatename:_fxTableEffectsResource=??_7cTSEffectsResource@@6BcITSEffectsResource@@@")
+extern "C" const char fxTableResourceCollection;
+#pragma comment(linker, "/alternatename:_fxTableResourceCollection=??_7cTSEffectsResource@@6BcTSEffectsCollection@@@")
+extern "C" const char fxTableResourcePersist;
+#pragma comment(linker, "/alternatename:_fxTableResourcePersist=??_7cTSEffectsResource@@6BcGZPersistResource@@@")
+extern "C" const char fxTableEffectsResourceFactory;
+#pragma comment(linker, "/alternatename:_fxTableEffectsResourceFactory=??_7cTSEffectsResourceFactory@@6B@")
+
+static const vtpair::Entry kEffectsResourcePairs[] = {
+    {"EffectsResource", 0xe8e350, []() -> const void * { return &fxTableEffectsResource; }},
+    {"ResourceCollection", 0xe8e378, []() -> const void * { return &fxTableResourceCollection; }},
+    {"ResourcePersist", 0xe8e3b0, []() -> const void * { return &fxTableResourcePersist; }},
+    {"EffectsResourceFactory", 0xe8e3e8, []() -> const void * { return &fxTableEffectsResourceFactory; }},
+};
+REGISTER_VT_PAIRS(kEffectsResourcePairs);
 
 namespace {
 
@@ -181,6 +199,9 @@ void __fastcall STrap(FakeStream *, void *)
     Ev({evStreamTrap});
 }
 
+// The fakes stand in for the game's stream interfaces (their vtables are built by hand below).
+template <class S> cIGZIStream *AsIn(S *s) { return reinterpret_cast<cIGZIStream *>(s); }
+template <class S> cIGZOStream *AsOut(S *s) { return reinterpret_cast<cIGZOStream *>(s); }
 struct StreamVTables {
     void *out[20];
     void *in[20];
@@ -325,6 +346,8 @@ struct World {
         gBase = buffer;
         if (mode == 1)
             obj = ::new (buffer) Res;
+        else if (mode == 2)
+            obj = A::Construct(reinterpret_cast<Res *>(buffer), nullptr);
         else
             obj = ctx.Original<Res *(__thiscall *)(void *)>(0xbd2ba0)(buffer);
         static_cast<cGZPersistResource *>(obj)->mRefCount = 10;
@@ -345,7 +368,7 @@ void PushResource(Blob &b, Res *r)
 {
     PushCollection(b, static_cast<const cTSEffectsCollection *>(r));
     const cGZPersistResource *p = r;
-    b.insert(b.end(), {uint32_t(p->mRefCount), p->mField8, p->mKey.type, p->mKey.group, p->mKey.instance});
+    b.insert(b.end(), {uint32_t(p->mRefCount), p->mUnidentified08, p->mKey.type, p->mKey.group, p->mKey.instance});
     PushString(b, r->mName);
     b.insert(b.end(), {uint32_t(r->mStrings.size()), uint32_t(r->mStrings.capacity())});
 }
@@ -403,12 +426,11 @@ Tape RandomTape(std::mt19937 &r)
     return t;
 }
 
-// Slot `slot` of the resource's +0 face: the original at `rva` (mode 0), our vtable (1), the adapter (2).
+// Slot `slot` of the resource's +0 face: the original at `rva` (mode 0), our vtable (1 and 2).
 template <class R, class... Args>
-R Invoke(difftest::Context &ctx, World &w, uint32_t rva, int slot, R(__fastcall *adapter)(Res *, void *, Args...), Args... args)
+R Invoke(difftest::Context &ctx, World &w, uint32_t rva, int slot, Args... args)
 {
     if (w.mode == 0) return ctx.Original<R(__thiscall *)(void *, Args...)>(rva)(w.obj, args...);
-    if (w.mode == 2) return adapter(w.obj, nullptr, args...);
     return CallSlot<R>(w.obj, slot, args...);
 }
 
@@ -479,24 +501,25 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         break;
     case 5: { // SetName
         const char *name = Name(r);
-        Invoke<void, const char *>(ctx, w, 0xbd4190, 3, &A::SetName, name);
+        if (w.mode == 2) A::SetName(res, nullptr, name);
+        else Invoke<void, const char *>(ctx, w, 0xbd4190, 3, name);
         break;
     }
     case 6: { // GetName
-        const char *name = Invoke<const char *>(ctx, w, 0xbd3070, 4, &A::GetName);
+        const char *name = Invoke<const char *>(ctx, w, 0xbd3070, 4);
         b.push_back(Off(name));
         EvText(name);
         break;
     }
     case 7: { // Write
         FakeStream s{kStreamVT.out};
-        b.push_back(Invoke<bool, void *>(ctx, w, 0xbd41c0, 6, &A::Write, &s));
+        b.push_back(Invoke<bool, cIGZOStream *>(ctx, w, 0xbd41c0, 6, AsOut(&s)));
         PushTape(b, s.tape);
         break;
     }
     case 8: { // Read a random tape
         FakeStream s{kStreamVT.in, RandomTape(r)};
-        b.push_back(Invoke<bool, void *>(ctx, w, 0xbd30f0, 7, &A::Read, &s));
+        b.push_back(Invoke<bool, cIGZIStream *>(ctx, w, 0xbd30f0, 7, AsIn(&s)));
         b.push_back(uint32_t(s.pos));
         // A random tape can leave name indices past the end of the effects; the collection's later operations (AddEffect,
         // the merges) index them unchecked, in the original and ours alike. Record what was read, then clear such a
@@ -513,18 +536,18 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
     }
     case 9: { // Write, then Read what was written (onto the same resource)
         FakeStream out{kStreamVT.out};
-        b.push_back(Invoke<bool, void *>(ctx, w, 0xbd41c0, 6, &A::Write, &out));
+        b.push_back(Invoke<bool, cIGZOStream *>(ctx, w, 0xbd41c0, 6, AsOut(&out)));
         FakeStream in{kStreamVT.in, out.tape};
-        b.push_back(Invoke<bool, void *>(ctx, w, 0xbd30f0, 7, &A::Read, &in));
+        b.push_back(Invoke<bool, cIGZIStream *>(ctx, w, 0xbd30f0, 7, AsIn(&in)));
         b.push_back(uint32_t(in.pos));
         break;
     }
     case 10: { // MergeInto a new collection (the source's flag at random)
         cTSEffectsCollection *t = NewTarget(ctx, w, r);
-        static_cast<cTSEffectsCollection *>(res)->mFlag58 = r() % 3 == 0;
+        static_cast<cTSEffectsCollection *>(res)->mMergeByName = r() % 3 == 0;
         b.insert(b.end(), gEv.begin(), gEv.end());
         gEv.clear();
-        Invoke<void, cTSEffectsCollection *>(ctx, w, 0xbd2ec0, 5, &A::MergeInto, t);
+        Invoke<void, cTSEffectsCollection *>(ctx, w, 0xbd2ec0, 5, t);
         b.insert(b.end(), gEv.begin(), gEv.end());
         gEv.clear();
         PushCollection(b, t);
@@ -537,15 +560,15 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         const uint32_t id = ids[r() % 6];
         void *out = reinterpret_cast<void *>(0x1234);
         void *face = Face(res, r() % 3);
-        const bool ok = w.mode == 2 ? A::QueryInterface(res, nullptr, id, &out) : CallSlot<bool>(face, 0, id, &out);
+        const bool ok = CallSlot<bool>(face, 0, id, &out);
         b.insert(b.end(), {uint32_t(ok), out == reinterpret_cast<void *>(0x1234) ? 0x1234u : Off(out)});
         break;
     }
     case 12: { // AddRef / Release on faces (the count stays above 1)
         const uint32_t k1 = r() % 3, k2 = r() % 3;
         if (w.mode == 2) {
-            b.push_back(A::AddRef(res, nullptr));
-            b.push_back(A::Release(res, nullptr));
+            b.push_back(res->Res::AddRef());
+            b.push_back(res->Res::Release());
         } else {
             b.push_back(CallSlot<uint32_t>(Face(res, k1), 1));
             b.push_back(CallSlot<uint32_t>(Face(res, k2), 2));
@@ -553,7 +576,7 @@ void Operate(difftest::Context &ctx, World &w, Blob &b, uint32_t op, std::mt1993
         break;
     }
     case 13: // GetClassId
-        b.push_back(Invoke<uint32_t>(ctx, w, 0xbd3050, 8, &A::GetClassId));
+        b.push_back(w.mode == 2 ? A::GetClassId(res, nullptr) : Invoke<uint32_t>(ctx, w, 0xbd3050, 8));
         break;
     }
 }
@@ -638,7 +661,7 @@ DIFF_TEST(EffectsResource_CreateDelete, 0xbd2f90)
             for (int i = 0; i < 5; ++i) Operate(ctx, w, b, r() % 2 ? 1 : 0, r);
             {
                 FakeStream s{kStreamVT.in, RandomTape(r)};
-                Invoke<bool, void *>(ctx, w, 0xbd30f0, 7, &A::Read, &s);
+                Invoke<bool, cIGZIStream *>(ctx, w, 0xbd30f0, 7, AsIn(&s));
             }
             b.insert(b.end(), gEv.begin(), gEv.end());
             gEv.clear();
@@ -647,8 +670,8 @@ DIFF_TEST(EffectsResource_CreateDelete, 0xbd2f90)
                 // AddRef to 1, then the last Release (on a face at random) deletes.
                 const uint32_t k = r() % 3;
                 if (mode == 2) {
-                    b.push_back(A::AddRef(res, nullptr));
-                    b.push_back(A::Release(res, nullptr));
+                    b.push_back(res->Res::AddRef());
+                    b.push_back(res->Res::Release());
                 } else if (mode == 0 && k == 0) {
                     b.push_back(ctx.Original<uint32_t(__thiscall *)(void *)>(0xbd2ea0)(res));
                     b.push_back(ctx.Original<uint32_t(__thiscall *)(void *)>(0xbd4010)(res));
@@ -662,8 +685,6 @@ DIFF_TEST(EffectsResource_CreateDelete, 0xbd2f90)
                 void *got;
                 if (mode == 0 && how == 2)
                     got = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xbd2e50)(res, flags);
-                else if (mode == 2)
-                    got = A::DeletingDestructor(res, nullptr, flags);
                 else
                     got = CallSlot<void *>(face, 12, flags);
                 b.push_back(uint32_t(got == res));
@@ -784,7 +805,7 @@ const EffectsVTables kEffectsVT;
 
 void PushFactory(Blob &b, const Fac *f)
 {
-    b.insert(b.end(), {f->mRefCount, uint32_t(f->mLock.mVTable == GameAddress<void>(cRZCriticalSection::kVTable)),
+    b.insert(b.end(), {f->mRefCount, uint32_t(vtpair::IsTable(vtpair::WordAt(&f->mLock), cRZCriticalSection::kVTable)),
                        f->mLock.mBlock ? uint32_t(f->mLock.mBlock->lockCount) : 0xdeadu});
 }
 
@@ -806,13 +827,11 @@ uint32_t PickRiid(std::mt19937 &r)
     return ids[r() % 5];
 }
 
-// Slot `slot` of the factory: the original at `rva` (mode 0), our vtable (1), the adapter (2).
+// Slot `slot` of the factory: the original at `rva` (mode 0), our vtable (1 and 2).
 template <class R, class... Args>
-R InvokeFac(difftest::Context &ctx, int mode, Fac *f, uint32_t rva, int slot, R(__fastcall *adapter)(Fac *, void *, Args...),
-            Args... args)
+R InvokeFac(difftest::Context &ctx, int mode, Fac *f, uint32_t rva, int slot, Args... args)
 {
     if (mode == 0) return ctx.Original<R(__thiscall *)(void *, Args...)>(rva)(f, args...);
-    if (mode == 2) return adapter(f, nullptr, args...);
     return CallSlot<R>(f, slot, args...);
 }
 
@@ -823,7 +842,7 @@ void OperateFactory(difftest::Context &ctx, int mode, Fac *f, Blob &b, uint32_t 
         const uint32_t type = r() % 4 ? Res::kResourceType : r() % 2 ? Res::kResourceType + 1 : r();
         const uint32_t riid = PickRiid(r);
         void *out = reinterpret_cast<void *>(0x1234);
-        const bool ok = InvokeFac<bool, uint32_t, uint32_t, void **>(ctx, mode, f, 0xbd2ed0, 9, &FA::CreateResource, type, riid, &out);
+        const bool ok = InvokeFac<bool, uint32_t, uint32_t, void **>(ctx, mode, f, 0xbd2ed0, 9, type, riid, &out);
         b.insert(b.end(), {uint32_t(ok), out == nullptr ? 0u : out == reinterpret_cast<void *>(0x1234) ? 0x1234u : 1u});
         if (ok) PushCreated(b, out);
         break;
@@ -838,8 +857,8 @@ void OperateFactory(difftest::Context &ctx, int mode, Fac *f, Blob &b, uint32_t 
         FakeRecord rec{kRecordVT.slots, {r(), r(), r()}, true, r() % 4 ? static_cast<void *>(&gStreamFake) : nullptr};
         auto *resource = reinterpret_cast<cIGZPersistResource *>(&fx.vt78);
         auto *record = reinterpret_cast<cIGZUnknown *>(&rec);
-        const bool ok = op == 1 ? InvokeFac<bool, cIGZPersistResource *, cIGZUnknown *>(ctx, mode, f, 0xbd4030, 10, &FA::ReadRecord, resource, record)
-                                : InvokeFac<bool, cIGZPersistResource *, cIGZUnknown *>(ctx, mode, f, 0xbd40e0, 11, &FA::WriteRecord, resource, record);
+        const bool ok = op == 1 ? InvokeFac<bool, cIGZPersistResource *, cIGZUnknown *>(ctx, mode, f, 0xbd4030, 10, resource, record)
+                                : InvokeFac<bool, cIGZPersistResource *, cIGZUnknown *>(ctx, mode, f, 0xbd40e0, 11, resource, record);
         b.push_back(uint32_t(ok) & 0xff);
         break;
     }
@@ -898,8 +917,8 @@ DIFF_TEST(EffectsResourceFactory_Slots, 0xbd2ed0)
             std::mt19937 r(seed * 7919u + 1);
             alignas(8) uint8_t block[sizeof(Fac)];
             for (uint8_t &x : block) x = uint8_t(r());
-            Fac *f = mode == 1 ? ::new (block) Fac : ctx.Original<Fac *(__thiscall *)(void *)>(0xbd2c50)(block);
-            if (mode == 2 && seed % 2) f = FA::Construct(block, nullptr);
+            Fac *f = mode == 0 ? ctx.Original<Fac *(__thiscall *)(void *)>(0xbd2c50)(block)
+                     : mode == 1 ? ::new (block) Fac : FA::Construct(block, nullptr);
             b.push_back(uint32_t(f == reinterpret_cast<Fac *>(block)));
             PushFactory(b, f);
             f->mRefCount = 5;
@@ -920,7 +939,7 @@ DIFF_TEST(EffectsResourceFactory_Slots, 0xbd2ed0)
             else if (mode == 1)
                 deleting ? (void)CallSlot<void *>(f, 7, 0u) : f->~Fac();
             else
-                deleting ? (void)FA::DeletingDestructor(f, nullptr, 0) : FA::Destruct(f, nullptr);
+                deleting ? (void)CallSlot<void *>(f, 7, 0u) : FA::Destruct(f, nullptr);
             rec.Stop();
             b.push_back(uint32_t(rec.Freed(block)));
             size_t sizes[64];
@@ -933,7 +952,7 @@ DIFF_TEST(EffectsResourceFactory_Slots, 0xbd2ed0)
             PushFactory(b, h);
             b.push_back(CallSlot<uint32_t>(h, 1));
             difftest::FreeRecorder rec2;
-            b.push_back(mode == 2 && seed % 2 ? (FA::DeletingDestructor(h, nullptr, 1), 0u) : CallSlot<uint32_t>(h, 2));
+            b.push_back(mode == 2 && seed % 2 ? (CallSlot<void *>(h, 7, 1u), 0u) : CallSlot<uint32_t>(h, 2));
             rec2.Stop();
             b.push_back(uint32_t(rec2.Freed(h)));
             b.insert(b.end(), gEv.begin(), gEv.end());

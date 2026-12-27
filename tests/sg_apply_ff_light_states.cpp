@@ -16,6 +16,7 @@
 
 #include <cstdarg>
 #include <string>
+#include "vt_pairs.h"
 
 namespace {
 
@@ -38,8 +39,8 @@ int32_t __cdecl StandReport(cRZStd *self, const char *group, int32_t level, cons
     va_start(args, format);
     std::vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
-    Note({0x77, self->mSecond, static_cast<uint32_t>(level), self->mFlags});
-    NoteText(0x78, std::string(self->File()) + "|" + group + "|" + buf);
+    Note({0x77, self->mLine, static_cast<uint32_t>(level), self->mFlags});
+    NoteText(0x78, std::string(self->mFile) + "|" + group + "|" + buf);
     return 0;
 }
 
@@ -134,7 +135,9 @@ void LightWorld(std::mt19937 &rng)
 // The world for a test: the extra parts and the report stand-in.
 struct World {
     shape::CodePatch report;
-    explicit World(difftest::Context &ctx) : report(0x1bfb92, reinterpret_cast<const void *>(&StandReport))
+    vtpair::MirrorSlots ourReport; // our cRZStd objects reach the stand-in through our table
+    explicit World(difftest::Context &ctx) : report(0x1bfb92, reinterpret_cast<const void *>(&StandReport)),
+          ourReport(cRZStd::kVTable, ctx.image.At<void *>(cRZStd::kVTable), {2})
     {
         gImageBase = ctx.image.Base();
         gWorldExtra = &LightWorld;

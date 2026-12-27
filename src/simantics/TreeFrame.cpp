@@ -1,8 +1,6 @@
 #include "simantics/TreeFrame.h"
 
-#include "game/game.h"
 #include "game/vtable.h"
-#include "ifaces/cTSTreeStackElem.h"
 #include "ifaces/TreeOwner.h"
 #include "ifaces/TreeInStream.h"
 #include "ifaces/TreeNameSink.h"
@@ -14,12 +12,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <new>
 
 namespace {
-
-using AddRefFn = uint32_t(__thiscall *)(void *);
-
-constexpr int kAddRefSlot = 1;
 
 // A stream version above which the saved frames carry more fields: read from the stream's context object.
 constexpr uint32_t kVersionStackObjectId = 0x19;
@@ -40,30 +35,36 @@ uint32_t TreeStreamVersion(void *stream)
     return StreamVersion(stream);
 }
 
+// Our vtable under a C name (cTSTreeStackElem::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cTSTreeStackElem_vftable=??_7cTSTreeStackElem@@6B@")
+
+// User-provided empty constructor: installs the compiler vtable and default-constructs mArgs/mLocals (empty/zeroed),
+// while leaving POD scalar fields untouched so +0xe, +0xf, +0x16, +0x17, +0x1f keep whatever the pool block held.
+cTSTreeStackElem::cTSTreeStackElem() {}
+
 cTSTreeStackElem *cTSTreeStackElem::NewBlock()
 {
-    RZFixedAllocatorBase *pool = GameAddress<RZFixedAllocatorBase>(kPool);
+    rz::cRZFastFixedAllocator2Common *pool = &ts2_rva_1016994;
     void *block = pool->mCurrent->freeList;
     if (!block) block = pool->TakeFreePage();
     RZFixedPage *page = pool->mCurrent; // read again: TakeFreePage moved it
     page->freeList = *static_cast<void **>(block);
     ++page->used;
-    cTSTreeStackElem *frame = static_cast<cTSTreeStackElem *>(block);
-    // The original's stores, in its order; the bytes it skips (+0xe, +0xf, +0x16, +0x17, +0x1f) keep the pool's contents.
-    frame->mVTable = GameAddress<void>(kVTable);
+    // Placement new installs the compiler-emitted vtable and constructs mArgs/mLocals; fields left alone
+    // (+0xe, +0xf, +0x16, +0x17, +0x1f) keep pool contents.
+    cTSTreeStackElem *frame = ::new (block) cTSTreeStackElem();
     frame->mRefCount = 0;
-    *reinterpret_cast<uint32_t *>(&frame->mTreeWord) = 0; // +8 and +0xa
+    frame->mTreeWord = 0;
+    frame->mStackObjectId = 0;
     frame->mNodeIndex = 0;
     frame->mResumeState = 0;
     frame->mLocalCount = 0;
     frame->mArgCount = 0;
-    *reinterpret_cast<uint32_t *>(&frame->mWord18) = 0; // +0x18 and +0x1a
-    frame->mWord1c = 0;
-    frame->mByte1e = 0;
+    frame->mRunObjectId = 0;
+    frame->mRunningOnObjectId = 0;
+    frame->mCallMode = 0;
+    frame->mUnidentified1e = 0;
     frame->mOwner = nullptr;
-    // The two vectors: raw zeroes, not constructed (the block is raw memory).
-    std::memset(static_cast<void *>(&frame->mArgs), 0, sizeof(frame->mArgs));
-    std::memset(static_cast<void *>(&frame->mLocals), 0, sizeof(frame->mLocals));
     return frame;
 }
 
@@ -71,9 +72,45 @@ bool cTSTreeStackElem::QueryInterface(uint32_t iid, void **out)
 {
     if (iid != kIidUnknown && iid != kIidFrame) return false;
     *out = this;
-    VirtualCall<AddRefFn, kAddRefSlot>(this);
+    AddRef();
     return true;
 }
+
+uint32_t cTSTreeStackElem::AddRef()
+{
+    return ++mRefCount;
+}
+
+uint32_t cTSTreeStackElem::Release()
+{
+    if (mRefCount < 2) {
+        Destroy(1);
+        return 0;
+    }
+    return --mRefCount;
+}
+
+uint16_t cTSTreeStackElem::GetWord18() { return mRunObjectId; }
+void cTSTreeStackElem::SetWord18(uint32_t value) { mRunObjectId = static_cast<uint16_t>(value); }
+uint16_t cTSTreeStackElem::GetWord1a() { return mRunningOnObjectId; }
+void cTSTreeStackElem::SetWord1a(uint32_t value) { mRunningOnObjectId = static_cast<uint16_t>(value); }
+uint16_t cTSTreeStackElem::GetWord1c() { return mCallMode; }
+void cTSTreeStackElem::SetWord1c(uint32_t value) { mCallMode = static_cast<uint16_t>(value); }
+uint16_t *cTSTreeStackElem::GetStackObjectIdAddress() { return &mStackObjectId; }
+uint16_t cTSTreeStackElem::GetStackObjectId() { return mStackObjectId; }
+void cTSTreeStackElem::SetStackObjectId(uint32_t id) { mStackObjectId = static_cast<uint16_t>(id); }
+uint16_t cTSTreeStackElem::GetNodeIndex() { return mNodeIndex; }
+void cTSTreeStackElem::SetNodeIndex(uint32_t index) { mNodeIndex = static_cast<uint16_t>(index); }
+uint8_t cTSTreeStackElem::GetFlag16() { return mReadOnlyData; }
+int32_t cTSTreeStackElem::GetResumeState() { return static_cast<int32_t>(mResumeState); }
+void cTSTreeStackElem::SetResumeState(int32_t state) { mResumeState = static_cast<uint32_t>(state); }
+void *cTSTreeStackElem::GetOwner() { return mOwner; }
+void cTSTreeStackElem::SetOwner(void *owner) { mOwner = owner; }
+uint8_t cTSTreeStackElem::GetByte1e() { return mUnidentified1e; }
+uint8_t cTSTreeStackElem::GetArgCount() { return mArgCount; }
+uint8_t cTSTreeStackElem::GetLocalCount() { return mLocalCount; }
+cTSTreeStackElem *cTSTreeStackElem::Self40() { return this; }
+cTSTreeStackElem *cTSTreeStackElem::Self() { return this; }
 
 int32_t cTSTreeStackElem::GetTreeId()
 {
@@ -93,7 +130,7 @@ void cTSTreeStackElem::SetTreeId(uint32_t id)
 
 void cTSTreeStackElem::SetFlag16(uint32_t value)
 {
-    mByte16 = static_cast<uint8_t>(value);
+    mReadOnlyData = static_cast<uint8_t>(value);
 }
 
 bool cTSTreeStackElem::IsPaused()
@@ -111,7 +148,7 @@ void cTSTreeStackElem::SetPaused(uint8_t paused)
 
 void cTSTreeStackElem::SetByte1e(uint32_t value)
 {
-    mByte1e = static_cast<uint8_t>(value);
+    mUnidentified1e = static_cast<uint8_t>(value);
 }
 
 void cTSTreeStackElem::SetArgCount(uint8_t count)
@@ -150,7 +187,7 @@ void cTSTreeStackElem::SetArgs(int32_t count, const uint16_t *values)
 {
     if (!values) return;
     for (int32_t i = 0; i < count; ++i) {
-        if (static_cast<uint32_t>(i) < mArgCount) As<ifaces::cTSTreeStackElem>(this)->SetArg(i, values[i]);
+        if (static_cast<uint32_t>(i) < mArgCount) this->SetArg(i, values[i]);
     }
 }
 
@@ -173,7 +210,7 @@ void cTSTreeStackElem::GetTreeName(void *name)
 {
     if (mOwner) {
         // The id is asked through the frame's own slot 9, as the original does.
-        const uint32_t id = static_cast<uint16_t>(As<ifaces::cTSTreeStackElem>(this)->GetTreeId());
+        const uint32_t id = static_cast<uint16_t>(this->GetTreeId());
         As<ifaces::TreeOwner>(mOwner)->GetTreeName(id, name);
         return;
     }
@@ -184,12 +221,12 @@ bool cTSTreeStackElem::Write(void *stream, void *ownerWriter)
 {
     ifaces::TreeOutStream *out = As<ifaces::TreeOutStream>(stream);
     out->PutWord(mStackObjectId);
-    out->PutWord(static_cast<uint16_t>(As<ifaces::cTSTreeStackElem>(this)->GetTreeId()));
+    out->PutWord(static_cast<uint16_t>(this->GetTreeId()));
     out->PutWord(mNodeIndex);
     out->PutByte(mLocalCount);
     out->PutByte(mArgCount);
-    out->PutWord(mWord18);
-    out->PutWord(mWord1a);
+    out->PutWord(mRunObjectId);
+    out->PutWord(mRunningOnObjectId);
     for (uint32_t i = 0; i < mArgCount; ++i) out->PutWord(mArgs.data()[i]);
     for (uint32_t i = 0; i < mLocalCount; ++i) out->PutWord(mLocals.data()[i]);
     out->PutDword(mResumeState);
@@ -201,44 +238,62 @@ bool cTSTreeStackElem::Read(void *stream, void *ownerReader, uint32_t defaultWor
 {
     ifaces::TreeInStream *in = As<ifaces::TreeInStream>(stream);
     const uint32_t version = StreamVersion(stream);
-    ifaces::cTSTreeStackElem *self = As<ifaces::cTSTreeStackElem>(this);
-    // The three scratch locals of the original share stack slots with its saved registers and its stream argument:
-    // the tree id word is read into the low half of the dword that held `this`, the two counts into the low byte of
-    // the dword that held the stream pointer. Only the low half or byte is ever used by the callees.
-    uint32_t wordSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this));
-    uint32_t byteSlot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stream));
+    uint16_t treeId = 0;
+    uint8_t count = 0;
     if (version > kVersionStackObjectId) in->GetWord(&mStackObjectId);
-    in->GetWord(reinterpret_cast<uint16_t *>(&wordSlot));
-    self->SetTreeId(wordSlot);
+    in->GetWord(&treeId);
+    this->SetTreeId(treeId);
     in->GetWordB(&mNodeIndex);
-    in->GetByte(reinterpret_cast<uint8_t *>(&byteSlot));
-    self->SetLocalCount(static_cast<uint8_t>(byteSlot));
-    in->GetByte(reinterpret_cast<uint8_t *>(&byteSlot));
-    self->SetArgCount(static_cast<uint8_t>(byteSlot));
+    in->GetByte(&count);
+    this->SetLocalCount(count);
+    in->GetByte(&count);
+    this->SetArgCount(count);
     if (version > kVersionTwoWords) {
-        in->GetWord(&mWord18);
-        in->GetWord(&mWord1a);
+        in->GetWord(&mRunObjectId);
+        in->GetWord(&mRunningOnObjectId);
     } else {
-        mWord18 = static_cast<uint16_t>(defaultWord);
-        mWord1a = static_cast<uint16_t>(defaultWord);
+        mRunObjectId = static_cast<uint16_t>(defaultWord);
+        mRunningOnObjectId = static_cast<uint16_t>(defaultWord);
     }
     for (uint32_t i = 0; i < mArgCount; ++i) in->GetWord(&mArgs.data()[i]);
     for (uint32_t i = 0; i < mLocalCount; ++i) in->GetWord(&mLocals.data()[i]);
     in->GetDword(&mResumeState);
-    mByte16 = 0;
+    mReadOnlyData = 0;
     As<ifaces::TreeOwnerReader>(ownerReader)->ReadOwner(stream, &mOwner);
     return in->HasError() == 0;
 }
 
 cTSTreeStackElem *cTSTreeStackElem::Destroy(uint32_t flags)
 {
-    mVTable = GameAddress<void>(kVTable);
     // The vectors give their storage back and end up empty (locals first, as the original does).
     std::vector<uint16_t>().swap(mLocals);
     std::vector<uint16_t>().swap(mArgs);
     if (flags & 1) {
         // Bit 2 of the flags (placement) calls a function that does nothing; otherwise the block goes back to the pool.
-        if (!(flags & 4)) GameAddress<RZFastFixed0x3c>(kPool)->Free(this);
+        if (!(flags & 4)) reinterpret_cast<RZFastFixed0x3c *>(&ts2_rva_1016994)->Free(this);
     }
     return this;
 }
+
+// ---- hook-table adapters (direct non-virtual dispatch) ----
+
+bool __fastcall cTSTreeStackElemAdapters::QueryInterface(Self *self, void *, uint32_t iid, void **out) { [[msvc::forceinline_calls]] return self->Self::QueryInterface(iid, out); }
+int32_t __fastcall cTSTreeStackElemAdapters::GetTreeId(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::GetTreeId(); }
+void __fastcall cTSTreeStackElemAdapters::SetTreeId(Self *self, void *, uint32_t id) { [[msvc::forceinline_calls]] self->Self::SetTreeId(id); }
+void __fastcall cTSTreeStackElemAdapters::SetFlag16(Self *self, void *, uint32_t value) { [[msvc::forceinline_calls]] self->Self::SetFlag16(value); }
+bool __fastcall cTSTreeStackElemAdapters::IsPaused(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::IsPaused(); }
+void __fastcall cTSTreeStackElemAdapters::SetPaused(Self *self, void *, uint8_t paused) { [[msvc::forceinline_calls]] self->Self::SetPaused(paused); }
+void __fastcall cTSTreeStackElemAdapters::SetByte1e(Self *self, void *, uint32_t value) { [[msvc::forceinline_calls]] self->Self::SetByte1e(value); }
+void __fastcall cTSTreeStackElemAdapters::SetArgCount(Self *self, void *, uint8_t count) { [[msvc::forceinline_calls]] self->Self::SetArgCount(count); }
+void __fastcall cTSTreeStackElemAdapters::SetLocalCount(Self *self, void *, uint8_t count) { [[msvc::forceinline_calls]] self->Self::SetLocalCount(count); }
+uint32_t __fastcall cTSTreeStackElemAdapters::GetArg(Self *self, void *, int32_t index) { [[msvc::forceinline_calls]] return self->Self::GetArg(index); }
+uint32_t __fastcall cTSTreeStackElemAdapters::GetLocal(Self *self, void *, int32_t index) { [[msvc::forceinline_calls]] return self->Self::GetLocal(index); }
+void __fastcall cTSTreeStackElemAdapters::SetArg(Self *self, void *, int32_t index, uint32_t value) { [[msvc::forceinline_calls]] self->Self::SetArg(index, value); }
+void __fastcall cTSTreeStackElemAdapters::SetArgs(Self *self, void *, int32_t count, const uint16_t *values) { [[msvc::forceinline_calls]] self->Self::SetArgs(count, values); }
+void __fastcall cTSTreeStackElemAdapters::SetLocal(Self *self, void *, uint32_t index, uint32_t value) { [[msvc::forceinline_calls]] self->Self::SetLocal(index, value); }
+uint16_t *__fastcall cTSTreeStackElemAdapters::GetArgAddress(Self *self, void *, uint32_t index) { [[msvc::forceinline_calls]] return self->Self::GetArgAddress(index); }
+uint16_t *__fastcall cTSTreeStackElemAdapters::GetLocalAddress(Self *self, void *, uint32_t index) { [[msvc::forceinline_calls]] return self->Self::GetLocalAddress(index); }
+void __fastcall cTSTreeStackElemAdapters::GetTreeName(Self *self, void *, void *name) { [[msvc::forceinline_calls]] self->Self::GetTreeName(name); }
+bool __fastcall cTSTreeStackElemAdapters::Write(Self *self, void *, void *stream, void *ownerWriter) { [[msvc::forceinline_calls]] return self->Self::Write(stream, ownerWriter); }
+bool __fastcall cTSTreeStackElemAdapters::Read(Self *self, void *, void *stream, void *ownerReader, uint32_t defaultWord) { [[msvc::forceinline_calls]] return self->Self::Read(stream, ownerReader, defaultWord); }
+cTSTreeStackElem *__fastcall cTSTreeStackElemAdapters::Destroy(Self *self, void *, uint32_t flags) { [[msvc::forceinline_calls]] return self->Self::Destroy(flags); }

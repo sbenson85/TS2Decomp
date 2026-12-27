@@ -147,7 +147,7 @@ Vec3 *cTranslatedConeBound::DoSupportPointIn(Vec3 *out, const AffineTransform3 *
     Vec3 local, support;
     static_cast<const ConvexFrame &>(here).TransposedVectorTo(&local, direction);
     mData.SupportAlong(&support, &local);
-    const_cast<AffineTransform3 &>(here).TransformPoint(&out->x, &support.x);
+    here.TransformPoint(&out->x, &support.x);
     return out;
 }
 Vec3 *cTranslatedConeBound::DoSupportPointRigid(Vec3 *out, const RigidTransform3 *rigid, const Vec3 *direction)
@@ -336,7 +336,7 @@ Vec3 *cOrientedConeBound::DoSupportPointIn(Vec3 *out, const AffineTransform3 *fr
     Vec3 local, support;
     static_cast<const ConvexFrame &>(here).TransposedVectorTo(&local, direction);
     mData.SupportAlong(&support, &local);
-    const_cast<AffineTransform3 &>(here).TransformPoint(&out->x, &support.x);
+    here.TransformPoint(&out->x, &support.x);
     return out;
 }
 Vec3 *cOrientedConeBound::DoSupportPointRigid(Vec3 *out, const RigidTransform3 *rigid, const Vec3 *direction)

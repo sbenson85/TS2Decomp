@@ -8,9 +8,13 @@
 // again at the game's 24-bit.
 #include "difftest.h"
 #include "code_patch.h"
+#include "world/WorldStructureQueries.h"
 #include "worldgrid.h"
 
+#include "world/WorldCatalog.h"
 #include "world/WorldHeights.h"
+#include "world/WorldWallSnap.h"
+#include "world/WorldObjectQueries.h"
 
 #include <windows.h>
 
@@ -161,6 +165,9 @@ uint32_t __cdecl Stand7e37e0(uint32_t key, uint32_t n) { return Stand(0x7e37e0, 
 
 // 0x7e29a0(out, bit, tile, context): the corner of the quadrant `bit` of the tile, as out[0..1] floats and out[2] a level.
 float gCornerBase; // 0: corners on the grid; else shifted off it
+// Whether the corners the stand handed out since the last reset included one inside the lot (what worldgrid's
+// IsInsideCorners accepts), and whether it was asked at all.
+bool gCornerAsked, gCornerInside;
 uint32_t __cdecl Stand7e29a0(float *out, uint32_t bit, const int32_t *tile, const uint32_t *context)
 {
     const uint32_t h = Stand(0x7e29a0, {bit, uint32_t(tile[0]), uint32_t(tile[1]), uint32_t(tile[2]), context[0]});
@@ -168,6 +175,9 @@ uint32_t __cdecl Stand7e29a0(float *out, uint32_t bit, const int32_t *tile, cons
     out[1] = float(tile[1]) + gCornerBase + float(int32_t((h >> 4) % 5) - 2) * 0.75f;
     const int32_t level = tile[2] + int32_t((h >> 8) % 3) - 1;
     std::memcpy(&out[2], &level, 4);
+    const int32_t x = static_cast<int32_t>(out[0]), y = static_cast<int32_t>(out[1]);
+    gCornerAsked = true;
+    gCornerInside |= x >= 0 && x <= gWorld.size && y >= 0 && y <= gWorld.size && level >= gWorld.minLevel && level <= gWorld.maxLevel;
     return h;
 }
 // 0x7df3f0(placement, object, deck, point, context): fills the three-word placement.
@@ -186,36 +196,33 @@ uint32_t __cdecl Stand7e2130(void *object, const uint32_t *placement)
 
 // All of WU-2's callees of the range, patched for a test's lifetime.
 struct Stands {
-    std::vector<std::unique_ptr<shape::CodePatch>> patches;
-    void Add(uint32_t rva, const void *fn) { patches.push_back(std::make_unique<shape::CodePatch>(rva, fn)); }
-    Stands()
-    {
-        Add(0x7e2de0, reinterpret_cast<const void *>(&Stand7e2de0));
-        Add(0x7e24f0, reinterpret_cast<const void *>(&StandWord<0x7e24f0>));
-        Add(0x7e2520, reinterpret_cast<const void *>(&StandWord<0x7e2520>));
-        Add(0x7e06e0, reinterpret_cast<const void *>(&Stand7e06e0));
-        Add(0x7e0430, reinterpret_cast<const void *>(&StandQuadrant<0x7e0430>));
-        Add(0x7e2400, reinterpret_cast<const void *>(&StandTile3<0x7e2400>));
-        Add(0x7e3730, reinterpret_cast<const void *>(&Stand7e3730));
-        Add(0x7e1820, reinterpret_cast<const void *>(&StandPointer<0x7e1820>));
-        Add(0x7e20f0, reinterpret_cast<const void *>(&StandPointer<0x7e20f0>));
-        Add(0x7e15a0, reinterpret_cast<const void *>(&StandPointer<0x7e15a0>));
-        Add(0x7e1d40, reinterpret_cast<const void *>(&StandPointer<0x7e1d40>));
-        Add(0x7dfdc0, reinterpret_cast<const void *>(&StandPointer<0x7dfdc0>));
-        Add(0x7e0600, reinterpret_cast<const void *>(&StandPointer<0x7e0600>));
-        Add(0x7e00f0, reinterpret_cast<const void *>(&Stand7e00f0));
-        Add(0x7e29a0, reinterpret_cast<const void *>(&Stand7e29a0));
-        Add(0x7df3f0, reinterpret_cast<const void *>(&Stand7df3f0));
-        Add(0x7e2130, reinterpret_cast<const void *>(&Stand7e2130));
-        Add(0x7dfc00, reinterpret_cast<const void *>(&StandQuadrant<0x7dfc00>));
-        Add(0x7dfa70, reinterpret_cast<const void *>(&StandQuadrant<0x7dfa70>));
-        Add(0x7e0920, reinterpret_cast<const void *>(&StandQuadrant<0x7e0920>));
-        Add(0x7e37e0, reinterpret_cast<const void *>(&Stand7e37e0));
-    }
-    ~Stands()
-    {
-        while (!patches.empty()) patches.pop_back();
-    }
+    // 0x7e3730 is ours since lane 261126e: stood in on both sides.
+    shape::StandIn objectAtVertex{0x7e3730u, &worldobjects::ObjectAtVertex, &Stand7e3730};
+    // 0x7e2de0 and 0x7e24f0 are ours since lane 261209n: stood in on both sides.
+    shape::StandIn snapWall{0x7e2de0u, &worldwalls::NearestWallSegment, &Stand7e2de0};
+    shape::StandIn deckFoundation{0x7e24f0u, &worldcatalog::IsDeckFoundation, &StandWord<0x7e24f0>};
+    // 0x7e37e0 is ours since lane 261209p: stood in on both sides.
+    shape::StandIn objectOfKindAtSide{0x7e37e0u, &worldstructure::ObjectOfKindAtSide, &Stand7e37e0};
+    // 0x7e0430 is ours since lane 261210d: stood in on both sides.
+    shape::StandIn levelBelowDeck{0x7e0430u, &worldheights::IsLevelBelowDeckFoundation, &StandQuadrant<0x7e0430>};
+    // 0x7e2520 and 0x7e0920 are ours since lane 261211b: stood in on both sides.
+    shape::StandIn deckKind4{0x7e2520u, &worldcatalog::IsDeckFoundationKind4, &StandWord<0x7e2520>};
+    shape::StandIn deckKind4Tile{0x7e0920u, &worldheights::IsDeckFoundationKind4Tile, &StandQuadrant<0x7e0920>};
+    // The predicates under the queries are ours since lane 261211k: stood in on both sides.
+    shape::StandIn kerb{0x7e06e0u, &worldheights::HasFloorOrStructureAt, &Stand7e06e0};
+    shape::StandIn cornerAbove{0x7e2400u, &worldheights::AnyCornerAboveGround, &StandTile3<0x7e2400>};
+    shape::StandIn kind8Object{0x7e1820u, &worldheights::IsKind8Object, &StandPointer<0x7e1820>};
+    shape::StandIn type5{0x7e20f0u, &worldheights::IsDefinitionType5, &StandPointer<0x7e20f0>};
+    shape::StandIn surfaceObject{0x7e15a0u, &worldheights::IsSurfaceObject, &StandPointer<0x7e15a0>};
+    shape::StandIn kind8Definition{0x7e1d40u, &worldheights::IsKind8Definition, &StandPointer<0x7e1d40>};
+    shape::StandIn groundLevel{0x7dfdc0u, &worldheights::IsAtGroundLevel, &StandPointer<0x7dfdc0>};
+    shape::StandIn roomUnder{0x7e0600u, &worldheights::RoomUnderTile, &StandPointer<0x7e0600>};
+    shape::StandIn objectBelow{0x7e00f0u, &worldheights::ObjectBelowTile, &Stand7e00f0};
+    shape::StandIn edgeCorners{0x7e29a0u, &worldheights::QuadrantEdgeCorners, &Stand7e29a0};
+    shape::StandIn deckPosition{0x7df3f0u, &worldheights::ObjectDeckPosition, &Stand7df3f0};
+    shape::StandIn onDeck{0x7e2130u, &worldheights::ObjectOnDeckFoundation, &Stand7e2130};
+    shape::StandIn deckKind2{0x7dfc00u, &worldheights::TileHasDeckKind2, &StandQuadrant<0x7dfc00>};
+    shape::StandIn deckKind1{0x7dfa70u, &worldheights::TileHasDeckKind1, &StandQuadrant<0x7dfa70>};
 };
 
 // ---- the fakes ----
@@ -357,7 +364,7 @@ uint32_t TileObjectAttribute(Fake *self, const uint32_t *a) { return Mixed({self
 uint32_t ScratchArg(Fake *, const uint32_t *a)
 {
     uint32_t *scratch = reinterpret_cast<uint32_t *>(uintptr_t(a[0]));
-    const uint32_t h = Mixed({a[1], 0x4242});
+    const uint32_t h = Mixed({gSeed, 0x4242});
     scratch[0] = h;
     scratch[1] = h ^ 1;
     scratch[2] = h ^ 2;
@@ -366,7 +373,7 @@ uint32_t ScratchArg(Fake *, const uint32_t *a)
 uint32_t QueryValue(Fake *, const uint32_t *a)
 {
     const uint32_t *p = LogWords(a[0], 3);
-    return Mixed({p[0], p[1], p[2], 0x178});
+    return Mixed({p[0], p[1], p[2], a[1], 0x178});
 }
 float ObjectOffset(Fake *, const uint32_t *) { return float(Mixed({gSeed, 0x4545}) % 400) * 0.0173f - 1.0f; }
 uint32_t gClaimOdds;
@@ -401,7 +408,8 @@ uint32_t PatternEntry(Fake *, const uint32_t *) { return gEntryNull ? 0u : P(&gF
 
 struct Other {
     uint32_t head;
-    std::string name;
+    std::string name; // SString's layout: a word, the text, a reference count
+    uint32_t refs = 0;
 };
 Other gOther;
 
@@ -448,8 +456,8 @@ void Base(worldfx::Scope &scope, worldfx::Catalog &cat)
     gManager.Reset(502);
     gObjects.Reset(503);
     gObject.Set(13, 1, 0, &ObjectAttribute);
-    gObject.Set(42, 2, 0, &ScratchArg);
-    gObject.Set(178, 1, 0, &QueryValue);
+    gObject.Set(42, 1, 0, &ScratchArg);
+    gObject.Set(178, 2, 0, &QueryValue);
     gObject.SetFloatFn(45, 0, &ObjectOffset);
     gObject.Set(61, 0, P(&gFace));
     gObject.Set(1, 0, 0);
@@ -626,7 +634,7 @@ void SurfaceCases(difftest::Context &ctx, worldfx::Catalog &cat, const char *lab
         Result b = Go([&](Result &o) { StoreDouble(o, oursSurface(point)); });
         EXPECT_SAME(a, b, "%s surface case %d (%08x %08x level %d)", label, i, Bits(point[0]), Bits(point[1]), level);
         // HighestSurfaceAt, with each out pointer present or null.
-        const uint32_t roofArg = r();
+        const uint32_t roofArg = r() % 2; // a bool in ours (0x7e4ce0 passes the word on; no caller gives more than 0 or 1)
         const uint32_t outs = r() % 8;
         auto call = [&](Highest f) {
             return [&, f](Result &o) {
@@ -714,13 +722,15 @@ DIFF_TEST(WorldHeightQueries_Objects, 0x7e4f90)
         // ObjectQueryAt.
         const uint32_t key = r();
         const float f = RandomCoord(r);
-        Result a = Go([&](Result &o) { o.ret[0] = query(key, f); });
-        Result b = Go([&](Result &o) { o.ret[0] = worldheights::ObjectQueryAt(key, f); });
+        Result a = Go([&](Result &o) { query(key, f); o.ret[0] = 0; }); // 0x7e4f40 returns nothing: the leaked eax is not compared
+        // The made-up vertex pointer only reaches the ObjectAtVertex stand-in (0x7e3730), which logs it and never
+        // dereferences it.
+        Result b = Go([&](Result &o) { worldheights::ObjectQueryAt(reinterpret_cast<const nTSWorld::LayerVertex *>(uintptr_t(key)), f); o.ret[0] = 0; });
         EXPECT_SAME(a, b, "query case %d (key %08x)", i, key);
         // IsRaisedObject (and a null object now and then).
         void *object = r() % 32 ? static_cast<void *>(&gObject) : nullptr;
         a = Go([&](Result &o) { o.ret[0] = raised(object) ? 1u : 0u; });
-        b = Go([&](Result &o) { o.ret[0] = worldheights::IsRaisedObject(object) ? 1u : 0u; });
+        b = Go([&](Result &o) { o.ret[0] = worldheights::IsRaisedObject(static_cast<ifaces::cTSObject *>(object)) ? 1u : 0u; });
         EXPECT_SAME(a, b, "raised case %d (kind %d attr %d)", i, int32_t(gObject.ret[98]), gAttr3b);
         // TileClaimsObject: the claimed name lands in the string after the other object's first word.
         const float point[3] = {RandomCoord(r), RandomCoord(r), FromBits(LevelWord(RandomLevel(r)))};
@@ -734,7 +744,7 @@ DIFF_TEST(WorldHeightQueries_Objects, 0x7e4f90)
         b = Go([&](Result &o) {
             gOther.head = 0x0e0e;
             gOther.name = "old";
-            o.ret[0] = worldheights::TileClaimsObject(point, &gOther) ? 1u : 0u;
+            o.ret[0] = worldheights::TileClaimsObject(point, reinterpret_cast<SString *>(&gOther)) ? 1u : 0u;
             o.str = gOther.name;
             o.w[0] = gOther.head;
         });
@@ -742,7 +752,9 @@ DIFF_TEST(WorldHeightQueries_Objects, 0x7e4f90)
         // AnyStructureAt.
         const uint32_t extra = r();
         a = Go([&](Result &o) { o.ret[0] = any(kStructure, extra) ? 1u : 0u; });
-        b = Go([&](Result &o) { o.ret[0] = worldheights::AnyStructureAt(kStructure, extra) ? 1u : 0u; });
+        b = Go([&](Result &o) {
+            o.ret[0] = worldheights::AnyStructureAt(reinterpret_cast<const nTSWorld::WorldTile *>(kStructure), reinterpret_cast<ifaces::cTSObject *>(uintptr_t(extra))) ? 1u : 0u;
+        });
         EXPECT_SAME(a, b, "any case %d", i);
         // TileHasFlaggedObject.
         nTSWorld::WorldTile tile{};
@@ -755,7 +767,7 @@ DIFF_TEST(WorldHeightQueries_Objects, 0x7e4f90)
         EXPECT_SAME(a, b, "flagged object case %d (%d objects)", i, gObjectCount);
         // Lookup9.
         a = Go([&](Result &o) { o.ret[0] = P(lookup(key)); });
-        b = Go([&](Result &o) { o.ret[0] = P(worldheights::Lookup9(key)); });
+        b = Go([&](Result &o) { o.ret[0] = P(worldheights::Lookup9(reinterpret_cast<const worlditer::TileCoordBit *>(uintptr_t(key)))); });
         EXPECT_SAME(a, b, "lookup case %d", i);
     }
     gOther.name.clear();
@@ -791,19 +803,28 @@ void ObjectHeightCases(difftest::Context &ctx, const char *label, uint32_t seed,
         float point[3] = {RandomCoord(r), RandomCoord(r), 0};
         const int32_t level = r() % 3 == 0 ? 0 : RandomLevel(r);
         std::memcpy(&point[2], &level, 4);
+        gCornerAsked = gCornerInside = false;
         Result a = Go([&](Result &o) { StoreDouble(o, height(&gObject, point, &context)); });
+        const bool unwritten = gCornerAsked && !gCornerInside;
         Result b = Go([&](Result &o) { StoreDouble(o, oursHeight(&gObject, point, &context)); });
+        // Narrowing: when none of the placement flags' quadrants has a corner inside the lot, 0x7e5370 jumps at 0x7e54d8 to
+        // 0x7e54f9 without writing the height and goes on with its stack slot (the flags word read as a float), so the
+        // value is not a height; ours starts from 0. The result is compared only when a corner was inside.
+        if (unwritten) a.ret[0] = a.ret[1] = b.ret[0] = b.ret[1] = 0;
         EXPECT_SAME(a, b, "%s height case %d (%08x %08x level %d flags %x)", label, i, Bits(point[0]), Bits(point[1]), level,
                     gObject.ret[153]);
         if (i % 4 == 0) {
+            gCornerAsked = gCornerInside = false;
             a = Go([&](Result &o) {
                 float *out = reinterpret_cast<float *>(&o.w[0]);
                 o.ret[0] = position(out, &gObject, point, &context) == out ? 1u : 0u;
             });
+            const bool positionUnwritten = gCornerAsked && !gCornerInside;
             b = Go([&](Result &o) {
                 float *out = reinterpret_cast<float *>(&o.w[0]);
-                o.ret[0] = worldheights::ObjectPositionAt(out, &gObject, point, &context) == out ? 1u : 0u;
+                o.ret[0] = worldheights::ObjectPositionAt(out, reinterpret_cast<ifaces::cTSObject *>(&gObject), point, reinterpret_cast<const int32_t *>(&context)) == out ? 1u : 0u;
             });
+            if (positionUnwritten) a.w[2] = b.w[2] = 0; // the height, unwritten at 0x7e54d8 (above)
             EXPECT_SAME(a, b, "%s position case %d", label, i);
         }
     }

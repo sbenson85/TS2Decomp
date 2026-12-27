@@ -6,6 +6,7 @@
 {"group": "ClassesRound4", "subsystem": "mixed", "reason": "a batch of unrelated classes' functions (window filters, nTSSG triangles, ...)"}
 {"group": "COMDirectors", "subsystem": "mixed", "reason": "each subsystem's COM director (UI, audio, sim, scenegraph): members placed by their own vtables"}
 {"group": "cTSCompDescription", "subsystem": "mixed", "reason": "component descriptions of camera, decal, screen and other classes, each its own subsystem"}
+{"group": "DeckFoundationHelpers", "subsystem": "world-lot", "reason": "deck, foundation and pool build/remove geometry helpers (src/world/DeckFoundationHelpers.h)"}
 {"group": "DirectoryListing", "subsystem": "persist-dbpf", "reason": "the folder listing cTSPersistSystem builds when it opens content folders (src/ts/DirectoryListing.h)"}
 {"group": "DirectoryScan", "subsystem": "persist-dbpf", "reason": "directory walk (FindFirst/FindNext) under rz/, file-system code as RULES files cRZDirectory / cRZFile"}
 {"group": "DynamicLibraryList", "subsystem": "framework-gz", "reason": "the plug-in DLLs cTSAppFW::AddDynamicLibrariesHere loads at start-up (src/ts/DynamicLibraryList.h)"}
@@ -39,7 +40,6 @@
 {"group": "ReporterDump", "subsystem": "framework-gz", "reason": "the exception reporter's minidump and DbgHelp loader (src/app/ReporterDump.h)"}
 {"group": "RZAutoRef", "subsystem": "framework-gz", "reason": "RZ reference-count holders (src/rz/RZAutoRef.h)"}
 {"group": "RZFixedAllocator", "subsystem": "framework-gz", "reason": "cRZFastFixedAllocator2's page helpers (src/rz/RZFixedAllocator.h)"}
-{"group": "RZFrameworkHelpers", "subsystem": "framework-gz", "reason": "RZ smart-pointer slots, list visitor and cRZUnknown helpers (src/rz/RZFrameworkHelpers.h)"}
 {"group": "RZMessageServer", "subsystem": "framework-gz", "reason": "the cached message-server getter (src/rz/RZMessageServer.h)"}
 {"group": "RZTextParse", "subsystem": "framework-gz", "reason": "RZ text parsing (split, numbers, hex; src/rz/RZTextParse.h), beside the other RZText groups"}
 {"group": "ServiceGetters", "subsystem": "framework-gz", "reason": "cached framework service getters (src/rz/ServiceGetters.h)"}
@@ -77,3 +77,31 @@
 {"group": "WinMain", "subsystem": "framework-gz", "reason": "WinMain and the app start-up (src/app/WinMain.h), as RULES files cTSApp / cRZCmdLine"}
 {"group": "WinMainInfra", "subsystem": "framework-gz", "reason": "WinMain's crash reporter, analytics and terminate handlers (src/app/WinMainInfra.h)"}
 {"group": "DesignMode", "subsystem": "scenegraph", "reason": "the design-mode module 0x3aa260-0x3ac250 (src/sg/DesignMode.h): design-mode subsets of a model's shapes and geometry, used by lighting and the lot imposters"}
+{"group": "AgeBits", "subsystem": "cas", "reason": "the age index to age bit helper (src/cas/AgeBits.h), a create-a-sim helper that cObject's outfit slots call"}
+{"group": "RZFrameworkHelpers", "subsystem": "framework-gz", "reason": "small framework helpers of the RZ/GZ layer (src/rz): most of the group and its remaining three functions by size belong to the framework"}
+{"group": "RZStringConvert", "subsystem": "framework-gz", "reason": "cRZString to std::string / std::u16string conversion helpers (src/rz/RZStringConvert.h)"}
+{"group": "GZFill", "subsystem": "framework-gz", "reason": "GZFillDwords (0x1b2d0a, src/gz/GZFill.h): GZ 32-bit memory fill utility used across buffers, rendering, and animation"}
+{"group": "WorldSnapState", "subsystem": "world-lot", "reason": "ObjectPlacement::SnapState and SnapErrorReport (src/world/SnapState.{h,cpp}): lot object placement snap-error tracking and comparators"}
+{"group": "ReportWrite", "subsystem": "framework-gz", "reason": "exception/crash report writer helpers (src/app/ReportWrite.*): application framework diagnostics"}
+{"group": "ReportBlockers", "subsystem": "framework-gz", "reason": "exception/crash report blocker helper (src/app/ReportBlockers.*): application framework diagnostics"}
+{"group": "PixelFormatConverter", "subsystem": "persist-dbpf", "reason": "pixel-format lookup-table converter (0x9cea90, 0x9cf2f0; src/gz/PixelFormatConverter.*), used by cGZPersistBufferResource::ReadTgaRecord"}
+{"group": "PropertySetKeyIO", "subsystem": "world-lot", "reason": "resource keys in property sets (0xb42460, 0xb42750; src/world/PropertySetKeyIO.*), read and written by the pattern catalogue entries"}
+{"group": "CurvePoints", "subsystem": "world-lot", "reason": "a curve's points (0xc0a727; src/world/CurvePoints.*), read by the neighbourhood terrain queries"}
+{"group": "GlobalMenuSim", "subsystem": "world-lot", "reason": "the menu gather's global and its reset (0x4519b0; src/world/GlobalMenuSim.*), called by the route manager when a lot has loaded"}
+{"group": "TSNeighborhoodPaths", "subsystem": "neighbourhood", "reason": "neighbourhood directory path builders (0xc0b150..0xc0b492; src/ts/TSNeighborhoodPaths.*), used by neighbourhood loading, lots, and object folder"}
+{"group": "TSNeighborhoodHelpers", "subsystem": "neighbourhood", "reason": "neighbourhood load-stack leaf helpers (0x4a5570, 0x4eaa70, 0x54c930, 0x54ca20; src/ts/TSNeighborhoodHelpers.*)"}
+{"group": "NeighborQueries", "subsystem": "neighbourhood", "reason": "lookups from a neighbour, person or person-data id to its family, inventory and objects (0x54a5e0..0x54ac40; src/ts/NeighborQueries.*)"}
+{"group": "TSBehaviorCopies", "subsystem": "mixed", "reason": "per-sink cAbstractBehaviorType event registry copies across sim-core, framework-gz, and ui-game (src/ts/TSBehaviorCopies.*)"}
+{"group": "SimAnticsGscHelpers", "subsystem": "simantics-vm", "reason": "GenericSimCall (0x58bc50) helper replacements (CheckStackObject 0x54b2d0, ConstructRectList 0x57c6d0, DestructRectList 0x1d20f0, CheckAttribute 0x57ee10; src/simantics/PrimGenericSimCallHelpers.*)"}
+{"group": "GscObjectFlags", "subsystem": "simantics-vm", "reason": "GenericSimCall ObjectFlags (0x57d860) and its monster/werewolf skin filters & helpers (src/simantics/GscObjectFlags.*)"}
+{"group": "SimAnticsSpatialHelpers", "subsystem": "simantics-vm", "reason": "SimAntics spatial/placement leaf helpers (FixedOffset2D::FromDirection, SpatialChecks::*, src/simantics/PrimSpatialHelpers.*)"}
+{"group": "cTSExpenseReport", "subsystem": "sim-core", "reason": "daily expense report owned by cTSSimulator (0x499870..0x499a80; src/ts/cTSExpenseReport.*)"}
+{"group": "CheatOptionSpec", "subsystem": "command-parser", "reason": "cheat option parser and help formatter used by effect/rendering/debug cheats (0xaf88a0..0xafc290; src/ts/CheatOptionSpec.*)"}
+{"group": "TiledBlit", "subsystem": "ui-windowing", "reason": "tiled buffer blitting (TileBlit 0x92c990, BlitNinePieces 0x92c370; src/gz/TiledBlit.*) used by UI callouts and HTML windows"}
+{"group": "UIQueries", "subsystem": "ui-game", "reason": "UI toolbar queries and helpers (src/ui/UIQueries.*): game UI subsystem"}
+{"group": "StairsPlacement", "subsystem": "world-lot", "reason": "modular stair flight placement, wall collision, and tile leveling helpers (src/world/StairsPlacement.*): world-lot subsystem"}
+{"group": "PersonOnLot", "subsystem": "neighbourhood", "reason": "questions about a Sim known by neighbour id (0x54a160 the person on the lot, 0x54b420 witch; src/ts/PersonOnLot.*), next to NeighborQueries"}
+{"group": "WinGenHelpers", "subsystem": "ui-game", "reason": "generic UI window query and flag helpers (QueryWinGen 0xb6e560, SetWinGenFlag 0xb6e440; src/ui/WinGenHelpers.*) used by loading screen and main menu"}
+{"group": "MenuFactorySweep", "subsystem": "ui-windowing", "reason": "menu-path COM factories and shared UI helpers (src/rz/MenuFactorySweep.*, src/ui/cTSWinGenTransp.*)"}
+{"group": "RoofGeometryHelpers", "subsystem": "world-lot", "reason": "roof previews and the auto roof tool's plan (src/world/RoofGeometryHelpers.*)"}
+{"group": "EaSoundMixerL0", "subsystem": "audio-video", "reason": "EA iSND software audio mixer core (0xe7000..0xf1150, src/audio/EaSoundMixer*.*): audio-video subsystem"}

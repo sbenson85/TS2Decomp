@@ -12,7 +12,15 @@
 namespace {
 
 using namespace bpt;
-using nTSCASCore::StringVector;
+
+using nTSCASCore::NameVector;
+
+// A vector of strings over the fakes' own memory: the header alone, as both sides read it.
+struct NamesView {
+    cRZString *mFirst, *mLast, *mEnd;
+    const NameVector *Vector() const { return reinterpret_cast<const NameVector *>(this); }
+};
+static_assert(sizeof(NamesView) == sizeof(NameVector));
 
 uint32_t gScriptSeed;
 
@@ -211,7 +219,7 @@ float *__fastcall NodeTransform(FakeObject *self, void *, float *out)
 // ---- Slot 30: the target, the system's helpers ---------------------------------------------------------------------
 FakeObject gTarget = {nullptr, 0x77};
 
-uint32_t __fastcall F_ce5830(void *self, void *, void *target, uint32_t a, uint32_t b, uint32_t c, uint32_t f1, uint32_t f2)
+uint32_t __fastcall F_ce5830(void *self, void *, void *target, uint32_t a, uint32_t b, uint32_t c, uint8_t f1, uint8_t f2) // reads their bytes
 {
     gEvents.push_back({0xce5830, Rel(self), IdOf(target), a, b, c, f1, f2});
     return PickByte(5);
@@ -498,10 +506,10 @@ DIFF_TEST(cTSCASBodyPartSystem_CollectLinkedParts, 0xcf4130)
     InitObjects();
     const VTable vt = LinkedVTable(ctx);
     Env env(ctx);
-    Redirect f1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect f2(ctx, 0xcfeba0, reinterpret_cast<const void *>(&F_cfeba0));
-    Redirect f3(ctx, 0xd025f0, reinterpret_cast<const void *>(&F_d025f0));
-    Redirect f4(ctx, 0xcff0c0, reinterpret_cast<const void *>(&F_cff0c0));
+    EntryLookup f1(&F_cf04b0);
+    shape::StandIn f2(0xcfeba0, &nTSCASCore::cTSCASLockedObject::Category, &F_cfeba0);
+    shape::StandIn f3(0xd025f0, &nTSCASCore::cTSCASLockedObject::Subtype, &F_d025f0);
+    shape::StandIn f4(0xcff0c0, &nTSCASCore::cTSCASLockedObject::Family, &F_cff0c0);
     for (int i = 0; i < 2500; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
@@ -543,7 +551,7 @@ namespace {
 template <typename Ours> void CheckApplyNames(difftest::Context &ctx, const char *label, uint32_t rva, Ours ours)
 {
     std::mt19937 rng(rva);
-    auto orig = ctx.Original<void(__thiscall *)(void *, const StringVector *)>(rva);
+    auto orig = ctx.Original<void(__thiscall *)(void *, const NameVector *)>(rva);
     InitFakes();
     const VTable vt = PartsVTable(ctx);
     Env env(ctx);
@@ -555,11 +563,11 @@ template <typename Ours> void CheckApplyNames(difftest::Context &ctx, const char
         gScriptSeed = static_cast<uint32_t>(rng());
         const int n = i < 6 ? i : static_cast<int>(rng() % 7); // 0..6 names, every count first
         for (int k = 0; k < 6; ++k) names[k] = {gNameVt.data(), kTexts[rng() % 5], {}};
-        StringVector v{reinterpret_cast<cRZString *>(names), reinterpret_cast<cRZString *>(names + n),
-                       reinterpret_cast<cRZString *>(names + 6)};
+        const NamesView v{reinterpret_cast<cRZString *>(names), reinterpret_cast<cRZString *>(names + n),
+                          reinterpret_cast<cRZString *>(names + 6)};
         Compare(ctx, label, sc, vt, [&](World &w, bool original) -> uint64_t {
-            if (original) orig(w.S(), &v);
-            else (w.S()->*ours)(&v);
+            if (original) orig(w.S(), v.Vector());
+            else (w.S()->*ours)(v.Vector());
             return 0;
         });
     }
@@ -586,7 +594,7 @@ DIFF_TEST(cTSCASBodyPartSystem_GetPart, 0xcf43d0)
     InitFakes();
     const VTable vt = PartsVTable(ctx);
     Env env(ctx);
-    Redirect fake(ctx, 0xcf1670, reinterpret_cast<const void *>(&F_cf1670));
+    shape::StandIn fake(0xcf1670, &nTSCASCore::cTSCASBodyPartSystem::GetPartShape, &F_cf1670);
     for (int i = 0; i < 1000; ++i) {
         Scenario sc = RandomScenario(rng);
         gScriptSeed = static_cast<uint32_t>(rng());
@@ -606,8 +614,8 @@ DIFF_TEST(cTSCASBodyPartSystem_ApplyToAllParts, 0xce5a50)
     InitFakes();
     const VTable vt = PartsVTable(ctx);
     Env env(ctx);
-    Redirect f1(ctx, 0xce5830, reinterpret_cast<const void *>(&F_ce5830));
-    Redirect f2(ctx, 0xcfa2d0, reinterpret_cast<const void *>(&F_cfa2d0));
+    shape::StandIn f1(0xce5830, &nTSCASCore::cTSCASBodyPartSystem::ExportPartPoints, &F_ce5830);
+    shape::StandIn f2(0xcfa2d0, &nTSCASCore::cTSCASBodyPartSystem::AverageMeshSeams, &F_cfa2d0);
     for (int i = 0; i < 2500; ++i) {
         Scenario sc = RandomScenario(rng);
         SetLists(sc, rng, i < 200 ? 1 : 3);

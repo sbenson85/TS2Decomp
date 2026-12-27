@@ -7,8 +7,11 @@
 // (including buffer contents), the OS file pointer and the file size must match, and the files
 // must be byte-identical at the end.
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZString.h"
+#include "shape.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -22,66 +25,59 @@ namespace {
 
 constexpr int kSlots = 34;
 
-template <typename T> void *Addr(T pmf)
-{
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
-}
+using A = cRZFileAdapters;
+template <typename Fn> void *Ad(Fn fn) { return reinterpret_cast<void *>(fn); }
 
-using SetPathChar = void (cRZFile::*)(const char *);
-using SetPathString = void (cRZFile::*)(const cIGZString &);
-using GetPathString = void (cRZFile::*)(cIGZString &) const;
-using CopyFile = bool (cRZFile::*)(const void *, uint8_t);
-using CopyPath = bool (cRZFile::*)(const cIGZString &, uint8_t);
-// Set by the OurVTable tests: ours is then rzface::cRZFile's table (cRZFile::OwnVTable()), not the member-address copy.
+// Writes `table` over the object's vtable word.
+void SetTable(void *f, const void *table) { shape::VTableAt(f, 0) = static_cast<void **>(const_cast<void *>(table)); }
+
+// Set by the OurVTable tests: ours is then the compiler's table (cRZFile::OwnVTable()), not the adapter copy.
 const void *gFace = nullptr;
 
 
-// The original vtable with every slot we reimplement pointing at our function.
+// The original vtable with every slot we reimplement pointing at our adapter.
 struct OurVTable {
     void *slots[kSlots];
     explicit OurVTable(const difftest::Context &ctx)
     {
         std::memcpy(slots, ctx.image.At(cRZFile::kVTable), sizeof(slots));
-        slots[0] = Addr(&cRZFile::QueryInterface);
-        slots[1] = Addr(&cRZFile::AddRef);
-        slots[2] = Addr(&cRZFile::Release);
-        slots[5] = Addr(&cRZFile::Close);
-        slots[6] = Addr(&cRZFile::Position);
-        slots[7] = Addr(&cRZFile::Length);
-        slots[8] = Addr(&cRZFile::SetLength);
-        slots[9] = Addr(&cRZFile::SeekToBegin);
-        slots[10] = Addr(&cRZFile::SeekToEnd);
-        slots[11] = Addr(&cRZFile::SeekToRelativePosition);
-        slots[12] = Addr(&cRZFile::SeekToPosition);
-        slots[13] = Addr(&cRZFile::Seek);
-        slots[14] = Addr(&cRZFile::Read);
-        slots[15] = Addr(&cRZFile::ReadWithCount);
-        slots[16] = Addr(&cRZFile::Write);
-        slots[17] = Addr(&cRZFile::WriteWithCount);
-        slots[18] = Addr(&cRZFile::Flush);
-        slots[19] = Addr(&cRZFile::SysFlush);
-        slots[26] = Addr(static_cast<GetPathString>(&cRZFile::GetPath));
-        slots[28] = Addr(static_cast<SetPathChar>(&cRZFile::SetPath));
-        slots[29] = Addr(static_cast<SetPathString>(&cRZFile::SetPath));
-        slots[30] = Addr(&cRZFile::GetOpenModes);
-        slots[31] = Addr(&cRZFile::GetBuffering);
-        slots[32] = Addr(&cRZFile::SetBuffering);
-        slots[33] = Addr(&cRZFile::DeletingDestructor);
-        slots[3] = Addr(&cRZFile::Open);
-        slots[20] = Addr(&cRZFile::Remove);
-        slots[21] = Addr(&cRZFile::Rename);
-        slots[22] = Addr(&cRZFile::Exists);
-        slots[23] = Addr(static_cast<CopyFile>(&cRZFile::Copy));
-        slots[24] = Addr(static_cast<CopyPath>(&cRZFile::Copy));
+        slots[0] = Ad(&A::QueryInterface);
+        slots[1] = Ad(&A::AddRef);
+        slots[2] = Ad(&A::Release);
+        slots[5] = Ad(&A::Close);
+        slots[6] = Ad(&A::Position);
+        slots[7] = Ad(&A::Length);
+        slots[8] = Ad(&A::SetLength);
+        slots[9] = Ad(&A::SeekToBegin);
+        slots[10] = Ad(&A::SeekToEnd);
+        slots[11] = Ad(&A::SeekToRelativePosition);
+        slots[12] = Ad(&A::SeekToPosition);
+        slots[13] = Ad(&A::Seek);
+        slots[14] = Ad(&A::Read);
+        slots[15] = Ad(&A::ReadWithCount);
+        slots[16] = Ad(&A::Write);
+        slots[17] = Ad(&A::WriteWithCount);
+        slots[18] = Ad(&A::Flush);
+        slots[19] = Ad(&A::SysFlush);
+        slots[26] = Ad(&A::GetPath);
+        slots[28] = Ad(&A::SetPathChar);
+        slots[29] = Ad(&A::SetPathString);
+        slots[30] = Ad(&A::GetOpenModes);
+        slots[31] = Ad(&A::GetBuffering);
+        slots[32] = Ad(&A::SetBuffering);
+        slots[33] = Ad(&A::DeletingDestructor);
+        slots[3] = Ad(&A::Open);
+        slots[20] = Ad(&A::Remove);
+        slots[21] = Ad(&A::Rename);
+        slots[22] = Ad(&A::Exists);
+        slots[23] = Ad(&A::CopyFromFile);
+        slots[24] = Ad(&A::CopyFromPath);
     }
 };
 
 template <typename Fn> Fn Slot(cRZFile *f, int slot)
 {
-    return reinterpret_cast<Fn>(static_cast<void *const *>(f->mVTable)[slot]);
+    return reinterpret_cast<Fn>(shape::VTableAt(f, 0)[slot]);
 }
 
 std::string Describe(const cRZFile &f)
@@ -179,8 +175,8 @@ struct Pair {
         WriteFileBytes(pathA, content);
         WriteFileBytes(pathB, content);
         ctx.Original<cRZFile *(__thiscall *)(void *)>(0x1c0d1d)(a);
-        b->Construct();
-        b->mVTable = gFace ? gFace : ours.slots;
+        ::new (b) cRZFile();
+        SetTable(b, gFace ? gFace : ours.slots);
         DWORD rights = (access & 1 ? GENERIC_READ : 0) | (access & 2 ? GENERIC_WRITE : 0);
         a->mHandle = difftest::SandboxCreateFile(pathA.substr(difftest::SandboxDir().size()), rights, OPEN_EXISTING);
         b->mHandle = CreateFileW(pathB.c_str(), rights, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -385,7 +381,7 @@ void CloseBoth(difftest::Context &ctx, Pair &p, const char *label)
 void Destroy(difftest::Context &ctx, Pair &p)
 {
     ctx.Original<void(__thiscall *)(void *)>(0x1c0e6d)(p.a);
-    p.b->Destruct();
+    A::Destructor(p.b, nullptr);
 }
 
 } // namespace
@@ -442,26 +438,26 @@ DIFF_TEST(cRZFile_ConstructDestruct, 0x1c0c07)
             std::memset(a, 0xCD, sizeof(cRZFile));
             std::memset(b, 0xCD, sizeof(cRZFile));
             cRZFile *ra, *rb;
-            if (kind == 0) ra = ctorString(a, *s.AsInterface()), rb = b->Construct(*s.AsInterface());
-            else if (kind == 1) ra = ctorChar(a, text), rb = b->Construct(text);
-            else if (kind == 2) ra = ctorChar(a, nullptr), rb = b->Construct(static_cast<const char *>(nullptr));
-            else ra = ctorDefault(a), rb = b->Construct();
+            if (kind == 0) ra = ctorString(a, *s.AsInterface()), rb = ::new (b) cRZFile(*s.AsInterface());
+            else if (kind == 1) ra = ctorChar(a, text), rb = ::new (b) cRZFile(text);
+            else if (kind == 2) ra = ctorChar(a, nullptr), rb = ::new (b) cRZFile(static_cast<const char *>(nullptr));
+            else ra = ctorDefault(a), rb = ::new (b) cRZFile();
             ++ctx.cases;
-            if (ra != a || rb != b || a->mVTable != b->mVTable || a->mHandle != b->mHandle || !SameState(*a, *b)) {
+            if (ra != a || rb != b || !vtpair::Same(shape::Word(a, 0), shape::Word(b, 0)) || a->mHandle != b->mHandle || !SameState(*a, *b)) {
                 ctx.Fail("constructor %d('%s'): %s / %s", kind, text, Describe(*a).c_str(), Describe(*b).c_str());
             }
             // Destroy: half plainly, half through the deleting destructor (flags 0 then manual free, or 1).
             uint32_t flags = (i + kind) % 3 == 0 ? 0 : 1;
             if ((i + kind) % 2 == 0) {
                 ctx.Original<void(__thiscall *)(void *)>(0x1c0e6d)(a);
-                b->Destruct();
+                A::Destructor(b, nullptr);
                 ++ctx.cases;
-                if (a->mVTable != b->mVTable) ctx.Fail("Destruct leaves a different vtable");
+                if (!vtpair::Same(shape::Word(a, 0), shape::Word(b, 0))) ctx.Fail("Destruct leaves a different vtable");
                 ::operator delete(a);
                 ::operator delete(b);
             } else {
                 ++ctx.cases;
-                if (deleting(a, flags) != a || b->DeletingDestructor(flags) != b) ctx.Fail("DeletingDestructor return");
+                if (deleting(a, flags) != a || A::DeletingDestructor(b, nullptr, flags) != b) ctx.Fail("DeletingDestructor return");
                 if (!(flags & 1)) {
                     ::operator delete(a);
                     ::operator delete(b);
@@ -508,10 +504,10 @@ DIFF_TEST(cRZFile_RefCountAndPath, 0x1c2aa0)
     for (int i = 0; i < 3000; ++i) {
         auto *a = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
         auto *b = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-        a->Construct();
-        b->Construct();
-        a->mVTable = origSlots;
-        b->mVTable = ourSlots;
+        ::new (a) cRZFile();
+        ::new (b) cRZFile();
+        SetTable(a, origSlots);
+        SetTable(b, ourSlots);
         uint32_t refs = rng() % 5;
         a->mRefCount = b->mRefCount = refs;
         uint32_t riid = i % 3 == 0 ? cRZFile::kGZIID_cIGZFile : i % 3 == 1 ? 1u : static_cast<uint32_t>(rng());
@@ -545,10 +541,10 @@ DIFF_TEST(cRZFile_RefCountAndPath, 0x1c2aa0)
         for (const char *u : texts) {
             cRZFile *a = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
             cRZFile *b = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-            a->Construct(u);
-            b->Construct(u);
-            a->mVTable = ctx.image.At(cRZFile::kVTable);
-            b->mVTable = gFace ? gFace : ours.slots;
+            ::new (a) cRZFile(u);
+            ::new (b) cRZFile(u);
+            SetTable(a, ctx.image.At(cRZFile::kVTable));
+            SetTable(b, gFace ? gFace : ours.slots);
             cRZString s{}, oa{}, ob{};
             s.Construct(t);
             oa.Construct("old");
@@ -566,7 +562,7 @@ DIFF_TEST(cRZFile_RefCountAndPath, 0x1c2aa0)
             ++ctx.cases;
             if (a->mPath.mString != b->mPath.mString || oa.mString != ob.mString || oa.mString != t) ctx.Fail("SetPath/GetPath '%s'", t);
             ctx.Original<void(__thiscall *)(void *)>(0x1c0e6d)(a);
-            b->Destruct();
+            A::Destructor(b, nullptr);
             ::operator delete(a);
             ::operator delete(b);
             s.Destruct();
@@ -588,14 +584,6 @@ DIFF_TEST(cRZFile_RefCountAndPath, 0x1c2aa0)
 #include <map>
 
 namespace {
-
-const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-
-void SetWideMode(difftest::Context &ctx, bool wide)
-{
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = wide ? difftest::SandboxFunction(kWideNames[i]) : nullptr;
-}
 
 std::string Utf8(const std::wstring &w)
 {
@@ -625,8 +613,22 @@ std::map<std::wstring, std::vector<char>> Listing(const std::wstring &dir)
     return out;
 }
 
+// Saves a shell link to target. A target that does not exist is created for the save and removed after it: the link
+// still dangles, but the shell then fails to resolve it at once instead of searching for 3 seconds (SLR_NO_UI's
+// default timeout), which a link to a never-existing file costs on every Open.
 void MakeShortcut(const std::wstring &lnk, const std::wstring &target)
 {
+    bool stub = false;
+    if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE h = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        stub = h != INVALID_HANDLE_VALUE; // only a file this helper created is removed after the save
+        if (stub) CloseHandle(h);
+    }
+    struct RemoveStub {
+        const std::wstring &path;
+        bool active;
+        ~RemoveStub() { if (active) DeleteFileW(path.c_str()); }
+    } removeStub{target, stub};
     IShellLinkW *link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void **>(&link)))) return;
     link->SetPath(target.c_str());
@@ -672,10 +674,11 @@ DIFF_TEST(cRZFile_Paths, 0x1c285d)
 {
     OurVTable ours(ctx);
     CoInitialize(nullptr);
+    testhelp::ScopedWideFileFunctions wideFiles(false);
     std::mt19937 rng(0xF11E5);
     for (int run = 0; run < 160; ++run) {
         bool wide = run % 2 == 0;
-        SetWideMode(ctx, wide);
+        wideFiles.Set(wide);
         uint32_t seed = static_cast<uint32_t>(rng());
         Side sides[2];
         for (int k = 0; k < 2; ++k) {
@@ -685,10 +688,10 @@ DIFF_TEST(cRZFile_Paths, 0x1c285d)
             Populate(sd.dir, same);
             sd.file = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
             sd.source = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-            sd.file->Construct();
-            sd.source->Construct();
-            sd.file->mVTable = k ? (gFace ? gFace : static_cast<const void *>(ours.slots)) : ctx.image.At(cRZFile::kVTable);
-            sd.source->mVTable = ctx.image.At(cRZFile::kVTable);
+            ::new (sd.file) cRZFile();
+            ::new (sd.source) cRZFile();
+            SetTable(sd.file, k ? (gFace ? gFace : static_cast<const void *>(ours.slots)) : ctx.image.At(cRZFile::kVTable));
+            SetTable(sd.source, ctx.image.At(cRZFile::kVTable));
             sd.arg.Construct();
         }
         std::string history;
@@ -751,13 +754,12 @@ DIFF_TEST(cRZFile_Paths, 0x1c285d)
             Side &sd = sides[k];
             if (sd.file->mOpen) Slot<bool(__thiscall *)(void *)>(sd.file, 5)(sd.file);
             ctx.Original<void(__thiscall *)(void *)>(0x1c0e6d)(sd.file);
-            sd.source->Destruct();
+            A::Destructor(sd.source, nullptr);
             sd.arg.Destruct();
             ::operator delete(sd.file);
             ::operator delete(sd.source);
         }
     }
-    SetWideMode(ctx, false);
     CoUninitialize();
     difftest::EmptySandbox();
 }
@@ -806,8 +808,8 @@ DIFF_TEST(cRZFile_GetPathCStr, 0x1c1c80)
     for (const char *t : texts) {
         cRZFile *a = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
         cRZFile *b = static_cast<cRZFile *>(::operator new(sizeof(cRZFile)));
-        a->Construct(t);
-        b->Construct(t);
+        ::new (a) cRZFile(t);
+        ::new (b) cRZFile(t);
         const char *ra = orig(a), *rb = b->GetPathCStr();
         auto inA = [&](const char *p) { return p >= reinterpret_cast<const char *>(a) && p < reinterpret_cast<const char *>(a) + sizeof(cRZFile); };
         auto inB = [&](const char *p) { return p >= reinterpret_cast<const char *>(b) && p < reinterpret_cast<const char *>(b) + sizeof(cRZFile); };
@@ -816,14 +818,14 @@ DIFF_TEST(cRZFile_GetPathCStr, 0x1c1c80)
             std::strcmp(ra, rb) != 0 || std::strcmp(ra, t) != 0)
             ctx.Fail("GetPathCStr '%s'", t);
         ctx.Original<void(__thiscall *)(void *)>(0x1c0e6d)(a);
-        b->Destruct();
+        A::Destructor(b, nullptr);
         ::operator delete(a);
         ::operator delete(b);
     }
 }
 
 // Our own vtable (lane QD; the image-free program's): the operations and path tests again with ours being
-// rzface::cRZFile's table, every slot called by number; none of its 34 slots is an image address.
+// cRZFile's compiler table, every slot called by number; none of its 34 slots is an image address.
 DIFF_TEST(cRZFile_OurVTable, 0x1c2c97)
 {
     const void *const *table = static_cast<const void *const *>(cRZFile::OwnVTable());

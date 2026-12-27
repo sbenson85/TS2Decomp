@@ -34,8 +34,8 @@ public:
     // 6: 0xbfcd90: the position, size and rotation from the two placements, unless the decal was placed by hand.
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override;
     // 7: 0xbfcce0: 3, the alpha factor; 0xb, a rectangle (left, top, right, bottom) sets the aspect and pins the decal; 0x101, the size factor.
-    bool HandleEvent(uint32_t kind, void *a, void *b) override;
-    bool Query(void *, void *) override { return true; } // 8: shared 0x1477b0 (not the base's no)
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override;
+    bool Query(uint32_t, cIGZUnknown *) override { return true; } // 8: shared 0x1477b0 (not the base's no)
     void SetFlagged(bool value) override;          // 9: 0xbfcd70: the overlay's visibility
 
     fx::EffectsTransform mPlacement;        // +0x14 reset by Attach, otherwise unused
@@ -56,9 +56,7 @@ public:
     fx::CountedRef<cITSOverlayManager> mManager; // +0xc0
     fx::CountedRef<cITSDecal> mDecal;       // +0xc4
     // +0xc8 a texture to use over the description's. Only Attach touches it in the image: it stays empty in the game.
-    union {
-        cRZString mTexture;
-    };
+    cRZString mTexture;
 
 private:
     float AlphaAt(float t) const;

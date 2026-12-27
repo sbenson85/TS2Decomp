@@ -9,7 +9,10 @@
 // bucket count.
 #include "app_debugger_fakes.h"
 #include "difftest.h"
+#include "fuzz_helpers.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
+#include "inline_any.h"
 #include "gz/cGZAny.h"
 
 #include <algorithm>
@@ -130,7 +133,7 @@ struct alignas(4) SetBuffer {
 };
 
 struct alignas(4) AnyBuffer {
-    uint8_t bytes[sizeof(AnyStringSet)];
+    uint8_t bytes[sizeof(InlineAnyStringSet)];
 };
 
 void FillRandom(void *p, size_t n, std::mt19937 &rng)
@@ -139,9 +142,9 @@ void FillRandom(void *p, size_t n, std::mt19937 &rng)
 }
 
 // An AnyStringSet built by our code: the game's vtable, then the set.
-AnyStringSet *BuildAny(difftest::Context &ctx, void *at, const std::vector<std::string> &texts)
+InlineAnyStringSet *BuildAny(difftest::Context &ctx, void *at, const std::vector<std::string> &texts)
 {
-    auto *any = static_cast<AnyStringSet *>(at);
+    auto *any = static_cast<InlineAnyStringSet *>(at);
     any->mVTable = ctx.image.At<void>(gzany::kStringSetVTable);
     BuildSet(&any->mSet, texts);
     return any;
@@ -301,19 +304,21 @@ DIFF_TEST(GZAnyStringSet_AnyCopyAndClone, 0x236c35)
             FillRandom(&target, sizeof(target), rng);
             BuildAny(ctx, &source, texts);
             adt::ResetSide();
-            AnyStringSet *made;
+            InlineAnyStringSet *made;
             if (viaClone) {
-                made = static_cast<AnyStringSet *>(side == 0 ? clone(&source) : static_cast<void *>(reinterpret_cast<AnyStringSet *>(&source)->Clone()));
+                made = static_cast<InlineAnyStringSet *>(side == 0 ? clone(&source) : static_cast<void *>(gz::AnyAdapters<gz::AnyStringSet>::Clone(
+                                                                       reinterpret_cast<const gz::AnyStringSet *>(&source), nullptr)));
             } else {
-                made = static_cast<AnyStringSet *>(side == 0 ? copy(&target, &source)
-                                                             : static_cast<void *>(reinterpret_cast<AnyStringSet *>(&target)->Construct(
-                                                                   *reinterpret_cast<const AnyStringSet *>(&source))));
-                if (made != reinterpret_cast<AnyStringSet *>(&target)) ctx.Fail("copy returned another object");
+                made = static_cast<InlineAnyStringSet *>(side == 0 ? copy(&target, &source)
+                                                             : static_cast<void *>(gz::AnyStringSetAdapters::CopyConstruct(
+                                                                   &target, nullptr, reinterpret_cast<const gz::AnyStringSet *>(&source))));
+                if (made != reinterpret_cast<InlineAnyStringSet *>(&target)) ctx.Fail("copy returned another object");
             }
-            if (made->mVTable != vt) ctx.Fail("copy side %d: vtable %p", side, made->mVTable);
+            if (side == 0 ? made->mVTable != vt : !vtpair::Same(vt, made->mVTable))
+                ctx.Fail("copy side %d: vtable %p", side, made->mVTable);
             log[side] = adt::gLog;
             snap[side] = Snapshot(&made->mSet);
-            snapSource[side] = Snapshot(&reinterpret_cast<AnyStringSet *>(&source)->mSet);
+            snapSource[side] = Snapshot(&reinterpret_cast<InlineAnyStringSet *>(&source)->mSet);
             if (viaClone) ::operator delete(made);
             alloc.Release();
         }
@@ -339,17 +344,18 @@ DIFF_TEST(GZAnyStringSet_AnyDestruct, 0x236f02)
         std::vector<std::string> freed[2], log[2];
         bool heapFreed[2] = {};
         for (int side = 0; side < 2; ++side) {
-            void *obj = ::operator new(sizeof(AnyStringSet));
+            void *obj = ::operator new(sizeof(InlineAnyStringSet));
             BuildAny(ctx, obj, texts);
-            auto names = BlockNames(&static_cast<AnyStringSet *>(obj)->mSet, "");
+            auto names = BlockNames(&static_cast<InlineAnyStringSet *>(obj)->mSet, "");
             adt::ResetSide();
             alloc.mFreed.clear();
             difftest::FreeRecorder rec;
             if (!viaDeleting) {
                 if (side == 0) destruct(obj);
-                else static_cast<AnyStringSet *>(obj)->Destruct();
+                else gz::AnyStringSetAdapters::Destruct(static_cast<gz::AnyStringSet *>(obj), nullptr);
             } else {
-                void *ret = side == 0 ? deleting(obj, flags) : static_cast<AnyStringSet *>(obj)->DeletingDestructor(flags);
+                void *ret = side == 0 ? deleting(obj, flags) : static_cast<void *>(gz::AnyAdapters<gz::AnyStringSet>::DeletingDestructor(
+                                                       static_cast<gz::AnyStringSet *>(obj), nullptr, flags));
                 if (ret != obj) ctx.Fail("deleting destructor returned another object");
             }
             rec.Stop();
@@ -357,7 +363,8 @@ DIFF_TEST(GZAnyStringSet_AnyDestruct, 0x236f02)
             freed[side] = FreedNames(alloc, names);
             log[side] = adt::gLog;
             if (!heapFreed[side]) {
-                if (static_cast<AnyStringSet *>(obj)->mVTable != anyVT) ctx.Fail("destructor side %d left another vtable", side);
+                const void *left = static_cast<InlineAnyStringSet *>(obj)->mVTable;
+                if (side == 0 ? left != anyVT : !vtpair::Same(anyVT, left)) ctx.Fail("destructor side %d left another vtable", side);
                 ::operator delete(obj);
             }
             alloc.Release();
@@ -392,7 +399,9 @@ DIFF_TEST(GZAnyStringSet_AnyContainsCompare, 0x237621)
         auto *setB = BuildAny(ctx, &bufB, b);
         adt::ResetSide();
         const void *other = rng() % 20 == 0 ? nullptr : static_cast<const void *>(setB);
-        int32_t want = compare(setA, other), got = setA->Compare(other);
+        int32_t want = compare(setA, other), got = gz::AnyAdapters<gz::AnyStringSet>::Compare(
+                                                    reinterpret_cast<const gz::AnyStringSet *>(setA), nullptr,
+                                                    static_cast<const cIGZAny *>(other));
         ++ctx.cases;
         if (want != got) ctx.Fail("Compare round %d: %d / %d", round, want, got);
         if (!adt::gLog.empty()) ctx.Fail("Compare allocated");
@@ -400,7 +409,7 @@ DIFF_TEST(GZAnyStringSet_AnyContainsCompare, 0x237621)
             GZString key = Text(RandomText(rng, alphabet));
             adt::ResetSide();
             uint8_t w = contains(setA, &key);
-            bool g = setA->Contains(key);
+            bool g = gz::AnyStringSetAdapters::Contains(reinterpret_cast<const gz::AnyStringSet *>(setA), nullptr, &key);
             ++ctx.cases;
             if ((w != 0) != g || w > 1) ctx.Fail("Contains '%s': %u / %d", key.c_str(), w, g);
             if (!adt::gLog.empty()) ctx.Fail("Contains allocated");
@@ -417,7 +426,7 @@ DIFF_TEST(GZAnyStringSet_AnyAssign, 0x237679)
 {
     auto orig = ctx.Original<uint8_t(__thiscall *)(void *, const void *)>(0x237679);
     adt::AllocatorFake alloc(ctx);
-    std::mt19937 rng(38);
+    std::mt19937 rng(38 + fuzz::SeedOffset());
     for (int round = 0; round < 60; ++round) {
         std::vector<std::string> a = RandomTexts(rng, static_cast<int>(rng() % 50), 4);
         std::vector<std::string> b = RandomTexts(rng, static_cast<int>(rng() % 50), 4);
@@ -434,7 +443,9 @@ DIFF_TEST(GZAnyStringSet_AnyAssign, 0x237679)
             auto names = BlockNames(&target->mSet, "t.");
             adt::ResetSide();
             alloc.mFreed.clear();
-            result[side] = side == 0 ? orig(target, from) : target->Assign(from);
+            result[side] = side == 0 ? orig(target, from) : gz::AnyAdapters<gz::AnyStringSet>::Assign(
+                                                             reinterpret_cast<gz::AnyStringSet *>(target), nullptr,
+                                                             static_cast<const cIGZAny *>(from));
             log[side] = adt::gLog;
             freed[side] = FreedNames(alloc, names);
             snap[side] = Snapshot(&target->mSet);

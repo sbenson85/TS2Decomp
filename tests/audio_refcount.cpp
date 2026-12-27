@@ -6,8 +6,8 @@
 // pointer QueryInterface writes (relative to its object), the count, and the calls made.
 #include "difftest.h"
 #include "gz/cGZSndEa.h"
-#include "gz/cHitChannel.h"
-#include "gz/cHitTrackPlayer.h"
+#include "gz/cHitChannelAdapters.h"
+#include "gz/cHitTrackPlayerAdapters.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -199,28 +199,34 @@ void ReleaseTest(difftest::Context &ctx, const char *name, uint32_t releaseRva, 
 
 } // namespace
 
+constexpr uint32_t kHitChannelRefCount = 0x20; // private; its CheckLayout pins it
+
 DIFF_TEST(cHitChannel_QueryInterface, 0xb32945)
 {
     std::mt19937 rng(101);
-    QueryTest(ctx, "cHitChannel::QueryInterface", 0xb32945, cHitChannel::kVTable, 54, offsetof(cHitChannel, mRefCount),
-              [](uint8_t *o, uint32_t riid, void **pp) { return reinterpret_cast<cHitChannel *>(o)->QueryInterface(riid, pp); },
+    QueryTest(ctx, "cHitChannel::QueryInterface", 0xb32945, cHitChannel::kVTable, 54, kHitChannelRefCount,
+              [](uint8_t *o, uint32_t riid, void **pp) {
+                  return cHitChannelAdapters::QueryInterface(reinterpret_cast<cHitChannel *>(o), nullptr, riid, pp);
+              },
               rng);
 }
 
 DIFF_TEST(cHitChannel_Release, 0xb32a01)
 {
     std::mt19937 rng(102);
-    ReleaseTest(ctx, "cHitChannel::Release", 0xb32a01, cHitChannel::kVTable, 54, 37, offsetof(cHitChannel, mRefCount),
-                [](uint8_t *o) { return reinterpret_cast<cHitChannel *>(o)->Release(); }, rng);
+    ReleaseTest(ctx, "cHitChannel::Release", 0xb32a01, cHitChannel::kVTable, 54, 37, kHitChannelRefCount,
+                [](uint8_t *o) { return cHitChannelAdapters::Release(reinterpret_cast<cHitChannel *>(o), nullptr); }, rng);
 }
+
+// The hooks' entry points on a buffer with the game's table: AddRef and the deletion go through its slots 1 and 20.
+constexpr uint32_t kHitTrackPlayerRefCount = 0x5c;
 
 DIFF_TEST(cHitTrackPlayer_QueryInterface, 0xb366e2)
 {
     std::mt19937 rng(201);
-    QueryTest(ctx, "cHitTrackPlayer::QueryInterface", 0xb366e2, cHitTrackPlayer::kVTable, 34,
-              offsetof(cHitTrackPlayer, mRefCount),
+    QueryTest(ctx, "cHitTrackPlayer::QueryInterface", 0xb366e2, cHitTrackPlayer::kVTable, 34, kHitTrackPlayerRefCount,
               [](uint8_t *o, uint32_t riid, void **pp) {
-                  return reinterpret_cast<cHitTrackPlayer *>(o)->QueryInterface(riid, pp);
+                  return cHitTrackPlayerAdapters::QueryInterface(reinterpret_cast<cHitTrackPlayer *>(o), nullptr, riid, pp);
               },
               rng);
 }
@@ -228,36 +234,38 @@ DIFF_TEST(cHitTrackPlayer_QueryInterface, 0xb366e2)
 DIFF_TEST(cHitTrackPlayer_AddRef, 0xb337e7)
 {
     std::mt19937 rng(202);
-    AddRefTest(ctx, "cHitTrackPlayer::AddRef", 0xb337e7, cHitTrackPlayer::kVTable, 34, offsetof(cHitTrackPlayer, mRefCount),
-               [](uint8_t *o) { return reinterpret_cast<cHitTrackPlayer *>(o)->AddRef(); }, rng);
+    AddRefTest(ctx, "cHitTrackPlayer::AddRef", 0xb337e7, cHitTrackPlayer::kVTable, 34, kHitTrackPlayerRefCount,
+               [](uint8_t *o) { return cHitTrackPlayerAdapters::AddRef(reinterpret_cast<cHitTrackPlayer *>(o), nullptr); }, rng);
 }
 
 DIFF_TEST(cHitTrackPlayer_Release, 0xb367c0)
 {
     std::mt19937 rng(203);
-    ReleaseTest(ctx, "cHitTrackPlayer::Release", 0xb367c0, cHitTrackPlayer::kVTable, 34, 20,
-                offsetof(cHitTrackPlayer, mRefCount), [](uint8_t *o) { return reinterpret_cast<cHitTrackPlayer *>(o)->Release(); },
-                rng);
+    ReleaseTest(ctx, "cHitTrackPlayer::Release", 0xb367c0, cHitTrackPlayer::kVTable, 34, 20, kHitTrackPlayerRefCount,
+                [](uint8_t *o) { return cHitTrackPlayerAdapters::Release(reinterpret_cast<cHitTrackPlayer *>(o), nullptr); }, rng);
 }
+
+// cGZSndEa's three slots alone, on a buffer with the game's table; tests/gz_snd_ea.cpp drives whole sounds.
+constexpr uint32_t kSndEaVTable = 0xe800e4, kSndEaRefCount = 0x10c;
 
 DIFF_TEST(cGZSndEa_QueryInterface, 0xb146c1)
 {
     std::mt19937 rng(301);
-    QueryTest(ctx, "cGZSndEa::QueryInterface", 0xb146c1, cGZSndEa::kVTable, 48, offsetof(cGZSndEa, mRefCount),
-              [](uint8_t *o, uint32_t riid, void **pp) { return reinterpret_cast<cGZSndEa *>(o)->QueryInterface(riid, pp); },
+    QueryTest(ctx, "cGZSndEa::QueryInterface", 0xb146c1, kSndEaVTable, 48, kSndEaRefCount,
+              [](uint8_t *o, uint32_t riid, void **pp) { return reinterpret_cast<cGZSndEa *>(o)->cGZSndEa::QueryInterface(riid, pp); },
               rng);
 }
 
 DIFF_TEST(cGZSndEa_AddRef, 0xb14128)
 {
     std::mt19937 rng(302);
-    AddRefTest(ctx, "cGZSndEa::AddRef", 0xb14128, cGZSndEa::kVTable, 48, offsetof(cGZSndEa, mRefCount),
-               [](uint8_t *o) { return reinterpret_cast<cGZSndEa *>(o)->AddRef(); }, rng);
+    AddRefTest(ctx, "cGZSndEa::AddRef", 0xb14128, kSndEaVTable, 48, kSndEaRefCount,
+               [](uint8_t *o) { return reinterpret_cast<cGZSndEa *>(o)->cGZSndEa::AddRef(); }, rng);
 }
 
 DIFF_TEST(cGZSndEa_Release, 0xb14787)
 {
     std::mt19937 rng(303);
-    ReleaseTest(ctx, "cGZSndEa::Release", 0xb14787, cGZSndEa::kVTable, 48, 37, offsetof(cGZSndEa, mRefCount),
-                [](uint8_t *o) { return reinterpret_cast<cGZSndEa *>(o)->Release(); }, rng);
+    ReleaseTest(ctx, "cGZSndEa::Release", 0xb14787, kSndEaVTable, 48, 37, kSndEaRefCount,
+                [](uint8_t *o) { return reinterpret_cast<cGZSndEa *>(o)->cGZSndEa::Release(); }, rng);
 }

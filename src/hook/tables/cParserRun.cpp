@@ -1,6 +1,11 @@
 #include "hook/hooks.h"
 #include "gz/cBaseParser.h"
-#include "gz/CommandParserTables.h"
+#include "gz/ExpressionFunctionBase.h"
+
+#include <cstdint>
+
+// gzexpr::cExpressionFunction's constructor (an alias, src/gz/ExpressionFunctionBase.cpp).
+extern "C" const uint8_t gzexpr_cExpressionFunction_Constructor;
 
 // cBaseParser's run path (lane IH; src/gz/cParserRun.cpp). The face slots are reached through the vtordisp thunks of
 // every derived parser's vtable, which jump to these RVAs.
@@ -18,16 +23,16 @@ const HookSpec kHooks[] = {
     {"cBaseParser_Initialise", 0xb02880, 32, 0x14bd6ba6, IH_ADAPTER(Initialise)},
     {"cBaseParser_SetVariable", 0xb06450, 32, 0x39fb14b3, IH_ADAPTER(SetVariable)},
     {"nGZCommandParser_VariableTable_Insert", 0xafd050, 32, 0x90211f52, IH_ADAPTER(InsertVariable)},
+    // The expression functions' base (gz/ExpressionFunctionBase.h): every expression function in the image is built on
+    // the constructor and inherits QueryInterface, Release and the deleting destructor.
     {"nGZCommandParser_cExpressionFunction_Construct", 0xaf7840, 23, 0x393d8d9d,
-     MemberAddress(&nGZCommandParser::cExpressionFunction::Construct)},
-    // The cIExpressionFunction face's QueryInterface and Release and cExpressionFunction's deleting destructor (lane RS;
-    // src/gz/CommandParserTables.cpp): every expression function's table in the image inherits them, ours too.
+     const_cast<uint8_t *>(&gzexpr_cExpressionFunction_Constructor)},
     {"nGZCommandParser_cExpressionFunction_QueryInterface", 0xaf7c60, 32, 0x7ca7d0b6,
-     reinterpret_cast<void *>(&nGZCommandParser::cExpressionFunctionFace::FaceQueryInterface)},
+     reinterpret_cast<void *>(&gzexpr::cExpressionFunctionAdapters::QueryInterface)},
     {"nGZCommandParser_cExpressionFunction_Release", 0xaf7d80, 26, 0x15152e43,
-     reinterpret_cast<void *>(&nGZCommandParser::cExpressionFunctionFace::FaceRelease)},
+     reinterpret_cast<void *>(&gzexpr::cExpressionFunctionAdapters::Release)},
     {"nGZCommandParser_cExpressionFunction_vf1", 0xaf7a30, 32, 0x8d518f0b,
-     reinterpret_cast<void *>(&nGZCommandParser::cExpressionFunctionFace::BaseDeletingDestructor)},
+     reinterpret_cast<void *>(&gzexpr::cExpressionFunctionAdapters::DeletingDestructor)},
 };
 REGISTER_HOOKS(kHooks);
 

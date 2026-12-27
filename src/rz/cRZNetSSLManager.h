@@ -1,5 +1,6 @@
 #pragma once
 #include "rz/RZSystemServiceBase.h"
+#include "rz/cIGZNetSocket.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZString.h"
 
@@ -13,11 +14,16 @@
 // bytes. Game vtables (1.18.0.187): 0xe9df88 (+0, 18 slots), 0xe9dfd4 (+4, 13), 0xe9e00c (+8, 6); the constructor stores
 // 0xe9df40 (the interface's own) at +0 first.
 //
-// OpenSSL 0.9.7d is third-party library code statically linked into the image: we call it at its RVAs through
-// OriginalFunction (listed in the status entries' original_calls), never reimplement it.
+// The SSL is OpenSSL 0.9.7d, library code we link as the game does (the target ts2openssl, CMakeLists.txt). This product includes
+// software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/), and cryptographic software written
+// by Eric Young (eay@cryptsoft.com): Copyright (c) 1998-2004 The OpenSSL Project, Copyright (C) 1995-1998 Eric Young; the OpenSSL
+// License and the original SSLeay License are in the archive's LICENSE.
 
-struct ssl_ctx_st;     // OpenSSL SSL_CTX (opaque here)
-struct ssl_session_st; // OpenSSL SSL_SESSION; its reference count is the int at +0x9c (0.9.7's `references`)
+struct dh_st;             // OpenSSL's DH
+struct ssl_ctx_st;        // SSL_CTX
+struct ssl_session_st;    // SSL_SESSION
+struct x509_store_ctx_st; // X509_STORE_CTX
+struct CRYPTO_dynlock_value; // a lock made on demand; defined by OpenSSL's user, here a mutex
 
 // cIGZNetSSLManager (game vtable 0xe9df40, slots 3-17 _purecall).
 class cIGZNetSSLManager : public cIGZUnknown {
@@ -32,8 +38,8 @@ public:
     virtual bool Shutdown() = 0;
     virtual ssl_ctx_st *GetContext() = 0;           // slot 5
     virtual bool SetContext(ssl_ctx_st *context) = 0; // slot 6 (an Init after it uses this context): true
-    // slot 7: a new SSL stream socket (cRZNetStreamSSLSocket, 0xa4 bytes), counted once and told this manager.
-    virtual void *CreateSocket() = 0;
+    // slot 7: a new SSL stream socket (cRZNetStreamSSLSocket), counted once and told this manager.
+    virtual cIGZNetStreamSSLSocket *CreateSocket() = 0;
     virtual uint32_t GetMode() = 0;                  // slot 8: 1 client, 2 server, 3 both (the default once Init ran)
     virtual void SetMode(uint32_t mode) = 0;         // slot 9: modes above 4 become 3
     // slot 10: seed OpenSSL's generator with `length` bytes at `data`; without both, with the time, the process id and
@@ -84,10 +90,26 @@ struct Locks {
 
     static unsigned long __cdecl ThreadId();                                         // GetCurrentThreadId
     static void __cdecl Lock(int mode, int index, const char *file, int line);       // mode bit 0: lock, else unlock
-    static void *__cdecl CreateDynamic(const char *file, int line);                   // a malloc'd cell holding a mutex
-    static void __cdecl LockDynamic(int mode, void *lock, const char *file, int line);
-    static void __cdecl DestroyDynamic(void *lock, const char *file, int line);
+    static CRYPTO_dynlock_value *__cdecl CreateDynamic(const char *file, int line);
+    static void __cdecl LockDynamic(int mode, CRYPTO_dynlock_value *lock, const char *file, int line);
+    static void __cdecl DestroyDynamic(CRYPTO_dynlock_value *lock, const char *file, int line);
 };
+
+// 0xc64f6f: OpenSSL's verification callback: a certificate that failed is reported to the log. Its answer is OpenSSL's own.
+int __cdecl VerifyCertificate(int ok, x509_store_ctx_st *store);
+
+// The Diffie-Hellman parameters a server uses, read from two files the game does not ship.
+struct ServerParameters {
+    static dh_st *s512;  // of dh512.pem (the original's: 0x1103040)
+    static dh_st *s1024; // of dh1024.pem (0x1103044)
+
+    // 0xc64ee9: OpenSSL's callback: those of `keyLength` bits (any but 512: 1024), or null without the file.
+    static dh_st *__cdecl Get(ssl_st *ssl, int isExport, int keyLength);
+};
+
+// 0xc64812: whether the certificate of the connection's peer is `host`'s, by its alternative names or its common name. X509_V_OK, or
+// OpenSSL's code of what is wrong: X509_V_ERR_APPLICATION_VERIFICATION for another host's, or no certificate.
+long __cdecl CheckPeerName(ssl_st *ssl, const char *host);
 } // namespace netssl
 
 // The class in the standalone shape (docs/standalone-shape.md). The game's constructor 0xc644aa is hooked to
@@ -123,7 +145,7 @@ public:
     bool Shutdown() override;                                              // 0xc64d44
     ssl_ctx_st *GetContext() override;                                     // shared 0x147770 (+0x2c)
     bool SetContext(ssl_ctx_st *context) override;                         // shared_vf 0x471250
-    void *CreateSocket() override;                                         // 0xc645a1
+    cIGZNetStreamSSLSocket *CreateSocket() override;                       // 0xc645a1
     uint32_t GetMode() override;                                           // shared 0x15f390 (+0x28)
     void SetMode(uint32_t mode) override;                                  // 0xc64c1d
     void SeedRandom(const void *data, int32_t length) override;            // 0xc64bd2
@@ -141,19 +163,13 @@ public:
         OwnedString(const OwnedString &) = delete;
         OwnedString &operator=(const OwnedString &) = delete;
     };
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
 
     uint32_t mUnused20 = 0;           // +0x20 cleared by the constructor, read by nothing
     bool mInitialized = false;        // +0x24 Init finished (Shutdown has work to do)
     uint32_t mMode = 1;               // +0x28 1 client, 2 server, 3 both
     ssl_ctx_st *mContext = nullptr;   // +0x2c
     OwnedString mCertificateFile;     // +0x30 the CA file handed to SSL_CTX_load_verify_locations
-    OwnedLock mLock;                  // +0x50 the session cache (GetSession does not take it)
+    cRZCriticalSection mLock;                  // +0x50 the session cache (GetSession does not take it)
     netssl::SessionMap mSessions;     // +0x58
 };
 static_assert(sizeof(cRZNetSSLManager) == cRZNetSSLManager::kSize, "cRZNetSSLManager size");

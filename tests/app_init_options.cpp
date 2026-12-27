@@ -177,12 +177,42 @@ DIFF_TEST(AppInit_HasOptionBits, 0xb39490)
     Clear(ctx);
 }
 
+// 0xb394b0 (lane 261126f): the whole eax is compared. Indices 0..31 on masks with and without the bit, and 32..63 and
+// the top-bit values (BitMask's shift count is taken mod 32 by the image's shl).
+DIFF_TEST(AppInit_IsOptionSet, 0xb394b0)
+{
+    Setup();
+    using Fn = uint32_t(__cdecl *)(uint32_t);
+    Fn original = ctx.Original<Fn>(0xb394b0);
+    Fn ours = &appinit::IsOptionSet;
+    std::mt19937 rng(0xb394b0);
+    uint32_t yes = 0, no = 0;
+    for (int i = 0; i < 400; ++i) {
+        const uint32_t mask = (i % 7 == 0) ? 0xffffffffu : ((rng() >> (rng() % 32)) | 0x1000);
+        Install(ctx, mask);
+        uint32_t index;
+        switch (i % 4) {
+        case 0: index = rng() % 32; break;
+        case 1: index = 32 + rng() % 32; break;
+        case 2: index = (i & 8) ? 12 : 0x80000000u | (rng() % 64); break;
+        default: index = rng(); break;
+        }
+        const uint32_t a = original(index);
+        const uint32_t b = ours(index);
+        ++ctx.cases;
+        (a & 0xff ? yes : no)++;
+        if (a != b) ctx.Fail("mask %08x index %08x: original %08x, ours %08x", mask, index, a, b);
+    }
+    if (yes < 50 || no < 50) ctx.Fail("coverage: %u true, %u false", yes, no);
+    Clear(ctx);
+}
+
 DIFF_TEST(AppInit_ReadApplicationOptions, 0xc274e3)
 {
     Setup();
     using Fn = void(__fastcall *)(void *, void *);
     Fn original = ctx.Original<Fn>(0xc274e3);
-    Fn ours = &appinit::ReadApplicationOptions;
+    Fn ours = &appinit::AppInitAdapters::ReadApplicationOptions;
     uint32_t masks[] = {1, 0x1000, 0x1001, 0x80000001u, 0x7fffffffu, 0x3, 0x100, 0xffffffffu};
     for (uint32_t mask : masks)
         for (uint32_t responses : {0u, 0xffffffffu, 0x5u}) {

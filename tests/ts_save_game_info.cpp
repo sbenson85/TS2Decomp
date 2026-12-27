@@ -10,7 +10,7 @@
 // Set/Get/GetIndices over indices 0..12 and a few large ones (0x830972, atoi, parses them: "12" -> 12) compare the
 // results, the out-values and a dump of the whole set (key text, value type, payload or text and the text object's
 // reference count) after every step. Save / Load / Fill run against recording fakes (tests/ts_services_fixture.h):
-// the app service (GetServiceObject cell 0x10c9378), the resource manager, the property set's persist face and its
+// the app service (RZFramework cell 0x10c9378), the resource manager, the property set's persist face and its
 // key, the game-name object and the language service; the event logs and reference counts are compared. Fill's
 // cRZVersion is redirected on both sides (the original's 0x1c98d6 / 0x1c9b6d / 0x1c9901 and our appbase::cRZVersion
 // members) to fakes: the real one reads the executable's version resource through trapped imports.
@@ -24,12 +24,18 @@
 #include "gz/cGZPropertySet.h"
 #include "rz/cRZString.h"
 #include "ts/cTSSaveGameInfo.h"
+#include "game/vtable.h"
+#include "shape.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
+
+extern "C" const uint8_t ts2_cTSSaveGameInfo_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cTSSaveGameInfo_vftable=??_7cTSSaveGameInfo@@6B@")
 
 namespace {
 // The fakes' value words read by CaptureFakes: (fake index, a kind per value word: 'd' data, 'p' pointer).
@@ -39,7 +45,7 @@ using svcfx::Blob;
 using svcfx::F;
 using Info = cTSSaveGameInfo;
 
-constexpr uint32_t kServiceCell = 0x10c9378; // GetServiceObject's global
+constexpr uint32_t kServiceCell = 0x10c9378; // RZFramework's global
 constexpr uint32_t kLanguageCell = 0x10f51c8;
 
 // ---- the two sides ----------------------------------------------------------------------------------------------
@@ -48,47 +54,60 @@ struct Side {
     difftest::Context &ctx;
     bool orig;
 
-    void Construct(Info *i) { orig ? (void)ctx.Original<void *(__thiscall *)(void *)>(0xcd7a10)(i) : (void)i->Construct(); }
+    void Construct(Info *i) { orig ? (void)ctx.Original<void *(__thiscall *)(void *)>(0xcd7a10)(i) : (void)::new (i) Info(); }
     Info *Create() { return orig ? static_cast<Info *>(ctx.Original<void *(__cdecl *)()>(0xcd7aa0)()) : Info::Create(); }
-    void Destruct(Info *i) { orig ? ctx.Original<void(__thiscall *)(void *)>(0xcd7a30)(i) : i->Destruct(); }
+    void Destruct(Info *i) { orig ? ctx.Original<void(__thiscall *)(void *)>(0xcd7a30)(i) : i->Info::~Info(); }
     void *DeletingDestructor(Info *i, uint32_t f)
     {
-        return orig ? ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xcd7a80)(i, f) : i->DeletingDestructor(f);
+        return orig ? ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xcd7a80)(i, f)
+                    : VirtualCall<void *(__thiscall *)(void *, uint32_t), 12>(i, f);
     }
     uint32_t QI(Info *i, uint32_t iid, void **out)
     {
-        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0xcd8720)(i, iid, out) : i->QueryInterface(iid, out);
+        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void **)>(0xcd8720)(i, iid, out)
+                    : VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void **), 0>(i, iid, out);
     }
-    uint32_t Release(Info *i) { return orig ? ctx.Original<uint32_t(__thiscall *)(void *)>(0xcd8750)(i) : i->Release(); }
+    uint32_t Release(Info *i)
+    {
+        return orig ? ctx.Original<uint32_t(__thiscall *)(void *)>(0xcd8750)(i)
+                    : VirtualCall<uint32_t(__thiscall *)(void *), 2>(i);
+    }
     uint32_t Ensure(Info *i) { return orig ? ctx.Original<uint8_t(__thiscall *)(void *)>(0xcd7e30)(i) : i->EnsureProperties(); }
-    void Fill(Info *i) { orig ? ctx.Original<void(__thiscall *)(void *)>(0xcd7fa0)(i) : i->Fill(); }
+    void Fill(Info *i) { orig ? ctx.Original<void(__thiscall *)(void *)>(0xcd7fa0)(i) : VirtualCall<void(__thiscall *)(void *), 3>(i); }
     void SetUint32(Info *i, uint32_t k, uint32_t v)
     {
-        orig ? ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd8a50)(i, k, v) : i->SetUint32(k, v);
+        orig ? ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd8a50)(i, k, v)
+             : VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 4>(i, k, v);
     }
     void SetString(Info *i, uint32_t k, cIGZString *v)
     {
-        orig ? ctx.Original<void(__thiscall *)(void *, uint32_t, void *)>(0xcd88c0)(i, k, v) : i->SetString(k, v);
+        orig ? ctx.Original<void(__thiscall *)(void *, uint32_t, void *)>(0xcd88c0)(i, k, v)
+             : VirtualCall<void(__thiscall *)(void *, uint32_t, void *), 5>(i, k, v);
     }
     uint32_t GetUint32(Info *i, uint32_t k, uint32_t *o)
     {
-        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t *)>(0xcd7b10)(i, k, o) : i->GetUint32(k, o);
+        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t *)>(0xcd7b10)(i, k, o)
+                    : VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, uint32_t *), 6>(i, k, o);
     }
     uint32_t GetString(Info *i, uint32_t k, cIGZString *o)
     {
-        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void *)>(0xcd7c20)(i, k, o) : i->GetString(k, o);
+        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, void *)>(0xcd7c20)(i, k, o)
+                    : VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, void *), 7>(i, k, o);
     }
     void GetIndices(Info *i, Info::IndexList *o)
     {
-        orig ? ctx.Original<void(__thiscall *)(void *, void *)>(0xcd7d50)(i, o) : i->GetIndices(o);
+        orig ? ctx.Original<void(__thiscall *)(void *, void *)>(0xcd7d50)(i, o)
+             : VirtualCall<void(__thiscall *)(void *, void *), 8>(i, o);
     }
     uint32_t Save(Info *i, uint32_t g, uint32_t n)
     {
-        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd8770)(i, g, n) : i->Save(g, n);
+        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd8770)(i, g, n)
+                    : VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, uint32_t), 10>(i, g, n);
     }
     uint32_t Load(Info *i, uint32_t g, uint32_t n)
     {
-        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd7ed0)(i, g, n) : i->Load(g, n);
+        return orig ? ctx.Original<uint8_t(__thiscall *)(void *, uint32_t, uint32_t)>(0xcd7ed0)(i, g, n)
+                    : VirtualCall<uint8_t(__thiscall *)(void *, uint32_t, uint32_t), 11>(i, g, n);
     }
 };
 
@@ -287,6 +306,16 @@ void *__fastcall InfoDelete(Info *self, void *, uint32_t flags)
 }
 void *gInfoVT[13] = {nullptr, reinterpret_cast<void *>(&InfoAddRef), nullptr, nullptr, nullptr, nullptr, nullptr,
                      nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void *>(&InfoDelete)};
+const void *OursInfoVT()
+{
+    static void *table[13];
+    if (!table[0]) {
+        std::memcpy(table, &ts2_cTSSaveGameInfo_vftable, sizeof(table));
+        table[1] = reinterpret_cast<void *>(&InfoAddRef);
+        table[12] = reinterpret_cast<void *>(&InfoDelete);
+    }
+    return table;
+}
 
 } // namespace
 
@@ -294,20 +323,26 @@ void *gInfoVT[13] = {nullptr, reinterpret_cast<void *>(&InfoAddRef), nullptr, nu
 DIFF_TEST(SaveGameInfo_Lifetime, 0xcd7a10)
 {
     Side sides[2] = {{ctx, true}, {ctx, false}};
-    // Construct over the same random bytes.
+    // Construct over the same random bytes (normalising only the vtable word).
     for (uint32_t seed = 0; seed < 20; ++seed) {
         alignas(4) uint8_t raw[2][0x14];
         std::mt19937 rng(seed);
         for (auto &b : raw[0]) b = uint8_t(rng());
         std::memcpy(raw[1], raw[0], sizeof(raw[0]));
-        for (int s = 0; s < 2; ++s) sides[s].Construct(reinterpret_cast<Info *>(raw[s]));
+        for (int s = 0; s < 2; ++s) {
+            sides[s].Construct(reinterpret_cast<Info *>(raw[s]));
+            if (s == 1) vtpair::ToGameWords(raw[s], sizeof(Info));
+        }
         if (std::memcmp(raw[0], raw[1], sizeof(raw[0])) != 0) ctx.Fail("seed %u: Construct differs", seed);
         ++ctx.cases;
     }
     // Create: a constructed object of 0xc bytes.
     for (int s = 0; s < 2; ++s) {
         Info *made = sides[s].Create();
-        if (!made || made->mVTable != GameAddress<const void>(Info::kVTable) || made->mRefCount || made->mProperties)
+        const void *vt = nullptr;
+        std::memcpy(&vt, made, sizeof(vt));
+        const bool vtOk = vtpair::IsTableOf(vt, s == 0 ? vtpair::Side::Original : vtpair::Side::Ours, 0xeb9e08);
+        if (!made || !vtOk || made->mRefCount || made->mProperties)
             ctx.Fail("side %d: Create differs", s);
         ++ctx.cases;
         operator delete(made);
@@ -319,12 +354,14 @@ DIFF_TEST(SaveGameInfo_Lifetime, 0xcd7a10)
             Blob result[2];
             for (int s = 0; s < 2; ++s) {
                 svcfx::ResetAll();
-                Info info{};
-                info.mVTable = gInfoVT;
-                info.mRefCount = 4;
+                alignas(4) uint8_t raw[sizeof(Info)]{};
+                auto *info = reinterpret_cast<Info *>(raw);
+                const void *vt = s == 0 ? static_cast<const void *>(gInfoVT) : OursInfoVT();
+                std::memcpy(info, &vt, sizeof(vt));
+                info->mRefCount = 4;
                 void *out = reinterpret_cast<void *>(uintptr_t(0x1234));
-                const uint32_t r = sides[s].QI(&info, iid, nullOut ? nullptr : &out);
-                result[s] = {r & 0xff, out == &info ? 1u : svcfx::P(out)};
+                const uint32_t r = sides[s].QI(info, iid, nullOut ? nullptr : &out);
+                result[s] = {r & 0xff, out == info ? 1u : svcfx::P(out)};
                 result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());
             }
             svcfx::Same(ctx, result[0], result[1], "QueryInterface", iid);
@@ -334,11 +371,13 @@ DIFF_TEST(SaveGameInfo_Lifetime, 0xcd7a10)
         Blob result[2];
         for (int s = 0; s < 2; ++s) {
             svcfx::ResetAll();
-            Info info{};
-            info.mVTable = gInfoVT;
-            info.mRefCount = refs;
-            const uint32_t r = sides[s].Release(&info);
-            result[s] = {r, info.mRefCount};
+            alignas(4) uint8_t raw[sizeof(Info)]{};
+            auto *info = reinterpret_cast<Info *>(raw);
+            const void *vt = s == 0 ? static_cast<const void *>(gInfoVT) : OursInfoVT();
+            std::memcpy(info, &vt, sizeof(vt));
+            info->mRefCount = refs;
+            const uint32_t r = sides[s].Release(info);
+            result[s] = {r, info->mRefCount};
             result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());
         }
         svcfx::Same(ctx, result[0], result[1], "Release", refs);
@@ -350,10 +389,10 @@ DIFF_TEST(SaveGameInfo_Lifetime, 0xcd7a10)
             for (int s = 0; s < 2; ++s) {
                 svcfx::ResetAll();
                 auto *info = static_cast<Info *>(operator new(sizeof(Info)));
-                info->mVTable = nullptr;
+                sides[s].Construct(info);
                 info->mRefCount = 7;
                 info->mProperties = withSet ? reinterpret_cast<cGZPropertySetString *>(&F(2)) : nullptr;
-                Info copy{};
+                uint8_t copy[sizeof(Info)]{};
                 bool freed;
                 void *r;
                 {
@@ -362,21 +401,39 @@ DIFF_TEST(SaveGameInfo_Lifetime, 0xcd7a10)
                     rec.Stop();
                     freed = rec.Freed(info);
                 }
-                if (!freed) copy = *info;
+                if (!freed) {
+                    std::memcpy(copy, info, sizeof(Info));
+                    if (s == 1) vtpair::ToGameWords(copy, sizeof(Info));
+                }
+                const auto *copyInfo = reinterpret_cast<const Info *>(copy);
                 result[s] = {r == info, freed, uint32_t(F(2).refs)};
-                if (!freed) result[s].insert(result[s].end(), {svcfx::P(copy.mVTable), copy.mRefCount, svcfx::Norm(svcfx::P(copy.mProperties))});
+                if (!freed)
+                    result[s].insert(result[s].end(), {*reinterpret_cast<const uint32_t *>(copy), copyInfo->mRefCount,
+                                                       svcfx::Norm(svcfx::P(copyInfo->mProperties))});
                 result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());
                 if (!freed) operator delete(info);
                 // Destruct alone.
                 svcfx::ResetAll();
-                Info plain{nullptr, 3, withSet ? reinterpret_cast<cGZPropertySetString *>(&F(2)) : nullptr};
-                sides[s].Destruct(&plain);
-                result[s].insert(result[s].end(), {svcfx::P(plain.mVTable), plain.mRefCount, svcfx::Norm(svcfx::P(plain.mProperties)),
-                                                   uint32_t(F(2).refs)});
+                alignas(4) uint8_t plainRaw[sizeof(Info)]{};
+                auto *plain = reinterpret_cast<Info *>(plainRaw);
+                plain->mRefCount = 3;
+                plain->mProperties = withSet ? reinterpret_cast<cGZPropertySetString *>(&F(2)) : nullptr;
+                sides[s].Destruct(plain);
+                if (s == 1) vtpair::ToGameWords(plainRaw, sizeof(Info));
+                result[s].insert(result[s].end(), {*reinterpret_cast<const uint32_t *>(plainRaw), plain->mRefCount,
+                                                   svcfx::Norm(svcfx::P(plain->mProperties)), uint32_t(F(2).refs)});
                 result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());
             }
             svcfx::Same(ctx, result[0], result[1], "DeletingDestructor", flags * 2 + withSet);
         }
+    }
+    // Also exercise AddRef (slot 1, folded shared_vf_148fb0) through our vtable.
+    {
+        Info info;
+        info.mRefCount = 5;
+        const uint32_t r1 = VirtualCall<uint32_t(__thiscall *)(void *), 1>(&info);
+        if (r1 != 6 || info.mRefCount != 6) ctx.Fail("our AddRef slot 1 failed");
+        ++ctx.cases;
     }
 }
 
@@ -386,15 +443,16 @@ DIFF_TEST(SaveGameInfo_Properties, 0xcd8a50)
     svcfx::AllocatorScope allocator;
     Side sides[2] = {{ctx, true}, {ctx, false}};
     for (uint32_t seed = 0; seed < 300; ++seed) {
-        Info infos[2];
-        for (int s = 0; s < 2; ++s) infos[s].Construct();
+        alignas(4) uint8_t raw[2][sizeof(Info)]{};
+        Info *infos[2] = {reinterpret_cast<Info *>(raw[0]), reinterpret_cast<Info *>(raw[1])};
+        for (int s = 0; s < 2; ++s) sides[s].Construct(infos[s]);
         std::mt19937 rngs[2] = {std::mt19937(seed), std::mt19937(seed)};
         bool ok = true;
         for (int step = 0; step < 24 && ok; ++step) {
             Blob result[2];
             for (int s = 0; s < 2; ++s) {
                 std::mt19937 &rng = rngs[s];
-                Info *info = &infos[s];
+                Info *info = infos[s];
                 Side &side = sides[s];
                 Blob &r = result[s];
                 const uint32_t op = rng() % 7;
@@ -449,7 +507,8 @@ DIFF_TEST(SaveGameInfo_Properties, 0xcd8a50)
             }
             ok = svcfx::Same(ctx, result[0], result[1], "Properties", seed * 100 + step);
         }
-        for (Info &info : infos) ReleaseSet(&info);
+        for (Info *info : infos) ReleaseSet(info);
+        sides[1].Destruct(infos[1]);
     }
 }
 
@@ -480,14 +539,17 @@ DIFF_TEST(SaveGameInfo_SaveLoad, 0xcd8770)
             F(4).Set(3, "p", 0, &ResGetKey);
             F(4).Set(4, "p", 0, &ResSetKey);
             for (int i = 0; i < 4; ++i) F(4).value[2 + i] = rng() % 3 ? uint32_t(rng()) : 0u;
-            Info info{GameAddress<const void>(Info::kVTable), 1, nullptr};
+            alignas(4) uint8_t raw[sizeof(Info)]{};
+            auto *info = reinterpret_cast<Info *>(raw);
+            sides[s].Construct(info);
+            info->mRefCount = 1;
             const bool withSet = rng() % 5 != 0;
-            info.mProperties = withSet ? reinterpret_cast<cGZPropertySetString *>(&F(2)) : nullptr;
+            info->mProperties = withSet ? reinterpret_cast<cGZPropertySetString *>(&F(2)) : nullptr;
             const uint32_t group = rng() % 2 ? uint32_t(rng()) : 0u, instance = rng() % 3;
             const bool load = rng() % 2;
             if (!load && !withSet) continue; // Save would build a real set: covered by Fill below
-            uint32_t r = load ? sides[s].Load(&info, group, instance) : sides[s].Save(&info, group, instance);
-            result[s] = {load, r & 0xff, svcfx::Norm(svcfx::P(info.mProperties))};
+            uint32_t r = load ? sides[s].Load(info, group, instance) : sides[s].Save(info, group, instance);
+            result[s] = {load, r & 0xff, svcfx::Norm(svcfx::P(info->mProperties))};
             result[s].insert(result[s].end(), svcfx::gEv.begin(), svcfx::gEv.end());
             svcfx::CaptureFakes(result[s], kValueKinds);
         }
@@ -525,21 +587,22 @@ DIFF_TEST(SaveGameInfo_Fill, 0xcd7fa0)
             F(6).Set(7, 0, rng() % 2 ? uint32_t(rng() % 20) : uint32_t(rng()));
             gVersionText = versions[rng() % 3];
             gVersionResult = rng() % 2;
-            Info info;
-            info.Construct();
+            alignas(4) uint8_t raw[sizeof(Info)]{};
+            auto *info = reinterpret_cast<Info *>(raw);
+            sides[s].Construct(info);
             if (rng() % 3 == 0) {
                 // A set that already holds an index.
                 cRZString text;
                 text.Construct("old");
-                info.SetString(1, text.AsInterface());
+                info->SetString(1, text.AsInterface());
                 text.Destruct();
                 svcfx::gEv.clear();
             }
-            sides[s].Fill(&info);
+            sides[s].Fill(info);
             result[s] = svcfx::gEv;
-            DumpSet(result[s], &info);
+            DumpSet(result[s], info);
             svcfx::CaptureFakes(result[s]);
-            ReleaseSet(&info);
+            ReleaseSet(info);
         }
         svcfx::Same(ctx, result[0], result[1], "Fill", seed);
     }

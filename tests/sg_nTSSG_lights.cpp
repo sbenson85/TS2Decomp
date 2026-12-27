@@ -194,7 +194,14 @@ uint32_t SunVisibility(Fake &self, const uint32_t *)
     return Bits(kValues[(self.value[0]++ + self.value[1]) % 9]);
 }
 uint32_t ObjectSlot48(Fake &self, const uint32_t *) { return self.value[0]; }
-uint32_t ObjectPlacement(Fake &, const uint32_t *) { return P(gPlacement); }
+// GetWorldTransform (slot 54, ret 4) writes the seven floats of the transform into the caller's buffer and returns it, as
+// the game's nodes do; the original and ours both read the buffer they handed in.
+uint32_t ObjectPlacement(Fake &, const uint32_t *a)
+{
+    float *out = reinterpret_cast<float *>(uintptr_t(a[0]));
+    std::memcpy(out, gPlacement, sizeof(float) * 7);
+    return P(out);
+}
 uint32_t BoneSet(Fake &, const uint32_t *) { return P(gBoneSet); }
 
 // The world DB: floors by level (value[0]'s bits), elevations by level (value[2] + 3 * level), the top level value[1],
@@ -568,7 +575,7 @@ void NoteParams(cIStandardLight *s, Kind kind, bool fed, std::mt19937 &rng)
     for (float &p : params) p = -7.0f;
     const uint32_t item = FillItem(rng);
     if ((kind == kAmbientMap || kind == kHeightMap) && !fed) return drawfx::Note("params skipped", 1u);
-    s->GetParams(params, item);
+    s->GetParams(params, reinterpret_cast<const ShaderFrame *>(item));
     NoteFloats("params", params, 9);
 }
 

@@ -1,7 +1,6 @@
 #include "rz/cRZFile.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
 #include "rz/RZTextConvert.h"
 #include "rz/WinApiTables.h"
 
@@ -11,18 +10,14 @@
 #include <cstring>
 #include <new>
 
-namespace {
+// Our vtable under a C name (cRZFile::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZFile_vftable=??_7cRZFile@@6B@")
+#pragma comment(linker, "/alternatename:_cRZFile_Constructor=??0cRZFile@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZFile_PathConstructor=??0cRZFile@@QAE@PBD@Z")
+#pragma comment(linker, "/alternatename:_cRZFile_StringConstructor=??0cRZFile@@QAE@ABVcIGZString@@@Z")
+#pragma comment(linker, "/alternatename:_cRZFile_Destructor=??1cRZFile@@UAE@XZ")
 
-// Slot numbers of cIGZFile calls the original makes through the vtable.
-constexpr int kSlotAddRef = 1;
-constexpr int kSlotSeek = 13;
-constexpr int kSlotReadWithCount = 15;
-constexpr int kSlotWriteWithCount = 17;
-constexpr int kSlotDeletingDestructor = 33;
-// cIGZString slots used on path arguments.
-constexpr int kStringSlotFromChar = 3;
-constexpr int kStringSlotData = 6;
-constexpr int kStringSlotStrlen = 7;
+namespace {
 
 HANDLE Handle(void *h)
 {
@@ -34,7 +29,7 @@ HANDLE Handle(void *h)
 uint32_t BufferSize(int32_t requested)
 {
     uint32_t size = static_cast<uint32_t>(requested != -1 ? requested : 0) & ~1u;
-    if (size - 1 <= 2) return 4;
+    if (size == 2) return 4;
     return size > cRZFile::kMaxBufferSize ? cRZFile::kMaxBufferSize : size;
 }
 
@@ -42,67 +37,19 @@ uint32_t BufferSize(int32_t requested)
 
 // Construction and destruction ------------------------------------------------------------------
 
-namespace {
+// The other members start from their initializers in the header (all zero, mError kErrorNone).
+cRZFile::cRZFile() : mHandle(INVALID_HANDLE_VALUE) {}
 
-void InitFields(cRZFile *f)
+cRZFile::cRZFile(const char *path) : mHandle(INVALID_HANDLE_VALUE)
 {
-    f->mVTable = cRZFile::VTable();
-    f->mHandle = INVALID_HANDLE_VALUE;
-    f->mError = cRZFile::kErrorNone;
-    f->mOpen = false;
-    f->mLengthCached = false;
-    f->mAccess = f->mCreation = f->mSharing = 0;
-    f->mRefCount = 0;
-    f->mUnknownString.Construct();
-    f->mCachedLength = 0;
-    f->mPosition = f->mFilePosition = 0;
-    f->mReadBufferSize = 0;
-    new (&f->mReadBuffer) std::vector<char>();
-    f->mReadBufferStart = f->mReadBufferLength = 0;
-    f->mWriteBufferSize = 0;
-    new (&f->mWriteBuffer) std::vector<char>();
-    f->mWriteBufferStart = f->mWriteBufferLength = 0;
-}
-
-} // namespace
-
-cRZFile *cRZFile::Construct(const cIGZString &path)
-{
-    mPath.Construct(path);
-    InitFields(this);
-    return this;
-}
-
-cRZFile *cRZFile::Construct(const char *path)
-{
-    mPath.Construct();
-    InitFields(this);
     if (path) mPath.mString.assign(path);
-    return this;
 }
 
-cRZFile *cRZFile::Construct()
-{
-    mPath.Construct();
-    InitFields(this);
-    return this;
-}
+cRZFile::cRZFile(const cIGZString &path) : mPath(path), mHandle(INVALID_HANDLE_VALUE) {}
 
-void cRZFile::Destruct()
+cRZFile::~cRZFile()
 {
-    mVTable = VTable();
-    if (mOpen) Close(); // a direct call in the original, not through the vtable
-    mWriteBuffer.~vector();
-    mReadBuffer.~vector();
-    mUnknownString.Destruct();
-    mPath.Destruct();
-}
-
-cRZFile *cRZFile::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cRZFile));
-    return this;
+    if (mOpen) cRZFile::Close(); // a direct call in the original, not through the vtable
 }
 
 // cIGZUnknown ------------------------------------------------------------------------------------
@@ -111,7 +58,7 @@ bool cRZFile::QueryInterface(uint32_t riid, void **ppvObj)
 {
     if (riid != kGZIID_cIGZFile && riid != kGZIID_cIGZUnknown) return false;
     *ppvObj = this;
-    VirtualCall<uint32_t(__thiscall *)(void *), kSlotAddRef>(this);
+    AddRef();
     return true;
 }
 
@@ -123,7 +70,7 @@ uint32_t cRZFile::AddRef()
 uint32_t cRZFile::Release()
 {
     if (mRefCount > 1) return --mRefCount;
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), kSlotDeletingDestructor>(this, 1);
+    delete this;
     return 0;
 }
 
@@ -159,7 +106,8 @@ bool cRZFile::FlushWriteBuffer()
         position = mFilePosition + static_cast<int32_t>(written);
         mWriteBufferLength = 0;
     } else {
-        // The original records no error here; it re-reads the OS position and drops the buffer.
+        // The original records no error here (the result says it failed); it re-reads the OS position and drops the
+        // buffer.
         position = static_cast<int32_t>(SetFilePointer(Handle(mHandle), 0, nullptr, FILE_CURRENT));
         mWriteBufferLength = 0;
     }
@@ -244,6 +192,8 @@ bool cRZFile::BufferedWrite(const void *src, int32_t length)
 bool cRZFile::Close()
 {
     if (!mOpen) return false;
+    // ORIGINAL-BUG: a failed flush of the pending writes is ignored (and records no error), so their bytes are lost
+    // while Close still answers true; a failed CloseHandle only records its error (0x1c0faa).
     FlushWriteBuffer();
     ClearReadBuffer();
     ClearWriteBuffer();
@@ -263,7 +213,7 @@ int32_t cRZFile::Position() const
 
 uint32_t cRZFile::Length()
 {
-    if (!mOpen) return LengthOfPath(*mPath.AsInterface());
+    if (!mOpen) return LengthOfPath(mPath);
     if (mLengthCached) return mCachedLength;
     DWORD length = GetFileSize(Handle(mHandle), nullptr);
     if (length == INVALID_FILE_SIZE) {
@@ -295,22 +245,22 @@ bool cRZFile::SetLength(uint32_t length)
 
 int32_t cRZFile::SeekToBegin()
 {
-    return VirtualCall<int32_t(__thiscall *)(void *, int32_t, uint32_t), kSlotSeek>(this, 0, 0);
+    return Seek(0, 0);
 }
 
 int32_t cRZFile::SeekToEnd()
 {
-    return VirtualCall<int32_t(__thiscall *)(void *, int32_t, uint32_t), kSlotSeek>(this, 0, 2);
+    return Seek(0, 2);
 }
 
 int32_t cRZFile::SeekToRelativePosition(int32_t offset)
 {
-    return VirtualCall<int32_t(__thiscall *)(void *, int32_t, uint32_t), kSlotSeek>(this, offset, 1);
+    return Seek(offset, 1);
 }
 
 int32_t cRZFile::SeekToPosition(int32_t position)
 {
-    return VirtualCall<int32_t(__thiscall *)(void *, int32_t, uint32_t), kSlotSeek>(this, position, 0);
+    return Seek(position, 0);
 }
 
 int32_t cRZFile::Seek(int32_t offset, uint32_t origin)
@@ -344,7 +294,7 @@ int32_t cRZFile::Seek(int32_t offset, uint32_t origin)
 bool cRZFile::Read(void *dst, uint32_t length)
 {
     uint32_t count = length;
-    if (!VirtualCall<bool(__thiscall *)(void *, void *, uint32_t &), kSlotReadWithCount>(this, dst, count)) return false;
+    if (!ReadWithCount(dst, count)) return false;
     return count == length;
 }
 
@@ -356,8 +306,10 @@ bool cRZFile::ReadWithCount(void *dst, uint32_t &length)
     uint32_t remaining = length;
 
     if (mReadBufferSize == 0) {
-        // The original passes &length as the byte count out-parameter.
-        BOOL ok = ReadFile(Handle(mHandle), dst, remaining, reinterpret_cast<DWORD *>(&length), nullptr);
+        // The count read comes back in `length` (the original passes its address as ReadFile's count).
+        DWORD read = length;
+        BOOL ok = ReadFile(Handle(mHandle), dst, remaining, &read, nullptr);
+        length = read;
         if (ok) {
             mFilePosition += static_cast<int32_t>(length);
         } else {
@@ -414,7 +366,7 @@ bool cRZFile::ReadWithCount(void *dst, uint32_t &length)
 bool cRZFile::Write(const void *src, uint32_t length)
 {
     uint32_t count = length;
-    if (!VirtualCall<bool(__thiscall *)(void *, const void *, uint32_t &), kSlotWriteWithCount>(this, src, count)) return false;
+    if (!WriteWithCount(src, count)) return false;
     return count == length;
 }
 
@@ -430,7 +382,10 @@ bool cRZFile::WriteWithCount(const void *src, uint32_t &length)
         mPosition += static_cast<int32_t>(length);
         return ok;
     }
-    BOOL ok = WriteFile(Handle(mHandle), src, length, reinterpret_cast<DWORD *>(&length), nullptr);
+    // The count written comes back in `length` (the original passes its address as WriteFile's count).
+    DWORD written = length;
+    BOOL ok = WriteFile(Handle(mHandle), src, length, &written, nullptr);
+    length = written;
     if (ok) {
         mFilePosition += static_cast<int32_t>(length);
     } else {
@@ -456,7 +411,7 @@ bool cRZFile::SysFlush()
 
 void cRZFile::GetPath(cIGZString &out) const
 {
-    VirtualCall<void(__thiscall *)(void *, const char *, uint32_t), kStringSlotFromChar>(&out, mPath.mString.c_str(), static_cast<uint32_t>(mPath.mString.size()));
+    out.FromChar(mPath.mString.c_str(), static_cast<uint32_t>(mPath.mString.size()));
 }
 
 void cRZFile::SetPath(const char *path)
@@ -466,9 +421,8 @@ void cRZFile::SetPath(const char *path)
 
 void cRZFile::SetPath(const cIGZString &path)
 {
-    void *p = const_cast<cIGZString *>(&path);
-    uint32_t length = VirtualCall<uint32_t(__thiscall *)(void *), kStringSlotStrlen>(p);
-    const char *data = VirtualCall<const char *(__thiscall *)(void *), kStringSlotData>(p);
+    uint32_t length = path.Strlen();
+    const char *data = path.Data();
     mPath.mString.assign(data, length);
 }
 
@@ -485,6 +439,8 @@ uintptr_t cRZFile::GetBuffering(int32_t *read, int32_t *write) const
 {
     *read = static_cast<int32_t>(mReadBufferSize);
     *write = static_cast<int32_t>(mWriteBufferSize);
+    // ORIGINAL-BUG: 0x1c1a4d sets no result (its last `mov eax, [esp+8]` loads `write` for the store, then `ret 8`), and
+    // callers test al: the result is the write pointer's word, so its low byte decides "true". Kept for those callers.
     return reinterpret_cast<uintptr_t>(write);
 }
 
@@ -506,15 +462,10 @@ bool cRZFile::SetBuffering(int32_t readSize, int32_t writeSize)
 
 namespace {
 
-constexpr int kSlotIsOpen = 4;
-constexpr int kSlotClose = 5;
-constexpr int kSlotGetPath = 25;
-constexpr int kStringSlotAssign = 16;
-
 // The game's table of wide file functions, filled in at startup when they're available.
 template <typename Fn> Fn WideFunction(rz::Proc rz::WideFileFunctions::*field)
 {
-    return reinterpret_cast<Fn>(ts2_rva_10cb5e0.*field);
+    return reinterpret_cast<Fn>(rz::WideFileTable().*field);
 }
 using CreateFileWFn = HANDLE(WINAPI *)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CopyFileWFn = BOOL(WINAPI *)(LPCWSTR, LPCWSTR, BOOL);
@@ -529,20 +480,17 @@ constexpr auto kFindFirstFileW = &rz::WideFileFunctions::findFirstFile;
 constexpr auto kDeleteFileW = &rz::WideFileFunctions::deleteFile;
 constexpr auto kGetFileAttributesW = &rz::WideFileFunctions::getFileAttributes;
 
-const wchar_t *Wide(const std::u16string &s)
+// The UTF-16 units as the Win32 wide type (both 16 bits on Win32; copied by value, not viewed through another type).
+std::wstring Wide(const std::u16string &s)
 {
-    return reinterpret_cast<const wchar_t *>(s.c_str());
+    return std::wstring(s.begin(), s.end());
 }
 
 // UTF-16 form of a path (the original's 0x1c2ad8 into a local).
 struct WidePath {
-    alignas(std::u16string) unsigned char storage[sizeof(std::u16string)];
-    std::u16string *str;
-    explicit WidePath(const cIGZString &path) : str(RZText::ToUtf16(reinterpret_cast<std::u16string *>(storage), path)) {}
-    ~WidePath() { str->~basic_string(); }
-    WidePath(const WidePath &) = delete;
-    WidePath &operator=(const WidePath &) = delete;
-    const wchar_t *c_str() const { return Wide(*str); }
+    std::wstring str;
+    explicit WidePath(const cIGZString &path) : str(Wide(RZText::ToUtf16(path))) {}
+    const wchar_t *c_str() const { return str.c_str(); }
 };
 
 // ANSI form of a path: a local cRZString converted to the system code page.
@@ -550,23 +498,14 @@ struct AnsiPath {
     cRZString text;
     explicit AnsiPath(const cIGZString &path)
     {
-        text.Construct();
-        RZText::ConvertStringToString(path, *text.AsInterface(), RZText::kSystemCodePage);
+        // ORIGINAL-BUG: a failed conversion is not noticed; the path used is what was converted before it stopped
+        // (the ...A branch only, without the wide function table; 0x1c285d and the other path operations).
+        RZText::ConvertStringToString(path, text, RZText::kSystemCodePage);
     }
-    ~AnsiPath() { text.Destruct(); }
     AnsiPath(const AnsiPath &) = delete;
     AnsiPath &operator=(const AnsiPath &) = delete;
     const char *c_str() const { return text.mString.c_str(); }
 };
-
-bool IsOpenSlot(cRZFile *f)
-{
-    return VirtualCall<bool(__thiscall *)(void *), kSlotIsOpen>(f);
-}
-void CloseSlot(cRZFile *f)
-{
-    VirtualCall<bool(__thiscall *)(void *), kSlotClose>(f);
-}
 
 // COM entry points looked up in Ole32.dll by the shortcut resolvers.
 struct Ole32 {
@@ -644,7 +583,7 @@ bool cRZFile::MovePath(const cIGZString &from, const cIGZString &to)
 
 bool cRZFile::CopyPath(const cIGZString &from, const cIGZString &to, uint8_t overwrite)
 {
-    BOOL failIfExists = overwrite ^ 1;
+    BOOL failIfExists = overwrite ^ 1; // overwrite is a flag: 0 or 1 (as the original computes it, for other values too)
     if (auto copy = WideFunction<CopyFileWFn>(kCopyFileW)) {
         WidePath wideTo(to);
         WidePath wideFrom(from);
@@ -657,23 +596,23 @@ bool cRZFile::CopyPath(const cIGZString &from, const cIGZString &to, uint8_t ove
 
 bool cRZFile::Exists()
 {
-    bool exists = PathExists(*mPath.AsInterface());
+    bool exists = PathExists(mPath);
     if (!exists) SetErrorFromLastError();
     return exists;
 }
 
 bool cRZFile::Remove()
 {
-    if (IsOpenSlot(this)) CloseSlot(this);
+    if (IsOpen()) Close();
     BOOL ok;
     if (auto deleteFile = WideFunction<DeleteFileWFn>(kDeleteFileW)) {
         {
-            WidePath wide(*mPath.AsInterface());
+            WidePath wide(mPath);
             ok = deleteFile(wide.c_str());
         }
         if (!ok) SetErrorFromLastError();
     } else {
-        AnsiPath ansi(*mPath.AsInterface());
+        AnsiPath ansi(mPath);
         ok = DeleteFileA(ansi.c_str());
         if (!ok) SetErrorFromLastError();
     }
@@ -682,28 +621,28 @@ bool cRZFile::Remove()
 
 bool cRZFile::Rename(const cIGZString &newPath)
 {
-    if (IsOpenSlot(this)) CloseSlot(this);
-    bool ok = MovePath(*mPath.AsInterface(), newPath);
+    if (IsOpen()) Close();
+    bool ok = MovePath(mPath, newPath);
     if (!ok) SetErrorFromLastError();
-    VirtualCall<void *(__thiscall *)(void *, const cIGZString &), kStringSlotAssign>(&mPath, newPath);
+    // ORIGINAL-BUG: the path is changed even when the move failed, so the object names a file that is not there (0x1c3015).
+    mPath = newPath;
     return ok;
 }
 
-bool cRZFile::Copy(const void *sourceFile, uint8_t overwrite)
+bool cRZFile::Copy(const cIGZFile *sourceFile, uint8_t overwrite)
 {
-    void *source = const_cast<void *>(sourceFile);
-    const cIGZString *sourcePath = VirtualCall<const cIGZString *(__thiscall *)(void *), kSlotGetPath>(source);
-    cRZString temp;
-    temp.Construct(*sourcePath);
-    bool ok = CopyPath(*temp.AsInterface(), *mPath.AsInterface(), overwrite);
-    temp.Destruct();
+    bool ok;
+    {
+        cRZString sourcePath(*sourceFile->GetPath());
+        ok = CopyPath(sourcePath, mPath, overwrite);
+    }
     if (!ok) SetErrorFromLastError();
     return ok;
 }
 
 bool cRZFile::Copy(const cIGZString &sourcePath, uint8_t overwrite)
 {
-    bool ok = CopyPath(sourcePath, *mPath.AsInterface(), overwrite);
+    bool ok = CopyPath(sourcePath, mPath, overwrite);
     if (!ok) SetErrorFromLastError();
     return ok;
 }
@@ -711,22 +650,25 @@ bool cRZFile::Copy(const cIGZString &sourcePath, uint8_t overwrite)
 bool cRZFile::ResolveShortcutW(const std::u16string &path, std::u16string *target)
 {
     size_t dot = path.rfind(u'.');
-    if (dot == std::u16string::npos || _wcsicmp(Wide(path) + dot, L".lnk") != 0) return false;
+    const std::wstring widePath = Wide(path);
+    if (dot == std::u16string::npos || _wcsicmp(widePath.c_str() + dot, L".lnk") != 0) return false;
     bool resolved = false;
     Ole32 ole;
     if (!ole.Load()) return false;
     if (ole.Usable() && ole.coInitialize(nullptr) >= 0) {
-        IShellLinkW *link = nullptr;
-        if (ole.coCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkW, reinterpret_cast<void **>(&link)) >= 0) {
-            IPersistFile *file = nullptr;
-            if (link->QueryInterface(kIidPersistFile, reinterpret_cast<void **>(&file)) >= 0) {
+        void *rawLink = nullptr;
+        if (ole.coCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkW, &rawLink) >= 0) {
+            IShellLinkW *link = static_cast<IShellLinkW *>(rawLink);
+            void *rawFile = nullptr;
+            if (link->QueryInterface(kIidPersistFile, &rawFile) >= 0) {
+                IPersistFile *file = static_cast<IPersistFile *>(rawFile);
                 wchar_t buffer[MAX_PATH + 1] = {};
                 WIN32_FIND_DATAW data;
-                if (file->Load(Wide(path), 0) >= 0 && link->Resolve(nullptr, SLR_NO_UI) >= 0
+                if (file->Load(widePath.c_str(), 0) >= 0 && link->Resolve(nullptr, SLR_NO_UI) >= 0
                     && link->GetPath(buffer, MAX_PATH + 1, &data, 0) == S_OK) {
                     size_t length = 0;
                     while (buffer[length]) ++length;
-                    target->assign(reinterpret_cast<const char16_t *>(buffer), length);
+                    target->assign(buffer, buffer + length); // each wchar_t unit as a char16_t
                     resolved = true;
                 }
                 file->Release();
@@ -747,10 +689,12 @@ int32_t cRZFile::ResolveShortcutA(const char *path, char *target, int32_t target
     if (!ole.Load()) return -1;
     int32_t result = 0;
     if (ole.Usable() && ole.coInitialize(nullptr) >= 0) {
-        IShellLinkA *link = nullptr;
-        if (ole.coCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkA, reinterpret_cast<void **>(&link)) >= 0) {
-            IPersistFile *file = nullptr;
-            if (link->QueryInterface(kIidPersistFile, reinterpret_cast<void **>(&file)) >= 0) {
+        void *rawLink = nullptr;
+        if (ole.coCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkA, &rawLink) >= 0) {
+            IShellLinkA *link = static_cast<IShellLinkA *>(rawLink);
+            void *rawFile = nullptr;
+            if (link->QueryInterface(kIidPersistFile, &rawFile) >= 0) {
+                IPersistFile *file = static_cast<IPersistFile *>(rawFile);
                 int count = lstrlenA(path) + 1;
                 auto *wide = static_cast<wchar_t *>(::operator new[](static_cast<size_t>(count) * 2));
                 MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, path, count, wide, count);
@@ -774,8 +718,9 @@ int32_t cRZFile::ResolveShortcutA(const char *path, char *target, int32_t target
 
 bool cRZFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
 {
-    if (IsOpenSlot(this)) return true;
-    DWORD desiredAccess = access << 31;
+    if (IsOpen()) return true;
+    DWORD desiredAccess = 0;
+    if (access & 1) desiredAccess |= GENERIC_READ;
     if (access & 2) desiredAccess |= GENERIC_WRITE;
     DWORD shareMode = (sharing & 2) ? 3 : (sharing & 1);
     DWORD disposition;
@@ -789,12 +734,12 @@ bool cRZFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
     }
 
     if (auto createFile = WideFunction<CreateFileWFn>(kCreateFileW)) {
-        WidePath wide(*mPath.AsInterface());
+        std::u16string path = RZText::ToUtf16(mPath);
         std::u16string target;
-        if (ResolveShortcutW(*wide.str, &target)) wide.str->swap(target);
-        mHandle = createFile(wide.c_str(), desiredAccess, shareMode, nullptr, disposition, 0, nullptr);
+        if (ResolveShortcutW(path, &target)) path.swap(target);
+        mHandle = createFile(Wide(path).c_str(), desiredAccess, shareMode, nullptr, disposition, 0, nullptr);
     } else {
-        AnsiPath ansi(*mPath.AsInterface());
+        AnsiPath ansi(mPath);
         char target[MAX_PATH];
         int32_t resolved = ResolveShortcutA(ansi.c_str(), target, MAX_PATH);
         const char *name = resolved != 0 && resolved != -1 ? target : ansi.c_str();
@@ -806,6 +751,7 @@ bool cRZFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
     }
     mOpen = true;
     // Creating over an existing file succeeds with ERROR_ALREADY_EXISTS, recorded as busy.
+    // ORIGINAL-BUG: when there was no file, the success's last error (0) is recorded instead, replacing kErrorNone (0x1c285d).
     if (disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS) SetErrorFromLastError();
     mAccess = access;
     mCreation = creation;
@@ -819,72 +765,97 @@ bool cRZFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
     return true;
 }
 
-// Our vtable's slots (rzface::cRZFile, the header): each runs the cRZFile member of the same name, inlined where it is
-// defined in this file.
-namespace rzface {
+// The game's RVAs (the header): each runs the member qualified.
+using A = cRZFileAdapters;
 
-namespace {
-::cRZFile *Self(cRZFile *face) { return reinterpret_cast<::cRZFile *>(face); }
-const ::cRZFile *Self(const cRZFile *face) { return reinterpret_cast<const ::cRZFile *>(face); }
-} // namespace
-
-bool cRZFile::QueryInterface(uint32_t riid, void **ppvObj) { [[msvc::forceinline_calls]] return Self(this)->QueryInterface(riid, ppvObj); }
-uint32_t cRZFile::AddRef() { return Self(this)->AddRef(); }
-uint32_t cRZFile::Release() { [[msvc::forceinline_calls]] return Self(this)->Release(); }
-bool cRZFile::Open(uint32_t access, uint32_t creation, uint32_t sharing)
+A::Self *__fastcall A::Construct(Self *self, void *) { return ::new (self) Self(); }
+A::Self *__fastcall A::ConstructChar(Self *self, void *, const char *path) { return ::new (self) Self(path); }
+A::Self *__fastcall A::ConstructString(Self *self, void *, const cIGZString &path) { return ::new (self) Self(path); }
+void __fastcall A::Destructor(Self *self, void *) { [[msvc::forceinline_calls]] self->Self::~Self(); }
+A::Self *__fastcall A::DeletingDestructor(Self *self, void *, uint32_t flags)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Open(access, creation, sharing);
+    self->Self::~Self();
+    if (flags & 1) ::operator delete(self, sizeof(Self));
+    return self;
 }
-bool cRZFile::IsOpen() const { return Self(this)->IsOpen(); }
-bool cRZFile::Close() { [[msvc::forceinline_calls]] return Self(this)->Close(); }
-int32_t cRZFile::Position() const { return Self(this)->Position(); }
-uint32_t cRZFile::Length() { [[msvc::forceinline_calls]] return Self(this)->Length(); }
-bool cRZFile::SetLength(uint32_t length) { [[msvc::forceinline_calls]] return Self(this)->SetLength(length); }
-int32_t cRZFile::SeekToBegin() { [[msvc::forceinline_calls]] return Self(this)->SeekToBegin(); }
-int32_t cRZFile::SeekToEnd() { [[msvc::forceinline_calls]] return Self(this)->SeekToEnd(); }
-int32_t cRZFile::SeekToRelativePosition(int32_t offset)
+bool __fastcall A::QueryInterface(Self *self, void *, uint32_t riid, void **ppvObj)
 {
-    [[msvc::forceinline_calls]] return Self(this)->SeekToRelativePosition(offset);
+    [[msvc::forceinline_calls]] return self->Self::QueryInterface(riid, ppvObj);
 }
-int32_t cRZFile::SeekToPosition(int32_t position) { [[msvc::forceinline_calls]] return Self(this)->SeekToPosition(position); }
-int32_t cRZFile::Seek(int32_t offset, uint32_t origin) { [[msvc::forceinline_calls]] return Self(this)->Seek(offset, origin); }
-bool cRZFile::Read(void *dst, uint32_t length) { [[msvc::forceinline_calls]] return Self(this)->Read(dst, length); }
-bool cRZFile::ReadWithCount(void *dst, uint32_t &length) { [[msvc::forceinline_calls]] return Self(this)->ReadWithCount(dst, length); }
-bool cRZFile::Write(const void *src, uint32_t length) { [[msvc::forceinline_calls]] return Self(this)->Write(src, length); }
-bool cRZFile::WriteWithCount(const void *src, uint32_t &length)
+uint32_t __fastcall A::AddRef(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::AddRef(); }
+uint32_t __fastcall A::Release(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Release(); }
+bool __fastcall A::Open(Self *self, void *, uint32_t access, uint32_t creation, uint32_t sharing)
 {
-    [[msvc::forceinline_calls]] return Self(this)->WriteWithCount(src, length);
+    [[msvc::forceinline_calls]] return self->Self::Open(access, creation, sharing);
 }
-bool cRZFile::Flush() { [[msvc::forceinline_calls]] return Self(this)->Flush(); }
-bool cRZFile::SysFlush() { [[msvc::forceinline_calls]] return Self(this)->SysFlush(); }
-bool cRZFile::Remove() { [[msvc::forceinline_calls]] return Self(this)->Remove(); }
-bool cRZFile::Rename(const cIGZString &newPath) { [[msvc::forceinline_calls]] return Self(this)->Rename(newPath); }
-bool cRZFile::Exists() { [[msvc::forceinline_calls]] return Self(this)->Exists(); }
-bool cRZFile::Copy(const cIGZString &sourcePath, uint8_t overwrite)
+bool __fastcall A::Close(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Close(); }
+int32_t __fastcall A::Position(const Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Position(); }
+uint32_t __fastcall A::Length(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Length(); }
+bool __fastcall A::SetLength(Self *self, void *, uint32_t length)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Copy(sourcePath, overwrite);
+    [[msvc::forceinline_calls]] return self->Self::SetLength(length);
 }
-bool cRZFile::Copy(const cIGZFile *sourceFile, uint8_t overwrite)
+int32_t __fastcall A::SeekToBegin(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::SeekToBegin(); }
+int32_t __fastcall A::SeekToEnd(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::SeekToEnd(); }
+int32_t __fastcall A::SeekToRelativePosition(Self *self, void *, int32_t offset)
 {
-    [[msvc::forceinline_calls]] return Self(this)->Copy(static_cast<const void *>(sourceFile), overwrite);
+    [[msvc::forceinline_calls]] return self->Self::SeekToRelativePosition(offset);
 }
-void cRZFile::GetPath(cIGZString &out) const { [[msvc::forceinline_calls]] Self(this)->GetPath(out); }
-const cIGZString *cRZFile::GetPath() const { return Self(this)->GetPath(); }
-const char *cRZFile::GetPathCStr() const { return Self(this)->GetPathCStr(); }
-void cRZFile::SetPath(const cIGZString &path) { [[msvc::forceinline_calls]] Self(this)->SetPath(path); }
-void cRZFile::SetPath(const char *path) { [[msvc::forceinline_calls]] Self(this)->SetPath(path); }
-bool cRZFile::GetOpenModes(uint32_t *access, uint32_t *creation, uint32_t *sharing) const
+int32_t __fastcall A::SeekToPosition(Self *self, void *, int32_t position)
 {
-    [[msvc::forceinline_calls]] return Self(this)->GetOpenModes(access, creation, sharing);
+    [[msvc::forceinline_calls]] return self->Self::SeekToPosition(position);
 }
-uintptr_t cRZFile::GetBuffering(int32_t *read, int32_t *write) const
+int32_t __fastcall A::Seek(Self *self, void *, int32_t offset, uint32_t origin)
 {
-    [[msvc::forceinline_calls]] return Self(this)->GetBuffering(read, write);
+    [[msvc::forceinline_calls]] return self->Self::Seek(offset, origin);
 }
-bool cRZFile::SetBuffering(int32_t readSize, int32_t writeSize)
+bool __fastcall A::Read(Self *self, void *, void *dst, uint32_t length)
 {
-    [[msvc::forceinline_calls]] return Self(this)->SetBuffering(readSize, writeSize);
+    [[msvc::forceinline_calls]] return self->Self::Read(dst, length);
 }
-void *cRZFile::DeletingDestructor(uint32_t flags) { [[msvc::forceinline_calls]] return Self(this)->DeletingDestructor(flags); }
-
-} // namespace rzface
+bool __fastcall A::ReadWithCount(Self *self, void *, void *dst, uint32_t &length)
+{
+    [[msvc::forceinline_calls]] return self->Self::ReadWithCount(dst, length);
+}
+bool __fastcall A::Write(Self *self, void *, const void *src, uint32_t length)
+{
+    [[msvc::forceinline_calls]] return self->Self::Write(src, length);
+}
+bool __fastcall A::WriteWithCount(Self *self, void *, const void *src, uint32_t &length)
+{
+    [[msvc::forceinline_calls]] return self->Self::WriteWithCount(src, length);
+}
+bool __fastcall A::Flush(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Flush(); }
+bool __fastcall A::SysFlush(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::SysFlush(); }
+bool __fastcall A::Remove(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Remove(); }
+bool __fastcall A::Rename(Self *self, void *, const cIGZString &newPath)
+{
+    [[msvc::forceinline_calls]] return self->Self::Rename(newPath);
+}
+bool __fastcall A::Exists(Self *self, void *) { [[msvc::forceinline_calls]] return self->Self::Exists(); }
+bool __fastcall A::CopyFromPath(Self *self, void *, const cIGZString &sourcePath, uint8_t overwrite)
+{
+    [[msvc::forceinline_calls]] return self->Self::Copy(sourcePath, overwrite);
+}
+bool __fastcall A::CopyFromFile(Self *self, void *, const cIGZFile *sourceFile, uint8_t overwrite)
+{
+    [[msvc::forceinline_calls]] return self->Self::Copy(sourceFile, overwrite);
+}
+void __fastcall A::GetPath(const Self *self, void *, cIGZString &out) { [[msvc::forceinline_calls]] self->Self::GetPath(out); }
+void __fastcall A::SetPathString(Self *self, void *, const cIGZString &path)
+{
+    [[msvc::forceinline_calls]] self->Self::SetPath(path);
+}
+void __fastcall A::SetPathChar(Self *self, void *, const char *path) { [[msvc::forceinline_calls]] self->Self::SetPath(path); }
+bool __fastcall A::GetOpenModes(const Self *self, void *, uint32_t *access, uint32_t *creation, uint32_t *sharing)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetOpenModes(access, creation, sharing);
+}
+uintptr_t __fastcall A::GetBuffering(const Self *self, void *, int32_t *read, int32_t *write)
+{
+    [[msvc::forceinline_calls]] return self->Self::GetBuffering(read, write);
+}
+bool __fastcall A::SetBuffering(Self *self, void *, int32_t readSize, int32_t writeSize)
+{
+    [[msvc::forceinline_calls]] return self->Self::SetBuffering(readSize, writeSize);
+}

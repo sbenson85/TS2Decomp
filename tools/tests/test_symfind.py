@@ -173,5 +173,40 @@ void SetKeys(int n);
         self.assertEqual({p for _, p, _ in symfind.search(self.index, ["keys"], where="tests")}, {"tests/fakes.h"})
 
 
+class CppFiles(unittest.TestCase):
+    CPP = """// The widget's source.
+namespace nWidget {
+namespace {
+// A counted local released and nulled.
+void ReleaseLocal(void *&local) { local = nullptr; }
+} // namespace
+// 0x123450.
+uint32_t cWidget::Walk(uint32_t count) { return OriginalFunction<Fn, 0x1c0458>()(count); }
+} // namespace nWidget
+"""
+
+    def setUp(self):
+        self.index = {"src/w/cWidget.cpp": [symfind.compact(d) for d in symfind.parse(self.CPP, "src/w/cWidget.cpp")]}
+
+    def test_local_helper_found_and_method_definition_skipped(self):
+        names = [d["name"] for _, _, d in symfind.search(self.index, ["release", "local"])]
+        self.assertEqual(names, ["ReleaseLocal"])
+        self.assertEqual(symfind.search(self.index, ["walk"]), [])  # the header's declaration is the hit, not this
+
+    def test_rva_search_shows_the_definition(self):
+        lines = symfind.by_rva(self.index, 0x123450, root=symfind.Path(os.devnull).parent / "no-such-root")
+        self.assertTrue(any("cWidget::Walk" in l for l in lines), lines)
+
+    def test_outline_lists_every_declaration_by_line(self):
+        lines = symfind.outline(self.index, "src/w/cWidget.cpp")
+        self.assertEqual(len(lines), 3)  # the file header, the helper, the method
+        self.assertIn("ReleaseLocal", lines[1])
+
+    def test_original_call_pattern(self):
+        m = symfind.ORIGINAL_CALL.search(self.CPP)
+        self.assertEqual(int(m.group(1), 16), 0x1c0458)
+        self.assertIsNone(symfind.ORIGINAL_CALL.search("OriginalFunction<Fn, kRva>(); x = 0x10 > y;"))
+
+
 if __name__ == "__main__":
     unittest.main()

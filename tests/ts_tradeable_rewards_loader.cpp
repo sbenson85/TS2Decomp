@@ -38,6 +38,7 @@
 // so both sides' blocks meet.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -312,14 +313,14 @@ void DumpService(Blob &b)
     for (size_t i = 0; i < entries.size(); ++i) {
         const TradeableRewardEntry &e = entries[i];
         const RewardSeen seen = i < gRewards.size() ? gRewards[i] : RewardSeen{true, true, true};
-        b.push_back(e.mWord0);
+        b.push_back(e.mUnidentified00);
         b.push_back(uint32_t(e.mId));
         b.push_back(seen.text ? e.mTextTable : 0xdead);
         b.push_back(seen.text ? e.mTextEntry : 0xdead);
         b.push_back(seen.group ? e.mTextGroup : 0xdead);
         b.push_back(seen.icon ? e.mValue : 0xdead);
         b.push_back(e.mFlags);
-        b.push_back(*reinterpret_cast<const uint32_t *>(&e.mCode) == P(GameAddress<void>(cRZString::kVTable)));
+        b.push_back(vtpair::IsTable(vtpair::WordAt(&e.mCode), cRZString::kVTable));
         b.push_back(e.mCode.s.mRefCount);
         b.push_back(uint32_t(e.mCode.s.mString.size()));
         b.push_back(uint32_t(e.mCode.s.mString.capacity()));

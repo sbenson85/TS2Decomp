@@ -6,10 +6,13 @@
 // override those slots). RVAs are 1.18.0.187.
 #include "gz/cBaseParser.h"
 #include "gz/ExpressionEvaluator.h"
+#include "gz/ExpressionFunctionBase.h"
+#include "gz/MacroDefinition.h"
+#include "gz/cICommand.h"
+#include "gz/cIGZUnknown.h"
 #include "gz/cParserTexts.h"
 #include "rz/RZFileStreams.h"
 
-#include "app/AppDebugger.h"
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
@@ -17,34 +20,32 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 namespace nGZCommandParser {
 
 namespace {
 
-using VoidFn = void(__thiscall *)(void *);
-using CountFn = uint32_t(__thiscall *)(void *);
-using NameFn = const char *(__thiscall *)(void *);
+// The objects the parser keeps counted pointers to. Commands, the output and the source are cIGZUnknowns (AddRef
+// slot 1, Release slot 2); the macro definitions (+0x6c, +0x15c) are held through DefinitionRef.
+inline void Count(void *counted) { static_cast<cIGZUnknown *>(counted)->AddRef(); }
+inline void Uncount(void *counted) { static_cast<cIGZUnknown *>(counted)->Release(); }
 
-// The slots of the objects the parser keeps counted pointers to. Commands, the output and the source count with
-// slot 1 and release with slot 2; the macro definitions (+0x6c, +0x15c) are the other way round.
-inline void Count(void *object) { VirtualCall<CountFn, 1>(object); }
-inline void Uncount(void *object) { VirtualCall<CountFn, 2>(object); }
-inline void DefinitionAddRef(void *definition) { VirtualCall<CountFn, 2>(definition); }
-inline void DefinitionRelease(void *definition) { VirtualCall<CountFn, 1>(definition); }
+inline cICommand *Command(void *command) { return static_cast<cICommand *>(command); }
+inline gzexpr::cIExpressionFunction *ExpressionFunction(void *command) { return static_cast<gzexpr::cIExpressionFunction *>(command); }
 
 // Assigns a counted pointer as the original's smart pointer does: nothing when it is the same; otherwise the new one
 // counted, stored, and the old one released.
-inline void AssignCounted(void *&slot, void *value)
+template <typename T> void AssignCounted(T *&slot, std::type_identity_t<T> *value)
 {
-    void *old = slot;
+    T *old = slot;
     if (value == old) return;
     if (value) Count(value);
     slot = value;
     if (old) Uncount(old);
 }
 
-inline void Write(void *output, const char *text) { VirtualCall<void(__thiscall *)(void *, const char *), 14>(output, text); }
+inline void Write(cIGZOStream *output, const char *text) { output->SetRZCharStr(text); }
 
 constexpr const char *kLeavingNamespace = ts2_rva_e7f364; // "leaving namespace '"
 constexpr const char *kQuoteNewline = ts2_rva_d9f86c;     // the closing quote and the line end
@@ -72,7 +73,7 @@ EvalResult *Evaluate(EvalFunctionTable *functions, EvalResult *out, const char *
     return out;
 }
 
-[[noreturn]] void ThrowText(const char *text) { ThrowFormatted(text); }
+[[noreturn]] void ThrowText(const char *text) { throw cError("%s", text); }
 
 // A vector of `width` floats from the expression: at most `width` of them, at least `minimum`.
 template <int Width> void EvalVector(EvalFunctionTable *functions, float *out, const char *text, uint32_t minimum)
@@ -85,15 +86,11 @@ template <int Width> void EvalVector(EvalFunctionTable *functions, float *out, c
 }
 
 // The macro definitions are kept sorted by name: shorter names first, names of one length by their bytes compared
-// from the last one backwards (as signed chars). Each definition holds its name as a std::string at +8.
-inline const std::string &DefinitionName(const void *definition)
-{
-    return *reinterpret_cast<const std::string *>(static_cast<const char *>(definition) + 8);
-}
+// from the last one backwards (as signed chars).
 // 0xafea90: the definition sorts before the key.
-bool DefinitionBeforeKey(const void *definition, const char *keyBegin, const char *keyEnd)
+bool DefinitionBeforeKey(const DefinitionRef &definition, const char *keyBegin, const char *keyEnd)
 {
-    const std::string &name = DefinitionName(definition);
+    const std::string &name = definition.Name();
     const size_t keyLength = static_cast<size_t>(keyEnd - keyBegin);
     if (name.size() != keyLength) return name.size() < keyLength;
     const signed char *p = reinterpret_cast<const signed char *>(name.data()) + name.size();
@@ -110,9 +107,9 @@ bool DefinitionBeforeKey(const void *definition, const char *keyBegin, const cha
     }
 }
 // 0xafeb10: the key sorts before the definition.
-bool KeyBeforeDefinition(const char *keyBegin, const char *keyEnd, const void *definition)
+bool KeyBeforeDefinition(const char *keyBegin, const char *keyEnd, const DefinitionRef &definition)
 {
-    const std::string &name = DefinitionName(definition);
+    const std::string &name = definition.Name();
     const size_t keyLength = static_cast<size_t>(keyEnd - keyBegin);
     if (keyLength != name.size()) return keyLength < name.size();
     const signed char *p = reinterpret_cast<const signed char *>(name.data()) + name.size();
@@ -168,18 +165,10 @@ void __fastcall cBaseParserAdapters::InsertEvalFunction(EvalFunctionTable *funct
     nGZCommandParser::InsertEvalFunction(functions, name, function);
 }
 
-void **__cdecl MoveCountedPointers(void **first, void **last, void **dest)
+DefinitionRef *__cdecl MoveCountedPointers(DefinitionRef *first, DefinitionRef *last, DefinitionRef *dest)
 {
-    for (; first != last; ++first, ++dest) {
-        if (first == dest) continue;
-        void *value = *first;
-        void *old = *dest;
-        if (value == old) continue;
-        if (value) DefinitionAddRef(value);
-        *dest = value;
-        if (old) DefinitionRelease(old);
-    }
-    return dest;
+    // std::move over held definitions (DefinitionRef has no move assignment: each is a copy assignment).
+    return std::move(first, last, dest);
 }
 
 // ---- the cIGZUnknown face ----
@@ -187,10 +176,10 @@ void **__cdecl MoveCountedPointers(void **first, void **last, void **dest)
 bool cBaseParser::QueryInterface(uint32_t iid, void **out)
 {
     if (!out) return false;
-    if (iid == kIGZUnknownIid) *out = UnknownFace();
-    else if (iid == kIBaseParserIid) *out = ParserFace();
+    if (iid == kIGZUnknownIid) *out = static_cast<cIGZUnknown *>(this);
+    else if (iid == kIBaseParserIid) *out = static_cast<cIBaseParser *>(this);
     else return false;
-    VirtualCall<CountFn, 1>(UnknownFace());
+    AddRef();
     return true;
 }
 
@@ -200,7 +189,7 @@ uint32_t cBaseParser::Release()
 {
     const uint32_t count = --mRefCount;
     if (count != 0) return count;
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), 0>(this, 1); // the deleting destructor
+    delete this;
     return 0;
 }
 
@@ -208,32 +197,11 @@ uint32_t cBaseParser::Release()
 
 void cBaseParser::DropDefinitionsOfLevel(int32_t level)
 {
-    auto levelOf = [](void *definition) { return *reinterpret_cast<int32_t *>(static_cast<char *>(definition) + 0x68); };
-    void **first = static_cast<void **>(mDefinitions.first);
-    void **last = static_cast<void **>(mDefinitions.last);
-    void **kept = first;
-    while (kept != last && levelOf(*kept) != level) ++kept;
-    if (kept != last) {
-        for (void **p = kept + 1; p != last; ++p) {
-            void *value = *p;
-            if (levelOf(value) == level) continue;
-            if (p != kept) {
-                void *old = *kept;
-                if (value != old) {
-                    if (value) DefinitionAddRef(value);
-                    *kept = value;
-                    if (old) DefinitionRelease(old);
-                }
-            }
-            ++kept;
-        }
-    }
-    void **end = static_cast<void **>(mDefinitions.last);
-    if (kept == end) return;
-    void **newEnd = MoveCountedPointers(end, end, kept);
-    for (void **p = newEnd; p != end; ++p)
-        if (*p) DefinitionRelease(*p);
-    mDefinitions.last = newEnd;
+    // The kept definitions close up (each a held pointer's assignment), then the tail is released.
+    std::vector<DefinitionRef> &definitions = mDefinitions.mVector;
+    definitions.erase(std::remove_if(definitions.begin(), definitions.end(),
+                                     [level](const DefinitionRef &definition) { return definition->mLevel == level; }),
+                      definitions.end());
 }
 
 // ---- the cIBaseParser face ----
@@ -249,10 +217,10 @@ bool cBaseParser::Shutdown()
         mCommands.size = 0;
         std::fill(mCommands.buckets.begin(), mCommands.buckets.end(), mCommands.head);
     }
-    VirtualCall<VoidFn, 9>(ParserFace()); // Reset
-    if (void *output = mOutput) {
+    Reset();
+    if (cIGZOStream *output = mOutput) {
         mOutput = nullptr;
-        Uncount(output);
+        output->Release();
     }
     for (void **p = mCommandList.mFirst, **end = mCommandList.mLast; p != end; ++p)
         if (*p) Uncount(*p);
@@ -274,7 +242,7 @@ void cBaseParser::SetContextState(void *state) { mContextState = state; }
 
 void cBaseParser::RegisterCommand(void *command)
 {
-    KeyView key{VirtualCall<NameFn, 5>(command), 0};
+    KeyView key{Command(command)->GetName(), 0};
     key.length = static_cast<uint32_t>(std::strlen(key.ptr));
     if (!mCaseSensitive) {
         KeyView stored;
@@ -294,8 +262,8 @@ void cBaseParser::RegisterCommand(void *command)
         ++mCommandList.mLast;
     }
     Uncount(held);
-    void *state = mContextState ? mContextState : &mStateId; // the parser's own cState
-    VirtualCall<void(__thiscall *)(void *, void *, void *), 3>(command, ParserFace(), state); // SetContext
+    void *state = mContextState ? mContextState : static_cast<cState *>(this); // the parser's own cState
+    Command(command)->SetContext(static_cast<cIBaseParser *>(this), state);
 }
 
 bool cBaseParser::UnregisterCommand(const char *name)
@@ -331,13 +299,13 @@ bool cBaseParser::UnregisterCommand(const char *name)
 
 bool cBaseParser::UnregisterCommandObject(void *command)
 {
-    return VirtualCall<bool(__thiscall *)(void *, const char *), 5>(ParserFace(), VirtualCall<NameFn, 5>(command));
+    return UnregisterCommand(Command(command)->GetName());
 }
 
 void cBaseParser::RegisterMetaCommand(void *command)
 {
-    void *state = mContextState ? mContextState : &mStateId;
-    VirtualCall<void(__thiscall *)(void *, void *, void *), 3>(command, ParserFace(), state); // SetContext
+    void *state = mContextState ? mContextState : static_cast<cState *>(this);
+    ExpressionFunction(command)->SetContext(static_cast<cIBaseParser *>(this), state);
     void *held = command;
     Count(held);
     if (mMetaCommands.mLast == mMetaCommands.mEnd) {
@@ -349,19 +317,17 @@ void cBaseParser::RegisterMetaCommand(void *command)
     }
     Uncount(held);
     // A meta command is an expression function: slot 4 gives the evaluator's object, slot 5 its name.
-    cEvalFunction *function = VirtualCall<cEvalFunction *(__thiscall *)(void *), 4>(command);
-    InsertEvalFunction(&mFunctions, VirtualCall<NameFn, 5>(command), function);
+    auto *function = reinterpret_cast<cEvalFunction *>(ExpressionFunction(command)->GetFunction());
+    InsertEvalFunction(&mFunctions, ExpressionFunction(command)->GetName(), function);
 }
 
-void cBaseParser::RestartViaReset() { VirtualCall<VoidFn, 9>(ParserFace()); }
+void cBaseParser::RestartViaReset() { Reset(); }
 
 void cBaseParser::Reset()
 {
-    mFieldF4 = 0;
-    mField158 = 0;
-    for (void **p = static_cast<void **>(mDefinitions.first), **end = static_cast<void **>(mDefinitions.last); p != end; ++p)
-        if (*p) DefinitionRelease(*p);
-    if (mDefinitions.first != mDefinitions.last) mDefinitions.last = mDefinitions.first;
+    mCommentDepth = 0;
+    mDefinitionLevel = 0;
+    mDefinitions.mVector.clear();
     mMetaBlocks.clear();
     mOpenBlocks.clear();
     mConditions.resize(1);
@@ -370,25 +336,19 @@ void cBaseParser::Reset()
     mNamespaceLengths.clear();
     mNamespaces.clear();
     mNamespaces.push_back(&mGlobalNamespace);
-    if (void *definition = mCurrentDefinition) {
-        mCurrentDefinition = nullptr;
-        DefinitionRelease(definition);
-    }
-    if (mPendingCalls.first != mPendingCalls.last) {
-        DestroyPendingCalls(static_cast<PendingCall *>(mPendingCalls.first), static_cast<PendingCall *>(mPendingCalls.last), &mPendingCalls);
-        mPendingCalls.last = mPendingCalls.first;
-    }
+    mCurrentDefinition.Reset(nullptr);
+    mPendingCalls.clear();
     mText.mString.clear();
-    mField198 = 0;
-    mFlagE8 = 0;
+    mErrorPrefixed = 0;
+    mIgnoreErrors = 0;
     mFileName.clear();
     mLine = 0;
     mTraceNamespaces = 0;
-    mFieldEA = 0;
+    mTraceAssignments = 0;
     mTraceVariables = 0;
-    mTrace = 0;
-    mFieldED = 0;
-    mFieldEE = 0;
+    mTraceConditionals = 0;
+    mTraceDefinitions = 0;
+    mTraceInstantiations = 0;
     mVersion = -1;
 }
 
@@ -396,14 +356,8 @@ void cBaseParser::ResetBlocks()
 {
     mMetaBlocks.clear();
     mOpenBlocks.clear();
-    if (void *definition = mCurrentDefinition) {
-        mCurrentDefinition = nullptr;
-        DefinitionRelease(definition);
-    }
-    if (mPendingCalls.first != mPendingCalls.last) {
-        DestroyPendingCalls(static_cast<PendingCall *>(mPendingCalls.first), static_cast<PendingCall *>(mPendingCalls.last), &mPendingCalls);
-        mPendingCalls.last = mPendingCalls.first;
-    }
+    mCurrentDefinition.Reset(nullptr);
+    mPendingCalls.clear();
     mConditions.resize(1);
     mNamespacePath.clear();
     mNamespaceLengths.clear();
@@ -413,10 +367,10 @@ void cBaseParser::ResetBlocks()
         --mNamespaces.back()->mUseCount;
         mNamespaces.pop_back();
     }
-    mFieldF4 = 0;
+    mCommentDepth = 0;
 }
 
-void cBaseParser::PushOpenBlock(void *block) { mOpenBlocks.push_back(block); }
+void cBaseParser::PushOpenBlock(cIBlockCommand *block) { mOpenBlocks.push_back(block); }
 
 void cBaseParser::PushMetaBlock(void *block) { mMetaBlocks.push_back(block); }
 
@@ -426,19 +380,17 @@ void cBaseParser::PopMetaBlock()
     mMetaBlocks.pop_back();
 }
 
-void cBaseParser::RunExpandedText(uint32_t context, const char *text)
+void cBaseParser::RunExpandedText(const char *name, const char *text)
 {
-    cRZString expanded;
-    expanded.Construct(text);
-    VirtualCall<void(__thiscall *)(void *, cRZString *, uint32_t), 29>(ParserFace(), &expanded, 0);
-    VirtualCall<void(__thiscall *)(void *, uint32_t, const char *), 1>(this, context, expanded.mString.c_str());
-    expanded.Destruct();
+    cRZString expanded(text);
+    ExpandVariables(&expanded, false);
+    SetVariable(name, expanded.mString.c_str());
 }
 
 void cBaseParser::PopNamespace()
 {
     if (mTraceNamespaces) {
-        void *output = mOutput;
+        cIGZOStream *output = mOutput;
         const char *path = mNamespacePath.c_str();
         Write(output, kLeavingNamespace);
         Write(output, path);
@@ -452,16 +404,11 @@ void cBaseParser::PopNamespace()
 
 EvalFunctionTable *cBaseParser::GetFunctions() { return &mFunctions; }
 
-void cBaseParser::SetOutput(void *output)
+// With no stream given, the messages go to the debugger (a new cRZTextODSStream, held counted).
+void cBaseParser::SetOutput(cIGZOStream *output)
 {
     AssignCounted(mOutput, output);
-    if (mOutput) return;
-    auto *stream = static_cast<appdebugger::OStreamBase *>(::operator new(sizeof(appdebugger::OStreamBase)));
-    if (stream) {
-        stream->ConstructTextOStream();
-        stream->mVTable = &ts2_rva_da2bb0;
-    }
-    AssignCounted(mOutput, stream);
+    if (!mOutput) AssignCounted(mOutput, new cRZTextODSStream);
 }
 
 void cBaseParser::SetHandler(void *handler) { AssignCounted(mHandler, handler); }
@@ -535,7 +482,7 @@ float *cBaseParser::EvalColorRGBA(float *out, const char *text)
 float *cBaseParser::EvalColorARGB(float *out, const char *text)
 {
     float rgba[4];
-    VirtualCall<float *(__thiscall *)(void *, float *, const char *), 37>(ParserFace(), rgba, text);
+    EvalColorRGBA(rgba, text);
     out[0] = rgba[3];
     out[1] = rgba[0];
     out[2] = rgba[1];
@@ -574,8 +521,8 @@ uint32_t cBaseParser::GetLine() { return mLine; }
 bool cBaseParser::HasDefinition(const char *name)
 {
     const char *end = name + std::strlen(name);
-    void **first = static_cast<void **>(mDefinitions.first);
-    void **last = static_cast<void **>(mDefinitions.last);
+    const DefinitionRef *first = mDefinitions.mVector.data();
+    const DefinitionRef *last = first + mDefinitions.mVector.size();
     // lower_bound by the definitions' order
     int32_t count = static_cast<int32_t>(last - first);
     while (count > 0) {
@@ -593,7 +540,7 @@ bool cBaseParser::HasDefinition(const char *name)
 bool cBaseParser::HasCommand(const char *name)
 {
     for (void **p = mCommandList.mFirst; p != mCommandList.mLast; ++p)
-        if (_stricmp(name, VirtualCall<NameFn, 5>(*p)) == 0) return true;
+        if (_stricmp(name, Command(*p)->GetName()) == 0) return true;
     return false;
 }
 
@@ -603,52 +550,55 @@ void *cBaseParser::GetSource() { return mSource; }
 
 bool __fastcall cBaseParserAdapters::QueryInterface(void *face, void *, uint32_t iid, void **out)
 {
-    return cBaseParser::FromUnknownFace(face)->QueryInterface(iid, out);
+    [[msvc::forceinline_calls]] return cBaseParser::FromUnknownFace(face)->cBaseParser::QueryInterface(iid, out);
 }
-uint32_t __fastcall cBaseParserAdapters::AddRef(void *face, void *) { return cBaseParser::FromUnknownFace(face)->AddRef(); }
-uint32_t __fastcall cBaseParserAdapters::Release(void *face, void *) { return cBaseParser::FromUnknownFace(face)->Release(); }
-void __fastcall cBaseParserAdapters::DropDefinitionsOfLevel(cBaseParser *self, void *, int32_t level) { self->DropDefinitionsOfLevel(level); }
+uint32_t __fastcall cBaseParserAdapters::AddRef(void *face, void *) { [[msvc::forceinline_calls]] return cBaseParser::FromUnknownFace(face)->cBaseParser::AddRef(); }
+uint32_t __fastcall cBaseParserAdapters::Release(void *face, void *) { [[msvc::forceinline_calls]] return cBaseParser::FromUnknownFace(face)->cBaseParser::Release(); }
+void __fastcall cBaseParserAdapters::DropDefinitionsOfLevel(cBaseParser *self, void *, int32_t level) { [[msvc::forceinline_calls]] self->cBaseParser::DropDefinitionsOfLevel(level); }
 
 #define HU_FACE cBaseParser::FromParserFace(face)
-bool __fastcall cBaseParserAdapters::Shutdown(void *face, void *) { return HU_FACE->Shutdown(); }
-void __fastcall cBaseParserAdapters::SetVersionRange(void *face, void *, int32_t lowest, int32_t highest) { HU_FACE->SetVersionRange(lowest, highest); }
-void __fastcall cBaseParserAdapters::SetContextState(void *face, void *, void *state) { HU_FACE->SetContextState(state); }
-void __fastcall cBaseParserAdapters::RegisterCommand(void *face, void *, void *command) { HU_FACE->RegisterCommand(command); }
-bool __fastcall cBaseParserAdapters::UnregisterCommand(void *face, void *, const char *name) { return HU_FACE->UnregisterCommand(name); }
-bool __fastcall cBaseParserAdapters::UnregisterCommandObject(void *face, void *, void *command) { return HU_FACE->UnregisterCommandObject(command); }
-void __fastcall cBaseParserAdapters::RegisterMetaCommand(void *face, void *, void *command) { HU_FACE->RegisterMetaCommand(command); }
-void __fastcall cBaseParserAdapters::RestartViaReset(void *face, void *) { HU_FACE->RestartViaReset(); }
-void __fastcall cBaseParserAdapters::Reset(void *face, void *) { HU_FACE->Reset(); }
-void __fastcall cBaseParserAdapters::ResetBlocks(void *face, void *) { HU_FACE->ResetBlocks(); }
-void __fastcall cBaseParserAdapters::PushOpenBlock(void *face, void *, void *block) { HU_FACE->PushOpenBlock(block); }
-void __fastcall cBaseParserAdapters::PushMetaBlock(void *face, void *, void *block) { HU_FACE->PushMetaBlock(block); }
-void __fastcall cBaseParserAdapters::PopMetaBlock(void *face, void *) { HU_FACE->PopMetaBlock(); }
-void __fastcall cBaseParserAdapters::RunExpandedText(void *face, void *, uint32_t context, const char *text) { HU_FACE->RunExpandedText(context, text); }
-void __fastcall cBaseParserAdapters::PopNamespace(void *face, void *) { HU_FACE->PopNamespace(); }
-EvalFunctionTable *__fastcall cBaseParserAdapters::GetFunctions(void *face, void *) { return HU_FACE->GetFunctions(); }
-void __fastcall cBaseParserAdapters::SetOutput(void *face, void *, void *output) { HU_FACE->SetOutput(output); }
-void __fastcall cBaseParserAdapters::SetHandler(void *face, void *, void *handler) { HU_FACE->SetHandler(handler); }
-void __fastcall cBaseParserAdapters::SetSource(void *face, void *, void *source) { HU_FACE->SetSource(source); }
-const char *__fastcall cBaseParserAdapters::GetNamespacePath(void *face, void *) { return HU_FACE->GetNamespacePath(); }
-bool __fastcall cBaseParserAdapters::EvalBool(void *face, void *, const char *text) { return HU_FACE->EvalBool(text); }
-float __fastcall cBaseParserAdapters::EvalFloat(void *face, void *, const char *text) { return HU_FACE->EvalFloat(text); }
-int32_t __fastcall cBaseParserAdapters::EvalInt(void *face, void *, const char *text) { return HU_FACE->EvalInt(text); }
-float *__fastcall cBaseParserAdapters::EvalVector2(void *face, void *, float *out, const char *text, uint32_t minimum) { return HU_FACE->EvalVector2(out, text, minimum); }
-float *__fastcall cBaseParserAdapters::EvalVector3(void *face, void *, float *out, const char *text, uint32_t minimum) { return HU_FACE->EvalVector3(out, text, minimum); }
-float *__fastcall cBaseParserAdapters::EvalVector4(void *face, void *, float *out, const char *text, uint32_t minimum) { return HU_FACE->EvalVector4(out, text, minimum); }
-float *__fastcall cBaseParserAdapters::EvalColorRGBA(void *face, void *, float *out, const char *text) { return HU_FACE->EvalColorRGBA(out, text); }
-float *__fastcall cBaseParserAdapters::EvalColorARGB(void *face, void *, float *out, const char *text) { return HU_FACE->EvalColorARGB(out, text); }
-float *__fastcall cBaseParserAdapters::EvalColorRGB(void *face, void *, float *out, const char *text) { return HU_FACE->EvalColorRGB(out, text); }
-uint32_t __fastcall cBaseParserAdapters::CommandCount(void *face, void *) { return HU_FACE->CommandCount(); }
-void *__fastcall cBaseParserAdapters::CommandAt(void *face, void *, uint32_t index) { return HU_FACE->CommandAt(index); }
-uint8_t __fastcall cBaseParserAdapters::IsInitialised(void *face, void *) { return HU_FACE->IsInitialised(); }
-uint8_t __fastcall cBaseParserAdapters::IsCaseSensitive(void *face, void *) { return HU_FACE->IsCaseSensitive(); }
-const char *__fastcall cBaseParserAdapters::GetText(void *face, void *) { return HU_FACE->GetText(); }
-const char *__fastcall cBaseParserAdapters::GetFileName(void *face, void *) { return HU_FACE->GetFileName(); }
-uint32_t __fastcall cBaseParserAdapters::GetLine(void *face, void *) { return HU_FACE->GetLine(); }
-bool __fastcall cBaseParserAdapters::HasDefinition(void *face, void *, const char *name) { return HU_FACE->HasDefinition(name); }
-bool __fastcall cBaseParserAdapters::HasCommand(void *face, void *, const char *name) { return HU_FACE->HasCommand(name); }
-void *__fastcall cBaseParserAdapters::GetSource(void *face, void *) { return HU_FACE->GetSource(); }
+bool __fastcall cBaseParserAdapters::Shutdown(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::Shutdown(); }
+void __fastcall cBaseParserAdapters::SetVersionRange(void *face, void *, int32_t lowest, int32_t highest) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::SetVersionRange(lowest, highest); }
+void __fastcall cBaseParserAdapters::SetContextState(void *face, void *, void *state) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::SetContextState(state); }
+void __fastcall cBaseParserAdapters::RegisterCommand(void *face, void *, void *command) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::RegisterCommand(command); }
+bool __fastcall cBaseParserAdapters::UnregisterCommand(void *face, void *, const char *name) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::UnregisterCommand(name); }
+bool __fastcall cBaseParserAdapters::UnregisterCommandObject(void *face, void *, void *command) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::UnregisterCommandObject(command); }
+void __fastcall cBaseParserAdapters::RegisterMetaCommand(void *face, void *, void *command) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::RegisterMetaCommand(command); }
+void __fastcall cBaseParserAdapters::RestartViaReset(void *face, void *) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::RestartViaReset(); }
+void __fastcall cBaseParserAdapters::Reset(void *face, void *) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::Reset(); }
+void __fastcall cBaseParserAdapters::ResetBlocks(void *face, void *) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::ResetBlocks(); }
+void __fastcall cBaseParserAdapters::PushOpenBlock(void *face, void *, cIBlockCommand *block)
+{
+    [[msvc::forceinline_calls]] HU_FACE->cBaseParser::PushOpenBlock(block);
+}
+void __fastcall cBaseParserAdapters::PushMetaBlock(void *face, void *, void *block) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::PushMetaBlock(block); }
+void __fastcall cBaseParserAdapters::PopMetaBlock(void *face, void *) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::PopMetaBlock(); }
+void __fastcall cBaseParserAdapters::RunExpandedText(void *face, void *, const char *name, const char *text) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::RunExpandedText(name, text); }
+void __fastcall cBaseParserAdapters::PopNamespace(void *face, void *) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::PopNamespace(); }
+EvalFunctionTable *__fastcall cBaseParserAdapters::GetFunctions(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetFunctions(); }
+void __fastcall cBaseParserAdapters::SetOutput(void *face, void *, cIGZOStream *output) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::SetOutput(output); }
+void __fastcall cBaseParserAdapters::SetHandler(void *face, void *, void *handler) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::SetHandler(handler); }
+void __fastcall cBaseParserAdapters::SetSource(void *face, void *, void *source) { [[msvc::forceinline_calls]] HU_FACE->cBaseParser::SetSource(source); }
+const char *__fastcall cBaseParserAdapters::GetNamespacePath(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetNamespacePath(); }
+bool __fastcall cBaseParserAdapters::EvalBool(void *face, void *, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalBool(text); }
+float __fastcall cBaseParserAdapters::EvalFloat(void *face, void *, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalFloat(text); }
+int32_t __fastcall cBaseParserAdapters::EvalInt(void *face, void *, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalInt(text); }
+float *__fastcall cBaseParserAdapters::EvalVector2(void *face, void *, float *out, const char *text, uint32_t minimum) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalVector2(out, text, minimum); }
+float *__fastcall cBaseParserAdapters::EvalVector3(void *face, void *, float *out, const char *text, uint32_t minimum) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalVector3(out, text, minimum); }
+float *__fastcall cBaseParserAdapters::EvalVector4(void *face, void *, float *out, const char *text, uint32_t minimum) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalVector4(out, text, minimum); }
+float *__fastcall cBaseParserAdapters::EvalColorRGBA(void *face, void *, float *out, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalColorRGBA(out, text); }
+float *__fastcall cBaseParserAdapters::EvalColorARGB(void *face, void *, float *out, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalColorARGB(out, text); }
+float *__fastcall cBaseParserAdapters::EvalColorRGB(void *face, void *, float *out, const char *text) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::EvalColorRGB(out, text); }
+uint32_t __fastcall cBaseParserAdapters::CommandCount(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::CommandCount(); }
+void *__fastcall cBaseParserAdapters::CommandAt(void *face, void *, uint32_t index) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::CommandAt(index); }
+uint8_t __fastcall cBaseParserAdapters::IsInitialised(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::IsInitialised(); }
+uint8_t __fastcall cBaseParserAdapters::IsCaseSensitive(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::IsCaseSensitive(); }
+const char *__fastcall cBaseParserAdapters::GetText(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetText(); }
+const char *__fastcall cBaseParserAdapters::GetFileName(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetFileName(); }
+uint32_t __fastcall cBaseParserAdapters::GetLine(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetLine(); }
+bool __fastcall cBaseParserAdapters::HasDefinition(void *face, void *, const char *name) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::HasDefinition(name); }
+bool __fastcall cBaseParserAdapters::HasCommand(void *face, void *, const char *name) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::HasCommand(name); }
+void *__fastcall cBaseParserAdapters::GetSource(void *face, void *) { [[msvc::forceinline_calls]] return HU_FACE->cBaseParser::GetSource(); }
 #undef HU_FACE
 
 } // namespace nGZCommandParser

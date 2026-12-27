@@ -35,21 +35,8 @@ constexpr int32_t kTypeBlocks61 = 0x61;
 constexpr int32_t kTypeBlocks62 = 0x62;
 constexpr int32_t kFaces = 6;
 
-// Info block offsets the attachments are read into.
-constexpr uint32_t kInfoVariant = 0x428;
-constexpr uint32_t kInfoPairsA = 0x448;
-constexpr uint32_t kInfoPairsB = 0x44c;
-constexpr uint32_t kInfoPairCount = 0x458;
-constexpr uint32_t kInfoText = 0x65c;
-constexpr uint32_t kInfoPairs = 0xa5c;
-constexpr uint32_t kInfoExtra = 0x2a78;
 constexpr uint32_t kMarkerFlag = 0x200000;
 constexpr int32_t kMaxPairs = 0x400;
-
-template <class T> T &At(uint8_t *base, uint32_t offset)
-{
-    return *reinterpret_cast<T *>(base + offset);
-}
 
 const Entry &EntryOf(const Directory *directory, int32_t frame)
 {
@@ -91,10 +78,10 @@ int32_t __cdecl RowBytes(int32_t width, int32_t bits, int32_t platform)
     case 0xf:
     case 0x11:
     case 0x12:
-        aligned = (static_cast<uint32_t>(depth * width) + 7) & 0xfffffff8;
+        aligned = (static_cast<uint32_t>(depth * width) + 7) & ~7u;
         break;
     default:
-        aligned = (static_cast<uint32_t>(depth * width) + 0xf) & 0xfffffff0;
+        aligned = (static_cast<uint32_t>(depth * width) + 15) & ~15u;
         break;
     }
     return static_cast<int32_t>(aligned + ((static_cast<int32_t>(aligned) >> 31) & 7)) >> 3;
@@ -418,43 +405,44 @@ int32_t __cdecl RecordSize(const uint8_t *record, int32_t platform)
     }
 }
 
-void __cdecl ReadShapeText(const Directory *directory, int32_t frame, uint8_t *info)
+void __cdecl ReadShapeText(const Directory *directory, int32_t frame, FshInfo *info)
 {
-    info[kInfoText] = 0;
+    char *const field = info->comment;
+    *field = 0;
     const uint8_t *text = EntryOf(directory, frame).text;
     if (text != nullptr) {
         // ORIGINAL-BUG: the text is copied with no bound (a text longer than the info's 0x400 bytes from here runs into the pairs).
         const uint8_t *from = text + 0x10;
-        uint8_t *to = info + kInfoText;
+        char *to = field;
         uint8_t c;
         do {
             c = *from++;
-            *to++ = c;
+            *to++ = static_cast<char>(c);
         } while (c != 0);
     }
 }
 
-int32_t __cdecl ReadShapePairs(const Directory *directory, int32_t frame, uint8_t *info, int32_t platform)
+int32_t __cdecl ReadShapePairs(const Directory *directory, int32_t frame, FshInfo *info, int32_t platform)
 {
-    At<uint32_t>(info, kInfoPairCount) = 0;
+    info->numHotspots = 0;
     const uint8_t *pairs = EntryOf(directory, frame).pairs;
     if (pairs != nullptr) {
-        At<uint32_t>(info, kInfoPairsA) = ReadWord(pairs + 0x10, 4, platform);
-        At<uint32_t>(info, kInfoPairsB) = ReadWord(pairs + 0x14, 4, platform);
+        info->centerX = ReadWord(pairs + 0x10, 4, platform);
+        info->centerY = ReadWord(pairs + 0x14, 4, platform);
         const uint32_t count = ReadWord(pairs + 0x1c, 4, platform);
-        At<uint32_t>(info, kInfoPairCount) = count;
+        info->numHotspots = count;
         if (static_cast<int32_t>(count) > kMaxPairs) return 0;
         for (int32_t i = 0; i < static_cast<int32_t>(count); ++i) {
-            At<uint32_t>(info, kInfoPairs + 8 * i) = ReadWord(pairs + 0x20 + 8 * i, 4, platform);
-            At<uint32_t>(info, kInfoPairs + 4 + 8 * i) = ReadWord(pairs + 0x24 + 8 * i, 4, platform);
+            info->hotspots[i][0] = ReadWord(pairs + 0x20 + 8 * i, 4, platform);
+            info->hotspots[i][1] = ReadWord(pairs + 0x24 + 8 * i, 4, platform);
         }
     }
     return 1;
 }
 
-void __cdecl ReadShapeMarker(const Directory *directory, int32_t frame, uint8_t *info)
+void __cdecl ReadShapeMarker(const Directory *directory, int32_t frame, FshInfo *info)
 {
-    if (EntryOf(directory, frame).marker != nullptr) At<uint32_t>(info, kInfoVariant) |= kMarkerFlag;
+    if (EntryOf(directory, frame).marker != nullptr) info->variant |= kMarkerFlag;
 }
 
 int32_t __cdecl FaceOffset(int32_t level, int32_t face, uint32_t alignMask, int32_t levelCount, int32_t *faceBytes, int32_t width,

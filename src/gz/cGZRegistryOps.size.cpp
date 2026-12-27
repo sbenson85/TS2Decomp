@@ -1,16 +1,15 @@
 #include "gz/cGZRegistry.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-
 #include <string>
+#include <string_view>
 
 // cGZRegistry slots 3..7: the registry operations on the tree.
 
 namespace {
 
-const std::string &SchemeSeparator() { return GameAddress<cRZString>(cGZRegistry::kSchemeSeparatorRva)->mString; }
-const std::string &PathSeparator() { return GameAddress<cRZString>(cGZRegistry::kPathSeparatorRva)->mString; }
+// Read-only separator literals (matching the startup cRZString globals at 0x11031a0 and 0x11031c0).
+constexpr std::string_view kSchemeSeparator = "://";
+constexpr std::string_view kPathSeparator = "/";
 
 } // namespace
 
@@ -21,31 +20,29 @@ bool cGZRegistry::Add(const cIGZString *url)
     cGZRegistryString line(*url);
     cGZRegistryString scheme, path, host; // constructed in this order in the original (0x8c, 0x6c, 0x4c)
     std::string &s = line.Str().mString;
-    const std::string &sep1 = SchemeSeparator();
-    const std::string &sep2 = PathSeparator();
 
     // Up to "://". Without one, find gives npos and the remainder starts at npos + 3 = 2 (substr
     // throws out_of_range for text shorter than 2, as in the original).
-    size_t pos = s.find(sep1, 0);
+    size_t pos = s.find(kSchemeSeparator, 0);
     {
         std::string part(s, 0, pos);
         scheme.Str().mString.append(part);
     }
     {
-        std::string rest(s, sep1.size() + pos, std::string::npos);
+        std::string rest(s, kSchemeSeparator.size() + pos, std::string::npos);
         s = rest;
     }
     // Then the host up to the next "/" (assign(c_str) stops at a NUL), then the path segment.
-    pos = s.find(sep2, 0);
+    pos = s.find(kPathSeparator, 0);
     {
         std::string part(s, 0, pos);
         host.Str().mString.assign(part.c_str());
     }
     {
-        std::string rest(s, sep2.size() + pos, std::string::npos);
+        std::string rest(s, kPathSeparator.size() + pos, std::string::npos);
         s = rest;
     }
-    pos = s.find(sep2, 0);
+    pos = s.find(kPathSeparator, 0);
     {
         std::string part(s, 0, pos);
         path.Str().mString.assign(part.c_str());
@@ -79,10 +76,9 @@ bool cGZRegistry::Lookup(const char *scheme, const cIGZString *host, cIGZString 
         // destroyed: ORIGINAL-BUG, a leak for strings over 15 characters; not reproduced). Their
         // vtables are the game's cRZString vtable, so the calls below go there too.
         cGZRegistryValues values(it->second);
-        auto isEqual = VirtualSlot<bool(__thiscall *)(void *, const cIGZString *, bool)>(&values.first, 12);
-        if (isEqual(&values.first, host, true)) {
+        if (values.first.Str().AsInterface()->IsEqual(host, true)) {
             const std::string &second = values.second.Str().mString;
-            VirtualCall<void(__thiscall *)(void *, const char *, uint32_t), 3>(pathOut, second.c_str(), static_cast<uint32_t>(second.size()));
+            pathOut->FromChar(second.c_str(), static_cast<uint32_t>(second.size()));
             return true;
         }
         ++it;
@@ -96,11 +92,11 @@ bool cGZRegistry::Format(const char *scheme, const cIGZString *host, const cIGZS
     cGZRegistryString text;
     std::string &s = text.Str().mString;
     s.append(scheme);
-    s.append(SchemeSeparator());
-    s.append(VirtualCall<const char *(__thiscall *)(const void *), 5>(host));
-    s.append(PathSeparator());
-    s.append(VirtualCall<const char *(__thiscall *)(const void *), 5>(path));
-    VirtualCall<void(__thiscall *)(void *, const char *), 4>(out, s.c_str());
+    s.append(kSchemeSeparator);
+    s.append(host->ToChar());
+    s.append(kPathSeparator);
+    s.append(path->ToChar());
+    out->FromChar(s.c_str());
     return true;
 }
 

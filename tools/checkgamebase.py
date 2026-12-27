@@ -9,6 +9,10 @@ For every linker map:
     named by tools/origsyms.py) is absolute and equals game base + RVA - the executable's preferred load
     address: a rel32 reference to an absolute symbol lands at the symbol's value plus the image base (the linker
     treats it as image-relative), so that is the value that makes the call reach game base + RVA.
+    A map written by lld-link (difftest.exe's fast link: CMakeLists.txt TS2_DIFFTEST_LINKER) is link.exe's layout with
+    16-digit addresses, its preferred load address among them; lld-link resolves a rel32 reference to an absolute
+    symbol at the symbol's value, so there each OriginalEntry symbol must equal game base + RVA itself
+    (tools/origsyms.py --out-lld).
 For every exe: the image is fixed (relocations stripped, no ASLR), because calls to original code are
 `call rel32` to absolute addresses that a load at another base would break.
 For every object directory: no object references an OriginalEntry symbol other than by rel32 (a call or jump),
@@ -16,6 +20,8 @@ since any other reference (taking the address) would get the image-relative valu
 src/game/original.h is built so that doesn't happen, and this fails the build if it does.
 The game base is kGameBase in src/game/game.h. Reads names, addresses, PE flags and object relocations only; no
 game bytes."""
+import json
+import os
 import re
 import struct
 import sys
@@ -25,10 +31,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import origsyms  # noqa: E402
 
+OBJ_CACHE_VERSION = 1
+
 BASE = int(re.search(r"kGameBase\s*=\s*(0x[0-9a-fA-F]+)", (ROOT / "src/game/game.h").read_text()).group(1), 16)
-LINE = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+_ts2_rva_([0-9a-fA-F]+)\s+([0-9a-f]{8})\s+<absolute>", re.M)
-ENTRY = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\?\?\$OriginalEntry@\S*)\s+([0-9a-f]{8})\s+(\S+)", re.M)
+# A symbol's value (Rva+Base) is 8 hex digits in link.exe's map, 16 in lld-link's.
+LINE = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+_ts2_rva_([0-9a-fA-F]+)\s+((?:[0-9a-f]{8}){1,2})\s+<absolute>", re.M)
+ENTRY = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\?\?\$OriginalEntry@\S*)\s+((?:[0-9a-f]{8}){1,2})\s+(\S+)", re.M)
 PREFERRED = re.compile(r"Preferred load address is ([0-9a-fA-F]+)")
+LLD_ADDRESS_DIGITS = 16  # lld-link writes the preferred load address (and every value) in 16 digits, link.exe in 8
 IMAGE_REL_I386_REL32 = 0x14
 IMAGE_SCN_LNK_NRELOC_OVFL = 0x01000000
 IMAGE_FILE_RELOCS_STRIPPED = 0x0001
@@ -43,6 +53,9 @@ def check_map(path):
         print(f"checkgamebase: {path}: no preferred load address in the map", file=sys.stderr)
         return 1
     exe_base = int(m.group(1), 16)
+    lld = len(m.group(1)) == LLD_ADDRESS_DIGITS
+    # The value a rel32 call needs: image-relative for link.exe, the address itself for lld-link (see above).
+    rel32_bias = 0 if lld else exe_base
     found = LINE.findall(text)
     if not found:
         print(f"checkgamebase: {path}: no ts2_rva symbol linked", file=sys.stderr)
@@ -54,15 +67,16 @@ def check_map(path):
     entries = ENTRY.findall(text)
     for name, value, kind in entries:
         rva = origsyms.decode(name)
-        want = None if rva is None else (BASE + rva - exe_base) & 0xFFFFFFFF
+        want = None if rva is None else (BASE + rva - rel32_bias) & 0xFFFFFFFF
         if rva is None:
             print(f"checkgamebase: {path}: {name}: not a name tools/origsyms.py generates", file=sys.stderr)
             bad += 1
         elif kind != "<absolute>" or int(value, 16) != want:
             print(f"checkgamebase: {path}: {name} = {value} {kind}, expected absolute {want:08x} "
-                  f"(RVA {rva:#x}, image base {exe_base:#x})", file=sys.stderr)
+                  f"(RVA {rva:#x}, image base {exe_base:#x}, {'lld-link' if lld else 'link.exe'})", file=sys.stderr)
             bad += 1
-    print(f"checkgamebase: {path}: {len(found)} ts2_rva symbol(s), {len(entries)} original-function symbol(s) checked")
+    print(f"checkgamebase: {path}: {len(found)} ts2_rva symbol(s), {len(entries)} original-function symbol(s) checked"
+          f"{' (lld-link map)' if lld else ''}")
     return bad
 
 
@@ -124,14 +138,61 @@ def non_rel32_refs(data):
 
 
 def check_objects(directory):
-    bad = n = 0
-    for obj in sorted(Path(directory).rglob("*.obj")):
-        n += 1
-        for sec, typ in non_rel32_refs(obj.read_bytes()):
-            print(f"checkgamebase: {obj}: section {sec}: relocation type {typ:#x} against an OriginalEntry symbol "
-                  f"(only a call or jump, rel32, reaches the right address)", file=sys.stderr)
-            bad += 1
-    print(f"checkgamebase: {directory}: {n} object(s) checked for non-rel32 references to original functions")
+    base_dir = Path(directory)
+    cache_path = base_dir / ".checkgamebase-cache.json"
+    tool_mtime = Path(__file__).stat().st_mtime_ns
+    cached = {}
+    if cache_path.exists():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if raw.get("v") == OBJ_CACHE_VERSION and raw.get("tool") == tool_mtime:
+                cached = raw.get("ok", {})
+        except (OSError, ValueError):
+            cached = {}
+
+    objs = []
+    stack = [("", str(base_dir))]
+    while stack:
+        rel_dir, full_dir = stack.pop()
+        with os.scandir(full_dir) as it:
+            for de in it:
+                name = de.name
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if de.is_dir(follow_symlinks=False):
+                    stack.append((rel, de.path))
+                elif name.lower().endswith(".obj"):
+                    st = de.stat(follow_symlinks=False)
+                    objs.append((rel, de.path, st.st_mtime_ns, st.st_size))
+    objs.sort(key=lambda e: e[0])
+
+    bad = scanned = 0
+    new_ok = {}
+    dirty = len(cached) != len(objs)
+    for rel, full_path, mtime_ns, size in objs:
+        hit = cached.get(rel)
+        if hit is not None and hit[0] == mtime_ns and hit[1] == size:
+            new_ok[rel] = hit
+            continue
+        scanned += 1
+        dirty = True
+        refs = non_rel32_refs(Path(full_path).read_bytes())
+        if refs:
+            for sec, typ in refs:
+                print(f"checkgamebase: {full_path}: section {sec}: relocation type {typ:#x} against an OriginalEntry symbol "
+                      f"(only a call or jump, rel32, reaches the right address)", file=sys.stderr)
+                bad += 1
+        else:
+            new_ok[rel] = [mtime_ns, size]
+
+    if dirty:
+        try:
+            tmp = cache_path.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps({"v": OBJ_CACHE_VERSION, "tool": tool_mtime, "ok": new_ok}), encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+
+    print(f"checkgamebase: {directory}: {len(objs)} object(s) checked ({scanned} scanned) for non-rel32 references to original functions")
     return bad
 
 

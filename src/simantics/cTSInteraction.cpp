@@ -1,15 +1,28 @@
 #include "simantics/cTSInteraction.h"
 
 #include "app/AppInit.h"
-#include "game/game.h"
 #include "game/vtable.h"
+#include "gz/cGZPersistResourceManager.h"
 #include "gz/cIGZString.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
+#include "simantics/PersonData.h"
+#include "simantics/cTSTreeTableEntry.h"
 
 #include <new>
+#include "ifaces/InteractionTable.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cIGZPersistDBRecord.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSSaveGameInfo.h"
+#include "ifaces/cTSSimulator.h"
+#include "ifaces/ObjectModule.h"
+#include "ifaces/TokenLanguageService.h"
+#include "ifaces/TreeStreamContext.h"
 
 // cTSInteraction (src/simantics/cTSInteraction.h). Every body was compiled /O2 in the original (tools/flagprofile.py).
 
@@ -29,11 +42,13 @@ enum : uint32_t {
     kNameSet = 1u << 7,
     kFlag8 = 1u << 8,
     kVetoed = 1u << 9,
-    kFlag10 = 1u << 10,
-    kFlag11 = 1u << 11,
-    kFlag12 = 1u << 12,
-    kFlag13 = 1u << 13,
-    kFlag14 = 1u << 14,
+    kAutonomous = 1u << 10,       // the person's own choice, not the player's; kept in person data 0xa6 while it runs
+    kChosenByAutonomy = 1u << 11, // the autonomy search picked it; its check tree is told so
+    kPathDisabled = 1u << 12,     // the pie menu disables the item together with the categories on its path
+    kLeafDisabled = 1u << 13,     // the pie menu disables the item only
+    // UNKNOWN: primitive 0x0d (0x5a0560) sets it from bit 4 of its extra flags, CopyFrom copies it, and a person does not start
+    // the next queued interaction while the last one has it (PrimPersonIdle.cpp).
+    kUnidentifiedFlag14 = 1u << 14,
 };
 
 constexpr uint32_t kPersonInterfaceId = 0x5a69d3d5; // cITSPerson (slot 17's query)
@@ -44,52 +59,47 @@ constexpr uint32_t kLanguageObjectId = 0xcdcbe0dd;
 // The object table: the cached singleton's slot 26; slot 29 looks an object up by id.
 void *ObjectTable()
 {
-    return VirtualCall<void *(__thiscall *)(void *), 26>(GetCachedSingleton());
+    return reinterpret_cast<void *>(TSGlobals()->GetObjectTable());
 }
 void *LookUpObject(int16_t id)
 {
-    return VirtualCall<void *(__thiscall *)(void *, int32_t), 29>(ObjectTable(), id);
+    return As<ifaces::GscObjectTable>(ObjectTable())->FindObject(id);
 }
 // The same, reading the id only after the table is fetched (as the original's getters do).
 void *LookUpObjectAt(const int16_t &id)
 {
     void *const table = ObjectTable();
-    return VirtualCall<void *(__thiscall *)(void *, int32_t), 29>(table, id);
-}
-// An object's id (cTSObject slot 47).
-uint16_t ObjectId(void *object)
-{
-    return VirtualCall<uint16_t(__thiscall *)(void *), 47>(object);
+    return As<ifaces::GscObjectTable>(table)->FindObject(id);
 }
 // A person's object (cITSPerson slot 8).
 void *PersonObject(void *person)
 {
-    return VirtualCall<void *(__thiscall *)(void *), 8>(person);
+    return reinterpret_cast<void *>(As<ifaces::cITSPerson>(person)->GetSimObject());
 }
 // The person's interactions (cITSPerson slots 132, 133; 126 / 129 the pending queue, 127 / 130 the action queue).
 cITSInteraction *CurrentInteraction(void *person)
 {
-    return VirtualCall<cITSInteraction *(__thiscall *)(void *), 132>(person);
+    return reinterpret_cast<cITSInteraction *>(As<ifaces::cITSPerson>(person)->GetCurrentInteraction());
 }
 cITSInteraction *SelectedInteraction(void *person)
 {
-    return VirtualCall<cITSInteraction *(__thiscall *)(void *), 133>(person);
+    return reinterpret_cast<cITSInteraction *>(As<ifaces::cITSPerson>(person)->GetSelectedInteraction());
 }
 int16_t PendingCount(void *person)
 {
-    return VirtualCall<int16_t(__thiscall *)(void *), 126>(person);
+    return As<ifaces::cITSPerson>(person)->GetPendingCount();
 }
 int16_t QueuedCount(void *person)
 {
-    return VirtualCall<int16_t(__thiscall *)(void *), 127>(person);
+    return As<ifaces::cITSPerson>(person)->GetActionQueueCount();
 }
 cITSInteraction *PendingAt(void *person, int32_t index)
 {
-    return VirtualCall<cITSInteraction *(__thiscall *)(void *, int32_t), 129>(person, index);
+    return reinterpret_cast<cITSInteraction *>(As<ifaces::cITSPerson>(person)->GetPendingAt(index));
 }
 cITSInteraction *QueuedAt(void *person, int32_t index)
 {
-    return VirtualCall<cITSInteraction *(__thiscall *)(void *, int32_t), 130>(person, index);
+    return reinterpret_cast<cITSInteraction *>(As<ifaces::cITSPerson>(person)->GetActionAt(static_cast<uint32_t>(index)));
 }
 // The persons the cached singleton's object table lists (slot 45: a vector of person pointers).
 struct PersonList {
@@ -98,62 +108,57 @@ struct PersonList {
 };
 PersonList *Persons()
 {
-    return VirtualCall<PersonList *(__thiscall *)(void *), 45>(ObjectTable());
+    return reinterpret_cast<PersonList *>(As<ifaces::ObjectModule>(ObjectTable())->GetPersons());
 }
 
-// The table entry slots the set-up functions read (cITSTreeTableEntry).
+// The table entry slots the set-up functions read (::cITSTreeTableEntry, src/simantics/cTSTreeTableEntry.h).
 struct Entry {
-    void *self;
-    uint32_t JoinIndex() const { return VirtualCall<uint32_t(__thiscall *)(void *), 37>(self); }
-    uint16_t ActionTreeId() const { return VirtualCall<uint16_t(__thiscall *)(void *), 76>(self); }
-    float AttenuationValue(uint8_t alternate) const // (the byte goes zero-extended)
-    {
-        return VirtualCall<float(__thiscall *)(void *, uint32_t), 84>(self, uint32_t{alternate});
-    }
-    cIGZString *NameString() const { return VirtualCall<cIGZString *(__thiscall *)(void *), 90>(self); }
-    bool AutoFirstSelect() const { return VirtualCall<bool(__thiscall *)(void *), 41>(self); }
-    bool AllowSubQueue() const { return VirtualCall<bool(__thiscall *)(void *), 19>(self); }
-    bool TypeSubQueue() const { return VirtualCall<bool(__thiscall *)(void *), 27>(self); }
-    int16_t UIDisplayType() const { return VirtualCall<int16_t(__thiscall *)(void *), 31>(self); }
-    bool DebugOnly() const { return VirtualCall<bool(__thiscall *)(void *), 39>(self); }
-    bool HasParameters() const { return VirtualCall<bool(__thiscall *)(void *), 50>(self); }
-    uint32_t ParameterA() const { return VirtualCall<uint32_t(__thiscall *)(void *), 48>(self); }
-    uint32_t ParameterB() const { return VirtualCall<uint32_t(__thiscall *)(void *), 46>(self); }
+    ::cITSTreeTableEntry *self;
+    uint32_t JoinIndex() const { return self->GetJoinIndex(); }
+    uint16_t ActionTreeId() const { return self->GetActionTreeId(); }
+    float AttenuationValue(uint8_t alternate) const { return self->GetAttenuationValue(alternate != 0); }
+    cIGZString *NameString() const { return self->GetNameString(); }
+    bool AutoFirstSelect() const { return self->GetAutoFirstSelect(); }
+    bool AllowSubQueue() const { return self->GetAllowSubQueue(); }
+    bool TypeSubQueue() const { return self->GetTypeSubQueue(); }
+    int16_t UIDisplayType() const { return self->GetUIDisplayType(); }
+    bool DebugOnly() const { return self->GetDebugOnly(); }
+    bool HasParameters() const { return self->GetFlag22(); }
+    uint32_t ParameterA() const { return self->GetIconGuid(); }
+    uint32_t ParameterB() const { return self->GetIconTableIndex(); }
 };
 // The interaction table's entry at an index (slot 13).
-void *TableEntryAt(void *table, uint32_t index)
+::cITSTreeTableEntry *TableEntryAt(void *table, uint32_t index)
 {
-    return VirtualCall<void *(__thiscall *)(void *, uint32_t), 13>(table, index);
-}
-// An object's interaction table (cTSObject slot 87, with 1).
-void *InteractionTable(void *object)
-{
-    return VirtualCall<void *(__thiscall *)(void *, uint32_t), 87>(object, 1);
+    return reinterpret_cast<::cITSTreeTableEntry *>(As<ifaces::InteractionTable>(table)->FindEntry(index));
 }
 // The person's byte that picks the alternate attenuation (cITSPerson slot 30).
 uint8_t AttenuationChoice(void *person)
 {
-    return VirtualCall<uint8_t(__thiscall *)(void *), 30>(person);
+    return As<ifaces::cITSPerson>(person)->PicksBestOnly();
 }
 // cRZString's slot 16 (operator=) on the name, through its vtable as the original calls it.
 void AssignName(cTSInteractionName &name, const cIGZString *value)
 {
-    VirtualCall<void *(__thiscall *)(void *, const cIGZString *), 16>(&name.mString, value);
+    static_cast<cIGZString &>(name.mString) = *value;
 }
 
 int32_t &SerialCounter()
 {
-    return *GameAddress<int32_t>(Self::kSerialCounter);
+    return ts2_rva_10da95c;
 }
 
 } // namespace
 
 // ---- construction ----
 
+// Our vtable under a C name (cTSInteraction::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cTSInteraction_vftable=??_7cTSInteraction@@6B@")
+
 cTSInteraction::cTSInteraction()
     : mRefCount(0), mSourceKind(0), mActorId(0), mStackObjectId(0), mGroupObjectId(0), mExtraObjectId(0),
       mInteractionIndex(-1), mArguments{0, 0, 0, 0}, mPriority(0), mActionTreeId(0), mAttenuation(0.0f), mAllowSubQueue(0),
-      mTypeSubQueue(0), mUIDisplayType(0), mWord32(0), mWord34(0), mParameterA(0), mParameterB(0), mLinkId(0), mLinkNext(0),
+      mTypeSubQueue(0), mUIDisplayType(0), mIconMask(0), mMenuOrder(0), mParameterA(0), mParameterB(0), mLinkId(0), mLinkNext(0),
       mName(), mSerial(0), mFlags(0)
 {
 }
@@ -230,7 +235,7 @@ bool cTSInteraction::Write(ifaces::cIGZOStream *stream)
     stream->SetGZStr(&mName.mString);
     stream->SetSint32(static_cast<int32_t>(mParameterA));
     stream->SetSint32(static_cast<int32_t>(mParameterB));
-    stream->SetSint16(mWord32);
+    stream->SetSint16(mIconMask);
     return !stream->GetError();
 }
 
@@ -239,8 +244,8 @@ bool cTSInteraction::Write(ifaces::cIGZOStream *stream)
 // when it was written in the language the game runs in (the resource's language, from a framework object made for it).
 bool cTSInteraction::Read(ifaces::cIGZIStream *stream)
 {
-    void *const owner = VirtualCall<void *(__thiscall *)(void *), 20>(stream);
-    const uint32_t version = *VirtualCall<uint32_t *(__thiscall *)(void *), 78>(owner);
+    void *const owner = As<ifaces::cIGZIStream>(stream)->GetMetadata();
+    const uint32_t version = *As<ifaces::TreeStreamContext>(owner)->GetVersionAddress();
     ObjectTable(); // asked for and not used
     uint32_t value32 = 0;
     stream->GetSint32(reinterpret_cast<int32_t *>(&value32));
@@ -264,7 +269,8 @@ bool cTSInteraction::Read(ifaces::cIGZIStream *stream)
     stream->GetSint16(&mActionTreeId);
     stream->GetFloat32(&mAttenuation);
     if (version >= 0x3e) {
-        uint32_t flags = version; // (the original reads into the slot that holds the version)
+        // ORIGINAL-QUIRK (docs/verification.md): Interaction_Stream seed 45 asserts the truncated-read fallback left in the reused stack slot.
+        uint32_t flags = version;
         stream->GetSint32(reinterpret_cast<int32_t *>(&flags));
         mFlags = flags;
         if (version >= 0x6f) {
@@ -291,22 +297,25 @@ bool cTSInteraction::Read(ifaces::cIGZIStream *stream)
             stream->GetSint32(reinterpret_cast<int32_t *>(&mParameterA));
             stream->GetSint32(reinterpret_cast<int32_t *>(&mParameterB));
             uint32_t language = 1;
+            void *resourceRaw = nullptr;
             cIGZUnknown *resource = nullptr;
-            if (VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(stream, kLanguageStreamId,
-                                                                               reinterpret_cast<void **>(&resource))) {
-                const uint32_t key = VirtualCall<const uint32_t *(__thiscall *)(void *), 3>(resource)[1];
+            if (As<ifaces::cIGZIStream>(stream)->QueryInterface(kLanguageStreamId, &resourceRaw)) {
+                resource = static_cast<cIGZUnknown *>(resourceRaw);
+                const uint32_t key =
+                    static_cast<const cGZPersistResourceKey *>(As<ifaces::cIGZPersistDBRecord>(resource)->GetKey())->group;
+                void *lookupRaw = nullptr;
                 cIGZUnknown *lookup = nullptr;
-                void *const framework = GetDirectorFrameworkObject();
-                if (VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 3>(
-                        framework, kLanguageClassId, kLanguageObjectId, reinterpret_cast<void **>(&lookup))) {
-                    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), 11>(lookup, key, 1);
-                    VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t *), 6>(lookup, 2, &language);
+                cIGZCOM *const framework = GZCOM();
+                if (static_cast<uint8_t>(framework->GetClassObject(kLanguageClassId, kLanguageObjectId, &lookupRaw))) {
+                    lookup = static_cast<cIGZUnknown *>(lookupRaw);
+                    As<ifaces::cITSSaveGameInfo>(lookup)->Load(key, 1);
+                    As<ifaces::cITSSaveGameInfo>(lookup)->GetUint32(2, &language);
                 }
                 if (lookup != nullptr) {
                     lookup->Release();
                 }
             }
-            if (VirtualCall<uint32_t(__thiscall *)(void *), 7>(appinit::GetLanguageService()) != language) {
+            if (As<ifaces::TokenLanguageService>(appinit::GetLanguageService())->GetLanguageId() != language) {
                 mName.mString.mString.clear();
             }
             if (resource != nullptr) {
@@ -314,10 +323,11 @@ bool cTSInteraction::Read(ifaces::cIGZIStream *stream)
             }
         }
         if (version >= 0xbb) {
-            stream->GetSint16(&mWord32);
+            stream->GetSint16(&mIconMask);
         }
     } else {
-        uint8_t value = static_cast<uint8_t>(version >> 24); // (the original reads into the version's top byte)
+        // ORIGINAL-QUIRK (docs/verification.md): the original reads into the version's top byte; matches truncated-read behavior.
+        uint8_t value = static_cast<uint8_t>(version >> 24);
         stream->GetUint8(&value);
         SetCheckPending(value != 0);
         stream->GetUint8(&value);
@@ -354,14 +364,14 @@ bool cTSInteraction::SetUpBetween(void *actor, void *source)
     cITSInteraction *const joined = CurrentInteraction(source);
     CopyFrom(joined);
     mSourceKind = 1;
-    mActorId = actor != nullptr ? static_cast<int16_t>(ObjectId(PersonObject(actor))) : int16_t(-1);
+    mActorId = actor != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(PersonObject(actor))->GetObjectId()) : int16_t(-1);
     mPriority = 0x32;
     SetCheckPending(false);
     SetFlag1(false);
     SetExtraObject(nullptr);
     bool found = false;
     if (void *const stackObject = GetStackObject()) {
-        if (void *const table = InteractionTable(stackObject)) {
+        if (void *const table = reinterpret_cast<void *>(As<ifaces::cTSObject>(stackObject)->GetInteractionTable(1))) {
             const Entry entry{TableEntryAt(table, static_cast<uint32_t>(joined->GetInteractionIndex()))};
             if (entry.self != nullptr && TableEntryAt(table, entry.JoinIndex()) != nullptr) {
                 const uint32_t join = entry.JoinIndex();
@@ -377,7 +387,7 @@ bool cTSInteraction::SetUpBetween(void *actor, void *source)
     }
     mArguments[0] = mArguments[1] = mArguments[2] = mArguments[3] = 0;
     mSerial = 0;
-    const Entry entry{GetTableEntry()};
+    const Entry entry{reinterpret_cast<::cITSTreeTableEntry *>(GetTableEntry())};
     void *const person = GetActor();
     if (entry.self != nullptr && mActorId != 0) {
         mActionTreeId = static_cast<int16_t>(entry.ActionTreeId());
@@ -406,20 +416,20 @@ bool cTSInteraction::SetUp(void *actor, void *stackObject, int32_t index, uint32
     mSourceKind = 0;
     SetCheckPending(false);
     SetFlag1(false);
-    mActorId = actor != nullptr ? static_cast<int16_t>(ObjectId(PersonObject(actor))) : int16_t(-1);
+    mActorId = actor != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(PersonObject(actor))->GetObjectId()) : int16_t(-1);
     SetExtraObject(extraObject);
     if (stackObject == nullptr) {
         mStackObjectId = -1;
         SetGroupObject(nullptr);
         mInteractionIndex = -1;
     } else {
-        mStackObjectId = static_cast<int16_t>(ObjectId(stackObject));
+        mStackObjectId = static_cast<int16_t>(As<ifaces::cTSObject>(stackObject)->GetObjectId());
         SetGroupObject(stackObject);
         mInteractionIndex = index;
     }
     mArguments[0] = mArguments[1] = mArguments[2] = mArguments[3] = 0;
     mSerial = 0;
-    const Entry entry{GetTableEntry()};
+    const Entry entry{reinterpret_cast<::cITSTreeTableEntry *>(GetTableEntry())};
     void *const person = GetActor();
     if (entry.self != nullptr && person != nullptr) {
         mActionTreeId = static_cast<int16_t>(entry.ActionTreeId());
@@ -453,8 +463,10 @@ bool cTSInteraction::CopyFrom(cITSInteraction *other)
     if (other == nullptr) {
         return false;
     }
+    void *sameRaw = nullptr;
     cTSInteraction *same = nullptr;
-    if (other->QueryInterface(kClassId, reinterpret_cast<void **>(&same))) {
+    if (other->QueryInterface(kClassId, &sameRaw)) {
+        same = static_cast<cTSInteraction *>(sameRaw);
         mSourceKind = same->mSourceKind;
         mActorId = same->mActorId;
         mStackObjectId = same->mStackObjectId;
@@ -478,13 +490,13 @@ bool cTSInteraction::CopyFrom(cITSInteraction *other)
         mUIDisplayType = same->mUIDisplayType;
         mParameterA = same->mParameterA;
         mParameterB = same->mParameterB;
-        mWord32 = same->mWord32;
+        mIconMask = same->mIconMask;
     } else {
         mSourceKind = other->GetSourceKind();
         void *const person = other->GetActor();
-        mActorId = person != nullptr ? static_cast<int16_t>(ObjectId(PersonObject(person))) : int16_t(-1);
+        mActorId = person != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(PersonObject(person))->GetObjectId()) : int16_t(-1);
         void *const stackObject = other->GetStackObject();
-        mStackObjectId = stackObject != nullptr ? static_cast<int16_t>(ObjectId(stackObject)) : int16_t(-1);
+        mStackObjectId = stackObject != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(stackObject)->GetObjectId()) : int16_t(-1);
         SetGroupObject(other->GetGroupObject());
         SetExtraObject(other->GetExtraObject());
         mInteractionIndex = other->GetInteractionIndex();
@@ -513,7 +525,7 @@ bool cTSInteraction::CopyFrom(cITSInteraction *other)
         mLinkNext = other->GetLinkNext();
         other->GetParameters(&mParameterA, &mParameterB);
         mUIDisplayType = other->GetUIDisplayType();
-        mWord32 = other->GetWord32();
+        mIconMask = other->GetWord32();
     }
     if (same != nullptr) {
         same->Release();
@@ -549,8 +561,9 @@ void *cTSInteraction::GetActor()
     if (object == nullptr) {
         return nullptr;
     }
-    cIGZUnknown *person = nullptr;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(object, kPersonInterfaceId, reinterpret_cast<void **>(&person));
+    void *personRaw = nullptr;
+    As<ifaces::cTSObject>(object)->QueryInterface(kPersonInterfaceId, &personRaw);
+    cIGZUnknown *const person = static_cast<cIGZUnknown *>(personRaw);
     cIGZUnknown *const result = person;
     if (person != nullptr) {
         person->Release();
@@ -569,7 +582,7 @@ void *cTSInteraction::GetTableEntry()
 {
     void *const stackObject = GetStackObject();
     if (stackObject != nullptr) {
-        void *const table = InteractionTable(stackObject);
+        void *const table = reinterpret_cast<void *>(As<ifaces::cTSObject>(stackObject)->GetInteractionTable(1));
         if (table != nullptr) {
             return TableEntryAt(table, static_cast<uint32_t>(mInteractionIndex));
         }
@@ -581,7 +594,7 @@ void *cTSInteraction::GetTableEntry()
 cIGZString *cTSInteraction::GetName()
 {
     if (mName.mString.mString.size() == 0) {
-        const Entry entry{GetTableEntry()};
+        const Entry entry{reinterpret_cast<::cITSTreeTableEntry *>(GetTableEntry())};
         if (entry.self != nullptr) {
             std::string name(mName.mString.mString);
             if (entry.DebugOnly()) {
@@ -635,8 +648,8 @@ void cTSInteraction::SetFlag1(bool on)
 bool cTSInteraction::GetFlag14() { return (mFlags >> 14) & 1; }
 void cTSInteraction::SetFlag14(bool on)
 {
-    mFlags &= ~kFlag14;
-    if (on) mFlags |= kFlag14;
+    mFlags &= ~kUnidentifiedFlag14;
+    if (on) mFlags |= kUnidentifiedFlag14;
 }
 bool cTSInteraction::GetCheckPending() { return (mFlags >> 2) & 1; }
 void cTSInteraction::SetCheckPending(bool on)
@@ -671,14 +684,14 @@ void cTSInteraction::SetFlag6(bool on)
 bool cTSInteraction::GetFlag10() { return (mFlags >> 10) & 1; }
 void cTSInteraction::SetFlag10(bool on)
 {
-    mFlags &= ~kFlag10;
-    if (on) mFlags |= kFlag10;
+    mFlags &= ~kAutonomous;
+    if (on) mFlags |= kAutonomous;
 }
 bool cTSInteraction::GetFlag11() { return (mFlags >> 11) & 1; }
 void cTSInteraction::SetFlag11(bool on)
 {
-    mFlags &= ~kFlag11;
-    if (on) mFlags |= kFlag11;
+    mFlags &= ~kChosenByAutonomy;
+    if (on) mFlags |= kChosenByAutonomy;
 }
 bool cTSInteraction::GetNameSet() { return (mFlags >> 7) & 1; }
 void cTSInteraction::SetNameSet(bool on)
@@ -701,14 +714,14 @@ void cTSInteraction::SetVetoed(bool on)
 bool cTSInteraction::GetFlag12() { return (mFlags >> 12) & 1; }
 void cTSInteraction::SetFlag12(bool on)
 {
-    mFlags &= ~kFlag12;
-    if (on) mFlags |= kFlag12;
+    mFlags &= ~kPathDisabled;
+    if (on) mFlags |= kPathDisabled;
 }
 bool cTSInteraction::GetFlag13() { return (mFlags >> 13) & 1; }
 void cTSInteraction::SetFlag13(bool on)
 {
-    mFlags &= ~kFlag13;
-    if (on) mFlags |= kFlag13;
+    mFlags &= ~kLeafDisabled;
+    if (on) mFlags |= kLeafDisabled;
 }
 
 void *cTSInteraction::GetExtraObject()
@@ -724,19 +737,20 @@ int16_t cTSInteraction::GetGroupObjectId() { return mGroupObjectId; }
 
 void cTSInteraction::SetGroupObject(void *object)
 {
-    mGroupObjectId = object != nullptr ? static_cast<int16_t>(ObjectId(object)) : int16_t(-1);
+    mGroupObjectId = object != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetObjectId()) : int16_t(-1);
 }
 
 void cTSInteraction::SetExtraObject(void *object)
 {
-    mExtraObjectId = object != nullptr ? static_cast<int16_t>(ObjectId(object)) : int16_t(-1);
+    mExtraObjectId = object != nullptr ? static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetObjectId()) : int16_t(-1);
 }
 
 // A new link id: the cached singleton's slot 3 object, its slot 43.
-void cTSInteraction::AssignLinkId()
+uint16_t cTSInteraction::AssignLinkId()
 {
-    void *const source = VirtualCall<void *(__thiscall *)(void *), 3>(GetCachedSingleton());
-    mLinkId = VirtualCall<uint16_t(__thiscall *)(void *), 43>(source);
+    void *const source = As<ifaces::cITSGlobals>(TSGlobals())->GetSimulator();
+    mLinkId = As<ifaces::cTSSimulator>(source)->NextLinkId();
+    return mLinkId;
 }
 
 // Follows the chain from this interaction's next link, over every person but `exceptPerson`: a linked interaction that is a
@@ -767,7 +781,7 @@ void cTSInteraction::CancelLinked(void *exceptPerson)
                 }
             }
             if (running != nullptr) {
-                VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t), 11>(person, 0x6e, 1, 1);
+                As<ifaces::cITSPerson>(person)->SetPersonData(PersonData::kLinkedInteractionCancelled, 1, PersonData::kPersonDataFlag);
                 next = running->GetLinkNext();
                 running->SetLinkNext(0);
                 found = true;
@@ -793,7 +807,7 @@ void cTSInteraction::CancelLinked(void *exceptPerson)
             if (queued != nullptr) {
                 const uint16_t following = queued->GetLinkNext();
                 queued->SetLinkNext(0);
-                VirtualCall<void(__thiscall *)(void *, uint32_t), 123>(person, queued->GetSerial());
+                As<ifaces::cITSPerson>(person)->CancelInteraction(queued->GetSerial());
                 next = following;
                 found = true;
             }
@@ -854,10 +868,10 @@ void cTSInteraction::GetParameters(uint32_t *a, uint32_t *b)
     *b = mParameterB;
 }
 
-int16_t cTSInteraction::GetWord32() { return mWord32; }
-void cTSInteraction::SetWord32(int16_t value) { mWord32 = value; }
-int16_t cTSInteraction::GetWord34() { return mWord34; }
-void cTSInteraction::SetWord34(int16_t value) { mWord34 = value; }
+int16_t cTSInteraction::GetWord32() { return mIconMask; }
+void cTSInteraction::SetWord32(int16_t value) { mIconMask = value; }
+int16_t cTSInteraction::GetWord34() { return mMenuOrder; }
+void cTSInteraction::SetWord34(int16_t value) { mMenuOrder = value; }
 
 bool cTSInteraction::HasGroup()
 {
@@ -1089,7 +1103,7 @@ void __fastcall cTSInteractionAdapters::SetGroupObject(Self *self, void *, void 
     [[msvc::forceinline_calls]] return self->Self::SetGroupObject(object);
 }
 
-void __fastcall cTSInteractionAdapters::AssignLinkId(Self *self, void *)
+uint16_t __fastcall cTSInteractionAdapters::AssignLinkId(Self *self, void *)
 {
     [[msvc::forceinline_calls]] return self->Self::AssignLinkId();
 }

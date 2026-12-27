@@ -1,0 +1,1 @@
+{"iface": "cTSSimulator", "class": "cTSSimulator", "vtable": 4, "slot": 43, "name": "NextLinkId", "ret": "u16", "params": [], "source": "lane 261214u: cTSInteraction::AssignLinkId 0x450520 calls TSGlobals()->GetSimulator() (slot 3) then simulator slot 43 to assign mLinkId (u16)", "tentative": true, "lane": "261214u"}

@@ -1,6 +1,8 @@
 #pragma once
-// Generated from the binary (scratch script, not committed): the director table's indices. RVAs are
-// 1.18.0.187. See COMDirectors.h.
+#include <cstdint>
+
+// The COM directors as data (COMDirectorData.cpp; see COMDirectors.h). The indices and the tables' contents were read
+// from the binary; RVAs are 1.18.0.187.
 namespace comdir {
 
 enum DirectorIndex : unsigned {
@@ -47,6 +49,61 @@ enum DirectorIndex : unsigned {
     kDir_TSUICommon = 40,
 };
 constexpr unsigned kDirectorCount = 41;
+
+// What one step of a director constructor does.
+enum Op : uint8_t {
+    kAddCls = 1,              // AddCls(clsid a, the factory)
+    kAddClsDirect = 2,        // the variant with kind 2 (0x1ae0ad)
+    kAddDirector = 3,         // AddDirector(getter of director a)
+    kAddDirectorIfPresent = 4,// if (getter of director a != null) AddDirector(getter of director a)
+    kAddClsIfSimProbe = 5,    // kAddCls only when the probe at 0x416530 succeeds
+    kAddTSSGHelper = 6,       // 0x140fe3: AddDirector(TSSG getter) on the director in `this`
+    kAddEngineHelper = 7,     // 0x140ff3: AddDirector of the ten engine directors
+};
+
+struct Step {
+    uint8_t op;
+    uint32_t a;        // class id, or DirectorIndex
+    uint32_t b;        // the factory's RVA in the game
+    void *const *ours; // the cell with our factory (COMFactories.h); null while the class is still the game's
+
+    void *Factory() const { return ours ? *ours : nullptr; }
+};
+
+// Constructor/getter properties.
+constexpr uint8_t kCtorUnwinds = 1;   // the constructor has an EH frame: a throw destroys the base
+constexpr uint8_t kGetterUnwinds = 2; // the getter has an EH frame: a throw aborts the static's guard
+constexpr uint8_t kInlineCtor = 4;    // the constructor body is inlined into the getter
+constexpr uint8_t kStaticInit = 8;    // not a function-local static: built by a static initialiser
+
+struct DirectorSpec {
+    const char *name;     // RTTI class name
+    uint32_t id;          // GetDirectorID (slot 13)
+    uint32_t ctorRva;     // the constructor (0 when inlined into the getter or the initialiser)
+    uint32_t getterRva;   // the function-local static's getter (for kStaticInit: a plain accessor)
+    uint32_t initRva;     // the static initialiser (kStaticInit only)
+    uint32_t staticRva;   // the director object
+    uint32_t guardRva;    // its thread-safe-static guard (0 for kStaticInit)
+    // (the game's vtables are in tests/com_directors.cpp, kGameVTables: our code never stores them, and the host must
+    // not hold them, or tools/callers.py counts them as live)
+    uint16_t firstStep;   // into kSteps
+    uint16_t stepCount;
+    uint8_t flags;
+};
+
+extern const DirectorSpec kDirectorSpecs[kDirectorCount];
+extern const Step kSteps[];
+
+// The audio director (comdir::AudioDirector) has a constructor of its own, whose AddCls calls are these, in order.
+struct ClassFactory {
+    uint32_t clsid;
+    uint32_t factoryRva;
+    void *const *ours; // as Step's
+
+    void *Factory() const { return ours ? *ours : nullptr; }
+};
+extern const ClassFactory kAudioClasses[];
+extern const unsigned kAudioClassCount;
 
 #define COMDIR_FOR_EACH_DIRECTOR(X) \
     X(0) \

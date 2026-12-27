@@ -4,7 +4,7 @@
 #include "gz/CommandParser.h"    // EnumTable::Lookup
 #include "gz/MaterialCommands.h" // ParserFace
 #include "gz/cIGZCOM.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "sg/SGLightInterfaces.h"
 #include "sg/cIDiffusionLightExtension.h"
 #include "sg/cLightRefNode.h" // cILightRefNode
@@ -254,7 +254,7 @@ void cLightSettings::Apply(nGZSceneGraph::cICompositionTreeNode *node)
             cIDiffusionLightExtension *extension = nullptr;
             // node: cIObjectGraphNode slot 24
             if (!node->FindExtension(cIDiffusionLightExtension::kIid, reinterpret_cast<void **>(&extension), nullptr)) {
-                auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+                cIGZCOM *com = GZCOM();
                 if (extension) { // a miss that still answered one: let it go
                     cIDiffusionLightExtension *old = extension;
                     extension = nullptr;

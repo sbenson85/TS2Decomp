@@ -1,7 +1,7 @@
 #include "gz/cGZClipboardManager.h"
+#include "game/vtable.h"
 
 #include "game/game.h"
-#include "game/vtable.h"
 #include "ifaces/cIGZCriticalSection.h"
 
 #include <new>
@@ -17,17 +17,6 @@ struct Locked {
     ifaces::cIGZCriticalSection *mLock;
 };
 
-// The clipboard's reference count (its cIGZUnknown slots 1 and 2).
-void AddRefClip(Clip *clip) { As<cIGZUnknown>(clip)->AddRef(); }
-void ReleaseClip(Clip *clip) { As<cIGZUnknown>(clip)->Release(); }
-
-// A call to one of the clipboard's other virtual slots, with the caller's argument words passed on unchanged (the
-// slots' names and types: cIGZClipboard, gz/cGZClipboardManagerClipboard.h).
-template <typename R, typename... Args> R CallSlot(Clip *clip, int slot, Args... args)
-{
-    return VirtualSlot<R(__thiscall *)(void *, Args...)>(clip, slot)(clip, args...);
-}
-
 } // namespace
 
 // ---- cGZClipboardManager ---------------------------------------------------------------------------------------------
@@ -35,14 +24,10 @@ template <typename R, typename... Args> R CallSlot(Clip *clip, int slot, Args...
 cGZClipboardManager::cGZClipboardManager()
     : rz::cRZSystemService(kServiceId, kPriority), mInitialised(false), mLockedRefCount(0)
 {
-    mLock.Construct();
 }
 
-cGZClipboardManager::~cGZClipboardManager()
-{
-    // The lock first, then the map (the member's destructor), then the service part.
-    mLock.Destruct();
-}
+// The members in reverse order (the lock, then the map), then the service part.
+cGZClipboardManager::~cGZClipboardManager() = default;
 
 bool cGZClipboardManager::QueryInterface(uint32_t riid, void **ppv)
 {
@@ -134,7 +119,7 @@ uint32_t cGZClipboardManager::GetClipboards(Clip **out, uint32_t *count)
         auto it = mClipboards.begin();
         do {
             Clip *clip = it->second;
-            AddRefClip(clip);
+            clip->AddRef();
             out[copied++] = clip;
             ++it;
         } while (copied < *count);
@@ -145,10 +130,10 @@ uint32_t cGZClipboardManager::GetClipboards(Clip **out, uint32_t *count)
 bool cGZClipboardManager::AddClipboard(Clip *clip)
 {
     Locked lock(&mLock);
-    uint32_t id = CallSlot<uint32_t>(clip, 5);
+    uint32_t id = clip->GetId();
     RemoveClipboard(id); // replace an existing one
-    AddRefClip(clip);
-    CallSlot<void>(clip, 3);
+    clip->AddRef();
+    clip->Init();
     mClipboards.insert(cGZClipboardMap::value_type(id, clip));
     return true;
 }
@@ -160,8 +145,8 @@ bool cGZClipboardManager::RemoveClipboard(uint32_t id)
     if (id == kAll) {
         for (auto it = map.begin(); it != map.end(); ++it) {
             Clip *clip = it->second;
-            CallSlot<void>(clip, 4);
-            ReleaseClip(clip);
+            clip->Shutdown();
+            clip->Release();
         }
         map.clear();
         return true;
@@ -169,8 +154,8 @@ bool cGZClipboardManager::RemoveClipboard(uint32_t id)
     auto it = map.find(id);
     if (it == map.end()) return false;
     Clip *clip = it->second;
-    CallSlot<void>(clip, 4);
-    ReleaseClip(clip);
+    clip->Shutdown();
+    clip->Release();
     map.erase(it);
     return true;
 }
@@ -181,8 +166,8 @@ bool cGZClipboardManager::DetachClipboard(Clip *clipboard)
     cGZClipboardMap &map = mClipboards;
     for (auto it = map.begin(); it != map.end(); ++it) {
         if (it->second != clipboard) continue;
-        CallSlot<void>(clipboard, 4);
-        ReleaseClip(clipboard);
+        clipboard->Shutdown();
+        clipboard->Release();
         map.erase(it);
         return true;
     }
@@ -191,21 +176,21 @@ bool cGZClipboardManager::DetachClipboard(Clip *clipboard)
 
 // 11..20 -----------------------------------------------------------------------------------------
 
-bool cGZClipboardManager::Slot11(uint32_t a1, uint32_t id)
+bool cGZClipboardManager::HasFormat(uint32_t format, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAny) {
         for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) {
-            if (CallSlot<bool>(it->second, 10, a1)) return true;
+            if (it->second->HasFormat(format)) return true;
         }
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 10, a1);
+    return clip->HasFormat(format);
 }
 
-uint32_t cGZClipboardManager::Slot12(void *array, uint32_t *count, uint32_t id)
+uint32_t cGZClipboardManager::GetFormats(uint32_t *formats, uint32_t *count, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAll) {
@@ -215,7 +200,7 @@ uint32_t cGZClipboardManager::Slot12(void *array, uint32_t *count, uint32_t id)
             for (;;) {
                 if (it == mClipboards.end()) break;
                 uint32_t remaining = *count - total;
-                total += CallSlot<uint32_t>(it->second, 11, static_cast<void *>(static_cast<uint32_t *>(array) + total), &remaining);
+                total += it->second->GetFormats(formats + total, &remaining);
                 ++it;
                 if (total >= *count) break;
             }
@@ -225,108 +210,108 @@ uint32_t cGZClipboardManager::Slot12(void *array, uint32_t *count, uint32_t id)
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return *count;
-    return CallSlot<uint32_t>(clip, 11, array, count);
+    return clip->GetFormats(formats, count);
 }
 
-uint32_t cGZClipboardManager::Slot13(uint32_t a1)
+uint32_t cGZClipboardManager::FindClipboardWithFormat(uint32_t format)
 {
     Locked lock(&mLock);
     for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) {
-        if (CallSlot<bool>(it->second, 10, a1)) return it->first;
+        if (it->second->HasFormat(format)) return it->first;
     }
     return kNone;
 }
 
-bool cGZClipboardManager::Slot14(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id)
+bool cGZClipboardManager::QueryData(uint32_t format, uint32_t iid, void **out, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAny) {
         for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) {
-            if (CallSlot<bool>(it->second, 12, a1, a2, a3)) return true;
+            if (it->second->QueryData(format, iid, out)) return true;
         }
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 12, a1, a2, a3);
+    return clip->QueryData(format, iid, out);
 }
 
-bool cGZClipboardManager::Slot15(uint32_t a1, uint32_t a2, uint32_t id)
+bool cGZClipboardManager::SetData(cIGZClipboardData *data, bool clear, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAll) {
         // The results are ignored and the answer is false.
-        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) CallSlot<bool>(it->second, 14, a1, a2);
+        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) it->second->SetData(data, clear);
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 14, a1, a2);
+    return clip->SetData(data, clear);
 }
 
-bool cGZClipboardManager::Slot16(uint32_t a1, uint32_t id)
+bool cGZClipboardManager::RemoveData(uint32_t format, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAll) {
-        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) CallSlot<void>(it->second, 15, a1);
+        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) it->second->RemoveData(format);
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    CallSlot<void>(clip, 15, a1);
+    clip->RemoveData(format);
     return true;
 }
 
-bool cGZClipboardManager::Slot17(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id)
+bool cGZClipboardManager::UnidentifiedClipboardSlot16(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAny) {
         for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) {
-            if (CallSlot<bool>(it->second, 16, a1, a2, a3)) return true;
+            if (it->second->UnidentifiedSlot16(a1, a2, a3)) return true;
         }
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 16, a1, a2, a3);
+    return clip->UnidentifiedSlot16(a1, a2, a3);
 }
 
-bool cGZClipboardManager::Slot18(uint32_t a1, uint32_t id)
+bool cGZClipboardManager::GetText(cIGZString *out, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAny) {
         for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) {
-            if (CallSlot<bool>(it->second, 17, a1)) return true;
+            if (it->second->GetText(out)) return true;
         }
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 17, a1);
+    return clip->GetText(out);
 }
 
-bool cGZClipboardManager::Slot19(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t /*unused*/, uint32_t id)
+bool cGZClipboardManager::UnidentifiedClipboardSlot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t /*unused*/, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAll) {
-        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) CallSlot<bool>(it->second, 18, a1, a2, a3, 1u);
+        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) it->second->UnidentifiedSlot18(a1, a2, a3, 1u);
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 18, a1, a2, a3, 1u);
+    return clip->UnidentifiedSlot18(a1, a2, a3, 1u);
 }
 
-bool cGZClipboardManager::Slot20(uint32_t a1, uint32_t a2, uint32_t id)
+bool cGZClipboardManager::SetText(const cIGZString *text, bool clear, uint32_t id)
 {
     Locked lock(&mLock);
     if (id == kAll) {
-        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) CallSlot<bool>(it->second, 19, a1, a2);
+        for (auto it = mClipboards.begin(); it != mClipboards.end(); ++it) it->second->SetText(*text, clear);
         return false;
     }
     Clip *clip = GetClipboard(id);
     if (!clip) return false;
-    return CallSlot<bool>(clip, 19, a1, a2);
+    return clip->SetText(*text, clear);
 }
 
 // ---- adapters --------------------------------------------------------------------------------------------------------

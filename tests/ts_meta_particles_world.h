@@ -365,7 +365,7 @@ void *__cdecl ArenaMalloc(uint32_t bytes)
 // What every test of the effect's code keeps alive around its seeds.
 struct MetaWorld {
     Overrides overrides;
-    shape::StandIn sprintfStand{kSprintf, &cRZString::Sprintf, &StandSprintf};
+    shape::StandIn sprintfStand{kSprintf, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf};
     shape::StandIn alloc{kMalloc, &RZMemory::Malloc, &ArenaMalloc};
 };
 
@@ -431,9 +431,9 @@ void RandomColliders(Description &d, std::mt19937 &r, unsigned n)
     for (unsigned i = 0; i < n; ++i) {
         cTSParticleCollider c;
         c.mName = kNames[1 + r() % 2];
-        c.m50 = float(r() % 3) * 0.5f; // the chance a hit ends the particle: never, a draw, always
-        if (r() % 2) c.m54 = kNames[1 + r() % 2];
-        if (r() % 2) c.m6C = kNames[1 + r() % 2];
+        c.mKillChance = float(r() % 3) * 0.5f; // the chance a hit ends the particle: never, a draw, always
+        if (r() % 2) c.mHitEffect = kNames[1 + r() % 2];
+        if (r() % 2) c.mKillEffect = kNames[1 + r() % 2];
         d.mColliders.push_back(c);
     }
 }
@@ -452,14 +452,14 @@ void RandomDescription(Description &d, std::mt19937 &r, bool tame, uint32_t low,
         RandomCurve(d.mRate, r, true);
         for (float &v : d.mRate.mValues) v *= 16.0f;
     }
-    d.m28 = {r() % 3 ? -1.0f : value(), value()};
+    d.mDelayRange = {r() % 3 ? -1.0f : value(), value()};
     d.m30 = {r() % 3 ? -1.0f : value(), value()};
     if (tame && d.m30.x >= 0.0f) { // a negative pause never ends the emitter's loop, in the game too
         d.m30.x = Positive(r);
         d.m30.y = d.m30.x + Positive(r);
     }
-    d.m38 = {value(), value(), value()};
-    d.m44 = {value(), value(), value()};
+    d.mDirectionMin = {value(), value(), value()};
+    d.mDirectionMax = {value(), value(), value()};
     d.mEmitVolume = {value(), value()};
     d.mSourceMin = {value(), value(), value()};
     d.mSourceMax = {value(), value(), value()};

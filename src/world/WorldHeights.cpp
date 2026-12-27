@@ -1,11 +1,14 @@
-// The heights of nTSWorld's helper module (lane RZ): src/world/WorldHeights.h. Built for speed (/O2).
+// The heights of nTSWorld's helper module (RVAs 1.18.0.187): src/world/WorldHeights.h. Built for speed (/O2).
 #include "world/WorldHeights.h"
 
-#include "game/original.h"
 #include "misc/X87.h"
+#include "rz/cRZString.h"
 #include "world/WorldTileMath.h"
+#include "world/WorldIterators.h"
+#include "world/WorldCatalog.h"
 #include "world/WorldService.h"
 
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 
@@ -13,23 +16,21 @@ namespace worldheights {
 
 namespace {
 
-constexpr float kHalf = 0.5f;             // 0xd9c694
-constexpr float kOne = 1.0f;              // 0xd9c698
-constexpr float kRoundBias = 12582912.0f; // 0xd9ff00: 1.5 * 2^23
+constexpr float kHalf = 0.5f; // 0xd9c694
+constexpr float kOne = 1.0f;  // 0xd9c698
 
 using nTSWorld::WorldPoint;
 using nTSWorld::WorldTile;
 
-// The compiler's floor to an integer (as worldmath's): round (v - 0.5) through the magic number, one more when that
-// integer plus one is exactly v.
+// Matches the game's fast-floor (1.5 * 2^23 bias): std::floor differs on negative subnormals
+// (-tiny rounds to 0, not -1) and |v| >= 2^22 bit patterns exercised by the existing difftest suites.
 int32_t FloorToInt(float v)
 {
-    const float biased = (v - kHalf) + kRoundBias;
+    const float biased = v - 0.5f + 12582912.0f;
     uint32_t bits;
     std::memcpy(&bits, &biased, sizeof(bits));
-    int32_t result = static_cast<int32_t>(bits - 0x4b400000u);
-    if (static_cast<float>(result + 1) == v) result += 1;
-    return result;
+    const int32_t n = static_cast<int32_t>(bits + 0xb4c00000u);
+    return static_cast<float>(n + 1) == v ? n + 1 : n;
 }
 
 // A float's bits as a sign-magnitude integer, so that the difference of two counts the floats between them.
@@ -143,29 +144,119 @@ double __cdecl GroundHeightAt(const WorldPoint *point)
     return nearEdge * (kOne - u) + farEdge * u;
 }
 
-namespace {
-// 0x7e28d0 (WU-2's, an original here): the level whose ground is the highest at or under the point's z.
-int32_t LevelOfGround(const float *in)
+int32_t __cdecl LevelOfGround(const float *position)
 {
-    return OriginalFunction<int32_t(__cdecl *)(const float *), 0x7e28d0>()(in);
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    const int32_t lowest = db->GetMinLevel();
+    for (int32_t level = db->GetMaxLevel(); level >= lowest; --level) {
+        const WorldPoint point{position[0], position[1], level};
+        const float ground = static_cast<float>(GroundHeightAt(&point));
+        if (position[2] + 0.01f > ground) return level;
+    }
+    return lowest;
 }
-} // namespace
 
-int32_t *__cdecl WithLevelAboveGround(int32_t *out, const float *in)
+int32_t __cdecl NearestGroundLevel(const float *position)
+{
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    const int32_t lowest = db->GetMinLevel();
+    float above = FLT_MAX; // the ground of the level above
+    for (int32_t level = db->GetMaxLevel(); level >= lowest; --level) {
+        const WorldPoint point{position[0], position[1], level};
+        const float ground = static_cast<float>(GroundHeightAt(&point));
+        if (position[2] >= ground) return (ground + above) * 0.5f >= position[2] ? level : level + 1;
+        above = ground;
+    }
+    return lowest;
+}
+
+bool __cdecl VertexTouchesDeckFoundation(const int32_t *vertex)
+{
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    worlditer::TileEdgeIterator around{0, {vertex[0], vertex[1], vertex[2]}};
+    for (; around.index != 4; ++around.index) {
+        worlditer::TileCoordQuadrant at;
+        around.Get(&at);
+        WorldTile tile{at.x, at.y, at.level, static_cast<int8_t>(at.quadrant)};
+        if (!db->IsInside(&tile)) continue;
+        for (int32_t bit = 1; bit <= 8; bit <<= 1) {
+            if (!(bit & at.quadrant)) continue;
+            const WorldTile quadrant{at.x, at.y, at.level, static_cast<int8_t>(bit)};
+            if (db->GetDeckFoundation(&quadrant) == 4) return true;
+        }
+    }
+    return false;
+}
+
+bool __cdecl IsDeckFoundationTile(const worldmath::TileQuadrant *tile)
+{
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    const WorldTile at{tile->x, tile->y, tile->level, static_cast<int8_t>(tile->quadrant)};
+    // ORIGINAL-BUG: 0x7e0380 (and its wrappers 0x7e0430, 0x7e0470): the world database is dereferenced without a null check.
+    if (!db->IsInside(&at)) return false;
+    const uint32_t deck = db->GetDeckFoundation(&at);
+    return worldcatalog::IsDeckFoundation(&deck);
+}
+
+bool __cdecl IsDeckFoundationKind4Tile(const worldmath::TileQuadrant *tile)
+{
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    // ORIGINAL-BUG: 0x7e0920: the world database is dereferenced without a null check.
+    const uint32_t deck = db->GetDeckFoundation(reinterpret_cast<const WorldTile *>(tile));
+    return worldcatalog::IsDeckFoundationKind4(&deck);
+}
+
+bool __cdecl IsLevelBelowDeckFoundation(const worldmath::TileQuadrant *tile)
+{
+    worldmath::TileQuadrant below = *tile;
+    below.level = tile->level - 1;
+    return IsDeckFoundationTile(&below);
+}
+
+bool __cdecl IsSunkenTile(const int32_t *tile)
+{
+    const worldmath::TileQuadrant whole{tile[0], tile[1], tile[2], 0xf};
+    return IsLevelBelowDeckFoundation(&whole);
+}
+
+bool __cdecl TerrainTypeIsRoad(const int32_t *tile)
+{
+    nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
+    const WorldTile whole{tile[0], tile[1], tile[2], 0xf, {}};
+    const char *const pattern = db->GetFloorPatternName(&whole).text;
+    const char *const empty = db->GetEmptyPatternName().text;
+    if (!pattern) {
+        if (!empty) return false;
+    } else if (empty && _stricmp(pattern, empty) == 0) {
+        return false;
+    }
+    // ORIGINAL-BUG: 0x7e056c falls through to strlen(nullptr) if pattern is null while empty is non-null.
+    cRZString name(pattern);
+    return name.StartsWith("road_", 5, true) || name.StartsWith("sidewalk", 8, true);
+}
+
+bool __cdecl SegmentOnDeckFoundation(const float *segment)
+{
+    int32_t start[3], end[3];
+    return VertexTouchesDeckFoundation(worldmath::RoundPositionToTileB(start, segment)) &&
+           VertexTouchesDeckFoundation(worldmath::RoundPositionToTileB(end, segment + 3));
+}
+
+WorldPoint *__cdecl WithLevelAboveGround(WorldPoint *out, const float *in)
 {
     const int32_t level = LevelOfGround(in);
-    std::memcpy(&out[0], &in[0], sizeof(int32_t));
-    std::memcpy(&out[1], &in[1], sizeof(int32_t));
-    out[2] = level + 1;
+    out->x = in[0];
+    out->y = in[1];
+    out->level = level + 1;
     return out;
 }
 
-int32_t *__cdecl WithLevelOfGround(int32_t *out, const float *in)
+WorldPoint *__cdecl WithLevelOfGround(WorldPoint *out, const float *in)
 {
     const int32_t level = LevelOfGround(in);
-    std::memcpy(&out[0], &in[0], sizeof(int32_t));
-    std::memcpy(&out[1], &in[1], sizeof(int32_t));
-    out[2] = level;
+    out->x = in[0];
+    out->y = in[1];
+    out->level = level;
     return out;
 }
 
@@ -175,9 +266,9 @@ bool __cdecl HasFloorOrGroundAt(const float *position, bool checkVisible)
     worldmath::PositionToTileQuadrant(&tile, position);
     nTSWorld::cIWorldDB *const db = worldsvc::CachedWorldDB();
     if (!db) return false;
-    const auto *worldTile = reinterpret_cast<const WorldTile *>(&tile);
-    if (!db->IsInside(worldTile)) return false;
-    return db->HasFloorOrGround(worldTile, static_cast<int8_t>(tile.quadrant), checkVisible);
+    const WorldTile worldTile{tile.x, tile.y, tile.level, static_cast<int8_t>(tile.quadrant), {}};
+    if (!db->IsInside(&worldTile)) return false;
+    return db->HasFloorOrGround(&worldTile, static_cast<int8_t>(tile.quadrant), checkVisible);
 }
 
 } // namespace worldheights

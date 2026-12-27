@@ -2,6 +2,7 @@
 // predicates next to them (0x7ddc50, 0x7ddd60, 0x7ddd90). Both sides run against the grid world of tests/worldgrid.h;
 // the fake's call log is compared as well as the results. The ground height's unrounded x87 results are compared as
 // doubles, at the harness's 53-bit precision and again at the game's 24-bit.
+#include "code_patch.h"
 #include "difftest.h"
 #include "worldgrid.h"
 
@@ -113,7 +114,7 @@ DIFF_TEST(WorldHeights_HasFloorOrGroundAt, 0x7ddc50)
     gFloorAnswer = 1;
     worldfx::Scope none;
     none.SetWord(worldfx::kWorldDbCell, 0);
-    none.SetWord(0x10c9378, 0); // the framework (GetServiceObject's cell)
+    none.SetWord(0x10c9378, 0); // the framework (RZFramework's cell)
     for (int i = 0; i < 200; ++i) {
         float pos[3] = {RandomCoord(r), RandomCoord(r), 0};
         const bool visible = i % 2 == 0;
@@ -142,10 +143,88 @@ DIFF_TEST(WorldHeights_WithLevelOfGround, 0x7ddd60)
             return Token(plusOne ? above(out, in) : at(out, in), w);
         });
         const Outcome b = Run([&](uint32_t *w) {
-            int32_t *out = reinterpret_cast<int32_t *>(w);
+            auto *out = reinterpret_cast<nTSWorld::WorldPoint *>(w);
             return Token(plusOne ? worldheights::WithLevelAboveGround(out, in) : worldheights::WithLevelOfGround(out, in), w);
         });
         CHECK_SAME(a, b, "case %d (%s): %08x %08x %08x", i, plusOne ? "0x7ddd60" : "0x7ddd90", Bits(in[0]), Bits(in[1]),
                    Bits(in[2]));
+    }
+}
+
+namespace {
+
+const char *gRoadPattern = nullptr;
+const char *gEmptyPattern = nullptr;
+std::vector<uint32_t> gRoadLog;
+
+nTSWorld::WorldName *__fastcall FakeGetEmptyPattern(void *, void *, nTSWorld::WorldName *out)
+{
+    gRoadLog.push_back(40u);
+    out->text = gEmptyPattern;
+    return out;
+}
+
+nTSWorld::WorldName *__fastcall FakeGetFloorPattern(void *, void *, nTSWorld::WorldName *out, const nTSWorld::WorldTile *tile)
+{
+    gRoadLog.push_back(43u);
+    gRoadLog.push_back(static_cast<uint32_t>(tile->x));
+    gRoadLog.push_back(static_cast<uint32_t>(tile->y));
+    gRoadLog.push_back(static_cast<uint32_t>(tile->level));
+    gRoadLog.push_back(static_cast<uint8_t>(tile->segments));
+    out->text = gRoadPattern;
+    return out;
+}
+
+void *__cdecl RoadGameNew(size_t n) { return ::operator new(n); }
+void __cdecl RoadGameDelete(void *p) { ::operator delete(p); }
+
+// Redirects the uninitialised image's CRT operator new/delete so std::string allocations (>= 16 chars) succeed on the
+// original side of 0x7e04a0.
+struct RoadGameHeapScope {
+    shape::CodePatch gameNew{0x824632, shape::CodeOf(&RoadGameNew)};
+    shape::CodePatch gameDelete{0x824624, shape::CodeOf(&RoadGameDelete)};
+    shape::CodePatch gameDeleteUnsized{0x82540f, shape::CodeOf(&RoadGameDelete)};
+};
+
+} // namespace
+
+DIFF_TEST(WorldHeights_TerrainTypeIsRoad, 0x7e04a0)
+{
+    RoadGameHeapScope heap;
+    worldfx::Scope scope;
+    ProgramWorld();
+    gWorldDb.table[40] = reinterpret_cast<void *>(&FakeGetEmptyPattern);
+    gWorldDb.table[43] = reinterpret_cast<void *>(&FakeGetFloorPattern);
+    scope.Set(worldfx::kWorldDbCell, &gWorldDb);
+
+    auto original = ctx.Original<uint32_t(__cdecl *)(const int32_t *)>(0x7e04a0);
+    static const char *const kPatterns[] = {
+        nullptr, "", "none", "NONE", "road_", "road_asphalt", "road_sidelines_00", "ROAD_asphalt", "road",
+        "sidewalk", "sidewalk_brick", "SIDEWALK", "sidewal", "grass", "asphalt_road_",
+    };
+    static const char *const kEmpties[] = {nullptr, "", "none", "road_asphalt", "sidewalk"};
+
+    std::mt19937 r(0x7e04a0);
+    int caseIdx = 0;
+    for (const char *empty : kEmpties) {
+        for (const char *pat : kPatterns) {
+            // Original 0x7e056c dereferences null pattern if empty is non-null (ORIGINAL-BUG).
+            if (!pat && empty) continue;
+            gEmptyPattern = empty;
+            gRoadPattern = pat;
+            const int32_t tile[3] = {static_cast<int32_t>(r() % 40) - 10, static_cast<int32_t>(r() % 40) - 10,
+                                     static_cast<int32_t>(r() % 7) - 2};
+            gRoadLog.clear();
+            const uint8_t origRet = static_cast<uint8_t>(original(tile));
+            const std::vector<uint32_t> origLog = gRoadLog;
+            gRoadLog.clear();
+            const uint8_t oursRet = worldheights::TerrainTypeIsRoad(tile) ? 1u : 0u;
+            const std::vector<uint32_t> oursLog = gRoadLog;
+            ++ctx.cases;
+            if (origRet != oursRet || origLog != oursLog)
+                ctx.Fail("case %d pat=%s empty=%s: orig=%u (%zu) ours=%u (%zu)", caseIdx, pat ? pat : "<null>",
+                         empty ? empty : "<null>", origRet, origLog.size(), oursRet, oursLog.size());
+            ++caseIdx;
+        }
     }
 }

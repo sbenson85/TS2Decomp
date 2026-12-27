@@ -37,7 +37,8 @@ public:
     virtual bool AddFont(cIGZFont *font) = 0;                             // 13
     virtual bool AddFontFile(const cIGZString *path) = 0;                 // 14
     virtual uint32_t AddFontDirectory(const cIGZString *directory) = 0;   // 15
-    virtual bool vf16(uint32_t) = 0;                                      // 16 (shared 0x18a7a0: false)
+    // 16 takes one word and answers false (the shared body 0x18a7a0); nothing calls it.
+    virtual bool UnidentifiedSlot16(uint32_t) = 0;
     virtual bool RemoveFamily(const cIGZString *name) = 0;                // 17 (always false)
     virtual uint32_t ListFamilies(cGZFontFamilyInfo *out, uint32_t count) = 0; // 18
     virtual uint32_t ListFonts(cIGZFont **out, uint32_t capacity) = 0;    // 19

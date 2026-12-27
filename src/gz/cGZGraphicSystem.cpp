@@ -2,6 +2,7 @@
 #include "gz/cGZGraphicSystem.h"
 #include "gz/cBehaviorRegistry.h"
 #include <iterator>
+#include <new>
 #include <optional>
 
 #define NOMINMAX
@@ -15,15 +16,22 @@
 #include "gz/GraphicServices.h"
 #include "gz/MultiMon.h" // GetSystemMetricsStub
 #include "gz/cDeviceDX.h"   // cIDeviceDX
+#include "gz/cCanvasW32.h"   // cICanvasW32Behavior, cICanvasMonitor
 #include "gz/cDeviceEnum.h" // cIDeviceEnum, the ranges
 #include "gz/cGZDrawContextAsBuffer.h"
+#include "gz/cGraphicSystemDX.h" // cIGraphicSystemDX
 #include "gz/cIGZCOM.h"
+#include "gz/cIGZDrawContextEngine.h" // cIGZBufferHardwareCache
+#include "gz/cIGZFontSys.h"
 #include "gz/cIGZString.h"
+#include "gz/cIPixelFormat.h"
+#include "gz/cIPixelFormatsManager.h"
 #include "gz/cSurfaceDX.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZAutoRef.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
-#include "rz/StaticGetters.h"    // GetDirectorFrameworkObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
+#include "rz/StaticGetters.h"    // GZCOM
+#include "ifaces/cISurface.h"
 
 namespace nGZGraphic4 {
 
@@ -43,7 +51,7 @@ constexpr uint32_t kDrawBufferClass = 0xab300b20;                               
 constexpr uint32_t kDrawContextClass = 0xae6320e, kDrawContextIid = 0x2ae63219; // cGZDrawContext
 
 constexpr const char *kWindowTitle = "GZGraphic4 App"; // the image's 0xd9bfc8
-constexpr uint32_t kWindowShowFlags = 0xb;  // the window's slot 15 (Init)
+constexpr int32_t kWindowShowFlags = 0xb; // the window's Show (Init)
 
 // The device state codes of kDeviceStateEvent (data + 4).
 constexpr uint32_t kStateLost = 0, kStateReady = 1, kStateGone = 3;
@@ -53,29 +61,28 @@ constexpr uint32_t kBackbufferFormat = 9, kBackbufferBits = 0x20; // what the de
 constexpr uint32_t kMinBits = 0x10, kMaxBits = 0x20, kMinRefresh = 0, kMaxRefresh = 0x3e8;
 
 constexpr uint32_t kArgbFormatIid = 0x9ac38991; // cIPixelFormatARGB
-constexpr uint32_t kRate60 = 0x42700000; // 60.0f (slots 50-52)
+constexpr float kRate = 60.0f; // slots 50-52
 
 // Win32, through the slots the original calls.
 constexpr IatSlot kIatGetDC = &ts2_rva_d9a518, kIatReleaseDC = &ts2_rva_d9a514, kIatGetDeviceCaps = &ts2_rva_d9a0c0;
 constexpr IatSlot kIatGetCursorPos = &ts2_rva_d9a4d0, kIatScreenToClient = &ts2_rva_d9a49c, kIatMessageBoxA = &ts2_rva_d9a568;
 constexpr UINT kMessageBoxFlags = 0x40000; // MB_TOPMOST
 
-cIGZCOM *Com() { return static_cast<cIGZCOM *>(GetDirectorFrameworkObject()); }
 
-// A framework service held for a scope (the original's RZAutoRef: asked for when there is a framework, released
-// through 0x1466e0's guarded release at the end).
-class HeldService {
+// A framework service held for a scope as `Interface` (the face the iid answers; the original's RZAutoRef: asked for
+// when there is a framework, released through 0x1466e0's guarded release at the end).
+template <class Interface> class HeldService {
 public:
     HeldService(uint32_t id, uint32_t iid)
     {
         mRef.mObject = nullptr;
-        if (void *const framework = GetServiceObject())
-            As<ifaces::cIGZFrameWork>(framework)->GetSystemService(id, iid, &mRef.mObject);
+        if (cIGZFrameWork *const framework = RZFramework())
+            framework->GetSystemService(id, iid, &mRef.mObject);
     }
     ~HeldService() { mRef.ReleaseObject(); }
     HeldService(const HeldService &) = delete;
     HeldService &operator=(const HeldService &) = delete;
-    void *Get() const { return mRef.mObject; }
+    Interface *Get() const { return static_cast<Interface *>(mRef.mObject); }
 
 private:
     RZAutoRef mRef;
@@ -87,23 +94,21 @@ cIDeviceDX *CurrentDevice() { return GetCurrentDeviceCached(); }
 // The current device's enumeration (GraphicServices.h, 0x18b470).
 cIDeviceEnum *CurrentEnum() { return static_cast<cIDeviceEnum *>(GetCurrentDeviceEnum()); }
 // 0x18acd0 (cdecl): the pixel formats manager.
-void *FormatsManager() { return GetPixelFormatsManagerCached(); }
+cIPixelFormatsManager *FormatsManager() { return static_cast<cIPixelFormatsManager *>(GetPixelFormatsManagerCached()); }
 // The mode and format searches and the device switch are ours (gz/GraphicModeSearch.h, lane RJ): 0x18a9b0,
 // 0x18b440, 0x18b490 and 0x18b250.
 // The desktop's size (0 width, 1 height): the multi-monitor GetSystemMetrics (MultiMon.h, 0x154a80).
 uint32_t DesktopSize(uint32_t which) { return uint32_t(nMultiMon::GetSystemMetricsStub(int(which))); }
 
-// The window's HWND (its canvas interface's slot 40).
-HWND WindowHandle(void *window) { return reinterpret_cast<HWND>(RawSlot<40, uintptr_t>(window)); }
 
 // The ARGB pixel format of the back buffer's surface (counted by QueryInterface and released at once, as the
 // original's; the format is static).
-void *ArgbFormatOf(cISurfaceDX *surface)
+cIPixelFormatARGB *ArgbFormatOf(cISurfaceDX *surface)
 {
-    void *const format = RawSlot<22, void *>(surface->GetSurfaceConst());
-    void *argb = nullptr;
-    static_cast<cIGZUnknown *>(format)->QueryInterface(kArgbFormatIid, &argb);
-    if (argb) static_cast<cIGZUnknown *>(argb)->Release();
+    cIPixelFormat *const format = static_cast<cIPixelFormat *>(surface->GetSurfaceConst()->GetPixelFormat());
+    cIPixelFormatARGB *argb = nullptr;
+    format->QueryInterface(kArgbFormatIid, reinterpret_cast<void **>(&argb));
+    if (argb) argb->Release();
     return argb;
 }
 
@@ -209,20 +214,20 @@ void cBackbufferAsGZBuffer::RemoveTransparency() { mFlags &= ~2u; }
 bool cBackbufferAsGZBuffer::DrawLine(int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t) { return false; }
 bool cBackbufferAsGZBuffer::Blt(cIGZBuffer *, const cGZRect *, const cGZRect *, const cGZRect *) { return false; }
 
-// Opaque r, g, b as the surface's format stores them (its ARGB slot 16).
+// Opaque r, g, b as the surface's format stores them.
 uint32_t cBackbufferAsGZBuffer::ConvertRGBValueToNative(uint8_t r, uint8_t g, uint8_t b)
 {
-    void *const format = ArgbFormatOf(mSurface);
+    cIPixelFormatARGB *const format = ArgbFormatOf(mSurface);
     const uint32_t argb = 0xff000000u | uint32_t(r) << 16 | uint32_t(g) << 8 | b;
-    return RawSlot<16, uint32_t>(format, &argb);
+    return format->PackColor(reinterpret_cast<const uint8_t *>(&argb));
 }
 
-// The surface format's ARGB of `value` (its slot 17), split.
+// The surface format's ARGB of `value`, split.
 bool cBackbufferAsGZBuffer::ConvertNativeValueToRGB(uint32_t value, uint8_t *r, uint8_t *g, uint8_t *b)
 {
-    void *const format = ArgbFormatOf(mSurface);
+    cIPixelFormatARGB *const format = ArgbFormatOf(mSurface);
     uint32_t argb;
-    RawSlot<17, void *>(format, &argb, value);
+    format->UnpackColor(reinterpret_cast<uint8_t *>(&argb), value);
     *r = uint8_t(argb >> 16);
     *g = uint8_t(argb >> 8);
     *b = uint8_t(argb);
@@ -236,14 +241,16 @@ uint32_t cBackbufferAsGZBuffer::GetColorSurfaceStride() { return 0; }
 uint32_t cBackbufferAsGZBuffer::GetChangeCounter() { return mChangeCounter; }
 cIGZUnknown *cBackbufferAsGZBuffer::GetHardwareCache() { return mHardwareCache; }
 
-// The old cache let go first; the new one kept (counted) only when its slot 3 accepts.
-bool cBackbufferAsGZBuffer::SetHardwareCache(cIGZUnknown *cache)
+// The old cache let go first; the new one kept (counted) only when it attaches. The interface takes any object; the
+// caches given are the draw system's (cDraw2DBufferHardwareCache).
+bool cBackbufferAsGZBuffer::SetHardwareCache(cIGZUnknown *object)
 {
+    auto *const cache = static_cast<cIGZBufferHardwareCache *>(object);
     if (cIGZUnknown *const old = mHardwareCache) {
         mHardwareCache = nullptr;
         old->Release();
     }
-    if (!RawSlot<3, bool>(cache, static_cast<cIGZBuffer *>(this))) return false;
+    if (!cache->Attach(static_cast<cIGZBuffer *>(this))) return false;
     if (cache != mHardwareCache) {
         cIGZUnknown *const old = mHardwareCache;
         cache->AddRef();
@@ -257,14 +264,14 @@ bool cBackbufferAsGZBuffer::SetHardwareCache(cIGZUnknown *cache)
 bool cBackbufferAsGZBuffer::IsReady() { return mSurface && mSurface->GetSurfaceConst()->IsCreated(); }
 
 bool cBackbufferAsGZBuffer::QuerySurface(uint32_t iid, void **out) { return mSurface->QueryInterface(iid, out); }
-bool cBackbufferAsGZBuffer::Slot4() { return true; }
+bool cBackbufferAsGZBuffer::IsHardwareTarget() { return true; }
 
 void cBackbufferAsGZBuffer::TakeSurface(cIGZUnknown *backBuffer)
 {
     Shutdown();
     mColorType = cGZColorType(kBackbufferFormat, kBackbufferBits);
-    const uint32_t height = RawSlot<21, uint32_t>(backBuffer);
-    const uint32_t width = RawSlot<20, uint32_t>(backBuffer);
+    const uint32_t height = As<ifaces::cISurface>(backBuffer)->GetHeight();
+    const uint32_t width = As<ifaces::cISurface>(backBuffer)->GetWidth();
     mBounds = {0, 0, int32_t(width), int32_t(height)};
     if (cISurfaceDX *const old = mSurface) {
         mSurface = nullptr;
@@ -352,7 +359,7 @@ uint32_t cGZGraphicSystem::Release() { return Behavior::Release(); }
 
 // The connection change keeps the active bit; the graphic system's current device state: lost or gone lets the back
 // buffer's surface go; ready takes the device's back buffer and makes (once) the draw buffer over it, else refreshes it.
-void cGZGraphicSystem::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
+void cGZGraphicSystem::OnEvent(uint32_t type, uint32_t, void *data, cIGZUnknown *)
 {
     if (type == kConnectionChangedEvent) {
         SyncActive();
@@ -371,23 +378,23 @@ void cGZGraphicSystem::OnEvent(uint32_t type, uint32_t, void *data, uint32_t)
         mDrawBuffer->Refresh();
         return;
     }
-    Com()->GetClassObject(kDrawBufferClass, cIGZDrawContextAsBuffer::kIid, reinterpret_cast<void **>(&mDrawBuffer));
-    void *context = nullptr;
-    Com()->GetClassObject(kDrawContextClass, kDrawContextIid, &context);
-    RawSlot<17, void>(context, static_cast<cIGZBuffer *>(mBackbuffer));
-    RawSlot<24, void>(context, 1u);
-    RawSlot<22, void>(context, 1u);
-    mDrawBuffer->Init(static_cast<cIGZDrawContext *>(context), static_cast<cIGZBuffer *>(mBackbuffer));
-    if (context) static_cast<cIGZUnknown *>(context)->Release();
+    GZCOM()->GetClassObject(kDrawBufferClass, cIGZDrawContextAsBuffer::kIid, reinterpret_cast<void **>(&mDrawBuffer));
+    cIGZDrawContext *context = nullptr;
+    GZCOM()->GetClassObject(kDrawContextClass, kDrawContextIid, reinterpret_cast<void **>(&context));
+    context->SetTarget(static_cast<cIGZBuffer *>(mBackbuffer));
+    context->SetTextureModulate(1);
+    context->SetBlendMode(cIGZDrawContext::kBlendDefault);
+    mDrawBuffer->Init(context, static_cast<cIGZBuffer *>(mBackbuffer));
+    if (context) context->Release();
 }
 
 // ---- cIGZGraphicSystem ----
 
-uint32_t cGZGraphicSystem::CreateBuffer(void **out) { return Com()->GetClassObject(kBufferClass, cIGZBuffer::kIid, out); }
-uint32_t cGZGraphicSystem::CreateBufferAs(uint32_t iid, void **out) { return Com()->GetClassObject(kBufferClass, iid, out); }
-bool cGZGraphicSystem::Slot5() { return false; }
-void cGZGraphicSystem::Slot6(uint32_t) {}
-uint32_t cGZGraphicSystem::Slot7() { return 0; }
+uint32_t cGZGraphicSystem::CreateBuffer(void **out) { return GZCOM()->GetClassObject(kBufferClass, cIGZBuffer::kIid, out); }
+uint32_t cGZGraphicSystem::CreateBufferAs(uint32_t iid, void **out) { return GZCOM()->GetClassObject(kBufferClass, iid, out); }
+bool cGZGraphicSystem::IsForceSystemRAMSurfaces() { return false; }
+void cGZGraphicSystem::SetForceSystemRAMSurfaces(bool) {}
+cIGZUnknown *cGZGraphicSystem::ScreenBuffer() { return nullptr; }
 
 cIGZBuffer *cGZGraphicSystem::ActiveDrawBuffer()
 {
@@ -397,15 +404,15 @@ cIGZBuffer *cGZGraphicSystem::ActiveDrawBuffer()
 
 cGZColorType *cGZGraphicSystem::GetScreenColorType(cGZColorType *out)
 {
-    RawSlot<15, cGZColorType *>(ActiveDrawBuffer(), out);
-    return out;
+    // Built in place: the buffer's slot writes straight into `out` (its hidden return pointer).
+    return ::new (out) cGZColorType(ActiveDrawBuffer()->GetNativeColorType());
 }
 
 // With no Direct3D devices the desktop's (GDI) size and depth; else the current adapter's desktop mode.
 cGZGraphicSystemMetrics *cGZGraphicSystem::GetScreenMetrics(cGZGraphicSystemMetrics *out)
 {
-    HeldService system(kGraphicSystemDXId, kGraphicSystemDXIid);
-    if (RawSlot<23, uint32_t>(system.Get()) == 0) {
+    HeldService<cIGraphicSystemDX> system(kGraphicSystemDXId, kGraphicSystemDXIid);
+    if (system.Get()->GetDeviceCount() == 0) {
         const HDC dc = ImportSlot<HDC(WINAPI *)(HWND), kIatGetDC>()(nullptr);
         const auto caps = ImportSlot<int(WINAPI *)(HDC, int), kIatGetDeviceCaps>();
         const int planes = caps(dc, PLANES);
@@ -426,7 +433,7 @@ cGZGraphicSystemMetrics *cGZGraphicSystem::GetScreenMetrics(cGZGraphicSystemMetr
     return out;
 }
 
-cGZGraphicSystemMetrics *cGZGraphicSystem::GetZeroMetrics(cGZGraphicSystemMetrics *out)
+cGZGraphicSystemMetrics *cGZGraphicSystem::GetGameMetrics(cGZGraphicSystemMetrics *out)
 {
     out->mWidth = 0;
     out->mHeight = 0;
@@ -435,48 +442,48 @@ cGZGraphicSystemMetrics *cGZGraphicSystem::GetZeroMetrics(cGZGraphicSystemMetric
 }
 
 bool cGZGraphicSystem::IsFullscreen() { return CurrentDevice()->IsFullscreen(); }
-bool cGZGraphicSystem::Slot13() { return false; }
+bool cGZGraphicSystem::Unused13() { return false; }
 
 // The canvas service, released before it is handed out (the framework keeps it).
 cIGZUnknown *cGZGraphicSystem::GetCanvas()
 {
     RZAutoRef canvas{nullptr};
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kCanvasServiceId, kCanvasServiceIid, &canvas.mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kCanvasServiceId, kCanvasServiceIid, &canvas.mObject);
     void *const object = canvas.mObject;
     canvas.ReleaseObject();
     return static_cast<cIGZUnknown *>(object);
 }
 
-bool cGZGraphicSystem::Slot15(uint32_t, uint32_t) { return true; }
-uint32_t cGZGraphicSystem::Slot16(uint32_t value) { return value; }
-bool cGZGraphicSystem::Slot17() { return false; }
+bool cGZGraphicSystem::Unused15(uint32_t, uint32_t) { return true; }
+uint32_t cGZGraphicSystem::Unused16(uint32_t value) { return value; }
+bool cGZGraphicSystem::Unused17() { return false; }
 
 bool cGZGraphicSystem::BeginModal()
 {
-    HeldService window(kWindowServiceId, kWindowBehaviorIid);
-    RawSlot<23, void>(window.Get());
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowBehaviorIid);
+    window.Get()->LockPaint();
     return true;
 }
 
 bool cGZGraphicSystem::EndModal()
 {
-    HeldService window(kWindowServiceId, kWindowBehaviorIid);
-    RawSlot<24, void>(window.Get());
-    return !RawSlot<36, bool>(window.Get());
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowBehaviorIid);
+    window.Get()->UnlockPaint();
+    return !window.Get()->IsPaintUnlocked();
 }
 
 bool cGZGraphicSystem::IsWindowActive()
 {
-    HeldService window(kWindowServiceId, kWindowBehaviorIid);
-    return !RawSlot<36, bool>(window.Get());
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowBehaviorIid);
+    return !window.Get()->IsPaintUnlocked();
 }
 
 // A topmost box owned by the window, between BeginModal and EndModal.
 int cGZGraphicSystem::ShowMessageBox(cIGZString *text, cIGZString *caption)
 {
-    HeldService window(kWindowServiceId, kWindowCanvasIid);
-    const HWND owner = WindowHandle(window.Get());
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowCanvasIid);
+    const HWND owner = window.Get()->GetHwnd();
     BeginModal();
     const char *const captionText = caption->ToChar();
     const char *const bodyText = text->ToChar();
@@ -486,10 +493,10 @@ int cGZGraphicSystem::ShowMessageBox(cIGZString *text, cIGZString *caption)
     return answer;
 }
 
-uint32_t cGZGraphicSystem::Slot22(uint32_t) { return 0; }
-uint32_t cGZGraphicSystem::Slot23(uint32_t) { return 0; }
-uint32_t cGZGraphicSystem::Slot24(uint32_t, uint32_t) { return 0; }
-void cGZGraphicSystem::Slot25() {}
+uint32_t cGZGraphicSystem::Unused22(uint32_t) { return 0; }
+uint32_t cGZGraphicSystem::Unused23(uint32_t) { return 0; }
+uint32_t cGZGraphicSystem::Unused24(uint32_t, uint32_t) { return 0; }
+void cGZGraphicSystem::Unused25() {}
 
 bool cGZGraphicSystem::GetScale(uint32_t *x, uint32_t *y)
 {
@@ -498,19 +505,19 @@ bool cGZGraphicSystem::GetScale(uint32_t *x, uint32_t *y)
     return true;
 }
 
-uint32_t cGZGraphicSystem::Slot27() { return 0; }
-bool cGZGraphicSystem::Slot28(uint32_t, uint32_t, uint32_t) { return true; }
-bool cGZGraphicSystem::Slot29(uint32_t, uint32_t) { return true; }
+uint32_t cGZGraphicSystem::Unused27() { return 0; }
+bool cGZGraphicSystem::Unused28(uint32_t, uint32_t, uint32_t) { return true; }
+bool cGZGraphicSystem::Unused29(uint32_t, uint32_t) { return true; }
 uint32_t cGZGraphicSystem::ShowCursor(uint32_t) { return 0; }
 void cGZGraphicSystem::SetCursor(void *, int32_t, int32_t) {}
 bool cGZGraphicSystem::UseSystemCursor() { return true; }
 
 bool cGZGraphicSystem::GetCursorPosition(int32_t *x, int32_t *y)
 {
-    HeldService window(kWindowServiceId, kWindowCanvasIid);
+    HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowCanvasIid);
     POINT point;
     ImportSlot<BOOL(WINAPI *)(LPPOINT), kIatGetCursorPos>()(&point);
-    ImportSlot<BOOL(WINAPI *)(HWND, LPPOINT), kIatScreenToClient>()(WindowHandle(window.Get()), &point);
+    ImportSlot<BOOL(WINAPI *)(HWND, LPPOINT), kIatScreenToClient>()(window.Get()->GetHwnd(), &point);
     *x = point.x;
     *y = point.y;
     return true;
@@ -532,38 +539,38 @@ bool cGZGraphicSystem::ConvertNativeToRGB(uint32_t value, uint8_t *r, uint8_t *g
     return ActiveDrawBuffer()->ConvertNativeValueToRGB(value, r, g, b);
 }
 
-void cGZGraphicSystem::Slot37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
-void cGZGraphicSystem::Slot49(uint32_t) {}
-float *cGZGraphicSystem::GetRate50(float *out) { *reinterpret_cast<uint32_t *>(out) = kRate60; return out; }
-float *cGZGraphicSystem::GetRate51(float *out) { *reinterpret_cast<uint32_t *>(out) = kRate60; return out; }
-float *cGZGraphicSystem::GetRate52(float *out) { *reinterpret_cast<uint32_t *>(out) = kRate60; return out; }
+void cGZGraphicSystem::Unused37(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused38(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused39(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused40(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused41(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused42(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused43(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused44(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused45(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused46(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused47(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused48(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void cGZGraphicSystem::Unused49(uint32_t) {}
+float *cGZGraphicSystem::GetRate50(float *out) { *out = kRate; return out; }
+float *cGZGraphicSystem::GetRate51(float *out) { *out = kRate; return out; }
+float *cGZGraphicSystem::GetRate52(float *out) { *out = kRate; return out; }
 void cGZGraphicSystem::SetSettings(const cGZGraphicSystemSettings *settings) { mSettings = *settings; }
-void cGZGraphicSystem::Slot54(uint32_t) {}
+void cGZGraphicSystem::Unused54(uint32_t) {}
 void cGZGraphicSystem::SetFullscreen(bool fullscreen) { mFullscreen = fullscreen; }
-void cGZGraphicSystem::Slot56(uint32_t) {}
-void cGZGraphicSystem::Slot57(uint32_t) {}
-uint32_t cGZGraphicSystem::Slot58() { return 0; }
-uint32_t cGZGraphicSystem::Slot59() { return 0; }
-uint32_t cGZGraphicSystem::Slot60() { return 0; }
-void cGZGraphicSystem::Slot61(uint32_t) {}
-void cGZGraphicSystem::Slot62(uint32_t) {}
-void cGZGraphicSystem::Slot63(uint32_t) {}
-void cGZGraphicSystem::Slot64(uint32_t) {}
-void cGZGraphicSystem::Slot65() {}
-void cGZGraphicSystem::Slot66() {}
-void cGZGraphicSystem::Slot67() {}
-void cGZGraphicSystem::Slot68() {}
+void cGZGraphicSystem::Unused56(uint32_t) {}
+void cGZGraphicSystem::Unused57(uint32_t) {}
+uint32_t cGZGraphicSystem::Unused58() { return 0; }
+uint32_t cGZGraphicSystem::Unused59() { return 0; }
+uint32_t cGZGraphicSystem::Unused60() { return 0; }
+void cGZGraphicSystem::Unused61(uint32_t) {}
+void cGZGraphicSystem::Unused62(uint32_t) {}
+void cGZGraphicSystem::Unused63(uint32_t) {}
+void cGZGraphicSystem::Unused64(uint32_t) {}
+void cGZGraphicSystem::Unused65() {}
+void cGZGraphicSystem::Unused66() {}
+void cGZGraphicSystem::Unused67() {}
+void cGZGraphicSystem::Unused68() {}
 
 // ---- cIGZSystemService ----
 
@@ -582,28 +589,28 @@ int32_t cGZGraphicSystem::GetServiceTickPriority() { return kPriority; }
 // formats closest to their depth. False when no format or mode fits or the mode can't be set.
 bool cGZGraphicSystem::Init()
 {
-    HeldService fonts(kFontServiceId, kFontServiceIid);
-    cIGZUnknown *renderer = nullptr;
-    Com()->GetClassObject(kFontRendererClass, kFontRendererIid, reinterpret_cast<void **>(&renderer));
-    RawSlot<6, void>(fonts.Get(), renderer);
+    HeldService<cIGZFontSys> fonts(kFontServiceId, kFontServiceIid);
+    cIGZFontRenderer *renderer = nullptr;
+    GZCOM()->GetClassObject(kFontRendererClass, kFontRendererIid, reinterpret_cast<void **>(&renderer));
+    fonts.Get()->SetFontRenderer(renderer);
     bool ok = true;
     {
-        HeldService system(kGraphicSystemDXId, kGraphicSystemDXIid);
-        RawSlot<8, void>(system.Get(), kDeviceStateEvent, static_cast<cGZGraphicSystemBehavior *>(this), kDeviceStateEvent);
+        HeldService<cIGraphicSystemDX> system(kGraphicSystemDXId, kGraphicSystemDXIid);
+        system.Get()->Connect(kDeviceStateEvent, static_cast<cGZGraphicSystemBehavior *>(this), kDeviceStateEvent);
         if (mSettings.mWidth) {
             const uint32_t width = mSettings.mWidth, height = mSettings.mHeight, bits = mSettings.mBits;
             const bool fullscreen = mFullscreen;
-            HeldService window(kWindowServiceId, kWindowBehaviorIid);
-            void *const win = window.Get();
-            RawSlot<17, void>(win, kWindowTitle);
-            RawSlot<18, void>(win, width, height);
-            RawSlot<20, void>(win, CurrentDevice()->GetDisplayMonitor());
-            RawSlot<15, void>(win, kWindowShowFlags, 0u);
+            HeldService<cICanvasW32Behavior> window(kWindowServiceId, kWindowBehaviorIid);
+            cICanvasW32Behavior *const win = window.Get();
+            win->SetTitle(kWindowTitle);
+            win->SetSize(int32_t(width), int32_t(height));
+            win->PlaceOnMonitor(static_cast<cICanvasMonitor *>(CurrentDevice()->GetDisplayMonitor()));
+            win->Show(kWindowShowFlags, false);
             bool done = false;
             if (fullscreen) {
-                void *const formats = FormatsManager();
+                cIPixelFormatsManager *const formats = FormatsManager();
                 cIDeviceEnum *const devices = CurrentEnum();
-                cIPixelFormat *const display = RawSlot<5, cIPixelFormat *>(formats);
+                cIPixelFormat *const display = formats->GetUnknownFormat();
                 cIPixelFormat *const format = FindClosestColorFormat(devices->GetColorFormats(0, display, 0), bits, 0);
                 done = format && SetDeviceDesktopMode(-1, format, 0, 1, 0, 0, 0);
             }
@@ -633,8 +640,8 @@ bool cGZGraphicSystem::Shutdown()
         mDrawBuffer = nullptr;
         drawBuffer->Release();
     }
-    HeldService fonts(kFontServiceId, kFontServiceIid);
-    if (fonts.Get()) RawSlot<6, void>(fonts.Get(), static_cast<void *>(nullptr));
+    HeldService<cIGZFontSys> fonts(kFontServiceId, kFontServiceIid);
+    if (fonts.Get()) fonts.Get()->SetFontRenderer(nullptr);
     GetEventManager()->DisconnectAll(static_cast<cGZGraphicSystemBehavior *>(this));
     return true;
 }

@@ -46,7 +46,9 @@ constexpr uint32_t kObjectTag = 0x7b000000;
 // The game's virtual-base vtable (0xe695dc): its vtordisp thunks, slot by slot (slots 18 to 21 are the derived class's).
 // SGResource_Slots calls every one of these slots through the game's vtable on one side and through ours (whose slots
 // are our compiler's own thunks, verified unhooked in their place) on the other; it first checks this table against
-// the game's vtable, so the status entries name the thunks the test really reaches.
+// the game's vtable, so the status entries name the thunks the test really reaches. The primary vtable's AddRef and
+// Release (slots 1 and 2: the jump thunks 0x5522b0 / 0x556090 into cGZPersistResource's, folded across other resource
+// classes, so unhooked) are case 1's.
 struct GameThunk {
     uint32_t slot, rva;
 };
@@ -370,7 +372,7 @@ DIFF_TEST(SGResource_BasePart, 0xa3c270)
         if (rng() % 2) {
             // A name and a segment, as Read or the setters leave them (counted the way they count them).
             ServiceCell temp;
-            reinterpret_cast<ServiceCell *>(gObject.bytes + 0x20)->Assign(&temp.Open(P("lamp"), 1)->mValue);
+            reinterpret_cast<ServiceCell *>(gObject.bytes + 0x20)->Assign(&temp.Open("lamp", 1)->mValue);
             temp.Close();
         }
         if (cIGZUnknown *segment = Segment(rng)) {

@@ -1,9 +1,13 @@
 // Differential tests for the TopCallersA group. Fakes carry recording vtables, so the vtable calls
 // each side makes are compared (order, arguments, and results), not just the return values.
+//
+// Narrowed: the iterator clones (0xa70130, 0xa70170, 0xa701f0, 0xa70230) return null when the allocation gives null. That branch is
+// dead, and not run here: the CRT's operator new (0x824632) throws instead of returning null.
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "rz/TopCallersA.h"
+#include "sg/cGeometryIterators.h"
 
 #include <windows.h>
 
@@ -24,21 +28,24 @@ void TestWorldDBRelease(difftest::Context &ctx, std::mt19937 &rng)
         uint32_t refs = rng() % 5;
         auto *a = static_cast<nTSWorld::cWorldDBMessageData *>(::operator new(8));
         auto *b = static_cast<nTSWorld::cWorldDBMessageData *>(::operator new(8));
-        a->mVTable = b->mVTable = ctx.image.At(nTSWorld::cWorldDBMessageData::kVTable);
-        a->mRefCount = b->mRefCount = refs;
+        // The game's base vtable and the count, as the game builds these inline.
+        for (auto *object : {a, b}) {
+            *reinterpret_cast<const void **>(object) = ctx.image.At(0xdd36c4);
+            object->mRefCount = refs;
+        }
 
         difftest::FreeRecorder recA;
         uint32_t ra = orig(a);
         recA.Stop();
         bool freedA = recA.Freed(a);
         difftest::FreeRecorder recB;
-        uint32_t rb = b->Release();
+        uint32_t rb = b->nTSWorld::cWorldDBMessageData::Release();
         recB.Stop();
         bool freedB = recB.Freed(b);
         ++ctx.cases;
         if (ra != rb || freedA != freedB) ctx.Fail("WorldDBRelease refs %u: original %u (freed %d), ours %u (freed %d)", refs, ra, freedA, rb, freedB);
         if (!freedA) {
-            if (a->mRefCount != b->mRefCount || a->mVTable != b->mVTable) ctx.Fail("WorldDBRelease refs %u: survivor differs", refs);
+            if (std::memcmp(a, b, 8) != 0) ctx.Fail("WorldDBRelease refs %u: survivor differs", refs);
             ::operator delete(a);
         }
         if (!freedB) ::operator delete(b);
@@ -108,7 +115,7 @@ void TestSetWindowEnabled(difftest::Context &ctx, std::mt19937 &rng)
 
         gCallCount = 0;
         gQueryEax = queryEax;
-        uint8_t rb = SetWindowEnabled(window, id, enabled);
+        uint8_t rb = SetWindowEnabled(reinterpret_cast<ifaces::cIGZWin *>(window), id, enabled);
         int countB = gCallCount;
 
         ++ctx.cases;
@@ -119,66 +126,30 @@ void TestSetWindowEnabled(difftest::Context &ctx, std::mt19937 &rng)
     }
 }
 
-// --- cRZMemPtrIteratorU16::Copy --------------------------------------------------------------------
+// --- cRZMemPtrIterator<T>::Clone ------------------------------------------------------------------
 
-void TestIteratorCopy(difftest::Context &ctx, std::mt19937 &rng)
+// `rva` clones the iterators of the game's vtable `vtable`.
+template <typename T> void TestIteratorCopy(difftest::Context &ctx, std::mt19937 &rng, uint32_t rva, uint32_t vtable)
 {
     using Fn = void *(__thiscall *)(void *);
-    auto orig = ctx.Original<Fn>(0xa70130);
+    auto orig = ctx.Original<Fn>(rva);
     for (int i = 0; i < 20000; ++i) {
         // The source's own vtable and +4 word are random: the copy must take neither.
         uint32_t src[4] = {rng(), rng(), rng(), rng()};
         auto *a = reinterpret_cast<uint32_t *>(orig(src));
-        auto *b = reinterpret_cast<uint32_t *>(reinterpret_cast<cRZMemPtrIteratorU16 *>(src)->Copy());
+        using Iterator = nGZSceneGraph::cGeometryMemPtrIterator<T>;
+        auto *clone = reinterpret_cast<Iterator *>(src)->Iterator::Clone();
+        auto *b = reinterpret_cast<uint32_t *>(clone);
         ++ctx.cases;
         if (!a || !b) {
-            ctx.Fail("IteratorCopy returned null: original %p, ours %p", static_cast<void *>(a), static_cast<void *>(b));
+            ctx.Fail("IteratorCopy %x returned null: original %p, ours %p", rva, static_cast<void *>(a), static_cast<void *>(b));
         } else {
-            if (std::memcmp(a, b, 16) != 0) ctx.Fail("IteratorCopy %d: copies differ (%08x %08x %08x %08x vs %08x %08x %08x %08x)", i, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            // Each side stores its own vtable (ours the compiler's); the rest must match.
+            const bool vtables = a[0] == reinterpret_cast<uint32_t>(ctx.image.At(vtable)) && b[0] != src[0];
+            if (!vtables || std::memcmp(a + 1, b + 1, 12) != 0) ctx.Fail("IteratorCopy %x %d: copies differ (%08x %08x %08x %08x vs %08x %08x %08x %08x)", rva, i, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
             ::operator delete(a);
             ::operator delete(b);
         }
-    }
-}
-
-// --- nGZCommandParser::cBlockCommand::StoreAndQuery ------------------------------------------------
-
-int gValueCalls = 0;
-uint32_t gValue = 0;
-uint32_t __fastcall FakeValue(void * /*self*/, void * /*edx*/)
-{
-    ++gValueCalls;
-    return gValue; // only the low byte is stored
-}
-
-void TestBlockCommand(difftest::Context &ctx, std::mt19937 &rng)
-{
-    using Fn = void(__thiscall *)(void *self, void *object, uint32_t value);
-    auto orig = ctx.Original<Fn>(0xaf7bd0);
-
-    void *objectVt[44] = {};
-    objectVt[43] = reinterpret_cast<void *>(&FakeValue);
-    void *object[2] = {objectVt, nullptr};
-
-    for (int i = 0; i < 20000; ++i) {
-        uint8_t initial[0x40];
-        for (auto &byte : initial) byte = static_cast<uint8_t>(rng());
-        uint8_t a[0x40], b[0x40];
-        std::memcpy(a, initial, sizeof(a));
-        std::memcpy(b, initial, sizeof(b));
-        uint32_t value = rng();
-        gValue = rng();
-
-        gValueCalls = 0;
-        orig(a, object, value);
-        int callsA = gValueCalls;
-        gValueCalls = 0;
-        reinterpret_cast<nGZCommandParser::cBlockCommand *>(b)->StoreAndQuery(object, value);
-        int callsB = gValueCalls;
-
-        ++ctx.cases;
-        if (callsA != callsB) ctx.Fail("BlockCommand: slot 43 called %d vs %d times", callsA, callsB);
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("BlockCommand %d: object bytes differ (flag %02x vs %02x)", i, a[0x3c], b[0x3c]);
     }
 }
 
@@ -189,7 +160,9 @@ DIFF_TEST(TopCallersA_All, 0x5449e0)
     std::mt19937 rng(15);
     TestWorldDBRelease(ctx, rng);
     TestSetWindowEnabled(ctx, rng);
-    TestIteratorCopy(ctx, rng);
-    TestBlockCommand(ctx, rng);
+    TestIteratorCopy<uint16_t>(ctx, rng, 0xa70130, 0xe73550);
+    TestIteratorCopy<uint32_t>(ctx, rng, 0xa70170, 0xe73520);
+    TestIteratorCopy<nGZSceneGraph::cGeometryVector<2>>(ctx, rng, 0xa701f0, 0xe73490);
+    TestIteratorCopy<nGZSceneGraph::cGeometryVector<3>>(ctx, rng, 0xa70230, 0xe734c0);
     if (!HeapValidate(GetProcessHeap(), 0, nullptr)) ctx.Fail("process heap corrupted");
 }

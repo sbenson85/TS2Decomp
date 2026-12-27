@@ -4,17 +4,20 @@
 // The world (tests/ts_services_fixture.h): the object is 0x548 random bytes whose vtable is a test table logging slots 1
 // (AddRef) and 38 (the deleting destructor). The light-set vector (+0x98) points into a test array of 0..3 random sets,
 // the current index is drawn in and out of range (out of range: the built-in set at +0x2d0). mName (+0xb4) is a short
-// (in place) or long (test buffer) std::string; +0x2c points at a test block; mRef24 is a fake whose slot 16 writes a
+// (in place) or long (test buffer) std::string; +0x2c points at a test block; mLightMaps is a fake whose slot 16 writes a
 // colour. mSamples (+0x2b0) holds a buffer from operator new (the game's operator new 0x824632 and sized delete 0x824624
 // are patched to ours so that both sides grow it on one heap). The class's own 0x2d4010 (RebuildAll, lane 261110a) is a
 // logging stand-in over the image's and ours, 0x2dfc80 (EvaluateLerpLights, lane 261109j) one over the image's and ours; the switch byte 0xffde64 is drawn and restored.
+//
+// The deleting destructor 0x2cbc40 (below) runs on a real object instead: its destructor having run is seen in what
+// only the destructor frees (the object's samples buffer).
 //
 // Compared: results (float bits), out values, the event log, the object's bytes (normalised; the samples vector's
 // pointers by size, capacity, contents and buffer reuse, its addresses being operator new's choice), every fake's
 // reference count.
 #include "code_patch.h"
 #include "difftest.h"
-#include "sg_deleting_destructors.h"
+#include "free_recorder.h"
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
@@ -42,7 +45,9 @@ enum : uint32_t { evSelf = 0x86, evStand };
 enum : unsigned { fColour = 0 };
 
 alignas(16) uint8_t gObject[kObjectSize];
-alignas(16) cLightSet gSets[3];
+// The sets as raw bytes (the tests fill every word, the name's too): storage, not constructed light sets.
+alignas(16) uint8_t gSetBytes[3][sizeof(cLightSet)];
+cLightSet *const gSets = reinterpret_cast<cLightSet *>(gSetBytes);
 alignas(16) uint8_t gBlock[0x410];
 alignas(16) char gLongName[40];
 
@@ -126,12 +131,12 @@ void Begin(const uint8_t *start, std::mt19937 &gen)
     F(fColour).Set(16, "pd", 0u, &Colour);
     std::memcpy(gObject, start, kObjectSize);
     std::mt19937 fill(gen());
-    for (auto &b : *reinterpret_cast<uint8_t(*)[sizeof(gSets)]>(gSets)) b = uint8_t(fill());
+    for (auto &b : *reinterpret_cast<uint8_t(*)[sizeof(gSetBytes)]>(gSetBytes)) b = uint8_t(fill());
     for (auto &b : gBlock) b = uint8_t(fill());
     for (auto &c : gLongName) c = char('A' + fill() % 26);
     for (auto &c : gColour) c = fill();
     AddRange(gObject, kObjectSize, kObjectTag);
-    AddRange(gSets, sizeof(gSets) + 1, kSetsTag);
+    AddRange(gSets, sizeof(gSetBytes) + 1, kSetsTag);
     AddRange(gBlock, sizeof(gBlock), kBlockTag);
     AddRange(gLongName, sizeof(gLongName), kBlockTag | 0x1000);
 }
@@ -187,8 +192,8 @@ DIFF_TEST(sg_lighting_manager_query_release, 0x2dfda0)
             void **out = nullOut ? nullptr : reinterpret_cast<void **>(&cell);
             ctx.Mark(side ? "ours" : "original");
             uint32_t result;
-            if (releasing) result = side == 0 ? release(gObject) : Ours()->Release();
-            else result = (side == 0 ? query(gObject, iid, out) : Ours()->QueryInterface(iid, out)) ? 1 : 0;
+            if (releasing) result = side == 0 ? release(gObject) : Ours()->cLightingManager::Release();
+            else result = (side == 0 ? query(gObject, iid, out) : Ours()->cLightingManager::QueryInterface(iid, out)) ? 1 : 0;
             const uint32_t extra = NormOut(cell, 0xcdcdcdcd);
             outcome[side] = End(result, &extra, 1, false);
         }
@@ -196,9 +201,9 @@ DIFF_TEST(sg_lighting_manager_query_release, 0x2dfda0)
     }
 }
 
-// 0x2e1010 SetFlag44, 0x2d8370 Refresh (switch 0xffde64 clear or set), 0x2ded30 Name (default flag 0, 1, 2; short and
-// long names), 0x2db060 Value404, 0x2e3690 / 0x2d8310 / 0x2d4e20 / 0x2df7e0 the current set's vectors (0..3 sets, the
-// index in or out of range), 0x2df860 Vector2C4 and 0x2ded50 Luminance.
+// 0x2e1010 SetSkyLightEnabled, 0x2d8370 Refresh (switch 0xffde64 clear or set), 0x2ded30 Name (default flag 0, 1, 2; short and
+// long names), 0x2db060 LightSettings, 0x2e3690 / 0x2d8310 / 0x2d4e20 / 0x2df7e0 the current set's vectors (0..3 sets, the
+// index in or out of range), 0x2df860 ShadowTint and 0x2ded50 Luminance.
 DIFF_TEST(sg_lighting_manager_getters, 0x2e3690)
 {
     Fixture fixture;
@@ -229,14 +234,23 @@ DIFF_TEST(sg_lighting_manager_getters, 0x2e3690)
             uint32_t result = 0, extra[3] = {0, 0, 0};
             if (which == 0) {
                 if (side == 0) setFlag(gObject, value);
-                else Ours()->SetFlag44(value);
+                else Ours()->cLightingManager::SetSkyLightEnabled(value);
             } else if (which == 1) {
                 if (side == 0) refresh(gObject);
-                else Ours()->Refresh();
+                else Ours()->cLightingManager::Refresh();
             } else if (which == 2) {
-                result = Norm(P(side == 0 ? name(gObject) : Ours()->Name()));
+                // The default name is a literal in each image (the game's, ours), so the name's characters are compared
+                // (a pointer into the manager is still told apart by its offset: both sides' members live in gObject).
+                const char *const text = side == 0 ? name(gObject) : Ours()->cLightingManager::Name();
+                const uint8_t *const object = static_cast<const uint8_t *>(gObject);
+                if (reinterpret_cast<const uint8_t *>(text) >= object && reinterpret_cast<const uint8_t *>(text) < object + kObjectSize) {
+                    result = Norm(P(text));
+                } else {
+                    result = 0x5eed0000u;
+                    for (const char *c = text; *c; ++c) result = result * 31u + uint8_t(*c);
+                }
             } else if (which == 3) {
-                result = side == 0 ? value404(gObject) : Ours()->Value404();
+                result = side == 0 ? value404(gObject) : P(Ours()->cLightingManager::LightSettings());
             } else if (which <= 8) {
                 cLightVector v;
                 std::memset(&v, 0xab, sizeof(v));
@@ -244,16 +258,16 @@ DIFF_TEST(sg_lighting_manager_getters, 0x2e3690)
                     vectors[which - 4](gObject, &v);
                 } else {
                     switch (which) {
-                    case 4: v = Ours()->Vector18C(); break;
-                    case 5: v = Ours()->Vector19C(); break;
-                    case 6: v = Ours()->Vector174(); break;
-                    case 7: v = Ours()->NegatedDirection(); break;
-                    default: v = Ours()->Vector2C4();
+                    case 4: v = Ours()->cLightingManager::UIShade(); break;
+                    case 5: v = Ours()->cLightingManager::FlatShade(); break;
+                    case 6: v = Ours()->cLightingManager::Environment(); break;
+                    case 7: v = Ours()->cLightingManager::NegatedDirection(); break;
+                    default: v = Ours()->cLightingManager::ShadowTint();
                     }
                 }
                 std::memcpy(extra, &v, sizeof(v));
             } else {
-                const float f = side == 0 ? luminance(gObject, key) : Ours()->Luminance(key);
+                const float f = side == 0 ? luminance(gObject, key) : Ours()->cLightingManager::Luminance(key);
                 std::memcpy(&result, &f, 4);
             }
             outcome[side] = End(result, extra, 3, false);
@@ -297,7 +311,7 @@ DIFF_TEST(sg_lighting_manager_add_sample, 0x2cbd40)
                 std::memcpy(&weight, &weights[i], 4);
                 const float *v = reinterpret_cast<const float *>(values[i]);
                 if (side == 0) add(gObject, v, weight);
-                else Ours()->AddSample(v, weight);
+                else Ours()->cLightingManager::AddSample(v, weight);
             }
             uint32_t words[3];
             std::memcpy(words, gObject + kSamples, 12);
@@ -311,15 +325,47 @@ DIFF_TEST(sg_lighting_manager_add_sample, 0x2cbd40)
     }
 }
 
-// 0x2cbc40 the deleting destructor: the destructor stood in on both sides (the image's 0x2cb800 and ours, Destruct,
-// lane 261110t); flags 0..3 and random; 0x548 bytes freed on bit 0.
+// 0x2cbc40 the deleting destructor. Ours is the compiler's (slot 38 of our vtable; lane 261209i), so both sides run
+// on a real object (our constructor) and both run our destructor: the image's 0x2cb800 is patched to an adapter that
+// calls it. That the destructor ran on the object is seen through what only it frees: each object is given 1..3
+// samples first (slot 21), so mSamples holds a buffer of its own. Flags 0..3 and random; compared: the returned object,
+// whether the 0x548-byte block and the samples buffer were freed, the number of frees.
+namespace {
+void __fastcall OurDestructor(cLightingManager *self, void *) { self->cLightingManager::~cLightingManager(); }
+using DeletingFn = void *(__thiscall *)(void *, uint32_t);
+} // namespace
+
 DIFF_TEST(sg_lighting_manager_deleting_destructor, 0x2cbc40)
 {
     Fixture fixture;
-    shape::CodePatch oursDestructor{shape::CodeOf(&cLightingManager::Destruct), shape::CodeOf(&sgdel::StandDestructor)};
-    auto original = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x2cbc40);
-    sgdel::Run(
-        ctx, 0x2cb800, kObjectSize, [&](void *p, uint32_t flags) { return original(p, flags); },
-        [](void *p, uint32_t flags) -> void * { return static_cast<cLightingManager *>(p)->DeletingDestructor(flags); },
-        0x2cbc40u);
+    shape::CodePatch destructor{GameAddress<void>(0x2cb800), shape::CodeOf(&OurDestructor)};
+    auto original = ctx.Original<DeletingFn>(0x2cbc40);
+    for (uint32_t seed = 0; seed < 64; ++seed) {
+        std::mt19937 gen(seed * 7919u + 0x2cbc40u);
+        const uint32_t flags = seed % 4 == 3 ? gen() : gen() % 4;
+        Blob outcome[2];
+        for (int side = 0; side < 2; ++side) {
+            void *const block = ::operator new(kObjectSize);
+            cLightingManager *const object = ::new (block) cLightingManager;
+            const float sample[4] = {1, 2, 3, 4};
+            for (uint32_t i = 0; i <= seed % 3; ++i) object->AddSample(sample, float(i));
+            uint32_t samples;
+            std::memcpy(&samples, static_cast<const uint8_t *>(block) + kSamples, 4);
+            ctx.Mark(side ? "ours" : "original");
+            void *result;
+            bool freed, samplesFreed;
+            uint32_t count;
+            {
+                difftest::FreeRecorder frees;
+                result = side == 0 ? original(object, flags) : (*reinterpret_cast<DeletingFn *const *>(object))[38](object, flags);
+                frees.Stop();
+                freed = frees.Freed(block);
+                samplesFreed = frees.Freed(reinterpret_cast<void *>(uintptr_t(samples)));
+                count = uint32_t(frees.Count());
+            }
+            outcome[side] = {result == block, result == nullptr, freed, samplesFreed, count};
+            if (!freed) ::operator delete(block);
+        }
+        Same(ctx, outcome[0], outcome[1], "deleting_destructor", seed);
+    }
 }

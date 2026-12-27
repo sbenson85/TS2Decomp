@@ -30,10 +30,6 @@ uint32_t __cdecl FindModuleOfAddress(const void *address, cIGZString *name, uint
 // can go: ORIGINAL-BUG, see the source) and false is returned.
 uint32_t __cdecl CreateDirectories(cRZString *path);
 
-// 0x1bd49b (__thiscall): builds the reporter's report and dump file names from the directory
-// (made to exist, else the executable's own directory), the names and the local time.
-void __fastcall NameFiles(ExceptionReporterObject *self, void *edx);
-
 // ---- the text file's line reading ----
 
 // 0x1acbfb (__cdecl): dst's text becomes a copy of `text` (std::string assignment, self-assignment
@@ -44,7 +40,7 @@ void __cdecl AssignText(const std::string *text, cRZString *dst);
 // 0x7f as they are, anything else '?'.
 void __cdecl AssignNarrowed(const std::u16string *wide, cRZString *dst);
 
-// 0x1c408f (__thiscall, ret 4): reads the next line of the text file into `out` (its Resize(0) is
+// cRZTextFile::ReadLine(cIGZString &), 0x1c408f (__thiscall, ret 4): reads the next line of the text file into `out` (its Resize(0) is
 // called first, then FromChar(text, length) at the end). Opens the file read-only (access 1, creation
 // 2, sharing 1) when it is not open yet (slot 4 says so); fails (al 0) when it cannot, or when the
 // position is at the end. The file is read 0x80 bytes at a time until a CR or LF; when a CR LF or LF
@@ -57,12 +53,20 @@ void __cdecl AssignNarrowed(const std::u16string *wide, cRZString *dst);
 // count of 16-bit units, so the wide line also holds the terminator and the text after it (up to
 // twice the line's length in bytes counted from the line start; past the 0x80 bytes of the read
 // buffer it reads whatever lies after it on the stack).
-uint32_t __fastcall ReadLineToString(cRZTextFile *file, void *edx, cIGZString *out);
-
-// 0x1c42bf (__thiscall, ret 8): ReadLineToString into a scratch string, then up to *length bytes of
-// the line are copied to `buffer` (no terminator) and *length is the number copied. Returns whether
-// a line was read (al only).
-uint32_t __fastcall ReadLineToBuffer(cRZTextFile *file, void *edx, char *buffer, uint32_t *length);
+//
+// cRZTextFile::ReadLine(char *, uint32_t &), 0x1c42bf (__thiscall, ret 8): the line read into a scratch string,
+// then up to `length` bytes of it are copied to `buffer` (no terminator) and `length` is the number copied. Returns
+// whether a line was read (al only).
+//
+// ExceptionReporterObject::NameFiles, 0x1bd49b (__thiscall): builds the reporter's report and dump file names from the
+// directory (made to exist, else the executable's own directory), the names and the local time.
+//
+// All three are defined in ReportBlockers.size.cpp; the game's RVAs run them through these adapters.
+struct ReportBlockersAdapters {
+    static void __fastcall NameFiles(ExceptionReporterObject *self, void *);                                   // 0x1bd49b
+    static uint32_t __fastcall ReadLineToString(cRZTextFile *self, void *, cIGZString *out);                    // 0x1c408f
+    static uint32_t __fastcall ReadLineToBuffer(cRZTextFile *self, void *, char *buffer, uint32_t *length);     // 0x1c42bf
+};
 
 // 0x1bbd40 (__cdecl): line `lineIndex` (counted from 0, negative counts as 0; at most 0x800 bytes)
 // of the text file at `path`, assigned to out (whose text is emptied first). The file is opened

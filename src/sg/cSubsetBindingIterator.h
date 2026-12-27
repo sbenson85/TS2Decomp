@@ -20,9 +20,9 @@
 
 namespace nGZSceneGraph {
 
-// What Get writes: the subset name's text (the string pool's, zero for the empty cell) and the binding's words.
+// What Get writes: the subset name's text (the string pool's, null for the empty cell) and the binding's words.
 struct cSubsetBinding {
-    uint32_t mName;     // the key cell's text
+    const char *mName;  // the key cell's text
     uint32_t mMaterial; // node +0x14
     uint32_t mMask;     // node +0x18
     uint32_t mWord;     // node +0x1c
@@ -39,10 +39,19 @@ public:
     virtual ~cISubsetBindingIterator() = default;                   // 8: the deleting destructor (the pool free)
 };
 
+// What cShape's slot 54 fills (0xc bytes): a clone of the first iterator to walk with, the first and the end, each
+// counted for the caller, who releases all three.
+struct SubsetBindingRange {
+    cISubsetBindingIterator *mCursor;
+    cISubsetBindingIterator *mBegin;
+    cISubsetBindingIterator *mEnd;
+};
+static_assert(sizeof(SubsetBindingRange) == 0xc, "SubsetBindingRange size");
+
 using ShapeBindingMap = std::map<OwnedCell, ShapeBinding, CellLess>;
 
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0xc>, 10f62f0); // cSubsetBindingIterator's pool (operator new / delete)
-class cSubsetBindingIterator final : public cISubsetBindingIterator {
+class cSubsetBindingIterator : public cISubsetBindingIterator {
 public:
     static constexpr uint32_t kPool = 0x10f62f0; // RZFastFixedAllocator 0xc (0xa5c1f0 / 0xa5c220)
 

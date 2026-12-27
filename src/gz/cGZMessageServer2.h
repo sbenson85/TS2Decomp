@@ -15,8 +15,9 @@
 // Creation (standalone shape, docs/standalone-shape.md): the cRZMessageCOMDirector (0xc6eb80) registers the creator
 // 0xc673ce (new 0xa8, the constructor 0xc66b80, the +4 face back); nothing else calls the constructor, and the vtables are
 // referenced only by it and the destructor 0xc66ce6. With the creator hooked to Create, every second message server is
-// ours. The queue (+0x38) is still the game's cGZMessageQueue2, built and destroyed by its original constructor and
-// destructor.
+// ours. The queue (+0x38) is a cGZMessageQueue2 member (gz/cGZMessageQueue.h; the original builds and destroys it with
+// 0xc66b0d / 0xc66c91).
+#include "gz/cGZMessageQueue.h"       // the queue member
 #include "gz/cIGZMessage2Standard.h" // cIGZMessage2
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
@@ -54,12 +55,12 @@ public:
     }
 
     // Counts the new object, stores it, then releases the old one; nothing for the same pointer (0x142080).
-    void Assign(T *object)
+    void Assign(T *next)
     {
         T *const old = mObject;
-        if (object == old) return;
-        if (object) object->AddRef();
-        mObject = object;
+        if (next == old) return;
+        if (next) next->AddRef();
+        mObject = next;
         if (old) old->Release();
     }
     // Lets go of the object without releasing it (the caller takes the reference over).
@@ -74,34 +75,6 @@ public:
 
 private:
     T *mObject = nullptr;
-};
-
-// cIGZMessageQueue2: a locked FIFO of counted cIGZMessage2 pointers with an event raised when the first message arrives
-// (the Wait* slots block on it). Slot meanings from cGZMessageQueue2's bodies (vtable 0xe9e588, 25 slots). A message's
-// type is its slot 4 (GetType), equality its slot 6 (IsEqual). The out slots hand out a counted message (null and false
-// when there is none).
-class cIGZMessageQueue2 : public cIGZUnknown {
-public:
-    virtual void PushBack(cIGZMessage2 *message) = 0;                      // 3 0xc679e6 (ret 4): counted
-    virtual void PushFront(cIGZMessage2 *message) = 0;                     // 4 0xc67a3e (ret 4)
-    virtual bool RemoveFirstWithType(uint32_t type) = 0;                   // 5 0xc67cb7 (ret 4)
-    virtual bool RemoveFirst(cIGZMessage2 *message) = 0;                   // 6 0xc67c63 (ret 4): the first equal one
-    virtual bool RemoveLastWithType(uint32_t type) = 0;                    // 7 0xc67d5e (ret 4)
-    virtual bool RemoveLast(cIGZMessage2 *message) = 0;                    // 8 0xc67d09 (ret 4)
-    virtual uint32_t RemoveAllWithType(uint32_t type) = 0;                 // 9 0xc67bd3 (ret 4): the count removed
-    virtual uint32_t RemoveAll(cIGZMessage2 *message) = 0;                 // 10 0xc67b72 (ret 4): the count removed
-    virtual uint32_t Clear() = 0;                                          // 11 0xc67b4b: the count before
-    virtual uint32_t FrontType() = 0;                                      // 12 0xc679b4: 0 when empty
-    virtual uint32_t BackType() = 0;                                       // 13 0xc6793f: 0 when empty
-    virtual bool ContainsType(uint32_t type) = 0;                          // 14 0xc678ba (ret 4)
-    virtual bool Front(cIGZMessage2 **out) = 0;                            // 15 0xc67972 (ret 4)
-    virtual bool Back(cIGZMessage2 **out) = 0;                             // 16 0xc678fc (ret 4)
-    virtual bool Find(cIGZMessage2 *message, cIGZMessage2 **out) = 0;      // 17 0xc67862 (ret 8): the first equal one
-    virtual bool PopFront(cIGZMessage2 **out) = 0;                         // 18 0xc6753f (ret 4)
-    virtual bool PopBack(cIGZMessage2 **out) = 0;                          // 19 0xc674b9 (ret 4)
-    virtual bool WaitPopFront(cIGZMessage2 **out) = 0;                     // 20 0xc6758e (ret 4)
-    virtual bool WaitPopBack(cIGZMessage2 **out) = 0;                      // 21 0xc6750a (ret 4)
-    virtual uint32_t Size() = 0;                                           // 22 shared 0xc675c3
 };
 
 // cIGZMessageServer2 (iid 0x652294c7, 14 slots).
@@ -193,29 +166,10 @@ public:
     using TargetList = std::list<TargetRef>;
     using TargetMap = std::unordered_map<uint32_t, TargetList *>;
 
-    // Our cGZMessageQueue2 in place (gz/cGZMessageQueue.h includes this header, so the member is raw storage): built and
-    // destroyed by the queue's adapters (0xc66b0d / 0xc66c91), its slots through cIGZMessageQueue2.
-    struct GameMessageQueue {
-        GameMessageQueue();
-        ~GameMessageQueue();
-        GameMessageQueue(const GameMessageQueue &) = delete;
-        GameMessageQueue &operator=(const GameMessageQueue &) = delete;
-        cIGZMessageQueue2 *operator->() { return reinterpret_cast<cIGZMessageQueue2 *>(raw); }
-        alignas(4) unsigned char raw[0x20];
-    };
-
-    // The critical section as a member: built (0x1af64e) in member order, destroyed (0x1af68a) in reverse.
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
-
-    OwnedLock mTargetsLock;            // +0x20 the registrations, the pending list and mDepth
-    OwnedLock mQueueLock;              // +0x28 the queue and mProcessed
-    OwnedLock mGeneralLock;            // +0x30 the general posts
-    GameMessageQueue mQueue;           // +0x38
+    cRZCriticalSection mTargetsLock;            // +0x20 the registrations, the pending list and mDepth
+    cRZCriticalSection mQueueLock;              // +0x28 the queue and mProcessed
+    cRZCriticalSection mGeneralLock;            // +0x30 the general posts
+    cGZMessageQueue2 mQueue;                    // +0x38
     uint64_t mProcessed;               // +0x58 queued messages taken off by OnTick, ever
     bool mAlwaysClearQueue;            // +0x60 OnTick empties the queue, also of what its sends post (from the start)
     int32_t mDepth;                    // +0x64 nonzero while a send collects (and while a registration is made)
@@ -224,7 +178,9 @@ public:
     int32_t mGeneralRemaining;         // +0x90 the general posts the current round may still deliver
     std::deque<GeneralPost> mGeneralPosts; // +0x94
 
-    // The game's static 0x1103050: set while ProcessPending replays (every second server; there is one).
+    // The game's static 0x1103050: set while ProcessPending replays (every second server; there is one). Ours is a
+    // plain static: the image's only references to it (0xc67214, 0xc67221, 0xc67266; tools/xrefs.py) are all inside
+    // ProcessPending's own original (0xc67204), which is replaced, so no code left in the game reads the address.
     static bool sReplayingPending;
 };
 static_assert(sizeof(cGZMessageServer2) == cGZMessageServer2::kSize, "cGZMessageServer2 size");
@@ -234,3 +190,12 @@ static_assert(offsetof(cGZMessageServer2, mTargetsLock) == 0x20 && offsetof(cGZM
                   offsetof(cGZMessageServer2, mTargets) == 0x70 && offsetof(cGZMessageServer2, mGeneralRemaining) == 0x90 &&
                   offsetof(cGZMessageServer2, mGeneralPosts) == 0x94,
               "cGZMessageServer2 layout: the service at +4");
+
+struct cGZMessageServer2Adapters {
+    // 0xc66aeb (thiscall, ret 4): copies a Registration (AddRef on non-null target, copies type, returns this).
+    static cGZMessageServer2::Registration *__fastcall ConstructRegistrationCopy(
+        cGZMessageServer2::Registration *self, void *, const cGZMessageServer2::Registration &other)
+    {
+        return ::new (self) cGZMessageServer2::Registration(other);
+    }
+};

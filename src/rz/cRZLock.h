@@ -1,43 +1,40 @@
 #pragma once
-// cRZLock (lane FD): the framework's scope lock. Eight bytes, the vtable word (0xd9b644, one slot: the deleting destructor
-// 0x142248) and the lockable it holds; built on the stack around a critical section (cIGZCriticalSection: slot 1 locks,
-// slot 2 unlocks). The constructor (0x1d8af0, 27 bytes, ret 4) stores the table and the lockable and locks it; the
-// destructor puts the table back and unlocks. The one copy of the class: the persist system's (cTSPersistSystem.cpp),
-// the speculative loader's (cTSPersistSpeculativeLoader.cpp) and the hook-shaped deleting destructor (formerly
-// misc/SmallVirtuals.h) all use it.
+// cRZLock (lane FD; a real class since lane 261201r): the framework's scope lock. Eight bytes, the vtable word (the
+// game's 0xd9b644, one slot: the deleting destructor 0x142248) and the lock it holds; built on the stack around a
+// critical section. The constructor (0x1d8af0, 27 bytes, ret 4) stores the lock and locks it; the destructor unlocks
+// it. The persist system's (cTSPersistSystem.cpp) and the speculative loader's (cTSPersistSpeculativeLoader.cpp) scope
+// locks are this class.
 //
-// The vtable is owned (game/owned.h): our code stores &ts2_rva_d9b644 (the game's table in hooked builds; an image-free
-// program's ts2_own_vt_d9b644, standalone/owned_statics.cpp's alias). The constructor and the deleting destructor are
-// hooked (src/hook/tables/cRZLock.cpp); both bodies are size-built (src/rz/cRZLock.size.cpp).
+// Our objects carry our compiler's table (OwnVTable(); a vtable pair with 0xd9b644, tests/vt_pairs.cpp). The
+// constructor and the deleting destructor are hooked through cRZLockAdapters (src/hook/tables/cRZLock.cpp).
+#include "gz/cIGZCriticalSection.h"
 #include "game/owned.h"
-#include "game/vtable.h"
 
+#include <cstddef>
 #include <cstdint>
-
-TS2_OWNED_STATIC(const OwnedVTable, d9b644); // cRZLock
-extern "C" const void *ts2_own_vt_d9b644[1];
 
 class cRZLock {
 public:
     static constexpr uint32_t kVTable = 0xd9b644;
+    static const void *OwnVTable();
 
-    // Any lockable with the critical section's slot order (the game's objects or ours).
-    explicit cRZLock(void *lockable) : mVTable(&ts2_rva_d9b644), mLockable(lockable)
-    {
-        VirtualCall<int32_t(__thiscall *)(void *), 1>(lockable); // lock
-    }
-    ~cRZLock()
-    {
-        mVTable = &ts2_rva_d9b644; // a destructor puts its class's table back
-        VirtualCall<int32_t(__thiscall *)(void *), 2>(mLockable); // unlock
-    }
+    explicit cRZLock(cIGZCriticalSection *lock) : mLock(lock) { mLock->Lock(); }
+    // Slot 0 (the deleting destructor, 0x142248). noexcept(false): the image's destructor has no terminate frame around
+    // the Unlock call (docs/standalone-shape/conversions-activeanim-resources.md).
+    virtual ~cRZLock() noexcept(false) { mLock->Unlock(); }
     cRZLock(const cRZLock &) = delete;
     cRZLock &operator=(const cRZLock &) = delete;
 
-    cRZLock *Construct(void *lockable);          // 0x1d8af0 (ret 4): the constructor on caller memory, this returned
-    cRZLock *DeletingDestructor(uint32_t flags); // slot 0, 0x142248 (ret 4): frees 8 on flags & 1
-
-    const OwnedVTable *mVTable; // +0
-    void *mLockable;            // +4
+    cIGZCriticalSection *mLock; // +4
 };
 static_assert(sizeof(cRZLock) == 8, "layout: the size 0x142248 frees");
+static_assert(offsetof(cRZLock, mLock) == 4, "layout: the lock");
+
+// The game's two RVAs (src/hook/tables/cRZLock.cpp): the constructor on caller memory and the deleting destructor.
+struct cRZLockAdapters {
+    static cRZLock *__fastcall Construct(cRZLock *self, void *, cIGZCriticalSection *lock);  // 0x1d8af0 (ret 4)
+    static cRZLock *__fastcall DeletingDestructor(cRZLock *self, void *, uint32_t flags);    // 0x142248 (ret 4)
+};
+
+extern "C" const OwnedVTable ts2_cRZLock_vftable;
+inline const void *cRZLock::OwnVTable() { return &ts2_cRZLock_vftable; }

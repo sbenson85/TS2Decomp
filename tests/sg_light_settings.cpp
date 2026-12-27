@@ -450,7 +450,7 @@ void RunLife(difftest::Context &ctx, bool original, std::mt19937 &rng)
 // 0x3c7180 and GetName 0x3c7590.
 DIFF_TEST(SG_LightSettingsLife, 0x3c7180)
 {
-    shape::StandIn com{0x1ae18du, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18du, &GZCOM, &StandCom};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};

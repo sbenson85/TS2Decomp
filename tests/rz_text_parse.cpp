@@ -1,20 +1,26 @@
 // Differential tests for src/rz/RZTextParse (lane LS): the shared text parsers against the image's on generated texts.
 //
-// Texts are ASCII only: the parsers pass sign-extended characters to the CRT's isspace / isdigit / isalpha / toupper,
-// and a character above 0x7f is a negative index into the CRT's table (each CRT reads its own memory there), so high
-// characters are left out of every text (as HexParse_Hex32 does for its leading position).
+// Texts hold high characters (0x80-0xff) too: the image hands them sign-extended to its static CRT's isspace / isdigit /
+// isalpha, which answer 0 for every negative value, and ours tests the sign before asking the CRT (RZTextParse.size.cpp,
+// IsSpace), so both read them as "other". Fixed cases put 0x80, 0x85, 0xa0 (white space in some locales), 0xe9 and 0xff
+// before, inside and after numbers.
 //
 // RZTextParse_Hex64 / _Int64: white space, signs, prefixes, digits and letters of every base, terminators; the result.
 // RZTextParse_Double / _ReadDouble: digits, fractions, exponents (also past the 32-bit wrap), signs; the result's bits
 // and (ReadDouble) the end pointer as an offset, with a null end too.
+// RZTextParse_Strtod (lane 261205j): the strtod wrapper 0x1b0ff4. The image's static CRT strtod (0x8355b3) reads locale
+// state the mapped image never initialised, so it is stood in by one that notes its arguments and answers with the CRT
+// strtod ours calls; compared: the result's bits, and that the image's wrapper handed over the text itself and an end.
 // RZTextParse_PowerOf: base 10 and others over a wide exponent range; the result's bits.
 // RZTextParse_Split: texts of blanks, quotes, separators and letters, every separator kind, 0-6 parts of room, parts
 // holding old text (short and heap-sized) before the call; compared: the result, the count, every part's text, size
 // and capacity (the parts past the count must be untouched), and the 0x20-byte strides' other words.
 #include "difftest.h"
+#include "code_patch.h"
 #include "rz/RZTextParse.h"
 #include "rz/cRZString.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -43,7 +49,8 @@ std::string Blanks(std::mt19937 &rng)
     return s;
 }
 
-char Ascii(std::mt19937 &rng) { return static_cast<char>(1 + rng() % 127); }
+// Any character but the terminator, high ones included.
+char Ascii(std::mt19937 &rng) { return static_cast<char>(1 + rng() % 255); }
 
 std::string NumberText(std::mt19937 &rng, const char *alphabet, int maxDigits)
 {
@@ -102,7 +109,8 @@ DIFF_TEST(RZTextParse_Hex64, 0x1b0ec2)
     auto image = ctx.Original<uint64_t(__cdecl *)(const char *)>(kParseHex64);
     std::mt19937 rng(0x1b0ec2);
     const char *fixed[] = {"", "0", "0x", "0X", "x1", " 0x", "ffffffffffffffff", "FFFFFFFFFFFFFFFF0", "12345678901234567",
-                           "  \t0x1aB", "0x0x1", "g", "-1", "+1", "\x7f" "1", "0000000000000006", "0x10000000000000001"};
+                           "  \t0x1aB", "0x0x1", "g", "-1", "+1", "\x7f" "1", "0000000000000006", "0x10000000000000001",
+                           "\x80" "1", "\xa0" "12", "\x85" "0x1f", "1\xff" "2", "0x\xe9" "1", "\xff"};
     for (const char *t : fixed) {
         ++ctx.cases;
         uint64_t a = image(t), b = rztext::ParseHex64(t);
@@ -122,7 +130,8 @@ DIFF_TEST(RZTextParse_Int64, 0x1b101c)
     std::mt19937 rng(0x1b101c);
     const char *fixed[] = {"", "0", "-0", "+", "-", "0x", "0X1f", "0x-1", "077", "089", "18446744073709551615",
                            "18446744073709551616", "-9223372036854775808", "  +42z", "0xFFFFFFFFFFFFFFFFF", "1e5",
-                           "zz", "-0x10", "00x1", "\t\n-12"};
+                           "zz", "-0x10", "00x1", "\t\n-12", "\xa0" "12", "\x85" "-7", "\xff" "1", "1\x80" "2", "0x1\xe9",
+                           "-\xff" "1", "z\xc1"};
     for (const char *t : fixed) {
         ++ctx.cases;
         uint64_t a = image(t), b = rztext::ParseInt64(t);
@@ -160,7 +169,8 @@ DIFF_TEST(RZTextParse_ReadDouble, 0x1b1ab5)
     std::mt19937 rng(0x1b1ab5);
     const char *fixed[] = {"", ".", "-", "+.", "1", "-0", "1.5", ".5", "5.", "1e", "1e+", "1e-3", "1E400", "1e-400",
                            "0e999", "-0e999", "12345678901234567890.123456789", "1e4294967297", "1e-4294967297",
-                           "  -3.25e+2x", "e5", ".e5", "1.2.3", "9" "e" "9999999999"};
+                           "  -3.25e+2x", "e5", ".e5", "1.2.3", "9" "e" "9999999999", "\xa0" "1.5", "\x85" "2", "1\xe9" "5",
+                           "1.\xff" "5", "1e\x80" "2", "\xff"};
     for (int i = 0; i < 40000 + static_cast<int>(std::size(fixed)); ++i) {
         const std::string t = i < static_cast<int>(std::size(fixed)) ? std::string(fixed[i]) : DoubleText(rng);
         const bool withEnd = i % 5 != 4;
@@ -185,6 +195,36 @@ DIFF_TEST(RZTextParse_Double, 0x1b1008)
         ++ctx.cases;
         const double a = image(t.c_str()), b = rztext::ParseDouble(t.c_str());
         if (Bits(a) != Bits(b)) ctx.Fail("\"%s\": the image's %.17g, ours %.17g", t.c_str(), a, b);
+    }
+}
+
+namespace {
+
+const char *gStrtodText;
+bool gStrtodEnd;
+double __cdecl StandStrtod(const char *text, char **end)
+{
+    gStrtodText = text;
+    gStrtodEnd = end != nullptr;
+    return std::strtod(text, end);
+}
+
+} // namespace
+
+DIFF_TEST(RZTextParse_Strtod, 0x1b0ff4)
+{
+    auto image = ctx.Original<double(__cdecl *)(const char *)>(0x1b0ff4);
+    shape::CodePatch strtod(0x8355b3u, reinterpret_cast<const void *>(&StandStrtod));
+    std::mt19937 rng(0x1b0ff4);
+    const char *fixed[] = {"", "-", "1.5", "  -3.25e+2x", "1e400", "-1e-400", "0x1p3", "inf", "nan", ".5e", "1,5"};
+    for (int i = 0; i < 20000 + static_cast<int>(std::size(fixed)); ++i) {
+        const std::string t = i < static_cast<int>(std::size(fixed)) ? std::string(fixed[i]) : DoubleText(rng);
+        gStrtodText = nullptr;
+        gStrtodEnd = false;
+        ++ctx.cases;
+        const double a = image(t.c_str()), b = rztext::ParseStrtod(t.c_str());
+        if (Bits(a) != Bits(b)) ctx.Fail("\"%s\": the image's %.17g, ours %.17g", t.c_str(), a, b);
+        if (gStrtodText != t.c_str() || !gStrtodEnd) ctx.Fail("\"%s\": the image's wrapper passed another text or no end", t.c_str());
     }
 }
 
@@ -220,7 +260,7 @@ void Seed(Parts &parts, uint32_t seed)
 
 std::string SplitInput(std::mt19937 &rng, char separator)
 {
-    const char kAlphabet[] = {' ', '\t', '"', 'a', 'b', 'c', 'x', ',', ';', separator, separator, 'd'};
+    const char kAlphabet[] = {' ', '\t', '"', 'a', 'b', 'c', 'x', ',', ';', separator, separator, 'd', '\xa0', '\xe9'};
     std::string s;
     for (int i = rng() % 30; i > 0; --i) s += kAlphabet[rng() % sizeof(kAlphabet)];
     return s;

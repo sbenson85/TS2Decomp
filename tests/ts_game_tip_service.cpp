@@ -20,7 +20,7 @@
 // / 0xcb60e0, and the folded getters / setters), the persist key slots, and the service getter 0xb39020 (called directly,
 // and by the GetString slots); destroyed by the last Release (the deleting destructor 0xcb5ae0, the destructor 0xcb5a40).
 //
-// Every object the code reaches is a recording fake (tests/ts_services_fixture.h): the service object (GetServiceObject's
+// Every object the code reaches is a recording fake (tests/ts_services_fixture.h): the service object (RZFramework's
 // cell 0x10c9378: the persist system and the tip service by their ids), the persist system (GetResourceManager,
 // GetResource, SaveResource, DeleteResource), its resource manager (GetPrivateResource, GetResourceKeyListOfType with key
 // counts 0, 1, 2, 3, 5 and instances at the unsigned boundaries, RegisterFactory), the string table (GetStringCount,

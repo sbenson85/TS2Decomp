@@ -14,11 +14,14 @@
 #include "rz/cRZString.h"
 #include "sg/SGLightInterfaces.h"
 #include "sg/cIDiffusionLightExtension.h"
+#include "sg/cDiffusionManager.h"
 #include "sg/cLerpLightSet.h"
 #include "sg/cLightRefNode.h"
 
 #include <algorithm>
 #include <vector>
+#include "ifaces/cIDiffusionManager.h"
+#include "ifaces/cRZRefCount.h"
 
 namespace nTSSG {
 
@@ -35,9 +38,6 @@ using nGZSceneGraph::cIStandardLight;
 
 constexpr const char *kPortalDirectName = "LM_PortalDirect";
 
-cRZRandom &Random() { return *GameAddress<cRZRandom>(0x10d93f0); }
-
-const float *ZeroVector() { return GameAddress<const float>(kZeroVector); }
 
 // (value - target) * t + target, as the builders draw a colour towards the ambient one.
 float Towards(float value, float target, float t) { return AddS(MulS(SubS(value, target), t), target); }
@@ -51,12 +51,15 @@ float Jitter(float jitter)
 
 // The node's diffusion extension, if any (held keeps it), given a source scaled from its own: intensity * strength *
 // weight, colour * `color`, falloff * `falloff`.
-void ScaleDiffusionSource(cILightRefNode *node, void *&held, float strength, float weight, const float *color,
-                          float falloff)
+void ScaleDiffusionSource(cILightRefNode *node, cIDiffusionLightExtension *&held, float strength, float weight,
+                          const float *color, float falloff)
 {
-    DropHeld(held);
-    if (!node->FindExtension(cIDiffusionLightExtension::kIid, &held, nullptr)) return;
-    auto *const ext = static_cast<cIDiffusionLightExtension *>(held);
+    Drop(held);
+    void *raw = nullptr;
+    const bool found = node->FindExtension(cIDiffusionLightExtension::kIid, &raw, nullptr);
+    held = static_cast<cIDiffusionLightExtension *>(raw);
+    if (!found) return;
+    cIDiffusionLightExtension *const ext = held;
     ext->ResetFlags();
     const float intensity = ext->GetSourceIntensity();
     const float *const source = ext->GetSourceColor();
@@ -141,13 +144,12 @@ void cLightingManager::PortalColors(int32_t sample, cPortalRecord *record, float
                 EvaluateAmbientScaled(inward, directColor);
             }
             float lit[3];
-            RawSlot<24, float *>(mLitObject, lit, record->mSegment); // receiver: the lit object (class not identified)
+            mLitObject->GetWallColor(lit, record->mSegment);
             for (int i = 0; i < 3; ++i) directColor[i] = AddS(lit[i], directColor[i]);
             for (int i = 0; i < 3; ++i) skyColor[i] = AddS(MulS(lit[i], 0.5f), skyColor[i]);
         } else {
             float buffer[3];
-            // receiver: the lit object (class not identified): its colour at the segment
-            const float *const lit = RawSlot<24, float *>(mLitObject, buffer, record->mSegment);
+            const float *const lit = mLitObject->GetWallColor(buffer, record->mSegment); // its colour at the segment
             for (int i = 0; i < 3; ++i) directColor[i] = MulS(lit[i], 0.5f);
             if (skylight) {
                 Copy3(skyColor, directColor);
@@ -175,18 +177,11 @@ void cLightingManager::BuildPortalLights(std::vector<cPortalLight> *lights)
 
     for (uint32_t s = 0; s < SkySampleCount(); ++s) {
         cSkySample &sample = SkySample(s);
-        if (!sample.mLerp88) {
-            void *const memory = ::operator new(0x1c);
-            cLerpLightSet *const made = memory ? static_cast<cLerpLightSet *>(memory)->Construct() : nullptr;
-            cLerpLightSet *const old = sample.mLerp88.mSet;
-            if (made != old) {
-                if (made) RawSlot<2, void>(made); // receiver: nTSSG::cLerpLightSet (cRZRefCount AddRef)
-                sample.mLerp88.mSet = made;
-                if (old) RawSlot<1, void>(old); // receiver: nTSSG::cLerpLightSet (cRZRefCount Release)
-            }
-            SkySample(s).mLerp88->SetKeys(SampleKey(static_cast<int32_t>(s)), 0);
+        if (!sample.mPortalLerp) {
+            Assign(sample.mPortalLerp.mSet, NewLerpSet());
+            SkySample(s).mPortalLerp->SetKeys(SampleKey(static_cast<int32_t>(s)), 0);
         }
-        SkySample(s).mLerp88->ClearActive();
+        SkySample(s).mPortalLerp->ClearActive();
     }
 
     for (uint32_t s = 0; s < SkySampleCount(); ++s) {
@@ -201,19 +196,18 @@ void cLightingManager::BuildPortalLights(std::vector<cPortalLight> *lights)
 
             auto *const node = static_cast<cILightRefNode *>(record->mObject.mObject);
             if (node->GetLight()) {
-                cILight *const light = node->GetLight();
+                // The original asks the node for its light again, and the light for its standard face (slot 9) to pass
+                // on; AddExisting never reads it, so the face is asked for (the getters are observable) and 0 passed.
+                nGZSceneGraph::cILight *const light = node->GetLight();
                 cRZString text;
-                text.Construct();
                 cRZString *const name = text.Sprintf(kPortalDirectName);
                 const float color[3] = {MulS(record->mTint[0], directColor[0]), MulS(record->mTint[1], directColor[1]),
                                         MulS(record->mTint[2], directColor[2])};
-                cLerpLightSet *const lerp = SkySample(static_cast<uint32_t>(record->mSample)).mLerp88.mSet;
+                cLerpLightSet *const lerp = SkySample(static_cast<uint32_t>(record->mSample)).mPortalLerp.mSet;
                 const float value = MulS(directFactors[1], record->mValue);
                 const float scale = MulS(MulS(MulS(directFactors[0], record->mStrength), directWeight), jitter);
-                cIStandardLight *const standard = light->GetStandardLight(); // passed but not read
-                lerp->AddExisting(group, name->ToChar(), node, reinterpret_cast<uint32_t>(standard), color, scale,
-                                  value);
-                text.Destruct();
+                light->GetStandardLight();
+                lerp->AddExisting(group, name->ToChar(), node, 0u, color, scale, value);
             }
             AppendPortalLight(lights, *record, directColor, false, MulS(directFactors[2], directWeight),
                               directFactors[3]);
@@ -221,24 +215,22 @@ void cLightingManager::BuildPortalLights(std::vector<cPortalLight> *lights)
             {
                 auto *const object = static_cast<cILightRefNode *>(records->data()[i].mObject.mObject);
                 cRZString text;
-                text.Construct();
                 cRZString *const name = text.Sprintf(kPortalDirectName);
                 const float direction[3] = {record->mNormal[0], record->mNormal[1], 0.0f};
                 const float color[3] = {MulS(skyColor[0], record->mTint[0]), MulS(skyColor[1], record->mTint[1]),
                                         MulS(skyColor[2], record->mTint[2])};
-                cLerpLightSet *const lerp = SkySample(static_cast<uint32_t>(record->mSample)).mLerp88.mSet;
+                cLerpLightSet *const lerp = SkySample(static_cast<uint32_t>(record->mSample)).mPortalLerp.mSet;
                 const float value = MulS(skyFactors[1], record->mValue);
                 const float scale = MulS(MulS(MulS(skyFactors[0], record->mStrength), skyWeight), jitter);
                 const nGZSceneGraph::cRigidTransform transform = object->GetWorldTransform();
                 lerp->AddPoint(group, name->ToChar(), reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&transform),
                                direction, record->mPosition, color, scale, value);
-                text.Destruct();
             }
             AppendPortalLight(lights, *record, skyColor, true, MulS(skyFactors[2], skyWeight), skyFactors[3]);
         }
     }
 
-    for (uint32_t s = 0; s < SkySampleCount(); ++s) SkySample(s).mLerp88->FadeOutUnused();
+    for (uint32_t s = 0; s < SkySampleCount(); ++s) SkySample(s).mPortalLerp->FadeOutUnused();
 }
 
 void cLightingManager::ApplyPortalLights()
@@ -305,15 +297,14 @@ void cLightingManager::ApplyPortalLights()
                         EvaluateAmbientScaled(inward, directColor);
                     }
                     float lit[3];
-                    RawSlot<24, float *>(mLitObject, lit, record->mSegment); // receiver: the lit object (class not identified)
+                    mLitObject->GetWallColor(lit, record->mSegment);
                     directColor[0] = AddS(directColor[0], lit[0]);
                     directColor[1] = AddS(directColor[1], lit[1]);
                     directColor[2] = AddS(lit[2], directColor[2]);
                     for (int c = 0; c < 3; ++c) skyColor[c] = AddS(MulS(lit[c], 0.5f), skyColor[c]);
                 } else {
                     float buffer[3];
-                    // receiver: the lit object (class not identified): its colour at the segment
-                    const float *const lit = RawSlot<24, float *>(mLitObject, buffer, record->mSegment);
+                    const float *const lit = mLitObject->GetWallColor(buffer, record->mSegment); // its colour at the segment
                     for (int c = 0; c < 3; ++c) directColor[c] = MulS(lit[c], 0.5f);
                     if (skylight) {
                         Copy3(skyColor, directColor);
@@ -328,9 +319,9 @@ void cLightingManager::ApplyPortalLights()
                 for (int c = 0; c < 3; ++c) record->mColor[c] = MulS(record->mShade, record->mColor[c]);
 
             auto *const node = static_cast<cILightRefNode *>(record->mObject.mObject);
-            void *held = nullptr;
+            cIDiffusionLightExtension *held = nullptr;
             float original1 = 1.0f;
-            const float *const grey = GameAddress<const float>(kGrey);
+            const float *const grey = Grey();
             float originalColor[3] = {grey[0], grey[1], grey[2]};
             float original2 = 1.0f;
             const float jitter = Jitter(mPortalJitter);
@@ -338,21 +329,21 @@ void cLightingManager::ApplyPortalLights()
             if (node->GetLight()) {
                 node->DropLightCopy();
                 // The original leaves the scalar events' values unset (the node's GetAttribute writes them); ours zero.
-                ScalarEvent one{GameAddress<const void>(kScalarEventVTable), 0.0f};
-                VectorEvent color{GameAddress<const void>(kVectorEventVTable), {0.0f, 0.0f, 0.0f}};
-                ScalarEvent value{GameAddress<const void>(kScalarEventVTable), 0.0f};
-                GetAttribute(node, kAttrOne, &one);
-                GetAttribute(node, kAttrColor, &color);
-                GetAttribute(node, kAttrValue, &value);
+                nGZEvent::cFloatEvent one(0.0f);
+                nGZEvent::cVector3fEvent color(0.0f, 0.0f, 0.0f);
+                nGZEvent::cFloatEvent value(0.0f);
+                GetAttribute(node, kAttrOne, one);
+                GetAttribute(node, kAttrColor, color);
+                GetAttribute(node, kAttrValue, value);
                 original1 = one.mValue;
                 Copy3(originalColor, color.mValue);
                 original2 = value.mValue;
                 one.mValue = MulS(MulS(MulS(directWeight, direct[0]), jitter), original1);
                 for (int c = 0; c < 3; ++c) color.mValue[c] = MulS(color.mValue[c], directColor[c]);
                 value.mValue = MulS(direct[1], original2);
-                SetAttribute(node, kAttrOne, &one);
-                SetAttribute(node, kAttrColor, &color);
-                SetAttribute(node, kAttrValue, &value);
+                SetAttribute(node, kAttrOne, one);
+                SetAttribute(node, kAttrColor, color);
+                SetAttribute(node, kAttrValue, value);
             }
             ScaleDiffusionSource(node, held, direct[2], directWeight, directColor, direct[3]);
 
@@ -371,7 +362,7 @@ void cLightingManager::ApplyPortalLights()
                 }
                 ScaleDiffusionSource(other, held, sky[2], skyWeight, skyColor, sky[3]);
             }
-            if (held) ReleaseThroughBase(held);
+            if (held) held->Release();
         }
     }
 }

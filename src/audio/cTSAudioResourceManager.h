@@ -11,26 +11,44 @@
 //
 // Standalone shape (docs/standalone-shape.md): the factory 0x22c83b (the audio director registers it for class 0xcce5d633)
 // is hooked to Create; the constructor 0x22b1d9 is called only by it, and the vtables are referenced only by the
-// constructor and the destructor 0x22b528, so every manager carries ours and the slots have no adapters. AddSegmentKeys
-// (0x22b97b) is also hooked: the original BuildResourceMaps 0x22cf55 still calls it.
+// constructor and the destructor 0x22b528, so every manager carries ours and nothing else needs a hook.
+//
+// Where the sounds are (cTSAudioResourceManagerMaps.size.cpp): the audio ini files, as resources of the type 0xadd550a7 and
+// as files (Hitlab.ini and TSAudio*) in the audio directories of the application's options. Their sections, numbers decimal
+// or 0x hexadecimal:
+//   [ResourceFactories]       type = class id
+//   [PackedDBSegments]        n = path of a package, below the data directory (resources only)
+//   [DBSegments]              group = class id;path of a directory, below the data directory (files only)
+//   [DBSegmentDirectoryFiles] group = type:extension,type:extension,...: the files of that directory (files only)
+//   [SampleDataSegments]      group = ...: a group with sounds
+//   [TrackDefSegments]        group = ...: a group with sound definitions and hit lists
+//   [MusicDirectories]        name = path: a property of the manager's property set
+// %Language%\ in a path stands for the language's own directory.
 #include "audio/AudioInterfaces.h"
+#include "gz/cGZPersistResourceKeyFilter.h"
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
+#include "gz/cIGZPropertySet.h"
+#include "gz/cRZAutoRefCount.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/RZSystemServiceBase.h"
 #include "rz/cRZString.h"
-#include "ts/cTSCatalog.h"                 // cIGZPersistResourceKeyFilter
-#include "ts/cTSFamilyRelationshipArray.h" // cRZAutoRefCount
 
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 #include <vector>
 
+class cHitIniFile;
+class cIGZPersistDBSegment;
+class cIGZPersistDBSerialRecord;
+class cIGZPersistResourceManager;
 class cIGZString;
+class cITSPersistSystem;
 
 using AudioRef = cRZAutoRefCount<cIGZUnknown>;
 
@@ -49,21 +67,18 @@ static_assert(sizeof(AudioKeyList) == 8 && sizeof(AudioKeyList::iterator) == 4, 
 
 // cTSAudioKeyFilterByTypesAndGroups (vtable 0xdaab3c, 0x18 bytes): accepts the keys whose type and group are both in its
 // sets. Built only as the manager's members (constructor 0x22b17a), so with the manager ours it is only ever ours.
-class cTSAudioKeyFilterByTypesAndGroups : public cIGZPersistResourceKeyFilter {
+class cTSAudioKeyFilterByTypesAndGroups : public cGZPersistResourceKeyFilter {
 public:
-    static constexpr uint32_t kInterfaceId = 0x8865cd89;
+    static constexpr uint32_t kVTable = 0xdaab3c; // the game's; QueryInterface, AddRef and Release are the base's
 
     cTSAudioKeyFilterByTypesAndGroups() = default; // 0x22b17a
     ~cTSAudioKeyFilterByTypesAndGroups() override; // 0x22b50b; slot 4, the scalar deleting destructor 0x22b76c (0x18)
     cTSAudioKeyFilterByTypesAndGroups(const cTSAudioKeyFilterByTypesAndGroups &) = delete;
     cTSAudioKeyFilterByTypesAndGroups &operator=(const cTSAudioKeyFilterByTypesAndGroups &) = delete;
 
-    bool QueryInterface(uint32_t riid, void **out) override; // slot 0, folded 0x99b760 (cGZPersistResourceKeyFilter's)
-    uint32_t AddRef() override;                              // slot 1, folded 0x148fb0
-    uint32_t Release() override;                             // slot 2, folded 0x723ae0
-    bool IsKeyIncluded(const uint32_t *key) override;        // slot 3, 0x22df58
+    bool IsKeyIncluded(const uint32_t *key) override; // slot 3, 0x22df58
+    void Clear();                                     // inline in 0x22cf55
 
-    uint32_t mRefCount = 0;    // +4
     std::set<uint32_t> mTypes;  // +8
     std::set<uint32_t> mGroups; // +0x10
 };
@@ -93,8 +108,8 @@ public:
     virtual bool GetSoundDefinition(uint64_t id, uint32_t iid, void **out) = 0; // 8 (0x22ca32)
     virtual bool GetHitList(uint64_t id, uint32_t iid, void **out) = 0;         // 9 (0x22c8c4)
     virtual bool OpenDecoder(uint64_t id, void **out) = 0;                      // 10 (0x22bd57)
-    virtual bool CreateDecoder(cIGZUnknown *stream, void **out) = 0;            // 11 (0x22c05a)
-    virtual cIGZUnknown *GetPropertySet() = 0;                                  // 12 (0x22bb69)
+    virtual bool CreateDecoder(cIGZPersistDBSerialRecord *stream, void **out) = 0; // 11 (0x22c05a)
+    virtual cIGZPropertySetString *GetPropertySet() = 0;                        // 12 (0x22bb69)
 };
 
 class cTSAudioResourceManager : public cITSAudioResourceManager,
@@ -130,16 +145,34 @@ public:
     bool GetSoundDefinition(uint64_t id, uint32_t iid, void **out) override;
     bool GetHitList(uint64_t id, uint32_t iid, void **out) override;
     bool OpenDecoder(uint64_t id, void **out) override;
-    bool CreateDecoder(cIGZUnknown *stream, void **out) override;
-    cIGZUnknown *GetPropertySet() override { return mPropertySet.Get(); }
+    bool CreateDecoder(cIGZPersistDBSerialRecord *stream, void **out) override;
+    cIGZPropertySetString *GetPropertySet() override { return mPropertySet.Get(); }
 
     // ---- cIGZSndEventHandler (+4), cIGZSndUpdateTarget (+8), cIGZMessageTarget2 (+0xc) ----
     bool HandleEvent(cIGZUnknown *event) override; // 0x22c64e
     void Update(uint32_t now) override;            // 0x22e8a3
     bool DoMessage(void *message) override;        // 0x22c741
 
+    // ---- the ini files and the segments they name (cTSAudioResourceManagerMaps.size.cpp) ----
+    using IniValues = std::map<uint32_t, cRZString>; // a section with numbers for keys
+
+    void BuildResourceMaps();                                 // 0x22cf55
+    void LoadIniResource(const cGZPersistResourceKey &key);   // 0x22d308: an ini file and the packages it names
+    void LoadIniFile(const cRZString &path);                  // 0x22d995: an ini file and the directories it names
+    void LoadKeyGroupsAndMusic(cHitIniFile &ini);             // inline in both: the sections they share
+    void RegisterResourceFactories(cHitIniFile &ini);         // 0x22ce86
+    // 0x22c208: opens the files of `directory` as a segment of the resource manager and the HIT manager, for the types of
+    // `extensions` (type:extension,...); the segment's `iid` interface, when `out` is given.
+    static bool CreateDirectorySegment(uint32_t group, const cRZString &directory, const cRZString &extensions, uint32_t iid,
+                                       void **out);
+    // Callbacks for a section's keys: 0x22cc28 (into an IniValues), 0x22cb79 (into a key filter's groups), 0x22cbb1 (into
+    // a cIGZPropertySetString).
+    static void __cdecl CollectNumbered(const cIGZString *key, const cIGZString *value, void *values);
+    static void __cdecl AddGroup(const cIGZString *key, const cIGZString *value, void *filter);
+    static void __cdecl AddProperty(const cIGZString *key, const cIGZString *value, void *properties);
+
     // ---- members the original calls (non-virtual, __thiscall on the primary face) ----
-    void AddSegmentKeys(cIGZUnknown *segment); // 0x22b97b (hooked: BuildResourceMaps 0x22cf55 calls it)
+    void AddSegmentKeys(cIGZPersistDBSegment *segment); // 0x22b97b
     // 0x22b7fc: the keys `filter` takes go into `keys` (by id) and onto `preload`; an id already there logs the two names
     // when they differ.
     void RegisterKeys(const cGZPersistResourceKey *first, const cGZPersistResourceKey *last, cIGZPersistResourceKeyFilter *filter,
@@ -153,49 +186,67 @@ public:
     cIGZMessageTarget2 *MessageTarget() { return this; }
 
     // +0x00 .. +0x0f: the four interface faces; +0x10 .. +0x2b: cRZSystemService
-    AudioRef mPersist;                         // 0x2c the persist system (framework slot 5, class 0x56b906e); its slot 3 is the resource manager
+    cRZAutoRefCount<cITSPersistSystem> mPersist; // 0x2c
     uint8_t mInitialized;                      // 0x30
     uint8_t mPreloadStarted;                   // 0x31
-    uint8_t mUnknown32[2];                     // 0x32 never written
-    std::set<uint32_t> mMessageIds;            // 0x34 {0x2df90c05}
-    AudioResourceString mString3C;             // 0x3c never used past construction
-    uint8_t mByte5C;                           // 0x5c 0
-    uint8_t mUnknown5D[3];                     // 0x5d never written
-    AudioKeyMap mSoundDefinitionKeys;          // 0x60
+        MessageIdSet mMessageIds;            // 0x34 {0x2df90c05}
+    cRZString mUnused3C;                       // 0x3c built by the constructor (0x22b1d9); no method uses it
+    uint8_t mUnused5C;                         // 0x5c cleared by the constructor; no method uses it
+        AudioKeyMap mSoundDefinitionKeys;          // 0x60
     AudioKeyMap mHitListKeys;                  // 0x80
     AudioKeyMap mDataSourceKeys;               // 0xa0
     AudioKeyList mSoundDefinitionPreload;      // 0xc0
     AudioKeyList mHitListPreload;              // 0xc8
     AudioKeyList mDataSourcePreload;           // 0xd0
-    uint32_t mPreloadState;                    // 0xd8 0 idle, 1 begin, 3..8 the three passes, 2 end
+    uint32_t mPreloadState;                    // 0xd8 PreloadState
     AudioKeyList::iterator mPreloadCursor;     // 0xdc
     std::vector<uint32_t> mPreloadGroups;      // 0xe0 the groups whose data sources are preloaded
     AudioCache mSoundDefinitions;              // 0xec
     AudioCache mHitLists;                      // 0x10c
     AudioCache mDataSources;                   // 0x12c
-    std::map<uint32_t, AudioRef> mSegments;    // 0x14c (BuildResourceMaps; cleared by Shutdown)
+    std::map<uint32_t, cRZAutoRefCount<cIGZPersistDBSegment>> mSegments; // 0x14c by the CRC of the path
     cTSAudioKeyFilterByTypesAndGroups mDataSourceFilter;    // 0x154
     cTSAudioKeyFilterByTypesAndGroups mSoundDefinitionFilter; // 0x16c
     cTSAudioKeyFilterByTypesAndGroups mHitListFilter;       // 0x184
     uint32_t mSoundDefinitionsLoaded;          // 0x19c
     uint32_t mHitListsLoaded;                  // 0x1a0
     uint32_t mDataSourcesLoaded;               // 0x1a4
-    AudioRef mPropertySet;                     // 0x1a8 a cGZPropertySetString (slot 12)
+    cRZAutoRefCount<cIGZPropertySetString> mPropertySet; // 0x1a8
 
 private:
-    bool GetCached(AudioCache &cache, AudioKeyMap &keys, uint64_t id, uint32_t iid, void **out, uint32_t missingLine,
-                   uint32_t missingFormat, uint32_t failedLine, uint32_t failedFormat);
+    enum PreloadState : uint32_t {
+        kPreloadIdle = 0,
+        kPreloadBegin = 1,
+        kPreloadEnd = 2,
+        kSoundDefinitionsBegin = 3,
+        kSoundDefinitions = 4,
+        kHitListsBegin = 5,
+        kHitLists = 6,
+        kDataSourcesBegin = 7,
+        kDataSources = 8,
+    };
+    // Where the lookups and the preloads log, and what.
+    struct LookupLog {
+        uint32_t missingLine;
+        const char *missingFormat; // instance, resource
+        uint32_t failedLine;
+        const char *failedFormat;  // type, group, instance
+    };
+
+    cIGZPersistResourceManager *GetPersistResourceManager() const;
+    bool GetCached(AudioCache &cache, const AudioKeyMap &keys, uint64_t id, uint32_t iid, void **out, const LookupLog &log);
     bool Preload(AudioCache &cache, uint32_t &loaded, const cGZPersistResourceKey *key, uint32_t cachedLine,
                  uint32_t failedLine);
-    void PreloadPass(AudioKeyList &list, uint32_t nextState, int kind);
+    void LogKeyName(uint32_t line, const char *format, const cGZPersistResourceKey *key);
+    template <class PreloadKey> void PreloadPass(AudioKeyList &list, PreloadState nextState, PreloadKey preloadKey);
 };
 
 static_assert(sizeof(cTSAudioResourceManager) == cTSAudioResourceManager::kSize, "cTSAudioResourceManager size");
 static_assert(offsetof(cTSAudioResourceManager, mPersist) == 0x2c, "mPersist");
 static_assert(offsetof(cTSAudioResourceManager, mInitialized) == 0x30, "mInitialized");
 static_assert(offsetof(cTSAudioResourceManager, mMessageIds) == 0x34, "mMessageIds");
-static_assert(offsetof(cTSAudioResourceManager, mString3C) == 0x3c, "mString3C");
-static_assert(offsetof(cTSAudioResourceManager, mByte5C) == 0x5c, "mByte5C");
+static_assert(offsetof(cTSAudioResourceManager, mUnused3C) == 0x3c, "mUnused3C");
+static_assert(offsetof(cTSAudioResourceManager, mUnused5C) == 0x5c, "mUnused5C");
 static_assert(offsetof(cTSAudioResourceManager, mSoundDefinitionKeys) == 0x60, "mSoundDefinitionKeys");
 static_assert(offsetof(cTSAudioResourceManager, mDataSourceKeys) == 0xa0, "mDataSourceKeys");
 static_assert(offsetof(cTSAudioResourceManager, mSoundDefinitionPreload) == 0xc0, "mSoundDefinitionPreload");

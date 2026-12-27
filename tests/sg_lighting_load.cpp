@@ -48,7 +48,11 @@
 namespace {
 
 using nTSSG::cLightingKey;
-using nTSSG::cLightingKeyList;
+// The words of the key vector, so that the fakes can fill and log them.
+struct cLightingKeyList {
+    cLightingKey *mBegin, *mEnd, *mCapacity;
+};
+static_assert(sizeof(cLightingKeyList) == sizeof(nTSSG::cLightingKeyList));
 using nTSSG::cLightingManager;
 
 constexpr uint32_t kManagerSize = 0x548;
@@ -127,7 +131,7 @@ uint32_t __fastcall MgrOpen(Obj *self, void *, const cLightingKey *key, void **o
 {
     const uint32_t n = gOpens++;
     const Step &s = gSteps[n < kMaxKeys ? n : 0];
-    L(0x39), L(Id(self)), L(key->mType), L(key->mWord4), L(key->mWord8), L(key->mWordC), L(Id(*out)), L(third);
+    L(0x39), L(Id(self)), L(key->type), L(key->group), L(key->instance), L(key->resource), L(Id(*out)), L(third);
     Obj *const res = s.openNonNull || s.openYes ? &gRes[s.res % kResources] : nullptr;
     if (res) res->size = s.size, res->seed = n * 7 + 1;
     if (res || s.junk & 1) *out = res; // a failing open may leave the word alone
@@ -137,7 +141,7 @@ uint32_t __fastcall MgrName(Obj *self, void *, const cLightingKey *key, void **o
 {
     const uint32_t n = gNames++;
     const Step &s = gSteps[n < kMaxKeys ? n : 0];
-    L(0x88), L(Id(self)), L(key->mWord4), L(key->mWord8), L(Id(*out));
+    L(0x88), L(Id(self)), L(key->group), L(key->instance), L(Id(*out));
     if (s.nameWrites) *out = &gName[s.nameIx % kNames];
     return (s.nameYes ? 1u : 0u) | (uint32_t(s.junk) << 8);
 }
@@ -271,7 +275,7 @@ Blob Snapshot(const SavedGlobals &globals, uint32_t result, long long blocks, lo
     o.push_back(0xeeee), o.push_back(result);
     for (uint32_t i = 0; i < kManagerSize; i += 4) o.push_back(Word<uint32_t>(gManager, i));
     for (const cLightingKey &k : gKeys)
-        for (uint32_t w : {k.mType, k.mWord4, k.mWord8, k.mWordC}) o.push_back(w);
+        for (uint32_t w : {k.type, k.group, k.instance, k.resource}) o.push_back(w);
     o.push_back(loadfx::gOpens), o.push_back(loadfx::gNames);
     globals.Append(o);
     o.push_back(uint32_t(blocks)), o.push_back(uint32_t(bytes));
@@ -371,7 +375,7 @@ bool __cdecl StandExists(const cIGZString &path)
     return yes;
 }
 struct PathStands {
-    shape::StandIn paths{0x1d0c60u, &appinit::CommonImplSlot5, &StandPaths};
+    shape::StandIn paths{0x1d0c60u, &appinit::GetAppOptionList, &StandPaths};
     shape::StandIn exists{0x1c1242u, &cRZFile::PathExists, &StandExists};
 };
 
@@ -388,7 +392,7 @@ uint32_t __fastcall MgrKeys(Obj *self, void *, cLightingKeyList *keys, uint32_t 
     L(0x13), L(FileId(self)), L(P(keys->mBegin)), L(P(keys->mEnd)), L(P(keys->mCapacity)), L(type);
     if (!gKeysFail) {
         auto *const mem = static_cast<cLightingKey *>(reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(gAllocVT[3])(&gAllocObj, gKeyCount * 16 + 16));
-        for (uint32_t i = 0; i < gKeyCount; ++i) mem[i] = {gKeys[i].mType, gKeys[i].mWord4, gKeys[i].mWord8, gKeys[i].mWordC};
+        for (uint32_t i = 0; i < gKeyCount; ++i) mem[i] = {gKeys[i].type, gKeys[i].group, gKeys[i].instance, gKeys[i].resource};
         keys->mBegin = mem, keys->mEnd = mem + gKeyCount, keys->mCapacity = mem + gKeyCount + 1;
     }
     return 1 | (gKeyJunk << 8);
@@ -399,7 +403,7 @@ void __fastcall StandRead(cLightingManager *self, void *, cLightingKeyList *keys
 {
     L(0x2d0a), L(P(self)), L(BlockId(keys->mBegin)), L(uint32_t(keys->mEnd - keys->mBegin)),
         L(uint32_t(keys->mCapacity - keys->mBegin));
-    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->mType), L(k->mWord4), L(k->mWord8), L(k->mWordC);
+    for (cLightingKey *k = keys->mBegin; k && k != keys->mEnd; ++k) L(k->type), L(k->group), L(k->instance), L(k->resource);
 }
 
 void DrawFiles(uint32_t draw)
@@ -436,7 +440,7 @@ DIFF_TEST(sg_lighting_load_read, 0x2d0ae0)
         ctx.Mark(side ? "ours" : "original");
         difftest::AllocationCounter heap;
         if (side == 0) original(gManager, &list);
-        else Manager()->ReadLightingResources(&list);
+        else Manager()->ReadLightingResources(reinterpret_cast<nTSSG::cLightingKeyList *>(&list));
         heap.Stop();
         return Snapshot(scope.globals, 0, heap.Blocks(), heap.Bytes());
     });
@@ -480,7 +484,7 @@ DIFF_TEST(sg_lighting_load_files, 0x2df8a0)
         ctx.Mark(side ? "ours" : "original");
         difftest::AllocationCounter heap;
         if (side == 0) original(gManager);
-        else Manager()->LoadLightingFiles();
+        else Manager()->cLightingManager::LoadLightingFiles();
         heap.Stop();
         return Snapshot(scope.base.globals, 0, heap.Blocks(), heap.Bytes());
     });

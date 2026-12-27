@@ -3,6 +3,7 @@
 // raises the import trap, exactly as an untrapped import would, so original code still can't touch
 // the user's files. Our own code calls Windows directly; tests keep it inside the sandbox too.
 #include "difftest.h"
+#include "free_recorder.h"
 #include "sandbox.h"
 
 #include <windows.h>
@@ -43,6 +44,7 @@ bool Inside(const wchar_t *path)
 }
 bool Inside(const char *path)
 {
+    difftest::NotCounted notCounted;
     return path && Inside(Widen(path).c_str());
 }
 
@@ -54,6 +56,7 @@ bool KnownFile(HANDLE h)
 HANDLE AddFile(HANDLE h)
 {
     if (h != INVALID_HANDLE_VALUE) {
+        difftest::NotCounted notCounted;
         std::lock_guard<std::mutex> g(gLock);
         gFiles.insert(h);
     }
@@ -62,6 +65,7 @@ HANDLE AddFile(HANDLE h)
 HANDLE AddFind(HANDLE h)
 {
     if (h != INVALID_HANDLE_VALUE) {
+        difftest::NotCounted notCounted;
         std::lock_guard<std::mutex> g(gLock);
         gFinds.insert(h);
     }
@@ -134,6 +138,7 @@ BOOL WINAPI SbSetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a, const 
 BOOL WINAPI SbCloseHandle(HANDLE h)
 {
     {
+        difftest::NotCounted notCounted;
         std::lock_guard<std::mutex> g(gLock);
         if (!gFiles.erase(h)) Refuse("CloseHandle");
     }
@@ -249,6 +254,7 @@ BOOL WINAPI SbFindNextFileW(HANDLE h, LPWIN32_FIND_DATAW d)
 BOOL WINAPI SbFindClose(HANDLE h)
 {
     {
+        difftest::NotCounted notCounted;
         std::lock_guard<std::mutex> g(gLock);
         if (!gFinds.erase(h)) Refuse("FindClose");
     }
@@ -292,7 +298,7 @@ const Entry kEntries[] = {
 };
 #undef E
 
-void DeleteTree(const std::wstring &dir)
+void ClearDirectory(const std::wstring &dir)
 {
     WIN32_FIND_DATAW d;
     HANDLE h = FindFirstFileW((dir + L"*").c_str(), &d);
@@ -302,7 +308,8 @@ void DeleteTree(const std::wstring &dir)
             if (n == L"." || n == L"..") continue;
             std::wstring p = dir + n;
             if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                DeleteTree(p + L"\\");
+                ClearDirectory(p + L"\\");
+                RemoveDirectoryW(p.c_str());
             } else {
                 SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
                 DeleteFileW(p.c_str());
@@ -310,6 +317,11 @@ void DeleteTree(const std::wstring &dir)
         } while (FindNextFileW(h, &d));
         FindClose(h);
     }
+}
+
+void DeleteTree(const std::wstring &dir)
+{
+    ClearDirectory(dir);
     RemoveDirectoryW(dir.c_str());
 }
 
@@ -324,6 +336,27 @@ void *SandboxedImport(const std::string &dll, const std::string &fn)
     return nullptr;
 }
 
+bool EnsureSandboxDir()
+{
+    if (gDir.empty()) return false;
+    {
+        // Drop stale handle entries left by earlier tests that opened via SbCreateFile* and closed via our own CloseHandle.
+        difftest::NotCounted notCounted;
+        std::lock_guard<std::mutex> g(gLock);
+        gFiles.clear();
+        gFinds.clear();
+    }
+    const DWORD attrs = GetFileAttributesW(gDir.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    // Recreate parent (ts2difftest\) and per-process sandbox folder if ever removed externally.
+    if (gDir.size() > 1) {
+        const size_t slash = gDir.find_last_of(L'\\', gDir.size() - 2);
+        if (slash != std::wstring::npos) CreateDirectoryW(gDir.substr(0, slash + 1).c_str(), nullptr);
+    }
+    if (CreateDirectoryW(gDir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) return true;
+    return false;
+}
+
 bool InitSandbox()
 {
     wchar_t temp[MAX_PATH];
@@ -331,8 +364,13 @@ bool InitSandbox()
     std::wstring root = std::wstring(temp) + L"ts2difftest\\";
     CreateDirectoryW(root.c_str(), nullptr);
     gDir = root + std::to_wstring(GetCurrentProcessId()) + L"\\";
-    DeleteTree(gDir);
-    if (!CreateDirectoryW(gDir.c_str(), nullptr)) return false;
+    if (!CreateDirectoryW(gDir.c_str(), nullptr)) {
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            ClearDirectory(gDir);
+        } else {
+            return false;
+        }
+    }
     wchar_t full[MAX_PATH];
     // Canonical form (long names), so prefix checks against GetFullPathName results work.
     if (GetLongPathNameW(gDir.c_str(), full, MAX_PATH)) gDir = full;
@@ -358,9 +396,10 @@ std::wstring SandboxPath(const std::wstring &name)
 
 void EmptySandbox()
 {
-    std::wstring dir = gDir;
-    DeleteTree(dir);
-    CreateDirectoryW(dir.c_str(), nullptr);
+    // Clear contents without removing gDir itself (RemoveDirectoryW + immediate CreateDirectoryW on the same path
+    // can fail with STATUS_DELETE_PENDING on Windows NTFS/Defender, leaving gDir missing for later tests).
+    ClearDirectory(gDir);
+    EnsureSandboxDir();
 }
 
 void *SandboxCreateFile(const std::wstring &name, uint32_t access, uint32_t creation, uint32_t sharing)
@@ -375,6 +414,7 @@ void *SandboxFunction(const char *name)
 
 void SandboxCloseFile(void *handle)
 {
+    difftest::NotCounted notCounted;
     std::lock_guard<std::mutex> g(gLock);
     if (gFiles.erase(handle)) CloseHandle(handle);
 }

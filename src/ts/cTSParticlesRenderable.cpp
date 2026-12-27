@@ -4,8 +4,6 @@
 #include "compgeom/CompGeom.h"
 #include "compgeom/Frustum.h"
 #include "gz/cAbstractBehaviorTypeMT.h" // behavior_mt::DefaultAttribute
-#include "game/game.h"
-#include "game/vtable.h"
 #include "misc/UtilitiesE.h" // GetCachedQueriedObject: the material manager
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/StaticGetters.h"
@@ -14,9 +12,12 @@
 #include "sg/DetailObject.h"
 #include "sg/SGBehaviorCopies.h"      // the cell the game's copies share
 #include "sg/cIDisplayList.h"
+#include "sg/cMaterialAttributes.h"
 #include "sg/cMaterialDefinition.h"
 #include "sg/cMaterialManager.h"
 #include "sg/cNodeCloneContext.h"
+#include "sg/cShape.h"                // cIShape
+#include "sg/cShapeRefNode.h"         // cIShapeRefNode
 #include "sg/cTransformNode.h"        // cTransformNode, node_family
 #include "sg/cTextureManager.h"
 #include "sg/cTransformNodeImpl.h"
@@ -28,6 +29,9 @@
 #include <bit>
 #include <new>
 #include <string>
+#include "ifaces/PersistResourceManager.h"
+#include "ifaces/cGZFramework.h"
+#include "rz/Singleton_20ddfb.h"
 
 namespace nGZSceneGraph {
 
@@ -40,6 +44,9 @@ constexpr uint64_t kCentreDepth = 0x800000;       // the geometry's items take t
 constexpr uint32_t kOverrideTexture = 0x1000000;  // the effect's text, when it has one, replaces the texture
 constexpr uint32_t kOverrideComposite = 0x2000000; // ... or is the composite texture
 constexpr uint32_t kRawLayer = 0x80000000u;       // the layer is the number itself, not a slot of 8
+constexpr const char *kMaterialNameFormat = "Particles_%s_%s_%d_%d"; // 0xe8c96c (.rdata)
+constexpr const char *kNoCompositeTexture = "none";                  // 0xdad360 (.rdata)
+constexpr const char *kLayerFormat = "%d";                           // 0xd9b648 (.rdata)
 
 cIMaterialManager *MaterialManager() { return static_cast<cIMaterialManager *>(GetCachedQueriedObject()); }
 
@@ -62,8 +69,8 @@ void AssignNamed(ShapeMaterialHandle &handle, const char *name)
 // The framework's slot 5, when there is a framework.
 void QueryService(uint32_t id, uint32_t iid, RZAutoRef *out)
 {
-    void *const framework = reinterpret_cast<void *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
-    if (framework) VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(framework, id, iid, &out->mObject);
+    cIGZFrameWork *const framework = RZFramework();
+    if (framework) As<ifaces::cGZFramework>(framework)->GetSystemService(id, iid, &out->mObject);
 }
 
 // A texture the manager has goes on the definition as well.
@@ -92,17 +99,64 @@ cIDisplayList *SlotList() { return static_cast<cIDisplayList *>(GetDetailObject(
 nGZCompGeom::BoundBox EffectBound(const cTSParticlesEffect &effect)
 {
     nGZCompGeom::BoundBox box;
-    box.min.x = fx::Add(effect.mBound[0], 0.0f);
-    box.min.y = fx::Add(effect.mBound[1], 0.0f);
-    box.min.z = fx::Add(effect.mBound[2], 0.0f);
-    box.max.x = fx::Add(effect.mBound[3], 0.0f);
-    box.max.y = fx::Add(effect.mBound[4], 0.0f);
-    box.max.z = fx::Add(effect.mBound[5], 0.0f);
+    box.min.x = fx::Add(effect.mBound.mMin.x, 0.0f);
+    box.min.y = fx::Add(effect.mBound.mMin.y, 0.0f);
+    box.min.z = fx::Add(effect.mBound.mMin.z, 0.0f);
+    box.max.x = fx::Add(effect.mBound.mMax.x, 0.0f);
+    box.max.y = fx::Add(effect.mBound.mMax.y, 0.0f);
+    box.max.z = fx::Add(effect.mBound.mMax.z, 0.0f);
     return box;
 }
 
-// Slot 30 of a mesh (the object has no class here): its geometry, not counted.
-cIGeometryRender *GeometryOf(void *mesh) { return VirtualCall<cIGeometryRender *(__thiscall *)(void *), 30>(mesh); }
+// A mesh object that provides a render geometry at slot 30 (no full class header yet).
+class cIGeometryHolder : public cIGZUnknown {
+public:
+    virtual void UnidentifiedSlot3() = 0;
+    virtual void UnidentifiedSlot4() = 0;
+    virtual void UnidentifiedSlot5() = 0;
+    virtual void UnidentifiedSlot6() = 0;
+    virtual void UnidentifiedSlot7() = 0;
+    virtual void UnidentifiedSlot8() = 0;
+    virtual void UnidentifiedSlot9() = 0;
+    virtual void UnidentifiedSlot10() = 0;
+    virtual void UnidentifiedSlot11() = 0;
+    virtual void UnidentifiedSlot12() = 0;
+    virtual void UnidentifiedSlot13() = 0;
+    virtual void UnidentifiedSlot14() = 0;
+    virtual void UnidentifiedSlot15() = 0;
+    virtual void UnidentifiedSlot16() = 0;
+    virtual void UnidentifiedSlot17() = 0;
+    virtual void UnidentifiedSlot18() = 0;
+    virtual void UnidentifiedSlot19() = 0;
+    virtual void UnidentifiedSlot20() = 0;
+    virtual void UnidentifiedSlot21() = 0;
+    virtual void UnidentifiedSlot22() = 0;
+    virtual void UnidentifiedSlot23() = 0;
+    virtual void UnidentifiedSlot24() = 0;
+    virtual void UnidentifiedSlot25() = 0;
+    virtual void UnidentifiedSlot26() = 0;
+    virtual void UnidentifiedSlot27() = 0;
+    virtual void UnidentifiedSlot28() = 0;
+    virtual void UnidentifiedSlot29() = 0;
+    virtual cIGeometryRender *GetGeometry() = 0; // slot 30
+};
+
+// Slot 30 of a mesh: its geometry, not counted.
+cIGeometryRender *GeometryOf(void *mesh) { return static_cast<cIGeometryHolder *>(mesh)->GetGeometry(); }
+
+// Iterator returned by cIShape::GetSubsetBindings (slot 54).
+struct ShapeSubsetElement {
+    uint32_t mWord;
+    int32_t mMaterialIndex;
+    uint32_t mMore[2];
+};
+
+class cIShapeSubsetIterator : public cIGZUnknown {
+public:
+    virtual void UnidentifiedSlot3() = 0;
+    virtual bool IsAtEnd(cIGZUnknown *end) = 0;               // slot 4
+    virtual void GetElement(ShapeSubsetElement *out) = 0;     // slot 5
+};
 
 } // namespace
 
@@ -136,20 +190,20 @@ void cTSParticlesRenderable::Clone(uint32_t mode, uint32_t iid, void **out, cINo
         clone->AddRef();
     }
     if (mode != 2) {
-        auto *const cloneImpl = reinterpret_cast<cTransformNodeImpl *>(reinterpret_cast<uint8_t *>(clone) + 0xc);
-        static_cast<cTransformNodeImpl &>(mImpl).CloneInto(this, clone, cloneImpl, mode, context);
+        auto &cloneImpl = static_cast<cTransformNodeImpl &>(static_cast<cTransformNode *>(clone)->mImpl);
+        static_cast<cTransformNodeImpl &>(mImpl).CloneInto(this, clone, &cloneImpl, mode, context);
     }
     clone->QueryInterface(iid, out);
     if (clone) clone->Release();
 }
 
-void *cTSParticlesRenderable::MakeIterator43(void *out, uint32_t a, uint32_t b)
+void *cTSParticlesRenderable::MakeIterator43(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator43(&mImpl, out, this, a, b);
+    return node_family::BuildIterator43(&mImpl, out, this, a, filter);
 }
-void *cTSParticlesRenderable::MakeIterator44(void *out, uint32_t a, uint32_t b)
+void *cTSParticlesRenderable::MakeIterator44(void *out, uint32_t a, const void *filter)
 {
-    return node_family::BuildIterator44(&mImpl, out, this, a, b);
+    return node_family::BuildIterator44(&mImpl, out, this, a, filter);
 }
 void *cTSParticlesRenderable::MakeIterator51(void *out, uint32_t a) { return node_family::BuildIterator51(&mImpl, out, a); }
 
@@ -177,11 +231,11 @@ void cTSParticlesRenderable::Draw(void *viewer, uint32_t planeMask)
         static_cast<cIDisplayList *>(view->mDrawer)->DrawNode(this, frame, &box, planeMask);
 }
 
-void cTSParticlesRenderable::Slot83(void *viewer, void *)
+void cTSParticlesRenderable::DrawInPass(void *viewer, uint32_t)
 {
     auto *const list = static_cast<cIDisplayList *>(static_cast<cViewerView *>(viewer)->mDrawer);
     const uint32_t *subsetWords = nullptr;
-    uint32_t word24 = 0;
+    const float *blendWeights = nullptr;
     const auto drawSlot = [this] {
         if (mDrawSlot.mStart == -1) mDrawSlot.mStart = SlotList()->AllocSlots(1);
         return mDrawSlot.mStart;
@@ -193,11 +247,11 @@ void cTSParticlesRenderable::Slot83(void *viewer, void *)
         geometry->SetBounds(reinterpret_cast<const float *>(&box));
         const uint32_t flags = (mEffect->mDescription->mFlags & kCentreDepth) ? 0x41 : 0x40;
         const int32_t slot = drawSlot();
-        list->AddGeometrySubsets(geometry, flags, &mMaterial.mIndex, &subsetWords, &word24, nullptr, nullptr, slot);
+        list->AddGeometrySubsets(geometry, flags, &mMaterial.mIndex, &subsetWords, &blendWeights, nullptr, nullptr, slot);
     }
     if (mMesh.mObject) {
         const int32_t slot = drawSlot();
-        list->AddGeometrySubsets(GeometryOf(mMesh.mObject), 1, &mVisBound.mIndex, &subsetWords, &word24, nullptr, nullptr, slot);
+        list->AddGeometrySubsets(GeometryOf(mMesh.mObject), 1, &mVisBound.mIndex, &subsetWords, &blendWeights, nullptr, nullptr, slot);
     }
     if (mMeshes.mFirst == mMeshes.mLast) return;
     const int32_t count = static_cast<int32_t>(mMeshes.mLast - mMeshes.mFirst);
@@ -210,7 +264,7 @@ void cTSParticlesRenderable::Slot83(void *viewer, void *)
     int32_t slot = mMeshSlots.mStart;
     for (int32_t i = 0; i < count; ++i) {
         cIGeometryRender *const geometry = GeometryOf(mMeshes.mFirst[i]);
-        list->AddGeometrySubsets(geometry, 1, &mVisCollider.mIndex, &subsetWords, &word24, nullptr, nullptr, slot);
+        list->AddGeometrySubsets(geometry, 1, &mVisCollider.mIndex, &subsetWords, &blendWeights, nullptr, nullptr, slot);
         slot += *geometry->GetFlags();
     }
 }
@@ -248,8 +302,9 @@ void cTSParticlesRenderable::LoadShape(cTSParticlesDescription *description)
         RZAutoRef resources{nullptr};
         QueryService(0x56b906e, 0x656b8efc, &resources);
         Drop(mShape);
-        loaded = VirtualCall<bool(__thiscall *)(void *, const StringKeyParser::Result *, uint32_t, cIGZUnknown **, uint32_t, uint32_t), 3>(
-            resources.mObject, &key, 0x3c6eb1f0, &mShape.mObject, 0, 0);
+        void *rawShape = nullptr;
+        loaded = As<ifaces::PersistResourceManager>(resources.mObject)->GetResource(&key, 0x3c6eb1f0, &rawShape, 0, 0);
+        mShape.mObject = static_cast<cIGZUnknown *>(rawShape);
         resources.ReleaseObject();
     }
     if (loaded) {
@@ -265,7 +320,8 @@ void cTSParticlesRenderable::ReadShapeParameters()
     // The shape's slot 54: three iterators over its materials (each counted for the caller), slot 4 "at this end", slot 5
     // the element.
     struct Iterators {
-        cIGZUnknown *mCursor, *mBegin, *mEnd;
+        cIShapeSubsetIterator *mCursor;
+        cIGZUnknown *mBegin, *mEnd;
         ~Iterators()
         {
             if (mEnd) mEnd->Release();
@@ -273,33 +329,23 @@ void cTSParticlesRenderable::ReadShapeParameters()
             if (mCursor) mCursor->Release();
         }
     };
-    struct Element {
-        uint32_t mWord;
-        int32_t mMaterialIndex;
-        uint32_t mMore[2];
-    };
-    // What the material's slot 12 answers for a parameter.
-    struct Parameter {
-        uint32_t mFound, mValue, mSize, mMore;
-    };
-
     Iterators range{nullptr, nullptr, nullptr};
-    VirtualCall<void(__thiscall *)(void *, Iterators *, uint32_t), 54>(mShape.mObject, &range, 0);
-    if (VirtualCall<bool(__thiscall *)(void *, cIGZUnknown *), 4>(range.mCursor, range.mEnd)) return;
+    static_cast<cIShape *>(mShape.mObject)->GetSubsetBindings(&range, nullptr);
+    if (range.mCursor->IsAtEnd(range.mEnd)) return;
     cIMaterialManager *const materials = MaterialManager();
-    Element element;
-    VirtualCall<void(__thiscall *)(void *, Element *), 5>(range.mCursor, &element);
+    ShapeSubsetElement element;
+    range.mCursor->GetElement(&element);
     const MaterialInfo info = materials->GetInfo(element.mMaterialIndex);
-    if (info.nameHash == 0) {
+    if (info.name == nullptr) {
         Drop(mShape);
         return;
     }
     void *const parsed = info.parsed;
-    if (!parsed || VirtualCall<bool(__thiscall *)(void *), 6>(parsed)) return;
+    if (!parsed || static_cast<cIMaterialAttributes *>(parsed)->IsEmpty()) return;
     const auto read = [parsed](const char *name, uint32_t type, uint32_t size, uint32_t &word) {
-        Parameter parameter;
-        parameter = *VirtualCall<Parameter *(__thiscall *)(void *, Parameter *, const char *, uint32_t), 12>(parsed, &parameter, name, type);
-        if (parameter.mFound != 0 && parameter.mSize == size) word = parameter.mValue;
+        AttributeRef ref;
+        ref = *static_cast<cIMaterialAttributes *>(parsed)->FindAttribute(&ref, name, type);
+        if (ref.mName != nullptr && ref.mWidth == size) word = ref.mIndex;
     };
     constexpr uint32_t kVector3 = 0x7b5b330c, kVector4 = 0x5b5b331a, kScalar = 0xbb22dd17;
     read("color", kVector3, 0xc, mParams[0]);
@@ -329,7 +375,7 @@ void cTSParticlesRenderable::BuildMaterial(cTSParticlesDescription *description)
 
     cRZString name;
     name.Construct();
-    name.Sprintf(GameAddress<const char>(0xe8c96c), texture, composite ? composite : GameAddress<const char>(0xdad360), description->mDraw, layer);
+    name.Sprintf(kMaterialNameFormat, texture, composite ? composite : kNoCompositeTexture, description->mDraw, layer);
     if (materials->IsLoaded(name.ToChar())) {
         AssignNamed(mMaterial, name.ToChar());
         name.Destruct();
@@ -337,8 +383,7 @@ void cTSParticlesRenderable::BuildMaterial(cTSParticlesDescription *description)
     }
 
     UnknownRefTo<cIMaterialDefinition> definition;
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, cIMaterialDefinition **), 3>(
-        GetDirectorFrameworkObject(), 0x49596978, cIMaterialDefinition::kIid, &definition.mObject);
+    GZCOM()->GetClassObject(0x49596978, cIMaterialDefinition::kIid, &definition.mObject);
     cIMaterialDefinition *const d = definition.mObject;
     d->SetMaterialName(name.ToChar());
     d->SetMaterialType("StandardParticlesMaterial");
@@ -363,10 +408,8 @@ void cTSParticlesRenderable::BuildMaterial(cTSParticlesDescription *description)
     }
     if (layer != 0) {
         cRZString text;
-        text.Construct();
-        text.Sprintf(GameAddress<const char>(0xd9b648), layer);
+        text.Sprintf(kLayerFormat, layer);
         d->SetProperty("stdPMLayer", text.ToChar());
-        text.Destruct();
     }
     const ShapeMaterialHandle added(static_cast<int32_t>(materials->AddMaterial(d, 2)));
     mMaterial.Assign(added);
@@ -378,13 +421,11 @@ void cTSParticlesRenderable::AddParticleChild()
 {
     cICompositionTreeNode *child = nullptr;
     // receiver: cIGZCOM
-    VirtualCall<bool(__thiscall *)(void *, uint32_t, uint32_t, cICompositionTreeNode **), 3>(GetDirectorFrameworkObject(), 0x65245517,
-                                                                                            0xa516cd10, &child);
-    VirtualCall<void(__thiscall *)(void *, cIGZUnknown *), 94>(child, mShape.mObject);
-    using SetFlag = void(__thiscall *)(void *, uint32_t, uint32_t);
-    VirtualCall<SetFlag, 29>(child, 0x15u, 1u);
+    GZCOM()->GetClassObject(0x65245517, 0xa516cd10, &child);
+    static_cast<cIShapeRefNode *>(child)->AddShape(static_cast<cIShape *>(mShape.mObject));
+    child->SetFlag(0x15u, true);
     const int32_t layer = mEffect->mSettings->mRenderLayer;
-    if (layer > 0) VirtualCall<SetFlag, 29>(child, static_cast<uint32_t>(layer), 1u);
+    if (layer > 0) child->SetFlag(static_cast<uint32_t>(layer), true);
     AddChild(child);
     if (child) child->Release();
 }

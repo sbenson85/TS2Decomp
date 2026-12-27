@@ -11,10 +11,9 @@
 // the innermost meta block (face slot 17): every line goes to its HandleLine, which appends the line to the body until
 // the line starting with "enddef" runs the enddef command (which files the definition, gz/CommandParser.cpp).
 //
-// Definitions store the owned static ts2_rva_e7db0c (the deleting destructor, then cRZRefCount's Release, AddRef,
-// RemoveRef and count): the image's table in the hooked game (slot 0 is hooked here, slot 1 is cRZRefCount's, slots 2-4
-// are folded bodies shared with other classes), ours (ts2_own_vt_e7db0c, MacroDefinition.cpp; lane RU) in image-free
-// programs, where slots 2-4 are the members below.
+// cMacroDefinition is a real cRZRefCount subclass: our constructor makes every definition, so each carries our
+// compiler's vtable (the game's 0xe7db0c has the same 5 slots: the deleting destructor, then cRZRefCount's Release,
+// AddRef, RemoveRef and count; slots 1-4 are cRZRefCount's bodies, folded with other classes' in the image).
 #include "gz/CommandParser.h"
 #include "gz/cArguments.h"
 #include "game/owned.h"
@@ -39,26 +38,18 @@ struct MacroLine {
 };
 static_assert(sizeof(MacroLine) == 8, "MacroLine layout");
 
-// nGZCommandParser::cBaseParser::cMacroDefinition (0x88 bytes, a cRZRefCount).
+// nGZCommandParser::cBaseParser::cMacroDefinition (0x88 bytes, a cRZRefCount; a struct in the original).
 class cMacroDefinition : public cRZRefCount {
 public:
     static constexpr uint32_t kVTable = 0xe7db0c;
     static constexpr uint32_t kSize = 0x88;
+    static const void *OwnVTable(); // our vtable (vt_pairs)
 
-    // What define's inline constructor builds: the game's vtable, count 0, empty strings, vectors and parameter list.
-    // The level and the first line are not set (define sets them).
-    cMacroDefinition();
-    cMacroDefinition(const cMacroDefinition &) = delete;
-    cMacroDefinition &operator=(const cMacroDefinition &) = delete;
-
-    // 0xafe6c0: the members in reverse order, then cRZRefCount's destructor (its vtable stored). Hook shape: the
-    // object is only ever destroyed through here (slot 0), never by a C++ delete.
-    void Destruct();
-    cMacroDefinition *DeletingDestructor(uint32_t flags); // slot 0, 0xaff0d0 (size 0x88)
-    // Slots 2-4 of our table: what the image's folded bodies do (each shared with other classes, never hooked).
-    uint32_t AddRef();          // slot 2, 0x148fb0: the count plus one, returned
-    uint32_t RemoveRef();       // slot 3, 0x1b9538: the count minus one unless it is 0, returned; never deletes
-    uint32_t RefCount() const;  // slot 4, 0x147a30: the count
+    // What define's inline constructor builds: count 0, empty strings, vectors and parameter list. The level and the
+    // first line are not set (define sets them).
+    cMacroDefinition() = default;
+    // 0xafe6c0: the members in reverse order, then cRZRefCount's destructor; slot 0 (0xaff0d0) is its deleting form.
+    ~cMacroDefinition() override;
 
     std::string mName;             // +0x08
     cArguments mParameters;        // +0x20 the parameter names (define parses them case-sensitively)
@@ -79,16 +70,22 @@ static_assert(offsetof(cMacroDefinition, mName) == 0x08 && offsetof(cMacroDefini
 class DefinitionRef {
 public:
     DefinitionRef() = default;
-    explicit DefinitionRef(void *definition);
+    explicit DefinitionRef(cMacroDefinition *definition);
     DefinitionRef(const DefinitionRef &other);
     DefinitionRef &operator=(const DefinitionRef &other);
     ~DefinitionRef();
 
-    void *Get() const { return mDefinition; }
-    const std::string &Name() const { return static_cast<const cMacroDefinition *>(mDefinition)->mName; }
+    // Holds `definition` instead (nothing changes when it is the one held): the new one referenced, then the old one
+    // released.
+    void Reset(cMacroDefinition *definition);
+
+    cMacroDefinition *Get() const { return mDefinition; }
+    cMacroDefinition *operator->() const { return mDefinition; }
+    explicit operator bool() const { return mDefinition != nullptr; }
+    const std::string &Name() const { return mDefinition->mName; }
 
 private:
-    void *mDefinition = nullptr; // cMacroDefinition (or another cRZRefCount object with the same layout)
+    cMacroDefinition *mDefinition = nullptr;
 };
 static_assert(sizeof(DefinitionRef) == 4, "a held pointer");
 
@@ -135,24 +132,18 @@ DefinitionRef *__cdecl LowerBoundDefinition(DefinitionRef *first, DefinitionRef 
 DefinitionRange *__cdecl EqualRangeDefinitions(DefinitionRange *out, DefinitionRef *first, DefinitionRef *last, const void *keyWord,
                                                DefinitionKey key);
 
-// The parser as the macro code sees it (a view of cBaseParser; never constructed).
-class cMacroParser {
-public:
-    cMacroParser() = delete;
-    static cMacroParser *Of(void *parser) { return static_cast<cMacroParser *>(parser); }
-
-    // 0xb06920 (__thiscall, ret 4): the parameters of the innermost pending call (create's frame, +0x11c) substituted
-    // in `text`: "&name" becomes "(value)", "&{name}" the value itself, "&&" a single '&'. A name starts with a letter
-    // or '_' and goes on with letters, digits and '_'. Errors: "missing parameter name" ('&' or "&{" at the end),
-    // "bad parameter name", "missing '}'", "Unknown parameter: name". Nothing changes without a pending call or a '&'.
-    void ExpandParameters(std::string *text);
+// The RVA hooks' entries (__fastcall with the dummy edx = __thiscall): qualified calls, so objects carrying the game's
+// vtable (none once our constructor makes every definition) reach our bodies.
+struct cMacroDefinitionAdapters {
+    static void __fastcall Destruct(cMacroDefinition *self);                                             // 0xafe6c0
+    static cMacroDefinition *__fastcall DeletingDestructor(cMacroDefinition *self, void *, uint32_t flags); // 0xaff0d0
 };
 
 } // namespace nGZCommandParser
 
-// The owned statics of the definitions (game/owned.h; lane RU): the vtable (above) and the length of "enddef", 6, which
-// the image's static initialisers set and HandleLine compares the first word's length with.
-TS2_OWNED_STATIC(const OwnedVTable, e7db0c);
+// The length of "enddef", 6 (game/owned.h; lane RU), which the image's static initialisers set and HandleLine compares
+// the first word's length with.
 TS2_OWNED_STATIC(uint32_t, 10749a0);
-// Our table for image-free programs (MacroDefinition.cpp): the image's 5 slots in order.
-extern "C" const void *ts2_own_vt_e7db0c[5];
+
+extern "C" const OwnedVTable ts2_cMacroDefinition_vftable;
+inline const void *nGZCommandParser::cMacroDefinition::OwnVTable() { return &ts2_cMacroDefinition_vftable; }

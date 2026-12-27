@@ -16,6 +16,7 @@
 // absolute for real (RealCwd: the CRT call sites of MakeAbsolutePath reach the host's CRT).
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "gzlog_support.h"
 #include "shape.h"
@@ -48,7 +49,7 @@ namespace {
 
 constexpr uint32_t kGameVTable = cp::cFileParser::kVTable;
 constexpr uint32_t kGameTargetVTable = cp::cFileParser::kTargetVTable;
-constexpr uint32_t kGameUnknownVTable = cp::cFileParser::kUnknownVTable;
+constexpr uint32_t kGameUnknownVTable = cp::cFileParser::kRZUnknownVTable;
 constexpr uint32_t kGameRZUnknownVTable = 0xda2fd0; // what cRZUnknown's destructor 0x1b9096 leaves at +8
 
 void *__cdecl GameNew(size_t n) { return ::operator new(n); }
@@ -184,7 +185,9 @@ bool gAllowEscape = false; // RunFile may throw something that is not a cIGZExce
 int gParserTraps = 0;
 uint32_t ParserTrap(void *, unsigned) { return uint32_t(++gParserTraps); }
 
-struct OtherError : cIGZExceptionBase {};
+struct OtherError : cIGZExceptionBase {
+    const char *GetText() const override { return "other failure"; }
+};
 
 uint32_t __fastcall ParserInitialise(void *face, void *, uint32_t flag)
 {
@@ -210,13 +213,8 @@ uint32_t __fastcall ParserRunFile(void *face, void *, const char *path, uint32_t
 {
     Log(Name(face) + ".run '" + path + "' " + Hex(flags));
     switch (Hash(path) % 7) {
-    case 0: {
-        cp::cError error;
-        error.mVTable = GameAddress<void>(cp::cError::kVTable);
-        error.mMessage = "failed";
-        throw error;
-    }
-    case 1: throw OtherError{};
+    case 0: throw cp::cError("failed");
+    case 1: throw OtherError();
     case 2:
         if (gAllowEscape) throw 7;
         break;
@@ -287,7 +285,11 @@ struct FakeWatcher : cIGZPersistDirectoryWatcher {
         }
         return count;
     }
-    void Slot3() override { Log(name + ".slot3"); }
+    uint32_t GetWatchFlags() override
+    {
+        Log(name + ".slot3");
+        return 0;
+    }
     bool Init() override
     {
         Log(name + ".init");
@@ -303,14 +305,21 @@ struct FakeWatcher : cIGZPersistDirectoryWatcher {
         Log(name + ".start");
         return true;
     }
-    void Slot7() override { Log(name + ".slot7"); }
+    bool Stop() override
+    {
+        Log(name + ".slot7");
+        return true;
+    }
     void SetTarget(cIGZMessageTarget2 *target) override { Log(name + ".target " + Name(target)); }
-    void Slot9(uint32_t) override { Log(name + ".slot9"); }
-    void SetDirectory(cIGZString *directory, uint32_t filter, bool subtree) override
+    void SetUserData(uint32_t) override { Log(name + ".slot9"); }
+    void SetDirectory(cIGZString *directory, uint32_t filter, uint32_t flags) override
     {
         Log(name + ".directory '" + reinterpret_cast<cRZString *>(directory)->mString + "' " + Hex(filter) + " " +
-            std::to_string(static_cast<uint8_t>(subtree)));
+            std::to_string(static_cast<uint8_t>(flags)));
     }
+    bool IsRunning() override { return false; }
+    bool GetDirectory(cIGZString *) override { return false; }
+    uint32_t GetNotifyFilter() override { return 0; }
 };
 
 // The director's framework object: slot 3 (GetClassObject) gives a new watcher three times in four.
@@ -373,7 +382,7 @@ void InitFakes()
 struct World {
     Allocators allocators;
     RealCwd cwd;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &FakeFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &FakeFramework};
     shape::StandIn mallocStand{0x1be3b0, &RZMemory::Malloc, &FakeMalloc};
     shape::StandIn freeStand{0x1be3a1, &RZMemory::Free, &FakeFree};
     gzlog_test::Clocks clocks;
@@ -455,7 +464,7 @@ uint8_t *NewSide(difftest::Context &ctx, int side)
 std::string StringForm(const cp::FileString &s)
 {
     const uint32_t vt = P(s.value.mVTable);
-    return std::string(vt == P(GameAddress<void>(cRZString::kVTable)) ? "S" : Hex(vt)) + "'" + s.value.mString + "'c" +
+    return std::string(vtpair::IsTable(vt, cRZString::kVTable) ? "S" : Hex(vt)) + "'" + s.value.mString + "'c" +
            std::to_string(s.value.mRefCount);
 }
 

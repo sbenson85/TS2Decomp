@@ -20,6 +20,7 @@
 //   difftests on both routes (tests/ts_persist_system_shape.h); here they are only checked to sit in a game slot. The other
 //   slots (folded getters and setters, the rz service defaults, AddRef / Release thunks, `mov al, 1` hooks) are called on
 //   both sides' objects (the game's slot on the original's) and compared.
+#include "gz_persist_resource_manager_ours.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game/game.h"
@@ -28,6 +29,7 @@
 #include "shape.h"
 #include "ts/cTSPersistSystem.h"
 #include "ts_persist_system_shape.h"
+#include "vt_pairs.h"
 
 #include <cstring>
 #include <random>
@@ -288,7 +290,11 @@ std::vector<uint32_t> Dump(void *object, bool ours)
     }
     for (uint32_t l : kLocks) {
         out.push_back(0x3000 + l);
-        out.push_back(W(object, l)); // the lock's vtable: the game's on both sides (cRZCriticalSection is hook-shaped)
+        // The lock's vtable: its side's cRZCriticalSection table (a vtable pair), coded.
+        const uint32_t table = W(object, l);
+        out.push_back(vtpair::IsTableOf(table, ours ? vtpair::Side::Ours : vtpair::Side::Original, cRZCriticalSection::kVTable)
+                          ? 0x10c4
+                          : table);
         out.push_back(W(object, l + 4) != 0);
         cover(l);
         cover(l + 4);
@@ -583,6 +589,7 @@ void PopulateEntries(void *object, uint32_t seed, std::vector<void *> &blocks)
         m.Vector(node, 0xc, [&] { return m.NewCounted(); });
         m.LinkInto(object, 0x114, node);
     }
+    m.Vector(object, 0xd4, [&] { return m.NewCounted(); });
 }
 
 // The heap blocks the destructor must free: the hash tables' sentinels and bucket vectors, the trees' heads, the deque
@@ -630,14 +637,24 @@ std::vector<uint32_t> Snapshot(void *object, uint32_t size)
     return out;
 }
 
-// What is left of the object after destruction, vtable words aside.
-std::vector<uint32_t> Remains(void *object, const std::vector<uint32_t> &before, uint32_t size = cTSPersistSystem::kSize)
+bool IsLockWord(uint32_t offset)
+{
+    for (uint32_t l : kLocks)
+        if (offset == l) return true;
+    return false;
+}
+
+// What is left of the object after destruction, vtable words aside (the locks' tables: their side's cRZCriticalSection
+// table, coded).
+std::vector<uint32_t> Remains(void *object, const std::vector<uint32_t> &before, vtpair::Side side,
+                              uint32_t size = cTSPersistSystem::kSize)
 {
     std::vector<uint32_t> out;
     for (uint32_t o = 0; o < size; o += 4) {
         if (IsVTableWord(o)) continue;
         const uint32_t v = W(object, o);
-        if (IsPointerWord(o)) out.push_back(v == 0 ? 0xe0 : v == before[o / 4] ? 0xe1 : 0xe2);
+        if (IsLockWord(o)) out.push_back(vtpair::IsTableOf(v, side, cRZCriticalSection::kVTable) ? 0x10c4 : v);
+        else if (IsPointerWord(o)) out.push_back(v == 0 ? 0xe0 : v == before[o / 4] ? 0xe1 : 0xe2);
         else out.push_back(v);
     }
     return out;
@@ -664,15 +681,15 @@ DIFF_TEST(TSPersistSystemFX_Construct, 0x1d8b90)
         void *a = NewBuffer();
         void *b = NewBuffer();
         ctx.Original<void *(__thiscall *)(void *)>(0x9b3f30)(a);
-        gz::cGZPersistResourceManagerAdapters::Construct(b, nullptr);
+        cGZPersistResourceManagerAdapters::Construct(b, nullptr);
         ++ctx.cases;
         if (W(a, 0) != P(GameAddress<void>(0xe60274)) || W(b, 0) == W(a, 0) || W(a, 0xa0) != W(b, 0xa0) || W(a, 0xa4) != W(b, 0xa4)
             || W(a, 0x94) != W(b, 0x94) || W(a, 0x84) != W(b, 0x84) || std::memcmp(static_cast<uint8_t *>(a) + 0xc, static_cast<uint8_t *>(b) + 0xc, 0x14) != 0)
             ctx.Fail("base constructor state differs");
         const auto beforeA = Snapshot(a, 0xa8), beforeB = Snapshot(b, 0xa8);
         ctx.Original<void(__thiscall *)(void *)>(0x9b4120)(a);
-        gz::cGZPersistResourceManagerAdapters::Destruct(static_cast<gz::cGZPersistResourceManager *>(b), nullptr);
-        FirstDifference(Remains(a, beforeA, 0xa8), Remains(b, beforeB, 0xa8), ctx, "base destroyed");
+        cGZPersistResourceManagerAdapters::Destruct(static_cast<cGZPersistResourceManager *>(b), nullptr);
+        FirstDifference(Remains(a, beforeA, vtpair::Side::Original, 0xa8), Remains(b, beforeB, vtpair::Side::Ours, 0xa8), ctx, "base destroyed");
         ::operator delete(a);
         ::operator delete(b);
     }
@@ -681,7 +698,7 @@ DIFF_TEST(TSPersistSystemFX_Construct, 0x1d8b90)
         void *a = NewBuffer();
         void *b = NewBuffer();
         ctx.Original<void *(__thiscall *)(void *)>(0x9b3f30)(a);
-        gz::cGZPersistResourceManagerAdapters::Construct(b, nullptr);
+        cGZPersistResourceManagerAdapters::Construct(b, nullptr);
         const auto beforeA = Snapshot(a, 0xa8), beforeB = Snapshot(b, 0xa8);
         std::vector<void *> blocks[2];
         for (int side = 0; side < 2; ++side) {
@@ -708,10 +725,61 @@ DIFF_TEST(TSPersistSystemFX_Construct, 0x1d8b90)
         if ((ra == a) != (rb == b)) ctx.Fail("base deleting destructor flags %u: result", flags);
         if (freedA != freedB) ctx.Fail("base deleting destructor flags %u: freed blocks differ", flags);
         if (!(flags & 1)) {
-            FirstDifference(Remains(a, beforeA, 0xa8), Remains(b, beforeB, 0xa8), ctx, "base deleting destructor, flags 0");
+            FirstDifference(Remains(a, beforeA, vtpair::Side::Original, 0xa8), Remains(b, beforeB, vtpair::Side::Ours, 0xa8), ctx, "base deleting destructor, flags 0");
             ::operator delete(a);
             ::operator delete(b);
         }
+    }
+}
+
+// 0x9b3120: the COM factory's function. The base manager as built, handed out through its +0 face with no references. The
+// original runs on its own operator new, whose block comes back as the platform heap gave it: the bytes the constructor
+// leaves unwritten are found by building ours on two fills, and are not compared.
+DIFF_TEST(PersistResourceManager_Create, 0x9b3120)
+{
+    constexpr uint32_t kBaseSize = sizeof(cGZPersistResourceManager);
+    static_assert(kBaseSize == 0xa8);
+    bool unwritten[kBaseSize];
+    long long membersBlocks;
+    {
+        uint32_t zeros[kBaseSize / 4] = {}, ones[kBaseSize / 4];
+        std::memset(ones, 0xff, sizeof ones);
+        difftest::AllocationCounter heap;
+        cGZPersistResourceManagerAdapters::Construct(zeros, nullptr);
+        heap.Stop();
+        membersBlocks = heap.Blocks();
+        cGZPersistResourceManagerAdapters::Construct(ones, nullptr);
+        for (uint32_t i = 0; i < kBaseSize; ++i)
+            unwritten[i] = reinterpret_cast<uint8_t *>(zeros)[i] == 0 && reinterpret_cast<uint8_t *>(ones)[i] == 0xff;
+        cGZPersistResourceManagerAdapters::Destruct(reinterpret_cast<cGZPersistResourceManager *>(zeros), nullptr);
+        cGZPersistResourceManagerAdapters::Destruct(reinterpret_cast<cGZPersistResourceManager *>(ones), nullptr);
+    }
+    for (int i = 0; i < 4; ++i) {
+        ++ctx.cases;
+        cIGZUnknown *const a = ctx.Original<cIGZUnknown *(__cdecl *)()>(0x9b3120)();
+        difftest::AllocationCounter heap;
+        cIGZUnknown *const b = cGZPersistResourceManager::Create();
+        heap.Stop();
+        if (heap.Blocks() != membersBlocks + 1)
+            ctx.Fail("Create leaves %lld blocks, not the manager and its members' %lld", heap.Blocks(), membersBlocks);
+        if (!a || !b) {
+            ctx.Fail("no object: original %p, ours %p", static_cast<void *>(a), static_cast<void *>(b));
+            return;
+        }
+        if (BlockSize(b) != kBaseSize) ctx.Fail("ours is not a block of its own: size 0x%zx", BlockSize(b));
+        if (W(a, 0) != P(GameAddress<void>(0xe60274)) || W(b, 0) == W(a, 0)) ctx.Fail("the face handed out differs");
+        for (uint32_t o = 0; o < kBaseSize; ++o) {
+            const uint32_t word = o & ~3u;
+            if (IsVTableWord(word) || IsLockWord(word) || IsPointerWord(word) || unwritten[o]) continue;
+            const uint8_t x = reinterpret_cast<uint8_t *>(a)[o], y = reinterpret_cast<uint8_t *>(b)[o];
+            if (x != y) ctx.Fail("+0x%x: original %02x, ours %02x", o, x, y);
+        }
+        ctx.Original<void(__thiscall *)(void *)>(0x9b4120)(a);
+        auto *const ours = static_cast<cGZPersistResourceManager *>(static_cast<cIGZPersistResourceManager *>(b));
+        cGZPersistResourceManagerAdapters::Destruct(ours, nullptr);
+        ::operator delete(a);
+        ::operator delete(b);
+        if (!ctx.failures.empty()) return;
     }
 }
 
@@ -743,7 +811,7 @@ DIFF_TEST(TSPersistSystemFX_Destruct, 0x1d9cb0)
         const std::string logA = gLog;
         Freed(recA, blocksA, freedA);
         const bool selfFreedA = freeIt && recA.Freed(a);
-        const auto remainsA = freeIt ? std::vector<uint32_t>() : Remains(a, beforeA);
+        const auto remainsA = freeIt ? std::vector<uint32_t>() : Remains(a, beforeA, vtpair::Side::Original);
 
         void *b = route == 3 ? BuildOriginal(ctx) : BuildOurs();
         Populate(b, w);
@@ -773,7 +841,7 @@ DIFF_TEST(TSPersistSystemFX_Destruct, 0x1d9cb0)
         const std::string logB = gLog;
         Freed(recB, blocksB, freedB);
         const bool selfFreedB = freeIt && recB.Freed(b);
-        const auto remainsB = freeIt ? std::vector<uint32_t>() : Remains(b, beforeB);
+        const auto remainsB = freeIt ? std::vector<uint32_t>() : Remains(b, beforeB, vtpair::Side::Ours);
         ++ctx.cases;
         if (recA.Overflowed() || recB.Overflowed()) ctx.Fail("seed %d: the free recorder overflowed", seed);
         if (logA != logB) ctx.Fail("seed %d route %u: releases '%s' vs '%s'", seed, route, logA.c_str(), logB.c_str());
@@ -807,8 +875,6 @@ struct Forward {
     Kind kind;
 };
 
-using Base = ::cGZPersistResourceManager;
-
 std::vector<Forward> Forwards()
 {
     std::vector<Forward> f;
@@ -820,46 +886,46 @@ std::vector<Forward> Forwards()
     add(3, 0, 0x1e2ee7, psshape::OurVTable(0)[0], 0, kBool);
     add(4, 0, 0x1e2ef2, psshape::OurVTable(0)[0], 0, kBool);
     // Primary slots of cTSPersistSystem.
-    add(0, 29, 0x1e36e0, MemberCode(&Base::vf27), 0, kByte);
+    add(0, 29, 0x1e36e0, OurManagerBody(27), 0, kByte);
     // Primary slots the base's bodies serve.
-    add(0, 6, 0x9b4c20, MemberCode(&Base::vf6), 0, kByte);
-    add(0, 7, 0x9b4b70, MemberCode(&Base::vf7), 0, kBool);
-    add(0, 8, 0x9b5460, MemberCode(&Base::vf8), 0, kByte);
-    add(0, 9, 0x9b5430, MemberCode(&Base::vf9), 0, kWord);
-    add(0, 10, 0x9b5d30, MemberCode(&Base::vf10), 0, kByte);
-    add(0, 11, 0x9b4f80, MemberCode(&Base::vf11), 0, kByte);
-    add(0, 12, 0x9b5560, MemberCode(&Base::vf12), 0, kByte);
-    add(0, 13, 0x9b55b0, MemberCode(&Base::vf13), 0, kBool);
-    add(0, 14, 0x9b5610, MemberCode(&Base::vf14), 0, kBool);
-    add(0, 16, 0x9b4d90, MemberCode(&Base::vf16), 0, kWord);
-    add(0, 17, 0x9b4df0, MemberCode(&Base::vf17), 0, kWord);
-    add(0, 18, 0x9b4970, MemberCode(&Base::vf18), 0, kWord);
-    add(0, 20, 0x9b5380, MemberCode(&Base::vf20), 0, kBool);
-    add(0, 21, 0x9b5b20, MemberCode(&Base::vf21), 0, kBool);
-    add(0, 22, 0x9b47d0, MemberCode(&Base::vf22), 0, kBool);
-    add(0, 23, 0x9b4790, MemberCode(&Base::vf23), 0, kWord);
-    add(0, 24, 0x9b47b0, MemberCode(&Base::vf24), 0, kWord);
-    add(0, 25, 0x9b4b50, MemberCode(&Base::vf25), 0, kWord);
-    add(0, 26, 0x9b4b10, MemberCode(&Base::vf26), 0, kWord);
-    add(0, 27, 0x1e36e0, MemberCode(&Base::vf27), 0, kWord);
-    add(0, 31, 0x9b5940, MemberCode(&Base::vf31), 0, kByte);
-    add(0, 32, 0x9b4890, MemberCode(&Base::vf32), 0, kByte);
-    add(0, 33, 0x9b46f0, MemberCode(&Base::vf33), 0, kByte);
-    add(0, 35, 0x9b4f50, MemberCode(&Base::vf35), 0, kWord);
-    add(0, 36, 0x9b4ed0, MemberCode(&Base::vf36), 0, kWord);
-    add(0, 37, 0x9b45f0, MemberCode(&Base::vf37), 0, kByte);
-    add(0, 38, 0x9b4520, MemberCode(&Base::vf38), 0, kWord);
-    add(0, 40, 0x9b43e0, MemberCode(&Base::vf40), 0, kByte);
-    add(0, 41, 0x9b4290, MemberCode(&Base::vf41), 0, kByte);
-    add(0, 42, 0x9b54e0, MemberCode(&Base::vf42), 0, kByte);
-    add(0, 43, 0x9b4ff0, MemberCode(&Base::vf43), 0, kByte);
-    add(0, 44, 0x9b5740, MemberCode(&Base::vf44), 0, kVoid);
-    add(0, 45, 0x9b4920, MemberCode(&Base::vf45), 0, kByte);
-    add(0, 46, 0x9b5790, MemberCode(&Base::vf46), 0, kVoid);
-    add(0, 47, 0x9b4f20, MemberCode(&Base::vf47), 0, kWord);
-    add(0, 48, 0x9b4400, MemberCode(&Base::vf48), 0, kWord);
-    add(0, 50, 0x9b4360, MemberCode(&Base::vf50), 0, kByte);
-    add(0, 51, 0x9b44c0, MemberCode(&Base::vf51), 0, kByte);
+    add(0, 6, 0x9b4c20, OurManagerBody(6), 0, kByte);
+    add(0, 7, 0x9b4b70, OurManagerBody(7), 0, kBool);
+    add(0, 8, 0x9b5460, OurManagerBody(8), 0, kByte);
+    add(0, 9, 0x9b5430, OurManagerBody(9), 0, kWord);
+    add(0, 10, 0x9b5d30, OurManagerBody(10), 0, kByte);
+    add(0, 11, 0x9b4f80, OurManagerBody(11), 0, kByte);
+    add(0, 12, 0x9b5560, OurManagerBody(12), 0, kByte);
+    add(0, 13, 0x9b55b0, OurManagerBody(13), 0, kBool);
+    add(0, 14, 0x9b5610, OurManagerBody(14), 0, kBool);
+    add(0, 16, 0x9b4d90, OurManagerBody(16), 0, kWord);
+    add(0, 17, 0x9b4df0, OurManagerBody(17), 0, kWord);
+    add(0, 18, 0x9b4970, OurManagerBody(18), 0, kWord);
+    add(0, 20, 0x9b5380, OurManagerBody(20), 0, kBool);
+    add(0, 21, 0x9b5b20, OurManagerBody(21), 0, kBool);
+    add(0, 22, 0x9b47d0, OurManagerBody(22), 0, kBool);
+    add(0, 23, 0x9b4790, OurManagerBody(23), 0, kWord);
+    add(0, 24, 0x9b47b0, OurManagerBody(24), 0, kWord);
+    add(0, 25, 0x9b4b50, OurManagerBody(25), 0, kWord);
+    add(0, 26, 0x9b4b10, OurManagerBody(26), 0, kWord);
+    add(0, 27, 0x1e36e0, OurManagerBody(27), 0, kWord);
+    add(0, 31, 0x9b5940, OurManagerBody(31), 0, kByte);
+    add(0, 32, 0x9b4890, OurManagerBody(32), 0, kByte);
+    add(0, 33, 0x9b46f0, OurManagerBody(33), 0, kByte);
+    add(0, 35, 0x9b4f50, OurManagerBody(35), 0, kWord);
+    add(0, 36, 0x9b4ed0, OurManagerBody(36), 0, kWord);
+    add(0, 37, 0x9b45f0, OurManagerBody(37), 0, kByte);
+    add(0, 38, 0x9b4520, OurManagerBody(38), 0, kWord);
+    add(0, 40, 0x9b43e0, OurManagerBody(40), 0, kByte);
+    add(0, 41, 0x9b4290, OurManagerBody(41), 0, kByte);
+    add(0, 42, 0x9b54e0, OurManagerBody(42), 0, kByte);
+    add(0, 43, 0x9b4ff0, OurManagerBody(43), 0, kByte);
+    add(0, 44, 0x9b5740, OurManagerBody(44), 0, kVoid);
+    add(0, 45, 0x9b4920, OurManagerBody(45), 0, kByte);
+    add(0, 46, 0x9b5790, OurManagerBody(46), 0, kVoid);
+    add(0, 47, 0x9b4f20, OurManagerBody(47), 0, kWord);
+    add(0, 48, 0x9b4400, OurManagerBody(48), 0, kWord);
+    add(0, 50, 0x9b4360, OurManagerBody(50), 0, kByte);
+    add(0, 51, 0x9b44c0, OurManagerBody(51), 0, kByte);
     // The system service face (+4).
     // cITSPersistSystem (+0xa8).
     // cIGZFrameWorkHooks (+0xac) and the translation provider (+0xb0, slot 0 = ITS slot 10 through the thunk 0x1e012a).
@@ -945,17 +1011,17 @@ DIFF_TEST(TSPersistSystemFX_Slots, 0x1e012a)
     const uint32_t kClassSlots[] = {
         GetServicePriority, GetResourceManager, QueueResourceLoad, IsResourceAvailable, IsResourcePending, ClearDeferWrites,
         LockSystem, UnlockSystem, StopBackgroundOpen, GetResourceSpeculative, GetGroupIdForPath, DeleteResource, OpenSegment,
-        FlushSegmentByInfo, GetSegmentPath, RegisterSegmentForKey, GetRecordChangeID, QueryInterface, vf56,
-        GetResourceFromFileRef, GetKeyedObject, vf3, vf4, vf5, GetResource, vf49, vf52, ClearSpeculativeLoader, OnIdle,
+        FlushSegmentByInfo, GetSegmentPath, RegisterSegmentForKey, GetRecordChangeID, QueryInterface, CheckCommandLine,
+        GetResourceFromFileRef, GetKeyedObject, PrimaryGetResource, GetResourceFromSegment, GetPrivateResource, GetResource, FindCachedResource, psrva::LoadResource, ClearSpeculativeLoader, OnIdle,
         AgeCaches, PurgeCaches, OpenRecordFromFileRef, CreateRecord, OpenSegmentFromValues, ScoreSegment, CommitSegments,
         AddListener, RemoveListener, CommitRecordToFileRef, WriteResourceToFileRef, ReadResourceFromSegment, GetAnimTable,
-        PreAppShutdown, OnTick, SaveResource, ReopenSegment, GetWritableSegments, RegisterSegment, vf19, vf34, vf15,
+        PreAppShutdown, OnTick, SaveResource, ReopenSegment, GetWritableSegments, RegisterSegment, GetResourceKeyListOfType, FindSegmentWithKey, TestForKey,
         GetSegmentsForGroup, SegmentHasGroup, FindSegment, ListKeysOfType, ListKeys, GetPackedFileGroup, ReopenSegmentsForPath,
-        HasSegmentForFile, vf53, RemoveSegmentsWithPrefix, SetKeyedObject, vf168_56, NoteResourceChange, StartBackgroundOpen,
+        HasSegmentForFile, LoadResourceFromSegment, RemoveSegmentsWithPrefix, SetKeyedObject, SaveSegmentResourceNames, NoteResourceChange, StartBackgroundOpen,
         GetGroupIdForNameChars, GetGroupIdForFileName, GetGroupIdForPathChars, FlushRollbackSegments, CloseAllSegments,
         FindBestSegment, Shutdown, ReleaseSegmentsForFile, OpenContentPaths, Init, AddCategoryPath, CollectPathGroups,
-        OpenSegmentByInfo, CopyResource, CopySegmentResources, IsSegmentWritable, vf28, vf30, DeleteGroupFiles,
-        CommitSegmentsWithBackup, AddPackageFile, SetResourceName, GetResourceName, GetCachedResource, vf39};
+        OpenSegmentByInfo, CopyResource, CopySegmentResources, IsSegmentWritable, AddSegmentToFront, RemoveSegment, DeleteGroupFiles,
+        CommitSegmentsWithBackup, AddPackageFile, SetResourceName, GetResourceName, GetCachedResource, OpenRecord};
     for (uint32_t rva : kClassSlots) {
         unsigned f = 0, s = 0;
         ++ctx.cases;

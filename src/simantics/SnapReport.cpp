@@ -1,16 +1,15 @@
 #include "simantics/SnapReport.h"
 
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/SimServiceC.h"
+#include "ifaces/cTSObject.h"
 #include "rz/StaticGetters2.h"
 
 #include <cstring>
 
 namespace {
 
-constexpr uint32_t kServiceLookupSlot = 32;  // slot of the cached singleton C: (code, message out)
-constexpr uint32_t kObjectLookupSlot = 194;  // 0x308 / 4
-constexpr uint32_t kObjectLookup2Slot = 195; // 0x30c / 4
-constexpr int kAddRefSlot = 1;
 constexpr size_t kNodeValueOffset = 0x10;
 
 enum Kind : uint32_t { kKindService = 0, kKindObjectWithCode = 1, kKindObjectOnly = 2 };
@@ -22,14 +21,14 @@ uint8_t SnapErrorReport::LookupMessage(void **message)
     switch (mKind) {
     case kKindService: {
         void *service = GetCachedSingletonC();
-        return static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, void **), kServiceLookupSlot>(service, mCode, message));
+        return As<ifaces::SimServiceC>(service)->LookupSnapMessageByCode(mCode, message);
     }
     case kKindObjectWithCode:
         if (!mObject) return 0;
-        return static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, void **), kObjectLookupSlot>(mObject, mCode, message));
+        return As<ifaces::cTSObject>(mObject)->LookupSnapMessageByCode(mCode, message);
     case kKindObjectOnly:
         if (!mObject) return 0;
-        return static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, void **), kObjectLookup2Slot>(mObject, message));
+        return As<ifaces::cTSObject>(mObject)->LookupSnapMessage(message);
     default:
         return 0;
     }
@@ -50,7 +49,7 @@ SnapErrorReport *SnapStateReports::BuildReport(SnapErrorReport *out) const
     out->mCode = value->mCode;
     std::memcpy(out->mDetail, value->mDetail, sizeof(out->mDetail));
     out->mObject = value->mObject;
-    if (out->mObject) VirtualSlot<uint32_t(__thiscall *)(void *)>(out->mObject, kAddRefSlot)(out->mObject);
+    if (out->mObject) As<cIGZUnknown>(out->mObject)->AddRef();
     out->mKind = value->mKind;
     return out;
 }

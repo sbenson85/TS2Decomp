@@ -149,7 +149,7 @@ void RandomQuaternion(float *q, std::mt19937 &rng)
 // A frame at f[0..12]: the flags word (any bits), nine matrix floats, three offset floats.
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
-    f.mUnknown0 = rng();
+    f.mFlags = rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     for (float &o : f.mOffset) o = Num(rng);
 }

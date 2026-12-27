@@ -11,11 +11,6 @@ using nGZGraphic4::cIPixelFormatARGBFace;
 
 namespace {
 
-cILockableSurface *Surface(const nGZGraphic4::cSurfaceLock &lock)
-{
-    return static_cast<cILockableSurface *>(lock.surface);
-}
-
 // The pixel format's ARGB face, let go at once. ORIGINAL-BUG: the image releases the face it asked for before it uses
 // it (and uses it whether or not it was found); harmless for the pixel formats, whose counts are fixed.
 cIPixelFormatARGBFace *ArgbFace(void *format)
@@ -64,10 +59,10 @@ cSurfaceLockAsGZBuffer::~cSurfaceLockAsGZBuffer()
     // The image ends the lock twice (the body, then the lock record's own end) and lets a still-held surface go; the
     // first end always leaves no surface, so the others find nothing to do. A lock that holds no surface is left as it
     // is (its bits, pitch and rows too).
-    cILockableSurface *const surface = Surface(mLock);
+    cILockableSurface *const surface = mLock.surface;
     if (!surface) return;
     surface->Unlock(&mLock);
-    if (cILockableSurface *const held = Surface(mLock)) {
+    if (cILockableSurface *const held = mLock.surface) {
         mLock.surface = nullptr;
         held->Release();
     }
@@ -104,17 +99,17 @@ cGZColorType cSurfaceLockAsGZBuffer::GetColorType() { return GetNativeColorType(
 
 cGZColorType cSurfaceLockAsGZBuffer::GetNativeColorType()
 {
-    return cGZColorType(ColorTypeOf(static_cast<cIPixelFormat *>(Surface(mLock)->GetPixelFormat())));
+    return cGZColorType(ColorTypeOf(static_cast<cIPixelFormat *>(mLock.surface->GetPixelFormat())));
 }
 
 uint32_t cSurfaceLockAsGZBuffer::GetBitsPerPixel()
 {
-    return uint32_t(static_cast<cIPixelFormat *>(Surface(mLock)->GetPixelFormat())->GetBitsPerPixel());
+    return uint32_t(static_cast<cIPixelFormat *>(mLock.surface->GetPixelFormat())->GetBitsPerPixel());
 }
 
 uint32_t cSurfaceLockAsGZBuffer::GetBytesPerPixel()
 {
-    return uint32_t(static_cast<cIPixelFormat *>(Surface(mLock)->GetPixelFormat())->GetBitsPerPixel() / 8);
+    return uint32_t(static_cast<cIPixelFormat *>(mLock.surface->GetPixelFormat())->GetBitsPerPixel() / 8);
 }
 
 bool cSurfaceLockAsGZBuffer::Fill(uint32_t, const cGZRect *) { return false; }
@@ -161,14 +156,14 @@ bool cSurfaceLockAsGZBuffer::Blt(cIGZBuffer *, const cGZRect *, const cGZRect *,
 
 uint32_t cSurfaceLockAsGZBuffer::ConvertRGBValueToNative(uint8_t r, uint8_t g, uint8_t b)
 {
-    cIPixelFormatARGBFace *const argb = ArgbFace(Surface(mLock)->GetPixelFormat());
+    cIPixelFormatARGBFace *const argb = ArgbFace(mLock.surface->GetPixelFormat());
     const uint8_t bgra[4] = {b, g, r, 0xff};
     return argb->PackColor(bgra);
 }
 
 bool cSurfaceLockAsGZBuffer::ConvertNativeValueToRGB(uint32_t value, uint8_t *r, uint8_t *g, uint8_t *b)
 {
-    cIPixelFormatARGBFace *const argb = ArgbFace(Surface(mLock)->GetPixelFormat());
+    cIPixelFormatARGBFace *const argb = ArgbFace(mLock.surface->GetPixelFormat());
     uint8_t bgra[4];
     argb->UnpackColor(bgra, value);
     *r = bgra[2];

@@ -6,14 +6,12 @@
 
 #include "rz/cRZNetManager.h"
 
-#include "game/game.h"
-#include "game/import.h"
-#include "game/original.h"
+#include "game/import_slots.h"
 #include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZString.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZMessage2Standard.h"
-
+#include "rz/cRZNetSocket.h"
 
 #include <cstring>
 #include <ctime>
@@ -23,13 +21,19 @@ namespace {
 
 // ---- the import slots the original calls through ----------------------------------------------------------------------
 
-constexpr uint32_t kIatLoadLibraryA = 0xd9a128, kIatGetProcAddress = 0xd9a124, kIatFreeLibrary = 0xd9a120;
-constexpr uint32_t kIatGlobalAlloc = 0xd9a0f8, kIatGlobalFree = 0xd9a0f4;
-constexpr uint32_t kIatRegOpenKeyExA = 0xd9a028, kIatRegCloseKey = 0xd9a02c, kIatRegQueryValueExA = 0xd9a054;
-constexpr uint32_t kIatRegSetValueExA = 0xd9a024;
-constexpr uint32_t kIatInetNtoa = 0xd9a684, kIatWSAStartup = 0xd9a688, kIatWSACleanup = 0xd9a68c;
-constexpr uint32_t kIatWSAGetLastError = 0xd9a6a0, kIatGetHostName = 0xd9a6a4, kIatGetHostByName = 0xd9a6a8;
-constexpr uint32_t kIatSocket = 0xd9a6ac, kIatCloseSocket = 0xd9a6b0;
+constexpr IatSlot kIatLoadLibraryA = &ts2_rva_d9a128, kIatGetProcAddress = &ts2_rva_d9a124;
+constexpr IatSlot kIatFreeLibrary = &ts2_rva_d9a120;
+constexpr IatSlot kIatGlobalAlloc = &ts2_rva_d9a0f8, kIatGlobalFree = &ts2_rva_d9a0f4;
+constexpr IatSlot kIatRegOpenKeyExA = &ts2_rva_d9a028, kIatRegCloseKey = &ts2_rva_d9a02c;
+constexpr IatSlot kIatRegQueryValueExA = &ts2_rva_d9a054;
+constexpr IatSlot kIatRegSetValueExA = &ts2_rva_d9a024;
+constexpr IatSlot kIatInetNtoa = &ts2_rva_d9a684, kIatWSAStartup = &ts2_rva_d9a688, kIatWSACleanup = &ts2_rva_d9a68c;
+constexpr IatSlot kIatWSAGetLastError = &ts2_rva_d9a6a0;
+constexpr IatSlot kIatGetHostName = &ts2_rva_d9a6a4, kIatGetHostByName = &ts2_rva_d9a6a8;
+constexpr IatSlot kIatSocket = &ts2_rva_d9a6ac, kIatCloseSocket = &ts2_rva_d9a6b0;
+
+// The manager of the last Dial: RasDialA hands its callback nothing of ours.
+cIGZNetManager *&DialingManager() { return ts2_rva_110304c; }
 
 constexpr char kLibraryName[] = "rasapi32.dll";
 constexpr const char *kFunctionNames[7] = {"RasEnumConnectionsA", "RasEnumEntriesA", "RasGetProjectionInfoA", "RasGetEntryDialParamsA",
@@ -104,8 +108,7 @@ void WaitThreeSeconds()
 // a failed allocation, as the original does.
 cIGZMessage2Standard *NewMessage(uint32_t type, uint32_t data)
 {
-    auto *const memory = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(memory ? memory->Construct() : nullptr);
+    auto *const message = reinterpret_cast<cIGZMessage2Standard *>(new cRZMessage2Standard);
     if (message) message->AddRef();
     message->SetType(type);
     message->SetData1(data);
@@ -116,7 +119,7 @@ cIGZMessage2Standard *NewMessage(uint32_t type, uint32_t data)
 HKEY OpenInternetSettings()
 {
     HKEY key = nullptr;
-    const LSTATUS status = ImportFunction<decltype(&RegOpenKeyExA), kIatRegOpenKeyExA>()(
+    const LSTATUS status = ImportSlot<decltype(&RegOpenKeyExA), kIatRegOpenKeyExA>()(
         HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, 0xf003f, &key);
     return status == ERROR_SUCCESS ? key : nullptr;
 }
@@ -179,9 +182,9 @@ cRZNetManager::cRZNetManager() : rz::cRZSystemService(kServiceId, kPriority)
     cRZRasFunctions *const ras = static_cast<cRZRasFunctions *>(::operator new(sizeof(cRZRasFunctions)));
     mRas = ras;
     std::memset(ras, 0, sizeof(*ras));
-    ras->mModule = ImportFunction<decltype(&LoadLibraryA), kIatLoadLibraryA>()(kLibraryName);
+    ras->mModule = ImportSlot<decltype(&LoadLibraryA), kIatLoadLibraryA>()(kLibraryName);
     if (ras->mModule) {
-        const auto getProc = ImportFunction<decltype(&GetProcAddress), kIatGetProcAddress>();
+        const auto getProc = ImportSlot<decltype(&GetProcAddress), kIatGetProcAddress>();
         for (int i = 0; i < 7; ++i)
             ras->mFunctions[i] = reinterpret_cast<void *>(getProc(static_cast<HMODULE>(ras->mModule), kFunctionNames[i]));
     }
@@ -192,7 +195,7 @@ cRZNetManager::~cRZNetManager()
 {
     cRZNetManager::Shutdown(); // not through the vtable
     if (mRas) {
-        if (mRas->mModule) ImportFunction<decltype(&FreeLibrary), kIatFreeLibrary>()(static_cast<HMODULE>(mRas->mModule));
+        if (mRas->mModule) ImportSlot<decltype(&FreeLibrary), kIatFreeLibrary>()(static_cast<HMODULE>(mRas->mModule));
         delete mRas;
     }
 }
@@ -222,7 +225,7 @@ bool cRZNetManager::Init()
 {
     if (mStarted) return true;
     WSADATA *const data = reinterpret_cast<WSADATA *>(mWsaData.mBytes);
-    const auto startup = ImportFunction<decltype(&WSAStartup), kIatWSAStartup>();
+    const auto startup = ImportSlot<decltype(&WSAStartup), kIatWSAStartup>();
     mLastError = 0;
     mVersionMajor = 2;
     mVersionMinor = 0;
@@ -246,8 +249,8 @@ bool cRZNetManager::Shutdown()
 {
     if (!mStarted) return true;
     mStarted = false;
-    if (ImportFunction<decltype(&WSACleanup), kIatWSACleanup>()() != 0) {
-        mLastError = ImportFunction<decltype(&WSAGetLastError), kIatWSAGetLastError>()();
+    if (ImportSlot<decltype(&WSACleanup), kIatWSACleanup>()() != 0) {
+        mLastError = ImportSlot<decltype(&WSAGetLastError), kIatWSAGetLastError>()();
         return false;
     }
     return true;
@@ -264,10 +267,10 @@ bool cRZNetManager::IsNetworkAvailable()
     SetAutodialEnabled(false); // no dialing for the test below
     char address[0x40];
     if (GetConnectedAddress(address) && std::strncmp(address, "127.", 4) != 0 && std::strncmp(address, "0.", 2) != 0) {
-        const SOCKET probe = ImportFunction<decltype(&socket), kIatSocket>()(AF_INET, SOCK_STREAM, 0);
+        const SOCKET probe = ImportSlot<decltype(&socket), kIatSocket>()(AF_INET, SOCK_STREAM, 0);
         if (probe != INVALID_SOCKET) {
             available = true;
-            ImportFunction<decltype(&closesocket), kIatCloseSocket>()(probe);
+            ImportSlot<decltype(&closesocket), kIatCloseSocket>()(probe);
         }
     }
     SetAutodialEnabled(autodial);
@@ -285,29 +288,20 @@ bool cRZNetManager::GetLocalAddress(cIGZString *out)
 bool cRZNetManager::GetHostName(cIGZString *out)
 {
     char name[0x100];
-    const int result = ImportFunction<decltype(&gethostname), kIatGetHostName>()(name, 0xff);
+    const int result = ImportSlot<decltype(&gethostname), kIatGetHostName>()(name, 0xff);
     // ORIGINAL-BUG: the test is inverted: the name is handed out (unset) when gethostname failed, and nothing is when it
     // succeeded; the result says so too.
     if (result != 0) out->FromChar(name);
     return result != 0;
 }
 
-void *cRZNetManager::CreateSocket(uint32_t type)
+cIGZNetSocket *cRZNetManager::CreateSocket(uint32_t type)
 {
-    void *socket = nullptr;
-    if (type == 1) {
-        void *const memory = ::operator new(0x68);
-        socket = memory ? OriginalFunction<void *(__thiscall *)(void *), 0x9998e2>()(memory) : nullptr; // cRZNetDatagramSocket
-    } else if (type == 2) {
-        void *const memory = ::operator new(0x6c);
-        socket = memory ? OriginalFunction<void *(__thiscall *)(void *), 0x999970>()(memory) : nullptr; // cRZNetStreamSocket
-    } else {
-        return nullptr;
-    }
-    if (!socket) return nullptr;
-    cIGZUnknown *const face = reinterpret_cast<cIGZUnknown *>(static_cast<uint8_t *>(socket) + 4); // the +4 face
-    face->AddRef();
-    return face;
+    cIGZNetSocket *socket = nullptr;
+    if (type == kDatagramSocket) socket = new cRZNetDatagramSocket;
+    else if (type == kStreamSocket) socket = new cRZNetStreamSocket;
+    if (socket != nullptr) socket->AddRef();
+    return socket;
 }
 
 // ---- autodial -----------------------------------------------------------------------------------------------------
@@ -317,10 +311,10 @@ bool cRZNetManager::IsAutodialEnabled()
     bool enabled = false;
     if (HKEY key = OpenInternetSettings()) {
         DWORD value = 0, size = 4;
-        const LSTATUS status = ImportFunction<decltype(&RegQueryValueExA), kIatRegQueryValueExA>()(
+        const LSTATUS status = ImportSlot<decltype(&RegQueryValueExA), kIatRegQueryValueExA>()(
             key, "EnableAutodial", nullptr, nullptr, reinterpret_cast<BYTE *>(&value), &size);
         enabled = status == ERROR_SUCCESS && value != 0;
-        ImportFunction<decltype(&RegCloseKey), kIatRegCloseKey>()(key);
+        ImportSlot<decltype(&RegCloseKey), kIatRegCloseKey>()(key);
     }
     return enabled;
 }
@@ -330,17 +324,16 @@ bool cRZNetManager::SetAutodialEnabled(bool enabled)
     bool done = false;
     if (HKEY key = OpenInternetSettings()) {
         DWORD value = 0, size = 4;
-        const LSTATUS status = ImportFunction<decltype(&RegQueryValueExA), kIatRegQueryValueExA>()(
+        const LSTATUS status = ImportSlot<decltype(&RegQueryValueExA), kIatRegQueryValueExA>()(
             key, "EnableAutodial", nullptr, nullptr, reinterpret_cast<BYTE *>(&value), &size);
         if (status == ERROR_SUCCESS && value == static_cast<uint8_t>(enabled)) {
             done = true; // already so
         } else {
             value = static_cast<uint8_t>(enabled);
-            done = ImportFunction<decltype(&RegSetValueExA), kIatRegSetValueExA>()(key, "EnableAutodial", 0, REG_BINARY,
-                                                                                    reinterpret_cast<const BYTE *>(&value), 4) ==
-                   ERROR_SUCCESS;
+            done = ImportSlot<decltype(&RegSetValueExA), kIatRegSetValueExA>()(
+                       key, "EnableAutodial", 0, REG_BINARY, reinterpret_cast<const BYTE *>(&value), 4) == ERROR_SUCCESS;
         }
-        ImportFunction<decltype(&RegCloseKey), kIatRegCloseKey>()(key);
+        ImportSlot<decltype(&RegCloseKey), kIatRegCloseKey>()(key);
     }
     return done;
 }
@@ -377,7 +370,7 @@ bool cRZNetManager::Dial(cIGZMessageTarget2 *target, const char *entry, const ch
 
     BOOL passwordSaved = 0;
     mDialing = true;
-    *GameAddress<cIGZNetManager *>(0x110304c) = this; // the RAS callback's manager
+    DialingManager() = this;
     if (target) target->AddRef();
     if (mDialTarget) mDialTarget->Release();
     mDialTarget = target;
@@ -484,8 +477,8 @@ bool cRZNetManager::EnumEntries(char (*names)[0x20], uint32_t *count)
     bool ok = false;
     for (uint32_t i = 0; i < capacity; ++i) names[i][0] = 0;
     if (const auto enumerate = RasFunction<EnumEntriesFn>(ras, kEnumEntries)) {
-        const auto allocate = ImportFunction<decltype(&GlobalAlloc), kIatGlobalAlloc>();
-        const auto release = ImportFunction<decltype(&GlobalFree), kIatGlobalFree>();
+        const auto allocate = ImportSlot<decltype(&GlobalAlloc), kIatGlobalAlloc>();
+        const auto release = ImportSlot<decltype(&GlobalFree), kIatGlobalFree>();
         if (uint8_t *entries = static_cast<uint8_t *>(allocate(GMEM_ZEROINIT, kEntryNameBytes))) {
             DWORD bytes = kEntryNameBytes, number = 1;
             *reinterpret_cast<uint32_t *>(entries) = kEntryNameBytes;
@@ -534,10 +527,10 @@ bool cRZNetManager::GetConnectedAddress(char *out)
     }
     if (!mRasOnly) {
         char name[0x200];
-        if (ImportFunction<decltype(&gethostname), kIatGetHostName>()(name, 0x200) == 0) {
-            const hostent *const host = ImportFunction<decltype(&gethostbyname), kIatGetHostByName>()(name);
+        if (ImportSlot<decltype(&gethostname), kIatGetHostName>()(name, 0x200) == 0) {
+            const hostent *const host = ImportSlot<decltype(&gethostbyname), kIatGetHostByName>()(name);
             if (host && host->h_addrtype == AF_INET && host->h_length == 4) {
-                const char *const text = ImportFunction<decltype(&inet_ntoa), kIatInetNtoa>()(
+                const char *const text = ImportSlot<decltype(&inet_ntoa), kIatInetNtoa>()(
                     *reinterpret_cast<const in_addr *>(*host->h_addr_list));
                 std::strcpy(out, text);
                 return true;
@@ -551,7 +544,7 @@ bool cRZNetManager::GetConnectedAddress(char *out)
 void __stdcall cRZNetManager::RasCallback(uint32_t message, uint32_t state, uint32_t)
 {
     if (message != kMessageDial) return;
-    cIGZNetManager *const manager = *GameAddress<cIGZNetManager *>(0x110304c);
+    cIGZNetManager *const manager = DialingManager();
     if (state == kStateDeviceConnected) {
         // ORIGINAL-BUG: the global is not tested for null here (the other branch does).
         if (cIGZMessageTarget2 *const target = manager->GetDialTarget()) {

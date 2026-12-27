@@ -6,7 +6,14 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <new>
+
+// Our vtable under a C name (cRZCriticalSection::OwnVTable, the header): the compiler's table for the class.
+#pragma comment(linker, "/alternatename:_ts2_cRZCriticalSection_vftable=??_7cRZCriticalSection@@6B@")
+// The constructor and destructor under C names, for their hook rows (the header): the game's 0x1af64e and 0x1af68a are
+// these functions themselves, so a caller of ours that constructs or destroys a lock calls the same function the
+// original calls at those RVAs.
+#pragma comment(linker, "/alternatename:_cRZCriticalSection_Constructor=??0cRZCriticalSection@@QAE@XZ")
+#pragma comment(linker, "/alternatename:_cRZCriticalSection_Destructor=??1cRZCriticalSection@@UAE@XZ")
 
 namespace {
 
@@ -17,39 +24,24 @@ CRITICAL_SECTION *Cs(cRZCriticalSection::Block *block)
 
 } // namespace
 
-cRZCriticalSection *cRZCriticalSection::Construct()
+cRZCriticalSection::cRZCriticalSection() : mBlock(nullptr)
 {
-    mBlock = nullptr;
-    mVTable = VTable();
     auto *block = static_cast<Block *>(std::malloc(sizeof(Block)));
     if (block) std::memset(block, 0, sizeof(Block));
     mBlock = block;
     InitializeCriticalSection(Cs(block));
-    return this;
 }
 
-void cRZCriticalSection::Destruct()
+cRZCriticalSection::~cRZCriticalSection()
 {
     Block *block = mBlock;
-    mVTable = VTable();
     DeleteCriticalSection(Cs(block));
     if (block) std::free(block);
 }
 
-cRZCriticalSection *cRZCriticalSection::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
-
 int32_t cRZCriticalSection::Release()
 {
-    if (this) {
-        // Through the vtable, slot 6 (deleting destructor), like the original.
-        using DeletingDtor = void *(__thiscall *)(cRZCriticalSection *, uint32_t);
-        (*reinterpret_cast<DeletingDtor *const *>(this))[6](this, 1);
-    }
+    delete this; // the deleting destructor, slot 6 of this lock's vtable (as the original: null-checked)
     return 0;
 }
 
@@ -86,22 +78,37 @@ int32_t cRZCriticalSection::IsLocked()
     return mBlock->lockCount;
 }
 
-// Our vtable's slots (rzface::cRZCriticalSection, the header): each runs the member, inlined.
-namespace rzface {
+// ---- the game's RVAs (src/hook/tables/cRZCriticalSection.cpp) ----
 
-namespace {
-::cRZCriticalSection *Self(cRZCriticalSection *face) { return reinterpret_cast<::cRZCriticalSection *>(face); }
-} // namespace
-
-int32_t cRZCriticalSection::Release() { [[msvc::forceinline_calls]] return Self(this)->Release(); }
-int32_t cRZCriticalSection::Lock() { [[msvc::forceinline_calls]] return Self(this)->Lock(); }
-int32_t cRZCriticalSection::Unlock() { [[msvc::forceinline_calls]] return Self(this)->Unlock(); }
-int32_t cRZCriticalSection::TryLock() { [[msvc::forceinline_calls]] return Self(this)->TryLock(); }
-int32_t cRZCriticalSection::IsValid() { return Self(this)->IsValid(); }
-int32_t cRZCriticalSection::IsLocked() { [[msvc::forceinline_calls]] return Self(this)->IsLocked(); }
-void *cRZCriticalSection::DeletingDestructor(uint32_t flags)
+cRZCriticalSection *__fastcall cRZCriticalSectionAdapters::DeletingDestructor(cRZCriticalSection *self, void *,
+                                                                               uint32_t flags)
 {
-    [[msvc::forceinline_calls]] return Self(this)->DeletingDestructor(flags);
+    self->cRZCriticalSection::~cRZCriticalSection();
+    if (flags & 1) ::operator delete(self, sizeof(cRZCriticalSection));
+    return self;
 }
 
-} // namespace rzface
+int32_t __fastcall cRZCriticalSectionAdapters::Release(cRZCriticalSection *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZCriticalSection::Release();
+}
+
+int32_t __fastcall cRZCriticalSectionAdapters::Lock(cRZCriticalSection *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZCriticalSection::Lock();
+}
+
+int32_t __fastcall cRZCriticalSectionAdapters::Unlock(cRZCriticalSection *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZCriticalSection::Unlock();
+}
+
+int32_t __fastcall cRZCriticalSectionAdapters::TryLock(cRZCriticalSection *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZCriticalSection::TryLock();
+}
+
+int32_t __fastcall cRZCriticalSectionAdapters::IsLocked(cRZCriticalSection *self)
+{
+    [[msvc::forceinline_calls]] return self->cRZCriticalSection::IsLocked();
+}

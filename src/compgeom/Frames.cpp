@@ -1,4 +1,5 @@
 #include "compgeom/Frames.h"
+#include "compgeom/ConvexShapes.h" // ConvexFrame::AxisScales
 
 #include <cmath>
 #include <cstring>
@@ -75,7 +76,7 @@ float *__cdecl TransposeMatrix(float *out, const float *m)
 
 float FrameMath::Scale() const
 {
-    if (!(mUnknown0 & kUniformScale)) return 1.0f;
+    if (!(mFlags & kUniformScale)) return 1.0f;
     const float *m = mMatrix;
     // Squares: both operands are the same value, so their order can't matter.
     const float squared = Dot(m[0], m[0], m[3], m[3], m[6], m[6]);
@@ -88,6 +89,40 @@ float MulIn(float a, float b) { return a != a ? QuietNaN(a) : a * b; }
 float DivIn(float a, float b) { return a != a ? QuietNaN(a) : a / b; }
 float SubIn(float a, float b) { return a != a ? QuietNaN(a) : a - b; }
 } // namespace
+
+float *FrameMath::UnscaledMatrix(float *out) const
+{
+    if (!(mFlags & kUniformScale)) {
+        std::memcpy(out, mMatrix, sizeof(mMatrix));
+        return out;
+    }
+    Vec3 s;
+    static_cast<const ConvexFrame *>(static_cast<const AffineTransform3 *>(this))->AxisScales(&s);
+    const float inverse[3] = {DivIn(1.0f, s.x), DivIn(1.0f, s.y), DivIn(1.0f, s.z)};
+    for (unsigned i = 0; i < 9; ++i) out[i] = MulIn(inverse[i % 3], mMatrix[i]);
+    return out;
+}
+
+FrameMath *FrameMath::FromMatrix4(const float *m4)
+{
+    const uint32_t *in = Dwords(m4);
+    mFlags = 0x1f;
+    uint32_t *offset = Dwords(mOffset);
+    offset[0] = in[3];
+    offset[1] = in[7];
+    offset[2] = in[11];
+    uint32_t *m = Dwords(mMatrix);
+    m[0] = in[0];
+    m[1] = in[1];
+    m[2] = in[2];
+    m[3] = in[4];
+    m[4] = in[5];
+    m[5] = in[6];
+    m[6] = in[8];
+    m[7] = in[9];
+    m[8] = in[10];
+    return this;
+}
 
 LuDecomposition3 *LuDecomposition3::Decompose(const float *in)
 {
@@ -161,7 +196,7 @@ float *__cdecl InverseMatrix3(float *out, const float *m)
 
 float *FrameMath::InverseMatrix(float *out) const
 {
-    const uint32_t flags = mUnknown0;
+    const uint32_t flags = mFlags;
     if (!(flags & kLinear)) {
         std::memcpy(out, mMatrix, sizeof(mMatrix));
         return out;
@@ -193,7 +228,7 @@ Vec3 *FrameMath::VectorTo(Vec3 *out, const Vec3 *in) const
 
 void FrameMath::InverseVectorTo(Vec3 *out, const Vec3 *in) const
 {
-    const uint32_t flags = mUnknown0;
+    const uint32_t flags = mFlags;
     if (!(flags & kLinear)) {
         uint32_t *o = Dwords(&out->x);
         const uint32_t *i = Dwords(&in->x);
@@ -218,7 +253,7 @@ void FrameMath::InverseVectorTo(Vec3 *out, const Vec3 *in) const
 
 Vec3 *FrameMath::InversePointTo(Vec3 *out, const Vec3 *in) const
 {
-    const uint32_t flags = mUnknown0;
+    const uint32_t flags = mFlags;
     const float *o = mOffset;
     if (!(flags & kLinear)) {
         out->x = Difference(in->x, o[0]);

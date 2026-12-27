@@ -1,0 +1,1 @@
+{"iface": "cITSLotInfo", "class": "cTSLotInfo", "vtable": 8, "slot": 26, "name": "GetLotFlag", "ret": "bool", "params": [], "source": "lane 261220g: 0x7b009a (bulldoze caption mode) reads the bool in al; owner unidentified", "tentative": true, "lane": "261220g"}

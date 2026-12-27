@@ -1,4 +1,4 @@
-// Differential tests for the rest of cRZMessage2Standard (src/rz/cRZMessage2Standard.cpp, hook shape): the constructor
+// Differential tests for the rest of cRZMessage2Standard (src/rz/cRZMessage2Standard.cpp): the constructor
 // and destructor, Create (slot 3), the string / object / extra setters (slots 30, 33, 36), HasExtra (34), the string and
 // extra getters (29, 35) and the deleting destructor (37). The objects the message holds are drawfx fakes of cIGZUnknown
 // (their AddRef / Release / QueryInterface calls are logged in order; two answer iid 0x1234 with a face fake). Where the
@@ -14,6 +14,7 @@
 #include "rz/GeneralAllocator.h"
 #include "rz/RZMemory.h"
 #include "rz/cRZMessage2Standard.h"
+#include "vt_pairs.h"
 
 #include <array>
 #include <cstdint>
@@ -148,11 +149,13 @@ Self *Install(void *memory, const Image &image)
     return static_cast<Self *>(memory);
 }
 
-// Every word of the message, normalised; the vtable word as 1 when it is the game's.
-void NoteObject(const Self *message)
+// Every word of the message, normalised; the vtable word as 1 when it is the class's table on that side (the game's
+// on the original side, ours on ours).
+void NoteObject(const Self *message, bool original)
 {
     const auto *words = reinterpret_cast<const uint32_t *>(message);
-    drawfx::Note("vtable", words[0] == P(GameAddress<const void>(Self::kVTable)) ? 1u : drawfx::Norm(words[0]));
+    const auto side = original ? vtpair::Side::Original : vtpair::Side::Ours;
+    drawfx::Note("vtable", vtpair::IsTableOf(words[0], side, Self::kVTable) ? 1u : drawfx::Norm(words[0]));
     for (uint32_t i = 1; i < Self::kSize / 4; ++i) drawfx::Note("word", drawfx::Norm(words[i]));
 }
 
@@ -165,7 +168,7 @@ template <class Run> bool Compare(difftest::Context &ctx, const char *what, uint
 
 } // namespace
 
-// The constructor over a random image: the game's vtable, the count, the flag byte (bytes 9-11 left), every other field
+// The constructor over a random image: the class's vtable (the game's, or ours on our side), the count, the flag byte (bytes 9-11 left), every other field
 // zero; the result is the object.
 DIFF_TEST(RZMessage2Standard_Construct, 0x1c033d)
 {
@@ -175,15 +178,15 @@ DIFF_TEST(RZMessage2Standard_Construct, 0x1c033d)
         const bool ok = Compare(ctx, "construct", seed, [&](bool original) {
             alignas(4) uint8_t memory[Self::kSize];
             Self *m = Install(memory, image);
-            void *result = original ? reinterpret_cast<void *>(ctx.Original<U0>(kCtor)(m)) : m->Construct();
+            void *result = original ? reinterpret_cast<void *>(ctx.Original<U0>(kCtor)(m)) : static_cast<void *>(m->Construct());
             drawfx::Note("result is this", result == m ? 1u : 0u);
-            NoteObject(m);
+            NoteObject(m, original);
         });
         if (!ok) return;
     }
 }
 
-// The destructor: the game's vtable over a random one, then the extra, the object and the string released, in that
+// The destructor: the class's vtable (either side's) over a random one, then the extra, the object and the string released, in that
 // order, each only when set (the fakes log the calls).
 DIFF_TEST(RZMessage2Standard_Destruct, 0x1c0388)
 {
@@ -197,7 +200,7 @@ DIFF_TEST(RZMessage2Standard_Destruct, 0x1c0388)
                 ctx.Original<U0>(kDtor)(m);
             else
                 m->Destruct();
-            NoteObject(m);
+            NoteObject(m, original);
             NoteRefs();
         });
         if (!ok) return;
@@ -205,7 +208,9 @@ DIFF_TEST(RZMessage2Standard_Destruct, 0x1c0388)
 }
 
 // The three pointer setters: the flag set for a non-null object and cleared for null (the other bits kept), the new
-// object counted, the old one released (nothing when it is the same), the field's address returned.
+// object counted, the old one released (nothing when it is the same). Narrowed: the original also returns the field's
+// address in eax (RZUnknownSlot::Assign's result); the interface slots return nothing and no caller reads it, so only
+// the object and the references are compared.
 DIFF_TEST(RZMessage2Standard_Setters, 0x1c08f2)
 {
     constexpr uint32_t rvas[3] = {kSetString, kSetObject, kSetExtra};
@@ -218,18 +223,17 @@ DIFF_TEST(RZMessage2Standard_Setters, 0x1c08f2)
             alignas(4) uint8_t memory[Self::kSize];
             Self *m = Install(memory, image);
             void *object = reinterpret_cast<void *>(uintptr_t(argument));
-            uint32_t result = 0;
             if (original) {
-                result = ctx.Original<U1>(rvas[which])(m, argument);
+                ctx.Original<U1>(rvas[which])(m, argument);
             } else {
                 switch (which) {
-                case 0: result = P(m->SetString(object)); break;
-                case 1: result = P(m->SetObject(object)); break;
-                default: result = P(m->SetExtra(object)); break;
+                case 0: m->Self::SetString(static_cast<const cIGZString *>(object)); break;
+                case 1: m->Self::SetIGZUnknown(static_cast<cIGZUnknown *>(object)); break;
+                default: m->Self::SetExtra(static_cast<cIGZUnknown *>(object)); break;
                 }
             }
-            drawfx::Note("setter, result", {which, drawfx::Norm(result)});
-            NoteObject(m);
+            drawfx::Note("setter", which);
+            NoteObject(m, original);
             NoteRefs();
         });
         if (!ok) return;
@@ -248,7 +252,7 @@ DIFF_TEST(RZMessage2Standard_HasExtra, 0x1c05c3)
         reinterpret_cast<Self *>(a)->mFlags = uint8_t(flags);
         reinterpret_cast<Self *>(b)->mFlags = uint8_t(flags);
         const uint8_t ra = uint8_t(orig(a));
-        const uint8_t rb = uint8_t(reinterpret_cast<Self *>(b)->HasExtra());
+        const uint8_t rb = uint8_t(reinterpret_cast<Self *>(b)->Self::HasExtra());
         ++ctx.cases;
         if (ra != rb || ra != ((flags >> 5) & 1)) ctx.Fail("HasExtra flags %02x: original %u, ours %u", flags, ra, rb);
         if (std::memcmp(a, b, Self::kSize) != 0) ctx.Fail("HasExtra flags %02x: object differs", flags);
@@ -279,12 +283,12 @@ DIFF_TEST(RZMessage2Standard_Getters, 0x1c05f4)
             if (original)
                 result = ctx.Original<U2>(extra ? kGetExtra : kGetString)(m, iid, P(&out));
             else
-                result = (extra ? m->GetExtra(iid, reinterpret_cast<void **>(&out))
-                                : m->GetString(iid, reinterpret_cast<void **>(&out)))
+                result = (extra ? m->Self::GetExtra(iid, reinterpret_cast<void **>(&out))
+                                : m->Self::GetString(iid, reinterpret_cast<void **>(&out)))
                              ? 1u
                              : 0u;
             drawfx::Note("result, out", {result & 0xff, drawfx::Norm(out)});
-            NoteObject(m);
+            NoteObject(m, original);
             NoteRefs();
         });
         if (!ok) return;
@@ -292,12 +296,13 @@ DIFF_TEST(RZMessage2Standard_Getters, 0x1c05f4)
 }
 
 // Create: a new message (RZMalloc, the constructor) asked for the iid; answered, it takes this message's type (this
-// slot 4, the embedded fake) and the result is true; refused, it is deleted (its slot 37: the original deleting
-// destructor through the game's vtable, on both sides) and the result false. The new message's words are noted, then it
+// slot 4, the embedded fake) and the result is true; refused, it is deleted (its slot 37: the original's through the
+// game's vtable, ours through our table, our RZMemory::Free counted too) and the result false. The new message's words are noted, then it
 // is deleted the same way; the frees are counted.
 DIFF_TEST(RZMessage2Standard_Create, 0x1c04ea)
 {
     AllocScope alloc;
+    shape::CodePatch ourFree(reinterpret_cast<void *>(&RZMemory::Free), reinterpret_cast<const void *>(&TestFree));
     constexpr uint32_t iids[6] = {1, 0x65297976, 0xa52294b4, 0, 0x65297977, 0x1234};
     for (uint32_t seed = 1; seed <= 2000; ++seed) {
         std::mt19937 rng(seed);
@@ -315,17 +320,17 @@ DIFF_TEST(RZMessage2Standard_Create, 0x1c04ea)
             if (original)
                 result = ctx.Original<U2>(kCreate)(m, iid, P(&out));
             else
-                result = m->Create(iid, reinterpret_cast<void **>(&out)) ? 1u : 0u;
+                result = m->Self::Create(iid, reinterpret_cast<void **>(&out)) ? 1u : 0u;
             drawfx::Note("result, frees, out written", {result & 0xff, gFrees, out == kSentinel ? 0u : 1u});
             if (out != kSentinel && out) {
                 Self *created = reinterpret_cast<Self *>(uintptr_t(out));
-                NoteObject(created);
+                NoteObject(created, original);
                 gFrees = 0;
                 gFreed = nullptr;
                 ctx.Original<U1>(kDeleting)(created, 1);
                 drawfx::Note("created freed", {gFrees, gFreed == created ? 1u : 0u});
             }
-            NoteObject(m);
+            NoteObject(m, original);
             NoteRefs();
         });
         if (!ok) return;
@@ -348,11 +353,11 @@ DIFF_TEST(RZMessage2Standard_DeletingDestructor, 0x1c042a)
             gFrees = 0;
             gFreed = nullptr;
             void *result = original ? reinterpret_cast<void *>(uintptr_t(ctx.Original<U1>(kDeleting)(m, flags)))
-                                    : m->DeletingDestructor(flags);
+                                    : cRZMessage2StandardAdapters::DeletingDestructor(m, nullptr, flags);
             const bool freed = gFrees != 0;
             drawfx::Note("result is this, frees, freed this", {result == m ? 1u : 0u, gFrees, gFreed == m ? 1u : 0u});
             if (!freed) {
-                NoteObject(m);
+                NoteObject(m, original);
                 gAlloc->Free(m);
             }
             NoteRefs();

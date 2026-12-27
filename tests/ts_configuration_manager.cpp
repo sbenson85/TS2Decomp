@@ -16,12 +16,16 @@
 // (every other slot: callers.py found no reference outside our code, so they are in effect through the factory hook).
 // Slot 6 (which slots 8 and 9 call through `this`) is a logging forwarder on every route's copy, so a devirtualised self-call
 // shows as a missing event.
+#include "code_patch.h"
 #include "difftest.h"
+#include "inline_any.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
 #include "game/game.h"
+#include "hook/hooks.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
@@ -48,11 +52,11 @@ using svcfx::Blob;
 using svcfx::F;
 
 constexpr uint32_t kPrefixCell = 0x10899f0;  // std::string (0x18 bytes)
-constexpr uint32_t kFrameworkCell = 0x10c9378; // the service object (src/rz/Singleton_20ddfb.h GetServiceObject)
+constexpr uint32_t kFrameworkCell = 0x10c9378; // the service object (src/rz/Singleton_20ddfb.h RZFramework)
 constexpr uint32_t kDeviceNumCell = 0x10899e0; // const char * (then +4 the list name, +8 the software flag name)
 const char *OptionPrefixText() { return GameAddress<const std::string>(kPrefixCell)->c_str(); }
 constexpr unsigned kFaces = 2;
-constexpr uint32_t kFaceOffset[kFaces] = {0, tsconfig::kUnknownFace};
+constexpr uint32_t kFaceOffset[kFaces] = {0, tsconfig::kRefCountFace};
 constexpr uint32_t kGameVt[kFaces] = {0xeb95ac, 0xeb95fc}; // the game's primary and +4 vtables
 constexpr unsigned kFaceSlots[kFaces] = {19, 6};
 constexpr uint8_t kArity[kFaces][19] = {{2, 0, 0, 0, 0, 0, 1, 3, 1, 1, 0, 1, 1, 2, 2, 3, 2, 1, 2}, {2, 0, 0, 1, 0, 0}};
@@ -290,16 +294,17 @@ void DumpSet(Blob &b, const cGZPropertySetString *set)
     for (const cGZPropertyEntry &e : set->mEntries) {
         b.push_back(e.mKey);
         PushText(b, set->mKeyText.data() + e.mKey);
-        b.push_back(shape::P(e.mValue.mVTable));
-        const bool boolean = e.mValue.mVTable == GameAddress<const void>(gzany::kBooleanVTable);
-        if (e.mValue.mVTable == GameAddress<const void>(gzany::kStringVTable)) {
+        const InlineAny value = InlineValue(e);
+        b.push_back(shape::P(value.mVTable));
+        const bool boolean = vtpair::IsTable(value.mVTable, gzany::kBooleanVTable);
+        if (vtpair::IsTable(value.mVTable, gzany::kStringVTable)) {
             // A string value: its text (the payload is the counted string's address).
-            const auto *text = reinterpret_cast<cIGZString *>(uintptr_t(e.mValue.mValue));
+            const auto *text = reinterpret_cast<cIGZString *>(uintptr_t(value.mValue));
             if (text) PushText(b, VirtualCall<const char *(__thiscall *)(const void *), 5>(text));
             else b.push_back(0xdead);
             continue;
         }
-        b.push_back(boolean ? (e.mValue.mValue & 0xff) : e.mValue.mValue);
+        b.push_back(boolean ? (value.mValue & 0xff) : value.mValue);
     }
     b.push_back(uint32_t(set->mKeyText.size()));
     for (char c : set->mKeyText) b.push_back(uint8_t(c));
@@ -359,7 +364,7 @@ void Prefill(std::mt19937 &r, cGZPropertySetString &set)
     const unsigned n = r() % 3;
     for (unsigned i = 0; i < n; ++i) {
         GZServiceString key(kSettingNames[r() % 5]);
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), r() % 9};
+        gz::AnyUint32 any(r() % 9);
         set.cGZPropertySetString::SetProperty(&key, &any);
     }
 }
@@ -549,7 +554,7 @@ Blob RunSlots(difftest::Context &ctx, uint32_t seed, bool withShutdown)
         case 8: {
             // Never for the option without values (the original reads past its values).
             const char *option = kNames[r() % 5];
-            AnyUint32 out{GameAddress<const void>(gzany::kUint32VTable), 0x5555};
+            gz::AnyUint32 out(0x5555);
             b.push_back(Call<uint8_t(__thiscall *)(void *, const char *, const char *, void *)>(
                 ctx, 0xcd1740, 0, kDropped, option, kSettingNames[r() % 5], &out));
             b.push_back(out.mValue);
@@ -627,7 +632,7 @@ DIFF_TEST(ConfigManager_Slots, 0xcd5110)
 {
     HeapAllocatorScope allocator(ctx);
     svcfx::Globals globals;
-    globals.Set(kFrameworkCell, &F(kFramework)); // the service object Init asks (GetServiceObject reads this cell)
+    globals.Set(kFrameworkCell, &F(kFramework)); // the service object Init asks (RZFramework reads this cell)
     Cells cells;
     for (uint32_t seed = 0; seed < 400; ++seed) {
         const bool shutdown = seed % 3 == 0;
@@ -812,7 +817,7 @@ DIFF_TEST(ConfigManager_Lifetime, 0xccdf90)
         std::memset(b, fill, sizeof(b));
         ctx.Original<void *(__thiscall *)(void *)>(0xccdf90)(a);
         Mgr *ours = ::new (b) Mgr;
-        if (Bytes(a) != Bytes(b)) ctx.Fail("constructor bytes differ (fill %02x)", fill);
+        if (!vtpair::SameWords(Bytes(a), Bytes(b))) ctx.Fail("constructor bytes differ (fill %02x)", fill);
         const Blob words = Bytes(a);
         if (firstFill.empty()) firstFill = words;
         for (size_t i = 0; i < words.size(); ++i) untouched[i] = untouched[i] || words[i] != firstFill[i];
@@ -832,7 +837,7 @@ DIFF_TEST(ConfigManager_Lifetime, 0xccdf90)
             for (size_t i = 0; i < xs.size(); ++i)
                 if (untouched[i]) xs[i] = ys[i] = 0;
             for (size_t i = 0; i < xs.size(); ++i)
-                if (xs[i] != ys[i]) {
+                if (!vtpair::Same(xs[i], ys[i])) {
                     ctx.Fail("factory object bytes differ at +0x%zx (orig %08x ours %08x)", i * 4, xs[i], ys[i]);
                     break;
                 }
@@ -856,6 +861,7 @@ DIFF_TEST(ConfigManager_Lifetime, 0xccdf90)
         for (int side = 0; side < 3; ++side) {
             std::mt19937 r(seed * 31 + 5);
             svcfx::ResetAll();
+            svcfx::gEv.reserve(1 << 12); // the fakes' log never grows (and frees) inside the FreeRecorder window
             alignas(8) static uint8_t buffer[sizeof(Mgr)];
             std::memset(buffer, 0xcd, sizeof(buffer));
             if (side == 1) ::new (buffer) Mgr;
@@ -959,8 +965,8 @@ void BuildDetectWorld(std::mt19937 &r, DetectWorld &w)
             PushMachineString(d, text);
         }
         for (unsigned k = 0; k < 16; ++k) d->mNumbers.push_back(float(int32_t(r() % 20000) - 2000) / 7.0f);
-        d->mUnknown2c = int32_t(r());
-        d->mUnknown30 = int32_t(r());
+        d->mOptionIndex = int32_t(r());
+        d->mValueIndex = int32_t(r());
         d->mVendorId = r();
         d->mDeviceId = r();
         d->mCardFound = uint8_t(r() % 2);
@@ -975,10 +981,10 @@ void BuildDetectWorld(std::mt19937 &r, DetectWorld &w)
         props->mRefCount = 1;
         GZServiceString key(Cells::kCellNames[2]);
         if (r() % 3 == 0) {
-            AnyBoolean flag{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(r() % 2), {}};
+            gz::AnyBoolean flag(uint8_t(r() % 2));
             props->cGZPropertySetString::SetProperty(&key, &flag);
         } else if (r() % 2) {
-            AnyUint32 flag{GameAddress<const void>(gzany::kUint32VTable), r() % 3};
+            gz::AnyUint32 flag(r() % 3);
             props->cGZPropertySetString::SetProperty(&key, &flag);
         }
         w.props[i] = props;
@@ -1000,10 +1006,10 @@ cGZPropertySetString *MakeSaved(std::mt19937 &r, const Mgr *m)
     if (numberKind != 0) {
         GZServiceString key(Cells::kCellNames[0]);
         if (numberKind == 1) {
-            AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), uint32_t(number)};
+            gz::AnyUint32 any{uint32_t(number)};
             set->cGZPropertySetString::SetProperty(&key, &any);
         } else {
-            AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), number};
+            gz::AnySint32 any(number);
             set->cGZPropertySetString::SetProperty(&key, &any);
         }
     }
@@ -1030,13 +1036,11 @@ cGZPropertySetString *MakeSaved(std::mt19937 &r, const Mgr *m)
         }
         GZServiceString key(Cells::kCellNames[1]);
         if (listKind == 2) {
-            AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), 5};
+            gz::AnyUint32 any(5);
             set->cGZPropertySetString::SetProperty(&key, &any);
         } else {
-            AnyString any;
-            any.Construct(text.c_str());
+            gz::AnyString any(text.c_str());
             set->cGZPropertySetString::SetProperty(&key, &any);
-            any.Destruct();
         }
     }
     return set;
@@ -1045,8 +1049,8 @@ cGZPropertySetString *MakeSaved(std::mt19937 &r, const Mgr *m)
 void DumpRecord(Blob &b, const Device *d)
 {
     DumpDevice(b, d);
-    b.push_back(uint32_t(d->mUnknown2c));
-    b.push_back(uint32_t(d->mUnknown30));
+    b.push_back(uint32_t(d->mOptionIndex));
+    b.push_back(uint32_t(d->mValueIndex));
     b.push_back(d->mVendorId);
     b.push_back(d->mDeviceId);
     b.push_back(d->mCardFound);
@@ -1092,10 +1096,10 @@ Blob RunDetect(difftest::Context &ctx, uint32_t seed, bool original)
                 name += kNames[r() % 6];
                 GZServiceString key(name.c_str());
                 if (r() % 4) {
-                    AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), r() % 4};
+                    gz::AnyUint32 any(r() % 4);
                     saved->cGZPropertySetString::SetProperty(&key, &any);
                 } else {
-                    AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), 3};
+                    gz::AnySint32 any(3);
                     saved->cGZPropertySetString::SetProperty(&key, &any);
                 }
             }
@@ -1164,7 +1168,7 @@ DIFF_TEST(ConfigManager_Detection, 0xcd2a80)
 // The Slots world (Build: a manager with records, a settings set, the framework fake), run through slot 5 0xcd4270 on the
 // three routes. The framework (service object cell 0x10c9378) hands the next settings set to Init and a device enumerator
 // fake (slot 23 the count, 24 a device fake); each device fake's slot 16 hands an info fake whose slot 22 hands a property
-// set; slot 25 (release) is logged. The three original callees still called (DetectProcessor 0xcd0600, the configuration
+// set; slot 25 (release) is logged. The three callees with a world of their own (DetectProcessor 0xcd0600, the configuration
 // script 0xcd3550, WriteConfigLog 0xcd2190: registry, script files and the log file behind them) are redirected on both
 // sides to fakes that log their arguments and, from one generator seeded alike on each side, fill the record the way their
 // originals' results are read: 17 machine strings and 16 numbers (DetectProcessor), options with values, the error code
@@ -1188,7 +1192,10 @@ struct EntryRedirect {
     uint8_t *site;
     uint8_t saved[5];
     DWORD protection;
-    EntryRedirect(uint32_t rva, const void *target) : site(GameAddress<uint8_t>(rva))
+    EntryRedirect(uint32_t rva, const void *target) : EntryRedirect(GameAddress<uint8_t>(rva), target) {}
+    // Our own function's entry (the route that runs our code reaches the script and the log through direct calls).
+    EntryRedirect(const void *entry, const void *target) : EntryRedirect(const_cast<uint8_t *>(static_cast<const uint8_t *>(entry)), target) {}
+    EntryRedirect(uint8_t *entry, const void *target) : site(entry)
     {
         std::memcpy(saved, site, 5);
         VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &protection);
@@ -1247,12 +1254,12 @@ void __fastcall FakeScript(Mgr *, void *, Device *record)
     const unsigned code = r() % 5;
     if (code < 4) {
         GZServiceString key(Cells::kCellNames[3]);
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), code < 2 ? 0u : code - 1};
+        gz::AnyUint32 any(code < 2 ? 0u : code - 1);
         record->mVariables.cGZPropertySetString::SetProperty(&key, &any);
     }
     if (r() % 3) {
         GZServiceString key(Cells::kCellNames[2]);
-        AnyBoolean any{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(r() % 2), {}};
+        gz::AnyBoolean any(uint8_t(r() % 2));
         record->mVariables.cGZPropertySetString::SetProperty(&key, &any);
     }
     // Never throws: an exception thrown here does not unwind through the original's frames in the harness (it leaves the
@@ -1292,19 +1299,19 @@ void FillNextSettings(std::mt19937 &r, unsigned devices)
     for (unsigned k = 0; k < keys; ++k) {
         std::string name = std::string(OptionPrefixText()) + kNames[r() % 5];
         GZServiceString key(name.c_str());
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), r() % 3};
+        gz::AnyUint32 any(r() % 3);
         set.cGZPropertySetString::SetProperty(&key, &any);
     }
     if (r() % 3) {
         GZServiceString key(Cells::kCellNames[2]);
-        AnyBoolean any{GameAddress<const void>(gzany::kBooleanVTable), uint8_t(r() % 2), {}};
+        gz::AnyBoolean any(uint8_t(r() % 2));
         set.cGZPropertySetString::SetProperty(&key, &any);
     }
     if (r() % 4 == 0) return;
     const unsigned count = 1 + r() % (devices + 1);
     {
         GZServiceString key(Cells::kCellNames[0]);
-        AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), int32_t(r() % count)};
+        gz::AnySint32 any(int32_t(r() % count));
         set.cGZPropertySetString::SetProperty(&key, &any);
     }
     std::string text = std::to_string(count) + ";";
@@ -1317,10 +1324,8 @@ void FillNextSettings(std::mt19937 &r, unsigned devices)
         text += ";a;b;c;d;";
     }
     GZServiceString key(Cells::kCellNames[1]);
-    AnyString any;
-    any.Construct(text.c_str());
+    gz::AnyString any(text.c_str());
     set.cGZPropertySetString::SetProperty(&key, &any);
-    any.Destruct();
 }
 
 Blob RunDetectAll(difftest::Context &ctx, uint32_t seed)
@@ -1391,9 +1396,11 @@ DIFF_TEST(ConfigManager_DetectAndConfigure, 0xcd4270)
     svcfx::Globals globals;
     globals.Set(kFrameworkCell, &F(kFramework));
     Cells cells;
-    const EntryRedirect detect(0xcd0600, reinterpret_cast<const void *>(&FakeDetect));
+    const shape::StandIn detect(0xcd0600, &Device::DetectProcessor, &FakeDetect);
     const EntryRedirect script(0xcd3550, reinterpret_cast<const void *>(&FakeScript));
     const EntryRedirect log(0xcd2190, reinterpret_cast<const void *>(&FakeLog));
+    const EntryRedirect ourScript(MemberAddress<&Mgr::RunConfigurationScript>(), reinterpret_cast<const void *>(&FakeScript));
+    const EntryRedirect ourLog(MemberAddress<&Mgr::WriteConfigLog>(), reinterpret_cast<const void *>(&FakeLog));
     for (uint32_t seed = 0; seed < 400; ++seed) {
         gRoute = 0;
         gTrapHits = 0;
@@ -1408,4 +1415,1100 @@ DIFF_TEST(ConfigManager_DetectAndConfigure, 0xcd4270)
     }
     gRoute = 0;
     allocator.Check("slot5");
+}
+
+// ======================================================================================================================
+// The configuration script's commands and functions (src/ts/cTSConfigurationManagerCommands.cpp): the registration
+// functions 0xcd40a0 / 0xcb9200 build the objects on each side, a fake parser (a raw object: the primary table of 51
+// slots, the vbptr and the cIGZUnknown face) captures what is registered and logs what the commands ask of it, and the
+// objects are driven through their vtables on a device record the test owns. Only inputs the original survives are used
+// (an original-side exception does not unwind through the harness).
+// ======================================================================================================================
+#include "game_allocator.h"
+#include "gz/cArguments.h"
+#include "gz/CommandParser.h"
+#include "ts/cTSConfigurationManagerCommands.h"
+
+namespace {
+
+Blob gPLog;
+std::vector<void *> gRegistered;
+
+void PLogText(uint32_t tag, const char *text)
+{
+    gPLog.push_back(tag);
+    PushText(gPLog, text ? text : "<null>");
+}
+void __fastcall PRegister(void *, void *, void *command)
+{
+    gPLog.push_back(0x4);
+    gRegistered.push_back(command);
+}
+void __fastcall PRegisterMeta(void *, void *, void *command)
+{
+    gPLog.push_back(0x7);
+    gRegistered.push_back(command);
+}
+void __fastcall POpenBlock(void *, void *, void *block)
+{
+    uint32_t index = 0xffff;
+    for (uint32_t i = 0; i < gRegistered.size(); ++i)
+        if (gRegistered[i] == block) index = i;
+    gPLog.push_back(0x10);
+    gPLog.push_back(index);
+}
+void __fastcall PRunExpanded(void *, void *, const char *name, const char *text)
+{
+    PLogText(0x13, name);
+    PLogText(0x14, text);
+}
+uint8_t __fastcall PEvalBool(void *, void *, const char *text)
+{
+    PLogText(0x1e, text);
+    return std::strtod(text, nullptr) != 0.0;
+}
+float __fastcall PEvalFloat(void *, void *, const char *text)
+{
+    PLogText(0x1f, text);
+    return float(std::strtod(text, nullptr));
+}
+int32_t __fastcall PEvalInt(void *, void *, const char *text)
+{
+    PLogText(0x20, text);
+    return int32_t(std::strtol(text, nullptr, 0));
+}
+uint32_t __fastcall PEvalUint(void *, void *, const char *text)
+{
+    PLogText(0x21, text);
+    return uint32_t(std::strtoul(text, nullptr, 0));
+}
+uint8_t __fastcall PIsCaseSensitive(void *, void *) { return 1; }
+void __fastcall PTrap(void *, void *) { gPLog.push_back(0xbad); }
+uint32_t __fastcall UQuery(void *, void *, uint32_t, void **) { gPLog.push_back(0x2e0); return 0; }
+uint32_t __fastcall UAddRef(void *, void *) { gPLog.push_back(0x2e1); return 1; }
+uint32_t __fastcall URelease(void *, void *)
+{
+    gPLog.push_back(0x2e2);
+    return 0;
+}
+
+struct RawParser {
+    void **vt;          // +0 the primary table
+    const int32_t *vb;  // +4 the virtual base table
+    void **unknownVt;   // +8 the cIGZUnknown face
+};
+void *gParserVt[51];
+void *gUnknownVt[3];
+int32_t gParserVb[2] = {-4, 4}; // the virtual base (cIGZUnknown) is at +8: the table is read from +4
+RawParser gParser;
+
+RawParser *ParserObject()
+{
+    for (void *&slot : gParserVt) slot = reinterpret_cast<void *>(&PTrap);
+    gParserVt[4] = reinterpret_cast<void *>(&PRegister);
+    gParserVt[7] = reinterpret_cast<void *>(&PRegisterMeta);
+    gParserVt[16] = reinterpret_cast<void *>(&POpenBlock);
+    gParserVt[19] = reinterpret_cast<void *>(&PRunExpanded);
+    gParserVt[30] = reinterpret_cast<void *>(&PEvalBool);
+    gParserVt[31] = reinterpret_cast<void *>(&PEvalFloat);
+    gParserVt[32] = reinterpret_cast<void *>(&PEvalInt);
+    gParserVt[33] = reinterpret_cast<void *>(&PEvalUint);
+    gParserVt[43] = reinterpret_cast<void *>(&PIsCaseSensitive);
+    gUnknownVt[0] = reinterpret_cast<void *>(&UQuery);
+    gUnknownVt[1] = reinterpret_cast<void *>(&UAddRef);
+    gUnknownVt[2] = reinterpret_cast<void *>(&URelease);
+    gParser = {gParserVt, gParserVb, gUnknownVt};
+    return &gParser;
+}
+
+void *const *VtOf(void *object) { return *static_cast<void *const *const *>(object); }
+template <class R = void, class... A> R CallSlot(void *object, unsigned slot, A... args)
+{
+    return reinterpret_cast<R(__thiscall *)(void *, A...)>(VtOf(object)[slot])(object, args...);
+}
+
+// ---- a device and its enumeration for the capability queries ----
+
+struct RawObject {
+    void **vt;
+};
+void *gEnumVt[24];
+void *gDeviceVt[24];
+void *gSystemVt[28];
+RawObject gEnum{gEnumVt};
+RawObject gDeviceObject{gDeviceVt};
+RawObject gSystem{gSystemVt};
+void *__fastcall DGetEnum(void *, void *) { return &gEnum; }
+uint8_t __fastcall EHasCap(void *, void *, uint32_t index)
+{
+    gPLog.push_back(0xe20);
+    gPLog.push_back(index);
+    return index % 3 == 1;
+}
+uint32_t __fastcall EGetLimit(void *, void *, uint32_t index)
+{
+    gPLog.push_back(0xe21);
+    gPLog.push_back(index);
+    return index * 100 + 7;
+}
+int32_t __fastcall SCurrent(void *, void *) { return 0; }
+void *__fastcall SDevice(void *, void *, uint32_t) { return &gDeviceObject; }
+void SetUpDevice()
+{
+    gDeviceVt[16] = reinterpret_cast<void *>(&DGetEnum);
+    gEnumVt[20] = reinterpret_cast<void *>(&EHasCap);
+    gEnumVt[21] = reinterpret_cast<void *>(&EGetLimit);
+    gSystemVt[21] = reinterpret_cast<void *>(&SCurrent);
+    gSystemVt[24] = reinterpret_cast<void *>(&SDevice);
+}
+
+// The two capability name tables (cells 0x1107668 / 0x1107674: not initialised in the harness) filled for the test.
+struct CapTables {
+    static constexpr uint32_t kCells[2] = {0x1107668, 0x1107674};
+    uint8_t saved[2][sizeof(nGZCommandParser::EnumTable)];
+    CapTables()
+    {
+        for (unsigned i = 0; i < 2; ++i) {
+            std::memcpy(saved[i], GameAddress<void>(kCells[i]), sizeof(saved[i]));
+            auto *table = ::new (GameAddress<void>(kCells[i])) nGZCommandParser::EnumTable;
+            table->entries.push_back({"beta", 4});
+            table->entries.push_back({"alpha", 1 + int32_t(i)});
+            table->entries.push_back({"gamma", 9 + int32_t(i)});
+        }
+    }
+    ~CapTables()
+    {
+        for (unsigned i = 0; i < 2; ++i) {
+            GameAddress<nGZCommandParser::EnumTable>(kCells[i])->~EnumTable();
+            std::memcpy(GameAddress<void>(kCells[i]), saved[i], sizeof(saved[i]));
+        }
+    }
+};
+
+void DumpValues(Blob &b, const Device *d)
+{
+    b.push_back(0xa1);
+    for (const Option &o : d->mOptions) {
+        PushText(b, o.mName.c_str());
+        for (const Value &v : o.mValues) {
+            b.push_back(0xa2);
+            for (const auto *list : {&v.mBooleans, &v.mUint32s, &v.mSint32s, &v.mFloats}) {
+                b.push_back(uint32_t(list->size()));
+                for (const Setting &s : *list) {
+                    PushText(b, s.mName.c_str());
+                    // A flag is one byte; the original leaves the rest of its word as it was on the stack.
+                    b.push_back(list == &v.mBooleans ? s.mValue & 0xff : s.mValue);
+                }
+            }
+        }
+    }
+    for (const std::string &line : d->mText) PushText(b, line.c_str());
+}
+
+nGZCommandParser::cArguments *Args(const char *text)
+{
+    auto *args = new nGZCommandParser::cArguments;
+    args->Parse((std::string("cmd ") + text).c_str(), 1, 1); // the first word is the command's name
+    return args;
+}
+void Execute(void *command, const char *text)
+{
+    nGZCommandParser::cArguments *args = Args(text);
+    CallSlot<void>(command, 4, static_cast<nGZCommandParser::cIArguments *>(args));
+    delete args;
+}
+gzexpr::Value Evaluate(void *face, const char *text)
+{
+    void *function = CallSlot<void *>(face, 4);
+    const char *cursor = text;
+    return reinterpret_cast<gzexpr::Value(__thiscall *)(void *, const char **, void *)>(VtOf(function)[0])(function, &cursor, nullptr);
+}
+void PushValue(Blob &b, const gzexpr::Value &v)
+{
+    for (float f : v.v) b.push_back(std::bit_cast<uint32_t>(f));
+    b.push_back(uint32_t(v.type));
+}
+
+constexpr const char *kPropertyNames[] = {"one", "two", "three"};
+constexpr const char *kPropertyNumbers[] = {"0", "7", "-3", "2.5", "1e3", "4000000000", "12", "1e30", "-1e30", "9.3e18", "-4e9"};
+
+Blob RunCommands(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed * 977 + 5);
+    gPLog.clear();
+    gRegistered.clear();
+    RawParser *parser = ParserObject();
+    Device *device = new Device;
+    device->mOptionIndex = -1;
+    device->mIndex = 0;
+    device->mErrorCode = 0; // the record is dumped: the constructor leaves these as the block came
+    device->mCardFound = 0;
+    device->mDevice = nullptr;
+    device->mValueIndex = -1;
+    device->mVendorId = 0x10de + (r() % 2);
+    device->mDeviceId = 0x20 + (r() % 3);
+    device->mText88 = r() % 4 ? "6.1.2.4520" : "7.0.0.1";
+    Blob b;
+    if (original) {
+        ctx.Original<void(__cdecl *)(void *)>(0xcd40a0)(parser);
+        ctx.Original<void(__cdecl *)(void *, void *)>(0xcb9200)(parser, &gDeviceObject);
+    } else {
+        tsconfig::RegisterConfigurationCommands(reinterpret_cast<nGZCommandParser::cIBaseParser *>(parser));
+        tsconfig::RegisterDeviceCapFunctions(reinterpret_cast<nGZCommandParser::cIBaseParser *>(parser),
+                                             reinterpret_cast<nGZGraphic4::cIDeviceDX *>(&gDeviceObject));
+    }
+    // The registration order: option, vendor, compareDriverBuild, logSystemInfo, setOption, getOption, the two caps.
+    void *const option = gRegistered[0], *const vendor = gRegistered[1], *const compare = gRegistered[2];
+    void *const logInfo = gRegistered[3], *const setOption = gRegistered[4], *const getOption = gRegistered[5];
+    void *const capInt = gRegistered[6], *const capBool = gRegistered[7];
+    b.push_back(uint32_t(gRegistered.size()));
+    for (void *command : {option, vendor, logInfo, setOption}) {
+        CallSlot<void>(command, 3, static_cast<void *>(parser), static_cast<void *>(device));
+        PushText(b, CallSlot<const char *>(command, 5));
+    }
+    for (void *function : {compare, getOption, capInt, capBool}) {
+        CallSlot<void>(function, 3, static_cast<void *>(parser), static_cast<void *>(device));
+        PushText(b, CallSlot<const char *>(function, 5));
+    }
+    b.push_back(*CallSlot<const char *>(compare, 6, 0u) != 0); // the help is ours (DEVIATION(prose)): that there is one
+
+    // Option blocks with properties.
+    const unsigned blocks = 1 + r() % 3;
+    for (unsigned k = 0; k < blocks; ++k) {
+        const char *name = k == 1 ? "Shadows" : kNames[r() % 3];
+        Execute(option, name);
+        b.push_back(uint32_t(device->mValueIndex)); // a new block starts without a value selected
+        for (const char *child : {"setting", "boolProp", "intProp", "sintProp", "uintProp", "floatProp"}) {
+            void *c = CallSlot<void *>(option, 11, child, uint32_t(std::strlen(child)));
+            b.push_back(c != nullptr);
+            if (c) {
+                CallSlot<void>(c, 3, static_cast<void *>(parser), static_cast<void *>(device));
+                PushText(b, CallSlot<const char *>(c, 5));
+            }
+        }
+        const unsigned values = 1 + r() % 3;
+        for (unsigned v = 0; v < values; ++v) {
+            const std::string setting = std::to_string(r() % 4);
+            void *s = CallSlot<void *>(option, 11, "setting", 7u);
+            Execute(s, setting.c_str());
+            const unsigned lines = r() % 5;
+            for (unsigned l = 0; l < lines; ++l) {
+                static const char *const kinds[] = {"boolProp", "intProp", "sintProp", "uintProp", "floatProp"};
+                const char *kind = kinds[r() % 5];
+                void *c = CallSlot<void *>(option, 11, kind, uint32_t(std::strlen(kind)));
+                const std::string line = std::string(kPropertyNames[r() % 3]) + " " + kPropertyNumbers[r() % 7];
+                Execute(c, line.c_str());
+            }
+        }
+        CallSlot<void>(option, 9);
+        b.push_back(uint32_t(device->mOptionIndex));
+    }
+    DumpValues(b, device);
+
+    // Vendor blocks and cards.
+    const unsigned vendors = r() % 4;
+    for (unsigned k = 0; k < vendors; ++k) {
+        const std::string line = std::string("Vendor") + char('A' + k) + " 0x10de 0x1002";
+        Execute(vendor, line.c_str());
+        void *card = CallSlot<void *>(vendor, 11, "card", 4u);
+        b.push_back(card != nullptr);
+        if (card) {
+            CallSlot<void>(card, 3, static_cast<void *>(parser), static_cast<void *>(device));
+            PushText(b, CallSlot<const char *>(card, 5));
+            for (unsigned c = 0; c < 2; ++c) {
+                const std::string text = "0x" + std::to_string(20 + 10 * (r() % 4)) + " CardName" + std::to_string(c);
+                Execute(card, text.c_str());
+            }
+        }
+        CallSlot<void>(vendor, 9);
+    }
+    Execute(logInfo, "\"a log line\"");
+    Execute(logInfo, "another");
+    // setOption and getOption on options the blocks made.
+    for (const Option &o : device->mOptions) {
+        const std::string text = o.mName + " " + std::to_string(r() % 3);
+        Execute(setOption, text.c_str());
+        const std::string call = "(" + o.mName + ")";
+        PushValue(b, Evaluate(getOption, call.c_str()));
+    }
+    PushValue(b, Evaluate(getOption, "(NoSuchOption)"));
+    if (!original) { // checks of ours alone leave no trace in the compared record
+        const size_t mark = gPLog.size();
+        bool unknownThrown = false;
+        try {
+            Execute(setOption, "NoSuchOption 1");
+        } catch (const nGZCommandParser::cError &) {
+            unknownThrown = true;
+        }
+        if (!unknownThrown) ctx.Fail("commands: setOption on an unknown option did not throw");
+        // The name stops at the first character that is not a letter or a digit and the closing bracket must follow,
+        // so a dotted build never parses: the call always throws (the original's throw cannot unwind here).
+        for (const char *text : {"(6.1.2.4520)", "(6)", "(x)", "()"}) {
+            bool thrown = false;
+            try {
+                Evaluate(compare, text);
+            } catch (const nGZCommandParser::cError &) {
+                thrown = true;
+            }
+            if (!thrown) ctx.Fail("commands: compareDriverBuild(%s) did not throw", text);
+        }
+        gPLog.resize(mark);
+    }
+    PushValue(b, Evaluate(capInt, "(alpha)"));
+    PushValue(b, Evaluate(capInt, "(gamma)"));
+    PushValue(b, Evaluate(capBool, "(beta)"));
+    PushValue(b, Evaluate(capBool, "(alpha)"));
+    // A query without a device asks the current one.
+    void *const savedCache = *GameAddress<void *>(0x10ca87c);
+    *GameAddress<void *>(0x10ca87c) = &gSystem;
+    {
+        void *nullInt = nullptr, *nullBool = nullptr;
+        if (original) {
+            const size_t before = gRegistered.size();
+            ctx.Original<void(__cdecl *)(void *, void *)>(0xcb9200)(parser, nullptr);
+            nullInt = gRegistered[before];
+            nullBool = gRegistered[before + 1];
+        } else {
+            const size_t before = gRegistered.size();
+            tsconfig::RegisterDeviceCapFunctions(reinterpret_cast<nGZCommandParser::cIBaseParser *>(parser), nullptr);
+            nullInt = gRegistered[before];
+            nullBool = gRegistered[before + 1];
+        }
+        PushValue(b, Evaluate(nullInt, "(beta)"));
+        PushValue(b, Evaluate(nullBool, "(gamma)"));
+    }
+    *GameAddress<void *>(0x10ca87c) = savedCache;
+
+    DumpRecord(b, device);
+    b.push_back(uint32_t(device->mText.size())); // what logSystemInfo collected
+    for (const std::string &line : device->mText) PushText(b, line.c_str());
+    b.insert(b.end(), gPLog.begin(), gPLog.end());
+    for (void *object : gRegistered)
+        if (object) CallSlot<uint32_t>(object, 2);
+    delete device;
+    return b;
+}
+
+} // namespace
+
+// The command and function classes ConfigScript_Commands drives through the registered factories, by the RVA of each
+// virtual it exercises (Evaluate/Execute/SetContext/Release and friends):
+//   device-cap functions   0xcb9040 (boolean)  0xcb90f0 (integer)
+//   compareDriverBuild     0xccec30  0xccf9e0      getOption  0xcceda0
+//   card 0xccfa20 0xcd32a0   logSystemInfo 0xccfab0   optionBlock 0xccfba0 0xcd3320 0xcd3330
+//   float property 0xccfdc0   setting 0xccfee0 0xcd32f0   sint property 0xccffb0   uint property 0xcd00f0
+//   setOption 0xcd0230   vendor 0xcd0290 0xcd3310 0xcd34d0
+
+DIFF_TEST(ConfigScript_Commands, 0xcd40a0)
+{
+    difftest_alloc::GameAllocatorFixture generalAllocator;
+    HeapAllocatorScope allocator(ctx);
+    Cells cells;
+    CapTables tables;
+    SetUpDevice();
+    svcfx::Globals globals;
+    for (uint32_t seed = 0; seed < 120; ++seed) {
+        const Blob original = RunCommands(ctx, seed, true);
+        const Blob ours = RunCommands(ctx, seed, false);
+        Compare(ctx, "commands", seed, original, ours);
+        ++ctx.cases;
+    }
+    allocator.Check("commands");
+}
+
+// ======================================================================================================================
+// GetUploadTarget (0xcd0d80) and its string splitter (0xaf6c00): the command line's switches, the testing cheats' flag and
+// the log path decide whether and where the config log is uploaded. The framework, its command line, the cheats service and
+// its property set are recording fakes.
+// ======================================================================================================================
+#include <map>
+
+namespace {
+
+constexpr unsigned kCmdLineFake = 1, kCheatsFake = 2, kCheatPropsFake = 3;
+enum : uint32_t { evSwitch = 0xe0, evHas = 0xe1, evGet = 0xe2 };
+
+std::map<std::string, std::string> gSwitches; // the command line's switches and their values
+bool gCheatsPresent = true, gCheatsKnown = true;
+uint8_t gCheatsValue = 1;
+
+// The command line's slot 8 (switch, value out, trim quotes) and slot 9 (switch): the high bits of the result are
+// garbage the callers ignore.
+uint32_t CmdSwitchValue(svcfx::Obj *, uint32_t *args)
+{
+    cIGZString *const key = reinterpret_cast<cIGZString *>(uintptr_t(args[0]));
+    svcfx::Ev(evSwitch);
+    PushText(svcfx::gEv, key->ToChar());
+    svcfx::Ev(args[2] & 0xff);
+    const auto at = gSwitches.find(key->ToChar());
+    if (at == gSwitches.end()) return 0x5500;
+    reinterpret_cast<cIGZString *>(uintptr_t(args[1]))->FromChar(at->second.c_str());
+    return 0x5501;
+}
+uint32_t CmdSwitchPresent(svcfx::Obj *, uint32_t *args)
+{
+    cIGZString *const key = reinterpret_cast<cIGZString *>(uintptr_t(args[0]));
+    svcfx::Ev(evSwitch);
+    PushText(svcfx::gEv, key->ToChar());
+    return 0x7700 | uint32_t(gSwitches.count(key->ToChar()));
+}
+// The framework's slot 5 (service id, interface id, out) hands out the cheats service, the command line is slot 21.
+uint32_t UploadFrameworkQuery(svcfx::Obj *, uint32_t *args)
+{
+    svcfx::Ev(args[0]);
+    svcfx::Ev(args[1]);
+    void **const out = static_cast<void **>(reinterpret_cast<void *>(uintptr_t(args[2])));
+    if (!gCheatsPresent) return 0;
+    *out = &F(kCheatsFake);
+    ++F(kCheatsFake).refs;
+    return 1;
+}
+uint32_t CheatsHas(svcfx::Obj *, uint32_t *args)
+{
+    svcfx::Ev(evHas);
+    PushText(svcfx::gEv, reinterpret_cast<const GZServiceString *>(uintptr_t(args[0]))->c_str());
+    return gCheatsKnown;
+}
+uint32_t CheatsGet(svcfx::Obj *, uint32_t *args)
+{
+    svcfx::Ev(evGet);
+    PushText(svcfx::gEv, reinterpret_cast<const GZServiceString *>(uintptr_t(args[0]))->c_str());
+    reinterpret_cast<uint8_t *>(uintptr_t(args[1]))[4] = gCheatsValue;
+    return 0;
+}
+
+void BuildUploadFakes()
+{
+    svcfx::ResetAll();
+    svcfx::gFrameworkIndex = kFramework;
+    F(kFramework).Set(5, "ddp", 0, UploadFrameworkQuery);
+    F(kFramework).Set(21, 0, &F(kCmdLineFake));
+    F(kCmdLineFake).Set(8, "xxd", 0, CmdSwitchValue);
+    F(kCmdLineFake).Set(9, "x", 0, CmdSwitchPresent);
+    F(kCheatsFake).Set(3, 0, &F(kCheatPropsFake));
+    F(kCheatPropsFake).Set(10, "x", 0, CheatsHas);
+    F(kCheatPropsFake).Set(9, "xx", 0, CheatsGet);
+}
+
+const char *const kUploadValues[] = {"on", "ON", "On", "off", "no", "", "x"};
+const char *const kLogValues[] = {"on", "ON", "off", "OFF", "", "host", "host/dir", "/dir", "host/", "a/b/c", "Host/Dir/", "on/x", "h;d"};
+const char *const kPathTexts[] = {"", "C:\\logs\\machine-config-log.txt", "p"};
+
+Blob RunUploadTarget(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed * 2654435761u + 11);
+    BuildUploadFakes();
+    gSwitches.clear();
+    if (r() % 3) gSwitches["uploadLog"] = kUploadValues[r() % 7];
+    if (r() % 3) gSwitches["configLog"] = kLogValues[r() % 13];
+    gCheatsPresent = r() % 4 != 0;
+    gCheatsKnown = r() % 3 != 0;
+    gCheatsValue = uint8_t(r() % 4);
+
+    alignas(8) uint8_t buffer[sizeof(Mgr)];
+    Mgr *const m = ::new (buffer) Mgr;
+    m->mLogPath.mString.FromChar(kPathTexts[r() % 3]);
+    cRZString server("S0"), directory("D0"), path("P0");
+    server.FromChar(r() % 2 ? "old server text that is long" : "s");
+    Blob b;
+    uint32_t result;
+    difftest::FreeRecorder frees;
+    if (original)
+        result = ctx.Original<uint8_t(__thiscall *)(void *, void *, void *, void *)>(0xcd0d80)(m, &server, &directory, &path) & 0xff;
+    else
+        result = m->GetUploadTarget(&server, &directory, &path);
+    frees.Stop();
+    b.push_back(result & 0xff);
+    PushText(b, server.ToChar());
+    PushText(b, directory.ToChar());
+    PushText(b, path.ToChar());
+    PushText(b, m->mLogPath.mString.ToChar());    svcfx::CaptureFakes(b, kValueKinds);
+    b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+    m->~Mgr();
+    return b;
+}
+
+Blob RunSplit(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed + 5);
+    static const char *const texts[] = {"", "abc", "a;b", ";b", "a;", ";", "a;b;c", "host;dir/;x", "a,b;c", "h/d/e"};
+    static const char *const delimiters[] = {";", ",;/", "", "xyz"};
+    cRZString text(texts[r() % 10]);
+    const char *const delimiter = r() % 6 == 0 ? nullptr : delimiters[r() % 4];
+    alignas(8) uint8_t headBytes[sizeof(cRZString)];
+    cRZString *head = reinterpret_cast<cRZString *>(headBytes);
+    cRZString *returned;
+    if (original)
+        returned = ctx.Original<cRZString *(__cdecl *)(void *, void *, const char *)>(0xaf6c00)(headBytes, &text, delimiter);
+    else
+        returned = tsconfig::SplitOffHead(head, &text, delimiter);
+    Blob b;
+    b.push_back(returned == head);
+    PushText(b, head->ToChar());
+    PushText(b, text.ToChar());
+    head->~cRZString();
+    return b;
+}
+
+} // namespace
+
+DIFF_TEST(ConfigManager_UploadTarget, 0xcd0d80)
+{
+    HeapAllocatorScope allocator(ctx);
+    difftest_alloc::GameAllocatorFixture generalAllocator;
+    svcfx::Globals globals;
+    globals.Set(kFrameworkCell, &F(kFramework));
+    for (uint32_t seed = 0; seed < 600; ++seed) {
+        const Blob original = RunUploadTarget(ctx, seed, true);
+        const Blob ours = RunUploadTarget(ctx, seed, false);
+        Compare(ctx, "upload", seed, original, ours);
+        ++ctx.cases;
+    }
+    allocator.Check("upload");
+}
+
+DIFF_TEST(ConfigManager_SplitOffHead, 0xaf6c00)
+{
+    HeapAllocatorScope allocator(ctx);
+    difftest_alloc::GameAllocatorFixture generalAllocator;
+    for (uint32_t seed = 0; seed < 400; ++seed) {
+        const Blob original = RunSplit(ctx, seed, true);
+        const Blob ours = RunSplit(ctx, seed, false);
+        Compare(ctx, "split", seed, original, ours);
+        ++ctx.cases;
+    }
+    allocator.Check("split");
+}
+
+// ======================================================================================================================
+// The device record's option accessors the setOption / getOption commands use (0xcd54b0, 0xcd1980), and the cached
+// file-system face (0x9c59d9) with the acquire it uses (0x20dafa).
+// ======================================================================================================================
+#include "app/FileSystemService.h"
+#include "rz/Singleton_20ddfb.h"
+
+namespace {
+
+Blob RunOptionAccessors(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed * 977u + 3);
+    gHasEmpty = false;
+    Device *d = MakeDevice(r, 0, true);
+    Blob b;
+    static const char *const queries[] = {"Shadows", "Light", "TextureQualityLevel", "", "Fog", "Empty", "Nope", "shadows", "Shad", "ShadowsX"};
+    for (unsigned k = 0; k < 6; ++k) {
+        const char *const name = queries[r() % 10];
+        const uint32_t value = r() % 4 ? r() % 5 : r();
+        if (original) {
+            b.push_back(ctx.Original<uint8_t(__thiscall *)(Device *, const char *, uint32_t)>(0xcd54b0)(d, name, value) & 0xff);
+            b.push_back(ctx.Original<uint32_t(__thiscall *)(const Device *, const char *)>(0xcd1980)(d, name));
+        } else {
+            b.push_back(d->SetOption(name, value));
+            b.push_back(d->GetOption(name));
+        }
+        DumpDevice(b, d);
+    }
+    delete d;
+    return b;
+}
+
+// A fake file-system service behind the framework's slot 5.
+constexpr unsigned kFileServiceFake = 1;
+uint32_t FileFrameworkQuery(svcfx::Obj *self, uint32_t *args)
+{
+    svcfx::Ev(args[0]);
+    svcfx::Ev(args[1]);
+    if (!self->value[0]) return 0;
+    *static_cast<void **>(reinterpret_cast<void *>(uintptr_t(args[2]))) = &F(kFileServiceFake);
+    ++F(kFileServiceFake).refs;
+    return 1;
+}
+
+Blob RunFileSystem(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    svcfx::ResetAll();
+    svcfx::gFrameworkIndex = kFramework;
+    F(kFramework).Set(5, "ddp", 0, FileFrameworkQuery);
+    F(kFramework).value[0] = seed % 3 != 0;
+    F(kFileServiceFake).refs = 5;
+    Blob b;
+    const uint32_t cached = seed % 4 == 0 ? 0u : svcfx::P(&F(kFileServiceFake));
+    *GameAddress<uint32_t>(0x10f51c4) = cached;
+    *GameAddress<uint32_t>(kFrameworkCell) = seed % 7 == 0 ? 0u : svcfx::P(&F(kFramework));
+    void *answer;
+    if (seed % 2) {
+        answer = original ? ctx.Original<void *(__cdecl *)()>(0x9c59d9)() : static_cast<void *>(CachedFileSystem());
+        b.push_back(svcfx::Norm(svcfx::P(answer)));
+    } else {
+        void *slot = reinterpret_cast<void *>(0x5e5e5e5e);
+        if (original) ctx.Original<void *(__thiscall *)(void *)>(0x20dafa)(&slot);
+        else reinterpret_cast<ScopedRef *>(&slot)->AcquireFileSystemRef();
+        b.push_back(svcfx::NormOut(svcfx::P(slot)));
+    }
+    b.push_back(*GameAddress<uint32_t>(0x10f51c4) == cached ? 0 : svcfx::Norm(*GameAddress<uint32_t>(0x10f51c4)));
+    svcfx::CaptureFakes(b, kValueKinds);
+    b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+    return b;
+}
+
+} // namespace
+
+DIFF_TEST(ConfigManager_OptionAccessors, 0xcd54b0)
+{
+    HeapAllocatorScope allocator(ctx);
+    for (uint32_t seed = 0; seed < 300; ++seed) {
+        const Blob original = RunOptionAccessors(ctx, seed, true);
+        const Blob ours = RunOptionAccessors(ctx, seed, false);
+        Compare(ctx, "options", seed, original, ours);
+        ++ctx.cases;
+    }
+    allocator.Check("options");
+}
+
+DIFF_TEST(ConfigManager_FileSystem, 0x9c59d9)
+{
+    svcfx::Globals globals;
+    globals.SetWord(0x10f51c4, 0);
+    globals.SetWord(kFrameworkCell, 0);
+    for (uint32_t seed = 0; seed < 60; ++seed) {
+        const Blob original = RunFileSystem(ctx, seed, true);
+        const Blob ours = RunFileSystem(ctx, seed, false);
+        Compare(ctx, "filesystem", seed, original, ours);
+        ++ctx.cases;
+    }
+}
+
+// ======================================================================================================================
+// The configuration script's run (0xcd3550) and the name lookup (0xccf9f0). The script's collaborators are stood in on
+// both sides: the COM registry (0x1ae18d) hands out a fake class factory whose slot 3 returns the fake parser, the
+// candidate list (0x1d0c60) and PathExists (0x1c1242) are drawn, the command line is the upload test's fake. The parser
+// logs everything it is asked; the commands it is handed are released afterwards. The not-found path throws a parser
+// error on our side only: an original-side exception does not unwind through the harness.
+// ======================================================================================================================
+#include "app/AppInit.h"
+#include "rz/StaticGetters.h"
+#include "rz/cRZFile.h"
+#include <list>
+
+namespace {
+
+struct RawCom {
+    void **vt;
+};
+void *gComVt[8];
+RawCom gCom{gComVt};
+std::vector<std::string> gCandidates;
+uint32_t gExistsMask = 0, gExistsCalls = 0;
+
+uint32_t __fastcall ComGetClassObject(void *, void *, uint32_t clsid, uint32_t iid, void **out)
+{
+    gPLog.push_back(0x300);
+    gPLog.push_back(clsid);
+    gPLog.push_back(iid);
+    *out = &gParser;
+    return 1;
+}
+cIGZCOM *__cdecl StandGZCOM()
+{
+    gPLog.push_back(0x301);
+    return reinterpret_cast<cIGZCOM *>(&gCom);
+}
+uint32_t __cdecl StandOptionList(uint32_t option, uint32_t list, uint32_t a, uint32_t b, uint32_t mask)
+{
+    gPLog.push_back(0x302);
+    gPLog.push_back(option);
+    gPLog.push_back(a);
+    gPLog.push_back(b);
+    gPLog.push_back(mask);
+    auto *const paths = reinterpret_cast<std::list<GZString, GZServiceAllocator<GZString>> *>(uintptr_t(list));
+    for (const std::string &text : gCandidates) paths->push_back(GZString(text.c_str()));
+    return 1;
+}
+bool __cdecl StandPathExists(const cIGZString &path)
+{
+    gPLog.push_back(0x303);
+    PushText(gPLog, reinterpret_cast<const cRZString &>(path).mString.c_str());
+    return (gExistsMask >> (gExistsCalls++ & 31) & 1) != 0;
+}
+void __fastcall PInitialise(void *, void *, uint32_t caseSensitive) { gPLog.push_back(0x310), gPLog.push_back(caseSensitive & 0xff); }
+void __fastcall PShutdown(void *) { gPLog.push_back(0x311); }
+Device *gScriptDevice;
+void __fastcall PSetContext(void *, void *, void *state)
+{
+    gPLog.push_back(0x312);
+    gPLog.push_back(state == gScriptDevice);
+}
+void __fastcall PRunFile(void *, void *, const char *path, uint32_t flags)
+{
+    gPLog.push_back(0x313);
+    PushText(gPLog, path);
+    gPLog.push_back(flags);
+}
+
+Device *MakeScriptDevice(std::mt19937 &r)
+{
+    Device *d = new Device;
+    static const char *const texts[] = {"", "GPU Vendor", "a machine string longer than the small buffer holds", "x", "1.2.3"};
+    for (unsigned k = 0; k < 17; ++k) PushMachineString(d, texts[r() % 5]);
+    for (unsigned k = 0; k < 16; ++k) {
+        float v = float(int32_t(r() % 2000001) - 1000000) / float(1u << (r() % 12));
+        if (r() % 9 == 0) v = r() % 2 ? 1e30f : 0.0f;
+        d->mNumbers.push_back(v);
+    }
+    d->mFlags = r();
+    d->mCardFound = r() % 2;
+    d->mCardName = kCards[r() % 5];
+    d->mCardVendor = texts[r() % 5];
+    d->mIndex = r() % 4;
+    d->mDevice = nullptr;
+    d->mErrorCode = 0;
+    d->mOptionIndex = d->mValueIndex = -1;
+    d->mVendorId = d->mDeviceId = 0;
+    return d;
+}
+
+Blob RunScriptCase(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed * 40503u + 17);
+    BuildUploadFakes();
+    gSwitches.clear();
+    static const char *const configs[] = {"", "2", "off"};
+    if (r() % 2) gSwitches["cardConfig"] = configs[r() % 3];
+    if (r() % 3 == 0) gSwitches["softwareRendering"] = "";
+    gPLog.clear();
+    gRegistered.clear();
+    ParserObject();
+    gParserVt[0] = reinterpret_cast<void *>(&PInitialise);
+    gParserVt[1] = reinterpret_cast<void *>(&PShutdown);
+    gParserVt[3] = reinterpret_cast<void *>(&PSetContext);
+    gParserVt[12] = reinterpret_cast<void *>(&PRunFile);
+    for (void *&slot : gComVt) slot = nullptr;
+    gComVt[3] = reinterpret_cast<void *>(&ComGetClassObject);
+    gCandidates.clear();
+    const unsigned count = 1 + r() % 3;
+    for (unsigned i = 0; i < count; ++i) gCandidates.push_back(std::string("scripts/c") + std::to_string(r() % 50) + ".cfg");
+    gExistsMask = r();
+    gExistsCalls = 0;
+
+    alignas(8) uint8_t buffer[sizeof(Mgr)];
+    Mgr *const m = ::new (buffer) Mgr;
+    m->mActiveDevice = int32_t(r() % 5) - 1;
+    Device *const device = MakeScriptDevice(r);
+    gScriptDevice = device;
+    // Whatever the mask says, the list must contain a hit: make the last candidate exist.
+    gExistsMask |= 1u << ((count - 1) & 31);
+    if (original)
+        ctx.Original<void(__thiscall *)(Mgr *, Device *)>(0xcd3550)(m, device);
+    else
+        m->RunConfigurationScript(device);
+    Blob b = gPLog;
+    b.push_back(uint32_t(gRegistered.size()));
+    DumpRecord(b, device);
+    svcfx::CaptureFakes(b, kValueKinds);
+    b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+    for (void *object : gRegistered)
+        if (object) CallSlot<uint32_t>(object, 2);
+    gRegistered.clear();
+    delete device;
+    m->~Mgr();
+    return b;
+}
+
+const tsconfig::NamedId kLookupTable[] = {{"alpha", 0}, {"beta", 1}, {"gamma", 5}, {"delta", -2}, {"dup", 1}, {}};
+const tsconfig::NamedId kEmptyTable[] = {{}};
+
+} // namespace
+
+DIFF_TEST(ConfigScript_Run, 0xcd3550)
+{
+    HeapAllocatorScope allocator(ctx);
+    difftest_alloc::GameAllocatorFixture generalAllocator;
+    svcfx::Globals globals;
+    globals.Set(kFrameworkCell, &F(kFramework));
+    const shape::StandIn com(0x1ae18d, &GZCOM, &StandGZCOM);
+    const shape::StandIn list(0x1d0c60, &appinit::GetAppOptionList, &StandOptionList);
+    const shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
+    for (uint32_t seed = 0; seed < 300; ++seed) {
+        const Blob original = RunScriptCase(ctx, seed, true);
+        const Blob ours = RunScriptCase(ctx, seed, false);
+        Compare(ctx, "script", seed, original, ours);
+        ++ctx.cases;
+    }
+    allocator.Check("script");
+
+    // No candidate names a file: ours throws the parser's error before it touches the parser (the original's throw
+    // cannot be observed here).
+    gPLog.clear();
+    gCandidates.clear();
+    gExistsMask = 0;
+    BuildUploadFakes();
+    alignas(8) uint8_t buffer[sizeof(Mgr)];
+    Mgr *const m = ::new (buffer) Mgr;
+    Device *const device = MakeScriptDevice(gFakeRng);
+    bool thrown = false;
+    try {
+        m->RunConfigurationScript(device);
+    } catch (const nGZCommandParser::cError &) {
+        thrown = true;
+    }
+    if (!thrown) ctx.Fail("script: a missing script did not throw");
+    if (gPLog.size() != 5 || gPLog[0] != 0x302) ctx.Fail("script: a missing script went on past the candidate list (%zu events)", gPLog.size());
+    delete device;
+    m->~Mgr();
+}
+
+DIFF_TEST(ConfigScript_NameOfId, 0xccf9f0)
+{
+    for (int32_t id = -4; id < 9; ++id) {
+        for (const tsconfig::NamedId *table : {kLookupTable, kEmptyTable}) {
+            const char *const a = ctx.Original<const char *(__cdecl *)(int32_t, const tsconfig::NamedId *)>(0xccf9f0)(id, table);
+            const char *const b = tsconfig::NameOfId(id, table);
+            if (a != b && std::strcmp(a, b) != 0) ctx.Fail("NameOfId(%d) orig %s ours %s", id, a, b);
+            ++ctx.cases;
+        }
+    }
+}
+
+// ---- WriteConfigLog and its helpers (0xcd2190, 0xcd1c00, 0xcd1d80, 0xcd1f00) ----
+//
+// The log file is a fake: the text file's SetPath, Open, Close and WriteLine are stood in for on both sides (the original
+// calls them through the vtable, ours directly; a StandIn patches the image's body and ours alike) and record what they get.
+// The log directory, the file-system service and the date are stood in too; the "Log generated on" line is replaced by a
+// fixed marker (the clock differs between the two calls).
+#include "rz/cRZTextFile.h"
+#include "app/ReportText.h"
+#include <ctime>
+
+namespace {
+
+Blob gLog;
+bool gOpenOk = true;
+std::string gStamp; // the ", hh:mm" that ended the last "Log generated on" line
+
+void __fastcall FakeSetPath(cRZFile *self, void *, const cIGZString &path)
+{
+    gLog.push_back(0x401);
+    PushText(gLog, reinterpret_cast<const cRZString &>(path).mString.c_str());
+}
+bool __fastcall FakeOpen(cRZTextFile *self, void *, uint32_t access, uint32_t creation, uint32_t sharing)
+{
+    gLog.push_back(0x402);
+    gLog.push_back(access);
+    gLog.push_back(creation);
+    gLog.push_back(sharing);
+    self->mOpen = gOpenOk;
+    return gOpenOk;
+}
+bool __fastcall FakeClose(cRZFile *self, void *)
+{
+    gLog.push_back(0x403);
+    self->mOpen = false;
+    return true;
+}
+bool __fastcall FakeWriteLine(cRZTextFile *self, void *, const char *text, uint32_t length)
+{
+    std::string masked;
+    gLog.push_back(0x404);
+    gLog.push_back(self->mOpen);
+    gLog.push_back(length);
+    if (std::strncmp(text, "Log generated on ", 17) == 0) { // the date is compared, the clock is masked: it is read per call
+        const size_t full = std::strlen(text);
+        gStamp = full > 5 ? text + full - 5 : "";
+        masked.assign(text, full > 5 ? full - 5 : full);
+        masked += "(hh:mm)";
+        text = masked.c_str();
+    }
+    PushText(gLog, text);
+    return true;
+}
+std::string gLogDirectory;
+bool __cdecl FakeLogDirectory(uint32_t option, cIGZString *out, uint32_t a, uint32_t b, int32_t mask)
+{
+    gLog.push_back(0x405);
+    gLog.push_back(option);
+    gLog.push_back(a);
+    gLog.push_back(b);
+    gLog.push_back(uint32_t(mask));
+    out->FromChar(gLogDirectory.c_str());
+    return true;
+}
+cIGZFileSystem *__cdecl FakeCachedFileSystem()
+{
+    gLog.push_back(0x406);
+    return nullptr;
+}
+
+const char *const kLogTexts[] = {"", "cpu: 1 GHz", "100%% sure", "a line that is much longer than the small string buffer can hold, really"};
+
+void FillMixedSet(std::mt19937 &r, cGZPropertySetString &set)
+{
+    const unsigned n = r() % 7;
+    for (unsigned i = 0; i < n; ++i) {
+        GZServiceString key(std::string("k") + std::to_string(i) + kSettingNames[r() % 5]);
+        switch (r() % 6) {
+        case 0: { gz::AnyBoolean any(uint8_t(r() % 3)); set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        case 1: { gz::AnySint32 any{int32_t(r())}; set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        case 2: { gz::AnyUint32 any(r()); set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        case 3: { gz::AnyFloat32 any(float(int32_t(r() % 20001) - 10000) / float(1 + r() % 64)); set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        case 4: { gz::AnyString any(kLogTexts[r() % 4]); set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        default: { gz::AnyUint32 any(r() % 9); set.cGZPropertySetString::SetProperty(&key, &any); break; }
+        }
+    }
+}
+
+Device *MakeLogDevice(std::mt19937 &r, uint32_t index)
+{
+    Device *d = new Device;
+    d->mIndex = index;
+    d->mErrorCode = 0;
+    d->mCardFound = 0;
+    d->mDevice = nullptr;
+    d->mOptionIndex = d->mValueIndex = -1;
+    d->mVendorId = d->mDeviceId = 0;
+    static const char *const names[] = {"", "HOST", "a machine name longer than the small buffer holds", "x y"};
+    for (unsigned k = 0; k < 17; ++k) PushMachineString(d, k == 4 ? names[r() % 4] : kLogTexts[r() % 4]);
+    const unsigned lines = r() % 4;
+    for (unsigned i = 0; i < lines; ++i) d->mText.push_back(kLogTexts[r() % 4]);
+    const unsigned options = r() % 4;
+    for (unsigned i = 0; i < options; ++i) {
+        Option o;
+        o.mName = kNames[r() % 5];
+        o.mValues.resize(1 + r() % 3);
+        for (Value &v : o.mValues) FillValue(r, v);
+        o.mSaved = r();
+        o.mCurrent = r();
+        d->mOptions.push_back(std::move(o));
+    }
+    FillMixedSet(r, d->mApplied);
+    FillMixedSet(r, d->mVariables);
+    return d;
+}
+
+Blob RunLogCase(difftest::Context &ctx, uint32_t seed, bool original)
+{
+    std::mt19937 r(seed * 2246822519u + 5);
+    BuildUploadFakes();
+    gSwitches.clear();
+    if (r() % 6 == 0) gSwitches["cardConfig"] = "";
+    static const char *const writeLogs[] = {"on", "ON", "off", "OFF", "Off", "x", ""};
+    if (r() % 2) gSwitches["writeLog"] = writeLogs[r() % 7];
+    gLog.clear();
+    gOpenOk = r() % 5 != 0;
+    static const char *const directories[] = {"", "C:\\logs\\", "a directory name longer than the small buffer holds\\"};
+    gLogDirectory = directories[r() % 3];
+
+    alignas(8) uint8_t buffer[sizeof(Mgr)];
+    Mgr *const m = ::new (buffer) Mgr;
+    std::vector<Device *> devices;
+    const unsigned count = r() % 5 == 0 ? 0 : 1 + r() % 3;
+    for (unsigned i = 0; i < count; ++i) {
+        devices.push_back(MakeLogDevice(r, i));
+        m->mDevices.push_back(devices.back());
+    }
+    cGZPropertySetString *const settings = new cGZPropertySetString;
+    settings->mRefCount = 2;
+    FillMixedSet(r, *settings);
+    m->mSettings.mObject = settings;
+    m->mLogPath.mString.FromChar(r() % 2 ? "stale" : "");
+    m->mLine.mString.FromChar(r() % 2 ? "stale line" : "");
+
+    if (original)
+        ctx.Original<void(__thiscall *)(Mgr *)>(0xcd2190)(m);
+    else
+        m->WriteConfigLog();
+    Blob b = gLog;
+    b.push_back(0x7e57);
+    PushText(b, m->mLogPath.mString.ToChar());
+    PushText(b, m->mLine.mString.ToChar());
+    b.push_back(m->mLog.mOpen);
+    b.push_back(settings->mRefCount);
+    for (unsigned i = 0; i < count; ++i) {
+        b.push_back(0xd0);
+        DumpSet(b, &devices[i]->mApplied);
+        DumpSet(b, &devices[i]->mVariables);
+    }
+    DumpSet(b, settings);
+    svcfx::CaptureFakes(b, kValueKinds);
+    b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+    m->mDevices.clear();
+    for (Device *d : devices) delete d;
+    m->mSettings.mObject = nullptr;
+    delete settings;
+    m->~Mgr();
+    return b;
+}
+
+// The image's localtime wrapper (0x82fb8c) ends in the game CRT's time-zone initialisation, which asks the OS (it traps
+// here): redirected to our CRT's conversion, with the epoch day and the zone variables set, as tests/report_text_date.cpp.
+int __cdecl StubLocalTime(struct tm *out, const __time64_t *value) { return _localtime64_s(out, value); }
+
+class ClockFixture {
+public:
+    explicit ClockFixture(difftest::Context &ctx)
+        : localTime(0x82fb8c, reinterpret_cast<const void *>(&StubLocalTime)), image(ctx.image)
+    {
+        __time64_t zero = 0; // our CRT's one-time time-zone initialisation first
+        struct tm scratch;
+        _localtime64_s(&scratch, &zero);
+        savedEpoch = *image.At<uint32_t>(kEpochGlobal);
+        savedZone = *image.At<int32_t>(kTimeZoneGlobal);
+        savedDaylight = *image.At<int32_t>(kDaylightGlobal);
+        ourZone = *__timezone();
+        ourDaylight = *__daylight();
+        *image.At<uint32_t>(kEpochGlobal) = appbase::cRZDate::kEpochDay;
+        *image.At<int32_t>(kTimeZoneGlobal) = 0;
+        *image.At<int32_t>(kDaylightGlobal) = 0;
+        *__timezone() = 0;
+        *__daylight() = 0;
+    }
+    ~ClockFixture()
+    {
+        *image.At<uint32_t>(kEpochGlobal) = savedEpoch;
+        *image.At<int32_t>(kTimeZoneGlobal) = savedZone;
+        *image.At<int32_t>(kDaylightGlobal) = savedDaylight;
+        *__timezone() = ourZone;
+        *__daylight() = ourDaylight;
+    }
+    static constexpr uint32_t kEpochGlobal = 0x10cafe0, kTimeZoneGlobal = 0x10dfc98, kDaylightGlobal = 0x10dfc9c;
+
+private:
+    shape::CodePatch localTime;
+    decltype(difftest::Context::image) &image;
+    uint32_t savedEpoch;
+    int32_t savedZone, savedDaylight, ourZone, ourDaylight;
+};
+
+} // namespace
+
+DIFF_TEST(ConfigManager_WriteLog, 0xcd2190)
+{
+    HeapAllocatorScope allocator(ctx);
+    difftest_alloc::GameAllocatorFixture generalAllocator;
+    svcfx::Globals globals;
+    globals.Set(kFrameworkCell, &F(kFramework));
+    const shape::StandIn setPath(0x1c377a, shape::OurVirtualBody<cRZTextFile>(static_cast<void (cRZFile::*)(const cIGZString &)>(&cRZFile::SetPath)), &FakeSetPath);
+    const shape::StandIn open(0x1c401a, shape::OurVirtualBody<cRZTextFile>(&cRZTextFile::Open), &FakeOpen);
+    const shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZTextFile>(&cRZFile::Close), &FakeClose);
+    const shape::StandIn write(0x1c4347, &cRZTextFile::WriteLine, &FakeWriteLine);
+    const shape::StandIn directory(0x1d0c00, &appinit::GetAppOptionText, &FakeLogDirectory);
+    const shape::StandIn fileSystem(0x9c59d9, &CachedFileSystem, &FakeCachedFileSystem);
+    const ClockFixture clock(ctx);
+    for (uint32_t seed = 0; seed < 300; ++seed) {
+        gStamp.clear();
+        const Blob original = RunLogCase(ctx, seed, true);
+        const std::string originalStamp = gStamp;
+        gStamp.clear();
+        const Blob ours = RunLogCase(ctx, seed, false);
+        Compare(ctx, "log", seed, original, ours);
+        // The clock is read at each call: the minute may have turned in between, never more.
+        if (gStamp.size() == 5 && originalStamp.size() == 5) {
+            const auto minutes = [](const std::string &s) { return std::stoi(s.substr(0, 2)) * 60 + std::stoi(s.substr(3, 2)); };
+            const int apart = (minutes(gStamp) - minutes(originalStamp) + 1440) % 1440;
+            if (apart > 1) ctx.Fail("log seed %u: the time stamp reads %s, the original's %s", seed, gStamp.c_str(), originalStamp.c_str());
+        } else if (gStamp != originalStamp) {
+            ctx.Fail("log seed %u: only one side wrote the time stamp", seed);
+        }
+        ++ctx.cases;
+    }
+    allocator.Check("log");
 }

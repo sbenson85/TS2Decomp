@@ -11,27 +11,6 @@
 
 namespace {
 
-// cIGZString slots.
-constexpr int kStringFromChar = 3;
-constexpr int kStringToChar = 5;
-constexpr int kStringData = 6;
-constexpr int kStringStrlen = 7;
-
-uint32_t Strlen(const cIGZString &s)
-{
-    void *p = const_cast<cIGZString *>(&s);
-    return VirtualCall<uint32_t(__thiscall *)(void *), kStringStrlen>(p);
-}
-const char *Data(const cIGZString &s, int slot = kStringData)
-{
-    void *p = const_cast<cIGZString *>(&s);
-    return VirtualSlot<const char *(__thiscall *)(void *)>(p, slot)(p);
-}
-void FromChar(cIGZString &s, const char *text, uint32_t length)
-{
-    VirtualCall<void(__thiscall *)(void *, const char *, uint32_t), kStringFromChar>(&s, text, length);
-}
-
 int32_t Resolve(int32_t encoding)
 {
     if (encoding == RZText::kDefault) return RZText::DefaultEncoding();
@@ -94,7 +73,6 @@ uint32_t DecodeUtf8(const uint8_t *src, uint32_t srcLength, uint16_t *dst, uint3
             } else {
                 break;
             }
-            (void)b1;
         }
         *out++ = value;
         if (p >= end) break;
@@ -238,15 +216,15 @@ uint32_t ConvertString(const cIGZString &src, void *dst, uint32_t *dstLength, in
     int32_t to = dstEncoding == kDefault ? from : dstEncoding == kSystemCodePage ? SystemCodePage() : dstEncoding;
     if (from == to) {
         uint32_t n = *dstLength;
-        if (n > Strlen(src)) {
-            n = Strlen(src);
+        if (n > src.Strlen()) {
+            n = src.Strlen();
             *dstLength = n;
         }
-        std::memcpy(dst, Data(src), n);
-        return *dstLength;
+        std::memcpy(dst, src.Data(), n);
+        return n;
     }
-    uint32_t length = Strlen(src);
-    const char *data = Data(src);
+    uint32_t length = src.Strlen();
+    const char *data = src.Data();
     return Convert(data, length, from, dst, dstLength, to);
 }
 
@@ -257,41 +235,42 @@ bool ConvertStringToString(const cIGZString &src, cIGZString &dst, int32_t dstEn
     if (to != kDefault) {
         if (to == kSystemCodePage) to = SystemCodePage();
         if (from != to) {
-            if (from == kUtf16) return false;
-            uint32_t length = Strlen(src);
+            // The original also refuses a UTF-16 default encoding here; DefaultEncoding() is always kUtf8, so that check
+            // was dead and is left out.
+            uint32_t length = src.Strlen();
             uint32_t capacity = length * 6;
             char stackBuffer[0x200];
             char *heap = capacity < 0x200 ? nullptr : static_cast<char *>(::operator new[](capacity));
             char *buffer = heap ? heap : stackBuffer;
             buffer[0] = 0;
-            const char *data = Data(src);
+            const char *data = src.Data();
             bool ok = Convert(data, length, from, buffer, &capacity, to) == length;
-            FromChar(dst, buffer, capacity);
+            dst.FromChar(buffer, capacity);
             ::operator delete[](heap);
             return ok;
         }
     }
     if (&src != &dst) {
-        uint32_t length = Strlen(src);
-        const char *text = Data(src, kStringToChar);
-        FromChar(dst, text, length);
+        uint32_t length = src.Strlen();
+        const char *text = src.ToChar();
+        dst.FromChar(text, length);
     }
     return true;
 }
 
-std::u16string *ToUtf16(std::u16string *out, const cIGZString &src)
+std::u16string ToUtf16(const cIGZString &src)
 {
-    new (out) std::u16string();
-    uint32_t units = Strlen(src) * 2;
+    std::u16string out;
+    uint32_t units = src.Strlen() * 2;
     if (units > 0x200) {
         std::vector<char16_t> buffer(units);
         ConvertString(src, buffer.data(), &units, kUtf16);
-        out->assign(buffer.data(), units);
+        out.assign(buffer.data(), units);
     } else {
         char16_t buffer[0x200];
         units = 0x200;
         ConvertString(src, buffer, &units, kUtf16);
-        out->assign(buffer, units);
+        out.assign(buffer, units);
     }
     return out;
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "gz/cIGZMessage2Standard.h" // cIGZMessage2
 #include "gz/cIGZUnknown.h"
+#include "gz/cIGZWinProcFilterW32.h"
 #include "rz/RZSystemServiceBase.h"
 #include "ts/cTSFamilyRelationshipArray.h" // cRZAutoRefCount
 
@@ -19,7 +20,7 @@
 // +4 face back). Nothing else builds either class: the base constructor 0x96cb1d is called only by 0x971ca3, and the
 // vtables (base 0xe5a32c / 0xe5a378 / 0xe5a3b0, Win32 0xe5b3c4 / 0xe5b410 / 0xe5b448 / 0xe5b464) are referenced only by
 // the constructors and destructors. With the factory hooked to Create, every server carries our vtables
-// (db/status/cGZWinIMEServerW32.jsonl). Every Win32 call goes through the game's import slot (ImportFunction).
+// (db/status/cGZWinIMEServerW32.jsonl). Every Win32 call goes through the game's import slot (ImportSlot).
 
 // The composition (cIGZWinIMEServer slot 12 hands out its address; the server's +0x34). 0x3c bytes. The first three
 // words are a view of the string and attributes refreshed by RefreshView.
@@ -28,7 +29,7 @@ struct cGZIMEComposition {
     const uint8_t *attributes;   // +0x04 the attribute bytes (one per character: 0 none, 1 input, 2 target, 3 converted)
     uint32_t length;             // +0x08 the string's length
     uint32_t cursor;             // +0x0c the cursor (GCS_CURSORPOS, at most the length)
-    uint32_t language;           // +0x10 the language id (language service slot 7, then slot 12 of the keyboard layout)
+    uint32_t language;           // +0x10 the language id (cIGZLanguageManager::GetLanguage, then LanguageFromLcid of the keyboard layout)
     std::u16string string;       // +0x14
     std::vector<uint8_t> attributeBuffer; // +0x2c
     bool hasResult;              // +0x38 a result string arrived (the constructor leaves it unset: 0x96c965)
@@ -83,15 +84,6 @@ public:
     virtual bool SetCandidateListOpen(bool open) = 0; // slot 15 (ret 4)
     virtual cGZIMECandidates *GetCandidates() = 0;    // slot 16: +0x70
     virtual bool SelectCandidate(uint32_t index) = 0; // slot 17 (ret 4): false past the candidate count
-};
-
-// cIGZWinProcFilterW32 (iid 0xcad6cbf0): sees a window's messages before its procedure (the Win32 window service,
-// interface 0xe46397db, slot 6 adds or removes one).
-class cIGZWinProcFilterW32 : public cIGZUnknown {
-public:
-    static constexpr uint32_t kIid = 0xcad6cbf0;
-    // slot 3 (ret 0x14): *handled (cleared first) true means the message stops here, with the result returned.
-    virtual intptr_t FilterMessage(void *window, uint32_t message, uintptr_t wParam, intptr_t lParam, bool *handled) = 0;
 };
 
 // cIGZKeyMessage (iid 0x1a104742): a cIGZMessage2 carrying a key event (the window manager's key target reads slots 9
@@ -203,7 +195,6 @@ class cGZWinIMEServerW32 : public cGZWinIMEServer, public cIGZWinProcFilterW32 {
 public:
     static constexpr uint32_t kSize = 0xa8;
     static constexpr uint32_t kWindowServiceId = 0xa3460deb, kWindowServiceIid = 0x66b217a1;
-    static constexpr uint32_t kWindowFilterIid = 0xe46397db; // the window service's face: slot 4 the window, 6 filters
 
     // The messages posted to mMessageServer (cGZMessage {id, data1, data2, data3}).
     static constexpr uint32_t kMsgStartComposition = 0x2ac44c0e;  // the composition, a pointer to a 1
@@ -250,7 +241,8 @@ public:
     // The game's global 0x10f4e90 (set by the constructor, cleared by the destructor; nothing in the image reads it).
     static cGZWinIMEServerW32 *sInstance;
 
-    uint32_t mUnusedA0;  // +0xa0 (zeroed by the constructor; nothing reads it)
+    // Unused: zeroed by the constructor 0x971ca3 and read by neither class.
+    uint32_t mUnusedA0; // +0xa0
     void *mWindow;       // +0xa4 the main window (from the window service while enabled)
 };
 static_assert(sizeof(cGZWinIMEServerW32) == cGZWinIMEServerW32::kSize, "cGZWinIMEServerW32 size");

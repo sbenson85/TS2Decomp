@@ -4,10 +4,11 @@
 // A std::multimap from the type id to a cRZString extension (written without the dot), in type order, equal types
 // in insertion order.
 //
-// Creation: no constructor function. The only objects are embedded at +0x7c of cGZDBSegmentDirectoryFiles, built
-// inline by its constructors 0x99e4c0, 0x99e8f0 and 0x99ebf0 and destroyed inline by its destructor 0x9a1bb0 (each
-// stores the game's vtable 0xe5ed38 itself; none is ours yet). So the objects carry the game's vtable and every slot
-// body of the class is hooked at its RVA to an adapter (the shared slots 1, 2 and 9 excepted: verified elsewhere).
+// Creation: no constructor function. The only objects are the mExtensionMap members at +0x7c of
+// cGZDBSegmentDirectoryFiles, built inline by its constructor 0x99e4c0 and destroyed inline by its destructor 0x99ebf0
+// (each stores the game's vtable 0xe5ed38 itself). Ours are built by our cGZDBSegmentDirectoryFiles and carry our table
+// (a vtable pair, tests/vt_pairs.cpp); every slot body of the class is still hooked at its RVA to an adapter (the
+// shared slots 1, 2 and 9 excepted: verified elsewhere).
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/cRZString.h"
@@ -46,6 +47,8 @@ struct Extension {
     Extension(const char *data, uint32_t length)
     {
         s.Construct();
+        // If assign throws, ~Extension does not run; nothing leaks, as the freshly constructed string holds no heap block
+        // (its text is in the small buffer) and assign leaves it unchanged on failure.
         s.mString.assign(data, length);
     }
     Extension(const Extension &) = delete;

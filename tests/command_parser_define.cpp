@@ -28,6 +28,7 @@
 #include "command_parser_env.h"
 #include "gz/MacroDefinition.h"
 #include "rz/RZMemory.h"
+#include "vt_pairs.h"
 
 #include <cstdlib>
 #include <string>
@@ -120,7 +121,7 @@ DIFF_TEST(cDefineCommand_Execute, 0xb005e0)
                 void *&recorded = *reinterpret_cast<void **>(state + 0x15c);
                 if (recorded && recorded != &gDefs[kPoolSize]) {
                     auto *d = static_cast<cp::cMacroDefinition *>(recorded);
-                    PushWord(reinterpret_cast<uint32_t *>(d)[0]);
+                    PushWord(vtpair::ToGame(reinterpret_cast<uint32_t *>(d)[0])); // our table on our side (vt_pairs)
                     PushWord(static_cast<uint32_t>(d->mRefCount));
                     PushText(d->mName.data(), d->mName.size());
                     auto *parameters = reinterpret_cast<cp::cIArguments *>(reinterpret_cast<char *>(d) + 0x20); // through its own vtable
@@ -137,7 +138,7 @@ DIFF_TEST(cDefineCommand_Execute, 0xb005e0)
                     PushWord(static_cast<uint32_t>(d->mLevel));
                     PushText(d->mFile.data(), d->mFile.size());
                     PushWord(static_cast<uint32_t>(d->mFirstLine));
-                    d->DeletingDestructor(1);
+                    cp::cMacroDefinitionAdapters::DeletingDestructor(d, nullptr, 1);
                     recorded = reinterpret_cast<void *>(0x4ec0de);
                 }
                 auto *file = reinterpret_cast<std::string *>(state + 0xc8);
@@ -243,7 +244,7 @@ DIFF_TEST(cDefineCommand_HandleLine, 0xb038f0)
         Differential(
             ctx, what, {e.Regions()[0], e.Regions()[1], e.Regions()[2], {rec.block, sizeof(rec.block)}},
             [&] { return RunGuarded([&] { return orig(e.cmd, line, running); }); },
-            [&] { return RunGuarded([&] { return reinterpret_cast<cp::cDefineCommand *>(e.cmd)->HandleLine(line, running); }); },
+            [&] { return RunGuarded([&] { return reinterpret_cast<cp::cDefineCommand *>(e.cmd)->cDefineCommand::HandleLine(reinterpret_cast<cIGZString *>(line), running); }); },
             [] { rec.After(); }, [] { rec.Before(); });
     }
     *wordLength = savedLength;

@@ -20,9 +20,9 @@
 // unknown variant holding null (0x9cb791 calls through it with no test), the bytes constructor 0x9c7be0 with a multi-byte
 // kind (the count is the byte size, the element reads run past the block), a 0x8010 "array" with no elements (ToString
 // prints its block's address), SetValVoid's kept-buffer path with no data (memcpy from null), SetFromString to an unknown
-// with a non-zero number (the number is AddRef'd as an object), characters from 0x80 in texts that are parsed (the CRT's
-// isdigit on a negative char: undefined in ours), and float arrays with huge elements ("%f" of 1e300 in the original's
-// fixed Sprintf buffer).
+// with a non-zero number other than a fake's address (the number is AddRef'd as an object), and float arrays with huge
+// elements ("%f" of 1e300 in the original's fixed Sprintf buffer). Texts with bytes from 0x80 are in: the original hands them to the CRT's isdigit as
+// negative chars, which the C locale answers "not a digit", as ours does for the unsigned byte.
 //
 // cRZVariant_Statics: the __cdecl helpers Convert 0x9c986c, ToFloat64 0x9c91d0, ToInt64 0x9c979c, ToString 0x9c92ac,
 // FromString 0x9c8636, IsTrueText 0x9c9169, ParsePointer 0x9c91b3, FormatPointer 0x9c9152 on every tag, against ours, on
@@ -30,6 +30,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "rz/cRZString.h"
@@ -37,12 +38,14 @@
 
 #include <windows.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -304,7 +307,10 @@ const char *const kTexts[] = {"", "t", "f", "true", "false", "TRUE", "False", "0
                               "0x", "0xZZ", "1.5", "-2.75", "1e5", "e5", "1.2.3", "--5", "-1e-5", "1e5e", ".", "1..2",
                               "1.e.5", "3-4", "abc", " 12 ", "  -7", "\t1,2,3", "1,2,3", "4 5 6", "a;b;c", "\"x y\",z",
                               "1, ,3", "true,false,0", "7;", ",", "1e400", "-1e400", "nan", "0.1e-3", "5e", "-",
-                              "1-", "1e-", "2e-3-4", "0x10 20", "x", " ", "  \t", "\t"};
+                              "1-", "1e-", "2e-3-4", "0x10 20", "x", " ", "  \t", "\t", "\xb2", "1\x80", "-\xff" "1",
+                              "\xe9t", "0x1\xb9", "1,\xb3,2",
+                              // decimal texts from 2^63 up to past 2^64 (the Uint64 targets' top-bit adjustment)
+                              "9.3e18", "1e19", "1.8e19", "1.9e19", "9223372036854775808.0"};
 constexpr unsigned kTextCount = sizeof(kTexts) / sizeof(kTexts[0]);
 const uint16_t kTypes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x7fff, 0x8000,
                            0x8001, 0x8002, 0x8003, 0x8004, 0x8005, 0x8006, 0x8007, 0x8008, 0x8009, 0x800a, 0x800b,
@@ -377,6 +383,21 @@ const std::vector<unsigned> &Pool()
 {
     static const std::vector<unsigned> pool = SlotPool();
     return pool;
+}
+
+// A text for SetFromString to an unknown: no number, zero, or the address of a fake (taken for that object and AddRef'd).
+const char *UnknownText(unsigned i)
+{
+    static char addresses[2][16];
+    if (!addresses[0][0]) {
+        std::snprintf(addresses[0], sizeof(addresses[0]), "0x%08x", std::bit_cast<uint32_t>(Fake(1)));
+        std::snprintf(addresses[1], sizeof(addresses[1]), "%08X", std::bit_cast<uint32_t>(Fake(2)));
+    }
+    switch (i) {
+    case 0: return "zz";
+    case 1: return "0";
+    default: return addresses[i - 2];
+    }
 }
 
 void FillStep(std::mt19937 &g, Step &s)
@@ -479,7 +500,7 @@ std::vector<Step> MakeScript(uint32_t seed)
             if (slot == 58) {
                 s.b = kTypes[g() % kTypeCount];
                 s.c = g() % 5 == 0 ? g() % 4 : 0;
-                if (s.b == 0x10) s.text = g() % 2 ? "zz" : "0";
+                if (s.b == 0x10) s.text = UnknownText(g() % 4);
             }
         }
         script.push_back(s);
@@ -1132,7 +1153,7 @@ DIFF_TEST(cRZVariant_Statics, 0x9c986c)
     using ToStringFn = bool(__cdecl *)(const cRZVariant *, cRZString *, uint32_t, char);
     using FromStringFn = bool(__cdecl *)(const cRZString *, cRZVariant *);
     using IsTrueFn = bool(__cdecl *)(const cRZString *);
-    using ParsePointerFn = void(__cdecl *)(const cRZString *, void *);
+    using ParsePointerFn = void(__cdecl *)(const cRZString *, void **);
     using FormatPointerFn = void(__cdecl *)(const void *, cRZString *);
     const ConvertFn convert[2] = {ctx.Original<ConvertFn>(0x9c986c), &cRZVariant::Convert};
     const ConvertFn toFloat[2] = {ctx.Original<ConvertFn>(0x9c91d0), &cRZVariant::ToFloat64};
@@ -1205,9 +1226,10 @@ DIFF_TEST(cRZVariant_Statics, 0x9c986c)
             }
             default: { // IsTrueText, ParsePointer, FormatPointer
                 const bool r = isTrue[side](text.s);
-                uint32_t pointer[2] = {0x5a5a5a5a, 0x5a5a5a5a};
-                parsePointer[side](text.s, pointer);
-                std::snprintf(buf, sizeof(buf), " -> %d %08x %08x", r, pointer[0], pointer[1]);
+                void *pointer[2] = {std::bit_cast<void *>(0x5a5a5a5au), std::bit_cast<void *>(0x5a5a5a5au)};
+                parsePointer[side](text.s, pointer); // the second word must stay
+                std::snprintf(buf, sizeof(buf), " -> %d %08x %08x", r, std::bit_cast<uint32_t>(pointer[0]),
+                              std::bit_cast<uint32_t>(pointer[1]));
                 line += "text " + TextOf(text.s) + buf;
                 formatPointer[side](reinterpret_cast<const void *>(static_cast<uintptr_t>(g())), text.s);
                 line += " " + TextOf(text.s);
@@ -1217,6 +1239,56 @@ DIFF_TEST(cRZVariant_Statics, 0x9c986c)
             FreeRaw(from);
             line += FakeState();
             gTranscript = nullptr;
+        }
+        ++ctx.cases;
+        if (out[0] != out[1]) {
+            ctx.Fail("seed %u original: %.240s", seed, out[0].c_str());
+            ctx.Fail("seed %u ours:     %.240s", seed, out[1].c_str());
+        }
+    }
+}
+
+// ToString's array formatters, each against our instantiation: arrays of its kinds (none, one or several elements, any
+// values), the formats ToString passes it and others, every separator; the text starts non-empty (they append).
+DIFF_TEST(cRZVariant_FormatElements, 0x9c7659)
+{
+    Allocators allocators;
+    using FormatFn = void(__cdecl *)(const cRZVariant *, const char *, char, cRZString *);
+    struct Formatter {
+        uint32_t rva;
+        FormatFn ours;
+        uint16_t tags[2];
+        const char *formats[3];
+    };
+    const Formatter formatters[] = {
+        {0x9c7824, &cRZVariant::FormatElements<uint8_t, uint32_t>, {0x8002, 0x8002}, {"%u", "%02x", "[%d]"}},
+        {0x9c77b6, &cRZVariant::FormatElements<int8_t, int32_t>, {0x8003, 0x8003}, {"%d", "%02x", "%u"}},
+        {0x9c7900, &cRZVariant::FormatElements<uint16_t, uint32_t>, {0x8004, 0x8004}, {"%u", "%04x", "[%d]"}},
+        {0x9c7892, &cRZVariant::FormatElements<int16_t, int32_t>, {0x8005, 0x8005}, {"%d", "%04x", "%u"}},
+        {0x9c796e, &cRZVariant::FormatElements<uint32_t, uint32_t>, {0x8006, 0x8007}, {"%u", "%08x", "%d"}},
+        {0x9c7746, &cRZVariant::FormatElements<uint64_t, uint64_t>, {0x8008, 0x8009}, {"%I64u", "%I64d", "%016I64x"}},
+        {0x9c7659, &cRZVariant::FormatElements<float, double>, {0x800a, 0x800a}, {"%f", "%g", "%.2e"}},
+        {0x9c76d1, &cRZVariant::FormatElements<double, double>, {0x800b, 0x800b}, {"%f", "%g", "%.2e"}},
+    };
+
+    for (uint32_t seed = 1; seed <= 4000 && ctx.failures.size() < 8; ++seed) {
+        const Formatter &f = formatters[seed % 8];
+        const FormatFn format[2] = {ctx.Original<FormatFn>(f.rva), f.ours};
+        std::string out[2];
+        for (int side = 0; side < 2; ++side) {
+            std::mt19937 g(seed);
+            std::string &line = out[side];
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "format seed %u side %d rva %x", seed, side, f.rva);
+            ctx.Mark(buf);
+            RawVariant from;
+            MakeRaw(ctx, from, f.tags[g() % 2], g);
+            const char *const pattern = f.formats[g() % 3];
+            const char sep = kSeparators[g() % 4];
+            ArgString text(g() % 2 ? "previous" : "");
+            format[side](from.Get(), pattern, sep, text.s);
+            line += DumpRaw(from) + " " + pattern + " '" + sep + "' -> " + TextOf(text.s);
+            FreeRaw(from);
         }
         ++ctx.cases;
         if (out[0] != out[1]) {
@@ -1256,6 +1328,27 @@ DIFF_TEST(cRZVariant_DeletingDestructorFrees, 0x9c8603)
                 ctx.Fail("side %d release %d: returned %08x", side, release, r);
             ++ctx.cases;
         }
+    }
+}
+
+// The uint32 constructor (0x9c7b3d, the persist code's stream metadata; once tested as UtilObjectB::Construct) over the
+// same garbage on both sides, our side through the hook row's name for our C++ constructor: every byte it leaves is
+// compared (the table word as a pair), and the return value.
+DIFF_TEST(cRZVariant_ConstructUint32Garbage, 0x9c7b3d)
+{
+    std::mt19937 gen(12);
+    for (int i = 0; i < 64; ++i) {
+        alignas(4) uint8_t a[sizeof(cRZVariant)], b[sizeof(cRZVariant)];
+        for (size_t k = 0; k < sizeof(a); ++k) a[k] = b[k] = static_cast<uint8_t>(gen());
+        const uint32_t arg = i % 5 == 0 ? 0 : gen();
+        void *const retA = CallThis<void *>(ctx.Original<void *>(0x9c7b3d), static_cast<void *>(a), arg);
+        void *const retB = CallThis<void *>(const_cast<uint8_t *>(&cRZVariant_ConstructorUint32), static_cast<void *>(b), arg);
+        ++ctx.cases;
+        if (retA != a || retB != b)
+            ctx.Fail("case %d: returned %p / %p, expected this", i, retA, retB);
+        const size_t at = vtpair::FirstDiffBytes(a, b, sizeof(a));
+        if (at != sizeof(a))
+            ctx.Fail("case %d (arg 0x%08x): bytes differ from +0x%zx", i, arg, at);
     }
 }
 
@@ -1333,7 +1426,7 @@ const Reach kReach[] = {
     {0x9c7abe, -1, 0, 0}, // ConstructSint16
     {0x9c7aea, -1, 0, 0}, // ConstructUint16
     {0x9c7b16, -1, 0, 0}, // ConstructSint32
-    {0x9c7b3d, -1, 0, 0}, // ConstructUint32 (UtilObjectB's hook)
+    {0x9c7b3d, -1, 0, 0}, // ConstructUint32
     {0x9c7b64, -1, 0, 0}, // ConstructFloat32
     {0x9c7b8f, -1, 0, 0}, // ConstructFloat64
     {0x9c7bb6, -1, 0, 0}, // ConstructUnknown
@@ -1484,4 +1577,34 @@ DIFF_TEST(cRZVariant_Reach, 0x9c9f0d)
         if (slot != r.slot) ctx.Fail("%06x: expected slot %d, the image's vtable reaches it at %d", r.rva, r.slot, slot);
         if (r.caller && !Calls(r.caller, r.rva, r.callerBytes)) ctx.Fail("%06x: %06x does not call it", r.rva, r.caller);
     }
+}
+
+// Ours only (narrowed, lane 261204m): the array store's edges no caller reaches. SetValVoid with no data gives a zeroed
+// buffer (the original's is uninitialised) and, over a buffer of the same size, keeps it (the original copies from
+// null); a count whose byte size wraps throws and leaves the variant as it was (the original allocates the wrapped size).
+DIFF_TEST(cRZVariant_StoreArrayEdges, 0x9cb47b)
+{
+    Allocators allocators;
+    cRZVariant v;
+    v.SetValVoid(nullptr, 6);
+    const uint8_t *bytes = static_cast<const uint8_t *>(v.mArray);
+    if (v.mType != 0x8000 || v.mCount != 6 || !bytes) ctx.Fail("no data: type %04x count %u", v.mType, v.mCount);
+    else
+        for (int i = 0; i < 6; ++i)
+            if (bytes[i]) ctx.Fail("no data: byte %d is %02x", i, bytes[i]);
+    ++ctx.cases;
+    static_cast<uint8_t *>(v.mArray)[2] = 0x5a;
+    const void *kept = v.mArray;
+    v.SetValVoid(nullptr, 6);
+    if (v.mArray != kept || static_cast<const uint8_t *>(v.mArray)[2] != 0x5a) ctx.Fail("no data, same size: buffer not kept");
+    ++ctx.cases;
+    const uint64_t one = 7;
+    bool threw = false;
+    try {
+        v.SetUint64Array(&one, 0x20000001); // 8 * count wraps to 8
+    } catch (const std::bad_array_new_length &) {
+        threw = true;
+    }
+    if (!threw || v.mType != 0x8000 || v.mCount != 6 || v.mArray != kept) ctx.Fail("wrapping count: threw %d", threw);
+    ++ctx.cases;
 }

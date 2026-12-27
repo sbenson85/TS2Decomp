@@ -11,9 +11,11 @@ constexpr uint32_t kQueueSize = 0x1a;                 // element count of the ac
 constexpr uint32_t kPriority = 0x21;                  // the current interaction's priority (slot 22)
 constexpr uint32_t kInteractionInitialized = 0x27;    // cleared whenever an interaction is selected or started
 constexpr uint32_t kPendingHeadInteractionId = 0x2d;  // id of the head of the pending queue
-constexpr uint32_t kFlag47 = 0x47;                    // cleared whenever an interaction is selected or started
-constexpr uint32_t kPendingHeadFlag = 0x48;           // slot 33 of the head of the pending queue
-constexpr uint32_t kFlag49 = 0x49;                    // cleared (and the person's slot 221 run) when set
+// Not 0: the person takes no interruption (cITSPerson slot 138, 0x5212f0); cleared whenever an interaction is selected or started.
+constexpr uint32_t kNoInterruptions = 0x47;
+constexpr uint32_t kPendingHeadFlag = 0x48;           // slot 33 (GetFlag1) of the head of the pending queue
+// Which footprint the person has (cITSPerson slot 65, 0x518e00, rebuilds it on a change); back to 0 with the next interaction.
+constexpr uint32_t kFootprintState = 0x49;
 constexpr uint32_t kCurrentStackObjectId = 0x50;      // object id of the current interaction's stack object
 constexpr uint32_t kPendingHeadStackObjectId = 0x4f;  // object id of the stack object of the pending queue's head
 constexpr uint32_t kActiveStackObjectId = 0x4b;       // stack object id of the current interaction (cITSPerson slot 132)
@@ -22,10 +24,16 @@ constexpr uint32_t kQueueHeadInteractionId = 0x4d;    // id of the head of the a
 constexpr uint32_t kQueueHeadStackObjectId = 0x4e;    // object id of the stack object of the action queue's head
 constexpr uint32_t kLastInteractionId = 0x66;         // id of the selected (else the current) interaction
 constexpr uint32_t kLastStackObjectId = 0x67;         // stack object id of the same interaction
-constexpr uint32_t kFlag6d = 0x6d;                    // the current interaction's slot 68 word
-constexpr uint32_t kFlag6e = 0x6e;                    // cleared whenever an interaction is selected or started
+// The link id (cTSInteraction slot 68) of the current or selected interaction.
+constexpr uint32_t kLinkId = 0x6d;
+// 1 once an interaction linked to the person's current or selected one was cancelled (cTSInteraction::CancelLinked); cleared
+// whenever an interaction is selected or started.
+constexpr uint32_t kLinkedInteractionCancelled = 0x6e;
 constexpr uint32_t kSelectedStackObjectId = 0x9d;     // object id of the selected interaction's stack object
 constexpr uint32_t kCurrentIsSimOnly = 0xa4;          // the current interaction's table entry says slot 14
-constexpr uint32_t kCurrentFlagA6 = 0xa6;             // the current interaction's slot 47 byte
+// Whether the current interaction is the person's own choice (cTSInteraction slot 47, GetFlag10).
+constexpr uint32_t kCurrentIsAutonomous = 0xa6;
+
+constexpr uint32_t kPersonDataFlag = 1; // the third argument of every Person Data write, and the second of every read
 
 } // namespace PersonData

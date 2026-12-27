@@ -38,21 +38,7 @@ template <class... Args> void AppendFormatted(cRZString *out, const char *format
     out->mString.append(piece.mText.mString);
 }
 
-// A UI defaults font entry (slot 37's answer): slot 5 gives its name.
-class cIGZUIFontEntry {
-public:
-    virtual void vf0() = 0;
-    virtual void vf1() = 0;
-    virtual void vf2() = 0;
-    virtual void vf3() = 0;
-    virtual void vf4() = 0;
-    virtual const char *GetName() = 0; // 5
-};
-
-cIGZUIFontEntry *FontEntry(uint32_t fontId)
-{
-    return static_cast<cIGZUIFontEntry *>(UIDefaults()->FindFontEntry(fontId));
-}
+cIGZString *FontName(uint32_t fontId) { return UIDefaults()->GetFontName(fontId); }
 
 } // namespace
 
@@ -204,8 +190,8 @@ cRZString *__cdecl EscapeScriptText(cRZString *out, const cRZString *text)
 
 bool __cdecl FormatFontId(uint32_t fontId, cIGZString *out)
 {
-    if (cIGZUIFontEntry *font = FontEntry(fontId)) {
-        out->Sprintf("%s", font->GetName());
+    if (cIGZString *name = FontName(fontId)) {
+        out->Sprintf("%s", name->ToChar());
         return true;
     }
     if (fontId == kUnnamedFontId) return false;
@@ -220,8 +206,8 @@ bool __cdecl FormatFontProperty(ifaces::cIGZWin *window, cIGZString *out, int32_
     bool written = false;
     if (value->GetType() == kUint32Variant) {
         const uint32_t fontId = *value->AsUint32Ref();
-        if (cIGZUIFontEntry *font = FontEntry(fontId))
-            out->Sprintf("%s", font->GetName());
+        if (cIGZString *name = FontName(fontId))
+            out->Sprintf("%s", name->ToChar());
         else
             out->Sprintf("%d", fontId);
         written = true;

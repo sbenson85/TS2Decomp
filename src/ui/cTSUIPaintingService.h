@@ -20,14 +20,47 @@
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 #include <vector>
 
+class cIGZBuffer;
 class cIGZString;
+namespace gzpixel {
+struct PixelFormatConverter;
+} // namespace gzpixel
+
+// Shared UI image helpers used by cTSUIPaintingService and other UI classes (implemented in
+// src/ui/cTSUIPaintingService.size.cpp). RVAs are 1.18.0.187.
+namespace ui_image {
+
+// 0x743877 (__cdecl): loads image resource {0x856ddbac, groupId, instanceId, 0} via the cached resource manager and
+// queries its buffer for `iid` into `out`.
+bool __cdecl LoadUIImageResource(uint32_t instanceId, uint32_t iid, void **out, uint32_t groupId);
+
+// 0x741d03 (__cdecl): multiplies each pixel of `target` (RGBA) by the matching pixel's alpha from `mask`.
+bool __cdecl ApplyAlphaMask(cIGZBuffer *mask, cIGZBuffer *target);
+
+// 0x7444d5 (__cdecl): allocates a new cGZBuffer of `width` x `height` in `source`'s native format, resamples `source`
+// into it (ResampleBuffer), and queries it for `iid` into `out`.
+bool __cdecl ScaleBuffer(cIGZBuffer *source, int32_t width, int32_t height, uint32_t iid, void **out,
+                         uint8_t zeroTransparentRgb);
+
+// 0x74437e (__cdecl): locks `dst` and `source` (0x8040), builds 32-bit ARGB converters, and runs BicubicResample.
+bool __cdecl ResampleBuffer(cIGZBuffer *dst, cIGZBuffer *source, uint8_t zeroTransparentRgb);
+
+// 0x743fad (__cdecl): separable Catmull-Rom bicubic resampler in 14-bit fixed-point arithmetic (equivalent to the
+// original's MMX kernels 0x742783 / 0x7427e4).
+void __cdecl BicubicResample(uint8_t *dstBits, int32_t dstStride, const uint8_t *srcBits, int32_t srcStride,
+                             int32_t dstWidth, int32_t dstHeight, int32_t srcWidth, int32_t srcHeight,
+                             const gzpixel::PixelFormatConverter *argbToDst,
+                             const gzpixel::PixelFormatConverter *srcToArgb, uint8_t zeroTransparentRgb);
+
+} // namespace ui_image
 
 // One layer ComposeLayers draws onto its canvas (0x14 bytes; the caller's vector is passed by value).
 struct cTSUIPaintLayer {
-    cIGZUnknown *mImage; // +0  the image (the cIGZImage face, iid 0x20732180); null layers are skipped
+    cIGZUnknown *mImage; // +0  the image buffer (cIGZBuffer::kIid, 0x20732180); null layers are skipped
     bool mOverlay;       // +4  the overlay image is blended onto the scaled copy first
     float mScale;        // +8  the copy's size: round(scale * 128) on both axes
     int32_t mVAlign;     // +0xc  1 top, 2 bottom, 3 centred; anything else top
@@ -76,7 +109,7 @@ public:
     cTSUIPaintingService();                  // 0x6c0f3d
     ~cTSUIPaintingService() noexcept override; // 0x6c0ff9 (noexcept as the base's; cRZAutoRefCount's is noexcept(false)); deleting 0x6c1073 (+4 slot 3, thunk 0x6c106b)
 
-    // 0x6c1e61 (cdecl): a new service, its painting face returned (null when new failed).
+    // 0x6c1e61 (cdecl): a new service, its painting face returned (throws on OOM).
     static cITSUIPaintingService *__cdecl Create();
 
     // cIGZUnknown (every face; the secondary faces through the compiler's thunks)
@@ -105,7 +138,7 @@ public:
 
     std::unordered_map<uint32_t, Color> mLotColors; // +0x24 CRC32 of the lot name -> average colour
     cRZAutoRefCount<cIGZUnknown> mOverlay;          // +0x44 the overlay image (made on first use, dropped by Init / Shutdown)
-    std::set<uint32_t> mMessageIds;                 // +0x48 0xc7, 0xc5: registered with the message server by Init
+    MessageIdSet mMessageIds;                 // +0x48 0xc7, 0xc5: registered with the message server by Init
     std::set<int32_t> mDirtyThumbnails;             // +0x50 thumbnail ids to rebuild (DoMessage 0xc7, CreateThumbnailTexture)
 };
 static_assert(sizeof(cTSUIPaintingService) == cTSUIPaintingService::kSize, "cTSUIPaintingService size");

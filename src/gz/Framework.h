@@ -4,8 +4,11 @@
 #include <list>
 #include <map>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 
+#include "game/owned.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/cRZCriticalSection.h"
 
@@ -29,18 +32,16 @@
 // removed ticking services until the outermost tick/idle pass ends (the removed service is kept
 // alive in the +0xc4 / +0xb4 lists meanwhile).
 
-// A counted reference as the framework's containers hold it: copying AddRefs (vtable slot 1),
-// destroying Releases (slot 2, noexcept as the original's frames are), and Assign() is the verified
-// RZUnknownSlot::Assign (0x142080).
-struct FwRef {
-    void *mObject;
-
-    FwRef() noexcept : mObject(nullptr) {}
+// A counted reference as the framework's containers hold it: copying AddRefs, destroying Releases (noexcept, as the
+// original's frames are), and Assign() is the verified RZUnknownSlot::Assign (0x142080). The objects are cIGZUnknown
+// faces of the interface the container is for (services, hooks, streams): Get<I>() gives that interface.
+struct FwRef : RZUnknownSlot {
+    FwRef() noexcept : RZUnknownSlot{nullptr} {}
     explicit FwRef(void *object);
     FwRef(const FwRef &other);
     FwRef &operator=(const FwRef &) = delete;
     ~FwRef() noexcept;
-    void Assign(void *object) { reinterpret_cast<RZUnknownSlot *>(this)->Assign(object); }
+    template <class Interface = cIGZUnknown> Interface *Get() const { return static_cast<Interface *>(mObject); }
 };
 static_assert(sizeof(FwRef) == 4, "FwRef layout");
 
@@ -63,8 +64,8 @@ public:
     static constexpr uint32_t kGlobalExitCode = 0x10c9384;   // g_ExitCode
 
     // ---- fields (offsets are of the whole object) ----
-    const void *mVTable;                   // +0x00 cIGZFrameWork
-    const void *mW32VTable;                // +0x04 cIGZFrameWorkW32
+    const void *mVptr;                     // +0x00 cIGZFrameWork
+    const void *mW32Vptr;                  // +0x04 cIGZFrameWorkW32
     uint8_t mCOM[0x70];                    // +0x08 embedded cGZCOM (its own class)
     uint32_t mRefCount;                    // +0x78
     std::list<FwRef> mHooks;               // +0x7c
@@ -75,25 +76,21 @@ public:
     std::list<FwRef> mTickList;            // +0xbc services called by OnTick, ordered by tick priority
     std::list<FwRef> mTickRemoved;         // +0xc4 removed during a tick pass, released when it ends
     uint8_t mTickEnabled;                  // +0xcc
-    uint8_t padCD[3];
     uint32_t mIdleInterval;                // +0xd0 ticks per idle pass, at least 1 (4 at construction)
     uint32_t mTickCounter;                 // +0xd4
     uint32_t mIdleCounter;                 // +0xd8
     uint8_t mInstall;                      // +0xdc what IsInstall returns (nothing in the code sets it)
-    uint8_t padDD[3];
     uint32_t mState;                       // +0xe0 startup/shutdown stage, 0..14
     uint8_t mServicesBusy;                 // +0xe4 the priority container is being copied or edited
     uint8_t mLookupBusy;                   // +0xe5 an id lookup or removal is in progress
     uint8_t mIdleBusy;                     // +0xe6 the idle list is being copied
     uint8_t mTickBusy;                     // +0xe7 the tick list is being copied
     uint8_t mHooksBusy;                    // +0xe8 the hook list is being copied
-    uint8_t padE9[3];
     int32_t mIdleNesting;                  // +0xec OnIdle passes in progress
     int32_t mTickNesting;                  // +0xf0 OnTick passes in progress
     cRZCriticalSection mLock;              // +0xf4 (8 bytes: vtable, block)
     uint8_t mCmdLine[0x54];                // +0xfc embedded cRZCmdLine (its own class)
     uint8_t mDeferQuit;                    // +0x150 set from Startup's second argument: Quit only records the request
-    uint8_t pad151[3];
     void *mDebugStream;                    // +0x154 raw pointer (GetDebugStream / SetDebugStream)
     FwRef mStdOut;                         // +0x158
     FwRef mStdErr;                         // +0x15c
@@ -101,19 +98,21 @@ public:
     int32_t mDebugLevel;                   // +0x164 (2 at construction)
     FwRef mExceptionNotification;          // +0x168 a cRZUnknown-layout object made at construction
     uint8_t mQuitPending;                  // +0x16c
-    uint8_t pad16D[3];
     uint32_t mQuitCode;                    // +0x170 (not initialised by the constructor)
     uint32_t mHInstance;                   // +0x174 GetModuleHandleA(NULL)
     void *mMainHWND;                       // +0x178
-    uint32_t pad17C;                       // +0x17c never written
+    // +0x17c is unused: the constructors of cGZFramework (0x1425d9) and cCTGFramework (0xc2ccdb) skip it and no code of
+    // either reads or writes it.
+    uint32_t mUnused17c;             // +0x17c
 };
 
 // The cIGZMessageTarget2 subobject of cCTGFramework (+0x180) and the two id sets that follow it (layout view).
 struct cCTGMessageTarget {
-    const void *mVTable;                       // +0x180
-    std::set<uint32_t> mMessageIds;            // +0x184 message ids the framework listens for (0xcd, 0xce)
+    const void *mVptr;                         // +0x180
+    MessageIdSet mMessageIds;            // +0x184 message ids the framework listens for (0xcd, 0xce)
     std::set<uint32_t> mManualServiceIds;      // +0x18c services whose running flag the start/stop messages drive
-    uint32_t pad194;                           // +0x194 never written
+    // +0x194 is unused, as +0x17c: cCTGFramework's constructor (0xc2ccdb) skips it and nothing reads or writes it.
+    uint32_t mUnused194;                 // +0x194
 };
 
 // Layout view of gz::cCTGFramework (no code: the functions are the class's).
@@ -166,3 +165,7 @@ bool __cdecl GZFrameWork_Shutdown();
 
 // 0x143782 (__cdecl, no arguments): Release and clear g_App, then g_Framework, then g_Framework2.
 void __cdecl ReleaseFrameworkGlobals();
+
+// The application pointer WinMain records for the message hook (0x10fdfe8).
+TS2_OWNED_STATIC(void *, 10fdfe8);
+inline void *&GlobalAppForMessageHook() { return ts2_rva_10fdfe8; }

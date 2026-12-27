@@ -15,9 +15,15 @@ extern "C" void __cdecl _Init_thread_header(int *target);
 extern "C" void __cdecl _Init_thread_footer(int *target);
 extern "C" __declspec(thread) int _Init_thread_epoch; // our CRT's statics epoch, not the image's TLS block (docs/standalone-shape.md, "Owned statics")
 
+// Our tables under C names (RZCOMDllDirectorShape.h, OwnVTable / OwnHooksVTable), emitted here with the constructors.
+#pragma comment(linker, "/alternatename:_ts2_cRZCOMDllDirector_vftable=??_7cRZCOMDllDirector@rz@@6BcIGZCOMDirector@@@")
+#pragma comment(linker, "/alternatename:_ts2_cRZCOMDllDirector_hooks_vftable=??_7cRZCOMDllDirector@rz@@6BcIGZFrameWorkHooks@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZCOMDirector_vftable=??_7cGZCOMDirector@rz@@6BcIGZCOMDirector@@@")
+#pragma comment(linker, "/alternatename:_ts2_cGZCOMDirector_hooks_vftable=??_7cGZCOMDirector@rz@@6BcIGZFrameWorkHooks@@@")
+
 namespace rz {
 
-cRZCOMDllDirector::cRZCOMDllDirector() : mRefCount(0), mField0C(0), mCOM(nullptr), mFramework(nullptr)
+cRZCOMDllDirector::cRZCOMDllDirector() : mRefCount(0), mDirectorId(0), mCOM(nullptr), mFramework(nullptr)
 {
     // 0x1adffa: the vtables, the two zeroed fields, the string at +0x10 (cRZString::Construct 0x144f5b), the two
     // pointers, the empty vector at +0x38 and the class map (0x1aa569: 8 buckets, max load 1.0), in member order.
@@ -33,7 +39,7 @@ cGZCOMDirector::cGZCOMDirector()
 {
     // 0x144897. The original reads the field through the folded getter 0x1457d0, inline; the branch is always taken
     // (the base constructor clears the field).
-    if (mCOM == nullptr) mCOM = static_cast<cIGZFrameWork *>(GetServiceObject())->GetCOMObject();
+    if (mCOM == nullptr) mCOM = RZFramework()->GetCOMObject();
 }
 
 cRZCOMDllDirector *__fastcall cRZCOMDllDirectorAdapters::Construct(void *memory, void *)
@@ -60,7 +66,7 @@ cGZCOMDirector *__fastcall cGZCOMDirectorAdapters::Construct(void *memory, void 
 
 // 0x14491b. The guard at 0x10c93f4 and the thread's epoch: the fast path is taken when the guard is not
 // above the thread's epoch (our CRT's _Init_thread_epoch). The director is built in place: our class.
-cGZCOMDirector *GetCOMDirector()
+rz::cGZCOMDirector *GetCOMDirector()
 {
     void *object = &ts2_rva_10c9390;
     int *guard = &ts2_rva_10c93f4;
@@ -73,7 +79,7 @@ cGZCOMDirector *GetCOMDirector()
             _Init_thread_footer(guard);
         }
     }
-    return static_cast<cGZCOMDirector *>(object);
+    return static_cast<rz::cGZCOMDirector *>(object);
 }
 
 void DestroyCOMDirector()

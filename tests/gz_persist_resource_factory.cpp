@@ -14,6 +14,8 @@
 #include "game/vtable.h"
 #include "gz/cGZPersistResourceFactory.h"
 #include "hook/hooks.h"
+#include "shape.h"
+#include "vt_pairs.h"
 
 #include <Windows.h>
 
@@ -38,7 +40,7 @@ void *gCreated = nullptr;
 void *gSerial = nullptr;
 uint32_t gRet = 0;
 // Behaviour switches, set per iteration (the same for both sides).
-bool gCreateOk, gReadOk, gCreatedQiOk, gRecordQiOk, gRecordQiWrites;
+bool gCreateOk, gReadOk, gCreatedQiOk, gRecordQiOk;
 
 uint32_t Addr(const void *p)
 {
@@ -161,7 +163,7 @@ bool __fastcall RecordQi(void *self, void *, uint32_t riid, void **ppv)
     Note(30, self);
     Arg(riid);
     OutArg(ppv);
-    if (gRecordQiOk && gRecordQiWrites) *ppv = gSerial;
+    if (gRecordQiOk) *ppv = gSerial;
     return gRecordQiOk;
 }
 
@@ -336,7 +338,8 @@ void RandomBehaviour(std::mt19937 &rng)
     gReadOk = rng() % 4 != 0;
     gCreatedQiOk = rng() % 3 != 0;
     gRecordQiOk = rng() % 4 != 0;
-    gRecordQiWrites = rng() % 4 != 0; // not writing leaves the original's stack slot, which holds `this`
+    // Narrowed: the record's QueryInterface always writes its out pointer when it answers true. The original's out slot is an
+    // uninitialised stack word, and no record answers true without writing it.
 }
 
 uint32_t PickIid(std::mt19937 &rng)
@@ -351,11 +354,18 @@ using Fn5 = bool(__thiscall *)(void *, void *, uint32_t, void **, uint32_t, uint
 using Fn5T = bool(__thiscall *)(void *, uint32_t, uint32_t, void **, uint32_t, uint32_t);
 using FnIo = bool(__thiscall *)(void *, void *, void *);
 
+// The vtable words after a build or teardown: the game's 0xe603e4 and ours (a vtable pair, tests/vt_pairs.cpp).
+bool SameTable(const void *original, const void *ours)
+{
+    return vtpair::WordAt(original) == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress(cGZPersistResourceFactory::kVTable))) &&
+           vtpair::Same(vtpair::WordAt(original), vtpair::WordAt(ours));
+}
+
 bool SameLock(const cRZCriticalSection &a, const cRZCriticalSection &b)
 {
     auto *ca = reinterpret_cast<const CRITICAL_SECTION *>(a.mBlock);
     auto *cb = reinterpret_cast<const CRITICAL_SECTION *>(b.mBlock);
-    return a.mVTable == b.mVTable && a.mBlock->lockCount == b.mBlock->lockCount && ca->RecursionCount == cb->RecursionCount
+    return vtpair::Same(vtpair::WordAt(&a), vtpair::WordAt(&b)) && a.mBlock->lockCount == b.mBlock->lockCount && ca->RecursionCount == cb->RecursionCount
         && ca->LockCount == cb->LockCount;
 }
 
@@ -371,10 +381,10 @@ DIFF_TEST(cGZPersistResourceFactory_Construct, 0x9b6010)
         auto *a = reinterpret_cast<cGZPersistResourceFactory *>(ba);
         auto *b = reinterpret_cast<cGZPersistResourceFactory *>(bb);
         void *ra = orig(a);
-        void *rb = b->Construct();
+        void *rb = cGZPersistResourceFactoryAdapters::Construct(bb, nullptr);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct returned the wrong object");
-        if (a->mVTable != b->mVTable || a->mRefCount != b->mRefCount || a->mVTable != GameAddress(cGZPersistResourceFactory::kVTable)
+        if (!SameTable(a, b) || a->mRefCount != b->mRefCount
             || a->mRefCount != 0 || !SameLock(a->mLock, b->mLock) || std::memcmp(ba + 0x10, bb + 0x10, 0x10) != 0)
             ctx.Fail("Construct state differs");
         a->mLock.Destruct();
@@ -395,8 +405,8 @@ DIFF_TEST(cGZPersistResourceFactory_Destruct, 0x9b6040)
         construct(a);
         construct(b);
         // Anything in the vtable fields must be overwritten.
-        a->mVTable = b->mVTable = reinterpret_cast<void *>(0x1234);
-        a->mLock.mVTable = b->mLock.mVTable = reinterpret_cast<void *>(0x5678);
+        shape::VTableAt(a, 0) = shape::VTableAt(b, 0) = reinterpret_cast<void **>(0x1234);
+        shape::VTableAt(&a->mLock, 0) = shape::VTableAt(&b->mLock, 0) = reinterpret_cast<void **>(0x5678);
         auto *blockA = a->mLock.mBlock;
         auto *blockB = b->mLock.mBlock;
         difftest::FreeRecorder recA;
@@ -404,12 +414,12 @@ DIFF_TEST(cGZPersistResourceFactory_Destruct, 0x9b6040)
         recA.Stop();
         bool freedA = recA.Freed(blockA);
         difftest::FreeRecorder recB;
-        b->Destruct();
+        b->cGZPersistResourceFactory::~cGZPersistResourceFactory();
         recB.Stop();
         bool freedB = recB.Freed(blockB);
         ++ctx.cases;
-        if (a->mVTable != b->mVTable || a->mVTable != GameAddress(cGZPersistResourceFactory::kVTable)
-            || a->mLock.mVTable != b->mLock.mVTable || a->mRefCount != b->mRefCount || freedA != freedB || !freedB)
+        if (!SameTable(a, b)
+            || !vtpair::Same(vtpair::WordAt(&a->mLock), vtpair::WordAt(&b->mLock)) || a->mRefCount != b->mRefCount || freedA != freedB || !freedB)
             ctx.Fail("Destruct state differs (freed: original %d, ours %d)", freedA, freedB);
     }
 }
@@ -425,8 +435,8 @@ DIFF_TEST(cGZPersistResourceFactory_DeletingDestructor, 0x9b6080)
         auto *b = static_cast<cGZPersistResourceFactory *>(::operator new(sizeof(cGZPersistResourceFactory)));
         construct(a);
         construct(b);
-        a->mVTable = b->mVTable = reinterpret_cast<void *>(0x1234);
-        a->mLock.mVTable = b->mLock.mVTable = reinterpret_cast<void *>(0x5678);
+        shape::VTableAt(a, 0) = shape::VTableAt(b, 0) = reinterpret_cast<void **>(0x1234);
+        shape::VTableAt(&a->mLock, 0) = shape::VTableAt(&b->mLock, 0) = reinterpret_cast<void **>(0x5678);
         auto *blockA = a->mLock.mBlock;
         auto *blockB = b->mLock.mBlock;
         difftest::FreeRecorder recA;
@@ -435,7 +445,7 @@ DIFF_TEST(cGZPersistResourceFactory_DeletingDestructor, 0x9b6080)
         bool objFreedA = recA.Freed(a);
         bool lockFreedA = recA.Freed(blockA);
         difftest::FreeRecorder recB;
-        auto *rb = b->DeletingDestructor(flags);
+        auto *rb = cGZPersistResourceFactoryAdapters::DeletingDestructor(b, nullptr, flags);
         recB.Stop();
         bool objFreedB = recB.Freed(b);
         bool lockFreedB = recB.Freed(blockB);
@@ -445,8 +455,8 @@ DIFF_TEST(cGZPersistResourceFactory_DeletingDestructor, 0x9b6080)
             ctx.Fail("flags %u: freed object original %d ours %d, lock block original %d ours %d", flags, objFreedA, objFreedB,
                      lockFreedA, lockFreedB);
         if (!(flags & 1)) {
-            if (a->mVTable != b->mVTable || a->mVTable != GameAddress(cGZPersistResourceFactory::kVTable)
-                || a->mLock.mVTable != b->mLock.mVTable)
+            if (!SameTable(a, b)
+                || !vtpair::Same(vtpair::WordAt(&a->mLock), vtpair::WordAt(&b->mLock)))
                 ctx.Fail("flags %u: vtables differ after destruction", flags);
             ::operator delete(a, sizeof(*a));
             ::operator delete(b, sizeof(*b));
@@ -467,7 +477,7 @@ DIFF_TEST(cGZPersistResourceFactory_QueryInterface, 0x9b61d0)
         Build(sw, ctx, seed, refs);
         Outcome oa = Run(sw, [&](World &w) { return uint32_t(orig(w.self, riid, reinterpret_cast<void **>(w.out)) & 1); });
         Build(sw, ctx, seed, refs);
-        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->QueryInterface(riid, reinterpret_cast<void **>(w.out))); });
+        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->cGZPersistResourceFactory::QueryInterface(riid, reinterpret_cast<void **>(w.out))); });
         Compare(ctx, "QueryInterface", seed, oa, ob, 0xff);
     }
 }
@@ -485,7 +495,7 @@ DIFF_TEST(cGZPersistResourceFactory_AddRef, 0x9b60b0)
         Build(sw, ctx, seed, refs);
         Outcome oa = Run(sw, [&](World &w) { return orig(w.self); });
         Build(sw, ctx, seed, refs);
-        Outcome ob = Run(sw, [&](World &w) { return Self(w)->AddRef(); });
+        Outcome ob = Run(sw, [&](World &w) { return Self(w)->cGZPersistResourceFactory::AddRef(); });
         Compare(ctx, "AddRef", seed, oa, ob);
         if (ob.ret != refs + 1u) ctx.Fail("AddRef seed %u: result is not count + 1", seed);
     }
@@ -504,7 +514,7 @@ DIFF_TEST(cGZPersistResourceFactory_Release, 0x9b6290)
         Build(sw, ctx, seed, refs);
         Outcome oa = Run(sw, [&](World &w) { return orig(w.self); });
         Build(sw, ctx, seed, refs);
-        Outcome ob = Run(sw, [&](World &w) { return Self(w)->Release(); });
+        Outcome ob = Run(sw, [&](World &w) { return Self(w)->cGZPersistResourceFactory::Release(); });
         Compare(ctx, "Release", seed, oa, ob);
     }
 }
@@ -523,7 +533,7 @@ DIFF_TEST(cGZPersistResourceFactory_CreateInstance, 0x9b60e0)
         Build(sw, ctx, seed, 1);
         Outcome oa = Run(sw, [&](World &w) { return uint32_t(orig(w.self, w.rec, riid, reinterpret_cast<void **>(w.out), a4, a5) & 1); });
         Build(sw, ctx, seed, 1);
-        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->CreateInstance(w.rec, riid, reinterpret_cast<void **>(w.out), a4, a5)); });
+        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->cGZPersistResourceFactory::CreateInstance(reinterpret_cast<ifaces::cIGZPersistDBRecord *>(w.rec), riid, reinterpret_cast<void **>(w.out), a4, a5)); });
         Compare(ctx, "CreateInstance", seed, oa, ob, 0xff);
     }
 }
@@ -540,7 +550,7 @@ DIFF_TEST(cGZPersistResourceFactory_CreateInstance2, 0x9b61b0)
         Build(sw, ctx, seed, 1);
         Outcome oa = Run(sw, [&](World &w) { return uint32_t(orig(w.self, type, riid, reinterpret_cast<void **>(w.out), a4, a5) & 1); });
         Build(sw, ctx, seed, 1);
-        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->CreateInstance2(type, riid, reinterpret_cast<void **>(w.out), a4, a5)); });
+        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->cGZPersistResourceFactory::CreateInstanceByType(type, riid, reinterpret_cast<void **>(w.out), a4, a5)); });
         Compare(ctx, "CreateInstance2", seed, oa, ob, 0xff);
     }
 }
@@ -557,7 +567,8 @@ DIFF_TEST(cGZPersistResourceFactory_Read, 0x9b6200)
         Build(sw, ctx, seed, 1);
         Outcome oa = Run(sw, [&](World &w) { return uint32_t(orig(w.self, res ? reinterpret_cast<void *>(res) : w.cre, w.rec) & 1); });
         Build(sw, ctx, seed, 1);
-        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->Read(res ? reinterpret_cast<void *>(res) : w.cre, w.rec)); });
+        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->cGZPersistResourceFactory::Read(reinterpret_cast<cIGZUnknown *>(res ? reinterpret_cast<void *>(res) : w.cre),
+                                                                                           reinterpret_cast<cIGZUnknown *>(w.rec))); });
         Compare(ctx, "Read", seed, oa, ob, 0xff);
     }
 }
@@ -574,7 +585,8 @@ DIFF_TEST(cGZPersistResourceFactory_Write, 0x9b62d0)
         Build(sw, ctx, seed, 1);
         Outcome oa = Run(sw, [&](World &w) { return uint32_t(orig(w.self, res ? reinterpret_cast<void *>(res) : w.cre, w.rec) & 1); });
         Build(sw, ctx, seed, 1);
-        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->Write(res ? reinterpret_cast<void *>(res) : w.cre, w.rec)); });
+        Outcome ob = Run(sw, [&](World &w) { return uint32_t(Self(w)->cGZPersistResourceFactory::Write(reinterpret_cast<cIGZUnknown *>(res ? reinterpret_cast<void *>(res) : w.cre),
+                                                                                            reinterpret_cast<cIGZUnknown *>(w.rec))); });
         Compare(ctx, "Write", seed, oa, ob, 0xff);
     }
 }

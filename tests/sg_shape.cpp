@@ -18,7 +18,8 @@
 // 800+, the material manager's slots 22 / 35, its variant iterators 810+ and variants 813+), 0xa5f840 (slot 54: the
 // subset bindings' range) with the binding iterator (0xa5bea0 constructor, 0xa5be80 copy, 0xa5d0f0 Clone, 0xa5d1e0 Get,
 // 0xa5c1e0 destructor, 0xa5c4e0 deleting destructor, pool allocate 0xa5c1f0 and free 0xa5c220 over the test page of
-// BindingPool); and directly, SG_Shape_NameCell: 0xaed300 (a name's cell, also reached through slots 45 and 54).
+// BindingPool), and the slots behind them: 0xa5f5b0 (34, a material bound), 0xa5cad0, 0xa5cb10, 0xa5f180 and 0xa5f1c0
+// (36-39, a subset's render groups), 0xa5f7d0 (40, a subset's word) and 0xa5d430 (47 / 48, a level's part); and directly, SG_Shape_NameCell: 0xaed300 (a name's cell, also reached through slots 45 and 54).
 //
 //   SG_Shape_Factory   new shapes: their words, counts, the answers of QueryInterface and IsKindOf, release.
 //   SG_Shape_Parts     parts added (slot 41) to random levels, materials bound, groups and words set, then clones
@@ -49,7 +50,7 @@
 #include "ts_services_fixture.h"
 
 #include "sg/cMaterialManager.h"
-#include "gz/cInputDeviceMap.h" // nGZEvent::cIEventBody
+#include "gz/cInputDeviceMap.h" // nGZEvent::cIEventHeader
 #include "rz/RZMemory.h"
 #include "sg/cShape.h"
 #include "sg/cSubsetBindingIterator.h"
@@ -332,7 +333,7 @@ uint32_t MaterialInfoOf(Fake &, const uint32_t *a)
     *info = {};
     const uint32_t i = a[1] - 0x40;
     if (i < w.materialCount) {
-        info->nameHash = P(w.materialNames[i].c_str());
+        info->name = w.materialNames[i].c_str();
         info->references = 1;
     }
     return a[0];
@@ -394,7 +395,7 @@ using GameInts = GameHeap<int32_t>;
 // leaves as the stack held them (its size and flag are noted).
 uint32_t ShapeListenerEvent(Fake &self, const uint32_t *a)
 {
-    const auto *body = reinterpret_cast<const nGZEvent::cIEventBody *>(uintptr_t(a[2]));
+    const auto *body = reinterpret_cast<const nGZEvent::cIEventHeader *>(uintptr_t(a[2]));
     if (body && body->GetEventType() == 0x2c27f3de) {
         drawfx::Note("heard flag body", {body->GetSize(), body->GetBodySize(), *(reinterpret_cast<const uint8_t *>(body) + 4)});
         return 0;
@@ -622,7 +623,7 @@ void NoteShape(const char *label, unsigned index)
         c.words.push_back(name.mName.cell.mValue);
         c.words.push_back(uint32_t(name.mLod));
         uint32_t cell = 0; // slot 55 answers the name at the level (counted; the shapes' release is what the tests compare)
-        n->GetPartNameAtLod(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cell)), uint32_t(name.mLod));
+        n->GetPartNameAtLod(reinterpret_cast<OwnedCell *>(&cell), name.mLod);
         c.words.push_back(cell);
     }
     drawfx::gLog.push_back(std::move(c));
@@ -752,8 +753,12 @@ void DrawShown(cIShape *n, std::mt19937 &rng)
     uint32_t posA = rng() % 4 == 0 ? 0 : 0x4000 + (rng() % 8) * 4, posB = rng() % 4 == 0 ? 0 : 0x8000 + (rng() % 8) * 4;
     void *sink = &w.sink;
     const uint32_t a = rng() % 100, d = rng() % 100, f = rng() % 100;
-    n->QueuePartDraw(a, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&posA)), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&posB)), d,
-              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sink)), f);
+    const uint32_t *words = reinterpret_cast<const uint32_t *>(uintptr_t(posA));
+    const float *weights = reinterpret_cast<const float *>(uintptr_t(posB));
+    n->QueuePartDraw(a, &words, &weights, reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(uintptr_t(d)),
+                     reinterpret_cast<cIDisplayList *const *>(&sink), f);
+    posA = uint32_t(reinterpret_cast<uintptr_t>(words));
+    posB = uint32_t(reinterpret_cast<uintptr_t>(weights));
     drawfx::Note("positions", {posA, posB});
 }
 
@@ -806,18 +811,18 @@ const char *RandomSubset(std::mt19937 &rng)
     return names[rng() % 7];
 }
 
-uint32_t TextSum(uint32_t text)
+uint32_t TextSum(const char *text)
 {
     uint32_t sum = 0;
-    for (const char *c = reinterpret_cast<const char *>(uintptr_t(text)); c && *c; ++c) sum = sum * 31 + uint8_t(*c);
+    for (const char *c = text; c && *c; ++c) sum = sum * 31 + uint8_t(*c);
     return sum;
 }
 
 void NoteBinding(const char *label, cISubsetBindingIterator *it)
 {
-    cSubsetBinding b{0x5e5e5e5e, 0x5e5e5e5e, 0x5e5e5e5e, 0x5e5e5e5e};
+    cSubsetBinding b{reinterpret_cast<const char *>(uintptr_t(0x5e5e5e5e)), 0x5e5e5e5e, 0x5e5e5e5e, 0x5e5e5e5e};
     const cSubsetBinding *r = it->Get(&b);
-    drawfx::Note(label, {uint8_t(r == &b), uint8_t(b.mName != 0), TextSum(b.mName), b.mMaterial, b.mMask, b.mWord});
+    drawfx::Note(label, {uint8_t(r == &b), uint8_t(b.mName != nullptr), TextSum(b.mName), b.mMaterial, b.mMask, b.mWord});
 }
 
 // Slot 45 (0xa5d9c0): its result is the last part's material count with parts, zero with none and a null subset, and
@@ -832,7 +837,7 @@ void Prepare(cIShape *n, const char *subset)
         for (const auto &b : s->mBindings) bound |= b.first.cell.mValue == cell;
     }
     const bool defined = !subset || (bound && !s->mParts.empty());
-    drawfx::Note("prepare variants", {uint8_t(subset != nullptr), TextSum(P(subset)), uint8_t(bound), uint8_t(defined)});
+    drawfx::Note("prepare variants", {uint8_t(subset != nullptr), TextSum(subset), uint8_t(bound), uint8_t(defined)});
     const uint32_t r = n->PrepareSubsetVariants(subset);
     drawfx::Note("prepared", defined ? r : 0xdddddddd);
 }
@@ -847,8 +852,8 @@ void WalkBindings(cIShape *n, const char *subset)
     cISubsetBindingIterator *range[3] = {reinterpret_cast<cISubsetBindingIterator *>(uintptr_t(0x5e5e5e5e)),
                                          reinterpret_cast<cISubsetBindingIterator *>(uintptr_t(0x5e5e5e5e)),
                                          reinterpret_cast<cISubsetBindingIterator *>(uintptr_t(0x5e5e5e5e))};
-    const uint32_t r = n->GetSubsetBindings(range, subset);
-    drawfx::Note("bindings", {uint8_t(subset != nullptr), TextSum(P(subset)), uint8_t(r == P(range)),
+    const uint32_t r = P(n->GetSubsetBindings(range, subset));
+    drawfx::Note("bindings", {uint8_t(subset != nullptr), TextSum(subset), uint8_t(r == P(range)),
                               drawfx::Ptr(range[0]), drawfx::Ptr(range[1]), drawfx::Ptr(range[2]), CountWord(range[0]),
                               CountWord(range[1]), CountWord(range[2])});
     NotePool();
@@ -946,15 +951,15 @@ void Operate(std::mt19937 &rng)
     }
     case 9: {
         const int32_t lod = RandomLod(rng);
-        const uint32_t a = n->PartObjectAtLod(lod);
-        const uint32_t b = n->PartObjectAtLod2(lod);
+        const uint32_t a = uint32_t(reinterpret_cast<uintptr_t>(n->PartObjectAtLod(lod)));
+        const uint32_t b = uint32_t(reinterpret_cast<uintptr_t>(n->PartObjectAtLod2(lod)));
         drawfx::Note("part of level", {uint32_t(lod), a, b});
         break;
     }
     case 10: {
         // The caller's vector lives on the game's heap, as the game's do, and grows there on both sides (no reserve).
         std::vector<int32_t, GameInts> levels(rng() % 4, 7);
-        n->GetPartLods(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&levels)));
+        n->GetPartLods(reinterpret_cast<ShapeLodVector *>(&levels));
         drawfx::Note("levels", uint32_t(levels.size()));
         for (const int32_t level : levels) drawfx::Note("level", uint32_t(level));
         break;
@@ -969,7 +974,7 @@ void Operate(std::mt19937 &rng)
     case 12: { // slot 55, 0xa5e1d0
         uint32_t cell = 0;
         const int32_t lod = RandomLod(rng);
-        n->GetPartNameAtLod(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cell)), uint32_t(lod));
+        n->GetPartNameAtLod(reinterpret_cast<OwnedCell *>(&cell), lod);
         drawfx::Note("part name cell", {uint32_t(lod), cell});
         break;
     }
@@ -1023,12 +1028,12 @@ void Operate(std::mt19937 &rng)
         const uint32_t count = rng() % 7;
         for (uint32_t i = 0; i < count; ++i) levels[i] = RandomLod(rng);
         drawfx::Note("set levels", count);
-        n->SetLods(count, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(levels)));
+        n->SetLods(count, levels);
         break;
     }
     case 23: { // slot 53, 0xa5cfd0: the name of a subset's material
         const unsigned s = rng() % 4;
-        const char *name = reinterpret_cast<const char *>(uintptr_t(n->MaterialNameOf(kSubsets[s])));
+        const char *name = n->MaterialNameOf(kSubsets[s]);
         uint32_t sum = 0;
         for (const char *c = name; c && *c; ++c) sum = sum * 31 + uint8_t(*c);
         drawfx::Note("material name", {s, uint8_t(name != nullptr), sum});
@@ -1041,7 +1046,7 @@ void Operate(std::mt19937 &rng)
     case 25: { // slot 60, 0xa5d4f0: a box grown by the first part's boxes
         float box[6];
         RandomBox(rng, box);
-        n->GrowBoxByParts(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(box)));
+        n->GrowBoxByParts(reinterpret_cast<nGZCompGeom::BoundBox *>(box));
         NoteBox("grown by bounds", box);
         break;
     }
@@ -1057,8 +1062,9 @@ void Operate(std::mt19937 &rng)
             for (unsigned k = 0; k < 4; ++k) t[3 + k] = r[k];
         }
         const uint32_t count = rng() % 5;
-        n->GrowBoxByPartsMoved(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(box)), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(base)),
-                  count, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rigids)));
+        n->GrowBoxByPartsMoved(reinterpret_cast<nGZCompGeom::BoundBox *>(box),
+                               reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(base), count,
+                               reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(rigids));
         NoteBox("grown through rigids", box);
         break;
     }
@@ -1088,7 +1094,7 @@ void Operate(std::mt19937 &rng)
         const char *const materials[] = {"skin_txmt", "*grp!hair_txmt", "", "glass"};
         const unsigned m = rng() % 4;
         drawfx::Note("bind all", m);
-        n->BindMaterialToAllSubsets(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(materials[m])));
+        n->BindMaterialToAllSubsets(materials[m]);
         break;
     }
     case 30: { // slot 45, 0xa5d9c0 (-> 0xaeaf30, 0xaed300): the draw variants of a subset's material, or of every material
@@ -1183,7 +1189,7 @@ void AfterRead(cIShape *n, std::mt19937 &rng)
     drawfx::Note("update levels", uint32_t(safe));
     if (safe && rng() % 2) n->UpdateLods();
     const unsigned subset = rng() % 4;
-    const char *name = reinterpret_cast<const char *>(uintptr_t(n->MaterialNameOf(kSubsets[subset])));
+    const char *name = n->MaterialNameOf(kSubsets[subset]);
     uint32_t sum = 0;
     for (const char *c = name; c && *c; ++c) sum = sum * 31 + uint8_t(*c);
     drawfx::Note("material name", {subset, uint8_t(name != nullptr), sum});
@@ -1319,7 +1325,7 @@ DIFF_TEST(SG_Shape_NameCell, 0xaed300)
             const char *text = texts[rng() % 6];
             ServiceCell cell{0x5e5e5e5e};
             const ServiceCell *r = make(&cell, text);
-            drawfx::Note("cell", {uint8_t(text != nullptr), TextSum(P(text)), uint8_t(r == &cell), cell.mValue});
+            drawfx::Note("cell", {uint8_t(text != nullptr), TextSum(text), uint8_t(r == &cell), cell.mValue});
             if (cell.mValue != 0xffffffffu && rng() % 4) cell.Close();
         }
         sgfx::gPool.NoteCounts();

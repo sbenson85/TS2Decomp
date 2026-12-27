@@ -17,6 +17,7 @@
 #include "gz/cAbstractBehaviorTypeMT.h"
 #include "gz/cIGZMessageTarget.h"
 #include "gz/cIGZSystemService.h"
+#include "gz/cIGZWinProcFilterW32.h"
 #include "rz/cRZString.h"
 #include "simantics/cTSBehaviorTree.h" // RefPtrVector
 
@@ -25,16 +26,39 @@
 
 class cIGZString;
 
+// The Win32 types the window's declarations name, declared as <windows.h> declares them (STRICT handles; the Win32
+// widths of WPARAM, LPARAM and LRESULT), so this header, which the event headers include, stays free of <windows.h>.
+// The .cpp files include <windows.h> after it, and a mismatch would not compile there.
+struct HWND__;
+struct HDC__;
+struct HBRUSH__;
+struct HMONITOR__;
+struct HINSTANCE__;
+struct tagRECT;
+struct tagTRACKMOUSEEVENT;
+typedef HWND__ *HWND;
+typedef HDC__ *HDC;
+typedef HBRUSH__ *HBRUSH;
+typedef HMONITOR__ *HMONITOR;
+typedef HINSTANCE__ *HMODULE;
+typedef int BOOL;
+typedef unsigned int UINT;
+typedef unsigned int WPARAM;
+typedef long LPARAM;
+typedef long LRESULT;
+
+// The window's statics. They stay the game's storage in hooked builds (game/owned.h): the differential test compares
+// the original's and ours at their image addresses (tests/gz_canvas_w32.cpp, kStatics and kTrackCell), and slot 14
+// answers an unknown event with the record's address, which the test compares with the original slot's answer.
 #include "game/owned.h"
-TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c9708); // GetEventManager's cache
-// Show's saved state (the flag and the rectangle) and PlaceOnMonitor's title bar offset.
-TS2_OWNED_STATIC(bool, 10c96dc);
-TS2_OWNED_STATIC(int32_t, 10c96e0)[4]; // a RECT
-TS2_OWNED_STATIC(int32_t, 10c96f0);
-// TrackMouseLeave's TrackMouseEvent pointer (looked up once) and its thread-safe-statics guard.
-TS2_OWNED_STATIC(void *, 10c96f4);
-TS2_OWNED_STATIC(int, 10c96f8);
-TS2_OWNED_STATIC(const nGZEvent::cEventAttribute, febc60); // slot 14's record for an unknown event
+using cCanvasTrackMouseEventFn = BOOL(__stdcall *)(tagTRACKMOUSEEVENT *request);
+TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10c9708);       // GetEventManager's cache
+TS2_OWNED_STATIC(bool, 10c96dc);                                   // Show: a rectangle is saved
+TS2_OWNED_STATIC(tagRECT, 10c96e0);                                // Show: the window rectangle saved
+TS2_OWNED_STATIC(int32_t, 10c96f0);                                // PlaceOnMonitor: the title bar height (0: unmeasured)
+TS2_OWNED_STATIC(cCanvasTrackMouseEventFn, 10c96f4);               // TrackMouseLeave: TrackMouseEvent (looked up once)
+TS2_OWNED_STATIC(int, 10c96f8);                                    // and its thread-safe-statics guard
+TS2_OWNED_STATIC(const nGZEvent::cEventAttribute, febc60);         // slot 14's record for an unknown event
 
 namespace nGZGraphic4 {
 
@@ -49,19 +73,17 @@ struct cCanvasSize {
     int32_t mWidth, mHeight;
 };
 
-// A display monitor as slot 20 takes it: its slot 4 writes the monitor's rectangle.
+// A display monitor as slot 20 takes it (a cDisplayMonitorW32, src/gz/cDisplayMonitorW32.h): slot 4 writes the
+// monitor's work area.
 class cICanvasMonitor : public cIGZUnknown {
 public:
-    virtual void Slot3() = 0;
-    virtual cCanvasRect *GetRect(cCanvasRect *out) = 0; // 4
+    virtual const char *GetDeviceName() = 0;                // 3
+    virtual cCanvasRect *GetWorkRect(cCanvasRect *out) = 0; // 4: returns out
 };
 
-// A window message hook (the objects slot 43 keeps): its slot 3 sees every message first. When it sets *handled, the
-// window procedure returns what it returned (the message's LRESULT); *handled is not cleared before the call.
-class cICanvasMessageHook : public cIGZUnknown {
-public:
-    virtual int32_t OnWindowMessage(void *hwnd, uint32_t message, uint32_t wParam, int32_t lParam, bool *handled) = 0; // 3
-};
+// A window message hook (the objects slot 43 keeps) is a cIGZWinProcFilterW32: its slot 3 sees every message first.
+// When it sets *handled, the window procedure returns what it returned; *handled is not cleared before the call.
+using cICanvasMessageHook = ::cIGZWinProcFilterW32;
 
 // The interface: the behaviour's slots 3-14 and the window slots 15-43, then the deleting destructor (44).
 class cICanvasW32Behavior : public nGZEvent::cIAbstractBehavior {
@@ -73,7 +95,7 @@ public:
     virtual void SetMinSize(int32_t width, int32_t height) = 0;         // 19 (0x157190)
     virtual void PlaceOnMonitor(cICanvasMonitor *monitor) = 0;          // 20 (0x1555b0)
     virtual uint32_t SetPowerFlags(uint32_t flags) = 0;                 // 21 (0x157070): the previous execution state
-    virtual void *SetActive(bool active) = 0;                           // 22 (0x156ee0)
+    virtual HWND SetActive(bool active) = 0;                            // 22 (0x156ee0): the previously active window
     virtual void LockPaint() = 0;                                       // 23 (0x1561a0)
     virtual void UnlockPaint() = 0;                                     // 24 (0x157720)
     virtual void Repaint() = 0;                                         // 25 (0x157750)
@@ -89,17 +111,16 @@ public:
     virtual bool IsCaptionless() = 0;                                   // 35 (0x156120)
     virtual bool IsPaintUnlocked() = 0;                                 // 36 (0x156190)
     virtual void SetFullscreen(bool fullscreen) = 0;                    // 37 (0x1570a0)
-    virtual void SetFlag19(bool value) = 0;                             // 38 (0x155460)
-    virtual bool GetFlag18() = 0;                                       // 39 (shared 0x156110)
-    virtual void *GetHwnd() = 0;                                        // 40 (shared 0x155e40)
+    virtual void SetInputOff(bool off) = 0;                             // 38 (0x155460): no mouse or key events
+    virtual bool IsFullscreen() = 0;                                    // 39 (shared 0x156110)
+    virtual HWND GetHwnd() = 0;                                         // 40 (shared 0x155e40)
     virtual uint16_t GetWindowClass() = 0;                              // 41 (0x1556b0)
-    virtual void *GetMonitor() = 0;                                     // 42 (0x154f10)
+    virtual HMONITOR GetMonitor() = 0;                                  // 42 (0x154f10): the monitor the window is on
     virtual bool SetMessageHook(cICanvasMessageHook *hook, bool add) = 0; // 43 (0x154f20, ret 8)
     virtual ~cICanvasW32Behavior() = default;                           // 44: the deleting destructor (0x154d40)
 };
 
 struct cCanvasW32Traits {
-    static constexpr uint32_t kEventManagerCell = 0x10c9708;
     static const nGZEvent::cEventAttribute &MissingAttributeRecord() { return ts2_rva_febc60; }
     static nGZEvent::cIConnectionManager *&EventManagerCell() { return ts2_rva_10c9708; }
     // 0x156a70 (cdecl): the registry, built on first use (id 0: nothing stored). Not inlined: tests stand in for it.
@@ -138,7 +159,7 @@ public:
     uint32_t AddRef() override;                              // shared 0x146a20
     uint32_t Release() override;                             // 0x156d00
 
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x155e50
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x155e50
 
     // ---- the window slots ----
     void Show(int32_t flags, bool restore) override;
@@ -148,7 +169,7 @@ public:
     void SetMinSize(int32_t width, int32_t height) override;
     void PlaceOnMonitor(cICanvasMonitor *monitor) override;
     uint32_t SetPowerFlags(uint32_t flags) override;
-    void *SetActive(bool active) override;
+    HWND SetActive(bool active) override;
     void LockPaint() override;
     void UnlockPaint() override;
     void Repaint() override;
@@ -164,11 +185,11 @@ public:
     bool IsCaptionless() override;
     bool IsPaintUnlocked() override;
     void SetFullscreen(bool fullscreen) override;
-    void SetFlag19(bool value) override;
-    bool GetFlag18() override;
-    void *GetHwnd() override;
+    void SetInputOff(bool off) override;
+    bool IsFullscreen() override;
+    HWND GetHwnd() override;
     uint16_t GetWindowClass() override;
-    void *GetMonitor() override;
+    HMONITOR GetMonitor() override;
     bool SetMessageHook(cICanvasMessageHook *hook, bool add) override;
 
     // ---- cIGZSystemService (+8) ----
@@ -189,13 +210,12 @@ public:
     uint32_t mStyleFlags;     // +0x10: the Show flags (1 sizable border/thick frame, 2 ..., 8 caption), init 0xb
     uint32_t mPowerFlags;     // +0x14: bit 1 keeps the display awake, bit 3 repaints on ticks, init 10
     bool mFullscreen;         // +0x18
-    bool mFlag19;             // +0x19: input off (no mouse or key events)
-    bool mFlag1A;             // +0x1a: in a size / move drag (WM_ENTERSIZEMOVE until its end)
-    bool mFlag1B;             // +0x1b: sized during the drag
-    bool mFlag1C;             // +0x1c: moved during the drag
-    bool mFlag1D;             // +0x1d: the mouse's leaving is tracked (TrackMouseEvent asked)
+    bool mInputOff;           // +0x19: input off (no mouse or key events)
+    bool mInSizeMove;         // +0x1a: in a size / move drag (WM_ENTERSIZEMOVE until its end)
+    bool mSizedInDrag;        // +0x1b: sized during the drag
+    bool mMovedInDrag;        // +0x1c: moved during the drag
+    bool mLeaveTracked;       // +0x1d: the mouse's leaving is tracked (TrackMouseEvent asked)
     bool mPaintPending;       // +0x1e
-    uint8_t mRaw1F;           // +0x1f: left as the allocator gave it
     cRZString mStringA;       // +0x20: WM_CHAR bytes of a multibyte character still being collected (OnChar)
     uint32_t mPendingCharBytes;         // +0x40: the bytes that character takes (0: none pending)
     cRZString mStringB;       // +0x44: the character converted from mCodePage (OnChar's scratch)
@@ -204,22 +224,20 @@ public:
     cCanvasSize mMinSize;     // +0x88
     cCanvasRect mRect;        // +0x90: the rectangle the window should have
     uint16_t mAtom;           // +0xa0: the window class
-    uint8_t mRawA2[2];        // +0xa2
-    void *mHwnd;              // +0xa4
-    void *mBrush;             // +0xa8: the background brush
+    HWND mHwnd;               // +0xa4
+    HBRUSH mBrush;            // +0xa8: the background brush
     uint32_t mWindowStyle;    // +0xac, init 0xc80000
     uint32_t mWindowExStyle;  // +0xb0
     uint32_t mCodePage;       // +0xb4: the keyboard layout's code page (Init)
-    uint32_t mSaved1A;        // +0xb8: SystemParametersInfo 0x101a (Init), put back by Shutdown (0x101b)
-    uint32_t mSaved5E;        // +0xbc: 0x5e, put back as 0x5d
-    uint32_t mSaved1C;        // +0xc0: 0x101c, put back as 0x101d
-    bool mHasSaved1A;         // +0xc4: the call worked
-    bool mHasSaved5E;         // +0xc5
-    bool mHasSaved1C;         // +0xc6
-    uint8_t mRawC7;           // +0xc7
+    uint32_t mSavedCursorShadow; // +0xb8: SystemParametersInfo 0x101a (SPI_GETCURSORSHADOW, Init), put back by
+                                 // Shutdown (0x101b)
+    uint32_t mSavedMouseTrails;  // +0xbc: 0x5e (SPI_GETMOUSETRAILS), put back as 0x5d
+    uint32_t mSavedMouseSonar;   // +0xc0: 0x101c (SPI_GETMOUSESONAR), put back as 0x101d
+    bool mHasCursorShadow;       // +0xc4: the call worked
+    bool mHasMouseTrails;        // +0xc5
+    bool mHasMouseSonar;         // +0xc6
     uint32_t mServiceId;      // +0xc8
     bool mRunning;            // +0xcc
-    uint8_t mRawCD[3];        // +0xcd
     RefPtrVector mHooks;      // +0xd0: the message hooks (counted)
 
     // 0x157780 (thiscall, hooked): tells the framework whether the ticks may run: not while the screen saver runs,
@@ -237,10 +255,10 @@ public:
     // 0x157800 (stdcall; the window class's procedure, Init hands it out): the window from its user data (none: the
     // default procedure), the message hooks first (the first that says handled answers), then the messages the window
     // turns into events or state; the rest to DefWindowProcA.
-    static int32_t __stdcall WindowProc(void *hwnd, uint32_t message, uint32_t wParam, int32_t lParam);
-    // 0x155b30 (stdcall; Init's EnumResourceNamesA callback): the window class's icon (lParam, the WNDCLASSEXA) loaded
-    // from the named resource; returns 0 (the first icon ends the enumeration).
-    static int32_t __stdcall LoadClassIcon(void *module, const char *type, const char *name, int32_t wndClass);
+    static LRESULT __stdcall WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    // 0x155b30 (stdcall; Init's EnumResourceNamesA callback): the window class's icon (param, the WNDCLASSEXA) loaded
+    // from the named resource; returns FALSE (the first icon ends the enumeration).
+    static BOOL __stdcall LoadClassIcon(HMODULE module, const char *type, char *name, LPARAM windowClass);
     // 0x155860 (cdecl): the modifier keys and mouse buttons held (GetAsyncKeyState: 1 shift, 2 control, 4 alt, 0x10 /
     // 0x20 / 0x40 left / right / middle button), with keyFlags' 0x40000000 bit (the key was down before) kept.
     static uint32_t __cdecl KeyModifiers(uint32_t keyFlags);
@@ -248,7 +266,7 @@ public:
 private:
     void ApplyRect(); // 0x155ab0: the window moved to mRect (unless fullscreen, maximized or minimized)
 
-    int32_t OnMessage(void *hwnd, uint32_t message, uint32_t wParam, int32_t lParam); // 0x157800 past the hooks
+    LRESULT OnMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam); // 0x157800 past the hooks
     void UpdateRect(); // mRect = the client rectangle, unless fullscreen, maximized or minimized (inlined 3 times)
     void SendSizeMove(uint32_t code); // the client rectangle and the code to the size/move listeners
     void SendCanvasEvent(uint32_t code);
@@ -256,18 +274,23 @@ private:
                         float wheelLines);
     void SendKeyEvent(uint32_t kind, int32_t key, int32_t repeat, uint32_t modifiers);
     uint32_t MouseModifiers(uint32_t buttons); // the MK_ bits as the event's, alt from GetAsyncKeyState
-    void OnChar(void *hwnd, uint32_t character, int32_t repeat);                       // 0x156260
-    void ExitSizeMove(void *hwnd);                                                      // 0x1563f0
+    void OnChar(HWND window, uint32_t character, int32_t repeat);                      // 0x156260
+    void ExitSizeMove(HWND window);                                                     // 0x1563f0
     // 0x1564d0 (kind 5, WM_SYSKEYDOWN) and 0x156550 (kind 6, WM_KEYUP / WM_SYSKEYUP), one body each in the original
     // (thiscall, 5 arguments; the third, 1 / 0 for down / up, unused).
     void OnKey(uint32_t kind, uint32_t key, int32_t repeat, uint32_t keyFlags);
     // 0x1565d0 (kind 7, left), 0x1568c0 (8, right) and 0x1566c0 (9, middle): a button pressed or double-clicked.
-    void OnButtonDown(uint32_t kind, void *hwnd, uint32_t doubleClick, int32_t x, int32_t y, uint32_t buttons);
+    void OnButtonDown(uint32_t kind, HWND window, uint32_t doubleClick, int32_t x, int32_t y, uint32_t buttons);
     void OnButtonUp(uint32_t kind, uint32_t buttons, int32_t lParam); // the three inlined button-up cases
-    void TrackMouseLeave(void *hwnd);                                                   // 0x1567b0
-    // 0x155710 (stdcall; EnumDisplayMonitors' callback in WM_PAINT): every monitor but data[0] filled with the brush
-    // data[1].
-    static int32_t __stdcall FillOtherMonitors(void *monitor, void *dc, void *rect, int32_t data);
+    void TrackMouseLeave(HWND window);                                                  // 0x1567b0
+    // What WM_PAINT hands FillOtherMonitors (EnumDisplayMonitors' param): the window's own monitor and the brush.
+    struct OtherMonitorsFill {
+        HMONITOR skip;
+        HBRUSH brush;
+    };
+    // 0x155710 (stdcall; EnumDisplayMonitors' callback in WM_PAINT): every monitor but fill->skip filled with
+    // fill->brush (param, an OtherMonitorsFill); returns TRUE (go on).
+    static BOOL __stdcall FillOtherMonitors(HMONITOR monitor, HDC dc, tagRECT *rect, LPARAM fill);
 };
 
 } // namespace nGZGraphic4

@@ -1,16 +1,17 @@
 #pragma once
 // The display list's light world (tests/sg_display_list_select_lights.cpp, tests/sg_display_list_subsets.cpp), after
-// tests/sg_display_list_world.h: slot 30's light records (mRecords58, the current list mWords68, the ambient records
-// mRecords78), the pass's frame cache with last frame's blobs and objects, and the light block bytes (mBytesA4) with
+// tests/sg_display_list_world.h: slot 30's light records (mLightRecords, the current list mCurrentLights, the ambient records
+// mAmbientRecords), the pass's frame cache with last frame's blobs and objects, and the light block bytes (mLightBytes) with
 // items pointing into them; hand-made fakes (svcfx's have neither slot 97 nor float returns) logging every call.
 //
 // Fakes: the lights (GetStandardLightConst 34 answers the light itself; GetParams 50 the light's colour, StrengthOverBox
 // 38 a strength drawn from the light and every bit of the box and the transform: zero, negative, NaN, infinite, close
-// pairs within 0.01), the light nodes (AddRef 1, Release 2, GetWord78 97: the record's index or -1), the item's record
+// pairs within 0.01), the light nodes (AddRef 1, Release 2, GetListIndex 97: the record's index or -1), the item's record
 // node (GetEvent 10: the colour event's words, then a colour).
 #include "sg/cFrameCache.h"
 #include "sg/cLightRefNode.h"
 #include "sg/SGLightInterfaces.h"
+#include "vt_pairs.h"
 
 #include <cmath>
 #include <tuple>
@@ -50,7 +51,7 @@ FakeLight gLights[kLightRecords + kAmbients];
 FakeNode gNodes[kLightNodes];
 FakeSource gSource;
 NodeRecord gSourceRecord; // the item's record: its node is gSource
-cFrameCache gCache;
+cFrameCache &gCache = *new cFrameCache; // never destroyed (its lists hold fakes between tests)
 
 uint32_t LightMix(uint32_t a, uint32_t b)
 {
@@ -141,7 +142,7 @@ void __fastcall SourceEvent(FakeSource *self, void *, void *event, uint32_t type
     svcfx::Ev(self->id);
     uint32_t words[5];
     std::memcpy(words, event, sizeof words);
-    svcfx::Ev(words[0] == svcfx::P(GameAddress<void>(kColorEventVTable)));
+    svcfx::Ev(vtpair::IsTable(words[0], kColorEventVTable));
     for (unsigned i = 1; i < 5; ++i) svcfx::Ev(words[i]);
     svcfx::Ev(type);
     svcfx::Ev(static_cast<uint32_t>(index));
@@ -249,10 +250,10 @@ void LightFakes(std::mt19937 &gen)
 // The current list from the records in use (slot 30's: those with mCurrent set).
 void CurrentLights(cDisplayList *self)
 {
-    self->mWords68.clear();
-    for (uint32_t i = 0; i < self->mCount54; ++i)
-        if (self->mRecords58[i].mCurrent) self->mWords68.push_back(&self->mRecords58[i]);
-    self->mCount64 = static_cast<uint32_t>(self->mWords68.size());
+    self->mCurrentLights.clear();
+    for (uint32_t i = 0; i < self->mLightCount; ++i)
+        if (self->mLightRecords[i].mCurrent) self->mCurrentLights.push_back(&self->mLightRecords[i]);
+    self->mCurrentLightCount = static_cast<uint32_t>(self->mCurrentLights.size());
 }
 
 // Slot 30's records on the object: the lights in use, each node told its index, and some past the count (their nodes
@@ -260,9 +261,9 @@ void CurrentLights(cDisplayList *self)
 void LightRecords(std::mt19937 &gen, cDisplayList *self, uint32_t maxType)
 {
     const uint32_t records = gen() % 5 == 0 ? 0 : 1 + gen() % kLightRecords;
-    self->mRecords58.resize(records);
+    self->mLightRecords.resize(records);
     for (uint32_t i = 0; i < records; ++i) {
-        LightRecord &record = self->mRecords58[i];
+        LightRecord &record = self->mLightRecords[i];
         std::memset(&record, 0, sizeof record);
         record.mLight = reinterpret_cast<nGZSceneGraph::cILight *>(&gLights[i]);
         record.mNode = reinterpret_cast<nGZSceneGraph::cILightRefNode *>(&gNodes[i]);
@@ -273,23 +274,23 @@ void LightRecords(std::mt19937 &gen, cDisplayList *self, uint32_t maxType)
         LightFrame(gen, record.mFrame);
         LightFrame(gen, record.mInverse);
     }
-    self->mCount54 = records ? records - gen() % 2 * (gen() % (records + 1)) : 0;
+    self->mLightCount = records ? records - gen() % 2 * (gen() % (records + 1)) : 0;
     for (uint32_t i = 0; i < records; ++i)
-        gNodes[i].word78 = i < self->mCount54 || gen() % 4 == 0 ? static_cast<int32_t>(i) : -1;
+        gNodes[i].word78 = i < self->mLightCount || gen() % 4 == 0 ? static_cast<int32_t>(i) : -1;
     CurrentLights(self);
-    if (gen() % 4 == 0 && records) self->mWords68.push_back(&self->mRecords58[gen() % records]); // past the count
+    if (gen() % 4 == 0 && records) self->mCurrentLights.push_back(&self->mLightRecords[gen() % records]); // past the count
     const uint32_t ambients = gen() % (kAmbients + 1);
-    self->mRecords78.resize(ambients);
+    self->mAmbientRecords.resize(ambients);
     for (uint32_t i = 0; i < ambients; ++i) {
-        AmbientRecord &record = self->mRecords78[i];
+        AmbientRecord &record = self->mAmbientRecords[i];
         std::memset(&record, 0, sizeof record);
         record.mLight = reinterpret_cast<nGZSceneGraph::cILight *>(&gLights[kLightRecords + i]);
         LightLayer(gen, record.mLayerState);
         record.mFlag = static_cast<uint8_t>(gen() % 3);
         record.mCurrent = static_cast<uint8_t>(gen() % 3 == 0);
     }
-    self->mCount74 = ambients ? ambients - gen() % 2 : 0;
-    self->mWords84[0] = gen() % 2 ? 0 : 1 + gen() % 3;
+    self->mAmbientCount = ambients ? ambients - gen() % 2 : 0;
+    self->mCurrentAmbientCount = gen() % 2 ? 0 : 1 + gen() % 3;
 }
 
 // A blob's light counts for a frame-cache blob: `count` lights spread over types 1-12, as cumulative nibbles.
@@ -311,8 +312,7 @@ void LightNibbles(std::mt19937 &gen, cFrameCache::Blob &blob, uint32_t count, ui
 void LightCache(std::mt19937 &gen, uint32_t maxType)
 {
     cFrameCache &cache = gCache;
-    std::memset(static_cast<void *>(&cache), 0, offsetof(cFrameCache, mBlobsA));
-    cache.mVTable = GameAddress<void>(cFrameCache::kVTable);
+    cache.mBlobCountB = cache.mHeldCount = cache.mHeldLastCount = 0;
     cache.mRefCount = 1;
     cache.mFrame = gen() % 50;
     cache.mFlips = 2 + gen() % 6;
@@ -352,18 +352,29 @@ void LightCache(std::mt19937 &gen, uint32_t maxType)
 // The light block bytes: some in use (whole words), the items' blocks pointing into them or none. With `elsewhere`
 // (the growth's own test) some items' blocks are small values, and all are when no bytes are in use: a growth adds the
 // block's move to them (from no block at all when none are in use), which the capture can still read.
+// The words LightBytes laid (random filler: no pointer, whatever it equals): CaptureLights dumps a word still equal to
+// what was laid at its place as it is. Through Norm, filler that falls in one side's block window (the bytes, an old
+// block, the small-value window above them) became a record there and stayed raw on the other: one flake in a full
+// run (261123p: select lights seed 4893, 0x0c004025 against 0x16de5e0d).
+constexpr uint32_t kLaidWords = 64;
+inline uint32_t gLaidBytes[kLaidWords];
+inline uint32_t gLaidCount = 0;
+
 void LightBytes(std::mt19937 &gen, cDisplayList *self, bool elsewhere = false)
 {
     const uint32_t size = gen() % 3 == 0 ? 0 : 4 * (gen() % 40);
-    self->mBytesA4.resize(size);
-    for (char &c : self->mBytesA4) c = static_cast<char>(gen());
-    if (gen() % 3 == 0) self->mBytesA4.reserve(size + gen() % 64);
-    self->mWordA0 = size ? 4 * (gen() % (size / 4 + 1)) : 0;
-    const uint32_t data = svcfx::P(self->mBytesA4.data());
+    self->mLightBytes.resize(size);
+    for (char &c : self->mLightBytes) c = static_cast<char>(gen());
+    gLaidCount = size / 4 < kLaidWords ? size / 4 : kLaidWords;
+    if (gLaidCount) std::memcpy(gLaidBytes, self->mLightBytes.data(), gLaidCount * 4);
+    if (gen() % 3 == 0) self->mLightBytes.reserve(size + gen() % 64);
+    self->mLightBytesUsed = size ? 4 * (gen() % (size / 4 + 1)) : 0;
+    const uint32_t data = svcfx::P(self->mLightBytes.data());
     for (DrawItem &item : self->mItems) {
         const uint32_t kind = gen() % 4;
-        const bool plain = kind == 1 || !size || !self->mWordA0;
-        item.mWord3c = kind == 0 ? 0 : plain ? (elsewhere ? 0x4000u + gen() % 64 : 0) : data + gen() % size;
+        const bool plain = kind == 1 || !size || !self->mLightBytesUsed;
+        const uint32_t block = kind == 0 ? 0 : plain ? (elsewhere ? 0x4000u + gen() % 64 : 0) : data + gen() % size;
+        item.mLightBlock = reinterpret_cast<char *>(uintptr_t(block));
     }
 }
 
@@ -417,10 +428,10 @@ struct LightVectors {
     std::vector<char> bytes;
     void Swap(cDisplayList *self)
     {
-        records.swap(self->mRecords58);
-        current.swap(self->mWords68);
-        ambients.swap(self->mRecords78);
-        bytes.swap(self->mBytesA4);
+        records.swap(self->mLightRecords);
+        current.swap(self->mCurrentLights);
+        ambients.swap(self->mAmbientRecords);
+        bytes.swap(self->mLightBytes);
     }
 };
 
@@ -473,7 +484,7 @@ private:
     static inline Held held_[kMax];
 };
 
-// A light block pointer (an item's mWord3c, a word in the bytes): into the bytes as they are now (0x0a), into a block
+// A light block pointer (an item's mLightBlock, a word in the bytes): into the bytes as they are now (0x0a), into a block
 // they had before (0x0b, with the block's number: items past the sorted count keep pointing into old blocks), into the
 // light records (0x05), or as it is. Note before each call.
 //
@@ -485,47 +496,53 @@ struct LightPointers {
     void Note(const cDisplayList *self, const DrawItem *extra = nullptr)
     {
         difftest::NotCounted bookkeeping;
-        const std::pair<uint32_t, uint32_t> block{svcfx::P(self->mBytesA4.data()),
-                                                  static_cast<uint32_t>(self->mBytesA4.capacity())};
+        const std::pair<uint32_t, uint32_t> block{svcfx::P(self->mLightBytes.data()),
+                                                  static_cast<uint32_t>(self->mLightBytes.capacity())};
         if (block.second && (blocks.empty() || blocks.back() != block)) blocks.push_back(block);
         std::vector<std::tuple<const DrawItem *, uint32_t, uint32_t>> noted;
-        for (const DrawItem &item : self->mItems) noted.emplace_back(&item, item.mWord3c, Item(self, item));
-        if (extra) noted.emplace_back(extra, extra->mWord3c, Item(self, *extra));
+        for (const DrawItem &item : self->mItems) noted.emplace_back(&item, svcfx::P(item.mLightBlock), Item(self, item));
+        if (extra) noted.emplace_back(extra, svcfx::P(extra->mLightBlock), Item(self, *extra));
         items.swap(noted);
     }
+    // An item whose block word was laid as random filler (the select test's lone item): raw while it is unchanged.
+    const DrawItem *laidItem = nullptr;
+    uint32_t laidWord = 0;
+    void Lay(const DrawItem *item) { laidItem = item, laidWord = svcfx::P(item->mLightBlock); }
     uint32_t Item(const cDisplayList *self, const DrawItem &item) const
     {
+        const uint32_t blockWord = svcfx::P(item.mLightBlock);
+        if (&item == laidItem && blockWord == laidWord) return blockWord;
         for (const auto &[at, word, record] : items)
-            if (at == &item && word == item.mWord3c) return record;
+            if (at == &item && word == blockWord) return record;
         // A small value (no block's) the call moved with the bytes reads as Norm's 0x0c/0x0d without a stale block's
         // address in the way: the new block's address plus the value can fall inside an old block on one side only
         // (VH: grow light bytes seeds 1432 and 772, 0x0c00400e against 0x0b000006 and 0x0b00002b against 0x0c004003).
         // The value was noted small whatever block the bytes had then: as itself with no block, as Norm's 0x0d with one
         // (Before() is that block, so 0x0d keeps the value; 261111a: seed 3649 noted 0x4024 as 0x0d004024 beside block 0d1907e8; the original's new block 0d18c7e8 put
         // the moved 0d19080c inside it, 0x0b000024 against ours 0x0c004024).
-        const uint32_t now = svcfx::P(self->mBytesA4.data());
+        const uint32_t now = svcfx::P(self->mLightBytes.data());
         for (const auto &[at, word, record] : items) {
             const bool notedSmall = record == word || record == (0x0d000000u | word);
-            const bool smallNoted = at == &item && notedSmall && word - 0x4000u < 0x40u && self->mBytesA4.capacity();
-            if (smallNoted && item.mWord3c - now == word) return 0x0c000000u | word;
-            if (smallNoted && item.mWord3c - now + Before() == word) return 0x0d000000u | word;
+            const bool smallNoted = at == &item && notedSmall && word - 0x4000u < 0x40u && self->mLightBytes.capacity();
+            if (smallNoted && blockWord - now == word) return 0x0c000000u | word;
+            if (smallNoted && blockWord - now + Before() == word) return 0x0d000000u | word;
         }
-        return Norm(self, item.mWord3c);
+        return Norm(self, blockWord);
     }
     uint32_t Before() const { return blocks.empty() ? 0 : blocks.back().first; }
     uint32_t Norm(const cDisplayList *self, uint32_t p) const
     {
         if (!p) return 0;
-        const uint32_t now = svcfx::P(self->mBytesA4.data());
-        const uint32_t nowSize = static_cast<uint32_t>(self->mBytesA4.capacity());
+        const uint32_t now = svcfx::P(self->mLightBytes.data());
+        const uint32_t nowSize = static_cast<uint32_t>(self->mLightBytes.capacity());
         if (nowSize && p >= now && p <= now + nowSize) return 0x0a000000u | (p - now);
         for (size_t i = blocks.size(); i-- > 0;) {
             const uint32_t base = blocks[i].first;
             if (p >= base && p <= base + blocks[i].second)
                 return 0x0b000000u | static_cast<uint32_t>(i) << 16 | (p - base);
         }
-        const uint32_t records = svcfx::P(self->mRecords58.data());
-        const uint32_t recordBytes = static_cast<uint32_t>(self->mRecords58.size() * sizeof(LightRecord));
+        const uint32_t records = svcfx::P(self->mLightRecords.data());
+        const uint32_t recordBytes = static_cast<uint32_t>(self->mLightRecords.size() * sizeof(LightRecord));
         if (recordBytes && p >= records && p < records + recordBytes) return 0x05000000u | (p - records);
         // A small value (an item's block that was none of the bytes') moved with the bytes: from no block at all, or
         // from the block before.
@@ -541,28 +558,28 @@ void CaptureLights(Blob &o, const LightPointers &pointers)
 {
     const cDisplayList *const self = Self();
     o.push_back(0x119b);
-    VectorShape(o, self->mBytesA4);
-    const uint32_t used = self->mWordA0 < self->mBytesA4.size() ? self->mWordA0 : 0;
+    VectorShape(o, self->mLightBytes);
+    const uint32_t used = self->mLightBytesUsed < self->mLightBytes.size() ? self->mLightBytesUsed : 0;
     for (uint32_t off = 0; off + 4 <= used; off += 4) {
         uint32_t word;
-        std::memcpy(&word, self->mBytesA4.data() + off, 4);
-        o.push_back(pointers.Norm(self, word));
+        std::memcpy(&word, self->mLightBytes.data() + off, 4);
+        o.push_back(off / 4 < gLaidCount && word == gLaidBytes[off / 4] ? word : pointers.Norm(self, word));
     }
     for (const DrawItem &item : self->mItems) o.push_back(pointers.Item(self, item));
-    VectorShape(o, self->mRecords58);
-    VectorShape(o, self->mWords68);
-    VectorShape(o, self->mRecords78);
-    for (const LightRecord *record : self->mWords68) o.push_back(pointers.Norm(self, svcfx::P(record)));
+    VectorShape(o, self->mLightRecords);
+    VectorShape(o, self->mCurrentLights);
+    VectorShape(o, self->mAmbientRecords);
+    for (const LightRecord *record : self->mCurrentLights) o.push_back(pointers.Norm(self, svcfx::P(record)));
     CaptureCache(o);
 }
 
 void FreeLights()
 {
     cDisplayList *const self = Self();
-    Free(self->mRecords58);
-    Free(self->mWords68);
-    Free(self->mRecords78);
-    Free(self->mBytesA4);
+    Free(self->mLightRecords);
+    Free(self->mCurrentLights);
+    Free(self->mAmbientRecords);
+    Free(self->mLightBytes);
     FreeCache();
 }
 

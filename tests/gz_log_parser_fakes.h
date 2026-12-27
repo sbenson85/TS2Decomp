@@ -5,9 +5,10 @@
 // (PatchedParserVTables: cIBaseParser 0xe7db4c slots 0, 1, 3, 4; cIGZUnknown 0xe7db3c slots 1, 2), so a parser built
 // by either side's constructor calls them, or a fake parser carries recording vtables (FakeParser). The log holds each
 // call's slot, receiver and argument; Normal() turns them into offsets into that side's parser or "the state". An added
-// command is logged as its 16 bytes (the vtable as an RVA) and freed by the recorder.
+// command is logged as its 16 bytes (the vtable as the game's RVA) and freed by the recorder.
 #include "difftest.h"
 #include "gz/cGZLogParser.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -54,7 +55,7 @@ inline void __fastcall ParserSlot4(void *self, void *, void *command)
     Record(4, self, Addr(command));
     if (command) {
         std::memcpy(gCalls.back().command, command, 16);
-        gCalls.back().command[0] -= gImageBase;
+        gCalls.back().command[0] = vtpair::ToGame(gCalls.back().command[0]) - gImageBase;
         ::operator delete(command);
     }
 }
@@ -96,21 +97,31 @@ struct DataPatch {
     ~DataPatch() { *site = saved; }
 };
 
-struct PatchedParserVTables {
-    uint32_t *parserVt, *unknownVt;
+// The same slots of one side's pair of tables.
+struct PatchedTables {
     DataPatch p0, p1, p3, p4, u1, u2;
-    explicit PatchedParserVTables(const difftest::Context &ctx)
-        : parserVt(ctx.image.At<uint32_t>(nGZCommandParser::cBaseParser::kParserVTable)),
-          unknownVt(ctx.image.At<uint32_t>(nGZCommandParser::cBaseParser::kUnknownVTable)),
-          p0(parserVt + 0, reinterpret_cast<const void *>(&ParserSlot0)),
+    PatchedTables(uint32_t *parserVt, uint32_t *unknownVt)
+        : p0(parserVt + 0, reinterpret_cast<const void *>(&ParserSlot0)),
           p1(parserVt + 1, reinterpret_cast<const void *>(&ParserSlot1)),
           p3(parserVt + 3, reinterpret_cast<const void *>(&ParserSlot3)),
           p4(parserVt + 4, reinterpret_cast<const void *>(&ParserSlot4)),
           u1(unknownVt + 1, reinterpret_cast<const void *>(&UnknownAddRef)),
           u2(unknownVt + 2, reinterpret_cast<const void *>(&UnknownRelease))
     {
+    }
+};
+
+// The image's tables (which the original's constructor stores) and the compiler's (which ours stores; vt_pairs.cpp).
+struct PatchedParserVTables {
+    PatchedTables image, ours;
+    explicit PatchedParserVTables(const difftest::Context &ctx)
+        : image(ctx.image.At<uint32_t>(nGZCommandParser::cBaseParser::kParserVTable),
+                ctx.image.At<uint32_t>(nGZCommandParser::cBaseParser::kUnknownVTable)),
+          ours(Ours(nGZCommandParser::cBaseParser::kParserVTable), Ours(nGZCommandParser::cBaseParser::kUnknownVTable))
+    {
         gImageBase = static_cast<uint32_t>(ctx.image.Base());
     }
+    static uint32_t *Ours(uint32_t rva) { return reinterpret_cast<uint32_t *>(vtpair::OurTable(rva)); }
 };
 
 // The state's id and its std::string's 24 bytes (a default-constructed one has no heap block).

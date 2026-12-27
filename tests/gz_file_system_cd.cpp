@@ -11,8 +11,10 @@
 // the volume name (0x1c20d8). The framework global (0x10c9378) holds a fake whose slot 37 answers a fake application
 // whose slot 5 is the module name. GetModuleDirectory (0x1c1c8c) and _stricmp run for real (ours / the image's).
 #include "app/AppServices.h"
+#include "app/AppServices2.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "rz/DirectoryScan.h"
 #include "rz/cRZFile.h"
@@ -244,6 +246,10 @@ void SetupVTables(difftest::Context &ctx)
 // The object's state: the vtable words as codes, every string's size, capacity and text, the other bytes.
 std::string Dump(const unsigned char *object, const svc::CodeMap &codes)
 {
+    // A copy, a vtable pair's table of ours as the game's it stands for (the strings' words: tests/vt_pairs.h).
+    std::vector<unsigned char> copy(object, object + cGZFileSystem::kSize);
+    vtpair::ToGameWords(copy.data(), copy.size());
+    object = copy.data();
     std::string out;
     std::vector<bool> skip(cGZFileSystem::kSize, false);
     for (uint32_t off : kVTableOffsets) {
@@ -334,14 +340,14 @@ DIFF_TEST(GZFileSystem_CheckCDDrive, kCheck)
     *framework = &gFramework;
 
     shape::StandIn exists(0x1c1242, &cRZFile::PathExists, &StandPathExists);
-    shape::StandIn iniConstruct(0x9c5d11, &cRZIniFile::Construct, &StandIniConstruct);
-    shape::StandIn iniGetString(0x9c679f, &cRZIniFile::GetString, &StandIniGetString);
-    shape::StandIn iniDestruct(0x9c5e5d, &cRZIniFile::Destruct, &StandIniDestruct);
+    shape::StandIn iniConstruct(0x9c5d11, const_cast<uint8_t *>(&cRZIniFile_Constructor), &StandIniConstruct);
+    shape::StandIn iniGetString(0x9c679f, shape::OurVirtualBody<cRZIniFile>(&cRZIniFile::GetString), &StandIniGetString);
+    shape::StandIn iniDestruct(0x9c5e5d, const_cast<uint8_t *>(&cRZIniFile_Destructor), &StandIniDestruct);
     shape::StandIn scanConstruct(0x1c48da, &DirectoryScanAdapters::Construct, &StandScanConstruct);
     shape::StandIn scanDestruct(0x1c49eb, &DirectoryScanAdapters::Destruct, &StandScanDestruct);
     shape::StandIn setPattern(0x1c63d4, &DirectoryScan::SetPattern, &StandSetPattern);
     shape::StandIn listFiles(0x1c5bcb, &DirectoryScan::ListFilesBelow, &StandListFiles);
-    shape::CodePatch volumeName(0x1c20d8, reinterpret_cast<const void *>(&StandVolumeName));
+    shape::StandIn volumeName(0x1c20d8, &as2::VolumeName, &StandVolumeName);
 
     const char *longText = "a text long enough to sit in a heap buffer of its own";
     std::mt19937 rng(kCheck);

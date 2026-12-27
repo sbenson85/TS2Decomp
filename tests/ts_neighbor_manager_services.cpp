@@ -87,9 +87,9 @@ uint32_t __fastcall FaceGroup(void *, void *)
 // The manager's slot 23 gets the vector of resource pointers: log its contents.
 uint32_t LogResourceVector(Obj *o, uint32_t *a)
 {
-    const auto *vec = reinterpret_cast<const NeighborIdVector *>(a[0]);
+    const auto *vec = reinterpret_cast<const NeighborSegmentVector *>(a[0]);
     Ev(uint32_t(vec->size()));
-    for (uint32_t element : *vec) Ev(Norm(element));
+    for (const cIGZUnknown *element : *vec) Ev(Norm(P(element)));
     return o->value[0];
 }
 
@@ -551,10 +551,10 @@ DIFF_TEST(NeighborManagerServices_DeleteNeighborResources, 0x4bed00)
             F(drHolder).Set(26, "p", 0u, &KeyArg0);
             F(drHolder).Set(10, 0);
             g.Set(kPersistCell, &F(drPersist));
-            NeighborIdVector list;
-            for (unsigned n = rng() % 6; n; --n) list.push_back(P(&F(drE0 + rng() % 4)));
+            NeighborSegmentVector list;
+            for (unsigned n = rng() % 6; n; --n) list.push_back(reinterpret_cast<cIGZUnknown *>(&F(drE0 + rng() % 4)));
             const uint32_t unused = rng();
-            using Fn = uint8_t(__thiscall *)(Mgr *, const NeighborIdVector *, uint32_t);
+            using Fn = uint8_t(__thiscall *)(Mgr *, const NeighborSegmentVector *, uint32_t);
             return ROUTE_NA(Fn, 0x4bed00, 0, DeleteNeighborResources, &list, unused) & 0xff;
         });
 }

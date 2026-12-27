@@ -32,7 +32,7 @@ namespace nTSSG {
 // C4250 ("inherits ... via dominance"): intended, as cBoneDataExtension's.
 #pragma warning(push)
 #pragma warning(disable : 4250)
-class cDiffusionLightExtension final : public nGZSceneGraph::cExtension, public virtual cIDiffusionLightExtension {
+class cDiffusionLightExtension : public nGZSceneGraph::cExtension, public virtual cIDiffusionLightExtension {
 public:
     using cIExtension = nGZSceneGraph::cIExtension;
 

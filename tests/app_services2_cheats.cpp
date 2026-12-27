@@ -8,6 +8,7 @@
 #include "app/AppServices2.h"
 #include "difftest.h"
 #include "game/game.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -93,7 +94,7 @@ void *__fastcall CheatsSlot3(Obj *, void *)
 std::string AnyText(const void *any)
 {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "vt+%x v%u", static_cast<unsigned>(*static_cast<const uintptr_t *>(any) - GameBase()), static_cast<const uint8_t *>(any)[4]);
+    std::snprintf(buf, sizeof(buf), "vt+%x v%u", static_cast<unsigned>(vtpair::ToGame(*static_cast<const uint32_t *>(any)) - GameBase()), static_cast<const uint8_t *>(any)[4]);
     return buf;
 }
 uint32_t __fastcall PropHas(Obj *, void *, void *name)
@@ -221,11 +222,16 @@ DIFF_TEST(AppServices2_TestingCheatsEnabled, kGet)
                                 Arm(g, kGetObj, kGetGuard, state, fw != 0);
                                 gLog.clear();                                try {
                                     out[side].ret = (side == 0) ? original(reinterpret_cast<void *>(0x1234))
-                                                                : as2::TestingCheatsEnabled(reinterpret_cast<void *>(0x1234), nullptr);
+                                                                : as2::AppServices2Adapters::TestingCheatsEnabled(reinterpret_cast<cTSGlobals *>(0x1234), nullptr);
                                 } catch (int) {
                                     out[side].threw = true;
                                 }
-                                out[side].ret &= 0xff; // only al is defined
+                                // Only al is defined, and it is compared as a bool: the original returns the stored
+                                // AnyBoolean byte as it is, ours (cTSGlobals::TestingCheatsEnabled returns bool) 0 or 1.
+                                // The flag is only ever stored from a bool (SetTestingCheatsEnabled's callers), so the
+                                // bytes 2 and 0xff below are not game states; they still must read as true (narrowing,
+                                // docs/verification.md).
+                                out[side].ret = (out[side].ret & 0xff) != 0;
                                 out[side].log = Joined();
                                 out[side].object = g.Get(kGetObj);
                                 out[side].guard = GuardClass(g.Get(kGetGuard));
@@ -266,7 +272,7 @@ DIFF_TEST(AppServices2_SetTestingCheatsEnabled, kSet)
                             gLog.clear();
                             try {
                                 if (side == 0) original(reinterpret_cast<void *>(0x1234), value);
-                                else as2::SetTestingCheatsEnabled(reinterpret_cast<void *>(0x1234), nullptr, value);
+                                else as2::AppServices2Adapters::SetTestingCheatsEnabled(reinterpret_cast<cTSGlobals *>(0x1234), nullptr, value);
                             } catch (int) {
                                 out[side].threw = true;
                             }
@@ -304,7 +310,7 @@ DIFF_TEST(AppServices2_AcquireTestingService, kAcquire)
                 for (int side = 0; side < 2; ++side) {
                     g.Set(kFramework, fw ? reinterpret_cast<uint32_t>(&gFramework) : 0);
                     gLog.clear();
-                    ret[side] = (side == 0) ? original(&refs[0]) : as2::AcquireTestingService(&refs[1], nullptr);
+                    ret[side] = (side == 0) ? original(&refs[0]) : as2::AppServices2Adapters::AcquireTestingService(&refs[1], nullptr);
                     out[side].log = Joined();
                 }
                 ++ctx.cases;
@@ -334,11 +340,11 @@ DIFF_TEST(AppServices2_TidyString, kTidy)
                 g.Set(kAllocGuard, static_cast<uint32_t>(INT_MIN));
                 std::memset(strs[side].mBuf, 0, sizeof(strs[side].mBuf));
                 strs[side].mSize = strs[side].mCapacity = 0;
-                as2::AssignServiceString(&strs[side], nullptr, text.c_str(), static_cast<uint32_t>(length));
+                as2::AppServices2Adapters::AssignServiceString(&strs[side], nullptr, text.c_str(), static_cast<uint32_t>(length));
                 if (fill == 2) strs[side].mSize = static_cast<uint32_t>(length / 2);
                 gLog.clear();
                 if (side == 0) original(&strs[0]);
-                else as2::TidyString(&strs[1], nullptr);
+                else as2::AppServices2Adapters::TidyString(&strs[1], nullptr);
                 out[side].log = Joined();
             }
             ++ctx.cases;
@@ -369,7 +375,7 @@ DIFF_TEST(AppServices2_TidyStringEdges, kTidy)
             strs[side].mCapacity = capacity;
             gLog.clear();
             if (side == 0) original(&strs[0]);
-            else as2::TidyString(&strs[1], nullptr);
+            else as2::AppServices2Adapters::TidyString(&strs[1], nullptr);
             logs[side] = Joined();
             if (capacity <= 15) HeapFree(GetProcessHeap(), 0, block); // not freed by tidy: the pointer bytes were overwritten, free the saved block
         }
@@ -402,7 +408,7 @@ DIFF_TEST(AppServices2_AssignServiceString, 0x1be72c)
                 Arm(g, kGetObj, kGetGuard, kCached, true);
                 gLog.clear();
                 if (side == 0) original(&strs[0], source.c_str(), n);
-                else as2::AssignServiceString(&strs[1], nullptr, source.c_str(), n);
+                else as2::AppServices2Adapters::AssignServiceString(&strs[1], nullptr, source.c_str(), n);
                 out[side].log = Joined();
             }
             ++ctx.cases;
@@ -427,7 +433,7 @@ DIFF_TEST(AppServices2_AssignServiceString, 0x1be72c)
             gLog.clear();
             try {
                 if (side == 0) original(&strs[0], source.c_str(), n);
-                else as2::AssignServiceString(&strs[1], nullptr, source.c_str(), n);
+                else as2::AppServices2Adapters::AssignServiceString(&strs[1], nullptr, source.c_str(), n);
             } catch (...) {
                 threw[side] = true;
             }

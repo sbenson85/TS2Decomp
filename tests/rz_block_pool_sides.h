@@ -25,7 +25,7 @@ struct Arena {
 constexpr size_t kArenaSize = 256u << 20;
 inline Arena gArena[2];
 
-template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t type, uint32_t protect)
+template <int S> void *__stdcall ArenaAlloc(void *address, SIZE_T size, DWORD type, DWORD protect)
 {
     Arena &a = gArena[S];
     if (address) return VirtualAlloc(address, size, type, protect);
@@ -36,7 +36,7 @@ template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t
     return VirtualAlloc(p, size, MEM_COMMIT, protect);
 }
 
-template <int S> int __stdcall ArenaFree(void *address, size_t size, uint32_t type)
+template <int S> BOOL __stdcall ArenaFree(void *address, SIZE_T size, DWORD type)
 {
     if (type == MEM_RELEASE && size == 0) return VirtualFree(address, 0x80000, MEM_DECOMMIT); // regions are 512 KB
     return VirtualFree(address, size, type);
@@ -90,22 +90,8 @@ struct OsRedirect {
     ~OsRedirect()
     {
         for (int i = 0; i < 2; ++i) *ctx.image.At<void *>(kSlots[i]) = saved[i];
-        GeneralAllocatorOs::virtualAlloc = reinterpret_cast<GeneralAllocatorOs::VirtualAllocFn>(&::VirtualAlloc);
-        GeneralAllocatorOs::virtualFree = reinterpret_cast<GeneralAllocatorOs::VirtualFreeFn>(&::VirtualFree);
-    }
-};
-
-// Our pools' vtables: copies of the game's with the region slots pointing at our implementations.
-struct OurVTables {
-    void *largeVt[5], *smallVt[5];
-    explicit OurVTables(const difftest::Context &ctx)
-    {
-        std::memcpy(largeVt, ctx.image.At(RZBlockPool::kLargeVTable), sizeof(largeVt));
-        std::memcpy(smallVt, ctx.image.At(RZBlockPool::kSmallVTable), sizeof(smallVt));
-        largeVt[0] = MemberAddress(&RZBlockPool::LargeNewRegion);
-        largeVt[1] = MemberAddress(&RZBlockPool::LargeReleaseRegion);
-        smallVt[0] = MemberAddress(&RZBlockPool::SmallNewRegion);
-        smallVt[1] = MemberAddress(&RZBlockPool::SmallReleaseRegion);
+        GeneralAllocatorOs::virtualAlloc = &::VirtualAlloc;
+        GeneralAllocatorOs::virtualFree = &::VirtualFree;
     }
 };
 
@@ -118,10 +104,9 @@ struct Sides {
     void *savedLarge, *savedSmall;
     cRZCriticalSection *lock;
     alignas(4) uint8_t savedLock[sizeof(cRZCriticalSection)];
-    OurVTables vtables;
     explicit Sides(difftest::Context &c)
         : ctx(c), largePool(c.image.At<void *>(0x10cb088)), smallPool(c.image.At<void *>(0x10cb08c)), savedLarge(*largePool),
-          savedSmall(*smallPool), lock(c.image.At<cRZCriticalSection>(0x10cb090)), vtables(c)
+          savedSmall(*smallPool), lock(c.image.At<cRZCriticalSection>(0x10cb090))
     {
         std::memcpy(savedLock, lock, sizeof(savedLock));
         lock->Construct();
@@ -135,13 +120,8 @@ struct Sides {
     {
         *largePool = nullptr;
         *smallPool = nullptr;
-        if (side) {
-            RZBlockPoolsCreate();
-            static_cast<RZBlockPool *>(*largePool)->mVTable = vtables.largeVt;
-            static_cast<RZBlockPool *>(*smallPool)->mVTable = vtables.smallVt;
-        } else {
-            ctx.Original<void(__cdecl *)()>(0x1be449)();
-        }
+        if (side) RZBlockPoolsCreate();
+        else ctx.Original<void(__cdecl *)()>(0x1be449)();
     }
     void End()
     {
@@ -153,7 +133,7 @@ struct Sides {
     {
         std::vector<uint32_t> out;
         for (int k = 0; k < n; ++k) {
-            uint32_t page = side ? RZBlockPoolAlloc(log2) : ctx.Original<uint32_t(__cdecl *)(uint32_t)>(0x1be354)(log2);
+            uint32_t page = side ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(RZBlockPoolAlloc(log2))) : ctx.Original<uint32_t(__cdecl *)(uint32_t)>(0x1be354)(log2);
             out.push_back(Offset(side, page));
         }
         return out;

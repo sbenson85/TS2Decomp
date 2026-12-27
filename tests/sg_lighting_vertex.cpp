@@ -6,12 +6,13 @@
 // negative (bottom-up, as slot 39 passes it), wider than the tile or not. Tiles: spans 0 (nothing to do), 1, small, 8
 // (slot 39's) and up to 13, x0 > x1 and y0 > y1 now and then (unsigned bounds: nothing drawn), corners anywhere in the
 // texture. Colours from Nice() around [-1.5, 1.5] (bytes clamped at both ends, sums past 255), NaNs planted: one, or two
-// with different payloads in different inputs (colours, normals, the scale, mAmbientScale1F0, light-set words), so the
+// with different payloads in different inputs (colours, normals, the scale, mTileAmbientScale, light-set words), so the
 // operand order of each SSE operation decides which NaN survives and which byte its bits give.
 //
 // Compared: the whole texture buffer, the fakes' event log (normal requests, the evaluation's map and name calls), the
 // object's bytes and the light sets' bytes. The texture, normals, grids and slot 41 fakes are tests/sg_lighting_tiles.h's.
 #include "sg_lighting_tiles.h"
+#include "world/cWorldDB.h" // nTSWorld::WorldTile
 
 // 0x2d6500 AddFlatQuad and 0x2d6230 AddFlatTriangle (face kinds 3, 6, 12 and others): a colour added over a tile.
 DIFF_TEST(sg_lighting_vertex_flat, 0x2d6500)
@@ -69,6 +70,8 @@ DIFF_TEST(sg_lighting_vertex_smooth, 0x2dcc40)
                            int32_t(gen() % 4), int32_t(gen())};
         static const uint8_t kKinds[] = {3, 6, 12, 0, 9, 15};
         if (gen() % 4) tile[3] = int32_t((uint32_t(tile[3]) & 0xffffff00u) | kKinds[gen() % 6]);
+        nTSWorld::WorldTile record;
+        std::memcpy(&record, tile, sizeof record);
         float scale = gen() % 4 ? float(1 + gen() % 64) / 32.0f : Nice(gen, 2.0f);
         const uint32_t salt = gen();
         const bool wide = gen() % 4 == 0;
@@ -102,8 +105,8 @@ DIFF_TEST(sg_lighting_vertex_smooth, 0x2dcc40)
             }
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) (half ? triangle : quad)(gObject, &gNormals, tile, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
-            else if (half) Ours()->LightTriangle(&gNormals, tile, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
-            else Ours()->LightQuad(&gNormals, tile, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
+            else if (half) Ours()->LightTriangle(NormalsOf(), record, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
+            else Ours()->LightQuad(NormalsOf(), record, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
             outcome[side] = TextureEnd();
         }
         svcfx::Same(ctx, outcome[0], outcome[1], label, seed);
@@ -177,7 +180,7 @@ DIFF_TEST(sg_lighting_vertex_shadowed, 0x2dd1b0)
     float *const up = GameAddress<float>(0xffd918);
     const float savedUp[3] = {up[0], up[1], up[2]};
     using TileFn = void(__thiscall *)(void *, const void *, const int32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int32_t, float);
-    using OursFn = void (cLightingManager::*)(const void *, const int32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int32_t, float);
+    using OursFn = void (cLightingManager::*)(nTSSG::cITerrainNormals *, const nTSWorld::WorldTile &, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int32_t, float);
     const TileFn originals[4] = {ctx.Original<TileFn>(0x2dd1b0), ctx.Original<TileFn>(0x2db640), ctx.Original<TileFn>(0x2ddb80),
                                  ctx.Original<TileFn>(0x2dc0e0)};
     const OursFn ours[4] = {&cLightingManager::LightQuadShadowMask, &cLightingManager::LightTriangleShadowMask,
@@ -190,6 +193,8 @@ DIFF_TEST(sg_lighting_vertex_shadowed, 0x2dd1b0)
         int32_t tile[4] = {int32_t(gen() % 4), int32_t(gen() % 4), gen() % 3 ? 0 : int32_t(1 + gen() % 3), int32_t(gen())};
         static const uint8_t kKinds[] = {3, 6, 12, 0, 9, 15};
         if (gen() % 4) tile[3] = int32_t((uint32_t(tile[3]) & 0xffffff00u) | kKinds[gen() % 6]);
+        nTSWorld::WorldTile record;
+        std::memcpy(&record, tile, sizeof record);
         const bool perVertex = gen() % 4 != 0;
         static const uint32_t kWidths[] = {1, 5, 8, 12, 13, 16, 24, 40};
         const uint32_t width = gen() % 3 ? 13 + gen() % 28 : kWidths[gen() % 8];
@@ -262,7 +267,7 @@ DIFF_TEST(sg_lighting_vertex_shadowed, 0x2dd1b0)
             }
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) originals[which](gObject, &gNormals, tile, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
-            else (Ours()->*ours[which])(&gNormals, tile, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
+            else (Ours()->*ours[which])(NormalsOf(), record, p.x0, p.y0, p.x1, p.y1, p.pixels, p.stride, s);
             outcome[side] = TextureEnd();
             outcome[side].insert(outcome[side].end(), {U(up[0]), U(up[1]), U(up[2])});
         }
@@ -381,7 +386,7 @@ DIFF_TEST(sg_lighting_vertex_tiles, 0x2cc370)
             }
             ctx.Mark(side ? "ours" : "original");
             if (side == 0) tiles(gObject);
-            else Ours()->LightTiles();
+            else Ours()->cLightingManager::LightTiles();
             outcome[side] = TextureEnd();
             outcome[side].insert(outcome[side].end(), {U(up[0]), U(up[1]), U(up[2])});
         }

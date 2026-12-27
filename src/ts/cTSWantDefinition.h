@@ -9,6 +9,7 @@
 // place the game stores the vtables besides the destructor 0x5b12d0, so every definition carries ours and the slots are in
 // effect through their callers. The cRZStrings are still hook-shaped (Construct / Destruct), so they sit in anonymous
 // unions, built and destroyed by hand as the original's inlined code does.
+#include "game/owned.h"
 #include "gz/cGZPersistResourceManager.h" // cGZPersistResourceKey
 #include "gz/cIGZPersistResource.h"
 #include "gz/cIGZPropertySet.h"
@@ -16,6 +17,9 @@
 #include "rz/cRZString.h"
 
 #include <cstdint>
+
+// The category ReadProperties gives a want that names none (text a player may see, so its wording is not copied into source).
+TS2_OWNED_STATIC(const char, dd85d4)[];
 
 // The definition's own interface (cITSWantDefinition, iid 0xed7d7b4e): slots 3-21.
 class cITSWantDefinition : public cIGZUnknown {
@@ -98,7 +102,9 @@ public:
     int32_t mRefCount = 0;                   // +0x08
     cGZPersistResourceKey mKey{};            // +0x0c the resource key (+0x18 its last word)
     uint32_t mId = 0;                        // +0x1c the want's guid ("id")
-    uint8_t mByte20 = 0;                     // +0x20 cleared by the constructor (a word store with +0x21), never read here
+    // UNKNOWN: +0x20 is cleared by the constructor 0x5b10e0 (a word store with +0x21, at 0x5b1131) and not read by any
+    // method of this class.
+    uint8_t mUnidentified20 = 0;
     uint8_t mIsFear = 0;                     // +0x21 ("isFear"; when absent, whether the score is negative)
     uint32_t mLevel = 0;                     // +0x24 ("level": 2 Power, 1 Memorable, 0 other)
     int32_t mScore = 0;                      // +0x28

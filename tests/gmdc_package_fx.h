@@ -6,7 +6,6 @@
 //   gmdcfx::Package p; p.Load(game + L"\\...package");
 //   std::vector<uint8_t> rcol; p.Find(type, group, instance, resource, rcol);
 //   size_t root = gmdcfx::RootBlock(rcol);            // the GMDC block after the RCOL header (0: not one GMDC block)
-//   gmdcfx::MakeTable();                              // once: our cGZPersistBinaryReader's slots
 //   gmdcfx::Over(&block);                             // the bytes the reader reads next
 //   face->Read(gmdcfx::Reader());                     // a container's Read over our reader and a memory stream
 //
@@ -26,6 +25,7 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <optional>
 #include <vector>
 
 namespace ifaces {
@@ -48,6 +48,22 @@ inline std::wstring GameDir()
         dir.resize(slash);
         const std::wstring probe = dir + L"\\local\\game";
         if (GetFileAttributesW((probe + L"\\Base").c_str()) != INVALID_FILE_ATTRIBUTES) return probe;
+        // A worktree anywhere (T3 worktrees live outside the checkout): its .git file names the main checkout's git directory
+        // ("gitdir: <checkout>/.git/worktrees/<name>").
+        FILE *git = nullptr;
+        if (_wfopen_s(&git, (dir + L"\\.git").c_str(), L"rb") == 0 && git) {
+            char line[MAX_PATH * 2] = {};
+            const bool read = std::fgets(line, sizeof line, git) != nullptr;
+            std::fclose(git);
+            const char *end = read && std::strncmp(line, "gitdir: ", 8) == 0 ? std::strstr(line, "/.git/worktrees/") : nullptr;
+            if (end) {
+                wchar_t checkout[MAX_PATH * 2] = {};
+                if (MultiByteToWideChar(CP_UTF8, 0, line + 8, int(end - (line + 8)), checkout, MAX_PATH * 2 - 1) > 0) {
+                    const std::wstring linked = std::wstring(checkout) + L"\\local\\game";
+                    if (GetFileAttributesW((linked + L"\\Base").c_str()) != INVALID_FILE_ATTRIBUTES) return linked;
+                }
+            }
+        }
     }
     const size_t at = std::wstring(exe).find(L"\\.claude\\worktrees\\");
     if (at != std::wstring::npos) {
@@ -269,55 +285,14 @@ inline MemIStream gIStream;
 #undef GMDCFX_BAD
 
 // ---- our reader, with a vtable of its own members (a slot nobody calls is null: a call faults) ----
-struct NoCount {
-    uint32_t AddRef() { return 1; }
-    uint32_t Release() { return 1; }
-};
-inline void *gReaderSlots[30];
-
-inline void MakeTable()
-{
-    using R = cGZPersistBinaryReader;
-    void **r = gReaderSlots;
-    r[0] = MemberAddress(&R::QueryInterface);
-    r[1] = MemberAddress(&NoCount::AddRef);
-    r[2] = MemberAddress(&NoCount::Release);
-    r[3] = MemberAddress(&R::ReadRoot);
-    r[4] = MemberAddress(&R::GetBool);
-    r[5] = MemberAddress(&R::GetSint8);
-    r[6] = MemberAddress(&R::GetUint8);
-    r[7] = MemberAddress(&R::GetSint16);
-    r[8] = MemberAddress(&R::GetUint16);
-    r[9] = MemberAddress(&R::GetSint32);
-    r[10] = MemberAddress(&R::GetUint32);
-    r[11] = MemberAddress(&R::GetFloat32);
-    r[12] = MemberAddress(&R::GetFloat64);
-    r[13] = MemberAddress(&R::GetBoolArray);
-    r[14] = MemberAddress(&R::GetVoid);
-    r[15] = MemberAddress(&R::GetVoid);
-    r[16] = MemberAddress(&R::GetSint16Array);
-    r[17] = MemberAddress(&R::GetUint16Array);
-    r[18] = MemberAddress(&R::GetSint32Array);
-    r[19] = MemberAddress(&R::GetUint32Array);
-    r[20] = MemberAddress(&R::GetFloat32Array);
-    r[21] = MemberAddress(&R::GetFloat64Array);
-    r[22] = MemberAddress(&R::GetGZStr);
-    r[23] = MemberAddress(&R::Skip);
-    r[24] = MemberAddress(&R::ReadObject);
-    r[25] = MemberAddress(&R::GetObjectRef);
-    r[26] = MemberAddress(&R::ReadStringRecord);
-    r[29] = MemberAddress(&R::DeletingDestructor);
-}
-
-inline cGZPersistBinaryReader gReaderObject;
+inline std::optional<cGZPersistBinaryReader> gReaderObject;
 
 inline ifaces::cIGZPersistReader *Reader()
 {
-    gReaderObject = cGZPersistBinaryReader{};
-    gReaderObject.mVTable = gReaderSlots;
-    gReaderObject.mRefCount = 1;
-    gReaderObject.mStream = &gIStream;
-    return reinterpret_cast<ifaces::cIGZPersistReader *>(&gReaderObject);
+    gReaderObject.emplace();
+    gReaderObject->mRefCount = 1;
+    gReaderObject->mStream = reinterpret_cast<cIGZIStream *>(&gIStream);
+    return reinterpret_cast<ifaces::cIGZPersistReader *>(&*gReaderObject);
 }
 
 } // namespace gmdcfx

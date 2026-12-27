@@ -1,6 +1,7 @@
 #include "gz/cGZDBPFIndexModifiable.h"
 
-#include "game/vtable.h"
+#include "gz/cIGZPersistDBSegmentNamespace.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
 
 #include <algorithm>
 #include <new>
@@ -9,10 +10,6 @@ namespace {
 
 using Self = cGZDBPFIndexModifiable;
 using Node = Self::Map::value_type;
-
-// The key map's slots 3 (file form -> caller's) and 4 (back), the filter's slot 3.
-using KeyMapFn = void(__thiscall *)(void *, cGZPersistResourceKey *, cGZPersistResourceKey *);
-using FilterFn = bool(__thiscall *)(void *, const cGZPersistResourceKey *);
 
 } // namespace
 
@@ -75,7 +72,7 @@ void cGZDBPFIndexModifiable::CollectGroups(std::set<uint32_t> *groups)
     for (const Node &n : mMap) groups->insert(n.first.group);
 }
 
-uint32_t cGZDBPFIndexModifiable::GetResourceKeyList(cGZDBPFResourceKeyList *list, void *filter)
+uint32_t cGZDBPFIndexModifiable::GetResourceKeyList(cGZDBPFResourceKeyList *list, cIGZPersistResourceKeyFilter *filter)
 {
     std::vector<const Node *> found;
     uint32_t count = 0;
@@ -87,7 +84,7 @@ uint32_t cGZDBPFIndexModifiable::GetResourceKeyList(cGZDBPFResourceKeyList *list
         if (n.first.type == kDirectoryType) continue;
         if (filter != nullptr) {
             const cGZPersistResourceKey key = n.first;
-            if (!VirtualCall<FilterFn, 3>(filter, &key)) continue;
+            if (!filter->IsKeyIncluded(&key.type)) continue;
         }
         if (list != nullptr) found.push_back(&n);
         ++count;
@@ -187,23 +184,23 @@ bool cGZDBPFIndexModifiable::IsRangeFree(uint32_t start, uint32_t length)
     return true;
 }
 
-bool cGZDBPFIndexModifiable::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, void *keyMap)
+bool cGZDBPFIndexModifiable::SetEntries(const cGZDBPFIndexEntry *entries, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap)
 {
     for (uint32_t i = 0; i < count; ++i, ++entries) {
         cGZPersistResourceKey key{entries->type, entries->group, entries->instance, entries->resource};
         const uint32_t memSize = entries->memSize;
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 4>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyOnLoad(&key, &key);
         Add(key, cGZDBPFIndexRecord{entries->offset, entries->size, memSize | kFlag});
     }
     return true;
 }
 
-void cGZDBPFIndexModifiable::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
+void cGZDBPFIndexModifiable::CopyEntries(cGZDBPFIndexEntry *out, cIGZPersistDBSegmentNamespace *keyMap)
 {
     for (const Node &n : mMap) {
         // The key is copied first; the key map may rewrite that copy (in place), and the copy is what is written out.
         cGZPersistResourceKey key = n.first;
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 3>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyForSave(&key, &key);
         out->type = key.type;
         out->group = key.group;
         out->instance = key.instance;
@@ -215,7 +212,7 @@ void cGZDBPFIndexModifiable::CopyEntries(cGZDBPFIndexEntry *out, void *keyMap)
     }
 }
 
-bool cGZDBPFIndexModifiable::SetEntriesFromIndex(const uint32_t *words, uint32_t count, void *keyMap,
+bool cGZDBPFIndexModifiable::SetEntriesFromIndex(const uint32_t *words, uint32_t count, cIGZPersistDBSegmentNamespace *keyMap,
                                                  uint32_t minorVersion)
 {
     // The file's index: type, group, instance, [resource for minor version 2], offset, size. The memory size starts as the
@@ -228,7 +225,7 @@ bool cGZDBPFIndexModifiable::SetEntriesFromIndex(const uint32_t *words, uint32_t
         } else {
             words += 3;
         }
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 4>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyOnLoad(&key, &key);
         const uint32_t offset = words[0], size = words[1];
         words += 2;
         Add(key, cGZDBPFIndexRecord{offset, size, size | kFlag});
@@ -236,7 +233,7 @@ bool cGZDBPFIndexModifiable::SetEntriesFromIndex(const uint32_t *words, uint32_t
     return true;
 }
 
-void cGZDBPFIndexModifiable::WriteIndexEntries(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexModifiable::WriteIndexEntries(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     const uint32_t count = static_cast<uint32_t>(mMap.size());
     if (minorVersion == 1)
@@ -247,7 +244,7 @@ void cGZDBPFIndexModifiable::WriteIndexEntries(std::vector<uint32_t> *out, void 
     uint32_t *w = out->data();
     for (const Node &n : mMap) {
         cGZPersistResourceKey key = n.first;
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 3>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyForSave(&key, &key);
         *w++ = key.type;
         *w++ = key.group;
         *w++ = key.instance;
@@ -257,14 +254,14 @@ void cGZDBPFIndexModifiable::WriteIndexEntries(std::vector<uint32_t> *out, void 
     }
 }
 
-void cGZDBPFIndexModifiable::WriteCompressionDirectory(std::vector<uint32_t> *out, void *keyMap, uint32_t minorVersion)
+void cGZDBPFIndexModifiable::WriteCompressionDirectory(std::vector<uint32_t> *out, cIGZPersistDBSegmentNamespace *keyMap, uint32_t minorVersion)
 {
     out->reserve(0x40);
     for (const Node &n : mMap) {
         // A record is compressed when it is smaller in the file than in memory.
         if (n.second.size >= (n.second.memSize & ~kFlag)) continue;
         cGZPersistResourceKey key = n.first;
-        if (keyMap != nullptr) VirtualCall<KeyMapFn, 3>(keyMap, &key, &key);
+        if (keyMap != nullptr) keyMap->MapKeyForSave(&key, &key);
         if (minorVersion == 1) {
             const uint32_t words[4] = {key.type, key.group, key.instance, n.second.memSize & ~kFlag};
             out->insert(out->end(), words, words + 4);

@@ -13,6 +13,8 @@
 #include "game/game.h"
 #include "hook/hooks.h"
 #include "shape.h"
+#include "vt_pairs.h"
+#include "rz/cRZVariant.h"
 #include "ts/cTSObjectTypeAttributeManager.h"
 
 #include <windows.h>
@@ -333,7 +335,7 @@ void __fastcall SSetMeta(Stream *, void *, void *metadata)
 {
     uint32_t words[5];
     std::memcpy(words, metadata, sizeof(words));
-    Ev({evSetMeta, words[0] == uint32_t(uintptr_t(GameAddress<void>(0xe6180c))), words[1], words[2], words[3], words[4]});
+    Ev({evSetMeta, vtpair::IsTable(words[0], cRZVariant::kVTable), words[1], words[2], words[3], words[4]});
     ::operator delete(metadata, 0x14);
 }
 uint32_t __fastcall SGetError(Stream *, void *)
@@ -624,6 +626,47 @@ DIFF_TEST(ObjectTypeAttributeManager_Read, 0x4d8ca0)
             FreeManager(m);
             return uint32_t(res);
         });
+}
+
+// Ours only (narrowed, lane 261204m): a stream whose failed reads write nothing. The original then reads its uninitialised
+// locals; ours start at 0, so the metadata gets record version 0 (the same words as with a stream that writes 0) and no
+// entry is read.
+namespace {
+uint8_t __fastcall SGet32Silent(Stream *, void *, uint32_t *)
+{
+    Ev({evGet32});
+    gError = true;
+    return 0;
+}
+// Fills the stack below the caller with a pattern, so an uninitialised local in the next call is not a leftover 0.
+__declspec(noinline) void PoisonStack()
+{
+    volatile uint8_t pad[2048];
+    for (auto &x : pad) x = 0xa5;
+}
+} // namespace
+DIFF_TEST(ObjectTypeAttributeManager_ReadNothingWritten, 0x4d8ca0)
+{
+    Blob meta[2];
+    for (int silent = 0; silent < 2; ++silent) {
+        Mgr *m = Mgr::Create();
+        ResetStream(true);
+        gWords.clear();
+        gTruncate = 0;
+        gForceError = false;
+        if (silent) gStreamVT[9] = reinterpret_cast<void *>(&SGet32Silent);
+        gEv.clear();
+        PoisonStack();
+        const bool res = m->cTSObjectTypeAttributeManager::Read(reinterpret_cast<ifaces::cIGZIStream *>(&gStream));
+        for (size_t i = 0; i < gEv.size(); ++i)
+            if (gEv[i] == evSetMeta && i + 5 < gEv.size()) meta[silent].assign(gEv.begin() + i, gEv.begin() + i + 6);
+        size_t gets = 0;
+        for (uint32_t e : gEv) gets += e == evGet32;
+        if (silent && (res || gets != 4)) ctx.Fail("silent stream: returned %d after %zu reads (expected 0 after 4)", res, gets);
+        FreeManager(m);
+        ++ctx.cases;
+    }
+    if (meta[0].empty() || meta[0] != meta[1]) ctx.Fail("silent stream: the metadata differs from a stream that writes 0");
 }
 
 namespace {

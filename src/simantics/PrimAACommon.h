@@ -1,9 +1,13 @@
 #pragma once
-// Helpers shared by the lane AA primitive handlers (PrimAA70.cpp, PrimAA6D.cpp): vtable calls, param reads, the
+// Helpers shared by the PrimAA primitive handlers (PrimAA70.cpp, PrimAA6D.cpp): vtable calls, param reads, the
 // operand reader, string-table loaders, reference holders, handle tags and the two vector shapes the handlers touch.
 #include "game/game.h"
 #include "game/original.h"
 #include "game/vtable.h"
+#include "gz/cGZAny.h"
+#include "gz/cIGZUnknown.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeSim.h"
 #include "rz/RZAutoRef.h"
 #include "rz/cRZString.h"
 #include "simantics/PrimAA.h"
@@ -39,16 +43,15 @@ inline bool Bit(const uint8_t *p, size_t off, int bit)
 }
 
 // The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments, the value in ax.
-inline int16_t Read(PrimAAObject *self, uint32_t scope, uint32_t id)
+inline int16_t Read(PrimAAObject *prim, uint32_t scope, uint32_t id)
 {
-    void *sub = &self->mSecondary;
-    return Call<int16_t>(sub, 7, scope, id, 0u, 0u, 0u, 0u, 0u);
+    return static_cast<int16_t>(As<ifaces::cTSTreeSim>(&prim->mSecondary)->ReadOperand(scope, id, 0u, 0u, 0u, 0u, 0u));
 }
 
 // The data word accessor (slot 19 of the primary vtable, 0x4c): a 16-bit value in ax.
-inline int16_t DataWord(PrimAAObject *self, uint32_t index)
+inline int16_t DataWord(PrimAAObject *prim, uint32_t index)
 {
-    return static_cast<int16_t>(Call<uint32_t>(self, 19, index));
+    return As<ifaces::cTSObject>(prim)->GetArgument(index);
 }
 
 // A string-table loader object (cTSString: vtable 0xda5128, 0x34 bytes): a cRZString that fills itself from the string tables
@@ -111,23 +114,23 @@ struct VBRef {
 struct UnkRef {
     void *p = nullptr;
     UnkRef() = default;
-    explicit UnkRef(void *object) : p(object)
+    explicit UnkRef(void *target) : p(target)
     {
-        if (p) Call<uint32_t>(p, 1);
+        if (p) As<::cIGZUnknown>(p)->AddRef();
     }
     UnkRef(const UnkRef &) = delete;
     UnkRef &operator=(const UnkRef &) = delete;
-    void Assign(void *object)
+    void Assign(void *target)
     {
-        if (object == p) return;
+        if (target == p) return;
         void *old = p;
-        if (object) Call<uint32_t>(object, 1);
-        p = object;
-        if (old) Call<uint32_t>(old, 2);
+        if (target) As<::cIGZUnknown>(target)->AddRef();
+        p = target;
+        if (old) As<::cIGZUnknown>(old)->Release();
     }
     ~UnkRef()
     {
-        if (p) Call<uint32_t>(p, 2);
+        if (p) As<::cIGZUnknown>(p)->Release();
     }
 };
 
@@ -144,13 +147,13 @@ struct OutRef {
         if (p) {
             void *old = p;
             p = nullptr;
-            Call<uint32_t>(old, 2);
+            As<::cIGZUnknown>(old)->Release();
         }
         return &p;
     }
     ~OutRef()
     {
-        if (p) Call<uint32_t>(p, 2);
+        if (p) As<::cIGZUnknown>(p)->Release();
     }
 };
 
@@ -210,20 +213,11 @@ void *AllocateThroughAllocatorService(size_t bytes);
 
 // A new, empty string-keyed property set: our cGZPropertySetString (the original builds the game's, vtable 0xd9f718).
 // Created with a count of zero; the creator takes a reference (slot 1) and drops it (slot 2) when done.
-void *NewPropertySet();
+cIGZPropertySetString *NewPropertySet();
 
-// The value holders slot 3 of a property set takes: vtable 0xda3d48 with a dword (57c640), vtable 0xd9c670 with a byte
-// (57c620). Their destructor (0x14c180) only rewrites the vtable pointer.
-struct PropInt {
-    const void *vtable;
-    uint32_t value;
-    explicit PropInt(int32_t v);
-};
-struct PropBool {
-    const void *vtable;
-    uint8_t value;
-    explicit PropBool(bool v);
-};
+// The value holders slot 3 of a property set takes: AnySint32 (vtable 0xda3d48) and AnyBoolean (vtable 0xd9c670).
+using PropInt = gz::AnySint32;
+using PropBool = gz::AnyBoolean;
 static_assert(sizeof(PropInt) == 8, "PropInt layout");
 static_assert(sizeof(PropBool) == 8, "PropBool layout");
 

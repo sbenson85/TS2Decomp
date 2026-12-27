@@ -6,6 +6,7 @@
 // sandbox directory and on handles opened there; nullptr if the import isn't sandboxed.
 void *SandboxedImport(const std::string &dll, const std::string &fn);
 bool InitSandbox();
+bool EnsureSandboxDir();
 void CleanupSandbox();
 
 // Raises the import trap naming `what` (defined in image.cpp).

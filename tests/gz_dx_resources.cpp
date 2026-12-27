@@ -80,7 +80,7 @@ inline constexpr drawfx::Slot kDeviceSlots[] = {
     {0, drawfx::Ret::Int, true, "IsDeviceReady", ""},       // 35
     {0, drawfx::Ret::Int, true, "InScene", ""},             // 36
     U, U, U, U, U, U, U, U,
-    {0, drawfx::Ret::Int, true, "GetDeviceEnum45", ""},     // 45
+    {0, drawfx::Ret::Int, true, "GetDeviceEnumDXConst", ""}, // 45
     {0, drawfx::Ret::Int, true, "WaitForGpu", ""},          // 46
     U,
     {0, drawfx::Ret::Int, true, "GetD3DDevice", ""},        // 48
@@ -612,7 +612,9 @@ bool CreateSurface(std::mt19937 &g, void *s, Kind k)
     const uint32_t w = Pick(g, {1, 4, 8, 64}), h = Pick(g, {1, 4, 8, 64});
     bool r = false;
     switch (k) {
-    case kImage: r = RawSlot<29, bool>(s, device, w, h, format, uint32_t(g() % 6)); break;
+    // Pool choices 0-3 only: the original leaves the pool uninitialised for any other (it passes the device pointer
+    // left in a register); the callers pass 1 or 2 (docs/verification.md, plausible-code narrowing).
+    case kImage: r = RawSlot<29, bool>(s, device, w, h, format, uint32_t(g() % 4)); break;
     case kLockableTarget: r = RawSlot<29, bool>(s, device, w, h, format); break;
     default: r = RawSlot<25, bool>(s, device, w, h, format, uint32_t(g() % 3), uint32_t(g() % 2)); break;
     }

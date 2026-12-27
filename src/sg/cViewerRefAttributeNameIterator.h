@@ -23,7 +23,7 @@
 namespace nGZSceneGraph {
 
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x14>, 10f639c); // cViewerRefAttributeNameIterator's pool (operator new / delete)
-class cViewerRefAttributeNameIterator final : public cIArrayAttributeEntryIterator {
+class cViewerRefAttributeNameIterator : public cIArrayAttributeEntryIterator {
 public:
     static constexpr uint32_t kPool = 0x10f639c; // cRZFastFixedAllocator2<0x14> (0xa648c0 / 0xa648f0)
 

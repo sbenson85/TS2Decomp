@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <functional>
 #include <random>
 
 namespace cp = nGZCommandParser;
@@ -58,7 +59,7 @@ DIFF_TEST(cCommand_Construct, 0xaf7820)
         void *retB = reinterpret_cast<cp::cCommand *>(b.words)->Construct();
         ++ctx.cases;
         if (retA != a.words || retB != b.words) ctx.Fail("cCommand ctor (case %d) returned %p / %p, expected this", i, retA, retB);
-        if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("cCommand ctor (case %d): object or canary differs from original", i);
+        if (!vtpair::SameBytes(&a, &b, sizeof(a))) ctx.Fail("cCommand ctor (case %d): object or canary differs from original", i);
     }
 }
 
@@ -73,7 +74,7 @@ template <class T> void DestructTest(difftest::Context &ctx, uint32_t rva, void 
         orig(a.words);
         (reinterpret_cast<T *>(b.words)->*ours)();
         ++ctx.cases;
-        if (std::memcmp(&a, &b, size + 8) != 0) ctx.Fail("destructor %x (case %d): object differs from original", rva, i);
+        if (!vtpair::SameBytes(&a, &b, size + 8)) ctx.Fail("destructor %x (case %d): object differs from original", rva, i);
     }
 }
 
@@ -110,7 +111,7 @@ template <class T> void DeletingTest(difftest::Context &ctx, uint32_t rva, T *(T
         if (flags & 1) {
             if (!freedA) ctx.Fail("deleting destructor %x flags %x: original did not free", rva, flags);
         } else {
-            if (std::memcmp(a, b, size) != 0) ctx.Fail("deleting destructor %x flags %x: object differs", rva, flags);
+            if (!vtpair::SameBytes(a, b, size)) ctx.Fail("deleting destructor %x flags %x: object differs", rva, flags);
             ::operator delete(a);
             ::operator delete(b);
         }
@@ -254,7 +255,7 @@ template <class T, class Fn> void SetContextTest(difftest::Context &ctx, uint32_
         void *parser = reinterpret_cast<void *>(Pick(gen, {0, 1, 4, 0xffffffffu}));
         void *state = reinterpret_cast<void *>(Pick(gen, {0, 1, 3, 4, 5, 0xfffffffcu, 0xffffffffu}));
         orig(a.Ptr(), parser, state);
-        (reinterpret_cast<T *>(b.Ptr())->*ours)(parser, state);
+        std::invoke(ours, reinterpret_cast<T *>(b.Ptr()), parser, state);
         ++ctx.cases;
         if (std::memcmp(&a, &b, sizeof(a)) != 0)
             ctx.Fail("SetContext %x (parser %p, state %p): object differs: +4 %08x vs %08x, +8 %08x vs %08x, +c %08x vs %08x", rva,
@@ -268,9 +269,12 @@ DIFF_TEST(cCommandT_SetContextAdjusted, 0x24c810)
 {
     SetContextTest<cp::cCommandT>(ctx, 0x24c810, &cp::cCommandT::SetContextAdjusted);
 }
-DIFF_TEST(cCommandT_SetContextExact, 0x369510)
+// 0x369510: the alias stub's slot 3 (the state kept as given). Called by name: the object is random bytes.
+DIFF_TEST(cAliasStubCommand_SetContext, 0x369510)
 {
-    SetContextTest<cp::cCommandT>(ctx, 0x369510, &cp::cCommandT::SetContextExact);
+    SetContextTest<cp::cAliasStubCommand>(ctx, 0x369510, [](cp::cAliasStubCommand *self, void *parser, void *state) {
+        self->cAliasStubCommand::SetContext(static_cast<cp::cIBaseParser *>(parser), state);
+    });
 }
 DIFF_TEST(cMetaCommandT_SetContextAdjusted, 0x24c860)
 {
@@ -309,6 +313,38 @@ DIFF_TEST(cBlockCommandT_SetContextAdjusted, 0x2c3c40)
         if (std::memcmp(&a, &b, sizeof(a)) != 0) ctx.Fail("cBlockCommandT::SetContextAdjusted (state %p): object differs", state);
         if (!SameLogs(logA, a.Ptr(), logB, b.Ptr())) ctx.Fail("cBlockCommandT::SetContextAdjusted: calls differ (%zu vs %zu)", logA.size(), logB.size());
         if (logA.size() != 1 || logA[0].slot != 43) ctx.Fail("cBlockCommandT::SetContextAdjusted: expected one slot-43 call");
+    }
+}
+
+// Slot 3 of the block base (the hook row's adapter): the state and the parser kept, the parser's case flag asked once
+// (cIBaseParser slot 43, only its low byte stored).
+DIFF_TEST(cBlockCommand_SetContext, 0xaf7bd0)
+{
+    auto orig = ctx.Original<Ret8Fn>(0xaf7bd0);
+    std::mt19937 gen(0xaf7bd0);
+    FakeVTable parserVt(2);
+    parserVt.Set<43>(0);
+    alignas(8) uint8_t parser[16] = {};
+    *reinterpret_cast<void **>(parser) = parserVt.slots;
+    for (int i = 0; i < 2000; ++i) {
+        Obj<0x40> a, b;
+        a.Fill(gen);
+        b = a;
+        parserVt.ret[43] = gen();
+        void *state = reinterpret_cast<void *>(Pick(gen, {0, 1, 4, 0xfffffffcu, 0xffffffffu}));
+        gLog.clear();
+        orig(a.Ptr(), parser, state);
+        auto logA = gLog;
+        gLog.clear();
+        gzcmd::cBlockCommandAdapters::SetContext(reinterpret_cast<gzcmd::cBlockCommand *>(b.Ptr()), nullptr,
+                                                 reinterpret_cast<cp::cIBaseParser *>(parser), state);
+        auto logB = gLog;
+        ++ctx.cases;
+        if (std::memcmp(&a, &b, sizeof(a)) != 0)
+            ctx.Fail("cBlockCommand::SetContext (state %p, flag %08x): object differs (+3c %02x vs %02x)", state, parserVt.ret[43],
+                     static_cast<uint8_t *>(a.Ptr())[0x3c], static_cast<uint8_t *>(b.Ptr())[0x3c]);
+        if (!SameLogs(logA, a.Ptr(), logB, b.Ptr())) ctx.Fail("cBlockCommand::SetContext: calls differ (%zu vs %zu)", logA.size(), logB.size());
+        if (logA.size() != 1 || logA[0].slot != 43) ctx.Fail("cBlockCommand::SetContext: expected one slot-43 call");
     }
 }
 
@@ -355,20 +391,20 @@ DIFF_TEST(cCommand_ReturnsZero, 0x6c6b0)
 
 // ---- name and help strings ------------------------------------------------------------------------
 
-template <class T> void NameTest(difftest::Context &ctx, uint32_t rva, const char *(T::*ours)() const)
+template <class T> void NameTest(difftest::Context &ctx, uint32_t rva)
 {
     auto orig = ctx.Original<const char *(__thiscall *)(void *)>(rva);
     std::mt19937 gen(rva);
     for (int i = 0; i < 10; ++i) {
         Obj<64> a;
         a.Fill(gen);
-        const char *ra = orig(a.Ptr()), *rb = (reinterpret_cast<T *>(a.Ptr())->*ours)();
+        const char *ra = orig(a.Ptr()), *rb = reinterpret_cast<T *>(a.Ptr())->T::GetName();
         ++ctx.cases;
         if (ra != rb) ctx.Fail("name %x: %p vs %p", rva, ra, rb);
     }
 }
 
-template <class T> void HelpTest(difftest::Context &ctx, uint32_t rva, const char *(T::*ours)(uint32_t) const)
+template <class T> void HelpTest(difftest::Context &ctx, uint32_t rva)
 {
     auto orig = ctx.Original<const char *(__thiscall *)(void *, uint32_t)>(rva);
     std::mt19937 gen(rva);
@@ -376,15 +412,15 @@ template <class T> void HelpTest(difftest::Context &ctx, uint32_t rva, const cha
         Obj<64> a;
         a.Fill(gen);
         uint32_t index = i < 3 ? i : gen();
-        const char *ra = orig(a.Ptr(), index), *rb = (reinterpret_cast<T *>(a.Ptr())->*ours)(index);
+        const char *ra = orig(a.Ptr(), index), *rb = reinterpret_cast<T *>(a.Ptr())->T::GetHelp(index);
         ++ctx.cases;
         if (ra != rb) ctx.Fail("help %x index %u: %p vs %p", rva, index, ra, rb);
     }
 }
 
 #define STRING_TESTS(cls, nameRva, helpRva)                                                             \
-    DIFF_TEST(cls##_GetName, nameRva) { NameTest<cp::cls>(ctx, nameRva, &cp::cls::GetName); }          \
-    DIFF_TEST(cls##_GetHelp, helpRva) { HelpTest<cp::cls>(ctx, helpRva, &cp::cls::GetHelp); }
+    DIFF_TEST(cls##_GetName, nameRva) { NameTest<cp::cls>(ctx, nameRva); }                             \
+    DIFF_TEST(cls##_GetHelp, helpRva) { HelpTest<cp::cls>(ctx, helpRva); }                   
 
 STRING_TESTS(cArrayCreateCommand, 0xb03b90, 0xaff5f0);
 STRING_TESTS(cAssertCommand, 0xb03ba0, 0xaff600);

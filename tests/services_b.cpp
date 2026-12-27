@@ -3,6 +3,7 @@
 // runs the original on the first and ours through its own vtable slot on the second with the same arguments, and compares
 // the whole tree (shape, colours, strings) and everything the operations report to their arguments.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "gz/cGZRegistry.h"
 
 #include <cctype>
@@ -53,7 +54,7 @@ template <class Fn> Fn OurSlot(cGZRegistry *r, int slot) { return reinterpret_ca
 
 bool SameString(const cRZString &a, const cRZString &b)
 {
-    return a.mVTable == b.mVTable && a.mString == b.mString && a.mRefCount == b.mRefCount;
+    return vtpair::Same(a.mVTable, b.mVTable) && a.mString == b.mString && a.mRefCount == b.mRefCount;
 }
 
 bool SameNode(const cGZRegistryNode *a, const cGZRegistryNode *b, const cGZRegistryNode *headA, const cGZRegistryNode *headB)

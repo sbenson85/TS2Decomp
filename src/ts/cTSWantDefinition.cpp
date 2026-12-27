@@ -1,9 +1,7 @@
-// cTSWantDefinition (lane IL): see the header. Property names and values are the image's strings, read through their
-// pointer cells at run time; the literals the original passes by address are read at their addresses.
+// cTSWantDefinition (lane IL): see the header. Property names and values are the image's strings (the original reads
+// them through a table of pointers at 0x1017278), written here as literals.
 #include "ts/cTSWantDefinition.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
 #include "gz/cGZAny.h"
 #include "gz/cGZPropertySet.h"
 #include "rz/ServiceGetters.h"
@@ -11,6 +9,7 @@
 
 #include <cstddef>
 #include <new>
+#include "ifaces/cITSPersistSystem.h"
 
 static_assert(offsetof(cTSWantDefinition, mRefCount) == 0x08, "mRefCount");
 static_assert(offsetof(cTSWantDefinition, mKey) == 0x0c, "mKey");
@@ -31,66 +30,66 @@ static_assert(offsetof(cTSWantDefinition, mCategory) == 0x180, "mCategory");
 
 namespace {
 
-// Pointer cells of the image's strings: property names, then values.
-enum Cell : uint32_t {
-    kId = 0x1017278, kScore = 0x101727c, kInfluence = 0x1017280, kIsFear = 0x1017284, kLevel = 0x1017288,
-    kName = 0x101728c, kNodeText = 0x1017290, kCategory = 0x1017294, kFolder = 0x1017298, kPrimaryIcon = 0x101729c,
-    kSecondaryIcon = 0x10172a0, kStringSet = 0x10172a4, kCheckTree = 0x10172a8, kFeedbackTree = 0x10172ac,
-    kSimArrayTree = 0x10172b0, kEventRequiresSim = 0x10172b4, kEventRequiresObject = 0x10172b8, kObjectType = 0x10172bc,
-    kIntegerOperator = 0x10172c0, kIntegerMultiplier = 0x10172c4, kGameVersionFlags = 0x10172c8,
-    kMemorable = 0x10172cc, kPower = 0x10172d0,
-    kDefaultFeedbackTree = 0x1011cd4,
-};
-// Literals the original passes by address.
-constexpr uint32_t kUnnamedFormat = 0xdd8604;      // "<unnamed want 0x%08x>"
-constexpr uint32_t kMissingStringFormat = 0xdd85e4; // "#### missing string for <%s>"
-constexpr uint32_t kDefaultCategory = 0xdd85d4;    // 13 characters
-constexpr uint32_t kDefaultCategoryLength = 0xd;
-constexpr uint32_t kCloseAngle = 0xdcb1c0;         // ">"
-constexpr uint32_t kWantsGroupName = 0xdcb4e8;     // the persist system's group name of the want string tables
+// Property names.
+constexpr char kId[] = "id";
+constexpr char kScore[] = "score";
+constexpr char kInfluence[] = "influence";
+constexpr char kIsFear[] = "isFear";
+constexpr char kLevel[] = "level";
+constexpr char kName[] = "name";
+constexpr char kNodeText[] = "nodeText";
+constexpr char kCategory[] = "category";
+constexpr char kFolder[] = "folder";
+constexpr char kPrimaryIcon[] = "primaryIcon";
+constexpr char kSecondaryIcon[] = "secondaryIcon";
+constexpr char kStringSet[] = "stringSet";
+constexpr char kCheckTree[] = "checkTree";
+constexpr char kFeedbackTree[] = "feedbackTree";
+constexpr char kSimArrayTree[] = "simArrayTree";
+constexpr char kEventRequiresSim[] = "eventRequiresSim";
+constexpr char kEventRequiresObject[] = "eventRequiresObject";
+constexpr char kObjectType[] = "objectType";
+constexpr char kIntegerOperator[] = "integerOperator";
+constexpr char kIntegerMultiplier[] = "integerMultiplier";
+constexpr char kGameVersionFlags[] = "gameVersionFlags";
+// Level values.
+constexpr char kMemorable[] = "Memorable";
+constexpr char kPower[] = "Power";
+
+constexpr char kDefaultFeedbackTree[] = "CT - Handle Feedback";
+constexpr char kUnnamedFormat[] = "<unnamed want 0x%08x>";
+constexpr char kMissingStringFormat[] = "#### missing string for <%s>";
+constexpr char kWantsGroupName[] = "Wants"; // the persist system's group name of the want string tables
 
 constexpr uint32_t kIconType = 0x856ddbac; // the icon keys' type and group
 constexpr uint32_t kIconGroup = 0x499db772;
 
 // The value names of objectType and integerOperator, in the order tested.
 struct Mapping {
-    uint32_t cell;
+    const char *name;
     uint32_t value;
 };
 constexpr Mapping kObjectTypes[] = {
-    {0x10172d4, 1}, {0x10172d8, 3}, {0x10172dc, 2}, {0x10172e0, 5}, {0x10172e4, 4}, {0x10172e8, 6},
+    {"Sim", 1}, {"Category", 3}, {"Guid", 2}, {"Career", 5}, {"Skill", 4}, {"Badge", 6},
 };
 constexpr Mapping kOperators[] = {
-    {0x10172ec, 1}, {0x10172f0, 2}, {0x10172f4, 3}, {0x10172f8, 4}, {0x10172fc, 5},
+    {"Equals", 1}, {"Less_Then", 2}, {"Greater_Then", 3}, {"Less_Then_Or_Equals", 4}, {"Greater_Then_Or_Equals", 5},
 };
 
-const char *Text(uint32_t cell) { return *GameAddress<const char *>(cell); }
-
 // The persist system (cached getter 0xb390c0): slot 10 gives a group id by name.
-void *PersistSystem() { return CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>(); }
+void *PersistSystem() { return CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>(); }
 
-// cIGZString's virtual slots the original calls (through the string's own vtable).
-bool IsEqual(cIGZString *s, const char *text)
-{
-    return VirtualCall<bool(__thiscall *)(void *, const char *, uint32_t, bool), 9>(s, text, 0xffffffffu, true);
-}
-void AssignFrom(cRZString *target, cIGZString *source)
-{
-    VirtualCall<cRZString *(__thiscall *)(void *, cIGZString *), 16>(target, source);
-}
+// Case-sensitive, up to the text's terminator.
+bool IsEqual(const cIGZString *s, const char *text) { return s->IsEqual(text, 0xffffffffu, true); }
 
-// The value locals of ReadProperties / WriteProperties: AnySint32 and AnyString are the game's layouts (the game's vtables:
-// no class of ours yet); AnyUint32 and AnyBoolean are ours.
-AnySint32 Sint32(int32_t value) { return {GameAddress<void>(gzany::kSint32VTable), value}; }
-
-bool Get(cIGZPropertySetString *set, uint32_t cell, void *value)
+bool Get(cIGZPropertySetString *set, const char *name, void *value)
 {
-    const GZServiceString key(Text(cell));
+    const GZServiceString key(name);
     return set->GetPropertyValue(&key, value);
 }
-void Put(cIGZPropertySetString *set, uint32_t cell, void *value)
+void Put(cIGZPropertySetString *set, const char *name, void *value)
 {
-    const GZServiceString key(Text(cell));
+    const GZServiceString key(name);
     set->SetProperty(&key, value);
 }
 
@@ -98,7 +97,7 @@ void Put(cIGZPropertySetString *set, uint32_t cell, void *value)
 template <size_t N> bool Match(cIGZString *s, const Mapping (&map)[N], uint32_t &out)
 {
     for (const Mapping &m : map)
-        if (IsEqual(s, Text(m.cell))) {
+        if (IsEqual(s, m.name)) {
             out = m.value;
             return true;
         }
@@ -154,7 +153,7 @@ uint32_t cTSWantDefinition::GetId() { return mId; }
 
 cRZString *cTSWantDefinition::GetName()
 {
-    if (mNodeText.mString.empty()) mNodeText.Sprintf(GameAddress<const char>(kUnnamedFormat), mId);
+    if (mNodeText.mString.empty()) mNodeText.Sprintf(kUnnamedFormat, mId);
     return &mNodeText;
 }
 
@@ -170,19 +169,16 @@ void cTSWantDefinition::GetString(uint32_t index, cIGZString *out)
 {
     cRZString &s = mStrings[index];
     if (!s.mString.empty()) {
-        VirtualCall<void(__thiscall *)(void *, const cIGZString *), 17>(out, s.AsInterface());
+        out->Copy(*s.AsInterface());
         return;
     }
     // "<" + the name + ">"
-    alignas(4) uint8_t bytes[sizeof(cRZString)];
-    auto *const text = reinterpret_cast<cRZString *>(bytes);
-    text->Construct();
-    text->mString.assign(1, '<');
+    cRZString text;
+    text.mString.assign(1, '<');
     const cRZString *const name = GetName();
-    text->mString.append(name->mString.data(), name->mString.size());
-    text->mString.append(GameAddress<const char>(kCloseAngle), 1);
-    VirtualCall<void(__thiscall *)(void *, const cIGZString *), 17>(out, text->AsInterface());
-    text->Destruct();
+    text.mString.append(name->mString.data(), name->mString.size());
+    text.mString.append(1, '>');
+    out->Copy(*text.AsInterface());
 }
 
 cRZString *cTSWantDefinition::GetCheckTree() { return &mCheckTree; }
@@ -200,11 +196,11 @@ void cTSWantDefinition::WriteProperties(cIGZPropertySetString *set)
         Put(set, kId, &value);
     }
     {
-        AnySint32 value = Sint32(mScore);
+        gz::AnySint32 value(mScore);
         Put(set, kScore, &value);
     }
     {
-        AnySint32 value = Sint32(mInfluence);
+        gz::AnySint32 value(mInfluence);
         Put(set, kInfluence, &value);
     }
     {
@@ -212,24 +208,23 @@ void cTSWantDefinition::WriteProperties(cIGZPropertySetString *set)
         Put(set, kIsFear, &value);
     }
     // nodeText: a new string with the node text's characters (its slots 7 and 6), held by an AnyString.
-    const uint32_t length = VirtualCall<uint32_t(__thiscall *)(void *), 7>(&mNodeText);
-    const char *const characters = VirtualCall<const char *(__thiscall *)(void *), 6>(&mNodeText);
+    const uint32_t length = mNodeText.AsInterface()->Strlen();
+    const char *const characters = mNodeText.AsInterface()->Data();
     auto *const copy = static_cast<cRZString *>(::operator new(sizeof(cRZString)));
     copy->Construct();
     copy->mString.assign(characters, length);
-    AnyString value{GameAddress<void>(gzany::kStringVTable), nullptr};
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(copy);
+    gz::AnyString value;
+    copy->AddRef();
     value.mString = copy->AsInterface();
     Put(set, kNodeText, &value);
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(value.mString);
 }
 
 void cTSWantDefinition::ReadProperties(cIGZPropertySetString *set)
 {
     // One value local per type, reused from property to property (a failed lookup leaves it as it was).
-    AnyString text{GameAddress<void>(gzany::kStringVTable), nullptr};
+    gz::AnyString text;
     gz::AnyUint32 number(0);
-    AnySint32 signedNumber = Sint32(0);
+    gz::AnySint32 signedNumber(0);
     gz::AnyBoolean flag(0);
 
     if (Get(set, kId, &number)) mId = number.mValue;
@@ -237,31 +232,30 @@ void cTSWantDefinition::ReadProperties(cIGZPropertySetString *set)
     if (Get(set, kInfluence, &signedNumber)) mInfluence = signedNumber.mValue;
     mIsFear = Get(set, kIsFear, &flag) ? flag.mValue : uint8_t(uint32_t(mScore) >> 31);
     if (Get(set, kLevel, &text)) {
-        if (IsEqual(text.mString, Text(kPower))) mLevel = 2;
-        else mLevel = IsEqual(text.mString, Text(kMemorable)) ? 1 : 0;
+        if (IsEqual(text.mString, kPower)) mLevel = 2;
+        else mLevel = IsEqual(text.mString, kMemorable) ? 1 : 0;
     }
     if (Get(set, kPrimaryIcon, &number)) mPrimaryIcon.instance = number.mValue;
     if (Get(set, kSecondaryIcon, &number)) mSecondaryIcon.instance = number.mValue;
-    if (Get(set, kCheckTree, &text)) AssignFrom(&mCheckTree, text.mString);
-    if (Get(set, kFeedbackTree, &text)) AssignFrom(&mFeedbackTree, text.mString);
-    else mFeedbackTree.mString.assign(Text(kDefaultFeedbackTree));
-    if (Get(set, kSimArrayTree, &text)) AssignFrom(&mSimArrayTree, text.mString);
+    if (Get(set, kCheckTree, &text)) *mCheckTree.AsInterface() = *text.mString;
+    if (Get(set, kFeedbackTree, &text)) *mFeedbackTree.AsInterface() = *text.mString;
+    else mFeedbackTree.mString.assign(kDefaultFeedbackTree);
+    if (Get(set, kSimArrayTree, &text)) *mSimArrayTree.AsInterface() = *text.mString;
     if (Get(set, kEventRequiresSim, &flag) && flag.mValue) mObjectType = 1;
     if (Get(set, kEventRequiresObject, &flag) && flag.mValue) mObjectType = 2;
     if (Get(set, kGameVersionFlags, &number)) mGameVersionFlags = number.mValue;
     if (Get(set, kObjectType, &text)) Match(text.mString, kObjectTypes, mObjectType);
     if (Get(set, kIntegerOperator, &text)) Match(text.mString, kOperators, mIntegerOperator);
     if (Get(set, kIntegerMultiplier, &signedNumber)) mIntegerMultiplier = signedNumber.mValue;
-    if (Get(set, kNodeText, &text) || Get(set, kName, &text)) AssignFrom(&mNodeText, text.mString);
-    if (Get(set, kCategory, &text) || Get(set, kFolder, &text)) AssignFrom(&mCategory, text.mString);
-    else mCategory.mString.assign(GameAddress<const char>(kDefaultCategory), kDefaultCategoryLength);
+    if (Get(set, kNodeText, &text) || Get(set, kName, &text)) *mNodeText.AsInterface() = *text.mString;
+    if (Get(set, kCategory, &text) || Get(set, kFolder, &text)) *mCategory.AsInterface() = *text.mString;
+    else mCategory.mString.assign(ts2_rva_dd85d4);
 
     // stringSet: entries 1-4 of that string table (group "Wants") become mStrings[1..4]; a missing entry 1 says so, a
     // missing 2 or 3 repeats entry 1, a missing 4 stays empty.
     if (Get(set, kStringSet, &number) && number.mValue < 0x8000 && number.mValue != 0) {
         const uint16_t table = uint16_t(number.mValue);
-        const uint32_t group = VirtualCall<uint32_t(__thiscall *)(void *, const char *), 10>(
-            PersistSystem(), GameAddress<const char>(kWantsGroupName));
+        const uint32_t group = As<ifaces::cITSPersistSystem>(PersistSystem())->GetGroupIdForPathChars(kWantsGroupName);
         for (uint16_t entry = 1; entry < kStringCount; ++entry) {
             alignas(4) uint8_t loaderBytes[sizeof(cTSString)];
             auto *const loader = reinterpret_cast<cTSString *>(loaderBytes);
@@ -271,7 +265,7 @@ void cTSWantDefinition::ReadProperties(cIGZPropertySetString *set)
             value->Construct();
             value->mString.assign(loader->mString.mString);
             if (value->mString.empty()) {
-                if (entry == 1) value->Sprintf(GameAddress<const char>(kMissingStringFormat), GetName()->mString.c_str());
+                if (entry == 1) value->Sprintf(kMissingStringFormat, GetName()->mString.c_str());
                 else if (entry != 4) value->mString.assign(mStrings[1].mString);
             }
             mStrings[entry].mString.assign(value->mString);
@@ -279,7 +273,6 @@ void cTSWantDefinition::ReadProperties(cIGZPropertySetString *set)
             loader->Destruct();
         }
     }
-    if (text.mString) VirtualCall<uint32_t(__thiscall *)(void *), 2>(text.mString);
 }
 
 cGZPersistResourceKey cTSWantDefinition::GetKey() { return mKey; }

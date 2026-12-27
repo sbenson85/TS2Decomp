@@ -1,5 +1,5 @@
 // Differential tests for cTSString, the string-table loader object (src/ts/cTSString.*): the empty constructor (0x1d0fb0), the
-// assignment (0x1d1000), the loading constructors (0x1d0df0, 0x1d0e90), the loader behind them (0x1d10d0), the deleting destructor
+// assignment (0x1d1000), the loading constructors (0x1d0df0, 0x1d0e90, 0x1d0d70), the loader behind them (0x1d10d0), the deleting destructor
 // (0x1d1060), the forwarding of slot 16 (0x1d1050) and the resource manager getter the loader asks (0x9c5b26).
 //
 // The loader's only outside world is the resource manager, so the tests install the fake of tests/ts_string_fake.h in the game's
@@ -7,7 +7,9 @@
 // compared. The fake answers from a seeded text, with bullets (U+2022) scattered through it, so the replacement by zero width
 // spaces is exercised on every kind of neighbourhood.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
+#include "gz/cGZPersistResourceManager.h"
 #include "ts/cTSString.h"
 #include "ts_string_fake.h"
 
@@ -18,6 +20,11 @@
 #include <string>
 
 namespace {
+
+const vtpair::Entry kTSStringVtPairs[] = {
+    {"cTSString", cTSString::kVTable, &cTSString::OwnVTable},
+};
+REGISTER_VT_PAIRS(kTSStringVtPairs);
 
 // ---- inputs ---------------------------------------------------------------------------------------------------------------
 
@@ -60,7 +67,7 @@ void Fill(cTSString &t, std::mt19937 &r, const void *vtable)
 bool SameLoader(const cTSString &a, const cTSString &b)
 {
     return a.mString.mString == b.mString.mString && a.mString.mString.capacity() == b.mString.mString.capacity() &&
-           a.mString.mRefCount == b.mString.mRefCount && a.mString.mVTable == b.mString.mVTable && a.mResourceType == b.mResourceType &&
+           a.mString.mRefCount == b.mString.mRefCount && vtpair::Same(a.mString.mVTable, b.mString.mVTable) && a.mResourceType == b.mResourceType &&
            a.mGroup == b.mGroup && a.mEntry == b.mEntry && a.mTable == b.mTable && a.mKeyWord3 == b.mKeyWord3 && a.mLoaded == b.mLoaded &&
            a.mLoadFlags == b.mLoadFlags;
 }
@@ -157,7 +164,7 @@ DIFF_TEST(cTSString_ConstructEmpty, 0x1d0fb0)
         cTSString *ra = original(reinterpret_cast<cTSString *>(a));
         cTSString *rb = reinterpret_cast<cTSString *>(b)->ConstructEmpty();
         ++ctx.cases;
-        if (ra != reinterpret_cast<cTSString *>(a) || rb != reinterpret_cast<cTSString *>(b) || std::memcmp(a, b, 0x34) != 0 || std::memcmp(a + 0x34, b + 0x34, 0xc) != 0) {
+        if (ra != reinterpret_cast<cTSString *>(a) || rb != reinterpret_cast<cTSString *>(b) || !vtpair::SameBytes(a, b, 0x34) || std::memcmp(a + 0x34, b + 0x34, 0xc) != 0) {
             ctx.Fail("ConstructEmpty case %d: the objects (or the bytes after them) differ", i);
             break;
         }
@@ -299,7 +306,7 @@ void CheckConstructor(difftest::Context &ctx, const char *name, uint32_t seed, i
         if (same) {
             if (outcomes[0].threw) {
                 // The string was destroyed again: nothing on the heap, so the raw bytes are comparable.
-                same = std::memcmp(bytes[0], bytes[1], 0x34) == 0;
+                same = vtpair::SameBytes(bytes[0], bytes[1], 0x34);
             } else {
                 same = SameLoader(*a, *b);
             }
@@ -345,6 +352,25 @@ DIFF_TEST(cTSString_ConstructNoFlags_1d0e90, 0x1d0e90)
         });
 }
 
+// The key's instance is the table and the entry, its resource the last word of what the loader asks for.
+DIFF_TEST(cTSString_ConstructFromKey_1d0d70, 0x1d0d70)
+{
+    using Fn = cTSString *(__thiscall *)(cTSString *, const cGZPersistResourceKey *);
+    const Fn original = ctx.Original<Fn>(0x1d0d70);
+    const auto keyOf = [](uint32_t table, uint32_t entry, uint32_t group, uint32_t resource, uint32_t type) {
+        return cGZPersistResourceKey{type, group, table << 16 | (entry & 0xffff), resource};
+    };
+    CheckConstructor(
+        ctx, "ConstructFromKey", 0x1d0d70, 4000,
+        [&](cTSString *object, uint32_t table, uint32_t entry, uint32_t group, uint32_t resource, uint32_t type) {
+            const cGZPersistResourceKey key = keyOf(table, entry, group, resource, type);
+            return original(object, &key);
+        },
+        [&](cTSString *object, uint32_t table, uint32_t entry, uint32_t group, uint32_t resource, uint32_t type) {
+            return object->Construct(keyOf(table, entry, group, resource, type));
+        });
+}
+
 // ---- 0x1d1060 -------------------------------------------------------------------------------------------------------------
 
 DIFF_TEST(cTSString_DeletingDestructor_1d1060, 0x1d1060)
@@ -376,7 +402,7 @@ DIFF_TEST(cTSString_DeletingDestructor_1d1060, 0x1d1060)
         if (!freedA) {
             // The string is destroyed and the vtable is cRZString's again.
             if (!SameLoader(*objects[0], *objects[1]) || objects[0]->mString.mString.capacity() != 15 || !objects[1]->mString.mString.empty() ||
-                objects[1]->mString.mVTable != ctx.image.At(cRZString::kVTable))
+                !vtpair::IsTable(objects[1]->mString.mVTable, 0xd9b470))
                 ctx.Fail("DeletingDestructor case %d (flags %u): the destroyed objects differ", i, flags);
             operator delete(objects[0]);
             operator delete(objects[1]);

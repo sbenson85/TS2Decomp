@@ -7,19 +7,31 @@
 // identical worlds built from one seed; the results, the thrown code, the whole call trace, the
 // destination, the fields written to the object and the reference counts must match.
 //
-// Not covered (their original callees reach game singletons or the game's allocator, which the harness
-// has no state for): modes 8 (Edith tile iterator), 9 and 0x22 (tile neighbours). The rest of the 0x00..0x33 modes
-// are exercised, including the unknown-mode throw; 0x16 and 0x17 (DT) through E slots 6 and 5, whose fakes fill the
-// id vector the handler then frees.
+// Modes 9 and 0x22 (tile neighbours) run on a fake lot service and stand-ins for the object-on-tile lookups
+// (0x7e2790, 0x7deff0, 0x7e33d0, 0x7e3e50). PrimSetToNext exercises all modes except 8 (and keeps mode 0x22
+// off the iterator); PrimSetToNext_EdithIteratorModes specifically exercises mode 8 and both cEdithObjectIterator
+// branches of mode 0x22.
+//
+// Narrowings (states in which the original reads through a null pointer; no script or object data relies on them):
+// - 0x5a12c0: mode 0x0e only runs with a known object id (FindObject result used unchecked at 0x5a2983);
+// - 0x5a12c0: mode 3 only runs with an object that answers the multi-tile QueryInterface (used unchecked at 0x5a15f2);
+// - 0x5a12c0: modes 0x1c, 0x23, 0x24 only run with a neighbour that its own id finds again (used unchecked at 0x5a35fd,
+//   0x5a3779, 0x5a3919);
+// - 0x5a12c0: null elements are only run with a zero current id in the vector modes: the search for the current id reads
+//   every element unchecked (0x5a2168, 0x5a2463).
 #include "difftest.h"
+#include "code_patch.h"
+#include "fuzz_helpers.h"
 #include "simantics/PrimSetToNext.h"
 #include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
 #include "ts_services_fixture.h"       // AllocatorScope
+#include "world/WorldObjectQueries.h"
 
 #include <algorithm>
 #include <cstring>
 #include <map>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -69,6 +81,8 @@ struct ListEnt {
     void **vt;
     int32_t ids[NL];
     int32_t count;
+    int32_t laterCount; // what it answers from the second time on: the primitive asks again at every step
+    bool asked;
 };
 struct EObj {
     void **vt;
@@ -76,6 +90,7 @@ struct EObj {
     uint32_t out[4];
     uint16_t ids[2][10]; // slots 5 and 6 (modes 0x17, 0x16): the id vector they fill
     uint32_t idN[2], idCap[2];
+    bool idsAnyway; // fills the vector although it answers false: the answer decides, not the vector
 };
 struct Obj {
     void **vt;
@@ -93,6 +108,13 @@ struct Obj {
     void *qi; // an Iface, or null
     bool qiOk;
     int refs;
+    uint8_t pos[3]; // slot 101: the tile position (x, y, level)
+    int32_t slotCount;
+    Obj *slots[2];
+    Obj *parent;
+    int16_t containerId;
+    int16_t containerSlot;
+    bool wide; // it also covers the tile at x + 1 (the iterator cases)
 };
 struct Entry {
     void **vt;
@@ -148,10 +170,11 @@ struct World {
     void *vtSelf[kSlots], *vtSub[kSlots], *vtEnv[kSlots], *vtX[kSlots], *vtY2[kSlots], *vtWorld[kSlots],
         *vtFrame[kSlots], *vtA[kSlots], *vtB[kSlots], *vtC[kSlots], *vtD[kSlots], *vtObj[kSlots], *vtEntry[kSlots],
         *vtDef[kSlots], *vtRec[kSlots], *vtCont[kSlots], *vtIface[kSlots], *vtYr[kSlots], *vtL[kSlots], *vtE[kSlots],
-        *vtR[kSlots], *vtOwner[kSlots];
-    void *subPtr;   // sub-object vtable holder is self.mTreeSimVTable
+        *vtR[kSlots], *vtOwner[kSlots], *vtLot[kSlots];
+    void *subPtr;   // sub-object vtable holder is self.mTreeSimSubobject
     void *envVT;    // Env object: just a vtable pointer
     void *xVT, *y2VT, *worldVT, *frameVT, *aVT, *bVT, *cVT, *dVT;
+    void *lotVT; // the lot service of the tile modes
     Owner owner;
     Obj objs[NO];
     Entry ents[NE];
@@ -183,6 +206,7 @@ struct Script {
     bool owner2c0 = false;
     int nextJump = 0;
     bool entNull[NE + 2] = {};
+    bool negativeIds = false; // the neighbour manager's ids run from -1 down (0xffff, 0xfffe, ...) instead of up from 1
     uint32_t aSeed = 0;
     int32_t bCount = 3;
     int vecSel = 0;
@@ -194,11 +218,25 @@ struct Script {
     int dLookupNull = 0;
     int kLookupNull = 0;
     bool bZeroEntry = false;
+    uint32_t tileSeed = 0;           // what the lot service and the object-on-tile lookups answer, by tile
+    bool noIterator = false;         // mode 0x22: keep to the paths that do not build the Edith iterator
+    int32_t outsideTile[3] = {};     // (then) the comparison object's tile, outside the lot
+    uint16_t targetId = 0;           // (then) the id no candidate has
 };
 Script gS;
 World *gW = nullptr;
 std::vector<uint32_t> gTrace;
 uint32_t gCalls = 0;
+// The id vector's block (modes 0x16 / 0x17) and how often its free was reported (AllocatorScope and the heap wrappers under it
+// each report one): the primitive owns the vector it had filled, so a leak or a second free differs.
+void *gIdBlock = nullptr;
+uint32_t gIdFrees = 0;
+void IgnoreBlock(void *, size_t) {}
+void CountIdFree(void *p)
+{
+    if (p && p == gIdBlock) ++gIdFrees;
+}
+const difftest::HeapWatcher kIdBlockWatcher = {&IgnoreBlock, &IgnoreBlock, &CountIdFree};
 
 uint32_t Mix(uint32_t x)
 {
@@ -270,6 +308,8 @@ uint32_t __fastcall SelfS2c0(void *self, void *, void *o)
 uint32_t __fastcall Read7(void *self, void *, uint32_t scope, uint32_t id, Dest *dest, float **fd, uint32_t a5, uint32_t a6, uint32_t a7)
 {
     Log(self, 0x1c, {scope, id, dest ? 1u : 0u, fd ? 1u : 0u, a5, a6, a7});
+    if (dest) // what it starts from: nothing, over the full range
+        Log(self, 0x1c, {dest->u0, dest->target ? 1u : 0u, static_cast<uint16_t>(dest->mn), static_cast<uint16_t>(dest->mx)});
     if (dest) {
         dest->u0 = gS.unknown0;
         dest->target = gS.hasTarget ? &gW->destSlot : nullptr;
@@ -316,12 +356,13 @@ uint32_t __fastcall Y254(void *self, void *, int32_t v)
     return JunkHi(Mix(static_cast<uint32_t>(v) * 3u + 5u) % 5u);
 }
 
-Obj *FindObj(int16_t id)
+Obj *FindObj(World &w, int16_t id)
 {
     for (int i = 0; i < NO; ++i)
-        if (!(gS.objLookupMask & (1u << i)) && static_cast<int16_t>(gW->objs[i].id) == id) return &gW->objs[i];
+        if (!(gS.objLookupMask & (1u << i)) && static_cast<int16_t>(w.objs[i].id) == id) return &w.objs[i];
     return nullptr;
 }
+Obj *FindObj(int16_t id) { return FindObj(*gW, id); }
 // World (self slot 63's result): lookup by id, containers.
 void *__fastcall World74(void *self, void *, int32_t id)
 {
@@ -384,14 +425,19 @@ uint32_t __fastcall Frame7c(void *self, void *, uint32_t a)
 uint32_t __fastcall A3c(void *self, void *, int32_t idx, int32_t flag)
 {
     Log(self, 0x3c, {static_cast<uint32_t>(idx), static_cast<uint32_t>(flag)});
-    if (idx < 0 || idx >= NE) return JunkHi(0);
-    uint32_t n = static_cast<uint32_t>(idx) + 1 + (Mix(gS.aSeed + idx) % 4 == 0 ? 1 : 0);
-    if (n > NE) n = 0;
-    return JunkHi(n);
+    // Reads the low word, as the game's manager does; the log above keeps how the caller widened it.
+    const int32_t at = static_cast<int16_t>(idx);
+    const bool negative = at < 0 || (at == 0 && gS.negativeIds);
+    const int32_t from = at < 0 ? -at : at;
+    if (from >= NE) return JunkHi(0);
+    const int32_t n = from + 1 + (Mix(gS.aSeed + from) % 4 == 0 ? 1 : 0);
+    if (n > NE) return JunkHi(0);
+    return JunkHi(static_cast<uint32_t>(negative ? -n : n));
 }
 void *__fastcall A40(void *self, void *, int32_t idx, int32_t flag)
 {
     Log(self, 0x40, {static_cast<uint32_t>(idx), static_cast<uint32_t>(flag)});
+    if (idx < 0 && idx >= -NE) idx = -idx; // ids with the sign bit set: known by their signed value only
     if (idx < 1 || idx > NE) return nullptr;
     if (gS.entNull[idx]) return nullptr;
     return &gW->ents[idx - 1];
@@ -445,12 +491,12 @@ void *__fastcall D1c(void *self, void *, uint32_t id)
     if (gS.dLookupNull) return nullptr;
     return &gW->eobjs[id % NE];
 }
-uint32_t __fastcall E0c(void *self, void *, int32_t which, uint32_t *out)
+uint32_t __fastcall E0c(void *self, void *, int32_t which, uint16_t *out)
 {
     Log(self, 0xc, {static_cast<uint32_t>(which), out ? 1u : 0u});
     EObj *e = static_cast<EObj *>(self);
     uint32_t okv = static_cast<uint32_t>(e->ok[which & 3]);
-    if (okv && out) *out = e->out[which & 3];
+    if (okv && out) *out = static_cast<uint16_t>(e->out[which & 3]);
     return (Mix(gCalls) & 0xffffff00u) | (okv & 0xff);
 }
 // Slots 5 and 6 (0x14, 0x18; modes 0x17 and 0x16, DT): fill the caller's std::vector<uint16_t> (begin, end, limit) with
@@ -462,9 +508,10 @@ uint32_t FillIds(void *self, uint32_t slot, uint16_t **vec)
     EObj *e = static_cast<EObj *>(self);
     const uint32_t k = slot == 0x14 ? 0 : 1;
     const uint32_t okv = static_cast<uint32_t>(e->ok[k]);
-    if (okv && vec && e->idCap[k] != 0) {
+    if ((okv || e->idsAnyway) && vec && e->idCap[k] != 0) {
         uint16_t *block = GZServiceAllocator<uint16_t>().allocate(e->idCap[k]);
         for (uint32_t i = 0; i < e->idCap[k]; ++i) block[i] = i < e->idN[k] ? e->ids[k][i] : static_cast<uint16_t>(0xbeef + i);
+        gIdBlock = block;
         vec[0] = block;
         vec[1] = block + e->idN[k];
         vec[2] = block + e->idCap[k];
@@ -550,6 +597,12 @@ void *__fastcall Obj1b4(void *self, void *)
     Log(self, 0x1b4, {});
     return static_cast<Obj *>(self)->r;
 }
+void *__fastcall Obj194(void *self, void *, uint8_t *out)
+{
+    Log(self, 0x194, {});
+    std::memcpy(out, static_cast<Obj *>(self)->pos, 3);
+    return out;
+}
 uint32_t __fastcall Obj20c(void *self, void *)
 {
     Log(self, 0x20c, {});
@@ -559,6 +612,32 @@ uint32_t __fastcall Obj2f0(void *self, void *)
 {
     Log(self, 0x2f0, {});
     return JunkBool(static_cast<Obj *>(self)->b2f0);
+}
+uint32_t __fastcall Obj108(void *self, void *)
+{
+    Log(self, 0x108, {});
+    return static_cast<uint32_t>(static_cast<Obj *>(self)->slotCount);
+}
+void *__fastcall Obj114(void *self, void *, int32_t idx)
+{
+    Log(self, 0x114, {static_cast<uint32_t>(idx)});
+    Obj *o = static_cast<Obj *>(self);
+    return (idx >= 0 && idx < 2) ? o->slots[idx] : nullptr;
+}
+void *__fastcall Obj11c(void *self, void *)
+{
+    Log(self, 0x11c, {});
+    return static_cast<Obj *>(self)->parent;
+}
+uint32_t __fastcall Obj124(void *self, void *)
+{
+    Log(self, 0x124, {});
+    return JunkHi(static_cast<uint16_t>(static_cast<Obj *>(self)->containerId));
+}
+uint32_t __fastcall Obj128(void *self, void *)
+{
+    Log(self, 0x128, {});
+    return JunkHi(static_cast<uint16_t>(static_cast<Obj *>(self)->containerSlot));
 }
 
 // Def, Rec
@@ -699,7 +778,8 @@ uint32_t __fastcall L1c(void *self, void *, int32_t i)
 int32_t __fastcall L20(void *self, void *)
 {
     Log(self, 0x20, {});
-    return static_cast<ListEnt *>(self)->count;
+    ListEnt *l = static_cast<ListEnt *>(self);
+    return std::exchange(l->asked, true) ? l->laterCount : l->count;
 }
 uint32_t __fastcall R14(void *self, void *, uint32_t a)
 {
@@ -734,11 +814,42 @@ void Fill(void **vt, std::initializer_list<std::pair<int, void *>> slots)
     for (int i = 0; i < kSlots; ++i) vt[i] = nullptr;
     for (auto &s : slots) vt[s.first / 4] = s.second;
 }
+// The lot service's "tile is inside the lot".
+uint32_t TileHash(const int32_t *tile)
+{
+    return Mix(gS.tileSeed ^ Mix(static_cast<uint32_t>(tile[0]) * 31u + static_cast<uint32_t>(tile[1]) * 1009u + static_cast<uint32_t>(tile[2])));
+}
+uint32_t __fastcall Lot11c(void *self, void *, const int32_t *tile)
+{
+    Log(self, 0x11c, {static_cast<uint32_t>(tile[0]), static_cast<uint32_t>(tile[1]), static_cast<uint32_t>(tile[2])});
+    if (gS.noIterator && std::memcmp(tile, gS.outsideTile, sizeof(gS.outsideTile)) == 0) return JunkBool(false);
+    return JunkBool(TileHash(tile) % 5 != 0);
+}
+
+// 0x7deff0 and 0x7e2790 (cdecl, two stack words): the first and the last object on a tile, here an object chosen by the
+// tile, or none. The trace records which of the two was asked.
+ifaces::cTSObject *ObjectOnTile(uint32_t rva, const nTSWorld::WorldTile *tile, int32_t footprints)
+{
+    const int32_t *const t = reinterpret_cast<const int32_t *>(tile);
+    Log(gW, rva, {static_cast<uint32_t>(t[0]), static_cast<uint32_t>(t[1]), static_cast<uint32_t>(t[2]), static_cast<uint32_t>(footprints)});
+    const uint32_t h = TileHash(t) >> 8;
+    Obj &found = gW->objs[(h >> 4) % NO];
+    if (h % 4 == 0 || (gS.noIterator && found.id == gS.targetId)) return nullptr;
+    return reinterpret_cast<ifaces::cTSObject *>(&found);
+}
+ifaces::cTSObject *__cdecl StubFirstOnTile(const nTSWorld::WorldTile *tile, int32_t footprints)
+{
+    return ObjectOnTile(0x7deff0, tile, footprints);
+}
+ifaces::cTSObject *__cdecl StubLastOnTile(const nTSWorld::WorldTile *tile, int32_t footprints)
+{
+    return ObjectOnTile(0x7e2790, tile, footprints);
+}
 #define SL(off, fn) {off, reinterpret_cast<void *>(&fn)}
 
-// The mode bytes the test exercises (8, 9 and 0x22 are left out, see the file comment).
-const uint8_t kModes[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
-                          0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x23, 0x24,
+// The mode bytes the test exercises (8 is left out, see the file comment).
+const uint8_t kModes[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
+                          0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24,
                           0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33,
                           0x34, 0x40, 0x7f};
 
@@ -768,8 +879,9 @@ void Build(World &w, uint32_t seed, Case &c)
     Fill(w.vtC, {SL(0x74, C74), SL(0xa8, CA8), SL(0x14c, C14c)});
     Fill(w.vtD, {SL(0x1c, D1c)});
     Fill(w.vtObj, {SL(0x00, ObjQI), SL(0x04, ObjAddRef), SL(0x08, ObjRelease), SL(0x10, Obj10), SL(0x34, Obj34), SL(0x64, Obj64), SL(0x70, Obj70), SL(0xbc, ObjBC),
-                   SL(0xe4, ObjE4), SL(0xf4, ObjF4), SL(0x188, Obj188), SL(0x1a0, Obj1a0), SL(0x1b4, Obj1b4),
-                   SL(0x20c, Obj20c), SL(0x2f0, Obj2f0)});
+                   SL(0xe4, ObjE4), SL(0xf4, ObjF4), SL(0x108, Obj108), SL(0x114, Obj114), SL(0x11c, Obj11c), SL(0x124, Obj124), SL(0x128, Obj128),
+                   SL(0x188, Obj188), SL(0x1a0, Obj1a0), SL(0x1b4, Obj1b4),
+                   SL(0x194, Obj194), SL(0x20c, Obj20c), SL(0x2f0, Obj2f0)});
     Fill(w.vtEntry, {SL(0x20, Ent20), SL(0x28, Ent28), SL(0x30, Ent30), SL(0x3c, Ent3c), SL(0x40, Ent40)});
     Fill(w.vtDef, {SL(0x10, Def10), SL(0x70, Def70)});
     Fill(w.vtRec, {SL(0x0c, Rec0c)});
@@ -781,11 +893,14 @@ void Build(World &w, uint32_t seed, Case &c)
     Fill(w.vtE, {SL(0x0c, E0c), SL(0x14, E14), SL(0x18, E18)});
     Fill(w.vtR, {SL(0x14, R14), SL(0x24, R24), SL(0x30, R30), SL(0x34, R34)});
     Fill(w.vtOwner, {SL(0x7c, Owner7c)});
+    Fill(w.vtLot, {SL(0x11c, Lot11c)});
 
-    w.self.mVTable = w.vtSelf;
-    w.self.mTreeSimVTable = w.vtSub;
+    void *selfVt = w.vtSelf;
+    std::memcpy(w.self.mPrimaryHeader, &selfVt, sizeof(void *));
+    void *subVt = w.vtSub;
+    std::memcpy(w.self.mTreeSimSubobject, &subVt, sizeof(void *));
     w.envVT = w.vtEnv;
-    w.self.mEnvironment = &w.envVT;
+    w.self.mGlobals = reinterpret_cast<cITSGlobals *>(&w.envVT);
     w.xVT = w.vtX;
     w.y2VT = w.vtY2;
     w.worldVT = w.vtWorld;
@@ -794,8 +909,9 @@ void Build(World &w, uint32_t seed, Case &c)
     w.bVT = w.vtB;
     w.cVT = w.vtC;
     w.dVT = w.vtD;
+    w.lotVT = w.vtLot;
     w.owner.vt = w.vtOwner;
-    w.self.mObjectListOwner = &w.owner;
+    w.self.mObjectRegistry = reinterpret_cast<ifaces::GscObjectTable *>(&w.owner);
 
     // ids: a base that sometimes has the sign bit set
     const uint16_t bases[] = {1, 0x0101, 0x7ff9, 0x8001, 0xfff8};
@@ -826,6 +942,13 @@ void Build(World &w, uint32_t seed, Case &c)
         o.qi = rnd(5) == 0 ? nullptr : &w.ifaces[rnd(NI)];
         o.qiOk = rnd(5) != 0;
         o.refs = 1;
+        o.slotCount = 0;
+        o.slots[0] = nullptr;
+        o.slots[1] = nullptr;
+        o.parent = nullptr;
+        o.containerId = 0;
+        o.containerSlot = 0;
+        o.wide = false;
     }
     w.worldRefs = 1;
     for (int i = 0; i < NO + 1; ++i) {
@@ -867,6 +990,7 @@ void Build(World &w, uint32_t seed, Case &c)
             w.eobjs[i].ok[k] = static_cast<int32_t>(rnd(3) != 0);
             w.eobjs[i].out[k] = rnd(2) ? static_cast<uint32_t>(rnd(NE + 2)) : (rnd(0x10000) | (rnd(2) ? 0xabcd0000u : 0u));
         }
+        w.eobjs[i].idsAnyway = rnd(4) == 0;
         for (int k = 0; k < 2; ++k) {
             EObj &e = w.eobjs[i];
             e.idN[k] = rnd(5) == 0 ? 0 : static_cast<uint32_t>(rnd(8) + 1);
@@ -898,6 +1022,8 @@ void Build(World &w, uint32_t seed, Case &c)
     for (int i = 0; i < 2; ++i) {
         w.lists[i].vt = w.vtL;
         w.lists[i].count = static_cast<int32_t>(rnd(NL + 1));
+        w.lists[i].laterCount = rnd(6) == 0 ? static_cast<int32_t>(rnd(NL + 1)) : w.lists[i].count;
+        w.lists[i].asked = false;
         for (auto &id : w.lists[i].ids) id = rnd(5) == 0 ? static_cast<int32_t>(rnd(0x10000)) : w.objs[rnd(NO)].id;
     }
     // vectors: 0..2 hold objects, 3 holds containers
@@ -927,9 +1053,9 @@ void Build(World &w, uint32_t seed, Case &c)
         head->value = nullptr;
         w.owner.list.head = head;
     }
-    w.self.mField96 = static_cast<int16_t>(w.objs[rnd(NO)].id);
-    if (rnd(5) == 0) w.self.mField96 = static_cast<int16_t>(rnd(0x10000));
-    w.self.mField98 = static_cast<int16_t>(rnd(8));
+    w.self.mTemps[0] = static_cast<int16_t>(w.objs[rnd(NO)].id);
+    if (rnd(5) == 0) w.self.mTemps[0] = static_cast<int16_t>(rnd(0x10000));
+    w.self.mTemps[1] = static_cast<int16_t>(rnd(8));
     w.destSlot = 0x1234;
     w.canary = 0xA55A;
 
@@ -960,6 +1086,7 @@ void Build(World &w, uint32_t seed, Case &c)
     s.selfQiOk = rnd(5) != 0;
     s.owner2c0 = rnd(2) != 0;
     s.aSeed = r();
+    s.negativeIds = rnd(4) == 0;
     for (int i = 0; i < NE + 2; ++i) s.entNull[i] = rnd(6) == 0;
     s.bCount = static_cast<int32_t>(rnd(NO + 2));
     s.vecSel = static_cast<int>(rnd(3));
@@ -968,6 +1095,7 @@ void Build(World &w, uint32_t seed, Case &c)
     s.dLookupNull = rnd(8) == 0;
     s.kLookupNull = rnd(8) == 0;
     s.bZeroEntry = rnd(8) == 0;
+    s.tileSeed = r();
     gS = s;
 
     // The destination's start value: usually an id, an index, 0 or a stray number.
@@ -988,6 +1116,7 @@ void Build(World &w, uint32_t seed, Case &c)
     c.param[0xa] = static_cast<uint8_t>(rnd(4));
     c.param[0xc] = static_cast<uint8_t>(r() & 7);
     uint16_t idxWord = rnd(5) == 0 ? static_cast<uint16_t>(0x8000 | rnd(8)) : static_cast<uint16_t>(0x10 + rnd(3));
+    if (rnd(8) == 0) idxWord = 0; // the lowest attribute that filters
     uint16_t cmpWord = static_cast<uint16_t>(rnd(3));
     std::memcpy(c.param + 0xd, &idxWord, 2);
     std::memcpy(c.param + 0xf, &cmpWord, 2);
@@ -996,11 +1125,63 @@ void Build(World &w, uint32_t seed, Case &c)
 
     // Keep the world inside what the original survives: it dereferences some lookups without a null check.
     const uint8_t m = c.mode;
-    const bool entNullOk = m == 0x07 || m == 0x0f || m == 0x15 || m == 0x1d || m == 0x1f || m == 0x27;
+    const bool entNullOk = m == 0x07 || m == 0x0f || m == 0x15 || m == 0x16 || m == 0x17 || m == 0x1c ||
+                           m == 0x1d || m == 0x1f || m == 0x23 || m == 0x24 || m == 0x27;
     if (!entNullOk)
         for (auto &n : gS.entNull) n = false;
-    if (m == 0x1c || m == 0x23 || m == 0x24)
-        for (auto &e : w.ents) e.id20 = 1 + static_cast<int32_t>(rnd(NE));
+    if (m == 0x1c || m == 0x23 || m == 0x24) { // the neighbour is looked up again by its own id, unchecked
+        gS.entNull[1 + rnd(NE)] = false;
+        for (auto &e : w.ents)
+            do e.id20 = 1 + static_cast<int32_t>(rnd(NE));
+            while (gS.entNull[e.id20]);
+    }
+    if (m == 0x1c || m == 0x23 || m == 0x24 || m == 0x27) // no relationship table: throws 0x68
+        for (auto &e : w.ents)
+            if (rnd(6) == 0) e.y = nullptr;
+    if ((m == 0x16 || m == 0x17) && rnd(4) == 0) { // the current id has the sign bit set: never equal to one of the list
+        w.destSlot = static_cast<int16_t>(-1 - static_cast<int32_t>(rnd(NE)));
+        for (auto &e : w.eobjs)
+            for (auto &ids : e.ids) ids[rnd(3)] = static_cast<uint16_t>(w.destSlot);
+    }
+    if (m == 0x07) { // a neighbour without person data compares as key 0
+        for (auto &e : w.ents)
+            if (rnd(3) == 0) e.x = nullptr;
+        if (rnd(4) == 0) std::memset(c.param + 4, 0, 4);
+    }
+    if (m == 0x20) {
+        for (auto &o : w.objs)
+            if (rnd(6) == 0) o.r = nullptr;
+        if (rnd(3) == 0) w.self.mTemps[1] = static_cast<int16_t>(-1 - static_cast<int32_t>(rnd(0x4000))); // compared unsigned, sign-extended
+    }
+    if (m == 0x25) { // no object info, or no definition: the scan ends there
+        for (auto &o : w.objs)
+            if (rnd(12) == 0) o.def = nullptr;
+        for (auto &d : w.defs)
+            if (rnd(12) == 0) d.rec = nullptr;
+    }
+    if (m == 0x26)
+        for (auto &o : w.objs)
+            if (rnd(5) == 0) o.rec = nullptr;
+    // The filter loops pass over null elements; the search for the current id before them does not, so only from the start.
+    const int16_t start = (std::min)((std::max)(w.destSlot, gS.mn), gS.mx);
+    if (start == 0) {
+        if (m == 0x00)
+            for (ListNode *n = w.owner.list.head->next; n != w.owner.list.head; n = n->next)
+                if (rnd(4) == 0) n->value = nullptr;
+        if (m == 0x04 || m == 0x12)
+            for (int v = 0; v < 3; ++v)
+                for (void *&e : w.vecElems[v])
+                    if (rnd(4) == 0) e = nullptr;
+        if (m == 0x01 || (m >= 0x28 && m <= 0x2d))
+            for (auto &e : w.conts)
+                if (rnd(4) == 0) e.obj = nullptr;
+    } else {
+        // An unknown id finds a null element of the object list: the scan then stops right behind it, unfiltered.
+        const bool listMode = m == 0x00 || m == 0x02 || m == 0x06 || m == 0x0c || m == 0x19 || m == 0x1b || m == 0x21 || m == 0x25 || m > 0x33;
+        ListNode *const first = w.owner.list.head->next;
+        if (listMode && first != w.owner.list.head && rnd(3) == 0 && (m == 0x00 || !FindObj(w, start)))
+            (rnd(2) || first->next == w.owner.list.head ? first : first->next)->value = nullptr;
+    }
     if (m == 0x07 && rnd(3) == 0) { // a key some definition holds (DT): the match is otherwise too rare to be reached
         const int32_t v70 = w.defs[rnd(NO + 1)].v70;
         std::memcpy(c.param + 4, &v70, 4);
@@ -1010,12 +1191,35 @@ void Build(World &w, uint32_t seed, Case &c)
             o.qiOk = true;
             if (!o.qi) o.qi = &w.ifaces[rnd(NI)];
         }
+    if (m == 0x09 || m == 0x22) {
+        // All objects within a tile or two of one corner, which is sometimes at the edge of the signed byte range.
+        const uint8_t corners[] = {5, 0, 0x7f, 0x80, 0xff};
+        const uint8_t x = corners[rnd(5)], y = corners[rnd(5)], level = static_cast<uint8_t>(rnd(4));
+        for (auto &o : w.objs) {
+            o.pos[0] = static_cast<uint8_t>(x + rnd(rnd(4) == 0 ? 4 : 2));
+            o.pos[1] = static_cast<uint8_t>(y + rnd(rnd(4) == 0 ? 4 : 2));
+            o.pos[2] = level;
+        }
+    }
+    if (m == 0x22) {
+        gS.noIterator = true;
+        gS.targetId = static_cast<uint16_t>(gS.frame7c[c.param[0xa]]);
+        // The comparison object is looked up by the destination's value clamped to its range (min, then max).
+        const int16_t compared = (std::min)((std::max)(w.destSlot, gS.mn), gS.mx);
+        if (const Obj *const o = FindObj(w, compared)) {
+            gS.outsideTile[0] = static_cast<int8_t>(o->pos[1]);
+            gS.outsideTile[1] = static_cast<int8_t>(o->pos[0]);
+            gS.outsideTile[2] = static_cast<int8_t>(o->pos[2]) - 1;
+        }
+    }
     if (m == 0x0e) {
         gS.objLookupMask = 0;
         gS.hasTarget = true;
         gS.mn = -32768;
         gS.mx = 32767;
         w.destSlot = static_cast<int16_t>(w.objs[rnd(NO)].id);
+        // A range that holds the id looked up but perhaps not the one found: throws 0x14 with three references held.
+        if (rnd(3) == 0) gS.mn = gS.mx = w.destSlot;
     }
 }
 
@@ -1025,7 +1229,9 @@ struct Outcome {
     std::vector<uint32_t> trace;
     int16_t dest = 0;
     uint16_t canary = 0;
-    int16_t f9e = 0, fa0 = 0;
+    int16_t temps[8] = {};
+    uint32_t idFrees = 0;
+    bool idBlock = false;
     int refs[NI] = {};
     int seqPos[NI] = {};
     int objRefs[NO] = {};
@@ -1035,9 +1241,13 @@ struct Outcome {
 template <typename Call> Outcome RunCase(World &w, Call call)
 {
     gW = &w;
+    *GameAddress<void *>(0x10cc298) = &w.lotVT;
     gTrace.clear();
     gCalls = 0;
+    gIdBlock = nullptr;
+    gIdFrees = 0;
     Outcome o;
+    difftest::WatchHeap(&kIdBlockWatcher);
     try {
         o.ret = call(w);
     } catch (short code) {
@@ -1045,11 +1255,13 @@ template <typename Call> Outcome RunCase(World &w, Call call)
     } catch (...) {
         o.thrown = 0x7777; // another type of exception
     }
+    difftest::WatchHeap(nullptr);
+    o.idFrees = gIdFrees;
+    o.idBlock = gIdBlock != nullptr;
     o.trace = gTrace;
     o.dest = w.destSlot;
     o.canary = w.canary;
-    o.f9e = w.self.mField9e;
-    o.fa0 = w.self.mFieldA0;
+    std::memcpy(o.temps, w.self.mTemps, sizeof(o.temps));
     for (int i = 0; i < NI; ++i) {
         o.refs[i] = w.ifaces[i].refs;
         o.seqPos[i] = w.ifaces[i].seqPos;
@@ -1063,7 +1275,8 @@ template <typename Call> Outcome RunCase(World &w, Call call)
 bool Same(const Outcome &a, const Outcome &b)
 {
     // A call that ends in an exception leaves eax undefined; compare the result only on a normal return.
-    if (a.thrown != b.thrown || a.trace != b.trace || a.dest != b.dest || a.canary != b.canary || a.f9e != b.f9e || a.fa0 != b.fa0)
+    if (a.thrown != b.thrown || a.trace != b.trace || a.dest != b.dest || a.canary != b.canary ||
+        std::memcmp(a.temps, b.temps, sizeof(a.temps)) != 0 || a.idBlock != b.idBlock || a.idFrees != b.idFrees)
         return false;
     if (std::memcmp(a.refs, b.refs, sizeof(a.refs)) != 0 || std::memcmp(a.seqPos, b.seqPos, sizeof(a.seqPos)) != 0) return false;
     if (std::memcmp(a.objRefs, b.objRefs, sizeof(a.objRefs)) != 0 || a.worldRefs != b.worldRefs) return false;
@@ -1075,10 +1288,14 @@ bool Same(const Outcome &a, const Outcome &b)
 DIFF_TEST(PrimSetToNext, 0x5a12c0)
 {
     auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, const void *)>(0x5a12c0);
+    shape::StandIn firstOnTile(0x7deff0, &worldobjects::FirstObjectOnTile, &StubFirstOnTile);
+    shape::StandIn lastOnTile(0x7e2790, &worldobjects::LastObjectOnTile, &StubLastOnTile);
+    void *const savedLot = *GameAddress<void *>(0x10cc298);
     svcfx::AllocatorScope allocator; // modes 0x16/0x17 free the id vector through the game's allocator service
     std::map<int, uint32_t> trues, falses, throws;
-    const uint32_t seeds = 60000;
-    for (uint32_t seed = 0; seed < seeds; ++seed) {
+    std::map<std::pair<int, int>, uint32_t> codes; // by mode and thrown code
+    uint32_t idBlocksFreed = 0;
+    for (const uint32_t seed : fuzz::Seeds(60000)) {
         World a, b;
         Case ca, cb;
         Build(a, seed, ca); // the script (gS) is global: identical for both builds of a seed
@@ -1086,6 +1303,8 @@ DIFF_TEST(PrimSetToNext, 0x5a12c0)
         Outcome oa = RunCase(a, [&](World &w) { return original(&w.self, &w.frameVT, ca.param); });
         Outcome ob = RunCase(b, [&](World &w) { return w.self.SetToNext(&w.frameVT, cb.param); });
         ++ctx.cases;
+        if (oa.thrown >= 0) ++codes[{ca.mode, oa.thrown}];
+        if (oa.idBlock && oa.idFrees != 0) ++idBlocksFreed;
         if (oa.thrown >= 0) ++throws[ca.mode];
         else if (oa.ret & 0xff) ++trues[ca.mode];
         else ++falses[ca.mode];
@@ -1095,11 +1314,244 @@ DIFF_TEST(PrimSetToNext, 0x5a12c0)
                      ob.refs[0], ob.refs[1]);
         }
     }
+    *GameAddress<void *>(0x10cc298) = savedLot;
     // Coverage: every tested mode should both succeed and fail (or throw) at least once.
     for (uint8_t m : kModes) {
         if (m == 0x0a || m == 0x34 || m == 0x40 || m == 0x7f) continue;
         if (trues[m] == 0) ctx.Fail("coverage: mode 0x%02x never returned true", m);
         if (falses[m] + throws[m] == 0) ctx.Fail("coverage: mode 0x%02x never returned false or threw", m);
     }
-    if (throws[0x34] + throws[0x40] + throws[0x7f] == 0) ctx.Fail("coverage: the unknown-mode throw never happened");
+    // Every error code a mode can throw (0x13, no destination, comes before the mode).
+    const std::pair<int, int> kThrows[] = {
+        {0x34, 0x1e}, {0x40, 0x1e}, {0x7f, 0x1e}, {0x0a, 0x13}, {0x00, 0x14}, {0x01, 0x14}, {0x03, 0x14}, {0x04, 0x14}, {0x05, 0x14},
+        {0x07, 0x14}, {0x09, 0x08}, {0x09, 0x0a}, {0x09, 0x14}, {0x09, 0x17}, {0x0b, 0x14}, {0x0d, 0x14}, {0x0d, 0x17}, {0x0d, 0x1c},
+        {0x0e, 0x14}, {0x0e, 0x17}, {0x0e, 0x1c}, {0x0f, 0x14}, {0x0f, 0x37}, {0x10, 0x14}, {0x11, 0x14}, {0x13, 0x14}, {0x14, 0x14},
+        {0x15, 0x14}, {0x15, 0x77}, {0x16, 0x14}, {0x16, 0x77}, {0x17, 0x14}, {0x17, 0x77}, {0x18, 0x14}, {0x18, 0x1c}, {0x1c, 0x14},
+        {0x1c, 0x68}, {0x1c, 0x77}, {0x1f, 0x14}, {0x1f, 0x77}, {0x20, 0x14}, {0x20, 0x17}, {0x22, 0x08}, {0x22, 0x0a}, {0x22, 0x14},
+        {0x22, 0x17}, {0x23, 0x14}, {0x23, 0x68}, {0x23, 0x77}, {0x24, 0x14}, {0x24, 0x68}, {0x24, 0x77}, {0x26, 0x14}, {0x27, 0x14},
+        {0x27, 0x68}, {0x27, 0x77}};
+    for (const auto &t : kThrows) {
+        char label[48];
+        std::snprintf(label, sizeof label, "mode 0x%02x throws 0x%02x", t.first, t.second);
+        fuzz::RequireOccurred(ctx, label, codes[t]);
+    }
+    fuzz::RequireOccurred(ctx, "the id vector of modes 0x16 / 0x17 freed", idBlocksFreed);
+}
+
+namespace {
+
+bool TileMatchesObj(const Obj &o, const int32_t *t)
+{
+    const int32_t x = static_cast<int8_t>(o.pos[0]);
+    return static_cast<int8_t>(o.pos[1]) == t[0] && (x == t[1] || (o.wide && x + 1 == t[1])) &&
+           static_cast<int8_t>(o.pos[2]) - 1 == t[2];
+}
+
+ifaces::cTSObject *__cdecl IterStubFirstOnTile(const nTSWorld::WorldTile *tile, int32_t footprints)
+{
+    const int32_t *const t = reinterpret_cast<const int32_t *>(tile);
+    Log(gW, 0x7deff0, {static_cast<uint32_t>(t[0]), static_cast<uint32_t>(t[1]), static_cast<uint32_t>(t[2]),
+                       static_cast<uint32_t>(footprints)});
+    for (int i = 0; i < NO; ++i) {
+        Obj &o = gW->objs[i];
+        if (o.containerId == 0 && TileMatchesObj(o, t)) return reinterpret_cast<ifaces::cTSObject *>(&o);
+    }
+    return nullptr;
+}
+
+ifaces::cTSObject *__cdecl IterStubAfterOnTile(const nTSWorld::WorldTile *tile, ifaces::cTSObject *object,
+                                               int32_t footprints)
+{
+    const int32_t *const t = reinterpret_cast<const int32_t *>(tile);
+    Log(gW, 0x7e33d0, {static_cast<uint32_t>(t[0]), static_cast<uint32_t>(t[1]), static_cast<uint32_t>(t[2]),
+                       Rel(object), static_cast<uint32_t>(footprints)});
+    bool seen = false;
+    for (int i = 0; i < NO; ++i) {
+        Obj &o = gW->objs[i];
+        if (o.containerId != 0 || !TileMatchesObj(o, t)) continue;
+        if (seen) return reinterpret_cast<ifaces::cTSObject *>(&o);
+        if (reinterpret_cast<ifaces::cTSObject *>(&o) == object) seen = true;
+    }
+    return nullptr;
+}
+
+ifaces::cTSObject *__cdecl IterStubBeforeOnTile(const nTSWorld::WorldTile *tile, ifaces::cTSObject *object,
+                                                int32_t footprints)
+{
+    const int32_t *const t = reinterpret_cast<const int32_t *>(tile);
+    Log(gW, 0x7e3e50, {static_cast<uint32_t>(t[0]), static_cast<uint32_t>(t[1]), static_cast<uint32_t>(t[2]),
+                       Rel(object), static_cast<uint32_t>(footprints)});
+    Obj *prev = nullptr;
+    for (int i = 0; i < NO; ++i) {
+        Obj &o = gW->objs[i];
+        if (o.containerId != 0 || !TileMatchesObj(o, t)) continue;
+        if (reinterpret_cast<ifaces::cTSObject *>(&o) == object) return reinterpret_cast<ifaces::cTSObject *>(prev);
+        prev = &o;
+    }
+    return nullptr;
+}
+
+void BuildIterCase(World &w, uint32_t seed, uint8_t mode, Case &c)
+{
+    Build(w, seed + 0x90000u, c);
+    std::mt19937 r(seed * 2654435761u + mode * 17u + 3u);
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(r() % n); };
+
+    c.mode = mode;
+    c.param[8] = static_cast<uint8_t>((c.param[8] & 0x80) | mode);
+    gS.noIterator = false;
+    gS.hasTarget = true;
+    gS.mn = -32768;
+    gS.mx = 32767;
+    gS.objLookupMask = 0;
+    gS.frameCount = 4;
+    c.param[0xa] = static_cast<uint8_t>(rnd(4));
+    for (auto &p : gS.frame7c) p = w.objs[rnd(NO)].id;
+
+    // Place objects on a small 2x2 neighbourhood of tiles so multiple objects share a tile and
+    // sometimes sit inside a container slot on that tile.
+    const uint8_t baseX = static_cast<uint8_t>(10 + rnd(3));
+    const uint8_t baseY = static_cast<uint8_t>(10 + rnd(3));
+    const uint8_t lvl = static_cast<uint8_t>(1 + rnd(2));
+    for (int i = 0; i < NO; ++i) {
+        Obj &o = w.objs[i];
+        o.pos[0] = static_cast<uint8_t>(baseX + (mode == 0x08 ? (rnd(4) == 0 ? 1 : 0) : rnd(2)));
+        o.pos[1] = static_cast<uint8_t>(baseY + (mode == 0x08 ? (rnd(4) == 0 ? 1 : 0) : rnd(2)));
+        o.pos[2] = lvl;
+        o.s131 = 1; // matching owner id so mode 0x22 accepts candidates
+        o.slotCount = 0;
+        o.slots[0] = nullptr;
+        o.slots[1] = nullptr;
+        o.parent = nullptr;
+        o.containerId = 0;
+        o.containerSlot = 0;
+        o.wide = rnd(4) == 0;
+    }
+    // Optionally nest obj[NO - 1] inside obj[0] on the same tile (exercising container descent/ascent).
+    if (rnd(3) == 0) {
+        w.objs[0].slotCount = 2;
+        w.objs[0].slots[1] = &w.objs[NO - 1];
+        w.objs[NO - 1].pos[0] = w.objs[0].pos[0];
+        w.objs[NO - 1].pos[1] = w.objs[0].pos[1];
+        w.objs[NO - 1].pos[2] = w.objs[0].pos[2];
+        w.objs[NO - 1].containerId = (rnd(2) == 0) ? static_cast<int16_t>(w.objs[0].id) : static_cast<int16_t>(-1);
+        w.objs[NO - 1].containerSlot = 1;
+        w.objs[NO - 1].parent = &w.objs[0];
+        // Sometimes one coordinate differs from its container's: mode 8 passes over an object that is not at the tile.
+        if (rnd(3) == 0) ++w.objs[NO - 1].pos[rnd(3)];
+    } else if (rnd(6) == 0) {
+        w.objs[0].slotCount = -1; // negative slotCount edge
+    }
+    // Pick destination id: 0, one of the objects (including the nested child), or a missing id.
+    switch (rnd(6)) {
+    case 0: w.destSlot = 0; break;
+    case 1: w.destSlot = static_cast<int16_t>(w.objs[NO - 1].id); break;
+    case 2: w.destSlot = 0x5555; break;
+    default: w.destSlot = static_cast<int16_t>(w.objs[rnd(NO)].id); break;
+    }
+    if (mode == 0x08) {
+        // Ensure attr 0x2a bit 0x2000 triggers sometimes, and valid objects pass the pre-checks often.
+        for (int i = 0; i < NO; ++i) {
+            w.objs[i].b2f0 = (rnd(6) != 0);
+            w.objs[i].attr[0x2a] = (rnd(10) == 0) ? 0x2000 : 0;
+        }
+    }
+    // A range that holds the start but perhaps not the object found: throws 0x14 with the iterator's references held.
+    if (rnd(5) == 0) gS.mn = gS.mx = w.destSlot;
+}
+
+} // namespace
+
+DIFF_TEST(PrimSetToNext_EdithIteratorModes, 0x5a12c0)
+{
+    auto original = ctx.Original<uint32_t(__thiscall *)(void *, void *, const void *)>(0x5a12c0);
+    shape::StandIn firstOnTile(0x7deff0, &worldobjects::FirstObjectOnTile, &IterStubFirstOnTile);
+    shape::StandIn afterOnTile(0x7e33d0, &worldobjects::ObjectOnTileAfter, &IterStubAfterOnTile);
+    shape::StandIn beforeOnTile(0x7e3e50, &worldobjects::ObjectOnTileBefore, &IterStubBeforeOnTile);
+    void *const savedLot = *GameAddress<void *>(0x10cc298);
+
+    uint32_t m8True = 0, m8False = 0, m8Throw = 0, m8Wrap = 0;
+    uint32_t m22True = 0, m22False = 0, m22Throw = 0;
+    uint32_t m8Range = 0, m22Range = 0;
+    uint32_t m22CmpInside = 0, m22CmpOutside = 0, m22CandIsTarget = 0;
+    for (const uint32_t seed : fuzz::Seeds(8000)) {
+        const uint8_t mode = (seed & 1) ? 0x22 : 0x08;
+        World a, b;
+        Case ca, cb;
+        BuildIterCase(a, seed, mode, ca);
+        BuildIterCase(b, seed, mode, cb);
+        const bool hasCmp = a.destSlot != 0;
+        Outcome oa = RunCase(a, [&](World &w) { return original(&w.self, &w.frameVT, ca.param); });
+        Outcome ob = RunCase(b, [&](World &w) { return w.self.SetToNext(&w.frameVT, cb.param); });
+        ++ctx.cases;
+        uint32_t firstTileCalls = 0;
+        bool sawFirstLotCheck = false;
+        bool firstLotMatchedIter = false;
+        bool prevWasFirstOnTile = false;
+        uint32_t prevTile[3] = {0, 0, 0};
+        bool hitCandEqualsTarget = false;
+        size_t pos = 0;
+        while (pos + 2 < oa.trace.size()) {
+            const uint32_t off = oa.trace[pos + 1];
+            size_t end = pos + 2;
+            while (end < oa.trace.size() && oa.trace[end] != 0xfeedu) ++end;
+            const size_t argc = end - (pos + 2);
+            const uint32_t *args = oa.trace.data() + pos + 2;
+            if (off == 0x11c && argc >= 3 && !sawFirstLotCheck) {
+                sawFirstLotCheck = true;
+                prevTile[0] = args[0];
+                prevTile[1] = args[1];
+                prevTile[2] = args[2];
+                prevWasFirstOnTile = false;
+            } else if (off == 0x7deff0 && argc >= 3) {
+                ++firstTileCalls;
+                if (sawFirstLotCheck && firstTileCalls == 1 && args[0] == prevTile[0] && args[1] == prevTile[1] &&
+                    args[2] == prevTile[2]) {
+                    firstLotMatchedIter = true;
+                }
+                if (prevWasFirstOnTile && args[0] == prevTile[0] && args[1] == prevTile[1] &&
+                    args[2] == prevTile[2]) {
+                    hitCandEqualsTarget = true;
+                }
+                prevTile[0] = args[0];
+                prevTile[1] = args[1];
+                prevTile[2] = args[2];
+                prevWasFirstOnTile = true;
+            } else if (off == 0x11c) {
+                prevWasFirstOnTile = false;
+            }
+            pos = (end < oa.trace.size()) ? end + 1 : end;
+        }
+        if (oa.thrown == 0x14) ++(mode == 0x08 ? m8Range : m22Range);
+        if (mode == 0x08) {
+            if (oa.thrown >= 0) ++m8Throw;
+            else if (oa.ret & 0xff) ++m8True;
+            else ++m8False;
+            if (firstTileCalls >= 2) ++m8Wrap;
+        } else {
+            if (oa.thrown >= 0) ++m22Throw;
+            else if (oa.ret & 0xff) ++m22True;
+            else ++m22False;
+            if (hasCmp && sawFirstLotCheck) {
+                if (firstLotMatchedIter) ++m22CmpInside;
+                else ++m22CmpOutside;
+            }
+            if (hitCandEqualsTarget) ++m22CandIsTarget;
+        }
+        if (!Same(oa, ob)) {
+            ctx.Fail("EdithIter seed %u mode 0x%02x: thrown %d/%d ret %u/%u dest %d/%d trace %zu/%zu", seed, mode,
+                     oa.thrown, ob.thrown, oa.ret, ob.ret, oa.dest, ob.dest, oa.trace.size(), ob.trace.size());
+        }
+    }
+    *GameAddress<void *>(0x10cc298) = savedLot;
+    fuzz::RequireOccurred(ctx, "mode 0x08 found an id out of range", m8Range);
+    fuzz::RequireOccurred(ctx, "mode 0x22 found an id out of range", m22Range);
+    if (m8True == 0 || m8False == 0 || m8Throw == 0 || m8Wrap == 0) {
+        ctx.Fail("mode 0x08 coverage incomplete: true=%u false=%u throw=%u wrap=%u", m8True, m8False, m8Throw, m8Wrap);
+    }
+    if (m22True == 0 || m22False == 0 || m22Throw == 0 || m22CmpInside == 0 || m22CmpOutside == 0 ||
+        m22CandIsTarget == 0) {
+        ctx.Fail("mode 0x22 iterator coverage incomplete: true=%u false=%u throw=%u cmpIn=%u cmpOut=%u candTgt=%u",
+                 m22True, m22False, m22Throw, m22CmpInside, m22CmpOutside, m22CandIsTarget);
+    }
 }

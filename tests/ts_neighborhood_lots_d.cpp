@@ -41,9 +41,9 @@ uint32_t OpenSegment(Obj *self, uint32_t *a)   // (iid, out, 1, description, pat
 
 void LotWorld(Globals &g, Nb *nb, std::mt19937 &rng)
 {
-    gLotName = MakeString("Maple Court");
-    gPrefix = MakeString("N001");
-    gFileText = MakeString("current.package");
+    SetString(gLotName, "Maple Court");
+    SetString(gPrefix, "N001");
+    SetString(gFileText, "current.package");
     F(kNbFake).Set(68, 0, 40 + rng() % 5);
     F(kNbFake).Set(70, "ppp", 0, FormatFile);
     nb->mOwner = &F(11);
@@ -85,10 +85,11 @@ DIFF_TEST(NeighborhoodLotsD_AddLot, 0x4730b0)
                 // Lots and names that exist already (the inserts then fail).
                 if (rng() % 3 == 0) nb->mLots[int32_t(numbers[seed % 8] ? numbers[seed % 8] : 40 + rng() % 5)].Assign(&F(12));
                 if (rng() % 3 == 0) {
-                    cRZString same = MakeString((rng() & 1) ? "MAPLE COURT" : "Elm");
+                    cRZString same;
+                    SetString(same, (rng() & 1) ? "MAPLE COURT" : "Elm");
                     nb->mTexts.insert(NeighborhoodTextEntry(*same.AsInterface(), &F(13)));
                 }
-                nb->mField6C = 1 + rng() % 3;
+                nb->mNextLotNumber = 1 + rng() % 3;
                 return uint32_t(nbshape::Call<Fn>(ctx, original, nb, 0, 0x4730b0, NB_ADAPTER(AddLot), &F(1)));
             }))
             ++ok;
@@ -120,7 +121,8 @@ DIFF_TEST(NeighborhoodLotsD_RemoveLot, 0x478a70)
                 const char *names[] = {"Maple Court", "maple court", "Elm", "Oak"};
                 for (unsigned i = 0; i < 4; ++i) {
                     if (rng() % 3 == 0) continue;
-                    cRZString text = MakeString(names[i]);
+                    cRZString text;
+                    SetString(text, names[i]);
                     nb->mTexts.insert(NeighborhoodTextEntry(*text.AsInterface(), &F(15 + i)));
                 }
                 if (rng() % 2) nb->mMembers1[int16_t(number)].Assign(&F(20));

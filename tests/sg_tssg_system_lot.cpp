@@ -4,9 +4,10 @@
 // The world (tests/ts_services_fixture.h): the object starts as random bytes; its manager references hold recording
 // fakes (the twelve lot managers ClearLotForLoad calls are a second array of fakes, ids 300 + i, whose reference counts
 // are compared too), or null where the code tests for null. The cached cells the getters read (resource manager
-// 0x10cc2d8, scene cache 0x10cc2cc, car manager 0x10faf84, the app 0x10cc288) hold fakes; GetCachedSlot23's cell
+// 0x10cc2d8, scene cache 0x10cc2cc, car manager 0x10faf84, the app 0x10cc288) hold fakes; GetGameStateController's cell
 // 0x10cc2a8 holds one or is empty (then filled from the app's slot 23). 0xae3c00 and
-// 0xb3c2b0 (not replaced) are stood in over the image, so both sides reach the same logging stand-ins.
+// 0xb3c2b0 (RemoveEffectsExtension, ours: tests/sg_tssg_system_remove_effects.cpp) are stood in on both sides, so both
+// reach the same logging stand-ins.
 //
 // Compared after each run: the event log, the object's 0x3b8 bytes (normalised), every fake's reference count and the
 // cells.
@@ -77,7 +78,7 @@ constexpr unsigned kLotCount = sizeof(kLotManagers) / sizeof(kLotManagers[0]);
 Obj gMore[kLotCount];
 
 void __cdecl StandSceneObject(void *object) { Ev(evStand), Ev(0xae3c00), Ev(Norm(P(object))); }
-void __cdecl StandCars(void *object) { Ev(evStand), Ev(0xb3c2b0), Ev(Norm(P(object))); }
+void __cdecl StandCars(nGZSceneGraph::cIObjectGraphNode *object) { Ev(evStand), Ev(0xb3c2b0), Ev(Norm(P(object))); }
 
 uint32_t gItemCount;
 uint32_t ItemAt(Obj *, uint32_t *args) { return 0x500 + args[0]; }
@@ -86,7 +87,7 @@ struct Fixture {
     AllocatorScope allocator;
     Globals globals;
     shape::StandIn scene{0xae3c00, &nGZSceneGraph::DetachChoreoQueue, &StandSceneObject};
-    shape::CodePatch cars{GameAddress<void>(0xb3c2b0), shape::CodeOf(&StandCars)};
+    shape::StandIn cars{0xb3c2b0, &nTSSG::RemoveEffectsExtension, &StandCars}; // ours: both sides
     Fixture()
     {
         for (uint32_t cell : kCells) globals.SetWord(cell, 0);
@@ -106,7 +107,7 @@ struct Draw {
     bool rigGives, sceneGives;
     uint32_t items;
     bool present[8]; // fItems, fRef110, fRef114, fRef118, fRef84, fNHood, fRef94, fRef90
-    bool slot23Cached; // else GetCachedSlot23 fills its cell from the app object's slot 23
+    bool slot23Cached; // else GetGameStateController fills its cell from the app object's slot 23
 };
 
 void Wire(const Draw &d)
@@ -208,12 +209,12 @@ DIFF_TEST(sg_tssg_system_clear_lot, 0x24c610)
         Start(d, gen, start);
         Compare(ctx, "clear_lot", seed, d, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject);
-            else Ours()->ClearLot();
+            else Ours()->cTSSGSystem::ClearLot();
         });
     }
 }
 
-// 0x2521c0 ClearLotForLoad: as ClearLot, with mRef110 and the lot managers.
+// 0x2521c0 ClearLotForLoad: as ClearLot, with mLotEffects and the lot managers.
 DIFF_TEST(sg_tssg_system_clear_lot_for_load, 0x2521c0)
 {
     Fixture fixture;
@@ -225,7 +226,7 @@ DIFF_TEST(sg_tssg_system_clear_lot_for_load, 0x2521c0)
         Start(d, gen, start);
         Compare(ctx, "clear_lot_for_load", seed, d, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject);
-            else Ours()->ClearLotForLoad();
+            else Ours()->cTSSGSystem::ClearLotForLoad();
         });
     }
 }

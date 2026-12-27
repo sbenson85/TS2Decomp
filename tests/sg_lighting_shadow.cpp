@@ -11,7 +11,10 @@
 // and margin (+0x2bc, +0x2c0) and the texture handle (+0x34). The grid's heights and normals and the maps' texels are
 // hashed from salts with NaNs, zeros and the byte packing's rounding edges among them. The handle answers an object or
 // null; its QueryInterface answers yes or no and writes the face or not; the face's current image (asked twice) is the
-// shade image or not, each time. The game's fill colour 0xffd964 is drawn and restored.
+// shade image or not, each time. The game's fill colour 0xffd964 is restored.
+//
+// Narrowing (notes/feedback/261209j.md; the status row of 0x2d2a70): the fill colour was drawn, but is now the image's
+// as-loaded {1, 0, 0, 0} (asserted before the overwrite), because our source holds it as a literal.
 //
 // Fakes on both sides: the system getter 0x20defb (image only; ours calls it), the framework 0x1ae18d, the handle's Get
 // 0xae8730 and the cached object 0xae8900, each logging. Compared: the log, the manager's bytes (vectors as size,
@@ -20,6 +23,11 @@
 #include "sg_lighting_fakes.h"
 
 #include <memory>
+#include <windows.h>
+
+namespace nTSSG {
+extern const float kShadowImageFill[4]; // cLightingManagerShadow.cpp: our literal for the game's 0xffd964
+}
 
 namespace {
 
@@ -52,14 +60,22 @@ uint32_t Id(const void *p)
     if (p == &gTextureFace) return 0xfa00;
     if (p == &gCached) return 0xca00;
     if (p == &gCom) return 0xc000;
-    if (p == GameAddress<const void>(kFill)) return 0xd964;
+    // The fill colour: the game's table, or the literal in our source (told by address, not content).
+    if (P(p) == P(&nTSSG::kShadowImageFill) || P(p) == P(GameAddress<const float>(kFill))) return 0xd964;
     return 0xbad00000u | (P(p) & 0xfffff);
 }
 
 void *Make(uint32_t cls) { return cls == 0x1c4a276c ? MakeTexture() : nullptr; }
 
 struct Globals : SavedGlobals {
-    Globals() { Save(kFill, 16); }
+    Globals()
+    {
+        Save(kFill, 16);
+        // The fill colour is overwritten with our source's literal on both sides; it must be what the image holds.
+        const float *c = GameAddress<float>(kFill);
+        asLoaded = c[0] == 1.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 0.0f;
+    }
+    bool asLoaded = false;
 };
 
 // ---- the drawn world ----
@@ -214,7 +230,9 @@ World Draw(uint32_t seed)
     }
     gFaceCalls = 0;
     // the game's fill colour
-    for (int k = 0; k < 4; ++k) GameAddress<float>(kFill)[k] = Component(gen);
+    // Our source has the as-loaded value as a literal, so both sides get it (a documented narrowing, notes/feedback/261209j.md).
+    static const float kRed[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::memcpy(GameAddress<float>(kFill), kRed, sizeof kRed);
     return {seed};
 }
 
@@ -267,7 +285,7 @@ struct Scope {
     svcfx::AllocatorScope allocator;
     Globals globals;
     ShadowServices services;
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &GetFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &GetFramework};
     Scope()
     {
         FillShared();
@@ -285,6 +303,7 @@ DIFF_TEST(sg_lighting_shadow, 0x2d2a70)
 {
     Scope scope;
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x2d2a70);
+    if (!scope.globals.asLoaded) ctx.Fail("the image's fill colour 0xffd964 is not {1, 0, 0, 0}");
     SidesAtBothPrecisions(ctx, "shadow", 1500, false, [&](uint32_t draw, int side) {
         Draw(draw);
         gLog.clear();

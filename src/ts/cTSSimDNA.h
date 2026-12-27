@@ -1,9 +1,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "gz/cIGZPropertySet.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
+#include "rz/cRZRandom.h"
 #include "rz/cRZString.h"
+#include "cas/NameVector.h"
 
 // nTSGenetics::cTSSimDNA: a sim's genetic record (genes as pairs of strings in a retained property store). RTTI: one face,
 // nTSGenetics::cITSSimDNA (+0, vtable 0xdce3f0, 18 slots, interface id 0x0c7aad39). 12 bytes. RVAs 1.18.0.187.
@@ -35,6 +38,10 @@ struct DNAWeightedGene {
     cRZString name; // +0x00
     cRZString value; // +0x20
     int32_t weight; // +0x40
+    DNAWeightedGene() = default;
+    __declspec(noinline) DNAWeightedGene(const DNAWeightedGene &other); // 0x4f5a10
+    __declspec(noinline) DNAWeightedGene *ConstructCopy(const DNAWeightedGene *other); // 0x4f5a10 placement-copy entry
+    DNAWeightedGene &operator=(const DNAWeightedGene &) = delete;
 };
 static_assert(sizeof(DNAWeightedGene) == 0x44);
 static_assert(offsetof(DNAWeightedGene, value) == 0x20);
@@ -44,13 +51,23 @@ template<class T> struct DNAVector {
     T *end; // +0x04
     T *capacity; // +0x08; allocator-service storage, not std::allocator storage
     uint32_t Size() const { return begin ? uint32_t(end - begin) : 0; }
+    __declspec(noinline) void Clear() noexcept; // 0x4f5cc0 for weighted genes: destroy elements and free allocator-service block
     T *InsertReallocate(T *position, const T *value); // 0x4f50e0 for weighted genes: insert a copied record in newly grown storage
 };
 using DNAWeightedVector = DNAVector<DNAWeightedGene>;
-using DNAStringVector = DNAVector<cRZString>;
+using DNAStringVector = nTSCASCore::NameVector;
 static_assert(sizeof(DNAWeightedVector) == 12);
-static_assert(sizeof(DNAStringVector) == 12);
+template<> __declspec(noinline) void DNAVector<DNAWeightedGene>::Clear() noexcept;
 template<> DNAWeightedGene *DNAVector<DNAWeightedGene>::InsertReallocate(DNAWeightedGene *position, const DNAWeightedGene *value);
+
+// 0xb5e910 (__cdecl): lazy-initialised genetics RNG singleton seeded via clock().
+__declspec(noinline) cRZRandom *__cdecl GetGeneticsRandom();
+cRZRandom *&GeneticsRandomSlot();
+
+// 0xb5e590 (__cdecl): the hair tone a Sim of these ages and genders shows for the hair tone `key`, by the CAS skin catalog
+// (FindType3): grey for elders, a random unflagged one when `key` is grey, else `key`'s own, for any age and gender if need be.
+__declspec(noinline) DNAResourceKey *__cdecl ValidateOrPickSkinKey(DNAResourceKey *out, uint32_t ages, uint32_t genders,
+                                                                   const DNAResourceKey *key);
 
 // The DNA interface (id 0x0c7aad39; the original's name, in its namespace as its RTTI). Byte results are AL only. Slot 17 (the
 // deleting destructor) is the class's own virtual destructor, declared there.
@@ -84,7 +101,7 @@ public:
     virtual ~cTSSimDNA();
     cTSSimDNA(const cTSSimDNA &) = delete;
     cTSSimDNA &operator=(const cTSSimDNA &) = delete;
-    static cTSSimDNA *__cdecl Create(); // 0x4f9020: new, null on failure
+    static cTSSimDNA *__cdecl Create(); // 0x4f9020: operator new (throws on OOM; null only if new is redirected)
 
     // cIGZUnknown
     bool QueryInterface(uint32_t id, void **out) override; // slot 0, 0x4fb6a0: ids 1 and kInterfaceId; AL only
@@ -121,5 +138,23 @@ struct cTSSimDNAAdapters {
     using Self = cTSSimDNA;
     static bool __fastcall QueryInterface(Self *self, void *, uint32_t id, void **out);
     static uint32_t __fastcall Release(Self *self, void *);
+};
+// 0x257860: the gene's destructor (the compiler's: value, then name). The image folds every record that starts with two
+// cRZStrings onto it (pairs of strings, the static records of slot 135, the occupant manager's text pairs...); each touches
+// only the two strings, so the hook serves them all.
+struct DNAWeightedGeneAdapters {
+    static void __fastcall Destruct(DNAWeightedGene *self, void *); // 0x257860
+};
+}
+
+namespace nTSCASCore {
+// 0x4fdd30 (__thiscall on 16-byte skin key, ret 4): formats the key as "%08x-%04x-%04x-%04x-%04x%08x" into a GZServiceString.
+__declspec(noinline) void SkinKeyToText(const void *key, GZServiceString *out);
+// 0x4fdcf0 (__thiscall on 16-byte skin key, ret 4): formats the key into a cIGZString via cIGZString::Sprintf.
+__declspec(noinline) void SkinKeyToGZString(const uint32_t *words, cIGZString *out);
+
+struct SkinKeyFormatAdapters {
+    static void __fastcall ToText(const void *key, void *, GZServiceString *out);           // 0x4fdd30
+    static void __fastcall ToGZString(const uint32_t *words, void *, cIGZString *out);      // 0x4fdcf0
 };
 }

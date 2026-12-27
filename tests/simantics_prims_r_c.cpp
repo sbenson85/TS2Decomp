@@ -3,12 +3,15 @@
 //
 // The handler keeps a function-local hash set of object type ids (game memory at 0x10dbf54, built by the game's own
 // instantiation): the test rebuilds it before every run (empty or filled), and sets the thread-safe-statics state so
-// the original takes its fast path. Its callees that reach the rest of the game (0x5416a0, the log stream 0x1b4dd2 /
+// the original takes its fast path. Its callees that reach the rest of the game (PostObjectSupportChange 0x5416a0, the log stream 0x1b4dd2 /
 // 0x1b52d8 / 0x1b5941 / 0x57cb60) are redirected to logging stand-ins in the mapped image; the application forwarder
 // 0x1d0c00 reaches a fake through its cache global.
 #include "simantics_prims_r.h"
 #include "code_patch.h"
 #include "rz/RZFileStreams.h"
+#include "world/WorldSupportChange.h"
+#include "world/cWorldDB.h"
+#include "scoped_restore.h"
 
 namespace {
 
@@ -41,13 +44,15 @@ const char *__fastcall Name92(void *self, void *)
     return kNames[Mix(gSeed, Off(self), 92) % (sizeof(kNames) / sizeof(kNames[0]))];
 }
 
-// Slot 41: writes a position (three words) to the out pointer.
+// Slot 41: writes a position (three words) to the out pointer. The answer depends on the trace so far, so a second call
+// gives a different position and the test can tell which of the two the handler passes on.
 uint32_t __fastcall Pos41(void *self, void *, uint32_t *out)
 {
     Tick();
     gTrace.push_back(Off(self));
     gTrace.push_back(41u << 8 | 1u);
-    for (uint32_t i = 0; i < 3; ++i) out[i] = Mix(gSeed, 41, i);
+    const uint32_t callKey = static_cast<uint32_t>(gTrace.size());
+    for (uint32_t i = 0; i < 3; ++i) out[i] = Mix(gSeed + callKey, 41, i);
     return 0;
 }
 
@@ -74,12 +79,13 @@ uint32_t __fastcall QiIid(void *self, void *, uint32_t iid, void **out)
     return Scripted(self, key + 1);
 }
 
-// 0x5416a0 (__thiscall, 3 stack arguments): stand-in.
-uint32_t __fastcall Stub5416a0(void *self, void *, void *object, const uint32_t *position, uint32_t zero)
+// 0x5416a0, nTSWorld::PostObjectSupportChange (__stdcall, 3 arguments): stand-in.
+void __stdcall StandPostObjectSupportChange(ifaces::cTSObject *object, const nTSWorld::WorldPoint *position, bool added)
 {
-    gTrace.push_back(0x5416a0u);
-    gTrace.insert(gTrace.end(), {Norm(reinterpret_cast<uint32_t>(self)), Norm(reinterpret_cast<uint32_t>(object)), position[0], position[1], position[2], zero});
-    return 0;
+    uint32_t words[3];
+    std::memcpy(words, position, sizeof(words));
+    gTrace.insert(gTrace.end(),
+                  {0x5416a0u, Norm(reinterpret_cast<uint32_t>(object)), words[0], words[1], words[2], uint32_t(added)});
 }
 
 // 0x1b4dd2 (__thiscall, 5 stack arguments): the log stream's constructor; logs the path.
@@ -100,6 +106,13 @@ uint32_t __fastcall Stub1b5941(void *, void *)
 {
     gTrace.push_back(0x1b5941u);
     return 1;
+}
+
+uint8_t __fastcall Stub1b616d(void *, void *, const char *text)
+{
+    gTrace.push_back(0x57cb60u);
+    LogText(text);
+    return 0;
 }
 
 void *__cdecl Stub57cb60(void *stream, const char *text)
@@ -234,44 +247,41 @@ void Build12(World &w, uint32_t seed)
 DIFF_TEST(PrimR_Prim12, 0x59cba0)
 {
     gImageBase = ctx.image.At<uint8_t>(0);
-    CodePatch p1(ctx, 0x5416a0, reinterpret_cast<void *>(&Stub5416a0));
+    shape::StandIn p1(0x5416a0, &nTSWorld::PostObjectSupportChange, &StandPostObjectSupportChange);
     // The log stream is ours (rz/RZFileStreams.h): the stand-ins cover the image's and ours alike.
-    shape::StandIn p2(0x1b4dd2, static_cast<cRZOFStreamFromString>(&cRZOFStream::Construct), &Stub1b4dd2);
-    shape::StandIn p3(0x1b52d8, &cRZOFStream::Destruct, &Stub1b52d8);
-    shape::StandIn p4(0x1b5941, &cRZOFStream::GetError, &Stub1b5941);
+    shape::StandIn p2(0x1b4dd2, const_cast<uint8_t *>(&cRZOFStream_ConstructorFromString), &Stub1b4dd2);
+    shape::StandIn p3(0x1b52d8, const_cast<uint8_t *>(&cRZOFStream_Destructor), &Stub1b52d8);
+    shape::StandIn p4(0x1b5941, shape::OurVirtualBody<cRZOFStream>(&cRZOFStream::GetError), &Stub1b5941);
+    // The original's log-line writer (0x57cb60) is a thin wrapper over the stream's SetRZCharStr (0x1b616d): the
+    // original side is stubbed at the wrapper, ours at the method; both log the same trace entry.
     CodePatch p5(ctx, 0x57cb60, reinterpret_cast<void *>(&Stub57cb60));
+    shape::StandIn p6(0x1b616d, shape::OurVirtualBody<cRZOFStream>(&cRZOFStream::SetRZCharStr), &Stub1b616d);
 
     // The thread-safe-statics state: initialised for the original (the game's epoch above the guard); ours reads its
     // own CRT's epoch and takes the same path.
     uint8_t *setBytes = ctx.image.At<uint8_t>(kSetRva);
-    uint8_t savedSet[0x30];
-    std::memcpy(savedSet, setBytes, sizeof(savedSet));
+    const ScopedRestore setState(setBytes, 0x30);
     int *guard = ctx.image.At<int>(0x10dbf74);
-    const int savedGuard = *guard;
+    const ScopedRestore restoreGuard(*guard);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
+    const ScopedRestore epoch(tls[1]);
     *guard = 5;
     tls[1] = 0x7fffffff;
     void **cache = ctx.image.At<void *>(0x10cc040);
-    void *const savedCache = *cache;
+    const ScopedRestore restoreCache(*cache);
 
     SetState set;
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         ResetQueues();
         set.Reset(ctx, w.bytes[0x3c] != 0);
         *cache = &w.fk[12];
-    };
+    });
     Stats st = RunHandler(ctx, "Prim12", 0x59cba0, 40000, Build12,
                           [](PrimMidObject *o, void *f, const PrimParamView *p) {
                               return reinterpret_cast<PrimRObject *>(o)->Prim12(f, p);
                           });
-    gBeforeRun = nullptr;
     if (set.built) ctx.Original<void(__cdecl *)()>(0xd94670)();
-    std::memcpy(setBytes, savedSet, sizeof(savedSet));
-    *guard = savedGuard;
-    tls[1] = savedEpoch;
-    *cache = savedCache;
     if (st.throws < 500 || st.byRet[0] < 2000 || st.byRet[1] < 2000 || st.byRet[2] < 500)
         ctx.Fail("coverage: %u throws, returns 0/1/2: %u/%u/%u", st.throws, st.byRet[0], st.byRet[1], st.byRet[2]);
 }

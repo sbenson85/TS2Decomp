@@ -48,7 +48,7 @@ uint32_t *__fastcall NodeLayerState(FakeLightNode *self, void *, uint32_t *out)
 // The flag in al only: the upper bytes are noise the caller must not use.
 uint32_t __fastcall NodeFlag(FakeLightNode *self, void *) { return NodeEv(self, 87), 0x5a5a5a00u | self->flag; }
 uint32_t __fastcall NodeDetail(FakeLightNode *self, void *) { return NodeEv(self, 88), self->detail; }
-void __fastcall NodeSetWord78(FakeLightNode *self, void *, int32_t value)
+void __fastcall NodeSetListIndex(FakeLightNode *self, void *, int32_t value)
 {
     NodeEv(self, 96);
     svcfx::Ev(static_cast<uint32_t>(value));
@@ -67,7 +67,7 @@ struct SceneFixture : Fixture {
         gNodeVTable[86] = reinterpret_cast<void *>(&NodeLayerState);
         gNodeVTable[87] = reinterpret_cast<void *>(&NodeFlag);
         gNodeVTable[88] = reinterpret_cast<void *>(&NodeDetail);
-        gNodeVTable[96] = reinterpret_cast<void *>(&NodeSetWord78);
+        gNodeVTable[96] = reinterpret_cast<void *>(&NodeSetListIndex);
         gLightVTable[36] = reinterpret_cast<void *>(&LightType);
     }
 };
@@ -113,35 +113,35 @@ void Seed(std::mt19937 &gen, int side, bool numbersInUse)
     for (FakeLight &light : gLights) light = {gLightVTable, gen() % 2 ? 0u : gen() % 5};
 
     const uint32_t records = gen() % 4 == 0 ? 0 : gen() % 6;
-    self->mRecords58.resize(records);
-    for (LightRecord &record : self->mRecords58) {
+    self->mLightRecords.resize(records);
+    for (LightRecord &record : self->mLightRecords) {
         uint32_t words[sizeof(LightRecord) / 4];
         for (uint32_t &w : words) w = gen();
         std::memcpy(&record, words, sizeof record);
     }
-    if (gen() % 3 == 0) self->mRecords58.reserve(records + gen() % 4);
-    self->mCount54 = records ? gen() % (records + 1) : 0;
+    if (gen() % 3 == 0) self->mLightRecords.reserve(records + gen() % 4);
+    self->mLightCount = records ? gen() % (records + 1) : 0;
     const uint32_t current = gen() % 4;
     for (uint32_t i = 0; i < current + gen() % 3; ++i) {
         uint32_t value = 0x100u + (gen() % 0x300u);
-        if (i < current && self->mCount54)
-            value = svcfx::P(self->mRecords58.data()) + gen() % (records * sizeof(LightRecord));
-        self->mWords68.push_back(reinterpret_cast<LightRecord *>(static_cast<uintptr_t>(value)));
+        if (i < current && self->mLightCount)
+            value = svcfx::P(self->mLightRecords.data()) + gen() % (records * sizeof(LightRecord));
+        self->mCurrentLights.push_back(reinterpret_cast<LightRecord *>(static_cast<uintptr_t>(value)));
     }
     // Numbers in use are rebased by a growth as if they pointed into a block at 0 (no light in use): only the growth
     // test keeps them; slot 30's seeds have no current light while no light is in use, as the game always has.
-    self->mCount64 = numbersInUse || self->mCount54 ? current : 0;
-    if (gen() % 3 == 0) self->mWords68.reserve(self->mWords68.size() + gen() % 3);
+    self->mCurrentLightCount = numbersInUse || self->mLightCount ? current : 0;
+    if (gen() % 3 == 0) self->mCurrentLights.reserve(self->mCurrentLights.size() + gen() % 3);
 
     const uint32_t ambient = gen() % 4;
     for (uint32_t i = 0; i < ambient; ++i) {
         AmbientRecord record;
         uint32_t words[4] = {gen(), gen(), gen(), gen()};
         std::memcpy(&record, words, sizeof record);
-        self->mRecords78.push_back(record);
+        self->mAmbientRecords.push_back(record);
     }
-    self->mCount74 = gen() % (ambient + 1);
-    self->mWords84[0] = gen() % 3;
+    self->mAmbientCount = gen() % (ambient + 1);
+    self->mCurrentAmbientCount = gen() % 3;
 }
 
 // The light records (those from `seeded` on new: written by slot 30 when `newWritten`, else only grown), the current
@@ -152,18 +152,18 @@ void CaptureLights(Blob &o, size_t seeded, bool newWritten)
     std::vector<LightRecord> records;
     std::vector<LightRecord *> current;
     std::vector<AmbientRecord> ambient;
-    records.swap(self->mRecords58);
-    current.swap(self->mWords68);
-    ambient.swap(self->mRecords78);
+    records.swap(self->mLightRecords);
+    current.swap(self->mCurrentLights);
+    ambient.swap(self->mAmbientRecords);
     Capture(o);
-    records.swap(self->mRecords58);
-    current.swap(self->mWords68);
-    ambient.swap(self->mRecords78);
+    records.swap(self->mLightRecords);
+    current.swap(self->mCurrentLights);
+    ambient.swap(self->mAmbientRecords);
 
-    VectorShape(o, self->mRecords58);
-    for (size_t i = 0; i < self->mRecords58.size(); ++i) {
+    VectorShape(o, self->mLightRecords);
+    for (size_t i = 0; i < self->mLightRecords.size(); ++i) {
         uint32_t words[sizeof(LightRecord) / 4];
-        std::memcpy(words, &self->mRecords58[i], sizeof words);
+        std::memcpy(words, &self->mLightRecords[i], sizeof words);
         const uint32_t node = words[1];
         if (node >= svcfx::P(gNodes) && node < svcfx::P(gNodes + 4))
             words[1] = 0x40de0000u + (node - svcfx::P(gNodes)) / sizeof(FakeLightNode);
@@ -171,7 +171,7 @@ void CaptureLights(Blob &o, size_t seeded, bool newWritten)
             // A new record: the original's constructor (0xa9d320) sets only the frames' first words, the rest is the
             // heap's. Slot 30 then writes every byte but the two pads after the current flag; growth alone, nothing.
             if (newWritten) {
-                words[offsetof(LightRecord, mPad16) / 4] &= 0xffffu;
+                words[offsetof(LightRecord, mPadAfterCurrent) / 4] &= 0xffffu;
             } else {
                 o.push_back(words[offsetof(LightRecord, mFrame) / 4]);
                 o.push_back(words[offsetof(LightRecord, mInverse) / 4]);
@@ -180,9 +180,9 @@ void CaptureLights(Blob &o, size_t seeded, bool newWritten)
         }
         o.insert(o.end(), std::begin(words), std::end(words));
     }
-    VectorShape(o, self->mWords68);
-    const uintptr_t base = svcfx::P(self->mRecords58.data());
-    for (const LightRecord *record : self->mWords68) {
+    VectorShape(o, self->mCurrentLights);
+    const uintptr_t base = svcfx::P(self->mLightRecords.data());
+    for (const LightRecord *record : self->mCurrentLights) {
         const uintptr_t p = svcfx::P(record);
         // A pointer into (or just past) the records by its offset; a number (never near the heap) as it is.
         if (base && p >= base && p - base < kNear)
@@ -190,8 +190,8 @@ void CaptureLights(Blob &o, size_t seeded, bool newWritten)
         else
             o.push_back(static_cast<uint32_t>(p));
     }
-    VectorShape(o, self->mRecords78);
-    for (const AmbientRecord &record : self->mRecords78) {
+    VectorShape(o, self->mAmbientRecords);
+    for (const AmbientRecord &record : self->mAmbientRecords) {
         uint32_t words[4];
         std::memcpy(words, &record, sizeof record);
         o.insert(o.end(), std::begin(words), std::end(words));
@@ -203,9 +203,9 @@ void CaptureLights(Blob &o, size_t seeded, bool newWritten)
 void FreeLights()
 {
     cDisplayList *const self = Self();
-    Free(self->mRecords58);
-    Free(self->mWords68);
-    Free(self->mRecords78);
+    Free(self->mLightRecords);
+    Free(self->mCurrentLights);
+    Free(self->mAmbientRecords);
     FreeAll();
 }
 
@@ -226,12 +226,12 @@ DIFF_TEST(sg_display_list_add_light, 0xa9f140)
             svcfx::ResetAll();
             Seed(gen, side, false);
             cDisplayList *const self = Self();
-            const size_t seeded = self->mRecords58.size();
+            const size_t seeded = self->mLightRecords.size();
             ctx.Mark(side ? "ours" : "original");
             const unsigned calls = 1 + gen() % 8;
             for (unsigned call = 0; call < calls; ++call) {
                 const Pass &pass = *self->mPassStack.back();
-                self->mWords84[1] = gen() % pass.mEntryCountB;
+                self->mLightEntryIndex = gen() % pass.mEntryCountB;
                 uint32_t frame[13];
                 MakeFrame(gen, frame);
                 Slot<AddLightFn>(30)(gObject, &gLights[gen() % 4], frame);
@@ -255,8 +255,8 @@ DIFF_TEST(sg_display_list_grow_lights, 0xaa2890)
             svcfx::ResetAll();
             Seed(gen, side, true);
             cDisplayList *const self = Self();
-            const size_t seeded = self->mRecords58.size();
-            const uint32_t count = static_cast<uint32_t>(self->mRecords58.size()) + gen() % 6 - 2;
+            const size_t seeded = self->mLightRecords.size();
+            const uint32_t count = static_cast<uint32_t>(self->mLightRecords.size()) + gen() % 6 - 2;
             const uint32_t clamped = static_cast<int32_t>(count) < 0 ? 0 : count;
             ctx.Mark(side ? "ours" : "original");
             if (side == 0)

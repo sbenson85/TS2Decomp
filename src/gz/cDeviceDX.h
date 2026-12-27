@@ -47,6 +47,8 @@ TS2_OWNED_STATIC(const char, d9e644)[];                     // its closing newli
 namespace nGZGraphic4 {
 
 class cDeviceStateDX;
+struct cRenderTargetsState; // gz/RenderStates.h
+class cISurfaceDX;
 class cDeviceResourceManagerDX;
 struct cDeviceRequest; // CreateDevice's choices (cDeviceDX.cpp)
 
@@ -90,7 +92,7 @@ static_assert(sizeof(cDeviceEventBody) == 8, "cDeviceEventBody size");
 // nGZGraphic4::cDeviceEvent (game vtable 0xd9e36c): the device's state, sent as event 0x9b6c3e15. Codes: 0 about to be
 // made again, then 1 created and 2 reset (CreateDevice, the two in a row), 3 about to be released (ReleaseDevice), 4 lost
 // (OnDeviceLost).
-class cDeviceEvent final : public cDeviceEventBody {
+class cDeviceEvent : public cDeviceEventBody {
 public:
     static constexpr uint32_t kEventId = 0x9b6c3e15;
     static constexpr uint32_t kType = 0x3b6c3e0a; // slot 3 (0x16a7e0)
@@ -102,7 +104,7 @@ public:
 
 // nGZGraphic4::cDeviceRenderSceneEvent (game vtable 0xd9e38c): one frame of the canvas, sent as event 0xeb573db7 with
 // code 0 before BeginScene, 1 inside the scene and 2 after EndScene.
-class cDeviceRenderSceneEvent final : public cDeviceEventBody {
+class cDeviceRenderSceneEvent : public cDeviceEventBody {
 public:
     static constexpr uint32_t kEventId = 0xeb573db7;
     static constexpr uint32_t kType = 0xcb573da1; // slot 3 (0x16a7f0)
@@ -130,8 +132,8 @@ public:
     virtual void ProcessVertices(uint32_t srcStartIndex, uint32_t destIndex, uint32_t vertexCount,
                                  cIGZUnknown *destBuffer, cIGZUnknown *declaration) = 0; // 26
     virtual void Clear(uint32_t flags, const float *color, float z, uint32_t stencil) = 0; // 27
-    virtual void ClearTargets(const void *targets, const int32_t *rect, uint32_t flags, const float *color, float z,
-                              uint32_t stencil) = 0;                            // 28
+    virtual void ClearTargets(const cRenderTargetsState *targets, const int32_t *rect, uint32_t flags,
+                              const float *color, float z, uint32_t stencil) = 0; // 28
     virtual void BeginScene() = 0;                                              // 29
     virtual void EndScene() = 0;                                                // 30
     virtual void DrawPrimitive(uint32_t type, uint32_t primitiveCount, uint32_t startVertex) = 0; // 31
@@ -148,8 +150,8 @@ public:
     virtual cDeviceTargetSize GetTargetSize() = 0;                              // 41
     virtual cIGZUnknown *GetDisplayMonitor() = 0;                               // 42
     virtual void DumpInfo(cIGZUnknown *stream) = 0;                             // 43
-    virtual cIGZUnknown *GetDeviceEnum44() = 0;                                 // 44
-    virtual cIGZUnknown *GetDeviceEnum45() = 0;                                 // 45
+    virtual cIDeviceEnum *GetDeviceEnumDX() = 0;                                // 44
+    virtual cIDeviceEnum *GetDeviceEnumDXConst() = 0;                           // 45
     virtual void WaitForGpu() = 0;                                              // 46
     virtual cIGZUnknown *GetDisplayMonitorConst() = 0;                          // 47
     virtual IDirect3DDevice9 *GetD3DDevice() = 0;                               // 48
@@ -204,14 +206,14 @@ public:
     uint32_t Release() override;                             // 0x16a3b0
 
     // nGZEvent::cIAbstractBehavior
-    void OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3) override; // 0x169bf0
+    void OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3) override; // 0x169bf0
     bool OnQuery(uint32_t type, uint32_t arg1, void *data) override;                // shared 0x147ce0: slot 6
     void NotifyListeners(uint32_t type, uint32_t arg1, void *data) override;        // 0x16a430
     bool AskListeners(uint32_t type, uint32_t arg1, void *data) override;           // 0x169890
-    void SetAttribute(uint32_t, uint32_t, uint32_t) override {}                            // shared 0x377e0
+    void SetAttribute(uint32_t, uint32_t, const nGZEvent::cAttributeValue *) override {} // shared 0x377e0
     void Connect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override;    // 0x167d60
     void Disconnect(uint32_t event, cIGZUnknown *target, uint32_t targetEvent) override; // 0x1694d0
-    void GetAttribute(uint32_t, uint32_t, uint32_t) override {}                           // shared 0x377e0
+    void GetAttribute(nGZEvent::cAttributeValue *, uint32_t, uint32_t) override {} // shared 0x377e0
     uint32_t IsActive() override;                                                   // shared 0x147cf0
     uint32_t GetEventCount() override;                                              // 0x169f10
     nGZEvent::cAttributeIDRange GetEventIds() override;                             // 0x1674e0
@@ -232,8 +234,8 @@ public:
     void ProcessVertices(uint32_t srcStartIndex, uint32_t destIndex, uint32_t vertexCount, cIGZUnknown *destBuffer,
                          cIGZUnknown *declaration) override;      // 0x16a040
     void Clear(uint32_t flags, const float *color, float z, uint32_t stencil) override; // 0x167890
-    void ClearTargets(const void *targets, const int32_t *rect, uint32_t flags, const float *color, float z,
-                      uint32_t stencil) override;                 // 0x167a60
+    void ClearTargets(const cRenderTargetsState *targets, const int32_t *rect, uint32_t flags, const float *color,
+                      float z, uint32_t stencil) override;        // 0x167a60
     void BeginScene() override;                                   // 0x167850
     void EndScene() override;                                     // 0x169660
     void DrawPrimitive(uint32_t type, uint32_t primitiveCount, uint32_t startVertex) override; // 0x169570
@@ -250,8 +252,8 @@ public:
     cDeviceTargetSize GetTargetSize() override;                   // 0x16a410
     cIGZUnknown *GetDisplayMonitor() override;                    // shared 0x145520
     void DumpInfo(cIGZUnknown *stream) override;                  // 0x169f70
-    cIGZUnknown *GetDeviceEnum44() override;                      // shared 0x1674b0
-    cIGZUnknown *GetDeviceEnum45() override;                      // shared 0x1674b0
+    cIDeviceEnum *GetDeviceEnumDX() override;                     // shared 0x1674b0
+    cIDeviceEnum *GetDeviceEnumDXConst() override;                // shared 0x1674b0
     void WaitForGpu() override;                                   // 0x169740
     cIGZUnknown *GetDisplayMonitorConst() override;               // shared 0x145520
     IDirect3DDevice9 *GetD3DDevice() override;                    // shared 0x1694c0
@@ -280,13 +282,13 @@ public:
     cDeviceSettings mSettings;                           // +0x08
     uint32_t mAdapter;                                   // +0x34
     IDirect3DDevice9 *mDevice;                           // +0x38 (COM reference)
-    cIGZUnknown *mDeviceEnum;                            // +0x3c: cDeviceEnumDX (counted)
+    cIDeviceEnum *mDeviceEnum;                           // +0x3c: cDeviceEnumDX (counted)
     cDeviceResourceManagerDX *mResourceManager;          // +0x40 (counted)
     cDeviceStateDX *mState;                              // +0x44 (counted)
     cIGZUnknown *mDisplayMonitor;                        // +0x48: cIDisplayMonitor of the adapter (counted)
     uint32_t mSwapChainCount;                            // +0x4c
-    cIGZUnknown *mSwapChains[3];                         // +0x50: slot 4 of each gives its back buffer (counted)
-    cIGZUnknown *mTargetProvider;                        // +0x5c: COM class 0x7b75b73a object CreateDevice makes (counted)
+    cISurfaceDX *mSwapChains[3];                         // +0x50: a cRenderTargetDX per back buffer (counted)
+    cISurfaceDX *mTargetProvider;                        // +0x5c: the depth surface's cDepthStencilSurfaceDX (counted)
     IDirect3DQuery9 *mGpuQuery;                          // +0x60: an event query WaitForGpu issues (COM)
     IDirect3DSurface9 *mSyncSurface;                     // +0x64: WaitForGpu's 16x16 target when there is no query (COM)
     IDirect3DTexture9 *mProbeTexture;                    // +0x68: an 8x8 DXT1 texture CreateDevice makes (COM)
@@ -295,9 +297,9 @@ public:
     bool mDeviceLost;                                    // +0x71
     bool mDeviceFailed;                                  // +0x72: CreateDevice gave up
     bool mReleased;                                      // +0x73: set while ReleaseDevice runs, cleared at its end
-    bool mByte74;                                        // +0x74: only ever cleared (HandleCanvasEvent throws when set)
+    bool mDriverErrorRetried;                            // +0x74: HandleCanvasEvent throws on a driver internal error
+                                                         // when set; only ever cleared (nothing in the game sets it)
     bool mCreationBlocked;                               // +0x75: slot 22; CreateDevice does nothing while set
-    uint8_t mPad76[2];                                   // +0x76: never written
 
 private:
     // LogD3DError(hr, this class's source file, line).

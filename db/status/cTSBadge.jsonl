@@ -1,0 +1,11 @@
+{"rva": "0x54c610", "name": "CollectBadges", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. By neighbour id; see 0x54c7e0."}
+{"rva": "0x54c7e0", "name": "CollectBadgesOf", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Neighbours and null, empty and mixed inventories, with and without the talent token, earned only or all."}
+{"rva": "0x5b0ca0", "name": "cTSBadge::cTSBadge", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Progress round each of the three levels, extra levels, null entries, entries of other objects and objects that are not there."}
+{"rva": "0x5b0e10", "name": "cTSBadge::IsEqual", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Same and other guid and level."}
+{"rva": "0x5b0e60", "name": "cTSBadge::IsNotEqual", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. The opposite of slot 8."}
+{"rva": "0x5b0e80", "name": "cTSBadge::DeletingDestructor", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Deleting destructor, with and without a definition."}
+{"rva": "0x5b0ef0", "name": "cTSBadge::Create", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Every kind, a guid that is no badge, null."}
+{"rva": "0x5b0f90", "name": "cTSBadge::GetDescription", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. With and without a definition."}
+{"rva": "0x5b0fc0", "name": "cTSBadge::GetName", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. With and without a definition."}
+{"rva": "0x5b0ff0", "name": "cTSBadge::IsBadgeGuid", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Each kind and its neighbours."}
+{"rva": "0x5b1090", "name": "cTSBadge::QueryInterface", "status": "verified", "src": "src/ts/cTSBadge.cpp", "test": "tests/ts_badge.cpp", "notes": "Hooked. Each interface, unknown ones, null out. Equivalent mutant: the pointer stored before or after AddRef."}

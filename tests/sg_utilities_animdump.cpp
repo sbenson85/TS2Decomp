@@ -371,7 +371,7 @@ DIFF_TEST(SG_UtilitiesAnimDump_DumpAnimationChannels, 0xae3050)
     const Fn original = ctx.Original<Fn>(0xae3050);
     shape::CodePatch gameNew(0x824632u, shape::CodeOf(&ImageNew));
     shape::CodePatch gameDelete(0x824624u, shape::CodeOf(&ImageSizedDelete));
-    shape::StandIn sprintfStand(0x1ad6f7u, &cRZString::Sprintf, &StandSprintf);
+    shape::StandIn sprintfStand(0x1ad6f7u, shape::OurVirtualBody<cRZString>(&cRZString::Sprintf), &StandSprintf);
     shape::StandIn tag(0xae7900u, &GetNodeTag, &StandTag);
     sgfx::CheckSides(
         ctx, "DumpAnimationChannels", 600, [](uint32_t seed, drawfx::Cells &) { Build(seed); },

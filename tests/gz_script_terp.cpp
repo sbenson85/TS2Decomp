@@ -192,6 +192,11 @@ public:
         Ev(0x7105);
         Ev(svcfx::Norm(P(host)));
         LogText(text);
+        if (text) { // the token's count: NextToken hands it out held once (2 with this probe's hold)
+            const uint32_t count = text->AddRef();
+            Ev(count);
+            if (count > 1) text->Release(); // a token held by nobody is left alone (no release to 0 under Run)
+        }
         return Draw(2);
     }
     bool BeginCompile(void *host, uint32_t id) override
@@ -350,8 +355,9 @@ uint32_t VocabName(uint32_t p)
 }
 
 // The constructor (0x85a202) stores neither +0x30 (the open-tag flag) nor +0x34 (the tag id): BeginRun (0x85b1d2) and
-// BeginTag (0x85b0c9) set them before any read. A terp from a creator has them as each side's heap had them, so those
-// two words are compared only for terps the test built on its own pre-filled memory (gMaskTag false).
+// BeginTag (0x85b0c9) set them before any read. Ours initialises them (false, 0) instead of leaving them as the memory
+// had them, so (documented narrowing) the pre-filled memory the test gives both constructors has those two words zero
+// already; a terp from a creator has them as each side's heap had them, so they are masked there (gMaskTag true).
 bool gMaskTag;
 
 void DumpTerp(Blob &b, void *t, bool ours, const void *ourTable)
@@ -644,6 +650,7 @@ DIFF_TEST(ScriptTerp_Run, 0x859fe1)
             } else { // the constructors, on memory filled alike
                 void *memory = ::operator new(cGZScriptTerp::kSize);
                 std::memset(memory, 0xc5, cGZScriptTerp::kSize);
+                std::memset(static_cast<char *>(memory) + 0x30, 0, 8); // the tag words (see gMaskTag)
                 terp = side ? static_cast<void *>(::new (memory) cGZScriptTerp)
                             : ctx.Original<void *(__thiscall *)(void *)>(0x85a202)(memory);
                 first.push_back(terp == memory);
@@ -683,12 +690,12 @@ DIFF_TEST(ScriptTerp_Sources, 0x85a76b)
     shape::CodePatch gameMalloc(0x8252b1, shape::CodeOf(&GameMalloc));
     shape::CodePatch gameFree(0x6c4b50, shape::CodeOf(&GameFree));
     using ConstructPath = cRZFile *(cRZFile::*)(const cIGZString &);
-    shape::StandIn construct(0x1c0c07, static_cast<ConstructPath>(&cRZFile::Construct), &StandConstruct);
-    shape::StandIn exists(0x1c114e, &cRZFile::Exists, &StandExists);
-    shape::StandIn open(0x1c285d, &cRZFile::Open, &StandOpen);
-    shape::StandIn length(0x1c230b, &cRZFile::Length, &StandLength);
-    shape::StandIn read(0x1c2c97, &cRZFile::ReadWithCount, &StandRead);
-    shape::StandIn destruct(0x1c0e6d, &cRZFile::Destruct, &StandDestruct);
+    shape::StandIn construct(0x1c0c07, const_cast<uint8_t *>(&cRZFile_StringConstructor), &StandConstruct);
+    shape::StandIn exists(0x1c114e, shape::OurVirtualBody<cRZFile>(&cRZFile::Exists), &StandExists);
+    shape::StandIn open(0x1c285d, shape::OurVirtualBody<cRZFile>(&cRZFile::Open), &StandOpen);
+    shape::StandIn length(0x1c230b, shape::OurVirtualBody<cRZFile>(&cRZFile::Length), &StandLength);
+    shape::StandIn read(0x1c2c97, shape::OurVirtualBody<cRZFile>(&cRZFile::ReadWithCount), &StandRead);
+    shape::StandIn destruct(0x1c0e6d, const_cast<uint8_t *>(&cRZFile_Destructor), &StandDestruct);
     svcfx::gEv.clear();
 
     for (uint32_t seed = 1; seed <= 3000; ++seed) {

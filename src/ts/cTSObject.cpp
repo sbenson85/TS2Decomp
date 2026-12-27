@@ -1,30 +1,26 @@
 #include "ts/cTSObject.h"
 #include "game/vtable.h"
+#include "ifaces/FrameResumeHelper.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/SimServiceC.h"
+#include "ifaces/TreeOwner.h"
+#include "ifaces/cEdithObject.h"
+#include "ifaces/cIEdithObjectFunctionTable.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSObjectDefinition.h"
+#include "ifaces/cITSObjectSlot.h"
+#include "ifaces/cITSRouteManager.h"
+#include "ifaces/cTSBehaviorNode.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
 #include "simantics/TreeSim.h"
+#include "ts/cTSObjectSelector.h"
 
+#include <bit>
 #include <cstdint>
 
 namespace {
-
-// Field access relative to `base` (the primary object or a subobject, as the original code uses it).
-template <typename T> T &At(const void *base, intptr_t offset)
-{
-    return *reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(base) + offset);
-}
-
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-using OneArgRet32 = uint32_t(__thiscall *)(void *, uint32_t);
-using TwoArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t);
-using ThreeArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-using NoArgPtr = void *(__thiscall *)(void *);
-using OneArgPtr = void *(__thiscall *)(void *, uint32_t);
-using NoArgVoid = void(__thiscall *)(void *);
-using OneArgVoid = void(__thiscall *)(void *, uint32_t);
-using TwoArgVoid = void(__thiscall *)(void *, uint32_t, uint32_t);
-using FloatArgVoid = void(__thiscall *)(void *, uint32_t, float, uint32_t);
-using FiveArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using SixArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-using TwoArgFloatRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, float);
 
 // `setne al` after a test: the original writes only al, so the rest of eax keeps the callee's result.
 uint32_t WithAlFlag(uint32_t eax, bool flag)
@@ -38,247 +34,228 @@ uint32_t WordNonZeroIntoAl(uint32_t eax)
     return WithAlFlag(eax, (eax & 0xffffu) != 0);
 }
 
-// Shared tail of vf177 and vf178: calls slot 104 on this, and if its al is zero calls slot 208 on this.
-void CallSlot104Then208(const void *self)
-{
-    uint32_t r = VirtualSlot<NoArgRet32>(self, 104)(const_cast<void *>(self));
-    if (!static_cast<uint8_t>(r)) VirtualSlot<NoArgVoid>(self, 208)(const_cast<void *>(self));
-}
-
 } // namespace
 
-uint32_t cTSObject::vf31(uint32_t a)
+void cTSObject::NotifyIfNotForwarding()
 {
-    uint32_t &flags = At<uint32_t>(this, 0x230);
-    uint32_t old = flags;
-    // Only the low five bits change. eax ends as old ^ a on both paths: the original computes it first.
-    uint32_t x = old ^ a;
-    if (x & 0x1f) flags = ((old ^ a) & 0xffffffe0u) ^ a;
+    auto *const iface = As<ifaces::cTSObject>(this);
+    if (!iface->ForwardsPrimitives()) iface->NotifyTransformChanged();
+}
+
+uint32_t cTSObject::SetLowStateFlags(uint32_t flags)
+{
+    const uint32_t old = mStateFlags;
+    // Only the low five bits change. eax ends as old ^ flags on both paths: the original computes it first.
+    const uint32_t x = old ^ flags;
+    if (x & 0x1f) mStateFlags = ((old ^ flags) & 0xffffffe0u) ^ flags;
     return x;
 }
 
-uint32_t cTSObject::vf37(uint32_t a)
+uint32_t cTSObject::SetLevel(uint32_t level)
 {
-    int32_t v = static_cast<int16_t>(a & 0xffff);
-    At<int32_t>(this, 0x1d8) = v;
+    const int32_t v = static_cast<int16_t>(level & 0xffffu);
+    mLevel = static_cast<uint32_t>(v);
     return static_cast<uint32_t>(v);
 }
 
-uint32_t cTSObject::vf119()
+uint32_t cTSObject::HasStateFlags14()
 {
-    uint32_t r = VirtualCall<NoArgRet32, 152>(this);
+    const uint32_t r = As<ifaces::cTSObject>(this)->GetFlagsWord();
     return WithAlFlag(r, (static_cast<uint8_t>(r) & 0x14) != 0);
 }
 
-uint32_t cTSObject::vf124()
+uint32_t cTSObject::IsSlotBlocked1B()
 {
-    uint32_t r = VirtualCall<OneArgRet32, 13>(this, 0x6a);
+    return As<ifaces::cTSObject>(this)->GetAttribute(0x6a) != 0 ? 1u : 0u;
+}
+
+uint32_t cTSObject::IsMultiSlotSeat()
+{
+    auto *const table = As<ifaces::cTSObject>(this)->GetFunctionTable();
+    const uint32_t r = table->GetTreeId(0x1b);
     return WordNonZeroIntoAl(r);
 }
 
-uint32_t cTSObject::vf125()
+uint32_t cTSObject::HasPlacementQuadFlags()
 {
-    void *obj = VirtualCall<NoArgPtr, 91>(this);
-    uint32_t r = VirtualCall<OneArgRet32, 8>(obj, 0x1b);
-    return WordNonZeroIntoAl(r);
+    return (static_cast<uint8_t>(As<ifaces::cTSObject>(this)->GetPlacementFlags()) & 0x5f) != 0 ? 1u : 0u;
 }
 
-uint32_t cTSObject::vf127()
+void cTSObject::SetFacingAndNotify(uint32_t facing)
 {
-    uint32_t r = VirtualCall<NoArgRet32, 153>(this);
-    return WithAlFlag(r, (static_cast<uint8_t>(r) & 0x5f) != 0);
+    As<ifaces::cTSObject>(this)->SetFacing(reinterpret_cast<int32_t *>(facing), 1);
+    NotifyIfNotForwarding();
 }
 
-void cTSObject::vf177(uint32_t a)
+void cTSObject::NoteWorldPosition(uint32_t position, float value)
 {
-    VirtualCall<TwoArgRet32, 170>(this, a, 1);
-    CallSlot104Then208(this);
+    As<ifaces::cTSObject>(this)->SetPosition(reinterpret_cast<float *>(position), std::bit_cast<uint32_t>(value), 1);
+    NotifyIfNotForwarding();
 }
 
-void cTSObject::vf178(uint32_t a, float f)
+void cTSObject::MarkPlacementDirty()
 {
-    VirtualCall<FloatArgVoid, 171>(this, a, f, 1);
-    CallSlot104Then208(this);
+    mBaseFootprintBuilt = 0;
+    mPlacementDirty = 1;
+    void *const routeMgr = As<ifaces::cITSGlobals>(mContext.Get())->GetRouteManager();
+    if (!routeMgr) return;
+    const uint32_t id = As<ifaces::cTSObject>(this)->GetObjectId();
+    As<ifaces::cITSRouteManager>(routeMgr)->NotifyObjectDirty(id);
 }
 
-void cTSObject::vf221()
+uint32_t cTSObject::HandleError(uint32_t code)
 {
-    At<uint8_t>(this, 0x293) = 0;
-    At<uint8_t>(this, 0x291) = 1;
-    void *sub = At<void *>(this, 0x40);
-    void *obj = VirtualCall<NoArgPtr, 18>(sub);
-    if (!obj) return;
-    // The original reads obj's vtable before calling slot 47, and calls through that copy.
-    void *const *objVt = *static_cast<void *const *const *>(obj);
-    uint32_t word = static_cast<uint16_t>(VirtualCall<NoArgRet32, 47>(this));
-    reinterpret_cast<OneArgVoid>(objVt[20])(obj, word);
+    (void)code; // The caller's argument is popped by `ret 4` and never read.
+    mRecording = 0;
+    mStateFlags = (mStateFlags & ~0x100u) | 0x100u;
+    const int32_t id = static_cast<int16_t>(mObjectId);
+    return As<ifaces::GscObjectTable>(mObjectRegistry)->NotifyObjectError(id, 4, 1);
 }
 
-uint32_t cTSObject::vf245(uint32_t a)
+void cTSObject::SetPortalPointOffset(float offset)
 {
-    (void)a; // The caller's argument is popped by `ret 4` and never read.
-    At<uint8_t>(this, 0x70) = 0;
-    uint32_t &flags = At<uint32_t>(this, 0x230);
-    flags = (flags & ~0x100u) | 0x100u;
-    void *sub = At<void *>(this, 0x1c4);
-    int32_t word = static_cast<int16_t>(At<uint16_t>(this, 0x1cc));
-    return VirtualCall<ThreeArgRet32, 74>(sub, static_cast<uint32_t>(word), 4, 1);
+    mPortalPointOffset = offset;
 }
 
-void cTSObject::vf314(float f)
-{
-    At<float>(this, 0x220) = f;
-}
-
-void cTSObject::vf198(uint32_t argument)
+void cTSObject::InitializeObject(uint32_t argument)
 {
     ReloadReferences(false);
-    At<uint32_t>(this, 0x190) = argument;
-    int16_t *const data = &At<int16_t>(this, 0xa6); // the object data words
-    data[3] = -1;
-    data[0x43] = static_cast<int16_t>(VirtualCall<NoArgRet32, 66>(this));
-    data[0x37] = static_cast<int16_t>(VirtualCall<NoArgRet32, 67>(this));
-    data[0x17] = 2;
-    data[7] = static_cast<int16_t>(VirtualCall<NoArgRet32, 352>(this));
+    mInitFlags = argument;
+    auto *const iface = As<ifaces::cTSObject>(this);
+    mData[3] = static_cast<uint16_t>(-1);
+    mData[0x43] = static_cast<uint16_t>(iface->GetSlotCount());
+    mData[0x37] = static_cast<uint16_t>(iface->GetContainerSlotCount());
+    mData[0x17] = 2;
+    mData[7] = static_cast<uint16_t>(iface->GetDefaultRoomWeight());
 
-    void *const owner = At<void *>(this, 0x240);
-    void *const sizer = VirtualCall<NoArgPtr, 4>(owner);
-    const uint32_t reserve = VirtualCall<OneArgRet32, 3>(sizer, 2);
-    cTSTreeSim *const treeSim = &At<cTSTreeSim>(this, 4);
-    treeSim->PrepareStack(reserve, &At<uint16_t>(this, 0x96));
+    auto *const def = mSelector->GetDefinition();
+    const uint32_t reserve = static_cast<uint32_t>(def->GetField(2));
+    cTSTreeSim::PrepareStack(reserve, mTemps);
 
     int16_t pairs[4] = {0, -1, 0, -1};
-    VirtualCall<void(__thiscall *)(void *, int16_t *, uint32_t, uint32_t), 197>(this, pairs, 1, 0);
-    VirtualCall<NoArgVoid, 41>(treeSim);
-    At<uint8_t>(this, 0x86) = 1;
+    iface->SetFixedPosition(pairs, 1, 0);
+    As<ifaces::cEdithObject>(static_cast<cEdithObject *>(this))->OnTreeSimInitialized();
+    mInitialized = 1;
 }
 
-void cTSObject::vf244(uint32_t event, bool runOwnTree, bool propagate, uint32_t argument)
+void cTSObject::SendObjectEvent(uint32_t event, bool runOwnTree, bool propagate, uint32_t argument)
 {
-    using EventTreeFn = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-    using CallTreeFn = void(__thiscall *)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    using SendFn = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
-    using ByIdFn = void *(__thiscall *)(void *, int32_t);
-
+    auto *const iface = As<ifaces::cTSObject>(this);
     if (runOwnTree) {
-        void *const owner = VirtualCall<NoArgPtr, 89>(this);
-        const uint16_t tree = static_cast<uint16_t>(VirtualCall<EventTreeFn, 31>(owner, event, 0, 0));
+        auto *const owner = iface->GetTreeOwner();
+        const uint16_t tree = static_cast<uint16_t>(owner->GetEventTreeId(event, 0, 0));
         if (tree != 0) {
-            void *const treeSim = &At<uint8_t>(this, 4);
-            VirtualCall<CallTreeFn, 15>(treeSim, owner, 0, tree, At<uint16_t>(this, 0x1cc), 4, argument, 0, 0);
+            As<ifaces::cTSTreeSim>(static_cast<cEdithObject *>(this))->CallTree(owner, 0, tree, mObjectId, 4,
+                                                        reinterpret_cast<uint16_t *>(argument), 0, 0);
         }
     }
     if (!propagate) return;
-    const int32_t count = static_cast<int32_t>(VirtualCall<NoArgRet32, 66>(this));
+    const int32_t count = static_cast<int32_t>(iface->GetSlotCount());
     for (int32_t i = 0; i < count; ++i) {
-        void *const contained = VirtualCall<OneArgPtr, 68>(this, static_cast<uint32_t>(i));
-        if (!contained || static_cast<uint16_t>(VirtualCall<NoArgRet32, 4>(contained)) == 0) continue;
-        void *const context = At<void *>(this, 0x40);
-        void *const objects = VirtualCall<NoArgPtr, 26>(context);
-        // The original reads the list's vtable before asking the contained object for its id again.
-        void *const *const objectsVTable = *static_cast<void *const *const *>(objects);
-        const int16_t id = static_cast<int16_t>(VirtualCall<NoArgRet32, 4>(contained));
-        void *const target = reinterpret_cast<ByIdFn>(objectsVTable[29])(objects, id);
-        if (target) VirtualCall<SendFn, 244>(target, event, 1, 1, argument);
+        void *const contained = iface->GetSlot(i);
+        if (!contained || static_cast<uint16_t>(As<ifaces::cITSObjectSlot>(contained)->GetOccupantId()) == 0) continue;
+        auto *const objects = As<ifaces::cITSGlobals>(mContext.Get())->GetObjectTable();
+        const int16_t id = As<ifaces::cITSObjectSlot>(contained)->GetOccupantId();
+        if (void *const target = objects->FindObject(id)) {
+            As<ifaces::cTSObject>(target)->SendObjectEvent(event, true, true, argument);
+        }
     }
 }
 
-uint32_t cTSObject::vf249(void *frame, void *node)
+uint32_t cTSObject::ResumeFrame(cTSTreeStackElem *frame, ifaces::cTSBehaviorNode *node)
 {
-    using ResumeFn = uint32_t(__thiscall *)(void *, void *, void *, void *);
-    using RunNodeFn = uint32_t(__thiscall *)(void *, void *, uint32_t);
-    using ByteFn = uint8_t(__thiscall *)(void *);
-    using SetByteFn = void(__thiscall *)(void *, uint32_t);
-
-    void *const services = At<void *>(this, 0x48);
-    cTSTreeSim *const treeSim = &At<cTSTreeSim>(this, 4);
-    if (!VirtualCall<NoArgPtr, 6>(services)) return treeSim->ResumeFrame(frame, node);
-    const uint32_t flags = At<uint32_t>(this, 0x230);
-    if (!(flags & 0x40) && (flags & 0x80)) {
-        void *const helper = VirtualCall<NoArgPtr, 6>(services);
-        return VirtualCall<ResumeFn, 3>(helper, this, frame, node);
+    auto *const services = As<ifaces::SimServiceC>(mServiceC.Get());
+    if (!services->GetFrameResumeHelper()) {
+        return cTSTreeSim::ResumeFrame(frame, node);
     }
-    if (VirtualCall<ByteFn, 22>(frame) != 0) {
-        VirtualCall<SetByteFn, 23>(frame, 0);
-        return VirtualCall<RunNodeFn, 13>(treeSim, frame, 0);
+    if (!(mStateFlags & 0x40) && (mStateFlags & 0x80)) {
+        void *const helper = services->GetFrameResumeHelper();
+        return As<ifaces::FrameResumeHelper>(helper)->ResumeFrame(this, frame, node);
     }
-    if (VirtualCall<ByteFn, 18>(node) != 0) {
-        VirtualCall<SetByteFn, 19>(node, 0);
-        const uint32_t result = VirtualCall<RunNodeFn, 13>(treeSim, frame, 0);
-        VirtualCall<SetByteFn, 19>(node, 1);
+    auto *const frameIface = As<ifaces::cTSTreeStackElem>(frame);
+    auto *const nodeIface = node;
+    auto *const simIface = As<ifaces::cTSTreeSim>(static_cast<cEdithObject *>(this));
+    if (frameIface->IsPaused() != 0) {
+        frameIface->SetPaused(0);
+        return simIface->DoNodeAction(frameIface, 0);
+    }
+    if (nodeIface->GetFlag() != 0) {
+        nodeIface->SetFlag(0);
+        const uint32_t result = simIface->DoNodeAction(frameIface, 0);
+        nodeIface->SetFlag(1);
         return result;
     }
     return 0;
 }
 
-uint32_t cTSObject::vf346()
+uint32_t cTSObject::HasCleanupTree()
 {
-    uint32_t r = VirtualCall<OneArgRet32, 93>(this, 0xf);
+    const uint32_t r = As<ifaces::cTSObject>(this)->GetEntryTreeId(0xf);
     return WordNonZeroIntoAl(r);
 }
 
 // Only al is defined on this path (the original's eax keeps the caller's upper bits), so these return 0 or 1.
-uint32_t cTSObject::vf121()
+uint32_t cTSObject::HasActiveAnimationState()
 {
-    return At<int16_t>(this, 0x122) > 0 ? 1u : 0u;
+    return static_cast<int16_t>(mData[0x3e]) > 0 ? 1u : 0u;
 }
 
-uint32_t cTSObject::vf183(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+uint32_t cTSObject::GetTileFootprintRects(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
-    uint32_t r = VirtualCall<OneArgRet32, 13>(this, 9);
-    // cwde: the low word of the result, sign-extended into eax, is the first argument of slot 182.
-    uint32_t w = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(r & 0xffffu)));
-    return VirtualCall<SixArgRet32, 182>(this, w, a1, a2, a3, a4, a5);
+    auto *const iface = As<ifaces::cTSObject>(this);
+    const uint32_t r = iface->GetAttribute(9);
+    // cwde: the low word of the result, sign-extended into eax, is the first argument of GetSpatialFootprint.
+    const uint32_t w = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(r & 0xffffu)));
+    return iface->GetSpatialFootprint(w, a1, a2, a3, a4, a5);
 }
 
-uint32_t cTSObject::vf211()
+uint32_t cTSObject::NotifyObjectEventA()
 {
-    return VirtualCall<FiveArgRet32, 238>(this, 0x22, 0, 0, 0, 0);
+    return As<ifaces::cTSObject>(this)->NotifyObjectEvent(0x22, 0, nullptr, 0, 0);
 }
 
-uint32_t cTSObject::vf212()
+uint32_t cTSObject::NotifyObjectEventB()
 {
-    return VirtualCall<FiveArgRet32, 238>(this, 0x21, 0, 0, 0, 0);
+    return As<ifaces::cTSObject>(this)->NotifyObjectEvent(0x21, 0, nullptr, 0, 0);
 }
 
-void cTSObject::vf213(uint32_t a)
+void cTSObject::SetUnidentified2E8(uint32_t a)
 {
-    At<uint8_t>(this, 0x2e8) = static_cast<uint8_t>(a);
+    mUnidentified2E8 = static_cast<uint8_t>(a);
 }
 
-uint32_t cTSObject::vf214()
+uint32_t cTSObject::GetUnidentified2E8()
 {
-    return At<uint8_t>(this, 0x2e8);
+    return mUnidentified2E8;
 }
 
-uint32_t cTSObject::vf219()
+uint32_t cTSObject::HasPendingRouteWait()
 {
-    return At<int16_t>(this, 0x84) > 0 ? 1u : 0u;
+    return mPlacementNesting > 0 ? 1u : 0u;
 }
 
-void cTSObject::vf222(uint32_t a)
+void cTSObject::SetBaseFootprintBuilt(uint32_t built)
 {
-    At<uint8_t>(this, 0x293) = static_cast<uint8_t>(a);
+    mBaseFootprintBuilt = static_cast<uint8_t>(built);
 }
 
-uint32_t cTSObject::vf224(uint32_t a)
+void cTSObject::SetGraphicState(uint32_t state)
 {
-    return VirtualCall<TwoArgRet32, 14>(this, 9, a);
+    As<ifaces::cTSObject>(this)->SetAttribute(9, state);
 }
 
-uint32_t cTSObject::vf315(uint32_t a1, uint32_t a2, float a3)
+uint32_t cTSObject::QueryNodePositionInto(uint32_t out, uint32_t a2, float a3)
 {
-    VirtualCall<TwoArgFloatRet32, 324>(this, a1, a2, a3);
-    return a1;
+    As<ifaces::cTSObject>(this)->QueryNodePosition(out, a2, a3);
+    return out;
 }
 
-uint32_t cTSObject::vf316(uint32_t a)
+uint32_t cTSObject::QueryNodeFacingNotch(uint32_t a)
 {
-    return VirtualCall<OneArgRet32, 325>(this, a);
+    return As<ifaces::cTSObject>(this)->QuerySpatialFacingNotch(a);
 }
 
-uint32_t cTSObject::vf328()
+uint32_t cTSObject::HasPlacementWallFlags()
 {
-    uint32_t r = VirtualCall<NoArgRet32, 153>(this);
-    return WithAlFlag(r, (static_cast<uint8_t>(r) & 0x50) != 0);
+    return (static_cast<uint8_t>(As<ifaces::cTSObject>(this)->GetPlacementFlags()) & 0x50) != 0 ? 1u : 0u;
 }

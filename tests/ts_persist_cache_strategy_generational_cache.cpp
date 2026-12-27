@@ -47,6 +47,10 @@ uint32_t gUses[kResources];
 
 Cache *Object() { return reinterpret_cast<Cache *>(gStorage); }
 
+// The same four words, at the same address: the original hands the pointer on to the resource's SetKey.
+const cGZPersistResourceKey &AsResourceKey(const Key *key) { return *reinterpret_cast<const cGZPersistResourceKey *>(key); }
+cGZPersistResourceKey AsKeyValue(const Key &key) { return AsResourceKey(&key); }
+
 unsigned FakeIndex(const Obj *self) { return self->id - 200; }
 
 uint32_t ResourceKeyOut(Obj *self, uint32_t *args)
@@ -64,6 +68,8 @@ uint32_t FilterAccepts(Obj *, uint32_t *args)
     Ev(key->mWords[0]);
     return (key->mWords[0] ^ key->mWords[2]) & 1 ? 0xabcd0001u : 0xabcd0100u; // only al counts
 }
+
+cIGZPersistResource *Resource(Obj &fake) { return reinterpret_cast<cIGZPersistResource *>(&fake); }
 
 struct WorldOptions {
     bool nullResources = false; // entries without a resource (Get and Remove only)
@@ -111,8 +117,8 @@ World Build(uint32_t seed, const WorldOptions &options)
     words[1] = svcfx::P(GameAddress<void>(Cache::kSubVTable));
     words[2] = 1;
     Cache *c = Object();
-    for (uint32_t g = 0; g < 4; ++g) new (&c->Gen(g)) Cache::Generation();
-    new (&c->Map()) Cache::Index();
+    for (uint32_t g = 0; g < 4; ++g) new (&c->mGenerations[g]) Cache::Generation();
+    new (&c->mIndex) Cache::Index();
 
     const uint32_t tick = rng() % 4 == 0 ? uint32_t(rng()) : 20 + rng() % 10;
     for (unsigned i = 0; i < kResources; ++i) {
@@ -121,23 +127,22 @@ World Build(uint32_t seed, const WorldOptions &options)
             continue;
         }
         Cache::Entry e{};
-        e.mResource = options.nullResources && rng() % 4 == 0 ? nullptr : static_cast<void *>(&F(i));
+        e.mResource = options.nullResources && rng() % 4 == 0 ? nullptr : Resource(F(i));
         e.mGeneration = uint8_t(rng() % 4);
         e.mAge = uint8_t(rng() % 4);
         e.mRecent = uint8_t(rng() % 2);
-        e.mPad = 0;
         e.mStamp = tick - rng() % 8;
-        Cache::Generation &list = c->Gen(e.mGeneration);
+        Cache::Generation &list = c->mGenerations[e.mGeneration];
         const bool front = rng() % 2;
         const auto node = front ? list.insert(list.begin(), e) : list.insert(list.end(), e);
         Key key = gKeys[i];
         if (rng() % 7 == 0) key = RandomKey(rng); // stale
-        c->Map()[key] = node;
-        if (rng() % 8 == 0) c->Map()[RandomKey(rng)] = node; // alias
+        c->mIndex[key] = node;
+        if (rng() % 8 == 0) c->mIndex[RandomKey(rng)] = node; // alias
     }
-    for (const auto &item : c->Map()) w.indexKeys.push_back(item.first);
+    for (const auto &item : c->mIndex) w.indexKeys.push_back(item.first);
     uint32_t entries = 0;
-    for (uint32_t g = 0; g < 4; ++g) entries += uint32_t(c->Gen(g).size());
+    for (uint32_t g = 0; g < 4; ++g) entries += uint32_t(c->mGenerations[g].size());
 
     words[0x50 / 4] = tick;
     words[0x54 / 4] = rng() % 6 == 0 ? entries + rng() % 3 : entries;
@@ -158,7 +163,7 @@ uint32_t Place(const void *node)
     Cache *c = Object();
     for (uint32_t g = 0; g < 4; ++g) {
         uint32_t i = 0;
-        for (auto it = c->Gen(g).begin(); it != c->Gen(g).end(); ++it, ++i)
+        for (auto it = c->mGenerations[g].begin(); it != c->mGenerations[g].end(); ++it, ++i)
             if (&*it == node) return g << 8 | i;
     }
     return 0xdead;
@@ -170,7 +175,7 @@ void Capture(Blob &b)
     const auto *words = reinterpret_cast<const uint32_t *>(gStorage);
     for (uint32_t g = 0; g < 4; ++g) {
         b.push_back(words[(0x0c + 8 * g) / 4 + 1]); // size field
-        for (const Cache::Entry &e : c->Gen(g)) {
+        for (const Cache::Entry &e : c->mGenerations[g]) {
             b.push_back(Norm(svcfx::P(e.mResource)));
             b.push_back(e.mGeneration | e.mAge << 8 | e.mRecent << 16);
             b.push_back(e.mStamp);
@@ -183,7 +188,7 @@ void Capture(Blob &b)
     b.push_back(m[7]); // max index
     std::map<uint32_t, uint32_t> order; // index node -> position
     uint32_t position = 0;
-    for (auto it = c->Map().begin(); it != c->Map().end(); ++it, ++position) {
+    for (auto it = c->mIndex.begin(); it != c->mIndex.end(); ++it, ++position) {
         for (uint32_t w : it->first.mWords) b.push_back(w);
         b.push_back(Place(&*it->second));
         order[svcfx::P(&*it)] = position;
@@ -207,8 +212,8 @@ void Capture(Blob &b)
 void Teardown()
 {
     Cache *c = Object();
-    std::destroy_at(&c->Map());
-    for (uint32_t g = 0; g < 4; ++g) std::destroy_at(&c->Gen(g));
+    std::destroy_at(&c->mIndex);
+    for (uint32_t g = 0; g < 4; ++g) std::destroy_at(&c->mGenerations[g]);
 }
 
 template <class Call> Blob RunSide(uint32_t seed, const WorldOptions &options, Call &&call)
@@ -252,7 +257,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Evict, 0x1fb870)
                 if (side == 0)
                     return ctx.Original<uint32_t(__thiscall *)(void *, int32_t, uint32_t, uint32_t)>(0x1fb870)(
                                Object(), levels, force, budget) & 0xff;
-                return Object()->Evict(levels, uint8_t(force), budget);
+                return Object()->Cache::Evict(levels, uint8_t(force), budget);
             });
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "Evict", seed)) break;
@@ -272,7 +277,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Get, 0x1fbf00)
                 svcfx::AddRange(out, sizeof(out), 0x7d000000);
                 const uint32_t r = side == 0
                     ? ctx.Original<uint32_t(__thiscall *)(void *, const Key *, void **)>(0x1fbf00)(Object(), &key, reinterpret_cast<void **>(out)) & 0xff
-                    : uint32_t(Object()->Get(&key, reinterpret_cast<void **>(out)));
+                    : uint32_t(Object()->Cache::Get(AsResourceKey(&key), reinterpret_cast<void **>(out)));
                 Ev(svcfx::NormOut(out[0], 0x0badf00d));
                 return r;
             });
@@ -289,10 +294,10 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Add, 0x1fb580)
             sides[side] = RunSide(seed, {}, [&](const World &w) -> uint32_t {
                 std::mt19937 rng(seed ^ 0xadd);
                 const Key key = rng() % 3 == 0 ? PickKey(rng, w) : RandomKey(rng);
-                void *resource = w.unused.empty() ? &F(kSpare) : &F(w.unused[rng() % w.unused.size()]);
+                cIGZPersistResource *resource = Resource(w.unused.empty() ? F(kSpare) : F(w.unused[rng() % w.unused.size()]));
                 return side == 0
                     ? ctx.Original<uint32_t(__thiscall *)(void *, const Key *, void *)>(0x1fb580)(Object(), &key, resource) & 0xff
-                    : uint32_t(Object()->Add(&key, resource));
+                    : uint32_t(Object()->Cache::Add(AsResourceKey(&key), resource));
             });
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "Add", seed)) break;
@@ -308,7 +313,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Remove, 0x1fc160)
                 std::mt19937 rng(seed ^ 0x4e40);
                 const Key key = PickKey(rng, w);
                 return side == 0 ? ctx.Original<uint32_t(__thiscall *)(void *, const Key *)>(0x1fc160)(Object(), &key) & 0xff
-                                 : uint32_t(Object()->Remove(&key));
+                                 : uint32_t(Object()->Cache::Remove(AsResourceKey(&key)));
             });
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "Remove", seed)) break;
@@ -324,7 +329,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Contains, 0x1fbff0)
                 std::mt19937 rng(seed ^ 0xc0);
                 const Key key = PickKey(rng, w);
                 return side == 0 ? ctx.Original<uint32_t(__thiscall *)(void *, const Key *)>(0x1fbff0)(Object(), &key) & 0xff
-                                 : uint32_t(Object()->Contains(&key));
+                                 : uint32_t(Object()->Cache::Contains(AsResourceKey(&key)));
             });
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "Contains", seed)) break;
@@ -332,11 +337,11 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Contains, 0x1fbff0)
 }
 
 namespace {
-void LogKeys(const Cache::KeyList &keys)
+void LogKeys(const cIGZPersistResourceKeyList &keys)
 {
     Ev(uint32_t(keys.size()));
-    for (const Key &k : keys)
-        for (uint32_t w : k.mWords) Ev(w);
+    for (const cGZPersistResourceKey &k : keys)
+        for (uint32_t w : {k.type, k.group, k.instance, k.resource}) Ev(w);
 }
 } // namespace
 
@@ -350,13 +355,13 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_GetKeys, 0x1fbde0)
                 std::mt19937 rng(seed ^ 0x6e7);
                 const bool withFilter = rng() % 2;
                 const bool withKeys = rng() % 4 != 0;
-                Cache::KeyList keys;
-                if (rng() % 2) keys.push_back(RandomKey(rng)); // appended to, not replaced
+                cIGZPersistResourceKeyList keys;
+                if (rng() % 2) keys.push_back(AsKeyValue(RandomKey(rng))); // appended to, not replaced
                 if (rng() % 2) keys.reserve(2 + rng() % 8);
-                void *filter = withFilter ? &F(kFilter) : nullptr;
+                auto *filter = withFilter ? reinterpret_cast<cIGZPersistResourceKeyFilter *>(&F(kFilter)) : nullptr;
                 const uint32_t r = side == 0
                     ? ctx.Original<uint32_t(__thiscall *)(void *, void *, void *)>(0x1fbde0)(Object(), withKeys ? &keys : nullptr, filter)
-                    : Object()->GetKeys(withKeys ? &keys : nullptr, filter);
+                    : Object()->Cache::GetKeys(withKeys ? &keys : nullptr, filter);
                 LogKeys(keys);
                 return r;
             });
@@ -374,11 +379,11 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_GetKeysOfType, 0x1fbe70)
             sides[side] = RunSide(seed, {}, [&](const World &) -> uint32_t {
                 std::mt19937 rng(seed ^ 0x7e9);
                 const uint32_t type = 0x1000u + rng() % 4;
-                Cache::KeyList keys;
+                cIGZPersistResourceKeyList keys;
                 const bool withKeys = rng() % 4 != 0;
                 const uint32_t r = side == 0
                     ? ctx.Original<uint32_t(__thiscall *)(void *, void *, uint32_t)>(0x1fbe70)(Object(), withKeys ? &keys : nullptr, type)
-                    : Object()->GetKeysOfType(withKeys ? &keys : nullptr, type);
+                    : Object()->Cache::GetKeysOfType(withKeys ? &keys : nullptr, type);
                 LogKeys(keys);
                 return r;
             });
@@ -396,7 +401,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Clear, 0x1fb7b0)
                 if (side == 0)
                     ctx.Original<void(__thiscall *)(void *)>(0x1fb7b0)(Object());
                 else
-                    Object()->Clear();
+                    Object()->Cache::Clear();
                 return 0;
             });
         }
@@ -404,19 +409,29 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Clear, 0x1fb7b0)
     }
 }
 
+namespace {
+// Our destructor, as the deleting destructor 0x1fb4f0 runs it.
+Cache *DeleteOurs(Cache *object, uint32_t flags)
+{
+    object->Cache::~Cache();
+    if (flags & 1) ::operator delete(object, sizeof(Cache));
+    return object;
+}
+} // namespace
+
 DIFF_TEST(TSPersistCacheStrategyGenerational_DeletingDestructor, 0x1fb4f0)
 {
-    // The built object is moved to the heap (the containers hold no pointers to themselves), the watcher at +0x4c is
+    // The built object is moved to the heap (the containers hold no pointers to themselves), the key filter at +0x4c is
     // a fake or null, and the destructor runs with flags 0 or 1. Compared: the log, the result, the number and the
     // sorted sizes of the blocks freed, whether the object was freed, its vtable words when it was not, the fakes.
     for (uint32_t seed = 0; seed < 600; ++seed) {
         std::mt19937 rng(seed * 3 + 7);
         const uint32_t flags = rng() % 2 ? 1u : rng() % 2 ? 0x100u : 0u;
-        const bool watcher = rng() % 3 != 0;
+        const bool hasFilter = rng() % 3 != 0;
         Blob sides[2];
         for (int side = 0; side < 2; ++side) {
             Build(seed, {});
-            if (watcher) reinterpret_cast<uint32_t *>(gStorage)[0x4c / 4] = svcfx::P(&F(kSpare));
+            if (hasFilter) reinterpret_cast<uint32_t *>(gStorage)[0x4c / 4] = svcfx::P(&F(kSpare));
             auto *object = static_cast<Cache *>(::operator new(Cache::kObjectSize));
             std::memcpy(static_cast<void *>(object), gStorage, Cache::kObjectSize);
             reinterpret_cast<uint32_t *>(object)[0] = 0x0b0b0b0b; // both vtables are set anew
@@ -424,7 +439,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_DeletingDestructor, 0x1fb4f0)
             svcfx::gEv.reserve(1024); // the log's own growth would free its old buffer inside the recording
             difftest::FreeRecorder frees;
             Cache *result = side == 0 ? ctx.Original<Cache *(__thiscall *)(void *, uint32_t)>(0x1fb4f0)(object, flags)
-                                      : object->DeletingDestructor(flags);
+                                      : DeleteOurs(object, flags);
             frees.Stop();
             Blob &b = sides[side];
             b = svcfx::gEv;
@@ -436,12 +451,159 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_DeletingDestructor, 0x1fb4f0)
             b.push_back(frees.Freed(object));
             if ((flags & 1) == 0) {
                 const auto *words = reinterpret_cast<const uint32_t *>(object);
-                b.push_back(words[0] - svcfx::P(GameAddress<void>(Cache::kVTable)));
-                b.push_back(words[1]);
+                // Each side leaves its own vtables (at +4 the base destructor's).
+                b.push_back(words[0] != 0x0b0b0b0b);
+                b.push_back(words[1] != 0x0c0c0c0c);
                 ::operator delete(object);
             }
             svcfx::CaptureFakes(b);
         }
         if (!svcfx::Same(ctx, sides[0], sides[1], "DeletingDestructor", seed)) break;
+    }
+}
+
+namespace {
+
+// The words of a constructed object that do not depend on where its memory is, then the profile its pointer leads to.
+void Describe(Blob &b, Cache *c)
+{
+    b.push_back(uint32_t(c->mRefCount));
+    for (const Cache::Generation &list : c->mGenerations) {
+        b.push_back(uint32_t(list.size()));
+        for (const Cache::Entry &e : list) {
+            b.push_back(Norm(svcfx::P(e.mResource)));
+            b.push_back(e.mGeneration | e.mAge << 8 | e.mRecent << 16);
+            b.push_back(e.mStamp);
+        }
+    }
+    b.push_back(uint32_t(c->mIndex.size()));
+    b.push_back(uint32_t(c->mIndex.bucket_count()));
+    b.push_back(c->mIndex.max_load_factor() == 1.0f);
+    for (const auto &item : c->mIndex)
+        for (uint32_t w : item.first.mWords) b.push_back(w);
+    b.push_back(c->mKeyFilter ? Norm(svcfx::P(c->mKeyFilter)) : 0);
+    b.push_back(c->mTick);
+    b.push_back(c->mCount);
+    b.push_back(c->mCountLimit);
+    const auto *profile = reinterpret_cast<const uint32_t *>(c->mProfile);
+    b.insert(b.end(), profile, profile + 10);
+    b.insert(b.end(), c->mCounters, c->mCounters + 4);
+    b.push_back(c->mAutoPurge);
+    b.push_back(c->mUnidentified74);
+}
+
+Cache *MakeSide(difftest::Context &ctx, int side)
+{
+    void *memory = ::operator new(Cache::kObjectSize);
+    std::memset(memory, 0xcd, Cache::kObjectSize);
+    return side == 0 ? ctx.Original<Cache *(__thiscall *)(void *)>(0x1fb300)(memory) : Cache::Construct(memory);
+}
+
+// A script over the constructed object, every call through the vtable it carries (the game's on side 0, ours on side 1,
+// so the folded slots 0, 3, 5, 6, 15, 16, 19 and 20 are compared too). The last Release deletes it.
+Blob RunScript(difftest::Context &ctx, int side, uint32_t seed)
+{
+    Build(seed, {}); // keys, use counts and fakes; its object is not used here
+    Teardown();
+    svcfx::gRanges.clear();
+    svcfx::gEv.reserve(16384);
+    std::mt19937 rng(seed ^ 0x5c217);
+    Blob b;
+    b.reserve(32768);
+    difftest::AllocationCounter heap;
+    Cache *c = MakeSide(ctx, side);
+    c->AddRef();
+    auto *filter = reinterpret_cast<cIGZPersistResourceKeyFilter *>(&F(kFilter));
+    for (int step = 0; step < 80; ++step) {
+        const unsigned op = rng() % 20;
+        const unsigned i = rng() % kResources;
+        const Key key = rng() % 5 == 0 ? RandomKey(rng) : gKeys[i];
+        b.push_back(0x57e90000u | op);
+        switch (op) {
+        case 0: {
+            static const uint32_t kIds[] = {1, 0x6bb923e4, 2, 0x6bb923e5};
+            void *out = nullptr;
+            const bool found = c->QueryInterface(kIds[rng() % 4], &out);
+            b.push_back(found);
+            b.push_back(out == static_cast<void *>(c));
+            if (found) b.push_back(c->Release());
+            break;
+        }
+        case 1: c->Init(); break;
+        case 2: c->SetKeyFilter(rng() % 3 ? filter : nullptr); break;
+        case 3: b.push_back(c->GetKeyFilter() == filter); break;
+        case 4: {
+            void *out = nullptr;
+            b.push_back(c->Get(AsResourceKey(&key), &out));
+            b.push_back(out ? Norm(svcfx::P(out)) : 0);
+            break;
+        }
+        case 5:
+        case 6: b.push_back(c->Add(AsResourceKey(&gKeys[i]), Resource(F(i)))); break;
+        case 7: b.push_back(c->Remove(AsResourceKey(&key))); break;
+        case 8: b.push_back(c->Contains(AsResourceKey(&key))); break;
+        case 9: b.push_back(c->IsKeyAccepted(AsResourceKey(&key))); break;
+        case 10: {
+            cIGZPersistResourceKeyList keys;
+            b.push_back(rng() % 2 ? c->GetKeys(&keys, rng() % 2 ? filter : nullptr)
+                                  : c->GetKeysOfType(&keys, 0x1000u + rng() % 4));
+            for (const cGZPersistResourceKey &k : keys) b.insert(b.end(), {k.type, k.group, k.instance, k.resource});
+            break;
+        }
+        case 11: b.push_back(c->OnAccess(uint32_t(rng()))); break;
+        case 12:
+            c->SetAutoPurge(uint8_t(rng() % 3));
+            b.push_back(c->GetAutoPurge());
+            break;
+        case 13: b.push_back(c->AdvanceGeneration()); break;
+        case 14:
+            c->SetUnidentified74(uint32_t(rng()));
+            c->SetCountLimit(rng() % 8);
+            break;
+        case 15: c->SetProfile(rng() % 4); break;
+        case 16: b.push_back(c->AdvanceCounters(uint8_t(rng() % 2))); break;
+        case 17: b.push_back(c->Evict(int32_t(rng() % 6), uint8_t(rng() % 2), rng() % 5)); break;
+        case 18:
+            if (rng() % 3 == 0) rng() % 2 ? c->Clear() : c->Shutdown();
+            break;
+        default: gUses[i] = rng() % 4; break;
+        }
+        Describe(b, c);
+    }
+    b.push_back(c->Release());
+    heap.Stop();
+    b.push_back(uint32_t(heap.Blocks()));
+    b.push_back(uint32_t(heap.Bytes()));
+    b.insert(b.end(), svcfx::gEv.begin(), svcfx::gEv.end());
+    svcfx::CaptureFakes(b);
+    return b;
+}
+
+} // namespace
+
+DIFF_TEST(TSPersistCacheStrategyGenerational_Constructor, 0x1fb300)
+{
+    Blob sides[2];
+    for (int side = 0; side < 2; ++side) {
+        svcfx::ResetAll();
+        difftest::AllocationCounter heap;
+        Cache *c = MakeSide(ctx, side);
+        heap.Stop();
+        sides[side].push_back(uint32_t(heap.Blocks()));
+        sides[side].push_back(uint32_t(heap.Bytes()));
+        Describe(sides[side], c);
+        c->AddRef();
+        sides[side].push_back(c->Release()); // deletes through the +4 vtable
+    }
+    svcfx::Same(ctx, sides[0], sides[1], "Constructor", 0);
+}
+
+DIFF_TEST(TSPersistCacheStrategyGenerational_Slots, 0x1fc060)
+{
+    svcfx::AllocatorScope allocator; // the key lists grow through the allocator service
+    for (uint32_t seed = 0; seed < 300; ++seed) {
+        const Blob a = RunScript(ctx, 0, seed);
+        const Blob b = RunScript(ctx, 1, seed);
+        if (!svcfx::Same(ctx, a, b, "Slots", seed)) break;
     }
 }

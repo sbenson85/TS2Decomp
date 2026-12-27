@@ -14,7 +14,10 @@ namespace fw_startup {
 // the text and the empty string, in that order. Returns this. 0x1420af itself is a byte-identical
 // match of a library vector assignment (probe element type of the same size), so it is not
 // hooked or counted: CopyArguments below is its equivalent for cRZString elements.
-cRZCmdLine *__fastcall AssignCmdLine(cRZCmdLine *self, void *edx, const cRZCmdLine *other);
+struct FrameworkStartupAdapters {
+    static cRZCmdLine *__fastcall AssignCmdLine(cRZCmdLine *self, void *edx, const cRZCmdLine *other);
+};
+inline constexpr auto AssignCmdLine = &FrameworkStartupAdapters::AssignCmdLine;
 
 // The vector assignment 0x14155c/0x1420af performs (a no-op for itself).
 void CopyArguments(cRZStringVector &dst, const cRZStringVector &src);

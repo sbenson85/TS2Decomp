@@ -4,6 +4,7 @@
 
 #include "app/AppInit.h"
 #include "app/AppServices2.h"
+#include "app/FileSystemService.h"
 #include "app/ProductInfo.h"
 #include "app/IniFile.h"
 #include "game/game.h"
@@ -13,11 +14,14 @@
 #include "rz/cRZFile.h"
 #include "rz/cRZIniFile.h"
 #include "gz/cIGZFrameWork.h"
+#include "rz/PathFileOps.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/StringKeyParser.h"
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZFileName.h"
 #include "rz/cTSIniFile.h"
+#include "rz/Singleton_20ddfb.h"
+#include "ts/cTSProductInfo.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -43,7 +47,7 @@ struct Text {
 
 cIGZCmdLine *CommandLine()
 {
-    auto *framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+    cIGZFrameWork *framework = RZFramework();
     return framework->CommandLine();
 }
 
@@ -54,15 +58,8 @@ bool Switch(cIGZCmdLine *commandLine, const char *name, Text &parameter)
     return commandLine->IsSwitchPresent(key.Face(), parameter.Face(), true);
 }
 
-// 0x1c2732 (__cdecl, not ours yet): out = _makepath(drive, dir, name, ext) of the four strings' texts (null: empty).
-using MakePath = void(__cdecl *)(cRZString *out, const cRZString *drive, const cRZString *dir, const cRZString *name,
-                                 const cRZString *ext);
-
-// 0xb39360 (not ours yet): the current product's mask bit (mov eax, 0x20000).
-using ProductMask = uint32_t(__cdecl *)();
-
 // The fixed options of SetupUserDataDirectories, in the original's order: key, the option it is relative to, the text,
-// whether it goes to the overrides, and the product mask (kCurrent: 0xb39360's).
+// whether it goes to the overrides, and the product mask (kCurrent: the running product's).
 struct FixedOption {
     uint32_t key, alias;
     const char *text;
@@ -211,30 +208,29 @@ constexpr FixedOption kFixedOptions[] = {
 constexpr uint32_t kOptionResourceIni = 0x0be7523c; // ReleaseResource.ini
 constexpr uint32_t kOptionDefaultIni = 0x4be75253;  // Default.ini
 
-// The ini reader's member that is not ours yet: the constructor 0x9c5df3 (an empty reader, ret 0). The section walk is
-// ours (cRZIniFile::ForEachKey, slot 13, called directly like the original): the callback gets each key and value of
-// the section (cdecl, with the context as a third argument).
+// The ini reader's section walk (cRZIniFile::ForEachKey, slot 13, called directly like the original): the callback gets
+// each key and value of the section (cdecl, with the context as a third argument).
 using IniCallback = void(__cdecl *)(cIGZString *key, cIGZString *value, void *context);
-using IniConstruct = void *(__thiscall *)(void *ini);
 
 // The registry service (0x25076b9e, interface 0xa237613c): slot 6 turns a key and value of the ini into an entry (the
 // game words 0x1085efc / 0x1085ef8 or the text "CN_DBSDF" select the table), slot 3 adds it.
 constexpr uint32_t kRegistryService = 0x25076b9e, kRegistryServiceIid = 0xa237613c;
-constexpr uint32_t kResourceFactoriesWord = 0x1085efc, kDBSegmentsWord = 0x1085ef8;
+TS2_OWNED_STATIC(const char *, 1085efc);   // "CN_PRF": the registry table of the ResourceFactories section
+TS2_OWNED_STATIC(const char *, 1085ef8);   // "CN_PDBS": that of the DBSegments section
 
 struct cIRegistryService : cIGZUnknown {
     virtual bool Vf3(cIGZString *entry) = 0;                                                             // slot 3
     virtual bool Vf4() = 0;
     virtual bool Vf5() = 0;
-    virtual bool MakeEntry(uint32_t table, cIGZString *key, cIGZString *value, cIGZString *entry) = 0;   // slot 6
+    virtual bool MakeEntry(const char *table, cIGZString *key, cIGZString *value, cIGZString *entry) = 0;   // slot 6
 };
 
 // 0xca74b0 / 0xca7020 / 0xca7130 (cdecl): one key and value of the section, through the registry service. The service is
 // assumed present (the original dereferences it unconditionally); it is released at the end.
-void RegisterIniEntry(uint32_t table, cIGZString *key, cIGZString *value)
+void RegisterIniEntry(const char *table, cIGZString *key, cIGZString *value)
 {
     cIRegistryService *service = nullptr;
-    auto *framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+    cIGZFrameWork *framework = RZFramework();
     if (framework) framework->GetSystemService(kRegistryService, kRegistryServiceIid, reinterpret_cast<void **>(&service));
     {
         Text entry;
@@ -247,7 +243,7 @@ void RegisterIniEntry(uint32_t table, cIGZString *key, cIGZString *value)
 // last one tried stays in `path` when none does.
 bool FindExisting(uint32_t option, OptionStringList &list, Text &path)
 {
-    appinit::CommonImplSlot5(option, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)), 1, 0, 0xffffffff);
+    appinit::GetAppOptionList(option, &list, 1, 0, 0xffffffff);
     for (const OptionString &candidate : list) {
         path.s.mString.assign(candidate.c_str(), std::strlen(candidate.c_str()));
         if (cRZFile::PathExists(path.Face())) return true;
@@ -267,11 +263,6 @@ constexpr uint32_t kOptionProductIni = 0x6c253729;    // an ini whose 'Directori
 constexpr uint32_t kProductSlots = 32;                 // product n's mask is 1 << n
 constexpr uint32_t kRunningProduct = 17;               // this executable's product (mask 0x20000, as 0xb39360)
 constexpr const char *kProductSwitch = "ep%ddir";      // the switch and ini key naming product n's directory
-
-// 0x9c59d9 (not ours yet): the file-system service's cIGZFileSystem face (0x2073215d / 0xe0203660), cached in 0x10f51c4.
-// Its slot 4 is the application directory, slot 19 SetDataDirectory.
-using GetFileSystem = void *(__cdecl *)();
-constexpr int kFileSystemAppDirectory = 4, kFileSystemSetDataDirectory = 19;
 
 // The executable's directory with the '/out/' rule (slot 17 when nothing else names it): a build tree ".../out/..." is cut
 // at its last "/out/"; otherwise the parent directory ('../', made absolute) if it exists, else the executable's own.
@@ -374,21 +365,18 @@ void AddProductDataDirectories(cTSAppCommonImpl &app, const Text &executable)
         if (!commandLine->IsSwitchPresent(key.Face(), directory.Face(), true)) {
             bool fromIni = false;
             Text iniPath;
-            appinit::CommonImplSlot4(kOptionProductIni, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&iniPath.s)), 1, 0, 0xffffffff);
+            appinit::GetAppOptionText(kOptionProductIni, &iniPath.s, 1, 0, 0xffffffff);
             if (cRZFile::PathExists(iniPath.Face())) {
                 Text section("Directories");
-                alignas(cTSIniFile) unsigned char iniBytes[sizeof(cTSIniFile)];
-                auto *ini = reinterpret_cast<cTSIniFile *>(iniBytes);
-                ini->Construct(iniPath.Face(), nullptr);
+                cTSIniFile ini(iniPath.Face(), nullptr);
                 {
                     Text value;
-                    if (ini->GetString(section.Face(), key.Face(), &value.Face())) {
+                    if (ini.GetString(section.Face(), key.Face(), &value.Face())) {
                         cRZFileName::NormaliseSeparators(&value.s, '/');
                         directory.s.mString.assign(value.s.mString.c_str(), value.s.mString.size());
                         fromIni = true;
                     }
                 }
-                ini->Destruct();
             }
             if (!fromIni) {
                 if (slot == 0 && baseDirectory.s.Strlen() != 0) {
@@ -417,8 +405,7 @@ void AddProductDataDirectories(cTSAppCommonImpl &app, const Text &executable)
                 app.AddOption(kOptionDataRoot, 0, directory.s.ToChar(), 0, static_cast<int32_t>(1u << slot));
         }
         if (slot == kRunningProduct) {
-            void *fileSystem = OriginalFunction<GetFileSystem, 0x9c59d9>()();
-            VirtualCall<bool(__thiscall *)(void *, const cIGZString *), kFileSystemSetDataDirectory>(fileSystem, &directory.Face());
+            CachedFileSystem()->SetDataDirectory(&directory.Face());
         }
     }
 
@@ -441,13 +428,13 @@ bool cTSAppCommonImpl::SetupUserDataDirectories()
     // last separator dropped first, so the directory's parent).
     Text path;
     if (!Switch(commandLine, "TS2DownloadsDir", path)) {
-        appinit::CommonImplSlot4(kOptionDataRoot, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&path.s)), 1, 0, 0xffffffff);
+        appinit::GetAppOptionText(kOptionDataRoot, &path.s, 1, 0, 0xffffffff);
         auto *helpers = reinterpret_cast<cRZStringHelpers *>(&path.s);
         if (helpers->EndsWith("\\/", 1, 1) || helpers->EndsWith("/", 1, 1)) path.s.Erase(path.s.Strlen() - 1, 1);
         Text drive, directory;
         cRZFileName::SplitInto(&path.s, &drive.s, &directory.s, nullptr, nullptr);
         Text leaf("TS2Downloads");
-        OriginalFunction<MakePath, 0x1c2732>()(&path.s, &drive.s, &directory.s, &leaf.s, nullptr);
+        JoinPath(&path.s, &drive.s, &directory.s, &leaf.s, nullptr);
         path.s.mString.push_back('/');
     }
     cRZFileName::NormaliseSeparators(&path.s, '/');
@@ -470,7 +457,7 @@ bool cTSAppCommonImpl::SetupUserDataDirectories()
         AddOption(kOptionLogs, kOptionUserData, "Logs/", 0, -1);
     }
 
-    const int32_t current = static_cast<int32_t>(OriginalFunction<ProductMask, 0xb39360>()());
+    const int32_t current = static_cast<int32_t>(cTSProductInfo::RunningProductMask());
     for (const FixedOption &o : kFixedOptions) AddOption(o.key, o.alias, o.text, o.toOverrides, o.mask == kCurrent ? current : o.mask);
     return true;
 }
@@ -483,10 +470,8 @@ bool cTSAppCommonImpl::ReadResourceConfiguration()
     OptionStringList list;
     if (!FindExisting(kOptionResourceIni, list, path)) FindExisting(kOptionDefaultIni, list, path);
 
-    alignas(8) uint8_t memory[0x40]; // the reader's size (its deleting destructor frees 0x40)
-    OriginalFunction<IniConstruct, 0x9c5df3>()(memory);
-    auto *ini = reinterpret_cast<cRZIniFile *>(memory);
-    ini->SetPath(path.Face());
+    cRZIniFile ini;
+    ini.SetPath(path.Face());
     static const struct { const char *name; IniCallback callback; } kSections[] = {
         {"ResourceFactories", &cTSAppCommonImplAdapters::OnResourceFactory},
         {"DBSegments", &cTSAppCommonImplAdapters::OnDBSegment},
@@ -494,9 +479,8 @@ bool cTSAppCommonImpl::ReadResourceConfiguration()
     };
     for (const auto &section : kSections) {
         Text name(section.name);
-        ini->ForEachKey(*name.s.AsInterface(), reinterpret_cast<cRZIniFile::KeyCallback>(section.callback), this);
+        ini.ForEachKey(*name.s.AsInterface(), reinterpret_cast<cRZIniFile::KeyCallback>(section.callback), this);
     }
-    ini->Destruct();
     return true;
 }
 
@@ -504,8 +488,7 @@ bool cTSAppCommonImpl::ReadResourceConfiguration()
 
 bool cTSAppCommonImpl::FindProductDirectories()
 {
-    void *fileSystem = OriginalFunction<GetFileSystem, 0x9c59d9>()();
-    Text executable(VirtualCall<const char *(__thiscall *)(void *), kFileSystemAppDirectory>(fileSystem));
+    Text executable(CachedFileSystem()->AppDirectory());
     cRZFileName::NormaliseSeparators(&executable.s, '/');
     AddOption(kOptionExecutableDir, 0, executable.s.ToChar(), 0, -1);
     if (HasFlags(kFlagDevelopmentLayout)) AddDevelopmentDataDirectory(*this, executable);
@@ -522,15 +505,15 @@ bool cTSAppCommonImpl::HasFlags(uint32_t mask) const
 
 void __cdecl cTSAppCommonImplAdapters::OnResourceFactory(cIGZString *key, cIGZString *value, void *)
 {
-    RegisterIniEntry(*GameAddress<uint32_t>(kResourceFactoriesWord), key, value);
+    RegisterIniEntry(ts2_rva_1085efc, key, value);
 }
 void __cdecl cTSAppCommonImplAdapters::OnDBSegment(cIGZString *key, cIGZString *value, void *)
 {
-    RegisterIniEntry(*GameAddress<uint32_t>(kDBSegmentsWord), key, value);
+    RegisterIniEntry(ts2_rva_1085ef8, key, value);
 }
 void __cdecl cTSAppCommonImplAdapters::OnDBSegmentDirectoryFile(cIGZString *key, cIGZString *value, void *)
 {
-    RegisterIniEntry(static_cast<uint32_t>(reinterpret_cast<uintptr_t>("CN_DBSDF")), key, value);
+    RegisterIniEntry("CN_DBSDF", key, value);
 }
 
 // ---- adapters

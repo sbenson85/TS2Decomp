@@ -375,7 +375,7 @@ DIFF_TEST(SG_Utilities_CreateChoreoQueue, 0xae2dc0)
 {
     using Fn = void *(__cdecl *)(void *);
     const Fn original = ctx.Original<Fn>(0xae2dc0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     Check(ctx, "CreateChoreoQueue", [&](bool isOriginal, std::mt19937 &rng) {
         Fake &node = gw.nodes[rng() % kNodes];
         drawfx::Note("call", node.id);
@@ -387,7 +387,7 @@ DIFF_TEST(SG_Utilities_AttachChoreoQueue, 0xae39c0)
 {
     using Fn = void *(__cdecl *)(void *, void *);
     const Fn original = ctx.Original<Fn>(0xae39c0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     Check(ctx, "AttachChoreoQueue", [&](bool isOriginal, std::mt19937 &rng) {
         Fake &node = gw.nodes[rng() % kNodes];
         Fake &manager = gw.managers[rng() % kManagers];
@@ -403,7 +403,7 @@ DIFF_TEST(SG_Utilities_DetachChoreoQueue, 0xae3c00)
 {
     using Fn = void(__cdecl *)(void *);
     const Fn original = ctx.Original<Fn>(0xae3c00);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     Check(ctx, "DetachChoreoQueue", [&](bool isOriginal, std::mt19937 &rng) {
         Fake &node = gw.nodes[rng() % kNodes];
         // Now and then a queue first, so that new queues (owned, with a manager or none) are taken down too.

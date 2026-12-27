@@ -2,19 +2,21 @@
 // Helpers shared by the lane S primitive handlers (PrimS*.cpp): vtable calls, param field reads, the operand
 // reader and the reference holder the handlers keep in their frames.
 #include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/RZAutoRef.h"
 #include "simantics/PrimS.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "ifaces/cTSTreeSim.h"
 
 namespace primS {
 
 // A call through slot `slot` of `obj`'s vtable, __thiscall, the arguments pushed as written.
-template <typename R, typename... A> inline R Call(const void *obj, int slot, A... args)
+template <typename R, typename... A> inline R Call(SlotObject obj, int slot, A... args)
 {
-    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(obj), args...);
+    return VirtualSlot<R(__thiscall *)(void *, A...)>(obj, slot)(const_cast<void *>(static_cast<const void *>(obj)), args...);
 }
 
 inline uint8_t Byte(const void *p, size_t off)
@@ -41,14 +43,6 @@ inline uint32_t Dword(const void *p, size_t off)
     throw code;
 }
 
-// The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments (scope, id, two outputs,
-// three zeros), the value in ax.
-inline int16_t Read(PrimSObject *self, uint32_t scope, uint32_t id)
-{
-    void *sub = &self->mSecondary;
-    return Call<int16_t>(sub, 7, scope, id, 0u, 0u, 0u, 0u, 0u);
-}
-
 // The reference the original keeps in its frame: released (slot 2) when the handler returns or throws.
 struct Held {
     RZAutoRef mRef{nullptr};
@@ -56,13 +50,20 @@ struct Held {
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
     ~Held() noexcept { mRef.ReleaseUnguarded(); }
+    // Takes the reference the way the original does: AddRef (slot 1) first, the holder only after that.
+    void AddRefAndHold(void *object)
+    {
+        if (object) As<cIGZUnknown>(object)->AddRef();
+        mRef.mObject = object;
+    }
 };
 
-// Takes the reference the way the original does: AddRef (slot 1) first, the holder only after that.
-inline void *AddRefed(void *object)
-{
-    if (object) Call<uint32_t>(object, 1);
-    return object;
-}
-
 } // namespace primS
+
+// The operand read: slot 7 of the secondary subobject (this + 4), seven stack arguments (scope, id, two outputs,
+// three zeros), the value in ax.
+inline int16_t PrimSObject::Read(uint32_t scope, uint32_t id)
+{
+    void *sub = &mSecondary;
+    return static_cast<int16_t>(As<ifaces::cTSTreeSim>(sub)->ReadOperand(scope, id, 0u, 0u, 0u, 0u, 0u));
+}

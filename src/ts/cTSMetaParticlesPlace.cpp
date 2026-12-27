@@ -6,8 +6,8 @@
 
 #include "compgeom/ConvexMath.h"
 #include "compgeom/Rigid.h"
-#include "game/game.h"
-#include "game/vtable.h"
+#include "sg/cIViewerRefNode.h"
+#include "ts/cTSEffectsManager.h"
 #include "ts/ParticleCurve.h"
 #include "ts/ParticleMath.h"
 
@@ -34,27 +34,7 @@ float Length2(float a, float b) { return SqrtF(Add(Add(Mul(a, a), Mul(b, b)), 0.
 
 float Abs(float v) { return std::bit_cast<float>(std::bit_cast<uint32_t>(v) & 0x7fffffffu); }
 
-// 0xc017e0's arithmetic, on the matrix of `t`.
-void TurnAboutZ(EffectsTransform *t, float angle)
-{
-    const float s = SinF(angle);
-    const float c = CosF(angle);
-    const float ns = -s;
-    float(&m)[3][3] = t->m;
-    const float m00 = m[0][0], m01 = m[0][1], m10 = m[1][0], m11 = m[1][1], m20 = m[2][0], m21 = m[2][1];
-    m[0][0] = Add(Mul(m01, s), Mul(m00, c));
-    m[1][0] = Add(Mul(m11, s), Mul(m10, c));
-    m[2][0] = Add(Mul(m21, s), Mul(m20, c));
-    m[0][1] = Add(Mul(m01, c), Mul(m00, ns));
-    m[1][1] = Add(Mul(m11, c), Mul(m10, ns));
-    m[2][1] = Add(Mul(m21, c), Mul(m20, ns));
-    t->flags |= EffectsTransform::kRotated;
-    ++t->Version();
-}
-
 float Min1(float v) { return v < 1.0f ? v : 1.0f; }
-
-bool EffectRunning(void *effect) { return VirtualCall<bool(__thiscall *)(void *), 5>(effect); }
 
 } // namespace
 
@@ -145,10 +125,13 @@ void __cdecl MetaBasisC(const float *in, float *out)
     }
 }
 
-// 0xc017e0.
-void __fastcall MetaRotateZ(EffectsTransform *transform, void *, float angle) { TurnAboutZ(transform, angle); }
-
 } // namespace fx
+
+// 0xc017e0.
+void EffectsTransform::RotateZ(float angle)
+{
+    TurnZ(SinF(angle), CosF(angle));
+}
 
 // 0xc018f0.
 void cTSMetaParticlesEffect::BuildParticlePlace(cTSMetaParticle *p, float t, float scale, Vector3 *pos, EffectsTransform *out)
@@ -198,14 +181,14 @@ void cTSMetaParticlesEffect::BuildParticlePlace(cTSMetaParticle *p, float t, flo
                 else if (h > 0.5f)
                     h = Sub(h, 1.0f);
             }
-            TurnAboutZ(&T, Mul(h, kTwoPi));
+            T.RotateZ(Mul(h, kTwoPi));
             p->mHeading = h;
         } else {
             for (int i = 0; i < 9; ++i) T.m[i / 3][i % 3] = B[i];
             T.flags |= EffectsTransform::kRotated;
             ++T.Version();
         }
-        if (!(d->mBank.x == 0.0f)) TurnAboutZ(&T, p->mBank);
+        if (!(d->mBank.x == 0.0f)) T.RotateZ(p->mBank);
     } else {
         const float angle = Mul(p->mHeading, kTwoPi);
         const float s = SinF(angle);
@@ -289,7 +272,8 @@ void cTSMetaParticlesEffect::TickParticles()
         const float sizeScale = Mul(fx::EvaluateCurve(d->mSize, t), p->mSizeVary);
         EffectsTransform X;
         BuildParticlePlace(p, t, sizeScale, &P, &X);
-        if (!p->mEffect.Get() || !EffectRunning(p->mEffect.Get())) continue;
+        nTSSG::cITSVisualEffectFull *const effect = Visual(p->mEffect);
+        if (!effect || !effect->IsEffectRunning()) continue;
 
         Vector3 c;
         if (count1 == 0) {
@@ -319,9 +303,10 @@ void cTSMetaParticlesEffect::TickParticles()
             }
             P2 = {Add(Mul(P2.x, mWorld.scale), mWorld.translation.x), Add(Mul(P2.y, mWorld.scale), mWorld.translation.y),
                   Add(Mul(P2.z, mWorld.scale), mWorld.translation.z)};
-            void *const world = VirtualCall<void *(__thiscall *)(void *), 43>(mOwner.Get());
+            auto *const camera =
+                static_cast<nGZSceneGraph::cIViewerRefNode *>(static_cast<cITSEffectsManager *>(mOwner.Get())->GetCamera());
             float O[3] = {0.0f, 0.0f, 0.0f};
-            VirtualCall<void(__thiscall *)(void *, float *, const Vector3 *, uint32_t), 143>(world, O, &P2, 0);
+            camera->WorldToClip(O, &P2.x, 0);
             X.flags |= 1;
             ++X.Version();
             const float ax = Abs(O[0]);
@@ -337,10 +322,9 @@ void cTSMetaParticlesEffect::TickParticles()
             }
         }
 
-        void *const effect = p->mEffect.Get();
-        VirtualCall<void(__thiscall *)(void *, uint32_t, void *, uint32_t), 13>(effect, 3, &alpha, 1);
-        VirtualCall<void(__thiscall *)(void *, uint32_t, void *, uint32_t), 12>(effect, 4, &color, 1);
-        VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 9>(effect, &mWorld);
-        VirtualCall<void(__thiscall *)(void *, const EffectsTransform *), 10>(effect, &X);
+        effect->Event(3, &alpha, 1);
+        effect->EventAlias(4, &color.x, 1);
+        effect->UpdateInside(&mWorld);
+        effect->UpdateFrom(&X);
     }
 }

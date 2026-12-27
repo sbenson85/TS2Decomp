@@ -1,182 +1,158 @@
 #include "ts/cTSPersistCacheStrategyGenerational.h"
-#include "game/game.h"
-#include "game/vtable.h"
-#include "rz/cRZRefCount.h"
+#include "gz/cGZPersistResourceKeyFilterByType.h"
 
-#include <cstdint>
 #include <iterator>
-#include <memory>
 #include <new>
 
 namespace {
 
-// Field access by offset from the object (as the original code does).
-template <typename T> T &At(const void *base, uintptr_t offset)
+using Generational = cTSPersistCacheStrategyGenerational;
+
+// The three eviction profiles SetProfile chooses between (the game's read-only tables 0xda7290, 0xda72b8, 0xda72e0,
+// which only this class refers to).
+constexpr Generational::Profile kProfiles[3] = {
+    {1, 100, {1, 2, 4, 8}, {3, 10, 25, 0xffffffff}},
+    {30, 100, {1, 2, 3, 4}, {60, 30, 30, 0xffffffff}},
+    {1, 100, {4, 4, 4, 4}, {6, 3, 4, 0xffffffff}},
+};
+
+// A resource key as the index holds it.
+Generational::Key IndexKey(const cGZPersistResourceKey &key)
 {
-    return *reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(base) + offset);
+    return {{key.type, key.group, key.instance, key.resource}};
 }
 
-using NoArgRet32 = uint32_t(__thiscall *)(void *);
-using NoArgRet8 = uint8_t(__thiscall *)(void *);
-using NoArgVoid = void(__thiscall *)(void *);
-using OneArgVoid = void(__thiscall *)(void *, uint32_t);
-using OneArgRet8 = uint8_t(__thiscall *)(void *, uint32_t);
-using ThreeArgRet32 = uint32_t(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);
-
-// The config table at +0x5c: +4 is the third argument of slot 23, +8..+0x14 are four limits.
-constexpr uintptr_t kTableField = 0x5c;
-constexpr uintptr_t kCounterBase = 0x60;
-constexpr uintptr_t kCounterCount = 4;
-
-// Slot 23 with (4, 1, -1), the call made by vf4 and vf17.
-void CallSlot23(void *self)
+Generational::Key KeyOf(cIGZPersistResource *resource)
 {
-    VirtualCall<ThreeArgRet32, 23>(self, 4, 1, 0xffffffffu);
+    return IndexKey(resource->GetKey());
 }
 
 } // namespace
+
+cTSPersistCacheStrategyGenerational::cTSPersistCacheStrategyGenerational()
+    : mKeyFilter(nullptr), mTick(0), mCount(0), mCountLimit(0), mProfile(&kProfiles[0]), mCounters{}, mAutoPurge(1),
+      mUnidentified74(0)
+{
+}
+
+__declspec(noinline) cTSPersistCacheStrategyGenerational *__fastcall cTSPersistCacheStrategyGenerational::Construct(
+    void *memory, void *)
+{
+    return new (memory) cTSPersistCacheStrategyGenerational();
+}
+
+bool cTSPersistCacheStrategyGenerational::QueryInterface(uint32_t riid, void **out)
+{
+    if (riid != 1 && riid != 0x6bb923e4) return false;
+    *out = static_cast<cIGZPersistCacheStrategy *>(this);
+    AddRef();
+    return true;
+}
+
+uint32_t cTSPersistCacheStrategyGenerational::AddRef()
+{
+    return cRZRefCountMT::AddRef();
+}
 
 uint32_t cTSPersistCacheStrategyGenerational::Release()
 {
-    // The original jumps to cRZRefCountMT::Release for the subobject at +4 (`add ecx, 4; jmp`).
-    return reinterpret_cast<cRZRefCountMT *>(reinterpret_cast<uintptr_t>(this) + 4)->Release();
+    return cRZRefCountMT::Release();
 }
 
-uint32_t cTSPersistCacheStrategyGenerational::vf4()
+void cTSPersistCacheStrategyGenerational::Init()
 {
-    CallSlot23(this);
-    // Tail jump: the result of slot 18 (its eax) is this function's result.
-    return VirtualCall<NoArgRet32, 18>(this);
 }
 
-uint8_t cTSPersistCacheStrategyGenerational::vf11(uint32_t a)
+void cTSPersistCacheStrategyGenerational::Shutdown()
 {
-    void *obj = At<void *>(this, 0x4c);
-    if (!obj) return 1;
-    // The callee's al decides the result; `test al, al` looks at the low byte only.
-    return VirtualCall<OneArgRet8, 3>(obj, a) != 0 ? 1 : 0;
+    Evict(4, 1, 0xffffffff);
+    Clear();
 }
 
-uint8_t cTSPersistCacheStrategyGenerational::vf14(uint32_t /*unused*/)
+void cTSPersistCacheStrategyGenerational::SetKeyFilter(cIGZUnknown *object)
 {
-    // The argument is popped (ret 4) and not used.
-    if (At<uint8_t>(this, 0x70)) VirtualCall<OneArgVoid, 22>(this, 0);
-    return 1;
+    auto *const filter = static_cast<cIGZPersistResourceKeyFilter *>(object);
+    cIGZPersistResourceKeyFilter *const old = mKeyFilter;
+    if (filter == old) return;
+    if (filter) filter->AddRef();
+    mKeyFilter = filter;
+    if (old) old->Release();
 }
 
-uint8_t cTSPersistCacheStrategyGenerational::vf17()
+cIGZUnknown *cTSPersistCacheStrategyGenerational::GetKeyFilter()
 {
-    ++At<uint32_t>(this, 0x50);
-    uint32_t calls = 0;
-    while (calls < 8) {
-        // Re-read the vtable each time, as the original does.
-        if ((VirtualCall<ThreeArgRet32, 23>(this, 4, 1, 0xffffffffu) & 0xff) == 0) break;
-        ++calls;
-    }
-    return calls != 0 ? 1 : 0;
+    return mKeyFilter;
 }
 
-void cTSPersistCacheStrategyGenerational::vf21(uint32_t which)
+uint8_t cTSPersistCacheStrategyGenerational::IsKeyAccepted(const cGZPersistResourceKey &key)
 {
-    // Static config tables in the game image (RVAs 0xda7290, 0xda72b8, 0xda72e0).
-    switch (which) {
-    case 0: At<uint32_t>(this, kTableField) = reinterpret_cast<uintptr_t>(GameAddress(0xda7290)); break;
-    case 1: At<uint32_t>(this, kTableField) = reinterpret_cast<uintptr_t>(GameAddress(0xda72b8)); break;
-    case 2: At<uint32_t>(this, kTableField) = reinterpret_cast<uintptr_t>(GameAddress(0xda72e0)); break;
-    default: break;
-    }
+    return mKeyFilter == nullptr || mKeyFilter->IsKeyIncluded(&key.type);
 }
 
-uint32_t cTSPersistCacheStrategyGenerational::vf22(uint32_t force)
+uint8_t cTSPersistCacheStrategyGenerational::OnAccess(uint32_t /*unused*/)
 {
-    // Only the low byte of the argument is tested (`test bl, bl`).
-    const bool forceFlag = (force & 0xff) != 0;
-    uint32_t i = 0;
-    for (; i < kCounterCount; ++i) {
-        uint32_t &counter = At<uint32_t>(this, kCounterBase + 4 * i);
-        ++counter;
-        // The table pointer is read again on every pass, as the original does.
-        const uint32_t limit = At<uint32_t>(At<void *>(this, kTableField), 8 + 4 * i);
-        bool reset;
-        if (counter >= limit) {
-            reset = true;
-        } else if (i == 0 && forceFlag) {
-            reset = true;
-        } else {
-            reset = false;
-        }
-        if (!reset) break;
+    if (mAutoPurge) AdvanceCounters(0);
+    return true;
+}
+
+uint8_t cTSPersistCacheStrategyGenerational::GetAutoPurge()
+{
+    return mAutoPurge;
+}
+
+void cTSPersistCacheStrategyGenerational::SetAutoPurge(uint32_t on)
+{
+    mAutoPurge = static_cast<uint8_t>(on);
+}
+
+uint8_t cTSPersistCacheStrategyGenerational::AdvanceGeneration()
+{
+    ++mTick;
+    uint32_t passes = 0;
+    while (passes < 8 && Evict(4, 1, 0xffffffff)) ++passes;
+    return passes != 0;
+}
+
+void cTSPersistCacheStrategyGenerational::SetUnidentified74(uint32_t value)
+{
+    mUnidentified74 = value;
+}
+
+void cTSPersistCacheStrategyGenerational::SetCountLimit(uint32_t limit)
+{
+    mCountLimit = limit;
+}
+
+void cTSPersistCacheStrategyGenerational::SetProfile(uint32_t which)
+{
+    if (which < 3) mProfile = &kProfiles[which];
+}
+
+bool cTSPersistCacheStrategyGenerational::AdvanceCounters(uint8_t force)
+{
+    int32_t wrapped = 0;
+    for (; wrapped < 4; ++wrapped) {
+        uint32_t &counter = mCounters[wrapped];
+        if (++counter < mProfile->mPeriods[wrapped] && !(wrapped == 0 && force)) break;
         counter = 0;
     }
-    // Level is the index of the counter that stopped the scan, plus one (5 when all four were reset).
-    const uint32_t level = i + 1;
-    void *table = At<void *>(this, kTableField);
-    return VirtualCall<ThreeArgRet32, 23>(this, level, 0, At<uint32_t>(table, 4));
+    return Evict(wrapped + 1, 0, mProfile->mBudget);
 }
 
-// ---- The cache (lane NN) ----------------------------------------------------------------------------------
-
-namespace {
-
-using Key = cTSPersistCacheStrategyGenerational::Key;
-
-constexpr uintptr_t kTickField = 0x50;
-constexpr uintptr_t kCountField = 0x54;
-constexpr uintptr_t kLimitField = 0x58;
-constexpr uint32_t kGenerations = 4;
-
-// The resource's slots used here: 1 AddRef, 2 Release, 3 its key (into the buffer; returns the key's address),
-// 4 set its key, 11 its use count.
-const Key *ResourceKey(void *resource, Key *buffer)
+uint8_t cTSPersistCacheStrategyGenerational::Get(const cGZPersistResourceKey &key, void **out)
 {
-    return VirtualCall<const Key *(__thiscall *)(void *, Key *), 3>(resource, buffer);
-}
-
-void AddRefObject(void *object)
-{
-    VirtualCall<NoArgRet32, 1>(object);
-}
-
-void ReleaseObject(void *object)
-{
-    VirtualCall<NoArgRet32, 2>(object);
-}
-
-// The key filter GetKeysOfType hands to slot 12: cGZPersistResourceKeyFilterByType (12 bytes, vtable 0xda5cf0; slot 3
-// accepts keys of its type). Built as the game builds it: reference count 0, the caller AddRefs it.
-struct TypeKeyFilter {
-    static constexpr uint32_t kVTable = 0xda5cf0;
-
-    explicit TypeKeyFilter(uint32_t type) noexcept
-    {
-        mVTable = GameAddress(kVTable);
-        mRefCount = 0;
-        mType = type;
-    }
-
-    const void *mVTable; // +0x00
-    uint32_t mRefCount;  // +0x04
-    uint32_t mType;      // +0x08
-};
-static_assert(sizeof(TypeKeyFilter) == 0xc, "type key filter layout");
-
-} // namespace
-
-bool cTSPersistCacheStrategyGenerational::Get(const Key *key, void **out)
-{
-    Index &index = Map();
-    const auto found = index.find(*key);
-    if (found == index.end()) return false;
+    const auto found = mIndex.find(IndexKey(key));
+    if (found == mIndex.end()) return false;
     const Generation::iterator node = found->second;
-    Generation &list = Gen(node->mGeneration);
+    Generation &list = mGenerations[node->mGeneration];
     if (node->mResource != nullptr) {
-        node->mStamp = At<uint32_t>(this, kTickField);
+        node->mStamp = mTick;
         node->mRecent = 1;
         // To the back (a no-op when it is there already). The original indexes the moved node again; splicing keeps
         // the node, so the index entry already names it.
         list.splice(list.end(), list, node);
         *out = node->mResource;
-        AddRefObject(node->mResource);
+        node->mResource->AddRef();
         return true;
     }
     // No resource: the node is looked for in its generation and dropped; the index entry goes either way.
@@ -186,53 +162,51 @@ bool cTSPersistCacheStrategyGenerational::Get(const Key *key, void **out)
             break;
         }
     }
-    --At<uint32_t>(this, kCountField);
-    index.erase(found);
+    --mCount;
+    mIndex.erase(found);
     return false;
 }
 
-bool cTSPersistCacheStrategyGenerational::Add(const Key *key, void *resource)
+uint8_t cTSPersistCacheStrategyGenerational::Add(const cGZPersistResourceKey &key, cIGZUnknown *object)
 {
-    Index &index = Map();
-    if (index.find(*key) != index.end()) return false;
-    AddRefObject(resource);
-    VirtualCall<void(__thiscall *)(void *, const Key *), 4>(resource, key);
-    Generation &young = Gen(0);
-    // The original's pad byte is an uninitialised stack byte; zero here.
-    young.push_back(Entry{resource, 0, 0, 1, 0, At<uint32_t>(this, kTickField)});
-    ++At<uint32_t>(this, kCountField);
-    index[*key] = std::prev(young.end());
+    auto *const resource = static_cast<cIGZPersistResource *>(object);
+    const Key indexKey = IndexKey(key);
+    if (mIndex.find(indexKey) != mIndex.end()) return false;
+    resource->AddRef();
+    resource->SetKey(key);
+    Generation &young = mGenerations[0];
+    young.push_back(Entry{resource, 0, 0, 1, mTick});
+    ++mCount;
+    mIndex[indexKey] = std::prev(young.end());
     return true;
 }
 
-bool cTSPersistCacheStrategyGenerational::Remove(const Key *key)
+uint8_t cTSPersistCacheStrategyGenerational::Remove(const cGZPersistResourceKey &key)
 {
-    Index &index = Map();
-    const auto found = index.find(*key);
-    if (found == index.end()) return false;
+    const auto found = mIndex.find(IndexKey(key));
+    if (found == mIndex.end()) return false;
     const Generation::iterator node = found->second;
-    index.erase(found);
+    mIndex.erase(found);
     if (node->mResource != nullptr) {
-        ReleaseObject(node->mResource);
+        node->mResource->Release();
         node->mResource = nullptr;
     }
-    Gen(node->mGeneration).erase(node);
-    --At<uint32_t>(this, kCountField);
+    mGenerations[node->mGeneration].erase(node);
+    --mCount;
     return true;
 }
 
-bool cTSPersistCacheStrategyGenerational::Contains(const Key *key)
+uint8_t cTSPersistCacheStrategyGenerational::Contains(const cGZPersistResourceKey &key)
 {
-    return Map().find(*key) != Map().end();
+    return mIndex.find(IndexKey(key)) != mIndex.end();
 }
 
-uint32_t cTSPersistCacheStrategyGenerational::GetKeys(KeyList *keys, void *filter)
+uint32_t cTSPersistCacheStrategyGenerational::GetKeys(cIGZPersistResourceKeyList *keys, cIGZPersistResourceKeyFilter *filter)
 {
     uint32_t count = 0;
-    for (const auto &item : Map()) {
-        Key key;
-        ResourceKey(item.second->mResource, &key);
-        if (filter == nullptr || VirtualCall<uint8_t(__thiscall *)(void *, Key *), 3>(filter, &key) != 0) {
+    for (const auto &item : mIndex) {
+        const cGZPersistResourceKey key = item.second->mResource->GetKey();
+        if (filter == nullptr || filter->IsKeyIncluded(&key.type)) {
             if (keys != nullptr) keys->push_back(key);
             ++count;
         }
@@ -240,41 +214,36 @@ uint32_t cTSPersistCacheStrategyGenerational::GetKeys(KeyList *keys, void *filte
     return count;
 }
 
-uint32_t cTSPersistCacheStrategyGenerational::GetKeysOfType(KeyList *keys, uint32_t type)
+uint32_t cTSPersistCacheStrategyGenerational::GetKeysOfType(cIGZPersistResourceKeyList *keys, uint32_t type)
 {
-    auto *filter = new TypeKeyFilter(type);
-    AddRefObject(filter);
-    const uint32_t count = VirtualCall<uint32_t(__thiscall *)(void *, KeyList *, void *), 12>(this, keys, filter);
-    ReleaseObject(filter);
+    auto *filter = new cGZPersistResourceKeyFilterByType(type);
+    filter->AddRef();
+    const uint32_t count = GetKeys(keys, filter);
+    filter->Release();
     return count;
 }
 
 void cTSPersistCacheStrategyGenerational::Clear()
 {
-    for (uint32_t g = 0; g < kGenerations; ++g) {
-        Generation &list = Gen(g);
-        for (Entry &entry : list) ReleaseObject(entry.mResource);
+    for (Generation &list : mGenerations) {
+        for (Entry &entry : list) entry.mResource->Release();
         list.clear();
     }
-    Map().clear();
-    At<uint32_t>(this, kCountField) = 0;
+    mIndex.clear();
+    mCount = 0;
 }
 
 bool cTSPersistCacheStrategyGenerational::Evict(int32_t levels, uint8_t force, uint32_t budget)
 {
-    uint32_t &tick = At<uint32_t>(this, kTickField);
-    uint32_t &count = At<uint32_t>(this, kCountField);
-    const uint32_t &limit = At<uint32_t>(this, kLimitField);
-    if (!force && count <= limit) return false;
+    if (!force && mCount <= mCountLimit) return false;
 
-    Index &index = Map();
-    const uint32_t *table = At<const uint32_t *>(this, kTableField);
-    const uint32_t minAge = table[0];
+    const Profile *profile = mProfile;
+    const uint32_t minAge = profile->mMinimumAge;
     const int32_t generations = levels < 5 ? levels : 4;
     uint32_t evicted = 0;
     for (int32_t g = 0; g < generations; ++g) {
-        Generation &list = Gen(static_cast<uint32_t>(g));
-        const uint8_t threshold = static_cast<uint8_t>(table[6 + g]); // table +0x18 + 4 * g, low byte
+        Generation &list = mGenerations[g];
+        const uint8_t threshold = static_cast<uint8_t>(profile->mPromoteAfter[g]);
         uint32_t remaining = budget;
         auto it = list.begin();
         while (it != list.end()) {
@@ -285,35 +254,33 @@ bool cTSPersistCacheStrategyGenerational::Evict(int32_t levels, uint8_t force, u
             }
             --remaining;
             Entry &entry = *it;
-            void *resource = entry.mResource;
-            const uint32_t uses = VirtualCall<NoArgRet32, 11>(resource);
+            cIGZPersistResource *resource = entry.mResource;
+            const uint32_t uses = resource->GetRefCount();
             if (uses < 2) {
                 if (entry.mRecent) {
                     entry.mRecent = 0;
-                    entry.mStamp = tick;
+                    entry.mStamp = mTick;
                 }
-                if (force || tick - entry.mStamp > minAge) {
+                if (force || mTick - entry.mStamp > minAge) {
                     ++evicted;
-                    Key key;
-                    ResourceKey(resource, &key);
-                    const auto found = index.find(key);
-                    if (found != index.end() && found->second == it) {
-                        index.erase(found);
+                    const auto found = mIndex.find(KeyOf(resource));
+                    if (found != mIndex.end() && found->second == it) {
+                        mIndex.erase(found);
                     } else {
                         // The key does not lead here: every index entry naming this node goes.
-                        for (auto m = index.begin(); m != index.end();) {
+                        for (auto m = mIndex.begin(); m != mIndex.end();) {
                             if (m->second == it)
-                                m = index.erase(m);
+                                m = mIndex.erase(m);
                             else
                                 ++m;
                         }
                     }
-                    ReleaseObject(resource);
+                    resource->Release();
                     entry.mResource = nullptr;
                     it = list.erase(it);
-                    --count;
-                    if (!force && count <= limit) {
-                        ++tick;
+                    --mCount;
+                    if (!force && mCount <= mCountLimit) {
+                        ++mTick;
                         return true;
                     }
                     continue;
@@ -323,30 +290,22 @@ bool cTSPersistCacheStrategyGenerational::Evict(int32_t levels, uint8_t force, u
             }
             const auto next = std::next(it);
             if (g < 3 && threshold <= ++entry.mAge) {
-                Generation &older = Gen(static_cast<uint32_t>(g + 1));
+                Generation &older = mGenerations[g + 1];
                 older.splice(older.end(), list, it);
                 const auto moved = std::prev(older.end());
-                Key buffer;
-                const Key *key = ResourceKey(resource, &buffer);
-                index[*key] = moved;
+                mIndex[KeyOf(resource)] = moved;
                 entry.mGeneration = static_cast<uint8_t>(g + 1);
                 entry.mAge = 0;
             }
             it = next;
         }
     }
-    ++tick;
+    ++mTick;
     return evicted != 0;
 }
 
-cTSPersistCacheStrategyGenerational *cTSPersistCacheStrategyGenerational::DeletingDestructor(uint32_t flags)
+cTSPersistCacheStrategyGenerational::~cTSPersistCacheStrategyGenerational()
 {
-    At<const void *>(this, 0) = GameAddress(kVTable);
-    At<const void *>(this, 4) = GameAddress(kSubVTable);
-    if (void *watcher = At<void *>(this, 0x4c)) ReleaseObject(watcher);
-    std::destroy_at(&Map());
-    for (uint32_t g = kGenerations; g-- > 0;) std::destroy_at(&Gen(g));
-    reinterpret_cast<cRZRefCountMT *>(reinterpret_cast<uintptr_t>(this) + 4)->Destruct();
-    if (flags & 1) ::operator delete(this, kObjectSize);
-    return this;
+    if (mKeyFilter) mKeyFilter->Release();
+    // ORIGINAL-BUG: the cached resources keep the references Add took; only Clear releases them.
 }

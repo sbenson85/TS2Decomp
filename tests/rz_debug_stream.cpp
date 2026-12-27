@@ -4,18 +4,27 @@
 // code (0x5144a0) runs inline.
 //
 // The original side builds its object the way the sim code does (cRZOFStream constructor 0x1b4dd2, the vtable store,
-// two empty strings stored field by field) and runs the image's table; ours is cDebugStream::Construct and our own
-// table (ts2_own_vt_dcf704, every slot ours, the base's setters behind them too). Both write a sandbox file of their
+// two empty strings stored field by field) and runs the image's table; ours is cDebugStream's constructor and our
+// compiler's table (a vtable pair, tests/vt_pairs.cpp; every slot ours, the base's setters behind them too). A third
+// route is the sim code's own: our constructor, then the image's table as the hooks leave it (tests/hooked_table.h)
+// stored over ours, so the hook rows' adapters run. The deleting destructor also runs on a heap copy with any flags
+// (the free seen by FreeRecorder). Each side writes a sandbox file of its
 // own. After each call the result (al), the text collected at +0x18, the words of both strings and the file's size on
 // disk are compared; at the end the file's bytes and the destroyed object's words.
 #define _CRT_SECURE_NO_WARNINGS
 #include "difftest.h"
+#include "vt_pairs.h"
+#include "hooked_table.h"
 #include "game/game.h"
 #include "hook/hooks.h"
+#include "kept_file.h"
 #include "rz/cDebugStream.h"
+
+#include <windows.h>
 
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -61,15 +70,13 @@ std::string Narrow(const std::wstring &w)
     return s;
 }
 
-std::vector<uint8_t> ReadFileBytes(const std::string &path)
+// The file's size as the file system has it now (what the stream's flushes have written so far), without opening it
+// for reading: an attributes query is far cheaper than an open and a read after every call of a script.
+uint32_t FileSizeOnDisk(const std::string &path)
 {
-    std::vector<uint8_t> out;
-    FILE *f = std::fopen(path.c_str(), "rb");
-    if (!f) return out;
-    int c;
-    while ((c = std::fgetc(f)) != EOF) out.push_back(static_cast<uint8_t>(c));
-    std::fclose(f);
-    return out;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    return data.nFileSizeLow;
 }
 
 struct GameString {
@@ -178,14 +185,18 @@ void Snapshot(Outcome &o, const Storage &s)
     o.lines.push_back(std::string(s.Line()->mString));
 }
 
-Outcome RunSide(difftest::Context &ctx, bool ours, const std::vector<Call> &calls, uint32_t endMode, const std::string &path)
+enum class Route { kOriginal, kOurs, kHookRows };
+
+Outcome RunSide(difftest::Context &ctx, Route route, const std::vector<Call> &calls, uint32_t endMode, uint32_t flags,
+                const std::string &path, KeptFile &written)
 {
+    const bool ours = route != Route::kOriginal;
     Outcome o;
     Storage s;
     GameString name(path.c_str());
     void *object = s.Object();
     if (ours) {
-        reinterpret_cast<cDebugStream *>(object)->Construct(*name.Interface());
+        new (object) cDebugStream(*name.Interface());
     } else {
         ctx.Original<OFCtor>(kOFStreamConstruct)(object, name.Interface(), 0, 0, 0, 0);
         // The sim code's inline stores: the vtable, then both strings field by field (an empty cRZString).
@@ -201,17 +212,26 @@ Outcome RunSide(difftest::Context &ctx, bool ours, const std::vector<Call> &call
     }
     o.words.push_back(s.Word(0));
     o.words.push_back(s.Word(0x10) != 0);
+    static const hookedtable::HookedTable hookedVt(cDebugStream::kVTable, 24);
+    if (route == Route::kHookRows) s.SetWord(0, hookedVt.Word()); // the game's table, through the hook rows
     Snapshot(o, s);
-    if (ours) s.SetWord(0, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ts2_own_vt_dcf704)));
     for (const Call &c : calls) {
         o.words.push_back(Run(object, c));
         Snapshot(o, s);
-        o.words.push_back(static_cast<uint32_t>(ReadFileBytes(path).size()));
+        o.words.push_back(FileSizeOnDisk(path));
+    }
+    if (endMode == 2) {
+        // On a heap copy, any flags: freed when bit 0 is set.
+        bool freed;
+        o.words.push_back(hookedtable::DeleteHeapCopy(object, cDebugStream::kSize, kDeletingSlot, flags, freed));
+        o.words.push_back(freed);
+        o.file = written.Bytes<uint8_t>();
+        return o;
     }
     if (endMode == 0) {
-        o.words.push_back(SlotOf<Deleting>(object, kDeletingSlot)(object, 0) == object);
+        o.words.push_back(SlotOf<Deleting>(object, kDeletingSlot)(object, flags & ~1u) == object);
     } else if (ours) {
-        reinterpret_cast<cDebugStream *>(object)->Destruct();
+        static_cast<cDebugStream *>(object)->~cDebugStream();
     } else {
         ctx.Original<Destruct>(kDebugDestruct)(object);
     }
@@ -225,7 +245,7 @@ Outcome RunSide(difftest::Context &ctx, bool ours, const std::vector<Call> &call
     }
     // Canaries around the object.
     for (int i = 0; i < 16; ++i) o.words.push_back(s.bytes[i] == 0x5a && s.bytes[16 + cDebugStream::kSize + i] == 0x5a);
-    o.file = ReadFileBytes(path);
+    o.file = written.Bytes<uint8_t>();
     return o;
 }
 
@@ -237,6 +257,9 @@ DIFF_TEST(RZDebugStream_Script, 0x520d70)
     PrepareOriginalStdio(ctx);
     const std::string pathA = Narrow(difftest::SandboxPath(L"debugstream_orig.txt"));
     const std::string pathB = Narrow(difftest::SandboxPath(L"debugstream_ours.txt"));
+    const std::string pathH = Narrow(difftest::SandboxPath(L"debugstream_hooks.txt"));
+    KeptFile fileA(difftest::SandboxPath(L"debugstream_orig.txt")), fileB(difftest::SandboxPath(L"debugstream_ours.txt")),
+        fileH(difftest::SandboxPath(L"debugstream_hooks.txt"));
     // The newline cell holds the "\n" literal.
     ++ctx.cases;
     if (*ctx.image.At<uint32_t>(0x1014980) != static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx.image.At(0xd9e644))))
@@ -248,24 +271,30 @@ DIFF_TEST(RZDebugStream_Script, 0x520d70)
         std::vector<Call> calls;
         const int n = int(rng() % 25);
         for (int k = 0; k < n; ++k) calls.push_back(RandomCall(rng));
-        const uint32_t endMode = rng() % 2;
+        const uint32_t endMode = rng() % 3;
+        const uint32_t flags = rng();
         ctx.Mark("debug stream original");
-        const Outcome a = RunSide(ctx, false, calls, endMode, pathA);
+        const Outcome a = RunSide(ctx, Route::kOriginal, calls, endMode, flags, pathA, fileA);
         ctx.Mark("debug stream ours");
-        const Outcome b = RunSide(ctx, true, calls, endMode, pathB);
-        ++ctx.cases;
-        if (a.words != b.words) {
-            size_t k = 0;
-            while (k < a.words.size() && k < b.words.size() && a.words[k] == b.words[k]) ++k;
-            ctx.Fail("case %d: word %zu differs (original 0x%x, ours 0x%x; %zu / %zu words)", i, k,
-                     k < a.words.size() ? a.words[k] : 0, k < b.words.size() ? b.words[k] : 0, a.words.size(), b.words.size());
+        const Outcome b = RunSide(ctx, Route::kOurs, calls, endMode, flags, pathB, fileB);
+        ctx.Mark("debug stream hook rows");
+        const Outcome h = RunSide(ctx, Route::kHookRows, calls, endMode, flags, pathH, fileH);
+        for (const auto &[route, o] : {std::pair<const char *, const Outcome *>{"our table", &b}, {"hook rows", &h}}) {
+            ++ctx.cases;
+            if (!vtpair::SameWords(a.words, o->words)) {
+                const size_t k = vtpair::FirstDiff(a.words, o->words);
+                ctx.Fail("case %d (%s): word %zu differs (original 0x%x, ours 0x%x; %zu / %zu words)", i, route, k,
+                         k < a.words.size() ? a.words[k] : 0, k < o->words.size() ? o->words[k] : 0, a.words.size(),
+                         o->words.size());
+            }
+            if (a.lines != o->lines) {
+                size_t k = 0;
+                while (k < a.lines.size() && k < o->lines.size() && a.lines[k] == o->lines[k]) ++k;
+                ctx.Fail("case %d (%s): the collected text differs after call %zu: [%.60s] / [%.60s]", i, route, k,
+                         k < a.lines.size() ? a.lines[k].c_str() : "", k < o->lines.size() ? o->lines[k].c_str() : "");
+            }
+            if (a.file != o->file) ctx.Fail("case %d (%s): files differ (%zu / %zu bytes)", i, route, a.file.size(), o->file.size());
         }
-        if (a.lines != b.lines) {
-            size_t k = 0;
-            while (k < a.lines.size() && k < b.lines.size() && a.lines[k] == b.lines[k]) ++k;
-            ctx.Fail("case %d: the collected text differs after call %zu", i, k);
-        }
-        if (a.file != b.file) ctx.Fail("case %d: files differ (%zu / %zu bytes)", i, a.file.size(), b.file.size());
         if (ctx.failures.size() >= 20) return;
     }
 }

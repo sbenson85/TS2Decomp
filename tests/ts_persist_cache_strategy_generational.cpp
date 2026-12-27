@@ -3,7 +3,8 @@
 // with the same bytes. Both sides use the original primary vtable, copied, with slots 18, 22 and 23
 // replaced by recording fakes: the object's own slot calls are then observed (and not run through
 // unreconstructed code). Logged calls carry offsets from the object. Compared: the return value (only al
-// for the byte results, as callers read it), the logged calls and arguments, and the object's bytes.
+// for the byte results, as callers read it; nothing for slot 4, which no
+// caller reads), the logged calls and arguments, and the object's bytes.
 #include "difftest.h"
 #include "ts/cTSPersistCacheStrategyGenerational.h"
 
@@ -129,6 +130,13 @@ uint32_t ByteOrWord(std::mt19937 &rng)
     return rng() % 3 == 0 ? (v & ~0xffu) : v;
 }
 
+// A bool as the slot 3 and slot 23 callees return it: 0 or 1 in al, anything above.
+uint32_t BoolResult(std::mt19937 &rng)
+{
+    const uint32_t v = rng();
+    return (v & ~0xffu) | (rng() & 1u);
+}
+
 struct Result {
     uint32_t ret = 0;
     std::vector<uint32_t> log;
@@ -171,6 +179,16 @@ void Check(difftest::Context &ctx, const char *name, uint32_t seed, Fill fill, O
     delete[] b;
 }
 
+// SetProfile stores a pointer to a read-only profile at +0x5c: the game's in its image, ours in our module. The log
+// takes the ten words it leads to and the pointer is cleared.
+void TakeProfile(uint8_t *o)
+{
+    const uint32_t *profile;
+    std::memcpy(&profile, o + 0x5c, 4);
+    gLog.insert(gLog.end(), profile, profile + 10);
+    std::memset(o + 0x5c, 0, 4);
+}
+
 // Optional random table used by vf22: +4 and four limits at +8..+0x14.
 uint32_t gTable[6];
 
@@ -200,7 +218,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_Release, 0x1fc090)
         uint32_t flagsA = gDeleteFlags;
         gDeletes = 0;
         gDeleteFlags = 0;
-        uint32_t rb = reinterpret_cast<cTS *>(b)->Release();
+        uint32_t rb = reinterpret_cast<cTS *>(b)->cTS::Release();
         int deletedB = gDeletes;
         uint32_t flagsB = gDeleteFlags;
         ++ctx.cases;
@@ -229,7 +247,14 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf4, 0x1fc140)
                 Put(o, 0, Addr(gPrimaryVt));
                 Put(o, 4, Addr(gSubVt));
             },
-            [&](uint8_t *o) { return orig(o); }, [&](uint8_t *o) { return reinterpret_cast<cTS *>(o)->vf4(); });
+            [&](uint8_t *o) {
+                orig(o);
+                return 0u;
+            },
+            [&](uint8_t *o) {
+                reinterpret_cast<cTS *>(o)->cTS::Shutdown();
+                return 0u;
+            });
     }
 }
 
@@ -241,7 +266,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf11, 0x1fb790)
     for (uint32_t seed = 0; seed < 2000; ++seed) {
         uint32_t a = rng();
         bool nullObj = rng() % 4 == 0;
-        gSlot3Ret = ByteOrWord(rng);
+        gSlot3Ret = BoolResult(rng);
         Check(
             ctx, "vf11", seed,
             [&](uint8_t *o) {
@@ -251,7 +276,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf11, 0x1fb790)
                 Put(o, 0x4c, nullObj ? 0u : Addr(gPObj));
             },
             [&](uint8_t *o) { return static_cast<uint32_t>(orig(o, a)) & 0xffu; },
-            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->vf11(a)); });
+            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->cTS::IsKeyAccepted(*reinterpret_cast<const cGZPersistResourceKey *>(a))); });
     }
 }
 
@@ -273,7 +298,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf14, 0x1fc040)
                 Put(o, 0x70, flag);
             },
             [&](uint8_t *o) { return static_cast<uint32_t>(orig(o, a)) & 0xffu; },
-            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->vf14(a)); });
+            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->cTS::OnAccess(a)); });
     }
 }
 
@@ -296,7 +321,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf17, 0x1fb830)
                 Put(o, 4, Addr(gSubVt));
             },
             [&](uint8_t *o) { return static_cast<uint32_t>(orig(o)) & 0xffu; },
-            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->vf17()); });
+            [&](uint8_t *o) { return static_cast<uint32_t>(reinterpret_cast<cTS *>(o)->cTS::AdvanceGeneration()); });
     }
 }
 
@@ -317,10 +342,12 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf21, 0x1fc0a0)
             },
             [&](uint8_t *o) {
                 origVf21(o, which);
+                if (which < 3) TakeProfile(o);
                 return 0u;
             },
             [&](uint8_t *o) {
-                reinterpret_cast<cTS *>(o)->vf21(which);
+                reinterpret_cast<cTS *>(o)->cTS::SetProfile(which);
+                if (which < 3) TakeProfile(o);
                 return 0u;
             });
     }
@@ -333,7 +360,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf22, 0x1fbd90)
     std::mt19937 rng(22);
     for (uint32_t seed = 0; seed < 4000; ++seed) {
         uint32_t force = ByteOrWord(rng);
-        gScript = {rng()};
+        gScript = {BoolResult(rng)};
         // Table: +4 is the third argument of slot 23; limits (+8..+0x14) are mostly 0..3, sometimes huge.
         gTable[1] = rng();
         for (size_t i = 2; i < 6; ++i) gTable[i] = rng() % 8 == 0 ? 0xffffffffu : rng() % 4;
@@ -346,7 +373,7 @@ DIFF_TEST(TSPersistCacheStrategyGenerational_vf22, 0x1fbd90)
                 Put(o, 0x5c, Addr(gTable));
                 for (uintptr_t i = 0; i < 4; ++i) Put(o, 0x60 + 4 * i, rng() % 4 == 0 ? rng() : rng() % 5);
             },
-            [&](uint8_t *o) { return origVf22(o, force); },
-            [&](uint8_t *o) { return reinterpret_cast<cTS *>(o)->vf22(force); });
+            [&](uint8_t *o) { return origVf22(o, force) & 0xffu; },
+            [&](uint8_t *o) { return uint32_t(reinterpret_cast<cTS *>(o)->cTS::AdvanceCounters(uint8_t(force))); });
     }
 }

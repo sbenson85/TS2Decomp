@@ -1,7 +1,8 @@
 // Differential tests for nGZSceneGraph's skin and CAS model helpers (lane 261111h, scenegraph SU7): FindSkinExtension
 // 0xae9f70, FindSkinExtensionByName 0xaea100, AddSkinExtension 0xae9da0, RebindSkin 0xaea1f0, UndoSkin 0xaea360,
 // UndoSkinsWithWord 0xaea4b0, UndoAllSkins 0xaea5c0, SetUpSkinning 0xae8fd0, LoadObjectModel 0xae8a20, LoadPersonPart
-// 0xae97a0, and the branch filters' constructors 0xaea7a0 / 0xaea7c0.
+// 0xae97a0, the branch filters' constructors 0xaea7a0 / 0xaea7c0, and BindSubsetMaterial 0x3ad4a0 (shapes also answer slot
+// 50 with a first part whose slot 43 counts a subset; the copy of a shared shape has one referrer at most).
 //
 // The world is hand-rolled (tests/cas_body_part_system_bones.cpp's shape): nodes (one vtable for every node interface
 // the code asks: object graph, composition tree, transform, shape-ref, resource), extensions with a skin or data-list
@@ -18,6 +19,7 @@
 // pair holders, skin owners and IK clones are never null where the code dereferences them unchecked; bone tags are
 // unique case blind (one IK base clone per item) and null only where no tag comparison can reach them; skin words are
 // distinct, a 3 never with a 7 or an 8; FindSkinExtensionByName's names and the skins' names are never null (_stricmp).
+#include "vt_pairs.h"
 #include "code_patch.h"
 #include "sgfx.h"
 
@@ -140,12 +142,22 @@ constexpr int32_t kVbTable[2] = {-4, 4};
 Ext *FromBase(const void *base) { return reinterpret_cast<Ext *>(const_cast<char *>(static_cast<const char *>(base)) - 8); }
 void *BaseOf(Ext *e) { return e ? static_cast<void *>(&e->baseVt) : nullptr; }
 
+// A shape's first part object (slot 50), asked for the number of parts with a subset (slot 43).
+struct Part {
+    const void *const *vt;
+    uint32_t id;
+    int32_t refs;
+    int32_t subsetCount;
+};
+
 struct Shape {
     const void *const *vt;
     uint32_t id;
     int32_t refs;
     int32_t referrers;
     Shape *clone;
+    bool hasPart;
+    Part part;
 };
 
 struct Iter {
@@ -242,7 +254,8 @@ void Count(const void *p, int delta)
 // ---- vtables ----
 std::array<const void *, 100> gNodeVt, gResVt;
 std::array<const void *, 28> gSkinVt, gListVt, gBaseVt;
-std::array<const void *, 36> gShapeVt;
+std::array<const void *, 52> gShapeVt;
+std::array<const void *, 44> gPartVt;
 std::array<const void *, 8> gIterVt, gDirectorVt, gServiceVt, gManagerVt, gAllocatorVt;
 std::array<const void *, 24> gBonesVt;
 
@@ -343,7 +356,7 @@ uint32_t *__fastcall NodeIterate(Node *self, void *, uint32_t *out, uint32_t a, 
     std::vector<uint32_t> w = {self->id, a, filter != 0};
     if (filter) {
         const uint32_t *f = reinterpret_cast<const uint32_t *>(uintptr_t(filter));
-        const uint32_t rva = f[0] - drawfx::P(GameAddress<void>(0));
+        const uint32_t rva = vtpair::ToGame(f[0]) - drawfx::P(GameAddress<void>(0));
         w.push_back(rva);
         w.push_back(f[1]);
         if (rva == nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable) w.push_back(f[2]);
@@ -623,10 +636,24 @@ uint32_t __fastcall ShapeReferrers(Shape *self, void *)
     drawfx::Note("GetReferrerCount", self->id);
     return uint32_t(self->referrers);
 }
+// BindSubsetMaterial's unwind test: a copy's BindMaterial throws, as a failing allocation or resource load would.
+bool gBindThrows = false;
+struct BindFailure {};
 void __fastcall ShapeBind(Shape *self, void *, const char *material, const char *subset)
 {
     NoteT("BindMaterial material", material, {self->id});
     NoteT("BindMaterial subset", subset, {self->id});
+    if (gBindThrows) throw BindFailure{};
+}
+void *__fastcall ShapeFirstPart(Shape *self, void *)
+{
+    drawfx::Note("FirstPartObject2", self->id);
+    return self->hasPart ? &self->part : nullptr;
+}
+int32_t __fastcall PartCountSubset(Part *self, void *, const char *subset)
+{
+    NoteT("CountSubset", subset, {self->id});
+    return self->subsetCount;
 }
 void __fastcall ShapeBindAll(Shape *self, void *, uint32_t material)
 {
@@ -808,6 +835,9 @@ void SetUpVtables()
     SU7_SLOT(gShapeVt, 31, ShapeReferrers);
     SU7_SLOT(gShapeVt, 34, ShapeBind);
     SU7_SLOT(gShapeVt, 35, ShapeBindAll);
+    SU7_SLOT(gShapeVt, 50, ShapeFirstPart);
+    gPartVt = {};
+    SU7_SLOT(gPartVt, 43, PartCountSubset);
 
     gIterVt = {};
     SU7_SLOT(gIterVt, 1, AddRef);
@@ -906,6 +936,7 @@ Shape &NewShape(Gen &gen)
 {
     Shape &s = W.shapes[W.shapeCount];
     s = {gShapeVt.data(), 0x300 + W.shapeCount, 1, int32_t(gen.R(4)), nullptr};
+    s.part = {gPartVt.data(), 0x400 + W.shapeCount, 1, 0};
     ++W.shapeCount;
     return s;
 }
@@ -1206,7 +1237,7 @@ DIFF_TEST(SG_UtilitiesSkin_AddSkinExtension, 0xae9da0)
 {
     using Fn = void *(__cdecl *)(void *, const char *, uint32_t, int32_t);
     const Fn original = ctx.Original<Fn>(0xae9da0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     Check(
         ctx, "AddSkinExtension", 400,
         [](uint32_t, Gen &gen) {
@@ -1287,6 +1318,74 @@ DIFF_TEST(SG_UtilitiesSkin_RebindSkin, 0xaea1f0)
             if (isOriginal) original(gRebind.skin, gRebind.material, gRebind.subset);
             else RebindSkin(reinterpret_cast<cISkinExtension *>(gRebind.skin), gRebind.material, gRebind.subset);
         });
+}
+
+DIFF_TEST(SG_UtilitiesSkin_BindSubsetMaterial, 0x3ad4a0)
+{
+    using Fn = void(__cdecl *)(void *, const char *, const char *);
+    const Fn original = ctx.Original<Fn>(0x3ad4a0);
+    Check(
+        ctx, "BindSubsetMaterial", 600,
+        [](uint32_t, Gen &gen) {
+            W.falseWord = gen.OneIn(3) ? 0x100 : 0;
+            Node &tree = NewNode(kTree, "t");
+            tree.findMiss = gen.R(3);
+            Node *holders[4];
+            const unsigned holderCount = gen.R(5) > 3 ? 0 : 1 + gen.R(4);
+            for (unsigned i = 0; i < holderCount; ++i) {
+                Node &h = NewNode(kShapeRef | kTree, "h");
+                holders[i] = &h;
+                tree.items[tree.itemCount++] = &h;
+                for (unsigned k = gen.R(4); k; --k) {
+                    Shape &s = NewShape(gen);
+                    // The copy is met again by the walk (its end is where the range began) and is bound unchecked: a
+                    // clone exists, has one referrer at most, and is never cloned itself.
+                    Shape &copy = NewShape(gen);
+                    copy.referrers = int32_t(gen.R(2));
+                    copy.hasPart = gen.OneIn(2);
+                    copy.part.subsetCount = int32_t(gen.R(5)) - 1;
+                    s.clone = &copy;
+                    s.hasPart = !gen.OneIn(4);
+                    s.part.subsetCount = int32_t(gen.R(5)) - 1; // negative, zero and positive
+                    GiveShape(h, &s);
+                }
+            }
+            bool skinned = false;
+            if (gen.OneIn(4)) {
+                skinned = true;
+                // A skin on the node: rebound through its pairs, the walk not made.
+                Ext &skin = NewExt(kSkin);
+                skin.name.Put("skin");
+                Attach(tree, skin);
+                for (unsigned k = holderCount ? gen.R(4) : 0; k; --k) {
+                    Node *h = holders[gen.R(holderCount)];
+                    if (!h->shapeCount) continue;
+                    void *shape = h->shapes[gen.R(h->shapeCount)];
+                    skin.pairs[skin.pairCount][0] = h;
+                    skin.pairs[skin.pairCount][1] = shape;
+                    ++skin.pairCount;
+                    Count(h, 1);
+                    Count(shape, 1);
+                }
+            }
+            gRebind = {nullptr, gen.Pick(kMaterials), gen.Pick(kSubsets)};
+            // The walk's binding throws: both sides must unwind alike (copy, iterators, filter and the skin the node's
+            // lookup may hand back all released). Narrowing: not on the skin path, where RebindSkin (0xaea1f0, its own
+            // verified function) is not unwind-safe in ours (its clone is not released on a throw).
+            gBindThrows = !skinned && gen.OneIn(3);
+        },
+        [&](bool isOriginal) {
+            Node &tree = W.nodes[0];
+            NoteT("call material", gRebind.material, {tree.id});
+            NoteT("call subset", gRebind.subset);
+            try {
+                if (isOriginal) original(&tree, gRebind.material, gRebind.subset);
+                else BindSubsetMaterial(reinterpret_cast<cICompositionTreeNode *>(&tree), gRebind.material, gRebind.subset);
+            } catch (const BindFailure &) {
+                drawfx::Note("threw", 1);
+            }
+        });
+    gBindThrows = false;
 }
 
 namespace su7 {
@@ -1522,7 +1621,7 @@ DIFF_TEST(SG_UtilitiesSkin_LoadObjectModel, 0xae8a20)
 {
     using Fn = void *(__cdecl *)(void *, const char *, void *, uint32_t, int32_t);
     const Fn original = ctx.Original<Fn>(0xae8a20);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn parse{0xae6e60, &StringKeyParser::ParseKey, &ParseStand};
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&ImageNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&ImageSizedDelete)};
@@ -1578,7 +1677,7 @@ DIFF_TEST(SG_UtilitiesSkin_LoadPersonPart, 0xae97a0)
 {
     using Fn = bool(__cdecl *)(void *, void *, int32_t);
     const Fn original = ctx.Original<Fn>(0xae97a0);
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::CodePatch gameNew{0x824632, reinterpret_cast<const void *>(&ImageNew)};
     shape::CodePatch gameDelete{0x824624, reinterpret_cast<const void *>(&ImageSizedDelete)};
     Check(
@@ -1659,10 +1758,11 @@ DIFF_TEST(SG_UtilitiesSkin_IidFilterConstructor, 0xaea7a0)
         void *rb = reinterpret_cast<nRZSceneGraph::IidFilterConstructor *>(b)->Construct(iid);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("IidFilter %u: returned %p / %p", unsigned(i), ra, rb);
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("IidFilter %u: the objects differ", unsigned(i));
-        uint32_t vt;
+        uint32_t vt, ourVt;
         std::memcpy(&vt, a, 4);
-        if (vt != drawfx::P(GameAddress<void>(0xe7cf54))) ctx.Fail("IidFilter %u: vtable %08x", unsigned(i), vt);
+        std::memcpy(&ourVt, b, 4);
+        if (std::memcmp(a + 4, b + 4, sizeof(a) - 4) != 0) ctx.Fail("IidFilter %u: the objects differ", unsigned(i));
+        if (vt != drawfx::P(GameAddress<void>(0xe7cf54)) || !vtpair::Same(vt, ourVt)) ctx.Fail("IidFilter %u: vtable %08x / %08x", unsigned(i), vt, ourVt);
     }
 }
 
@@ -1681,9 +1781,11 @@ DIFF_TEST(SG_UtilitiesSkin_MaskFilterConstructor, 0xaea7c0)
         void *rb = reinterpret_cast<nRZSceneGraph::MaskFilterConstructor *>(b)->Construct(mask, iid);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("MaskFilter %u: returned %p / %p", unsigned(i), ra, rb);
-        if (std::memcmp(a, b, sizeof(a)) != 0) ctx.Fail("MaskFilter %u: the objects differ", unsigned(i));
-        uint32_t w[3];
+        if (std::memcmp(a + 4, b + 4, sizeof(a) - 4) != 0) ctx.Fail("MaskFilter %u: the objects differ", unsigned(i));
+        uint32_t w[3], ourVt;
         std::memcpy(w, a, 12);
+        std::memcpy(&ourVt, b, 4);
+        if (!vtpair::Same(w[0], ourVt)) ctx.Fail("MaskFilter %u: our vtable %08x is not the game's %08x", unsigned(i), ourVt, w[0]);
         if (w[0] != drawfx::P(GameAddress<void>(nRZSceneGraph::cBranchNodesMaskBitAndIIDFilter::kVTable)) || w[1] != mask ||
             w[2] != iid)
             ctx.Fail("MaskFilter %u: words %08x %08x %08x", unsigned(i), w[0], w[1], w[2]);

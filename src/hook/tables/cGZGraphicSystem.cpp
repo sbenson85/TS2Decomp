@@ -11,6 +11,11 @@ const HookSpec kHooks[] = {
     // The event registry (lane PD): the template instantiation's function-local static, built on first use.
     {"nGZGraphic4_cGZGraphicSystem_EventRegistry", 0x148440, 32, 0x2fcc3d73,
      reinterpret_cast<void *>(&nGZGraphic4::cGZGraphicSystemBehaviorTraits::RegistryFor)},
+    // The connection manager's cached getter (lane 261205d): the behaviour template's static for this instantiation
+    // (cGZCanvas shares it and its cell 0x10c9500).
+    {"nGZGraphic4_cGZGraphicSystem_GetEventManager", 0x1471f0, 32, 0x4323020a,
+     reinterpret_cast<void *>(&nGZEvent::cAbstractBehaviorTypeMT<nGZGraphic4::cGZGraphicSystemBehavior,
+                                                                 nGZGraphic4::cGZGraphicSystemBehaviorTraits>::GetEventManager)},
 };
 REGISTER_HOOKS(kHooks);
 

@@ -1,110 +1,20 @@
 #include "simantics/SimAnticsParams.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
+#include "ifaces/cIGZIStream.h"
+#include "ifaces/cIGZOStream.h"
 #include "rz/RZFixedAllocator.h"
 
 #include <cstring>
+#include <new>
 
-namespace {
-
-using StreamPutFn = void(__thiscall *)(void *, uint32_t);
-using StreamGetFn = void(__thiscall *)(void *, void *);
-using StreamErrorFn = uint8_t(__thiscall *)(void *);
-using VersionFn = uint8_t(__thiscall *)(void *);
-using ConvertFn = void(__thiscall *)(void *);
-
-// The stream's slot 18 is an error flag read from al; "ok" is al == 0.
-bool StreamOk(void *stream)
-{
-    return VirtualCall<StreamErrorFn, XPrimParam::kStreamErrorSlot>(stream) == 0;
-}
-
-void *VTableOf(uint32_t rva)
-{
-    return GameAddress<void>(rva);
-}
-
-RZFixedAllocatorBase *Pool()
-{
-    return GameAddress<RZFixedAllocatorBase>(XPrimParam::kPoolAllocator);
-}
-
-constexpr uint32_t kRunPrivateTreeVTable = 0xdc923c;
-
-} // namespace
-
-// Rows from the byte index table at 0x46b8c4 and the jump table at 0x46b7d0 (each case stores its class's
-// vtable; the cases that preset the version byte store it right after).
-const XPrimOpcodeEntry kXPrimOpcodeTable[60] = {
-    {0x00, 0xdc93f4, 0}, // IdleParam
-    {0x01, 0xdc9368, 0}, // GenericSimCallParam
-    {0x02, 0xdc941c, 0}, // ExpressionParam
-    {0x03, 0xdc92dc, 0}, // FindBestActionParam
-    {0x07, 0xdc94a8, 0}, // UpdateParam
-    {0x08, 0xdc94bc, 0}, // RandomParam
-    {0x0a, 0xdc92b4, 0}, // TutorialParam
-    {0x0b, 0xdc946c, 0}, // DistanceToParam
-    {0x0c, 0xdc9494, 0}, // DirectionToParam
-    {0x0d, 0xdc93e0, 0}, // PushActionParam
-    {0x0e, 0xdc94e4, 0}, // FindFunctionalObjectParam
-    {0x0f, 0xdc9444, 0}, // TreeBreakParam
-    {0x10, 0xdc94f8, 1}, // FindGoodLocationParam
-    {0x11, 0xdc9408, 0}, // IdleForInputParam
-    {0x12, 0xdc9318, 0}, // KillObjectParam
-    {0x13, 0xdc9548, 0}, // MakeNewCharacterParam
-    {0x14, 0xdc950c, 0}, // CallFunctionalTreeParam
-    {0x16, 0xdc9390, 1}, // TurnTowardsParam
-    {0x17, 0xdc93b8, 0}, // PlaySoundParam
-    {0x19, 0xdc9304, 0}, // BudgetParam
-    {0x1a, 0xdc94d0, 1}, // NewRelationshipParam
-    {0x1b, 0xdc9480, 0}, // GotoRelativeParam
-    {0x1c, 0xdc932c, 0}, // CallNamedTreeParam
-    {0x1d, 0xdc92a0, 0}, // SetMotiveDeltaParam
-    {0x1e, 0xdc92c8, 0}, // GosubActionParam
-    {0x1f, 0xdc9354, 1}, // SetToNextParam
-    {0x20, 0xdc928c, 0}, // TestObjectTypeParam
-    {0x21, 0xdc93cc, 0}, // Find5WorstMotivesParam
-    {0x22, 0xdc9278, 0}, // UIEffectParam
-    {0x23, 0xdc9264, 0}, // UserEventParam
-    {0x24, 0xdc937c, 0}, // DialogParam
-    {0x25, 0xdc9250, 0}, // TestInteractingWithParam
-    {0x2a, 0xdc9458, 0}, // CreateObjectParam
-    {0x2d, 0xdc9520, 1}, // GotoRoutingSlotParam
-    {0x2e, 0xdc9534, 1}, // SnapParam
-    {0x30, 0xdc93a4, 0}, // KillSoundsParam
-    {0x31, 0xdc92f0, 0}, // NotifyStackObjectParam
-    {0x32, 0xdc9340, 0}, // MakeActionStringParam
-    {0x33, 0xdc9624, 0}, // ManageInventoryParam
-    {0x69, 0xdc955c, 0}, // AnimateObjParam
-    {0x6a, 0xdc9570, 0}, // AnimateSimParam
-    {0x6b, 0xdc9584, 1}, // AnimateOverlayParam
-    {0x6c, 0xdc9598, 0}, // AnimateStopParam
-    {0x6d, 0xdc95ac, 3}, // MaterialChangeParam
-    {0x6e, 0xdc95c0, 1}, // LookAtParam
-    {0x6f, 0xdc95d4, 0}, // ChangeLightParam
-    {0x70, 0xdc95fc, 0}, // EffectParam
-    {0x71, 0xdc95e8, 1}, // SnapIntoParam
-    {0x72, 0xdc9610, 0}, // LocoParam
-    {0x73, 0xdc9638, 0}, // DebugParam
-    {0x74, 0xdc964c, 0}, // NewReachParam
-    {0x75, 0xdc9660, 0}, // AgeParam
-    {0x76, 0xdc9430, 0}, // ArrayOperationParam
-    {0x77, 0xdc9674, 0}, // MessageParam
-    {0x78, 0xdc9688, 0}, // RayTraceParam
-    {0x79, 0xdc969c, 0}, // ChangeOutfitParam
-    {0x7a, 0xdc96b0, 0}, // OnTimerParam
-    {0x7b, 0xdc96c4, 0}, // CinematicParam
-    {0x7c, 0xdc96d8, 0}, // WantSatisfyParam
-    {0x7d, 0xdc96ec, 0}, // FollowSimParam
-};
+using namespace simantics::params;
 
 // ----- memory ------------------------------------------------------------------------------------------
 
 void *XPrimParam::AllocateBlock(uint32_t)
 {
     // The original wrapper pushes the size, loads the pool into ecx and jumps to the pool's Allocate slot.
-    RZFixedAllocatorBase *pool = Pool();
+    rz::cRZFastFixedAllocator2Common *pool = &XPrimParamPool();
     void *block = pool->mCurrent->freeList;
     if (!block) block = pool->TakeFreePage();
     // The pool's current page is read again: TakeFreePage moved it.
@@ -116,89 +26,193 @@ void *XPrimParam::AllocateBlock(uint32_t)
 
 void XPrimParam::FreeBlock(void *block) noexcept
 {
-    if (block) reinterpret_cast<RZFastFixed0x18 *>(Pool())->Free(block);
+    if (block) XPrimParamPool().cRZFastFixedAllocator2<0x18>::Free(block);
 }
 
 // ----- construction ------------------------------------------------------------------------------------
 
-XPrimParam *XPrimParam::Construct()
+XPrimParam::XPrimParam()
 {
-    mVTable = VTableOf(kBaseVTable);
     std::memset(mData, 0, sizeof(mData));
     mVersion = 0;
-    return this;
 }
 
-XPrimParam *XPrimParam::CopyConstruct(const XPrimParam &o)
+XPrimParam::XPrimParam(const XPrimParam &other)
 {
-    mVTable = VTableOf(kBaseVTable);
-    mVersion = o.mVersion;
-    std::memcpy(mData, o.mData, sizeof(mData));
-    return this;
+    mVersion = other.mVersion;
+    std::memcpy(mData, other.mData, sizeof(mData));
+}
+
+XPrimParam *XPrimParam::Construct()
+{
+    return ::new (this) XPrimParam();
+}
+
+XPrimParam *XPrimParam::CopyConstruct(const XPrimParam &other)
+{
+    return ::new (this) XPrimParam(other);
 }
 
 XPrimParam *__stdcall XPrimParam::BuildForOpcode(uint32_t opcode)
 {
-    const int16_t op = static_cast<int16_t>(opcode);
-    // Opcodes without a primitive (the default case, also reached by everything above 0x7d) build the
-    // plain XPrimParam when below 0x100 (signed, so negatives too) and RunPrivateTreeParam otherwise.
-    uint32_t vtable = kRunPrivateTreeVTable;
-    uint8_t version = 0;
-    bool plain = op < 0x100;
-    if (static_cast<uint32_t>(static_cast<int32_t>(op)) <= 0x7d) {
-        for (const XPrimOpcodeEntry &e : kXPrimOpcodeTable) {
-            if (e.opcode == op) {
-                vtable = e.vtable;
-                version = e.version;
-                plain = false;
-                break;
-            }
-        }
-    }
     void *block = AllocateBlock(kSize);
     if (!block) return nullptr;
-    XPrimParam *param = static_cast<XPrimParam *>(block)->Construct();
-    if (plain) return param;
-    param->mVTable = VTableOf(vtable);
-    if (version) param->mVersion = version;
-    return param;
+    // Opcodes below 0x100 (signed, so negative 16-bit values too) build the matching primitive param or plain
+    // XPrimParam; 0x100..0x7fff build RunPrivateTreeParam (the call-a-private-tree primitive).
+    const int16_t op = static_cast<int16_t>(opcode);
+    // Default-initialise (no `()`): value-initialising classes with defaulted constructors would zero mSpare[3].
+    if (op >= 0x100) return ::new (block) RunPrivateTreeParam;
+    switch (op) {
+    case 0x00: return ::new (block) IdleParam;
+    case 0x01: return ::new (block) GenericSimCallParam;
+    case 0x02: return ::new (block) ExpressionParam;
+    case 0x03: return ::new (block) FindBestActionParam;
+    case 0x07: return ::new (block) UpdateParam;
+    case 0x08: return ::new (block) RandomParam;
+    case 0x0a: return ::new (block) TutorialParam;
+    case 0x0b: return ::new (block) DistanceToParam;
+    case 0x0c: return ::new (block) DirectionToParam;
+    case 0x0d: return ::new (block) PushActionParam;
+    case 0x0e: return ::new (block) FindFunctionalObjectParam;
+    case 0x0f: return ::new (block) TreeBreakParam;
+    case 0x10: return ::new (block) FindGoodLocationParam;
+    case 0x11: return ::new (block) IdleForInputParam;
+    case 0x12: return ::new (block) KillObjectParam;
+    case 0x13: return ::new (block) MakeNewCharacterParam;
+    case 0x14: return ::new (block) CallFunctionalTreeParam;
+    case 0x16: return ::new (block) TurnTowardsParam;
+    case 0x17: return ::new (block) PlaySoundParam;
+    case 0x19: return ::new (block) BudgetParam;
+    case 0x1a: return ::new (block) NewRelationshipParam;
+    case 0x1b: return ::new (block) GotoRelativeParam;
+    case 0x1c: return ::new (block) CallNamedTreeParam;
+    case 0x1d: return ::new (block) SetMotiveDeltaParam;
+    case 0x1e: return ::new (block) GosubActionParam;
+    case 0x1f: return ::new (block) SetToNextParam;
+    case 0x20: return ::new (block) TestObjectTypeParam;
+    case 0x21: return ::new (block) Find5WorstMotivesParam;
+    case 0x22: return ::new (block) UIEffectParam;
+    case 0x23: return ::new (block) UserEventParam;
+    case 0x24: return ::new (block) DialogParam;
+    case 0x25: return ::new (block) TestInteractingWithParam;
+    case 0x2a: return ::new (block) CreateObjectParam;
+    case 0x2d: return ::new (block) GotoRoutingSlotParam;
+    case 0x2e: return ::new (block) SnapParam;
+    case 0x30: return ::new (block) KillSoundsParam;
+    case 0x31: return ::new (block) NotifyStackObjectParam;
+    case 0x32: return ::new (block) MakeActionStringParam;
+    case 0x33: return ::new (block) ManageInventoryParam;
+    case 0x69: return ::new (block) AnimateObjParam;
+    case 0x6a: return ::new (block) AnimateSimParam;
+    case 0x6b: return ::new (block) AnimateOverlayParam;
+    case 0x6c: return ::new (block) AnimateStopParam;
+    case 0x6d: return ::new (block) MaterialChangeParam;
+    case 0x6e: return ::new (block) LookAtParam;
+    case 0x6f: return ::new (block) ChangeLightParam;
+    case 0x70: return ::new (block) EffectParam;
+    case 0x71: return ::new (block) SnapIntoParam;
+    case 0x72: return ::new (block) LocoParam;
+    case 0x73: return ::new (block) DebugParam;
+    case 0x74: return ::new (block) NewReachParam;
+    case 0x75: return ::new (block) AgeParam;
+    case 0x76: return ::new (block) ArrayOperationParam;
+    case 0x77: return ::new (block) MessageParam;
+    case 0x78: return ::new (block) RayTraceParam;
+    case 0x79: return ::new (block) ChangeOutfitParam;
+    case 0x7a: return ::new (block) OnTimerParam;
+    case 0x7b: return ::new (block) CinematicParam;
+    case 0x7c: return ::new (block) WantSatisfyParam;
+    case 0x7d: return ::new (block) FollowSimParam;
+    default: return ::new (block) XPrimParam;
+    }
 }
 
-// ----- serialisation -----------------------------------------------------------------------------------
+// ----- base slots & serialisation ----------------------------------------------------------------------
 
-bool XPrimParam::Write(void *stream)
+void XPrimParam::Convert()
 {
-    uint8_t version = VirtualCall<VersionFn, kVersionSlot>(this);
-    // The original pushes the stack slot that held `this` after overwriting its low byte with the version:
-    // the stream's byte slot receives this with the low byte replaced (it only uses the low byte).
-    const uint32_t arg = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this)) & ~0xffu) | version;
-    VirtualCall<StreamPutFn, kStreamByteSlot>(stream, arg);
-    for (uint32_t off = 4; off <= 0x12; off += 2)
-        VirtualCall<StreamPutFn, kStreamWordSlot>(stream, Word(off));
-    return StreamOk(stream);
 }
 
-bool XPrimParam::Read(void *stream, int32_t version)
+uint8_t XPrimParam::GetVersion()
+{
+    return 0;
+}
+
+// Derived constructors (preset mVersion) and slot 1 / slot 3 overrides (defined out-of-line in this TU).
+FindGoodLocationParam::FindGoodLocationParam() { mVersion = 1; }
+TurnTowardsParam::TurnTowardsParam() { mVersion = 1; }
+NewRelationshipParam::NewRelationshipParam() { mVersion = 1; }
+SetToNextParam::SetToNextParam() { mVersion = 1; }
+GotoRoutingSlotParam::GotoRoutingSlotParam() { mVersion = 1; }
+SnapParam::SnapParam() { mVersion = 1; }
+AnimateOverlayParam::AnimateOverlayParam() { mVersion = 1; }
+MaterialChangeParam::MaterialChangeParam() { mVersion = 3; }
+LookAtParam::LookAtParam() { mVersion = 1; }
+SnapIntoParam::SnapIntoParam() { mVersion = 1; }
+
+uint8_t RunPrivateTreeParam::GetVersion() { return 1; }
+uint8_t BudgetParam::GetVersion() { return 1; }
+uint8_t DialogParam::GetVersion() { return 1; }
+uint8_t MakeActionStringParam::GetVersion() { return 4; }
+uint8_t FindGoodLocationParam::GetVersion() { return 1; }
+uint8_t TurnTowardsParam::GetVersion() { return 1; }
+uint8_t NewRelationshipParam::GetVersion() { return 1; }
+uint8_t SetToNextParam::GetVersion() { return 1; }
+uint8_t GotoRoutingSlotParam::GetVersion() { return 1; }
+uint8_t SnapParam::GetVersion() { return 1; }
+uint8_t ManageInventoryParam::GetVersion() { return 2; }
+uint8_t AnimateOverlayParam::GetVersion() { return 1; }
+uint8_t MaterialChangeParam::GetVersion() { return 3; }
+uint8_t LookAtParam::GetVersion() { return 1; }
+uint8_t SnapIntoParam::GetVersion() { return 1; }
+
+bool FindGoodLocationParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool TurnTowardsParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool NewRelationshipParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool SetToNextParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool GotoRoutingSlotParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool SnapParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool ManageInventoryParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool AnimateOverlayParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool MaterialChangeParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool LookAtParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+bool SnapIntoParam::Read(ifaces::cIGZIStream *stream, int32_t version) { return ReadThenConvert(stream, version); }
+
+bool XPrimParam::Write(ifaces::cIGZOStream *stream)
+{
+    stream->SetUint8(GetVersion());
+    for (uint32_t off = 4; off <= 0x12; off += 2) stream->SetSint16(static_cast<int16_t>(Word(off)));
+    return stream->GetError() == 0;
+}
+
+bool XPrimParam::Read(ifaces::cIGZIStream *stream, int32_t version)
 {
     if (version >= static_cast<int32_t>(0xffff8005))
-        VirtualCall<StreamGetFn, kStreamByteSlot>(stream, &mVersion);
+        stream->GetUint8(&mVersion);
     else
         mVersion = 0;
     for (uint32_t off = 4; off <= 0xa; off += 2)
-        VirtualCall<StreamGetFn, kStreamWordSlot>(stream, &Word(off));
+        stream->GetSint16(reinterpret_cast<int16_t *>(&Word(off)));
     if (version >= static_cast<int32_t>(0xffff8003)) {
         for (uint32_t off = 0xc; off <= 0x12; off += 2)
-            VirtualCall<StreamGetFn, kStreamWordSlot>(stream, &Word(off));
+            stream->GetSint16(reinterpret_cast<int16_t *>(&Word(off)));
     } else {
         Dword(0xc) = 0;
         Dword(0x10) = 0;
     }
-    return StreamOk(stream);
+    return stream->GetError() == 0;
 }
 
-bool XPrimParam::ReadRunPrivateTree(void *stream, int32_t version)
+bool XPrimParam::ReadThenConvert(ifaces::cIGZIStream *stream, int32_t version)
 {
-    bool ok = Read(stream, version);
+    bool ok = XPrimParam::Read(stream, version);
+    Convert();
+    return ok;
+}
+
+bool RunPrivateTreeParam::Read(ifaces::cIGZIStream *stream, int32_t version)
+{
+    bool ok = XPrimParam::Read(stream, version);
     if (mVersion < 1) {
         Byte(0x10) &= 1;
         mVersion = 1;
@@ -206,9 +220,9 @@ bool XPrimParam::ReadRunPrivateTree(void *stream, int32_t version)
     return ok;
 }
 
-bool XPrimParam::ReadBudget(void *stream, int32_t version)
+bool BudgetParam::Read(ifaces::cIGZIStream *stream, int32_t version)
 {
-    bool ok = Read(stream, version);
+    bool ok = XPrimParam::Read(stream, version);
     if (mVersion < 1) {
         Word(8) &= 0xfff7;
         mVersion = 1;
@@ -216,9 +230,9 @@ bool XPrimParam::ReadBudget(void *stream, int32_t version)
     return ok;
 }
 
-bool XPrimParam::ReadMakeActionString(void *stream, int32_t version)
+bool MakeActionStringParam::Read(ifaces::cIGZIStream *stream, int32_t version)
 {
-    bool ok = Read(stream, version);
+    bool ok = XPrimParam::Read(stream, version);
     // Four conversion steps, each run for every version below its own number and falling through to the
     // next; the version byte is only set from step 2 on.
     const uint8_t from = mVersion;
@@ -241,9 +255,9 @@ bool XPrimParam::ReadMakeActionString(void *stream, int32_t version)
     return ok;
 }
 
-bool XPrimParam::ReadDialog(void *stream, int32_t version)
+bool DialogParam::Read(ifaces::cIGZIStream *stream, int32_t version)
 {
-    bool ok = Read(stream, version);
+    bool ok = XPrimParam::Read(stream, version);
     if (mVersion < 1) {
         uint8_t c = Byte(6);
         Byte(6) = 0;
@@ -253,18 +267,11 @@ bool XPrimParam::ReadDialog(void *stream, int32_t version)
     return ok;
 }
 
-bool XPrimParam::ReadThenConvert(void *stream, int32_t version)
-{
-    bool ok = Read(stream, version);
-    VirtualCall<ConvertFn, kConvertSlot>(this);
-    return ok;
-}
-
 // ----- conversions (slot 2) ----------------------------------------------------------------------------
 // The classes with a "Version0" variant copy themselves into a temporary of the old layout, then rebuild
-// their operand bytes from it. The temporary's vtable is never used, so a plain copy stands in for it.
+// their operand bytes from it. The temporary's vtable is never used, so a plain XPrimParam copy stands in.
 
-void XPrimParam::ConvertSetToNext()
+void SetToNextParam::Convert()
 {
     if (mVersion < 1) {
         Byte(0xc) &= 0xfc;
@@ -273,18 +280,17 @@ void XPrimParam::ConvertSetToNext()
     }
 }
 
-void XPrimParam::ConvertTurnTowards()
+void TurnTowardsParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         Byte(0xe) = old.Byte(0xc);
         Dword(0xa) = 0;
         mVersion = 1;
     }
 }
 
-void XPrimParam::ConvertFindGoodLocation()
+void FindGoodLocationParam::Convert()
 {
     if (mVersion < 1) {
         Dword(0x10) = 0;
@@ -292,11 +298,10 @@ void XPrimParam::ConvertFindGoodLocation()
     }
 }
 
-void XPrimParam::ConvertGotoRoutingSlot()
+void GotoRoutingSlotParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         Word(0xd) = old.Word(0xb);
         Word(0xf) = old.Word(0xd);
         Byte(0x11) = old.Byte(0xf);
@@ -305,22 +310,20 @@ void XPrimParam::ConvertGotoRoutingSlot()
     }
 }
 
-void XPrimParam::ConvertSnap()
+void SnapParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         Word(0xe) = old.Word(0xc);
         Dword(0xa) = 0;
         mVersion = 1;
     }
 }
 
-void XPrimParam::ConvertAnimateOverlay()
+void AnimateOverlayParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         Byte(0xe) = old.Byte(0xe);
         Byte(0xf) = old.Byte(0x10);
         Word(0x10) = 0;
@@ -328,18 +331,17 @@ void XPrimParam::ConvertAnimateOverlay()
     }
 }
 
-void XPrimParam::ConvertSnapInto()
+void SnapIntoParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         Byte(0xf) = old.Byte(0xd);
         Dword(0xb) = 0;
         mVersion = 1;
     }
 }
 
-void XPrimParam::ConvertMaterialChange()
+void MaterialChangeParam::Convert()
 {
     const uint8_t from = mVersion;
     if (from < 1) {
@@ -356,11 +358,10 @@ void XPrimParam::ConvertMaterialChange()
     }
 }
 
-void XPrimParam::ConvertLookAt()
+void LookAtParam::Convert()
 {
     if (mVersion < 1) {
-        XPrimParam old;
-        old.CopyConstruct(*this);
+        const XPrimParam old(*this);
         const int32_t half = static_cast<int16_t>(old.Word(8)) / 2;
         Byte(8) = static_cast<uint8_t>(half);
         Byte(9) = static_cast<uint8_t>(half);
@@ -369,7 +370,7 @@ void XPrimParam::ConvertLookAt()
     }
 }
 
-void XPrimParam::ConvertManageInventory()
+void ManageInventoryParam::Convert()
 {
     const uint8_t from = mVersion;
     if (from < 1) {
@@ -391,11 +392,10 @@ void XPrimParam::ConvertManageInventory()
     mVersion = 2;
 }
 
-void XPrimParam::ConvertNewRelationship()
+void NewRelationshipParam::Convert()
 {
     if (mVersion >= 1) return;
-    XPrimParam old;
-    old.CopyConstruct(*this);
+    const XPrimParam old(*this);
     // Flags: bit 2 of byte +5 copies old +6 bit 2, bit 1 copies old +6 bit 1.
     if (old.Byte(6) & 4) Byte(5) |= 4;
     else Byte(5) &= 0xfb;
@@ -450,4 +450,91 @@ void XPrimParam::ConvertNewRelationship()
     Byte(0xc) = old.Byte(8);
     Word(0xd) = old.Word(0xa);
     mVersion = 1;
+}
+
+// ----- hook-table adapters (qualified calls; never virtual dispatch on the hooked slot) ----------------
+
+bool __fastcall XPrimParamAdapters::Write(XPrimParam *self, void *, ifaces::cIGZOStream *stream)
+{
+    [[msvc::forceinline_calls]] return self->XPrimParam::Write(stream);
+}
+
+bool __fastcall XPrimParamAdapters::Read(XPrimParam *self, void *, ifaces::cIGZIStream *stream, int32_t version)
+{
+    [[msvc::forceinline_calls]] return self->XPrimParam::Read(stream, version);
+}
+
+bool __fastcall XPrimParamAdapters::ReadRunPrivateTree(RunPrivateTreeParam *self, void *, ifaces::cIGZIStream *stream, int32_t version)
+{
+    [[msvc::forceinline_calls]] return self->RunPrivateTreeParam::Read(stream, version);
+}
+
+bool __fastcall XPrimParamAdapters::ReadBudget(BudgetParam *self, void *, ifaces::cIGZIStream *stream, int32_t version)
+{
+    [[msvc::forceinline_calls]] return self->BudgetParam::Read(stream, version);
+}
+
+bool __fastcall XPrimParamAdapters::ReadMakeActionString(MakeActionStringParam *self, void *, ifaces::cIGZIStream *stream, int32_t version)
+{
+    [[msvc::forceinline_calls]] return self->MakeActionStringParam::Read(stream, version);
+}
+
+bool __fastcall XPrimParamAdapters::ReadDialog(DialogParam *self, void *, ifaces::cIGZIStream *stream, int32_t version)
+{
+    [[msvc::forceinline_calls]] return self->DialogParam::Read(stream, version);
+}
+
+void __fastcall XPrimParamAdapters::ConvertSetToNext(SetToNextParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->SetToNextParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertTurnTowards(TurnTowardsParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->TurnTowardsParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertNewRelationship(NewRelationshipParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->NewRelationshipParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertFindGoodLocation(FindGoodLocationParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->FindGoodLocationParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertGotoRoutingSlot(GotoRoutingSlotParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->GotoRoutingSlotParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertSnap(SnapParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->SnapParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertAnimateOverlay(AnimateOverlayParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->AnimateOverlayParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertMaterialChange(MaterialChangeParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->MaterialChangeParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertLookAt(LookAtParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->LookAtParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertManageInventory(ManageInventoryParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->ManageInventoryParam::Convert();
+}
+
+void __fastcall XPrimParamAdapters::ConvertSnapInto(SnapIntoParam *self, void *)
+{
+    [[msvc::forceinline_calls]] self->SnapIntoParam::Convert();
 }

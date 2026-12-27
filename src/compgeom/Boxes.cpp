@@ -29,6 +29,12 @@ void BoundBox::Extend(const Vec3 &p)
     max.z = std::max(max.z, forMax.z);
 }
 
+void BoundBox::SetAround(const Vec3 &centre, const Vec3 &half)
+{
+    min = {centre.x - half.x, centre.y - half.y, centre.z - half.z};
+    max = {centre.x + half.x, centre.y + half.y, centre.z + half.z};
+}
+
 bool BoundBox::Contains(const BoundBox &other) const
 {
     // 0x19d2f0: comiss + ja per pair; an unordered pair (a NaN) does not branch.
@@ -38,6 +44,18 @@ bool BoundBox::Contains(const BoundBox &other) const
     if (other.max.x > max.x) return false;
     if (other.max.y > max.y) return false;
     if (other.max.z > max.z) return false;
+    return true;
+}
+
+bool BoundBox::Contains(const Vec3 &p) const
+{
+    // 0x19d340: comiss + ja per pair; an unordered pair (a NaN) does not branch.
+    if (min.x > p.x) return false;
+    if (min.y > p.y) return false;
+    if (min.z > p.z) return false;
+    if (p.x > max.x) return false;
+    if (p.y > max.y) return false;
+    if (p.z > max.z) return false;
     return true;
 }
 

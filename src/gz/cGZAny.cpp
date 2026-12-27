@@ -2,24 +2,20 @@
 // want tree manager's translation unit (0x551xxx-0x557xxx): code built for speed. See gz/cGZAny.h.
 #include "gz/cGZAny.h"
 
-#include "game/game.h"
-#include "game/vtable.h"
-#include "ifaces/cIGZAny.h"
-
 #include <new>
 
-void *cGZAny::DeletingDestructor(uint32_t flags)
-{
-    mVTable = gzany::AnyVTable();
-    if (flags & 1) ::operator delete(this, sizeof(*this));
-    return this;
-}
+// Our compiler's tables under the C names gz/cGZAny.h and gz/cIGZAny.h declare.
+#pragma comment(linker, "/alternatename:_ts2_cIGZAny_vftable=??_7cIGZAny@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyUint32_vftable=??_7AnyUint32@gz@@6B@")
+#pragma comment(linker, "/alternatename:_ts2_AnyBoolean_vftable=??_7AnyBoolean@gz@@6B@")
 
-void *cGZAny::ValueDeletingDestructor(uint32_t flags)
+// The interface's destructor: by the time slot 0 of cIGZAny's own table runs, a derived destructor has already run,
+// so this is the base's (its vtable stored) and the 4 bytes freed.
+cIGZAny *__fastcall cIGZAnyAdapters::DeletingDestructor(cIGZAny *self, void *, uint32_t flags)
 {
-    mVTable = gzany::AnyVTable();
-    if (flags & 1) ::operator delete(this, 8);
-    return this;
+    self->cIGZAny::~cIGZAny();
+    if (flags & 1) ::operator delete(self, sizeof(cIGZAny));
+    return self;
 }
 
 namespace gz {

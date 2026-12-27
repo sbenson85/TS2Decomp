@@ -29,6 +29,7 @@
 //       around it compared.
 //   SG_LightMapManagerBlend  BlendImage 0x2c7570 on image fakes: with and without pixels on either side, a null source,
 //       a destination pitch that differs, t at 0, 1, NaN, out of range and at the rounding ties of t * 255.
+//   SG_LightMapManagerBlendPixels  the pixel blend 0xb3c6c0 on raw buffers: sizes, pitches with slack, alpha bytes.
 //   SG_LightMapManagerHeight  the wall face height 0x2c6f20 on the world's keys: its result's bits and its calls.
 //
 // Stood in on both sides (code patches over the image's functions, which our code calls through OriginalFunction or as
@@ -40,7 +41,8 @@
 // the detail level), the COM director 0x1ae18d (slot 3 hands out image fakes, class 0x1c4a276c, and texture fakes,
 // class 0x2a956dad, from pools), the catalog tests 0x7ef8e0 / 0x7ef7b0 (and ours), RZMemory's Malloc / Free, the game's
 // operator new / delete / free and malloc 0x8252b1 / free 0x831a54 (to ours, so the original's blocks are counted and
-// normalised like ours). The image library's blend 0xb3c6c0 runs for real on both sides.
+// normalised like ours). The pixel blend is the original's 0xb3c6c0 on its side and BlendPixels on ours (also
+// tested directly in SG_LightMapManagerBlendPixels).
 // Image fakes: Init (slot 6) sets the size (noted and clamped past 64) and a pitch of 4 * width, or one texel more one
 // time in 8, and fills the pixel arena with noise; Fill / FillOpaque (18 / 17) fill pitch / 4 * height words from the
 // colour's bits, uniform, with noise or with low noise; LevelData / LevelDataConst (9 / 8) give the arena; HasPixels,
@@ -48,10 +50,12 @@
 // Cells: the framework 0x10c9378 (GetSystemService hands out the message server and the settings manager fakes, or no
 // settings), the message server cache 0x10f519c, the allocator service 0x10c95d4 / guard 0x10c95d8 (the settings key's
 // string), lmReserveBorderTiles' value 0xffd8e8, the texture manager 0x10f8f94 (a fake: AddRefId / ReleaseId, slots 18 /
-// 19, noted; Add, 20, keeps the texture and answers its id; GetTexture, 23, the texture), GetCachedSingleton's 0x10cc288
-// (slot 22: the changes fake, whose slot 20 gives the target fake, slot 6), GetCachedSlot23's 0x10cc2a8 (the clock fake:
+// 19, noted; Add, 20, keeps the texture and answers its id; GetTexture, 23, the texture), TSGlobals's 0x10cc288
+// (slot 22: the changes fake, whose slot 20 gives the target fake, slot 6), GetGameStateController's 0x10cc2a8 (the clock fake:
 // slot 5 the clock id, or another one time in 6) and the world DB 0x10cc45c.
 // The kernel reads mm7 unset (src/sg/cLightMapManager.cpp): mm7 is cleared before the original's kernel and slot 10.
+#include "sg/RoofFaces.h"
+#include "rz/StaticGetters2.h"
 #include "sgfx.h"
 
 #include "code_patch.h"
@@ -64,6 +68,7 @@
 #include "sg/cLightMapManager.h"
 #include "world/WorldCatalog.h"
 #include "world/WorldHeights.h"
+#include "world/WorldStructureQueries.h"
 
 #include <array>
 #include <bit>
@@ -138,13 +143,13 @@ constexpr At kOptionsAt[] = {{21, {0, Ret::Int, true, "Detail", ""}}};
 constexpr auto kOptionsSlots = Table<22>(kOptionsAt);
 constexpr drawfx::Iface kOptions{"Options", 22, kOptionsSlots.data(), false, drawfx::kTestTable};
 
-// GetCachedSlot23's object: 5 the clock id.
+// GetGameStateController's object: 5 the clock id.
 constexpr At kClockAt[] = {{5, {0, Ret::Int, true, "Clock", ""}}};
 constexpr auto kClockSlots = Table<6>(kClockAt);
 constexpr drawfx::Iface kClock{"Clock", 6, kClockSlots.data(), false, drawfx::kTestTable};
 
 // cITSGlobals: 22 the field at +0x58.
-constexpr At kGlobalsAt[] = {{22, {0, Ret::Int, true, "GetField58", ""}}};
+constexpr At kGlobalsAt[] = {{22, {0, Ret::Int, true, "GetConfigurationChangeManager", ""}}};
 constexpr auto kGlobalsSlots = Table<23>(kGlobalsAt);
 constexpr drawfx::Iface kGlobals{"TSGlobals", 23, kGlobalsSlots.data(), false, drawfx::kTestTable};
 
@@ -608,20 +613,20 @@ double __cdecl StandGround(const nTSWorld::WorldPoint *point)
 }
 
 struct Stands {
-    shape::CodePatch border{0x7f2340u, shape::CodeOf(&StandBorder)};
+    shape::StandIn border{0x7f2340u, &worldstructure::RoomBehindWall, &StandBorder};
     shape::StandIn readBool{0xaf7110u, &nGZSceneGraph::ReadBoolProperty, &StandReadBool};
     shape::StandIn readFloat{0xaf7190u, &nGZSceneGraph::ReadFloatProperty, &StandReadFloat};
     shape::StandIn readInt{0xaf7210u, &nGZSceneGraph::ReadIntProperty, &StandReadInt};
-    shape::CodePatch world{0x20e0b2u, shape::CodeOf(&StandWorld)};
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&StandSystem)};
-    shape::CodePatch options{0x20df9au, shape::CodeOf(&StandOptions)};
-    shape::CodePatch wallFlag{0x7e2050u, shape::CodeOf(&StandWallFlag)};
+    shape::StandIn world{0x20e0b2u, &GetWorldDB, &StandWorld};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandSystem)};
+    shape::StandIn options{0x20df9au, &GetCachedSimulator, &StandOptions};
+    shape::StandIn wallFlag{0x7e2050u, &worldheights::SegmentOnDeckFoundation, &StandWallFlag};
     shape::StandIn ground{0x7e4680u, &worldheights::GroundHeightAt, &StandGround};
-    shape::StandIn com{0x1ae18du, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18du, &GZCOM, &StandCom};
     shape::CodePatch crtMalloc{0x8252b1u, shape::CodeOf(&CrtMalloc)};
     shape::CodePatch crtFree{0x831a54u, shape::CodeOf(&CrtFree)};
-    shape::CodePatch partitions{0x20de97u, shape::CodeOf(&StandPartitions)};
-    shape::StandIn slot80{0x7ef8e0u, &worldcatalog::Slot80Is2, &StandSlot80Is2};
+    shape::StandIn partitions{0x20de97u, &GetWallPartitions, &StandPartitions};
+    shape::StandIn slot80{0x7ef8e0u, &worldcatalog::HasGraphRole2, &StandSlot80Is2};
     shape::StandIn kind3{0x7ef7b0u, &worldcatalog::IsKind3, &StandIsKind3};
     shape::StandIn rzMalloc{0x1be3b0u, &RZMemory::Malloc, &TestRzMalloc};
     shape::StandIn rzFree{0x1be3a1u, &RZMemory::Free, &TestRzFree};
@@ -1352,7 +1357,7 @@ DIFF_TEST(SG_LightMapManagerKernel, 0x2c6890)
 // Verifies BlendImage 0x2c7570: two pool images with random sizes, pitches and texels; a null source, either without
 // pixels (the destination then made to the source's size by Init), a destination whose pitch doesn't fit; t at 0, 1,
 // halves, out of range, NaN and the alpha's rounding ties ((k + 0.5) / 255 and their neighbours). The image library's
-// blend 0xb3c6c0 runs for real on both sides; every handed-out image's arena is hashed after.
+// blend is the original's 0xb3c6c0 on its side, BlendPixels on ours; every handed-out image's arena is hashed after.
 DIFF_TEST(SG_LightMapManagerBlend, 0x2c7570)
 {
     const auto blend = ctx.Original<void(__cdecl *)(void *, void *, float)>(0x2c7570);
@@ -1392,6 +1397,46 @@ DIFF_TEST(SG_LightMapManagerBlend, 0x2c7570)
             NotePixels("blended");
             ++ctx.cases;
         });
+}
+
+// Verifies the pixel blend 0xb3c6c0 (stdcall, ret 0x1c) directly: random sizes 1-70 x 1-12, pitches with slack on
+// either side (the slack and a row past the end compared too), texels random, at the extremes (0 / 255 against each
+// other) or equal; the alpha at 0, 1, 127, 128 (where the widened factor's rounding starts), 129, 254, 255, with high
+// bits that only the low byte survives (256, -1, 0x80000000 as NearInt gives for NaN) and random.
+DIFF_TEST(SG_LightMapManagerBlendPixels, 0xb3c6c0)
+{
+    using BlendFn = void(__stdcall *)(uint8_t *, int32_t, const uint8_t *, int32_t, int32_t, int32_t, int32_t);
+    const auto blend = ctx.Original<BlendFn>(0xb3c6c0);
+    constexpr int32_t kMaxW = 70, kMaxH = 12, kMaxPitch = (kMaxW + 3) * 4;
+    constexpr unsigned kBytes = kMaxPitch * (kMaxH + 1);
+    static uint8_t src[kBytes], srcCopy[kBytes], theirs[kBytes], ours[kBytes];
+    static const int32_t kAlphas[] = {0, 1, 127, 128, 129, 254, 255, 256, 0x17f, -1, int32_t(0x80000000), 0x180};
+    std::mt19937 rng(0xb3c6c0);
+    for (unsigned call = 0; call < 6000; ++call) {
+        const int32_t w = int32_t(1 + rng() % kMaxW), h = int32_t(1 + rng() % kMaxH);
+        const int32_t srcPitch = (w + int32_t(rng() % 4)) * 4, dstPitch = (w + int32_t(rng() % 4)) * 4;
+        const int32_t alpha = rng() % 2 ? kAlphas[rng() % std::size(kAlphas)] : int32_t(rng());
+        const unsigned shape = rng() % 4;
+        for (unsigned i = 0; i < kBytes; ++i) {
+            const uint8_t d = uint8_t(rng());
+            uint8_t s = uint8_t(rng());
+            theirs[i] = ours[i] = shape == 1 ? uint8_t(rng() % 2 ? 0xff : 0) : d;
+            if (shape == 1) s = uint8_t(rng() % 2 ? 0xff : 0);
+            if (shape == 2) s = theirs[i];
+            src[i] = srcCopy[i] = s;
+        }
+        blend(theirs, dstPitch, src, srcPitch, w, h, alpha);
+        cLightMapManager::BlendPixels(ours, dstPitch, src, srcPitch, w, h, alpha);
+        ++ctx.cases;
+        if (std::memcmp(theirs, ours, kBytes) != 0 || std::memcmp(src, srcCopy, kBytes) != 0) {
+            unsigned at = 0;
+            while (at < kBytes && theirs[at] == ours[at]) ++at;
+            ctx.Fail("call %u: %dx%d, pitches %d / %d, alpha %d, shape %u: first difference at byte %u (%02x / %02x)",
+                     call, w, h, srcPitch, dstPitch, alpha, shape, at, at < kBytes ? theirs[at] : 0,
+                     at < kBytes ? ours[at] : 0);
+            return;
+        }
+    }
 }
 
 // Verifies Blend 0x2c8280 (thiscall on dst, ret 8) on groups the manager never makes: each of the four destination

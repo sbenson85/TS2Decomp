@@ -4,7 +4,7 @@
 // new and the constructor 0x90f626 (even seeds; the game's vtables), ours by cGZFontSys::Create or the constructor's
 // adapter (our vtables). Every slot is called through the object's vtable (the generated interface: cIGZFontSys at +0,
 // cIGZSystemService at +4), so the original side runs the game's slot functions and ours our members. The world:
-// - the COM director (GetDirectorFrameworkObject 0x1ae18d stood in on both sides) hands out cIGZFont fakes from a pool
+// - the COM director (GZCOM 0x1ae18d stood in on both sides) hands out cIGZFont fakes from a pool
 //   (class 0x1aa404ac; on some calls it fails with a word whose low byte is 0, and the font is then made by hand: the
 //   constructor 0x90a7db over a fresh block on the original side and cGZFont::Create on ours, both stood in to answer
 //   the next fake);
@@ -89,8 +89,8 @@ constexpr uint32_t kCreator = 0x909fd2, kConstructor = 0x90f626, kDestructor = 0
 constexpr uint32_t kObjectTag = 0x0c000000;
 constexpr uint32_t kPoolFonts = 56, kExternalFonts = 8, kAllFonts = kPoolFonts + kExternalFonts;
 constexpr uint32_t kGameVTable = 0xe50968, kGameVTable2 = 0xe509d0;
-constexpr uint32_t kPatternCell[4] = {0x10618b0, 0x10618b4, 0x10618b8, 0x10618bc};
-const char *const kPatterns[4] = {"*.ttf", "*.fon", "*.otf", "*.ttc"};
+// Image data cells 0x10618b0..0x10618bc hold these four patterns in .data; read them from the image as-is.
+const char *const kPatterns[4] = {"*.tt?", "*.pfb", "*.mxf", "*.otf"};
 
 drawfx::Fake gCom, gRenderer, gRenderer2, gFonts[kAllFonts];
 
@@ -513,8 +513,6 @@ std::string PickNames(std::mt19937 &rng)
 // One side: the object made by the side's creator, then the case's steps.
 void RunSide(bool ours, uint32_t seed)
 {
-    drawfx::Cells cells;
-    for (unsigned i = 0; i < 4; ++i) cells.Set(kPatternCell[i], static_cast<const void *>(kPatterns[i]));
     drawfx::gLog.reserve(1 << 15);
     std::mt19937 rng(seed);
     difftest::AllocationCounter heap;
@@ -587,7 +585,7 @@ void RunSide(bool ours, uint32_t seed)
             FontSysString dir(rng() % 3 == 0 ? "" : kDirs[rng() % 3]);
             drawfx::Note("addFontDirectory", sys->AddFontDirectory(I(dir)));
         } else if (pick < 26) {
-            drawfx::Note("vf16", sys->vf16(rng()));
+            drawfx::Note("vf16", sys->UnidentifiedSlot16(rng()));
         } else if (pick < 27) {
             FontSysString name(rng() % 2 ? Upper(kFamilies[rng() % 6], rng).c_str() : "Nothing");
             drawfx::Note("removeFamily", sys->RemoveFamily(I(name)));
@@ -613,12 +611,24 @@ void RunSide(bool ours, uint32_t seed)
             FontSysString name(rng() % 2 ? kAliasNames[rng() % 6] : kFamilies[rng() % 6]);
             FontSysString alias(Upper(kAliasNames[rng() % 6], rng).c_str());
             drawfx::Note("addAlias", sys->AddAlias(I(name), I(alias)));
+            // Read back at once: a name with several aliases is otherwise rare.
+            cIGZString *none[8] = {};
+            const uint32_t n = (std::min)(sys->GetAliases(I(name), none, 8), 8u);
+            FontSysString strings[8];
+            cIGZString *out[8] = {};
+            for (uint32_t i = 0; i < n; ++i) out[i] = strings[i].s.AsInterface();
+            sys->GetAliases(I(name), out, n);
+            drawfx::Call c;
+            c.note = "addedAliases";
+            c.words = {n};
+            for (uint32_t i = 0; i < n; ++i) c.text += strings[i].s.mString + '';
+            drawfx::gLog.push_back(std::move(c));
         } else if (pick < 31) {
             FontSysString name(rng() % 2 ? kAliasNames[rng() % 6] : kFamilies[rng() % 6]);
             switch (rng() % 3) {
             case 0: {
-                // GetAliases writes `count` strings (a count past the aliases reads past their vector: the original's
-                // bug), so it is first asked into nothing.
+                // Narrowing (0x910148): a count past the aliases makes the original read past their vector (the port stops at
+                // the last alias), so GetAliases is first asked into nothing and `count` stays within them.
                 cIGZString *none[8] = {};
                 const uint32_t n = sys->GetAliases(I(name), none, 8);
                 const uint32_t count = n ? 1 + rng() % n : 0;
@@ -726,7 +736,7 @@ void RunCase(difftest::Context &ctx, uint32_t seed, bool &ok)
 // The stand-ins of the world, for the scope of a test.
 struct World {
     impfx::Imports imp;
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
     shape::StandIn exists{0x1c1242, &cRZFile::PathExists, &StandPathExists};
     shape::StandIn convertBytes{0x1afc9d, &ConvertBytesToString, &StandConvertBytes};
     shape::StandIn convertString{0x1b025d, &RZText::ConvertStringToString, &StandConvertString};
@@ -788,8 +798,6 @@ DIFF_TEST(GZFontSys_Construct, 0x90f626)
         std::mt19937 rng(seed);
         for (auto &x : a) x = uint8_t(rng());
         std::memcpy(b, a, sizeof(a));
-        drawfx::Cells cells;
-        for (unsigned i = 0; i < 4; ++i) cells.Set(kPatternCell[i], static_cast<const void *>(kPatterns[i]));
         difftest::AllocationCounter heap;
         void *const ra = original(a);
         const int blocksA = int(heap.Blocks());
@@ -847,8 +855,6 @@ DIFF_TEST(GZFontSys_SetDefaultFace, 0x910a9d)
     const auto setFace = ctx.Original<bool(__thiscall *)(void *, int, const cIGZString *)>(0x910a9d);
     static uint8_t a[cGZFontSys::kSize], b[cGZFontSys::kSize];
     for (uint32_t seed = 0; seed < 200; ++seed) {
-        drawfx::Cells cells;
-        for (unsigned i = 0; i < 4; ++i) cells.Set(kPatternCell[i], static_cast<const void *>(kPatterns[i]));
         std::mt19937 rng(seed);
         difftest::AllocationCounter heap;
         construct(a);

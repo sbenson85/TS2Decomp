@@ -2,16 +2,16 @@
 
 #include <new>
 
-namespace nGZSceneGraph::node_copies {
+namespace nGZSceneGraph {
 
-cCompositionTreeNode *__fastcall ConstructCompositionTreeNode(void *memory, void *)
+cCompositionTreeNode *__fastcall SGNodeCopiesAdapters::ConstructCompositionTreeNode(void *memory, void *)
 {
     return ::new (memory) cCompositionTreeNode;
 }
 
-cTransformNode *__fastcall ConstructTransformNode(void *memory, void *)
+cTransformNode *__fastcall SGNodeCopiesAdapters::ConstructTransformNode(void *memory, void *)
 {
     return ::new (memory) cTransformNode;
 }
 
-} // namespace nGZSceneGraph::node_copies
+} // namespace nGZSceneGraph

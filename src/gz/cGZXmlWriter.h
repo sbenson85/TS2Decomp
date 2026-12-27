@@ -15,9 +15,11 @@
 //
 // ORIGINAL-BUG: Release (shared by all three) destroys the object as a cGZXmlWriter and frees 0x18 bytes, whatever the
 // class: the buffer writer's string buffer and the file writer's stream reference are never released. Ours does the
-// same (the base's destructor is not virtual, as the original's).
+// same (the base's destructor is not virtual, as the original's), but frees the block without a size.
+#include "gz/cIGZFile.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
+#include "gz/cRZAutoRefCount.h"
 #include "rz/cRZString.h"
 
 #include <cstddef>
@@ -150,7 +152,7 @@ static_assert(offsetof(cGZXmlBufferWriter, mText) == 0x1c, "cGZXmlBufferWriter l
 class cGZXmlFileWriter : public cGZXmlWriter, public cIGZXmlFileWriter {
 public:
     static constexpr uint32_t kSize = 0x20;
-    // The stream is a cIGZFile (SetStream takes it as a cIGZUnknown); Write calls its Write, slot 16.
+    // The stream is a cIGZFile (SetStream takes it as a cIGZUnknown and never queries it); Write calls its Write, slot 16.
     static constexpr int kStreamWriteSlot = 16;
 
     cGZXmlFileWriter();  // 0x9c518f (indenting on, no stream)
@@ -165,7 +167,8 @@ public:
     bool Write(const char *text, uint32_t length) override;
     void SetStream(cIGZUnknown *stream, bool indent) override; // 0x9c56d2
 
-    cIGZUnknown *mStream;  // 0x1c counted (RZUnknownSlot::Assign)
+    // 0x1c: counted. Never released: no destructor of the file writer runs (see ORIGINAL-BUG above).
+    cRZAutoRefCount<cIGZFile> mStream;
 };
 
 static_assert(sizeof(cGZXmlFileWriter) == cGZXmlFileWriter::kSize, "cGZXmlFileWriter size");
@@ -181,34 +184,3 @@ struct cGZXmlWriterAdapters {
     static cGZXmlBufferWriter *__fastcall ConstructBufferWriter(void *memory, void *edx);
     static cGZXmlFileWriter *__fastcall ConstructFileWriter(void *memory, void *edx);
 };
-
-// The game's strings the writer emits (RVAs of their bytes).
-namespace gzxml {
-constexpr uint32_t kOpenTag = 0xdcb1bc;          // "<"
-constexpr uint32_t kCloseTag = 0xdcb1c0;         // ">"
-constexpr uint32_t kCloseEmptyTag = 0xdcb204;    // "/>"
-constexpr uint32_t kOpenEndTag = 0xe61768;       // "</"
-constexpr uint32_t kOpenPI = 0xe6176c;           // "<?"
-constexpr uint32_t kClosePI = 0xe61764;          // "?>"
-constexpr uint32_t kOpenCData = 0xda4eb0;        // "<![CDATA["
-constexpr uint32_t kCloseCData = 0xda4ebc;       // "]]>"
-constexpr uint32_t kOpenComment = 0xe61770;      // "<!-- "
-constexpr uint32_t kCloseComment = 0xe61778;     // " -->"
-constexpr uint32_t kSpace = 0xda4ca4;            // " "
-constexpr uint32_t kEqualsQuote = 0xe4a088;      // "=\""
-constexpr uint32_t kQuote = 0xda296c;            // "\""
-constexpr uint32_t kQuotEntity = 0xe4a080;       // "&quot;"
-constexpr uint32_t kAposEntity = 0xe4a078;       // "&apos;"
-constexpr uint32_t kGtEntity = 0xe4a070;         // "&gt;"
-constexpr uint32_t kLtEntity = 0xe4a068;         // "&lt;"
-constexpr uint32_t kAmpEntity = 0xe4a060;        // "&amp;"
-// A new line and 64 spaces (0xe61721 the spaces alone), then its NUL. ORIGINAL-BUG: the indent is written in chunks
-// of up to 0x41 spaces, so an indent of 0x41 or more also writes the NUL after the spaces.
-constexpr uint32_t kNewlineIndent = 0xe61720;
-constexpr uint32_t kIndentSpaces = 0xe61721;
-constexpr uint32_t kXmlTarget = 0xda9c30;        // the declaration's target
-constexpr uint32_t kVersionName = 0xdbc1a4;
-constexpr uint32_t kVersionValue = 0xe61780;
-constexpr uint32_t kEncodingName = 0xe61784;
-constexpr uint32_t kEncodingValue = 0xda2604;
-} // namespace gzxml

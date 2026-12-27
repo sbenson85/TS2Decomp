@@ -55,6 +55,14 @@ void cWallLayer::SetHalf(int32_t key, int32_t which, const uint16_t *value)
     else if (which == 1) second = (second & 0xffff0000u) | *value;
 }
 
+void cWallLayer::Set(int32_t key, const uint32_t *value)
+{
+    // ORIGINAL-BUG: the original stores an uninitialised stack word as the halves. The wall and fence layers set both
+    // halves right after; the unnamed-wall layer never sets or reads them, but Write saves them (stack bytes in the
+    // original's saves, zero in ours; nothing reads them back), so ours clears them.
+    mEntries[key] = {*value, 0};
+}
+
 bool cWallLayer::Has(int32_t key) { return mEntries.find(key) != mEntries.end(); }
 
 uint16_t cWallLayer::Half(int32_t key, int32_t which)
@@ -150,5 +158,6 @@ void __fastcall cWallLayerAdapters::SetHalf(Self *self, void *, int32_t key, int
 bool __fastcall cWallLayerAdapters::Has(Self *self, void *, int32_t key) { return self->Has(key); }
 uint16_t __fastcall cWallLayerAdapters::Half(Self *self, void *, int32_t key, int32_t which) { return self->Half(key, which); }
 uint32_t __fastcall cWallLayerAdapters::First(Self *self, void *, int32_t key) { return self->First(key); }
+void __fastcall cWallLayerAdapters::Set(Self *self, void *, int32_t key, const uint32_t *value) { self->Set(key, value); }
 
 } // namespace nTSWorld

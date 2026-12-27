@@ -34,10 +34,10 @@ struct Grid {
     {
         Shape shape;
         shape.lightable = true;
-        cFloorColorGrid::Construct(st.bytes, nullptr);
+        new (st.bytes) cFloorColorGrid;
         floorfx::Fill(*st.Get(), seed, shape);
     }
-    ~Grid() { cFloorColorGrid::Destroy(st.Get(), nullptr); }
+    ~Grid() { st.Get()->cFloorColorGrid::~cFloorColorGrid(); }
     cFloorColorGrid &operator*() { return *st.Get(); }
 };
 

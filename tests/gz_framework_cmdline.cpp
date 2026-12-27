@@ -4,6 +4,7 @@
 // on three routes: the original on an object from the original base constructor 0x141d76; the hook's adapter on such an
 // object; our member on an object from our constructor. The lock's vtable is a recording copy on each object.
 #include "difftest.h"
+#include "shape.h"
 #include "game/game.h"
 #include "gz/FrameworkShape.h"
 #include "rz/cRZCmdLine.h"
@@ -95,10 +96,10 @@ void Build(difftest::Context &ctx, Framework &f, bool ours, uint32_t fill)
     if (ours) gz::cGZFrameworkAdapters::Construct(f.memory, nullptr);
     else ctx.Original<void *(__thiscall *)(void *)>(0x141d76)(f.memory);
     auto *lock = reinterpret_cast<cRZCriticalSection *>(static_cast<char *>(f.memory) + 0xf4);
-    std::memcpy(f.lockVt, lock->mVTable, sizeof(void *) * 7);
+    std::memcpy(f.lockVt, shape::VTableAt(lock, 0), sizeof(void *) * 7);
     f.lockVt[1] = reinterpret_cast<void *>(&LockRec);
     f.lockVt[2] = reinterpret_cast<void *>(&UnlockRec);
-    lock->mVTable = f.lockVt;
+    shape::VTableAt(lock, 0) = f.lockVt;
 }
 
 // The module path the program-path step reads (GetModuleFileNameW through the image's cached pointer, narrow fallback).

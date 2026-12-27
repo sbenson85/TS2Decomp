@@ -5,7 +5,7 @@
 // The world is stand-ins on both sides (shape::StandIn: the image's function and ours): the ini file cTSIniFile
 // (constructor 0xcb2a20, destructor 0xcb2cc0, HasSectionPrefixed 0xcb30f0, SectionWalk 0xcb2d00: scripted sections
 // whose walk calls the callback it is given with scripted lines), cRZFile::PathExists 0x1c1242, cRZVersion (0x1c98ab,
-// GetFileVersion 0x1c9b6d, 0x1c9901), GetDirectorFrameworkObject 0x1ae18d (a COM double whose AddLibrary, slot 5,
+// GetFileVersion 0x1c9b6d, 0x1c9901), GZCOM 0x1ae18d (a COM double whose AddLibrary, slot 5,
 // answers from the script), the option getter 0x1d0c00, CombinePathString 0x1c17bd and cRZFileName (0x1c7ef4,
 // 0x1c0eb2: the real one completes relative paths from the working directory, an import). Every call is logged with
 // the texts of its string arguments. The cRZString helpers (copy, lower case, the comparisons through the strings'
@@ -17,6 +17,7 @@
 // compared beyond the state.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cIGZString.h"
 #include "rz/cRZString.h"
@@ -210,7 +211,7 @@ struct {
 } gDirector{gDirectorVt};
 void *__cdecl FakeDirectorObject()
 {
-    Log("GetDirectorFrameworkObject");
+    Log("GZCOM");
     return &gDirector;
 }
 
@@ -231,7 +232,7 @@ std::string StringWords(const uint8_t *s)
 {
     const cRZString *str = reinterpret_cast<const cRZString *>(s);
     char b[64];
-    std::snprintf(b, sizeof(b), "%s/%u", str->mVTable == GameAddress<void>(cRZString::kVTable) ? "vt" : "vt?", str->mRefCount);
+    std::snprintf(b, sizeof(b), "%s/%u", vtpair::IsTable(str->mVTable, 0xd9b470) ? "vt" : "vt?", str->mRefCount);
     return "\"" + str->mString + "\" " + b;
 }
 
@@ -440,19 +441,19 @@ std::string Run(difftest::Context &ctx, bool ours, void *list, const Call &c)
 struct World {
     shape::CodePatch gameNew{kGameNew, reinterpret_cast<const void *>(&GameNew)};
     shape::CodePatch gameDelete{kGameSizedDelete, reinterpret_cast<const void *>(&GameDelete)};
-    shape::StandIn iniConstruct{0xcb2a20, &cTSIniFile::Construct, &IniConstruct};
-    shape::StandIn iniDestruct{0xcb2cc0, &cTSIniFile::Destruct, &IniDestruct};
-    shape::StandIn iniHas{0xcb30f0, &cTSIniFile::HasSectionPrefixed, &IniHas};
-    shape::StandIn iniWalk{0xcb2d00, &cTSIniFile::SectionWalk, &IniWalk};
+    shape::StandIn iniConstruct{0xcb2a20, const_cast<uint8_t *>(&cTSIniFile_Constructor), &IniConstruct};
+    shape::StandIn iniDestruct{0xcb2cc0, const_cast<uint8_t *>(&cTSIniFile_Destructor), &IniDestruct};
+    shape::StandIn iniHas{0xcb30f0, shape::OurVirtualBody<cTSIniFile>(&cTSIniFile::HasSectionPrefixed), &IniHas};
+    shape::StandIn iniWalk{0xcb2d00, shape::OurVirtualBody<cTSIniFile>(&cTSIniFile::ForEachKey), &IniWalk};
     shape::StandIn exists{0x1c1242, &cRZFile::PathExists, &FakePathExists};
     shape::StandIn version{0x1c98ab, &appbase::cRZVersion::ConstructFromPath, &VersionConstruct};
     shape::StandIn fileVersion{0x1c9b6d, &appbase::cRZVersion::GetFileVersion, &VersionGetFileVersion};
     shape::StandIn versionDestruct{0x1c9901, &appbase::cRZVersion::Destruct, &VersionDestruct};
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
-    shape::StandIn option{0x1d0c00, &appinit::CommonImplSlot4, &FakeGetOption};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
+    shape::StandIn option{0x1d0c00, &appinit::GetAppOptionText, &FakeGetOption};
     shape::StandIn combine{0x1c17bd, &inifile::CombinePathString, &FakeCombine};
-    shape::StandIn fileName{0x1c7ef4, &cRZFileName::Construct, &FileNameConstruct};
-    shape::StandIn fileNameDestruct{0x1c0eb2, &cRZFileName::Destruct, &FileNameDestruct};
+    shape::StandIn fileName{0x1c7ef4, const_cast<uint8_t *>(&cRZFileName_ConstructorPath), &FileNameConstruct};
+    shape::StandIn fileNameDestruct{0x1c0eb2, const_cast<uint8_t *>(&cRZFileName_Destructor), &FileNameDestruct};
     World()
     {
         for (void *&slot : gDirectorVt) slot = reinterpret_cast<void *>(&DirectorTrap);

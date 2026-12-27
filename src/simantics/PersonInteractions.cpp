@@ -1,16 +1,23 @@
 #include "simantics/PrimPerson.h"
 
-#include "game/game.h"
+#include "game/owned.h"
+#include "gz/cIGZUnknown.h"
 #include "ifaces/AttributeTable.h"
 #include "ifaces/InteractionTableEntry.h"
+#include "ifaces/ObjectTracker.h"
+#include "ifaces/ObjectTrackerHost.h"
 #include "ifaces/SimRowTable.h"
+#include "ifaces/TokenObjectInfo.h"
 #include "ifaces/cITSPerson.h"
+#include "ifaces/cITSInteraction.h"
 #include "ifaces/cTSInteraction.h"
 #include "ifaces/cTSObject.h"
 #include "ifaces/cTSTreeSim.h"
+#include "simantics/ActionStringInteraction.h"
 #include "simantics/PersonData.h"
 #include "simantics/PrimPersonCommon.h"
 #include "simantics/TreeHeld.h"
+#include "simantics/cTSInteraction.h"
 
 // The person's interaction bookkeeping: the queues of cTSInteraction objects (+0x594 pending, +0x5a8 action queue), the
 // current / previous / selected interaction (+0x5bc, +0x5c0, +0x5c4) and the Person Data fields that mirror them for the
@@ -20,31 +27,24 @@
 namespace {
 
 using Interaction = ifaces::cTSInteraction;
-
-constexpr uint32_t kPersonDataFlag = 1; // the third argument of every Person Data write, and the second of every read
+using PersonData::kPersonDataFlag;
 constexpr uint32_t kObjectEventRejected = 4;
 constexpr uint32_t kUseCounterColumn = 1;
 constexpr uint32_t kUseCounterLimit = 100;
 constexpr uint32_t kUseCounterRowColumns = 2;
 constexpr uint32_t kAttributeUsesCounter = 0x19;
 constexpr uint32_t kUseTrackingInterface = 0x5a6216f6;
-constexpr int kQueryInterfaceSlot = 0;
 constexpr int32_t kObjectKindSim = 2;
 
 // Reference holders (the game's cRZAutoRef): assignment adds the new reference, stores it, then releases the old one,
 // and does nothing when both are the same object.
-void AssignReference(void **holder, void *object)
+void AssignReference(void **holder, cIGZUnknown *incoming)
 {
-    void *const old = *holder;
-    if (object == old) return;
-    if (object) VirtualCall<uint32_t(__thiscall *)(void *), 1>(object);
-    *holder = object;
-    if (old) VirtualCall<uint32_t(__thiscall *)(void *), 2>(old);
-}
-
-void ReleaseReference(void *object)
-{
-    if (object) VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
+    auto *const old = static_cast<cIGZUnknown *>(*holder);
+    if (incoming == old) return;
+    if (incoming) incoming->AddRef();
+    *holder = incoming;
+    if (old) old->Release();
 }
 
 // The number of 12-byte elements between two vector pointers (a signed division, as the compiler's reciprocal multiply does).
@@ -55,7 +55,7 @@ uint16_t CountTwelveByteElements(const uint8_t *begin, const uint8_t *end)
 
 void ClearMotiveVector(PrimPersonObject &person)
 {
-    if (person.mMotiveBegin != person.mMotiveEnd) person.mMotiveEnd = person.mMotiveBegin;
+    if (person.mMotives.mFirst != person.mMotives.mLast) person.mMotives.mLast = person.mMotives.mFirst;
 }
 
 void WriteStackObjectId(ifaces::cITSPerson *sub, uint32_t field, ifaces::cTSObject *stackObject)
@@ -63,18 +63,22 @@ void WriteStackObjectId(ifaces::cITSPerson *sub, uint32_t field, ifaces::cTSObje
     sub->SetPersonData(field, stackObject->GetObjectId(), kPersonDataFlag);
 }
 
-constexpr uint32_t kUiManagerGlobal = 0x10da968;
-
 } // namespace
 
-void __cdecl SetUiManager(void *manager)
+// The name is historical: the global holds the interaction whose check tree is running, not a UI manager.
+void __cdecl SetUiManager(void *interaction)
 {
-    *GameAddress<void *>(kUiManagerGlobal) = manager;
+    CheckedInteraction() = static_cast<cITSInteraction *>(interaction);
+}
+
+void PrimPersonObject::MarkPlacementDirty()
+{
+    As<ifaces::cTSObject>(this)->MarkPlacementDirty();
 }
 
 void PrimPersonObject::ClearActionQueue()
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     RefCountedDeque &queue = QueueB();
 
     // Every queued interaction forgets this person. An interaction may remove itself from the queue while it is told, so
@@ -85,7 +89,7 @@ void PrimPersonObject::ClearActionQueue()
         do {
             const uint32_t sizeBefore = size;
             void *const queued = *queue.At(index);
-            As<Interaction>(queued)->SetOwnerPerson(&mPersonVTable);
+            As<Interaction>(queued)->SetOwnerPerson(mPersonFace);
             size = queue.Size();
             if (sizeBefore == size) ++index;
         } while (index < size);
@@ -94,10 +98,9 @@ void PrimPersonObject::ClearActionQueue()
     queue.Clear();
     sub->SetPersonData(PersonData::kQueueSize, static_cast<uint16_t>(queue.Size()), kPersonDataFlag);
 
-    void *const selected = mSelectedInteraction;
-    if (selected) {
+    if (auto *const selected = static_cast<cIGZUnknown *>(mSelectedInteraction)) {
         mSelectedInteraction = nullptr;
-        ReleaseReference(selected);
+        selected->Release();
     }
     mReactionCountSelected = 0;
     sub->SetPersonData(PersonData::kQueueHeadInteractionId, 0, kPersonDataFlag);
@@ -111,7 +114,7 @@ void PrimPersonObject::RejectInteraction(void *interaction)
 {
     Interaction *const entry = As<Interaction>(interaction);
     ifaces::cTSObject *const stackObject = entry->GetStackObject();
-    entry->SetOwnerPerson(&mPersonVTable);
+    entry->SetOwnerPerson(mPersonFace);
     if (stackObject) {
         const uint16_t personObjectId = As<ifaces::cTSObject>(this)->GetObjectId();
         stackObject->NotifyObjectEvent(kObjectEventRejected, personObjectId, 0, 0, 0);
@@ -120,7 +123,7 @@ void PrimPersonObject::RejectInteraction(void *interaction)
 
 void PrimPersonObject::PublishActionQueue()
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     RefCountedDeque &queue = QueueB();
 
     sub->SetPersonData(PersonData::kQueueSize, static_cast<uint16_t>(queue.Size()), kPersonDataFlag);
@@ -158,14 +161,15 @@ void PrimPersonObject::PublishActionQueue()
 
 void PrimPersonObject::PublishPendingQueue()
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
     RefCountedDeque &queue = QueueA();
 
     if (queue.Size() != 0) {
         // (The head is read without a null check and held while the Person Data is written, as the original does.)
         TreeHeld<Interaction> head(As<Interaction>(queue.Front()));
         sub->SetPersonData(PersonData::kPendingHeadInteractionId, head->GetInteractionId(), kPersonDataFlag);
-        sub->SetPersonData(PersonData::kPendingHeadFlag, PCall<uint8_t>(head.get(), 33), kPersonDataFlag);
+        sub->SetPersonData(PersonData::kPendingHeadFlag,
+                           static_cast<uint32_t>(As<ifaces::cITSInteraction>(head.get())->GetFlag1()), kPersonDataFlag);
         ifaces::cTSObject *const stackObject = head->GetStackObject();
         if (stackObject) {
             WriteStackObjectId(sub, PersonData::kPendingHeadStackObjectId, head->GetStackObject());
@@ -178,13 +182,14 @@ void PrimPersonObject::PublishPendingQueue()
         sub->SetPersonData(PersonData::kPendingHeadStackObjectId, 0, kPersonDataFlag);
         sub->SetPersonData(PersonData::kPendingHeadFlag, 0, kPersonDataFlag);
     }
-    sub->SetPersonData(PersonData::kFlag6d, PCall<uint16_t>(mCurrentInteraction, 68), kPersonDataFlag);
+    sub->SetPersonData(PersonData::kLinkId, As<ifaces::cITSInteraction>(mCurrentInteraction)->GetLinkId(),
+                       kPersonDataFlag);
 }
 
 void PrimPersonObject::SelectInteraction(void *interaction)
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
-    AssignReference(&mSelectedInteraction, interaction);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
+    AssignReference(&mSelectedInteraction, static_cast<cIGZUnknown *>(interaction));
 
     Interaction *const selected = As<Interaction>(mSelectedInteraction);
     if (selected->GetStackObject()) {
@@ -198,28 +203,29 @@ void PrimPersonObject::SelectInteraction(void *interaction)
 
     if (As<Interaction>(interaction)->GetTableEntry()->IsInitialized()) ClearMotiveVector(*this);
 
-    if (sub->GetPersonData(PersonData::kFlag49, kPersonDataFlag) != 0) {
-        sub->SetPersonData(PersonData::kFlag49, 0, kPersonDataFlag);
-        PCall<void>(this, 221);
+    if (sub->GetPersonData(PersonData::kFootprintState, kPersonDataFlag) != 0) {
+        sub->SetPersonData(PersonData::kFootprintState, 0, kPersonDataFlag);
+        MarkPlacementDirty();
     }
-    sub->SetPersonData(PersonData::kFlag47, 0, kPersonDataFlag);
-    sub->SetPersonData(PersonData::kFlag6e, 0, kPersonDataFlag);
-    sub->SetPersonData(PersonData::kFlag6d, PCall<uint16_t>(mSelectedInteraction, 68), kPersonDataFlag);
+    sub->SetPersonData(PersonData::kNoInterruptions, 0, kPersonDataFlag);
+    sub->SetPersonData(PersonData::kLinkedInteractionCancelled, 0, kPersonDataFlag);
+    sub->SetPersonData(PersonData::kLinkId, As<ifaces::cITSInteraction>(mSelectedInteraction)->GetLinkId(),
+                       kPersonDataFlag);
     PublishActionQueue();
     mReactionCountSelected = CountTwelveByteElements(mReactionBegin, mReactionEnd);
 }
 
 void PrimPersonObject::StartInteraction(void *interaction)
 {
-    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(&mPersonVTable);
+    ifaces::cITSPerson *const sub = As<ifaces::cITSPerson>(mPersonFace);
 
     if (As<Interaction>(mCurrentInteraction)->GetStackObject()) {
         // The interaction being replaced becomes the previous one and is told the tree sim's last branch.
-        AssignReference(&mPreviousInteraction, mCurrentInteraction);
-        const uint8_t lastBranch = As<ifaces::cTSTreeSim>(&mTreeSimVTable)->GetLastBranch();
+        AssignReference(&mPreviousInteraction, static_cast<cIGZUnknown *>(mCurrentInteraction));
+        const uint8_t lastBranch = As<ifaces::cTSTreeSim>(mTreeSimFace)->GetLastBranch();
         As<Interaction>(mPreviousInteraction)->SetBranchFlag(lastBranch);
     }
-    AssignReference(&mCurrentInteraction, interaction);
+    AssignReference(&mCurrentInteraction, static_cast<cIGZUnknown *>(interaction));
 
     Interaction *const current = As<Interaction>(mCurrentInteraction);
     sub->SetPersonData(PersonData::kCurrentInteractionId, current->GetInteractionId(), kPersonDataFlag);
@@ -240,16 +246,18 @@ void PrimPersonObject::StartInteraction(void *interaction)
                        kPersonDataFlag);
     sub->SetPersonData(PersonData::kLastStackObjectId, sub->GetPersonData(PersonData::kCurrentStackObjectId, kPersonDataFlag),
                        kPersonDataFlag);
-    sub->SetPersonData(PersonData::kCurrentFlagA6, PCall<uint8_t>(current, 47), kPersonDataFlag);
-    if (PCall<uint16_t>(current, 68) == 0) PCall<void>(current, 70, PCall<uint16_t>(current, 66));
+    sub->SetPersonData(PersonData::kCurrentIsAutonomous,
+                       static_cast<uint32_t>(As<ifaces::cITSInteraction>(current)->GetFlag10()), kPersonDataFlag);
+    if (As<ifaces::cITSInteraction>(current)->GetLinkId() == 0)
+        As<ifaces::cITSInteraction>(current)->SetLinkNext(As<::cITSInteraction>(current)->AssignLinkId());
 
     ClearMotiveVector(*this);
-    if (sub->GetPersonData(PersonData::kFlag49, kPersonDataFlag) != 0) {
-        sub->SetPersonData(PersonData::kFlag49, 0, kPersonDataFlag);
-        PCall<void>(this, 221);
+    if (sub->GetPersonData(PersonData::kFootprintState, kPersonDataFlag) != 0) {
+        sub->SetPersonData(PersonData::kFootprintState, 0, kPersonDataFlag);
+        MarkPlacementDirty();
     }
-    sub->SetPersonData(PersonData::kFlag47, 0, kPersonDataFlag);
-    sub->SetPersonData(PersonData::kFlag6e, 0, kPersonDataFlag);
+    sub->SetPersonData(PersonData::kNoInterruptions, 0, kPersonDataFlag);
+    sub->SetPersonData(PersonData::kLinkedInteractionCancelled, 0, kPersonDataFlag);
     ClearActionQueue();
     PublishPendingQueue();
     mReactionCountCurrent = CountTwelveByteElements(mReactionBegin, mReactionEnd);
@@ -267,18 +275,17 @@ void PrimPersonObject::CountInteractionUse(void *interaction)
     if (stackObject->ObjectKind() == kObjectKindSim) return;
 
     // The counters live on the stack object; an object that forwards its primitives keeps them on the object behind its
-    // use-tracking interface instead (reached through a chain of accessors nobody has named yet).
+    // use-tracking interface instead.
     ifaces::cTSObject *counterOwner = stackObject;
     ifaces::AttributeTable *attributes = stackObject->GetAttributeTable();
     if (stackObject->ForwardsPrimitives()) {
         TreeHeld<void> tracker;
-        PCall<uint32_t>(stackObject, kQueryInterfaceSlot, kUseTrackingInterface, tracker.Receive());
+        stackObject->QueryInterface(kUseTrackingInterface, tracker.Receive());
         if (tracker.get()) {
-            void *const trackerHost = PCall<void *>(tracker.get(), 6);
-            counterOwner = PCall<ifaces::cTSObject *>(trackerHost, 11);
-            void *const first = PCall<void *>(stackObject, 61);
-            void *const second = PCall<void *>(first, 27);
-            attributes = PCall<ifaces::AttributeTable *>(second, 4);
+            ifaces::ObjectTrackerHost *const trackerHost = As<ifaces::ObjectTracker>(tracker.get())->GetHost();
+            counterOwner = trackerHost->GetMainObject();
+            ifaces::TokenObjectInfo *const linked = stackObject->GetObjectInfo()->GetLinkedInfo();
+            attributes = As<ifaces::AttributeTable>(linked->GetDefinition());
         }
         tracker.Reset();
     }
@@ -287,7 +294,7 @@ void PrimPersonObject::CountInteractionUse(void *interaction)
     ifaces::SimRowTable *const table = counterOwner->GetUseCounters();
     if (!table) return;
 
-    const int32_t row = static_cast<int16_t>(As<ifaces::cITSPerson>(&mPersonVTable)->GetSimRow());
+    const int32_t row = static_cast<int16_t>(As<ifaces::cITSPerson>(mPersonFace)->GetSimRow());
     const int32_t objectId = static_cast<int16_t>(counterOwner->GetObjectId());
     if (table->GetColumnCount(row) <= 1) {
         table->CreateRow(objectId, row, kUseCounterRowColumns);

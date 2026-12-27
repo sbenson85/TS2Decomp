@@ -188,7 +188,7 @@ struct World {
     char madeName[kMade][40];
     bool madeNamed[kMade];
     uint32_t words[kMats][3];
-    MM::Blob52 blobs[kMats][2];
+    MM::LightRunCounts blobs[kMats][2];
     unsigned nextArray = 0, nextMade = 0;
     const char *want = nullptr; // the name a material the resource service loads next is given (null: its own)
     uint32_t lcg = 1;
@@ -294,7 +294,7 @@ struct ParsedOut {
     uint32_t wordCount;
     const uint32_t *words;
     uint32_t blobCount;
-    const MM::Blob52 *blobs;
+    const MM::LightRunCounts *blobs;
     uint32_t flag;
 };
 uint32_t ParserParse(Fake &, const uint32_t *a)
@@ -354,7 +354,7 @@ uint32_t __fastcall StandElapsed(const cRZStopwatch *, void *)
 // 0xae8980 and the formats manager 0x18dcf0.
 struct Stands {
     shape::StandIn device{0x18ae40, &nGZGraphic4::GetCurrentDeviceCached, &StandDevice};
-    shape::StandIn com{0x1ae18d, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn com{0x1ae18d, &GZCOM, &StandCom};
     shape::StandIn start{0x1c982b, &cRZStopwatch::Start, &StandStart};
     shape::StandIn elapsed{0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed};
     shape::StandIn formats{0x18dcf0, &nGZGraphic4::GetVertexFormatsManagerCached, &StandFormatsManager};
@@ -472,9 +472,9 @@ MM::VariantKey SmallKey(std::mt19937 &rng)
 }
 
 // A blob whose words 1-12 give constant, small, medium and full-range sums (the packed nibbles then fit, or spill over).
-MM::Blob52 MakeBlob(std::mt19937 &rng)
+MM::LightRunCounts MakeBlob(std::mt19937 &rng)
 {
-    MM::Blob52 b{};
+    MM::LightRunCounts b{};
     const unsigned mode = rng() % 4;
     for (unsigned k = 0; k < 13; ++k) b.w[k] = mode == 0 ? k : mode == 1 ? rng() % 3 : mode == 2 ? rng() % 40 : rng();
     return b;
@@ -509,8 +509,8 @@ void Plant(MM *v, std::mt19937 &rng)
             e.variants[rng() % 2 ? kKeys[rng() % kKeyCount] : SmallKey(rng)].Assign(U(gw.variants[rng() % kVariants]));
         for (unsigned k = rng() % 3; k-- > 0;) e.keys.emplace(U(gw.formats[rng() % kFormats]));
         for (unsigned k = rng() % 5; k-- > 0;) e.words.push_back(rng() % 3 ? rng() % 4 : rng());
-        for (unsigned k = rng() % 4; k-- > 0;) e.blobs.push_back(MakeBlob(rng));
-        e.byte5c = rng() % 3 ? uint8_t(1 + rng() % 255) : 0;
+        for (unsigned k = rng() % 4; k-- > 0;) e.lightRuns.push_back(MakeBlob(rng));
+        e.mDeformations = rng() % 3 ? uint8_t(1 + rng() % 255) : 0;
         if (rng() % 8 == 0) { // an entry without a name (never destroyed by name: that needs flag 2)
             e.name.mValue = 0xffffffffu;
             e.flags &= ~2u;
@@ -555,9 +555,9 @@ void NoteState(const MM *v)
         for (const MM::Held &k : e.keys) c.words.push_back(drawfx::Ptr(k.p));
         c.words.push_back(uint32_t(e.words.size()));
         c.words.insert(c.words.end(), e.words.begin(), e.words.end());
-        c.words.push_back(uint32_t(e.blobs.size()));
-        for (const MM::Blob52 &b : e.blobs) c.words.insert(c.words.end(), std::begin(b.w), std::end(b.w));
-        c.words.push_back(e.byte5c);
+        c.words.push_back(uint32_t(e.lightRuns.size()));
+        for (const MM::LightRunCounts &b : e.lightRuns) c.words.insert(c.words.end(), std::begin(b.w), std::end(b.w));
+        c.words.push_back(e.mDeformations);
         drawfx::gLog.push_back(std::move(c));
     }
     drawfx::Call c;
@@ -705,14 +705,14 @@ void StepLoading(cIMaterialManager *m, std::mt19937 &rng, unsigned op)
     case 21: m->LoadStale(); break;
     case 22: {
         const char *text = PickText(rng);
-        m->Slot30(P(text)); // its result is whatever the last cleanup left in eax: nothing to compare
+        m->ReloadMaterialType(text); // its result is whatever the last cleanup left in eax: nothing to compare
         drawfx::Note("slot 30", 0u);
         break;
     }
     case 23: drawfx::Note("is available", uint32_t(m->IsAvailable(PickLoadName(rng))) & 0xff); break;
     default: {
         const MaterialInfo info = m->GetInfoByName(rng() % 5 ? PickText(rng) : PickName(rng));
-        drawfx::Note("info by name", {info.nameHash, drawfx::Ptr(info.material), drawfx::Ptr(info.parsed),
+        drawfx::Note("info by name", {drawfx::Ptr(info.name), drawfx::Ptr(info.material), drawfx::Ptr(info.parsed),
                                       uint32_t(info.references), info.variants});
         break;
     }
@@ -997,7 +997,7 @@ void Step(difftest::Context &ctx, cIMaterialManager *m, MM *v, std::mt19937 &rng
         break;
     case 10: {
         const MaterialInfo info = m->GetInfo(PickIndex(v, rng));
-        drawfx::Note("info", {info.nameHash, drawfx::Ptr(info.material), drawfx::Ptr(info.parsed), uint32_t(info.references),
+        drawfx::Note("info", {drawfx::Ptr(info.name), drawfx::Ptr(info.material), drawfx::Ptr(info.parsed), uint32_t(info.references),
                               info.variants});
         break;
     }
@@ -1062,6 +1062,9 @@ void Life(difftest::Context &ctx, bool original, std::mt19937 &rng)
         ::new (block) MM();
     cIMaterialManager *m = static_cast<cIMaterialManager *>(reinterpret_cast<MM *>(block));
     MM *v = reinterpret_cast<MM *>(block);
+    // the reference count the constructor leaves (the behaviour base's initial count, then the manager's own reference)
+    drawfx::Note("count right after construction", m->AddRef());
+    m->Release();
     NoteState(v);
     if (gw.listen) gw.events.Listen(block, MM::kDeviceEvent, gw.connectionListener, 0x1234);
     Plant(v, rng);
@@ -1177,8 +1180,8 @@ std::string Snapshot(const nGZEvent::cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;
@@ -1256,9 +1259,9 @@ DIFF_TEST(SG_MixHash3, 0x98bf70)
         uint32_t w[3];
         for (uint32_t &x : w) x = rng() % 4 == 0 ? edges[rng() % 7] : rng();
         ++ctx.cases;
-        const uint32_t a = original(w[0], w[1], w[2]), b = MixHash3(w[0], w[1], w[2]);
+        const uint32_t a = original(w[0], w[1], w[2]), b = cMaterialManager::VariantHash::Mix(w[0], w[1], w[2]);
         if (a != b) {
-            ctx.Fail("MixHash3(%08x, %08x, %08x): original %08x, ours %08x", w[0], w[1], w[2], a, b);
+            ctx.Fail("cMaterialManager::VariantHash::Mix(%08x, %08x, %08x): original %08x, ours %08x", w[0], w[1], w[2], a, b);
             return;
         }
     }
@@ -1375,3 +1378,5 @@ DIFF_TEST(SG_MaterialManager_Get, 0xacc040)
         }
     drawfx::ResetAll();
 }
+
+// 261210c: 0xac94a0 is the material manager's behaviour-type base constructor, in effect through cSceneGraphSystem::Create; the tests above exercise it through those callers.

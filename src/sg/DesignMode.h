@@ -60,7 +60,7 @@ void GetObjectDesignModeNames(cICompositionTreeNode *node, cRZString *primary, c
 // 0x3aaec0: GetObjectDesignModeNames on the object's portal face (its slot 9 with 0xfa1c39f7, 0xfa1c39ed and a cell);
 // when the object is null or does not answer, the four strings are emptied. The face is Released through its virtual
 // base.
-void GetPortalDesignModeNames(cIGZUnknown *object, cRZString *primary, cRZString *primaryMesh, cRZString *secondary,
+void GetPortalDesignModeNames(cIGZUnknown *holder, cRZString *primary, cRZString *primaryMesh, cRZString *secondary,
                               cRZString *secondaryMesh);
 
 // 0x3ab990: the first shape, depth first from `node` (its own shape-ref face's shapes when it answers and `subset` is

@@ -20,6 +20,7 @@
 // classes (shared_vf_244060, shared_vf_ab46a0, shared_vf_ab4b50): reproduced here, never hooked. 0xab57d0 is hooked
 // (sg/cProceduralTexture.h's Restore calls it too); 0xab5f50 is ours (sg/TextureDescription.h).
 #include "gz/cIGZUnknown.h"
+#include "sg/TextureDescription.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +54,7 @@ public:
     virtual ~cITextureImage() = default;                        // 12
 };
 
-class cTextureImage final : public cITextureImage {
+class cTextureImage : public cITextureImage {
 public:
     static constexpr uint32_t kSize = 0x28;
     static constexpr uint32_t kKindTexture = 4, kKindCube = 6;
@@ -62,6 +63,11 @@ public:
     // The director's factories (cdecl, no arguments; hooked).
     static cTextureImage *__cdecl NewTexture(); // 0xab4e50
     static cTextureImage *__cdecl NewCube();    // 0xab4d30
+    // The director's class ids for the two factories (cdecl, no arguments; 0xab4ee0 and 0xab4eb0). Their one caller is
+    // the director's constructor 0xa33bf0 (ours, whose table src/rz/COMDirectorData.cpp holds the ids).
+    static constexpr uint32_t kTextureClassId = 0x2a956dad, kCubeClassId = 0x4a956dd2;
+    static uint32_t __cdecl GetTextureClassId();
+    static uint32_t __cdecl GetCubeClassId();
 
     explicit cTextureImage(uint32_t kind); // 0xab4400 (thiscall, ret 4)
     ~cTextureImage() override;             // 0xab45d0; the deleting destructor 0xab4680 (slot 12)
@@ -83,7 +89,8 @@ public:
 
     // 0xab57d0 (cdecl, hooked): creates `texture`'s device texture of kind 4 or 6 from a description {width, height,
     // levels, format} on the current device, managed (pool 2), of the quality given. Other kinds: nothing.
-    static void __cdecl CreateDeviceTexture(nGZGraphic4::cITextureBase *texture, const uint32_t *desc, float quality,
+    static void __cdecl CreateDeviceTexture(nGZGraphic4::cITextureBase *texture, const TextureDescription *desc,
+            float quality,
                                             uint32_t kind);
 
     uint32_t mRefs = 0;                              // +4

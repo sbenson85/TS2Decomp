@@ -3,15 +3,10 @@
 
 namespace {
 
-// Overloaded members need an explicit type to take their address.
+// The constructors are hooked to the Construct forms (placement new of each constructor; see cRZCmdLine.h).
+using Construct0 = cRZCmdLine *(cRZCmdLine::*)();
 using CtorText = cRZCmdLine *(cRZCmdLine::*)(const char *);
 using CtorOther = cRZCmdLine *(cRZCmdLine::*)(cIGZCmdLine *);
-using SwitchValue = bool (cRZCmdLine::*)(const cIGZString &, cIGZString &, bool) const;
-using SwitchAny = bool (cRZCmdLine::*)(const cIGZString &) const;
-using SwitchChar = bool (cRZCmdLine::*)(char, cIGZString &, bool) const;
-using IndexName = int32_t (cRZCmdLine::*)(const cIGZString &, int32_t) const;
-using IndexChar = int32_t (cRZCmdLine::*)(char, int32_t) const;
-using Construct0 = cRZCmdLine *(cRZCmdLine::*)();
 
 // Not hooked: slot 2 (Release, 0x1af4d8) and slot 5 (GetCommandLineText, 0x1aedba) are shared with
 // two other classes' vtables (folded); the AddRef slot is the shared refcount one.
@@ -20,20 +15,20 @@ const HookSpec kHooks[] = {
     {"cRZCmdLine_ConstructText", 0x1ae5a3, 32, 0x349359ee, MemberAddress(static_cast<CtorText>(&cRZCmdLine::Construct))},
     {"cRZCmdLine_ConstructFromOther", 0x1ae4e8, 32, 0xf9f5aab6, MemberAddress(static_cast<CtorOther>(&cRZCmdLine::Construct))},
     {"cRZCmdLine_Destruct", 0x14201d, 32, 0xd344fb0b, MemberAddress(&cRZCmdLine::Destruct)},
-    {"cRZCmdLine_DeletingDestructor", 0x142229, 31, 0xd93560a3, MemberAddress(&cRZCmdLine::DeletingDestructor)},
-    {"cRZCmdLine_QueryInterface", 0x1af4a0, 32, 0xc8d1fd19, MemberAddress(&cRZCmdLine::QueryInterface)},
-    {"cRZCmdLine_ArgC", 0x1af537, 10, 0x50dbaba1, MemberAddress(&cRZCmdLine::ArgC)},
-    {"cRZCmdLine_ArgV", 0x1af541, 32, 0xb616e223, MemberAddress(&cRZCmdLine::ArgV)},
-    {"cRZCmdLine_Find", 0x1ae9d3, 32, 0x2885f230, MemberAddress(&cRZCmdLine::Find)},
-    {"cRZCmdLine_FindSubString", 0x1aea85, 32, 0x5361e7c0, MemberAddress(&cRZCmdLine::FindSubString)},
-    {"cRZCmdLine_IsSwitchPresent_1", 0x1af0ee, 32, 0x0c79744d, MemberAddress(static_cast<SwitchValue>(&cRZCmdLine::IsSwitchPresent))},
-    {"cRZCmdLine_IsSwitchPresent_2", 0x1af09e, 32, 0x703db7ec, MemberAddress(static_cast<SwitchAny>(&cRZCmdLine::IsSwitchPresent))},
-    {"cRZCmdLine_IsSwitchPresent_3", 0x1af321, 32, 0xda4423de, MemberAddress(static_cast<SwitchChar>(&cRZCmdLine::IsSwitchPresent))},
-    {"cRZCmdLine_GetIndexOfSwitch_1", 0x1aedd0, 32, 0xe3d79fb2, MemberAddress(static_cast<IndexName>(&cRZCmdLine::GetIndexOfSwitch))},
-    {"cRZCmdLine_GetIndexOfSwitch_2", 0x1aef39, 32, 0xd90f9f95, MemberAddress(static_cast<IndexChar>(&cRZCmdLine::GetIndexOfSwitch))},
-    {"cRZCmdLine_InsertArgument", 0x1af02a, 32, 0x16c34a62, MemberAddress(&cRZCmdLine::InsertArgument)},
-    {"cRZCmdLine_EraseArgument", 0x1ae992, 32, 0xe561166d, MemberAddress(&cRZCmdLine::EraseArgument)},
-    {"cRZCmdLine_GetArgument", 0x1ae610, 32, 0x2bfa284d, MemberAddress(&cRZCmdLine::GetArgument)},
+    {"cRZCmdLine_DeletingDestructor", 0x142229, 31, 0xd93560a3, reinterpret_cast<void *>(&cRZCmdLineAdapters::DeletingDestructor)},
+    {"cRZCmdLine_QueryInterface", 0x1af4a0, 32, 0xc8d1fd19, reinterpret_cast<void *>(&cRZCmdLineAdapters::QueryInterface)},
+    {"cRZCmdLine_ArgC", 0x1af537, 10, 0x50dbaba1, reinterpret_cast<void *>(&cRZCmdLineAdapters::ArgC)},
+    {"cRZCmdLine_ArgV", 0x1af541, 32, 0xb616e223, reinterpret_cast<void *>(&cRZCmdLineAdapters::ArgV)},
+    {"cRZCmdLine_Find", 0x1ae9d3, 32, 0x2885f230, reinterpret_cast<void *>(&cRZCmdLineAdapters::Find)},
+    {"cRZCmdLine_FindSubString", 0x1aea85, 32, 0x5361e7c0, reinterpret_cast<void *>(&cRZCmdLineAdapters::FindSubString)},
+    {"cRZCmdLine_IsSwitchPresent_1", 0x1af0ee, 32, 0x0c79744d, reinterpret_cast<void *>(&cRZCmdLineAdapters::IsSwitchPresentValue)},
+    {"cRZCmdLine_IsSwitchPresent_2", 0x1af09e, 32, 0x703db7ec, reinterpret_cast<void *>(&cRZCmdLineAdapters::IsSwitchPresentName)},
+    {"cRZCmdLine_IsSwitchPresent_3", 0x1af321, 32, 0xda4423de, reinterpret_cast<void *>(&cRZCmdLineAdapters::IsSwitchPresentChar)},
+    {"cRZCmdLine_GetIndexOfSwitch_1", 0x1aedd0, 32, 0xe3d79fb2, reinterpret_cast<void *>(&cRZCmdLineAdapters::GetIndexOfSwitchName)},
+    {"cRZCmdLine_GetIndexOfSwitch_2", 0x1aef39, 32, 0xd90f9f95, reinterpret_cast<void *>(&cRZCmdLineAdapters::GetIndexOfSwitchChar)},
+    {"cRZCmdLine_InsertArgument", 0x1af02a, 32, 0x16c34a62, reinterpret_cast<void *>(&cRZCmdLineAdapters::InsertArgument)},
+    {"cRZCmdLine_EraseArgument", 0x1ae992, 32, 0xe561166d, reinterpret_cast<void *>(&cRZCmdLineAdapters::EraseArgument)},
+    {"cRZCmdLine_GetArgument", 0x1ae610, 32, 0x2bfa284d, reinterpret_cast<void *>(&cRZCmdLineAdapters::GetArgument)},
     {"cRZCmdLine_Parse", 0x1ae6fe, 32, 0x9d4018e6, MemberAddress(&cRZCmdLine::Parse)},
     {"cRZCmdLine_RebuildText", 0x1ae632, 32, 0xfd48ef2e, MemberAddress(&cRZCmdLine::RebuildText)},
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZCOMDirector.h"
 #include "gz/cIGZFrameWork.h"
@@ -20,10 +21,11 @@
 // a map from class id to factory (filled by AddCls in its constructor) and the list of directors it depends on (filled
 // by AddDirector). The executable's root director is cGZCOMDirector (the static at 0x10c9390); the 41 game directors
 // are function-local statics in the image (one, MadCow, a plain global built by a static initialiser), each built in
-// place by our getter or initialiser (COMDirectors.cpp), so every one carries our vtables.
+// place by our getter or initialiser (COMDirectors.cpp), so every one carries our vtables; so does the audio director
+// (comdir::AudioDirector, COMDirectors.h), derived from cRZCOMDllDirector too.
 //
-// The hook-shaped struct of the same name (rz/StaticGetters.h) holds the global name and is still the base of the
-// audio director (comdir::AudioDirector, not in the shape yet), so these classes live in namespace rz.
+// The hook-shaped struct of the same name (rz/StaticGetters.h) holds the global name, so these classes live in
+// namespace rz.
 namespace comdir {
 
 // What a registered class id means to GetClassObject.
@@ -58,8 +60,9 @@ constexpr uint32_t kDirectorIds[kDirectorCount] = {
 
 namespace rz {
 
-// The path string at +0x10: a cRZString (still hook-shaped: Construct() / Destruct() install the game's string
-// vtable), built and destroyed by this holder at its place in the member order, as the original's inline code does.
+// A cRZString built and destroyed by its holder (from when cRZString was two-phase). The director holds a plain cRZString
+// now; this holder is left for its remaining users (cTSCASSystem's locals, cAnimationRecorder's file name), which can
+// hold cRZString directly too (a mechanical change: the type, and `.value` dropped).
 struct cRZStringMember {
     union {
         cRZString value;
@@ -77,6 +80,11 @@ static_assert(sizeof(cRZStringMember) == 0x20, "cRZStringMember layout");
 // taken to a delete, as every director is a static.
 class cRZCOMDllDirector : public cIGZCOMDirector, public cIGZFrameWorkHooks {
 public:
+    static constexpr uint32_t kVTable = 0xda265c;      // the game's table of the director face (+0)
+    static constexpr uint32_t kHooksVTable = 0xda26a4; // and of the hooks face (+4)
+    static const void *OwnVTable();                    // ours (tests/vt_pairs.cpp), the director face's
+    static const void *OwnHooksVTable();               // ours, the hooks face's
+
     cRZCOMDllDirector();          // 0x1adffa
     virtual ~cRZCOMDllDirector(); // body 0x1ae048; slot 16 (deleting) 0x1448ca
 
@@ -118,15 +126,17 @@ public:
     void AddDirector(cRZCOMDllDirector *sub);
 
     uint32_t mRefCount;                         // +0x08
-    uint32_t mField0C;                          // +0x0c 0 after construction, no reader found
-    cRZStringMember mLibraryPath;               // +0x10
+    uint32_t mDirectorId;                       // +0x0c the GZCOM framework's director id slot: 0 after construction,
+                                                //       no reader found (GetDirectorID is each director's constant)
+    cRZString mLibraryPath;                     // +0x10
     cIGZCOM *mCOM;                              // +0x30 set by InitializeCOM
     cIGZFrameWork *mFramework;                  // +0x34 com->FrameWork(), set by InitializeCOM
     std::vector<cRZCOMDllDirector *> mChildren; // +0x38 sub-directors (AddDirector)
     comdir::ClassMap mClasses;                  // +0x44 class id -> (factory, kind)
 
 protected:
-    // The class-registration steps of director `index` (COMDirectorData.cpp: AddCls / AddDirector, in order).
+    // The class-registration steps of director `index` (COMDirectorData.cpp: AddCls / AddDirector, in order). Defined
+    // with the 41 directors (COMDirectors.cpp): a program with only the root director then links no class factory.
     void RunSteps(unsigned index);
 };
 static_assert(sizeof(cRZCOMDllDirector) == 0x64, "cRZCOMDllDirector size");
@@ -143,6 +153,11 @@ static_assert(offsetof(cRZCOMDllDirector, mClasses) == 0x44, "cRZCOMDllDirector 
 class cGZCOMDirector : public cRZCOMDllDirector {
 public:
     static constexpr uint32_t kId = 0xa3cad79a;
+    static constexpr uint32_t kVTable = 0xd9b754;
+    static constexpr uint32_t kHooksVTable = 0xd9b7a0;
+    static const void *OwnVTable();
+    static const void *OwnHooksVTable();
+
     cGZCOMDirector();                  // 0x144897
     uint32_t GetDirectorID() override; // 0x1448f1
     // Slot 17, 0x1448f7 (no arguments, plain ret): stores the framework (the service object, 0x1427b5) at +0x34 and
@@ -150,6 +165,19 @@ public:
     virtual bool StoreFrameWork();
 };
 static_assert(sizeof(cGZCOMDirector) == 0x64, "cGZCOMDirector size");
+
+} // namespace rz
+
+// Our compiler tables under C names (RZCOMDllDirector.size.cpp, the TU with the out-of-line constructors).
+extern "C" const OwnedVTable ts2_cRZCOMDllDirector_vftable, ts2_cRZCOMDllDirector_hooks_vftable;
+extern "C" const OwnedVTable ts2_cGZCOMDirector_vftable, ts2_cGZCOMDirector_hooks_vftable;
+
+namespace rz {
+
+inline const void *cRZCOMDllDirector::OwnVTable() { return &ts2_cRZCOMDllDirector_vftable; }
+inline const void *cRZCOMDllDirector::OwnHooksVTable() { return &ts2_cRZCOMDllDirector_hooks_vftable; }
+inline const void *cGZCOMDirector::OwnVTable() { return &ts2_cGZCOMDirector_vftable; }
+inline const void *cGZCOMDirector::OwnHooksVTable() { return &ts2_cGZCOMDirector_hooks_vftable; }
 
 // The 41 game directors: one class per director, a template over its index in comdir::kDirectorSpecs (COMDirectorData:
 // the RTTI name, the id, the constructor's steps). They differ from the base in GetDirectorID, the steps, and the slots

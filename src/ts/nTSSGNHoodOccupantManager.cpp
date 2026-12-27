@@ -1,9 +1,12 @@
 // nTSSG::cNHoodOccupantManager (lane GO): creation, destruction, the interfaces, initialisation and the scene detach, with the adapters of those.
 // Split from one file along these concerns; the shared helpers are in nTSSGNHoodOccupantManagerInternal.h.
 #include "sg/DetailObject.h"
+#include "sg/cSceneManager.h"
 #include "std/StdInstances.h"
 #include "ts/nTSSGNHoodOccupantManager.h"
 #include "ts/nTSSGNHoodOccupantManagerInternal.h"
+#include "ifaces/cITSNHoodOccupantManager.h"
+#include "ifaces/cITSSGSystem.h"
 
 namespace nTSSG {
 
@@ -15,13 +18,6 @@ namespace {
 constexpr uint32_t kMessageIds[] = {0x0d6429da, 0x4c095286, 0x2c7812db, 0x4d501e65, 0x6d501e6e,
                                     0xed5c6df0, 0x2d5c6e19, 0xb23b7d66, 0xb23b7d6f, 0x522ced95};
 
-constexpr unsigned kWatchPropertySlot = 4;  // property notifier: (target, watch id, name, 0)
-constexpr unsigned kUnwatchSlot = 6;        // property notifier: (target)
-
-constexpr unsigned kRemoveFromSceneSlot = 9;
-
-constexpr unsigned kAppSlot12DetachSlot = 21;
-
 } // namespace
 
 cNHoodOccupantManager::cNHoodOccupantManager()
@@ -31,11 +27,10 @@ cNHoodOccupantManager::cNHoodOccupantManager()
     for (uint32_t id : kMessageIds) mMessageIds.insert(id);
     for (uint8_t &visible : mLayerVisible) visible = 1;
     HeldService properties(kPropertyClass, kPropertySetIid);
-    AnyBooleanLocal dontMerge;
+    gz::AnyBoolean dontMerge{0};
     {
         PropertyName name("dontMergeNHFlora");
-        using Get = uint32_t(__thiscall *)(void *, const as2::RawString *, AnyBooleanLocal *);
-        VirtualCall<Get, kGetPropertySlot>(properties.mRef.mObject, &name.mText, &dontMerge);
+        properties.Get<cIGZPropertySetString>()->GetPropertyValue(name.Key(), &dontMerge);
     }
     if (dontMerge.mValue) mMergeFlora = 0;
 }
@@ -86,15 +81,13 @@ uint32_t cNHoodOccupantManager::Release()
 bool cNHoodOccupantManager::Initialize()
 {
     // The message face through the base conversion (null-tested: the original's compare-and-select).
-    reinterpret_cast<KeyMapSlot5Walker *>(&mMessageIds)
-        ->CallSlot5ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))),
+    mMessageIds.AddNotifications(static_cast<cIGZMessageTarget2 *>(this),
             nullptr);
     HeldService notifier(kPropertyClass, kPropertyNotifierIid);
     {
         PropertyName name("neighborhoodPropFadeDistance");
-        using Watch = uint32_t(__thiscall *)(void *, cIGZMessageTarget2 *, uint32_t, const as2::RawString *, uint32_t);
-        VirtualCall<Watch, kWatchPropertySlot>(notifier.mRef.mObject, static_cast<cIGZMessageTarget2 *>(this),
-            kFadeDistanceWatchId, &name.mText, 0);
+        notifier.Get<cIGZPropertyManagerString>()->AddNotification(static_cast<cIGZMessageTarget2 *>(this),
+            kFadeDistanceWatchId, name.Key(), nullptr);
     }
     mOptionBit7 = static_cast<uint8_t>(appinit::HasOptionBits(1u << kOptionBit));
     mInitialized = 1;
@@ -105,14 +98,12 @@ bool cNHoodOccupantManager::Initialize()
 bool cNHoodOccupantManager::Shutdown()
 {
     if (mInitialized) {
-        reinterpret_cast<KeyMapWalker *>(&mMessageIds)
-            ->CallSlot6ForEachKey(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(static_cast<cIGZMessageTarget2 *>(this))),
+        mMessageIds.RemoveNotifications(static_cast<cIGZMessageTarget2 *>(this),
                 nullptr);
         HeldService notifier(kPropertyClass, kPropertyNotifierIid);
-        using Unwatch = uint32_t(__thiscall *)(void *, cIGZMessageTarget2 *);
-        VirtualCall<Unwatch, kUnwatchSlot>(notifier.mRef.mObject, static_cast<cIGZMessageTarget2 *>(this));
+        notifier.Get<cIGZPropertyManagerString>()->RemoveAllNotifications(static_cast<cIGZMessageTarget2 *>(this));
         DetachScene();
-        mRef78.Reset();
+        mFxCubePart.Reset();
         mSgSystem.Reset();
         mInitialized = 0;
     }
@@ -126,11 +117,12 @@ void cNHoodOccupantManager::SetLayerVisible(uint32_t index, uint8_t visible)
     mLayerVisible[index] = visible;
     cIGZUnknown *node = mLayerNodes[index].mObject;
     if (!node) return;
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
+    auto *root = static_cast<nGZSceneGraph::cICompositionTreeNode *>(mRoot.mObject);
+    auto *layer = static_cast<nGZSceneGraph::cICompositionTreeNode *>(node);
     if (visible) {
-        VirtualCall<Child, kAddChildSlot>(mRoot.mObject, node);
+        root->AddChild(layer);
     } else {
-        VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, node);
+        root->RemoveChild(layer);
     }
 }
 
@@ -148,23 +140,27 @@ void cNHoodOccupantManager::ClearDirty()
 void cNHoodOccupantManager::DetachScene()
 {
     if (!mRoot.mObject) return;
-    void *system = CachedServiceGetter<kSgSystemCache, kSgSystemIdA, kSgSystemIdB>();
-    auto *scene = VirtualCall<cIGZUnknown *(__thiscall *)(void *), kSceneOfSystemSlot>(system);
+    void *system = InlinedStateService(); // inlined in the original
+    auto *scene = static_cast<cISceneManager *>(As<ifaces::cITSSGSystem>(system)->GetSceneManager());
+    auto *root = static_cast<nGZSceneGraph::cICompositionTreeNode *>(mRoot.mObject);
+    // ORIGINAL-BUG: the reference is taken only for a scene, but RemoveNode is called without one (the original's own
+    // order; a missing scene manager crashes there).
     if (scene) scene->AddRef();
-    using Child = uint32_t(__thiscall *)(void *, cIGZUnknown *);
-    VirtualCall<Child, kRemoveFromSceneSlot>(scene, mRoot.mObject);
-    if (mAppSlot12.mObject) {
-        VirtualCall<uint32_t(__thiscall *)(void *), kAppSlot12DetachSlot>(mAppSlot12.mObject);
-        mAppSlot12.Reset();
+    scene->RemoveNode(root);
+    if (mGridOccupants.mObject) {
+        As<ifaces::cITSNHoodOccupantManager>(mGridOccupants.mObject)->ResetGridOccupants();
+        mGridOccupants.Reset();
     }
     mNodes.clear();
     for (int i = 0; i < 4; ++i) {
         if (mLayerNodes[i].mObject) {
-            if (mLayerVisible[i]) VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mLayerNodes[i].mObject);
+            if (mLayerVisible[i])
+                root->RemoveChild(static_cast<nGZSceneGraph::cICompositionTreeNode *>(mLayerNodes[i].mObject));
             mLayerNodes[i].Reset();
         }
     }
-    if (mMergeFlora && mFloraNode.mObject) VirtualCall<Child, kRemoveChildSlot>(mRoot.mObject, mFloraNode.mObject);
+    if (mMergeFlora && mFloraNode.mObject)
+        root->RemoveChild(static_cast<nGZSceneGraph::cICompositionTreeNode *>(mFloraNode.mObject));
     mRoot.Reset();
     if (scene) scene->Release();
 }

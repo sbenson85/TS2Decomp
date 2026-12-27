@@ -14,7 +14,7 @@
 //                           empty body), and Build of a builder never set up into a recording container (no vertices, no
 //                           shape).
 //   sg_water_builder_grid   a terrain fake (cTerrain's words +0x3c, the grid, and +0x68..+0x74, the lot; slot 13
-//                           RedrawRegion), its grid fake (+0x10: the vertices GridHeight 0x3b58c0 reads), the placement
+//                           RedrawRegion), its grid (a real cTerrainGeometryData), the placement
 //                           service in its cell 0x10cc298 (slot 35, the terrain painter: slots 18, 22, 23, 27), the depth
 //                           curve 0xc0a6a1 and cTerrain's lot-subset function 0x297ad0 stood in for (the latter logs and
 //                           calls the side's SetTriangleSubset with case-varied names); grids of 1-4 x 1-4 tiles, 1-3 paint
@@ -44,6 +44,7 @@
 // 0x3b6542, 0x3b71d0, 0x3b639a, 0x3b63a8, 0x3b904d.
 #include "code_patch.h"
 #include "difftest.h"
+#include "fp_mode_draw.h"
 #include "sgfx.h"
 
 #include "hook/hooks.h"
@@ -51,7 +52,10 @@
 #include "rz/cRZRandom.h"
 #include "rz/cRZString.h"
 #include "sg/cGeometryDataContainerClass.h"
+#include "sg/cTerrain.h"
+#include "sg/cTerrainGeometryData.h"
 #include "sg/cWaterGeometryBuilder.h"
+#include "word_ptr.h"
 
 #include <cmath>
 #include <cstdint>
@@ -83,6 +87,7 @@ using SetVertexHeightFn = void(__thiscall *)(void *, uint32_t, uint32_t, float);
 using SetTriangleSubsetFn = void(__thiscall *)(void *, const Coord *, const char *);
 using RemoveTriangleFn = void(__thiscall *)(void *, const Coord *);
 using IsTriangleDryFn = uint32_t(__thiscall *)(void *, Coord);
+using TileDepthChangedFn = uint32_t(__thiscall *)(void *, uint32_t, int32_t);
 using GrowDirtyRectFn = void(__thiscall *)(void *, int32_t, int32_t);
 using ClearSubsetsChangedFn = void(__thiscall *)(void *);
 using GetVertexHeightFn = float(__thiscall *)(void *, uint32_t, uint32_t);
@@ -238,7 +243,7 @@ struct TapeWriter {
     SGWB_BAD(24) SGWB_BAD(25) SGWB_BAD(26) SGWB_BAD(27)
     virtual uint32_t WriteTypeInfo(const cPersistTypeInfo *info) // 28
     {
-        Put("w WriteTypeInfo", {'i', {info->mWord4, info->mVersion}, TextOf(info->mName)});
+        Put("w WriteTypeInfo", {'i', {info->mTypeId, info->mVersion}, TextOf(info->mName)});
         return 1;
     }
 };
@@ -280,7 +285,7 @@ struct TapeReader {
         Fake &name = gNames[gNameAt++ % 4];
         ++name.refs;
         out->mName = reinterpret_cast<cIGZUnknown *>(&name);
-        out->mWord4 = t && t->words.size() > 0 ? t->words[0] : 0;
+        out->mTypeId = t && t->words.size() > 0 ? t->words[0] : 0;
         out->mVersion = t && t->words.size() > 1 ? t->words[1] : 0;
         return t != nullptr;
     }
@@ -537,13 +542,13 @@ void OperateSlot(uint8_t *object, unsigned op, std::mt19937 &rng)
             drawfx::Note("asked", uint8_t(base->AskListeners(kEvents[rng() % 4], rng(), nullptr)));
         break;
     case 9:
-        base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, rng());
+        base->OnEvent(rng() % 2 ? kConnectionChanged : 0x1234, rng(), nullptr, AsPtr(rng()));
         drawfx::Note("active", {base->IsActive(), base->GetEventCount()});
         break;
     case 10: drawfx::Note("on query", uint8_t(base->OnQuery(kEvents[rng() % 4], rng(), nullptr))); break;
     case 11: {
         const nGZEvent::cEventAttribute a = base->GetEventAttribute(kEvents[rng() % 4]);
-        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mWord08, a.mWord0C, a.mWord10, a.mWord14});
+        drawfx::Note("event attribute", {a.mId, drawfx::Norm(P(a.mName)), a.mCount, a.mTypeId, a.mKind, a.mDataSize});
         nGZEvent::cAttributeIDRange ids = base->GetEventIds();
         unsigned steps = 0;
         while (steps < 20 && !ids.mCurrent->IsEqual(ids.mEnd)) {
@@ -556,9 +561,9 @@ void OperateSlot(uint8_t *object, unsigned op, std::mt19937 &rng)
     }
     case 12: // slots 7 and 10 (one empty body)
         if (rng() % 2)
-            base->SetAttribute(rng(), rng(), rng());
+            base->SetAttribute(rng(), rng(), AsPtr(rng()));
         else
-            base->GetAttribute(rng(), rng(), rng());
+            base->GetAttribute(AsPtr(rng()), rng(), rng());
         break;
     default: { // a builder never set up: no vertices, no subsets, no shape
         FakeContainer box;
@@ -590,7 +595,7 @@ void RunSlots(difftest::Context &ctx)
     sgfx::RegistryScope registry(kBuilderRegistry);
     MissingRecordScope missing;
     ServiceFake service(ctx); // the refit set's head node
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn random{0x1b8bc8, &cRZRandom::Construct, &StandRandom};
     shape::CodePatch randomAt{shape::CodeOf(&cRZRandom::ConstructAt), shape::CodeOf(&StandRandomAt)};
     sgfx::CheckSides(ctx, "water builder slots", 48, BuildSlotsWorld, [&](bool original, std::mt19937 &rng) {
@@ -623,17 +628,21 @@ void RunSlots(difftest::Context &ctx)
 constexpr uint32_t kMaxTiles = 4;
 constexpr uint32_t kMaxVertices = (kMaxTiles + 1) * (2 * kMaxTiles + 2);
 
-// cTerrainGeometryData: GridHeight 0x3b58c0 reads the z of vertex i of the array at +0x10.
-struct FakeGrid {
-    virtual uint32_t QueryInterface(uint32_t, void **) { drawfx::Note("grid query", id); return 0; } // 0
-    virtual uint32_t AddRef() { drawfx::Note("grid addref", {id, uint32_t(++refs)}); return uint32_t(refs); } // 1
-    virtual uint32_t Release() { drawfx::Note("grid release", {id, uint32_t(--refs)}); return uint32_t(refs); } // 2
-    uint32_t pad[3];
-    Vec3 *vertices; // +0x10
-    uint32_t id;
-    int32_t refs;
-    Vec3 storage[kMaxVertices];
+// The grid is a real cTerrainGeometryData (GetVertexHeight 0x3b58c0 reads its positions), only its references and
+// lookups recorded.
+struct FakeGrid : nTSSG::cTerrainGeometryData {
+    bool QueryInterface(uint32_t, void **) override { drawfx::Note("grid query", id); return false; }
+    uint32_t AddRef() override { drawfx::Note("grid addref", {id, uint32_t(++refs)}); return uint32_t(refs); }
+    uint32_t Release() override { drawfx::Note("grid release", {id, uint32_t(--refs)}); return uint32_t(refs); }
+    uint32_t id = 0;
+    int32_t refs = 0;
 };
+// Made on first use: the constructor needs the mapped image.
+FakeGrid &Grid(uint32_t g)
+{
+    static FakeGrid *const grids = new FakeGrid[2];
+    return grids[g];
+}
 
 #define SGWB_BADT(who, n) \
     virtual uint32_t Bad##n() { drawfx::Note(who " bad slot", n); return 0; }
@@ -672,10 +681,16 @@ struct FakePainter {
     SGWB_BADT("painter", 15) SGWB_BADT("painter", 16) SGWB_BADT("painter", 17)
     virtual uint32_t GetLayerIndex(void *name) // 18
     {
-        const uint32_t names[3] = {0x10da1f8, 0x10da218, 0x100d414};
+        // The original passes the image's strings (0x10da1f8, 0x10da218, 0x100d414; this test image runs no static
+        // initialisers, so they are empty); ours builds the names itself, found here by their text.
+        static const uint32_t addresses[3] = {0x10da1f8, 0x10da218, 0x100d414};
+        static const char *const names[3] = {"terrain-seabed-shallow", "terrain-seabed-deep", "terrain-beach"};
         uint32_t which = 0xff;
         for (uint32_t i = 0; i < 3; ++i)
-            if (name == GameAddress<void>(names[i])) which = i;
+            if (name == GameAddress<void>(addresses[i])) which = i;
+        if (which == 0xff)
+            for (uint32_t i = 0; i < 3; ++i)
+                if (std::strcmp(static_cast<cRZString *>(name)->ToChar(), names[i]) == 0) which = i;
         drawfx::Note("GetLayerIndex", which);
         return 0x5a5a5a00u | (which == 0xff ? 0xeeu : layers[which]); // high bytes a register's leftovers
     }
@@ -715,7 +730,6 @@ struct FakePlacement {
 #undef SGWB_BADT
 #undef SGWB_BAD
 
-FakeGrid gGrids[2];
 FakeTerrain gTerrains[2];
 FakePainter gPainter;
 FakePlacement gPlacement;
@@ -761,11 +775,11 @@ void BuildGridWorld(uint32_t seed, drawfx::Cells &)
 {
     std::mt19937 rng(seed * 104729u + 7u);
     for (uint32_t g = 0; g < 2; ++g) {
-        FakeGrid &grid = gGrids[g];
+        FakeGrid &grid = Grid(g);
         grid.id = 700 + g;
         grid.refs = 1;
-        grid.vertices = grid.storage;
-        for (Vec3 &v : grid.storage) v = Vec3{float(rng() % 7), float(rng() % 7), Height(rng)};
+        grid.mPositions.resize(kMaxVertices);
+        for (auto &v : grid.mPositions) v = Vec3{float(rng() % 7), float(rng() % 7), Height(rng)};
         FakeTerrain &terrain = gTerrains[g];
         std::memset(terrain.words, 0, sizeof(terrain.words));
         terrain.words[0] = 710 + g;
@@ -823,7 +837,7 @@ void BuildGridWorld(uint32_t seed, drawfx::Cells &)
 // 0xc0a6a1 (thiscall on the curve 0x10da238, ret 4): the depth curve, a line here.
 float __fastcall StandCurve(void *curve, void *, float depth)
 {
-    drawfx::Note("curve", {uint32_t(curve == GameAddress<void>(0x10da238)), Bits(depth)});
+    drawfx::Note("curve", {uint32_t(curve == &DepthCurve()), Bits(depth)});
     return depth * gCurveScale + 100.0f;
 }
 
@@ -854,7 +868,7 @@ void __fastcall StandLotSubset(void *terrain, void *, const Coord *coord, const 
 uint32_t RefId(const void *p)
 {
     for (uint32_t g = 0; g < 2; ++g) {
-        if (p == &gGrids[g]) return gGrids[g].id;
+        if (p == &Grid(g)) return Grid(g).id;
         if (p == &gTerrains[g]) return gTerrains[g].id();
     }
     if (p == &gPainter) return 720;
@@ -947,12 +961,16 @@ void Setup(uint32_t width, uint32_t height, FakeTerrain *terrain)
     else
         State(gObject)->Setup(width, height, terrain);
 }
-void Update()
+// The depths (water minus terrain, TileDepths, TileDepthChanged, the stored ones) and the painting are float arithmetic
+// that the original does on the x87: Update runs under modes drawn apart for each unit (lane 261121c).
+void Update(std::mt19937 &rng)
 {
+    fpmode::Draw modes(rng);
     if (gOriginal)
         gCtx->Original<UpdateFn>(0x3b7850)(gObject);
     else
         State(gObject)->Update();
+    fpmode::Draw::Note();
 }
 void SetVertexHeight(uint32_t x, uint32_t y, float z)
 {
@@ -973,6 +991,68 @@ uint32_t IsTriangleDry(Coord coord)
     if (gOriginal) return gCtx->Original<IsTriangleDryFn>(0x3b7080)(gObject, coord) & 0xff;
     return State(gObject)->IsTriangleDry(coord);
 }
+// 0x3b6940 (ret 8), read only: under modes drawn apart for each unit, as its depth is subtracted on the x87.
+uint32_t TileDepthChanged(uint32_t x, int32_t y, std::mt19937 &rng)
+{
+    fpmode::Draw modes(rng);
+    if (gOriginal) return gCtx->Original<TileDepthChangedFn>(0x3b6940)(gObject, x, y) & 0xff;
+    return State(gObject)->TileDepthChanged(x, y);
+}
+// A height for the TileDepths probe, as bits: a NaN (quiet or signalling, either sign, its payload drawn or, against a
+// NaN `other`, sometimes other's), a denormal (or a zero or the smallest normal), or a usual height.
+uint32_t ProbeHeight(std::mt19937 &rng, uint32_t other)
+{
+    static const uint32_t kPayloads[] = {0x400000u, 0x400001u, 0x7fffffu, 0x400100u, 0x000001u, 0x3fffffu, 0x200000u};
+    static const uint32_t kDenormals[] = {0x00000001u, 0x00000002u, 0x00400000u, 0x007fffffu, 0x80000001u,
+                                          0x80400000u, 0x007ffffeu, 0x00800000u, 0x00000000u, 0x80000000u};
+    const uint32_t sign = rng() % 2 ? 0x80000000u : 0u;
+    const bool otherNaN = (other & 0x7f800000u) == 0x7f800000u && (other & 0x7fffffu);
+    switch (rng() % 4) {
+    case 0:
+    case 1: return 0x7f800000u | sign | (otherNaN && rng() % 3 == 0 ? other & 0x7fffffu : kPayloads[rng() % 7]);
+    case 2: return kDenormals[rng() % 10];
+    default: return Bits(Height(rng));
+    }
+}
+
+// TileDepths 0x3b66f0 (ret 0xc) called directly on one tile whose water and ground heights are set (as bits) to NaN and
+// denormal pairs, then put back (lane 261121c's merge check). Each depth is the x87's `fsubr dword [z]` with the ground
+// in st0 (GridHeight's result, quieted by its load): two NaNs are picked as the x87 does (a signalling z, the larger
+// payload, a tie's signs), and denormals are neither read as zeros nor flushed, whatever MXCSR's DAZ and FTZ (drawn).
+void ProbeTileDepths(std::mt19937 &rng)
+{
+    using TileDepthsFn = void(__thiscall *)(void *, int32_t, int32_t, float *);
+    cWaterGeometryBuilder *const b = State(gObject);
+    const int32_t x = int32_t(rng() % b->mWidth), y = int32_t(rng() % b->mHeight), s = b->mStride;
+    const int32_t at[4] = {s * x + 2 * y, s * x + 2 * y + 2, s * (x + 1) + 2 * y + 2, s * (x + 1) + 2 * y};
+    FakeGrid *const grid = static_cast<FakeGrid *>(b->mGrid);
+    uint32_t saved[4][2], drawn[4][2];
+    for (int c = 0; c < 4; ++c) {
+        std::memcpy(&saved[c][0], &b->mPositions[at[c]].z, 4);
+        std::memcpy(&saved[c][1], &grid->mPositions[at[c]].z, 4);
+        drawn[c][0] = ProbeHeight(rng, 0);
+        drawn[c][1] = ProbeHeight(rng, drawn[c][0]);
+        std::memcpy(&b->mPositions[at[c]].z, &drawn[c][0], 4);
+        std::memcpy(&grid->mPositions[at[c]].z, &drawn[c][1], 4);
+    }
+    float out[4] = {};
+    {
+        fpmode::Draw modes(rng);
+        fpmode::Flush flush(rng);
+        if (gOriginal)
+            gCtx->Original<TileDepthsFn>(0x3b66f0)(gObject, x, y, out);
+        else
+            b->TileDepths(x, y, out);
+    }
+    uint32_t words[4];
+    std::memcpy(words, out, sizeof words);
+    for (int c = 0; c < 4; ++c) {
+        drawfx::Note("tile depth probe", {drawn[c][0], drawn[c][1], words[c]});
+        std::memcpy(&b->mPositions[at[c]].z, &saved[c][0], 4);
+        std::memcpy(&grid->mPositions[at[c]].z, &saved[c][1], 4);
+    }
+}
+
 void GrowDirtyRect(int32_t x, int32_t y)
 {
     if (gOriginal)
@@ -1033,7 +1113,7 @@ void OperateGrid(unsigned op, std::mt19937 &rng, FakeTerrain *&terrain)
         break;
     }
     case 5:
-    case 6: drawfx::Note("update", 0); Update(); break;
+    case 6: drawfx::Note("update", 0); Update(rng); break;
     case 7: {
         const Coord coord{rng() % width, rng() % height, rng() % 4};
         const char *const name = kSubsetNames[rng() % kSubsetCount];
@@ -1062,14 +1142,21 @@ void OperateGrid(unsigned op, std::mt19937 &rng, FakeTerrain *&terrain)
     case 12: {
         const uint32_t x = rng() % (width + 1), y = rng() % (height + 1);
         drawfx::Note("height", {x, y, Bits(GetVertexHeight(x, y))});
+        ProbeTileDepths(rng);
         break;
     }
     case 13: { // the terrain under a vertex moved, then the vertex marked dirty
         const uint32_t x = rng() % (width + 1), y = rng() % (height + 1);
         FakeGrid *const grid = reinterpret_cast<FakeGrid *>(terrain->words[(0x3c - 4) / 4]);
-        const float z = Height(rng);
+        float &ground = grid->mPositions[uint32_t(b->mStride) * x + 2 * y].z;
+        float z = Height(rng);
+        if (rng() % 4) // TileDepthChanged's threshold (0.01) away from the old height, give or take ulps of a depth
+            z = ground + (rng() % 2 ? 0.01f : -0.01f) + float(int(rng() % 9) - 4) * 5.9604645e-8f;
         drawfx::Note("terrain height", {x, y, Bits(z)});
-        grid->storage[uint32_t(b->mStride) * x + 2 * y].z = z;
+        ground = z;
+        const uint32_t tx = x < width ? x : x - 1, ty = y < height ? y : y - 1;
+        for (int k = 0; k < 3; ++k) // read only, under three draws of the modes
+            drawfx::Note("tile depth changed", {tx, ty, TileDepthChanged(tx, int32_t(ty), rng)});
         GrowDirtyRect(int32_t(x), int32_t(y));
         break;
     }
@@ -1126,14 +1213,15 @@ void OperateGrid(unsigned op, std::mt19937 &rng, FakeTerrain *&terrain)
 
 void RunGrid(difftest::Context &ctx)
 {
-    shape::StandIn framework{0x1ae18d, &GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &GZCOM, &StandFramework};
     shape::StandIn random{0x1b8bc8, &cRZRandom::Construct, &StandRandom};
     shape::CodePatch randomAt{shape::CodeOf(&cRZRandom::ConstructAt), shape::CodeOf(&StandRandomAt)};
     ServiceFake service(ctx);
     ThresholdScope thresholds;
     PlacementCellScope placement;
-    shape::CodePatch curve{0xc0a6a1, reinterpret_cast<const void *>(&StandCurve)};
-    shape::CodePatch lotSubset{0x297ad0, reinterpret_cast<const void *>(&StandLotSubset)};
+    shape::StandIn curve{0xc0a6a1, &startupobj::ZeroedVector20::Evaluate, &StandCurve};
+    shape::StandIn lotSubset{0x297ad0, &nTSSG::cTerrain::AssignLotSubset, &StandLotSubset};
+    Grid(0); // made outside the sides: its constructor seeds a generator, which is logged
     sgfx::CheckSides(ctx, "water builder grid", 96, BuildGridWorld, [&](bool original, std::mt19937 &rng) {
         SideScope side(ctx, original);
         gObject = Make();
@@ -1141,7 +1229,7 @@ void RunGrid(difftest::Context &ctx)
         if (rng() % 8 == 0) { // never set up: Build and Update do nothing much
             DumpState(gObject, false);
             Build();
-            Update();
+            Update(rng);
         }
         Setup(1 + rng() % kMaxTiles, 1 + rng() % kMaxTiles, terrain);
         if (rng() % 6 == 0) gObject[0xd9] = 0; // the collision flag: nothing in the game clears it
@@ -1156,11 +1244,11 @@ void RunGrid(difftest::Context &ctx)
             OperateGrid(op, rng, terrain);
             if (k % 8 == 7) DumpState(gObject);
         }
-        Update();
+        Update(rng);
         DumpState(gObject);
         Build();
         drawfx::Note("last release", Face(gObject)->Release());
-        for (const FakeGrid &g : gGrids) drawfx::Note("grid refs", {g.id, uint32_t(g.refs)});
+        for (uint32_t g = 0; g < 2; ++g) drawfx::Note("grid refs", {Grid(g).id, uint32_t(Grid(g).refs)});
         for (const FakeTerrain &t : gTerrains) drawfx::Note("terrain refs", {t.id(), uint32_t(t.refs)});
         drawfx::Note("service refs", {uint32_t(gPlacement.refs), uint32_t(gPainter.refs)});
         side.End();

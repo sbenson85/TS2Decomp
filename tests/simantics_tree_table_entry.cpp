@@ -13,6 +13,7 @@
 // side's). The two padding bytes of an advertisement (+0xa) are not compared: the original's element copy (0x430940) copies
 // the dword at +4 and the word at +8 only, so they hold whatever the heap had.
 #include "code_patch.h"
+#include "vt_pairs.h"
 #include "difftest.h"
 #include "free_recorder.h"
 #include "game_allocator.h"
@@ -111,7 +112,7 @@ void Capture(Blob &out, int route, const Entry *e)
         Bits(e->mCustomAttenuation), e->mFlags, e->mIndex, e->mAutonomyThreshold, e->mJoinIndex, e->mFacialAnimType,
         Bits(e->mMemoryIterativeMultiplier), e->mIconTableIndex, e->mIconGuid});
     const cRZString &name = e->mName.mString;
-    out.push_back(*reinterpret_cast<const uint32_t *>(&name) == P(GameAddress<void>(0xd9b470)) ? 0x5A : 0x5B);
+    out.push_back(vtpair::IsTable(vtpair::WordAt(&name), 0xd9b470) ? 0x5A : 0x5B);
     out.push_back(name.mRefCount);
     out.push_back(uint32_t(name.mString.size()));
     for (char c : name.mString) out.push_back(uint8_t(c));
@@ -168,7 +169,7 @@ void Seed(Entry *e, uint32_t seed)
             ads.resize(r() % 18);
             if (r() % 3 == 0) ads.reserve(ads.size() + r() % 5);
             for (auto &ad : ads) {
-                ad.mFirst = r() % 4 == 0 ? int16_t(r() % 12) : 0;
+                ad.mFirst = r() % 4 == 0 ? int16_t(r() % 23) : 0;
                 ad.mSecond = SmallValue(r);
                 ad.mThird = SmallValue(r);
                 if (r() % 4 == 0) ad.mSecond = ad.mThird = 0;
@@ -361,9 +362,8 @@ void Sweep(difftest::Context &ctx, const char *name, uint32_t rva, Case call, ui
         const Blob original = RunRoute(ctx, 0, seed, rva, call, caseSeed);
         for (int route = 1; route <= (adapterRoute ? 2 : 1); ++route) {
             const Blob ours = RunRoute(ctx, route, seed, rva, call, caseSeed);
-            if (original != ours) {
-                size_t at = 0;
-                while (at < original.size() && at < ours.size() && original[at] == ours[at]) ++at;
+            if (!vtpair::SameWords(original, ours)) {
+                size_t at = vtpair::FirstDiff(original, ours);
                 ctx.Fail("%s seed %u route %d: differs at word %zu (%zu / %zu words): %08x / %08x", name, seed, route, at,
                     original.size(), ours.size(), at < original.size() ? original[at] : 0, at < ours.size() ? ours[at] : 0);
                 if (std::getenv("GN_DUMP")) { // the words around the first difference
@@ -683,7 +683,7 @@ DIFF_TEST(TreeTableEntry_Person, 0x433720)
     Sweep(ctx, "GetMotiveScore", 0x432f00, [](Ctx &c) -> uint32_t {
         std::map<int32_t, int32_t> personality;
         const uint32_t keys = c.r() % 12;
-        for (uint32_t i = 0; i < keys; ++i) personality[c.r() % 3 ? GameAddress<const int32_t>(Entry::kMotiveTable)[3 * (c.r() % 12)] : int32_t(c.r() % 16)] = int32_t(c.r() % 2001) - 1000;
+        for (uint32_t i = 0; i < keys; ++i) personality[c.r() % 3 ? GameAddress<const int32_t>(Entry::kMotiveTable)[3 * (c.r() % 12)] : int32_t(c.r() % 24)] = int32_t(c.r() % 2001) - 1000;
         uint32_t motive = AnyMotive(c.r), stage = AnyStage(c.r);
         // Mostly an ad that exists, with a type (the personality path): the seeds alone rarely reach it.
         if (c.r() % 4 != 0 && !c.e->mMotiveAds.empty()) {
@@ -691,12 +691,14 @@ DIFF_TEST(TreeTableEntry_Person, 0x433720)
             auto &ads = c.e->mMotiveAds[stage];
             if (!ads.empty()) {
                 motive = c.r() % ads.size();
-                ads[motive].mFirst = int16_t(c.r() % 12);
+                ads[motive].mFirst = int16_t(c.r() % 23);
+                // Give the person a value for the person data this type reads, so every table row matters.
+                if (c.r() % 2) personality[GameAddress<const int32_t>(Entry::kMotiveTable)[3 * ads[motive].mFirst]] = int32_t(c.r() % 2001) - 1000;
                 if (c.r() % 2) ads[motive].mThird = SmallValue(c.r);
             }
         }
         return Bits(Invoke<float>(c, 0x432f00, &A::GetMotiveScore, motive, stage, static_cast<void *>(&personality)));
-    }, 160);
+    }, 300);
 }
 
 // Use records (73..75), attenuation (84, 85) and the name (89, 91).
@@ -968,26 +970,25 @@ DIFF_TEST(TreeTableEntry_Lifetime, 0x430f60)
     }
 }
 
-// DumpText (92) is the original's code (forwarded, 0x432060 not hooked): our slot reaches it with the entry, the stream
-// and the second dword the original pops (ret 8) without reading.
-static void *gDumpThis, *gDumpStream;
-static uint32_t gDumpHits, gDumpExtra;
-static void __fastcall DumpStand(void *self, void *, void *stream, uint32_t extra)
+// DumpText (92): every write to the stream (which slot, the value, the text of each string) and the row it answers, on the
+// original's code (route 0), ours (route 1) and the adapter (route 2), over entries seeded with every field, flag and advertisement shape.
+static uint8_t __fastcall OutText(void *, void *, const char *text)
 {
-    ++gDumpHits;
-    gDumpThis = self;
-    gDumpStream = stream;
-    gDumpExtra = extra;
+    Note(14);
+    for (const char *p = text; *p; ++p) gLog.push_back(uint8_t(*p));
+    gLog.push_back(0x100);
+    return 0x43;
 }
 DIFF_TEST(TreeTableEntry_DumpText, 0x432060)
 {
     ServiceEnv env;
-    shape::CodePatch patch(0x432060, reinterpret_cast<const void *>(&DumpStand));
-    Entry *e = new Entry;
-    void *stream = reinterpret_cast<void *>(0x5714);
-    CallSlot<void>(e, shape::SlotOf(Entry::kOriginalVTable, Entry::kVTableSlots, 0x432060), stream, uint32_t(0x6d2e));
-    if (gDumpHits != 1 || gDumpThis != e || gDumpStream != stream || gDumpExtra != 0x6d2e)
-        ctx.Fail("DumpText: %u calls, this %p, stream %p, extra %#x", gDumpHits, gDumpThis, gDumpStream, gDumpExtra);
-    ++ctx.cases;
-    delete e;
+    gOutVT[14] = reinterpret_cast<void *>(&OutText);
+    Sweep(ctx, "DumpText", 0x432060, [](Ctx &c) -> uint32_t {
+        if (c.r() % 3 == 0) c.e->mFlags |= 0x1 | 0x800 | 0x400 | 0x200 | 0x10 | 0x40 | 0x10000; // every age
+        const uint32_t row = c.r() % 5 == 0 ? c.r() : c.r() % 100;
+        void *stream = gOut;
+        if (c.route == 0) return c.ctx.Original<uint32_t(__thiscall *)(void *, void *, uint32_t)>(0x432060)(c.e, stream, row);
+        if (c.route == 1) return CallSlot<uint32_t>(c.e, Slot(0x432060), stream, row);
+        return A::DumpText(c.e, nullptr, reinterpret_cast<cIGZOStream *>(stream), row);
+    }, 120);
 }

@@ -1,9 +1,11 @@
 // Differential tests for the SimAntics call stack (cTSTreeStack, src/simantics/TreeStack.cpp): the object is real
-// memory with the game's vtable and a std::vector of fake frames (recording AddRef / Release / Write / Read), so the
+// memory built by our constructor and a std::vector of fake frames (recording AddRef / Release / Write / Read), so the
 // original's and our calls are compared on the references taken and given back, the vector's contents and capacity,
 // the thrown errors and the stream calls.
+#include "our_slot.h"
 #include "simantics_pool.h"
 #include "simantics_treeio.h"
+#include "shape.h"
 
 #include <windows.h>
 
@@ -56,7 +58,6 @@ void BuildStack(StackFx &fx, uint32_t seed)
         c.refs = 5;
     }
     fx.s = new (fx.raw) cTSTreeStack();
-    fx.s->mVTable = GameAddress<void>(cTSTreeStack::kVTable);
     const uint32_t count = r() % 6;
     // Built through the plain-pointer view: the setup must not call the frames' AddRef (the references the stack would
     // hold are the fakes' initial counts).
@@ -121,19 +122,42 @@ template <typename Call> Result RunOne(uint32_t seed, Call call)
     return res;
 }
 
+// The original of a cTSTreeStack function, or (in the third run) the function in the same slot of our table.
+template <typename Fn> ourslot::Routed<Fn> StackSlot(difftest::Context &ctx, uint32_t rva)
+{
+    return ourslot::Route<Fn>(ctx, rva, cTSTreeStack::kVTable, 17);
+}
+
+bool Differ(const Result &a, const Result &b)
+{
+    return a.kind != b.kind || a.thrown != b.thrown || a.ret != b.ret || a.trace != b.trace || a.state != b.state;
+}
+
 template <typename Orig, typename Ours>
 void Run(difftest::Context &ctx, const char *name, uint32_t seeds, Orig original, Ours ours)
 {
     for (uint32_t seed = 0; seed < seeds; ++seed) {
+        ourslot::gHasSlot = false;
         Result a = RunOne(seed, original);
         Result b = RunOne(seed, ours);
+        bool throughTable = false;
+        if (!ourslot::gHasSlot) {
+            ctx.Fail("%s: the original is in no slot of cTSTreeStack's table", name);
+            return;
+        }
+        if (!Differ(a, b)) {
+            const ourslot::Through route;
+            b = RunOne(seed, original);
+            throughTable = true;
+        }
         ++ctx.cases;
-        if (a.kind != b.kind || a.thrown != b.thrown || a.ret != b.ret || a.trace != b.trace || a.state != b.state) {
+        if (Differ(a, b)) {
             size_t k = 0;
             while (k < a.trace.size() && k < b.trace.size() && a.trace[k] == b.trace[k]) ++k;
             size_t j = 0;
             while (j < a.state.size() && j < b.state.size() && a.state[j] == b.state[j]) ++j;
-            ctx.Fail("%s seed %u: kind %d/%d thrown %d/%d ret 0x%x/0x%x trace %zu/%zu (diff at %zu) state %zu/%zu (diff at %zu: 0x%x/0x%x)", name, seed, a.kind,
+            ctx.Fail("%s%s seed %u: kind %d/%d thrown %d/%d ret 0x%x/0x%x trace %zu/%zu (diff at %zu) state %zu/%zu (diff at %zu: 0x%x/0x%x)", name,
+                     throughTable ? " (our table)" : "", seed, a.kind,
                      b.kind, a.thrown, b.thrown, a.ret, b.ret, a.trace.size(), b.trace.size(), k, a.state.size(), b.state.size(), j,
                      j < a.state.size() ? a.state[j] : 0xdead, j < b.state.size() ? b.state[j] : 0xdead);
         }
@@ -158,8 +182,8 @@ uint32_t __fastcall CountStackAddRef(void *, void *)
 
 DIFF_TEST(TreeStack_QueryInterface, 0x577b20)
 {
-    auto fn = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **)>(0x577b20);
-    void *vt[16];
+    auto fn = StackSlot<uint32_t(__thiscall *)(void *, uint32_t, void **)>(ctx, 0x577b20);
+    void *vt[17];
     std::memcpy(vt, GameAddress<void>(cTSTreeStack::kVTable), sizeof(vt));
     vt[1] = reinterpret_cast<void *>(&CountStackAddRef);
     auto iidFor = [](uint32_t seed) { return seed % 3 == 0 ? 0x7abea0d5u : (seed % 3 == 1 ? 1u : 77u); };
@@ -167,84 +191,92 @@ DIFF_TEST(TreeStack_QueryInterface, 0x577b20)
         ctx, "QueryInterface", 3000,
         [&](StackFx &fx, uint32_t seed) {
             void *out = nullptr;
-            fx.s->mVTable = vt;
+            shape::VTableAt(fx.s, 0) = vt;
             gStackAddRefs = 0;
             const uint32_t ok = fn(fx.s, iidFor(seed), &out) & 0xff;
             return ok | (out == fx.s ? 0x100u : 0u) | gStackAddRefs << 12;
         },
         [&](StackFx &fx, uint32_t seed) {
             void *out = nullptr;
-            fx.s->mVTable = vt;
+            shape::VTableAt(fx.s, 0) = vt;
             gStackAddRefs = 0;
-            const uint32_t ok = fx.s->QueryInterface(iidFor(seed), &out) & 0xff;
+            const uint32_t ok = cTSTreeStackAdapters::QueryInterface(fx.s, nullptr, iidFor(seed), &out) & 0xff;
             return ok | (out == fx.s ? 0x100u : 0u) | gStackAddRefs << 12;
         });
 }
 
 DIFF_TEST(TreeStack_Reset, 0x577850)
 {
-    auto fn = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x577850);
+    auto fn = StackSlot<void(__thiscall *)(void *, uint32_t)>(ctx, 0x577850);
     const uint32_t sizes[] = {0, 1, 3, 5, 6, 7, 8, 20, 100, 0x3fffffffu, 0x40000000u, 0xffffffffu};
     Run(
         ctx, "Reset", 4000, [&](StackFx &fx, uint32_t seed) { return (fn(fx.s, sizes[seed % 12]), 0u); },
-        [&](StackFx &fx, uint32_t seed) { return (fx.s->Reset(sizes[seed % 12]), 0u); });
+        [&](StackFx &fx, uint32_t seed) { return (cTSTreeStackAdapters::Reset(fx.s, nullptr, sizes[seed % 12]), 0u); });
 }
 
 DIFF_TEST(TreeStack_Push, 0x577a70)
 {
-    auto fn = ctx.Original<void(__thiscall *)(void *, void *, uint32_t, void *)>(0x577a70);
+    auto fn = StackSlot<void(__thiscall *)(void *, void *, uint32_t, void *)>(ctx, 0x577a70);
     Run(
         ctx, "Push", 4000,
         [&](StackFx &fx, uint32_t seed) { return (fn(fx.s, FrameArg(fx, seed), seed & 1, nullptr), 0u); },
         [&](StackFx &fx, uint32_t seed) {
-            fx.s->Push(static_cast<cTSTreeStackElem *>(FrameArg(fx, seed)), seed & 1, nullptr);
+            cTSTreeStackAdapters::Push(fx.s, nullptr, static_cast<cTSTreeStackElem *>(FrameArg(fx, seed)), seed & 1, nullptr);
             return 0u;
         });
 }
 
 DIFF_TEST(TreeStack_Pop, 0x577a00)
 {
-    auto fn = ctx.Original<void(__thiscall *)(void *, uint32_t, void *)>(0x577a00);
+    auto fn = StackSlot<void(__thiscall *)(void *, uint32_t, void *)>(ctx, 0x577a00);
     Run(
         ctx, "Pop", 3000, [&](StackFx &fx, uint32_t seed) { return (fn(fx.s, seed & 1, nullptr), 0u); },
-        [&](StackFx &fx, uint32_t seed) { return (fx.s->Pop(seed & 1, nullptr), 0u); });
+        [&](StackFx &fx, uint32_t seed) { return (cTSTreeStackAdapters::Pop(fx.s, nullptr, seed & 1, nullptr), 0u); });
 }
 
 DIFF_TEST(TreeStack_Clear, 0x577e60)
 {
-    auto fn = ctx.Original<void(__thiscall *)(void *)>(0x577e60);
+    auto fn = StackSlot<void(__thiscall *)(void *)>(ctx, 0x577e60);
     Run(
-        ctx, "Clear", 3000, [&](StackFx &fx, uint32_t) { return (fn(fx.s), 0u); }, [&](StackFx &fx, uint32_t) { return (fx.s->Clear(), 0u); });
+        ctx, "Clear", 3000, [&](StackFx &fx, uint32_t) { return (fn(fx.s), 0u); }, [&](StackFx &fx, uint32_t) { return (cTSTreeStackAdapters::Clear(fx.s, nullptr), 0u); });
 }
 
 DIFF_TEST(TreeStack_GetAt, 0x577390)
 {
-    auto fn = ctx.Original<void *(__thiscall *)(void *, int32_t)>(0x577390);
+    auto fn = StackSlot<void *(__thiscall *)(void *, int32_t)>(ctx, 0x577390);
     Run(
         ctx, "GetAt", 4000,
         [&](StackFx &fx, uint32_t seed) { return Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fn(fx.s, static_cast<int32_t>(seed % 9) - 2)))); },
-        [&](StackFx &fx, uint32_t seed) { return Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fx.s->GetAt(static_cast<int32_t>(seed % 9) - 2)))); });
+        [&](StackFx &fx, uint32_t seed) { return Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cTSTreeStackAdapters::GetAt(fx.s, nullptr, static_cast<int32_t>(seed % 9) - 2)))); });
+    // Slot 8, the const form of the same accessor.
+    Run(
+        ctx, "const GetAt", 4000,
+        [&](StackFx &fx, uint32_t seed) { return Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fn(fx.s, static_cast<int32_t>(seed % 9) - 2)))); },
+        [&](StackFx &fx, uint32_t seed) {
+            const cTSTreeStack *const stack = fx.s;
+            return Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(stack->cTSTreeStack::GetAt(static_cast<int32_t>(seed % 9) - 2))));
+        });
 }
 
 DIFF_TEST(TreeStack_Write, 0x5784c0)
 {
-    auto fn = ctx.Original<uint32_t(__thiscall *)(void *, void *, void *)>(0x5784c0);
+    auto fn = StackSlot<uint32_t(__thiscall *)(void *, void *, void *)>(ctx, 0x5784c0);
     Run(
         ctx, "Write", 4000, [&](StackFx &fx, uint32_t) { return fn(fx.s, &fx.io.out, &fx.io.ownerWriter) & 0xff; },
-        [&](StackFx &fx, uint32_t) { return static_cast<uint32_t>(fx.s->Write(&fx.io.out, &fx.io.ownerWriter)) & 0xff; });
+        [&](StackFx &fx, uint32_t) { return static_cast<uint32_t>(cTSTreeStackAdapters::Write(fx.s, nullptr, &fx.io.out, &fx.io.ownerWriter)) & 0xff; });
 }
 
 DIFF_TEST(TreeStack_Read, 0x577b80)
 {
-    auto fn = ctx.Original<uint32_t(__thiscall *)(void *, void *, void *, uint32_t)>(0x577b80);
+    auto fn = StackSlot<uint32_t(__thiscall *)(void *, void *, void *, uint32_t)>(ctx, 0x577b80);
     Run(
         ctx, "Read", 4000, [&](StackFx &fx, uint32_t seed) { return fn(fx.s, &fx.io.in, &fx.io.ownerReader, seed) & 0xff; },
-        [&](StackFx &fx, uint32_t seed) { return static_cast<uint32_t>(fx.s->Read(&fx.io.in, &fx.io.ownerReader, seed)) & 0xff; });
+        [&](StackFx &fx, uint32_t seed) { return static_cast<uint32_t>(cTSTreeStackAdapters::Read(fx.s, nullptr, &fx.io.in, &fx.io.ownerReader, seed)) & 0xff; });
 }
 
 DIFF_TEST(TreeStack_NewFrame, 0x576200)
 {
-    auto fn = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t, void **)>(0x576200);
+    auto fn = StackSlot<uint32_t(__thiscall *)(void *, uint32_t, void **)>(ctx, 0x576200);
     Run(
         ctx, "NewFrame", 4000,
         [&](StackFx &fx, uint32_t seed) {
@@ -254,17 +286,16 @@ DIFF_TEST(TreeStack_NewFrame, 0x576200)
         },
         [&](StackFx &fx, uint32_t seed) {
             void *out = nullptr;
-            const uint32_t ok = fx.s->NewFrame(seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 77u), &out) & 0xff;
+            const uint32_t ok = cTSTreeStackAdapters::NewFrame(fx.s, nullptr, seed % 3 == 0 ? 0x7a53b3ddu : (seed % 3 == 1 ? 1u : 77u), &out) & 0xff;
             return ok ^ Norm(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out))) << 1;
         });
 }
 
 DIFF_TEST(TreeStack_Destroy, 0x575d40)
 {
-    auto fn = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x575d40);
+    auto fn = StackSlot<void *(__thiscall *)(void *, uint32_t)>(ctx, 0x575d40);
     auto make = [](StackFx &fx) {
         cTSTreeStack *o = new (::operator new(sizeof(cTSTreeStack))) cTSTreeStack();
-        o->mVTable = GameAddress<void>(cTSTreeStack::kVTable);
         for (void *f : RawFrames(fx.s->mFrames)) RawFrames(o->mFrames).push_back(f);
         return o;
     };
@@ -285,7 +316,7 @@ DIFF_TEST(TreeStack_Destroy, 0x575d40)
         [&](StackFx &fx, uint32_t seed) {
             cTSTreeStack *o = make(fx);
             const uint32_t flags = seed & 3;
-            const bool same = o->Destroy(flags) == o;
+            const bool same = cTSTreeStackAdapters::DeletingDestructor(o, nullptr, flags) == o;
             finish(o, flags);
             return same ? 1u : 0u;
         });

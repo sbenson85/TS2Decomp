@@ -1,5 +1,6 @@
 // Opcodes 0x21, 0x30 and 0x7a (framework and notes: tests/simantics_prims_mid.h).
 #include "simantics_prims_mid.h"
+#include "scoped_restore.h"
 
 #include <windows.h>
 
@@ -123,31 +124,30 @@ void *__fastcall NoFramework(void *, void *)
 DIFF_TEST(PrimMid_Prim30, 0x59d590)
 {
     // The director singleton in the image: built by its original constructor, on the getter's fast path, with its
-    // framework field (+0x30, what GetDirectorFrameworkObject returns) pointing to the world's director object.
+    // framework field (+0x30, what GZCOM returns) pointing to the world's director object.
     // 0x9c5b7e (the cached service the handler notifies) is served from its cache cell, 0x10f51b4.
     uint8_t *director = ctx.image.At<uint8_t>(0x10c9390);
     const uint32_t tlsIndex = *ctx.image.At<uint32_t>(0x10df814);
     int *tls = reinterpret_cast<int **>(__readfsdword(0x2c))[tlsIndex];
-    const int savedEpoch = tls[1];
-    const int savedGuard = *ctx.image.At<int>(0x10c93f4);
-    uint8_t savedBytes[0x64];
-    std::memcpy(savedBytes, director, sizeof(savedBytes));
+    const ScopedRestore epoch(tls[1]);
+    const ScopedRestore guard(*ctx.image.At<int>(0x10c93f4));
+    const ScopedRestore directorBytes(director, 0x64);
     // The constructor asks the framework service (game global 0x10c9378) for the framework pointer, through slot 23.
     static void *fakeVTable[32];
     static struct { void *vtable; uint32_t pad; } fakeService;
     fakeVTable[23] = reinterpret_cast<void *>(&NoFramework);
     fakeService.vtable = fakeVTable;
-    void *const savedService = *ctx.image.At<void *>(0x10c9378);
+    const ScopedRestore service(*ctx.image.At<void *>(0x10c9378));
     *ctx.image.At<void *>(0x10c9378) = &fakeService;
-    void *const savedCache = *ctx.image.At<void *>(0x10f51b4);
+    const ScopedRestore cache(*ctx.image.At<void *>(0x10f51b4));
     std::memset(director, 0xCD, 0x64);
     ctx.Original<void *(__thiscall *)(void *)>(0x144897)(director);
     *ctx.image.At<int>(0x10c93f4) = 5;
     tls[1] = 0x7fffffff;
-    gBeforeRun = [&](World &w) {
+    const ScopedBeforeRun beforeRun(gBeforeRun, [&](World &w) {
         *reinterpret_cast<void **>(director + 0x30) = &w.fk[5];
         *ctx.image.At<void *>(0x10f51b4) = &w.fk[7]; // non-null: a null cache would make 0x9c5b7e look the service up
-    };
+    });
 
     auto build = [](World &w, uint32_t seed) {
         BuildPrim30(w, seed);
@@ -157,12 +157,6 @@ DIFF_TEST(PrimMid_Prim30, 0x59d590)
                           [](PrimMidObject *o, void *f, const PrimParamView *p) { return o->Prim30(f, p); });
     if (st.byRet[1] < 20000) ctx.Fail("coverage: %u returns", st.byRet[1]);
 
-    gBeforeRun = nullptr;
-    tls[1] = savedEpoch;
-    *ctx.image.At<int>(0x10c93f4) = savedGuard;
-    std::memcpy(director, savedBytes, sizeof(savedBytes));
-    *ctx.image.At<void *>(0x10f51b4) = savedCache;
-    *ctx.image.At<void *>(0x10c9378) = savedService;
 }
 
 // ============================================================================================================

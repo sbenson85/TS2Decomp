@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <set>
+#include "rz/MessageIdSet.h"
 #include <unordered_map>
 #include <vector>
 
@@ -206,6 +207,10 @@ public:
     static void Blend(LightMapImages *dst, LightMapImages *src, float t);
     // 0x2c7570 (cdecl): dst = src blended by t (made src's size when empty); nothing for a pitch that isn't 4 * width.
     static void __cdecl BlendImage(nGZSceneGraph::cIImageData *src, nGZSceneGraph::cIImageData *dst, float t);
+    // 0xb3c6c0 (stdcall, MMX in the original; it sits apart, by the lighting parser state's code): each byte of dst
+    // moved toward src's by alpha (its low byte) / 255.
+    static void __stdcall BlendPixels(uint8_t *dst, int32_t dstPitch, const uint8_t *src, int32_t srcPitch,
+                                      int32_t width, int32_t height, int32_t alpha);
     // 0x2c6f20 (cdecl, st0): a wall face's height in levels, the higher top less the lower ground of its two ends.
     static double __cdecl WallFaceHeight(const WallKey *key);
     // 0x2c6950 (cdecl): the incidence table (8-aligned, the allocation's pointer in the dword before it); 0x2c6d80 frees it.
@@ -220,8 +225,8 @@ public:
 
     // Fields (the constructor's values).
     uint8_t mInitialized = 0;                // +0x10
-    std::set<uint32_t> mMessageIds;          // +0x14 {kWorldLoaded}, inserted last
-    uint32_t mPad1c;                         // +0x1c never written (the original aligns the stopwatch to 8)
+    MessageIdSet mMessageIds;          // +0x14 {kWorldLoaded}, inserted last
+    uint32_t mPadding1c;                         // +0x1c before the 8-aligned stopwatch
     LightMapStopwatch mStopwatch;            // +0x20
     uint8_t mStarted = 0;                    // +0x38
     uint8_t mDebug = 0;                      // +0x39 lightMapDebug
@@ -256,11 +261,11 @@ public:
     float mInsetV = 0.0f;                    // +0x180
     float mBorderInsetU;                     // +0x184 unset until Start
     float mBorderInsetV;                     // +0x188
-    cIGZUnknown *mRef18c = nullptr;          // +0x18c counted; nothing in the image sets it (only cleared)
-    int32_t mWord190 = 0;                    // +0x190 the transition's steps left
+    cIGZUnknown *mUnidentified18c = nullptr;          // +0x18c UNKNOWN: released by the destructor 0x2c4f50 and Shutdown 0x2c8140; nothing stores a value
+    int32_t mTransitionStepsLeft = 0;                    // +0x190 the transition's steps left
     int32_t mTransitionSteps = 60;           // +0x194
     float mTransitionStepSize = 0.1f;        // +0x198
-    uint32_t mUnused19c;                     // +0x19c never written
+    uint32_t mPadding19c;                     // +0x19c the tail
 };
 static_assert(offsetof(cLightMapManager, mInitialized) == 0x10 && offsetof(cLightMapManager, mMessageIds) == 0x14 &&
                   offsetof(cLightMapManager, mStopwatch) == 0x20 && offsetof(cLightMapManager, mStarted) == 0x38 &&
@@ -271,8 +276,8 @@ static_assert(offsetof(cLightMapManager, mInitialized) == 0x10 && offsetof(cLigh
                   offsetof(cLightMapManager, mFloors) == 0x118 && offsetof(cLightMapManager, mFreeTiles) == 0x138 &&
                   offsetof(cLightMapManager, mTilesPerRow) == 0x144 && offsetof(cLightMapManager, mWalls) == 0x150 &&
                   offsetof(cLightMapManager, mAtlases) == 0x170 && offsetof(cLightMapManager, mInsetU) == 0x17c &&
-                  offsetof(cLightMapManager, mRef18c) == 0x18c && offsetof(cLightMapManager, mTransitionSteps) == 0x194 &&
-                  offsetof(cLightMapManager, mUnused19c) == 0x19c,
+                  offsetof(cLightMapManager, mUnidentified18c) == 0x18c && offsetof(cLightMapManager, mTransitionSteps) == 0x194 &&
+                  offsetof(cLightMapManager, mPadding19c) == 0x19c,
               "cLightMapManager layout");
 static_assert(sizeof(cLightMapManager) == 0x1a0, "cLightMapManager size");
 

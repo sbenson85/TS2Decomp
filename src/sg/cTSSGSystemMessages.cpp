@@ -1,60 +1,71 @@
 // nTSSG::cTSSGSystem: the message handler and the helpers it runs (lane IR). See src/sg/cTSSGSystem.h.
-#include "sg/DetailObject.h"
-#include "rz/RZMessageServer.h"
-#include "sg/cTSSGSystem.h"
-
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/cGZAny.h"
+#include "gz/cGZMessageServer2.h"
+#include "gz/cIGZMessage2Standard.h"
 #include "gz/cIGZPropertySet.h"
+#include "ifaces/AnimationLODOptions.h"
+#include "ifaces/NbrOwnerInfo.h"
+#include "ifaces/NbrPersonData.h"
+#include "ifaces/cILotImposterDisplay.h"
+#include "ifaces/cILotSkirt.h"
+#include "ifaces/cINHoodOccupantManager.h"
+#include "ifaces/cITSGameStateController.h"
+#include "ifaces/cITSLotInfo.h"
+#include "ifaces/cITSNeighbor.h"
+#include "ifaces/cITSNeighborManager.h"
 #include "misc/UtilitiesE.h"
 #include "rz/RZMemory.h"
+#include "rz/RZMessageServer.h"
+#include "rz/ServiceGetters.h" // GetCachedEffectsManager (0xb39000)
 #include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h"
+#include "sg/DetailObject.h"
+#include "sg/cAwningManager.h"
+#include "sg/cCurvedPoolManager.h"
+#include "sg/cDisplayListCensorRenderStrategy.h"
+#include "sg/cFenceManager.h"
+#include "sg/cFloorManager.h"
+#include "sg/cIDisplayList.h"
+#include "sg/cMaterialManager.h"
+#include "sg/cNHoodTerrain.h"
+#include "sg/cRoofManager.h"
+#include "sg/cRugManager.h"
+#include "sg/cSceneDBAnimSystem.h"
+#include "sg/cSceneManager.h"
+#include "sg/cShadowManager.h"
+#include "sg/cTSSGSystem.h"
+#include "sg/cTerrain.h"
+#include "sg/cTerrainCutoutObjectManager.h"
+#include "sg/cWallManager.h"
+#include "ts/cTSEffectsManager.h"
+#include "world/cWorldDB.h"
+
+#include <cstring>
 
 namespace {
-
-template <int kSlot, typename R = uint32_t, typename... A> __forceinline R Call(const void *object, A... args)
-{
-    return VirtualCall<R(__thiscall *)(void *, A...), kSlot>(object, args...);
-}
-
-void ReleaseRef(void *object) { Call<2>(object); }
 
 // The message's data interface (QueryInterface 0x65297976): slot 8 whether it has a value, slot 9 the value, slot 13
 // whether it has an any, slot 15 the any (its value at +4), slot 29 a query (iid, out), slot 32 an object.
 constexpr uint32_t kDataIid = 0x65297976;
-constexpr int kMessageType = 4;
-constexpr int kDataHasValue = 8;
-constexpr int kDataValue = 9;
-constexpr int kDataHasAny = 13;
-constexpr int kDataAny = 15;
-constexpr int kDataQuery = 29;
-constexpr int kDataObject = 32;
 
-// The settings service's property set (0x1cbaf3: GetServiceObject slot 5 with 0x0ac1887e / 0x4bb0d269) and its slot 9,
+// The settings service's property set (0x1cbaf3: RZFramework slot 5 with 0x0ac1887e / 0x4bb0d269) and its slot 9,
 // which reads a property into an any.
 constexpr uint32_t kSettingsClass = 0x0ac1887e;
 constexpr uint32_t kSettingsIid = 0x4bb0d269;
-constexpr int kSettingsGet = 9;
-constexpr uint32_t kEnableLotImpostersName = 0xdae4f4;
-constexpr uint32_t kEnableOccupantsName = 0xdae4d0;
+constexpr char kEnableLotImpostersName[] = "enableLotImpostersInLot";
+constexpr char kEnableOccupantsName[] = "enableNeighborhoodOccupantsInLot";
 
 // The neighbourhood occupant manager (class 0x6bd49281, interface 0xebd4927b).
 constexpr uint32_t kOccupantClass = 0x6bd49281;
 constexpr uint32_t kOccupantIid = 0xebd4927b;
 
-// The world the lot options apply to: GetCachedSlot23's slot 5 says which (0x0bea28c2 a lot), slot 9 the lot, whose
+// The world the lot options apply to: GetGameStateController's slot 5 says which (0x0bea28c2 a lot), slot 9 the lot, whose
 // slot 18 is its id.
 constexpr uint32_t kLotWorld = 0x0bea28c2;
-
-// The primary slots DoMessage calls on the object itself.
-constexpr int kSelfSlot19 = 19, kSelfSlot20 = 20, kSelfSlot89 = 89, kSelfSlot90 = 90, kSelfSlot91 = 91, kSelfSlot92 = 92,
-              kSelfSlot93 = 93, kSelfSlot94 = 94, kSelfSlot95 = 95;
 
 // A reference released at the end of its scope (the original's local references: slot 2, not cleared).
 struct LocalRef {
@@ -64,15 +75,15 @@ struct LocalRef {
     LocalRef &operator=(const LocalRef &) = delete;
     ~LocalRef()
     {
-        if (p) ReleaseRef(p);
+        if (p) As<cIGZUnknown>(p)->Release();
     }
 };
 
 // The any the data carries when it has one (its value at +4). Null when the data, or its any, is missing.
-const uint8_t *AnyOf(void *data)
+const uint8_t *AnyOf(cIGZMessage2Standard *data)
 {
-    if (!data || !Call<kDataHasAny, uint8_t>(data)) return nullptr;
-    return Call<kDataAny, const uint8_t *>(data);
+    if (!data || !data->HasData2()) return nullptr;
+    return static_cast<const uint8_t *>(data->GetVoid2());
 }
 
 // A boolean setting (default true) read through the settings service's property set; the set is held until the end of
@@ -80,13 +91,13 @@ const uint8_t *AnyOf(void *data)
 struct Setting {
     ScopedRef set{nullptr};
     bool on;
-    explicit Setting(uint32_t name)
+    explicit Setting(const char *name)
     {
-        AnyBoolean value{GameAddress<const void>(gzany::kBooleanVTable), 1, {}};
-        if (void *service = GetServiceObject()) Call<5>(service, kSettingsClass, kSettingsIid, &set.mObject);
+        gz::AnyBoolean value(1);
+        if (cIGZFrameWork *service = RZFramework()) service->GetSystemService(kSettingsClass, kSettingsIid, &set.mObject);
         {
-            GZServiceString key(GameAddress<const char>(name));
-            Call<kSettingsGet>(set.mObject, &key, &value);
+            GZServiceString key(name);
+            As<cIGZPropertySetString>(set.mObject)->GetPropertyValue(&key, &value);
         }
         on = value.mValue != 0;
     }
@@ -98,92 +109,88 @@ struct Setting {
 // The current lot's id when the world is a lot that has one (the original asks slot 9 again for every use).
 bool CurrentLotId(uint32_t &id, bool wantId)
 {
-    void *world = GetCachedSlot23();
-    if (Call<5>(world) != kLotWorld) return false;
-    if (!Call<9, void *>(world)) return false;
-    if (!Call<18>(Call<9, void *>(world))) return false;
-    if (wantId) id = Call<18>(Call<9, void *>(world));
+    auto *world = As<ifaces::cITSGameStateController>(GetGameStateController());
+    if (world->GetModeId() != kLotWorld) return false;
+    if (!world->GetNeighborhoodSubInfo()) return false;
+    if (!As<ifaces::cITSLotInfo>(world->GetNeighborhoodSubInfo())->GetLotNumber()) return false;
+    if (wantId) id = As<ifaces::cITSLotInfo>(world->GetNeighborhoodSubInfo())->GetLotNumber();
     return true;
 }
 
-// The framework gives `ref` the occupant manager again (the old one released first), which is initialised and gets its
-// slot 5(0).
+// Release the old occupant manager, then call Initialize() and BuildScene(0u) on its replacement.
 void RecreateOccupants(nTSSG::SGRef &ref)
 {
-    void *framework = GetDirectorFrameworkObject();
+    cIGZCOM *framework = GZCOM();
     if (void *old = ref.mObject) {
         ref.mObject = nullptr;
-        ReleaseRef(old);
+        As<cIGZUnknown>(old)->Release();
     }
-    Call<3>(framework, kOccupantClass, kOccupantIid, &ref.mObject);
-    Call<3>(ref.mObject);
-    Call<5>(ref.mObject, 0u);
+    framework->GetClassObject(kOccupantClass, kOccupantIid, &ref.mObject);
+    As<ifaces::cINHoodOccupantManager>(ref.mObject)->Initialize();
+    As<ifaces::cINHoodOccupantManager>(ref.mObject)->BuildScene(0u);
 }
 
 } // namespace
 
 namespace nTSSG {
 
-bool cTSSGSystemMessageFace::DoMessage(void *message)
-{
-    return reinterpret_cast<cTSSGSystem *>(reinterpret_cast<uint8_t *>(this) - 8)->DoMessage(message);
-}
-
 bool cTSSGSystem::DoMessage(void *message)
 {
     if (!message) return false;
-    LocalRef data;
-    Call<0>(message, kDataIid, &data.p);
-    const uint32_t type = Call<kMessageType>(message);
+    LocalRef held;
+    auto *incoming = As<cIGZMessage2>(message);
+    incoming->QueryInterface(kDataIid, &held.p);
+    auto *data = As<cIGZMessage2Standard>(held.p);
+    const uint32_t type = incoming->GetType();
     switch (type) {
     // ---- start-up steps and commands (ids 0x8d..0xd8) ----
     case 0x8d: mMaterialReloadDelay = 10; return true;
-    case 0x9a: mFlag16B = 1; return true;
-    case 0xb4: mFlag16B = 0; return true;
-    case 0x9d: TouchEntry(Call<kDataValue>(data.p)); return true;
+    case 0x9a: mWorldLoaded = 1; return true;
+    case 0xb4: mWorldLoaded = 0; return true;
+    case 0x9d: TouchEntry(data->GetData1()); return true;
     case 0xb2:
-        if (Call<kDataHasValue, uint8_t>(data.p)) Call<kSelfSlot19>(this, Call<kDataValue>(data.p));
+        if (data->HasData1()) SetParserValue(data->GetData1());
         return true;
     case 0xb3:
-        if (Call<kDataHasValue, uint8_t>(data.p)) Call<kSelfSlot20>(this, Call<kDataValue>(data.p));
+        if (data->HasData1()) PostLoadLot(data->GetData1());
         return true;
-    case 0xb5: Call<kSelfSlot93>(this); return true;
-    case 0xb9: Call<kSelfSlot92>(this); return true;
-    case 0xd7: Call<kSelfSlot95>(this); return true;
-    case 0xd8: Call<kSelfSlot94>(this); return true;
+    case 0xb5: ClearLotForLoad(); return true;
+    case 0xb9: ClearLot(); return true;
+    case 0xd7: SaveNeighborhoodAnimation(); return true;
+    case 0xd8: LoadNeighborhoodAnimation(); return true;
     case 0xb8: {
         LocalRef queried;
-        if (Call<kDataQuery, uint8_t>(data.p, 0x089b7dc8u, &queried.p))
-            Call<kSelfSlot91>(this, queried.p, Call<kDataValue>(data.p) != 0);
+        if (data->GetString(0x089b7dc8u, &queried.p))
+            NhoodEntered(queried.p, data->GetData1() != 0);
         return true;
     }
     case 0xbb:
     case 0xbc: {
         // 0x1d4ab0: the data's object, as interface 0xeb54e473.
-        void *source = Call<kDataObject, void *>(data.p);
+        auto *source = data->GetIGZUnknown();
         LocalRef queried;
-        Call<0>(source, 0xeb54e473u, &queried.p);
+        source->QueryInterface(0xeb54e473u, &queried.p);
         if (queried.p) {
-            if (type == 0xbb) Call<kSelfSlot90>(this, queried.p);
-            else Call<kSelfSlot89>(this, queried.p);
+            if (type == 0xbb) Load(queried.p);
+            else Save(queried.p);
         }
         return true;
     }
     case 0xcf: CreateManagers(); return true;
     case 0xd0: ReleaseManagers(); return true;
-    case 0xd3: OriginalFunction<void(__thiscall *)(cTSSGSystem *), 0x24ebd0>()(this); return true;
-    case 0xd4: OriginalFunction<void(__thiscall *)(cTSSGSystem *), 0x24c980>()(this); return true;
+    case 0xd3: ReadShaderOptions(); return true;
+    case 0xd4: SetUpLights(); return true;
 
     // ---- shadows: the shadow manager's slot 6(kind, on) ----
     case 0x0be33684:
     case 0x8be6f77b:
     case 0x8be6f77c: {
-        if (!data.p) return true;
-        if (!Call<kDataHasAny, uint8_t>(data.p) || !mShadowManager.mObject) return true;
-        const uint8_t *any = Call<kDataAny, const uint8_t *>(data.p);
+        if (!data) return true;
+        if (!data->HasData2() || !mShadowManager.mObject) return true;
+        const uint8_t *any = static_cast<const uint8_t *>(data->GetVoid2());
         if (!any) return true;
         const uint32_t kind = type == 0x0be33684 ? 2 : type == 0x8be6f77c ? 1 : 0;
-        Call<6>(mShadowManager.mObject, kind, uint32_t(any[4]));
+        As<cIShadowManager>(mShadowManager.mObject)->SetOption(kind, any[4]);
         return true;
     }
 
@@ -199,13 +206,13 @@ bool cTSSGSystem::DoMessage(void *message)
     case 0x2d8812c4: // debugCinematics
     case 0x8dc9d24a: // renderInsideVisibleObjects (a dword)
     {
-        const uint8_t *any = AnyOf(data.p);
+        const uint8_t *any = AnyOf(data);
         if (!any) return true;
         switch (type) {
         case 0x0cdc679b: mRenderOptions[0] = any[4]; break;
         case 0xabfc20da:
             mRenderOptions[1] = any[4];
-            if (mRefC0.mObject) Call<8>(mRefC0.mObject, uint32_t(any[4]));
+            if (mObjectModule.mObject) As<ifaces::AnimationLODOptions>(mObjectModule.mObject)->SetAnimationLOD(any[4]);
             break;
         case 0x8c1827f2: mRenderOptions[2] = any[4]; break;
         case 0xac1827fc: mRenderOptions[3] = any[4]; break;
@@ -214,71 +221,77 @@ bool cTSSGSystem::DoMessage(void *message)
         case 0xccdc9639: mRenderOptions[6] = any[4]; break;
         case 0x4ef8bd75: mRenderOptions[7] = any[4]; break;
         case 0x2d8812c4: mRenderOptions[8] = any[4]; break;
-        default: mField3A4 = *reinterpret_cast<const uint32_t *>(any + 4); break;
+        default: std::memcpy(&mRenderInsideVisibleObjects, any + 4, sizeof(mRenderInsideVisibleObjects)); break;
         }
         return true;
     }
 
     // ---- the animation system ----
     case 0x0c7bfea6: // animationFrameSampling: slot 12(on)
-        if (const uint8_t *any = AnyOf(data.p)) Call<12>(mAnimSystem.mObject, uint32_t(any[4]));
+        if (const uint8_t *any = AnyOf(data)) mAnimSystem->SetChannelStrategyMode(any[4]);
         return true;
     case 0x0cdc6794: // animationCacheSize: slot 20(size in KB << 10)
-        if (const uint8_t *any = AnyOf(data.p))
-            Call<20>(mAnimSystem.mObject, *reinterpret_cast<const uint32_t *>(any + 4) << 10);
+        if (const uint8_t *any = AnyOf(data)) {
+            uint32_t size;
+            std::memcpy(&size, any + 4, sizeof(size));
+            mAnimSystem->SetCacheLimit(size << 10);
+        }
         return true;
 
     // ---- managers told directly ----
     case 0x2beb0d4c: // renderInsideObjectOnlyOnSelectedSimLevel
-        if (const uint8_t *any = AnyOf(data.p)) OriginalFunction<void(__thiscall *)(cTSSGSystem *, uint32_t), 0x254490>()(this, any[4]);
+        if (const uint8_t *any = AnyOf(data)) SetInsideObjectOnlyOnSelectedSimLevel(any[4]);
         return true;
     case 0x2cae6756: // displayNeighborhoodWater: +0x84 slot 18(on); the any is not tested for null
-        if (mRef84.mObject && data.p && Call<kDataHasAny, uint8_t>(data.p))
-            Call<18>(mRef84.mObject, uint32_t(Call<kDataAny, const uint8_t *>(data.p)[4]));
+        if (mNHoodTerrain.mObject && data && data->HasData2())
+            As<cINHoodTerrain>(mNHoodTerrain.mObject)->SetWaterVisible(
+                static_cast<const uint8_t *>(data->GetVoid2())[4] != 0);
         return true;
     case 0x4c60901a: // displayLotImposters: +0x90 slot 7(on); the any is not tested for null
-        if (mRef90.mObject && data.p && Call<kDataHasAny, uint8_t>(data.p))
-            Call<7>(mRef90.mObject, uint32_t(Call<kDataAny, const uint8_t *>(data.p)[4]));
+        if (mLotImposterDisplay.mObject && data && data->HasData2())
+            As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->SetShown(
+                static_cast<const uint8_t *>(data->GetVoid2())[4]);
         return true;
     case 0x4c7ab209: { // lotTerrainLighting: the data and its any are used untested
-        const uint8_t *any = Call<kDataAny, const uint8_t *>(data.p);
-        if (mTerrain.mObject) Call<25>(mTerrain.mObject, uint32_t(any[4]));
+        const uint8_t *any = static_cast<const uint8_t *>(data->GetVoid2());
+        if (mTerrain.mObject) As<cITerrain>(mTerrain.mObject)->ShowOverlay(any[4] != 0);
         return true;
     }
     case 0xac730900: // lotTerrainCanvas, lotTerrainPaints, lotWater: the terrain's slot 24(index 0..2, on)
     case 0xac730901:
     case 0xac730902: {
-        const uint32_t index = Call<kMessageType>(message) + 0x538cf700u;
-        const uint8_t *any = Call<kDataAny, const uint8_t *>(data.p);
-        if (mTerrain.mObject) Call<24>(mTerrain.mObject, index, uint32_t(any[4]));
+        const uint32_t index = incoming->GetType() + 0x538cf700u;
+        const uint8_t *any = static_cast<const uint8_t *>(data->GetVoid2());
+        if (mTerrain.mObject) As<cITerrain>(mTerrain.mObject)->ShowLayer(index, any[4] != 0);
         return true;
     }
     case 0x6c618b86: // displayNeighborhoodFlora / Roads / RoadsWithModel / Props: the occupants' slot 6(kind, on)
     case 0x4c618b90:
     case 0xac618b98:
     case 0x0c618ba0: {
-        const uint32_t again = Call<kMessageType>(message);
+        const uint32_t again = incoming->GetType();
         uint32_t kind;
         if (again == 0x6c618b86) kind = 0;
         else if (again == 0x4c618b90) kind = 1;
         else if (again == 0xac618b98) kind = 2;
         else if (again == 0x0c618ba0) kind = 3;
         else return false;
-        if (mNHoodOccupants.mObject && data.p && Call<kDataHasAny, uint8_t>(data.p))
-            Call<6>(mNHoodOccupants.mObject, kind, uint32_t(Call<kDataAny, const uint8_t *>(data.p)[4]));
+        if (mNHoodOccupants.mObject && data && data->HasData2())
+            As<ifaces::cINHoodOccupantManager>(mNHoodOccupants.mObject)->SetLayerVisible(
+                kind, static_cast<const uint8_t *>(data->GetVoid2())[4]);
         return true;
     }
     case 0xec3f494d: // carsCompact: the +0xb39000 object's slot 31(3, on)
-        if (const uint8_t *any = AnyOf(data.p)) {
-            void *cars = OriginalFunction<void *(__cdecl *)(), 0xb39000>()();
-            Call<31>(cars, 3u, uint32_t(any[4]));
+        if (const uint8_t *any = AnyOf(data)) {
+            void *cars = GetCachedEffectsManager();
+            As<cITSEffectsManager>(cars)->SetDebugBit(3u, any[4] != 0);
         }
         return true;
-    case 0x2b4d18fb: Call<kDataValue>(data.p); return true;
+    case 0x2b4d18fb: data->GetData1(); return true;
 
     // ---- materials ----
     case 0x925df53f:
-        Call<30>(GetCachedQueriedObject(), GameAddress<const char>(0xdae954));
+        As<nGZSceneGraph::cIMaterialManager>(GetCachedQueriedObject())->ReloadMaterialType("TerrainWater");
         RefreshMaterials();
         return true;
     case 0x522ced95:
@@ -288,25 +301,17 @@ bool cTSSGSystem::DoMessage(void *message)
 
     // ---- the lot's level range, then message 0xd5 ----
     case 0x2b4d1900: {
-        void *placement = OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()();
-        const int32_t first = Call<88, int32_t>(placement);
-        const int32_t last = Call<89, int32_t>(placement);
+        auto *placement = As<nTSWorld::cIWorldDB>(GetWorldDB());
+        const int32_t first = placement->GetMinLevel();
+        const int32_t last = placement->GetMaxLevel();
         SetLevelRange(first, last);
-        auto *raw = static_cast<cRZMessage2Standard *>(RZMemory::Malloc(cRZMessage2Standard::kSize));
-        if (raw) {
-            raw->mVTable = &ts2_rva_da4064;
-            raw->mRefCount = 0;
-            raw->mFlags = 0;
-            raw->mId = 0;
-            for (uint32_t &v : raw->mValue) v = 0;
-            raw->mPtr20 = raw->mPtr24 = raw->mPtr28 = nullptr;
-        }
+        auto *raw = new cRZMessage2Standard; // Class-specific noexcept operator new uses RZMemory::Malloc.
         LocalRef posted;
         posted.p = raw;
-        if (posted.p) Call<1>(posted.p);
-        Call<5>(posted.p, 0xd5u); // used untested, as the original
+        if (raw) raw->AddRef();
+        raw->SetType(0xd5u); // used untested, as the original
         void *server = GetCachedMessageServer();
-        Call<3>(server, posted.p);
+        As<cIGZMessageServer2>(server)->MessageSend(raw);
         return true;
     }
 
@@ -315,33 +320,33 @@ bool cTSSGSystem::DoMessage(void *message)
         uint32_t lot = 0;
         if (!CurrentLotId(lot, true)) return true;
         if (mLotSkirt.mObject) {
-            Call<16>(mLotSkirt.mObject);
-            Call<7>(mLotSkirt.mObject, 0u);
+            As<ifaces::cILotSkirt>(mLotSkirt.mObject)->Load();
+            As<ifaces::cILotSkirt>(mLotSkirt.mObject)->SetShown(0u);
         }
-        if (mRef90.mObject) {
+        if (mLotImposterDisplay.mObject) {
             Setting imposters(kEnableLotImpostersName);
-            if (imposters.on) Call<6>(mRef90.mObject, lot);
+            if (imposters.on) As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->Load2D(lot);
         }
         if (mNHoodOccupants.mObject) {
             Setting occupants(kEnableOccupantsName);
             if (occupants.on) {
-                Call<4>(mNHoodOccupants.mObject);
+                As<ifaces::cINHoodOccupantManager>(mNHoodOccupants.mObject)->Shutdown();
                 RecreateOccupants(mNHoodOccupants);
             }
         }
-        if (mLotSkirt.mObject) Call<7>(mLotSkirt.mObject, 1u);
+        if (mLotSkirt.mObject) As<ifaces::cILotSkirt>(mLotSkirt.mObject)->SetShown(1u);
         return true;
     }
     case 0x4f9dc80b: {
         uint32_t lot = 0;
         if (!CurrentLotId(lot, true)) return true;
-        if (!mRef90.mObject) return true;
+        if (!mLotImposterDisplay.mObject) return true;
         Setting imposters(kEnableLotImpostersName);
         if (imposters.on) {
-            Call<7>(mRef90.mObject, 1u);
-            Call<6>(mRef90.mObject, lot);
+            As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->SetShown(1u);
+            As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->Load2D(lot);
         } else {
-            Call<7>(mRef90.mObject, 0u);
+            As<ifaces::cILotImposterDisplay>(mLotImposterDisplay.mObject)->SetShown(0u);
         }
         return true;
     }
@@ -350,13 +355,13 @@ bool cTSSGSystem::DoMessage(void *message)
         if (!CurrentLotId(unused, false)) return true;
         Setting occupants(kEnableOccupantsName);
         if (occupants.on) {
-            if (mNHoodOccupants.mObject) Call<4>(mNHoodOccupants.mObject);
+            if (mNHoodOccupants.mObject) As<ifaces::cINHoodOccupantManager>(mNHoodOccupants.mObject)->Shutdown();
             RecreateOccupants(mNHoodOccupants);
         } else if (void *current = mNHoodOccupants.mObject) {
-            Call<4>(current);
+            As<ifaces::cINHoodOccupantManager>(current)->Shutdown();
             if (void *old = mNHoodOccupants.mObject) {
                 mNHoodOccupants.mObject = nullptr;
-                ReleaseRef(old);
+                As<cIGZUnknown>(old)->Release();
             }
         }
         return true;
@@ -367,33 +372,36 @@ bool cTSSGSystem::DoMessage(void *message)
 
 void cTSSGSystem::SetLevelRange(int32_t first, int32_t last)
 {
-    void *placement = OriginalFunction<void *(__cdecl *)(), 0x20e0b2>()();
-    Call<85>(placement);
-    Call<86>(placement);
+    auto *placement = As<nTSWorld::cIWorldDB>(GetWorldDB());
+    placement->GetWidth();
+    placement->GetHeight();
     if (void *scene = mSceneManager.mObject) {
-        Call<19>(scene);
-        int32_t had = Call<20, int32_t>(mSceneManager.mObject);
-        Call<5>(mSceneManager.mObject, first, last);
+        As<cISceneManager>(scene)->FirstFrame();
+        int32_t had = As<cISceneManager>(mSceneManager.mObject)->LastFrame();
+        As<cISceneManager>(mSceneManager.mObject)->SetFrameRange(first, last);
         if (last > had)
-            for (int32_t level = had + 1; level <= last; ++level) Call<12>(mSceneManager.mObject, level, 0u);
+            for (int32_t level = had + 1; level <= last; ++level)
+                As<cISceneManager>(mSceneManager.mObject)->SetFrameFlag(level, 0u);
     }
-    if (mFloorManager.mObject) Call<6>(mFloorManager.mObject, first, last);
-    if (mWallManager.mObject) Call<9>(mWallManager.mObject, first, last);
-    if (mFenceManager.mObject) Call<12>(mFenceManager.mObject, first, last);
-    if (mRoofManager.mObject) Call<7>(mRoofManager.mObject, first, last);
-    if (mRugManager.mObject) Call<7>(mRugManager.mObject, first, last);
-    if (mAwningManager.mObject) Call<7>(mAwningManager.mObject, first, last);
-    if (mCurvedPoolManager.mObject) Call<7>(mCurvedPoolManager.mObject);
-    if (mTerrainCutoutManager.mObject) Call<7>(mTerrainCutoutManager.mObject);
+    if (mFloorManager.mObject) As<cIFloorManager>(mFloorManager.mObject)->SetLevels(first, last);
+    if (mWallManager.mObject) As<nTSSG::cIWallManager>(mWallManager.mObject)->SetLevelRange(first, last);
+    if (mFenceManager.mObject) As<cIFenceManager>(mFenceManager.mObject)->SetLevels(first, last);
+    if (mRoofManager.mObject) As<cIRoofManager>(mRoofManager.mObject)->SetLevels(first, last);
+    if (mRugManager.mObject) As<cIRugManager>(mRugManager.mObject)->SetLevels(first, last);
+    if (mAwningManager.mObject) As<cIAwningManager>(mAwningManager.mObject)->SetLevels(first, last);
+    if (mCurvedPoolManager.mObject) As<cICurvedPoolManager>(mCurvedPoolManager.mObject)->Load();
+    if (mTerrainCutoutManager.mObject) As<cITerrainCutoutObjectManager>(mTerrainCutoutManager.mObject)->Load();
 }
 
 void cTSSGSystem::ReloadMaterials()
 {
     // 0x2556a0: the ten material names, in the original's order.
-    static constexpr uint32_t kNames[] = {0xdae8a8, 0xdae8c4, 0xdae8e4, 0xdae8fc, 0xdae91c,
-                                          0xdae92c, 0xdae948, 0xdae964, 0xdae980, 0xdae994};
-    void *materials = GetCachedQueriedObject();
-    for (uint32_t name : kNames) Call<30>(materials, GameAddress<const char>(name));
+    static constexpr const char *kNames[] = {
+        "LotSkirtMaterialDefinition", "LotSkirtRoadMaterialDefinition", "ImposterRoofMaterial",
+        "ImposterDualPackedSliceMaterial", "RoofTopMaterial", "NeighborhoodTerrainPaint", "LightSnow",
+        "PartiallyUnderWaterMaterial", "TerrainSnowShader", "RoofSnowShader"};
+    auto *materials = As<nGZSceneGraph::cIMaterialManager>(GetCachedQueriedObject());
+    for (const char *name : kNames) materials->ReloadMaterialType(name);
     RefreshMaterials();
 }
 
@@ -401,25 +409,22 @@ void cTSSGSystem::RefreshMaterials()
 {
     void *detail = nGZSceneGraph::GetDetailObject();
     if (!detail) return;
-    void *source = Call<42, void *>(detail);
+    auto *source = As<nGZSceneGraph::cIDisplayList>(detail)->GetRenderStrategy();
     LocalRef refresher;
-    if (source && Call<0, uint8_t>(source, 0x2ca4c07du, &refresher.p)) Call<6>(refresher.p);
+    if (source && source->QueryInterface(cITSDisplayListRenderStrategy::kIid, &refresher.p))
+        As<cITSDisplayListRenderStrategy>(refresher.p)->Invalidate();
 }
 
 void cTSSGSystem::TouchEntry(uint32_t id)
 {
-    void *registry = Call<10, void *>(GetCachedSingleton());
-    void *entry = Call<16, void *>(registry, int32_t(int16_t(id)), 1u);
+    void *registry = TSGlobals()->GetNeighborManager();
+    auto *entry = As<ifaces::cITSNeighborManager>(registry)->GetNeighbor(int16_t(id), 1u);
     if (!entry) return;
-    void *owner = Call<10, void *>(entry);
+    auto *owner = entry->GetPersonData();
     if (!owner) return;
-    void *target = Call<67, void *>(owner);
-    struct Name {
-        cRZString s;
-        Name() { s.Construct(); }
-        ~Name() { s.Destruct(); }
-    } name;
-    Call<12>(target, &name.s);
+    auto *target = owner->GetOwnerInfo();
+    cRZString name;
+    target->GetName(&name);
 }
 
 } // namespace nTSSG

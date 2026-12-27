@@ -13,6 +13,7 @@
 // tree shape, the service fields) are compared. The cases end through each destruction route (Release to zero on every face,
 // both deleting destructors, the destructor), compared through the logs (every watcher released, in order), the frees and the
 // words left.
+#include "inline_any.h"
 #include "difftest.h"
 #include "free_scope.h"
 #include "service_shape.h"
@@ -213,7 +214,7 @@ Blob Snap(World &w, bool cursorValid)
     b.push_back(m->cGZPropertySetString::mRefCount);
     b.push_back(static_cast<uint32_t>(m->mEntries.size()));
     b.push_back(static_cast<uint32_t>(m->mEntries.capacity()));
-    for (const cGZPropertyEntry &e : m->mEntries) b.insert(b.end(), {e.mKey, W(e.mValue.mVTable), e.mValue.mValue});
+    for (const cGZPropertyEntry &e : m->mEntries) b.insert(b.end(), {e.mKey, W(InlineValue(e).mVTable), InlineValue(e).mValue});
     if (cursorValid) b.push_back(m->mCursor ? static_cast<uint32_t>(m->mCursor - m->mEntries.data()) : 0xffffffff);
     b.push_back(static_cast<uint32_t>(m->mKeyText.capacity()));
     PushText(b, m->mKeyText.data(), m->mKeyText.size());

@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for tools/origsyms.py (the symbols behind OriginalFunction<Fn, 0xRVA>()) and for matchcheck reading them.
+"""Tests for tools/origsyms.py (the symbols behind OriginalFunction<Fn, 0xRVA>()).
 
  - the decorated names match what MSVC 14.40 emits for OriginalEntry<RVA> (names copied from a compiler listing);
  - the generator finds every use, whatever the function type looks like;
- - matchcheck: our `call OriginalEntry<X>` is the original's call to X and to nothing else.
 
 Synthetic only; no game bytes.
 
 Run: .venv/Scripts/python -I tools/tests/test_origsyms.py
 """
 import os
-import struct
 import sys
 import tempfile
 import unittest
@@ -19,8 +17,6 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import origsyms as S  # noqa: E402
-import matchcheck as M  # noqa: E402
-from test_matchcheck_v6 import checker, objfile, original, CODE, COMDAT  # noqa: E402
 
 # From `cl /FAs` on `template <uint32_t Rva> void OriginalEntry();` (MSVC 14.40): value -> decorated name.
 COMPILER_NAMES = {
@@ -74,6 +70,23 @@ class Scan(unittest.TestCase):
         self.assertIn("??$OriginalEntry@$0BAAA@@@YAXXZ EQU 09FC01000h", text)
         self.assertIn("??$OriginalEntry@$0BAAA@@@YAXXZ EQU 0A0001000h", S.render({0x1000}, 0xa0000000, 0))
 
+    def test_out_lld(self):
+        # one scan, two files: link.exe's (game base + RVA - exe base) and lld-link's (game base + RVA)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "src/game").mkdir(parents=True)
+            (root / "src/game/game.h").write_text("constexpr uint32_t kGameBase = 0xa0000000;\n")
+            (root / "src/a.cpp").write_text("void f() { OriginalFunction<void(__cdecl *)(), 0xcece60>()(); }\n")
+            msvc, lld = root / "out/origsyms.asm", root / "out/origsyms_lld.asm"
+            argv = sys.argv
+            try:
+                sys.argv = ["origsyms.py", "--root", str(root), "--out", str(msvc), "--out-lld", str(lld)]
+                self.assertEqual(S.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertIn("??$OriginalEntry@$0MOMOGA@@@YAXXZ EQU 0A08ECE60h", msvc.read_text())
+            self.assertIn("??$OriginalEntry@$0MOMOGA@@@YAXXZ EQU 0A0CECE60h", lld.read_text())
+
     def test_owned_statics(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -94,49 +107,6 @@ class Scan(unittest.TestCase):
         self.assertIn("PUBLIC _ts2_rva_10cb098", text)
         self.assertIn("_ts2_rva_10cb098 EQU 0A10CB098h", text)
         self.assertNotIn("_ts2_rva_", S.render({0x1000}, 0xa0000000, 0x400000))
-
-
-F = 0x1000
-CALLEE = 0x2000
-
-
-def call_rel(src, target):
-    return b"\xe8" + struct.pack("<i", target - (src + 5))
-
-
-class MatchCall(unittest.TestCase):
-    """Original: `call CALLEE; ret` at F. Ours: `call OriginalEntry<X>; ret`."""
-
-    def run_check(self, x, first=b"\xe8\0\0\0\0"):
-        orig = original({F: call_rel(F, CALLEE) + b"\xc3"})
-        sym = S.encode(x)
-        obj = objfile([(".text$mn", first + b"\xc3", CODE | COMDAT, [(1, 1, M.REL32)])],
-                      [("?f@@YAXXZ", 0, 0, 2, 0x20), (sym, 0, None, 2, 0)])
-        ck = checker(orig, {hex(F): dict(rva=hex(F), size=6, name="f")})
-        return ck.check(hex(F), [(obj, None, "?f@@YAXXZ")])
-
-    def test_right_rva_matches(self):
-        r = self.run_check(CALLEE)
-        self.assertTrue(r["match"], r["reasons"])
-
-    def test_wrong_rva_rejected(self):
-        for x in (CALLEE + 0x10, CALLEE - 0x10, 0x4000):
-            r = self.run_check(x)
-            self.assertFalse(r["match"], x)
-            self.assertTrue(any("call/jmp" in s for s in r["reasons"]), r["reasons"])
-
-    def test_resolve_call_directly(self):
-        ck = checker(original({}), {})
-        self.assertTrue(ck.resolve_call(S.encode(CALLEE), CALLEE)[0])
-        self.assertFalse(ck.resolve_call(S.encode(CALLEE), CALLEE + 1)[0])
-        self.assertFalse(ck.resolve_call("??$OriginalEntry@$0MOMOGA@@@YAXH@Z", 0xcece60)[0])  # not our generated name
-
-    def test_data_reference(self):
-        # `mov eax, offset OriginalEntry<X>` (a function pointer taken, not called) against the original's pointer.
-        ck = checker(original({}), {})
-        obj = objfile([(".text$mn", b"", CODE | COMDAT, [])], [(S.encode(CALLEE), 0, None, 2, 0)])
-        self.assertIsNone(ck.data_ref(obj, 0, 0, CALLEE))
-        self.assertIsNotNone(ck.data_ref(obj, 0, 0, CALLEE + 4))
 
 
 if __name__ == "__main__":

@@ -54,8 +54,8 @@ const HookSpec kHooks[] = {
     {"nGZSceneGraph_cImageData_vf38", 0xab2150, 32, 0x309f5db9, reinterpret_cast<void *>(&cImageDataAdapters::GetPixelRGB)},
     {"nGZSceneGraph_cImageData_vf40", 0xab1ec0, 32, 0x309f5db9, reinterpret_cast<void *>(&cImageDataAdapters::GetPixelChannel)},
     {"nGZSceneGraph_cImageData_vf108_6", 0xab32f3, 11, 0x304fb735, MemberAddress(&cImageDataSubobject::VirtualBaseIfObject)},
-    {"nGZSceneGraph_cImageData_vf108_18", 0xab1bf6, 14, 0x291181c7, MemberAddress(&cImageDataSubobject::ConstantSlot18)},
-    {"nGZSceneGraph_cImageData_vf108_19", 0xab1bd4, 14, 0xd47dafb7, MemberAddress(&cImageDataSubobject::ConstantSlot19)},
+    {"nGZSceneGraph_cImageData_vf108_18", 0xab1bf6, 14, 0x291181c7, MemberAddress(&cImageDataSubobject::TextureSuffixThunk)},
+    {"nGZSceneGraph_cImageData_vf108_19", 0xab1bd4, 14, 0xd47dafb7, MemberAddress(&cImageDataSubobject::TextureTagThunk)},
 };
 REGISTER_HOOKS(kHooks);
 

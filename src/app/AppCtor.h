@@ -40,7 +40,7 @@ struct TreeNode {
     TreeNode *mRight;   // +0x08
     uint8_t mColor;     // +0x0c
     uint8_t mIsNil;     // +0x0d
-    uint8_t pad0e[2];
+    uint8_t padding0e[2];
     uint32_t mKey[2];   // +0x10
     ListNode *mList;    // +0x18: the list's head node (see ListNode)
     uint32_t mListSize; // +0x1c (never touched by the teardown)
@@ -56,7 +56,7 @@ struct ListNode {
     ListNode *mNext;     // +0x00
     ListNode *mPrevious; // +0x04
     cRZString mText;     // +0x08
-    uint32_t mWord28;    // +0x28 (never touched by the teardown)
+    uint32_t mMask;      // +0x28: the products the text applies to (ts/cTSAppCommonImpl.h's OptionEntry)
     static constexpr uint32_t kSize = 0x2c;
 };
 static_assert(sizeof(ListNode) == ListNode::kSize, "ListNode size");
@@ -74,6 +74,8 @@ void __cdecl DestroyListNodes(void *unused, ListNode *head);
 // `node` (the container's head node stands for "nil", detected by the nil byte): for each node
 // the right subtree, then its list (nodes, then the head, 0x2c) and the node itself (0x20), then it
 // continues with the left subtree.
-void __fastcall EraseSubtree(void *container, void *edx, void *unused, TreeNode *node);
+struct OptionTree {
+    void EraseSubtree(void *unused, TreeNode *node);
+};
 
 } // namespace appctor

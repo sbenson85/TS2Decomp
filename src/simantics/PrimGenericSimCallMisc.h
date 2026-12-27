@@ -2,6 +2,8 @@
 // Small helpers of the later GenericSimCall cases (opcode 0x01): outfit rows, handle pairs, GUID tests and the little float
 // functions the position cases use. The pure ones are differential-tested (tests/simantics_prims_gsc_misc.cpp).
 #include "game/game.h"
+#include "game/vtable.h"
+#include "gz/cIGZUnknown.h"
 #include "simantics/PrimXCommon.h"
 
 #include <cmath>
@@ -22,7 +24,7 @@ struct RefRow {
     ~RefRow() noexcept
     {
         for (int i = 8; i >= 0; --i) {
-            if (mRefs[i]) primX::Call<uint32_t>(mRefs[i], 2);
+            if (mRefs[i]) As<cIGZUnknown>(mRefs[i])->Release();
         }
     }
 };
@@ -38,16 +40,16 @@ struct HandlePair {
     HandlePair &operator=(const HandlePair &) = delete;
     ~HandlePair() noexcept
     {
-        if (mSecond) primX::Call<uint32_t>(mSecond, 2);
-        if (mFirst) primX::Call<uint32_t>(mFirst, 2);
+        if (mSecond) As<cIGZUnknown>(mSecond)->Release();
+        if (mFirst) As<cIGZUnknown>(mFirst)->Release();
     }
     static void AssignOne(void *&slot, void *object)
     {
         if (object == slot) return;
         void *const old = slot;
-        if (object) primX::Call<uint32_t>(object, 1);
+        if (object) As<cIGZUnknown>(object)->AddRef();
         slot = object;
-        if (old) primX::Call<uint32_t>(old, 2);
+        if (old) As<cIGZUnknown>(old)->Release();
     }
     void Assign(const HandlePair &other)
     {

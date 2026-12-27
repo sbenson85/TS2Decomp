@@ -15,8 +15,7 @@ namespace {
 // A standard message (RZMemory, 0x2c bytes), built and counted once, as the original builds its notification messages.
 cIGZMessage2Standard *NewMessage()
 {
-    void *memory = RZMemory::Malloc(cRZMessage2Standard::kSize);
-    auto *message = reinterpret_cast<cIGZMessage2Standard *>(memory ? static_cast<cRZMessage2Standard *>(memory)->Construct() : nullptr);
+    auto *message = reinterpret_cast<cIGZMessage2Standard *>(new cRZMessage2Standard);
     if (message) message->AddRef();
     return message;
 }

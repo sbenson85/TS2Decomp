@@ -15,6 +15,7 @@
 // was freed with.
 #include "code_patch.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/game.h"
 #include "gz/cGZRESIDtoExtensionMap.h"
 #include "shape.h"
@@ -210,7 +211,7 @@ std::string Dump(const cGZRESIDtoExtensionMap *map, Route route)
     std::string out = line;
     for (const auto &entry : map->mMap) {
         const cRZString &s = entry.second.s;
-        std::snprintf(line, sizeof line, " [%08x vt %08x ref %u cap %u '", entry.first, shape::Word(&s, 0), s.mRefCount,
+        std::snprintf(line, sizeof line, " [%08x vt %08x ref %u cap %u '", entry.first, vtpair::ToGame(shape::Word(&s, 0)), s.mRefCount,
                       static_cast<uint32_t>(s.mString.capacity()));
         out += line;
         out.append(s.mString.data(), s.mString.size());
@@ -373,6 +374,10 @@ void Script(difftest::Context &ctx, int cases)
             if (step.op == kOpAdd || step.op == kOpType) step.text = PickText(r);
             if (step.op == kOpAdd && r() % 3 == 0) step.op = kOpType; // more lookups
             if (step.op == kOpRelease && maps[0][step.map]->mRefCount <= 1) step.op = kOpAddRef;
+            // Narrowed (lane 261204v): a copy always reads the other map. A map copied into itself is emptied by the
+            // original (Clear, then the copy of the now empty map) and kept as it is by ours; the game's only caller
+            // copies into a new map. RESIDtoExtensionMap_SelfCopy covers ours.
+            if (step.op == kOpCopy) step.other = 1 - step.map;
             gTrapHits = 0;
             Outcome o[kRoutes];
             for (int route = 0; route < kRoutes; ++route) o[route] = Run(maps[route], static_cast<Route>(route), step);
@@ -414,4 +419,27 @@ void Script(difftest::Context &ctx, int cases)
 DIFF_TEST(RESIDtoExtensionMap_Script, 0x9a0dd0)
 {
     Script(ctx, 1500);
+}
+
+// Ours only (lane 261204v): CopyFrom with the map itself as the source leaves the map unchanged (ours guards it; the
+// original's 0x99faa0 clears it first and so empties it), through our vtable and through the adapter.
+DIFF_TEST(RESIDtoExtensionMap_SelfCopy, 0x99faa0)
+{
+    Heap heap;
+    for (int adapter = 0; adapter < 2; ++adapter) for (uint32_t count = 0; count < 5; ++count) {
+        cGZRESIDtoExtensionMap *map = Build(kOurs, 1);
+        for (uint32_t i = 0; i < count; ++i) {
+            Fake text(kTexts[i * 3]);
+            Slot<uint8_t(__thiscall *)(void *, uint32_t, const cIGZString *)>(map, 3)(map, kTypes[i], text.Face());
+        }
+        const std::string before = Dump(map, kOurs);
+        if (adapter) cGZRESIDtoExtensionMapAdapters::CopyFrom(map, nullptr, map);
+        else Slot<void(__thiscall *)(void *, const void *)>(map, 7)(map, map);
+        const std::string after = Dump(map, kOurs);
+        if (after != before || map->mMap.size() != count)
+            ctx.Fail("self-copy, %u entries, %s: before %s, after %s", count, adapter ? "adapter" : "vtable",
+                     before.c_str(), after.c_str());
+        Finish(map, kOurs, 0);
+        ++ctx.cases;
+    }
 }

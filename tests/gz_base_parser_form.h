@@ -5,6 +5,7 @@
 #include "gz/CommandParser.h"
 #include "gz/cBaseParser.h"
 #include "gz_file_source.h"
+#include "vt_pairs.h"
 
 #include <cstdint>
 #include <cstring>
@@ -84,6 +85,11 @@ inline std::vector<uint8_t> Finish(const uint8_t *object, size_t size, const Bla
 {
     std::vector<uint8_t> out(object, object + size);
     for (size_t off : blanks.offsets) std::memset(out.data() + off, 0, 4);
+    // A vtable pair's table of ours (the strings' cRZString words: tests/vt_pairs.h) as the game's it stands for.
+    for (size_t off = 0; off + 4 <= size; off += 4) {
+        const uint32_t w = vtpair::ToGame(Word(out.data(), off));
+        std::memcpy(out.data() + off, &w, 4);
+    }
     out.insert(out.end(), forms.begin(), forms.end());
     return out;
 }
@@ -163,18 +169,18 @@ inline void TearDownNamespace(nGZCommandParser::ParserNamespace &n)
 {
     TearDownTable(n.mVariables);
     TearDownTable(n.mCommands);
-    n.mNames.Destruct();
+    std::destroy_at(&n.mNames);
 }
 inline void TearDownParser(nGZCommandParser::cBaseParser &p)
 {
     ::operator delete(p.mSource);
     std::destroy_at(&p.mFunctions);
     TearDownTable(p.mCommands);
-    p.mNames.Destruct();
+    std::destroy_at(&p.mNames);
     TearDownNamespace(p.mGlobalNamespace);
     std::destroy_at(&p.mConditions);
-    std::destroy_at(&p.mList19C);
-    std::destroy_at(&p.mList1A4);
+    std::destroy_at(&p.mRunningLines);
+    std::destroy_at(&p.mSpareLines);
 }
 
 } // namespace parserform

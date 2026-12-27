@@ -121,7 +121,9 @@ uint32_t __fastcall CommonRelease(void *self, void *)
 template <int W> uint32_t __fastcall CommonSlot(void *self, void *, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
 {
     gCalls.push_back({W, self, a, b, c, d, e, {}});
-    return a * 31u + b * 17u + c * 7u + d * 3u + e + W;
+    // The real slots return a bool in al (the upper bytes of eax are whatever they leave): a valid bool here, junk above it.
+    const uint32_t hash = a * 31u + b * 17u + c * 7u + d * 3u + e + W;
+    return (hash & ~0xffu) | (hash & 1u);
 }
 void *gCommonVtable[16];
 FakeObject gCommon;
@@ -204,11 +206,17 @@ DIFF_TEST(AppInit_LanguageServiceGetter, 0x9c5a5d)
 
 namespace {
 
-void CheckForwarder(difftest::Context &ctx, const char *name, uint32_t rva, uint32_t(__cdecl *ours)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))
+// The forwarders return the slot's bool. The original passes the slot's whole eax on; ours returns a bool. Narrowed
+// (docs/verification.md): the result is compared in al only, because every caller tests al alone or ignores the result
+// (cTSIniFile 0x1ac2c4's `test al`, cTSPersistSystem, AppServices3, AppDebugger, cAnimationRecorder, the CAS catalogs).
+// The arguments are passed as words to both.
+template <class Ours> void CheckForwarder(difftest::Context &ctx, const char *name, uint32_t rva, Ours oursTyped)
 {
     SetupFakes();
     using Fn = uint32_t(__cdecl *)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    using OursWords = bool(__cdecl *)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     Fn original = ctx.Original<Fn>(rva);
+    OursWords ours = reinterpret_cast<OursWords>(oursTyped);
     std::mt19937 rng(rva);
     void *caches[] = {nullptr, &gCommon};
     for (int round = 0; round < 6; ++round)
@@ -228,7 +236,8 @@ void CheckForwarder(difftest::Context &ctx, const char *name, uint32_t rva, uint
 
             *ctx.image.At<void *>(kCommonCache) = cached;
             gCalls.clear();
-            uint32_t b = ours(args[0], args[1], args[2], args[3], args[4]);
+            uint32_t b = ours(args[0], args[1], args[2], args[3], args[4]) ? 1u : 0u;
+            a &= 0xffu;
             void *cacheB = *ctx.image.At<void *>(kCommonCache);
             ++ctx.cases;
             if (a != b || cacheA != cacheB || !SameCalls(callsA, gCalls))
@@ -243,9 +252,9 @@ void CheckForwarder(difftest::Context &ctx, const char *name, uint32_t rva, uint
 
 } // namespace
 
-DIFF_TEST(AppInit_CommonImplSlot4, 0x1d0c00) { CheckForwarder(ctx, "1d0c00", 0x1d0c00, &appinit::CommonImplSlot4); }
-DIFF_TEST(AppInit_CommonImplSlot5, 0x1d0c60) { CheckForwarder(ctx, "1d0c60", 0x1d0c60, &appinit::CommonImplSlot5); }
-DIFF_TEST(AppInit_CommonImplSlot3, 0x1d0d10) { CheckForwarder(ctx, "1d0d10", 0x1d0d10, &appinit::CommonImplSlot3); }
+DIFF_TEST(AppInit_CommonImplSlot4, 0x1d0c00) { CheckForwarder(ctx, "1d0c00", 0x1d0c00, &appinit::GetAppOptionText); }
+DIFF_TEST(AppInit_CommonImplSlot5, 0x1d0c60) { CheckForwarder(ctx, "1d0c60", 0x1d0c60, &appinit::GetAppOptionList); }
+DIFF_TEST(AppInit_CommonImplSlot3, 0x1d0d10) { CheckForwarder(ctx, "1d0d10", 0x1d0d10, &appinit::AddAppOption); }
 
 // ---- 0xc29a0b ---------------------------------------------------------------------------------
 
@@ -298,7 +307,7 @@ DIFF_TEST(AppInit_InitLanguage, 0xc29a0b)
     *iat = reinterpret_cast<void *>(&SteamContextInit);
 
     InitFn original = ctx.Original<InitFn>(0xc29a0b);
-    InitFn ours = &appinit::InitLanguage;
+    InitFn ours = &appinit::AppInitAdapters::InitLanguage;
 
     const char *names[] = {"english", "french", "brazilian", "czech", "russian", "hungarian", "german", "italian", "spanish", "dutch", "danish",
                            "swedish", "norwegian", "finnish", "portuguese", "japanese", "polish", "tchinese", "schinese", "thai", "koreana",

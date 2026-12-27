@@ -27,6 +27,7 @@
 #define NOMINMAX
 #include "app/WinMain.h"
 #include "difftest.h"
+#include "shape.h"
 #include "game/game.h"
 #include "gz/Framework.h"
 #include "gz/FrameworkShape.h"
@@ -164,7 +165,7 @@ struct Fake {
     int id;
 };
 Fake gServiceObject{nullptr, 7};
-const void *gAppVt[8], *gFaceVt[24], *gComVt[16], *gFwVt[64], *gLockVt[8], *gD3dVt[2], *gServiceVt[64];
+const void *gAppVt[8], *gFaceVt[24], *gComVt[16], *gFwVt[64], *gLockVt[8], *gServiceVt[64];
 
 void Mark(const char *what, uint32_t arg = 0)
 {
@@ -187,17 +188,8 @@ struct FrameGuard {
 {
     switch (gScript.throwKind) {
     case 5: throw LoudError{1};
-    case 0: {
-        nGZGraphic4::cError e;
-        e.mVTable = nullptr;
-        e.mCode = gScript.throwCode;
-        throw e;
-    }
-    case 1: {
-        nRZGraphic4::cD3DException e;
-        e.mVTable = gD3dVt;
-        throw e;
-    }
+    case 0: throw nGZGraphic4::cError(gScript.throwCode);
+    case 1: throw nRZGraphic4::cD3DException(static_cast<int32_t>(gScript.d3dValue));
     case 2: throw std::runtime_error("other");
     case 3: RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
     default: RaiseException(0xE0001234, 0, 0, nullptr);
@@ -303,12 +295,6 @@ uint32_t __fastcall FwQueryService(Fw *, void *, uint32_t id, uint32_t, void **o
 }
 int32_t __fastcall LockRec(void *, void *) { Mark("lock"); return 1; }
 int32_t __fastcall UnlockRec(void *, void *) { Mark("unlock"); return 1; }
-uint32_t __fastcall D3dValue(void *, void *)
-{
-    Log("d3d.slot0");
-    return gScript.d3dValue;
-}
-
 struct ExitSignal {
     UINT code;
 };
@@ -436,7 +422,6 @@ void WireObjects(uint8_t flag)
     gComVt[9] = reinterpret_cast<void *>(&ComRealInit);
     gComVt[10] = reinterpret_cast<void *>(&ComRealShutdown);
     gComVt[11] = reinterpret_cast<void *>(&ComSetRunning);
-    gD3dVt[0] = reinterpret_cast<void *>(&D3dValue);
     std::memset(&gApp, 0xA5, sizeof(gApp)); // the reporter's other bytes are not zero: only the flag byte may matter
     gApp.vtable = gAppVt;
     gApp.id = 1;
@@ -453,7 +438,7 @@ void WireObjects(uint8_t flag)
 
 void WireFw(Fw *fw)
 {
-    std::memcpy(gFwVt, fw->mVTable, sizeof(void *) * 64);
+    std::memcpy(gFwVt, fw->mVptr, sizeof(void *) * 64);
     gFwVt[1] = reinterpret_cast<void *>(&FwAddRefSlot);
     gFwVt[2] = reinterpret_cast<void *>(&FwRelease);
     gFwVt[3] = reinterpret_cast<void *>(&FwAddService);
@@ -467,11 +452,11 @@ void WireFw(Fw *fw)
     gFwVt[45] = reinterpret_cast<void *>(&FwShutApp);
     gFwVt[46] = reinterpret_cast<void *>(&FwShutHigh);
     gFwVt[48] = reinterpret_cast<void *>(&FwMainLoop);
-    fw->mVTable = gFwVt;
+    fw->mVptr = gFwVt;
     for (auto &s : gLockVt) s = reinterpret_cast<void *>(&ObjTrap);
     gLockVt[1] = reinterpret_cast<void *>(&LockRec);
     gLockVt[2] = reinterpret_cast<void *>(&UnlockRec);
-    fw->mLock.mVTable = gLockVt;
+    shape::VTableAt(&fw->mLock, 0) = const_cast<void **>(gLockVt);
     *reinterpret_cast<const void *const **>(fw->mCOM) = gComVt;
 }
 

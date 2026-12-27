@@ -105,16 +105,10 @@ QFS offset fails seven tests.
   minor 2); it is tested by a synthetic round-trip, not on a real file. The hole table is ignored.
 - Python speed: about 35 s for a full 305 MB neighbourhood when files differ on disk.
 
-## For the in-game save/reload comparison
-
-Needed from an in-game run: a controlled pair of snapshots (user-data folder before; after save
-and quit; after reload and re-save) from the same lot/state; a way to fix the clock and RNG so
-simulation-driven fields stay equal; and one short session where only known things change
-(move an object, give the family funds, change a sim skill) to confirm the parsers' field
-meanings and find which unknown types (SIMI/PERS/XOBJ/OBJM) carry motives and time-stamps.
+## Snapshots and the hardlink store
 
 Snapshots (`scenario.ps1` `snap:`) and lotcheck fixtures hold hardlinks into the content-addressed store
-local/snapstore (`tools/snapstore.py`, lane HS 2026-10-19): files read exactly as a copy (contents and modification
+`local/snapstore` (`tools/snapstore.py`): files read exactly as a copy (contents and modification
 times), but a write into one in place reaches every snapshot sharing that file. Copy a snapshot before editing it
 (robocopy and shutil copy contents), or call `snapstore.break_link(path)` first as `tools/setfunds.py` does;
 `snapstore.py verify` finds an object that was written through.
@@ -140,10 +134,10 @@ OBJM record (4F626A4D/1) refers to those ids, and ~100 of its bytes vary between
 (`-Reference`) are recorded as fixtures, and a run is compared with each fixture of its age **as a
 whole** (resources are never combined from different fixtures):
 
-    python -I tools/lotcheck.py record  local/saves/<stamp>-saved   # reference runs; skips exact matches
-    python -I tools/lotcheck.py check   local/saves/<stamp>-saved
-    python -I tools/lotcheck.py recheck                             # every saved replacement run
-    .venv/Scripts/python -I tools/tests/test_lotcheck.py            # negative tests of the gate (~10 min)
+    tools/py -I tools/lotcheck.py record  local/saves/<stamp>-saved   # reference runs; skips exact matches
+    tools/py -I tools/lotcheck.py check   local/saves/<stamp>-saved
+    tools/py -I tools/lotcheck.py recheck                             # every saved replacement run
+    tools/py -I tools/tests/test_lotcheck.py                          # negative tests of the gate (~10 min)
 
 | Outcome | Exit | Meaning | Gate | `validate.sh` result |
 |---|---|---|---|---|
@@ -275,7 +269,11 @@ that package is normalised, even records byte-identical to the fixture's (record
 under this run's OBJM fail this way). One exception: when the only thing unexplained is OBJM's plain schedule-id
 entries (objects not kept from the baseline: the class the user accepted, notes/decisions.md 2026-11-06), the object
 records are still normalised and OBJM alone stays a difference, judged against the references as bytes; otherwise a
-per-load object's swapped id shows as a missing record (validation 20261109-190105-ea9ec3a8). Limit: the id comparison looks only at bytes that differ, so a run id
+per-load object's swapped id shows as a missing record (validation 20261109-190105-ea9ec3a8). In that byte judgement
+only the schedule table's bytes count: the rest of OBJM (header, object list, the record's tail) is already explained
+by the id mapping, so a mapped id there is not "a byte that differs where all references agree" (the user,
+notes/decisions.md 2026-11-12; validation 20261112-182932-209782c0, OBJM 0x50; `unexplained_bytes`, tested in
+`Pure`). Limit: the id comparison looks only at bytes that differ, so a run id
 word that happens to equal an unrelated fixture id at the same offset is not caught (it would need field
 knowledge of which words are ids).
 
@@ -339,17 +337,6 @@ Tests: `Reload` in tools/tests/test_lotcheck.py (reference chain 1 as a run agai
 per-load object's predecessor id pointed at another first-save object, and a changed record of a first-save
 per-load object, both fail).
 
-### Verdicts (2026-10-18, lane HA)
+### Status
 
-- References pairwise (`crosscheck lot-resave`): all 26 MATCH-OPEN (1..3 among the prepared-baseline fixtures,
-  4..26 among the funds ones); with `--bytes` (no normalisation) they differ in OBJM and the object records, as before.
-- Replacement re-saves `local/b-saves/repl-46e5f1b-1..6` (commit 46e5f1b, 2630 hooks): all six MATCH-OPEN
-  (open: EC44BDDC floats, and in four the 0x173 pass counter); passes 1169..1281 (references 796..1392);
-  per-run numbers in `notes/feedback/HA.md`. The first-save leg of milestone B is therefore decidable and
-  passes.
-- Reload leg (run on 857af71: reference reloads i1..i6 from b-ref12 lot-resave-1..6, recorded as
-  `reload-1/1..6`; replacement reloads i7..i12 from repl-46e5f1b-1..6, in `local/b-saves/reload/`):
-  `crosscheck lot-resave --only "reload-1/*"`: 6 of 6 MATCH-OPEN; replacement reloads i7..i12: all six
-  MATCH-OPEN (open: EC44BDDC, in four also the 0x173 counter); details in `notes/feedback/HA.md`. With the
-  per-load types from the reference chain, the first-save references (26 of 26) and repl-46e5f1b-1..6 stay
-  MATCH-OPEN.
+Both the first-save and reload legs of Milestone B pass (`crosscheck lot-resave`, all reference and replacement chains MATCH-OPEN; see `docs/roadmap.md`).

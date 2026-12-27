@@ -24,10 +24,6 @@ static_assert(offsetof(cExtension, mRefCount) == 0x08, "cExtension count");
 static_assert(offsetof(cExtension, mOwner) == 0x10, "cExtension owner");
 static_assert(offsetof(cExtension, mNext) == 0x14, "cExtension next");
 
-namespace {
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-} // namespace
-
 // 0xa3b7d0: the behaviour template's part (0xa3b710: its vtables, the count 0), then cExtension's vtables (the virtual
 // base's through the vbptr the derived class set) and the vtordisp, both the compiler's; no owner, no next. The
 // most-derived flag (ret 4) only says whether the vbptr is set here: the game's derived constructors set it and pass 0
@@ -97,7 +93,7 @@ cPersistTypeInfo cExtension::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cExtension");
-    info.mWord4 = 0;
+    info.mTypeId = 0;
     info.mVersion = kVersion;
     return info;
 }
@@ -114,7 +110,7 @@ void cExtension::Write(ifaces::cIGZPersistWriter *writer) { WriteExtension(write
 
 // 0xa3bf60: the owner's own answer (through its persist face, node slot 17), or 0 with no owner. The owner is asked
 // twice, as the original does (virtual slot 18 both times).
-uint32_t cExtension::GetOwnerInfo()
+void *cExtension::GetOwnerInfo()
 {
     if (!GetOwner()) return 0;
     return GetOwner()->GetReferent()->GetOwnerInfo();
@@ -189,12 +185,12 @@ uint32_t __fastcall cExtensionAdapters::Write(void *face, void *, ifaces::cIGZPe
     [[msvc::forceinline_calls]] return FromReferent(face)->cExtension::WriteExtension(writer);
 }
 
-uint32_t __fastcall cExtensionAdapters::GetOwnerInfo(void *face, void *)
+void *__fastcall cExtensionAdapters::GetOwnerInfo(void *face, void *)
 {
     [[msvc::forceinline_calls]] return FromReferent(face)->cExtension::GetOwnerInfo();
 }
 
-void __fastcall cExtensionAdapters::OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void __fastcall cExtensionAdapters::OnEvent(void *face, void *, uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     [[msvc::forceinline_calls]] FromBehavior(face)->cExtensionBehavior::OnEvent(type, arg1, data, arg3);
 }

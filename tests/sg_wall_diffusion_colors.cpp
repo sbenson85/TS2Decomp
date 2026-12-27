@@ -439,7 +439,7 @@ void PassCases(difftest::Context &ctx, const char *what, uint32_t rva, uint32_t 
 }
 } // namespace
 
-// AmbientPass 0x40d010: every run's segments to its ambient colour, its mFlag19 cleared.
+// AmbientPass 0x40d010: every run's segments to its ambient colour, its mBright cleared.
 DIFF_TEST(sg_wall_diffusion_ambient_pass, 0x40d010)
 {
     PassCases(ctx, "ambient pass", 0x40d010, 400, 1, false, &cWallDiffusionManager::AmbientPass);

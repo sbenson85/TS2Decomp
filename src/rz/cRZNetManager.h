@@ -1,6 +1,8 @@
 #pragma once
+#include "game/owned.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "rz/RZSystemServiceBase.h"
+#include "rz/cIGZNetSocket.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -51,7 +53,9 @@ public:
     virtual bool IsNetworkAvailable() = 0;                                   // slot 7: a connected, non-loopback address and a socket
     virtual bool GetLocalAddress(cIGZString *out) = 0;                       // slot 8: GetConnectedAddress as a string
     virtual bool GetHostName(cIGZString *out) = 0;                           // slot 9
-    virtual void *CreateSocket(uint32_t type) = 0;                           // slot 10: 1 datagram (0x68), 2 stream (0x6c), else null
+    static constexpr uint32_t kDatagramSocket = 1, kStreamSocket = 2;
+    // slot 10: a new cRZNetDatagramSocket or cRZNetStreamSocket, counted once; null for another type.
+    virtual cIGZNetSocket *CreateSocket(uint32_t type) = 0;
     virtual bool IsAutodialEnabled() = 0;                                    // slot 11: HKCU Internet Settings "EnableAutodial"
     virtual bool SetAutodialEnabled(bool enabled) = 0;                       // slot 12
     virtual bool GetRasOnly() = 0;                                           // slot 13: byte +0x1c1
@@ -68,6 +72,9 @@ public:
     virtual cIGZMessageTarget2 *GetDialTarget() = 0;                                // slot 22: shared 0x530460 (+0x1c4)
     virtual bool GetConnectedAddress(char *out) = 0;                         // slot 23: dotted address text, 0x40 bytes at most
 };
+
+// The manager of the last Dial, for the RAS callback.
+TS2_OWNED_STATIC(cIGZNetManager *, 110304c);
 
 // The class in the standalone shape (docs/standalone-shape.md). The game's constructor 0xc65932 is hooked to
 // cRZNetManagerAdapters::Construct (placement new of this class), and our cTSAppFW builds it through that adapter: every
@@ -106,7 +113,7 @@ public:
     bool IsNetworkAvailable() override;                                      // 0xc662e8
     bool GetLocalAddress(cIGZString *out) override;                          // 0xc660ff
     bool GetHostName(cIGZString *out) override;                              // 0xc65ed5
-    void *CreateSocket(uint32_t type) override;                              // 0xc65c54
+    cIGZNetSocket *CreateSocket(uint32_t type) override;                     // 0xc65c54
     bool IsAutodialEnabled() override;                                       // 0xc65e74
     bool SetAutodialEnabled(bool enabled) override;                          // 0xc6649a
     bool GetRasOnly() override;                                              // 0xc660f0
@@ -127,15 +134,13 @@ public:
 
     uint32_t mUnused20 = 0;              // +0x20 cleared by the constructor, read by nothing
     bool mStarted = false;               // +0x24 WSAStartup succeeded (Shutdown has work to do)
-    uint8_t mPad25[3];                   // +0x25 untouched
     uint32_t mLastError = 0;             // +0x28
     cRZNetConnectionState mWsaData;      // +0x2c
     uint16_t mVersionMajor = 0;          // +0x1bc the version Init recorded (2.0 asked for, 1.1 on failure)
     uint16_t mVersionMinor = 0;          // +0x1be
-    uint8_t mFlag1c0 = 1;                // +0x1c0 set by the constructor, read by nothing
+    uint8_t mUnused1C0 = 1;                // +0x1c0 unused: set by the constructor, read by nothing
     bool mRasOnly = true;                // +0x1c1 the connected address comes from RAS only (no host name lookup)
     bool mDialing = false;               // +0x1c2
-    uint8_t mPad1c3;                     // +0x1c3 untouched
     cIGZMessageTarget2 *mDialTarget = nullptr;  // +0x1c4 counted; receives the dial messages
     cRZRasFunctions *mRas = nullptr;     // +0x1c8
 };
@@ -146,7 +151,7 @@ static_assert(offsetof(cRZNetManager, mStarted) == 0x24, "cRZNetManager layout")
 static_assert(offsetof(cRZNetManager, mLastError) == 0x28, "cRZNetManager layout");
 static_assert(offsetof(cRZNetManager, mWsaData) == 0x2c, "cRZNetManager layout");
 static_assert(offsetof(cRZNetManager, mVersionMajor) == 0x1bc, "cRZNetManager layout");
-static_assert(offsetof(cRZNetManager, mFlag1c0) == 0x1c0, "cRZNetManager layout");
+static_assert(offsetof(cRZNetManager, mUnused1C0) == 0x1c0, "cRZNetManager layout");
 static_assert(offsetof(cRZNetManager, mRasOnly) == 0x1c1, "cRZNetManager layout");
 static_assert(offsetof(cRZNetManager, mDialing) == 0x1c2, "cRZNetManager layout");
 static_assert(offsetof(cRZNetManager, mDialTarget) == 0x1c4, "cRZNetManager layout");

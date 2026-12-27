@@ -266,6 +266,126 @@ def test_upsert_and_replay():
     check(len(problems) == 2 and not bad, "unsupported sections and incomplete entries are rejected")
 
 
+def test_lane_runs():
+    """export --lane replays only this lane run's operations (2026-11-16: lane 261116d's export replayed earlier lane-d
+    runs' operations and put their old lines back over 14 newer lines of lanes e/f/h/i/m). Two lanes named d on different
+    days, lane e changing the same items in between, then the second d's export, through the CLI on a scratch db/."""
+    work = Path(tempfile.mkdtemp(prefix="lane-runs-"))
+    try:
+        _lane_runs(work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _lane_runs(work):
+    def name(rva, n, lane="a"):
+        return {"kind": "name", "rva": rva, "name": n, "source": f"lane {lane}", "lane": lane}
+    main = {"annotations.jsonl": "".join(json.dumps(r) + "\n" for r in [
+        name("0x100", "Base100"),
+        {"kind": "struct", "name": "LRStruct", "size": 8, "fields": [{"off": 0, "type": "u32", "name": "a"},
+                                                                    {"off": 4, "type": "u32", "name": "b"}], "lane": "a"},
+        name("0x200", "Base200")]),
+        "methods/LRClass.jsonl": json.dumps({"iface": "cILR", "class": "LRClass", "slot": 1, "name": "M1", "ret": "void",
+                                             "params": [], "lane": "a"}) + "\n"}
+    server = dict(main)  # the shared ledger: every lane's annotate lands here, in order
+
+    def annotate(lane, run, ov):
+        entries, problems = ledger.convert_overlay(json.loads(json.dumps(ov)), lane, True)
+        assert not problems, problems
+        return ledger.record(server, entries, lane, run)
+
+    def export(db, lane, run):
+        out = dict(db)
+        ledger.replay(out, ledger.export_ops(ledger.ops(server), lane, run)[0])
+        return out
+
+    def method(n):
+        return {"methods": {"LRClass": [{"iface": "cILR", "class": "LRClass", "slot": 1, "name": n, "ret": "void", "params": []}]}}
+
+    # Day 1: lane d (261112d) names 0x100, a field and a slot, and 0x300; merged.
+    annotate("d", "wt-261112d", {"functions": [{"rva": "0x100", "name": "OldD"}, {"rva": "0x300", "name": "D300"}],
+                                  "annotations": [{"kind": "fields", "name": "LRStruct", "fields": [{"off": 4, "type": "u32", "name": "dField"}]}]})
+    annotate("d", "wt-261112d", method("DMethod"))
+    main1 = export(main, "d", "wt-261112d")
+    check("OldD" in main1["annotations.jsonl"] and "DMethod" in main1["methods/LRClass.jsonl"], "lane runs: day 1's export carries its lines")
+    # Day 2: lane e changes the same three items; merged.
+    annotate("e", "wt-261114e", {"functions": [{"rva": "0x100", "name": "NewE"}],
+                                  "annotations": [{"kind": "fields", "name": "LRStruct", "fields": [{"off": 4, "type": "u32", "name": "eField"}]}]})
+    annotate("e", "wt-261114e", method("EMethod"))
+    main2 = export(main1, "e", "wt-261114e")
+    # Day 3: another lane d (261116d) works from main2: two items of its own, one of day 1's lane d's again, and one that
+    # lane f changes after it (in the shared ledger, before d exports).
+    annotate("d", "wt-261116d", {"functions": [{"rva": "0x400", "name": "D3_400"}, {"rva": "0x200", "name": "D3_200"},
+                                               {"rva": "0x300", "name": "D3_300"}, {"rva": "0x450", "name": "D3_450"}]})
+    annotate("f", "wt-261116f", {"functions": [{"rva": "0x400", "name": "F400"}]})
+    # The fault, reproduced: replaying every lane-d operation (the export before 2026-11-17) puts day 1's lines back.
+    old_way = dict(main2)
+    ledger.replay(old_way, [op for op in ledger.ops(server) if op["lane"] == "d"])
+    check("OldD" in old_way["annotations.jsonl"] and "NewE" not in old_way["annotations.jsonl"]
+          and "dField" in old_way["annotations.jsonl"] and "DMethod" in old_way["methods/LRClass.jsonl"],
+          "lane runs: the old export (all lane-d operations) overwrites lane e's newer lines (fault reproduced)")
+
+    # The export through the CLI, on a scratch checkout holding main2, with the mirror of the shared ledger (no server).
+    for n, text in main2.items():
+        (work / "db" / n).parent.mkdir(parents=True, exist_ok=True)
+        (work / "db" / n).write_bytes(text.encode("utf-8"))
+    (work / "ann").mkdir()
+    (work / "ann" / "ledger.json").write_text(json.dumps({"version": 9, "files": server}), encoding="utf-8")
+    saved = client.ROOT, client.ANN, client.STATE, client.checkout_run
+    client.ROOT, client.ANN, client.STATE = work, work / "ann", work / "no-server.json"
+    client.checkout_run = lambda root=None: "wt-261116d"
+    try:
+        rc, out = run_cli("export", "--lane", "d", "--no-snapshot")
+    finally:
+        client.ROOT, client.ANN, client.STATE, client.checkout_run = saved
+    print("\n".join("     " + l for l in out.splitlines()))
+    got = ledger.read_db(work)
+    old_lines, new_lines = ledger.lines_of(main2["annotations.jsonl"]), ledger.lines_of(got["annotations.jsonl"])
+    changed = [(o, n) for o, n in zip(old_lines, new_lines) if o != n]
+    check(rc == 0 and len(new_lines) == len(old_lines) + 1 and json.loads(new_lines[-1])["name"] == "D3_450",
+          "lane runs: export --lane d adds one line (0x450; 0x400 is lane f's now)")
+    check([json.loads(n)["rva"] for _, n in changed] == ["0x200", "0x300"] and all('"lane": "d"' in n for _, n in changed),
+          "lane runs: exactly this run's two existing lines change (0x200, and 0x300 that day 1's lane d wrote)")
+    check(all(l in new_lines for l in old_lines if '"e"' in l) and "NewE" in got["annotations.jsonl"] and "eField" in got["annotations.jsonl"],
+          "lane runs: lane e's lines survive byte for byte (name and field)")
+    check(got["methods/LRClass.jsonl"] == main2["methods/LRClass.jsonl"], "lane runs: lane e's method line survives")
+    check("OldD" not in got["annotations.jsonl"] and "D3_400" not in got["annotations.jsonl"], "lane runs: no old or superseded line")
+    check("NOT exported: 1" in out and "F400" in out and "not exported: 4 operation(s) of lane d from other runs" in out,
+          "lane runs: the export lists the operation lane f superseded and the earlier lane d's it left alone")
+    rc2, out2 = (None, None)
+    client.ROOT, client.ANN, client.STATE = work, work / "ann", work / "no-server.json"
+    try:
+        rc2, out2 = run_cli("export", "--lane", "d", "--no-snapshot", "--run", "wt-261116d")
+    finally:
+        client.ROOT, client.ANN, client.STATE = saved[:3]
+    check(rc2 == 0 and ledger.read_db(work) == got and "nothing (db/ already matches)" in out2,
+          "lane runs: --run names the run explicitly; a second export changes nothing")
+
+    # Operations recorded before runs were (no "run"): never replayed by a later lane with the letter.
+    legacy = [dict((k, v) for k, v in op.items() if k != "run") if op.get("run") == "wt-261112d" else op for op in ledger.ops(server)]
+    mine, superseded, elsewhere = ledger.export_ops(legacy, "d", "wt-261116d")
+    check(len(mine) == 3 and len(superseded) == 1 and len(elsewhere) == 4, "lane runs: operations without a run stay out too")
+    # A server restart (start_ledger) replays only what db/ lacks, and never an operation a later one decided again.
+    restart = dict(main2)
+    ledger.replay(restart, ledger.pending(main2, ledger.ops(server)))
+    check("NewE" in restart["annotations.jsonl"] and "eField" in restart["annotations.jsonl"]
+          and "EMethod" in restart["methods/LRClass.jsonl"] and "F400" in restart["annotations.jsonl"]
+          and "D3_200" in restart["annotations.jsonl"], "lane runs: a restart keeps the newer lines and replays what db/ lacks")
+    check(restart == {k: v for k, v in server.items() if k != ledger.OPS},
+          "lane runs: the restart's files equal the ledger's, line order too (else the saved project is rebuilt)")
+    # Full lane names: two lanes never share one.
+    annotate("261116g", "wt-261116g", {"functions": [{"rva": "0x500", "name": "G500"}]})
+    mine, _, elsewhere = ledger.export_ops(ledger.ops(server), "261116g", "wt-261116g")
+    check(len(mine) == 1 and not elsewhere, "lane runs: a full lane name selects its own operations")
+    # Annotating what the ledger already says (another source note) records nothing: the line stays lane e's.
+    n_ops = len(ledger.ops(server))
+    before = server["annotations.jsonl"]
+    entries, _ = ledger.convert_overlay({"functions": [{"rva": "0x100", "name": "NewE", "source": "lane h: seen too"}]}, "h", True)
+    _, unchanged = ledger.record(server, entries, "h", "wt-h")
+    check(len(unchanged) == 1 and len(ledger.ops(server)) == n_ops and server["annotations.jsonl"] == before,
+          "lane runs: an identical fact (only lane and source differ) is not recorded again")
+
+
 NEW_KINDS = {"annotations": [
     {"kind": "enum", "name": "CAOp", "size": 2, "values": {"kOpA": 1, "kOpB": 21}},
     {"kind": "union", "name": "CAUnion", "fields": [{"type": "i32", "name": "asInt"}, {"type": "f32", "name": "asFloat"}]},
@@ -398,6 +518,16 @@ def test_ledger_derivation():
     a, b, c = ((tmp / n).read_bytes() for n in ("from-ledger.json", "from-ledger2.json", "from-db.json"))
     check(default.returncode == 0 and a == c, "facts derived from the ledger equal those derived from db/")
     check(a == b, "derivation is deterministic")
+    # A hand `void*` at a class's vftable offset never replaces its typed vtable pointer (lane 261116d: cBaseSGRoof's
+    # `vtable: void*` at 0 left slot calls untyped).
+    facts = json.loads(a)
+    vt = {c["name"]: {t["offset"] for t in c["vftables"]} for c in facts["classes"]}
+    hand = [r for r in (json.loads(l) for l in ledger.lines_of(files["annotations.jsonl"]))
+            if r["kind"] in ("struct", "fields") and r["name"] in vt
+            and any(f["off"] in vt[r["name"]] and f["type"] == "void*" for f in r["fields"])]
+    bare = [(r["name"], f["off"]) for r in facts["annotations"] if r["kind"] in ("struct", "fields") and r["name"] in vt
+            for f in r["fields"] if f["off"] in vt[r["name"]] and f["type"] == "void*"]
+    check(hand and not bare, f"hand void* fields at vftable offsets ({len(hand)} entries in db/) are left to the typed vtable pointer")
     shutil.rmtree(tmp)
 
 
@@ -657,6 +787,7 @@ def main():
     test_class_facts()
     test_symbol_names()
     test_upsert_and_replay()
+    test_lane_runs()
     test_keys_and_ops()
     test_facts_changes()
     test_smart_diff()

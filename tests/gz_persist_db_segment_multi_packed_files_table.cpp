@@ -1,7 +1,8 @@
 // Differential tests for the cGZPersistDBSegmentMultiPackedFiles slots that work on the item table and the item
 // vector (field map in src/gz/cGZPersistDBSegmentMultiPackedFiles.h): the record forwarders (slots 35, 36, 37,
 // 39, 40, 42), Close (slot 9), the constructor and the deleting destructor (slot 33), the table's Clear and
-// Destroy, and the subobject's slots 0 to 3, 5, 6 and 10.
+// Destroy, and the +0x18 face's QueryInterface, AddRef, Release, SumPackedFiles, GetItem and RemoveItem. Open,
+// AddPackedFile, AddItem and the walk of every slot are in gz_persist_db_segment_multi_packed_files_open.cpp.
 //
 // Each run gets a fresh object built from the same seed: a real hash table (head node, buckets, nodes of 0x1c
 // bytes allocated on the heap, as the original frees them), a vector of item pointers, and fake items whose
@@ -12,10 +13,12 @@
 //   direct   : our function called directly; the subobject's slots 7 and 8 are ours (where the function calls them)
 //   via slot : our function is also written into the vtable slot it is reached through, and called through it
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/vtable.h"
 #include "gz/cGZPersistDBSegment.h"
 #include "gz/cGZPersistDBSegmentMultiPackedFiles.h"
+#include "gz/cIGZPersistDBRecord.h"
 #include "rz/cRZCriticalSection.h"
 #include "rz/cRZString.h"
 
@@ -49,11 +52,19 @@ using VoidKeyFn = void(__thiscall *)(void *, const uint32_t *, uint32_t);
 using CtorFn = void *(__thiscall *)(void *);
 using DtorFn = void *(__thiscall *)(void *, uint32_t);
 
+using A = cGZPersistDBSegmentMultiPackedFilesAdapters;
+
 constexpr size_t kItems = 4;
 constexpr size_t kMaxNodes = 8;
 constexpr size_t kMaxBlocks = 40;
 constexpr uint32_t kSelfSize = 0x94;
 constexpr uint32_t kNodeSize = 0x1c;
+
+// An index node as the game lays it out: the list links, then the key and the package.
+struct StdHashNode {
+    StdHashNode *next;
+    StdHashNode *prev;
+};
 
 // Recorded events: kind, then the normalised arguments. Addresses differ between the runs, so every pointer
 // that names one of the run's objects is replaced by its id.
@@ -69,19 +80,17 @@ uint32_t Addr(const void *p)
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
 }
 
-template <typename T> void *MemberFn(T pmf)
+// A hook row's entry point as a vtable word: __fastcall with an unused edx takes what a __thiscall caller passes.
+template <typename F> void *Entry(F fn)
 {
-    static_assert(sizeof(T) == sizeof(void *), "single-inheritance member pointers only");
-    void *p;
-    std::memcpy(&p, &pmf, sizeof(p));
-    return p;
+    return reinterpret_cast<void *>(fn);
 }
 
 uint32_t Id(uint32_t value)
 {
     for (const auto &e : gIds)
         if (e.first == value) return e.second;
-    return value;
+    return vtpair::ToGame(value); // a vtable pair's table of ours as the game's (tests/vt_pairs.h)
 }
 
 void Note(uint32_t kind, const void *self)
@@ -332,8 +341,8 @@ void Build(World &w, const difftest::Context &ctx, uint32_t seed, const Options 
     std::memcpy(w.subVT, ctx.image.At(cGZPersistDBSegmentMultiPackedFiles::kSubVTable), sizeof(w.subVT));
     if (o.primarySlot >= 0) w.selfVT[o.primarySlot] = o.primaryFn;
     if (o.ourSub) {
-        w.subVT[7] = MemberFn(&MultiPackedFilesSegmentView::ItemCount);
-        w.subVT[8] = MemberFn(&MultiPackedFilesSegmentView::ItemAt);
+        w.subVT[7] = Entry(&A::ItemCount);
+        w.subVT[8] = Entry(&A::ItemAt);
     }
     if (o.subSlot >= 0) w.subVT[o.subSlot] = o.subFn;
 
@@ -637,9 +646,9 @@ cGZPersistDBSegmentMultiPackedFiles *Self(World &w)
     return reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(w.self);
 }
 
-MultiPackedFilesSegmentView *View(World &w)
+cIGZDBSegmentMultiPackedFiles *View(World &w)
 {
-    return reinterpret_cast<MultiPackedFilesSegmentView *>(w.self + 0x18);
+    return reinterpret_cast<cIGZDBSegmentMultiPackedFiles *>(w.self + 0x18);
 }
 
 Options Primary(int slot, void *fn)
@@ -658,6 +667,14 @@ Options Sub(int slot, void *fn)
     return o;
 }
 
+// What a package's bool slot answers: 0 or 1 in al, anything above. The slots are declared bool and every
+// implementation returns one, so a forwarder is not held to passing other low bytes through.
+uint32_t BoolAnswer(std::mt19937 &rng)
+{
+    const uint32_t high = rng() & ~0xffu;
+    return high | (rng() & 1u);
+}
+
 } // namespace
 
 // The record forwarders share their shape: with the open flag set and the key in the table, the matching item's
@@ -667,14 +684,14 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_TestForRecord, 0x9b9570)
     std::mt19937 rng(0x351);
     auto orig = ctx.Original<BoolPtrFn>(0x9b9570);
     Options plain;
-    Options via = Primary(35, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::TestForRecordImpl));
+    Options via = Primary(35, Entry(&A::DoTestForRecord));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
-        gRet = rng();
+        gRet = BoolAnswer(rng);
         Compare(
             ctx, "TestForRecord", seed, plain, plain, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self, w.keyArg)); },
-            [&](World &w) { return uint32_t(Self(w)->TestForRecordImpl(reinterpret_cast<const uint32_t *>(w.keyArg))); },
+            [&](World &w) { return uint32_t(A::DoTestForRecord(Self(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolPtrFn>(w.self, 35)(w.self, w.keyArg)); });
     }
 }
@@ -684,14 +701,14 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_GetRecordSize, 0x9b9410)
     std::mt19937 rng(0x362);
     auto orig = ctx.Original<U32PtrFn>(0x9b9410);
     Options plain;
-    Options via = Primary(36, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::GetRecordSizeImpl));
+    Options via = Primary(36, Entry(&A::DoGetRecordSize));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
         gRet = rng();
         Compare(
             ctx, "GetRecordSize", seed, plain, plain, via, Dump{},
             [&](World &w) { return orig(w.self, w.keyArg); },
-            [&](World &w) { return Self(w)->GetRecordSizeImpl(reinterpret_cast<const uint32_t *>(w.keyArg)); },
+            [&](World &w) { return A::DoGetRecordSize(Self(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg)); },
             [&](World &w) { return VirtualSlot<U32PtrFn>(w.self, 36)(w.self, w.keyArg); });
     }
 }
@@ -701,15 +718,16 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_OpenRecord, 0x9b94b0)
     std::mt19937 rng(0x373);
     auto orig = ctx.Original<BoolPtr3Fn>(0x9b94b0);
     Options plain;
-    Options via = Primary(37, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::OpenRecordImpl));
+    Options via = Primary(37, Entry(&A::DoOpenRecord));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
-        gRet = rng();
+        gRet = BoolAnswer(rng);
         uint32_t a = rng(), b = rng();
         Compare(
             ctx, "OpenRecord", seed, plain, plain, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self, w.keyArg, a, b)); },
-            [&](World &w) { return uint32_t(Self(w)->OpenRecordImpl(reinterpret_cast<const uint32_t *>(w.keyArg), a, b)); },
+            [&](World &w) { return uint32_t(A::DoOpenRecord(Self(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg),
+                                                reinterpret_cast<cIGZPersistDBRecord **>(a), b)); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolPtr3Fn>(w.self, 37)(w.self, w.keyArg, a, b)); });
     }
 }
@@ -719,14 +737,14 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_CloseRecord, 0x9b93a0)
     std::mt19937 rng(0x394);
     auto orig = ctx.Original<BoolPtrFn>(0x9b93a0);
     Options plain;
-    Options via = Primary(39, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::CloseRecordImpl));
+    Options via = Primary(39, Entry(&A::DoCloseRecord));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
-        gRet = rng();
+        gRet = BoolAnswer(rng);
         Compare(
             ctx, "CloseRecord", seed, plain, plain, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self, w.record)); },
-            [&](World &w) { return uint32_t(Self(w)->CloseRecordImpl(w.record)); },
+            [&](World &w) { return uint32_t(A::DoCloseRecord(Self(w), nullptr, reinterpret_cast<cIGZPersistDBRecord *>(w.record))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolPtrFn>(w.self, 39)(w.self, w.record)); });
     }
 }
@@ -736,14 +754,14 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_AbortRecord, 0x9b9340)
     std::mt19937 rng(0x405);
     auto orig = ctx.Original<BoolPtrFn>(0x9b9340);
     Options plain;
-    Options via = Primary(40, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::AbortRecordImpl));
+    Options via = Primary(40, Entry(&A::DoAbortRecord));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
-        gRet = rng();
+        gRet = BoolAnswer(rng);
         Compare(
             ctx, "AbortRecord", seed, plain, plain, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self, w.record)); },
-            [&](World &w) { return uint32_t(Self(w)->AbortRecordImpl(w.record)); },
+            [&](World &w) { return uint32_t(A::DoAbortRecord(Self(w), nullptr, reinterpret_cast<cIGZPersistDBRecord *>(w.record))); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolPtrFn>(w.self, 40)(w.self, w.record)); });
     }
 }
@@ -753,7 +771,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_ReadRecord, 0x9b9510)
     std::mt19937 rng(0x426);
     auto orig = ctx.Original<U32Ptr3Fn>(0x9b9510);
     Options plain;
-    Options via = Primary(42, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::ReadRecordImpl));
+    Options via = Primary(42, Entry(&A::DoReadRecord));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
         gRet = rng();
@@ -761,7 +779,8 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_ReadRecord, 0x9b9510)
         Compare(
             ctx, "ReadRecord", seed, plain, plain, via, Dump{},
             [&](World &w) { return orig(w.self, w.keyArg, a, b); },
-            [&](World &w) { return Self(w)->ReadRecordImpl(reinterpret_cast<const uint32_t *>(w.keyArg), a, b); },
+            [&](World &w) { return A::DoReadRecord(Self(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg), reinterpret_cast<void *>(a),
+                                               reinterpret_cast<uint32_t *>(b)); },
             [&](World &w) { return VirtualSlot<U32Ptr3Fn>(w.self, 42)(w.self, w.keyArg, a, b); });
     }
 }
@@ -771,7 +790,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_GetItem, 0x9b95c0)
     std::mt19937 rng(0x6b);
     auto orig = ctx.Original<BoolKeyOutFn>(0x9b95c0);
     Options plain;
-    Options via = Sub(6, MemberFn(&MultiPackedFilesSegmentView::GetItem));
+    Options via = Sub(6, Entry(&A::GetItem));
     for (int i = 0; i < 3000; ++i) {
         uint32_t seed = rng();
         gRet = rng();
@@ -782,8 +801,8 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_GetItem, 0x9b95c0)
                                      reinterpret_cast<void **>(w.outCell)));
             },
             [&](World &w) {
-                return uint32_t(View(w)->GetItem(reinterpret_cast<const uint32_t *>(w.keyArg),
-                                                 reinterpret_cast<void **>(w.outCell)));
+                return uint32_t(A::GetItem(View(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg),
+                                           reinterpret_cast<cIGZPersistDBSegment **>(w.outCell)));
             },
             [&](World &w) {
                 return uint32_t(VirtualSlot<BoolKeyOutFn>(w.self + 0x18, 6)(
@@ -797,7 +816,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_RemoveItem, 0x9b99a0)
     std::mt19937 rng(0xa10);
     auto orig = ctx.Original<VoidKeyFn>(0x9b99a0);
     Options plain;
-    Options via = Sub(10, MemberFn(&MultiPackedFilesSegmentView::RemoveItem));
+    Options via = Sub(10, Entry(&A::RemoveItem));
     for (int i = 0; i < 4000; ++i) {
         uint32_t seed = rng();
         gRet = rng();
@@ -806,7 +825,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_RemoveItem, 0x9b99a0)
         Compare(
             ctx, "RemoveItem", seed, plain, plain, via, Dump{},
             [&](World &w) { orig(w.self + 0x18, reinterpret_cast<const uint32_t *>(w.keyArg), unused); return 0u; },
-            [&](World &w) { View(w)->RemoveItem(reinterpret_cast<const uint32_t *>(w.keyArg), unused); return 0u; },
+            [&](World &w) { A::RemoveItem(View(w), nullptr, *reinterpret_cast<const cGZPersistResourceKey *>(w.keyArg), unused); return 0u; },
             [&](World &w) {
                 VirtualSlot<VoidKeyFn>(w.self + 0x18, 10)(w.self + 0x18, reinterpret_cast<const uint32_t *>(w.keyArg), unused);
                 return 0u;
@@ -825,7 +844,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_Close, 0x9b91b0)
         Options plain;
         Options ours;
         ours.ourSub = true;
-        Options via = Primary(9, MemberFn(&cGZPersistDBSegmentMultiPackedFiles::Close));
+        Options via = Primary(9, Entry(&A::Close));
         via.ourSub = true;
         if (i % 50 == 0) {
             plain.bigItems = ours.bigItems = via.bigItems = true;
@@ -834,7 +853,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_Close, 0x9b91b0)
         Compare(
             ctx, "Close", seed, plain, ours, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self)); },
-            [&](World &w) { return uint32_t(Self(w)->Close()); },
+            [&](World &w) { return uint32_t(A::Close(Self(w), nullptr)); },
             [&](World &w) { return uint32_t(VirtualSlot<BoolFn>(w.self, 9)(w.self)); });
     }
 }
@@ -851,8 +870,8 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_TableClear, 0x1fc2f0)
         Compare(
             ctx, "TableClear", seed, o, o, o, Dump{},
             [&](World &w) { orig(w.self + 0x74); return 0u; },
-            [&](World &w) { Self(w)->mTable.Clear(); return 0u; },
-            [&](World &w) { Self(w)->mTable.Clear(); return 0u; });
+            [&](World &w) { A::ClearIndex(reinterpret_cast<A::Self::Index *>(w.self + 0x74), nullptr); return 0u; },
+            [&](World &w) { A::ClearIndex(reinterpret_cast<A::Self::Index *>(w.self + 0x74), nullptr); return 0u; });
     }
 }
 
@@ -871,7 +890,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_DeletingDestructor, 0x9b8ef0)
         plain.bigTable = (i % 30 == 15);
         Options via = plain;
         via.primarySlot = 33;
-        via.primaryFn = MemberFn(&cGZPersistDBSegmentMultiPackedFiles::DeletingDestructor);
+        via.primaryFn = Entry(&A::DeletingDestructor);
         Dump d;
         d.tableDead = true;
         d.itemsDead = true;
@@ -879,7 +898,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_DeletingDestructor, 0x9b8ef0)
         Compare(
             ctx, "DeletingDestructor", seed, plain, plain, via, d,
             [&](World &w) { return uint32_t(Addr(orig(w.self, flags)) == Addr(w.self)); },
-            [&](World &w) { return uint32_t(Addr(Self(w)->DeletingDestructor(flags)) == Addr(w.self)); },
+            [&](World &w) { return uint32_t(Addr(A::DeletingDestructor(Self(w), nullptr, flags)) == Addr(w.self)); },
             [&](World &w) { return uint32_t(Addr(VirtualSlot<DtorFn>(w.self, 33)(w.self, flags)) == Addr(w.self)); });
     }
 }
@@ -899,14 +918,16 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_Construct, 0x9b8df0)
         };
         // The words of the object with the heap pointers replaced by what can be compared: the lock's block by
         // whether it exists, the buckets' end pointers by their distance from the begin, the head and the buckets
-        // by their allocation sizes and the links they hold.
-        auto dump = [&](uint8_t *m) {
+        // by their allocation sizes and the links they hold; the lock's table (+8) its side's cRZCriticalSection table, coded.
+        auto dump = [&](uint8_t *m, vtpair::Side side) {
             std::vector<uint32_t> out;
             uint32_t buckets = Load32(m, 0x80);
             auto *head = reinterpret_cast<StdHashNode *>(static_cast<uintptr_t>(Load32(m, 0x78)));
             for (uint32_t off = 0; off < kSelfSize; off += 4) {
                 uint32_t v = Load32(m, off);
-                if (off == 0xc) v = v != 0;
+                if (off == 0 || off == 0x18 || off == 0x24 || off == 0x44) v = vtpair::ToGame(v);
+                else if (off == 8) v = vtpair::IsTableOf(v, side, cRZCriticalSection::kVTable) ? 0x10c4 : v;
+                else if (off == 0xc) v = v != 0;
                 else if (off == 0x78 || off == 0x80) v = 0x1111;
                 else if (off == 0x84 || off == 0x88) v -= buckets;
                 out.push_back(v);
@@ -922,14 +943,14 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_Construct, 0x9b8df0)
         uint8_t *a = make();
         uint8_t *b = make();
         void *ra = orig(a);
-        void *rb = reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(b)->Construct();
+        void *rb = static_cast<void *>(A::Construct(b, nullptr));
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("Construct seed %u: does not return this", seed);
-        std::vector<uint32_t> da = dump(a), db = dump(b);
+        std::vector<uint32_t> da = dump(a, vtpair::Side::Original), db = dump(b, vtpair::Side::Ours);
         if (da != db) ctx.Fail("Construct seed %u: %s", seed, FirstDifference(da, db).c_str());
         // Both objects are destroyed by our destructor (the original's is tested above) and freed.
-        reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(a)->DeletingDestructor(1);
-        reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(b)->DeletingDestructor(1);
+        A::DeletingDestructor(reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(a), nullptr, 1);
+        A::DeletingDestructor(reinterpret_cast<cGZPersistDBSegmentMultiPackedFiles *>(b), nullptr, 1);
     }
 }
 
@@ -939,7 +960,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SubQueryInterface, 0x9b997f)
     std::mt19937 rng(0x9f);
     auto orig = ctx.Original<QiFn>(0x9b997f);
     Options plain;
-    Options via = Sub(0, MemberFn(&MultiPackedFilesSegmentView::QueryInterface));
+    Options via = Sub(0, Entry(&A::FaceQueryInterface));
     for (int i = 0; i < 2000; ++i) {
         uint32_t seed = rng();
         gRet = rng();
@@ -948,7 +969,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SubQueryInterface, 0x9b997f)
         Compare(
             ctx, "SubQueryInterface", seed, plain, plain, via, Dump{},
             [&](World &w) { return uint32_t(orig(w.self + 0x18, riid, reinterpret_cast<void **>(w.outCell))); },
-            [&](World &w) { return uint32_t(View(w)->QueryInterface(riid, reinterpret_cast<void **>(w.outCell))); },
+            [&](World &w) { return uint32_t(A::FaceQueryInterface(View(w), nullptr, riid, reinterpret_cast<void **>(w.outCell))); },
             [&](World &w) {
                 return uint32_t(VirtualSlot<QiFn>(w.self + 0x18, 0)(w.self + 0x18, riid, reinterpret_cast<void **>(w.outCell)));
             });
@@ -960,13 +981,13 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SubAddRef, 0x9b9012)
     std::mt19937 rng(0xa1);
     auto orig = ctx.Original<U32Fn>(0x9b9012);
     Options plain;
-    Options via = Sub(1, MemberFn(&MultiPackedFilesSegmentView::AddRef));
+    Options via = Sub(1, Entry(&A::FaceAddRef));
     for (int i = 0; i < 2000; ++i) {
         uint32_t seed = rng();
         Compare(
             ctx, "SubAddRef", seed, plain, plain, via, Dump{},
             [&](World &w) { return orig(w.self + 0x18); },
-            [&](World &w) { return View(w)->AddRef(); },
+            [&](World &w) { return A::FaceAddRef(View(w), nullptr); },
             [&](World &w) { return VirtualSlot<U32Fn>(w.self + 0x18, 1)(w.self + 0x18); });
     }
 }
@@ -976,7 +997,7 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SubRelease, 0x9b9995)
     std::mt19937 rng(0xe1);
     auto orig = ctx.Original<U32Fn>(0x9b9995);
     Options plain;
-    Options via = Sub(2, MemberFn(&MultiPackedFilesSegmentView::Release));
+    Options via = Sub(2, Entry(&A::FaceRelease));
     for (int i = 0; i < 2000; ++i) {
         uint32_t seed = rng();
         // At a count of zero after the decrement the base calls slot 34 (the deleting destructor): a fake that
@@ -984,28 +1005,11 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SubRelease, 0x9b9995)
         Compare(
             ctx, "SubRelease", seed, plain, plain, via, Dump{},
             [&](World &w) { w.selfVT[34] = reinterpret_cast<void *>(&ObjRelease); return orig(w.self + 0x18); },
-            [&](World &w) { w.selfVT[34] = reinterpret_cast<void *>(&ObjRelease); return View(w)->Release(); },
+            [&](World &w) { w.selfVT[34] = reinterpret_cast<void *>(&ObjRelease); return A::FaceRelease(View(w), nullptr); },
             [&](World &w) {
                 w.selfVT[34] = reinterpret_cast<void *>(&ObjRelease);
                 return VirtualSlot<U32Fn>(w.self + 0x18, 2)(w.self + 0x18);
             });
-    }
-}
-
-DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SetPattern, 0x9b9a40)
-{
-    std::mt19937 rng(0x5a);
-    auto orig = ctx.Original<PtrPtrFn>(0x9b9a40);
-    Options plain;
-    Options via = Sub(3, MemberFn(&MultiPackedFilesSegmentView::SetPattern));
-    for (int i = 0; i < 2000; ++i) {
-        uint32_t seed = rng();
-        gRet = rng();
-        Compare(
-            ctx, "SetPattern", seed, plain, plain, via, Dump{},
-            [&](World &w) { return Addr(orig(w.self + 0x18, w.out)); },
-            [&](World &w) { return Addr(View(w)->SetPattern(w.out)); },
-            [&](World &w) { return Addr(VirtualSlot<PtrPtrFn>(w.self + 0x18, 3)(w.self + 0x18, w.out)); });
     }
 }
 
@@ -1022,12 +1026,13 @@ DIFF_TEST(cGZPersistDBSegmentMultiPackedFiles_SumPackedFiles, 0x9b92d0)
         Options plain;
         Options ours;
         ours.ourSub = true;
-        Options via = Sub(5, MemberFn(&MultiPackedFilesSegmentView::SumPackedFiles));
+        Options via = Sub(5, Entry(&A::SumPackedFiles));
         via.ourSub = true;
         Compare(
             ctx, "SumPackedFiles", seed, plain, ours, via, Dump{},
             [&](World &w) { return orig(w.self + 0x18, a, b); },
-            [&](World &w) { return View(w)->SumPackedFiles(a, b); },
+            [&](World &w) { return A::SumPackedFiles(View(w), nullptr, reinterpret_cast<cIGZPersistDBSegment *>(a),
+                                         reinterpret_cast<cIGZPersistResourceKeyFilter *>(b)); },
             [&](World &w) { return VirtualSlot<U32U32Fn>(w.self + 0x18, 5)(w.self + 0x18, a, b); });
     }
 }

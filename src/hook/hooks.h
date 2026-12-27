@@ -77,6 +77,13 @@ template <auto Pmf> constexpr int ThisAdjustment()
 {
     return ThisAdjustmentFromDecoratedName(DecoratedName<Pmf, 0x5a5a>());
 }
+template <auto Pmf> constexpr bool IsVirtualMember()
+{
+    const char *s = DecoratedName<Pmf, 0x5a5a>();
+    for (int i = 0; s[i] && s[i + 1] && s[i + 2] && s[i + 3]; ++i)
+        if (s[i] == '?' && s[i + 1] == '?' && s[i + 2] == '_' && s[i + 3] == '9') return true;
+    return false;
+}
 } // namespace hook_detail
 
 template <typename T> void *MemberAddress(T pmf)
@@ -94,6 +101,8 @@ template <auto Pmf> void *MemberAddress()
     static_assert(std::is_member_function_pointer_v<T>, "MemberAddress<P>() takes a member function pointer");
     static_assert(sizeof(T) == sizeof(void *) || sizeof(T) == 2 * sizeof(void *),
                   "virtual-inheritance (or incomplete-class) member pointers are not supported: hook an adapter");
+    static_assert(!hook_detail::IsVirtualMember<Pmf>(),
+                  "MemberAddress<P>(): a virtual function (the member pointer is a vcall thunk): hook an adapter");
     if constexpr (sizeof(T) != sizeof(void *)) {
         constexpr int adjustment = hook_detail::ThisAdjustment<Pmf>();
         static_assert(adjustment != hook_detail::kAdjustmentVirtual,

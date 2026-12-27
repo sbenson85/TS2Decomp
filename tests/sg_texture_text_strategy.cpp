@@ -110,7 +110,8 @@ uint32_t Lock(Fake &self, const uint32_t *a)
     const uint32_t r = gw.Next();
     const bool held = (r >> 3) % 4 != 0;
     if (held) ++self.refs;
-    lock->surface = held ? &self : nullptr;
+    // the fake stands in for the surface
+    lock->surface = held ? reinterpret_cast<nGZGraphic4::cILockableSurface *>(&self) : nullptr;
     const uint32_t pitch = 16 * (1 + (r >> 5) % 8);
     const uint32_t rows = (r >> 9) % (kPixels / pitch + 1);
     lock->rect = {0, 0, LONG(pitch / 4), LONG(rows)};
@@ -124,7 +125,7 @@ uint32_t Lock(Fake &self, const uint32_t *a)
 uint32_t Unlock(Fake &self, const uint32_t *a)
 {
     auto *const lock = reinterpret_cast<cSurfaceLock *>(uintptr_t(a[0]));
-    if (gw.Next() % 3 == 0 && lock->surface == &self) {
+    if (gw.Next() % 3 == 0 && lock->surface == reinterpret_cast<nGZGraphic4::cILockableSurface *>(&self)) {
         --self.refs;
         lock->surface = nullptr;
     }

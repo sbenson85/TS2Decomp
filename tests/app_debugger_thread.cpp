@@ -1,4 +1,4 @@
-// Differential tests for the cRZThread destructor chain (src/rz/cRZThreadRelease.*):
+// Differential tests for the cRZThread destructor chain (src/rz/cRZThread*):
 //   0x1b9b47 the state's destructor body, 0x1b9e7b the state's Release, 0x1b9b71 the thread's destructor body.
 //
 // The state's lock gets a recording vtable (lock/unlock only), so the order "lock, count, unlock, destroy" is
@@ -9,9 +9,13 @@
 #include "app/AppDebugger.h"
 #include "app_debugger_fakes.h"
 #include "difftest.h"
+#include "shape.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
-#include "rz/cRZThreadRelease.h"
+#include "rz/cRZThread.h"
+
+#include <new>
 
 #define NOMINMAX
 #include <windows.h>
@@ -50,11 +54,11 @@ Side MakeState(uint32_t count, bool withHandle, const std::string &name)
 {
     auto *state = static_cast<cRZThreadState *>(::operator new(sizeof(cRZThreadState)));
     std::memset(static_cast<void *>(state), 0xab, sizeof(*state));
-    state->Construct();
+    ::new (state) cRZThreadState;
     state->mRefCount = count;
     state->mName.mString = name;
     HANDLE handle = withHandle ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    state->mField4 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(handle));
+    state->mHandle = handle;
     Side side{state, handle, name.size() > 15 ? state->mName.mString.c_str() : nullptr, state->mLock.mBlock};
     return side;
 }
@@ -89,11 +93,11 @@ DIFF_TEST(AppDebugger_ThreadStateRelease, 0x1b9e7b)
                 uint32_t countAfter[2] = {0, 0};
                 for (int side = 0; side < 2; ++side) {
                     Side s = MakeState(count, withHandle, name);
-                    s.state->mLock.mVTable = table.data();
+                    shape::VTableAt(&s.state->mLock, 0) = table.data();
                     gCloseCalls = 0;
                     adt::ResetSide();
                     difftest::FreeRecorder rec;
-                    result[side] = side == 0 ? orig(s.state) : ReleaseThreadState(s.state, nullptr);
+                    result[side] = side == 0 ? orig(s.state) : cRZThreadAdapters::ReleaseState(s.state);
                     rec.Stop();
                     bool gone = Freed(rec, s.state);
                     freed[side] = gone;
@@ -108,8 +112,7 @@ DIFF_TEST(AppDebugger_ThreadStateRelease, 0x1b9e7b)
                         if (side == 0 && withHandle && gCloseCalls != 1) ctx.Fail("original closed %d times", gCloseCalls);
                         if (side == 0 && !withHandle && gCloseCalls != 0) ctx.Fail("original closed a null handle");
                     } else {
-                        s.state->mLock.mVTable = GameAddress(cRZCriticalSection::kVTable);
-                        s.state->mLock.Destruct();
+                        s.state->mLock.Destruct(); // the qualified destructor: the fake vtable is not called
                         s.state->mName.Destruct();
                         if (s.handle) CloseHandle(s.handle);
                         ::operator delete(s.state);
@@ -148,7 +151,7 @@ DIFF_TEST(AppDebugger_ThreadStateDestroy, 0x1b9b47)
                 gCloseCalls = 0;
                 difftest::FreeRecorder rec;
                 if (side == 0) orig(s.state);
-                else DestroyThreadState(s.state, nullptr);
+                else cRZThreadAdapters::DestroyState(s.state);
                 rec.Stop();
                 closed[side] = withHandle && !Open(s.handle);
                 vtable[side] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s.state->mName.mVTable));
@@ -159,7 +162,7 @@ DIFF_TEST(AppDebugger_ThreadStateDestroy, 0x1b9b47)
                 ::operator delete(s.state);
             }
             ++ctx.cases;
-            if (closed[0] != closed[1] || vtable[0] != vtable[1] || closed[0] != withHandle) ctx.Fail("handle %d: closed %d/%d, name vtable %x/%x", withHandle, closed[0], closed[1], vtable[0], vtable[1]);
+            if (closed[0] != closed[1] || !vtpair::Same(vtable[0], vtable[1]) || closed[0] != withHandle) ctx.Fail("handle %d: closed %d/%d, name vtable %x/%x", withHandle, closed[0], closed[1], vtable[0], vtable[1]);
         }
     }
     *iat = savedIat;
@@ -173,18 +176,21 @@ DIFF_TEST(AppDebugger_ThreadDestroy, 0x1b9b71)
         const void *vtable[2];
         for (int side = 0; side < 2; ++side) {
             Side s = MakeState(count, false, "t");
-            cRZThread thread;
-            thread.mVTable = reinterpret_cast<const void *>(0x12345678);
-            thread.mState = s.state;
-            result[side] = side == 0 ? orig(&thread) : DestroyThread(&thread, nullptr);
-            vtable[side] = thread.mVTable;
+            // Raw storage: the destructor body under test must store the table and release the state, once.
+            alignas(cRZThread) uint8_t storage[sizeof(cRZThread)];
+            auto *thread = reinterpret_cast<cRZThread *>(storage);
+            *reinterpret_cast<uint32_t *>(storage) = 0x12345678;
+            thread->mState = s.state;
+            result[side] = side == 0 ? orig(thread) : cRZThreadAdapters::Destroy(thread);
+            vtable[side] = *reinterpret_cast<const void *const *>(storage);
             if (count > 1) {
                 countAfter[side] = s.state->mRefCount;
                 ::operator delete(s.state);
             }
         }
         ++ctx.cases;
-        if (result[0] != result[1] || vtable[0] != vtable[1] || countAfter[0] != countAfter[1] || vtable[1] != GameAddress(cRZThread::kVTable))
+        if (result[0] != result[1] || !vtpair::IsTableOf(vtable[0], vtpair::Side::Original, cRZThread::kVTable) || countAfter[0] != countAfter[1] ||
+            !vtpair::IsTableOf(vtable[1], vtpair::Side::Ours, cRZThread::kVTable))
             ctx.Fail("count %u: result %u/%u vtable %p/%p count after %u/%u", count, result[0], result[1], vtable[0], vtable[1], countAfter[0], countAfter[1]);
     }
 }

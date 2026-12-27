@@ -1,5 +1,6 @@
 // Differential tests for nTSSG::cTSSGSystem's start-up members (src/sg/cTSSGSystemInit.cpp): CreateManagers 0x24d260,
-// CreateOverlay 0x248c80 and ReadLotTunables 0x248720 (hook shape: the original runs on the same object image as ours).
+// CreateOverlay 0x248c80 and ReadLotTunables 0x248720, and the per-frame reparse ReparseChangedFiles 0x24ab50 /
+// RunSceneFiles 0x24bdd0 (src/sg/cTSSGSystemFrame.cpp) (hook shape: the original runs on the same object image as ours).
 //
 // The world (tests/ts_services_fixture.h): recording fakes behind the director's framework (slot 3, GetClassObject: a fake
 // by class id, or null where the seed says so and the original tests for null), the service object 0x10c9378 (slot 9
@@ -11,8 +12,8 @@
 // Stood in on both sides: cRZFile::PathExists 0x1c1242 (a name exists unless it starts with 'x'), cTSAppCommonImpl slot 5
 // 0x1d0c60 (empties the list, then gives the seed's names for the option), cRZStopwatch::Start 0x1c982b (logs; the real one
 // reads the performance counter). Stood in over the image (both sides call the image's): 0x3a18b0, 0xb39000, 0x3a3c30 (ours since lane YA: a StandIn on both sides),
-// 0xb38ef0, the parser target's constructor 0x3a1ae0 (lays out a virtual-base table in the block whose two entries
-// reach fakes), the float reader 0xaf7190 (writes a value from the seed and the name) and the game's operator new / delete.
+// 0xb38ef0, the parser target's constructor 0x3a1ae0 (ours since lane 261126n: a StandIn on both sides; lays out a
+// virtual-base table in the block whose two entries reach fakes), the float reader 0xaf7190 (writes a value from the seed and the name) and the game's operator new / delete.
 //
 // Compared after each run: the event log (every fake call with its arguments; pointers normalised to fake ids, object
 // offsets, the parser target block, or "a stack address"; the watches' names by text hash and their values by vtable and
@@ -31,9 +32,12 @@
 #include "rz/cRZStopwatch.h"
 #include "rz/cRZString.h"
 #include "sg/SGUtilities.h"
+#include "sg/cConfigParserState.h"
 #include "sg/cTSSGSystem.h"
+#include "sg/cTSSGSystemHelpers.h"
 #include "ts/cTSCatalog.h"
 #include "world/WorldColliders.h"
+#include "rz/ServiceGetters.h"
 
 #include <cstdint>
 #include <cstring>
@@ -130,7 +134,7 @@ uint32_t GetClassObject(Obj *, uint32_t *args)
     return object ? 1 : 0;
 }
 
-// Service slot 5 (clsid, iid, out): the property notifier, or the app (GetCachedSingleton's request).
+// Service slot 5 (clsid, iid, out): the property notifier, or the app (TSGlobals's request).
 uint32_t GetSystemService(Obj *, uint32_t *args)
 {
     uint32_t object = 0;
@@ -145,7 +149,7 @@ void LogValue(uint32_t pointer)
     if (!pointer) return Ev(0);
     const auto *words = reinterpret_cast<const uint32_t *>(uintptr_t(pointer));
     Ev(words[0]);
-    Ev(words[0] == P(GameAddress<const void>(gzany::kBooleanVTable)) ? words[1] & 0xff : words[1]);
+    Ev(vtpair::IsTable(words[0], gzany::kBooleanVTable) ? words[1] & 0xff : words[1]);
 }
 const char *ServiceText(uint32_t pointer) { return reinterpret_cast<const GZServiceString *>(uintptr_t(pointer))->c_str(); }
 const char *RZText(uint32_t pointer) { return reinterpret_cast<const cRZString *>(uintptr_t(pointer))->mString.c_str(); }
@@ -294,14 +298,14 @@ struct Fixture {
     {
         Image(0x824632, &GameNew);
         Image(0x824624, &GameDelete);
-        Image(0x3a18b0, &Stand3a18b0);
-        Image(0xb39000, &StandB39000);
+        both.emplace_back(new shape::StandIn(0x3a18b0, &nTSSG::RegisterTSSGCheats, &Stand3a18b0));
+        both.emplace_back(new shape::StandIn(0xb39000, &GetCachedEffectsManager, &StandB39000)); // ours since lane 261126e
         both.emplace_back(new shape::StandIn(0x3a3c30, &world_colliders::RegisterWorldObjects, &Stand3a3c30)); // ours since lane YA
-        Image(0xb38ef0, &StandB38ef0);
-        Image(0x3a1ae0, &StandTargetCtor);
+        both.emplace_back(new shape::StandIn(0xb38ef0, &GetCachedCameraControllerManager, &StandB38ef0));
+        both.emplace_back(new shape::StandIn(0x3a1ae0, const_cast<uint8_t *>(&AN_cConfigParserState_Constructor), &StandTargetCtor)); // ours since lane 261126n
         both.emplace_back(new shape::StandIn(0xaf7190, &nGZSceneGraph::ReadFloatProperty, &StandReadFloat));
         both.emplace_back(new shape::StandIn(0x1c1242, &cRZFile::PathExists, &StandPathExists));
-        both.emplace_back(new shape::StandIn(0x1d0c60, &appinit::CommonImplSlot5, &StandCommonImpl5));
+        both.emplace_back(new shape::StandIn(0x1d0c60, &appinit::GetAppOptionList, &StandCommonImpl5));
         both.emplace_back(new shape::StandIn(0x1c982b, &cRZStopwatch::Start, &StandStart));
         globals.Set(0x10c9378, &F(fService));
         globals.SetWord(kAppCell, 0);
@@ -386,12 +390,12 @@ void DrawObject(std::mt19937 &gen, uint8_t *object, bool early)
                                 &sys->mLotImposterManager, &sys->mVideoBroadcastManager, &sys->m3DUIManager};
     for (unsigned i = 0; i < std::size(managers); ++i) pick(*managers[i], fManagers + (i + 3) % kManagerFakes);
     pick(sys->mLightRigManager, fLightRig);
-    pick(sys->mLightingManager, fLighting);
+    sys->mLightingManager.mObject = gen() % 2 ? &F(fLighting) : nullptr;
     pick(sys->mCommandParser, fParser);
-    pick(sys->mRefB4, gen() % 2 ? fB4 : fManagers);
+    pick(sys->mViewService, gen() % 2 ? fB4 : fManagers);
     pick(sys->mAssetCollector, fCollector);
     sys->mScene.mObject = &F(fScene);
-    sys->mParserTarget = gen() % 2 ? gOldTarget : nullptr;
+    sys->mParserTarget = gen() % 2 ? reinterpret_cast<nTSSG::cConfigParserState *>(gOldTarget) : nullptr;
 }
 
 alignas(16) uint8_t gObject[kObjectSize];
@@ -429,8 +433,7 @@ template <class Run> void Compare(difftest::Context &ctx, const char *what, uint
 // ---- procedural animations (0x248f90 / 0x24a280) ----
 // Three animation blocks with a virtual-base table at +4 whose entry 1 reaches a fake (the base: slot 12 names it, slot 8
 // gives the key object, the properties fake, whose slot 4 takes the parsed key). The builders 0x3a27f0 / 0x3a25e0 are
-// stood in over the image (both sides call the image's): each logs, writes its block (or null, or nothing) and answers
-// the seed's result.
+// stood in on both sides: each logs, writes its block (or null, or nothing) and answers the seed's result.
 alignas(16) uint8_t gAnimations[3][0x20];
 const unsigned kAnimationBases[3] = {fOldTargetBase, fTargetBase1, fTargetBase2};
 struct BuildPlan {
@@ -451,7 +454,8 @@ uint32_t Build(void **out, uint32_t flag)
     return gBuild[i].result;
 }
 uint8_t __cdecl StandClockBuilder(void **out) { return uint8_t(Build(out, 0xff)); }
-uint8_t __cdecl StandPlatformBuilder(uint32_t flag, void **out) { return uint8_t(Build(out, flag)); }
+// The flag is a bool (the builder reads its low byte only).
+uint8_t __cdecl StandPlatformBuilder(bool flag, void **out) { return uint8_t(Build(out, flag ? 1u : 0u)); }
 uint32_t NameAnimation(Obj *, uint32_t *args)
 {
     Ev(evText);
@@ -474,7 +478,8 @@ void SetUpAnimations()
         table[1] = int32_t(P(&base) - P(gAnimations[i] + 4));
         *reinterpret_cast<int32_t **>(gAnimations[i] + 4) = table;
         AddRange(gAnimations[i], sizeof(gAnimations[i]), 0x7c000000 + (uint32_t(i) << 16));
-        base.Set(12, "p-", 0u, &NameAnimation);
+        // arg 0 is a C-string literal (compared by text hash in NameAnimation).
+        base.Set(12, "x-", 0u, &NameAnimation);
         base.Set(8, 0, &F(fProperties));
     }
     F(fProperties).Set(4, "p", 0u, &TakeKey);
@@ -502,7 +507,7 @@ DIFF_TEST(sg_tssg_system_create_managers, 0x24d260)
         gOverlayIndex = int(gen() % 9);
         Compare(ctx, "create_managers", seed, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->CreateManagers();
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::CreateManagers();
         });
     }
 }
@@ -523,7 +528,7 @@ DIFF_TEST(sg_tssg_system_create_overlay, 0x248c80)
         gOverlayIndex = int(index);
         Compare(ctx, "create_overlay", seed, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject, index);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->CreateOverlay(index);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::CreateOverlay(index);
         });
     }
 }
@@ -541,7 +546,7 @@ DIFF_TEST(sg_tssg_system_read_lot_tunables, 0x248720)
         void *properties = gen() % 4 ? static_cast<void *>(&F(fProperties)) : nullptr;
         Compare(ctx, "read_lot_tunables", seed, start, [&](bool useOriginal) {
             if (useOriginal) original(gObject, properties);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->ReadLotTunables(properties);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::ReadLotTunables(properties);
         });
     }
 }
@@ -551,8 +556,9 @@ DIFF_TEST(sg_tssg_system_read_lot_tunables, 0x248720)
 DIFF_TEST(sg_tssg_system_add_procedural_animations, 0x248f90)
 {
     Fixture fixture;
-    shape::CodePatch clock(GameAddress<void>(0x3a27f0), shape::CodeOf(&StandClockBuilder));
-    shape::CodePatch platform(GameAddress<void>(0x3a25e0), shape::CodeOf(&StandPlatformBuilder));
+    // The builders (ours since lane 261126aa; their own test is tests/sg_tssg_system_anim_builders.cpp) on both sides.
+    shape::StandIn clock{0x3a27f0, &nTSSG::BuildClockAnimation, &StandClockBuilder};
+    shape::StandIn platform{0x3a25e0, &nTSSG::BuildPlatformAnimation, &StandPlatformBuilder};
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x248f90);
     for (uint32_t seed = 0; seed < 200; ++seed) {
         std::mt19937 gen(seed * 101u + 0x248f90u);
@@ -569,7 +575,7 @@ DIFF_TEST(sg_tssg_system_add_procedural_animations, 0x248f90)
         Compare(ctx, "add_procedural_animations", seed, start, [&](bool useOriginal) {
             SetUpAnimations();
             if (useOriginal) original(gObject);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->AddProceduralAnimations();
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::AddProceduralAnimations();
         });
     }
 }
@@ -592,7 +598,70 @@ DIFF_TEST(sg_tssg_system_add_procedural_animation, 0x24a280)
         Compare(ctx, "add_procedural_animation", seed, start, [&](bool useOriginal) {
             SetUpAnimations();
             if (useOriginal) original(gObject, gAnimations[which], name);
-            else reinterpret_cast<cTSSGSystem *>(gObject)->AddProceduralAnimation(gAnimations[which], name);
+            else
+                reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::AddProceduralAnimation(gAnimations[which], name);
+        });
+    }
+}
+
+// ---- the per-frame reparse (0x24ab50 / 0x24bdd0; src/sg/cTSSGSystemFrame.cpp) ----
+// The command parser (fParser: slot 10 IsDirty, slot 7 RunFiles, slot 9 GetParser) and the scene's file parser (mScene's
+// slot 10: a manager fake with the same three slots). The IsDirty answers carry junk above al (only al is the answer):
+// zero, a non-zero low byte, or a zero low byte under non-zero upper bytes. ReadLotTunables runs on each side (the float
+// reader stood in, as above).
+namespace {
+uint32_t DrawDirty(std::mt19937 &gen)
+{
+    switch (gen() % 4) {
+    case 0: return 0;
+    case 1: return 0xabcd0000u | (1 + gen() % 255);
+    case 2: return 0x5a5a0100u; // al zero, ah not
+    default: return 1;
+    }
+}
+void SetUpSceneFiles(uint32_t parserDirty, uint32_t sceneDirty, bool properties)
+{
+    F(fParser).Set(10, 0, parserDirty);
+    F(fParser).Set(9, 0, properties ? &F(fProperties) : nullptr);
+    F(fScene).Set(10, 0, &F(fManagers));
+    F(fManagers).Set(10, 0, sceneDirty);
+    F(fManagers).Set(7, 0, 0x77u);
+}
+} // namespace
+
+DIFF_TEST(sg_tssg_system_reparse_changed_files, 0x24ab50)
+{
+    Fixture fixture;
+    auto original = ctx.Original<void(__thiscall *)(void *)>(0x24ab50);
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        std::mt19937 gen(seed * 17u + 0x24ab50u);
+        DrawWorld(gen);
+        uint8_t start[kObjectSize];
+        DrawObject(gen, start, false);
+        reinterpret_cast<cTSSGSystem *>(start)->mCommandParser.mObject = &F(fParser);
+        const uint32_t parserDirty = DrawDirty(gen), sceneDirty = DrawDirty(gen);
+        const bool properties = gen() % 4 != 0;
+        Compare(ctx, "reparse_changed_files", seed, start, [&](bool useOriginal) {
+            SetUpSceneFiles(parserDirty, sceneDirty, properties);
+            if (useOriginal) original(gObject);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::ReparseChangedFiles();
+        });
+    }
+}
+
+DIFF_TEST(sg_tssg_system_run_scene_files, 0x24bdd0)
+{
+    Fixture fixture;
+    auto original = ctx.Original<void(__thiscall *)(void *)>(0x24bdd0);
+    for (uint32_t seed = 0; seed < 20; ++seed) {
+        std::mt19937 gen(seed * 19u + 0x24bdd0u);
+        DrawWorld(gen);
+        uint8_t start[kObjectSize];
+        DrawObject(gen, start, false);
+        Compare(ctx, "run_scene_files", seed, start, [&](bool useOriginal) {
+            SetUpSceneFiles(0, 1, true);
+            if (useOriginal) original(gObject);
+            else reinterpret_cast<cTSSGSystem *>(gObject)->cTSSGSystem::RunSceneFiles();
         });
     }
 }

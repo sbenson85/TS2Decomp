@@ -11,9 +11,9 @@
 // Standalone shape (docs/standalone-shape.md): real C++ classes; the compiler emits the vtables. Per shape two classes, as
 // the triangle set's: the bound (cConvexT<I>, the vtable Clone's copies get) and the concrete shape deriving from it (what
 // the director's factory stores; the only difference is the deleting destructor and the vtable address). The factory is
-// hooked to Create. Every other slot is hooked at its RVA, too: the point and spot lights embed game-vtable shapes
-// (src/sg/SGLightShapes.h) whose slots must run our bodies. The hooks are the non-virtual Do<Slot> members that the
-// virtual overrides call.
+// hooked to Create. Every other slot is hooked at its RVA, too: the original point and spot light constructors embed
+// shapes under the game tables (ours embed these classes, src/sg/SGLightShapes.h). The hooks are the non-virtual Do<Slot>
+// members that the virtual overrides call.
 //
 // The shapes meet by double dispatch: slot 5-10 take the other bound in the world ("In": this bound placed by a frame),
 // 11-15 and 16-20 the other placed by frames. The linear shapes (21-23, 25-27, 29-31, 33-35) go to the pair tests
@@ -70,6 +70,10 @@ struct Cone {
     float radius; // +0
     float height; // +4 (the half height)
 
+    // 0x193ad0 (__thiscall; the result in st0): the cone's full height, h + h on the x87 (the half height spilled to a
+    // float and reloaded first). Its callers are SupportAlong and the cone's line and segment spans (ShapePairs.cpp).
+    // The radius getter beside it (0x194400, fld [ecx]; ret) is too small to hook; callers read `radius`.
+    double Height() const;
     // 0x193630 (__thiscall, ret 8; returns out): the box of the cone carried by `frame`: (-r, -r, -h) to (r, r, h) through
     // BoundBox::Transform.
     BoundBox *BoxInFrame(BoundBox *out, const AffineTransform3 *frame) const;

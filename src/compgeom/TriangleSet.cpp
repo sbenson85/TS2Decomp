@@ -372,7 +372,7 @@ bool cTriangleSetBound::IntersectsOrientedCuboidIn(const AffineTransform3 *frame
 {
     const auto *data = reinterpret_cast<const OrientedCuboidData *>(cuboid);
     AffineTransform3 cuboidFrame{};
-    cuboidFrame.mUnknown0 = kFrameTranslates;
+    cuboidFrame.mFlags = kFrameTranslates;
     cuboidFrame.mOffset[0] = data->position.x;
     cuboidFrame.mOffset[1] = data->position.y;
     cuboidFrame.mOffset[2] = data->position.z;
@@ -384,7 +384,7 @@ bool cTriangleSetBound::IntersectsTranslatedCuboidIn(const AffineTransform3 *fra
 {
     const auto *data = reinterpret_cast<const TranslatedCuboidData *>(cuboid);
     AffineTransform3 cuboidFrame = IdentityFrame();
-    cuboidFrame.mUnknown0 = kFrameTranslates;
+    cuboidFrame.mFlags = kFrameTranslates;
     cuboidFrame.mOffset[0] = data->position.x;
     cuboidFrame.mOffset[1] = data->position.y;
     cuboidFrame.mOffset[2] = data->position.z;
@@ -504,7 +504,7 @@ BoundBox *cTriangleSetBound::GetBoundBoxIn(BoundBox *out, const AffineTransform3
 {
     const AABBTreeNode &root = mShape.mTree.mNodes.data()[0];
     AffineTransform3 placed = *frame;
-    placed.mUnknown0 |= kFrameTranslates;
+    placed.mFlags |= kFrameTranslates;
     const Vec3 centre = FramePoint(*frame, root.centre);
     placed.mOffset[0] = centre.x;
     placed.mOffset[1] = centre.y;

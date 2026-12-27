@@ -407,7 +407,7 @@ DIFF_TEST(SG_OpenNameCell, 0xae87d0)
         ServiceCell *ra = original(&a, name);
         const std::string logA = gCellLog;
         gCellLog.clear();
-        ServiceCell *rb = OpenNameCell(&b, name);
+        ServiceCell *rb = OpenNameCell(&b, reinterpret_cast<const char *>(name)); // the fakes never read the text
         const std::string logB = gCellLog;
         ++ctx.cases;
         if ((ra == &a) != (rb == &b) || a.mValue != b.mValue || logA != logB)

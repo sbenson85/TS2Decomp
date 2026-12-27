@@ -106,8 +106,8 @@ inline constexpr drawfx::Slot kWindowCanvasSlots[] = {
     kQI, kAddRefSlot, kReleaseSlot, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U,
     U, U, U, U, U, U, U, U, U,
     {0, drawfx::Ret::Int, true, "wc.GetHwnd", ""},
-    {0, drawfx::Ret::Int, true, "wc.Slot41", ""}, U,
-    {2, drawfx::Ret::Int, true, "wc.Slot43", "uu"},
+    {0, drawfx::Ret::Int, true, "wc.GetWindowClass", ""}, U,
+    {2, drawfx::Ret::Int, true, "wc.SetMessageHook", "uu"},
 };
 inline constexpr drawfx::Iface kWindowCanvasIface{"cICanvasW32", 44, kWindowCanvasSlots};
 
@@ -634,7 +634,7 @@ void Run(const Case &c)
         nGZEvent::cEventAttribute r;
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         Call<void *>(self, 14, &r, ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kEmptySlots:
@@ -658,9 +658,9 @@ void Run(const Case &c)
         cGZCanvasRect r{};
         Note("12", Norm(Call<cGZCanvasRect *>(face8, 12, &r)));
         drawfx::Note("rect", {uint32_t(r.mLeft), uint32_t(r.mTop), uint32_t(r.mRight), uint32_t(r.mBottom)});
-        Note("13", Call<uint32_t>(face8, 13));
+        Call<void>(face8, 13); // void: the window's Show leaves no answer
         Call<void>(face8, 14);
-        Note("15", Call<uint32_t>(face8, 15, static_cast<void *>(&gTitle)));
+        Call<void>(face8, 15, static_cast<void *>(&gTitle)); // void: the window's SetTitle result in eax has no reader
         Call<void>(face8, 16);
         Call<void>(face8, 17);
         Note("18", Call<uint32_t>(face8, 18));
@@ -674,7 +674,7 @@ void Run(const Case &c)
         Note("3", Norm(Call<void *>(faceC, 3)));
         Note("4", Norm(Call<void *>(faceC, 4)));
         Note("5", Call<uint16_t>(faceC, 5));
-        Note("6", Call<bool>(faceC, 6, a[4], a[5]));
+        Note("6", Call<bool>(faceC, 6, a[4], a[5] & 1)); // `add` is a bool
         break;
     case kMessagingSlots: Note("3", Norm(Call<void *>(face10, 3))); break;
     case kServiceSlots:
@@ -926,7 +926,7 @@ DIFF_TEST(cGZCanvas_Slots, 0x14a210)
 {
     Sweep(ctx, 0x14a210, {kCanvasSlots, kPost, kW32Slots, kMessagingSlots, kServiceSlots}, 160,
           {"win.IsMaximized", "win.IsCaptionless", "win.GetClientRect", "win.Show", "win.SetTitle", "str.ToChar",
-           "wc.GetHwnd", "wc.Slot41", "wc.Slot43", "SetWindowPos", "PostMessageA", "wm.GetType", "wm.Count", "wm.Words"});
+           "wc.GetHwnd", "wc.GetWindowClass", "wc.SetMessageHook", "SetWindowPos", "PostMessageA", "wm.GetType", "wm.Count", "wm.Words"});
 }
 
 // Init, Shutdown, the destructors (the deleting destructor 0x148e20 ends in the template's base destructor 0x146660).

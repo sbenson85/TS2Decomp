@@ -149,17 +149,9 @@ public:
         alignas(4) unsigned char raw[0x20];
     };
 
-    // The critical section as a member: built (0x1af64e) in member order, destroyed (0x1af68a) in reverse.
-    struct OwnedLock : cRZCriticalSection {
-        OwnedLock() { Construct(); }
-        ~OwnedLock() { Destruct(); }
-        OwnedLock(const OwnedLock &) = delete;
-        OwnedLock &operator=(const OwnedLock &) = delete;
-    };
-
-    OwnedLock mTargetsLock;           // +0x20 the registrations, the pending list and mDepth
-    OwnedLock mQueueLock;             // +0x28 the queue and mProcessed
-    OwnedLock mGeneralLock;           // +0x30 the general posts
+    cRZCriticalSection mTargetsLock;           // +0x20 the registrations, the pending list and mDepth
+    cRZCriticalSection mQueueLock;             // +0x28 the queue and mProcessed
+    cRZCriticalSection mGeneralLock;           // +0x30 the general posts
     GameMessageQueue mQueue;          // +0x38
     uint64_t mProcessed;              // +0x58 queued messages taken off by OnTick, ever
     int32_t mDepth;                   // +0x60 nonzero while a send collects (and while a registration is made)

@@ -48,9 +48,7 @@ static_assert(offsetof(TokenObjectTableOwner, mLast) == 0x1a28, "object table la
 
 // The part of the object vf262 reads (the same on cTSObject, cTSPerson and cEdithMTObject).
 struct TokenObject {
-    void **mVTable;                              // +0x00 primary vtable (the game's)
-    void **mSecondary;                           // +0x04 the cTSTreeSim subobject's vtable
-    uint8_t mFieldsBefore[0x38];                 // +0x08..+0x3f
+    uint8_t mFieldsBefore[0x40];                 // +0x00..+0x3f: the primary vtable word, the cTSTreeSim subobject's, then fields not read here
     void *mContext;                              // +0x40 the context holder (slots 6, 8, 9, 10, 24 give the tables below)
     uint8_t mFieldsBetween[0x180];               // +0x44..+0x1c3
     TokenObjectTableOwner *mObjectTableOwner;    // +0x1c4

@@ -60,6 +60,9 @@ const HookSpec kHooks[] = {
     {"nTSSG_cDesignModeNode_LoadForObject", 0x3f7a50, 32, 0xc1a1bc8c, MemberAddress(&cDesignModeNode::LoadForObject)},
     {"nTSSG_cDesignModeNode_Take", 0x3f7c80, 32, 0x53d4f095, MemberAddress(&cDesignModeNode::Take)},
     {"nTSSG_cDesignModeNode_SetFromObject", 0x3f7f40, 32, 0xe09732bd, MemberAddress(&cDesignModeNode::SetFromObject)},
+    {"nTSSG_ObjectHasLod", 0x3a97f0, 32, 0xffafe32a, reinterpret_cast<void *>(&nTSSG::ObjectHasLod)},
+    {"nTSSG_ResourceNodeHasLod", 0xb616c0, 32, 0xfb84546e, reinterpret_cast<void *>(&nTSSG::ResourceNodeHasLod)},
+    {"nTSSG_GetResourceNodeLods", 0xb61760, 32, 0x43002ef7, reinterpret_cast<void *>(&nTSSG::GetResourceNodeLods)},
 };
 
 REGISTER_HOOKS(kHooks);

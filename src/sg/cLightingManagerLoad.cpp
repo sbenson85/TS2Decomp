@@ -10,6 +10,10 @@
 #include "app/AppInit.h"
 #include "gz/cFileParser.h"
 #include "gz/cGZAny.h"
+#include "gz/cIBaseParser.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "rz/ServiceGetters.h"
 #include "rz/cGZAllocatorService.h"
 #include "rz/cRZFile.h"
@@ -18,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "ifaces/cITSPersistSystem.h"
 
 namespace nTSSG {
 
@@ -36,8 +41,13 @@ struct PathNode {
 };
 static_assert(sizeof(PathNode) == 0x20, "PathNode: a std::list<std::string> node");
 
-// The resource manager (the cached service 0xb390c0's slot 3; class not identified).
-void *ResourceManager() { return Call<3, void *>(CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>()); }
+// The persist system's resource manager (the cached service 0xb390c0). The generated interface only knows the result as
+// an opaque class, hence the cast.
+cIGZPersistResourceManager *ResourceManager()
+{
+    auto *const system = As<ifaces::cITSPersistSystem>(CachedServiceGetter<ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>());
+    return reinterpret_cast<cIGZPersistResourceManager *>(system->GetResourceManager());
+}
 
 // The existing paths of the list go to the file parser as required files, last path first (the loop stops once the first
 // node has been read). The manager's file parser word is read again for every file (the existence check may run code that
@@ -48,10 +58,8 @@ void AddExistingFiles(nGZCommandParser::cIFileParser *const *parserSlot, PathNod
     PathNode *cursor = sentinel;
     do {
         PathNode *const node = cursor->mPrev;
-        cRZString path;
-        path.Construct(node->mText.c_str());
+        cRZString path(node->mText.c_str());
         if (cRZFile::PathExists(*path.AsInterface())) (*parserSlot)->AddFile(path.mString.c_str(), kRequired);
-        path.Destruct();
         cursor = node;
     } while (cursor != sentinel->mNext);
 }
@@ -60,41 +68,36 @@ void AddExistingFiles(nGZCommandParser::cIFileParser *const *parserSlot, PathNod
 
 void cLightingManager::ReadLightingResources(cLightingKeyList *keys)
 {
-    void *const manager = ResourceManager();
+    cIGZPersistResourceManager *const manager = ResourceManager();
     nGZCommandParser::cIBaseParser *const parser = mFileParser->GetParser(); // receiver: nGZCommandParser::cIFileParser
-    if (parser) AddRefThroughBase(parser);
+    if (parser) parser->AddRef(); // the parser's cIGZUnknown, its virtual base
     if (parser) {
         std::vector<char> buffer;
-        const uint32_t count = static_cast<uint32_t>(keys->mEnd - keys->mBegin);
+        const uint32_t count = static_cast<uint32_t>(keys->size());
         for (uint32_t i = 0; i < count; ++i) {
-            cLightingKey *const key = &keys->mBegin[i];
-            if (key->mType != kScriptType) continue;
-            void *resource = nullptr;
-            // receiver: the resource manager; slot 39 opens (key, &resource, 0).
-            if (Call<39, uint8_t>(manager, key, &resource, 0u)) {
-                const uint32_t size = Call<10>(resource); // receiver: the resource; the size in bytes
+            const cLightingKey &key = (*keys)[i];
+            if (key.type != kScriptType) continue;
+            ::cIGZPersistDBRecord *resource = nullptr;
+            if (manager->OpenRecord(key, &resource, 0)) {
+                const uint32_t size = resource->GetSize();
                 buffer.resize(size + 1);
-                // receiver: the resource; slot 8 reads (buffer, size).
-                if (Call<8, uint8_t>(resource, buffer.data(), size)) {
-                    void *name = nullptr;
-                    Call<34, uint8_t>(manager, key, &name); // receiver: the resource manager; the answer is not used
-                    if (name) {
+                if (static_cast<uint8_t>(resource->ReadBytes(buffer.data(), size))) { // the low byte is tested
+                    ::cIGZPersistDBSegment *segment = nullptr;
+                    manager->FindSegmentWithKey(key, &segment); // the answer is not used
+                    if (segment) {
                         cRZString text;
-                        text.Construct();
-                        Call<11, uint32_t>(name, text.AsInterface()); // receiver: the key's name object; fills the text
-                        // receiver: the parser's primary face; slot 14 takes (script, size, file name).
-                        Call<14, uint32_t>(parser, buffer.data(), size, text.mString.c_str());
-                        text.Destruct();
+                        segment->GetPath(*text.AsInterface());
+                        parser->RunText(buffer.data(), size, text.mString.c_str());
                     }
-                    if (name) RawSlot<2, void>(name); // receiver: the name object (Release)
+                    if (segment) segment->Release();
                 }
-                Call<6, uint32_t>(resource); // receiver: the resource; slot 6 closes it
+                resource->Close();
                 buffer.clear();
             }
-            if (resource) RawSlot<2, void>(resource); // receiver: the resource (Release)
+            if (resource) resource->Release();
         }
     }
-    if (parser) ReleaseThroughBase(parser);
+    if (parser) parser->Release();
 }
 
 void cLightingManager::LoadLightingFiles()
@@ -104,15 +107,16 @@ void cLightingManager::LoadLightingFiles()
     sentinel->mNext = sentinel;
     sentinel->mPrev = sentinel;
     list.mHead = sentinel;
-    appinit::CommonImplSlot5(kLightingPaths, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)), 1, 0, ~kPathMask);
+    appinit::GetAppOptionList(kLightingPaths, &list, 1, 0, ~kPathMask);
     AddExistingFiles(&mFileParser, sentinel);
-    appinit::CommonImplSlot5(kLightingPaths, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)), 1, 0, kPathMask);
+    appinit::GetAppOptionList(kLightingPaths, &list, 1, 0, kPathMask);
     AddExistingFiles(&mFileParser, sentinel);
     mFileParser->RunFiles(); // receiver: nGZCommandParser::cIFileParser
-    cLightingKeyList keys{nullptr, nullptr, nullptr};
-    Call<19, uint32_t>(ResourceManager(), &keys, kScriptType); // receiver: the resource manager; lists the keys of a type
-    ReadLightingResources(&keys);
-    if (keys.mBegin) FreeThroughAllocatorService(keys.mBegin, 0);
+    {
+        cLightingKeyList keys; // freed before the path list
+        ResourceManager()->GetResourceKeyListOfType(&keys, kScriptType);
+        ReadLightingResources(&keys);
+    }
     appdebugger::DestroyStringListNodes(&list, list.mHead);
     FreeThroughAllocatorService(list.mHead, 1);
 }

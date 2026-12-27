@@ -28,6 +28,8 @@
 #include "gz/cDraw2D.h"
 #include "gz/cTextureDX.h"
 
+TS2_OWNED_STATIC(uint32_t, feb9f4); // the default brush colour (opaque black; nothing in the image writes it)
+
 #include <cstdint>
 #include <vector>
 
@@ -42,7 +44,6 @@ constexpr uint32_t kIidPatternBrush = 0x3c0ac4a4;
 constexpr uint32_t kClassColorBrush = 0xdc012582; // the COM director's classes (creators 0x1538b0, 0x1538f0, 0x153930)
 constexpr uint32_t kClassOutlineColorBrush = 0x9c1d3c77;
 constexpr uint32_t kClassPatternBrush = 0x5c0ac4af;
-constexpr uint32_t kDefaultColourCell = 0xfeb9f4; // the game global holding the default colour
 
 // nGZGraphic4::cIColorBrush (iid 0x9c012573): a brush by a table of colours.
 class cIColorBrush : public cIDraw2DMaterial {
@@ -64,7 +65,7 @@ public:
     virtual ~cIOutlineColorBrush() = default;                 // 9
 };
 
-class cColorBrush final : public cIColorBrush {
+class cColorBrush : public cIColorBrush {
 public:
     // 0x1538b0 (cdecl): a new brush with an empty table (the COM director's creator for class 0xdc012582).
     static cColorBrush *__cdecl Create();
@@ -72,7 +73,7 @@ public:
     bool QueryInterface(uint32_t riid, void **out) override;               // 0x153ec0: ids 1, 0x9c012573, 0xdc004962
     uint32_t AddRef() override;                                            // 0x148fb0 (shared)
     uint32_t Release() override;                                           // 0x153f50 (shared): at zero the deleting destructor
-    uint32_t GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override; // 0x6c6a0 (shared): 0
+    cIDeviceResource *GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override; // 0x6c6a0 (shared): null
     void Draw(cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *values) override; // 0x153090
     void Resize(uint32_t count) override;                                  // 0x153fe0
     void SetColor(uint32_t index, const uint32_t *colour) override;        // 0x153fb0 eax-ignored: eax is a scratch value left by the store, no result
@@ -86,7 +87,7 @@ private:
 };
 static_assert(sizeof(cColorBrush) == 0x14, "cColorBrush layout");
 
-class cOutlineColorBrush final : public cIOutlineColorBrush {
+class cOutlineColorBrush : public cIOutlineColorBrush {
 public:
     // 0x1538f0 (cdecl): a new brush, both colours the default colour (class 0x9c1d3c77).
     static cOutlineColorBrush *__cdecl Create();
@@ -94,7 +95,7 @@ public:
     bool QueryInterface(uint32_t riid, void **out) override;               // 0x153ef0: ids 1, 0xdc004962, 0xfc1d3c6b
     uint32_t AddRef() override;                                            // 0x148fb0 (shared)
     uint32_t Release() override;                                           // 0x153f50 (shared)
-    uint32_t GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override; // 0x6c6a0 (shared): 0
+    cIDeviceResource *GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override; // 0x6c6a0 (shared): null
     void Draw(cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *values) override; // 0x1533b0
     void SetOutlineColor(const uint32_t *colour) override;                 // 0x153fa0
     void SetFillColor(const uint32_t *colour) override;                    // 0x153fd0
@@ -122,7 +123,7 @@ public:
     virtual ~cIPatternBrush() = default;              // 11: the deleting destructor
 };
 
-class cPatternBrush final : public cIPatternBrush {
+class cPatternBrush : public cIPatternBrush {
 public:
     // 0x153930 (cdecl): a new brush with no image, the identity matrix (class 0x5c0ac4af).
     static cPatternBrush *__cdecl Create();
@@ -130,9 +131,9 @@ public:
     bool QueryInterface(uint32_t riid, void **out) override;               // 0x153f20: ids 1, 0x3c0ac4a4, 0xdc004962
     uint32_t AddRef() override;                                            // 0x148fb0 (shared)
     uint32_t Release() override;                                           // 0x153f70 (shared): at zero the deleting destructor
-    // 0x153ae0: the texture made from the bitmap if there is none, then the state block drawing with it (0 when the
-    // texture could not be made).
-    uint32_t GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override;
+    // 0x153ae0: the texture made from the bitmap if there is none, then the state block drawing with it (nullptr
+    // when the texture could not be made).
+    cIDeviceResource *GetStateBlock(cIDraw2D *draw2d, cIDeviceDX *device) override;
     // 0x153770: the fan with colour 0 and texture coordinates the matrix and offset applied to the point.
     void Draw(cIDraw2D *draw2d, uint32_t kind, uint32_t count, const float *points, const float *values) override;
     void SetImage(const void *bits, cIPixelFormat *format, uint32_t width, uint32_t height, uint32_t pitch) override; // 0x153a40 eax-ignored: memcpy's result left over; nothing in the image asks for this interface

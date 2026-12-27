@@ -72,6 +72,8 @@ const HookSpec kHooks[] = {
     {"WinSceneGraphBehavior_Disconnect", 0x5b8c7b, 32, 0xadd02c60, MemberAddress(&WinSceneGraphCopy::HookDisconnect)},
     {"WinSceneGraphBehavior_GetEventAttribute", 0x5b861a, 32, 0xa715419e, MemberAddress(&WinSceneGraphCopy::HookGetEventAttribute)},
     {"WinSceneGraphBehavior_GetEventManager", 0x5b8b16, 32, 0xcc6dba96, reinterpret_cast<void *>(&WinSceneGraphCopy::HookGetEventManager)},
+    {"MainToolbarBehavior_EventRegistry", 0x61fea4, 32, 0xa1dc52fa, reinterpret_cast<void *>(&nTS::behavior_copies::MainToolbarRegistry)},
+    {"ScreenGrabberBehavior_EventRegistry", 0x60e453, 32, 0xa1dc52fa, reinterpret_cast<void *>(&nTS::behavior_copies::ScreenGrabberRegistry)},
 };
 REGISTER_HOOKS(kHooks);
 

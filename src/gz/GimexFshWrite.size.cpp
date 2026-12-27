@@ -167,15 +167,15 @@ void __cdecl PadShapes(Directory *directory, int32_t /*unused*/, uint32_t mask)
         Entry &entry = entries[i];
         if (entry.shape == nullptr || entry.shapeBytes == 0 || entry.paletteBytes == 0) continue;
         const uint32_t size = entry.shapeBytes;
-        const uint32_t padded = (size + mask) & ~mask;
-        const int32_t extra = static_cast<int32_t>(padded - size);
+        const uint32_t aligned = (size + mask) & ~mask;
+        const int32_t extra = static_cast<int32_t>(aligned - size);
         if (extra <= 0) continue;
-        uint8_t *block = static_cast<uint8_t *>(Allocate(padded));
+        uint8_t *block = static_cast<uint8_t *>(Allocate(aligned));
         std::memset(block + size, 0, static_cast<uint32_t>(extra));
         std::memcpy(block, entry.shape, size);
         FreeMemory(entry.shape);
         entry.shape = block;
-        entry.shapeBytes = padded;
+        entry.shapeBytes = aligned;
     }
 }
 

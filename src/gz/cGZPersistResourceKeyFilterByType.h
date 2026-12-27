@@ -1,5 +1,5 @@
 #pragma once
-#include "gz/cIGZUnknown.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
 
 #include <cstdint>
 
@@ -9,7 +9,7 @@
 // Release (0x723ae0: the last reference deletes without counting down and answers 0), IsKeyIncluded (0x1e1fc0: the key's
 // type is the filter's) and the deleting destructor (0x1da0c0, 12 bytes). Built as the game builds it: count 0, the caller
 // AddRefs it. (Moved here from cGZPersistResourceManager.cpp by lane QQ.)
-class cGZPersistResourceKeyFilterByType : public cIGZUnknown {
+class cGZPersistResourceKeyFilterByType : public cIGZPersistResourceKeyFilter {
 public:
     explicit cGZPersistResourceKeyFilterByType(uint32_t type) noexcept : mRefCount(0), mType(type) {}
     bool QueryInterface(uint32_t riid, void **out) override
@@ -26,8 +26,8 @@ public:
         delete this;
         return 0;
     }
-    virtual bool IsKeyIncluded(const uint32_t *key) { return key[0] == mType; } // slot 3
-    virtual ~cGZPersistResourceKeyFilterByType() = default;                   // slot 4
+    bool IsKeyIncluded(const uint32_t *key) override { return key[0] == mType; } // slot 3
+    ~cGZPersistResourceKeyFilterByType() override = default;                   // slot 4
 
     uint32_t mRefCount; // +0x04
     uint32_t mType;     // +0x08

@@ -1,6 +1,6 @@
-// cGZRESIDtoExtensionMap (standalone shape, slot-hooked): the objects are built inline by cGZDBSegmentDirectoryFiles's
-// constructors with the game's vtable, so each slot body of the class is hooked at its RVA to an adapter (slots 1, 2
-// and 9 are shared bodies, verified elsewhere).
+// cGZRESIDtoExtensionMap (standalone shape, slot-hooked): the objects are cGZDBSegmentDirectoryFiles's mExtensionMap
+// members (ours carry our table) and CopyExtensionMap's copies; each slot body of the class is hooked at its RVA to an
+// adapter for whatever else reaches the game's table (slots 1, 2 and 9 are shared bodies, verified elsewhere).
 #include "hook/hooks.h"
 #include "gz/cGZRESIDtoExtensionMap.h"
 

@@ -7,6 +7,7 @@
 #include "gz_base_parser_form.h"
 
 #include <cstring>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -31,7 +32,7 @@ DIFF_TEST(cBaseParser_ConstructNamespace, 0xafdc40)
         Junk(gen, a, sizeof(a));
         std::memcpy(b, a, sizeof(a));
         void *ra = orig(a);
-        void *rb = reinterpret_cast<ParserNamespace *>(b)->Construct();
+        void *rb = ::new (b) ParserNamespace;
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("returned %p / %p, expected this", ra, rb);
         if (parserform::NamespaceForm(a, sizeof(a)) != parserform::NamespaceForm(b, sizeof(b))) ctx.Fail("round %d: the namespaces differ", round);
@@ -64,7 +65,7 @@ DIFF_TEST(cBaseParser_Construct, 0xafd800)
         }
         std::memcpy(b, a, kSize);
         void *ra = orig(a, flag);
-        void *rb = reinterpret_cast<cBaseParser *>(b)->Construct(flag);
+        void *rb = nGZCommandParser::ConstructBaseParser(b, flag);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("returned %p / %p, expected this", ra, rb);
         const auto fa = parserform::ParserForm(a, kSize), fb = parserform::ParserForm(b, kSize);

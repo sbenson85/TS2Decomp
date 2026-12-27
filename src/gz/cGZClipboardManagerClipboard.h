@@ -14,7 +14,8 @@
 // procedure 0xc6e73f is reached only through the window class our viewer registers. Every slot is ours through our
 // vtable.
 //
-// The Win32 calls go through the game's import slots (game/import.h).
+// The Win32 calls go through the game's import slots (game/import_slots.h).
+#include "game/owned.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
 #include "rz/cRZCriticalSection.h"
@@ -25,16 +26,25 @@
 
 class cIGZMessageServer;
 struct ScopedRef;
-namespace ifaces {
-class cIGZClipboardData;
-}
+
+// A clipboard entry (RTTI cIGZClipboardData, iid 0x7ec0006): a format number and the object held under it. Slot 6 is the
+// deleting destructor.
+class cIGZClipboardData : public cIGZUnknown {
+public:
+    static constexpr uint32_t kIid = 0x7ec0006;
+    virtual uint32_t GetFormat() = 0;                        // slot 3 (folded 0x46390)
+    virtual bool QueryData(uint32_t iid, void **out) = 0;    // slot 4: the held object's QueryInterface
+    virtual cIGZUnknown *GetObject() = 0;                    // slot 5 (folded 0x145770): uncounted
+    virtual ~cIGZClipboardData() = default;                  // slot 6
+};
 
 // ---- the message server cache ----
 
 // The message server service (id 0x64063387, face cIGZMessageServer 0xc1085722).
 constexpr uint32_t kMessageServerServiceId = 0x64063387;
-// The cached message server of 0x9c5ab4 (uncounted).
+// The cached message server of 0x9c5ab4 (uncounted). The constant is for the test fixtures that set the cell.
 constexpr uint32_t kMessageServerCell = 0x10f5198;
+TS2_OWNED_STATIC(cIGZMessageServer *, 10f5198);
 
 // 0x762db4 (__thiscall on a ScopedRef): null, then the framework's GetSystemService for the message server into it
 // (nothing without a framework). Returns ref.
@@ -62,12 +72,14 @@ public:
     virtual uint32_t GetFormats(uint32_t *formats, uint32_t *count) = 0;      // slot 11
     // The data's QueryInterface (false without data for the format).
     virtual bool QueryData(uint32_t format, uint32_t iid, void **out) = 0;    // slot 12
-    virtual ifaces::cIGZClipboardData *GetData(uint32_t format) = 0;          // slot 13: uncounted
-    virtual bool SetData(ifaces::cIGZClipboardData *data, bool clear) = 0;    // slot 14
+    virtual cIGZClipboardData *GetData(uint32_t format) = 0;          // slot 13: uncounted
+    virtual bool SetData(cIGZClipboardData *data, bool clear) = 0;    // slot 14
     virtual void RemoveData(uint32_t format) = 0;                             // slot 15
-    virtual bool Slot16(uint32_t a1, uint32_t a2, uint32_t a3) = 0;           // slot 16: false
+    // Slots 16 and 18 are stubs returning false (three and four unread words). Only the manager's two forwarders of the
+    // same numbers call them (gz/cGZClipboardManager.h), and nothing calls those.
+    virtual bool UnidentifiedSlot16(uint32_t a1, uint32_t a2, uint32_t a3) = 0;           // slot 16: false
     virtual bool GetText(cIGZString *out) = 0;                                // slot 17
-    virtual bool Slot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) = 0; // slot 18: false
+    virtual bool UnidentifiedSlot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) = 0; // slot 18: false
     virtual bool SetText(const cIGZString &text, bool clear) = 0;             // slot 19
 };
 
@@ -100,12 +112,12 @@ public:
     bool HasFormat(uint32_t format) override;                                    // 0xc6dc62
     uint32_t GetFormats(uint32_t *formats, uint32_t *count) override;            // 0xc6d6e6
     bool QueryData(uint32_t format, uint32_t iid, void **out) override;          // 0xc6d832
-    ifaces::cIGZClipboardData *GetData(uint32_t format) override;                // 0xc6d877
-    bool SetData(ifaces::cIGZClipboardData *data, bool clear) override;          // 0xc6e399
+    cIGZClipboardData *GetData(uint32_t format) override;                // 0xc6d877
+    bool SetData(cIGZClipboardData *data, bool clear) override;          // 0xc6e399
     void RemoveData(uint32_t format) override;                                   // 0xc6d54e
-    bool Slot16(uint32_t a1, uint32_t a2, uint32_t a3) override;                 // 0xc6da06
+    bool UnidentifiedSlot16(uint32_t a1, uint32_t a2, uint32_t a3) override;                 // 0xc6da06
     bool GetText(cIGZString *out) override;                                      // 0xc6d99c
-    bool Slot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) override;    // 0xc6e61c
+    bool UnidentifiedSlot18(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) override;    // 0xc6e61c
     bool SetText(const cIGZString &text, bool clear) override;                   // 0xc6e596
 
     // 0xc6dbc2: the viewer, for clipboard 0 when it has none. Returns true.
@@ -124,7 +136,7 @@ public:
     int32_t mNotifySuppressed;         // 0x10 raised around the removals SetData makes
     uint32_t mChangeCount;             // 0x14
     cGZClipboardViewer *mViewer;       // 0x18 clipboard 0's, between Init and Shutdown
-    std::map<uint32_t, ifaces::cIGZClipboardData *> mData; // 0x1c format -> data (counted)
+    std::map<uint32_t, cIGZClipboardData *> mData; // 0x1c format -> data (counted)
     cRZCriticalSection mLock;          // 0x24
 };
 
@@ -135,6 +147,32 @@ static_assert(offsetof(cGZClipboardManagerClipboard, mInitialised) == 0x4 && off
                   offsetof(cGZClipboardManagerClipboard, mChangeCount) == 0x14 && offsetof(cGZClipboardManagerClipboard, mViewer) == 0x18 &&
                   offsetof(cGZClipboardManagerClipboard, mData) == 0x1c && offsetof(cGZClipboardManagerClipboard, mLock) == 0x24,
               "cGZClipboardManagerClipboard layout");
+
+// The clipboard manager's entry class (game vtable 0xe9ed84, 0x10 bytes): wraps a counted data object and forwards
+// queries for other interfaces to it.
+class cGZClipboardManagerClipboardData : public cIGZClipboardData {
+public:
+    static constexpr uint32_t kVTable = 0xe9ed84;
+
+    cGZClipboardManagerClipboardData(uint32_t format, cIGZUnknown *object); // 0xc6d2a5: counted, its own count 0
+    ~cGZClipboardManagerClipboardData() override;                            // 0xc6d3dd; slot 6 0xc6d456
+
+    cGZClipboardManagerClipboardData(const cGZClipboardManagerClipboardData &) = delete;
+    cGZClipboardManagerClipboardData &operator=(const cGZClipboardManagerClipboardData &) = delete;
+
+    bool QueryInterface(uint32_t riid, void **out) override; // 0xc6dd75: 1 / kIid -> this, AddRef
+    uint32_t AddRef() override;                              // folded 0x148fb0
+    uint32_t Release() override;                             // folded 0x1be540
+    uint32_t GetFormat() override;                           // folded 0x46390
+    bool QueryData(uint32_t riid, void **out) override;      // 0xc6daf4: false without an object
+    cIGZUnknown *GetObject() override;                       // folded 0x145770
+
+    uint32_t mRefCount;   // 0x04
+    uint32_t mFormat;     // 0x08 the clipboard format the data is held under
+    cIGZUnknown *mObject; // 0x0c
+};
+
+static_assert(sizeof(cGZClipboardManagerClipboardData) == 0x10, "cGZClipboardManagerClipboardData size");
 
 // The system clipboard viewer of clipboard 0 (0x1c bytes): a hidden window ("Win32ClipboardSupport", class
 // "Win32ClipboardSupportClass", the game's strings) with the viewer in its GWL_USERDATA, linked into the clipboard-viewer
@@ -158,7 +196,8 @@ public:
     cGZClipboardManagerClipboard *mOwner; // 0x0c
     void *mWindow;                        // 0x10
     void *mNextViewer;                    // 0x14 the next window in the viewer chain
-    uint32_t mLanguage;                   // 0x18 0x409, never read
+    // +0x18 is set to 0x409, the language id of US English, and never read.
+    uint32_t mLanguage;                   // 0x18
 };
 
 static_assert(sizeof(cGZClipboardViewer) == 0x1c, "cGZClipboardViewer size");
@@ -170,7 +209,12 @@ struct cGZClipboardManagerClipboardAdapters {
     static cGZClipboardManagerClipboard *__fastcall Construct(void *memory, void *edx); // 0xc6d26f
     // 0x762db4's entry (__thiscall: the reference in ecx).
     static ScopedRef *__fastcall AcquireMessageServer(ScopedRef *ref, void *edx);
-    // 0xc6d2a5 (__thiscall, ret 8): a cGZClipboardManagerClipboardData (src/misc/ClassesRound4.h, game vtable 0xe9ed84)
-    // holding `object` (counted) under `format`, its own count 0. Only SetText (ours) calls it.
-    static ifaces::cIGZClipboardData *__fastcall ConstructData(void *memory, void *edx, uint32_t format, cIGZUnknown *object);
+    // 0xc6d2a5 (__thiscall, ret 8): the entry's constructor. Only SetText (ours) builds one.
+    static cIGZClipboardData *__fastcall ConstructData(void *memory, void *edx, uint32_t format, cIGZUnknown *object);
+    // The entry's slots and destructor: 0xc6dd75, 0xc6daf4, 0xc6d3dd, 0xc6d456.
+    static bool __fastcall DataQueryInterface(cGZClipboardManagerClipboardData *self, void *edx, uint32_t riid, void **out);
+    static bool __fastcall DataQueryData(cGZClipboardManagerClipboardData *self, void *edx, uint32_t riid, void **out);
+    static void __fastcall DataDestructor(cGZClipboardManagerClipboardData *self);
+    static cGZClipboardManagerClipboardData *__fastcall DataDeletingDestructor(cGZClipboardManagerClipboardData *self,
+                                                                              void *edx, uint32_t flags);
 };

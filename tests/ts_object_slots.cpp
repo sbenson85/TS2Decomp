@@ -6,6 +6,9 @@
 #include "rz/cGZAllocatorService.h"
 #include "simantics/FindBestAction.h"
 #include "simantics/TreeSim.h"
+#include "shape.h"
+#include "vt_pairs.h"
+#include "vt_pairs.h"
 #include "ts/cTSString.h"
 #include "ts/cTSObject.h"
 
@@ -59,7 +62,7 @@ DIFF_TEST(TSObject_vf276, 0x53d980)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *p) {
-            reinterpret_cast<cTSObject *>(o)->vf276(*reinterpret_cast<const uint32_t *>(p));
+            reinterpret_cast<cTSObject *>(o)->cTSObject::SetUnidentified194(*reinterpret_cast<const uint32_t *>(p));
             return 0u;
         },
         [&](WorldP &, const Trial &) {}, &Always);
@@ -101,7 +104,7 @@ void BuildRestartTree(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf205, 0x53d1a0)
 {
     CodePatch start(ctx, 0x577e10, reinterpret_cast<void *>(&StartTreeStandIn));
-    CodePatch startOurs(MemberAddress(&cTSTreeSim::StartTree), reinterpret_cast<void *>(&StartTreeStandIn));
+    CodePatch startOurs(shape::VirtualMemberCode(&cTSTreeSim::StartTree, vtpair::OurTable(cTSTreeSim::kVTable)), reinterpret_cast<void *>(&StartTreeStandIn));
     auto original = ctx.Original<void(__thiscall *)(void *)>(0x53d1a0);
     uint32_t completed = 0, injected = 0;
     RunSeeds(
@@ -111,7 +114,7 @@ DIFF_TEST(TSObject_vf205, 0x53d1a0)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            reinterpret_cast<cTSObject *>(o)->vf205();
+            reinterpret_cast<cTSObject *>(o)->cTSObject::RestartMainTree();
             return 0u;
         },
         [&](WorldP &, const Trial &t) {
@@ -167,7 +170,7 @@ DIFF_TEST(TSObject_vf223, 0x546620)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            reinterpret_cast<cTSObject *>(o)->vf223();
+            reinterpret_cast<cTSObject *>(o)->cTSObject::UpdateRoutingObstacles();
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -257,7 +260,8 @@ void BuildOffer(WorldP &w, uint32_t seed)
     for (int k = 0; k < kInterfaces; ++k) {
         Use(w.vtFk[kF16 + k], 6, 6);
         Use(w.vtFk[kF16 + k], 2, 0);
-        RetValue(&w.fk[kF16 + k], 6, NoiseAl(r, r() % 2 == 0), w);
+        // Narrowed: cISpatialDataSource::GetFootprint (0x25b950) returns bool (0 or 1).
+        RetValue(&w.fk[kF16 + k], 6, r() % 2, w);
     }
     w.vtFk[kAllocatorFake][4] = reinterpret_cast<void *>(&ServiceFree);
 }
@@ -291,11 +295,12 @@ DIFF_TEST(TSObject_vf182, 0x540560)
         ctx, 30000, BuildOffer,
         [&](uint8_t *o, void *, const void *p) {
             const uint32_t *a = static_cast<const uint32_t *>(p);
-            return static_cast<uint32_t>(original(o, a[0], a[1], a[2], a[3], a[4], a[5]));
+            // Narrowed: cISpatialDataSource::GetFootprint (0x25b950) takes bool noFallback, bool allCells (0 or 1).
+            return static_cast<uint32_t>(original(o, a[0], a[1], a[2], a[3], a[4] & 1u, a[5] & 1u));
         },
         [&](uint8_t *o, void *, const void *p) {
             const uint32_t *a = static_cast<const uint32_t *>(p);
-            return static_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->vf182(a[0], a[1], a[2], a[3], a[4], a[5]));
+            return static_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->cTSObject::GetSpatialFootprint(a[0], a[1], a[2], a[3], a[4] & 1u, a[5] & 1u));
         },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) ++injected;
@@ -405,7 +410,7 @@ DIFF_TEST(TSObject_vf259, 0x52ec10)
             return 0u;
         },
         [&](uint8_t *o, void *, const void *) {
-            reinterpret_cast<cTSObject *>(o)->vf259();
+            reinterpret_cast<cTSObject *>(o)->cTSObject::DecayNeedStep();
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -572,7 +577,7 @@ DIFF_TEST(TSObject_vf284, 0x53a290)
         [&](uint8_t *o, void *, const void *p) {
             const CollectArgs a = ArgsOf(p);
             ResetIds(a);
-            const uint32_t r = reinterpret_cast<cTSObject *>(o)->vf284(&gIds, a.skipOwn, a.name, a.d, a.e, a.skipChildren);
+            const uint32_t r = reinterpret_cast<cTSObject *>(o)->cTSObject::CollectSubtreeObjectIds(&gIds, a.skipOwn, a.name, a.d, a.e, a.skipChildren);
             Take(gSnapOurs);
             return r;
         },
@@ -663,7 +668,7 @@ DIFF_TEST(TSObject_vf358, 0x5ae3a0)
     uint32_t found = 0, none = 0, replaced = 0, injected = 0;
     RunSeeds(
         ctx, 30000, BuildOther, [&](uint8_t *o, void *, const void *) { return Norm(reinterpret_cast<uint32_t>(original(o))); },
-        [&](uint8_t *o, void *, const void *) { return Norm(reinterpret_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->vf358())); },
+        [&](uint8_t *o, void *, const void *) { return Norm(reinterpret_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->cTSObject::FindGroupSibling())); },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) {
                 ++injected;
@@ -839,7 +844,7 @@ void BuildReset(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf201, 0x53ccb0)
 {
     CodePatch start(ctx, 0x577e10, reinterpret_cast<void *>(&StartTreeLogged));
-    CodePatch startOurs(MemberAddress(&cTSTreeSim::StartTree), reinterpret_cast<void *>(&StartTreeLogged));
+    CodePatch startOurs(shape::VirtualMemberCode(&cTSTreeSim::StartTree, vtpair::OurTable(cTSTreeSim::kVTable)), reinterpret_cast<void *>(&StartTreeLogged));
     auto original = ctx.Original<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t)>(0x53ccb0);
     auto argsOf = [](const void *p, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
         const uint8_t *x = static_cast<const uint8_t *>(p);
@@ -861,7 +866,7 @@ DIFF_TEST(TSObject_vf201, 0x53ccb0)
         [&](uint8_t *o, void *, const void *p) {
             uint32_t a, b, c, d;
             argsOf(p, &a, &b, &c, &d);
-            reinterpret_cast<cTSObject *>(o)->vf201(a, b, c, d);
+            reinterpret_cast<cTSObject *>(o)->cTSObject::ResetObjectData(a, b, c, d);
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -893,7 +898,8 @@ namespace {
 
 void *gLongPhase[400];
 void *gLongEntry[300]; // the registry entry fake: slot 280 lies beyond the harness's vtables
-ObjectRegistry gRegistry;
+alignas(ObjectRegistry) uint8_t gRegistryStorage[sizeof(ObjectRegistry)]; // raw: only its object table is read
+ObjectRegistry &gRegistry = reinterpret_cast<ObjectRegistry &>(gRegistryStorage);
 // A registry of 65536 entries, only these populated (so a negative number read as unsigned would find an entry): the first four and last four.
 constexpr uint32_t kRegistryCount = 0x10000;
 constexpr uint32_t kRegistryUsed[8] = {0, 1, 2, 3, 0xfffc, 0xfffd, 0xfffe, 0xffff};
@@ -1109,9 +1115,9 @@ void BuildPhase(WorldP &w, uint32_t seed)
 DIFF_TEST(TSObject_vf202, 0x53aa80)
 {
     CodePatch reload(ctx, 0x531320, reinterpret_cast<void *>(&ReloadStandIn));
-    CodePatch reloadOurs(MemberAddress(&cTSObject::ReloadReferences), reinterpret_cast<void *>(&ReloadStandIn));
+    CodePatch reloadOurs(shape::MemberCode(&cTSObject::ReloadReferences), reinterpret_cast<void *>(&ReloadStandIn));
     CodePatch director(ctx, 0x1ae18d, reinterpret_cast<void *>(&DirectorStandIn));
-    CodePatch directorOurs(reinterpret_cast<void *>(&GetDirectorFrameworkObject), reinterpret_cast<void *>(&DirectorStandIn));
+    CodePatch directorOurs(reinterpret_cast<void *>(&GZCOM), reinterpret_cast<void *>(&DirectorStandIn));
     using LoadConstruct = cTSString *(cTSString::*)(uint16_t, uint16_t, uint32_t, uint8_t, uint32_t);
     CodePatch text(ctx, 0x1d0df0, reinterpret_cast<void *>(&TextStandIn));
     CodePatch textOurs(MemberAddress(static_cast<LoadConstruct>(&cTSString::Construct)), reinterpret_cast<void *>(&TextStandIn));
@@ -1134,7 +1140,7 @@ DIFF_TEST(TSObject_vf202, 0x53aa80)
         },
         [&](uint8_t *o, void *, const void *p) {
             const uint8_t *b = static_cast<const uint8_t *>(p);
-            reinterpret_cast<cTSObject *>(o)->vf202(kPhases[b[0] % 12], b[1] % 3 == 0 ? nullptr : gW->scratch + 0x180);
+            reinterpret_cast<cTSObject *>(o)->cTSObject::AdvancePhase(kPhases[b[0] % 12], b[1] % 3 == 0 ? nullptr : gW->scratch + 0x180);
             return 0u;
         },
         [&](WorldP &w, const Trial &t) {
@@ -1228,11 +1234,13 @@ template <int Count, int Record> void BuildSegments(WorldP &w, uint32_t seed)
 template <int Count, int Record> void RunSegments(difftest::Context &ctx, uint32_t rva, uint8_t (cTSObject::*ours)(const uint32_t *))
 {
     auto original = ctx.Original<uint8_t(__thiscall *)(void *, const uint32_t *)>(rva);
+    const auto oursFn = reinterpret_cast<uint8_t(__thiscall *)(void *, const uint32_t *)>(
+        shape::VirtualMemberCode(ours, vtpair::OurTable(cTSObject::kVTablePrimary)));
     uint32_t matched = 0, firstMatch = 0, none = 0, empty = 0, injected = 0;
     RunSeeds(
         ctx, 40000, BuildSegments<Count, Record>,
         [&](uint8_t *o, void *, const void *p) { return static_cast<uint32_t>(original(o, static_cast<const uint32_t *>(p))); },
-        [&](uint8_t *o, void *, const void *p) { return static_cast<uint32_t>((reinterpret_cast<cTSObject *>(o)->*ours)(static_cast<const uint32_t *>(p))); },
+        [&](uint8_t *o, void *, const void *p) { return static_cast<uint32_t>(oursFn(o, static_cast<const uint32_t *>(p))); },
         [&](WorldP &, const Trial &t) {
             if (t.oa.thrown >= 0) {
                 ++injected;
@@ -1258,12 +1266,12 @@ template <int Count, int Record> void RunSegments(difftest::Context &ctx, uint32
 
 DIFF_TEST(TSObject_vf157, 0x544f60)
 {
-    RunSegments<159, 163>(ctx, 0x544f60, &cTSObject::vf157);
+    RunSegments<159, 163>(ctx, 0x544f60, &cTSObject::MatchesPlacementSegmentA);
 }
 
 DIFF_TEST(TSObject_vf158, 0x544060)
 {
-    RunSegments<160, 165>(ctx, 0x544060, &cTSObject::vf158);
+    RunSegments<160, 165>(ctx, 0x544060, &cTSObject::MatchesPlacementSegmentB);
 }
 
 // ---- vf324 (0x541140) ---------------------------------------------------------------------------------------------------
@@ -1337,7 +1345,9 @@ DIFF_TEST(TSObject_vf324, 0x541140)
             const uint32_t *a = static_cast<const uint32_t *>(p);
             float f;
             std::memcpy(&f, &a[1], 4);
-            return Norm(reinterpret_cast<uint32_t>(reinterpret_cast<cTSObject *>(o)->vf324(gW->scratch + 0x180, a[0], f)));
+            return Norm(reinterpret_cast<uint32_t>(cTSObjectAdapters::QueryNodePosition(
+                reinterpret_cast<cTSObject *>(o), nullptr,
+                reinterpret_cast<nTSSG::cISpatialDataSource::cPosition *>(gW->scratch + 0x180), a[0], f)));
         },
         [&](WorldP &w, const Trial &t) {
             if (t.oa.thrown >= 0) {

@@ -1,11 +1,19 @@
 #include "app/AppServices2.h"
+#include "gz/PadSlots.h"
+#include "gz/cIGZUnknown.h"
 #include "rz/cGZAllocatorService.h"
 #include "simantics/PrimTCommon.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <new>
 #include <stdexcept>
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
+#include "ifaces/cITSGlobals.h"
 
 using namespace primT;
 
@@ -134,6 +142,33 @@ void Resize(ShortVec &v, uint32_t count)
     }
 }
 
+#pragma pack(push, 1)
+struct Prim76Params {
+    const void *mVptr;     // +0x00
+    uint8_t mReserved;     // +0x04
+    uint8_t mOp;           // +0x05
+    uint8_t mTargetFlag;   // +0x06
+    int16_t mListIndex;    // +0x07
+    uint8_t mValScope;     // +0x09
+    uint16_t mValId;       // +0x0a
+    uint8_t mArgScope;     // +0x0c
+    uint16_t mArgId;       // +0x0d
+};
+#pragma pack(pop)
+static_assert(offsetof(Prim76Params, mOp) == 5);
+static_assert(offsetof(Prim76Params, mTargetFlag) == 6);
+static_assert(offsetof(Prim76Params, mListIndex) == 7);
+static_assert(offsetof(Prim76Params, mValScope) == 9);
+static_assert(offsetof(Prim76Params, mValId) == 0xa);
+static_assert(offsetof(Prim76Params, mArgScope) == 0xc);
+static_assert(offsetof(Prim76Params, mArgId) == 0xd);
+
+// cTSObject slots 265 and 266: one of the object's arrays, and how many it has.
+struct ObjectArraysView : padslots::PadAfter<cIGZUnknown, 262> {
+    virtual ShortVec *GetObjectArray(uint32_t index) = 0; // slot 265
+    virtual uint32_t GetObjectArrayCount() = 0;          // slot 266
+};
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------
@@ -143,27 +178,28 @@ void Resize(ShortVec &v, uint32_t count)
 uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
 {
     (void)frame;
-    void *table = Call<void *>(mContext, 26);
+    const auto *p = reinterpret_cast<const Prim76Params *>(param);
+    void *table = reinterpret_cast<void *>(As<ifaces::cITSGlobals>(mContext)->GetObjectTable());
     void *target = this;
-    if (Byte(param, 6) != 0) {
+    if (p->mTargetFlag != 0) {
         void *sub = &mSecondary;
-        void *source = Call<void *>(sub, 20);
-        const int16_t id = Call<int16_t>(source, 12);
-        target = Call<void *>(table, 29, static_cast<int32_t>(id));
+        void *source = reinterpret_cast<void *>(As<ifaces::cTSTreeSim>(sub)->GetTopFrame());
+        const int16_t id = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(source)->GetStackObjectId());
+        target = As<ifaces::GscObjectTable>(table)->FindObject(static_cast<int32_t>(id));
         if (!target) Raise(8);
     }
 
-    const int16_t number = static_cast<int16_t>(Word(param, 7));
-    const int16_t count = static_cast<int16_t>(Call<uint32_t>(target, 266));
+    const int16_t number = p->mListIndex;
+    const int16_t count = static_cast<int16_t>(As<ObjectArraysView>(target)->GetObjectArrayCount());
     if (number < 0 || count <= number) Raise(0x6c);
-    ShortVec *vec = Call<ShortVec *>(target, 265, static_cast<uint32_t>(static_cast<uint16_t>(number)));
+    ShortVec *vec = As<ObjectArraysView>(target)->GetObjectArray(static_cast<uint32_t>(static_cast<uint16_t>(number)));
     if (!vec) Raise(0x6c);
 
     SimDataRef firstDest;
     firstDest.Reset();
-    const int16_t value = Read(this, Byte(param, 9), Word(param, 0xa), &firstDest);
+    const int16_t value = Read(p->mValScope, p->mValId, &firstDest);
 
-    switch (Byte(param, 5)) {
+    switch (p->mOp) {
     case 0: // clear
         vec->mLast = vec->mFirst;
         return 1;
@@ -176,7 +212,7 @@ uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
         Resize(*vec, static_cast<uint32_t>(static_cast<int32_t>(value)));
         return 1;
     case 3: // fill
-        for (int16_t *p = vec->mFirst; p != vec->mLast; ++p) *p = value;
+        for (int16_t *it = vec->mFirst; it != vec->mLast; ++it) *it = value;
         return 1;
     case 4: // insert at the front
         Insert(*vec, vec->mFirst, value);
@@ -185,7 +221,7 @@ uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
         PushBack(*vec, value);
         return 1;
     case 6: { // insert before an index
-        const int16_t index = Read(this, Byte(param, 0xc), Word(param, 0xd));
+        const int16_t index = Read(p->mArgScope, p->mArgId);
         if (index < 0 || static_cast<uint32_t>(static_cast<int32_t>(index)) >= vec->Size()) Raise(0x6d);
         Insert(*vec, vec->mFirst + index, value);
         return 1;
@@ -199,7 +235,7 @@ uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
         --vec->mLast;
         return 1;
     case 9: { // erase at an index
-        const int16_t index = Read(this, Byte(param, 0xc), Word(param, 0xd));
+        const int16_t index = Read(p->mArgScope, p->mArgId);
         if (index < 0 || static_cast<uint32_t>(static_cast<int32_t>(index)) >= vec->Size()) Raise(0x6d);
         Erase(*vec, vec->mFirst + index);
         return 1;
@@ -207,7 +243,7 @@ uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
     case 10: { // find
         SimDataRef foundDest;
         foundDest.Reset();
-        const int16_t start = Read(this, Byte(param, 0xc), Word(param, 0xd), &foundDest);
+        const int16_t start = Read(p->mArgScope, p->mArgId, &foundDest);
         if (start < 0 || static_cast<uint32_t>(static_cast<int32_t>(start)) >= vec->Size()) return 0;
         int16_t *found = std::find(vec->mFirst + start, vec->mLast, value);
         if (found == vec->mLast) return 0;
@@ -216,7 +252,7 @@ uint32_t PrimTObject::Prim76(void *frame, const PrimParamView *param)
         return 1;
     }
     case 11: { // swap
-        const int16_t other = Read(this, Byte(param, 0xc), Word(param, 0xd));
+        const int16_t other = Read(p->mArgScope, p->mArgId);
         if (value < 0 || static_cast<uint32_t>(static_cast<int32_t>(value)) >= vec->Size()) Raise(0x6d);
         if (other < 0 || static_cast<uint32_t>(static_cast<int32_t>(other)) >= vec->Size()) Raise(0x6d);
         std::swap(vec->mFirst[value], vec->mFirst[other]);

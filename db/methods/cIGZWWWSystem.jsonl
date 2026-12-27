@@ -1,0 +1,1 @@
+{"iface": "cIGZWWWSystem", "class": "cIGZWWWSystem", "slot": 24, "name": "Cancel", "ret": "bool", "params": [{"type": "u32", "name": "request"}], "source": "lane 261223n: cHTMLDocument::Shutdown 0x98713f hands it the number 0x986bed got for a request that has not come", "tentative": true, "lane": "261223n"}

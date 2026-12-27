@@ -27,11 +27,17 @@ A fact (one per line, any file in db/methods/, normally one file per group):
   Merging: pick the RTTI name (cI*) where one exists, move each fact (resolve any slot both name differently, against
   the disassembly), add the alias line, run --check. `--check` warns about likely duplicates: unrelated interfaces on one
   class vtable, and interfaces naming three or more slots alike (not both RTTI names).
+Stand-ins: ifaces/<Iface>Stub.h (never included by ifaces.h, so callers pay nothing) holds, for each interface, a CRTP
+base `ifaces::<Iface>Stub<Derived>` that implements every slot (named, placeholder, and inherited) by calling
+`Derived::Unasked(const char *iface, const char *slot) const`, which must be `[[noreturn]]`. A fake that derives from it
+keeps compiling when a lane later names more slots, instead of needing one hand-written override per new slot. The stub
+adds no virtual member, so the vtable keeps the game's layout.
 Calling convention is __thiscall (the game's virtuals); a slot used with another convention can't
 be expressed here: keep VirtualSlot for it.
 
 Usage: python -I tools/ifacegen.py [--db db] [--out build/generated/ifaces] [--check]
-Writes <out>/<Iface>.h and <out>/ifaces.h (all of them); files are rewritten only when changed.
+Writes <out>/<Iface>.h, <out>/<Iface>Stub.h and <out>/ifaces.h (the plain headers: the interfaces and aliases; the Stub headers are separate); files are rewritten only
+when changed.
 """
 import argparse
 import json
@@ -207,6 +213,13 @@ def vtable_size(methods, classes):
     return None
 
 
+def signature(m, ifaces):
+    """(return type, [parameter types]) of a method fact, as C++ spellings (project structs at global scope)."""
+    glob = lambda c: re.sub(r"struct (\w+)", r"::\1", c)  # noqa: E731
+    return (glob(m.get("cpp_ret") or cpp_type(m["ret"], ifaces)),
+            [glob(p.get("cpp") or cpp_type(p["type"], ifaces)) for p in m["params"]])
+
+
 def render(iface, methods, ifaces, base=None, first=0, last=None):
     """The header for `iface`: slots first..last (last defaults to the highest fact), named where a
     fact exists, placeholders elsewhere; `base` is the interface it extends (slots below `first`)."""
@@ -235,10 +248,8 @@ def render(iface, methods, ifaces, base=None, first=0, last=None):
         if m is None:
             lines.append(f"    virtual void vf{slot}_{iface}() = 0;")
             continue
-        glob = lambda c: re.sub(r"struct (\w+)", r"::\1", c)
-        ret = glob(m.get("cpp_ret") or cpp_type(m["ret"], ifaces))
-        params = ", ".join(f"{glob(p.get('cpp') or cpp_type(p['type'], ifaces))} {p['name']}".replace("* ", "*")
-                           for p in m["params"])
+        ret, types = signature(m, ifaces)
+        params = ", ".join(f"{t} {p['name']}".replace("* ", "*") for t, p in zip(types, m["params"]))
         note = f"slot {slot}" + (", tentative" if m.get("tentative") else "")
         if m.get("source"):
             note += ": " + m["source"]
@@ -256,8 +267,8 @@ def render_alias(old, new):
                       f"using {old} = {new};", "", "} // namespace ifaces", ""])
 
 
-def build(facts, classes):
-    """{iface: header text}. Raises ValueError for facts that can't be laid out."""
+def layout(facts, classes):
+    """Everything the headers are made from: ({iface: (methods, base, first, last)}, aliases, {name: resolved name})."""
     aliases = aliases_of(facts)
     extends = {f["iface"]: aliases.get(f["extends"], f["extends"]) for f in facts if "extends" in f}
     groups = {}
@@ -269,9 +280,7 @@ def build(facts, classes):
             groups[f["iface"]].append(f)
     names = {n: n for n in groups}
     names.update(aliases)  # a type `Old*` in a fact means the target interface
-    out = {}
-    for old, new in aliases.items():
-        out[old] = render_alias(old, new)
+    spans = {}
     for iface, methods in groups.items():
         base = extends.get(iface)
         first = 0
@@ -286,7 +295,72 @@ def build(facts, classes):
         if iface in extends.values():
             # Extended by another interface: padded to the full vtable so the derived slots line up.
             last = (vtable_size(methods, classes) or 0) - 1
+        if last is None:
+            last = max((m["slot"] for m in methods), default=first - 1)
+        spans[iface] = (methods, base, first, last)
+    return spans, aliases, names
+
+
+def build(facts, classes):
+    """{iface: header text}. Raises ValueError for facts that can't be laid out."""
+    spans, aliases, names = layout(facts, classes)
+    out = {old: render_alias(old, new) for old, new in aliases.items()}
+    for iface, (methods, base, first, last) in spans.items():
         out[iface] = render(iface, methods, names, base, first, last)
+    return out
+
+
+def render_stub(iface, spans, names):
+    """ifaces/<iface>Stub.h: `template <class Derived> class <iface>Stub : public <iface>`, every slot of the interface and
+    of the interfaces it extends implemented as `Derived::Unasked(declaring interface, slot name)` (a [[noreturn]] const
+    member the fake supplies). Only overrides, no new virtual: the vtable keeps the game's slot layout."""
+    chain = []
+    cur = iface
+    while cur:
+        chain.append(cur)
+        cur = spans[cur][1]
+    chain.reverse()  # root first, so the slots come out in vtable order
+    body = []
+    for decl in chain:
+        methods, _, first, last = spans[decl]
+        by_slot = {m["slot"]: m for m in methods}
+        for slot in range(first, last + 1):
+            m = by_slot.get(slot)
+            if m is None:
+                body.append(f'    void vf{slot}_{decl}() override {{ StubUnasked("{decl}", "vf{slot}"); }}')
+                continue
+            ret, types = signature(m, names)
+            body.append(f'    {ret} {m["name"]}({", ".join(types)}) override {{ StubUnasked("{decl}", "{m["name"]}"); }}')
+    lines = ["// Generated by tools/ifacegen.py from db/methods/*.jsonl. Do not edit; change the facts.",
+             f"// A stand-in base for fakes of {iface}: every slot, inherited ones included, ends the program by calling",
+             "//   [[noreturn]] void Unasked(const char *iface, const char *slot) const;",
+             "// on the Derived class (public, or a friend of this template). A fake overrides only the slots it answers; slots",
+             "// named later still compile. It adds no virtual member, so the vtable is the game's. Slots that take or return a",
+             "// struct by value need that struct complete: include its header before this one.",
+             "#pragma once", f'#include "ifaces/{iface}.h"', ""]
+    lines += ["namespace ifaces {", "", f"template <class Derived> class {iface}Stub : public {iface} {{", "public:"]
+    lines += body
+    lines += ["", "private:",
+              "    [[noreturn]] void StubUnasked(const char *iface, const char *slot) const",
+              "    {",
+              "        static_cast<const Derived *>(this)->Unasked(iface, slot);",
+              "    }",
+              "};", "", "} // namespace ifaces", ""]
+    return "\n".join(lines)
+
+
+def render_stub_alias(old, new):
+    return "\n".join(["// Generated by tools/ifacegen.py from db/methods/*.jsonl. Do not edit; change the facts.",
+                      "#pragma once", f'#include "ifaces/{new}Stub.h"', "", "namespace ifaces {", "",
+                      f"template <class Derived> using {old}Stub = {new}Stub<Derived>;", "", "} // namespace ifaces", ""])
+
+
+def build_stubs(facts, classes):
+    """{iface + "Stub": header text} for every interface and alias. Raises ValueError like build()."""
+    spans, aliases, names = layout(facts, classes)
+    out = {old + "Stub": render_stub_alias(old, new) for old, new in aliases.items()}
+    for iface in spans:
+        out[iface + "Stub"] = render_stub(iface, spans, names)
     return out
 
 
@@ -384,16 +458,18 @@ def main():
         return 0
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    plain = set(rendered)
+    rendered.update(build_stubs(facts, classes))
     changed = sum(write(out / f"{i}.h", t) for i, t in rendered.items())
     all_h = "// Generated by tools/ifacegen.py. Do not edit.\n#pragma once\n" + \
-            "".join(f'#include "ifaces/{i}.h"\n' for i in sorted(rendered))
+            "".join(f'#include "ifaces/{i}.h"\n' for i in sorted(plain))
     changed += write(out / "ifaces.h", all_h)
     for stale in out.glob("*.h"):
         if stale.stem not in rendered and stale.name != "ifaces.h":
             stale.unlink()
             changed += 1
     (out / "ifaces.stamp").write_text(f"{len(facts)}\n", encoding="utf-8")
-    print(f"{len(facts)} facts in {len(rendered)} interfaces -> {out} ({changed} files changed)")
+    print(f"{len(facts)} facts in {len(plain)} interfaces (+ stubs) -> {out} ({changed} files changed)")
     return 0
 
 

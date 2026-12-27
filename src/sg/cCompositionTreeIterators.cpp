@@ -1,10 +1,14 @@
 // nGZSceneGraph's pre- and postorder tree iterators (lane OP). Layout, the classes and the switch: the header.
 #include "sg/cCompositionTreeIterators.h"
 
+#include "sg/cCompositionTreeNodeImpl.h"
+
 #include "game/game.h"
 #include "game/owned.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFixedAllocator.h"
+
+#include <new>
 
 // The pooled iterators' pools (cCompositionTreeIterator::kPool): preorder, const preorder, postorder, const postorder.
 TS2_OWNED_STATIC(rz::cRZFastFixedAllocator2<0x9c>, 10f5f54);
@@ -23,7 +27,7 @@ template <cTreeOrder Order, bool kConst> rz::cRZFastFixedAllocator2<0x9c> &TreeI
 }
 
 // The default filter (the game's anonymous-namespace cBranchNodesNoFilter, its static at 0x1069ffc): every node visited.
-class cBranchNodesNoFilter final : public cIBranchNodesStrategy {
+class cBranchNodesNoFilter : public cIBranchNodesStrategy {
 public:
     constexpr cBranchNodesNoFilter() = default;
     uint32_t Classify(const cICompositionTreeNode *) override { return kVisit; }
@@ -33,6 +37,14 @@ constinit cBranchNodesNoFilter gNoFilter;
 } // namespace
 
 cIBranchNodesStrategy *DefaultBranchFilter() { return &gNoFilter; }
+
+cIBranchNodesStrategy *__fastcall cBranchNodesNoFilterAdapters::DeletingDestructor(cIBranchNodesStrategy *filter, void *,
+                                                                                  uint32_t flags)
+{
+    static_cast<cBranchNodesNoFilter *>(filter)->cBranchNodesNoFilter::~cBranchNodesNoFilter();
+    if (flags & 1) ::operator delete(filter, sizeof(cBranchNodesNoFilter));
+    return filter;
+}
 
 template <cTreeOrder Order, bool kConst> cCompositionTreeIteratorT<Order, kConst>::cCompositionTreeIteratorT()
     : mFilter(&gNoFilter)
@@ -226,17 +238,17 @@ cCompositionTreeNodeRange *BuildRange(cCompositionTreeNodeRange *out, cIComposit
 
 } // namespace
 
-cCompositionTreeNodeRange *__fastcall MakeConstTreeIterators(void *, void *, cCompositionTreeNodeRange *out,
-                                                             cICompositionTreeNode *node, uint32_t order,
-                                                             cIBranchNodesStrategy *filter)
+cCompositionTreeNodeRange *cCompositionTreeNodeImpl::MakeConstTreeIterators(cCompositionTreeNodeRange *out,
+                                                                             cICompositionTreeNode *node, uint32_t order,
+                                                                             cIBranchNodesStrategy *filter)
 {
     if (order == 0) return BuildRange<cConstCompositionTreePreorderIterator>(out, node, filter);
     return BuildRange<cConstCompositionTreePostorderIterator>(out, node, filter);
 }
 
-cCompositionTreeNodeRange *__fastcall MakeTreeIterators(void *, void *, cCompositionTreeNodeRange *out,
-                                                        cICompositionTreeNode *node, uint32_t order,
-                                                        cIBranchNodesStrategy *filter)
+cCompositionTreeNodeRange *cCompositionTreeNodeImpl::MakeTreeIterators(cCompositionTreeNodeRange *out,
+                                                                        cICompositionTreeNode *node, uint32_t order,
+                                                                        cIBranchNodesStrategy *filter)
 {
     if (order == 0) return BuildRange<cCompositionTreePreorderIterator>(out, node, filter);
     return BuildRange<cCompositionTreePostorderIterator>(out, node, filter);

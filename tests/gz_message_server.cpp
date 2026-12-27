@@ -130,18 +130,18 @@ void LogMessage(const cGZMessage *m)
 {
     gLog.push_back(TN(m));
     gLog.push_back(m->mId);
-    gLog.push_back(m->mWord4);
+    gLog.push_back(m->mData1);
     gLog.push_back(TN(svcfx::P(m->mObject)));
-    gLog.push_back(m->mWordC);
+    gLog.push_back(m->mData3);
 }
 
 cGZMessage RandomMessage(std::mt19937 &rng)
 {
     cGZMessage m;
     m.mId = kIds[rng() % 8];
-    m.mWord4 = rng() % 3 ? rng() % 16 : rng();
+    m.mData1 = rng() % 3 ? rng() % 16 : rng();
     m.mObject = rng() % 3 == 0 ? static_cast<void *>(&gTargets[rng() % 16]) : reinterpret_cast<void *>(uintptr_t(rng() % 64));
-    m.mWordC = rng();
+    m.mData3 = rng();
     return m;
 }
 
@@ -404,9 +404,9 @@ void Dump(Blob &b, uint8_t *o, int side)
     b.push_back(uint32_t(QueueListOf(o).size()));
     for (const cGZMessage &m : QueueListOf(o)) {
         b.push_back(m.mId);
-        b.push_back(m.mWord4);
+        b.push_back(m.mData1);
         b.push_back(TN(svcfx::P(m.mObject)));
-        b.push_back(m.mWordC);
+        b.push_back(m.mData3);
     }
     b.push_back(LockCount(o, 0x44));
     b.push_back(W(o, 0x4c));
@@ -448,9 +448,9 @@ void Dump(Blob &b, uint8_t *o, int side)
     for (const Server::GeneralPost &p : PostsOf(o)) {
         b.push_back(TN(p.target));
         b.push_back(p.message.mId);
-        b.push_back(p.message.mWord4);
+        b.push_back(p.message.mData1);
         b.push_back(TN(svcfx::P(p.message.mObject)));
-        b.push_back(p.message.mWordC);
+        b.push_back(p.message.mData3);
     }
     for (const Target &t : gTargets)
         if (t.refs != 1000) b.push_back(t.index << 16 | uint32_t(t.refs) & 0xffff);

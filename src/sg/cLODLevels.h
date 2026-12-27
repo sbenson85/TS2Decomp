@@ -3,21 +3,25 @@
 // gets. RVAs are 1.18.0.187.
 //
 // cLODLevelsTable (0x1cc bytes) is a cBaseParser (src/gz/cBaseParser.h) with one command, "LOD <level> <size>", that
-// collects {size, level} pairs. It is hook-shaped like its base: the game's vtables (primary 0xe767b8, cIGZUnknown face
-// 0xe767d0 at +0x1bc, cIBaseParser face 0xe767e0 at +0x1c4) are installed by the constructor, and their slots are hooked:
-//   +0x000 the cBaseParser part (0..0x1ac; its vbptr at +8 is the table's own, 0xe768ac {-8, 0x1b4, 0x1bc})
+// collects {size, level} pairs. A real class since lane 261202a, shaped as cConfigParserState (src/sg/cConfigParserState.h);
+// the compiler's layout and tables are the original's:
+//   +0x000 the cBaseParser part (0..0x1ac; its vbptr at +8, the vbtable 0xe768ac {-8, 0x1b4, 0x1bc})
 //   +0x1ac mLevels   std::vector<LODLevel> (our toolchain's; nothing else touches it)
-//   +0x1b8 the cIGZUnknown face's vtordisp, +0x1bc its vtable
-//   +0x1c0 the cIBaseParser face's vtordisp, +0x1c4 its vtable, +0x1c8 its vbptr (0xe768b8)
-// The faces' slots are thunks `sub ecx, [ecx-4]; sub ecx, 0xc; jmp body`: they land on cBaseParser's bodies with `this`
-// where cBaseParser's own faces sit (+0x1b0 / +0x1b8), so they are hooked to forwarders to cBaseParserAdapters
-// (TableShiftedThunk below). Three cIBaseParser slots have bodies of the table's own (Initialise 0, Shutdown 1, Reset 9;
-// reached through `sub ecx, [ecx-4]` thunks).
+//   +0x1b8 the cIGZUnknown face's vtordisp, +0x1bc its vtable (0xe767d0, 3 slots)
+//   +0x1c0 the cIBaseParser face's vtordisp, +0x1c4 its vtable (0xe767e0, 51 slots), +0x1c8 its vbptr (0xe768b8 {-4, -0xc})
+// The primary vtable is 0xe767b8 (cBaseParser's five slots, slot 0 the deleting destructor). The faces' slots are the
+// compiler's vtordisp thunks: 11-byte `sub ecx, [ecx-4]; sub ecx, 0xc; jmp body` into cBaseParser's bodies, 8-byte
+// `sub ecx, [ecx-4]; jmp body` into this class's overrides (Initialise, Shutdown, Reset). The thunks are not hook points:
+// the constructor is hooked (src/hook/tables/cLODLevels.cpp), so every table carries our tables. Unlike
+// cConfigParserState the original has no plain destructor of its own (the deleting destructor 0xab6c50 holds it inline),
+// so only the constructor is hooked, and the class's one command keeps an owned vtable (an image-free build makes tables).
 //
 // cLODLevelsStore (0x1c bytes; COM class 0x2c674b2c, interface 0x2c674b25, made by the director's factory 0xab6f40)
 // owns a table and the cFileParser that runs the LOD file through it, and answers LOD queries; it watches two settings
 // ("useLODs", "lodOverride") as a cIGZMessageTarget2. Standalone shape (docs/standalone-shape.md): the factory is hooked
 // to Create, so our vtables are on every store.
+#include "gz/CommandParser.h"
+#include "gz/cBaseParser.h"
 #include "gz/cIGZMessageTarget2.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
@@ -27,11 +31,12 @@
 #include <vector>
 
 namespace nGZCommandParser {
-class cBaseParser;
 class cIFileParser;
-class cCommandT;
 class cIArguments;
 } // namespace nGZCommandParser
+
+// The compiler's constructor under a C name (the hook of 0xab6b00; sg/cLODLevels.cpp).
+extern "C" const uint8_t AN_cLODLevelsTable_Constructor;
 
 namespace nGZSceneGraph {
 
@@ -42,65 +47,46 @@ struct LODLevel {
 };
 static_assert(sizeof(LODLevel) == 8, "LODLevel layout");
 
-class cLODLevelsTable {
+class cLODLevelsTable : public nGZCommandParser::cBaseParser {
 public:
     static constexpr uint32_t kSize = 0x1cc;
     static constexpr uint32_t kVTable = 0xe767b8;           // primary (slot 0 the deleting destructor)
     static constexpr uint32_t kUnknownVTable = 0xe767d0;    // the cIGZUnknown face
     static constexpr uint32_t kParserVTable = 0xe767e0;     // the cIBaseParser face
     static constexpr uint32_t kVbTable = 0xe768ac;          // {-8, 0x1b4, 0x1bc}
-    static constexpr uint32_t kParserFaceVbTable = 0xe768b8;
+    static constexpr uint32_t kParserFaceVbTable = 0xe768b8; // {-4, -0xc}
     static constexpr int32_t kLevelLimit = 30;              // the LOD command's largest level
 
-    // Our copies of those tables (sg/cLODLevelsTables.cpp): the owned statics ts2_rva_e767b8 ... are aliased to them in an
-    // image-free build (standalone/owned_statics.cpp); the hooked game keeps the image's.
-    static const void *const kOwnVTable[5];         // kVTable
-    static const void *const kOwnUnknownVTable[3];  // kUnknownVTable (TableShiftedThunk forwarders)
-    static const void *const kOwnParserVTable[51];  // kParserVTable (the hook table's forwarders, slot order)
-    static const int32_t kOwnVbTable[3];            // kVbTable
-    static const int32_t kOwnParserFaceVbTable[2];  // kParserFaceVbTable
+    // 0xab6b00 (ret 4, the most-derived flag): cBaseParser's constructor and an empty vector. (The original also stores the
+    // virtual bases' own vtables when most derived, which the stores after cBaseParser's constructor overwrite before
+    // anything reads them; ours does not.)
+    cLODLevelsTable();
+    // Inline in the deleting destructor 0xab6c50 (primary slot 0, 0x1cc bytes): the vector freed, then cBaseParser's.
+    ~cLODLevelsTable() override = default;
 
-    // 0xab6b00 (__thiscall, ret 4, returns this): the virtual bases' own vtables when `mostDerived`, cBaseParser's
-    // constructor (with 0), the table's vtables, both vtordisps zero, an empty vector.
-    cLODLevelsTable *Construct(uint32_t mostDerived);
-    // 0xab6fa0 (__cdecl): a new table's cIGZUnknown face (null when the allocation fails).
+    // 0xab6fa0 (__cdecl, the factory's entry): a new table's cIGZUnknown face (null when the allocation fails).
     static void *__cdecl Create();
-    // 0xab6c50, primary slot 0: the vector freed, cBaseParser's destructor, then the memory (0x1cc bytes) when bit 0
-    // of `flags` is set.
-    cLODLevelsTable *DeletingDestructor(uint32_t flags);
 
-    // The bodies of the cIBaseParser face's slots 0, 1 and 9 (on the table).
-    bool Initialise(uint8_t caseSensitive); // 0xab7210: the parser's, then the LOD command registered (slot 4)
-    bool Shutdown();                        // 0xab7960: the parser's, then the levels emptied
-    void Reset();                           // 0xab6d10: the parser's, then the levels emptied
+    // ---- cIBaseParser (+0x1c4). ----
+    bool Initialise(uint8_t caseSensitive) override; // 0, 0xab7210: the parser's (result ignored), then the LOD command
+    bool Shutdown() override;                        // 1, 0xab7960: the parser's (result ignored), then the levels emptied
+    void Reset() override;                           // 9, 0xab6d10: the parser's, then the levels emptied
 
-    nGZCommandParser::cBaseParser *Parser() { return reinterpret_cast<nGZCommandParser::cBaseParser *>(this); }
-    const int32_t *VbTable() const { return *reinterpret_cast<const int32_t *const *>(mBase + 8); }
-    void *UnknownFace() { return mBase + 8 + VbTable()[1]; }
-    void *ParserFace() { return mBase + 8 + VbTable()[2]; }
-    static cLODLevelsTable *FromParserFace(void *face) { return reinterpret_cast<cLODLevelsTable *>(static_cast<char *>(face) - 0x1c4); }
-
-    alignas(4) uint8_t mBase[0x1ac];      // +0x000 the cBaseParser part
-    std::vector<LODLevel> mLevels;        // +0x1ac
-    int32_t mUnknownVtorDisp;             // +0x1b8
-    const void *mUnknownFaceVTable;       // +0x1bc
-    int32_t mParserVtorDisp;              // +0x1c0
-    const void *mParserFaceVTable;        // +0x1c4
-    const int32_t *mParserFaceVbTable;    // +0x1c8
+    std::vector<LODLevel> mLevels; // +0x1ac
 };
-static_assert(offsetof(cLODLevelsTable, mLevels) == 0x1ac && offsetof(cLODLevelsTable, mUnknownFaceVTable) == 0x1bc &&
-                  offsetof(cLODLevelsTable, mParserFaceVTable) == 0x1c4 && sizeof(cLODLevelsTable) == 0x1cc,
+static_assert(offsetof(cLODLevelsTable, mLevels) == 0x1ac && sizeof(cLODLevelsTable) == cLODLevelsTable::kSize,
               "cLODLevelsTable layout");
 
-// The LOD command (a cCommandT, 16 bytes, vtable 0xe76914; its other slots are cCommandT's shared bodies). Its state
+// `LOD <level> <size>` (a cCommandT, 16 bytes, vtable 0xe76914; its other slots are cCommandT's shared bodies). Its state
 // is the table (SetContextAdjusted takes 4 off the parser's cState at +4).
-class cLODCommand {
+class cLODCommand : public nGZCommandParser::cCommandT {
 public:
     static constexpr uint32_t kVTable = 0xe76914;
     static constexpr uint32_t kName = 0xe6f73c; // "LOD"
 
-    // Slot 4, 0xab6e90 (ret 4): "LOD <level> <size>": both evaluated as integers (size first), the level capped at
-    // 30, the pair appended to the table.
+    cLODLevelsTable *State() const { return static_cast<cLODLevelsTable *>(mState); }
+    // Slot 4, 0xab6e90 (ret 4): both words evaluated as integers (size first), the level capped at 30, the pair appended
+    // to the table.
     void Execute(nGZCommandParser::cIArguments *args);
     // Slot 5, 0xab7320: the name, from the game's string data.
     const char *GetName() const;
@@ -108,38 +94,8 @@ public:
     // Our copy of the vtable (sg/cLODLevelsTables.cpp; ts2_rva_e76914 in an image-free build): cCommandT's slots around
     // the two above.
     static const void *const kOwnVTable[10];
-
-    const void *mVTable;     // +0
-    void *mParser;           // +4
-    int32_t mRefCount;       // +8
-    cLODLevelsTable *mTable; // +0xc the state
 };
 static_assert(sizeof(cLODCommand) == 0x10, "cLODCommand layout");
-
-// The hooks' entries (ecx is the face the slot was called on: __fastcall with an unused edx).
-struct cLODLevelsTableAdapters {
-    static cLODLevelsTable *__fastcall Construct(cLODLevelsTable *self, void *, uint32_t mostDerived);
-    static cLODLevelsTable *__fastcall DeletingDestructor(cLODLevelsTable *self, void *, uint32_t flags);
-    static bool __fastcall Initialise(void *face, void *, uint8_t caseSensitive); // the body: face +0x1c4
-    static bool __fastcall Shutdown(void *face, void *);
-    static void __fastcall Reset(void *face, void *);
-    static void __fastcall NoOp(void *face, void *);         // slot 11's body: the folded bare `ret` 0x140fe0
-    static int32_t __fastcall GetVersion(void *face, void *); // slot 45's body: the folded 0x9d6630 (cBaseParser +0xf0)
-    static void __fastcall Execute(cLODCommand *self, void *, nGZCommandParser::cIArguments *args);
-    static const char *__fastcall GetName(cLODCommand *self, void *);
-};
-
-// The face's thunk: the face less its vtordisp, less 0xc more (where cBaseParser's own face of that kind sits), handed to
-// the body's adapter.
-inline void *TableBodyThis(void *face)
-{
-    char *at = static_cast<char *>(face);
-    return at - *reinterpret_cast<const int32_t *>(at - 4) - 0xc;
-}
-template <auto Adapter> struct TableShiftedThunk;
-template <class R, class... A, R(__fastcall *Adapter)(void *, void *, A...)> struct TableShiftedThunk<Adapter> {
-    static R __fastcall Call(void *face, void *, A... args) { return Adapter(TableBodyThis(face), nullptr, args...); }
-};
 
 // cILODLevelsStore (interface 0x2c674b25; the game's vtable 0xe768c4 order).
 class cILODLevelsStore : public cIGZUnknown {

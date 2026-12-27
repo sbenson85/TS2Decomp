@@ -1,5 +1,6 @@
 // Opcodes 0x0b, 0x0c, 0x19 and the helpers of DirectionTo (framework and notes: tests/simantics_prims_mid.h).
 #include "simantics_prims_mid.h"
+#include "scoped_restore.h"
 
 // ============================================================================================================
 // 0x588eb0 (opcode 0x0b, DistanceTo)
@@ -169,7 +170,7 @@ DIFF_TEST(RankCompare, 0x5a9330)
     std::mt19937 r(21);
     float table[16];
     float **global = GameAddress<float *>(0x10dbf50);
-    float *saved = *global;
+    const ScopedRestore restoreGlobal(*global);
     *global = table;
     for (int i = 0; i < 200000; ++i) {
         for (float &t : table) t = RandomFloat(r);
@@ -183,7 +184,6 @@ DIFF_TEST(RankCompare, 0x5a9330)
         ++ctx.cases;
         if (a != b) ctx.Fail("RankCompare: %d / %d (%g, %g)", a, b, table[x], table[y]);
     }
-    *global = saved;
 }
 
 // ============================================================================================================

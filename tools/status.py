@@ -8,6 +8,8 @@ Usage: python -I tools/status.py [--check [--group G]] [--classes] [--metrics] [
   --group G  with --check: only the problems (and notes) of db/status/G.jsonl and the src/test files its entries
              name; problems tied to no group's files (no host build, the trap table) become notes. Its last line
              (stdout) is always `group G: clean` or `group G: N problem(s)`, with the note count if any.
+             Repeatable and comma-separated (--group a --group b, --group a,b): each group's problems, and one
+             such last line per group, in order; exit 1 when any group has problems. --record/--brief take one.
   --classes  only the class lists (no validation or totals): nearly complete classes (every virtual done but 1-5;
              --limit N of them, default 40; folded shared_vf_* slots marked), then the complete ones.
   --metrics  only the status totals and the roadmap metrics (no validation, per-file table or RVA lists).
@@ -24,12 +26,16 @@ image), library code, tiny folded functions (shared_vf_* leaves under 8 bytes: u
 is verified, and jump stubs to done code).
 Each line: {"rva", "name", "status", "src", "test" (optional with "verify": "match"), "notes"}, plus "original_calls" (RVAs of original
 functions it still calls through OriginalFunction) when it has any; see CLAUDE.md for the status levels.
-A verified entry may instead be verified by byte match (tools/matchcheck.py): "verify": "match" plus
+A verified entry may instead be verified by byte match (tools/archive/matchcheck.py): "verify": "match" plus
 "matchcheck": <checker version>; it then needs no test file, and is counted separately.
 A replacement is in effect through its hook by default; "in_effect": "callers" says it is in effect because nothing
 reaches the original any more (CLAUDE.md): the entry then names "callers_check" ("callers.py vN date"), its "trap"
 ("Section.Key=v1,v2": the host switch values under which it is in use) and optionally "callers_handled" ({site:
 reason}); --check reruns tools/callers.py on it (no open reference, not hooked, the trap table up to date).
+An optional "symbol" names our definition for tools/imagefree.py where the entry's name doesn't (a qualified C++ name or
+a decorated one); --check looks it up in the build's objects.
+Functions proved dead have no entry: they are in db/dead.jsonl (tools/callers.py --write-dead, docs/verification.md
+"Recorded dead"); --check proves each again, and the headline counts them in their own band.
 --check also checks every hook row's site CRC as the host computes it (tools/hookcrc.py).
 The "callers" check needs a current host build (build/Release/ts2host.exe and its .map, newer than every src/ and host/
 source): without one it is skipped with one "skipped:" line naming why and how to build (the other checks, the trap
@@ -37,6 +43,7 @@ table's included, still run and set the exit code).
 """
 import argparse
 import functools
+import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -52,7 +59,9 @@ import tsdb  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--group", help="with --check: only the problems of db/status/<GROUP>.jsonl and its src/test files")
+    ap.add_argument("--group", action="append", default=[],
+                    help="with --check: only the problems of db/status/<GROUP>.jsonl and its src/test files "
+                         "(repeatable, or comma-separated)")
     ap.add_argument("--classes", action="store_true",
                     help="only the class lists: complete classes and nearly complete ones (no validation or totals)")
     ap.add_argument("--limit", type=int, default=40, help="with --classes: how many nearly complete classes (default 40)")
@@ -64,7 +73,7 @@ def main():
     ap.add_argument("--reachable-todo", action="store_true",
                     help="only list the reachable game functions the \"reachable\" line doesn't count as done")
     ap.add_argument("--rva", help="comma-separated RVAs: status, group, class and the reachable line's facts for each")
-    ap.add_argument("--json", action="store_true", help="with --reachable-todo or --rva: one JSON object per line")
+    ap.add_argument("--json", action="store_true", help="with --reachable-todo or --rva: one JSON object per line; with --metrics: one JSON object")
     ap.add_argument("--live", action="store_true",
                     help="with --reachable-todo: only what is still reached under our replacements")
     rec = ap.add_argument_group("--record / --brief (tools/statusrecord.py)")
@@ -93,9 +102,11 @@ def main():
     rec.add_argument("--name-has", help="with --brief: name substring (any case)")
     rec.add_argument("--no-test", action="store_true", help="with --brief: entries without a test")
     args = ap.parse_args()
+    groups = parse_groups(args.group)
+    args.group = groups[0] if len(groups) == 1 else None  # statusrecord's one group
     if args.record or args.brief:
-        if not args.group:
-            sys.exit("--record and --brief need --group")
+        if len(groups) != 1:
+            sys.exit("--record and --brief need one --group" + (f" (got {', '.join(groups)})" if groups else ""))
         if args.cls and not args.record:
             sys.exit("--class goes with --record")
         import statusrecord
@@ -117,11 +128,15 @@ def main():
                     args.group_missing)
         return
     if args.metrics:
+        if args.json:
+            print(json.dumps(metrics_data(funcs, entries)))
+            return
         print_totals(funcs, entries, per_file=False)
         summary(funcs, {e["rva"]: e for _, e in entries}, list_rvas=False)
         return
-    if args.group and not any(f == args.group + ".jsonl" for f, _ in entries):
-        sys.exit(f"no db/status/{args.group}.jsonl")
+    missing = [g for g in groups if not any(f == g + ".jsonl" for f, _ in entries)]
+    if missing:
+        sys.exit("no " + ", ".join(f"db/status/{g}.jsonl" for g in missing))
     problems, notes, seen = [], [], {}
     by_rva = {e.get("rva"): e for _, e in entries}
     exists = functools.lru_cache(maxsize=None)(lambda path: (tsdb.ROOT / path).exists())
@@ -162,10 +177,16 @@ def main():
     # A declaration naming an RVA that has a replacement by now, in any group (also when the file's call sites are
     # already warned about above); a note, since the replacement may land after the caller's lane.
     notes += ["stale original_calls: " + s for s in origcalls.stale_lines(entries)]
+    host_skip, host_newer = host_build_state()
+    if any("symbol" in e for _, e in entries):  # imagefree.py's explicit mapping to our definition
+        import imagefree
+        malformed, unresolved = imagefree.symbol_problems(entries)
+        problems += malformed
+        # Objects older than the sources may lack a definition the sources have.
+        (notes if host_skip else problems).extend(unresolved or [])
     # "in_effect": "callers" entries and the trap table. Their verdicts rest on the binary scan of our built host
     # (callers.py); without a current build they would fall back to every hex literal and report hundreds of open
     # references that aren't there, so they are skipped (one line, below) and only the trap table is checked.
-    host_skip = host_build_problem()
     if host_skip:
         problems += trap_table_problems()
     else:
@@ -174,13 +195,21 @@ def main():
         notes += ie_notes
     # Hook rows' site CRCs as the host computes them (a row it would skip: "site at rva 0x... doesn't match").
     problems += hookcrc.check_tables()[1]
-    if args.group:
+    verdicts = []  # (group, its problems, its notes)
+    if groups:
         # Problems tied to no group's files (a missing host build, the trap table) don't fail a group's check.
-        problems, others, outside = group_problems(problems, entries, args.group)
-        notes, other_notes, _ = group_problems(notes, entries, args.group)
-        notes += other_notes + [f"(not tied to a group's files) {p}" for p in others]
-        if outside:
-            notes.append(f"{outside} problems in other groups' files not shown (--group {args.group})")
+        all_problems, all_notes = problems, notes
+        problems, notes = [], []
+        for g in groups:
+            mine, others, outside = group_problems(all_problems, entries, g)
+            g_notes, other_notes, _ = group_problems(all_notes, entries, g)
+            g_notes += other_notes + [f"(not tied to a group's files) {p}" for p in others]
+            if outside:
+                g_notes.append(f"{outside} problems in other groups' files not shown (--group {g})")
+            verdicts.append((g, mine, g_notes))
+            label = f"[{g}] " if len(groups) > 1 else ""
+            problems += [label + p for p in mine if label + p not in problems]
+            notes += [label + w for w in g_notes if label + w not in notes]
     for w in notes:
         print("note: " + w, file=sys.stderr)
     for p in problems:
@@ -189,15 +218,46 @@ def main():
         n = sum(1 for _, e in entries if e.get("in_effect") == "callers")
         print(f"skipped: the \"in_effect\": \"callers\" check of {n} entries: {host_skip}; build it (PowerShell: "
               ". .\\tools\\common.ps1; Invoke-Build ts2host) and rerun for that check", file=sys.stderr)
+        print(rebuild_hint(host_skip, host_newer), file=sys.stderr)
     if not args.check:
         print_totals(funcs, entries)
         summary(funcs, {e["rva"]: e for _, e in entries})
-    if args.group:
-        # One fixed last line for the group's verdict (lane QD): the notes and problems above can run long.
+    if verdicts:
+        # One fixed last line per group for its verdict (lane QD): the notes and problems above can run long.
         sys.stderr.flush()
-        print(f"group {args.group}: " + (f"{len(problems)} problem(s)" if problems else "clean")
-              + (f" ({len(notes)} note(s) above)" if notes else ""), flush=True)
+        for g, mine, g_notes in verdicts:
+            print(group_verdict(g, mine, g_notes), flush=True)
+        sys.exit(1 if any(mine for _, mine, _ in verdicts) else 0)
     sys.exit(1 if problems else 0)
+
+
+def parse_groups(values):
+    """The --group values as a list of group names: each value split at commas, blanks and repeats dropped, in
+    order (--group a --group b,c -> [a, b, c])."""
+    out = []
+    for v in values or ():
+        for g in v.split(","):
+            g = g.strip().removesuffix(".jsonl")
+            if g and g not in out:
+                out.append(g)
+    return out
+
+
+def group_verdict(group, problems, notes):
+    """A group's fixed last line: `group G: clean` or `group G: N problem(s)`, with the note count if any."""
+    return (f"group {group}: " + (f"{len(problems)} problem(s)" if problems else "clean")
+            + (f" ({len(notes)} note(s) above)" if notes else ""))
+
+
+def rebuild_hint(reason, newer=()):
+    """One line saying what to rebuild when the host build is missing or stale, so a lane does not read a check
+    that skipped the "in_effect": "callers" verdicts as a full pass. A changed hook table (src/hook/tables/, the
+    ts2hooktables library linked into ts2host) is named, as after tools/traps.py --write-traps."""
+    tables = [p for p in newer if p.startswith("src/hook/tables/")]
+    what = "ts2host (with ts2hooktables" + (f": {len(tables)} hook table file(s) changed" if tables else "") + ")"
+    state = "missing" if reason.startswith("no host build") else "stale"
+    return (f"hint: the host build is {state}, so this check is partial; rebuild {what}: "
+            f"PowerShell `. .\\tools\\common.ps1; Invoke-Build ts2host`, then rerun")
 
 
 def absorbed_problems(e, by_rva):
@@ -222,18 +282,24 @@ def host_build_problem():
     """None when our host build (build/Release/ts2host.exe and its .map) exists and is newer than every src/ and host/
     source, as callers.py's binary scan needs; else why not, in a few words. Status files don't count: the build doesn't
     read them, and a rebuild after only a status change leaves the exe as it was."""
+    return host_build_state()[0]
+
+
+def host_build_state():
+    """(host_build_problem's reason or None, the src/ and host/ sources newer than the build, root-relative)."""
     exe = ourrefs.default_exe()
     rel = exe.relative_to(tsdb.ROOT).as_posix() if exe.is_relative_to(tsdb.ROOT) else str(exe)
     if not exe.exists() or not exe.with_suffix(".map").exists():
-        return f"no host build ({rel} or its .map is missing)"
+        return f"no host build ({rel} or its .map is missing)", []
     built = exe.stat().st_mtime
     newer = [p for d in ("src", "host") for p in (tsdb.ROOT / d).rglob("*")
              if p.suffix in (".cpp", ".h", ".c") and p.stat().st_mtime > built]
     if newer:
         first = max(newer, key=lambda p: p.stat().st_mtime).relative_to(tsdb.ROOT).as_posix()
         more = f" and {len(newer) - 1} more" if len(newer) > 1 else ""
-        return f"{rel} is older than {first}{more} (src/, host/)"
-    return None
+        return (f"{rel} is older than {first}{more} (src/, host/)",
+                sorted(p.relative_to(tsdb.ROOT).as_posix() for p in newer))
+    return None, []
 
 
 def trap_table_problems():
@@ -290,22 +356,16 @@ def print_totals(funcs, entries, per_file=True):
     print(f"{'bytes of code':28} " + " ".join(f"{size[s]:13}" for s in tsdb.STATUSES))
 
 
-def tainted(funcs, status, library):
-    """Our functions (reimplemented, verified, replaced) that still reach original code: they declare
-    original_calls (the only way src/ may call original code, enforced by origcalls.py), or a direct
-    callee in the binary is one of ours that does. Callees we don't own are not followed: a replacement
-    reproduces those itself (STL, inlined helpers) unless it declares them. Virtual calls aren't call
-    edges, so this is a lower bound."""
-    ours = {r for r, e in status.items() if e["status"] in tsdb.OURS}
-    bad = {r for r in ours if status[r].get("original_calls")}
-    changed = True
-    while changed:
-        changed = False
-        for r in ours - bad:
-            if any(c in bad for c in funcs.get(r, {}).get("callees", []) if c != r):
-                bad.add(r)
-                changed = True
-    return bad
+def class_rows(funcs, library, done):
+    """(name, slot count, slots not done) of every class with game code in its vtables."""
+    rows = []
+    for c in tsdb.jsonl("classes.jsonl"):
+        slots = {s for vt in c.get("vftables", []) for s in vt.get("entries", []) if s in funcs}
+        if not slots - library:
+            continue  # pure interfaces (_purecall) and library classes
+        todo = slots - done
+        rows.append((c["name"], len(slots), todo))
+    return rows
 
 
 def class_lists(funcs, status, library, done, limit, group_missing=False):
@@ -313,14 +373,7 @@ def class_lists(funcs, status, library, done, limit, group_missing=False):
     limit (--classes) the complete classes and up to `limit` nearly complete ones. A missing slot that is a folded
     shared_vf_* body (unrelated classes share it) is marked "(folded)": it is verified once by its defining class, and
     hooked only when one class family references it (docs/verification.md)."""
-    import json
-    rows = []
-    for c in map(json.loads, open(tsdb.ROOT / "db/classes.jsonl", encoding="utf-8")):
-        slots = {s for vt in c.get("vftables", []) for s in vt.get("entries", []) if s in funcs}
-        if not slots - library:
-            continue  # pure interfaces (_purecall) and library classes
-        todo = slots - done
-        rows.append((c["name"], len(slots), todo))
+    rows = class_rows(funcs, library, done)
     complete = [r for r in rows if not r[2]]
     print(f"  classes with every virtual done: {len(complete):,} of {len(rows):,} with game code in"
           f" their vtables (constructors aren't in vtables, so not counted yet)")
@@ -348,6 +401,36 @@ def class_lists(funcs, status, library, done, limit, group_missing=False):
     print("  complete: " + ", ".join(sorted(r[0] for r in complete)))
 
 
+# The byte accounting is shared with tools/imagefree.py (tools/tsdb.py).
+covered_bytes = tsdb.covered_bytes
+third_party_entries = tsdb.third_party_entries
+
+
+def metrics_data(funcs, entries):
+    """`--metrics --json`: the same counts as the text report, exact, for tools/dashboard.py."""
+    status = {e["rva"]: e for _, e in entries}
+    library = tsdb.library_rvas()
+    verified = {r for r, e in status.items() if e["status"] == "verified"}
+    with_tail_calls(funcs)
+    done = tsdb.resolve_done(verified | library, funcs)
+    third = third_party_entries(library)
+    h = headline(funcs, status, library, third, dead_rvas())
+    rows = class_rows(funcs, library, done)
+    own = tsdb.ea_own_rvas(funcs, library, third)
+    return {"metric_version": tsdb.METRIC_VERSION,
+            "ea_total_bytes": h["total"],
+            "verified_bytes": tsdb.ea_covered_bytes(funcs, own, verified),
+            # EA's own verified functions: the count imagefree.py reports; the gross figure also counts library and
+            # third-party rows marked verified
+            "verified_fns": len(verified & own),
+            "verified_fns_gross": sum(1 for _, e in entries if e["status"] == "verified" and "absorbed_by" not in e),
+            "accounted_bytes": h["done"],
+            "recorded_dead_bytes": h["bands"]["dead"],
+            "recorded_dead_fns": h["dead_fns"],
+            "classes_done": sum(1 for r in rows if not r[2]),
+            "classes_total": len(rows)}
+
+
 def summary(funcs, status, list_rvas=True):
     """The roadmap's metrics (docs/roadmap.md): bytes, whole classes, the startup path."""
     library = tsdb.library_rvas()
@@ -357,7 +440,7 @@ def summary(funcs, status, list_rvas=True):
     done = tsdb.resolve_done(verified | library, funcs)
 
     def size(rvas):
-        return sum(funcs[r]["size"] for r in rvas if r in funcs)
+        return covered_bytes(funcs, rvas)
 
     total, lib = size(funcs), size(library)
     game = total - lib
@@ -367,13 +450,13 @@ def summary(funcs, status, list_rvas=True):
     third = set()
     sub = tsdb.ROOT / "db/subsystems.jsonl"
     if sub.exists():
-        third = {e["rva"] for e in tsdb.jsonl("subsystems.jsonl") if e["subsystem"] == "third-party"} - library
+        third = third_party_entries(library)
         own = game - size(third)
         print(f"  of which third-party code (db/subsystems.jsonl: open-source builds or dropped, not reimplemented; OpenSSL, the"
               f" HLSL compiler, crashpad...): {size(third):,} bytes; EA's own code: {own:,} bytes,"
               f" verified {size(verified - library - third):,} ({100 * size(verified - library - third) / own:.2f}%)")
     matched = {r for r in verified if status[r].get("verify") == "match"}
-    print(f"  verified by byte match (tools/matchcheck.py): {size(matched - library):,} bytes ({len(matched - library):,} functions);"
+    print(f"  verified by byte match (tools/archive/matchcheck.py): {size(matched - library):,} bytes ({len(matched - library):,} functions);"
           f" by differential test: {size(verified - matched - library):,} bytes")
     absorbed = {r for r, e in status.items() if "absorbed_by" in e}
     via_callers = {r for r, e in status.items() if e.get("in_effect") == "callers" and e["status"] in tsdb.OURS} - absorbed
@@ -384,10 +467,6 @@ def summary(funcs, status, list_rvas=True):
     print(f"  absorbed by a template of ours (original routines only a replaced reader's data table reaches; done, but not"
           f" verified bytes): {len(absorbed)} functions, {size(absorbed):,} bytes" + (f" ({', '.join(tests)})" if tests else ""))
     print_headline(funcs, status, library, third)
-    standalone = verified - tainted(funcs, status, library)
-    print(f"  verified, no known original calls (none declared in anything it reaches by direct calls;"
-          f" indirect calls and image-data dependencies not fully checked):"
-          f" {size(standalone - library):,} bytes ({len(standalone - library):,} functions)")
 
     class_lists(funcs, status, library, done, limit=None)
 
@@ -403,33 +482,43 @@ def summary(funcs, status, list_rvas=True):
           + f"), jump stubs and tiny leaves {size(line['other']):,}")
 
 
-def headline(funcs, status, library, third):
+def headline(funcs, status, library, third, dead=frozenset()):
     """"No longer needs decompiling" over EA's own code (docs/roadmap.md, Metrics): bytes per band
-    (tsdb.HEADLINE_BANDS), and what the figure leaves out."""
-    own = set(funcs) - set(library) - set(third)
-    bands = dict.fromkeys(tsdb.HEADLINE_BANDS, 0)
-    bare = 0
+    (tsdb.HEADLINE_BANDS), and what the figure leaves out. dead: the RVAs with a recorded dead proof (dead_rvas())."""
+    own = tsdb.ea_own_rvas(funcs, library, third)
+    members = {band: set() for band in tsdb.HEADLINE_BANDS}
+    bare = set()
     for r, e in status.items():
         if r in own:
             band = tsdb.headline_band(e)
             if band:
-                bands[band] += funcs[r]["size"]
+                members[band].add(r)
             elif e["status"] == "reimplemented":
-                bare += funcs[r]["size"]
-    total = sum(funcs[r]["size"] for r in own)
-    done = sum(bands.values())
-    return {"bands": bands, "done": done, "total": total, "bare_reimplemented": bare, "rest": total - done - bare,
-            "library": sum(funcs[r]["size"] for r in funcs if r in library),
-            "third_party": sum(funcs[r]["size"] for r in third if r in funcs and r not in library)}
+                bare.add(r)
+    members["dead"] = (set(dead) & own) - set(status)  # a function with an entry is that entry's
+    # Each byte once, as the verified measure counts them (covered_bytes).
+    bands = {band: covered_bytes(funcs, rvas) for band, rvas in members.items()}
+    total, done = covered_bytes(funcs, own), covered_bytes(funcs, set().union(*members.values()))
+    bare = covered_bytes(funcs, bare)
+    return {"bands": bands, "dead_fns": len(members["dead"]), "done": done, "total": total,
+            "bare_reimplemented": bare, "rest": total - done - bare,
+            "library": covered_bytes(funcs, set(library)),
+            "third_party": covered_bytes(funcs, set(third) - set(library))}
+
+
+def dead_rvas():
+    """The functions with a recorded dead proof (db/dead.jsonl)."""
+    return {e["rva"] for e in tsdb.dead_proofs()}
 
 
 def print_headline(funcs, status, library, third):
-    h = headline(funcs, status, library, third)
+    h = headline(funcs, status, library, third, dead_rvas())
     b = h["bands"]
+    dead = f"recorded dead {b['dead']:,} ({h['dead_fns']:,} functions)" if h["dead_fns"] else "recorded dead 0 (none recorded)"
     print(f"  no longer needs decompiling (decompilation work remaining, not image independence): {h['done']:,} bytes of"
           f" EA's own {h['total']:,} ({100 * h['done'] / max(1, h['total']):.2f}%): verified {b['verified']:,},"
-          f" absorbed {b['absorbed']:,}, replaced {b['replaced']:,}, dead proofs {b['dead']:,} (none recorded in status"
-          f" data), trace-verified {b['trace-verified']:,}")
+          f" absorbed {b['absorbed']:,}, replaced {b['replaced']:,}, {dead},"
+          f" trace-verified {b['trace-verified']:,}")
     print(f"    not counted: bare reimplemented {h['bare_reimplemented']:,}; everything else {h['rest']:,} (mapped, no entry,"
           f" deferred, handed on, unreached). Outside the denominator: library {h['library']:,},"
           f" third-party {h['third_party']:,}")
@@ -446,8 +535,7 @@ def with_tail_calls(funcs):
 def startup_roots():
     """(entry, roots): the entry point and the static initialisers (the CRT calls those through its _initterm
     tables, not by direct calls)."""
-    import pefile
-    pe = pefile.PE(str(tsdb.unpacked_exe()), fast_load=True)
+    pe = tsdb.open_image()
     entry = hex(pe.OPTIONAL_HEADER.AddressOfEntryPoint)
     return entry, [entry] + [e["rva"] for e in tsdb.jsonl("static-initializers.jsonl")]
 

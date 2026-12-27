@@ -10,6 +10,7 @@
 // reached from the creator's tail jump) and the destructor 0x85c00f are the only code storing the vtables (the
 // constructor stores the bases' 0xe48154 / 0xe48188 first), so with the creator hooked every object carries ours.
 #include "gz/cGZScriptTerp.h" // cGZArray
+#include "gz/cIGZBuffer.h"     // cGZPoint, cGZRect
 #include "gz/cIGZUnknown.h"
 
 #include <cstddef>
@@ -18,20 +19,6 @@
 class cIGZScriptableControlSet;
 class cIGZString;
 
-// A point and a rectangle in window coordinates (the render face's hit test).
-struct cGZPoint {
-    int32_t x;
-    int32_t y;
-};
-struct cGZRect {
-    int32_t left;
-    int32_t top;
-    int32_t right;
-    int32_t bottom;
-    // 0x85c340 (thiscall, ret 4): the point is inside, the edges included.
-    bool Contains(const cGZPoint &point) const;
-};
-static_assert(sizeof(cGZRect) == 0x10, "cGZRect size");
 
 // cIGZScriptableControl (iid 0x1a356083): one control of a script (cGZLegacyControl's +0 face). The slots the set
 // calls; the others are the control's.
@@ -109,7 +96,8 @@ public:
     cGZScriptableControlSet(const cGZScriptableControlSet &) = delete;
     cGZScriptableControlSet &operator=(const cGZScriptableControlSet &) = delete;
 
-    // 0x85b2c9 (cdecl, the UIScript director's factory): a new set (null when new failed), not counted.
+    // 0x85b2c9 (cdecl, the UIScript director's factory): a new set, not counted (the original's null test after its
+    // allocation is moot in ours: new throws).
     static cIGZScriptableControlSet *__cdecl Create();
 
     // cIGZUnknown (+4 through the thunks 0x85c3d4, 0x85c07c, 0x85c3f3)

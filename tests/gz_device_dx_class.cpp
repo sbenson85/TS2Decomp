@@ -27,6 +27,7 @@
 #include "code_patch.h"
 #include "d3dfx.h"
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "gz/GraphicServices.h"
 #include "free_recorder.h"
 #include "gz_registry_fx.h"
@@ -230,10 +231,6 @@ struct Script {
     unsigned creates = 0;
 } gScript;
 
-struct D3DThrow : nRZGraphic4::cD3DException {
-    int32_t hr;
-};
-
 void *__cdecl GameNew(size_t size) { return ::operator new(size); }
 void __cdecl GameDelete(void *p) { ::operator delete(p); }
 
@@ -256,21 +253,21 @@ void __fastcall StandStateDump(void *self, void *, void *stream) { drawfx::Note(
 void *__fastcall StandNewEnum(void *memory, void *, uint32_t adapter, void *device)
 {
     drawfx::Note("new enum", {adapter, drawfx::Norm(Word(device))});
-    if (gScript.c->throwAt == 1) throw D3DThrow{{nullptr}, int32_t(0x88760870)};
+    if (gScript.c->throwAt == 1) throw nRZGraphic4::cD3DException(int32_t(0x88760870));
     ::operator delete(memory);
     return &gEnum;
 }
 void *__fastcall StandNewManager(void *memory, void *, void *device)
 {
     drawfx::Note("new manager", drawfx::Norm(Word(device)));
-    if (gScript.c->throwAt == 2) throw D3DThrow{{nullptr}, int32_t(0x8876086c)};
+    if (gScript.c->throwAt == 2) throw nRZGraphic4::cD3DException(int32_t(0x8876086c));
     ::operator delete(memory);
     return gManagerBlock;
 }
 void *__fastcall StandNewState(void *memory, void *, void *device, void *deviceEnum)
 {
     drawfx::Note("new state", {drawfx::Norm(Word(device)), drawfx::Norm(Word(deviceEnum))});
-    if (gScript.c->throwAt == 3) throw D3DThrow{{nullptr}, int32_t(0x80004005)};
+    if (gScript.c->throwAt == 3) throw nRZGraphic4::cD3DException(int32_t(0x80004005));
     ::operator delete(memory);
     return gStateBlock;
 }
@@ -325,7 +322,7 @@ uint32_t ListenerOnEvent(drawfx::Fake &, const uint32_t *a)
     // A frame's render-scene listener may fail with a Direct3D exception (the frame's catch takes it).
     if (a[0] == kHeardAs[1] && gScript.c->sceneThrow && body->mCode == gScript.c->sceneThrow - 1) {
         drawfx::Note("scene thrown", gScript.c->sceneHr);
-        throw D3DThrow{{nullptr}, int32_t(gScript.c->sceneHr)};
+        throw nRZGraphic4::cD3DException(int32_t(gScript.c->sceneHr));
     }
     return 0;
 }
@@ -410,7 +407,7 @@ struct StandIns {
     shape::StandIn newState{0x17c490, &cDeviceStateDXAdapters::Construct, &StandNewState};
     shape::StandIn formats{0x18acd0, &nGZGraphic4::GetPixelFormatsManagerCached, &StandFormats};
     shape::StandIn releaseAll{0x17bb80, &cDeviceResourceManagerDX::ReleaseAll, &StandReleaseAll};
-    shape::StandIn framework{0x1ae18d, &::GetDirectorFrameworkObject, &StandFramework};
+    shape::StandIn framework{0x1ae18d, &::GZCOM, &StandFramework};
     shape::StandIn flush{0x17cdf0, &cDeviceStateDX::Flush, &StandFlush};
     shape::StandIn markTargets{0x17ec40, &cDeviceStateDX::MarkTargetsDirty, &StandMarkTargets};
     shape::StandIn setTarget{0x180050, &cDeviceStateDX::SetBackBufferTarget, &StandSetTarget};
@@ -439,17 +436,17 @@ void SeedCase(std::mt19937 &gen, Case &c, uint32_t op)
     d->mDevice = Pick(gen, 5) ? nullptr : reinterpret_cast<IDirect3DDevice9 *>(&gDevice);
     // The drawing slots assume a device (the original calls through +0x38 unchecked): their callers draw only then.
     if (op >= kProcessVertices && op <= kDrawIndexed) d->mDevice = reinterpret_cast<IDirect3DDevice9 *>(&gDevice);
-    d->mDeviceEnum = reinterpret_cast<cIGZUnknown *>(&gEnum);
+    d->mDeviceEnum = reinterpret_cast<cIDeviceEnum *>(&gEnum);
     d->mResourceManager = reinterpret_cast<cDeviceResourceManagerDX *>(gManagerBlock);
     d->mState = reinterpret_cast<cDeviceStateDX *>(gStateBlock);
     d->mDisplayMonitor = Pick(gen, 4) ? nullptr : reinterpret_cast<cIGZUnknown *>(&gMonitor);
     d->mSwapChainCount = gen() % 4;
     for (unsigned i = 0; i < 3; ++i)
-        d->mSwapChains[i] = i < d->mSwapChainCount || Pick(gen, 3) ? reinterpret_cast<cIGZUnknown *>(&gChain[i]) : nullptr;
-    if (op == kOnResize || op == kGetBackBuffer) d->mSwapChains[0] = reinterpret_cast<cIGZUnknown *>(&gChain[0]);
+        d->mSwapChains[i] = i < d->mSwapChainCount || Pick(gen, 3) ? reinterpret_cast<cISurfaceDX *>(&gChain[i]) : nullptr;
+    if (op == kOnResize || op == kGetBackBuffer) d->mSwapChains[0] = reinterpret_cast<cISurfaceDX *>(&gChain[0]);
     if (op == kGetBackBuffer)
-        for (unsigned i = 0; i < 3; ++i) d->mSwapChains[i] = reinterpret_cast<cIGZUnknown *>(&gChain[i]);
-    d->mTargetProvider = Pick(gen, 4) && op != kGetProviderSurface ? nullptr : reinterpret_cast<cIGZUnknown *>(&gProvider);
+        for (unsigned i = 0; i < 3; ++i) d->mSwapChains[i] = reinterpret_cast<cISurfaceDX *>(&gChain[i]);
+    d->mTargetProvider = Pick(gen, 4) && op != kGetProviderSurface ? nullptr : reinterpret_cast<cISurfaceDX *>(&gProvider);
     d->mGpuQuery = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DQuery9 *>(&gQuery);
     d->mSyncSurface = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DSurface9 *>(&gSync);
     d->mProbeTexture = Pick(gen, 2) ? nullptr : reinterpret_cast<IDirect3DTexture9 *>(&gProbe);
@@ -459,11 +456,11 @@ void SeedCase(std::mt19937 &gen, Case &c, uint32_t op)
     d->mDeviceLost = Pick(gen, 3);
     d->mDeviceFailed = Pick(gen, 6);
     d->mReleased = Pick(gen, 6);
-    d->mByte74 = Pick(gen, 3);
+    d->mDriverErrorRetried = Pick(gen, 3);
     d->mCreationBlocked = Pick(gen, 3);
     if (op == kInit) {
         // As 0x159410 makes it: just constructed (the enumeration, manager and state are what Init makes).
-        d->mDeviceEnum = Pick(gen, 3) ? reinterpret_cast<cIGZUnknown *>(&gEnum) : nullptr;
+        d->mDeviceEnum = Pick(gen, 3) ? reinterpret_cast<cIDeviceEnum *>(&gEnum) : nullptr;
         d->mResourceManager = nullptr;
         d->mState = nullptr;
     }
@@ -517,6 +514,15 @@ void SeedCase(std::mt19937 &gen, Case &c, uint32_t op)
     c.vbFace = !Pick(gen, 4);
     c.declFace = !Pick(gen, 4);
     for (bool &b : c.targetFaces) b = !Pick(gen, 4);
+    // Narrowed (docs/verification.md): the game's render targets are surfaces (cSurfaceDX), which always answer their
+    // IDirect3DSurface9 face, so the first target given answers here. The original hands its colour pointer to the
+    // driver as a surface when it does not, which ours does not reproduce (the ORIGINAL-BUG note in
+    // cDeviceDX::ClearTargets). A later target that does not answer (the previous answer reused) is still covered.
+    for (unsigned i = 0; i < 4; ++i)
+        if (c.data.targets[2 + i]) {
+            c.targetFaces[i] = true;
+            break;
+        }
     c.depthFace = !Pick(gen, 4);
     c.throwAt = op == kInit && Pick(gen, 3) ? 1 + gen() % 3 : 0;
     c.sceneThrow = op == kOnCanvas && Pick(gen, 4) ? 1 + gen() % 3 : 0;
@@ -744,12 +750,14 @@ void RunOriginal(difftest::Context &ctx, const Case &c)
         nGZEvent::cEventAttribute r;
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         At<void *(__thiscall *)(void *, nGZEvent::cEventAttribute *, uint32_t)>(ctx, 0x167750)(self, &r, ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kGetters: {
         const uint32_t rvas[] = {0x1674b0, 0x1674c0, 0x1674d0, 0x145520, 0x1694c0};
         for (uint32_t rva : rvas) drawfx::Note("get", Norm(At<P>(ctx, rva)(self)));
+        // The folded getter 0x1674b0 also fills slots 16, 44 and 45 (ours are their own functions).
+        for (int i = 0; i < 3; ++i) drawfx::Note("get", Norm(At<P>(ctx, 0x1674b0)(self)));
         const uint32_t bools[] = {0x16a800, 0x169ef0, 0x169ed0, 0x169eb0};
         for (uint32_t rva : bools) drawfx::Note("is", At<B>(ctx, rva)(self));
         drawfx::Note("chains", At<uint32_t(__thiscall *)(void *)>(ctx, 0x169f60)(self));
@@ -839,16 +847,20 @@ void RunOurs(const Case &c)
     case kEventAttribute: {
         const uint32_t ids[] = {kRegistryIds[0], kRegistryIds[1], kRegistryIds[2], a[1]};
         const nGZEvent::cEventAttribute r = d->GetEventAttribute(ids[a[0] % 4]);
-        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mWord08, r.mWord0C, r.mWord10, r.mWord14});
+        drawfx::Note("attribute", {r.mId, Word(r.mName), r.mCount, r.mTypeId, r.mKind, r.mDataSize});
         break;
     }
     case kGetters: {
-        // Each body once, through one of the slots that hold it, by slot index as game code calls them.
+        // Each body once, through one of the slots that hold it, by slot index as game code calls them (0x1674b0 through
+        // each of its four slots, which are separate functions of ours).
         drawfx::Note("get", Norm(RawSlot<15, void *>(d)));
         drawfx::Note("get", Norm(RawSlot<18, void *>(d)));
         drawfx::Note("get", Norm(RawSlot<19, void *>(d)));
         drawfx::Note("get", Norm(RawSlot<42, void *>(d)));
         drawfx::Note("get", Norm(RawSlot<48, void *>(d)));
+        drawfx::Note("get", Norm(RawSlot<16, void *>(d)));
+        drawfx::Note("get", Norm(RawSlot<44, void *>(d)));
+        drawfx::Note("get", Norm(RawSlot<45, void *>(d)));
         drawfx::Note("is", RawSlot<34, bool>(d));
         drawfx::Note("is", RawSlot<35, bool>(d));
         drawfx::Note("is", RawSlot<36, bool>(d));
@@ -948,7 +960,7 @@ template <class Run> Result Side(const Case &c, d3dfx::ErrorLog &errors, impfx::
             run();
         } catch (const cError &e) {
             char text[48];
-            std::snprintf(text, sizeof(text), "cError vt %d code %d", e.mVTable == GameAddress<void>(0xd9cd70), e.mCode);
+            std::snprintf(text, sizeof(text), "cError vt %d code %d", vtpair::IsTable(vtpair::WordAt(&e), cError::kVTable), e.mCode);
             thrown = text;
         }
         counter.Stop();

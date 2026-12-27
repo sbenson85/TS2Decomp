@@ -13,6 +13,8 @@
 #include "game/original.h"
 #include "game/vtable.h"
 #include "gz/GraphicServices.h"
+#include "gz/cVertexArrayDX.h"
+#include "ifaces/cIStringPool.h"
 #include "gz/cVertexFormat.h"
 #include "rz/StaticGetters.h"
 #include "rz/StaticGetters2.h"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include "ifaces/cIGZCOM.h"
 
 namespace nGZSceneGraph {
 
@@ -41,19 +44,18 @@ constexpr uint32_t kBoneIndices = 0xfbd70111;
 constexpr uint32_t kBoneWeights = 0x3bd70105;
 constexpr uint32_t kDeclarationNone = 6; // the "no such element" type FindElementAny answers
 
-uint32_t Word(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
 // 0xaed300: a name's pool cell, empty (0xffffffff) for a null or empty text.
 void OpenNameCell(ServiceCell &cell, const char *name)
 {
     if (name && *name)
-        cell.Open(Word(name), 0);
+        cell.Open(name, 0);
     else
         cell.mValue = 0xffffffff;
 }
 
+
 // 0xaeb6f0: a cell copied through the pool (slot 6 of the cached object), unconditionally.
-void PoolCopy(uint32_t value) { RawSlot<6>(GetCachedObjectB(), value); }
+void PoolCopy(uint32_t value) { As<ifaces::cIStringPool>(GetCachedObjectB())->AddRefHandle(value); }
 
 cGeometryNodeCell CopyCell(const cGeometryNodeCell &other)
 {
@@ -78,6 +80,9 @@ template <class T> struct RangeHolder {
     }
 };
 
+constexpr float kMax = 3.402823466e+38f; // FLT_MAX
+constexpr nGZCompGeom::BoundBox kEmptyBox = {{kMax, kMax, kMax}, {-kMax, -kMax, -kMax}};
+
 // ---- shared helpers (ours) -------------------------------------------------------------------------------------------
 
 // 0xaee030 (src/sg/cIndexedIterator.cpp).
@@ -90,17 +95,15 @@ cGeometryElementHeader *ElementHeader(cGeometryElementHeader *out, Container *c,
 bool KnownIdentity(uint32_t identity) { return IsKnownVertexElement(identity); }
 
 // 0x19d4a0 (ours: nGZCompGeom::BoundBox::Extend).
-void GrowBox(void *box, const nGZCompGeom::Vec3 *point) { static_cast<nGZCompGeom::BoundBox *>(box)->Extend(*point); }
+void GrowBox(nGZCompGeom::BoundBox &box, const nGZCompGeom::Vec3 &point) { box.Extend(point); }
 
-void RigidInvert(void *transform) { static_cast<nGZCompGeom::RigidTransform3 *>(transform)->Invert(); } // 0x19cd80 (ours; eax-ignored: our own helper, the caller discards the result)
+void RigidInvert(nGZCompGeom::RigidTransform3 &transform) { transform.Invert(); } // 0x19cd80 (ours; eax-ignored: our own helper, the caller discards the result)
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------
 
 cIVertexFormatsManager *Formats() { return static_cast<cIVertexFormatsManager *>(nGZGraphic4::GetVertexFormatsManagerCached()); }
 
 cIVertexFormat *FormatOf(const cGeometryNodeRefRecord &record) { return static_cast<cIVertexFormat *>(record.mRef.mPtr); }
-
-cIVertexFormat *FormatAt(uint32_t word) { return reinterpret_cast<cIVertexFormat *>(static_cast<uintptr_t>(word)); }
 
 // The stream sizes of the stream count's first and second stream (0 when there is none).
 uint32_t StreamSizeOrZero(cIVertexFormat *format, uint32_t stream)
@@ -128,36 +131,35 @@ void InsertSubset(std::multimap<cGeometryNodeCell, uint32_t, cGeometryNodeCellLe
     subsets.emplace(std::move(key), index);
 }
 
-float AsFloat(uint32_t bits)
-{
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
+// An axis is inverted when its maximum is below its minimum.
+bool Inverted(float mn, float mx) { return mx <= mn && mn != mx; }
 
-// An inverted box (a maximum below the minimum on an axis) is zeroed: min at `words`, max three words on.
-void ZeroInvertedBox(uint32_t *minWords, uint32_t *maxWords)
+// An inverted box (on any axis) is zeroed.
+void ZeroInvertedBox(nGZCompGeom::BoundBox &box)
 {
-    bool inverted = false;
-    for (int axis = 0; axis < 3; ++axis) {
-        const float mn = AsFloat(minWords[axis]);
-        const float mx = AsFloat(maxWords[axis]);
-        if (mx <= mn && mn != mx) inverted = true;
-    }
-    if (inverted)
-        for (int axis = 0; axis < 3; ++axis) minWords[axis] = maxWords[axis] = 0;
+    if (Inverted(box.min.x, box.max.x) || Inverted(box.min.y, box.max.y) || Inverted(box.min.z, box.max.z)) box = {};
 }
 
 } // namespace
 
-// 0xa3db00: growth of the element list copies an element.
+// 0xa3db00 (and identical second copy 0x2ec520): growth of the element list copies an element.
 cGeometryNodeElement::cGeometryNodeElement(const cGeometryNodeElement &other)
-    : mPrepared(other.mPrepared), mPad36(other.mPad36), mName(CopyCell(other.mName)), mWord3c(other.mWord3c),
-      mIndices(other.mIndices), mWord4c(other.mWord4c), mWord50(other.mWord50)
+    : mPrepared(other.mPrepared), mUnidentified36(other.mUnidentified36), mName(CopyCell(other.mName)), mGroup(other.mGroup),
+      mIndices(other.mIndices), mPrimitiveType(other.mPrimitiveType), mFirstIndex(other.mFirstIndex)
 {
-    for (int i = 0; i < 13; ++i) mWords[i] = other.mWords[i];
+    mVertexCount = other.mVertexCount;
+    mPrimitiveCount = other.mPrimitiveCount;
+    mDrawOrder = other.mDrawOrder;
+    mVertexFormat = other.mVertexFormat;
+    mBoneCount = other.mBoneCount;
+    mBoneIndices = other.mBoneIndices;
+    mNamePairCount = other.mNamePairCount;
+    mBox = other.mBox;
     for (int i = 0; i < 6; ++i) mRefs[i] = other.mRefs[i];
-    for (int i = 0; i < 4; ++i) mTail[i] = other.mTail[i];
+    mBaseVertex = other.mBaseVertex;
+    mStateBlockBaseVertex = other.mStateBlockBaseVertex;
+    mStride0 = other.mStride0;
+    mStride1 = other.mStride1;
 }
 
 void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
@@ -219,7 +221,7 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                     cVertexElement found;
                     format->FindElementAny(&found, kPosition, 0);
                     if (found.type == 2) {
-                        record.mWords[0] = header.mReferencedSize;
+                        record.mVertexCount = header.mReferencedSize;
                         const uint32_t size0 = StreamSizeOrZero(format, 0);
                         const uint32_t size1 = StreamSizeOrZero(format, 1);
                         if (size0 != 0 && static_cast<int32_t>(total0) % static_cast<int32_t>(size0) != 0)
@@ -230,14 +232,14 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                         const uint32_t base0 = total0 / size0;
                         const uint32_t base1 = size1 ? total1 / size1 : 0;
                         if (static_cast<int32_t>(base0) < static_cast<int32_t>(base1)) {
-                            record.mWords[1] = base1;
+                            record.mBaseVertex = base1;
                             total0 = size0 * base1;
                         } else {
-                            record.mWords[1] = base0;
+                            record.mBaseVertex = base0;
                             if (size1) total1 = size1 * base0;
                         }
-                        total0 += size0 * record.mWords[0];
-                        total1 += size1 * record.mWords[0];
+                        total0 += size0 * record.mVertexCount;
+                        total1 += size1 * record.mVertexCount;
                     } else {
                         record.mRef.Reset();
                     }
@@ -268,33 +270,33 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                 }
                 cGeometryNodeElement &el = mElements.back();
                 if (info.mPrimType == 0) {
-                    el.mWord4c = 1;
-                    el.mWords[1] = static_cast<uint32_t>(static_cast<int32_t>(info.mIndexCount) / 2);
+                    el.mPrimitiveType = 1;
+                    el.mPrimitiveCount = static_cast<uint32_t>(static_cast<int32_t>(info.mIndexCount) / 2);
                 } else {
-                    el.mWord4c = 3;
-                    el.mWords[1] = static_cast<uint32_t>(static_cast<int32_t>(info.mIndexCount) / 3);
+                    el.mPrimitiveType = 3;
+                    el.mPrimitiveCount = static_cast<uint32_t>(static_cast<int32_t>(info.mIndexCount) / 3);
                 }
-                el.mWords[0] = 0;
-                el.mWords[2] = static_cast<uint32_t>(info.mWord10);
-                el.mWords[3] = Word(record.mRef.mPtr);
-                el.mWords[4] = 0;
-                el.mWords[5] = 0;
-                el.mWords[6] = 0;
+                el.mVertexCount = 0;
+                el.mDrawOrder = static_cast<uint32_t>(info.mDrawOrder);
+                el.mVertexFormat = FormatOf(record);
+                el.mBoneCount = 0;
+                el.mBoneIndices = nullptr;
+                el.mNamePairCount = 0;
                 el.mPrepared = 0;
                 {
                     cGeometryNodeCell second;
                     OpenNameCell(second.mCell, info.mName);
                     el.mName.mCell.Assign(&second.mCell.mValue);
                 }
-                el.mWord3c = g;
-                el.mWord50 = runIndex;
-                el.mTail[0] = record.mWords[1];
+                el.mGroup = g;
+                el.mFirstIndex = runIndex;
+                el.mBaseVertex = record.mBaseVertex;
                 cIVertexFormat *const format = FormatOf(record);
-                el.mTail[2] = StreamSizeOrZero(format, 0);
-                el.mTail[3] = StreamSizeOrZero(format, 1);
+                el.mStride0 = StreamSizeOrZero(format, 0);
+                el.mStride1 = StreamSizeOrZero(format, 1);
 
                 if (info.mBoneCount != 0) {
-                    el.mWords[4] = info.mBoneCount;
+                    el.mBoneCount = info.mBoneCount;
                     el.mIndices.reserve(info.mBoneCount);
                     RangeHolder<uint16_t> bones;
                     c->GetGroupBones(&bones.r, g);
@@ -303,14 +305,14 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                         if (bone < transformCount)
                             el.mIndices.push_back(bone);
                         else
-                            el.mWords[4] -= 1;
+                            el.mBoneCount -= 1;
                         bones.r.mCurrent->Next();
                     }
                 }
 
                 cVertexElement tangents;
                 format->FindElementAny(&tangents, 0xdcf2cfdc, 0);
-                if (tangents.type != kDeclarationNone) el.mWords[6] = c->CountNamePairs();
+                if (tangents.type != kDeclarationNone) el.mNamePairCount = c->CountNamePairs();
                 runIndex += info.mIndexCount;
             }
             ++g;
@@ -328,8 +330,8 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
             FormatOf(record)->FindElementAny(&b, kTangent, 0);
             FormatOf(record)->FindElementAny(&d, kBinormal, 0);
             if (a.type != kDeclarationNone || b.type != kDeclarationNone || d.type != kDeclarationNone) {
-                vertexCount += record.mWords[0];
-                extraCount += record.mWords[0] * 2;
+                vertexCount += record.mVertexCount;
+                extraCount += record.mVertexCount * 2;
             }
         }
         if (extraCount != 0 && vertexCount != 0) {
@@ -352,9 +354,9 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
             {
                 cGeometryNodeRefRecord record;
                 record.mRef.mPtr = vizFormat.mPtr; // counted by the copy the push makes
-                record.mWords[0] = extraCount;
-                record.mWords[1] = vizBase;
-                record.mWords[2] = 0;
+                record.mVertexCount = extraCount;
+                record.mBaseVertex = vizBase;
+                record.mStream1Start = 0;
                 mRecords.push_back(record);
                 record.mRef.mPtr = nullptr;
             }
@@ -362,17 +364,17 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
 
             {
                 cGeometryNodeElement tmpl;
-                tmpl.mWords[0] = extraCount;
-                tmpl.mWords[1] = vertexCount;
-                tmpl.mWords[2] = 0;
-                tmpl.mWords[3] = Word(vizFormat.mPtr);
-                tmpl.mWord3c = 0xffffffff;
-                tmpl.mWord4c = 1;
-                tmpl.mWord50 = runIndex;
-                tmpl.mTail[0] = vizBase;
-                tmpl.mTail[1] = 0; // ORIGINAL-BUG: never written (stack garbage in the original)
-                tmpl.mTail[2] = stride;
-                tmpl.mTail[3] = 0;
+                tmpl.mVertexCount = extraCount;
+                tmpl.mPrimitiveCount = vertexCount;
+                tmpl.mDrawOrder = 0;
+                tmpl.mVertexFormat = static_cast<cIVertexFormat *>(vizFormat.mPtr);
+                tmpl.mGroup = 0xffffffff;
+                tmpl.mPrimitiveType = 1;
+                tmpl.mFirstIndex = runIndex;
+                tmpl.mBaseVertex = vizBase;
+                tmpl.mStateBlockBaseVertex = 0; // ORIGINAL-BUG: never written (stack garbage in the original)
+                tmpl.mStride0 = stride;
+                tmpl.mStride1 = 0;
                 static const char *const kNames[3] = {"@@VisualizeNormals@@", "@@VisualizeTangents@@",
                                                       "@@VisualizeBinormals@@"};
                 for (const char *text : kNames) {
@@ -397,20 +399,20 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
     uint8_t *p0 = nullptr;
     uint8_t *p1 = nullptr;
     if (device && runIndex != 0) {
-        void *director = GetDirectorFrameworkObject();
-        mRefBC.Reset();
-        RawSlot<3>(director, 0x3bffec52u, 0xfbffec42u, reinterpret_cast<void **>(&mRefBC.mPtr));
-        if (!RawSlot<20, bool>(mRefBC.mPtr, static_cast<void *>(device), total0, 3u))
+        cIGZCOM *director = GZCOM();
+        mVertexArray.Reset();
+        director->GetClassObject(0x3bffec52u, 0xfbffec42u, reinterpret_cast<void **>(&mVertexArray.mPtr));
+        if (!As<nGZGraphic4::cIStaticVertexArray>(mVertexArray.mPtr)->Create(device, total0, 3u))
             throw static_cast<const char *>("Failed initialization of vertex component array!");
-        mRefC0.Reset();
+        mSecondStreamArray.Reset();
         if (total1 != 0) {
-            director = GetDirectorFrameworkObject();
-            RawSlot<3>(director, 0x3bffec52u, 0xfbffec42u, reinterpret_cast<void **>(&mRefC0.mPtr));
-            if (!RawSlot<20, bool>(mRefC0.mPtr, static_cast<void *>(device), total1, 2u))
+            director = GZCOM();
+            director->GetClassObject(0x3bffec52u, 0xfbffec42u, reinterpret_cast<void **>(&mSecondStreamArray.mPtr));
+            if (!As<nGZGraphic4::cIStaticVertexArray>(mSecondStreamArray.mPtr)->Create(device, total1, 2u))
                 throw static_cast<const char *>("Failed initialization of vertex component array!");
         }
-        p0 = RawSlot<15, uint8_t *>(mRefBC.mPtr, 2u, 0u, 0u);
-        if (mRefC0.mPtr) p1 = RawSlot<15, uint8_t *>(mRefC0.mPtr, 2u, 0u, 0u);
+        p0 = static_cast<uint8_t *>(As<nGZGraphic4::cIStaticVertexArray>(mVertexArray.mPtr)->Lock(2, 0, 0));
+        if (mSecondStreamArray.mPtr) p1 = static_cast<uint8_t *>(As<nGZGraphic4::cIStaticVertexArray>(mSecondStreamArray.mPtr)->Lock(2, 0, 0));
 
         const uint32_t again = c->CountLinkages();
         for (uint32_t i = 0; i < again; ++i) {
@@ -430,7 +432,7 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                                           : 0;
                 const uint32_t offset = format->GetElementOffset(slot.stream, slot.position);
                 uint8_t *const base = slot.stream == 0 ? p0 : p1;
-                uint8_t *const dest = base + record.mWords[1] * size + offset;
+                uint8_t *const dest = base + record.mBaseVertex * size + offset;
                 switch (hdr.mBlockFormat) {
                 case 0: {
                     RangeHolder<float> r;
@@ -471,12 +473,12 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
     // ---- the index buffer ----
     uint8_t *indexPtr = nullptr;
     if (device && runIndex != 0) {
-        void *const director = GetDirectorFrameworkObject();
-        mRefB8.Reset();
-        RawSlot<3>(director, 0x9bfff0eau, 0xdbfff0deu, reinterpret_cast<void **>(&mRefB8.mPtr));
-        if (!RawSlot<20, bool>(mRefB8.mPtr, static_cast<void *>(device), runIndex * 2, 3u))
+        cIGZCOM *const director = GZCOM();
+        mIndexArray.Reset();
+        director->GetClassObject(0x9bfff0eau, 0xdbfff0deu, reinterpret_cast<void **>(&mIndexArray.mPtr));
+        if (!As<nGZGraphic4::cIStaticVertexArray>(mIndexArray.mPtr)->Create(device, runIndex * 2, 3u))
             throw static_cast<const char *>("Failed initialization of vertex index array!\n");
-        indexPtr = RawSlot<15, uint8_t *>(mRefB8.mPtr, 2u, 0u, 0u);
+        indexPtr = static_cast<uint8_t *>(As<nGZGraphic4::cIStaticVertexArray>(mIndexArray.mPtr)->Lock(2, 0, 0));
     }
 
     // ---- the visualization vertices ----
@@ -484,12 +486,12 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
         const cGeometryNodeRefRecord &vizRecord = mRecords.back();
         cIVertexFormat *const vf = FormatOf(vizRecord);
         const uint32_t vstride = vf->GetStreamSize(0);
-        uint8_t *vptr = p0 + vizRecord.mWords[1] * vstride;
+        uint8_t *vptr = p0 + vizRecord.mBaseVertex * vstride;
         const uint32_t offPos = vf->GetOffsetAny(kPosition, 0);
         const uint32_t offNormal = vf->GetOffsetAny(kNormal, 0);
         const uint32_t offTangent = vf->GetOffsetAny(kTangent, 0);
         const uint32_t offBinormal = vf->GetOffsetAny(kBinormal, 0);
-        uint8_t *ip = indexPtr + mElements.back().mWord50 * 2;
+        uint8_t *ip = indexPtr + mElements.back().mFirstIndex * 2;
         uint16_t k = 0;
         for (size_t r = 0; r + 1 < mRecords.size(); ++r) {
             const cGeometryNodeRefRecord &record = mRecords[r];
@@ -505,14 +507,14 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
             const bool hasB = eb.type != kDeclarationNone;
             if (!(hasN || hasT || hasB)) continue;
             const uint32_t srcStride = format->GetStreamSize(0);
-            const uint32_t srcBase = record.mWords[1] * srcStride;
+            const uint32_t srcBase = record.mBaseVertex * srcStride;
             const uint32_t sPos = format->GetElementOffset(ep.stream, ep.position);
             const uint32_t sNormal = hasN ? format->GetElementOffset(en.stream, en.position) : 0;
             const uint32_t sTangent = hasT ? format->GetElementOffset(et.stream, et.position) : 0;
             const uint32_t sBinormal = hasB ? format->GetElementOffset(eb.stream, eb.position) : 0;
-            if (record.mWords[0] == 0) continue;
+            if (record.mVertexCount == 0) continue;
             const uint8_t *src = p0 + srcBase;
-            for (uint32_t v = 0; v < record.mWords[0]; ++v) {
+            for (uint32_t v = 0; v < record.mVertexCount; ++v) {
                 float pos[3], normal[3] = {}, tangent[3] = {}, binormal[3] = {};
                 std::memcpy(pos, src + sPos, 12);
                 if (hasN) std::memcpy(normal, src + sNormal, 12);
@@ -542,20 +544,19 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
     }
 
     // ---- the bounds ----
-    if (!mRecords24.empty()) mRecords24.clear();
-    mRenderInfo[5] = mRenderInfo[6] = mRenderInfo[7] = 0x7f7fffff;
-    mRenderInfo[8] = mRenderInfo[9] = mRenderInfo[10] = 0xff7fffff;
+    if (!mBoundingBoxes.empty()) mBoundingBoxes.clear();
+    mRenderInfo.mBox = kEmptyBox;
     const size_t elementCount = mElements.size();
     std::vector<uint32_t> baseVertex(elementCount);
     for (size_t ei = 0; ei < elementCount; ++ei) {
         cGeometryNodeElement &el = mElements[ei];
-        if (static_cast<int32_t>(el.mWord3c) < 0) {
-            for (int w = 0; w < 6; ++w) el.mWords[7 + w] = mRenderInfo[5 + w];
+        if (static_cast<int32_t>(el.mGroup) < 0) {
+            el.mBox = mRenderInfo.mBox;
             continue;
         }
-        el.mWords[5] = el.mIndices.empty() ? 0 : Word(el.mIndices.data());
+        el.mBoneIndices = el.mIndices.empty() ? nullptr : el.mIndices.data();
         RangeHolder<uint16_t> range;
-        c->GetGroupVertexIndices(&range.r, el.mWord3c);
+        c->GetGroupVertexIndices(&range.r, el.mGroup);
         int32_t lowest = 0x7fffffff, highest = 0;
         while (!range.r.mCurrent->IsEqual(range.r.mEnd)) {
             const int32_t a = range.r.mCurrent->Get() & 0xffff;
@@ -564,24 +565,22 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
             if (b > highest) highest = b;
             range.r.mCurrent->Next();
         }
-        el.mWords[0] = static_cast<uint32_t>(highest - lowest + 1);
-        el.mTail[0] += static_cast<uint32_t>(lowest);
+        el.mVertexCount = static_cast<uint32_t>(highest - lowest + 1);
+        el.mBaseVertex += static_cast<uint32_t>(lowest);
         baseVertex[ei] = static_cast<uint32_t>(lowest);
     }
 
     {
-        cGeometryNodeRecord24 empty = {{0x7f7fffff, 0x7f7fffff, 0x7f7fffff, 0xff7fffff, 0xff7fffff, 0xff7fffff}};
-        mRecords24.resize(std::max<uint32_t>(transformCount, 1), empty);
+        mBoundingBoxes.resize(std::max<uint32_t>(transformCount, 1), kEmptyBox);
     }
 
     for (size_t ei = 0; ei < elementCount; ++ei) {
         cGeometryNodeElement &el = mElements[ei];
         RangeHolder<uint16_t> range;
-        c->GetGroupVertexIndices(&range.r, el.mWord3c);
-        el.mWords[7] = el.mWords[8] = el.mWords[9] = 0x7f7fffff;
-        el.mWords[10] = el.mWords[11] = el.mWords[12] = 0xff7fffff;
+        c->GetGroupVertexIndices(&range.r, el.mGroup);
+        el.mBox = kEmptyBox;
         if (device && runIndex != 0) {
-            cIVertexFormat *const format = FormatAt(el.mWords[3]);
+            cIVertexFormat *const format = el.mVertexFormat;
             cVertexElement pos, bone, other;
             format->FindElementAny(&pos, kPosition, 0);
             format->FindElementAny(&bone, kBoneIndices, 0);
@@ -606,55 +605,57 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
                     const uint16_t narrow = static_cast<uint16_t>(relative);
                     std::memcpy(indexPtr, &narrow, 2);
                 }
-                const uint32_t vertex = (relative & 0xffff) + el.mTail[0];
-                const uint32_t posStride = pos.stream == 0 ? el.mTail[2] : el.mTail[3];
+                const uint32_t vertex = (relative & 0xffff) + el.mBaseVertex;
+                const uint32_t posStride = pos.stream == 0 ? el.mStride0 : el.mStride1;
                 const uint8_t *const posBase = pos.stream == 0 ? p0 : p1;
                 nGZCompGeom::Vec3 point;
                 std::memcpy(&point, posBase + posStride * vertex + posOffset, 12);
                 if (boneOffset == 0xffffffffu) {
-                    GrowBox(mRecords24.data(), &point);
+                    GrowBox(*mBoundingBoxes.data(), point);
                 } else {
-                    const uint32_t boneStride = bone.stream == 0 ? el.mTail[2] : el.mTail[3];
+                    const uint32_t boneStride = bone.stream == 0 ? el.mStride0 : el.mStride1;
                     const uint8_t *const boneBase = bone.stream == 0 ? p0 : p1;
                     uint32_t packed;
                     std::memcpy(&packed, boneBase + boneStride * vertex + boneOffset, 4);
                     const uint32_t b = packed & 0xff;
                     const uint32_t mapped = b < el.mIndices.size() ? el.mIndices[b] : 0;
-                    if (mapped < mRecords24.size()) {
+                    if (mapped < mBoundingBoxes.size()) {
                         cGeometryTransform transform;
                         c->GetTransform(&transform, mapped);
                         nGZCompGeom::Vec3 moved = point;
-                        reinterpret_cast<const nGZCompGeom::RigidTransform3 *>(&transform)->TransformPoint(&moved);
-                        GrowBox(&mRecords24[mapped], &moved);
+                        nGZCompGeom::RigidTransform3 frame;
+                        std::memcpy(&frame, &transform, sizeof frame);
+                        frame.TransformPoint(&moved);
+                        GrowBox(mBoundingBoxes[mapped], moved);
                     }
                 }
-                GrowBox(&mRenderInfo[5], &point);
-                GrowBox(&el.mWords[7], &point);
+                GrowBox(mRenderInfo.mBox, point);
+                GrowBox(el.mBox, point);
                 range.r.mCurrent->Next();
                 if (indexPtr) indexPtr += 2;
             }
         }
-        ZeroInvertedBox(&el.mWords[7], &el.mWords[10]);
+        ZeroInvertedBox(el.mBox);
     }
-    ZeroInvertedBox(&mRenderInfo[5], &mRenderInfo[8]);
+    ZeroInvertedBox(mRenderInfo.mBox);
 
     if (device && runIndex != 0) {
-        RawSlot<16, void>(mRefB8.mPtr);
-        RawSlot<16, void>(mRefBC.mPtr);
-        if (mRefC0.mPtr) RawSlot<16, void>(mRefC0.mPtr);
+        As<nGZGraphic4::cIStaticVertexArray>(mIndexArray.mPtr)->Unlock();
+        As<nGZGraphic4::cIStaticVertexArray>(mVertexArray.mPtr)->Unlock();
+        if (mSecondStreamArray.mPtr) As<nGZGraphic4::cIStaticVertexArray>(mSecondStreamArray.mPtr)->Unlock();
     }
 
     // ---- the transforms ----
     {
-        const cGeometryNodeRecord28 identity = {{0, 0, 0, 0, 0, 0, 0x3f800000}};
-        mRecordsF4.resize(transformCount, identity);
-        mRecords100.resize(transformCount, identity);
+        const cGeometryNodeRecord28 identity = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+        mTransforms.resize(transformCount, identity);
+        mInverseTransforms.resize(transformCount, identity);
         for (uint32_t i = 0; i < transformCount; ++i) {
             cGeometryTransform transform;
             c->GetTransform(&transform, i);
-            std::memcpy(&mRecordsF4[i], &transform, 28);
-            std::memcpy(&mRecords100[i], &mRecordsF4[i], 28);
-            RigidInvert(&mRecords100[i]);
+            std::memcpy(&mTransforms[i], &transform, 28);
+            std::memcpy(&mInverseTransforms[i], &mTransforms[i], 28);
+            RigidInvert(mInverseTransforms[i]);
         }
     }
 
@@ -699,15 +700,15 @@ void cGeometryNode::BuildGeometry(cIGeometryDataContainer *c)
     }
 
     // ---- what the node publishes ----
-    mBoundsInfo = static_cast<uint32_t>(mRecords24.size());
+    mBoundsInfo = static_cast<uint32_t>(mBoundingBoxes.size());
     mBoundsCount = static_cast<uint32_t>(mBounds.size());
-    if (!mRecords24.empty()) mWord94 = Word(mRecords24.data());
-    if (!mBounds.empty()) mBoundsData = Word(mBounds.data());
-    mRenderInfo[0] = static_cast<uint32_t>(mElements.size());
-    mRenderInfo[1] = static_cast<uint32_t>(mNamesA.size());
-    mRenderInfo[2] = static_cast<uint32_t>(mRecordsF4.size());
-    mRenderInfo[3] = mRecordsF4.empty() ? 0 : Word(mRecordsF4.data());
-    mRenderInfo[4] = mRecords100.empty() ? 0 : Word(mRecords100.data());
+    if (!mBoundingBoxes.empty()) mBoundsRecords = mBoundingBoxes.data();
+    if (!mBounds.empty()) PointBoundsDataAtList();
+    mRenderInfo.mElementCount = static_cast<uint32_t>(mElements.size());
+    mRenderInfo.mNameCount = static_cast<uint32_t>(mNamesA.size());
+    mRenderInfo.mTransformCount = static_cast<uint32_t>(mTransforms.size());
+    mRenderInfo.mTransforms = mTransforms.empty() ? nullptr : mTransforms.data();
+    mRenderInfo.mInverseTransforms = mInverseTransforms.empty() ? nullptr : mInverseTransforms.data();
 }
 
 void __fastcall cGeometryNodeAdapters::BuildGeometry(Self *self, void *, cIGeometryDataContainer *container)

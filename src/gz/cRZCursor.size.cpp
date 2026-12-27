@@ -1,11 +1,11 @@
 #include "gz/cRZCursor.h"
 
-#include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
 #include "ifaces/cIGZFrameWork.h"
 #include "ifaces/cIGZGraphicSystem.h"
 #include "rz/RZTextConvert.h"
+#include "rz/Singleton_20ddfb.h"
 
 #include <cstring>
 #include <new>
@@ -64,33 +64,36 @@ using GetDIBitsFn = int32_t(__stdcall *)(void *, void *, uint32_t, uint32_t, voi
 using ReleaseDCFn = int32_t(__stdcall *)(void *, void *);
 using DeleteObjectFn = int32_t(__stdcall *)(void *);
 using DestroyCursorFn = int32_t(__stdcall *)(void *);
-using LoadCursorFn = void *(__stdcall *)(void *, const char *);
+using LoadCursorFn = void *(__stdcall *)(void *, uintptr_t);
 using SetCursorFn = void *(__stdcall *)(void *);
 using ShowCursorFn = int32_t(__stdcall *)(int32_t);
 using GetCursorInfoFn = int32_t(__stdcall *)(CursorInfo *);
 
-void *LoadCursorFromFile(const char *path) { return ImportFunction<LoadCursorFromFileFn, 0xd9a4cc>()(path); }
+void *LoadCursorFromFile(const char *path) { return ImportSlot<LoadCursorFromFileFn, &ts2_rva_d9a4cc>()(path); }
 void *LoadImageFromFile(const char *path, uint32_t type, uint32_t flags)
 {
-    return ImportFunction<LoadImageFn, 0xd9a4c4>()(nullptr, path, type, 0, 0, flags);
+    return ImportSlot<LoadImageFn, &ts2_rva_d9a4c4>()(nullptr, path, type, 0, 0, flags);
 }
-bool GetIconInfo(void *icon, IconInfo *info) { return ImportFunction<GetIconInfoFn, 0xd9a584>()(icon, info) != 0; }
-void *GetScreenDC() { return ImportFunction<GetDCFn, 0xd9a518>()(nullptr); }
-bool GetObject(void *object, int32_t size, void *out) { return ImportFunction<GetObjectFn, 0xd9a098>()(object, size, out) != 0; }
+bool GetIconInfo(void *icon, IconInfo *info) { return ImportSlot<GetIconInfoFn, &ts2_rva_d9a584>()(icon, info) != 0; }
+void *GetScreenDC() { return ImportSlot<GetDCFn, &ts2_rva_d9a518>()(nullptr); }
+bool GetObject(void *handle, int32_t size, void *out)
+{
+    return ImportSlot<GetObjectFn, &ts2_rva_d9a098>()(handle, size, out) != 0;
+}
 bool GetDIBits(void *dc, void *bitmap, uint32_t lines, void *bits, BitmapInfoHeader *header)
 {
-    return ImportFunction<GetDIBitsFn, 0xd9a094>()(dc, bitmap, 0, lines, bits, header, 0) != 0;
+    return ImportSlot<GetDIBitsFn, &ts2_rva_d9a094>()(dc, bitmap, 0, lines, bits, header, 0) != 0;
 }
-void ReleaseScreenDC(void *dc) { ImportFunction<ReleaseDCFn, 0xd9a514>()(nullptr, dc); }
-void DeleteObject(void *object) { ImportFunction<DeleteObjectFn, 0xd9a0a8>()(object); }
-void DestroyCursor(void *cursor) { ImportFunction<DestroyCursorFn, 0xd9a5ac>()(cursor); }
+void ReleaseScreenDC(void *dc) { ImportSlot<ReleaseDCFn, &ts2_rva_d9a514>()(nullptr, dc); }
+void DeleteObject(void *handle) { ImportSlot<DeleteObjectFn, &ts2_rva_d9a0a8>()(handle); }
+void DestroyCursor(void *cursor) { ImportSlot<DestroyCursorFn, &ts2_rva_d9a5ac>()(cursor); }
 void *LoadSystemCursor(uint32_t id)
 {
-    return ImportFunction<LoadCursorFn, 0xd9a4c0>()(nullptr, reinterpret_cast<const char *>(uintptr_t(id)));
+    return ImportSlot<LoadCursorFn, &ts2_rva_d9a4c0>()(nullptr, uintptr_t(id));
 }
-void SetSystemCursor(void *cursor) { ImportFunction<SetCursorFn, 0xd9a5b0>()(cursor); }
-int32_t ShowSystemCursor(bool show) { return ImportFunction<ShowCursorFn, 0xd9a4b0>()(show ? 1 : 0); }
-bool GetCursorInfo(CursorInfo *info) { return ImportFunction<GetCursorInfoFn, 0xd9a4d4>()(info) != 0; }
+void SetSystemCursor(void *cursor) { ImportSlot<SetCursorFn, &ts2_rva_d9a5b0>()(cursor); }
+int32_t ShowSystemCursor(bool show) { return ImportSlot<ShowCursorFn, &ts2_rva_d9a4b0>()(show ? 1 : 0); }
+bool GetCursorInfo(CursorInfo *info) { return ImportSlot<GetCursorInfoFn, &ts2_rva_d9a4d4>()(info) != 0; }
 
 constexpr uint32_t kUnknownIid = 1;
 
@@ -146,17 +149,6 @@ uint32_t SystemCursorId(uint32_t kind)
     }
 }
 
-// A cRZString on the stack, built and destroyed by the hook-shaped members.
-struct LocalString {
-    union {
-        cRZString s;
-    };
-    LocalString() { s.Construct(); }
-    ~LocalString() { s.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
-
 } // namespace
 
 // ---- the graphics system helpers ----
@@ -164,8 +156,8 @@ struct LocalString {
 ScopedRef *AcquireGraphicSystem(ScopedRef *ref)
 {
     ref->mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(kGraphicSystemServiceId, kGraphicSystemIid, &ref->mObject);
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(kGraphicSystemServiceId, kGraphicSystemIid, &ref->mObject);
     return ref;
 }
 
@@ -189,7 +181,7 @@ cRZCursor::cRZCursor()
     : mRefCount(0), mUseSystemCursor(false), mGraphics(nullptr), mBuffer(nullptr), mHotX(0), mHotY(0), mHandle(nullptr)
 {
     mPath.Construct();
-    if (GetServiceObject()) {
+    if (RZFramework()) {
         mGraphics = GetGraphicSystem();
         if (mGraphics) mUseSystemCursor = mGraphics->UseSystemCursor();
     }
@@ -260,13 +252,13 @@ bool cRZCursor::LoadCursor(const cIGZString &path)
 {
     *mPath.AsInterface() = path; // through the string's vtable, as the original
     SetCursorHandle(nullptr);
-    LocalString text;
-    RZText::ConvertStringToString(*mPath.AsInterface(), *text.s.AsInterface(), RZText::kSystemCodePage);
+    cRZString text;
+    RZText::ConvertStringToString(*mPath.AsInterface(), *text.AsInterface(), RZText::kSystemCodePage);
     if (mUseSystemCursor) {
-        mHandle = LoadCursorFromFile(text.s.ToChar());
+        mHandle = LoadCursorFromFile(text.ToChar());
         return mHandle != nullptr;
     }
-    LoadImageIntoBuffer(text.s.ToChar());
+    LoadImageIntoBuffer(text.ToChar());
     return mBuffer != nullptr;
 }
 

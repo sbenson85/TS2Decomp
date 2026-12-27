@@ -12,7 +12,7 @@
 //       recording fake, then both run the same random script through the object's own vtables: the primary part (+0:
 //       QueryInterface, AddRef / Release, CreateInstance 3 and 4, Read, Write, the slots 8..11), the virtual cIGZUnknown (+0x30,
 //       through the vtordisp thunks) and the face (+0x38: the eight cISceneGraphFactory slots). Fakes: the framework
-//       (GetServiceObject: slot 5), the resource manager (slot 20), the COM (GetClassObject: reader, writer and every other
+//       (RZFramework: slot 5), the resource manager (slot 20), the COM (GetClassObject: reader, writer and every other
 //       class), a record (the streams, the reader's context, the key), a resource (the serial), the serial, binary reader
 //       and writer pools, the streams and the context; every call logs its arguments. The adapters Read and Write make are
 //       driven through the reader's and writer's fakes (their slots 3, 17, 18 reach the stream fake). After every step the
@@ -34,6 +34,7 @@
 
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
+#include "gz/cIGZOStream.h"
 #include "gz/cIStreamStringBehaviourAdaptor.h"
 #include "gz/cOStreamStringBehaviourAdaptor.h"
 #include "rz/Singleton_20ddfb.h"
@@ -375,10 +376,10 @@ void ResetFakes()
     gKey[1] = gKey[2] = gKey[3] = 0;
 }
 
-// Both sides' stand-ins: the framework (GetServiceObject) and the COM (GetDirectorFrameworkObject).
+// Both sides' stand-ins: the framework (RZFramework) and the COM (GZCOM).
 struct Stands {
-    shape::StandIn service{kServiceObject, &GetServiceObject, &StandService};
-    shape::StandIn com{kDirectorFramework, &GetDirectorFrameworkObject, &StandCom};
+    shape::StandIn service{kServiceObject, &RZFramework, &StandService};
+    shape::StandIn com{kDirectorFramework, &GZCOM, &StandCom};
 };
 
 void LogRefs()
@@ -736,9 +737,10 @@ DIFF_TEST(SG_ClassIds, 0xa4d630)
         {0xa66080, &cSceneGraphClassIds::View},             {0xa425f0, &cSceneGraphClassIds::GeometryNode},
         {0xa80020, &cSceneGraphClassIds::IndexedMeshBuilder}, {0xa839b0, &cSceneGraphClassIds::CompactorBuilder},
         {0xa85110, &cSceneGraphClassIds::BoundingVolumeBuilder}, {0xa86c70, &cSceneGraphClassIds::TangentSpaceBuilder},
-        {0xa8f2f0, &cSceneGraphClassIds::OldPart},          {0xa925d0, &cSceneGraphClassIds::Unknown925d0},
+        {0xa8f2f0, &cSceneGraphClassIds::OldPart},          {0xa925d0, &cSceneGraphClassIds::AlphaSortBuilder},
         {0xaadf80, &cSceneGraphClassIds::MaterialDefinition}, {0xab1660, &cSceneGraphClassIds::Texture},
         {0xab1670, &cSceneGraphClassIds::LevelOfDetail},
+        {0xa93f60, &cSceneGraphClassIds::OptimizedGeometryBuilder}, // lane 261127k
     };
     for (const Row &row : rows) {
         ++ctx.cases;
@@ -774,7 +776,9 @@ struct OInner { // a cIGZOStream: every slot used logs
 };
 OInner gOInner;
 
-std::vector<uint32_t> RunO(bool original, difftest::Context &ctx, uint32_t seed)
+// entries: our side calls the hook entries of 0xa4d5f0 and 0xa4d510 (FlushEntry, DeletingDestructorEntry) where the
+// script calls slots 3 and 21, as the game does through the image table once they are hooked.
+std::vector<uint32_t> RunO(bool original, difftest::Context &ctx, uint32_t seed, bool entries = false)
 {
     {
         difftest::NotCounted bookkeeping;
@@ -787,29 +791,30 @@ std::vector<uint32_t> RunO(bool original, difftest::Context &ctx, uint32_t seed)
     void *const inner = noInner ? nullptr : &gOInner;
     auto *obj = static_cast<uint8_t *>(::operator new(sizeof(A)));
     std::memset(obj, 0xcd, sizeof(A));
-    A *a = reinterpret_cast<A *>(obj);
-    const void *own = nullptr;
     if (original) {
+        // The factory's Write inlines this: cRZOStream's constructor, the table, the inner stream held.
         ctx.Original<void *(__thiscall *)(void *)>(kOBaseCtor)(obj);
         *reinterpret_cast<const void **>(obj) = ctx.image.At(A::kVTable);
-        a->mInner = inner;
+        std::memcpy(obj + 0x10, &inner, 4);
         if (inner) VirtualSlot<U32>(inner, 1)(inner);
-        own = ctx.image.At(A::kVTable);
     } else {
-        a->Construct(inner);
-        Log({a->mVTable == ctx.image.At(A::kVTable) ? 1u : 0u});
-        own = A::OwnVTable();
-        a->mVTable = own;
+        // Ours runs under the compiler's table (the stored-table word is not compared).
+        new (obj) A(reinterpret_cast<cIGZOStream *>(inner));
     }
-    if (original) Log({1u});
-    Log({0x40, a->mRefCount, a->mNativeOrder, uint32_t(uintptr_t(a->mOwner)), inner ? 1u : 0u, uint32_t(gOInner.refs)});
+    // The base's fields: the count (+4), the order (+8), the owner (+0xc); the inner stream (+0x10).
+    uint32_t fields[4];
+    std::memcpy(fields, obj + 4, sizeof(fields));
+    Log({0x40, fields[0], fields[1], fields[2], fields[3] == uint32_t(uintptr_t(inner)) ? 1u : 0u, inner ? 1u : 0u,
+         uint32_t(gOInner.refs)});
     uint8_t src[16];
     for (auto &b : src) b = uint8_t(rng());
     if (!noInner) {
         for (unsigned step = 0; step < 6; ++step) {
             gOInner.answer = rng();
             switch (rng() % 3) {
-            case 0: Log({VirtualSlot<U32>(obj, 3)(obj)}); break;
+            case 0:
+                Log({entries ? A::FlushEntry(reinterpret_cast<A *>(obj), nullptr) : VirtualSlot<U32>(obj, 3)(obj)});
+                break;
             case 1:
                 Log({VirtualSlot<uint32_t(__thiscall *)(void *, const void *, uint32_t)>(obj, 17)(obj, src, rng() % 9)});
                 break;
@@ -827,7 +832,9 @@ std::vector<uint32_t> RunO(bool original, difftest::Context &ctx, uint32_t seed)
         frees.Stop();
         Log({0x31, uint32_t(frees.Count()), frees.Freed(obj) ? 1u : 0u, uint32_t(gOInner.refs)});
     } else {
-        const uint32_t ret = uint32_t(VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t)>(obj, 21)(obj, flags));
+        const uint32_t ret =
+            entries ? uint32_t(uintptr_t(A::DeletingDestructorEntry(reinterpret_cast<A *>(obj), nullptr, flags)))
+                    : uint32_t(VirtualSlot<uint32_t(__thiscall *)(void *, uint32_t)>(obj, 21)(obj, flags));
         frees.Stop();
         Log({ret == uint32_t(uintptr_t(obj)) ? 1u : 0u, 0x32, uint32_t(frees.Count()), frees.Freed(obj) ? 1u : 0u,
              uint32_t(gOInner.refs)});
@@ -839,12 +846,12 @@ std::vector<uint32_t> RunO(bool original, difftest::Context &ctx, uint32_t seed)
 
 } // namespace
 
-DIFF_TEST(SG_OStreamAdaptor_Script, 0xa4d510)
+static void CompareO(difftest::Context &ctx, bool entries)
 {
     for (uint32_t seed = 0; seed < 300; ++seed) {
         ++ctx.cases;
         const std::vector<uint32_t> a = RunO(true, ctx, seed);
-        const std::vector<uint32_t> b = RunO(false, ctx, seed);
+        const std::vector<uint32_t> b = RunO(false, ctx, seed, entries);
         size_t i = 0;
         while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
         if (i == a.size() && i == b.size()) continue;
@@ -853,6 +860,11 @@ DIFF_TEST(SG_OStreamAdaptor_Script, 0xa4d510)
         return;
     }
 }
+
+DIFF_TEST(SG_OStreamAdaptor_Script, 0xa4d510) { CompareO(ctx, false); }
+
+// The same script with our side entering through the hook entries (0xa4d5f0 Flush, 0xa4d510 the deleting destructor).
+DIFF_TEST(SG_OStreamAdaptor_Entries, 0xa4d5f0) { CompareO(ctx, true); }
 
 // The image's table holds, slot by slot, what ours replaces (3, 17, 18, 21); the rest are cRZOStream's.
 DIFF_TEST(SG_OStreamAdaptor_VTable, 0xe6c5e4)

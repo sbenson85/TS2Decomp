@@ -4,6 +4,7 @@ Usage: noimage.py <linker map> <object directory> [...] [--log <build log>] [--b
                   [--against <earlier --json or saved run>] [--no-save] [--check [--delete <exe>]]
        noimage.py --gate <program> [--config Release]     (render_object, gmdc_decode: report only, exit 0)
        noimage.py --write-aliases <out.obj or rsp> <library or object directory or object> [...] [--trap <symbol>]
+       noimage.py --write-absolutes <out.obj> <library or object directory or object> [...] [--exe-base 0x400000]
 
 After the list it prints what changed against the previous run (lane QF): references removed and references exposed
 (owning a vtable roots its slots, so /OPT:REF keeps code whose references then show up). The previous run is
@@ -31,6 +32,12 @@ MSVC reports an unresolved symbol for every section of an object it loads, live 
 standalone/noimage_trap.cpp) is kept only if live code refers to the image. --check is the gate after the link: it
 fails (exit 1; --delete removes the exe) when the trap is in the map or any image reference is left in linked code,
 so an exe that links is image-free. CMakeLists.txt runs both (gmdc_decode's PRE_LINK and POST_BUILD).
+The unmapped link (boot_check_unmapped, boot_window_unmapped; diagnostic, no gate counts it): --write-absolutes defines the
+same symbols as absolute ones instead, each at the address it has in a hosted game (0xa0000000 + RVA). Nothing is mapped
+there, and in an exe without /LARGEADDRESSAWARE nothing can be, so the first use of the image at run time is an access
+violation at an address that says what was wanted: standalone/crash_report.cpp prints it as an image RVA, where the trap
+could only end the process. The exe has to be linked fixed at --exe-base: a call to an absolute symbol is resolved
+relative to the image's base (src/game/original.h, "Two consequences").
 --gate <program> reads what the post-build gate reads (build/<config>/<program>.map, the object folders of ts2core and
 <program>) and prints the same list plus one "noimage gate" line (the reference count, the RVAs,
 whether the trap is linked), without saving or failing: while a program still needs the image, its build reports
@@ -58,6 +65,7 @@ IMAGE_REL_I386_REL32 = 0x14
 IMAGE_SCN_LNK_NRELOC_OVFL = 0x01000000
 IMAGE_SCN_LNK_COMDAT = 0x1000
 GAME_BASE_SYMBOL = "_ts2_rva_0"
+GAME_BASE = 0xA0000000  # where a hosted game has the image (tools/gamebase.asm)
 OWNED_SYMBOL = re.compile(r"^_ts2_rva_([0-9a-fA-F]+)$")
 
 MAP_LINE = re.compile(r"^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+[0-9a-f]{8}\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$", re.M)
@@ -178,6 +186,42 @@ def read_coff_data(data):
     return sections, symbols
 
 
+IMAGE_SYM_CLASS_WEAK_EXTERNAL = 105
+
+
+def weak_defaults(data):
+    """{weak external: its default symbol} of an object's bytes. MSVC emits the vector deleting destructor `??_E...` as
+    a weak external: an undefined symbol (section 0) whose auxiliary record starts with the table index of the symbol to
+    use when no object defines it, the scalar `??_G...`. read_coff_data keeps the weak symbol but not that index."""
+    big = len(data) >= 8 and struct.unpack_from("<HH", data, 0) == (0, 0xFFFF)
+    if big:
+        symptr, nsym = struct.unpack_from("<II", data, 48)
+        symsize, tail = 20, "<IiHBB"
+    else:
+        symptr, nsym = struct.unpack_from("<II", data, 8)
+        symsize, tail = 18, "<IhHBB"
+    strtab = symptr + nsym * symsize
+
+    def name_of(index):
+        at = symptr + index * symsize
+        raw = data[at:at + 8]
+        if raw[:4] == b"\0\0\0\0":
+            start = strtab + struct.unpack_from("<I", raw, 4)[0]
+            return data[start:data.index(b"\0", start)].decode("latin-1")
+        return raw.rstrip(b"\0").decode("latin-1")
+
+    out, i = {}, 0
+    while i < nsym:
+        at = symptr + i * symsize
+        _, secnum, _, cls, naux = struct.unpack_from(tail, data, at + 8)
+        if cls == IMAGE_SYM_CLASS_WEAK_EXTERNAL and secnum == 0 and naux:
+            default = struct.unpack_from("<I", data, at + symsize)[0]
+            if default < nsym:
+                out[name_of(i)] = name_of(default)
+        i += 1 + naux
+    return out
+
+
 def owner_symbols(symbols):
     """Per section number, the named symbols that can own code or data in it, by value."""
     owners = defaultdict(list)
@@ -247,8 +291,33 @@ def directive_object(directives):
     return header + section + raw
 
 
-def write_aliases(out, inputs, trap):
-    """The response file of /alternatename:<image symbol>=<trap> lines (module doc). Returns the count."""
+def absolutes_object(symbols):
+    """A COFF object (i386) without sections that defines `symbols` ({name: address}) as external absolute symbols."""
+    records, strings = [], b""
+    for name, address in sorted(symbols.items()):
+        raw = name.encode("ascii")
+        if len(raw) > 8:  # in the string table, whose offsets count its own length word
+            field = struct.pack("<II", 0, 4 + len(strings))
+            strings += raw + b"\0"
+        else:
+            field = raw.ljust(8, b"\0")
+        records.append(field + struct.pack("<IhHBB", address, -1, 0, 2, 0))  # IMAGE_SYM_ABSOLUTE, no type, external
+    header = struct.pack("<HHIIIHH", 0x14c, 0, 0, 20, len(records), 0, 0)
+    return header + b"".join(records) + struct.pack("<I", 4 + len(strings)) + strings
+
+
+def image_address(name, exe_base):
+    """The value of an image symbol in a program with no image: where a hosted game has it. The calls' symbols are valued
+    less the exe's base, which the linker adds (tools/origsyms.py does the same for the host)."""
+    rva = origsyms.decode(name)
+    if rva is not None:
+        return GAME_BASE + rva - exe_base
+    return GAME_BASE + int(OWNED_SYMBOL.match(name).group(1), 16)  # _ts2_rva_0 is the base itself
+
+
+def unresolved_image_symbols(inputs):
+    """The image symbols that the inputs (objects, libraries, directories of objects) refer to, and neither define nor
+    alias; sorted."""
     undefined, defined, aliased = set(), set(), set()
     for item in inputs:
         item = Path(item)
@@ -264,16 +333,51 @@ def write_aliases(out, inputs, trap):
                         defined.add(name)
                     elif secnum == 0 and is_image_symbol(name):
                         undefined.add(name)
-    names = sorted(undefined - defined - aliased)
+    return sorted(undefined - defined - aliased)
+
+
+def write_changed(out, data):
+    """Writes the file unless it holds just that already."""
     Path(out).parent.mkdir(parents=True, exist_ok=True)
+    if not Path(out).exists() or Path(out).read_bytes() != data:
+        Path(out).write_bytes(data)
+
+
+def write_absolutes(out, inputs, exe_base):
+    """The object that defines the image symbols the inputs leave unresolved (module doc). Returns the count."""
+    names = unresolved_image_symbols(inputs)
+    write_changed(out, absolutes_object({n: image_address(n, exe_base) for n in names}))
+    print(f"noimage: {len(names)} image symbol(s) defined at their unmapped addresses ({out})")
+    return len(names)
+
+
+def write_aliases(out, inputs, trap):
+    """The response file of /alternatename:<image symbol>=<trap> lines (module doc). Returns the count."""
+    names = unresolved_image_symbols(inputs)
     if str(out).lower().endswith(".obj"):
         data = directive_object("".join(f" /alternatename:{n}={trap}" for n in names))
     else:
         data = "".join(f"/alternatename:{n}={trap}\n" for n in names).encode()
-    if not Path(out).exists() or Path(out).read_bytes() != data:  # unchanged: leave it as it is
-        Path(out).write_bytes(data)
+    write_changed(out, data)
     print(f"noimage: {len(names)} image symbol(s) aliased to {trap} ({out})")
     return len(names)
+
+
+def object_files(objdirs):
+    """{lower-case object name: [its path in each directory that has one, in the directories' order]}."""
+    out = defaultdict(list)
+    for d in objdirs:
+        for p in sorted(Path(d).rglob("*.obj")):
+            out[p.name.lower()].append(p)
+    return out
+
+
+def object_of(found, library, objname):
+    """The file of a linked object, or None. The map gives file names only, and the program may have an object named like
+    one of ts2core's (standalone/owned_statics/cFoo.cpp beside src/ui/cFoo.cpp): the map writes a library's member as
+    `library:cFoo.obj`, and the library's directory comes first in the arguments, the program's own last."""
+    paths = found.get(objname)
+    return paths[0 if library else -1] if paths else None
 
 
 def main():
@@ -281,6 +385,10 @@ def main():
     ap.add_argument("map", nargs="?")
     ap.add_argument("objdirs", nargs="*")
     ap.add_argument("--write-aliases", metavar="RSP", help="write the alias response file over the inputs (map, objdirs)")
+    ap.add_argument("--write-absolutes", metavar="OBJ", help="write the object that defines the unresolved image symbols of"
+                    " the inputs (map, objdirs) at their unmapped addresses")
+    ap.add_argument("--exe-base", type=lambda s: int(s, 0), default=0x400000,
+                    help="with --write-absolutes: the base the exe is linked at (default 0x400000)")
     ap.add_argument("--trap", default=TRAP_SYMBOL, help=f"the trap symbol (default {TRAP_SYMBOL})")
     ap.add_argument("--check", action="store_true", help="exit 1 when the trap is linked or any image reference is left")
     ap.add_argument("--delete", metavar="EXE", help="with --check: delete this file when the check fails")
@@ -293,6 +401,9 @@ def main():
                     " (build/<config>/PROGRAM.map and its object directories); never fails, never saves")
     ap.add_argument("--config", default="Release", help="with --gate: the build configuration (default Release)")
     args = ap.parse_args()
+    if args.write_absolutes:
+        write_absolutes(args.write_absolutes, [a for a in [args.map, *args.objdirs] if a], args.exe_base)
+        return 0
     if args.write_aliases:
         write_aliases(args.write_aliases, [a for a in [args.map, *args.objdirs] if a], args.trap)
         return 0
@@ -301,42 +412,39 @@ def main():
         args.map = str(build / args.config / f"{args.gate}.map")
         args.objdirs = [str(tsdb.object_dir(build, t, args.config)) for t in ("ts2core", args.gate)]
         args.no_save, args.check, args.delete = True, False, None
-        if not Path(args.map).exists():
-            print(f"noimage gate {args.gate}: no map at {args.map} (build it: Invoke-Build {args.gate})")
+        if not Path(args.map).exists() or Path(args.map).stat().st_size == 0:
+            print(f"noimage gate {args.gate}: no/empty map at {args.map} (build it: Invoke-Build {args.gate})")
             return 1
     if not args.map or not args.objdirs:
-        ap.error("give a map and object directories (or --write-aliases)")
+        ap.error("give a map and object directories (or --write-aliases, --write-absolutes)")
 
     text = Path(args.map).read_text(errors="replace")
-    linked = defaultdict(set)  # object file name -> linked public names
+    linked = defaultdict(set)  # (from a library, object file name) -> linked public names
     defined = set()
     for name, obj in MAP_LINE.findall(text):
-        objname = obj.split(":")[-1].lower()
-        linked[objname].add(name)
+        library, _, objname = obj.lower().rpartition(":")
+        linked[bool(library), objname].add(name)
         # The map lists every trap-aliased image symbol as a public of the trap's object: those are not definitions
         # (lane QX, 2026-10-30: counting them hid every original function from a forced link's report).
         if objname != TRAP_OBJECT or name == args.trap:
             defined.add(name)
 
-    db = load_db()
     refs = []  # (object, owner, kind, rva)
-    objects = {}
-    for d in args.objdirs:
-        for p in Path(d).rglob("*.obj"):
-            objects.setdefault(p.name.lower(), p)
+    found = object_files(args.objdirs)
+    objects = {key: object_of(found, *key) for key in linked}
     # Aliases the linked objects declare: an image symbol aliased to a definition the program links (not the trap) is
     # resolved by it.
     alias_to = {}
-    for objname in linked:
-        path = objects.get(objname)
+    for key in linked:
+        path = objects.get(key)
         if path is not None:
             alias_to.update(aliases_in(path.read_bytes()))
 
     def resolved(name):
         target = alias_to.get(name)
         return name in defined or (target is not None and target != args.trap and target in defined)
-    for objname, names_in in sorted(linked.items()):
-        path = objects.get(objname)
+    for (library, objname), names_in in sorted(linked.items()):
+        path = objects.get((library, objname))
         if path is None:
             continue
         sections, symbols = read_coff(path)
@@ -365,6 +473,7 @@ def main():
                     if rva is not None and not resolved(tname):
                         refs.append((objname, owner, "original", rva))
 
+    db = load_db() if refs else None  # only names what is left: a clean gate has nothing to describe
     by_rva = defaultdict(set)
     for obj, owner, kind, rva in refs:
         by_rva[(kind.split("(")[0], rva)].add(f"{obj}:{owner}")

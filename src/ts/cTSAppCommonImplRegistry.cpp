@@ -6,13 +6,12 @@
 
 #include "app/AppInit.h"
 #include "game/game.h"
-#include "game/original.h"
-#include "game/vtable.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFrameWork.h"
+#include "gz/cIGZPersistDBSegment.h"
+#include "gz/cIGZPersistDBSegmentDirectoryFiles.h"
+#include "gz/cIGZPersistResourceManager.h"
 #include "gz/cIGZUnknown.h"
-#include "ifaces/cIGZPersistDBSegment.h"
-#include "ifaces/cIGZPersistResourceManager.h"
 #include "misc/HexParse.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/StaticGetters.h"
@@ -20,6 +19,8 @@
 #include "rz/cRZFile.h"
 #include "rz/cRZIniFile.h"
 #include "rz/cRZLanguageManager.h"
+#include "rz/Singleton_20ddfb.h"
+#include "ts/cTSProductInfo.h"
 
 #include <cstdint>
 #include <cstring>
@@ -34,16 +35,12 @@ constexpr uint32_t kSegmentIid = 0x656b8f0c;           // cIGZPersistDBSegment, 
 constexpr uint32_t kDirectoryFilesIid = 0x856c8cf7;    // cIGZPersistDBSegmentDirectoryFiles
 constexpr uint32_t kMultiPackedFilesIid = 0xe90f85f3;  // cIGZDBSegmentMultiPackedFiles
 constexpr uint32_t kOptionDataRoot = 0x4bcfce5e;       // each product's data directory (mask: the product)
-constexpr int kDirectoryFilesSlot15 = 15;              // called with (1, 1) on a directory-files segment; not named yet
 constexpr char kBeginGroup[] = "BEGIN_GROUP";          // the table's group markers (0x1085f08 / 0x1085f28): skipped
 constexpr char kEndGroup[] = "END_GROUP";
 constexpr char kClassDelimiter[] = ";";                // 0xdab158: "<class id>;<path>"
 constexpr char kLanguageToken[] = "%Language%";        // 0xeb5ad4
 constexpr char kDataDirectoryToken[] = "%DataDirectory%"; // 0xdaaa5c
 constexpr char kDefaultLanguageName[] = "English";
-
-// 0xb39360 (not ours): the running product's mask bit (0x20000).
-using ProductMask = uint32_t(__cdecl *)();
 
 // A cRZString on the stack, built and torn down by its own (hook-shaped) members.
 struct Text {
@@ -66,18 +63,12 @@ std::string TextOf(cIGZString *string)
 }
 
 // The resource manager (service 0x56b906e) through the framework; null without one. The caller releases it.
-ifaces::cIGZPersistResourceManager *ResourceManager()
+cIGZPersistResourceManager *ResourceManager()
 {
     void *manager = nullptr;
-    auto *framework = reinterpret_cast<cIGZFrameWork *>(static_cast<uintptr_t>(RZGetGlobal10C9378()));
+    cIGZFrameWork *framework = RZFramework();
     if (framework) framework->GetSystemService(kResourceManagerService, kResourceManagerIid, &manager);
-    return static_cast<ifaces::cIGZPersistResourceManager *>(manager);
-}
-
-// Release (slot 2 of every GZ interface; the resource manager's face leaves it unnamed).
-void ReleaseIf(void *object)
-{
-    if (object) static_cast<cIGZUnknown *>(object)->Release();
+    return static_cast<cIGZPersistResourceManager *>(manager);
 }
 
 // prefix + each directory of the option + suffix, for the directories of the products `mask` selects (the list emptied
@@ -85,7 +76,7 @@ void ReleaseIf(void *object)
 void AddDataDirectorySegments(OptionStringList &list, uint32_t classId, uint32_t typeId, const std::string &prefix,
                               const std::string &suffix, uint32_t mask)
 {
-    appinit::CommonImplSlot5(kOptionDataRoot, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&list)), 1, 0, mask);
+    appinit::GetAppOptionList(kOptionDataRoot, &list, 1, 0, mask);
     for (auto directory = list.rbegin(); directory != list.rend(); ++directory) {
         Text path;
         path.s.mString = prefix + directory->c_str() + suffix;
@@ -102,9 +93,9 @@ void __cdecl cTSAppCommonImplAdapters::OnResourceFactoryEntry(cIGZString *key, c
 {
     const uint32_t type = StringKeyParser::ParseNumber(key->ToChar());
     const uint32_t factoryId = StringKeyParser::ParseNumber(value->ToChar());
-    ifaces::cIGZPersistResourceManager *manager = ResourceManager();
+    cIGZPersistResourceManager *manager = ResourceManager();
     manager->RegisterFactory(factoryId, type, nullptr);
-    ReleaseIf(manager);
+    if (manager) manager->Release();
 }
 
 // ---- 0xca5170: a data-base segment: the key is the segment's type id (hexadecimal), the value "<class id>;<path>".
@@ -126,9 +117,8 @@ void __cdecl cTSAppCommonImplAdapters::OnPathRegistryEntry(cIGZString *key, cIGZ
         cRZString head;
         helpers->SplitOff(&head, kClassDelimiter);
         classId = hexparse::ParseHex32(head.mString.c_str());
-        head.Destruct();
     }
-    GetDirectorFrameworkObject(); // (its result is not used)
+    GZCOM(); // (its result is not used)
 
     if (path.s.mString.find(kLanguageToken) != std::string::npos) {
         auto *languages = static_cast<cIGZLanguageManager *>(appinit::GetLanguageService());
@@ -137,7 +127,6 @@ void __cdecl cTSAppCommonImplAdapters::OnPathRegistryEntry(cIGZString *key, cIGZ
         cRZString head;
         helpers->SplitOff(&head, kLanguageToken);
         path.s.mString = head.mString + language.s.mString + path.s.mString;
-        head.Destruct();
     }
 
     if (path.s.mString.find(kDataDirectoryToken) == std::string::npos) {
@@ -149,36 +138,37 @@ void __cdecl cTSAppCommonImplAdapters::OnPathRegistryEntry(cIGZString *key, cIGZ
     const std::string suffix = path.s.mString;
     {
         OptionStringList list;
-        const uint32_t others = ~OriginalFunction<ProductMask, 0xb39360>()();
+        const uint32_t others = ~cTSProductInfo::RunningProductMask();
         AddDataDirectorySegments(list, classId, typeId, prefix.mString, suffix, others);
-        const uint32_t running = OriginalFunction<ProductMask, 0xb39360>()();
+        const uint32_t running = cTSProductInfo::RunningProductMask();
         AddDataDirectorySegments(list, classId, typeId, prefix.mString, suffix, running);
     }
-    prefix.Destruct();
 }
 
 // ---- 0xca4f70: one segment: the class object `classId` (as a cIGZPersistDBSegment), initialised, given the type id,
 // the path and the resource manager's default cache, then opened for reading and added to the manager. True when added,
 // and also when it would not open but is a directory-files or multi-packed-files segment whose directory is empty;
-// false otherwise. A directory-files segment gets its slot 15 called with (1, 1) first.
+// false otherwise. A directory-files segment enables leading and trailing hex instance digits first.
 
 bool __cdecl cTSAppCommonImplAdapters::AddPathSegment(uint32_t classId, uint32_t typeId, cIGZString *path)
 {
-    ifaces::cIGZPersistDBSegment *segment = nullptr;
-    auto *com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZPersistDBSegment *segment = nullptr;
+    cIGZCOM *com = GZCOM();
     bool result = false;
     if (static_cast<uint8_t>(com->GetClassObject(classId, kSegmentIid, reinterpret_cast<void **>(&segment))) &&
         segment->Init()) {
         segment->SetSegmentID(&typeId);
-        void *directoryFiles = nullptr;
-        const bool isDirectoryFiles = segment->QueryInterface(kDirectoryFilesIid, &directoryFiles) != 0;
-        if (isDirectoryFiles) VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t), kDirectoryFilesSlot15>(directoryFiles, 1, 1);
-        void *multiPackedFiles = nullptr;
-        const bool isMultiPackedFiles = segment->QueryInterface(kMultiPackedFilesIid, &multiPackedFiles) != 0;
-        if (segment->SetPath(path)) {
-            ifaces::cIGZPersistResourceManager *manager = ResourceManager();
+        void *directoryFilesRaw = nullptr;
+        const bool isDirectoryFiles = segment->QueryInterface(kDirectoryFilesIid, &directoryFilesRaw);
+        auto *directoryFiles = static_cast<cIGZPersistDBSegmentDirectoryFiles *>(directoryFilesRaw);
+        if (isDirectoryFiles) directoryFiles->SetHexInstanceDigits(true, true);
+        void *multiPackedFilesRaw = nullptr;
+        const bool isMultiPackedFiles = segment->QueryInterface(kMultiPackedFilesIid, &multiPackedFilesRaw);
+        auto *multiPackedFiles = static_cast<cIGZUnknown *>(multiPackedFilesRaw);
+        if (segment->SetPath(*path)) {
+            cIGZPersistResourceManager *manager = ResourceManager();
             segment->SetSegmentCache(manager->GetDefaultSegment());
-            if (segment->Open(1, 0)) {
+            if (segment->Open(true, false)) {
                 manager->AddSegment(segment);
                 result = true;
             } else if (isDirectoryFiles || isMultiPackedFiles) {
@@ -187,12 +177,12 @@ bool __cdecl cTSAppCommonImplAdapters::AddPathSegment(uint32_t classId, uint32_t
                 // that fails to open always counts as added (not added to the manager).
                 result = true;
             }
-            ReleaseIf(manager);
+            if (manager) manager->Release();
         }
-        ReleaseIf(multiPackedFiles);
-        ReleaseIf(directoryFiles);
+        if (multiPackedFiles) multiPackedFiles->Release();
+        if (directoryFiles) directoryFiles->Release();
     }
-    ReleaseIf(segment);
+    if (segment) segment->Release();
     return result;
 }
 

@@ -2,15 +2,12 @@
 
 #include <new>
 
+#include "compgeom/ConvexShapes.h"
 #include "compgeom/Frames.h"
 #include "compgeom/ShapePairs.h"
 #include "compgeom/TrianglePairs.h"
-#include "game/original.h"
 
 // nGZCompGeom::cLinear3T<I>, cLine3, cRay3, cSegment3 (src/compgeom/Linear3.h). RVAs 1.18.0.187.
-//
-// The intersection tests the slots forward to (0x197d70-0x19b330, one per shape kind and linear kind) are still game code,
-// called through OriginalFunction with the same arguments the original slots pass.
 namespace nGZCompGeom {
 
 // ---- frames ----
@@ -85,89 +82,11 @@ bool Segment3::Contains(const Vec3 &p) const
     return line.Contains(p);
 }
 
-// ---- the intersection tests (game code) ----
-// Each takes the other shape (and its frame or position, or a frame beside it), then the linear shape's data; the
-// FirstHit tests first the parameter they write. Overloaded by the linear kind; the RVAs are per kind.
+// ---- the intersection tests ----
+// The slots hand the other shape, where it is (its own frame or position, or a frame passed beside it) and the linear
+// shape's data to the pair tests (src/compgeom/ShapePairs.h, TrianglePairs.h), one instantiation per linear kind. A bound
+// is asked through its own slot for the linear kind (double dispatch).
 namespace {
-using PartTest = bool(__cdecl *)(const void *shape, const void *part, const void *linear);
-using FrameTest = bool(__cdecl *)(const void *shape, const AffineTransform3 *frame, const void *linear);
-using PartHit = bool(__cdecl *)(float *t, const void *shape, const void *part, const void *linear);
-using FrameHit = bool(__cdecl *)(float *t, const void *shape, const AffineTransform3 *frame, const void *linear);
-
-// Slot 8: an oriented cone (frame at +8).
-bool TestOrientedCone(const void *c, const void *f, const Line3 &s) { return TestPair<ShapeKind::Cone, Placement::Oriented>(c, f, &s); }
-bool TestOrientedCone(const void *c, const void *f, const Ray3 &s) { return TestPair<ShapeKind::Cone, Placement::Oriented>(c, f, &s); }
-bool TestOrientedCone(const void *c, const void *f, const Segment3 &s) { return TestPair<ShapeKind::Cone, Placement::Oriented>(c, f, &s); }
-// Slot 9: a translated cone (position at +8).
-bool TestTranslatedCone(const void *c, const void *f, const Line3 &s) { return TestPair<ShapeKind::Cone, Placement::Translated>(c, f, &s); }
-bool TestTranslatedCone(const void *c, const void *f, const Ray3 &s) { return TestPair<ShapeKind::Cone, Placement::Translated>(c, f, &s); }
-bool TestTranslatedCone(const void *c, const void *f, const Segment3 &s) { return TestPair<ShapeKind::Cone, Placement::Translated>(c, f, &s); }
-// Slot 10: a translated sphere (centre at +4).
-bool TestTranslatedSphere(const void *c, const void *f, const Line3 &s) { return TestPair<ShapeKind::Sphere, Placement::Translated>(c, f, &s); }
-bool TestTranslatedSphere(const void *c, const void *f, const Ray3 &s) { return TestPair<ShapeKind::Sphere, Placement::Translated>(c, f, &s); }
-bool TestTranslatedSphere(const void *c, const void *f, const Segment3 &s) { return TestPair<ShapeKind::Sphere, Placement::Translated>(c, f, &s); }
-// Slot 11: an oriented cuboid (frame at +0xc).
-bool TestOrientedCuboid(const void *c, const void *f, const Line3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Oriented>(c, f, &s); }
-bool TestOrientedCuboid(const void *c, const void *f, const Ray3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Oriented>(c, f, &s); }
-bool TestOrientedCuboid(const void *c, const void *f, const Segment3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Oriented>(c, f, &s); }
-// Slot 12: a translated cuboid (position at +0xc).
-bool TestTranslatedCuboid(const void *c, const void *f, const Line3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Translated>(c, f, &s); }
-bool TestTranslatedCuboid(const void *c, const void *f, const Ray3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Translated>(c, f, &s); }
-bool TestTranslatedCuboid(const void *c, const void *f, const Segment3 &s) { return TestPair<ShapeKind::Cuboid, Placement::Translated>(c, f, &s); }
-// Slot 14: a triangle set in a frame.
-bool TestTriangleSetIn(const void *c, const AffineTransform3 *f, const Line3 &s) { return nGZCompGeom::TestTriangleSetInFrame<Line3>(static_cast<const TriangleSet *>(c), f, &s); }
-bool TestTriangleSetIn(const void *c, const AffineTransform3 *f, const Ray3 &s) { return nGZCompGeom::TestTriangleSetInFrame<Ray3>(static_cast<const TriangleSet *>(c), f, &s); }
-bool TestTriangleSetIn(const void *c, const AffineTransform3 *f, const Segment3 &s) { return nGZCompGeom::TestTriangleSetInFrame<Segment3>(static_cast<const TriangleSet *>(c), f, &s); }
-// Slot 15: a cone in a frame.
-bool TestConeIn(const void *c, const AffineTransform3 *f, const Line3 &s) { return TestPair<ShapeKind::Cone, Placement::InFrame>(c, f, &s); }
-bool TestConeIn(const void *c, const AffineTransform3 *f, const Ray3 &s) { return TestPair<ShapeKind::Cone, Placement::InFrame>(c, f, &s); }
-bool TestConeIn(const void *c, const AffineTransform3 *f, const Segment3 &s) { return TestPair<ShapeKind::Cone, Placement::InFrame>(c, f, &s); }
-// Slot 16: a sphere in a frame.
-bool TestSphereIn(const void *c, const AffineTransform3 *f, const Line3 &s) { return TestPair<ShapeKind::Sphere, Placement::InFrame>(c, f, &s); }
-bool TestSphereIn(const void *c, const AffineTransform3 *f, const Ray3 &s) { return TestPair<ShapeKind::Sphere, Placement::InFrame>(c, f, &s); }
-bool TestSphereIn(const void *c, const AffineTransform3 *f, const Segment3 &s) { return TestPair<ShapeKind::Sphere, Placement::InFrame>(c, f, &s); }
-// Slot 17: a cuboid in a frame.
-bool TestCuboidIn(const void *c, const AffineTransform3 *f, const Line3 &s) { return TestPair<ShapeKind::Cuboid, Placement::InFrame>(c, f, &s); }
-bool TestCuboidIn(const void *c, const AffineTransform3 *f, const Ray3 &s) { return TestPair<ShapeKind::Cuboid, Placement::InFrame>(c, f, &s); }
-bool TestCuboidIn(const void *c, const AffineTransform3 *f, const Segment3 &s) { return TestPair<ShapeKind::Cuboid, Placement::InFrame>(c, f, &s); }
-// Slot 19: the first hit on an oriented cone.
-bool HitOrientedCone(float *t, const void *c, const void *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Oriented>(t, c, f, &s); }
-bool HitOrientedCone(float *t, const void *c, const void *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Oriented>(t, c, f, &s); }
-bool HitOrientedCone(float *t, const void *c, const void *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Oriented>(t, c, f, &s); }
-// Slot 20: on a translated cone.
-bool HitTranslatedCone(float *t, const void *c, const void *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedCone(float *t, const void *c, const void *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedCone(float *t, const void *c, const void *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::Translated>(t, c, f, &s); }
-// Slot 21: on a translated sphere.
-bool HitTranslatedSphere(float *t, const void *c, const void *f, const Line3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedSphere(float *t, const void *c, const void *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedSphere(float *t, const void *c, const void *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::Translated>(t, c, f, &s); }
-// Slot 22: on an oriented cuboid.
-bool HitOrientedCuboid(float *t, const void *c, const void *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Oriented>(t, c, f, &s); }
-bool HitOrientedCuboid(float *t, const void *c, const void *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Oriented>(t, c, f, &s); }
-bool HitOrientedCuboid(float *t, const void *c, const void *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Oriented>(t, c, f, &s); }
-// Slot 23: on a translated cuboid.
-bool HitTranslatedCuboid(float *t, const void *c, const void *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedCuboid(float *t, const void *c, const void *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Translated>(t, c, f, &s); }
-bool HitTranslatedCuboid(float *t, const void *c, const void *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::Translated>(t, c, f, &s); }
-// Slot 25: on a triangle set in a frame.
-bool HitTriangleSetIn(float *t, const void *c, const AffineTransform3 *f, const Line3 &s) { return nGZCompGeom::HitTriangleSetInFrame<Line3>(t, static_cast<const TriangleSet *>(c), f, &s); }
-bool HitTriangleSetIn(float *t, const void *c, const AffineTransform3 *f, const Ray3 &s) { return nGZCompGeom::HitTriangleSetInFrame<Ray3>(t, static_cast<const TriangleSet *>(c), f, &s); }
-bool HitTriangleSetIn(float *t, const void *c, const AffineTransform3 *f, const Segment3 &s) { return nGZCompGeom::HitTriangleSetInFrame<Segment3>(t, static_cast<const TriangleSet *>(c), f, &s); }
-// Slot 26: on a cone in a frame.
-bool HitConeIn(float *t, const void *c, const AffineTransform3 *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::InFrame>(t, c, f, &s); }
-bool HitConeIn(float *t, const void *c, const AffineTransform3 *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::InFrame>(t, c, f, &s); }
-bool HitConeIn(float *t, const void *c, const AffineTransform3 *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cone, Placement::InFrame>(t, c, f, &s); }
-// Slot 27: on a sphere in a frame.
-bool HitSphereIn(float *t, const void *c, const AffineTransform3 *f, const Line3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::InFrame>(t, c, f, &s); }
-bool HitSphereIn(float *t, const void *c, const AffineTransform3 *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::InFrame>(t, c, f, &s); }
-bool HitSphereIn(float *t, const void *c, const AffineTransform3 *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Sphere, Placement::InFrame>(t, c, f, &s); }
-// Slot 28: on a cuboid in a frame.
-bool HitCuboidIn(float *t, const void *c, const AffineTransform3 *f, const Line3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::InFrame>(t, c, f, &s); }
-bool HitCuboidIn(float *t, const void *c, const AffineTransform3 *f, const Ray3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::InFrame>(t, c, f, &s); }
-bool HitCuboidIn(float *t, const void *c, const AffineTransform3 *f, const Segment3 &s) { return FirstHitPair<ShapeKind::Cuboid, Placement::InFrame>(t, c, f, &s); }
-
-// The bound's slot for each linear kind (double dispatch).
 bool BoundTest(cIBound *b, const Line3 &s) { return b->IntersectsLine(&s); }
 bool BoundTest(cIBound *b, const Ray3 &s) { return b->IntersectsRay(&s); }
 bool BoundTest(cIBound *b, const Segment3 &s) { return b->IntersectsSegment(&s); }
@@ -241,23 +160,23 @@ template <class I> void cLinear3T<I>::InverseTransform(const AffineTransform3 *f
 
 template <class I> bool cLinear3T<I>::IntersectsOrientedCone(const OrientedCone *cone)
 {
-    return TestOrientedCone(cone, ShapePart(cone, kConeFrameOffset), mShape);
+    return TestPair<ShapeKind::Cone, Placement::Oriented>(cone, &cone->frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsTranslatedCone(const TranslatedCone *cone)
 {
-    return TestTranslatedCone(cone, ShapePart(cone, kConeFrameOffset), mShape);
+    return TestPair<ShapeKind::Cone, Placement::Translated>(cone, &cone->position, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsTranslatedSphere(const TranslatedSphere *sphere)
 {
-    return TestTranslatedSphere(sphere, ShapePart(sphere, kSphereCentreOffset), mShape);
+    return TestPair<ShapeKind::Sphere, Placement::Translated>(sphere, &sphere->centre, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsOrientedCuboid(const OrientedCuboid *cuboid)
 {
-    return TestOrientedCuboid(cuboid, ShapePart(cuboid, kCuboidFrameOffset), mShape);
+    return TestPair<ShapeKind::Cuboid, Placement::Oriented>(cuboid, &cuboid->frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsTranslatedCuboid(const TranslatedCuboid *cuboid)
 {
-    return TestTranslatedCuboid(cuboid, ShapePart(cuboid, kCuboidFrameOffset), mShape);
+    return TestPair<ShapeKind::Cuboid, Placement::Translated>(cuboid, &cuboid->position, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsBound(cIBound *bound)
 {
@@ -265,19 +184,19 @@ template <class I> bool cLinear3T<I>::IntersectsBound(cIBound *bound)
 }
 template <class I> bool cLinear3T<I>::IntersectsTriangleSetIn(const TriangleSet *set, const AffineTransform3 *frame)
 {
-    return TestTriangleSetIn(set, frame, mShape);
+    return TestTriangleSetInFrame(set, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsConeIn(const Cone *cone, const AffineTransform3 *frame)
 {
-    return TestConeIn(cone, frame, mShape);
+    return TestPair<ShapeKind::Cone, Placement::InFrame>(cone, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsSphereIn(const Sphere *sphere, const AffineTransform3 *frame)
 {
-    return TestSphereIn(sphere, frame, mShape);
+    return TestPair<ShapeKind::Sphere, Placement::InFrame>(sphere, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsCuboidIn(const Cuboid *cuboid, const AffineTransform3 *frame)
 {
-    return TestCuboidIn(cuboid, frame, mShape);
+    return TestPair<ShapeKind::Cuboid, Placement::InFrame>(cuboid, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::IntersectsBoundIn(cIBound *bound, const AffineTransform3 *frame)
 {
@@ -285,23 +204,23 @@ template <class I> bool cLinear3T<I>::IntersectsBoundIn(cIBound *bound, const Af
 }
 template <class I> bool cLinear3T<I>::FirstHitOrientedCone(float *t, const OrientedCone *cone)
 {
-    return HitOrientedCone(t, cone, ShapePart(cone, kConeFrameOffset), mShape);
+    return FirstHitPair<ShapeKind::Cone, Placement::Oriented>(t, cone, &cone->frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitTranslatedCone(float *t, const TranslatedCone *cone)
 {
-    return HitTranslatedCone(t, cone, ShapePart(cone, kConeFrameOffset), mShape);
+    return FirstHitPair<ShapeKind::Cone, Placement::Translated>(t, cone, &cone->position, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitTranslatedSphere(float *t, const TranslatedSphere *sphere)
 {
-    return HitTranslatedSphere(t, sphere, ShapePart(sphere, kSphereCentreOffset), mShape);
+    return FirstHitPair<ShapeKind::Sphere, Placement::Translated>(t, sphere, &sphere->centre, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitOrientedCuboid(float *t, const OrientedCuboid *cuboid)
 {
-    return HitOrientedCuboid(t, cuboid, ShapePart(cuboid, kCuboidFrameOffset), mShape);
+    return FirstHitPair<ShapeKind::Cuboid, Placement::Oriented>(t, cuboid, &cuboid->frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitTranslatedCuboid(float *t, const TranslatedCuboid *cuboid)
 {
-    return HitTranslatedCuboid(t, cuboid, ShapePart(cuboid, kCuboidFrameOffset), mShape);
+    return FirstHitPair<ShapeKind::Cuboid, Placement::Translated>(t, cuboid, &cuboid->position, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitBound(float *t, cIBound *bound)
 {
@@ -310,19 +229,19 @@ template <class I> bool cLinear3T<I>::FirstHitBound(float *t, cIBound *bound)
 template <class I>
 bool cLinear3T<I>::FirstHitTriangleSetIn(float *t, const TriangleSet *set, const AffineTransform3 *frame)
 {
-    return HitTriangleSetIn(t, set, frame, mShape);
+    return HitTriangleSetInFrame(t, set, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitConeIn(float *t, const Cone *cone, const AffineTransform3 *frame)
 {
-    return HitConeIn(t, cone, frame, mShape);
+    return FirstHitPair<ShapeKind::Cone, Placement::InFrame>(t, cone, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitSphereIn(float *t, const Sphere *sphere, const AffineTransform3 *frame)
 {
-    return HitSphereIn(t, sphere, frame, mShape);
+    return FirstHitPair<ShapeKind::Sphere, Placement::InFrame>(t, sphere, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitCuboidIn(float *t, const Cuboid *cuboid, const AffineTransform3 *frame)
 {
-    return HitCuboidIn(t, cuboid, frame, mShape);
+    return FirstHitPair<ShapeKind::Cuboid, Placement::InFrame>(t, cuboid, frame, &mShape);
 }
 template <class I> bool cLinear3T<I>::FirstHitBoundIn(float *t, cIBound *bound, const AffineTransform3 *frame)
 {

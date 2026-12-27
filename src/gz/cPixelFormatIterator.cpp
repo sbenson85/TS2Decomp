@@ -3,7 +3,6 @@
 
 #include <new>
 
-#include "game/game.h"
 #include "gz/PixelFormatStore.h"
 #include "rz/RZFastFixedAllocators.h"
 #include "rz/RZFixedAllocator.h"
@@ -47,7 +46,7 @@ cPixelFormatIterator::~cPixelFormatIterator()
 void *cPixelFormatIterator::operator new(size_t size)
 {
     if (size != kSize) return ::operator new(size);
-    return GameAddress<RZFixedAllocatorBase>(kPool)->Alloc();
+    return reinterpret_cast<RZFixedAllocatorBase *>(&ts2_rva_fec088)->Alloc();
 }
 
 void cPixelFormatIterator::operator delete(void *block, size_t size)
@@ -56,7 +55,7 @@ void cPixelFormatIterator::operator delete(void *block, size_t size)
         ::operator delete(block);
         return;
     }
-    GameAddress<RZFastFixed0x14>(kPool)->Free(block);
+    reinterpret_cast<RZFastFixed0x14 *>(&ts2_rva_fec088)->Free(block);
 }
 
 cPixelFormatIterator *cPixelFormatIterator::CreateEmpty() { return new cPixelFormatIterator(nullptr, 0, 0); }

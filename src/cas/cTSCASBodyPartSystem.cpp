@@ -1,26 +1,31 @@
 #include "cas/cTSCASBodyPartSystem.h"
+#include "cas/cTSBodyPartDataFactory.h"
+#include "cas/cTSCASCheats.h"
+#include "cas/cTSSkinBase.h"
+#include "sg/cTSSGSystemHelpers.h"
+#include "cas/AgeBits.h"
 
 #include "app/AppDebugger.h"
 #include "app/AppInit.h"
-#include "game/original.h"
-#include "game/vtable.h"
-#include "gz/CommandParser.h"
+#include "gz/CommandBase.h"
+#include "gz/cIGZPersistDBRecord.h"
+#include "gz/cIGZPersistDBSerialRecord.h"
+#include "gz/cIGZPersistResourceManager.h"
+#include "gz/cRZAutoRefCount.h"
 #include "misc/HexParse.h"
 #include "rz/RZFrameworkHelpers.h"
 #include "rz/RZSystemServiceBase.h"
 #include "rz/ServiceGetters.h"
-#include "rz/Singleton_20ddfb.h"
 #include "rz/StaticGetters.h"
 #include "rz/cGZAllocatorService.h"
 #include "rz/cRZFile.h"
 #include "rz/cRZFileName.h"
+#include "ts/cITSCheatSystem.h"
+#include "ts/cTSPersistDBSegmentT.h"
+#include "ts/cTSPersistSystem.h"
 
+#include <algorithm>
 #include <cstring>
-
-// The thread-safe-statics helpers of our CRT, used on the game's guard variable (as in rz/cGZAllocatorService.size.cpp).
-extern "C" __declspec(thread) int _Init_thread_epoch;
-extern "C" void __cdecl _Init_thread_header(int *target);
-extern "C" void __cdecl _Init_thread_footer(int *target);
 
 namespace nTSCASCore {
 
@@ -34,44 +39,10 @@ void CopyBlock16(void *dest, const void *src)
     std::memcpy(dest, block, sizeof(block));
 }
 
-// The record type's own code (constructors 0xcddd40/0xcddc80, copy 0xcddbc0, destructor 0xcdf820, growing append 0xcda310)
-// is still original: nobody has replaced it yet.
-constexpr uint32_t kRvaCRZStringVTable = 0xd9b470; // the vtable of the embedded cRZString
-
-// The embedded string of a record built by hand: empty, capacity 15, refcount 0 (what the compiler-inlined
-// constructions in the original write).
-void InitEmptyName(BodyPartEntry &e)
-{
-    e.mNameVTable = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GameAddress<void>(kRvaCRZStringVTable)));
-    std::memset(e.mNameBuf, 0, sizeof(e.mNameBuf));
-    e.mNameSize = 0;
-    e.mNameCap = 0xf;
-    e.mNameRef = 0;
-}
-
-// Appends a copy of the record to the stack: the copy constructor into spare capacity, else the growing path.
-void AppendEntry(BodyPartEntryVector *stack, const BodyPartEntry &entry)
-{
-    BodyPartEntry *const last = stack->mLast;
-    if (last == stack->mEnd) {
-        OriginalFunction<void(__thiscall *)(BodyPartEntryVector *, BodyPartEntry *, const BodyPartEntry *), 0xcda310>()(stack, last, &entry); // grows and appends (ret 8)
-    } else {
-        OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xcddbc0>()(last, &entry); // copy constructor (ret 4)
-        stack->mLast = stack->mLast + 1;
-    }
-}
-
-void DestroyEntry(BodyPartEntry &entry)
-{
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *), 0xcdf820>()(&entry);
-}
+// A GUID as the records name it.
+constexpr char kGuidFormat[] = "%08x-%04x-%04x-%04x-%04x%08x";
 
 } // namespace
-
-const char *BodyPartEntry::Name() const
-{
-    return mNameCap > 0xf ? *reinterpret_cast<const char *const *>(mNameBuf) : mNameBuf;
-}
 
 // Body: mov eax,[esp+4]; movups xmm0,[eax]; movups [ecx+0xb8],xmm0; ret 4.
 void BodyPartSystemIface::StoreBlockB8(const void *src)
@@ -93,17 +64,17 @@ void BodyPartSystemIface::StoreBlockD8(const void *src)
 
 void BodyPartSystemIface::StoreDword108(uint32_t value)
 {
-    mDword108 = value;
+    mCoatFlags = value;
 }
 
 void BodyPartSystemIface::StoreByte10C(uint8_t value)
 {
-    mByte10C = value;
+    mUsesPlainCoat = value;
 }
 
 void BodyPartSystemIface::StoreByte129(uint8_t value)
 {
-    mByte129 = value;
+    mCheckOffsetLimits = value;
 }
 
 // Returns eax whole: 1 for mode 0; for a positive mode the mode with its low byte replaced by ([+0x120] != 0);
@@ -112,53 +83,45 @@ uint32_t BodyPartSystemIface::ByteGate120(int32_t mode)
 {
     const uint32_t bits = static_cast<uint32_t>(mode);
     if (mode == 0) return 1;
-    if (mode > 0) return (bits & ~0xffu) | (mByte120 != 0 ? 1u : 0u);
+    if (mode > 0) return (bits & ~0xffu) | (mAllLevelsOfDetail != 0 ? 1u : 0u);
     return bits & ~0xffu;
 }
 
 const char *BodyPartSystemIface::GetText()
 {
-    return mTextCap > 0xf ? *reinterpret_cast<const char *const *>(mText) : mText;
+    return mRegion.mString.c_str();
 }
 
-int32_t BodyPartSystemIface::RedoStackCount()
-{
-    return static_cast<int32_t>(reinterpret_cast<const uint8_t *>(mRedoStack->mLast) -
-                                reinterpret_cast<const uint8_t *>(mRedoStack->mFirst)) >> 6;
-}
+int32_t BodyPartSystemIface::RedoStackCount() { return static_cast<int32_t>(mRedoStack->size()); }
 
-int32_t BodyPartSystemIface::StackCount()
-{
-    return static_cast<int32_t>(reinterpret_cast<const uint8_t *>(mStack->mLast) -
-                                reinterpret_cast<const uint8_t *>(mStack->mFirst)) >> 6;
-}
+int32_t BodyPartSystemIface::StackCount() { return static_cast<int32_t>(mStack->size()); }
 
 // 0xcf2160: indexes 0 and 1 give the keys at +0xe8 and +0xf8; anything else gives the shared zero GUID (0x4f8e50).
 const void *BodyPartSystemIface::GetKey(uint32_t index)
 {
-    if (index > 1) return OriginalFunction<const uint8_t *(__cdecl *)(), 0x4f8e50>()();
+    if (index > 1) return reinterpret_cast<const uint8_t *>(nTSCASCore::GetZeroResourceKey());
     return mKeys[index];
 }
 
-// 0x267350 (cdecl, one argument): a jump table over selector values 0..3 giving 2, 4, 8 or 1, and 1 for larger ones.
+// AgeIndexBit (0x267350, src/cas/AgeBits.h) of the selector.
 uint32_t BodyPartSystemIface::AgeMask()
 {
-    return OriginalFunction<uint32_t(__cdecl *)(uint32_t), 0x267350>()(mAge);
+    return AgeIndexBit(mAge);
 }
 
 // Walks the stack oldest first. A weight of NaN counts as non-zero (the compare skips only on an exact zero).
 bool BodyPartSystemIface::HasActiveMorph(const char *name)
 {
-    for (const BodyPartEntry *e = mStack->mFirst; e != mStack->mLast; ++e) {
-        if (e->mKind == 1 && e->mWeight != 0.0f && _stricmp(name, e->Name()) == 0) return true;
+    for (const BodyPartEntry &e : *mStack) {
+        if (e.mKind == 1 && e.mWeight != 0.0f && _stricmp(name, e.Name()) == 0) return true;
     }
     return false;
 }
 
 float BodyPartSystemIface::TopMorphWeight(const char *name)
 {
-    if (mStack->mFirst != mStack->mLast) {
-        const BodyPartEntry &top = mStack->mLast[-1];
+    if (!mStack->empty()) {
+        const BodyPartEntry &top = mStack->back();
         if (top.mKind == 1 && _stricmp(name, top.Name()) == 0) return top.mWeight;
     }
     return 0.0f;
@@ -169,9 +132,8 @@ float BodyPartSystemIface::TopMorphWeight(const char *name)
 float BodyPartSystemIface::SumNamedWeights(const char *name, uint32_t)
 {
     float sum = 0.0f;
-    const BodyPartEntry *const first = mStack->mFirst;
     for (int32_t i = StackCount() - 1; i > 0; --i) {
-        const BodyPartEntry &e = first[i];
+        const BodyPartEntry &e = (*mStack)[i];
         if (e.mKind == 1) break;
         if ((e.mKind == 7 || e.mKind == 2) && _stricmp(name, e.Name()) == 0) sum = sum + e.mWeight;
     }
@@ -181,8 +143,7 @@ float BodyPartSystemIface::SumNamedWeights(const char *name, uint32_t)
 bool BodyPartSystemIface::ClearPartWeight(int32_t value, int32_t category)
 {
     bool found = false;
-    for (BodyPartEntry *e = mStack->mLast; e != mStack->mFirst;) {
-        --e;
+    for (auto e = mStack->rbegin(); e != mStack->rend(); ++e) {
         if (e->mKind != 3) continue;
         if (category != -1 && category != e->mShortA) continue;
         if (value != e->mValue) continue;
@@ -193,101 +154,66 @@ bool BodyPartSystemIface::ClearPartWeight(int32_t value, int32_t category)
     return found;
 }
 
-// The GUID is written as text, in the form "%08x-%04x-%04x-%04x-%04x%08x" (the game string at 0xdce3cc), and compared
-// with the names of the kind-3 records.
+// The GUID is written as text and compared with the names of the kind-3 records.
 void BodyPartSystemIface::ClearGuidPartWeights(const uint32_t *guid)
 {
-    if (mStack->mFirst == mStack->mLast) return;
+    if (mStack->empty()) return;
     cRZString text;
-    text.Construct();
-    text.Sprintf(GameAddress<const char>(0xdce3cc), guid[0], guid[1] >> 16, guid[1] & 0xffff, guid[2] >> 16,
+    text.Sprintf(kGuidFormat, guid[0], guid[1] >> 16, guid[1] & 0xffff, guid[2] >> 16,
                  guid[2] & 0xffff, guid[3]);
-    for (BodyPartEntry *e = mStack->mLast; e != mStack->mFirst;) {
-        --e;
-        if (e->mKind != 3) continue;
-        const char *entryName = e->Name();
-        const size_t entryLength = std::strlen(entryName);
-        if (text.mString.size() == entryLength && std::memcmp(text.mString.data(), entryName, entryLength) == 0)
-            e->mWeight = 0.0f;
+    for (BodyPartEntry &e : *mStack) {
+        if (e.mKind == 3 && e.mName.mString == text.mString) e.mWeight = 0.0f;
     }
-    text.Destruct();
 }
 
 void BodyPartSystemIface::PushMarker()
 {
     BodyPartEntry e;
-    std::memset(&e, 0, sizeof(e));
     e.mKind = 8;
-    InitEmptyName(e);
-    AppendEntry(mStack, e);
-    DestroyEntry(e);
+    mStack->push_back(e);
 }
 
 void BodyPartSystemIface::PushKind5(const void *items)
 {
     if (mAge == 0) return;
     BodyPartEntry e;
-    std::memset(&e, 0, sizeof(e));
     e.mKind = 5;
     e.mWeight = 1.0f;
-    OriginalFunction<void(__thiscall *)(void *, const void *), 0xcddae0>()(&e.mItemsFirst, items); // copies the item vector
-    InitEmptyName(e);
-    AppendEntry(mStack, e);
-    DestroyEntry(e);
+    e.mItems = *static_cast<const BodyPartItemVector *>(items);
+    mStack->push_back(e);
 }
 
 void BodyPartSystemIface::PushKind6(const NamedWeight *source)
 {
     if (mAge == 0) return;
-    BodyPartEntry e;
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *, const char *, int32_t, int32_t, float, float), 0xcddd40>()(
-        &e, source->mName.ToChar(), 6, 0, source->mWeight, 0.0f);
-    AppendEntry(mStack, e);
-    mByte12A = 1;
-    DestroyEntry(e);
+    mStack->push_back(BodyPartEntry(source->mName.ToChar(), 6, source->mWeight));
+    mKind6Dirty = 1;
 }
-
-namespace {
-
-// The system object this subobject belongs to (the original passes `this - 0x1c` to helpers of the whole system).
-void *SystemOf(BodyPartSystemIface *iface)
-{
-    return reinterpret_cast<uint8_t *>(iface) - 0x1c;
-}
-
-// Slots of the interface (the vtable at 0xeba198) that these dispatchers call.
-using Slot3 = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t);                 // slot 20
-using Slot6 = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); // slot 22
-using Slot10 = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                  uint32_t, uint32_t, uint32_t);                          // slot 24
-using Slot4 = void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t);        // slot 25
-
-} // namespace
 
 void BodyPartSystemIface::VisitIds(uint32_t a, uint32_t b)
 {
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) VirtualCall<Slot3, 20>(this, a, b, *id);
+    for (const uint32_t id : mListC) Face()->RefreshPart(a, b, id);
 }
 
-void BodyPartSystemIface::VisitIdsF7(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5, uint32_t p6)
+void BodyPartSystemIface::SetOffsetLimits(uint32_t kind, uint32_t key, const char *first, const char *second, float low, float high)
 {
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) {
-        OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 0xcf7700>()(SystemOf(this), p1, p2, *id, p3, p4, p5, p6);
+    for (const uint32_t id : mListC) {
+        System()->SetPartOffsetLimits(kind, key, id, first, second, low, high);
     }
 }
 
-void BodyPartSystemIface::VisitIdsEA(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5, uint32_t p6)
+void BodyPartSystemIface::GetOffsetLimits(uint32_t kind, uint32_t key, const char *first, const char *second, float *low, float *high)
 {
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) {
-        OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 0xcecea0>()(SystemOf(this), p1, p2, *id, p3, p4, p5, p6);
+    for (const uint32_t id : mListC) {
+        System()->GetPartOffsetLimits(kind, key, id, first, second, low, high);
     }
 }
 
 void BodyPartSystemIface::ApplyGuidText(const char *text, uint32_t a, uint32_t b)
 {
-    uint8_t guid[16];
+    uint32_t guid[4];
     hexparse::ParseGuidText(guid, text);
-    VirtualCall<void(__thiscall *)(void *, const void *, uint32_t, uint32_t), 37>(this, guid, a, b);
+    Face()->ApplyPartGuid(guid, static_cast<uint8_t>(a), static_cast<uint8_t>(b));
 }
 
 void BodyPartSystemIface::StoreKey(uint32_t index, const void *key)
@@ -295,64 +221,64 @@ void BodyPartSystemIface::StoreKey(uint32_t index, const void *key)
     if (index > 1) return;
     if (std::memcmp(mKeys[index], key, 16) == 0) return;
     CopyBlock16(mKeys[index], key);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t), 0xcf69a0>()(SystemOf(this), index == 0 ? 3 : 4);
-    OriginalFunction<void(__thiscall *)(void *), 0xcf8670>()(SystemOf(this));
+    auto *const system = System();
+    system->ForgetParts(index == 0 ? 3 : 4); // the ears', the tail's
+    system->UpdateCategoryMask();
 }
 
 void BodyPartSystemIface::ApplyAll(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4, uint32_t p5, uint32_t p6)
 {
-    p6 |= mByte12A; // an OR into the argument's low byte
-    mByte12A = 0;
-    auto applyFirst = VirtualSlot<Slot10>(this, 24);
-    auto applySecond = VirtualSlot<Slot4>(this, 25);
+    p6 |= mKind6Dirty; // an OR into the argument's low byte
+    mKind6Dirty = 0;
+    cITSCASBodyPartSystem *const face = Face();
+    const auto resetIndex = static_cast<uint8_t>(p6);
     if ((p5 & 0xff) != 0) {
         // Recurse through slot 22 for every pair of ids in the two lists.
-        for (const uint32_t *a = mListAFirst; a != mListALast; ++a) {
-            for (const uint32_t *b = mListBFirst; b != mListBLast; ++b) VirtualCall<Slot6, 22>(this, *a, *b, p3, p4, 0, p6);
+        for (const uint32_t a : mListA) {
+            for (const uint32_t b : mListB) face->ApplyAll(a, b, p3, p4, 0, p6);
         }
         return;
     }
     if (mAge == 0) {
-        OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t), 0xcf8960>()(SystemOf(this), p1, p2);
-        applyFirst(this, p1, p2, 0, 0, 0, 1, 1, 1, 1, p6);
-        applySecond(this, p1, p2, p4, 1);
-        if ((p3 & 0xff) != 0) VirtualCall<Slot3, 20>(this, p1, p2, 0);
+        System()->UpdateLockedObjects(p1, p2);
+        face->ApplyPart(p1, p2, 0, 0, 0, 1, 1, 1, 1, resetIndex);
+        face->RebuildPartMaterials(p1, p2, p4, 1);
+        if ((p3 & 0xff) != 0) face->RefreshPart(p1, p2, 0);
         return;
     }
-    OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t), 0xcf8960>()(SystemOf(this), p1, p2);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, 0, 0, 1, 1, 0, 0, p6);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcfa2d0>()(SystemOf(this), p1, p2, 0, 0);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, 0, 0, 1, 0, 0, 1, 0);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcfa6e0>()(SystemOf(this), p1, p2, 0, 0);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, 0, 0, 1, 0, 1, 0, 0);
-    applySecond(this, p1, p2, p4, 1);
+    // Every id's modifiers, then the seams between them, then what is worn on them, then the geometry.
+    System()->UpdateLockedObjects(p1, p2);
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, 0, 0, 1, 1, 0, 0, resetIndex);
+    System()->AverageMeshSeams(p1, p2, false, false);
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, 0, 0, 1, 0, 0, 1, 0);
+    System()->AverageLockedObjectSeams(p1, p2, false, false);
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, 0, 0, 1, 0, 1, 0, 0);
+    face->RebuildPartMaterials(p1, p2, p4, 1);
     if ((p3 & 0xff) != 0) {
-        for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) VirtualCall<Slot3, 20>(this, p1, p2, *id);
+        for (const uint32_t id : mListC) face->RefreshPart(p1, p2, id);
     }
 }
 
 void BodyPartSystemIface::ApplyAllPasses(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4)
 {
-    if (mByte12A != 0) {
-        p4 = (p4 & ~0xffu) | 1u; // a byte store into the argument
-        mByte12A = 0;
-    }
-    auto applyFirst = VirtualSlot<Slot10>(this, 24);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, p3, p3, 1, 1, 0, 0, p4);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcfa2d0>()(SystemOf(this), p1, p2, p3, p3);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, p3, p3, 0, 0, 0, 1, 0);
-    OriginalFunction<void(__thiscall *)(void *, uint32_t, uint32_t, uint32_t, uint32_t), 0xcfa6e0>()(SystemOf(this), p1, p2, p3, p3);
-    for (const uint32_t *id = mIdsFirst; id != mIdsLast; ++id) applyFirst(this, p1, p2, *id, p3, p3, 1, 0, 1, 0, 0);
+    cITSCASBodyPartSystem *const face = Face();
+    const auto all = static_cast<uint8_t>(p3); // every kind and every key, or the part's own
+    const uint8_t resetIndex = mKind6Dirty != 0 ? 1 : static_cast<uint8_t>(p4);
+    mKind6Dirty = 0;
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, all, all, 1, 1, 0, 0, resetIndex);
+    System()->AverageMeshSeams(p1, p2, all != 0, all != 0);
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, all, all, 0, 0, 0, 1, 0);
+    System()->AverageLockedObjectSeams(p1, p2, all != 0, all != 0);
+    for (const uint32_t id : mListC) face->ApplyPart(p1, p2, id, all, all, 1, 0, 1, 0, 0);
 }
 
 namespace {
 
 // The newest record of the given kind, scanning from the end; null when there is none.
-BodyPartEntry *FindNewestOfKind(const BodyPartEntryVector *stack, int32_t kind)
+BodyPartEntry *FindNewestOfKind(BodyPartEntryVector &stack, int32_t kind)
 {
-    for (BodyPartEntry *e = stack->mLast; e != stack->mFirst;) {
-        --e;
-        if (e->mKind == kind) return e;
+    for (auto e = stack.rbegin(); e != stack.rend(); ++e) {
+        if (e->mKind == kind) return &*e;
     }
     return nullptr;
 }
@@ -361,190 +287,121 @@ BodyPartEntry *FindNewestOfKind(const BodyPartEntryVector *stack, int32_t kind)
 
 BodyPartEntry *cTSCASBodyPartSystem::FindNewestKind5()
 {
-    return FindNewestOfKind(Iface()->mStack, 5);
+    return FindNewestOfKind(*mStack, 5);
 }
 
 BodyPartEntry *cTSCASBodyPartSystem::FindNewestKind6()
 {
-    return FindNewestOfKind(Iface()->mStack, 6);
+    return FindNewestOfKind(*mStack, 6);
 }
 
 bool BodyPartSystemIface::ItemsMatchNewestKind5(const BodyPartItemVector *items)
 {
-    const BodyPartEntry *record = reinterpret_cast<cTSCASBodyPartSystem *>(SystemOf(this))->FindNewestKind5();
+    const BodyPartEntry *record = System()->FindNewestKind5();
     if (!record) return false;
-    const int32_t count = static_cast<int32_t>(reinterpret_cast<const uint8_t *>(items->mLast) - reinterpret_cast<const uint8_t *>(items->mFirst)) / 0x44;
-    const int32_t recordCount = static_cast<int32_t>(record->mItemsLast - record->mItemsFirst) / 0x44;
-    if (recordCount != count) return false;
-    const BodyPartItem *mine = items->mFirst;
-    const BodyPartItem *theirs = reinterpret_cast<const BodyPartItem *>(record->mItemsFirst);
-    for (uint32_t i = 0; i < static_cast<uint32_t>(count); ++i) {
-        if (mine[i].mFirst.mString != theirs[i].mFirst.mString) return false;
-        if (mine[i].mSecond.mString != theirs[i].mSecond.mString) return false;
-        if (mine[i].mValue != theirs[i].mValue) return false;
-    }
-    return true;
+    return std::equal(items->begin(), items->end(), record->mItems.begin(), record->mItems.end(),
+                      [](const BodyPartItem &a, const BodyPartItem &b) {
+                          return a.mFirst.mString == b.mFirst.mString && a.mSecond.mString == b.mSecond.mString && a.mValue == b.mValue;
+                      });
 }
 
 bool BodyPartSystemIface::MatchesNewestKind6(const NamedWeight *named)
 {
-    const BodyPartEntry *record = reinterpret_cast<cTSCASBodyPartSystem *>(SystemOf(this))->FindNewestKind6();
+    const BodyPartEntry *record = System()->FindNewestKind6();
     if (!record) return false;
-    const char *text = VirtualCall<const char *(__thiscall *)(const void *), 5>(named);
-    const std::string copy(text);
-    return std::strlen(record->Name()) == copy.size() && std::memcmp(record->Name(), copy.data(), copy.size()) == 0 &&
-           record->mWeight == named->mWeight;
+    const std::string copy(named->mName.AsInterface()->ToChar());
+    return record->mName.mString == copy && record->mWeight == named->mWeight;
 }
 
 namespace {
 
-// Shared body of slots 44 and 46: `matches(value)` picks the kind-3 records by their value field.
-template <typename Matches> void CollectNames(BodyPartSystemIface *self, StringVector *out, Matches matches)
+// Appends the names of the part records with a weight whose value `matches` picks.
+template <typename Matches> void AppendPartNames(const BodyPartEntryVector &stack, NameVector *out, Matches matches)
 {
-    if (self->mAge == 0) return;
-    if (out->mFirst != out->mLast) {
-        for (cRZString *s = out->mFirst; s != out->mLast; ++s) VirtualCall<void(__thiscall *)(void *, uint32_t), 33>(s, 0);
-        out->mLast = out->mFirst;
-    }
-    for (const BodyPartEntry *e = self->mStack->mFirst; e != self->mStack->mLast; ++e) {
-        if (e->mWeight == 0.0f) continue;
-        if (e->mKind == 3 && matches(e->mValue)) {
-            cRZString name;
-            name.Construct(e->Name());
-            OriginalFunction<void(__thiscall *)(StringVector *, const cRZString *), 0x3a05e0>()(out, &name);
-            name.Destruct();
-        }
+    for (const BodyPartEntry &e : stack) {
+        if (e.mWeight == 0.0f) continue;
+        if (e.mKind == 3 && matches(e.mValue)) out->push_back(cRZString(e.Name()));
     }
 }
 
 } // namespace
 
-void BodyPartSystemIface::CollectNamesValue0B(StringVector *out)
+void BodyPartSystemIface::CollectNamesValue0B(NameVector *out)
 {
-    CollectNames(this, out, [](int32_t value) { return value == 0 || value == 0xb; });
+    if (mAge == 0) return;
+    out->clear();
+    AppendPartNames(*mStack, out, [](int32_t value) { return value == 0 || value == 0xb; });
 }
 
-void BodyPartSystemIface::CollectNamesValue5(StringVector *out)
+void BodyPartSystemIface::CollectNamesValue5(NameVector *out)
 {
-    CollectNames(this, out, [](int32_t value) { return value == 5; });
+    if (mAge == 0) return;
+    out->clear();
+    AppendPartNames(*mStack, out, [](int32_t value) { return value == 5; });
 }
 
-namespace {
-
-// Leaves a tree empty after its nodes were erased by the tree's own erase: the head points at itself, size 0.
-void ResetTreeHeader(TreeHeader *tree)
-{
-    TreeHeader::Node *head = tree->mHead;
-    head->mParent = head;
-    head->mLeft = head;
-    head->mRight = head;
-    tree->mSize = 0;
-}
-
-} // namespace
-
-void BodyPartSystemIface::ClearTreeAt14()
-{
-    TreeHeader *tree = mTree14;
-    OriginalFunction<void(__thiscall *)(TreeHeader *, TreeHeader *, TreeHeader::Node *), 0xcdb400>()(tree, tree, tree->mHead->mParent);
-    ResetTreeHeader(tree);
-}
+void BodyPartSystemIface::ClearRegionMasks() { mRegionMasks->clear(); }
 
 void BodyPartSystemIface::ResetState()
 {
-    const uint8_t *zeroGuid = OriginalFunction<const uint8_t *(__cdecl *)(), 0x4f8e50>()();
+    const uint8_t *zeroGuid = reinterpret_cast<const uint8_t *>(nTSCASCore::GetZeroResourceKey());
     CopyBlock16(mBlockB8, zeroGuid);
-    zeroGuid = OriginalFunction<const uint8_t *(__cdecl *)(), 0x4f8e50>()();
+    zeroGuid = reinterpret_cast<const uint8_t *>(nTSCASCore::GetZeroResourceKey());
     CopyBlock16(mBlockC8, zeroGuid);
-    zeroGuid = OriginalFunction<const uint8_t *(__cdecl *)(), 0x4f8e50>()();
+    zeroGuid = reinterpret_cast<const uint8_t *>(nTSCASCore::GetZeroResourceKey());
     CopyBlock16(mBlockD8, zeroGuid);
-    using Erase = void(__thiscall *)(TreeHeader *, TreeHeader *, TreeHeader::Node *);
-    TreeHeader *treeC = mTreeC;
-    mDword108 = 1;
-    OriginalFunction<Erase, 0xcdb5e0>()(treeC, treeC, treeC->mHead->mParent);
-    ResetTreeHeader(treeC);
-    VirtualCall<void(__thiscall *)(void *), 16>(this);
-    if (mAge != 0) {
-        TreeHeader *byAge = reinterpret_cast<TreeHeader *>(reinterpret_cast<uint8_t *>(this) + (mAge + 7) * 8);
-        OriginalFunction<Erase, 0xcdc280>()(byAge, byAge, byAge->mHead->mParent);
-        ResetTreeHeader(byAge);
-    }
-    TreeHeader *tree58 = reinterpret_cast<TreeHeader *>(reinterpret_cast<uint8_t *>(this) + 0x58);
-    OriginalFunction<Erase, 0xcdc300>()(tree58, tree58, tree58->mHead->mParent);
-    ResetTreeHeader(tree58);
-    OriginalFunction<void(__thiscall *)(void *), 0xd0a9e0>()(reinterpret_cast<uint8_t *>(this) + 0x13c);
-    OriginalFunction<void(__thiscall *)(void *), 0xcfebc0>()(reinterpret_cast<uint8_t *>(this) + 0x130);
-    OriginalFunction<void(__thiscall *)(void *), 0xce9530>()(SystemOf(this));
-    static_cast<cTSCASBodyPartSystem *>(SystemOf(this))->ResetKeys(); // 0xce9690, a tail jump in the original
+    mCoatFlags = 1;
+    mShapes->clear();
+    Face()->ClearStacks();
+    if (mAge != 0) AgeArchetypes().clear();
+    mModifiers.clear();
+    mGeometry.Clear();
+    mLockedObjects.Clear();
+    auto *const system = System();
+    system->ForgetRegionGroup();
+    system->ResetKeys(); // 0xce9690, a tail jump in the original
 }
 
 void BodyPartSystemIface::PopEntry(uint32_t moveToRedo)
 {
-    BodyPartEntryVector *stack = mStack;
-    if (stack->mFirst == stack->mLast) return;
-    BodyPartEntry removed;
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xcddbc0>()(&removed, stack->mLast - 1); // copy constructor
-    stack = mStack;
-    DestroyEntry(stack->mLast[-1]);
-    stack->mLast = stack->mLast - 1;
-    if ((moveToRedo & 0xff) != 0) AppendEntry(mRedoStack, removed);
-    OriginalFunction<void(__thiscall *)(void *), 0xce9530>()(SystemOf(this));
-    OriginalFunction<void(__thiscall *)(void *), 0xcebb70>()(SystemOf(this));
-    DestroyEntry(removed);
+    if (mStack->empty()) return;
+    const BodyPartEntry removed(mStack->back());
+    mStack->pop_back();
+    if ((moveToRedo & 0xff) != 0) mRedoStack->push_back(removed);
+    auto *const system = System();
+    system->ForgetRegionGroup();
+    system->ClearPartMeshes();
 }
 
 void BodyPartSystemIface::RedoEntry()
 {
-    BodyPartEntryVector *redo = mRedoStack;
-    if (redo->mFirst == redo->mLast) return;
-    BodyPartEntry record;
-    OriginalFunction<void(__thiscall *)(BodyPartEntry *, const BodyPartEntry *), 0xcddbc0>()(&record, redo->mLast - 1); // copy constructor
-    redo = mRedoStack;
-    DestroyEntry(redo->mLast[-1]);
-    redo->mLast = redo->mLast - 1;
-    const char *name = record.Name();
-    uint32_t weightBits;
-    std::memcpy(&weightBits, &record.mWeight, 4);
-    using AddNamedWeight = void(__thiscall *)(void *, const char *, uint32_t, uint32_t);
-    switch (static_cast<uint32_t>(record.mKind)) {
-    case 0: VirtualCall<void(__thiscall *)(void *, const char *), 47>(this, name); break;
-    case 1: VirtualCall<void(__thiscall *)(void *, const char *, uint32_t, uint32_t), 48>(this, name, weightBits, 1); break;
-    case 2: OriginalFunction<AddNamedWeight, 0xcf5930>()(SystemOf(this), name, weightBits, 1); break;
-    case 3:
-        VirtualCall<void(__thiscall *)(void *, const char *, uint32_t, uint32_t), 38>(this, name, record.mWeight > 0.5f ? 1 : 0, 0);
-        break;
-    case 5: VirtualCall<void(__thiscall *)(void *, const void *), 33>(this, &record.mItemsFirst); break;
-    case 7: OriginalFunction<AddNamedWeight, 0xcf5930>()(SystemOf(this), name, weightBits, 0); break;
-    case 8: VirtualCall<void(__thiscall *)(void *), 32>(this); break;
+    if (mRedoStack->empty()) return;
+    const BodyPartEntry record(mRedoStack->back());
+    mRedoStack->pop_back();
+    const char *const name = record.Name();
+    auto *const system = System();
+    switch (record.mKind) {
+    case 0: Face()->PushKind0(name); break;
+    case 1: Face()->AddMorph(name, record.mWeight, 1); break;
+    case 2: system->PushNamedWeight(name, record.mWeight, true); break;
+    case 3: Face()->ApplyGuidText(name, record.mWeight > 0.5f ? 1 : 0, 0); break;
+    case 5: Face()->PushKind5(&record.mItems); break;
+    case 7: system->PushNamedWeight(name, record.mWeight, false); break;
+    case 8: Face()->PushMarker(); break;
     default: break;
     }
-    DestroyEntry(record);
 }
 
 void BodyPartSystemIface::ClearStacks()
 {
-    BodyPartEntryVector *redo = mRedoStack;
-    if (redo->mFirst != redo->mLast) {
-        for (BodyPartEntry *e = redo->mFirst; e != redo->mLast; ++e) DestroyEntry(*e);
-        redo->mLast = redo->mFirst;
-    }
-    BodyPartEntryVector *stack = mStack;
-    if (stack->mFirst != stack->mLast) {
-        for (BodyPartEntry *e = stack->mFirst; e != stack->mLast; ++e) DestroyEntry(*e);
-        stack->mLast = stack->mFirst;
-    }
-    OriginalFunction<void(__thiscall *)(void *), 0xce9530>()(SystemOf(this));
-    OriginalFunction<void(__thiscall *)(void *), 0xcebb70>()(SystemOf(this));
+    mRedoStack->clear();
+    mStack->clear();
+    auto *const system = System();
+    system->ForgetRegionGroup();
+    system->ClearPartMeshes();
 }
 
-void BodyPartSystemIface::PushKind0(const char *name)
-{
-    BodyPartEntry e;
-    using NamedCtor = void(__thiscall *)(BodyPartEntry *, const char *, int32_t, int32_t, float);
-    OriginalFunction<NamedCtor, 0xcddc80>()(&e, name, 0, 0, 1.0f);
-    AppendEntry(mStack, e);
-    DestroyEntry(e);
-}
+void BodyPartSystemIface::PushKind0(const char *name) { mStack->push_back(BodyPartEntry(name, 0, 1.0f)); }
 
 // ---- The +0 face and the system's start-up helpers ----------------------------------------------------------------
 
@@ -552,121 +409,67 @@ namespace {
 
 constexpr uint32_t kIID_cITSCASBodyPartSystem = 0xcb7d64f8;
 
-// Slots of the cITSCASBodyPartSystem face these functions call on the system's own +0x1c subobject.
-constexpr int kSlotLoadBodyPartData = 4; // vf28_4 0xcf3750 (ret 0)
-constexpr int kSlotResetState = 9;       // 0xcf7110
-constexpr int kSlotClearTreeAt14 = 10;   // 0xcf71f0
-constexpr int kSlotStoreKey = 58;        // 0xcf8140 (ret 8)
+// What these registrations make resources with: a factory's id and the resource type it makes.
+constexpr uint32_t kBodyPartDataFactory = 0x6ccef9f2;
+constexpr uint32_t kBodyPartDataType = 0xcccef852;
+constexpr uint32_t kLockedObjectFactory = 0xaba91d51;
+constexpr uint32_t kLockedObjectType = 0x11db585b;
 
-void CallFaceSlot(cTSCASBodyPartSystem *self, int slot)
+cITSPersistSystem *PersistSystem()
 {
-    void *face = self->Iface();
-    using Fn = void(__thiscall *)(void *);
-    (*reinterpret_cast<Fn *const *>(face))[slot](face);
+    return CachedService<cITSPersistSystem, ts2_rva_10faf6c, 0x056b906e, 0x9af5e924>();
 }
 
-// The game's resource-type ids and groups these registrations use.
-constexpr uint32_t kBodyPartDataType = 0x6ccef9f2;
-constexpr uint32_t kBodyPartDataGroup = 0xcccef852;
-constexpr uint32_t kLockedObjectType = 0xaba91d51;
-constexpr uint32_t kLockedObjectGroup = 0x11db585b;
-
-// The persist resource manager: the cached service object (0xb390c0), then its slot 3.
-void *PersistResourceManager()
+cIGZPersistResourceManager *PersistResourceManager()
 {
-    void *service = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    return VirtualCall<void *(__thiscall *)(void *), 3>(service);
+    return static_cast<cIGZPersistResourceManager *>(PersistSystem()->GetResourceManager());
 }
-
-// Slot 20 of the persist resource manager: registers `factory` for a type and group (null: none).
-void RegisterFactory(void *manager, uint32_t type, uint32_t group, void *factory)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void *), 20>(manager, type, group, factory);
-}
-
-// A cheat command built as the original builds it inline: a 16-byte cCommandT (the 12-byte cCommand from its constructor
-// 0xaf7820, the fourth word left as allocated), then the class's own game vtable. The cheat classes are not ours.
-void *NewCheatCommand(uint32_t vtableRva)
-{
-    auto *command = static_cast<nGZCommandParser::cCommand *>(::operator new(0x10));
-    command->Construct();
-    command->mVTable = GameAddress<void>(vtableRva);
-    return command;
-}
-constexpr uint32_t kBlendLimitCheatVTable = 0xeba440;
-constexpr uint32_t kPurgeFaceSystemMemoryCheatVTable = 0xeba3b4;
-
-// nTSCASCore::cTSBodyPartDataFactory, built as Init builds it inline (12 bytes): the cIGZPersistResourceFactory vtable
-// (a dead store), the cRZUnknown part at +4 (0x1b9052: vtable, zero count), then the class's two game vtables. Not ours.
-struct BodyPartDataFactory {
-    const void *mVTable;  // +0 0xeba300
-    RZUnknownLayout mUnknown; // +4 0xeba320, count +8
-};
-static_assert(sizeof(BodyPartDataFactory) == 0xc, "BodyPartDataFactory layout");
-constexpr uint32_t kPersistResourceFactoryVTable = 0xda6718;
-constexpr uint32_t kBodyPartDataFactoryVTable = 0xeba300;
-constexpr uint32_t kBodyPartDataFactoryVTable4 = 0xeba320;
-
-// The cheat system (the framework's slot 5 with these ids) and its slot 4, which registers a command.
-constexpr uint32_t kCheatSystemClsid = 0x2a4915ea;
-constexpr uint32_t kCheatSystemIid = 0x4a490e00;
 
 } // namespace
 
 bool cTSCASBodyPartSystem::QueryInterface(uint32_t riid, void **out)
 {
-    if (riid != kIID_cITSCASBodyPartSystem) {
-        return rz::cRZSystemServiceAdapters::QueryInterface(reinterpret_cast<rz::cRZSystemService *>(this), nullptr, riid, out);
-    }
-    *out = Iface();
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(this); // AddRef through the +0 vtable
+    if (riid != kIID_cITSCASBodyPartSystem) return rz::cRZSystemService::QueryInterface(riid, out);
+    *out = static_cast<cITSCASBodyPartSystem *>(this);
+    AddRef();
     return true;
 }
 
 bool cTSCASBodyPartSystem::Init()
 {
     // The base's Init (shared 0x144910) answers true without side effects: the original's early return is dead.
-    void *manager = PersistResourceManager();
-    auto *factory = static_cast<BodyPartDataFactory *>(::operator new(sizeof(BodyPartDataFactory)));
-    factory->mVTable = GameAddress<void>(kPersistResourceFactoryVTable);
-    factory->mUnknown.Construct();
-    factory->mVTable = GameAddress<void>(kBodyPartDataFactoryVTable);
-    factory->mUnknown.mVTable = GameAddress<void>(kBodyPartDataFactoryVTable4);
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(factory); // AddRef
-    RegisterFactory(manager, kBodyPartDataType, kBodyPartDataGroup, factory);
+    cIGZPersistResourceManager *const manager = PersistResourceManager();
+    auto *const factory = new cTSBodyPartDataFactory;
+    factory->AddRef();
+    manager->RegisterFactory(kBodyPartDataFactory, kBodyPartDataType, factory);
     mLockedObjects.RegisterNoFactory();
-    CallFaceSlot(this, kSlotLoadBodyPartData);
+    LoadFaceData();
 
-    void *blendLimit = NewCheatCommand(kBlendLimitCheatVTable);
-    ScopedRef cheats{nullptr};
-    if (void *framework = GetServiceObject()) {
-        VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), 5>(framework, kCheatSystemClsid, kCheatSystemIid,
-                                                                                       &cheats.mObject);
+    nGZCommandParser::cICommand *const blendLimit = new cBlendLimitCheat;
+    {
+        cRZAutoRefCount<cITSCheatSystem> cheats;
+        if (cIGZFrameWork *framework = RZFramework()) {
+            framework->GetSystemService(cITSCheatSystem::kClsid, cITSCheatSystem::kIid, cheats.AsPPVoid());
+        }
+        if (cheats) cheats->AddCommand(blendLimit);
     }
-    if (cheats.mObject) VirtualCall<uint32_t(__thiscall *)(void *, void *), 4>(cheats.mObject, blendLimit);
-    cheats.ReleaseObject();
 
-    void *purge = NewCheatCommand(kPurgeFaceSystemMemoryCheatVTable);
-    OriginalFunction<void(__cdecl *)(void *), 0xb39640>()(purge); // registers the command with the cheat system
-    void *director = GetDirectorFrameworkObject();
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t *), 7>(director, &mDirectorCookie);
-    VirtualCall<uint32_t(__thiscall *)(void *), 2>(factory); // Release
+    nGZCommandParser::cICommand *const purge = new cPurgeFaceSystemMemoryCheat;
+    nTSSG::RegisterCheatIfTestingEnabled(purge); // registers the command with the cheat system
+    cIGZCOM *director = GZCOM();
+    director->CreateGuid(&mDirectorCookie);
+    factory->Release();
     return true;
 }
 
 bool cTSCASBodyPartSystem::Shutdown()
 {
-    CallFaceSlot(this, kSlotClearTreeAt14);
-    CallFaceSlot(this, kSlotResetState);
+    ClearRegionMasks();
+    ResetState();
     mRecords->clear();
-    using Erase = void(__thiscall *)(TreeHeader *, TreeHeader *, TreeHeader::Node *);
-    TreeHeader *tree20 = mTree20;
-    OriginalFunction<Erase, 0xcdbf10>()(tree20, tree20, tree20->mHead->mParent);
-    ResetTreeHeader(tree20);
-    TreeHeader *tree4C = &mResources;
-    OriginalFunction<Erase, 0xcdbc10>()(tree4C, tree4C, tree4C->mHead->mParent);
-    ResetTreeHeader(tree4C);
-    OriginalFunction<void(__thiscall *)(void *), 0xcfebc0>()(&mLockedObjects); // the locked-object manager's clear
+    mOffsetLimits->clear();
+    mResources.clear();
+    mLockedObjects.Clear();
     return true; // the base's Shutdown (shared 0x144910, a tail jump in the original)
 }
 
@@ -704,7 +507,7 @@ void cTSCASBodyPartSystem::InitTargetSurfaceNames()
     };
     const char *const kSnout = "snout";
     const char *const kCranium = "cranium";
-    const char *const kBody = GameAddress<const char>(0xdbcf58); // a 4-character region name in the image
+    const char *const kBody = "body";
     const Target kTargets[] = {
         {"jaw", kSnout, 5, 2},
         {"jaw_grip", kSnout, 5, 2},
@@ -727,26 +530,13 @@ void cTSCASBodyPartSystem::InitTargetSurfaceNames()
 
 void cTSCASBodyPartSystem::ResetKeys()
 {
-    // A function-local static in the image (guard 0x10d9f64): a copy of the GUID at 0x10d9f44 taken on first use.
-    int *guard = GameAddressOpaque<int>(0x10d9f64);
-    uint8_t *key = GameAddress<uint8_t>(0x10d9f54);
-    BodyPartSystemIface *face = Iface();
-    for (uint32_t index = 0; index < 2; ++index) {
-        if (*guard > _Init_thread_epoch) {
-            _Init_thread_header(guard);
-            if (*guard == -1) {
-                CopyBlock16(key, GameAddress<uint8_t>(0x10d9f44));
-                _Init_thread_footer(guard);
-            }
-        }
-        VirtualCall<void(__thiscall *)(void *, uint32_t, const void *), kSlotStoreKey>(face, index, key);
-    }
+    for (uint32_t index = 0; index < 2; ++index) StoreKey(index, GetZeroResourceKey());
 }
 
 // `this` is not read.
 void cTSCASLockedObjectManager::RegisterNoFactory()
 {
-    RegisterFactory(PersistResourceManager(), kLockedObjectType, kLockedObjectGroup, nullptr);
+    PersistResourceManager()->RegisterFactory(kLockedObjectFactory, kLockedObjectType, nullptr);
 }
 
 // ---- Slot 4: the FACE resource load (lane IU) -------------------------------------------------------------------------
@@ -762,119 +552,69 @@ struct DirectoryNode {
 static_assert(sizeof(DirectoryNode) == 0x20, "DirectoryNode layout");
 
 constexpr uint32_t kFaceDirectoriesQuery = 0x8ded6280;  // cTSAppCommonImpl slot 5: the directories to search
-constexpr uint32_t kPersistOpenSegment = 21;            // the persist service: open a package as a segment
-constexpr uint32_t kSegmentInterface = 0x3b2271bb;
-constexpr uint32_t kSegmentGroup = 4;                   // the segment's group id
-constexpr uint32_t kManagerGetResource = 39;            // the resource manager: fetch a resource by key
+constexpr uint32_t kOpenMode = 2;
 constexpr uint32_t kFaceResourceType = 0x46414345;      // 'FACE'
-constexpr uint32_t kResourceStreamIid = 0xc56b8f08;     // the resource's input stream
-constexpr uint32_t kResourceDone = 6;                   // the resource's slot 6, called once it has been read
-constexpr uint32_t kStreamReadUint32 = 13;
-constexpr uint32_t kStreamReadFloat = 21;
-constexpr uint32_t kStreamReadString = 24;
-constexpr int kSlotAddRegionMorph = 64;                 // the face's slot 64 (0x100)
-
-template <typename R = uint32_t, typename... A> R CallSlot(void *object, uint32_t slot, A... args)
-{
-    using Fn = R(__thiscall *)(void *, A...);
-    return (*reinterpret_cast<Fn *const *>(object))[slot](object, args...);
-}
-
-void ReleaseIf(void *object)
-{
-    if (object) CallSlot(object, 2);
-}
+constexpr uint32_t kSerialRecordIid = 0xc56b8f08;       // cIGZPersistDBSerialRecord
 
 } // namespace
 
 void BodyPartSystemIface::LoadFaceData()
 {
-    auto *system = static_cast<cTSCASBodyPartSystem *>(SystemOf(this));
-    if (auto *records = system->mRecords) records->clear();
-    if (TreeHeader *names = system->mTree20) {
-        using Erase = void(__thiscall *)(TreeHeader *, TreeHeader *, TreeHeader::Node *);
-        OriginalFunction<Erase, 0xcdbf10>()(names, names, names->mHead->mParent);
-        ResetTreeHeader(names);
-    }
-    void *persist = CachedServiceGetter<0x10faf6c, 0x056b906e, 0x9af5e924>();
-    CallSlot<void *>(persist, 3); // the resource manager, asked for and not used
+    cTSCASBodyPartSystem *const system = System();
+    if (mRecords != nullptr) mRecords->clear();
+    if (mOffsetLimits != nullptr) mOffsetLimits->clear();
+    cITSPersistSystem *const persist = PersistSystem();
+    persist->GetResourceManager(); // asked for and not used
 
     appdebugger::ListHeader directories{nullptr, 0};
     auto *sentinel = static_cast<DirectoryNode *>(appdebugger::AllocateListNodes(1, 0));
     sentinel->mNext = sentinel;
     sentinel->mPrev = sentinel;
     directories.mHead = sentinel;
-    appinit::CommonImplSlot5(kFaceDirectoriesQuery, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&directories)), 1, 1,
+    appinit::GetAppOptionList(kFaceDirectoriesQuery, &directories, 1, 1,
                              0xffffffffu);
     for (DirectoryNode *node = sentinel->mNext; node != sentinel; node = node->mNext) {
-        cRZString path;
-        path.Construct(node->mText.c_str());
-        void *segment = nullptr;
-        if (!cRZFile::PathExists(*path.AsInterface())) {
-            path.Destruct();
-            continue;
-        }
-        cRZFileName fileName;
-        fileName.Construct(&path);
+        const cRZString path(node->mText.c_str());
+        if (!cRZFile::PathExists(*path.AsInterface())) continue;
+        cRZAutoRefCount<cITSPersistDBSegment> segment;
+        cRZFileName fileName(path);
         cRZString drivePath;
         fileName.GetDrivePath(&drivePath);
         const cRZString &namePart = *fileName.GetName();
-        cRZString name;
-        name.Construct();
-        name.mString.assign(namePart.mString.data(), namePart.mString.size());
-        CallSlot(persist, kPersistOpenSegment, kSegmentInterface, &segment, 2u, drivePath.ToChar(), name.ToChar(), 1u, 1u);
+        const cRZString name(namePart.mString);
+        persist->OpenSegmentFromValues(cITSPersistDBSegment::kIid, segment.AsPPVoid(), kOpenMode, drivePath.ToChar(), name.ToChar(), 1, 1);
         // The original asks the segment for its group without checking that it opened.
-        const uint32_t key[4] = {kFaceResourceType, CallSlot(segment, kSegmentGroup), 1, 0};
-        void *resource = nullptr;
-        void *manager = CallSlot<void *>(persist, 3);
-        const bool found = CallSlot<uint8_t>(manager, kManagerGetResource, key, &resource, 0u) != 0;
-        if (found) {
-            void *stream = nullptr;
-            CallSlot(resource, 0, kResourceStreamIid, &stream);
-            uint32_t version = 0; // read and not used
-            CallSlot(stream, kStreamReadUint32, &version);
-            uint32_t count = 0;
-            CallSlot(stream, kStreamReadUint32, &count);
-            for (uint32_t i = 0; i < count; ++i) {
-                cRZString text[4];
-                for (cRZString &t : text) t.Construct();
-                for (cRZString &t : text) CallSlot(stream, kStreamReadString, t.AsInterface());
-                OriginalFunction<void(__thiscall *)(void *, const char *, const char *, const char *, const char *), 0xce0b30>()(
-                    system, text[0].ToChar(), text[1].ToChar(), text[2].ToChar(), text[3].ToChar());
-                for (int k = 3; k >= 0; --k) text[k].Destruct();
-            }
-            uint32_t morphs = 0;
-            CallSlot(stream, kStreamReadUint32, &morphs);
-            // As in the original, the numbers live across iterations: a read that fails leaves the previous value.
-            uint32_t a = 0, b = 0;
-            float x = 0, y = 0;
-            for (uint32_t i = 0; i < morphs; ++i) {
-                cRZString first, second;
-                first.Construct();
-                second.Construct();
-                CallSlot(stream, kStreamReadUint32, &a);
-                CallSlot(stream, kStreamReadUint32, &b);
-                CallSlot(stream, kStreamReadString, first.AsInterface());
-                CallSlot(stream, kStreamReadString, second.AsInterface());
-                CallSlot(stream, kStreamReadFloat, &x);
-                CallSlot(stream, kStreamReadFloat, &y);
-                VirtualCall<void(__thiscall *)(void *, uint32_t, uint32_t, const char *, const char *, float, float),
-                            kSlotAddRegionMorph>(this, a, b, first.ToChar(), second.ToChar(), x, y);
-                second.Destruct();
-                first.Destruct();
-            }
-            CallSlot(resource, kResourceDone);
-            ReleaseIf(stream);
-            ReleaseIf(resource);
-        } else {
-            ReleaseIf(resource);
+        const cGZPersistResourceKey key = {kFaceResourceType, segment->GetSegmentGroup(), 1, 0};
+        cRZAutoRefCount<cIGZPersistDBRecord> record;
+        if (static_cast<cIGZPersistResourceManager *>(persist->GetResourceManager())->OpenRecord(key, record.AsOut(), 0) == 0) continue;
+        cRZAutoRefCount<cIGZPersistDBSerialRecord> fields;
+        record->QueryInterface(kSerialRecordIid, fields.AsPPVoid());
+        uint32_t version = 0; // read and not used
+        fields->GetFieldUint32(&version);
+        uint32_t pairs = 0;
+        fields->GetFieldUint32(&pairs);
+        for (uint32_t i = 0; i < pairs; ++i) {
+            cRZString text[4];
+            for (cRZString &t : text) fields->GetFieldString(&t);
+            system->AddRegionPair(text[0].ToChar(), text[1].ToChar(), text[2].ToChar(), text[3].ToChar());
         }
-        name.Destruct();
-        drivePath.Destruct();
-        fileName.Destruct();
-        ReleaseIf(segment);
-        path.Destruct();
-        if (found) break; // the first package that has the resource is the only one read
+        uint32_t limits = 0;
+        fields->GetFieldUint32(&limits);
+        // As in the original, the numbers live across iterations: a read that fails leaves the previous value.
+        uint32_t kind = 0, subKind = 0;
+        float low = 0, high = 0;
+        for (uint32_t i = 0; i < limits; ++i) {
+            cRZString first, second;
+            fields->GetFieldUint32(&kind);
+            fields->GetFieldUint32(&subKind);
+            fields->GetFieldString(&first);
+            fields->GetFieldString(&second);
+            fields->GetFieldFloat32(&low);
+            fields->GetFieldFloat32(&high);
+            Face()->SetOffsetLimits(kind, subKind, first.ToChar(), second.ToChar(), low, high);
+        }
+        record->Close();
+        break; // the first package that has the resource is the only one read
     }
     appdebugger::DestroyStringListNodes(&directories, directories.mHead);
     FreeThroughAllocatorService(directories.mHead, 1);

@@ -187,7 +187,7 @@ public:
     void Read(ifaces::cIGZPersistReader *reader) override;  // 0xab23d0
     cPersistTypeInfo GetTypeInfo() override;                // 0xab3980: {"cImageData", 0x1c4a276c, 9}
     void Write(ifaces::cIGZPersistWriter *writer) override; // 0xab3b20
-    uint32_t GetOwnerInfo() override;                       // the cSGResource part's (0xa3c750)
+    void *GetOwnerInfo() override;                       // the cSGResource part's (0xa3c750)
 
     // ---- cISGResource (the virtual base) ----
     const void *GetRecord18() override; // 0xab1c00: "_txtr"
@@ -262,11 +262,12 @@ class cImageDataSubobject {
 public:
     // vf108_6 (11 bytes, 0xab32f3: sub ecx,[ecx-4]; sub ecx,0x38; jmp 0xa3c750): cSGSecondary::VirtualBaseIfObject.
     void *VirtualBaseIfObject();
+    // The names of the two below are ours, read off the records they answer ("suffix" and "tag" are interpretive).
     // vf108_18 (14 bytes, 0xab1bf6 -> 0xab1c00): the record "_txtr" in the image (RVA 0xdb0818); the displacement is
     // still read, so a null `this` faults as the original does.
-    void *ConstantSlot18();
+    void *TextureSuffixThunk();
     // vf108_19 (14 bytes, 0xab1bd4 -> 0xab1be0): the record "6tx" (RVA 0xda6450).
-    void *ConstantSlot19();
+    void *TextureTagThunk();
 };
 
 } // namespace nGZSceneGraph

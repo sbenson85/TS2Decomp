@@ -15,7 +15,7 @@
 // thunks 0x2118a5 / 0x2118ad / 0x2118b5, 0x210e42 / 0x210e4a / 0x210e52, 0x211cc1 / 0x211cc9 / 0x211cd1) and the service
 // accessors (the folded 0x2112e0, 0x211d30, 0x2112e7, 0x2113e0, 0x211d40).
 //
-// Every object the listener reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's
+// Every object the listener reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's
 // cell 0x10c9378 and the cache 0x10f5194), the persist resource manager, the tuning set and its persist face, the renderer
 // and its rolloff face, the app (0x10cc288) with the world and the active object, the state service (0x10cc458) with the
 // view (slots 110 / 142, a hand-made vtable), the message server (0x10f519c), the cheat parser. The events are real
@@ -23,13 +23,14 @@
 // pool), the message a real cRZMessage2Standard (0x1c033d, RZMemory), both logged by content. Stood in on both sides: the
 // world update 0x211dce (writes +0x30, +0x54, +0xd8, +0xdc and the primary's target), the cell's world position 0x7dcc00,
 // the stopwatch's Start / Elapsed / restart, the message-id walks, the log line (cRZStd's slot 2). Run for real: the
-// smoothing step 0x98ba40, the number reader 0x1b1008, strtoul, the critical section. Compared after every operation: the
+// smoothing step 0x98ba40 (the image's on the original side, ours on ours), the number reader 0x1b1008, strtoul, the critical section. Compared after every operation: the
 // result and the out buffers, every field (the never-written bytes on the 0xc5 route; the factory route fills them with
 // 0xc5 after construction), the vtable words, the message ids, the lock's count, the event log and every fake's count.
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
+#include "vt_pairs.h"
 
 #include "audio/cTSAudioEvent.h"
 #include "audio/cTSAudioListener.h"
@@ -242,15 +243,35 @@ void *__cdecl StandCellToWorld(float *out, const int32_t *cell, int32_t level)
     out[2] = float(cell[1]) * 16.0f - 0.25f;
     return out;
 }
+// Compare C string bytes (content, not address) so C++ literals match image strings.
+void PushText(const char *s)
+{
+    if (!s) {
+        Ev(0xffffffffu);
+        return;
+    }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) Ev(*p);
+    Ev(0);
+}
+void PushTextTo(Blob &b, const char *s)
+{
+    if (!s) {
+        b.push_back(0xffffffffu);
+        return;
+    }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) b.push_back(*p);
+    b.push_back(0);
+}
+
 // The log line: cRZStd's slot 2 (cdecl: the object, channel, level, format, arguments: words; %f a double).
 void __cdecl LogLine(cRZStd *self, uint32_t channel, uint32_t level, const char *format, ...)
 {
     Ev(0x10600);
-    Ev(self->mFirst - P(GameAddress<void>(0)));
-    Ev(self->mSecond);
+    PushText(self->mFile);
+    Ev(self->mLine);
     Ev(channel);
     Ev(level);
-    Ev(P(format) - P(GameAddress<void>(0)));
+    PushText(format);
     va_list args;
     va_start(args, format);
     for (const char *f = format; *f; ++f) {
@@ -452,7 +473,7 @@ void BuildFakes(uint32_t seed)
     F(kState).Set(33, 0, P(&F(kStateT)));
     F(kStateT).Set(18, 0, 0, &ViewOf);
     F(kServer).Set(4, "p-", 0, &Post);
-    F(kParser).Set(2, "ppdd", 0, &ParserArgs);
+    F(kParser).Set(2, "xpdd", 0, &ParserArgs);
     F(kMessage).Set(4, 0, 0, &MessageId);
 
     *GameAddress<void *>(0x10c9378) = &F(kService);
@@ -511,7 +532,7 @@ void Dump(Blob &b, void *object, bool ours)
         b.push_back(Word(object, kFaces[f]) == (ours ? P(gOurVT[f]) : P(GameAddress<void>(kGameVT[f]))) ? 0x7a000000u + f : 0xbad);
     for (uint32_t off = 0x10; off < Lis::kSize; off += 4) {
         if (off == 0x20) { // the lock: the game's vtable, the count in its block
-            b.push_back(Word(object, off) == P(GameAddress<void>(cRZCriticalSection::kVTable)) ? 0x10c4u : 0xbad);
+            b.push_back(vtpair::IsTableOf(Word(object, off), ours ? vtpair::Side::Ours : vtpair::Side::Original, cRZCriticalSection::kVTable) ? 0x10c4u : 0xbad);
             b.push_back(reinterpret_cast<const cRZCriticalSection *>(Face(object, off))->mBlock->lockCount);
             off += 4;
             continue;
@@ -544,7 +565,7 @@ std::vector<Op> MakeOps(uint32_t seed)
     return ops;
 }
 
-const uint32_t kIids[] = {1, Lis::kIid, Lis::kMessageTargetIid, Lis::kServiceId, 0x6b8d3d09, 0x12345678};
+const uint32_t kIids[] = {1, cITSAudioListener::kIid, Lis::kMessageTargetIid, Lis::kServiceId, 0x6b8d3d09, 0x12345678};
 const uint32_t kMessages[] = {0xb3, 0xb6, 0xece20be8, 0xb2, 0x0b8d81d5, 0};
 const uint32_t kElapsed[] = {0, 1, 16, 33, 50, 1000, 0x7fffffffu, 0x80000000u};
 
@@ -591,11 +612,11 @@ void RunOp(Blob &b, void *object, const Op &op)
     case 6: { // the cheat face's other slots
         switch (a % 7) {
         case 0: Slot<void>(cheat, 3, c, a); break;
-        case 1: b.push_back(Slot<uint32_t>(cheat, 5) - P(GameAddress<void>(0))); break;
-        case 2: b.push_back(Slot<uint32_t>(cheat, 6, c) - P(GameAddress<void>(0))); break;
+        case 1: PushTextTo(b, Slot<const char *>(cheat, 5)); break;
+        case 2: PushTextTo(b, Slot<const char *>(cheat, 6, c)); break;
         case 3: b.push_back(Slot<uint32_t>(cheat, 7) & 0xff); break;
         case 4: b.push_back(Slot<uint32_t>(cheat, 8)); break;
-        case 5: b.push_back(Slot<uint32_t>(cheat, 10) - P(GameAddress<void>(0))); break;
+        case 5: PushTextTo(b, Slot<const char *>(cheat, 10)); break;
         default: b.push_back(Slot<uint32_t>(cheat, 11)); break;
         }
         break;
@@ -674,14 +695,15 @@ DIFF_TEST(AudioListener_Run, 0x210b4d)
     shape::CodePatch gameDelete(0x824624, shape::CodeOf(&GameDelete));
     shape::CodePatch eventNew(0x210087, reinterpret_cast<void *>(static_cast<void *(*)(size_t)>(&cTSAudioEvent::operator new)));
     shape::CodePatch eventCtor(0x20ff24, shape::CodeOf(&cTSAudioEventAdapters::Construct));
-    shape::CodePatch updateWorld(0x211dce, shape::CodeOf(&StandUpdateWorld));
+    shape::StandIn updateWorld(0x211dce, &Lis::UpdateWorld, &StandUpdateWorld);
     shape::StandIn cellToWorld(0x7dcc00, &worldmath::FixedToPosition, &StandCellToWorld);
-    shape::CodePatch restart(0x1c95ec, shape::CodeOf(&StandRestart));
-    shape::StandIn walk5(0x1c0458, &KeyMapSlot5Walker::CallSlot5ForEachKey, &StandWalk5);
-    shape::StandIn walk6(0x1c081e, &KeyMapWalker::CallSlot6ForEachKey, &StandWalk6);
+    shape::StandIn restart(0x1c95ec, &cRZStopwatch::Restart, &StandRestart);
+    shape::StandIn walk5(0x1c0458, &MessageIdSet::AddNotifications, &StandWalk5);
+    shape::StandIn walk6(0x1c081e, &MessageIdSet::RemoveNotifications, &StandWalk6);
     shape::StandIn start(0x1c982b, &cRZStopwatch::Start, &StandStart);
     shape::StandIn elapsed(0x1c9256, &cRZStopwatch::Elapsed, &StandElapsed);
     VtablePatch logLine(cRZStd::kVTable, 2, reinterpret_cast<void *>(&LogLine));
+    vtpair::MirrorSlots ourLogLine(cRZStd::kVTable, GameAddress<void *>(cRZStd::kVTable), {2}); // our cRZStd objects too
     gViewVT[110] = reinterpret_cast<void *>(&ViewSize);
     gViewVT[142] = reinterpret_cast<void *>(&ViewProject);
 

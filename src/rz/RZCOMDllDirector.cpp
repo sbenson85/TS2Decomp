@@ -1,6 +1,5 @@
 // rz::cRZCOMDllDirector's slots and non-virtual members (src/rz/RZCOMDllDirectorShape.h). Speed-built: matchcheck finds
 // AddCls / AddClsDirect speed-built and the other bodies size-built; neither profile matches them yet (lane EO tried both).
-#include "rz/COMDirectors.h"
 #include "rz/RZCOMDllDirectorShape.h"
 
 #include "game/game.h"
@@ -32,7 +31,7 @@ void cRZCOMDllDirector::AddDirector(cRZCOMDllDirector *sub)
 {
     // 0x1ae0da. The original pushes the path's address before calling GZCOM() (slot 12, no stack arguments), so the
     // word stays on the stack as the second argument of the InitializeCOM call that follows.
-    sub->InitializeCOM(GZCOM(), *mLibraryPath.value.AsInterface());
+    sub->InitializeCOM(GZCOM(), *mLibraryPath.AsInterface());
     // The end of sub's list is read again on every iteration, as the original does.
     for (auto it = sub->mChildren.begin(); it != sub->mChildren.end(); ++it) AddDirector(*it);
     mChildren.push_back(sub);
@@ -77,7 +76,7 @@ bool cRZCOMDllDirector::InitializeCOM(cIGZCOM *com, const cIGZString &libraryPat
     if (com == nullptr) return false;
     mCOM = com;
     mFramework = com->FrameWork();
-    *mLibraryPath.value.AsInterface() = libraryPath; // slot 16 of the string, through its vtable
+    *mLibraryPath.AsInterface() = libraryPath; // slot 16 of the string, through its vtable
     for (auto it = mChildren.begin(); it != mChildren.end(); ++it) (*it)->InitializeCOM(com, libraryPath);
     return true;
 }
@@ -175,7 +174,7 @@ uint32_t cRZCOMDllDirector::GetDirectorID()
 bool cRZCOMDllDirector::GetLibraryPath(cIGZString &out)
 {
     // 0x1ae22c: hands the path's text and length to slot 3 of `out`.
-    const std::string &text = mLibraryPath.value.mString;
+    const std::string &text = mLibraryPath.mString;
     out.FromChar(text.c_str(), static_cast<uint32_t>(text.size()));
     return true;
 }
@@ -197,41 +196,6 @@ bool cRZCOMDllDirector::AbortiveQuit() { return true; }
 bool cRZCOMDllDirector::OnInstall() { return true; }
 
 // ---------------------------------------------------------------------------------------------
-// The constructors' registration steps
-
-void cRZCOMDllDirector::RunSteps(unsigned index)
-{
-    const comdir::DirectorSpec &spec = comdir::kDirectorSpecs[index];
-    for (unsigned i = 0; i < spec.stepCount; ++i) {
-        const comdir::Step &step = comdir::kSteps[spec.firstStep + i];
-        switch (step.op) {
-        case comdir::kAddCls:
-            AddCls(step.a, GameAddress<void>(step.b));
-            break;
-        case comdir::kAddClsDirect:
-            AddClsDirect(step.a, GameAddress<void>(step.b));
-            break;
-        case comdir::kAddDirector:
-            AddDirector(comdir::GetDirector(step.a));
-            break;
-        case comdir::kAddDirectorIfPresent:
-            // The original calls the getter once to test it and again to use it.
-            if (comdir::GetDirector(step.a) != nullptr) AddDirector(comdir::GetDirector(step.a));
-            break;
-        case comdir::kAddClsIfSimProbe:
-            if (comdir::SimProbe()) AddCls(step.a, GameAddress<void>(step.b));
-            break;
-        case comdir::kAddTSSGHelper:
-            comdir::AddTSSGHelper(this);
-            break;
-        case comdir::kAddEngineHelper:
-            comdir::AddEngineHelper(this);
-            break;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // cGZCOMDirector's own slots
 
 uint32_t cGZCOMDirector::GetDirectorID()
@@ -243,7 +207,7 @@ uint32_t cGZCOMDirector::GetDirectorID()
 bool cGZCOMDirector::StoreFrameWork()
 {
     // 0x1448f7.
-    auto *framework = static_cast<cIGZFrameWork *>(GetServiceObject());
+    cIGZFrameWork *framework = RZFramework();
     mFramework = framework;
     return framework != nullptr;
 }

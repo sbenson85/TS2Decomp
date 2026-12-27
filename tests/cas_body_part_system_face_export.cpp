@@ -22,10 +22,7 @@ namespace bpt_faceexport {
 
 using namespace bpt;
 using Vt = std::array<const void *, 60>;
-using nTSCASCore::PartMeshEntry;
 using nTSCASCore::PartMeshFace;
-using nTSCASCore::PartMeshFaceGroup;
-using nTSCASCore::PartMeshGroup;
 using nTSCASCore::PartMeshVertex;
 
 uint32_t TextHash(const char *s)
@@ -62,11 +59,11 @@ struct Script {
 
 // The mesh of the case and the indices its corners use (the lines of other indices print the original's unwritten
 // heap bytes: their values are not compared).
-PartMeshEntry gEntry;
+MeshEntryView gEntry;
 std::vector<std::vector<PartMeshVertex>> gVertices;
 std::vector<std::vector<PartMeshFace>> gFaces;
-std::vector<PartMeshGroup> gGroups;
-std::vector<PartMeshFaceGroup> gFaceGroups;
+std::vector<MeshGroupView> gGroups;
+std::vector<MeshFaceGroupView> gFaceGroups;
 std::set<uint32_t> gUsedPositions, gUsedNormals;
 uint32_t gPositionLine, gNormalLine; // the v / vn lines written so far on this side
 std::vector<std::string> gLines;      // the lines written on this side (for the failure message)
@@ -90,8 +87,8 @@ uint8_t __cdecl StandWrite(cRZTextFile *self, const char *fmt, ...)
     va_start(args, fmt);
     std::vsnprintf(text, sizeof(text), fmt, args);
     va_end(args);
-    if (fmt == GameAddress<const char>(0xeba6dc) && !gUsedPositions.count(gPositionLine++)) std::snprintf(text, sizeof(text), "v gap");
-    if (fmt == GameAddress<const char>(0xeba72c) && !gUsedNormals.count(gNormalLine++)) std::snprintf(text, sizeof(text), "vn gap");
+    if (std::strcmp(fmt, "v %f %f %f") == 0 && !gUsedPositions.count(gPositionLine++)) std::snprintf(text, sizeof(text), "v gap");
+    if (std::strcmp(fmt, "vn %f %f %f") == 0 && !gUsedNormals.count(gNormalLine++)) std::snprintf(text, sizeof(text), "vn gap");
     gEvents.push_back({0x1c4396, TextHash(self->GetPathCStr()), TextHash(text)});
     gLines.push_back(text);
     return 1;
@@ -99,13 +96,13 @@ uint8_t __cdecl StandWrite(cRZTextFile *self, const char *fmt, ...)
 
 // ---- the entry ---------------------------------------------------------------------------------------------------------
 
-PartMeshEntry *__fastcall F_cf04b0(void *self, void *, uint32_t kind, uint32_t key, uint32_t id, uint32_t partId)
+MeshEntryView *__fastcall F_cf04b0(void *self, void *, uint32_t kind, uint32_t key, uint32_t id, uint32_t partId)
 {
     gEvents.push_back({0xcf04b0, Rel(self), kind, key, id, partId});
     return &gEntry;
 }
-void __fastcall F_cfbbb0(void *self, void *, PartMeshEntry *entry) { gEvents.push_back({0xcfbbb0, Rel(self), entry == &gEntry}); }
-void __fastcall F_ce7430(void *self, void *, PartMeshEntry *entry) { gEvents.push_back({0xce7430, Rel(self), entry == &gEntry}); }
+void __fastcall F_cfbbb0(void *self, void *, MeshEntryView *entry) { gEvents.push_back({0xcfbbb0, Rel(self), entry == &gEntry}); }
+void __fastcall F_ce7430(void *self, void *, MeshEntryView *entry) { gEvents.push_back({0xce7430, Rel(self), entry == &gEntry}); }
 
 // ---- the part and the texture chain ----------------------------------------------------------------------------------
 
@@ -187,14 +184,14 @@ uint32_t __fastcall ImageLock(Obj *self, void *, uint32_t a)
     gEvents.push_back({0x761c, self->id, a});
     return Pick() % gScript.unlocked == 0 ? 0u : 0x100u; // tested as a whole word
 }
-void *__fastcall ImagePixels(Obj *self, void *, uint32_t a, uint32_t b)
+void *__fastcall ImagePixels(Obj *self, void *, uint32_t level) // ret 4: 0xceb8cd pushes the format of slot 11 before its level
 {
-    gEvents.push_back({0x761a, self->id, a, b});
+    gEvents.push_back({0x761a, self->id, level});
     return reinterpret_cast<void *>(static_cast<uintptr_t>(0x5000 + (Pick() & 0xff)));
 }
-uint32_t __fastcall ImageSave(Obj *self, void *, const char *name, void *pixels)
+uint32_t __fastcall ImageSave(Obj *self, void *, const char *name, void *pixels, uint32_t format)
 {
-    gEvents.push_back({0x780b, self->id, TextHash(name), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pixels))});
+    gEvents.push_back({0x780b, self->id, TextHash(name), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pixels)), format});
     return 1;
 }
 void *__cdecl F_ae8750()
@@ -276,17 +273,17 @@ DIFF_TEST(cTSCASBodyPartSystem_ExportFaceObj, 0xceac20)
     VTable vt = CopyVTable(ctx);
     vt.slots[52] = reinterpret_cast<const void *>(&Slot52);
     Env env(ctx);
-    Redirect r1(ctx, 0xcf04b0, reinterpret_cast<const void *>(&F_cf04b0));
-    Redirect r2(ctx, 0xcfbbb0, reinterpret_cast<const void *>(&F_cfbbb0));
-    Redirect r3(ctx, 0xce7430, reinterpret_cast<const void *>(&F_ce7430));
-    Redirect r4(ctx, 0x1c4396, reinterpret_cast<const void *>(&StandWrite));
+    EntryLookup r1(&F_cf04b0);
+    shape::StandIn r2(0xcfbbb0, &nTSCASCore::cTSCASBodyPartSystem::ApplyModifierStack, &F_cfbbb0);
+    shape::StandIn r3(0xce7430, &nTSCASCore::cTSCASBodyPartSystem::RecomputeNormals, &F_ce7430);
+    shape::StandIn r4(0x1c4396, &cRZTextFile::WriteFormatted, &StandWrite);
     shape::StandIn r5(0xae8750, &nGZSceneGraph::TextureManager, &F_ae8750); // the image's callee and ours
     Redirect r6(ctx, 0x18d120, reinterpret_cast<const void *>(&F_18d120));
     shape::CodePatch r6Ours(shape::CodeOf(&nGZGraphic4::GetImageManipCached), shape::CodeOf(&F_18d120)); // ours is the one called
     Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
     Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    shape::StandIn open(0x1c401a, &cRZTextFile::Open, &StandOpen);
-    shape::StandIn close(0x1c0faa, &cRZFile::Close, &StandClose);
+    shape::StandIn open(0x1c401a, shape::OurVirtualBody<cRZTextFile>(&cRZTextFile::Open), &StandOpen);
+    shape::StandIn close(0x1c0faa, shape::OurVirtualBody<cRZFile>(&cRZFile::Close), &StandClose);
     shape::StandIn names(0xae8900, &GetCachedQueriedObject, &StandNames);
     auto set = [](Vt &v, Obj &o, uint32_t id) {
         v = {};

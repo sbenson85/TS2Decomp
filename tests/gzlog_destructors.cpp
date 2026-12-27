@@ -12,6 +12,7 @@
 #include "gzlog_support.h"
 #include "rz/cRZThreadSignal.h"
 #include "rz/nGZLog.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
@@ -116,25 +117,25 @@ void FillCString(cRZString &s, std::mt19937 &rng, std::string text)
 namespace {
 
 struct RecordPair {
-    cLogRecord *a, *b;
+    cGZLogRecord *a, *b;
     Blocks blocksA, blocksB;
     RecordPair(difftest::Context &ctx, std::mt19937 &rng)
     {
         uint32_t seed = rng();
-        a = reinterpret_cast<cLogRecord *>(NewFilled(cLogRecord::kSize, seed));
-        b = reinterpret_cast<cLogRecord *>(NewFilled(cLogRecord::kSize, seed));
-        auto ctor = ctx.Original<cLogRecord *(__thiscall *)(void *)>(kRecordCtor);
+        a = reinterpret_cast<cGZLogRecord *>(NewFilled(cGZLogRecord::kSize, seed));
+        b = reinterpret_cast<cGZLogRecord *>(NewFilled(cGZLogRecord::kSize, seed));
+        auto ctor = ctx.Original<cGZLogRecord *(__thiscall *)(void *)>(kRecordCtor);
         ctor(a);
         ctor(b);
         std::string t1 = RandomText(rng), t2 = RandomText(rng);
-        a->mText.mString = t1;
-        b->mText.mString = t1;
-        a->mText2.mString = t2;
-        b->mText2.mString = t2;
-        blocksA.AddString(a->mText.mString);
-        blocksA.AddString(a->mText2.mString);
-        blocksB.AddString(b->mText.mString);
-        blocksB.AddString(b->mText2.mString);
+        a->mUnidentified10.mString = t1;
+        b->mUnidentified10.mString = t1;
+        a->mUnidentified34.mString = t2;
+        b->mUnidentified34.mString = t2;
+        blocksA.AddString(a->mUnidentified10.mString);
+        blocksA.AddString(a->mUnidentified34.mString);
+        blocksB.AddString(b->mUnidentified10.mString);
+        blocksB.AddString(b->mUnidentified34.mString);
     }
 };
 
@@ -157,13 +158,13 @@ DIFF_TEST(GZLog_RecordDtor, kRecordDtor)
         original(p.a);
         p.blocksA.Snap();
         BeginFrees();
-        p.b->Destruct();
+        cGZLogRecordAdapters::Destruct(p.b);
         p.blocksB.Snap();
         ++ctx.cases;
-        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogRecord::kSize, RecordMasks());
+        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogRecord::kSize, RecordMasks());
         if (at >= 0) ctx.Fail("object bytes differ at 0x%x", at);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("string buffers still allocated: %zu/%zu of %zu", p.blocksA.snap, p.blocksB.snap, p.blocksA.n);
-        if (p.b->mUnknown.mVTable != ctx.image.At(0xda2fd0)) ctx.Fail("base vtable");
+        if (!vtpair::IsTableOf(vtpair::WordAt(p.b, 4), vtpair::Side::Ours, 0xda2fd0)) ctx.Fail("base vtable");
         ::operator delete(p.a);
         ::operator delete(p.b);
     }
@@ -183,7 +184,7 @@ DIFF_TEST(GZLog_RecordDeletingDtor, kRecordDeleting)
         p.blocksA.Snap();
         bool liveA = IsLive(p.a);
         BeginFrees();
-        void *rb = viaThunk ? thunks::RecordDeletingFromUnknown(reinterpret_cast<uint8_t *>(p.b) + 4, nullptr, flags) : p.b->DeletingDestructor(flags);
+        void *rb = viaThunk ? cGZLogRecordAdapters::DeletingDestructorThunk(p.b, nullptr, flags) : cGZLogRecordAdapters::DeletingDestructor(p.b, nullptr, flags);
         p.blocksB.Snap();
         bool liveB = IsLive(p.b);
         ++ctx.cases;
@@ -191,7 +192,7 @@ DIFF_TEST(GZLog_RecordDeletingDtor, kRecordDeleting)
         if (liveA == ((flags & 1) != 0) || liveB == ((flags & 1) != 0)) ctx.Fail("flags %x: object freed %d/%d", flags, !liveA, !liveB);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("flags %x: string buffers still allocated", flags);
         if (!(flags & 1)) {
-            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogRecord::kSize, RecordMasks());
+            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogRecord::kSize, RecordMasks());
             if (at >= 0) ctx.Fail("flags %x: object bytes differ at 0x%x", flags, at);
             ::operator delete(p.a);
             ::operator delete(p.b);
@@ -204,17 +205,17 @@ DIFF_TEST(GZLog_RecordDeletingDtor, kRecordDeleting)
 namespace {
 
 struct FormatterPair {
-    cLogFormatterText *a, *b;
+    cGZLogFormatterText *a, *b;
     Blocks blocksA, blocksB;
     FormatterPair(difftest::Context &ctx, std::mt19937 &rng)
     {
         uint32_t seed = rng();
-        a = reinterpret_cast<cLogFormatterText *>(NewFilled(cLogFormatterText::kSize, seed));
-        b = reinterpret_cast<cLogFormatterText *>(NewFilled(cLogFormatterText::kSize, seed));
-        auto ctor = ctx.Original<cLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor);
+        a = reinterpret_cast<cGZLogFormatterText *>(NewFilled(cGZLogFormatterText::kSize, seed));
+        b = reinterpret_cast<cGZLogFormatterText *>(NewFilled(cGZLogFormatterText::kSize, seed));
+        auto ctor = ctx.Original<cGZLogFormatterText *(__thiscall *)(void *)>(kFormatterCtor);
         ctor(a);
         ctor(b);
-        for (cLogFormatterText *f : {a, b}) {
+        for (cGZLogFormatterText *f : {a, b}) {
             std::mt19937 text(seed);
             f->mName.mString = RandomText(text);
             for (cRZString &s : f->mFormats) s.mString = RandomText(text);
@@ -259,10 +260,10 @@ DIFF_TEST(GZLog_FormatterDtor, kFormatterDtor)
         original(p.a);
         p.blocksA.Snap();
         BeginFrees();
-        p.b->Destruct();
+        cGZLogFormatterTextAdapters::Destruct(p.b);
         p.blocksB.Snap();
         ++ctx.cases;
-        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogFormatterText::kSize, FormatterMasks());
+        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogFormatterText::kSize, FormatterMasks());
         if (at >= 0) ctx.Fail("object bytes differ at 0x%x", at);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("blocks still allocated: %zu/%zu of %zu", p.blocksA.snap, p.blocksB.snap, p.blocksA.n);
         ::operator delete(p.a);
@@ -284,7 +285,7 @@ DIFF_TEST(GZLog_FormatterDeletingDtor, kFormatterDeleting)
         p.blocksA.Snap();
         bool liveA = IsLive(p.a);
         BeginFrees();
-        void *rb = viaThunk ? thunks::FormatterDeletingFromUnknown(reinterpret_cast<uint8_t *>(p.b) + 4, nullptr, flags) : p.b->DeletingDestructor(flags);
+        void *rb = viaThunk ? cGZLogFormatterTextAdapters::DeletingDestructorThunk(p.b, nullptr, flags) : cGZLogFormatterTextAdapters::DeletingDestructor(p.b, nullptr, flags);
         p.blocksB.Snap();
         bool liveB = IsLive(p.b);
         ++ctx.cases;
@@ -292,7 +293,7 @@ DIFF_TEST(GZLog_FormatterDeletingDtor, kFormatterDeleting)
         if (liveA == ((flags & 1) != 0) || liveB == ((flags & 1) != 0)) ctx.Fail("flags %x: object freed %d/%d", flags, !liveA, !liveB);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("flags %x: blocks still allocated", flags);
         if (!(flags & 1)) {
-            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogFormatterText::kSize, FormatterMasks());
+            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogFormatterText::kSize, FormatterMasks());
             if (at >= 0) ctx.Fail("flags %x: object bytes differ at 0x%x", flags, at);
             ::operator delete(p.a);
             ::operator delete(p.b);
@@ -319,14 +320,14 @@ template <typename Map> void CollectHash(Blocks &blocks, const uint8_t *containe
 }
 
 struct FilterPair {
-    cLogFilterGroupLevels *a, *b;
+    cGZLogFilterGroupLevels *a, *b;
     Blocks blocksA, blocksB;
     FilterPair(difftest::Context &ctx, std::mt19937 &rng)
     {
         uint32_t seed = rng();
-        a = reinterpret_cast<cLogFilterGroupLevels *>(NewFilled(cLogFilterGroupLevels::kSize, seed));
-        b = reinterpret_cast<cLogFilterGroupLevels *>(NewFilled(cLogFilterGroupLevels::kSize, seed));
-        auto ctor = ctx.Original<cLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor);
+        a = reinterpret_cast<cGZLogFilterGroupLevels *>(NewFilled(cGZLogFilterGroupLevels::kSize, seed));
+        b = reinterpret_cast<cGZLogFilterGroupLevels *>(NewFilled(cGZLogFilterGroupLevels::kSize, seed));
+        auto ctor = ctx.Original<cGZLogFilterGroupLevels *(__thiscall *)(void *)>(kFilterCtor);
         ctor(a);
         ctor(b);
         int entries = rng() % 5 == 0 ? 0 : rng() % 40; // enough to grow the table past its eight buckets
@@ -366,10 +367,10 @@ DIFF_TEST(GZLog_FilterDtor, kFilterDtor)
         original(p.a);
         p.blocksA.Snap();
         BeginFrees();
-        p.b->Destruct();
+        cGZLogFilterGroupLevelsAdapters::Destruct(p.b);
         p.blocksB.Snap();
         ++ctx.cases;
-        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogFilterGroupLevels::kSize, FilterMasks());
+        int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogFilterGroupLevels::kSize, FilterMasks());
         if (at >= 0) ctx.Fail("object bytes differ at 0x%x", at);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("blocks still allocated: %zu/%zu of %zu", p.blocksA.snap, p.blocksB.snap, p.blocksA.n);
         ::operator delete(p.a);
@@ -391,7 +392,7 @@ DIFF_TEST(GZLog_FilterDeletingDtor, kFilterDeleting)
         p.blocksA.Snap();
         bool liveA = IsLive(p.a);
         BeginFrees();
-        void *rb = viaThunk ? thunks::FilterDeletingFromUnknown(reinterpret_cast<uint8_t *>(p.b) + 4, nullptr, flags) : p.b->DeletingDestructor(flags);
+        void *rb = viaThunk ? cGZLogFilterGroupLevelsAdapters::DeletingDestructorThunk(p.b, nullptr, flags) : cGZLogFilterGroupLevelsAdapters::DeletingDestructor(p.b, nullptr, flags);
         p.blocksB.Snap();
         bool liveB = IsLive(p.b);
         ++ctx.cases;
@@ -399,7 +400,7 @@ DIFF_TEST(GZLog_FilterDeletingDtor, kFilterDeleting)
         if (liveA == ((flags & 1) != 0) || liveB == ((flags & 1) != 0)) ctx.Fail("flags %x: object freed %d/%d", flags, !liveA, !liveB);
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("flags %x: blocks still allocated", flags);
         if (!(flags & 1)) {
-            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cLogFilterGroupLevels::kSize, FilterMasks());
+            int at = FirstDifference(reinterpret_cast<uint8_t *>(p.a), reinterpret_cast<uint8_t *>(p.b), cGZLogFilterGroupLevels::kSize, FilterMasks());
             if (at >= 0) ctx.Fail("flags %x: object bytes differ at 0x%x", flags, at);
             ::operator delete(p.a);
             ::operator delete(p.b);
@@ -420,8 +421,8 @@ DIFF_TEST(GZLog_AliasMapDelete, kAliasDelete)
         int entries = rng() % 6 == 0 ? 0 : rng() % 30;
         for (int k = 0; k < entries; ++k) {
             std::string key = RandomText(rng) + std::to_string(k), value = RandomText(rng);
-            AddAliasText(a, nullptr, key.c_str(), value.c_str());
-            AddAliasText(b, nullptr, key.c_str(), value.c_str());
+            a->Add(key.c_str(), value.c_str());
+            b->Add(key.c_str(), value.c_str());
         }
         Blocks blocksA, blocksB;
         CollectHash(blocksA, reinterpret_cast<const uint8_t *>(a), *a, true);
@@ -431,7 +432,7 @@ DIFF_TEST(GZLog_AliasMapDelete, kAliasDelete)
         blocksA.Snap();
         bool liveA = IsLive(a);
         BeginFrees();
-        AliasMap *rb = DeleteAliasMap(b, nullptr, flags);
+        AliasMap *rb = AliasMapAdapters::DeletingDestructor(b, nullptr, flags);
         blocksB.Snap();
         bool liveB = IsLive(b);
         ++ctx.cases;
@@ -515,7 +516,8 @@ DIFF_TEST(GZLog_SignalDtor, kSignalDtor)
         p.blocksB.Snap();
         ++ctx.cases;
         if (logA != gSignalLog || logA.size() != 1) ctx.Fail("CloseHandle calls differ: %zu/%zu", logA.size(), gSignalLog.size());
-        if (p.a->mVTable != p.b->mVTable || p.b->mVTable != ctx.image.At(cRZThreadSignal::kVTable)) ctx.Fail("vtable");
+        if (!vtpair::IsTableOf(vtpair::WordAt(p.a), vtpair::Side::Original, cRZThreadSignal::kVTable)
+            || !vtpair::IsTableOf(vtpair::WordAt(p.b), vtpair::Side::Ours, cRZThreadSignal::kVTable)) ctx.Fail("vtable");
         if (p.blocksA.snap != 0 || p.blocksB.snap != 0) ctx.Fail("state blocks still allocated: %zu/%zu of %zu", p.blocksA.snap, p.blocksB.snap, p.blocksA.n);
         ::operator delete(p.a);
         ::operator delete(p.b);
@@ -540,7 +542,7 @@ DIFF_TEST(GZLog_SignalDeletingDtor, kSignalDeleting)
         bool liveA = IsLive(p.a);
         gSignalLog.clear();
         BeginFrees();
-        void *rb = p.b->DeletingDestructor(flags);
+        void *rb = cRZThreadSignalAdapters::DeletingDestructor(p.b, nullptr, flags);
         p.blocksB.Snap();
         bool liveB = IsLive(p.b);
         ++ctx.cases;
@@ -563,8 +565,8 @@ DIFF_TEST(GZLog_SignalStateDtor, kSignalStateDtor)
         uint32_t seed = rng();
         auto *a = reinterpret_cast<cRZThreadSignalState *>(NewFilled(cRZThreadSignalState::kSize, seed));
         auto *b = reinterpret_cast<cRZThreadSignalState *>(NewFilled(cRZThreadSignalState::kSize, seed));
-        a->Construct();
-        b->Construct();
+        ::new (a) cRZThreadSignalState;
+        ::new (b) cRZThreadSignalState;
         std::string text = RandomText(rng);
         a->mName.mString = text;
         b->mName.mString = text;
@@ -577,7 +579,7 @@ DIFF_TEST(GZLog_SignalStateDtor, kSignalStateDtor)
         original(a);
         blocksA.Snap();
         BeginFrees();
-        b->Destruct();
+        b->~cRZThreadSignalState();
         blocksB.Snap();
         ++ctx.cases;
         std::vector<std::pair<size_t, size_t>> skip;

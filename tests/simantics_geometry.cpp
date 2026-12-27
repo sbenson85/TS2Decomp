@@ -109,7 +109,7 @@ DIFF_TEST(SimGeometry_ReadObjectVector, 0x7dd0d0)
         float *ra = original(outA + 1, target);
         const std::vector<uint32_t> logA = gSlotLog;
         gSlotLog.clear();
-        float *rb = simgeom::ReadObjectVector(outB + 1, target);
+        float *rb = simgeom::ReadObjectVector(outB + 1, static_cast<cITSSlot *>(target));
         ++ctx.cases;
         if (ra != outA + 1 || rb != outB + 1) ctx.Fail("case %d: return values", i);
         if (std::memcmp(outA, outB, sizeof(outA)) != 0) ctx.Fail("case %d: outputs differ", i);

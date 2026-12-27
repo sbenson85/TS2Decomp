@@ -11,7 +11,7 @@
 #include "ifaces/cIGZFrameWork.h"
 #include "rz/RZFrameworkHelpers.h" // RZUnknownSlot
 #include "rz/RZMemory.h"
-#include "rz/Singleton_20ddfb.h" // GetServiceObject
+#include "rz/Singleton_20ddfb.h" // RZFramework
 #include "rz/cRZMessage2Standard.h"
 #include "rz/cRZString.h" // the empty text
 
@@ -19,12 +19,13 @@
 #include <optional>
 #include <new>
 
+// GetEventManager's cache and the record slot 14 hands out for an unknown event (owned statics, game/owned.h).
+TS2_OWNED_STATIC(nGZEvent::cIConnectionManager *, 10cadc8);
+TS2_OWNED_STATIC(const nGZEvent::cEventAttribute, ff2374);
+
 namespace nGZEvent {
 
 namespace {
-
-constexpr uint32_t kEventManagerCell = 0x10cadc8; // GetEventManager's cache
-constexpr uint32_t kMissingAttribute = 0xff2374;  // the record slot 14 hands out for an unknown event
 
 // The id list GetEventIds hands out (cRZRefCountedT<std::vector<unsigned long>>, game vtable 0xd9bcfc): counted at
 // +0x10, deleted at the last Release. The iterators (the original's cAttributeIDIterator, constructor 0x1a9942) hold a
@@ -72,16 +73,8 @@ struct ListenerRange {
 // The range of a counted id list: two iterators over it (ours of 0x1a9942; end first), handed to the range constructor.
 cAttributeIDRange MakeIdRange(cAttributeIDVector *ids)
 {
-    cIAttributeIDIterator *last = nullptr;
-    if (void *const memory = ::operator new(0x10)) {
-        const uint32_t *const cursor = ids->mIds.data() + ids->mIds.size();
-        last = reinterpret_cast<cIAttributeIDIterator *>(static_cast<cAttributeIDIterator *>(memory)->Construct(ids, &cursor));
-    }
-    cIAttributeIDIterator *first = nullptr;
-    if (void *const memory = ::operator new(0x10)) {
-        const uint32_t *const cursor = ids->mIds.data();
-        first = reinterpret_cast<cIAttributeIDIterator *>(static_cast<cAttributeIDIterator *>(memory)->Construct(ids, &cursor));
-    }
+    cIAttributeIDIterator *const last = new cAttributeIDIterator(ids, ids->mIds.data() + ids->mIds.size());
+    cIAttributeIDIterator *const first = new cAttributeIDIterator(ids, ids->mIds.data());
     return MakeIteratorRange(first, last);
 }
 
@@ -127,8 +120,8 @@ void ReleaseIteratorRange(cIGZUnknown *const range[3]) noexcept
 cEventServiceRef *cEventServiceRef::Acquire()
 {
     mRef.mObject = nullptr;
-    if (void *const framework = GetServiceObject())
-        As<ifaces::cIGZFrameWork>(framework)->GetSystemService(cEventSystemService::kServiceId,
+    if (cIGZFrameWork *const framework = RZFramework())
+        framework->GetSystemService(cEventSystemService::kServiceId,
                                                                cIEventSystemService::kIid, &mRef.mObject);
     return this;
 }
@@ -203,7 +196,7 @@ void cAbstractBehaviorType::ResetRegistryForTest() { gBaseRegistry.reset(); }
 // 0x1a9d01.
 cIConnectionManager *cAbstractBehaviorType::GetEventManager()
 {
-    cIConnectionManager *&cell = *GameAddress<cIConnectionManager *>(kEventManagerCell);
+    cIConnectionManager *&cell = ts2_rva_10cadc8;
     if (!cell) {
         cEventServiceRef service;
         if (service.mRef.mObject) cell = service.GetConnectionManager();
@@ -243,7 +236,7 @@ uint32_t cAbstractBehaviorType::Release()
 }
 
 // 0x1a9e32: a connection change makes the active bit say whether anything listens to this behaviour.
-void cAbstractBehaviorType::OnEvent(uint32_t type, uint32_t, void *, uint32_t)
+void cAbstractBehaviorType::OnEvent(uint32_t type, uint32_t, void *, cIGZUnknown *)
 {
     if (type != cConnectionChangedEvent::kType) return;
     SyncActiveBit(&mRefCount, GetEventManager()->HasConnectionsFrom(static_cast<cIAbstractBehavior *>(this)));
@@ -259,7 +252,7 @@ void cAbstractBehaviorType::NotifyListeners(uint32_t type, uint32_t arg1, void *
     ListenerRange range(GetEventManager(), static_cast<cIAbstractBehavior *>(this), type);
     while (!range.AtEnd()) {
         cIAbstractBehavior *const listener = range.Listener();
-        listener->OnEvent(range.ListenerEvent(), arg1, data, reinterpret_cast<uintptr_t>(static_cast<cIAbstractBehavior *>(this)));
+        listener->OnEvent(range.ListenerEvent(), arg1, data, static_cast<cIAbstractBehavior *>(this));
         range.Next();
     }
 }
@@ -315,7 +308,7 @@ cAttributeIDRange cAbstractBehaviorType::GetEventIds()
 cEventAttribute cAbstractBehaviorType::GetEventAttribute(uint32_t event)
 {
     const auto found = Registry()->find(event);
-    return found != Registry()->end() ? found->second : *GameAddress<cEventAttribute>(kMissingAttribute);
+    return found != Registry()->end() ? found->second : ts2_rva_ff2374;
 }
 
 // ---- the reflector ----
@@ -381,9 +374,7 @@ const cEventAttribute *cGZEventReflector::FindReflected(uint32_t event) const
 // A new cRZMessage2Standard (RZMemory) of kMessageType carrying (event, arg1, data), counted.
 cIGZUnknown *cGZEventReflector::NewMessage(uint32_t event, uint32_t arg1, void *data)
 {
-    cIGZMessage2Standard *message = nullptr;
-    if (void *const memory = RZMemory::Malloc(cRZMessage2Standard::kSize))
-        message = reinterpret_cast<cIGZMessage2Standard *>(static_cast<cRZMessage2Standard *>(memory)->Construct());
+    cIGZMessage2Standard *message = reinterpret_cast<cIGZMessage2Standard *>(new cRZMessage2Standard);
     if (message) message->AddRef();
     // ORIGINAL-BUG: a failed allocation is not checked: the null message is called.
     message->SetType(kMessageType);
@@ -394,7 +385,7 @@ cIGZUnknown *cGZEventReflector::NewMessage(uint32_t event, uint32_t arg1, void *
 }
 
 // 0x1a9e5f: a reflected event goes to the target as a message (the target's answer ignored), then to the base.
-void cGZEventReflector::OnEvent(uint32_t type, uint32_t arg1, void *data, uint32_t arg3)
+void cGZEventReflector::OnEvent(uint32_t type, uint32_t arg1, void *data, cIGZUnknown *arg3)
 {
     if (FindReflected(type) != mReflected.data() + mReflected.size()) {
         cIGZUnknown *const message = NewMessage(type, arg1, data);
@@ -433,7 +424,7 @@ cAttributeIDRange cGZEventReflector::GetEventIds()
 cEventAttribute cGZEventReflector::GetEventAttribute(uint32_t event)
 {
     const cEventAttribute *const found = FindReflected(event);
-    return found != mReflected.data() + mReflected.size() ? *found : *GameAddress<cEventAttribute>(kMissingAttribute);
+    return found != mReflected.data() + mReflected.size() ? *found : ts2_rva_ff2374;
 }
 
 // 0x1a9fb2.
@@ -465,7 +456,7 @@ void cGZEventReflector::Reflect(cIAbstractBehavior *source, uint32_t event)
     if (record.mId == 0) return;
     if (FindReflected(event) == mReflected.data() + mReflected.size()) {
         cEventAttribute added = record;
-        added.mWord14 = kAddedWord14;
+        added.mDataSize = kAddedDataSize;
         mReflected.push_back(added);
         const void *nullEvent = nGZEvent::NullEventVTable();
         NotifyListeners(kReflectedEvent, 0, &nullEvent); // virtual, as the original

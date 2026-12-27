@@ -1,0 +1,115 @@
+# Tour (docs/ui-testing.md, "Tours"): one run through the game's main flows, every input a host command on a window
+# id or a game state (no pixels, no fixed ticks), with a "mark phase-NAME" at each boundary for timing and per-phase
+# coverage: menu -> Belladonna Cove -> lot 10 (tutorial and game tips cleared) -> live at each speed -> buy -> build
+# -> Save (saved:) -> Neighborhood -> lot 6 live -> Neighborhood -> Create New Family (CAS) -> cancel -> the game's
+# own quit. Run with -Quiet -ResetUserData [-Seed N]. About 4 min. until: patterns are regexes over the whole host
+# log: end each mark name with " \(" so "phase-hood" does not match "phase-hoodview".
+start; wait:5
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+# leaving a lot that has run since its last save asks first (cTSWinPictureDialog 8c3512b2: 5301814c save,
+# 53018149 don't save, 53018147 cancel): save, so the saved: step that follows sees the write
+ctl:everywin 8c3512b2 dismiss 5301814c
+ctl:whenstate menu mark phase-menu
+ctl:whenstate menu press cda360ce/cda360ce/0/a2
+ctl:whenstate menu whenwin a001/b2 aftertime 500 press a001/b2
+ctl:whenstate hoodview mark phase-hoodview
+ctl:whenstate hoodview whenwin 0/a dismiss a
+ctl:whenstate hoodview whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+# the neighbourhood: a pinned camera, so its pictures match between runs
+ctl:camera pin 600 700 312.5 1 0
+wait:3
+ctl:camera
+ctl:frameshot hood
+ctl:camera unpin
+# lot 10 (household FAMI 0x8): the tutorial's four steps and the game-tips question come a few seconds in
+ctl:loadlot 10
+ctl:whenstate lot mark phase-lot
+until:control: mark phase-lot \(,300
+until:control: everywin ec360e31/3 shown,120
+wait:2
+ctl:modal
+ctl:mark phase-live
+ctl:caption 480e8304/77d986a1/37d82a93
+ctl:press 480e8304/77d986a1/0/57e01cc1
+wait:5
+ctl:caption 480e8304/77d986a1/37d82a93
+ctl:press 480e8304/77d986a1/0/37e01cc3
+wait:5
+ctl:caption 480e8304/77d986a1/37d82a93
+ctl:press 480e8304/77d986a1/0/47e01cc5
+wait:5
+ctl:caption 480e8304/77d986a1/37d82a93
+ctl:press 480e8304/77d986a1/0/57e01cc1
+ctl:aftersimframes 300 mark live-300
+until:control: mark live-300,120
+ctl:caption 480e8304/77d986a1/37d82a93
+ctl:frameshot live
+# buy and build mode
+ctl:mark phase-buy
+ctl:press 480e8304/f15c6b85/67d97b2a
+wait:4
+ctl:modal
+ctl:frameshot buy
+ctl:mark phase-build
+ctl:press 480e8304/f15c6b85/77d97b28
+wait:4
+ctl:modal
+ctl:frameshot build
+ctl:press 480e8304/f15c6b85/37d97b25
+wait:2
+# save from the options panel
+ctl:mark phase-save
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a230
+saved:120
+ctl:modal
+ctl:frameshot saved
+# back to the neighbourhood, then lot 6
+ctl:mark phase-tohood
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+ctl:aftertime 10000 modal
+saved:90
+ctl:whenstate hood mark phase-hood2
+until:control: mark phase-hood2,180
+ctl:loadlot 6
+ctl:whenstate lot mark phase-lot2
+until:control: mark phase-lot2,300
+wait:5
+ctl:modal
+# lot 6 runs by itself: its puck shows no clock or speed buttons (press 0/57e01cc1 and caption 37d82a93 found "no
+# shown window", 3 of 3 runs)
+ctl:aftersimframes 300 mark lot2-300
+until:control: mark lot2-300,120
+ctl:frameshot lot2
+ctl:mark phase-tohood2
+ctl:press 480e8304/f15c6b85/67d97b2f
+wait:1
+ctl:press 480e8304/37d986aa/a200/a210
+ctl:aftertime 10000 modal
+saved:90
+ctl:whenstate hood mark phase-hood3
+until:control: mark phase-hood3,180
+# Create a Sim from the family bin, then its cancel (X) and Yes on the question
+ctl:press c9615a3f/4be6ed7d/2be6f563
+wait:2
+ctl:whenwin 0/1/6cb7ea1a mark phase-cas
+ctl:press c9615a3f/0/a
+until:control: mark phase-cas,180
+wait:5
+ctl:frameshot cas
+ctl:press 0/1/6cb7ea1a/105
+ctl:whenmodal dismiss 5301814c
+ctl:whenstate hood mark phase-hood4
+until:control: mark phase-hood4,180
+ctl:frameshot hood-end
+wait:3
+keep:tour-hood
+ctl:mark phase-quit
+quit:300
+keep:tour

@@ -37,7 +37,7 @@ uint32_t gFindResult = 0;       // the manager's slot 17
 void *gTextureResult = nullptr; // the manager's slot 23
 uint32_t gKeyResult = 0;        // the keys' slot 0
 
-constexpr uint32_t kService = 0x10c9378; // GetServiceObject
+constexpr uint32_t kService = 0x10c9378; // RZFramework
 constexpr uint32_t kCache = 0x10f8f94;   // 0xae8750's cache
 constexpr uint32_t kKeys = 0x10f8f2c;    // the string-key service
 

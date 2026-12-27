@@ -2,7 +2,6 @@
 
 #include <d3d9.h>
 
-#include <bit>
 #include <cstdint>
 
 #include "gz/TextureSupportDX.h"
@@ -39,7 +38,7 @@ void Fit(cTextureFilterState *filter, cTextureMipFilterState *mip, cITextureBase
         filter->mMagFilter = 0;
         filter->mMaxAnisotropy = 1;
         mip->mMipFilter = 0;
-        mip->mLodBias = 0;
+        mip->mLodBias = 0.0f;
         return;
     }
     cIGZUnknown *const enumeration = texture->GetDevice()->GetDeviceEnum();
@@ -57,8 +56,8 @@ void Fit(cTextureFilterState *filter, cTextureMipFilterState *mip, cITextureBase
     FitFilter(filter->mMagFilter, fc, D3DPTFILTERCAPS_MINFANISOTROPIC, D3DPTFILTERCAPS_MINFLINEAR,
               D3DPTFILTERCAPS_MINFPOINT);
 
-    if (std::bit_cast<float>(mip->mLodBias) != 0.0f && !(caps->RasterCaps & D3DPRASTERCAPS_MIPMAPLODBIAS))
-        mip->mLodBias = 0;
+    if (mip->mLodBias != 0.0f && !(caps->RasterCaps & D3DPRASTERCAPS_MIPMAPLODBIAS))
+        mip->mLodBias = 0.0f;
 
     if (!(caps->TextureCaps & mipmap)) mip->mMipFilter = 0;
     if (mip->mMipFilter == 2 && !(fc & D3DPTFILTERCAPS_MIPFLINEAR)) mip->mMipFilter = 1;
@@ -67,7 +66,7 @@ void Fit(cTextureFilterState *filter, cTextureMipFilterState *mip, cITextureBase
     if (pow2 && (caps->TextureCaps & D3DPTEXTURECAPS_POW2) &&
         (!PowerOfTwo(texture->GetWidth(0)) || !PowerOfTwo(texture->GetHeight(0)))) {
         filter->mMaxAnisotropy = 1;
-        mip->mLodBias = 0;
+        mip->mLodBias = 0.0f;
         mip->mMipFilter = 0;
     }
     if (devEnum) devEnum->Release();

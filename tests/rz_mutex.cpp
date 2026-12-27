@@ -4,6 +4,7 @@
 // its own named mutex, with a name unique to this run, so the two never touch each other's objects;
 // the names are process-local ("Local\" namespace) and the mutexes are closed by the destructors.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
 #include "rz/cRZMutex.h"
 #include "rz/cRZString.h"
@@ -54,6 +55,31 @@ using InnerDeletingFn = void *(__thiscall *)(void *, uint32_t);
 constexpr uint32_t kCtor = 0xc6c85e, kDtor = 0xc6c8c3, kDeleting = 0xc6c8e0;
 constexpr uint32_t kDelete = 0x9ccb85, kLock = 0xc6c906, kUnlock = 0xc6c93e, kTryLock = 0xc6c91e, kIsValid = 0xc6c8ff, kGetHandle = 0x9ccb69;
 constexpr uint32_t kInnerDeleting = 0x218f06;
+
+// Object-representation read/write of vptr for differential comparison against the original's vtable word.
+const void *ReadVptr(const void *obj)
+{
+    const void *v = nullptr;
+    std::memcpy(&v, obj, sizeof(v));
+    return v;
+}
+void WriteVptr(void *obj, const void *v)
+{
+    std::memcpy(obj, &v, sizeof(v));
+}
+
+const void *OwnMutexVTable()
+{
+    // Placement-new into static storage without registering ~cRZMutex() with atexit:
+    // the default-constructed sample has mData == nullptr, whereas ~cRZMutex() dereferences mData.
+    alignas(cRZMutex) static unsigned char storage[sizeof(cRZMutex)];
+    static const void *const vtable = ReadVptr(::new (storage) cRZMutex());
+    return vtable;
+}
+const vtpair::Entry kMutexPairs[] = {
+    {"cRZMutex", cRZMutex::kVTable, &OwnMutexVTable},
+};
+REGISTER_VT_PAIRS(kMutexPairs);
 
 bool Live(const void *p)
 {
@@ -123,7 +149,8 @@ DIFF_TEST(cRZMutex_Construct, 0xc6c85e)
         cRZMutex *ry = y->Construct(*nb.AsInterface());
         ++ctx.cases;
         if (rx != x || ry != y) ctx.Fail("run %u: return value is not this", run);
-        if (x->mVTable != y->mVTable) ctx.Fail("run %u: vtables differ", run);
+        if (!vtpair::Same(ReadVptr(x), ReadVptr(y)))
+            ctx.Fail("run %u: vtables differ", run);
         cRZMutexData *dx = x->mData, *dy = y->mData;
         if (!dx || !dy) {
             ctx.Fail("run %u: no data block", run);
@@ -132,7 +159,7 @@ DIFF_TEST(cRZMutex_Construct, 0xc6c85e)
         if (dx->mValid != dy->mValid || (dx->mHandle == nullptr) != (dy->mHandle == nullptr) || dx->mValid != (dx->mHandle != nullptr ? 1u : 0u)) {
             ctx.Fail("run %u '%.40s': valid %u/%u handle %p/%p", run, a.c_str(), dx->mValid, dy->mValid, dx->mHandle, dy->mHandle);
         }
-        if (dx->mName.mString != a || dy->mName.mString != b || dx->mName.mVTable != dy->mName.mVTable || dx->mName.mRefCount != dy->mName.mRefCount
+        if (dx->mName.mString != a || dy->mName.mString != b || !vtpair::Same(dx->mName.mVTable, dy->mName.mVTable) || dx->mName.mRefCount != dy->mName.mRefCount
             || dx->mName.mString.capacity() != dy->mName.mString.capacity()) {
             ctx.Fail("run %u: stored name differs", run);
         }
@@ -149,7 +176,7 @@ DIFF_TEST(cRZMutex_Construct, 0xc6c85e)
             }
         }
         dtor(x, 1);
-        y->DeletingDestructor(1);
+        cRZMutexAdapters::DeletingDestructor(y, nullptr, 1);
     }
 }
 
@@ -180,7 +207,7 @@ MutexPair MakeMutexes(difftest::Context &ctx, uint32_t run)
 void FreeMutexes(difftest::Context &ctx, MutexPair &p)
 {
     ctx.Original<DeletingFn>(kDeleting)(p.x, 1);
-    p.y->DeletingDestructor(1);
+    cRZMutexAdapters::DeletingDestructor(p.y, nullptr, 1);
 }
 
 // A thread that takes a named mutex and holds it until told, or exits holding it (abandoning it).
@@ -281,24 +308,29 @@ DIFF_TEST(cRZMutex_FailedWaits, 0xc6c91e)
     cRZMutexData dx{}, dy{};
     dx.mHandle = nullptr;
     dy.mHandle = nullptr;
-    cRZMutex x{}, y{};
-    x.mData = &dx;
-    y.mData = &dy;
-    uint32_t a = lockX(&x), b = y.Lock();
-    uint32_t c = tryX(&x), d = y.TryLock();
-    uint32_t e = unlockX(&x), f = y.Unlock();
+    // Stack-allocated storage without automatic ~cRZMutex(), because dx/dy are stack locals.
+    union Raw {
+        cRZMutex m;
+        Raw() {}
+        ~Raw() {}
+    } x{}, y{};
+    x.m.mData = &dx;
+    y.m.mData = &dy;
+    uint32_t a = lockX(&x.m), b = y.m.Lock();
+    uint32_t c = tryX(&x.m), d = y.m.TryLock();
+    uint32_t e = unlockX(&x.m), f = y.m.Unlock();
     ++ctx.cases;
     if (a != b || c != d || e != f || a != 0 || c != 0 || e != 0) ctx.Fail("failed waits: lock %u/%u try %u/%u unlock %u/%u", a, b, c, d, e, f);
     // An invalid (closed) handle value fails the same way.
     HANDLE h = CreateMutexA(nullptr, FALSE, nullptr);
     CloseHandle(h);
     dx.mHandle = dy.mHandle = h;
-    a = lockX(&x);
-    b = y.Lock();
-    c = tryX(&x);
-    d = y.TryLock();
-    e = unlockX(&x);
-    f = y.Unlock();
+    a = lockX(&x.m);
+    b = y.m.Lock();
+    c = tryX(&x.m);
+    d = y.m.TryLock();
+    e = unlockX(&x.m);
+    f = y.m.Unlock();
     ++ctx.cases;
     if (a != b || c != d || e != f) ctx.Fail("closed handle: lock %u/%u try %u/%u unlock %u/%u", a, b, c, d, e, f);
 }
@@ -314,13 +346,17 @@ DIFF_TEST(cRZMutex_IsValidGetHandle, 0xc6c8ff)
         void *handle = reinterpret_cast<void *>(static_cast<uintptr_t>(rng()));
         dx.mValid = dy.mValid = valid;
         dx.mHandle = dy.mHandle = handle;
-        cRZMutex x{}, y{};
-        x.mData = &dx;
-        y.mData = &dy;
+        union Raw {
+            cRZMutex m;
+            Raw() {}
+            ~Raw() {}
+        } x{}, y{};
+        x.m.mData = &dx;
+        y.m.mData = &dy;
         void *ox = reinterpret_cast<void *>(0x1111), *oy = ox;
-        uint32_t gx = getHandle(&x, &ox), gy = y.GetHandle(&oy);
+        uint32_t gx = getHandle(&x.m, &ox), gy = y.m.GetHandle(&oy);
         ++ctx.cases;
-        if (isValid(&x) != y.IsValid() || y.IsValid() != valid) ctx.Fail("IsValid differs");
+        if (isValid(&x.m) != y.m.IsValid() || y.m.IsValid() != valid) ctx.Fail("IsValid differs");
         if (gx != gy || gx != 1 || ox != oy || ox != handle) ctx.Fail("GetHandle: %u/%u out %p/%p", gx, gy, ox, oy);
     }
 }
@@ -343,13 +379,18 @@ DIFF_TEST(cRZMutex_Delete, 0x9ccb85)
     void *vtable[7];
     std::memcpy(vtable, ctx.image.At(cRZMutex::kVTable), sizeof(vtable));
     vtable[5] = reinterpret_cast<void *>(&RecordingDeleting);
-    cRZMutex x{}, y{};
-    x.mVTable = y.mVTable = vtable;
+    union Raw {
+        cRZMutex m;
+        Raw() {}
+        ~Raw() {}
+    } x{}, y{};
+    WriteVptr(&x.m, vtable);
+    WriteVptr(&y.m, vtable);
     gDeleteLog.clear();
-    uint32_t a = del(&x);
+    uint32_t a = del(&x.m);
     std::vector<int> logA = gDeleteLog;
     gDeleteLog.clear();
-    uint32_t b = y.Delete();
+    uint32_t b = y.m.Delete();
     ++ctx.cases;
     if (a != b || a != 0 || logA != gDeleteLog || logA.size() != 1 || logA[0] != 1) ctx.Fail("Delete: result %u/%u, deleting-destructor calls differ", a, b);
     // A null object does nothing.
@@ -357,7 +398,7 @@ DIFF_TEST(cRZMutex_Delete, 0x9ccb85)
     cRZMutex *none = nullptr;
     uint32_t c = del(none);
     size_t callsA = gDeleteLog.size();
-    uint32_t d = none->Delete();
+    uint32_t d = none->cRZMutex::Delete();
     ++ctx.cases;
     if (c != 0 || d != 0 || callsA != 0 || !gDeleteLog.empty()) ctx.Fail("Delete on null: %u/%u, calls %zu/%zu", c, d, callsA, gDeleteLog.size());
 }
@@ -391,8 +432,8 @@ DIFF_TEST(cRZMutex_Destruct, 0xc6c8c3)
         else dtor(p.x, flags);
         bool closedX = !HandleOpen(hx), dataFreedX = !Live(dx), nameFreedX = nameBlockX && !Live(nameBlockX), objFreedX = !Live(p.x);
         difftest::BeginFrees();
-        if (nonDeleting) p.y->Destruct();
-        else p.y->DeletingDestructor(flags);
+        if (nonDeleting) p.y->cRZMutex::~cRZMutex();
+        else cRZMutexAdapters::DeletingDestructor(p.y, nullptr, flags);
         bool closedY = !HandleOpen(hy), dataFreedY = !Live(dy), nameFreedY = nameBlockY && !Live(nameBlockY), objFreedY = !Live(p.y);
         ++ctx.cases;
         if (closedX != closedY || dataFreedX != dataFreedY || nameFreedX != nameFreedY || objFreedX != objFreedY) {
@@ -434,7 +475,7 @@ DIFF_TEST(cRZMutexData_DeletingDestructor, 0x218f06)
         if (objA != objB || blkA != blkB || objA != ((flags & 1) != 0) || (blockA && !blkA)) ctx.Fail("run %u flags %u: object freed %d/%d, name block freed %d/%d", run, flags, objA, objB, blkA, blkB);
         if (!objA) {
             // Both strings are left reset: string vtable, small empty string.
-            if (a->mName.mVTable != b->mName.mVTable || a->mName.mString.size() != b->mName.mString.size() || a->mName.mString.capacity() != b->mName.mString.capacity()) {
+            if (!vtpair::Same(a->mName.mVTable, b->mName.mVTable) || a->mName.mString.size() != b->mName.mString.size() || a->mName.mString.capacity() != b->mName.mString.capacity()) {
                 ctx.Fail("run %u: name state after destruction differs", run);
             }
             ::operator delete(a);

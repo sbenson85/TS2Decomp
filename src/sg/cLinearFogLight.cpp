@@ -28,8 +28,7 @@ nGZEvent::cEventAttributeMap *__cdecl cSimpleLightBehaviorTraits::RegistryFor(ui
                                                                             const nGZEvent::cEventAttribute *attribute)
 {
     if (!gSimpleLightRegistry) {
-        const nGZEvent::cEventAttribute defaults = nGZEvent::behavior_mt::DefaultAttribute();
-        gSimpleLightRegistry.emplace(*cObjectGraphBehaviorTraits::RegistryFor(0, &defaults));
+        gSimpleLightRegistry.emplace(*cObjectGraphBehaviorTraits::Registry());
         (*gSimpleLightRegistry)[0xdd041f30] = sgevents::kBoundsUpdated;
     }
     if (id != 0) (*gSimpleLightRegistry)[id] = *attribute;
@@ -86,7 +85,7 @@ cPersistTypeInfo cLinearFogLight::GetTypeInfo()
 {
     cPersistTypeInfo info;
     info.mName = NewTypeName("cLinearFogLight");
-    info.mWord4 = kClassId;
+    info.mTypeId = kClassId;
     info.mVersion = 1;
     return info;
 }

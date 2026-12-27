@@ -12,6 +12,7 @@
 #include "rz/cRZString.h"
 #include "ts/CountedRef.h"
 #include "ts/EffectsTransform.h"
+#include "ts/cITSVisualEffectFull.h"
 #include "ts/cTSEffectBase.h"
 #include "ts/cTSParticlesDescription.h"
 #include "ts/cTSParticlesEffect.h"
@@ -49,8 +50,6 @@ void __fastcall MetaRotateBack(const EffectsTransform *transform, void *, Vector
 void __cdecl MetaBasisA(const float *in, float *out);
 void __cdecl MetaBasisB(const float *in, float *out);
 void __cdecl MetaBasisC(const float *in, float *out);
-// 0xc017e0 (`this` an EffectsTransform, ret 4): the rotation turned about z by `angle`; the flags and version updated.
-void __fastcall MetaRotateZ(EffectsTransform *transform, void *, float angle);
 // 0xbdd5e0 (cdecl): a random point of the box's ellipsoid by rejection from three randoms in the box's axes (not RandomInEllipsoid's
 // unit ball scaled); a NaN box loops on. Returns `out`.
 Vector3 *__cdecl MetaRandomInEllipsoid(Vector3 *out, const float *box);
@@ -59,13 +58,12 @@ Vector3 *__cdecl MetaRandomInEllipsoid(Vector3 *out, const float *box);
 // A meta-particle (0x74 bytes, from its own pool). The emitters fill it (0xc006f0).
 struct cTSMetaParticle {
     uint8_t mAlive;        // +0x00
-    uint8_t mPad1[3];
     float mAge;            // +0x04
     float mLife;           // +0x08
     fx::Vector3 mPosition; // +0x0c
     fx::Vector3 mVelocity; // +0x18
     float mSizeVary;       // +0x24
-    float mWord28;         // +0x28
+    float mAlphaVary;      // +0x28 a random around 1 by the description's alpha variation
     float mSpin;           // +0x2c
     float mAlpha;          // +0x30
     fx::Vector3 mColor;    // +0x34
@@ -80,7 +78,29 @@ struct cTSMetaParticle {
     static void __cdecl Free(void *particle);   // 0xbfdab0 cdecl: back on the free list; null is ignored
 };
 static_assert(sizeof(cTSMetaParticle) == 0x74, "cTSMetaParticle size");
-static_assert(offsetof(cTSMetaParticle, mWalks) == 0x48 && offsetof(cTSMetaParticle, mEffect) == 0x70, "cTSMetaParticle layout");
+static_assert(offsetof(cTSMetaParticle, mAge) == 0x04 && offsetof(cTSMetaParticle, mAlphaVary) == 0x28 &&
+                  offsetof(cTSMetaParticle, mAlpha) == 0x30 && offsetof(cTSMetaParticle, mWalks) == 0x48 &&
+                  offsetof(cTSMetaParticle, mEffect) == 0x70,
+              "cTSMetaParticle layout");
+
+// The meta-particles' pool: element size, block size, block list head and free list head (the particles' pool's shape).
+TS2_OWNED_STATIC(uint32_t, 107eef0);
+TS2_OWNED_STATIC(uint32_t, 107eef4);
+TS2_OWNED_STATIC(void *, 107eef8);
+TS2_OWNED_STATIC(void *, 107eefc);
+// The three floats a description's preferred direction is compared with: nothing writes them, so zero.
+TS2_OWNED_STATIC(float, 10fd35c)[3];
+
+namespace fx::meta_particle_pool {
+inline uint32_t ElementSize() { return ts2_rva_107eef0; }
+inline uint32_t BlockSize() { return ts2_rva_107eef4; }
+inline void *&Blocks() { return ts2_rva_107eef8; }
+inline void *&FreeList() { return ts2_rva_107eefc; }
+} // namespace fx::meta_particle_pool
+
+namespace fx {
+inline const float (&NoPreferredDirection())[3] { return ts2_rva_10fd35c; }
+} // namespace fx
 
 class cTSMetaParticlesEffect : public cITSComponentEffect, public rz::cRZRefCount {
 public:
@@ -97,11 +117,11 @@ public:
     bool IsRunning() override { return mRunning; } // shared 0x1b79e0
     void AddToScene(void *step, void *stats) override; // 0xbfe210 (ret 8): the step is a float in the first word, `stats` the world's counters
     void Update(const fx::EffectsTransform *local, const fx::EffectsTransform *parent) override; // 0xc02bb0
-    bool HandleEvent(uint32_t kind, void *a, void *b) override; // 0xc020c0: `a` the values
-    bool Query(void *a, void *b) override;      // 0xc02dd0: `a` 0: `b` a string, the name override; `a` 1: `b` kept for what's spawned
+    bool HandleEvent(uint32_t kind, const void *values, uint32_t count) override; // 0xc020c0
+    bool Query(uint32_t kind, cIGZUnknown *resource) override;      // 0xc02dd0: 0: a string, the name override; 1: kept for what's spawned
     void SetFlagged(bool value) override;       // 0xc02600: shown or not; particle effects and spawned ones hear the opposite
-    void Slot10(uint32_t follower) override;    // 0xc02080: the effect dead particles go on to
-    void Slot11(uint32_t description) override; // 0xc038f0: a new description, from an interface's slot 3
+    void SetFollower(cITSComponentEffect *follower) override;       // 0xc02080: the effect dead particles go on to
+    void SetDescription(cITSComponentDescription *description) override; // 0xc038f0: a new description, from an interface's slot 3
     uint32_t AddRef() override { return rz::cRZRefCount::AddRef(); }   // shared 0x1dab20
     uint32_t Release() override { return rz::cRZRefCount::Release(); } // shared 0x5b7980
 
@@ -148,6 +168,14 @@ public:
     // 0xc006f0 (ret 4): a new particle, every field, the game's randoms in the original's order: its life, the start (the path's first point, or a
     // random one in the source and a random velocity), the surface, the randoms of its looks, its own effect started, its walks.
     void InitParticle(cTSMetaParticle *particle);
+
+    // The owner and what it made, by their interfaces.
+    cITSEffectsManager *Manager() const { return static_cast<cITSEffectsManager *>(mOwner.Get()); }
+    cITSParticleSurface *Surface() const { return static_cast<cITSParticleSurface *>(mSurface.Get()); }
+    static nTSSG::cITSVisualEffectFull *Visual(const fx::CountedRef<cIGZUnknown> &effect)
+    {
+        return static_cast<nTSSG::cITSVisualEffectFull *>(effect.Get());
+    }
 
     bool mAttached;                      // +0x0c
     bool mRunning;                       // +0x0d
@@ -197,13 +225,17 @@ public:
     fx::CountedRef<cIGZUnknown> mSpawnArgument; // +0x19c what a spawned effect's slot 14 is handed
     float mFirstFrame;                   // +0x1a0 event 0xd
     cTSParticlesEffect::Text mNameOverride; // +0x1a4 Query 0
-    float mWord1c4;                      // +0x1c4 1 from the constructor
+    // UNKNOWN: +0x1c4, set to 1 by the constructor (0xbfd4f0); none of the class's functions reads it.
+    float mUnidentified1c4;
     fx::CountedRef<cITSComponentEffect> mFollower; // +0x1c8 the effect dead particles go on to
     std::vector<cTSParticlePathPoint> mPath; // +0x1cc event 0xe: the points given, with velocities and times
-    uint32_t mWord1d8;                   // +0x1d8
+    // UNKNOWN: +0x1d8, zeroed by the constructor (0xbfd4f0); none of the class's functions reads it.
+    uint32_t mUnidentified1d8;
     std::vector<fx::CountedRef<cIGZUnknown>> mSpawned; // +0x1dc effects started and left to run out
     fx::CountedRef<cIGZUnknown> mNode;   // +0x1e8 the step makes it
-    uint32_t mWord1ec;                   // +0x1ec never set
+    // UNKNOWN: +0x1ec, the last word of the object (0x1f0 bytes): the constructor (0xbfd4f0) leaves it unset and none of
+    // the class's functions reads it.
+    uint32_t mUnidentified1ec;
 };
 static_assert(offsetof(cTSMetaParticlesEffect, mAttached) == 0xc && offsetof(cTSMetaParticlesEffect, mParticles) == 0x10 &&
                   offsetof(cTSMetaParticlesEffect, mCount) == 0x18 && offsetof(cTSMetaParticlesEffect, mDescription) == 0x1c &&

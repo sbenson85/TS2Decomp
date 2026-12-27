@@ -4,7 +4,7 @@
 // new and the constructor 0x8c2440 (even seeds; the game's vtable), ours by cGZDrawFontRenderer::Create or the
 // constructor's adapter (our vtable). Every slot is called through the object's vtable, so the original side runs the
 // game's slot functions and ours our members. The world is drawfx fakes:
-// - the COM director (GetDirectorFrameworkObject 0x1ae18d stood in on both sides, as tests/gz_gimex_factory.cpp's)
+// - the COM director (GZCOM 0x1ae18d stood in on both sides, as tests/gz_gimex_factory.cpp's)
 //   answers the buffer font renderer (a cIGZFontRenderer fake) and the atlas buffer (a cIGZBuffer fake; it fails when the
 //   step says so, with a nonzero word whose low byte is 0);
 // - the graphics system (cell 0x10f51a4) answers ConvertNativeToRGB (slot 36) with bytes of the value;
@@ -84,9 +84,9 @@ inline constexpr drawfx::Slot kContextSlots[] = {
     {1, Ret::Int, true, "GetOrigin", "i"},
     U, U, U, U, U, U,
     {1, Ret::Int, true, "SetColor", "u"},
-    {1, Ret::Int, true, "vf22", "u"},
+    {1, Ret::Int, true, "SetBlendMode", "u"},
     U,
-    {1, Ret::Int, true, "vf24", "b"},
+    {1, Ret::Int, true, "SetTextureModulate", "b"},
     U, U, U, U,
     {0, Ret::Int, true, "ClearTexture", ""},
     {5, Ret::Int, true, "SetTexture", "iffff"},
@@ -223,8 +223,10 @@ void NewCase(uint32_t seed)
     for (auto &b : gBitmaps) b = uint8_t(rng());
     for (unsigned i = 0; i < 24; ++i) {
         cGZFontGlyph &g = gShapes[i];
-        g.width = int32_t(rng() % 19);
-        g.height = int32_t(rng() % 19);
+        // Narrowing (the atlas copy): a glyph wider or taller than the atlas makes the original write past the surface's rows;
+        // the port cuts it off. Glyphs are kept within the atlas.
+        g.width = (std::min)(int32_t(rng() % 19), int32_t(gCase.atlasWidth));
+        g.height = (std::min)(int32_t(rng() % 19), int32_t(gCase.atlasHeight));
         g.pitch = g.width + int32_t(rng() % 4);
         g.pixels = gBitmaps + rng() % (sizeof gBitmaps - 0x200);
         g.code = rng() % 20 + (rng() % 8 ? 0x41 : 0);
@@ -466,7 +468,7 @@ DIFF_TEST(GZDrawFontRenderer_Slots, 0x8c2840)
     // BeginDraw 0x8c2670, EndDraw 0x8c27e0, DrawGlyphs 0x8c2840, the deleting destructor 0x8c3810, vf9 0x8c2ce0,
     // SetAtlasSize 0x8c2cf0), the director's creator 0x8c32a0 (odd seeds) or the constructor 0x8c2440 (even seeds), and
     // what they call: BuildAtlas 0x8c2d10, Reset 0x8c2f10, AddGlyph 0x8c2f80 and the maps' helpers.
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
     char seedText[16] = {};
     const uint32_t only = GetEnvironmentVariableA("TS2_TEST_SEED", seedText, sizeof(seedText)) ? uint32_t(atoi(seedText)) : 0;
     for (uint32_t seed = only ? only : 1; seed <= (only ? only : 1500); ++seed) {
@@ -482,7 +484,7 @@ DIFF_TEST(GZDrawFontRenderer_Construct, 0x8c2440)
     // the origin), but the vtable word (the game's on the original side, ours on ours) and the map's heap pointers (its
     // list head +0x24 and bucket array +0x2c..+0x37: each side's own allocations). Then the destructors (the original's
     // 0x8c2530) release the buffer renderer and free the map: the fake's count and the heap balance are compared.
-    shape::StandIn director{0x1ae18d, &GetDirectorFrameworkObject, &FakeDirectorObject};
+    shape::StandIn director{0x1ae18d, &GZCOM, &FakeDirectorObject};
     const auto original = ctx.Original<void *(__thiscall *)(void *)>(kConstructor);
     static uint8_t a[cGZDrawFontRenderer::kSize], b[cGZDrawFontRenderer::kSize];
     for (uint32_t seed = 0; seed < 100; ++seed) {

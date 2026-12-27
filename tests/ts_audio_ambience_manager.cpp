@@ -18,7 +18,7 @@
 // on every face (the thunks 0x227c1c / 0x227c24 / 0x227c2c, 0x2276ab / 0x2276b3 / 0x2276bb, 0x227c55 / 0x227c5d /
 // 0x227c65) and the service accessors.
 //
-// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (GetServiceObject's
+// Every object the manager reaches is a recording fake (tests/ts_services_fixture.h): the framework (RZFramework's
 // cell 0x10c9378 and the cache 0x10f5194), the renderer, the sound manager (GetCachedServiceObjectC's cell 0x10cc648), the
 // COM framework (the director's), the sound objects. The events are real cTSAudioEvents on both sides (operator new
 // 0x210087 and the constructors 0x20ff24 / 0x20ff8d patched to ours, over a real page pool) and are logged by content when a
@@ -30,6 +30,10 @@
 // overruns onto its return address (0x228a64: `sub esp, 0x70`, the buffer at esp+4 after four pushes, 108 bytes); and an
 // event of that id missing a point key (GetVector3 leaves the stack buffer as it was, so the original passes stack garbage
 // to the sound). Slot 13 itself is called with 10 points (posting them is fine).
+//
+// Narrowing: 0x228cc0 (DoPlay) passes its flag's whole word on to the player's SetRelative (`push dword ptr [ebp + 0x10]` at
+// 0x228d03), ours a bool. Only its low byte is compared, the only part the callee reads (`mov al, byte ptr [ebp + 8]`
+// at 0xb11094).
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
@@ -248,6 +252,12 @@ uint32_t SoundLoad(Obj *self, uint32_t *a)
     for (int i = 0; i < 4; ++i) Ev(key[i]);
     return self->value[1] ? 1u : 0x100u;
 }
+// A sound's SetRelative(bool): the byte that carries it (see the narrowings above).
+uint32_t SoundSetRelative(Obj *, uint32_t *a)
+{
+    Ev(a[0] & 0xff);
+    return 0x728u;
+}
 uint32_t NotEventQuery(Obj *, uint32_t *) { return 0x100u; }
 
 void BuildFakes(uint32_t seed)
@@ -291,7 +301,7 @@ void BuildFakes(uint32_t seed)
         s.Set(11, "d", 0x711);
         s.Set(13, "d", 0x713);
         s.Set(14, "d", 0x714);
-        s.Set(28, "d", 0x728);
+        s.Set(28, "x", 0x728, &SoundSetRelative); // logs the low byte
         s.Set(29, "dd", 0x729);
         s.Set(32, "ddd", 0x732);
         s.Set(33, "ddddd", 0x733);
@@ -352,8 +362,8 @@ void Dump(Blob &b, void *object, bool ours)
         b.push_back(s.instance);
         b.push_back(s.high);
         b.push_back(svcfx::Norm(P(s.sound.Get())));
-        b.push_back(Bits(s.value15));
-        b.push_back(Bits(s.value16));
+        b.push_back(Bits(s.param48));
+        b.push_back(Bits(s.param49));
         // the node's colour byte (the value sits at +0x14 of the node: key +0x10, colour +0xc)
         b.push_back(*(reinterpret_cast<const uint8_t *>(&key) - 4));
     }

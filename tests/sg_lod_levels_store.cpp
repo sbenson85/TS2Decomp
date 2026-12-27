@@ -10,6 +10,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "shape.h"
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "sg/cLODLevels.h"
@@ -174,7 +175,7 @@ std::string KeyText(const void *key)
 // The settings service: slot 4 (target, id, key, default value), slot 5 (target, id, key).
 void __fastcall SettingsWatch(Fake *, void *, void *target, uint32_t id, void *key, const uint32_t *value)
 {
-    const uint32_t vtable = static_cast<uint32_t>(value[0] - kGameBase);
+    const uint32_t vtable = static_cast<uint32_t>(vtpair::ToGame(value[0]) - kGameBase); // ours as the game's
     Log("settings.Watch %s %x '%s' value vtable %x word %x", Name(target).c_str(), id, KeyText(key).c_str(), vtable,
         vtable == 0xd9c670 ? value[1] & 0xff : value[1]);
 }
@@ -305,7 +306,8 @@ void *__fastcall SceneGraphNodes(Fake *, void *, void **out)
 // mWord[1] the extension children).
 void __fastcall NodeChildren(Fake *f, void *, void **out, uint32_t zero, const uint32_t *filter)
 {
-    Log("%s.Children %x filter vtable %x iid %x", Name(f).c_str(), zero, static_cast<uint32_t>(filter[0] - kGameBase), filter[1]);
+    Log("%s.Children %x filter vtable %x iid %x", Name(f).c_str(), zero,
+        static_cast<uint32_t>(vtpair::ToGame(filter[0]) - kGameBase), filter[1]);
     FillRange(out, reinterpret_cast<NodeList *>(filter[1] == 0xa516cd10 ? f->mWord[0] : filter[1] == 0x7d14eb66 ? f->mWord[1] : 0));
 }
 // A shape child: slot 93 (out: cursor, middle, end) over its items (mWord[0] a NodeList).
@@ -346,9 +348,9 @@ void *__fastcall ExtensionItem(Fake *f, void *, uint32_t i)
 VTable gFrameworkVT, gSettingsVT, gComVT, gFileParserVT, gPathVT, gMessageVT, gSceneGraphVT, gNodeVT, gShapeVT, gItemVT,
     gExtensionChildVT, gExtensionVT, gTableUnknownVT, gTableParserVT;
 
-// A fake table (for everything but Init): the vbtable at +8, the vector, the cIGZUnknown face (+0x1bc, Release logged)
-// and the cIBaseParser face (+0x1c4, slot 1 Shutdown logged).
-const int32_t gFakeVbTable[3] = {-8, 0x1b4, 0x1bc};
+// A fake table (for everything but Init): a real table (our constructor) holding the rows, its cIGZUnknown face's word
+// (+0x1bc) swapped for a fake (Release logged) and its cIBaseParser face's (+0x1c4) for one logging slot 1, Shutdown.
+// The store reaches the table only through those two faces.
 bool __fastcall TableShutdown(void *face, void *)
 {
     Log("%s.Shutdown", Name(face).c_str());
@@ -361,19 +363,19 @@ uint32_t __fastcall TableRelease(void *face, void *)
 }
 cLODLevelsTable *NewFakeTable(const std::vector<LODLevel> &rows)
 {
-    auto *t = static_cast<cLODLevelsTable *>(std::calloc(1, cLODLevelsTable::kSize));
-    *reinterpret_cast<const int32_t **>(t->mBase + 8) = gFakeVbTable;
-    new (&t->mLevels) std::vector<LODLevel>(rows);
-    t->mUnknownFaceVTable = gTableUnknownVT.slots;
-    t->mParserFaceVTable = gTableParserVT.slots;
-    gFakeTable = reinterpret_cast<const uint8_t *>(t);
+    auto *t = new (std::malloc(cLODLevelsTable::kSize)) cLODLevelsTable;
+    t->mLevels = rows;
+    auto *bytes = reinterpret_cast<uint8_t *>(t);
+    *reinterpret_cast<void ***>(bytes + 0x1bc) = gTableUnknownVT.slots;
+    *reinterpret_cast<void ***>(bytes + 0x1c4) = gTableParserVT.slots;
+    gFakeTable = bytes;
     return t;
 }
 void FreeFakeTable(cLODLevelsTable *t)
 {
     gFakeTable = nullptr;
     if (!t) return;
-    t->mLevels.~vector();
+    t->~cLODLevelsTable(); // through the primary table (ours); the destructor restores the faces' words first
     std::free(t);
 }
 
@@ -594,7 +596,7 @@ DIFF_TEST(LODLevelsStore_InitShutdown, 0xab7030)
                 auto *t = Word<cLODLevelsTable *>(s, 0x18);
                 Word<void *>(s, 0x18) = nullptr;
                 if (s.original) ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xab6c50)(t, 1);
-                else t->DeletingDestructor(1);
+                else delete t;
             }
             Log("refs settings %d com %d fileParser %d", gSettings.mRefs, gCom.mRefs, gFileParser.mRefs);
             FreeStore(ctx, s);

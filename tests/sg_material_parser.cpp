@@ -24,10 +24,14 @@
 #include "gz/cIGZPropertySet.h"
 #include "rz/StaticGetters.h"
 #include "gz/cBaseParser.h"
+#include "gz/MaterialCommands.h"
 #include "gz/cParserThunks.h"
 #include "hook/hooks.h"
+#include "sg/MaterialParserFunctions.h"
 #include "sg/cLODLevels.h"
 #include "sg/cMaterialParser.h"
+#include "gz_base_parser_bodies.h"
+#include "vt_pairs.h"
 
 #include <malloc.h>
 
@@ -48,11 +52,10 @@
 
 namespace cp = nGZCommandParser;
 using cp::cBaseParser;
-using cp::cBaseParserAdapters;
-using nGZSceneGraph::Blob12;
+namespace sg = nGZSceneGraph;
+using Blob12 = nGZSceneGraph::ShaderKey;
 using nGZSceneGraph::CellPair;
 using nGZSceneGraph::cMaterialParser;
-using nGZSceneGraph::cMaterialParserAdapters;
 using nGZSceneGraph::OwnedCell;
 
 namespace {
@@ -72,6 +75,29 @@ std::string Hex(uint32_t v)
     char b[16];
     std::snprintf(b, sizeof(b), "%x", v);
     return b;
+}
+
+uint32_t ImageBase() { return P(GameAddress<void>(0)); }
+bool InImage(uint32_t p) { return p - ImageBase() < 0x1800000u; }
+
+// Our table's slot for the image's table `table` (its vt_pairs pair).
+const void *OurSlot(uint32_t table, size_t slot) { return vtpair::OurTable(table)[slot]; }
+
+// The code a thunk reaches: its `sub ecx, [ecx-4]` and `sub/add ecx, imm` skipped and its `jmp rel32`s followed.
+const uint8_t *Follow(const void *code)
+{
+    const auto *c = static_cast<const uint8_t *>(code);
+    for (int step = 0; step < 8; ++step) {
+        if (c[0] == 0x2b && c[1] == 0x49 && c[2] == 0xfc) c += 3;
+        else if (c[0] == 0x81 && (c[1] == 0xe9 || c[1] == 0xc1)) c += 6;
+        else if (c[0] == 0x83 && (c[1] == 0xe9 || c[1] == 0xc1)) c += 3;
+        else if (c[0] == 0xe9) {
+            int32_t rel;
+            std::memcpy(&rel, c + 1, 4);
+            c += 5 + rel;
+        } else break;
+    }
+    return c;
 }
 
 void Junk(std::mt19937 &g, void *p, size_t n)
@@ -163,6 +189,18 @@ struct Pop {
     void *MaybeFake(std::mt19937 &g) { return g() % 3 == 0 ? nullptr : Fake(); }
 };
 
+// The counted members hold the fakes as raw words (a cRZAutoRefCount assignment would add a reference), and the
+// shaders' vector is filled the same way, through a view of its three words.
+using sg::UnknownRef;
+void *&Raw(UnknownRef &r) { return *reinterpret_cast<void **>(&r); }
+void *Raw(const UnknownRef &r) { return *reinterpret_cast<void *const *>(&r); }
+struct RawVec {
+    void **mFirst, **mLast, **mEnd;
+};
+static_assert(sizeof(RawVec) == sizeof(std::vector<UnknownRef>), "the vector's three words");
+RawVec &Refs(cMaterialParser *o) { return reinterpret_cast<RawVec &>(o->mDefaultStates); }
+const RawVec &Refs(const cMaterialParser *o) { return reinterpret_cast<const RawVec &>(o->mDefaultStates); }
+
 std::string FakeText(const void *p)
 {
     if (!p) return "null";
@@ -205,7 +243,7 @@ template <class T, class Make> void FillVec(std::vector<T> &v, std::mt19937 &g, 
     }
 }
 
-void FillRefs(RefPtrVector &r, std::mt19937 &g, Pop &pop)
+void FillRefs(RawVec &r, std::mt19937 &g, Pop &pop)
 {
     const size_t n = Count(g, 3);
     const size_t cap = g() % 6 == 0 ? 0x400 : n + g() % 3;
@@ -223,88 +261,93 @@ uint32_t Handle(std::mt19937 &g) { return g() % 5 == 0 ? 0xffffffffu : g() % 0x6
 
 void FillMembers(cMaterialParser *o, std::mt19937 &g, Pop &pop)
 {
-    FillRefs(o->mRefs, g, pop);
-    o->mCellA.cell.mValue = Handle(g);
-    o->mCellB.cell.mValue = Handle(g);
-    o->mState = g() % 3 == 0 ? 1 : static_cast<int32_t>(g() % 3);
-    o->mObject1d8 = pop.MaybeFake(g);
-    o->mObject1dc = pop.MaybeFake(g);
-    ::new (&o->mList1e0) std::vector<uint32_t>();
-    ::new (&o->mList1ec) std::vector<nGZSceneGraph::Record34>();
-    FillVec(o->mList1e0, g, [&] { return g(); });
-    FillVec(o->mList1ec, g, [&] {
+    FillRefs(Refs(o), g, pop);
+    o->mDefaultMaterial.cell.mValue = Handle(g);
+    o->mResourceName.cell.mValue = Handle(g);
+    o->mBlock = g() % 3 == 0 ? 1 : static_cast<int32_t>(g() % 3);
+    Raw(o->mMaterialDefinition) = pop.MaybeFake(g);
+    Raw(o->mAttributes) = pop.MaybeFake(g);
+    ::new (&o->mViewerRenderTypes) std::vector<uint32_t>();
+    ::new (&o->mLights) std::vector<nGZSceneGraph::Record34>();
+    FillVec(o->mViewerRenderTypes, g, [&] { return g(); });
+    FillVec(o->mLights, g, [&] {
         nGZSceneGraph::Record34 r;
         for (uint32_t &w : r.words) w = g();
         return r;
     });
-    o->mFlag1f8 = static_cast<uint8_t>(g());
-    o->mObject1fc = pop.MaybeFake(g);
-    o->mObject200 = pop.MaybeFake(g);
-    o->mObject204 = pop.MaybeFake(g);
-    ::new (&o->mText208) std::string();
-    ::new (&o->mText22c) std::string();
-    ::new (&o->mText244) std::string();
-    FillText(o->mText208, g);
-    FillText(o->mText22c, g);
-    FillText(o->mText244, g);
-    ::new (&o->mList220) std::vector<uint32_t>();
-    FillVec(o->mList220, g, [&] { return g(); });
-    ::new (&o->mList25c) std::vector<Blob12>();
-    FillVec(o->mList25c, g, [&] { return Blob12{{g(), g(), g()}}; });
-    Junk(g, o->mFlags268, 8);
-    o->mFlag270 = static_cast<uint8_t>(g());
-    o->mFlag271 = static_cast<uint8_t>(g());
-    o->mFlag272 = static_cast<uint8_t>(g());
-    o->mField274 = static_cast<int32_t>(g());
-    o->mField278 = static_cast<int32_t>(g());
-    o->mField27c = static_cast<int32_t>(g());
-    o->mField280 = static_cast<int32_t>(g());
-    o->mField284 = static_cast<int32_t>(g());
-    ::new (&o->mMap2c8) std::map<OwnedCell, std::vector<CellPair>, nGZSceneGraph::CellLess>();
-    ::new (&o->mCells2d0) std::vector<CellPair>();
-    ::new (&o->mMap2dc) std::map<OwnedCell, OwnedCell, nGZSceneGraph::CellLess>();
-    FillVec(o->mCells2d0, g, [&] { return CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))}; });
+    o->mDeformations = static_cast<uint8_t>(g());
+    Raw(o->mShader) = pop.MaybeFake(g);
+    Raw(o->mValidShader) = pop.MaybeFake(g);
+    Raw(o->mPixelProgram) = pop.MaybeFake(g);
+    ::new (&o->mCompileVersion) std::string();
+    ::new (&o->mDumpSourcePath) std::string();
+    ::new (&o->mDisassemblyPath) std::string();
+    FillText(o->mCompileVersion, g);
+    FillText(o->mDumpSourcePath, g);
+    FillText(o->mDisassemblyPath, g);
+    ::new (&o->mSource) std::vector<char>();
+    FillVec(o->mSource, g, [&] { return static_cast<char>(g()); });
+    ::new (&o->mOutputVertexFormat) std::vector<sg::OutputVertexElement>();
+    FillVec(o->mOutputVertexFormat, g, [&] {
+        const uint32_t words[3] = {g(), g(), g()}; // the padding filled too, the same on both sides
+        sg::OutputVertexElement e;
+        std::memcpy(&e, words, sizeof(e));
+        return e;
+    });
+    Junk(g, &o->mVerboseValidation, 8);
+    o->mHasPixelProgram = static_cast<uint8_t>(g());
+    o->mOptimize = static_cast<uint8_t>(g());
+    o->mShaderProgramDebugging = static_cast<uint8_t>(g());
+    o->mProgramTarget = static_cast<int32_t>(g());
+    o->mCompileMethod = static_cast<int32_t>(g());
+    o->mPassIndex = static_cast<int32_t>(g());
+    o->mTextureStageCascade = static_cast<int32_t>(g());
+    o->mSamplerCount = static_cast<int32_t>(g());
+    ::new (&o->mGroupCells) std::map<OwnedCell, std::vector<CellPair>, nGZSceneGraph::CellLess>();
+    ::new (&o->mCells) std::vector<CellPair>();
+    ::new (&o->mAliases) std::map<OwnedCell, OwnedCell, nGZSceneGraph::CellLess>();
+    FillVec(o->mCells, g, [&] { return CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))}; });
     for (size_t i = Count(g, 4); i > 0; --i) {
         std::vector<CellPair> value;
         for (size_t j = Count(g, 2); j > 0; --j) value.push_back(CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))});
-        o->mMap2c8.emplace(OwnedCell(Handle(g)), value);
+        o->mGroupCells.emplace(OwnedCell(Handle(g)), value);
     }
-    for (size_t i = Count(g, 5); i > 0; --i) o->mMap2dc.emplace(OwnedCell(KeyOf(g() % 8)), OwnedCell(g() % 0x60 + 1));
+    for (size_t i = Count(g, 5); i > 0; --i) o->mAliases.emplace(OwnedCell(KeyOf(g() % 8)), OwnedCell(g() % 0x60 + 1));
     // The key the erase looks for sometimes is in the map: a handle that opens to a key present.
-    if (g() % 2) o->mMap2dc.emplace(OwnedCell(KeyOf(3)), OwnedCell(g() % 0x60 + 1));
-    if (g() % 4 == 0) o->mMap2dc.emplace(OwnedCell(0xffffffffu), OwnedCell(g() % 0x60 + 1));
+    if (g() % 2) o->mAliases.emplace(OwnedCell(KeyOf(3)), OwnedCell(g() % 0x60 + 1));
+    if (g() % 4 == 0) o->mAliases.emplace(OwnedCell(0xffffffffu), OwnedCell(g() % 0x60 + 1));
 }
 
 cMaterialParser *NewObject(std::mt19937 &g, const FaceVTable *face, const UnknownVTable *unknown, Pop &pop)
 {
     auto *o = static_cast<cMaterialParser *>(::operator new(cMaterialParser::kSize + 0x80));
     Junk(g, o, cMaterialParser::kSize + 0x80);
-    *reinterpret_cast<const void **>(o->mBase + 8) = GameAddress<void>(cMaterialParser::kVbTable);
-    o->mUnknownVtorDisp = 0;
-    o->mParserVtorDisp = 0;
-    o->mMaterialVtorDisp = 0;
-    o->mUnknownFaceVTable = unknown ? static_cast<const void *>(unknown->slots) : GameAddress<void>(cMaterialParser::kUnknownVTable);
-    o->mParserFaceVTable = face ? static_cast<const void *>(face->slots) : GameAddress<void>(cMaterialParser::kParserVTable);
-    o->mMaterialFaceVTable = GameAddress<void>(cMaterialParser::kMaterialVTable);
-    o->mFace2VbTable = GameAddress<const int32_t>(cMaterialParser::kFace2VbTable);
-    o->mMaterialFaceVbTable = GameAddress<const int32_t>(cMaterialParser::kMaterialFaceVbTable);
+    // The words the compiler places: the vbtables, the vtordisps (zero) and the faces' vtables.
+    auto word = [&](size_t off) -> const void *& { return *reinterpret_cast<const void **>(reinterpret_cast<uint8_t *>(o) + off); };
+    word(8) = GameAddress<void>(cMaterialParser::kVbTable);
+    word(0x2e4) = word(0x2ec) = word(0x2f8) = nullptr;
+    word(0x2e8) = unknown ? static_cast<const void *>(unknown->slots) : GameAddress<void>(cMaterialParser::kUnknownVTable);
+    word(0x2f0) = face ? static_cast<const void *>(face->slots) : GameAddress<void>(cMaterialParser::kParserVTable);
+    word(0x2fc) = GameAddress<void>(cMaterialParser::kMaterialVTable);
+    word(0x2f4) = GameAddress<void>(cMaterialParser::kFace2VbTable);
+    word(0x300) = GameAddress<void>(cMaterialParser::kMaterialFaceVbTable);
     FillMembers(o, g, pop);
     return o;
 }
 
 void DestroyMembers(cMaterialParser *o)
 {
-    std::destroy_at(&o->mMap2dc);
-    std::destroy_at(&o->mCells2d0);
-    std::destroy_at(&o->mMap2c8);
-    std::destroy_at(&o->mList25c);
-    std::destroy_at(&o->mText244);
-    std::destroy_at(&o->mText22c);
-    std::destroy_at(&o->mList220);
-    std::destroy_at(&o->mText208);
-    std::destroy_at(&o->mList1ec);
-    std::destroy_at(&o->mList1e0);
-    if (o->mRefs.mFirst) std::allocator<void *>().deallocate(o->mRefs.mFirst, static_cast<size_t>(o->mRefs.mEnd - o->mRefs.mFirst));
+    std::destroy_at(&o->mAliases);
+    std::destroy_at(&o->mCells);
+    std::destroy_at(&o->mGroupCells);
+    std::destroy_at(&o->mOutputVertexFormat);
+    std::destroy_at(&o->mDisassemblyPath);
+    std::destroy_at(&o->mDumpSourcePath);
+    std::destroy_at(&o->mSource);
+    std::destroy_at(&o->mCompileVersion);
+    std::destroy_at(&o->mLights);
+    std::destroy_at(&o->mViewerRenderTypes);
+    if (Refs(o).mFirst) std::allocator<void *>().deallocate(Refs(o).mFirst, static_cast<size_t>(Refs(o).mEnd - Refs(o).mFirst));
 }
 
 void FreeObject(cMaterialParser *o)
@@ -385,63 +428,50 @@ std::string Describe(const cMaterialParser *o)
     blank(0x2dc, 4);
     std::string s;
     for (uint8_t b : raw) s += Hex(b) + " ";
-    s += "\nrefs " + std::to_string(o->mRefs.mLast - o->mRefs.mFirst) + "/" + std::to_string(o->mRefs.mEnd - o->mRefs.mFirst) + ":";
-    for (void **p = o->mRefs.mFirst; p < o->mRefs.mEnd; ++p) s += " " + (p < o->mRefs.mLast ? FakeText(*p) : Hex(P(*p)));
-    s += "\nobjects " + FakeText(o->mObject1d8) + " " + FakeText(o->mObject1dc) + " " + FakeText(o->mObject1fc) + " " +
-         FakeText(o->mObject200) + " " + FakeText(o->mObject204);
+    s += "\nrefs " + std::to_string(Refs(o).mLast - Refs(o).mFirst) + "/" + std::to_string(Refs(o).mEnd - Refs(o).mFirst) + ":";
+    for (void **p = Refs(o).mFirst; p < Refs(o).mEnd; ++p) s += " " + (p < Refs(o).mLast ? FakeText(*p) : Hex(P(*p)));
+    s += "\nobjects " + FakeText(Raw(o->mMaterialDefinition)) + " " + FakeText(Raw(o->mAttributes)) + " " + FakeText(Raw(o->mShader)) + " " +
+         FakeText(Raw(o->mValidShader)) + " " + FakeText(Raw(o->mPixelProgram));
     s += "\nlists";
-    DescribeVec(s, o->mList1e0);
-    DescribeVec(s, o->mList1ec);
-    DescribeVec(s, o->mList220);
-    DescribeVec(s, o->mList25c);
-    DescribeVec(s, o->mCells2d0);
+    DescribeVec(s, o->mViewerRenderTypes);
+    DescribeVec(s, o->mLights);
+    DescribeVec(s, o->mSource);
+    DescribeVec(s, o->mOutputVertexFormat);
+    DescribeVec(s, o->mCells);
     s += "\ntexts";
-    DescribeText(s, o->mText208);
-    DescribeText(s, o->mText22c);
-    DescribeText(s, o->mText244);
-    const uint8_t *head2c8 = *reinterpret_cast<const uint8_t *const *>(&o->mMap2c8);
-    const uint8_t *head2dc = *reinterpret_cast<const uint8_t *const *>(&o->mMap2dc);
-    s += "\nmap2c8 " + std::to_string(o->mMap2c8.size()) + ":";
+    DescribeText(s, o->mCompileVersion);
+    DescribeText(s, o->mDumpSourcePath);
+    DescribeText(s, o->mDisassemblyPath);
+    const uint8_t *head2c8 = *reinterpret_cast<const uint8_t *const *>(&o->mGroupCells);
+    const uint8_t *head2dc = *reinterpret_cast<const uint8_t *const *>(&o->mAliases);
+    s += "\nmap2c8 " + std::to_string(o->mGroupCells.size()) + ":";
     DescribeTree(s, *reinterpret_cast<const uint8_t *const *>(head2c8 + 4), head2c8, true);
-    s += "\nmap2dc " + std::to_string(o->mMap2dc.size()) + ":";
+    s += "\nmap2dc " + std::to_string(o->mAliases.size()) + ":";
     DescribeTree(s, *reinterpret_cast<const uint8_t *const *>(head2dc + 4), head2dc, false);
     return s;
 }
 
 // ---- stand-ins for the cBaseParser calls ---------------------------------------------------------------------------
-// The image's bodies take the face cBaseParser has (+0x1b0 / +0x1b8 of its part); ours are members on the part itself.
+// Both sides' bodies take the face cBaseParser has (+0x1b0 / +0x1b8 of its part), as virtuals its virtual bases introduce do;
+// so one stand-in serves both.
 
 const cMaterialParser *AsObject(const cBaseParser *p) { return reinterpret_cast<const cMaterialParser *>(p); }
 
-bool __fastcall ImageBaseInitialise(void *face, void *, uint32_t caseSensitive)
+bool __fastcall FaceBaseInitialise(void *face, void *, uint32_t caseSensitive)
 {
     const cBaseParser *p = cBaseParser::FromParserFace(face);
     gLog += "base Initialise this " + Offset(p) + " case " + Hex(caseSensitive & 0xff) + "\n" + Describe(AsObject(p)) + "\n";
     return (gBaseResult & 1) != 0;
 }
-bool __fastcall OurBaseInitialise(cBaseParser *self, void *, uint32_t caseSensitive)
-{
-    gLog += "base Initialise this " + Offset(self) + " case " + Hex(caseSensitive & 0xff) + "\n" + Describe(AsObject(self)) + "\n";
-    return (gBaseResult & 1) != 0;
-}
-void __fastcall ImageBaseResetBlocks(void *face, void *)
+void __fastcall FaceBaseResetBlocks(void *face, void *)
 {
     const cBaseParser *p = cBaseParser::FromParserFace(face);
     gLog += "base ResetBlocks this " + Offset(p) + "\n" + Describe(AsObject(p)) + "\n";
 }
-void __fastcall OurBaseResetBlocks(cBaseParser *self, void *)
-{
-    gLog += "base ResetBlocks this " + Offset(self) + "\n" + Describe(AsObject(self)) + "\n";
-}
-bool __fastcall ImageBaseQueryInterface(void *face, void *, uint32_t iid, void **out)
+bool __fastcall FaceBaseQueryInterface(void *face, void *, uint32_t iid, void **out)
 {
     const cBaseParser *p = cBaseParser::FromUnknownFace(face);
     gLog += "base QueryInterface this " + Offset(p) + " iid " + Hex(iid) + " out " + (out ? "set" : "null") + "\n";
-    return (gBaseResult & 1) != 0;
-}
-bool __fastcall OurBaseQueryInterface(cBaseParser *self, void *, uint32_t iid, void **out)
-{
-    gLog += "base QueryInterface this " + Offset(self) + " iid " + Hex(iid) + " out " + (out ? "set" : "null") + "\n";
     return (gBaseResult & 1) != 0;
 }
 // The destructor's base call (0xafe1b0) takes the part itself on both sides.
@@ -449,11 +479,8 @@ void __fastcall BaseDestruct(cBaseParser *self, void *)
 {
     const uint32_t *w = reinterpret_cast<const uint32_t *>(self);
     // Ours are named by the image's table they stand for (the original's object holds the image's, ours holds our tables).
-    auto vt = [&](size_t off, const void *own, uint32_t image) { return Hex(w[off / 4] == P(own) ? P(GameAddress<void>(image)) : w[off / 4]); };
-    gLog += "base Destruct this " + Offset(self) + " vtables " + vt(0, cMaterialParser::kOwnVTable, cMaterialParser::kVTable) + " " +
-            vt(0x2e8, cMaterialParser::kOwnUnknownVTable, cMaterialParser::kUnknownVTable) + " " +
-            vt(0x2f0, cMaterialParser::kOwnParserVTable, cMaterialParser::kParserVTable) + " " +
-            vt(0x2fc, cMaterialParser::kOwnMaterialVTable, cMaterialParser::kMaterialVTable) + " vtordisps " + Hex(w[0x2e4 / 4]) + " " + Hex(w[0x2ec / 4]) + " " + Hex(w[0x2f8 / 4]) + "\n";
+    auto vt = [&](size_t off) { return Hex(vtpair::ToGame(w[off / 4])); };
+    gLog += "base Destruct this " + Offset(self) + " vtables " + vt(0) + " " + vt(0x2e8) + " " + vt(0x2f0) + " " + vt(0x2fc) + " vtordisps " + Hex(w[0x2e4 / 4]) + " " + Hex(w[0x2ec / 4]) + " " + Hex(w[0x2f8 / 4]) + "\n";
 }
 
 // Face slot 2 (SetVersionRange), 4 (RegisterCommand) and 7 (RegisterFunction): logged; the objects freed.
@@ -461,18 +488,82 @@ void __fastcall FakeSetVersionRange(void *face, void *, int32_t low, int32_t hig
 {
     gLog += "range on " + Offset(face) + " " + std::to_string(low) + " " + std::to_string(high) + "\n";
 }
+// The 23 classes Initialise registers: the game's vtable (the original's objects hold it) and ours (Initialise builds our
+// classes in their place, so our objects hold our own tables). A registered object is named by the entry its vtable
+// matches on either side; a vtable matching neither is logged raw, and fails the comparison.
+// Word `word` of a freshly built object of ours (0 its vtable; 1 a function's face table).
+template <class C> const void *OwnVTable(int word)
+{
+    C *object = new C;
+    const void *vt = reinterpret_cast<void **>(object)[word];
+    delete object;
+    return vt;
+}
+struct RegisteredClass {
+    uint32_t gameVt;
+    const void *(*own)(int word);
+};
+const RegisteredClass kRegistered[] = {
+    {0xe7a13c, OwnVTable<sg::cFlushMaterialsCommand>},
+    {0xe7a19c, OwnVTable<sg::cBindMaterialsCommand>},
+    {0xe7a1d8, OwnVTable<sg::cEnableSoftwareVertexProgramsCommand>},
+    {0xe7a224, OwnVTable<sg::cEnableShaderProgramDebuggingCommand>},
+    {0xe7a330, OwnVTable<sg::cMaterialDefinitionCommand>},
+    {0xe7bfac, OwnVTable<sg::cDefaultStateCommand>},
+    {0xe7bff4, OwnVTable<sg::cDefaultMaterialCommand>},
+    {0xe7b4e0, OwnVTable<sg::cShaderProgramCommand>},
+    {0xe7bf74, OwnVTable<sg::cMaterialCommand>},
+    {0xe7c030, OwnVTable<sg::cQueryIntegerDeviceCapFunction>},
+    {0xe7c12c, OwnVTable<sg::cQueryBooleanDeviceCapFunction>},
+    {0xe7c0c8, OwnVTable<sg::cQueryAvailableVideoMemoryFunction>},
+    {0xe7c1c0, OwnVTable<sg::cRSCNumLightsOfTypeFunction>},
+    {0xe7c254, OwnVTable<sg::cRSCShapeHasBlendFunction>},
+    {0xe7c2bc, OwnVTable<sg::cRSCHasVertexFormatElementFunction>},
+    {0xe7c32c, OwnVTable<sg::cRSCMaxBonesPerVertexFunction>},
+    {0xe7c3d0, OwnVTable<sg::cRSCVertexFormatElementRangeFunction>},
+    {0xe7c444, OwnVTable<sg::cRSCHasDeformationsFunction>},
+    {0xe7c4c4, OwnVTable<sg::cRSCNumTransformsFunction>},
+    {0xe7c52c, OwnVTable<sg::cRSCNumPoseTransformsFunction>},
+    {0xe7c570, OwnVTable<sg::cRSCNumMorphTargetsFunction>},
+    {0xe7c5d8, OwnVTable<sg::cRSCViewerRenderTypeFunction>},
+    {0xe7c634, OwnVTable<sg::cRSCIsEnabledFunction>},
+};
+// The entry a vtable word names (-1 for none); `own` set when it is our table.
+int RegisteredIndex(uint32_t vt, bool &own)
+{
+    own = false;
+    for (int i = 0; i < int(std::size(kRegistered)); ++i) {
+        if (vt == P(GameAddress<void>(kRegistered[i].gameVt))) return i;
+        if (vt == P(kRegistered[i].own(0))) {
+            own = true;
+            return i;
+        }
+    }
+    return -1;
+}
+std::string RegisteredName(uint32_t vt, bool &own)
+{
+    const int i = RegisteredIndex(vt, own);
+    return i < 0 ? "raw " + Hex(vt) : "class " + std::to_string(i);
+}
+using DeletingDestructorFn = void *(__thiscall *)(void *, unsigned);
+
 void __fastcall FakeRegisterCommand(void *face, void *, void *command)
 {
     gLog += "command on " + Offset(face);
     if (command) {
         const uint32_t *w = static_cast<const uint32_t *>(command);
         const size_t size = _msize(command);
-        gLog += " vtable " + Hex(w[0] - P(GameAddress<void>(0))) + " parser " + Hex(w[1]) + " count " + Hex(w[2]) + " block " + std::to_string(size);
-        if (size >= 0x40) {
-            gLog += " value " + Hex(w[3]);
-            static_cast<cp::cBlockCommandBase *>(command)->Destruct();
+        bool own = false;
+        gLog += " vtable " + RegisteredName(w[0], own) + " parser " + Hex(w[1]) + " count " + Hex(w[2]) + " block " + std::to_string(size);
+        if (size >= 0x40) gLog += " value " + Hex(w[3]);
+        if (own) {
+            // Ours go through their own deleting destructor (slot 12 for a block, 9 for a plain command).
+            (*reinterpret_cast<DeletingDestructorFn *const *>(command))[size >= 0x40 ? 12 : 9](command, 1);
+        } else {
+            if (size >= 0x40) static_cast<cp::cBlockCommandBase *>(command)->Destruct();
+            ::operator delete(command);
         }
-        ::operator delete(command);
     } else {
         gLog += " null";
     }
@@ -484,9 +575,16 @@ void __fastcall FakeRegisterFunction(void *face, void *, void *function)
     if (function) {
         void *object = static_cast<char *>(function) - 4;
         const uint32_t *w = static_cast<const uint32_t *>(object);
-        gLog += " vtable " + Hex(w[0] - P(GameAddress<void>(0))) + " face " + Hex(w[1] - P(GameAddress<void>(0))) + " count " + Hex(w[2]) +
-                " block " + std::to_string(_msize(object));
-        ::operator delete(object);
+        bool own = false;
+        const int index = RegisteredIndex(w[0], own);
+        gLog += " vtable " + RegisteredName(w[0], own);
+        // The face table: the game's 0x10 above the class's on the original's side; on ours the face table our class has.
+        std::string faceName = "raw " + Hex(w[1]);
+        if (index >= 0 && w[1] == (own ? P(kRegistered[index].own(1)) : P(GameAddress<void>(kRegistered[index].gameVt + 0x10))))
+            faceName = "class face";
+        gLog += " face " + faceName + " count " + Hex(w[2]) + " block " + std::to_string(_msize(object));
+        if (own) (*reinterpret_cast<DeletingDestructorFn *const *>(object))[1](object, 1);
+        else ::operator delete(object);
     } else {
         gLog += " null";
     }
@@ -548,7 +646,8 @@ DIFF_TEST(MaterialParser_Construct, 0xacec90)
         }
         std::memcpy(b, a, sizeof(a));
         void *ra = orig(a, flag);
-        void *rb = cMaterialParserAdapters::Construct(reinterpret_cast<cMaterialParser *>(b), nullptr, flag);
+        // Ours: the compiler's constructor (the hidden most-derived flag its argument, as the original's).
+        void *rb = reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(const_cast<uint8_t *>(&AN_cMaterialParser_Constructor))(b, flag);
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("round %d: returned %p / %p, expected this", round, ra, rb);
         std::string heads[2];
@@ -569,23 +668,22 @@ DIFF_TEST(MaterialParser_Construct, 0xacec90)
             }
             // The vtable and virtual base table words differ by design (the original's in the image, ours in our tables):
             // each side's checked against its own, then blanked.
-            struct Word { size_t off; const void *original, *ours; };
+            struct Word { size_t off; uint32_t table; };
             const Word words[] = {
-                {0x000, GameAddress<void>(cMaterialParser::kVTable), cMaterialParser::kOwnVTable},
-                {0x2e8, GameAddress<void>(cMaterialParser::kUnknownVTable), cMaterialParser::kOwnUnknownVTable},
-                {0x2f0, GameAddress<void>(cMaterialParser::kParserVTable), cMaterialParser::kOwnParserVTable},
-                {0x2fc, GameAddress<void>(cMaterialParser::kMaterialVTable), cMaterialParser::kOwnMaterialVTable},
-                {0x008, GameAddress<void>(cMaterialParser::kVbTable), cMaterialParser::kOwnVbTable},
-                {0x2f4, GameAddress<void>(cMaterialParser::kFace2VbTable), cMaterialParser::kOwnFace2VbTable},
-                {0x300, GameAddress<void>(cMaterialParser::kMaterialFaceVbTable), cMaterialParser::kOwnMaterialFaceVbTable},
+                {0x000, cMaterialParser::kVTable},       {0x2e8, cMaterialParser::kUnknownVTable},
+                {0x2f0, cMaterialParser::kParserVTable}, {0x2fc, cMaterialParser::kMaterialVTable},
+                {0x008, cMaterialParser::kVbTable},      {0x2f4, cMaterialParser::kFace2VbTable},
+                {0x300, cMaterialParser::kMaterialFaceVbTable},
             };
             for (const Word &w : words) {
                 // Flag 0 leaves the virtual base table words as the caller had them (the image's on both sides).
                 const bool vbWord = w.off == 0x008 || w.off == 0x2f4 || w.off == 0x300;
-                const void *want = side == 0 || (!flag && vbWord) ? w.original : w.ours;
-                if (parserform::Word(copy.data(), w.off) != P(want))
-                    ctx.Fail("round %d (flag %08x): side %d word %03zx is %08x, expected %08x", round, flag, side, w.off,
-                             parserform::Word(copy.data(), w.off), P(want));
+                const uint32_t word = parserform::Word(copy.data(), w.off);
+                const bool imageWord = side == 0 || (!flag && vbWord);
+                const bool ok = imageWord ? word == P(GameAddress<void>(w.table)) : vtpair::IsTableOf(word, vtpair::Side::Ours, w.table);
+                if (!ok)
+                    ctx.Fail("round %d (flag %08x): side %d word %03zx is %08x, not %s table for %x", round, flag, side, w.off, word,
+                             imageWord ? "the image's" : "our", w.table);
                 std::memset(copy.data() + w.off, 0, 4);
             }
             forms[side] = parserform::ParserForm(copy.data(), copy.size(), true);
@@ -593,7 +691,7 @@ DIFF_TEST(MaterialParser_Construct, 0xacec90)
         if (forms[0] != forms[1]) ctx.Fail("round %d (flag %08x): the objects differ from byte %ld", round, flag, parserform::FirstDiff(forms[0], forms[1]));
         if (heads[0] != heads[1]) ctx.Fail("round %d (flag %08x): the heads differ:\n%s\n%s", round, flag, heads[0].c_str(), heads[1].c_str());
         const auto *oa = reinterpret_cast<const cMaterialParser *>(a);
-        if (heads[0].find("self self") == std::string::npos || oa->mState != 0 || oa->mFlag271 != 1 || oa->mField274 != 4 || oa->mField27c != -1)
+        if (heads[0].find("self self") == std::string::npos || oa->mBlock != 0 || oa->mOptimize != 1 || oa->mProgramTarget != 4 || oa->mPassIndex != -1)
             ctx.Fail("round %d: the original's object does not have the layout's fields (%s)", round, heads[0].c_str());
         for (uint8_t *object : objects) {
             for (size_t off : {size_t(0x2c8), size_t(0x2dc)}) ::operator delete(const_cast<uint8_t *>(parserform::Ptr(parserform::Word(object, off))));
@@ -611,8 +709,7 @@ template <class Run> void RunDestroy(difftest::Context &ctx, uint32_t seed, Run 
 {
     Allocators allocators;
     ServiceFake service(ctx);
-    shape::StandIn base(0xafe1b0u, &cBaseParser::Destruct, &BaseDestruct);
-    shape::CodePatch ourBase(shape::MemberCode(&cBaseParser::Destruct), shape::CodeOf(&BaseDestruct));
+    shape::StandIn base(0xafe1b0u, &nGZCommandParser::AN_cBaseParser_Destructor, &BaseDestruct);
     std::mt19937 g(seed);
     for (int round = 0; round < 80; ++round) {
         const uint32_t flags = round % 3 == 0 ? 0u : round % 3 == 1 ? 1u : g();
@@ -652,7 +749,7 @@ DIFF_TEST(MaterialParser_Destruct, 0xacf040)
     auto orig = ctx.Original<Fn>(0xacf040);
     RunDestroy(ctx, 0xacf040, [&](int side, cMaterialParser *o, uint32_t) -> void * {
         if (side == 0) orig(o);
-        else cMaterialParserAdapters::Destruct(o, nullptr);
+        else reinterpret_cast<void(__thiscall *)(void *)>(const_cast<uint8_t *>(&AN_cMaterialParser_Destructor))(o);
         return o;
     });
 }
@@ -664,17 +761,18 @@ DIFF_TEST(MaterialParser_DeletingDestructor, 0xacfd90)
     auto orig = ctx.Original<Fn>(0xacfd90);
     RunDestroy(ctx, 0xacfd90, [&](int side, cMaterialParser *o, uint32_t flags) -> void * {
         if (side == 0) return orig(o, flags);
-        return cMaterialParserAdapters::DeletingDestructor(o, nullptr, flags);
+        return reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(const_cast<void *>(OurSlot(cMaterialParser::kVTable, 0)))(o, flags);
     });
 }
 
 namespace {
 
-// Runs a body through its thunk (the original's) or our forwarder, on the face moved by a vtordisp (the thunk takes it off).
-template <class Fn, class... A>
-std::string RunFace(int side, uint32_t thunk, Fn ours, difftest::Context &ctx, cMaterialParser *o, uint32_t faceOffset, int32_t vtordisp, A... args)
+// Runs a slot through the image's thunk (the original's) or our table's slot `ours`, on the face moved by a vtordisp (the
+// thunk takes it off).
+template <class R, class... A>
+std::string RunFace(int side, uint32_t thunk, const void *ours, difftest::Context &ctx, cMaterialParser *o, uint32_t faceOffset, int32_t vtordisp,
+                    A... args)
 {
-    using R = std::invoke_result_t<Fn, void *, void *, A...>;
     using Sig = R(__fastcall *)(void *, void *, A...);
     uint8_t *faceAt = reinterpret_cast<uint8_t *>(o) + faceOffset + vtordisp;
     struct Restore { // also when a throw escapes the body
@@ -687,10 +785,10 @@ std::string RunFace(int side, uint32_t thunk, Fn ours, difftest::Context &ctx, c
     gLog.clear();
     std::string result;
     if constexpr (std::is_void_v<R>) {
-        (side == 0 ? ctx.Original<Sig>(thunk) : reinterpret_cast<Sig>(ours))(faceAt, nullptr, args...);
+        (side == 0 ? ctx.Original<Sig>(thunk) : reinterpret_cast<Sig>(const_cast<void *>(ours)))(faceAt, nullptr, args...);
         result = "-> void";
     } else {
-        const R r = (side == 0 ? ctx.Original<Sig>(thunk) : reinterpret_cast<Sig>(ours))(faceAt, nullptr, args...);
+        const R r = (side == 0 ? ctx.Original<Sig>(thunk) : reinterpret_cast<Sig>(const_cast<void *>(ours)))(faceAt, nullptr, args...);
         if constexpr (std::is_pointer_v<R>)
             result = "-> " + Hex(P(r));
         else
@@ -699,14 +797,15 @@ std::string RunFace(int side, uint32_t thunk, Fn ours, difftest::Context &ctx, c
     return result;
 }
 
-// A slot whose body is hooked as well as its thunk: in body rounds the original's body is called with the face (the vtordisp
-// field zero) against our adapter as the body's hook installs it; otherwise the thunk against our forwarder.
+// A slot run either way: in body rounds the original's body is called with the face (the vtordisp field zero) against the
+// body our table's thunk reaches; otherwise the image's thunk against our table's slot.
 bool gBodyRound = false;
-template <auto Adapter, class... A>
-std::string RunSlot(int side, uint32_t thunk, uint32_t body, difftest::Context &ctx, cMaterialParser *o, uint32_t faceOffset, int32_t vtordisp, A... args)
+template <class R, class... A>
+std::string RunSlot(int side, uint32_t thunk, uint32_t body, const void *ours, difftest::Context &ctx, cMaterialParser *o, uint32_t faceOffset,
+                    int32_t vtordisp, A... args)
 {
-    if (gBodyRound) return RunFace(side, body, Adapter, ctx, o, faceOffset, 0, args...);
-    return RunFace(side, thunk, &nGZCommandParser::VtordispThunk<Adapter>::Call, ctx, o, faceOffset, vtordisp, args...);
+    if (gBodyRound) return RunFace<R>(side, body, Follow(ours), ctx, o, faceOffset, 0, args...);
+    return RunFace<R>(side, thunk, ours, ctx, o, faceOffset, vtordisp, args...);
 }
 
 } // namespace
@@ -722,8 +821,8 @@ DIFF_TEST(MaterialParser_Initialise, 0xad8ba0)
     face.slots[2] = reinterpret_cast<void *>(&FakeSetVersionRange);
     face.slots[4] = reinterpret_cast<void *>(&FakeRegisterCommand);
     face.slots[7] = reinterpret_cast<void *>(&FakeRegisterFunction);
-    shape::StandIn base(0xb02880u, &cBaseParser::Initialise, &ImageBaseInitialise);
-    shape::CodePatch ourBase(shape::MemberCode(&cBaseParser::Initialise), shape::CodeOf(&OurBaseInitialise));
+    shape::StandIn base(0xb02880u, parserbodies::Initialise(), &FaceBaseInitialise);
+    shape::CodePatch ourBase(parserbodies::Initialise(), shape::CodeOf(&FaceBaseInitialise));
     std::mt19937 g(0xad8ba0);
     for (int round = 0; round < 40; ++round) {
         const int32_t vtordisp = Vtordisp(g, round);
@@ -734,12 +833,14 @@ DIFF_TEST(MaterialParser_Initialise, 0xad8ba0)
         for (int side = 0; side < 2; ++side) {
             cMaterialParser *o = pair.o[side];
             gObj = reinterpret_cast<const uint8_t *>(o);
-            const std::string r = RunFace(side, 0xad8b8b, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::Initialise>::Call, ctx, o, 0x2f0, vtordisp, arg);
+            const std::string r = RunFace<bool>(side, 0xad8b8b, OurSlot(cMaterialParser::kParserVTable, 0), ctx, o, 0x2f0, vtordisp, arg);
             got[side] = gLog + r + "\n" + Describe(o);
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d (vtordisp %d arg %08x base %u): %s", round, vtordisp, arg, gBaseResult, Diff(got[0], got[1]).c_str());
         if (round == 0 && got[0].find("command on") == std::string::npos) ctx.Fail("the original registered no command:\n%s", got[0].c_str());
+        if (round == 0 && (got[0].find("class 22 face class face") == std::string::npos || got[0].find("raw ") != std::string::npos))
+            ctx.Fail("the original's registrations not all named by the table:\n%s", got[0].c_str());
     }
 }
 
@@ -750,8 +851,8 @@ DIFF_TEST(MaterialParser_ResetBlocks, 0xada9d0)
 {
     Allocators allocators;
     ServiceFake service(ctx);
-    shape::StandIn base(0xb03e50u, &cBaseParser::ResetBlocks, &ImageBaseResetBlocks);
-    shape::CodePatch ourBase(shape::MemberCode(&cBaseParser::ResetBlocks), shape::CodeOf(&OurBaseResetBlocks));
+    shape::StandIn base(0xb03e50u, parserbodies::ResetBlocks(), &FaceBaseResetBlocks);
+    shape::CodePatch ourBase(parserbodies::ResetBlocks(), shape::CodeOf(&FaceBaseResetBlocks));
     std::mt19937 g(0xada9d0);
     for (int round = 0; round < 120; ++round) {
         const int32_t vtordisp = Vtordisp(g, round);
@@ -760,9 +861,9 @@ DIFF_TEST(MaterialParser_ResetBlocks, 0xada9d0)
         for (int side = 0; side < 2; ++side) {
             cMaterialParser *o = pair.o[side];
             gObj = reinterpret_cast<const uint8_t *>(o);
-            const void *storage[7] = {o->mList1e0.data(), o->mList1ec.data(), o->mList220.data(), o->mList25c.data(), o->mText208.data(), o->mText22c.data(), o->mText244.data()};
-            const std::string r = RunFace(side, 0xada9c8, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::ResetBlocks>::Call, ctx, o, 0x2f0, vtordisp);
-            const void *after[7] = {o->mList1e0.data(), o->mList1ec.data(), o->mList220.data(), o->mList25c.data(), o->mText208.data(), o->mText22c.data(), o->mText244.data()};
+            const void *storage[7] = {o->mViewerRenderTypes.data(), o->mLights.data(), o->mSource.data(), o->mOutputVertexFormat.data(), o->mCompileVersion.data(), o->mDumpSourcePath.data(), o->mDisassemblyPath.data()};
+            const std::string r = RunFace<void>(side, 0xada9c8, OurSlot(cMaterialParser::kParserVTable, 10), ctx, o, 0x2f0, vtordisp);
+            const void *after[7] = {o->mViewerRenderTypes.data(), o->mLights.data(), o->mSource.data(), o->mOutputVertexFormat.data(), o->mCompileVersion.data(), o->mDumpSourcePath.data(), o->mDisassemblyPath.data()};
             got[side] = gLog + r + "\n" + Describe(o);
             for (int i = 0; i < 7; ++i) got[side] += storage[i] == after[i] ? " same" : " moved";
         }
@@ -785,9 +886,9 @@ DIFF_TEST(MaterialParser_ResetState, 0xad13c0)
         for (int side = 0; side < 2; ++side) {
             cMaterialParser *o = pair.o[side];
             gObj = reinterpret_cast<const uint8_t *>(o);
-            const void *storage[2] = {o->mList1e0.data(), o->mList1ec.data()};
-            const std::string r = RunFace(side, 0xad13b4, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::ResetState>::Call, ctx, o, 0x2fc, vtordisp);
-            got[side] = gLog + r + "\n" + Describe(o) + (storage[0] == o->mList1e0.data() ? " same" : " moved") + (storage[1] == o->mList1ec.data() ? " same" : " moved");
+            const void *storage[2] = {o->mViewerRenderTypes.data(), o->mLights.data()};
+            const std::string r = RunFace<void>(side, 0xad13b4, OurSlot(cMaterialParser::kMaterialVTable, 5), ctx, o, 0x2fc, vtordisp);
+            got[side] = gLog + r + "\n" + Describe(o) + (storage[0] == o->mViewerRenderTypes.data() ? " same" : " moved") + (storage[1] == o->mLights.data() ? " same" : " moved");
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d (vtordisp %d): %s", round, vtordisp, Diff(got[0], got[1]).c_str());
@@ -808,9 +909,9 @@ DIFF_TEST(MaterialParser_IsStateOne, 0xad8b6c)
         std::string got[2];
         for (int side = 0; side < 2; ++side) {
             cMaterialParser *o = pair.o[side];
-            o->mState = kStates[round % 7];
+            o->mBlock = kStates[round % 7];
             gObj = reinterpret_cast<const uint8_t *>(o);
-            const std::string r = RunSlot<&cMaterialParserAdapters::IsStateOne>(side, 0xad8b6c, 0xad8b80, ctx, o, 0x2fc, vtordisp);
+            const std::string r = RunSlot<bool>(side, 0xad8b6c, 0xad8b80, OurSlot(cMaterialParser::kMaterialVTable, 8), ctx, o, 0x2fc, vtordisp);
             got[side] = gLog + r + "\n" + Describe(o);
         }
         ++ctx.cases;
@@ -838,7 +939,7 @@ DIFF_TEST(MaterialParser_EraseCell, 0xadc8a0)
             cMaterialParser *o = pair.o[side];
             gObj = reinterpret_cast<const uint8_t *>(o);
             difftest::FreeRecorder frees;
-            const std::string r = RunFace(side, 0xadc88a, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::EraseCell>::Call, ctx, o, 0x2fc, vtordisp, handle);
+            const std::string r = RunFace<void>(side, 0xadc88a, OurSlot(cMaterialParser::kMaterialVTable, 3), ctx, o, 0x2fc, vtordisp, handle);
             frees.Stop();
             got[side] = gLog + r + "\n" + FreedSizes(frees) + "\n" + Describe(o);
         }
@@ -863,8 +964,8 @@ DIFF_TEST(MaterialParser_QueryInterface, 0xadc800)
         }
     };
     unknown.slots[1] = reinterpret_cast<void *>(&Hooks::AddRef);
-    shape::StandIn base(0xb05940u, &cBaseParser::QueryInterface, &ImageBaseQueryInterface);
-    shape::CodePatch ourBase(shape::MemberCode(&cBaseParser::QueryInterface), shape::CodeOf(&OurBaseQueryInterface));
+    shape::StandIn base(0xb05940u, parserbodies::QueryInterface(), &FaceBaseQueryInterface);
+    shape::CodePatch ourBase(parserbodies::QueryInterface(), shape::CodeOf(&FaceBaseQueryInterface));
     std::mt19937 g(0xadc800);
     static const uint32_t kIds[] = {cMaterialParser::kMaterialIID, cMaterialParser::kMaterialIID, 1u, 0x95035f4u, 0u, 0x4959875du, 0x4959875bu};
     for (int pass = 0; pass < 160; ++pass) {
@@ -880,7 +981,7 @@ DIFF_TEST(MaterialParser_QueryInterface, 0xadc800)
             cMaterialParser *o = pair.o[side];
             gObj = reinterpret_cast<const uint8_t *>(o);
             void *out = reinterpret_cast<void *>(0x12345678);
-            const std::string r = RunSlot<&cMaterialParserAdapters::QueryInterface>(side, 0xadc7e9, 0xadc800, ctx, o, 0x2e8, vtordisp, iid,
+            const std::string r = RunSlot<bool>(side, 0xadc7e9, 0xadc800, OurSlot(cMaterialParser::kUnknownVTable, 0), ctx, o, 0x2e8, vtordisp, iid,
                                           nullOut ? nullptr : &out);
             got[side] = gLog + r + " out " + (nullOut ? std::string("-") : out == reinterpret_cast<void *>(0x12345678) ? "untouched" : Offset(out)) + "\n" + Describe(o);
         }
@@ -950,10 +1051,35 @@ template <class R> std::string ResultText(R r)
 const int32_t kFixedVtordisps[] = {0, 4, 8, 0x10, -8, -0x14, 0x1b8, -0x100};
 int32_t ThunkVtordisp(std::mt19937 &g, int i) { return i < 8 ? kFixedVtordisps[i] : static_cast<int32_t>(g() % 129) * 4 - 0x100; }
 
-// A thunk `sub ecx, [ecx-4]; sub ecx, 0x138; jmp body` whose body is one of cBaseParser's (its registered hook the adapter):
-// the image's thunk and our hook of it called on a face with a vtordisp, the body stood in for on both sides.
-template <auto Adapter> struct Check;
-template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...)> struct Check<Adapter> {
+// The image's face table (cIGZUnknown or cIBaseParser) and slot holding the image's thunk `thunk`.
+bool SlotOf(uint32_t thunk, uint32_t &table, size_t &slot)
+{
+    const struct {
+        uint32_t rva;
+        size_t count;
+    } faces[] = {{cMaterialParser::kUnknownVTable, 3}, {cMaterialParser::kParserVTable, 51}};
+    for (const auto &f : faces)
+        for (size_t i = 0; i < f.count; ++i)
+            if (GameAddress<uint32_t>(f.rva)[i] - ImageBase() == thunk) {
+                table = f.rva;
+                slot = i;
+                return true;
+            }
+    return false;
+}
+
+// cBaseParser's table whose slot holds the body a shifted face thunk of `table` reaches.
+uint32_t BodyTable(uint32_t table)
+{
+    return table == cMaterialParser::kUnknownVTable ? cp::cBaseParser::kUnknownVTable : cp::cBaseParser::kParserVTable;
+}
+
+// A thunk of the image `sub ecx, [ecx-4]; sub ecx, 0x138; jmp body` whose body is one of cBaseParser's (hooked to its adapter
+// `Sig`), and our table's slot (the compiler's thunk, reaching our cBaseParser body: the one BodyTable's slot reaches), called
+// on a face with a vtordisp, the body stood in for on both sides. The image's thunk is no hook point (every live parser has our
+// tables).
+template <auto Sig> struct Check;
+template <class R, class... Args, R(__fastcall *Sig)(void *, void *, Args...)> struct Check<Sig> {
     static void Run(difftest::Context &ctx, uint32_t thunk, const char *name, std::mt19937 &g)
     {
         using Fn = R(__fastcall *)(void *, void *, Args...);
@@ -966,16 +1092,27 @@ template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...
         int32_t rel;
         std::memcpy(&rel, code + 10, 4);
         const uint32_t body = thunk + 14 + rel;
-        const HookSpec *bodyHook = HookAt(body), *thunkHook = HookAt(thunk);
-        if (!bodyHook || bodyHook->replacement != reinterpret_cast<void *>(Adapter)) {
+        uint32_t table = 0;
+        size_t slot = 0;
+        if (!SlotOf(thunk, table, slot)) {
+            ctx.Fail("%s %x: in no face table", name, thunk);
+            return;
+        }
+        const HookSpec *bodyHook = HookAt(body);
+        if (!bodyHook || bodyHook->replacement != reinterpret_cast<void *>(Sig)) {
             ctx.Fail("%s %x: the body %x is not hooked to this adapter", name, thunk, body);
             return;
         }
-        if (!thunkHook) {
-            ctx.Fail("%s %x: the thunk is not hooked", name, thunk);
+        ++ctx.cases;
+        if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+        const void *ours = OurSlot(table, slot);
+        const uint8_t *ourBody = Follow(OurSlot(BodyTable(table), slot));
+        if (Follow(ours) != ourBody || InImage(P(ourBody))) {
+            ctx.Fail("%s slot %zu: our thunk reaches %p, not our body %p", name, slot, static_cast<const void *>(Follow(ours)),
+                     static_cast<const void *>(ourBody));
             return;
         }
-        shape::StandIn stand(body, Adapter, &Recorder<Adapter>::Call);
+        shape::StandIn stand(body, const_cast<uint8_t *>(ourBody), &Recorder<Sig>::Call);
         for (int i = 0; i < 24; ++i) {
             const int32_t d = ThunkVtordisp(g, i);
             uint8_t *face = gBuffer + 0x200;
@@ -985,7 +1122,7 @@ template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...
             std::string got[2];
             for (int side = 0; side < 2; ++side) {
                 gSeen = "not reached";
-                const Fn fn = side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(thunkHook->replacement);
+                const Fn fn = side == 0 ? ctx.Original<Fn>(thunk) : reinterpret_cast<Fn>(const_cast<void *>(ours));
                 if constexpr (std::is_void_v<R>) {
                     std::apply([&](Args... a) { fn(face, nullptr, a...); }, args);
                     got[side] = gSeen;
@@ -1000,21 +1137,26 @@ template <class R, class... Args, R(__fastcall *Adapter)(void *, void *, Args...
     }
 };
 
-// A `sub ecx, [ecx-4]; jmp body` thunk: its body, and the thunk hooked to the forwarder `ours`.
-void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, const void *ours, const char *name)
+// A `sub ecx, [ecx-4]; jmp body` thunk of the image at `table`'s `slot`: neither it nor its body hooked (only the image's
+// tables reach them: both trapped), and our table's slot the compiler's thunk of the same form into our code (the body tests
+// run it).
+void CheckOwnThunk(difftest::Context &ctx, uint32_t thunk, uint32_t body, uint32_t table, size_t slot, const char *name)
 {
     const uint8_t *code = ctx.image.At<uint8_t>(thunk);
+    ++ctx.cases;
     if (!(code[0] == 0x2b && code[1] == 0x49 && code[2] == 0xfc && code[3] == 0xe9)) {
         ctx.Fail("%s %x: not a vtordisp thunk", name, thunk);
         return;
     }
     int32_t rel;
     std::memcpy(&rel, code + 4, 4);
-    ++ctx.cases;
     if (thunk + 8 + rel != body) ctx.Fail("%s %x: the body is %x, not %x", name, thunk, thunk + 8 + rel, body);
-    const HookSpec *h = HookAt(thunk);
-    if (!h || h->replacement != ours) ctx.Fail("%s %x: not hooked to its forwarder", name, thunk);
-    if (thunk != 0xad8b6c && thunk != 0xadc7e9 && !HookAt(body)) ctx.Fail("%s %x: the body %x is not hooked", name, thunk, body);
+    if (GameAddress<uint32_t>(table)[slot] - ImageBase() != thunk) ctx.Fail("%s: the image's slot %zu is not %x", name, slot, thunk);
+    if (HookAt(thunk)) ctx.Fail("%s %x: the thunk is hooked (thunks are not hook points)", name, thunk);
+    if (HookAt(body)) ctx.Fail("%s %x: the body %x is hooked (only the image's tables reach it: trapped)", name, thunk, body);
+    const auto *ours = static_cast<const uint8_t *>(OurSlot(table, slot));
+    if (!(ours[0] == 0x2b && ours[1] == 0x49 && ours[2] == 0xfc && ours[3] == 0xe9) || InImage(P(Follow(ours))))
+        ctx.Fail("%s: our slot %zu is not a vtordisp thunk into our code", name, slot);
 }
 
 } // namespace
@@ -1075,26 +1217,25 @@ DIFF_TEST(MaterialParser_FaceThunks, 0xacfde0)
     X(0xad12ce, HasDefinition) \
     X(0xad03b9, HasCommand) \
     X(0xadce01, GetSource)
-#define X(rva, adapter) Check<&cBaseParserAdapters::adapter>::Run(ctx, rva, #adapter, g);
+#define X(rva, adapter) Check<&cp::cBaseParserAdapters::adapter>::Run(ctx, rva, #adapter, g);
     XLIST
 #undef X
-    CheckOwnThunk(ctx, 0xadc7e9, 0xadc800, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::QueryInterface>::Call), "QueryInterface");
-    CheckOwnThunk(ctx, 0xad8b8b, 0xad8ba0, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::Initialise>::Call), "Initialise");
-    CheckOwnThunk(ctx, 0xada9c8, 0xada9d0, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::ResetBlocks>::Call), "ResetBlocks");
-    CheckOwnThunk(ctx, 0xadc88a, 0xadc8a0, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::EraseCell>::Call), "EraseCell");
-    CheckOwnThunk(ctx, 0xadcb84, 0xadcb90, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::SetPair>::Call), "SetPair");
-    CheckOwnThunk(ctx, 0xadc919, 0xadc930, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::RemovePair>::Call), "RemovePair");
-    CheckOwnThunk(ctx, 0xadca5c, 0xadca70, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::SetAlias>::Call), "SetAlias");
-    CheckOwnThunk(ctx, 0xad13b4, 0xad13c0, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::ResetState>::Call), "ResetState");
-    CheckOwnThunk(ctx, 0xad8b6c, 0xad8b80, reinterpret_cast<const void *>(&nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::IsStateOne>::Call), "IsStateOne");
+    CheckOwnThunk(ctx, 0xadc7e9, 0xadc800, cMaterialParser::kUnknownVTable, 0, "QueryInterface");
+    CheckOwnThunk(ctx, 0xad8b8b, 0xad8ba0, cMaterialParser::kParserVTable, 0, "Initialise");
+    CheckOwnThunk(ctx, 0xada9c8, 0xada9d0, cMaterialParser::kParserVTable, 10, "ResetBlocks");
+    CheckOwnThunk(ctx, 0xadcb84, 0xadcb90, cMaterialParser::kMaterialVTable, 0, "SetPair");
+    CheckOwnThunk(ctx, 0xadc919, 0xadc930, cMaterialParser::kMaterialVTable, 1, "RemovePair");
+    CheckOwnThunk(ctx, 0xadca5c, 0xadca70, cMaterialParser::kMaterialVTable, 2, "SetAlias");
+    CheckOwnThunk(ctx, 0xadc88a, 0xadc8a0, cMaterialParser::kMaterialVTable, 3, "EraseCell");
+    CheckOwnThunk(ctx, 0xacfdee, 0xacfe00, cMaterialParser::kMaterialVTable, 4, "ParseDefinition");
+    CheckOwnThunk(ctx, 0xad13b4, 0xad13c0, cMaterialParser::kMaterialVTable, 5, "ResetState");
+    CheckOwnThunk(ctx, 0xad03d5, 0xad03e0, cMaterialParser::kMaterialVTable, 6, "BuildShader");
+    CheckOwnThunk(ctx, 0xad0d79, 0xad0d90, cMaterialParser::kMaterialVTable, 7, "BuildErrorShader");
+    CheckOwnThunk(ctx, 0xad8b6c, 0xad8b80, cMaterialParser::kMaterialVTable, 8, "IsStateOne");
 
-    // Slot 9: the thunk reaches cBaseParser's Reset (0xaff120) with the face shifted by 0x138.
+    // Slot 9: the image's thunk reaches cBaseParser's Reset (0xaff120) with the face shifted by 0x138; our slot reaches our
+    // cBaseParser's Reset. Both called with the body stood in for.
     {
-        const HookSpec *thunkHook = HookAt(0xad02ec);
-        if (!thunkHook) {
-            ctx.Fail("slot 9: the thunk 0xad02ec is not hooked");
-            return;
-        }
         const uint8_t *code = ctx.image.At<uint8_t>(0xad02ec);
         static const uint8_t kThunk[] = {0x2b, 0x49, 0xfc, 0xe9};
         static const uint8_t kShift[] = {0x81, 0xc1, 0xc8, 0xfe, 0xff, 0xff, 0xe9};
@@ -1103,11 +1244,20 @@ DIFF_TEST(MaterialParser_FaceThunks, 0xacfde0)
         const uint8_t *tail = ctx.image.At<uint8_t>(0xad02ec + 8 + rel);
         int32_t rel2;
         std::memcpy(&rel2, tail + 7, 4);
-        if (std::memcmp(code, kThunk, 4) != 0 || std::memcmp(tail, kShift, 7) != 0 || 0xad02ec + 8 + rel + 11 + rel2 != 0xaff120u) {
+        const void *ours = OurSlot(cMaterialParser::kParserVTable, 9);
+        const uint8_t *ourBody = Follow(OurSlot(cp::cBaseParser::kParserVTable, 9));
+        ++ctx.cases;
+        if (std::memcmp(code, kThunk, 4) != 0 || std::memcmp(tail, kShift, 7) != 0 || 0xad02ec + 8 + rel + 11 + rel2 != 0xaff120u ||
+            GameAddress<uint32_t>(cMaterialParser::kParserVTable)[9] - ImageBase() != 0xad02ec) {
             ctx.Fail("slot 9: the thunk 0xad02ec does not have the expected shape");
+        } else if (HookAt(0xad02ec)) {
+            ctx.Fail("slot 9: the thunk 0xad02ec is hooked (thunks are not hook points)");
+        } else if (Follow(ours) != ourBody || InImage(P(ourBody))) {
+            ctx.Fail("slot 9: our thunk reaches %p, not our cBaseParser Reset %p", static_cast<const void *>(Follow(ours)),
+                     static_cast<const void *>(ourBody));
         } else {
             using Fn = void(__fastcall *)(void *, void *);
-            shape::StandIn stand(0xaff120u, &cBaseParserAdapters::Reset, &Recorder<&cBaseParserAdapters::Reset>::Call);
+            shape::StandIn stand(0xaff120u, const_cast<uint8_t *>(ourBody), &Recorder<&cp::cBaseParserAdapters::Reset>::Call);
             for (int i = 0; i < 24; ++i) {
                 const int32_t d = ThunkVtordisp(g, i);
                 uint8_t *face = gBuffer + 0x200;
@@ -1115,7 +1265,7 @@ DIFF_TEST(MaterialParser_FaceThunks, 0xacfde0)
                 std::string got[2];
                 for (int side = 0; side < 2; ++side) {
                     gSeen = "not reached";
-                    (side == 0 ? ctx.Original<Fn>(0xad02ec) : reinterpret_cast<Fn>(thunkHook->replacement))(face, nullptr);
+                    (side == 0 ? ctx.Original<Fn>(0xad02ec) : reinterpret_cast<Fn>(const_cast<void *>(ours)))(face, nullptr);
                     got[side] = gSeen;
                 }
                 ++ctx.cases;
@@ -1124,27 +1274,35 @@ DIFF_TEST(MaterialParser_FaceThunks, 0xacfde0)
         }
     }
 
-    // Slots 11 and 45: no stand-in (the folded bodies are run), the buffer's words random.
-    const HookSpec *noOp = HookAt(0xad03c7), *version = HookAt(0xadce63);
-    if (!noOp || !version) {
-        ctx.Fail("slots 11 / 45 not hooked");
-        return;
-    }
-    for (int i = 0; i < 64; ++i) {
-        Junk(g, gBuffer, sizeof(gBuffer));
-        const int32_t d = ThunkVtordisp(g, i % 24);
-        uint8_t *face = gBuffer + 0x200;
-        std::memcpy(face - 4, &d, 4);
-        using VersionFn = int32_t(__fastcall *)(void *, void *);
-        const int32_t a = ctx.Original<VersionFn>(0xadce63)(face, nullptr);
-        const int32_t b = reinterpret_cast<VersionFn>(version->replacement)(face, nullptr);
-        using NoOpFn = void(__fastcall *)(void *, void *);
-        std::vector<uint8_t> before(gBuffer, gBuffer + sizeof(gBuffer));
-        ctx.Original<NoOpFn>(0xad03c7)(face, nullptr);
-        reinterpret_cast<NoOpFn>(noOp->replacement)(face, nullptr);
+    // Slots 11 and 45: the image's shifted thunks into folded bodies (not hookable) against our table's slots, run unstood on
+    // random buffers.
+    {
+        const uint32_t *image = GameAddress<uint32_t>(cMaterialParser::kParserVTable);
+        static const uint8_t kPrefix[] = {0x2b, 0x49, 0xfc, 0x81, 0xe9, 0x38, 0x01, 0x00, 0x00, 0xe9};
         ++ctx.cases;
-        if (a != b) ctx.Fail("slot 45 vtordisp %d: %d / %d", d, a, b);
-        if (std::memcmp(before.data(), gBuffer, sizeof(gBuffer)) != 0) ctx.Fail("slot 11 wrote to the buffer");
+        if (HookAt(0xad03c7) || HookAt(0xadce63) || image[11] - ImageBase() != 0xad03c7 || image[45] - ImageBase() != 0xadce63 ||
+            std::memcmp(ctx.image.At<uint8_t>(0xad03c7), kPrefix, sizeof(kPrefix)) != 0 ||
+            std::memcmp(ctx.image.At<uint8_t>(0xadce63), kPrefix, sizeof(kPrefix)) != 0) {
+            ctx.Fail("slots 11 / 45: hooked, or not the image's shifted thunks");
+            return;
+        }
+        const void *noOp = OurSlot(cMaterialParser::kParserVTable, 11), *version = OurSlot(cMaterialParser::kParserVTable, 45);
+        using VersionFn = int32_t(__fastcall *)(void *, void *);
+        using NoOpFn = void(__fastcall *)(void *, void *);
+        for (int i = 0; i < 64; ++i) {
+            Junk(g, gBuffer, sizeof(gBuffer));
+            const int32_t d = ThunkVtordisp(g, i % 24);
+            uint8_t *face = gBuffer + 0x200;
+            std::memcpy(face - 4, &d, 4);
+            const int32_t a = ctx.Original<VersionFn>(0xadce63)(face, nullptr);
+            const int32_t b = reinterpret_cast<VersionFn>(const_cast<void *>(version))(face, nullptr);
+            std::vector<uint8_t> before(gBuffer, gBuffer + sizeof(gBuffer));
+            ctx.Original<NoOpFn>(0xad03c7)(face, nullptr);
+            reinterpret_cast<NoOpFn>(const_cast<void *>(noOp))(face, nullptr);
+            ++ctx.cases;
+            if (a != b) ctx.Fail("slot 45 vtordisp %d: %d / %d", d, a, b);
+            if (std::memcmp(before.data(), gBuffer, sizeof(gBuffer)) != 0) ctx.Fail("slot 11 wrote to the buffer");
+        }
     }
 }
 
@@ -1170,16 +1328,16 @@ DIFF_TEST(MaterialParser_Whole, 0xad8ba0)
                 face = reinterpret_cast<uint8_t *>(o) + 0x2f0;
                 ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(0xad8b8b)(face, round & 1);
             } else {
-                o->Construct(1);
-                face = o->ParserFace();
+                ::new (o) cMaterialParser();
+                face = reinterpret_cast<uint8_t *>(o) + 0x2f0;
                 o->Initialise(static_cast<uint8_t>(round & 1));
             }
             auto **vtable = *reinterpret_cast<void ***>(face);
             got[side] = "commands " + std::to_string(reinterpret_cast<CountFn>(vtable[40])(face));
             for (const char *name : kNames) got[side] += std::string(" ") + name + "=" + std::to_string(reinterpret_cast<HasFn>(vtable[49])(face, name) & 0xff);
-            got[side] += " state " + std::to_string(o->mState) + " " + Describe(o).substr(0, 0);
+            got[side] += " state " + std::to_string(o->mBlock) + " " + Describe(o).substr(0, 0);
             if (side == 0) ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xacfd90)(o, 1);
-            else o->DeletingDestructor(1);
+            else delete o;
         }
         ++ctx.cases;
         if (got[0] != got[1]) ctx.Fail("round %d: %s", round, Diff(got[0], got[1]).c_str());
@@ -1187,42 +1345,34 @@ DIFF_TEST(MaterialParser_Whole, 0xad8ba0)
     }
 }
 
-// Our vtables against the image's: every slot of the primary vtable and the three faces holds the forwarder that the hook of the
-// image's entry installs (so the object's slot reaches the same adapter the image's thunk did, which the other tests check
-// against the original), the slot counts are the originals', the virtual base tables' words are the image's, and the object our
-// constructor builds dispatches slots through them: the same results as the original's object, slot for slot.
+// Our tables against the image's: the virtual base tables' words are the image's; the primary table's slots 1..4 are cBaseParser's
+// own on both sides (the image's its image entries, ours our cBaseParser's); the faces' slots are checked by
+// MaterialParser_FaceThunks and the body tests; and each side's whole object (the original's built by the image's constructor,
+// ours by ours) dispatches through its own side's tables alike.
 DIFF_TEST(MaterialParser_VTables, 0xe79e30)
 {
-    struct Table { const char *name; uint32_t image; const void *const *ours; size_t count; };
-    const Table tables[] = {
-        {"primary", cMaterialParser::kVTable, cMaterialParser::kOwnVTable, std::size(cMaterialParser::kOwnVTable)},
-        {"cIGZUnknown", cMaterialParser::kUnknownVTable, cMaterialParser::kOwnUnknownVTable, std::size(cMaterialParser::kOwnUnknownVTable)},
-        {"cIBaseParser", cMaterialParser::kParserVTable, cMaterialParser::kOwnParserVTable, std::size(cMaterialParser::kOwnParserVTable)},
-        {"cIMaterialParser", cMaterialParser::kMaterialVTable, cMaterialParser::kOwnMaterialVTable, std::size(cMaterialParser::kOwnMaterialVTable)},
+    struct Vb {
+        const char *name;
+        uint32_t image;
+        size_t count;
     };
-    const uint32_t base = P(GameAddress<void>(0));
-    for (const Table &t : tables) {
-        const uint32_t *image = GameAddress<uint32_t>(t.image);
-        for (size_t i = 0; i < t.count; ++i) {
-            ++ctx.cases;
-            // Primary slots 2 and 3 are the folded setter and getter (0x960960, 0x5b1920 shared by unrelated classes, not hookable):
-            // ours are this class's own adapters, checked by what they do below.
-            if (t.ours == cMaterialParser::kOwnVTable && (i == 2 || i == 3)) continue;
-            const HookSpec *h = HookAt(image[i] - base);
-            if (!h) ctx.Fail("%s slot %zu: the image's entry %x is not hooked", t.name, i, image[i] - base);
-            else if (h->replacement != t.ours[i]) ctx.Fail("%s slot %zu: ours is %p, the hook of %x installs %p", t.name, i, t.ours[i], image[i] - base, h->replacement);
-            if (!t.ours[i]) ctx.Fail("%s slot %zu: empty", t.name, i);
-        }
-        // The image's table ends where ours does: the word after it is not another entry of the table (a function entry) --
-        // checked as the next vtable's start or a vbtable, which are the neighbouring data.
+    for (const Vb &t : {Vb{"cBaseParser part's vbtable", cMaterialParser::kVbTable, 4},
+                        Vb{"cIBaseParser face's vbtable", cMaterialParser::kFace2VbTable, 2},
+                        Vb{"cIMaterialParser face's vbtable", cMaterialParser::kMaterialFaceVbTable, 3}}) {
+        ++ctx.cases;
+        const void *ours = vtpair::OurTable(t.image);
+        if (!ours) ctx.Fail("%s: no pair registered", t.name);
+        else if (std::memcmp(GameAddress<int32_t>(t.image), ours, 4 * t.count) != 0) ctx.Fail("the %s differs from the image's", t.name);
     }
-    ++ctx.cases;
-    if (GameAddress<int32_t>(cMaterialParser::kVbTable)[0] != cMaterialParser::kOwnVbTable[0] || std::memcmp(GameAddress<int32_t>(cMaterialParser::kVbTable), cMaterialParser::kOwnVbTable, sizeof(cMaterialParser::kOwnVbTable)) != 0)
-        ctx.Fail("the cBaseParser part's virtual base table differs from the image's");
-    if (std::memcmp(GameAddress<int32_t>(cMaterialParser::kFace2VbTable), cMaterialParser::kOwnFace2VbTable, sizeof(cMaterialParser::kOwnFace2VbTable)) != 0)
-        ctx.Fail("the cIBaseParser face's virtual base table differs from the image's");
-    if (std::memcmp(GameAddress<int32_t>(cMaterialParser::kMaterialFaceVbTable), cMaterialParser::kOwnMaterialFaceVbTable, sizeof(cMaterialParser::kOwnMaterialFaceVbTable)) != 0)
-        ctx.Fail("the cIMaterialParser face's virtual base table differs from the image's");
+    {
+        const uint32_t *image = GameAddress<uint32_t>(cMaterialParser::kVTable), *imageBase = GameAddress<uint32_t>(cp::cBaseParser::kVTable);
+        void **ours = vtpair::OurTable(cMaterialParser::kVTable), **oursBase = vtpair::OurTable(cp::cBaseParser::kVTable);
+        for (size_t i = 1; i <= 4; ++i) {
+            ++ctx.cases;
+            if (image[i] != imageBase[i]) ctx.Fail("primary slot %zu: the image's is not cBaseParser's", i);
+            if (ours[i] != oursBase[i]) ctx.Fail("primary slot %zu: ours is not our cBaseParser's", i);
+        }
+    }
 
     // Dispatch on whole objects (the original's built by the image, ours by our constructor), both initialised.
     Allocators allocators;
@@ -1237,7 +1387,7 @@ DIFF_TEST(MaterialParser_VTables, 0xe79e30)
                 ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xacec90)(o, 1);
                 ctx.Original<uint32_t(__thiscall *)(void *, uint32_t)>(0xad8b8b)(reinterpret_cast<uint8_t *>(o) + 0x2f0, round & 1);
             } else {
-                o->Construct(1);
+                ::new (o) cMaterialParser();
                 o->Initialise(static_cast<uint8_t>(round & 1));
             }
             uint8_t *unknown = reinterpret_cast<uint8_t *>(o) + 0x2e8, *parser = reinterpret_cast<uint8_t *>(o) + 0x2f0, *material = reinterpret_cast<uint8_t *>(o) + 0x2fc;
@@ -1260,7 +1410,7 @@ DIFF_TEST(MaterialParser_VTables, 0xe79e30)
             for (uint32_t value : {0x1234u + round, 0u, 0xffffffffu}) {
                 reinterpret_cast<Fn1>(vt[2])(o, value);
                 word(reinterpret_cast<Fn0>(vt[3])(o));
-                word(o->Parser()->mField158);
+                word(o->mDefinitionLevel);
             }
             if (side == 0) ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0xacfd90)(o, 1);
             else reinterpret_cast<Fn1>(vt[0])(o, 1);
@@ -1293,14 +1443,14 @@ void FillList(std::vector<CellPair> &v, std::mt19937 &g)
 void PrepareLists(cMaterialParser *o, uint32_t seed)
 {
     std::mt19937 g(seed ^ 0x5eed);
-    FillList(o->mCells2d0, g);
-    o->mMap2c8.clear();
+    FillList(o->mCells, g);
+    o->mGroupCells.clear();
     for (uint32_t k = 1; k <= 3; ++k)
-        if (g() % 3) FillList(o->mMap2c8[OwnedCell(KeyOf(k))], g);
-    o->mMap2dc.clear();
+        if (g() % 3) FillList(o->mGroupCells[OwnedCell(KeyOf(k))], g);
+    o->mAliases.clear();
     for (uint32_t k = 1; k <= 5; ++k)
-        if (g() % 2) o->mMap2dc[OwnedCell(KeyOf(k))] = OwnedCell(g() % 0x60 + 1);
-    if (g() % 4 == 0) o->mMap2dc[OwnedCell(0xffffffffu)] = OwnedCell(g() % 0x60 + 1);
+        if (g() % 2) o->mAliases[OwnedCell(KeyOf(k))] = OwnedCell(g() % 0x60 + 1);
+    if (g() % 4 == 0) o->mAliases[OwnedCell(0xffffffffu)] = OwnedCell(g() % 0x60 + 1);
 }
 
 void DescribeList(std::string &s, const std::vector<CellPair> &v)
@@ -1328,19 +1478,19 @@ std::string DescribeCells(const cMaterialParser *o)
     std::string s;
     for (uint8_t b : raw) s += Hex(b) + " ";
     s += "\nunnamed";
-    DescribeList(s, o->mCells2d0);
-    s += "\ngroups " + std::to_string(o->mMap2c8.size());
-    for (const auto &entry : o->mMap2c8) {
+    DescribeList(s, o->mCells);
+    s += "\ngroups " + std::to_string(o->mGroupCells.size());
+    for (const auto &entry : o->mGroupCells) {
         s += "\n " + Hex(entry.first.cell.mValue);
         DescribeList(s, entry.second);
     }
-    s += "\naliases " + std::to_string(o->mMap2dc.size()) + ":";
-    for (const auto &entry : o->mMap2dc) s += " " + Hex(entry.first.cell.mValue) + "=" + Hex(entry.second.cell.mValue);
+    s += "\naliases " + std::to_string(o->mAliases.size()) + ":";
+    for (const auto &entry : o->mAliases) s += " " + Hex(entry.first.cell.mValue) + "=" + Hex(entry.second.cell.mValue);
     return s;
 }
 
 // One slot on prepared lists, through the original's thunk and our forwarder, the choices drawn from `draw`.
-template <class Fn, class Draw> void RunListSlot(difftest::Context &ctx, uint32_t seed, uint32_t thunk, Fn ours, const char *what, int rounds, Draw draw)
+template <class Draw> void RunListSlot(difftest::Context &ctx, uint32_t seed, uint32_t thunk, const void *ours, const char *what, int rounds, Draw draw)
 {
     Allocators allocators;
     ServiceFake service(ctx);
@@ -1358,7 +1508,7 @@ template <class Fn, class Draw> void RunListSlot(difftest::Context &ctx, uint32_
             std::mt19937 pick(roundSeed ^ 0xa11);
             difftest::FreeRecorder frees;
             std::string r;
-            draw(pick, args, [&](auto... a) { r = RunFace(side, thunk, ours, ctx, o, 0x2fc, vtordisp, a...); });
+            draw(pick, args, [&](auto... a) { r = RunFace<void>(side, thunk, ours, ctx, o, 0x2fc, vtordisp, a...); });
             frees.Stop();
             got[side] = gLog + r + "\n" + FreedSizes(frees) + "\n" + DescribeCells(o);
         }
@@ -1376,7 +1526,7 @@ template <class Fn, class Draw> void RunListSlot(difftest::Context &ctx, uint32_
 // each list's size, capacity and cells, the second map, the rest of the object.
 DIFF_TEST(MaterialParser_SetPair, 0xadcb90)
 {
-    RunListSlot(ctx, 0xadcb90, 0xadcb84, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::SetPair>::Call, "SetPair", 600,
+    RunListSlot(ctx, 0xadcb90, 0xadcb84, OurSlot(cMaterialParser::kMaterialVTable, 0), "SetPair", 600,
                 [](std::mt19937 &pick, std::string &args, auto run) {
                     const uint32_t group = pick() % 3 == 0 ? 0 : 1 + pick() % 4;
                     const uint32_t name = pick() % 8 == 0 ? 0 : 1 + pick() % 6;
@@ -1390,7 +1540,7 @@ DIFF_TEST(MaterialParser_SetPair, 0xadcb90)
 // emptying the list; groups as above (a group not present is made first).
 DIFF_TEST(MaterialParser_RemovePair, 0xadc930)
 {
-    RunListSlot(ctx, 0xadc930, 0xadc919, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::RemovePair>::Call, "RemovePair", 600,
+    RunListSlot(ctx, 0xadc930, 0xadc919, OurSlot(cMaterialParser::kMaterialVTable, 1), "RemovePair", 600,
                 [](std::mt19937 &pick, std::string &args, auto run) {
                     const uint32_t group = pick() % 3 == 0 ? 0 : 1 + pick() % 4;
                     const uint32_t name = pick() % 6 == 0 ? 0 : 1 + pick() % 6;
@@ -1403,7 +1553,7 @@ DIFF_TEST(MaterialParser_RemovePair, 0xadc930)
 // missing; the names 0 as the source gives the empty cell, as the target is opened without the null test).
 DIFF_TEST(MaterialParser_SetAlias, 0xadca70)
 {
-    RunListSlot(ctx, 0xadca70, 0xadca5c, &nGZCommandParser::VtordispThunk<&cMaterialParserAdapters::SetAlias>::Call, "SetAlias", 400,
+    RunListSlot(ctx, 0xadca70, 0xadca5c, OurSlot(cMaterialParser::kMaterialVTable, 2), "SetAlias", 400,
                 [](std::mt19937 &pick, std::string &args, auto run) {
                     const uint32_t from = pick() % 6 == 0 ? 0 : 1 + pick() % 7;
                     const uint32_t to = pick() % 6 == 0 ? 0 : 1 + pick() % 10;
@@ -1423,7 +1573,7 @@ DIFF_TEST(MaterialParser_SetAlias, 0xadca70)
 
 namespace {
 
-constexpr uint32_t kServiceGlobal = 0x10c9378; // GetServiceObject's
+constexpr uint32_t kServiceGlobal = 0x10c9378; // RZFramework's
 
 const char *const kDefNames[] = {"matA", "matB", "matC", "matD"};
 const char *const kDefTexts[] = {"scriptA", "scriptB"};
@@ -1466,9 +1616,9 @@ void *gOutObject;
 std::string Where(const void *p)
 {
     const auto *o = reinterpret_cast<const cMaterialParser *>(gObj);
-    if (p == &o->mObject1fc) return "member1fc";
-    if (p == &o->mObject200) return "member200";
-    if (p == &o->mZero1c0[1]) return "member1c4";
+    if (p == static_cast<const void *>(&o->mShader)) return "member1fc";
+    if (p == static_cast<const void *>(&o->mValidShader)) return "member200";
+    if (p == &o->mRenderShaderContextData) return "member1c4";
     if (p == &gOutObject) return "out";
     if (p == &gData) return "data";
     return p ? "local" : "null";
@@ -1523,22 +1673,19 @@ struct Escaped {
 void Throw(int kind)
 {
     if (kind == 1) {
-        nGZCommandParser::cError error;
-        error.mVTable = GameAddress<void>(nGZCommandParser::cError::kVTable);
-        error.mMessage = "script failed";
-        throw error;
+        throw nGZCommandParser::cError("script failed");
     }
     if (kind == 2) throw Escaped{kind};
 }
 
 void __fastcall FakeRunLine(void *face, void *, const char *line)
 {
-    auto *o = cMaterialParser::FromParserFace(face);
-    gLog += "run on " + Offset(face) + " " + Quoted(line) + " state " + std::to_string(o->mState) + " objects " + FakeText(o->mObject1fc) + " " +
-            FakeText(o->mObject200) + "\n";
+    auto *o = reinterpret_cast<cMaterialParser *>(static_cast<uint8_t *>(face) - 0x2f0); // the cIBaseParser face at +0x2f0
+    gLog += "run on " + Offset(face) + " " + Quoted(line) + " state " + std::to_string(o->mBlock) + " objects " + FakeText(Raw(o->mShader)) + " " +
+            FakeText(Raw(o->mValidShader)) + "\n";
     const World::Run &run = gWorld.runs[gWorld.runCalls++ & 1];
-    if (run.shader) o->mObject200 = &gShaders[run.shader];
-    if (run.state6) o->mState = 6;
+    if (run.shader) Raw(o->mValidShader) = &gShaders[run.shader];
+    if (run.state6) o->mBlock = 6;
     Throw(run.fail);
 }
 void __fastcall FakeSetVariable(void *face, void *, const char *name, const char *value)
@@ -1553,21 +1700,25 @@ void __fastcall FakePush(void *face, void *, const char *name)
 void __fastcall FakePop(void *face, void *) { gLog += "pop on " + Offset(face) + "\n"; }
 void __fastcall FakePurge(void *face, void *, const char *name) { gLog += "purge on " + Offset(face) + " " + Quoted(name) + "\n"; }
 
-void __fastcall ShaderSet(void *self, void *, void *device, uint32_t value)
+// The stand-in's slot 21 (no arguments, ret 0: its data) and the shader's slot 8 (Build: device, the data, the context's
+// table, the context data, the report flag; ret 0x14).
+uint32_t __fastcall ShaderData(void *self, void *)
 {
-    gLog += "set shader " + FakeText(self) + " device " + (device == gDevice ? "fake" : device ? "other" : "null") + " " + Hex(value) + "\n";
-}
-uint32_t __fastcall ShaderContext(void *self, void *, uint32_t context, const uint32_t *data, uint32_t last)
-{
-    gLog += "context " + FakeText(self) + " " + Hex(context) + " data " + Where(data) + " " + Hex(data[0]) + " " + Hex(data[1]) + " " +
-            Hex(data[2]) + " " + Hex(last) + "\n";
+    gLog += "data of " + FakeText(self) + "\n";
     return 0xc0de0000u + static_cast<FakeObj *>(self)->id;
+}
+bool __fastcall ShaderBuild(void *self, void *, void *device, uint32_t init, uint32_t table, const uint32_t *key, uint32_t report)
+{
+    gLog += "build shader " + FakeText(self) + " device " + (device == gDevice ? "fake" : device ? "other" : "null") + " init " +
+            Hex(init) + " table " + Hex(table) + " key " + Where(key) + " " + Hex(key[0]) + " " + Hex(key[1]) + " " + Hex(key[2]) +
+            " report " + Hex(report & 0xff) + "\n";
+    return true;
 }
 uint32_t __fastcall SetGet(void *self, void *, const GZServiceString *key, uint8_t *any)
 {
     const void *vt = *reinterpret_cast<const void *const *>(any);
     gLog += "setting on " + FakeText(self) + " " + Quoted(key->c_str()) + " any " +
-            (vt == GameAddress<void>(gzany::kBooleanVTable) ? std::string("boolean") : Hex(P(vt))) + " " + Hex(any[4]) + "\n";
+            (vtpair::IsTable(vt, gzany::kBooleanVTable) ? std::string("boolean") : Hex(P(vt))) + " " + Hex(any[4]) + "\n";
     any[4] = gWorld.setting;
     return 1;
 }
@@ -1605,8 +1756,8 @@ void FillBuilderTables()
     std::memset(gShaderVt, 0, sizeof(gShaderVt));
     gShaderVt[1] = fn(&ObjAddRef);
     gShaderVt[2] = fn(&ObjRelease);
-    gShaderVt[8] = fn(&ShaderSet);
-    gShaderVt[21] = fn(&ShaderContext);
+    gShaderVt[8] = fn(&ShaderBuild);
+    gShaderVt[21] = fn(&ShaderData);
     for (uint32_t i = 0; i < 4; ++i) gShaders[i] = {gShaderVt, 0x200 + i};
     gStandIn = {gShaderVt, 0x300};
     gMadeShader = {gShaderVt, 0x301};
@@ -1657,7 +1808,7 @@ void DrawWorld(std::mt19937 &g)
         run.fail = g() % 8 == 0 ? 1 + static_cast<int>(g() % 3 == 0) : 0;
     }
     w.failPush = g() % 16 == 0 ? 1 + static_cast<int>(g() % 3 == 0) : 0;
-    for (uint32_t &word : gData.words) word = g();
+    for (uint32_t &word : gData.w) word = g();
     std::memset(gInfo, 0x5a, sizeof(gInfo));
 }
 
@@ -1666,22 +1817,22 @@ void DrawWorld(std::mt19937 &g)
 void PrepareMaterial(cMaterialParser *o, uint32_t seed)
 {
     std::mt19937 g(seed ^ 0x3a7e);
-    o->mCells2d0.clear();
-    for (size_t i = g() % 4; i > 0; --i) o->mCells2d0.push_back(CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))});
-    o->mMap2c8.clear();
-    o->mMap2dc.clear();
+    o->mCells.clear();
+    for (size_t i = g() % 4; i > 0; --i) o->mCells.push_back(CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))});
+    o->mGroupCells.clear();
+    o->mAliases.clear();
     for (uint32_t k = 0; k < 4; ++k) {
         gWorld.group[k] = g() % 2 != 0;
         if (gWorld.group[k]) {
-            std::vector<CellPair> &cells = o->mMap2c8[OwnedCell(NameKey(k))];
+            std::vector<CellPair> &cells = o->mGroupCells[OwnedCell(NameKey(k))];
             for (size_t i = 1 + g() % 2; i > 0; --i) cells.push_back(CellPair{OwnedCell(g() % 0x60 + 1), OwnedCell(Handle(g))});
         }
         gWorld.alias[k] = g() % 3 == 0;
-        if (gWorld.alias[k]) o->mMap2dc[OwnedCell(NameKey(k))] = OwnedCell(g() % 0x60 + 1);
+        if (gWorld.alias[k]) o->mAliases[OwnedCell(NameKey(k))] = OwnedCell(g() % 0x60 + 1);
     }
-    if (g() % 2) o->mMap2c8[OwnedCell(KeyOf(7))];
-    if (g() % 2) o->mMap2dc[OwnedCell(KeyOf(7))] = OwnedCell(5);
-    if (g() % 2) o->mCellB.cell.mValue = NameKey(g() % 4);
+    if (g() % 2) o->mGroupCells[OwnedCell(KeyOf(7))];
+    if (g() % 2) o->mAliases[OwnedCell(KeyOf(7))] = OwnedCell(5);
+    if (g() % 2) o->mResourceName.cell.mValue = NameKey(g() % 4);
 }
 
 std::string DescribeInfo(const cMaterialParser *o)
@@ -1689,7 +1840,7 @@ std::string DescribeInfo(const cMaterialParser *o)
     const auto *w = reinterpret_cast<const uint32_t *>(gInfo);
     auto list = [&](uint32_t p, const void *data) { return p == P(data) ? std::string("data") : Hex(p); };
     return "info " + FakeText(reinterpret_cast<const void *>(static_cast<uintptr_t>(w[0]))) + " " + Hex(w[1]) + " " +
-           list(w[2], o->mList1e0.data()) + " " + Hex(w[3]) + " " + list(w[4], o->mList1ec.data()) + " " + Hex(w[5]);
+           list(w[2], o->mViewerRenderTypes.data()) + " " + Hex(w[3]) + " " + list(w[4], o->mLights.data()) + " " + Hex(w[5]);
 }
 
 // One builder on prepared objects, through the original's thunk and our forwarder. `call` runs it and answers the result's
@@ -1708,7 +1859,7 @@ void RunBuilder(difftest::Context &ctx, uint32_t seed, const char *what, int rou
     face.slots[21] = reinterpret_cast<void *>(&FakePop);
     face.slots[22] = reinterpret_cast<void *>(&FakePurge);
     shape::StandIn device(0x18ae40u, &nGZGraphic4::GetCurrentDeviceCached, &FakeCurrentDevice);
-    shape::StandIn framework(0x1ae18du, &GetDirectorFrameworkObject, &FakeFrameworkObject);
+    shape::StandIn framework(0x1ae18du, &GZCOM, &FakeFrameworkObject);
     void **global = ctx.image.At<void *>(kServiceGlobal);
     void *const savedGlobal = *global;
     *global = gServiceObj;
@@ -1779,7 +1930,7 @@ DIFF_TEST(MaterialParser_ParseDefinition, 0xacfe00)
     RunBuilder(ctx, 0xacfe00, "ParseDefinition", 500, {"text", "no text", "alias", "no alias", "group", "no group", "count 0", "count 3", "threw", "push threw", "escaped"},
                [&](int side, cMaterialParser *o, int32_t vtordisp, std::vector<std::string> &tags) {
                    auto *info = reinterpret_cast<nGZSceneGraph::MaterialDefinitionInfo *>(gInfo);
-                   std::string r = RunSlot<&cMaterialParserAdapters::ParseDefinition>(side, 0xacfdee, 0xacfe00, ctx, o, 0x2fc, vtordisp, info,
+                   std::string r = RunSlot<nGZSceneGraph::MaterialDefinitionInfo *>(side, 0xacfdee, 0xacfe00, OurSlot(cMaterialParser::kMaterialVTable, 4), ctx, o, 0x2fc, vtordisp, info,
                                                                                       static_cast<void *>(gDefinition));
                    WorldTags(tags, gLog);
                    return r + " " + DescribeInfo(o);
@@ -1794,8 +1945,8 @@ DIFF_TEST(MaterialParser_BuildShader, 0xad03e0)
     RunBuilder(ctx, 0xad03e0, "BuildShader", 600,
                {"status 0", "status 1", "status 2", "status 3", "device 0", "device 1", "device 2", "runs 2", "alias", "group", "threw", "push threw", "escaped"},
                [&](int side, cMaterialParser *o, int32_t vtordisp, std::vector<std::string> &tags) {
-                   const uint32_t context = static_cast<uint32_t>(gData.words[0] ^ 0x77);
-                   std::string r = RunSlot<&cMaterialParserAdapters::BuildShader>(side, 0xad03d5, 0xad03e0, ctx, o, 0x2fc, vtordisp, &gOutObject, static_cast<void *>(gDefinition), context, static_cast<const Blob12 *>(&gData));
+                   const uint32_t context = static_cast<uint32_t>(gData.w[0] ^ 0x77);
+                   std::string r = RunSlot<uint32_t>(side, 0xad03d5, 0xad03e0, OurSlot(cMaterialParser::kMaterialVTable, 6), ctx, o, 0x2fc, vtordisp, &gOutObject, static_cast<void *>(gDefinition), context, static_cast<const Blob12 *>(&gData));
                    WorldTags(tags, gLog);
                    tags.push_back("status " + r.substr(3));
                    return r + " out " + FakeText(gOutObject);
@@ -1809,9 +1960,9 @@ DIFF_TEST(MaterialParser_BuildErrorShader, 0xad0d90)
     RunBuilder(ctx, 0xad0d90, "BuildErrorShader", 600, {"device 0", "device 1", "device 2", "reason 0", "reason 1", "reason 2", "reason 3", "reason 4", "reason 5",
                                                         "built", "stand-in", "threw", "escaped"},
                [&](int side, cMaterialParser *o, int32_t vtordisp, std::vector<std::string> &tags) {
-                   const uint32_t context = static_cast<uint32_t>(gData.words[0] ^ 0x77);
-                   const int32_t reason = static_cast<int32_t>(gData.words[1] % 6);
-                   std::string r = RunSlot<&cMaterialParserAdapters::BuildErrorShader>(side, 0xad0d79, 0xad0d90, ctx, o, 0x2fc, vtordisp, &gOutObject, static_cast<void *>(gDefinition), context, static_cast<const Blob12 *>(&gData), reason);
+                   const uint32_t context = static_cast<uint32_t>(gData.w[0] ^ 0x77);
+                   const int32_t reason = static_cast<int32_t>(gData.w[1] % 6);
+                   std::string r = RunSlot<void>(side, 0xad0d79, 0xad0d90, OurSlot(cMaterialParser::kMaterialVTable, 7), ctx, o, 0x2fc, vtordisp, &gOutObject, static_cast<void *>(gDefinition), context, static_cast<const Blob12 *>(&gData), reason);
                    WorldTags(tags, gLog);
                    tags.push_back("reason " + std::to_string(reason));
                    tags.push_back(gLog.find("framework create") != std::string::npos ? "stand-in" : "built");

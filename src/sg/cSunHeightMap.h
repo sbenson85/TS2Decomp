@@ -20,14 +20,13 @@ struct WorldTile;
 namespace nTSSG {
 
 struct cSunHeightMap {
-    // 0x3be100 (returns this): empty grids, sizes and cell 0, mFill -1000, mFlat clear, mBlendScale 1, mField50 0.7,
-    // mField54 50. mChanged is not set.
+    // 0x3be100 (returns this): empty grids, sizes and cell 0, mFill -1000, mFlat clear, mBlendScale 1, mUnidentified50 0.7,
+    // mUnidentified54 50. mChanged is not set.
     cSunHeightMap();
     // The hook adapter: the constructor run on `this`.
     cSunHeightMap *Construct();
-    // 0x2cb6c0, the destructor (the hook adapter, lane 261110t; src/sg/cLightingManagerCreate.cpp): mRun, mHeights,
-    // mGround and mValues freed in turn (the four vectors' destructors). Only the lighting manager's Destruct calls it.
-    void Destruct();
+    // 0x2cb6c0, the (implicit) destructor: mRun, mHeights, mGround and mValues freed in turn (the four vectors'
+    // destructors). Only the lighting manager's destructor runs it.
     // 0x3be1a0: every mHeights cell set to mFill, then mFlat set.
     void ResetFlat();
     // 0x3c0750 (ret 0x10): the size, cell and fill stored (mScale = 1 / cell); mGround, mValues and mHeights each
@@ -86,8 +85,8 @@ struct cSunHeightMap {
     int32_t mChanged[4];         // 0x3c the last sweep's changed cells: x0, y0, x1, y1 (x0 -1 when none; the sweep's
                                  // last column or row, not past it)
     float mBlendScale;           // 0x4c 1 at construction
-    float mField50;              // 0x50 0.7 at construction
-    float mField54;              // 0x54 50 at construction
+    float mUnidentified50;              // 0x50 UNKNOWN: 0.7f (0x3f333333) stored by the constructor 0x3be100 at 0x3be16f; none of the grid builders, sweeps or readers here use it
+    float mUnidentified54;              // 0x54 UNKNOWN: 50.0f (0x42480000) stored by the constructor 0x3be100 at 0x3be176; none of the grid builders, sweeps or readers here use it
     std::vector<float> mRun;     // 0x58 the sweeps' running heights
 };
 static_assert(offsetof(cSunHeightMap, mGround) == 0x0c);

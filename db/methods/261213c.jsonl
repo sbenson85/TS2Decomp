@@ -1,0 +1,1 @@
+{"iface": "cINHoodAutomata", "class": "nTSSG::cNHoodAutomata", "vtable": 8, "slot": 4, "name": "Shutdown", "ret": "bool", "params": [], "source": "ClearLot before Release; nTSSG::cNHoodAutomata +8 slot 4 0x2b54e0 clears active flag and returns AL=1, ret 0", "tentative": true, "lane": "261213c"}

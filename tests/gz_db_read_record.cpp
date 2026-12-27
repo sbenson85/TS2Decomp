@@ -10,6 +10,7 @@
 // directly, and ours through our own vtable (rzface, the table the image-free program carries; the tables' other slots
 // are the same fakes). Results, the calls the fakes saw and every byte of the arena must match.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "game/vtable.h"
 #include "gz/cGZDBReadRecord.h"
 #include "rz/GeneralAllocator.h"
@@ -337,7 +338,7 @@ void Compare(difftest::Context &ctx, const char *name, const Outcome &a, const O
         ctx.Fail("%s: result original %llu, ours %llu, via slot %llu", name, static_cast<unsigned long long>(a.result),
                  static_cast<unsigned long long>(b.result), static_cast<unsigned long long>(c.result));
     if (a.log != b.log || a.log != c.log) ctx.Fail("%s: calls made differ (%zu / %zu / %zu values)", name, a.log.size(), b.log.size(), c.log.size());
-    if (a.bytes != b.bytes || a.bytes != c.bytes) ctx.Fail("%s: object state differs", name);
+    if (!vtpair::SameByteVectors(a.bytes, b.bytes) || !vtpair::SameByteVectors(a.bytes, c.bytes)) ctx.Fail("%s: object state differs", name);
 }
 
 void Compare2(difftest::Context &ctx, const char *name, const Outcome &a, const Outcome &b)
@@ -346,7 +347,7 @@ void Compare2(difftest::Context &ctx, const char *name, const Outcome &a, const 
     if (a.result != b.result)
         ctx.Fail("%s: result original %llu, ours %llu", name, static_cast<unsigned long long>(a.result), static_cast<unsigned long long>(b.result));
     if (a.log != b.log) ctx.Fail("%s: calls made differ (%zu / %zu values)", name, a.log.size(), b.log.size());
-    if (a.bytes != b.bytes) ctx.Fail("%s: object state differs", name);
+    if (!vtpair::SameByteVectors(a.bytes, b.bytes)) ctx.Fail("%s: object state differs", name);
 }
 
 uint32_t PickWord(std::mt19937 &rng)
@@ -411,7 +412,7 @@ template <bool Ram> void GetFieldVoidTest(difftest::Context &ctx, uint32_t rva, 
             if (n > 0x3000 && s.position + n <= s.size) n = 0x3000;
         }
         auto a = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kOut, n) & 0xff; });
-        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->GetFieldVoid(self + kOut, n) & 0xff; });
+        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->V<Ram>::Rec::GetFieldVoid(self + kOut, n) & 0xff; });
         auto c = Run<Ram>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolVoidU32Fn>(self, 27)(self, self + kOut, n) & 0xff; });
         Compare(ctx, name, a, b, c);
         closed += s.access == 0;
@@ -449,7 +450,7 @@ template <bool Ram> void SetFieldVoidTest(difftest::Context &ctx, uint32_t rva, 
         if (static_cast<int32_t>(s.position + n) < static_cast<int32_t>(s.size) && n > 0x40) n = 0;
         // The bytes written come from the arena's output area.
         auto a = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kOut, n) & 0xff; });
-        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->SetFieldVoid(self + kOut, n) & 0xff; });
+        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->V<Ram>::Rec::SetFieldVoid(self + kOut, n) & 0xff; });
         auto c = Run<Ram>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolVoidU32Fn>(self, 51)(self, self + kOut, n) & 0xff; });
         Compare(ctx, name, a, b, c);
         closed += s.access == 0;
@@ -480,7 +481,7 @@ template <bool Ram> void SeekTest(difftest::Context &ctx, uint32_t rva, const ch
         s.position = PickWord(rng);
         uint32_t target = rng() % 3 == 0 ? Near(rng, s.size) : PickWord(rng);
         auto a = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, target) & 0xff; });
-        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->Seek(target) & 0xff; });
+        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->V<Ram>::Rec::SeekAbsolute(target) & 0xff; });
         auto c = Run<Ram>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolU32Fn>(self, 55)(self, target) & 0xff; });
         Compare(ctx, name, a, b, c);
         closed += s.access == 0;
@@ -511,7 +512,7 @@ template <bool Ram> void SeekRelativeTest(difftest::Context &ctx, uint32_t rva, 
         default: offset = static_cast<int32_t>(PickWord(rng)); break;
         }
         auto a = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, offset) & 0xff; });
-        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->SeekRelative(offset) & 0xff; });
+        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<Ram>(self)->V<Ram>::Rec::SeekRelative(offset) & 0xff; });
         auto c = Run<Ram>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolI32Fn>(self, 56)(self, offset) & 0xff; });
         Compare(ctx, name, a, b, c);
         uint32_t target = s.position + static_cast<uint32_t>(offset);
@@ -545,7 +546,7 @@ template <bool Ram> void CloseTest(difftest::Context &ctx, uint32_t rva, const c
         static const uint32_t counts[] = {1, 1, 2, 3, 0, 0xffffffffu};
         s.refCount = counts[rng() % 6];
         auto a = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { orig(self); return 0; });
-        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { Obj<Ram>(self)->Close(); return 0; });
+        auto b = Run<Ram>(plain, s, [&](uint8_t *self) -> uint64_t { Obj<Ram>(self)->V<Ram>::Rec::Invalidate(); return 0; });
         auto c = Run<Ram>(routed, s, [&](uint8_t *self) -> uint64_t { VirtualSlot<VoidFn>(self, 62)(self); return 0; });
         Compare(ctx, name, a, b, c);
         if (Ram) {
@@ -575,7 +576,7 @@ void ReadSourceTest(difftest::Context &ctx)
         s.readAtOk = rng() % 4 != 0;
         uint32_t offset = PickWord(rng), n = static_cast<uint32_t>(rng() % 0x200);
         auto a = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kOut, offset, n) & 0xff; });
-        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->ReadSource(self + kOut, offset, n) & 0xff; });
+        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->cGZDBReadRecordPackedFile::ReadSource(self + kOut, offset, n) & 0xff; });
         auto c = Run<false>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolVoidU32U32Fn>(self, 64)(self, self + kOut, offset, n) & 0xff; });
         Compare(ctx, "ReadSource", a, b, c);
         noQuery += !s.queryOk;
@@ -624,7 +625,7 @@ void ReadBufferedTest(difftest::Context &ctx)
         else if (rng() % 3 == 0) n = static_cast<uint32_t>(rng() % (std::min<uint32_t>(remaining - 8, 0x240) + 1));
         else n = static_cast<uint32_t>(rng() % (std::min<uint32_t>(remaining - 8, 0x40) + 1));
         auto a = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self, self + kOut, n) & 0xff; });
-        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->ReadBuffered(self + kOut, n) & 0xff; });
+        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->cGZDBReadRecordPackedFile::ReadBuffered(self + kOut, n) & 0xff; });
         auto c = Run<false>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<BoolVoidU32Fn>(self, 65)(self, self + kOut, n) & 0xff; });
         Compare(ctx, "ReadBuffered", a, b, c);
         size_t sources = 0;
@@ -657,7 +658,7 @@ void CachedRemainingTest(difftest::Context &ctx)
         default: s.cacheStart = PickWord(rng); break;
         }
         auto a = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return orig(self); });
-        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->CachedRemaining(); });
+        auto b = Run<false>(plain, s, [&](uint8_t *self) -> uint64_t { return Obj<false>(self)->cGZDBReadRecordPackedFile::CachedRemaining(); });
         auto c = Run<false>(routed, s, [&](uint8_t *self) -> uint64_t { return VirtualSlot<U32Fn>(self, 66)(self); });
         Compare(ctx, "CachedRemaining", a, b, c);
         empty += s.cacheLength == 0;
@@ -698,10 +699,10 @@ template <bool Ram> void ConstructTest(difftest::Context &ctx, uint32_t rva, con
                 void *r;
                 if (ours) {
                     if constexpr (Ram)
-                        r = static_cast<R *>(static_cast<void *>(self))->Construct(reinterpret_cast<void *>(static_cast<uintptr_t>(data)), size,
-                                                                                    static_cast<const cGZPersistResourceKey *>(k), file, flag);
+                        r = reinterpret_cast<RamCtorFn>(const_cast<uint8_t *>(&cGZDBReadRecordRAM_Constructor))(
+                            self, reinterpret_cast<void *>(static_cast<uintptr_t>(data)), size, k, file, flag);
                     else
-                        r = static_cast<R *>(static_cast<void *>(self))->Construct(data, size, static_cast<const cGZPersistResourceKey *>(k), file, flag);
+                        r = reinterpret_cast<FileCtorFn>(const_cast<uint8_t *>(&cGZDBReadRecordPackedFile_Constructor))(self, data, size, k, file, flag);
                 } else {
                     r = orig(self, data, size, k, file, flag);
                 }
@@ -759,7 +760,11 @@ template <bool Ram> void DestructTest(difftest::Context &ctx, uint32_t rva, cons
             build(gArena);
             uint64_t result;
             if (mode == 0) result = reinterpret_cast<uintptr_t>(orig(gArena, flags));
-            else if (mode == 1) result = reinterpret_cast<uintptr_t>(static_cast<R *>(static_cast<void *>(gArena))->DeletingDestructor(flags));
+            else if (mode == 1) {
+                auto *rec = static_cast<R *>(static_cast<void *>(gArena));
+                if constexpr (Ram) result = reinterpret_cast<uintptr_t>(cGZDBReadRecordAdapters::RAMDeletingDestructor(rec, nullptr, flags));
+                else result = reinterpret_cast<uintptr_t>(cGZDBReadRecordAdapters::FileDeletingDestructor(rec, nullptr, flags));
+            }
             else result = reinterpret_cast<uintptr_t>(VirtualSlot<DtorFn>(gArena + 4, 19)(gArena + 4, flags));
             Outcome out = Collect(result, true);
             if (mode == 2) out.result -= 4; // the +4 face's adjustor returns the primary

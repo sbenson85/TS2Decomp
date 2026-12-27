@@ -12,6 +12,11 @@ Order: build and deploy once; probe 1 all hooks on (must fail, else nothing to f
 suspect groups all off (must pass, else the cause is outside them); then halve the suspects by group
 until one group is left, then halve its hooks. Every probe's batch is local/traces/<name>-pN.
 
+COM factories: our directors call the ones src/rz/COMDirectorData.cpp names (tools/gen_com_factories.py) as our own
+functions, not through the hook at the game's address. Turning such a Create hook off changes only the game's own direct
+calls: the class stays ours, and a bisect cannot find a fault in it. Put `nullptr` in the class's row to give it back to the
+game (docs/subsystems/startup.md). The start of every run, --dry-run too, says how many suspect hooks that is.
+
 Pitfall: our replacements call each other directly, so turning a hook off removes only the jump from
 the original's entry; any replacement still reached from another hooked replacement keeps running.
 Group probes (a group = a class, whose functions mostly call each other) cut more of that path than
@@ -28,10 +33,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tsdb  # noqa: E402
+import validate_result  # noqa: E402
 
 ROOT = tsdb.ROOT
 LOCAL = tsdb.main_root() / "local"
-ENTRY = re.compile(r'^\s*\{"([A-Za-z0-9_]+)",\s*0x[0-9a-fA-F]+')
+ENTRY = re.compile(r'^\s*\{"([A-Za-z0-9_]+)",\s*(0x[0-9a-fA-F]+)')
 
 
 def hook_groups():
@@ -41,6 +47,19 @@ def hook_groups():
         if names:
             groups[f.stem] = names
     return groups
+
+
+def factory_warning(suspects):
+    """The console warning about hooks (names) our COM directors bypass, "" when no suspect is one."""
+    wired = validate_result.wired_factories(ROOT / "src/rz/COMDirectorData.cpp")
+    direct = [m[1] for f in sorted((ROOT / "src/hook/tables").glob("*.cpp"))
+              for line in f.read_text(encoding="utf-8", errors="replace").splitlines()
+              if (m := ENTRY.match(line)) and int(m[2], 16) in wired and m[1] in suspects]
+    if not direct:
+        return ""
+    return (f"WARNING: {len(direct)} suspect hook(s) are COM factories that src/rz/COMDirectorData.cpp calls directly, e.g. "
+            f"{', '.join(direct[:3])}: turning the hook off does not bring the game's class back, so a fault in such a class "
+            "is not found here. Put nullptr in its row there instead (docs/subsystems/startup.md)")
 
 
 class Prober:
@@ -118,6 +137,8 @@ def main():
     print(f"{len(groups)} hook groups, {sum(map(len, groups.values()))} hooks; suspects: {len(suspects)} groups, {total} hooks")
     if not suspects:
         sys.exit("no group matches --groups")
+    if warning := factory_warning({h for g in suspects for h in groups[g]}):
+        print(warning, flush=True)
     p = Prober(a, a.name)
     if p.probe([], "all hooks on") is True:
         sys.exit("all hooks on passes: nothing to bisect (more --repeats, or a --fail-regex?)")

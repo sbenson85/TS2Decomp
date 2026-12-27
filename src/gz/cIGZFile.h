@@ -5,7 +5,7 @@
 #include <cstdint>
 
 // The game's file interface (RTTI cIGZFile; db/interface-slots.jsonl, checked against cRZFile's vtable 0xda42a0 and the
-// member list in rz/cRZFile.h). Implemented by rzface::cRZFile (cRZFile's own vtable, src/rz/cRZFile.h), which adds the
+// member list in rz/cRZFile.h). Implemented by cRZFile (src/rz/cRZFile.h), whose virtual destructor adds the
 // deleting destructor at slot 33.
 // MSVC places a group of overloads together at the first one's position, in REVERSE declaration order: each pair below
 // is declared higher slot first.

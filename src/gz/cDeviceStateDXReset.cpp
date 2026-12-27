@@ -33,9 +33,9 @@ void cDeviceStateDX::Reset(uint32_t flags)
     bool software = softwareBefore;
     if (flags & 0x46) {
         D3DDEVICE_CREATION_PARAMETERS parameters = {};
-        Report(mD3D->GetCreationParameters(&parameters), 0x844);
+        Report(mD3D->GetCreationParameters(&parameters), 2116);
         software = (parameters.BehaviorFlags & 0xa0) != 0; // software or mixed vertex processing
-        Report(mD3D->SetSoftwareVertexProcessing(software), 0x847);
+        Report(mD3D->SetSoftwareVertexProcessing(software), 2119);
     }
     // The limits of the mode (hardware and software ones follow each other).
     cIDeviceEnum *const limits = static_cast<cIDeviceEnum *>(mDeviceEnum);
@@ -45,21 +45,21 @@ void cDeviceStateDX::Reset(uint32_t flags)
         for (uint32_t i = 0; i < 16; ++i) {
             if (mWanted.textures[i] == nullptr) continue;
             mWanted.textures[i] = nullptr;
-            Report(mD3D->SetTexture(i, nullptr), 0x853);
+            Report(mD3D->SetTexture(i, nullptr), 2131);
         }
         mWanted.softwareVertexProcessing = mDefaults.softwareVertexProcessing;
         if (mWanted.vertexShader != nullptr) {
             mWanted.vertexShader = nullptr;
-            Report(mD3D->SetVertexShader(nullptr), 0x860);
+            Report(mD3D->SetVertexShader(nullptr), 2144);
         }
         if (mWanted.pixelShader != nullptr) {
             mWanted.pixelShader = nullptr;
-            Report(mD3D->SetPixelShader(nullptr), 0x867);
+            Report(mD3D->SetPixelShader(nullptr), 2151);
         }
         for (uint32_t i = 0; i < 0x59; ++i) {
             if (mWanted.renderStates[i] == mDefaults.renderStates[i]) continue;
             mWanted.renderStates[i] = mDefaults.renderStates[i];
-            Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(RenderStateMap()[i]), mWanted.renderStates[i]), 0x872);
+            Report(mD3D->SetRenderState(static_cast<D3DRENDERSTATETYPE>(RenderStateMap()[i]), mWanted.renderStates[i]), 2162);
         }
         for (uint32_t stage = 0; stage < 8; ++stage) {
             for (uint32_t k = 0; k < 0x12; ++k) {
@@ -67,7 +67,7 @@ void cDeviceStateDX::Reset(uint32_t flags)
                 mWanted.stageStates[stage][k] = mDefaults.stageStates[stage][k];
                 Report(mD3D->SetTextureStageState(stage, static_cast<D3DTEXTURESTAGESTATETYPE>(StageStateMap()[k]),
                                                   mWanted.stageStates[stage][k]),
-                       0x880);
+                       2176);
             }
         }
         for (uint32_t sampler = 0; sampler < 16; ++sampler) {
@@ -76,19 +76,19 @@ void cDeviceStateDX::Reset(uint32_t flags)
                 mWanted.samplerStates[sampler][k] = mDefaults.samplerStates[sampler][k];
                 Report(mD3D->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(SamplerStateMap()[k]),
                                              mWanted.samplerStates[sampler][k]),
-                       0x88f);
+                       2191);
             }
         }
         for (uint32_t t = 0; t < 8; ++t) {
             if (CopyWords(&mWanted.textureTransforms[t], &mDefaults.textureTransforms[t], 16))
                 Report(mD3D->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + t), &mWanted.textureTransforms[t]),
-                       0x899);
+                       2201);
         }
         if (CopyWords(&mWanted.material, &mDefaults.material, sizeof(D3DMATERIAL9) / 4))
-            Report(mD3D->SetMaterial(&mWanted.material), 0x8a0);
-        if (mStateBlock98 != nullptr) {
-            mStateBlock98->Release();
-            mStateBlock98 = nullptr;
+            Report(mD3D->SetMaterial(&mWanted.material), 2208);
+        if (mAppliedStatesBlock != nullptr) {
+            mAppliedStatesBlock->Release();
+            mAppliedStatesBlock = nullptr;
         }
         std::memset(&mChanges, 0, sizeof(mChanges));
     }
@@ -96,7 +96,7 @@ void cDeviceStateDX::Reset(uint32_t flags)
     if (flags & 2) {
         if (mWanted.declaration != nullptr) {
             mWanted.declaration = nullptr;
-            Report(mD3D->SetVertexDeclaration(nullptr), 0x8b4);
+            Report(mD3D->SetVertexDeclaration(nullptr), 2228);
         }
         const int32_t streams = static_cast<int32_t>(limits->GetLimit(10 + mode));
         for (int32_t i = 0; i < streams; ++i) {
@@ -105,18 +105,17 @@ void cDeviceStateDX::Reset(uint32_t flags)
             stream.buffer = nullptr;
             stream.stride = 0;
             stream.offset = 0;
-            Report(mD3D->SetStreamSource(static_cast<UINT>(i), nullptr, 0, 0), 0x8c4);
+            Report(mD3D->SetStreamSource(static_cast<UINT>(i), nullptr, 0, 0), 2244);
         }
         if (mWanted.indices != nullptr) {
             mWanted.indices = nullptr;
-            Report(mD3D->SetIndices(nullptr), 0x8cd);
+            Report(mD3D->SetIndices(nullptr), 2253);
         }
-        if (mStateBlock9c != nullptr) {
-            mStateBlock9c->Release();
-            mStateBlock9c = nullptr;
+        if (mAppliedStreamsBlock != nullptr) {
+            mAppliedStreamsBlock->Release();
+            mAppliedStreamsBlock = nullptr;
         }
-        const uint32_t none = 0;
-        std::memcpy(reinterpret_cast<uint8_t *>(this) + 0x70, &none, 4);
+        SetStreamChangeWord(0);
     }
 
     if (flags & 4) {
@@ -162,27 +161,27 @@ void cDeviceStateDX::Reset(uint32_t flags)
         mPending.viewport = 1;
         if (mWanted.clipping != mDefaults.clipping) {
             mWanted.clipping = mDefaults.clipping;
-            Report(mD3D->SetRenderState(D3DRS_CLIPPING, mWanted.clipping), 0x923);
+            Report(mD3D->SetRenderState(D3DRS_CLIPPING, mWanted.clipping), 2339);
         }
     }
 
     if (flags & 0x20) {
         std::memcpy(&mWanted.projection, &mDefaults.projection, sizeof(D3DMATRIX));
-        Report(mD3D->SetTransform(D3DTS_PROJECTION, &mWanted.projection), 0x92f);
-        if (CopyWords(&mWanted.world, &mDefaults.world, 16)) Report(mD3D->SetTransform(D3DTS_WORLD, &mWanted.world), 0x933);
+        Report(mD3D->SetTransform(D3DTS_PROJECTION, &mWanted.projection), 2351);
+        if (CopyWords(&mWanted.world, &mDefaults.world, 16)) Report(mD3D->SetTransform(D3DTS_WORLD, &mWanted.world), 2355);
     }
 
     if (flags & 0x40) {
         mWanted.lightCount = 0;
         if (mWanted.ambient != mDefaults.ambient) {
             mWanted.ambient = mDefaults.ambient;
-            Report(mD3D->SetRenderState(D3DRS_AMBIENT, mWanted.ambient), 0x940);
+            Report(mD3D->SetRenderState(D3DRS_AMBIENT, mWanted.ambient), 2368);
         }
         const uint32_t lights = limits->GetLimit(0x19 + mode);
         for (uint32_t i = 0; i < lights; ++i) {
             if (CopyWords(&mWanted.lights[i], &mDefaults.lights[i], sizeof(D3DLIGHT9) / 4))
-                Report(mD3D->SetLight(i, &mWanted.lights[i]), 0x948);
-            Report(mD3D->LightEnable(i, FALSE), 0x94b);
+                Report(mD3D->SetLight(i, &mWanted.lights[i]), 2376);
+            Report(mD3D->LightEnable(i, FALSE), 2379);
         }
     }
 
@@ -190,7 +189,7 @@ void cDeviceStateDX::Reset(uint32_t flags)
     const bool softwareAfter = (flags & 1) ? mWanted.softwareVertexProcessing != 0 : softwareBefore;
     if (softwareAfter != software) {
         if (software && mPending.Any()) Flush(0x47);
-        Report(mD3D->SetSoftwareVertexProcessing(softwareAfter), 0x95c);
+        Report(mD3D->SetSoftwareVertexProcessing(softwareAfter), 2396);
     }
     ++mChangeCount;
 }

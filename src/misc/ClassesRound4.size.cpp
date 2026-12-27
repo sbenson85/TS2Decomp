@@ -1,95 +1,31 @@
-// Lane IG: the last virtual slots of nearly complete classes, round 4 (size-built functions). See ClassesRound4.h.
+// Lane IG (converted to standalone polymorphic classes in lane 261213x): the last virtual slots of nearly complete
+// classes, round 4 (size-built functions). See ClassesRound4.h.
 #include "misc/ClassesRound4.h"
 
+#include "gz/HTMLElements.h" // cHTMLLink
 #include "gz/cGZBufferFontBlit.h"
+#include "gz/cIGZMessageTarget.h"
+#include "gz/cIGZString.h"
 
+#include <cstddef>
 #include <new>
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
+#include "ifaces/cITSNeighborhoodInfo.h"
+#include "ui/cIGZWinDragAndDropManager.h" // cGZWinDragData
 
-namespace {
-using AddIndexFn = void(__thiscall *)(void *, int32_t);
-
-__forceinline void Add(const nTSSG::cTrianglePolygon *p, int32_t index)
-{
-    VirtualCall<AddIndexFn, 35>(p->mOwner, index);
-}
-__forceinline int32_t Corner(const nTSSG::cTrianglePolygon *p, int32_t dx, int32_t dy)
-{
-    return p->mStride * (p->mRow + dy) + p->mFirstVertex + (p->mColumn + dx);
-}
-} // namespace
-
-// As nTSSG::cBaseEvenTriangleSecond::AddIndices: (0,0) (1,0) (1,1), reversed when flipped.
-void cBaseEvenTriangleSecond::AddIndices()
-{
-    if (mFlipped == 0) {
-        Add(this, Corner(this, 0, 0));
-        Add(this, Corner(this, 1, 0));
-        Add(this, Corner(this, 1, 1));
-    } else {
-        Add(this, Corner(this, 1, 1));
-        Add(this, Corner(this, 1, 0));
-        Add(this, Corner(this, 0, 0));
-    }
-}
-
-// As nTSSG::cBaseOddTriangleSecond::AddIndices: (1,0) (1,1) (0,1), reversed when flipped.
-void cBaseOddTriangleSecond::AddIndices()
-{
-    if (mFlipped == 0) {
-        Add(this, Corner(this, 1, 0));
-        Add(this, Corner(this, 1, 1));
-        Add(this, Corner(this, 0, 1));
-    } else {
-        Add(this, Corner(this, 0, 1));
-        Add(this, Corner(this, 1, 1));
-        Add(this, Corner(this, 1, 0));
-    }
-}
-
-void cTSUIService::Destruct()
-{
-    mVTable = GameAddress<void>(kVTable);
-}
-
-cTSUIService *cTSUIService::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cTSUIService));
-    return this;
-}
-
-void cHTMLLink::Destruct()
-{
-    using DestroyFn = void(__thiscall *)(void *, uint32_t);
-    mVTable = GameAddress<void>(kVTable);
-    if (mChild1c) VirtualCall<DestroyFn, 33>(mChild1c, 1u);
-    if (mChild24) VirtualCall<DestroyFn, 33>(mChild24, 1u);
-    if (mChild28) VirtualCall<DestroyFn, 33>(mChild28, 1u);
-    mVTable = GameAddress<void>(kBaseVTable);
-}
-
-cHTMLLink *cHTMLLink::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cHTMLLink));
-    return this;
-}
+cTSUIService::~cTSUIService() {}
 
 bool cTSUninstalledNeighborhoodTemplatesFilter::Accept(void *entry)
 {
     if (!entry) return false;
-    if (VirtualCall<int32_t(__thiscall *)(void *), 18>(entry) != 4) return false;
-    if (!VirtualCall<bool(__thiscall *)(void *, uint32_t), 14>(entry, 4u)) return false;
-    if (!(mCategories & BitMask(VirtualCall<uint32_t(__thiscall *)(void *), 22>(entry)))) return false;
+    if (static_cast<int32_t>(As<ifaces::cITSNeighborhoodInfo>(entry)->GetKind()) != 4) return false;
+    if (!As<ifaces::cITSNeighborhoodInfo>(entry)->HasFlags(4u)) return false;
+    if (!(mCategories & BitMask(static_cast<uint32_t>(As<ifaces::cITSNeighborhoodInfo>(entry)->GetCategory())))) return false;
     for (void **it = mInstalledBegin; it != mInstalledEnd; ++it) {
-        void *installed = VirtualCall<void *(__thiscall *)(void *), 10>(*it);
-        if (VirtualCall<bool(__thiscall *)(void *, uint32_t), 11>(
-                installed, VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 8>(entry, 0u)))
-            return false;
+        auto *installed = static_cast<const cIGZString *>(As<ifaces::cITSNeighborhoodInfo>(*it)->GetTextD());
+        auto *prefix = static_cast<const cIGZString *>(As<ifaces::cITSNeighborhoodInfo>(entry)->GetFilePrefix());
+        if (installed->IsEqual(*prefix, false)) return false;
     }
     return true;
 }
@@ -101,34 +37,32 @@ uint32_t cGZBufferFontRenderer::Release()
     return 0;
 }
 
-uint32_t cGZBufferFontRenderer::BeginDraw(uint32_t, void *surface, uint32_t)
+bool cGZBufferFontRenderer::BeginDraw(cIGZFont *, cIGZBuffer *target, uint32_t)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 6>(surface, 0x8080u);
+    return target->Lock(0x8080u);
 }
 
-uint32_t cGZBufferFontRenderer::EndDraw(uint32_t, void *surface, uint32_t)
+bool cGZBufferFontRenderer::EndDraw(cIGZFont *, cIGZBuffer *target, uint32_t)
 {
-    return VirtualCall<uint32_t(__thiscall *)(void *, uint32_t), 7>(surface, 0x8080u);
+    return target->Unlock(0x8080u);
 }
 
-bool cGZBufferFontRenderer::DrawGlyphs(uint32_t a, uint32_t b, Glyph *glyphs, uint32_t count, uint32_t e, uint32_t f,
-                                       uint32_t g)
+bool cGZBufferFontRenderer::DrawGlyphs(cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count,
+                                       uint32_t mode, const uint32_t *colours, const cGZRect *clip)
 {
-    // Blits one glyph (cGZBufferFontRendererCode::Blit, 0x90bbba). The glyph's first 16 bytes are the destination
-    // rectangle, mPitch (+0x10) is the coverage bitmap's address and mUnknown14 (+0x14) its pitch (lane LS).
+    // Blits one glyph (cGZBufferFontRendererCode::Blit, 0x90bbba).
     if (count) {
         int32_t rect[4];
         rect[0] = 0;
         rect[1] = 0;
-        Glyph *glyph = glyphs;
+        cGZFontGlyph *glyph = glyphs;
         while (count--) {
-            rect[2] = glyph->mWidth;
-            rect[3] = glyph->mHeight;
-            if (glyph->mCode >= 0x20)
+            rect[2] = glyph->width;
+            rect[3] = glyph->height;
+            if (glyph->code >= 0x20)
                 reinterpret_cast<cGZBufferFontRendererCode *>(this)->Blit(
-                    a, reinterpret_cast<cIGZBuffer *>(b), reinterpret_cast<const int32_t *>(glyph->mBitmap), glyph->mCode,
-                    reinterpret_cast<const uint8_t *>(glyph->mPitch), rect, static_cast<int32_t>(glyph->mUnknown14), e,
-                    reinterpret_cast<const uint32_t *>(f), reinterpret_cast<const int32_t *>(g));
+                    font, target, reinterpret_cast<const int32_t *>(&glyph->rect), glyph->code, glyph->pixels, rect,
+                    glyph->pitch, mode, colours, reinterpret_cast<const int32_t *>(clip));
             ++glyph;
         }
     }
@@ -146,15 +80,16 @@ bool cTSWinDragAndDropMessageFilter::Dispatch(void *window, Message *message)
     return handled;
 }
 
-bool cTSWinDragAndDropMessageFilter::DoMessage(void *window, Message *message)
+bool cTSWinDragAndDropMessageFilter::FilterMessage(void *window, void *rawMessage)
 {
-    void *data = message->mData;
+    auto *message = static_cast<Message *>(rawMessage);
+    auto *data = static_cast<const cGZWinDragData *>(message->mData);
     switch (message->mId) {
-    case 0x6c085f45: // drag left the window (tentative): unless the drag's +0x18 is this window, send it message 0x14
+    case 0x6c085f45: // the drag left the window: unless the drag's source is this window, send it message 0x14
         if (Dispatch(window, message)) return true;
-        if (*reinterpret_cast<void **>(static_cast<uint8_t *>(data) + 0x18) != window) {
+        if (data->mSourceWin.Get() != window) {
             Message leave = {0x14, nullptr, {0, 0}};
-            VirtualCall<void(__thiscall *)(void *, Message *), 3>(window, &leave);
+            static_cast<cIGZMessageTarget *>(window)->DoMessage(reinterpret_cast<cGZMessage *>(&leave));
             Dispatch(window, &leave);
             return true;
         }
@@ -166,11 +101,11 @@ bool cTSWinDragAndDropMessageFilter::DoMessage(void *window, Message *message)
         // ORIGINAL-BUG: a handler that declines is asked a second time (the default path below dispatches again).
         if (Dispatch(window, message)) return true;
         break;
-    case 0xac085f43: // dropped (tentative): when the drag's +0x24 is this window, send it message 0x13
+    case 0xac085f43: // the drag came over the window: when the drag's target is this window, send it message 0x13
         if (Dispatch(window, message)) return true;
-        if (*reinterpret_cast<void **>(static_cast<uint8_t *>(data) + 0x24) == window) {
+        if (data->mTargetWin.Get() == window) {
             Message drop = {0x13, nullptr, {0, 0}};
-            VirtualCall<void(__thiscall *)(void *, Message *), 3>(window, &drop);
+            static_cast<cIGZMessageTarget *>(window)->DoMessage(reinterpret_cast<cGZMessage *>(&drop));
             return true;
         }
         break;
@@ -178,18 +113,7 @@ bool cTSWinDragAndDropMessageFilter::DoMessage(void *window, Message *message)
     return Dispatch(window, message);
 }
 
-void cTSWinDragAndDropMessageFilter::Destruct()
-{
-    mVTable = GameAddress<void>(kVTable);
-    mHandlers.~unordered_map();
-}
-
-cTSWinDragAndDropMessageFilter *cTSWinDragAndDropMessageFilter::DeletingDestructor(uint32_t flags)
-{
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cTSWinDragAndDropMessageFilter));
-    return this;
-}
+cTSWinDragAndDropMessageFilter::~cTSWinDragAndDropMessageFilter() {}
 
 void cTSWinDragAndDropMessageFilter::SetHandler(uint32_t id, HandlerFn fn, void *context)
 {
@@ -202,44 +126,112 @@ bool cTSWinDragAndDropMessageFilter::QueryInterface(uint32_t riid, void **out)
 {
     if (riid != kIid) return false;
     *out = this;
-    VirtualCall<uint32_t(__thiscall *)(void *), 1>(this);
+    AddRef();
     return true;
 }
 
 uint32_t cTSWinDragAndDropMessageFilter::Release()
 {
     if (mRefCount > 1) return static_cast<uint32_t>(--mRefCount);
-    VirtualCall<void *(__thiscall *)(void *, uint32_t), 4>(this, 1u);
+    delete this;
     return 0;
 }
 
-bool cGZClipboardManagerClipboardData::QueryInterface(uint32_t riid, void **out)
+// ---- adapters ----
+
+void __fastcall ClassesRound4Adapters::TSUIServiceDestruct(cTSUIService *self, void *)
 {
-    switch (riid) {
-    case 1:
-    case kIid:
-        *out = this;
-        VirtualCall<uint32_t(__thiscall *)(void *), 1>(this);
-        return true;
-    }
-    return false;
+    self->cTSUIService::~cTSUIService();
 }
 
-bool cGZClipboardManagerClipboardData::QueryData(uint32_t riid, void **out)
+cTSUIService *__fastcall ClassesRound4Adapters::TSUIServiceDeletingDestructor(cTSUIService *self, void *,
+                                                                              uint32_t flags)
 {
-    if (void *data = mData) return VirtualCall<bool(__thiscall *)(void *, uint32_t, void **), 0>(data, riid, out);
-    return false;
+    self->cTSUIService::~cTSUIService();
+    if (flags & 1) ::operator delete(self, sizeof(cTSUIService));
+    return self;
 }
 
-void cGZClipboardManagerClipboardData::Destruct()
+void __fastcall ClassesRound4Adapters::HTMLLinkDestruct(cHTMLLink *self, void *)
 {
-    mVTable = GameAddress<void>(kVTable);
-    if (mData) VirtualCall<uint32_t(__thiscall *)(void *), 2>(mData);
+    self->cHTMLLink::~cHTMLLink();
 }
 
-cGZClipboardManagerClipboardData *cGZClipboardManagerClipboardData::DeletingDestructor(uint32_t flags)
+cHTMLLink *__fastcall ClassesRound4Adapters::HTMLLinkDeletingDestructor(cHTMLLink *self, void *, uint32_t flags)
 {
-    Destruct();
-    if (flags & 1) ::operator delete(this, sizeof(cGZClipboardManagerClipboardData));
-    return this;
+    self->cHTMLLink::~cHTMLLink();
+    if (flags & 1) ::operator delete(self, sizeof(cHTMLLink));
+    return self;
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::UninstalledTemplatesAccept(
+    cTSUninstalledNeighborhoodTemplatesFilter *self, void *, void *entry)
+{
+    return self->cTSUninstalledNeighborhoodTemplatesFilter::Accept(entry);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall ClassesRound4Adapters::BufferFontRelease(cGZBufferFontRenderer *self,
+                                                                                         void *)
+{
+    return self->cGZBufferFontRenderer::Release();
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::BufferFontBeginDraw(cGZBufferFontRenderer *self,
+                                                                                       void *, cIGZFont *font,
+                                                                                       cIGZBuffer *target,
+                                                                                       uint32_t mode)
+{
+    return self->cGZBufferFontRenderer::BeginDraw(font, target, mode);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::BufferFontEndDraw(cGZBufferFontRenderer *self,
+                                                                                     void *, cIGZFont *font,
+                                                                                     cIGZBuffer *target, uint32_t mode)
+{
+    return self->cGZBufferFontRenderer::EndDraw(font, target, mode);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::BufferFontDrawGlyphs(
+    cGZBufferFontRenderer *self, void *, cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count,
+    uint32_t mode, const uint32_t *colours, const cGZRect *clip)
+{
+    return self->cGZBufferFontRenderer::DrawGlyphs(font, target, glyphs, count, mode, colours, clip);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::DragFilterFilterMessage(
+    cTSWinDragAndDropMessageFilter *self, void *, void *window, void *message)
+{
+    return self->cTSWinDragAndDropMessageFilter::FilterMessage(window, message);
+}
+
+void __fastcall ClassesRound4Adapters::DragFilterDestruct(cTSWinDragAndDropMessageFilter *self, void *)
+{
+    self->cTSWinDragAndDropMessageFilter::~cTSWinDragAndDropMessageFilter();
+}
+
+cTSWinDragAndDropMessageFilter *__fastcall ClassesRound4Adapters::DragFilterDeletingDestructor(
+    cTSWinDragAndDropMessageFilter *self, void *, uint32_t flags)
+{
+    self->cTSWinDragAndDropMessageFilter::~cTSWinDragAndDropMessageFilter();
+    if (flags & 1) ::operator delete(self, sizeof(cTSWinDragAndDropMessageFilter));
+    return self;
+}
+
+[[msvc::forceinline_calls]] void __fastcall ClassesRound4Adapters::DragFilterSetHandler(
+    cTSWinDragAndDropMessageFilter *self, void *, uint32_t id, cTSWinDragAndDropMessageFilter::HandlerFn fn,
+    void *context)
+{
+    self->cTSWinDragAndDropMessageFilter::SetHandler(id, fn, context);
+}
+
+[[msvc::forceinline_calls]] bool __fastcall ClassesRound4Adapters::DragFilterQueryInterface(
+    cTSWinDragAndDropMessageFilter *self, void *, uint32_t riid, void **out)
+{
+    return self->cTSWinDragAndDropMessageFilter::QueryInterface(riid, out);
+}
+
+[[msvc::forceinline_calls]] uint32_t __fastcall ClassesRound4Adapters::DragFilterRelease(
+    cTSWinDragAndDropMessageFilter *self, void *)
+{
+    return self->cTSWinDragAndDropMessageFilter::Release();
 }

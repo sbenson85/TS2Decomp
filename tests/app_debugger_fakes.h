@@ -11,7 +11,9 @@
 // a fake as its kind, any other object as "new:<vtable>#<n>" (n counts the distinct objects seen so far, so
 // both sides number them alike).
 #include "difftest.h"
+#include "wide_file_functions.h"
 #include "rz/cRZString.h"
+#include "vt_pairs.h"
 
 #include <array>
 #include <cstdint>
@@ -34,7 +36,7 @@ enum Kind {
     kCommonImpl,
     kAllocator,
     kConsole,     // the game's cTSWinCheatConsole vtable, patched
-    kAdapter,     // the game's cRZStdAdapter vtable, patched
+    kAdapter,     // nGZLog::cRZStdAdapter's vtable (the game's and ours), patched
     kConsoleFace, // an object the console's QueryInterface hands out
     kConsoleService,
     kStreamBase,  // the base of the stream-like cheat file object
@@ -99,7 +101,7 @@ inline std::string Tag(const void *p)
     while (i < gSeen.size() && gSeen[i] != p) ++i;
     if (i == gSeen.size()) gSeen.push_back(p);
     char buf[48];
-    std::snprintf(buf, sizeof(buf), "new:%x#%zu", *static_cast<const uint32_t *>(p), i);
+    std::snprintf(buf, sizeof(buf), "new:%x#%zu", vtpair::ToGame(vtpair::WordAt(p)), i); // our tables as the game's
     return buf;
 }
 
@@ -225,23 +227,28 @@ struct Fake {
 };
 
 // Patches slots of a vtable in the mapped image for the lifetime of the object, and registers the vtable's
-// kind. `slots` lists the slots to patch.
+// kind. `slots` lists the slots to patch. When the class has a table of ours (tests/vt_pairs.cpp), the same slots of
+// ours lead to the same fakes and it is registered with the same kind (objects our code builds carry it).
 class PatchedVTable {
 public:
-    PatchedVTable(difftest::Context &ctx, uint32_t rva, int kind, std::initializer_list<int> slots) : mCtx(ctx), mRva(rva), mKind(kind)
+    PatchedVTable(difftest::Context &ctx, uint32_t rva, int kind, std::initializer_list<int> slots)
+        : mCtx(ctx), mRva(rva), mKind(kind), mMirror(rva, ctx.image.At<void *>(rva))
     {
         void **vt = ctx.image.At<void *>(rva);
         for (int s : slots) {
             mSaved.emplace_back(s, vt[s]);
             vt[s] = Trampoline(gSlots[kind][s].arity, s);
+            mMirror.Mirror(static_cast<unsigned>(s));
         }
         gKnownVTables[vt] = kind;
+        if (void **ours = vtpair::OurTable(rva)) gKnownVTables[ours] = kind;
     }
     ~PatchedVTable()
     {
         void **vt = mCtx.image.At<void *>(mRva);
         for (auto &p : mSaved) vt[p.first] = p.second;
         gKnownVTables.erase(vt);
+        if (void **ours = vtpair::OurTable(mRva)) gKnownVTables.erase(ours);
     }
     PatchedVTable(const PatchedVTable &) = delete;
 
@@ -249,6 +256,7 @@ private:
     difftest::Context &mCtx;
     uint32_t mRva;
     int mKind;
+    vtpair::MirrorSlots mMirror;
     std::vector<std::pair<int, void *>> mSaved;
 };
 
@@ -327,15 +335,6 @@ private:
     std::unique_ptr<Fake> mFake;
     std::set<void *> mAll;
 };
-
-// The game keeps its wide file functions in globals filled at start-up; the sandbox provides the same
-// functions, so file code (PathExists) runs against the sandbox.
-inline void InstallWideFunctions(difftest::Context &ctx)
-{
-    static const uint32_t kWideGlobals[] = {0x10cb5e0, 0x10cb5e4, 0x10cb5e8, 0x10cb5ec, 0x10cb5f0, 0x10cb5f4};
-    static const char *const kWideNames[] = {"CreateFileW", "CopyFileW", "MoveFileExW", "FindFirstFileW", "DeleteFileW", "GetFileAttributesW"};
-    for (int i = 0; i < 6; ++i) *ctx.image.At<void *>(kWideGlobals[i]) = difftest::SandboxFunction(kWideNames[i]);
-}
 
 inline std::string Joined(const std::vector<std::string> &log)
 {

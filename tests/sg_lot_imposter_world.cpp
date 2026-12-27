@@ -17,6 +17,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h"
+#include "fp_mode_draw.h"
 #include "shape.h"
 #include "ts_services_fixture.h"
 
@@ -217,8 +218,23 @@ Case MakeCase(std::mt19937 &gen)
     // flat (one value, sometimes with neighbours of +-0.1 around it) or mixed
     const unsigned mode = draw(4);
     const float base = anyFloat();
+    // Some mode-1 tables at IsFlat's 0.1 boundary (lane 261121c): the first (the reference) -0.06f and the rest
+    // 0x3d23d70a, whose exact difference lies halfway between 0x3dcccccc (not over 0.1) and 0x3dcccccd (over), so the
+    // rounding direction decides; some one ulp up or down (exact differences either side).
+    const bool boundary = mode == 1 && draw(2);
+    // Others with a denormal reference and the rest at 0.1's float neighbours (+-0x3dcccccc, +-0x3dcccccd): the exact
+    // difference is a neighbour moved by the denormal, so a directed rounding steps it across 0.1 unless MXCSR's DAZ
+    // (drawn with the modes) read the denormal as zero (lane 261121c's merge check).
+    const bool denormalRef = mode == 1 && !boundary && draw(2);
     for (float &h : w.heights) {
-        if (mode == 0) h = base;
+        if (denormalRef) {
+            static const uint32_t kRefs[] = {0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu};
+            static const uint32_t kNear[] = {0x3dccccccu, 0x3dcccccdu, 0xbdccccccu, 0xbdcccccdu};
+            h = Fb(&h == w.heights ? kRefs[draw(4)] : kNear[draw(4)]);
+        } else if (boundary) {
+            const uint32_t up = draw(4) ? 0u : draw(3);
+            h = &h == w.heights ? Fb(0xbd75c28f) : Fb(0x3d23d70au + up - (draw(4) ? 0u : 1u));
+        } else if (mode == 0) h = base;
         else if (mode == 1) {
             static const float kNear[] = {0.0f, 0.1f, -0.1f, 0.099999994f, 0.10000001f, 0.05f, -0.0999999f, 0.2f};
             h = base + kNear[draw(8)];
@@ -303,14 +319,14 @@ DIFF_TEST(LotImposterManager_World, 0x36c7a0)
     using AddFn = void(__thiscall *)(void *, const float *, uint32_t);
     using NameFn = uint32_t(__stdcall *)(void *);
     const GroundFn groundO = ctx.Original<GroundFn>(0x369070),
-                   groundU = reinterpret_cast<GroundFn>(MemberAddress(&Mgr::GroundHeightAt));
-    const FlatFn flatO = ctx.Original<FlatFn>(0x369460), flatU = reinterpret_cast<FlatFn>(MemberAddress(&Mgr::IsFlat));
+                   groundU = reinterpret_cast<GroundFn>(MemberAddress<&Mgr::GroundHeightAt>());
+    const FlatFn flatO = ctx.Original<FlatFn>(0x369460), flatU = reinterpret_cast<FlatFn>(MemberAddress<&Mgr::IsFlat>());
     const VoidFn boundsO = ctx.Original<VoidFn>(0x36c7a0),
-                 boundsU = reinterpret_cast<VoidFn>(MemberAddress(&Mgr::ComputeLotBounds));
+                 boundsU = reinterpret_cast<VoidFn>(MemberAddress<&Mgr::ComputeLotBounds>());
     const VoidFn clearO = ctx.Original<VoidFn>(0x369430),
-                 clearU = reinterpret_cast<VoidFn>(MemberAddress(&Mgr::ClearAtlases));
-    const KeepFn keepO = ctx.Original<KeepFn>(0x363120), keepU = reinterpret_cast<KeepFn>(MemberAddress(&Mgr::KeepHighest));
-    const AddFn addO = ctx.Original<AddFn>(0x363250), addU = reinterpret_cast<AddFn>(MemberAddress(&Mgr::AddHeight));
+                 clearU = reinterpret_cast<VoidFn>(MemberAddress<&Mgr::ClearAtlases>());
+    const KeepFn keepO = ctx.Original<KeepFn>(0x363120), keepU = reinterpret_cast<KeepFn>(MemberAddress<&Mgr::KeepHighest>());
+    const AddFn addO = ctx.Original<AddFn>(0x363250), addU = reinterpret_cast<AddFn>(MemberAddress<&Mgr::AddHeight>());
     const NameFn nameO = ctx.Original<NameFn>(0x368de0), nameU = reinterpret_cast<NameFn>(&Mgr::CurrentLotName);
 
     enum : unsigned { opGround, opFlat, opBounds, opClear, opKeep, opAdd, opName, kOps };
@@ -325,6 +341,7 @@ DIFF_TEST(LotImposterManager_World, 0x36c7a0)
             unsigned op;
             float a, b, h;
             uint32_t word;
+            uint32_t modes; // the seed of IsFlat's floating-point modes (fpmode::Draw)
         };
         std::vector<Step> steps(1 + draw(5));
         for (Step &s : steps) {
@@ -339,6 +356,7 @@ DIFF_TEST(LotImposterManager_World, 0x36c7a0)
             s.h = f();
             static const uint32_t kGiven[] = {0, 1, 0x100, 0xffffff00, 0xff, 0x5a5a5a01};
             s.word = kGiven[draw(6)];
+            s.modes = uint32_t(gen());
         }
 
         Blob outcome[2][8];
@@ -363,8 +381,12 @@ DIFF_TEST(LotImposterManager_World, 0x36c7a0)
                     result = Bits(side ? groundU(o, xy) : groundO(o, xy));
                     break;
                 }
-                case opFlat:
+                case opFlat: { // the original subtracts on the x87: the modes drawn apart for each unit
+                    std::mt19937 modeGen(s.modes);
+                    fpmode::Draw modes(modeGen);
+                    fpmode::Flush flush(modeGen); // MXCSR's DAZ and FTZ, which the x87 ignores
                     result = (side ? flatU(o) : flatO(o)) & 0xff;
+                }
                     if (side) (result ? flatTrue : flatFalse)++;
                     break;
                 case opBounds: (side ? boundsU : boundsO)(o); break;
@@ -417,8 +439,8 @@ DIFF_TEST(LotImposterManager_ClassIds, 0x3677f0)
     const uint32_t b0 = ctx.Original<uint32_t(__cdecl *)()>(0x36d100)(), b1 = nTSSG::LotImposterClassId();
     if (a0 != a1) ctx.Fail("manager class id %#x vs %#x", a0, a1);
     if (b0 != b1) ctx.Fail("lot imposter class id %#x vs %#x", b0, b1);
-    uint32_t self = 0;
-    const char *n0 = ctx.Original<const char *(__thiscall *)(void *)>(0x369500)(&self);
-    const char *n1 = reinterpret_cast<nTSSG::cObjectImposterCommandName *>(&self)->GetName();
+    nTSSG::cObjectImposterCommand cmd;
+    const char *n0 = ctx.Original<const char *(__thiscall *)(void *)>(0x369500)(&cmd);
+    const char *n1 = cmd.GetName();
     if (std::strcmp(n0, n1) != 0) ctx.Fail("command name '%s' vs '%s'", n0, n1);
 }

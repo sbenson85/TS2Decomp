@@ -112,9 +112,14 @@ inline bool Readable(void **table, unsigned slots)
 
 // An argument as the parameter type: a pointer passed for a dword parameter (the key slots take the key's address as a
 // dword) goes as its address.
+// Likewise a dword (or a pointer) passed for a pointer or reference parameter goes as that address.
 template <class P, class A> P ToParam(A &&a)
 {
-    if constexpr (std::is_integral_v<P> && std::is_pointer_v<std::decay_t<A>>) return static_cast<P>(reinterpret_cast<uintptr_t>(a));
+    using V = std::decay_t<A>;
+    if constexpr (std::is_reference_v<P>) return *reinterpret_cast<std::remove_reference_t<P> *>(ToParam<uintptr_t>(a));
+    else if constexpr (std::is_pointer_v<P> && std::is_integral_v<V>) return reinterpret_cast<P>(static_cast<uintptr_t>(a));
+    else if constexpr (std::is_pointer_v<P> && std::is_pointer_v<V> && !std::is_convertible_v<V, P>) return reinterpret_cast<P>(a);
+    else if constexpr (std::is_integral_v<P> && std::is_pointer_v<std::decay_t<A>>) return static_cast<P>(reinterpret_cast<uintptr_t>(a));
     else return static_cast<P>(a);
 }
 
@@ -212,15 +217,15 @@ constexpr uint32_t GetSegmentPath = 0x1dfd40;
 constexpr uint32_t RegisterSegmentForKey = 0x1e2700;
 constexpr uint32_t GetRecordChangeID = 0x1e0780;
 constexpr uint32_t QueryInterface = 0x1e2e50;
-constexpr uint32_t vf56 = 0x1e2d50;
+constexpr uint32_t CheckCommandLine = 0x1e2d50;
 constexpr uint32_t GetResourceFromFileRef = 0x1e0800;
 constexpr uint32_t GetKeyedObject = 0x1e0410;
-constexpr uint32_t vf3 = 0x1e0890;
-constexpr uint32_t vf4 = 0x1e08e0;
-constexpr uint32_t vf5 = 0x1e04a0;
+constexpr uint32_t PrimaryGetResource = 0x1e0890;
+constexpr uint32_t GetResourceFromSegment = 0x1e08e0;
+constexpr uint32_t GetPrivateResource = 0x1e04a0;
 constexpr uint32_t GetResource = 0x1e08cf;
-constexpr uint32_t vf49 = 0x1dfd00;
-constexpr uint32_t vf52 = 0x1dd9d0;
+constexpr uint32_t FindCachedResource = 0x1dfd00;
+constexpr uint32_t LoadResource = 0x1dd9d0;
 constexpr uint32_t ClearSpeculativeLoader = 0x1defd0;
 constexpr uint32_t OnIdle = 0x1e2740;
 constexpr uint32_t AgeCaches = 0x1def30;
@@ -242,9 +247,9 @@ constexpr uint32_t SaveResource = 0x1e3b20;
 constexpr uint32_t ReopenSegment = 0x1e2430;
 constexpr uint32_t GetWritableSegments = 0x1e0980;
 constexpr uint32_t RegisterSegment = 0x1e3630;
-constexpr uint32_t vf19 = 0x1df9b0;
-constexpr uint32_t vf34 = 0x1dea30;
-constexpr uint32_t vf15 = 0x1e5670;
+constexpr uint32_t GetResourceKeyListOfType = 0x1df9b0;
+constexpr uint32_t FindSegmentWithKey = 0x1dea30;
+constexpr uint32_t TestForKey = 0x1e5670;
 constexpr uint32_t GetSegmentsForGroup = 0x1e0140;
 constexpr uint32_t SegmentHasGroup = 0x1de910;
 constexpr uint32_t FindSegment = 0x1dec80;
@@ -253,10 +258,10 @@ constexpr uint32_t ListKeys = 0x1df740;
 constexpr uint32_t GetPackedFileGroup = 0x1e0550;
 constexpr uint32_t ReopenSegmentsForPath = 0x1e2510;
 constexpr uint32_t HasSegmentForFile = 0x1df300;
-constexpr uint32_t vf53 = 0x1e2f00;
+constexpr uint32_t LoadResourceFromSegment = 0x1e2f00;
 constexpr uint32_t RemoveSegmentsWithPrefix = 0x1dcd80;
 constexpr uint32_t SetKeyedObject = 0x1e5200;
-constexpr uint32_t vf168_56 = 0x1e3b10;
+constexpr uint32_t SaveSegmentResourceNames = 0x1e3b10;
 constexpr uint32_t NoteResourceChange = 0x1e4b40;
 constexpr uint32_t StartBackgroundOpen = 0x1e2c40;
 constexpr uint32_t GetGroupIdForNameChars = 0x1e02f0;
@@ -275,15 +280,15 @@ constexpr uint32_t OpenSegmentByInfo = 0x1ddb10;
 constexpr uint32_t CopyResource = 0x1dd4f0;
 constexpr uint32_t CopySegmentResources = 0x1dd7a0;
 constexpr uint32_t IsSegmentWritable = 0x1e1d70;
-constexpr uint32_t vf28 = 0x1e36f0;
-constexpr uint32_t vf30 = 0x1e57a0;
+constexpr uint32_t AddSegmentToFront = 0x1e36f0;
+constexpr uint32_t RemoveSegment = 0x1e57a0;
 constexpr uint32_t DeleteGroupFiles = 0x1de470;
 constexpr uint32_t CommitSegmentsWithBackup = 0x1dcef0;
 constexpr uint32_t AddPackageFile = 0x1e3180;
 constexpr uint32_t SetResourceName = 0x1e4de0;
 constexpr uint32_t GetResourceName = 0x1e21b0;
 constexpr uint32_t GetCachedResource = 0x1dfaa0;
-constexpr uint32_t vf39 = 0x1e2850;
+constexpr uint32_t OpenRecord = 0x1e2850;
 } // namespace psrva
 
 // `PS(Name)`: the RVA and the adapter of a function, the first two arguments of psshape::Call.
@@ -296,19 +301,19 @@ struct cTSPersistSystemDroppedAdapters {
     static uint8_t __fastcall QueueResourceLoad(cITSPersistSystem *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
     static uint8_t __fastcall IsResourceAvailable(cITSPersistSystem *face, void *, uint32_t key);
     static uint8_t __fastcall IsResourcePending(cITSPersistSystem *face, void *, uint32_t key);
-    static uint32_t __fastcall GetResourceSpeculative(cITSPersistSystem *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, void *a4);
+    static uint8_t __fastcall GetResourceSpeculative(cITSPersistSystem *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, void *a4);
     static uint32_t __fastcall GetGroupIdForPath(cITSPersistSystem *face, void *, void *path);
     static uint8_t __fastcall DeleteResource(cITSPersistSystem *face, void *, uint32_t key);
-    static uint32_t __fastcall OpenSegment(cITSPersistSystem *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, void *a4, void *a5, uint32_t a6, uint32_t a7);
+    static uint8_t __fastcall OpenSegment(cITSPersistSystem *face, void *, uint32_t a1, uint32_t a2, uint32_t a3, void *a4, void *a5, uint32_t a6, uint32_t a7);
     static uint8_t __fastcall FlushSegmentByInfo(cITSPersistSystem *face, void *, uint32_t info);
     static uint8_t __fastcall GetSegmentPath(cITSPersistSystem *face, void *, void *segment, uint32_t path);
-    static uint32_t __fastcall RegisterSegmentForKey(cITSPersistSystem *face, void *, uint32_t segment, void *key, uint32_t expected);
+    static uint8_t __fastcall RegisterSegmentForKey(cITSPersistSystem *face, void *, uint32_t segment, void *key, uint32_t expected);
     static uint8_t __fastcall GetRecordChangeID(cTSPersistSystem *face, void *, uint32_t key, uint32_t changeId);
     static bool __fastcall QueryInterface(cIGZPersistResourceManager *face, void *, uint32_t riid, void **out);
-    static uint32_t __fastcall GetResourceFromFileRef(cITSPersistSystem *face, void *, uint32_t type, void *fileRef, uint32_t instance, uint32_t iid, uint32_t out);
+    static uint32_t __fastcall GetResourceFromFileRef(cITSPersistSystem *face, void *, uint32_t type, void *fileRef, uint32_t instance, uint32_t iid, void **out);
     static uint32_t __fastcall GetKeyedObject(cITSPersistSystem *face, void *, uint32_t key);
-    static uint8_t __fastcall vf4(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6);
-    static uint8_t __fastcall vf5(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+    static uint8_t __fastcall GetResourceFromSegment(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6);
+    static uint8_t __fastcall GetPrivateResource(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
     static uint32_t __fastcall GetResource(cITSPersistSystem *face, void *, const uint32_t *key, uint32_t iid, uint32_t out, uint32_t a4, uint32_t a5);
     static bool __fastcall OnIdle(cIGZSystemService *face, void *, uint32_t counter);
     static void __fastcall AgeCaches(cITSPersistSystem *face, void *);
@@ -323,16 +328,16 @@ struct cTSPersistSystemDroppedAdapters {
     static uint8_t __fastcall CommitRecordToFileRef(cITSPersistSystem *face, void *, void *fileRef, uint32_t record, uint32_t type, uint32_t instance, void *name);
     static uint32_t __fastcall WriteResourceToFileRef(cITSPersistSystem *face, void *, void *resource, void *fileRef, uint32_t instance);
     static uint32_t __fastcall ReadResourceFromSegment(cITSPersistSystem *face, void *, void *resource, void *fileRef, uint32_t instance, uint32_t metadata);
-    static uint8_t __fastcall GetAnimTable(cITSPersistSystem *face, void *, const uint32_t *key, uint32_t iid, uint32_t out);
+    static uint8_t __fastcall GetAnimTable(cITSPersistSystem *face, void *, const uint32_t *key, uint32_t iid, void *out);
     static bool __fastcall PreAppShutdown(cIGZFrameWorkHooks *face, void *);
     static bool __fastcall OnTick(cIGZSystemService *face, void *, uint32_t counter);
     static uint8_t __fastcall SaveResource(cITSPersistSystem *face, void *, void *resource, void *segment);
     static void __fastcall ReopenSegment(cITSPersistSystem *face, void *, void *segment);
     static void __fastcall GetWritableSegments(cITSPersistSystem *face, void *, void *out);
     static uint8_t __fastcall RegisterSegment(cITSPersistSystem *face, void *, void *segment);
-    static uint32_t __fastcall vf19(cIGZPersistResourceManager *face, void *, uint32_t list, uint32_t type);
-    static uint8_t __fastcall vf34(cIGZPersistResourceManager *face, void *, uint32_t key, void **out);
-    static uint8_t __fastcall vf15(cIGZPersistResourceManager *face, void *, uint32_t key);
+    static uint32_t __fastcall GetResourceKeyListOfType(cIGZPersistResourceManager *face, void *, uint32_t list, uint32_t type);
+    static uint8_t __fastcall FindSegmentWithKey(cIGZPersistResourceManager *face, void *, uint32_t key, void **out);
+    static uint8_t __fastcall TestForKey(cIGZPersistResourceManager *face, void *, uint32_t key);
     static void __fastcall GetSegmentsForGroup(cITSPersistSystem *face, void *, uint32_t group, void *out);
     static uint8_t __fastcall SegmentHasGroup(cITSPersistSystem *face, void *, void *segment, uint32_t group);
     static uint8_t __fastcall FindSegment(cITSPersistSystem *face, void *, const uint32_t *key, uint32_t iid, void **out);
@@ -341,9 +346,9 @@ struct cTSPersistSystemDroppedAdapters {
     static uint32_t __fastcall GetPackedFileGroup(cITSPersistSystem *face, void *, uint32_t group);
     static void __fastcall ReopenSegmentsForPath(cITSPersistSystem *face, void *, void *path);
     static uint8_t __fastcall HasSegmentForFile(cITSPersistSystem *face, void *, void *name, void *path, uint32_t mode);
-    static uint8_t __fastcall vf53(cIGZPersistResourceManager *face, void *, uint32_t a1, void *a2, void *a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7);
+    static uint8_t __fastcall LoadResourceFromSegment(cIGZPersistResourceManager *face, void *, uint32_t a1, void *a2, void *a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7);
     static void __fastcall RemoveSegmentsWithPrefix(cTSPersistSystem *face, void *, void *prefix);
-    static void __fastcall NoteResourceChange(cITSPersistSystem *face, void *, uint32_t group, uint32_t key, uint32_t a3);
+    static void __fastcall NoteResourceChange(cITSPersistSystem *face, void *, uint32_t group, const cGZPersistResourceKey *key, const cIGZVariant *record);
     static void __fastcall StartBackgroundOpen(cITSPersistSystem *face, void *);
     static uint32_t __fastcall GetGroupIdForNameChars(cITSPersistSystem *face, void *, const char *name);
     static uint32_t __fastcall GetGroupIdForFileName(cITSPersistSystem *face, void *, void *segment);
@@ -361,15 +366,15 @@ struct cTSPersistSystemDroppedAdapters {
     static uint8_t __fastcall CopyResource(cITSPersistSystem *face, void *, const void *key, void *source, const void *newKey, void *target);
     static uint8_t __fastcall CopySegmentResources(cITSPersistSystem *face, void *, void *target, void *source, void *mapper, void *filter);
     static uint8_t __fastcall IsSegmentWritable(cITSPersistSystem *face, void *, void *segment);
-    static uint8_t __fastcall vf28(cIGZPersistResourceManager *face, void *, void *segment);
-    static uint8_t __fastcall vf30(cIGZPersistResourceManager *face, void *, void *segment);
+    static uint8_t __fastcall AddSegmentToFront(cIGZPersistResourceManager *face, void *, void *segment);
+    static uint8_t __fastcall RemoveSegment(cIGZPersistResourceManager *face, void *, void *segment);
     static uint8_t __fastcall DeleteGroupFiles(cITSPersistSystem *face, void *, uint32_t group, uint32_t onlyUnused);
     static uint8_t __fastcall CommitSegmentsWithBackup(cITSPersistSystem *face, void *, void *const *segments, uint32_t guardLowDiskSpace);
     static uint8_t __fastcall AddPackageFile(cITSPersistSystem *face, void *, cIGZString *path);
     static uint8_t __fastcall SetResourceName(cITSPersistSystem *face, void *, void *segment, const uint32_t *key, cIGZString *name);
     static uint8_t __fastcall GetResourceName(cITSPersistSystem *face, void *, void *segment, const uint32_t *key, cIGZString **out);
     static uint8_t __fastcall GetCachedResource(cITSPersistSystem *face, void *, uint32_t group, const uint32_t *key, void **out);
-    static uint8_t __fastcall vf39(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t record, uint32_t mode);
+    static uint8_t __fastcall OpenRecord(cIGZPersistResourceManager *face, void *, uint32_t key, uint32_t record, uint32_t mode);
 };
 #define PSX(Name) psrva::Name, static_cast<decltype(&cTSPersistSystemDroppedAdapters::Name)>(nullptr)
 

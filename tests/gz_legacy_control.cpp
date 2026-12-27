@@ -236,6 +236,8 @@ void BuildFakes(uint32_t seed)
         RawArgs<0, 0x1>::Wrap(gWorld[i].f);  // QueryInterface: the iid
         RawArgs<82, 0x1>::Wrap(gWorld[i].f); // IsFlagSet: the flag
         gWorld[i].flags |= (rng() % 3 == 0) ? 0x800000 : 0;
+        // Activate, InsertChild, RemoveChild: the control discards the answer, so either one must do.
+        for (unsigned slot : {4u, 19u, 20u}) gWorld[i].f.Returns(slot, (seed + i) % 2);
     }
     gHost.Reset<fx_slots::cIGZWin>(400);
     for (unsigned i = 1; i < kWindows; ++i)

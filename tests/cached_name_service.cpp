@@ -45,7 +45,7 @@ DIFF_TEST(CachedNameService_20de26, 0x20de26)
     Fake service{serviceVtable, 100}, cached{answerVtable, 101}, answers[2] = {{answerVtable, 102}, {answerVtable, 103}};
     using Getter = void *(__cdecl *)();
     const Getter original = ctx.Original<Getter>(0x20de26);
-    const Getter ours = &CachedServiceGetter<kCache, 0x441e5070, 0x54b7d5>;
+    const Getter ours = &CachedServiceGetter<ts2_rva_10cc2dc, 0x441e5070, 0x54b7d5>;
     void *const savedCache = *ctx.image.At<void *>(kCache);
     void *const savedService = *ctx.image.At<void *>(kServiceGlobal);
     for (Fake *cache : {static_cast<Fake *>(nullptr), &cached}) {

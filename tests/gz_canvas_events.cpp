@@ -3,7 +3,8 @@
 // - CanvasEvents_GameSlots: the slot bodies each class has to itself, hooked on the game's vtables
 //   (cCanvasEventsAdapters), against the originals, on objects with the game's vtable and seeded fields: the results,
 //   the object's bytes, the destination's bytes (a guard word past it), and for the deleting destructors the freed
-//   block (the game's delete 0x824624 stood in on both sides by a recorder).
+//   block (the game's delete 0x824624 stood in on both sides by a recorder). Vtable words compare as pairs
+//   (tests/vt_pairs.h): our destructors leave our header's table, our copies carry our class's.
 // - CanvasEvents_OurSlots: our classes (our vtables) against the game's vtables (every slot, the folded ones included),
 //   on the same fields: what each slot answers or builds.
 // The copies' results are not compared: the originals are void (eax holds the last word copied, e.g. 0x155900
@@ -12,6 +13,7 @@
 #include "code_patch.h"
 #include "difftest.h"
 #include "free_recorder.h" // difftest::AllocationCounter
+#include "vt_pairs.h"
 
 #include "game/game.h"
 #include "gz/cCanvasEvents.h"
@@ -151,9 +153,10 @@ DIFF_TEST(CanvasEvents_GameSlots, 0x155900)
                     } else {
                         ra = Word(Thiscall<void *>(s.own[0], ctx, a, flags)) == Word(a);
                         rb = Word(Fastcall<void *>(s.adapter[0], b, flags)) == Word(b);
-                        uint32_t header = Word(GameAddress<void>(kHeaderVTable)), left = 0;
-                        std::memcpy(&left, b, 4);
-                        if (left != header) ctx.Fail("%s slot 0 round %u: ours left vtable %08x", s.name, round, left);
+                        if (!vtpair::IsTableOf(vtpair::WordAt(a), vtpair::Side::Original, kHeaderVTable) ||
+                            !vtpair::IsTableOf(vtpair::WordAt(b), vtpair::Side::Ours, kHeaderVTable))
+                            ctx.Fail("%s slot 0 round %u: vtables left %08x / %08x", s.name, round, vtpair::WordAt(a),
+                                     vtpair::WordAt(b));
                     }
                     break;
                 }
@@ -180,10 +183,9 @@ DIFF_TEST(CanvasEvents_GameSlots, 0x155900)
                     break;
                 }
                 if (ra != rb) ctx.Fail("%s slot %u round %u: result %08x / %08x", s.name, slot, round, ra, rb);
-                if (std::memcmp(a, b, kRoom) != 0) ctx.Fail("%s slot %u round %u: the object differs", s.name, slot, round);
-                if (std::memcmp(da, db, kRoom) != 0) {
-                    size_t at = 0;
-                    while (da[at] == db[at]) ++at;
+                if (vtpair::FirstDiffBytes(a, b, kRoom) != kRoom)
+                    ctx.Fail("%s slot %u round %u: the object differs", s.name, slot, round);
+                if (const size_t at = vtpair::FirstDiffBytes(da, db, kRoom); at != kRoom) {
                     ctx.Fail("%s slot %u round %u: the destination differs at %zu (%02x / %02x)", s.name, slot, round, at, da[at],
                              db[at]);
                 }
@@ -196,7 +198,7 @@ DIFF_TEST(CanvasEvents_GameSlots, 0x155900)
 namespace {
 
 // One of our events built from a game object's fields.
-nGZEvent::cIEventBody *Ours(const Spec &s, const uint8_t *f, void *memory)
+nGZEvent::cIEventHeader *Ours(const Spec &s, const uint8_t *f, void *memory)
 {
     auto w = [&](size_t at) {
         int32_t v;
@@ -244,8 +246,8 @@ DIFF_TEST(CanvasEvents_OurSlots, 0x1576d0)
             std::memset(from, 0, kRoom);
             std::memcpy(from, &vt, 4);
             Seed(gen, s, from);
-            nGZEvent::cIEventBody *const ours = Ours(s, game, oursMemory);
-            nGZEvent::cIEventBody *const oursSource = Ours(s, from, oursFrom);
+            nGZEvent::cIEventHeader *const ours = Ours(s, game, oursMemory);
+            nGZEvent::cIEventHeader *const oursSource = Ours(s, from, oursFrom);
             // 3, 4, 5: the type and sizes.
             for (unsigned slot = 3; slot <= 5; ++slot) {
                 const uint32_t x = Slot<uint32_t>(game, slot), y = Slot<uint32_t>(ours, slot);
@@ -269,7 +271,7 @@ DIFF_TEST(CanvasEvents_OurSlots, 0x1576d0)
                 alignas(8) uint8_t g[kRoom];
                 std::memcpy(g, game, kRoom);
                 Slot<void>(g, slot, static_cast<const void *>(from));
-                Slot<void *>(ours, slot, static_cast<const nGZEvent::cIEventBody *>(oursSource));
+                Slot<void *>(ours, slot, static_cast<const nGZEvent::cIEventHeader *>(oursSource));
                 if (Fields(s, g) != Fields(s, reinterpret_cast<uint8_t *>(ours)))
                     ctx.Fail("%s slot %u round %u: the copies differ", s.name, slot, round);
                 Ours(s, game, oursMemory); // back to the first fields

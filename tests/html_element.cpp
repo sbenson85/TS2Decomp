@@ -1,6 +1,7 @@
 // Differential tests for cHTMLElement's hit test (slot 7) and the rectangle test it calls (src/ui/cHTMLElement.h).
 #include "difftest.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
 #include "ui/cHTMLElement.h"
 
 #include <new>
@@ -68,14 +69,16 @@ DIFF_TEST(HTMLElement_DeletingDestructor, 0x97e660)
         for (int side = 0; side < 2; ++side) {
             difftest::FreeRecorder rec;
             results[side] = side == 0 ? orig(blocks[side], flags)
-                                      : reinterpret_cast<cHTMLElement *>(blocks[side])->DeletingDestructor(flags);
+                                      : cHTMLElementAdapters::DeletingDestructor(
+                                            reinterpret_cast<cHTMLElement *>(blocks[side]), nullptr, flags);
             rec.Stop();
             freed[side] = rec.Freed(blocks[side]);
             frees[side] = rec.Count();
         }
         ++ctx.cases;
         bool same = results[0] == blocks[0] && results[1] == blocks[1] && freed[0] == freed[1] && frees[0] == frees[1];
-        if (same && !freed[0]) same = std::memcmp(blocks[0], blocks[1], 0x1c) == 0;
+        // Narrowing (docs/verification.md): vtpair::SameBytes compares paired vtables at word 0 (0xe5bf9c).
+        if (same && !freed[0]) same = vtpair::SameBytes(blocks[0], blocks[1], 0x1c);
         if (!same) ctx.Fail("flags 0x%x: original freed %d (%zu frees), ours freed %d (%zu frees)", flags, freed[0], frees[0], freed[1], frees[1]);
         for (int side = 0; side < 2; ++side)
             if (!freed[side]) ::operator delete(blocks[side]);
@@ -130,8 +133,11 @@ DIFF_TEST(HTMLElement_HitTest, 0x9892c0)
             gAcceptsEax = acceptsEax;
             if (side == 0)
                 results[side] = orig(o, &outs[side], x, y);
-            else
-                results[side] = reinterpret_cast<cHTMLElement *>(o)->HitTest(reinterpret_cast<cHTMLElement **>(&outs[side]), x, y);
+            else {
+                auto *outElem = static_cast<cHTMLElement *>(outs[side]);
+                results[side] = reinterpret_cast<cHTMLElement *>(o)->cHTMLElement::HitTest(&outElem, x, y);
+                outs[side] = outElem;
+            }
             accepts[side] = gAccepts;
             selves[side] = gAcceptsSelf == o;
         }

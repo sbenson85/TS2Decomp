@@ -19,6 +19,7 @@
 // other test calls (folded bodies, the faces' AddRef/Release thunks, cRZUnknown's own slots), NeighborhoodInfo_Adapters the
 // RVA hooks' entry points on a record built by the original constructor, with a trap in the slot each adapter forwards to.
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_recorder.h"
 #include "game/game.h"
 #include "ts/cTSNeighborhoodInfo.h"
@@ -247,7 +248,7 @@ uint32_t Slot23Manager(SObj *self, uint32_t *) { return self->value[0] ? uint32_
 // ---- the record's vtables ----
 // Faces in RTTI order: offset, slot count, the game's vtable.
 constexpr unsigned kFaces = 5;
-constexpr unsigned kFaceOffset[kFaces] = {0, nhinfo::kSerialFace, nhinfo::kPersistFace, nhinfo::kDescribeFace, nhinfo::kUnknownFace};
+constexpr unsigned kFaceOffset[kFaces] = {0, nhinfo::kSerialFace, nhinfo::kPersistFace, nhinfo::kDescribeFace, nhinfo::kGZUnknownFace};
 constexpr unsigned kFaceSlots[kFaces] = {34, 6, 12, 5, 6};
 constexpr uint32_t kGameVT[kFaces] = {Info::kOriginalVTable, Info::kOriginalSerialVTable, Info::kOriginalPersistVTable,
                                       Info::kOriginalDescribeVTable, Info::kOriginalUnknownVTable};
@@ -416,7 +417,7 @@ void Build(difftest::Context &ctx, uint32_t seed, int side)
     static const int32_t categories[] = {0, 1, 2, 10, 12, 13, 13, 14, 15, 16, 16, 17, 0x7fffffff, -1};
     n->mCategory = r() % 5 ? categories[r() % (sizeof(categories) / 4)] : int32_t(r());
     n->mKind = r() % 4 ? r() % 10 : r();
-    n->mFieldAC = r() % 3 ? r() % 0x14 : r();
+    n->mShownAtNight = r() % 3 ? r() % 0x14 : r();
     uint32_t *key = &n->mKey.type;
     for (int i = 0; i < 4; ++i) key[i] = r() % 4 ? r() % 100 : r();
     if (r() % 5 == 0) n->mKey = {};
@@ -447,7 +448,7 @@ void CaptureObject(Blob &b, const uint8_t *bytes, int side)
     for (unsigned f = 0; f < kFaces; ++f) b.push_back(VtWord(side, f, w[kFaceOffset[f] / 4]));
     b.push_back(w[5]); // the cRZUnknown count
     for (const cRZString *s : {&o->mName, &o->mDescription, &o->mFilePrefix, &o->mTextD}) {
-        b.push_back(uint32_t(reinterpret_cast<const uint32_t &>(s->mVTable)));
+        b.push_back(uint32_t(reinterpret_cast<uintptr_t>(s->mVTable)));
         b.push_back(uint32_t(s->mString.size()));
         b.push_back(uint32_t(s->mString.capacity()));
         b.push_back(s->mRefCount);
@@ -471,8 +472,7 @@ void Capture(Blob &b, const uint8_t *object, int side, bool alive = true)
 bool Same(difftest::Context &ctx, const Blob &a, const Blob &b, const char *what, uint32_t seed)
 {
     ++ctx.cases;
-    size_t at = 0;
-    while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+    size_t at = vtpair::FirstDiff(a, b);
     if (at == a.size() && at == b.size()) return true;
     ctx.Fail("%s seed %u differs at word %zu (original %x, replacement %x; sizes %zu/%zu)", what, seed, at,
         at < a.size() ? a[at] : 0xdeadbeef, at < b.size() ? b[at] : 0xdeadbeef, a.size(), b.size());
@@ -578,7 +578,7 @@ DIFF_TEST(NeighborhoodInfo_Construct, 0x4a6350)
     if (reinterpret_cast<uint8_t *>(static_cast<cIGZSerializable *>(p)) != probe + nhinfo::kSerialFace ||
         reinterpret_cast<uint8_t *>(static_cast<cIGZPersistResource *>(p)) != probe + nhinfo::kPersistFace ||
         reinterpret_cast<uint8_t *>(static_cast<cIGZSelfDescribing *>(p)) != probe + nhinfo::kDescribeFace ||
-        reinterpret_cast<uint8_t *>(static_cast<rz::cRZUnknown *>(p)) != probe + nhinfo::kUnknownFace)
+        reinterpret_cast<uint8_t *>(static_cast<rz::cRZUnknown *>(p)) != probe + nhinfo::kGZUnknownFace)
         ctx.Fail("face offsets");
     for (uint32_t seed = 0; seed < 8; ++seed) {
         Blob blobs[2];

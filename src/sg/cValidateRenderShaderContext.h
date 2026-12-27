@@ -43,8 +43,8 @@ public:
     // 8 (0xac4740): `context` is the render shader context's key, three words: words 0 and 1 hold 13 four-bit light
     // counts, running totals by light type; word 2 holds the flags (bits 0-3), the vertex format id (4-10), the viewer
     // render type (11-14), the transform count (15-21) and the morph channel count (22-27). Each requirement checked in
-    // that order (a report line for the first failure when `report`'s low byte is set), then the template's hash.
-    bool Init(void *caps, void *context, void *table, void *report) override;
+    // that order (a report line for the first failure when `report` is set), then the template's hash.
+    bool Init(nGZGraphic4::cIDeviceEnum *caps, const nGZSceneGraph::ShaderKey *key, bool hardware, bool report) override;
 
     void AddVertexElement(uint32_t usage, uint8_t index, uint8_t mode) override; // 14 (0xabeb40)
     void SetFlag(uint32_t flag, int32_t mode) override { mFlags[flag] = mode; }   // 15 (0xabeac0; eax-ignored: the index register left over, a setter)

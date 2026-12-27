@@ -907,6 +907,18 @@ class GameAddressUses(unittest.TestCase):
         self.assertEqual(uses.get(0xd00060), [("src/c/Rec.cpp", 2)])
         self.assertEqual(uses.get(0xd00070), [("src/c/Rec.cpp", 3)])
 
+    def test_constant_aliases_resolve_to_target(self):
+        db = C.Db.__new__(C.Db)
+        db.sources = {
+            "src/a/Stream.h": "class Stream { static constexpr uint32_t kVTable = 0xd00100; };\n"
+                              "struct StreamLayout { static constexpr uint32_t kVTable = Stream::kVTable; };\n",
+            "src/b/Other.h": "class Other { static constexpr uint32_t kVTable = 0xd00200; };\n",
+            "src/a/Use.cpp": "void f() { auto p = GameAddress(StreamLayout::kVTable); }\n",
+        }
+        uses = db._game_address_uses()
+        self.assertEqual(uses.get(0xd00100), [("src/a/Use.cpp", 1)])
+        self.assertNotIn(0xd00200, uses)
+
 
 class Traps(unittest.TestCase):
     def test_parse(self):
@@ -958,6 +970,20 @@ class Traps(unittest.TestCase):
         db.status[T]["trap"] = "Hooks.A=1"
         [row] = C.trap_rows(db, img)
         self.assertEqual(len(row), 7)
+
+    def test_destructor_key_differs_from_constructor(self):
+        keys = C.unique_trap_keys([(0x10, "n_Pool_Pool", "n::Pool::Pool"), (0x20, "n_Pool_Pool", "n::Pool::~Pool"),
+                                   (0x30, "n_Pool_Pool", "n::Pool::~Pool"), (0x40, "Other", "Other"),
+                                   (0x50, "X_X", "X::~X"), (0x60, "F", "F (int)"), (0x70, "F", "F (char)")])
+        self.assertEqual(keys, {0x10: "n_Pool_Pool", 0x20: "n_Pool_Pool_dtor", 0x30: "n_Pool_Pool_dtor_30",
+                                0x40: "Other", 0x50: "X_X",  # a destructor no other trap shares a key with: unchanged
+                                0x60: "F", 0x70: "F"})  # other clashes stay (the log line gives the rva; table churn)
+
+    def test_rows_name_the_destructor(self):
+        img = make_image()
+        db = make_db(status={0x1000: callers_entry(0x1000, name="n::Pool::Pool"),
+                             0x1008: callers_entry(0x1008, name="n::Pool::~Pool (deleting)")})
+        self.assertEqual([r[1] for r in C.trap_rows(db, img)], ["n_Pool_Pool", "n_Pool_Pool_dtor"])
 
 
 class StatusCheck(unittest.TestCase):
@@ -1165,6 +1191,112 @@ class BinaryScan(unittest.TestCase):
         self.assertEqual([h[0] for h in hits[gb + 0x2000]], [0x402004, 0x40202c])  # the table row (data); the CRC
         self.assertEqual([h[0] for h in hits[gb + T]], [0x401031])
 
+    def test_address_of_ours_is_not_an_rva(self):
+        """Our fixed image's own addresses can equal game RVAs: a hit the object file relocates is the linker's value
+        (std::ctype<char>::id at 0xd9bf80 read as cDraw2D's vtable, 2026-11-25). A literal with no relocation stays."""
+        import ourrefs
+        with tempfile.TemporaryDirectory() as tmp:
+            objdir = C.Path(tmp) / "CMakeFiles" / "ts2core.dir" / "Release" / "src"
+            objdir.mkdir(parents=True)
+            # One .text section, one DIR32 relocation at offset 0x11; "Fn" defined twice (as MSVC does for a static's
+            # initialiser stub and atexit destructor): the second, at 0x10, is the one whose operand is relocated.
+            sec = struct.pack("<8sIIIIIIHHI", b".text", 0, 0, 0x20, 0, 20 + 40, 0, 1, 0, 0x60500020)
+            rel = struct.pack("<IIH", 0x11, 0, 6)
+            syms = b"".join(struct.pack("<8sIhHBB", b"Fn", v, 1, 0x20, 3, 0) for v in (0x30, 0x10))
+            hdr = struct.pack("<HHIIIHH", 0x14c, 1, 0, 20 + 40 + 10, 2, 0, 0)
+            (objdir / "a.obj").write_bytes(hdr + sec + rel + syms + struct.pack("<I", 4))
+            b = ourrefs.Binary.__new__(ourrefs.Binary)
+            b.exe, b.base, b.end = C.Path(tmp) / "Release" / "ts2host.exe", 0x400000, 0x500000
+            b.relocs = ourrefs.ObjectRelocs(b.exe)
+            code = bytearray(b"\xcc" * 0x20)
+            code[0x00:0x05] = b"\x68" + struct.pack("<I", 0x402000)   # 401000 Lit: push 0x402000, a literal
+            code[0x10:0x15] = b"\x68" + struct.pack("<I", 0x402000)   # 401010 Fn: push offset ours (relocated)
+            b.sections = [(".text", 0x401000, True, bytes(code))]
+            b.symbols = [(0x401000, "Lit", "ts2core:a.obj"), (0x401010, "Fn", "ts2core:a.obj"),
+                         (0x401010, "_AN_Fn", "ts2core:a.obj")]
+            b._starts = [s[0] for s in b.symbols]
+            b._decoded = {}
+            self.assertEqual([h[0] for h in b.scan({0x402000})[0x402000]], [0x401001])
+            self.assertFalse(b.relocs.relocated("ts2core:b.obj", "Fn", 1))  # no such object: the hit would stay
+            self.assertFalse(b.relocs.relocated("other:a.obj", "Fn", 1))    # the library names the build directory
+
+    def test_vtable_rtti_slot_minus_one_relocation_is_dropped(self):
+        # MSVC puts a vtable's RTTI CompleteObjectLocator pointer at offset 0 of its COMDAT with a DIR32 relocation,
+        # while the ??_7 symbol starts at offset +4; symbol_at(vtable - 4) returns the preceding map symbol.
+        import ourrefs
+        with tempfile.TemporaryDirectory() as d:
+            obj = C.Path(d) / "CMakeFiles/ts2core.dir/Release/vt.obj"
+            obj.parent.mkdir(parents=True)
+            name = b"??_7Foo@@6B@\0"
+            sec = struct.pack("<8sIIIIIIHHI", b".rdata", 0, 0, 0x20, 0, 20 + 40, 0, 1, 0, 0x40000040)
+            rel = struct.pack("<IIH", 0, 0, 6)  # DIR32 at offset 0 of COMDAT (??_7Foo - 4)
+            sym = struct.pack("<IIiHHBB", 0, 4, 4, 1, 0, 2, 0)  # strtab offset 4, value +4, section 1
+            hdr = struct.pack("<HHIIIHH", 0x14c, 1, 0, 20 + 40 + 10, 1, 0, 0)
+            obj.write_bytes(hdr + sec + rel + sym + struct.pack("<I", 4 + len(name)) + name)
+            b = ourrefs.Binary.__new__(ourrefs.Binary)
+            b.exe, b.base, b.end = C.Path(d) / "Release/ts2host.exe", 0x400000, 0xf88000
+            b.relocs = ourrefs.ObjectRelocs(b.exe)
+            data = bytearray(0x20)
+            data[0x08:0x0c] = struct.pack("<I", 0xd9d484)  # relocated RTTI pointer at ??_7Foo - 4 (0xd38930)
+            data[0x14:0x18] = struct.pack("<I", 0xd9d484)  # unrelocated literal inside ??_7Foo (0xd3893c)
+            b.sections = [(".rdata", 0xd38928, False, bytes(data))]
+            b.symbols = [(0xd38928, "PrevSym", "ts2core:other.obj"), (0xd38934, "??_7Foo@@6B@", "ts2core:vt.obj")]
+            b._starts = [s[0] for s in b.symbols]
+            b._decoded = {}
+            self.assertEqual([h[0] for h in b.scan({0xd9d484})[0xd9d484]], [0xd3893c])
+
+    def test_pe_metadata_ranges_are_dropped(self):
+        # Linker-synthesised PE debug payloads (e.g. POGO section table) and volatile metadata hold RVAs inside our own
+        # image without COFF relocations; an aligned RVA inside pe_metadata is dropped while one outside still counts.
+        import ourrefs
+        b = ourrefs.Binary.__new__(ourrefs.Binary)
+        b.exe, b.base, b.end = C.Path("ts2host.exe"), 0x400000, 0x1000000
+        data = bytearray(0x40)
+        data[0x08:0x0c] = struct.pack("<I", 0xd9e000)  # inside PE debug payload (POGO .rsrc$01 RVA)
+        data[0x28:0x2c] = struct.pack("<I", 0xd9e000)  # outside PE metadata: real table entry
+        b.sections = [(".rdata", 0xf9a380, False, bytes(data))]
+        b.symbols = [(0xf99310, "___volatile_metadata", "<linker-defined>"),
+                     (0xf9a3a0, "?kRealTable@@3QBIB", "ts2core:a.obj")]
+        b._starts = [s[0] for s in b.symbols]
+        b._decoded = {}
+        b.pe_metadata = [(0xf99fa0, 0xf9a3a0)]
+        self.assertEqual([h[0] for h in b.scan({0xd9e000})[0xd9e000]], [0xf9a3a8])
+
+    def test_dll_import_thunks_are_dropped(self):
+        # Linker-synthesised DLL import jump stubs (e.g. kernel32:KERNEL32.dll _RtlUnwind@16 `ff 25 <iat_va>`) hold our
+        # own IAT slot VA, which can collide with Sims2EP9.exe vtables (lane 261223e).
+        import ourrefs
+        b = ourrefs.Binary.__new__(ourrefs.Binary)
+        b.exe, b.base, b.end = C.Path("ts2host.exe"), 0x400000, 0x1000000
+        # ff 25 f8 82 da 00 = jmp dword ptr [0x00da82f8]
+        code = b"\xff\x25" + struct.pack("<I", 0xda82f8) + b"\x90\x90"
+        b.sections = [(".text", 0xd90758, True, code)]
+        b.symbols = [(0xd90758, "_RtlUnwind@16", "kernel32:KERNEL32.dll")]
+        b._starts = [0xd90758]
+        b._decoded = {}
+        b._detail = None
+        b.pe_metadata = []
+        self.assertEqual(b.scan({0xda82f8}), {})
+
+    def test_pe_import_and_iat_tables_in_metadata(self):
+        # Linker-synthesised IAT and Import Lookup Table (OriginalFirstThunk) entries hold hint/name RVAs in our own
+        # image that can collide with Sims2EP9.exe vtable RVAs as ts2host.exe grows (lanes 261223j/261223k).
+        import ourrefs
+        import tsdb
+        exe = tsdb.ROOT / "build" / "Release" / "ts2host.exe"
+        if not exe.is_file():
+            self.skipTest("no built ts2host.exe")
+        b = ourrefs.Binary(exe)
+        import pefile
+        pe = pefile.PE(str(exe), fast_load=True)
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        for imp in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ()):
+            for rva in (imp.struct.OriginalFirstThunk, imp.struct.FirstThunk):
+                if rva:
+                    va = b.base + rva
+                    self.assertTrue(any(lo <= va < hi for lo, hi in b.pe_metadata),
+                                    f"import table {hex(va)} missing from pe_metadata")
+
     def test_vtable_held_by_our_build_is_open(self):
         db = make_db(hooked={0x1030}, binary=make_binary())
         r = rows(C.Checker(make_image(), db).verdict(T))
@@ -1187,6 +1319,28 @@ class BinaryScan(unittest.TestCase):
         db = make_db(hooked={0x1030}, binary=b, vtables=[(0x2000, 0x2008, "cThing")])
         self.assertIn(0x2000, db.vtable_uses)
         self.assertFalse(rows(C.Checker(make_image(), db).verdict(T))["abs:0x2000"]["covered"])
+
+    def test_a_jump_table_s_entries_are_read_from_its_label(self):
+        """cTSLoadNeighborhoodController: a switch's table at 0xa03729 ($LN168) seemed to hold 0x319300 at 0xa0372c, the
+        last byte of one entry and three of the next."""
+        import ourrefs
+        entry = struct.pack("<I", 0x401020)
+
+        def uses(label, words):
+            """The vtable uses of a build whose only code bytes are `words` from `label` on."""
+            b = make_binary()
+            code = bytearray(b"\xcc" * 0x40)
+            code[label - 0x401000:label - 0x401000 + len(words)] = words
+            b.sections = [(".text", 0x401000, True, bytes(code)), (".rdata", 0x402000, False, b"\0" * 0x30)]
+            b.symbols = [(0x401000, "?Fn@@YAXXZ", "ts2core:a.obj"), (label, "$LN168", "ts2core:a.obj")]
+            b._starts = [s[0] for s in b.symbols]
+            b.operand_check = lambda *_: True  # what the table's bytes decode to as instructions is chance
+            return 0x2000 in make_db(binary=b).vtable_uses
+
+        straddling = b"\x11\x11\x11" + struct.pack("<I", ourrefs.game_base() + 0x2000) + b"\x22"  # over two entries
+        for label in (0x401010, 0x401011, 0x401012, 0x401013):  # 0x401011: the match itself is aligned, as at 0xa0372c
+            self.assertFalse(uses(label, straddling), hex(label))
+            self.assertTrue(uses(label, entry + struct.pack("<I", ourrefs.game_base() + 0x2000)), hex(label))
 
     def test_a_hook_rows_crc_is_not_a_reference(self):
         # COMDirectors_ResourceW32_Get's CRC 0xa0dcc66c lies in cTSNeighborManager's vtable 0xdcc5e4: before this rule

@@ -1,128 +1,152 @@
 #pragma once
-#include "gz/cGZDBSegmentPackedFile.h" // GZServiceAllocator
+#include "gz/cIGZPersistCacheStrategy.h"
+#include "gz/cIGZPersistResource.h"
+#include "gz/cIGZPersistResourceKeyFilter.h"
+#include "gz/cIGZPersistResourceKeyList.h"
+#include "rz/cRZRefCount.h"
 #include "ts/PersistKey.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <unordered_map>
-#include <vector>
 
-// cTSPersistCacheStrategyGenerational, a resource cache eviction strategy (cIGZPersistCacheStrategy,
-// cIGZUnknown and cRZRefCountMT bases). RVAs are 1.18.0.187.
+// cTSPersistCacheStrategyGenerational, the resource cache strategy with four generations (cIGZPersistCacheStrategy and
+// cRZRefCountMT bases; 0x78 bytes). cTSPersistSystem::Init makes them. RVAs are 1.18.0.187.
 //
-// Subobjects of the object (offsets from the object at +0):
-//   +0x000  primary vtable 0xda7364 (24 slots)
-//   +0x004  cRZRefCountMT subobject, vtable 0xda73c8 (3 slots). Its refcount is at +0x008.
-//
-// Fields read or written by the functions reimplemented here (offsets from the object):
-//   +0x04c  object P. vf11 calls its slot 3 (no null check when P is set; null P means "yes").
-//   +0x050  uint32 counter, incremented by vf17.
-//   +0x05c  pointer to a config table T (set by vf21, read by vf22):
-//             T+0x04  uint32, the third argument of the slot 23 call made by vf22
-//             T+0x08..T+0x14  uint32 limits[4] for the four generation counters
-//   +0x060..+0x06c  uint32 counters[4] (generations), used by vf22.
-//   +0x070  byte flag, read by vf14.
-//
-// vf4, vf17 and vf22 call slot 23 (Evict) and slot 18 (Clear) through the object's vtable, as the original does.
-class cTSPersistCacheStrategyGenerational {
+// Standalone shape: our own vtables (the game's are 0xda7364, 24 slots, and 0xda73c8 for the base at +4), installed by
+// our constructor (the game's 0x1fb300).
+class cTSPersistCacheStrategyGenerational : public cIGZPersistCacheStrategy, public cRZRefCountMT {
 public:
     static constexpr uint32_t kVTable = 0xda7364;
     static constexpr uint32_t kSubVTable = 0xda73c8;
+    static constexpr uint32_t kObjectSize = 0x78;
+    static const void *OwnVTable();
+    static const void *OwnSubVTable();
 
-    // Slot 2 (IUnknown Release), 0x1fc090: `add ecx, 4` then a jump to cRZRefCountMT::Release on the
-    // subobject at +4. Returns the count the subobject's Release returns.
-    uint32_t Release();
-
-    // Slot 4, 0x1fc140: calls its slot 23 with (4, 1, -1), then tail-jumps to its slot 18 (no
-    // arguments). Returns slot 18's eax unchanged.
-    uint32_t vf4();
-
-    // Slot 11, 0x1fb790: one argument (ret 4). If the object at +0x4c is null returns 1;
-    // otherwise returns 1 if P's slot 3 (given the argument) returned nonzero in al, else 0. Only al
-    // is defined.
-    uint8_t vf11(uint32_t a);
-
-    // Slot 14, 0x1fc040: one unused argument (ret 4). If the byte at +0x70 is nonzero calls its slot
-    // 22 with 0. Returns 1 in al either way.
-    uint8_t vf14(uint32_t unused);
-
-    // Slot 17, 0x1fb830: no arguments. Increments the counter at +0x50, then calls its slot 23 with
-    // (4, 1, -1) up to eight times, stopping at the first call that returns zero in al. Returns al =
-    // (at least one call returned nonzero). Only al is defined: the upper bits of eax hold the last
-    // slot 23 result.
-    uint8_t vf17();
-
-    // Slot 21, 0x1fc0a0: one argument (ret 4). Sets the config-table pointer at +0x5c to one of three
-    // static tables when the argument is 0, 1 or 2 (ignored otherwise).
-    void vf21(uint32_t which);
-
-    // Slot 22, 0x1fbd90: one argument (ret 4) whose low byte is the "force" flag (only al is tested).
-    // Advances the generation counters: each counter is incremented, and counters that reach their
-    // limit (and counter 0 when the flag is set) are reset to zero, moving on to the next. The
-    // first counter that is not reset stops the scan, and slot 23 is called with (level, 0, T+4)
-    // where level is that counter's index plus one (5 if all four were reset). Returns eax of that
-    // slot 23 call unchanged.
-    uint32_t vf22(uint32_t force);
-
-    // ---- The cache itself (lane NN) ----
-    //
-    // Four generations, each a std::list of entries (+0x0c + 8 * g: head, size; nodes 0x14 bytes), and an index from
-    // resource key to the entry's list node: a std::unordered_map (+0x2c, 0x20 bytes; nodes 0x1c: links, key, node
-    // pointer). Both are MSVC 14.40 containers as the game's (the same code: list splice and erase 0x1fc360, map erase
-    // 0x1fb250, rehash 0x1fc260, insert 0x1fc200, clear 0x1fc2f0 are its library instantiations), so the fields are
-    // used as those types.
-    using Key = PersistKey; // ts/PersistKey.h: the hash is the sum of the four words, not noexcept
+    // The key hash is the sum of the four words, not noexcept (ts/PersistKey.h).
+    using Key = PersistKey;
     struct Entry {
-        void *mResource;      // +0 counted; slot 11 its use count, slot 3 its key
-        uint8_t mGeneration;  // +4 the list it is in
-        uint8_t mAge;         // +5 evictions survived in this generation (promoted at the table's threshold)
-        uint8_t mRecent;      // +6 used since its stamp was last set
-        uint8_t mPad;         // +7 (Add leaves an uninitialised byte here)
-        uint32_t mStamp;      // +8 the tick it was last used
+        cIGZPersistResource *mResource; // +0 counted
+        uint8_t mGeneration;            // +4 the list it is in
+        uint8_t mAge;                   // +5 evictions survived in this generation
+        uint8_t mRecent;                // +6 used since its stamp was last set
+        uint32_t mStamp;                // +8 the tick it was last used
     };
+    // MSVC 14.40 containers, as the game's: its list splice and erase 0x1fc360, map erase 0x1fb250, rehash 0x1fc260,
+    // insert 0x1fc200 and clear 0x1fc2f0 are their library instantiations.
     using Generation = std::list<Entry>;
     using Index = std::unordered_map<Key, Generation::iterator, PersistKeyHash, PersistKeyEqual>;
-    // The callers' key lists: vectors on the allocator service (the game's growth 0x1d1370 allocates through it).
-    using KeyList = std::vector<Key, GZServiceAllocator<Key>>;
 
-    Generation &Gen(uint32_t g) { return *reinterpret_cast<Generation *>(reinterpret_cast<uintptr_t>(this) + 0x0c + 8 * g); }
-    Index &Map() { return *reinterpret_cast<Index *>(reinterpret_cast<uintptr_t>(this) + 0x2c); }
+    // An eviction profile, chosen by SetProfile.
+    struct Profile {
+        uint32_t mMinimumAge;      // +0x00 ticks an unused entry survives an unforced eviction
+        uint32_t mBudget;          // +0x04 entries per generation that AdvanceCounters has Evict walk
+        uint32_t mPeriods[4];      // +0x08 calls of AdvanceCounters before each counter wraps
+        uint32_t mPromoteAfter[4]; // +0x18 evictions survived before moving to the next generation (low byte)
+    };
 
-    // Slot 7, 0x1fbf00 (ret 8): Get(key, out). An indexed entry with a resource is touched (stamp = tick, recent),
-    // moved to the back of its generation, and its resource handed out AddRef'd: returns true (al;
-    // the rest of eax is not defined, as for Add and Remove). An entry without one is
-    // dropped (list, count, index): returns false, as for a key not indexed.
-    bool Get(const Key *key, void **out);
-    // Slot 8, 0x1fb580 (ret 8): Add(key, resource). An indexed key returns 0. Otherwise the resource is AddRef'd and
-    // given the key (its slot 4), appended to generation 0 (recent, stamped with the tick), counted and indexed: 1.
-    bool Add(const Key *key, void *resource);
-    // Slot 9, 0x1fc160 (ret 4): Remove(key): drops the indexed entry (index first, then the resource's release, then
-    // the list node) and returns 1; 0 when not indexed.
-    bool Remove(const Key *key);
-    // Slot 10, 0x1fbff0 (ret 4): whether the key is indexed (al; the rest of eax is not defined).
-    bool Contains(const Key *key);
-    // Slot 12, 0x1fbde0 (ret 8): counts the indexed resources whose key (their slot 3) the filter accepts (its
-    // slot 3; no filter: all), in index order, appending the keys to `keys` (a KeyList) when given.
-    uint32_t GetKeys(KeyList *keys, void *filter);
+    // 0x1fb300: empty generations and index, no filter, profile 0, auto purge on, reference count 0.
+    cTSPersistCacheStrategyGenerational();
+    // The game constructor's shape (ecx: the caller's 0x78 bytes; answers them). Not inlined, so tests can stand in for
+    // it and the image's 0x1fb300 together (shape::StandIn).
+    static cTSPersistCacheStrategyGenerational *__fastcall Construct(void *memory, void *unusedEdx = nullptr);
+
+    // Slot 0, the folded 0x1fc060 (ret 8): riid 1 or 0x6bb923e4 answers this, AddRef'd through slot 1.
+    bool QueryInterface(uint32_t riid, void **out) override;
+    // Slots 1 and 2 (0x1b9640, 0x1fc090): the cRZRefCountMT base's.
+    uint32_t AddRef() override;
+    uint32_t Release() override;
+    // Slot 3, the folded 0x140fe0, a bare ret.
+    void Init() override;
+    // Slot 4, 0x1fc140: a forced eviction of everything through slot 23, then Clear through slot 18.
+    void Shutdown() override;
+    // Slot 5, the folded 0x1fc100 (ret 4): a different filter is AddRef'd, stored, and the old one released.
+    void SetKeyFilter(cIGZUnknown *filter) override; // a cIGZPersistResourceKeyFilter
+    // Slot 6, the folded 0x169f60.
+    cIGZUnknown *GetKeyFilter() override;
+    // Slot 7, 0x1fbf00 (ret 8): an indexed entry with a resource is touched (stamp = tick, recent), moved to the back of
+    // its generation, and its resource handed out AddRef'd: true. An entry without one is dropped: false.
+    uint8_t Get(const cGZPersistResourceKey &key, void **out) override;
+    // Slot 8, 0x1fb580 (ret 8): a key not indexed: the resource is AddRef'd, given the key, appended to generation 0
+    // (recent, stamped with the tick), counted and indexed: true.
+    uint8_t Add(const cGZPersistResourceKey &key, cIGZUnknown *resource) override; // a cIGZPersistResource
+    // Slot 9, 0x1fc160 (ret 4): drops the indexed entry (index first, then the resource's release, then the list node).
+    uint8_t Remove(const cGZPersistResourceKey &key) override;
+    // Slot 10, 0x1fbff0 (ret 4): whether the key is indexed.
+    uint8_t Contains(const cGZPersistResourceKey &key) override;
+    // Slot 11, 0x1fb790 (ret 4): whether the filter accepts the key; true without a filter.
+    uint8_t IsKeyAccepted(const cGZPersistResourceKey &key) override;
+    // Slot 12, 0x1fbde0 (ret 8): counts the indexed resources whose key the filter accepts (no filter: all), in index
+    // order, appending the keys to `keys` when given.
+    uint32_t GetKeys(cIGZPersistResourceKeyList *keys, cIGZPersistResourceKeyFilter *filter) override;
     // Slot 13, 0x1fbe70 (ret 8): GetKeys through slot 12 with a new cGZPersistResourceKeyFilterByType(type).
-    uint32_t GetKeysOfType(KeyList *keys, uint32_t type);
-    // Slot 18, 0x1fb7b0: releases every entry's resource (no null test) generation by generation, empties the
-    // lists and the index, and zeroes the count.
-    void Clear();
-    // Slot 23, 0x1fb870 (ret 0xc): Evict(levels, force, budget). Without force, nothing happens while the count is
-    // within the limit (returns false; the tick is not advanced). Otherwise generations 0 .. min(levels, 4) - 1 are
-    // walked front to back, at most `budget` entries each (the walk rotates the list to resume at the next entry).
-    // An entry whose resource has fewer than 2 uses is restamped if recent, and evicted when forced or older than
-    // the table's minimum age (+0): its index entry is erased (found by its key, or by a scan of the index when the
-    // key does not lead to it), the resource released, the node and the count dropped; without force the walk stops
-    // once the count is within the limit. Any other entry is marked recent if in use, and in generations 0..2 ages;
-    // at the generation's threshold (table +0x18 + 4 * g, low byte) it moves to the back of the next generation and
-    // is indexed there. Advances the tick; returns whether anything was evicted (al).
-    bool Evict(int32_t levels, uint8_t force, uint32_t budget);
+    uint32_t GetKeysOfType(cIGZPersistResourceKeyList *keys, uint32_t type) override;
+    // Slot 14, 0x1fc040 (ret 4, the argument unused): with auto purge on, AdvanceCounters(false) through slot 22. True.
+    uint8_t OnAccess(uint32_t unused) override;
+    // Slots 15 and 16, the folded 0x1fc030 / 0x1fc0f0.
+    uint8_t GetAutoPurge() override;
+    void SetAutoPurge(uint32_t on) override;
+    // Slot 17, 0x1fb830: advances the tick, then up to eight forced evictions through slot 23, stopping at the first
+    // that evicts nothing. Whether any evicted.
+    uint8_t AdvanceGeneration() override;
+    // Slot 18, 0x1fb7b0: releases every entry's resource (no null test) generation by generation, empties the lists and
+    // the index, and zeroes the count.
+    virtual void Clear();
+    // Slot 19, the folded 0x1fc0e0 (ret 4): stores a word nothing here reads.
+    // UNKNOWN: its meaning; 0x1fc0e0 writes +0x74.
+    virtual void SetUnidentified74(uint32_t value);
+    // Slot 20, the folded 0x1fc130 (ret 4): the number of entries an unforced eviction leaves cached.
+    virtual void SetCountLimit(uint32_t limit);
+    // Slot 21, 0x1fc0a0 (ret 4): selects profile 0, 1 or 2 (ignored otherwise).
+    virtual void SetProfile(uint32_t which);
+    // Slot 22, 0x1fbd90 (ret 4): advances the four counters like an odometer over the profile's periods (counter 0
+    // wraps at once when `force`), then evicts through slot 23, unforced, from one generation more than the number of
+    // counters that wrapped. Answers that eviction's result.
+    virtual bool AdvanceCounters(uint8_t force);
+    // Slot 23, 0x1fb870 (ret 0xc). Without force, nothing happens while the count is within the limit (false; the tick
+    // is not advanced). Otherwise generations 0 .. min(levels, 4) - 1 are walked front to back, at most `budget` entries
+    // each (the walk rotates the list to resume at the next entry). An entry whose resource has fewer than 2 uses is
+    // restamped if recent, and evicted when forced or older than the profile's minimum age: its index entry is erased
+    // (found by its key, or by a scan of the index when the key does not lead to it), the resource released, the node
+    // and the count dropped; without force the walk stops once the count is within the limit. Any other entry is marked
+    // recent if in use, and in generations 0..2 ages; at the generation's threshold it moves to the back of the next
+    // generation and is indexed there. Advances the tick; whether anything was evicted.
+    virtual bool Evict(int32_t levels, uint8_t force, uint32_t budget);
 
-    // 0x1fb4f0 (ret 4), the deleting destructor (reached through the +4 face's slot 0 thunk 0x1fb4e5): restores the
-    // vtables, releases the object at +0x4c, destroys the index and the four generations (nodes freed; the
-    // resources are not released), then the cRZRefCountMT base at +4; frees the 0x78-byte object when flags & 1.
-    static constexpr uint32_t kObjectSize = 0x78;
-    cTSPersistCacheStrategyGenerational *DeletingDestructor(uint32_t flags);
+    // 0x1fb4f0: releases the filter and destroys the index and the generations (the resources are not released).
+    ~cTSPersistCacheStrategyGenerational() override;
+
+    Generation mGenerations[4];               // +0x0c
+    Index mIndex;                             // +0x2c
+    cIGZPersistResourceKeyFilter *mKeyFilter; // +0x4c
+    uint32_t mTick;                           // +0x50
+    uint32_t mCount;                          // +0x54
+    uint32_t mCountLimit;                     // +0x58
+    const Profile *mProfile;                  // +0x5c
+    uint32_t mCounters[4];                    // +0x60
+    uint8_t mAutoPurge;                       // +0x70
+    uint32_t mUnidentified74;                 // +0x74 UNKNOWN: only slot 19 writes it
 };
+static_assert(sizeof(cTSPersistCacheStrategyGenerational::Entry) == 0xc, "generational entry");
+static_assert(sizeof(cTSPersistCacheStrategyGenerational::Profile) == 0x28, "eviction profile");
+static_assert(sizeof(cTSPersistCacheStrategyGenerational) == cTSPersistCacheStrategyGenerational::kObjectSize, "size");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mGenerations) == 0x0c, "generations");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mIndex) == 0x2c, "index");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mKeyFilter) == 0x4c, "filter");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mTick) == 0x50, "tick");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mProfile) == 0x5c, "profile");
+static_assert(offsetof(cTSPersistCacheStrategyGenerational, mAutoPurge) == 0x70, "auto purge");
+
+extern "C" const uint8_t ts2_cTSPersistCacheStrategyGenerational_vftable;
+extern "C" const uint8_t ts2_cTSPersistCacheStrategyGenerational_sub_vftable;
+#pragma comment(linker, "/alternatename:_ts2_cTSPersistCacheStrategyGenerational_vftable=??_7cTSPersistCacheStrategyGenerational@@6BcIGZPersistCacheStrategy@@@")
+#pragma comment(linker, "/alternatename:_ts2_cTSPersistCacheStrategyGenerational_sub_vftable=??_7cTSPersistCacheStrategyGenerational@@6BcRZRefCountMT@@@")
+inline const void *cTSPersistCacheStrategyGenerational::OwnVTable()
+{
+    return &ts2_cTSPersistCacheStrategyGenerational_vftable;
+}
+inline const void *cTSPersistCacheStrategyGenerational::OwnSubVTable()
+{
+    return &ts2_cTSPersistCacheStrategyGenerational_sub_vftable;
+}

@@ -11,10 +11,12 @@
 #include "rz/RZBlockPool.h"
 #include "rz/cRZCriticalSection.h"
 #include "hook/hooks.h"
+#include "vt_pairs.h"
 
 #include <windows.h>
 
 #include <cstdio>
+#include <new>
 #include <cstring>
 #include <random>
 #include <string>
@@ -30,7 +32,7 @@ struct Arena {
 };
 Arena gArena[2];
 
-template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t type, uint32_t protect)
+template <int S> void *__stdcall ArenaAlloc(void *address, SIZE_T size, DWORD type, DWORD protect)
 {
     Arena &a = gArena[S];
     if (address) return VirtualAlloc(address, size, type, protect);
@@ -41,7 +43,7 @@ template <int S> void *__stdcall ArenaAlloc(void *address, size_t size, uint32_t
     return VirtualAlloc(p, size, MEM_COMMIT, protect);
 }
 
-template <int S> int __stdcall ArenaFree(void *address, size_t size, uint32_t type)
+template <int S> BOOL __stdcall ArenaFree(void *address, SIZE_T size, DWORD type)
 {
     if (type == MEM_RELEASE && size == 0) return VirtualFree(address, 0x80000, MEM_DECOMMIT); // regions are 512 KB
     return VirtualFree(address, size, type);
@@ -95,8 +97,8 @@ struct OsRedirect {
     ~OsRedirect()
     {
         for (int i = 0; i < 2; ++i) *ctx.image.At<void *>(kSlots[i]) = saved[i];
-        GeneralAllocatorOs::virtualAlloc = reinterpret_cast<GeneralAllocatorOs::VirtualAllocFn>(&::VirtualAlloc);
-        GeneralAllocatorOs::virtualFree = reinterpret_cast<GeneralAllocatorOs::VirtualFreeFn>(&::VirtualFree);
+        GeneralAllocatorOs::virtualAlloc = &::VirtualAlloc;
+        GeneralAllocatorOs::virtualFree = &::VirtualFree;
     }
 };
 
@@ -125,20 +127,38 @@ void Describe(int side, Node *node, Node *mark, std::string &out, int &position,
     out += ')';
 }
 
-std::string DescribePool(int side, const RZBlockPool *pool)
+// A pool as the words both sides' objects hold (the original's, built by its constructors, and ours).
+struct PoolWords {
+    const void *vtable;
+    struct {
+        Node *head;
+        uint32_t size;
+    } partial, full;
+    uint32_t nextUnit;
+    Node *current;
+    const void *parent; // small pool only
+};
+
+// Our pools' addresses as words, compared as arena offsets.
+uint32_t Word(const void *p)
 {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+std::string DescribePool(int side, const void *object)
+{
+    const auto *pool = static_cast<const PoolWords *>(object);
     std::string out;
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "next %x; ", pool->mNextUnit);
+    std::snprintf(buf, sizeof(buf), "next %x; ", pool->nextUnit);
     out += buf;
-    for (const uint32_t *map : {pool->mPartial, pool->mFull}) {
-        auto *head = reinterpret_cast<Node *>(static_cast<uintptr_t>(map[0]));
+    for (const auto *map : {&pool->partial, &pool->full}) {
         int position = 0, markPosition = -1;
         out += "size ";
-        out += std::to_string(map[1]);
+        out += std::to_string(map->size);
         out += ' ';
-        Describe(side, head->parent, static_cast<Node *>(pool->mCurrent), out, position, markPosition);
-        if (map == pool->mPartial) out += "; current " + std::to_string(pool->mCurrent == head ? -1 : markPosition);
+        Describe(side, map->head->parent, pool->current, out, position, markPosition);
+        if (map == &pool->partial) out += "; current " + std::to_string(pool->current == map->head ? -1 : markPosition);
         out += "; ";
     }
     return out;
@@ -162,22 +182,6 @@ struct Orig {
     }
 };
 
-// Our pools' vtables in the operation test: copies of the game's with the region slots (0 and 1)
-// pointing at our implementations, so our side never reaches the original's region code. (The
-// slots are also compared directly in RZBlockPool_Slots.)
-struct OurVTables {
-    void *largeVt[5], *smallVt[5];
-    explicit OurVTables(const difftest::Context &ctx)
-    {
-        std::memcpy(largeVt, ctx.image.At(RZBlockPool::kLargeVTable), sizeof(largeVt));
-        std::memcpy(smallVt, ctx.image.At(RZBlockPool::kSmallVTable), sizeof(smallVt));
-        largeVt[0] = MemberAddress(&RZBlockPool::LargeNewRegion);
-        largeVt[1] = MemberAddress(&RZBlockPool::LargeReleaseRegion);
-        smallVt[0] = MemberAddress(&RZBlockPool::SmallNewRegion);
-        smallVt[1] = MemberAddress(&RZBlockPool::SmallReleaseRegion);
-    }
-};
-
 // A block size: mostly small blocks, some 16 KB-plus, rarely a whole region (512 KB; the original's
 // whole-region bug is reproduced, so it's compared like the rest).
 uint32_t PickLog2(std::mt19937 &rng)
@@ -189,7 +193,9 @@ uint32_t PickLog2(std::mt19937 &rng)
 }
 
 struct Live {
-    uint32_t a, b, log2;
+    uint32_t a;
+    uint8_t *b;
+    uint32_t log2;
 };
 
 } // namespace
@@ -198,28 +204,24 @@ DIFF_TEST(RZBlockPool_Operations, 0x1bdd69)
 {
     ArenaLease lease;
     Orig orig(ctx);
-    OurVTables vtables(ctx);
     std::mt19937 rng(0xB10C);
     for (int run = 0; run < 40; ++run) {
         ResetArenas();
         OsRedirect redirect(ctx);
         alignas(4) uint8_t largeA[0x20] = {}, smallA[0x20] = {}, largeB[0x20] = {}, smallB[0x20] = {};
         orig.constructBase(largeA);
-        *reinterpret_cast<const void **>(largeA) = ctx.image.At(RZBlockPool::kLargeVTable);
+        *reinterpret_cast<const void **>(largeA) = ctx.image.At(kRZSlabAllocatorLargeVTable);
         orig.constructSmall(smallA, largeA);
-        auto *lb = reinterpret_cast<RZBlockPool *>(largeB), *sb = reinterpret_cast<RZBlockPool *>(smallB);
-        lb->ConstructBase();
-        sb->ConstructSmall(lb);
-        lb->mVTable = vtables.largeVt;
-        sb->mVTable = vtables.smallVt;
+        auto *lb = new (largeB) cRZSlabAllocatorLarge();
+        auto *sb = new (smallB) cRZSlabAllocatorSmall(lb);
         std::vector<Live> live;
         std::string diff;
         for (int step = 0; step < 300 && diff.empty(); ++step) {
             if (live.empty() || rng() % 100 < 55) {
                 uint32_t log2 = PickLog2(rng);
                 uint32_t ra = log2 < 14 ? orig.allocSmall(smallA, log2) : orig.allocLarge(largeA, log2);
-                uint32_t rb = log2 < 14 ? sb->AllocSmall(log2) : lb->AllocLarge(log2);
-                if (Offset(0, ra) != Offset(1, rb)) diff = "alloc result (log2 " + std::to_string(log2) + ")";
+                uint8_t *rb = log2 < 14 ? sb->Alloc(log2) : lb->Alloc(log2);
+                if (Offset(0, ra) != Offset(1, Word(rb))) diff = "alloc result (log2 " + std::to_string(log2) + ")";
                 else if (ra) live.push_back({ra, rb, log2});
             } else {
                 size_t i = rng() % live.size();
@@ -227,17 +229,17 @@ DIFF_TEST(RZBlockPool_Operations, 0x1bdd69)
                 live.erase(live.begin() + static_cast<ptrdiff_t>(i));
                 if (blk.log2 < 14) {
                     orig.freeSmall(smallA, blk.a, blk.log2);
-                    sb->FreeSmall(blk.b, blk.log2);
+                    sb->Free(blk.b, blk.log2);
                 } else {
                     orig.freeLarge(largeA, blk.a, blk.log2);
-                    lb->FreeLarge(blk.b, blk.log2);
+                    lb->Free(blk.b, blk.log2);
                 }
             }
             ++ctx.cases;
             if (diff.empty()) {
                 for (int p = 0; p < 2 && diff.empty(); ++p) {
-                    std::string da = DescribePool(0, reinterpret_cast<RZBlockPool *>(p ? smallA : largeA));
-                    std::string db = DescribePool(1, p ? sb : lb);
+                    std::string da = DescribePool(0, p ? smallA : largeA);
+                    std::string db = DescribePool(1, p ? smallB : largeB);
                     if (da != db) diff = std::string(p ? "small" : "large") + " pool:\n      " + da + "\n      " + db;
                 }
             }
@@ -252,14 +254,15 @@ DIFF_TEST(RZBlockPool_ClearBits, 0x1be26e)
     auto clearSmall = ctx.Original<void(__thiscall *)(void *, uint32_t *, uint32_t, uint32_t)>(0x1be26e);
     auto clearLarge = ctx.Original<void(__thiscall *)(void *, uint32_t *, uint32_t, uint32_t)>(0x1be295);
     std::mt19937 rng(0xC1EA);
-    RZBlockPool pool{};
+    cRZSlabAllocatorLarge largePool;
+    cRZSlabAllocatorSmall smallPool(&largePool);
     for (int i = 0; i < 50000; ++i) {
         bool large = i & 1;
         uint32_t bits = rng(), a = bits, b = bits;
         uint32_t offset = rng() % 0x100000, log2 = (large ? 14 : 9) + rng() % 7;
         (large ? clearLarge : clearSmall)(nullptr, &a, offset, log2);
-        if (large) pool.ClearLargeBits(&b, offset, log2);
-        else pool.ClearSmallBits(&b, offset, log2);
+        if (large) largePool.ClearBits(&b, offset, log2);
+        else smallPool.ClearBits(&b, offset, log2);
         ++ctx.cases;
         if (a != b) ctx.Fail("Clear%sBits(%08x, %x, %u): %08x / %08x", large ? "Large" : "Small", bits, offset, log2, a, b);
     }
@@ -267,15 +270,13 @@ DIFF_TEST(RZBlockPool_ClearBits, 0x1be26e)
 
 // The global entry points: whole sequences from fresh pools, run by the original and then by ours;
 // results and final pool states compared. Each side's creator (0x1be449 / RZBlockPoolsCreate) builds
-// the pools first, so our side's vtables can be swapped for the test ones; RZBlockPool_Create
-// compares the creators' objects.
+// the pools first; RZBlockPool_Create compares the creators' objects.
 DIFF_TEST(RZBlockPool_Globals, 0x1be354)
 {
     ArenaLease lease;
     auto alloc = ctx.Original<uint32_t(__cdecl *)(uint32_t)>(0x1be354);
     auto free_ = ctx.Original<void(__cdecl *)(uint32_t, uint32_t)>(0x1be3d6);
     auto create = ctx.Original<void(__cdecl *)()>(0x1be449);
-    OurVTables vtables(ctx);
     void **largeGlobal = ctx.image.At<void *>(0x10cb088), **smallGlobal = ctx.image.At<void *>(0x10cb08c);
     void *savedLarge = *largeGlobal, *savedSmall = *smallGlobal;
     // The pools' lock: a cRZCriticalSection the game's static initialisers would have built.
@@ -294,27 +295,22 @@ DIFF_TEST(RZBlockPool_Globals, 0x1be354)
             std::mt19937 local(static_cast<uint32_t>(run) * 7919u);
             *largeGlobal = nullptr;
             *smallGlobal = nullptr;
-            // Create the pools first (each side's creator), then give ours the test vtables.
-            if (side) {
-                RZBlockPoolsCreate();
-                static_cast<RZBlockPool *>(*largeGlobal)->mVTable = vtables.largeVt;
-                static_cast<RZBlockPool *>(*smallGlobal)->mVTable = vtables.smallVt;
-            } else {
-                create();
-            }
+            // Create the pools first (each side's creator).
+            if (side) RZBlockPoolsCreate();
+            else create();
             std::vector<std::pair<uint32_t, uint32_t>> live;
             auto &results = side ? resultsB : resultsA;
             for (int step = 0; step < 150; ++step) {
                 if (live.empty() || local() % 100 < 55) {
                     uint32_t log2 = PickLog2(local);
-                    uint32_t r = side ? RZBlockPoolAlloc(log2) : alloc(log2);
+                    uint32_t r = side ? Word(RZBlockPoolAlloc(log2)) : alloc(log2);
                     results.push_back(Offset(side, r));
                     if (r) live.push_back({r, log2});
                 } else {
                     size_t i = local() % live.size();
                     auto blk = live[i];
                     live.erase(live.begin() + static_cast<ptrdiff_t>(i));
-                    if (side) RZBlockPoolFree(blk.first, blk.second);
+                    if (side) RZBlockPoolFree(reinterpret_cast<void *>(static_cast<uintptr_t>(blk.first)), blk.second);
                     else free_(blk.first, blk.second);
                 }
             }
@@ -324,11 +320,13 @@ DIFF_TEST(RZBlockPool_Globals, 0x1be354)
         ++ctx.cases;
         if (resultsA != resultsB) ctx.Fail("run %d: results differ", run);
         for (int p = 0; p < 2; ++p)
-            if (DescribePool(0, static_cast<RZBlockPool *>(pools[0][p])) != DescribePool(1, static_cast<RZBlockPool *>(pools[1][p])))
+            if (DescribePool(0, pools[0][p]) != DescribePool(1, pools[1][p]))
                 ctx.Fail("run %d: %s pool state differs", run, p ? "small" : "large");
-        if (*reinterpret_cast<void **>(pools[0][0]) != ctx.image.At(RZBlockPool::kLargeVTable) ||
-            *reinterpret_cast<void **>(pools[0][1]) != ctx.image.At(RZBlockPool::kSmallVTable) ||
-            reinterpret_cast<RZBlockPool *>(pools[0][1])->mParent != pools[0][0] || static_cast<RZBlockPool *>(pools[1][1])->mParent != pools[1][0])
+        const auto *words = static_cast<const PoolWords *>(pools[0][1]), *ours = static_cast<const PoolWords *>(pools[1][1]);
+        if (static_cast<const PoolWords *>(pools[0][0])->vtable != ctx.image.At(kRZSlabAllocatorLargeVTable) ||
+            words->vtable != ctx.image.At(kRZSlabAllocatorSmallVTable) ||
+            !vtpair::Same(static_cast<const PoolWords *>(pools[0][0])->vtable, static_cast<const PoolWords *>(pools[1][0])->vtable) ||
+            !vtpair::Same(words->vtable, ours->vtable) || words->parent != pools[0][0] || ours->parent != pools[1][0])
             ctx.Fail("run %d: pool objects", run);
     }
     *largeGlobal = savedLarge;
@@ -350,11 +348,11 @@ DIFF_TEST(RZBlockPool_Create, 0x1be449)
     RZBlockPoolsCreate();
     void *lb = *largeGlobal, *sb = *smallGlobal;
     ++ctx.cases;
-    if (DescribePool(0, static_cast<RZBlockPool *>(la)) != DescribePool(1, static_cast<RZBlockPool *>(lb)) ||
-        DescribePool(0, static_cast<RZBlockPool *>(sa)) != DescribePool(1, static_cast<RZBlockPool *>(sb)))
-        ctx.Fail("created pools differ");
-    if (std::memcmp(la, lb, 4) != 0 || std::memcmp(sa, sb, 4) != 0 || static_cast<RZBlockPool *>(sa)->mParent != la ||
-        static_cast<RZBlockPool *>(sb)->mParent != lb || static_cast<RZBlockPool *>(la)->mNextUnit != static_cast<RZBlockPool *>(lb)->mNextUnit)
+    if (DescribePool(0, la) != DescribePool(1, lb) || DescribePool(0, sa) != DescribePool(1, sb)) ctx.Fail("created pools differ");
+    const auto *pla = static_cast<const PoolWords *>(la), *plb = static_cast<const PoolWords *>(lb);
+    const auto *psa = static_cast<const PoolWords *>(sa), *psb = static_cast<const PoolWords *>(sb);
+    if (!vtpair::Same(pla->vtable, plb->vtable) || !vtpair::Same(psa->vtable, psb->vtable) || psa->parent != la || psb->parent != lb ||
+        pla->nextUnit != plb->nextUnit)
         ctx.Fail("created pool objects differ");
     *largeGlobal = savedLarge;
     *smallGlobal = savedSmall;
@@ -367,35 +365,34 @@ DIFF_TEST(RZBlockPool_Slots, 0x1be007)
     auto releaseLarge = ctx.Original<void(__thiscall *)(void *, uint32_t *, uint32_t)>(0x1be216);
     auto newSmall = ctx.Original<uint32_t(__thiscall *)(void *, uint32_t *)>(0x1be01e);
     auto releaseSmall = ctx.Original<void(__thiscall *)(void *, uint32_t *, uint32_t)>(0x1be22a);
-    OurVTables vtables(ctx);
+    using A = cRZSlabAllocatorAdapters;
     for (int run = 0; run < 10; ++run) {
         ResetArenas();
         OsRedirect redirect(ctx);
         Orig orig(ctx);
         alignas(4) uint8_t largeA[0x20] = {}, smallA[0x20] = {}, largeB[0x20] = {}, smallB[0x20] = {};
         orig.constructBase(largeA);
-        *reinterpret_cast<const void **>(largeA) = ctx.image.At(RZBlockPool::kLargeVTable);
+        *reinterpret_cast<const void **>(largeA) = ctx.image.At(kRZSlabAllocatorLargeVTable);
         orig.constructSmall(smallA, largeA);
-        auto *lb = reinterpret_cast<RZBlockPool *>(largeB), *sb = reinterpret_cast<RZBlockPool *>(smallB);
-        lb->ConstructBase();
-        sb->ConstructSmall(lb);
-        lb->mVTable = vtables.largeVt;
-        sb->mVTable = vtables.smallVt;
+        auto *lb = new (largeB) cRZSlabAllocatorLarge();
+        auto *sb = new (smallB) cRZSlabAllocatorSmall(lb);
         uint32_t extraA = 0x77, extraB = 0x77;
-        uint32_t ra = newLarge(largeA, &extraA), rb = lb->LargeNewRegion(&extraB);
-        uint32_t sa = newSmall(smallA, &extraA), sbr = sb->SmallNewRegion(&extraB);
+        uint32_t ra = newLarge(largeA, &extraA);
+        uint8_t *rb = A::LargeNewRegion(lb, nullptr, &extraB);
+        uint32_t sa = newSmall(smallA, &extraA);
+        uint8_t *sbr = A::SmallNewRegion(sb, nullptr, &extraB);
         ++ctx.cases;
-        if (Offset(0, ra) != Offset(1, rb) || Offset(0, sa) != Offset(1, sbr) || extraA != extraB) ctx.Fail("new region");
+        if (Offset(0, ra) != Offset(1, Word(rb)) || Offset(0, sa) != Offset(1, Word(sbr)) || extraA != extraB) ctx.Fail("new region");
         releaseSmall(smallA, &extraA, sa);
-        sb->SmallReleaseRegion(&extraB, sbr);
+        A::SmallReleaseRegion(sb, nullptr, &extraB, sbr);
         releaseLarge(largeA, &extraA, ra);
-        lb->LargeReleaseRegion(&extraB, rb);
+        A::LargeReleaseRegion(lb, nullptr, &extraB, rb);
         ++ctx.cases;
         for (int p = 0; p < 2; ++p)
-            if (DescribePool(0, reinterpret_cast<RZBlockPool *>(p ? smallA : largeA)) != DescribePool(1, p ? sb : lb)) ctx.Fail("release region: pool %d", p);
+            if (DescribePool(0, p ? smallA : largeA) != DescribePool(1, p ? smallB : largeB)) ctx.Fail("release region: pool %d", p);
         MEMORY_BASIC_INFORMATION ia, ib;
         VirtualQuery(reinterpret_cast<void *>(static_cast<uintptr_t>(ra)), &ia, sizeof(ia));
-        VirtualQuery(reinterpret_cast<void *>(static_cast<uintptr_t>(rb)), &ib, sizeof(ib));
+        VirtualQuery(rb, &ib, sizeof(ib));
         if (ia.State != ib.State) ctx.Fail("release region: page state %lx / %lx", ia.State, ib.State);
     }
 }

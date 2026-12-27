@@ -4,7 +4,7 @@
 #include "gz/cGZGimexReader.h"
 #include "gz/cIGZCOM.h"
 #include "gz/cIGZFile.h"
-#include "rz/StaticGetters.h" // GetDirectorFrameworkObject
+#include "rz/StaticGetters.h" // GZCOM
 #include "rz/cRZFile.h"
 #include "sg/cImageData.h"
 
@@ -18,16 +18,14 @@ cImposterImageWriter *cImposterImageWriter::Construct()
 {
     mFile = nullptr;
     mCodec = nullptr;
-    cIGZCOM *const com = static_cast<cIGZCOM *>(GetDirectorFrameworkObject());
+    cIGZCOM *const com = GZCOM();
     // The codec slot is taken empty before the framework fills it (it was just cleared).
     if (cIGZGimexWriter *const old = mCodec) {
         mCodec = nullptr;
         old->Release();
     }
     com->GetClassObject(cGZGimexWriter::kClassId, cIGZGimexWriter::kIid, reinterpret_cast<void **>(&mCodec));
-    void *const memory = ::operator new(kFileSize);
-    cIGZFile *const file =
-        memory ? reinterpret_cast<cIGZFile *>(static_cast<cRZFile *>(memory)->Construct()) : nullptr;
+    cIGZFile *const file = new cRZFile; // the game checks the allocation (dead with a throwing new)
     cIGZFile *const old = mFile;
     if (file != old) {
         if (file) file->AddRef();
@@ -69,7 +67,7 @@ bool cImposterImageWriter::Write(cIImageData *image, uint32_t level, const char 
         std::memset(&info, 0, sizeof(info));
         info.size = gimex::kWriteInfoSize;
         info.version = gimex::kWriteInfoVersion;
-        info.unknownC = 0;
+        info.frame = 0;
         switch (image->GetFormat()) {
         case 1:
             info.bitsPerPixel = 0x20;

@@ -7,7 +7,7 @@
 // null only where the original checks it), the terrain view (+0x1c: drawn floats, NaN, infinities, out of the int64
 // range, and words), the world, the lightmaps and the scene manager (+0x20, +0x24, +0x28), the shade and ambient images
 // (+0x38, +0x3c) counted fakes or null, the parser (+0x30; null where the original checks it), 0..3 light sets (+0x98,
-// drawn bytes, mShade198 drawn) with the current index (+0xd0) in and out of range, real sky samples (+0x1f4: lights,
+// drawn bytes, mProjectiveShadowStrength drawn) with the current index (+0xd0) in and out of range, real sky samples (+0x1f4: lights,
 // two lerp references, portal records), the lerp set (+0x228) a fake or null, mSamples (+0x2b0) over a static array,
 // mSunFalloff (+0x2ac) at, near and away from the epsilon 0xdaaa28, and mLightingPath (+0x528) a real std::string
 // (empty, in place, on the heap). The byte 0xffde34 is drawn (saved and restored). The fakes are
@@ -21,8 +21,10 @@
 // Compared: the result, the fakes' log (messages by their words, heap blocks by number), every word of the manager (the
 // sky samples and the path by content: size, capacity, text, the in-place buffer), the counts of the fakes, the byte
 // 0xffde34, and the heap blocks and bytes each side allocated; at the x87's 53-bit and 24-bit precision.
+#include "sg/RoofFaces.h"
 #include "code_patch.h"
 #include "difftest.h"
+#include "fp_mode_draw.h"
 #include "sg_lighting_fakes.h"
 
 #include "rz/RZMessageServer.h"
@@ -62,7 +64,9 @@ constexpr int kSampleSpace = 6;
 enum Fn { kReleaseWorld, kReleaseLot, kSetup, kFind, kApply };
 
 alignas(16) uint8_t gManager[kManagerSize];
-alignas(16) cLightSet gSets[3];
+// The sets as raw bytes (the tests fill every word, the name's too): storage, not constructed light sets.
+alignas(16) uint8_t gSetBytes[3][sizeof(cLightSet)];
+cLightSet *const gSets = reinterpret_cast<cLightSet *>(gSetBytes);
 cLightSample gSampleSpace[kSampleSpace];
 FakeRef gRefs[kRefs];
 
@@ -122,10 +126,20 @@ float ViewFloat(std::mt19937 &gen)
     // (between 2^32 and 2^63 the low word kept is not zero: 1.5 * 2^32, 2^32 + 1024, 2^40 + 2^17)
     static const float kEdges[] = {0.0f, -0.0f, 0.5f, -0.5f, 1.0f, 64.0f, 2147483648.0f, 4294967296.0f, 4294967295.0f,
                                    6442450944.0f, -6442450944.0f, 4294968320.0f, 1099511758848.0f, -3e18f,
-                                   9223372036854775808.0f, -9223372036854775808.0f, 1e30f, -1e30f, 0.75f, -1.75f};
-    switch (gen() % 6) {
+                                   9223372036854775808.0f, -9223372036854775808.0f, 1e30f, -1e30f, 0.75f, -1.75f,
+                                   // reciprocals: inexact, in the float denormals (rounded twice at 24-bit), past the
+                                   // float range from a denormal (lane 261121c)
+                                   3.0f, 10.0f, -7.0f, 3.4028235e38f, 2.5e38f, -1.2e38f, 1.7014118e38f, 1e-39f, -3e-41f,
+                                   1.4e-45f};
+    switch (gen() % 7) {
     case 0: return kEdges[gen() % std::size(kEdges)];
     case 1: return Wide(gen, 1e6f);
+    case 6: { // 2^126 to 2^128, any significand: the reciprocal in the float denormals (lane 261121c)
+        const uint32_t bits = (gen() & 0x80000000u) | ((253u + gen() % 2) << 23) | (gen() & 0x7fffffu);
+        float v;
+        std::memcpy(&v, &bits, 4);
+        return v;
+    }
     case 2: return float(gen() % 300) + float(gen() % 4) * 0.25f;
     default: return Wide(gen, 100.0f);
     }
@@ -146,7 +160,7 @@ void FillSet(std::mt19937 &gen, cLightSet &set)
     auto *const bytes = reinterpret_cast<uint8_t *>(&set);
     for (uint32_t i = 0; i < sizeof(cLightSet); ++i) bytes[i] = uint8_t(gen());
     // (a NaN one time in six, so that both factors of the shade are NaNs now and then: the first one's payload wins)
-    set.mShade198 = gen() % 6 == 0 ? NaN(gen) : gen() % 3 ? Nice(gen, 2.0f) : Wide(gen, 4.0f);
+    set.mProjectiveShadowStrength = gen() % 6 == 0 ? NaN(gen) : gen() % 3 ? Nice(gen, 2.0f) : Wide(gen, 4.0f);
 }
 
 // The world for function `fn` from `draw` (the same on both sides); the name slot 22 looks for.
@@ -176,7 +190,7 @@ const char *Draw(uint32_t draw, Fn fn)
     gManager[0x44] = gen() % 2 ? 0 : uint8_t(1 + gen() % 255);
     PutFloat(gManager, 0x7c, gen() % 6 == 0 ? NaN(gen) : gen() % 3 ? Nice(gen, 2.0f) : Wide(gen, 4.0f));
     // the light sets and the current one
-    for (auto &s : gSets) FillSet(gen, s);
+    for (auto &bytes : gSetBytes) FillSet(gen, *reinterpret_cast<cLightSet *>(bytes));
     FillSet(gen, *reinterpret_cast<cLightSet *>(gManager + 0x2d0));
     const uint32_t sets = gen() % 4;
     PutWord(gManager, 0x98, P(gSets)), PutWord(gManager, 0x9c, P(gSets + sets)), PutWord(gManager, 0xa0, P(gSets + 3));
@@ -193,8 +207,8 @@ const char *Draw(uint32_t draw, Fn fn)
         for (uint32_t k = 0; k < 0x6c; k += 4) PutWord(bytes, k, gen());
         s.mLights.resize(gen() % 3);
         for (auto &l : s.mLights) l.mObject = &gRefs[gen() % kRefs];
-        s.mLerp78.mSet = gen() % 3 ? reinterpret_cast<cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
-        s.mLerp88.mSet = gen() % 3 ? reinterpret_cast<cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
+        s.mLightLerp.mSet = gen() % 3 ? reinterpret_cast<cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
+        s.mPortalLerp.mSet = gen() % 3 ? reinterpret_cast<cLerpLightSet *>(&gLerps[gen() % kLerps]) : nullptr;
         s.mPortals.resize(gen() % 3);
         for (auto &r : s.mPortals) {
             r.mObject.mObject = &gRefs[gen() % kRefs];
@@ -243,7 +257,7 @@ void AppendSky(Blob &o)
         for (uint32_t k = 0; k < 0x6c; k += 4) o.push_back(Word<uint32_t>(raw, k));
         o.push_back(uint32_t(s.mLights.size()));
         for (const auto &l : s.mLights) o.push_back(Id(l.mObject));
-        o.push_back(Id(s.mLerp78.mSet)), o.push_back(Id(s.mLerp88.mSet));
+        o.push_back(Id(s.mLightLerp.mSet)), o.push_back(Id(s.mPortalLerp.mSet));
         o.push_back(uint32_t(s.mPortals.size()));
         for (const cPortalRecord &r : s.mPortals) o.push_back(Id(r.mObject.mObject)), o.push_back(Id(r.mOther.mObject));
     }
@@ -286,7 +300,7 @@ void FreeAll()
 }
 
 // The references and flags the manager holds at the moment a fake is called (a member is nulled before its release,
-// mFlag81 cleared before the shadow texture is built): logged on every count, release and builder call.
+// mBuilt cleared before the shadow texture is built): logged on every count, release and builder call.
 void Held()
 {
     for (uint32_t at : {0x20u, 0x24u, 0x28u, 0x38u, 0x3cu, 0x228u})
@@ -301,7 +315,7 @@ struct Stands {
     life::Ambients ambients;
     life::PathServices paths;
     shape::StandIn server{0x9c5a89u, &GetCachedMessageServer, &life::StandServer};
-    shape::CodePatch system{0x20defbu, shape::CodeOf(&lightfx::StandSystem)};
+    shape::StandIn system{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&lightfx::StandSystem)};
     shape::StandIn construct{0x3c0ec0u, &cLerpLightSet::Construct, &lightfx::LerpConstruct};
     shape::StandIn setKeys{0x3c2e30u, &cLerpLightSet::SetKeys, &lightfx::LerpSetKeys};
     shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
@@ -348,11 +362,11 @@ template <class Call> void Run(difftest::Context &ctx, const char *what, uint32_
 // and null.
 DIFF_TEST(sg_lighting_lifecycle_release_world, 0x2d3820)
 {
-    auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x2d3820);
-    Run(ctx, "release world", 3000, kReleaseWorld, [&](int side, const char *, void *, uint32_t draw) {
-        const uint32_t unused = draw * 0x9e3779b9u;
-        if (side == 0) original(gManager, unused);
-        else Manager()->ReleaseWorld(unused);
+    auto original = ctx.Original<void(__thiscall *)(void *, nTSSG::cISceneManager *)>(0x2d3820);
+    Run(ctx, "release world", 3000, kReleaseWorld, [&](int side, const char *, void *argument, uint32_t) {
+        auto *sceneManager = static_cast<nTSSG::cISceneManager *>(argument);
+        if (side == 0) original(gManager, sceneManager);
+        else Manager()->cLightingManager::ReleaseWorld(sceneManager);
         return 0u;
     });
 }
@@ -360,24 +374,30 @@ DIFF_TEST(sg_lighting_lifecycle_release_world, 0x2d3820)
 // 0x2d3910 slot 9: as slot 7's cases, plus the two images set and null.
 DIFF_TEST(sg_lighting_lifecycle_release_lot, 0x2d3910)
 {
-    auto original = ctx.Original<void(__thiscall *)(void *, uint32_t)>(0x2d3910);
-    Run(ctx, "release lot", 3000, kReleaseLot, [&](int side, const char *, void *, uint32_t draw) {
-        const uint32_t unused = draw * 0x85ebca6bu;
-        if (side == 0) original(gManager, unused);
-        else Manager()->ReleaseLot(unused);
+    auto original = ctx.Original<void(__thiscall *)(void *, nTSSG::cISceneManager *)>(0x2d3910);
+    Run(ctx, "release lot", 3000, kReleaseLot, [&](int side, const char *, void *argument, uint32_t) {
+        auto *sceneManager = static_cast<nTSSG::cISceneManager *>(argument);
+        if (side == 0) original(gManager, sceneManager);
+        else Manager()->cLightingManager::ReleaseLot(sceneManager);
         return 0u;
     });
 }
 
 // 0x2d1300 slot 8: the terrain view's answers (x87: the reciprocal and the truncations through int64 at both
 // precisions), the lightmaps and the scene manager each null, the same as the current one or another, the old lerp set
-// set or null; the new one from Construct, keyed by SetKeys, then the two builders.
+// set or null; the new one from Construct, keyed by SetKeys, then the two builders. Lane 261121c: the call runs under a
+// drawn x87 precision, x87 rounding and MXCSR rounding (tests/fp_mode_draw.h), the same on both sides.
 DIFF_TEST(sg_lighting_lifecycle_setup, 0x2d1300)
 {
     auto original = ctx.Original<void(__thiscall *)(void *, void *)>(0x2d1300);
-    Run(ctx, "setup", 3000, kSetup, [&](int side, const char *, void *sceneManager, uint32_t) {
+    Run(ctx, "setup", 3000, kSetup, [&](int side, const char *, void *sceneManager, uint32_t draw) {
+        std::mt19937 modeGen(draw * 2246822519u + 0x2d1300u);
+        fpmode::Draw modes(modeGen);
         if (side == 0) original(gManager, sceneManager);
-        else Manager()->SetupNeighborhood(sceneManager);
+        else Manager()->cLightingManager::SetupNeighborhood(static_cast<nTSSG::cISceneManager *>(sceneManager));
+        unsigned x87 = 0;
+        __control87_2(0, 0, &x87, nullptr);
+        gLog.push_back(0xf9f9), gLog.push_back(x87), gLog.push_back(_mm_getcsr() & ~0x3fu);
         return 0u;
     });
 }
@@ -389,12 +409,12 @@ DIFF_TEST(sg_lighting_lifecycle_find, 0x2d0db0)
 {
     auto original = ctx.Original<bool(__thiscall *)(void *, const char *)>(0x2d0db0);
     Run(ctx, "find", 3000, kFind, [&](int side, const char *name, void *, uint32_t) {
-        const bool found = side == 0 ? original(gManager, name) : Manager()->FindLightingFile(name);        return uint32_t(found);
+        const bool found = side == 0 ? original(gManager, name) : Manager()->cLightingManager::FindLightingFile(name);        return uint32_t(found);
     });
 }
 
-// 0x2d0730: mFlag44 and the lit object (its slot 7 with the current set's parameters), the shade (the current set's
-// mShade198 times mShadeFactor7C, NaNs among them), mSunFalloff at and around the epsilon, the ambient colours around
+// 0x2d0730: mSkyLightEnabled and the lit object (its slot 7 with the current set's parameters), the shade (the current set's
+// mProjectiveShadowStrength times mShadowStrengthScale, NaNs among them), mSunFalloff at and around the epsilon, the ambient colours around
 // Shape's corners and the epsilon, the current index 1 and others (the second message's value); the two messages
 // allocated, posted and released.
 DIFF_TEST(sg_lighting_lifecycle_apply, 0x2d0730)

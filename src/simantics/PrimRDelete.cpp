@@ -1,19 +1,25 @@
 #include "simantics/PrimR.h"
 
 #include "app/AppInit.h"
-#include "game/game.h"
-#include "game/original.h"
 #include "rz/RZFileStreams.h"
 #include "rz/cRZString.h"
 #include "simantics/PrimRCommon.h"
+#include "simantics/PrimRFindDeleteHelpers.h"
+#include "world/WorldSupportChange.h"
+#include "world/cWorldDB.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_set>
-
-// The thread-safe-statics helpers of our CRT, used on the game's guard variable (as in rz/cGZAllocatorService.cpp).
-extern "C" __declspec(thread) int _Init_thread_epoch;
+#include "ifaces/cITSObjectSelector.h"
+#include "ifaces/cTSObject.h"
+#include "ifaces/cTSTreeSim.h"
+#include "ifaces/cTSTreeStackElem.h"
+#include "ifaces/cITSGlobals.h"
+#include "ifaces/cITSNeighborhood.h"
+#include "ifaces/cITSPerson.h"
+#include "ifaces/GscObjectTable.h"
+#include "ifaces/WorldClock.h"
 
 using namespace primr;
 
@@ -23,52 +29,15 @@ using namespace primr;
 
 namespace {
 
-// The function-local static the handler keeps: a hash set of object type ids at 0x10dbf54 (guard 0x10dbf74, the
-// element count at +8). Its insert (0x4209f0) is library code: the toolchain's set of 32-bit numbers over the same bytes,
-// on operator new as the original's. Its constructor, find and end are still the original's.
-constexpr uint32_t kSet = 0x10dbf54;
-constexpr uint32_t kSetGuard = 0x10dbf74;
-constexpr uint32_t kSetCount = 0x10dbf5c;
-
 using TypeSet = std::unordered_set<uint32_t>;
 static_assert(sizeof(TypeSet) == 0x20, "the original's set is 0x20 bytes");
 
-using SetCtor = void *(__thiscall *)(void *);
-using SetFind = void **(__thiscall *)(void *, void *, const uint32_t *);
-using SetEnd = void **(__thiscall *)(void *, void *);
-
-void EnsureSetConstructed()
+// The ids of the object types that are never deleted this way (the original keeps them in a function-local hash set
+// it fills on first use; filled before every lookup, so its state is not observable).
+const TypeSet &UndeletableTypes()
 {
-    int *guard = GameAddressOpaque<int>(kSetGuard); // opaque: ICE with the constant form (game.h)
-    if (*guard > _Init_thread_epoch) {
-        _Init_thread_header(guard);
-        if (*guard == -1) {
-            try {
-                OriginalFunction<SetCtor, 0x57c410>()(GameAddress<void>(kSet));
-            } catch (...) {
-                _Init_thread_abort(guard);
-                throw;
-            }
-            // The exit-time destructor of the set (a function of the game's, registered with the CRT).
-            atexit(OriginalAddress<void(__cdecl *)(), 0xd94670>());
-            _Init_thread_footer(guard);
-        }
-    }
-}
-
-// The text file stream (cRZOFStream 0x1b4dd2 / 0x1b52d8, 0x18 bytes; rz/RZFileStreams.h) the debug log is written to,
-// opened for appending.
-struct LogStream {
-    alignas(4) uint8_t mBytes[0x18];
-    explicit LogStream(cRZString *path) { Stream()->Construct(*path->AsInterface(), 0, 0, 0, 1); }
-    LogStream(const LogStream &) = delete;
-    ~LogStream() { Stream()->Destruct(); }
-    cRZOFStream *Stream() { return reinterpret_cast<cRZOFStream *>(mBytes); }
-};
-
-void WriteLog(void *stream, const char *text)
-{
-    OriginalFunction<void *(__cdecl *)(void *, const char *), 0x57cb60>()(stream, text);
+    static const TypeSet types = {0xcc7b08f8, 0x6c7b0905, 0xcc203477, 0x865a6812, 0x81e6bef9, 0xd20c0aee, 0x39ccf441};
+    return types;
 }
 
 } // namespace
@@ -79,108 +48,96 @@ uint32_t PrimRObject::Prim12(void *frame, const PrimParamView *param)
     if (mode < 0 || mode > 2) Raise(9);
 
     int16_t id;
-    if (mode == 0) id = Call<int16_t>(this, 47);
-    else if (mode == 1) id = Call<int16_t>(frame, 12);
+    if (mode == 0) id = static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId());
+    else if (mode == 1) id = static_cast<int16_t>(As<ifaces::cTSTreeStackElem>(frame)->GetStackObjectId());
     else id = 0;
 
-    void *table = Call<void *>(mContext, 26);
-    void *object = Call<void *>(table, 29, static_cast<int32_t>(id));
+    ifaces::GscObjectTable *const table = As<ifaces::cITSGlobals>(mContext)->GetObjectTable();
+    void *object = table->FindObject(static_cast<int32_t>(id));
     if (!object) return 0;
 
-    // The ids of the object types that are never deleted this way, filled on first use.
-    EnsureSetConstructed();
-    void *set = GameAddress<void>(kSet);
-    if (*GameAddress<int>(kSetCount) == 0) {
-        static const uint32_t kTypes[] = {0xcc7b08f8, 0x6c7b0905, 0xcc203477, 0x865a6812, 0x81e6bef9, 0xd20c0aee, 0x39ccf441};
-        for (const uint32_t type : kTypes) static_cast<TypeSet *>(set)->insert(type);
-    }
+    void *typeOwner = reinterpret_cast<void *>(As<ifaces::cTSObject>(object)->GetObjectInfo());
+    const uint32_t type = As<ifaces::cITSObjectSelector>(typeOwner)->GetGUID();
+    const TypeSet &typeSet = UndeletableTypes();
+    if (typeSet.find(type) != typeSet.end()) return 0;
 
-    void *typeOwner = Call<void *>(object, 61);
-    const uint32_t type = Call<uint32_t>(typeOwner, 28);
-    uint8_t endIterator[4];
-    uint8_t foundIterator[4];
-    void **end = OriginalFunction<SetEnd, 0x5a9bd0>()(set, endIterator);
-    void **found = OriginalFunction<SetFind, 0x57bf70>()(set, foundIterator, &type);
-    if (*found != *end) return 0;
-
-    uint8_t position[12];
-    Call<void>(object, 41, position);
-    void *manager = Call<void *>(this, 63);
+    ifaces::cTSObject *const deleted = As<ifaces::cTSObject>(object);
+    nTSWorld::WorldPoint position;
+    deleted->GetWorldPosition(reinterpret_cast<float *>(&position));
+    ifaces::GscObjectTable *const manager = As<ifaces::GscObjectTable>(As<ifaces::cTSObject>(this)->GetObjectModule());
     // 0x57e520: bit 1 of param byte +6, inverted.
     const uint32_t keep = ((Byte(param, 6) >> 1) & 1) ^ 1;
-    Call<void>(manager, 18, static_cast<uint32_t>(static_cast<uint16_t>(id)), keep);
+    manager->DeleteObjectDeferred(static_cast<uint32_t>(static_cast<uint16_t>(id)), static_cast<uint8_t>(keep));
 
-    if (Call<uint8_t>(object, 116)) {
-        uint8_t second[12];
-        Call<void>(object, 41, second);
-        OriginalFunction<void(__thiscall *)(void *, void *, void *, uint32_t), 0x5416a0>()(this, object, position, 0);
+    if (deleted->IsKind5Object()) {
+        nTSWorld::WorldPoint unused; // the original asks for the position again and passes the first
+        deleted->GetWorldPosition(reinterpret_cast<float *>(&unused));
+        nTSWorld::PostObjectSupportChange(deleted, &position, false);
     }
 
-    if (Call<uint8_t>(mContext, 31)) {
+    if (As<ifaces::cITSGlobals>(mContext)->TestingCheatsEnabled()) {
         // The developer's deletion log ("OETreeDelete.xls" next to the folder the application gives).
-        LocalString line;
-        LocalString path;
-        appinit::CommonImplSlot4(0x4d4896ba, reinterpret_cast<uint32_t>(&path.mString), 1, 0, 0xffffffffu);
-        const char *fileName = GameAddress<const char>(0xdc42c8);
-        path.mString.mString.append(fileName, std::char_traits<char>::length(fileName));
-        LogStream stream(&path.mString);
-        stream.Stream()->GetError();
+        cRZString line;
+        cRZString path;
+        appinit::GetAppOptionText(0x4d4896ba, &path, 1, 0, 0xffffffffu);
+        path.mString.append("OETreeDelete.xls");
+        cRZOFStream stream(*path.AsInterface(), 0, 0, 0, 1);
+        stream.GetError();
 
-        void *treeObject = Call<void *>(table, 29, static_cast<int32_t>(Call<int16_t>(frame, 3)));
-        void *stackObject = Call<void *>(table, 29, static_cast<int32_t>(Call<int16_t>(frame, 12)));
-        LocalString treeName;
-        Call<void>(frame, 37, &treeName.mString);
+        ifaces::cTSTreeStackElem *const elem = As<ifaces::cTSTreeStackElem>(frame);
+        void *treeObject = table->FindObject(static_cast<int16_t>(elem->GetWord18()));
+        void *stackObject = table->FindObject(static_cast<int16_t>(elem->GetStackObjectId()));
+        cRZString treeName;
+        elem->GetTreeName(&treeName);
 
         const char *treeText;
         if (treeObject) {
-            const uint32_t treeOwnerName = Call<uint32_t>(treeObject, 92);
-            const uint32_t myName = Call<uint32_t>(this, 92);
-            const uint32_t node = static_cast<uint16_t>(Call<int16_t>(frame, 14));
-            const int32_t treeId = Call<int16_t>(frame, 9);
-            treeText = treeName.mString.ToChar();
-            const int32_t objectId = Call<int16_t>(object, 47);
-            const uint32_t objectName = Call<uint32_t>(object, 92);
-            void *clock = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(this) + 0x2c8);
-            const uint32_t tick = Call<uint32_t>(clock, 18);
-            line.mString.Sprintf(GameAddress<const char>(0xdd7c40), tick, objectName, objectId, treeText, treeId, node, myName, treeOwnerName);
+            const char *treeOwnerName = As<ifaces::cTSObject>(treeObject)->GetName();
+            const char *myName = As<ifaces::cTSObject>(this)->GetName();
+            const uint32_t node = elem->GetNodeIndex();
+            const int32_t treeId = static_cast<int16_t>(elem->GetTreeId());
+            treeText = treeName.ToChar();
+            const int32_t objectId = static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetObjectId());
+            const char *objectName = As<ifaces::cTSObject>(object)->GetName();
+            const uint32_t tick = As<ifaces::WorldClock>(reinterpret_cast<const ObjectClockView *>(this)->mClock)->GetTick();
+            line.Sprintf("Object being deleted on tick\t%d\t:\t%s\tID\t%d, in tree\t%s\tID\t%d\t on node\t%d\t with object\t%s\tas me, and object\t%s\t as the tree owning object", tick, objectName, objectId, treeText, treeId, node, myName, treeOwnerName);
         } else {
-            const uint32_t myName = Call<uint32_t>(this, 92);
-            const uint32_t node = static_cast<uint16_t>(Call<int16_t>(frame, 14));
-            const int32_t treeId = Call<int16_t>(frame, 9);
-            treeText = treeName.mString.ToChar();
-            const int32_t objectId = Call<int16_t>(object, 47);
-            const uint32_t objectName = Call<uint32_t>(object, 92);
-            void *clock = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(this) + 0x2c8);
-            const uint32_t tick = Call<uint32_t>(clock, 18);
-            line.mString.Sprintf(GameAddress<const char>(0xdd7cd0), tick, objectName, objectId, treeText, treeId, node, myName);
+            const char *myName = As<ifaces::cTSObject>(this)->GetName();
+            const uint32_t node = elem->GetNodeIndex();
+            const int32_t treeId = static_cast<int16_t>(elem->GetTreeId());
+            treeText = treeName.ToChar();
+            const int32_t objectId = static_cast<int16_t>(As<ifaces::cTSObject>(object)->GetObjectId());
+            const char *objectName = As<ifaces::cTSObject>(object)->GetName();
+            const uint32_t tick = As<ifaces::WorldClock>(reinterpret_cast<const ObjectClockView *>(this)->mClock)->GetTick();
+            line.Sprintf("Object being deleted on tick\t%d\t:\t%s\tID\t%d, in tree\t%s\tID\t%d\t on node\t%d\t with object\t%s\tas me", tick, objectName, objectId, treeText, treeId, node, myName);
         }
-        WriteLog(stream.mBytes, line.mString.ToChar());
+        stream.SetRZCharStr(line.ToChar());
 
         if (stackObject) {
-            const int32_t stackId = Call<int16_t>(stackObject, 47);
-            const uint32_t stackName = Call<uint32_t>(stackObject, 92);
-            line.mString.Sprintf(GameAddress<const char>(0xdd7d30), stackName, stackId);
+            const int32_t stackId = static_cast<int16_t>(As<ifaces::cTSObject>(stackObject)->GetObjectId());
+            const char *stackName = As<ifaces::cTSObject>(stackObject)->GetName();
+            line.Sprintf(", stack object\t%s\tID\t%d\n", stackName, stackId);
         } else {
-            line.mString.mString.assign(GameAddress<const char>(0xd9e644));
+            line.mString.assign("\n");
         }
-        WriteLog(stream.mBytes, line.mString.ToChar());
+        stream.SetRZCharStr(line.ToChar());
     }
 
     // The object is handed to the holder's slot 29 (looks like the removal queue) when it has that interface.
     Held removable;
-    if (Call<uint8_t>(object, 0, 0x5a69d3d5u, &removable.mRef.mObject)) {
-        void *holder = Call<void *>(mContext, 6);
-        Call<void>(holder, 29, removable.Get());
+    if (As<ifaces::cTSObject>(object)->QueryInterface(0x5a69d3d5u, &removable.mRef.mObject)) {
+        ifaces::cITSNeighborhood *const neighborhood = As<ifaces::cITSGlobals>(mContext)->GetNeighborhood();
+        neighborhood->CopyPersonToNeighbor(As<ifaces::cITSPerson>(removable.Get()));
     }
 
     // ORIGINAL-BUG: the answer of this query is not checked; when the object lacks the interface and is this
     // object itself, the call below reads through a null pointer.
     Held owner;
-    Call<uint8_t>(object, 0, 0x99c7f5au, &owner.mRef.mObject);
+    As<ifaces::cTSObject>(object)->QueryInterface(0x99c7f5au, &owner.mRef.mObject);
     bool deletesSelf = false;
-    if (id == Call<int16_t>(this, 47)) {
+    if (id == static_cast<int16_t>(As<ifaces::cTSObject>(this)->GetObjectId())) {
         void *sub = static_cast<uint8_t *>(owner.Get()) + 4;
-        deletesSelf = Call<uint8_t>(sub, 33) != 0;
+        deletesSelf = As<ifaces::cTSTreeSim>(sub)->GetRunFlag() != 0;
     }
     // `owner`, then `removable`, are released here.
     if (deletesSelf && (Byte(param, 6) & 1) == 0) return 2;

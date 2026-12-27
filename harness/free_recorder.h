@@ -90,6 +90,12 @@ void WatchHeap(const HeapWatcher *watcher); // on this thread; nullptr stops
 void WatchedAllocation(void *p, size_t bytes);
 void WatchedResize(void *p, size_t bytes);
 void WatchedFree(void *p);
+// std::malloc for the test's own buffers (its output Blobs, a fixture's tables) where a test stands in for operator new:
+// counted by an AllocationCounter like any malloc, but never reported to the heap watcher, so the block is never a
+// heap record of the normalised words. Not a weakening: no function under test can legitimately produce a pointer into
+// the test's own output buffer, so a word that resolves there is always a coincidence (a laid data word that happens to
+// fall inside it on one side only; lane 261126ah). Its free is reported as usual (the watcher ignores unknown blocks).
+void *UnwatchedMalloc(size_t bytes);
 
 // The test's own bookkeeping, not the code under test: nothing this thread allocates or frees while one is alive is
 // counted, nor reported to a heap watcher (svcfx::Ev and AddRange use it, so a fake's logging inside a counted call is left out). Nests; costs two
@@ -105,5 +111,9 @@ private:
     unsigned generation_; // the counter it paused (0: none)
     bool watchPaused_;    // it paused the heap watch
 };
+// True while a NotCounted is alive on this thread, whether or not a counter or a heap watch runs. For a test's own
+// recorder of allocations (a patched operator new, a logging allocator): what it sees then is the fixtures'
+// bookkeeping (a fake's log growing, lane 261113d), which it leaves out as the counter does.
+bool InsideNotCounted();
 
 } // namespace difftest

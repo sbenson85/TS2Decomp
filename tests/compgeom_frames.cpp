@@ -69,7 +69,7 @@ struct alignas(16) Case {
 
 void RandomFrame(AffineTransform3 &f, std::mt19937 &rng)
 {
-    f.mUnknown0 = rng() % 8 ? (rng() & 0x1f) : rng();
+    f.mFlags = rng() % 8 ? (rng() & 0x1f) : rng();
     for (float &m : f.mMatrix) m = rng() % 3 ? Num(rng) : float(rng() % 2);
     // Rotation-like and scaled matrices too (the inverse branches see sensible data as well as noise).
     if (rng() % 3 == 0) {
@@ -162,12 +162,12 @@ DIFF_TEST(CompGeomFrames_Members, 0x19c3b0)
                 r[s] = r[s] == shape::P(out) ? 1u : 0u;
             }
             ++ctx.cases;
-            ++totals.branch[Branch(c[0].frame.mUnknown0)];
+            ++totals.branch[Branch(c[0].frame.mFlags)];
             const bool same = std::memcmp(&c[0], &c[1], sizeof(Case)) == 0 && (!f.returnsOut || (r[0] && r[1]));
             if (!same) {
                 const unsigned o = inPlace ? 4 : 0;
                 ctx.Fail("%s case %u (flags %08x, %s): %08x %08x %08x / %08x %08x %08x (returns %u %u)", f.name, i,
-                         c[0].frame.mUnknown0, inPlace ? "in place" : "apart", Bits(c[0].v[o]), Bits(c[0].v[o + 1]),
+                         c[0].frame.mFlags, inPlace ? "in place" : "apart", Bits(c[0].v[o]), Bits(c[0].v[o + 1]),
                          Bits(c[0].v[o + 2]), Bits(c[1].v[o]), Bits(c[1].v[o + 1]), Bits(c[1].v[o + 2]), r[0], r[1]);
                 ++failures;
             }
@@ -187,9 +187,9 @@ DIFF_TEST(CompGeomFrames_Members, 0x19c3b0)
             uint32_t r[2];
             for (unsigned s = 0; s < 2; ++s) r[s] = fn[s](&c[s].frame, &c[s].v[1]) == shape::P(&c[s].v[1]);
             ++ctx.cases;
-            ++totals.branch[Branch(c[0].frame.mUnknown0)];
+            ++totals.branch[Branch(c[0].frame.mFlags)];
             if (std::memcmp(&c[0], &c[1], sizeof(Case)) != 0 || !r[0] || !r[1]) {
-                ctx.Fail("InverseMatrix case %u (flags %08x): differs", i, c[0].frame.mUnknown0);
+                ctx.Fail("InverseMatrix case %u (flags %08x): differs", i, c[0].frame.mFlags);
                 ++failures;
             }
         }
@@ -206,7 +206,7 @@ DIFF_TEST(CompGeomFrames_Members, 0x19c3b0)
             const float a = fn[0](&frame), b = fn[1](&frame);
             ++ctx.cases;
             if (Bits(a) != Bits(b)) {
-                ctx.Fail("Scale case %u (flags %08x): %08x / %08x", i, frame.mUnknown0, Bits(a), Bits(b));
+                ctx.Fail("Scale case %u (flags %08x): %08x / %08x", i, frame.mFlags, Bits(a), Bits(b));
                 ++failures;
             }
         }
@@ -236,4 +236,70 @@ DIFF_TEST(CompGeomFrames_Members, 0x19c3b0)
                 totals.branch[1], totals.branch[2], totals.branch[3]);
     for (unsigned b = 0; b < 4; ++b)
         if (totals.branch[b] < 1000) ctx.Fail("branch %u: too few cases", b);
+}
+
+// UnscaledMatrix 0x19ce20 (lane 261126ad): the matrix as it is without flag 4, else each column divided by its axis
+// scale (1 / scale, then times the term: two NaNs meeting show the order); written apart from the frame and over the
+// frame's own matrix (the store order shows). FromMatrix4 0x19bdc0: any 16 words (copies keep every bit) over a frame of
+// random words; flags, offset and matrix compared, and both return values.
+DIFF_TEST(CompGeomFrames_UnscaledAndFromMatrix4, 0x19ce20)
+{
+    std::mt19937 rng(0x19ce);
+    unsigned failures = 0, scaled = 0, inPlace = 0;
+    {
+        const HookSpec *h = HookAt(ctx, 0x19ce20);
+        if (!h) return;
+        const MatrixFn fn[2] = {ctx.Original<MatrixFn>(0x19ce20), reinterpret_cast<MatrixFn>(h->replacement)};
+        for (unsigned i = 0; i < kCases && failures < 10; ++i) {
+            gNaNBudget = int(rng() % 4) - 1; // none, one or two NaNs
+            Case c[2];
+            std::memset(&c[0], 0x5c, sizeof(Case));
+            RandomFrame(c[0].frame, rng);
+            if (rng() % 4 == 0) TwoNaNs(c[0].frame, nullptr, 0, rng);
+            c[1] = c[0];
+            const bool over = rng() % 4 == 0;
+            uint32_t r[2];
+            for (unsigned s = 0; s < 2; ++s) {
+                float *out = over ? c[s].frame.mMatrix : &c[s].v[1];
+                r[s] = fn[s](&c[s].frame, out) == shape::P(out);
+            }
+            ++ctx.cases;
+            scaled += (c[0].frame.mFlags & 4) != 0;
+            inPlace += over;
+            if (std::memcmp(&c[0], &c[1], sizeof(Case)) != 0 || !r[0] || !r[1]) {
+                ctx.Fail("UnscaledMatrix case %u (flags %08x, %s): differs (returns %u %u)", i, c[0].frame.mFlags,
+                         over ? "over the frame" : "apart", r[0], r[1]);
+                ++failures;
+            }
+        }
+    }
+    {
+        const HookSpec *h = HookAt(ctx, 0x19bdc0);
+        if (!h) return;
+        using FromFn = uint32_t(__thiscall *)(AffineTransform3 *, const float *);
+        const FromFn fn[2] = {ctx.Original<FromFn>(0x19bdc0), reinterpret_cast<FromFn>(h->replacement)};
+        for (unsigned i = 0; i < 4000 && failures < 10; ++i) {
+            struct alignas(16) Pair {
+                uint32_t guard0;
+                AffineTransform3 frame;
+                uint32_t guard1;
+                float m4[16];
+            } p[2];
+            std::memset(&p[0], 0x5c, sizeof(Pair));
+            for (float &m : p[0].frame.mMatrix) m = Float(rng());
+            for (float &o : p[0].frame.mOffset) o = Float(rng());
+            p[0].frame.mFlags = rng();
+            for (float &x : p[0].m4) x = Float(rng());
+            p[1] = p[0];
+            uint32_t r[2];
+            for (unsigned s = 0; s < 2; ++s) r[s] = fn[s](&p[s].frame, p[s].m4) == shape::P(&p[s].frame);
+            ++ctx.cases;
+            if (std::memcmp(&p[0], &p[1], sizeof(Pair)) != 0 || !r[0] || !r[1]) {
+                ctx.Fail("FromMatrix4 case %u: differs (returns %u %u)", i, r[0], r[1]);
+                ++failures;
+            }
+        }
+    }
+    std::printf("  unscaled: flag 4 in %u, over the frame %u\n", scaled, inPlace);
+    if (scaled < 2000 || inPlace < 2000) ctx.Fail("too few scaled or in-place cases");
 }

@@ -8,6 +8,8 @@
 #include "gz/cIGZBuffer.h"
 #include "gz/cIGZUnknown.h"
 
+class cIGZFont;
+
 // One rasterised glyph (0x24 bytes): where it goes, and its 8-bit coverage bitmap.
 struct cGZFontGlyph {
     cGZRect rect;          // +0 the destination (right / bottom exclusive)
@@ -23,12 +25,14 @@ class cIGZFontRenderer : public cIGZUnknown {
 public:
     static constexpr uint32_t kIid = 0xa8bc2a75;
 
-    virtual bool vf3(uint32_t font) = 0;         // slot 3 (both implementations: true)
-    virtual bool ReleaseFont(uint32_t font) = 0; // slot 4: forget what is cached for the font
+    // Slot 3 is the attach notice: cGZFont::SetRenderer calls it on the renderer it attaches (and ReleaseFont on the
+    // one it detaches). Both implementations answer true and keep nothing.
+    virtual bool UnidentifiedSlot3(cIGZFont *font) = 0;
+    virtual bool ReleaseFont(cIGZFont *font) = 0; // slot 4: forget what is cached for the font
     // Slots 5 and 6 bracket the draws into `target`; slot 7 draws `count` glyphs of `font` in colours[0] (as the
     // target's native value), clipped to `clip` when given. `mode` and the third arguments are the buffer renderer's.
-    virtual bool BeginDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) = 0;
-    virtual bool EndDraw(uint32_t font, cIGZBuffer *target, uint32_t mode) = 0;
-    virtual bool DrawGlyphs(uint32_t font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count, uint32_t mode,
+    virtual bool BeginDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) = 0;
+    virtual bool EndDraw(cIGZFont *font, cIGZBuffer *target, uint32_t mode) = 0;
+    virtual bool DrawGlyphs(cIGZFont *font, cIGZBuffer *target, cGZFontGlyph *glyphs, uint32_t count, uint32_t mode,
                             const uint32_t *colours, const cGZRect *clip) = 0;
 };

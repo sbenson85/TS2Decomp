@@ -1,13 +1,16 @@
 // Differential test for nTSCASCore::cTSCASBodyPartSystem, lanes KB and KC: the constructor (0xcddf40) and the creator
 // (0xcebc20); since lane KC ours is the real class (our vtables on its three faces). The allocator service is a recording
-// one (each allocation's size, in order); the locked-object manager's constructor (0xcfdf50) and the filters' constructors
-// (0xb64d00, 0xb64e00) are recording fakes; +0x158's (0xd0a970, a null store) runs as it is on the original side;
-// InitCategoryLists, InitTargetSurfaceNames, the face's slots 10 and 9 and ResetKeys are stood in on both sides. The
-// objects are compared word by word, every heap pointer by what it points to (block size, the map heads' links and flags,
-// the filters' bytes); the vtable words by whether each is the side's own vtable of that face (ours never the game's).
-#include "cas_body_part_system.h"
+// one (each allocation's size, in order); the locked-object manager is real on both sides (0xcfdf50, ours the member); the three
+// filters are real on both sides (0xb64d00, 0xb64e00 and what the image inlines; ours the classes of
+// cas/cTSSkinFilters.h); +0x158's (0xd0a970, a null store) runs as it is on the original side; InitCategoryLists,
+// InitTargetSurfaceNames, the face's slots 10 and 9 and ResetKeys are stood in on both sides. The objects are compared word
+// by word, every heap pointer by what it points to (block size, the map heads' links and flags, the filters' bytes, their
+// vtable words by tests/vt_pairs.h); the vtable words by whether each is the side's own vtable of that face (ours never
+// the game's).
+#include "cas_body_part_system_tables.h"
 #include "code_patch.h"
 #include "free_recorder.h"
+#include "vt_pairs.h"
 
 #include <malloc.h>
 
@@ -40,60 +43,15 @@ Vt gServiceVt;
 
 // ---- fakes ---------------------------------------------------------------------------------------------------------------
 
-void *__fastcall F_cfdf50(uint8_t *self, void *)
-{
-    gEvents.push_back({0xcfdf50, Rel(self)});
-    const uint32_t words[3] = {0xcfdf5000, 0xcfdf5001, 0xcfdf5002};
-    std::memcpy(self, words, sizeof(words)); // the manager is 0xc bytes
-    return self;
-}
-// The filters' base constructor: words through +0x54 (the derived constructors store the vtables after it), a count at +4
-// for the image's AddRef.
-void *__fastcall F_b64d00(uint8_t *self, void *)
-{
-    gEvents.push_back({0xb64d00, self[0x10]});
-    for (uint32_t k = 1; k < 0x15; ++k) {
-        const uint32_t word = 0xb64d0000 | k;
-        std::memcpy(self + 4 * k, &word, 4);
-    }
-    std::memset(self + 4, 0, 4);
-    return self;
-}
-// The skin filter: a recording vtable of its own.
-struct SkinFilter {
-    const void *const *vt;
-    uint32_t refs;
-    uint8_t rest[0x7c - 8];
-};
-uint32_t __fastcall SkinAddRef(SkinFilter *self, void *)
-{
-    gEvents.push_back({0x5f01, self->refs});
-    return ++self->refs;
-}
-uint32_t __fastcall SkinRelease(SkinFilter *self, void *)
-{
-    gEvents.push_back({0x5f02, self->refs});
-    return --self->refs;
-}
-Vt gSkinVt;
-void *__fastcall F_b64e00(SkinFilter *self, void *, uint32_t flag)
-{
-    gEvents.push_back({0xb64e00, flag});
-    self->vt = gSkinVt.data();
-    self->refs = 0;
-    std::memset(self->rest, 0x5e, sizeof(self->rest));
-    return self;
-}
 void __fastcall F_cf8fd0(void *self, void *) { gEvents.push_back({0xcf8fd0, Rel(self)}); }
 void __fastcall F_cf9340(void *self, void *) { gEvents.push_back({0xcf9340, Rel(self)}); }
 void __fastcall F_cf71f0(void *self, void *) { gEvents.push_back({0xcf71f0, Rel(self)}); }
 void __fastcall F_cf7110(void *self, void *) { gEvents.push_back({0xcf7110, Rel(self)}); }
 void __fastcall F_ce9690(void *self, void *) { gEvents.push_back({0xce9690, Rel(self)}); }
-void *__cdecl ImageNew(size_t size) { return ::operator new(size); }
-void __cdecl ImageSizedDelete(void *p, size_t size) { ::operator delete(p, size); }
 
 // ---- the object described ------------------------------------------------------------------------------------------------
 
+uint32_t P(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 uint32_t Word(const void *p, size_t offset)
 {
     uint32_t w;
@@ -102,10 +60,10 @@ uint32_t Word(const void *p, size_t offset)
 }
 void *Ptr(const void *p, size_t offset) { return reinterpret_cast<void *>(static_cast<uintptr_t>(Word(p, offset))); }
 
-// A map head: its size as asked of the service, linked to itself, colour and nil flags.
+// A map head: its size as asked of the service (or of operator new, marked), linked to itself, colour and nil flags.
 void PushHead(std::vector<uint32_t> &out, const void *head)
 {
-    out.push_back(gServiceBlocks.count(head) ? gServiceBlocks[head] : 0xbad);
+    out.push_back(gServiceBlocks.count(head) ? gServiceBlocks[head] : 0x80000000u | _msize(const_cast<void *>(head)));
     out.push_back(Ptr(head, 0) == head && Ptr(head, 4) == head && Ptr(head, 8) == head);
     out.push_back(static_cast<const uint8_t *>(head)[0xc] | static_cast<const uint8_t *>(head)[0xd] << 8);
 }
@@ -115,6 +73,15 @@ void PushBlock(std::vector<uint32_t> &out, const void *p, size_t bytes)
     for (size_t k = 0; p && k < bytes; k += 4) out.push_back(Word(p, k));
 }
 
+// A filter's block; on our side its tables (its own two and its name string's) read as the game's.
+void PushFilter(std::vector<uint32_t> &out, const void *p, size_t bytes, bool ours)
+{
+    const size_t first = out.size() + 1;
+    PushBlock(out, p, bytes);
+    if (!ours || p == nullptr) return;
+    for (const size_t table : {size_t(0), size_t(0x34), size_t(0x54)}) out[first + table / 4] = vtpair::ToGame(out[first + table / 4]);
+}
+
 // Words the constructor leaves alone (pads, +0x124), masked in the creator's test where the heap block's old contents
 // show through; the constructor's test checks they are kept.
 std::map<size_t, uint32_t> gUntouched; // offset -> the bits left alone
@@ -122,15 +89,20 @@ std::map<size_t, uint32_t> gUntouched; // offset -> the bits left alone
 // The three vtable words (+0, +4, +0x1c) are the only bytes coded: kFaceCode | face when the word is the side's own vtable of
 // that face (the game's on the original side; ours, which must not be the game's, on our side), else the word as is.
 constexpr uint32_t kFaceOffsets[3] = {0, 4, 0x1c};
+void *Face(void *object, unsigned face) { return static_cast<uint8_t *>(object) + kFaceOffsets[face]; }
 constexpr uint32_t kGameVTables[3] = {System::kVTable, System::kVTable4, System::kIfaceVTable};
 constexpr uint32_t kFaceCode = 0xd0000000u;
 struct SideTables {
     const void *vt[3];
+    const void *floatNames;    // the float name map's (+0x40)
+    const void *lockedObjects; // the locked-object manager's (+0x14c)
 };
 SideTables GameTables()
 {
     SideTables t;
     for (int f = 0; f < 3; ++f) t.vt[f] = GameAddress<void>(kGameVTables[f]);
+    t.floatNames = GameAddress<void>(nTSCASCore::cFloatNameMap::kVTable);
+    t.lockedObjects = GameAddress<void>(nTSCASCore::cTSCASLockedObjectManager::kVTable);
     return t;
 }
 // Ours: what our constructor stores (read from an object it built on a scratch buffer; the test's stand-ins and allocator in
@@ -142,6 +114,8 @@ void ReadOurs()
     gBase = scratch;
     nTSCASCore::cTSCASBodyPartSystemAdapters::Construct(scratch, nullptr);
     for (int f = 0; f < 3; ++f) gOurs.vt[f] = Ptr(scratch, kFaceOffsets[f]);
+    gOurs.floatNames = Ptr(Ptr(scratch, 0x40), 0);
+    gOurs.lockedObjects = Ptr(scratch, 0x14c);
 }
 
 std::vector<uint32_t> Describe(const uint8_t *s, bool ours)
@@ -149,6 +123,9 @@ std::vector<uint32_t> Describe(const uint8_t *s, bool ours)
     std::vector<uint32_t> out;
     const SideTables game = GameTables();
     const SideTables &tables = ours ? gOurs : game;
+    const auto pushTable = [&](const void *word, const void *own, const void *games) {
+        out.push_back(word == own && (!ours || word != games) ? kFaceCode : P(word));
+    };
     for (size_t off = 0; off < sizeof(System); off += 4) {
         out.push_back(static_cast<uint32_t>(off));
         int face = -1;
@@ -171,15 +148,18 @@ std::vector<uint32_t> Describe(const uint8_t *s, bool ours)
         case 0x40: {                                                           // the float name map
             const void *map = Ptr(s, off);
             out.push_back(static_cast<uint32_t>(_msize(const_cast<void *>(map))));
-            out.push_back(Word(map, 0));
+            pushTable(Ptr(map, 0), tables.floatNames, game.floatNames);
             PushHead(out, Ptr(map, 4));
             out.push_back(Word(map, 8));
             break;
         }
+        case 0xb4: out.push_back(ours ? vtpair::ToGame(Word(s, off)) : Word(s, off)); break; // the name's table
+        case 0x14c: pushTable(Ptr(s, off), tables.lockedObjects, game.lockedObjects); break;
+        case 0x150: PushHead(out, Ptr(s, off)); break; // its map's
         case 0x4c: case 0x54: case 0x5c: case 0x64: case 0x6c: case 0x74: case 0xa0: PushHead(out, Ptr(s, off)); break;
-        case 0x15c: PushBlock(out, Ptr(s, off), 0x58); break;
-        case 0x160: PushBlock(out, Ptr(s, off), 0x7c); break;
-        case 0x164: PushBlock(out, Ptr(s, off), 0x78); break;
+        case 0x15c: PushFilter(out, Ptr(s, off), 0x58, ours); break;
+        case 0x160: PushFilter(out, Ptr(s, off), 0x7c, ours); break;
+        case 0x164: PushFilter(out, Ptr(s, off), 0x78, ours); break;
         default: out.push_back(Word(s, off) & ~(gUntouched.count(off) ? gUntouched[off] : 0u));
         }
     }
@@ -190,7 +170,7 @@ struct Stands {
     shape::StandIn s1, s2, s3, s4, s5;
     Stands()
         : s1(0xcf8fd0, &System::InitCategoryLists, &F_cf8fd0), s2(0xcf9340, &System::InitTargetSurfaceNames, &F_cf9340),
-          s3(0xcf71f0, &Iface::ClearTreeAt14, &F_cf71f0), s4(0xcf7110, &Iface::ResetState, &F_cf7110),
+          s3(0xcf71f0, &Iface::ClearRegionMasks, &F_cf71f0), s4(0xcf7110, &Iface::ResetState, &F_cf7110),
           s5(0xce9690, &System::ResetKeys, &F_ce9690)
     {
     }
@@ -203,9 +183,6 @@ void Install(difftest::Context &)
     gServiceVt[4] = reinterpret_cast<const void *>(&ServiceFree);
     const void *vt = gServiceVt.data();
     std::memcpy(Env::Current()->object, &vt, 4);
-    gSkinVt = {};
-    gSkinVt[1] = reinterpret_cast<const void *>(&SkinAddRef);
-    gSkinVt[2] = reinterpret_cast<const void *>(&SkinRelease);
 }
 
 void CompareSides(difftest::Context &ctx, const char *name, const uint8_t *a, const std::vector<Event> &ea, const uint8_t *b,
@@ -245,12 +222,8 @@ DIFF_TEST(cTSCASBodyPartSystem_Construct, 0xcddf40)
     auto orig = ctx.Original<void *(__thiscall *)(void *)>(0xcddf40);
     Env env(ctx);
     Install(ctx);
-    Redirect r1(ctx, 0xcfdf50, reinterpret_cast<const void *>(&F_cfdf50));
     // 0xd0a970 (+0x158 = null, 9 bytes) runs as it is: ours stores the null inline.
-    Redirect r3(ctx, 0xb64d00, reinterpret_cast<const void *>(&F_b64d00));
-    Redirect r4(ctx, 0xb64e00, reinterpret_cast<const void *>(&F_b64e00));
-    Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
-    Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
+    ImageHeap heap(ctx);
     Stands stands;
     ReadOurs();
     static uint8_t a[sizeof(System)], b[sizeof(System)];
@@ -277,12 +250,8 @@ DIFF_TEST(cTSCASBodyPartSystem_Create, 0xcebc20)
     auto orig = ctx.Original<System *(__cdecl *)()>(0xcebc20);
     Env env(ctx);
     Install(ctx);
-    Redirect r1(ctx, 0xcfdf50, reinterpret_cast<const void *>(&F_cfdf50));
     // 0xd0a970 (+0x158 = null, 9 bytes) runs as it is: ours stores the null inline.
-    Redirect r3(ctx, 0xb64d00, reinterpret_cast<const void *>(&F_b64d00));
-    Redirect r4(ctx, 0xb64e00, reinterpret_cast<const void *>(&F_b64e00));
-    Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
-    Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
+    ImageHeap heap(ctx);
     Stands stands;
     ReadOurs();
     {
@@ -313,10 +282,10 @@ DIFF_TEST(cTSCASBodyPartSystem_Create, 0xcebc20)
         // The fakes record offsets from gBase (null here): make them comparable by recording again relative to each object.
         std::vector<Event> ra = ea, rb = eb;
         for (auto &e : ra)
-            if (e[0] == 0xcfdf50 || e[0] == 0xcf8fd0 || e[0] == 0xcf9340 || e[0] == 0xcf71f0 || e[0] == 0xcf7110 || e[0] == 0xce9690)
+            if (e[0] == 0xcf8fd0 || e[0] == 0xcf9340 || e[0] == 0xcf71f0 || e[0] == 0xcf7110 || e[0] == 0xce9690)
                 e[1] -= static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a));
         for (auto &e : rb)
-            if (e[0] == 0xcfdf50 || e[0] == 0xcf8fd0 || e[0] == 0xcf9340 || e[0] == 0xcf71f0 || e[0] == 0xcf7110 || e[0] == 0xce9690)
+            if (e[0] == 0xcf8fd0 || e[0] == 0xcf9340 || e[0] == 0xcf71f0 || e[0] == 0xcf7110 || e[0] == 0xce9690)
                 e[1] -= static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b));
         CompareSides(ctx, "Create", reinterpret_cast<const uint8_t *>(a), ra, reinterpret_cast<const uint8_t *>(b), rb);
     }
@@ -326,13 +295,14 @@ DIFF_TEST(cTSCASBodyPartSystem_Create, 0xcebc20)
 //
 // - cTSCASBodyPartSystem_Destruct (0xcdfb50, deleting 0xce0970, +4 thunk 0xce08c2): both sides built by their constructor
 //   (the fakes above), then filled alike: the category lists and the surface names and sets for a random age (our
-//   InitCategoryLists / InitTargetSurfaceNames, verified, on both), up to three records of four strings (short or long) at
-//   +0x24, the name (empty, short or long), +0x158 a heap map or null, fake counted filters (or null), the float name map's
-//   vtable a recording one, and random heap members nulled. The image's erases, the stacks' destructor 0xcdf230 and the
-//   locked-object manager's destructor 0xcfe450 are recording fakes on both sides (both call the image's); the face's slots
-//   10 and 9 are stood in on both. Destroyed by the original (0xcdfb50, 0xce0970 or the thunk 0xce08c2, flags 0-3) and ours
+//   InitCategoryLists / InitTargetSurfaceNames, verified, on both), random contents in every other container, the locked
+//   objects and the geometry cache (cas_body_part_system_tables.h, FillContainers), both stacks with a few records, fake
+//   counted filters (or null), and random heap members nulled. The members' own destructors run on both sides (the image's
+//   0xcfe450, 0xcdf230, 0xce08d0 and its map erases); the face's slots 10 and 9 are stood in on both. Destroyed by the
+//   original (0xcdfb50, 0xce0970 or the thunk 0xce08c2, flags 0-3) and ours
 //   through our +4 vtable's slot 3 (the compiler's thunk to our deleting destructor; nothing else reaches it). Compared:
-//   the calls in order (allocator service frees with the block's size), the heap blocks freed (sorted sizes), whether the
+//   the calls in order (allocator service frees with the block's size), what is left of the counts of the counted objects
+//   the containers held, the heap blocks freed (sorted sizes), whether the
 //   object was freed, and with flags 0 the bytes left (the vtable words coded: the side's own base vtables).
 // - cTSCASBodyPartSystem_Slots: every slot of our three vtables. The cITSCASBodyPartSystem slots that forward to a
 //   hook-shaped body must reach that body (patched with an arity-matched recorder) once, with this = the +0x1c face and the
@@ -345,36 +315,6 @@ DIFF_TEST(cTSCASBodyPartSystem_Create, 0xcebc20)
 namespace bpt_construct {
 
 constexpr uint32_t kDtor = 0xcdfb50, kDeleting = 0xce0970, kDeletingThunk = 0xce08c2;
-
-uint32_t P(const void *p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
-
-// What a pointer the destructor's callees get is: an offset in the object, or 0x1000 | the offset of the member holding it.
-uint32_t Holder(const void *p)
-{
-    if (p == nullptr) return 0xeee0;
-    const uintptr_t d = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(gBase);
-    if (d < sizeof(System)) return static_cast<uint32_t>(d);
-    for (uint32_t off = 0x20; off < sizeof(System); off += 4)
-        if (Ptr(gBase, off) == p) return 0x1000 | off;
-    return 0xeee1;
-}
-
-// The image's map erases (this, the tree, the root): logged, nothing erased (the maps are empty but for +0x158's fake).
-template <uint32_t Rva> void __fastcall EraseRecord(void *self, void *, void *tree, void *root)
-{
-    const void *head = Ptr(tree, 0);
-    gEvents.push_back({Rva, Holder(self), Holder(tree), root == head ? 1u : 2u});
-}
-void __fastcall StackDestroyRecord(void *self, void *) { gEvents.push_back({0xcdf230, Holder(self)}); }
-void __fastcall LockedDestroyRecord(void *self, void *) { gEvents.push_back({0xcfe450, Holder(self)}); }
-
-// The float name map's deleting destructor (slot 0 of a recording vtable).
-void *__fastcall FloatMapDelete(void *self, void *, uint32_t flags)
-{
-    gEvents.push_back({0xf10a7, Holder(self), flags});
-    return self;
-}
-Vt gFloatMapVt;
 
 // Counted fakes for the three filters.
 struct FakeCounted {
@@ -408,22 +348,14 @@ SideTables OurBaseTables()
 
 struct DestroyWorld {
     uint32_t age;
-    unsigned records;
-    unsigned nameKind; // 0 empty, 1 short, 2 long
     uint32_t nullMask; // bits: the heap members below, then the three filters
-    bool tree158;
     unsigned route;    // 0 the destructor, 1 the deleting destructor, 2 its +4 thunk
     uint32_t flags;
 };
 constexpr uint32_t kHeapMembers[] = {0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48};
 constexpr uint32_t kFilterMembers[] = {0x15c, 0x160, 0x164};
 
-std::string RecordText(std::mt19937 &rng)
-{
-    std::string s = "rec" + std::to_string(rng() % 100);
-    if (rng() & 1) s += " a text long enough for a heap buffer " + std::to_string(rng() % 1000);
-    return s;
-}
+Fakes gFakes[2]; // what a side's containers hold references to
 
 void Fill(System *sys, int side, const DestroyWorld &w, uint32_t seed)
 {
@@ -432,23 +364,18 @@ void Fill(System *sys, int side, const DestroyWorld &w, uint32_t seed)
     sys->InitCategoryLists();
     sys->InitTargetSurfaceNames();
     std::mt19937 rng(seed);
-    for (unsigned i = 0; i < w.records; ++i) {
-        nTSCASCore::SurfaceRecord r;
-        for (auto &t : r.mText) t = RecordText(rng);
-        sys->mRecords->push_back(r);
-    }
-    if (w.nameKind == 1) sys->mName.mText.mString.assign("face");
-    if (w.nameKind == 2) sys->mName.mText.mString.assign("a system name long enough to live on the heap");
-    if (w.tree158) sys->mTree158 = nTSCASCore::NewHeapTree(0x20);
-    auto *const floatMap = static_cast<uint8_t *>(sys->mFloatNameMap);
-    const void *fvt = gFloatMapVt.data();
-    std::memcpy(floatMap, &fvt, 4);
-    void **filters[3] = {&sys->mSkinBaseFilter, &sys->mSkinFilter, &sys->mOverlayFilter};
-    for (int f = 0; f < 3; ++f) {
-        gFilters[side][f] = {gCountedVt.data(), 0xf00u + static_cast<uint32_t>(f)};
-        *filters[f] = &gFilters[side][f];
+    gFakes[side] = {};
+    FillContainers(*static_cast<Iface *>(Face(sys, 2)), rng, gFakes[side]);
+    for (BodyPartEntryVector *stack : {sys->mStack, sys->mRedoStack}) {
+        const std::unique_ptr<BodyPartEntryVector> records(BuildStack(RandomSpecs(rng, 4), 0));
+        *stack = *records;
     }
     auto *const bytes = reinterpret_cast<uint8_t *>(sys);
+    for (int f = 0; f < 3; ++f) {
+        gFilters[side][f] = {gCountedVt.data(), 0xf00u + static_cast<uint32_t>(f)};
+        const FakeCounted *const filter = &gFilters[side][f];
+        std::memcpy(bytes + kFilterMembers[f], &filter, 4);
+    }
     for (unsigned i = 0; i < 11; ++i)
         if (w.nullMask & (1u << i)) std::memset(bytes + kHeapMembers[i], 0, 4);
     for (unsigned i = 0; i < 3; ++i)
@@ -530,29 +457,10 @@ DIFF_TEST(cTSCASBodyPartSystem_Destruct, 0xcdfb50)
     auto thunk = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(kDeletingThunk);
     Env env(ctx);
     Install(ctx);
-    gFloatMapVt = {};
-    gFloatMapVt[0] = reinterpret_cast<const void *>(&FloatMapDelete);
     gCountedVt = {};
     gCountedVt[1] = reinterpret_cast<const void *>(&FakeAddRef);
     gCountedVt[2] = reinterpret_cast<const void *>(&FakeRelease);
-    Redirect r1(ctx, 0xcfdf50, reinterpret_cast<const void *>(&F_cfdf50));
-    Redirect r3(ctx, 0xb64d00, reinterpret_cast<const void *>(&F_b64d00));
-    Redirect r4(ctx, 0xb64e00, reinterpret_cast<const void *>(&F_b64e00));
-    Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
-    Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
-    Redirect e1(ctx, 0xcdbf10, reinterpret_cast<const void *>(&EraseRecord<0xcdbf10>));
-    Redirect e2(ctx, 0xcdb5e0, reinterpret_cast<const void *>(&EraseRecord<0xcdb5e0>));
-    Redirect e3(ctx, 0xcdb4a0, reinterpret_cast<const void *>(&EraseRecord<0xcdb4a0>));
-    Redirect e4(ctx, 0xcdb400, reinterpret_cast<const void *>(&EraseRecord<0xcdb400>));
-    Redirect e5(ctx, 0xcdb970, reinterpret_cast<const void *>(&EraseRecord<0xcdb970>));
-    Redirect e6(ctx, 0xcdb710, reinterpret_cast<const void *>(&EraseRecord<0xcdb710>));
-    Redirect e7(ctx, 0xcdb540, reinterpret_cast<const void *>(&EraseRecord<0xcdb540>));
-    Redirect e8(ctx, 0xd0a8e0, reinterpret_cast<const void *>(&EraseRecord<0xd0a8e0>));
-    Redirect e9(ctx, 0xcdbc10, reinterpret_cast<const void *>(&EraseRecord<0xcdbc10>));
-    Redirect e10(ctx, 0xcdc280, reinterpret_cast<const void *>(&EraseRecord<0xcdc280>));
-    Redirect e11(ctx, 0xcdc300, reinterpret_cast<const void *>(&EraseRecord<0xcdc300>));
-    Redirect stacks(ctx, 0xcdf230, reinterpret_cast<const void *>(&StackDestroyRecord));
-    Redirect locked(ctx, 0xcfe450, reinterpret_cast<const void *>(&LockedDestroyRecord));
+    ImageHeap heap(ctx);
     {
         Stands stands;
         ReadOurs();
@@ -572,10 +480,7 @@ DIFF_TEST(cTSCASBodyPartSystem_Destruct, 0xcdfb50)
     for (uint32_t seed = 0; seed < 300; ++seed) {
         DestroyWorld w;
         w.age = rng() % 5;
-        w.records = rng() % 4;
-        w.nameKind = rng() % 3;
         w.nullMask = (rng() % 3 == 0) ? (rng() & 0x3fff) : 0;
-        w.tree158 = (rng() & 1) != 0;
         w.route = seed % 3;
         w.flags = rng() % 4;
         if (w.route == 0) w.flags = 0;
@@ -595,7 +500,7 @@ DIFF_TEST(cTSCASBodyPartSystem_Destruct, 0xcdfb50)
         std::vector<size_t> freed[2];
         bool selfFreed[2] = {};
         std::vector<uint32_t> after[2];
-        shape::StandIn s3(0xcf71f0, &Iface::ClearTreeAt14, &F_cf71f0), s4(0xcf7110, &Iface::ResetState, &F_cf7110);
+        shape::StandIn s3(0xcf71f0, &Iface::ClearRegionMasks, &F_cf71f0), s4(0xcf7110, &Iface::ResetState, &F_cf7110);
         for (int side = 0; side < 2; ++side) {
             void *const o = objects[side];
             gBase = static_cast<uint8_t *>(o);
@@ -620,6 +525,10 @@ DIFF_TEST(cTSCASBodyPartSystem_Destruct, 0xcdfb50)
         }
         ++ctx.cases;
         CompareEvents(ctx, seed, events[0], events[1]);
+        for (size_t i = 0; i < gFakes[0].mObjects.size(); ++i) {
+            const int32_t left[2] = {gFakes[0].mObjects[i]->mCount, gFakes[1].mObjects[i]->mCount};
+            if (left[0] != left[1]) ctx.Fail("Destruct seed %u: held object %zu keeps %d / %d references", seed, i, left[0], left[1]);
+        }
         if (freed[0] != freed[1])
             ctx.Fail("Destruct seed %u route %u flags %u: heap frees differ (%zu, %zu)", seed, w.route, w.flags, freed[0].size(),
                      freed[1].size());
@@ -756,7 +665,7 @@ std::vector<Forward> Forwards()
     return {
         F(3, 0xcf4f50, &Iface::ClearData), F(4, 0xcf3750, &Iface::LoadFaceData), F(5, 0xce09a0, &Iface::ImportPartData),
         F(6, 0xcf6ee0, &Iface::EraseAgeName), F(7, 0xcf3280, &Iface::HasAgeName), F(8, 0xcf3220, &Iface::HasActiveMorph),
-        F(9, 0xcf7110, &Iface::ResetState), F(10, 0xcf71f0, &Iface::ClearTreeAt14), F(11, 0xceaae0, &Iface::GetText),
+        F(9, 0xcf7110, &Iface::ResetState), F(10, 0xcf71f0, &Iface::ClearRegionMasks), F(11, 0xceaae0, &Iface::GetText),
         F(12, 0xcf74c0, &Iface::SaveSnapshot), F(13, 0xcf73e0, &Iface::RestoreSnapshot), F(14, 0xcfab70, &Iface::PopEntry),
         F(15, 0xcf6820, &Iface::RedoEntry), F(16, 0xcf6e80, &Iface::ClearStacks), F(17, 0xcf7370, &Iface::ClearPartWeight),
         F(18, 0xcfab60, &Iface::StackCount), F(19, 0xcf6810, &Iface::RedoStackCount), F(20, 0xce32b0, &Iface::RefreshPart),
@@ -778,8 +687,8 @@ std::vector<Forward> Forwards()
         F(53, 0xcf4130, &Iface::CollectLinkedParts), F(54, 0xb81a30, &Iface::StoreBlockB8),
         F(56, 0xcf80c0, &Iface::StoreBlockD8), F(58, 0xcf8140, &Iface::StoreKey), F(59, 0xcf2160, &Iface::GetKey),
         F(60, 0xcf81c0, &Iface::StoreDword108), F(62, 0xcf7f20, &Iface::StoreByte10C),
-        F(63, 0xce1ff0, &Iface::CheckRegionPairs), F(64, 0xcf76a0, &Iface::VisitIdsF7),
-        F(65, 0xcece60, &Iface::VisitIdsEA), F(66, 0xced0e0, &Iface::CollectRecordTexts),
+        F(63, 0xce1ff0, &Iface::CheckRegionPairs), F(64, 0xcf76a0, &Iface::SetOffsetLimits),
+        F(65, 0xcece60, &Iface::GetOffsetLimits), F(66, 0xced0e0, &Iface::CollectRecordTexts),
         F(67, 0xcf7ef0, &Iface::StoreByte129), F(70, 0xcf3720, &Iface::ByteGate120), F(71, 0xcf85e0, &Iface::SetAge),
         F(72, 0xcf3210, &Iface::AgeMask), F(74, 0xcf7f00, &Iface::StoreBlockC8),
         F(76, 0xce9840, &Iface::ExportPointDeltas), F(77, 0xce9b30, &Iface::ExportPointPositions),
@@ -815,7 +724,6 @@ const Direct kDirect[] = {
     {1, 4, 0, 0, kWord, false}, {1, 5, 0, 0, kWord, false},
 };
 
-void *Face(void *object, unsigned face) { return static_cast<uint8_t *>(object) + kFaceOffsets[face]; }
 void **VtOf(void *object, unsigned face) { return *reinterpret_cast<void ***>(Face(object, face)); }
 
 // The slot of the primary vtable a virtual member of ours sits in (read from its vcall thunk).
@@ -834,11 +742,7 @@ DIFF_TEST(cTSCASBodyPartSystem_Slots, 0xcf5f39)
     using namespace bpt_construct;
     Env env(ctx);
     Install(ctx);
-    Redirect r1(ctx, 0xcfdf50, reinterpret_cast<const void *>(&F_cfdf50));
-    Redirect r3(ctx, 0xb64d00, reinterpret_cast<const void *>(&F_b64d00));
-    Redirect r4(ctx, 0xb64e00, reinterpret_cast<const void *>(&F_b64e00));
-    Redirect newStand(ctx, 0x824632, reinterpret_cast<const void *>(&ImageNew));
-    Redirect deleteStand(ctx, 0x824624, reinterpret_cast<const void *>(&ImageSizedDelete));
+    ImageHeap heap(ctx);
     void *a = NewObjectBlock(), *b = NewObjectBlock();
     {
         Stands stands;

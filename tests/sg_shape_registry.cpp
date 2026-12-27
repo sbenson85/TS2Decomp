@@ -87,7 +87,7 @@ public:
         mine_ = ::new (GameAddress<void>(kMap)) cEventAttributeMap(*GameAddress<cEventAttributeMap>(kSimple.map));
         const auto record = [](uint32_t rva, uint32_t last, bool replace) {
             cEventAttribute a = *GameAddress<const cEventAttribute>(rva);
-            if (replace) a.mWord14 = last;
+            if (replace) a.mDataSize = last;
             return a;
         };
         (*mine_)[0x9bb24282] = record(0x106ba50, 4, true);
@@ -123,8 +123,8 @@ std::string Snapshot(const cEventAttributeMap *map)
     std::string out;
     char line[160];
     for (const auto &[key, a] : *map) {
-        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mWord08,
-                      a.mWord0C, a.mWord10, a.mWord14);
+        std::snprintf(line, sizeof line, "%08x:%08x:%s:%u:%u:%u:%u;", key, a.mId, a.mName ? a.mName : "<null>", a.mCount,
+                      a.mTypeId, a.mKind, a.mDataSize);
         out += line;
     }
     return out;

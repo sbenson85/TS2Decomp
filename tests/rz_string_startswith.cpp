@@ -17,11 +17,18 @@ using ObjectFn = uint32_t(__thiscall *)(const void *, const void *, bool);
 
 cRZString *New(const difftest::Context &ctx, const std::string &s)
 {
-    auto *r = new cRZString{};
+    auto *r = new cRZString();
     r->mVTable = ctx.image.At(kVTable);
     r->mString = s;
     r->mRefCount = 1;
     return r;
+}
+
+// Frees a string from New without a virtual call (its table is the game's).
+void Free(cRZString *s)
+{
+    s->cRZString::~cRZString();
+    ::operator delete(s);
 }
 
 std::string RandomString(std::mt19937 &rng, int maxLen)
@@ -95,7 +102,7 @@ DIFF_TEST(cRZString_StartsWith, kStartsWithText)
         }
         if (self->mString != start || self->mRefCount != 1 || other->mString != prefix || other->mRefCount != 1)
             ctx.Fail("StartsWith modified an operand");
-        delete self;
-        delete other;
+        Free(self);
+        Free(other);
     }
 }

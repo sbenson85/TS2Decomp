@@ -26,7 +26,7 @@ template <class T> struct Held {
 
 void Report(HRESULT hr, const char *file, uint32_t line)
 {
-    LogD3DError(static_cast<uint32_t>(hr), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(file)), line);
+    LogD3DError(hr, file, line);
 }
 
 template <class Texture> bool FilterSupported(Texture *texture, const char *file, const Lines &lines)

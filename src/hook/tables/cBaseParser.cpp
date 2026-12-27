@@ -1,14 +1,16 @@
 #include "hook/hooks.h"
 #include "gz/cBaseParser.h"
 
+extern "C" const uint8_t AN_ParserNamespace_Constructor, AN_ParserNamespace_Destructor; // gz/cBaseParser.cpp, gz/cParserNamespaces.cpp
+
 namespace {
 
 using nGZCommandParser::cBaseParserAdapters;
 #define HU_ADAPTER(name) reinterpret_cast<void *>(&cBaseParserAdapters::name)
 
 const HookSpec kHooks[] = {
-    {"nGZCommandParser_cBaseParser_Construct", 0xafd800, 32, 0x66d61d3c, MemberAddress(&nGZCommandParser::cBaseParser::Construct)},
-    {"nGZCommandParser_ParserNamespace_Construct", 0xafdc40, 32, 0x9096fcfd, MemberAddress(&nGZCommandParser::ParserNamespace::Construct)},
+    {"nGZCommandParser_cBaseParser_Construct", 0xafd800, 32, 0x66d61d3c, const_cast<uint8_t *>(&nGZCommandParser::AN_cBaseParser_Constructor)},
+    {"nGZCommandParser_ParserNamespace_Construct", 0xafdc40, 32, 0x9096fcfd, const_cast<uint8_t *>(&AN_ParserNamespace_Constructor)},
     // The cIGZUnknown face (lane HU).
     {"cBaseParser_QueryInterface", 0xb05940, 32, 0x0cf55d89, HU_ADAPTER(QueryInterface)},
     {"cBaseParser_AddRef", 0xaff100, 14, 0x7fb46298, HU_ADAPTER(AddRef)},
@@ -62,7 +64,7 @@ const HookSpec kHooks[] = {
     {"cBaseParser_PushNamespace", 0xb05770, 32, 0x936520e0, HU_ADAPTER(PushNamespace)},
     {"cBaseParser_PurgeNamespace", 0xb05640, 32, 0xa3920f17, HU_ADAPTER(PurgeNamespace)},
     {"ParserNamespace_Clear", 0xb05d70, 32, 0x0cc609f7, MemberAddress(&nGZCommandParser::ParserNamespace::Clear)},
-    {"ParserNamespace_Destruct", 0xafe800, 32, 0x19058555, MemberAddress(&nGZCommandParser::ParserNamespace::Destruct)},
+    {"ParserNamespace_Destruct", 0xafe800, 32, 0x19058555, const_cast<uint8_t *>(&AN_ParserNamespace_Destructor)},
     {"ParserNamespace_FindPath", 0xb036d0, 32, 0x5f4a63d8, MemberAddress(&nGZCommandParser::ParserNamespace::FindPath)},
     {"VariableTable_ClearNodes", 0xafcb90, 32, 0x4497eab1, reinterpret_cast<void *>(&nGZCommandParser::VariableTable::ClearNodes)},
     {"NamePool_Reset", 0xaf6960, 32, 0xf299f3bf, HU_ADAPTER(ResetNamePool)},
@@ -75,7 +77,7 @@ const HookSpec kHooks[] = {
     // Pending calls and the destructor.
     {"cBaseParser_DestroyPendingCalls", 0xafc470, 32, 0x59390c16, reinterpret_cast<void *>(&nGZCommandParser::DestroyPendingCalls)},
     {"cBaseParser_DestroyPendingCallVector", 0xafe000, 32, 0xf81788cc, HU_ADAPTER(DestroyPendingCallVector)},
-    {"cBaseParser_Destruct", 0xafe1b0, 32, 0x6e321514, MemberAddress(&nGZCommandParser::cBaseParser::Destruct)},
+    {"cBaseParser_Destruct", 0xafe1b0, 32, 0x6e321514, const_cast<uint8_t *>(&nGZCommandParser::AN_cBaseParser_Destructor)},
     {"cBaseParser_DeletingDestructor", 0xaff070, 32, 0x4141d400, HU_ADAPTER(DeletingDestructor)},
 };
 REGISTER_HOOKS(kHooks);

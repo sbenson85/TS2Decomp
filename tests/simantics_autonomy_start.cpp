@@ -63,7 +63,7 @@ void BuildStart(WorldP &w, uint32_t seed)
         Use(w.vtFk[kHeld + i], 1, 0);
         Use(w.vtFk[kHeld + i], 2, 0);
     }
-    RetValue(&self->mPersonVTable, 50, (r() % 3 == 0) ? 0u : (r() % 2000) + 1, w);
+    RetValue(self->mPersonFace, 50, (r() % 3 == 0) ? 0u : (r() % 2000) + 1, w);
     RetObject(&w.fk[kStackObject], 280, r() % 2 ? &w.fk[kOwner] : &w.fk[kOtherOwner], w);
     RetValue(&w.fk[kOwner], 104, NoiseAl(r, r() % 2), w);
     RetValue(&w.fk[kOtherOwner], 104, NoiseAl(r, r() % 2), w);
@@ -82,7 +82,7 @@ void BuildStart(WorldP &w, uint32_t seed)
     self->mObjectRegistry = registry;
 
     new (&self->mActionName) EmbeddedString();
-    self->mActionName.mText = (r() % 2) ? "old name" : "";
+    self->mActionName.Text() = (r() % 2) ? "old name" : "";
     self->mSearchTick = static_cast<int32_t>(r() % 100000);
     self->mHasChoice = static_cast<uint8_t>(r() % 2);
     self->mActionParameterA = r();
@@ -107,7 +107,7 @@ void BuildStart(WorldP &w, uint32_t seed)
         a.mStackObjectId = static_cast<uint16_t>(r());
         a.mEntryIndex = static_cast<uint16_t>(r());
         a.mExpiryTick = static_cast<int32_t>(r() % 5000);
-        a.mName.mText = (r() % 2) ? "earlier" : "";
+        a.mName.Text() = (r() % 2) ? "earlier" : "";
         recent.push_back(a);
     }
     recent.shrink_to_fit();
@@ -135,11 +135,13 @@ void FinishStart(WorldP &w, StartCoverage *cover, uint32_t result)
     std::vector<uint32_t> d;
     DescribeVector(self->mChoices, d);
     DescribeVector(self->mRecentActions, d);
-    d.push_back(TextCode(self->mActionName.mText));
+    d.push_back(TextCode(self->mActionName.Text()));
     d.push_back(self->mActionParameterA);
     d.push_back(self->mActionParameterB);
     d.push_back(static_cast<uint32_t>(self->mActionParameterC));
-    for (int i = 0; i < 8; i += 2) d.push_back(self->mActionArguments[i] | (static_cast<uint32_t>(self->mActionArguments[i + 1]) << 16));
+    for (int i = 0; i < 8; i += 2)
+        d.push_back(static_cast<uint16_t>(self->mActionArguments[i]) |
+                    (static_cast<uint32_t>(static_cast<uint16_t>(self->mActionArguments[i + 1])) << 16));
     d.push_back(self->mHasChoice);
     d.push_back(self->mChosen ? static_cast<uint32_t>(self->mChosen - self->mChoices.data()) : 0xdeadu);
     gTrace.insert(gTrace.end(), d.begin(), d.end());

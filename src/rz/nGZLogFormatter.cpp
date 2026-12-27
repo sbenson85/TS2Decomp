@@ -3,7 +3,7 @@
 #include "rz/nGZLog.h"
 
 #include "game/game.h"
-#include "game/import.h"
+#include "game/import_slots.h"
 #include "game/vtable.h"
 
 #include <cstdio>
@@ -13,39 +13,18 @@
 
 #include <windows.h>
 
+#include "gz/cIGZOStream.h"
+
 namespace nGZLog {
 namespace {
 
-// The record's slots.
-constexpr int kRecordSlotLevel = 3;
-constexpr int kRecordSlotMessage = 4;
-constexpr int kRecordSlotGroup = 5;
-constexpr int kRecordSlotTime = 6;
-constexpr int kRecordSlotField7 = 7;    // 'f'
-constexpr int kRecordSlotDuration8 = 8; // 'c'
-constexpr int kRecordSlotField9 = 9;    // 'C'
-constexpr int kRecordSlotDuration10 = 10; // 'p'
-constexpr int kRecordSlotField11 = 11;  // 'r'
-constexpr int kRecordSlotFile = 12;
-constexpr int kRecordSlotLine = 13;
-using RecordWordFn = int32_t(__thiscall *)(void *);
-using RecordTextFn = const char *(__thiscall *)(void *);
-
-// The output stream's slots: a C string and a cIGZString.
-constexpr int kStreamSlotText = 14;
-constexpr int kStreamSlotString = 15;
-using StreamTextFn = uint32_t(__thiscall *)(void *, const char *);
-using StreamStringFn = uint32_t(__thiscall *)(void *, const void *);
-
-// The memory report object's slot that prints into a string.
-constexpr int kReportSlotPrint = 9;
+// The memory report's print arguments (the object comes from an export the game's own executable does not have).
 constexpr uint32_t kReportArgument1 = 9;
 constexpr uint32_t kReportArgument2 = 0x39;
 constexpr uint32_t kReportArgument3 = 0;
-using ReportPrintFn = void(__thiscall *)(void *, cRZString *, uint32_t, uint32_t, uint32_t);
 
-constexpr uint32_t kIatGetModuleHandleA = 0xd9a114;
-constexpr uint32_t kIatGetProcAddress = 0xd9a124;
+constexpr IatSlot kIatGetModuleHandleA = &ts2_rva_d9a114;
+constexpr IatSlot kIatGetProcAddress = &ts2_rva_d9a124;
 using GetModuleHandleAFn = HMODULE(WINAPI *)(const char *);
 using GetProcAddressFn = FARPROC(WINAPI *)(HMODULE, const char *);
 
@@ -71,33 +50,13 @@ constexpr char kPresetWord[] = "logFormatterPreset";
 constexpr char kSeparator[] = " ";
 constexpr char kNewline[] = "\n";
 
-int32_t RecordWord(void *record, int slot)
+
+// The output stream's C string and cIGZString writes (their results are not looked at).
+void WriteText(cIGZOStream *stream, const char *text) { stream->SetRZCharStr(text); }
+void WriteString(cIGZOStream *stream, const cRZString &text)
 {
-    switch (slot) {
-    case kRecordSlotLevel: return VirtualCall<RecordWordFn, kRecordSlotLevel>(record);
-    case kRecordSlotTime: return VirtualCall<RecordWordFn, kRecordSlotTime>(record);
-    case kRecordSlotField7: return VirtualCall<RecordWordFn, kRecordSlotField7>(record);
-    case kRecordSlotDuration8: return VirtualCall<RecordWordFn, kRecordSlotDuration8>(record);
-    case kRecordSlotField9: return VirtualCall<RecordWordFn, kRecordSlotField9>(record);
-    case kRecordSlotDuration10: return VirtualCall<RecordWordFn, kRecordSlotDuration10>(record);
-    case kRecordSlotField11: return VirtualCall<RecordWordFn, kRecordSlotField11>(record);
-    default: return VirtualCall<RecordWordFn, kRecordSlotLine>(record);
-    }
+    stream->SetGZStr(text.AsInterface());
 }
-
-const char *RecordText(void *record, int slot)
-{
-    switch (slot) {
-    case kRecordSlotMessage: return VirtualCall<RecordTextFn, kRecordSlotMessage>(record);
-    case kRecordSlotGroup: return VirtualCall<RecordTextFn, kRecordSlotGroup>(record);
-    default: return VirtualCall<RecordTextFn, kRecordSlotFile>(record);
-    }
-}
-
-const char *NoPreset() { return *GameAddress<const char *>(cLogService::kNoPresetPointerRva); }
-
-uint32_t WriteText(void *stream, const char *text) { return VirtualCall<StreamTextFn, kStreamSlotText>(stream, text); }
-uint32_t WriteString(void *stream, const cRZString &text) { return VirtualCall<StreamStringFn, kStreamSlotString>(stream, &text); }
 
 } // namespace
 
@@ -139,7 +98,7 @@ void cLogTimestamp::Update(int32_t milliseconds)
 
 // ---- the formatter ----
 
-int32_t __stdcall cLogFormatterText::LevelIndex(int32_t level)
+int32_t __stdcall cGZLogFormatterText::LevelIndex(int32_t level)
 {
     switch (level) {
     case 2: return 0;
@@ -151,19 +110,19 @@ int32_t __stdcall cLogFormatterText::LevelIndex(int32_t level)
     }
 }
 
-uint8_t __fastcall LookupAlias(AliasMap *self, void *, const char *name, cRZString *out)
+uint8_t AliasMap::Lookup(const char *name, cRZString *out)
 {
     out->Erase(0, 0xffffffffu);
-    const auto found = self->find(LogString(name));
-    if (found == self->end()) return 0;
-    out->Assign(*found->second.AsInterface());
+    const auto found = find(LogString(name));
+    if (found == end()) return 0;
+    *out = *found->second.AsInterface();
     return 1;
 }
 
-void cLogFormatterText::SetFormat(int32_t level, const char *preset)
+void cGZLogFormatterText::SetFormat(int32_t level, const char *preset)
 {
     LogString text;
-    if (!mAliases || !LookupAlias(mAliases, nullptr, preset, &text)) return;
+    if (!mAliases || !mAliases->Lookup(preset, &text)) return;
     const int32_t index = LevelIndex(level);
     if (index != -1) {
         mFormats[index].mString = text.mString;
@@ -177,21 +136,21 @@ void cLogFormatterText::SetFormat(int32_t level, const char *preset)
     } else if (level == kLevelNone) {
         for (int i = 0; i < kFormatCount; ++i) {
             mFormats[i].mString.assign("", 0);
-            mPresets[i].mString.assign(NoPreset());
+            mPresets[i].mString.assign(NoPresetName());
         }
     }
 }
 
-cRZString *cLogFormatterText::Format(void *record)
+cRZString *cGZLogFormatterText::Format(cIGZLogRecord *record)
 {
     Compose(record);
     return &mOutput;
 }
 
-void cLogFormatterText::Compose(void *record)
+void cGZLogFormatterText::Compose(cIGZLogRecord *record)
 {
     mOutput.mString.clear();
-    const int32_t index = LevelIndex(RecordWord(record, kRecordSlotLevel));
+    const int32_t index = LevelIndex(record->Level());
     if (index == -1 || mFormats[index].mString.empty()) return;
     const std::string &format = mFormats[index].mString;
     const uint32_t length = mFormats[index].Strlen();
@@ -216,14 +175,14 @@ void cLogFormatterText::Compose(void *record)
     }
 }
 
-void cLogFormatterText::Expand(void *record, char code)
+void cGZLogFormatterText::Expand(cIGZLogRecord *record, char code)
 {
     std::string &out = mOutput.mString;
     char text[kTextSize];
     switch (code) {
     case 'N': {
         // The message with its line breaks as spaces.
-        LogString message(RecordText(record, kRecordSlotMessage));
+        LogString message(record->Message());
         for (uint32_t i = 0; i < message.Strlen(); ++i)
             if (message.mString[i] == '\n') message.mString[i] = ' ';
         out.append(message.mString);
@@ -231,7 +190,7 @@ void cLogFormatterText::Expand(void *record, char code)
     }
     case 'M': {
         // The message, less a final line break.
-        const char *message = RecordText(record, kRecordSlotMessage);
+        const char *message = record->Message();
         out.append(message);
         const int32_t last = static_cast<int32_t>(std::strlen(message)) - 1;
         if (last >= 0 && message[last] == '\n') out.resize(mOutput.Strlen() - 1, 0);
@@ -241,52 +200,52 @@ void cLogFormatterText::Expand(void *record, char code)
         out.push_back('%');
         return;
     case 'G':
-        out.append(RecordText(record, kRecordSlotGroup));
+        out.append(record->Group());
         return;
     case 'L':
-        out.append(LevelName(RecordWord(record, kRecordSlotLevel)));
+        out.append(cService::LevelText(record->Level()));
         return;
     case 'F':
-        if (!RecordText(record, kRecordSlotFile)) return;
-        out.append(RecordText(record, kRecordSlotFile));
+        if (!record->File()) return;
+        out.append(record->File());
         out.push_back('(');
-        mScratch.Sprintf(kDecimal, RecordWord(record, kRecordSlotLine));
+        mScratch.Sprintf(kDecimal, record->Line());
         out.append(mScratch.mString);
         out.push_back(')');
         return;
     case 'D':
-        mTimestamp->Update(RecordWord(record, kRecordSlotTime));
+        mTimestamp->Update(record->Time());
         out.append(mTimestamp->mDate);
         return;
     case 't':
-        mTimestamp->Update(RecordWord(record, kRecordSlotTime));
+        mTimestamp->Update(record->Time());
         out.append(mTimestamp->mClock);
         return;
     case 'e':
-        mTimestamp->Update(RecordWord(record, kRecordSlotTime));
+        mTimestamp->Update(record->Time());
         out.append(mTimestamp->mElapsed);
         return;
     case 'c':
-        cLogTimestamp::FormatElapsed(RecordWord(record, kRecordSlotDuration8), text);
+        cLogTimestamp::FormatElapsed(record->CpuTime(), text);
         out.append(text, std::strlen(text));
         return;
     case 'p':
-        cLogTimestamp::FormatElapsed(RecordWord(record, kRecordSlotDuration10), text);
+        cLogTimestamp::FormatElapsed(record->SinceLast(), text);
         out.append(text, std::strlen(text));
         return;
     case 'C':
-        mScratch.Sprintf(kDecimal, RecordWord(record, kRecordSlotField9));
+        mScratch.Sprintf(kDecimal, record->ExtraNumber());
         break;
     case 'f':
-        mScratch.Sprintf(kDecimal, RecordWord(record, kRecordSlotField7));
+        mScratch.Sprintf(kDecimal, record->Frame());
         break;
     case 'r':
-        mScratch.Sprintf(kDecimal, RecordWord(record, kRecordSlotField11));
+        mScratch.Sprintf(kDecimal, record->Number());
         break;
     case 'R': {
-        void *report = MemoryReport();
+        cIUnidentifiedMemoryReport *report = MemoryReport();
         if (!report) return;
-        VirtualCall<ReportPrintFn, kReportSlotPrint>(report, &mScratch, kReportArgument1, kReportArgument2, kReportArgument3);
+        report->Print(&mScratch, kReportArgument1, kReportArgument2, kReportArgument3);
         break;
     }
     default:
@@ -295,7 +254,7 @@ void cLogFormatterText::Expand(void *record, char code)
     out.append(mScratch.mString);
 }
 
-void cLogFormatterText::Write(void *stream)
+void cGZLogFormatterText::Write(cIGZOStream *stream)
 {
     WriteText(stream, kFormatterWord);
     WriteText(stream, kSeparator);
@@ -308,16 +267,30 @@ void cLogFormatterText::Write(void *stream)
         WriteText(stream, kSeparator);
         WriteString(stream, mPresets[LevelIndex(level)]);
         WriteText(stream, kSeparator);
-        WriteText(stream, LevelName(level));
+        WriteText(stream, cService::LevelText(level));
         WriteText(stream, kNewline);
     }
 }
 
-cLogFormatterText *cLogFormatterText::Clone()
+void cGZLogFormatterText::SetAliasMap(AliasMap *aliases)
 {
-    void *memory = ::operator new(kSize);
-    cLogFormatterText *clone = memory ? static_cast<cLogFormatterText *>(memory)->Construct() : nullptr;
-    // ORIGINAL-BUG: a failed allocation is not checked; the calls below go through null.
+    mAliases = aliases;
+    SetFormat(0, NoPresetName());
+}
+
+void cGZLogFormatterText::SetTimestamp(cLogTimestamp *timestamp)
+{
+    mTimestamp = timestamp;
+}
+
+const char *cGZLogFormatterText::Name()
+{
+    return mName.mString.c_str();
+}
+
+cGZLogFormatterText *cGZLogFormatterText::Clone()
+{
+    cGZLogFormatterText *clone = new cGZLogFormatterText;
     clone->SetAliasMap(mAliases);
     clone->SetTimestamp(mTimestamp);
     for (int i = 0; i < kFormatCount; ++i) {
@@ -327,12 +300,12 @@ cLogFormatterText *cLogFormatterText::Clone()
     return clone;
 }
 
-void *__cdecl MemoryReport()
+cIUnidentifiedMemoryReport *__cdecl MemoryReport()
 {
-    const HMODULE module = ImportFunction<GetModuleHandleAFn, kIatGetModuleHandleA>()(nullptr);
-    const FARPROC report = ImportFunction<GetProcAddressFn, kIatGetProcAddress>()(module, "__export__GetMemoryReport");
+    const HMODULE module = ImportSlot<GetModuleHandleAFn, kIatGetModuleHandleA>()(nullptr);
+    const FARPROC report = ImportSlot<GetProcAddressFn, kIatGetProcAddress>()(module, "__export__GetMemoryReport");
     if (!report) return nullptr;
-    return reinterpret_cast<void *(__cdecl *)()>(report)();
+    return reinterpret_cast<cIUnidentifiedMemoryReport *(__cdecl *)()>(report)();
 }
 
 } // namespace nGZLog

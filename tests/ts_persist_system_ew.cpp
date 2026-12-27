@@ -19,7 +19,10 @@
 #include "rz/nGZLog.h"
 #include "simantics/ServiceRefVector.h"
 #include "ts/cTSPersistSystem.h"
+#include "ts/cTSKeyXlate.h"
+#include "rz/PathFileOps.h"
 #include "ts/DirectoryListing.h"
+#include "directory_listing_code.h"
 #include "code_patch.h"
 #include "ts_persist_system_shape.h"
 
@@ -328,11 +331,14 @@ PS_TEST(TSPersistSystemEW_OpenSegmentByInfo, 0x1ddb10)
     adt::GlobalOverride<void *> findFirst(ctx, kIatFindFirstFileA, reinterpret_cast<void *>(&FakeFindFirstFileA));
     adt::GlobalOverride<void *> findClose(ctx, kIatFindClose, reinterpret_cast<void *>(&FakeFindClose));
     CodePatch writablePatch(ctx.image.At<uint8_t>(0x1c2182), reinterpret_cast<void *>(&WritableStand));
+    CodePatch writableOursPatch(reinterpret_cast<void *>(&PathIsWritable), reinterpret_cast<void *>(&WritableStand));
     CodePatch touchPatch(ctx.image.At<uint8_t>(0x1c116e), reinterpret_cast<void *>(&TouchStand));
+    CodePatch touchOursPatch(reinterpret_cast<void *>(&PathCreateOrTouch), reinterpret_cast<void *>(&TouchStand));
     CodePatch setUpPatch(ctx.image.At<uint8_t>(0x1e7230), reinterpret_cast<void *>(&SetUpStand));
     // Since lane FL our OpenSegmentByInfo calls our SetUpSegment, not the image: the same stand-in goes over it.
     CodePatch setUpOursPatch(shape::MemberCode(&cTSPersistSystem::SetUpSegment), reinterpret_cast<void *>(&SetUpStand));
     CodePatch filtersPatch(ctx.image.At<uint8_t>(0x1dab60), reinterpret_cast<void *>(&FiltersStand));
+    CodePatch filtersOursPatch(reinterpret_cast<void *>(&InstallSegmentKeyTranslations), reinterpret_cast<void *>(&FiltersStand));
     adt::gFakes[gPrimary] = adt::kConsole;
     adt::gFakes[gPrimary + 0x68] = adt::kLock;
     adt::gFakes[ctx.image.At<uint8_t>(kDirectorStatic)] = adt::kAdapter;
@@ -761,13 +767,14 @@ PS_TEST(TSPersistSystemEW_IsSegmentWritable, 0x1e1d70)
     directoryPtr = directory.get();
     databasePtr = database.get();
     // The listing is ours now (DirectoryListing): stand in for the image's methods and ours.
-    shape::StandIn ctorPatch(0x1f58f0, &DirectoryListingAdapters::Construct, &ListingCtor);
+    shape::StandIn ctorPatch(0x1f58f0, &DirectoryListingCtorCode, &ListingCtor);
     shape::StandIn firstPatch(0x1f6dd0, &DirectoryListing::First, &ListingFirst);
     shape::StandIn pathPatch(0x1f64f0, &DirectoryListing::EntryPath, &ListingPath);
     shape::StandIn kindPatch(0x1f65c0, &DirectoryListing::EntryKind, &ListingKind);
     shape::StandIn nextPatch(0x1f61e0, &DirectoryListing::Next, &ListingNext);
-    shape::StandIn dtorPatch(0x1f6090, &DirectoryListingAdapters::Destruct, &ListingDtor);
+    shape::StandIn dtorPatch(0x1f6090, &DirectoryListingDtorCode, &ListingDtor);
     CodePatch writablePatch(ctx.image.At<uint8_t>(0x1c2182), reinterpret_cast<void *>(&WritableStandByName));
+    CodePatch writableOursPatch(reinterpret_cast<void *>(&PathIsWritable), reinterpret_cast<void *>(&WritableStandByName));
     uint32_t listed = 0, packedSeen = 0;
     for (uint32_t seed = 0; seed < 600; ++seed) {
         SideResult sides[2];

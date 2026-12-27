@@ -24,6 +24,9 @@
 // address stored by the cTSSimCOMDirector constructor 0x415ae0): hooked to Create. The game's vtables are referenced only by
 // that creator and the deleting destructor 0x4b72e0. The RVA hooks on the old functions are adapters (cTSNeighborAdapters).
 
+class cITSDataTables;
+struct ServiceRefVector;
+
 // cITSNeighbor: the neighbour's own face (+0), slots 6..53 after cIGZSerializable's. Callers of other objects keep the generated
 // ifaces::cITSNeighbor view.
 class cITSNeighbor : public cIGZSerializable {
@@ -44,12 +47,12 @@ public:
     virtual void SetPersonData(void *personData) = 0;
     // folded 0x148ba0 (slot 12): the relationship table (+0x18).
     virtual void *GetRelationshipTable() = 0;
-    // folded 0x4b8d20 (slot 13, ret 4): a counted store of the record object (+0x1c).
-    virtual void SetRecord(void *record) = 0;
+    // folded 0x4b8d20 (slot 13, ret 4): a counted store of the record object (+0x1c), the data tables.
+    virtual void SetRecord(cITSDataTables *record) = 0;
     // 0x4b7950 (slot 14, ret 4): the record object (+0x1c). With none yet, `create` set, a non-zero id and group (+0x200):
     // asks the persist service for key {0x3053cf74, group, id, 0xaace2efb} (interface 0x3053cf67) and, when it has none,
     // makes one through the director framework (class 0x3053cf74) and initialises it with 0.
-    virtual void *GetRecord(uint8_t create) = 0;
+    virtual cITSDataTables *GetRecord(uint8_t create) = 0;
     // folded 0x149cf0 (slot 15): the person data id (+0x10).
     virtual uint32_t GetPersonDataId() = 0;
     // 0x4b80a0 (slot 16, ret 4): the attribute at the index (0 for 0xe7 and up; no check below zero). AX only.
@@ -100,7 +103,7 @@ public:
     // gives the first name (its slot 49) and, through its slot 54 object's slot 7, the last name; the second-language service's
     // slot 38 object formats them (its slot 28) when there is one, otherwise the name is the non-empty one of the two or
     // "first last". A non-empty name is then put through a string of table 0x336 (entry: the attribute 0xe6 through the person-data
-    // cache object 0x54ac40 gives, or this slot 16) as its format, when that string exists.
+    // cache object PersonOfNeighbor gives, or this slot 16) as its format, when that string exists.
     virtual uint8_t BuildDisplayName(void *sink) = 0;
     // folded 0x15e970 / 0x2109b0 (slots 41 / 42, the second ret 4): the word at +0x24 (the related count the manager fills).
     virtual uint32_t GetRelatedCount() = 0;
@@ -123,8 +126,8 @@ public:
     virtual cIGZPersistResource *AsPersistResource() = 0;
     // folded 0x18a7a0 (slot 49, ret 4): false.
     virtual uint8_t AnswersNo(void *argument) = 0;
-    // 0x4b7f30 (slot 50, ret 0xc): runs 0x55cce0 on a temporary holder of this neighbour with the three arguments.
-    virtual void RunRelationshipQuery(uint32_t a, uint32_t b, uint32_t c) = 0;
+    // 0x4b7f30 (slot 50, ret 0xc): cTSLearnedBehaviors::Collect for this neighbour with the three arguments.
+    virtual void RunRelationshipQuery(ServiceRefVector *out, uint32_t kinds, int32_t minimumScore) = 0;
     // 0x4b7f90 / 0x4b8de0 (slots 51 / 52, ret 4 / 8): the words at +0x20c (which 1) / +0x210 (which 2); 0 for others / store.
     virtual uint32_t GetExtraWord(int32_t which) = 0;
     virtual void SetExtraWord(int32_t which, uint32_t value) = 0;
@@ -183,8 +186,8 @@ public:
     void *GetPersonData() override;
     void SetPersonData(void *personData) override;
     void *GetRelationshipTable() override;
-    void SetRecord(void *record) override;
-    void *GetRecord(uint8_t create) override;
+    void SetRecord(cITSDataTables *record) override;
+    cITSDataTables *GetRecord(uint8_t create) override;
     uint32_t GetPersonDataId() override;
     uint16_t GetAttribute(int32_t index) override;
     void SetAttribute(int32_t index, uint16_t value) override;
@@ -220,7 +223,7 @@ public:
     uint8_t GetValueRatioB(uint16_t key, float *out) override;
     cIGZPersistResource *AsPersistResource() override;
     uint8_t AnswersNo(void *argument) override;
-    void RunRelationshipQuery(uint32_t a, uint32_t b, uint32_t c) override;
+    void RunRelationshipQuery(ServiceRefVector *out, uint32_t kinds, int32_t minimumScore) override;
     uint32_t GetExtraWord(int32_t which) override;
     void SetExtraWord(int32_t which, uint32_t value) override;
 
@@ -244,18 +247,20 @@ public:
     // +0x00 / +0x04: the two vtable pointers.
     uint32_t mRefCount;         // +0x08
     int16_t mId;                // +0x0c
-    uint16_t mPad0E;            // +0x0e
+    uint16_t mUnidentified0e;   // +0x0e // UNKNOWN: left alone by the constructor; no access seen
     uint32_t mPersonDataId;     // +0x10 the data id of the person data object
     void *mPersonData;          // +0x14 counted
     void *mRelationships;       // +0x18 counted relationship table
     void *mRecord;              // +0x1c counted record object (second resource)
-    uint8_t mFlag20;            // +0x20
+    // +0x20: the count of related neighbours is stale: MarkFamilyChanged (0x4be0e0) sets it, CountRelatedNeighbors (0x4bfd00)
+    // asks it.
+    uint8_t mRelatedCountStale;
     uint8_t mModified;          // +0x21
-    uint8_t mPad22[2];          // +0x22
-    uint32_t mField24;          // +0x24 the related count
+    uint8_t mUnidentified22[2]; // +0x22 // UNKNOWN: left alone by the constructor; no access seen
+    uint32_t mRelatedCount;     // +0x24 the related count
     uint32_t mLayoutVersion;    // +0x28 the layout number Read/Write carry
     uint16_t mAttributes[kAttributeCount]; // +0x2c
-    uint16_t mPad1FA;           // +0x1fa
+    uint16_t mUnidentified1fa;  // +0x1fa // UNKNOWN: left alone by the constructor; no access seen
     uint32_t mKey[4];           // +0x1fc type, group, instance, instance high
     uint32_t mExtra20C;         // +0x20c
     uint32_t mExtra210;         // +0x210
@@ -266,9 +271,9 @@ static_assert(offsetof(cTSNeighbor, mPersonDataId) == 0x10);
 static_assert(offsetof(cTSNeighbor, mPersonData) == 0x14);
 static_assert(offsetof(cTSNeighbor, mRelationships) == 0x18);
 static_assert(offsetof(cTSNeighbor, mRecord) == 0x1c);
-static_assert(offsetof(cTSNeighbor, mFlag20) == 0x20);
+static_assert(offsetof(cTSNeighbor, mRelatedCountStale) == 0x20);
 static_assert(offsetof(cTSNeighbor, mModified) == 0x21);
-static_assert(offsetof(cTSNeighbor, mField24) == 0x24);
+static_assert(offsetof(cTSNeighbor, mRelatedCount) == 0x24);
 static_assert(offsetof(cTSNeighbor, mLayoutVersion) == 0x28);
 static_assert(offsetof(cTSNeighbor, mAttributes) == 0x2c);
 static_assert(offsetof(cTSNeighbor, mKey) == 0x1fc);

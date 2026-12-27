@@ -220,10 +220,10 @@ std::string Hash(const std::string &s)
     return buf;
 }
 
-bool __cdecl RecStartCrash(const std::string &url, const std::wstring &handler, const std::wstring &database)
+bool __cdecl RecStartCrash(const std::string &, const std::wstring &handler, const std::wstring &database)
 {
-    // The upload address is logged by length and hash only.
-    Log("StartCrashReporter(url %s, handler %s, database %s)", Hash(url).c_str(), Narrow(handler).c_str(), Narrow(database).c_str());
+    // The upload address is ignored by StartCrashReporter (contract: crash-reporter-start.md) and never copied into the repo.
+    Log("StartCrashReporter(handler %s, database %s)", Narrow(handler).c_str(), Narrow(database).c_str());
     return false;
 }
 void __cdecl RecAnalytics(uint32_t low, uint32_t high)
@@ -374,7 +374,7 @@ DIFF_TEST(WinMainInfra_WinMain, kWinMain)
     static const wchar_t *const kCommandLines[] = {L"", L"Sims2EP9.exe -w", L"Sims2EP9.exe -memoryReport", L"\"C:\\Games\\The Sims 2\\Sims2EP9.exe\" /memoryReport -lang:en",
                                                   L"x -MEMORYREPORT:1 -memoryReportExtra", L"\u00e9 \u00fc \u4e2d -x \"a b\""};
     static const wchar_t *const kModulePaths[] = {L"C:\\Games\\The Sims 2\\Sims2EP9.exe", L"Sims2EP9.exe", L"C:\\a/b\\c.exe", L"/x"};
-    static const wchar_t *const kTempPaths[] = {L"C:\\Users\\player\\AppData\\Local\\Temp\\", L"D:\\t\\", L""};
+    static const wchar_t *const kTempPaths[] = {L"C:\\Temp\\AppData\\Local\\Temp\\", L"D:\\t\\", L""};
     std::mt19937 rng(0xc2b87c);
     for (int i = 0; i < 160; ++i) {
         Script &s = gScript;

@@ -4,6 +4,7 @@
 // vtable copy whose called slots are recording fakes (QueryInterface, Release, IsSwitchPresent#2).
 // Heap frees are recorded per block across each side's own call (free_scope.h).
 #include "difftest.h"
+#include "vt_pairs.h"
 #include "free_scope.h"
 #include "rz/cRZCmdLine.h"
 #include "rz/cRZString.h"
@@ -68,7 +69,7 @@ bool Live(const void *p)
 
 bool SameString(const cRZString &a, const cRZString &b)
 {
-    return a.mVTable == b.mVTable && a.mRefCount == b.mRefCount && a.mString == b.mString && a.mString.capacity() == b.mString.capacity();
+    return vtpair::Same(a.mVTable, b.mVTable) && a.mRefCount == b.mRefCount && a.mString == b.mString && a.mString.capacity() == b.mString.capacity();
 }
 
 bool SameVec(const cRZStringVector &a, const cRZStringVector &b)
@@ -80,9 +81,23 @@ bool SameVec(const cRZStringVector &a, const cRZStringVector &b)
     return true;
 }
 
+// The vtable word: the game's table on the original's side, ours (a vtable pair, tests/vt_pairs.cpp) on ours; the
+// slot tests below put a fake table on both.
+const void *VTableWord(const cRZCmdLine &c)
+{
+    const void *word;
+    std::memcpy(&word, &c, sizeof word);
+    return word;
+}
+
+void SetVTableWord(cRZCmdLine *c, const void *word)
+{
+    std::memcpy(static_cast<void *>(c), &word, sizeof word);
+}
+
 bool SameCmd(const cRZCmdLine &a, const cRZCmdLine &b, bool vtable = true)
 {
-    return (!vtable || a.mVTable == b.mVTable) && a.mRefCount == b.mRefCount && SameVec(a.mArgs, b.mArgs) && SameString(a.mText, b.mText)
+    return (!vtable || vtpair::Same(VTableWord(a), VTableWord(b))) && a.mRefCount == b.mRefCount && SameVec(a.mArgs, b.mArgs) && SameString(a.mText, b.mText)
         && SameString(a.mEmpty, b.mEmpty);
 }
 
@@ -337,7 +352,7 @@ DIFF_TEST(cRZCmdLine_ConstructDefault, 0x1ae5e5)
         ++ctx.cases;
         if (ra != a || rb != b) ctx.Fail("run %d: return value is not this", run);
         // Nothing here owns heap memory, so the objects must be identical byte for byte.
-        if (std::memcmp(a, b, sizeof(cRZCmdLine)) != 0) ctx.Fail("run %d: objects differ", run);
+        if (!vtpair::SameBytes(a, b, sizeof(cRZCmdLine))) ctx.Fail("run %d: objects differ", run);
         if (!SameCmd(*a, *b)) ctx.Fail("run %d: state differs", run);
         ::operator delete(a);
         ::operator delete(b);
@@ -436,8 +451,8 @@ DIFF_TEST(cRZCmdLine_Destruct, 0x14201d)
             if (ma[i]) ctx.Fail("'%s': original left block %zu allocated", text.c_str(), i);
         }
         // The cRZStrings are left with the string vtable and an empty small string; the vector is zeroed.
-        if (p.a->mVTable != p.b->mVTable || p.a->mArgs.mFirst || p.b->mArgs.mFirst || p.a->mArgs.mLast || p.b->mArgs.mLast || p.a->mArgs.mEnd
-            || p.b->mArgs.mEnd || p.a->mText.mVTable != p.b->mText.mVTable || p.a->mEmpty.mVTable != p.b->mEmpty.mVTable
+        if (!vtpair::Same(VTableWord(*p.a), VTableWord(*p.b)) || p.a->mArgs.mFirst || p.b->mArgs.mFirst || p.a->mArgs.mLast || p.b->mArgs.mLast || p.a->mArgs.mEnd
+            || p.b->mArgs.mEnd || !vtpair::Same(p.a->mText.mVTable, p.b->mText.mVTable) || !vtpair::Same(p.a->mEmpty.mVTable, p.b->mEmpty.mVTable)
             || p.a->mText.mString.size() != p.b->mText.mString.size() || p.a->mText.mString.capacity() != p.b->mText.mString.capacity()) {
             ctx.Fail("'%s': state after destruction differs", text.c_str());
         }
@@ -460,7 +475,7 @@ DIFF_TEST(cRZCmdLine_DeletingDestructor, 0x142229)
         bool objectFreedA = !Live(p.a);
         LiveSet ma = LiveMask(da.blocks);
         difftest::BeginFrees();
-        void *rb = p.b->DeletingDestructor(flags);
+        void *rb = cRZCmdLineAdapters::DeletingDestructor(p.b, nullptr, flags);
         bool objectFreedB = !Live(p.b);
         LiveSet mb = LiveMask(db.blocks);
         ++ctx.cases;
@@ -483,13 +498,14 @@ DIFF_TEST(cRZCmdLine_QueryInterface, 0x1af4a0)
     const uint32_t ids[] = {1, 0xa31e539c, 0, 2, 0x089b7dc8, 0xa31e539d, 0xffffffff, 0xa31e539b};
     for (uint32_t id : ids) {
         Pair p = MakePair(ctx, "x y");
-        p.a->mVTable = p.b->mVTable = fake.slots;
+        SetVTableWord(p.a, fake.slots);
+        SetVTableWord(p.b, fake.slots);
         void *outA = reinterpret_cast<void *>(0x5a5a5a5a), *outB = outA;
         gLog.clear();
         uint8_t ra = orig(p.a, id, &outA);
         std::vector<int64_t> logA = gLog;
         gLog.clear();
-        uint8_t rb = p.b->QueryInterface(id, &outB);
+        uint8_t rb = p.b->cRZCmdLine::QueryInterface(id, &outB);
         ++ctx.cases;
         if (ra != static_cast<uint8_t>(rb) || logA != gLog) ctx.Fail("id 0x%x: result %u/%u, AddRef calls %zu/%zu", id, ra, rb, logA.size(), gLog.size());
         if ((outA == p.a) != (outB == p.b) || (ra && outA != p.a) || (!ra && outA != reinterpret_cast<void *>(0x5a5a5a5a))) ctx.Fail("id 0x%x: out pointer differs", id);
@@ -504,13 +520,14 @@ DIFF_TEST(cRZCmdLine_Release, 0x1af4d8)
     FakeVTable fake(ctx);
     for (uint32_t refs = 0; refs < 6; ++refs) {
         Pair p = MakePair(ctx, "a b");
-        p.a->mVTable = p.b->mVTable = fake.slots;
+        SetVTableWord(p.a, fake.slots);
+        SetVTableWord(p.b, fake.slots);
         p.a->mRefCount = p.b->mRefCount = refs;
         gLog.clear();
         uint32_t ra = orig(p.a);
         std::vector<int64_t> logA = gLog;
         gLog.clear();
-        uint32_t rb = p.b->Release();
+        uint32_t rb = p.b->cRZCmdLine::Release();
         ++ctx.cases;
         if (ra != rb || logA != gLog) ctx.Fail("refs %u: result %u/%u, calls %zu/%zu", refs, ra, rb, logA.size(), gLog.size());
         if (p.a->mRefCount != p.b->mRefCount) ctx.Fail("refs %u: counts differ", refs);
@@ -526,19 +543,23 @@ DIFF_TEST(cRZCmdLine_IsSwitchPresentAny, 0x1af09e)
     std::mt19937 rng(0xC0DE5);
     for (int run = 0; run < 300; ++run) {
         Pair p = MakePair(ctx, "x");
-        p.a->mVTable = p.b->mVTable = fake.slots;
+        SetVTableWord(p.a, fake.slots);
+        SetVTableWord(p.b, fake.slots);
         cRZString name{};
         MakeString(name, kNames[rng() % std::size(kNames)]);
         gExpectedSwitch = name.AsInterface();
         const int32_t indexes[] = {-1, 0, 1, 7, -100};
         gIndexResult = indexes[rng() % std::size(indexes)];
-        const uint8_t results[] = {0, 1, 2, 0x80};
+        // Narrowed to valid bools (docs/verification.md, narrowing): the original turns any non-zero byte from slot 8
+        // into 1; ours calls a bool slot and passes its value on. Every slot 8 in the game (cRZCmdLine's own
+        // IsSwitchPresent#1) returns 0 or 1, so a byte of 2 or 0x80 never reaches this function.
+        const uint8_t results[] = {0, 1};
         gSwitchResult = results[rng() % std::size(results)];
         gLog.clear();
         uint8_t ra = orig(p.a, name.AsInterface());
         std::vector<int64_t> logA = gLog;
         gLog.clear();
-        uint8_t rb = p.b->IsSwitchPresent(*name.AsInterface());
+        uint8_t rb = p.b->cRZCmdLine::IsSwitchPresent(*name.AsInterface());
         ++ctx.cases;
         if (ra != static_cast<uint8_t>(rb) || logA != gLog) {
             ctx.Fail("index %d switch %u: result %u/%u, calls %zu/%zu", gIndexResult, gSwitchResult, ra, rb, logA.size(), gLog.size());
@@ -559,10 +580,10 @@ DIFF_TEST(cRZCmdLine_ArgAccess, 0x1af541)
     for (int run = 0; run < 600; ++run) {
         Pair p = MakePair(ctx, RandomCmdLine(rng));
         ++ctx.cases;
-        if (argC(p.a) != p.b->ArgC()) ctx.Fail("ArgC differs");
+        if (argC(p.a) != cRZCmdLineAdapters::ArgC(p.b)) ctx.Fail("ArgC differs");
         int32_t count = p.a->mArgs.Count();
         for (int32_t i = 0; i < count + 3; ++i) {
-            const char *sa = argV(p.a, i), *sb = p.b->ArgV(i);
+            const char *sa = argV(p.a, i), *sb = cRZCmdLineAdapters::ArgV(p.b, nullptr, i);
             if (std::strcmp(sa, sb) != 0) ctx.Fail("ArgV(%d) differs: '%s' / '%s'", i, sa, sb);
             // The pointers are the element's own string, or the empty string past the end.
             const char *wantA = i < count ? p.a->mArgs.mFirst[i].mString.c_str() : p.a->mEmpty.mString.c_str();

@@ -4,12 +4,13 @@
 // setters).
 //
 // Every call the code makes is logged into one ordered event list (gEv): raw writes (size and a hash
-// of the bytes), SetUint8 calls (the full 32-bit argument), deleting-destructor calls (the flags),
+// of the bytes), SetUint8 calls (the byte), deleting-destructor calls (the flags),
 // owner Release calls (with whether the stream already carries the base class's vtable), string
 // slot calls, AddRef/Release on smart-pointer targets. Original and replacement run on identical
 // objects against the same fakes, and the lists, return values and object bytes must match.
 #include "difftest.h"
 #include "rz/cRZOStream.h"
+#include "vt_pairs.h"
 
 #include <cstdio>
 #include <cstring>
@@ -19,12 +20,16 @@
 
 namespace {
 
+using A = cRZOStreamAdapters; // the hook rows' entries: each runs our member, qualified, on the hand-made object
+constexpr int kRawWriteSlot = 17;
+constexpr int kDeletingDestructorSlot = 21;
+
 std::vector<uint64_t> gEv;
 uint32_t gRes = 0;   // what the raw write and the deleting destructor slot return
 uint32_t gRes8 = 0;  // what SetUint8 returns
 const void *gStream = nullptr;
 const void *gOwnerSelf = nullptr;
-const void *gImageVt = nullptr;
+vtpair::Side gSide = vtpair::Side::Original; // whose destructor runs: the table word it stores is that side's
 
 enum : uint64_t { kEvWrite = 1, kEvSetUint8, kEvDelete, kEvOwnerRelease, kEvStrlen, kEvToChar, kEvAddRef, kEvRelease };
 
@@ -45,7 +50,10 @@ uint32_t __fastcall EvWrite(void *, void *, const void *buf, uint32_t n)
 
 uint32_t __fastcall EvSetUint8(void *, void *, uint32_t v)
 {
-    gEv.push_back(Ev(kEvSetUint8, v));
+    // SetUint8 takes a byte (cIGZOStream::SetUint8, and every implementation writes only the low byte). The original's
+    // SetPackedUint32 pushes whole dwords whose upper 24 bits are leftover stack-argument bits that no implementation
+    // reads; ours passes the byte, so only the byte is logged.
+    gEv.push_back(Ev(kEvSetUint8, v & 0xff));
     return gRes8;
 }
 
@@ -63,9 +71,8 @@ uint32_t __fastcall EvAddRef(void *self, void *)
 
 uint32_t __fastcall EvOwnerRelease(void *self, void *)
 {
-    void *vt;
-    std::memcpy(&vt, gStream, sizeof(vt));
-    gEv.push_back(Ev(kEvOwnerRelease, uint64_t(self == gOwnerSelf) | (uint64_t(vt == gImageVt) << 1)));
+    const bool baseTable = vtpair::IsTableOf(vtpair::WordAt(gStream), gSide, cRZOStream::kVTable);
+    gEv.push_back(Ev(kEvOwnerRelease, uint64_t(self == gOwnerSelf) | (uint64_t(baseTable) << 1)));
     return gRes;
 }
 
@@ -94,8 +101,8 @@ struct EvVtable {
         std::memcpy(slots, ctx.image.At(cRZOStream::kVTable), sizeof(slots));
         slots[1] = reinterpret_cast<void *>(&EvAddRef);
         slots[5] = reinterpret_cast<void *>(&EvSetUint8);
-        slots[cRZOStream::kRawWriteSlot] = reinterpret_cast<void *>(&EvWrite);
-        slots[cRZOStream::kDeletingDestructorSlot] = reinterpret_cast<void *>(&EvDelete);
+        slots[kRawWriteSlot] = reinterpret_cast<void *>(&EvWrite);
+        slots[kDeletingDestructorSlot] = reinterpret_cast<void *>(&EvDelete);
     }
 };
 
@@ -150,7 +157,8 @@ void Compare(difftest::Context &ctx, const char *what, const Slot &a, const Slot
     if (want.events != got.events) {
         ctx.Fail("%s: call logs differ (original %zu events, ours %zu)", what, want.events.size(), got.events.size());
     }
-    if (compareObjects && std::memcmp(a.bytes, b.bytes, sizeof(a.bytes)) != 0) ctx.Fail("%s: object memory differs", what);
+    // A stored table word compares as a pair (the game's table, ours: tests/vt_pairs.h); every other byte exactly.
+    if (compareObjects && !vtpair::SameBytes(a.bytes, b.bytes, sizeof(a.bytes))) ctx.Fail("%s: object memory differs", what);
 }
 
 // Random text without NULs, of lengths that exercise one- and two-byte packed lengths.
@@ -188,6 +196,20 @@ uint32_t __fastcall CountedRelease(void *self, void *)
     return --c->refs;
 }
 
+// Ours, through the C names the hook rows install (cRZOStream.h).
+void *OurConstruct(void *p)
+{
+    return reinterpret_cast<void *(__thiscall *)(void *)>(const_cast<uint8_t *>(&cRZOStream_Constructor))(p);
+}
+void *OurConstruct(void *p, uint32_t order)
+{
+    return reinterpret_cast<void *(__thiscall *)(void *, uint32_t)>(const_cast<uint8_t *>(&cRZOStream_ConstructorOrder))(p, order);
+}
+void OurDestruct(void *p)
+{
+    reinterpret_cast<void(__thiscall *)(void *)>(const_cast<uint8_t *>(&cRZOStream_Destructor))(p);
+}
+
 } // namespace
 
 DIFF_TEST(cRZOStream_Construct, 0x1b4f75)
@@ -201,7 +223,7 @@ DIFF_TEST(cRZOStream_Construct, 0x1b4f75)
         a.Init(vt.slots, rng(), rng(), rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), order) == a.Object()); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->Construct(order) == b.Object()); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(OurConstruct(b.Object(), order) == b.Object()); });
         char what[64];
         std::snprintf(what, sizeof(what), "Construct(0x%08x)", order);
         Compare(ctx, what, a, b, want, got);
@@ -209,11 +231,27 @@ DIFF_TEST(cRZOStream_Construct, 0x1b4f75)
     }
 }
 
+// The constructor without an order (native order 1): the same random objects.
+DIFF_TEST(cRZOStream_ConstructDefault, 0x1b4f60)
+{
+    auto orig = ctx.Original<void *(__thiscall *)(void *)>(0x1b4f60);
+    EvVtable vt(ctx);
+    std::mt19937 rng(105);
+    for (int i = 0; i < 1000; ++i) {
+        Slot a, b;
+        a.Init(vt.slots, rng(), rng(), rng());
+        b = a;
+        Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object()) == a.Object()); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(OurConstruct(b.Object()) == b.Object()); });
+        Compare(ctx, "Construct()", a, b, want, got);
+        if (want.ret != 1) ctx.Fail("Construct(): original did not return this");
+    }
+}
+
 DIFF_TEST(cRZOStream_Destruct, 0x1b52fb)
 {
     auto orig = ctx.Original<void(__thiscall *)(void *)>(0x1b52fb);
     EvVtable vt(ctx);
-    gImageVt = ctx.image.At(cRZOStream::kVTable);
     void *ownerVt[3] = {nullptr, nullptr, reinterpret_cast<void *>(&EvOwnerRelease)};
     struct Owner { void *vtable; } owner{ownerVt};
     gOwnerSelf = &owner;
@@ -224,8 +262,10 @@ DIFF_TEST(cRZOStream_Destruct, 0x1b52fb)
         a.PutOwner(i % 3 ? &owner : nullptr);
         b = a;
         gRes = rng();
+        gSide = vtpair::Side::Original;
         Outcome want = Observe(a.ObjectAddress(), [&] { orig(a.Object()); return 0; });
-        Outcome got = Observe(b.ObjectAddress(), [&] { b.Object()->Destruct(); return 0; });
+        gSide = vtpair::Side::Ours;
+        Outcome got = Observe(b.ObjectAddress(), [&] { OurDestruct(b.Object()); return 0; });
         Compare(ctx, "Destruct", a, b, want, got);
         ++ctx.cases;
         if (i % 3 && want.events.size() != 1) ctx.Fail("Destruct: owner not released exactly once by the original");
@@ -236,7 +276,6 @@ DIFF_TEST(cRZOStream_DeletingDestructor, 0x1b580a)
 {
     auto orig = ctx.Original<void *(__thiscall *)(void *, uint32_t)>(0x1b580a);
     EvVtable vt(ctx);
-    gImageVt = ctx.image.At(cRZOStream::kVTable);
     void *ownerVt[3] = {nullptr, nullptr, reinterpret_cast<void *>(&EvOwnerRelease)};
     struct Owner { void *vtable; } owner{ownerVt};
     gOwnerSelf = &owner;
@@ -253,8 +292,11 @@ DIFF_TEST(cRZOStream_DeletingDestructor, 0x1b580a)
         std::memcpy(ha, sa.bytes + 16, 16);
         std::memcpy(hb, sa.bytes + 16, 16);
         gRes = rng();
+        gSide = vtpair::Side::Original;
         Outcome want = Observe(ha, [&] { return uint64_t(orig(ha, flags) == ha); });
-        Outcome got = Observe(hb, [&] { return uint64_t(reinterpret_cast<cRZOStream *>(hb)->DeletingDestructor(flags) == reinterpret_cast<cRZOStream *>(hb)); });
+        gSide = vtpair::Side::Ours;
+        auto *streamB = reinterpret_cast<cRZOStream *>(hb);
+        Outcome got = Observe(hb, [&] { return uint64_t(A::DeletingDestructor(streamB, nullptr, flags) == streamB); });
         Slot a, b;
         std::memset(a.bytes, 0, sizeof(a.bytes));
         std::memset(b.bytes, 0, sizeof(b.bytes));
@@ -285,7 +327,7 @@ DIFF_TEST(cRZOStream_Release, 0x1b5fc4)
         a.Init(vt.slots, refs, rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object())); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->Release()); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::Release(b.Object(), nullptr)); });
         char what[64];
         std::snprintf(what, sizeof(what), "Release (refs %u)", refs);
         Compare(ctx, what, a, b, want, got);
@@ -303,7 +345,7 @@ DIFF_TEST(cRZOStream_SetByteOrder, 0x1b5f3c)
         a.Init(vt.slots, rng(), rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), order) & 0xff); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->SetByteOrder(order) ? 1 : 0); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::SetByteOrder(b.Object(), nullptr, order) ? 1 : 0); });
         Compare(ctx, "SetByteOrder", a, b, want, got);
     }
 }
@@ -321,7 +363,7 @@ DIFF_TEST(cRZOStream_SetSint8, 0x1b63e7)
         a.Init(vt.slots, 0, rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), arg)); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->SetSint8(static_cast<uint8_t>(arg))); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::SetSint8(b.Object(), nullptr, static_cast<uint8_t>(arg))); });
         char what[64];
         std::snprintf(what, sizeof(what), "SetSint8(0x%08x)", arg);
         Compare(ctx, what, a, b, want, got);
@@ -360,7 +402,7 @@ DIFF_TEST(cRZOStream_SetSint64, 0x1b634c)
         a.Init(vt.slots, 0, flag);
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), uint32_t(v), uint32_t(v >> 32))); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->SetSint64(static_cast<int64_t>(v))); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::SetSint64(b.Object(), nullptr, static_cast<int64_t>(v))); });
         char what[80];
         std::snprintf(what, sizeof(what), "SetSint64(0x%016llx) flag 0x%08x", (unsigned long long)v, flag);
         Compare(ctx, what, a, b, want, got);
@@ -401,7 +443,7 @@ DIFF_TEST(cRZOStream_SetRZCharStr, 0x1b61c9)
         a.Init(vt.slots, 0, rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), text.data()) & 0xff); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->SetRZCharStr(text.data())); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::SetRZCharStr(b.Object(), nullptr, text.data())); });
         char what[64];
         std::snprintf(what, sizeof(what), "SetRZCharStr (len %zu)", text.size() - 1);
         Compare(ctx, what, a, b, want, got);
@@ -425,7 +467,7 @@ DIFF_TEST(cRZOStream_SetGZStr, 0x1b6118)
         a.Init(vt.slots, 0, rng());
         b = a;
         Outcome want = Observe(a.ObjectAddress(), [&] { return uint64_t(orig(a.Object(), &str) & 0xff); });
-        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(b.Object()->SetGZStr(reinterpret_cast<cIGZString *>(&str))); });
+        Outcome got = Observe(b.ObjectAddress(), [&] { return uint64_t(A::SetGZStr(b.Object(), nullptr, reinterpret_cast<cIGZString *>(&str))); });
         char what[64];
         std::snprintf(what, sizeof(what), "SetGZStr (len %u)", str.length);
         Compare(ctx, what, a, b, want, got);
@@ -452,7 +494,7 @@ DIFF_TEST(cRZOStream_SetOwner, 0x1b6617)
             return uint64_t(orig(a.Object(), next < 0 ? nullptr : &objsA[next]) == a.bytes + 28);
         });
         Outcome got = Observe(b.ObjectAddress(), [&] {
-            return uint64_t(b.Object()->SetOwner(next < 0 ? nullptr : &objsB[next]) == b.bytes + 28);
+            return uint64_t(A::SetOwner(b.Object(), nullptr, next < 0 ? nullptr : reinterpret_cast<cIGZVariant *>(&objsB[next])) == b.bytes + 28);
         });
         // The owner field is compared as an index into each world's objects, then the reference counts.
         auto index = [](const Slot &s, Counted *objs) {

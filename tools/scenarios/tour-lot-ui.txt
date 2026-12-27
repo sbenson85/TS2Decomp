@@ -1,0 +1,194 @@
+# Lot UI: live, buy and build panels, for the hooks no other scenario runs (docs/ui-testing.md, "UI coverage tours"):
+# Belladonna Cove -> lot 10 -> every live subpanel (needs, relationships with the family tree, job and skills, simology's
+# five pages, rewards with the aspiration tree, a reward and the inventory), the score popups, an order from a pie menu
+# -> buy (the three sorts, item descriptions and swatches, the collection dialog, an item placed, undone, redone, the
+# design tool on a sofa) -> build (floor and wall coverings, a floor tile placed, undone, redone) -> album and options -> the
+# game's own quit, without saving. Every input is a press on a window id (press: fails the run when its window never
+# shows) except the clicks in the 3D view (lot 10's saved camera) and on two catalog items (the description needs a mouse).
+# Run with -Quiet -ResetUserData [-Seed N].
+start; wait:5
+ctl:whenstate menu mark phase-menu
+until:control: mark phase-menu \(,300
+press:cda360ce/cda360ce/0/a2
+press:a001/b2
+# the two start-up notices, then the neighbourhood is up
+ctl:whenwin 0/a dismiss a
+ctl:whenwin 0/cc800571 dismiss cc800571
+ctl:whenstate hood mark phase-hood
+until:control: mark phase-hood \(,480
+# lot 10 with the tutorial's four steps and the game tips question
+ctl:everywin 4d2b68a1/a9000006 dismiss a9000006
+ctl:everywin ec360e31/3 dismiss 3
+ctl:loadlot 10
+ctl:whenstate lot mark phase-lot
+until:control: mark phase-lot \(,300
+until:control: everywin ec360e31/3 shown,120
+# live: each subpanel tab and its pages (pressing the open tab again folds the panel)
+ctl:mark phase-live
+press:480e8304/77d986a1/a94e97f4/17defbf5
+press:480e8304/77d986a1/a94e97ea/49065002/1000/ba16775
+press:480e8304/77d986a1/a94e97ea/49065002/1000/ba16776
+press:480e8304/77d986a1/a94e97ea/49065002/1000/ba16777
+press:480e8304/77d986a1/a94e97ea/49065002/1000/ba16778
+press:480e8304/77d986a1/a94e97ea/49065002/1000/ba16779
+press:480e8304/77d986a1/a94e97ea/49065002/0/a4
+press:480e8304/77d986a1/a94e97ea/49065002/1000/100a/ba1677f
+press:0/cc33de1f
+press:480e8304/77d986a1/a94e97f4/57defbf4
+press:480e8304/77d986a1/a94e97ea/49065003/506e0941
+press:480e8304/77d986a1/a94e97ea/49065003/506e0940
+press:480e8304/77d986a1/a94e97ea/49065003/a7/c1fc419
+press:480e8304/77d986a1/a94e97ea/49065003/a4/ccc728cd
+press:480e8304/77d986a1/a94e97f4/47defbf2
+press:480e8304/77d986a1/a94e97ea/49064820/60000000
+press:480e8304/77d986a1/a94e97ea/49064820/50000000
+press:480e8304/77d986a1/a94e97ea/49064820/70000000
+press:480e8304/77d986a1/a94e97ea/49064820/80000000
+press:480e8304/77d986a1/a94e97ea/49064820/40000000
+press:480e8304/77d986a1/a94e97ea/49064820/10000000/100d
+press:480e8304/77d986a1/a94e97ea/49064820/10000000/100e
+press:480e8304/77d986a1/a94e97f4/8b85ba4e
+press:480e8304/77d986a1/a94e97ea/49064800/b0000000
+press:480e8304/77d986a1/a94e97ea/49064800/14000000
+press:480e8304/77d986a1/a94e97ea/49064800/c0000000/3
+press:480e8304/77d986a1/a94e97ea/49064800/60000000/0/a003
+press:480e8304/77d986a1/a94e97ea/49064800/60000000/e0000000
+# the aspiration benefits tree: one benefit, accepted
+press:0/ab01/10001/10010001
+press:0/a6002
+ctl:frameshot rewards
+press:480e8304/77d986a1/a94e97f4/8b85ba4e
+press:480e8304/77d986a1/a94e97f4/d8ab291
+# the score popups, a want locked and unlocked
+press:480e8304/77d986a1/cc0001
+press:480e8304/77d986a1/bb0001
+press:480e8304/77d986a1/aa0001
+press:480e8304/77d986a1/a94e97e7/49064900/2e9e02ba/e000/a001/1000/a000/e
+press:480e8304/77d986a1/a94e97e7/49064900/2e9e02ba/e000/a001/1000/a000/e
+# an order: the television's pie menu, its top item, then a stretch of simulation and pause
+ctl:mark phase-order
+ctl:click 626 560
+ctl:whenmodal mark pie-menu
+until:control: mark pie-menu \(,30
+wait:1
+ctl:click 626 420
+wait:1
+press:480e8304/77d986a1/0/57e01cc1
+ctl:aftersimframes 200 mark live-200
+until:control: mark live-200 \(,120
+press:480e8304/77d986a1/27d7258f
+# buy: comfort, two items' descriptions with a swatch, the collection dialog, room sort, collections, back
+ctl:mark phase-buy
+press:480e8304/f15c6b85/67d97b2a
+press:480e8304/37d986a2/a00/a000/a100
+ctl:clickwin 480e8304/37d986a2/898f42cd/8f42cd05/3
+press:0/9000/1/1
+ctl:clickwin 480e8304/37d986a2/898f42cd/8f42cd06/3
+press:0/a000/1/1
+ctl:frameshot description
+press:0/7000
+press:0/a1
+press:480e8304/37d986a2/4c578f23
+press:480e8304/37d986a2/c00/c000/c100
+press:480e8304/37d986a2/2cace0cd
+press:480e8304/37d986a2/e00/0/1
+press:480e8304/37d986a2/2c584e6c
+# an item placed on the living-room floor, undone, redone, undone (undo is disabled until something was placed)
+press:480e8304/37d986a2/898f42cd/8f42cd01/3
+wait:1
+ctl:click 1152 512
+wait:1
+press:480e8304/37d986a2/cc607033
+press:480e8304/37d986a2/cc607034
+press:480e8304/37d986a2/cc607033
+# the design tool on the sofa: a swatch, accepted, undone
+press:480e8304/37d986a2/cc607030
+wait:1
+ctl:click 1400 640
+press:0/a4000/1/1
+press:0/a6000/a6002
+press:480e8304/37d986a2/cc607033
+press:480e8304/37d986a2/cc607036
+press:480e8304/37d986a2/cc6070af
+press:480e8304/37d986a2/cc607035
+press:480e8304/37d986a2/cc607035
+press:480e8304/37d986a2/cc607032
+press:480e8304/37d986a2/ae
+press:480e8304/37d986a2/cc607031
+# build: wall and floor coverings, a floor tile placed, undone, redone, undone; collections
+ctl:mark phase-build
+press:480e8304/f15c6b85/77d97b28
+press:480e8304/17d986a3/a8/a000/a500
+press:480e8304/17d986a3/a8/b500/b560
+press:480e8304/17d986a3/ad502bbf/502bbf03/3
+press:480e8304/17d986a3/a8/b500/b510
+press:480e8304/17d986a3/a8/a000/a300
+press:480e8304/17d986a3/a8/b300/b310
+press:480e8304/17d986a3/a8/a000/a400
+press:480e8304/17d986a3/a8/b400/b450
+press:480e8304/17d986a3/a8/b400/b4a0
+press:480e8304/17d986a3/ad502bbf/502bbf05/3
+wait:1
+ctl:click 500 820
+wait:1
+ctl:frameshot floor
+press:480e8304/17d986a3/a1
+press:480e8304/17d986a3/a2
+press:480e8304/17d986a3/a1
+press:480e8304/17d986a3/a8/b400/b410
+press:480e8304/17d986a3/a7
+press:480e8304/17d986a3/a6
+# the album (its editor opens over the lot), then options: every page
+ctl:mark phase-album
+press:480e8304/f15c6b85/37d97b25
+press:480e8304/f15c6b85/27d97b2d
+press:6cdb0060/acb252c1/0/2d6be6d2
+press:6cdb0060/acb252c1/0/4c86a43c
+press:6cdb0060/6d4898dd
+press:6cdb0060/cc800571
+ctl:whengone 6cdb0060 mark album-closed
+until:control: mark album-closed \(,30
+# floors, the wall view (its popup runs a modal loop of its own: always pick an entry, since quitting with it open faults
+# in the original's code too, image rva 0x672e49), ceilings
+ctl:mark phase-options
+press:480e8304/f15c6b85/2001
+press:480e8304/f15c6b85/2000
+press:480e8304/f15c6b85/1101
+press:480e8304/f15c6b85/4000/4
+press:480e8304/f15c6b85/7000
+press:480e8304/f15c6b85/67d97b2f
+press:480e8304/37d986aa/a200/a240/a241
+# audio: ambience, music, effects and voices off and on, a radio station, the build, buy and neighbourhood playlists
+press:480e8304/37d986aa/a200/a240/a242
+press:480e8304/37d986aa/0/0/13
+press:480e8304/37d986aa/0/0/12
+press:480e8304/37d986aa/0/0/11
+press:480e8304/37d986aa/0/0/10
+press:480e8304/37d986aa/0/0/13
+press:480e8304/37d986aa/0/0/12
+press:480e8304/37d986aa/0/0/11
+press:480e8304/37d986aa/0/0/10
+press:480e8304/37d986aa/0/400/203
+press:480e8304/37d986aa/0/400/207
+press:480e8304/37d986aa/0/d03
+press:480e8304/37d986aa/0/d02
+press:480e8304/37d986aa/0/d04
+press:480e8304/37d986aa/0/d06
+# game options, camera options, the game tip encyclopedia (a tip, two expansions), credits
+press:480e8304/37d986aa/a200/a240/a243
+press:480e8304/37d986aa/0/a5/2
+press:480e8304/37d986aa/0/a5/1
+press:480e8304/37d986aa/a200/a240/a245
+press:480e8304/37d986aa/0/0/42
+press:480e8304/37d986aa/0/0/41
+press:480e8304/37d986aa/a200/a240/a247
+press:480e8304/37d986aa/0/d001/3/3
+press:480e8304/37d986aa/0/e007
+press:480e8304/37d986aa/0/e010
+press:480e8304/37d986aa/a200/a240/a246
+press:480e8304/f15c6b85/37d97b25
+ctl:whengone 480e8304/37d986aa mark phase-end
+until:control: mark phase-end \(,30
+# (the host logs hook counts every 5 s: let the last ones in)
+wait:6
+quit:300

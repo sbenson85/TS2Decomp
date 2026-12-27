@@ -37,19 +37,23 @@
 // scene), the director 0x1ae18d, the registry 0xaeb370, the subset binder 0x3ad4a0, the relative transform 0xaeb2c0
 // (unchanged, ULP-nudged across the 32-step match, negated or NaN, its out or another), the animated face 0xae1ed0 and
 // named node 0xae7490 (FindRootBone's), the terrain query 0x7e2cc0, the level of ground 0x7e28d0, the quadrant test
-// 0x7e0920 (junk upper bits), the render target's constructor 0x3c9ed0 (the target fake embedded in the block, its index
+// 0x7e0920 (junk upper bits), the render target's constructor 0x3c9ed0 (ours too, lane 261124l: the target fake embedded in the block, its index
 // -1; its slot 6 sets it, -1 now and then), the quad geometry 0xaf16f0 (ours too: MakeQuadMesh), and the game's operator new / delete / free (to
 // ours, counted and normalised). CreateResources (row LG7d3), PlaceProjectors, UpdateSettings and FloorTest (row LG7d2)
-// run on both sides; QuaternionAngles 0x1a77c0 is the image's, and the shape material handle 0xae8820 / 0xae8870 each
+// run on both sides; QuaternionAngles 0x1a77c0 (ours since lane 261126e) and the shape material handle 0xae8820 / 0xae8870 each
 // side's own (ours since lane 261111d), both on the manager cell.
+#include "world/WorldHeights.h"
+#include "sg/RoofFaces.h"
 #include "sgfx.h"
 
 #include "code_patch.h"
 
 #include "rz/StaticGetters.h"
 #include "sg/SGUtilities.h"
+#include "sg/cBlurredRenderTarget.h"
 #include "sg/cRenderGroupNameIterator.h"
 #include "sg/cShadow.h"
+#include "sg/SgSystemService.h"
 
 #include <array>
 #include <bit>
@@ -268,7 +272,8 @@ constexpr At kSingletonAt[] = {{28, {0, Ret::Int, true, "Slot28", ""}}};
 constexpr auto kSingletonSlots = Table<29>(kSingletonAt);
 constexpr drawfx::Iface kSingleton{"SingletonB", 29, kSingletonSlots.data(), false, drawfx::kTestTable};
 
-constexpr At kAnimFaceAt[] = {{52, {1, Ret::Int, true, "Bone", "u"}}};
+// The animated face, a cIChoreoQueue (sg/cIChoreoQueue.h): 52 IKTargetNode, a bone by id.
+constexpr At kAnimFaceAt[] = {{52, {1, Ret::Int, true, "IKTargetNode", "u"}}};
 constexpr auto kAnimFaceSlots = Table<53>(kAnimFaceAt);
 constexpr drawfx::Iface kAnimFace{"AnimatedFace", 53, kAnimFaceSlots.data(), false, drawfx::kTestTable};
 
@@ -928,20 +933,20 @@ void __cdecl GameDelete(void *p, size_t) { ::operator delete(p); }
 void __cdecl GameFree(void *p) { ::operator delete(p); }
 
 struct Stands {
-    shape::CodePatch cameraOwner{0x20defbu, shape::CodeOf(&StandCameraOwner)};
-    shape::CodePatch placement{0x20e0b2u, shape::CodeOf(&StandPlacement)};
-    shape::CodePatch scene{0x211ce1u, shape::CodeOf(&StandScene)};
-    shape::CodePatch bindSubset{0x3ad4a0u, shape::CodeOf(&StandBindSubset)};
+    shape::StandIn cameraOwner{0x20defb, &nTSSG::GetCachedSgSystem, shape::CodeOf(&StandCameraOwner)};
+    shape::StandIn placement{0x20e0b2u, &GetWorldDB, &StandPlacement};
+    shape::StandIn scene{0x211ce1u, &nTSSG::GetCachedSceneManager, &StandScene}; // ours since lane 261126e: both sides
+    shape::StandIn bindSubset{0x3ad4a0u, &nGZSceneGraph::BindSubsetMaterial, &StandBindSubset}; // ours since lane 261209o: both sides
     shape::StandIn animated{0xae1ed0u, &nGZSceneGraph::AnimatedFaceOf, &StandAnimated};
     shape::StandIn named{0xae7490u, &nGZSceneGraph::FindNodeByName, &StandNamed};
     shape::StandIn relative{0xaeb2c0u, &nGZSceneGraph::RelativeTransform, &StandRelative};
-    shape::CodePatch terrain{0x7e2cc0u, shape::CodeOf(&StandTerrain)};
-    shape::CodePatch levelOfGround{0x7e28d0u, shape::CodeOf(&StandLevelOfGround)};
-    shape::CodePatch quadrant{0x7e0920u, shape::CodeOf(&StandQuadrant)};
-    shape::CodePatch levelShown{0x20df51u, shape::CodeOf(&StandLevelShown)};
-    shape::CodePatch target{0x3c9ed0u, shape::CodeOf(&StandTarget)};
+    shape::StandIn terrain{0x7e2cc0u, &worldheights::NearestGroundLevel, &StandTerrain};
+    shape::StandIn levelOfGround{0x7e28d0u, &worldheights::LevelOfGround, &StandLevelOfGround};
+    shape::StandIn quadrant{0x7e0920u, &worldheights::IsDeckFoundationKind4Tile, shape::CodeOf(&StandQuadrant)};
+    shape::StandIn levelShown{0x20df51, &nTSSG::GetCachedLevelService, shape::CodeOf(&StandLevelShown)};
+    shape::StandIn target{0x3c9ed0u, &nTSSG::cBlurredRenderTargetAdapters::Construct, &StandTarget};
     shape::StandIn quad{0xaf16f0u, &nGZSceneGraph::MakeQuadMesh, &StandQuad};
-    shape::StandIn director{0x1ae18du, &GetDirectorFrameworkObject, &StandDirector};
+    shape::StandIn director{0x1ae18du, &GZCOM, &StandDirector};
     shape::StandIn groups{0xaeb370u, &nGZSceneGraph::RenderGroupRegistry, &StandGroups};    shape::CodePatch gameNew{0x824632u, shape::CodeOf(&GameNew)};
     shape::CodePatch gameDelete{0x824624u, shape::CodeOf(&GameDelete)};
     shape::CodePatch gameFree{0x82540fu, shape::CodeOf(&GameFree)};
@@ -1296,7 +1301,7 @@ void RunLife(difftest::Context &ctx, uint32_t seed, bool original, std::mt19937 
         o = ::operator new(kSize);
         for (uint32_t i = 0; i < kSize; ++i) Bytes(o)[i] = uint8_t(rng());
         if (original) ctx.Original<void *(__thiscall *)(void *)>(0x354320)(o);
-        else cShadow::Construct(o, nullptr);
+        else cShadowAdapters::Construct(o, nullptr);
     }
     drawfx::Note("made", drawfx::Ptr(o));
     gw.shadow = o;

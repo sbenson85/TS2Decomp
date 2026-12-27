@@ -7,19 +7,19 @@
 // shape), EU (the template, the uint32 instantiation).
 #include "gz/cGZPropertySetSerializer.h"
 
-#include "game/game.h"
-#include "game/original.h"
 #include "game/vtable.h"
 #include "gz/CommandParser.h" // nGZCommandParser::FormatDecimal
 #include "gz/cGZAny.h"
+#include "gz/cGZExpatXmlParser.h" // the framework parser class (kClassId)
 #include "gz/cGZPropertySet.h"
+#include "gz/cGZXmlWriter.h"
 #include "gz/cIGZPropertySet.h"
 #include "gz/cIGZString.h"
 #include "gz/cIGZUnknown.h"
-#include "ifaces/cIGZAny.h"
 #include "ifaces/cIGZIStream.h"
 #include "ifaces/cIGZOStream.h"
 #include "ifaces/cIGZPersistDBRecord.h"
+#include "gz/cRZAutoRefCount.h"
 #include "rz/StaticGetters.h"
 #include "rz/StringKeyParser.h"
 #include "misc/HexParse.h"
@@ -30,64 +30,20 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include <vector>
+#include "ifaces/cIGZCOM.h"
 
 namespace gzpropser_detail {
 
 // The set through its interface (the set argument is the interface pointer).
-template <class Traits> cIGZPropertySetT<Traits> *Properties(void *set) { return static_cast<cIGZPropertySetT<Traits> *>(set); }
-
-// A counted local released on scope exit (slot 2), also on failure.
-struct CountedPtr {
-    void *object = nullptr;
-    CountedPtr() = default;
-    CountedPtr(const CountedPtr &) = delete;
-    CountedPtr &operator=(const CountedPtr &) = delete;
-    ~CountedPtr()
-    {
-        if (object) VirtualCall<uint32_t(__thiscall *)(void *), 2>(object);
-    }
-};
-
-// A cRZString on the stack (built inline by the original: vtable, empty text, refcount 0).
-struct LocalString {
-    cRZString text;
-    LocalString() { text.Construct(); }
-    ~LocalString() { text.Destruct(); }
-    LocalString(const LocalString &) = delete;
-    LocalString &operator=(const LocalString &) = delete;
-};
+template <class Traits>
+cIGZPropertySetT<Traits> *Properties(typename cGZPropertySetSerializerTraits<Traits>::Set *set)
+{
+    return static_cast<cIGZPropertySetT<Traits> *>(set);
+}
 
 inline cIGZString *Text(cRZString &s) { return s.AsInterface(); }
-inline const char *GameText(uint32_t cell) { return *GameAddress<const char *>(cell); }
-// The XML element names are the Any classes' type names, the text stored right after each class's 6-slot vtable.
-inline const char *TypeName(uint32_t vtable) { return GameAddress<const char>(vtable + 0x18); }
-
-// What the key type changes. String keys are texts (a binary key is cut at its first NUL, through ToChar); uint32 keys
-// numbers.
-template <class Binary> bool ReadKey(Binary *self, void *stream, GZServiceString *key)
-{
-    LocalString name;
-    if (!self->ReadText(stream, &name.text)) return false;
-    *key = GZServiceString(name.text.ToChar());
-    return true;
-}
-template <class Binary> bool ReadKey(Binary *, void *stream, uint32_t *key)
-{
-    uint32_t value;
-    if (!static_cast<ifaces::cIGZIStream *>(stream)->GetUint32(&value)) return false;
-    *key = value;
-    return true;
-}
-template <class Binary> bool WriteKey(Binary *self, void *stream, const GZServiceString *key)
-{
-    // (The original also gives up on a heap key with a null buffer, which a std::string never has.)
-    return self->WriteText(stream, key->c_str());
-}
-template <class Binary> bool WriteKey(Binary *, void *stream, const uint32_t *key)
-{
-    return static_cast<ifaces::cIGZOStream *>(stream)->SetUint32(*key);
-}
 
 // XML: a key from the key attribute's text, and back.
 inline void KeyFromText(cIGZString *text, GZServiceString *key)
@@ -99,50 +55,17 @@ inline void KeyFromText(cIGZString *text, uint32_t *key)
 {
     *key = hexparse::ParseHex32(text->ToChar());
 }
-constexpr uint32_t kTypeIdFormat = 0xda3e60; // "0x%08x": a type id, and a uint32 key
+constexpr const char *kTypeIdFormat = "0x%08x"; // a type id, and a uint32 key
 inline void KeyText(const GZServiceString *key, cRZString *text) { text->mString.assign(key->data(), key->size()); }
-inline void KeyText(const uint32_t *key, cRZString *text) { text->Sprintf(GameAddress<const char>(kTypeIdFormat), *key); }
+inline void KeyText(const uint32_t *key, cRZString *text) { text->Sprintf(kTypeIdFormat, *key); }
 
-// The XML writer (framework class 0xed50b6ac, built by 0x9c515d): the framework hands out its cIGZXmlBufferWriter face (+0x18),
-// whose QI 0x8c0f3d0d gives the cIGZXmlWriter face (+0).
-constexpr int kSlotCreateInstance = 3;   // framework: CreateInstance(class, iid, out)
-constexpr int kSlotSetHandler = 8;       // parser: bool SetContentHandler(handler)
-constexpr int kSlotParse = 3;            // parser: bool Parse(data, length, final)
-constexpr int kSlotStreamGetUint8 = 4;   // cIGZIStream: bool GetUint8(uint8_t *)
-constexpr int kSlotStreamGetVoid = 17;   // cIGZIStream: bool GetVoid(void *, length)
-constexpr int kSlotSeekableSize = 10;    // seekable stream: uint32 size
 constexpr uint32_t kInitialReserve = 0x1fa0; // the byte-by-byte path's first reserve
-constexpr int kSlotWriterStartDocument = 3; // cIGZXmlWriter: bool StartDocument() (0x9c5906: the XML declaration)
-constexpr int kSlotWriterStartElement = 4;  // bool StartElement(name)
-constexpr int kSlotWriterEndElement = 5;    // bool EndElement(name)
-constexpr int kSlotWriterAttribute = 8;     // bool Attribute(name, value)
-constexpr int kSlotWriterText = 9;          // bool Text(characters)
-constexpr int kSlotBufferText = 4;          // cIGZXmlBufferWriter: const char *Text() (0x9c52bb: its string's ToChar)
-constexpr int kSlotBufferLength = 5;        // uint32 Length() (0x9c52c3: its string's Strlen)
-constexpr int kSlotStreamSetVoid = 17;      // cIGZOStream: bool SetVoid(data, size)
-constexpr uint32_t kUint32Format = 0xd9d510; // an AnyUint32's text ("%u")
-constexpr uint32_t kFalseText = 0xda2d3c;    // "false"
-constexpr uint32_t kElementName = 0xda7ce8;  // "Element": a StringSet member's element (both modules)
-constexpr int kDecimalBufferSize = 0x100;   // an AnyFloat32's text: FormatDecimal into a 256-byte stack buffer
+constexpr const char *kUint32Format = "%u";  // an AnyUint32's text
+constexpr const char *kSint32Format = "%d";  // an AnySint32's text
+constexpr const char *kTrueText = "true";
+constexpr const char *kFalseText = "false";
+constexpr int kDecimalBufferSize = 0x100;       // an AnyFloat32's text: FormatDecimal into a 256-byte stack buffer
 constexpr int kDecimalPrecision = 10;
-
-// The cIGZXmlWriter calls (their results are never read).
-inline void WriterStartElement(void *writer, const char *name)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, const char *), kSlotWriterStartElement>(writer, name);
-}
-inline void WriterEndElement(void *writer, const char *name)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, const char *), kSlotWriterEndElement>(writer, name);
-}
-inline void Attribute(void *writer, const char *name, const char *value)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, const char *, const char *), kSlotWriterAttribute>(writer, name, value);
-}
-inline void Characters(void *writer, const char *text)
-{
-    VirtualCall<uint32_t(__thiscall *)(void *, const char *), kSlotWriterText>(writer, text);
-}
 
 } // namespace gzpropser_detail
 
@@ -178,12 +101,27 @@ template <class Traits> uint32_t cGZPropertySetSerializerBinaryT<Traits>::Releas
 
 template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::ReadKey(void *stream, Key *key)
 {
-    return gzpropser_detail::ReadKey(this, stream, key);
+    if constexpr (std::is_same_v<Key, GZServiceString>) {
+        cRZString name;
+        if (!ReadText(stream, &name)) return false;
+        *key = GZServiceString(name.ToChar());
+        return true;
+    } else {
+        uint32_t value;
+        if (!static_cast<ifaces::cIGZIStream *>(stream)->GetUint32(&value)) return false;
+        *key = value;
+        return true;
+    }
 }
 
 template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::WriteKey(void *stream, const Key *key)
 {
-    return gzpropser_detail::WriteKey(this, stream, key);
+    if constexpr (std::is_same_v<Key, GZServiceString>) {
+        // (The original also gives up on a heap key with a null buffer, which a std::string never has.)
+        return WriteText(stream, key->c_str());
+    } else {
+        return static_cast<ifaces::cIGZOStream *>(stream)->SetUint32(*key);
+    }
 }
 
 // u32 length, then that many bytes into the text (Resize first; no read for an empty text).
@@ -213,7 +151,6 @@ template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::WriteText(
 // or unknown type returns 0 with the properties before it already set.
 template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::Read(void *stream, Set *set)
 {
-    using gzpropser_detail::LocalString;
     auto *in = static_cast<ifaces::cIGZIStream *>(stream);
     auto *properties = gzpropser_detail::Properties<Traits>(set);
     uint32_t magic;
@@ -233,62 +170,55 @@ template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::Read(void 
             uint32_t strings;
             if (!in->GetUint32(&strings)) return false;
             // An empty set stored under the key (the set keeps a clone), then the strings go into the stored one.
-            // (Raw storage: the game's constructor and destructor bodies run on it, as in the original.)
-            alignas(AnyStringSet) unsigned char storage[sizeof(AnyStringSet)];
-            auto *empty = reinterpret_cast<AnyStringSet *>(storage);
-            empty->mVTable = GameAddress<const void>(gzany::kStringSetVTable);
-            reinterpret_cast<GZStringSetOps *>(&empty->mSet)->Construct();
-            properties->SetProperty(&key, empty);
-            reinterpret_cast<GZStringSetOps *>(&empty->mSet)->Destruct();
+            {
+                gz::AnyStringSet empty;
+                properties->SetProperty(&key, &empty);
+            }
             // ORIGINAL-BUG: when the key already holds a value of another type, SetProperty fails and this is that
             // value: the strings are inserted into whatever lies at its +4 (a corrupt or hand-made record only).
             void *stored = properties->GetProperty(&key);
             for (uint32_t i = 0; i < strings; ++i) {
-                LocalString text;
-                if (!ReadText(stream, &text.text)) return false;
+                cRZString text;
+                if (!ReadText(stream, &text)) return false;
                 if (stored) {
-                    const GZString element(text.text.ToChar());
-                    reinterpret_cast<GZStringSetOps *>(&static_cast<AnyStringSet *>(stored)->mSet)->Insert(element);
+                    const GZString element(text.ToChar());
+                    static_cast<gz::AnyStringSet *>(stored)->mSet.insert(element);
                 }
             }
             break;
         }
         case gzany::kTypeString: {
-            LocalString text;
-            if (!ReadText(stream, &text.text)) return false;
-            AnyString value;
-            value.Construct(*text.text.AsInterface());
+            cRZString text;
+            if (!ReadText(stream, &text)) return false;
+            gz::AnyString value(*text.AsInterface());
             properties->SetProperty(&key, &value);
-            value.Destruct();
             break;
         }
         case gzany::kTypeSint32: {
             int32_t number;
             if (!in->GetSint32(&number)) return false;
-            InlineAny value{GameAddress<const void>(gzany::kSint32VTable), static_cast<uint32_t>(number)};
+            gz::AnySint32 value(number);
             properties->SetProperty(&key, &value);
             break;
         }
         case gzany::kTypeFloat32: {
             float number;
             if (!in->GetFloat32(&number)) return false;
-            InlineAny value{GameAddress<const void>(gzany::kFloat32VTable), 0};
-            std::memcpy(&value.mValue, &number, 4);
+            gz::AnyFloat32 value(number);
             properties->SetProperty(&key, &value);
             break;
         }
         case gzany::kTypeBoolean: {
-            // The original reads into the top byte of its stream argument's stack slot.
-            uint8_t flag = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(stream) >> 24);
+            uint8_t flag = 0;
             if (!in->GetUint8(&flag)) return false;
-            InlineAny value{GameAddress<const void>(gzany::kBooleanVTable), flag != 0 ? 1u : 0u};
+            gz::AnyBoolean value(flag != 0);
             properties->SetProperty(&key, &value);
             break;
         }
         case gzany::kTypeUint32: {
             uint32_t number;
             if (!in->GetUint32(&number)) return false;
-            InlineAny value{GameAddress<const void>(gzany::kUint32VTable), number};
+            gz::AnyUint32 value(number);
             properties->SetProperty(&key, &value);
             break;
         }
@@ -313,13 +243,13 @@ template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::Write(void
     if (!out->SetUint16(gzpropser::kBinaryVersionWritten)) return false;
     if (!out->SetUint32(properties->GetCount())) return false;
     do {
-        auto *any = As<ifaces::cIGZAny>(value);
+        const auto *any = static_cast<const cIGZAny *>(value);
         if (!out->SetUint32(any->GetType())) return false;
         if (!WriteKey(stream, &key)) return false;
         bool written;
         switch (any->GetType()) {
         case gzany::kTypeStringSet: {
-            const auto *strings = static_cast<const AnyStringSet *>(value);
+            const auto *strings = static_cast<const gz::AnyStringSet *>(value);
             if (!out->SetUint32(static_cast<uint32_t>(strings->mSet.size()))) return false;
             for (const GZString &text : strings->mSet)
                 if (!WriteText(stream, text.c_str())) return false;
@@ -327,22 +257,20 @@ template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::Write(void
             break;
         }
         case gzany::kTypeString:
-            written = WriteText(stream, static_cast<const AnyString *>(value)->mString->ToChar());
+            written = WriteText(stream, static_cast<const gz::AnyString *>(value)->mString->ToChar());
             break;
         case gzany::kTypeSint32:
-            written = out->SetSint32(static_cast<int32_t>(static_cast<const InlineAny *>(value)->mValue));
+            written = out->SetSint32(static_cast<const gz::AnySint32 *>(value)->mValue);
             break;
         case gzany::kTypeFloat32: {
-            float number;
-            std::memcpy(&number, &static_cast<const InlineAny *>(value)->mValue, 4);
-            written = out->SetFloat32(number);
+            written = out->SetFloat32(static_cast<const gz::AnyFloat32 *>(value)->mValue);
             break;
         }
         case gzany::kTypeBoolean:
-            written = out->SetUint8(static_cast<uint8_t>(static_cast<const InlineAny *>(value)->mValue) != 0);
+            written = out->SetUint8(static_cast<const gz::AnyBoolean *>(value)->mValue != 0);
             break;
         case gzany::kTypeUint32:
-            written = out->SetUint32(static_cast<const InlineAny *>(value)->mValue);
+            written = out->SetUint32(static_cast<const gz::AnyUint32 *>(value)->mValue);
             break;
         default:
             written = false;
@@ -350,10 +278,9 @@ template <class Traits> bool cGZPropertySetSerializerBinaryT<Traits>::Write(void
         if (!written) return false;
     } while (properties->GetNext(&key, &value));
 
-    gzpropser_detail::CountedPtr record;
-    if (As<cIGZUnknown>(stream)->QueryInterface(gzpropser::kSeekableStreamIid, &record.object)) {
-        auto *face = As<ifaces::cIGZPersistDBRecord>(record.object);
-        face->SetSize(face->GetPosition());
+    cRZAutoRefCount<ifaces::cIGZPersistDBRecord> record;
+    if (As<cIGZUnknown>(stream)->QueryInterface(gzpropser::kSeekableStreamIid, record.AsPPVoid())) {
+        record->SetSize(record->GetPosition());
     }
     return true;
 }
@@ -416,19 +343,11 @@ bool __fastcall cGZPropertySetSerializerBinaryAdapters<Traits>::WriteKey(Self *s
 
 // The compiler stores both vtables, then each string is built. (The original writes every dword of the object, the small-
 // string buffers included: the STL's string constructor zeroes its 16-byte buffer too, so nothing is left as it was.)
-template <class Traits> cGZPropertySetSerializerXmlT<Traits>::cGZPropertySetSerializerXmlT()
-{
-    mKey.Construct();
-    mText.Construct();
-}
+template <class Traits> cGZPropertySetSerializerXmlT<Traits>::cGZPropertySetSerializerXmlT() = default;
 
 // (The compiler stores the two vtables back), then the strings, mText first. Slot 5 is the compiler's scalar deleting
 // destructor around it.
-template <class Traits> cGZPropertySetSerializerXmlT<Traits>::~cGZPropertySetSerializerXmlT()
-{
-    mText.Destruct();
-    mKey.Destruct();
-}
+template <class Traits> cGZPropertySetSerializerXmlT<Traits>::~cGZPropertySetSerializerXmlT() = default;
 
 // slot 0 (the handler face's is the compiler's thunk): AddRef through slot 1.
 template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::QueryInterface(uint32_t riid, void **out)
@@ -459,15 +378,15 @@ template <class Traits> uint32_t cGZPropertySetSerializerXmlT<Traits>::Release()
     return 0;
 }
 
-template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::KeyFromString(void *text, void *key)
+template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::KeyFromString(cIGZString *text, Key *key)
 {
-    gzpropser_detail::KeyFromText(static_cast<cIGZString *>(text), static_cast<Key *>(key));
+    gzpropser_detail::KeyFromText(text, key);
     return true;
 }
 
-template <class Traits> void cGZPropertySetSerializerXmlT<Traits>::AssignRootName(cRZString *text, const void *)
+template <class Traits> void cGZPropertySetSerializerXmlT<Traits>::AssignRootName(cRZString *text)
 {
-    text->mString.assign(gzpropser_detail::GameText(Policy::kRootNameCell));
+    text->mString.assign(Policy::kRootName);
 }
 
 template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::KeyToText(const Key *key, cRZString *text)
@@ -481,34 +400,26 @@ template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::KeyToText(con
 template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::Read(void *stream, Set *set)
 {
     using namespace gzpropser_detail;
-    CountedPtr parser;
-    void *framework = GetDirectorFrameworkObject();
-    VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kSlotCreateInstance>(
-        framework, gzpropser::kXmlParserClass, gzpropser::kXmlParserIid, &parser.object);
-    if (!parser.object) return false;
-    if (!static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, void *), kSlotSetHandler>(
-            parser.object, static_cast<cIGZExpatContentHandler *>(this))))
-        return false;
+    cRZAutoRefCount<cIGZExpatXmlParser> parser;
+    cIGZCOM *framework = GZCOM();
+    framework->GetClassObject(cGZExpatXmlParser::kClassId, cIGZExpatXmlParser::kIid, parser.AsPPVoid());
+    if (!parser) return false;
+    if (!parser->SetContentHandler(this)) return false;
 
     std::vector<char> data;
-    CountedPtr seekable;
-    if (static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, void **), 0>(
-            stream, gzpropser::kSeekableStreamIid, &seekable.object))) {
-        data.resize(VirtualCall<uint32_t(__thiscall *)(void *), kSlotSeekableSize>(seekable.object));
+    cRZAutoRefCount<ifaces::cIGZPersistDBRecord> seekable;
+    if (static_cast<cIGZUnknown *>(stream)->QueryInterface(gzpropser::kSeekableStreamIid, seekable.AsPPVoid())) {
+        data.resize(seekable->GetSize());
         char *begin = data.data();
         const uint32_t length = uint32_t(data.size());
-        if (!static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, void *, uint32_t), kSlotStreamGetVoid>(
-                stream, begin, length)))
-            return false;
+        if (!static_cast<ifaces::cIGZIStream *>(stream)->GetVoid(begin, length)) return false;
     } else {
         data.reserve(kInitialReserve);
         uint8_t byte;
-        while (static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, uint8_t *), kSlotStreamGetUint8>(stream, &byte)))
-            data.push_back(char(byte));
+        while (static_cast<ifaces::cIGZIStream *>(stream)->GetSint8(&byte)) data.push_back(char(byte));
     }
     mTarget = set;
-    return static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, const char *, uint32_t, uint32_t), kSlotParse>(
-               parser.object, data.data(), uint32_t(data.size()), 1u)) != 0;
+    return parser->Parse(data.data(), uint32_t(data.size()), true);
 }
 
 // slot 4: the set as XML through a new framework XML writer, in the set's own order (format in cGZPropertySetSerializer.h),
@@ -521,92 +432,88 @@ template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::Write(void *s
     auto *properties = Properties<Traits>(set);
     if (properties->GetCount() == 0) return false;
 
-    CountedPtr document; // the cIGZXmlBufferWriter face
-    CountedPtr writer;   // its cIGZXmlWriter face (released first)
-    void *framework = GetDirectorFrameworkObject();
-    if (!static_cast<uint8_t>(VirtualCall<uint32_t(__thiscall *)(void *, uint32_t, uint32_t, void **), kSlotCreateInstance>(
-            framework, gzpropser::kXmlWriterClass, gzpropser::kXmlWriterClass, &document.object)))
+    cRZAutoRefCount<cIGZXmlBufferWriter> document; // the cIGZXmlBufferWriter face
+    cRZAutoRefCount<cIGZXmlWriter> writer;         // its cIGZXmlWriter face (released first)
+    cIGZCOM *framework = GZCOM();
+    if (!static_cast<uint8_t>(
+            framework->GetClassObject(gzpropser::kXmlWriterClass, gzpropser::kXmlWriterClass, document.AsPPVoid())))
         return false;
     // (The QI's result is not checked: the writer class always has the face.)
-    As<cIGZUnknown>(document.object)->QueryInterface(gzpropser::kXmlWriterIid, &writer.object);
-    VirtualCall<uint32_t(__thiscall *)(void *), kSlotWriterStartDocument>(writer.object);
+    document->QueryInterface(gzpropser::kXmlWriterIid, writer.AsPPVoid());
+    writer->StartDocument();
+
+    cRZString root;
+    AssignRootName(&root);
+    writer->StartElement(root.ToChar());
 
     Key key{};
-    LocalString root;
-    AssignRootName(&root.text, &key);
-    WriterStartElement(writer.object, root.text.ToChar());
-
-    LocalString valueText; // a value's text (reused from property to property)
-    LocalString keyText;
-    LocalString typeText;
+    cRZString valueText; // a value's text (reused from property to property)
+    cRZString keyText;
+    cRZString typeText;
     void *value = nullptr;
     properties->GetFirst(&key, &value); // (its result is not checked: the count was not 0)
     do {
-        KeyToText(&key, &keyText.text);
-        auto *any = As<ifaces::cIGZAny>(value);
-        typeText.text.Sprintf(GameAddress<const char>(kTypeIdFormat), any->GetType());
+        KeyToText(&key, &keyText);
+        const auto *any = static_cast<const cIGZAny *>(value);
+        typeText.Sprintf(kTypeIdFormat, any->GetType());
         const uint32_t type = any->GetType();
         const char *element;
         switch (type) {
-        case gzany::kTypeFloat32: element = TypeName(gzany::kFloat32VTable); break;
-        case gzany::kTypeSint32: element = TypeName(gzany::kSint32VTable); break;
-        case gzany::kTypeString: element = TypeName(gzany::kStringVTable); break;
-        case gzany::kTypeStringSet: element = TypeName(gzany::kStringSetVTable); break;
-        case gzany::kTypeBoolean: element = TypeName(gzany::kBooleanVTable); break;
-        case gzany::kTypeUint32: element = TypeName(gzany::kUint32VTable); break;
+        case gzany::kTypeFloat32: element = "AnyFloat32"; break;
+        case gzany::kTypeSint32: element = "AnySint32"; break;
+        case gzany::kTypeString: element = "AnyString"; break;
+        case gzany::kTypeStringSet: element = "AnyStringSet"; break;
+        case gzany::kTypeBoolean: element = "AnyBoolean"; break;
+        case gzany::kTypeUint32: element = "AnyUint32"; break;
         default: return false;
         }
-        WriterStartElement(writer.object, element);
-        Attribute(writer.object, GameText(Policy::kKeyAttributeCell), keyText.text.ToChar());
-        Attribute(writer.object, GameText(Policy::kTypeAttributeCell), typeText.text.ToChar());
+        writer->StartElement(element);
+        writer->Attribute(Policy::kKeyAttribute, keyText.ToChar());
+        writer->Attribute(Policy::kTypeAttribute, typeText.ToChar());
         switch (type) {
         case gzany::kTypeFloat32: {
             char digits[kDecimalBufferSize];
             digits[0] = 0;
-            nGZCommandParser::FormatDecimal(double(static_cast<const AnyFloat32 *>(value)->mValue), digits, kDecimalBufferSize,
+            nGZCommandParser::FormatDecimal(double(static_cast<const gz::AnyFloat32 *>(value)->mValue), digits, kDecimalBufferSize,
                                             kDecimalPrecision);
-            Characters(writer.object, digits);
+            writer->Text(digits);
             break;
         }
         case gzany::kTypeSint32:
-            valueText.text.Sprintf(GameAddress<const char>(gzxml::kSint32Format), static_cast<const AnySint32 *>(value)->mValue);
-            Characters(writer.object, valueText.text.ToChar());
+            valueText.Sprintf(kSint32Format, static_cast<const gz::AnySint32 *>(value)->mValue);
+            writer->Text(valueText.ToChar());
             break;
         case gzany::kTypeString:
-            *Text(valueText.text) = *static_cast<const AnyString *>(value)->mString;
-            Characters(writer.object, valueText.text.ToChar());
+            *Text(valueText) = *static_cast<const gz::AnyString *>(value)->mString;
+            writer->Text(valueText.ToChar());
             break;
         case gzany::kTypeStringSet:
-            valueText.text.mString.clear();
-            for (const GZString &member : static_cast<const AnyStringSet *>(value)->mSet) {
-                WriterStartElement(writer.object, GameAddress<const char>(kElementName));
-                Characters(writer.object, member.c_str());
-                WriterEndElement(writer.object, GameAddress<const char>(kElementName));
+            valueText.mString.clear();
+            for (const GZString &member : static_cast<const gz::AnyStringSet *>(value)->mSet) {
+                writer->StartElement(Policy::kElementName);
+                writer->Text(member.c_str());
+                writer->EndElement(Policy::kElementName);
             }
             break;
         case gzany::kTypeBoolean:
-            Characters(writer.object,
-                       GameAddress<const char>(static_cast<const AnyBoolean *>(value)->mValue ? gzxml::kTrueText : kFalseText));
+            writer->Text(static_cast<const gz::AnyBoolean *>(value)->mValue ? kTrueText : kFalseText);
             break;
         default: // kTypeUint32
-            valueText.text.Sprintf(GameAddress<const char>(kUint32Format), static_cast<const AnyUint32 *>(value)->mValue);
-            Characters(writer.object, valueText.text.ToChar());
+            valueText.Sprintf(kUint32Format, static_cast<const gz::AnyUint32 *>(value)->mValue);
+            writer->Text(valueText.ToChar());
             break;
         }
-        WriterEndElement(writer.object, element);
+        writer->EndElement(element);
     } while (properties->GetNext(&key, &value));
-    WriterEndElement(writer.object, root.text.ToChar());
+    writer->EndElement(root.ToChar());
 
-    const uint32_t length = VirtualCall<uint32_t(__thiscall *)(void *), kSlotBufferLength>(document.object);
-    const char *text = VirtualCall<const char *(__thiscall *)(void *), kSlotBufferText>(document.object);
-    if (!static_cast<uint8_t>(
-            VirtualCall<uint32_t(__thiscall *)(void *, const char *, uint32_t), kSlotStreamSetVoid>(stream, text, length)))
-        return false;
+    const uint32_t length = document->GetLength();
+    const char *text = document->GetText();
+    if (!static_cast<uint8_t>(static_cast<ifaces::cIGZOStream *>(stream)->SetVoid(text, length))) return false;
 
-    CountedPtr record;
-    if (As<cIGZUnknown>(stream)->QueryInterface(gzpropser::kSeekableStreamIid, &record.object)) {
-        auto *face = As<ifaces::cIGZPersistDBRecord>(record.object);
-        face->SetSize(face->GetPosition());
+    cRZAutoRefCount<ifaces::cIGZPersistDBRecord> record;
+    if (As<cIGZUnknown>(stream)->QueryInterface(gzpropser::kSeekableStreamIid, record.AsPPVoid())) {
+        record->SetSize(record->GetPosition());
     }
     return true;
 }
@@ -627,9 +534,9 @@ bool cGZPropertySetSerializerXmlT<Traits>::StartElement(const char *name, const 
     switch (mState) {
     case XmlReadState::kOutside: {
         // Only the root element (case-insensitive) opens the set.
-        LocalString root;
-        AssignRootName(&root.text, &attributes);
-        const bool isRoot = root.text.IsEqual(name, false);
+        cRZString root;
+        AssignRootName(&root);
+        const bool isRoot = root.IsEqual(name, false);
         if (isRoot) mState = XmlReadState::kInRoot;
         return isRoot;
     }
@@ -641,9 +548,9 @@ bool cGZPropertySetSerializerXmlT<Traits>::StartElement(const char *name, const 
             const char *attribute = attributes[0];
             const char *value = attributes[1];
             attributes += 2;
-            if (_stricmp(GameText(Policy::kKeyAttributeCell), attribute) == 0) {
+            if (_stricmp(Policy::kKeyAttribute, attribute) == 0) {
                 mKey.mString.assign(value, std::strlen(value)); // (uint32: 0x1adad0, assign(const char *))
-            } else if (_stricmp(GameText(Policy::kTypeAttributeCell), attribute) == 0) {
+            } else if (_stricmp(Policy::kTypeAttribute, attribute) == 0) {
                 mValueType = hexparse::ParseHex32(value);
             }
         }
@@ -655,14 +562,11 @@ bool cGZPropertySetSerializerXmlT<Traits>::StartElement(const char *name, const 
         // A StringSet: an empty one is stored now, and its members are inserted into the stored copy.
         Key key{};
         if (!KeyFromString(Text(mKey), &key)) return false;
-        // The empty AnyStringSet local (0x236cab), built and torn down by hand as the original does (its set's destructor
-        // 0x551d90, no vtable reset): raw storage, so no C++ constructor or destructor runs as well.
-        alignas(AnyStringSet) uint8_t storage[sizeof(AnyStringSet)];
-        auto *empty = reinterpret_cast<AnyStringSet *>(storage);
-        empty->mVTable = GameAddress<const void>(gzany::kStringSetVTable);
-        reinterpret_cast<GZStringSetOps *>(&empty->mSet)->Construct();
-        const bool stored = Properties<Traits>(mTarget)->SetProperty(&key, empty);
-        reinterpret_cast<GZStringSetOps *>(&empty->mSet)->Destruct();
+        bool stored;
+        {
+            gz::AnyStringSet empty; // the original's local at 0x236cab
+            stored = Properties<Traits>(mTarget)->SetProperty(&key, &empty);
+        }
         if (!stored) return false;
         void *held = Properties<Traits>(mTarget)->GetProperty(&key);
         if (!held) return false;
@@ -671,7 +575,7 @@ bool cGZPropertySetSerializerXmlT<Traits>::StartElement(const char *name, const 
     }
     case XmlReadState::kInProperty:
         // Only a StringSet property has children: <Element>.
-        if (!mStringSet || _stricmp(GameText(Policy::kElementNameCell), name) != 0) return false;
+        if (!mStringSet || _stricmp(Policy::kElementName, name) != 0) return false;
         mText.mString.clear();
         mState = XmlReadState::kInElement;
         return true;
@@ -695,9 +599,9 @@ template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::EndElement(co
     case XmlReadState::kInElement: {
         // The end of a StringSet member: its text joins the set.
         mState = XmlReadState::kInProperty;
-        if (!mStringSet || _stricmp(GameText(Policy::kElementNameCell), name) != 0) return false;
+        if (!mStringSet || _stricmp(Policy::kElementName, name) != 0) return false;
         GZString member(mText.mString.c_str());
-        reinterpret_cast<GZStringSetOps *>(&static_cast<AnyStringSet *>(mStringSet)->mSet)->Insert(member);
+        static_cast<gz::AnyStringSet *>(mStringSet)->mSet.insert(member);
         return true;
     }
     case XmlReadState::kInProperty:
@@ -708,7 +612,7 @@ template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::EndElement(co
 
     // The end of a property: its trimmed text converted by type and set under its key.
     mState = XmlReadState::kInRoot;
-    reinterpret_cast<cRZIniStringHelpers *>(&mText)->TrimBoth();
+    rzini::TrimBoth(mText);
     Key key{};
     if (!KeyFromString(Text(mKey), &key)) return false;
     const char *text = mText.mString.c_str();
@@ -716,37 +620,33 @@ template <class Traits> bool cGZPropertySetSerializerXmlT<Traits>::EndElement(co
     switch (mValueType) {
     case gzany::kTypeFloat32: {
         const float value = float(rztext::ParseDouble(text));
-        AnyFloat32 any{GameAddress<const void>(gzany::kFloat32VTable), value};
+        gz::AnyFloat32 any(value);
         target->SetProperty(&key, &any);
         return true;
     }
     case gzany::kTypeSint32: {
         int32_t value = 0;
-        if (std::sscanf(text, GameAddress<const char>(gzxml::kSint32Format), &value) == 1) {
-            AnySint32 any{GameAddress<const void>(gzany::kSint32VTable), value};
+        if (std::sscanf(text, kSint32Format, &value) == 1) {
+            gz::AnySint32 any(value);
             target->SetProperty(&key, &any);
         }
         return true;
     }
     case gzany::kTypeString: {
-        AnyString any;
-        any.Construct(*Text(mText));
+        gz::AnyString any(*Text(mText));
         target->SetProperty(&key, &any);
-        if (any.mString) any.mString->Release();
         return true;
     }
     case gzany::kTypeStringSet:
         mStringSet = nullptr; // its members were inserted as they ended
         return true;
     case gzany::kTypeBoolean: {
-        AnyBoolean any;
-        any.mVTable = GameAddress<const void>(gzany::kBooleanVTable);
-        any.mValue = Text(mText)->IsEqual(GameAddress<const char>(gzxml::kTrueText), false);
+        gz::AnyBoolean any(Text(mText)->IsEqual(kTrueText, false));
         target->SetProperty(&key, &any);
         return true;
     }
     case gzany::kTypeUint32: {
-        AnyUint32 any{GameAddress<const void>(gzany::kUint32VTable), StringKeyParser::ParseNumber(text)};
+        gz::AnyUint32 any(StringKeyParser::ParseNumber(text));
         target->SetProperty(&key, &any);
         return true;
     }
@@ -798,13 +698,13 @@ bool __fastcall cGZPropertySetSerializerXmlAdapters<Traits>::Write(Self *self, v
 template <class Traits>
 bool __fastcall cGZPropertySetSerializerXmlAdapters<Traits>::KeyFromString(Self *self, void *, void *text, void *key)
 {
-    [[msvc::forceinline_calls]] return self->Self::KeyFromString(text, key);
+    [[msvc::forceinline_calls]] return self->Self::KeyFromString(static_cast<cIGZString *>(text), static_cast<Key *>(key));
 }
 
 template <class Traits>
-void __fastcall cGZPropertySetSerializerXmlAdapters<Traits>::AssignRootName(Self *self, void *, cRZString *text, const void *unused)
+void __fastcall cGZPropertySetSerializerXmlAdapters<Traits>::AssignRootName(Self *self, void *, cRZString *text, const void *)
 {
-    [[msvc::forceinline_calls]] self->Self::AssignRootName(text, unused);
+    [[msvc::forceinline_calls]] self->Self::AssignRootName(text);
 }
 
 template <class Traits>
